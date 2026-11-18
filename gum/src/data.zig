@@ -256,8 +256,8 @@ pub const Font = struct {
 };
 
 pub const Data = struct {
-    canvas_w: f32 = 540,
-    canvas_h: f32 = 960,
+    canvas_w: f32 = 1080,
+    canvas_h: f32 = 2160,
     textures: []const Texture = &.{},
     fonts: []const Font = &.{},
     elements: []const Element = &.{},

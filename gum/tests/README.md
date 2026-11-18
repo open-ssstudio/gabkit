@@ -1,7 +1,7 @@
 # gum conformance references
 
 `tests/ref/*.png` are screenshots of the 15 resss02 screens (Forge, Shop, and the 13 `Gallery/*` screens) produced by
-Gum's own renderer: `gumcli` 2026.10.1.1 (MonoGame/KNI backend), 540 px wide, background `1C1520`. They are the ground
+Gum's own renderer: `gumcli` 2026.10.1.1 (MonoGame/KNI backend), 1080 px wide (the 1080×2160 reference), background `1C1520`. They are the ground
 truth for `zig build test-gum`.
 
 ```bash

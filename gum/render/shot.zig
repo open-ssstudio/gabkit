@@ -3,7 +3,7 @@
 //!   gum-shot --demo [--project-dir DIR] [--out out.png]
 //!   gum-shot --json scene.json [--project-dir DIR] [--out out.png] [--size WxH] [--bg RRGGBB] [--filter nearest|bilinear]
 //!
-//! Defaults: project dir `.`, out `shot.png`, size 540x300 (demo) / 540x960, bg 1C1520, filter nearest.
+//! Defaults: project dir `.`, out `shot.png`, size 540x300 (demo) / 1080x2160 (the resss02 reference), bg 1C1520, filter nearest.
 
 const std = @import("std");
 const gk = @import("gk_gum_raylib");
@@ -16,7 +16,7 @@ pub fn main(init: std.process.Init) !u8 {
     var demo = false;
     var project_dir: []const u8 = ".";
     var out: []const u8 = "shot.png";
-    var width: u32 = 540;
+    var width: u32 = 0;
     var height: u32 = 0;
     var bg = gk.renderer.parseColor("1C1520").?;
     var filter: gk.Filter = .nearest;
@@ -43,10 +43,12 @@ pub fn main(init: std.process.Init) !u8 {
     if (!demo and json_path == null) return usage();
 
     const list = if (demo) blk: {
+        if (width == 0) width = 540;
         if (height == 0) height = 300;
         break :blk try gk.scene.demo(arena, project_dir);
     } else blk: {
-        if (height == 0) height = 960;
+        if (width == 0) width = 1080;
+        if (height == 0) height = 2160;
         const text = try gk.scene.readFile(arena, json_path.?);
         break :blk try gk.scene.parseJson(arena, text);
     };

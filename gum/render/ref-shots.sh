@@ -3,16 +3,17 @@
 # Usage: gum/render/ref-shots.sh [Screen ...]        (default: all; names as in ui/Screens, e.g. Forge Gallery/Panel)
 # Env:   RESSS_REPO (default ~/ws/idle-001)   OUT (default ~/ws/gabkit/artifacts/gum/ref)
 # Writes only into $OUT (here) and the repo's git-ignored artifacts/ (gumcli's tool cache); nothing else in the repo.
-# Heights match tools/gumkit.py (`galleries()` / `screens()`); width is 540, background 1C1520, as `gumkit.py --shots`.
+# Heights match resss02 tools/gumkit (`galleries()`, Forge, Shop, in canvas units); width is 1080, background 1C1520, as
+# `zig build gumkit -- --shots`.
 set -euo pipefail
 
 repo="${RESSS_REPO:-$HOME/ws/idle-001}"
 out="${OUT:-$HOME/ws/gabkit/artifacts/gum/ref}"
 
 declare -A heights=(
-  [Gallery/Panel]=160 [Gallery/KitButton]=172 [Gallery/IconButton]=96 [Gallery/Ribbon]=94 [Gallery/ItemCell]=196
-  [Gallery/Chip]=62 [Gallery/ProgressBar]=112 [Gallery/StepTrack]=56 [Gallery/Badge]=64 [Gallery/SectionHeader]=68
-  [Gallery/CurrencyPill]=82 [Gallery/OfferCard]=300 [Gallery/TabBar]=86 [Forge]=960 [Shop]=960
+  [Gallery/Panel]=320 [Gallery/KitButton]=344 [Gallery/IconButton]=192 [Gallery/Ribbon]=188 [Gallery/ItemCell]=392
+  [Gallery/Chip]=124 [Gallery/ProgressBar]=224 [Gallery/StepTrack]=112 [Gallery/Badge]=128 [Gallery/SectionHeader]=136
+  [Gallery/CurrencyPill]=164 [Gallery/OfferCard]=600 [Gallery/TabBar]=172 [Forge]=2160 [Shop]=2160
 )
 
 if [ "$#" -gt 0 ]; then names=("$@"); else names=(Forge Shop "${!heights[@]}"); fi
@@ -30,7 +31,7 @@ for name in "${names[@]}"; do
   # gumcli 2026.10.1.1 writes the PNG and then hangs instead of exiting (seen on this machine), so run it in its own
   # process group, wait until the PNG exists and its size stops changing, then kill the group.
   rm -f "$png"
-  setsid tools/gum.sh screenshot ui/Resss02.gumx "$name" --output "$png" --width 540 --height "$h" \
+  setsid tools/gum.sh screenshot ui/Resss02.gumx "$name" --output "$png" --width 1080 --height "$h" \
     --background 1C1520 >/dev/null 2>&1 &
   pid=$!
   last=-1 ok=0

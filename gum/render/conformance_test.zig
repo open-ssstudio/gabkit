@@ -22,21 +22,21 @@ const Case = struct {
 /// a regression to explain, not noise. A different GL driver may round differently; loosen a row only with a measured
 /// value and a comment saying why.
 const cases = [_]Case{
-    .{ .element = "Forge", .height = 960 },
-    .{ .element = "Shop", .height = 960 },
-    .{ .element = "Gallery/Panel", .height = 160 },
-    .{ .element = "Gallery/KitButton", .height = 172 },
-    .{ .element = "Gallery/IconButton", .height = 96 },
-    .{ .element = "Gallery/Ribbon", .height = 94 },
-    .{ .element = "Gallery/ItemCell", .height = 196 },
-    .{ .element = "Gallery/Chip", .height = 62 },
-    .{ .element = "Gallery/ProgressBar", .height = 112 },
-    .{ .element = "Gallery/StepTrack", .height = 56 },
-    .{ .element = "Gallery/Badge", .height = 64 },
-    .{ .element = "Gallery/SectionHeader", .height = 68 },
-    .{ .element = "Gallery/CurrencyPill", .height = 82 },
-    .{ .element = "Gallery/OfferCard", .height = 300 },
-    .{ .element = "Gallery/TabBar", .height = 86 },
+    .{ .element = "Forge", .height = 2160 },
+    .{ .element = "Shop", .height = 2160 },
+    .{ .element = "Gallery/Panel", .height = 320 },
+    .{ .element = "Gallery/KitButton", .height = 344 },
+    .{ .element = "Gallery/IconButton", .height = 192 },
+    .{ .element = "Gallery/Ribbon", .height = 188 },
+    .{ .element = "Gallery/ItemCell", .height = 392 },
+    .{ .element = "Gallery/Chip", .height = 124 },
+    .{ .element = "Gallery/ProgressBar", .height = 224 },
+    .{ .element = "Gallery/StepTrack", .height = 112 },
+    .{ .element = "Gallery/Badge", .height = 128 },
+    .{ .element = "Gallery/SectionHeader", .height = 136 },
+    .{ .element = "Gallery/CurrencyPill", .height = 164 },
+    .{ .element = "Gallery/OfferCard", .height = 600 },
+    .{ .element = "Gallery/TabBar", .height = 172 },
 };
 
 const ref_dir = "tests/ref";
