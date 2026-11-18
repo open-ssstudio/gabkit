@@ -241,9 +241,10 @@ Source: GabCore (`Hexpion/GabCore`) at `d1935e7e` on `feat/hex-collections`, rea
 - **What it does:**
   - A struct-of-arrays store of per-entity stats, generic over byte enums for the stats (64 at most) and
     lifetimes.
-  - Five modifier kinds, kept as running accumulators per (entity, stat):
-    `final = ((base + ΣBaseAdd) × ΠBaseMul + ΣFinalAdd) × ΠFinalMul`, where a live `Set` modifier overrides
-    everything.
+  - Five modifier kinds, recomputed per (entity, stat) from the live modifier list:
+    `final = ((base + ΣBaseAdd) × (1 + ΣBaseMul) + ΣFinalAdd) × ΠFinalMul`. Base multipliers are additive
+    deltas (two +0.5 give ×2); final multipliers are factors. A live `Set` modifier overrides everything; the
+    highest priority wins, and ties go to the earliest added.
   - Generational entity and modifier handles, removal by source and by lifetime, request modifiers, synergy
     providers, snapshots, bundles, and JSON persistence.
 - **GabKit shape:**
@@ -662,16 +663,16 @@ test (wave 1) still passing.
 4. **Optional.** D1–D6 presentation policy, C4 LiveApply, C12 string catalog, C5 workbench, compat converters.
 5. **Gated.** E1 and E2, after the security review.
 
-## Open decisions
+## Decisions (2026-11-18)
 
-1. **Compatibility policy.** Default: GabKit's own formats, with one-time converters (architecture §7).
-   Bit-exact compat is opt-in per module and roughly doubles the cost of A1, B1, C1–C3 and C8.
-2. **RNG algorithm.** Port .NET's Knuth subtractive generator (GabCore parity, 56-int state), or pick a small
-   modern generator (for example xoshiro256 or PCG) copied into GabKit with a fixed `extern struct` state.
-   Recommendation: a modern one, unless snkrx replays must carry over.
-3. **Save representation.** Migrations over `std.json.Value` trees (flexible, closest to Runestone), or typed
-   `ModuleV(n)` structs with conversion functions (type-checked, more code per version).
-4. **Is presentation policy in scope?** Section D only pays off with more than one host. Without a raylib host
-   planned, it can wait.
-5. **Zig pin.** 0.17.1 now. Decide whether GabKit follows each Zig release or pins per game, since std APIs
-   still change between minor versions.
+1. **Compatibility:** GabKit's own formats. GabCore data enters through one-time converters (architecture §7).
+   No module is bit-exact with GabCore.
+2. **RNG:** xoshiro256** seeded through SplitMix64, copied into `gk_rng` with its draw contract pinned by tests.
+   .NET's Knuth subtractive generator is not ported, so snkrx replays do not carry over.
+3. **Saves:** JSON envelope. Migrations run as declarative operations (rename, move, remove, default) and custom
+   steps over `std.json.Value` trees, then the result is parsed into the current typed struct.
+4. **Scope:** everything except the gated services (E1, E2) is built in one pass, including section D and the
+   Gum runtime (`gum/`, [gum-runtime.md](gum-runtime.md)).
+5. **Zig pin:** 0.17.1 for the whole repo. Moving the pin is a deliberate change that re-runs every test.
+6. **Android minimum:** API 29 (Android 10, about 94.6% of active devices in August 2026). The library's threaded
+   I/O uses ELF TLS, which bionic loads only from API 29, and imports `arc4random_buf` (API 28).

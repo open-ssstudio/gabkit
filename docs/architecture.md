@@ -116,7 +116,7 @@ Battle results are verified by the server and replayed by clients. GabKit theref
   own `std.Io.Threaded`. A Zig host passes its `Io` in instead.
 - **The sim never receives an `Io`.** Only the loader, the save store and the network client do. That keeps
   determinism and headless tests trivial.
-- **Async calls become tickets at the boundary.** For example, `gk_save_write_begin(rt, slot, …) → ticket`, then
+- **Async calls become tickets at the boundary.** For example, `gk_save_begin_write(rt, slot, …) → ticket`, then
   `gk_io_poll(rt, ticket) → pending | done | error`. Inside, the work runs as `io.async(...)`, its `Future` is held
   by the ticket, and `cancel` maps to `Future.cancel`, which surfaces as `error.Canceled` at the next I/O call.
 - **Packaged assets are bytes the host provides.** Android packs assets inside the APK, where `std.Io` file
@@ -168,26 +168,30 @@ carry over. The catalog lists the cost of that option for each module.
 - **Boundary tests** call the built library through the generated C# bindings from a small .NET test project, so
   layout drift between `extern struct` and C# struct is caught.
 
-## 9. Repository layout (planned)
+## 9. Repository layout
 
 ```text
-build.zig, build.zig.zon
+build.zig, build.zig.zon   one named module per src/ directory; `zig build test-<name>` per module
 src/
-  root.zig              re-exports the modules below
-  foundation/           status codes, assert/log hooks, bits, saturating math
-  hash/                 fnv, xxhash3 wrappers, schema hashing
-  rng/                  GabKit PRNG, weighted pick, unstable weights, cyclic
-  collections/          generational handle pools (std covers lists, maps, bit sets)
-  numeric/              stats store, resource store
-  config/               blob format, reader, Table(Schema), string pool (StrRef → []const u8), registry, constants
-  save/                 envelope, migrations, stores (std.Io)
-  flow/                 tick-driven state machines, stage-event selection
-  sequencing/           SoA columns, recording
-  ui_policy/            input classification, button timing, tooltip/safe-area math, navigation history
+  root.zig              umbrella module `gabkit`, re-exports the modules below
+  foundation/           status codes, error detail, bits, rounding
+  hash/                 fnv, xxhash3, schema ids, struct hashing and signatures
+  rng/                  GabKit PRNG, weighted pick, unstable weights, cyclic, spatial sampling
+  collections/          generational handle pools, leases, fixed strings (std covers lists, maps, bit sets)
+  numeric/              stats store, resource store, big numbers, number formatting
+  io/                   std.Io runtime, I/O tickets, atomic file helpers
+  config/               blob format, Table(Schema), string pool, baker, registry, constants, LiveApply
+  save/                 envelope, migrations, shape lock, slot store
+  flow/                 tick-driven state machines, badges, stage events, time scale
+  sequencing/           SoA columns, recording, clip scheduler, speed-up governor
+  ui_policy/            input, button timing, layout and safe-area math, tweens, navigation, resources
   abi/                  exported C functions (the only place `export fn` appears)
 tools/
-  bake/                 config baker CLI (JSON/CSV → blob)
+  bake/                 config baker CLI (JSON/CSV → blob, constants)
   bindgen/              gabkit.h + GabKit.g.cs generator
-  convert/              GabCore → GabKit format converters
-docs/
+tests/csharp/           C# smoke test against the real library (scripts/csharp-smoke.sh)
+gum/                    Gum runtime, a separate package (gum-runtime.md)
+docs/                   design docs; docs/formats/ holds the on-disk formats
 ```
+
+GabCore → GabKit format converters (§7) are added when a game first needs one.

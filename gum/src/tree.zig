@@ -1,0 +1,533 @@
+//! Runtime element tree: instantiates a baked element (screen or component) into nodes, applies default states,
+//! category states and exposed-variable writes with Gum's semantics (`ElementSaveExtensions.ToGraphicalUiElement`,
+//! `GraphicalUiElement.ApplyState` / `SetProperty`).
+//!
+//! * Instantiation: children are created for the element's own instances (each instantiated recursively from its
+//!   base element), then the default states are applied base first (Container defaults, component defaults, ...).
+//! * `Parent` variables in a default state place each instance under a sibling instance; they run before every other
+//!   variable in the state, and children keep the order in which they were assigned.
+//! * Within one state, category-state variables (`...State`) run before plain values, so explicit values win.
+//! * States overlay: applying a state never reverts values set earlier.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const data = @import("data.zig");
+
+pub const Error = error{
+    UnknownVariable,
+    UnknownInstance,
+    UnknownCategory,
+    UnknownState,
+    UnknownTexture,
+    UnknownElement,
+    TypeMismatch,
+    /// A `Parent` variable would make a node its own ancestor.
+    Cyclic,
+    /// Nesting or node count beyond what a sane project needs (corrupt or hostile data).
+    LimitExceeded,
+    OutOfMemory,
+};
+
+pub const Props = struct {
+    x: f32 = 0,
+    y: f32 = 0,
+    w: f32 = 0,
+    h: f32 = 0,
+    xu: u8 = 0,
+    yu: u8 = 1,
+    wu: u8 = 0,
+    hu: u8 = 0,
+    xo: u8 = 0,
+    yo: u8 = 0,
+    min_w: ?f32 = null,
+    max_w: ?f32 = null,
+    min_h: ?f32 = null,
+    max_h: ?f32 = null,
+    ignored: bool = false,
+    spacing: f32 = 0,
+    layout: u8 = 0,
+    clips: bool = false,
+    visible: bool = true,
+    /// Input (hit.zig): `InteractiveGue.HasEvents` / `ExposeChildrenEvents` / `IsEnabled`.
+    has_events: bool = false,
+    expose_children: bool = true,
+    enabled: bool = true,
+    r: u8 = 255,
+    g: u8 = 255,
+    b: u8 = 255,
+    a: u8 = 255,
+    // sprite / nine slice
+    source: []const u8 = "",
+    tex_addr: u8 = 0,
+    tex_l: i32 = 0,
+    tex_t: i32 = 0,
+    tex_w: i32 = 0,
+    tex_h: i32 = 0,
+    tex_ws: f32 = 1,
+    tex_hs: f32 = 1,
+    border_scale: f32 = 1,
+    frame_w: ?f32 = null,
+    // text
+    text: []const u8 = "",
+    font: []const u8 = "",
+    font_size: f32 = 18,
+    font_scale: f32 = 1,
+    bold: bool = false,
+    italic: bool = false,
+    outline: i32 = 0,
+    use_custom: bool = false,
+    custom_font: []const u8 = "",
+    line_mult: f32 = 1,
+    halign: u8 = 0,
+    valign: u8 = 0,
+    max_lines: ?i32 = null,
+    smooth: bool = true,
+};
+
+pub const Node = struct {
+    name: []const u8,
+    elem: u32,
+    kind: data.Kind,
+    is_screen: bool = false,
+    parent: ?*Node = null,
+    /// Layout and paint order.
+    children: std.ArrayList(*Node) = .empty,
+    /// This element's own instances, in declaration order (independent of re-parenting).
+    insts: []*Node = &.{},
+    p: Props = .{},
+    // layout results, relative to the parent's top-left corner
+    x: f32 = 0,
+    y: f32 = 0,
+    w: f32 = 0,
+    h: f32 = 0,
+};
+
+pub const Tree = struct {
+    gpa: Allocator,
+    data: *const data.Data,
+    arena: std.heap.ArenaAllocator,
+    /// Per-layout scratch memory, reset by each layout.
+    scratch: std.heap.ArenaAllocator,
+    root: *Node,
+    tex_index: std.StringHashMapUnmanaged(u32) = .empty,
+    font_index: std.StringHashMapUnmanaged(u32) = .empty,
+    nodes: u32 = 0,
+    depth: u16 = 0,
+    state_depth: u8 = 0,
+
+    const max_nodes = 1 << 20;
+    const max_depth = 256;
+    const max_state_depth = 32;
+
+    /// Instantiates the element called `element` (a screen or a component). The tree lives on the heap because
+    /// its arenas are referenced by pointer.
+    pub fn init(gpa: Allocator, d: *const data.Data, element: []const u8) Error!*Tree {
+        const t = try gpa.create(Tree);
+        errdefer gpa.destroy(t);
+        t.* = .{ .gpa = gpa, .data = d, .arena = .init(gpa), .scratch = .init(gpa), .root = undefined };
+        errdefer t.arena.deinit();
+        errdefer t.scratch.deinit();
+        const ei = d.findElement(element) orelse return error.UnknownElement;
+        const a = t.arena.allocator();
+        for (d.textures, 0..) |tx, i| try t.tex_index.put(a, tx.path, @intCast(i));
+        for (d.fonts, 0..) |f, i| try t.font_index.put(a, f.name, @intCast(i));
+        t.root = try t.instantiate(ei, element);
+        return t;
+    }
+
+    pub fn deinit(t: *Tree) void {
+        const gpa = t.gpa;
+        t.arena.deinit();
+        t.scratch.deinit();
+        gpa.destroy(t);
+    }
+
+    fn instantiate(t: *Tree, ei: u32, name: []const u8) Error!*Node {
+        if (t.depth >= max_depth or t.nodes >= max_nodes) return error.LimitExceeded;
+        t.depth += 1;
+        defer t.depth -= 1;
+        t.nodes += 1;
+        const a = t.arena.allocator();
+        const el = &t.data.elements[ei];
+        const n = try a.create(Node);
+        n.* = .{ .name = name, .elem = ei, .kind = el.root_kind };
+        n.is_screen = isScreen(t.data, ei);
+        if (n.is_screen) n.p = .{ .wu = 2, .hu = 2 };
+        n.insts = try a.alloc(*Node, el.instances.len);
+        for (el.instances, 0..) |inst, i| {
+            const c = try t.instantiate(inst.base, inst.name);
+            c.parent = n;
+            n.insts[i] = c;
+            try n.children.append(a, c);
+        }
+        try t.applyDefaults(n, ei);
+        return n;
+    }
+
+    fn isScreen(d: *const data.Data, ei: u32) bool {
+        return d.elements[ei].kind == .screen;
+    }
+
+    fn applyDefaults(t: *Tree, n: *Node, ei: u32) Error!void {
+        const el = &t.data.elements[ei];
+        if (el.base) |b| try t.applyDefaults(n, b);
+        try t.applyState(n, &el.default);
+    }
+
+    fn findInst(n: *Node, name: []const u8) ?*Node {
+        for (n.insts) |c| if (std.mem.eql(u8, c.name, name)) return c;
+        return null;
+    }
+
+    /// Finds a descendant instance by a dotted path of instance names ("Row.Badge1"), or the root for "".
+    pub fn find(t: *Tree, path: []const u8) ?*Node {
+        var n = t.root;
+        if (path.len == 0) return n;
+        var it = std.mem.splitScalar(u8, path, '.');
+        while (it.next()) |seg| n = findInst(n, seg) orelse return null;
+        return n;
+    }
+
+    fn findExposure(t: *Tree, ei: u32, name: []const u8) ?data.Exposure {
+        const el = &t.data.elements[ei];
+        for (el.exposures) |x| if (std.mem.eql(u8, x.name, name)) return x;
+        if (el.base) |b| return t.findExposure(b, name);
+        return null;
+    }
+
+    fn reparent(t: *Tree, n: *Node, child_name: []const u8, parent_name: []const u8) Error!void {
+        const child = findInst(n, child_name) orelse return error.UnknownInstance;
+        const np = if (parent_name.len == 0) n else findInst(n, parent_name) orelse return error.UnknownInstance;
+        var up: ?*Node = np;
+        while (up) |a| : (up = a.parent) if (a == child) return error.Cyclic;
+        if (child.parent) |op| {
+            for (op.children.items, 0..) |c, i| if (c == child) {
+                _ = op.children.orderedRemove(i);
+                break;
+            };
+        }
+        child.parent = np;
+        try np.children.append(t.arena.allocator(), child);
+    }
+
+    fn applyState(t: *Tree, n: *Node, state: *const data.State) Error!void {
+        if (t.state_depth >= max_state_depth) return error.LimitExceeded;
+        t.state_depth += 1;
+        defer t.state_depth -= 1;
+        // Parent variables run first, ordered by the index of their instance in the element's instance list
+        // (`GetOrderedIndexForParentVariable`; stable, unknown instances first).
+        const instances = t.data.elements[n.elem].instances;
+        var rank: i32 = -1;
+        while (rank < @as(i32, @intCast(instances.len))) : (rank += 1) {
+            for (state.vars) |v| {
+                if (!std.mem.eql(u8, v.name, "Parent") or v.inst.len == 0) continue;
+                var idx: i32 = -1;
+                for (instances, 0..) |inst, i| if (std.mem.eql(u8, inst.name, v.inst)) {
+                    idx = @intCast(i);
+                    break;
+                };
+                if (idx != rank) continue;
+                try t.reparent(n, v.inst, v.value.asStr() orelse return error.TypeMismatch);
+            }
+        }
+        for (state.vars) |v| {
+            if (isStateVar(v.name) and !std.mem.eql(u8, v.name, "Parent")) try t.applyVar(n, v);
+        }
+        for (state.vars) |v| {
+            if (!isStateVar(v.name) and !std.mem.eql(u8, v.name, "Parent")) try t.applyVar(n, v);
+        }
+    }
+
+    fn isStateVar(name: []const u8) bool {
+        const last = if (std.mem.lastIndexOfScalar(u8, name, '.')) |i| name[i + 1 ..] else name;
+        return std.mem.endsWith(u8, last, "State");
+    }
+
+    fn applyVar(t: *Tree, n: *Node, v: data.Var) Error!void {
+        if (v.inst.len != 0) {
+            const c = findInst(n, v.inst) orelse return error.UnknownInstance;
+            return t.set(c, v.name, v.value);
+        }
+        return t.set(n, v.name, v.value);
+    }
+
+    /// Sets a variable by name, as `GraphicalUiElement.SetProperty`: exposed names forward to the instance they
+    /// expose, `Inst.Var` routes to a child, `<Category>State` applies a state, anything else is a property.
+    pub fn set(t: *Tree, n: *Node, name: []const u8, value: data.Value) Error!void {
+        if (value == .none) return;
+        if (t.findExposure(n.elem, name)) |x| {
+            const c = findInst(n, x.inst) orelse return error.UnknownInstance;
+            return t.set(c, x.var_name, value);
+        }
+        if (std.mem.indexOfScalar(u8, name, '.')) |dot| {
+            const c = findInst(n, name[0..dot]) orelse return error.UnknownInstance;
+            return t.set(c, name[dot + 1 ..], value);
+        }
+        if (data.Prop.parse(name)) |p| return t.setProp(n, p, value);
+        if (std.mem.endsWith(u8, name, "State")) {
+            const s = value.asStr() orelse return error.TypeMismatch;
+            return t.setState(n, name[0 .. name.len - 5], s);
+        }
+        return error.UnknownVariable;
+    }
+
+    /// Applies the state `state` of `category` (empty category: an uncategorized state) to `n`.
+    pub fn setState(t: *Tree, n: *Node, category: []const u8, state: []const u8) Error!void {
+        var saw_cat = false;
+        const found = try t.applyCategoryState(n, n.elem, category, state, &saw_cat);
+        if (!found) return if (saw_cat) error.UnknownState else error.UnknownCategory;
+    }
+
+    fn applyCategoryState(t: *Tree, n: *Node, ei: u32, cat: []const u8, state: []const u8, saw_cat: *bool) Error!bool {
+        const el = &t.data.elements[ei];
+        var found = false;
+        if (el.base) |b| found = try t.applyCategoryState(n, b, cat, state, saw_cat);
+        for (el.categories) |*c| {
+            if (!std.mem.eql(u8, c.name, cat)) continue;
+            saw_cat.* = true;
+            if (c.state(state)) |s| {
+                try t.applyState(n, s);
+                found = true;
+            }
+        }
+        return found;
+    }
+
+    /// Gum Forms `FrameworkElement.IsEnabled`: applies `Enabled` / `Disabled` of the category named after each
+    /// behavior of the element (`ButtonBehavior` -> `ButtonCategory`). Elements without a matching state are
+    /// unaffected, as in Forms.
+    pub fn setEnabled(t: *Tree, n: *Node, enabled: bool) Error!void {
+        n.p.enabled = enabled;
+        const state = if (enabled) "Enabled" else "Disabled";
+        var ei: ?u32 = n.elem;
+        while (ei) |e| : (ei = t.data.elements[e].base) {
+            for (t.data.elements[e].behaviors) |bn| {
+                const suffix = "Behavior";
+                if (!std.mem.endsWith(u8, bn, suffix)) continue;
+                var buf: [128]u8 = undefined;
+                const cat = std.fmt.bufPrint(&buf, "{s}Category", .{bn[0 .. bn.len - suffix.len]}) catch continue;
+                t.setState(n, cat, state) catch |err| switch (err) {
+                    error.UnknownState, error.UnknownCategory => {},
+                    else => return err,
+                };
+            }
+        }
+    }
+
+    pub fn setFloat(t: *Tree, n: *Node, name: []const u8, v: f32) Error!void {
+        return t.set(n, name, .{ .float = v });
+    }
+
+    pub fn setString(t: *Tree, n: *Node, name: []const u8, v: []const u8) Error!void {
+        return t.set(n, name, .{ .str = try t.arena.allocator().dupe(u8, v) });
+    }
+
+    fn fl(v: data.Value) Error!f32 {
+        return v.asFloat() orelse error.TypeMismatch;
+    }
+    fn optFl(v: data.Value) Error!?f32 {
+        return v.asFloat() orelse error.TypeMismatch;
+    }
+    fn in(v: data.Value) Error!i32 {
+        return v.asInt() orelse error.TypeMismatch;
+    }
+    fn u(v: data.Value) Error!u8 {
+        const i = try in(v);
+        return std.math.cast(u8, i) orelse error.TypeMismatch;
+    }
+    fn chan(v: data.Value) Error!u8 {
+        return @intCast(std.math.clamp(try in(v), 0, 255));
+    }
+    fn bo(v: data.Value) Error!bool {
+        return v.asBool() orelse error.TypeMismatch;
+    }
+    fn st(v: data.Value) Error![]const u8 {
+        return v.asStr() orelse error.TypeMismatch;
+    }
+
+    fn setProp(t: *Tree, n: *Node, prop: data.Prop, v: data.Value) Error!void {
+        const p = &n.p;
+        switch (prop) {
+            .X => p.x = try fl(v),
+            .Y => p.y = try fl(v),
+            .Width => p.w = try fl(v),
+            .Height => p.h = try fl(v),
+            .XUnits => p.xu = try u(v),
+            .YUnits => p.yu = try u(v),
+            .WidthUnits => p.wu = try u(v),
+            .HeightUnits => p.hu = try u(v),
+            .XOrigin => p.xo = try u(v),
+            .YOrigin => p.yo = try u(v),
+            .MinWidth => p.min_w = try optFl(v),
+            .MaxWidth => p.max_w = try optFl(v),
+            .MinHeight => p.min_h = try optFl(v),
+            .MaxHeight => p.max_h = try optFl(v),
+            .IgnoredByParentSize => p.ignored = try bo(v),
+            .StackSpacing => p.spacing = try fl(v),
+            .ChildrenLayout => p.layout = try u(v),
+            .ClipsChildren => p.clips = try bo(v),
+            .Visible => p.visible = try bo(v),
+            .Red => p.r = try chan(v),
+            .Green => p.g = try chan(v),
+            .Blue => p.b = try chan(v),
+            .Alpha => p.a = try chan(v),
+            .SourceFile => {
+                const s = try st(v);
+                if (s.len != 0 and !t.tex_index.contains(s)) return error.UnknownTexture;
+                p.source = s;
+            },
+            .TextureAddress => p.tex_addr = try u(v),
+            .TextureLeft => p.tex_l = try in(v),
+            .TextureTop => p.tex_t = try in(v),
+            .TextureWidth => p.tex_w = try in(v),
+            .TextureHeight => p.tex_h = try in(v),
+            .TextureWidthScale => p.tex_ws = try fl(v),
+            .TextureHeightScale => p.tex_hs = try fl(v),
+            .BorderScale => p.border_scale = try fl(v),
+            .CustomFrameTextureCoordinateWidth => p.frame_w = try optFl(v),
+            .Text => p.text = try st(v),
+            .Font => p.font = try st(v),
+            .FontSize => p.font_size = try fl(v),
+            .FontScale => p.font_scale = try fl(v),
+            .IsBold => p.bold = try bo(v),
+            .IsItalic => p.italic = try bo(v),
+            .UseCustomFont => p.use_custom = try bo(v),
+            .CustomFontFile => p.custom_font = try st(v),
+            .OutlineThickness => p.outline = try in(v),
+            .LineHeightMultiplier => p.line_mult = try fl(v),
+            .HorizontalAlignment => p.halign = try u(v),
+            .VerticalAlignment => p.valign = try u(v),
+            .MaxNumberOfLines => p.max_lines = try in(v),
+            .UseFontSmoothing => p.smooth = try bo(v),
+            .HasEvents => p.has_events = try bo(v),
+            .ExposeChildrenEvents => p.expose_children = try bo(v),
+            .IsEnabled => try t.setEnabled(n, try bo(v)),
+            // Parent is handled while applying a state; the rest have no runtime effect (the baker checks them).
+            else => {},
+        }
+    }
+
+    /// Resolves the BMFont a text node uses (Gum's font cache naming, `BmfcSave.GetFontCacheFileNameFor`).
+    pub fn fontFor(t: *Tree, n: *const Node, buf: []u8) error{ MissingFont, NameTooLong }!*const data.Font {
+        const name = fontKey(&n.p, buf) catch return error.NameTooLong;
+        const i = t.font_index.get(name) orelse return error.MissingFont;
+        return &t.data.fonts[i];
+    }
+};
+
+fn fmtSize(w: *std.Io.Writer, v: f32) !void {
+    // "0.###" invariant format
+    const r = @round(v * 1000) / 1000;
+    if (r == @floor(r)) {
+        try w.print("{d}", .{data.sat(i64, r, 1e15)});
+    } else {
+        var tmp: [32]u8 = undefined;
+        var s = std.fmt.bufPrint(&tmp, "{d:.3}", .{r}) catch return error.WriteFailed;
+        while (s.len > 0 and s[s.len - 1] == '0') s = s[0 .. s.len - 1];
+        try w.writeAll(s);
+    }
+}
+
+/// Font cache path for a text node's properties, e.g. `FontCache/Font13AlegreyaSans-Black_ttf_o1.fnt`.
+pub fn fontKey(p: *const Props, buf: []u8) ![]const u8 {
+    if (p.use_custom and p.custom_font.len != 0) return p.custom_font;
+    var w = std.Io.Writer.fixed(buf);
+    try w.writeAll("FontCache/Font");
+    try fmtSize(&w, p.font_size);
+    const from_file = std.mem.endsWith(u8, p.font, ".ttf") or std.mem.indexOfScalar(u8, p.font, '/') != null;
+    var base = p.font;
+    if (from_file) {
+        if (std.mem.lastIndexOfAny(u8, base, "/\\")) |i| base = base[i + 1 ..];
+        if (std.mem.lastIndexOfScalar(u8, base, '.')) |i| base = base[0..i];
+    }
+    for (base) |c| try w.writeByte(if (c == ' ') '_' else c);
+    if (from_file) try w.writeAll("_ttf");
+    if (p.outline != 0) try w.print("_o{d}", .{p.outline});
+    if (!p.smooth) try w.writeAll("_noSmooth");
+    if (p.italic) try w.writeAll("_Italic");
+    if (p.bold) try w.writeAll("_Bold");
+    try w.writeAll(".fnt");
+    return w.buffered();
+}
+
+test "font cache key" {
+    var buf: [256]u8 = undefined;
+    var p: Props = .{ .font = "Fonts/AlegreyaSans-Black.ttf", .font_size = 13, .outline = 1 };
+    try std.testing.expectEqualStrings("FontCache/Font13AlegreyaSans-Black_ttf_o1.fnt", try fontKey(&p, &buf));
+    p = .{ .font = "Fonts/LiberationSans-Regular.ttf", .font_size = 12.5, .bold = true, .italic = true, .smooth = false };
+    try std.testing.expectEqualStrings("FontCache/Font12.5LiberationSans-Regular_ttf_noSmooth_Italic_Bold.fnt", try fontKey(&p, &buf));
+    p = .{ .font = "Arial", .font_size = 18 };
+    try std.testing.expectEqualStrings("FontCache/Font18Arial.fnt", try fontKey(&p, &buf));
+}
+
+fn testData() data.Data {
+    const D = struct {
+        const std_vars = [_]data.Var{
+            .{ .inst = "", .name = "Width", .prop = .Width, .value = .{ .float = 150 } },
+        };
+        const comp_vars = [_]data.Var{
+            .{ .inst = "A", .name = "Parent", .prop = .Parent, .value = .{ .str = "Row" } },
+            .{ .inst = "B", .name = "Parent", .prop = .Parent, .value = .{ .str = "Row" } },
+            .{ .inst = "A", .name = "Width", .prop = .Width, .value = .{ .float = 10 } },
+            .{ .inst = "", .name = "SelState", .prop = null, .value = .{ .str = "Off" } },
+        };
+        const on = [_]data.Var{.{ .inst = "A", .name = "Width", .prop = .Width, .value = .{ .float = 77 } }};
+        const off = [_]data.Var{.{ .inst = "A", .name = "Width", .prop = .Width, .value = .{ .float = 5 } }};
+        const states = [_]data.State{ .{ .name = "On", .vars = &on }, .{ .name = "Off", .vars = &off } };
+        const cats = [_]data.Category{.{ .name = "Sel", .states = &states }};
+        const insts = [_]data.Instance{ .{ .name = "Row", .base = 0 }, .{ .name = "A", .base = 0 }, .{ .name = "B", .base = 0 } };
+        const exps = [_]data.Exposure{.{ .name = "AWidth", .inst = "A", .var_name = "Width" }};
+        const elements = [_]data.Element{
+            .{ .name = "Container", .kind = .container, .default = .{ .vars = &std_vars } },
+            .{ .name = "Comp", .kind = .component, .base = 0, .default = .{ .vars = &comp_vars }, .categories = &cats, .instances = &insts, .exposures = &exps },
+        };
+    };
+    return .{ .elements = &D.elements };
+}
+
+test "instantiate, parent vars, states and exposed variables" {
+    const d = testData();
+    const t = try Tree.init(std.testing.allocator, &d, "Comp");
+    defer t.deinit();
+    // Row is the only root child; A and B moved under it in variable order
+    try std.testing.expectEqual(@as(usize, 1), t.root.children.items.len);
+    const row = t.find("Row").?;
+    try std.testing.expectEqual(@as(usize, 2), row.children.items.len);
+    try std.testing.expectEqualStrings("A", row.children.items[0].name);
+    try std.testing.expectEqual(@as(f32, 150), row.p.w);
+    // SelState=Off ran before the plain Width=10, which therefore wins
+    try std.testing.expectEqual(@as(f32, 10), t.find("A").?.p.w);
+    try t.setState(t.root, "Sel", "On");
+    try std.testing.expectEqual(@as(f32, 77), t.find("A").?.p.w);
+    try t.setFloat(t.root, "AWidth", 33);
+    try std.testing.expectEqual(@as(f32, 33), t.find("A").?.p.w);
+    try std.testing.expectError(error.UnknownState, t.setState(t.root, "Sel", "Nope"));
+    try std.testing.expectError(error.UnknownCategory, t.setState(t.root, "Nope", "On"));
+    try std.testing.expectError(error.UnknownVariable, t.set(t.root, "Bogus", .{ .int = 1 }));
+}
+
+test "IsEnabled applies the Disabled state of the behavior category" {
+    const D = struct {
+        const std_vars = [_]data.Var{.{ .inst = "", .name = "Width", .prop = .Width, .value = .{ .float = 150 } }};
+        const on = [_]data.Var{.{ .inst = "Box", .name = "Alpha", .prop = .Alpha, .value = .{ .int = 255 } }};
+        const off = [_]data.Var{.{ .inst = "Box", .name = "Alpha", .prop = .Alpha, .value = .{ .int = 140 } }};
+        const states = [_]data.State{ .{ .name = "Enabled", .vars = &on }, .{ .name = "Disabled", .vars = &off } };
+        const cats = [_]data.Category{.{ .name = "ButtonCategory", .states = &states }};
+        const insts = [_]data.Instance{.{ .name = "Box", .base = 0 }};
+        const btn_vars = [_]data.Var{};
+        const screen_insts = [_]data.Instance{ .{ .name = "On", .base = 1 }, .{ .name = "Off", .base = 1 } };
+        const screen_vars = [_]data.Var{.{ .inst = "Off", .name = "IsEnabled", .prop = .IsEnabled, .value = .{ .boolean = false } }};
+        const elements = [_]data.Element{
+            .{ .name = "Container", .kind = .container, .default = .{ .vars = &std_vars } },
+            .{ .name = "Btn", .kind = .component, .base = 0, .default = .{ .vars = &btn_vars }, .categories = &cats, .instances = &insts, .behaviors = &.{"ButtonBehavior"} },
+            .{ .name = "S", .kind = .screen, .default = .{ .vars = &screen_vars }, .instances = &screen_insts },
+        };
+    };
+    const d: data.Data = .{ .elements = &D.elements };
+    const t = try Tree.init(std.testing.allocator, &d, "S");
+    defer t.deinit();
+    try std.testing.expectEqual(@as(u8, 255), t.find("On.Box").?.p.a);
+    try std.testing.expectEqual(@as(u8, 140), t.find("Off.Box").?.p.a);
+    try t.set(t.find("Off").?, "IsEnabled", .{ .boolean = true });
+    try std.testing.expectEqual(@as(u8, 255), t.find("Off.Box").?.p.a);
+}

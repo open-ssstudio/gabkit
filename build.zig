@@ -1,0 +1,218 @@
+const std = @import("std");
+
+/// One Zig module per GabKit subsystem. A game imports only the modules it needs; `deps` is the full set of
+/// modules each one may import (no cycles). Tests run per module (`zig build test-<name>`) and together
+/// (`zig build test`).
+const Mod = struct {
+    name: []const u8,
+    path: []const u8,
+    deps: []const []const u8,
+};
+
+const mods = [_]Mod{
+    .{ .name = "gk_foundation", .path = "src/foundation/root.zig", .deps = &.{} },
+    .{ .name = "gk_hash", .path = "src/hash/root.zig", .deps = &.{"gk_foundation"} },
+    .{ .name = "gk_rng", .path = "src/rng/root.zig", .deps = &.{ "gk_foundation", "gk_hash" } },
+    .{ .name = "gk_collections", .path = "src/collections/root.zig", .deps = &.{ "gk_foundation", "gk_hash" } },
+    .{ .name = "gk_numeric", .path = "src/numeric/root.zig", .deps = &.{ "gk_foundation", "gk_hash", "gk_collections", "gk_rng" } },
+    .{ .name = "gk_io", .path = "src/io/root.zig", .deps = &.{"gk_foundation"} },
+    .{ .name = "gk_config", .path = "src/config/root.zig", .deps = &.{ "gk_foundation", "gk_hash", "gk_collections", "gk_io" } },
+    .{ .name = "gk_save", .path = "src/save/root.zig", .deps = &.{ "gk_foundation", "gk_hash", "gk_collections", "gk_io" } },
+    .{ .name = "gk_flow", .path = "src/flow/root.zig", .deps = &.{ "gk_foundation", "gk_hash", "gk_collections", "gk_rng" } },
+    .{ .name = "gk_sequencing", .path = "src/sequencing/root.zig", .deps = &.{ "gk_foundation", "gk_hash", "gk_collections" } },
+    .{ .name = "gk_ui_policy", .path = "src/ui_policy/root.zig", .deps = &.{ "gk_foundation", "gk_collections" } },
+};
+
+fn indexOf(name: []const u8) usize {
+    for (mods, 0..) |m, i| if (std.mem.eql(u8, m.name, name)) return i;
+    @panic("unknown GabKit module");
+}
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+
+    const test_all = b.step("test", "Run every module's tests");
+
+    var made: [mods.len]*std.Build.Module = undefined;
+    for (mods, 0..) |m, i| {
+        const mod = b.addModule(m.name, .{
+            .root_source_file = b.path(m.path),
+            .target = target,
+            .optimize = optimize,
+        });
+        for (m.deps) |d| mod.addImport(d, made[indexOf(d)]);
+        made[i] = mod;
+
+        const run = b.addRunArtifact(b.addTest(.{ .root_module = mod }));
+        const step = b.step(b.fmt("test-{s}", .{m.name[3..]}), b.fmt("Run {s} tests", .{m.name}));
+        step.dependOn(&run.step);
+        test_all.dependOn(&run.step);
+    }
+
+    // Umbrella module: `@import("gabkit")` re-exports every subsystem.
+    const gabkit = b.addModule("gabkit", .{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    for (mods, 0..) |m, i| gabkit.addImport(m.name, made[i]);
+
+    // C ABI library (exported `gk_*` functions). Owned by the abi work unit.
+    // Desktop Linux links libc: std's no-libc Linux path expects a `getauxval` provided by executable startup code,
+    // which a shared object does not have, so it resolves from the host process's libc instead. Other desktop
+    // targets already link their system library through std.
+    const abi = b.createModule(.{
+        .root_source_file = b.path("src/abi/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = if (target.result.os.tag == .linux) true else null,
+    });
+    abi.addImport("gabkit", gabkit);
+    for (mods, 0..) |m, i| abi.addImport(m.name, made[i]);
+
+    const lib_dyn = b.addLibrary(.{ .linkage = .dynamic, .name = "gabkit", .root_module = abi });
+    const lib_static = b.addLibrary(.{ .linkage = .static, .name = "gabkit", .root_module = abi });
+    const install_dyn = b.addInstallArtifact(lib_dyn, .{});
+    const install_static = b.addInstallArtifact(lib_static, .{});
+    b.getInstallStep().dependOn(&install_dyn.step);
+    b.getInstallStep().dependOn(&install_static.step);
+    // Just the libraries, without the other tools the default install step builds.
+    const abi_step = b.step("abi", "Install libgabkit.so and libgabkit.a into zig-out/lib");
+    abi_step.dependOn(&install_dyn.step);
+    abi_step.dependOn(&install_static.step);
+
+    const abi_test = b.addRunArtifact(b.addTest(.{ .root_module = abi }));
+    b.step("test-abi", "Run abi tests").dependOn(&abi_test.step);
+    test_all.dependOn(&abi_test.step);
+
+    // Tools run on the build machine.
+    const host = b.graph.host;
+    const host_gabkit = b.createModule(.{ .root_source_file = b.path("src/root.zig"), .target = host, .optimize = .Debug });
+    {
+        var host_made: [mods.len]*std.Build.Module = undefined;
+        for (mods, 0..) |m, i| {
+            const mod = b.createModule(.{ .root_source_file = b.path(m.path), .target = host, .optimize = .Debug });
+            for (m.deps) |d| mod.addImport(d, host_made[indexOf(d)]);
+            host_made[i] = mod;
+            host_gabkit.addImport(m.name, mod);
+        }
+    }
+
+    // Config baker: JSON/CSV sources -> GabKit blob v1.
+    const bake = b.addExecutable(.{
+        .name = "gk-bake",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/bake/main.zig"),
+            .target = host,
+            .optimize = .Debug,
+            .imports = &.{.{ .name = "gabkit", .module = host_gabkit }},
+        }),
+    });
+    b.installArtifact(bake);
+    const bake_run = b.addRunArtifact(bake);
+    bake_run.addPassthruArgs();
+    b.step("bake", "Run the config baker").dependOn(&bake_run.step);
+    const bake_test = b.addRunArtifact(b.addTest(.{ .root_module = bake.root_module }));
+    b.step("test-bake", "Run baker tests").dependOn(&bake_test.step);
+    test_all.dependOn(&bake_test.step);
+
+    // Bindings generator: walks the abi module and writes gabkit.h + GabKit.g.cs.
+    const host_abi = abiModule(b, host, .Debug, true, false); // the runtime allocator is libc malloc
+    const bindgen = b.addExecutable(.{
+        .name = "gk-bindgen",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/bindgen/main.zig"),
+            .target = host,
+            .optimize = .Debug,
+            .imports = &.{.{ .name = "gk_abi", .module = host_abi }},
+        }),
+    });
+    const bindgen_run = b.addRunArtifact(bindgen);
+    const out_dir = bindgen_run.addOutputDirectoryArg("bindings");
+    b.getInstallStep().dependOn(&b.addInstallDirectory(.{
+        .source_dir = out_dir,
+        .install_dir = .prefix,
+        .install_subdir = "bindings",
+    }).step);
+    b.step("bindings", "Generate gabkit.h and GabKit.g.cs into zig-out/bindings").dependOn(&b.addInstallDirectory(.{
+        .source_dir = out_dir,
+        .install_dir = .prefix,
+        .install_subdir = "bindings",
+    }).step);
+    const bindgen_test = b.addRunArtifact(b.addTest(.{ .root_module = bindgen.root_module }));
+    b.step("test-bindgen", "Run bindgen tests").dependOn(&bindgen_test.step);
+    test_all.dependOn(&bindgen_test.step);
+
+    // Cross-compiled libraries for mobile hosts: `zig build cross` builds them all into zig-out/cross/<dir>/.
+    // Optimize mode is -Dcross-optimize (default safe: ReleaseSafe keeps the runtime safety checks, so a host mistake
+    // that slips past the ABI validation traps instead of corrupting memory). Android links bionic through a generated --libc file that
+    // points at the NDK sysroot at -Dandroid-api, because std's no-libc Linux path expects a `getauxval` from
+    // executable startup code that a shared object does not have. The default is API 29: `gk_io` runs on
+    // `std.Io.Threaded`, whose threadlocals give the .so a (13 byte) TLS segment, and bionic loads one from API 29
+    // on; it also needs `arc4random_buf` (API 28). iOS output is a static archive, so nothing is linked here.
+    const cross_optimize = b.option(std.builtin.Optimize, "cross-optimize", "Optimize mode for cross targets (default safe)") orelse .safe;
+    const android_api = b.option(u32, "android-api", "Android API level of the NDK sysroot to link against (default 29)") orelse 29;
+    const ndk_opt = b.option([]const u8, "ndk", "Android NDK root (default $ANDROID_NDK_HOME, else ~/Android/Sdk/ndk/27.1.12297006)");
+    const ndk_root = ndk_opt orelse b.graph.environ_map.get("ANDROID_NDK_HOME") orelse
+        b.fmt("{s}/Android/Sdk/ndk/27.1.12297006", .{b.graph.environ_map.get("HOME") orelse "."});
+    const sysroot = b.fmt("{s}/toolchains/llvm/prebuilt/linux-x86_64/sysroot", .{ndk_root});
+    // Cross outputs are shipped inside apps, so they are stripped by default (the symbols the host needs are the
+    // dynamic ones, which strip keeps); -Dcross-strip=false keeps debug info for symbolication.
+    const cross_strip = b.option(bool, "cross-strip", "Strip cross-compiled libraries (default true)") orelse true;
+    const cross_all = b.step("cross", "Build libgabkit for every Android and iOS target");
+    for (cross_targets) |ct| {
+        const query = std.Target.Query.parse(.{ .arch_os_abi = ct.triple }) catch @panic("bad cross target triple");
+        const is_android = std.mem.find(u8, ct.triple, "android") != null;
+        const lib = b.addLibrary(.{
+            .linkage = ct.linkage,
+            .name = "gabkit",
+            .root_module = abiModule(b, b.resolveTargetQuery(query), cross_optimize, is_android, cross_strip),
+        });
+        if (is_android) {
+            const libc_text = b.fmt(
+                "include_dir={0s}/usr/include\nsys_include_dir={0s}/usr/include/{1s}\ncrt_dir={0s}/usr/lib/{1s}/{2d}\n" ++
+                    "cc_dir={0s}/usr/lib/{1s}/{2d}\nmsvc_lib_dir=\nkernel32_lib_dir=\ndarwin_sdk_dir=\n",
+                .{ sysroot, ct.triple, android_api },
+            );
+            lib.setLibCFile(b.addWriteFiles().add(b.fmt("{s}.libc", .{ct.triple}), libc_text));
+        }
+        const install = b.addInstallArtifact(lib, .{ .dest_dir = .{ .override = .{ .custom = b.fmt("cross/{s}", .{ct.dir}) } } });
+        b.step(b.fmt("cross-{s}", .{ct.step}), b.fmt("Build libgabkit for {s}", .{ct.triple})).dependOn(&install.step);
+        cross_all.dependOn(&install.step);
+    }
+}
+
+const CrossTarget = struct {
+    step: []const u8,
+    triple: []const u8,
+    linkage: std.builtin.LinkMode,
+    /// Install subdirectory under zig-out/cross; Android names match the APK ABI directories.
+    dir: []const u8,
+};
+
+const cross_targets = [_]CrossTarget{
+    .{ .step = "android-arm64", .triple = "aarch64-linux-android", .linkage = .dynamic, .dir = "android/arm64-v8a" },
+    .{ .step = "android-x86_64", .triple = "x86_64-linux-android", .linkage = .dynamic, .dir = "android/x86_64" },
+    .{ .step = "android-arm", .triple = "arm-linux-androideabi", .linkage = .dynamic, .dir = "android/armeabi-v7a" },
+    .{ .step = "ios-arm64", .triple = "aarch64-ios.14.0", .linkage = .static, .dir = "ios/arm64" },
+    .{ .step = "ios-sim-arm64", .triple = "aarch64-ios.14.0-simulator", .linkage = .static, .dir = "ios-simulator/arm64" },
+};
+
+/// The abi root module with a private copy of the whole subsystem graph for `target`, so one build can hold
+/// several targets side by side.
+fn abiModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.Optimize, link_libc: bool, strip: bool) *std.Build.Module {
+    const strip_opt: ?bool = if (strip) true else null;
+    var made: [mods.len]*std.Build.Module = undefined;
+    const gabkit = b.createModule(.{ .root_source_file = b.path("src/root.zig"), .target = target, .optimize = optimize, .strip = strip_opt });
+    for (mods, 0..) |m, i| {
+        const mod = b.createModule(.{ .root_source_file = b.path(m.path), .target = target, .optimize = optimize, .strip = strip_opt });
+        for (m.deps) |d| mod.addImport(d, made[indexOf(d)]);
+        made[i] = mod;
+        gabkit.addImport(m.name, mod);
+    }
+    const abi = b.createModule(.{ .root_source_file = b.path("src/abi/root.zig"), .target = target, .optimize = optimize, .link_libc = if (link_libc) true else null, .strip = strip_opt });
+    abi.addImport("gabkit", gabkit);
+    for (mods, 0..) |m, i| abi.addImport(m.name, made[i]);
+    return abi;
+}

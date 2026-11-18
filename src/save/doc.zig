@@ -1,0 +1,247 @@
+//! The save envelope held in memory: build and timestamp metadata plus every module's version and JSON data.
+//! Modules this build does not know are preserved verbatim on rewrite.
+
+const std = @import("std");
+const json = std.json;
+const Allocator = std.mem.Allocator;
+const migrate = @import("migrate.zig");
+
+pub const schema_version: u32 = 1;
+
+pub const Error = error{ CorruptData, VersionMismatch, OutOfMemory };
+
+pub const Doc = @This();
+
+arena: std.heap.ArenaAllocator,
+build: []const u8 = "",
+/// Host-provided unix milliseconds of the last write.
+written_at: i64 = 0,
+entries: std.ArrayList(Entry) = .empty,
+
+pub const Entry = struct {
+    id: []const u8,
+    version: u32,
+    data: json.Value,
+};
+
+pub fn init(gpa: Allocator) Doc {
+    return .{ .arena = .init(gpa) };
+}
+
+pub fn deinit(d: *Doc) void {
+    d.arena.deinit();
+    d.* = undefined;
+}
+
+fn mapJson(e: anyerror) Error {
+    return if (e == error.OutOfMemory) error.OutOfMemory else error.CorruptData;
+}
+
+/// `CorruptData` for malformed JSON or a wrong shape; `VersionMismatch` when the envelope is from a newer format.
+pub fn parse(gpa: Allocator, bytes: []const u8) Error!Doc {
+    var d = init(gpa);
+    errdefer d.deinit();
+    const a = d.arena.allocator();
+
+    const root = json.parseFromSliceLeaky(json.Value, a, bytes, .{}) catch |e| return mapJson(e);
+    if (root != .object) return error.CorruptData;
+
+    const sv = root.object.get("schemaVersion") orelse return error.CorruptData;
+    if (sv != .integer or sv.integer < 1) return error.CorruptData;
+    if (sv.integer > schema_version) return error.VersionMismatch;
+
+    if (root.object.get("build")) |b| {
+        if (b != .string) return error.CorruptData;
+        d.build = b.string;
+    }
+    if (root.object.get("writtenAt")) |w| {
+        if (w != .integer) return error.CorruptData;
+        d.written_at = w.integer;
+    }
+    const mods = root.object.get("modules") orelse return error.CorruptData;
+    if (mods != .object) return error.CorruptData;
+
+    var it = mods.object.iterator();
+    while (it.next()) |kv| {
+        const m = kv.value_ptr.*;
+        if (m != .object) return error.CorruptData;
+        const ver = m.object.get("version") orelse return error.CorruptData;
+        if (ver != .integer or ver.integer < 1 or ver.integer > std.math.maxInt(u32)) return error.CorruptData;
+        const data = m.object.get("data") orelse return error.CorruptData;
+        try d.entries.append(a, .{ .id = kv.key_ptr.*, .version = @intCast(ver.integer), .data = data });
+    }
+    return d;
+}
+
+/// Ok when `bytes` is a well-formed envelope of a supported format version (module data is not inspected).
+pub fn validate(gpa: Allocator, bytes: []const u8) Error!void {
+    var d = try parse(gpa, bytes);
+    d.deinit();
+}
+
+pub fn setMeta(d: *Doc, build: []const u8, written_at: i64) Allocator.Error!void {
+    d.build = try d.arena.allocator().dupe(u8, build);
+    d.written_at = written_at;
+}
+
+pub fn find(d: *Doc, id: []const u8) ?*Entry {
+    for (d.entries.items) |*e| if (std.mem.eql(u8, e.id, id)) return e;
+    return null;
+}
+
+pub fn remove(d: *Doc, id: []const u8) bool {
+    for (d.entries.items, 0..) |e, i| {
+        if (std.mem.eql(u8, e.id, id)) {
+            _ = d.entries.orderedRemove(i);
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Stores `value` as module `M` at `M.version`, replacing any existing entry.
+pub fn put(d: *Doc, comptime M: type, value: M.Data) Allocator.Error!void {
+    const gpa = d.arena.child_allocator;
+    const a = d.arena.allocator();
+    const text = try json.Stringify.valueAlloc(gpa, value, .{});
+    defer gpa.free(text);
+    const data = json.parseFromSliceLeaky(json.Value, a, text, .{}) catch return error.OutOfMemory;
+    if (d.find(M.id)) |e| {
+        e.version = M.version;
+        e.data = data;
+    } else {
+        try d.entries.append(a, .{ .id = try a.dupe(u8, M.id), .version = M.version, .data = data });
+    }
+}
+
+/// Migrates module `M` to its current version if needed (in place, all-or-nothing) and parses it into the typed
+/// struct. Null when the module is absent. A version above `M.version` or below `M.min_version` is
+/// `VersionMismatch`; data that does not fit the struct is `CorruptData`. The result owns its memory.
+pub fn get(d: *Doc, comptime M: type, gpa: Allocator) Error!?json.Parsed(M.Data) {
+    const e = d.find(M.id) orelse return null;
+    if (e.version > M.version or e.version < M.min_version) return error.VersionMismatch;
+    if (e.version < M.version) {
+        try migrate.run(d.arena.allocator(), &e.data, e.version, M.version, M.steps);
+        e.version = M.version;
+    }
+    var parsed: json.Parsed(M.Data) = .{ .arena = try gpa.create(std.heap.ArenaAllocator), .value = undefined };
+    errdefer gpa.destroy(parsed.arena);
+    parsed.arena.* = .init(gpa);
+    errdefer parsed.arena.deinit();
+    const a = parsed.arena.allocator();
+    // Typed parsing may keep references into its source, so give it a private copy.
+    const copy = try migrate.cloneValue(a, e.data);
+    parsed.value = json.parseFromValueLeaky(M.Data, a, copy, .{ .ignore_unknown_fields = true }) catch |err| return mapJson(err);
+    return parsed;
+}
+
+fn lessById(_: void, a: Entry, b: Entry) bool {
+    return std.mem.lessThan(u8, a.id, b.id);
+}
+
+/// The envelope as JSON text. Modules are written sorted by id so equal documents give equal bytes.
+pub fn write(d: *Doc, gpa: Allocator) Allocator.Error![]u8 {
+    std.mem.sort(Entry, d.entries.items, {}, lessById);
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    emit(d, &aw.writer) catch return error.OutOfMemory;
+    return aw.toOwnedSlice();
+}
+
+fn emit(d: *const Doc, w: *std.Io.Writer) !void {
+    var jw: json.Stringify = .{ .writer = w };
+    try jw.beginObject();
+    try jw.objectField("schemaVersion");
+    try jw.write(schema_version);
+    try jw.objectField("build");
+    try jw.write(d.build);
+    try jw.objectField("writtenAt");
+    try jw.write(d.written_at);
+    try jw.objectField("modules");
+    try jw.beginObject();
+    for (d.entries.items) |e| {
+        try jw.objectField(e.id);
+        try jw.beginObject();
+        try jw.objectField("version");
+        try jw.write(e.version);
+        try jw.objectField("data");
+        try jw.write(e.data);
+        try jw.endObject();
+    }
+    try jw.endObject();
+    try jw.endObject();
+}
+
+const Module = @import("module.zig").Module;
+
+const ProfileV2 = struct { gold: u64 = 0, display_name: []const u8 = "", tags: []const []const u8 = &.{} };
+const Profile = Module(ProfileV2, .{
+    .id = "profile",
+    .version = 2,
+    .steps = &.{.{ .from = 1, .ops = &.{.{ .rename = .{ .path = "name", .to = "display_name" } }} }},
+});
+const Settings = Module(struct { volume: f32 = 1 }, .{ .id = "settings", .version = 1 });
+
+test "write, parse, typed get" {
+    const gpa = std.testing.allocator;
+    var d = init(gpa);
+    defer d.deinit();
+    try d.setMeta("build-7", 1_700_000_000_123);
+    try d.put(Settings, .{ .volume = 0.5 });
+    try d.put(Profile, .{ .gold = 12, .display_name = "Mog", .tags = &.{ "a", "b" } });
+
+    const text = try d.write(gpa);
+    defer gpa.free(text);
+    try std.testing.expectEqualStrings(
+        "{\"schemaVersion\":1,\"build\":\"build-7\",\"writtenAt\":1700000000123,\"modules\":{" ++
+            "\"profile\":{\"version\":2,\"data\":{\"gold\":12,\"display_name\":\"Mog\",\"tags\":[\"a\",\"b\"]}}," ++
+            "\"settings\":{\"version\":1,\"data\":{\"volume\":0.5}}}}",
+        text,
+    );
+
+    var back = try parse(gpa, text);
+    defer back.deinit();
+    try std.testing.expectEqual(@as(i64, 1_700_000_000_123), back.written_at);
+    try std.testing.expectEqualStrings("build-7", back.build);
+    const p = (try back.get(Profile, gpa)).?;
+    defer p.deinit();
+    try std.testing.expectEqual(@as(u64, 12), p.value.gold);
+    try std.testing.expectEqualStrings("Mog", p.value.display_name);
+    try std.testing.expectEqualStrings("b", p.value.tags[1]);
+}
+
+test "migration on get, unknown modules survive rewrite" {
+    const gpa = std.testing.allocator;
+    const old =
+        \\{"schemaVersion":1,"build":"b","writtenAt":5,"modules":{
+        \\ "profile":{"version":1,"data":{"gold":3,"name":"Old"}},
+        \\ "future_mod":{"version":9,"data":{"x":[1,2]}}}}
+    ;
+    var d = try parse(gpa, old);
+    defer d.deinit();
+    const p = (try d.get(Profile, gpa)).?;
+    defer p.deinit();
+    try std.testing.expectEqualStrings("Old", p.value.display_name);
+    try std.testing.expectEqual(@as(u32, 2), d.find("profile").?.version);
+    try std.testing.expect((try d.get(Settings, gpa)) == null);
+
+    const text = try d.write(gpa);
+    defer gpa.free(text);
+    try std.testing.expect(std.mem.indexOf(u8, text, "\"future_mod\":{\"version\":9,\"data\":{\"x\":[1,2]}}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "\"display_name\":\"Old\"") != null);
+}
+
+test "version mismatch and corrupt data" {
+    const gpa = std.testing.allocator;
+    var d = try parse(gpa, "{\"schemaVersion\":1,\"modules\":{\"profile\":{\"version\":3,\"data\":{}}," ++
+        "\"settings\":{\"version\":1,\"data\":{\"volume\":\"loud\"}}}}");
+    defer d.deinit();
+    try std.testing.expectError(error.VersionMismatch, d.get(Profile, gpa));
+    try std.testing.expectError(error.CorruptData, d.get(Settings, gpa));
+
+    try std.testing.expectError(error.VersionMismatch, parse(gpa, "{\"schemaVersion\":2,\"modules\":{}}"));
+    try std.testing.expectError(error.CorruptData, parse(gpa, "{\"schemaVersion\":1}"));
+    try std.testing.expectError(error.CorruptData, parse(gpa, "not json"));
+    try std.testing.expectError(error.CorruptData, parse(gpa, "{\"schemaVersion\":1,\"modules\":{\"m\":{\"version\":0,\"data\":1}}}"));
+    try std.testing.expectError(error.CorruptData, validate(gpa, "{\"schemaVersion\":1,\"modules\":{\"m\":"));
+}

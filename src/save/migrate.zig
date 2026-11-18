@@ -1,0 +1,238 @@
+//! Per-module migration chains: v -> v+1 steps made of declarative ops plus an optional custom function, applied to
+//! a `std.json.Value` tree. Paths are dotted object keys ("stats.hp"); arrays are not addressable (use a custom step).
+
+const std = @import("std");
+const json = std.json;
+const Allocator = std.mem.Allocator;
+const Value = json.Value;
+const ObjectMap = json.ObjectMap;
+
+pub const Error = error{ CorruptData, VersionMismatch, OutOfMemory };
+
+/// What to do when a rename/move/set_default destination already holds a value.
+pub const Conflict = enum {
+    /// Keep the destination. A rename/move still drops the source.
+    keep_existing,
+    replace,
+    /// The migration fails with `error.CorruptData`.
+    fail,
+};
+
+/// A missing source is always a no-op.
+pub const Op = union(enum) {
+    /// Renames the last component of `path` within its parent object. `to` is a bare key.
+    rename: struct { path: []const u8, to: []const u8, on_conflict: Conflict = .keep_existing },
+    /// Moves a value to another path, creating intermediate objects.
+    move: struct { from: []const u8, to: []const u8, on_conflict: Conflict = .keep_existing },
+    remove: []const u8,
+    /// Sets `path` to the JSON text in `json` when it is absent (`.replace` sets it always).
+    set_default: struct { path: []const u8, json: []const u8, on_conflict: Conflict = .keep_existing },
+};
+
+pub const CustomFn = *const fn (arena: Allocator, data: *Value) anyerror!void;
+
+/// Upgrades data from version `from` to `from + 1`. Ops run first, then `custom`.
+pub const Step = struct {
+    from: u32,
+    ops: []const Op = &.{},
+    custom: ?CustomFn = null,
+};
+
+pub fn cloneValue(a: Allocator, v: Value) Allocator.Error!Value {
+    return switch (v) {
+        .null, .bool, .integer, .float => v,
+        .number_string => |s| .{ .number_string = try a.dupe(u8, s) },
+        .string => |s| .{ .string = try a.dupe(u8, s) },
+        .array => |arr| blk: {
+            var out = try json.Array.initCapacity(a, arr.items.len);
+            for (arr.items) |item| out.appendAssumeCapacity(try cloneValue(a, item));
+            break :blk .{ .array = out };
+        },
+        .object => |obj| blk: {
+            var out: ObjectMap = .empty;
+            try out.ensureTotalCapacity(a, obj.count());
+            var it = obj.iterator();
+            while (it.next()) |e| out.putAssumeCapacity(try a.dupe(u8, e.key_ptr.*), try cloneValue(a, e.value_ptr.*));
+            break :blk .{ .object = out };
+        },
+    };
+}
+
+const Split = struct { parent: []const u8, key: []const u8 };
+
+fn split(path: []const u8) Split {
+    if (std.mem.lastIndexOfScalar(u8, path, '.')) |i| return .{ .parent = path[0..i], .key = path[i + 1 ..] };
+    return .{ .parent = "", .key = path };
+}
+
+/// The object that would hold `parent_path`'s value. Null when absent (or `create` is null and a component is
+/// missing). A non-object on the way is `CorruptData` when creating, otherwise reads as absent.
+fn parentObject(root: *Value, parent_path: []const u8, create: ?Allocator) Error!?*ObjectMap {
+    var cur = root;
+    if (parent_path.len > 0) {
+        var it = std.mem.splitScalar(u8, parent_path, '.');
+        while (it.next()) |comp| {
+            if (cur.* != .object) return if (create != null) error.CorruptData else null;
+            if (cur.object.getPtr(comp)) |p| {
+                cur = p;
+            } else if (create) |a| {
+                try cur.object.put(a, try a.dupe(u8, comp), .{ .object = .empty });
+                cur = cur.object.getPtr(comp).?;
+            } else return null;
+        }
+    }
+    if (cur.* != .object) return if (create != null) error.CorruptData else null;
+    return &cur.object;
+}
+
+fn take(root: *Value, path: []const u8) Error!?Value {
+    const s = split(path);
+    const obj = (try parentObject(root, s.parent, null)) orelse return null;
+    const kv = obj.fetchOrderedRemove(s.key) orelse return null;
+    return kv.value;
+}
+
+fn putAt(a: Allocator, root: *Value, path: []const u8, value: Value, conflict: Conflict) Error!void {
+    const s = split(path);
+    const obj = (try parentObject(root, s.parent, a)).?;
+    if (obj.getPtr(s.key)) |existing| switch (conflict) {
+        .keep_existing => return,
+        .replace => {
+            existing.* = value;
+            return;
+        },
+        .fail => return error.CorruptData,
+    };
+    try obj.put(a, try a.dupe(u8, s.key), value);
+}
+
+fn applyOp(a: Allocator, root: *Value, op: Op) Error!void {
+    switch (op) {
+        .remove => |path| _ = try take(root, path),
+        .rename => |r| {
+            const s = split(r.path);
+            const obj = (try parentObject(root, s.parent, null)) orelse return;
+            if (!obj.contains(s.key)) return;
+            if (std.mem.eql(u8, s.key, r.to)) return;
+            if (obj.contains(r.to)) switch (r.on_conflict) {
+                .keep_existing => {
+                    _ = obj.orderedRemove(s.key);
+                    return;
+                },
+                .replace => _ = obj.orderedRemove(r.to),
+                .fail => return error.CorruptData,
+            };
+            const kv = obj.fetchOrderedRemove(s.key).?;
+            try obj.put(a, try a.dupe(u8, r.to), kv.value);
+        },
+        .move => |m| {
+            if (std.mem.eql(u8, m.from, m.to)) return;
+            const to = split(m.to);
+            if (m.on_conflict == .fail) {
+                if (try parentObject(root, to.parent, null)) |po| if (po.contains(to.key)) return error.CorruptData;
+            }
+            const value = (try take(root, m.from)) orelse return;
+            try putAt(a, root, m.to, value, m.on_conflict);
+        },
+        .set_default => |d| {
+            const value = json.parseFromSliceLeaky(Value, a, d.json, .{}) catch |e| return switch (e) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.CorruptData,
+            };
+            try putAt(a, root, d.path, value, d.on_conflict);
+        },
+    }
+}
+
+/// Runs steps `from .. to-1` on a copy of `data`, replacing `data` only when every step succeeded. A missing step
+/// is `VersionMismatch`. Allocates from `a` (a document arena); nothing is freed on failure.
+pub fn run(a: Allocator, data: *Value, from: u32, to: u32, steps: []const Step) Error!void {
+    var work = try cloneValue(a, data.*);
+    var v = from;
+    while (v < to) : (v += 1) {
+        const step = for (steps) |*s| {
+            if (s.from == v) break s;
+        } else return error.VersionMismatch;
+        for (step.ops) |op| try applyOp(a, &work, op);
+        if (step.custom) |f| f(a, &work) catch |e| return switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.VersionMismatch => error.VersionMismatch,
+            else => error.CorruptData,
+        };
+    }
+    data.* = work;
+}
+
+fn parseT(a: Allocator, text: []const u8) !Value {
+    return json.parseFromSliceLeaky(Value, a, text, .{});
+}
+
+fn expectJson(a: Allocator, v: Value, expected: []const u8) !void {
+    const got = try json.Stringify.valueAlloc(a, v, .{});
+    try std.testing.expectEqualStrings(expected, got);
+}
+
+test "ops: rename, move, remove, set_default" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var v = try parseT(a, "{\"hp\":5,\"gold\":7,\"old\":{\"x\":1},\"junk\":0}");
+    const steps = [_]Step{.{
+        .from = 1,
+        .ops = &.{
+            .{ .rename = .{ .path = "hp", .to = "health" } },
+            .{ .move = .{ .from = "old.x", .to = "new.deep.x" } },
+            .{ .remove = "junk" },
+            .{ .set_default = .{ .path = "mode", .json = "\"easy\"" } },
+            .{ .set_default = .{ .path = "gold", .json = "99" } }, // present: kept
+        },
+    }};
+    try run(a, &v, 1, 2, &steps);
+    try expectJson(a, v, "{\"gold\":7,\"old\":{},\"health\":5,\"new\":{\"deep\":{\"x\":1}},\"mode\":\"easy\"}");
+}
+
+test "conflicts and missing sources" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var v = try parseT(a, "{\"a\":1,\"b\":2}");
+    try run(a, &v, 1, 2, &.{.{
+        .from = 1,
+        .ops = &.{
+            .{ .rename = .{ .path = "a", .to = "b" } }, // keep_existing: b stays 2, a dropped
+            .{ .rename = .{ .path = "zzz", .to = "q" } }, // missing: no-op
+        },
+    }});
+    try expectJson(a, v, "{\"b\":2}");
+
+    var w = try parseT(a, "{\"a\":1,\"b\":2}");
+    try run(a, &w, 1, 2, &.{.{ .from = 1, .ops = &.{.{ .rename = .{ .path = "a", .to = "b", .on_conflict = .replace } }} }});
+    try expectJson(a, w, "{\"b\":1}");
+
+    var f = try parseT(a, "{\"a\":1,\"b\":2}");
+    try std.testing.expectError(error.CorruptData, run(a, &f, 1, 2, &.{.{ .from = 1, .ops = &.{.{ .rename = .{ .path = "a", .to = "b", .on_conflict = .fail } }} }}));
+    // failure leaves the original untouched
+    try expectJson(a, f, "{\"a\":1,\"b\":2}");
+}
+
+test "chain with custom step and missing step" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const double = struct {
+        fn f(al: Allocator, d: *Value) anyerror!void {
+            _ = al;
+            const p = d.object.getPtr("n").?;
+            p.* = .{ .integer = p.integer * 2 };
+        }
+    }.f;
+    const steps = [_]Step{
+        .{ .from = 1, .ops = &.{.{ .rename = .{ .path = "x", .to = "n" } }} },
+        .{ .from = 2, .custom = double },
+    };
+    var v = try parseT(a, "{\"x\":21}");
+    try run(a, &v, 1, 3, &steps);
+    try expectJson(a, v, "{\"n\":42}");
+    var w = try parseT(a, "{\"x\":21}");
+    try std.testing.expectError(error.VersionMismatch, run(a, &w, 1, 4, &steps));
+}

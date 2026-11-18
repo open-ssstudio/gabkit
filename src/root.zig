@@ -1,0 +1,17 @@
+//! GabKit umbrella module: `@import("gabkit")` re-exports every subsystem. Games may import single modules
+//! (`gk_rng`, `gk_config`, …) instead.
+
+pub const foundation = @import("gk_foundation");
+pub const hash = @import("gk_hash");
+pub const rng = @import("gk_rng");
+pub const collections = @import("gk_collections");
+pub const numeric = @import("gk_numeric");
+pub const io = @import("gk_io");
+pub const config = @import("gk_config");
+pub const save = @import("gk_save");
+pub const flow = @import("gk_flow");
+pub const sequencing = @import("gk_sequencing");
+pub const ui_policy = @import("gk_ui_policy");
+
+pub const Status = foundation.Status;
+pub const Rng = rng.Rng;

@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Calls the real libgabkit through the generated GabKit.g.cs. No NuGet packages. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <!-- The one place the target framework lives: bump to net11.0 when the SDK has it. -->
+    <GabKitTargetFramework Condition="'$(GabKitTargetFramework)' == ''">net11.0</GabKitTargetFramework>
+    <TargetFramework>$(GabKitTargetFramework)</TargetFramework>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseAppHost>false</UseAppHost>
+    <GabKitBindings Condition="'$(GabKitBindings)' == ''">$(MSBuildThisFileDirectory)../../zig-out/bindings</GabKitBindings>
+    <GabKitLib Condition="'$(GabKitLib)' == ''">$(MSBuildThisFileDirectory)../../zig-out/lib</GabKitLib>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="$(GabKitBindings)/GabKit.g.cs" Link="GabKit.g.cs" />
+    <!-- Next to the dll, where the default native probing finds `libgabkit.so`. -->
+    <None Include="$(GabKitLib)/libgabkit.so" Link="libgabkit.so" CopyToOutputDirectory="PreserveNewest" Condition="Exists('$(GabKitLib)/libgabkit.so')" />
+  </ItemGroup>
+</Project>

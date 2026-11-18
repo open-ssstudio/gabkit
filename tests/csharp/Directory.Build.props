@@ -1,0 +1,7 @@
+<Project>
+  <!-- bin/ and obj/ live under the gitignored artifacts/ so builds never dirty the tree. -->
+  <PropertyGroup>
+    <BaseIntermediateOutputPath>$(MSBuildThisFileDirectory)../../artifacts/csharp/obj/</BaseIntermediateOutputPath>
+    <BaseOutputPath>$(MSBuildThisFileDirectory)../../artifacts/csharp/bin/</BaseOutputPath>
+  </PropertyGroup>
+</Project>

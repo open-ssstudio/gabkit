@@ -1,0 +1,96 @@
+# Save format v1
+
+Implemented by `src/save/` (`gk_save`). GabKit's own format; no byte compatibility with GabCore Runestone.
+
+## Envelope
+
+UTF-8 JSON, one document per slot file:
+
+```json
+{
+  "schemaVersion": 1,
+  "build": "1.4.2+77",
+  "writtenAt": 1700000000123,
+  "modules": {
+    "profile": { "version": 2, "data": { "gold": 12 } },
+    "settings": { "version": 1, "data": { "volume": 0.5 } }
+  }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `schemaVersion` | Envelope format version (this document: 1). A larger value is `VersionMismatch`; the file is left untouched. |
+| `build` | Free-form build id of the writer. Optional on read. |
+| `writtenAt` | Unix milliseconds **provided by the host**; the core never reads a clock. Optional on read. |
+| `modules` | Object keyed by module id. Each entry needs an integer `version >= 1` and a `data` value. |
+
+Writers emit modules sorted by id, minified, so equal documents give equal bytes. Modules a build does not know are
+preserved verbatim when the document is rewritten. A malformed envelope is `CorruptData`.
+
+## Modules and migrations
+
+A module is `Module(T, .{ .id, .version, .min_version = 1, .steps })`. Reading a module:
+
+1. `version > current` or `version < min_version` is `VersionMismatch`.
+2. Older data runs the steps `from .. current-1` in order on a copy of the JSON tree; the result replaces the stored
+   tree only if every step succeeded. A step is declarative ops, then an optional custom function
+   `fn (arena, *std.json.Value) !void`. Steps must cover `min_version .. version-1` (checked at comptime).
+3. The tree is parsed into `T` with `std.json.parseFromValue`, unknown fields ignored, struct defaults filling missing
+   fields. A shape mismatch is `CorruptData`.
+
+Ops address object keys by dotted path (`stats.hp`); arrays need a custom step. A missing source is a no-op.
+
+| Op | Effect |
+|---|---|
+| `rename {path, to, on_conflict}` | Renames the last key of `path` within its parent. |
+| `move {from, to, on_conflict}` | Moves a value, creating intermediate objects. |
+| `remove path` | Removes a value. |
+| `set_default {path, json, on_conflict}` | Sets `path` to the JSON text `json` when absent (`replace` always sets). |
+
+`on_conflict` (destination already present): `keep_existing` (default; a rename/move still drops the source),
+`replace`, or `fail` (`CorruptData`).
+
+## Shape lock
+
+`save_schema.lock.json`, committed next to the game's code:
+
+```json
+{ "lockVersion": 1, "modules": { "profile": { "version": 2, "shape": "<sha256 hex>", "signature": "{gold:u64;...}" } } }
+```
+
+`shape` is SHA-256 of `gk_hash.signature(T)` (fields in declaration order with exact types; defaults are not part of
+it, so reordering or retyping fields is a shape change). Generate it with `shape.render(gpa, lockEntries(.{...}))`.
+`shape.check(gpa, lock_text, entries, writer)` is meant for a build-step tool: it prints one line per problem and
+returns false unless the lock matches the code. Problems: shape changed without a version bump, version newer or
+older than the lock, module new to or removed from the code.
+
+## Store
+
+Files in the runtime root, under a directory the host chooses (`saves` by default): `<slot>.json`, `<slot>.json.bak`,
+`<slot>.json.corrupt-<n>`, `<slot>.json.newer-<n>`. Slot names are `[A-Za-z0-9_-]{1,64}`.
+
+- **save**: the new bytes must be a valid envelope. Then, depending on the current primary:
+  - valid: renamed to `.bak`;
+  - corrupt: quarantined as `.corrupt-<n>` (first free n), `.bak` untouched;
+  - written by a newer envelope format: quarantined as `.newer-<n>` byte for byte, `.bak` untouched, so a good backup
+    is never displaced and the newer data stays available to a newer build.
+
+  The new file is then written atomically (below).
+- **load**: read the primary; if it is corrupt, rename it to `.corrupt-<n>` and read `.bak`; if that is corrupt too it
+  is quarantined as well and the result is `CorruptData`. Nothing on disk is `NotFound`. A newer-format primary is
+  `VersionMismatch`; load leaves it in place and does not fall back.
+- **atomic write**: the bytes go to `<path>.<16 random hex digits>.tmp` (unique per write, so concurrent writers never
+  share a tmp file), are synced, renamed over the target, and the parent directory is synced where the platform
+  allows it. A crash can leave an orphan `*.tmp`; loading never reads it and directory listings skip names ending in
+  `.tmp`.
+- **read limit**: reads (including loads) fail with `CapacityExceeded` above the runtime's `limit` option
+  (default 256 MiB).
+
+One operation per slot at a time. The `Store` tracks slots in flight; a second sync or async operation on a busy slot
+returns `error.Pending` (status `pending`). An async operation holds its slot until its job ends, whether by
+completion, failure or ticket release; a sync one for the duration of the call. The `Store` must stay at a fixed
+address and outlive its tickets.
+
+Every operation exists synchronously and as a ticket (`beginSave` / `beginLoad`, then `Runtime.poll`, then
+`Runtime.take` / `Store.takeLoad`).
