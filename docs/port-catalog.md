@@ -1,0 +1,677 @@
+# GabCore → GabKit port catalog
+
+One entry per GabCore system: what it does, how big it is, what GabKit does with it, and what it costs. It is
+the menu for choosing what to port first. The rules behind every verdict are in [architecture.md](architecture.md):
+**all game logic is Zig**, and **async is for I/O only**.
+
+Source: GabCore (`Hexpion/GabCore`) at `d1935e7e` on `feat/hex-collections`, read in the local checkout
+`~/ws/snkrx-deps/GabCore`. Sizes are non-test C# lines; "+N tests" counts test lines. Surveyed 2026-11-18.
+
+## How to read an entry
+
+- **Verdict** is one of:
+  - **Port**: rewrite in Zig, same behaviour.
+  - **Redesign**: keep the purpose, change the shape (usually to remove async or C#-only machinery).
+  - **Comptime**: a Roslyn generator that becomes an ordinary comptime function.
+  - **Optional**: presentation policy, useful only if several hosts must behave the same.
+  - **Host**: belongs to each host, not GabKit.
+  - **Drop**: not needed in Zig.
+  - **Gated**: blocked on GabCore's pending security review.
+- **Effort** is a rough size for a careful port with tests:
+  - **S**: under a day.
+  - **M**: a few days.
+  - **L**: one to two weeks.
+  - **XL**: more.
+
+  Effort is quoted twice: *native* (GabKit's own formats) and *+compat* (byte- or bit-exact with GabCore data,
+  see architecture §7).
+- **Used by** names the two known consumers:
+  - **snkrx** uses it today. Under rule 1, snkrx's `Logic`/`Meta` and its 96 content behaviours would move to
+    Zig.
+  - **resss02** has it in its planned module list (`idle-001/docs/resss02-technical.md` §2.3).
+
+## Summary
+
+| # | GabCore system | Size | Verdict | Effort (native / +compat) | snkrx | resss02 |
+|---|---|---:|---|---|:-:|:-:|
+| A1 | Foundation | 1.1k | Port | S / S–M | ● | ● |
+| A2 | Lifecycle + StaticCleanup | 0.5k | Drop | – | ○ | ● |
+| A3 | Async | 20 | Drop | – | | ● |
+| A4 | Collections | 0.5k | Drop (→ std) | – | | ● |
+| A5 | HexCollections | 11.4k | Drop (→ std) | – / M | ● | ● |
+| A6 | NestedEnum | 0.1k | Optional | S | | |
+| A7 | Utilities | 3.7k | Port subset | M | | ● |
+| A8 | Core/Utility leftovers | 6.1k | Port subset | S–M | | |
+| A9 | HashProfileGenerator | 1.0k | Comptime | S–M / M | ○ | |
+| B1 | Stats | 3.7k | Port | M / L | | ● |
+| B2 | Resources | 0.6k | Port | S | | ● |
+| B3 | AttributeSystems v1 | 0.5k | Drop | – | | |
+| B4 | RandomGenerators | 1.8k | Port | M | ○ | ● |
+| B5 | StageEventSystems | 0.7k | Redesign | S–M | | |
+| B6 | StateMachine | 0.3k | Redesign | S–M | | ● |
+| B7 | Sequencing (+ClipDataGenerator) | 2.1k | Port subset | M / L | ○ | ● |
+| B8 | CardHand | 2.1k | Optional | S (model) / M | | |
+| B9 | Badges + Trie | 1.7k | Port | S–M | | ● |
+| C1 | Config blob runtime | 1.2k | Port | S–M / M | ● | ● |
+| C2 | TypedConfig (baker + generator) | 10.5k | Redesign | L / XL | ● | ● |
+| C3 | GConst | 2.7k | Redesign | M / M–L | ● | ● |
+| C4 | LiveApply | 1.1k | Port later | M | | ● |
+| C5 | ConfigWorkbench | 2.1k | Later | L | | |
+| C6 | TypeBinder | 1.2k | Comptime | S–M | ● | ● |
+| C7 | DataGenerator | 0.7k | Comptime | S | | |
+| C8 | Runestone (saves) | 4.1k | Redesign | L / +L | ● | ● |
+| C9 | Database / Rune (legacy saves) | 2.6k | Drop | – / M (reader) | | |
+| C10 | QueuedCallbackGenerator | 0.8k | Drop | – | | |
+| C11 | UiContract | 2.1k | Host | – | | |
+| C12 | Localization (GLocalizer + generator) | 1.5k | Host / Optional | – / M | | ● |
+| C13 | CodeGeneration emitters | small | Drop | – | | |
+| D1 | HostPolicies | 1.4k | Optional | S–M | | ● |
+| D2 | Navigation | 1.5k | Optional (core only) | M | | ● |
+| D3 | TooltipSystem | 0.7k | Optional (core only) | S | | |
+| D4 | GInputManager | 0.5k | Optional (core only) | S | | |
+| D5 | Motion | 0.6k | Optional (math) | S / M (tween) | | |
+| D6 | ResourceManager | 2.0k | Optional (cache core) | S–M | | |
+| D7 | GParticle | 1.9k | Port lease pool only | M | | |
+| E1 | Server / CAS auth | 6.5k | Gated | L | | |
+| E2 | IAP (Purchasing) | 1.1k | Gated | M | | |
+| E3 | Ads | 0.5k | Host | – | | |
+| – | GAudio, Core/UI, AddressableExtensions, Core/FSM, Core/Physic, CrystalFramework, Core/Editor, Core/TypeBinder, Doozy, Plugins | ~8k | Host / Drop | – | | |
+
+● direct use, ○ build-time or one small piece only.
+
+---
+
+## A. Foundation tier
+
+### A1. Foundation — Port (S / S–M)
+
+- **Source:** `Foundation/Runtime/` (1,085 lines, +337 tests, `foundation-golden.json`).
+- **What it does:**
+  - `Result`/`Result<T>`/`Result<TError,TValue>`/`MessageResp` (a string message means error).
+  - `StateRandom`: the replay RNG. It is .NET's legacy Knuth subtractive `System.Random`, with seed and draw
+    count serialised and restored by replaying draws.
+  - 32-bit FNV-1a hashing (`FnvHash`, plus attributes for A9).
+  - `BitOps` (bit packing with a count header), saturating `MathHelpers`.
+  - `Defer` (pooled arrays) and `FoundationDiagnostics` (host-installed assert/log hooks).
+- **GabKit shape:**
+  - Errors are Zig error unions inside, `gk_status` codes at the boundary, and a per-context
+    "last error detail" buffer for messages. The `Result` class hierarchy goes away.
+  - The RNG is GabKit's own, with its algorithm copied into GabKit, not taken from `std.Random`, so a std
+    upgrade cannot change replays. The state is a fixed `extern struct` that is saved as-is, so resuming mid-run
+    is a memcpy, not a replay of N draws. (Open decision 2 below.)
+  - Hashing uses `std.hash.Fnv1a_32`/`Fnv1a_64` with explicit little-endian encoders for int, bool and enum
+    values.
+  - Bit operations use `@popCount`/`@ctz`/`@clz`. Saturating math uses `+|`/`*|`, and `RoundToMultiple` uses
+    `@divTrunc`.
+  - `Defer` becomes `defer` plus an allocator. Diagnostics become `std.log` with a custom `logFn` and a
+    comptime-gated assert.
+- **Exact only in compat mode:**
+  - The Knuth subtractive generator (seed array of 56, `MSEED=161803398`, `|seed|` with `int.MinValue` mapped
+    to `int.MaxValue`, `Sample() = draw/int.MaxValue`, the two-draw large-range path).
+  - The pinned `GetDeterminismHash` values (-1790784069 for seed 17).
+  - The `BitMaskInt32(n)` quirk, which sets n+1 bits, and the `BitMaskInt64` 32-bit-shift bug.
+- **Used by:** everyone. snkrx uses `Result` in about 55 files, `StateRandom` in the sim and feel code, and
+  FNV-1a 64 over config blobs.
+
+### A2. Lifecycle + StaticCleanup generator — Drop
+
+- **Source:** `Lifecycle/Runtime/` (99) plus the `Analyzer/Project~/StaticCleanup` generator, analyzer and
+  audit tool (388).
+- **What it does:** forces every C# static to declare a reset/clear/dispose/preserve policy, then generates
+  handlers. These exist because Unity's Enter Play Mode skips the domain reload and leaves stale statics behind.
+- **Why it goes:** GabKit has no hidden statics. State lives in explicit contexts (`gk_runtime`, `gk_world`) with
+  `init`/`deinit`. If GabKit ever supports a hot-reloaded game library, an ordered list of `*const fn () void`
+  callbacks (about 50 lines) covers it.
+
+### A3. Async — Drop
+
+- **Source:** `Async/Runtime/` (20): `IAsyncInitializable`, `IAsyncSetup<T>`, the UniTask helpers.
+- **Why it goes:** rule 2. Initialisation is `init(allocator, …) !Self`. Loading that needs I/O is a ticket
+  backed by `io.async` (architecture §5).
+
+### A4. Collections — Drop (→ std)
+
+- **Source:** `Collections/` (527): a vendored `OrderedDictionary`, which GabCore never actually uses, and
+  `ManagedListPool<T>`, a GC-avoidance list pool.
+- **Replacement:** `std.ArrayHashMapUnmanaged` (insertion-ordered) for ordered maps. Arena or scratch allocators
+  replace the pool.
+
+### A5. HexCollections — Drop (→ std) (– / M)
+
+- **Source:** `HexCollections/` (11,413, +4,883 tests, 208 tests). It is a clean-room, engine-free copy of
+  Unity's `com.unity.collections`: allocators, Native/Unsafe lists, hash maps, queues, streams, bit arrays, text,
+  `FixedString{32..4096}Bytes`, `FixedList{32..4096}Bytes<T>` and xxHash3. About 2.4k lines are hand-maintained
+  copies of the same type at different sizes.
+- **Why GabCore needs it:** a config blob is raw bytes of unmanaged structs, read without copying and usable from
+  Burst. A C# `string` is a GC reference, so it cannot sit inside such a struct. `FixedString32Bytes`, which
+  stores the bytes inline with a hard size cap, is the workaround. The rest of the package exists so Burst code
+  can have lists and maps without the GC.
+- **Zig has no managed/unmanaged split.** A string is `[]const u8`, a pointer plus a length, and it can point
+  anywhere, including into the loaded blob. Nothing is copied, nothing is allocated, and there is no 29-byte cap.
+- **Strings in GabKit config:**
+  - **On disk,** a string field is `StrRef = extern struct { off: u32, len: u32 }` into the blob's string pool
+    (C1 already has one).
+  - **At runtime,** `table.str(row.name)` returns a `[]const u8` that points into the blob. It is valid while the
+    blob stays loaded; a reload invalidates it, the same rule as the config columns.
+  - **Keys never need a string at runtime.** The baker turns `"M01001"` into a dense `u32` row id. For keys that
+    code names directly, it also generates an `enum(u32)` (for example `Summon.M01001`). Lookups compare
+    integers. The text stays in the pool only for debug output and error messages.
+  - **References between tables** (`"summon": "M01001"`) become row ids at bake time, so a broken reference
+    fails the bake instead of the game.
+- **Where an inline string still helps:** a record that is copied by value and must not hold a pointer, such as
+  an `extern struct` handed to the host over the C ABI or a fixed-layout save record. `FixedString(N)` (a length
+  plus `[N]u8`, about 40 lines) is written when the first such case appears. It is not a wave-1 item.
+- **Everything else maps to std:**
+
+  | GabCore | Zig |
+  |---|---|
+  | Allocators | `std.mem.Allocator` |
+  | `RewindableAllocator` | `std.heap.ArenaAllocator` |
+  | Native/Unsafe lists | `std.ArrayListUnmanaged` |
+  | Hash maps and sets | `std.HashMapUnmanaged`, or `std.ArrayHashMapUnmanaged` where order matters |
+  | Bit arrays | `std.DynamicBitSetUnmanaged` |
+  | `FixedList<T>` | a slice into the blob, or a plain `[N]T` plus a length |
+  | xxHash3-64 | `std.hash.XxHash3` |
+
+  xxHash3-128 is not in std; port it only if something needs it.
+- **Exact only in compat mode:** reading GabCore-baked FixedString/FixedList columns (`u16` length plus bytes,
+  capacities 29/61/125/509/4093). Re-baking the JSON sources with C2 avoids it.
+- **Used by:** snkrx (`FixedString32Bytes` keys in its data families, which become row ids or enums) and resss02
+  (planned for config keys and xxHash3).
+
+### A6. NestedEnum — Optional (S)
+
+- **Source:** `NestedEnum/` (127). A hierarchical ID packed 8 bits per level into an `int`, with `IsA` walking
+  up the levels. Nothing in GabCore uses it.
+- **GabKit shape:** a few `u32` helpers, or a `packed struct`, if a game wants it. Otherwise skip.
+
+### A7. Utilities — Port subset (M)
+
+- **Source:** `Utilities/Runtime/` (3,703, plus 5 golden files).
+- **Port:**
+  - **`BigNumberVisualizer`**: idle-game number display (`1.5K`, `3.2aa`). Use integer/`i128` math and keep
+    the quirks: the suffix table skips "dd", values under 1e7 are truncated, and exponents past 399 fail. An
+    idle game needs this on day one.
+  - **Gzip and base64**: `std.compress.flate` with the gzip container, and `std.base64.standard`. The compressed
+    bytes will differ from .NET's, which is fine unless stored bytes are compared.
+  - **Sampling helpers** (`TakeOne`, `TakeRandom`, `MutShuffle`): move into the `rng` module (B4). Their draw
+    sequences become part of the RNG contract.
+  - **Roman numerals and time formatting**: small, port as needed.
+- **Drop:**
+  - Reflection helpers (comptime replaces them).
+  - `ConcurrentHashSet`, `SerialQueue` and `ThreadSafeQueueWorker`: the sim is single-threaded per world, and
+    background work uses `std.Io`.
+  - JSON-path helpers over Newtonsoft (`std.json.Value` covers the rare need).
+  - `ParserHelper.SafeParse` (it also has a bug: it checks `CanConvertTo`).
+
+### A8. Core/Utility leftovers — Port subset (S–M)
+
+- **Source:** `Core/Utility` (excluding Doozy), `Core/Attribute`, `Core/Converter`, `Core/Debugging`,
+  `Core/Env` and `Core/GameVersion.cs` (about 6,080 lines in total). Mostly Unity glue.
+- **Port:**
+  - **`GameVersion`** semver parsing. Invalid input means `Max`.
+  - **`GTime`**: the pause/lock state machine as a pure time-scale owner. Priority is the bit value, and there
+    is one listener slot per bit. The host applies the resulting scale.
+  - **Time formatting** (`ToFormattedTimeInSeconds`, keeping its millisecond quirk only if compatibility
+    matters).
+- **Replace:** `.env` parsing becomes `build.zig` options. `GAssert` becomes `std.debug.assert` with `@src()`.
+- **Host / Drop:** `MonoSingleton`, `MainThreadDispatcher`, `Cam`, `RectUtility`, `VectorUtil` (use `@Vector`),
+  the UI helpers, `ProfilingUtility`, the Newtonsoft converters and the `Resp` types (GabKit has status codes).
+
+### A9. HashProfileGenerator — Comptime (S–M / M)
+
+- **Source:** `Analyzer/Project~/HashProfileGenerator` (1,001, +1,178 tests, 23 tests). For `[FnvHasher]` types
+  it emits `AddToHash`/`Get{Profile}Hash` and a schema ID per profile (the first 4 bytes of a SHA-256 over the
+  field signature). A "Determinism v2" profile defines exact encodings for strings, 64-bit values, collections
+  and sorted dictionary keys.
+- **GabKit shape:** `hash(comptime profile, value: anytype, h: *Fnv1a_32)` walks `@typeInfo` fields. Profile
+  membership is a declaration on the type. The schema ID is a comptime `Sha256` over a signature built with
+  `@typeName`. The diagnostics become `@compileError`.
+- **Exact only in compat mode:** the C# type-name strings inside signatures (`global::System.Int32`), UTF-16
+  string framing, and ordinal UTF-16 key sorting.
+- **Used by:** GabCore itself only for `StateRandom`. Games use it for state fingerprints.
+
+---
+
+## B. Gameplay and numeric tier
+
+### B1. Stats — Port (M / L)
+
+- **Source:** `Stats/` (3,710: contracts 517, Burst store 1,738, managed store 1,455; +840 tests).
+- **What it does:**
+  - A struct-of-arrays store of per-entity stats, generic over byte enums for the stats (64 at most) and
+    lifetimes.
+  - Five modifier kinds, kept as running accumulators per (entity, stat):
+    `final = ((base + ΣBaseAdd) × ΠBaseMul + ΣFinalAdd) × ΠFinalMul`, where a live `Set` modifier overrides
+    everything.
+  - Generational entity and modifier handles, removal by source and by lifetime, request modifiers, synergy
+    providers, snapshots, bundles, and JSON persistence.
+- **GabKit shape:**
+  - `StatStore(comptime Stat: type, comptime Life: type)`, with counts taken from `@typeInfo`.
+  - Rows are `[]f32` slices. Recompute is a plain loop over a dirty `u64` mask using `@ctz`.
+  - Request modifiers and synergy providers are interface structs (function pointers plus context).
+  - Persistence uses a GabKit format (binary, or JSON with Zig float formatting).
+- **Goldens:** `NumericStores/Tests` holds native traces (52 + 25 + 256 stress steps from an LCG with seed 937)
+  with IEEE bit patterns and exact persisted JSON. The trace drivers are small enough to rewrite in Zig.
+- **Exact only in compat mode:**
+  - The incremental accumulator history: removing a `FinalMul` of 0 leaves the product at 0.
+  - The set-head priority and insertion-sequence rules.
+  - LIFO free lists.
+  - The source multimap's reversal when its capacity doubles, which changes slot reuse and float subtraction
+    order.
+  - .NET `"G9"` float text in persisted JSON.
+  - The order .NET's unstable `List.Sort` gives request modifiers with equal priority.
+- **Used by:** resss02 (hero and party stats).
+
+### B2. Resources — Port (S)
+
+- **Source:** `Resources/` (633, +322 tests). One float per (entity, resource) with generational handles.
+  `Apply(delta|set, floor, cap)` clamps and reports signed overflow. `Clone` and `MergeFrom` copy between a run
+  store and a battle store.
+- **GabKit shape:** a comptime-enum struct holding `[]f32`, a generation array, a `std.DynamicBitSet` and a free
+  list. About 150 lines of logic. The `resources.*` traces in `native-golden.json` are ready-made goldens.
+- **Used by:** resss02 (currency store with cap, floor and overflow checks).
+
+### B3. AttributeSystems v1 — Drop
+
+- **Source:** `AttributeSystems/` (547). The legacy stat model, superseded by B1, with ordering quirks that
+  depend on .NET's introsort.
+- **Port it only if** a game's saved data still uses v1.
+
+### B4. RandomGenerators — Port (M)
+
+- **Source:** `RandomGenerators/` (1,760, +201 tests, `golden.json` with 10 scenarios).
+- **What it does:**
+  - **Weighted pick**: a roulette wheel with exclusion, multipliers and converters, in about 20 overloads across
+    four RNG backends.
+  - **Unstable weights**: after each pick, `w[picked] -= factor`, and the removed weight is redistributed to the
+    other keys in proportion.
+  - **Poisson-disc sampling and a spatial grid.**
+  - **`CyclicRandomizer`**: rate × cycles, plus jitter, rounded to an integer amount.
+- **GabKit shape:**
+  - One generic `pick(weights: []const f32, rng: *Rng, exclude: ?ExcludeFn) ?usize` replaces the overload
+    matrix.
+  - One `UnstableWeightPool(comptime Key)`.
+  - The cyclic amount function.
+  - Poisson sampling and the grid move into a separate `rng.spatial` module, because transcendental results are
+    not bit-exact across hosts.
+  - Only GabKit's RNG backend exists. `UnityEngine.Random` cannot be reproduced, and the sim must never have
+    used it.
+- **Fix, don't port:** `StageEventUnstableWeightSystem.ChangeWeight` looks up the same key on every iteration,
+  so it only ever subtracts and never redistributes.
+- **Exact only in compat mode:** Unity.Mathematics' xorshift32 `Random` (seed 0 rejected, one advance on
+  construction, `NextFloat` bit trick); verify it against the package source. Also the inclusive-max float range
+  and the tail-index edge case with exclusions.
+- **Used by:** resss02 (loot and recruit tables), and snkrx indirectly through `StateRandom` draws.
+
+### B5. StageEventSystems — Redesign (S–M)
+
+- **Source:** `StageEventSystems/` (699, +131 tests, `golden.json`). A roguelike route generator:
+  - per stage it refreshes three unstable-weight pools (event group, fortune, event type);
+  - it rolls group → fortune (only for the Fortune group) → type, with a filter;
+  - it shifts the weights afterwards.
+
+  It is built as an async hierarchical state machine with template-method hooks.
+- **GabKit shape:** one synchronous `select(pools, *Rng, factory, stage) Event` built on B4's pools. The
+  persistence hooks become an interface struct. Inheritance and async disappear.
+- **Used by:** neither consumer today. It's a candidate for roguelike modes.
+
+### B6. StateMachine — Redesign (S–M)
+
+- **Source:** `StateMachine/` (322, +76 tests, `golden.json` with 6 modes). `AsyncHierarchyStateMachine`:
+  sub-states keyed by C# `Type`, the first sub-state is the default, integer triggers walk down the active chain
+  and then escalate to the root, and enter/exit are async with cancellation.
+- **GabKit shape:** a tick-driven hierarchical state machine:
+  - states are a comptime enum;
+  - transitions are a comptime table;
+  - a trigger escalates up the parent chain;
+  - enter and exit run synchronously in a fixed order: child exit, then `onExit`; `entering`, then child enter,
+    then `onEntered`.
+
+  Work that needs I/O becomes an explicit `loading` state that polls an I/O ticket each tick. The golden modes
+  for normal transitions and self-triggers still apply. The async-interlock modes (pending enter, cancelled
+  enter) have no equivalent.
+- **Used by:** resss02 (app shell and battle phases).
+
+### B7. Sequencing + ClipDataGenerator — Port subset (M / L)
+
+- **Source:** `Sequencing/` (1,617, +1,008 tests) and the `ClipDataGenerator` Roslyn generator (442).
+- **Parts and verdicts:**
+  - **Columnar** (`[ColumnarStore]`, `Column<T>`): struct-of-arrays stores with windowed ranges. Becomes
+    `std.MultiArrayList(T)` plus `{start, len}` windows (S). snkrx uses only the attribute, on `SimEvent`.
+  - **Recording**: a versioned binary envelope with a header, length-prefixed columns, ordered replay chunks and
+    a migration chain. Becomes GabKit's own recording format with a schema hash per version (M). Compatibility
+    with the MemoryPack header encoding and raw CLR layout is L, and needs C#-captured byte fixtures first,
+    because none are checked in.
+  - **Timeline kernel**: Append/Join groups awaited with `WhenAll`. This is presentation, so it goes to the host.
+    The pure part of resss02's design, `ClipScheduler` (beats in, clip rows out, no clock), can live in GabKit so
+    every host gets the same ordering.
+  - **SpeedUpGovernor**: a time-scale formula (t³ bonus between 30 and 45 s, then +0.5 per 30 s, capped at 9).
+    Port it (S); `governor-golden.json` holds float bits.
+  - **Editor schema lock**: becomes a build step that compares comptime-computed hashes with a lock file.
+- **Used by:** resss02 (time-scale owner, playback ordering) and snkrx (one attribute).
+
+### B8. CardHand — Optional (S model / M full)
+
+- **Source:** `CardHand/` (2,050, +705 tests, three golden files). It has a hand model (an ordered list with
+  recycled view IDs and slot flags), fan/row Bézier layout, hit-testing, an eased pose simulation, and
+  drag-and-drop interaction.
+- **GabKit shape:** the `Hand` model is a fixed-capacity struct (S) and counts as rules. Layout, motion and
+  interaction are presentation policy (optional `ui_policy`, M).
+- **Used by:** neither consumer today.
+
+### B9. Badges + Trie — Port (S–M)
+
+- **Source:** `Badges/` (856) plus `Core/GBadgeNotification/Trie` (881); goldens for both.
+- **What it does:** red-dot counters in a trie keyed by `|`-separated paths. A leaf update recomputes its
+  ancestors: a `Multiple` node adds its children's counts, a `Single` node counts 1 if its count is above 0.
+  Each change publishes a message, from the leaf up to the root.
+- **GabKit shape:** nodes stored in an arena (`std.ArrayList(Node)`) with children in a
+  `std.StringArrayHashMapUnmanaged`. Changes go into the world's event buffer instead of a static pub/sub. The
+  host reads the counts as a view.
+- **Exact only in compat mode:** child order follows .NET `Dictionary` enumeration, where a removed slot is
+  reused. The quirks that `Remove` clears a node without detaching it, and that bulk updates are not clamped
+  while single updates are, are also observable.
+- **Used by:** resss02 (red dots on station icons).
+
+---
+
+## C. Data, config and persistence tier
+
+### C1. Config blob runtime — Port (S–M / M)
+
+- **Source:** the runtime half of `Configuration/Data` (761 lines in total: `ConfigBlobReader`,
+  `ConfigColumn<T>`, `IndexStrategy`), `Core/Configuration/Runtime` (357: `IConfigSource`,
+  `TypedConfigRegistry`) and `Core/GConst/Runtime` (63: `GConstPool`, `GConstBlobSource`).
+- **What it does:**
+  - Loads baked binary tables once and reads columns zero-copy.
+  - Key lookup follows a bake-time index plan: Linear, Sequential, Range blocks or Dictionary.
+  - A registry tracks each config's content version (FNV-1a 64 over the blob), suspends and resumes reloads,
+    and computes an order-independent `AggregateVersion` (XOR of `fmix64` per entry) that replays stamp.
+- **GabKit shape:**
+  - A **GabKit blob v1** format: a header (magic, format version, schema hash, index plan), then explicitly
+    laid-out columns. Columns are `extern struct` or primitive arrays, aligned and padded on purpose, never
+    "whatever the CLR did".
+  - Blob bytes come from the host (`gk_config_load_bytes`, because packaged assets) or from `std.Io` files.
+  - The registry is a struct in `gk_runtime`.
+- **Exact only in compat mode:** reading GabCore TSCB v3 blobs, which hold column-major raw CLR managed layout
+  (padding, 1-byte bool, 2-byte char). The reader must mirror each schema's CLR layout. Simpler: re-bake the
+  JSON sources with C2.
+- **Used by:** snkrx (13 baked tables behind every game number) and resss02.
+
+### C2. TypedConfig (baker + generator) — Redesign (L / XL)
+
+- **Source:**
+  - `Configuration/Authoring` (8,076, mostly the reflection-driven `TypedConfigBaker`).
+  - The TypedConfig Roslyn generator (2,470, +601 tests).
+  - Editor frontends in `Core/Configuration` (about 2,400).
+- **What it does:**
+  - **Input:** a schema struct per table plus JSON or CSV rows.
+  - **Validation:** case-insensitive duplicate detection, key checks, optional fields, child tables, jagged
+    lists, constructor-call cells like `"CT(…)"`, a string pool, asset keys, and type bindings.
+  - **Output:** a baked blob, plus generated C# accessors (`XxxTable.At(i)`, `Get(key)`, views, overrides).
+- **GabKit shape:**
+  - **Schema** is a Zig struct.
+  - **`config.Table(Schema, .{ .key = .id, .index = .auto })`** builds the accessors at comptime, and the
+    schema hash is computed at comptime.
+  - **`tools/bake`** is a Zig CLI that reads the JSON/CSV sources against the same comptime schema descriptors,
+    validates them and writes blob v1. The baker and runtime share one schema definition, so the duplicated
+    hash code goes away.
+  - **Strings** are `StrRef`s into the pool. Keys and cross-table references become row ids or generated enums at
+    bake time (A5), so a typical row has no runtime string at all.
+  - **Port first:** the core features (scalar columns, key index plan, string pool, child tables). Views,
+    constructor cells and overrides come when a game needs them.
+- **Exact only in compat mode:** byte-identical TSCB blobs and UTF-16 FNV schema hashes using C# type names.
+  This is the XL part, and it isn't needed if a game re-bakes its sources.
+- **Used by:** snkrx (tables plus the `DataBake` tool) and resss02.
+
+### C3. GConst — Redesign (M / M–L)
+
+- **Source:**
+  - `Core/GConst` editor bakers and watchers (1,387).
+  - The inference, lock and baker code in Authoring.
+  - The GConst Roslyn generator (1,260, +2,294 tests including parity goldens).
+- **What it does:**
+  - Turns game-constant JSON (`M01001.SummonID`, `M01001.At(rank).Amount`) into a schema lock and a small blob.
+  - Generates typed accessors that read the blob at constant offsets.
+  - A value edit re-bakes about 3 KB and hot-reloads; only a shape change recompiles.
+- **GabKit shape:**
+  - A build step parses the constants JSON (`std.json`) and emits a `.zig` file of typed accessors with
+    constant offsets, plus the schema lock.
+  - The values stay in a blob, so a value edit still hot-reloads without recompiling.
+- **Exact only in compat mode:** GCST v1 layout, the lock JSON shape, and FNV-over-UTF-16 schema hashes.
+- **Used by:** snkrx and resss02 (`Engine.Battle.TickHz` and every tunable).
+
+### C4. LiveApply — Port later (M)
+
+- **Source:** `Configuration/LiveApply` (1,065, +821 tests). A development-only loopback TCP protocol. The tool
+  sends `<id>\t<sha256>\n` and the running game reloads that config from its own source, checks the hash and
+  schema, then acks or rejects.
+- **GabKit shape:** a `std.Io.net` listener inside the runtime (development builds only), feeding the C1
+  registry. It is real I/O, so async is fine here.
+- **Used by:** resss02's hot-reload workflow.
+
+### C5. ConfigWorkbench — Later (L)
+
+- **Source:** `tools~/ConfigWorkbench` (2,079, +1,976 tests). A net9 app (raylib + ImGui) that compiles schemas
+  with bundled Roslyn so the reflection baker runs outside Unity.
+- **GabKit shape:** in Zig the Roslyn step disappears, because the tool links the baker and the schemas
+  directly. Rebuild it only when hand-editing JSON stops being enough.
+
+### C6. TypeBinder — Comptime (S–M)
+
+- **Source:** the `TypeBinderAnalyzer` generator plus runtime (1,245, +495 tests). It builds a registry per
+  `[BindedType]` interface, mapping a string, int or enum key to its implementation. Int keys go through a
+  derived block table (runs of consecutive keys) with a dictionary fallback.
+- **GabKit shape:**
+  - `Registry(Interface, .{ BehaviourA, BehaviourB, … })` at comptime. Each behaviour declares
+    `pub const key = …`.
+  - Duplicate keys are a `@compileError`. The block table is built at comptime, and `@Type` can produce the
+    key enum.
+  - Dispatch goes through a tagged union or a vtable array.
+- **Why it matters:** this is how content behaviours (perks, skills, enemies) get selected from config rows, so
+  every game needs it early.
+- **Used by:** snkrx (96 `[TypeBindingId]` behaviour classes) and resss02.
+
+### C7. DataGenerator (`[GenerateMerge]`) — Comptime (S)
+
+- **Source:** `Analyzer/Project~/DataGenerator` (709). Generates field-wise merges (Sum saturating, Max, Min,
+  Last) plus `Clear`/`Clone`.
+- **GabKit shape:** one generic `merge(T, a, b) T` with per-field strategy declared on the type. Saturating sum
+  is `+|`.
+
+### C8. Runestone (save migration) — Redesign (L / +L)
+
+- **Source:** the generator (1,151, +940 tests) plus the runtime (2,960):
+  - **envelope**: `{schemaVersion, createdWithBuild, lastWrittenUtc, modules:{id:{version, data}}}`;
+  - **migrations**: step-wise, v(n) to v(n+1), per module;
+  - declarative rename/move/remove/default plans and custom steps;
+  - validation and repair, quarantine of corrupt saves, telemetry;
+  - local/remote merge policies;
+  - a committed `save_schema.lock.json` with a SHA-256 shape hash that fails the build when a shape changes
+    without a version bump.
+- **GabKit shape:**
+  - **Envelope:** `std.json` (scanner, with the raw slice of `data` captured).
+  - **Migrations:** Zig functions over `std.json.Value`, or over typed `ModuleV(n)` structs (open decision 3).
+  - **Shape and lock:** field collection and the shape hash at comptime; the lock check as a build step.
+  - **Store:** writes `<path>.tmp` then renames, through `std.Io`. A save is real I/O, so it is the clearest
+    legitimate use of async.
+  - **Order:** port the envelope, version chain and declarative plans first. Merge, quarantine and telemetry
+    come when a game has cloud saves.
+- **Exact only in compat mode:**
+  - System.Text.Json byte output (number formatting, escaping, `DateTimeOffset` text).
+  - The shape hash, which sorts paths with culture-sensitive ordering (not ordinal), so a Zig ordinal sort gives
+    different hashes.
+  - The C# type display strings in the lock.
+- **Used by:** snkrx (profile, run and settings saves; existing fixtures must keep loading) and resss02.
+
+### C9. Database / Rune (legacy saves) — Drop (– / M reader)
+
+- **Source:** `Database/Runtime` (1,823) and `Core/Database` (766). `Rune<T>` per-type static caches over
+  PlayerPrefs, Newtonsoft JSON with `TypeNameHandling.Auto` (`"$type": "Ns.Type, Assembly"`), optional ACTk
+  obfuscation, and a reflection getter/setter generator.
+- **Why it goes:** Runestone (C8) replaces it, and resss02's technical doc already says so. If a shipped Unity
+  game migrates to GabKit, write a one-time converter that maps `$type` strings to Zig tagged unions and decodes
+  the ACTk values (M), or migrate the saves once in C# before switching.
+
+### C10. QueuedCallbackGenerator — Drop
+
+- **Source:** 830 lines. Allocation-free queues of pending method calls with versioned handles, often draining
+  into UniTask.
+- **Why it goes:** the sim is synchronous and events go to the world's event buffer. If a deferred-call queue is
+  ever needed, `CallbackQueue(func)` is a short comptime generic.
+
+### C11. UiContract — Host
+
+- **Source:** 2,105 lines. It discovers UI screens and events by pattern-matching C# method bodies, then
+  generates a navigation graph and test drivers. It is tied to Unity uGUI conventions.
+- **Why it's host-side:** comptime cannot inspect function bodies, and UI belongs to the host. A host that wants
+  this declares its screens and events explicitly.
+
+### C12. Localization (GLocalizer + LocalizationGenerator) — Host / Optional (M)
+
+- **Source:** `Core/GLocalizer` (175) and the Lokate dynamic-string generator (1,276).
+- **Why it's host-side:** text is presentation, and the MonoGame host already plans its own Lokate string-table
+  runtime (resss02 T5).
+- **Optional:** a GabKit string catalog (load Lokate exports, pick a locale, fall back, substitute `{0}`) would
+  serve Zig hosts. It is new design, not a port. Game rules emit string IDs, never text.
+
+### C13. CodeGeneration emitters — Drop
+
+- **Source:** the deterministic text emitters that the `CodeGeneration` project builds: ConstGenerator,
+  InputActionConst, the GameVersion constant, GetSetGenerator and env baking.
+- **Replacement:** comptime or `build.zig` options. Nothing needs a separate emitter.
+
+---
+
+## D. Presentation policy (optional)
+
+These are not game rules, so by rule 1 a host could own them. They are worth porting only to make several hosts
+behave the same: MonoGame now, and a raylib Zig host later, which could use them directly. Most of them already
+have golden traces from GabCore's Wave 5 extraction.
+
+### D1. HostPolicies — Optional (S–M)
+
+- **Source:** `HostPolicies/Runtime` (about 1,373 lines, pure, with goldens; the spline and back-easing goldens
+  allow 2 ULP).
+- **Pieces:**
+  - **Input:** tap/swipe/drag classification.
+  - **Buttons:** `AdvanceButtonTiming` (hold progress, repeat threshold, interval decay floored at 0.05 s).
+  - **Layout math:** tooltip clamping and anchor flips, safe-area normalisation and simulated devices, the grid
+    cursor.
+  - **Navigation and resources:** navigation history and view stack, resource TTL/refcount policy.
+  - **Motion and audio math:** CatmullRom with constant-speed tables, back easing, projectile control points,
+    volume-to-dB with a −80 floor.
+  - **Legacy FSM.**
+- **GabKit shape:** `ui_policy` module. The pure functions and small state machines are exported as `gk_ui_*`.
+
+### D2–D7. Core runtime services, policy cores only
+
+| # | Source (size) | Portable core worth porting | Everything else |
+|---|---|---|---|
+| D2 | Navigation (1,487) | Switch/back commit and rollback, popup order, TTL eviction, as a state machine that issues load/show/hide ops for the host to perform | Host: views, prefabs, animation |
+| D3 | TooltipSystem (693) | Dismissal rules (`TooltipTurnOffType`, one-press suppression); placement is already in D1 | Host: popups, pooling |
+| D4 | GInputManager (498) | Press-snapshot state machine fed by down/up/position/time | Host: device sampling, UI raycasts |
+| D5 | Motion (619) | Ease functions and CatmullRom (in D1); a small GabKit tween core is new design (M) | Host: LitMotion bindings |
+| D6 | ResourceManager (1,964) | Keyed refcounts, label sets, allocator stack, TTL eviction with release events | Host: actual loading (ContentManager, `LoadTexture`) |
+| D7 | GParticle (1,861) | Generational lease pool with owner groups and stale-return guards. **Useful beyond particles**: it is the general entity/handle pool for the sim, so it belongs in `collections` | Host: GameObjects, visuals |
+
+---
+
+## E. Services (gated)
+
+GabCore's Wave 5 audit froze 36 files in `Core/Server`, `Core/IAP` and `Core/ADs/AppLovin` for a separate human
+security review (`docs/portability/human-security-review.md`). Open findings include:
+
+- **F1 CRIT:** Best HTTP does not validate TLS certificates.
+- **F3:** logout never revokes the 365-day token.
+- **F4:** there is no server proof that a rewarded ad was watched.
+- **F5:** Apple linking sends no nonce.
+- **F6:** receipts are logged, and the first account to submit a receipt claims it.
+
+Don't port these before that review lands, and port its fixes rather than the frozen code.
+
+### E1. Server / CAS auth — Gated (L)
+
+- **Source:** `Core/Server` (6,532: about 1.5k auth core, 2.8k AccountCenter UI, 2.2k transport).
+- **GabKit shape (after review):** a protocol core that does no I/O itself:
+  - GabKit builds request descriptors (route, headers, body) and interprets responses (`CasErr` mapping, session
+    changes, PKCE/state checks);
+  - the host, or GabKit's own `std.Io` HTTP client, performs the call;
+  - the credential store stays in the platform (Keychain, Keystore).
+
+  Using `std.http` with certificate validation would close F1 for native clients, but it adds a TLS stack to
+  review. The AccountCenter UI stays in the host.
+
+### E2. IAP (Purchasing) — Gated (M)
+
+- **Source:** `Core/IAP` (1,132).
+- **GabKit shape (after review):** the order coordinator as a state machine that does no I/O itself:
+  - order: pending → server validation → confirm → report;
+  - deferred orders are tracked by transaction id;
+  - invariant: the client never grants an entitlement itself.
+
+  Each host binds Play Billing or StoreKit and feeds store events in.
+
+### E3. Ads — Host
+
+- **Source:** `Core/ADs` (522). SDK glue with almost no policy. Reward trust belongs on the server (F4).
+
+---
+
+## Consumers
+
+| Needs | snkrx today (MonoGame + GabCore, `snkrx-deps`) | resss02 plan (technical doc §2.3) |
+|---|---|---|
+| Errors, hashing, bits | A1 | A1 |
+| RNG | A1 `StateRandom` (bit-exact replays, mid-run resume) | A1 + B4 (weighted loot/recruit) |
+| String keys | A5 `FixedString32Bytes` keys (→ baked row ids/enums) | baked row ids/enums, xxHash3 |
+| Numeric stores | – | B1 Stats, B2 Resources |
+| Config | C1 + C2 + C3 (13 tables, `GameData.Hash` folds every blob) | C1 + C2 + C3 + C4 |
+| Behaviour dispatch | C6 (96 behaviours) | C6 |
+| Saves | C8 (profile, run, settings; fixtures must load) | C8 |
+| Flow | – | B6 (app shell, battle phases), B7 (time scale, playback order) |
+| Meta UI state | – | B9 badges, A7 big numbers |
+| Presentation policy | – | D1 (view stack, safe area, tooltip clamp, input) |
+
+snkrx's own read of its usage (from its session, 2026-11-18): its sim uses `StateRandom`, `Result`, fixed-string
+keys, the TypedConfig runtime and TypeBinder, and all its content behaviours are C# classes that the sim calls
+through hooks. **Moving snkrx to GabKit means rewriting its `Logic`/`Meta` and every behaviour in Zig.** That is
+a game rewrite, not a library swap. Its pinned fight and run fingerprints would be re-pinned, unless C1, C2 and
+A1 are ported in compat mode.
+
+resss02 has no game code yet, so it can start on GabKit directly with native formats.
+
+---
+
+## Suggested waves
+
+This is a proposal to choose from, not a decision. Each wave ends with `zig build test` green and the C# smoke
+test (wave 1) still passing.
+
+1. **Kernel, and proof the boundary works.**
+   - Modules: A1 (status codes, RNG, FNV, bits, saturating math), D7's generational handle pool, B4 core
+     (weighted pick, unstable pool).
+   - The `abi/` skeleton and `tools/bindgen`.
+   - **Gate:** a MonoGame app on a real Android device calls the `.so` through generated `[LibraryImport]`
+     bindings and reads a GabKit-owned event buffer, and an iOS `.a` links in an Xcode build.
+2. **Numbers and data.** B2, B1, C1, C2 (core features), C3, C6, C7, A7 (`BigNumberVisualizer`). After this
+   wave a game can write its battle sim and content behaviours in Zig.
+3. **Flow and persistence.** B6, B9, C8 (envelope, versions, declarative migrations, `std.Io` store), B7
+   (columnar, recording, governor). B5 if a roguelike mode needs it.
+4. **Optional.** D1–D6 presentation policy, C4 LiveApply, C12 string catalog, C5 workbench, compat converters.
+5. **Gated.** E1 and E2, after the security review.
+
+## Open decisions
+
+1. **Compatibility policy.** Default: GabKit's own formats, with one-time converters (architecture §7).
+   Bit-exact compat is opt-in per module and roughly doubles the cost of A1, B1, C1–C3 and C8.
+2. **RNG algorithm.** Port .NET's Knuth subtractive generator (GabCore parity, 56-int state), or pick a small
+   modern generator (for example xoshiro256 or PCG) copied into GabKit with a fixed `extern struct` state.
+   Recommendation: a modern one, unless snkrx replays must carry over.
+3. **Save representation.** Migrations over `std.json.Value` trees (flexible, closest to Runestone), or typed
+   `ModuleV(n)` structs with conversion functions (type-checked, more code per version).
+4. **Is presentation policy in scope?** Section D only pays off with more than one host. Without a raylib host
+   planned, it can wait.
+5. **Zig pin.** 0.17.1 now. Decide whether GabKit follows each Zig release or pins per game, since std APIs
+   still change between minor versions.

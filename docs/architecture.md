@@ -1,0 +1,193 @@
+# GabKit architecture
+
+GabKit is a Zig rewrite of Hexpion's C# framework GabCore. It is not a port of GabCore's shape: GabCore exists to
+make C# behave like a data-oriented engine inside Unity, and much of it disappears in a native language. This
+document fixes the rules that every module follows. [port-catalog.md](port-catalog.md) applies them to each
+GabCore system.
+
+Toolchain: **Zig 0.17.1** (installed at `~/.local/bin/zig`). Every std API named here was checked against the
+0.17.1 standard library. Zig is pre-1.0, so re-check when the pin moves.
+
+## 1. Two rules
+
+1. **All game logic is Zig.** The sim, meta progression, content behaviours (perks, skills, enemies, rules),
+   config tables, saves and RNG live in GabKit or in the game's own Zig code built on it. No game rule stays in
+   the host language.
+2. **Async is for I/O only.** Zig's `std.Io` (`io.async`, `io.concurrent`, `Future.await`/`cancel`, `Io.Group`)
+   is used for loading resources, reading and writing saves, and network calls. State machines, battle flow,
+   timelines and stage flow are synchronous and driven by ticks. Nothing is ported from C#'s
+   UniTask/`IAsyncInitializable` patterns.
+
+## 2. Layers
+
+```text
+ Game (Zig)           rules, content behaviours, schemas, balance       ← per game, e.g. resss02-core
+   │
+ GabKit (Zig)         foundation, rng, numeric stores, config, save,    ← this repo, game-agnostic
+   │                  flow, ui-policy, boundary helpers
+   │  C ABI (generated header + bindings)
+   ▼
+ Host                 rendering, audio playback, input sampling,        ← MonoGame/C#, raylib/Zig, …
+                      platform SDKs (IAP, ads, sign-in UI), packaged asset bytes
+```
+
+- **The game and GabKit compile into one native library** per platform: an Android `.so` per ABI, an iOS static
+  `.a`, and a desktop `.so`/`.dll`/`.dylib`. The host links one library.
+- **A Zig host (raylib) calls GabKit directly** as a Zig package, with no C ABI in between. The C ABI exists for
+  hosts in other languages.
+- **Game rules depend only on GabKit and std**, never on the host. A test asserts that the rules build and run
+  headless (`zig build test`) with no host present. This is the same rule as resss02's G2.
+
+## 3. The host boundary
+
+Rules run inside GabKit, so the boundary is narrow and coarse-grained: **commands in, events and views out.**
+Calls are per tick or per user action, never per stat read or per RNG draw.
+
+| Direction | Shape | Example |
+|---|---|---|
+| Lifecycle | `gk_world_create(const gk_config*) → gk_world*`, `gk_world_destroy` | one world per save slot |
+| Commands in | `gk_world_submit(world, const gk_cmd* cmds, u32 count)` | tap ability, equip item, set speed |
+| Time | `gk_world_step(world, u32 ticks)` | the host converts frame time to whole ticks |
+| Events out | `gk_world_events(world, const gk_event** out, u32* count)` | beats: damage, death, loot. Valid until the next step |
+| Views out | `gk_world_view_<name>(world, gk_<name>_view* out)` | hero list, currencies, forge queue |
+| I/O | `gk_io_*` tickets, see §5 | load config, save, load save |
+
+Rules for every exported function:
+
+- **Plain data only.** Use integers, `f32`/`f64`, `extern struct` (C layout), pointer plus length, and opaque
+  handles. `bool` crosses as `u8`. Strings are UTF-8 pointer plus length, never null-terminated by contract.
+- **Errors are `i32` codes** (`gk_status`), with optional detail fetched through `gk_last_error(world, buf, len)`.
+  No Zig error union, slice or allocator crosses the boundary.
+- **Ownership is explicit.** GabKit-owned memory (events, views, config bytes) stays valid until a documented
+  point, such as the next `step` or the next reload. The host copies it if it needs it longer. Host-owned input
+  buffers are read during the call only.
+- **Handles are `u64`** holding `{index: u32, generation: u32}`, so a stale handle is detected, not dereferenced.
+- **No global state.** Everything hangs off a `gk_world` or `gk_runtime` context created with the host's
+  allocator choice. Two worlds can coexist (a battle preview next to the real run).
+- **One thread per world.** A world is not thread-safe; the host calls it from one thread. I/O completion is
+  delivered through polling, not callbacks onto the host's threads.
+- **Callbacks are rare.** Rules never call the host. The only callbacks are platform services the core cannot
+  reach itself, for example "read packaged asset bytes" on Android (§5).
+
+### Generated bindings, never hand-written
+
+A build step (`zig build bindings`) runs a small Zig program that `@import`s the ABI module, walks
+`@typeInfo` of every exported declaration, and writes:
+
+- `gabkit.h` for C hosts and as documentation;
+- `GabKit.g.cs` for C# hosts: `[LibraryImport("gabkit")]` declarations, `[StructLayout(LayoutKind.Sequential)]`
+  mirrors of every `extern struct`, enums with explicit values, and `delegate* unmanaged` callback types.
+
+Zig's own C-header emission is not used; it is unreliable in current releases.
+
+### MonoGame host (C#)
+
+- **Loading the library:**
+  - Desktop: native assets under `runtimes/<rid>/native/`.
+  - Android: one `.so` per ABI (`arm64-v8a` required; `armeabi-v7a` and `x86_64` for older devices and
+    emulators) packed through `AndroidNativeLibrary` items.
+  - iOS: static link, so imports resolve against `__Internal`.
+- **Calling:** `[LibraryImport]` is source-generated and works under NativeAOT/trimming. Never use `[DllImport]`
+  with marshalling, because hidden marshalling allocates.
+- **Reading events and views:** read GabKit-owned buffers through `unsafe` pointers or `ReadOnlySpan<T>` over
+  them. No copying is needed until the C# side keeps data past the next step.
+- **What C# still does:** rendering, Gum UI, animation playback (driven by events), audio, input sampling,
+  platform SDK bindings. It never computes a game number.
+
+## 4. Determinism
+
+Battle results are verified by the server and replayed by clients. GabKit therefore guarantees:
+
+- **The sim never reads a wall clock, the filesystem, or unordered iteration.** Time is `step(ticks)`. Iteration
+  over hash maps uses insertion-ordered maps (`std.ArrayHashMap`) or sorted keys.
+- **Floats stay strict.** Zig's default float mode is strict IEEE; sim code never uses
+  `@setFloatMode(.optimized)` and calls `@mulAdd` only where both client and verifier do. CI runs the golden
+  tests on x86_64 and aarch64.
+- **RNG is GabKit's own seeded generator**, with its state serialisable and restorable mid-run. Draw order is
+  part of the contract; changing it is a versioned format change.
+- **Hashes are fixed algorithms:** `std.hash.Fnv1a_32`/`Fnv1a_64` and `std.hash.XxHash3` for content and state
+  fingerprints, `std.crypto.hash.sha2.Sha256` for schema locks.
+- **The same code verifies on the server.** The Rust server links the GabKit-built static library (C ABI from
+  `build.rs`) and runs the same `step`, so verification is the client code, not a re-implementation.
+
+## 5. I/O and async
+
+- **One `std.Io` per runtime.** A library loaded by MonoGame has no Zig `main`, so `gk_runtime_create` builds its
+  own `std.Io.Threaded`. A Zig host passes its `Io` in instead.
+- **The sim never receives an `Io`.** Only the loader, the save store and the network client do. That keeps
+  determinism and headless tests trivial.
+- **Async calls become tickets at the boundary.** For example, `gk_save_write_begin(rt, slot, …) → ticket`, then
+  `gk_io_poll(rt, ticket) → pending | done | error`. Inside, the work runs as `io.async(...)`, its `Future` is held
+  by the ticket, and `cancel` maps to `Future.cancel`, which surfaces as `error.Canceled` at the next I/O call.
+- **Packaged assets are bytes the host provides.** Android packs assets inside the APK, where `std.Io` file
+  access cannot see them. The host reads them with its own API and passes bytes to `gk_config_load_bytes`.
+  Writable data (saves, caches) uses `std.Io` file I/O in the directory path the host passes at creation.
+- **Atomic writes:** write `<path>.tmp`, flush, then rename over the target (GabCore's `FileSaveStore`/
+  `ConfigOutputWriter` rule).
+
+## 6. Code generation: comptime first
+
+GabCore leans on Roslyn source generators because C# cannot inspect its own types at compile time. Zig can, so
+most generators become plain comptime functions:
+
+| GabCore generator | GabKit replacement |
+|---|---|
+| TypedConfig (typed tables over blobs) | `Table(Schema, opts)` built at comptime from a Zig struct, with field order and offsets from `@typeInfo`/`@offsetOf`; a baker CLI writes the blob |
+| GConst (constants from JSON) | Build step: parse the constants JSON with `std.json`, emit a `.zig` file of constants and offsets |
+| TypeBinder (key → behaviour) | Comptime registry over a tuple of behaviour types, checking duplicate keys with `@compileError`; dispatch through a tagged union or vtable array |
+| DataGenerator (`[GenerateMerge]`) | `merge(T, a, b)` iterating fields, with strategy declared on the type (`pub const merge = .{ .hp = .max }`) |
+| HashProfileGenerator | `hash(profile, value, *Hasher)` walking fields; schema id = comptime SHA-256 of the field signature |
+| ClipDataGenerator (`[ColumnarStore]`) | `std.MultiArrayList(T)` |
+| QueuedCallbackGenerator | `CallbackQueue(func)` deriving argument types from `@typeInfo(@TypeOf(func))` |
+| StaticCleanup | Gone. There are no hidden statics; state lives in contexts with `init`/`deinit` |
+| Runestone generator | Comptime field collection over save structs; the lock-file check runs as a build step |
+| UiContract | Not portable (it pattern-matches C# method bodies); replaced by declarative screen and event tables if needed |
+
+The only generated C# is the boundary binding (§3). C# never gets generated rule or config accessors, because C#
+never runs rules.
+
+## 7. Compatibility with GabCore data
+
+GabCore formats encode CLR details: managed struct padding in config blobs, UTF-16 schema hashes, Newtonsoft
+`$type` names, System.Text.Json number formatting, culture-sensitive sort in save shape hashes, and .NET's legacy
+`System.Random` algorithm in `StateRandom`. Matching them byte for byte is the most expensive part of every port.
+
+**Default: GabKit formats are their own.** They are little-endian, explicitly laid out, documented in this repo,
+and versioned. GabCore data enters through **one-time converters** (a CLI per format) when a game migrates.
+Bit-exact GabCore compatibility is opt-in per module, when a game needs live players' saves or pinned replays to
+carry over. The catalog lists the cost of that option for each module.
+
+## 8. Testing
+
+- **Goldens are the contract.** GabCore ships golden JSON for most portable modules (Foundation, RNG, stats,
+  resources, badges, state machine, governor, card hand, host policies). They hold IEEE bit patterns and exact
+  draw sequences. Each GabKit module either passes the matching golden (compatibility mode) or replaces it with
+  its own golden, which then becomes the contract.
+- `zig build test` runs every module's tests headless. CI adds an `aarch64` run (QEMU or a device) for the float
+  and RNG goldens.
+- **Boundary tests** call the built library through the generated C# bindings from a small .NET test project, so
+  layout drift between `extern struct` and C# struct is caught.
+
+## 9. Repository layout (planned)
+
+```text
+build.zig, build.zig.zon
+src/
+  root.zig              re-exports the modules below
+  foundation/           status codes, assert/log hooks, bits, saturating math
+  hash/                 fnv, xxhash3 wrappers, schema hashing
+  rng/                  GabKit PRNG, weighted pick, unstable weights, cyclic
+  collections/          generational handle pools (std covers lists, maps, bit sets)
+  numeric/              stats store, resource store
+  config/               blob format, reader, Table(Schema), string pool (StrRef → []const u8), registry, constants
+  save/                 envelope, migrations, stores (std.Io)
+  flow/                 tick-driven state machines, stage-event selection
+  sequencing/           SoA columns, recording
+  ui_policy/            input classification, button timing, tooltip/safe-area math, navigation history
+  abi/                  exported C functions (the only place `export fn` appears)
+tools/
+  bake/                 config baker CLI (JSON/CSV → blob)
+  bindgen/              gabkit.h + GabKit.g.cs generator
+  convert/              GabCore → GabKit format converters
+docs/
+```
