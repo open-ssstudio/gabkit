@@ -102,6 +102,26 @@ pub const Node = struct {
     h: f32 = 0,
 };
 
+/// Identifies what a layout was computed from: the tree revision and the canvas size. Equal keys mean equal
+/// geometry, so `emit.Cache` reuses its draw list while the key holds.
+pub const LayoutKey = struct {
+    rev: u64,
+    w: f32,
+    h: f32,
+
+    pub fn eql(a: LayoutKey, b: LayoutKey) bool {
+        return a.rev == b.rev and a.w == b.w and a.h == b.h;
+    }
+};
+
+/// Revisions come from one process-wide counter, so two trees never share one and a cache can follow a host that
+/// switches trees.
+var next_rev: std.atomic.Value(u64) = .init(1);
+
+fn nextRev() u64 {
+    return next_rev.fetchAdd(1, .monotonic);
+}
+
 pub const Tree = struct {
     gpa: Allocator,
     data: *const data.Data,
@@ -114,6 +134,11 @@ pub const Tree = struct {
     nodes: u32 = 0,
     depth: u16 = 0,
     state_depth: u8 = 0,
+    /// Changes on every write through `set`, `setState`, `setEnabled` or `touch`. A host that writes `Node.p`
+    /// directly calls `touch` afterwards.
+    rev: u64,
+    /// Set by `layout.layout`; null until the first layout.
+    layout_key: ?LayoutKey = null,
 
     const max_nodes = 1 << 20;
     const max_depth = 256;
@@ -124,7 +149,7 @@ pub const Tree = struct {
     pub fn init(gpa: Allocator, d: *const data.Data, element: []const u8) Error!*Tree {
         const t = try gpa.create(Tree);
         errdefer gpa.destroy(t);
-        t.* = .{ .gpa = gpa, .data = d, .arena = .init(gpa), .scratch = .init(gpa), .root = undefined };
+        t.* = .{ .gpa = gpa, .data = d, .arena = .init(gpa), .scratch = .init(gpa), .root = undefined, .rev = nextRev() };
         errdefer t.arena.deinit();
         errdefer t.scratch.deinit();
         const ei = d.findElement(element) orelse return error.UnknownElement;
@@ -133,6 +158,18 @@ pub const Tree = struct {
         for (d.fonts, 0..) |f, i| try t.font_index.put(a, f.name, @intCast(i));
         t.root = try t.instantiate(ei, element);
         return t;
+    }
+
+    /// Marks the tree changed. `set`, `setState` and `setEnabled` call it; call it after writing `Node.p`
+    /// directly, then lay out again before emitting.
+    pub fn touch(t: *Tree) void {
+        t.rev = nextRev();
+    }
+
+    /// True when the last layout used the current revision (no change since).
+    pub fn isLaidOut(t: *const Tree) bool {
+        const k = t.layout_key orelse return false;
+        return k.rev == t.rev;
     }
 
     pub fn deinit(t: *Tree) void {
@@ -200,6 +237,7 @@ pub const Tree = struct {
         const np = if (parent_name.len == 0) n else findInst(n, parent_name) orelse return error.UnknownInstance;
         var up: ?*Node = np;
         while (up) |a| : (up = a.parent) if (a == child) return error.Cyclic;
+        t.touch();
         if (child.parent) |op| {
             for (op.children.items, 0..) |c, i| if (c == child) {
                 _ = op.children.orderedRemove(i);
@@ -255,6 +293,7 @@ pub const Tree = struct {
     /// expose, `Inst.Var` routes to a child, `<Category>State` applies a state, anything else is a property.
     pub fn set(t: *Tree, n: *Node, name: []const u8, value: data.Value) Error!void {
         if (value == .none) return;
+        t.touch();
         if (t.findExposure(n.elem, name)) |x| {
             const c = findInst(n, x.inst) orelse return error.UnknownInstance;
             return t.set(c, x.var_name, value);
@@ -273,6 +312,7 @@ pub const Tree = struct {
 
     /// Applies the state `state` of `category` (empty category: an uncategorized state) to `n`.
     pub fn setState(t: *Tree, n: *Node, category: []const u8, state: []const u8) Error!void {
+        t.touch();
         var saw_cat = false;
         const found = try t.applyCategoryState(n, n.elem, category, state, &saw_cat);
         if (!found) return if (saw_cat) error.UnknownState else error.UnknownCategory;
@@ -297,6 +337,7 @@ pub const Tree = struct {
     /// behavior of the element (`ButtonBehavior` -> `ButtonCategory`). Elements without a matching state are
     /// unaffected, as in Forms.
     pub fn setEnabled(t: *Tree, n: *Node, enabled: bool) Error!void {
+        t.touch();
         n.p.enabled = enabled;
         const state = if (enabled) "Enabled" else "Disabled";
         var ei: ?u32 = n.elem;

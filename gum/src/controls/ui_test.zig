@@ -695,3 +695,27 @@ test "multi-pointer: a second pointer cannot drive, stop or fling a scroll held 
     try u.step(0.5);
     try t_.expectEqual(moving, u.scrollOffset(v_).?.y);
 }
+
+// ── draw list cache ──────────────────────────────────────────────────────────────────────────
+
+test "cache: control states and scrolling re-emit, idle steps and still pointers do not" {
+    const emit = @import("../emit.zig");
+    var fx = Fixture.init(t_.allocator);
+    defer fx.deinit();
+    const s = try setup(&fx, &.{.{ .name = "V", .base = e_scroll, .vars = &.{ .{ "X", vf(10) }, .{ "Y", vf(10) } } }}, .{});
+    defer s.t.deinit();
+    defer s.u.deinit();
+    const u = s.u;
+    const v_ = s.t.find("V").?;
+    var c = emit.Cache.init(t_.allocator);
+    defer c.deinit();
+    try t_.expect((try c.get(s.t)).changed);
+    try u.step(1.0 / 60.0);
+    try t_.expect(!(try c.get(s.t)).changed);
+    try u.scrollTo(v_, 0, 120);
+    const f = try c.get(s.t);
+    try t_.expect(f.changed);
+    try t_.expect(s.t.isLaidOut());
+    try u.scrollTo(v_, 0, 120);
+    try t_.expect(!(try c.get(s.t)).changed);
+}

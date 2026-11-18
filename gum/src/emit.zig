@@ -169,3 +169,49 @@ pub fn emit(t: *Tree, a: Allocator) Error!draw.CommandList {
     try e.walk(t.root, abs.x, abs.y);
     return .{ .textures = e.textures.items, .commands = e.cmds.items };
 }
+
+/// The last emitted draw list, kept until the tree changes. Emission walks every node and re-measures and wraps
+/// every text, so a host that draws each frame pays it only on frames after a change (a state, a variable, a
+/// scroll, a canvas resize), like uGUI's cached canvas mesh. Keyed on `Tree.layout_key`: the revision and the
+/// canvas size of the last layout, so one cache may follow a host that switches between trees.
+pub const Cache = struct {
+    arena: std.heap.ArenaAllocator,
+    list: draw.CommandList = .{ .textures = &.{}, .commands = &.{} },
+    key: ?tree.LayoutKey = null,
+    /// Emissions so far; a cache hit leaves it unchanged.
+    rebuilds: u64 = 0,
+
+    pub const Frame = struct {
+        list: draw.CommandList,
+        /// False when `list` is the same as the previous call's: a host with nothing else moving may skip drawing.
+        changed: bool,
+    };
+
+    pub fn init(gpa: Allocator) Cache {
+        return .{ .arena = .init(gpa) };
+    }
+
+    pub fn deinit(c: *Cache) void {
+        c.arena.deinit();
+    }
+
+    /// Forgets the list; the next `get` emits.
+    pub fn invalidate(c: *Cache) void {
+        c.key = null;
+    }
+
+    /// The draw list of `t`, emitted again only when `t` was laid out from a different revision or canvas size
+    /// than the cached list. The tree must be laid out after its last change (`controls.Ui` does it; otherwise
+    /// `layout.ensure`). The list stays valid until the next `get` that returns `changed`, or `deinit`.
+    pub fn get(c: *Cache, t: *Tree) Error!Frame {
+        std.debug.assert(t.isLaidOut()); // lay out after every change, or the list would use stale geometry
+        const key = t.layout_key;
+        if (key) |k| if (c.key) |old| if (old.eql(k)) return .{ .list = c.list, .changed = false };
+        c.key = null;
+        _ = c.arena.reset(.retain_capacity);
+        c.list = try emit(t, c.arena.allocator());
+        c.rebuilds += 1;
+        if (t.isLaidOut()) c.key = key;
+        return .{ .list = c.list, .changed = true };
+    }
+};

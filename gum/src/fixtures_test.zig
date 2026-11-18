@@ -293,3 +293,74 @@ test "degenerate texture scales and sizes never panic in emit" {
         _ = try emit.emit(t, out.allocator());
     }
 }
+
+// ── draw list cache ──────────────────────────────────────────────────────────────────────────
+
+test "cache: reuses the list until the tree changes, re-emits after a change and a new layout" {
+    var fx = Fixture.init(std.testing.allocator);
+    defer fx.deinit();
+    const t = try run(&fx, &.{
+        .{ .name = "A", .base = Fixture.sprite, .vars = &.{.{ "SourceFile", vs("Kit/t.png") }} },
+        .{ .name = "L", .base = Fixture.text, .vars = &.{.{ "Text", vs("AB") }} },
+    });
+    defer t.deinit();
+    var c = emit.Cache.init(std.testing.allocator);
+    defer c.deinit();
+
+    const f1 = try c.get(t);
+    try std.testing.expect(f1.changed);
+    try std.testing.expectEqual(@as(usize, 3), f1.list.commands.len); // sprite + 2 glyphs
+    const f2 = try c.get(t);
+    try std.testing.expect(!f2.changed);
+    try std.testing.expectEqual(f1.list.commands.ptr, f2.list.commands.ptr);
+    try std.testing.expectEqual(@as(u64, 1), c.rebuilds);
+
+    // laying out again with nothing changed keeps the list
+    try layout.layout(t, 540, 960);
+    try std.testing.expect(!(try c.get(t)).changed);
+    try std.testing.expect(!try layout.ensure(t, 540, 960));
+
+    // a variable write invalidates; the new list reflects it
+    try t.set(t.find("A").?, "Visible", vb(false));
+    try std.testing.expect(!t.isLaidOut());
+    try std.testing.expect(try layout.ensure(t, 540, 960));
+    const f3 = try c.get(t);
+    try std.testing.expect(f3.changed);
+    try std.testing.expectEqual(@as(usize, 2), f3.list.commands.len);
+
+    // the same edit through emit() gives the same commands
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const fresh = try emit.emit(t, arena.allocator());
+    try std.testing.expectEqualSlices(draw.Command, fresh.commands, f3.list.commands);
+
+    // a direct Node.p write needs touch()
+    t.find("A").?.p.visible = true;
+    t.touch();
+    _ = try layout.ensure(t, 540, 960);
+    try std.testing.expectEqual(@as(usize, 3), (try c.get(t)).list.commands.len);
+
+    // a canvas resize re-emits
+    _ = try layout.ensure(t, 720, 1600);
+    try std.testing.expect((try c.get(t)).changed);
+    try std.testing.expectEqual(@as(u64, 4), c.rebuilds);
+}
+
+test "cache: one cache following two trees re-emits on each switch" {
+    var fx = Fixture.init(std.testing.allocator);
+    defer fx.deinit();
+    const a = try run(&fx, &.{.{ .name = "A", .base = Fixture.sprite, .vars = &.{.{ "SourceFile", vs("Kit/t.png") }} }});
+    defer a.deinit();
+    const b = try Tree.init(std.testing.allocator, &fx.d, "S");
+    defer b.deinit();
+    try b.set(b.find("A").?, "X", vf(40));
+    try layout.layout(b, 540, 960);
+    var c = emit.Cache.init(std.testing.allocator);
+    defer c.deinit();
+    const fa = try c.get(a);
+    try std.testing.expectEqual(@as(f32, 0), fa.list.commands[0].quad.dst.x);
+    const fb = try c.get(b);
+    try std.testing.expect(fb.changed);
+    try std.testing.expectEqual(@as(f32, 40), fb.list.commands[0].quad.dst.x);
+    try std.testing.expect((try c.get(a)).changed);
+}

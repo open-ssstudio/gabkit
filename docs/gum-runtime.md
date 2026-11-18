@@ -23,7 +23,7 @@ Only loading and drawing move to Zig.
 | Baker | `src/bake.zig`, `src/project.zig`, `src/xml.zig`, CLI `gum-bake` | Reads the project at build time and writes one binary (`src/data.zig`, format v1): elements, states and categories, exposed variables, behaviours, texture and font tables. Fails on any variable the runtime cannot reproduce |
 | Tree | `src/tree.zig` | Instantiates a screen or component, applies states and exposed variables in Gum's order |
 | Layout | `src/layout.zig`, `src/font.zig` | Port of `GraphicalUiElement` layout and BMFont text measurement and wrapping |
-| Draw list | `src/emit.zig`, contract `src/draw.zig` | Quads, nine-slices, scissor push/pop; text is glyph quads |
+| Draw list | `src/emit.zig`, contract `src/draw.zig` | Quads, nine-slices, scissor push/pop; text is glyph quads. `emit.Cache` keeps the list until the tree changes |
 | Input | `src/hit.zig`, `src/controls/` | Hit-testing and controls, driven by host pointer events |
 | raylib backend | `render/` (module `gk_gum_raylib`), CLIs `gum-shot`, `gum-diff` | Executes a draw list; offscreen render and readback |
 
@@ -62,6 +62,27 @@ rectangles and other shapes, text-overflow modes, tiled nine-slice centres, rend
 
 Textures use point filtering, as the project's `TextureFilter` says. Offscreen targets use MonoGame's orientation
 (image row 0 at GL y = 0), which decides tied texel picks when a sprite is minified.
+
+## Draw list cache
+
+The renderer contract has no retained state, so a host that draws every frame would lay out and emit every
+frame. On desktop (release build) Shop costs 134 µs of layout plus 41 µs of emission per frame, and Forge 65 µs
+plus 18 µs; a phone is several times slower. The cache skips both while nothing changes, in the way uGUI keeps a
+canvas mesh until an element on it is dirtied.
+
+- **Revision:** `Tree.rev` changes on every `set`, `setState`, `setEnabled` and re-parent, and on `Tree.touch()`,
+  which a host calls after writing `Node.p` directly. Revisions come from one process-wide counter, so no two trees
+  share one.
+- **Layout key:** `layout.layout` records `Tree.layout_key` (revision and canvas size). `layout.ensure(t, w, h)` lays
+  out only when the key would change; `controls.Ui` lays out on its own after each change.
+- **Cache:** `emit.Cache.get(t)` returns the stored list while the key is unchanged (0.03–0.08 µs) and emits again
+  otherwise. `changed == false` tells the host the UI looks the same as last frame, so a host with nothing else
+  moving may skip drawing. One cache can follow a host that switches trees.
+- **Precondition:** the tree must be laid out after its last change (`Tree.isLaidOut()`); debug builds assert it.
+
+The renderer still submits every quad each frame. Keeping the vertices on the GPU between frames (UI Toolkit's
+approach) is a renderer-side step this does not take: raylib rebuilds its batch every frame, and on the phone the
+GPU cost of the pixels, not the CPU submission, dominated (`tools/render-bench`).
 
 ## Controls
 

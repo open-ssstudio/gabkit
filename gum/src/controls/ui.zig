@@ -634,13 +634,19 @@ pub const Ui = struct {
         if (!u.dirty) return;
         u.dirty = false;
         var pass: u8 = 0;
-        while (pass < 3) : (pass += 1) {
+        while (true) : (pass += 1) {
             try layout.layout(u.tree, u.canvas_w, u.canvas_h);
             var again = false;
             for (u.controls.items) |*c| {
                 if (c.kind == .scroll_view and u.syncScroll(c)) again = true;
             }
             if (!again) break;
+            u.tree.touch();
+            // Offsets that keep moving after three passes are laid out once more and left for the next change.
+            if (pass == 2) {
+                try layout.layout(u.tree, u.canvas_w, u.canvas_h);
+                break;
+            }
         }
     }
 

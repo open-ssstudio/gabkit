@@ -446,14 +446,25 @@ fn layoutChildren(c: Ctx, n: *Node) Error!void {
     }
 }
 
-/// Lays out the whole tree against a canvas of `canvas_w` x `canvas_h`. Results are in `Node.x/y/w/h`.
+/// Lays out the whole tree against a canvas of `canvas_w` x `canvas_h`. Results are in `Node.x/y/w/h`, and
+/// `Tree.layout_key` records what they were computed from.
 pub fn layout(t: *Tree, canvas_w: f32, canvas_h: f32) Error!void {
+    t.layout_key = null;
     _ = t.scratch.reset(.retain_capacity);
     const c: Ctx = .{ .t = t, .a = t.scratch.allocator() };
     const root = t.root;
     try updateDimensions(c, root, canvas_w, canvas_h);
     position(c, root, null, canvas_w, canvas_h);
     try layoutChildren(c, root);
+    t.layout_key = .{ .rev = t.rev, .w = canvas_w, .h = canvas_h };
+}
+
+/// Lays out only when the tree changed or the canvas size differs from the last layout. Returns true when it ran.
+/// For hosts without `controls.Ui` (which lays out on its own after each change).
+pub fn ensure(t: *Tree, canvas_w: f32, canvas_h: f32) Error!bool {
+    if (t.layout_key) |k| if (k.eql(.{ .rev = t.rev, .w = canvas_w, .h = canvas_h })) return false;
+    try layout(t, canvas_w, canvas_h);
+    return true;
 }
 
 /// Absolute top-left corner of `n` in canvas pixels.
