@@ -124,7 +124,7 @@ pub fn build(b: *std.Build) void {
     const cross_optimize = b.option(std.builtin.OptimizeMode, "cross-optimize", "Mobile optimization") orelse .safe;
     const cross_strip = b.option(bool, "cross-strip", "Strip mobile binaries") orelse true;
     const consumer = b.step("consumer", "Build the host consumer natively and for both Android ABIs");
-    const desktop_consumer = consumerBuild(b, &.{});
+    const desktop_consumer = consumerBuild(b, &.{ "install", "apk-modules" });
     const desktop_path = if (b.graph.host.result.os.tag == .windows) "bin/consumer.exe" else "bin/consumer";
     consumer.dependOn(&b.addInstallFile(desktop_consumer.path(b, desktop_path), b.fmt("consumer/{s}", .{desktop_path})).step);
     consumer.dependOn(&b.addInstallFile(desktop_consumer.path(b, "bin/fixture/message.txt"), "consumer/bin/fixture/message.txt").step);
@@ -186,31 +186,33 @@ pub const addAndroidSmoke = android_apk.addSmoke;
 /// Packages both Android ABIs and installs their symbols under the build prefix.
 /// The returned APK can be installed or passed to another step.
 pub fn addAndroidApk(b: *std.Build, dep: *std.Build.Dependency, options: AndroidApkOptions) std.Build.LazyPath {
-    if (android_apk.validate(b, options.identity)) |message| return android_apk.failed(b, message);
-    const sdk = switch (android_apk.Sdk.init(b, options)) {
-        .found => |sdk| sdk,
-        .missing => |message| return android_apk.failed(b, message),
-    };
+    if (android_apk.validate(b, options.identity)) |message| {
+        const failure = android_apk.failed(b, message);
+        if (options.native_step) |step| failure.addStepDependencies(step);
+        return failure;
+    }
+    const sdk = android_apk.Sdk.init(b, options);
+    if (sdk == .missing and options.native_step == null) return android_apk.failed(b, sdk.missing);
     const host_build = dep.builder;
     const release = host_build.lazyDependency("sdl_release", .{}) orelse
         return android_apk.failed(b, "missing pinned SDL release");
     var libs: [2]std.Build.LazyPath = undefined;
     for ([_]std.Target.Cpu.Arch{ .aarch64, .x86_64 }, &libs) |arch, *lib| {
         const target = androidTarget(b, arch);
-        const mobile = addHost(host_build, target, options.optimize) orelse
-            return android_apk.failed(b, "missing pinned Android host dependency");
+        const mobile = b.dependencyFromBuildZig(@This(), .{ .target = target, .optimize = options.optimize }).module("gk_host");
         const game = options.create_game(b, dep, target, options.optimize, .{
-            .gk_host = mobile.host,
-            .gk_ui = mobile.host.import_table.get("gk_ui").?,
-            .asset_ndk = mobile.host.import_table.get("asset_ndk").?,
+            .gk_host = mobile,
+            .gk_ui = mobile.import_table.get("gk_ui").?,
+            .asset_ndk = mobile.import_table.get("asset_ndk").?,
         });
-        const compile = addMobileApp(b, mobile.host, game);
+        const compile = addMobileApp(b, mobile, game);
         compile.root_module.strip = false;
-        compile.build_id = .sha1;
+        if (options.native_step) |step| step.dependOn(&compile.step);
         lib.* = compile.getEmittedBin();
     }
+    if (sdk == .missing) return android_apk.failed(b, sdk.missing);
     const ndk = Android.init(b, androidTarget(b, .aarch64));
-    return android_apk.package(b, dep, release, sdk, options, libs, ndk);
+    return android_apk.package(b, dep, release, sdk.found, options, libs, ndk);
 }
 
 fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) ?Modules {

@@ -12,16 +12,16 @@ const Android = struct {
     const ndk = @import("asset_ndk");
     const sdl = @import("sdl");
 
-    // Bound UTF-16 payloads and their copies in the chooser's Binder transaction.
-    const max_bytes = 64 * 1024;
+    // The chooser carries the UTF-16 body in both EXTRA_TEXT and ClipData.
+    const max_bytes = 32 * 1024;
 
     fn text(title: []const u8, body: []const u8) error{ShareUnavailable}!void {
         if (title.len > max_bytes or body.len > max_bytes - title.len) return error.ShareUnavailable;
 
         const env: *ndk.JNIEnv = @ptrCast(@alignCast(sdl.SDL_GetAndroidJNIEnv() orelse return error.ShareUnavailable));
         const jni: *const ndk.struct_JNINativeInterface = env.*;
-        defer if (jni.ExceptionCheck.?(env) != 0) jni.ExceptionClear.?(env);
         if (jni.ExceptionCheck.?(env) != 0) return error.ShareUnavailable;
+        defer if (jni.ExceptionCheck.?(env) != 0) jni.ExceptionClear.?(env);
 
         const activity: ndk.jobject = @ptrCast(sdl.SDL_GetAndroidActivity() orelse return error.ShareUnavailable);
         defer jni.DeleteLocalRef.?(env, activity);

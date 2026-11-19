@@ -31,6 +31,7 @@ pub fn build(b: *std.Build) void {
 
     const apk = host.addAndroidApk(b, dep, .{
         .optimize = optimize,
+        .native_step = b.step("apk-modules", "Build the APK game for both ABIs without packaging"),
         .create_game = apkGame,
         .assets = b.path("assets"),
         .identity = .{
@@ -80,14 +81,24 @@ fn apkGame(
     optimize: std.builtin.OptimizeMode,
     modules: host.AndroidApkModules,
 ) *std.Build.Module {
-    if (modules.gk_host.resolved_target.?.result.cpu.arch != target.result.cpu.arch or
-        modules.gk_host.optimize.? != optimize or
-        modules.gk_host.import_table.get("gk_ui").? != modules.gk_ui or
-        modules.gk_host.import_table.get("asset_ndk").? != modules.asset_ndk)
-        @panic("APK game and host must share the same target and modules");
-    const game = mobileGame(b, dep, target, optimize);
-    game.addImport("gk_host", modules.gk_host);
-    game.addImport("gk_ui", modules.gk_ui);
-    game.addImport("asset_ndk", modules.asset_ndk);
-    return game;
+    const example = mobileGame(b, dep, target, optimize);
+    example.addImport("gk_host", modules.gk_host);
+    example.omit_frame_pointer = false;
+    const abi_dep = b.dependency("gabkit_host", .{ .target = target, .optimize = optimize });
+    return b.createModule(.{
+        .root_source_file = b.addWriteFiles().add("apk_game.zig",
+            \\const example = @import("example");
+            \\pub const panic = example.panic;
+            \\comptime {
+            \\    _ = example;
+            \\    _ = @import("host_from_dependency").sdl.SDL_Log;
+            \\}
+        ),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "example", .module = example },
+            .{ .name = "host_from_dependency", .module = abi_dep.module("gk_host") },
+        },
+    });
 }

@@ -17,6 +17,8 @@ pub const Options = struct {
     assets: ?Path = null,
     stored_asset_extensions: []const []const u8 = &.{ "png", "ogg", "mp3", "webp", "ktx", "zip", "jpg", "jpeg", "wav", "opus", "ktx2", "mp4", "webm" },
     symbols_dir: []const u8 = "symbols",
+    /// Also build both native libraries when this step runs, with only the NDK required.
+    native_step: ?*Build.Step = null,
     create_game: *const fn (*Build, *Build.Dependency, Build.ResolvedTarget, std.builtin.OptimizeMode, Modules) *Build.Module,
 };
 
@@ -203,18 +205,35 @@ pub fn package(b: *Build, dep: *Build.Dependency, sdl: *Build.Dependency, sdk: S
         \\
         \\public final class MainActivity extends org.libsdl.app.SDLActivity {{
         \\    private final Handler shareHandler = new Handler(Looper.getMainLooper());
+        \\    private boolean resumed;
         \\
         \\    @Override
         \\    protected String[] getLibraries() {{
         \\        return new String[] {{ "main" }};
         \\    }}
         \\
+        \\    @Override
+        \\    protected void onResume() {{
+        \\        super.onResume();
+        \\        resumed = true;
+        \\    }}
+        \\
+        \\    @Override
+        \\    protected void onPause() {{
+        \\        resumed = false;
+        \\        super.onPause();
+        \\    }}
+        \\
         \\    public boolean gkShareText(String title, String body) {{
         \\        return shareHandler.post(() -> {{
-        \\            if (isFinishing() || isDestroyed()) return;
+        \\            if (!resumed || isFinishing() || isDestroyed()) {{
+        \\                Log.w("GabKit", "Skipped the share sheet because the activity is paused or closing");
+        \\                return;
+        \\            }}
         \\            try {{
         \\                Intent send = new Intent(Intent.ACTION_SEND);
         \\                send.setType("text/plain");
+        \\                send.putExtra(Intent.EXTRA_TITLE, title);
         \\                send.putExtra(Intent.EXTRA_SUBJECT, title);
         \\                send.putExtra(Intent.EXTRA_TEXT, body);
         \\                startActivity(Intent.createChooser(send, title));

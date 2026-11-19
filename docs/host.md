@@ -116,10 +116,12 @@ decoded with `ndk-stack -sym <symbols>/<abi>`.
 
 Call `host.share.text(title, body)` from a running host to queue Android's system share sheet.
 The generated `MainActivity` sends both UTF-8 strings as inline `text/plain` on the UI thread.
-The combined 64 KiB input limit leaves room for UTF-16 conversion and chooser overhead in the
-Binder transaction. A full 16 KiB crash report fits inline, so the APK needs no file provider.
-Success means the UI thread accepted the request. The activity skips launch during teardown
-and logs exceptions thrown while opening the chooser.
+The combined 32 KiB UTF-8 input limit leaves room in the shared oneway Binder budget (about
+512 KiB). Android sends the body twice per Binder hop, as UTF-16 in both `EXTRA_TEXT` and
+`ClipData`. A full 16 KiB crash report fits inline, so the APK needs no file provider.
+Success means the UI thread accepted the request. The activity logs and skips the launch if
+it has yet to resume, is paused, or is finishing or destroyed. It also logs exceptions thrown
+while opening the chooser.
 `error.ShareUnavailable` covers invalid UTF-8, oversized input, a missing activity bridge, and
 failures while queuing. Desktop and iOS return `error.Unsupported`. Games can offer Copy using
 `SDL_SetClipboardText`; its argument is a NUL-terminated UTF-8 string.
@@ -396,19 +398,22 @@ alignment and Android loads them directly from the APK.
 To migrate, change `create_game(b, dep, target, optimize)` to
 `create_game(b, dep, target, optimize, modules: host.AndroidApkModules)`. Use `modules.gk_host`,
 `modules.gk_ui`, and `modules.asset_ndk` for any matching imports in the game and its submodules.
-Those are the exact instances the APK links for that ABI.
+For a separate dependency lookup inside the callback, pass its `target` and `optimize` to
+`b.dependency("gabkit_host", .{ .target = target, .optimize = optimize })` to resolve the same
+per-ABI host and imports. Reserve the consumer-target `dep` argument for package paths.
 
 APK steps require Zig, the Android SDK and NDK, and JDK 17 or newer (`java`, `javac`, `jar`, and
 `keytool` for debug signing). For the default target SDK 35, install SDK platform `android-35` and build-tools
 `36.0.0`. Change `target_sdk` (34 or later) and `build_tools_version` in the options to select
 other installed versions. SDK lookup uses `ANDROID_HOME`, then `ANDROID_SDK_ROOT`, then `~/Android/Sdk`.
 The NDK still follows the native Android lookup above. The SDL glue uses Java 11 bytecode and
-compiles against the selected Android platform JAR. The `test` and `cross` steps run without
-the JDK, Android platform JAR or build-tools.
+compiles against the selected Android platform JAR. Set `native_step` to a build step to compile
+both APK libraries with only the NDK. The `test`, `consumer` and `cross` steps run without the
+JDK, Android platform JAR or build-tools.
 
 ```zig
 const apk = host.addAndroidApk(b, dep, .{
-    .create_game = mobileGame,
+    .create_game = apkGame,
     .assets = b.path("assets"),
     .identity = .{
         .application_id = "dev.example.game",
