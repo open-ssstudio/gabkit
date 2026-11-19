@@ -52,7 +52,7 @@ pub fn full(t: *Tree, view: Tree.View) Error!void {
     }
     const scale = @min(view.pixels[0] / view.reference[0], view.pixels[1] / view.reference[1]) * view.zoom;
     if (!std.math.isFinite(scale) or scale <= 0) return error.InvalidView;
-    const changed_text_view = scale != t.scale or t.view == null or t.view.?.rtl != view.rtl;
+    const changed_text_view = scale != t.scale or t.view == null or t.view.?.textDirection() != view.textDirection();
     t.view = view;
     t.scale = scale;
     for (t.nodes) |*n| {
@@ -624,28 +624,40 @@ fn prepareText(t: *Tree, n: *Node) Error!void {
             const start = textAlignment(style.halign, spare);
             const direction = block.direction orelse if (t.view.?.rtl) text.Direction.rtl else .ltr;
             const inset = if (direction == .rtl) spare - start else start;
-            // Wrapped lines are aligned by the engine, which clamps overflow insets to zero.
-            const align_block = style.wrap == .none or (block.metrics.lines == 1 and spare < 0);
+            const engine = t.engine.?;
+            const needs_line_insets = if (style.wrap == .none) spare != 0 else block.metrics.w > wrap_width;
+            const has_line_insets = needs_line_insets and engine.lines(block.id).len != 0;
+            const line_alignment: Node.TextBlock.LineAlignment = if (!has_line_insets)
+                .none
+            else if (style.wrap == .none)
+                .{ .unwrapped = .{ .spare = spare, .halign = style.halign } }
+            else
+                .wrapped_overflow;
+            const align_block = !has_line_insets and (style.wrap == .none or (block.metrics.lines == 1 and spare < 0));
             const placed_text: Node.TextBlock = .{
                 .id = block.id,
                 .x = n.rect.x + pad[0] + if (align_block) inset else 0,
                 .y = n.rect.y + pad[1] + textAlignment(style.valign, available[1] - block.metrics.h),
+                .line_alignment = line_alignment,
             };
             n.text_block = placed_text;
             // Glyph quads include the SDF atlas padding used by outlines and shadows.
-            for (t.engine.?.glyphs(block.id)) |glyph| {
-                var ink = paint.Ink.fromRect(placed_text.glyphRect(glyph));
+            var glyph_lines = placed_text.cursor(engine);
+            for (engine.glyphs(block.id), 0..) |glyph, index| {
+                var ink = paint.Ink.fromRect(placed_text.glyphRect(glyph, glyph_lines.offset(index, .glyph_end)));
                 const shear_top = glyph.slant * (glyph.baseline - glyph.dst.y);
                 const shear_bottom = glyph.slant * (glyph.baseline - glyph.dst.y - glyph.dst.h);
                 ink.left += @min(shear_top, shear_bottom);
                 ink.right += @max(shear_top, shear_bottom);
                 n.own_ink.include(ink);
             }
-            for (t.engine.?.linkCells(block.id)) |cell| {
+            var link_lines = placed_text.cursor(engine);
+            for (engine.linkCells(block.id), 0..) |cell, index| {
+                const x = placed_text.x + link_lines.offset(index, .link_end);
                 n.own_ink.include(.{
-                    .left = placed_text.x + cell.left,
+                    .left = x + cell.left,
                     .top = placed_text.y + cell.top,
-                    .right = placed_text.x + cell.right,
+                    .right = x + cell.right,
                     .bottom = placed_text.y + cell.bottom,
                 });
             }

@@ -101,9 +101,11 @@ pub const Screen = struct {
     }
 
     pub fn setLocale(s: *Screen, language: []const u8, rtl: bool, lookup: ?tree.Localize) void {
-        const direction_only = s.view.rtl != rtl and schema.eql(s.runtime.language, language) and
+        const direction: text.Direction = if (rtl) .rtl else .ltr;
+        const direction_only = s.view.textDirection() != direction and schema.eql(s.runtime.language, language) and
             std.meta.eql(s.runtime.localize, lookup);
         s.view.rtl = rtl;
+        s.view.text_direction = direction;
         if (direction_only) {
             s.runtime.language = language;
         } else {

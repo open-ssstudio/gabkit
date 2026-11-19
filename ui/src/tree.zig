@@ -80,10 +80,45 @@ pub const Node = struct {
         id: text.LayoutId,
         x: f32,
         y: f32,
+        line_alignment: LineAlignment = .none,
 
-        pub fn glyphRect(block: TextBlock, glyph: text.Glyph) draw.Rect {
-            return .{ .x = block.x + glyph.dst.x, .y = block.y + glyph.dst.y, .w = glyph.dst.w, .h = glyph.dst.h };
+        pub fn glyphRect(block: TextBlock, glyph: text.Glyph, offset: f32) draw.Rect {
+            return .{ .x = block.x + offset + glyph.dst.x, .y = block.y + glyph.dst.y, .w = glyph.dst.w, .h = glyph.dst.h };
         }
+
+        pub fn lines(block: TextBlock, engine: text.Engine) []const text.Line {
+            return if (block.line_alignment != .none) engine.lines(block.id) else &.{};
+        }
+
+        pub fn cursor(block: TextBlock, engine: text.Engine) LineCursor {
+            return .{ .lines = block.lines(engine), .alignment = block.line_alignment };
+        }
+
+        pub const LineAlignment = union(enum) {
+            none,
+            wrapped_overflow,
+            unwrapped: struct { spare: f32, halign: text.HAlign },
+
+            pub fn offset(alignment: LineAlignment, line: text.Line) f32 {
+                return switch (alignment) {
+                    .none => 0,
+                    .wrapped_overflow => @min(0, line.inset),
+                    .unwrapped => |value| text.lineInset(value.spare, line.direction, value.halign),
+                };
+            }
+        };
+
+        const LineCursor = struct {
+            lines: []const text.Line,
+            alignment: LineAlignment,
+
+            pub fn offset(c: *LineCursor, index: usize, comptime end_field: enum { glyph_end, link_end }) f32 {
+                while (c.lines.len != 0 and index >= @field(c.lines[0], @tagName(end_field))) {
+                    c.lines = c.lines[1..];
+                }
+                return if (c.lines.len != 0) c.alignment.offset(c.lines[0]) else 0;
+            }
+        };
     };
 
     const TextEntry = struct { width: ?f32, layout: text.Layout };
@@ -183,6 +218,12 @@ pub const Tree = struct {
         /// Left, top, right, bottom in device pixels.
         safe: [4]f32 = .{ 0, 0, 0, 0 },
         rtl: bool = false,
+        /// Set by a host that supplies an explicit text direction, including LTR.
+        text_direction: ?text.Direction = null,
+
+        pub fn textDirection(view: View) ?text.Direction {
+            return view.text_direction orelse if (view.rtl) @as(?text.Direction, .rtl) else null;
+        }
     };
 
     /// The model and engine must outlive the tree.
@@ -830,7 +871,7 @@ pub const Tree = struct {
             .line_height = style.line_height,
             .scale = t.scale,
             .lang = t.language,
-            .direction = if (t.view) |view| if (view.rtl) .rtl else .ltr else null,
+            .direction = if (t.view) |view| view.textDirection() else null,
             .rich = if (attributed) |r| r.attrs else null,
         });
         n.text_cache[1] = n.text_cache[0];

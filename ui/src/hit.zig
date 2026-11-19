@@ -48,7 +48,11 @@ fn visit(comptime Result: type, t: *const tree.Tree, index: tree.Index, scope: P
         const map = painted.map;
         const local_x: f32 = @floatCast(((@as(f64, x) - origin[0]) / t.scale - map.dx) / map.sx - block.x);
         const local_y: f32 = @floatCast(((@as(f64, y) - origin[1]) / t.scale - map.dy) / map.sy - block.y);
-        const link = t.engine.?.linkAt(block.id, local_x, local_y);
+        const engine = t.engine.?;
+        const offset = for (block.lines(engine)) |line| {
+            if (local_y < line.bottom) break block.line_alignment.offset(line);
+        } else 0;
+        const link = engine.linkAt(block.id, local_x - offset, local_y);
         return if (link != 0) .{ .node = public, .link = link } else null;
     }
     const over = contains(painted.bounds, x, y) or

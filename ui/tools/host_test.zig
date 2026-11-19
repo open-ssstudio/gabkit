@@ -21,7 +21,7 @@ test "Zig host shapes text, adds twenty typed rows, picks and reads a node" {
     incomplete.styles = &.{};
     try std.testing.expectError(error.UnresolvedFontStyles, ui.Project.loadWithCatalog(a, blob, incomplete));
     try std.testing.expectError(error.MissingFontAsset, catalog.createEngine(shaped, a, project, &.{}, .{}));
-    var engine = try catalog.createEngine(shaped, a, project, shaped.bundled_assets, .{});
+    var engine = try catalog.createEngine(shaped, a, project, shaped.bundled_assets, .{ .interface_direction = .rtl });
     defer engine.deinit();
     const options: ui.host.Options = .{ .pixels = .{ 240, 180 }, .engine = engine.apiEngine(), .max_nodes = 23 };
     const list = bindings.screens.List;
@@ -48,9 +48,14 @@ test "Zig host shapes text, adds twenty typed rows, picks and reads a node" {
     var screen = try list.create(project, a, options);
     defer screen.deinit();
     const nodes = try list.nodes(&screen);
+    const title = nodes.@"/Rows/Title"();
+    try title.set(.halign, .start);
+    try title.set(.text, .{ .literal = "42" });
+    const default_direction = try screen.frame();
+    try std.testing.expect(default_direction.list.commands[screen.commands(title.id).?.begin].glyph.dst.x > 100);
+    try title.set(.halign, .center);
     screen.setLocale("vi", false, null);
     try screen.setTextScale(&engine, 1.1);
-    const title = nodes.@"/Rows/Title"();
     try title.set(.text, .{ .literal = "Danh sách" });
     try row.reserve(&screen, 20);
     try std.testing.expectError(error.ExpansionLimit, row.reserve(&screen, 21));
@@ -121,6 +126,49 @@ test "Zig host shapes text, adds twenty typed rows, picks and reads a node" {
         const strong_x = strong.list.commands[screen.commands(title.id).?.begin].glyph.dst.x;
         try std.testing.expectApproxEqAbs(left_x, strong_x, 6);
         try title.set(.text, .{ .literal = "42" });
+    }
+    try title.set(.text, .{ .literal = "42\nLeft" });
+    const mixed = try screen.frame();
+    const span = screen.commands(title.id).?;
+    try std.testing.expect(mixed.list.commands[span.begin].glyph.dst.x > 100);
+    try std.testing.expect(mixed.list.commands[span.begin + 2].glyph.dst.x < 10);
+    try nodes.@"/Rows"().setPaintTransform(.{});
+    try nodes.@"/Rows"().setPositionOffset(.{ 0, 0 });
+    screen.setLocale("vi", false, null);
+    try title.set(.wrap, .word);
+    try title.set(.w, .{ .px = 100 });
+    const word = "WWWWWWWWWWWWWWWWWWWW";
+    try title.setRich(.{
+        .text = word ++ " i",
+        .attrs = .{
+            .runs = &.{.{ .cp_start = 0, .cp_end = word.len, .style_id = 0 }},
+            .styles = &.{.{ .link = 1 }},
+        },
+        .links = &.{"word"},
+        .slots = &.{},
+    });
+
+    const title_node = screen.runtime.readNode(title.id).?;
+    const face = engine.apiEngine();
+    for ([_]ui.text_api.HAlign{ .center, .end }) |alignment| {
+        try title.set(.halign, alignment);
+        const wrapped = try screen.frame();
+        const block = title_node.text_block.?;
+        const lines = face.lines(block.id);
+        try std.testing.expectEqual(2, lines.len);
+        try std.testing.expect(lines[0].width > 100 and lines[1].width < 100);
+        const divisor: f32 = if (alignment == .center) 2 else 1;
+        try std.testing.expectApproxEqAbs((100 - lines[0].width) / divisor, lines[0].inset, 0.001);
+        try std.testing.expectApproxEqAbs((100 - lines[1].width) / divisor, lines[1].inset, 0.001);
+        const quads = face.glyphs(block.id);
+        const commands = wrapped.list.commands[screen.commands(title.id).?.begin..];
+        try std.testing.expectEqual(@floor(block.x + lines[0].inset + quads[0].dst.x + 0.5), commands[0].glyph.dst.x);
+        try std.testing.expectEqual(@floor(block.x + quads[lines[0].glyph_end].dst.x + 0.5), commands[lines[0].glyph_end].glyph.dst.x);
+        const last_cell = face.linkCells(block.id)[lines[0].link_end - 1];
+        const last_x = block.x + lines[0].inset + last_cell.right;
+        const y = block.y + (last_cell.top + last_cell.bottom) / 2;
+        try std.testing.expectEqual(ui.hit.LinkHit{ .node = title.id, .link = 1 }, (try screen.linkAt(last_x - 1, y)).?);
+        try std.testing.expectEqual(null, try screen.linkAt(last_x + 1, y));
     }
 }
 

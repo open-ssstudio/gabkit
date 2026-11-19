@@ -98,6 +98,26 @@ pub const Layout = struct {
     direction: ?Direction = null,
 };
 
+pub const Line = struct {
+    width: f32,
+    /// Signed offset from the offered width and the line's advance. The glyph and link
+    /// coordinates include its positive part. A host may apply the negative part for overflow.
+    inset: f32,
+    bottom: f32,
+    direction: Direction,
+    /// Exclusive ends in the glyph and link cell slices. Empty lines repeat the previous ends.
+    glyph_end: usize,
+    link_end: usize,
+};
+
+pub fn lineInset(spare: f32, direction: Direction, alignment: HAlign) f32 {
+    return switch (alignment) {
+        .start => if (direction == .ltr) 0 else spare,
+        .center => spare / 2,
+        .end => if (direction == .ltr) spare else 0,
+    };
+}
+
 pub const sdf_px = 48;
 pub const GlyphMode = enum(u8) { bitmap, sdf };
 pub const GlyphKind = enum(u8) { glyph, icon, underline, strike };
@@ -153,6 +173,7 @@ pub const Engine = struct {
         style: *const fn (ptr: *anyopaque, name: []const u8) Error!StyleId,
         layout: *const fn (ptr: *anyopaque, req: *const Request) Error!Layout,
         glyphs: *const fn (ptr: *anyopaque, id: LayoutId) []const Glyph,
+        lines: ?*const fn (ptr: *anyopaque, id: LayoutId) []const Line = null,
         linkCells: ?*const fn (ptr: *anyopaque, id: LayoutId) []const LinkCell = null,
         release: *const fn (ptr: *anyopaque, id: LayoutId) void,
         atlasInfo: *const fn (ptr: *anyopaque, atlas: u16) AtlasInfo,
@@ -168,6 +189,10 @@ pub const Engine = struct {
     }
     pub fn glyphs(e: Engine, id: LayoutId) []const Glyph {
         return e.vtable.glyphs(e.ptr, id);
+    }
+    pub fn lines(e: Engine, id: LayoutId) []const Line {
+        const get = e.vtable.lines orelse return &.{};
+        return get(e.ptr, id);
     }
     /// Hit a linked advance cell over the full line height, including linked whitespace. Returns zero without cells.
     pub fn linkAt(e: Engine, id: LayoutId, x: f32, y: f32) u16 {

@@ -49,11 +49,13 @@ fn own(t: *Tree, n: *Node, map: Paint, a: Allocator, commands: *std.ArrayList(dr
             .width = effect.width,
             .color = .{ .r = effect.color[0], .g = effect.color[1], .b = effect.color[2], .a = n.p.alpha },
         } else null;
-        const glyphs = t.engine.?.glyphs(block.id);
+        const engine = t.engine.?;
+        const glyphs = engine.glyphs(block.id);
         try commands.ensureUnusedCapacity(a, glyphs.len);
         const device_scale: f32 = @floatCast(@min(map.sx, map.sy) * t.scale);
-        for (glyphs) |g| {
-            const rect = block.glyphRect(g);
+        var lines = block.cursor(engine);
+        for (glyphs, 0..) |g, index| {
+            const rect = block.glyphRect(g, lines.offset(index, .glyph_end));
             const dst = map.rect(t, rect);
             const tint: draw.Color = .{
                 .r = multiply(node_tint.r, g.tint[0]),

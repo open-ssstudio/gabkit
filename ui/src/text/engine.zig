@@ -52,6 +52,7 @@ pub const Stats = struct {
 
 const OwnedLayout = struct {
     quads: std.ArrayList(api.Glyph) = .empty,
+    lines: std.ArrayList(api.Line) = .empty,
     links: std.ArrayList(api.LinkCell) = .empty,
     pins: std.ArrayList(glyph_atlas.Id) = .empty,
     free_next: ?u16 = null,
@@ -204,6 +205,7 @@ pub const Engine = struct {
     pub fn deinit(engine: *Engine) void {
         for (engine.layouts.items) |*owned| {
             owned.quads.deinit(engine.a);
+            owned.lines.deinit(engine.a);
             owned.links.deinit(engine.a);
             owned.pins.deinit(engine.a);
         }
@@ -358,16 +360,13 @@ pub const Engine = struct {
         const id = try engine.acquire();
         const owned = engine.ownedLayout(id).?;
         errdefer engine.recycleLayout(id, owned, false);
+        try owned.lines.ensureTotalCapacity(engine.a, engine.lines.items.len);
         var height: f32 = 0;
         var first_baseline: f32 = 0;
         for (engine.lines.items, 0..) |line, i| {
             const available = if (std.math.isFinite(ctx.max_width)) ctx.max_width else width;
-            const inset = @max(0, available - line.w);
-            var x: f32 = switch (req.halign) {
-                .start => if (line.dir == .ltr) 0 else inset,
-                .center => inset / 2,
-                .end => if (line.dir == .ltr) inset else 0,
-            };
+            const inset = api.lineInset(available - line.w, line.dir, req.halign);
+            var x = @max(0, inset);
             var above = baseline;
             var below = line_height - baseline;
             if (req.rich != null) {
@@ -399,6 +398,14 @@ pub const Engine = struct {
             } else {
                 try engine.emitLine(false, draw, line, &x);
             }
+            owned.lines.appendAssumeCapacity(.{
+                .width = line.w,
+                .inset = inset,
+                .bottom = height,
+                .direction = line.dir,
+                .glyph_end = owned.quads.items.len,
+                .link_end = owned.links.items.len,
+            });
         }
         return .{ .id = id, .direction = if (engine.lines.items.len != 0) engine.lines.items[0].dir else ctx.direction, .metrics = .{
             .w = width,
@@ -963,6 +970,7 @@ pub const Engine = struct {
             engine.free_layout = owned.free_next;
         }
         owned.quads.clearRetainingCapacity();
+        owned.lines.clearRetainingCapacity();
         owned.links.clearRetainingCapacity();
         owned.in_use = true;
         return @fromBackingInt(@as(u32, @bitCast(LayoutHandle{ .index = index, .generation = owned.generation })));
@@ -1016,6 +1024,7 @@ pub const Engine = struct {
         .style = VTable.style,
         .layout = VTable.layout,
         .glyphs = VTable.glyphs,
+        .lines = VTable.lines,
         .linkCells = VTable.linkCells,
         .release = VTable.release,
         .atlasInfo = VTable.atlasInfo,
@@ -1034,6 +1043,10 @@ pub const Engine = struct {
         }
         fn glyphs(ptr: *anyopaque, id: api.LayoutId) []const api.Glyph {
             return cast(ptr).glyphs(id);
+        }
+        fn lines(ptr: *anyopaque, id: api.LayoutId) []const api.Line {
+            const owned = cast(ptr).ownedLayout(id) orelse return &.{};
+            return owned.lines.items;
         }
         fn linkCells(ptr: *anyopaque, id: api.LayoutId) []const api.LinkCell {
             const owned = cast(ptr).ownedLayout(id) orelse return &.{};
