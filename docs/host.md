@@ -140,8 +140,10 @@ The mobile consumer requests `fixture/message.txt` at startup and logs its conte
    the next capture. An allocation failure after queuing leaves the snapshot with the drawer.
 3. Pass UI and world command slices to `Frame.layers` in paint order. Each UI layer has its own
    texture table and balanced clips. Adjacent compatible runs can batch across layers. Call
-   `Drawer.present` to draw directly to the window's swapchain. Sprites rotate in radians around
-   their destination center after applying per-axis scale. Solid quads use a reusable white texture.
+   `Drawer.present` to draw directly to the window's swapchain. Positive world sprite rotation is
+   clockwise on screen, in radians around the destination center after applying per-axis scale.
+   UI commands carry the affine computed from [UI paint transforms](ui-stack.md#6-states-controls-animation),
+   whose rotation is counterclockwise in degrees. Solid quads use a reusable white texture.
 4. For screenshots, call `Drawer.render` with a same-device RGBA8 `Offscreen`. `readRgba` takes a caller-owned
    slice and waits on a fence. `writePng` makes an opaque PNG for comparison with `ui-shot`.
    An `.offscreen` layer switches to a separate same-device target mid-frame. It clears to opaque

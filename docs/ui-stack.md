@@ -231,8 +231,11 @@ change return at once. The draw-list cache and in-place patching carry over from
   `floor(device + 0.5)` after paint transforms and viewport scaling, including at fractional zoom.
   A rotated subtree emits unsnapped quads, glyphs and nine-slices with a device-pixel affine.
   Its bitmap glyphs use linear sampling. A clip in that subtree uses the device-space axis-aligned
-  bounds of its transformed rectangle, with each edge rounded outward to an integer pixel. Hit testing
-  respects ancestor scissors and inverse-transforms taps into the rotated node's local frame, including links.
+  bounds of its transformed rectangle, with each edge rounded outward to an integer pixel. Descendants can
+  show through the corners of that bounding box outside the rotated frame, and the default hit test can
+  pick them there. A Gum-style host hit policy still gates descent through non-root nodes on their own
+  painted geometry. Hit testing respects ancestor scissors and inverse-transforms taps into the rotated
+  node's local frame, including links.
 
 ## 5. Text
 
@@ -333,11 +336,15 @@ One engine for all text, every script, English included. The U3 [text implementa
   Text buffers and display lists retain their warmed capacity. Grow a pool during setup if a list's capacity is known.
   The twin check can compare groups of writes using `ui-bench ... --verify STEPS --batch N`.
 - **Per-frame writes:** `.rotation` defaults to zero and uses Gum's degrees convention. Positive angles
-  turn counterclockwise on screen around the node's `pivot`. Write it with `node.set(.rotation, degrees)`
-  or through a state. Each local paint transform scales about the paint scale pivot, rotates about the
-  node pivot, then applies paint translation and position offset. The resulting affine is inherited by
-  descendants. Rotation changes paint and hit geometry without relayout or reshaping. Node read-back
-  returns the painted canvas-space bounds and the layout's measured size. Tint and alpha update paint. Visibility updates stack participation, and text changes relayout
+  turn counterclockwise on screen around the node's `pivot`. RTL mirrors the horizontal pivot and
+  preserves the angle's sign. Write the authored angle with `node.set(.rotation, degrees)` or through a
+  state. Each local paint transform scales about the paint scale pivot, applies the authored rotation
+  and then `PaintTransform.rotation` about the same node pivot, and finally applies paint translation
+  and position offset. The runtime angle defaults to zero and is set with `node.setPaintTransform`. State
+  changes preserve it. Descendants inherit the resulting affine. Rotation changes paint and hit geometry
+  without relayout or reshaping. Node read-back returns the axis-aligned canvas-space bounds of the
+  transformed layout rectangle and the layout's measured size. Tint and alpha update paint.
+  Visibility updates stack participation, and text changes relayout
   fit-sized nodes at their layout boundary. A clipped viewport scrolls by writing its child's
   `setPositionOffset` method. This translates its subtree and its hit geometry without measuring or arranging.
   Layout prepares text even outside the viewport. Drawing and hit testing skip a subtree when its transformed
@@ -346,7 +353,8 @@ One engine for all text, every script, English included. The U3 [text implementa
   The draw list patches in place while the culled subtrees and per-node command counts stay the same.
 - **Transitions:** tweens between states (duration, easing), stepped by the host's `step(dt)`, deterministic for
   tests.
-- **Effects:** drive paint transforms with the pooled spring bank and screen offsets with shake.
+- **Effects:** drive paint transforms, including runtime rotation, with the P7 pooled spring bank and
+  screen offsets with shake.
   See [presentation policy](port-catalog.md#d2d7-core-runtime-services-policy-cores-only).
 
 ## 7. Editor

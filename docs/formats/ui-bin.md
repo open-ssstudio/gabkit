@@ -46,6 +46,8 @@ it can parse. See [UI stack §3](../ui-stack.md#3-source-format-uizon) for a com
   `x_percent` and `y_percent` fields set the axis origin relative to the parent content extent and can
   be cleared with `null`. The pixel offset still applies. The pivot uses fractions from start/top, padding is symmetric
   horizontal/vertical, and a sprite or nine-slice can specify an optional four-integer PNG region.
+  The `rotation` field defaults to zero degrees and turns counterclockwise on screen about `pivot`.
+  RTL mirrors the horizontal pivot and preserves the angle's sign. Rotation affects paint and hit geometry.
   A nine-slice's `border_scale` multiplies the source border to compute the destination border. An empty
   texture path hides the renderable. `texture_aspect` multiplies the source aspect on width and its
   reciprocal on height. Bounds must be ordered. A region must fit its PNG, and twice the nine-slice

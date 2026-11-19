@@ -1506,14 +1506,7 @@ test "rotation brings descendant ink into a clip and inverse-picks a badge witho
     const frame = try cache.get(&t);
     try testing.expect(!t.nodes[1].paint_skipped);
     try testing.expectEqual(@as(?tree.Id, 2), hit.hitTest(&t, 96, 25, null));
-    const quad = frame.list.commands[1].quad;
-    const expected = [4][2]f32{ .{ 108, 20 }, .{ 108, 46 }, .{ 94, 20 }, .{ 94, 46 } };
-    var corner: usize = 0;
-    for ([_]f32{ 0, 1 }) |y| for ([_]f32{ 0, 1 }) |x| {
-        const pos = quad.affine.?.point(quad.dst.x + x * quad.dst.w, quad.dst.y + y * quad.dst.h);
-        for (expected[corner], pos) |want, got| try testing.expectApproxEqAbs(want, got, 0.0001);
-        corner += 1;
-    };
+    try expectQuadCorners(frame.list.commands[1].quad, .{ .{ 108, 20 }, .{ 108, 46 }, .{ 94, 20 }, .{ 94, 46 } });
 
     try t.set(3, .rotation, 30);
     _ = try layout.ensure(&t, view);
@@ -1530,6 +1523,105 @@ test "rotation brings descendant ink into a clip and inverse-picks a badge witho
     try testing.expectEqual(shaped, probe.created);
     try testing.expectEqual(before, t.nodes[4].rect);
     try testing.expectError(error.InvalidValue, t.set(3, .rotation, std.math.inf(f32)));
+}
+
+test "rotation uses the mirrored placement pivot in RTL and keeps its angle sign" {
+    const model: uib.Model = .{
+        .documents = &.{doc("Screen", .screen, 0)},
+        .textures = textures,
+        .nodes = &.{
+            .{ .end = 3, .component = null, .local = .{ .name = "Root", .clip = true } },
+            .{ .end = 3, .component = null, .local = .{ .name = "Group", .size = px(0, 0) } },
+            .{ .end = 3, .component = null, .local = .{
+                .name = "Badge",
+                .size = px(40, 20),
+                .offset = .{ 10, 10 },
+                .pivot = .{ 0, 0 },
+                .rotation = 90,
+                .sprite = .{ .tex = "art.png" },
+            } },
+        },
+    };
+    var t = try tree.Tree.init(a, model, "Screen", null);
+    defer t.deinit();
+    var cache = emit.Cache.init(a);
+    defer cache.deinit();
+    for ([_]bool{ false, true }) |rtl| {
+        var v = view;
+        v.rtl = rtl;
+        _ = try layout.ensure(&t, v);
+        const q = (try cache.get(&t)).list.commands[1].quad;
+        const expected: [4][2]f32 = if (rtl)
+            .{ .{ 190, 50 }, .{ 190, 10 }, .{ 210, 50 }, .{ 210, 10 } }
+        else
+            .{ .{ 10, 10 }, .{ 10, -30 }, .{ 30, 10 }, .{ 30, -30 } };
+        try expectQuadCorners(q, expected);
+        try testing.expectEqual(@as(?tree.Id, 2), if (rtl) hit.hitTest(&t, 195, 15, null) else hit.hitTest(&t, 15, 5, null));
+        try testing.expectEqual(@as(?tree.Id, 0), hit.hitTest(&t, if (rtl) 155 else 35, 5, null));
+    }
+}
+
+test "runtime rotation adds to authored state and patches without allocating" {
+    var screen = doc("Screen", .screen, 0);
+    screen.states = &.{.{ .name = "tilt", .states = &.{
+        .{ .name = "active", .set = &.{.{ .node = "Badge", .prop = .rotation, .value = .{ .number = 35 } }} },
+    } }};
+    const model: uib.Model = .{
+        .documents = &.{screen},
+        .textures = textures,
+        .nodes = &.{
+            .{ .end = 2, .component = null, .local = .{ .name = "Root" } },
+            .{ .end = 2, .component = null, .local = .{
+                .name = "Badge",
+                .size = px(40, 20),
+                .offset = .{ 60, 60 },
+                .pivot = .{ 0, 0 },
+                .rotation = 15,
+                .sprite = .{ .tex = "art.png" },
+            } },
+        },
+    };
+    var counter = testing.FailingAllocator.init(a, .{});
+    var t = try tree.Tree.init(counter.allocator(), model, "Screen", null);
+    defer t.deinit();
+    var cache = emit.Cache.init(counter.allocator());
+    defer cache.deinit();
+    _ = try layout.ensure(&t, view);
+    _ = try cache.get(&t);
+
+    try testing.expectError(error.InvalidValue, t.setPaintTransform(1, .{ .rotation = std.math.inf(f32) }));
+    try t.setPaintTransform(1, .{ .rotation = 10 });
+    try testing.expect(!try layout.ensure(&t, view));
+    const tilted = try cache.get(&t);
+    try testing.expect(tilted.patched != null);
+    try expectQuadCorners(tilted.list.commands[0].quad, .{
+        .{ 60, 60 }, .{ 96.25231, 43.09527 }, .{ 68.45237, 78.12616 }, .{ 104.70468, 61.22143 },
+    });
+
+    try t.setState(0, "tilt", "active");
+    try testing.expect(!try layout.ensure(&t, view));
+    const active = try cache.get(&t);
+    try testing.expect(active.patched != null);
+    try expectQuadCorners(active.list.commands[0].quad, .{
+        .{ 60, 60 }, .{ 88.28427, 31.71573 }, .{ 74.14214, 74.14214 }, .{ 102.42641, 45.85786 },
+    });
+
+    const allocated = counter.allocated_bytes;
+    for (0..64) |i| {
+        try t.setPaintTransform(1, .{ .rotation = @as(f32, @floatFromInt(i)) - 32 });
+        try testing.expect(!try layout.ensure(&t, view));
+        try testing.expect((try cache.get(&t)).patched != null);
+    }
+    try testing.expectEqual(allocated, counter.allocated_bytes);
+}
+
+fn expectQuadCorners(q: @import("draw.zig").Quad, expected: [4][2]f32) !void {
+    for (expected, 0..) |want, i| {
+        const x = q.dst.x + if (i % 2 == 0) 0 else q.dst.w;
+        const y = q.dst.y + if (i < 2) 0 else q.dst.h;
+        const got = q.affine.?.point(x, y);
+        for (want, got) |axis, value| try testing.expectApproxEqAbs(axis, value, 0.0001);
+    }
 }
 
 test "a rotated clipping node uses the outward-rounded device AABB for descendants" {

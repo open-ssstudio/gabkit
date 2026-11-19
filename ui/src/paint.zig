@@ -16,11 +16,15 @@ pub const Paint = struct {
     border: f64 = 1,
     rotated: bool = false,
 
-    pub fn compose(parent: Paint, n: *const Node) Paint {
+    pub fn compose(parent: Paint, n: *const Node, rtl: bool) Paint {
         const p = n.paint;
         const dx = @as(f64, p.dx) + n.position_offset[0];
         const dy = @as(f64, p.dy) + n.position_offset[1];
-        const angle = if (n.p.rotation == 0) 0 else @rem(@as(f64, n.p.rotation), 360);
+        // Rotations around the same pivot add. Reduce each first to retain small animation angles.
+        const authored = if (n.p.rotation == 0) 0 else @rem(@as(f64, n.p.rotation), 360);
+        const runtime = if (p.rotation == 0) 0 else @rem(@as(f64, p.rotation), 360);
+        const combined = authored + runtime;
+        const angle = if (@abs(combined) == 360) 0 else combined;
         if (angle == 0 and p.sx == 1 and p.sy == 1 and dx == 0 and dy == 0) return parent;
         if (parent.rotated or angle != 0) {
             const radians = angle * (std.math.pi / 180.0);
@@ -32,7 +36,8 @@ pub const Paint = struct {
             const xy = sin * p.sy;
             const yx = -sin * p.sx;
             const yy = cos * p.sy;
-            const x = @as(f64, n.rect.x) + @as(f64, n.p.pivot[0]) * n.rect.w;
+            const pivot_x: f64 = n.p.pivot[0];
+            const x = @as(f64, n.rect.x) + (if (rtl) 1 - pivot_x else pivot_x) * n.rect.w;
             const y = @as(f64, n.rect.y) + @as(f64, n.p.pivot[1]) * n.rect.h;
             // Scale about its existing independent pivot, then rotate about the node origin.
             const scale_dx = (@as(f64, n.rect.x) + @as(f64, p.px) * n.rect.w) * (1 - @as(f64, p.sx));
@@ -233,7 +238,7 @@ pub const Scope = struct {
 
     pub fn enter(scope: Scope, t: *const Tree, n: *const Node) ?Painted {
         if (!n.p.visible) return null;
-        const map = scope.map.compose(n);
+        const map = scope.map.compose(n, t.view.?.rtl);
         if (scope.clip) |clip| {
             if (clip.w <= 0 or clip.h <= 0 or !n.subtree_ink.overlaps(map, t, clip)) return null;
         }

@@ -292,7 +292,7 @@ const Geometry = struct { map: Paint, visible: bool };
 pub fn paintGeometry(t: *const Tree, index: Index) Geometry {
     const n = &t.nodes[index];
     const parent: Geometry = if (n.parent) |i| paintGeometry(t, i) else .{ .map = .{}, .visible = true };
-    return .{ .map = parent.map.compose(n), .visible = parent.visible and n.p.visible };
+    return .{ .map = parent.map.compose(n, t.view.?.rtl), .visible = parent.visible and n.p.visible };
 }
 
 /// Descendants of a skipped node share its empty range. Their own cached ranges may be from an earlier frame.

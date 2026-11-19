@@ -37,7 +37,6 @@ pub const Sprite = struct {
     shear: [2]f32 = .{ 0, 0 },
     rotation: f32 = 0,
     scale: [2]f32 = .{ 1, 1 },
-    affine: ?draw.Affine = null,
 };
 
 pub const World = union(enum) {
@@ -164,7 +163,7 @@ pub const Batch = struct {
         batch.depth -= 1;
     }
 
-    pub fn quad(batch: *Batch, s: Sprite, sample: Sample, glyph: GlyphStyle) void {
+    pub fn quad(batch: *Batch, s: Sprite, sample: Sample, glyph: GlyphStyle, affine: ?draw.Affine) void {
         const clip = batch.clips[batch.depth];
         if (clip.left == clip.right or clip.top == clip.bottom) return;
         std.debug.assert(batch.used < batch.vertices.len);
@@ -203,7 +202,7 @@ pub const Batch = struct {
                 pos = .{ cx + dx * cos - dy * sin, cy + dx * sin + dy * cos };
             }
             pos[0] += s.shear[iy];
-            if (s.affine) |m| pos = m.point(pos[0], pos[1]);
+            if (affine) |m| pos = m.point(pos[0], pos[1]);
             batch.vertices[batch.used] = .{ .xy = pos, .uv = .{ u[ix], v[iy] }, .tint = s.tint, .glyph = style };
             batch.used += 1;
         };
@@ -234,7 +233,7 @@ pub const Batch = struct {
             const src: Rect = .{ .x = sx[x], .y = sy[y], .w = sx[x + 1] - sx[x], .h = sy[y + 1] - sy[y] };
             const dst: Rect = .{ .x = dx[x], .y = dy[y], .w = dx[x + 1] - dx[x], .h = dy[y + 1] - dy[y] };
             if (src.w <= 0 or src.h <= 0 or dst.w <= 0 or dst.h <= 0) continue;
-            batch.quad(.{ .src = src, .dst = dst, .texture = texture, .tint = q.tint, .affine = q.affine }, sample, .{});
+            batch.quad(.{ .src = src, .dst = dst, .texture = texture, .tint = q.tint }, sample, .{}, q.affine);
         };
     }
 };
@@ -254,15 +253,15 @@ test "adjacent runs merge and nested clips restore their parent" {
     for (0..10) |_| {
         batch.reset();
         batch.beginPass(100, 100);
-        batch.quad(q, .sprite_point, .{});
-        batch.quad(q, .sprite_point, .{});
+        batch.quad(q, .sprite_point, .{}, null);
+        batch.quad(q, .sprite_point, .{}, null);
         try batch.push(.{ .x = 4.9, .y = 8, .w = 12, .h = 7 });
         try batch.push(.{ .x = 8, .y = 1, .w = 50, .h = 50 });
-        batch.quad(q, .sprite_point, .{});
+        batch.quad(q, .sprite_point, .{}, null);
         try batch.pop();
-        batch.quad(q, .sprite_point, .{});
+        batch.quad(q, .sprite_point, .{}, null);
         try batch.pop();
-        batch.quad(q, .sprite_point, .{});
+        batch.quad(q, .sprite_point, .{}, null);
         try std.testing.expectEqual(4, batch.run_count);
         try std.testing.expectEqual(12, batch.runs[0].count);
         try std.testing.expectEqual(Clip{ .left = 8, .top = 8, .right = 16, .bottom = 15 }, batch.runs[1].clip);

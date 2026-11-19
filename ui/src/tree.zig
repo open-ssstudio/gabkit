@@ -18,6 +18,8 @@ pub const PaintTransform = struct {
     dy: f32 = 0,
     px: f32 = 0.5,
     py: f32 = 0.5,
+    /// Degrees counterclockwise around the node pivot, added to its authored rotation.
+    rotation: f32 = 0,
 };
 
 pub const Constraint = struct {
@@ -737,7 +739,7 @@ pub const Tree = struct {
         t.revision +%= 1;
         t.markPaint(id);
         const pivot_changed = !schema.equal(old.pivot, new.pivot);
-        if (old.rotation != new.rotation or (new.rotation != 0 and pivot_changed)) {
+        if (old.rotation != new.rotation or (pivot_changed and (new.rotation != 0 or n.paint.rotation != 0))) {
             t.markSubtreePaint(id);
             if (n.parent) |parent| t.markInk(parent);
         }
