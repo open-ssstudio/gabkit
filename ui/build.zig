@@ -261,6 +261,11 @@ fn addText(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const fast_text = b.createModule(textOptions(b, target, .ReleaseFast, contract, native.bindings));
     const bench = textTool(b, fast_text, "ui-text-bench", "tools/text_demo_bench.zig");
     b.step("text-bench", "Measure warm screen and cold Japanese text").dependOn(&b.addRunArtifact(bench).step);
+    const checker = textTool(b, fast_text, "ui-rich-check", "tools/rich_check.zig");
+    b.installArtifact(checker);
+    const check_run = b.addRunArtifact(checker);
+    check_run.addPassthruArgs();
+    b.step("rich-check", "Check a translated ZON or JSON rich-text table").dependOn(&check_run.step);
     if (renderer) addTextDemo(b, fast_text);
 
     const cross = b.step("cross", "Build the text engine for Android API 29 and iOS");

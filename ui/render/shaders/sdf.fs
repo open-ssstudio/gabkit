@@ -22,6 +22,7 @@ uniform vec4 colDiffuse;
 uniform int bitmapMode;
 uniform float spread;
 uniform float softness;
+uniform float syntheticBold;
 uniform float outlineWidth;
 uniform vec4 outlineColor;
 uniform vec2 shadowOffset;
@@ -45,7 +46,7 @@ void main() {
     }
 
     float distance = (sampleValue - 128.0 / 255.0) * (2.0 * spread);
-    float coverage = smoothstep(-softness, softness, distance);
+    float coverage = smoothstep(-softness, softness, distance + syntheticBold);
     vec4 color = vec4(0.0);
     if (glowWidth > 0.0) {
         color = vec4(glowColor.rgb, glowColor.a * smoothstep(-glowWidth, softness, distance));

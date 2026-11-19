@@ -1,64 +1,107 @@
 const std = @import("std");
 const text = @import("gk_ui_text");
-const japanese = @import("text_demo_samples.zig").paragraphs[2];
 const clock = std.Io.Clock.awake;
 
 pub fn main(init: std.process.Init) !void {
-    var engine = try text.Engine.init(init.gpa, init.io, .{});
-    defer engine.deinit();
-    try engine.loadCatalog(text.bundled_catalog);
-    const api = engine.apiEngine();
-    const style = try api.style("body");
-    var strings: [200][]const u8 = undefined;
-    var buffers: [200][100]u8 = undefined;
-    for (&strings, &buffers, 0..) |*string, *buf, i| {
-        string.* = try std.fmt.bufPrint(buf, "Entry {d}: office Tiếng Việt 日本語。", .{i});
-    }
+    const plain = try measure(init, false);
+    const rich = try measure(init, true);
+    report("plain", plain);
+    report("rich", rich);
 
+    const markup = "<b>静かな朝、窓から入る光が机の上を照らします。</b>" ++
+        "<size=120%><color=#8B2E5C>日本語の文章は、句読点と文字の間で</color></size>" ++
+        "<link=help>自然に折り返されます。</link>";
+    const paragraph = try parse(init.arena.allocator(), markup);
     var cold: [15]u64 = undefined;
     var cold_atlas: usize = 0;
     for (&cold) |*ns| {
         var fresh = try text.Engine.init(init.gpa, init.io, .{});
         defer fresh.deinit();
         try fresh.loadCatalog(text.bundled_catalog);
-        const fresh_api = fresh.apiEngine();
-        const body = try fresh_api.style("body");
+        const api = fresh.apiEngine();
+        const body = try api.style("body");
         const start = clock.now(init.io);
-        const layout = try fresh_api.layout(&.{ .style = body, .text = japanese.text, .lang = japanese.lang, .max_width = 390 });
+        const layout = try api.layout(&.{ .style = body, .text = paragraph.text, .rich = paragraph.attrs, .lang = "ja", .max_width = 390 });
         ns.* = @intCast(start.durationTo(clock.now(init.io)).toNanoseconds());
         cold_atlas = fresh.stats().atlas_bytes;
-        fresh_api.release(layout.id);
+        api.release(layout.id);
     }
+    std.mem.sort(u64, &cold, {}, std.sort.asc(u64));
+    std.debug.print("ReleaseFast cold rich Japanese paragraph: median {d} us, {d} atlas bytes, {d} fresh engines\n", .{
+        cold[cold.len / 2] / 1000, cold_atlas, cold.len,
+    });
+}
 
-    try engine.prewarm(style, &strings);
-    _ = api.takeUploads();
-    var layouts: [strings.len]text.api.LayoutId = undefined;
+const Result = struct { median: u64, p95: u64, hits: usize, lookups: usize, bytes: usize, atlas: usize, quads: usize };
+
+fn measure(init: std.process.Init, rich: bool) !Result {
+    const a = init.arena.allocator();
+    var counting = std.testing.FailingAllocator.init(init.gpa, .{});
+    var engine = try text.Engine.init(counting.allocator(), init.io, .{});
+    defer engine.deinit();
+    try engine.loadCatalog(text.bundled_catalog);
+    const api = engine.apiEngine();
+    const style = try api.style("body");
+    var inputs: [200]text.rich.Attributed = undefined;
+    for (&inputs, 0..) |*input, i| {
+        const markup = try std.fmt.allocPrint(a, "<color=#3268AE>Entry {d}</color>: <link=help>office Tiếng Việt 日本語。</link>", .{i});
+        input.* = try parse(a, markup);
+    }
+    var layouts: [inputs.len]text.api.LayoutId = undefined;
     var warm: [101]u64 = undefined;
     var count: usize = 0;
-    const before = engine.stats();
-    for (&warm) |*ns| {
+    var before: text.Stats = undefined;
+    var before_bytes: usize = 0;
+    for (0..warm.len + 10) |i| {
         const start = clock.now(init.io);
-        for (strings, &layouts) |string, *id| {
-            id.* = (try api.layout(&.{ .style = style, .text = string, .max_width = 310 })).id;
+        for (inputs, &layouts) |input, *id| {
+            id.* = (try api.layout(&.{
+                .style = style,
+                .text = input.text,
+                .rich = if (rich) input.attrs else null,
+                .max_width = 310,
+            })).id;
             count += api.glyphs(id.*).len;
         }
-        ns.* = @intCast(start.durationTo(clock.now(init.io)).toNanoseconds());
-        var i = layouts.len;
-        while (i > 0) {
-            i -= 1;
-            api.release(layouts[i]);
+        const elapsed = start.durationTo(clock.now(init.io)).toNanoseconds();
+        var l = layouts.len;
+        while (l > 0) {
+            l -= 1;
+            api.release(layouts[l]);
         }
-        if (api.takeUploads().len != 0) return error.UnexpectedUpload;
+        const uploads = api.takeUploads();
+        if (i == 9) {
+            before = engine.stats();
+            before_bytes = counting.allocated_bytes;
+            count = 0;
+        }
+        if (i >= 10) {
+            if (uploads.len != 0) return error.UnexpectedUpload;
+            warm[i - 10] = @intCast(elapsed);
+        }
     }
     std.mem.sort(u64, &warm, {}, std.sort.asc(u64));
-    std.mem.sort(u64, &cold, {}, std.sort.asc(u64));
     const after = engine.stats();
     const hits = after.shaped_hits - before.shaped_hits;
-    const misses = after.shaped_misses - before.shaped_misses;
-    std.debug.print("ReleaseFast warm 200-string screen: median {d} us, p95 {d} us, {d}/{d} word hits, {d} atlas bytes, {d} quads across {d} frames\n", .{
-        warm[warm.len / 2] / 1000, warm[warm.len * 95 / 100] / 1000, hits, hits + misses, after.atlas_bytes, count, warm.len,
-    });
-    std.debug.print("ReleaseFast cold Japanese paragraph: median {d} us, {d} atlas bytes, {d} fresh engines\n", .{
-        cold[cold.len / 2] / 1000, cold_atlas, cold.len,
+    return .{
+        .median = warm[warm.len / 2] / 1000,
+        .p95 = warm[warm.len * 95 / 100] / 1000,
+        .hits = hits,
+        .lookups = hits + after.shaped_misses - before.shaped_misses,
+        .bytes = counting.allocated_bytes - before_bytes,
+        .atlas = after.atlas_bytes,
+        .quads = count,
+    };
+}
+
+fn parse(a: std.mem.Allocator, markup: []const u8) !text.rich.Attributed {
+    const args: text.rich.Arguments = @splat(null);
+    var diag: text.rich.Diagnostic = undefined;
+    return text.rich.parse(markup, .{}, args, try (try text.rich.Capacity.markup(markup, args)).alloc(a), &diag);
+}
+
+fn report(label: []const u8, result: Result) void {
+    std.debug.print("ReleaseFast warm 200-string {s} screen: median {d} us, p95 {d} us, {d}/{d} word hits, {d} Zig bytes, {d} atlas bytes, {d} quads across 101 frames\n", .{
+        label, result.median, result.p95, result.hits, result.lookups, result.bytes, result.atlas, result.quads,
     });
 }
