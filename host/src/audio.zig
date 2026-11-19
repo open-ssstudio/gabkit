@@ -47,10 +47,35 @@ const Clip = struct {
     options: ClipOptions,
 };
 
+const Gain = struct {
+    current: f32 = 1,
+    target: f32 = 1,
+    slope: f32 = 0,
+    remaining: usize = 0,
+
+    fn retarget(self: *Gain, target: f32) void {
+        if (self.target == target) return;
+        self.target = target;
+        self.slope = (target - self.current) / fade_frames;
+        self.remaining = fade_frames;
+    }
+
+    fn at(self: Gain, offset: usize) f32 {
+        if (offset >= self.remaining) return self.target;
+        return self.current + self.slope * @as(f32, @floatFromInt(offset));
+    }
+
+    fn advance(self: *Gain, frames: usize) void {
+        self.current = self.at(frames);
+        self.remaining -|= frames;
+    }
+};
+
 const Voice = struct {
     handle: VoiceHandle,
     clip: ClipId,
-    params: VoiceParams,
+    pitch: f32,
+    gain: Gain,
     loop: bool,
     position: f64 = 0,
     started: bool = false,
@@ -65,7 +90,7 @@ const Voice = struct {
         const index: usize = @intFromFloat(@min(self.position, end - 1));
         const next = if (self.loop and index + 1 == frames.len) 0 else @min(index + 1, frames.len - 1);
         const frac: f32 = @floatCast(@min(self.position - @as(f64, @floatFromInt(index)), 1));
-        self.position += self.params.pitch;
+        self.position += self.pitch;
         if (self.loop and self.position >= end) self.position = @mod(self.position, end);
         return .{
             frames[index][0] + (frames[next][0] - frames[index][0]) * frac,
@@ -115,8 +140,8 @@ const Core = struct {
     voices: std.ArrayList(Voice),
     clips: []Clip,
     clip_count: std.atomic.Value(usize) = .init(0),
-    buses: []f32,
-    master: f32 = 1,
+    buses: []Gain,
+    master: Gain = .{},
     // Accumulate fades into these future frames so repeated steals can
     // preserve every audible tail with fixed memory.
     tails: [fade_frames]Frame = @splat(.{ 0, 0 }),
@@ -128,8 +153,8 @@ const Core = struct {
         errdefer voices.deinit(allocator);
         const clips = try allocator.alloc(Clip, options.clips);
         errdefer allocator.free(clips);
-        const buses = try allocator.alloc(f32, options.buses);
-        @memset(buses, 1);
+        const buses = try allocator.alloc(Gain, options.buses);
+        @memset(buses, .{});
         return .{ .voices = voices, .clips = clips, .buses = buses };
     }
 
@@ -169,12 +194,13 @@ const Core = struct {
             .set_voice => |update| {
                 for (self.voices.items) |*voice| {
                     if (voice.handle != update.handle) continue;
-                    voice.params = update.params;
+                    voice.pitch = update.params.pitch;
+                    voice.gain.retarget(update.params.volume);
                     break;
                 }
             },
-            .bus_gain => |change| self.buses[change.bus] = change.gain,
-            .master_gain => |gain| self.master = gain,
+            .bus_gain => |change| self.buses[change.bus].retarget(change.gain),
+            .master_gain => |gain| self.master.retarget(gain),
         }
         return true;
     }
@@ -211,7 +237,7 @@ const Core = struct {
         if (!original.started) return;
         var voice = original;
         const clip = self.clips[@backingInt(voice.clip)];
-        const gain = voice.params.volume * self.buses[clip.options.bus] * self.master * voice.fadeInGain();
+        const gain = voice.gain.current * self.buses[clip.options.bus].current * self.master.current * voice.fadeInGain();
         for (0..fade_frames) |i| {
             const frame = &self.tails[(self.tail_cursor + i) % fade_frames];
             const weight = gain * @as(f32, @floatFromInt(fade_frames - 1 - i)) / (fade_frames - 1);
@@ -232,21 +258,25 @@ const Core = struct {
             var voice = original;
             const clip = self.clips[@backingInt(voice.clip)];
             const end: f64 = @floatFromInt(clip.frames.len);
-            const gain = voice.params.volume * self.buses[clip.options.bus] * self.master;
-            for (output) |*frame| {
+            const bus = self.buses[clip.options.bus];
+            for (output, 0..) |*frame, i| {
                 if (voice.position >= end) break;
                 const sample = voice.sample(clip.frames);
+                const gain = voice.gain.at(i) * bus.at(i) * self.master.at(i);
                 const effective_gain = if (voice.fade_in == 0) gain else gain * voice.fadeInGain();
                 voice.fade_in -|= 1;
                 inline for (0..2) |ch| frame[ch] += sample[ch] * effective_gain;
             }
             if (voice.position < end) {
+                voice.gain.advance(output.len);
                 voice.started = voice.started or output.len != 0;
                 self.voices.items[live] = voice;
                 live += 1;
             }
         }
         self.voices.items.len = live;
+        self.master.advance(output.len);
+        for (self.buses) |*bus| bus.advance(output.len);
         for (output) |*frame| {
             inline for (0..2) |ch| frame[ch] = std.math.clamp(frame[ch], -1, 1);
         }
@@ -346,7 +376,13 @@ pub const Mixer = struct {
         if (@backingInt(clip) >= self.clipCount()) return error.UnknownClip;
         const params = try (VoiceParams{ .volume = options.volume, .pitch = options.pitch }).validate();
         const handle: VoiceHandle = @fromBackingInt(self.next_handle);
-        if (!self.commands.push(.{ .play = .{ .handle = handle, .clip = clip, .params = params, .loop = options.loop } }))
+        if (!self.commands.push(.{ .play = .{
+            .handle = handle,
+            .clip = clip,
+            .pitch = params.pitch,
+            .gain = .{ .current = params.volume, .target = params.volume },
+            .loop = options.loop,
+        } }))
             return null;
         self.next_handle +%= 1;
         return handle;
@@ -439,7 +475,8 @@ fn testPlay(core: *Core, handle: u64, clip: ClipId, options: PlayOptions) void {
     std.debug.assert(core.play(.{
         .handle = @fromBackingInt(handle),
         .clip = clip,
-        .params = .{ .volume = options.volume, .pitch = options.pitch },
+        .pitch = options.pitch,
+        .gain = .{ .current = options.volume, .target = options.volume },
         .loop = options.loop,
     }));
 }
@@ -472,8 +509,8 @@ test "mixer sums before clamping and applies voice, bus and master gains" {
     testPlay(&core, 1, clip, .{});
     core.mix(&output);
     try std.testing.expectEqual(Frame{ 1, -1 }, output[0]);
-    core.master = 0.5;
-    core.buses[1] = 0.5;
+    core.master = .{ .current = 0.5, .target = 0.5 };
+    core.buses[1] = .{ .current = 0.5, .target = 0.5 };
     testPlay(&core, 2, clip, .{ .volume = 0.5 });
     core.mix(&output);
     try std.testing.expectEqual(Frame{ 0.09375, -0.09375 }, output[0]);
@@ -491,7 +528,7 @@ test "mixer steals the oldest eligible voice at the clip and pool caps" {
     testPlay(&core, 2, repeated, .{ .volume = 0.5 });
     testPlay(&core, 3, repeated, .{ .volume = 0.75 });
     try std.testing.expectEqual(first, core.voices.items[0].clip);
-    try std.testing.expectEqual(@as(f32, 0.5), core.voices.items[1].params.volume);
+    try std.testing.expectEqual(@as(f32, 0.5), core.voices.items[1].gain.current);
     testPlay(&core, 4, last, .{});
     var output: [1]Frame = undefined;
     core.mix(&output);
@@ -534,8 +571,40 @@ test "loop interpolates across its seam and a handle updates the live voice" {
     try std.testing.expectEqualSlices(Frame, &.{ .{ 0.25, 0 }, .{ 0.5, 0 }, .{ 0.75, 0 }, .{ 0.5, 0 }, .{ 0.25, 0 } }, &output);
     _ = core.apply(.{ .set_voice = .{ .handle = @fromBackingInt(0), .params = .{ .pitch = 3, .volume = 0.5 } } }, 1);
     core.mix(output[0..3]);
-    try std.testing.expectEqualSlices(Frame, &.{ .{ 0.25, 0 }, .{ 0.25, 0 }, .{ 0.25, 0 } }, output[0..3]);
+    for (output[0..3], 0..) |frame, i| {
+        const volume = 1 - 0.5 * @as(f32, @floatFromInt(i)) / fade_frames;
+        try std.testing.expectApproxEqAbs(0.5 * volume, frame[0], 0.000001);
+        try std.testing.expectEqual(@as(f32, 0), frame[1]);
+    }
     try std.testing.expectEqual(@as(f64, 1.5), core.voices.items[0].position);
+}
+
+test "voice, bus and master gain changes ramp linearly across mix blocks" {
+    const allocator = std.testing.allocator;
+    const handle: VoiceHandle = @fromBackingInt(0);
+    for ([_]Command{
+        .{ .set_voice = .{ .handle = handle, .params = .{ .volume = 0 } } },
+        .{ .bus_gain = .{ .bus = 0, .gain = 0 } },
+        .{ .master_gain = 0 },
+    }) |command| {
+        var core = try Core.init(allocator, .{ .voices = 1, .clips = 1 });
+        defer core.deinit(allocator);
+        const clip = try testClip(&core, allocator, &.{.{ 1, -1 }}, .{});
+        testPlay(&core, 0, clip, .{ .loop = true });
+        var output: [fade_frames + 2]Frame = undefined;
+        core.mix(output[0..1]);
+        _ = core.apply(command, 1);
+        const split = fade_frames / 2;
+        core.mix(output[1..split]);
+        core.mix(output[split..]);
+
+        try std.testing.expectEqual(Frame{ 1, -1 }, output[0]);
+        for (output[1..], 0..) |frame, i| {
+            const expected = 1 - @as(f32, @floatFromInt(i)) / fade_frames;
+            try std.testing.expectApproxEqAbs(expected, frame[0], 0.000001);
+            try std.testing.expectApproxEqAbs(-expected, frame[1], 0.000001);
+        }
+    }
 }
 
 test "stolen and stopped voices fade over 3 ms and stale handles leave replacements alone" {
