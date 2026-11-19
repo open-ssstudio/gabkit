@@ -63,23 +63,44 @@ The engine closes newly opened faces that lack coverage and caches up to 4,096 n
 
 The bundled Noto sets cover base Latin, Vietnamese and the shipped Japanese sample strings and kana. Generate each game’s language subsets from its own string table. Supply plain UTF-8 with one resolved string per line. The tool retains base Latin, Vietnamese and common punctuation as well as the table’s characters, and HarfBuzz retains the needed layout and variation data.
 
+Both the bundled and test subsets use the variable fonts from Google Fonts commit `cc5661d43cd4f9aad5567033a8e15ca28dc35c86`. For regeneration, save the two upstream files with the names below under `ui/artifacts/inputs/`. The demo loads the embedded bundles and symbol font. Only font regeneration requires the upstream files.
+
+| Local filename | Pinned source | SHA-256 |
+|---|---|---|
+| `NotoSans.ttf` | [Noto Sans (width and weight)](https://raw.githubusercontent.com/google/fonts/cc5661d43cd4f9aad5567033a8e15ca28dc35c86/ofl/notosans/NotoSans%5Bwdth,wght%5D.ttf) | `bfb7bb691513f12e734dc346c03a03f784912432d7e3fa8e56efcf906fe86b3d` |
+| `NotoSansJP.ttf` | [Noto Sans JP (weight)](https://raw.githubusercontent.com/google/fonts/cc5661d43cd4f9aad5567033a8e15ca28dc35c86/ofl/notosansjp/NotoSansJP%5Bwght%5D.ttf) | `c2f3b4d463500a2ddcd3849cded1fceeb9fd6d1c32e6cbecd568453ba50fc68f` |
+
+Regenerate the bundled fonts and test fixtures from the repository root. The test commands use `hb-subset` from HarfBuzz 14.1.0. The first three lines of the bundled string table match the demo paragraphs. The remaining characters and ranges cover test cases for CJK, combining marks, ellipsis, whitespace and malformed UTF-8, as well as the demo’s symbol sample.
+
 ```sh
 cd ui
-zig build font-pack -- artifacts/inputs/NotoSans.ttf src/text/bundled/strings.txt artifacts/NotoSans.ttf.zst
-zig build font-pack -- artifacts/inputs/NotoSansJP.ttf src/text/bundled/strings.txt artifacts/NotoSansJP.ttf.zst
+zig build font-pack -- artifacts/inputs/NotoSans.ttf src/text/bundled/strings.txt src/text/bundled/NotoSans.ttf.zst
+zig build font-pack -- artifacts/inputs/NotoSansJP.ttf src/text/bundled/strings.txt src/text/bundled/NotoSansJP.ttf.zst
+
+mkdir -p artifacts/fix-wave3
+{
+    head -n 3 src/text/bundled/strings.txt
+    printf '%s\n' '山次©™♥▶✔' 'ấ̂́…�'
+} > artifacts/fix-wave3/test-strings.txt
+for font in NotoSans NotoSansJP; do
+    hb-subset "artifacts/inputs/${font}.ttf" \
+        --text-file=artifacts/fix-wave3/test-strings.txt \
+        --unicodes+=20-7E,2003,3000 --notdef-outline \
+        --output-file="src/text/testdata/${font}-test.ttf"
+done
 ```
 
-| Face | Original bytes | Subset bytes | zstd bytes |
-|---|---:|---:|---:|
-| Noto Sans | 2,049,096 | 176,116 | 96,761 |
-| Noto Sans JP | 9,589,900 | 255,980 | 143,301 |
-| idle-001 Alegreya Sans Black, sample pack | 267,756 | 64,472 | 32,741 |
+| Face | Original bytes | Bundled subset bytes | Bundled zstd bytes | Test subset bytes |
+|---|---:|---:|---:|---:|
+| Noto Sans | 2,049,096 | 176,116 | 96,761 | 68,004 |
+| Noto Sans JP | 9,589,900 | 255,980 | 143,301 | 61,284 |
+| idle-001 Alegreya Sans Black, sample pack | 267,756 | 64,472 | 32,741 | |
 
 ## Verification
 
 Run `zig build test --summary all`, `zig build text-bench`, `zig build text-demo` and `zig build cross` from `ui/`. The demo is controlled by the `renderer` build option and produces PNGs under `artifacts/u3-demo/`. It uses surfaceless EGL on Linux when available. The cross step builds Android arm64, x86_64 and armv7 for API 29 and iOS device and simulator arm64. Each iOS output directory contains the Zig and native C/C++ archives. The cross symbols exercise the module and are verification entry points.
 
-The Unicode 18.0 corpora produced **19,174/19,346** line-break and **843/853** grapheme-break passes with libunibreak 8.0.1. The tests pin the exact mismatch sets. The same library on its supplied Unicode 17.0 corpora produced 19,196/19,338 and 766/766, respectively. The differences below group the Unicode 18 mismatched boundaries by their expected rule.
+The tests embed the corpora from the pinned Unicode 18.0 UCD dependency and load the checked-in font fixtures. With libunibreak 8.0.1 they produce **19,174/19,346** line-break and **843/853** grapheme-break passes and pin the exact mismatch sets. The same library on its supplied Unicode 17.0 corpora produced 19,196/19,338 and 766/766, respectively. The differences below group the Unicode 18 mismatched boundaries by their expected rule.
 
 | Rule | Observed difference | Count |
 |---|---|---:|
@@ -98,6 +119,6 @@ The 200-string counting test measures **0 Zig bytes, 23,400/23,400 cache hits an
 
 ## Licences and notices
 
-Runtime dependencies are HarfBuzz 15.1.0 (MIT, including the Microsoft USE notice), FreeType 2.15.0 (FreeType License), libunibreak 8.0.1 (zlib) and zstd 1.5.7 (BSD-3-Clause). Unicode License V3 covers the HarfBuzz and libunibreak Unicode data. The demo also uses raylib 6.2 (zlib) and a subset of [Adwaita Mono](../ui/tools/text_demo_assets/OFL.txt) for its symbol sample. The Thai and Korean test fixtures are [Noto subsets](../ui/src/text/testdata/OFL.txt). The HarfBuzz subsetter and zstd compressor are built only for the font-pack tool. Include the [native licences](../ui/src/text/notices/) and [Noto OFL and copyright notice](../ui/src/text/bundled/OFL.txt) when distributing the corresponding binaries or fonts.
+Runtime dependencies are HarfBuzz 15.1.0 (MIT, including the Microsoft USE notice), FreeType 2.15.0 (FreeType License), libunibreak 8.0.1 (zlib) and zstd 1.5.7 (BSD-3-Clause). Unicode License V3 covers the HarfBuzz and libunibreak Unicode data and the Unicode 18.0 test corpora. The demo also uses raylib 6.2 (zlib) and a subset of [Adwaita Mono](../ui/tools/text_demo_assets/OFL.txt) for its symbol sample. The Latin, Japanese, Thai and Korean test fonts are [Noto subsets](../ui/src/text/testdata/OFL.txt). The HarfBuzz subsetter and zstd compressor are built only for the font-pack tool. Include the [native licences](../ui/src/text/notices/) and [Noto OFL and copyright notice](../ui/src/text/bundled/OFL.txt) when distributing the corresponding binaries or fonts.
 
 Portions of this software are copyright © 2026 The FreeType Project (www.freetype.org). All rights reserved.
