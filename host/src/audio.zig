@@ -12,6 +12,7 @@ const warm_chunks = 4;
 const resampler_lookahead = 7;
 const fade_frames = sample_rate * 3 / 1000;
 const command_capacity = 256;
+const control_reserve = 16;
 
 pub const ClipId = enum(usize) { _ };
 pub const VoiceHandle = enum(u64) { _ };
@@ -53,6 +54,10 @@ const Gain = struct {
     slope: f32 = 0,
     remaining: usize = 0,
 
+    fn init(value: f32) Gain {
+        return .{ .current = value, .target = value };
+    }
+
     fn retarget(self: *Gain, target: f32) void {
         if (self.target == target) return;
         self.target = target;
@@ -68,6 +73,24 @@ const Gain = struct {
     fn advance(self: *Gain, frames: usize) void {
         self.current = self.at(frames);
         self.remaining -|= frames;
+    }
+};
+
+const SharedGain = struct {
+    requested: std.atomic.Value(u32) = .init(@bitCast(@as(f32, 1))),
+    ramp: Gain = .{},
+
+    fn request(self: *SharedGain, db: f32) void {
+        self.requested.store(@bitCast(dbToGain(if (db > 0) 0 else db)), .monotonic);
+    }
+
+    fn sync(self: *SharedGain, started: bool) void {
+        const target: f32 = @bitCast(self.requested.load(.monotonic));
+        if (started) {
+            self.ramp.retarget(target);
+        } else {
+            self.ramp = Gain.init(target);
+        }
     }
 };
 
@@ -104,8 +127,6 @@ const Command = union(enum) {
     stop: VoiceHandle,
     stop_all,
     set_voice: struct { handle: VoiceHandle, params: VoiceParams },
-    bus_gain: struct { bus: usize, gain: f32 },
-    master_gain: f32,
 };
 
 const Commands = struct {
@@ -116,7 +137,9 @@ const Commands = struct {
 
     fn push(self: *Commands, command: Command) bool {
         const write = self.write.load(.monotonic);
-        if (write -% self.read.load(.acquire) == command_capacity) {
+        const available = command_capacity - (write -% self.read.load(.acquire));
+        const reserve: usize = if (command == .play) control_reserve else 0;
+        if (available <= reserve) {
             _ = self.dropped.fetchAdd(1, .monotonic);
             return false;
         }
@@ -140,8 +163,9 @@ const Core = struct {
     voices: std.ArrayList(Voice),
     clips: []Clip,
     clip_count: std.atomic.Value(usize) = .init(0),
-    buses: []Gain,
-    master: Gain = .{},
+    buses: []SharedGain,
+    master: SharedGain = .{},
+    started: bool = false,
     // Accumulate fades into these future frames so repeated steals can
     // preserve every audible tail with fixed memory.
     tails: [fade_frames]Frame = @splat(.{ 0, 0 }),
@@ -153,7 +177,7 @@ const Core = struct {
         errdefer voices.deinit(allocator);
         const clips = try allocator.alloc(Clip, options.clips);
         errdefer allocator.free(clips);
-        const buses = try allocator.alloc(Gain, options.buses);
+        const buses = try allocator.alloc(SharedGain, options.buses);
         @memset(buses, .{});
         return .{ .voices = voices, .clips = clips, .buses = buses };
     }
@@ -195,12 +219,14 @@ const Core = struct {
                 for (self.voices.items) |*voice| {
                     if (voice.handle != update.handle) continue;
                     voice.pitch = update.params.pitch;
-                    voice.gain.retarget(update.params.volume);
+                    if (voice.started) {
+                        voice.gain.retarget(update.params.volume);
+                    } else {
+                        voice.gain = Gain.init(update.params.volume);
+                    }
                     break;
                 }
             },
-            .bus_gain => |change| self.buses[change.bus].retarget(change.gain),
-            .master_gain => |gain| self.master.retarget(gain),
         }
         return true;
     }
@@ -237,7 +263,7 @@ const Core = struct {
         if (!original.started) return;
         var voice = original;
         const clip = self.clips[@backingInt(voice.clip)];
-        const gain = voice.gain.current * self.buses[clip.options.bus].current * self.master.current * voice.fadeInGain();
+        const gain = voice.gain.current * self.buses[clip.options.bus].ramp.current * self.master.ramp.current * voice.fadeInGain();
         for (0..fade_frames) |i| {
             const frame = &self.tails[(self.tail_cursor + i) % fade_frames];
             const weight = gain * @as(f32, @floatFromInt(fade_frames - 1 - i)) / (fade_frames - 1);
@@ -247,6 +273,7 @@ const Core = struct {
     }
 
     fn mix(self: *Core, output: []Frame) void {
+        self.started = self.started or output.len != 0;
         for (output) |*frame| {
             frame.* = self.tails[self.tail_cursor];
             self.tails[self.tail_cursor] = .{ 0, 0 };
@@ -258,11 +285,11 @@ const Core = struct {
             var voice = original;
             const clip = self.clips[@backingInt(voice.clip)];
             const end: f64 = @floatFromInt(clip.frames.len);
-            const bus = self.buses[clip.options.bus];
+            const bus = self.buses[clip.options.bus].ramp;
             for (output, 0..) |*frame, i| {
                 if (voice.position >= end) break;
                 const sample = voice.sample(clip.frames);
-                const gain = voice.gain.at(i) * bus.at(i) * self.master.at(i);
+                const gain = voice.gain.at(i) * bus.at(i) * self.master.ramp.at(i);
                 const effective_gain = if (voice.fade_in == 0) gain else gain * voice.fadeInGain();
                 voice.fade_in -|= 1;
                 inline for (0..2) |ch| frame[ch] += sample[ch] * effective_gain;
@@ -275,8 +302,8 @@ const Core = struct {
             }
         }
         self.voices.items.len = live;
-        self.master.advance(output.len);
-        for (self.buses) |*bus| bus.advance(output.len);
+        self.master.ramp.advance(output.len);
+        for (self.buses) |*bus| bus.ramp.advance(output.len);
         for (output) |*frame| {
             inline for (0..2) |ch| frame[ch] = std.math.clamp(frame[ch], -1, 1);
         }
@@ -371,7 +398,8 @@ pub const Mixer = struct {
         return self.core.clip_count.load(.acquire);
     }
 
-    /// Returns null when the command ring is full.
+    /// Returns null if enqueueing would use a slot reserved for control commands.
+    /// The callback can also drop an enqueued play if no voice is eligible for replacement.
     pub fn play(self: *Mixer, clip: ClipId, options: PlayOptions) error{ UnknownClip, InvalidVoice }!?VoiceHandle {
         if (@backingInt(clip) >= self.clipCount()) return error.UnknownClip;
         const params = try (VoiceParams{ .volume = options.volume, .pitch = options.pitch }).validate();
@@ -380,7 +408,7 @@ pub const Mixer = struct {
             .handle = handle,
             .clip = clip,
             .pitch = params.pitch,
-            .gain = .{ .current = params.volume, .target = params.volume },
+            .gain = Gain.init(params.volume),
             .loop = options.loop,
         } }))
             return null;
@@ -402,14 +430,17 @@ pub const Mixer = struct {
     }
 
     pub fn setMasterDb(self: *Mixer, db: f32) bool {
-        return self.commands.push(.{ .master_gain = dbToGain(if (db > 0) 0 else db) });
+        self.core.master.request(db);
+        return true;
     }
 
     pub fn setBusDb(self: *Mixer, bus: usize, db: f32) error{UnknownBus}!bool {
         if (bus >= self.core.buses.len) return error.UnknownBus;
-        return self.commands.push(.{ .bus_gain = .{ .bus = bus, .gain = dbToGain(if (db > 0) 0 else db) } });
+        self.core.buses[bus].request(db);
+        return true;
     }
 
+    /// Counts rejected commands and plays dropped by the callback at voice capacity.
     pub fn droppedCommands(self: *const Mixer) usize {
         return self.commands.dropped.load(.monotonic);
     }
@@ -450,6 +481,8 @@ pub const Mixer = struct {
             if (!self.core.apply(command, clip_count)) _ = self.commands.dropped.fetchAdd(1, .monotonic);
         }
 
+        self.core.master.sync(self.core.started);
+        for (self.core.buses) |*bus| bus.sync(self.core.started);
         var remaining = frames;
         while (remaining > 0) {
             const chunk = self.scratch[0..@min(remaining, chunk_frames)];
@@ -476,7 +509,7 @@ fn testPlay(core: *Core, handle: u64, clip: ClipId, options: PlayOptions) void {
         .handle = @fromBackingInt(handle),
         .clip = clip,
         .pitch = options.pitch,
-        .gain = .{ .current = options.volume, .target = options.volume },
+        .gain = Gain.init(options.volume),
         .loop = options.loop,
     }));
 }
@@ -509,8 +542,8 @@ test "mixer sums before clamping and applies voice, bus and master gains" {
     testPlay(&core, 1, clip, .{});
     core.mix(&output);
     try std.testing.expectEqual(Frame{ 1, -1 }, output[0]);
-    core.master = .{ .current = 0.5, .target = 0.5 };
-    core.buses[1] = .{ .current = 0.5, .target = 0.5 };
+    core.master.ramp = Gain.init(0.5);
+    core.buses[1].ramp = Gain.init(0.5);
     testPlay(&core, 2, clip, .{ .volume = 0.5 });
     core.mix(&output);
     try std.testing.expectEqual(Frame{ 0.09375, -0.09375 }, output[0]);
@@ -579,24 +612,66 @@ test "loop interpolates across its seam and a handle updates the live voice" {
     try std.testing.expectEqual(@as(f64, 1.5), core.voices.items[0].position);
 }
 
+const GainKind = enum { voice, bus, master };
+
+fn muteTestGain(mixer: *Mixer, kind: GainKind, handle: VoiceHandle) !void {
+    switch (kind) {
+        .voice => try std.testing.expect(try mixer.setVoice(handle, .{ .volume = 0 })),
+        .bus => try std.testing.expect(try mixer.setBusDb(0, -80)),
+        .master => try std.testing.expect(mixer.setMasterDb(-80)),
+    }
+}
+
+test "gain settings before the first mix start at the requested level" {
+    const allocator = std.testing.allocator;
+    const Sink = struct {
+        fn write(dest: *Frame, frames: []const Frame) bool {
+            dest.* = frames[0];
+            return true;
+        }
+    };
+    for (std.enums.values(GainKind)) |kind| {
+        var mixer: Mixer = .{
+            .allocator = allocator,
+            .core = try Core.init(allocator, .{ .voices = 1, .clips = 1 }),
+            .stream = undefined,
+        };
+        defer mixer.core.deinit(allocator);
+        const clip = try testClip(&mixer.core, allocator, &.{.{ 1, -1 }}, .{});
+        const handle = (try mixer.play(clip, .{ .loop = true })).?;
+        try muteTestGain(&mixer, kind, handle);
+
+        var output: Frame = undefined;
+        mixer.render(1, &output, Sink.write);
+        try std.testing.expectEqual(Frame{ 0, 0 }, output);
+    }
+}
+
 test "voice, bus and master gain changes ramp linearly across mix blocks" {
     const allocator = std.testing.allocator;
     const handle: VoiceHandle = @fromBackingInt(0);
-    for ([_]Command{
-        .{ .set_voice = .{ .handle = handle, .params = .{ .volume = 0 } } },
-        .{ .bus_gain = .{ .bus = 0, .gain = 0 } },
-        .{ .master_gain = 0 },
-    }) |command| {
-        var core = try Core.init(allocator, .{ .voices = 1, .clips = 1 });
+    for (std.enums.values(GainKind)) |kind| {
+        var mixer: Mixer = .{
+            .allocator = allocator,
+            .core = try Core.init(allocator, .{ .voices = 1, .clips = 1 }),
+            .stream = undefined,
+        };
+        const core = &mixer.core;
         defer core.deinit(allocator);
-        const clip = try testClip(&core, allocator, &.{.{ 1, -1 }}, .{});
-        testPlay(&core, 0, clip, .{ .loop = true });
+        const clip = try testClip(core, allocator, &.{.{ 1, -1 }}, .{});
+        testPlay(core, 0, clip, .{ .loop = true });
         var output: [fade_frames + 2]Frame = undefined;
         core.mix(output[0..1]);
-        _ = core.apply(command, 1);
+        try muteTestGain(&mixer, kind, handle);
+        const Sink = struct {
+            fn write(dest: []Frame, frames: []const Frame) bool {
+                @memcpy(dest, frames);
+                return true;
+            }
+        };
         const split = fade_frames / 2;
-        core.mix(output[1..split]);
-        core.mix(output[split..]);
+        mixer.render(split - 1, @as([]Frame, output[1..split]), Sink.write);
+        mixer.render(output.len - split, @as([]Frame, output[split..]), Sink.write);
 
         try std.testing.expectEqual(Frame{ 1, -1 }, output[0]);
         for (output[1..], 0..) |frame, i| {
@@ -694,7 +769,10 @@ test "threaded callback drains commands while the producer publishes clips" {
         defer consumer.join();
         defer stress.done.store(true, .release);
         for (0..clip_capacity - 1) |i| {
-            const clip = try testClip(&mixer.core, allocator, &.{.{ 0.125, -0.125 }}, .{ .bus = i % 2 });
+            const bus = i % 2;
+            const clip = try testClip(&mixer.core, allocator, &.{.{ 0.125, -0.125 }}, .{ .bus = bus });
+            _ = mixer.setMasterDb(if (bus == 0) -6 else 0);
+            _ = try mixer.setBusDb(bus, if (bus == 0) 0 else -6);
             for (0..32) |_| {
                 const handle = (try mixer.play(clip, .{ .loop = true })) orelse continue;
                 _ = try mixer.setVoice(handle, .{ .volume = 0.5, .pitch = 1.25 });
@@ -703,6 +781,7 @@ test "threaded callback drains commands while the producer publishes clips" {
         }
 
         const final = try testClip(&mixer.core, allocator, &.{.{ 0.875, -0.875 }}, .{});
+        _ = mixer.setMasterDb(0);
         while (!mixer.stopAll()) std.atomic.spinLoopHint();
         while ((try mixer.play(final, .{ .loop = true })) == null) std.atomic.spinLoopHint();
     }
@@ -846,13 +925,28 @@ test "dummy SDL driver plays resampled PCM and allocates no memory during warm p
     try testing.expect(sdl.SDL_UnlockAudioStream(mixer.stream));
     try testing.expectEqual(cursor, paused_cursor);
 
-    for (2..command_capacity) |_| try testing.expect(mixer.setMasterDb(-3));
+    for (2..command_capacity - control_reserve) |_| {
+        try testing.expect((try mixer.play(clip, .{})) != null);
+    }
     try testing.expectEqual(@as(?VoiceHandle, null), try mixer.play(clip, .{}));
+    for (0..control_reserve - 2) |_| try testing.expect(mixer.stop(handle));
+    try testing.expect(try mixer.setVoice(replacement, .{ .volume = 0.5 }));
+    try testing.expect(mixer.stopAll());
+    try testing.expect(mixer.setMasterDb(-80));
+    try testing.expect(try mixer.setBusDb(1, -80));
     try testing.expectEqual(@as(usize, 1), mixer.droppedCommands());
+
+    probe.audible.store(false, .release);
     try mixer.@"resume"();
     try probe.wait(2);
     try testing.expect(sdl.SDL_LockAudioStream(mixer.stream));
-    const active = mixer.core.voices.items[0].handle;
+    const active_count = mixer.core.voices.items.len;
+    const master = mixer.core.master.ramp.current;
+    const bus = mixer.core.buses[1].ramp.current;
     try testing.expect(sdl.SDL_UnlockAudioStream(mixer.stream));
-    try testing.expectEqual(replacement, active);
+    try testing.expectEqual(@as(usize, 0), active_count);
+    try testing.expectEqual(@as(f32, 0), master);
+    try testing.expectEqual(@as(f32, 0), bus);
+    // The first callback still plays the previously mixed voice's stop fade.
+    try testing.expect(probe.audible.load(.acquire));
 }

@@ -123,13 +123,16 @@ eligible voice that respects the clip cap. If no voice is eligible, the callback
 increments `droppedCommands()`. Audible stops and steals add a 3 ms linear fade using
 the voice's gain at the time of the command. A replacement voice fades in over the same interval.
 `setMasterDb` and `setBusDb` take gains in dB (0 dB is unity, −80 dB is mute). Changes to voice volume,
-bus gain and master gain ramp linearly from their current value to the new target over 3 ms. The mixer
-sums voices and fades, then hard-clamps the result to [−1, 1].
+bus gain and master gain ramp linearly from their current value to the new target over 3 ms. The initial
+mix and each newly started voice begin at their requested gains. The mixer sums voices and fades, then
+hard-clamps the result to [−1, 1].
 
-The game thread submits commands through a 256-entry single-producer, single-consumer ring. A full ring
-drops the incoming command and increments the atomic `droppedCommands()` counter. `play` returns null on
-a drop and the other command methods return false. SDL's audio thread owns the voices, gains and scratch
-buffer. Its stream callback consumes one batch of commands in order, mixes the requested frames in
+The game thread submits play, stop and voice commands through a 256-entry single-producer, single-consumer
+ring. Plays leave 16 slots reserved for `stop`, `stopAll` and `setVoice`. Rejected plays return null,
+and control commands return false if they exhaust the ring. Both increment `droppedCommands()`.
+Master and bus setters publish atomic targets independently of the ring. Each callback picks up the latest
+target for each gain and owns the gain ramps, voices and scratch buffer. The callback consumes one batch
+of commands in order, mixes the requested frames in
 1,024-frame chunks and submits them to SDL. It takes no GabKit locks and needs no per-frame call from the
 game. For an empty stream that needs resampling, the callback also supplies SDL 3.4's filter lookahead.
 SDL holds its own stream lock in the callback and uses it recursively for stream operations. Failed
@@ -147,7 +150,8 @@ buffers contribute their own output latency.
 
 The game calls `mixer.pause()` from its `.background` handler and `mixer.@"resume"()` from `.foreground`.
 Pausing the SDL playback device preserves mixed data and freezes voices at their current mix cursors.
-Queued commands are handled by the callback on resume. SDL failures have diagnostic text in `SDL_GetError()`.
+The first callback after resume drains queued commands in order. Plays accumulated while paused can start
+together in a burst, subject to the clip and voice caps. SDL failures have diagnostic text in `SDL_GetError()`.
 
 ## Build and tools
 
