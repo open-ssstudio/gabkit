@@ -1,5 +1,6 @@
 //! Directional screen shake with a linearly decaying envelope and a noise rate in Hz.
 const std = @import("std");
+const Rng = @import("gk_rng").Rng;
 
 pub const Shake = struct {
     offset: [2]f32 = .{ 0, 0 },
@@ -22,8 +23,8 @@ pub const Shake = struct {
         self.* = .{ .amplitude = amplitude, .duration = seconds, .frequency = frequency };
     }
 
-    /// Pass a pointer to GabKit's Rng. Skips missed noise intervals during a long frame.
-    pub fn step(self: *Shake, dt: f32, rng: anytype) void {
+    /// Skips missed noise intervals during a long frame.
+    pub fn step(self: *Shake, dt: f32, rng: *Rng) void {
         if (!std.math.isFinite(dt) or dt < 0) return;
         self.elapsed = @min(self.duration, self.elapsed + @as(f64, dt));
         if (self.elapsed >= self.duration) {
@@ -41,3 +42,31 @@ pub const Shake = struct {
         self.offset = .{ self.direction[0] * magnitude, self.direction[1] * magnitude };
     }
 };
+
+test "seeded shake holds its direction between noise intervals and decays to zero" {
+    var first_rng = Rng.init(42);
+    var second_rng = Rng.init(42);
+    var first: Shake = .{};
+    var second: Shake = .{};
+    first.add(8, 1, 4);
+    second.add(8, 1, 4);
+    var previous: [2]f32 = undefined;
+    for ([_]f32{ 0, 0.125, 0.125, 0.625, 0.125 }, [_]f32{ 8, 7, 6, 1, 0 }, 0..) |dt, amplitude, i| {
+        first.step(dt, &first_rng);
+        second.step(dt, &second_rng);
+        try std.testing.expectEqual(first.offset, second.offset);
+        const x, const y = first.offset;
+        try std.testing.expectApproxEqAbs(amplitude, @sqrt(x * x + y * y), 0.00001);
+        if (i == 1) {
+            try std.testing.expectApproxEqAbs(previous[0] * 0.875, x, 0.00001);
+            try std.testing.expectApproxEqAbs(previous[1] * 0.875, y, 0.00001);
+            first.add(6, 1, 4); // Below the active strength.
+        }
+        if (i == 2) try std.testing.expect(!std.meta.eql(previous, .{ x * (7.0 / 6.0), y * (7.0 / 6.0) }));
+        previous = first.offset;
+    }
+
+    var expected_rng = Rng.init(42);
+    for (0..3) |_| _ = expected_rng.float01();
+    try std.testing.expectEqual(expected_rng, first_rng);
+}

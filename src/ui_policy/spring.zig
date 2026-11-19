@@ -2,6 +2,15 @@
 const std = @import("std");
 const collections = @import("gk_collections");
 pub const Handle = collections.Handle;
+const rest_offset: f32 = 5e-4;
+const rest_velocity: f32 = 5e-3;
+
+fn snapToRest(value: *f64, velocity: *f64, target: f64) void {
+    if (@abs(value.* - target) <= rest_offset and @abs(velocity.*) <= rest_velocity) {
+        value.* = target;
+        velocity.* = 0;
+    }
+}
 
 pub const Params = struct {
     /// Stiffness (angular frequency squared) and damping for a unit mass.
@@ -63,10 +72,31 @@ pub const Bank = struct {
         return @floatCast(self.rows.items(.value)[try self.handles.get(handle)]);
     }
 
+    /// True while at least one spring has a nonzero offset or velocity.
+    pub fn moving(self: *const Bank) bool {
+        const rows = self.rows.slice();
+        for (rows.items(.value), rows.items(.velocity), rows.items(.target)) |x, v, target| {
+            if (x != target or v != 0) return true;
+        }
+        return false;
+    }
+
+    pub fn settled(self: *const Bank, handle: Handle) error{StaleHandle}!bool {
+        const index = try self.handles.get(handle);
+        return self.rows.items(.value)[index] == self.rows.items(.target)[index] and
+            self.rows.items(.velocity)[index] == 0;
+    }
+
+    fn snapRow(self: *Bank, index: usize) void {
+        const rows = self.rows.slice();
+        snapToRest(&rows.items(.value)[index], &rows.items(.velocity)[index], rows.items(.target)[index]);
+    }
+
     pub fn setTarget(self: *Bank, handle: Handle, target: f32) !void {
         const index = try self.handles.get(handle);
         if (!std.math.isFinite(target)) return error.InvalidSpring;
         self.rows.items(.target)[index] = target;
+        self.snapRow(index);
     }
 
     /// Displaces the current value and applies the supplied tuning.
@@ -75,6 +105,7 @@ pub const Bank = struct {
         if (!std.math.isFinite(displacement) or !params.valid()) return error.InvalidSpring;
         self.rows.items(.value)[index] += displacement;
         self.rows.items(.params)[index] = params;
+        self.snapRow(index);
     }
 
     /// Adds to velocity without displacing the current value.
@@ -82,6 +113,7 @@ pub const Bank = struct {
         const index = try self.handles.get(handle);
         if (!std.math.isFinite(velocity)) return error.InvalidSpring;
         self.rows.items(.velocity)[index] += velocity;
+        self.snapRow(index);
     }
 
     pub fn step(self: *Bank, dt: f32) void {
@@ -115,6 +147,7 @@ pub const Bank = struct {
                 x.* = target + slow_part + fast_part;
                 v.* = slow * slow_part + fast * fast_part;
             }
+            snapToRest(x, v, target);
         }
     }
 };
@@ -131,7 +164,9 @@ test "spring converges to its target after displacement and impulse" {
     bank.step(1.0 / 60.0);
     try std.testing.expect((try bank.value(h)) < 3);
     for (0..240) |_| bank.step(1.0 / 60.0);
-    try std.testing.expectApproxEqAbs(@as(f32, 5), try bank.value(h), 0.0001);
+    try std.testing.expectEqual(@as(f32, 5), try bank.value(h));
+    try std.testing.expect(try bank.settled(h));
+    try std.testing.expect(!bank.moving());
 }
 
 test "critical and overdamped springs approach from one side with variable dt" {
@@ -171,4 +206,32 @@ test "spring bank reuses slots without allocating and rejects stale handles" {
     try std.testing.expectEqual(@as(f32, 4), try bank.value(second));
     for (0..100) |_| bank.step(0.016);
     try std.testing.expectEqual(allocations, counting.allocations);
+}
+
+test "spring rest requires both a small offset and small velocity" {
+    const allocator = std.testing.allocator;
+    var bank = try Bank.init(allocator, 2);
+    defer bank.deinit(allocator);
+    const offset = try bank.create(0, .{});
+    const speed = try bank.create(0, .{});
+    try std.testing.expect(!bank.moving());
+
+    try bank.setTarget(offset, rest_offset);
+    try bank.impulse(speed, rest_velocity);
+    try std.testing.expect(try bank.settled(offset));
+    try std.testing.expectEqual(rest_offset, try bank.value(offset));
+    try std.testing.expect(try bank.settled(speed));
+    try std.testing.expect(!bank.moving());
+
+    try bank.pull(offset, 0.0006, .{});
+    try bank.impulse(speed, 0.006);
+    try std.testing.expect(!(try bank.settled(offset)));
+    try std.testing.expect(!(try bank.settled(speed)));
+    try bank.release(offset);
+    try std.testing.expectError(error.StaleHandle, bank.settled(offset));
+    try std.testing.expect(bank.moving());
+    for (0..30) |_| bank.step(1.0 / 60.0);
+    try std.testing.expect(try bank.settled(speed));
+    try std.testing.expectEqual(@as(f32, 0), try bank.value(speed));
+    try std.testing.expect(!bank.moving());
 }

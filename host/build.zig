@@ -39,18 +39,6 @@ pub fn build(b: *std.Build) void {
     const tsan_tests = b.addTest(.{ .root_module = tsan_audio, .filters = &.{"threaded callback"} });
     b.step("test-audio-tsan", "Run the threaded audio test with ThreadSanitizer").dependOn(&b.addRunArtifact(tsan_tests).step);
 
-    const gabkit = b.dependency("gabkit", .{ .target = target, .optimize = debug.host.optimize.? });
-    const shake_tests = b.addTest(.{ .root_module = b.createModule(.{
-        .root_source_file = gabkit.path("src/ui_policy/shake_test.zig"),
-        .target = target,
-        .optimize = .debug,
-        .imports = &.{
-            .{ .name = "gk_ui_policy", .module = gabkit.module("gk_ui_policy") },
-            .{ .name = "gk_rng", .module = gabkit.module("gk_rng") },
-        },
-    }) });
-    test_step.dependOn(&b.addRunArtifact(shake_tests).step);
-
     const scene = b.createModule(.{
         .root_source_file = b.path("tools/scene.zig"),
         .imports = &.{
