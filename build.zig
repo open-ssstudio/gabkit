@@ -203,6 +203,10 @@ pub fn build(b: *std.Build) void {
     const cross_all = b.step("cross", "Build GabKit and the SDL host for Android and iOS");
     if (b.isRoot()) {
         const host_cross = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "cross" });
+        host_cross.addArgs(&.{
+            b.fmt("-Dcross-optimize={s}", .{@tagName(cross_optimize)}),
+            b.fmt("-Dcross-strip={s}", .{if (cross_strip) "true" else "false"}),
+        });
         host_cross.setCwd(b.path("host"));
         host_cross.setEnvironmentVariable("ANDROID_NDK_HOME", ndk_root);
         cross_all.dependOn(&host_cross.step);

@@ -15,9 +15,11 @@ pub const World = batch.World;
 
 const max_dimension = std.math.maxInt(i31);
 
+const default_upload_bytes = 8 * 1024 * 1024;
+
 pub const Options = struct {
     max_quads: u32 = 8192,
-    upload_bytes: u32 = 8 * 1024 * 1024,
+    upload_bytes: u32 = default_upload_bytes,
     max_uploads: u16 = 256,
     bitmap: atlas.Size = .{ .layers = 2 },
     sdf: atlas.Size = .{ .layers = 4 },
@@ -62,7 +64,12 @@ const QueuedUpload = struct {
     upload: ui.text_api.Upload,
     info: ui.text_api.AtlasInfo,
     start: usize,
-    end: usize,
+};
+
+const UploadCursor = struct {
+    item: usize = 0,
+    x: u32 = 0,
+    y: u32 = 0,
 };
 
 const Target = struct {
@@ -82,11 +89,11 @@ pub const Drawer = struct {
     arrays: [2]atlas.Array,
     regions: []atlas.Region,
     atlas_staging: ?*sdl.SDL_GPUTransferBuffer = null,
-    atlas_staging_bytes: u32,
     atlas_slot: ?usize = null,
     queued: std.ArrayList(QueuedUpload) = .empty,
     upload_pixels: std.ArrayList(u8) = .empty,
     logged_growth: bool = false,
+    logged_atlas_growth: bool = false,
     unfenced_submit: bool = false,
     slots: [3]Slot = @splat(.{}),
     next_slot: usize = 0,
@@ -102,6 +109,10 @@ pub const Drawer = struct {
             return error.InvalidDrawerOptions;
         if (options.sdf_scale_override) |scale|
             if (!std.math.isFinite(scale) or scale <= 0) return error.InvalidDrawerOptions;
+        if (options.bitmap.layers > device.max_array_layers or options.sdf.layers > device.max_array_layers) {
+            _ = sdl.SDL_SetError("GabKit initial atlas layer count exceeds device limit %u", device.max_array_layers);
+            return error.AtlasCapacity;
+        }
         const vertex_bytes = try std.math.mul(u32, options.max_quads, 4 * @sizeOf(batch.Vertex));
         var drawer: Drawer = allocate: {
             const geometry = try batch.Batch.init(a, options.max_quads);
@@ -118,7 +129,6 @@ pub const Drawer = struct {
                 .batch = geometry,
                 .arrays = .{ bitmap, sdf },
                 .regions = regions,
-                .atlas_staging_bytes = options.upload_bytes,
             };
         };
         errdefer drawer.deinit();
@@ -309,11 +319,16 @@ pub const Drawer = struct {
         const index = @backingInt(info.mode);
         const array = &drawer.arrays[index];
         if (drawer.arrays[1 - @as(usize, index)].find(id) != null) return error.InvalidAtlasSize;
-        _ = array.reservePage(info, id) catch |failure| {
-            if (failure == error.AtlasCapacity)
-                _ = sdl.SDL_SetError("GabKit %s atlas has no layer for page %u (limit %u)", @tagName(info.mode).ptr, @as(c_uint, id), @as(c_uint, array.size.layers));
-            return failure;
-        };
+        try array.validatePage(info);
+        if (array.find(id) == null and array.count == array.pages.len) {
+            const limit = @min(drawer.device.max_array_layers, std.math.maxInt(u16));
+            if (array.count == limit) {
+                _ = sdl.SDL_SetError("GabKit %s atlas has no layer for page %u (device limit %u)", @tagName(info.mode).ptr, @as(c_uint, id), limit);
+                return error.AtlasCapacity;
+            }
+            array.pages = try drawer.allocator.realloc(array.pages, @min(@as(u32, array.count) * 2, limit));
+        }
+        _ = try array.reservePage(info, id);
     }
 
     /// Retain a valid snapshot until a submission succeeds.
@@ -329,14 +344,22 @@ pub const Drawer = struct {
         // Validate against both applied and pending pages without publishing the new mapping.
         defer for (&drawer.arrays) |*array| array.rollback();
         for (drawer.queued.items) |item| try drawer.reserveAtlasPage(item.info, item.upload.atlas);
-        errdefer {
+        var keep_snapshot = false;
+        errdefer if (!keep_snapshot) {
             drawer.queued.shrinkRetainingCapacity(queued_count);
             drawer.upload_pixels.shrinkRetainingCapacity(queued_bytes);
-        }
+        };
+        var capacity_error = false;
         for (text.uploads) |u| {
             const info = text.engine.atlasInfo(u.atlas);
             try atlas.Array.validateUpload(info, u);
-            try drawer.reserveAtlasPage(info, u.atlas);
+            drawer.reserveAtlasPage(info, u.atlas) catch |failure| switch (failure) {
+                error.AtlasCapacity => {
+                    capacity_error = true;
+                    continue;
+                },
+                else => return failure,
+            };
             const start = drawer.upload_pixels.items.len;
             var placement = u;
             placement.pixels = &.{};
@@ -344,10 +367,12 @@ pub const Drawer = struct {
                 .upload = placement,
                 .info = info,
                 .start = start,
-                .end = start + u.pixels.len,
             });
             drawer.upload_pixels.appendSliceAssumeCapacity(u.pixels);
         }
+        // The valid portion is owned even when the requested configuration exceeds the GPU limit.
+        keep_snapshot = true;
+        if (capacity_error) return error.AtlasCapacity;
     }
 
     fn grow(drawer: *Drawer, frame: Frame) !void {
@@ -375,32 +400,41 @@ pub const Drawer = struct {
             drawer.batch = next_batch;
             drawer.slots = next_slots;
             drawer.atlas_slot = null;
-            drawer.logGrowth();
-        }
-        const count = drawer.queued.items.len;
-        if (count > drawer.regions.len) {
-            drawer.regions = try drawer.allocator.realloc(drawer.regions, @max(count, drawer.regions.len * 2));
-            drawer.logGrowth();
-        }
-        var bytes: usize = 0;
-        for (drawer.queued.items) |u| bytes = try std.math.add(usize, std.mem.alignForward(usize, bytes, 4), try std.math.mul(usize, u.upload.w, u.upload.h));
-        if (bytes > drawer.atlas_staging_bytes) {
-            const minimum = std.math.cast(u32, bytes) orelse return error.UploadSizeOverflow;
-            const capacity = @max(minimum, drawer.atlas_staging_bytes *| 2);
-            const staging = try drawer.device.transfer(sdl.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, capacity);
-            errdefer sdl.SDL_ReleaseGPUTransferBuffer(drawer.device.handle, staging);
-            try drawer.waitAtlas();
-            if (drawer.atlas_staging) |old| sdl.SDL_ReleaseGPUTransferBuffer(drawer.device.handle, old);
-            drawer.atlas_staging = staging;
-            drawer.atlas_staging_bytes = capacity;
-            drawer.logGrowth();
+            if (!drawer.logged_growth) {
+                drawer.logged_growth = true;
+                sdl.SDL_Log("GabKit drawer grew vertex capacity at a frame boundary");
+            }
         }
     }
 
-    fn logGrowth(drawer: *Drawer) void {
-        if (drawer.logged_growth) return;
-        drawer.logged_growth = true;
-        sdl.SDL_Log("GabKit drawer grew vertex or atlas staging capacity at a frame boundary");
+    fn ensureAtlasTextures(drawer: *Drawer) !void {
+        for (drawer.queued.items) |item| try drawer.reserveAtlasPage(item.info, item.upload.atlas);
+        const device = drawer.device;
+        for (&drawer.arrays) |*array| {
+            if (array.count == 0 or (array.handle != null and array.count <= array.size.layers)) continue;
+            const layers: u16 = @intCast(array.pages.len);
+            const next = try device.image(array.size.width, array.size.height, layers, dev.coverage, sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER, true);
+            errdefer sdl.SDL_ReleaseGPUTexture(device.handle, next);
+            if (array.handle) |old| {
+                const cmd = try device.command();
+                const copy = sdl.SDL_BeginGPUCopyPass(cmd);
+                for (0..array.committed) |layer| {
+                    const loc: sdl.SDL_GPUTextureLocation = .{ .texture = old, .layer = @intCast(layer) };
+                    var dest = loc;
+                    dest.texture = next;
+                    sdl.SDL_CopyGPUTextureToTexture(copy, &loc, &dest, array.size.width, array.size.height, 1, false);
+                }
+                sdl.SDL_EndGPUCopyPass(copy);
+                if (!sdl.SDL_SubmitGPUCommandBuffer(cmd)) return error.GpuSubmit;
+                sdl.SDL_ReleaseGPUTexture(device.handle, old);
+            }
+            array.handle = next;
+            if (layers > array.size.layers and !drawer.logged_atlas_growth) {
+                drawer.logged_atlas_growth = true;
+                sdl.SDL_Log("GabKit drawer grew atlas array layers at a frame boundary");
+            }
+            array.size.layers = layers;
+        }
     }
 
     fn waitAtlas(drawer: *Drawer) !void {
@@ -410,23 +444,85 @@ pub const Drawer = struct {
         }
     }
 
-    fn stageUploads(drawer: *Drawer) !void {
-        const queued = drawer.queued.items;
-        if (queued.len == 0) return;
-        try drawer.waitAtlas();
+    fn stageUploadBatch(drawer: *Drawer, cursor: *UploadCursor) ![]const atlas.Region {
         const gpu = drawer.device.handle;
         const raw = sdl.SDL_MapGPUTransferBuffer(gpu, drawer.atlas_staging, false) orelse return error.TransferMap;
         defer sdl.SDL_UnmapGPUTransferBuffer(gpu, drawer.atlas_staging);
         const memory: [*]u8 = @ptrCast(raw);
-        var cursor: usize = 0;
-        for (queued, drawer.regions[0..queued.len]) |item, *region| {
-            const info = item.info;
-            const array = &drawer.arrays[@backingInt(info.mode)];
-            var u = item.upload;
-            u.pixels = drawer.upload_pixels.items[item.start..item.end];
-            region.* = try array.stage(info, u, memory[0..drawer.atlas_staging_bytes], &cursor);
-            if (array.handle == null)
-                array.handle = try drawer.device.image(array.size.width, array.size.height, array.size.layers, dev.coverage, sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER, true);
+        var count: usize = 0;
+        var end: usize = 0;
+        const queued = drawer.queued.items;
+        const staging_bytes = if (drawer.options.upload_bytes == 0) default_upload_bytes else drawer.options.upload_bytes;
+        while (cursor.item < queued.len and count < drawer.regions.len) : (count += 1) {
+            const offset = std.mem.alignForward(usize, end, 4);
+            if (offset >= staging_bytes) break;
+            const item = queued[cursor.item];
+            const u = item.upload;
+            const available: u32 = @intCast(staging_bytes - offset);
+            // Use whole rows when possible. A narrow buffer can split an individual row.
+            const rows = if (cursor.x == 0) available / u.w else 0;
+            const w = @min(u.w - cursor.x, available);
+            const h = @max(1, @min(u.h - cursor.y, rows));
+            const bytes = @as(usize, w) * h;
+            const start = item.start + @as(usize, cursor.y) * u.w + cursor.x;
+            @memcpy(memory[offset..][0..bytes], drawer.upload_pixels.items[start..][0..bytes]);
+            end = offset + bytes;
+            const array = drawer.arrays[@backingInt(item.info.mode)];
+            drawer.regions[count] = .{
+                .offset = @intCast(offset),
+                .layer = array.find(u.atlas).?,
+                .mode = item.info.mode,
+                .x = u.x + cursor.x,
+                .y = u.y + cursor.y,
+                .w = w,
+                .h = h,
+            };
+            cursor.x += w;
+            if (cursor.x == u.w) {
+                cursor.x = 0;
+                cursor.y += h;
+            }
+            if (cursor.y == u.h) {
+                cursor.item += 1;
+                cursor.y = 0;
+            }
+        }
+        return drawer.regions[0..count];
+    }
+
+    fn encodeUploads(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, regions: []const atlas.Region) void {
+        const copy = sdl.SDL_BeginGPUCopyPass(cmd);
+        defer sdl.SDL_EndGPUCopyPass(copy);
+        for (regions) |region| {
+            sdl.SDL_UploadToGPUTexture(copy, &.{ .transfer_buffer = drawer.atlas_staging, .offset = region.offset }, &.{
+                .texture = drawer.arrays[@backingInt(region.mode)].handle,
+                .layer = region.layer,
+                .x = region.x,
+                .y = region.y,
+                .w = region.w,
+                .h = region.h,
+                .d = 1,
+            }, false);
+        }
+    }
+
+    fn uploadBeforeDraw(drawer: *Drawer, slot: *Slot) ![]const atlas.Region {
+        if (drawer.queued.items.len == 0) return &.{};
+        if (drawer.atlas_staging == null)
+            drawer.atlas_staging = try drawer.device.transfer(sdl.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, default_upload_bytes);
+        try drawer.waitAtlas();
+        var cursor: UploadCursor = .{};
+        while (true) {
+            const regions = try drawer.stageUploadBatch(&cursor);
+            if (cursor.item == drawer.queued.items.len) return regions;
+            const cmd = try drawer.device.command();
+            drawer.encodeUploads(cmd, regions);
+            slot.fence = sdl.SDL_SubmitGPUCommandBufferAndAcquireFence(cmd) orelse {
+                drawer.unfenced_submit = true;
+                return error.GpuSubmit;
+            };
+            drawer.atlas_slot = drawer.next_slot;
+            try drawer.waitAtlas();
         }
     }
 
@@ -463,8 +559,9 @@ pub const Drawer = struct {
         const slot = &drawer.slots[drawer.next_slot];
         try slot.wait(device);
         errdefer for (&drawer.arrays) |*array| array.rollback();
-        try drawer.stageUploads();
+        try drawer.ensureAtlasTextures();
         try drawer.prepare(frame, target.width, target.height);
+        const uploads = try drawer.uploadBeforeDraw(slot);
         const vertices = std.mem.sliceAsBytes(drawer.batch.vertices[0..drawer.batch.used]);
         if (vertices.len != 0) {
             const raw = sdl.SDL_MapGPUTransferBuffer(device.handle, slot.staging, false) orelse return error.TransferMap;
@@ -485,25 +582,7 @@ pub const Drawer = struct {
                 return error.SwapchainUnavailable;
             }
         }
-        const count = drawer.queued.items.len;
-        var start: usize = 0;
-        while (start < count) {
-            const end = @min(count, start + drawer.options.max_uploads);
-            const copy = sdl.SDL_BeginGPUCopyPass(cmd);
-            for (drawer.regions[start..end]) |region| {
-                sdl.SDL_UploadToGPUTexture(copy, &.{ .transfer_buffer = drawer.atlas_staging, .offset = region.offset }, &.{
-                    .texture = drawer.arrays[@backingInt(region.mode)].handle,
-                    .layer = region.layer,
-                    .x = region.x,
-                    .y = region.y,
-                    .w = region.w,
-                    .h = region.h,
-                    .d = 1,
-                }, false);
-            }
-            sdl.SDL_EndGPUCopyPass(copy);
-            start = end;
-        }
+        if (uploads.len != 0) drawer.encodeUploads(cmd, uploads);
         if (vertices.len != 0) {
             const copy = sdl.SDL_BeginGPUCopyPass(cmd);
             sdl.SDL_UploadToGPUBuffer(copy, &.{ .transfer_buffer = slot.staging }, &.{ .buffer = slot.vertices, .size = @intCast(vertices.len) }, false);
@@ -515,7 +594,7 @@ pub const Drawer = struct {
             drawer.unfenced_submit = true;
             return error.GpuSubmit;
         };
-        if (count != 0) drawer.atlas_slot = drawer.next_slot;
+        if (uploads.len != 0) drawer.atlas_slot = drawer.next_slot;
         drawer.next_slot = (drawer.next_slot + 1) % drawer.slots.len;
         for (&drawer.arrays) |*array| array.committed = array.count;
         drawer.queued.clearRetainingCapacity();

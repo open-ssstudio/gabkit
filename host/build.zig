@@ -55,27 +55,32 @@ pub fn build(b: *std.Build) void {
     example_run.addPassthruArgs();
     b.step("example", "Build the portrait example, or run it with arguments").dependOn(&example_run.step);
 
+    const cross_optimize = b.option(std.builtin.OptimizeMode, "cross-optimize", "Mobile optimization") orelse .safe;
+    const cross_strip = b.option(bool, "cross-strip", "Strip mobile binaries") orelse true;
+    const consumer = b.step("consumer", "Build the host consumer natively and for both Android ABIs");
+    const desktop_consumer = consumerBuild(b, &.{});
+    const desktop_path = if (b.graph.host.result.os.tag == .windows) "bin/consumer.exe" else "bin/consumer";
+    consumer.dependOn(&b.addInstallFile(desktop_consumer.path(b, desktop_path), b.fmt("consumer/{s}", .{desktop_path})).step);
     for ([_][]const u8{ "arm64-v8a", "x86_64" }, [_]std.Target.Cpu.Arch{ .aarch64, .x86_64 }) |abi, arch| {
-        const mobile_target = androidTarget(b, arch);
-        const mobile = addHost(b, mobile_target, .safe) orelse return;
-        const game = b.createModule(.{
-            .root_source_file = b.path("example/mobile.zig"),
-            .target = mobile_target,
-            .optimize = .safe,
+        const mobile_consumer = consumerBuild(b, &.{
+            b.fmt("-Dtarget={s}-linux-android.29", .{@tagName(arch)}),
+            b.fmt("-Doptimize={s}", .{@tagName(cross_optimize)}),
+            b.fmt("-Dcross-strip={s}", .{if (cross_strip) "true" else "false"}),
         });
-        const lib = addMobileApp(b, mobile.host, game);
-        cross.dependOn(&b.addInstallArtifact(lib, .{ .dest_dir = .{ .override = .{ .custom = b.fmt("cross/{s}", .{abi}) } } }).step);
+        consumer.dependOn(&b.addInstallFile(mobile_consumer.path(b, "lib/libmain.so"), b.fmt("cross/{s}/libmain.so", .{abi})).step);
     }
+    cross.dependOn(consumer);
     if (b.graph.environ_map.get("IOS_SDKROOT")) |_| {
         const ios_target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .ios });
-        const ios = addHost(b, ios_target, .safe) orelse return;
+        const ios = addHost(b, ios_target, cross_optimize) orelse return;
         const ios_lib = b.addLibrary(.{
             .name = "main",
             .linkage = .static,
             .root_module = b.createModule(.{
                 .root_source_file = b.path("example/mobile.zig"),
                 .target = ios_target,
-                .optimize = .safe,
+                .optimize = cross_optimize,
+                .strip = cross_strip,
                 .imports = &.{.{ .name = "gk_host", .module = ios.host }},
             }),
         });
@@ -88,6 +93,15 @@ pub fn build(b: *std.Build) void {
         .install_dir = .prefix,
         .install_subdir = "android-java",
     }).step);
+}
+
+fn consumerBuild(b: *std.Build, args: []const []const u8) std.Build.LazyPath {
+    const build_consumer = b.addSystemCommand(&.{ b.graph.zig_exe, "build" });
+    build_consumer.addArgs(args);
+    build_consumer.setCwd(b.path("tests/consumer"));
+    build_consumer.has_side_effects = true;
+    build_consumer.addArg("--prefix");
+    return build_consumer.addOutputDirectoryArg("consumer");
 }
 
 const Modules = struct { host: *std.Build.Module, ui: *std.Build.Dependency };

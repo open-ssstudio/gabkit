@@ -102,9 +102,9 @@ test "renderer retries owned uploads and redraws changing UI without warm alloca
     var drawer_counts = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     var drawer = try gpu.Drawer.init(drawer_counts.allocator(), device, .{
         .max_quads = 1,
-        .max_uploads = 1,
-        .upload_bytes = 1,
-        .bitmap = .{ .width = 8, .height = 8, .layers = 2 },
+        .max_uploads = 8,
+        .upload_bytes = 64,
+        .bitmap = .{ .width = 8, .height = 8, .layers = 1 },
     });
     defer drawer.deinit();
     var target = try gpu.Offscreen.init(device, 32, 32);
@@ -132,10 +132,9 @@ test "renderer retries owned uploads and redraws changing UI without warm alloca
     const original = (try cache.get(&tree)).list.commands;
     const uploads = engine.takeUploads();
     try std.testing.expectEqual(1, uploads.len);
-    const another: api.Upload = .{ .atlas = 8, .x = 0, .y = 0, .w = 8, .h = 8, .pixels = &font.coverage };
     try std.testing.expectError(error.BadScissor, drawer.render(target, .{
         .ui_commands = &.{.scissor_pop},
-        .text = .{ .engine = engine, .uploads = &.{ uploads[0], another } },
+        .text = .{ .engine = engine, .uploads = uploads },
     }));
     @memset(&font.coverage, 0);
     try std.testing.expectEqual(0, engine.takeUploads().len);
@@ -143,6 +142,30 @@ test "renderer retries owned uploads and redraws changing UI without warm alloca
     var pixels: [32 * 32 * 4]u8 = undefined;
     try target.readRgba(&pixels);
     try std.testing.expectEqual(255, pixels[0]);
+    const full_page: [64]u8 = @splat(192);
+    const brighter: [4]u8 = @splat(64);
+    const existing_update: api.Upload = .{ .atlas = Font.atlas_id, .x = 4, .y = 0, .w = 4, .h = 1, .pixels = &brighter };
+    const new_pages = [_]api.Upload{
+        .{ .atlas = 8, .x = 0, .y = 0, .w = 8, .h = 8, .pixels = &full_page },
+        .{ .atlas = 9, .x = 0, .y = 0, .w = 8, .h = 8, .pixels = &full_page },
+        .{ .atlas = 10, .x = 0, .y = 0, .w = 8, .h = 8, .pixels = &full_page },
+    };
+    const left = for (original) |command| {
+        if (command == .glyph) break command.glyph;
+    } else return error.MissingTestGlyph;
+    var right = left;
+    right.atlas = 10;
+    right.dst.x += 8;
+    const growth_commands = [_]ui.draw.Command{ .{ .glyph = left }, .{ .glyph = right } };
+    _ = try drawer.render(target, .{
+        .ui_commands = &growth_commands,
+        .text = .{ .engine = engine, .uploads = &(.{existing_update} ++ new_pages) },
+    });
+    try target.readRgba(&pixels);
+    try std.testing.expectEqual(255, pixels[0]); // The existing layer survived the GPU copy.
+    try std.testing.expectEqual(64, pixels[4 * 4]); // Update to the existing layer.
+    try std.testing.expectEqual(192, pixels[8 * 4]); // A newly added layer.
+    try std.testing.expectEqual(192, pixels[(7 * 32 + 15) * 4]); // Last row of the upload.
     const below: gpu.World = .{ .solid = .{ .dst = .{ .x = 30, .y = 30, .w = 2, .h = 2 }, .tint = .{ .r = 255, .g = 0, .b = 0, .a = 255 } } };
     const frames: usize = 64;
     for (0..2) |phase| {
@@ -167,17 +190,23 @@ test "renderer retries owned uploads and redraws changing UI without warm alloca
         }
         try drawer.wait();
         if (phase == 1) {
-            try std.testing.expectEqual(ui_bytes, ui_counts.allocated_bytes);
-            try std.testing.expectEqual(drawer_bytes, drawer_counts.allocated_bytes);
+            const actual_ui_bytes = ui_counts.allocated_bytes - ui_bytes;
+            const actual_drawer_bytes = drawer_counts.allocated_bytes - drawer_bytes;
             const allocs = Memory.calls.load(.monotonic) - sdl_calls;
             const bytes = Memory.bytes.load(.monotonic) - sdl_bytes;
-            std.debug.print("Changing text and scroll, {d} measured frames: UI 0 B, drawer 0 B, SDL {d} allocation calls and {d} requested bytes\n", .{ frames, allocs, bytes });
+            std.debug.print("Changing text and scroll, {d} measured frames: UI {d} B, drawer {d} B, SDL {d} allocation calls and {d} requested bytes\n", .{ frames, actual_ui_bytes, actual_drawer_bytes, allocs, bytes });
+            try std.testing.expectEqual(0, actual_ui_bytes);
+            try std.testing.expectEqual(0, actual_drawer_bytes);
             try std.testing.expectEqual(0, allocs);
         }
     }
+    drawer.device.max_array_layers = 4;
+    const overflow: api.Upload = .{ .atlas = 11, .x = 0, .y = 0, .w = 8, .h = 8, .pixels = &full_page };
     try std.testing.expectError(error.AtlasCapacity, drawer.render(target, .{
-        .text = .{ .engine = engine, .uploads = &.{.{ .atlas = 9, .x = 0, .y = 0, .w = 8, .h = 8, .pixels = &font.coverage }} },
+        .text = .{ .engine = engine, .uploads = &.{ overflow, existing_update } },
     }));
-    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(sdl.SDL_GetError()), "no layer for page 9") != null);
-    _ = try drawer.render(target, .{ .ui_commands = (try cache.get(&tree)).list.commands });
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(sdl.SDL_GetError()), "no layer for page 11") != null);
+    _ = try drawer.render(target, .{ .ui_commands = &growth_commands });
+    try target.readRgba(&pixels);
+    try std.testing.expectEqual(64, pixels[4 * 4]);
 }

@@ -107,6 +107,140 @@ pub const Context = struct {
     }
 };
 
+const DeferredEvent = struct {
+    event: sdl.SDL_Event,
+    bytes: [1024]u8 = undefined,
+    offsets: [32]?u16 = undefined,
+    used: u16 = 0,
+
+    fn capture(e: *const sdl.SDL_Event) !DeferredEvent {
+        var pending: DeferredEvent = .{ .event = e.* };
+        switch (e.type) {
+            sdl.SDL_EVENT_TEXT_INPUT => try pending.save(0, e.text.text),
+            sdl.SDL_EVENT_TEXT_EDITING => try pending.save(0, e.edit.text),
+            sdl.SDL_EVENT_TEXT_EDITING_CANDIDATES => try pending.saveList(e.edit_candidates.candidates, e.edit_candidates.num_candidates),
+            sdl.SDL_EVENT_CLIPBOARD_UPDATE => try pending.saveList(e.clipboard.mime_types, e.clipboard.num_mime_types),
+            sdl.SDL_EVENT_DROP_BEGIN, sdl.SDL_EVENT_DROP_FILE, sdl.SDL_EVENT_DROP_TEXT, sdl.SDL_EVENT_DROP_COMPLETE, sdl.SDL_EVENT_DROP_POSITION => {
+                try pending.save(0, e.drop.source);
+                try pending.save(1, e.drop.data);
+            },
+            else => {},
+        }
+        return pending;
+    }
+
+    fn save(pending: *DeferredEvent, index: usize, ptr: [*c]const u8) !void {
+        if (ptr == null) {
+            pending.offsets[index] = null;
+            return;
+        }
+        const available = pending.bytes[pending.used..];
+        var len: usize = 0;
+        while (len < available.len and ptr[len] != 0) : (len += 1) {}
+        if (len == available.len) return error.DeferredEventTooLarge;
+        @memcpy(available[0 .. len + 1], ptr[0 .. len + 1]);
+        pending.offsets[index] = pending.used;
+        pending.used += @intCast(len + 1);
+    }
+
+    fn saveList(pending: *DeferredEvent, list: [*c]const [*c]const u8, count: i32) !void {
+        if (list == null) return;
+        if (count < 0 or count > pending.offsets.len) return error.DeferredEventTooLarge;
+        for (0..@as(usize, @intCast(count))) |i| try pending.save(i, list[i]);
+    }
+
+    fn string(pending: *const DeferredEvent, index: usize) [*c]const u8 {
+        return if (pending.offsets[index]) |offset| &pending.bytes[offset] else null;
+    }
+
+    fn restore(pending: *DeferredEvent, strings: *[33][*c]const u8) *const sdl.SDL_Event {
+        const e = &pending.event;
+        switch (e.type) {
+            sdl.SDL_EVENT_TEXT_INPUT => e.text.text = pending.string(0),
+            sdl.SDL_EVENT_TEXT_EDITING => e.edit.text = pending.string(0),
+            sdl.SDL_EVENT_TEXT_EDITING_CANDIDATES => if (e.edit_candidates.candidates != null) {
+                const len: usize = @intCast(e.edit_candidates.num_candidates);
+                for (strings[0..len], 0..) |*ptr, i| ptr.* = pending.string(i);
+                strings[len] = null;
+                e.edit_candidates.candidates = strings;
+            },
+            sdl.SDL_EVENT_CLIPBOARD_UPDATE => if (e.clipboard.mime_types != null) {
+                const len: usize = @intCast(e.clipboard.num_mime_types);
+                for (strings[0..len], 0..) |*ptr, i| ptr.* = pending.string(i);
+                strings[len] = null;
+                e.clipboard.mime_types = strings;
+            },
+            sdl.SDL_EVENT_DROP_BEGIN, sdl.SDL_EVENT_DROP_FILE, sdl.SDL_EVENT_DROP_TEXT, sdl.SDL_EVENT_DROP_COMPLETE, sdl.SDL_EVENT_DROP_POSITION => {
+                e.drop.source = pending.string(0);
+                e.drop.data = pending.string(1);
+            },
+            else => {},
+        }
+        return e;
+    }
+};
+
+const DeferredEvents = struct {
+    mutex: *sdl.SDL_Mutex,
+    events: [64]DeferredEvent = undefined,
+    head: usize = 0,
+    count: usize = 0,
+    overflow: Overflow = .{},
+
+    const Overflow = struct {
+        missed: bool = false,
+        full: bool = false,
+        background: bool = false,
+        active: ?bool = null,
+        low_memory: bool = false,
+        terminating: bool = false,
+        quit: bool = false,
+    };
+
+    const Item = union(enum) { event: DeferredEvent, overflow: Overflow };
+
+    fn push(queue: *DeferredEvents, event: *const sdl.SDL_Event) void {
+        sdl.SDL_LockMutex(queue.mutex);
+        defer sdl.SDL_UnlockMutex(queue.mutex);
+        if (!queue.overflow.full and queue.count < queue.events.len) {
+            if (DeferredEvent.capture(event)) |pending| {
+                queue.events[(queue.head + queue.count) % queue.events.len] = pending;
+                queue.count += 1;
+            } else |_| {
+                queue.overflow.missed = true;
+            }
+            return;
+        }
+        // Preserve the older input before applying overflow lifecycle signals.
+        queue.overflow.full = true;
+        switch (event.type) {
+            sdl.SDL_EVENT_WILL_ENTER_BACKGROUND, sdl.SDL_EVENT_DID_ENTER_BACKGROUND => {
+                queue.overflow.background = true;
+                queue.overflow.active = false;
+            },
+            sdl.SDL_EVENT_DID_ENTER_FOREGROUND => queue.overflow.active = true,
+            sdl.SDL_EVENT_LOW_MEMORY => queue.overflow.low_memory = true,
+            sdl.SDL_EVENT_TERMINATING => queue.overflow.terminating = true,
+            sdl.SDL_EVENT_QUIT => queue.overflow.quit = true,
+            else => queue.overflow.missed = true,
+        }
+    }
+
+    fn pop(queue: *DeferredEvents) ?Item {
+        sdl.SDL_LockMutex(queue.mutex);
+        defer sdl.SDL_UnlockMutex(queue.mutex);
+        if (queue.count == 0) {
+            const overflow = queue.overflow;
+            queue.overflow = .{};
+            return if (overflow.full or overflow.missed) .{ .overflow = overflow } else null;
+        }
+        const event = queue.events[queue.head];
+        queue.head = (queue.head + 1) % queue.events.len;
+        queue.count -= 1;
+        return .{ .event = event };
+    }
+};
+
 /// Game supplies config and the init, event, tick, frame and quit methods.
 /// Event payloads are borrowed for the duration of the callback.
 pub fn Callbacks(comptime Game: type) type {
@@ -116,6 +250,7 @@ pub fn Callbacks(comptime Game: type) type {
             ctx: Context,
             clock: Clock,
             life: Lifecycle = .{},
+            deferred: DeferredEvents,
             minimized: bool = false,
             occluded: bool = false,
         };
@@ -154,6 +289,8 @@ pub fn Callbacks(comptime Game: type) type {
             errdefer sdl.SDL_ReleaseWindowFromGPUDevice(device.handle, window);
 
             const a = std.heap.c_allocator;
+            const mutex = sdl.SDL_CreateMutex() orelse return error.EventQueueInit;
+            errdefer sdl.SDL_DestroyMutex(mutex);
             const state = try a.create(State);
             errdefer a.destroy(state);
             state.* = .{
@@ -165,6 +302,7 @@ pub fn Callbacks(comptime Game: type) type {
                     .origin = sdl.SDL_GetTicksNS(),
                 },
                 .clock = .{ .hz = config.hz, .max_catch_up = config.max_catch_up },
+                .deferred = .{ .mutex = mutex },
             };
             try state.game.init(&state.ctx, argv[0..@intCast(argc)]);
             return state;
@@ -204,6 +342,7 @@ pub fn Callbacks(comptime Game: type) type {
         }
 
         fn advance(state: *State) !void {
+            try drainDeferred(state);
             const ctx = &state.ctx;
             if (ctx.stop) return;
             if (!try synchronizeLifecycle(state) or state.minimized or state.occluded) {
@@ -232,39 +371,71 @@ pub fn Callbacks(comptime Game: type) type {
         fn event(raw: ?*anyopaque, e: [*c]sdl.SDL_Event) callconv(.c) sdl.SDL_AppResult {
             const state: *State = @ptrCast(@alignCast(raw orelse return sdl.SDL_APP_CONTINUE));
             const main_thread = sdl.SDL_IsMainThread();
-            if (e[0].type == sdl.SDL_EVENT_QUIT) {
-                // Android queues QUIT just before TERMINATING. Stay in the callback loop for the latter.
-                if (!builtin.abi.isAndroid()) return sdl.SDL_APP_SUCCESS;
-                if (main_thread) state.ctx.stop = true;
-                return sdl.SDL_APP_CONTINUE;
-            }
             handleEvent(state, @ptrCast(e), main_thread) catch |failure| return report(failure);
-            // SDL ends the callback loop on TERMINATING even if it arrived off-thread.
+            // Android queues QUIT just before TERMINATING. Stay in the callback loop for the latter.
+            if (builtin.abi.isAndroid() and e[0].type == sdl.SDL_EVENT_QUIT) return sdl.SDL_APP_CONTINUE;
             return if (main_thread and state.ctx.stop) sdl.SDL_APP_SUCCESS else sdl.SDL_APP_CONTINUE;
         }
 
         fn handleEvent(state: *State, e: *const sdl.SDL_Event, main_thread: bool) !void {
-            switch (e.type) {
+            if (!main_thread) {
+                // SDL's lifecycle watcher drains queued input on the producer thread first.
+                state.deferred.push(e);
+                return;
+            }
+            try drainDeferred(state);
+            try handleMainEvent(state, e);
+        }
+
+        fn drainDeferred(state: *State) !void {
+            while (state.deferred.pop()) |item| switch (item) {
+                .event => |saved| {
+                    var pending = saved;
+                    var strings: [33][*c]const u8 = undefined;
+                    try handleMainEvent(state, pending.restore(&strings));
+                },
+                .overflow => |overflow| {
+                    if (overflow.missed)
+                        sdl.SDL_LogWarn(sdl.SDL_LOG_CATEGORY_INPUT, "GabKit deferred SDL event queue or payload exceeded its capacity");
+                    if (overflow.background) state.life.pauseApp();
+                    if (overflow.low_memory) state.life.lowMemory();
+                    if (overflow.active == true) state.life.resumeApp();
+                    if (overflow.terminating) state.life.terminate();
+                    if (overflow.quit) state.ctx.stop = true;
+                    _ = try synchronizeLifecycle(state);
+                },
+            };
+        }
+
+        fn recordLifecycle(state: *State, kind: u32) bool {
+            switch (kind) {
                 sdl.SDL_EVENT_WILL_ENTER_BACKGROUND, sdl.SDL_EVENT_DID_ENTER_BACKGROUND => state.life.pauseApp(),
                 sdl.SDL_EVENT_DID_ENTER_FOREGROUND => state.life.resumeApp(),
                 sdl.SDL_EVENT_LOW_MEMORY => state.life.lowMemory(),
                 sdl.SDL_EVENT_TERMINATING => state.life.terminate(),
+                else => return false,
+            }
+            return true;
+        }
+
+        fn handleMainEvent(state: *State, e: *const sdl.SDL_Event) !void {
+            if (recordLifecycle(state, e.type)) {
+                _ = try synchronizeLifecycle(state);
+                return;
+            }
+            switch (e.type) {
+                sdl.SDL_EVENT_QUIT => state.ctx.stop = true,
                 sdl.SDL_EVENT_WINDOW_MINIMIZED,
                 sdl.SDL_EVENT_WINDOW_OCCLUDED,
                 sdl.SDL_EVENT_WINDOW_RESTORED,
                 sdl.SDL_EVENT_WINDOW_MAXIMIZED,
                 sdl.SDL_EVENT_WINDOW_EXPOSED,
                 => {
-                    if (main_thread and e.window.windowID == sdl.SDL_GetWindowID(state.ctx.window))
+                    if (e.window.windowID == sdl.SDL_GetWindowID(state.ctx.window))
                         try updateVisibility(state, e.type);
-                    return;
                 },
-                else => {
-                    if (main_thread and try synchronizeLifecycle(state) and !state.ctx.stop) try dispatch(state, e);
-                    return;
-                },
+                else => if (try synchronizeLifecycle(state) and !state.ctx.stop) try dispatch(state, e),
             }
-            if (main_thread) _ = try synchronizeLifecycle(state);
         }
 
         fn updateVisibility(state: *State, kind: u32) !void {
@@ -358,6 +529,9 @@ pub fn Callbacks(comptime Game: type) type {
             if (raw) |ptr| {
                 const state: *State = @ptrCast(@alignCast(ptr));
                 const ctx = &state.ctx;
+                drainDeferred(state) catch |failure| {
+                    _ = report(failure);
+                };
                 _ = synchronizeLifecycle(state) catch |failure| logged: {
                     _ = report(failure);
                     break :logged false;
@@ -366,6 +540,7 @@ pub fn Callbacks(comptime Game: type) type {
                 sdl.SDL_ReleaseWindowFromGPUDevice(ctx.device.handle, ctx.window);
                 ctx.device.deinit();
                 sdl.SDL_DestroyWindow(ctx.window);
+                sdl.SDL_DestroyMutex(state.deferred.mutex);
                 std.heap.c_allocator.destroy(state);
             }
             // SDL calls SDL_Quit after the callback returns.
@@ -398,12 +573,14 @@ test "SDL callbacks deliver lifecycle events before returning and route only the
         var frames: usize = 0;
         var position: input.Vec2 = undefined;
         var gesture: input.InputType = .none;
+        var first_text_byte: u8 = 0;
 
         pub fn event(_: *@This(), _: *Context, payload: Event) !void {
             log[len] = payload;
             len += 1;
             if (payload == .pointer_down) position = payload.pointer_down;
             if (payload == .long_press) gesture = payload.long_press.type;
+            if (payload == .text) first_text_byte = payload.text[0];
         }
         pub fn tick(_: *@This(), _: *Context, _: f32) !void {}
         pub fn frame(_: *@This(), _: *Context, _: f32) !void {
@@ -418,7 +595,10 @@ test "SDL callbacks deliver lifecycle events before returning and route only the
     const window = sdl.SDL_CreateWindow("Lifecycle test", 128, 64, sdl.SDL_WINDOW_HIDDEN) orelse return error.WindowInit;
     defer sdl.SDL_DestroyWindow(window);
 
+    const mutex = sdl.SDL_CreateMutex() orelse return error.EventQueueInit;
+    defer sdl.SDL_DestroyMutex(mutex);
     var state: C.State = .{
+        .deferred = .{ .mutex = mutex },
         .game = .{},
         .ctx = .{
             .window = window,
@@ -490,11 +670,20 @@ test "SDL callbacks deliver lifecycle events before returning and route only the
     e.type = sdl.SDL_EVENT_FINGER_UP;
     _ = C.event(&state, &e);
 
+    var text: [1:0]u8 = .{'x'};
+    e = .{ .text = .{ .type = sdl.SDL_EVENT_TEXT_INPUT, .text = &text } };
+    try C.handleEvent(&state, &e, false);
+    text[0] = 'y';
+    e = .{ .tfinger = .{ .type = sdl.SDL_EVENT_FINGER_MOTION } };
+    for (1..state.deferred.events.len) |_| try C.handleEvent(&state, &e, false);
+    e.type = sdl.SDL_EVENT_WILL_ENTER_BACKGROUND;
+    try C.handleEvent(&state, &e, false);
     e.type = sdl.SDL_EVENT_LOW_MEMORY;
     try C.handleEvent(&state, &e, false);
     try std.testing.expectEqual(11, Fake.len);
     _ = C.iterate(&state);
+    try std.testing.expectEqual('x', Fake.first_text_byte);
     e.type = sdl.SDL_EVENT_TERMINATING;
     try std.testing.expectEqual(@as(sdl.SDL_AppResult, sdl.SDL_APP_SUCCESS), C.event(&state, &e));
-    try std.testing.expectEqualSlices(Fake.Tag, &.{ .resized, .foreground, .back, .pointer_down, .long_press, .pointer_up, .low_memory, .terminating }, Fake.log[5..Fake.len]);
+    try std.testing.expectEqualSlices(Fake.Tag, &.{ .resized, .foreground, .back, .pointer_down, .long_press, .pointer_up, .text, .background, .low_memory, .terminating }, Fake.log[5..Fake.len]);
 }

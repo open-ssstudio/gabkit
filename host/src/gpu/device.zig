@@ -2,18 +2,22 @@ const std = @import("std");
 const builtin = @import("builtin");
 const sdl = @import("../../root.zig").sdl;
 
-extern fn gk_probe_vulkan() bool;
+const VulkanDevices = opaque {};
+extern fn gk_probe_vulkan() ?*VulkanDevices;
+extern fn gk_vulkan_atlas_limit(probe: *const VulkanDevices, selected: [*:0]const u8, max_layers: *u32) bool;
 pub const rgba = sdl.SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
 pub const coverage = sdl.SDL_GPU_TEXTUREFORMAT_R8_UNORM;
 
 pub const Device = struct {
     handle: *sdl.SDL_GPUDevice,
     metal: bool,
+    max_array_layers: u32,
 
     /// SDL_GetError carries a diagnostic usable by the game's startup UI.
     pub fn init() !Device {
         const metal = builtin.os.tag == .ios or builtin.os.tag == .macos;
-        if (!metal and !gk_probe_vulkan()) return error.GpuUnavailable;
+        const probe: ?*VulkanDevices = if (metal) null else gk_probe_vulkan() orelse return error.GpuUnavailable;
+        defer if (probe) |devices| sdl.SDL_free(devices);
         const props = sdl.SDL_CreateProperties();
         if (props == 0) return error.GpuProperties;
         defer sdl.SDL_DestroyProperties(props);
@@ -48,7 +52,11 @@ pub const Device = struct {
             _ = sdl.SDL_SetError("GPU requires sampled R8 array textures and RGBA8 color targets");
             return error.GpuUnavailable;
         }
-        return .{ .handle = handle, .metal = metal };
+        var device: Device = .{ .handle = handle, .metal = metal, .max_array_layers = 2048 }; // Metal array texture limit.
+        if (probe) |devices| {
+            if (!gk_vulkan_atlas_limit(devices, device.name(), &device.max_array_layers)) return error.GpuUnavailable;
+        }
+        return device;
     }
 
     pub fn deinit(device: *Device) void {
@@ -80,3 +88,35 @@ pub const Device = struct {
         return sdl.SDL_AcquireGPUCommandBuffer(device.handle) orelse error.GpuCommand;
     }
 };
+
+const VulkanCandidate = extern struct {
+    type: u32,
+    feature_capable: bool = true,
+    conformant: bool = true,
+    modern: bool = false,
+    max_layers: u32 = 0,
+    name: [256]u8 = @splat(0),
+};
+
+extern fn gk_vulkan_rank_devices(devices: [*]const VulkanCandidate, count: usize) c_int;
+
+test "Vulkan preflight rejects only eligible legacy devices that tie or outrank modern devices" {
+    if (builtin.os.tag == .ios) return error.SkipZigTest;
+    const integrated: VulkanCandidate = .{ .type = 1, .modern = true };
+    const cases = [_]struct { legacy: VulkanCandidate, want: c_int }{
+        .{ .legacy = .{ .type = 2 }, .want = -1 },
+        .{ .legacy = .{ .type = 1 }, .want = -1 },
+        .{ .legacy = .{ .type = 3 }, .want = 1 },
+        .{ .legacy = .{ .type = 4 }, .want = 1 },
+        .{ .legacy = .{ .type = 2, .conformant = false }, .want = 1 },
+        .{ .legacy = .{ .type = 2, .feature_capable = false }, .want = 1 },
+    };
+    for (cases) |case| {
+        const devices = [_]VulkanCandidate{ case.legacy, integrated };
+        try std.testing.expectEqual(case.want, gk_vulkan_rank_devices(&devices, devices.len));
+        const reversed = [_]VulkanCandidate{ integrated, case.legacy };
+        try std.testing.expectEqual(case.want, gk_vulkan_rank_devices(&reversed, reversed.len));
+    }
+    const legacy = [_]VulkanCandidate{.{ .type = 2 }};
+    try std.testing.expectEqual(0, gk_vulkan_rank_devices(&legacy, legacy.len));
+}

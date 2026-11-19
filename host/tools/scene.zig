@@ -81,5 +81,4 @@ pub const Scene = struct {
 
 pub const drawer_options: gpu.Options = .{
     .bitmap = .{ .width = 2048, .height = 2048, .layers = 32 },
-    .upload_bytes = 48 * 1024 * 1024,
 };

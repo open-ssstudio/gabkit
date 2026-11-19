@@ -3,7 +3,7 @@ const host = @import("gabkit_host");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
-    const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .safe });
+    const optimize = b.option(std.builtin.OptimizeMode, "optimize", "Consumer optimization") orelse .safe;
     const dep = b.dependency("gabkit_host", .{ .target = target, .optimize = optimize });
     const host_module = dep.module("gk_host");
     const game = b.createModule(.{
@@ -12,7 +12,9 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     if (target.result.abi.isAndroid()) {
-        b.installArtifact(host.addMobileApp(b, host_module, game));
+        const lib = host.addMobileApp(b, host_module, game);
+        lib.root_module.strip = b.option(bool, "cross-strip", "Strip the Android library") orelse lib.root_module.strip;
+        b.installArtifact(lib);
     } else {
         game.addImport("gk_host", host_module);
         b.installArtifact(b.addExecutable(.{ .name = "consumer", .root_module = game }));

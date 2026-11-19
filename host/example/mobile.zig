@@ -12,7 +12,7 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(arena);
     const argv = try arena.allocSentinel(?[*:0]const u8, args.len, null);
     for (args, argv) |arg, *ptr| ptr.* = arg.ptr;
-    const result = host.app.Callbacks(Game).run(@intCast(args.len), argv.ptr);
+    const result = host.app.Callbacks(Game).run(@intCast(argv.len), @ptrCast(argv.ptr));
     if (result != 0) std.process.exit(@intCast(result));
 }
 

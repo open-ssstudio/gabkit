@@ -37,9 +37,13 @@ pub const Array = struct {
             return error.InvalidAtlasUpload;
     }
 
-    pub fn reservePage(array: *Array, info: api.AtlasInfo, id: u16) !u32 {
+    pub fn validatePage(array: Array, info: api.AtlasInfo) !void {
         if (info.w == 0 or info.h == 0 or info.w > array.size.width or info.h > array.size.height)
             return error.InvalidAtlasSize;
+    }
+
+    pub fn reservePage(array: *Array, info: api.AtlasInfo, id: u16) !u32 {
+        try array.validatePage(info);
         const layer = array.find(id) orelse array.count;
         if (layer == array.count) {
             if (array.count == array.pages.len) return error.AtlasCapacity;
@@ -48,42 +52,26 @@ pub const Array = struct {
         } else if (!std.meta.eql(array.pages[layer].info, info)) return error.InvalidAtlasSize;
         return layer;
     }
-
-    pub fn stage(array: *Array, info: api.AtlasInfo, u: api.Upload, memory: []u8, cursor: *usize) !Region {
-        try validateUpload(info, u);
-        const offset = std.mem.alignForward(usize, cursor.*, 4);
-        if (offset > memory.len or u.pixels.len > memory.len - offset) return error.UploadCapacity;
-        const layer = try array.reservePage(info, u.atlas);
-        @memcpy(memory[offset..][0..u.pixels.len], u.pixels);
-        cursor.* = offset + u.pixels.len;
-        return .{ .offset = @intCast(offset), .layer = layer, .mode = info.mode, .x = u.x, .y = u.y, .w = u.w, .h = u.h };
-    }
 };
 
 test "atlas IDs retain their layer and failed frame uploads roll back" {
-    var counts = std.testing.FailingAllocator.init(std.testing.allocator, .{});
-    const a = counts.allocator();
-    var array = try Array.init(a, .{ .width = 8, .height = 8, .layers = 2 });
-    defer a.free(array.pages);
-    const before = counts.allocated_bytes;
+    var array = try Array.init(std.testing.allocator, .{ .width = 8, .height = 8, .layers = 2 });
+    defer std.testing.allocator.free(array.pages);
     const info: api.AtlasInfo = .{ .w = 4, .h = 4, .mode = .bitmap };
-    var u: api.Upload = .{ .atlas = 300, .x = 0, .y = 0, .w = 3, .h = 1, .pixels = &.{ 2, 3, 4 } };
-    var memory: [16]u8 = @splat(0);
-    var cursor: usize = 0;
-    const first = try array.stage(info, u, &memory, &cursor);
-    try std.testing.expectEqual(0, first.layer);
+    const first = try array.reservePage(info, 300);
+    try std.testing.expectEqual(0, first);
     array.committed = array.count;
-    u.x = 1;
-    const second = try array.stage(info, u, &memory, &cursor);
-    try std.testing.expectEqual(4, second.offset);
-    try std.testing.expectEqual(first.layer, second.layer);
-    u.atlas = 92;
-    try std.testing.expectEqual(1, (try array.stage(info, u, &memory, &cursor)).layer);
+    try std.testing.expectEqual(first, try array.reservePage(info, 300));
+    try std.testing.expectEqual(1, try array.reservePage(info, 92));
     array.rollback();
     try std.testing.expectEqual(null, array.find(92));
     try std.testing.expectEqual(0, array.find(300).?);
-    u.x = 2;
-    try std.testing.expectError(error.InvalidAtlasUpload, array.stage(info, u, &memory, &cursor));
-    try std.testing.expectEqualSlices(u8, &.{ 2, 3, 4, 0, 2, 3, 4 }, memory[0..7]);
-    try std.testing.expectEqual(before, counts.allocated_bytes);
+    try std.testing.expectError(error.InvalidAtlasUpload, Array.validateUpload(info, .{
+        .atlas = 300,
+        .x = 2,
+        .y = 0,
+        .w = 3,
+        .h = 1,
+        .pixels = &.{ 2, 3, 4 },
+    }));
 }

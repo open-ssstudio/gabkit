@@ -2,21 +2,134 @@
 #include <SDL3/SDL_vulkan.h>
 #include <vulkan/vulkan_core.h>
 
-static bool probe(PFN_vkGetInstanceProcAddr get_proc)
+typedef struct GkVulkanCandidate {
+    uint32_t type;
+    bool feature_capable;
+    bool conformant;
+    bool modern;
+    uint32_t max_layers;
+    char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
+} GkVulkanCandidate;
+
+static int device_class(uint32_t type)
+{
+    const int priorities[] = { 0, 3, 4, 2, 1 };
+    return type < SDL_arraysize(priorities) ? priorities[type] : 0;
+}
+
+// Use SDL 3.4's high-performance device classes. Treat equal classes as ties
+// so the preflight does not depend on enumeration order or SDL's VRAM tie-break.
+int gk_vulkan_rank_devices(const GkVulkanCandidate *devices, size_t count)
+{
+    int modern = -1;
+    int legacy = -1;
+    for (size_t i = 0; i < count; ++i) {
+        const GkVulkanCandidate d = devices[i];
+        if (!d.feature_capable || !d.conformant) {
+            continue;
+        }
+        const int rank = device_class(d.type);
+        int *best = d.modern ? &modern : &legacy;
+        if (rank > *best) {
+            *best = rank;
+        }
+    }
+    return modern < 0 ? 0 : (legacy >= modern ? -1 : 1);
+}
+
+static void check_extensions(VkInstance instance, PFN_vkGetInstanceProcAddr get_proc,
+                             VkPhysicalDevice device, GkVulkanCandidate *candidate)
+{
+    PFN_vkEnumerateDeviceExtensionProperties enumerate =
+        (PFN_vkEnumerateDeviceExtensionProperties)get_proc(instance, "vkEnumerateDeviceExtensionProperties");
+    uint32_t count = 0;
+    if (enumerate(device, NULL, &count, NULL) != VK_SUCCESS || !count) {
+        candidate->feature_capable = false;
+        return;
+    }
+    VkExtensionProperties *extensions = SDL_calloc(count, sizeof(*extensions));
+    if (!extensions) {
+        candidate->feature_capable = false;
+        return;
+    }
+    bool swapchain = false;
+    bool maintenance = false;
+    bool driver_properties = false;
+    if (enumerate(device, NULL, &count, extensions) == VK_SUCCESS) {
+        for (uint32_t i = 0; i < count; ++i) {
+            const char *name = extensions[i].extensionName;
+            swapchain |= SDL_strcmp(name, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0;
+            maintenance |= SDL_strcmp(name, VK_KHR_MAINTENANCE_1_EXTENSION_NAME) == 0;
+            driver_properties |= SDL_strcmp(name, VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME) == 0;
+        }
+    }
+    SDL_free(extensions);
+    candidate->feature_capable = swapchain && maintenance;
+    if (candidate->feature_capable && driver_properties) {
+        PFN_vkGetPhysicalDeviceProperties2 properties =
+            (PFN_vkGetPhysicalDeviceProperties2)get_proc(instance, "vkGetPhysicalDeviceProperties2");
+        VkPhysicalDeviceDriverProperties driver = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES };
+        VkPhysicalDeviceProperties2 p = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &driver };
+        properties(device, &p);
+        candidate->conformant = driver.conformanceVersion.major >= 1;
+    }
+}
+
+static bool has_graphics_present_queue(VkInstance instance, PFN_vkGetInstanceProcAddr get_proc,
+                                       VkPhysicalDevice device)
+{
+    PFN_vkGetPhysicalDeviceQueueFamilyProperties get_queues =
+        (PFN_vkGetPhysicalDeviceQueueFamilyProperties)get_proc(instance, "vkGetPhysicalDeviceQueueFamilyProperties");
+    uint32_t count = 0;
+    get_queues(device, &count, NULL);
+    if (!count) {
+        return false;
+    }
+    VkQueueFamilyProperties *queues = SDL_calloc(count, sizeof(*queues));
+    if (!queues) {
+        return false;
+    }
+    get_queues(device, &count, queues);
+    bool present = false;
+    for (uint32_t i = 0; i < count && !present; ++i) {
+        present = (queues[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && SDL_Vulkan_GetPresentationSupport(instance, device, i);
+    }
+    SDL_free(queues);
+    return present;
+}
+
+typedef struct GkVulkanDevices {
+    size_t count;
+    GkVulkanCandidate devices[];
+} GkVulkanDevices;
+
+static GkVulkanDevices *probe(PFN_vkGetInstanceProcAddr get_proc)
 {
     PFN_vkEnumerateInstanceVersion version_fn =
         (PFN_vkEnumerateInstanceVersion)get_proc(VK_NULL_HANDLE, "vkEnumerateInstanceVersion");
     uint32_t version;
     if (!version_fn || version_fn(&version) != VK_SUCCESS || version < VK_API_VERSION_1_1) {
-        return SDL_SetError("Vulkan 1.1 loader required");
+        SDL_SetError("Vulkan 1.1 loader required");
+        return NULL;
     }
 
     PFN_vkCreateInstance create = (PFN_vkCreateInstance)get_proc(VK_NULL_HANDLE, "vkCreateInstance");
     VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_1 };
-    VkInstanceCreateInfo info = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app };
+    uint32_t extension_count = 0;
+    const char *const *extensions = SDL_Vulkan_GetInstanceExtensions(&extension_count);
+    if (!extensions) {
+        return NULL;
+    }
+    VkInstanceCreateInfo info = {
+        .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        .pApplicationInfo = &app,
+        .enabledExtensionCount = extension_count,
+        .ppEnabledExtensionNames = extensions,
+    };
     VkInstance instance;
     if (!create || create(&info, NULL, &instance) != VK_SUCCESS) {
-        return SDL_SetError("Could not create a Vulkan 1.1 instance");
+        SDL_SetError("Could not create a Vulkan 1.1 instance");
+        return NULL;
     }
 
     PFN_vkDestroyInstance destroy = (PFN_vkDestroyInstance)get_proc(instance, "vkDestroyInstance");
@@ -24,43 +137,96 @@ static bool probe(PFN_vkGetInstanceProcAddr get_proc)
     PFN_vkGetPhysicalDeviceProperties properties = (PFN_vkGetPhysicalDeviceProperties)get_proc(instance, "vkGetPhysicalDeviceProperties");
     PFN_vkGetPhysicalDeviceFeatures features = (PFN_vkGetPhysicalDeviceFeatures)get_proc(instance, "vkGetPhysicalDeviceFeatures");
     uint32_t count = 0;
-    bool valid = false;
-    bool legacy = false;
-    if (enumerate(instance, &count, NULL) == VK_SUCCESS && count) {
+    GkVulkanDevices *result = NULL;
+    if (enumerate(instance, &count, NULL) == VK_SUCCESS && count && count <= (SIZE_MAX - sizeof(*result)) / sizeof(GkVulkanCandidate)) {
         VkPhysicalDevice *devices = SDL_calloc(count, sizeof(*devices));
-        if (devices && enumerate(instance, &count, devices) == VK_SUCCESS) {
+        result = SDL_malloc(sizeof(*result) + (size_t)count * sizeof(GkVulkanCandidate));
+        if (devices && result && enumerate(instance, &count, devices) == VK_SUCCESS) {
+            result->count = count;
             for (uint32_t i = 0; i < count; ++i) {
-                VkPhysicalDeviceFeatures f;
-                features(devices[i], &f);
-                if (!f.independentBlend || !f.imageCubeArray || !f.sampleRateShading) {
-                    continue;
-                }
                 VkPhysicalDeviceProperties p;
+                VkPhysicalDeviceFeatures f;
                 properties(devices[i], &p);
-                // SDL 3.4 can rank a device without filtering on its apiVersion.
-                legacy |= p.apiVersion < VK_API_VERSION_1_1;
-                valid |= p.apiVersion >= VK_API_VERSION_1_1;
+                features(devices[i], &f);
+                GkVulkanCandidate *candidate = &result->devices[i];
+                *candidate = (GkVulkanCandidate){
+                    .type = p.deviceType,
+                    .feature_capable = f.independentBlend && f.imageCubeArray && f.sampleRateShading,
+                    .conformant = true, // SDL assumes conformance when driver properties are unavailable.
+                    .modern = p.apiVersion >= VK_API_VERSION_1_1,
+                    .max_layers = p.limits.maxImageArrayLayers,
+                };
+                SDL_strlcpy(candidate->name, p.deviceName, sizeof(candidate->name));
+                if (candidate->feature_capable) {
+                    check_extensions(instance, get_proc, devices[i], candidate);
+                }
+                if (candidate->feature_capable && candidate->conformant) {
+                    candidate->feature_capable = has_graphics_present_queue(instance, get_proc, devices[i]);
+                }
             }
+        } else {
+            SDL_free(result);
+            result = NULL;
         }
         SDL_free(devices);
     }
     destroy(instance, NULL);
-    if (!valid) {
-        return SDL_SetError("Vulkan 1.1 device with independent blending, cube arrays and sample-rate shading required");
+
+    const int decision = result ? gk_vulkan_rank_devices(result->devices, result->count) : 0;
+    if (decision > 0) {
+        return result;
     }
-    if (legacy) {
-        return SDL_SetError("A Vulkan 1.0 device is visible to SDL's GPU selector. Use a Vulkan 1.1 driver or restrict device discovery to Vulkan 1.1 devices.");
+    SDL_free(result);
+    if (decision == 0) {
+        SDL_SetError("Vulkan 1.1 device with independent blending, cube arrays and sample-rate shading required");
+    } else {
+        SDL_SetError("A Vulkan 1.0 device ties or outranks the best Vulkan 1.1 device. Update the driver or restrict device discovery.");
     }
-    return true;
+    return NULL;
 }
 
-bool gk_probe_vulkan(void)
+GkVulkanDevices *gk_probe_vulkan(void)
 {
     if (!SDL_Vulkan_LoadLibrary(NULL)) {
-        return false;
+        return NULL;
     }
     PFN_vkGetInstanceProcAddr get_proc = (PFN_vkGetInstanceProcAddr)SDL_Vulkan_GetVkGetInstanceProcAddr();
-    bool valid = get_proc ? probe(get_proc) : SDL_SetError("Vulkan instance procedure loader unavailable");
+    GkVulkanDevices *result = get_proc ? probe(get_proc) : NULL;
     SDL_Vulkan_UnloadLibrary();
-    return valid;
+    if (!get_proc) {
+        SDL_SetError("Vulkan instance procedure loader unavailable");
+    }
+    return result;
+}
+
+bool gk_vulkan_atlas_limit(const GkVulkanDevices *probe, const char *selected, uint32_t *max_layers)
+{
+    int selected_class = -1;
+    uint32_t layers = 0;
+    bool selected_legacy = false;
+    for (size_t i = 0; i < probe->count; ++i) {
+        const GkVulkanCandidate *candidate = &probe->devices[i];
+        if (!candidate->feature_capable || !candidate->conformant || SDL_strcmp(selected, candidate->name) != 0) {
+            continue;
+        }
+        const int rank = device_class(candidate->type);
+        // SDL exposes a device name. Resolve duplicate names by class and
+        // use the lowest limit when multiple devices still match.
+        if (rank > selected_class) {
+            selected_class = rank;
+            layers = candidate->max_layers;
+            selected_legacy = !candidate->modern;
+        } else if (rank == selected_class) {
+            layers = SDL_min(layers, candidate->max_layers);
+            selected_legacy |= !candidate->modern;
+        }
+    }
+    if (selected_legacy) {
+        return SDL_SetError("SDL selected a Vulkan 1.0 device (%s). Vulkan 1.1 is required.", selected);
+    }
+    if (!layers) {
+        return SDL_SetError("Could not query Vulkan atlas layer limit for %s", selected);
+    }
+    *max_layers = layers;
+    return true;
 }

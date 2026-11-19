@@ -25,12 +25,17 @@ Elapsed time is accumulated in integer nanoseconds scaled by the configured tick
 `1 / hz` seconds. The shell drops whole ticks above `max_catch_up` and keeps the fractional remainder for
 interpolation. Foreground frames begin with a cleared clock after a background transition. On the SDL
 main thread, `.background`, `.low_memory` and `.terminating` run inside the event callback. In
-`.background`, finish saving before returning. iOS may stop running frame callbacks as soon as the event
-returns. If SDL delivers a lifecycle event from another thread, the shell records it atomically for the
-next main-thread callback or shutdown. The shell cancels active input on suspension and pauses ticking and
-drawing while backgrounded, minimized or occluded. Preserve SDL GPU resources across suspension. SDL's
-Android backend owns surface and swapchain recovery. The shell uses the nonblocking Android event pump to
-deliver low-memory notifications while paused. Handle
+`.background`, finish saving and pause game audio before returning. iOS may stop running frame callbacks
+as soon as the event returns. SDL 3.4 can drain queued input on a lifecycle event's producer thread.
+The shell defers those events in order to the next main-thread callback or shutdown. Its preallocated
+queue holds 64 events, with up to 1024 bytes of SDL-owned strings and 32 string pointers per event.
+Excess input logs a warning. If the queue fills, the shell delivers coalesced lifecycle signals after the queued input. SDL user-event
+pointers still follow the game's own lifetime rules. The shell cancels active input on suspension and
+pauses ticking and drawing while backgrounded, minimized or occluded. Preserve SDL GPU resources across
+suspension. SDL's Android backend owns surface and swapchain recovery. With
+`SDL_HINT_ANDROID_BLOCK_ON_PAUSE=0`, SDL continues delivering low-memory notifications while paused and
+leaves audio pause and resume to the game. The paused loop wakes roughly every 116 ms (SDL's 100 ms
+Android pump wait plus the shell's 16 ms delay). Handle
 `error.SwapchainUnavailable` by skipping presentation until a swapchain image is available. Creation, acquisition
 and submission failures return errors with details in `SDL_GetError()`. A failed GPU device ends the example.
 
@@ -64,24 +69,27 @@ filter and clip without reordering commands. Bitmap glyphs sample single-channel
 bilinear sampling and the compositing math described in [the text contract](text.md). Outline and shadow lengths
 are interpreted in canvas pixels. The drawer derives antialiasing softness from the glyph's device-to-atlas scale.
 
-The drawer creates one R8 array per glyph mode on first use, with dimensions and layer counts from its options.
-Page IDs map to stable array layers, and a smaller bitmap page occupies the top left of its layer. The defaults
-match the shaped engine's documented atlas budget. Configure bigger budgets for engines that exceed those
-defaults. An exhausted array returns `error.AtlasCapacity` with the glyph mode, page ID and layer limit in
-`SDL_GetError()`. Games can handle this error in their frame callback. A new text engine needs its own
-drawer and its own atlas uploads.
+The drawer creates one R8 array per glyph mode on first use. Page IDs map to stable array layers, and
+a smaller bitmap page occupies the top left of its layer. The layer counts in the options are initial
+capacities. On demand the drawer grows the array at a frame boundary, copies existing layers on the
+GPU, and logs the first growth. If a page exceeds the device layer limit, the drawer returns
+`error.AtlasCapacity` with a diagnostic in `SDL_GetError()`. Treat this as a fatal configuration error.
+The drawer retains valid uploads from that snapshot. A new text engine needs its own drawer and
+its own atlas uploads.
 
-The three fenced slots each hold vertex staging and a device vertex buffer. One separately fenced
-staging buffer holds atlas uploads, and a retained CPU queue holds their payloads until submission succeeds.
-The drawer reserves geometry and upload space at the start of a frame. When demand grows, it increases
-capacity there and logs once per drawer. Geometry uses bounded index chunks inside one render pass and
-preserves texture, scissor and paint order. Atlas uploads use bounded copy batches before the draw. The
-Forge preset goes from 151.125 MiB of host-visible GPU transfer capacity to 55.125 MiB. This excludes
-the CPU upload queue, assets and screenshot readback.
+The three fenced slots each hold vertex staging and a device vertex buffer. The atlas uses one
+fixed-size GPU upload buffer and a retained CPU queue for retrying snapshots. Set `upload_bytes` to
+zero to defer allocation of the default-size buffer until the first upload. Each copy batch fits
+the staging buffer and its region table. A large update can span batches, with a fence wait before
+reusing the buffer. The final batch can share the draw submission. Geometry grows at the frame
+boundary and uses bounded index chunks inside one render pass. It preserves texture, scissor and
+paint order. Default and Forge settings both reserve 15.125 MiB of host-visible GPU transfer capacity
+(7.125 MiB vertex staging plus 8 MiB atlas staging). This excludes the CPU queue, assets and readback.
 
-The host GPU test redraws a scrolling tree with changing text and glyph uploads. It checks UI and drawer
-allocations and wraps `SDL_SetMemoryFunctions` to count SDL allocation calls and requested bytes. It skips
-the GPU portion if a Vulkan or Metal device is unavailable.
+The host GPU test redraws a scrolling tree with changing text and glyph uploads. It checks UI and
+drawer allocations, and counts SDL allocation calls and requested bytes through `SDL_SetMemoryFunctions`.
+It covers offscreen drawing. Allocation counts for swapchain presentation and the callback shell
+are outside the automated test. The GPU portion skips if a Vulkan or Metal device is unavailable.
 
 ## Build and tools
 
@@ -101,9 +109,10 @@ digests. DXIL is deferred.
 Desktop Linux, Windows and macOS use castholm's Zig package for SDL 3.4.20. Linux builds against the
 package's bundled Wayland, X11 and xkbcommon headers and includes the offscreen video backend. Native
 macOS builds use the system SDK. On Vulkan, the host preflights loader and physical device capability
-before SDL creates the GPU device. SDL's selection API does not expose a physical-device override, so the
-probe rejects a potentially selectable Vulkan 1.0 device even on a mixed-device system. The drawer requires
-sampled R8 arrays and RGBA8 color targets. macOS uses Metal and the MSL shader set.
+before SDL creates the GPU device. The probe excludes devices that lack required features or report a
+non-conformant driver. It uses SDL's high-performance device-class order (discrete, integrated, virtual,
+CPU, other) and rejects a Vulkan 1.0 device that ties or outranks the best Vulkan 1.1+ class. The drawer
+requires sampled R8 arrays and RGBA8 color targets. macOS uses Metal and the MSL shader set.
 
 `zig build shot --` accepts the same arguments as `ui-shot` and can append `--benchmark 240` for fence-complete
 frame latency. Set `VK_DRIVER_FILES` to select a local Vulkan ICD. `zig build sdf-shot -- <out.png>` renders the
@@ -125,13 +134,20 @@ sources with the NDK sysroot. Set `ANDROID_NDK_HOME` to override the checkout at
 includes Android video, events, touch and IME, Vulkan GPU, AAudio and OpenSL ES, and the core filesystem,
 JNI, threading and timing support. SDL_Renderer backends, GL/GLES, sensors, camera, joystick, haptics
 and HIDAPI are disabled. SDL's no-op HID JNI registrations keep the Java glue compatible. Android
-outputs are linked with 16 KiB ELF load alignment and stripped in optimized builds.
+outputs are linked with 16 KiB ELF load alignment. The cross build defaults to ReleaseSafe and strips the
+libraries. Root `-Dcross-optimize` and `-Dcross-strip` also configure the host cross build.
+
+The Android host has yet to run on a device or emulator. The verification environment lacks `javac`,
+so no APK was built. The lifecycle path, Vulkan probe, JNI glue and reduced SDL configuration have
+compile and link verification only.
 
 A consumer declares a path or package dependency on `gabkit_host`, passes its own `target` and
 `optimize` to `b.dependency`, and uses the resulting `gk_host` module. On Android, pass the configured
 host module and the game root exporting SDL callbacks to `addMobileApp(b, host_module, game)` from the
 host build script. It returns a shared-library compile step for `libmain.so`. The
-[consumer fixture](../host/tests/consumer/build.zig) builds the example this way on Android and Linux.
+[consumer fixture](../host/tests/consumer/build.zig) builds the example this way. Run `zig build consumer`
+in `host/` to build the native executable and both Android libraries. The host cross step runs the
+same fixture.
 
 iOS SDL is not built yet. If `IOS_SDKROOT` points to an iPhoneOS SDK, the host cross step can compile the
 arm64 Zig callback archive with target-native SDL header translation. This is a compile check. Device
