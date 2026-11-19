@@ -282,13 +282,16 @@ public sealed class GumDrawer
 
     /// <summary>
     /// Pushes the clip `r` (canvas pixels) as Gum's <c>GetScissorRectangleFor</c> makes it: both corners through the camera
-    /// matrix and rounded to whole target pixels, clamped to the target, then intersected with the level below
+    /// matrix, offset by the viewport's corner (<c>Camera.WorldToScreen</c> adds <c>ClientLeft</c>/<c>ClientTop</c>, which
+    /// <c>Renderer.Draw</c> sets from <c>Viewport.X</c>/<c>Y</c>: sprites draw relative to the viewport, a scissor rectangle is in
+    /// target pixels) and rounded to whole pixels, clamped to the viewport, then intersected with the level below
     /// (<c>Rectangle.Intersect</c>: no overlap is the empty rectangle at the origin).
     /// </summary>
     void Push(gk_rect r, Viewport vp, in Matrix transform)
     {
-        var a = Vector3.Transform(new Vector3(r.x, r.y, 0), transform);
-        var b = Vector3.Transform(new Vector3(r.x + r.width, r.y + r.height, 0), transform);
+        var offset = new Vector3(vp.X, vp.Y, 0);
+        var a = Vector3.Transform(new Vector3(r.x, r.y, 0), transform) + offset;
+        var b = Vector3.Transform(new Vector3(r.x + r.width, r.y + r.height, 0), transform) + offset;
         int minX = vp.X, maxX = vp.X + vp.Width, minY = vp.Y, maxY = vp.Y + vp.Height;
         int x0 = Math.Clamp((int)Round(a.X), minX, maxX), y0 = Math.Clamp((int)Round(a.Y), minY, maxY);
         int x1 = Math.Clamp((int)Round(b.X), minX, maxX), y1 = Math.Clamp((int)Round(b.Y), minY, maxY);

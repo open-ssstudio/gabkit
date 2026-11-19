@@ -228,7 +228,12 @@ pub fn wrap(a: Allocator, f: *const data.Font, text: []const u32, wrapping_width
 }
 
 pub fn requiredSize(a: Allocator, f: *const data.Font, lines: []const []const u32) Allocator.Error!Wrapped {
-    const widths = try a.alloc(i32, lines.len);
+    return requiredSizeInto(f, lines, try a.alloc(i32, lines.len));
+}
+
+/// `requiredSize` with the per-line widths written to `widths` (one per line).
+pub fn requiredSizeInto(f: *const data.Font, lines: []const []const u32, widths: []i32) Wrapped {
+    std.debug.assert(widths.len == lines.len);
     var rw: i32 = 0;
     var rh: i32 = 0;
     for (lines, widths) |l, *w| {
@@ -242,25 +247,34 @@ pub fn requiredSize(a: Allocator, f: *const data.Font, lines: []const []const u3
     return .{ .lines = lines, .widths = widths, .required_width = rw, .required_height = rh };
 }
 
-/// Decodes UTF-8 into code points; invalid bytes become U+FFFD.
-pub fn decode(a: Allocator, s: []const u8) Allocator.Error![]u32 {
-    var out: std.ArrayList(u32) = .empty;
+/// `decode` into `out`, which holds at least `s.len` code points (one per byte at most). Returns the count.
+pub fn decodeInto(out: []u32, s: []const u8) usize {
+    std.debug.assert(out.len >= s.len);
+    var n_out: usize = 0;
     var i: usize = 0;
     while (i < s.len) {
         const n = std.unicode.utf8ByteSequenceLength(s[i]) catch {
-            try out.append(a, 0xFFFD);
+            out[n_out] = 0xFFFD;
+            n_out += 1;
             i += 1;
             continue;
         };
         if (i + n > s.len) {
-            try out.append(a, 0xFFFD);
+            out[n_out] = 0xFFFD;
+            n_out += 1;
             break;
         }
-        const cp = std.unicode.utf8Decode(s[i .. i + n]) catch 0xFFFD;
-        try out.append(a, cp);
+        out[n_out] = std.unicode.utf8Decode(s[i .. i + n]) catch 0xFFFD;
+        n_out += 1;
         i += n;
     }
-    return out.items;
+    return n_out;
+}
+
+/// Decodes UTF-8 into code points; invalid bytes become U+FFFD.
+pub fn decode(a: Allocator, s: []const u8) Allocator.Error![]u32 {
+    const out = try a.alloc(u32, s.len);
+    return out[0..decodeInto(out, s)];
 }
 
 const test_fnt =

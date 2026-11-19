@@ -29,7 +29,7 @@ Only loading and drawing move to Zig.
 | Baker | `src/bake.zig`, `src/project.zig`, `src/xml.zig`, CLI `gum-bake` | Reads the project at build time and writes one binary (`src/data.zig`, format v1): elements, states and categories, exposed variables, behaviours, texture and font tables. Fails on any variable the runtime cannot reproduce; drops newer standard variables left at their default (`ColorOperation`, `ShaderParameters`, `SourceShaderFile`); skips, with a warning, variables naming an instance that no longer exists, as Gum ignores them |
 | Tree | `src/tree.zig` | Instantiates a screen or component, applies states and exposed variables in Gum's order |
 | Layout | `src/layout.zig`, `src/font.zig` | Port of `GraphicalUiElement` layout and BMFont text measurement and wrapping |
-| Draw list | `src/emit.zig`, contract `src/draw.zig` | Quads, nine-slices, scissor push/pop; text is glyph quads. `emit.Cache` keeps the list until the tree changes |
+| Draw list | `src/emit.zig`, contract `src/draw.zig` | Quads, nine-slices, scissor push/pop; text is glyph quads. `emit.Cache` keeps the list and rewrites only the nodes a change touched |
 | Input | `src/hit.zig`, `src/controls/` | Hit-testing and controls, driven by host pointer events |
 | raylib backend | `render/` (module `gk_gum_raylib`), CLIs `gum-shot`, `gum-diff` | Executes a draw list; offscreen render and readback |
 
@@ -73,12 +73,11 @@ rectangles and other shapes, text-overflow modes, tiled nine-slice centres, rend
 Textures use point filtering, as the project's `TextureFilter` says. Offscreen targets use MonoGame's orientation
 (image row 0 at GL y = 0), which decides tied texel picks when a sprite is minified.
 
-## Draw list cache
+## Change tracking
 
-The renderer contract has no retained state, so a host that draws every frame would lay out and emit every
-frame. On desktop (release build) Shop costs 134 µs of layout plus 41 µs of emission per frame, and Forge 65 µs
-plus 18 µs; a phone is several times slower. The cache skips both while nothing changes, in the way uGUI keeps a
-canvas mesh until an element on it is dirtied.
+The renderer contract has no retained state, so a host that draws every frame would lay out and emit every frame.
+The runtime instead redoes only what a change can affect, the way uGUI and UI Toolkit do: dirty nodes, a re-layout of
+the smallest subtree that contains the effect, and draw commands rewritten in place.
 
 - **Revision:** `Tree.rev` changes when `set`, `setState` or `setEnabled` changes a value, on a re-parent, and on
   `Tree.touch()`, which a host calls after writing `Node.p` directly. Writing an unchanged value keeps the revision,
@@ -86,12 +85,57 @@ canvas mesh until an element on it is dirtied.
   has no 64-bit atomics) above a per-tree counter, so no two trees share one.
 - **Host strings:** a written string is copied, so the caller's buffer is read during the call only. Text reuses a
   per-node buffer while it fits, so a label that changes every frame does not grow memory.
-- **Layout key:** `layout.layout` records `Tree.layout_key` (revision and canvas size). `layout.ensure(t, w, h)` lays
-  out only when the key would change; `controls.Ui` lays out on its own after each change.
-- **Cache:** `emit.Cache.get(t)` returns the stored list while the key is unchanged (0.03–0.08 µs) and emits again
-  otherwise. `changed == false` tells the host the UI looks the same as last frame, so a host with nothing else
-  moving may skip drawing. One cache can follow a host that switches trees.
+- **Dirty nodes:** each setter classifies its write. A tint (`Red`/`Green`/`Blue`/`Alpha`) queues the node for
+  re-emission only; `Text` does the same unless the node sizes itself to its text (`RelativeToChildren` on an axis);
+  `HasEvents`, `ExposeChildrenEvents` and the `IsEnabled` flag change only the revision (the Enabled and Disabled
+  states a control applies are ordinary writes); zoom and text scale re-emit everything
+  without a layout; `Visible` and `ClipsChildren` re-lay out the node and re-emit everything (the command count
+  changes); anything else re-lays out the node. A re-parent, `Tree.touch()`, more than 256 dirty nodes or a canvas
+  resize falls back to a full layout and emission.
+- **Partial layout:** `layout.ensure(t, w, h)` (and `controls.Ui`) re-lays out, for each dirty node, the subtree of
+  the parent of its highest ancestor sized by its children (`RelativeToChildren`, `RelativeToMax`). That parent's size
+  cannot depend on the change, and laying out its children again covers what a change moves inside it: stack positions
+  of later siblings, ratio sizes, visibility. Its children are laid out with the same calls as in a full layout
+  (`layoutChildren`), so the results are the same floats. A chain that reaches the root lays out the whole tree.
+  `layout.layout` always lays out everything.
+- **Fixed point:** like Gum's, the layout reads some sizes before the pass computes them (children measured against
+  their parent's previous size, ratio siblings, a size kept in aspect to the other axis), so one pass is not always a
+  fixed point: a second could change it, and a partial layout would leave the rest of the tree where a full one no
+  longer puts it. Every pass (full, or per re-laid-out subtree) is therefore followed by a probe pass whose result is
+  compared and discarded. While a probe differs (`Tree.layout_settled` false), every change lays out in full, which is
+  the behaviour before partial layouts. The kept result is always the first pass, so renders do not change. The probe
+  doubles the cost of a layout; snkrx Home, Story and resss02 Shop and Forge settle.
+- **Errors:** a partial layout that fails (a missing font, out of memory) makes the next one full.
+- **Text measurement cache:** every text node keeps its decoded string, resolved font and the wrap results for its last
+  three wrap widths (`src/text_cache.zig`), keyed on the text bytes by value (a same-length write is seen) and the
+  font properties. Layout and emission measure a text up to three ways; Gum's wrap ran each time before.
+- **Draw list patching:** `emit.Cache.get(t)` returns the stored list while the layout key (revision and canvas size)
+  is unchanged (0.03–0.08 µs). After setter changes it re-emits only the queued nodes, plus the nodes a partial layout
+  moved and their descendants, and writes each node's own commands (`Node.cmd_begin..cmd_self_end`, and its scissor
+  push) over the old ones, when the node still produces as many and uses no texture the list lacks. Positions are
+  summed root-down as in a full emission, so glyphs snap identically at fractional zoom. Otherwise it emits the whole
+  list. `Frame.patched` gives the range that changed, and the ABI rewrites only that part of its `gk_gum_cmd` buffer.
+  A cache patches only a list it emitted itself for the same tree (`Tree.emit_epoch`). `changed == false` tells the
+  host the UI looks the same as last frame. One cache can follow a host that switches trees. A patched list keeps the
+  texture table of its last full emission, so its ids can differ from a fresh emission's while naming the same paths;
+  after a `get` that fails, the previous list is no longer valid.
 - **Precondition:** the tree must be laid out after its last change (`Tree.isLaidOut()`); debug builds assert it.
+
+Cost of one text write per frame (set, layout, emit) in the Zig core, ReleaseFast on desktop, `gum-bench`
+(`zig build bench -- <bin> <ELEMENT> <W> <H> <TEXT VAR>`). Full layout includes the probe pass:
+
+| Screen, text | Before | Same-length text | Text length varies | Full layout | Full emission |
+|---|---:|---:|---:|---:|---:|
+| snkrx Home 270 x 480, `Profile.LevelText` | 25 µs | 0.6 µs | 9 µs | 9 µs | 9 µs |
+| resss02 Shop 1080 x 2160, `Title.Text` | 240 µs | 27 µs | 41 µs | 26 µs | 14 µs |
+
+Home's label sits in a fixed-size panel: a same-length write re-lays out that panel and patches the list. Shop's root
+is sized by its children, so a title write lays out the whole tree, then patches; a varying length changes the
+glyph count and emits it all.
+
+Through GabKit.Mono (C#, ReleaseSafe native library, SpriteBatch included), Home costs 63 µs (median) on a frame with a text
+change and 61 µs on an unchanged one, against Gum.MonoGame's 173 and 168 µs, with 0 managed bytes allocated per frame
+(`scripts/mono-conformance.sh --bench`).
 
 The renderer still submits every quad each frame. Keeping the vertices on the GPU between frames (UI Toolkit's
 approach) is a renderer-side step this does not take: raylib rebuilds its batch every frame, and on the phone the
@@ -108,8 +152,8 @@ using the regular font. The runtime reproduces that with two tree-level numbers,
   font at raster size `FontSize * max(1, FontScale * k)`. Measuring and alignment follow Gum's oversampled path: the box
   and wrapping come from the regular font, alignment from the drawn font's width, lines step by the regular font's
   line height. A raster size under 1 px above the nominal one, or without a page in the bake, draws from the regular
-  font without error (Gum does the same when a FontCache file is missing). A change calls `touch`; the same value keeps
-  the revision.
+  font without error (Gum does the same when a FontCache file is missing). A change re-emits the list without a layout
+  (layout measures against the regular font); the same value keeps the revision.
 - **Zoom `z`:** `Tree.setZoom(z)`, ABI `gk_gum_tree_set_zoom`. It only decides where the emitter snaps glyphs to screen
   pixels (Gum snaps in screen pixels, not canvas units); the draw list stays in canvas units. `GumDrawer.Draw` sets it from its
   `zoom` argument; a Zig or ABI host sets it itself. Non-finite or non-positive values (both setters) return `invalid_argument`.
@@ -118,8 +162,8 @@ using the regular font. The runtime reproduces that with two tree-level numbers,
 - **GabKit.Mono:** `GumDrawer.Draw(tree, batch, canvasW, canvasH, zoom = 1)` draws into a target of `canvas * zoom` and
   mirrors Gum's camera-zoom arithmetic: the camera matrix, `SpriteRenderer.Draw`'s position and size snapping (whole
   zoom, or whole `zoom * scale` for glyphs; non-integer glyphs snap the bottom edge with Gum's tie-break bias) and the
-  scissor rectangle (transformed, rounded, clamped to the target, intersected with the parent clip). It allocates nothing
-  per frame.
+  scissor rectangle (transformed, offset by the viewport's corner as `Camera.WorldToScreen` adds `ClientLeft`/`ClientTop`,
+  rounded, clamped to the viewport, intersected with the parent clip). It allocates nothing per frame.
 
 **Font pages.** A text of size `FontSize` at raster size `R = FontSize * max(1, FontScale * k)` draws from:
 
@@ -211,6 +255,18 @@ All Zig; `zig build test` in `gum/` runs every step.
   (tolerance 0). Zoom 8/3 with `k` 8/3 and with `k` 3 are informational (Gum asks for pages that do not exist, or swaps
   the 15 px text to its own `Font40`), and a GabKit-only check requires every Home text node to resolve to a raster page
   at each of the three scales (75 of 75). `Home.bin` is baked with `SNKRX_TEXT_SCALES="2.6666667 2 3"`.
+- **Incremental updates:** `src/twin.zig` gives two trees of one element the same random writes (texts, tints,
+  positions, sizes, width and height units, children layout, spacing, clipping, `IgnoredByParentSize`, origins,
+  visibility, enabled, zoom, text scale, canvas size, and another emitter drawing the tree in between). One is updated
+  as a host does (setters, `ensure`, `emit.Cache`); the other is laid out and emitted in full after every change.
+  Geometry, command ranges and every command (textures compared by path) must be bit-identical. `test-core` runs it on
+  a fixture with stacks, ratio siblings, children-sized text and a clip. `zig build bench -- <bin> <ELEMENT> <W> <H>
+  --verify STEPS [SEED]` runs it on a baked screen: snkrx Home and Story and resss02 Shop and Forge are identical over
+  7 seeds of 3000 steps, and fail within 2000 steps when the fixed-point guard is removed. The same tool measures
+  per-change cost.
+- **Offset viewport, GabKit.Mono:** `mono-conformance.sh` renders snkrx Home through a viewport at (13, 7) of a larger
+  target, as a letterboxed window drawing straight to the back buffer does, against Gum.MonoGame in-process: 0 differing
+  pixels (1762 before clips added the viewport offset).
 - **Host-swapped textures and command ranges:** the same script swaps Home's `Profile.Art` and `Stage.Map` to baked
   `--texture` files at runtime (sizing in percent of the source file follows, the render changes, a path outside the
   bake is refused) and draws Home as `[0, end(Scene))` + the rest, pixel-identical to one full draw, with a sweep of

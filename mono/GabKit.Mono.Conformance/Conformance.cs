@@ -16,6 +16,19 @@ static class Common
 {
     public static readonly Color Background = new(0x1C, 0x15, 0x20, 255);
 
+    /// <summary>A target for screen <paramref name="s"/>, larger by the viewport offset (`--viewport-offset`).</summary>
+    public static RenderTarget2D Target(GraphicsDevice device, Screen s, Options o) =>
+        new(device, s.Width + o.ViewportX, s.Height + o.ViewportY, false, SurfaceFormat.Color, DepthFormat.None);
+
+    /// <summary>Binds <paramref name="target"/>, clears it, and draws through a viewport at the offset (`--viewport-offset`).</summary>
+    public static void Bind(GraphicsDevice device, RenderTarget2D target, Options o)
+    {
+        device.SetRenderTarget(target);
+        device.Clear(Background);
+        if (o.ViewportX != 0 || o.ViewportY != 0)
+            device.Viewport = new Viewport(o.ViewportX, o.ViewportY, target.Width - o.ViewportX, target.Height - o.ViewportY);
+    }
+
     /// <summary>The resss02 roots of the Zig conformance test (render/conformance_test.zig).</summary>
     static readonly string[] Roots = { "Kit/", "Gallery/", "Forge", "Shop" };
 
@@ -105,9 +118,8 @@ static class Conformance
         {
             using var tree = project.CreateTree(s.Name);
             tree.SetTextScale(o.TextScale);
-            using var target = new RenderTarget2D(device, s.Width, s.Height, false, SurfaceFormat.Color, DepthFormat.None);
-            device.SetRenderTarget(target);
-            device.Clear(Common.Background);
+            using var target = Common.Target(device, s, o);
+            Common.Bind(device, target, o);
             drawer.Draw(tree, batch, o.CanvasW, o.CanvasH, o.Zoom);
             device.SetRenderTarget(null);
 
@@ -119,7 +131,8 @@ static class Conformance
             if (o.CropNode != null)
             {
                 crop = Common.CropRect(tree, o.CropNode, o.Zoom, 6, s.Width, s.Height);
-                gabCrop = Common.Crop(Common.Pixels(target), s.Width, crop);
+                crop.Offset(o.ViewportX, o.ViewportY); // the canvas starts at the viewport corner of the target
+                gabCrop = Common.Crop(Common.Pixels(target), s.Width + o.ViewportX, crop);
                 Common.SavePixels(device, gabCrop, crop.Width, crop.Height, Path.Combine(o.OutDir, baseName + "-crop-gabkit.png"));
             }
             if (o.TextScale > 1 && o.Bin != null) failures += TextPages(o, s);
@@ -147,7 +160,7 @@ static class Conformance
                 if (Common.Run(Path.Combine(o.Tools, "gum-diff"), new[] { shot, reference, diff, "--tol", "0" }) != 0 && !o.Informational) failures++;
                 if (gabCrop != null)
                 {
-                    Color[] gumCrop = Common.Crop(gumPx, s.Width, crop);
+                    Color[] gumCrop = Common.Crop(gumPx, s.Width + o.ViewportX, crop);
                     string baseName = Path.GetFileName(s.Name);
                     Common.SavePixels(device, gumCrop, crop.Width, crop.Height, Path.Combine(o.OutDir, baseName + "-crop-gum.png"));
                     Console.WriteLine($"{s.Name} crop {o.CropNode} ({crop.Width}x{crop.Height} at {crop.X},{crop.Y}): {Common.CountDiff(gabCrop, gumCrop)} of {gumCrop.Length} pixels differ " +
@@ -321,12 +334,11 @@ sealed class GumReference : IDisposable
         ElementSave element = ObjectFinder.Self.GumProjectSave!.Screens.First(x => x.Name == s.Name);
         var gue = element.ToGraphicalUiElement(SystemManagers.Default)!;
         gue.AddToRoot();
-        using var target = new RenderTarget2D(device, s.Width, s.Height, false, SurfaceFormat.Color, DepthFormat.None);
+        using var target = Common.Target(device, s, o);
         // Two frames: the zoom-driven font swap runs in the first frame's pre-render, the second draws with the swapped fonts.
         for (int i = 0; i < 2; i++)
         {
-            device.SetRenderTarget(target);
-            device.Clear(Common.Background);
+            Common.Bind(device, target, o);
             if (i == 0 && o.TextScale != o.Zoom && o.TextScale > 1) Oversample(gue, o.TextScale);
             service.Draw();
             device.SetRenderTarget(null);

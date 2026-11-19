@@ -12,6 +12,7 @@ const Allocator = std.mem.Allocator;
 const data = @import("data.zig");
 const font = @import("font.zig");
 const tree = @import("tree.zig");
+const text_cache = @import("text_cache.zig");
 const Node = tree.Node;
 const Tree = tree.Tree;
 
@@ -83,29 +84,54 @@ const Ctx = struct {
     }
 };
 
-pub fn measureText(t: *Tree, a: Allocator, n: *const Node, wrap_w: ?f32) Error!TextBlock {
-    var buf: [256]u8 = undefined;
-    const f = t.fontFor(n, &buf) catch |e| switch (e) {
-        error.MissingFont => return error.MissingFont,
-        error.NameTooLong => return error.NameTooLong,
-    };
-    const cps = try font.decode(a, n.p.text);
+/// Measures and wraps a text node's string at `wrap_w` (null: unconstrained), `Text.UpdateLines` and
+/// `GetRequiredWidthAndHeight`. Served from the node's cache (text_cache.zig) when the text, its font properties and
+/// the effective wrap width are unchanged; `a` holds only temporaries. The result is valid until the next
+/// measurement of `n`.
+pub fn measureText(t: *Tree, a: Allocator, n: *Node, wrap_w: ?f32) Error!TextBlock {
+    const c = try textCache(t, n);
     var ww: ?i32 = null;
     if (wrap_w) |w| {
         if (n.p.font_scale > 0 and std.math.isFinite(w)) {
             ww = data.sat(i32, @ceil(w / n.p.font_scale), 1e7);
         }
     }
-    const max_lines: ?usize = if (n.p.max_lines) |m| @intCast(@max(m, 0)) else null;
-    const lines = try font.wrap(a, f, cps, ww, max_lines);
-    const req = try font.requiredSize(a, f, lines);
-    const pre_h: i32 = data.sat(i32, @as(f32, @floatFromInt(req.required_height)) * n.p.line_mult + 0.5, 1e7);
-    return .{
-        .font = f,
-        .wrapped = req,
-        .w = @as(f32, @floatFromInt(req.required_width)) * n.p.font_scale,
-        .h = @as(f32, @floatFromInt(pre_h)) * n.p.font_scale,
+    const e = c.find(ww) orelse blk: {
+        const max_lines: ?usize = if (n.p.max_lines) |m| @intCast(@max(m, 0)) else null;
+        const lines = try font.wrap(a, c.font.?, c.codepoints(), ww, max_lines);
+        break :blk try c.store(t.arena.allocator(), ww, lines, n.p.font_scale, n.p.line_mult);
     };
+    return .{ .font = c.font.?, .wrapped = e.wrapped, .w = e.w, .h = e.h };
+}
+
+/// The node's text cache, refilled when its text or font properties changed.
+fn textCache(t: *Tree, n: *Node) Error!*text_cache.TextCache {
+    const p = &n.p;
+    const key: text_cache.Key = .{
+        .font = p.font,
+        .font_size = p.font_size,
+        .bold = p.bold,
+        .italic = p.italic,
+        .outline = p.outline,
+        .use_custom = p.use_custom,
+        .custom_font = p.custom_font,
+        .smooth = p.smooth,
+        .font_scale = p.font_scale,
+        .line_mult = p.line_mult,
+        .max_lines = p.max_lines,
+    };
+    const c = &n.text_cache;
+    if (c.matches(p.text, &key)) return c;
+    var buf: [256]u8 = undefined;
+    const f = t.fontFor(n, &buf) catch |e| {
+        c.valid = false;
+        return switch (e) {
+            error.MissingFont => error.MissingFont,
+            error.NameTooLong => error.NameTooLong,
+        };
+    };
+    try c.reset(t.arena.allocator(), p.text, key, f);
+    return c;
 }
 
 // ── sizing ───────────────────────────────────────────────────────────────────────────────────
@@ -144,13 +170,13 @@ fn requiredParentW(n: *const Node, parent: *const Node) f32 {
     return dimFromEdges(small, big, gen(p.xu));
 }
 
-fn descender(c: Ctx, n: *const Node) f32 {
+fn descender(c: Ctx, n: *Node) f32 {
     var buf: [256]u8 = undefined;
     const f = c.t.fontFor(n, &buf) catch return 0;
     return @floatFromInt(f.line_height - f.base);
 }
 
-fn requiredParentH(c: Ctx, n: *const Node, parent: *const Node) f32 {
+fn requiredParentH(c: Ctx, n: *Node, parent: *const Node) f32 {
     const p = &n.p;
     if (parent.p.layout == 1 and gen(p.yu) != .small) return n.h;
     var small = p.y;
@@ -453,18 +479,122 @@ pub fn layout(t: *Tree, canvas_w: f32, canvas_h: f32) Error!void {
     _ = t.scratch.reset(.retain_capacity);
     const c: Ctx = .{ .t = t, .a = t.scratch.allocator() };
     const root = t.root;
-    try updateDimensions(c, root, canvas_w, canvas_h);
-    position(c, root, null, canvas_w, canvas_h);
-    try layoutChildren(c, root);
+    try fullPass(c, root, canvas_w, canvas_h);
+    probeSave(root);
+    try fullPass(c, root, canvas_w, canvas_h);
+    t.layout_settled = probeRestore(root);
+    t.clearLayoutDirty();
+    t.paint_full = true; // anything may have moved
     t.layout_key = .{ .rev = t.rev, .w = canvas_w, .h = canvas_h };
 }
 
-/// Lays out only when the tree changed or the canvas size differs from the last layout. Returns true when it ran.
-/// For hosts without `controls.Ui` (which lays out on its own after each change).
+fn fullPass(c: Ctx, root: *Node, canvas_w: f32, canvas_h: f32) Error!void {
+    try updateDimensions(c, root, canvas_w, canvas_h);
+    position(c, root, null, canvas_w, canvas_h);
+    try layoutChildren(c, root);
+}
+
+/// Records `n`'s subtree rectangles before a probe pass.
+fn probeSave(n: *Node) void {
+    n.probe_rect = .{ n.x, n.y, n.w, n.h };
+    for (n.children.items) |ch| probeSave(ch);
+}
+
+/// Puts back the rectangles `probeSave` recorded; true when the probe pass reproduced every one bit for bit.
+fn probeRestore(n: *Node) bool {
+    const r = n.probe_rect;
+    var same = @as(u32, @bitCast(r[0])) == @as(u32, @bitCast(n.x)) and @as(u32, @bitCast(r[1])) == @as(u32, @bitCast(n.y)) and
+        @as(u32, @bitCast(r[2])) == @as(u32, @bitCast(n.w)) and @as(u32, @bitCast(r[3])) == @as(u32, @bitCast(n.h));
+    n.x = r[0];
+    n.y = r[1];
+    n.w = r[2];
+    n.h = r[3];
+    for (n.children.items) |ch| same = probeRestore(ch) and same;
+    return same;
+}
+
+/// Lays out when the tree changed or the canvas size differs from the last layout. Returns true when it ran.
+/// After changes made through the setters at the same canvas size it re-lays out only the subtrees they can
+/// affect (`relayout`), with the same result as `layout`. Used by `controls.Ui` and by hosts without it.
+///
+/// Every pass is followed by a probe pass whose result is discarded: when it differs, the layout is not a fixed point
+/// (`Tree.layout_settled`), and laying out only part of it would leave the rest where a full layout no longer puts
+/// it, so `ensure` lays out everything until a pass settles. The kept result is always the first pass, as before.
 pub fn ensure(t: *Tree, canvas_w: f32, canvas_h: f32) Error!bool {
-    if (t.layout_key) |k| if (k.eql(.{ .rev = t.rev, .w = canvas_w, .h = canvas_h })) return false;
+    if (t.layout_key) |k| {
+        if (k.eql(.{ .rev = t.rev, .w = canvas_w, .h = canvas_h })) return false;
+        if (!t.layout_full and t.layout_settled and k.w == canvas_w and k.h == canvas_h and try relayout(t)) {
+            t.layout_key = .{ .rev = t.rev, .w = canvas_w, .h = canvas_h };
+            return true;
+        }
+    }
     try layout(t, canvas_w, canvas_h);
     return true;
+}
+
+/// True when `n`'s own size depends on its children (Gum re-lays out the parent of a changed child for these).
+fn sizedByChildren(n: *const Node) bool {
+    return n.p.wu == wu_relative_children or n.p.hu == wu_relative_children or
+        n.p.wu == wu_relative_max or n.p.hu == wu_relative_max;
+}
+
+/// Re-lays out the subtrees `Tree.layout_dirty` can affect. A changed node can move its siblings (stacks, ratio
+/// sizes, visibility) and resize every ancestor sized by its children, so the unit is the parent of the highest
+/// such ancestor: a node whose size does not depend on what changed, laid out again from its unchanged size exactly
+/// as `layout` would (`layoutChildren`). Nodes whose geometry changed are queued for re-emission with their
+/// descendants. Returns false, laying out nothing, when a unit would be the root: then `layout` runs instead.
+fn relayout(t: *Tree) Error!bool {
+    // A failure leaves geometry half updated and moved nodes unqueued: the retry lays out and emits everything.
+    errdefer t.layout_full = true;
+    _ = t.scratch.reset(.retain_capacity);
+    const c: Ctx = .{ .t = t, .a = t.scratch.allocator() };
+    var units: std.ArrayList(*Node) = .empty;
+    defer for (units.items) |u| {
+        u.relayout_unit = false;
+    };
+    for (t.layout_dirty.items) |d| {
+        var u = d;
+        while (u.parent) |p| {
+            if (!sizedByChildren(p)) break;
+            u = p;
+        }
+        const unit = u.parent orelse return false;
+        if (unit.relayout_unit) continue;
+        unit.relayout_unit = true;
+        try units.append(c.a, unit);
+    }
+    for (units.items) |unit| {
+        var up = unit.parent;
+        const covered = while (up) |a| : (up = a.parent) {
+            if (a.relayout_unit) break true;
+        } else false;
+        if (covered) continue; // an ancestor unit lays this one out too
+        for (unit.children.items) |ch| saveRects(ch);
+        try layoutChildren(c, unit);
+        for (unit.children.items) |ch| probeSave(ch);
+        try layoutChildren(c, unit);
+        for (unit.children.items) |ch| {
+            if (!probeRestore(ch)) t.layout_settled = false;
+        }
+        for (unit.children.items) |ch| markMoved(t, ch, false);
+    }
+    t.clearLayoutDirty();
+    return true;
+}
+
+fn saveRects(n: *Node) void {
+    n.old_rect = .{ n.x, n.y, n.w, n.h };
+    for (n.children.items) |ch| saveRects(ch);
+}
+
+/// Queues for re-emission every node whose rectangle changed, and all descendants of one (their absolute position
+/// moved with it).
+fn markMoved(t: *Tree, n: *Node, parent_moved: bool) void {
+    if (t.paint_full) return;
+    const r = n.old_rect;
+    const moved = parent_moved or r[0] != n.x or r[1] != n.y or r[2] != n.w or r[3] != n.h;
+    if (moved) t.markPaint(n);
+    for (n.children.items) |ch| markMoved(t, ch, moved);
 }
 
 /// Absolute top-left corner of `n` in canvas pixels.

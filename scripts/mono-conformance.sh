@@ -10,7 +10,7 @@ zig="${ZIG:-$HOME/.local/bin/zig}"
 dn="${DOTNET_DIR:-$HOME/ws/idle-001/artifacts/dotnet}"
 [[ -x "$dn/dotnet" ]] || { echo "missing .NET SDK at $dn (set DOTNET_DIR)" >&2; exit 2; }
 
-"$zig" build abi bindings
+"$zig" build abi bindings -Doptimize=ReleaseSafe # what ships (cross builds are ReleaseSafe); Debug made the bench ~15x slower
 (cd gum && "$zig" build -Doptimize=ReleaseSafe)
 
 export DOTNET_ROOT="$dn" DOTNET_CLI_HOME="$root/artifacts/dotnet-home" DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1 \
@@ -53,5 +53,8 @@ if [[ $# -eq 0 && -f gum/artifacts/snkrx/Home.bin ]]; then
   zoomed 8/3 8/3 --informational --expect-oversampled --crop-node Coins || status=1
   # k=3 at zoom 8/3: Gum swaps the 15px text to its Font40 page itself (15 * 8/3), GabKit draws it from Font45.
   zoomed 8/3 3 --informational || true
+  # A viewport off the target's corner (a letterboxed window drawing straight to the back buffer): clips must follow it.
+  "${app[@]}" --out artifacts/mono/conformance-home-viewport --gum-project "$snk" --gumx Snapback.gumx \
+    --bin gum/artifacts/snkrx/Home.bin --canvas 270x480 --screen Home:270x480 --viewport-offset 13,7 --gum-ref || status=1
 fi
 exit $status

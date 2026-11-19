@@ -98,6 +98,8 @@ const TreeBox = struct {
     nodes: std.ArrayList(*Node) = .empty,
     ids: std.AutoHashMapUnmanaged(*Node, u32) = .empty,
     cmds: std.ArrayList(gk_gum_cmd) = .empty,
+    /// Project texture index of each texture id of the flattened list.
+    tex_map: std.ArrayList(u32) = .empty,
     /// The canvas size of the last draw; layout queries before a draw use the project's canvas.
     canvas_w: f32,
     canvas_h: f32,
@@ -122,6 +124,7 @@ fn destroyTree(_: std.mem.Allocator, p: *anyopaque) void {
     const tb: *TreeBox = @ptrCast(@alignCast(p));
     const gpa = tb.gpa;
     tb.cmds.deinit(gpa);
+    tb.tex_map.deinit(gpa);
     tb.ids.deinit(gpa);
     tb.nodes.deinit(gpa);
     tb.cache.deinit();
@@ -365,42 +368,47 @@ fn rectOut(r: gum.draw.Rect) gk_rect {
 /// Replaces `tb.cmds` with `list`, translating its per-list texture ids into project texture indices.
 fn flatten(tb: *TreeBox, list: gum.draw.CommandList) error{OutOfMemory}!void {
     tb.cmds.clearRetainingCapacity();
+    tb.tex_map.clearRetainingCapacity();
     try tb.cmds.ensureTotalCapacity(tb.gpa, list.commands.len);
-    const zero: gk_rect = .{ .x = 0, .y = 0, .width = 0, .height = 0 };
-    const no_tint: gk_gum_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 };
-    for (list.commands) |c| {
-        const cmd: gk_gum_cmd = switch (c) {
-            .quad => |q| .{
-                .kind = .quad,
-                .tint = q.tint,
-                .texture = tableIndex(tb, list, q.texture),
-                .src = rectOut(q.src),
-                .dst = rectOut(q.dst),
-                .border = 0,
-                .dst_border = 0,
-                .glyph_scale = q.glyph_scale,
-            },
-            .nine_slice => |q| .{
-                .kind = .nine_slice,
-                .tint = q.tint,
-                .texture = tableIndex(tb, list, q.texture),
-                .src = rectOut(q.src),
-                .dst = rectOut(q.dst),
-                .border = q.border,
-                .dst_border = q.dst_border,
-                .glyph_scale = 0,
-            },
-            .scissor_push => |r| .{ .kind = .scissor_push, .tint = no_tint, .texture = 0, .src = zero, .dst = rectOut(r), .border = 0, .dst_border = 0, .glyph_scale = 0 },
-            .scissor_pop => .{ .kind = .scissor_pop, .tint = no_tint, .texture = 0, .src = zero, .dst = zero, .border = 0, .dst_border = 0, .glyph_scale = 0 },
-        };
-        tb.cmds.appendAssumeCapacity(cmd);
-    }
+    try tb.tex_map.ensureTotalCapacity(tb.gpa, list.textures.len);
+    // The emitter numbers textures by first use in each list; the host's table is the project's (`Data.textures`).
+    for (list.textures) |path| tb.tex_map.appendAssumeCapacity(tb.tree.tex_index.get(path) orelse unreachable);
+    for (list.commands) |c| tb.cmds.appendAssumeCapacity(cmdOut(tb, c));
 }
 
-/// The emitter numbers textures by first use in each list; the host's table is the project's (`Data.textures`).
-fn tableIndex(tb: *TreeBox, list: gum.draw.CommandList, id: u32) u32 {
-    std.debug.assert(id < list.textures.len);
-    return tb.tree.tex_index.get(list.textures[id]) orelse unreachable;
+/// Rewrites `tb.cmds[begin..end]` from a list patched in place (same length and texture numbering as the last one).
+fn flattenRange(tb: *TreeBox, list: gum.draw.CommandList, begin: u32, end: u32) void {
+    std.debug.assert(tb.cmds.items.len == list.commands.len and tb.tex_map.items.len == list.textures.len);
+    for (list.commands[begin..end], tb.cmds.items[begin..end]) |c, *out| out.* = cmdOut(tb, c);
+}
+
+fn cmdOut(tb: *TreeBox, c: gum.draw.Command) gk_gum_cmd {
+    const zero: gk_rect = .{ .x = 0, .y = 0, .width = 0, .height = 0 };
+    const no_tint: gk_gum_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 };
+    return switch (c) {
+        .quad => |q| .{
+            .kind = .quad,
+            .tint = q.tint,
+            .texture = tb.tex_map.items[q.texture],
+            .src = rectOut(q.src),
+            .dst = rectOut(q.dst),
+            .border = 0,
+            .dst_border = 0,
+            .glyph_scale = q.glyph_scale,
+        },
+        .nine_slice => |q| .{
+            .kind = .nine_slice,
+            .tint = q.tint,
+            .texture = tb.tex_map.items[q.texture],
+            .src = rectOut(q.src),
+            .dst = rectOut(q.dst),
+            .border = q.border,
+            .dst_border = q.dst_border,
+            .glyph_scale = 0,
+        },
+        .scissor_push => |r| .{ .kind = .scissor_push, .tint = no_tint, .texture = 0, .src = zero, .dst = rectOut(r), .border = 0, .dst_border = 0, .glyph_scale = 0 },
+        .scissor_pop => .{ .kind = .scissor_pop, .tint = no_tint, .texture = 0, .src = zero, .dst = zero, .border = 0, .dst_border = 0, .glyph_scale = 0 },
+    };
 }
 
 fn validCanvas(w: f32, h: f32) bool {
@@ -420,7 +428,9 @@ pub export fn gk_gum_tree_draw(rt: ?*gk_runtime, tree: u64, canvas_w: f32, canva
     tb.canvas_h = canvas_h;
     _ = gum.layout.ensure(tb.tree, canvas_w, canvas_h) catch |err| return failGum(rt, err, "layout");
     const frame = tb.cache.get(tb.tree) catch |err| return failGum(rt, err, "emit");
-    if (frame.changed) {
+    if (frame.patched) |span| {
+        flattenRange(tb, frame.list, span.begin, span.end);
+    } else if (frame.changed) {
         flatten(tb, frame.list) catch {
             // The cache would say "unchanged" next time while the buffer is incomplete.
             tb.cache.invalidate();

@@ -12,6 +12,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const data = @import("data.zig");
+const text_cache = @import("text_cache.zig");
 
 pub const Error = error{
     UnknownVariable,
@@ -107,6 +108,18 @@ pub const Node = struct {
     /// Equal for a hidden or empty node; a clipping node's range holds its scissor push and pop.
     cmd_begin: u32 = 0,
     cmd_end: u32 = 0,
+    /// End of the node's own commands, before its scissor push and its children: `[cmd_begin, cmd_self_end)`.
+    cmd_self_end: u32 = 0,
+    /// Queued in `Tree.layout_dirty` / `Tree.paint_dirty`.
+    in_layout_dirty: bool = false,
+    in_paint_dirty: bool = false,
+    /// Scratch marks of a partial layout (layout.zig): a subtree root it re-lays out, and the geometry before.
+    relayout_unit: bool = false,
+    old_rect: [4]f32 = @splat(0),
+    /// The rectangle of the first of two layout passes (`layout.settle`).
+    probe_rect: [4]f32 = @splat(0),
+    /// Text measurements (layout.measureText).
+    text_cache: text_cache.TextCache = .{},
 };
 
 /// Identifies what a layout was computed from: the tree revision and the canvas size. Equal keys mean equal
@@ -154,6 +167,22 @@ pub const Tree = struct {
     /// Changes on every write through `set`, `setState`, `setEnabled` or `touch`. A host that writes `Node.p`
     /// directly calls `touch` afterwards.
     rev: u64,
+    /// Nodes whose layout inputs changed since the last layout, each once (`Node.in_layout_dirty`); meaningless while
+    /// `layout_full`, which a generic `touch`, a reparent or a long list sets. `layout.ensure` re-lays out only the
+    /// subtrees they can affect.
+    layout_dirty: std.ArrayList(*Node) = .empty,
+    layout_full: bool = true,
+    /// False when the last layout is not a fixed point: a second pass would change it, because a node read sizes the
+    /// pass had not computed yet (children measured against their parent's previous size, ratio siblings). Gum's
+    /// layout reads them too; a partial layout would leave the rest of the tree a pass behind, so `layout.ensure`
+    /// lays out everything until a pass settles.
+    layout_settled: bool = false,
+    /// Nodes whose own draw commands may differ from the last emission (written values, and nodes a partial layout
+    /// moved, with their descendants); meaningless while `paint_full`. `emit.Cache` re-emits only those.
+    paint_dirty: std.ArrayList(*Node) = .empty,
+    paint_full: bool = true,
+    /// Counts emissions: `Node.cmd_*` ranges belong to the emission of this number (`emit.Cache` patches only its own).
+    emit_epoch: u32 = 0,
     /// Set by `layout.layout`; null until the first layout.
     layout_key: ?LayoutKey = null,
     /// Text raster scale `k` (`setTextScale`): glyphs are drawn from FontCache pages rasterized at `k` times the
@@ -163,6 +192,8 @@ pub const Tree = struct {
     zoom: f32 = 1,
 
     const max_nodes = 1 << 20;
+    /// Beyond this many changed nodes a full layout or emission is as cheap as tracking them.
+    pub const max_dirty = 256;
     const max_depth = 256;
     const max_state_depth = 32;
 
@@ -213,10 +244,61 @@ pub const Tree = struct {
         }
     }
 
-    /// Marks the tree changed. `set`, `setState` and `setEnabled` call it; call it after writing `Node.p`
-    /// directly, then lay out again before emitting.
+    /// Marks the whole tree changed: the next layout and emission are full. Call it after writing `Node.p`
+    /// directly, then lay out again before emitting. (`set`, `setState` and `setEnabled` track what they change.)
     pub fn touch(t: *Tree) void {
         t.rev = bumpRev(t.rev);
+        t.layout_full = true;
+        t.paint_full = true;
+    }
+
+    /// A change to `n` that may move or resize it or its contents.
+    fn changedLayout(t: *Tree, n: *Node) void {
+        t.rev = bumpRev(t.rev);
+        if (!t.layout_full and !n.in_layout_dirty) {
+            if (t.layout_dirty.items.len >= max_dirty) {
+                t.layout_full = true;
+            } else if (t.layout_dirty.append(t.gpa, n)) |_| {
+                n.in_layout_dirty = true;
+            } else |_| t.layout_full = true;
+        }
+        t.markPaint(n);
+    }
+
+    /// A change to how `n` draws only (tint).
+    fn changedPaint(t: *Tree, n: *Node) void {
+        t.rev = bumpRev(t.rev);
+        t.markPaint(n);
+    }
+
+    /// A change that redraws everything without moving anything (zoom, text scale).
+    fn changedPaintAll(t: *Tree) void {
+        t.rev = bumpRev(t.rev);
+        t.paint_full = true;
+    }
+
+    /// Queues `n` for re-emission (also used by a partial layout for the nodes it moved).
+    pub fn markPaint(t: *Tree, n: *Node) void {
+        if (t.paint_full or n.in_paint_dirty) return;
+        if (t.paint_dirty.items.len >= max_dirty) {
+            t.paint_full = true;
+        } else if (t.paint_dirty.append(t.gpa, n)) |_| {
+            n.in_paint_dirty = true;
+        } else |_| t.paint_full = true;
+    }
+
+    /// After a layout that covered every queued change.
+    pub fn clearLayoutDirty(t: *Tree) void {
+        for (t.layout_dirty.items) |n| n.in_layout_dirty = false;
+        t.layout_dirty.clearRetainingCapacity();
+        t.layout_full = false;
+    }
+
+    /// After an emission that covered every queued change.
+    pub fn clearPaintDirty(t: *Tree) void {
+        for (t.paint_dirty.items) |n| n.in_paint_dirty = false;
+        t.paint_dirty.clearRetainingCapacity();
+        t.paint_full = false;
     }
 
     /// Sets the text raster scale, Gum's oversampling ratio (`TextRuntime.RegenerateOversampledFont`): a text
@@ -228,7 +310,7 @@ pub const Tree = struct {
         std.debug.assert(std.math.isFinite(k) and k > 0);
         if (!std.math.isFinite(k) or k <= 0 or t.text_scale == k) return;
         t.text_scale = k;
-        t.touch();
+        t.changedPaintAll(); // layout measures against the regular font
     }
 
     /// Sets the camera zoom the draw list is emitted for: Gum's glyph placement snaps to screen pixels at the
@@ -238,7 +320,7 @@ pub const Tree = struct {
         std.debug.assert(std.math.isFinite(z) and z > 0);
         if (!std.math.isFinite(z) or z <= 0 or t.zoom == z) return;
         t.zoom = z;
-        t.touch();
+        t.changedPaintAll();
     }
 
     /// True when the last layout used the current revision (no change since).
@@ -249,6 +331,8 @@ pub const Tree = struct {
 
     pub fn deinit(t: *Tree) void {
         const gpa = t.gpa;
+        t.layout_dirty.deinit(gpa);
+        t.paint_dirty.deinit(gpa);
         t.arena.deinit();
         t.scratch.deinit();
         gpa.destroy(t);
@@ -433,7 +517,7 @@ pub const Tree = struct {
     /// behavior of the element (`ButtonBehavior` -> `ButtonCategory`). Elements without a matching state are
     /// unaffected, as in Forms.
     pub fn setEnabled(t: *Tree, n: *Node, enabled: bool) Error!void {
-        if (n.p.enabled != enabled) t.touch();
+        if (n.p.enabled != enabled) t.rev = bumpRev(t.rev); // input only: nothing moves or draws differently
         n.p.enabled = enabled;
         const state = if (enabled) "Enabled" else "Disabled";
         var ei: ?u32 = n.elem;
@@ -485,7 +569,24 @@ pub const Tree = struct {
     fn setProp(t: *Tree, n: *Node, prop: data.Prop, v: data.Value) Error!void {
         const before = n.p;
         try t.writeProp(n, prop, v);
-        if (!propsEql(&before, &n.p)) t.touch();
+        if (propsEql(&before, &n.p)) return;
+        switch (prop) {
+            .Red, .Green, .Blue, .Alpha => t.changedPaint(n),
+            .HasEvents, .ExposeChildrenEvents => t.rev = bumpRev(t.rev),
+            .IsEnabled => {}, // `setEnabled` tracked it and the states it applied
+            .Text => t.changedText(n),
+            // Showing or hiding a node, or clipping, changes how many commands the list holds.
+            .Visible, .ClipsChildren => {
+                t.changedLayout(n);
+                t.paint_full = true;
+            },
+            else => t.changedLayout(n),
+        }
+    }
+
+    /// A text change moves nothing unless the node sizes itself to its text (RelativeToChildren on an axis).
+    fn changedText(t: *Tree, n: *Node) void {
+        if (n.p.wu == 4 or n.p.hu == 4) t.changedLayout(n) else t.changedPaint(n);
     }
 
     fn writeProp(t: *Tree, n: *Node, prop: data.Prop, v: data.Value) Error!void {
@@ -555,13 +656,13 @@ pub const Tree = struct {
         }
     }
 
-    /// `p.text` for a new value: unchanged when equal, else a copy in the node's reusable buffer. It touches the
-    /// tree itself, because `setProp`'s snapshot of `p.text` aliases the same buffer and cannot see the change.
+    /// `p.text` for a new value: unchanged when equal, else a copy in the node's reusable buffer. It records the
+    /// change itself, because `setProp`'s snapshot of `p.text` aliases the same buffer and cannot see a same-length one.
     fn storeText(t: *Tree, n: *Node, s: []const u8) Error![]const u8 {
         if (std.mem.eql(u8, n.p.text, s)) return n.p.text;
         if (s.len > n.text_buf.len) n.text_buf = try t.arena.allocator().alloc(u8, @max(s.len, 2 * n.text_buf.len, 16));
         @memcpy(n.text_buf[0..s.len], s);
-        t.touch();
+        t.changedText(n);
         return n.text_buf[0..s.len];
     }
 

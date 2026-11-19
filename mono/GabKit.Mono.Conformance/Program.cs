@@ -25,6 +25,8 @@ sealed class Options
     public bool ShowWindow;
     /// <summary>Camera zoom (`--zoom`, a number or a fraction such as 8/3) and Gum text oversampling (`--text-scale`).</summary>
     public float Zoom = 1, TextScale = 1;
+    /// <summary>`--viewport-offset X,Y`: draw into a target X,Y pixels larger, through a viewport at (X, Y) (a letterboxed window).</summary>
+    public int ViewportX, ViewportY;
     /// <summary>`--gum-ref`: screens without a reference PNG get one from Gum.MonoGame in-process at the zoom and text scale.</summary>
     public bool GumRef;
     /// <summary>`--informational`: a `--gum-ref` difference is printed but does not fail the run (a case whose reference differs by design).</summary>
@@ -75,6 +77,7 @@ sealed class Options
                 case "--zoom": o.Zoom = Number(Next()); break;
                 case "--text-scale": o.TextScale = Number(Next()); break;
                 case "--gum-ref": o.GumRef = true; break;
+                case "--viewport-offset": (o.ViewportX, o.ViewportY) = Pair(Next()); break;
                 case "--informational": o.Informational = true; break;
                 case "--crop-node": o.CropNode = Next(); break;
                 case "--expect-oversampled": o.ExpectOversampled = true; break;
@@ -128,6 +131,12 @@ sealed class Options
     static (int, int) Size(string s)
     {
         var p = s.Split('x');
+        return (int.Parse(p[0]), int.Parse(p[1]));
+    }
+
+    static (int, int) Pair(string s)
+    {
+        var p = s.Split(',');
         return (int.Parse(p[0]), int.Parse(p[1]));
     }
 }

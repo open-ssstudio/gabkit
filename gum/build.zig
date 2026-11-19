@@ -39,6 +39,26 @@ pub fn build(b: *std.Build) void {
     const bake_run = b.addRunArtifact(bake);
     bake_run.addPassthruArgs();
     b.step("bake", "Run gum-bake").dependOn(&bake_run.step);
+    // Always ReleaseFast: the numbers only mean something optimized, and the shared -Doptimize stays untouched.
+    const fast_gabkit = b.dependency("gabkit", .{ .target = target, .optimize = .ReleaseFast });
+    const bench_core = b.createModule(.{ .root_source_file = b.path("src/root.zig"), .target = target, .optimize = .ReleaseFast });
+    bench_core.addImport("gk_foundation", fast_gabkit.module("gk_foundation"));
+    bench_core.addImport("gk_hash", fast_gabkit.module("gk_hash"));
+    bench_core.addImport("gk_ui_policy", fast_gabkit.module("gk_ui_policy"));
+    bench_core.addImport("gk_gum_options", core_options.createModule());
+    const bench = b.addExecutable(.{
+        .name = "gum-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/bench.zig"),
+            .target = target,
+            .optimize = .ReleaseFast,
+            .imports = &.{.{ .name = "gk_gum", .module = bench_core }},
+        }),
+    });
+    const bench_run = b.addRunArtifact(bench);
+    bench_run.addPassthruArgs();
+    b.step("bench", "Run gum-bench: per-change layout and emit cost (always ReleaseFast)").dependOn(&bench_run.step);
+
     const bake_test = b.addRunArtifact(b.addTest(.{ .root_module = bake.root_module }));
     test_all.dependOn(&bake_test.step);
 

@@ -22,6 +22,9 @@ const Tree = tree.Tree;
 
 pub const Error = layout.Error;
 
+/// `NewTexture`: a patch (`Cache`) would need a texture the list does not have yet.
+const EmitError = Error || error{NewTexture};
+
 const Emitter = struct {
     t: *Tree,
     a: Allocator,
@@ -29,9 +32,12 @@ const Emitter = struct {
     textures: std.ArrayList([]const u8) = .empty,
     /// data texture index -> command-list texture id
     remap: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    /// Patching an existing list: its texture ids are fixed.
+    frozen: bool = false,
 
-    fn texId(e: *Emitter, di: u32) Allocator.Error!u32 {
+    fn texId(e: *Emitter, di: u32) EmitError!u32 {
         if (e.remap.get(di)) |id| return id;
+        if (e.frozen) return error.NewTexture;
         const id: u32 = @intCast(e.textures.items.len);
         try e.textures.append(e.a, e.t.data.textures[di].path);
         try e.remap.put(e.a, di, id);
@@ -43,20 +49,17 @@ const Emitter = struct {
     }
 
     /// `pax`/`pay`: the parent's absolute position (0 for the root); only text needs it apart from `ax`/`ay`.
-    fn walk(e: *Emitter, n: *Node, ax: f32, ay: f32, pax: f32, pay: f32) Error!void {
+    fn walk(e: *Emitter, n: *Node, ax: f32, ay: f32, pax: f32, pay: f32) EmitError!void {
         const begin: u32 = @intCast(e.cmds.items.len);
         n.cmd_begin = begin;
         n.cmd_end = begin;
+        n.cmd_self_end = begin;
         if (!n.p.visible) {
             e.emptyRanges(n, begin);
             return;
         }
-        switch (n.kind) {
-            .sprite => try e.sprite(n, ax, ay),
-            .nine_slice => try e.nineSlice(n, ax, ay),
-            .text => try e.text(n, pax, pay),
-            else => {},
-        }
+        try e.own(n, ax, ay, pax, pay);
+        n.cmd_self_end = @intCast(e.cmds.items.len);
         const clip = n.p.clips;
         if (clip) try e.cmds.append(e.a, .{ .scissor_push = .{ .x = ax, .y = ay, .w = n.w, .h = n.h } });
         for (n.children.items) |c| try e.walk(c, ax + c.x, ay + c.y, ax, ay);
@@ -64,11 +67,22 @@ const Emitter = struct {
         n.cmd_end = @intCast(e.cmds.items.len);
     }
 
+    /// The node's own commands, without its clip and children.
+    fn own(e: *Emitter, n: *Node, ax: f32, ay: f32, pax: f32, pay: f32) EmitError!void {
+        switch (n.kind) {
+            .sprite => try e.sprite(n, ax, ay),
+            .nine_slice => try e.nineSlice(n, ax, ay),
+            .text => try e.text(n, pax, pay),
+            else => {},
+        }
+    }
+
     /// The descendants of a node that is not drawn: an empty range at `at`, so a stale one never outlives a hide.
     fn emptyRanges(e: *Emitter, n: *Node, at: u32) void {
         for (n.children.items) |c| {
             c.cmd_begin = at;
             c.cmd_end = at;
+            c.cmd_self_end = at;
             e.emptyRanges(c, at);
         }
     }
@@ -95,7 +109,7 @@ const Emitter = struct {
         return .{ .di = di, .rect = r };
     }
 
-    fn sprite(e: *Emitter, n: *const Node, ax: f32, ay: f32) Error!void {
+    fn sprite(e: *Emitter, n: *const Node, ax: f32, ay: f32) EmitError!void {
         if (n.w <= 0 or n.h <= 0 or n.p.a == 0) return;
         const s = e.source(n) orelse return;
         try e.cmds.append(e.a, .{ .quad = .{
@@ -106,7 +120,7 @@ const Emitter = struct {
         } });
     }
 
-    fn nineSlice(e: *Emitter, n: *const Node, ax: f32, ay: f32) Error!void {
+    fn nineSlice(e: *Emitter, n: *const Node, ax: f32, ay: f32) EmitError!void {
         if (n.w <= 0 or n.h <= 0 or n.p.a == 0) return;
         const s = e.source(n) orelse return;
         const dst: draw.Rect = .{ .x = ax, .y = ay, .w = n.w, .h = n.h };
@@ -139,7 +153,7 @@ const Emitter = struct {
     /// mode), including the oversampled case: layout and alignment of the box come from the regular font at the
     /// nominal scale, the glyphs from the raster page at `FontScale * compensation`, lines stepping by the regular
     /// font's line height (`Text.DrawLineHeightMultiplier`).
-    fn text(e: *Emitter, n: *const Node, pax: f32, pay: f32) Error!void {
+    fn text(e: *Emitter, n: *Node, pax: f32, pay: f32) EmitError!void {
         const p = &n.p;
         if (p.text.len == 0 or p.a == 0) return;
         const tb = try layout.measureText(e.t, e.a, n, n.w);
@@ -226,34 +240,61 @@ const Emitter = struct {
 /// Emits the draw list of an already laid-out tree. Everything is allocated in `a` (use an arena).
 pub fn emit(t: *Tree, a: Allocator) Error!draw.CommandList {
     var e: Emitter = .{ .t = t, .a = a };
-    const abs = layout.absolutePos(t.root);
-    try e.walk(t.root, abs.x, abs.y, 0, 0);
+    try full(&e);
     return .{ .textures = e.textures.items, .commands = e.cmds.items };
 }
 
-/// The last emitted draw list, kept until the tree changes. Emission walks every node and re-measures and wraps
-/// every text, so a host that draws each frame pays it only on frames after a change (a state, a variable, a
-/// scroll, a canvas resize), like uGUI's cached canvas mesh. Keyed on `Tree.layout_key`: the revision and the
-/// canvas size of the last layout, so one cache may follow a host that switches between trees.
+fn full(e: *Emitter) Error!void {
+    const t = e.t;
+    const abs = layout.absolutePos(t.root);
+    e.walk(t.root, abs.x, abs.y, 0, 0) catch |err| switch (err) {
+        error.NewTexture => unreachable, // only when frozen
+        else => |x| return x,
+    };
+    t.emit_epoch +%= 1;
+    t.clearPaintDirty();
+}
+
+/// The last emitted draw list, kept until the tree changes, like uGUI's cached canvas mesh. After changes made
+/// through the tree's setters it re-emits only the nodes they touched (`Tree.paint_dirty`), writing their commands
+/// over the old ones in place when each node still produces as many, with the same arithmetic as a full emission;
+/// otherwise, and after a generic `Tree.touch`, a resize, a zoom or text-scale change, it emits the whole list.
+/// Keyed on `Tree.layout_key`: the revision and the canvas size of the last layout, so one cache may follow a host
+/// that switches between trees.
 pub const Cache = struct {
     arena: std.heap.ArenaAllocator,
+    /// Temporaries of a patch.
+    scratch: std.heap.ArenaAllocator,
     list: draw.CommandList = .{ .textures = &.{}, .commands = &.{} },
+    /// The list's commands, writable for patches, and the emitter's texture numbering.
+    cmds: []draw.Command = &.{},
+    textures: std.ArrayList([]const u8) = .empty,
+    remap: std.AutoHashMapUnmanaged(u32, u32) = .empty,
     key: ?tree.LayoutKey = null,
-    /// Emissions so far; a cache hit leaves it unchanged.
+    /// `Tree.emit_epoch` of the list: the tree's command ranges index it while equal.
+    epoch: u32 = 0,
+    /// Full emissions and patches so far; a cache hit changes neither.
     rebuilds: u64 = 0,
+    patches: u64 = 0,
+
+    pub const Span = struct { begin: u32, end: u32 };
 
     pub const Frame = struct {
         list: draw.CommandList,
         /// False when `list` is the same as the previous call's: a host with nothing else moving may skip drawing.
         changed: bool,
+        /// Set when the list was patched in place: it has the same length as the previous one, and only commands in
+        /// `[begin, end)` differ.
+        patched: ?Span = null,
     };
 
     pub fn init(gpa: Allocator) Cache {
-        return .{ .arena = .init(gpa) };
+        return .{ .arena = .init(gpa), .scratch = .init(gpa) };
     }
 
     pub fn deinit(c: *Cache) void {
         c.arena.deinit();
+        c.scratch.deinit();
     }
 
     /// Forgets the list; the next `get` emits.
@@ -263,16 +304,92 @@ pub const Cache = struct {
 
     /// The draw list of `t`, emitted again only when `t` was laid out from a different revision or canvas size
     /// than the cached list. The tree must be laid out after its last change (`controls.Ui` does it; otherwise
-    /// `layout.ensure`). The list stays valid until the next `get` that returns `changed`, or `deinit`.
+    /// `layout.ensure`). The list stays valid until the next `get` that returns `changed` or an error, or `deinit`.
+    /// A patched list keeps the texture table of its last full emission: ids may then differ from a fresh emission's
+    /// (a texture no longer drawn stays in the table), the paths they name do not.
     pub fn get(c: *Cache, t: *Tree) Error!Frame {
         std.debug.assert(t.isLaidOut()); // lay out after every change, or the list would use stale geometry
         const key = t.layout_key;
-        if (key) |k| if (c.key) |old| if (old.eql(k)) return .{ .list = c.list, .changed = false };
+        if (key) |k| if (c.key) |old| {
+            if (old.eql(k)) return .{ .list = c.list, .changed = false };
+            const same_tree = old.rev >> 32 == k.rev >> 32; // revisions carry the tree id (tree.zig)
+            if (same_tree and !t.paint_full and c.epoch == t.emit_epoch and old.w == k.w and old.h == k.h) {
+                c.key = null;
+                if (try c.patch(t)) |span| {
+                    c.key = key;
+                    if (span.begin == span.end) return .{ .list = c.list, .changed = false };
+                    c.patches += 1;
+                    return .{ .list = c.list, .changed = true, .patched = span };
+                }
+            }
+        };
         c.key = null;
         _ = c.arena.reset(.retain_capacity);
-        c.list = try emit(t, c.arena.allocator());
+        var e: Emitter = .{ .t = t, .a = c.arena.allocator() };
+        try full(&e);
+        c.cmds = e.cmds.items;
+        c.textures = e.textures;
+        c.remap = e.remap;
+        c.list = .{ .textures = c.textures.items, .commands = c.cmds };
+        c.epoch = t.emit_epoch;
         c.rebuilds += 1;
         if (t.isLaidOut()) c.key = key;
         return .{ .list = c.list, .changed = true };
+    }
+
+    /// Re-emits the own commands of every queued node over its old ones. Null when a node now produces a different
+    /// number of commands or a new texture: the list may then be half patched, and the caller emits it all.
+    fn patch(c: *Cache, t: *Tree) Error!?Span {
+        _ = c.scratch.reset(.retain_capacity);
+        var e: Emitter = .{ .t = t, .a = c.scratch.allocator(), .remap = c.remap, .frozen = true };
+        var lo: u32 = std.math.maxInt(u32);
+        var hi: u32 = 0;
+        var path: [256]*Node = undefined;
+        for (t.paint_dirty.items) |n| {
+            // The root-to-node chain: absolute positions are summed root-down, as `walk` does, so they are the same
+            // floats. A node under a hidden ancestor (or hidden itself) draws nothing.
+            var len: usize = 0;
+            var hidden = false;
+            var cur: ?*Node = n;
+            while (cur) |x| : (cur = x.parent) {
+                if (len == path.len) return null;
+                if (!x.p.visible) hidden = true;
+                path[len] = x;
+                len += 1;
+            }
+            if (hidden) continue;
+            const root = path[len - 1];
+            var ax = root.x;
+            var ay = root.y;
+            var pax: f32 = 0;
+            var pay: f32 = 0;
+            var i = len - 1;
+            while (i > 0) {
+                i -= 1;
+                pax = ax;
+                pay = ay;
+                ax = ax + path[i].x;
+                ay = ay + path[i].y;
+            }
+            e.cmds.clearRetainingCapacity();
+            e.own(n, ax, ay, pax, pay) catch |err| switch (err) {
+                error.NewTexture => return null,
+                else => |x| return x,
+            };
+            if (e.cmds.items.len != n.cmd_self_end - n.cmd_begin) return null;
+            @memcpy(c.cmds[n.cmd_begin..n.cmd_self_end], e.cmds.items);
+            var end = n.cmd_self_end;
+            if (n.p.clips) {
+                std.debug.assert(c.cmds[end] == .scissor_push);
+                c.cmds[end] = .{ .scissor_push = .{ .x = ax, .y = ay, .w = n.w, .h = n.h } };
+                end += 1;
+            }
+            if (end > n.cmd_begin) {
+                lo = @min(lo, n.cmd_begin);
+                hi = @max(hi, end);
+            }
+        }
+        t.clearPaintDirty();
+        return if (lo < hi) .{ .begin = lo, .end = hi } else .{ .begin = 0, .end = 0 };
     }
 };

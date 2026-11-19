@@ -635,7 +635,8 @@ pub const Ui = struct {
         u.dirty = false;
         var pass: u8 = 0;
         while (true) : (pass += 1) {
-            try layout.layout(u.tree, u.canvas_w, u.canvas_h);
+            // The first pass re-lays out only what the setters changed; a scroll write is a generic touch (full).
+            _ = try layout.ensure(u.tree, u.canvas_w, u.canvas_h);
             var again = false;
             for (u.controls.items) |*c| {
                 if (c.kind == .scroll_view and u.syncScroll(c)) again = true;
