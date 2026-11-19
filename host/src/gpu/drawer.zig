@@ -52,6 +52,7 @@ pub const Text = struct {
 
 pub const UiLayer = struct {
     commands: []const draw.Command,
+    paint_table: []const draw.PaintEntry = &.{},
     textures: []const ?Texture = &.{},
     /// Optional entry for each command. Null uses Options.linear. Glyphs select their own filter.
     filters: []const ?Filter = &.{},
@@ -59,9 +60,13 @@ pub const UiLayer = struct {
     canvas_scale: f32 = 1,
     /// In the first layer, reuse geometry while this revision and the layer's slice identities
     /// match. Change the revision whenever command, texture table or filter contents change,
-    /// including when repurposing the same backing storage. A missed bump can draw stale geometry
-    /// or bind a released texture. Null always prepares fresh geometry.
+    /// including when repurposing the same backing storage. Debug also fingerprints the full
+    /// command list. ReleaseSafe and other release modes check slice identities and hash textures
+    /// and filters. A missed bump can draw stale geometry. Null always prepares fresh geometry.
     revision: ?u64 = null,
+    /// Commands changed since revision -% 1 in the first layer, as reported by Screen.collect.
+    /// Leave null for a rebuild or a change to shared textures or filters.
+    patched: ?ui.emit.Cache.Span = null,
 };
 
 pub const Layer = union(enum) {
@@ -78,6 +83,7 @@ pub const Frame = struct {
     // Existing single-screen callers can still set the UI layer and surrounding world commands here.
     below_ui: []const World = &.{},
     ui_commands: []const draw.Command = &.{},
+    ui_paint_table: []const draw.PaintEntry = &.{},
     ui_textures: []const ?Texture = &.{},
     ui_canvas_scale: f32 = 1,
     above_ui: []const World = &.{},
@@ -89,13 +95,14 @@ pub const Frame = struct {
     fn orderedLayers(frame: Frame, legacy: *[3]Layer) ![]const Layer {
         if (frame.layers.len != 0) {
             if (frame.below_ui.len != 0 or frame.ui_commands.len != 0 or
-                frame.ui_textures.len != 0 or frame.ui_canvas_scale != 1 or frame.above_ui.len != 0) return error.MixedFrameLayers;
+                frame.ui_paint_table.len != 0 or frame.ui_textures.len != 0 or frame.ui_canvas_scale != 1 or frame.above_ui.len != 0) return error.MixedFrameLayers;
             return frame.layers;
         }
         legacy.* = .{
             .{ .world = frame.below_ui },
             .{ .ui = .{
                 .commands = frame.ui_commands,
+                .paint_table = frame.ui_paint_table,
                 .textures = frame.ui_textures,
                 .canvas_scale = frame.ui_canvas_scale,
             } },
@@ -135,11 +142,69 @@ pub const Profile = struct {
     }
 };
 
+const VertexRange = struct {
+    begin: usize,
+    end: usize,
+
+    fn bytes(range: VertexRange, vertices: []const batch.Vertex) []const u8 {
+        return std.mem.sliceAsBytes(vertices[range.begin..range.end]);
+    }
+};
+
+const slot_count = 3;
+
+const VertexRanges = struct {
+    // Each fenced slot can accumulate one patch per frame before reuse, plus the live suffix.
+    items: [slot_count + 1]VertexRange = undefined,
+    len: usize = 0,
+
+    fn include(ranges: *VertexRanges, range: VertexRange) void {
+        if (range.begin == range.end) return;
+        var merged = range;
+        var i: usize = 0;
+        while (i < ranges.len) {
+            const other = ranges.items[i];
+            if (merged.begin <= other.end and other.begin <= merged.end) {
+                merged = .{ .begin = @min(merged.begin, other.begin), .end = @max(merged.end, other.end) };
+                ranges.len -= 1;
+                ranges.items[i] = ranges.items[ranges.len];
+            } else i += 1;
+        }
+        std.debug.assert(ranges.len < ranges.items.len);
+        ranges.items[ranges.len] = merged;
+        ranges.len += 1;
+    }
+};
+
 const Slot = struct {
     staging: ?*sdl.SDL_GPUTransferBuffer = null,
     vertices: ?*sdl.SDL_GPUBuffer = null,
     fence: ?*sdl.SDL_GPUFence = null,
     prefix_uploaded: bool = false,
+    dirty_vertices: VertexRanges = .{},
+    paint_staging: ?*sdl.SDL_GPUTransferBuffer = null,
+    paint_buffer: ?*sdl.SDL_GPUBuffer = null,
+    paint_capacity: usize = 0,
+    paint_revision: ?u64 = null,
+
+    fn reservePaint(slot: *Slot, device: Device, count: usize) !void {
+        if (slot.paint_capacity >= count) return;
+        const capacity = std.math.ceilPowerOfTwoAssert(usize, count);
+        const bytes: u32 = @intCast(capacity * @sizeOf(draw.PaintEntry));
+        const staging = try device.transfer(sdl.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, bytes);
+        errdefer sdl.SDL_ReleaseGPUTransferBuffer(device.handle, staging);
+        const storage = try buffer(device, sdl.SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, bytes);
+        slot.releasePaint(device);
+        slot.paint_staging = staging;
+        slot.paint_buffer = storage;
+        slot.paint_capacity = capacity;
+        slot.paint_revision = null;
+    }
+
+    fn releasePaint(slot: Slot, device: Device) void {
+        if (slot.paint_staging) |transfer| sdl.SDL_ReleaseGPUTransferBuffer(device.handle, transfer);
+        if (slot.paint_buffer) |storage| sdl.SDL_ReleaseGPUBuffer(device.handle, storage);
+    }
 
     fn wait(slot: *Slot, device: Device) !void {
         if (slot.fence) |fence| {
@@ -177,11 +242,16 @@ const RenderPass = struct {
     end_run: usize = 0,
 };
 
-const check_revision = builtin.mode == .debug or builtin.mode == .safe;
+const check_revision = builtin.mode == .debug;
 
-fn uiFingerprint(layer: UiLayer) u64 {
+fn uiFingerprint(commands: []const draw.Command) u64 {
     var h: hash.Fnv64 = .{};
-    hash.hashValue(&h, layer.commands);
+    hash.hashValue(&h, commands);
+    return h.final();
+}
+
+fn bindingFingerprint(layer: UiLayer) u64 {
+    var h: hash.Fnv64 = .{};
     for (layer.textures) |entry| {
         h.boolean(entry != null);
         if (entry) |texture| {
@@ -189,6 +259,7 @@ fn uiFingerprint(layer: UiLayer) u64 {
             h.int(texture.width);
             h.int(texture.height);
             h.int(@intFromPtr(texture.owner));
+            h.boolean(texture.mips);
         }
     }
     hash.hashValue(&h, layer.filters);
@@ -202,23 +273,56 @@ const Prefix = struct {
     linear: bool,
     sdf_spread: f32,
     sdf_scale_override: ?f32,
+    binding_fingerprint: u64,
     fingerprint: if (check_revision) u64 else void,
     quad_capacity: usize,
     vertices: usize,
     runs: usize,
+    moving_clips: usize,
+    observed_paint: ?u64 = null,
+    visible_paint: ?u64 = null,
     last: ?batch.Run,
 
-    fn matches(prefix: Prefix, layer: UiLayer, target: Target, options: Options) bool {
+    fn matchesStorage(prefix: Prefix, layer: UiLayer, target: Target, options: Options) bool {
         return prefix.width == target.width and prefix.height == target.height and
             prefix.linear == options.linear and prefix.sdf_spread == options.sdf_spread and
-            prefix.sdf_scale_override == options.sdf_scale_override and prefix.layer.revision == layer.revision and prefix.layer.canvas_scale == layer.canvas_scale and
+            prefix.sdf_scale_override == options.sdf_scale_override and prefix.layer.canvas_scale == layer.canvas_scale and
             prefix.layer.commands.ptr == layer.commands.ptr and prefix.layer.commands.len == layer.commands.len and
             prefix.layer.textures.ptr == layer.textures.ptr and prefix.layer.textures.len == layer.textures.len and
+            prefix.layer.paint_table.len == layer.paint_table.len and
             prefix.layer.filters.ptr == layer.filters.ptr and prefix.layer.filters.len == layer.filters.len;
     }
 };
 
-pub const Stats = struct { quads: usize, draws: usize, passes: usize = 1 };
+const CommandPosition = struct {
+    vertex: u32,
+    clip: batch.Clip,
+    moving_clip: u32,
+    scissor: Scissor,
+
+    const Scissor = union(enum) {
+        none,
+        pop,
+        push: struct { bounds: draw.Rect, slot: u16 },
+
+        fn from(cmd: draw.Command) Scissor {
+            return switch (cmd) {
+                .scissor_push => |bounds| .{ .push = .{ .bounds = bounds, .slot = 0 } },
+                .paint_scissor_push => |clip| .{ .push = .{ .bounds = clip.bounds, .slot = clip.slot } },
+                .scissor_pop => .pop,
+                else => .none,
+            };
+        }
+    };
+};
+
+pub const Stats = struct {
+    quads: usize,
+    draws: usize,
+    passes: usize = 1,
+    vertex_upload_bytes: usize = 0,
+    paint_upload_bytes: usize = 0,
+};
 
 pub const Drawer = struct {
     device: Device,
@@ -226,6 +330,11 @@ pub const Drawer = struct {
     options: Options,
     batch: batch.Batch,
     prefix: ?Prefix = null,
+    command_positions: std.ArrayList(CommandPosition) = .empty,
+    paint_entries: std.ArrayList(draw.PaintEntry) = .empty,
+    last_paint: std.ArrayList(u8) = .empty,
+    visible_runs: std.ArrayList(batch.Run) = .empty,
+    paint_revision: u64 = 0,
     passes: std.ArrayList(RenderPass),
     arrays: [2]atlas.Array,
     regions: []atlas.Region,
@@ -238,7 +347,7 @@ pub const Drawer = struct {
     logged_atlas_growth: bool = false,
     logged_upload_growth: bool = false,
     unfenced_submit: bool = false,
-    slots: [3]Slot = @splat(.{}),
+    slots: [slot_count]Slot = @splat(.{}),
     next_slot: usize = 0,
     index: ?*sdl.SDL_GPUBuffer = null,
     pipelines: pipeline.Set = .{},
@@ -301,19 +410,20 @@ pub const Drawer = struct {
         return drawer;
     }
 
-    fn allocateSlots(drawer: *Drawer, slots: *[3]Slot, vertex_bytes: u32) !void {
+    fn allocateSlots(drawer: *Drawer, slots: *[slot_count]Slot, vertex_bytes: u32) !void {
         for (slots) |*slot| {
             slot.staging = try drawer.device.transfer(sdl.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, vertex_bytes);
             slot.vertices = try buffer(drawer.device, sdl.SDL_GPU_BUFFERUSAGE_VERTEX, vertex_bytes);
         }
     }
 
-    fn releaseSlots(drawer: *Drawer, slots: [3]Slot) void {
+    fn releaseSlots(drawer: *Drawer, slots: [slot_count]Slot) void {
         const gpu = drawer.device.handle;
         for (slots) |slot| {
             if (slot.fence) |fence| sdl.SDL_ReleaseGPUFence(gpu, fence);
             if (slot.staging) |staging| sdl.SDL_ReleaseGPUTransferBuffer(gpu, staging);
             if (slot.vertices) |vertices| sdl.SDL_ReleaseGPUBuffer(gpu, vertices);
+            slot.releasePaint(drawer.device);
         }
     }
 
@@ -335,6 +445,10 @@ pub const Drawer = struct {
         drawer.allocator.free(drawer.regions);
         drawer.batch.deinit(drawer.allocator);
         drawer.passes.deinit(drawer.allocator);
+        drawer.paint_entries.deinit(drawer.allocator);
+        drawer.last_paint.deinit(drawer.allocator);
+        drawer.visible_runs.deinit(drawer.allocator);
+        drawer.command_positions.deinit(drawer.allocator);
     }
 
     pub fn wait(drawer: *Drawer) !void {
@@ -437,19 +551,22 @@ pub const Drawer = struct {
 
     fn prepare(drawer: *Drawer, layers: []const Layer, main: Target, clear: draw.Color, head: ?UiLayer, head_quads: usize) !void {
         drawer.passes.clearRetainingCapacity();
-        drawer.batch.reset();
+        drawer.batch.reset(if (drawer.prefix) |prefix| prefix.moving_clips else 0);
         drawer.batch.beginPass(main.width, main.height);
         var active: RenderPass = .{ .clear = clear, .first_run = 0 };
         var main_started = false;
         const sample: batch.Sample = if (drawer.options.linear) .sprite_linear else .sprite_point;
         if (drawer.prefix) |prefix| {
+            try drawer.appendPaint(head.?.paint_table);
             drawer.batch.used = prefix.vertices;
             drawer.batch.run_count = prefix.runs;
             // The previous suffix may have extended the last prefix run.
             if (prefix.last) |last| drawer.batch.runs[prefix.runs - 1] = last;
         } else if (head) |display| {
-            try drawer.prepareUi(display, sample);
+            try drawer.prepareUi(display, sample, true);
             const runs = drawer.batch.run_count;
+            if (display.paint_table.len > 1 and runs > 1)
+                try drawer.visible_runs.ensureTotalCapacity(drawer.allocator, runs - 1);
             drawer.prefix = .{
                 .layer = display,
                 .width = main.width,
@@ -457,17 +574,22 @@ pub const Drawer = struct {
                 .linear = drawer.options.linear,
                 .sdf_spread = drawer.options.sdf_spread,
                 .sdf_scale_override = drawer.options.sdf_scale_override,
-                .fingerprint = if (check_revision) uiFingerprint(display) else {},
+                .binding_fingerprint = bindingFingerprint(display),
+                .fingerprint = if (check_revision) uiFingerprint(display.commands) else {},
                 .quad_capacity = head_quads,
                 .vertices = drawer.batch.used,
                 .runs = runs,
+                .moving_clips = drawer.batch.moving_clips.items.len,
                 .last = if (runs > 0) drawer.batch.runs[runs - 1] else null,
             };
-            for (&drawer.slots) |*slot| slot.prefix_uploaded = false;
+            for (&drawer.slots) |*slot| {
+                slot.prefix_uploaded = false;
+                slot.dirty_vertices.len = 0;
+            }
         }
         for (layers) |layer| switch (layer) {
             .world => |commands| drawer.world(commands, sample),
-            .ui => |display| try drawer.prepareUi(display, sample),
+            .ui => |display| try drawer.prepareUi(display, sample, false),
             .offscreen => |next| {
                 if (next.target.device.handle != drawer.device.handle) return error.WrongDevice;
                 if (next.target.texture == main.texture) return error.PrimaryTargetAlias;
@@ -507,31 +629,133 @@ pub const Drawer = struct {
         return active.offscreen == null;
     }
 
-    fn prepareUi(drawer: *Drawer, display: UiLayer, default: batch.Sample) !void {
-        if (display.filters.len != 0 and display.filters.len != display.commands.len)
-            return error.BadFilterCount;
+    fn appendPaint(drawer: *Drawer, table: []const draw.PaintEntry) !void {
+        if (table.len <= 1) return;
+        if (table.len - 1 > draw.PaintEntry.max_slots - drawer.paint_entries.items.len) return error.PaintTableCapacity;
+        try drawer.paint_entries.appendSlice(drawer.allocator, table[1..]);
+    }
+
+    fn prepareUi(drawer: *Drawer, display: UiLayer, default: batch.Sample, cache_positions: bool) !void {
+        if (display.filters.len != 0 and display.filters.len != display.commands.len) return error.BadFilterCount;
+        const base = drawer.paint_entries.items.len - 1;
+        try drawer.appendPaint(display.paint_table);
+        defer drawer.batch.paint_slot = 0;
+        if (cache_positions) try drawer.command_positions.resize(drawer.allocator, display.commands.len);
         for (display.commands, 0..) |cmd, i| {
-            const sample = spriteSample(if (display.filters.len == 0) null else display.filters[i], default);
-            switch (cmd) {
-                .quad => |q| drawer.batch.quad(.{
-                    .texture = try lookup(display.textures, q.texture),
-                    .src = q.src,
-                    .dst = q.dst,
-                    .tint = q.tint,
-                }, sample, .{}, q.affine),
-                .solid => |q| drawer.batch.quad(.{
-                    .texture = drawer.solid.?,
-                    .src = .{ .x = 0, .y = 0, .w = 1, .h = 1 },
-                    .dst = q.dst,
-                    .tint = q.tint,
-                }, sample, .{}, q.affine),
-                .nine_slice => |q| drawer.batch.nineSlice(q, try lookup(display.textures, q.texture), sample),
-                .scissor_push => |clip| try drawer.batch.push(clip),
-                .scissor_pop => try drawer.batch.pop(),
-                .glyph => |g| try drawer.glyph(g, display.canvas_scale),
+            if (cache_positions) {
+                const geometry = &drawer.batch;
+                drawer.command_positions.items[i] = .{
+                    .vertex = @intCast(geometry.used),
+                    .clip = geometry.clips[geometry.depth],
+                    .moving_clip = geometry.moving_stack[geometry.depth],
+                    .scissor = .from(cmd),
+                };
             }
+            try drawer.prepareUiCommand(&drawer.batch, display, cmd, i, default, base);
         }
         if (drawer.batch.depth != 0) return error.BadScissor;
+    }
+
+    fn prepareUiCommand(drawer: *const Drawer, geometry: *batch.Batch, display: UiLayer, cmd: draw.Command, i: usize, default: batch.Sample, base: usize) !void {
+        const sample = spriteSample(if (display.filters.len == 0) null else display.filters[i], default);
+        const slot = switch (cmd) {
+            inline .quad, .solid, .glyph, .nine_slice => |q| q.paint_slot,
+            .paint_scissor_push => |clip| clip.slot,
+            else => 0,
+        };
+        if (slot != 0 and slot >= display.paint_table.len) return error.BadPaintSlot;
+        geometry.paint_slot = if (slot == 0) 0 else @intCast(base + slot);
+        switch (cmd) {
+            .quad => |q| geometry.quad(.{
+                .texture = try lookup(display.textures, q.texture),
+                .src = q.src,
+                .dst = q.dst,
+                .tint = q.tint,
+            }, sample, .{}, q.affine),
+            .solid => |q| geometry.quad(.{
+                .texture = drawer.solid.?,
+                .src = .{ .x = 0, .y = 0, .w = 1, .h = 1 },
+                .dst = q.dst,
+                .tint = q.tint,
+            }, sample, .{}, q.affine),
+            .nine_slice => |q| geometry.nineSlice(q, try lookup(display.textures, q.texture), sample),
+            .scissor_push => |clip| try geometry.push(clip),
+            .paint_scissor_push => |clip| try geometry.pushPaint(clip.bounds, geometry.paint_slot),
+            .scissor_pop => try geometry.pop(),
+            .glyph => |g| try drawer.glyph(geometry, g, display.canvas_scale),
+        }
+    }
+
+    fn patchPrefix(drawer: *Drawer, display: UiLayer) !bool {
+        const span = display.patched orelse return false;
+        if (span.begin >= span.end or span.end > display.commands.len) return false;
+        const prefix = &drawer.prefix.?;
+        if (prefix.binding_fingerprint != bindingFingerprint(display)) return false;
+        const positions = drawer.command_positions.items;
+        const runs = drawer.batch.runs[0..prefix.runs];
+        if (prefix.last) |last| runs[runs.len - 1] = last;
+        const range: VertexRange = .{
+            .begin = positions[span.begin].vertex,
+            .end = if (span.end == positions.len) prefix.vertices else positions[span.end].vertex,
+        };
+        // Locate the first cached run that can overlap the span.
+        var left: usize = 0;
+        var right = runs.len;
+        while (left < right) {
+            const mid = left + (right - left) / 2;
+            if (runEnd(runs[mid]) <= range.begin) left = mid + 1 else right = mid;
+        }
+        var run_index = left;
+        // A single UI command emits at most the nine quads of a nine-slice.
+        var vertices: [9 * 4]batch.Vertex = undefined;
+        var one_run: [1]batch.Run = undefined;
+        var scratch: batch.Batch = .{ .vertices = &vertices, .runs = &one_run, .chunk_vertices = vertices.len, .a = drawer.allocator };
+        const sample: batch.Sample = if (drawer.options.linear) .sprite_linear else .sprite_point;
+        for (display.commands[span.begin..span.end], span.begin..) |command, i| {
+            const position = positions[i];
+            const scissor: CommandPosition.Scissor = .from(command);
+            if (!std.meta.eql(position.scissor, scissor)) return false;
+            if (scissor != .none) continue;
+            const end = if (i + 1 == span.end) range.end else positions[i + 1].vertex;
+            scratch.reset(0);
+            scratch.clips[0] = position.clip;
+            scratch.moving_stack[0] = position.moving_clip;
+            try drawer.prepareUiCommand(&scratch, display, command, i, sample, 0);
+            if (scratch.used != end - position.vertex) return false;
+            if (scratch.used == 0) continue;
+            const next = one_run[0];
+            const previous_slot = drawer.batch.vertices[position.vertex].glyph.layer_and_slot >> 16;
+            if (previous_slot != next.paint_slot) return false;
+            while (true) {
+                const run = &runs[run_index];
+                if (run.texture != next.texture or run.owner != next.owner or run.sample != next.sample or
+                    run.sprite_pipeline != next.sprite_pipeline or run.straight_only != next.straight_only) return false;
+                // Retain a conservative bound for runs that also cover unpatched vertices.
+                const bounds = [4]f32{
+                    @min(run.bounds[0], next.bounds[0]), @min(run.bounds[1], next.bounds[1]),
+                    @max(run.bounds[2], next.bounds[2]), @max(run.bounds[3], next.bounds[3]),
+                };
+                if (run.paint_slot != 0 and !std.meta.eql(run.bounds, bounds)) {
+                    run.bounds = bounds;
+                    prefix.visible_paint = null;
+                }
+                const run_end = runEnd(run.*);
+                if (end >= run_end) run_index += 1;
+                if (end <= run_end) break;
+            }
+            @memcpy(drawer.batch.vertices[position.vertex..end], vertices[0..scratch.used]);
+        }
+        if (runs.len != 0) prefix.last = runs[runs.len - 1];
+        prefix.layer = display;
+        prefix.fingerprint = if (check_revision) uiFingerprint(display.commands) else {};
+        for (&drawer.slots) |*slot| {
+            if (slot.prefix_uploaded) slot.dirty_vertices.include(range);
+        }
+        return true;
+    }
+
+    fn runEnd(run: batch.Run) usize {
+        return @as(usize, @intCast(run.base_vertex)) + (@as(usize, run.first) + run.count) / 6 * 4;
     }
 
     fn world(drawer: *Drawer, commands: []const World, sample: batch.Sample) void {
@@ -546,13 +770,13 @@ pub const Drawer = struct {
         };
     }
 
-    fn glyph(drawer: *Drawer, g: draw.Glyph, canvas_scale: f32) !void {
+    fn glyph(drawer: *const Drawer, geometry: *batch.Batch, g: draw.Glyph, canvas_scale: f32) !void {
         if (g.dst.w <= 0 or g.dst.h <= 0 or g.src.w <= 0 or g.src.h <= 0) return;
         const array = drawer.arrays[@backingInt(g.mode)];
         const layer = array.find(g.atlas) orelse return error.BadAtlasId;
         const texture: Texture = .{ .handle = array.handle.?, .width = array.size.width, .height = array.size.height };
         var style: batch.GlyphStyle = .{};
-        style.mode[0] = @floatFromInt(layer);
+        style.layer_and_slot = layer;
         const is_sdf = g.mode == .sdf;
         if (is_sdf) {
             const spread = drawer.options.sdf_spread;
@@ -560,10 +784,14 @@ pub const Drawer = struct {
             const device_factor = if (override) |scale| 1 / scale else g.sdf_texels_per_device_pixel;
             const canvas_factor = if (override) |scale| canvas_scale / scale else g.sdf_texels_per_canvas;
             const min_softness = @min(0.01, spread * 0.5);
-            style.mode[1] = spread;
-            style.mode[2] = std.math.clamp(0.55 * device_factor, min_softness, spread - min_softness);
+            style.mode[0] = spread;
+            const dynamic = g.paint_slot != 0;
+            const softness = 0.55 * device_factor;
+            style.mode[1] = if (!dynamic)
+                std.math.clamp(softness, min_softness, spread - min_softness)
+            else if (override != null) -softness else softness;
             if (g.outline) |o| {
-                style.mode[3] = @min(o.width * canvas_factor, spread - style.mode[2]);
+                style.mode[2] = if (dynamic) o.width * canvas_factor else @min(o.width * canvas_factor, spread - style.mode[1]);
                 style.outline = color(o.color);
             }
             style.offset_and_bold[2] = g.sdf_bold;
@@ -575,7 +803,7 @@ pub const Drawer = struct {
                 };
             }
         }
-        drawer.batch.quad(.{ .texture = texture, .src = g.src, .dst = g.dst, .tint = g.tint, .shear = g.shear }, if (is_sdf or g.affine != null) .glyph_linear else .glyph_point, style, g.affine);
+        geometry.quad(.{ .texture = texture, .src = g.src, .dst = g.dst, .tint = g.tint, .shear = g.shear }, if (is_sdf or g.affine != null) .glyph_linear else .glyph_point, style, g.affine);
     }
 
     fn reserveAtlasPage(drawer: *Drawer, info: ui.text_api.AtlasInfo, id: u16) !void {
@@ -661,7 +889,7 @@ pub const Drawer = struct {
         for (display.commands) |cmd| quads = try std.math.add(usize, quads, switch (cmd) {
             .quad, .glyph, .solid => 1,
             .nine_slice => 9,
-            .scissor_push, .scissor_pop => 0,
+            .scissor_push, .paint_scissor_push, .scissor_pop => 0,
         });
         return quads;
     }
@@ -688,7 +916,7 @@ pub const Drawer = struct {
             var next_batch = try batch.Batch.init(drawer.allocator, @intCast(capacity));
             errdefer next_batch.deinit(drawer.allocator);
             next_batch.chunk_vertices = drawer.batch.chunk_vertices;
-            var next_slots: [3]Slot = @splat(.{});
+            var next_slots: [slot_count]Slot = @splat(.{});
             errdefer drawer.releaseSlots(next_slots);
             try drawer.allocateSlots(&next_slots, vertex_bytes);
             try drawer.wait();
@@ -870,10 +1098,15 @@ pub const Drawer = struct {
         errdefer for (&drawer.arrays) |*array| array.rollback();
         try drawer.ensureAtlasTextures();
         if (drawer.prefix) |prefix| {
-            if (head == null or !prefix.matches(head.?, target, drawer.options)) {
+            if (head == null or !prefix.matchesStorage(head.?, target, drawer.options)) {
                 drawer.prefix = null;
-            } else if (check_revision and prefix.fingerprint != uiFingerprint(head.?)) {
-                @panic("UiLayer contents changed without advancing revision");
+            } else if (prefix.layer.revision == head.?.revision) {
+                const bindings_changed = prefix.binding_fingerprint != bindingFingerprint(head.?);
+                if (check_revision and (bindings_changed or prefix.fingerprint != uiFingerprint(head.?.commands)))
+                    @panic("UiLayer contents changed without advancing revision");
+                if (bindings_changed) drawer.prefix = null;
+            } else if (head.?.revision.? != prefix.layer.revision.? +% 1 or !try drawer.patchPrefix(head.?)) {
+                drawer.prefix = null;
             }
         }
         const head_quads = if (drawer.prefix) |prefix|
@@ -885,23 +1118,48 @@ pub const Drawer = struct {
         try drawer.grow(suffix, head_quads);
         const slot = &drawer.slots[drawer.next_slot];
         try slot.wait(device);
+        drawer.paint_entries.clearRetainingCapacity();
+        try drawer.paint_entries.append(drawer.allocator, .{});
         try drawer.prepare(suffix, target, frame.clear, head, head_quads);
+        try slot.reservePaint(device, drawer.paint_entries.items.len);
         const prepared = Profile.mark(profile, .prepare, .staging, start);
 
         const uploads = try drawer.uploadBeforeDraw(slot);
-        const first_vertex = if (slot.prefix_uploaded)
-            if (drawer.prefix) |prefix| prefix.vertices else 0
-        else
-            0;
-        const offset: u32 = @intCast(first_vertex * @sizeOf(batch.Vertex));
-        const vertices = std.mem.sliceAsBytes(drawer.batch.vertices[first_vertex..drawer.batch.used]);
-        if (vertices.len != 0) {
+        const prefix_vertices = if (drawer.prefix) |prefix| prefix.vertices else 0;
+        const reuse_prefix = drawer.prefix != null and slot.prefix_uploaded;
+        var dirty = if (reuse_prefix) slot.dirty_vertices else VertexRanges{};
+        dirty.include(.{ .begin = if (reuse_prefix) prefix_vertices else 0, .end = drawer.batch.used });
+        const ranges = dirty.items[0..dirty.len];
+        var vertex_bytes: usize = 0;
+        if (ranges.len != 0) {
             const raw = sdl.SDL_MapGPUTransferBuffer(device.handle, slot.staging, false) orelse return error.TransferMap;
             const memory: [*]u8 = @ptrCast(raw);
-            @memcpy(memory[offset..][0..vertices.len], vertices);
+            for (ranges) |range| {
+                const offset = range.begin * @sizeOf(batch.Vertex);
+                const bytes = range.bytes(drawer.batch.vertices);
+                @memcpy(memory[offset..][0..bytes.len], bytes);
+                vertex_bytes += bytes.len;
+            }
             sdl.SDL_UnmapGPUTransferBuffer(device.handle, slot.staging);
         }
 
+        const paints = if (drawer.paint_entries.items.len == 1) &.{} else blk: {
+            const bytes = std.mem.sliceAsBytes(drawer.paint_entries.items);
+            if (!std.mem.eql(u8, bytes, drawer.last_paint.items)) {
+                try drawer.last_paint.resize(drawer.allocator, bytes.len);
+                @memcpy(drawer.last_paint.items, bytes);
+                drawer.paint_revision +%= 1;
+            }
+            break :blk if (slot.paint_revision == drawer.paint_revision) &.{} else bytes;
+        };
+        if (paints.len != 0) {
+            const raw = sdl.SDL_MapGPUTransferBuffer(device.handle, slot.paint_staging, false) orelse return error.TransferMap;
+            const memory: [*]u8 = @ptrCast(raw);
+            @memcpy(memory[0..paints.len], paints);
+            sdl.SDL_UnmapGPUTransferBuffer(device.handle, slot.paint_staging);
+        }
+        drawer.batch.resolveClips(drawer.paint_entries.items);
+        const visible_prefix = drawer.visiblePrefix();
         const staged = Profile.mark(profile, .staging, .acquire, prepared);
         const cmd = try device.command();
         var output = target;
@@ -917,22 +1175,30 @@ pub const Drawer = struct {
         }
         const acquired = Profile.mark(profile, .acquire, .encode, staged);
         if (uploads.len != 0) drawer.encodeUploads(cmd, uploads);
-        if (vertices.len != 0) {
+        if (ranges.len != 0 or paints.len != 0) {
             const copy = sdl.SDL_BeginGPUCopyPass(cmd);
-            sdl.SDL_UploadToGPUBuffer(copy, &.{ .transfer_buffer = slot.staging, .offset = offset }, &.{
-                .buffer = slot.vertices,
-                .offset = offset,
-                .size = @intCast(vertices.len),
+            if (paints.len != 0) sdl.SDL_UploadToGPUBuffer(copy, &.{ .transfer_buffer = slot.paint_staging }, &.{
+                .buffer = slot.paint_buffer,
+                .size = @intCast(paints.len),
             }, false);
+            for (ranges) |range| {
+                const offset: u32 = @intCast(range.begin * @sizeOf(batch.Vertex));
+                sdl.SDL_UploadToGPUBuffer(copy, &.{ .transfer_buffer = slot.staging, .offset = offset }, &.{
+                    .buffer = slot.vertices,
+                    .offset = offset,
+                    .size = @intCast((range.end - range.begin) * @sizeOf(batch.Vertex)),
+                }, false);
+            }
             sdl.SDL_EndGPUCopyPass(copy);
         }
+        var draws: usize = 0;
         for (drawer.passes.items) |pass| {
             const offscreen = pass.offscreen;
             const pass_target: Target = if (offscreen) |t|
                 .{ .texture = t.texture, .width = t.width, .height = t.height }
             else
                 output;
-            drawer.encode(cmd, slot, pass_target, pass.clear, drawer.batch.runs[pass.first_run..pass.end_run], if (offscreen != null) drawer.pipelines else pipelines);
+            draws += drawer.encode(cmd, slot, pass_target, pass.clear, drawer.batch.runs[pass.first_run..pass.end_run], if (offscreen != null) drawer.pipelines else pipelines, if (pass.first_run == 0 and offscreen == null) visible_prefix else 0);
         }
         const encoded = Profile.mark(profile, .encode, .submit, acquired);
         slot.fence = sdl.SDL_SubmitGPUCommandBufferAndAcquireFence(cmd) orelse {
@@ -942,15 +1208,51 @@ pub const Drawer = struct {
         };
         _ = Profile.mark(profile, .submit, .outside, encoded);
         slot.prefix_uploaded = drawer.prefix != null;
+        slot.dirty_vertices.len = 0;
+        if (paints.len != 0) slot.paint_revision = drawer.paint_revision;
         if (uploads.len != 0) drawer.atlas_slot = drawer.next_slot;
         drawer.next_slot = (drawer.next_slot + 1) % drawer.slots.len;
         for (&drawer.arrays) |*array| array.committed = array.count;
         drawer.queued.clearRetainingCapacity();
         drawer.upload_pixels.clearRetainingCapacity();
-        return .{ .quads = drawer.batch.used / 4, .draws = drawer.batch.run_count, .passes = drawer.passes.items.len };
+        return .{
+            .quads = drawer.batch.used / 4,
+            .draws = draws,
+            .passes = drawer.passes.items.len,
+            .vertex_upload_bytes = vertex_bytes,
+            .paint_upload_bytes = paints.len,
+        };
     }
 
-    fn encode(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, slot: *Slot, target: Target, clear: ?draw.Color, runs: []const batch.Run, pipelines: pipeline.Set) void {
+    fn visibleClip(drawer: *const Drawer, run: batch.Run) ?batch.Clip {
+        const clip = if (run.moving_clip == 0) run.clip else drawer.batch.moving_clips.items[run.moving_clip - 1].resolved;
+        if (clip.left == clip.right or clip.top == clip.bottom) return null;
+        if (run.paint_slot != 0 and outside(run, clip, drawer.paint_entries.items[run.paint_slot])) return null;
+        return clip;
+    }
+
+    fn visiblePrefix(drawer: *Drawer) usize {
+        const prefix = if (drawer.prefix) |*p| p else return 0;
+        if (prefix.layer.paint_table.len <= 1 or prefix.runs <= 1) return 0;
+        const revision = drawer.paint_revision;
+        const stable = prefix.observed_paint == revision;
+        prefix.observed_paint = revision;
+        if (!stable) return 0;
+        // The suffix may extend the final prefix run. Resolve that run during encode.
+        const end = prefix.runs - 1;
+        if (prefix.visible_paint != revision) {
+            drawer.visible_runs.clearRetainingCapacity();
+            for (drawer.batch.runs[0..end]) |run| {
+                var visible = run;
+                visible.clip = drawer.visibleClip(run) orelse continue;
+                drawer.visible_runs.appendAssumeCapacity(visible);
+            }
+            prefix.visible_paint = revision;
+        }
+        return end;
+    }
+
+    fn encode(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, slot: *Slot, target: Target, clear: ?draw.Color, runs: []const batch.Run, pipelines: pipeline.Set, visible_prefix: usize) usize {
         const c = color(clear orelse black);
         const pass = sdl.SDL_BeginGPURenderPass(cmd, &.{
             .texture = target.texture,
@@ -959,39 +1261,69 @@ pub const Drawer = struct {
             .clear_color = .{ .r = c[0], .g = c[1], .b = c[2], .a = c[3] },
         }, 1, null);
         defer sdl.SDL_EndGPURenderPass(pass);
-        if (runs.len == 0) return;
+        if (runs.len == 0) return 0;
         const transform: [4]f32 = .{ 2 / @as(f32, @floatFromInt(target.width)), -2 / @as(f32, @floatFromInt(target.height)), 0, 0 };
         sdl.SDL_PushGPUVertexUniformData(cmd, 0, &transform, @sizeOf(@TypeOf(transform)));
+        sdl.SDL_BindGPUVertexStorageBuffers(pass, 0, &slot.paint_buffer, 1);
         sdl.SDL_BindGPUVertexBuffers(pass, 0, &.{ .buffer = slot.vertices }, 1);
         sdl.SDL_BindGPUIndexBuffer(pass, &.{ .buffer = drawer.index }, sdl.SDL_GPU_INDEXELEMENTSIZE_32BIT);
         var active_pipeline: ?*sdl.SDL_GPUGraphicsPipeline = null;
         var active_clip: ?batch.Clip = null;
-        for (runs) |run| {
-            const p = pipelines.forRun(run);
-            if (active_pipeline != p) {
-                sdl.SDL_BindGPUGraphicsPipeline(pass, p);
-                active_pipeline = p;
+        var active_texture: ?*sdl.SDL_GPUTexture = null;
+        var active_sampler: usize = 0;
+        var draws: usize = 0;
+        inline for (.{ true, false }) |cached| {
+            const selected = if (cached)
+                (if (visible_prefix != 0) drawer.visible_runs.items else &.{})
+            else
+                runs[visible_prefix..];
+            for (selected) |run| {
+                const clip = if (cached) run.clip else drawer.visibleClip(run) orelse continue;
+                const p = pipelines.forRun(run);
+                if (active_pipeline != p) {
+                    sdl.SDL_BindGPUGraphicsPipeline(pass, p);
+                    active_pipeline = p;
+                    active_texture = null;
+                }
+                if (!std.meta.eql(active_clip, @as(?batch.Clip, clip))) {
+                    sdl.SDL_SetGPUScissor(pass, &.{
+                        .x = clip.left,
+                        .y = clip.top,
+                        .w = clip.right - clip.left,
+                        .h = clip.bottom - clip.top,
+                    });
+                    active_clip = clip;
+                }
+                const sampler: usize = switch (run.sample) {
+                    .sprite_point, .glyph_point => 0,
+                    .sprite_linear, .glyph_linear => 1,
+                    .sprite_mip_point => 2,
+                    .sprite_mip_linear => 3,
+                };
+                if (active_texture != run.texture or active_sampler != sampler) {
+                    sdl.SDL_BindGPUFragmentSamplers(pass, 0, &.{ .texture = run.texture, .sampler = drawer.samplers[sampler] }, 1);
+                    active_texture = run.texture;
+                    active_sampler = sampler;
+                }
+                sdl.SDL_DrawGPUIndexedPrimitives(pass, run.count, 1, run.first, run.base_vertex, 0);
+                draws += 1;
             }
-            if (!std.meta.eql(active_clip, @as(?batch.Clip, run.clip))) {
-                sdl.SDL_SetGPUScissor(pass, &.{
-                    .x = run.clip.left,
-                    .y = run.clip.top,
-                    .w = run.clip.right - run.clip.left,
-                    .h = run.clip.bottom - run.clip.top,
-                });
-                active_clip = run.clip;
-            }
-            const sampler: usize = switch (run.sample) {
-                .sprite_point, .glyph_point => 0,
-                .sprite_linear, .glyph_linear => 1,
-                .sprite_mip_point => 2,
-                .sprite_mip_linear => 3,
-            };
-            sdl.SDL_BindGPUFragmentSamplers(pass, 0, &.{ .texture = run.texture, .sampler = drawer.samplers[sampler] }, 1);
-            sdl.SDL_DrawGPUIndexedPrimitives(pass, run.count, 1, run.first, run.base_vertex, 0);
         }
+        return draws;
     }
 };
+
+fn isTranslation(entry: draw.PaintEntry) bool {
+    return entry.x[0] == 1 and entry.x[1] == 0 and entry.y[0] == 0 and entry.y[1] == 1;
+}
+
+fn outside(run: batch.Run, clip: batch.Clip, entry: draw.PaintEntry) bool {
+    if (!isTranslation(entry)) return false;
+    return run.bounds[0] + entry.x[2] >= @as(f32, @floatFromInt(clip.right)) or
+        run.bounds[1] + entry.y[2] >= @as(f32, @floatFromInt(clip.bottom)) or
+        run.bounds[2] + entry.x[2] <= @as(f32, @floatFromInt(clip.left)) or
+        run.bounds[3] + entry.y[2] <= @as(f32, @floatFromInt(clip.top));
+}
 
 fn generateMips(device: Device, cmd: *sdl.SDL_GPUCommandBuffer, texture: *sdl.SDL_GPUTexture, w: u32, h: u32, levels: u32) void {
     const last: u5 = @intCast(levels - 1);

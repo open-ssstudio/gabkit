@@ -194,6 +194,9 @@ test "renderer retries owned uploads and redraws changing UI without warm alloca
     try checkMipmaps(&drawer, device);
     try checkOffscreenTexture(device, &target);
     try checkOffscreenAlpha(&drawer, &target);
+    try checkPaintLayers(&drawer, &target, &drawer_counts);
+    try checkMovingScissor(&drawer, &target);
+    try checkScreenPatches(&drawer, &target);
 }
 
 fn checkCachedPrefix(drawer: *gpu.Drawer, target: *gpu.Offscreen) !void {
@@ -225,6 +228,149 @@ fn checkCachedPrefix(drawer: *gpu.Drawer, target: *gpu.Offscreen) !void {
     var uncached: [cached.len]u8 = undefined;
     try target.readRgba(&uncached);
     try std.testing.expectEqualSlices(u8, &uncached, &cached);
+}
+
+fn checkPaintLayers(drawer: *gpu.Drawer, target: *gpu.Offscreen, counter: *const std.testing.FailingAllocator) !void {
+    const commands = [_]ui.draw.Command{.{ .solid = .{
+        .dst = .{ .x = 0, .y = 0, .w = 4, .h = 4 },
+        .tint = .white,
+        .paint_slot = 1,
+    } }};
+    var head = [_]ui.draw.PaintEntry{ .{}, .{ .color = .{ 1, 0, 0, 1 } } };
+    const suffix = [_]ui.draw.PaintEntry{ .{}, .{ .x = .{ 1, 0, 8, 1 }, .color = .{ 0, 1, 0, 1 } } };
+    var layers = [_]gpu.Layer{
+        .{ .ui = .{ .commands = &commands, .paint_table = &head, .revision = 1 } },
+        .{ .ui = .{ .commands = &commands, .paint_table = &suffix } },
+    };
+    var pixels: [32 * 32 * 4]u8 = undefined;
+    for (0..6) |_| {
+        _ = try drawer.render(target.*, .{ .layers = &layers });
+        try target.readRgba(&pixels);
+    }
+    const drawer_bytes = counter.allocated_bytes;
+    const sdl_calls = Memory.calls.load(.monotonic);
+    for (0..64) |frame| {
+        const x = frame % 4;
+        head[1].x[2] = @floatFromInt(x);
+        const stats = try drawer.render(target.*, .{ .layers = &layers });
+        try std.testing.expectEqual(if (frame == 0) @as(usize, 0) else 3 * @sizeOf(ui.draw.PaintEntry), stats.paint_upload_bytes);
+        try std.testing.expectEqual(@as(usize, 4 * 80), stats.vertex_upload_bytes);
+        try target.readRgba(&pixels);
+        try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255 }, pixels[x * 4 ..][0..4]);
+        try std.testing.expectEqualSlices(u8, &.{ 0, 255, 0, 255 }, pixels[8 * 4 ..][0..4]);
+    }
+    const table_only = try drawer.render(target.*, .{ .layers = layers[0..1] });
+    try std.testing.expectEqual(@as(usize, 0), table_only.vertex_upload_bytes);
+    try std.testing.expectEqual(2 * @sizeOf(ui.draw.PaintEntry), table_only.paint_upload_bytes);
+    try std.testing.expectEqual(drawer_bytes, counter.allocated_bytes);
+    try std.testing.expectEqual(sdl_calls, Memory.calls.load(.monotonic));
+
+    layers[0].ui.paint_table = &.{};
+    try std.testing.expectError(error.BadPaintSlot, drawer.render(target.*, .{ .layers = &layers }));
+}
+
+fn checkMovingScissor(drawer: *gpu.Drawer, target: *gpu.Offscreen) !void {
+    var commands = [_]ui.draw.Command{
+        .{ .scissor_push = .{ .x = 0, .y = 0, .w = 8, .h = 8 } },
+        .{ .paint_scissor_push = .{ .bounds = .{ .x = 9, .y = 0, .w = 4, .h = 4 }, .slot = 1 } },
+        .{ .solid = .{ .dst = .{ .x = 9, .y = 0, .w = 8, .h = 4 }, .tint = .white, .paint_slot = 1 } },
+        .scissor_pop,
+        .scissor_pop,
+        .{ .solid = .{ .dst = .{ .x = 0, .y = 9, .w = 4, .h = 4 }, .tint = .white } },
+    };
+    var table = [_]ui.draw.PaintEntry{ .{}, .{} };
+    var layers = [_]gpu.Layer{.{ .ui = .{
+        .commands = &commands,
+        .paint_table = &table,
+        .revision = 1,
+    } }};
+    var pixels: [32 * 32 * 4]u8 = undefined;
+    for (0..4) |_| {
+        const stats = try drawer.render(target.*, .{ .layers = &layers });
+        try std.testing.expectEqual(@as(usize, 1), stats.draws);
+        try target.readRgba(&pixels);
+    }
+    table[1].x[2] = -5;
+    commands[5].solid.tint = .{ .r = 255, .g = 0, .b = 0, .a = 255 };
+    layers[0].ui.revision = 2;
+    layers[0].ui.patched = .{ .begin = 5, .end = 6 };
+    const stats = try drawer.render(target.*, .{ .layers = &layers });
+    try std.testing.expectEqual(@as(usize, 2), stats.draws);
+    try std.testing.expectEqual(@as(usize, 4 * 80), stats.vertex_upload_bytes);
+    try target.readRgba(&pixels);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 255 }, pixels[3 * 4 ..][0..4]);
+    try std.testing.expectEqualSlices(u8, &.{ 255, 255, 255, 255 }, pixels[4 * 4 ..][0..4]);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 255 }, pixels[8 * 4 ..][0..4]);
+    try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255 }, pixels[9 * 32 * 4 ..][0..4]);
+}
+
+fn checkScreenPatches(drawer: *gpu.Drawer, target: *gpu.Offscreen) !void {
+    const white = try drawer.loadRgba(&.{ 255, 255, 255, 255 }, 1, 1, 4);
+    defer drawer.releaseTexture(white);
+    const blue = try drawer.loadRgba(&.{ 0, 0, 255, 255 }, 1, 1, 4);
+    defer drawer.releaseTexture(blue);
+    const size: ui.schema.Size = .{ .w = .{ .px = 4 }, .h = .{ .px = 4 } };
+    const model: ui.uib.Model = .{
+        .documents = scroll_model.documents,
+        .textures = &.{.{ .path = "white.png", .width = 1, .height = 1 }},
+        .nodes = &.{
+            .{ .end = 6, .component = null, .local = .{ .name = "Root" } },
+            .{ .end = 5, .component = null, .local = .{ .name = "Viewport", .clip = true } },
+            .{ .end = 5, .component = null, .local = .{ .name = "Scroll" } },
+            .{ .end = 4, .component = null, .local = .{ .name = "Row", .size = size, .offset = .{ 0, 8 }, .sprite = .{ .tex = "white.png" } } },
+            .{ .end = 5, .component = null, .local = .{ .name = "OtherRow", .size = size, .offset = .{ 0, 16 }, .sprite = .{ .tex = "white.png" } } },
+            .{ .end = 6, .component = null, .local = .{ .name = "Timer", .offset = .{ 16, 0 }, .text = .{ .style = "fixture", .str = .{ .literal = "A" } } } },
+        },
+    };
+    var font: Font = .{};
+    var project: ui.Project = .{ .arena = .init(std.testing.allocator), .model = model, .content_hash = 0 };
+    defer project.deinit();
+    var screen = try project.create(std.testing.allocator, "Screen", .{ .pixels = .{ 32, 32 }, .engine = font.engine() });
+    defer screen.deinit();
+    const scroll = screen.node(2);
+    const row = screen.node(3);
+    const timer = screen.node(5);
+    const id = try screen.registerTexture("runtime", 1, 1, null);
+    const textures = [_]?gpu.Texture{ white, blue };
+    var revision: u64 = 0;
+    const upload_quads = [_]usize{ 3, 3, 3, 1, 2, 2, 2, 1, 1, 0, 3 };
+    var pixels: [32 * 32 * 4]u8 = undefined;
+    for (upload_quads, 0..) |quads, i| {
+        const y: i32 = 1 + @as(i32, @intCast(i % 4));
+        try scroll.setPositionOffset(.{ 0, @floatFromInt(-y) });
+        switch (i) {
+            3 => try timer.set(.text, .{ .literal = "B" }),
+            4 => try row.set(.tint, "#FF00FF"),
+            6 => try timer.set(.text, .{ .literal = "A" }),
+            10 => try row.setTexture(id),
+            else => {},
+        }
+        const display = try screen.collectPaint(true);
+        try std.testing.expectEqual(@as(usize, 2), display.list.paint_table.len);
+        const patched = i == 3 or i == 4 or i == 6 or i == 10;
+        try std.testing.expectEqual(i == 0 or patched, display.changed);
+        try std.testing.expectEqual(patched, display.patched != null);
+        if (display.changed) revision += 1;
+        const stats = try drawer.render(target.*, .{
+            .layers = &.{.{ .ui = .{
+                .commands = display.list.commands,
+                .paint_table = display.list.paint_table,
+                .textures = &textures,
+                .canvas_scale = display.canvas_scale,
+                .revision = revision,
+                .patched = display.patched,
+            } }},
+            .text = .capture(font.engine()),
+        });
+        try std.testing.expectEqual(quads * 4 * 80, stats.vertex_upload_bytes);
+        try target.readRgba(&pixels);
+        const color: [4]u8 = if (i < 4) .{ 255, 255, 255, 255 } else if (i < 10) .{ 255, 0, 255, 255 } else .{ 0, 0, 255, 255 };
+        const offset: usize = @intCast((8 - y) * 32 * 4);
+        try std.testing.expectEqualSlices(u8, &color, pixels[offset..][0..4]);
+        try std.testing.expectEqual(@as(u8, if (i >= 3 and i < 6) 128 else 255), pixels[16 * 4]);
+    }
+    try std.testing.expectEqual(@as(u64, 1), screen.cache.rebuilds);
+    try std.testing.expectEqual(@as(u64, 4), screen.cache.patches);
 }
 
 fn checkWarmShapedFrames(device: gpu.Device, target: *gpu.Offscreen) !void {
@@ -731,6 +877,37 @@ test "cached UI prefix matches uncached frames through atlas growth and recovery
         const layers = [_]gpu.Layer{ .{ .ui = head }, .{ .world = world[0 .. i + 1] } };
         try expectCachedFrame(&cached, &reference, &ct, &rt, &layers, null, "options");
     }
+
+    // Shared bindings can change in place outside a reported command patch.
+    const red_texture = try cached.loadRgba(&.{ 255, 0, 0, 255, 255, 0, 0, 255 }, 2, 1, 8);
+    defer cached.releaseTexture(red_texture);
+    const split_texture = try cached.loadRgba(&.{ 0, 255, 0, 255, 0, 0, 255, 255 }, 2, 1, 8);
+    defer cached.releaseTexture(split_texture);
+    var textures = [_]?gpu.Texture{red_texture};
+    var filters = [_]?gpu.Filter{ .point, null };
+    var commands = [_]ui.draw.Command{
+        .{ .quad = .{ .texture = 0, .src = .{ .x = 0, .y = 0, .w = 2, .h = 1 }, .dst = .{ .x = 0, .y = 0, .w = 16, .h = 8 }, .tint = white } },
+        head_cmds[0],
+    };
+    commands[1].solid.dst.x = 16;
+    var layers = [_]gpu.Layer{.{ .ui = .{
+        .commands = &commands,
+        .textures = &textures,
+        .filters = &filters,
+        .revision = 1,
+    } }};
+    try expectCachedFrame(&cached, &reference, &ct, &rt, &layers, null, "original binding");
+
+    textures[0] = split_texture;
+    commands[1].solid.tint.g = 150;
+    layers[0].ui.revision = 2;
+    layers[0].ui.patched = .{ .begin = 1, .end = 2 };
+    try expectCachedFrame(&cached, &reference, &ct, &rt, &layers, null, "patch with texture swap");
+
+    filters[0] = .linear;
+    commands[1].solid.tint.g = 200;
+    layers[0].ui.revision = 3;
+    try expectCachedFrame(&cached, &reference, &ct, &rt, &layers, null, "patch with filter swap");
 }
 
 fn checkRuntimeTexture(drawer: *gpu.Drawer, target: *gpu.Offscreen) !void {

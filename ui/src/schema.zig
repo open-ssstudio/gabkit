@@ -358,6 +358,15 @@ pub const Category = struct {
     states: []const State = &.{},
 };
 
+pub const DynamicPaint = struct {
+    transform: bool = false,
+    color: bool = false,
+
+    pub fn enabled(hint: DynamicPaint) bool {
+        return hint.transform or hint.color;
+    }
+};
+
 pub const Node = struct {
     /// Unique name among siblings.
     name: []const u8,
@@ -410,6 +419,7 @@ pub const Node = struct {
     rotation: f32 = 0,
     /// Use the full canvas for placement and clipping when parented directly to a screen root.
     ignore_safe_area: bool = false,
+    dynamic: DynamicPaint = .{},
 };
 
 pub const CanvasScaler = union(enum) {

@@ -265,15 +265,37 @@ Offscreen switches reserve pass records at the frame boundary and share the same
 Set `UiLayer.revision` on the first layer of `Frame.layers` to retain that layer's prepared runs
 and vertex prefix. Advance a caller-owned revision whenever `Screen.collect().changed` is true
 or texture table or filter contents change. This covers in-place patches and viewport changes
-at the same target size. Advance it when reusing backing storage for another list. Debug and
-ReleaseSafe validate command, texture table and filter contents on cache hits. A stale revision
-can draw stale geometry or bind a released texture. Each fenced slot uploads the prefix once,
-then stages and uploads only the suffix. Later layers can still extend the same draw run. Resize,
+at the same target size. Advance it when reusing backing storage for another list. All build modes
+check slice identities and hash texture table and filter contents. Debug also fingerprints commands
+on cache hits. A stale revision can draw stale geometry. An unchanged prefix stays resident in each
+fenced slot, which stages and uploads the suffix. Later layers can extend the same draw run. Resize,
 atlas replacement, and vertex buffer growth rebuild the prefix. Keep collecting screens and
-handing off atlas uploads on cache hits. The cache uses the existing buffers.
+handing off atlas uploads on cache hits. The cache retains command positions and uses the
+existing vertex buffers.
 Texture, scissor and paint order are preserved. Default and Forge settings both reserve 15.5 MiB
 of host-visible GPU transfer capacity (7.5 MiB vertex staging plus 8 MiB atlas staging). This
 excludes the CPU queue, assets and readback.
+
+For a [paint table](ui-stack.md#paint-tables), pass `display.list.paint_table` into
+`UiLayer.paint_table`. The drawer remaps local slots into one read-only vertex storage buffer per
+fenced frame slot. This uses one Vulkan 1.1 storage-buffer binding and supports 65,535 dynamic slots
+plus identity at slot zero (48 bytes each, 3 MiB maximum per table). A storage buffer keeps the
+table within Vulkan's guaranteed buffer range without relying on large uniform arrays. Each vertex
+packs its u16 slot in the high half of the atlas-layer or sprite-mode word. The vertex stride stays
+80 bytes. Identity vertices bypass the lookup. Paint tables copy independently of the cached vertex
+prefix, so a warm first layer can submit only its table. `Stats.vertex_upload_bytes` and
+`Stats.paint_upload_bytes` report the two transfers. CPU and GPU capacity grow at frame boundaries
+and the three GPU slots reuse their allocations after their fences signal.
+
+For in-place command changes in the first layer, advance `UiLayer.revision` by one and pass
+`Screen.collect().patched` or `Screen.collectPaint(true).patched` into `UiLayer.patched`. Leave the span
+null when rebuilding the command list, changing shared textures or filters, or when the span no
+longer covers the edits since the last submitted frame. A changed texture table or filter hash
+forces a rebuild even when a span is supplied. The drawer re-prepares the commands in
+the span and updates their vertex range when per-command quad counts, scissors and run bindings
+remain compatible. Otherwise it prepares and uploads the whole first layer. Each fenced slot
+accumulates pending vertex ranges until its next submission. The drawer keeps paint order and
+caches the visible runs when a paint table stays stationary.
 
 The host GPU test warms a shared shaped engine and redraws four screens interleaved with world
 sprites for 64 measured frames, including scrolling and text changes. It checks UI, text engine and
@@ -395,14 +417,24 @@ and atlas snapshot plus drawer preparation and submission. Each phase also repor
 snapshot capture, copying queued atlas updates and querying the target, preparing geometry and waiting
 for the vertex slot, staging uploads, acquiring the
 command buffer and any swapchain image, encoding the passes and uniforms, and submitting. Use
-`--bench --uncached` for a matched run with geometry reuse disabled. Offscreen CPU times exclude
-the explicit post-submit wait, readback and video encoding. Bench and video first warm Fill and Random colour for 60
-frames each and run one full warm-up cycle of each rich phase to populate caches. They reset the
+`--bench --uncached` for a matched run with geometry reuse disabled. On Linux the benchmark uses
+app-thread CPU time. Offscreen samples exclude readback and video encoding. Bench and video first
+warm Fill and Random colour for 60 frames each and run one full warm-up cycle of each rich phase. They reset the
 phase and seed before sampling, so the results describe a repeated sequence with warm caches.
 Video measures both presets without capture, then replays the sequence and checks each frame's
 glyphs, layout calls, draws and atlas upload counts, bytes and pages against those samples. A
 separate overlay shows the measured frame's counts, rolling one-second median and p95, and
 allocations since warm-up. Allocation counters cover GabKit's Zig allocators and SDL memory calls.
+
+Use `zig build text-stress -- --bench --paint --standard` for the paint workloads, including scrolling
+and parked lists with a ticking label, clipped panel fades with a stationary or previously scrolled
+list, a hidden tween, a button pulse beside a scrolled list, and scrolling rows with clipped bars.
+Scroll runs through a 200-row list with a kit-item sprite and text per row. Slide moves the text panel
+and Fade and Tint update its inherited RGBA. Add `--no-paint-table` for the matched CPU path with
+geometry caching still enabled. The benchmark reports vertex and paint bytes per frame, draw counts,
+rebuilds, patches, and scroll margin exits. `--parity DIR` writes matched CPU and table snapshots
+and checks whole-pixel cases before reporting fractional pixel differences. See the
+[RTX 3060 and lavapipe measurements](paint-table-benchmark.md).
 
 ```sh
 zig build example -- <resss02.uib> <asset-base> <font-asset-root> [screenshot.png]
@@ -534,7 +566,7 @@ Android App Bundle (AAB) support is deferred.
 Run `zig build text-stress-apk` from `host/tests/consumer` to build the debug-signed ReleaseFast
 `zig-out/dev.gabkit.textstress.apk` for arm64-v8a and x86_64. The portrait app uses the desktop stress
 scene on a 1080 × 2160 reference canvas and loads four Liberation Mono 2.1.5 faces from APK assets.
-It runs all four phases for standard and dense SDF, then standard and dense bitmap, and repeats.
+It runs all phases for standard and dense SDF, then standard and dense bitmap, and repeats.
 Each phase runs for eight active seconds after warm-up, with tap advancing and Back quitting.
 The rich-text phase prewarms 480 deterministic updates and replays those inputs. The statistics panel
 shows the device model, SDL GPU name, and FPS calculated from timestamps after successful vsynced
@@ -555,6 +587,11 @@ installation in the native app's pre-init, using the native allocator's usable s
 an early SDL JNI allocation can reduce the total below zero. Allocation calls and requested bytes
 count malloc, calloc and realloc calls. Vulkan driver, JNI and other libc allocations can
 contribute to process memory separately.
+
+Set `debug.gabkit.textstress.mode` to repeat a phase using standard SDF. Paint phases accept
+`scroll`, `slide`, `fade`, `tint`, `scroll_timer`, `parked_timer`, `clipped_fade`, `scrolled_fade`,
+`hidden_tween`, `button_pulse`, and `clipped_rows`. Append `-cpu` for the matching CPU path.
+Restart the app after changing the property.
 
 Set the debug property before launching the app to run a ten-minute soak.
 

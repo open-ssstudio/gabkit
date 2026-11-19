@@ -52,8 +52,9 @@ pub const Scene = struct {
     pub fn frame(scene: *Scene, drawer: *gpu.Drawer) !gpu.Frame {
         const screen = &scene.screen;
         // Keep glyph uploads pending until any newly visible textures have loaded.
-        const display = try screen.collect();
+        const display = try screen.collectPaint(true);
         if (display.changed or scene.uncached) scene.geometry_revision +%= 1;
+        var patched = display.patched;
         const list = display.list;
         for (list.commands) |cmd| {
             const id = switch (cmd) {
@@ -71,12 +72,15 @@ pub const Scene = struct {
                 return failure;
             };
             scene.geometry_revision +%= 1;
+            patched = null;
         }
         scene.layer[0] = .{ .ui = .{
             .commands = list.commands,
+            .paint_table = list.paint_table,
             .textures = scene.textures,
             .canvas_scale = display.canvas_scale,
             .revision = scene.geometry_revision,
+            .patched = patched,
         } };
         return .{ .layers = &scene.layer, .text = .capture(scene.engine.apiEngine()) };
     }
