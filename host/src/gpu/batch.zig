@@ -10,18 +10,36 @@ pub const Texture = struct {
     height: u32,
 };
 
+pub const Blend = enum {
+    straight_alpha,
+    premultiplied_alpha,
+    additive,
+    additive_premultiplied,
+    replace,
+    /// Subtract source RGB from the target, preserving target alpha.
+    reverse_subtract,
+    /// Replace only the named channel, preserving other channels and alpha.
+    red_only,
+    green_only,
+    blue_only,
+};
+pub const Filter = enum { point, linear };
+
 pub const Sprite = struct {
     texture: Texture,
     src: Rect,
     dst: Rect,
     tint: draw.Color,
+    /// Premultiplied modes expect both texture RGB and tint RGB premultiplied by their own alpha.
+    blend: Blend = .straight_alpha,
+    filter: ?Filter = null,
     rotation: f32 = 0,
     scale: [2]f32 = .{ 1, 1 },
 };
 
 pub const World = union(enum) {
     sprite: Sprite,
-    solid: struct { dst: Rect, tint: draw.Color },
+    solid: struct { dst: Rect, tint: draw.Color, blend: Blend = .straight_alpha },
 };
 
 pub const GlyphStyle = extern struct {
@@ -71,6 +89,7 @@ pub const Clip = struct {
 pub const Run = struct {
     texture: *sdl.SDL_GPUTexture,
     sample: Sample,
+    blend: Blend,
     clip: Clip,
     first: u32,
     base_vertex: i32,
@@ -119,7 +138,7 @@ pub const Batch = struct {
         const clip = batch.clips[batch.depth];
         if (clip.left == clip.right or clip.top == clip.bottom) return;
         std.debug.assert(batch.used < batch.vertices.len);
-        const run = batch.nextRun(s.texture.handle, sample, clip);
+        const run = batch.nextRun(s.texture.handle, sample, s.blend, clip);
         const iw = 1 / @as(f32, @floatFromInt(s.texture.width));
         const ih = 1 / @as(f32, @floatFromInt(s.texture.height));
         const x = [2]f32{ s.dst.x, s.dst.x + s.dst.w };
@@ -144,15 +163,15 @@ pub const Batch = struct {
         run.count += 6;
     }
 
-    fn nextRun(batch: *Batch, texture: *sdl.SDL_GPUTexture, sample: Sample, clip: Clip) *Run {
+    fn nextRun(batch: *Batch, texture: *sdl.SDL_GPUTexture, sample: Sample, blend: Blend, clip: Clip) *Run {
         const local = batch.used % batch.chunk_vertices;
         if (local != 0 and batch.run_count != 0) {
             const last = &batch.runs[batch.run_count - 1];
-            if (last.texture == texture and last.sample == sample and std.meta.eql(last.clip, clip)) return last;
+            if (last.texture == texture and last.sample == sample and last.blend == blend and std.meta.eql(last.clip, clip)) return last;
         }
         const run = &batch.runs[batch.run_count];
         batch.run_count += 1;
-        run.* = .{ .texture = texture, .sample = sample, .clip = clip, .first = @intCast(local / 4 * 6), .base_vertex = @intCast(batch.used - local) };
+        run.* = .{ .texture = texture, .sample = sample, .blend = blend, .clip = clip, .first = @intCast(local / 4 * 6), .base_vertex = @intCast(batch.used - local) };
         return run;
     }
 

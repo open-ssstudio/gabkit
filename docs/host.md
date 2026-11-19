@@ -67,11 +67,21 @@ for a field. The optional IME area uses SDL window coordinates. Committed text a
 4. For screenshots, call `Drawer.render` with a same-device RGBA8 `Offscreen`. `readRgba` takes a caller-owned
    slice and waits on a fence. `writePng` makes an opaque PNG for comparison with `ui-shot`.
 
-Quads and nine-slices use the raylib backend's triangle order, point filtering by default, and rounded
-destination borders. Nested clips intersect and restore the enclosing clip. Batches share texture, pipeline,
+Quads and nine-slices use the raylib backend's triangle order and rounded destination borders.
+`Options.linear` sets the default sampler. A sprite can override it with `Sprite.filter`, and a UI
+layer can supply one optional filter per draw command through `UiLayer.filters`. Nested clips intersect and restore the enclosing clip. Batches share texture, pipeline,
 filter and clip without reordering commands. Bitmap glyphs point-sample single-channel coverage. SDF glyphs use
 bilinear sampling and the compositing math described in [the text contract](text.md). Outline and shadow lengths
 are interpreted in canvas pixels. Each glyph command supplies the atlas scales for effects and antialiasing.
+
+Set `Sprite.blend` or the solid command's `blend` to select straight alpha, premultiplied alpha,
+additive, additive with premultiplied input, or replacement. Premultiply both texture and tint RGB
+for premultiplied modes. The drawer creates one sprite pipeline per blend state when it initializes
+the target format. It initializes a different swapchain format on first use.
+
+The PostFx path can use `replace` for filtered scale copies, `reverse_subtract` for the bloom
+threshold, channel-only writes for chromatic offsets, `additive` for glow, and
+`premultiplied_alpha` for vignette and flash. Shockwave UV distortion needs a custom shader.
 
 The drawer creates one R8 array per glyph mode on first use. Page IDs map to stable array layers, and
 a smaller bitmap page occupies the top left of its layer. The layer counts in the options are initial

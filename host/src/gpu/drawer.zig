@@ -11,6 +11,8 @@ const dev = @import("device.zig");
 pub const Device = dev.Device;
 pub const Texture = batch.Texture;
 pub const Sprite = batch.Sprite;
+pub const Blend = batch.Blend;
+pub const Filter = batch.Filter;
 pub const World = batch.World;
 
 const max_dimension = std.math.maxInt(i31);
@@ -26,6 +28,7 @@ pub const Options = struct {
     /// Growth cap per glyph mode, below the device limit. Growth doubles the array and briefly keeps
     /// the old one alive, so peak memory is about 1.5x the new array.
     max_atlas_layers: u16 = 64,
+    /// Default sprite and UI quad filter when no command override is supplied.
     linear: bool = false,
     sdf_spread: f32 = 6,
     /// Override the device pixels per SDF texel carried by the glyph command.
@@ -47,6 +50,8 @@ pub const Text = struct {
 pub const UiLayer = struct {
     commands: []const draw.Command,
     textures: []const ?Texture = &.{},
+    /// Optional entry for each command. Null uses Options.linear. Glyphs select their own filter.
+    filters: []const ?Filter = &.{},
     /// Device pixels per canvas pixel when sdf_scale_override is set.
     canvas_scale: f32 = 1,
 };
@@ -138,8 +143,8 @@ pub const Drawer = struct {
     slots: [3]Slot = @splat(.{}),
     next_slot: usize = 0,
     index: ?*sdl.SDL_GPUBuffer = null,
-    pipelines: [2]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
-    swapchain_pipelines: [2]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
+    pipelines: pipeline.Set = .{},
+    swapchain_pipelines: pipeline.Set = .{},
     swapchain_format: sdl.SDL_GPUTextureFormat = sdl.SDL_GPU_TEXTUREFORMAT_INVALID,
     samplers: [2]?*sdl.SDL_GPUSampler = @splat(null),
     solid: ?Texture = null,
@@ -178,8 +183,7 @@ pub const Drawer = struct {
         if (options.upload_bytes != 0)
             drawer.atlas_staging = try device.transfer(sdl.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, options.upload_bytes);
         drawer.index = try drawer.makeIndices();
-        drawer.pipelines[0] = try pipeline.create(device, false, dev.rgba);
-        drawer.pipelines[1] = try pipeline.create(device, true, dev.rgba);
+        drawer.pipelines = try .init(device, dev.rgba);
         for (&drawer.samplers, 0..) |*out, i| {
             const filter: sdl.SDL_GPUFilter = if (i == 0) sdl.SDL_GPU_FILTER_NEAREST else sdl.SDL_GPU_FILTER_LINEAR;
             out.* = sdl.SDL_CreateGPUSampler(device.handle, &.{
@@ -218,7 +222,8 @@ pub const Drawer = struct {
         drawer.upload_pixels.deinit(drawer.allocator);
         if (drawer.index) |index| sdl.SDL_ReleaseGPUBuffer(gpu, index);
         if (drawer.solid) |solid| drawer.releaseTexture(solid);
-        for (drawer.pipelines ++ drawer.swapchain_pipelines) |p| if (p) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(gpu, handle);
+        drawer.pipelines.deinit(drawer.device);
+        drawer.swapchain_pipelines.deinit(drawer.device);
         for (drawer.samplers) |s| if (s) |handle| sdl.SDL_ReleaseGPUSampler(gpu, handle);
         for (drawer.arrays) |array| {
             if (array.handle) |handle| sdl.SDL_ReleaseGPUTexture(gpu, handle);
@@ -309,27 +314,32 @@ pub const Drawer = struct {
         };
     }
 
-    fn prepareUi(drawer: *Drawer, display: UiLayer, sample: batch.Sample) !void {
-        for (display.commands) |cmd| switch (cmd) {
-            .quad => |q| drawer.batch.quad(.{
-                .texture = try lookup(display.textures, q.texture),
-                .src = q.src,
-                .dst = q.dst,
-                .tint = q.tint,
-            }, sample, .{}),
-            .nine_slice => |q| drawer.batch.nineSlice(q, try lookup(display.textures, q.texture), sample),
-            .scissor_push => |clip| try drawer.batch.push(clip),
-            .scissor_pop => try drawer.batch.pop(),
-            .glyph => |g| try drawer.glyph(g, display.canvas_scale),
-        };
+    fn prepareUi(drawer: *Drawer, display: UiLayer, default: batch.Sample) !void {
+        if (display.filters.len != 0 and display.filters.len != display.commands.len)
+            return error.BadFilterCount;
+        for (display.commands, 0..) |cmd, i| {
+            const sample = spriteSample(if (display.filters.len == 0) null else display.filters[i], default);
+            switch (cmd) {
+                .quad => |q| drawer.batch.quad(.{
+                    .texture = try lookup(display.textures, q.texture),
+                    .src = q.src,
+                    .dst = q.dst,
+                    .tint = q.tint,
+                }, sample, .{}),
+                .nine_slice => |q| drawer.batch.nineSlice(q, try lookup(display.textures, q.texture), sample),
+                .scissor_push => |clip| try drawer.batch.push(clip),
+                .scissor_pop => try drawer.batch.pop(),
+                .glyph => |g| try drawer.glyph(g, display.canvas_scale),
+            }
+        }
         if (drawer.batch.depth != 0) return error.BadScissor;
     }
 
     fn world(drawer: *Drawer, commands: []const World, sample: batch.Sample) void {
         const src: draw.Rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 };
         for (commands) |cmd| switch (cmd) {
-            .sprite => |s| drawer.batch.quad(s, sample, .{}),
-            .solid => |q| drawer.batch.quad(.{ .texture = drawer.solid.?, .src = src, .dst = q.dst, .tint = q.tint }, sample, .{}),
+            .sprite => |s| drawer.batch.quad(s, spriteSample(s.filter, sample), .{}),
+            .solid => |q| drawer.batch.quad(.{ .texture = drawer.solid.?, .src = src, .dst = q.dst, .tint = q.tint, .blend = q.blend }, sample, .{}),
         };
     }
 
@@ -589,12 +599,9 @@ pub const Drawer = struct {
         const format = sdl.SDL_GetGPUSwapchainTextureFormat(drawer.device.handle, window);
         if (format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID) return error.SwapchainAcquire;
         if (format != dev.rgba and format != drawer.swapchain_format) {
-            const gpu = drawer.device.handle;
-            const sprite = try pipeline.create(drawer.device, false, format);
-            errdefer sdl.SDL_ReleaseGPUGraphicsPipeline(gpu, sprite);
-            const glyph_pipeline = try pipeline.create(drawer.device, true, format);
-            for (drawer.swapchain_pipelines) |p| if (p) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(gpu, handle);
-            drawer.swapchain_pipelines = .{ sprite, glyph_pipeline };
+            const next = try pipeline.Set.init(drawer.device, format);
+            drawer.swapchain_pipelines.deinit(drawer.device);
+            drawer.swapchain_pipelines = next;
             drawer.swapchain_format = format;
         }
         var w: c_int = 0;
@@ -604,7 +611,7 @@ pub const Drawer = struct {
         return drawer.renderTarget(.{ .window = window, .width = @intCast(@max(w, 0)), .height = @intCast(@max(h, 0)) }, frame, pipelines);
     }
 
-    fn renderTarget(drawer: *Drawer, target: Target, frame: Frame, pipelines: [2]?*sdl.SDL_GPUGraphicsPipeline) !Stats {
+    fn renderTarget(drawer: *Drawer, target: Target, frame: Frame, pipelines: pipeline.Set) !Stats {
         try drawer.waitUnfenced();
         var legacy: [3]Layer = undefined;
         const layers = try frame.orderedLayers(&legacy);
@@ -656,7 +663,7 @@ pub const Drawer = struct {
         return .{ .quads = drawer.batch.used / 4, .draws = drawer.batch.run_count };
     }
 
-    fn encode(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, slot: *Slot, target: Target, clear: ui.draw.Color, pipelines: [2]?*sdl.SDL_GPUGraphicsPipeline) void {
+    fn encode(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, slot: *Slot, target: Target, clear: ui.draw.Color, pipelines: pipeline.Set) void {
         const c = color(clear);
         const pass = sdl.SDL_BeginGPURenderPass(cmd, &.{
             .texture = target.texture,
@@ -670,12 +677,12 @@ pub const Drawer = struct {
         sdl.SDL_PushGPUVertexUniformData(cmd, 0, &transform, @sizeOf(@TypeOf(transform)));
         sdl.SDL_BindGPUVertexBuffers(pass, 0, &.{ .buffer = slot.vertices }, 1);
         sdl.SDL_BindGPUIndexBuffer(pass, &.{ .buffer = drawer.index }, sdl.SDL_GPU_INDEXELEMENTSIZE_32BIT);
-        var active_pipeline: ?usize = null;
+        var active_pipeline: ?*sdl.SDL_GPUGraphicsPipeline = null;
         var active_clip: ?batch.Clip = null;
         for (drawer.batch.runs[0..drawer.batch.run_count]) |run| {
-            const p: usize = @intFromBool(run.sample == .glyph_linear or run.sample == .glyph_point);
+            const p = pipelines.forRun(run);
             if (active_pipeline != p) {
-                sdl.SDL_BindGPUGraphicsPipeline(pass, pipelines[p]);
+                sdl.SDL_BindGPUGraphicsPipeline(pass, p);
                 active_pipeline = p;
             }
             if (!std.meta.eql(active_clip, @as(?batch.Clip, run.clip))) {
@@ -693,6 +700,13 @@ pub const Drawer = struct {
         }
     }
 };
+
+fn spriteSample(filter: ?Filter, default: batch.Sample) batch.Sample {
+    return switch (filter orelse return default) {
+        .point => .sprite_point,
+        .linear => .sprite_linear,
+    };
+}
 
 fn lookup(textures: []const ?Texture, id: draw.TextureId) !Texture {
     if (id >= textures.len) return error.BadTextureId;

@@ -210,6 +210,7 @@ fn checkWarmShapedFrames(device: gpu.Device, target: *gpu.Offscreen) !void {
         try screen.node(label).set(.text, .{ .literal = if (i == 3) "C" else "B" });
     }
     try checkLayerOrder(&drawer, target);
+    try checkBlendAndFilter(&drawer, target);
     const below: gpu.World = .{ .solid = .{ .dst = .{ .x = 30, .y = 30, .w = 2, .h = 2 }, .tint = .{ .r = 255, .g = 0, .b = 0, .a = 255 } } };
     const frames: usize = 64;
     for (0..2) |phase| {
@@ -306,4 +307,73 @@ fn checkLayerOrder(drawer: *gpu.Drawer, target: *gpu.Offscreen) !void {
         const want = colors[@min(x / 4, colors.len - 1)];
         try std.testing.expectEqualSlices(u8, &.{ want.r, want.g, want.b, want.a }, pixels[(y * 32 + x) * 4 ..][0..4]);
     };
+}
+
+fn checkBlendAndFilter(drawer: *gpu.Drawer, target: *gpu.Offscreen) !void {
+    const white = ui.draw.Color{ .r = 255, .g = 255, .b = 255, .a = 255 };
+    const tex = try drawer.loadRgba(&.{ 0, 0, 0, 255, 255, 255, 255, 255 }, 2, 1, 8);
+    defer drawer.releaseTexture(tex);
+    const src: ui.draw.Rect = .{ .x = 0, .y = 0, .w = 2, .h = 1 };
+    const strip: ui.draw.Rect = .{ .x = 0, .y = 1, .w = 4, .h = 1 };
+    const commands: []const ui.draw.Command = &.{
+        .{ .quad = .{ .texture = 0, .src = src, .dst = strip, .tint = white } },
+        .{ .quad = .{ .texture = 0, .src = src, .dst = .{ .x = 0, .y = 2, .w = 4, .h = 1 }, .tint = white } },
+    };
+    const sprite: gpu.Sprite = .{
+        .texture = tex,
+        .src = src,
+        .dst = .{ .x = 4, .y = 1, .w = 4, .h = 1 },
+        .tint = white,
+        .filter = .point,
+    };
+    const cases = [_]struct { blend: gpu.Blend, want: [4]u8 }{
+        .{ .blend = .straight_alpha, .want = .{ 96, 92, 88, 191 } },
+        .{ .blend = .premultiplied_alpha, .want = .{ 160, 144, 128, 255 } },
+        .{ .blend = .additive, .want = .{ 128, 132, 136, 255 } },
+        .{ .blend = .additive_premultiplied, .want = .{ 192, 184, 176, 255 } },
+        .{ .blend = .replace, .want = .{ 128, 104, 80, 128 } },
+        .{ .blend = .reverse_subtract, .want = .{ 0, 0, 16, 255 } },
+        .{ .blend = .red_only, .want = .{ 128, 80, 96, 255 } },
+        .{ .blend = .green_only, .want = .{ 64, 104, 96, 255 } },
+        .{ .blend = .blue_only, .want = .{ 64, 80, 80, 255 } },
+    };
+    var solids: [cases.len]gpu.World = undefined;
+    for (&solids, cases, 0..) |*solid, item, i| solid.* = .{ .solid = .{
+        .dst = .{ .x = @floatFromInt(i), .y = 0, .w = 1, .h = 1 },
+        .tint = .{ .r = 128, .g = 104, .b = 80, .a = 128 },
+        .blend = item.blend,
+    } };
+    var linear = sprite;
+    linear.dst.y += 1;
+    linear.filter = .linear;
+    const layers: []const gpu.Layer = &.{
+        .{ .world = &solids },
+        .{ .world = &.{ .{ .sprite = sprite }, .{ .sprite = linear } } },
+        .{ .ui = .{ .commands = commands, .textures = &.{tex}, .filters = &.{ .linear, .point } } },
+    };
+    const stats = try drawer.render(target.*, .{
+        .layers = layers,
+        .clear = .{ .r = 64, .g = 80, .b = 96, .a = 255 },
+    });
+    try std.testing.expectEqual(cases.len + 4, stats.quads);
+    // The neighboring linear UI and world draws merge, even across the layer boundary.
+    try std.testing.expectEqual(cases.len + 3, stats.draws);
+    var pixels: [32 * 32 * 4]u8 = undefined;
+    try target.readRgba(&pixels);
+    for (cases, 0..) |item, i| {
+        for (item.want, pixels[4 * i ..][0..4]) |want, got| {
+            try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(want)), @as(f32, @floatFromInt(got)), 1);
+        }
+    }
+    const point: [4]u8 = .{ 0, 0, 255, 255 };
+    const interpolated: [4]u8 = .{ 0, 64, 191, 255 };
+    for (0..4) |i| {
+        try std.testing.expectEqual(point[i], pixels[(2 * 32 + i) * 4]);
+        try std.testing.expectEqual(point[i], pixels[(32 + 4 + i) * 4]);
+        try std.testing.expectEqual(interpolated[i], pixels[(32 + i) * 4]);
+        try std.testing.expectEqual(interpolated[i], pixels[(2 * 32 + 4 + i) * 4]);
+    }
+    try std.testing.expectError(error.BadFilterCount, drawer.render(target.*, .{ .layers = &.{
+        .{ .ui = .{ .commands = commands, .textures = &.{tex}, .filters = &.{.linear} } },
+    } }));
 }
