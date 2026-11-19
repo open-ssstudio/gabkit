@@ -100,6 +100,34 @@ growth with controlled glyph data.
 It covers offscreen drawing. Allocation counts for swapchain presentation and the callback shell
 are outside the automated test. The GPU portion skips if a Vulkan or Metal device is unavailable.
 
+## Audio
+
+`host.audio.Mixer` opens one SDL playback stream, initially paused. During loading, use `loadWav`
+for WAV bytes or `loadPcm` with an SDL source format and interleaved mono or stereo PCM. Both copy
+and convert to 48 kHz stereo f32. A game can pass synthesized 22.05 kHz mono f32 samples directly
+using `std.mem.sliceAsBytes`. Clip IDs stay valid until mixer teardown and each clip selects a bus.
+Size the clip, voice and bus pools when opening the mixer.
+
+Call `mixer.@"resume"()` to start, issue `play` with a linear volume and a pitch ratio (1 is the original
+pitch), then call `pump` once per frame after submitting sounds and volume changes. The default cap is
+four voices per clip. At that cap, the mixer steals the oldest voice of that clip. At the global
+cap, it steals the oldest voice overall unless the clip cap already selected a voice. Master and bus
+gains take dB through `setMasterDb` and `setBusDb` (0 dB is unity, −80 dB is mute). Voices sum before
+the final output clamp.
+
+Mixing runs on the game thread. SDL's playback thread consumes copied PCM without accessing game
+state. The queue holds up to 3,072 frames (64 ms) ahead of SDL's device buffers. This bounds how much
+queued audio can delay a new effect or gain change. A stall longer than the buffered audio can
+underrun. If the device period exceeds the queue, opening or pumping returns
+`error.AudioPeriodTooLarge`. The mixer prewarms SDL's copy queue and does not allocate while playing
+or pumping. SDL's device-format conversion can allocate scratch space while warming up or after a
+device-format change.
+
+The game calls `mixer.pause()` from its `.background` handler and `mixer.@"resume"()` from
+`.foreground`. Pausing discards queued audio, freezes voices at their mix cursors and rejects new
+plays with `error.Paused`. Call `deinit` during game teardown. SDL failures have diagnostic text
+in `SDL_GetError()`.
+
 ## Build and tools
 
 ```sh

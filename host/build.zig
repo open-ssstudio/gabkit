@@ -28,6 +28,11 @@ pub fn build(b: *std.Build) void {
     const tests = b.addTest(.{ .root_module = debug.host });
     test_step.dependOn(&b.addRunArtifact(tests).step);
 
+    const audio_tests = b.allocator.create(std.Build.Module) catch @panic("out of memory");
+    audio_tests.init(b, .{ .existing = debug.host });
+    audio_tests.root_source_file = b.path("src/audio.zig");
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = audio_tests })).step);
+
     const scene = b.createModule(.{
         .root_source_file = b.path("tools/scene.zig"),
         .imports = &.{
@@ -68,6 +73,15 @@ pub fn build(b: *std.Build) void {
             b.fmt("-Dcross-strip={s}", .{if (cross_strip) "true" else "false"}),
         });
         consumer.dependOn(&b.addInstallFile(mobile_consumer.path(b, "lib/libmain.so"), b.fmt("cross/{s}/libmain.so", .{abi})).step);
+
+        const android = androidTarget(b, arch);
+        const audio_host = addHost(b, android, cross_optimize) orelse return;
+        const audio_fixture = b.createModule(.{
+            .root_source_file = b.path("tests/audio_android.zig"),
+            .target = android,
+            .optimize = cross_optimize,
+        });
+        cross.dependOn(&addMobileApp(b, audio_host.host, audio_fixture).step);
     }
     cross.dependOn(consumer);
     if (b.graph.environ_map.get("IOS_SDKROOT")) |_| {
