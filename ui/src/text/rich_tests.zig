@@ -392,7 +392,8 @@ test "linked pen cells include internal whitespace and the area above short lett
     const layout = try engine.layout(&.{ .style = body, .text = parsed.text, .rich = parsed.attrs, .max_width = null });
     defer engine.release(layout.id);
     const quads = engine.glyphs(layout.id);
-    const cells = engine.apiEngine().vtable.link_cells.?(engine.apiEngine().ptr, layout.id);
+    const api_engine = engine.apiEngine();
+    const cells = api_engine.vtable.linkCells.?(api_engine.ptr, layout.id);
     try t.expectEqual(@as(usize, 12), cells.len);
     const gap = (cells[5].left + cells[5].right) / 2;
     const cap = quads[0].dst.y + 0.5;
@@ -401,12 +402,19 @@ test "linked pen cells include internal whitespace and the area above short lett
     try t.expectEqual(@as(u16, 1), engine.apiEngine().linkAt(layout.id, (cells[6].left + cells[6].right) / 2, cap));
     try t.expectEqual(@as(u16, 0), engine.apiEngine().linkAt(layout.id, cells[cells.len - 1].right + 0.1, cap));
     try t.expectEqual(@as(u16, 0), engine.apiEngine().linkAt(layout.id, gap, layout.metrics.h));
+
+    var no_cells = api_engine.vtable.*;
+    no_cells.linkCells = null;
+    const ink = quads[0].dst;
+    try t.expectEqual(@as(u16, 1), quads[0].link);
+    const fallback: api.Engine = .{ .ptr = api_engine.ptr, .vtable = &no_cells };
+    try t.expectEqual(@as(u16, 0), fallback.linkAt(layout.id, ink.x + ink.w / 2, ink.y + ink.h / 2));
 }
 
 test "bitmap synthetic bold has distinct raster coverage and the same advance" {
     var engine = try engineFixture(t.allocator);
     defer engine.deinit();
-    const bitmap = try engine.addStyle(.{ .name = "bitmap", .fonts = &.{.{ .path = "italic.ttf" }}, .size = 40, .mode = .bitmap });
+    const bitmap = try engine.addStyle(.{ .name = "bitmap", .fonts = &.{.{ .path = "italic.ttf" }}, .size = 80, .mode = .bitmap });
     var req: api.Request = .{ .style = bitmap, .text = "R", .max_width = null };
     const plain = try engine.layout(&req);
     defer engine.release(plain.id);
@@ -416,7 +424,9 @@ test "bitmap synthetic bold has distinct raster coverage and the same advance" {
     const a = engine.glyphs(plain.id)[0];
     const b = engine.glyphs(bold.id)[0];
     try t.expect(a.src.x != b.src.x or a.src.y != b.src.y);
-    try t.expect(b.src.w > a.src.w or b.src.h > a.src.h);
+    try t.expect(b.src.w > a.src.w);
+    try t.expect(b.dst.x < a.dst.x);
+    try t.expectApproxEqAbs((b.src.w - a.src.w) / 2, a.dst.x - b.dst.x, 1);
     try t.expectEqual(@as(f32, 0), b.bold);
     try t.expectEqual(plain.metrics, bold.metrics);
     const again = try engine.layout(&req);
@@ -437,6 +447,15 @@ test "malformed attributes report a dedicated error" {
         .style = style,
         .text = "a",
         .rich = attrs,
+        .max_width = null,
+    }));
+
+    const bitmap = try engine.addStyle(.{ .name = "bitmap", .fonts = raw_fonts, .size = 16, .mode = .bitmap });
+    try t.expectError(error.InvalidAttributes, engine.layout(&.{
+        .style = bitmap,
+        .text = "a",
+        .rich = .{ .runs = &.{.{ .cp_start = 0, .cp_end = 1, .style_id = 0 }}, .styles = &.{.{ .size = 1024 }} },
+        .scale = 2,
         .max_width = null,
     }));
 }

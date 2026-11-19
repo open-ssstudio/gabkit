@@ -51,7 +51,7 @@ An attributed U+FFFC emits an icon quad in place of its shaped glyph. Advances, 
 
 Each quad carries its kind, one-based index into the flattened style table, tint, link, FX, cluster and logical reveal order. Order is the zero-based codepoint index of the cluster, so marks and ligatures reveal together in reading order even when quads are emitted right-to-left. `linkAt` takes a layout-local point and returns the link for the shaped pen-advance cell under that point, or zero. Cells span the full line height and include linked whitespace between words. Icons and underline or strike rules share the quad stream and use no atlas entry.
 
-For host drawing, combine quad RGBA8 with the node tint and pass it as vertex colour. Use `kind` to route icon IDs to the host’s icon texture and decoration quads to solid fill. Shear a synthetic italic quad horizontally around its `baseline` by `slant × (baseline − y)`. Convert synthetic `bold` from em to a distance-field offset in texels for fill, outline, glow and shadow. Bitmap synthesis emboldens the FreeType outline before rasterization and caches the result as a separate atlas variant. Bitmap quads use ordinary coverage sampling. `em` supplies per-quad SDF antialiasing scale. A host can pass FX, logical order and time to a vertex or paint stage for wave, shake and fade without relayout. A typewriter can discard quads with `order >= reveal_until`. Layout coordinates and link hit testing describe the unanimated layout.
+For host drawing, combine quad RGBA8 with the node tint and pass it as vertex colour. Use `kind` to route icon IDs to the host’s icon texture and decoration quads to solid fill. Shear a synthetic italic quad horizontally around its `baseline` by `slant × (baseline − y)`. Apply synthetic `bold` to the distance field for fill, outline, glow and shadow. The per-side offset is `bold × sdf_px / 2` texels, so the total widening matches bitmap synthesis. Bitmap synthesis centers the emboldened FreeType outline before rasterization and caches the result as a separate atlas variant. Bitmap quads use ordinary coverage sampling. `em` supplies per-quad SDF antialiasing scale. A host can pass FX, logical order and time to a vertex or paint stage for wave, shake and fade without relayout. A typewriter can discard quads with `order >= reveal_until`. Layout coordinates and link hit testing describe the unanimated layout.
 
 `rich_validate.validate` checks both sides, comparing occurrences of icon names, link IDs and argument indices. Named styles, palette colours, icons and effects resolve against supplied tables. It returns byte offsets for errors and warns on paint boundaries inside graphemes. Supply `Shaping` with the game’s font catalog and languages to also warn on shaped clusters such as ffi. The CLI runs both checks.
 
@@ -142,18 +142,18 @@ The tests embed the corpora from the pinned Unicode 18.0 UCD dependency and load
 | LB31.01 | Missing default break after small kana in four contexts | 4 |
 | GB9.3 | Extra break in updated Indic conjunct-linker cases | 10 |
 
-Sequential ReleaseFast runs on the same machine compared the U3b review fix with `bbcd817`. The baseline checkout uses the same timing and allocation counters for the plain workload. Each warm screen lays out 200 strings across 101 measured frames. The rich screen adds three paint runs per string. Cold measurements use 15 fresh engines per case.
+Six interleaved ReleaseFast benchmark pairs on the same machine compared the committed U3b fixes with `bbcd817`. The baseline checkout uses the same timing and allocation counters for the plain workload. Each warm screen lays out 200 strings across 101 measured frames. The rich screen uses three style runs per string. Cold measurements use 15 fresh engines per case. The table shows the median of each set of six run results and the range of run medians.
 
-| Workload | `bbcd817` | U3b review fix |
+| Workload | `bbcd817` | U3b review fixes |
 |---|---:|---:|
-| Warm plain screen, median / p95 | 628 / 633 µs | 641 / 653 µs |
-| Warm rich screen, median / p95 | — | 732 / 762 µs |
-| Cold plain Japanese, median | 30.125 ms | 29.994 ms |
-| Cold rich Japanese, median | — | 33.799 ms |
+| Warm plain screen, median / p95 (range) | 626 / 634 µs (626–631 µs) | 653 / 661 µs (649–668 µs) |
+| Warm rich screen, median / p95 (range) | — | 739.5 / 744.5 µs (729–752 µs) |
+| Cold plain Japanese, median (range) | 30.023 ms (30.007–30.136 ms) | 29.957 ms (29.924–30.418 ms) |
+| Cold rich Japanese, median (range) | — | 33.715 ms (33.307–33.964 ms) |
 | Cold plain Japanese, median Zig bytes/layout | 2,327,160 | 2,336,868 |
 | Cold rich Japanese, median Zig bytes/layout | — | 2,344,020 |
 
-Warm plain layout was 2.1% above the baseline median. Every warm case measured zero Zig bytes per frame and 262,600/262,600 shaped-word cache hits. Each case used one 1 MiB atlas layer.
+Across all six pairs, warm plain layout took a median of 27 µs (+4.31%) longer, with paired differences of 20–37 µs (+3.18% to +5.86%). The remaining cost comes from the larger `api.Glyph`. U3b keeps its added fields for additivity and defers moving them to a side array to the integration pass. Every warm case measured zero Zig bytes per frame and 262,600/262,600 shaped-word cache hits. Each case used one 1 MiB atlas layer.
 
 The retained 200-string counting tests include glyph access and release. Across nine warmed frames each, plain text measured 23,400/23,400 hits and rich text measured 27,000/27,000 hits. Both allocated zero Zig bytes and produced zero uploads. Initial font mapping and zstd decompression, cache misses and rasterization can allocate inside native libraries. The engine retains Zig scratch buffers and layout slots at their observed high-water marks. New strings, glyph variants or concurrency beyond the warmed working set may grow that storage.
 

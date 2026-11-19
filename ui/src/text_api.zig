@@ -142,7 +142,7 @@ pub const Engine = struct {
         style: *const fn (ptr: *anyopaque, name: []const u8) Error!StyleId,
         layout: *const fn (ptr: *anyopaque, req: *const Request) Error!Layout,
         glyphs: *const fn (ptr: *anyopaque, id: LayoutId) []const Glyph,
-        link_cells: ?*const fn (ptr: *anyopaque, id: LayoutId) []const LinkCell = null,
+        linkCells: ?*const fn (ptr: *anyopaque, id: LayoutId) []const LinkCell = null,
         release: *const fn (ptr: *anyopaque, id: LayoutId) void,
         atlasInfo: *const fn (ptr: *anyopaque, atlas: u16) AtlasInfo,
         /// Uploads produced since the last call, in order. The host applies them before drawing.
@@ -158,10 +158,10 @@ pub const Engine = struct {
     pub fn glyphs(e: Engine, id: LayoutId) []const Glyph {
         return e.vtable.glyphs(e.ptr, id);
     }
-    /// Hit a linked advance cell over the full line height, including linked whitespace.
+    /// Hit a linked advance cell over the full line height, including linked whitespace. Returns zero without cells.
     pub fn linkAt(e: Engine, id: LayoutId, x: f32, y: f32) u16 {
-        if (e.vtable.link_cells) |cells| return hitLinkCells(cells(e.ptr, id), x, y);
-        return hitLink(e.glyphs(id), x, y);
+        const cells = e.vtable.linkCells orelse return 0;
+        return hitLinkCells(cells(e.ptr, id), x, y);
     }
     pub fn release(e: Engine, id: LayoutId) void {
         e.vtable.release(e.ptr, id);
@@ -184,8 +184,8 @@ fn hitLinkCells(cells: []const LinkCell, x: f32, y: f32) u16 {
     return 0;
 }
 
-/// Hit-test quads supplied by an engine without advance cells. Prefer Engine.linkAt for shaped text.
-pub fn hitLink(quads: []const Glyph, x: f32, y: f32) u16 {
+/// Hit-test glyph ink boxes.
+fn hitLink(quads: []const Glyph, x: f32, y: f32) u16 {
     var i = quads.len;
     while (i > 0) {
         i -= 1;

@@ -216,8 +216,14 @@ pub const Face = struct {
         if (slot.*.format != c.FT_GLYPH_FORMAT_OUTLINE) return error.FontLoad;
         if (slot.*.outline.n_points == 0) return slot;
         const weight = if (embolden) synthetic_bold else face.embolden;
-        if (weight > 0 and c.FT_Outline_Embolden(&slot.*.outline, @intFromFloat(@as(f32, @floatFromInt(size)) * weight)) != 0)
-            return error.FontLoad;
+        if (weight > 0) {
+            const strength: c.FT_Pos = @intFromFloat(@as(f32, @floatFromInt(size)) * weight);
+            if (c.FT_Outline_Embolden(&slot.*.outline, strength) != 0) return error.FontLoad;
+            if (mode == .bitmap) {
+                const offset = -@divTrunc(strength, 2);
+                c.FT_Outline_Translate(&slot.*.outline, offset, offset);
+            }
+        }
         var bounds: c.FT_BBox = undefined;
         c.FT_Outline_Get_CBox(&slot.*.outline, &bounds);
         const field_pad: i64 = if (mode == .sdf) 2 * sdf_spread else 0;

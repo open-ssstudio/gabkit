@@ -478,7 +478,7 @@ pub const Engine = struct {
             const emphasis = style.bold or style.italic or style.font_style != null;
             const size = (if (id == ctx.style) ctx.size else spec.size * engine.text_scale) * style.size;
             if (!font.positive(size) or size > font.max_canvas_size) return error.InvalidAttributes;
-            const raster_size = try pixelSize(spec.mode, size, scale);
+            const raster_size = pixelSize(spec.mode, size, scale) catch return error.InvalidAttributes;
             engine.rich_scaled = engine.rich_scaled or size != ctx.size;
             engine.rich_nobr = engine.rich_nobr or style.nobr;
             span.* = .{
@@ -1014,7 +1014,7 @@ pub const Engine = struct {
         .style = VTable.style,
         .layout = VTable.layout,
         .glyphs = VTable.glyphs,
-        .link_cells = VTable.linkCells,
+        .linkCells = VTable.linkCells,
         .release = VTable.release,
         .atlasInfo = VTable.atlasInfo,
         .takeUploads = VTable.takeUploads,
