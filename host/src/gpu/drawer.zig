@@ -23,6 +23,9 @@ pub const Options = struct {
     max_uploads: u16 = 256,
     bitmap: atlas.Size = .{ .layers = 2 },
     sdf: atlas.Size = .{ .layers = 4 },
+    /// Growth cap per glyph mode, below the device limit. Growth doubles the array and briefly keeps
+    /// the old one alive, so peak memory is about 1.5x the new array.
+    max_atlas_layers: u16 = 64,
     linear: bool = false,
     sdf_spread: f32 = 6,
     /// Override the device pixels per SDF texel carried by the glyph command.
@@ -109,6 +112,8 @@ pub const Drawer = struct {
             return error.InvalidDrawerOptions;
         if (options.sdf_scale_override) |scale|
             if (!std.math.isFinite(scale) or scale <= 0) return error.InvalidDrawerOptions;
+        if (options.bitmap.layers > options.max_atlas_layers or options.sdf.layers > options.max_atlas_layers)
+            return error.InvalidDrawerOptions;
         if (options.bitmap.layers > device.max_array_layers or options.sdf.layers > device.max_array_layers) {
             _ = sdl.SDL_SetError("GabKit initial atlas layer count exceeds device limit %u", device.max_array_layers);
             return error.AtlasCapacity;
@@ -323,9 +328,9 @@ pub const Drawer = struct {
         if (drawer.arrays[1 - @as(usize, index)].find(id) != null) return error.InvalidAtlasSize;
         try array.validatePage(info);
         if (array.find(id) == null and array.count == array.pages.len) {
-            const limit = @min(drawer.device.max_array_layers, std.math.maxInt(u16));
+            const limit = @min(drawer.device.max_array_layers, drawer.options.max_atlas_layers);
             if (array.count == limit) {
-                _ = sdl.SDL_SetError("GabKit %s atlas has no layer for page %u (device limit %u)", @tagName(info.mode).ptr, @as(c_uint, id), limit);
+                _ = sdl.SDL_SetError("GabKit %s atlas has no layer for page %u (limit %u)", @tagName(info.mode).ptr, @as(c_uint, id), limit);
                 return error.AtlasCapacity;
             }
             array.pages = try drawer.allocator.realloc(array.pages, @min(@as(u32, array.count) * 2, limit));

@@ -26,8 +26,11 @@ Elapsed time is accumulated in integer nanoseconds scaled by the configured tick
 interpolation. Foreground frames begin with a cleared clock after a background transition. On the SDL
 main thread, `.background`, `.low_memory` and `.terminating` run inside the event callback. In
 `.background`, finish saving and pause game audio before returning. iOS may stop running frame callbacks
-as soon as the event returns. SDL 3.4 can drain queued input on a lifecycle event's producer thread.
-The shell defers those events in order to the next main-thread callback or shutdown. Its preallocated
+as soon as the event returns. If a lifecycle event ever arrives off the main thread, SDL first drains
+queued input on that thread; the shell then defers those events to the next main-thread callback or
+shutdown. This is defensive: SDL 3.4 sends lifecycle events on the main thread on Android, iOS and
+desktop, so it only happens if the game pumps or pushes events from another thread. Order is best
+effort: deferred events can run before older events the main thread had already peeked. Its preallocated
 queue holds 64 events, with up to 1024 bytes of SDL-owned strings and 32 string pointers per event.
 Excess input logs a warning. If the queue fills, the shell delivers coalesced lifecycle signals after the queued input. SDL user-event
 pointers still follow the game's own lifetime rules. The shell cancels active input on suspension and
@@ -72,8 +75,12 @@ are interpreted in canvas pixels. Each glyph command supplies the atlas scales f
 The drawer creates one R8 array per glyph mode on first use. Page IDs map to stable array layers, and
 a smaller bitmap page occupies the top left of its layer. The layer counts in the options are initial
 capacities. On demand the drawer grows the array at a frame boundary, copies existing layers on the
-GPU, and logs the first growth. If a page exceeds the device layer limit, the drawer returns
-`error.AtlasCapacity` with a diagnostic in `SDL_GetError()`. Treat this as a fatal configuration error.
+GPU, and logs the first growth. Growth doubles the layer count up to `Options.max_atlas_layers` (default
+64, 64 MiB for 1024² pages) or the device limit, whichever is lower; the old array stays alive until the
+copy is submitted, so peak memory is about 1.5× the new array. If a page needs a layer beyond that cap,
+the drawer returns `error.AtlasCapacity` with a diagnostic in `SDL_GetError()`; if the GPU cannot allocate
+the larger array, it returns `error.TextureCreation`. Treat both as fatal configuration errors: raise or
+lower the cap, or use fewer or smaller pages.
 The drawer retains valid uploads from that snapshot. A new text engine needs its own drawer and
 its own atlas uploads.
 

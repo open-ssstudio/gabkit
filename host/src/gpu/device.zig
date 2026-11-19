@@ -120,3 +120,27 @@ test "Vulkan preflight rejects only eligible legacy devices that tie or outrank 
     const legacy = [_]VulkanCandidate{.{ .type = 2 }};
     try std.testing.expectEqual(0, gk_vulkan_rank_devices(&legacy, legacy.len));
 }
+
+extern fn gk_vulkan_apply_layered(candidate: *VulkanCandidate, underlying_api: u32) void;
+
+test "Vulkan preflight ranks a layered driver like SDL: conformant virtual GPU" {
+    if (builtin.os.tag == .ios) return error.SkipZigTest;
+    // WSL: Dozen reports a discrete, non-conformant device layered over D3D12 (underlying API 1).
+    var dozen: VulkanCandidate = .{ .type = 2, .conformant = false, .modern = true };
+    gk_vulkan_apply_layered(&dozen, 1);
+    try std.testing.expectEqual(@as(u32, 3), dozen.type);
+    try std.testing.expect(dozen.conformant);
+    const cpu_modern: VulkanCandidate = .{ .type = 4, .modern = true };
+    const with_cpu = [_]VulkanCandidate{ cpu_modern, dozen };
+    try std.testing.expectEqual(1, gk_vulkan_rank_devices(&with_cpu, with_cpu.len));
+    // A legacy Dozen outranks a modern CPU device, so SDL would pick it: reject.
+    var dozen_legacy = dozen;
+    dozen_legacy.modern = false;
+    const legacy_dozen = [_]VulkanCandidate{ cpu_modern, dozen_legacy };
+    try std.testing.expectEqual(-1, gk_vulkan_rank_devices(&legacy_dozen, legacy_dozen.len));
+    // Underlying API NONE leaves the device unchanged.
+    var native: VulkanCandidate = .{ .type = 2, .conformant = false };
+    gk_vulkan_apply_layered(&native, 0);
+    try std.testing.expectEqual(@as(u32, 2), native.type);
+    try std.testing.expect(!native.conformant);
+}

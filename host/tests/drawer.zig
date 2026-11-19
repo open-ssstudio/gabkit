@@ -117,6 +117,10 @@ test "renderer retries owned uploads and redraws changing UI without warm alloca
         .bitmap = .{ .width = 8, .height = 8, .layers = 1 },
     });
     defer drawer.deinit();
+    try std.testing.expectError(error.InvalidDrawerOptions, gpu.Drawer.init(std.testing.allocator, device, .{
+        .bitmap = .{ .layers = 3 },
+        .max_atlas_layers = 2,
+    }));
     var target = try gpu.Offscreen.init(device, 32, 32);
     defer target.deinit();
 
@@ -166,7 +170,7 @@ test "renderer retries owned uploads and redraws changing UI without warm alloca
     try std.testing.expectEqual(64, pixels[4 * 4]); // Update to the existing layer.
     try std.testing.expectEqual(192, pixels[8 * 4]); // A newly added layer.
     try std.testing.expectEqual(192, pixels[(7 * 32 + 15) * 4]); // Last row of the upload.
-    drawer.device.max_array_layers = 4;
+    drawer.options.max_atlas_layers = 4; // The growth cap, below the device limit.
     const overflow: api.Upload = .{ .atlas = 11, .x = 0, .y = 0, .w = 8, .h = 8, .pixels = &full_page };
     try std.testing.expectError(error.AtlasCapacity, drawer.render(target, .{
         .text = .{ .engine = engine, .uploads = &.{ overflow, existing_update } },

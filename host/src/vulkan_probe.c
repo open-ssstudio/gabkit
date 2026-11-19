@@ -37,6 +37,15 @@ int gk_vulkan_rank_devices(const GkVulkanCandidate *devices, size_t count)
     return modern < 0 ? 0 : (legacy >= modern ? -1 : 1);
 }
 
+// SDL 3.4 ranks a driver layered over another API (Dozen on WSL) as a conformant virtual GPU.
+void gk_vulkan_apply_layered(GkVulkanCandidate *candidate, uint32_t underlying_api)
+{
+    if (underlying_api != VK_LAYERED_DRIVER_UNDERLYING_API_NONE_MSFT) {
+        candidate->type = VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU;
+        candidate->conformant = true;
+    }
+}
+
 static void check_extensions(VkInstance instance, PFN_vkGetInstanceProcAddr get_proc,
                              VkPhysicalDevice device, GkVulkanCandidate *candidate)
 {
@@ -55,23 +64,40 @@ static void check_extensions(VkInstance instance, PFN_vkGetInstanceProcAddr get_
     bool swapchain = false;
     bool maintenance = false;
     bool driver_properties = false;
+    bool layered_driver = false;
     if (enumerate(device, NULL, &count, extensions) == VK_SUCCESS) {
         for (uint32_t i = 0; i < count; ++i) {
             const char *name = extensions[i].extensionName;
             swapchain |= SDL_strcmp(name, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0;
             maintenance |= SDL_strcmp(name, VK_KHR_MAINTENANCE_1_EXTENSION_NAME) == 0;
             driver_properties |= SDL_strcmp(name, VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME) == 0;
+            layered_driver |= SDL_strcmp(name, VK_MSFT_LAYERED_DRIVER_EXTENSION_NAME) == 0;
         }
     }
     SDL_free(extensions);
     candidate->feature_capable = swapchain && maintenance;
-    if (candidate->feature_capable && driver_properties) {
-        PFN_vkGetPhysicalDeviceProperties2 properties =
-            (PFN_vkGetPhysicalDeviceProperties2)get_proc(instance, "vkGetPhysicalDeviceProperties2");
-        VkPhysicalDeviceDriverProperties driver = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES };
-        VkPhysicalDeviceProperties2 p = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &driver };
-        properties(device, &p);
+    if (!candidate->feature_capable || !(driver_properties || layered_driver)) {
+        return;
+    }
+    PFN_vkGetPhysicalDeviceProperties2 properties =
+        (PFN_vkGetPhysicalDeviceProperties2)get_proc(instance, "vkGetPhysicalDeviceProperties2");
+    VkPhysicalDeviceDriverProperties driver = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES };
+    VkPhysicalDeviceLayeredDriverPropertiesMSFT layered = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LAYERED_DRIVER_PROPERTIES_MSFT };
+    VkPhysicalDeviceProperties2 p = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+    void **next = &p.pNext;
+    if (driver_properties) {
+        *next = &driver;
+        next = &driver.pNext;
+    }
+    if (layered_driver) {
+        *next = &layered;
+    }
+    properties(device, &p);
+    if (driver_properties) {
         candidate->conformant = driver.conformanceVersion.major >= 1;
+    }
+    if (layered_driver) {
+        gk_vulkan_apply_layered(candidate, (uint32_t)layered.underlyingAPI);
     }
 }
 
@@ -141,7 +167,9 @@ static GkVulkanDevices *probe(PFN_vkGetInstanceProcAddr get_proc)
     if (enumerate(instance, &count, NULL) == VK_SUCCESS && count && count <= (SIZE_MAX - sizeof(*result)) / sizeof(GkVulkanCandidate)) {
         VkPhysicalDevice *devices = SDL_calloc(count, sizeof(*devices));
         result = SDL_malloc(sizeof(*result) + (size_t)count * sizeof(GkVulkanCandidate));
-        if (devices && result && enumerate(instance, &count, devices) == VK_SUCCESS) {
+        VkResult listed = devices && result ? enumerate(instance, &count, devices) : VK_ERROR_OUT_OF_HOST_MEMORY;
+        // SDL keeps the returned devices on VK_INCOMPLETE; so does the probe.
+        if (listed == VK_SUCCESS || listed == VK_INCOMPLETE) {
             result->count = count;
             for (uint32_t i = 0; i < count; ++i) {
                 VkPhysicalDeviceProperties p;
