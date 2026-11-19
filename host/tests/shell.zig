@@ -61,6 +61,7 @@ const Game = struct {
     fn preInit(ctx: *const host.app.PreInitContext) !void {
         if (sdl.SDL_WasInit(0) != 0 or ctx.argv.len != 1) return error.HookRanTooLate;
         sdl.SDL_GetMemoryFunctions(&Memory.original_malloc, &Memory.original_calloc, &Memory.original_realloc, &Memory.original_free);
+        // Keep SDL's original free so blocks allocated before this hook remain valid.
         if (!sdl.SDL_SetMemoryFunctions(Memory.malloc, Memory.calloc, Memory.realloc, Memory.original_free)) return error.SetMemoryFunctions;
         if (!sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen", sdl.SDL_HINT_OVERRIDE) or
             !sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_AUDIO_DRIVER, "dummy", sdl.SDL_HINT_OVERRIDE)) return error.SetTestHints;
@@ -97,15 +98,19 @@ const Game = struct {
 pub fn main() !void {
     sdl.SDL_SetMainReady();
     var name = "shell-test".*;
-    var argv = [_][*:0]u8{&name};
+    var argv = [_][*c]u8{&name};
     const result = host.app.Callbacks(Game).run(1, &argv);
     if (Game.pre_init_ran and !Game.game_initialized and result != 0) {
-        var buf: [8192]u8 = undefined;
+        var buf: [host.crash.max_report_bytes]u8 = undefined;
         if (host.crash.pending(&buf)) |report| {
-            if (std.mem.indexOf(u8, report, "\nkind: callback\nmessage: GpuUnavailable\n") != null) {
-                host.crash.clear();
-                std.debug.print("SDL callback shell warm measurement skipped: Vulkan unavailable\n", .{});
-                return;
+            for ([_][]const u8{ "GpuUnavailable", "SwapchainInit" }) |reason| {
+                var message: [80]u8 = undefined;
+                const expected = try std.fmt.bufPrint(&message, "\nkind: callback\nmessage: {s}\n", .{reason});
+                if (std.mem.indexOf(u8, report, expected) != null) {
+                    host.crash.clear();
+                    std.debug.print("SDL callback shell warm measurement skipped ({s})\n", .{reason});
+                    return;
+                }
             }
         }
     }

@@ -7,16 +7,25 @@ const io = std.Io.Threaded.global_single_threaded.io();
 const log_count = 16;
 const line_bytes = 192;
 const trace_count = 32;
+const module_capacity = 24;
+const build_id_missing = "unavailable";
+pub const max_report_bytes = 16 * 1024;
 const elf_signals = builtin.os.tag == .linux;
 const Line = struct { bytes: [line_bytes]u8 = undefined, len: usize = 0 };
 
 var path: [std.fs.max_path_bytes:0]u8 = undefined;
+var temp_path: [std.fs.max_path_bytes:0]u8 = undefined;
 var path_len: usize = 0;
 var header: [512]u8 = undefined;
 var header_len: usize = 0;
-var output: [8192]u8 = undefined;
+var output: [max_report_bytes]u8 = undefined;
+var modules: [module_capacity]Image = undefined;
+var module_count: usize = 0;
+var modules_truncated = false;
+var main_image: Image = .{};
 var enabled: std.atomic.Value(bool) = .init(false);
-var claimed: std.atomic.Value(bool) = .init(false);
+// Positive values identify the writer. -1 means the report attempt finished.
+var writer: std.atomic.Value(i32) = .init(0);
 var log_lock: std.atomic.Value(bool) = .init(false);
 var lines: [log_count]Line = @splat(.{});
 var next_line: usize = 0;
@@ -49,20 +58,30 @@ pub fn init(org: [:0]const u8, app: [:0]const u8, version: []const u8) !void {
     try std.Io.Dir.cwd().createDirPath(io, dir);
     const suffix = "/last.txt";
     if (dir.len + suffix.len >= path.len) return error.NameTooLong;
+    @memcpy(temp_path[0..dir.len], dir);
+    @memcpy(temp_path[dir.len..][0..suffix.len], "/last.tmp");
     @memcpy(path[dir.len..][0..suffix.len], suffix);
     path_len = dir.len + suffix.len;
     path[path_len] = 0;
+    temp_path[path_len] = 0;
 
-    var image: Image = .{};
-    if (elf_signals) _ = std.c.dl_iterate_phdr(findImage, &image);
-    if (builtin.os.tag.isDarwin()) image.base = @bitCast(std.c._dyld_get_image_vmaddr_slide(0));
-    if (builtin.os.tag == .windows) image.base = @intFromPtr(std.os.windows.peb().ImageBaseAddress);
+    main_image = .{};
+    module_count = 0;
+    modules_truncated = false;
+    if (elf_signals) {
+        var exe: [std.fs.max_path_bytes]u8 = undefined;
+        const len = std.Io.Dir.cwd().readLink(io, "/proc/self/exe", &exe) catch 0;
+        var exe_name: []const u8 = if (len == 0) "<executable>" else exe[0..len];
+        _ = std.c.dl_iterate_phdr(collectImage, @ptrCast(&exe_name));
+    }
+    if (builtin.os.tag.isDarwin()) main_image.base = @bitCast(std.c._dyld_get_image_vmaddr_slide(0));
+    if (builtin.os.tag == .windows) main_image.base = @intFromPtr(std.os.windows.peb().ImageBaseAddress);
     var version_line: [256]u8 = undefined;
     const version_bytes = singleLine(&version_line, version);
-    header_len = (try std.fmt.bufPrint(&header, "GabKit crash report v1\nbuild-id: {s}\nload-base: 0x{x}\nos: {s}\narch: {s}\nabi: {s}\napp-version: {s}\n", .{ image.id[0..image.id_len], image.base, @tagName(builtin.os.tag), @tagName(builtin.cpu.arch), @tagName(builtin.abi), version_bytes })).len;
+    header_len = (try std.fmt.bufPrint(&header, "GabKit crash report v2\nbuild-id: {s}\nload-base: 0x{x}\nos: {s}\narch: {s}\nabi: {s}\napp-version: {s}\n", .{ main_image.buildId(), main_image.base, @tagName(builtin.os.tag), @tagName(builtin.cpu.arch), @tagName(builtin.abi), version_bytes })).len;
     lines = @splat(.{});
     next_line = 0;
-    claimed.store(false, .release);
+    writer.store(0, .release);
     sdl.SDL_GetLogOutputFunction(&previous_log, &previous_log_data);
     sdl.SDL_SetLogOutputFunction(captureLog, null);
     errdefer sdl.SDL_SetLogOutputFunction(previous_log, previous_log_data);
@@ -119,14 +138,15 @@ noinline fn onPanic(message: []const u8, first: ?usize) noreturn {
 }
 
 noinline fn recordStack(kind: []const u8, message: []const u8, first: usize) void {
-    if (!claim()) return;
+    if (!claim(if (elf_signals) linux.gettid() else 1)) return;
+    defer writer.store(-1, .release);
     var addresses: [trace_count]usize = undefined;
     const trace = std.debug.captureCurrentStackTrace(.{ .first_address = first }, &addresses);
     record(kind, message, null, if (trace.return_addresses.len != 0) trace.return_addresses else &.{first});
 }
 
-fn claim() bool {
-    return enabled.load(.acquire) and !claimed.swap(true, .acq_rel);
+fn claim(thread: i32) bool {
+    return enabled.load(.acquire) and writer.cmpxchgStrong(0, thread, .acq_rel, .acquire) == null;
 }
 
 const Report = struct {
@@ -161,9 +181,32 @@ fn record(kind: []const u8, message: []const u8, fault: ?usize, stack: []const u
         report.append("\nfault-address: ");
         report.hex(addr);
     }
-    report.append("\nstack:\n");
+    report.append("\nmodules:\n");
+    for (modules[0..module_count], 0..) |*image, i| {
+        report.hex(i);
+        report.append(" ");
+        report.hex(image.start);
+        report.append(" ");
+        report.hex(image.end);
+        report.append(" ");
+        report.hex(image.base);
+        report.append(" ");
+        report.append(image.buildId());
+        report.append(" ");
+        report.append(image.name[0..image.name_len]);
+        report.append("\n");
+    }
+    if (modules_truncated) report.append("(module table truncated)\n");
+    report.append("stack:\n");
     for (stack) |addr| {
         report.hex(addr);
+        report.append(" ");
+        for (modules[0..module_count], 0..) |*image, i| {
+            if (addr >= image.start and addr < image.end) {
+                report.hex(i);
+                break;
+            }
+        } else report.append("?");
         report.append("\n");
     }
     report.append("logs:\n");
@@ -178,39 +221,80 @@ fn record(kind: []const u8, message: []const u8, fault: ?usize, stack: []const u
     }
 
     if (elf_signals) {
-        const fd = std.c.open(path[0..path_len :0], .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = true }, @as(c_uint, 0o600));
+        const fd = std.c.open(temp_path[0..path_len :0], .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = true }, @as(c_uint, 0o600));
         if (fd < 0) return;
         var offset: usize = 0;
         while (offset < report.len) {
             const n = std.c.write(fd, output[offset..].ptr, report.len - offset);
+            if (n < 0 and std.c.errno(n) == .INTR) continue;
             if (n <= 0) break;
             offset += @intCast(n);
         }
-        _ = std.c.close(fd);
+        if (std.c.close(fd) == 0 and offset == report.len) _ = std.c.rename(&temp_path, &path);
     } else {
-        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path[0..path_len], .data = output[0..report.len] }) catch {};
+        const dir = std.Io.Dir.cwd();
+        dir.writeFile(io, .{ .sub_path = temp_path[0..path_len], .data = output[0..report.len] }) catch return;
+        dir.rename(temp_path[0..path_len], dir, path[0..path_len], io) catch {};
     }
 }
 
 const Image = struct {
     base: usize = 0,
-    id: [128]u8 = "unavailable".* ++ @as([117]u8, @splat(0)),
-    id_len: usize = "unavailable".len,
+    start: usize = std.math.maxInt(usize),
+    end: usize = 0,
+    id: [128]u8 = undefined,
+    id_len: usize = 0,
+    name: [192]u8 = undefined,
+    name_len: usize = 0,
+
+    fn buildId(image: *const Image) []const u8 {
+        return if (image.id_len != 0) image.id[0..image.id_len] else build_id_missing;
+    }
 };
 
-fn findImage(info: *std.c.dl_phdr_info, _: usize, data: ?*anyopaque) callconv(.c) c_int {
-    const image: *Image = @ptrCast(@alignCast(data.?));
+fn collectImage(info: *std.c.dl_phdr_info, _: usize, data: ?*anyopaque) callconv(.c) c_int {
     const headers = info.phdr[0..info.phnum];
-    const anchor = @intFromPtr(&findImage);
+    var image: Image = .{ .base = info.addr };
+    var is_main = false;
+    const anchor = @intFromPtr(&collectImage);
     for (headers) |ph| {
-        if (ph.type != .LOAD or !ph.flags.X) continue;
+        if (ph.type != .LOAD or ph.memsz == 0) continue;
         const start = info.addr + ph.vaddr;
-        if (anchor >= start and anchor - start < ph.memsz) break;
-    } else return 0;
-    image.base = info.addr;
+        image.start = @min(image.start, start);
+        image.end = @max(image.end, start + ph.memsz);
+        if (ph.flags.X and anchor >= start and anchor - start < ph.memsz) is_main = true;
+    }
+    if (image.end <= image.start) return 0;
+    if (module_count == modules.len and !is_main) {
+        modules_truncated = true;
+        return 0;
+    }
+
+    const exe_name: *const []const u8 = @ptrCast(@alignCast(data.?));
+    const loaded_name = if (info.name) |name| std.mem.span(name) else "";
+    image.name_len = singleLine(&image.name, if (loaded_name.len != 0) loaded_name else exe_name.*).len;
+    findBuildId(&image, headers);
+    if (is_main) main_image = image;
+    if (module_count == modules.len) {
+        // Keep the app image even when the loader enumerates it late.
+        modules_truncated = true;
+        modules[modules.len - 1] = image;
+    } else {
+        modules[module_count] = image;
+        module_count += 1;
+    }
+    return 0;
+}
+
+fn findBuildId(image: *Image, headers: []const std.elf.ElfN.Phdr) void {
     for (headers) |ph| {
         if (ph.type != .NOTE or ph.filesz == 0) continue;
-        const ptr: [*]const u8 = @ptrFromInt(info.addr + ph.vaddr);
+        for (headers) |load| {
+            if (load.type != .LOAD or !load.flags.R or ph.vaddr < load.vaddr) continue;
+            const offset = ph.vaddr - load.vaddr;
+            if (offset <= load.filesz and ph.filesz <= load.filesz - offset) break;
+        } else continue;
+        const ptr: [*]const u8 = @ptrFromInt(image.base + ph.vaddr);
         var notes = ptr[0..ph.filesz];
         while (notes.len >= 12) {
             const endian = builtin.cpu.arch.endian();
@@ -221,27 +305,27 @@ fn findImage(info: *std.c.dl_phdr_info, _: usize, data: ?*anyopaque) callconv(.c
             if (name_len > notes.len) break;
             const desc_start = std.mem.alignForward(usize, name_len, 4);
             if (desc_start > notes.len or desc_len > notes.len - desc_start) break;
-            if (tag == 3 and std.mem.eql(u8, notes[0..name_len], "GNU\x00") and desc_len > 0 and desc_len <= image.id.len / 2) {
+            if (tag == std.elf.NT_GNU_BUILD_ID and std.mem.eql(u8, notes[0..name_len], "GNU\x00") and desc_len > 0 and desc_len <= image.id.len / 2) {
                 const digits = "0123456789abcdef";
                 for (notes[desc_start..][0..desc_len], 0..) |byte, i| {
                     image.id[i * 2] = digits[byte >> 4];
                     image.id[i * 2 + 1] = digits[byte & 15];
                 }
                 image.id_len = desc_len * 2;
-                return 1;
+                return;
             }
             const next = std.mem.alignForward(usize, desc_start + desc_len, 4);
             if (next > notes.len) break;
             notes = notes[next..];
         }
     }
-    return 1;
 }
 
 const Signals = struct {
     const signals: []const std.c.SIG = &.{ .SEGV, .BUS, .ILL, .FPE, .ABRT };
     var previous: [signals.len]std.c.Sigaction = undefined;
     var installed: usize = 0;
+    var handoff_thread: std.atomic.Value(linux.pid_t) = .init(0);
     var old_stack: linux.stack_t = undefined;
     var alternate: [64 * 1024]u8 align(16) = undefined;
     var stack_installed = false;
@@ -253,6 +337,7 @@ const Signals = struct {
     extern "c" fn pthread_attr_getstack(*const std.c.pthread_attr_t, *?*anyopaque, *usize) c_int;
 
     fn install() !void {
+        handoff_thread.store(0, .release);
         var attr: std.c.pthread_attr_t = undefined;
         if (pthread_getattr_np(std.c.pthread_self(), &attr) == 0) {
             defer _ = std.c.pthread_attr_destroy(&attr);
@@ -274,7 +359,7 @@ const Signals = struct {
         const action: std.c.Sigaction = .{
             .handler = .{ .sigaction = handle },
             .mask = mask,
-            .flags = linux.SA.SIGINFO | linux.SA.ONSTACK | linux.SA.RESETHAND,
+            .flags = linux.SA.SIGINFO | linux.SA.ONSTACK,
         };
         for (signals, &previous) |sig, *old| {
             if (std.c.sigaction(sig, &action, old) != 0) return error.CrashSignalHandler;
@@ -291,10 +376,24 @@ const Signals = struct {
     }
 
     fn handle(sig: std.c.SIG, info: *const std.c.siginfo_t, ctx: ?*anyopaque) callconv(.c) void {
-        if (claim()) {
+        const thread = linux.gettid();
+        const pause: std.c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
+        if (handoff_thread.cmpxchgStrong(0, thread, .acq_rel, .acquire)) |owner| {
+            // Let the original thread reach the native crash handler first. That
+            // handler can in turn raise a fatal signal on the same thread.
+            if (owner != thread) {
+                // If this fault interrupted report writing, the handoff thread
+                // must proceed without waiting for the abandoned temporary file.
+                _ = writer.cmpxchgStrong(thread, -1, .acq_rel, .acquire);
+                while (true) _ = std.c.nanosleep(&pause, null);
+            }
+        }
+        const synchronous = info.code > 0 and sig != .ABRT;
+        const writes_report = claim(thread);
+        if (writes_report) {
             var addresses: [trace_count]usize = undefined;
             const count = signalTrace(ctx, &addresses);
-            const fault = if (info.code > 0 and sig != .ABRT) @intFromPtr(info.fields.sigfault.addr) else null;
+            const fault = if (synchronous) @intFromPtr(info.fields.sigfault.addr) else null;
             record("signal", switch (sig) {
                 .SEGV => "SIGSEGV",
                 .BUS => "SIGBUS",
@@ -303,16 +402,33 @@ const Signals = struct {
                 .ABRT => "SIGABRT",
                 else => "unknown",
             }, fault, addresses[0..count]);
+        } else {
+            while (true) {
+                const owner = writer.load(.acquire);
+                // A fault during this thread's panic reporting cannot wait for itself.
+                if (owner <= 0 or owner == thread) break;
+                _ = std.c.nanosleep(&pause, null);
+            }
         }
-        // SA_RESETHAND already restored the default disposition. The signal is
-        // blocked until this handler returns, so delivery resumes on this thread.
-        if (std.c.raise(@fromBackingInt(@intCast(@backingInt(sig)))) != 0) std.c._exit(128 + @as(c_int, @intCast(@backingInt(sig))));
+
+        for (signals, &previous) |caught, *old| {
+            if (sig != caught) continue;
+            if (std.c.sigaction(sig, old, null) != 0) exitForSignal(sig);
+            break;
+        }
+        // Re-fault with the original context so native crash handlers see the real PC.
+        if (!synchronous and std.c.raise(sig) != 0) exitForSignal(sig);
+        if (writes_report) writer.store(-1, .release);
+    }
+
+    fn exitForSignal(sig: std.c.SIG) noreturn {
+        std.c._exit(128 + @as(c_int, @intCast(@backingInt(sig))));
     }
 
     fn signalTrace(ctx: ?*anyopaque, out: *[trace_count]usize) usize {
         const ptr = ctx orelse return 0;
         // The kernel signal frame uses these prefixes on both glibc and Bionic.
-        const pc, const sp, var fp = switch (builtin.cpu.arch) {
+        const pc, const sp, var fp, const lr = switch (builtin.cpu.arch) {
             .x86_64 => blk: {
                 const Context = extern struct {
                     flags: usize,
@@ -321,7 +437,7 @@ const Signals = struct {
                     registers: [17]usize,
                 };
                 const u: *const Context = @ptrCast(@alignCast(ptr));
-                break :blk .{ u.registers[16], u.registers[15], u.registers[10] };
+                break :blk .{ u.registers[16], u.registers[15], u.registers[10], 0 };
             },
             .aarch64 => blk: {
                 const Context = extern struct {
@@ -335,20 +451,28 @@ const Signals = struct {
                     pc: usize,
                 };
                 const u: *const Context = @ptrCast(@alignCast(ptr));
-                break :blk .{ u.pc, u.sp, u.x[29] };
+                break :blk .{ u.pc, u.sp, u.x[29], u.x[30] };
             },
             else => return 0,
         };
         out[0] = pc;
         var count: usize = 1;
+        if (lr != 0) {
+            out[count] = lr;
+            count += 1;
+        }
         if (linux.gettid() != stack_thread or sp < stack_low or sp >= stack_high) return count;
+        var skip_lr_duplicate = lr != 0;
         while (count < out.len and fp >= sp and fp <= stack_high - 2 * @sizeOf(usize) and fp % @alignOf(usize) == 0) {
             const frame: *const volatile [2]usize = @ptrFromInt(fp);
             const next = frame[0];
             const ra = frame[1];
             if (ra == 0) break;
-            out[count] = ra;
-            count += 1;
+            if (!skip_lr_duplicate or lr != ra) {
+                out[count] = ra;
+                count += 1;
+            }
+            skip_lr_duplicate = false;
             if (next <= fp) break;
             fp = next;
         }

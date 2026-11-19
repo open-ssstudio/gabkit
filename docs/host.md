@@ -61,29 +61,40 @@ forwards this declaration from the game module. On desktop Linux, set the execut
 `root_module.omit_frame_pointer = false` on game modules for a longer fatal-signal trace. The Android
 helper applies these settings to its linked app.
 
-The first failure during a run writes `crash/last.txt` beneath `SDL_GetPrefPath(org, app)`. The shell resolves
-this path at startup. In game init, `host.crash.pending(&buf)` returns the full report in the supplied buffer,
-or null if it is missing, unreadable, or larger than the buffer. Reserve 8192 bytes to read any report.
+The first failure during a run writes `crash/last.tmp` beneath `SDL_GetPrefPath(org, app)` and renames it to
+`last.txt` after the write completes. The shell resolves these paths at startup. In game init,
+`host.crash.pending(&buf)` returns the full report in the supplied buffer, or null if it is missing,
+unreadable, or larger than the buffer. Reserve `host.crash.max_report_bytes` bytes to read any report.
 Call `host.crash.clear()` after consuming it. SDL log output feeds the ring automatically. A custom logger
 can call `host.crash.log(line)`.
 
-The plain-text v1 report includes GNU build ID, ELF load bias (`load-base`, zero for fixed-address executables),
-OS, CPU, ABI, app version, failure kind and message, and a fault address when the kernel supplies one. The
-`stack` section contains raw hexadecimal addresses, with the faulting instruction first for signals. The
-`logs` section holds up to 16 recent lines, truncated to 192 bytes each. A concurrent log write can leave
-the log section empty. Panics and callback errors capture a Zig stack trace on a best-effort basis.
-Linux and Android handle SIGSEGV, SIGBUS, SIGILL, SIGFPE and SIGABRT, then re-raise the signal with its default
-disposition. Signal stack capture uses x86_64 and arm64 registers and walks frame pointers on the app thread.
-On other threads it records the interrupted instruction on those architectures. Windows and macOS report
-panics and callback errors. Native exception and signal capture on those platforms is deferred. GNU build
-IDs are available on ELF images that emit them. The reporter cannot capture OS OOM kills or Android ANRs.
+The plain-text v2 report includes the app image's GNU build ID and ELF load bias (`load-base`, zero for
+fixed-address executables), OS, CPU, ABI, app version, failure kind and message, and a fault address when
+the kernel supplies one. On Windows, `load-base` is the PE image base. On macOS, it is the Mach-O slide.
+On ELF hosts, `modules` lists images loaded at startup, with the module index, mapped start, exclusive
+end, load bias, build ID and name on each line. The table holds up to 24 images and has a truncation marker
+if additional images were found. Image names are limited to 192 escaped bytes. GNU build IDs are available
+for images that emit them. Text fields use `\xNN` escapes for non-ASCII bytes, backslashes and control characters.
 
-Match the build ID to the unstripped library in the H2 symbols directory. With the report's load bias
-as the adjustment, pass a raw address to `llvm-symbolizer --obj <symbols>/<abi>/libmain.so --adjust-vma=<load-base> <address>`.
-For an `ndk-stack` input, use an Android tombstone and `ndk-stack -sym <symbols>/<abi>`. For a return
-address at a function boundary, symbolize the preceding instruction. Addresses in other modules need
-that module's symbols and load bias. On Windows, `load-base` is the PE image base. On macOS,
-it is the Mach-O slide. Text fields use `\xNN` escapes for non-ASCII bytes, backslashes and control characters.
+The `stack` section lists each raw hexadecimal address followed by its module index or `?` if the module
+is unknown. Signal traces start with the interrupted instruction on x86_64 and arm64, followed by the link
+register on arm64. The app thread also walks frame pointers. Panics and callback errors capture a Zig stack
+trace on a best-effort basis. The `logs` section holds up to 16 recent lines, truncated to 192 bytes each.
+A concurrent log write can leave the log section empty.
+
+Linux and Android capture SIGSEGV, SIGBUS, SIGILL, SIGFPE and SIGABRT. The first faulting thread writes
+the report and hands off to the prior signal action. It returns for synchronous faults so the instruction
+faults again with its original context, and raises SIGABRT and asynchronously sent signals again. This
+lets Zig's desktop debug handler print its trace and lets Android's native crash handler produce tombstones.
+The capture path assumes the prior action terminates the process. Concurrent fatal handlers on other
+threads wait for termination. Windows and macOS report panics and callback errors. The reporter cannot capture
+OS OOM kills or Android ANRs.
+
+Match each frame's module build ID to its unstripped symbols. Run
+`llvm-symbolizer --obj <module> --adjust-vma=<base> <address>` with that module's load bias from the table.
+For the Android app image, use `<symbols>/<abi>/libmain.so` from the H2 symbols directory. For a return
+address at a function boundary, symbolize the preceding instruction. Android tombstones can also be
+decoded with `ndk-stack -sym <symbols>/<abi>`.
 
 ## Pre-init
 
@@ -91,6 +102,9 @@ Set `Config.pre_init` to a function accepting `*const host.app.PreInitContext` t
 the host makes its first SDL calls. The context supplies the config and command-line arguments. The hook
 can install `SDL_SetMemoryFunctions`, register a log callback, or set hints. An error stops startup.
 `Config.init_flags` requests extra SDL subsystems through `SDL_Init(SDL_INIT_VIDEO | config.init_flags)`.
+On Android, SDL's `nativeSetupJNI` can allocate with libc `malloc` before the hook, and `nativeQuit` can
+free those blocks through the installed callbacks. Wrap SDL's original allocation functions. A custom
+`free` must accept libc blocks, as the fixture's counting wrappers do.
 
 ## Assets
 
@@ -164,8 +178,8 @@ It covers offscreen drawing and skips if a Vulkan or Metal device is unavailable
 fixture separately installs counting SDL allocators through `pre_init`, requests dummy audio, and runs
 the real app loop with offscreen video. In a measured run it recorded 669 startup allocation calls
 (242,523 requested bytes) and zero calls and bytes over 64 warm frames. Startup totals depend on the SDL
-backend and environment. The warm measurement skips when Vulkan is unavailable. Swapchain presentation
-is outside these allocation measurements.
+backend and environment. The warm measurement skips when Vulkan is unavailable or the device cannot
+claim the offscreen window's swapchain. Swapchain presentation is outside these allocation measurements.
 
 ## Build and tools
 

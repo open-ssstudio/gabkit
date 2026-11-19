@@ -37,10 +37,18 @@ pub fn build(b: *std.Build) void {
         crash_child.use_llvm = true;
         crash_child.pie = true;
         crash_child.root_module.omit_frame_pointer = false;
-        const crashes = b.addSystemCommand(&.{"python3"});
-        crashes.addFileArg(b.path("tests/crash.py"));
+        const runner = b.addExecutable(.{
+            .name = "crash-test",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tests/crash.zig"),
+                .target = debug.host.resolved_target.?,
+                .optimize = .debug,
+                .link_libc = true,
+            }),
+        });
+        const crashes = b.addRunArtifact(runner);
         crashes.addArtifactArg(crash_child);
-        crashes.addDirectoryArg(b.path("artifacts"));
+        crashes.addArg("artifacts");
         crashes.stdio = .inherit;
         b.step("test-crash", "Check crash reports from child processes").dependOn(&crashes.step);
         test_step.dependOn(&crashes.step);

@@ -15,14 +15,14 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const mode = args[1];
     if (std.mem.eql(u8, mode, "callback")) {
-        var argv = [_][*:0]u8{@constCast(args[0].ptr)};
+        var argv = [_][*c]u8{@constCast(args[0].ptr)};
         std.process.exit(@intCast(host.app.Callbacks(FailingGame).run(1, &argv)));
     }
     const cfg = FailingGame.config;
     try host.crash.init(cfg.org, cfg.title, cfg.app_version);
     defer host.crash.deinit();
     if (std.mem.eql(u8, mode, "pending")) {
-        var buf: [8192]u8 = undefined;
+        var buf: [host.crash.max_report_bytes]u8 = undefined;
         const bytes = host.crash.pending(&buf) orelse return error.MissingReport;
         if (host.crash.pending(buf[0 .. bytes.len - 1]) != null) return error.TruncatedReport;
         try std.Io.File.stdout().writeStreamingAll(init.io, bytes);
@@ -36,6 +36,7 @@ pub fn main(init: std.process.Init) !void {
     }
     if (std.mem.eql(u8, mode, "panic")) @panic("fixture panic\nstack:");
     if (std.mem.eql(u8, mode, "segfault")) fault(0x1234);
+    if (std.mem.eql(u8, mode, "abort")) std.c.abort();
     return error.UnexpectedMode;
 }
 
