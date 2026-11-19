@@ -116,17 +116,27 @@ pub const Style = struct {
 };
 
 pub const Catalog = struct {
-    version: u32 = 1,
+    version: u32 = 2,
+    binding_hash: u64,
     styles: []const Style,
 
     pub fn parse(options: std.zon.parse.Options) !Catalog {
         const catalog = try std.zon.parse.fromSlice(Catalog, options);
-        if (catalog.version != 1) return error.FontCatalogVersion;
+        if (catalog.version != 2) return error.FontCatalogVersion;
         return catalog;
     }
 
+    pub fn validate(catalog: Catalog, a: Allocator, project: @import("host.zig").Project) !void {
+        if (catalog.binding_hash != project.content_hash) return error.StaleFontCatalog;
+        var names = try collectStyleNames(a, project.model);
+        defer names.deinit(a);
+        for (catalog.styles) |style| _ = names.swapRemove(style.name);
+        if (names.count() != 0) return error.UnresolvedFontStyles;
+    }
+
     /// FontAsset paths and bytes must outlive the returned engine. The engine copies the styles.
-    pub fn createEngine(catalog: Catalog, comptime shaped: type, a: Allocator, assets: []const shaped.FontAsset, options: shaped.Options) !shaped.Engine {
+    pub fn createEngine(catalog: Catalog, comptime shaped: type, a: Allocator, project: @import("host.zig").Project, assets: []const shaped.FontAsset, options: shaped.Options) !shaped.Engine {
+        try catalog.validate(a, project);
         var config = options;
         config.assets = assets;
         config.font_root = "";
@@ -157,3 +167,22 @@ pub const Catalog = struct {
         return engine;
     }
 };
+
+pub fn collectStyleNames(a: Allocator, model: @import("uib.zig").Model) Allocator.Error!std.StringArrayHashMapUnmanaged(void) {
+    var names: std.StringArrayHashMapUnmanaged(void) = .empty;
+    errdefer names.deinit(a);
+    for (model.nodes) |node| {
+        if (node.local.text) |t| try names.put(a, t.style, {});
+        try collectPatches(a, &names, node.local.overrides);
+    }
+    for (model.documents) |doc| for (doc.states) |group| for (group.states) |state| {
+        try collectPatches(a, &names, state.set);
+    };
+    return names;
+}
+
+fn collectPatches(a: Allocator, names: *std.StringArrayHashMapUnmanaged(void), patches: []const schema.Patch) Allocator.Error!void {
+    for (patches) |patch| if (patch.prop == .style) {
+        try names.put(a, patch.value.string, {});
+    };
+}

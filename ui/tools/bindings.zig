@@ -60,12 +60,12 @@ pub fn generate(a: Allocator, model: ui.uib.Model, hash: u64) ![]const u8 {
 
 fn writeNode(a: Allocator, w: *Writer, t: *const ui.tree.Tree, id: ui.host.Id, path: []const u8) (Allocator.Error || Writer.Error)!void {
     const node = &t.nodes[id];
-    var mask: u64 = 0;
+    try w.print("            pub fn {f}(self: Self) ui.host.TypedNode(&.{{", .{std.zig.fmtId(if (path.len == 0) "/" else path)});
     for (std.enums.values(ui.schema.Property)) |prop| {
-        if (prop == .font_file) continue;
-        if (prop == .gap or ui.schema.property(node.p, prop) != null) mask |= @as(u64, 1) << @backingInt(prop);
+        if (prop == .font_file or ui.schema.property(node.p, prop) == null) continue;
+        try w.print(" .{s},", .{@tagName(prop)});
     }
-    try w.print("            pub fn {f}(self: Self) ui.host.TypedNode(0x{x}, struct {{\n", .{ std.zig.fmtId(if (path.len == 0) "/" else path), mask });
+    try w.writeAll(" }, struct {\n");
     try writeStates(a, w, t.model, node.state_doc);
     try w.print("            }}) {{\n                return .{{ .screen = self.screen, .id = self.base + {d} }};\n            }}\n", .{id});
     var child = node.first;

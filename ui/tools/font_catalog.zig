@@ -17,15 +17,9 @@ pub fn readMap(init: std.process.Init, path: []const u8, err: *std.Io.Writer) !u
     };
 }
 
-pub fn collect(a: Allocator, model: ui.uib.Model, map: ui.fonts.Map, diagnostic: *std.Io.Writer) !ui.fonts.Catalog {
-    var names: std.StringArrayHashMapUnmanaged(void) = .empty;
-    for (model.nodes) |node| {
-        if (node.local.text) |t| try names.put(a, t.style, {});
-        try collectPatches(a, &names, node.local.overrides);
-    }
-    for (model.documents) |doc| for (doc.states) |group| for (group.states) |state| {
-        try collectPatches(a, &names, state.set);
-    };
+pub fn collect(a: Allocator, model: ui.uib.Model, map: ui.fonts.Map, binding_hash: u64, diagnostic: *std.Io.Writer) !ui.fonts.Catalog {
+    var names = try ui.fonts.collectStyleNames(a, model);
+    defer names.deinit(a);
 
     var missing = false;
     var styles: std.ArrayList(ui.fonts.Style) = .empty;
@@ -41,11 +35,5 @@ pub fn collect(a: Allocator, model: ui.uib.Model, map: ui.fonts.Map, diagnostic:
         try styles.append(a, style);
     }
     if (missing) return error.UnresolvedFontStyles;
-    return .{ .styles = styles.items };
-}
-
-fn collectPatches(a: Allocator, names: *std.StringArrayHashMapUnmanaged(void), patches: []const ui.schema.Patch) !void {
-    for (patches) |patch| if (patch.prop == .style) {
-        try names.put(a, patch.value.string, {});
-    };
+    return .{ .binding_hash = binding_hash, .styles = styles.items };
 }

@@ -5,8 +5,6 @@ const bindings = @import("host_bindings");
 const a = std.testing.allocator;
 
 test "Zig host shapes text, adds twenty typed rows, picks and reads a node" {
-    var project = try ui.Project.load(a, @embedFile("host.uib"));
-    defer project.deinit();
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     var diag: std.zon.parse.Diagnostics = undefined;
@@ -16,8 +14,14 @@ test "Zig host shapes text, adds twenty typed rows, picks and reads a node" {
         .source = @embedFile("host.fonts.zon"),
         .diagnostics = &diag,
     });
-    try std.testing.expectError(error.MissingFontAsset, catalog.createEngine(shaped, a, &.{}, .{}));
-    var engine = try catalog.createEngine(shaped, a, shaped.bundled_assets, .{});
+    const blob = @embedFile("host.uib");
+    var project = try ui.Project.loadWithCatalog(a, blob, catalog);
+    defer project.deinit();
+    var incomplete = catalog;
+    incomplete.styles = &.{};
+    try std.testing.expectError(error.UnresolvedFontStyles, ui.Project.loadWithCatalog(a, blob, incomplete));
+    try std.testing.expectError(error.MissingFontAsset, catalog.createEngine(shaped, a, project, &.{}, .{}));
+    var engine = try catalog.createEngine(shaped, a, project, shaped.bundled_assets, .{});
     defer engine.deinit();
     const options: ui.host.Options = .{ .pixels = .{ 240, 180 }, .engine = engine.apiEngine(), .max_nodes = 23 };
     const list = bindings.screens.List;
@@ -28,8 +32,10 @@ test "Zig host shapes text, adds twenty typed rows, picks and reads a node" {
     changed.documents = docs;
     const changed_bytes = try ui.uib.write(a, changed);
     defer a.free(changed_bytes);
+    try std.testing.expectError(error.StaleFontCatalog, ui.Project.loadWithCatalog(a, changed_bytes, catalog));
     var changed_project = try ui.Project.load(a, changed_bytes);
     defer changed_project.deinit();
+    try std.testing.expectError(error.StaleFontCatalog, catalog.createEngine(shaped, a, changed_project, shaped.bundled_assets, .{}));
     try std.testing.expectError(error.StaleBindings, list.create(changed_project, a, options));
 
     const alias = bindings.components.Alias;
@@ -84,8 +90,24 @@ test "Zig host shapes text, adds twenty typed rows, picks and reads a node" {
     try std.testing.expectEqual(ids[1], try screen.hitTest(5, 25, null));
     try std.testing.expectEqual(null, try screen.hitTest(5, 190, null));
     try std.testing.expectEqual(@as(f32, 0), (try screen.read(ids[0])).rect.y);
+    try nodes.@"/Rows"().setPaintTransform(.{ .sx = 2, .sy = 2, .px = 0, .py = 0 });
+    const scaled = try screen.frame();
+    try std.testing.expect(!scaled.relayout);
+    const scaled_info = try screen.read(ids[1]);
+    try std.testing.expectEqual(@as(f32, 40), scaled_info.rect.h);
+    try std.testing.expectEqual(@as(f32, 20), scaled_info.measured[1]);
+    try std.testing.expectEqual(@as(f32, 60), scaled_info.rect.y);
+    try std.testing.expectEqual(ids[1], try screen.hitTest(5, 75, null));
     try screen.removeItem(ids[0]);
     const replacement = (try row.add(&screen, parent)).@"/"();
-    try std.testing.expect(replacement.id > ids[19]);
+    try std.testing.expectEqual(@as(u16, @truncate(ids[0])), @as(u16, @truncate(replacement.id)));
+    try std.testing.expect(replacement.id != ids[0]);
     try std.testing.expectError(error.UnknownNode, first.@"/"().set(.visible, false));
+
+    _ = try screen.frame();
+    const title_node = screen.runtime.readNode(title.id).?;
+    const title_layout = title_node.text_cache[0].?.layout.id;
+    screen.setLocale("vi", true, null);
+    _ = try screen.frame();
+    try std.testing.expectEqual(title_layout, title_node.text_cache[0].?.layout.id);
 }

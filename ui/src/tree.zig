@@ -36,7 +36,7 @@ pub const Node = struct {
     next: ?Id = null,
     prev: ?Id = null,
     position_offset: [2]f32 = .{ 0, 0 },
-    runtime_id: ?Id = null,
+    generation: u16 = 0,
     item_root: ?Id = null,
     component: ?u32 = null,
     state_doc: ?u32 = null,
@@ -104,14 +104,13 @@ pub const Tree = struct {
     node_capacity: usize,
     pending_capacity: usize,
     static_count: Id,
-    next_id: u64,
     max_nodes: usize,
-    items: std.AutoHashMapUnmanaged(Id, Id) = .empty,
     components: std.AutoHashMapUnmanaged(u32, Pool) = .empty,
 
     const Pool = struct {
         template: *Tree,
         free: ?Id = null,
+        free_last: ?Id = null,
         available: usize = 0,
         height: usize,
     };
@@ -189,7 +188,6 @@ pub const Tree = struct {
             .node_capacity = nodes.len,
             .pending_capacity = nodes.len,
             .static_count = @intCast(nodes.len),
-            .next_id = nodes.len,
             .max_nodes = uib.instanceLimit(model, maximum),
         };
         errdefer a.free(pending_index);
@@ -210,7 +208,6 @@ pub const Tree = struct {
             t.a.destroy(pool.template);
         }
         t.components.deinit(t.a);
-        t.items.deinit(t.a);
         t.a.free(t.nodes.ptr[0..t.node_capacity]);
         t.a.free(t.pending_index.ptr[0..t.pending_capacity]);
         t.pending.deinit(t.a);
@@ -226,19 +223,27 @@ pub const Tree = struct {
         return t.findFrom(0, path);
     }
 
+    /// At each path segment, authored children take precedence over appended items.
     pub fn findFrom(t: *const Tree, root: Id, path: []const u8) ?Id {
         const index = findIn(t.nodes, t.slot(root) orelse return null, path, false) orelse return null;
         return t.publicId(index);
     }
 
     pub fn slot(t: *const Tree, id: Id) ?Id {
-        return if (id < t.static_count) id else t.items.get(id);
+        const index: u16 = @truncate(id);
+        const generation: u16 = @truncate(id >> 16);
+        if (generation == 0) return if (index < t.static_count) index else null;
+        if (index >= t.nodes.len) return null;
+        const node = &t.nodes[index];
+        return if (node.item_root != null and node.generation == generation) index else null;
     }
 
     pub fn publicId(t: *const Tree, index: Id) Id {
-        return if (index < t.static_count) index else t.nodes[index].runtime_id.?;
+        std.debug.assert(index < t.static_count or t.nodes[index].item_root != null);
+        return (@as(Id, t.nodes[index].generation) << 16) | index;
     }
 
+    /// The returned pointer can be invalidated by reserve or addItem.
     pub fn readNode(t: *const Tree, id: Id) ?*const Node {
         return &t.nodes[t.slot(id) orelse return null];
     }
@@ -293,7 +298,6 @@ pub const Tree = struct {
         const total = t.nodes.len + additional * width;
         try t.layout_dirty.ensureTotalCapacity(t.a, total);
         try t.paint_dirty.ensureTotalCapacity(t.a, total);
-        try t.items.ensureTotalCapacity(t.a, @intCast(total - t.static_count));
         if (total > t.pending_capacity) {
             const pending = try t.a.realloc(t.pending_index.ptr[0..t.pending_capacity], total);
             t.pending_index = pending[0..t.nodes.len];
@@ -310,10 +314,15 @@ pub const Tree = struct {
             const root: Id = @intCast(t.nodes.len);
             t.nodes = t.nodes.ptr[0 .. root + width];
             for (t.nodes[root..]) |*node| node.* = .{ .p = .{ .name = "" }, .parent = null };
-            t.nodes[root].next = pool.free;
-            pool.free = root;
+            t.enqueueFree(pool, root);
         }
-        pool.available = count;
+    }
+
+    fn enqueueFree(t: *Tree, pool: *Pool, root: Id) void {
+        t.nodes[root].next = null;
+        if (pool.free_last) |last| t.nodes[last].next = root else pool.free = root;
+        pool.free_last = root;
+        pool.available += 1;
     }
 
     /// Append an instance to the parent's child list and return its fresh public root ID.
@@ -328,27 +337,26 @@ pub const Tree = struct {
         var ancestor: ?Id = target;
         while (ancestor) |index| : (ancestor = t.nodes[index].parent) depth += 1;
         const template = pool.template;
-        if (depth + pool.height > depth_limit or t.next_id + template.nodes.len > @as(u64, std.math.maxInt(Id)) + 1)
-            return error.ExpansionLimit;
+        if (depth + pool.height > depth_limit) return error.ExpansionLimit;
         try t.reservePool(pool, 1);
         const root = pool.free.?;
         pool.free = t.nodes[root].next;
+        if (pool.free == null) pool.free_last = null;
         pool.available -= 1;
-        for (template.nodes, t.nodes[root..][0..template.nodes.len], 0..) |base, *node, i| {
+        const generation = t.nodes[root].generation + 1;
+        for (template.nodes, t.nodes[root..][0..template.nodes.len]) |base, *node| {
             const strings = node.owned_strings;
             node.* = base;
             node.owned_strings = strings;
-            node.runtime_id = @intCast(t.next_id + i);
+            node.generation = generation;
             node.item_root = root;
             node.parent = shift(base.parent, root);
             node.first = shift(base.first, root);
             node.last = shift(base.last, root);
             node.next = shift(base.next, root);
             node.prev = shift(base.prev, root);
-            t.items.putAssumeCapacityNoClobber(node.runtime_id.?, root + @as(Id, @intCast(i)));
         }
         t.nodes[root].component = doc;
-        t.next_id += template.nodes.len;
         t.attach(root, target, null);
         t.structureChanged(target);
         return t.publicId(root);
@@ -367,7 +375,7 @@ pub const Tree = struct {
     fn dropRemoved(t: *Tree, list: *std.ArrayList(Id)) void {
         var keep: usize = 0;
         for (list.items) |index| {
-            if (index >= t.static_count and t.nodes[index].runtime_id == null) continue;
+            if (index >= t.static_count and t.nodes[index].item_root == null) continue;
             list.items[keep] = index;
             keep += 1;
         }
@@ -384,12 +392,19 @@ pub const Tree = struct {
                 if (t.nodes[i].component != null) t.recycle(i);
             }
             t.invalidateText(node);
-            _ = t.items.remove(node.runtime_id.?);
-            node.runtime_id = null;
+            node.item_root = null;
         }
-        t.nodes[root].next = pool.free;
-        pool.free = root;
-        pool.available += 1;
+        // A component's contiguous slots share one generation so bindings can add a node ordinal.
+        if (t.nodes[root].generation != std.math.maxInt(u16)) {
+            t.enqueueFree(pool, root);
+        } else {
+            for (t.nodes[root..][0..pool.template.nodes.len]) |*node| {
+                for (&node.owned_strings) |*buffer| {
+                    buffer.deinit(t.a);
+                    buffer.* = .empty;
+                }
+            }
+        }
     }
 
     /// Move the item before a sibling, or to the end when before is null.
@@ -631,7 +646,7 @@ pub const Tree = struct {
 
     pub fn refreshText(t: *Tree) void {
         for (t.nodes, 0..) |*n, i| {
-            if (n.p.text == null or (i >= t.static_count and n.runtime_id == null)) continue;
+            if (n.p.text == null or (i >= t.static_count and n.item_root == null)) continue;
             t.invalidateText(n);
             const id: Id = @intCast(i);
             t.markPaint(id);
@@ -647,8 +662,9 @@ pub const Tree = struct {
         }
     }
 
-    pub fn textLayout(t: *Tree, n: *Node, width: ?f32) text.Error!?text.Layout {
+    pub fn textLayout(t: *Tree, n: *Node, wrap_width: ?f32) text.Error!?text.Layout {
         const style = n.p.text orelse return null;
+        const width = if (style.wrap == .word) wrap_width else null;
         const bytes = switch (style.str) {
             .literal => |s| s,
             .key => |key| if (t.localize) |loc| loc.lookup(loc.ptr, key) else key,
@@ -812,12 +828,14 @@ fn findIn(nodes: []const Node, root: Id, path: []const u8, authored_only: bool) 
     var cur = root;
     var parts = std.mem.splitScalar(u8, path, '/');
     while (parts.next()) |part| {
+        var runtime_match: ?Id = null;
         var child = nodes[cur].first;
         while (child) |id| : (child = nodes[id].next) {
-            if (authored_only and nodes[id].component != null) continue;
-            if (schema.eql(nodes[id].p.name, part)) break;
+            if (!schema.eql(nodes[id].p.name, part)) continue;
+            if (nodes[id].component == null) break;
+            if (!authored_only and runtime_match == null) runtime_match = id;
         }
-        cur = child orelse return null;
+        cur = child orelse runtime_match orelse return null;
     }
     return cur;
 }

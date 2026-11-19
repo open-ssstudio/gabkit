@@ -8,7 +8,8 @@ const layout = @import("layout.zig");
 const emit = @import("emit.zig");
 const draw = @import("draw.zig");
 
-pub const operation_count = 42;
+const add_item_op = 42;
+pub const operation_count = add_item_op + 3;
 
 pub const Twin = struct {
     incremental: tree.Tree,
@@ -24,6 +25,7 @@ pub const Twin = struct {
     applied: [operation_count]usize = @splat(0),
     size_modes: SizeModes = .{},
     alternate_style: ?[]const u8 = null,
+    has_components: bool,
 
     const SizeModes = struct {
         parent_positive: bool = false,
@@ -37,7 +39,11 @@ pub const Twin = struct {
         var incremental = try tree.Tree.init(a, model, name, engine);
         errdefer incremental.deinit();
         const reference = try tree.Tree.init(a, model, name, engine);
+        const has_components = for (model.documents) |doc| {
+            if (doc.kind == .component) break true;
+        } else false;
         return .{
+            .has_components = has_components,
             .incremental = incremental,
             .reference = reference,
             .cache = .init(a),
@@ -63,9 +69,10 @@ pub const Twin = struct {
         const expected = try twin.full_cache.get(&twin.reference);
         if (twin.incremental.nodes.len != twin.reference.nodes.len) return error.NodeCountMismatch;
         for (twin.incremental.nodes, twin.reference.nodes, 0..) |a, b, i| {
-            if (a.runtime_id != b.runtime_id or a.first != b.first or a.next != b.next or a.parent != b.parent)
+            if (a.generation != b.generation or a.item_root != b.item_root or
+                a.first != b.first or a.last != b.last or a.next != b.next or a.prev != b.prev or a.parent != b.parent)
                 return error.TopologyMismatch;
-            if (i >= twin.incremental.static_count and a.runtime_id == null) continue;
+            if (i >= twin.incremental.static_count and a.item_root == null) continue;
             if (a.cmd_begin != b.cmd_begin or a.cmd_self_end != b.cmd_self_end or a.cmd_end != b.cmd_end) {
                 twin.last_node = @intCast(i);
                 return error.CommandRangeMismatch;
@@ -88,11 +95,11 @@ pub const Twin = struct {
 
     pub fn step(twin: *Twin, random: std.Random) !void {
         const index = random.uintLessThan(tree.Id, @intCast(twin.incremental.nodes.len));
-        const id = if (index < twin.incremental.static_count or twin.incremental.nodes[index].runtime_id != null)
+        const id = if (index < twin.incremental.static_count or twin.incremental.nodes[index].item_root != null)
             twin.incremental.publicId(index)
         else
             0;
-        const op = random.uintLessThan(u8, operation_count);
+        const op = random.uintLessThan(u8, if (twin.has_components) operation_count else add_item_op);
         // View changes rebuild the incremental side, so leave long runs between them.
         if (op >= 23 and op <= 25 and twin.steps % 127 != 0) {
             try twin.apply(id, random.uintLessThan(u8, 23), random);
@@ -236,6 +243,28 @@ pub const Twin = struct {
                 try twin.incremental.setPositionOffset(id, offset);
                 try twin.reference.setPositionOffset(id, offset);
             },
+            add_item_op => {
+                const docs = twin.incremental.model.documents;
+                const start = random.uintLessThan(usize, docs.len);
+                for (0..docs.len) |offset| {
+                    const candidate = docs[(start + offset) % docs.len];
+                    if (candidate.kind != .component) continue;
+                    _ = twin.addItem(id, candidate.name) catch |err| switch (err) {
+                        error.ExpansionLimit => {},
+                        else => return err,
+                    };
+                    break;
+                }
+            },
+            add_item_op + 1 => if (n.item_root) |root| try twin.removeItem(twin.incremental.publicId(root)),
+            add_item_op + 2 => if (n.item_root) |root| {
+                const parent = twin.incremental.nodes[root].parent.?;
+                var before = twin.incremental.nodes[parent].first;
+                while (before) |index| : (before = twin.incremental.nodes[index].next) {
+                    if (index != root and random.boolean()) break;
+                }
+                try twin.moveItem(twin.incremental.publicId(root), if (before) |index| twin.incremental.publicId(index) else null);
+            },
             else => unreachable,
         }
         if (twin.steps % @max(1, twin.batch) == 0) try twin.check();
@@ -244,7 +273,15 @@ pub const Twin = struct {
     }
 
     pub fn addItem(twin: *Twin, parent: tree.Id, name: []const u8) !tree.Id {
-        const id = try twin.incremental.addItem(parent, name);
+        const id = twin.incremental.addItem(parent, name) catch |err| {
+            if (err != error.ExpansionLimit) return err;
+            if (twin.reference.addItem(parent, name)) |_| {
+                return error.TopologyMismatch;
+            } else |other_err| {
+                if (other_err != err) return other_err;
+            }
+            return err;
+        };
         if (try twin.reference.addItem(parent, name) != id) return error.TopologyMismatch;
         return id;
     }

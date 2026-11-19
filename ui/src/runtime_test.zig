@@ -208,15 +208,20 @@ const TextProbe = struct {
     fn style(_: *anyopaque, name: []const u8) text.Error!text.StyleId {
         if (schema.eql(name, "test")) return 0;
         if (schema.eql(name, "alternate")) return 1;
+        if (schema.eql(name, "wide")) return 2;
         return error.UnknownStyle;
     }
 
     fn shape(ptr: *anyopaque, req: *const text.Request) text.Error!text.Layout {
         const p: *TextProbe = @ptrCast(@alignCast(ptr));
         p.last_width = req.max_width;
-        const char_width: f32 = if (req.style == 0) 10 else 7.1;
+        const char_width: f32 = switch (req.style) {
+            0 => 10,
+            1 => 7.1,
+            else => 9.5,
+        };
         const advance = char_width * @as(f32, @floatFromInt(req.text.len));
-        const width = @max(if (req.style == 0) @as(f32, 10) else 1, req.max_width orelse advance);
+        const width = if (req.style == 2) advance else @max(if (req.style == 0) @as(f32, 10) else 1, req.max_width orelse advance);
         const lines = @ceil(advance / width);
         const i = for (&p.slots, 0..) |*slot, index| {
             if (slot.id == null) break index;
@@ -477,7 +482,7 @@ test "twin matches full layout and draw lists over random writes" {
         try testing.expect(probe.created > 0);
         try testing.expectEqual(probe.created, probe.released);
     }
-    for (applied, 0..) |count, op| {
+    for (applied[0..42], 0..) |count, op| {
         if (count == 0) std.debug.print("twin never applied operation {d}\n", .{op});
         try testing.expect(count > 0);
     }
@@ -856,7 +861,7 @@ test "fit text emission keeps the measured width across padding roundoff" {
                 .name = "Label",
                 .size = .{ .w = .{ .fit = 0 }, .h = .{ .fit = 0 } },
                 .padding = .{ 0.9, 0.9 },
-                .text = .{ .style = "alternate", .str = .{ .literal = "x" } },
+                .text = .{ .style = "alternate", .str = .{ .literal = "x" }, .wrap = .word },
             } },
         },
     };
@@ -1113,6 +1118,98 @@ test "batched twin checks item recycling, nesting, reordering and writes" {
     const replacement = try pair.addItem(1, "Row");
     try testing.expect(replacement > nested);
     var prng = std.Random.DefaultPrng.init(42);
-    for (0..256) |_| try pair.step(prng.random());
+    var nested_randomly = false;
+    for (0..1024) |step| {
+        if (step == 512) {
+            try pair.check();
+            pair.batch = 1;
+        }
+        try pair.step(prng.random());
+        if (pair.last_operation != 42) continue;
+        const parent = pair.incremental.readNode(pair.last_node).?;
+        if (parent.item_root != null and parent.last != null and pair.incremental.nodes[parent.last.?].component != null)
+            nested_randomly = true;
+    }
     try pair.check();
+    try testing.expect(nested_randomly);
+    for (pair.applied[42..45]) |count| try testing.expect(count > 0);
+}
+
+test "non-wrapping text aligns signed overflow and reuses intrinsic layout" {
+    const model: uib.Model = .{
+        .documents = &.{doc("Screen", .screen, 0)},
+        .textures = &.{},
+        .nodes = &.{
+            .{ .end = 2, .component = null, .local = .{ .name = "Root" } },
+            .{ .end = 2, .component = null, .local = .{
+                .name = "Label",
+                .size = .{ .w = .{ .px = 80 }, .h = .{ .fit = 0 } },
+                .text = .{ .style = "wide", .str = .{ .literal = "0123456789" }, .wrap = .none, .halign = .center },
+            } },
+        },
+    };
+    var probe: TextProbe = .{};
+    var t = try tree.Tree.init(a, model, "Screen", probe.engine());
+    defer t.deinit();
+    var cache = emit.Cache.init(a);
+    defer cache.deinit();
+    _ = try layout.ensure(&t, view);
+    const center = try cache.get(&t);
+    try testing.expectEqual(@as(f32, -7), center.list.commands[0].glyph.dst.x);
+    try testing.expectEqual(@as(?f32, null), probe.last_width);
+    try testing.expectEqual(@as(u32, 1), probe.created);
+    var rtl = view;
+    rtl.rtl = true;
+    _ = try layout.ensure(&t, rtl);
+    _ = try cache.get(&t);
+    try testing.expectEqual(@as(u32, 1), probe.created);
+    try t.set(1, .halign, .end);
+    _ = try layout.ensure(&t, view);
+    const end = try cache.get(&t);
+    try testing.expectEqual(@as(f32, -15), end.list.commands[0].glyph.dst.x);
+    try t.set(1, .wrap, .word);
+    _ = try layout.ensure(&t, view);
+    const wrapped = try cache.get(&t);
+    try testing.expectEqual(@as(?f32, 80), probe.last_width);
+    try testing.expectEqual(@as(f32, -15), wrapped.list.commands[0].glyph.dst.x);
+}
+
+test "runtime IDs reject stale generations through a million recycling cycles" {
+    const model: uib.Model = .{
+        .textures = &.{},
+        .documents = &.{ doc("List", .screen, 0), doc("Row", .component, 2) },
+        .nodes = &.{
+            .{ .end = 2, .component = null, .local = .{ .name = "Root" } },
+            .{ .end = 2, .component = null, .local = .{ .name = "Row" } },
+            .{ .end = 4, .component = null, .local = .{ .name = "Row" } },
+            .{ .end = 4, .component = null, .local = .{ .name = "Icon" } },
+        },
+    };
+    var t = try tree.Tree.init(a, model, "List", null);
+    defer t.deinit();
+    const first = try t.addItem(0, "Row");
+    const icon = try t.itemNode(first, 1);
+    try t.moveItem(first, 1);
+    try testing.expectEqual(@as(?tree.Id, 1), t.find("Row"));
+    try testing.expectEqual(first + 1, icon);
+    try t.removeItem(first);
+    var previous = first;
+    for (1..1_000_000) |cycle| {
+        const id = try t.addItem(0, "Row");
+        if (cycle == 1) {
+            try testing.expectEqual(@as(u16, @truncate(first)), @as(u16, @truncate(id)));
+            try testing.expectError(error.UnknownNode, t.set(icon, .visible, false));
+            try testing.expectEqual(@as(tree.Id, 2), id >> 16);
+        }
+        if (cycle == std.math.maxInt(u16)) {
+            try testing.expectEqual(@as(tree.Id, std.math.maxInt(u16)), previous >> 16);
+            try testing.expectEqual(@as(tree.Id, 1), id >> 16);
+            try testing.expect(@as(u16, @truncate(id)) != @as(u16, @truncate(previous)));
+        }
+        try testing.expectError(error.UnknownNode, t.removeItem(previous));
+        try t.removeItem(id);
+        previous = id;
+    }
+    try testing.expectError(error.UnknownNode, t.removeItem(first));
+    try testing.expectEqual(@as(?tree.Id, 1), t.find("Row"));
 }

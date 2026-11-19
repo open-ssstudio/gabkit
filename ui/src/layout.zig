@@ -50,7 +50,7 @@ pub fn full(t: *Tree, view: Tree.View) Error!void {
     }
     const scale = @min(view.pixels[0] / view.reference[0], view.pixels[1] / view.reference[1]) * view.zoom;
     if (!std.math.isFinite(scale) or scale <= 0) return error.InvalidView;
-    const changed_text_view = scale != t.scale or t.view == null or t.view.?.rtl != view.rtl;
+    const changed_text_view = scale != t.scale or t.view == null;
     t.view = view;
     t.scale = scale;
     for (t.nodes) |*n| {

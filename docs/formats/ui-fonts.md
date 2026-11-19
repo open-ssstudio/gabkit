@@ -45,8 +45,14 @@ chosen by the host. The host reads and supplies the bytes.
 - `mode` defaults to `.sdf`. Imported styles with smoothing disabled use bitmap coverage. The raylib
   screenshot tool can override the mode for comparisons with `--mode sdf|bitmap`.
 
-The versioned sidecar contains `styles`, each with an exact name, ordered `files`, size, weight, static face flag, mode and
-italic flag. `gk_ui.fonts.Catalog.parse` loads it and `Catalog.createEngine` registers styles with
-`gk_ui_text`. The host can also provide a catalog directly or register its own styles with the engine.
+The version 2 sidecar contains `binding_hash`, the same hash of the whole `.uib` used by generated Zig
+bindings, and `styles`. Each style has an exact name, ordered `files`, size, weight, static face flag,
+mode and italic flag. Re-bake version 1 sidecars to add the hash.
+
+`gk_ui.fonts.Catalog.parse` reads the sidecar. `Project.loadWithCatalog` and `Catalog.createEngine` check
+the hash against the project and return `error.StaleFontCatalog` on mismatch. Both check that the catalog
+contains every style named by a baked node, override or state, returning `error.UnresolvedFontStyles` if
+any are missing. `Catalog.createEngine` registers the styles with `gk_ui_text` using the host's font bytes.
+Hosts that register styles directly can use `Project.load` to load the blob alone.
 The [binary UI format](ui-bin.md) stores style names as before. The engine resolves the names to style IDs.
 Example maps live in [ui/tools/font_maps](../../ui/tools/font_maps).

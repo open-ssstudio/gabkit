@@ -6,6 +6,7 @@ const emit = @import("emit.zig");
 const hit = @import("hit.zig");
 const draw = @import("draw.zig");
 const schema = @import("schema.zig");
+const fonts = @import("fonts.zig");
 const text = @import("gk_ui_text_api");
 const Allocator = std.mem.Allocator;
 pub const Id = tree.Id;
@@ -21,6 +22,14 @@ pub const Project = struct {
         errdefer arena.deinit();
         const model = try uib.read(a, arena.allocator(), bytes);
         return .{ .arena = arena, .model = model, .content_hash = uib.bindingHash(bytes) };
+    }
+
+    /// Load a project together with its font sidecar and validate all baked style names.
+    pub fn loadWithCatalog(a: Allocator, bytes: []const u8, catalog: fonts.Catalog) !Project {
+        var project = try load(a, bytes);
+        errdefer project.deinit();
+        try catalog.validate(a, project);
+        return project;
     }
 
     pub fn deinit(p: *Project) void {
@@ -90,8 +99,14 @@ pub const Screen = struct {
     }
 
     pub fn setLocale(s: *Screen, language: []const u8, rtl: bool, lookup: ?tree.Localize) void {
+        const direction_only = s.view.rtl != rtl and schema.eql(s.runtime.language, language) and
+            std.meta.eql(s.runtime.localize, lookup);
         s.view.rtl = rtl;
-        s.runtime.setLocale(language, lookup);
+        if (direction_only) {
+            s.runtime.language = language;
+        } else {
+            s.runtime.setLocale(language, lookup);
+        }
     }
 
     /// When trees share an engine, refresh every other tree's text after setting the scale.
@@ -136,17 +151,11 @@ pub const Screen = struct {
     };
 
     pub fn read(s: *Screen, id: Id) (layout.Error || error{UnknownNode})!Info {
-        var index = s.runtime.slot(id) orelse return error.UnknownNode;
+        const index = s.runtime.slot(id) orelse return error.UnknownNode;
         _ = try layout.ensure(&s.runtime, s.view);
-        const n = s.runtime.nodes[index];
-        var info: Info = .{ .rect = n.rect, .measured = n.measured, .visible = true };
-        while (true) {
-            const current = &s.runtime.nodes[index];
-            info.visible = info.visible and current.p.visible;
-            info.rect.x += current.position_offset[0];
-            info.rect.y += current.position_offset[1];
-            index = current.parent orelse return info;
-        }
+        const n = &s.runtime.nodes[index];
+        const geometry = emit.paintGeometry(&s.runtime, index);
+        return .{ .rect = geometry.map.canvasRect(n.rect), .measured = n.measured, .visible = geometry.visible };
     }
 
     /// Subtree range in the last successful frame. Call frame again after a mutation.
@@ -199,7 +208,7 @@ pub const NodeHandle = struct {
     }
 };
 
-pub fn TypedNode(comptime properties: u64, comptime StateEnums: type) type {
+pub fn TypedNode(comptime properties: []const schema.Property, comptime StateEnums: type) type {
     return struct {
         screen: *Screen,
         id: Id,
@@ -207,7 +216,7 @@ pub fn TypedNode(comptime properties: u64, comptime StateEnums: type) type {
         pub const States = StateEnums;
 
         pub fn set(n: Self, comptime prop: schema.Property, value: PropertyType(prop)) tree.Error!void {
-            comptime if (properties & (@as(u64, 1) << @backingInt(prop)) == 0)
+            comptime if (std.mem.indexOfScalar(schema.Property, properties, prop) == null)
                 @compileError("node has no '" ++ @tagName(prop) ++ "' setter");
             try n.screen.node(n.id).set(prop, value);
         }

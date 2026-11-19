@@ -24,9 +24,10 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
     const io = init.io;
     const bytes = try Io.Dir.cwd().readFileAlloc(io, args[0], a, .limited(1 << 30));
     defer a.free(bytes);
-    var project = try ui.Project.load(a, bytes);
+    const catalog = try fonts.readCatalog(init, args[0], null, err);
+    var project = try ui.Project.loadWithCatalog(a, bytes, catalog);
     defer project.deinit();
-    var engine = try fonts.load(init, a, args[0], args[4], null, err);
+    var engine = try fonts.load(init, a, project, catalog, args[4], err);
     defer engine.deinit();
     const pixels: [2]f32 = .{ try std.fmt.parseFloat(f32, args[2]), try std.fmt.parseFloat(f32, args[3]) };
     if (ui.schema.eql(args[5], "--verify")) {
@@ -82,16 +83,22 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
     defer a.free(list);
     var list_project = try ui.Project.load(a, list);
     defer list_project.deinit();
-    var rows = try list_project.create(a, "List", options);
+    var rows = try list_project.create(a, "List", .{
+        .pixels = pixels,
+        .engine = options.engine,
+        .max_nodes = 65_536,
+    });
     defer rows.deinit();
     var ids: [50]ui.host.Id = undefined;
-    try rows.reserve("Row", ids.len);
+    // Two sets of slots keep generation retirement outside the timed samples.
+    try rows.reserve("Row", ids.len * 2);
     for (&ids) |*id| id.* = try rows.addItem(1, "Row");
     _ = try rows.frame();
     _ = try screen.frame();
 
     var bench: Bench = .{ .screen = &screen, .list = &rows, .target = target, .ids = ids };
     try out.print("{s}, {d} frames per sample, 7 samples, ReleaseFast\n", .{ args[1], frames });
+    try out.writeAll("List workload: 50 rows, 11 nodes per row, 100 rows of reserved capacity\n");
     for (std.enums.values(Bench.Case)) |case| {
         for (0..64) |i| try bench.step(case, i);
         var elapsed: [7]f64 = undefined;
@@ -152,21 +159,63 @@ const Bench = struct {
 
 fn listBlob(a: Allocator, style: []const u8) ![]align(8) u8 {
     return ui.uib.write(a, .{
-        .textures = &.{},
+        .textures = &.{
+            .{ .path = "frame.png", .width = 24, .height = 24 },
+            .{ .path = "icon.png", .width = 36, .height = 36 },
+        },
         .documents = &.{
             .{ .name = "List", .kind = .screen, .root = 0, .base = null, .canvas = .{ 270, 480 }, .exposes = &.{}, .states = &.{}, .behaviors = &.{} },
             .{ .name = "Row", .kind = .component, .root = 2, .base = null, .canvas = null, .exposes = &.{}, .states = &.{}, .behaviors = &.{} },
         },
         .nodes = &.{
             .{ .end = 2, .component = null, .local = .{ .name = "Viewport", .clip = true } },
-            .{ .end = 2, .component = null, .local = .{ .name = "List", .layout = .{ .column = .{} } } },
-            .{ .end = 3, .component = null, .local = .{
+            .{ .end = 2, .component = null, .local = .{ .name = "List", .layout = .{ .column = .{ .gap = 4 } } } },
+            .{ .end = 13, .component = null, .local = .{
                 .name = "Row",
-                .size = .{ .w = .fill, .h = .{ .px = 28 } },
-                .text = .{ .style = style, .str = .{ .literal = "Item 1" } },
+                .size = .{ .w = .fill, .h = .{ .px = 52 } },
+                .nine = .{ .tex = "frame.png", .border = 6 },
+                .padding = .{ 8, 6 },
+                .layout = .{ .row = .{ .gap = 8, .align_cross = .center } },
+            } },
+            .{ .end = 6, .component = null, .local = .{ .name = "IconFrame", .size = px(40, 40), .nine = .{ .tex = "frame.png", .border = 4 } } },
+            .{ .end = 5, .component = null, .local = .{ .name = "Icon", .offset = .{ 2, 2 }, .size = px(36, 36), .sprite = .{ .tex = "icon.png" } } },
+            .{ .end = 6, .component = null, .local = .{ .name = "Badge", .offset = .{ 27, 27 }, .size = px(12, 12), .sprite = .{ .tex = "icon.png" } } },
+            .{ .end = 9, .component = null, .local = .{
+                .name = "Description",
+                .size = .{ .w = .fill, .h = .{ .fit = 0 } },
+                .layout = .{ .column = .{} },
+            } },
+            .{ .end = 8, .component = null, .local = .{
+                .name = "Title",
+                .size = .{ .w = .fill, .h = .{ .fit = 0 } },
+                .text = .{ .style = style, .str = .{ .literal = "Iron ring" }, .wrap = .none },
+            } },
+            .{ .end = 9, .component = null, .local = .{
+                .name = "Detail",
+                .size = .{ .w = .fill, .h = .{ .fit = 0 } },
+                .text = .{ .style = style, .str = .{ .literal = "+5 defence" }, .wrap = .none },
+            } },
+            .{ .end = 12, .component = null, .local = .{ .name = "Button", .size = px(86, 32), .nine = .{ .tex = "frame.png", .border = 6 } } },
+            .{ .end = 11, .component = null, .local = .{ .name = "Coin", .offset = .{ 5, 8 }, .size = px(16, 16), .sprite = .{ .tex = "icon.png" } } },
+            .{ .end = 12, .component = null, .local = .{
+                .name = "Price",
+                .offset = .{ 24, 0 },
+                .size = px(55, 32),
+                .text = .{ .style = style, .str = .{ .literal = "120" }, .halign = .center, .valign = .center, .wrap = .none },
+            } },
+            .{ .end = 13, .component = null, .local = .{
+                .name = "Divider",
+                .size = .{ .w = .fill, .h = .{ .px = 1 } },
+                .anchor = .bottom_start,
+                .ignore_layout = true,
+                .sprite = .{ .tex = "frame.png" },
             } },
         },
     });
+}
+
+fn px(w: f32, h: f32) ui.schema.Size {
+    return .{ .w = .{ .px = w }, .h = .{ .px = h } };
 }
 
 fn measureLoad(init: std.process.Init, file: []const u8, out: *Io.Writer) !void {

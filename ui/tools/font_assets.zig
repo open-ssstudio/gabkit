@@ -2,7 +2,7 @@ const std = @import("std");
 const ui = @import("gk_ui");
 const shaped = @import("gk_ui_text");
 
-pub fn load(init: std.process.Init, engine_allocator: std.mem.Allocator, uib_path: []const u8, root: []const u8, mode: ?ui.text_api.GlyphMode, err: *std.Io.Writer) !shaped.Engine {
+pub fn readCatalog(init: std.process.Init, uib_path: []const u8, mode: ?ui.text_api.GlyphMode, err: *std.Io.Writer) !ui.fonts.Catalog {
     const a = init.arena.allocator();
     const cwd = std.Io.Dir.cwd();
     const path = try std.fmt.allocPrint(a, "{s}.fonts.zon", .{uib_path});
@@ -22,6 +22,12 @@ pub fn load(init: std.process.Init, engine_allocator: std.mem.Allocator, uib_pat
         for (styles) |*style| style.mode = value;
         catalog.styles = styles;
     }
+    return catalog;
+}
+
+pub fn load(init: std.process.Init, engine_allocator: std.mem.Allocator, project: ui.Project, catalog: ui.fonts.Catalog, root: []const u8, err: *std.Io.Writer) !shaped.Engine {
+    const a = init.arena.allocator();
+    const cwd = std.Io.Dir.cwd();
     var font_dir = try cwd.openDir(init.io, root, .{});
     defer font_dir.close(init.io);
     var files: std.StringArrayHashMapUnmanaged([]const u8) = .empty;
@@ -35,5 +41,5 @@ pub fn load(init: std.process.Init, engine_allocator: std.mem.Allocator, uib_pat
     };
     const assets = try a.alloc(shaped.FontAsset, files.count());
     for (assets, files.keys(), files.values()) |*asset, file, data| asset.* = .{ .path = file, .bytes = data };
-    return catalog.createEngine(shaped, engine_allocator, assets, .{});
+    return catalog.createEngine(shaped, engine_allocator, project, assets, .{});
 }

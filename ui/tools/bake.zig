@@ -91,13 +91,14 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
         if (!std.mem.eql(u8, bytes, rewritten)) return error.BinaryRoundTripMismatch;
         try out.print("verified {d} canonical ZON files and binary round trip\n", .{inputs.len});
     }
+    const binding_hash = ui.uib.bindingHash(bytes);
     const catalog_bytes = if (font_map_path) |path| blk: {
         const map = try fonts.readMap(init, path, err);
-        const catalog = try fonts.collect(a, decoded, map, err);
+        const catalog = try fonts.collect(a, decoded, map, binding_hash, err);
         break :blk try std.fmt.allocPrint(a, "{f}\n", .{std.zon.fmt(catalog, .{})});
     } else null;
     const zig_bytes = if (zig_path != null)
-        try @import("bindings.zig").generate(a, decoded, ui.uib.bindingHash(bytes))
+        try @import("bindings.zig").generate(a, decoded, binding_hash)
     else
         null;
     if (sidecar_path) |path| try cwd.writeFile(init.io, .{ .sub_path = path, .data = catalog_bytes.? });

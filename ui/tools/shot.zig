@@ -52,9 +52,10 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
 
     const bytes = try Io.Dir.cwd().readFileAlloc(io, args[0], a, .limited(1 << 30));
     defer a.free(bytes);
-    var project = try ui.Project.load(a, bytes);
+    const catalog = try fonts.readCatalog(init, args[0], mode, err);
+    var project = try ui.Project.loadWithCatalog(a, bytes, catalog);
     defer project.deinit();
-    var engine = try fonts.load(init, a, args[0], args[5], mode, err);
+    var engine = try fonts.load(init, a, project, catalog, args[5], err);
     defer engine.deinit();
     var screen = try project.create(a, args[1], .{ .pixels = pixels, .engine = engine.apiEngine() });
     defer screen.deinit();

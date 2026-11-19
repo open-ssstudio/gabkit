@@ -10,14 +10,14 @@ const Node = tree.Node;
 const Id = tree.Id;
 pub const Error = layout.Error || Allocator.Error;
 
-const Paint = struct {
+pub const Paint = struct {
     sx: f64 = 1,
     sy: f64 = 1,
     dx: f64 = 0,
     dy: f64 = 0,
     border: f64 = 1,
 
-    fn compose(parent: Paint, n: *const Node) Paint {
+    pub fn compose(parent: Paint, n: *const Node) Paint {
         const p = n.paint;
         const dx = @as(f64, p.dx) + n.position_offset[0];
         const dy = @as(f64, p.dy) + n.position_offset[1];
@@ -33,7 +33,16 @@ const Paint = struct {
         };
     }
 
-    fn rect(map: Paint, t: *const Tree, r: draw.Rect) draw.Rect {
+    pub fn canvasRect(map: Paint, r: draw.Rect) draw.Rect {
+        return .{
+            .x = @floatCast(@as(f64, r.x) * map.sx + map.dx),
+            .y = @floatCast(@as(f64, r.y) * map.sy + map.dy),
+            .w = @floatCast(@as(f64, r.w) * map.sx),
+            .h = @floatCast(@as(f64, r.h) * map.sy),
+        };
+    }
+
+    pub fn rect(map: Paint, t: *const Tree, r: draw.Rect) draw.Rect {
         const offset = layout.origin(t);
         const x = @as(f64, r.x) * map.sx + map.dx;
         const y = @as(f64, r.y) * map.sy + map.dy;
@@ -96,7 +105,12 @@ fn own(t: *Tree, n: *Node, map: Paint, a: Allocator, commands: *std.ArrayList(dr
         } else width;
         const block = try t.textLayout(n, wrap_width) orelse return;
         const tint = draw.Color.parse(style.tint, n.p.alpha).?;
-        const left = n.rect.x + pad[0];
+        const spare = width - block.metrics.w;
+        const start = alignment(style.halign, spare);
+        const inset = if (t.view.?.rtl) spare - start else start;
+        // Wrapped lines are aligned by the engine, which clamps overflow insets to zero.
+        const align_block = style.wrap == .none or (block.metrics.lines == 1 and spare < 0);
+        const left = n.rect.x + pad[0] + if (align_block) inset else 0;
         const top = n.rect.y + pad[1] + alignment(style.valign, height - block.metrics.h);
         const outline: ?draw.Glyph.Outline = if (style.outline) |effect| .{
             .width = effect.width,
@@ -212,20 +226,9 @@ pub const Cache = struct {
         var hi: u32 = 0;
         for (t.paint_dirty.items) |id| {
             const n = &t.nodes[id];
-            var path: [256]Id = undefined;
-            var depth: usize = 0;
-            var cur: ?Id = id;
-            while (cur) |i| : (cur = t.nodes[i].parent) {
-                if (!t.nodes[i].p.visible) break;
-                path[depth] = i;
-                depth += 1;
-            }
-            if (cur != null) continue;
-            var map: Paint = .{};
-            while (depth != 0) {
-                depth -= 1;
-                map = map.compose(&t.nodes[path[depth]]);
-            }
+            const geometry = paintGeometry(t, id);
+            if (!geometry.visible) continue;
+            const map = geometry.map;
             c.scratch.clearRetainingCapacity();
             try own(t, n, map, c.a, &c.scratch);
             if (c.scratch.items.len != n.cmd_self_end - n.cmd_begin) return null;
@@ -242,6 +245,14 @@ pub const Cache = struct {
         return if (lo < hi) .{ .begin = lo, .end = hi } else .{ .begin = 0, .end = 0 };
     }
 };
+
+const Geometry = struct { map: Paint, visible: bool };
+
+pub fn paintGeometry(t: *const Tree, id: Id) Geometry {
+    const n = &t.nodes[id];
+    const parent: Geometry = if (n.parent) |index| paintGeometry(t, index) else .{ .map = .{}, .visible = true };
+    return .{ .map = parent.map.compose(n), .visible = parent.visible and n.p.visible };
+}
 
 fn clearCommands(t: *Tree, id: Id, begin: u32) void {
     const n = &t.nodes[id];
