@@ -139,14 +139,14 @@ SDL holds its own stream lock in the callback and uses it recursively for stream
 writes increment `failedWrites()`.
 
 The mixer prewarms the four 8 KiB chunks retained by SDL 3.4's copy queue. Game-thread commands and the
-mixer's callback use fixed storage. SDL can allocate for a device request that exceeds its retained queue
-chunks or for format conversion during warm-up or after a device change.
+mixer's callback use fixed storage. Large-period devices, including some Bluetooth and Android AAudio
+outputs, can exceed the retained queue capacity and make SDL allocate on the audio thread. SDL may also
+allocate for format conversion during warm-up or after a device change.
 
-On the built-in analog stereo output through PulseAudio on PipeWire, SDL reported a 48 kHz device and a
-768-frame period (16 ms). The probe sampled zero queued mixer frames during steady playback and after a
-120 ms game-thread stall. The final run delivered 22 postmix callbacks during the stall, with zero
-silent callbacks or failed writes. The queue measurement covers SDL's input stream. Device and server
-buffers contribute their own output latency.
+On this machine's default SDL `pipewire` driver at 48 kHz, the probe measured play-to-SDL-mix latency of
+about 10 ms on average and 21 ms maximum with a 1,024-frame period. At 256 frames it averaged about
+2.5 ms. Device and server buffering add output latency beyond the SDL mix. The probe also checks postmix
+continuity during a 120 ms game-thread stall.
 
 The game calls `mixer.pause()` from its `.background` handler and `mixer.@"resume"()` from `.foreground`.
 Pausing the SDL playback device preserves mixed data and freezes voices at their current mix cursors.
