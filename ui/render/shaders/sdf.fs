@@ -22,6 +22,7 @@ uniform vec4 colDiffuse;
 uniform int bitmapMode;
 uniform float spread;
 uniform float softness;
+uniform float syntheticBold;
 uniform float outlineWidth;
 uniform vec4 outlineColor;
 uniform vec2 shadowOffset;
@@ -36,6 +37,10 @@ vec4 over(vec4 foreground, vec4 background) {
     return vec4(rgb / max(alpha, 0.0001), alpha);
 }
 
+float boldDistance(float sampleValue) {
+    return (sampleValue - 128.0 / 255.0) * (2.0 * spread) + syntheticBold;
+}
+
 void main() {
     float sampleValue = SAMPLE(texture0, fragTexCoord).r;
     vec4 fill = fragColor * colDiffuse;
@@ -44,7 +49,7 @@ void main() {
         return;
     }
 
-    float distance = (sampleValue - 128.0 / 255.0) * (2.0 * spread);
+    float distance = boldDistance(sampleValue);
     float coverage = smoothstep(-softness, softness, distance);
     vec4 color = vec4(0.0);
     if (glowWidth > 0.0) {
@@ -52,7 +57,7 @@ void main() {
     }
     if (shadowColor.a > 0.0) {
         vec2 shift = clamp(shadowOffset, vec2(-spread), vec2(spread)) * atlasTexel;
-        float shadowDistance = (SAMPLE(texture0, fragTexCoord - shift).r - 128.0 / 255.0) * (2.0 * spread);
+        float shadowDistance = boldDistance(SAMPLE(texture0, fragTexCoord - shift).r);
         float shadow = smoothstep(-softness - 0.75, softness + 0.75, shadowDistance);
         color = over(vec4(shadowColor.rgb, shadowColor.a * shadow), color);
     }

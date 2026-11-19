@@ -4,7 +4,7 @@
 //!   gk-bake table <name> <input> <output> [--csv] [--dep <name>=<blob>]... [--index <mode>]
 //!   gk-bake dump <name> <blob>                          print every row of a baked table
 //!   gk-bake keys <name> <blob> <EnumName>               print the key enum (Zig source) for a string-keyed table
-//!   gk-bake constants <input.json> <out.zig> <out.gkcn> generate constants accessors + blob; when <out.zig> already
+//!   gk-bake constants <input.json> <out.zig> <out.gkcn> [--f32] generate constants accessors + blob; when <out.zig> already
 //!                                                       holds the same shape, only the blob is rewritten
 //!
 //! Tables: factions, units. A game links `gabkit.config.bake` with its own schemas instead of this driver.
@@ -31,7 +31,7 @@ const usage =
     \\       gk-bake table <factions|units> <input.json|.csv> <output> [--csv] [--dep <name>=<blob>]... [--index auto|sequential|ranges|sorted]
     \\       gk-bake dump <factions|units> <blob>
     \\       gk-bake keys <factions|units> <blob> <EnumName>
-    \\       gk-bake constants <input.json> <out.zig> <out.gkcn>
+    \\       gk-bake constants <input.json> <out.zig> <out.gkcn> [--f32]
     \\
 ;
 
@@ -300,14 +300,17 @@ fn existingShape(source: []const u8) ?u64 {
 }
 
 fn constantsCmd(cli: Cli, args: []const [:0]const u8) !u8 {
-    if (args.len != 3) {
+    var options: config.constants.Options = .{};
+    if (args.len == 4 and std.mem.eql(u8, args[3], "--f32")) {
+        options.float_type = .f32;
+    } else if (args.len != 3) {
         try cli.err.writeAll(usage);
         return 2;
     }
     const source = try cli.readFile(args[0]);
     defer cli.gpa.free(source);
     var d: ErrorDetail = .{};
-    const g = config.constants.generate(cli.gpa, source, std.fs.path.basename(args[0]), &d) catch |e| return bakeFailed(cli, e, d);
+    const g = config.constants.generateWith(cli.gpa, source, std.fs.path.basename(args[0]), options, &d) catch |e| return bakeFailed(cli, e, d);
     defer g.deinit(cli.gpa);
     const old = cli.readFile(args[1]) catch null;
     defer if (old) |o| cli.gpa.free(o);
@@ -384,4 +387,18 @@ test "generated constants match the sample and read back" {
     defer reg.deinit();
     try reg.registerConstants("constants", g.blob, &d);
     try std.testing.expectEqual(c.contentVersion(), reg.version("constants").?);
+}
+
+test "generated f32 accessors read the baked constants" {
+    const generated = @import("constants_f32");
+    const c = try generated.Constants.load(@embedFile("constants_f32_blob"));
+    const root = c.root();
+    const growth = root.Economy().Levels().at(1).Growth();
+    const rate = root.Rates().at(1);
+    try std.testing.expectEqual(f32, @TypeOf(growth));
+    try std.testing.expectEqual(f32, @TypeOf(rate));
+    try std.testing.expectEqual(@as(f32, 1.2), growth);
+    try std.testing.expectEqual(@as(f32, 1), rate);
+    try std.testing.expectEqual(@as(i32, 30), root.Engine().TickHz());
+    try std.testing.expectError(error.SchemaMismatch, gen_constants.Constants.load(@embedFile("constants_f32_blob")));
 }

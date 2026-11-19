@@ -100,21 +100,43 @@ pub fn build(b: *std.Build) void {
         }
     }
 
-    // Config baker: JSON/CSV sources -> GabKit blob v1.
-    const bake = b.addExecutable(.{
-        .name = "gk-bake",
+    const dmath_vectors = b.addExecutable(.{
+        .name = "dmath-vectors",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/bake/main.zig"),
+            .root_source_file = b.path("src/numeric/dmath_vectors.zig"),
             .target = host,
             .optimize = .Debug,
-            .imports = &.{.{ .name = "gabkit", .module = host_gabkit }},
+            .imports = &.{.{ .name = "gk_rng", .module = host_gabkit.import_table.get("gk_rng").? }},
         }),
     });
+    const dmath_vectors_run = b.addRunArtifact(dmath_vectors);
+    const dmath_vectors_file = dmath_vectors_run.addOutputFileArg("dmath_vectors.txt");
+    const update_dmath_vectors = b.addUpdateSourceFiles();
+    update_dmath_vectors.addCopyFileToSource(dmath_vectors_file, "src/numeric/dmath_vectors.txt");
+    b.step("dmath-vectors", "Regenerate the committed deterministic math vectors").dependOn(&update_dmath_vectors.step);
+
+    // Config baker: JSON/CSV sources -> GabKit config blobs.
+    const bake_options: std.Build.Module.CreateOptions = .{
+        .root_source_file = b.path("tools/bake/main.zig"),
+        .target = host,
+        .optimize = .Debug,
+        .imports = &.{.{ .name = "gabkit", .module = host_gabkit }},
+    };
+    const bake = b.addExecutable(.{ .name = "gk-bake", .root_module = b.createModule(bake_options) });
     b.installArtifact(bake);
     const bake_run = b.addRunArtifact(bake);
     bake_run.addPassthruArgs();
     b.step("bake", "Run the config baker").dependOn(&bake_run.step);
-    const bake_test = b.addRunArtifact(b.addTest(.{ .root_module = bake.root_module }));
+    const gen_f32 = b.addRunArtifact(bake);
+    gen_f32.addArg("constants");
+    gen_f32.addFileArg(b.path("tools/bake/sample/constants.json"));
+    const f32_source = gen_f32.addOutputFileArg("constants-f32.gen.zig");
+    const f32_blob = gen_f32.addOutputFileArg("constants-f32.gkcn");
+    gen_f32.addArg("--f32");
+    const bake_test_module = b.createModule(bake_options);
+    bake_test_module.addAnonymousImport("constants_f32", .{ .root_source_file = f32_source });
+    bake_test_module.addAnonymousImport("constants_f32_blob", .{ .root_source_file = f32_blob });
+    const bake_test = b.addRunArtifact(b.addTest(.{ .root_module = bake_test_module }));
     b.step("test-bake", "Run baker tests").dependOn(&bake_test.step);
     test_all.dependOn(&bake_test.step);
 
