@@ -9,6 +9,12 @@ const Lifecycle = @import("clock.zig").Lifecycle;
 
 pub const Config = struct {
     title: [:0]const u8,
+    org: [:0]const u8 = "GabKit",
+    app_name: ?[:0]const u8 = null,
+    app_version: []const u8 = "unknown",
+    pre_init: ?*const fn (*const PreInitContext) anyerror!void = null,
+    init_flags: sdl.SDL_InitFlags = 0,
+    asset_root: []const u8 = "",
     width: c_int = 540,
     height: c_int = 1080,
     hz: u16 = 60,
@@ -20,6 +26,11 @@ pub const Config = struct {
         .max_swipe_time = 0.5,
         .move_threshold = 64,
     },
+};
+
+pub const PreInitContext = struct {
+    config: *const Config,
+    argv: [][*c]u8,
 };
 
 pub const Metrics = struct {
@@ -268,6 +279,12 @@ pub fn Callbacks(comptime Game: type) type {
 
         fn initialize(argc: c_int, argv: [*c][*c]u8) !*State {
             const config: Config = Game.config;
+            const args = argv[0..@intCast(argc)];
+            const pre_init_result: anyerror!void = if (config.pre_init) |pre_init| pre_init(&.{ .config = &config, .argv = args }) else {};
+            host.crash.init(config.org, config.app_name orelse config.title, config.app_version) catch |failure| {
+                sdl.SDL_Log("GabKit crash setup: %s", @errorName(failure).ptr);
+            };
+            try pre_init_result;
             if (config.hz == 0 or config.max_catch_up == 0 or config.width <= 0 or config.height <= 0)
                 return error.InvalidAppConfig;
             if (builtin.abi.isAndroid()) {
@@ -276,7 +293,8 @@ pub fn Callbacks(comptime Game: type) type {
             }
             _ = sdl.SDL_SetHint(sdl.SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
             _ = sdl.SDL_SetHint(sdl.SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
-            if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) return error.SdlInit;
+            if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO | config.init_flags)) return error.SdlInit;
+            try host.assets.init(config.asset_root);
             const window = sdl.SDL_CreateWindow(config.title, config.width, config.height, sdl.SDL_WINDOW_RESIZABLE | sdl.SDL_WINDOW_HIGH_PIXEL_DENSITY) orelse return error.WindowInit;
             errdefer sdl.SDL_DestroyWindow(window);
             var device = host.gpu.Device.init() catch |failure| {
@@ -285,6 +303,7 @@ pub fn Callbacks(comptime Game: type) type {
                 return failure;
             };
             errdefer device.deinit();
+            host.crash.refreshModules();
             if (!sdl.SDL_ClaimWindowForGPUDevice(device.handle, window)) return error.SwapchainInit;
             errdefer sdl.SDL_ReleaseWindowFromGPUDevice(device.handle, window);
 
@@ -304,7 +323,7 @@ pub fn Callbacks(comptime Game: type) type {
                 .clock = .{ .hz = config.hz, .max_catch_up = config.max_catch_up },
                 .deferred = .{ .mutex = mutex },
             };
-            try state.game.init(&state.ctx, argv[0..@intCast(argc)]);
+            try state.game.init(&state.ctx, args);
             return state;
         }
 
@@ -525,7 +544,7 @@ pub fn Callbacks(comptime Game: type) type {
         }
 
         fn quit(raw: ?*anyopaque, result: sdl.SDL_AppResult) callconv(.c) void {
-            _ = result;
+            if (result == sdl.SDL_APP_FAILURE) host.crash.callbackFailure(error.SdlCallbackFailure);
             if (raw) |ptr| {
                 const state: *State = @ptrCast(@alignCast(ptr));
                 const ctx = &state.ctx;
@@ -543,6 +562,8 @@ pub fn Callbacks(comptime Game: type) type {
                 sdl.SDL_DestroyMutex(state.deferred.mutex);
                 std.heap.c_allocator.destroy(state);
             }
+            host.assets.deinit();
+            host.crash.deinit();
             // SDL calls SDL_Quit after the callback returns.
         }
     };
@@ -558,6 +579,7 @@ fn seconds(ns: u64) f32 {
 
 fn report(failure: anyerror) sdl.SDL_AppResult {
     sdl.SDL_Log("GabKit host: %s: %s", @errorName(failure).ptr, sdl.SDL_GetError());
+    host.crash.callbackFailure(failure);
     return sdl.SDL_APP_FAILURE;
 }
 

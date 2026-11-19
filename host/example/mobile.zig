@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const host = @import("gk_host");
 const gpu = host.gpu;
 const ui = host.ui;
+pub const panic = host.crash.panic;
 
 comptime {
     if (builtin.abi.isAndroid() or builtin.os.tag == .ios) host.app.Callbacks(Game).exportMobile();
@@ -28,13 +29,13 @@ const Game = struct {
     log_resumed_frame: bool = false,
 
     pub fn init(game: *Game, ctx: *host.app.Context, _: [][*c]u8) !void {
-        if (builtin.abi.isAndroid()) {
-            var length: usize = 0;
-            if (host.sdl.SDL_LoadFile("fixture/message.txt", &length)) |data| {
-                defer host.sdl.SDL_free(data);
-                host.sdl.SDL_Log("GabKit asset (%zu bytes): %s", length, @as([*:0]const u8, @ptrCast(data)));
-            }
-        }
+        if (builtin.abi.isAndroid()) crashSmoke();
+        var message: [256]u8 = undefined;
+        const len = host.assets.readInto("fixture/message.txt", &message) catch |failure| switch (failure) {
+            error.NotFound => 0,
+            else => return failure,
+        };
+        if (len != 0) host.sdl.SDL_Log("GabKit asset (%zu bytes): %.*s", len, @as(c_int, @intCast(len)), message[0..len].ptr);
         const a = std.heap.c_allocator;
         game.drawer = try gpu.Drawer.init(a, ctx.device, .{});
         errdefer game.drawer.deinit();
@@ -108,3 +109,29 @@ const Game = struct {
         game.drawer.deinit();
     }
 };
+
+extern fn __system_property_get(name: [*:0]const u8, value: [*]u8) c_int;
+
+/// Emulator check for `host.crash`: logs a report left by the previous run, then faults on request
+/// (`adb shell setprop debug.gabkit.crash segv|abort|panic`).
+fn crashSmoke() void {
+    var report: [host.crash.max_report_bytes]u8 = undefined;
+    if (host.crash.pending(&report)) |text| {
+        const line = std.mem.sliceTo(text, '\n');
+        host.sdl.SDL_Log("GabKit pending crash report (%zu bytes): %.*s", text.len, @as(c_int, @intCast(line.len)), line.ptr);
+        host.crash.clear();
+    }
+    var value: [92]u8 = undefined;
+    const len: usize = @intCast(@max(0, __system_property_get("debug.gabkit.crash", &value)));
+    const mode = value[0..len];
+    if (mode.len == 0) return;
+    host.sdl.SDL_Log("GabKit crash smoke: %.*s", @as(c_int, @intCast(mode.len)), mode.ptr);
+    if (std.mem.eql(u8, mode, "segv")) {
+        const p: *volatile u32 = @ptrFromInt(@as(usize, 16));
+        p.* = 1;
+    } else if (std.mem.eql(u8, mode, "abort")) {
+        std.c.abort();
+    } else if (std.mem.eql(u8, mode, "panic")) {
+        @panic("GabKit crash smoke panic");
+    }
+}

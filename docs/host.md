@@ -51,6 +51,82 @@ SDL back-key presses become `.back`. Call `ctx.startText(area, cursor)` and `ctx
 for a field. The optional IME area uses SDL window coordinates. Committed text and preedit ranges arrive as
 `.text` and `.editing`. Event slices and raw SDL events are valid only during the callback.
 
+## Crash reports
+
+Set `Config.org`, `Config.app_name` and `Config.app_version` to the game's stable preference-path identity
+and release version. The defaults are `GabKit`, the window title, and `unknown`. Add
+`pub const panic = host.crash.panic;` at the game's executable root. The Android `addMobileApp` entry point
+forwards this declaration from the game module. On desktop Linux, set the executable's `build_id = .sha1`,
+`use_llvm = true` and `use_lld = true` to emit a GNU build ID with Zig 0.17.1. Set
+`root_module.omit_frame_pointer = false` on game modules for a longer fatal-signal trace. The Android
+helper applies these settings to its linked app.
+
+The first failure during a run writes `crash/last.tmp` beneath `SDL_GetPrefPath(org, app)` and renames it to
+`last.txt` after the write completes. At startup, the shell moves any `last.txt` to `previous.txt`.
+In game init, `host.crash.pending(&buf)` reads `previous.txt` into the supplied buffer and returns null
+if it is missing, unreadable, or larger than the buffer. Reserve `host.crash.max_report_bytes` bytes.
+Call `host.crash.clear()` after consuming the report to delete `previous.txt`. SDL log output feeds the
+ring automatically. A custom logger can call `host.crash.log(line)`.
+
+The plain-text v2 report includes the app image's GNU build ID and ELF load bias (`load-base`, zero for
+fixed-address executables), OS, CPU, ABI, app version, failure kind and message, and a fault address when
+the kernel supplies one. On Windows, `load-base` is the PE image base. On macOS, it is the Mach-O slide.
+On ELF hosts, `modules` lists the app image and each image referenced by a captured frame. Each row
+contains the module index, mapped start, exclusive end, load bias, build ID and name. The shell snapshots
+up to 512 images at crash setup and refreshes the snapshot after GPU device creation. Games
+can call `host.crash.refreshModules()` after loading or unloading shared libraries. The report includes a
+truncation marker if more images were found. Names are limited to 192 escaped bytes. GNU build IDs up to
+20 bytes are emitted as hex. Text fields use `\xNN` escapes for non-ASCII bytes, backslashes and control characters.
+
+The `stack` section lists each raw hexadecimal address followed by its module index or `?` if the module
+is unknown. Signal traces start with the saved program counter on x86-64 and arm64, followed by the link
+register on arm64. The app thread also walks frame pointers. Panics and callback errors capture a Zig stack
+trace on a best-effort basis. The `logs` section holds up to 16 recent lines, truncated to 192 bytes each.
+A concurrent log write can leave the log section empty.
+
+Linux and Android capture SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT and SIGTRAP. The first faulting
+thread writes the report and hands off to the prior signal action. It returns for repeating synchronous
+faults so the instruction faults again with its original context. It re-raises SIGABRT, asynchronously
+sent signals and x86-64 SIGTRAP, where `int3` advances the saved PC. This lets Zig's desktop debug handler
+print its trace and Android's native crash handler produce tombstones. A thread waits up to about two
+seconds for a concurrent handler or report writer before chaining its own signal. If you call
+`host.crash.init()` directly, call `host.crash.deinit()` on the same thread.
+Windows and macOS report panics and callback errors. The reporter cannot capture OS OOM kills or Android ANRs.
+
+Match each frame's module build ID to its unstripped symbols. Run
+`llvm-symbolizer --obj <module> --adjust-vma=<base> <address>` with that module's load bias from the table.
+For the Android app image, use `<symbols>/<abi>/libmain.so` from the H2 symbols directory. For a return
+address at a function boundary, symbolize the preceding instruction. Android tombstones can also be
+decoded with `ndk-stack -sym <symbols>/<abi>`.
+
+## Pre-init
+
+Set `Config.pre_init` to a function accepting `*const host.app.PreInitContext` to configure SDL before
+the host makes its first SDL calls. The context supplies the config and command-line arguments. The hook
+can install `SDL_SetMemoryFunctions`, register a log callback, or set hints. An error stops startup.
+`Config.init_flags` requests extra SDL subsystems through `SDL_Init(SDL_INIT_VIDEO | config.init_flags)`.
+On Android, SDL's `nativeSetupJNI` can allocate with libc `malloc` before the hook, and `nativeQuit` can
+free those blocks through the installed callbacks. Wrap SDL's original allocation functions. A custom
+`free` must accept libc blocks, as the fixture's counting wrappers do.
+
+## Assets
+
+Use `host.assets.read(allocator, path)` at load time and free its returned slice with that allocator.
+`readInto(path, buf)` fills caller-owned storage and returns the byte count. `size(path)` returns the byte
+count without reading the contents, and `exists(path)` reports whether that succeeds. Use slash-separated
+relative file paths. Absolute paths, drive prefixes, empty segments, and `.` or `..` are rejected.
+Errors include `InvalidPath`, `NotFound`, `TooLarge` and `Io`.
+
+On desktop, an empty `Config.asset_root` uses `SDL_GetBasePath()`. Set it to an executable-relative
+subdirectory or an absolute directory. Use a trusted desktop asset tree because the operating system can
+follow symlinks during file lookup. On Android the root is an optional prefix inside the APK's `assets/`.
+SDL 3.4.20's `SDL_IOFromFile` checks internal storage before opening the relative path through
+`Android_JNI_FileOpen` and `AAssetManager_open`. The host resolves the asset manager through SDL's
+Android JNI and activity APIs at startup, then uses the same native asset API directly for APK-only
+reads. APK contents stay in the package. `readInto` uses no GabKit allocation. On Android, opening and
+decompressing an asset can allocate inside the platform library, so read packaged files during load.
+The mobile consumer requests `fixture/message.txt` at startup and logs its contents when packaged.
+
 ## Drawing and uploads
 
 1. Load encoded PNG bytes supplied by the host with `Drawer.loadPng` (SDL 3.4's `SDL_LoadPNG_IO`), or use
@@ -139,7 +215,12 @@ drawer allocations, and counts SDL allocation calls and requested bytes through 
 growth with controlled glyph data. It checks the full pixels after drawing a low-resolution target,
 resuming the primary attachment and sampling the low-resolution texture at two offsets. That path
 also runs for 64 warm frames with zero drawer bytes and zero SDL allocation calls. Allocation
-counts for swapchain presentation and the callback shell are outside the automated test. The GPU portion skips if a Vulkan or Metal device is unavailable.
+counts for swapchain presentation are outside the automated test. The GPU portion skips if a Vulkan or Metal device is unavailable.
+The Linux callback-shell fixture separately installs counting SDL allocators through `pre_init`, requests
+dummy audio, and runs the real app loop with offscreen video. In a measured run it recorded 669 startup
+allocation calls (242,523 requested bytes) and zero calls and bytes over 64 warm frames. Startup totals
+depend on the SDL backend and environment. The warm measurement skips when Vulkan is unavailable or the
+device cannot claim the offscreen window's swapchain.
 
 Run `zig build shot -- --world-benchmark` in `host/` to time 5,000 sprites across four blend
 distributions. It reports draw count and CPU time for preparation, encoding and submission.

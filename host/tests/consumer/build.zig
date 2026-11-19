@@ -17,8 +17,16 @@ pub fn build(b: *std.Build) void {
         lib.root_module.strip = b.option(bool, "cross-strip", "Strip the Android library") orelse lib.root_module.strip;
         b.installArtifact(lib);
     } else {
+        b.installBinFile("assets/fixture/message.txt", "fixture/message.txt");
         game.addImport("gk_host", host_module);
-        b.installArtifact(b.addExecutable(.{ .name = "consumer", .root_module = game }));
+        game.omit_frame_pointer = false;
+        const exe = b.addExecutable(.{ .name = "consumer", .root_module = game });
+        if (target.result.os.tag == .linux) {
+            exe.build_id = .sha1;
+            exe.use_lld = true;
+            exe.use_llvm = true;
+        }
+        b.installArtifact(exe);
     }
 
     const apk = host.addAndroidApk(b, dep, .{

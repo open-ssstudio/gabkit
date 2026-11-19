@@ -27,6 +27,52 @@ pub fn build(b: *std.Build) void {
     const debug = addHost(b, target, .debug) orelse return;
     const tests = b.addTest(.{ .root_module = debug.host });
     test_step.dependOn(&b.addRunArtifact(tests).step);
+    if (target.result.os.tag == .linux and !target.result.abi.isAndroid() and
+        target.result.cpu.arch == b.graph.host.result.cpu.arch and
+        (target.result.cpu.arch == .x86_64 or target.result.cpu.arch == .aarch64))
+    {
+        const crash_child = executable(b, debug, "crash-child", "tests/crash_child.zig");
+        crash_child.build_id = .sha1;
+        crash_child.use_lld = true;
+        crash_child.use_llvm = true;
+        crash_child.pie = true;
+        crash_child.root_module.omit_frame_pointer = false;
+        const crash_module = b.addLibrary(.{
+            .name = "crash-fixture",
+            .linkage = .dynamic,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tests/crash_module.zig"),
+                .target = target,
+                .optimize = .debug,
+                .omit_frame_pointer = false,
+            }),
+        });
+        crash_module.build_id = .sha1;
+        crash_module.use_lld = true;
+        crash_module.use_llvm = true;
+        const runner = b.addExecutable(.{
+            .name = "crash-test",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tests/crash.zig"),
+                .target = debug.host.resolved_target.?,
+                .optimize = .debug,
+                .link_libc = true,
+            }),
+        });
+        const crashes = b.addRunArtifact(runner);
+        crashes.addArtifactArg(crash_child);
+        crashes.addArg("artifacts");
+        crashes.addArtifactArg(crash_module);
+        crashes.stdio = .inherit;
+        b.step("test-crash", "Check crash reports from child processes").dependOn(&crashes.step);
+        test_step.dependOn(&crashes.step);
+
+        const shell = b.addRunArtifact(executable(b, debug, "shell-test", "tests/shell.zig"));
+        shell.setEnvironmentVariable("XDG_DATA_HOME", "artifacts/shell-prefs");
+        shell.stdio = .inherit;
+        b.step("test-shell", "Measure allocations in the SDL callback shell").dependOn(&shell.step);
+        test_step.dependOn(&shell.step);
+    }
 
     const audio_tests = b.allocator.create(std.Build.Module) catch @panic("out of memory");
     audio_tests.init(b, .{ .existing = debug.host });
@@ -72,6 +118,7 @@ pub fn build(b: *std.Build) void {
     const desktop_consumer = consumerBuild(b, &.{});
     const desktop_path = if (b.graph.host.result.os.tag == .windows) "bin/consumer.exe" else "bin/consumer";
     consumer.dependOn(&b.addInstallFile(desktop_consumer.path(b, desktop_path), b.fmt("consumer/{s}", .{desktop_path})).step);
+    consumer.dependOn(&b.addInstallFile(desktop_consumer.path(b, "bin/fixture/message.txt"), "consumer/bin/fixture/message.txt").step);
     for ([_][]const u8{ "arm64-v8a", "x86_64" }, [_]std.Target.Cpu.Arch{ .aarch64, .x86_64 }) |abi, arch| {
         const mobile_consumer = consumerBuild(b, &.{
             b.fmt("-Dtarget={s}-linux-android.29", .{@tagName(arch)}),
@@ -178,6 +225,7 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        .omit_frame_pointer = false,
         .imports = &.{
             .{ .name = "sdl", .module = translate.createModule() },
             .{ .name = "gk_ui", .module = ui.module("gk_ui") },
@@ -193,6 +241,14 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     if (android) {
         const ndk = Android.init(b, target);
         ndk.addHeaders(host);
+        const bindings = b.addTranslateC(.{
+            .root_source_file = b.addWriteFiles().add("asset_ndk.h", "#include <jni.h>\n#include <android/asset_manager_jni.h>\n"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        ndk.addTranslateHeaders(bindings);
+        host.addImport("asset_ndk", bindings.createModule());
         host.linkLibrary(ndk.addSdl(b, source, target, optimize));
     } else if (!ios) {
         host.linkLibrary(source.artifact("SDL3"));
@@ -213,16 +269,26 @@ pub fn addMobileApp(b: *std.Build, host: *std.Build.Module, game: *std.Build.Mod
     const root = b.createModule(.{
         .target = target,
         .optimize = host.optimize,
+        .omit_frame_pointer = false,
         .strip = host.optimize.? != .debug,
         .link_libc = true,
         .imports = &.{.{ .name = "game", .module = game }},
-        .root_source_file = host_build.path("src/mobile_entry.zig"),
+        .root_source_file = b.addWriteFiles().add("mobile_entry.zig",
+            \\const game = @import("game");
+            \\const std = @import("std");
+            \\pub const panic = if (@hasDecl(game, "panic")) game.panic else std.debug.FullPanic(std.debug.defaultPanic);
+            \\comptime { _ = game; }
+        ),
     });
     game.addImport("gk_host", host);
+    game.omit_frame_pointer = false;
     root.addIncludePath((host_build.lazyDependency("sdl_release", .{}) orelse unreachable).path("include"));
     root.addCSourceFile(.{ .file = host_build.path("src/main_callbacks.c") });
     ndk.addLinkPaths(root);
     const lib = b.addLibrary(.{ .name = "main", .root_module = root, .linkage = .dynamic });
+    lib.build_id = .sha1;
+    lib.use_lld = true;
+    lib.use_llvm = true;
     lib.link_z_max_page_size = 16 * 1024;
     lib.link_z_defs = true;
     lib.setLibCFile(ndk.libcFile(b));

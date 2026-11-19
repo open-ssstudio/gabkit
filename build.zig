@@ -34,6 +34,19 @@ pub fn build(b: *std.Build) void {
 
     const test_all = b.step("test", "Run every module's tests");
 
+    if (b.isRoot()) {
+        // The published core package omits the separate UI package.
+        b.dependOnDirectoryMetadata(b.path("."));
+        if (b.root.access(b.graph.io, "ui/build.zig", .{})) |_| {
+            const ui_tests = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "test", "--summary", "all" });
+            ui_tests.setCwd(b.path("ui"));
+            ui_tests.has_side_effects = true;
+            test_all.dependOn(&ui_tests.step);
+        } else |err| {
+            if (err != error.FileNotFound) std.debug.panic("could not check ui/build.zig: {s}", .{@errorName(err)});
+        }
+    }
+
     var made: [mods.len]*std.Build.Module = undefined;
     for (mods, 0..) |m, i| {
         const mod = b.addModule(m.name, .{
