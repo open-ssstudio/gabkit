@@ -33,6 +33,18 @@ pub fn build(b: *std.Build) void {
     audio_tests.root_source_file = b.path("src/audio.zig");
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = audio_tests })).step);
 
+    const gabkit = b.dependency("gabkit", .{ .target = target, .optimize = debug.host.optimize.? });
+    const shake_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = gabkit.path("src/ui_policy/shake_test.zig"),
+        .target = target,
+        .optimize = .debug,
+        .imports = &.{
+            .{ .name = "gk_ui_policy", .module = gabkit.module("gk_ui_policy") },
+            .{ .name = "gk_rng", .module = gabkit.module("gk_rng") },
+        },
+    }) });
+    test_step.dependOn(&b.addRunArtifact(shake_tests).step);
+
     const scene = b.createModule(.{
         .root_source_file = b.path("tools/scene.zig"),
         .imports = &.{
