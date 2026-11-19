@@ -147,6 +147,28 @@ pub const Window = struct {
     }
 };
 
+extern fn gk_text_demo_offscreen_init() bool;
+extern fn gk_text_demo_offscreen_deinit() void;
+
+pub const OffscreenContext = struct {
+    headless: bool,
+
+    pub fn open() error{DisplayUnavailable}!OffscreenContext {
+        Window.quietLogs();
+        if (@import("builtin").os.tag == .linux and gk_text_demo_offscreen_init()) return .{ .headless = true };
+        Window.open();
+        if (!Window.isReady()) return error.DisplayUnavailable;
+        return .{ .headless = false };
+    }
+
+    pub fn close(context: OffscreenContext) void {
+        if (@import("builtin").os.tag == .linux and context.headless)
+            gk_text_demo_offscreen_deinit()
+        else
+            Window.close();
+    }
+};
+
 /// RGBA render target in MonoGame's orientation (image row 0 at GL y = 0), so `readRgba` copies rows as stored.
 /// Draw into it with `Renderer.execute(..., .offscreen)` between `begin` and `end`.
 pub const Offscreen = struct {
@@ -204,12 +226,78 @@ pub const Offscreen = struct {
 
 const Allocator = std.mem.Allocator;
 
+const Sdf = struct {
+    const spread: f32 = 6;
+    const Uniform = enum { softness, spread, outlineWidth, outlineColor, shadowOffset, shadowColor, atlasTexel };
+    shader: rl.Shader,
+    locations: std.EnumArray(Uniform, c_int),
+
+    fn init() !Sdf {
+        const source = @embedFile("shaders/sdf.fs");
+        const shader = rl.LoadShaderFromMemory(null, if (rl.rlGetVersion() == rl.RL_OPENGL_ES_20)
+            "#version 100\n" ++ source
+        else
+            "#version 330\n" ++ source);
+        if (!rl.IsShaderValid(shader) or rl.GetShaderLocation(shader, "spread") < 0) return error.SdfShaderFailed;
+        var state: Sdf = .{ .shader = shader, .locations = undefined };
+        for (std.enums.values(Uniform)) |field| state.locations.set(field, rl.GetShaderLocation(shader, @tagName(field)));
+        state.uniform(.spread, spread, rl.SHADER_UNIFORM_FLOAT);
+        return state;
+    }
+
+    fn uniform(s: Sdf, id: Uniform, value: anytype, kind: c_int) void {
+        rl.SetShaderValue(s.shader, s.locations.get(id), &value, kind);
+    }
+
+    const Params = struct {
+        softness: f32,
+        outline: f32,
+        outline_color: [4]f32,
+        shadow: [2]f32,
+        shadow_color: [4]f32,
+        texel: [2]f32,
+
+        fn init(g: draw.Glyph, texture: rl.Texture2D) Params {
+            const factor = g.sdf_texels_per_canvas;
+            const softness = std.math.clamp(0.55 * g.sdf_texels_per_device_pixel, 0.01, spread - 0.01);
+            return .{
+                .softness = softness,
+                .outline = if (g.outline) |effect| @min(effect.width * factor, spread - softness) else 0,
+                .outline_color = if (g.outline) |effect| rgba(effect.color) else @splat(0),
+                .shadow = if (g.shadow) |effect| .{ effect.offset[0] * factor, effect.offset[1] * factor } else @splat(0),
+                .shadow_color = if (g.shadow) |effect| rgba(effect.color) else @splat(0),
+                .texel = .{ 1 / @as(f32, @floatFromInt(texture.width)), 1 / @as(f32, @floatFromInt(texture.height)) },
+            };
+        }
+
+        fn rgba(color: draw.Color) [4]f32 {
+            return .{ channel(color.r), channel(color.g), channel(color.b), channel(color.a) };
+        }
+
+        fn channel(value: u8) f32 {
+            return @as(f32, @floatFromInt(value)) / 255;
+        }
+    };
+
+    fn apply(s: Sdf, p: Params) void {
+        rl.rlDrawRenderBatchActive();
+        s.uniform(.softness, p.softness, rl.SHADER_UNIFORM_FLOAT);
+        s.uniform(.outlineWidth, p.outline, rl.SHADER_UNIFORM_FLOAT);
+        s.uniform(.outlineColor, p.outline_color, rl.SHADER_UNIFORM_VEC4);
+        s.uniform(.shadowOffset, p.shadow, rl.SHADER_UNIFORM_VEC2);
+        s.uniform(.shadowColor, p.shadow_color, rl.SHADER_UNIFORM_VEC4);
+        s.uniform(.atlasTexel, p.texel, rl.SHADER_UNIFORM_VEC2);
+        rl.BeginShaderMode(s.shader);
+    }
+};
+
 pub const Renderer = struct {
     a: Allocator,
     textures: []rl.Texture2D = &.{},
     assets: ?[*]const ui.uib.Texture = null,
     atlases: std.ArrayList(rl.Texture2D) = .empty,
-    rgba: std.ArrayList(u8) = .empty,
+    pixels: std.ArrayList(u8) = .empty,
+    sdf: ?Sdf = null,
     linear: bool = false,
 
     pub fn init(a: Allocator) Renderer {
@@ -222,7 +310,8 @@ pub const Renderer = struct {
             if (tex.id != 0) rl.UnloadTexture(tex);
         }
         r.atlases.deinit(r.a);
-        r.rgba.deinit(r.a);
+        r.pixels.deinit(r.a);
+        if (r.sdf) |sdf| rl.UnloadShader(sdf.shader);
     }
 
     fn clearTextures(r: *Renderer) void {
@@ -243,7 +332,7 @@ pub const Renderer = struct {
     }
 
     /// Apply an upload batch before drawing. An atlas ID is scoped to this renderer's text engine.
-    pub fn upload(r: *Renderer, engine: ui.text_api.Engine, uploads: []const ui.text_api.Upload) !void {
+    pub fn upload(r: *Renderer, infos: ui.Frame.AtlasInfos, uploads: []const ui.text_api.Upload) !void {
         for (uploads) |u| {
             if (u.atlas >= r.atlases.items.len) {
                 const old = r.atlases.items.len;
@@ -251,7 +340,8 @@ pub const Renderer = struct {
                 @memset(r.atlases.items[old..], std.mem.zeroes(rl.Texture2D));
             }
             const texture = &r.atlases.items[u.atlas];
-            const info = engine.atlasInfo(u.atlas);
+            const info = infos.get(u.atlas);
+            if (info.mode == .sdf and r.sdf == null) r.sdf = try Sdf.init();
             if (texture.id == 0) {
                 texture.* = .{
                     .id = rl.rlLoadTexture(null, @intCast(info.w), @intCast(info.h), rl.PIXELFORMAT_UNCOMPRESSED_R8G8B8A8, 1),
@@ -261,16 +351,20 @@ pub const Renderer = struct {
                     .format = rl.PIXELFORMAT_UNCOMPRESSED_R8G8B8A8,
                 };
                 if (texture.id == 0) return error.TextureLoadFailed;
-                rl.SetTextureFilter(texture.*, if (r.linear) rl.TEXTURE_FILTER_BILINEAR else rl.TEXTURE_FILTER_POINT);
+                rl.SetTextureFilter(texture.*, if (info.mode == .sdf) rl.TEXTURE_FILTER_BILINEAR else rl.TEXTURE_FILTER_POINT);
+                rl.SetTextureWrap(texture.*, rl.TEXTURE_WRAP_CLAMP);
             }
-            try r.rgba.resize(r.a, u.pixels.len * 4);
-            for (u.pixels, 0..) |value, i| r.rgba.items[i * 4 ..][0..4].* = .{ 255, 255, 255, value };
+            try r.pixels.resize(r.a, u.pixels.len * 4);
+            for (u.pixels, 0..) |value, i| r.pixels.items[i * 4 ..][0..4].* = if (info.mode == .sdf)
+                .{ value, value, value, 255 }
+            else
+                .{ 255, 255, 255, value };
             rl.UpdateTextureRec(texture.*, .{
                 .x = @floatFromInt(u.x),
                 .y = @floatFromInt(u.y),
                 .width = @floatFromInt(u.w),
                 .height = @floatFromInt(u.h),
-            }, r.rgba.items.ptr);
+            }, r.pixels.items.ptr);
         }
     }
 
@@ -311,31 +405,48 @@ pub const Renderer = struct {
             const y = if (target == .offscreen) box[1] else rl.rlGetFramebufferHeight() - box[1] - box[3];
             clips[0] = clips[0].intersect(.{ .x0 = box[0], .y0 = y, .x1 = box[0] + box[2], .y1 = y + box[3] });
         }
-        for (list.commands) |command| switch (command) {
-            .quad => |q| {
-                if (q.texture >= r.textures.len or r.textures[q.texture].id == 0) return error.BadTextureId;
-                drawSprite(r.textures[q.texture], q.src, rect(q.dst), tint(q.tint));
-            },
-            .nine_slice => |q| {
-                if (q.texture >= r.textures.len or r.textures[q.texture].id == 0) return error.BadTextureId;
-                nineSlice(r.textures[q.texture], q);
-            },
-            .glyph => |g| {
-                if (g.atlas >= r.atlases.items.len or r.atlases.items[g.atlas].id == 0) return error.BadAtlasId;
-                drawSprite(r.atlases.items[g.atlas], g.src, rect(g.dst), tint(g.tint));
-            },
-            .scissor_push => |clip| {
-                if (depth + 1 == clips.len) return error.BadScissor;
-                clips[depth + 1] = clips[depth].clipped(clip);
-                depth += 1;
-                clips[depth].apply(target);
-            },
-            .scissor_pop => {
-                if (depth == 0) return error.BadScissor;
-                depth -= 1;
-                if (depth == 0) host.restoreScissor() else clips[depth].apply(target);
-            },
-        };
+        var active: ?Sdf.Params = null;
+        defer if (active != null) rl.EndShaderMode();
+        for (list.commands) |command| {
+            if (command != .glyph or command.glyph.mode != .sdf) {
+                if (active != null) rl.EndShaderMode();
+                active = null;
+            }
+            switch (command) {
+                .quad => |q| {
+                    if (q.texture >= r.textures.len or r.textures[q.texture].id == 0) return error.BadTextureId;
+                    drawSprite(r.textures[q.texture], q.src, rect(q.dst), tint(q.tint));
+                },
+                .nine_slice => |q| {
+                    if (q.texture >= r.textures.len or r.textures[q.texture].id == 0) return error.BadTextureId;
+                    nineSlice(r.textures[q.texture], q);
+                },
+                .glyph => |g| {
+                    if (g.atlas >= r.atlases.items.len or r.atlases.items[g.atlas].id == 0) return error.BadAtlasId;
+                    const texture = r.atlases.items[g.atlas];
+                    if (g.mode == .sdf) {
+                        const sdf = r.sdf orelse return error.SdfShaderFailed;
+                        const params = Sdf.Params.init(g, texture);
+                        if (active == null or !std.meta.eql(active.?, params)) {
+                            sdf.apply(params);
+                            active = params;
+                        }
+                    }
+                    drawSprite(texture, g.src, rect(g.dst), tint(g.tint));
+                },
+                .scissor_push => |clip| {
+                    if (depth + 1 == clips.len) return error.BadScissor;
+                    clips[depth + 1] = clips[depth].clipped(clip);
+                    depth += 1;
+                    clips[depth].apply(target);
+                },
+                .scissor_pop => {
+                    if (depth == 0) return error.BadScissor;
+                    depth -= 1;
+                    if (depth == 0) host.restoreScissor() else clips[depth].apply(target);
+                },
+            }
+        }
         if (depth != 0) return error.BadScissor;
     }
 };

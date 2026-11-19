@@ -55,8 +55,8 @@ it can parse. See [UI stack §3](../ui-stack.md#3-source-format-uizon) for a com
   and normalizes the stored paths relative to the bake project root.
   The palette is a JSON object of token to six-digit RGB hex, with an optional leading `#`. Direct tints use
   `#RRGGBB`. Baked tints are uppercase hex. Style names and localization keys belong to host catalogs,
-  which the runtime passes to the host's catalog. An optional font file retains the source asset reference for
-  migration. Text fields `halign`, `valign`, `wrap`, `max_lines`, `line_height` and
+  which the runtime passes to the host's catalog. Use the [font family map](ui-fonts.md) to resolve imported
+  styles to shaped font assets. The legacy optional font file retains source metadata. Text fields `halign`, `valign`, `wrap`, `max_lines`, `line_height` and
   `outline` are patchable. `halign` and `valign` default to `.start`, `wrap` defaults to `.word`,
   `max_lines = 0` allows unlimited lines, and `line_height = 1` preserves the style's natural line height.
   `outline` carries a width in canvas pixels and an RGB byte triplet that defaults to black.

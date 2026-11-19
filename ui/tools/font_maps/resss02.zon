@@ -1,0 +1,9 @@
+.{
+    .families = .{
+        .{ .name = "Fonts/GrenzeGotisch-Bold.ttf", .file = "ui/Fonts/GrenzeGotisch-Bold.ttf", .weight = 700 },
+        .{ .name = "Fonts/AlegreyaSans-ExtraBold.ttf", .file = "ui/Fonts/AlegreyaSans-ExtraBold.ttf", .weight = 800 },
+        .{ .name = "Fonts/AlegreyaSans-Black.ttf", .file = "ui/Fonts/AlegreyaSans-Black.ttf", .weight = 900 },
+        .{ .name = "Fonts/LiberationSans-Regular.ttf", .file = "ui/Fonts/LiberationSans-Regular.ttf", .weight = 400 },
+    },
+    .fallbacks = .{"ui/Fonts/LiberationSans-Regular.ttf"},
+}

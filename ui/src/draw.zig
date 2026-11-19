@@ -1,6 +1,6 @@
 //! Renderer-neutral commands in device pixels, except source rectangles in texture texels.
 const std = @import("std");
-const text = @import("text_api.zig");
+const text = @import("gk_ui_text_api");
 
 pub const Rect = text.Rect;
 pub const TextureId = u32;
@@ -31,6 +31,8 @@ pub const Glyph = struct {
     /// Outline width is in canvas pixels.
     outline: ?Outline = null,
     shadow: ?struct { offset: [2]f32, color: Color } = null,
+    sdf_texels_per_canvas: f32 = 1,
+    sdf_texels_per_device_pixel: f32 = 1,
 
     pub const Outline = struct { width: f32, color: Color };
 };

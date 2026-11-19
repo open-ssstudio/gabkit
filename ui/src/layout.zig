@@ -3,10 +3,11 @@ const std = @import("std");
 const schema = @import("schema.zig");
 const tree = @import("tree.zig");
 const draw = @import("draw.zig");
-const text = @import("text_api.zig");
+const paint = @import("paint.zig");
+const text = @import("gk_ui_text_api");
 const Tree = tree.Tree;
 const Node = tree.Node;
-const Id = tree.Id;
+const Index = tree.Index;
 const Constraint = tree.Constraint;
 const Vec = [2]f32;
 pub const Error = text.Error || error{InvalidView};
@@ -22,6 +23,7 @@ pub fn ensure(t: *Tree, view: Tree.View) Error!bool {
     }
     if (t.layout_revision == t.revision) return false;
     errdefer t.laid_out = false;
+    var relayout = false;
     for (t.layout_dirty.items) |id| {
         const n = &t.nodes[id];
         if (!n.arrange_dirty or deferHidden(t, id)) continue;
@@ -33,9 +35,11 @@ pub fn ensure(t: *Tree, view: Tree.View) Error!bool {
             _ = try measure(t, id, key);
             try arrange(t, id, n.rect, key);
         }
+        relayout = true;
     }
+    try updateInk(t, 0);
     finish(t);
-    return true;
+    return relayout;
 }
 
 pub fn full(t: *Tree, view: Tree.View) Error!void {
@@ -48,17 +52,20 @@ pub fn full(t: *Tree, view: Tree.View) Error!void {
     }
     const scale = @min(view.pixels[0] / view.reference[0], view.pixels[1] / view.reference[1]) * view.zoom;
     if (!std.math.isFinite(scale) or scale <= 0) return error.InvalidView;
-    const changed_text_view = scale != t.scale or t.view == null or t.view.?.rtl != view.rtl;
+    const changed_text_view = scale != t.scale or t.view == null;
     t.view = view;
     t.scale = scale;
     for (t.nodes) |*n| {
         n.measure_dirty = true;
         n.arrange_dirty = true;
+        n.ink_dirty = true;
+        n.text_dirty = true;
         if (changed_text_view) t.invalidateText(n);
     }
     t.paint_full = true;
     t.emit_epoch +%= 1;
     try root(t, view);
+    try updateInk(t, 0);
     finish(t);
 }
 
@@ -69,9 +76,9 @@ fn finish(t: *Tree) void {
     t.layout_revision = t.revision;
 }
 
-fn deferHidden(t: *Tree, start: Id) bool {
-    var outermost: ?Id = null;
-    var id: ?Id = start;
+fn deferHidden(t: *Tree, start: Index) bool {
+    var outermost: ?Index = null;
+    var id: ?Index = start;
     while (id) |i| : (id = t.nodes[i].parent) {
         if (!t.nodes[i].p.visible) outermost = i;
     }
@@ -166,7 +173,7 @@ fn dependent(mode: schema.AxisSize) bool {
     return mode == .aspect or mode == .texture_aspect;
 }
 
-fn measure(t: *Tree, id: Id, key: Constraint) Error!Vec {
+fn measure(t: *Tree, id: Index, key: Constraint) Error!Vec {
     const n = &t.nodes[id];
     if (!n.measure_dirty and schema.equal(n.measure_key, @as(?Constraint, key))) return n.measured;
     const modes = axes(n);
@@ -187,6 +194,11 @@ fn measure(t: *Tree, id: Id, key: Constraint) Error!Vec {
         if (key.forced[i] == null and dependent(modes[i]) and !fit[1 - i]) {
             size[i] = clamp(n, i, aspectSize(t, n, modes[i], i, size[1 - i]));
         }
+    }
+    if (n.p.text != null and (fit[0] or fit[1] or n.fit_text_width != null)) {
+        n.text_dirty = true;
+        t.markPaint(id);
+        t.markInk(id);
     }
     n.fit_text_width = null;
     if (fit[0] or fit[1]) {
@@ -494,14 +506,19 @@ fn alignmentOffset(alignment: schema.Align, spare: f32) f32 {
     };
 }
 
-fn arrange(t: *Tree, id: Id, rect: draw.Rect, key: Constraint) Error!void {
+fn arrange(t: *Tree, id: Index, rect: draw.Rect, key: Constraint) Error!void {
     const n = &t.nodes[id];
     const moved = !schema.equal(n.rect, rect);
     n.layout_key = key;
     if (!moved and !n.arrange_dirty) return;
     n.rect = rect;
     n.arrange_dirty = false;
-    if (moved) t.markPaint(id);
+    if (moved) {
+        n.text_dirty = true;
+        t.markInk(id);
+        // A moved clip or scale pivot changes the paint geometry of its descendants.
+        if (n.p.clip or n.paint.sx != 1 or n.paint.sy != 1) t.markSubtreePaint(id) else t.markPaint(id);
+    }
     if (!n.p.visible or n.first == null) return;
     const at: Vec = .{ rect.x + n.p.padding[0], rect.y + n.p.padding[1] };
     const available = content(n, .{ rect.w, rect.h });
@@ -561,11 +578,64 @@ fn arrange(t: *Tree, id: Id, rect: draw.Rect, key: Constraint) Error!void {
             dst = .{ .x = at[0] + pos[0], .y = at[1] + pos[1], .w = size[0], .h = size[1] };
         }
         try arrange(t, i, dst, ckey);
-        if (moved) {
-            // Ancestor transforms use their layout box as a pivot, including when a child stays in place.
-            if (!schema.equal(n.paint, tree.PaintTransform{})) {
-                for (i..c.end) |descendant| t.markPaint(@intCast(descendant));
+    }
+}
+
+fn updateInk(t: *Tree, id: Index) Error!void {
+    const n = &t.nodes[id];
+    if (!n.ink_dirty) return;
+    if (n.p.visible) {
+        if (n.text_dirty) try prepareText(t, n);
+        var ink = n.own_ink;
+        var child = n.first;
+        while (child) |i| : (child = t.nodes[i].next) {
+            const c = &t.nodes[i];
+            try updateInk(t, i);
+            // The scissor bounds descendants. The node's own commands precede it.
+            if (c.p.visible and !n.p.clip) ink.include(c.subtree_ink.transform((paint.Paint{}).compose(c)));
+        }
+        n.subtree_ink = ink;
+    }
+    n.ink_dirty = false;
+}
+
+fn textAlignment(value: anytype, spare: f32) f32 {
+    return switch (value) {
+        .start => 0,
+        .center => spare / 2,
+        .end => spare,
+    };
+}
+
+fn prepareText(t: *Tree, n: *Node) Error!void {
+    n.own_ink = .fromRect(n.rect);
+    n.text_block = null;
+    if (n.p.text) |style| {
+        const pad = n.p.padding;
+        const available = content(n, .{ n.rect.w, n.rect.h });
+        const width = available[0];
+        const wrap_width = if (n.fit_text_width) |measured| blk: {
+            // Padding addition and subtraction can round a fitted width down by a few ULPs.
+            const epsilon = 2 * std.math.floatEps(f32) * @max(measured, 2 * pad[0]);
+            break :blk if (@abs(measured - width) <= epsilon) measured else width;
+        } else width;
+        if (try t.textLayout(n, wrap_width)) |block| {
+            const spare = width - block.metrics.w;
+            const start = textAlignment(style.halign, spare);
+            const inset = if (t.view.?.rtl) spare - start else start;
+            // Wrapped lines are aligned by the engine, which clamps overflow insets to zero.
+            const align_block = style.wrap == .none or (block.metrics.lines == 1 and spare < 0);
+            const placed_text: Node.TextBlock = .{
+                .id = block.id,
+                .x = n.rect.x + pad[0] + if (align_block) inset else 0,
+                .y = n.rect.y + pad[1] + textAlignment(style.valign, available[1] - block.metrics.h),
+            };
+            n.text_block = placed_text;
+            // Glyph quads include the SDF atlas padding used by outlines and shadows.
+            for (t.engine.?.glyphs(block.id)) |glyph| {
+                n.own_ink.include(.fromRect(placed_text.glyphRect(glyph)));
             }
         }
     }
+    n.text_dirty = false;
 }

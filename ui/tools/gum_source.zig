@@ -160,7 +160,12 @@ fn reportLists(a: Allocator, report: *Report, element: []const u8, node: gum.xml
         var out: std.Io.Writer.Allocating = .init(a);
         defer out.deinit();
         try xmlWrite(&out.writer, node);
-        try report.add(.property, "{s}: VariableList = {s}", .{ element, out.written() });
+        const value = node.child("Value");
+        if (value != null and value.?.children.len == 0 and value.?.text.len == 0) {
+            try report.note(.property, "{s}: VariableList = {s}", .{ element, out.written() });
+        } else {
+            try report.add(.property, "{s}: VariableList = {s}", .{ element, out.written() });
+        }
         return;
     }
     for (node.children) |child| try reportLists(a, report, element, child);
