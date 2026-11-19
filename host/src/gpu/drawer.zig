@@ -15,6 +15,7 @@ pub const Blend = batch.Blend;
 pub const Filter = batch.Filter;
 pub const World = batch.World;
 
+const black: draw.Color = .{ .r = 0, .g = 0, .b = 0, .a = 255 };
 const max_dimension = std.math.maxInt(i31);
 
 const default_upload_bytes = 8 * 1024 * 1024;
@@ -59,6 +60,10 @@ pub const UiLayer = struct {
 pub const Layer = union(enum) {
     ui: UiLayer,
     world: []const World,
+    /// Switch to this target and clear it. Following layers use its pixel coordinates.
+    offscreen: struct { target: Offscreen, clear: draw.Color = black },
+    /// Resume drawing to the primary target, preserving earlier primary layers.
+    main,
 };
 
 pub const Frame = struct {
@@ -69,7 +74,7 @@ pub const Frame = struct {
     ui_textures: []const ?Texture = &.{},
     above_ui: []const World = &.{},
     text: ?Text = null,
-    clear: draw.Color = .{ .r = 0, .g = 0, .b = 0, .a = 255 },
+    clear: draw.Color = black,
 
     fn orderedLayers(frame: Frame, legacy: *[3]Layer) ![]const Layer {
         if (frame.layers.len != 0) {
@@ -124,13 +129,21 @@ const Target = struct {
     window: ?*sdl.SDL_Window = null,
 };
 
-pub const Stats = struct { quads: usize, draws: usize };
+const RenderPass = struct {
+    offscreen: ?Offscreen = null,
+    clear: ?draw.Color,
+    first_run: usize,
+    end_run: usize = 0,
+};
+
+pub const Stats = struct { quads: usize, draws: usize, passes: usize = 1 };
 
 pub const Drawer = struct {
     device: Device,
     allocator: std.mem.Allocator,
     options: Options,
     batch: batch.Batch,
+    passes: std.ArrayList(RenderPass),
     arrays: [2]atlas.Array,
     regions: []atlas.Region,
     atlas_staging: ?*sdl.SDL_GPUTransferBuffer = null,
@@ -138,6 +151,7 @@ pub const Drawer = struct {
     queued: std.ArrayList(QueuedUpload) = .empty,
     upload_pixels: std.ArrayList(u8) = .empty,
     logged_growth: bool = false,
+    logged_pass_growth: bool = false,
     logged_atlas_growth: bool = false,
     unfenced_submit: bool = false,
     slots: [3]Slot = @splat(.{}),
@@ -169,11 +183,14 @@ pub const Drawer = struct {
             const sdf = try atlas.Array.init(a, options.sdf);
             errdefer a.free(sdf.pages);
             const regions = try a.alloc(atlas.Region, options.max_uploads);
+            errdefer a.free(regions);
+            const passes = try std.ArrayList(RenderPass).initCapacity(a, 8);
             break :allocate .{
                 .device = device,
                 .allocator = a,
                 .options = options,
                 .batch = geometry,
+                .passes = passes,
                 .arrays = .{ bitmap, sdf },
                 .regions = regions,
             };
@@ -231,6 +248,7 @@ pub const Drawer = struct {
         }
         drawer.allocator.free(drawer.regions);
         drawer.batch.deinit(drawer.allocator);
+        drawer.passes.deinit(drawer.allocator);
     }
 
     pub fn wait(drawer: *Drawer) !void {
@@ -305,13 +323,53 @@ pub const Drawer = struct {
         return ib;
     }
 
-    fn prepare(drawer: *Drawer, layers: []const Layer, w: u32, h: u32) !void {
-        drawer.batch.reset(w, h);
+    fn prepare(drawer: *Drawer, layers: []const Layer, main: Target, clear: draw.Color) !void {
+        drawer.passes.clearRetainingCapacity();
+        drawer.batch.reset();
+        drawer.batch.beginPass(main.width, main.height);
+        var active: RenderPass = .{ .clear = clear, .first_run = 0 };
+        var main_started = false;
         const sample: batch.Sample = if (drawer.options.linear) .sprite_linear else .sprite_point;
         for (layers) |layer| switch (layer) {
             .world => |commands| drawer.world(commands, sample),
             .ui => |display| try drawer.prepareUi(display, sample),
+            .offscreen => |next| {
+                if (next.target.device.handle != drawer.device.handle) return error.WrongDevice;
+                if (try drawer.finishPass(active, main, false)) main_started = true;
+                active = .{ .offscreen = next.target, .clear = next.clear, .first_run = drawer.batch.run_count };
+                drawer.batch.beginPass(next.target.width, next.target.height);
+            },
+            .main => {
+                if (active.offscreen == null) continue;
+                _ = try drawer.finishPass(active, main, false);
+                active = .{ .clear = if (main_started) null else clear, .first_run = drawer.batch.run_count };
+                drawer.batch.beginPass(main.width, main.height);
+            },
         };
+        if (try drawer.finishPass(active, main, !main_started)) main_started = true;
+        if (!main_started) {
+            drawer.passes.appendAssumeCapacity(.{
+                .clear = clear,
+                .first_run = drawer.batch.run_count,
+                .end_run = drawer.batch.run_count,
+            });
+        }
+    }
+
+    /// Return whether the primary attachment was recorded.
+    fn finishPass(drawer: *Drawer, active: RenderPass, main: Target, require_main: bool) !bool {
+        const end = drawer.batch.run_count;
+        if (active.offscreen == null and active.first_run == end and !require_main) return false;
+        const attachment = if (active.offscreen) |target| target.texture else main.texture;
+        if (attachment) |texture| {
+            for (drawer.batch.runs[active.first_run..end]) |run| {
+                if (run.texture == texture) return error.TextureFeedback;
+            }
+        }
+        var pass = active;
+        pass.end_run = end;
+        drawer.passes.appendAssumeCapacity(pass);
+        return active.offscreen == null;
     }
 
     fn prepareUi(drawer: *Drawer, display: UiLayer, default: batch.Sample) !void {
@@ -436,6 +494,7 @@ pub const Drawer = struct {
 
     fn grow(drawer: *Drawer, layers: []const Layer) !void {
         var quads: usize = 0;
+        var passes: usize = 1;
         for (layers) |layer| switch (layer) {
             .world => |commands| quads = try std.math.add(usize, quads, commands.len),
             .ui => |display| for (display.commands) |cmd| {
@@ -445,7 +504,15 @@ pub const Drawer = struct {
                     else => 0,
                 });
             },
+            .main, .offscreen => passes = try std.math.add(usize, passes, 1),
         };
+        if (passes > drawer.passes.capacity) {
+            try drawer.passes.ensureTotalCapacity(drawer.allocator, passes);
+            if (!drawer.logged_pass_growth) {
+                drawer.logged_pass_growth = true;
+                sdl.SDL_Log("GabKit drawer grew render pass capacity at a frame boundary");
+            }
+        }
         if (quads > drawer.batch.vertices.len / 4) {
             const capacity = @max(quads, drawer.batch.vertices.len / 2);
             const vertex_bytes = std.math.cast(u32, try std.math.mul(usize, capacity, 4 * @sizeOf(batch.Vertex))) orelse
@@ -621,7 +688,7 @@ pub const Drawer = struct {
         try slot.wait(device);
         errdefer for (&drawer.arrays) |*array| array.rollback();
         try drawer.ensureAtlasTextures();
-        try drawer.prepare(layers, target.width, target.height);
+        try drawer.prepare(layers, target, frame.clear);
         const uploads = try drawer.uploadBeforeDraw(slot);
         const vertices = std.mem.sliceAsBytes(drawer.batch.vertices[0..drawer.batch.used]);
         if (vertices.len != 0) {
@@ -649,7 +716,14 @@ pub const Drawer = struct {
             sdl.SDL_UploadToGPUBuffer(copy, &.{ .transfer_buffer = slot.staging }, &.{ .buffer = slot.vertices, .size = @intCast(vertices.len) }, false);
             sdl.SDL_EndGPUCopyPass(copy);
         }
-        drawer.encode(cmd, slot, output, frame.clear, pipelines);
+        for (drawer.passes.items) |pass| {
+            const offscreen = pass.offscreen;
+            const pass_target: Target = if (offscreen) |t|
+                .{ .texture = t.texture, .width = t.width, .height = t.height }
+            else
+                output;
+            drawer.encode(cmd, slot, pass_target, pass.clear, drawer.batch.runs[pass.first_run..pass.end_run], if (offscreen != null) drawer.pipelines else pipelines);
+        }
         slot.fence = sdl.SDL_SubmitGPUCommandBufferAndAcquireFence(cmd) orelse {
             // SDL may have submitted the copy before the swapchain presentation failed.
             drawer.unfenced_submit = true;
@@ -660,26 +734,26 @@ pub const Drawer = struct {
         for (&drawer.arrays) |*array| array.committed = array.count;
         drawer.queued.clearRetainingCapacity();
         drawer.upload_pixels.clearRetainingCapacity();
-        return .{ .quads = drawer.batch.used / 4, .draws = drawer.batch.run_count };
+        return .{ .quads = drawer.batch.used / 4, .draws = drawer.batch.run_count, .passes = drawer.passes.items.len };
     }
 
-    fn encode(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, slot: *Slot, target: Target, clear: ui.draw.Color, pipelines: pipeline.Set) void {
-        const c = color(clear);
+    fn encode(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, slot: *Slot, target: Target, clear: ?draw.Color, runs: []const batch.Run, pipelines: pipeline.Set) void {
+        const c = color(clear orelse black);
         const pass = sdl.SDL_BeginGPURenderPass(cmd, &.{
             .texture = target.texture,
-            .load_op = sdl.SDL_GPU_LOADOP_CLEAR,
+            .load_op = if (clear != null) sdl.SDL_GPU_LOADOP_CLEAR else sdl.SDL_GPU_LOADOP_LOAD,
             .store_op = sdl.SDL_GPU_STOREOP_STORE,
             .clear_color = .{ .r = c[0], .g = c[1], .b = c[2], .a = c[3] },
         }, 1, null);
         defer sdl.SDL_EndGPURenderPass(pass);
-        if (drawer.batch.run_count == 0) return;
+        if (runs.len == 0) return;
         const transform: [4]f32 = .{ 2 / @as(f32, @floatFromInt(target.width)), -2 / @as(f32, @floatFromInt(target.height)), 0, 0 };
         sdl.SDL_PushGPUVertexUniformData(cmd, 0, &transform, @sizeOf(@TypeOf(transform)));
         sdl.SDL_BindGPUVertexBuffers(pass, 0, &.{ .buffer = slot.vertices }, 1);
         sdl.SDL_BindGPUIndexBuffer(pass, &.{ .buffer = drawer.index }, sdl.SDL_GPU_INDEXELEMENTSIZE_32BIT);
         var active_pipeline: ?*sdl.SDL_GPUGraphicsPipeline = null;
         var active_clip: ?batch.Clip = null;
-        for (drawer.batch.runs[0..drawer.batch.run_count]) |run| {
+        for (runs) |run| {
             const p = pipelines.forRun(run);
             if (active_pipeline != p) {
                 sdl.SDL_BindGPUGraphicsPipeline(pass, p);
@@ -744,6 +818,11 @@ pub const Offscreen = struct {
             .width = w,
             .height = h,
         };
+    }
+
+    /// Borrow the color attachment as a sprite texture. The Offscreen still owns it.
+    pub fn asTexture(target: Offscreen) Texture {
+        return .{ .handle = target.texture, .width = target.width, .height = target.height };
     }
 
     pub fn deinit(target: Offscreen) void {

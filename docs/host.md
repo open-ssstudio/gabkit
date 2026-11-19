@@ -66,6 +66,12 @@ for a field. The optional IME area uses SDL window coordinates. Committed text a
    their destination center after applying per-axis scale. Solid quads use a reusable white texture.
 4. For screenshots, call `Drawer.render` with a same-device RGBA8 `Offscreen`. `readRgba` takes a caller-owned
    slice and waits on a fence. `writePng` makes an opaque PNG for comparison with `ui-shot`.
+   Use a `.offscreen` layer to switch to and clear a separate same-device target mid-frame.
+   Following layers use that target's pixel coordinates. Use `.main` to resume the primary target
+   and preserve earlier primary layers. `Offscreen.asTexture()` borrows its color attachment
+   for sprites in a later pass. Keep the offscreen alive and release it with `Offscreen.deinit`.
+   Each pass stores its output before the next one starts. Sampling the active attachment returns
+   `error.TextureFeedback`.
 
 Quads and nine-slices use the raylib backend's triangle order and rounded destination borders.
 `Options.linear` sets the default sampler. A sprite can override it with `Sprite.filter`, and a UI
@@ -100,15 +106,17 @@ fixed-size GPU upload buffer and a retained CPU queue for retrying snapshots. Se
 zero to defer allocation of the default-size buffer until the first upload. Each copy batch fits
 the staging buffer and its region table. A large update can span batches, with a fence wait before
 reusing the buffer. The final batch can share the draw submission. Geometry grows at the frame
-boundary and uses bounded index chunks inside one render pass. It preserves texture, scissor and
-paint order. Default and Forge settings both reserve 15.125 MiB of host-visible GPU transfer capacity
+boundary and uses bounded index chunks. Adjacent layers on the same target share a render pass.
+Offscreen switches reserve pass records at the frame boundary and share the same vertex upload.
+Texture, scissor and paint order are preserved. Default and Forge settings both reserve 15.125 MiB of host-visible GPU transfer capacity
 (7.125 MiB vertex staging plus 8 MiB atlas staging). This excludes the CPU queue, assets and readback.
 
 The host GPU test warms a shared shaped engine and redraws four screens interleaved with world
 sprites for 64 measured frames, including scrolling and text changes. It checks UI, text engine and drawer allocations, and counts SDL allocation calls
 and requested bytes through `SDL_SetMemoryFunctions`. The test also checks atlas upload retries and
-growth with controlled glyph data.
-It covers offscreen drawing. Allocation counts for swapchain presentation and the callback shell
+growth with controlled glyph data. It checks the full pixels after drawing a low-resolution target,
+resuming the primary attachment and sampling the low-resolution texture at two offsets. That path
+also runs for 64 warm frames with zero drawer bytes and zero SDL allocation calls. Allocation counts for swapchain presentation and the callback shell
 are outside the automated test. The GPU portion skips if a Vulkan or Metal device is unavailable.
 
 ## Build and tools

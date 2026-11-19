@@ -181,6 +181,7 @@ test "renderer retries owned uploads and redraws changing UI without warm alloca
     try std.testing.expectEqual(64, pixels[4 * 4]);
 
     try checkWarmShapedFrames(device, &target);
+    try checkOffscreenTexture(device, &target);
 }
 
 fn checkWarmShapedFrames(device: gpu.Device, target: *gpu.Offscreen) !void {
@@ -234,6 +235,7 @@ fn checkWarmShapedFrames(device: gpu.Device, target: *gpu.Offscreen) !void {
             uploads_seen += snapshot.uploads.len;
             const stats = try drawer.render(target.*, .{ .layers = &layers, .text = snapshot });
             try std.testing.expectEqual(5, stats.quads);
+            try std.testing.expectEqual(1, stats.passes);
             try std.testing.expectEqual(3, stats.draws);
             if (phase == 0 and i == 0) {
                 try std.testing.expect(snapshot.uploads.len > 0);
@@ -300,6 +302,7 @@ fn checkLayerOrder(drawer: *gpu.Drawer, target: *gpu.Offscreen) !void {
     };
     const stats = try drawer.render(target.*, .{ .layers = layers });
     try std.testing.expectEqual(5, stats.quads);
+    try std.testing.expectEqual(1, stats.passes);
     try std.testing.expectEqual(1, stats.draws);
     var pixels: [32 * 32 * 4]u8 = undefined;
     try target.readRgba(&pixels);
@@ -376,4 +379,77 @@ fn checkBlendAndFilter(drawer: *gpu.Drawer, target: *gpu.Offscreen) !void {
     try std.testing.expectError(error.BadFilterCount, drawer.render(target.*, .{ .layers = &.{
         .{ .ui = .{ .commands = commands, .textures = &.{tex}, .filters = &.{.linear} } },
     } }));
+}
+
+fn checkOffscreenTexture(device: gpu.Device, target: *gpu.Offscreen) !void {
+    var counter = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var drawer = try gpu.Drawer.init(counter.allocator(), device, .{ .max_quads = 16, .upload_bytes = 0 });
+    defer drawer.deinit();
+    var low = try gpu.Offscreen.init(device, 2, 2);
+    defer low.deinit();
+
+    const left: ui.draw.Color = .{ .r = 20, .g = 80, .b = 140, .a = 255 };
+    const right: ui.draw.Color = .{ .r = 200, .g = 40, .b = 60, .a = 255 };
+    const background: ui.draw.Color = .{ .r = 7, .g = 11, .b = 13, .a = 255 };
+    const white: ui.draw.Color = .{ .r = 255, .g = 255, .b = 255, .a = 255 };
+    const under: gpu.World = .{ .solid = .{
+        .dst = .{ .x = 0, .y = 0, .w = 32, .h = 32 },
+        .tint = background,
+    } };
+    const stripe: gpu.World = .{ .solid = .{
+        .dst = .{ .x = 1, .y = 0, .w = 1, .h = 2 },
+        .tint = right,
+    } };
+    const zoom: gpu.Sprite = .{
+        .texture = low.asTexture(),
+        .src = .{ .x = 0, .y = 0, .w = 2, .h = 2 },
+        .dst = .{ .x = 0, .y = 0, .w = 16, .h = 16 },
+        .tint = white,
+        .blend = .replace,
+    };
+    var offset = zoom;
+    offset.dst.x += 4;
+    offset.blend = .red_only;
+    const frame: gpu.Frame = .{ .layers = &.{
+        .{ .world = &.{under} },
+        .{ .offscreen = .{ .target = low, .clear = left } },
+        .{ .world = &.{stripe} },
+        .main,
+        .{ .world = &.{ .{ .sprite = zoom }, .{ .sprite = offset } } },
+    } };
+    const feedback: gpu.Layer = .{ .world = &.{.{ .sprite = zoom }} };
+    try std.testing.expectError(error.TextureFeedback, drawer.render(low, .{ .layers = &.{feedback} }));
+    try std.testing.expectError(error.TextureFeedback, drawer.render(target.*, .{ .layers = &.{
+        .{ .offscreen = .{ .target = low } }, feedback,
+    } }));
+
+    for (0..8) |_| _ = try drawer.render(target.*, frame);
+    try drawer.wait();
+    const bytes = counter.allocated_bytes;
+    const sdl_calls = Memory.calls.load(.monotonic);
+    for (0..64) |_| {
+        const stats = try drawer.render(target.*, frame);
+        try std.testing.expectEqual(3, stats.passes);
+        try std.testing.expectEqual(4, stats.draws);
+    }
+    try drawer.wait();
+    try std.testing.expectEqual(bytes, counter.allocated_bytes);
+    try std.testing.expectEqual(sdl_calls, Memory.calls.load(.monotonic));
+
+    var pixels: [32 * 32 * 4]u8 = undefined;
+    try target.readRgba(&pixels);
+    for (0..32) |y| for (0..32) |x| {
+        var want = background;
+        if (y < 16) {
+            if (x < 16) want = if (x < 8) left else right;
+            if (x >= 4 and x < 20) want.r = if (x < 12) left.r else right.r;
+        }
+        try std.testing.expectEqualSlices(u8, &.{ want.r, want.g, want.b, want.a }, pixels[(y * 32 + x) * 4 ..][0..4]);
+    };
+
+    // With no original primary layers, the first offscreen pass runs before the main clear.
+    const stats = try drawer.render(target.*, .{ .layers = frame.layers[1..] });
+    try std.testing.expectEqual(2, stats.passes);
+    try target.readRgba(&pixels);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 255 }, pixels[pixels.len - 4 ..]);
 }

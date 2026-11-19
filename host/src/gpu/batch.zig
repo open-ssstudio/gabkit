@@ -101,6 +101,7 @@ pub const Batch = struct {
     runs: []Run,
     used: usize = 0,
     run_count: usize = 0,
+    first_run: usize = 0,
     chunk_vertices: usize,
     clips: [257]Clip = undefined,
     depth: usize = 0,
@@ -116,9 +117,13 @@ pub const Batch = struct {
         a.free(batch.runs);
     }
 
-    pub fn reset(batch: *Batch, w: u32, h: u32) void {
+    pub fn reset(batch: *Batch) void {
         batch.used = 0;
         batch.run_count = 0;
+    }
+
+    pub fn beginPass(batch: *Batch, w: u32, h: u32) void {
+        batch.first_run = batch.run_count;
         batch.depth = 0;
         batch.clips[0] = .full(w, h);
     }
@@ -165,7 +170,7 @@ pub const Batch = struct {
 
     fn nextRun(batch: *Batch, texture: *sdl.SDL_GPUTexture, sample: Sample, blend: Blend, clip: Clip) *Run {
         const local = batch.used % batch.chunk_vertices;
-        if (local != 0 and batch.run_count != 0) {
+        if (local != 0 and batch.run_count != batch.first_run) {
             const last = &batch.runs[batch.run_count - 1];
             if (last.texture == texture and last.sample == sample and last.blend == blend and std.meta.eql(last.clip, clip)) return last;
         }
@@ -207,7 +212,8 @@ test "adjacent runs merge and nested clips restore their parent" {
         .tint = .{ .r = 255, .g = 255, .b = 255, .a = 255 },
     };
     for (0..10) |_| {
-        batch.reset(100, 100);
+        batch.reset();
+        batch.beginPass(100, 100);
         batch.quad(q, .sprite_point, .{});
         batch.quad(q, .sprite_point, .{});
         try batch.push(.{ .x = 4.9, .y = 8, .w = 12, .h = 7 });
