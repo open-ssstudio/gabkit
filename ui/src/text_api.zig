@@ -7,7 +7,7 @@
 
 const std = @import("std");
 
-pub const Error = error{ OutOfMemory, UnknownStyle, FontLoad };
+pub const Error = error{ OutOfMemory, UnknownStyle, FontLoad, InvalidAttributes };
 
 /// Index into the engine's style table, resolved once per distinct style name (`schema.Text.style`).
 pub const StyleId = u32;
@@ -31,6 +31,46 @@ pub const Request = struct {
     scale: f32 = 1,
     /// BCP 47 language tag of the text, "" = the interface language. Drives font fallback and line breaking.
     lang: []const u8 = "",
+    /// Attributes for text, indexed by Unicode codepoint. Storage is borrowed for layout().
+    rich: ?Attributes = null,
+};
+
+pub const Tint = [4]u8;
+pub const white: Tint = .{ 255, 255, 255, 255 };
+
+pub const RichStyle = struct {
+    /// Overrides Request.style. The catalog entry supplies the font chain, features and raster mode.
+    font_style: ?StyleId = null,
+    tint: Tint = white,
+    size: f32 = 1,
+    link: u16 = 0,
+    fx: u16 = 0,
+    bold: bool = false,
+    italic: bool = false,
+    underline: bool = false,
+    strike: bool = false,
+    nobr: bool = false,
+};
+
+pub const StyleRun = struct { cp_start: u32, cp_end: u32, style_id: u32 };
+pub const IconAlign = enum(u8) { baseline, center, cap };
+pub const Icon = struct {
+    id: u32,
+    advance: f32 = 1,
+    width: f32 = 1,
+    height: f32 = 1,
+    /// Horizontal offset from the pen and vertical offset up from the chosen alignment, in em.
+    bearing: [2]f32 = .{ 0, 0 },
+    align_to: IconAlign = .baseline,
+    inherit_tint: bool = true,
+};
+pub const Object = struct { cp: u32, icon: Icon };
+pub const Attributes = struct {
+    /// Sorted, disjoint, nonempty runs. Gaps use the base style.
+    runs: []const StyleRun = &.{},
+    styles: []const RichStyle = &.{},
+    /// Sorted by codepoint, one entry per attributed U+FFFC.
+    objects: []const Object = &.{},
 };
 
 pub const Metrics = struct {
@@ -49,6 +89,7 @@ pub const LayoutId = enum(u32) { _ };
 pub const Layout = struct { id: LayoutId, metrics: Metrics };
 
 pub const GlyphMode = enum(u8) { bitmap, sdf };
+pub const GlyphKind = enum(u8) { glyph, icon, underline, strike };
 
 /// One glyph quad. `dst` is relative to the text block's top-left, before the node's paint transform; the
 /// runtime offsets, snaps and tints it. `src` is in atlas texels.
@@ -57,7 +98,25 @@ pub const Glyph = struct {
     mode: GlyphMode,
     src: Rect,
     dst: Rect,
+    kind: GlyphKind = .glyph,
+    /// Zero is the base style, other values are one plus the index into Attributes.styles.
+    style: u32 = 0,
+    link: u16 = 0,
+    fx: u16 = 0,
+    cluster: u32 = 0,
+    order: u32 = 0,
+    tint: Tint = white,
+    icon: u32 = 0,
+    /// Em fraction for synthetic SDF weight, and horizontal shear per vertical unit.
+    bold: f32 = 0,
+    slant: f32 = 0,
+    /// Effective em size and baseline in layout-local canvas pixels.
+    em: f32 = 0,
+    baseline: f32 = 0,
 };
+
+/// Advance cell of a linked glyph or object in layout-local canvas coordinates.
+pub const LinkCell = struct { left: f32, right: f32, top: f32, bottom: f32, link: u16 };
 
 pub const Rect = extern struct { x: f32, y: f32, w: f32, h: f32 };
 
@@ -83,6 +142,7 @@ pub const Engine = struct {
         style: *const fn (ptr: *anyopaque, name: []const u8) Error!StyleId,
         layout: *const fn (ptr: *anyopaque, req: *const Request) Error!Layout,
         glyphs: *const fn (ptr: *anyopaque, id: LayoutId) []const Glyph,
+        linkCells: ?*const fn (ptr: *anyopaque, id: LayoutId) []const LinkCell = null,
         release: *const fn (ptr: *anyopaque, id: LayoutId) void,
         atlasInfo: *const fn (ptr: *anyopaque, atlas: u16) AtlasInfo,
         /// Uploads produced since the last call, in order. The host applies them before drawing.
@@ -98,6 +158,11 @@ pub const Engine = struct {
     pub fn glyphs(e: Engine, id: LayoutId) []const Glyph {
         return e.vtable.glyphs(e.ptr, id);
     }
+    /// Hit a linked advance cell over the full line height, including linked whitespace. Returns zero without cells.
+    pub fn linkAt(e: Engine, id: LayoutId, x: f32, y: f32) u16 {
+        const cells = e.vtable.linkCells orelse return 0;
+        return hitLinkCells(cells(e.ptr, id), x, y);
+    }
     pub fn release(e: Engine, id: LayoutId) void {
         e.vtable.release(e.ptr, id);
     }
@@ -108,6 +173,29 @@ pub const Engine = struct {
         return e.vtable.takeUploads(e.ptr);
     }
 };
+
+fn hitLinkCells(cells: []const LinkCell, x: f32, y: f32) u16 {
+    var i = cells.len;
+    while (i > 0) {
+        i -= 1;
+        const cell = cells[i];
+        if (x >= cell.left and x < cell.right and y >= cell.top and y < cell.bottom) return cell.link;
+    }
+    return 0;
+}
+
+/// Hit-test glyph ink boxes.
+fn hitLink(quads: []const Glyph, x: f32, y: f32) u16 {
+    var i = quads.len;
+    while (i > 0) {
+        i -= 1;
+        const g = quads[i];
+        const r = g.dst;
+        const local_x = x + g.slant * (y - g.baseline);
+        if (local_x >= r.x and local_x < r.x + r.w and y >= r.y and y < r.y + r.h) return g.link;
+    }
+    return 0;
+}
 
 test {
     std.testing.refAllDecls(@This());
