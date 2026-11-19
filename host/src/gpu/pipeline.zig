@@ -54,7 +54,7 @@ pub const Set = struct {
     pub fn forRun(set: Set, run: batch.Run) *sdl.SDL_GPUGraphicsPipeline {
         return switch (run.sample) {
             .glyph_linear, .glyph_point => set.glyph.?,
-            .sprite_linear, .sprite_point => if (run.straight_only) set.straight_sprite.? else set.sprite[@backingInt(run.sprite_pipeline)].?,
+            .sprite_linear, .sprite_point, .sprite_mip_point, .sprite_mip_linear => if (run.straight_only) set.straight_sprite.? else set.sprite[@backingInt(run.sprite_pipeline)].?,
         };
     }
 };

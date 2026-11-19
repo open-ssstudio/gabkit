@@ -42,11 +42,8 @@ fn ownGeometry(t: *Tree, n: *Node, map: Paint, a: Allocator, commands: *std.Arra
     if (n.p.alpha == 0) return;
     const affine = map.affine(t, n.rect);
     if (n.texture) |tex| {
-        const asset = t.model.textures[tex];
-        const src = if (schema.property(n.p, .region).?.region) |r|
-            draw.Rect{ .x = fi(r[0]), .y = fi(r[1]), .w = fi(r[2]), .h = fi(r[3]) }
-        else
-            draw.Rect{ .x = 0, .y = 0, .w = fi(asset.width), .h = fi(asset.height) };
+        const r = t.textureSource(n).?;
+        const src: draw.Rect = .{ .x = fi(r[0]), .y = fi(r[1]), .w = fi(r[2]), .h = fi(r[3]) };
         if (src.w == 0 or src.h == 0) return;
         const tint = draw.Color.parse(schema.property(n.p, .tint).?.string, n.p.alpha).?;
         var rect = n.rect;

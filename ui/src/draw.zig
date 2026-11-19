@@ -122,6 +122,7 @@ pub const PaintEntry = extern struct {
 
 pub const CommandList = struct {
     paint_table: []const PaintEntry = &.{},
+    /// Baked assets. The host adds runtime registrations to its own table at their returned IDs.
     textures: []const @import("uib.zig").Texture,
     commands: []const Command,
 };

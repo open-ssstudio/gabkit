@@ -300,7 +300,7 @@ const Sdf = struct {
 pub const Renderer = struct {
     a: Allocator,
     textures: []rl.Texture2D = &.{},
-    assets: ?[*]const ui.uib.Texture = null,
+    assets: []const ui.uib.Texture = &.{},
     atlases: std.ArrayList(rl.Texture2D) = .empty,
     pixels: std.ArrayList(u8) = .empty,
     sdf: ?Sdf = null,
@@ -321,12 +321,12 @@ pub const Renderer = struct {
     }
 
     fn clearTextures(r: *Renderer) void {
-        for (r.textures) |tex| {
+        for (r.textures[0..r.assets.len]) |tex| {
             if (tex.id != 0) rl.UnloadTexture(tex);
         }
         r.a.free(r.textures);
         r.textures = &.{};
-        r.assets = null;
+        r.assets = &.{};
     }
 
     /// Bind the model's texture table at load time; files are loaded as the list first uses them.
@@ -334,7 +334,21 @@ pub const Renderer = struct {
         r.clearTextures();
         r.textures = try r.a.alloc(rl.Texture2D, list.textures.len);
         @memset(r.textures, std.mem.zeroes(rl.Texture2D));
-        r.assets = list.textures.ptr;
+        r.assets = list.textures;
+    }
+
+    /// After binding the model, store a borrowed runtime texture handle.
+    /// Replace the handle when reusing an ID. Pass a zero texture to clear an entry.
+    /// Rebinding a different model (`bind`, or `prepare` with a new texture slice) clears every
+    /// runtime entry, so set them again afterwards.
+    pub fn setTexture(r: *Renderer, id: draw.TextureId, texture: rl.Texture2D) !void {
+        if (id < r.assets.len) return error.BadTextureId;
+        if (id >= r.textures.len) {
+            const old_len = r.textures.len;
+            r.textures = try r.a.realloc(r.textures, @as(usize, id) + 1);
+            @memset(r.textures[old_len..], std.mem.zeroes(rl.Texture2D));
+        }
+        r.textures[id] = texture;
     }
 
     /// Apply an upload batch before drawing. An atlas ID is scoped to this renderer's text engine.
@@ -375,15 +389,16 @@ pub const Renderer = struct {
     }
 
     pub fn prepare(r: *Renderer, list: draw.CommandList, base: []const u8) !void {
-        if (r.assets != list.textures.ptr or r.textures.len != list.textures.len) try r.bind(list);
+        if (r.assets.ptr != list.textures.ptr or r.assets.len != list.textures.len) try r.bind(list);
         for (list.commands) |command| {
             const id = switch (command) {
                 .quad => |q| q.texture,
                 .nine_slice => |q| q.texture,
                 else => continue,
             };
-            if (id >= list.textures.len) return error.BadTextureId;
+            if (id >= r.textures.len) return error.BadTextureId;
             if (r.textures[id].id != 0) continue;
+            if (id >= list.textures.len) return error.BadTextureId;
             const asset = list.textures[id];
             const path = try std.fs.path.joinZ(r.a, &.{ base, asset.path });
             defer r.a.free(path);

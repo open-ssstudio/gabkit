@@ -9,6 +9,7 @@ pub const Texture = struct {
     width: u32,
     height: u32,
     owner: ?*sdl.SDL_GPUDevice = null,
+    mips: bool = false,
 };
 
 pub const Blend = enum {
@@ -60,7 +61,7 @@ pub const Vertex = extern struct {
     glyph: GlyphStyle,
 };
 
-pub const Sample = enum { sprite_point, sprite_linear, glyph_point, glyph_linear };
+pub const Sample = enum { sprite_point, sprite_linear, glyph_point, glyph_linear, sprite_mip_point, sprite_mip_linear };
 
 pub const SpritePipeline = enum {
     alpha,
@@ -217,7 +218,7 @@ pub const Batch = struct {
         var style = glyph;
         var straight = false;
         switch (sample) {
-            .sprite_point, .sprite_linear => {
+            .sprite_point, .sprite_linear, .sprite_mip_point, .sprite_mip_linear => {
                 straight = s.blend == .straight_alpha;
                 // Sprite quads reuse the glyph atlas layer for the conversion in sprite.frag.
                 style.layer_and_slot = switch (s.blend) {

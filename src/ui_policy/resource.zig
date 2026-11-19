@@ -106,18 +106,34 @@ pub fn TtlTable(comptime Key: type) type {
         /// One tick. Evicted keys are appended to `released` in eviction order (swap-remove order, as the original);
         /// the host releases them afterwards. `current_shower` is never aged.
         pub fn update(self: *Self, gpa: std.mem.Allocator, current_shower: ?Key, released: *std.ArrayList(Key)) std.mem.Allocator.Error!void {
-            var i: usize = 0;
-            while (i < self.entries.items.len) {
-                const e = &self.entries.items[i];
-                if (e.ref_count > 0 or (current_shower != null and std.meta.eql(e.key, current_shower.?))) {
-                    i += 1;
-                    continue;
+            const ReleaseList = struct {
+                allocator: std.mem.Allocator,
+                keys: *std.ArrayList(Key),
+
+                fn append(out: @This(), key: Key) std.mem.Allocator.Error!void {
+                    try out.keys.append(out.allocator, key);
                 }
-                e.time -= 1;
-                if (e.time <= 0) {
-                    try released.append(gpa, e.key);
-                    _ = self.entries.swapRemove(i);
-                    continue;
+            };
+            const pinned: []const Key = if (current_shower) |key| &.{key} else &.{};
+            try self.updatePinned(pinned, ReleaseList{ .allocator = gpa, .keys = released }, ReleaseList.append);
+        }
+
+        /// One tick, emitting each release before removing it. Pinned keys are never aged.
+        pub fn updatePinned(self: *Self, pinned: []const Key, out: anytype, comptime release: fn (@TypeOf(out), Key) std.mem.Allocator.Error!void) std.mem.Allocator.Error!void {
+            var i: usize = 0;
+            entries: while (i < self.entries.items.len) {
+                const e = &self.entries.items[i];
+                if (e.ref_count == 0) {
+                    for (pinned) |key| if (std.meta.eql(e.key, key)) {
+                        i += 1;
+                        continue :entries;
+                    };
+                    if (e.time <= 1) {
+                        try release(out, e.key);
+                        _ = self.entries.swapRemove(i);
+                        continue;
+                    }
+                    e.time -= 1;
                 }
                 i += 1;
             }

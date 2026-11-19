@@ -11,6 +11,13 @@ pub const Id = u64;
 pub const Index = u32;
 pub const Error = error{ OutOfMemory, UnknownElement, UnknownNode, UnknownState, InvalidProperty, InvalidValue, ExpansionLimit };
 
+pub const TextureRegistryError = error{ OutOfMemory, TextureIdOverflow, InvalidTexture, DuplicateTexture, UnknownTexture, TextureInUse };
+
+const RuntimeTexture = struct {
+    name: []const u8,
+    bounds: [4]u32,
+};
+
 pub const PaintTransform = struct {
     sx: f32 = 1,
     sy: f32 = 1,
@@ -196,6 +203,7 @@ pub const Tree = struct {
     a: Allocator,
     model: uib.Model,
     document: uib.Document,
+    runtime_textures: std.ArrayList(?RuntimeTexture) = .empty,
     document_index: u32,
     nodes: []Node,
     engine: ?text.Engine,
@@ -297,8 +305,8 @@ pub const Tree = struct {
                 n.last = remap(indices, n.last);
                 n.next = remap(indices, n.next);
                 n.prev = remap(indices, n.prev);
-                try validateProperties(model, n.p);
-                n.texture = textureId(model, n.p);
+                n.texture = textureId(model, &.{}, n.p);
+                try validateProperties(n.p, textureBounds(model, &.{}, n.texture));
             }
             for (indices, 0..) |*destination, i| {
                 while (destination.* != i) {
@@ -341,6 +349,8 @@ pub const Tree = struct {
                 t.a.destroy(args);
             }
         }
+        for (t.runtime_textures.items) |entry| if (entry) |texture| t.a.free(texture.name);
+        t.runtime_textures.deinit(t.a);
         t.rich_wire_scratch.deinit(t.a);
         t.rich_decode.deinit(t.a);
         t.rich_substitute.deinit(t.a);
@@ -583,6 +593,67 @@ pub const Tree = struct {
         t.markInk(parent);
     }
 
+    /// Registers metadata for a host texture. The returned ID indexes the host's texture table.
+    pub fn registerTexture(t: *Tree, name: []const u8, width: u32, height: u32, region: ?[4]u32) TextureRegistryError!draw.TextureId {
+        const bounds: [4]u32 = region orelse .{ 0, 0, width, height };
+        if (!schema.validValue(.tex, .{ .string = name }) or name.len == 0 or bounds[2] == 0 or bounds[3] == 0 or
+            schema.textureIssue(width, height, bounds, 0) != null)
+            return error.InvalidTexture;
+        if (findTexture(t.model, t.runtime_textures.items, name) != null) return error.DuplicateTexture;
+        const slots = t.runtime_textures.items;
+        const index = for (slots, 0..) |entry, i| {
+            if (entry == null) break i;
+        } else slots.len;
+        const id = std.math.cast(draw.TextureId, t.model.textures.len + index) orelse return error.TextureIdOverflow;
+        const owned = try t.a.dupe(u8, name);
+        errdefer t.a.free(owned);
+        const texture: RuntimeTexture = .{ .name = owned, .bounds = bounds };
+        if (index < slots.len) {
+            slots[index] = texture;
+        } else {
+            try t.runtime_textures.append(t.a, texture);
+        }
+        return id;
+    }
+
+    /// Number of slots required for a host texture table, including vacant runtime IDs.
+    pub fn textureTableLen(t: *const Tree) usize {
+        return t.model.textures.len + t.runtime_textures.items.len;
+    }
+
+    /// A draw list already collected by the host can still refer to this ID until the next collect.
+    pub fn unregisterTexture(t: *Tree, id: draw.TextureId) TextureRegistryError!void {
+        if (id < t.model.textures.len) return error.UnknownTexture;
+        const index = id - t.model.textures.len;
+        if (index >= t.runtime_textures.items.len) return error.UnknownTexture;
+        const entry = &t.runtime_textures.items[index];
+        const texture = entry.* orelse return error.UnknownTexture;
+        for (t.nodes, 0..) |node, i| {
+            if (i >= t.static_count and node.item_root == null) continue;
+            if (node.texture == id) return error.TextureInUse;
+        }
+        entry.* = null;
+        t.a.free(texture.name);
+    }
+
+    pub fn setTexture(t: *Tree, node: Id, texture_id: draw.TextureId) Error!void {
+        try t.set(node, .tex, t.textureName(texture_id) orelse return error.InvalidValue);
+    }
+
+    fn textureName(t: *const Tree, id: draw.TextureId) ?[]const u8 {
+        if (id < t.model.textures.len) return t.model.textures[id].path;
+        const index = id - t.model.textures.len;
+        if (index >= t.runtime_textures.items.len) return null;
+        return (t.runtime_textures.items[index] orelse return null).name;
+    }
+
+    /// A node region is relative to the registered region, in texture pixels.
+    pub fn textureSource(t: *const Tree, n: *const Node) ?[4]u32 {
+        const bounds = textureBounds(t.model, t.runtime_textures.items, n.texture) orelse return null;
+        const region = schema.property(n.p, .region).?.region orelse return bounds;
+        return .{ bounds[0] + region[0], bounds[1] + region[1], region[2], region[3] };
+    }
+
     pub fn set(t: *Tree, id: Id, comptime prop: schema.Property, value: @FieldType(schema.Value, @tagName(schema.propertyType(prop)))) Error!void {
         try t.setValue(id, prop, @unionInit(schema.Value, @tagName(schema.propertyType(prop)), value));
     }
@@ -601,7 +672,8 @@ pub const Tree = struct {
         if (schema.equal(before, value)) return;
         var new = old;
         if (!assign(&new, prop, value)) unreachable;
-        try validateProperties(t.model, new);
+        const texture = if (prop == .tex) textureId(t.model, t.runtime_textures.items, new) else n.texture;
+        try validateProperties(new, textureBounds(t.model, t.runtime_textures.items, texture));
         const owned = switch (prop) {
             .text => .{ &n.owned_strings[0], switch (value.text) {
                 .literal => |bytes| bytes,
@@ -641,7 +713,7 @@ pub const Tree = struct {
             if (!assign(&n.p, prop, stored)) unreachable;
         } else {
             if (prop == .tex) {
-                const resolved = if (textureId(t.model, new)) |tex| t.model.textures[tex].path else "";
+                const resolved = if (texture) |tex| t.textureName(tex).? else "";
                 if (!assign(&new, prop, .{ .string = resolved })) unreachable;
             }
             t.commit(id, old, new);
@@ -749,7 +821,10 @@ pub const Tree = struct {
             };
             if (!try write.apply(&t.pending.items[index], t.model, &t.nodes[write.id], base)) return error.InvalidProperty;
         }
-        for (t.pending.items) |p| try validateProperties(t.model, p);
+        for (t.pending.items) |p| {
+            const id_texture = textureId(t.model, t.runtime_textures.items, p);
+            try validateProperties(p, textureBounds(t.model, t.runtime_textures.items, id_texture));
+        }
         if (!publish) return;
         for (t.pending_ids.items, t.pending.items) |target, p| t.commit(target, t.nodes[target].p, p);
     }
@@ -785,7 +860,8 @@ pub const Tree = struct {
             t.markInk(id);
         }
         const asset = !schema.equal(schema.property(old, .tex), schema.property(new, .tex));
-        if (asset) n.texture = textureId(t.model, new);
+        const old_texture = n.texture;
+        if (asset) n.texture = textureId(t.model, t.runtime_textures.items, new);
         const texture_size = new.size.w.usesTexture() or new.size.h.usesTexture();
         const text_changed = textChanged(old.text, new.text) or shrinkOutline(old) != shrinkOutline(new);
         if (text_changed) {
@@ -793,8 +869,18 @@ pub const Tree = struct {
             t.markInk(id);
             if (!schema.equal(schema.property(old, .style), schema.property(new, .style))) n.style = null;
         }
+        const region_changed = !schema.equal(schema.property(old, .region), schema.property(new, .region));
+        const texture_extent_changed = if (asset and texture_size and !region_changed) blk: {
+            if (schema.property(new, .region).?.region != null) break :blk false;
+            const old_bounds = textureBounds(t.model, t.runtime_textures.items, old_texture);
+            const new_bounds = textureBounds(t.model, t.runtime_textures.items, n.texture);
+            break :blk if (old_bounds != null and new_bounds != null)
+                !std.mem.eql(u32, old_bounds.?[2..4], new_bounds.?[2..4])
+            else
+                (old_bounds == null) != (new_bounds == null);
+        } else false;
         if (dimensions or position or flow or container or
-            (texture_size and (asset or !schema.equal(schema.property(old, .region), schema.property(new, .region)))) or
+            (texture_size and (texture_extent_changed or region_changed)) or
             (text_changed and new.text != null and (new.size.w == .fit or new.size.h == .fit)))
         {
             n.measure_dirty = true;
@@ -1051,16 +1137,33 @@ fn textChanged(a: ?schema.Text, b: ?schema.Text) bool {
     return !schema.equal(first, second);
 }
 
-fn textureId(model: uib.Model, p: schema.Node) ?draw.TextureId {
+fn textureId(model: uib.Model, runtime: []const ?RuntimeTexture, p: schema.Node) ?draw.TextureId {
     const value = schema.property(p, .tex) orelse return null;
-    if (value.string.len == 0) return null;
+    return findTexture(model, runtime, value.string);
+}
+
+fn findTexture(model: uib.Model, runtime: []const ?RuntimeTexture, name: []const u8) ?draw.TextureId {
+    if (name.len == 0) return null;
     for (model.textures, 0..) |texture, i| {
-        if (schema.eql(texture.path, value.string)) return @intCast(i);
+        if (schema.eql(texture.path, name)) return @intCast(i);
+    }
+    for (runtime, model.textures.len..) |slot, i| {
+        const texture = slot orelse continue;
+        if (schema.eql(texture.name, name)) return @intCast(i);
     }
     return null;
 }
 
-fn validateProperties(model: uib.Model, p: schema.Node) Error!void {
+fn textureBounds(model: uib.Model, runtime: []const ?RuntimeTexture, id: ?draw.TextureId) ?[4]u32 {
+    const index = id orelse return null;
+    if (index < model.textures.len) {
+        const baked = model.textures[index];
+        return .{ 0, 0, baked.width, baked.height };
+    }
+    return runtime[index - model.textures.len].?.bounds;
+}
+
+fn validateProperties(p: schema.Node, bounds: ?[4]u32) Error!void {
     if (p.text) |style| {
         if (style.shrink != null and (style.wrap != .none or !schema.validValue(.shrink, .{ .shrink = style.shrink })))
             return error.InvalidValue;
@@ -1072,10 +1175,10 @@ fn validateProperties(model: uib.Model, p: schema.Node) Error!void {
         return error.InvalidValue;
     if (schema.property(p, .tex)) |value| {
         if (value.string.len != 0) {
-            const tex = model.textures[textureId(model, p) orelse return error.InvalidValue];
+            const tex = bounds orelse return error.InvalidValue;
             const region = schema.property(p, .region).?.region;
             const border = if (p.nine) |nine| nine.border else 0;
-            if (schema.textureIssue(tex.width, tex.height, region, border) != null) return error.InvalidValue;
+            if (schema.textureIssue(tex[2], tex[3], region, border) != null) return error.InvalidValue;
         }
     }
     if (schema.property(p, .tint)) |value| {

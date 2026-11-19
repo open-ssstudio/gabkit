@@ -190,6 +190,8 @@ test "renderer retries owned uploads and redraws changing UI without warm alloca
     try std.testing.expectEqual(64, pixels[4 * 4]);
 
     try checkWarmShapedFrames(device, &target);
+    try checkRuntimeTexture(&drawer, &target);
+    try checkMipmaps(&drawer, device);
     try checkOffscreenTexture(device, &target);
     try checkOffscreenAlpha(&drawer, &target);
     try checkPaintLayers(&drawer, &target, &drawer_counts);
@@ -803,5 +805,119 @@ test "cached UI prefix matches uncached frames through atlas growth and recovery
     for (0..3) |i| {
         const layers = [_]gpu.Layer{ .{ .ui = head }, .{ .world = world[0 .. i + 1] } };
         try expectCachedFrame(&cached, &reference, &ct, &rt, &layers, null, "options");
+    }
+}
+
+fn checkRuntimeTexture(drawer: *gpu.Drawer, target: *gpu.Offscreen) !void {
+    const rgba = [_]u8{
+        0,   0,   255, 255,
+        0,   255, 0,   255,
+        255, 0,   0,   255,
+        0,   255, 0,   255,
+    };
+    const texture = try drawer.loadRgba(&rgba, 2, 2, 8);
+    defer drawer.releaseTexture(texture);
+
+    const model: ui.uib.Model = .{
+        .documents = scroll_model.documents,
+        .textures = &.{.{ .path = "authored.png", .width = 1, .height = 1 }},
+        .nodes = &.{
+            .{ .end = 2, .component = null, .local = .{ .name = "Root" } },
+            .{ .end = 2, .component = null, .local = .{ .name = "Icon", .sprite = .{ .tex = "authored.png" } } },
+        },
+    };
+    var allocations = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var project: ui.Project = .{ .arena = .init(std.testing.allocator), .model = model, .content_hash = 0 };
+    defer project.deinit();
+    var screen = try project.create(allocations.allocator(), "Screen", .{ .pixels = .{ 32, 32 } });
+    defer screen.deinit();
+    const icon: ui.host.TypedNode(&.{ .tex, .alpha }, struct {}) = .{ .screen = &screen, .id = screen.runtime.find("Icon").? };
+    _ = try screen.collect();
+    const id = try screen.registerTexture("procedural", texture.width, texture.height, .{ 1, 0, 1, 2 });
+    try std.testing.expectEqual(1, id);
+    try std.testing.expectError(error.DuplicateTexture, screen.registerTexture("authored.png", 2, 2, null));
+    try std.testing.expectError(error.InvalidTexture, screen.registerTexture("bad region", 2, 2, .{ 1, 0, 2, 1 }));
+    // Warm the display cache's existing paint-patch scratch buffer.
+    try icon.set(.alpha, 254);
+    _ = try screen.collect();
+    try icon.set(.alpha, 255);
+    allocations.fail_index = allocations.alloc_index;
+    try icon.set(.tex, "procedural");
+    try std.testing.expectError(error.TextureInUse, screen.unregisterTexture(id));
+    const frame = try screen.collect();
+    try std.testing.expect(!frame.relayout);
+    try std.testing.expectEqual(id, frame.list.commands[0].quad.texture);
+    try std.testing.expectEqual(@as(f32, 1), frame.list.commands[0].quad.src.x);
+    _ = try drawer.render(target.*, .{ .ui_commands = frame.list.commands, .ui_textures = &.{ null, texture } });
+    var pixels: [32 * 32 * 4]u8 = undefined;
+    try target.readRgba(&pixels);
+    for (0..32 * 32) |i| try std.testing.expectEqualSlices(u8, &.{ 0, 255, 0, 255 }, pixels[i * 4 ..][0..4]);
+
+    try icon.setTexture(0);
+    try screen.unregisterTexture(id);
+    try std.testing.expectError(error.InvalidValue, icon.setTexture(id));
+
+    allocations.fail_index = std.math.maxInt(usize);
+    const jpeg = try drawer.loadImage(@embedFile("../src/gpu/testdata/progressive.jpg"), .{ .mips = true });
+    defer drawer.releaseTexture(jpeg);
+    try std.testing.expect(jpeg.mips);
+    try std.testing.expectEqual(48, jpeg.width);
+    try std.testing.expectEqual(64, jpeg.height);
+    const reused = try screen.registerTexture("jpeg", jpeg.width, jpeg.height, .{ 0, 0, 1, 1 });
+    try std.testing.expectEqual(id, reused);
+    try icon.setTexture(reused);
+    const replacement = try screen.collect();
+    _ = try drawer.render(target.*, .{ .ui_commands = replacement.list.commands, .ui_textures = &.{ null, jpeg } });
+    try target.readRgba(&pixels);
+    for (0..32 * 32) |i| {
+        const pixel = pixels[i * 4 ..][0..4];
+        for (pixel, [_]u8{ 0x22, 0x2c, 0x39, 0xff }) |actual, expected| {
+            try std.testing.expect(@abs(@as(i16, actual) - expected) <= 4);
+        }
+    }
+}
+
+fn checkMipmaps(drawer: *gpu.Drawer, device: gpu.Device) !void {
+    const a = std.testing.allocator;
+    const rgba = try a.alloc(u8, 256 * 256 * 4);
+    defer a.free(rgba);
+    for (0..256) |y| for (0..256) |x| {
+        const value: u8 = if ((x + y) % 2 == 0) 0 else 255;
+        rgba[(y * 256 + x) * 4 ..][0..4].* = .{ value, value, value, 255 };
+    };
+    var target = try gpu.Offscreen.init(device, 96, 96);
+    defer target.deinit();
+    var readback: [96 * 96 * 4]u8 = undefined;
+    for ([_][2]u32{ .{ 256, 256 }, .{ 256, 1 } }) |size| {
+        const w, const h = size;
+        for ([_]bool{ false, true }) |mips| {
+            const texture = try drawer.loadRgbaWithOptions(rgba, w, h, w * 4, .{ .mips = mips });
+            defer drawer.releaseTexture(texture);
+            const sprite: gpu.Sprite = .{
+                .texture = texture,
+                .src = .{ .x = 0, .y = 0, .w = @floatFromInt(w), .h = @floatFromInt(h) },
+                .dst = .{ .x = 16, .y = 16, .w = 64, .h = 64 },
+                .tint = .{ .r = 255, .g = 255, .b = 255, .a = 255 },
+                .filter = .point,
+                .rotation = if (w == h) 0.11 else 0,
+            };
+            _ = try drawer.render(target, .{ .layers = &.{.{ .world = &.{.{ .sprite = sprite }} }} });
+            try target.readRgba(&readback);
+            var black: usize = 0;
+            var white: usize = 0;
+            for (28..68) |y| for (28..68) |x| {
+                const value = readback[(y * 96 + x) * 4];
+                if (mips) {
+                    try std.testing.expect(value == 127 or value == 128);
+                } else {
+                    try std.testing.expect(value == 0 or value == 255);
+                    if (value == 0) black += 1 else white += 1;
+                }
+            };
+            if (!mips and w == h) {
+                try std.testing.expect(black > 0);
+                try std.testing.expect(white > 0);
+            }
+        }
     }
 }

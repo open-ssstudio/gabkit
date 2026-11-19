@@ -2223,3 +2223,51 @@ test "mixed paint frames patch siblings, fade clips, and ignore hidden tweens" {
         }
     }
 }
+
+test "runtime sprite regions drive intrinsic size and reject unregister while bound" {
+    const model: uib.Model = .{
+        .documents = &.{doc("Screen", .screen, 0)},
+        .textures = textures,
+        .nodes = &.{
+            .{ .end = 2, .component = null, .local = .{ .name = "Root" } },
+            .{ .end = 2, .component = null, .local = .{
+                .name = "Icon",
+                .size = .{ .w = .{ .texture = 100 }, .h = .{ .texture = 100 } },
+                .sprite = .{ .tex = "art.png" },
+            } },
+        },
+    };
+    var t = try tree.Tree.init(a, model, "Screen", null);
+    defer t.deinit();
+    const icon = t.find("Icon").?;
+    var cache = emit.Cache.init(a);
+    defer cache.deinit();
+
+    var name = "runtime".*;
+    const id = try t.registerTexture(&name, 64, 64, .{ 11, 13, 8, 6 });
+    name[0] = 'X';
+    try t.set(icon, .tex, "runtime");
+    try testing.expectError(error.TextureInUse, t.unregisterTexture(id));
+    try testing.expectError(error.InvalidValue, t.set(icon, .region, .{ 0, 0, 9, 6 }));
+    _ = try layout.ensure(&t, view);
+    try rect(&t, "Icon", 0, 0, 8, 6);
+    try testing.expectEqual(id, (try cache.get(&t)).list.commands[0].quad.texture);
+
+    try t.set(icon, .region, .{ 2, 3, 4, 3 });
+    _ = try layout.ensure(&t, view);
+    try rect(&t, "Icon", 0, 0, 4, 3);
+    try testing.expectEqual(text.Rect{ .x = 13, .y = 16, .w = 4, .h = 3 }, (try cache.get(&t)).list.commands[0].quad.src);
+
+    try t.setTexture(icon, 0);
+    try t.unregisterTexture(id);
+    try testing.expectError(error.InvalidValue, t.setTexture(icon, id));
+    try testing.expectError(error.InvalidValue, t.set(icon, .tex, "runtime"));
+    const next_id = try t.registerTexture("other", 12, 10, .{ 3, 4, 8, 6 });
+    try testing.expectEqual(id, next_id);
+    try testing.expectEqual(@as(usize, id) + 1, t.textureTableLen());
+    try t.setTexture(icon, next_id);
+    _ = try layout.ensure(&t, view);
+    const next_quad = (try cache.get(&t)).list.commands[0].quad;
+    try testing.expectEqual(id, next_quad.texture);
+    try testing.expectEqual(text.Rect{ .x = 5, .y = 7, .w = 4, .h = 3 }, next_quad.src);
+}

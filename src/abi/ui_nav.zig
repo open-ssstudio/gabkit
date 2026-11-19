@@ -27,12 +27,17 @@ const resource = ui.resource;
 pub const gk_time_type = resource.TimeType;
 pub const gk_nav_op_kind = nav.OpKind;
 pub const gk_nav_layer = nav.Layer;
+pub const gk_view_interrupt_policy = enum(u8) { replace = 0, cancel = 1, busy = 2, _ };
 
 /// One thing the host must do. `kind`: 0 load `id` then report `loaded`; 1 run Setup(`state`) on `id` then report
 /// `step_done` (views) / `setup_done` (popups); 2 run GoBack(`state`) on `id` then `step_done`; 3 refresh `id` with
 /// `state` in place then `step_done`; 4 play the hide animation of `id` and deactivate it; 5 activate `id` and play
 /// its show animation; 6 undo a step that failed or was cancelled (keep `id` hidden, restore interactivity); 7 TTL
-/// eviction: destroy `id` and release its resource reference. `state` is the host's opaque token, 0 for none.
+/// eviction: destroy `id` and release its resource reference; 8 retarget the incoming animation to `id` at
+/// its current progress and drive the outgoing view toward hidden. If `id` is the original outgoing view, drive
+/// it toward shown and the original incoming view toward hidden. 9 reverse the animation toward outgoing view
+/// `id`. Retarget and reverse supersede the previous completion. Enable a non-busy policy only if the host
+/// handles both ops. `state` is the host's opaque token, 0 for none.
 pub const gk_nav_op = extern struct {
     kind: gk_nav_op_kind,
     layer: gk_nav_layer,
@@ -93,13 +98,16 @@ const TimeCb = struct {
     fn call(ctx: ?*anyopaque, key: u32) resource.TimeType {
         const cb: *TimeCb = @ptrCast(@alignCast(ctx.?));
         const f = cb.f orelse return .short;
-        return @enumFromInt(f(cb.user, key));
+        return @fromBackingInt(@intCast(f(cb.user, key)));
     }
 };
 
-fn drain(ops: *nav.Ops, out: ?[*]gk_nav_op, max: usize) usize {
+fn drain(ops: *nav.Ops, out: ?[*]gk_nav_op, ids: ?[*]u64, max: usize) usize {
     const n = if (out == null) 0 else @min(ops.items.len, max);
-    for (ops.items[0..n], 0..) |o, i| out.?[i] = opOut(o);
+    for (ops.items[0..n], 0..) |o, i| {
+        out.?[i] = opOut(o);
+        if (ids) |animation_ids| animation_ids[i] = o.animation_id;
+    }
     const rest = ops.items.len - n;
     std.mem.copyForwards(nav.Op, ops.items[0..rest], ops.items[n..]);
     ops.shrinkRetainingCapacity(rest);
@@ -163,11 +171,20 @@ pub export fn gk_view_nav_ops(rt: ?*gk_runtime, h: u64, out: ?[*]gk_nav_op, max:
     const out_count_p = out_count orelse return core.nullArg(rt, "out_count");
     const b = viewOf(rt, h) catch |e| return enterFail(rt, e);
     defer leave(rt, b);
-    out_count_p.* = drain(&b.ops, out, max);
+    out_count_p.* = drain(&b.ops, out, null, max);
     return .ok;
 }
 
-/// Asks for `view` to become current with `state`. `pending` while another transition runs. Switching to the
+/// Like gk_view_nav_ops, with a parallel array of animation IDs for transition_done_for.
+pub export fn gk_view_nav_ops_with_ids(rt: ?*gk_runtime, h: u64, out: ?[*]gk_nav_op, animation_ids: ?[*]u64, max: usize, out_count: ?*usize) gk_status {
+    const out_count_p = out_count orelse return core.nullArg(rt, "out_count");
+    const b = viewOf(rt, h) catch |e| return enterFail(rt, e);
+    defer leave(rt, b);
+    out_count_p.* = drain(&b.ops, out, animation_ids, max);
+    return .ok;
+}
+
+/// Asks for `view` to become current with `state`. `pending` while load, setup, or refresh is outstanding. Switching to the
 /// current view only refreshes it when `can_transition_to_self` is non-zero.
 pub export fn gk_view_nav_request_switch(rt: ?*gk_runtime, h: u64, view: u32, state: u64, can_transition_to_self: u8) gk_status {
     const b = viewOf(rt, h) catch |e| return enterFail(rt, e);
@@ -176,7 +193,28 @@ pub export fn gk_view_nav_request_switch(rt: ?*gk_runtime, h: u64, view: u32, st
     return .ok;
 }
 
-/// Returns to the previous view on the stack. `not_found` when there is none, `pending` while busy.
+/// Pushes a view onto history, including an earlier view. Pushing the current view is a no-op while idle.
+pub export fn gk_view_nav_request_push(rt: ?*gk_runtime, h: u64, view: u32, state: u64) gk_status {
+    const b = viewOf(rt, h) catch |e| return enterFail(rt, e);
+    defer leave(rt, b);
+    b.nav.requestPush(b.allocator, &b.ops, view, state) catch |e| return navStatus(rt, e);
+    return .ok;
+}
+
+/// Selects replacement (0), cancellation (1), or busy (2, default) for animation interrupts.
+pub export fn gk_view_nav_set_interrupt_policy(rt: ?*gk_runtime, h: u64, policy: gk_view_interrupt_policy) gk_status {
+    const b = viewOf(rt, h) catch |e| return enterFail(rt, e);
+    defer leave(rt, b);
+    b.nav.setInterruptPolicy(switch (policy) {
+        .replace => .replace,
+        .cancel => .cancel,
+        .busy => .busy,
+        _ => return core.fail(rt, .invalid_argument, "invalid view interrupt policy", .{}),
+    });
+    return .ok;
+}
+
+/// Returns to the previous view on the stack, with policy-dependent interruption behavior.
 pub export fn gk_view_nav_request_back(rt: ?*gk_runtime, h: u64) gk_status {
     const b = viewOf(rt, h) catch |e| return enterFail(rt, e);
     defer leave(rt, b);
@@ -200,7 +238,7 @@ pub export fn gk_view_nav_loaded(rt: ?*gk_runtime, h: u64, view: u32, ok: u8) gk
     return .ok;
 }
 
-/// Reports the outcome of a setup / go_back / refresh op. Success commits the transition; failure rolls it back.
+/// Reports setup / go_back / refresh. Success starts or retargets the animation. Failure abandons the request.
 pub export fn gk_view_nav_step_done(rt: ?*gk_runtime, h: u64, ok: u8) gk_status {
     const b = viewOf(rt, h) catch |e| return enterFail(rt, e);
     defer leave(rt, b);
@@ -208,11 +246,26 @@ pub export fn gk_view_nav_step_done(rt: ?*gk_runtime, h: u64, ok: u8) gk_status 
     return .ok;
 }
 
-/// The host finished the hide and show ops of a committed transition.
+/// The host finished the current animation. Report only the completion that survived retarget/reverse.
 pub export fn gk_view_nav_transition_done(rt: ?*gk_runtime, h: u64) gk_status {
     const b = viewOf(rt, h) catch |e| return enterFail(rt, e);
     defer leave(rt, b);
     b.nav.transitionDone();
+    return .ok;
+}
+
+pub export fn gk_view_nav_transition_done_for(rt: ?*gk_runtime, h: u64, animation_id: u64) gk_status {
+    const b = viewOf(rt, h) catch |e| return enterFail(rt, e);
+    defer leave(rt, b);
+    b.nav.transitionDoneFor(animation_id);
+    return .ok;
+}
+
+pub export fn gk_view_nav_settled_view(rt: ?*gk_runtime, h: u64, out: ?*u32) gk_status {
+    const out_p = out orelse return core.nullArg(rt, "out");
+    const b = viewOf(rt, h) catch |e| return enterFail(rt, e);
+    defer leave(rt, b);
+    out_p.* = b.nav.settledView() orelse return .not_found;
     return .ok;
 }
 
@@ -309,7 +362,7 @@ pub export fn gk_popup_nav_ops(rt: ?*gk_runtime, h: u64, out: ?[*]gk_nav_op, max
     const out_count_p = out_count orelse return core.nullArg(rt, "out_count");
     const b = popupOf(rt, h) catch |e| return enterFail(rt, e);
     defer leave(rt, b);
-    out_count_p.* = drain(&b.ops, out, max);
+    out_count_p.* = drain(&b.ops, out, null, max);
     return .ok;
 }
 
@@ -411,7 +464,7 @@ pub export fn gk_popup_nav_is_loaded(rt: ?*gk_runtime, h: u64, id: u32, out: ?*u
 
 /// Ticks (calls of `gk_ttl_update`) an unreferenced resource of the given type stays alive; unknown types use short.
 pub export fn gk_time_type_ttl(time_type: u8) f32 {
-    return @as(resource.TimeType, @enumFromInt(time_type)).ttl();
+    return @as(resource.TimeType, @fromBackingInt(@intCast(time_type))).ttl();
 }
 
 /// Reserve-counted TTL table over `u32` keys. Each `gk_ttl_update` is one tick: entries that are neither reserved
@@ -456,7 +509,7 @@ pub export fn gk_ttl_destroy(rt: ?*gk_runtime, h: u64) gk_status {
 pub export fn gk_ttl_add(rt: ?*gk_runtime, h: u64, key: u32, time_type: u8) gk_status {
     const b = ttlOf(rt, h) catch |e| return enterFail(rt, e);
     defer leave(rt, b);
-    b.table.add(b.allocator, key, @enumFromInt(time_type)) catch return oom(rt);
+    b.table.add(b.allocator, key, @fromBackingInt(@intCast(time_type))) catch return oom(rt);
     return .ok;
 }
 
@@ -697,11 +750,36 @@ test "view navigation flow through the ABI" {
     try expectOk(gk_view_nav_step_done(rt, v, 1));
     try expectOk(gk_view_nav_ops(rt, v, &ops, ops.len, &n));
     try std.testing.expect(n >= 1);
-    try expectOk(gk_view_nav_transition_done(rt, v));
+    try std.testing.expectEqual(gk_status.pending, gk_view_nav_request_back(rt, v));
+    try std.testing.expectEqual(gk_status.pending, gk_view_nav_request_switch(rt, v, 1, 101, 1));
     var cur: u32 = 0;
+    try expectOk(gk_view_nav_settled_view(rt, v, &cur));
+    try std.testing.expectEqual(@as(u32, 1), cur);
+    try expectOk(gk_view_nav_transition_done(rt, v));
     try expectOk(gk_view_nav_current(rt, v, &cur));
     try std.testing.expectEqual(@as(u32, 1), cur);
     try std.testing.expectEqual(gk_status.not_found, gk_view_nav_request_back(rt, v));
+
+    try expectOk(gk_view_nav_set_interrupt_policy(rt, v, .cancel));
+    try expectOk(gk_view_nav_request_push(rt, v, 2, 0));
+    try expectOk(gk_view_nav_loaded(rt, v, 2, 1));
+    try expectOk(gk_view_nav_step_done(rt, v, 1));
+    try expectOk(gk_view_nav_request_switch(rt, v, 3, 0, 0));
+    var ids: [8]u64 = undefined;
+    try expectOk(gk_view_nav_ops_with_ids(rt, v, &ops, &ids, ops.len, &n));
+    try std.testing.expectEqual(@as(usize, 5), n);
+    try std.testing.expectEqual(gk_nav_op_kind.show, ops[3].kind);
+    try std.testing.expectEqual(gk_nav_op_kind.reverse, ops[4].kind);
+    try std.testing.expectEqual(@as(u64, 0), ids[1]);
+    try std.testing.expectEqual(ids[2], ids[3]);
+    try std.testing.expect(ids[3] != ids[4]);
+    try expectOk(gk_view_nav_transition_done_for(rt, v, ids[3]));
+    var busy: u8 = 0;
+    try expectOk(gk_view_nav_is_busy(rt, v, &busy));
+    try std.testing.expectEqual(@as(u8, 1), busy);
+    try expectOk(gk_view_nav_transition_done_for(rt, v, ids[4]));
+    try expectOk(gk_view_nav_settled_view(rt, v, &cur));
+    try std.testing.expectEqual(@as(u32, 1), cur);
 
     // Wrong kind and double destroy.
     try std.testing.expectEqual(gk_status.stale_handle, gk_popup_nav_top(rt, v, &cur));
@@ -847,6 +925,11 @@ pub const meta = struct {
         .gk_view_nav_destroy = .{"rt", "h"},
         .gk_view_nav_ops = .{"rt", "h", "out", "max", "out_count"},
         .gk_view_nav_request_switch = .{"rt", "h", "view", "state", "can_transition_to_self"},
+        .gk_view_nav_request_push = .{ "rt", "h", "view", "state" },
+        .gk_view_nav_set_interrupt_policy = .{ "rt", "h", "policy" },
+        .gk_view_nav_ops_with_ids = .{ "rt", "h", "out", "animation_ids", "max", "out_count" },
+        .gk_view_nav_transition_done_for = .{ "rt", "h", "animation_id" },
+        .gk_view_nav_settled_view = .{ "rt", "h", "out" },
         .gk_view_nav_request_back = .{"rt", "h"},
         .gk_view_nav_preload = .{"rt", "h", "view"},
         .gk_view_nav_loaded = .{"rt", "h", "view", "ok"},
@@ -899,12 +982,17 @@ pub const meta = struct {
         .gk_view_nav_create = "`out_handle` is 0 on failure.",
         .gk_view_nav_destroy = "`stale_handle` for a destroyed or unknown handle (also on a second destroy).",
         .gk_view_nav_ops = "Moves up to `max` queued ops into `out` (oldest first) and returns how many; call again while it returns `max`.",
-        .gk_view_nav_request_switch = "Asks for `view` to become current with `state`. `pending` while another transition runs. Switching to the current view only refreshes it when `can_transition_to_self` is non-zero.",
-        .gk_view_nav_request_back = "Returns to the previous view on the stack. `not_found` when there is none, `pending` while busy.",
+        .gk_view_nav_request_switch = "Asks for `view` to become current with `state`. Interrupting an active animation requires opting in. Switching to the current view only refreshes it when `can_transition_to_self` is non-zero.",
+        .gk_view_nav_request_push = "Pushes a view onto history, including an earlier view. Pushing the current view is a no-op while idle.",
+        .gk_view_nav_set_interrupt_policy = "Defaults to busy. Enable replacement or cancellation only when the host handles ops 8 and 9.",
+        .gk_view_nav_ops_with_ids = "Drains ops and their parallel animation IDs. Non-animation ops have ID zero.",
+        .gk_view_nav_transition_done_for = "Reports completion for the given animation. Superseded completions are ignored.",
+        .gk_view_nav_settled_view = "Returns the last settled view for lifecycle callbacks, or not_found.",
+        .gk_view_nav_request_back = "Returns to the previous view. During animation, behavior depends on the interrupt policy.",
         .gk_view_nav_preload = "Queues a load of `view` ahead of time; no-op when loaded or loading.",
         .gk_view_nav_loaded = "The host finished (`ok` non-zero) or failed loading `view`.",
-        .gk_view_nav_step_done = "Reports the outcome of a setup / go_back / refresh op. Success commits the transition; failure rolls it back.",
-        .gk_view_nav_transition_done = "The host finished the hide and show ops of a committed transition.",
+        .gk_view_nav_step_done = "Reports setup / go_back / refresh. Success starts or retargets the animation. Failure abandons the request.",
+        .gk_view_nav_transition_done = "Reports synchronous completion of the current animation. Use transition_done_for for across-tick completions.",
         .gk_view_nav_set_state = "Updates the stored state of `view`; `out_updated` is zero when nothing was updated.",
         .gk_view_nav_tick = "One TTL tick; call once per second of unscaled time. Never ages the current view; evictions queue `release` ops.",
         .gk_view_nav_current = "`ok` and the current view in `out`, or `not_found` before the first switch completes.",
