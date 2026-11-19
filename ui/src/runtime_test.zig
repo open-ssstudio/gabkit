@@ -1,0 +1,1081 @@
+const std = @import("std");
+const schema = @import("schema.zig");
+const uib = @import("uib.zig");
+const tree = @import("tree.zig");
+const layout = @import("layout.zig");
+const emit = @import("emit.zig");
+const hit = @import("hit.zig");
+const text = @import("text_api.zig");
+const twin = @import("twin.zig");
+const bake = @import("bake.zig");
+const zon = @import("zon.zig");
+
+const testing = std.testing;
+const a = testing.allocator;
+const view: tree.Tree.View = .{ .reference = .{ 200, 200 }, .pixels = .{ 200, 200 } };
+const textures: []const uib.Texture = &.{.{ .path = "art.png", .width = 30, .height = 20 }};
+
+fn doc(name: []const u8, kind: schema.Kind, root: u32) uib.Document {
+    return .{ .name = name, .kind = kind, .canvas = view.reference, .base = null, .root = root, .exposes = &.{}, .states = &.{}, .behaviors = &.{} };
+}
+
+fn px(w: f32, h: f32) schema.Size {
+    return .{ .w = .{ .px = w }, .h = .{ .px = h } };
+}
+
+fn rect(t: *const tree.Tree, path: []const u8, x: f32, y: f32, w: f32, h: f32) !void {
+    const r = t.nodes[t.find(path).?].rect;
+    try testing.expectApproxEqAbs(x, r.x, 0.0001);
+    try testing.expectApproxEqAbs(y, r.y, 0.0001);
+    try testing.expectApproxEqAbs(w, r.w, 0.0001);
+    try testing.expectApproxEqAbs(h, r.h, 0.0001);
+}
+
+test "free anchors, stretch, bounds, aspect, percentage and texture aspect" {
+    const model: uib.Model = .{
+        .documents = &.{doc("Screen", .screen, 0)},
+        .textures = textures,
+        .nodes = &.{
+            .{ .end = 5, .component = null, .local = .{ .name = "Root", .padding = .{ 10, 20 } } },
+            .{ .end = 2, .component = null, .local = .{
+                .name = "Photo",
+                .anchor = .bottom_end,
+                .pivot = .{ 1, 1 },
+                .size = .{ .w = .{ .texture_aspect = 1 }, .h = .{ .px = 30 } },
+                .min = .{ .w = 35 },
+                .max = .{ .h = 20 },
+                .sprite = .{ .tex = "art.png" },
+            } },
+            .{ .end = 3, .component = null, .local = .{
+                .name = "Percent",
+                .anchor = .center,
+                .pivot = .{ 0.5, 0.5 },
+                .size = .{ .w = .{ .percent = 25 }, .h = .{ .aspect = 0.5 } },
+                .offset = .{ 4, -3 },
+            } },
+            .{ .end = 4, .component = null, .local = .{
+                .name = "Stretch",
+                .anchor = .stretch,
+                .size = px(12, 12),
+            } },
+            .{ .end = 5, .component = null, .local = .{ .name = "Fill" } },
+        },
+    };
+    var t = try tree.Tree.init(a, model, "Screen", null);
+    defer t.deinit();
+    _ = try layout.ensure(&t, view);
+    try rect(&t, "Photo", 155, 160, 35, 20);
+    try rect(&t, "Percent", 81.5, 85.75, 45, 22.5);
+    try rect(&t, "Stretch", 10, 20, 180, 160);
+    try rect(&t, "Fill", 10, 20, 180, 160);
+    var rtl = view;
+    rtl.rtl = true;
+    _ = try layout.ensure(&t, rtl);
+    try rect(&t, "Photo", 10, 160, 35, 20);
+    try rect(&t, "Percent", 73.5, 85.75, 45, 22.5);
+}
+
+test "row weights redistribute clamped shares and mirror, column aligns its cross axis" {
+    const model: uib.Model = .{
+        .documents = &.{doc("Screen", .screen, 0)},
+        .textures = &.{},
+        .nodes = &.{
+            .{ .end = 9, .component = null, .local = .{ .name = "Root" } },
+            .{ .end = 6, .component = null, .local = .{
+                .name = "Row",
+                .size = px(180, 60),
+                .layout = .{ .row = .{ .gap = 10, .align_cross = .center } },
+                .padding = .{ 5, 10 },
+            } },
+            .{ .end = 3, .component = null, .local = .{ .name = "Fixed", .size = px(20, 20) } },
+            .{ .end = 4, .component = null, .local = .{
+                .name = "Cap",
+                .size = .{ .w = .{ .fill_weight = 2 }, .h = .{ .px = 10 } },
+                .max = .{ .w = 60 },
+            } },
+            .{ .end = 5, .component = null, .local = .{
+                .name = "Rest",
+                .size = .{ .h = .{ .px = 30 } },
+            } },
+            .{ .end = 6, .component = null, .local = .{
+                .name = "Hidden",
+                .visible = false,
+            } },
+            .{ .end = 9, .component = null, .local = .{
+                .name = "Column",
+                .size = px(100, 100),
+                .anchor = .bottom_start,
+                .pivot = .{ 0, 1 },
+                .layout = .{ .column = .{ .align_main = .space_between, .align_cross = .end } },
+            } },
+            .{ .end = 8, .component = null, .local = .{ .name = "Top", .size = px(15, 20) } },
+            .{ .end = 9, .component = null, .local = .{ .name = "Bottom", .size = px(30, 20) } },
+        },
+    };
+    var t = try tree.Tree.init(a, model, "Screen", null);
+    defer t.deinit();
+    _ = try layout.ensure(&t, view);
+    try rect(&t, "Row/Fixed", 5, 20, 20, 20);
+    try rect(&t, "Row/Cap", 35, 25, 60, 10);
+    try rect(&t, "Row/Rest", 105, 15, 70, 30);
+    try rect(&t, "Column/Top", 85, 100, 15, 20);
+    try rect(&t, "Column/Bottom", 70, 180, 30, 20);
+    var rtl = view;
+    rtl.rtl = true;
+    _ = try layout.ensure(&t, rtl);
+    try rect(&t, "Row/Fixed", 175, 20, 20, 20);
+    try rect(&t, "Row/Cap", 105, 25, 60, 10);
+    try rect(&t, "Row/Rest", 25, 15, 70, 30);
+    try rect(&t, "Column/Top", 100, 100, 15, 20);
+    try rect(&t, "Column/Bottom", 100, 180, 30, 20);
+}
+
+test "nested fit resolves against incoming width and keeps final parent-relative children" {
+    const model: uib.Model = .{
+        .documents = &.{doc("Screen", .screen, 0)},
+        .textures = &.{},
+        .nodes = &.{
+            .{ .end = 6, .component = null, .local = .{ .name = "Root", .size = px(64, 200) } },
+            .{ .end = 6, .component = null, .local = .{
+                .name = "Fit",
+                .size = .{ .w = .{ .fit = 0 }, .h = .{ .fit = 0 } },
+                .layout = .{ .column = .{ .gap = 5 } },
+                .padding = .{ 2, 3 },
+            } },
+            .{ .end = 3, .component = null, .local = .{
+                .name = "Text",
+                .size = .{ .w = .{ .fit = 0 }, .h = .{ .fit = 0 } },
+                .text = .{ .style = "test", .str = .{ .literal = "abcdefghij" } },
+            } },
+            .{ .end = 6, .component = null, .local = .{
+                .name = "Nested",
+                .size = .{ .w = .{ .fit = 0 }, .h = .{ .fit = 0 } },
+            } },
+            .{ .end = 5, .component = null, .local = .{ .name = "Box", .size = px(30, 20) } },
+            .{ .end = 6, .component = null, .local = .{
+                .name = "Overlay",
+                .size = .{ .w = .{ .percent = 50 }, .h = .{ .percent = 50 } },
+                .anchor = .bottom_end,
+                .pivot = .{ 1, 1 },
+            } },
+        },
+    };
+    var probe: TextProbe = .{};
+    var t = try tree.Tree.init(a, model, "Screen", probe.engine());
+    defer t.deinit();
+    _ = try layout.ensure(&t, view);
+    try testing.expectEqual(@as(?f32, 60), probe.last_width);
+    try rect(&t, "Fit", 0, 0, 64, 55);
+    try rect(&t, "Fit/Text", 2, 3, 60, 24);
+    try rect(&t, "Fit/Nested/Overlay", 17, 42, 15, 10);
+    var scratch = [_]u8{ 'a', 'b' };
+    try t.set(t.find("Fit/Text").?, .text, .{ .literal = &scratch });
+    scratch[0] = 'z';
+    try testing.expectEqualStrings("ab", t.nodes[t.find("Fit/Text").?].p.text.?.str.literal);
+    _ = try layout.ensure(&t, view);
+    try rect(&t, "Fit", 0, 0, 34, 43);
+
+    var imported_nodes = model.nodes[0..6].*;
+    imported_nodes[2].local.text.?.fit_unwrapped = true;
+    imported_nodes[2].local.size.w = .{ .fit = 8 };
+    var imported_model = model;
+    imported_model.nodes = &imported_nodes;
+    var imported = try tree.Tree.init(a, imported_model, "Screen", probe.engine());
+    defer imported.deinit();
+    _ = try layout.ensure(&imported, view);
+    try rect(&imported, "Fit/Text", 2, 3, 108, 12);
+    try imported.set(imported.find("Fit/Text").?, .max_w, 56);
+    _ = try layout.ensure(&imported, view);
+    try rect(&imported, "Fit/Text", 2, 3, 56, 24);
+}
+
+const TextProbe = struct {
+    last_width: ?f32 = null,
+    slots: [64]Slot = @splat(.{}),
+    created: u32 = 0,
+    released: u32 = 0,
+
+    const Slot = struct {
+        id: ?text.LayoutId = null,
+        len: usize = 0,
+        glyphs: [64]text.Glyph = undefined,
+    };
+
+    fn engine(p: *TextProbe) text.Engine {
+        return .{ .ptr = p, .vtable = &.{ .style = style, .layout = shape, .glyphs = glyphs, .release = release, .atlasInfo = atlas, .takeUploads = uploads } };
+    }
+
+    fn style(_: *anyopaque, name: []const u8) text.Error!text.StyleId {
+        if (schema.eql(name, "test")) return 0;
+        if (schema.eql(name, "alternate")) return 1;
+        return error.UnknownStyle;
+    }
+
+    fn shape(ptr: *anyopaque, req: *const text.Request) text.Error!text.Layout {
+        const p: *TextProbe = @ptrCast(@alignCast(ptr));
+        p.last_width = req.max_width;
+        const char_width: f32 = if (req.style == 0) 10 else 7.1;
+        const advance = char_width * @as(f32, @floatFromInt(req.text.len));
+        const width = @max(if (req.style == 0) @as(f32, 10) else 1, req.max_width orelse advance);
+        const lines = @ceil(advance / width);
+        const i = for (&p.slots, 0..) |*slot, index| {
+            if (slot.id == null) break index;
+        } else unreachable;
+        const slot = &p.slots[i];
+        p.created += 1;
+        slot.id = @fromBackingInt(p.created * @as(u32, p.slots.len) + @as(u32, @intCast(i)));
+        slot.len = req.text.len;
+        for (slot.glyphs[0..slot.len], 0..) |*glyph, character| {
+            const offset = @as(f32, @floatFromInt(character)) * char_width;
+            glyph.* = .{
+                .atlas = 0,
+                .mode = .bitmap,
+                .src = .{ .x = 0, .y = 0, .w = 8, .h = 8 },
+                .dst = .{ .x = @mod(offset, width), .y = @floor(offset / width) * 12, .w = char_width, .h = 8 },
+            };
+        }
+        return .{ .id = slot.id.?, .metrics = .{
+            .w = @min(advance, width),
+            .h = lines * 12 * req.line_height,
+            .baseline = 9,
+            .lines = @intFromFloat(lines),
+        } };
+    }
+
+    fn live(ptr: *anyopaque, id: text.LayoutId) *Slot {
+        const p: *TextProbe = @ptrCast(@alignCast(ptr));
+        const slot = &p.slots[@backingInt(id) % p.slots.len];
+        std.debug.assert(slot.id == id);
+        return slot;
+    }
+
+    fn glyphs(ptr: *anyopaque, id: text.LayoutId) []const text.Glyph {
+        const slot = live(ptr, id);
+        return slot.glyphs[0..slot.len];
+    }
+
+    fn release(ptr: *anyopaque, id: text.LayoutId) void {
+        const p: *TextProbe = @ptrCast(@alignCast(ptr));
+        live(ptr, id).id = null;
+        p.released += 1;
+    }
+
+    fn atlas(_: *anyopaque, _: u16) text.AtlasInfo {
+        return .{ .w = 8, .h = 8, .mode = .bitmap };
+    }
+
+    fn uploads(_: *anyopaque) []const text.Upload {
+        return &.{};
+    }
+};
+
+test "extends, mounts, preorder IDs, nested selections and ordinary override precedence" {
+    var base = doc("Base", .component, 0);
+    base.exposes = &.{.{ .name = "Position", .node = "Panel/Label", .prop = .x }};
+    base.states = &.{
+        .{ .name = "theme", .states = &.{
+            .{ .name = "lit", .set = &.{.{ .node = "Panel/Label", .prop = .x, .value = .{ .number = 8 } }} },
+            .{ .name = "dark", .set = &.{
+                .{ .node = "Panel/Label", .prop = .x, .value = .{ .number = 17 } },
+                .{ .prop = .alpha, .value = .{ .byte = 128 } },
+            } },
+        } },
+        .{ .name = "accent", .states = &.{.{ .name = "green", .set = &.{
+            .{ .node = "Panel/Label", .prop = .x, .value = .{ .number = 23 } },
+        } }} },
+    };
+    var derived = doc("Derived", .component, 4);
+    derived.base = 0;
+    derived.states = &.{.{ .name = "mode", .states = &.{.{ .name = "active", .set = &.{
+        .{ .node = "Panel/Label", .prop = .x, .value = .{ .number = 42 } },
+        .{ .prop = .state, .value = .{ .state = &.{.{ .category = "theme", .name = "dark" }} } },
+    } }} }};
+    var screen = doc("Screen", .screen, 6);
+    screen.states = &.{.{ .name = "screen", .states = &.{.{ .name = "hide", .set = &.{
+        .{ .node = "Item/Panel", .prop = .visible, .value = .{ .boolean = false } },
+    } }} }};
+    const model: uib.Model = .{
+        .documents = &.{ base, derived, screen },
+        .textures = &.{},
+        .nodes = &.{
+            .{ .end = 4, .component = null, .local = .{ .name = "Root", .size = px(80, 80) } },
+            .{ .end = 3, .component = null, .local = .{ .name = "Panel" } },
+            .{ .end = 3, .component = null, .local = .{ .name = "Label", .size = px(10, 10) } },
+            .{ .end = 4, .component = null, .local = .{ .name = "Tail", .size = px(10, 10) } },
+            .{ .end = 6, .component = null, .local = .{ .name = "Variant", .state = &.{
+                .{ .category = "mode", .name = "active" },
+            } } },
+            .{ .end = 6, .component = null, .local = .{ .name = "Mounted", .mount = "Panel" } },
+            .{ .end = 8, .component = null, .local = .{ .name = "Root" } },
+            .{ .end = 8, .component = 1, .local = .{ .name = "Item", .state = &.{
+                .{ .category = "accent", .name = "green" },
+                .{ .category = "theme", .name = "lit" },
+            }, .overrides = &.{
+                .{ .node = "Panel/Label", .prop = .x, .value = .{ .number = 12 } },
+            } } },
+        },
+    };
+    const bytes = try uib.write(a, model);
+    defer a.free(bytes);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const decoded = try uib.read(a, arena.allocator(), bytes);
+    var t = try tree.Tree.init(a, decoded, "Screen", null);
+    defer t.deinit();
+    const item = t.find("Item").?;
+    const label = t.find("Item/Panel/Label").?;
+    try testing.expectEqual(@as(tree.Id, 3), label);
+    try testing.expectEqual(@as(?tree.Id, 4), t.find("Item/Panel/Mounted"));
+    try testing.expectEqual(@as(?tree.Id, 5), t.find("Item/Tail"));
+    try testing.expectEqual(label, t.exposure(item, "Position").?.id);
+    try testing.expectEqual(@as(u8, 128), t.nodes[item].p.alpha);
+    _ = try layout.ensure(&t, view);
+    try rect(&t, "Item/Panel/Label", 12, 0, 10, 10);
+    try t.setState(item, "mode", "active");
+    _ = try layout.ensure(&t, view);
+    try rect(&t, "Item/Panel/Label", 42, 0, 10, 10);
+    try testing.expectError(error.UnknownState, t.set(item, .state, &.{
+        .{ .category = "theme", .name = "lit" },
+        .{ .category = "theme", .name = "missing" },
+    }));
+    try testing.expectEqual(@as(f32, 42), t.nodes[label].p.offset[0]);
+    try t.setState(0, "screen", "hide");
+    try testing.expect(!t.nodes[t.find("Item/Panel").?].p.visible);
+}
+
+const paint_model: uib.Model = .{
+    .documents = &.{doc("Screen", .screen, 0)},
+    .textures = textures,
+    .nodes = &.{
+        .{ .end = 6, .component = null, .local = .{ .name = "Root" } },
+        .{ .end = 6, .component = null, .local = .{ .name = "Clip", .size = px(100, 90), .clip = true } },
+        .{ .end = 3, .component = null, .local = .{
+            .name = "Tile",
+            .size = px(30, 30),
+            .offset = .{ 0.19, 0.75 },
+            .sprite = .{ .tex = "art.png" },
+        } },
+        .{ .end = 6, .component = null, .local = .{
+            .name = "Stack",
+            .anchor = .bottom,
+            .size = .{ .w = .{ .fit = 0 }, .h = .{ .fit = 0 } },
+            .layout = .{ .row = .{ .gap = 2 } },
+        } },
+        .{ .end = 5, .component = null, .local = .{
+            .name = "Text",
+            .size = .{ .w = .{ .fit = 0 }, .h = .{ .fit = 0 } },
+            .text = .{ .style = "test", .str = .{ .literal = "abc" } },
+        } },
+        .{ .end = 6, .component = null, .local = .{
+            .name = "Frame",
+            .size = px(20, 20),
+            .nine = .{ .tex = "art.png", .border = 8, .border_scale = 0.5 },
+        } },
+    },
+};
+
+test "safe area, fractional device snapping, clip and paint-only patch" {
+    var probe: TextProbe = .{};
+    var t = try tree.Tree.init(a, paint_model, "Screen", probe.engine());
+    defer t.deinit();
+    var cache = emit.Cache.init(a);
+    defer cache.deinit();
+    var zoomed = view;
+    zoomed.zoom = 1.5;
+    zoomed.safe = .{ 3, 6, 9, 12 };
+    _ = try layout.ensure(&t, zoomed);
+    try rect(&t, "", 2, 4, 192, 188);
+    const initial = try cache.get(&t);
+    try testing.expectEqual(@as(f32, 3), initial.list.commands[0].scissor_push.x);
+    try testing.expectEqual(@as(f32, 3), initial.list.commands[1].quad.dst.x);
+    try testing.expectEqual(@as(f32, 7), initial.list.commands[1].quad.dst.y);
+    const tile = t.find("Clip/Tile").?;
+    try testing.expectEqual(@as(?tree.Id, tile), hit.hitTest(&t, 5, 8, null));
+    try testing.expectEqual(@as(?tree.Id, 0), hit.hitTest(&t, 80, 144, null));
+    try t.setPaintTransform(tile, .{ .sx = 2, .dx = 2 });
+    _ = try layout.ensure(&t, zoomed);
+    const patched = try cache.get(&t);
+    try testing.expectEqual(emit.Cache.Span{ .begin = 1, .end = 2 }, patched.patched.?);
+    try testing.expectEqual(@as(f32, 90), patched.list.commands[1].quad.dst.w);
+    try testing.expectEqual(@as(?tree.Id, tile), hit.hitTest(&t, 5, 8, null));
+    try testing.expect(!(try cache.get(&t)).changed);
+}
+
+const hidden_nodes: []const uib.Node = &.{
+    .{ .end = 5, .component = null, .local = .{ .name = "Root" } },
+    .{ .end = 5, .component = null, .local = .{ .name = "A", .size = px(150, 150) } },
+    .{ .end = 5, .component = null, .local = .{ .name = "C", .size = px(120, 120) } },
+    .{ .end = 5, .component = null, .local = .{ .name = "B", .size = px(100, 100) } },
+    .{ .end = 5, .component = null, .local = .{ .name = "D", .size = px(10, 10) } },
+};
+
+test "hidden boundary keeps a dirty path through clean layout boundaries" {
+    const model: uib.Model = .{ .documents = &.{doc("Screen", .screen, 0)}, .textures = &.{}, .nodes = hidden_nodes };
+    var t = try tree.Tree.init(a, model, "Screen", null);
+    defer t.deinit();
+    const ancestor = t.find("A").?;
+    const leaf = t.find("A/C/B/D").?;
+    _ = try layout.ensure(&t, view);
+    try t.set(ancestor, .visible, false);
+    _ = try layout.ensure(&t, view);
+    try t.set(leaf, .x, 30);
+    _ = try layout.ensure(&t, view);
+    try t.set(ancestor, .visible, true);
+    _ = try layout.ensure(&t, view);
+    try testing.expectEqual(@as(f32, 30), t.nodes[leaf].rect.x);
+}
+
+test "twin matches full layout and draw lists over random writes" {
+    var screen = doc("Screen", .screen, 0);
+    screen.states = &.{.{ .name = "look", .states = &.{
+        .{ .name = "dim", .set = &.{.{ .node = "Tile", .prop = .alpha, .value = .{ .byte = 10 } }}, .reset = &.{.{ .node = "Tile", .prop = .x }} },
+        .{ .name = "lit", .set = &.{.{ .node = "Tile", .prop = .x, .value = .{ .number = 6 } }}, .reset = &.{.{ .node = "Tile", .prop = .alpha }} },
+    } }};
+    var nodes = hidden_nodes[0..5].* ++ paint_model.nodes[2..6].*;
+    nodes[0].end = nodes.len;
+    nodes[5].end = 6;
+    nodes[6].end = nodes.len;
+    nodes[7].end = 8;
+    nodes[8].end = 9;
+    const model: uib.Model = .{
+        .documents = &.{screen},
+        .textures = &(textures[0..1].* ++ [_]uib.Texture{.{ .path = "alt.png", .width = 23, .height = 40 }}),
+        .nodes = &nodes,
+    };
+    var applied: [twin.operation_count]usize = @splat(0);
+    for ([_]u64{ 1, 42, 9001 }) |seed| {
+        var probe: TextProbe = .{};
+        {
+            var check = try twin.Twin.init(a, model, "Screen", probe.engine(), view.pixels);
+            defer check.deinit();
+            check.alternate_style = "alternate";
+            errdefer std.debug.print("twin seed {d}, step {d}, op {d}, node {d}\n", .{ seed, check.steps, check.last_operation, check.last_node });
+            try check.check();
+            var random = std.Random.DefaultPrng.init(seed);
+            const rng = random.random();
+            const ancestor = check.incremental.find("A").?;
+            const leaf = check.incremental.find("A/C/B/D").?;
+            try check.apply(ancestor, 3, rng);
+            try check.apply(leaf, 0, rng);
+            try check.apply(ancestor, 3, rng);
+            for (0..3000) |_| try check.step(rng);
+            for (23..26) |op| try check.apply(0, @intCast(op), rng);
+            const label = check.incremental.find("Stack/Text").?;
+            const stack = check.incremental.find("Stack").?;
+            if (!check.incremental.nodes[stack].p.visible) try check.apply(stack, 3, rng);
+            if (!check.incremental.nodes[label].p.visible) try check.apply(label, 3, rng);
+            try check.apply(label, 39, rng);
+            const layouts_before_locale = probe.created;
+            try check.apply(label, 40, rng);
+            try testing.expect(probe.created > layouts_before_locale);
+            for (&applied, check.applied) |*total, count| total.* += count;
+            try testing.expect(check.cache.patches > 0);
+            try testing.expect(check.cache.rebuilds > 0);
+            try testing.expect(check.size_modes.parent_positive and check.size_modes.parent_negative);
+            try testing.expect(check.size_modes.fit_positive and check.size_modes.texture_percent and check.size_modes.texture_aspect);
+        }
+        try testing.expect(probe.created > 0);
+        try testing.expectEqual(probe.created, probe.released);
+    }
+    for (applied, 0..) |count, op| {
+        if (count == 0) std.debug.print("twin never applied operation {d}\n", .{op});
+        try testing.expect(count > 0);
+    }
+}
+
+test "main stretch shares spare space and cross stretch fixes the other axis" {
+    const model: uib.Model = .{
+        .documents = &.{doc("Screen", .screen, 0)},
+        .textures = &.{},
+        .nodes = &.{
+            .{ .end = 3, .component = null, .local = .{
+                .name = "Root",
+                .layout = .{ .row = .{ .gap = 10, .align_main = .stretch, .align_cross = .stretch } },
+                .padding = .{ 10, 15 },
+            } },
+            .{ .end = 2, .component = null, .local = .{ .name = "Cap", .size = px(20, 20), .max = .{ .w = 40 } } },
+            .{ .end = 3, .component = null, .local = .{ .name = "Rest", .size = px(40, 40) } },
+        },
+    };
+    var t = try tree.Tree.init(a, model, "Screen", null);
+    defer t.deinit();
+    _ = try layout.ensure(&t, view);
+    try rect(&t, "Cap", 10, 15, 40, 170);
+    try rect(&t, "Rest", 60, 15, 130, 170);
+}
+
+test "dirty boundary can become visible before its first arrangement" {
+    const model: uib.Model = .{
+        .documents = &.{doc("Screen", .screen, 0)},
+        .textures = &.{},
+        .nodes = &.{
+            .{ .end = 4, .component = null, .local = .{ .name = "Root" } },
+            .{ .end = 4, .component = null, .local = .{ .name = "Hidden", .visible = false } },
+            .{ .end = 4, .component = null, .local = .{ .name = "Boundary", .size = px(70, 70) } },
+            .{ .end = 4, .component = null, .local = .{ .name = "Child" } },
+        },
+    };
+    var t = try tree.Tree.init(a, model, "Screen", null);
+    defer t.deinit();
+    _ = try layout.ensure(&t, view);
+    try t.set(t.find("Hidden/Boundary").?, .padding, .{ 2, 3 });
+    try t.set(t.find("Hidden").?, .visible, true);
+    _ = try layout.ensure(&t, view);
+    try rect(&t, "Hidden/Boundary/Child", 2, 3, 66, 64);
+}
+
+test "wire rejects overrides that make both axes depend on each other" {
+    const model: uib.Model = .{
+        .documents = &.{ doc("Base", .component, 0), doc("Screen", .screen, 1) },
+        .textures = &.{},
+        .nodes = &.{
+            .{ .end = 1, .component = null, .local = .{ .name = "Root", .size = .{ .w = .{ .aspect = 2 }, .h = .{ .px = 10 } } } },
+            .{ .end = 2, .component = 0, .local = .{ .name = "Root", .overrides = &.{
+                .{ .prop = .h, .value = .{ .size = .{ .aspect = 0.5 } } },
+            } } },
+        },
+    };
+    const bytes = try uib.write(a, model);
+    defer a.free(bytes);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    try testing.expectError(error.BadUiBinary, uib.read(a, arena.allocator(), bytes));
+    try testing.expectError(error.InvalidValue, tree.Tree.init(a, model, "Screen", null));
+}
+
+test "root instance finds inherited states alongside same-category local states" {
+    var base = doc("Base", .component, 0);
+    base.states = &.{.{ .name = "theme", .states = &.{.{ .name = "base", .set = &.{
+        .{ .prop = .alpha, .value = .{ .byte = 119 } },
+    } }} }};
+    var screen = doc("Screen", .screen, 1);
+    screen.states = &.{.{ .name = "theme", .states = &.{.{ .name = "local" }} }};
+    const model: uib.Model = .{
+        .documents = &.{ base, screen },
+        .textures = &.{},
+        .nodes = &.{
+            .{ .end = 1, .component = null, .local = .{ .name = "Base" } },
+            .{ .end = 2, .component = 0, .local = .{ .name = "Screen", .state = &.{.{ .category = "theme", .name = "base" }} } },
+        },
+    };
+    const bytes = try uib.write(a, model);
+    defer a.free(bytes);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const decoded = try uib.read(a, arena.allocator(), bytes);
+    var t = try tree.Tree.init(a, decoded, "Screen", null);
+    defer t.deinit();
+    try testing.expectEqual(@as(u8, 119), t.nodes[0].p.alpha);
+}
+
+test "additive fit uses child edges and remeasures on source changes" {
+    const model: uib.Model = .{
+        .documents = &.{doc("Screen", .screen, 0)},
+        .textures = &.{
+            textures[0],
+            .{ .path = "large.png", .width = 60, .height = 60 },
+        },
+        .nodes = &.{
+            .{ .end = 5, .component = null, .local = .{ .name = "Root" } },
+            .{ .end = 5, .component = null, .local = .{
+                .name = "Fit",
+                .size = .{ .w = .{ .fit = 7 }, .h = .{ .fit = -4 } },
+                .padding = .{ 2, 3 },
+            } },
+            .{ .end = 4, .component = null, .local = .{
+                .name = "Nested",
+                .size = .{ .w = .{ .fit = -3 }, .h = .{ .fit = 4 } },
+                .min = .{ .h = 25 },
+                .offset = .{ 8, 4 },
+                .pivot = .{ 0.5, 0 },
+            } },
+            .{ .end = 4, .component = null, .local = .{
+                .name = "Sprite",
+                .size = .{ .w = .{ .texture = 150 }, .h = .{ .texture = 50 } },
+                .max = .{ .w = 40 },
+                .sprite = .{ .tex = "art.png" },
+            } },
+            .{ .end = 5, .component = null, .local = .{
+                .name = "Overlay",
+                .size = .{ .w = .{ .parent = 5 }, .h = .{ .parent = -6 } },
+                .max = .{ .w = 36 },
+            } },
+        },
+    };
+    var t = try tree.Tree.init(a, model, "Screen", null);
+    defer t.deinit();
+    _ = try layout.ensure(&t, view);
+    try rect(&t, "Fit", 0, 0, 37.5, 31);
+    try rect(&t, "Fit/Overlay", 2, 3, 36, 19);
+
+    const sprite = t.find("Fit/Nested/Sprite").?;
+    try t.set(sprite, .region, .{ 2, 2, 12, 14 });
+    _ = try layout.ensure(&t, view);
+    try rect(&t, "Fit", 0, 0, 26.5, 31);
+    try rect(&t, "Fit/Overlay", 2, 3, 27.5, 19);
+    try rect(&t, "Fit/Nested/Sprite", 2.5, 7, 18, 7);
+
+    try t.set(sprite, .region, null);
+    try t.set(sprite, .tex, "large.png");
+    _ = try layout.ensure(&t, view);
+    try rect(&t, "Fit", 0, 0, 37.5, 40);
+    try rect(&t, "Fit/Overlay", 2, 3, 36, 28);
+    try t.set(sprite, .tex, "");
+    _ = try layout.ensure(&t, view);
+    try rect(&t, "Fit/Nested/Sprite", -8.5, 7, 40, 32);
+    try t.set(sprite, .region, .{ 2, 2, 12, 14 });
+    _ = try layout.ensure(&t, view);
+    try rect(&t, "Fit/Nested/Sprite", 2.5, 7, 18, 7);
+
+    try t.set(sprite, .region, null);
+    try t.set(sprite, .w, .{ .texture_aspect = 0.5 });
+    try t.set(sprite, .h, .{ .px = 20 });
+    _ = try layout.ensure(&t, view);
+    try rect(&t, "Fit/Nested/Sprite", -4.5, 7, 32, 20);
+    try t.set(sprite, .tex, "art.png");
+    _ = try layout.ensure(&t, view);
+    try rect(&t, "Fit/Nested/Sprite", 4, 7, 15, 20);
+
+    try t.set(sprite, .w, .{ .texture = 100 });
+    try t.set(sprite, .region, .{ 0, 0, 0, 0 });
+    _ = try layout.ensure(&t, view);
+    try rect(&t, "Fit/Nested/Sprite", 10, 7, 0, 20);
+    var cache = emit.Cache.init(a);
+    defer cache.deinit();
+    try testing.expectEqual(@as(usize, 0), (try cache.get(&t)).list.commands.len);
+}
+
+test "Gum stacks give additive parent sizes their full axis and measure only independent children" {
+    const stack: schema.Stack = .{ .gap = 3, .gum_positions = true };
+    const model: uib.Model = .{
+        .documents = &.{doc("Screen", .screen, 0)},
+        .textures = textures,
+        .nodes = &.{
+            .{ .end = 4, .component = null, .local = .{ .name = "Root", .padding = .{ 10, 20 }, .layout = .{ .row = stack } } },
+            .{ .end = 2, .component = null, .local = .{
+                .name = "First",
+                .size = px(20, 20),
+                .offset = .{ 4, 5 },
+            } },
+            .{ .end = 3, .component = null, .local = .{
+                .name = "Parent",
+                .size = .{ .w = .{ .parent = -10 }, .h = .{ .parent = 6 } },
+                .anchor = .center,
+                .pivot = .{ 0.5, 0.5 },
+            } },
+            .{ .end = 4, .component = null, .local = .{
+                .name = "Texture",
+                .size = .{ .w = .{ .texture = 50 }, .h = .{ .texture = 50 } },
+                .sprite = .{ .tex = "art.png" },
+            } },
+        },
+    };
+    var t = try tree.Tree.init(a, model, "Screen", null);
+    defer t.deinit();
+    _ = try layout.ensure(&t, view);
+    try rect(&t, "Parent", -48, 17, 170, 166);
+    try rect(&t, "Texture", 125, 20, 15, 10);
+
+    try t.set(0, .w, .{ .fit = 6 });
+    try t.set(0, .max_w, 66);
+    _ = try layout.ensure(&t, view);
+    try rect(&t, "", 0, 0, 66, 200);
+    try rect(&t, "Parent", 19, 17, 36, 166);
+
+    try t.set(0, .layout, .{ .column = stack });
+    try t.set(0, .h, .{ .fit = -3 });
+    _ = try layout.ensure(&t, view);
+    try rect(&t, "", 0, 0, 50, 75);
+    try rect(&t, "Parent", 15, 27.5, 20, 41);
+
+    var safe = view;
+    safe.safe = .{ 12, 8, 18, 12 };
+    try t.set(0, .h, .{ .parent = 0 });
+    _ = try layout.ensure(&t, safe);
+    try rect(&t, "", 12, 8, 50, 180);
+    try rect(&t, "Parent", 27, -17, 20, 146);
+}
+
+test "outline is carried on glyph commands in canvas units and patched without relayout" {
+    var probe: TextProbe = .{};
+    var t = try tree.Tree.init(a, paint_model, "Screen", probe.engine());
+    defer t.deinit();
+    var cache = emit.Cache.init(a);
+    defer cache.deinit();
+    var zoomed = view;
+    zoomed.zoom = 2;
+    _ = try layout.ensure(&t, zoomed);
+    _ = try cache.get(&t);
+    const label = t.find("Clip/Stack/Text").?;
+    try t.set(label, .outline, .{ .width = 3, .color = .{ 8, 16, 32 } });
+    try testing.expectEqual(@as(usize, 0), t.layout_dirty.items.len);
+    _ = try layout.ensure(&t, zoomed);
+    const frame = try cache.get(&t);
+    try testing.expect(frame.patched != null);
+    const effect = frame.list.commands[t.nodes[label].cmd_begin].glyph.outline.?;
+    try testing.expectEqual(@as(f32, 3), effect.width);
+    try testing.expectEqual(@import("draw.zig").Color{ .r = 8, .g = 16, .b = 32, .a = 255 }, effect.color);
+}
+
+test "weighted Gum stack children contribute their fit edges on the cross axis" {
+    const model: uib.Model = .{
+        .documents = &.{doc("Screen", .screen, 0)},
+        .textures = &.{},
+        .nodes = &.{
+            .{ .end = 3, .component = null, .local = .{
+                .name = "Root",
+                .size = .{ .w = .{ .px = 100 }, .h = .{ .fit = 4 } },
+                .layout = .{ .row = .{ .gum_positions = true } },
+            } },
+            .{ .end = 2, .component = null, .local = .{
+                .name = "Weighted",
+                .size = .{ .w = .fill, .h = .{ .px = 20 } },
+                .offset = .{ 0, 10 },
+            } },
+            .{ .end = 3, .component = null, .local = .{
+                .name = "Overlay",
+                .size = .{ .w = .fill, .h = .{ .parent = 2 } },
+                .min = .{ .h = 40 },
+            } },
+        },
+    };
+    var t = try tree.Tree.init(a, model, "Screen", null);
+    defer t.deinit();
+    _ = try layout.ensure(&t, view);
+    try rect(&t, "", 0, 0, 100, 34);
+    try rect(&t, "Weighted", 0, 10, 50, 20);
+    try rect(&t, "Overlay", 50, 0, 50, 40);
+}
+
+test "fit excludes percentage-positioned children and preserves their placement after resize" {
+    const model: uib.Model = .{
+        .documents = &.{doc("Screen", .screen, 0)},
+        .textures = &.{},
+        .nodes = &.{
+            .{ .end = 3, .component = null, .local = .{
+                .name = "Root",
+                .size = .{ .w = .{ .fit = 10 }, .h = .{ .fit = 20 } },
+            } },
+            .{ .end = 2, .component = null, .local = .{
+                .name = "Fixed",
+                .size = px(10, 10),
+            } },
+            .{ .end = 3, .component = null, .local = .{
+                .name = "Percent",
+                .size = px(40, 40),
+                .x_percent = 50,
+                .y_percent = 50,
+            } },
+        },
+    };
+    var t = try tree.Tree.init(a, model, "Screen", null);
+    defer t.deinit();
+    _ = try layout.ensure(&t, view);
+    try rect(&t, "", 0, 0, 20, 30);
+    try rect(&t, "Percent", 10, 15, 40, 40);
+
+    try t.set(0, .layout, .{ .row = .{ .gap = 2, .gum_positions = true } });
+    _ = try layout.ensure(&t, view);
+    try rect(&t, "Percent", 10, 15, 40, 40);
+    try t.set(0, .layout, .{ .column = .{ .gap = 2, .gum_positions = true } });
+    _ = try layout.ensure(&t, view);
+    try rect(&t, "Percent", 10, 27, 40, 40);
+
+    try t.set(t.find("Percent").?, .x_percent, null);
+    _ = try layout.ensure(&t, view);
+    try rect(&t, "", 0, 0, 50, 30);
+    try rect(&t, "Percent", 0, 27, 40, 40);
+}
+
+test "Gum stacks stop measuring at max and use unclamped parent sizes in ratio budgets" {
+    const model: uib.Model = .{
+        .documents = &.{doc("Screen", .screen, 0)},
+        .textures = &.{},
+        .nodes = &.{
+            .{ .end = 3, .component = null, .local = .{
+                .name = "Root",
+                .size = .{ .w = .{ .fit = 3 }, .h = .{ .px = 20 } },
+                .max = .{ .w = 50 },
+                .layout = .{ .row = .{ .gap = 2, .gum_positions = true } },
+            } },
+            .{ .end = 2, .component = null, .local = .{ .name = "First", .size = px(40, 10) } },
+            .{ .end = 3, .component = null, .local = .{ .name = "Second", .size = px(30, 10) } },
+        },
+    };
+    var t = try tree.Tree.init(a, model, "Screen", null);
+    defer t.deinit();
+    _ = try layout.ensure(&t, view);
+    try rect(&t, "", 0, 0, 45, 20);
+
+    try t.set(0, .max_w, null);
+    try t.set(0, .gap, -35);
+    _ = try layout.ensure(&t, view);
+    try rect(&t, "", 0, 0, 38, 20);
+
+    try t.set(0, .w, .{ .px = 100 });
+    try t.set(0, .gap, 0);
+    const first = t.find("First").?;
+    try t.set(first, .w, .{ .parent = -70 });
+    try t.set(first, .min_w, 40);
+    try t.set(first, .ignore_layout, true);
+    try t.set(t.find("Second").?, .w, .{ .fill_weight = 1 });
+    _ = try layout.ensure(&t, view);
+    try rect(&t, "First", 0, 0, 40, 10);
+    try rect(&t, "Second", 40, 0, 70, 10);
+}
+
+test "safe area only consumes the part beyond the letterbox" {
+    const model: uib.Model = .{
+        .documents = &.{doc("Screen", .screen, 0)},
+        .textures = &.{},
+        .nodes = &.{.{ .end = 1, .component = null, .local = .{ .name = "Root" } }},
+    };
+    var t = try tree.Tree.init(a, model, "Screen", null);
+    defer t.deinit();
+    const target: tree.Tree.View = .{
+        .reference = .{ 200, 200 },
+        .pixels = .{ 600, 400 },
+        .safe = .{ 80, 24, 140, 10 },
+    };
+    _ = try layout.ensure(&t, target);
+    try rect(&t, "", 0, 12, 180, 183);
+    var tall = target;
+    tall.pixels = .{ 400, 600 };
+    tall.safe = .{ 16, 160, 4, 90 };
+    _ = try layout.ensure(&t, tall);
+    try rect(&t, "", 8, 30, 190, 170);
+}
+
+test "fit text emission keeps the measured width across padding roundoff" {
+    const model: uib.Model = .{
+        .documents = &.{doc("Screen", .screen, 0)},
+        .textures = &.{},
+        .nodes = &.{
+            .{ .end = 2, .component = null, .local = .{ .name = "Root" } },
+            .{ .end = 2, .component = null, .local = .{
+                .name = "Label",
+                .size = .{ .w = .{ .fit = 0 }, .h = .{ .fit = 0 } },
+                .padding = .{ 0.9, 0.9 },
+                .text = .{ .style = "alternate", .str = .{ .literal = "x" } },
+            } },
+        },
+    };
+    var probe: TextProbe = .{};
+    var t = try tree.Tree.init(a, model, "Screen", probe.engine());
+    defer t.deinit();
+    var cache = emit.Cache.init(a);
+    defer cache.deinit();
+    _ = try layout.ensure(&t, view);
+    const n = t.nodes[t.find("Label").?];
+    try testing.expect(n.rect.w - 2 * n.p.padding[0] < n.fit_text_width.?);
+    _ = try cache.get(&t);
+    try testing.expectEqual(n.fit_text_width, probe.last_width);
+}
+
+test "binary reader and runtime reject exponential instance counts" {
+    const levels = 16;
+    var docs: [levels]uib.Document = undefined;
+    var nodes: [levels * 3]uib.Node = undefined;
+    var names: [levels][8]u8 = undefined;
+    for (0..levels) |i| {
+        const name = try std.fmt.bufPrint(&names[i], "C{d:0>2}", .{i});
+        docs[i] = doc(name, if (i == levels - 1) .screen else .component, @intCast(i * 3));
+        const component: ?u32 = if (i == 0) null else @intCast(i - 1);
+        nodes[i * 3] = .{ .end = @intCast(i * 3 + 3), .component = null, .local = .{ .name = "R" } };
+        nodes[i * 3 + 1] = .{ .end = @intCast(i * 3 + 2), .component = component, .local = .{ .name = "L" } };
+        nodes[i * 3 + 2] = .{ .end = @intCast(i * 3 + 3), .component = component, .local = .{ .name = "M" } };
+    }
+    const model: uib.Model = .{ .documents = &docs, .textures = &.{}, .nodes = &nodes };
+    const bytes = try uib.write(a, model);
+    defer a.free(bytes);
+    try testing.expect(bytes.len < 8192);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    try testing.expectError(error.ValidationLimit, uib.read(a, arena.allocator(), bytes));
+    try testing.expectError(error.ExpansionLimit, tree.Tree.init(a, model, docs[levels - 1].name, null));
+    var inputs: [levels]bake.Input = undefined;
+    var children: [levels][2]schema.Node = undefined;
+    for (&inputs, &children, docs, 0..) |*input, *kids, d, i| {
+        const instance = if (i == 0) null else docs[i - 1].name;
+        kids.* = .{ .{ .name = "L", .instance = instance }, .{ .name = "M", .instance = instance } };
+        input.* = .{ .path = d.name, .document = .{
+            .kind = d.kind,
+            .name = d.name,
+            .root = .{ .name = "R", .children = kids },
+        } };
+    }
+    var diag: zon.Diagnostics = .{ .arena = arena.allocator() };
+    try testing.expectError(error.BakeFailed, bake.build(a, &diag, testing.io, std.Io.Dir.cwd(), &inputs, .{}));
+    try testing.expect(std.mem.indexOf(u8, diag.messages.items[0], "instantiation exceeds the limit") != null);
+}
+
+test "baked category restores instance and base values when switching states" {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var diag: zon.Diagnostics = .{ .arena = arena.allocator() };
+    errdefer for (diag.messages.items) |message| std.debug.print("{s}\n", .{message});
+    const component = try zon.parse(a, "Part.ui.zon",
+        \\.{
+        \\    .kind = .component, .name = "Part", .root = .{ .name = "Root" },
+        \\    .states = .{
+        \\        .look = .{
+        \\            .A = .{ .{ "", .alpha, 10 } },
+        \\            .B = .{ .{ "", .x, 5 } },
+        \\        },
+        \\        .theme = .{ .dark = .{ .{ "", .alpha, 80 } } },
+        \\    },
+        \\}
+    , &diag);
+    const screen = try zon.parse(a, "Screen.ui.zon",
+        \\.{
+        \\    .kind = .screen, .name = "Screen",
+        \\    .root = .{ .name = "Root", .children = .{
+        \\        .{ .name = "Default", .instance = "Part" },
+        \\        .{ .name = "Themed", .instance = "Part", .state = .{ .theme = "dark", .look = "A" } },
+        \\        .{ .name = "Custom", .instance = "Part", .state = .{ .look = "A" }, .overrides = .{ .alpha = 83 } },
+        \\    } },
+        \\    .states = .{ .outer = .{
+        \\        .A = .{ .{ "Custom", .state, .{ .look = "A" } }, .{ "Themed", .state, .{ .look = "B" } } },
+        \\        .B = .{},
+        \\    } },
+        \\}
+    , &diag);
+    const before = try zon.writeAlloc(a, component);
+    defer a.free(before);
+    const model = try bake.build(a, &diag, testing.io, std.Io.Dir.cwd(), &.{
+        .{ .path = "Part.ui.zon", .document = component },
+        .{ .path = "Screen.ui.zon", .document = screen },
+    }, .{});
+    const after = try zon.writeAlloc(a, component);
+    defer a.free(after);
+    try testing.expectEqualStrings(before, after);
+    try testing.expectEqual(schema.Property.alpha, model.documents[0].states[0].states[1].reset[0].prop);
+    const bytes = try uib.write(a, model);
+    defer a.free(bytes);
+    const decoded = try uib.read(a, arena.allocator(), bytes);
+    var t = try tree.Tree.init(a, decoded, "Screen", null);
+    defer t.deinit();
+    for ([_][]const u8{ "Default", "Custom", "Themed" }, [_]u8{ 255, 83, 80 }, [_]u8{ 255, 83, 10 }) |path, alpha, initial| {
+        const id = t.find(path).?;
+        try testing.expectEqual(initial, t.nodes[id].p.alpha);
+        try t.setState(id, "look", "A");
+        try testing.expectEqual(@as(u8, 10), t.nodes[id].p.alpha);
+        try t.setState(id, "look", "B");
+        try testing.expectEqual(alpha, t.nodes[id].p.alpha);
+        try testing.expectEqual(@as(f32, 5), t.nodes[id].p.offset[0]);
+    }
+    const custom = t.find("Custom").?;
+    const themed = t.find("Themed").?;
+    try t.setState(0, "outer", "A");
+    try testing.expectEqual(@as(u8, 10), t.nodes[custom].p.alpha);
+    try testing.expectEqual(@as(u8, 80), t.nodes[themed].p.alpha);
+    try t.setState(0, "outer", "B");
+    try testing.expectEqual(@as(u8, 83), t.nodes[custom].p.alpha);
+    try testing.expectEqual(@as(u8, 10), t.nodes[themed].p.alpha);
+}
+
+test "bake checks state bounds against the restored default" {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var diag: zon.Diagnostics = .{ .arena = arena.allocator() };
+    const document = try zon.parse(a, "Screen.ui.zon",
+        \\.{
+        \\    .kind = .screen, .name = "Screen",
+        \\    .root = .{
+        \\        .name = "Root",
+        \\        .state = .{ .look = "A" },
+        \\        .children = .{ .{ .name = "Child", .max = .{ .w = 50 } } },
+        \\    },
+        \\    .states = .{ .look = .{
+        \\        .A = .{ .{ "Child", .max_w, 100 } },
+        \\        .B = .{ .{ "Child", .min_w, 75 } },
+        \\    } },
+        \\}
+    , &diag);
+    const inputs: []const bake.Input = &.{.{ .path = "Screen.ui.zon", .document = document }};
+    try testing.expectError(error.BakeFailed, bake.build(a, &diag, testing.io, std.Io.Dir.cwd(), inputs, .{}));
+    try testing.expectEqual(@as(usize, 1), diag.messages.items.len);
+    try testing.expect(std.mem.indexOf(u8, diag.messages.items[0], ".states.look.B: state writes conflict with restored base properties") != null);
+
+    const valid = try zon.parse(a, "Part.ui.zon",
+        \\.{
+        \\    .kind = .component, .name = "Part",
+        \\    .root = .{
+        \\        .name = "Root",
+        \\        .state = .{ .look = "A" },
+        \\        .children = .{ .{ .name = "Child" } },
+        \\    },
+        \\    .states = .{ .look = .{
+        \\        .A = .{ .{ "Child", .min_w, 100 } },
+        \\        .B = .{ .{ "Child", .max_w, 75 } },
+        \\    } },
+        \\}
+    , &diag);
+    const screen = try zon.parse(a, "Outer.ui.zon",
+        \\.{
+        \\    .kind = .screen, .name = "Outer",
+        \\    .root = .{ .name = "Root", .children = .{ .{ .name = "Part", .instance = "Part" } } },
+        \\    .states = .{ .outer = .{ .on = .{ .{ "Part", .state, .{ .look = "B" } } } } },
+        \\}
+    , &diag);
+    diag.messages.clearRetainingCapacity();
+    const model = try bake.build(a, &diag, testing.io, std.Io.Dir.cwd(), &.{
+        .{ .path = "Part.ui.zon", .document = valid },
+        .{ .path = "Outer.ui.zon", .document = screen },
+    }, .{});
+    const bytes = try uib.write(a, model);
+    defer a.free(bytes);
+    const decoded = try uib.read(a, arena.allocator(), bytes);
+    var t = try tree.Tree.init(a, decoded, "Outer", null);
+    defer t.deinit();
+    try t.setState(0, "outer", "on");
+    const p = t.nodes[t.find("Part/Child").?].p;
+    try testing.expectEqual(@as(?f32, null), p.min.w);
+    try testing.expectEqual(@as(?f32, 75), p.max.w);
+}
+
+test "layered root instances normalize inherited states and remember authored restores" {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var diag: zon.Diagnostics = .{ .arena = arena.allocator() };
+    const part = try zon.parse(a, "Part.ui.zon",
+        \\.{
+        \\    .kind = .component, .name = "Part",
+        \\    .root = .{ .name = "Root", .state = .{ .look = "A" } },
+        \\    .states = .{ .look = .{
+        \\        .A = .{ .{ "", .alpha, 10 } },
+        \\        .B = .{ .{ "", .x, 5 } },
+        \\    } },
+        \\}
+    , &diag);
+    const screen = try zon.parse(a, "Screen.ui.zon",
+        \\.{
+        \\    .kind = .screen, .name = "Screen",
+        \\    .root = .{ .name = "Root", .instance = "Part", .state = .{ .look = "B" } },
+        \\    .states = .{
+        \\        .look = .{ .C = .{ .{ "", .y, 6 } } },
+        \\        .blink = .{
+        \\            .A = .{ .{ "", .alpha, 20 } },
+        \\            .B = .{},
+        \\        },
+        \\    },
+        \\}
+    , &diag);
+    const model = try bake.build(a, &diag, testing.io, std.Io.Dir.cwd(), &.{
+        .{ .path = "Part.ui.zon", .document = part },
+        .{ .path = "Screen.ui.zon", .document = screen },
+    }, .{});
+    var t = try tree.Tree.init(a, model, "Screen", null);
+    defer t.deinit();
+    try testing.expectEqual(@as(u8, 255), t.nodes[0].p.alpha);
+    try t.setState(0, "blink", "A");
+    try t.setState(0, "blink", "B");
+    try testing.expectEqual(@as(u8, 255), t.nodes[0].p.alpha);
+    try t.setState(0, "look", "A");
+    try testing.expectEqual(@as(u8, 10), t.nodes[0].p.alpha);
+    try t.setState(0, "look", "C");
+    try testing.expectEqual(@as(u8, 255), t.nodes[0].p.alpha);
+    try testing.expectEqual([2]f32{ 0, 6 }, t.nodes[0].p.offset);
+    try t.setState(0, "look", "B");
+    try testing.expectEqual([2]f32{ 5, 0 }, t.nodes[0].p.offset);
+}

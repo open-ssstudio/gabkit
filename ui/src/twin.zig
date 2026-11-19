@@ -1,0 +1,265 @@
+//! Compare the incremental path against a fresh layout and display list after the same writes.
+const std = @import("std");
+const schema = @import("schema.zig");
+const uib = @import("uib.zig");
+const text = @import("text_api.zig");
+const tree = @import("tree.zig");
+const layout = @import("layout.zig");
+const emit = @import("emit.zig");
+const draw = @import("draw.zig");
+
+pub const operation_count = 41;
+
+pub const Twin = struct {
+    incremental: tree.Tree,
+    reference: tree.Tree,
+    cache: emit.Cache,
+    full_cache: emit.Cache,
+    other: emit.Cache,
+    view: tree.Tree.View,
+    last_node: tree.Id = 0,
+    last_operation: u8 = 0,
+    steps: usize = 0,
+    applied: [operation_count]usize = @splat(0),
+    size_modes: SizeModes = .{},
+    alternate_style: ?[]const u8 = null,
+
+    const SizeModes = struct {
+        parent_positive: bool = false,
+        parent_negative: bool = false,
+        fit_positive: bool = false,
+        texture_percent: bool = false,
+        texture_aspect: bool = false,
+    };
+
+    pub fn init(a: std.mem.Allocator, model: uib.Model, name: []const u8, engine: ?text.Engine, pixels: [2]f32) !Twin {
+        var incremental = try tree.Tree.init(a, model, name, engine);
+        errdefer incremental.deinit();
+        const reference = try tree.Tree.init(a, model, name, engine);
+        return .{
+            .incremental = incremental,
+            .reference = reference,
+            .cache = .init(a),
+            .full_cache = .init(a),
+            .other = .init(a),
+            .view = layout.defaultView(&incremental, pixels),
+        };
+    }
+
+    pub fn deinit(twin: *Twin) void {
+        twin.incremental.deinit();
+        twin.reference.deinit();
+        twin.cache.deinit();
+        twin.full_cache.deinit();
+        twin.other.deinit();
+    }
+
+    pub fn check(twin: *Twin) !void {
+        _ = try layout.ensure(&twin.incremental, twin.view);
+        for (twin.reference.nodes) |*node| twin.reference.invalidateText(node);
+        try layout.full(&twin.reference, twin.view);
+        const actual = try twin.cache.get(&twin.incremental);
+        const expected = try twin.full_cache.get(&twin.reference);
+        for (twin.incremental.nodes, twin.reference.nodes, 0..) |a, b, i| {
+            if (a.cmd_begin != b.cmd_begin or a.cmd_self_end != b.cmd_self_end or a.cmd_end != b.cmd_end) {
+                twin.last_node = @intCast(i);
+                return error.CommandRangeMismatch;
+            }
+            if (!effectivelyVisible(&twin.reference, @intCast(i))) continue;
+            if (!sameRect(a.rect, b.rect)) {
+                twin.last_node = @intCast(i);
+                std.debug.print("rect for {s}: {any} != {any}\n", .{ a.p.name, a.rect, b.rect });
+                return error.LayoutMismatch;
+            }
+        }
+        if (actual.list.commands.len != expected.list.commands.len) return error.CommandCountMismatch;
+        for (actual.list.commands, expected.list.commands, 0..) |a, b, i| {
+            if (!sameCommand(a, b)) {
+                std.debug.print("command {d}: {any} != {any}\n", .{ i, a, b });
+                return error.CommandMismatch;
+            }
+        }
+    }
+
+    pub fn step(twin: *Twin, random: std.Random) !void {
+        const id = random.uintLessThan(tree.Id, @intCast(twin.incremental.nodes.len));
+        const op = random.uintLessThan(u8, operation_count);
+        // View changes rebuild the incremental side, so leave long runs between them.
+        if (op >= 23 and op <= 25 and twin.steps % 127 != 0) {
+            try twin.apply(id, random.uintLessThan(u8, 23), random);
+        } else try twin.apply(id, op, random);
+    }
+
+    pub fn apply(twin: *Twin, id: tree.Id, op: u8, random: std.Random) !void {
+        twin.last_node = id;
+        twin.last_operation = op;
+        twin.steps += 1;
+        const n = twin.incremental.nodes[id];
+        const revision = twin.incremental.revision;
+        const val: f32 = @floatFromInt(random.intRangeAtMost(i16, -10, 150));
+        switch (op) {
+            0 => try twin.write(id, .x, val / 3),
+            1 => try twin.write(id, .y, val / 3),
+            2 => try twin.write(id, .alpha, random.int(u8)),
+            3 => if (id != 0) try twin.write(id, .visible, !n.p.visible),
+            4 => try twin.write(id, .ignore_layout, !n.p.ignore_layout),
+            5 => try twin.write(id, .clip, !n.p.clip),
+            6 => try twin.write(id, .anchor, random.enumValue(schema.Anchor)),
+            7 => try twin.write(id, .pivot, .{ random.float(f32), random.float(f32) }),
+            8 => try twin.write(id, .padding, .{ @abs(val / 20), @abs(val / 30) }),
+            9, 10 => {
+                const modes = if (op == 9) n.p.size.h else n.p.size.w;
+                const mode: schema.AxisSize = switch (random.uintLessThan(u8, 9)) {
+                    0 => .{ .px = @abs(val) },
+                    1 => .{ .percent = @abs(val) },
+                    2 => .{ .fill_weight = @abs(val) + 1 },
+                    3 => .{ .fit = val },
+                    4 => if (modes != .aspect and modes != .texture_aspect) .{ .aspect = @abs(val) / 80 } else .fill,
+                    5 => .{ .parent = if (random.boolean()) @abs(val) else -@abs(val) },
+                    6 => .{ .texture = @abs(val) },
+                    7 => if (n.texture != null and modes != .aspect and modes != .texture_aspect) .{ .texture_aspect = @abs(val) / 80 } else .fill,
+                    else => .fill,
+                };
+                if (op == 9) try twin.write(id, .w, mode) else try twin.write(id, .h, mode);
+                if (revision != twin.incremental.revision) switch (mode) {
+                    .parent => |offset| {
+                        if (offset > 0) twin.size_modes.parent_positive = true;
+                        if (offset < 0) twin.size_modes.parent_negative = true;
+                    },
+                    .fit => |offset| if (offset > 0) {
+                        twin.size_modes.fit_positive = true;
+                    },
+                    .texture => twin.size_modes.texture_percent = true,
+                    .texture_aspect => twin.size_modes.texture_aspect = true,
+                    else => {},
+                };
+            },
+            11 => try twin.write(id, .min_w, @min(@abs(val), n.p.max.w orelse 1000)),
+            12 => try twin.write(id, .max_h, @max(@abs(val), n.p.min.h orelse 0)),
+            13 => if (schema.property(n.p, .tint) != null) try twin.write(id, .tint, if (random.boolean()) "#FFFFFF" else "#5F3B70"),
+            14, 15, 16, 17 => if (n.p.text != null) {
+                const texts = [_][]const u8{ "", "10,337", "1,921,110", "first line\nwords wrap here", "one" };
+                try twin.write(id, .text, .{ .literal = texts[random.uintLessThan(usize, texts.len)] });
+            },
+            18 => if (n.p.text != null) try twin.write(id, .halign, random.enumValue(text.HAlign)),
+            19 => if (n.p.text != null) try twin.write(id, .wrap, random.enumValue(text.Wrap)),
+            20 => if (n.p.text != null) try twin.write(id, .max_lines, random.uintLessThan(u32, 4)),
+            21 => {
+                const stack: schema.Stack = .{ .gap = val / 10, .align_main = random.enumValue(schema.Align), .align_cross = @fromBackingInt(@intCast(random.uintLessThan(u8, 4))) };
+                try twin.write(id, .layout, switch (random.uintLessThan(u8, 3)) {
+                    0 => .free,
+                    1 => .{ .row = stack },
+                    else => .{ .column = stack },
+                });
+            },
+            22 => {
+                const paint: tree.PaintTransform = if (random.boolean()) .{} else .{ .sx = 0.6, .sy = 1.3, .dx = val / 3, .dy = val / 5 };
+                try twin.incremental.setPaintTransform(id, paint);
+                try twin.reference.setPaintTransform(id, paint);
+            },
+            23 => twin.view.rtl = !twin.view.rtl,
+            24 => twin.view.zoom = if (twin.view.zoom == 1) 8.0 / 3.0 else 1,
+            25 => twin.view.safe = if (twin.view.safe[0] == 0) .{ 7, 11, 3, 19 } else .{ 0, 0, 0, 0 },
+            26 => if (n.state_doc) |doc| {
+                const groups = twin.incremental.model.documents[doc].states;
+                if (groups.len != 0) {
+                    const category = groups[random.uintLessThan(usize, groups.len)];
+                    if (category.states.len != 0) {
+                        const selection = category.states[random.uintLessThan(usize, category.states.len)];
+                        twin.incremental.setState(id, category.name, selection.name) catch |e| {
+                            twin.reference.setState(id, category.name, selection.name) catch |other| {
+                                if (e != other) return error.StateMismatch;
+                                return twin.check();
+                            };
+                            return error.StateMismatch;
+                        };
+                        try twin.reference.setState(id, category.name, selection.name);
+                    }
+                }
+            },
+            27 => {
+                _ = try layout.ensure(&twin.incremental, twin.view);
+                _ = try twin.other.get(&twin.incremental);
+            },
+            28 => if (n.texture) |texture| {
+                const asset = twin.incremental.model.textures[texture];
+                const region: ?[4]u32 = if (n.p.nine != null or random.boolean()) null else .{ 0, 0, @max(1, asset.width / 2), @max(1, asset.height / 2) };
+                try twin.write(id, .region, region);
+            },
+            29 => if (n.p.text != null) try twin.write(id, .line_height, 0.5 + @abs(val) / 80),
+            30 => try twin.write(id, .x_percent, if (random.boolean()) val else null),
+            31 => try twin.write(id, .y_percent, if (random.boolean()) val else null),
+            32 => if (n.p.sprite != null or n.p.nine != null) {
+                const textures = twin.incremental.model.textures;
+                if (textures.len != 0) {
+                    const asset = textures[random.uintLessThan(usize, textures.len)];
+                    const region = schema.property(n.p, .region).?.region;
+                    const border = if (n.p.nine) |nine| nine.border else 0;
+                    if (schema.textureIssue(asset.width, asset.height, region, border) == null) try twin.write(id, .tex, asset.path);
+                }
+            },
+            33 => if (n.p.nine) |nine| {
+                const extent = if (nine.region) |region| @min(region[2], region[3]) else if (n.texture) |texture| blk: {
+                    const asset = twin.incremental.model.textures[texture];
+                    break :blk @min(asset.width, asset.height);
+                } else 0;
+                try twin.write(id, .border, @min(@abs(val), @as(f32, @floatFromInt(extent)) / 2));
+            },
+            34 => if (n.p.nine != null) try twin.write(id, .border_scale, @abs(val) / 25),
+            35 => if (n.p.text) |style| {
+                const original = twin.incremental.model.nodes[n.base_record].local.text.?.style;
+                const next = if (schema.eql(style.style, original)) twin.alternate_style else original;
+                if (next) |name| try twin.write(id, .style, name);
+            },
+            36 => if (n.p.text != null) try twin.write(id, .valign, random.enumValue(schema.VAlign)),
+            37 => try twin.write(id, .min_h, @min(@abs(val), n.p.max.h orelse 1000)),
+            38 => try twin.write(id, .max_w, @max(@abs(val), n.p.min.w orelse 0)),
+            39 => if (n.p.text != null) try twin.write(id, .text, .{ .key = if (random.boolean()) "twin.short" else "twin.long" }),
+            40 => {
+                const translated = twin.incremental.localize == null;
+                const locale: ?tree.Localize = if (translated) .{ .ptr = twin, .lookup = translate } else null;
+                twin.incremental.setLocale(if (translated) "en" else "", locale);
+                twin.reference.setLocale(if (translated) "en" else "", locale);
+            },
+            else => unreachable,
+        }
+        try twin.check();
+        if (revision != twin.incremental.revision or (op >= 23 and op <= 25) or op == 27)
+            twin.applied[op] += 1;
+    }
+
+    fn translate(_: *anyopaque, key: []const u8) []const u8 {
+        if (schema.eql(key, "twin.short")) return "short";
+        if (schema.eql(key, "twin.long")) return "a longer translated string";
+        return key;
+    }
+
+    fn write(twin: *Twin, id: tree.Id, comptime prop: schema.Property, value: @FieldType(schema.Value, @tagName(schema.propertyType(prop)))) !void {
+        try twin.incremental.set(id, prop, value);
+        try twin.reference.set(id, prop, value);
+    }
+};
+
+fn effectivelyVisible(t: *const tree.Tree, id: tree.Id) bool {
+    var current: ?tree.Id = id;
+    while (current) |i| : (current = t.nodes[i].parent) {
+        if (!t.nodes[i].p.visible) return false;
+    }
+    return true;
+}
+
+fn sameRect(a: draw.Rect, b: draw.Rect) bool {
+    return std.mem.eql(u8, std.mem.asBytes(&a), std.mem.asBytes(&b));
+}
+
+fn sameCommand(a: draw.Command, b: draw.Command) bool {
+    if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+    return switch (a) {
+        .quad => |q| q.texture == b.quad.texture and sameRect(q.src, b.quad.src) and sameRect(q.dst, b.quad.dst) and schema.equal(q.tint, b.quad.tint),
+        .nine_slice => |q| q.texture == b.nine_slice.texture and sameRect(q.src, b.nine_slice.src) and sameRect(q.dst, b.nine_slice.dst) and schema.equal(q.tint, b.nine_slice.tint) and
+            @as(u32, @bitCast(q.border)) == @as(u32, @bitCast(b.nine_slice.border)) and @as(u32, @bitCast(q.dst_border)) == @as(u32, @bitCast(b.nine_slice.dst_border)),
+        .glyph => |g| g.atlas == b.glyph.atlas and g.mode == b.glyph.mode and sameRect(g.src, b.glyph.src) and sameRect(g.dst, b.glyph.dst) and schema.equal(g.tint, b.glyph.tint) and schema.equal(g.shadow, b.glyph.shadow) and schema.equal(g.outline, b.glyph.outline),
+        .scissor_push => |clip| sameRect(clip, b.scissor_push),
+        .scissor_pop => true,
+    };
+}

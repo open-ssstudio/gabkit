@@ -78,8 +78,8 @@ and field path.
 ```
 
 - **Node fields** include `.size = .{ .w = .fit, .h = 48 }`. A bare size number means pixels.
-  Other sizes are `.{ .percent = 50 }`, `.fill`, `.{ .fill = 2 }`, `.fit`,
-  `.{ .aspect = 1.5 }`, and `.{ .texture_aspect = 1 }`.
+  Other sizes include `.{ .percent = 50 }`, `.{ .parent = -12 }`, `.fill`, `.{ .fill = 2 }`,
+  `.{ .fit = 24 }`, `.{ .texture = 100 }`, `.{ .aspect = 1.5 }`, and `.{ .texture_aspect = 1 }`.
 - **Instances** use `.instance = "Kit/KitButton"`. Overrides address `path.property` or a bare
   property on the scope root. Values use the spelling of their underlying property.
 - **States** map categories to state names and states to ordered patch tuples. Select states with
@@ -106,31 +106,54 @@ final.
 |---|---|---|
 | `.px = n` | fixed | Absolute |
 | `.percent = p` | of the parent's content box | PercentageOfParent |
-| `.fill` / `.fill_weight = w` | shares the parent's remaining space along a row or column; the full extent in free layout | RelativeToParent, Ratio |
-| `.fit` | content: children, or text measured against the incoming width | RelativeToChildren |
-| `.aspect = k` | `k` times the other axis, or the texture's aspect | PercentageOfOtherDimension, MaintainFileAspectRatio |
+| `.{ .parent = n }` | parent content extent plus signed canvas pixels on either axis | RelativeToParent |
+| `.fill` / `.{ .fill = w }` | weighted share of remaining stack space or full extent in free layout | Ratio |
+| `.fit` / `.{ .fit = n }` | measured content plus signed canvas pixels, with zero as the shorthand default | RelativeToChildren |
+| `.{ .texture = p }` | percentage of the source rectangle, full texture, or a 64 px fallback with no source | PercentageOfSourceFile |
+| `.aspect = k` | `k` times the other axis | PercentageOfOtherDimension |
+| `.texture_aspect = k` | `k` times the other axis times the source rectangle's width/height ratio (reciprocal for height) | MaintainFileAspectRatio |
 
-`min` and `max` apply after each. An offset is a separate field, not part of a unit.
+`min` and `max` clamp the resulting extent. An aspect uses the already clamped other axis. A position offset is
+independent of a node's own sizing. Percentage positions resolve from the parent content extent.
+These children do not contribute to the parent's fit size on the percentage-positioned axis.
 
 **Containers:**
-- `free`: children placed by anchor (9 points, or stretch), pivot and offset, like Gum's units plus origin.
-- `row` / `column`: gap, padding, main- and cross-axis alignment. Rows mirror under a right-to-left locale, because
-  start and end replace left and right.
+- `free` places children by anchor, pivot and offset. Its stretch anchor fills both axes subject to min and max.
+- `row` and `column` place visible children along their main axis with a shared gap and alignment. Cross stretch
+  assigns the available cross extent subject to bounds. Main stretch shares positive spare space equally, with caps.
+  Space-between adds positive spare space to the gaps.
+- Padding applies symmetrically per axis. Inline anchors, pivots, offsets and stack positions mirror in RTL.
+  Invisible nodes leave flow and paint. An `ignore_layout` child contributes no fit size. Native stacks
+  place these children freely. Imported stacks set `gum_positions` to use child anchors and pivots, and
+  advance from the previous visible sibling's far edge, including visible children ignored by fit.
+  A percentage X position in an imported row uses the parent's origin.
 - Later, if a screen needs them: `wrap` and `grid`.
 
-**Order of work:** the measure pass of a `row` sizes fixed and fit children first, then gives the rest to `fill`
-children by weight, which is how Gum's Ratio worked, but within one pass. Text wraps against the width its
-constraint allows, so wrapping never depends on a previous layout.
+**Order of work:** a stack measures its fixed and fit children, then distributes the remaining main extent to
+fill children by weight, redistributing shares constrained by bounds. While measuring a fit axis, the parent
+passes through its incoming limit. Free containers and imported stacks measure independent children on
+an unresolved axis. The fit extent accounts for child offsets and pivots. Imported stacks sum contributions
+and gaps along the main axis up to its authored maximum, and take the maximum contribution on the
+cross axis. Imported ratios use Gum's stack budget and clamp each share individually.
+Arrangement resolves parent-relative children against the measured parent without reopening its size.
+Fit text uses the incoming width after padding. Imported text sets `fit_unwrapped` for intrinsic fit width
+and uses the authored maximum width to measure height when both axes fit. Emission uses the final content box
+for text alignment and wrapping.
 
-**Incremental:** a node whose size does not depend on its content (fixed, percent or fill on both axes) is a
+**Incremental:** a node whose size does not depend on its content (fixed, parent-relative or fill on both axes) is a
 **layout boundary**. A change marks its node for measuring and climbs to the nearest boundary; only that subtree
 is measured and arranged again. Measure results are cached per node by constraint, so siblings that did not
 change return at once. The draw-list cache and in-place patching carry over from the Gum runtime unchanged.
 
 **Also built in:**
-- safe-area insets on the root;
-- one pixel-snapping rule of our own, in screen pixels, including at fractional zoom;
-- scale to the reference canvas: 1080 x 2160 for resss02, 270 x 480 for snkrx.
+- Reference dimensions come from the document canvas or the host's view. The fit scale preserves aspect ratio,
+  centering the unzoomed canvas in the target. Additional zoom scales from that canvas origin.
+- Each effective safe-area inset is `max(0, safe_inset - letterbox_margin)` in device pixels, divided by the
+  viewport scale to convert it to canvas pixels. The root's available extent excludes these effective insets.
+  Screen roots start at the effective safe area's top-left. Standalone component roots use their placement fields.
+- Layout rectangles stay in reference pixels. After paint transforms and viewport scaling, the emitter snaps
+  each edge with `floor(device + 0.5)`, including at fractional zoom. Quads, glyphs and scissor rectangles
+  use device pixels. Hit testing uses unsnapped layout geometry and ancestor clips.
 
 ## 5. Text
 
@@ -168,8 +191,13 @@ One engine for all text, every script, English included. It is the largest piece
 
 ## 6. States, controls, animation
 
-- **States:** categories of value sets, as in Gum, applied by the runtime. A state change is an ordinary set of
-  writes, so it goes through dirty tracking.
+- **States:** instantiate a component or screen with its inherited declarations, mounted children and overrides.
+  Runtime IDs follow the instantiated tree's depth-first order. Select states through the typed setter. Each
+  list applies selections in authored order and then applies its ordinary writes. Each baked state restores
+  the instance's base values for properties written only by other states in its category. Base values are fixed
+  at instantiation: a state selected at runtime in another category does not change them, so when two categories
+  write the same property, a restore returns the instantiation-time value, not the one on screen. Runtime state
+  writes validate the batch before publishing any changes.
 - **Controls:** button, toggle, radio, tabs, scroll view and text input carry over from `gum/src/controls`, bound
   to state categories by name.
 - **Transitions:** tweens between states (duration, easing), stepped by the host's `step(dt)`, deterministic for
@@ -200,15 +228,18 @@ edits.
 
 ## 8. Verification
 
-- **Twin check:** incremental against full layout and emission under random writes, bit-identical, as
-  `gum/src/twin.zig` does now.
+- **Twin check:** incremental against full layout and emission under random writes. `zig build test` runs the
+  fixture check. `ui-bench <file.uib> <element> <W> <H> <font project dir> --verify <steps> [seed ...]`
+  runs it on imported projects.
 - **Golden renders** from our own raylib backend and from GabKit.Mono, tolerance 0 on one GL driver, for every
   screen and gallery.
 - **Layout unit tests** per size mode and container, including right-to-left mirroring.
 - **Text:** shaped output compared with HarfBuzz's own `hb-shape` on a corpus per script; line breaks compared with
   the Unicode test files; one visual review per language by eye.
-- **Importer:** each imported resss02 and snkrx screen is rendered beside Gum's render. Differences are measured,
-  reviewed once, and then the golden is ours.
+- **Importer:** each imported resss02 and snkrx screen is rendered beside Gum's render. `ui-shot <file.uib>
+  <element> <W> <H> <out.png> <font project dir>` renders with the optional raylib backend (`-Drenderer=true`).
+  Use the original
+  project's texture filter (`--filter point` or `linear`) for comparison.
 - **Performance:** `gum-bench`'s cases carried over; the frame budget measured on the Redmi (720 x 1600, Mali-G57).
 
 ## 9. Migration

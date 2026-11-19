@@ -11,19 +11,30 @@ const Io = std.Io;
 const GumNode = gum.tree.Node;
 const GumTree = gum.tree.Tree;
 
-const usage = "usage: ui-import <project.gumx> -o <output-dir>\n";
+const usage = "usage: ui-import <project.gumx> -o <output-dir> [--palette p.json]\n";
 
 pub fn main(init: std.process.Init) !void {
     try @import("cli.zig").main(init, "ui-import", run);
 }
 
 fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err: *Io.Writer) !u8 {
-    if (args.len != 3 or !eql(args[1], "-o")) {
+    if ((args.len != 3 and args.len != 5) or !eql(args[1], "-o") or
+        (args.len == 5 and !eql(args[3], "--palette")))
+    {
         try err.writeAll(usage);
         return 2;
     }
     const a = init.arena.allocator();
     const cwd = Io.Dir.cwd();
+    var palette: ui.bake.Palette = .{};
+    if (args.len == 5) {
+        var diag: ui.zon.Diagnostics = .{ .arena = a };
+        const bytes = try cwd.readFileAlloc(init.io, args[4], init.gpa, .limited(16 << 20));
+        defer init.gpa.free(bytes);
+        palette = try ui.bake.readPalette(&diag, args[4], bytes);
+        for (diag.messages.items) |message| try err.print("{s}\n", .{message});
+        if (diag.messages.items.len != 0) return 1;
+    }
     var from = try cwd.openDir(init.io, std.fs.path.dirname(args[0]) orelse ".", .{});
     defer from.close(init.io);
     const source_dir = try from.realPathFileAlloc(init.io, ".", a);
@@ -47,7 +58,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
         try err.writeAll("Gum project load failed. See import-report.txt.\n");
         return e;
     };
-    const result = import(a, init.gpa, ds.source(), &data, relative, &report) catch |e| {
+    const result = importWithPalette(a, init.gpa, ds.source(), &data, relative, &report, palette) catch |e| {
         try report_writer.interface.flush();
         try err.writeAll("Gum conversion failed. See import-report.txt.\n");
         return e;
@@ -125,6 +136,10 @@ const Counts = struct { components: usize = 0, screens: usize = 0, nodes: usize 
 const Result = struct { docs: []const s.Document, gum_counts: Counts, ui_counts: Counts };
 
 fn import(a: Allocator, gpa: Allocator, source: gum.project.Source, raw: *const gum.data.Data, asset_root: []const u8, report: *Report) !Result {
+    return importWithPalette(a, gpa, source, raw, asset_root, report, .{});
+}
+
+fn importWithPalette(a: Allocator, gpa: Allocator, source: gum.project.Source, raw: *const gum.data.Data, asset_root: []const u8, report: *Report, palette: ui.bake.Palette) !Result {
     var cleaned = raw.*;
     const elements = try a.dupe(gum.data.Element, raw.elements);
     for (elements, 0..) |*element, i| {
@@ -149,7 +164,7 @@ fn import(a: Allocator, gpa: Allocator, source: gum.project.Source, raw: *const 
         .raw = raw,
         .data = &cleaned,
         .templates = templates,
-        .c = .{ .a = a, .source = source, .data = &cleaned, .report = report },
+        .c = .{ .a = a, .source = source, .data = &cleaned, .report = report, .palette = palette },
         .asset_root = asset_root,
         .none_alias = try noneAlias(a, raw.elements),
     };
@@ -276,8 +291,72 @@ const Importer = struct {
             try im.c.report.add(.hierarchy, "{s}/Root: Gum could not instantiate the defaults ({s})", .{ im.data.elements[ei].name, @errorName(e) });
             return e;
         };
+        errdefer t.deinit();
+        try im.wrapDefaults(t.root);
         im.templates[ei] = t;
         return t;
+    }
+
+    // Gum's tree discards text Wrap. Replay that property on the instantiated hierarchy, in state order.
+    fn wrapDefaults(im: *Importer, n: *const GumNode) !void {
+        for (n.insts) |child| try im.wrapDefaults(child);
+        try im.wrapElementDefaults(n, n.elem);
+    }
+
+    fn wrapElementDefaults(im: *Importer, n: *const GumNode, ei: u32) !void {
+        const el = im.data.elements[ei];
+        if (el.base) |base| try im.wrapElementDefaults(n, base);
+        try im.wrapVars(n, el.default.vars);
+    }
+
+    fn wrapState(im: *Importer, n: *const GumNode, ei: u32, category: []const u8, name: []const u8) anyerror!void {
+        const el = im.data.elements[ei];
+        if (el.base) |base| try im.wrapState(n, base, category, name);
+        for (el.categories) |*cat| {
+            if (!eql(cat.name, category)) continue;
+            if (cat.state(name)) |state_data| try im.wrapVars(n, state_data.vars);
+        }
+    }
+
+    fn wrapVars(im: *Importer, root: *const GumNode, vars: []const gum.data.Var) !void {
+        for ([_]bool{ true, false }) |selectors| for (vars) |v| {
+            if (std.mem.endsWith(u8, v.name, "State") != selectors) continue;
+            const start = if (v.inst.len == 0) root else findInst(root, v.inst) orelse continue;
+            const r = route(im.data, start, v.name, 0) orelse continue;
+            switch (r.dest) {
+                .selector => |sel| if (v.value.asStr()) |name|
+                    try im.wrapState(r.node, sel.element, sel.category, name),
+                .prop => |prop| switch (prop) {
+                    .Wrap => if (r.node.kind == .text) {
+                        if (v.value.asBool()) |wrap| {
+                            if (wrap) {
+                                _ = im.c.no_wrap.remove(r.node);
+                            } else {
+                                try im.c.no_wrap.put(im.a, r.node, {});
+                            }
+                        }
+                    },
+                    .IsEnabled => if (v.value.asBool()) |enabled| {
+                        var ei: ?u32 = r.node.elem;
+                        while (ei) |index| : (ei = im.data.elements[index].base) {
+                            for (im.data.elements[index].behaviors) |behavior| {
+                                const suffix = "Behavior";
+                                if (!std.mem.endsWith(u8, behavior, suffix)) continue;
+                                var buf: [128]u8 = undefined;
+                                const category = std.fmt.bufPrint(&buf, "{s}Category", .{behavior[0 .. behavior.len - suffix.len]}) catch continue;
+                                try im.wrapState(r.node, r.node.elem, category, if (enabled) "Enabled" else "Disabled");
+                            }
+                        }
+                    },
+                    else => {},
+                },
+            }
+        };
+    }
+
+    fn clearWrap(im: *Importer, n: *const GumNode) void {
+        _ = im.c.no_wrap.remove(n);
+        for (n.insts) |child| im.clearWrap(child);
     }
 
     fn document(im: *Importer, ei: u32) !s.Document {
@@ -387,7 +466,7 @@ const Importer = struct {
             switch (r.dest) {
                 .selector => |selector| if (im.data.elements[r.node.elem].kind == .component or r.node == root)
                     return .{ .name = x.name, .node = path, .prop = .state, .category = im.categoryName(selector.category) },
-                .prop => |prop| if (convert.exposureProp(prop)) |p| {
+                .prop => |prop| if (convert.exposureProp(prop, r.node.p)) |p| {
                     const mapped = try im.c.node(r.node, null);
                     if (s.property(mapped, p) != null) {
                         if (prop != .Visible and prop != .Text and prop != .SourceFile and prop != .Alpha and prop != .X and prop != .Y)
@@ -447,6 +526,15 @@ const Importer = struct {
 
     fn noteProperty(im: *Importer, element: []const u8, scope: []const u8, root: *const GumNode, r: Routed, v: gum.data.Var) !void {
         const prop = r.dest.prop;
+        if (prop == .Rotation) {
+            if ((v.value.asFloat() orelse 0) != 0) {
+                const path = (try nodePath(im.a, root, r.node)) orelse v.inst;
+                try im.c.report.add(.property, "{s}/{s} [{s}]: Rotation = {f}; rotation is not implemented", .{
+                    element, if (path.len == 0) "Root" else path, scope, std.zon.fmt(v.value, .{ .whitespace = false }),
+                });
+            }
+            return;
+        }
         if ((prop == .CustomFontFile or prop == .UseCustomFont) and r.node.kind == .text and
             r.node.p.use_custom and r.node.p.custom_font.len != 0 and try im.c.existingFont(r.node.p.custom_font) == null)
         {
@@ -458,15 +546,15 @@ const Importer = struct {
         const mapped = convert.properties(prop);
         const render_only = switch (prop) {
             .Red, .Green, .Blue, .TextureAddress, .TextureLeft, .TextureTop, .TextureWidth, .TextureHeight, .SourceFile => r.node.kind == .container,
-            .CustomFrameTextureCoordinateWidth => r.node.kind != .nine_slice,
-            .Text, .Font, .FontSize, .OutlineThickness, .IsBold, .IsItalic, .UseCustomFont, .CustomFontFile => r.node.kind != .text,
+            .CustomFrameTextureCoordinateWidth, .BorderScale => r.node.kind != .nine_slice,
+            .Text, .Font, .FontSize, .OutlineThickness, .IsBold, .IsItalic, .UseCustomFont, .CustomFontFile, .Wrap => r.node.kind != .text,
             else => false,
         };
         const kind: reports.Kind = switch (prop) {
             .FontScale, .UseFontSmoothing, .LineHeightMultiplier, .HorizontalAlignment, .VerticalAlignment, .MaxNumberOfLines => .font,
             else => .property,
         };
-        if (mapped.len == 0 or render_only) {
+        if (mapped.len == 0 or render_only or (prop == .FontScale and r.node.p.font_scale != 1)) {
             const path = (try nodePath(im.a, root, r.node)) orelse v.inst;
             try im.reportVar(kind, element, scope, path, v);
         }
@@ -480,6 +568,9 @@ const Importer = struct {
             try im.c.report.add(.property, "{s}/Root [{s}]: Gum state application stopped with {s}", .{ el.name, scope, @errorName(err) });
             return err;
         };
+        defer im.clearWrap(t.root);
+        try im.wrapDefaults(t.root);
+        try im.wrapVars(t.root, state_data.vars);
         const baseline = (try im.template(t.root.elem)).root;
         var patches: std.ArrayList(s.Patch) = .empty;
         var converted: std.AutoHashMapUnmanaged(*const GumNode, s.Node) = .empty;
@@ -519,7 +610,7 @@ const Importer = struct {
             const props = convert.properties(r.dest.prop);
             if (props.len == 0) continue;
             const written = writes.get(r.node).?;
-            if (coupledProperty(r.dest.prop, actual.node.p, written)) |detail| {
+            if (coupledProperty(r.dest.prop, written)) |detail| {
                 try im.c.report.add(.combination, "{s}/{s} [{s}]: {s} = {f}; {s}", .{
                     el.name,                                        if (path.len == 0) "Root" else path, scope, v.name,
                     std.zon.fmt(v.value, .{ .whitespace = false }), detail,
@@ -528,8 +619,9 @@ const Importer = struct {
             const entry = try converted.getOrPut(im.gpa, actual.node);
             if (!entry.found_existing) entry.value_ptr.* = try im.c.node(actual.node, try im.location(el.name, scope, baseline, r.node));
             for (props) |prop| {
-                if (prop == .anchor and ((r.dest.prop == .X and actual.node.p.xu != 2 and actual.node.p.xu != 3) or
-                    (r.dest.prop == .Y and actual.node.p.yu != 2 and actual.node.p.yu != 3))) continue;
+                if (prop == .anchor and (r.dest.prop == .X or r.dest.prop == .Y)) continue;
+                if (prop == .x_percent and r.dest.prop == .X and entry.value_ptr.x_percent == null) continue;
+                if (prop == .y_percent and r.dest.prop == .Y and entry.value_ptr.y_percent == null) continue;
                 const value = s.property(entry.value_ptr.*, prop) orelse continue;
                 try addPatch(im.a, &patches, .{ .node = path, .prop = prop, .value = value });
             }
@@ -539,12 +631,6 @@ const Importer = struct {
                         try addPatch(im.a, &patches, .{ .node = path, .prop = .w, .value = .{ .size = entry.value_ptr.size.w } });
                         try addPatch(im.a, &patches, .{ .node = path, .prop = .h, .value = .{ .size = entry.value_ptr.size.h } });
                     }
-                },
-                .SourceFile, .TextureAddress, .TextureWidth, .TextureHeight => {
-                    if (actual.node.p.wu == 3 and actual.node.kind != .text)
-                        try addPatch(im.a, &patches, .{ .node = path, .prop = .w, .value = .{ .size = entry.value_ptr.size.w } });
-                    if (actual.node.p.hu == 3 and actual.node.kind != .text)
-                        try addPatch(im.a, &patches, .{ .node = path, .prop = .h, .value = .{ .size = entry.value_ptr.size.h } });
                 },
                 else => {},
             }
@@ -558,15 +644,15 @@ const Importer = struct {
     }
 };
 
-fn coupledProperty(prop: gum.data.Prop, p: gum.tree.Props, written: std.EnumSet(gum.data.Prop)) ?[]const u8 {
+fn coupledProperty(prop: gum.data.Prop, written: std.EnumSet(gum.data.Prop)) ?[]const u8 {
     return switch (prop) {
         .XOrigin => if (!written.contains(.YOrigin)) "pivot includes the effective YOrigin" else null,
         .YOrigin => if (!written.contains(.XOrigin)) "pivot includes the effective XOrigin" else null,
-        .X, .XUnits => if ((prop == .XUnits or p.xu == 2 or p.xu == 3) and !written.contains(.YUnits))
+        .XUnits => if (!written.contains(.YUnits))
             "anchor includes the effective Y position unit"
         else
             null,
-        .Y, .YUnits => if ((prop == .YUnits or p.yu == 2 or p.yu == 3) and !written.contains(.XUnits))
+        .YUnits => if (!written.contains(.XUnits))
             "anchor includes the effective X position unit"
         else
             null,
@@ -642,12 +728,13 @@ test "Gum fixture maps sizing, hierarchy, anchors, clipping and stack gap" {
     try std.testing.expectEqual(@as(f32, 8), stack.layout.row.gap);
     const art = stack.children[0];
     try std.testing.expectEqual(s.AxisSize{ .fill_weight = 3 }, art.size.w);
-    try std.testing.expectEqual(s.AxisSize.fill, art.size.h);
+    try std.testing.expectEqual(s.AxisSize{ .parent = -10 }, art.size.h);
+    try std.testing.expect(stack.layout.row.gum_positions);
     try std.testing.expectEqual(s.Anchor.end, art.anchor);
     try std.testing.expectEqual([2]f32{ 0.5, 1 }, art.pivot);
     try std.testing.expectEqual([2]f32{ 0, -2 }, art.offset);
     try std.testing.expectEqualStrings("Kit/t.png", art.sprite.?.tex);
-    try std.testing.expect(std.mem.indexOf(u8, buf.written(), "Height=-10, HeightUnits=2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, buf.written(), "approximated size") == null);
 }
 
 test "Gum XML bake preserves prefab, behavior, exposure and state writes equal to defaults" {
@@ -666,6 +753,8 @@ test "Gum XML bake preserves prefab, behavior, exposure and state writes equal t
         \\<ComponentSave xmlns:xsi="x"><Name>Kit/Button</Name><BaseType>Container</BaseType>
         \\  <State><Name>Default</Name>
         \\    <Variable Type="string" Name="Label.Text" ExposedAsName="Title"><Value xsi:type="xsd:string">default</Value></Variable>
+        \\    <Variable Name="Label.Wrap"><Value xsi:type="xsd:boolean">false</Value></Variable>
+        \\    <Variable Name="Label.OutlineThickness"><Value xsi:type="xsd:int">2</Value></Variable>
         \\    <Variable Name="Label.Width"><Value xsi:type="xsd:float">80</Value></Variable>
         \\    <Variable Name="Label.Height"><Value xsi:type="xsd:float">30</Value></Variable>
         \\    <Variable Name="Label.HeightUnits"><Value xsi:type="xsd:int">5</Value></Variable>
@@ -673,6 +762,7 @@ test "Gum XML bake preserves prefab, behavior, exposure and state writes equal t
         \\  <Category><Name>ButtonCategory</Name>
         \\    <State><Name>Rest</Name><Variable Name="Label.Visible"><Value xsi:type="xsd:boolean">true</Value></Variable>
         \\      <Variable Name="Label.WidthUnits"><Value xsi:type="xsd:int">5</Value></Variable>
+        \\      <Variable Name="Label.Wrap"><Value xsi:type="xsd:boolean">true</Value></Variable>
         \\    </State>
         \\    <State><Name>Pressed</Name><Variable Name="Label.Visible"><Value xsi:type="xsd:boolean">false</Value></Variable></State>
         \\  </Category>
@@ -705,7 +795,10 @@ test "Gum XML bake preserves prefab, behavior, exposure and state writes equal t
     try std.testing.expectEqual(s.Property.text, button.exposes[0].prop);
     try std.testing.expectEqualStrings("ButtonBehavior", button.behaviors[0]);
     try std.testing.expectEqual(@as(usize, 2), button.states[0].states.len);
+    try std.testing.expectEqual(.none, button.root.children[0].text.?.wrap);
+    try std.testing.expectEqual(s.Outline{ .width = 2 }, button.root.children[0].text.?.outline.?);
     const rest = button.states[0].states[0].set;
+    try std.testing.expectEqual(.word, rest[3].value.wrap);
     try std.testing.expect(rest[0].value.boolean);
     try std.testing.expectEqual(s.Property.w, rest[1].prop);
     try std.testing.expectEqual(s.AxisSize{ .px = 80 }, rest[1].value.size);

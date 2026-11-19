@@ -1,0 +1,812 @@
+//! An instantiated document. Node IDs are preorder indices and stay stable for the tree's lifetime.
+const std = @import("std");
+const schema = @import("schema.zig");
+const uib = @import("uib.zig");
+const text = @import("text_api.zig");
+const draw = @import("draw.zig");
+const Allocator = std.mem.Allocator;
+pub const Id = u32;
+pub const Error = error{ OutOfMemory, UnknownElement, UnknownNode, UnknownState, InvalidProperty, InvalidValue, ExpansionLimit };
+
+pub const PaintTransform = struct {
+    sx: f32 = 1,
+    sy: f32 = 1,
+    dx: f32 = 0,
+    dy: f32 = 0,
+    px: f32 = 0.5,
+    py: f32 = 0.5,
+};
+
+pub const Constraint = struct {
+    available: [2]f32,
+    definite: [2]bool = .{ true, true },
+    forced: [2]?f32 = .{ null, null },
+};
+
+pub const Localize = struct {
+    ptr: *anyopaque,
+    lookup: *const fn (*anyopaque, []const u8) []const u8,
+};
+
+pub const Node = struct {
+    p: schema.Node,
+    parent: ?Id,
+    first: ?Id = null,
+    last: ?Id = null,
+    next: ?Id = null,
+    prev: ?Id = null,
+    end: Id = 0,
+    state_doc: ?u32 = null,
+    base_record: u32 = 0,
+    base_id: Id = 0,
+    texture: ?draw.TextureId = null,
+    rect: draw.Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+    allocation: ?f32 = null,
+    measured: [2]f32 = .{ 0, 0 },
+    measure_key: ?Constraint = null,
+    fit_text_width: ?f32 = null,
+    layout_key: ?Constraint = null,
+    measure_dirty: bool = true,
+    arrange_dirty: bool = true,
+    queued: bool = false,
+    paint_queued: bool = false,
+    paint: PaintTransform = .{},
+    cmd_begin: u32 = 0,
+    cmd_self_end: u32 = 0,
+    cmd_end: u32 = 0,
+    style: ?text.StyleId = null,
+    text_cache: [2]?TextEntry = .{ null, null },
+    owned_strings: [4]std.ArrayList(u8) = @splat(.empty),
+
+    const TextEntry = struct { width: ?f32, layout: text.Layout };
+
+    pub fn boundary(n: *const Node) bool {
+        return independent(n.p.size.w) and independent(n.p.size.h);
+    }
+
+    fn independent(size: schema.AxisSize) bool {
+        return switch (size) {
+            .px, .percent, .parent, .fill, .fill_weight => true,
+            else => false,
+        };
+    }
+};
+
+var next_identity: std.atomic.Value(u32) = .init(1);
+
+pub const Tree = struct {
+    a: Allocator,
+    model: uib.Model,
+    document: uib.Document,
+    nodes: []Node,
+    engine: ?text.Engine,
+    localize: ?Localize = null,
+    language: []const u8 = "",
+    identity: u32,
+    revision: u64 = 1,
+    layout_revision: u64 = 0,
+    layout_dirty: std.ArrayList(Id) = .empty,
+    paint_dirty: std.ArrayList(Id) = .empty,
+    paint_full: bool = true,
+    emit_epoch: u64 = 0,
+    laid_out: bool = false,
+    view: ?View = null,
+    scale: f32 = 1,
+    state_writes: std.ArrayList(Write) = .empty,
+    base_values: BaseValues,
+    pending: std.ArrayList(schema.Node) = .empty,
+    pending_ids: std.ArrayList(Id) = .empty,
+    pending_index: []?usize,
+
+    pub const View = struct {
+        reference: [2]f32,
+        pixels: [2]f32,
+        zoom: f32 = 1,
+        /// Left, top, right, bottom in device pixels.
+        safe: [4]f32 = .{ 0, 0, 0, 0 },
+        rtl: bool = false,
+    };
+
+    /// The model and engine must outlive the tree.
+    pub fn init(a: Allocator, model: uib.Model, name: []const u8, engine: ?text.Engine) Error!Tree {
+        const doc = for (model.documents, 0..) |d, i| {
+            if (schema.eql(name, d.name)) break @as(u32, @intCast(i));
+        } else return error.UnknownElement;
+        const count = uib.countInstances(a, model, doc, null) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ValidationLimit => return error.ExpansionLimit,
+            else => return error.InvalidValue,
+        };
+        const nodes = try a.alloc(Node, count);
+        errdefer a.free(nodes);
+        var base_values: BaseValues = .empty;
+        errdefer base_values.deinit(a);
+        {
+            var build: Builder = .{ .a = a, .model = model, .nodes = nodes, .base_values = &base_values, .keep_base = hasStateDefaults(model) };
+            defer build.writes.deinit(a);
+            _ = try build.instantiate(model.documents[doc].root, doc, null, null, 0);
+            if (build.len != nodes.len) return error.ExpansionLimit;
+            const indices = try a.alloc(Id, nodes.len);
+            defer a.free(indices);
+            var next: Id = 0;
+            try build.order(0, indices, &next, 0);
+            for (nodes) |*n| {
+                n.parent = remap(indices, n.parent);
+                n.first = remap(indices, n.first);
+                n.last = remap(indices, n.last);
+                n.next = remap(indices, n.next);
+                n.prev = remap(indices, n.prev);
+                try validateProperties(model, n.p);
+                n.texture = textureId(model, n.p);
+            }
+            for (indices, 0..) |*destination, i| {
+                while (destination.* != i) {
+                    const j = destination.*;
+                    std.mem.swap(Node, &nodes[i], &nodes[j]);
+                    std.mem.swap(Id, destination, &indices[j]);
+                }
+            }
+        }
+        const pending_index = try a.alloc(?usize, nodes.len);
+        @memset(pending_index, null);
+        var t: Tree = .{
+            .a = a,
+            .model = model,
+            .document = model.documents[doc],
+            .nodes = nodes,
+            .engine = engine,
+            .identity = next_identity.fetchAdd(1, .monotonic),
+            .pending_index = pending_index,
+            .base_values = base_values,
+        };
+        errdefer a.free(pending_index);
+        try t.layout_dirty.ensureTotalCapacity(a, nodes.len);
+        errdefer t.layout_dirty.deinit(a);
+        try t.paint_dirty.ensureTotalCapacity(a, nodes.len);
+        return t;
+    }
+
+    pub fn deinit(t: *Tree) void {
+        for (t.nodes) |*n| {
+            t.invalidateText(n);
+            for (&n.owned_strings) |*buffer| buffer.deinit(t.a);
+        }
+        t.a.free(t.nodes);
+        t.a.free(t.pending_index);
+        t.pending.deinit(t.a);
+        t.pending_ids.deinit(t.a);
+        t.state_writes.deinit(t.a);
+        t.base_values.deinit(t.a);
+        t.layout_dirty.deinit(t.a);
+        t.paint_dirty.deinit(t.a);
+        t.* = undefined;
+    }
+
+    pub fn find(t: *const Tree, path: []const u8) ?Id {
+        return t.findFrom(0, path);
+    }
+
+    pub fn findFrom(t: *const Tree, root: Id, path: []const u8) ?Id {
+        return findIn(t.nodes, root, path);
+    }
+
+    pub fn set(t: *Tree, id: Id, comptime prop: schema.Property, value: @FieldType(schema.Value, @tagName(schema.propertyType(prop)))) Error!void {
+        try t.setValue(id, prop, @unionInit(schema.Value, @tagName(schema.propertyType(prop)), value));
+    }
+
+    pub fn setValue(t: *Tree, id: Id, prop: schema.Property, value: schema.Value) Error!void {
+        if (id >= t.nodes.len) return error.UnknownNode;
+        if (!schema.validValue(prop, value)) return error.InvalidValue;
+        if (prop == .state) return t.select(id, value.state, true);
+        const n = &t.nodes[id];
+        const old = n.p;
+        const before = schema.property(old, prop) orelse return error.InvalidProperty;
+        if (schema.equal(before, value)) return;
+        var new = old;
+        if (!assign(&new, prop, value)) unreachable;
+        try validateProperties(t.model, new);
+        const owned = switch (prop) {
+            .text => .{ &n.owned_strings[0], if (value.text == .literal) value.text.literal else value.text.key },
+            .style => .{ &n.owned_strings[1], value.string },
+            .tint => .{ &n.owned_strings[2], value.string },
+            .font_file => .{ &n.owned_strings[3], value.font_file orelse "" },
+            else => null,
+        };
+        if (owned) |entry| {
+            const buffer, const bytes = entry;
+            // Keep the previous bytes intact while commit compares and invalidates text.
+            var replacement: std.ArrayList(u8) = .empty;
+            errdefer replacement.deinit(t.a);
+            if (bytes.len > buffer.capacity) try replacement.ensureTotalCapacity(t.a, bytes.len);
+            t.commit(id, old, new);
+            if (replacement.capacity != 0) {
+                buffer.deinit(t.a);
+                buffer.* = replacement;
+            }
+            buffer.items.len = bytes.len;
+            std.mem.copyForwards(u8, buffer.items, bytes);
+            const stored: schema.Value = switch (prop) {
+                .text => .{ .text = if (value.text == .literal) .{ .literal = buffer.items } else .{ .key = buffer.items } },
+                .style, .tint => .{ .string = buffer.items },
+                .font_file => .{ .font_file = if (value.font_file != null) buffer.items else null },
+                else => unreachable,
+            };
+            if (!assign(&n.p, prop, stored)) unreachable;
+        } else {
+            if (prop == .tex) {
+                const resolved = if (textureId(t.model, new)) |tex| t.model.textures[tex].path else "";
+                if (!assign(&new, prop, .{ .string = resolved })) unreachable;
+            }
+            t.commit(id, old, new);
+        }
+    }
+
+    pub const Address = struct { id: Id, prop: schema.Property, category: []const u8 };
+
+    pub fn exposure(t: *const Tree, id: Id, name: []const u8) ?Address {
+        if (id >= t.nodes.len) return null;
+        var current = t.nodes[id].state_doc;
+        while (current) |doc| {
+            const d = t.model.documents[doc];
+            for (d.exposes) |exposed| {
+                if (!schema.eql(exposed.name, name)) continue;
+                return .{ .id = t.findFrom(id, exposed.node) orelse return null, .prop = exposed.prop, .category = exposed.category };
+            }
+            current = d.base orelse t.model.nodes[d.root].component;
+        }
+        return null;
+    }
+
+    pub fn setState(t: *Tree, id: Id, category: []const u8, state: []const u8) Error!void {
+        try t.set(id, .state, &.{.{ .category = category, .name = state }});
+    }
+
+    pub fn validateRootState(t: *Tree, category: []const u8, state: []const u8) Error!void {
+        try t.select(0, &.{.{ .category = category, .name = state }}, false);
+    }
+
+    fn select(t: *Tree, id: Id, selections: []const schema.Selection, publish: bool) Error!void {
+        t.state_writes.clearRetainingCapacity();
+        var budget: usize = work_limit;
+        const collector: Collector = .{ .a = t.a, .model = t.model, .nodes = t.nodes, .writes = &t.state_writes, .budget = &budget };
+        for (selections) |selection| try collector.select(id, selection, 0, null);
+        defer {
+            for (t.pending_ids.items) |target| t.pending_index[target] = null;
+            t.pending_ids.clearRetainingCapacity();
+            t.pending.clearRetainingCapacity();
+        }
+        for (t.state_writes.items) |write| {
+            const index = t.pending_index[write.id] orelse blk: {
+                try t.pending.ensureUnusedCapacity(t.a, 1);
+                try t.pending_ids.append(t.a, write.id);
+                const index = t.pending.items.len;
+                t.pending.appendAssumeCapacity(t.nodes[write.id].p);
+                t.pending_index[write.id] = index;
+                break :blk index;
+            };
+            if (!try write.apply(&t.pending.items[index], t.model, &t.nodes[write.id], t.base_values)) return error.InvalidProperty;
+        }
+        for (t.pending.items) |p| try validateProperties(t.model, p);
+        if (!publish) return;
+        for (t.pending_ids.items, t.pending.items) |target, p| t.commit(target, t.nodes[target].p, p);
+    }
+
+    fn commit(t: *Tree, id: Id, old: schema.Node, new: schema.Node) void {
+        if (schema.equal(old, new)) return;
+        const n = &t.nodes[id];
+        n.p = new;
+        t.revision +%= 1;
+        t.markPaint(id);
+        if (old.visible != new.visible or old.clip != new.clip) t.paint_full = true;
+        const dimensions = !schema.equal(old.size, new.size) or !schema.equal(old.min, new.min) or !schema.equal(old.max, new.max);
+        const position = old.anchor != new.anchor or !schema.equal(old.pivot, new.pivot) or
+            !schema.equal(old.offset, new.offset) or old.x_percent != new.x_percent or old.y_percent != new.y_percent;
+        const flow = old.visible != new.visible or old.ignore_layout != new.ignore_layout;
+        const container = !schema.equal(old.layout, new.layout) or !schema.equal(old.padding, new.padding);
+        const asset = !schema.equal(schema.property(old, .tex), schema.property(new, .tex));
+        if (asset) n.texture = textureId(t.model, new);
+        const texture_size = new.size.w.usesTexture() or new.size.h.usesTexture();
+        const text_changed = textChanged(old.text, new.text);
+        if (text_changed) {
+            t.invalidateText(n);
+            if (!schema.equal(schema.property(old, .style), schema.property(new, .style))) n.style = null;
+        }
+        if (dimensions or position or flow or container or
+            (texture_size and (asset or !schema.equal(schema.property(old, .region), schema.property(new, .region)))) or
+            (text_changed and new.text != null and (new.size.w == .fit or new.size.h == .fit)))
+        {
+            n.measure_dirty = true;
+            n.arrange_dirty = true;
+            t.markLayout(if (dimensions or position or flow) n.parent orelse id else id);
+        }
+    }
+
+    pub fn markLayout(t: *Tree, start: Id) void {
+        var id = start;
+        while (true) {
+            const n = &t.nodes[id];
+            n.measure_dirty = true;
+            n.arrange_dirty = true;
+            if (n.boundary() or n.parent == null) {
+                if (!n.queued) {
+                    n.queued = true;
+                    t.layout_dirty.appendAssumeCapacity(id);
+                }
+                return;
+            }
+            id = n.parent.?;
+        }
+    }
+
+    pub fn markPaint(t: *Tree, id: Id) void {
+        const n = &t.nodes[id];
+        if (n.paint_queued) return;
+        n.paint_queued = true;
+        t.paint_dirty.appendAssumeCapacity(id);
+    }
+
+    pub fn clearPaint(t: *Tree) void {
+        for (t.paint_dirty.items) |id| t.nodes[id].paint_queued = false;
+        t.paint_dirty.clearRetainingCapacity();
+        t.paint_full = false;
+    }
+
+    pub fn setPaintTransform(t: *Tree, id: Id, transform: PaintTransform) Error!void {
+        if (id >= t.nodes.len) return error.UnknownNode;
+        if (transform.sx <= 0 or transform.sy <= 0) return error.InvalidValue;
+        inline for (@typeInfo(PaintTransform).@"struct".field_names) |field| {
+            if (!std.math.isFinite(@field(transform, field))) return error.InvalidValue;
+        }
+        const n = &t.nodes[id];
+        if (schema.equal(n.paint, transform)) return;
+        n.paint = transform;
+        t.revision +%= 1;
+        for (id..n.end) |i| t.markPaint(@intCast(i));
+    }
+
+    /// The locale tag and lookup context must stay valid until the next locale change.
+    pub fn setLocale(t: *Tree, language: []const u8, localize: ?Localize) void {
+        t.language = language;
+        t.localize = localize;
+        for (t.nodes, 0..) |*n, i| {
+            if (n.p.text == null) continue;
+            t.invalidateText(n);
+            const id: Id = @intCast(i);
+            t.markPaint(id);
+            if (n.p.size.w == .fit or n.p.size.h == .fit) t.markLayout(id);
+        }
+        t.revision +%= 1;
+    }
+
+    pub fn invalidateText(t: *Tree, n: *Node) void {
+        for (&n.text_cache) |*cached| {
+            if (cached.*) |entry| t.engine.?.release(entry.layout.id);
+            cached.* = null;
+        }
+    }
+
+    pub fn textLayout(t: *Tree, n: *Node, width: ?f32) text.Error!?text.Layout {
+        const style = n.p.text orelse return null;
+        const bytes = switch (style.str) {
+            .literal => |s| s,
+            .key => |key| if (t.localize) |loc| loc.lookup(loc.ptr, key) else key,
+        };
+        if (bytes.len == 0) return null;
+        const engine = t.engine orelse return error.UnknownStyle;
+        const wrap_width = if (style.wrap == .word) width else null;
+        for (&n.text_cache, 0..) |*cached, i| {
+            if (cached.*) |entry| {
+                if (entry.width != wrap_width) continue;
+                if (i != 0) std.mem.swap(?Node.TextEntry, &n.text_cache[0], cached);
+                return entry.layout;
+            }
+        }
+        if (n.style == null) n.style = try engine.style(style.style);
+        if (n.text_cache[1]) |entry| engine.release(entry.layout.id);
+        n.text_cache[1] = null;
+        const halign: text.HAlign = if (!t.view.?.rtl) style.halign else switch (style.halign) {
+            .start => .end,
+            .end => .start,
+            .center => .center,
+        };
+        const result = try engine.layout(&.{
+            .style = n.style.?,
+            .text = bytes,
+            .max_width = wrap_width,
+            .wrap = style.wrap,
+            .max_lines = style.max_lines,
+            .halign = halign,
+            .line_height = style.line_height,
+            .scale = t.scale,
+            .lang = t.language,
+        });
+        n.text_cache[1] = n.text_cache[0];
+        n.text_cache[0] = .{ .width = wrap_width, .layout = result };
+        return result;
+    }
+};
+
+fn textChanged(a: ?schema.Text, b: ?schema.Text) bool {
+    var first = a orelse return b != null;
+    const second = b orelse return true;
+    first.tint = second.tint;
+    first.outline = second.outline;
+    return !schema.equal(first, second);
+}
+
+fn textureId(model: uib.Model, p: schema.Node) ?draw.TextureId {
+    const value = schema.property(p, .tex) orelse return null;
+    if (value.string.len == 0) return null;
+    for (model.textures, 0..) |texture, i| {
+        if (schema.eql(texture.path, value.string)) return @intCast(i);
+    }
+    return null;
+}
+
+fn validateProperties(model: uib.Model, p: schema.Node) Error!void {
+    if (!schema.boundsOrdered(p.min.w, p.max.w) or !schema.boundsOrdered(p.min.h, p.max.h)) return error.InvalidValue;
+    if ((p.size.w == .aspect or p.size.w == .texture_aspect) and
+        (p.size.h == .aspect or p.size.h == .texture_aspect)) return error.InvalidValue;
+    if ((p.size.w == .texture_aspect or p.size.h == .texture_aspect) and p.sprite == null and p.nine == null)
+        return error.InvalidValue;
+    if (schema.property(p, .tex)) |value| {
+        if (value.string.len != 0) {
+            const tex = model.textures[textureId(model, p) orelse return error.InvalidValue];
+            const region = schema.property(p, .region).?.region;
+            const border = if (p.nine) |nine| nine.border else 0;
+            if (schema.textureIssue(tex.width, tex.height, region, border) != null) return error.InvalidValue;
+        }
+    }
+    if (schema.property(p, .tint)) |value| {
+        if (draw.Color.parse(value.string, 255) == null) return error.InvalidValue;
+    }
+}
+
+fn assign(n: *schema.Node, prop: schema.Property, v: schema.Value) bool {
+    switch (prop) {
+        .w => n.size.w = v.size,
+        .h => n.size.h = v.size,
+        .min_w => n.min.w = v.limit,
+        .min_h => n.min.h = v.limit,
+        .max_w => n.max.w = v.limit,
+        .max_h => n.max.h = v.limit,
+        .x => n.offset[0] = v.number,
+        .y => n.offset[1] = v.number,
+        .x_percent => n.x_percent = v.limit,
+        .y_percent => n.y_percent = v.limit,
+        .anchor => n.anchor = v.anchor,
+        .pivot => n.pivot = v.pair,
+        .padding => n.padding = v.pair,
+        .layout => n.layout = v.layout,
+        .gap => switch (n.layout) {
+            .row => |*stack| stack.gap = v.number,
+            .column => |*stack| stack.gap = v.number,
+            .free => return false,
+        },
+        .ignore_layout => n.ignore_layout = v.boolean,
+        .visible => n.visible = v.boolean,
+        .clip => n.clip = v.boolean,
+        .alpha => n.alpha = v.byte,
+        .tex => if (n.sprite) |*s| {
+            s.tex = v.string;
+        } else if (n.nine) |*s| {
+            s.tex = v.string;
+        } else return false,
+        .region => if (n.sprite) |*s| {
+            s.region = v.region;
+        } else if (n.nine) |*s| {
+            s.region = v.region;
+        } else return false,
+        .border => if (n.nine) |*s| {
+            s.border = v.number;
+        } else return false,
+        .border_scale => if (n.nine) |*s| {
+            s.border_scale = v.number;
+        } else return false,
+        .tint => if (n.sprite) |*s| {
+            s.tint = v.string;
+        } else if (n.nine) |*s| {
+            s.tint = v.string;
+        } else if (n.text) |*s| {
+            s.tint = v.string;
+        } else return false,
+        .text => if (n.text) |*s| {
+            s.str = v.text;
+        } else return false,
+        .style => if (n.text) |*s| {
+            s.style = v.string;
+        } else return false,
+        .font_file => if (n.text) |*s| {
+            s.font_file = v.font_file;
+        } else return false,
+        .halign => if (n.text) |*s| {
+            s.halign = v.halign;
+        } else return false,
+        .valign => if (n.text) |*s| {
+            s.valign = v.valign;
+        } else return false,
+        .wrap => if (n.text) |*s| {
+            s.wrap = v.wrap;
+        } else return false,
+        .max_lines => if (n.text) |*s| {
+            s.max_lines = v.count;
+        } else return false,
+        .line_height => if (n.text) |*s| {
+            s.line_height = v.number;
+        } else return false,
+        .outline => if (n.text) |*s| {
+            s.outline = v.outline;
+        } else return false,
+        .state => return false,
+    }
+    return true;
+}
+
+fn remap(indices: []const Id, id: ?Id) ?Id {
+    return if (id) |i| indices[i] else null;
+}
+
+fn findIn(nodes: []const Node, root: Id, path: []const u8) ?Id {
+    if (root >= nodes.len) return null;
+    if (path.len == 0) return root;
+    var cur = root;
+    var parts = std.mem.splitScalar(u8, path, '/');
+    while (parts.next()) |part| {
+        var child = nodes[cur].first;
+        while (child) |id| : (child = nodes[id].next) {
+            if (schema.eql(nodes[id].p.name, part)) break;
+        }
+        cur = child orelse return null;
+    }
+    return cur;
+}
+
+fn findState(model: uib.Model, origin: ?u32, selection: schema.Selection) ?schema.State {
+    var current = origin;
+    while (current) |doc| {
+        const d = model.documents[doc];
+        for (d.states) |group| {
+            if (!schema.eql(group.name, selection.category)) continue;
+            for (group.states) |state| {
+                if (schema.eql(state.name, selection.name)) return state;
+            }
+        }
+        current = d.base orelse model.nodes[d.root].component;
+    }
+    return null;
+}
+
+const work_limit = 4_000_000;
+const depth_limit = 256;
+const CategoryKey = struct { scope: Id, name: []const u8 };
+
+const BaseValues = struct {
+    heads: std.AutoHashMapUnmanaged(Address, usize) = .empty,
+    records: std.ArrayList(Record) = .empty,
+    origins: std.ArrayList(Origin) = .empty,
+
+    const Address = struct { id: Id, prop: schema.Property };
+    const Record = struct { write: Write, prev: ?usize };
+    const Origin = struct { category: CategoryKey, parent: ?usize };
+    const empty: BaseValues = .{};
+
+    fn deinit(base: *BaseValues, a: Allocator) void {
+        base.heads.deinit(a);
+        base.records.deinit(a);
+        base.origins.deinit(a);
+    }
+
+    fn remember(base: *BaseValues, a: Allocator, id: Id, write: Write) Error!void {
+        const prop = if (write.prop == .gap) .layout else write.prop;
+        try base.records.ensureUnusedCapacity(a, 1);
+        const head = try base.heads.getOrPut(a, .{ .id = id, .prop = prop });
+        const record: Record = .{
+            .write = write,
+            .prev = if (head.found_existing) head.value_ptr.* else null,
+        };
+        head.value_ptr.* = base.records.items.len;
+        base.records.appendAssumeCapacity(record);
+    }
+
+    fn includes(base: BaseValues, start: ?usize, excluded: []const CategoryKey) bool {
+        var next = start;
+        while (next) |index| {
+            const origin = base.origins.items[index];
+            for (excluded) |category| {
+                if (origin.category.scope == category.scope and schema.eql(origin.category.name, category.name)) return true;
+            }
+            next = origin.parent;
+        }
+        return false;
+    }
+
+    fn property(base: BaseValues, model: uib.Model, node: *const Node, prop: schema.Property, excluded: CategoryKey) Error!?schema.Value {
+        var next = base.heads.get(.{ .id = node.base_id, .prop = prop });
+        var gap: ?f32 = null;
+        var value: ?schema.Value = null;
+        var exclusions: [depth_limit]CategoryKey = undefined;
+        exclusions[0] = excluded;
+        var len: usize = 1;
+        while (next) |index| {
+            const record = base.records.items[index];
+            next = record.prev;
+            const write = record.write;
+            if (base.includes(write.origin, exclusions[0..len])) continue;
+            // An authored reset masks earlier writes from its own category.
+            if (write.restore) |category| {
+                if (len == exclusions.len) return error.ExpansionLimit;
+                exclusions[len] = category;
+                len += 1;
+            } else if (write.prop != .gap) {
+                value = write.value;
+                break;
+            } else if (gap == null) gap = write.value.number;
+        }
+        var result = value orelse schema.property(model.nodes[node.base_record].local, prop) orelse return null;
+        if (gap) |number| switch (result.layout) {
+            .row, .column => |*stack| stack.gap = number,
+            .free => {},
+        };
+        return result;
+    }
+};
+
+const Write = struct {
+    id: Id,
+    prop: schema.Property,
+    value: schema.Value = undefined,
+    origin: ?usize = null,
+    restore: ?CategoryKey = null,
+
+    fn apply(write: Write, node: *schema.Node, model: uib.Model, target: *const Node, base: BaseValues) Error!bool {
+        const excluded = write.restore orelse return assign(node, write.prop, write.value);
+        if (write.prop == .gap) {
+            const value = (try base.property(model, target, .layout, excluded)).?;
+            const gap = switch (value.layout) {
+                .free => return assign(node, .layout, value),
+                .row, .column => |stack| stack.gap,
+            };
+            if (node.layout == .free) node.layout = value.layout;
+            return assign(node, .gap, .{ .number = gap });
+        }
+        const value = try base.property(model, target, write.prop, excluded) orelse return false;
+        return assign(node, write.prop, value);
+    }
+};
+
+fn hasStateDefaults(model: uib.Model) bool {
+    for (model.documents) |doc| for (doc.states) |category| for (category.states) |state| {
+        if (state.reset.len != 0) return true;
+    };
+    return false;
+}
+
+const Collector = struct {
+    a: Allocator,
+    model: uib.Model,
+    nodes: []const Node,
+    origins: ?*std.ArrayList(BaseValues.Origin) = null,
+    writes: *std.ArrayList(Write),
+    budget: *usize,
+
+    fn spend(c: Collector, n: usize, depth: usize) Error!void {
+        if (depth >= depth_limit or n > c.budget.*) return error.ExpansionLimit;
+        c.budget.* -= n;
+    }
+
+    fn select(c: Collector, id: Id, selection: schema.Selection, depth: usize, parent: ?usize) Error!void {
+        const state = findState(c.model, c.nodes[id].state_doc, selection) orelse return error.UnknownState;
+        try c.spend(state.reset.len, depth);
+        const category: CategoryKey = .{ .scope = c.nodes[id].base_id, .name = selection.category };
+        const origin = if (c.origins) |origins| blk: {
+            const index = origins.items.len;
+            try origins.append(c.a, .{ .category = category, .parent = parent });
+            break :blk index;
+        } else null;
+        for (state.reset) |reset| {
+            const target = findIn(c.nodes, id, reset.node) orelse return error.UnknownNode;
+            try c.writes.append(c.a, .{ .id = target, .prop = reset.prop, .origin = origin, .restore = category });
+        }
+        try c.collect(id, state.set, depth, origin);
+    }
+
+    fn collect(c: Collector, id: Id, patches: []const schema.Patch, depth: usize, origin: ?usize) Error!void {
+        try c.spend(patches.len, depth);
+        for (patches) |patch| {
+            if (patch.prop != .state) continue;
+            const target = findIn(c.nodes, id, patch.node) orelse return error.UnknownNode;
+            try c.spend(patch.value.state.len, depth);
+            for (patch.value.state) |selection| try c.select(target, selection, depth + 1, origin);
+        }
+        for (patches) |patch| {
+            if (patch.prop == .state) continue;
+            const target = findIn(c.nodes, id, patch.node) orelse return error.UnknownNode;
+            try c.writes.append(c.a, .{ .id = target, .prop = patch.prop, .value = patch.value, .origin = origin });
+        }
+    }
+};
+
+const Builder = struct {
+    a: Allocator,
+    model: uib.Model,
+    nodes: []Node,
+    len: usize = 0,
+    writes: std.ArrayList(Write) = .empty,
+    budget: usize = work_limit,
+    base_values: *BaseValues,
+    keep_base: bool,
+
+    fn instantiate(b: *Builder, index: u32, doc: ?u32, parent: ?Id, reuse: ?Id, depth: usize) Error!Id {
+        if (depth >= depth_limit or b.budget == 0) return error.ExpansionLimit;
+        b.budget -= 1;
+        const record = b.model.nodes[index];
+        const local = record.local;
+        const id = if (reuse) |id| id else blk: {
+            // countInstances checks only document-root extents; an unvalidated model can disagree with it.
+            if (b.len == b.nodes.len) return error.ExpansionLimit;
+            const id: Id = @intCast(b.len);
+            b.len += 1;
+            b.nodes[id] = .{ .p = local, .parent = parent, .base_id = id };
+            if (parent) |p| {
+                if (b.nodes[p].last) |last| {
+                    b.nodes[last].next = id;
+                    b.nodes[id].prev = last;
+                } else b.nodes[p].first = id;
+                b.nodes[p].last = id;
+            }
+            break :blk id;
+        };
+        const prototype = record.component orelse if (doc) |d| b.model.documents[d].base else null;
+        if (prototype) |base| {
+            _ = try b.instantiate(b.model.documents[base].root, base, parent, id, depth + 1);
+        } else {
+            b.nodes[id].p = local;
+            b.nodes[id].base_record = index;
+        }
+        b.nodes[id].p.name = local.name;
+        b.nodes[id].state_doc = doc orelse record.component;
+
+        var child = index + 1;
+        while (child < record.end) : (child = b.model.nodes[child].end) {
+            const mount = b.model.nodes[child].local.mount;
+            const target = findIn(b.nodes[0..b.len], id, mount) orelse return error.UnknownNode;
+            _ = try b.instantiate(child, null, target, null, depth + 1);
+        }
+
+        b.writes.clearRetainingCapacity();
+        const collector: Collector = .{ .a = b.a, .model = b.model, .nodes = b.nodes[0..b.len], .origins = if (b.keep_base) &b.base_values.origins else null, .writes = &b.writes, .budget = &b.budget };
+        if (local.state.len != 0) {
+            const selection: schema.Patch = .{ .prop = .state, .value = .{ .state = local.state } };
+            try collector.collect(id, &.{selection}, 0, null);
+        }
+        try collector.collect(id, local.overrides, 0, null);
+        const defaults = schema.defaultPropertyBits(local) & ~local.authored_defaults;
+        var touched: u64 = 0;
+        for (b.writes.items) |write| {
+            const node = &b.nodes[write.id];
+            if (!try write.apply(&node.p, b.model, node, b.base_values.*)) return error.InvalidProperty;
+            if (b.keep_base) try b.base_values.remember(b.a, node.base_id, write);
+            if (write.id == id) touched |= schema.propertyBit(write.prop);
+        }
+        if (prototype == null and local.state.len != 0) {
+            for (std.enums.values(schema.Property)) |prop| {
+                if ((touched & ~defaults) & schema.propertyBit(prop) == 0) continue;
+                if (schema.property(local, prop)) |value| {
+                    if (!assign(&b.nodes[id].p, prop, value)) return error.InvalidProperty;
+                    if (b.keep_base) try b.base_values.remember(b.a, b.nodes[id].base_id, .{ .id = id, .prop = prop, .value = value });
+                }
+            }
+        }
+        return id;
+    }
+
+    fn order(b: Builder, id: Id, indices: []Id, next: *Id, depth: usize) Error!void {
+        if (depth >= depth_limit) return error.ExpansionLimit;
+        const index = next.*;
+        indices[id] = index;
+        next.* += 1;
+        var child = b.nodes[id].first;
+        while (child) |i| : (child = b.nodes[i].next) try b.order(i, indices, next, depth + 1);
+        b.nodes[id].end = next.*;
+    }
+};

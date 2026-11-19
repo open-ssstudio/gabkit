@@ -1,0 +1,371 @@
+//! raylib execution of a GabKit UI display list.
+const std = @import("std");
+const ui = @import("gk_ui");
+const draw = ui.draw;
+pub const rl = @import("rl");
+
+pub fn tint(c: draw.Color) rl.Color {
+    return .{ .r = c.r, .g = c.g, .b = c.b, .a = c.a };
+}
+
+fn rect(r: draw.Rect) rl.Rectangle {
+    return .{ .x = r.x, .y = r.y, .width = r.w, .height = r.h };
+}
+
+/// Which framebuffer `Renderer.execute` draws into. The two differ in orientation, so the scissor maps differently.
+pub const Target = enum {
+    /// An `Offscreen` between `begin` and `end`: image row 0 at GL y = 0, as MonoGame renders.
+    offscreen,
+    /// The window's framebuffer inside the host's `BeginDrawing`: raylib's usual orientation (row 0 at the top of GL
+    /// space), canvas anchored at the top-left. Tied minification picks may differ from Gum's by a texel.
+    window,
+};
+
+// Plain GL state queries, exported by libGL (which raylib already links); rlgl has no getters for these.
+extern "c" fn glIsEnabled(cap: c_uint) u8;
+extern "c" fn glGetIntegerv(pname: c_uint, data: [*]c_int) void;
+const GL_CULL_FACE = 0x0B44;
+const GL_SCISSOR_BOX = 0x0C10;
+const GL_SCISSOR_TEST = 0x0C11;
+
+/// The GL state `execute` changes, captured so the host gets it back untouched.
+pub const HostState = struct {
+    cull: bool,
+    scissor: bool,
+    box: [4]c_int,
+
+    pub fn save() HostState {
+        var s: HostState = .{ .cull = glIsEnabled(GL_CULL_FACE) != 0, .scissor = glIsEnabled(GL_SCISSOR_TEST) != 0, .box = undefined };
+        glGetIntegerv(GL_SCISSOR_BOX, &s.box);
+        return s;
+    }
+
+    /// Restores the scissor only (used when our scissor stack empties inside `execute`). Flushes queued geometry first.
+    pub fn restoreScissor(s: HostState) void {
+        rl.rlDrawRenderBatchActive();
+        rl.rlScissor(s.box[0], s.box[1], s.box[2], s.box[3]);
+        if (s.scissor) rl.rlEnableScissorTest() else rl.rlDisableScissorTest();
+    }
+
+    fn restore(s: HostState) void {
+        s.restoreScissor();
+        if (s.cull) rl.rlEnableBackfaceCulling() else rl.rlDisableBackfaceCulling();
+    }
+};
+
+const IRect = struct {
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+
+    fn intersect(a: IRect, b: IRect) IRect {
+        const x0 = @max(a.x0, b.x0);
+        const y0 = @max(a.y0, b.y0);
+        return .{ .x0 = x0, .y0 = y0, .x1 = @max(x0, @min(a.x1, b.x1)), .y1 = @max(y0, @min(a.y1, b.y1)) };
+    }
+
+    fn clipped(parent: IRect, r: draw.Rect) IRect {
+        const x0 = boundedEdge(r.x, parent.x0, parent.x1);
+        const y0 = boundedEdge(r.y, parent.y0, parent.y1);
+        return .{
+            .x0 = x0,
+            .y0 = y0,
+            .x1 = boundedEdge(r.x + r.w, x0, parent.x1),
+            .y1 = boundedEdge(r.y + r.h, y0, parent.y1),
+        };
+    }
+
+    fn boundedEdge(value: f32, low: i32, high: i32) i32 {
+        if (std.math.isNan(value) or value <= @as(f32, @floatFromInt(low))) return low;
+        if (value >= @as(f32, @floatFromInt(high))) return high;
+        return @intFromFloat(value);
+    }
+
+    /// Not BeginScissorMode, which assumes raylib's own orientation and would also leave the host's scissor behind.
+    fn apply(r: IRect, target: Target) void {
+        rl.rlDrawRenderBatchActive();
+        rl.rlEnableScissorTest();
+        const y = switch (target) {
+            .offscreen => r.y0,
+            .window => rl.rlGetFramebufferHeight() - r.y1,
+        };
+        rl.rlScissor(r.x0, y, r.x1 - r.x0, r.y1 - r.y0);
+    }
+};
+
+/// Draws one axis-aligned textured rectangle the way MonoGame's SpriteBatch submits it: texture coordinates are
+/// `pixel * (1 / textureSize)` (raylib's DrawTexturePro divides instead, which differs in the last float bit) and the
+/// the quad is drawn as two triangles. On a minified sprite a pixel centre often lands exactly on a texel boundary, and
+/// which texel the GPU picks there depends on the last bit of the interpolated coordinate.
+fn drawSprite(tex: rl.Texture2D, src: draw.Rect, d: rl.Rectangle, c: rl.Color) void {
+    const iw: f32 = 1.0 / @as(f32, @floatFromInt(tex.width));
+    const ih: f32 = 1.0 / @as(f32, @floatFromInt(tex.height));
+    const ul = src.x * iw;
+    const ur = (src.x + src.w) * iw;
+    const vt = src.y * ih;
+    const vb = (src.y + src.h) * ih;
+    const x0 = d.x;
+    const y0 = d.y;
+    const x1 = d.x + d.width;
+    const y1 = d.y + d.height;
+    rl.rlSetTexture(tex.id);
+    rl.rlBegin(rl.RL_TRIANGLES);
+    rl.rlColor4ub(c.r, c.g, c.b, c.a);
+    const V = struct {
+        fn at(u: f32, v: f32, x: f32, y: f32) void {
+            rl.rlTexCoord2f(u, v);
+            rl.rlVertex2f(x, y);
+        }
+    };
+    V.at(ul, vt, x0, y0);
+    V.at(ul, vb, x0, y1);
+    V.at(ur, vt, x1, y0);
+    V.at(ul, vb, x0, y1);
+    V.at(ur, vb, x1, y1);
+    V.at(ur, vt, x1, y0);
+    rl.rlEnd();
+    rl.rlSetTexture(0);
+}
+
+/// A hidden window, which exists only to own the GL context. Open before creating textures or render targets.
+pub const Window = struct {
+    /// raylib logs every file load at INFO; keep only errors. Callable before the window exists.
+    pub fn quietLogs() void {
+        rl.SetTraceLogLevel(rl.LOG_ERROR);
+    }
+    pub fn open() void {
+        quietLogs();
+        rl.SetConfigFlags(rl.FLAG_WINDOW_HIDDEN);
+        rl.InitWindow(16, 16, "gk_ui");
+    }
+    pub fn close() void {
+        rl.CloseWindow();
+    }
+    pub fn isReady() bool {
+        return rl.IsWindowReady();
+    }
+};
+
+/// RGBA render target in MonoGame's orientation (image row 0 at GL y = 0), so `readRgba` copies rows as stored.
+/// Draw into it with `Renderer.execute(..., .offscreen)` between `begin` and `end`.
+pub const Offscreen = struct {
+    target: rl.RenderTexture2D,
+    width: u32,
+    height: u32,
+
+    pub fn init(width: u32, height: u32) error{RenderTargetFailed}!Offscreen {
+        const t = rl.LoadRenderTexture(@intCast(width), @intCast(height));
+        if (t.id == 0) return error.RenderTargetFailed;
+        if (!rl.rlFramebufferComplete(t.id)) {
+            rl.UnloadRenderTexture(t);
+            return error.RenderTargetFailed;
+        }
+        return .{ .target = t, .width = width, .height = height };
+    }
+
+    pub fn deinit(o: *Offscreen) void {
+        rl.UnloadRenderTexture(o.target);
+    }
+
+    /// Starts drawing and clears to an opaque `background`.
+    pub fn begin(o: *Offscreen, background: draw.Color) void {
+        rl.BeginTextureMode(o.target);
+        // MonoGame renders to a target with image row 0 at GL y = 0 (it flips y in the vertex shader), unlike raylib's
+        // default of row 0 at the top of GL space. The raster position of a pixel centre relative to a texel boundary
+        // is mirrored between the two, so match MonoGame's, or tied minification picks differ.
+        rl.rlMatrixMode(rl.RL_PROJECTION);
+        rl.rlLoadIdentity();
+        rl.rlOrtho(0, @floatFromInt(o.width), 0, @floatFromInt(o.height), 0, 1);
+        rl.rlMatrixMode(rl.RL_MODELVIEW);
+        rl.ClearBackground(tint(background));
+    }
+
+    pub fn end(o: *Offscreen) void {
+        _ = o;
+        rl.EndTextureMode();
+    }
+
+    /// Top-down RGBA8 pixels, `width * height * 4` bytes, owned by the caller.
+    pub fn readRgba(o: *Offscreen, gpa: std.mem.Allocator) ![]u8 {
+        var img = rl.LoadImageFromTexture(o.target.texture);
+        defer rl.UnloadImage(img);
+        if (img.data == null) return error.ReadbackFailed;
+        rl.ImageFormat(&img, rl.PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
+        const stride = o.width * 4;
+        const out = try gpa.alloc(u8, stride * o.height);
+        const src: [*]const u8 = @ptrCast(img.data.?);
+        for (0..o.height) |y| {
+            @memcpy(out[y * stride ..][0..stride], src[y * stride ..][0..stride]);
+        }
+        return out;
+    }
+};
+
+const Allocator = std.mem.Allocator;
+
+pub const Renderer = struct {
+    a: Allocator,
+    textures: []rl.Texture2D = &.{},
+    assets: ?[*]const ui.uib.Texture = null,
+    atlases: std.ArrayList(rl.Texture2D) = .empty,
+    rgba: std.ArrayList(u8) = .empty,
+    linear: bool = false,
+
+    pub fn init(a: Allocator) Renderer {
+        return .{ .a = a };
+    }
+
+    pub fn deinit(r: *Renderer) void {
+        r.clearTextures();
+        for (r.atlases.items) |tex| {
+            if (tex.id != 0) rl.UnloadTexture(tex);
+        }
+        r.atlases.deinit(r.a);
+        r.rgba.deinit(r.a);
+    }
+
+    fn clearTextures(r: *Renderer) void {
+        for (r.textures) |tex| {
+            if (tex.id != 0) rl.UnloadTexture(tex);
+        }
+        r.a.free(r.textures);
+        r.textures = &.{};
+        r.assets = null;
+    }
+
+    /// Bind the model's texture table at load time; files are loaded as the list first uses them.
+    pub fn bind(r: *Renderer, list: draw.CommandList) !void {
+        r.clearTextures();
+        r.textures = try r.a.alloc(rl.Texture2D, list.textures.len);
+        @memset(r.textures, std.mem.zeroes(rl.Texture2D));
+        r.assets = list.textures.ptr;
+    }
+
+    /// Apply an upload batch before drawing. An atlas ID is scoped to this renderer's text engine.
+    pub fn upload(r: *Renderer, engine: ui.text_api.Engine, uploads: []const ui.text_api.Upload) !void {
+        for (uploads) |u| {
+            if (u.atlas >= r.atlases.items.len) {
+                const old = r.atlases.items.len;
+                try r.atlases.resize(r.a, @as(usize, u.atlas) + 1);
+                @memset(r.atlases.items[old..], std.mem.zeroes(rl.Texture2D));
+            }
+            const texture = &r.atlases.items[u.atlas];
+            const info = engine.atlasInfo(u.atlas);
+            if (texture.id == 0) {
+                texture.* = .{
+                    .id = rl.rlLoadTexture(null, @intCast(info.w), @intCast(info.h), rl.PIXELFORMAT_UNCOMPRESSED_R8G8B8A8, 1),
+                    .width = @intCast(info.w),
+                    .height = @intCast(info.h),
+                    .mipmaps = 1,
+                    .format = rl.PIXELFORMAT_UNCOMPRESSED_R8G8B8A8,
+                };
+                if (texture.id == 0) return error.TextureLoadFailed;
+                rl.SetTextureFilter(texture.*, if (r.linear) rl.TEXTURE_FILTER_BILINEAR else rl.TEXTURE_FILTER_POINT);
+            }
+            try r.rgba.resize(r.a, u.pixels.len * 4);
+            for (u.pixels, 0..) |value, i| r.rgba.items[i * 4 ..][0..4].* = .{ 255, 255, 255, value };
+            rl.UpdateTextureRec(texture.*, .{
+                .x = @floatFromInt(u.x),
+                .y = @floatFromInt(u.y),
+                .width = @floatFromInt(u.w),
+                .height = @floatFromInt(u.h),
+            }, r.rgba.items.ptr);
+        }
+    }
+
+    pub fn prepare(r: *Renderer, list: draw.CommandList, base: []const u8) !void {
+        if (r.assets != list.textures.ptr or r.textures.len != list.textures.len) try r.bind(list);
+        for (list.commands) |command| {
+            const id = switch (command) {
+                .quad => |q| q.texture,
+                .nine_slice => |q| q.texture,
+                else => continue,
+            };
+            if (id >= list.textures.len) return error.BadTextureId;
+            if (r.textures[id].id != 0) continue;
+            const asset = list.textures[id];
+            const path = try std.fs.path.joinZ(r.a, &.{ base, asset.path });
+            defer r.a.free(path);
+            const tex = rl.LoadTexture(path.ptr);
+            if (tex.id == 0) {
+                std.debug.print("could not load texture {s}\n", .{path});
+                return error.TextureLoadFailed;
+            }
+            rl.SetTextureFilter(tex, if (r.linear) rl.TEXTURE_FILTER_BILINEAR else rl.TEXTURE_FILTER_POINT);
+            rl.SetTextureWrap(tex, rl.TEXTURE_WRAP_CLAMP);
+            r.textures[id] = tex;
+        }
+    }
+
+    pub fn execute(r: *const Renderer, list: draw.CommandList, width: u32, height: u32, target: Target) !void {
+        const host = HostState.save();
+        defer host.restore();
+        rl.rlDrawRenderBatchActive();
+        rl.rlDisableBackfaceCulling();
+        var clips: [257]IRect = undefined;
+        var depth: usize = 0;
+        clips[0] = .{ .x0 = 0, .y0 = 0, .x1 = @intCast(width), .y1 = @intCast(height) };
+        if (host.scissor) {
+            const box = host.box;
+            const y = if (target == .offscreen) box[1] else rl.rlGetFramebufferHeight() - box[1] - box[3];
+            clips[0] = clips[0].intersect(.{ .x0 = box[0], .y0 = y, .x1 = box[0] + box[2], .y1 = y + box[3] });
+        }
+        for (list.commands) |command| switch (command) {
+            .quad => |q| {
+                if (q.texture >= r.textures.len or r.textures[q.texture].id == 0) return error.BadTextureId;
+                drawSprite(r.textures[q.texture], q.src, rect(q.dst), tint(q.tint));
+            },
+            .nine_slice => |q| {
+                if (q.texture >= r.textures.len or r.textures[q.texture].id == 0) return error.BadTextureId;
+                nineSlice(r.textures[q.texture], q);
+            },
+            .glyph => |g| {
+                if (g.atlas >= r.atlases.items.len or r.atlases.items[g.atlas].id == 0) return error.BadAtlasId;
+                drawSprite(r.atlases.items[g.atlas], g.src, rect(g.dst), tint(g.tint));
+            },
+            .scissor_push => |clip| {
+                if (depth + 1 == clips.len) return error.BadScissor;
+                clips[depth + 1] = clips[depth].clipped(clip);
+                depth += 1;
+                clips[depth].apply(target);
+            },
+            .scissor_pop => {
+                if (depth == 0) return error.BadScissor;
+                depth -= 1;
+                if (depth == 0) host.restoreScissor() else clips[depth].apply(target);
+            },
+        };
+        if (depth != 0) return error.BadScissor;
+    }
+};
+
+fn edges(start: f32, extent: f32, border: f32) [4]f32 {
+    const near = @floor(start + @min(extent / 2, border) + 0.5);
+    const far = @floor(start + extent - @min(extent / 2, border) + 0.5);
+    return .{ start, near, far, start + extent };
+}
+
+fn nineSlice(texture: rl.Texture2D, q: draw.NineSlice) void {
+    const sx = [4]f32{ q.src.x, q.src.x + q.border, q.src.x + q.src.w - q.border, q.src.x + q.src.w };
+    const sy = [4]f32{ q.src.y, q.src.y + q.border, q.src.y + q.src.h - q.border, q.src.y + q.src.h };
+    const dx = edges(q.dst.x, q.dst.w, q.dst_border);
+    const dy = edges(q.dst.y, q.dst.h, q.dst_border);
+    for (0..3) |y| for (0..3) |x| {
+        const src: draw.Rect = .{ .x = sx[x], .y = sy[y], .w = sx[x + 1] - sx[x], .h = sy[y + 1] - sy[y] };
+        const dst: draw.Rect = .{ .x = dx[x], .y = dy[y], .w = dx[x + 1] - dx[x], .h = dy[y + 1] - dy[y] };
+        if (src.w <= 0 or src.h <= 0 or dst.w <= 0 or dst.h <= 0) continue;
+        drawSprite(texture, src, rect(dst), tint(q.tint));
+    };
+}
+
+pub fn writePng(rgba: []u8, width: u32, height: u32, path: [:0]const u8) !void {
+    const img: rl.Image = .{
+        .data = rgba.ptr,
+        .width = @intCast(width),
+        .height = @intCast(height),
+        .mipmaps = 1,
+        .format = rl.PIXELFORMAT_UNCOMPRESSED_R8G8B8A8,
+    };
+    if (!rl.ExportImage(img, path.ptr)) return error.ExportFailed;
+}
