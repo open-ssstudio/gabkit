@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const host = @import("gk_host");
 const gpu = host.gpu;
 const ui = host.ui;
+pub const panic = host.crash.panic;
 
 comptime {
     if (builtin.abi.isAndroid() or builtin.os.tag == .ios) host.app.Callbacks(Game).exportMobile();

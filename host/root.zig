@@ -3,6 +3,7 @@ pub const ui = @import("gk_ui");
 pub const text = @import("gk_ui_text");
 pub const input = @import("gk_ui_policy").input;
 pub const safe_area = @import("gk_ui_policy").safe_area;
+pub const crash = @import("src/crash.zig");
 pub const app = @import("src/app.zig");
 pub const gpu = @import("src/gpu/drawer.zig");
 

@@ -17,6 +17,13 @@ pub fn build(b: *std.Build) void {
         b.installArtifact(lib);
     } else {
         game.addImport("gk_host", host_module);
-        b.installArtifact(b.addExecutable(.{ .name = "consumer", .root_module = game }));
+        game.omit_frame_pointer = false;
+        const exe = b.addExecutable(.{ .name = "consumer", .root_module = game });
+        if (target.result.os.tag == .linux) {
+            exe.build_id = .sha1;
+            exe.use_lld = true;
+            exe.use_llvm = true;
+        }
+        b.installArtifact(exe);
     }
 }

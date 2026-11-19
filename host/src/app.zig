@@ -9,6 +9,9 @@ const Lifecycle = @import("clock.zig").Lifecycle;
 
 pub const Config = struct {
     title: [:0]const u8,
+    org: [:0]const u8 = "GabKit",
+    app_name: ?[:0]const u8 = null,
+    app_version: []const u8 = "unknown",
     width: c_int = 540,
     height: c_int = 1080,
     hz: u16 = 60,
@@ -268,6 +271,9 @@ pub fn Callbacks(comptime Game: type) type {
 
         fn initialize(argc: c_int, argv: [*c][*c]u8) !*State {
             const config: Config = Game.config;
+            host.crash.init(config.org, config.app_name orelse config.title, config.app_version) catch |failure| {
+                sdl.SDL_Log("GabKit crash setup: %s", @errorName(failure).ptr);
+            };
             if (config.hz == 0 or config.max_catch_up == 0 or config.width <= 0 or config.height <= 0)
                 return error.InvalidAppConfig;
             if (builtin.abi.isAndroid()) {
@@ -525,7 +531,7 @@ pub fn Callbacks(comptime Game: type) type {
         }
 
         fn quit(raw: ?*anyopaque, result: sdl.SDL_AppResult) callconv(.c) void {
-            _ = result;
+            if (result == sdl.SDL_APP_FAILURE) host.crash.callbackFailure(error.SdlCallbackFailure);
             if (raw) |ptr| {
                 const state: *State = @ptrCast(@alignCast(ptr));
                 const ctx = &state.ctx;
@@ -543,6 +549,7 @@ pub fn Callbacks(comptime Game: type) type {
                 sdl.SDL_DestroyMutex(state.deferred.mutex);
                 std.heap.c_allocator.destroy(state);
             }
+            host.crash.deinit();
             // SDL calls SDL_Quit after the callback returns.
         }
     };
@@ -558,6 +565,7 @@ fn seconds(ns: u64) f32 {
 
 fn report(failure: anyerror) sdl.SDL_AppResult {
     sdl.SDL_Log("GabKit host: %s: %s", @errorName(failure).ptr, sdl.SDL_GetError());
+    host.crash.callbackFailure(failure);
     return sdl.SDL_APP_FAILURE;
 }
 

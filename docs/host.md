@@ -51,6 +51,40 @@ SDL back-key presses become `.back`. Call `ctx.startText(area, cursor)` and `ctx
 for a field. The optional IME area uses SDL window coordinates. Committed text and preedit ranges arrive as
 `.text` and `.editing`. Event slices and raw SDL events are valid only during the callback.
 
+## Crash reports
+
+Set `Config.org`, `Config.app_name` and `Config.app_version` to the game's stable preference-path identity
+and release version. The defaults are `GabKit`, the window title, and `unknown`. Add
+`pub const panic = host.crash.panic;` at the game's executable root. The Android `addMobileApp` entry point
+forwards this declaration from the game module. On desktop Linux, set the executable's `build_id = .sha1`,
+`use_llvm = true` and `use_lld = true` to emit a GNU build ID with Zig 0.17.1. Set
+`root_module.omit_frame_pointer = false` on game modules for a longer fatal-signal trace. The Android
+helper applies these settings to its linked app.
+
+The first failure during a run writes `crash/last.txt` beneath `SDL_GetPrefPath(org, app)`. The shell resolves
+this path at startup. In game init, `host.crash.pending(&buf)` returns the full report in the supplied buffer,
+or null if it is missing, unreadable, or larger than the buffer. Reserve 8192 bytes to read any report.
+Call `host.crash.clear()` after consuming it. SDL log output feeds the ring automatically. A custom logger
+can call `host.crash.log(line)`.
+
+The plain-text v1 report includes GNU build ID, ELF load bias (`load-base`, zero for fixed-address executables),
+OS, CPU, ABI, app version, failure kind and message, and a fault address when the kernel supplies one. The
+`stack` section contains raw hexadecimal addresses, with the faulting instruction first for signals. The
+`logs` section holds up to 16 recent lines, truncated to 192 bytes each. A concurrent log write can leave
+the log section empty. Panics and callback errors capture a Zig stack trace on a best-effort basis.
+Linux and Android handle SIGSEGV, SIGBUS, SIGILL, SIGFPE and SIGABRT, then re-raise the signal with its default
+disposition. Signal stack capture uses x86_64 and arm64 registers and walks frame pointers on the app thread.
+On other threads it records the interrupted instruction on those architectures. Windows and macOS report
+panics and callback errors. Native exception and signal capture on those platforms is deferred. GNU build
+IDs are available on ELF images that emit them. The reporter cannot capture OS OOM kills or Android ANRs.
+
+Match the build ID to the unstripped library in the H2 symbols directory. With the report's load bias
+as the adjustment, pass a raw address to `llvm-symbolizer --obj <symbols>/<abi>/libmain.so --adjust-vma=<load-base> <address>`.
+For an `ndk-stack` input, use an Android tombstone and `ndk-stack -sym <symbols>/<abi>`. For a return
+address at a function boundary, symbolize the preceding instruction. Addresses in other modules need
+that module's symbols and load bias. On Windows, `load-base` is the PE image base. On macOS,
+it is the Mach-O slide. Text fields use `\xNN` escapes for non-ASCII bytes, backslashes and control characters.
+
 ## Drawing and uploads
 
 1. Load encoded PNG bytes supplied by the host with `Drawer.loadPng` (SDL 3.4's `SDL_LoadPNG_IO`), or use

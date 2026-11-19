@@ -27,6 +27,24 @@ pub fn build(b: *std.Build) void {
     const debug = addHost(b, target, .debug) orelse return;
     const tests = b.addTest(.{ .root_module = debug.host });
     test_step.dependOn(&b.addRunArtifact(tests).step);
+    if (target.result.os.tag == .linux and !target.result.abi.isAndroid() and
+        target.result.cpu.arch == b.graph.host.result.cpu.arch and
+        (target.result.cpu.arch == .x86_64 or target.result.cpu.arch == .aarch64))
+    {
+        const crash_child = executable(b, debug, "crash-child", "tests/crash_child.zig");
+        crash_child.build_id = .sha1;
+        crash_child.use_lld = true;
+        crash_child.use_llvm = true;
+        crash_child.pie = true;
+        crash_child.root_module.omit_frame_pointer = false;
+        const crashes = b.addSystemCommand(&.{"python3"});
+        crashes.addFileArg(b.path("tests/crash.py"));
+        crashes.addArtifactArg(crash_child);
+        crashes.addDirectoryArg(b.path("artifacts"));
+        crashes.stdio = .inherit;
+        b.step("test-crash", "Check crash reports from child processes").dependOn(&crashes.step);
+        test_step.dependOn(&crashes.step);
+    }
 
     const scene = b.createModule(.{
         .root_source_file = b.path("tools/scene.zig"),
@@ -135,6 +153,7 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        .omit_frame_pointer = false,
         .imports = &.{
             .{ .name = "sdl", .module = translate.createModule() },
             .{ .name = "gk_ui", .module = ui.module("gk_ui") },
@@ -170,16 +189,26 @@ pub fn addMobileApp(b: *std.Build, host: *std.Build.Module, game: *std.Build.Mod
     const root = b.createModule(.{
         .target = target,
         .optimize = host.optimize,
+        .omit_frame_pointer = false,
         .strip = host.optimize.? != .debug,
         .link_libc = true,
         .imports = &.{.{ .name = "game", .module = game }},
-        .root_source_file = host_build.path("src/mobile_entry.zig"),
+        .root_source_file = b.addWriteFiles().add("mobile_entry.zig",
+            \\const game = @import("game");
+            \\const std = @import("std");
+            \\pub const panic = if (@hasDecl(game, "panic")) game.panic else std.debug.FullPanic(std.debug.defaultPanic);
+            \\comptime { _ = game; }
+        ),
     });
     game.addImport("gk_host", host);
+    game.omit_frame_pointer = false;
     root.addIncludePath((host_build.lazyDependency("sdl_release", .{}) orelse unreachable).path("include"));
     root.addCSourceFile(.{ .file = host_build.path("src/main_callbacks.c") });
     ndk.addLinkPaths(root);
     const lib = b.addLibrary(.{ .name = "main", .root_module = root, .linkage = .dynamic });
+    lib.build_id = .sha1;
+    lib.use_lld = true;
+    lib.use_llvm = true;
     lib.link_z_max_page_size = 16 * 1024;
     lib.link_z_defs = true;
     lib.setLibCFile(ndk.libcFile(b));
