@@ -4,7 +4,7 @@ const cli = @import("cli.zig");
 const fonts = @import("font_catalog.zig");
 const Io = std.Io;
 
-const usage = "usage: ui-bake <dir with .ui.zon> -o out.uib [--palette p.json] [--verify] [--fonts map.zon] [--emit-zig FILE]\n";
+const usage = "usage: ui-bake <dir with .ui.zon> -o out.uib [--palette p.json] [--rich-names names.zon] [--verify] [--fonts map.zon] [--emit-zig FILE]\n";
 
 pub fn main(init: std.process.Init) !void {
     try cli.main(init, "ui-bake", run);
@@ -18,6 +18,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
     const a = init.arena.allocator();
     const cwd = Io.Dir.cwd();
     var palette_path: ?[]const u8 = null;
+    var rich_names_path: ?[]const u8 = null;
     var verify = false;
     var font_map_path: ?[]const u8 = null;
     var zig_path: ?[]const u8 = null;
@@ -26,6 +27,9 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
         if (std.mem.eql(u8, args[i], "--palette") and palette_path == null and i + 1 < args.len) {
             i += 1;
             palette_path = args[i];
+        } else if (std.mem.eql(u8, args[i], "--rich-names") and rich_names_path == null and i + 1 < args.len) {
+            i += 1;
+            rich_names_path = args[i];
         } else if (std.mem.eql(u8, args[i], "--fonts") and font_map_path == null and i + 1 < args.len) {
             i += 1;
             font_map_path = args[i];
@@ -48,7 +52,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
         if (entry.found_existing) return conflictingPaths(err, path, entry.value_ptr.*);
         entry.value_ptr.* = path;
     };
-    for ([_]?[]const u8{ args[0], palette_path, font_map_path }) |maybe| if (maybe) |path| {
+    for ([_]?[]const u8{ args[0], palette_path, font_map_path, rich_names_path }) |maybe| if (maybe) |path| {
         const resolved = try cli.outputPath(a, init.io, cwd, path);
         if (destinations.get(resolved)) |output| return conflictingPaths(err, output, path);
     };
@@ -70,12 +74,25 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
         const resolved = try dir.realPathFileAlloc(init.io, input.path, a);
         if (destinations.get(resolved)) |output| return conflictingPaths(err, output, input.path);
     }
-    const model = ui.bake.build(init.gpa, &diag, init.io, dir, inputs, palette) catch |e| {
+    const rich_names = if (rich_names_path) |path| blk: {
+        const source = try cwd.readFileAllocOptions(init.io, path, a, .limited(16 << 20), .of(u8), 0);
+        var diagnostics: std.zon.parse.Diagnostics = undefined;
+        break :blk std.zon.parse.fromSlice(ui.bake.RichNames, .{ .gpa = init.gpa, .arena = a, .source = source, .diagnostics = &diagnostics }) catch |e| {
+            if (e == error.OutOfMemory) return e;
+            try err.print("{f}", .{diagnostics.fmt(path)});
+            return 1;
+        };
+    } else ui.bake.RichNames{};
+    const model = ui.bake.buildWithRichNames(init.gpa, &diag, init.io, dir, inputs, palette, rich_names) catch |e| {
         for (diag.messages.items) |msg| try err.print("{s}\n", .{msg});
         try err.print("bake failed: {d} problem(s)\n", .{diag.messages.items.len});
         if (e != error.BakeFailed) return e;
         return 1;
     };
+    for (model.textures) |texture| {
+        const resolved = try dir.realPathFileAlloc(init.io, texture.path, a);
+        if (destinations.get(resolved)) |output| return conflictingPaths(err, output, texture.path);
+    }
     const bytes = try ui.uib.write(init.gpa, model);
     defer init.gpa.free(bytes);
     var wire_arena = std.heap.ArenaAllocator.init(init.gpa);
@@ -94,7 +111,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
     const binding_hash = ui.uib.bindingHash(bytes);
     const catalog_bytes = if (font_map_path) |path| blk: {
         const map = try fonts.readMap(init, path, err);
-        const catalog = try fonts.collect(a, decoded, map, binding_hash, err);
+        const catalog = try fonts.collect(a, decoded, map, binding_hash, rich_names.styles, err);
         break :blk try std.fmt.allocPrint(a, "{f}\n", .{std.zon.fmt(catalog, .{})});
     } else null;
     const zig_bytes = if (zig_path != null)

@@ -6,12 +6,16 @@
 //! to pick raster detail (bitmap mode) and SDF spread, never to change the measured canvas size.
 
 const std = @import("std");
+pub const gum_style = @import("gum_style.zig");
+pub const rich = @import("text/rich.zig");
+pub const rich_wire = @import("text/rich_wire.zig");
 
 pub const Error = error{ OutOfMemory, UnknownStyle, FontLoad, InvalidAttributes };
 
 /// Index into the engine's style table, resolved once per distinct style name (`schema.Text.style`).
 pub const StyleId = u32;
 
+pub const Direction = enum { ltr, rtl };
 pub const HAlign = enum { start, center, end };
 pub const Wrap = enum { none, word };
 
@@ -33,6 +37,8 @@ pub const Request = struct {
     lang: []const u8 = "",
     /// Attributes for text, indexed by Unicode codepoint. Storage is borrowed for layout().
     rich: ?Attributes = null,
+    /// Direction for paragraphs without a strong character. Null uses the engine's default.
+    direction: ?Direction = null,
 };
 
 pub const Tint = [4]u8;
@@ -86,8 +92,38 @@ pub const Metrics = struct {
 /// Opaque handle owned by the engine; valid until `release`.
 pub const LayoutId = enum(u32) { _ };
 
-pub const Layout = struct { id: LayoutId, metrics: Metrics };
+pub const Layout = struct {
+    id: LayoutId,
+    metrics: Metrics,
+    /// Effective direction of the first paragraph, if supplied by the engine.
+    direction: ?Direction = null,
+    /// Scaled base style size in canvas pixels, or zero if the engine does not supply it.
+    em: f32 = 0,
+    /// Uniform SDF raster em in atlas texels. Zero leaves the scale to each quad's rectangles.
+    sdf_base: f32 = 0,
+};
 
+pub const Line = struct {
+    width: f32,
+    /// Signed offset from the offered width and the line's advance. The glyph and link
+    /// coordinates include its positive part. A host may apply the negative part for overflow.
+    inset: f32,
+    bottom: f32,
+    direction: Direction,
+    /// Exclusive ends in the glyph and link cell slices. Empty lines repeat the previous ends.
+    glyph_end: usize,
+    link_end: usize,
+};
+
+pub fn lineInset(spare: f32, direction: Direction, alignment: HAlign) f32 {
+    return switch (alignment) {
+        .start => if (direction == .ltr) 0 else spare,
+        .center => spare / 2,
+        .end => if (direction == .ltr) spare else 0,
+    };
+}
+
+pub const sdf_px = 48;
 pub const GlyphMode = enum(u8) { bitmap, sdf };
 pub const GlyphKind = enum(u8) { glyph, icon, underline, strike };
 
@@ -98,6 +134,10 @@ pub const Glyph = struct {
     mode: GlyphMode,
     src: Rect,
     dst: Rect,
+};
+
+/// One entry per quad in an attributed layout. Plain layouts have an empty side array.
+pub const RichGlyph = struct {
     kind: GlyphKind = .glyph,
     /// Zero is the base style, other values are one plus the index into Attributes.styles.
     style: u32 = 0,
@@ -107,6 +147,7 @@ pub const Glyph = struct {
     order: u32 = 0,
     tint: Tint = white,
     icon: u32 = 0,
+    inherit_tint: bool = true,
     /// Em fraction for synthetic SDF weight, and horizontal shear per vertical unit.
     bold: f32 = 0,
     slant: f32 = 0,
@@ -142,6 +183,8 @@ pub const Engine = struct {
         style: *const fn (ptr: *anyopaque, name: []const u8) Error!StyleId,
         layout: *const fn (ptr: *anyopaque, req: *const Request) Error!Layout,
         glyphs: *const fn (ptr: *anyopaque, id: LayoutId) []const Glyph,
+        richGlyphs: ?*const fn (ptr: *anyopaque, id: LayoutId) []const RichGlyph = null,
+        lines: ?*const fn (ptr: *anyopaque, id: LayoutId) []const Line = null,
         linkCells: ?*const fn (ptr: *anyopaque, id: LayoutId) []const LinkCell = null,
         release: *const fn (ptr: *anyopaque, id: LayoutId) void,
         atlasInfo: *const fn (ptr: *anyopaque, atlas: u16) AtlasInfo,
@@ -158,10 +201,21 @@ pub const Engine = struct {
     pub fn glyphs(e: Engine, id: LayoutId) []const Glyph {
         return e.vtable.glyphs(e.ptr, id);
     }
+    pub fn richGlyphs(e: Engine, id: LayoutId) []const RichGlyph {
+        const get = e.vtable.richGlyphs orelse return &.{};
+        return get(e.ptr, id);
+    }
+    pub fn lines(e: Engine, id: LayoutId) []const Line {
+        const get = e.vtable.lines orelse return &.{};
+        return get(e.ptr, id);
+    }
     /// Hit a linked advance cell over the full line height, including linked whitespace. Returns zero without cells.
     pub fn linkAt(e: Engine, id: LayoutId, x: f32, y: f32) u16 {
-        const cells = e.vtable.linkCells orelse return 0;
-        return hitLinkCells(cells(e.ptr, id), x, y);
+        return hitLinkCells(e.linkCells(id), x, y);
+    }
+    pub fn linkCells(e: Engine, id: LayoutId) []const LinkCell {
+        const get = e.vtable.linkCells orelse return &.{};
+        return get(e.ptr, id);
     }
     pub fn release(e: Engine, id: LayoutId) void {
         e.vtable.release(e.ptr, id);
@@ -180,19 +234,6 @@ fn hitLinkCells(cells: []const LinkCell, x: f32, y: f32) u16 {
         i -= 1;
         const cell = cells[i];
         if (x >= cell.left and x < cell.right and y >= cell.top and y < cell.bottom) return cell.link;
-    }
-    return 0;
-}
-
-/// Hit-test glyph ink boxes.
-fn hitLink(quads: []const Glyph, x: f32, y: f32) u16 {
-    var i = quads.len;
-    while (i > 0) {
-        i -= 1;
-        const g = quads[i];
-        const r = g.dst;
-        const local_x = x + g.slant * (y - g.baseline);
-        if (local_x >= r.x and local_x < r.x + r.w and y >= r.y and y < r.y + r.h) return g.link;
     }
     return 0;
 }

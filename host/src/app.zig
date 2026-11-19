@@ -255,8 +255,8 @@ pub fn Callbacks(comptime Game: type) type {
             occluded: bool = false,
         };
 
-        pub fn run(argc: c_int, argv: [*][*:0]u8) c_int {
-            return sdl.SDL_EnterAppMainCallbacks(argc, @ptrCast(argv), init, iterate, event, quit);
+        pub fn run(argc: c_int, argv: [*c][*c]u8) c_int {
+            return sdl.SDL_EnterAppMainCallbacks(argc, argv, init, iterate, event, quit);
         }
 
         pub fn exportMobile() void {

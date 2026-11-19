@@ -383,7 +383,7 @@ const Reader = struct {
         try r.mark(token, field_path);
         inline for (@typeInfo(T).@"union".field_names, @typeInfo(T).@"union".field_types) |field, Field| {
             if (Field != void and (T != schema.AxisSize or !(comptime eql(field, "px") or eql(field, "fill_weight"))) and
-                (T != schema.String or !comptime eql(field, "literal")) and eql(field, name))
+                (T != schema.String or !comptime (eql(field, "literal") or eql(field, "baked_rich"))) and eql(field, name))
                 return @unionInit(T, field, try r.value(Field, child, field_path));
         }
         if (T == schema.AxisSize and eql(name, "fill")) return .{ .fill_weight = try r.value(f32, child, field_path) };

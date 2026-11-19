@@ -16,6 +16,7 @@ pub const Sprite = struct {
     dst: Rect,
     tint: draw.Color,
     rotation: f32 = 0,
+    shear: [2]f32 = .{ 0, 0 },
     scale: [2]f32 = .{ 1, 1 },
 };
 
@@ -28,7 +29,7 @@ pub const GlyphStyle = extern struct {
     mode: [4]f32 = @splat(0),
     outline: [4]f32 = @splat(0),
     shadow: [4]f32 = @splat(0),
-    offset: [2]f32 = @splat(0),
+    offset_and_bold: [3]f32 = @splat(0),
 };
 
 pub const Vertex = extern struct {
@@ -138,6 +139,7 @@ pub const Batch = struct {
                 const dy = (pos[1] - cy) * s.scale[1];
                 pos = .{ cx + dx * cos - dy * sin, cy + dx * sin + dy * cos };
             }
+            pos[0] += s.shear[iy];
             batch.vertices[batch.used] = .{ .xy = pos, .uv = .{ u[ix], v[iy] }, .tint = s.tint, .glyph = glyph };
             batch.used += 1;
         };

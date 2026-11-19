@@ -112,13 +112,6 @@ pub fn build(b: *std.Build) void {
         });
         cross.dependOn(&b.addInstallArtifact(ios_lib, .{ .dest_dir = .{ .override = .{ .custom = "cross/ios-arm64" } } }).step);
     }
-
-    const release = b.lazyDependency("sdl_release", .{}) orelse return;
-    b.step("android-java", "Install SDL's pinned Android Java glue").dependOn(&b.addInstallDirectory(.{
-        .source_dir = release.path("android-project/app/src/main/java"),
-        .install_dir = .prefix,
-        .install_subdir = "android-java",
-    }).step);
 }
 
 fn consumerBuild(b: *std.Build, args: []const []const u8) std.Build.LazyPath {
@@ -133,6 +126,36 @@ fn consumerBuild(b: *std.Build, args: []const []const u8) std.Build.LazyPath {
 const Modules = struct { host: *std.Build.Module, ui: *std.Build.Dependency };
 
 const Android = @import("sdl_android.zig");
+const android_apk = @import("android_apk.zig");
+
+pub const AndroidApkOptions = android_apk.Options;
+pub const AndroidSmokeOptions = android_apk.SmokeOptions;
+pub const addAndroidSmoke = android_apk.addSmoke;
+
+/// Packages both Android ABIs and installs their symbols under the build prefix.
+/// The returned APK can be installed or passed to another step.
+pub fn addAndroidApk(b: *std.Build, dep: *std.Build.Dependency, options: AndroidApkOptions) std.Build.LazyPath {
+    if (android_apk.validate(b, options.identity)) |message| return android_apk.failed(b, message);
+    const sdk = switch (android_apk.Sdk.init(b, options)) {
+        .found => |sdk| sdk,
+        .missing => |message| return android_apk.failed(b, message),
+    };
+    const host_build = dep.builder;
+    const release = host_build.lazyDependency("sdl_release", .{}) orelse
+        return android_apk.failed(b, "missing pinned SDL release");
+    var libs: [2]std.Build.LazyPath = undefined;
+    for ([_]std.Target.Cpu.Arch{ .aarch64, .x86_64 }, &libs) |arch, *lib| {
+        const target = androidTarget(b, arch);
+        const mobile = addHost(host_build, target, options.optimize) orelse
+            return android_apk.failed(b, "missing pinned Android host dependency");
+        const compile = addMobileApp(b, mobile.host, options.create_game(b, dep, target, options.optimize));
+        compile.root_module.strip = false;
+        compile.build_id = .sha1;
+        lib.* = compile.getEmittedBin();
+    }
+    const ndk = Android.init(b, androidTarget(b, .aarch64));
+    return android_apk.package(b, dep, release, sdk, options, libs, ndk);
+}
 
 fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) ?Modules {
     const android = target.result.abi.isAndroid();

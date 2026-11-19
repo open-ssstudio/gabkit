@@ -132,6 +132,14 @@ pub const String = union(enum) {
     literal: []const u8,
     /// Entry in the active localization table.
     key: []const u8,
+    /// Authored markup compiled by the baker.
+    rich: []const u8,
+    /// Authored fallback markup and its localization key.
+    rich_key: struct { key: []const u8, source: []const u8 },
+    /// Binary-only payload produced by the baker.
+    baked_rich: BakedRich,
+
+    pub const BakedRich = struct { key: ?[]const u8, wire: []const u8 };
 };
 
 pub const VAlign = enum { start, center, end };
@@ -611,6 +619,9 @@ pub fn validValue(prop: Property, v: Value) bool {
         .text => |s| switch (s) {
             .literal => |t| validString(t, true),
             .key => |k| validString(k, false),
+            .rich => |markup| validString(markup, true),
+            .rich_key => |r| validString(r.key, false) and validString(r.source, true),
+            .baked_rich => |r| r.key == null or validString(r.key.?, false),
         },
         .string => |s| if (prop == .tex) s.len == 0 or assetPath(s) else validString(s, false),
         .font_file => |maybe| if (maybe) |path| assetPath(path) else true,
