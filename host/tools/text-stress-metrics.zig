@@ -92,6 +92,9 @@ pub const Memory = struct {
     var original_free: sdl.SDL_free_func = null;
 
     pub fn install() !void {
+        // sdl_allocator_check.c checks the actual SDL build configuration. SDL's original
+        // functions wrap libc here, so libc's usable-size queries accept their pointers.
+        comptime if (!builtin.link_libc) @compileError("SDL allocation metrics require libc");
         sdl.SDL_GetOriginalMemoryFunctions(&original_malloc, &original_calloc, &original_realloc, &original_free);
         if (!sdl.SDL_SetMemoryFunctions(malloc, calloc, realloc, free)) return error.SdlAllocator;
     }

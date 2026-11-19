@@ -5,6 +5,7 @@ pub const input = @import("gk_ui_policy").input;
 pub const safe_area = @import("gk_ui_policy").safe_area;
 pub const assets = @import("src/assets.zig");
 pub const crash = @import("src/crash.zig");
+pub const share = @import("src/share.zig");
 pub const app = @import("src/app.zig");
 pub const audio = @import("src/audio.zig");
 pub const gpu = @import("src/gpu/drawer.zig");
@@ -18,6 +19,7 @@ pub const shaders = struct {
 
 test {
     _ = app;
+    _ = share;
     _ = gpu;
     _ = @import("src/gpu/batch.zig");
     _ = @import("tests/drawer.zig");

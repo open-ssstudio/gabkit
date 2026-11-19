@@ -40,7 +40,8 @@ pub fn build(b: *std.Build) void {
 
     const apk = host.addAndroidApk(b, dep, .{
         .optimize = optimize,
-        .create_game = mobileGame,
+        .native_step = b.step("apk-modules", "Build the APK game for both ABIs without packaging"),
+        .create_game = apkGame,
         .assets = b.path("assets"),
         .identity = .{
             .application_id = app_id,
@@ -94,7 +95,42 @@ fn mobileGame(b: *std.Build, dep: *std.Build.Dependency, target: std.Build.Resol
     });
 }
 
-fn stressGame(b: *std.Build, dep: *std.Build.Dependency, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
+fn apkGame(
+    b: *std.Build,
+    dep: *std.Build.Dependency,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    modules: host.AndroidApkModules,
+) *std.Build.Module {
+    const example = mobileGame(b, dep, target, optimize);
+    example.addImport("gk_host", modules.gk_host);
+    example.omit_frame_pointer = false;
+    const abi_dep = b.dependency("gabkit_host", .{ .target = target, .optimize = optimize });
+    return b.createModule(.{
+        .root_source_file = b.addWriteFiles().add("apk_game.zig",
+            \\const example = @import("example");
+            \\pub const panic = example.panic;
+            \\comptime {
+            \\    _ = example;
+            \\    _ = @import("host_from_dependency").sdl.SDL_Log;
+            \\}
+        ),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "example", .module = example },
+            .{ .name = "host_from_dependency", .module = abi_dep.module("gk_host") },
+        },
+    });
+}
+
+fn stressGame(
+    b: *std.Build,
+    dep: *std.Build.Dependency,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    _: host.AndroidApkModules,
+) *std.Build.Module {
     const core = dep.builder.dependency("gabkit", .{ .target = target, .optimize = optimize });
     return b.createModule(.{
         .root_source_file = dep.path("tools/text-stress-android.zig"),

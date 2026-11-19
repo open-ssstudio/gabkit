@@ -18,8 +18,8 @@ pub fn main(init: std.process.Init) !void {
 fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     if (args.len == 1 and ui.schema.eql(args[0], "--world-benchmark"))
         return @import("world-bench.zig").run(init.gpa);
-    if (args.len < 6 or (args.len - 6) % 2 != 0) {
-        std.debug.print("usage: host-shot <file.uib> <element> <W> <H> <out.png> <font asset root> [--mode sdf|bitmap] [--assets DIR] [--reference WIDTH,HEIGHT] [--zoom Z] " ++ shot_view.usage ++ " [--bg RRGGBB] [--filter point|linear] [--benchmark FRAMES]\n       host-shot --world-benchmark\n", .{});
+    if (args.len < 6) {
+        std.debug.print("usage: host-shot <file.uib> <element> <W> <H> <out.png> <font asset root> [--mode sdf|bitmap] [--assets DIR] [--reference WIDTH,HEIGHT] [--zoom Z] " ++ shot_view.usage ++ " [--bg RRGGBB] [--filter point|linear] [--benchmark FRAMES [--uncached]]\n       host-shot --world-benchmark\n", .{});
         if (args.len == 0) return;
         return error.InvalidArguments;
     }
@@ -36,9 +36,16 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     var mode: ?ui.text_api.GlyphMode = null;
     var background: ui.draw.Color = .{ .r = 0, .g = 0, .b = 0, .a = 255 };
     var benchmark: u16 = 0;
+    var uncached = false;
     var i: usize = 6;
-    while (i < args.len) : (i += 2) {
+    while (i < args.len) {
         const key = args[i];
+        if (ui.schema.eql(key, "--uncached")) {
+            uncached = true;
+            i += 1;
+            continue;
+        }
+        if (i + 1 == args.len) return error.InvalidArguments;
         const value = args[i + 1];
         if (ui.schema.eql(key, "--assets")) {
             assets = value;
@@ -65,7 +72,10 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         } else if (ui.schema.eql(key, "--benchmark")) {
             benchmark = try std.fmt.parseInt(u16, value, 10);
         } else return error.UnknownOption;
+        i += 2;
     }
+
+    if (uncached and benchmark == 0) return error.InvalidArguments;
 
     _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen");
     if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) return error.SdlInit;
@@ -80,6 +90,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     var scene: Scene = undefined;
     try scene.init(init, a, args[0], args[1], args[5], assets, pixels, mode);
     defer scene.deinit(&drawer);
+    scene.uncached = uncached;
     scene.screen.setCanvas(pixels, reference);
     scene.screen.setZoom(zoom);
     scene.screen.setScaler(scaler);
@@ -111,7 +122,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         std.mem.sort(u64, samples, {}, std.sort.asc(u64));
         const p50 = samples[(samples.len - 1) / 2];
         const p95 = samples[(samples.len * 95 + 99) / 100 - 1];
-        std.debug.print("{d} frames, median {d:.3} ms, p95 {d:.3} ms, {d} host allocation bytes total\n", .{ samples.len, @as(f64, @floatFromInt(p50)) / 1e6, @as(f64, @floatFromInt(p95)) / 1e6, bytes });
+        std.debug.print("{s}, {d} frames, median {d:.3} ms, p95 {d:.3} ms, {d} host allocation bytes total\n", .{ if (uncached) "uncached" else "cached", samples.len, @as(f64, @floatFromInt(p50)) / 1e6, @as(f64, @floatFromInt(p95)) / 1e6, bytes });
         if (bytes != 0) return error.FrameAllocated;
     }
     try target.writePng(a, args[4]);

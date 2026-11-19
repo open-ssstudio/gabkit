@@ -112,6 +112,20 @@ For the Android app image, use `<symbols>/<abi>/libmain.so` from the H2 symbols 
 address at a function boundary, symbolize the preceding instruction. Android tombstones can also be
 decoded with `ndk-stack -sym <symbols>/<abi>`.
 
+### Sharing a report
+
+Call `host.share.text(title, body)` from a running host to queue Android's system share sheet.
+The generated `MainActivity` sends both UTF-8 strings as inline `text/plain` on the UI thread.
+The combined 32 KiB UTF-8 input limit leaves room in the shared oneway Binder budget (about
+512 KiB). Android sends the body twice per Binder hop, as UTF-16 in both `EXTRA_TEXT` and
+`ClipData`. A full 16 KiB crash report fits inline, so the APK needs no file provider.
+Success means the UI thread accepted the request. The activity logs and skips the launch if
+it has yet to resume, is paused, or is finishing or destroyed. It also logs exceptions thrown
+while opening the chooser.
+`error.ShareUnavailable` covers invalid UTF-8, oversized input, a missing activity bridge, and
+failures while queuing. Desktop and iOS return `error.Unsupported`. Games can offer Copy using
+`SDL_SetClipboardText`; its argument is a NUL-terminated UTF-8 string.
+
 ## Pre-init
 
 Set `Config.pre_init` to a function accepting `*const host.app.PreInitContext` to configure SDL before
@@ -226,10 +240,12 @@ Offscreen switches reserve pass records at the frame boundary and share the same
 Set `UiLayer.revision` on the first layer of `Frame.layers` to retain that layer's prepared runs
 and vertex prefix. Advance a caller-owned revision whenever `Screen.collect().changed` is true
 or texture table or filter contents change. This covers in-place patches and viewport changes
-at the same target size. Advance it when reusing backing storage for another list. Each fenced slot uploads the prefix once, then stages and uploads
-only the suffix. Later layers can still extend the same draw run. Resize, atlas replacement, and
-vertex buffer growth rebuild the prefix. Keep collecting screens and handing off atlas uploads on
-cache hits. The cache uses the existing buffers.
+at the same target size. Advance it when reusing backing storage for another list. Debug and
+ReleaseSafe validate command, texture table and filter contents on cache hits. A stale revision
+can draw stale geometry or bind a released texture. Each fenced slot uploads the prefix once,
+then stages and uploads only the suffix. Later layers can still extend the same draw run. Resize,
+atlas replacement, and vertex buffer growth rebuild the prefix. Keep collecting screens and
+handing off atlas uploads on cache hits. The cache uses the existing buffers.
 Texture, scissor and paint order are preserved. Default and Forge settings both reserve 15.5 MiB
 of host-visible GPU transfer capacity (7.5 MiB vertex staging plus 8 MiB atlas staging). This
 excludes the CPU queue, assets and readback.
@@ -335,7 +351,9 @@ CPU, other) and rejects a Vulkan 1.0 device that ties or outranks the best Vulka
 requires sampled R8 arrays and RGBA8 color targets. macOS uses Metal and the MSL shader set.
 
 `zig build shot --` accepts the same arguments as `ui-shot` and can append `--benchmark 240` for fence-complete
-frame latency. Both tools load the shaped text catalog from `<file.uib>.fonts.zon`, emitted by
+frame latency. The default measures warm geometry cache hits. Add `--uncached` to advance the
+revision every frame and include full geometry preparation and upload, as in older baselines.
+Both tools load the shaped text catalog from `<file.uib>.fonts.zon`, emitted by
 `ui-bake --fonts`. The font asset root is the directory relative to which the catalog names its font
 files. Pass `--mode bitmap` or `--mode sdf` to override the catalog's glyph modes in a screenshot.
 Use `--scaler expand` or `--scaler match:0.5` to override the document scaler and `--safe L,T,R,B`
@@ -344,7 +362,9 @@ Set `VK_DRIVER_FILES` to select a local Vulkan ICD. `zig build sdf-shot -- <out.
 and shadow fixture. The portrait example takes a Forge `.uib`, its image asset base, the font asset
 root and an optional snapshot path. Drag or wheel-scroll and tap to highlight the hit node.
 Pass `--benchmark 240` in place of the snapshot path for 1080 × 2160, fence-complete direct presentation
-timing after warm-up. The example uses immediate presentation when the window supports it.
+timing after warm-up. The default measures cached Forge geometry plus the live overlay.
+Add `--uncached` to rebuild and upload Forge geometry each frame for comparison with older
+baselines. The example uses immediate presentation when the window supports it.
 
 `zig build text-stress` runs Fill, Random colour, Random rich text and Rainbow on a 1080 × 2160
 reference canvas, with a vsynced window and a GabKit statistics panel. Press Space or tap to advance
@@ -411,17 +431,25 @@ The generated `<application_id>.MainActivity` subclasses the pinned SDL Java act
 `main`. The APK bundles DEX and both native libraries. The libraries are stored with 16 KiB
 alignment and Android loads them directly from the APK.
 
+To migrate, change `create_game(b, dep, target, optimize)` to
+`create_game(b, dep, target, optimize, modules: host.AndroidApkModules)`. Use `modules.gk_host`,
+`modules.gk_ui`, and `modules.asset_ndk` for any matching imports in the game and its submodules.
+For a separate dependency lookup inside the callback, pass its `target` and `optimize` to
+`b.dependency("gabkit_host", .{ .target = target, .optimize = optimize })` to resolve the same
+per-ABI host and imports. Reserve the consumer-target `dep` argument for package paths.
+
 APK steps require Zig, the Android SDK and NDK, and JDK 17 or newer (`java`, `javac`, `jar`, and
 `keytool` for debug signing). For the default target SDK 35, install SDK platform `android-35` and build-tools
 `36.0.0`. Change `target_sdk` (34 or later) and `build_tools_version` in the options to select
 other installed versions. SDK lookup uses `ANDROID_HOME`, then `ANDROID_SDK_ROOT`, then `~/Android/Sdk`.
 The NDK still follows the native Android lookup above. The SDL glue uses Java 11 bytecode and
-compiles against the selected Android platform JAR. The `test` and `cross` steps run without
-the JDK, Android platform JAR or build-tools.
+compiles against the selected Android platform JAR. Set `native_step` to a build step to compile
+both APK libraries with only the NDK. The `test`, `consumer` and `cross` steps run without the
+JDK, Android platform JAR or build-tools.
 
 ```zig
 const apk = host.addAndroidApk(b, dep, .{
-    .create_game = mobileGame,
+    .create_game = apkGame,
     .assets = b.path("assets"),
     .identity = .{
         .application_id = "dev.example.game",
@@ -441,7 +469,7 @@ const apk = host.addAndroidApk(b, dep, .{
 b.step("apk", "Build the Android APK").dependOn(&b.addInstallFile(apk, "game.apk").step);
 ```
 
-See the [consumer build](../host/tests/consumer/build.zig) for the `mobileGame` callback. Icon
+See the [consumer build](../host/tests/consumer/build.zig) for the `apkGame` callback. Icon
 paths are relative to the game's build root or absolute. Supply density-specific PNGs.
 The manifest enables hardware acceleration and the game category, and uses portrait orientation
 by default. Android version codes are positive integers up to 2,147,483,647.
@@ -516,11 +544,11 @@ array layers share a texture binding.
 `adb logcat -v raw -s GabKitStress` shows the phase rows, drawer profiles, SDL calls by drawer
 stage, and the full Markdown table. Calls on other threads and beyond the drawer use the
 `outside` bucket.
-The panel and each phase's last sample report SDL live bytes using the native allocator's usable
-sizes. Allocation calls and requested bytes count malloc, calloc and realloc calls, while live bytes
-track successful allocations after frees and reallocations since hook installation in the native
-app's pre-init. Early SDL JNI startup allocations predate that hook. Vulkan
-driver, JNI and other libc allocations can contribute to process memory separately.
+The panel and each phase's last sample report the change in SDL live bytes relative to hook
+installation in the native app's pre-init, using the native allocator's usable sizes. Freeing
+an early SDL JNI allocation can reduce the total below zero. Allocation calls and requested bytes
+count malloc, calloc and realloc calls. Vulkan driver, JNI and other libc allocations can
+contribute to process memory separately.
 
 Set `debug.gabkit.textstress.mode` to `scroll`, `slide`, `fade`, or `tint` to repeat that phase using
 standard SDF. Append `-cpu` (for example, `scroll-cpu`) for the matching CPU path. Restart the app
@@ -535,10 +563,11 @@ adb shell am start -n dev.gabkit.textstress/.MainActivity
 adb logcat -v raw -s GabKitStress
 ```
 
-Soak runs standard SDF Fill and exits after 600 active seconds after warm-up. It logs at the start
-of measurement and every 30 seconds with SDL live bytes, total SDL allocation calls and their
-stage counts, Bionic `mallinfo2().uordblks`, and resident bytes from `/proc/self/statm`
-using the device page size. Restore the normal cycle with
+Soak runs standard SDF Fill and exits after 600 active seconds after warm-up. A viewport change
+logs a re-warm and preserves elapsed active time and the next sample time. The soak logs SDL
+live bytes, total SDL allocation calls and their stage counts, Bionic `mallinfo2().uordblks`, and
+RSS at the start of measurement and every 30 seconds. RSS uses `/proc/self/statm` and the device
+page size. Restore the normal cycle with
 `adb shell setprop debug.gabkit.textstress.mode cycle`.
 
 #### SDL 3.4.20 allocation candidates
@@ -566,6 +595,11 @@ From `host/tests/consumer`:
 zig build apk                         # zig-out/dev.gabkit.consumer.apk
 zig build android-smoke
 ```
+
+To exercise Share on an emulator or device, install the consumer APK, run
+`adb shell setprop debug.gabkit.share 1`, and cold-launch `dev.gabkit.consumer/.MainActivity`.
+The chooser receives the pending crash report or a fixed test message. Set
+`debug.gabkit.share` to `0` to disable the startup request.
 
 Any game can register the same step and supply its launch activity and startup log markers.
 
@@ -606,3 +640,4 @@ timed out. Arm64 devices and real-device Vulkan drivers remain unverified.
 iOS SDL is not built yet. If `IOS_SDKROOT` points to an iPhoneOS SDK, the host cross step can compile the
 arm64 Zig callback archive with target-native SDL header translation. This is a compile check. Device
 linkage would also need an iOS SDL build and the C main-callback shim. iOS packaging is deferred.
+The host has no UIKit share bridge yet.

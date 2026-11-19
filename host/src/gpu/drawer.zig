@@ -1,4 +1,6 @@
 const std = @import("std");
+const builtin = @import("builtin");
+const hash = @import("gk_hash");
 const host = @import("../../root.zig");
 const sdl = host.sdl;
 const ui = host.ui;
@@ -56,7 +58,8 @@ pub const UiLayer = struct {
     canvas_scale: f32 = 1,
     /// In the first layer, reuse geometry while this revision and the layer's slice identities
     /// match. Change the revision whenever command, texture table or filter contents change,
-    /// including when repurposing the same backing storage. Null always prepares fresh geometry.
+    /// including when repurposing the same backing storage. A missed bump can draw stale geometry
+    /// or bind a released texture. Null always prepares fresh geometry.
     revision: ?u64 = null,
 };
 
@@ -196,6 +199,24 @@ const RenderPass = struct {
     end_run: usize = 0,
 };
 
+const check_revision = builtin.mode == .debug or builtin.mode == .safe;
+
+fn uiFingerprint(layer: UiLayer) u64 {
+    var h: hash.Fnv64 = .{};
+    hash.hashValue(&h, layer.commands);
+    for (layer.textures) |entry| {
+        h.boolean(entry != null);
+        if (entry) |texture| {
+            h.int(@intFromPtr(texture.handle));
+            h.int(texture.width);
+            h.int(texture.height);
+            h.int(@intFromPtr(texture.owner));
+        }
+    }
+    hash.hashValue(&h, layer.filters);
+    return h.final();
+}
+
 const Prefix = struct {
     layer: UiLayer,
     width: u32,
@@ -203,6 +224,7 @@ const Prefix = struct {
     linear: bool,
     sdf_spread: f32,
     sdf_scale_override: ?f32,
+    fingerprint: if (check_revision) u64 else void,
     quad_capacity: usize,
     vertices: usize,
     runs: usize,
@@ -441,6 +463,7 @@ pub const Drawer = struct {
                 .linear = drawer.options.linear,
                 .sdf_spread = drawer.options.sdf_spread,
                 .sdf_scale_override = drawer.options.sdf_scale_override,
+                .fingerprint = if (check_revision) uiFingerprint(display) else {},
                 .quad_capacity = head_quads,
                 .vertices = drawer.batch.used,
                 .runs = runs,
@@ -868,7 +891,11 @@ pub const Drawer = struct {
         errdefer for (&drawer.arrays) |*array| array.rollback();
         try drawer.ensureAtlasTextures();
         if (drawer.prefix) |prefix| {
-            if (head == null or !prefix.matches(head.?, target, drawer.options)) drawer.prefix = null;
+            if (head == null or !prefix.matches(head.?, target, drawer.options)) {
+                drawer.prefix = null;
+            } else if (check_revision and prefix.fingerprint != uiFingerprint(head.?)) {
+                @panic("UiLayer contents changed without advancing revision");
+            }
         }
         const head_quads = if (drawer.prefix) |prefix|
             prefix.quad_capacity
