@@ -150,31 +150,101 @@ and HIDAPI are disabled. SDL's no-op HID JNI registrations keep the Java glue co
 outputs are linked with 16 KiB ELF load alignment. The cross build defaults to ReleaseSafe and strips the
 libraries. Root `-Dcross-optimize` and `-Dcross-strip` also configure the host cross build.
 
-The Android host has yet to run on a device or emulator. The verification environment lacks `javac`,
-so no APK was built. The lifecycle path, Vulkan probe, JNI glue and reduced SDL configuration have
-compile and link verification only.
-
 A consumer declares a path or package dependency on `gabkit_host`, passes its own `target` and
 `optimize` to `b.dependency`, and uses the resulting `gk_host` module. The target-configured shaped
-text engine is available as `gk_host.text`. On Android, pass the configured
-host module and the game root exporting SDL callbacks to `addMobileApp(b, host_module, game)` from the
-host build script. It returns a shared-library compile step for `libmain.so`. The
-[consumer fixture](../host/tests/consumer/build.zig) builds the mobile example this way, including its
-bundled-font title. Run `zig build consumer`
-in `host/` to build the native executable and both Android libraries. The host cross step runs the
-same fixture.
+text engine is available as `gk_host.text`. On Android, pass the configured host module and the
+game root exporting SDL callbacks to `addMobileApp(b, host_module, game)` for a standalone
+`libmain.so` compile step. Run `zig build consumer` in `host/` to build the fixture natively and
+for both Android ABIs. The host cross step runs the same fixture.
+
+### Android APK
+
+Use `host.addAndroidApk(b, dep, options)` for an installable APK. Its game callback runs once per
+ABI and returns the game module for the supplied target and optimization mode. The helper
+adds the `gk_host` import and uses `addMobileApp` to statically link SDL into each `libmain.so`.
+The generated `<application_id>.MainActivity` subclasses the pinned SDL Java activity and loads
+`main`. The APK bundles DEX and both native libraries. The libraries are stored with 16 KiB
+alignment and Android loads them directly from the APK.
+
+APK steps require JDK 17 or newer (`java`, `javac`, `jar`, and `keytool` for debug signing) and
+Python 3 on PATH. For the default target SDK 35, install SDK platform `android-35` and build-tools
+`36.0.0`. Change `target_sdk` (34 or later) and `build_tools_version` in the options to select
+other installed versions. SDK lookup uses `ANDROID_HOME`, then `ANDROID_SDK_ROOT`, then `~/Android/Sdk`.
+The NDK still follows the native Android lookup above. The SDL glue uses Java 8 bytecode and
+compiles against the selected Android platform JAR. The `test` and `cross` steps run without
+the JDK, Android platform JAR or build-tools.
+
+```zig
+const apk = host.addAndroidApk(b, dep, .{
+    .create_game = mobileGame,
+    .identity = .{
+        .application_id = "dev.example.game",
+        .label = "Example Game",
+        .version_code = 1,
+        .version_name = "1.0",
+        .min_sdk = 29,
+        .target_sdk = 35,
+        .orientation = .portrait,
+        .icons = &.{
+            .{ .density = .mdpi, .path = "icons/mdpi.png" },
+            .{ .density = .xhdpi, .path = "icons/xhdpi.png" },
+        },
+        .permissions = &.{"android.permission.VIBRATE"},
+    },
+});
+b.step("apk", "Build the Android APK").dependOn(&b.addInstallFile(apk, "game.apk").step);
+```
+
+See the [consumer build](../host/tests/consumer/build.zig) for the `mobileGame` callback. Icon
+paths are relative to the game's build root or absolute. Supply density-specific PNGs.
+The manifest enables hardware acceleration and the game category, and uses portrait orientation
+by default. Android version codes are positive integers up to 2,147,483,647.
+
+Debug signing creates a machine-local key at `gabkit-android/debug.keystore` under the Zig global
+cache. The same key is reused across local build caches. Set `.identity.signing` for a release:
+
+```zig
+.signing = .{ .release = .{
+    .keystore = b.graph.cwdRelativePath("/path/to/release.jks"),
+    .alias = "release",
+    .store_password = .{ .env = "GAME_STORE_PASSWORD" },
+    .key_password = .{ .file = b.graph.cwdRelativePath("/path/to/key-password.txt") },
+} },
+```
+
+Both password options accept an environment variable name or a password-file path. Omit
+`key_password` when the store password also unlocks the key. Keep the keystore and any password
+files outside source control. To upgrade a previous release in place, use the same application
+ID and signing key and increase the version code. For example, a migration from MonoGame can
+carry over the original application ID and release keystore. The helper emits APK Signature
+Scheme v2 and v3 signatures. Android App Bundle (AAB) support is deferred.
+
+### Android emulator smoke
+
+From `host/tests/consumer`:
+
+```sh
+zig build apk                         # zig-out/dev.gabkit.consumer.apk
+zig build android-smoke
+```
+
+The smoke step also requires Android command-line tools (`cmdline-tools/latest/bin/avdmanager`),
+platform-tools (`adb`), the emulator, an installed API 34 Google APIs x86_64 system image,
+CPU virtualization support, and loopback sockets. It creates its AVD under the local Zig cache
+and uses a private adb server and emulator port pair. Each run starts from fresh guest data.
+It tries `swiftshader_indirect` and `host`, records available Vulkan versions, and requires one
+backend to complete the first-frame, HOME, relaunch, resumed-frame, and crash checks. Any backend
+that submits a first frame must complete the lifecycle checks. Screenshots, logcat, and emulator
+output go under `host/artifacts/android-smoke/<gpu>/`. The callback sample
+is self-contained. The desktop Forge example requires external scene and font assets.
+
+The consumer APK has been built and verified for both ABIs, including APK signatures and 16 KiB
+alignment. AVD creation succeeded in the verification sandbox. Loopback sockets were denied and
+`/dev/kvm` was absent, so Android installation, graphics, and lifecycle are awaiting an emulator
+or device run.
+
+### iOS
 
 iOS SDL is not built yet. If `IOS_SDKROOT` points to an iPhoneOS SDK, the host cross step can compile the
 arm64 Zig callback archive with target-native SDL header translation. This is a compile check. Device
 linkage would also need an iOS SDL build and the C main-callback shim. iOS packaging is deferred.
-
-With a JDK on PATH, package the demo using the SDL Java glue installed by the build.
-
-```sh
-cd host
-zig build cross android-java
-scripts/package-apk.sh "$HOME/Android/Sdk" 36.0.0 35 artifacts/h1/gabkit-host.apk
-```
-
-The script compiles the Java sources, runs D8, packages and aligns both ABI libraries, and verifies the signed
-debug APK. It requires the Android SDK platform and build-tools, plus `javac`, `jar`, `keytool` and `zip`.

@@ -1,0 +1,339 @@
+const std = @import("std");
+const Build = std.Build;
+const Path = Build.LazyPath;
+const Run = Build.Step.Run;
+
+pub const Options = struct {
+    identity: Identity,
+    optimize: std.builtin.OptimizeMode = .safe,
+    build_tools_version: []const u8 = "36.0.0",
+    create_game: *const fn (*Build, *Build.Dependency, Build.ResolvedTarget, std.builtin.OptimizeMode) *Build.Module,
+};
+
+pub const Identity = struct {
+    application_id: []const u8,
+    label: []const u8,
+    version_code: u32,
+    version_name: []const u8,
+    min_sdk: u32 = 29,
+    target_sdk: u32 = 35,
+    orientation: enum { portrait, landscape, sensorPortrait, sensorLandscape, unspecified } = .portrait,
+    icons: []const Icon,
+    permissions: []const []const u8 = &.{},
+    signing: union(enum) {
+        debug,
+        release: struct {
+            keystore: Path,
+            alias: []const u8,
+            store_password: Password,
+            key_password: ?Password = null,
+        },
+    } = .debug,
+};
+
+pub const Icon = struct {
+    density: enum { ldpi, mdpi, hdpi, xhdpi, xxhdpi, xxxhdpi },
+    path: []const u8,
+};
+
+pub const Password = union(enum) {
+    env: []const u8,
+    file: Path,
+};
+
+pub fn sdkRoot(b: *Build) []const u8 {
+    return b.graph.environ_map.get("ANDROID_HOME") orelse
+        b.graph.environ_map.get("ANDROID_SDK_ROOT") orelse
+        b.fmt("{s}/Android/Sdk", .{b.graph.environ_map.get("HOME") orelse "."});
+}
+
+pub const Sdk = struct {
+    android_jar: Path,
+    aapt2: []const u8,
+    d8: Path,
+    zipalign: []const u8,
+    apksigner: Path,
+    java: []const u8,
+    javac: []const u8,
+    jar: []const u8,
+    python: []const u8,
+    keytool: ?[]const u8,
+
+    pub fn init(b: *Build, options: Options) union(enum) { found: Sdk, missing: []const u8 } {
+        const root = sdkRoot(b);
+        const platform = b.fmt("{s}/platforms/android-{d}/android.jar", .{ root, options.identity.target_sdk });
+        const tools = b.pathJoin(&.{ root, "build-tools", options.build_tools_version });
+        const exe = if (b.graph.host.result.os.tag == .windows) ".exe" else "";
+        const aapt2 = b.fmt("{s}/aapt2{s}", .{ tools, exe });
+        const zipalign = b.fmt("{s}/zipalign{s}", .{ tools, exe });
+        const d8 = b.pathJoin(&.{ tools, "lib", "d8.jar" });
+        const apksigner = b.pathJoin(&.{ tools, "lib", "apksigner.jar" });
+        for ([_][]const u8{ platform, d8, apksigner, aapt2, zipalign }) |file| {
+            if (!isFile(b, file)) return .{ .missing = b.fmt("Android APK requires {s}", .{file}) };
+        }
+        var sdk: Sdk = .{
+            .android_jar = b.graph.cwdRelativePath(platform),
+            .aapt2 = aapt2,
+            .d8 = b.graph.cwdRelativePath(d8),
+            .zipalign = zipalign,
+            .apksigner = b.graph.cwdRelativePath(apksigner),
+            .java = undefined,
+            .javac = undefined,
+            .jar = undefined,
+            .python = undefined,
+            .keytool = null,
+        };
+        inline for (.{ "java", "javac", "jar" }) |name| {
+            @field(sdk, name) = b.findProgram(.{ .names = &.{name} }) orelse
+                return .{ .missing = "Android APK requires a JDK with " ++ name ++ " on PATH" };
+        }
+        if (options.identity.signing == .debug) {
+            sdk.keytool = b.findProgram(.{ .names = &.{"keytool"} }) orelse
+                return .{ .missing = "Android debug signing requires keytool on PATH" };
+        }
+        sdk.python = b.findProgram(.{ .names = &.{"python3"} }) orelse
+            return .{ .missing = "Android APK requires python3 on PATH" };
+        return .{ .found = sdk };
+    }
+};
+
+fn isFile(b: *Build, path: []const u8) bool {
+    b.graph.poisonCache();
+    const stat = std.Io.Dir.cwd().statFile(b.graph.io, path, .{}) catch return false;
+    return stat.kind == .file;
+}
+
+pub fn validate(b: *Build, id: Identity) ?[]const u8 {
+    if (!validApplicationId(id.application_id)) return "Android APK application_id must have two or more valid Java package segments";
+    if (id.version_code == 0 or id.version_code > std.math.maxInt(i32)) return "Android APK version_code must be in 1...2147483647";
+    if (id.min_sdk < 29 or id.target_sdk < id.min_sdk) return "Android APK requires target_sdk >= min_sdk >= 29";
+    if (id.target_sdk < 34) return "Android APK requires target_sdk >= 34 for the SDL activity manifest";
+    if (id.icons.len == 0) return "Android APK requires at least one density-specific PNG icon";
+    var densities: std.EnumSet(@FieldType(Icon, "density")) = .empty;
+    for (id.icons) |icon| {
+        if (densities.contains(icon.density)) return b.fmt("Duplicate Android icon density: {t}", .{icon.density});
+        densities.insert(icon.density);
+        const path = if (std.fs.path.isAbsolute(icon.path))
+            icon.path
+        else
+            b.root.joinString(b.allocator, icon.path) catch @panic("out of memory");
+        if (!std.mem.endsWith(u8, icon.path, ".png") or !isFile(b, path)) {
+            return b.fmt("Android APK requires an existing PNG icon: {s}", .{path});
+        }
+    }
+    return null;
+}
+
+fn validApplicationId(id: []const u8) bool {
+    if (std.mem.indexOfScalar(u8, id, '.') == null) return false;
+    var segments = std.mem.splitScalar(u8, id, '.');
+    while (segments.next()) |segment| {
+        if (segment.len == 0 or !std.ascii.isAlphabetic(segment[0])) return false;
+        for (segment[1..]) |c| {
+            if (!std.ascii.isAlphanumeric(c) and c != '_') return false;
+        }
+        const keywords = "abstract assert boolean break byte case catch char class const continue default do double else enum extends final finally float for goto if implements import instanceof int interface long native new package private protected public return short static strictfp super switch synchronized this throw throws transient try void volatile while true false null";
+        var reserved = std.mem.tokenizeScalar(u8, keywords, ' ');
+        while (reserved.next()) |keyword| {
+            if (std.mem.eql(u8, segment, keyword)) return false;
+        }
+    }
+    return true;
+}
+
+pub fn failed(b: *Build, message: []const u8) Path {
+    const files = b.addWriteFiles();
+    files.step.dependOn(&b.addFail(message).step);
+    return files.add("unavailable.apk", "");
+}
+
+pub fn package(b: *Build, dep: *Build.Dependency, sdl: *Build.Dependency, sdk: Sdk, id: Identity, libs: [2]Path) Path {
+    const activity = b.addWriteFiles().add("MainActivity.java", b.fmt(
+        \\package {s};
+        \\public final class MainActivity extends org.libsdl.app.SDLActivity {{
+        \\    @Override
+        \\    protected String[] getLibraries() {{
+        \\        return new String[] {{ "main" }};
+        \\    }}
+        \\}}
+    , .{id.application_id}));
+    const src_manifest = b.addWriteFiles().add("AndroidManifest.xml", manifest(b, id));
+    const res = b.addWriteFiles();
+    _ = res.add("res/values/strings.xml", b.fmt(
+        \\<resources>
+        \\  <string name="gk_app_label">"{s}"</string>
+        \\  <string name="gk_version_name">"{s}"</string>
+        \\</resources>
+    , .{ escape(b, id.label, true), escape(b, id.version_name, true) }));
+    for (id.icons) |icon| {
+        const path = if (std.fs.path.isAbsolute(icon.path)) b.graph.cwdRelativePath(icon.path) else b.path(icon.path);
+        _ = res.addCopyFile(path, b.fmt("res/mipmap-{t}/gk_launcher.png", .{icon.density}));
+    }
+
+    const javac = command(b, sdk.javac);
+    // SDL's glue uses Java 8 language features. Android APIs come from the target platform jar.
+    javac.addArgs(&.{ "-J-XX:-UsePerfData", "--release", "8", "-encoding", "UTF-8", "-classpath" });
+    javac.addFileArg(sdk.android_jar);
+    javac.addArg("-d");
+    const classes = javac.addOutputDirectoryArg("classes");
+    javac.addFileArg(activity);
+    for ([_][]const u8{
+        "HIDDevice",       "HIDDeviceBLESteamController", "HIDDeviceManager", "HIDDeviceUSB",       "SDL",              "SDLActivity",
+        "SDLAudioManager", "SDLControllerManager",        "SDLDummyEdit",     "SDLInputConnection", "SDLSensorManager", "SDLSurface",
+    }) |name| {
+        javac.addFileArg(sdl.path(b.fmt("android-project/app/src/main/java/org/libsdl/app/{s}.java", .{name})));
+    }
+
+    const jar = command(b, sdk.jar);
+    jar.addArgs(&.{ "-J-XX:-UsePerfData", "--create", "--date=1980-01-01T00:00:02Z", "--file" });
+    const classes_jar = jar.addOutputFileArg("classes.jar");
+    jar.addArg("-C");
+    jar.addDirectoryArg(classes);
+    jar.addArg(".");
+
+    const d8 = javaTool(b, sdk.java, sdk.d8, "com.android.tools.r8.D8");
+    d8.addArgs(&.{ "--min-api", b.fmt("{d}", .{id.min_sdk}), "--lib" });
+    d8.addFileArg(sdk.android_jar);
+    d8.addArg("--output");
+    const dex = d8.addOutputFileArg("dex.zip");
+    d8.addFileArg(classes_jar);
+
+    const compile = command(b, sdk.aapt2);
+    compile.addArgs(&.{ "compile", "--dir" });
+    compile.addDirectoryArg(res.getDirectory().path(b, "res"));
+    compile.addArg("-o");
+    const resources = compile.addOutputFileArg("resources.zip");
+
+    const link = command(b, sdk.aapt2);
+    link.addArgs(&.{ "link", "-I" });
+    link.addFileArg(sdk.android_jar);
+    link.addArg("--manifest");
+    link.addFileArg(src_manifest);
+    link.addArg("-o");
+    const base = link.addOutputFileArg("base.apk");
+    link.addFileArg(resources);
+
+    const pack = pythonTool(b, dep, sdk.python, "pack");
+    const unaligned = pack.addOutputFileArg("unaligned.apk");
+    pack.addFileArg(base);
+    pack.addFileArg(dex);
+    for (libs) |lib| pack.addFileArg(lib);
+
+    const align_apk = command(b, sdk.zipalign);
+    align_apk.addArgs(&.{ "-P", "16", "4" });
+    align_apk.addFileArg(unaligned);
+    const aligned = align_apk.addOutputFileArg("aligned.apk");
+
+    const sign = javaTool(b, sdk.java, sdk.apksigner, "com.android.apksigner.ApkSignerTool");
+    sign.addArg("sign");
+    switch (id.signing) {
+        .debug => {
+            const key = pythonTool(b, dep, sdk.python, "debug-key");
+            const cached_key = key.addOutputFileArg("debug.keystore");
+            key.addDirectoryArg2(b.graph.path(.global_cache, "gabkit-android"), .{ .make_absolute = true });
+            key.addFileArg2(b.graph.cwdRelativePath(sdk.keytool.?), .{ .make_absolute = true });
+            sign.addArg("--ks");
+            sign.addFileArg(cached_key);
+            sign.addArgs(&.{ "--ks-key-alias", "androiddebugkey", "--ks-pass", "pass:android", "--key-pass", "pass:android" });
+        },
+        .release => |release| {
+            sign.addArg("--ks");
+            sign.addFileArg(release.keystore);
+            sign.addArgs(&.{ "--ks-key-alias", release.alias, "--ks-pass" });
+            addPassword(b, sign, release.store_password);
+            if (release.key_password) |password| {
+                sign.addArg("--key-pass");
+                addPassword(b, sign, password);
+            }
+        },
+    }
+    sign.addArgs(&.{
+        "--v1-signing-enabled", "false", "--v2-signing-enabled", "true",
+        "--v3-signing-enabled", "true",  "--v4-signing-enabled", "false",
+        "--out",
+    });
+    const apk = sign.addOutputFileArg(b.fmt("{s}.apk", .{id.application_id}));
+    sign.addFileArg(aligned);
+    return apk;
+}
+
+fn command(b: *Build, executable: []const u8) *Run {
+    const run = b.addSystemCommand(&.{executable});
+    run.addFileInput(b.graph.cwdRelativePath(executable));
+    return run;
+}
+
+fn javaTool(b: *Build, java: []const u8, jar: Path, main: []const u8) *Run {
+    const run = command(b, java);
+    run.addArgs(&.{ "-XX:-UsePerfData", "--enable-native-access=ALL-UNNAMED" });
+    run.addDirectoryArg2(.cache_root, .{ .prefix = "-Djava.io.tmpdir=", .make_absolute = true });
+    run.addArg("-cp");
+    run.addFileArg(jar);
+    run.addArg(main);
+    return run;
+}
+
+fn pythonTool(b: *Build, dep: *Build.Dependency, python: []const u8, action: []const u8) *Run {
+    const run = command(b, python);
+    run.addFileArg(dep.path("scripts/android-apk.py"));
+    run.addArg(action);
+    return run;
+}
+
+fn addPassword(b: *Build, run: *Run, password: Password) void {
+    switch (password) {
+        .env => |name| run.addArg(b.fmt("env:{s}", .{name})),
+        .file => |path| run.addPrefixedFileArg("file:", path),
+    }
+}
+
+fn manifest(b: *Build, id: Identity) []const u8 {
+    var permissions: std.ArrayList(u8) = .empty;
+    for (id.permissions) |permission| {
+        permissions.appendSlice(b.allocator, b.fmt("    <uses-permission android:name=\"{s}\" />\n", .{
+            escape(b, permission, false),
+        })) catch @panic("out of memory");
+    }
+    return b.fmt(
+        \\<?xml version="1.0" encoding="utf-8"?>
+        \\<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+        \\    package="{s}" android:versionCode="{d}" android:versionName="@string/gk_version_name">
+        \\    <uses-sdk android:minSdkVersion="{d}" android:targetSdkVersion="{d}" />
+        \\    <uses-feature android:name="android.hardware.vulkan.version"
+        \\        android:version="0x00401000" android:required="true" />
+        \\    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+        \\{s}    <application android:label="@string/gk_app_label" android:icon="@mipmap/gk_launcher"
+        \\        android:extractNativeLibs="false" android:hardwareAccelerated="true" android:isGame="true" android:appCategory="game"
+        \\        android:enableOnBackInvokedCallback="false"
+        \\        android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
+        \\        <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleInstance"
+        \\            android:configChanges="layoutDirection|locale|grammaticalGender|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|density"
+        \\            android:screenOrientation="{t}">
+        \\            <intent-filter>
+        \\                <action android:name="android.intent.action.MAIN" />
+        \\                <category android:name="android.intent.category.LAUNCHER" />
+        \\            </intent-filter>
+        \\        </activity>
+        \\    </application>
+        \\</manifest>
+    , .{ id.application_id, id.version_code, id.min_sdk, id.target_sdk, permissions.items, id.orientation });
+}
+
+fn escape(b: *Build, raw: []const u8, resource: bool) []const u8 {
+    var escaped: std.ArrayList(u8) = .empty;
+    for (raw) |byte| {
+        const replacement: []const u8 = switch (byte) {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '"' => if (resource) "\\&quot;" else "&quot;",
+            '\\' => if (resource) "\\\\" else "\\",
+            '\n' => if (resource) "\\n" else "&#10;",
+            '\r' => if (resource) "\\r" else "&#13;",
+            '\t' => if (resource) "\\t" else "&#9;",
+            else => &.{byte},
+        };
+        escaped.appendSlice(b.allocator, replacement) catch @panic("out of memory");
+    }
+    return escaped.items;
+}
