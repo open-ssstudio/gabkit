@@ -1,0 +1,131 @@
+# UI blob v1 (`GKUI`)
+
+GabKit UI uses one `*.ui.zon` per screen or component. `ui-bake` validates a project and writes one
+`*.uib`. Source of truth: `ui/src/schema.zig`, `zon.zig`, `bake.zig`, and `uib.zig`.
+
+## Source
+
+Canonical ZON uses declaration order for record fields, preserves map-entry and list order, and
+ends with a newline. It omits fields equal to their defaults by content and retains explicitly
+authored defaults on nodes with state selections. The reader rejects nesting
+deeper than 256 braces, unknown fields, wrong value kinds, and duplicate map or record keys. Diagnostics
+identify the file, line, column, and field path. The baker continues validation across the documents
+it can parse. See [UI stack §3](../ui-stack.md#3-source-format-uizon) for a component example.
+
+- Override keys and exposure addresses use `path.property`, split at the last dot. A bare
+  property addresses the scope root. Paths use `/` between case-sensitive node names. Node names
+  cannot contain `/` or `.`. The scope is the document for exposures and state patches, and the
+  instance or extended root for overrides.
+- Overrides map addresses to values, such as `.@"Label.h" = 48`. Exposures map public names
+  to address strings, such as `.label = "Label.text"`. A categorized state exposure uses
+  `.{ "path.state", "category" }`. An uncategorized state exposure uses a plain address string.
+- States map categories to state names and each state to an ordered tuple of patches.
+  A patch is `.{ "path", .property, value }` and `""` addresses the scope root.
+  A state selection value is a category-to-state map, such as `.{ .button = "pressed", .size = "large" }`.
+  Use the map as a node's `.state` field, a bare or qualified `state` override value, or the third
+  item of a state patch, such as `.{ "Buy", .state, .{ .button = "pressed" } }`. Use the
+  reserved key `.none` for the uncategorized group in declarations and selections.
+  Each target path can select at most one state per category in an override scope or state patch list.
+  A node's `.state` field shares the override scope and comes before its overrides.
+- A property has the same value syntax in node fields, overrides, and patches. Sizes are bare pixel
+  numbers, `.fit`, `.fill`, `.{ .fill = weight }`, `.{ .percent = amount }`,
+  `.{ .aspect = multiplier }`, or `.{ .texture_aspect = multiplier }`. Text is a plain string
+  or `.{ .key = "catalog.key" }`. Use `null` to clear optional bounds, regions, or font file references.
+
+- An instance or extended root inherits its prototype's properties, children and categories. Set inherited
+  properties through `overrides`. Additional children follow inherited children at the destination in
+  declaration order. A child with `mount` attaches to an inherited parent at that path, relative to the
+  child's declaring parent. The baker checks instance/extends DAGs, mount targets, child name collisions,
+  and categories declared by both a component and one of its bases.
+- Percentages use 100 for a full extent. The pivot uses fractions from start/top, padding is symmetric
+  horizontal/vertical, and a sprite or nine-slice can specify an optional four-integer PNG region. An empty
+  texture path hides the renderable. `texture_aspect` multiplies the source aspect on width and its
+  reciprocal on height. Bounds must be ordered. A region must fit its PNG, and twice the nine-slice
+  border must fit the smaller extent of the region or full PNG. These checks include the effective
+  values after applying an override or a state patch list.
+- `asset_root` defaults to `.` relative to the supplied bake project directory. Texture and font references
+  use paths relative to that asset directory. Parent segments are allowed for shared or imported assets.
+  The baker checks PNG signatures and IHDR dimensions, checks that explicit font files exist, and rebases
+  and normalizes the stored paths relative to the bake project root.
+  The palette is a JSON object of token to six-digit RGB hex, with an optional leading `#`. Direct tints use
+  `#RRGGBB`. Baked tints are uppercase hex. Style names and localization keys belong to host catalogs,
+  which U1 leaves as names. An optional font file retains the source asset reference for migration.
+- The Gum importer records the original project directory relative to its output directory and references
+  existing assets there. It preserves component references and declared state assignments. Gum-only
+  properties and approximate combinations are listed in `import-report.txt`. This includes default state
+  selections evaluated into properties and reparenting that falls outside the source hierarchy model.
+  The report also lists the generated style names and associated files. A repeat import updates the
+  matching files and reports stale ZON paths for the caller to resolve.
+
+## Binary
+
+Little-endian. All offsets are bytes from the start of the blob unless stated otherwise. The writer returns an
+8-byte-aligned buffer. Records start at 8-byte alignment and each encoded word starts at a multiple of 4; the
+reader uses byte reads and also accepts buffers at an unaligned address. There is no platform struct padding.
+The buffer must outlive the model. Decoding allocates typed record arrays in the caller's arena and borrows the
+strings directly from the byte buffer. Decoding takes a separate allocator for temporary memory and
+releases that memory before returning.
+
+```text
+0      [4]u8  magic "GKUI"
+4      u16    format_version = 1
+6      u16    header_size = 32
+8      u64    content_hash     XxHash3-64 (seed 0) over bytes [16 .. total_size)
+16     u32    total_size       must equal byte length
+20     u32    pool_off         4-aligned, immediately after the record stream
+24     u64    schema_id        XxHash3-64 (seed 0) of the encoded model type signature
+32 ... records
+pool_off ... interned UTF-8 string bytes
+```
+
+```text
+records  := slice(texture) slice(document) slice(node)
+texture  := str(path) u32(width) u32(height)
+document := str(name) enum(kind) optional(canvas[2]) optional(base_doc_index)
+            u32(root_node_index) slice(exposure) slice(category) slice(str(behavior))
+node     := u32(subtree_end) optional(component_doc_index) node_fields
+category := str(name) slice(state)
+state    := str(name) slice(patch)
+patch    := str(node_path) enum(property) tagged(value)
+selection := str(category) str(state_name)
+exposure := str(name) str(node_path) enum(property) str(category)
+str      := u32(pool_relative_offset) u32(byte_length)
+```
+
+- Each `slice` is a u32 item count followed by the items. Each `optional` is a u32 0 or 1 followed by the
+  payload when set. Scalars, booleans (0 or 1), enum ordinals and union tags are u32 words. Floats are IEEE
+  754 binary32 bit patterns. Arrays store their fixed number of elements consecutively. A tagged union stores
+  its tag followed by its payload, with no additional bytes for a void payload. A state value is a slice
+  of selections, as is the node's `state` field. The uncategorized group has an empty category string.
+- `node_fields` follows `schema.Node` declaration order, skipping `instance` and `children` (the record
+  header and the pre-order node ranges describe both). All nested structs and tagged unions likewise follow
+  declaration order in `schema.zig`. The `authored_defaults` word uses property ordinals as bit positions
+  to preserve explicitly written default values on nodes with state selections. Changes to the
+  published format's encoded order, tags, or types require a binary version change. The schema ID hashes a compile-time signature of encoded field names, types,
+  and order, and enum and union tags with their numeric values. A hash-valid blob with a different
+  schema ID returns `SchemaMismatch`.
+- Documents are sorted by UTF-8 name bytes. Each document's local nodes occupy one contiguous pre-order range.
+  `subtree_end` is the exclusive end index of the node and its local descendants, so the next sibling is
+  at that index. The base and component references are document indices. Reusable component nodes are
+  stored once. Property addresses have been checked in this graph and retain their interned path and
+  typed property for instantiation.
+- Textures are ordered by first reference during validation in the sorted project. Sprite, nine-slice and property
+  assignments share the interned texture path with the table entry. All strings are deduplicated in
+  first-use order. Each distinct nonempty string occupies a contiguous, non-overlapping range. An empty
+  string is `{0,0}`, and strings have no terminators.
+
+The reader checks the schema ID, content hash, record and string extents, discriminants, booleans,
+finite floats, required strings, patch value types, texture table membership and dimensions,
+pre-order subtree ranges, and base/instance references and cycles. It checks property and state
+addresses against the stored graph, and validates bounds and texture regions and borders on nodes
+and on the values affected by each patch list. Selections in node fields and overrides contribute to defaults.
+Matching Gum, each assignment list applies state selections in authored order before applying its
+ordinary writes in authored order. Later selections win over earlier selections, and ordinary writes
+win over all selections in the list. The canonical writer preserves selection order. A `.gap` patch
+requires a stack at that point in the list. Cyclic selections and excessive expansion fail validation. Both tools bound graph work
+by decoded size, counting the record stream, header, and the full length of every string reference.
+State expansion also has a budget of 64 times the authored assignment work, with a minimum of
+4,000,000 work units. The reader reports `ValidationLimit` when a budget is exceeded. Slice counts must fit the
+remaining record bytes at the minimum encoded size of their item type. With `--verify`,
+`ui-bake` checks each source file against its canonical writer and checks that decoding and
+re-encoding the binary reproduces the bytes.

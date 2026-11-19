@@ -293,7 +293,8 @@ Each control captures one pointer at a time. Input timing comes from GabKit's `u
 
 ## Verification
 
-All Zig; `zig build test` in `gum/` runs every step.
+Run `zig build test` in `gum/` for the Zig checks. Standalone Gum builds enable the renderer by default.
+Use `-Drenderer=false` for a core-only build that skips the lazy raylib dependency. Embedders opt in with `-Drenderer=true`.
 
 - **`test-core`:** fixture tests for parsing, baking, layout, emission, states and controls, plus the real resss02
   kit button and tab bar when `-Dgum-project=<path to .gumx>` is given.

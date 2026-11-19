@@ -6,6 +6,7 @@
     .dependencies = .{
         .gabkit = .{ .path = ".." },
         .raylib = .{
+            .lazy = true,
             .url = "https://github.com/raysan5/raylib/archive/refs/tags/6.2.tar.gz",
             .hash = "raylib-6.0.0-whq8uDpYOAVcH_KyOZ0--nYF1dEsjdQ5r4e9R24UkQOi",
         },

@@ -67,13 +67,14 @@ pub fn build(b: *std.Build) void {
     // ── raylib renderer (owned by the gum-render work unit) ─────────────────────────────────
     // raylib 6.2's own build.zig supports Zig 0.17, so it is used as a package (`.platform = .glfw`, Wayland backend, X11 headers are not installed;
     // raylib 5.5's manifest does not parse on 0.17). The C API comes from `addTranslateC` on raylib.h.
-    const raylib_dep = b.dependency("raylib", .{
+    if (!(b.option(bool, "renderer", "Build the raylib renderer and its tools") orelse b.isRoot())) return;
+    const raylib_dep = b.lazyDependency("raylib", .{
         .target = target,
         .optimize = optimize,
         .raudio = false,
         .rmodels = false,
         .linux_display_backend = .Wayland,
-    });
+    }) orelse return;
     const rl_translate = b.addTranslateC(.{
         .root_source_file = b.path("render/c.h"),
         .target = target,

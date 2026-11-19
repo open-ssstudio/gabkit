@@ -1,0 +1,546 @@
+//! Source vocabulary for one GabKit UI component or screen.
+
+const std = @import("std");
+
+pub const Kind = enum {
+    /// A named reusable template.
+    component,
+    /// A top-level view.
+    screen,
+};
+
+pub const AxisSize = union(enum) {
+    /// A fixed size in reference-canvas pixels.
+    px: f32,
+    /// A percentage of the parent's content extent, with 100 representing the full extent.
+    percent: f32,
+    /// Takes available space with a weight of one.
+    fill,
+    /// Takes a weighted share of available space along a stack's main axis.
+    fill_weight: f32,
+    /// Fits measured content.
+    fit,
+    /// Multiplies the resolved size of the other axis.
+    aspect: f32,
+    /// Uses the texture aspect, inverting it for height, times this multiplier.
+    texture_aspect: f32,
+};
+
+pub const Size = struct {
+    /// Width mode.
+    w: AxisSize = .fill,
+    /// Height mode.
+    h: AxisSize = .fill,
+};
+
+pub const Limits = struct {
+    /// Width bound in pixels, if set.
+    w: ?f32 = null,
+    /// Height bound in pixels, if set.
+    h: ?f32 = null,
+};
+
+pub const Anchor = enum {
+    /// Top edge, at the inline start.
+    top_start,
+    /// Top edge, centered.
+    top,
+    /// Top edge, at the inline end.
+    top_end,
+    /// Inline start edge, centered vertically.
+    start,
+    /// Center on both axes.
+    center,
+    /// Inline end edge, centered vertically.
+    end,
+    /// Bottom edge, at the inline start.
+    bottom_start,
+    /// Bottom edge, centered.
+    bottom,
+    /// Bottom edge, at the inline end.
+    bottom_end,
+    /// Stretch between both edges.
+    stretch,
+};
+
+pub const Align = enum {
+    /// Align to the start edge.
+    start,
+    /// Center along the axis.
+    center,
+    /// Align to the end edge.
+    end,
+    /// Extend along the available axis.
+    stretch,
+    /// Distribute spare space between siblings on the main axis.
+    space_between,
+};
+
+pub const Stack = struct {
+    /// Reference-canvas pixels between participating siblings.
+    gap: f32 = 0,
+    /// Distribution along the stack's main axis.
+    align_main: Align = .start,
+    /// Alignment along the stack's cross axis.
+    align_cross: Align = .start,
+};
+
+pub const Layout = union(enum) {
+    /// Places children by anchor, pivot and offset.
+    free,
+    /// Places children along the horizontal axis.
+    row: Stack,
+    /// Places children along the vertical axis.
+    column: Stack,
+};
+
+pub const Sprite = struct {
+    /// PNG path relative to the document's asset root. Empty hides this renderable.
+    tex: []const u8 = "",
+    /// Source rectangle in PNG pixels as left, top, width and height.
+    region: ?[4]u32 = null,
+    /// RGB hex value or palette token.
+    tint: []const u8 = "#FFFFFF",
+};
+
+pub const Nine = struct {
+    /// PNG path relative to the document's asset root. Empty hides this renderable.
+    tex: []const u8 = "",
+    /// Shared width of the texture's edge strips in pixels.
+    border: f32 = 0,
+    /// Source rectangle in PNG pixels as left, top, width and height.
+    region: ?[4]u32 = null,
+    /// RGB hex value or palette token.
+    tint: []const u8 = "#FFFFFF",
+};
+
+pub const String = union(enum) {
+    /// Text used verbatim.
+    literal: []const u8,
+    /// Entry in the active localization table.
+    key: []const u8,
+};
+
+pub const Text = struct {
+    /// Literal or localizable text.
+    str: String = .{ .literal = "" },
+    /// Name in the host's style catalog.
+    style: []const u8,
+    /// Existing font asset, when supplied, relative to the document's asset root.
+    font_file: ?[]const u8 = null,
+    /// RGB hex value or palette token.
+    tint: []const u8 = "#FFFFFF",
+};
+
+pub const Property = enum {
+    /// Width mode.
+    w,
+    /// Height mode.
+    h,
+    /// Minimum width.
+    min_w,
+    /// Minimum height.
+    min_h,
+    /// Maximum width.
+    max_w,
+    /// Maximum height.
+    max_h,
+    /// Horizontal offset.
+    x,
+    /// Vertical offset.
+    y,
+    /// Free-placement anchor.
+    anchor,
+    /// Free-placement pivot.
+    pivot,
+    /// Container insets.
+    padding,
+    /// Container layout specification.
+    layout,
+    /// Spacing between stack children.
+    gap,
+    /// Participation in flow and fit measurement.
+    ignore_layout,
+    /// Visibility flag.
+    visible,
+    /// Child clipping flag.
+    clip,
+    /// Opacity.
+    alpha,
+    /// Render texture path.
+    tex,
+    /// Source texture rectangle.
+    region,
+    /// Nine-slice border width.
+    border,
+    /// Renderable color.
+    tint,
+    /// Literal or localized text.
+    text,
+    /// Name of the text style.
+    style,
+    /// Optional text font asset.
+    font_file,
+    /// Named state selection in the specified category.
+    state,
+};
+
+pub const Value = union(enum) {
+    /// Value of a size mode property.
+    size: AxisSize,
+    /// Scalar pixel value.
+    number: f32,
+    /// Optional bound in pixels.
+    limit: ?f32,
+    /// Boolean property value.
+    boolean: bool,
+    /// Alpha in the inclusive range 0–255.
+    byte: u8,
+    /// Texture path, tint or style name.
+    string: []const u8,
+    /// Text payload.
+    text: String,
+    /// Anchor point.
+    anchor: Anchor,
+    /// Fractional pivot or symmetric horizontal/vertical padding.
+    pair: [2]f32,
+    /// Container specification.
+    layout: Layout,
+    /// Optional source texture rectangle.
+    region: ?[4]u32,
+    /// Optional font asset path.
+    font_file: ?[]const u8,
+    /// Selections on a single target.
+    state: []const Selection,
+};
+
+pub const Selection = struct {
+    /// Empty names the uncategorized group.
+    category: []const u8,
+    name: []const u8,
+};
+
+pub const SelectionKey = struct {
+    path: []const u8,
+    category: []const u8,
+
+    pub const Set = std.HashMapUnmanaged(SelectionKey, void, Context, std.hash_map.default_max_load_percentage);
+
+    const Context = struct {
+        pub fn hash(_: Context, key: SelectionKey) u64 {
+            return std.hash.Wyhash.hash(std.hash.Wyhash.hash(0, key.path), key.category);
+        }
+
+        pub fn eql(_: Context, a: SelectionKey, b: SelectionKey) bool {
+            return std.mem.eql(u8, a.path, b.path) and std.mem.eql(u8, a.category, b.category);
+        }
+    };
+};
+
+pub const Patch = struct {
+    /// Slash-separated node path relative to the target root. Empty addresses the target root itself.
+    node: []const u8 = "",
+    /// Property to assign.
+    prop: Property,
+    /// Typed assignment value.
+    value: Value,
+};
+
+pub const Exposure = struct {
+    /// Name callers use to address this property.
+    name: []const u8,
+    /// Slash-separated path relative to the document root, or empty for the root.
+    node: []const u8 = "",
+    /// Property exposed at this path.
+    prop: Property,
+    /// Category for a state selector. Empty names the uncategorized group.
+    category: []const u8 = "",
+};
+
+pub const State = struct {
+    /// State name within its category.
+    name: []const u8,
+    /// Assignments applied in order when the state is selected.
+    set: []const Patch = &.{},
+};
+
+pub const Category = struct {
+    /// Category name. Empty names the uncategorized group.
+    name: []const u8,
+    /// Selectable states ordered as authored.
+    states: []const State = &.{},
+};
+
+pub const Node = struct {
+    /// Unique name among siblings.
+    name: []const u8,
+    /// Width and height specifications.
+    size: Size = .{},
+    /// Minimum measured dimensions.
+    min: Limits = .{},
+    /// Maximum measured dimensions.
+    max: Limits = .{},
+    /// Horizontal and vertical displacements in pixels.
+    offset: [2]f32 = .{ 0, 0 },
+    /// Point of the parent's content box used in free placement.
+    anchor: Anchor = .top_start,
+    /// Fraction of this node's extent placed on the anchor, measured from start/top.
+    pivot: [2]f32 = .{ 0, 0 },
+    /// Symmetric horizontal and vertical insets in reference-canvas pixels.
+    padding: [2]f32 = .{ 0, 0 },
+    /// Layout used for this node's children.
+    layout: Layout = .free,
+    /// Excludes this node from its parent's flow and fit measurement.
+    ignore_layout: bool = false,
+    /// Whether this node is visible.
+    visible: bool = true,
+    /// Whether this node clips its children to its bounds.
+    clip: bool = false,
+    /// Opacity from 0 (transparent) to 255 (opaque).
+    alpha: u8 = 255,
+    /// Sprite renderable, when present.
+    sprite: ?Sprite = null,
+    /// Nine-slice renderable, when present.
+    nine: ?Nine = null,
+    /// Text renderable, when present.
+    text: ?Text = null,
+    /// Component name referenced by this node.
+    instance: ?[]const u8 = null,
+    /// Default state selections on this node.
+    state: []const Selection = &.{},
+    /// Default-valued properties explicitly written alongside a state selection.
+    authored_defaults: u32 = 0,
+    /// Assignments relative to an instance or extended root.
+    overrides: []const Patch = &.{},
+    /// Path to an inherited parent of this child, relative to its declaring parent.
+    mount: []const u8 = "",
+    /// Locally declared children, in layout and paint order.
+    children: []const Node = &.{},
+};
+
+pub const Document = struct {
+    /// Whether this document is a reusable component or top-level screen.
+    kind: Kind,
+    /// Unique project-wide document name.
+    name: []const u8,
+    /// Base component of this variant, if any.
+    extends: ?[]const u8 = null,
+    /// Canvas dimensions in reference pixels when specified by the project.
+    canvas: ?[2]f32 = null,
+    /// Asset directory relative to the bake project root.
+    asset_root: []const u8 = ".",
+    /// Document's top node.
+    root: Node,
+    /// Named properties visible to callers of the component.
+    exposes: []const Exposure = &.{},
+    /// Grouped named assignments.
+    states: []const Category = &.{},
+    /// Behavior names to bind on instantiation.
+    behaviors: []const []const u8 = &.{},
+};
+
+pub fn propertyType(prop: Property) std.meta.Tag(Value) {
+    return switch (prop) {
+        .w, .h => .size,
+        .min_w, .min_h, .max_w, .max_h => .limit,
+        .x, .y, .gap, .border => .number,
+        .anchor => .anchor,
+        .pivot, .padding => .pair,
+        .layout => .layout,
+        .ignore_layout, .visible, .clip => .boolean,
+        .alpha => .byte,
+        .tex, .tint, .style => .string,
+        .state => .state,
+        .region => .region,
+        .text => .text,
+        .font_file => .font_file,
+    };
+}
+
+/// Returns null if a node does not support the property.
+pub fn property(node: Node, prop: Property) ?Value {
+    return switch (prop) {
+        .w => .{ .size = node.size.w },
+        .h => .{ .size = node.size.h },
+        .min_w => .{ .limit = node.min.w },
+        .min_h => .{ .limit = node.min.h },
+        .max_w => .{ .limit = node.max.w },
+        .max_h => .{ .limit = node.max.h },
+        .x => .{ .number = node.offset[0] },
+        .y => .{ .number = node.offset[1] },
+        .anchor => .{ .anchor = node.anchor },
+        .pivot => .{ .pair = node.pivot },
+        .padding => .{ .pair = node.padding },
+        .layout => .{ .layout = node.layout },
+        .gap => switch (node.layout) {
+            .free => null,
+            .row, .column => |stack| .{ .number = stack.gap },
+        },
+        .ignore_layout => .{ .boolean = node.ignore_layout },
+        .visible => .{ .boolean = node.visible },
+        .clip => .{ .boolean = node.clip },
+        .alpha => .{ .byte = node.alpha },
+        .tex => .{ .string = if (node.sprite) |s| s.tex else if (node.nine) |n| n.tex else return null },
+        .region => .{ .region = if (node.sprite) |s| s.region else if (node.nine) |n| n.region else return null },
+        .border => .{ .number = if (node.nine) |n| n.border else return null },
+        .tint => .{ .string = if (node.sprite) |s| s.tint else if (node.nine) |n| n.tint else if (node.text) |t| t.tint else return null },
+        .text => .{ .text = if (node.text) |t| t.str else return null },
+        .style => .{ .string = if (node.text) |t| t.style else return null },
+        .font_file => .{ .font_file = if (node.text) |t| t.font_file else return null },
+        .state => null,
+    };
+}
+
+pub fn nodeField(n: Node, prop: Property) []const u8 {
+    return switch (prop) {
+        .w => "size.w",
+        .h => "size.h",
+        .min_w => "min.w",
+        .min_h => "min.h",
+        .max_w => "max.w",
+        .max_h => "max.h",
+        .x, .y => "offset",
+        .gap => if (n.layout == .row) "layout.row.gap" else "layout.column.gap",
+        .tex => if (n.sprite != null) "sprite.tex" else "nine.tex",
+        .region => if (n.sprite != null) "sprite.region" else "nine.region",
+        .border => "nine.border",
+        .tint => if (n.sprite != null) "sprite.tint" else if (n.nine != null) "nine.tint" else "text.tint",
+        .text => "text.str",
+        .style => "text.style",
+        .font_file => "text.font_file",
+        inline else => |p| @tagName(p),
+    };
+}
+
+pub const property_count = @typeInfo(Property).@"enum".field_names.len;
+
+pub fn propertyBit(prop: Property) u32 {
+    return @as(u32, 1) << @intCast(@backingInt(prop));
+}
+
+pub fn defaultPropertyBits(node: Node) u32 {
+    const defaults: Node = .{
+        .name = node.name,
+        .sprite = if (node.sprite != null) .{} else null,
+        .nine = if (node.nine != null) .{} else null,
+        .text = if (node.text != null) .{ .style = "" } else null,
+        .layout = switch (node.layout) {
+            .free => .free,
+            .row => .{ .row = .{} },
+            .column => .{ .column = .{} },
+        },
+    };
+    var bits: u32 = 0;
+    for (std.enums.values(Property)) |prop| {
+        const value = property(node, prop) orelse continue;
+        if (prop == .layout and node.layout != .free) continue;
+        if ((prop == .x or prop == .y) and !equal(node.offset, defaults.offset)) continue;
+        if (equal(@as(?Value, value), property(defaults, prop))) bits |= propertyBit(prop);
+    }
+    return bits;
+}
+
+pub fn eql(a: []const u8, b: []const u8) bool {
+    return std.mem.eql(u8, a, b);
+}
+
+pub fn equal(a: anytype, b: @TypeOf(a)) bool {
+    const T = @TypeOf(a);
+    if (T == []const u8) return eql(a, b);
+    return switch (@typeInfo(T)) {
+        .optional => if (a) |payload| if (b) |other| equal(payload, other) else false else b == null,
+        .@"struct" => blk: {
+            inline for (@typeInfo(T).@"struct".field_names) |name| {
+                if (!equal(@field(a, name), @field(b, name))) break :blk false;
+            }
+            break :blk true;
+        },
+        .@"union" => if (std.meta.activeTag(a) != std.meta.activeTag(b)) false else switch (a) {
+            inline else => |payload, tag| equal(payload, @field(b, @tagName(tag))),
+        },
+        .array, .pointer => blk: {
+            if (a.len != b.len) break :blk false;
+            for (a, b) |left, right| if (!equal(left, right)) break :blk false;
+            break :blk true;
+        },
+        .void => true,
+        .float => a == b or (std.math.isNan(a) and std.math.isNan(b)),
+        else => a == b,
+    };
+}
+
+pub fn validString(s: []const u8, allow_empty: bool) bool {
+    return (allow_empty or s.len != 0) and std.unicode.utf8ValidateSlice(s) and std.mem.indexOfScalar(u8, s, 0) == null;
+}
+
+pub fn nodeName(s: []const u8) bool {
+    return validString(s, false) and std.mem.indexOfAny(u8, s, "/.") == null;
+}
+
+pub fn nodePath(path: []const u8) bool {
+    if (path.len == 0) return true;
+    var segments = std.mem.splitScalar(u8, path, '/');
+    while (segments.next()) |segment| if (!nodeName(segment)) return false;
+    return true;
+}
+
+pub fn assetPath(s: []const u8) bool {
+    return validString(s, false) and s[0] != '/' and std.mem.indexOfAny(u8, s, "\\:") == null;
+}
+
+fn nonnegative(v: f32) bool {
+    return std.math.isFinite(v) and v >= 0;
+}
+
+/// Checks a single property independently of its target and other assignments.
+pub fn validValue(prop: Property, v: Value) bool {
+    if (v != propertyType(prop)) return false;
+    return switch (v) {
+        .size => |s| switch (s) {
+            .px, .percent, .aspect, .texture_aspect => |n| nonnegative(n),
+            .fill_weight => |n| nonnegative(n) and n > 0,
+            .fit, .fill => true,
+        },
+        .number => |n| if (prop == .border) nonnegative(n) else std.math.isFinite(n),
+        .limit => |n| if (n) |bound| nonnegative(bound) else true,
+        .pair => |p| nonnegative(p[0]) and nonnegative(p[1]) and
+            (prop == .padding or (p[0] <= 1 and p[1] <= 1)),
+        .layout => |layout| switch (layout) {
+            .free => true,
+            .row, .column => |stack| std.math.isFinite(stack.gap) and stack.align_cross != .space_between,
+        },
+        .region => |maybe| if (maybe) |r| r[2] > 0 and r[3] > 0 else true,
+        .text => |s| switch (s) {
+            .literal => |t| validString(t, true),
+            .key => |k| validString(k, false),
+        },
+        .string => |s| if (prop == .tex) s.len == 0 or assetPath(s) else validString(s, false),
+        .font_file => |maybe| if (maybe) |path| assetPath(path) else true,
+        .state => |selections| blk: {
+            if (selections.len == 0) break :blk false;
+            for (selections) |selection| {
+                if (!validString(selection.category, true) or eql(selection.category, "none") or
+                    !validString(selection.name, false)) break :blk false;
+            }
+            break :blk true;
+        },
+        else => true,
+    };
+}
+
+pub fn boundsOrdered(min: ?f32, max: ?f32) bool {
+    return min == null or max == null or min.? <= max.?;
+}
+
+pub const TextureIssue = enum { region_outside_texture, border_exceeds_extent };
+
+pub fn textureIssue(width: u32, height: u32, region: ?[4]u32, border: f32) ?TextureIssue {
+    var extent = @min(width, height);
+    if (region) |r| {
+        if (r[0] > width or r[1] > height or r[2] > width - r[0] or r[3] > height - r[1])
+            return .region_outside_texture;
+        extent = @min(r[2], r[3]);
+    }
+    if (@as(f64, border) * 2 > @as(f64, @floatFromInt(extent))) return .border_exceeds_extent;
+    return null;
+}

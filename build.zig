@@ -70,7 +70,7 @@ pub fn build(b: *std.Build) void {
     });
     abi.addImport("gabkit", gabkit);
     for (mods, 0..) |m, i| abi.addImport(m.name, made[i]);
-    abi.addImport("gk_gum", gumModule(b, target, optimize, null, &made));
+    abi.addImport("gk_gum", gumModule(b, target, optimize, null, &made, "gk_gum"));
 
     const lib_dyn = b.addLibrary(.{ .linkage = .dynamic, .name = "gabkit", .root_module = abi });
     const lib_static = b.addLibrary(.{ .linkage = .static, .name = "gabkit", .root_module = abi });
@@ -232,14 +232,15 @@ fn abiModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
     const abi = b.createModule(.{ .root_source_file = b.path("src/abi/root.zig"), .target = target, .optimize = optimize, .link_libc = if (link_libc) true else null, .strip = strip_opt });
     abi.addImport("gabkit", gabkit);
     for (mods, 0..) |m, i| abi.addImport(m.name, made[i]);
-    abi.addImport("gk_gum", gumModule(b, target, optimize, strip_opt, &made));
+    abi.addImport("gk_gum", gumModule(b, target, optimize, strip_opt, &made, null));
     return abi;
 }
 
 /// The Gum runtime (gum/src/root.zig) for `target`, over the subsystem modules `made` (indexed like `mods`). It is
 /// part of the one native library; gum/build.zig builds the same module for its own tests and tools.
-fn gumModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.Optimize, strip: ?bool, made: []const *std.Build.Module) *std.Build.Module {
-    const gum = b.createModule(.{ .root_source_file = b.path("gum/src/root.zig"), .target = target, .optimize = optimize, .strip = strip });
+fn gumModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.Optimize, strip: ?bool, made: []const *std.Build.Module, module_name: ?[]const u8) *std.Build.Module {
+    const module_options: std.Build.Module.CreateOptions = .{ .root_source_file = b.path("gum/src/root.zig"), .target = target, .optimize = optimize, .strip = strip };
+    const gum = if (module_name) |export_name| b.addModule(export_name, module_options) else b.createModule(module_options);
     for ([_][]const u8{ "gk_foundation", "gk_hash", "gk_ui_policy" }) |name| gum.addImport(name, made[indexOf(name)]);
     const options = b.addOptions();
     options.addOption(?[]const u8, "gum_project", null);

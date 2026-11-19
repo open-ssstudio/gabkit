@@ -1,0 +1,1637 @@
+//! Little-endian GKUI v1. See docs/formats/ui-bin.md.
+const std = @import("std");
+const schema = @import("schema.zig");
+const Hash = @import("gk_hash").XxHash3;
+const Allocator = std.mem.Allocator;
+
+pub const magic = "GKUI";
+pub const version: u16 = 1;
+const header_size = 32;
+
+pub const Texture = struct {
+    path: []const u8,
+    width: u32,
+    height: u32,
+};
+
+pub const Document = struct {
+    name: []const u8,
+    kind: schema.Kind,
+    canvas: ?[2]f32,
+    base: ?u32,
+    root: u32,
+    exposes: []const schema.Exposure,
+    states: []const schema.Category,
+    behaviors: []const []const u8,
+};
+
+pub const Node = struct {
+    /// Index after this subtree, including the node itself.
+    end: u32,
+    component: ?u32,
+    /// Local properties and assignments. Topology is stored in the enclosing record.
+    local: schema.Node,
+};
+
+pub const Model = struct {
+    textures: []const Texture,
+    documents: []const Document,
+    nodes: []const Node,
+};
+
+fn put(comptime Int: type, bytes: []u8, offset: usize, value: Int) void {
+    std.mem.writeInt(Int, bytes[offset..][0..@sizeOf(Int)], value, .little);
+}
+
+fn get(comptime Int: type, bytes: []const u8, offset: usize) Int {
+    return std.mem.readInt(Int, bytes[offset..][0..@sizeOf(Int)], .little);
+}
+
+const StrRef = struct { offset: u32, len: u32 };
+
+const Encoder = struct {
+    arena: Allocator,
+    bytes: std.ArrayList(u8) = .empty,
+    pool: std.ArrayList(u8) = .empty,
+    strings: std.StringHashMapUnmanaged(StrRef) = .empty,
+
+    const Error = error{ OutOfMemory, TooLarge, InvalidModel };
+
+    fn word(w: *Encoder, n: u32) Error!void {
+        var b: [4]u8 = undefined;
+        put(u32, &b, 0, n);
+        try w.bytes.appendSlice(w.arena, &b);
+    }
+
+    fn count(w: *Encoder, n: usize) Error!void {
+        try w.word(std.math.cast(u32, n) orelse return error.TooLarge);
+    }
+
+    fn string(w: *Encoder, s: []const u8) Error!void {
+        if (s.len == 0) {
+            try w.word(0);
+            return w.word(0);
+        }
+        if (w.strings.get(s)) |ref| return encodeValue(w, ref);
+        if (!std.unicode.utf8ValidateSlice(s)) return error.InvalidModel;
+        const end = std.math.add(usize, w.pool.items.len, s.len) catch return error.TooLarge;
+        if (end > std.math.maxInt(u32)) return error.TooLarge;
+        const ref: StrRef = .{ .offset = @intCast(w.pool.items.len), .len = @intCast(s.len) };
+        try w.pool.appendSlice(w.arena, s);
+        try w.strings.put(w.arena, s, ref);
+        try encodeValue(w, ref);
+    }
+};
+
+fn encodeValue(w: anytype, v: anytype) Encoder.Error!void {
+    const T = @TypeOf(v);
+    if (T == []const u8) return w.string(v);
+    switch (@typeInfo(T)) {
+        .void => {},
+        .int => try w.word(v),
+        .float => try w.word(@bitCast(v)),
+        .bool => try w.word(@intFromBool(v)),
+        .@"enum" => try w.word(@intCast(@backingInt(v))),
+        .optional => {
+            try w.word(@intFromBool(v != null));
+            if (v) |payload| try encodeValue(w, payload);
+        },
+        .array => for (v) |item| try encodeValue(w, item),
+        .pointer => {
+            try w.count(v.len);
+            for (v) |item| try encodeValue(w, item);
+        },
+        .@"struct" => |info| {
+            if (T == schema.Node and (v.children.len != 0 or v.instance != null)) return error.InvalidModel;
+            inline for (info.field_names) |field| {
+                if (T != schema.Node or !skipNodeField(field)) try encodeValue(w, @field(v, field));
+            }
+        },
+        .@"union" => switch (v) {
+            inline else => |payload, tag| {
+                try encodeValue(w, tag);
+                try encodeValue(w, payload);
+            },
+        },
+        else => @compileError("unsupported GKUI field type"),
+    }
+}
+const DecodedSize = struct {
+    bytes: usize = header_size,
+
+    fn word(size: *DecodedSize, _: u32) Encoder.Error!void {
+        size.bytes +|= 4;
+    }
+
+    fn count(size: *DecodedSize, _: usize) Encoder.Error!void {
+        size.bytes +|= 4;
+    }
+
+    fn string(size: *DecodedSize, value: []const u8) Encoder.Error!void {
+        size.bytes +|= 8 +| value.len;
+    }
+};
+
+fn skipNodeField(comptime name: []const u8) bool {
+    return std.mem.eql(u8, name, "instance") or std.mem.eql(u8, name, "children");
+}
+
+/// Includes only fields written by Encoder, in wire order.
+fn signature(comptime T: type) []const u8 {
+    if (T == []const u8) return "string;";
+    return switch (@typeInfo(T)) {
+        .void => "void;",
+        .int => @typeName(T) ++ ";",
+        .float => @typeName(T) ++ ";",
+        .bool => "bool;",
+        .optional => |info| "?" ++ signature(info.child),
+        .array => |info| std.fmt.comptimePrint("[{d}]", .{info.len}) ++ signature(info.child),
+        .pointer => |info| "[]" ++ signature(info.child),
+        .@"struct" => |info| blk: {
+            var fields: []const u8 = "{";
+            for (info.field_names, info.field_types) |name, Field| {
+                if (T != schema.Node or !skipNodeField(name)) fields = fields ++ name ++ ":" ++ signature(Field);
+            }
+            break :blk fields ++ "}";
+        },
+        .@"enum" => |info| blk: {
+            var tags: []const u8 = "enum{";
+            for (info.field_names) |name| {
+                tags = tags ++ std.fmt.comptimePrint("{s}={d};", .{ name, @backingInt(@field(T, name)) });
+            }
+            break :blk tags ++ "}";
+        },
+        .@"union" => |info| blk: {
+            var tags: []const u8 = "union" ++ signature(info.tag_type.?) ++ "{";
+            for (info.field_names, info.field_types) |name, Field| tags = tags ++ name ++ ":" ++ signature(Field);
+            break :blk tags ++ "}";
+        },
+        else => @compileError("unsupported GKUI field type"),
+    };
+}
+
+const schema_id: u64 = blk: {
+    @setEvalBranchQuota(100_000);
+    break :blk Hash.hash(0, signature(Model));
+};
+
+fn minimumSize(comptime T: type) comptime_int {
+    if (T == []const u8) return 8;
+    return switch (@typeInfo(T)) {
+        .void => 0,
+        .int, .float, .bool, .@"enum", .optional, .pointer => 4,
+        .array => |info| info.len * minimumSize(info.child),
+        .@"struct" => |info| blk: {
+            var bytes = 0;
+            for (info.field_names, info.field_types) |name, Field| {
+                if (T != schema.Node or !skipNodeField(name)) bytes += minimumSize(Field);
+            }
+            break :blk bytes;
+        },
+        .@"union" => |info| blk: {
+            var bytes = std.math.maxInt(u32);
+            for (info.field_types) |Field| bytes = @min(bytes, minimumSize(Field));
+            break :blk 4 + bytes;
+        },
+        else => @compileError("unsupported GKUI field type"),
+    };
+}
+
+/// Returns owned deterministic bytes.
+pub fn write(gpa: Allocator, model: Model) Encoder.Error![]align(8) u8 {
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    var w: Encoder = .{ .arena = scratch.allocator() };
+    try encodeValue(&w, model);
+    const pool_off = std.math.add(usize, header_size, w.bytes.items.len) catch return error.TooLarge;
+    const size = std.math.add(usize, pool_off, w.pool.items.len) catch return error.TooLarge;
+    if (size > std.math.maxInt(u32)) return error.TooLarge;
+    const bytes = try gpa.alignedAlloc(u8, .@"8", size);
+    @memset(bytes[0..header_size], 0);
+    @memcpy(bytes[0..4], magic);
+    put(u16, bytes, 4, version);
+    put(u16, bytes, 6, header_size);
+    put(u32, bytes, 16, @intCast(size));
+    put(u32, bytes, 20, @intCast(pool_off));
+    put(u64, bytes, 24, schema_id);
+    @memcpy(bytes[header_size..pool_off], w.bytes.items);
+    @memcpy(bytes[pool_off..], w.pool.items);
+    put(u64, bytes, 8, Hash.hash(0, bytes[16..]));
+    return bytes;
+}
+
+pub const ReadError = error{ BadUiBinary, SchemaMismatch, ValidationLimit, OutOfMemory };
+
+const StringTable = struct {
+    values: StringMap(Facts) = .empty,
+
+    const Facts = struct {
+        len: usize,
+        path: bool,
+        node_name: bool,
+        asset: bool,
+    };
+
+    fn inspect(s: []const u8) Facts {
+        var asset = s.len != 0 and s[0] != '/';
+        var path = s.len != 0;
+        var ordinary = false;
+        var segments = std.mem.splitScalar(u8, s, '/');
+        while (segments.next()) |segment| {
+            asset = asset and segment.len != 0 and !schema.eql(segment, ".") and
+                (!ordinary or !schema.eql(segment, ".."));
+            ordinary = ordinary or !schema.eql(segment, "..");
+            path = path and segment.len != 0 and std.mem.indexOfScalar(u8, segment, '.') == null;
+        }
+        return .{
+            .len = s.len,
+            .path = path,
+            .node_name = path and std.mem.indexOfScalar(u8, s, '/') == null,
+            .asset = asset and std.mem.indexOfAny(u8, s, "\\:") == null,
+        };
+    }
+
+    fn get(table: StringTable, s: []const u8) Facts {
+        return table.values.get(s.ptr).?;
+    }
+};
+
+fn StringMap(comptime T: type) type {
+    return std.AutoHashMapUnmanaged([*]const u8, T);
+}
+
+const Decoder = struct {
+    arena: Allocator,
+    records: []const u8,
+    pool: []const u8,
+    scratch: Allocator,
+    strings: StringTable = .{},
+    interned: std.StringHashMapUnmanaged(void) = .empty,
+    pool_end: usize = 0,
+    referenced_bytes: usize = 0,
+    pos: usize = 0,
+
+    fn word(r: *Decoder) ReadError!u32 {
+        if (r.records.len - r.pos < 4) return error.BadUiBinary;
+        defer r.pos += 4;
+        return get(u32, r.records, r.pos);
+    }
+
+    fn flag(r: *Decoder) ReadError!bool {
+        const n = try r.word();
+        if (n > 1) return error.BadUiBinary;
+        return n == 1;
+    }
+
+    fn string(r: *Decoder) ReadError![]const u8 {
+        const ref = try r.value(StrRef);
+        if (ref.offset > r.pool.len or ref.len > r.pool.len - ref.offset) return error.BadUiBinary;
+        r.referenced_bytes +|= ref.len;
+        const s = r.pool[ref.offset..][0..ref.len];
+        if (ref.len == 0) {
+            if (ref.offset != 0) return error.BadUiBinary;
+            return "";
+        }
+        if (r.strings.values.get(s.ptr)) |facts| {
+            if (facts.len != ref.len) return error.BadUiBinary;
+            return s;
+        }
+        if (ref.offset != r.pool_end or !schema.validString(s, false) or
+            (try r.interned.getOrPut(r.scratch, s)).found_existing) return error.BadUiBinary;
+        try r.strings.values.put(r.scratch, s.ptr, StringTable.inspect(s));
+        r.pool_end += ref.len;
+        return s;
+    }
+
+    fn value(r: *Decoder, comptime T: type) ReadError!T {
+        if (T == []const u8) return r.string();
+        return switch (@typeInfo(T)) {
+            .void => {},
+            .int => std.math.cast(T, try r.word()) orelse error.BadUiBinary,
+            .float => blk: {
+                const number: T = @bitCast(try r.word());
+                if (!std.math.isFinite(number)) return error.BadUiBinary;
+                break :blk number;
+            },
+            .bool => r.flag(),
+            .@"enum" => std.enums.fromInt(T, try r.word()) orelse error.BadUiBinary,
+            .optional => |info| if (try r.flag()) try r.value(info.child) else null,
+            .array => |info| blk: {
+                var out: T = undefined;
+                for (&out) |*v| v.* = try r.value(info.child);
+                break :blk out;
+            },
+            .pointer => |info| blk: {
+                const n = try r.word();
+                if (n > (r.records.len - r.pos) / comptime minimumSize(info.child)) return error.BadUiBinary;
+                const out = try r.arena.alloc(info.child, n);
+                for (out) |*v| v.* = try r.value(info.child);
+                break :blk out;
+            },
+            .@"struct" => |info| blk: {
+                var out: T = undefined;
+                inline for (info.field_names, info.field_types) |field, Field| {
+                    @field(out, field) = if (T == schema.Node and skipNodeField(field))
+                        info.field_attrs[std.meta.fieldIndex(T, field).?].defaultValue(Field).?
+                    else
+                        try r.value(Field);
+                }
+                break :blk out;
+            },
+            .@"union" => |info| switch (try r.value(info.tag_type.?)) {
+                inline else => |tag| @unionInit(T, @tagName(tag), try r.value(@FieldType(T, @tagName(tag)))),
+            },
+            else => @compileError("unsupported GKUI field type"),
+        };
+    }
+};
+
+/// Record arrays live in `arena` and strings borrow `bytes`. Temporary memory is freed through `gpa` before returning.
+pub fn read(gpa: Allocator, arena: Allocator, bytes: []const u8) ReadError!Model {
+    if (bytes.len < header_size or !std.mem.eql(u8, bytes[0..4], magic) or
+        get(u16, bytes, 4) != version or get(u16, bytes, 6) != header_size or
+        get(u32, bytes, 16) != bytes.len)
+        return error.BadUiBinary;
+    const pool_off = get(u32, bytes, 20);
+    if (pool_off < header_size or pool_off > bytes.len or pool_off % 4 != 0 or
+        get(u64, bytes, 8) != Hash.hash(0, bytes[16..]))
+        return error.BadUiBinary;
+    if (get(u64, bytes, 24) != schema_id) return error.SchemaMismatch;
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    var r: Decoder = .{
+        .arena = arena,
+        .records = bytes[header_size..pool_off],
+        .pool = bytes[pool_off..],
+        .scratch = scratch.allocator(),
+    };
+    const model = try r.value(Model);
+    if (r.pos != r.records.len or r.pool_end != r.pool.len) return error.BadUiBinary;
+    try validate(scratch.allocator(), gpa, model, r.strings, header_size +| r.pos +| r.referenced_bytes);
+    return model;
+}
+
+fn validate(arena: Allocator, graph_allocator: Allocator, model: Model, strings: StringTable, decoded_size: usize) ReadError!void {
+    if (model.documents.len == 0) return error.BadUiBinary;
+    var textures: StringMap(Texture) = .empty;
+    defer textures.deinit(arena);
+    for (model.textures) |t| {
+        if ((t.path.len == 0 or !strings.get(t.path).asset) or t.width == 0 or t.height == 0 or t.width > 0x7fffffff or t.height > 0x7fffffff)
+            return error.BadUiBinary;
+        const entry = try textures.getOrPut(arena, t.path.ptr);
+        if (entry.found_existing) return error.BadUiBinary;
+        entry.value_ptr.* = t;
+    }
+    var previous_name: []const u8 = "";
+    var root: u32 = 0;
+    var ancestors: std.ArrayList(u32) = .empty;
+    defer ancestors.deinit(arena);
+    for (model.documents) |d| {
+        if (std.mem.order(u8, previous_name, d.name) != .lt or
+            (d.base != null and d.kind != .component)) return error.BadUiBinary;
+        previous_name = d.name;
+        if (d.canvas) |canvas| for (canvas) |extent| {
+            if (!std.math.isFinite(extent) or extent <= 0) return error.BadUiBinary;
+        };
+        try validateDocument(arena, d, textures, strings);
+        if (d.root != root or root >= model.nodes.len or !componentIndex(model, d.base)) return error.BadUiBinary;
+        if (model.nodes[root].local.mount.len != 0 or (d.base != null and model.nodes[root].component != null))
+            return error.BadUiBinary;
+        const end = model.nodes[root].end;
+        if (end <= root or end > model.nodes.len) return error.BadUiBinary;
+        for (model.nodes[root..end], root..) |n, i| {
+            while (ancestors.getLastOrNull() == @as(u32, @intCast(i))) _ = ancestors.pop();
+            if (n.end <= i or n.end > (ancestors.getLastOrNull() orelse end) or !componentIndex(model, n.component))
+                return error.BadUiBinary;
+            const texture = if (schema.property(n.local, .tex)) |tex| textures.get(tex.string.ptr) else null;
+            try validateNode(n.local, n.component != null or (i == root and d.base != null), texture, .{ .textures = textures, .strings = strings }, 0, null);
+            try validatePatches(n.local.overrides, textures, strings);
+            if (n.end > i + 1) try ancestors.append(arena, n.end);
+        }
+        ancestors.clearRetainingCapacity();
+        root = end;
+    }
+    if (root != model.nodes.len) return error.BadUiBinary;
+    const bad_edges = try cycles(arena, model);
+    defer arena.free(bad_edges);
+    if (bad_edges.len != 0) return error.BadUiBinary;
+    try checkGraph(graph_allocator, model, .{ .decoded = textures }, decoded_size, null);
+}
+
+fn validateDocument(arena: Allocator, d: Document, textures: StringMap(Texture), strings: StringTable) ReadError!void {
+    var names: StringMap(void) = .empty;
+    defer names.deinit(arena);
+    for (d.exposes) |x| {
+        if (x.name.len == 0 or (try names.getOrPut(arena, x.name.ptr)).found_existing or
+            !validAddress(x.node, x.prop, x.category, strings)) return error.BadUiBinary;
+    }
+    names.clearRetainingCapacity();
+    for (d.behaviors) |name| {
+        if (name.len == 0 or (try names.getOrPut(arena, name.ptr)).found_existing) return error.BadUiBinary;
+    }
+    names.clearRetainingCapacity();
+    var states: StringMap(void) = .empty;
+    defer states.deinit(arena);
+    for (d.states) |category| {
+        if (schema.eql(category.name, "none") or
+            (try names.getOrPut(arena, category.name.ptr)).found_existing) return error.BadUiBinary;
+        states.clearRetainingCapacity();
+        for (category.states) |state| {
+            if (state.name.len == 0 or (try states.getOrPut(arena, state.name.ptr)).found_existing)
+                return error.BadUiBinary;
+            try validatePatches(state.set, textures, strings);
+        }
+    }
+}
+
+fn validAddress(path: []const u8, prop: schema.Property, category: []const u8, strings: StringTable) bool {
+    if (prop == .state) {
+        if (schema.eql(category, "none")) return false;
+    } else if (category.len != 0) return false;
+    return path.len == 0 or strings.get(path).path;
+}
+
+fn validValue(prop: schema.Property, value: schema.Value, textures: StringMap(Texture), strings: StringTable) bool {
+    if (value != schema.propertyType(prop)) return false;
+    return switch (prop) {
+        .tex => value.string.len == 0 or textures.contains(value.string.ptr),
+        .tint => value.string.len == 7 and value.string[0] == '#' and blk: {
+            for (value.string[1..]) |digit| {
+                if (!std.ascii.isDigit(digit) and (digit < 'A' or digit > 'F')) break :blk false;
+            }
+            break :blk true;
+        },
+        .style => value.string.len != 0,
+        .font_file => if (value.font_file) |path| path.len != 0 and strings.get(path).asset else true,
+        .text => value.text == .literal or value.text.key.len != 0,
+        else => schema.validValue(prop, value),
+    };
+}
+
+fn validatePatches(patches: []const schema.Patch, textures: StringMap(Texture), strings: StringTable) ReadError!void {
+    for (patches) |p| {
+        if (!validAddress(p.node, p.prop, "", strings) or !validValue(p.prop, p.value, textures, strings)) return error.BadUiBinary;
+    }
+}
+
+const WireValues = struct { textures: StringMap(Texture), strings: StringTable };
+
+pub fn validateNode(n: schema.Node, inherits: bool, texture: ?Texture, wire: ?WireValues, scope: u32, sink: ?IssueSink) ReadError!void {
+    const report: Report = .{ .site = .{ .scope = scope }, .sink = sink };
+    if (!(if (wire) |w| n.name.len != 0 and w.strings.get(n.name).node_name else schema.nodeName(n.name)))
+        try report.emit("name", null, "expected a nonempty node name without '/' or '.'");
+    if (!(if (wire) |w| validAddress(n.mount, .x, "", w.strings) else schema.nodePath(n.mount)))
+        try report.emit("mount", null, "invalid node path");
+    if (inherits) {
+        var local = n;
+        local.overrides = &.{};
+        local.state = &.{};
+        if (!schema.equal(local, schema.Node{ .name = n.name, .mount = n.mount }))
+            try report.emit("overrides", null, "inherited properties must be assigned through overrides");
+    } else if (n.overrides.len != 0) try report.emit("overrides", null, "requires an instance or extended root");
+
+    const renderables = @as(u8, @intFromBool(n.sprite != null)) + @intFromBool(n.nine != null) + @intFromBool(n.text != null);
+    if (renderables > 1) try report.emit("", null, "only one of sprite, nine and text is allowed");
+    const w_aspect = n.size.w == .aspect or n.size.w == .texture_aspect;
+    const h_aspect = n.size.h == .aspect or n.size.h == .texture_aspect;
+    if (w_aspect and h_aspect) try report.emit("size", null, "both axes depend on the other axis");
+    if ((n.size.w == .texture_aspect or n.size.h == .texture_aspect) and n.sprite == null and n.nine == null)
+        try report.emit(schema.nodeField(n, if (n.size.w == .texture_aspect) .w else .h), null, "texture aspect requires a sprite or nine-slice");
+    if (!schema.boundsOrdered(n.min.w, n.max.w)) try report.emit("min.w", null, "exceeds max.w");
+    if (!schema.boundsOrdered(n.min.h, n.max.h)) try report.emit("min.h", null, "exceeds max.h");
+    for (std.enums.values(schema.Property)) |prop| {
+        const v = schema.property(n, prop) orelse continue;
+        const valid = if (wire) |w| validValue(prop, v, w.textures, w.strings) else switch (prop) {
+            // The baker validates these while resolving the palette and assets.
+            .tex, .tint, .font_file => true,
+            else => schema.validValue(prop, v),
+        };
+        if (!valid) try report.emit(schema.nodeField(n, prop), prop, "invalid value");
+    }
+    if (texture) |t| {
+        const region = schema.property(n, .region).?.region;
+        const border = if (n.nine) |nine| nine.border else 0;
+        if (schema.textureIssue(t.width, t.height, region, border)) |issue| switch (issue) {
+            .region_outside_texture => try report.emit(schema.nodeField(n, .region), null, "region is outside the texture"),
+            .border_exceeds_extent => try report.emit(schema.nodeField(n, .border), null, "twice the nine-slice border exceeds the smaller texture extent"),
+        };
+    }
+    if (n.authored_defaults != 0) {
+        const offset_bits = schema.propertyBit(.x) | schema.propertyBit(.y);
+        const offset = n.authored_defaults & offset_bits;
+        if (n.state.len == 0 or n.authored_defaults & ~schema.defaultPropertyBits(n) != 0 or
+            (offset != 0 and offset != offset_bits))
+            try report.emit("state", null, "invalid authored node defaults");
+    }
+    if (n.state.len != 0 and !schema.validValue(.state, .{ .state = n.state }))
+        try report.emit("state", null, "invalid state selection; use .none for uncategorized states");
+}
+
+const AddressKey = struct {
+    scope: u32,
+    path: []const u8,
+    prop: ?schema.Property = null,
+
+    const Context = struct {
+        pub fn hash(_: Context, key: AddressKey) u64 {
+            const seed = @as(u64, key.scope) << 8 | if (key.prop) |prop| @as(u64, @backingInt(prop)) + 1 else 0;
+            return std.hash.Wyhash.hash(seed, key.path);
+        }
+
+        pub fn eql(_: Context, a: AddressKey, b: AddressKey) bool {
+            return a.scope == b.scope and a.prop == b.prop and schema.eql(a.path, b.path);
+        }
+    };
+
+    fn Map(comptime T: type) type {
+        return std.HashMapUnmanaged(AddressKey, T, Context, std.hash_map.default_max_load_percentage);
+    }
+};
+
+const Definition = struct {
+    path: []const u8,
+    kind: enum(u8) { child, override, category, state },
+    prop: ?schema.Property = null,
+    state: []const u8 = "",
+
+    fn weight(key: Definition) usize {
+        return key.path.len +| key.state.len +| 1;
+    }
+
+    const Context = struct {
+        pub fn hash(_: Context, key: Definition) u64 {
+            var hasher = std.hash.Wyhash.init(@backingInt(key.kind));
+            hasher.update(key.path);
+            hasher.update(key.state);
+            if (key.prop) |prop| hasher.update(&.{@backingInt(prop)});
+            return hasher.final();
+        }
+        pub fn eql(_: Context, a: Definition, b: Definition) bool {
+            return a.kind == b.kind and a.prop == b.prop and schema.eql(a.path, b.path) and schema.eql(a.state, b.state);
+        }
+    };
+};
+
+/// Each key has a timeline of definitions visible in the prototype forest's DFS order.
+const InheritedIndex = struct {
+    keys: std.HashMapUnmanaged(Definition, Timeline, Definition.Context, std.hash_map.default_max_load_percentage) = .empty,
+
+    const Payload = union(enum) { child: u32, override: schema.Value, state: []const schema.Patch, present };
+    const Match = struct { scope: u32, payload: Payload };
+    const Event = struct {
+        stamp: u32,
+        active: ?u32,
+        match: ?Match,
+    };
+    const Timeline = struct {
+        events: std.ArrayList(Event) = .empty,
+        active: ?u32 = null,
+    };
+
+    fn enter(index: *InheritedIndex, a: Allocator, key: Definition, stamp: u32, match: Match) ReadError!void {
+        const entry = try index.keys.getOrPut(a, key);
+        if (!entry.found_existing) entry.value_ptr.* = .{};
+        const timeline = entry.value_ptr;
+        const active: u32 = @intCast(timeline.events.items.len);
+        try timeline.events.append(a, .{ .stamp = stamp, .active = timeline.active, .match = match });
+        timeline.active = active;
+    }
+
+    fn leave(index: *InheritedIndex, a: Allocator, key: Definition, stamp: u32) ReadError!void {
+        const timeline = index.keys.getPtr(key).?;
+        timeline.active = timeline.events.items[timeline.active.?].active;
+        try timeline.events.append(a, .{
+            .stamp = stamp,
+            .active = null,
+            .match = if (timeline.active) |active| timeline.events.items[active].match else null,
+        });
+    }
+
+    fn get(index: InheritedIndex, key: Definition, stamp: u32) ?Match {
+        const timeline = index.keys.get(key) orelse return null;
+        const events = timeline.events.items;
+        // A 32-bit stream can encode fewer than 2^32 events for any key.
+        var lo: usize = 0;
+        var hi: usize = events.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (events[mid].stamp <= stamp) lo = mid + 1 else hi = mid;
+        }
+        return if (lo == 0) null else events[lo - 1].match;
+    }
+};
+
+const WorkBudget = struct {
+    remaining: usize,
+    exhausted: bool = false,
+
+    fn spend(work: *WorkBudget, n: usize) bool {
+        if (work.exhausted or n > work.remaining) {
+            work.exhausted = true;
+            return false;
+        }
+        work.remaining -= n;
+        return true;
+    }
+};
+
+/// Resolves named addresses against stored records without expanding any instances.
+const Graph = struct {
+    model: Model,
+    roots: []?u32,
+    longest_mount: []usize,
+    stamps: []u32,
+    terminal: []u32,
+    child_keys: [][]const u8,
+    override_lists: []Expansion,
+    effective_overrides: [][]const schema.Patch,
+    index: InheritedIndex = .{},
+    override_index: InheritedIndex = .{},
+    work: *WorkBudget,
+    has_mounts: bool = false,
+
+    fn template(g: Graph, index: u32) ?u32 {
+        const reference = g.model.nodes[index].component orelse if (g.roots[index]) |d| g.model.documents[d].base else null;
+        return if (reference) |d| g.model.documents[d].root else null;
+    }
+
+    const IndexPass = enum { addresses, overrides };
+
+    fn definitions(g: *Graph, a: Allocator, scope: u32, stamp: u32, entering: bool, pass: IndexPass) ReadError!void {
+        if (pass == .overrides) {
+            for (g.effective_overrides[scope]) |patch| {
+                const key: Definition = .{ .kind = .override, .path = patch.node, .prop = patch.prop };
+                try g.event(a, key, stamp, scope, .{ .override = patch.value }, entering);
+            }
+            return;
+        }
+        const node = g.model.nodes[scope];
+        var child = scope + 1;
+        while (child < node.end) : (child = g.model.nodes[child].end) {
+            const key: Definition = .{ .kind = .child, .path = g.child_keys[child] };
+            try g.event(a, key, stamp, scope, .{ .child = child }, entering);
+        }
+        if (g.roots[scope]) |doc| for (g.model.documents[doc].states) |group| {
+            try g.event(a, .{ .kind = .category, .path = group.name }, stamp, scope, .present, entering);
+            for (group.states) |state| {
+                try g.event(a, .{ .kind = .state, .path = group.name, .state = state.name }, stamp, scope, .{ .state = state.set }, entering);
+            }
+        };
+    }
+
+    fn event(g: *Graph, a: Allocator, key: Definition, stamp: u32, scope: u32, payload: InheritedIndex.Payload, entering: bool) ReadError!void {
+        if (!g.work.spend(key.weight())) return error.ValidationLimit;
+        const index = if (key.kind == .override) &g.override_index else &g.index;
+        if (entering)
+            try index.enter(a, key, stamp, .{ .scope = scope, .payload = payload })
+        else
+            try index.leave(a, key, stamp);
+    }
+
+    fn indexDefinitions(g: *Graph, a: Allocator, pass: IndexPass, report: *Report) ReadError!void {
+        const len = g.model.nodes.len;
+        const first_child = try a.alloc(?u32, len);
+        const next = try a.alloc(?u32, len);
+        @memset(first_child, null);
+        for (0..len) |i| {
+            if (g.template(@intCast(i))) |parent| {
+                next[i] = first_child[parent];
+                first_child[parent] = @intCast(i);
+            }
+        }
+        // The input graph has been checked for cycles, so each scope is visited once.
+        var stamp: u32 = 0;
+        for (0..len) |i| {
+            if (g.template(@intCast(i)) != null) continue;
+            var scope: u32 = @intCast(i);
+            var entering = true;
+            while (true) : (stamp += 1) {
+                report.site = .{ .scope = scope, .kind = if (pass == .overrides) .override else .node };
+                try g.definitions(a, scope, stamp, entering, pass);
+                if (entering) {
+                    g.stamps[scope] = stamp;
+                    g.terminal[scope] = @intCast(i);
+                    if (first_child[scope]) |child| {
+                        g.longest_mount[child] = @max(g.longest_mount[child], g.longest_mount[scope]);
+                        scope = child;
+                        continue;
+                    }
+                    entering = false;
+                } else {
+                    if (scope == i) break;
+                    const parent = g.template(scope).?;
+                    if (next[scope]) |sibling| {
+                        scope = sibling;
+                        entering = true;
+                    } else scope = parent;
+                }
+                if (entering) g.longest_mount[scope] = @max(g.longest_mount[scope], g.longest_mount[g.template(scope).?]);
+            }
+            stamp += 1;
+        }
+    }
+
+    fn definitionAt(g: Graph, key: Definition, scope: u32) ?InheritedIndex.Match {
+        if (!g.work.spend(key.weight())) return null;
+        return (if (key.kind == .override) g.override_index else g.index).get(key, g.stamps[scope]);
+    }
+
+    const Child = struct { index: u32, scope: u32, tail: []const u8 };
+
+    fn childAt(g: Graph, scope: u32, path: []const u8) ?Child {
+        var offset: usize = 0;
+        var best: ?Child = null;
+        const last_mount_end = g.longest_mount[scope];
+        while (true) {
+            const search_end = if (offset == 0) path.len else @min(last_mount_end + 1, path.len);
+            const end = std.mem.indexOfScalarPos(u8, path[0..search_end], offset, '/') orelse
+                if (search_end == path.len) path.len else return best;
+            if (g.definitionAt(.{ .kind = .child, .path = path[0..end] }, scope)) |match| {
+                const child = match.payload.child;
+                if (best == null or g.stamps[match.scope] > g.stamps[best.?.scope] or
+                    (match.scope == best.?.scope and child < best.?.index))
+                    best = .{ .index = child, .scope = match.scope, .tail = path[@min(end + 1, path.len)..] };
+            }
+            if (end >= last_mount_end or end == path.len or g.work.exhausted) return best;
+            offset = end + 1;
+        }
+    }
+
+    fn lookup(g: Graph, start: u32, path: []const u8) ?u32 {
+        var scope = start;
+        var tail = path;
+        while (tail.len != 0) {
+            const child = g.childAt(scope, tail) orelse return null;
+            scope = child.index;
+            tail = child.tail;
+        }
+        return scope;
+    }
+
+    fn property(g: Graph, start: u32, path: []const u8, prop: schema.Property, include_local: bool) ?schema.Value {
+        var scope = start;
+        var tail = path;
+        var override_scope = if (include_local) start else g.template(start);
+        while (true) {
+            const child = if (tail.len == 0) null else g.childAt(scope, tail);
+            if (override_scope) |from| {
+                if (g.definitionAt(.{ .kind = .override, .path = tail, .prop = prop }, from)) |match| {
+                    if (child == null or g.stamps[match.scope] >= g.stamps[child.?.scope]) return match.payload.override;
+                }
+            }
+            const found = child orelse return if (tail.len == 0) schema.property(g.model.nodes[g.terminal[scope]].local, prop) else null;
+            scope = found.index;
+            tail = found.tail;
+            override_scope = scope;
+        }
+    }
+
+    fn address(g: Graph, start: u32, path: []const u8, prop: schema.Property, group: []const u8) bool {
+        const scope = g.lookup(start, path) orelse return false;
+        if (prop == .state)
+            return g.definitionAt(.{ .kind = .category, .path = group }, scope) != null;
+        if (prop == .gap) {
+            const layout = g.property(start, path, .layout, true) orelse return false;
+            return layout.layout != .free;
+        }
+        return schema.property(g.model.nodes[g.terminal[scope]].local, prop) != null;
+    }
+
+    const Expansion = struct {
+        patches: []const schema.Patch,
+        origins: []const usize = &.{},
+
+        fn origin(expansion: Expansion, index: usize) usize {
+            return if (expansion.origins.len == 0) index else expansion.origins[index];
+        }
+    };
+
+    const SelectedState = struct {
+        path: []const u8,
+        selection: schema.Selection,
+    };
+
+    const ExpansionFrame = struct {
+        patches: []const schema.Patch,
+        next_patch: usize = 0,
+        next_selection: usize = 0,
+        ordinary: bool = false,
+        target: ?u32 = null,
+        path: []const u8 = "",
+        selected: ?SelectedState = null,
+        origin: ?usize = null,
+    };
+
+    fn expansionLimit(g: Graph, a: Allocator, report: *Report, frames: anytype, selected: ?SelectedState) ReadError {
+        if (report.sink == null) return error.ValidationLimit;
+        var message: std.Io.Writer.Allocating = .init(a);
+        defer message.deinit();
+        const w = &message.writer;
+        w.writeAll(if (g.work.exhausted)
+            "state expansion exceeds the decoded-size graph validation budget"
+        else
+            "state expansion exceeds the expansion budget") catch return error.OutOfMemory;
+        var separator: []const u8 = "; selection chain: ";
+        for (frames) |frame| if (frame.selected) |step| {
+            writeSelection(w, separator, step) catch return error.OutOfMemory;
+            separator = " -> ";
+        };
+        if (selected) |step| writeSelection(w, separator, step) catch return error.OutOfMemory;
+        report.emit("", null, message.written()) catch |err| return err;
+        report.limit_reported = true;
+        return error.ValidationLimit;
+    }
+
+    fn writeSelection(w: *std.Io.Writer, separator: []const u8, step: SelectedState) std.Io.Writer.Error!void {
+        try w.print("{s}{s}[{s}={s}]", .{ separator, if (step.path.len == 0) "<root>" else step.path, step.selection.category, step.selection.name });
+    }
+
+    fn spendExpansion(g: Graph, remaining: *usize, cost: usize) bool {
+        if (cost > remaining.* or !g.work.spend(cost)) return false;
+        remaining.* -= cost;
+        return true;
+    }
+
+    fn selectedPatches(g: Graph, target: u32, selection: schema.Selection) ?[]const schema.Patch {
+        const match = g.definitionAt(.{ .kind = .state, .path = selection.category, .state = selection.name }, target) orelse return null;
+        return match.payload.state;
+    }
+
+    fn joinPath(a: Allocator, prefix: []const u8, path: []const u8) Allocator.Error![]const u8 {
+        return if (path.len == 0) prefix else if (prefix.len == 0) path else std.fmt.allocPrint(a, "{s}/{s}", .{ prefix, path });
+    }
+
+    const ExpansionCost = struct {
+        units: usize = 0,
+        paths: usize = 0,
+
+        fn add(cost: *ExpansionCost, child: ExpansionCost, prefix_len: usize) void {
+            cost.units +|= child.units +| (child.paths *| prefix_len);
+            cost.paths +|= child.paths;
+        }
+    };
+
+    // Mounts can shadow a path spanning the selection boundary. Without them, the selected
+    // element and state determine all nested targets, so repeated subtrees share a cost.
+    fn checkExpansionCost(g: Graph, a: Allocator, scope: u32, patches: []const schema.Patch, remaining: usize, report: *Report) ReadError!void {
+        if (g.has_mounts) return;
+        const Key = struct { target: u32, patches: [*]const schema.Patch };
+        const Frame = struct {
+            scope: u32,
+            patches: []const schema.Patch,
+            index: usize = 0,
+            next_selection: usize = 0,
+            target: ?u32 = null,
+            cost: ExpansionCost = .{},
+            selected: ?SelectedState = null,
+            origin: ?usize = null,
+        };
+        var memo: std.AutoHashMapUnmanaged(Key, ExpansionCost) = .empty;
+        var active: std.AutoHashMapUnmanaged([*]const schema.Patch, void) = .empty;
+        var frames: std.ArrayList(Frame) = .empty;
+        try frames.append(a, .{ .scope = scope, .patches = patches });
+        try active.put(a, patches.ptr, {});
+        while (frames.items.len != 0) {
+            const frame = &frames.items[frames.items.len - 1];
+            if (frame.index == frame.patches.len) {
+                const done = frames.pop().?;
+                _ = active.remove(done.patches.ptr);
+                if (done.selected) |step| {
+                    try memo.put(a, .{ .target = done.scope, .patches = done.patches.ptr }, done.cost);
+                    const parent = &frames.items[frames.items.len - 1];
+                    parent.cost.add(done.cost, step.path.len);
+                    if (parent.cost.units > remaining)
+                        return g.expansionLimit(a, report, frames.items, step);
+                }
+                continue;
+            }
+            const patch = frame.patches[frame.index];
+            report.site.patch = frame.origin orelse frame.index;
+            if (frame.next_selection == 0) {
+                frame.cost.units +|= patch.node.len +| 1;
+                frame.cost.paths +|= 1;
+            }
+            if (patch.prop != .state or patch.value != .state or frame.next_selection == patch.value.state.len) {
+                frame.index += 1;
+                frame.next_selection = 0;
+                if (frame.cost.units > remaining) return g.expansionLimit(a, report, frames.items, null);
+                continue;
+            }
+            const selection = patch.value.state[frame.next_selection];
+            const step: SelectedState = .{ .path = patch.node, .selection = selection };
+            if (frame.next_selection == 0) frame.target = g.lookup(frame.scope, patch.node);
+            frame.next_selection += 1;
+            const child = if (frame.target) |target| g.selectedPatches(target, selection) else null;
+            if (g.work.exhausted) return g.expansionLimit(a, report, frames.items, step);
+            const selected = child orelse return;
+            frame.cost.units +|= selection.category.len +| selection.name.len +| 1;
+            if (selected.len != 0) {
+                if (active.contains(selected.ptr)) return;
+                const key: Key = .{ .target = frame.target.?, .patches = selected.ptr };
+                if (memo.get(key)) |cost| {
+                    frame.cost.add(cost, patch.node.len);
+                } else {
+                    try active.put(a, selected.ptr, {});
+                    try frames.append(a, .{ .scope = key.target, .patches = selected, .selected = step, .origin = report.site.patch });
+                    continue;
+                }
+            }
+            if (frame.cost.units > remaining) return g.expansionLimit(a, report, frames.items, step);
+        }
+    }
+
+    fn expand(g: Graph, a: Allocator, scratch: Allocator, scope: u32, patches: []const schema.Patch, work: *usize, report: *Report) ReadError!Expansion {
+        if (!hasSelector(patches)) return .{ .patches = patches };
+        try g.checkExpansionCost(scratch, scope, patches, work.*, report);
+        var expanded: std.ArrayList(schema.Patch) = .empty;
+        var origins: std.ArrayList(usize) = .empty;
+        var frames: std.ArrayList(ExpansionFrame) = .empty;
+        try frames.append(scratch, .{ .patches = patches });
+        var active: std.AutoHashMapUnmanaged([*]const schema.Patch, void) = .empty;
+        try active.put(scratch, patches.ptr, {});
+        while (frames.items.len != 0) {
+            const frame = &frames.items[frames.items.len - 1];
+            if (frame.next_patch == frame.patches.len) {
+                if (!frame.ordinary) {
+                    frame.ordinary = true;
+                    frame.next_patch = 0;
+                } else {
+                    _ = active.remove(frame.patches.ptr);
+                    _ = frames.pop();
+                }
+                continue;
+            }
+            var patch = frame.patches[frame.next_patch];
+            const selector = patch.prop == .state and patch.value == .state;
+            if (selector == frame.ordinary) {
+                frame.next_patch += 1;
+                continue;
+            }
+            const origin = frame.origin orelse frame.next_patch;
+            report.site.patch = origin;
+            const prefix = if (frame.selected) |step| step.path else "";
+            if (frame.next_selection == 0) {
+                if (!g.spendExpansion(work, prefix.len +| patch.node.len +| 1))
+                    return g.expansionLimit(scratch, report, frames.items, if (selector and patch.value.state.len != 0)
+                        .{ .path = patch.node, .selection = patch.value.state[0] }
+                    else
+                        null);
+                frame.path = try joinPath(a, prefix, patch.node);
+                if (selector) frame.target = g.lookup(scope, frame.path);
+            }
+            if (selector and frame.next_selection < patch.value.state.len) {
+                const step: SelectedState = .{ .path = frame.path, .selection = patch.value.state[frame.next_selection] };
+                frame.next_selection += 1;
+                if (!g.spendExpansion(work, step.selection.category.len +| step.selection.name.len +| 1))
+                    return g.expansionLimit(scratch, report, frames.items, step);
+                const found = if (frame.target) |target| g.selectedPatches(target, step.selection) else null;
+                if (g.work.exhausted) return g.expansionLimit(scratch, report, frames.items, step);
+                if (found) |selected| {
+                    if (selected.len == 0) continue;
+                    if ((try active.getOrPut(scratch, selected.ptr)).found_existing) {
+                        try report.emit(step.path, .state, "cyclic state selection");
+                        continue;
+                    }
+                    try frames.append(scratch, .{ .patches = selected, .selected = step, .origin = origin });
+                } else try report.emitSelection(step.path, step.selection, frame.origin != null, "unknown state or state target");
+                continue;
+            }
+            frame.next_selection = 0;
+            frame.next_patch += 1;
+            if (selector) continue;
+            patch.node = frame.path;
+            try expanded.append(a, patch);
+            if (report.sink != null) try origins.append(a, origin);
+        }
+        return .{ .patches = expanded.items, .origins = origins.items };
+    }
+
+    fn applyNodeFields(a: Allocator, node: schema.Node, expansion: Expansion) Allocator.Error!Expansion {
+        const defaults = schema.defaultPropertyBits(node) & ~node.authored_defaults;
+        var touched: u32 = 0;
+        for (expansion.patches) |p| {
+            if (p.node.len == 0) touched |= schema.propertyBit(p.prop);
+        }
+        var replay: [schema.property_count]schema.Patch = undefined;
+        var count: usize = 0;
+        for (std.enums.values(schema.Property)) |prop| {
+            if ((touched & ~defaults) & schema.propertyBit(prop) == 0) continue;
+            if (schema.property(node, prop)) |value| {
+                replay[count] = .{ .prop = prop, .value = value };
+                count += 1;
+            }
+        }
+        if (count == 0) return expansion;
+        const patches = try a.alloc(schema.Patch, expansion.patches.len + count);
+        @memcpy(patches[0..expansion.patches.len], expansion.patches);
+        @memcpy(patches[expansion.patches.len..], replay[0..count]);
+        if (expansion.origins.len == 0) return .{ .patches = patches };
+        const origins = try a.alloc(usize, patches.len);
+        @memcpy(origins[0..expansion.origins.len], expansion.origins);
+        @memset(origins[expansion.origins.len..], 0);
+        return .{ .patches = patches, .origins = origins };
+    }
+
+    fn uniqueSelections(g: Graph, a: Allocator, seen: *schema.SelectionKey.Set, patches: []const schema.Patch, report: *Report) ReadError!void {
+        seen.clearRetainingCapacity();
+        for (patches, 0..) |patch, i| {
+            if (patch.prop != .state or patch.value != .state) continue;
+            report.site.patch = i;
+            for (patch.value.state) |selection| {
+                if (!g.work.spend(patch.node.len +| selection.category.len +| 1)) return error.ValidationLimit;
+                const key: schema.SelectionKey = .{ .path = patch.node, .category = selection.category };
+                if ((try seen.getOrPut(a, key)).found_existing) try report.emitSelection(patch.node, selection, false, "duplicate state selection");
+            }
+        }
+    }
+
+    fn indexOverrides(g: *Graph, a: Allocator, temp: *std.heap.ArenaAllocator, work: *usize, report: *Report) ReadError!void {
+        var last: AddressKey.Map(usize) = .empty;
+        var selections: schema.SelectionKey.Set = .empty;
+        for (g.model.nodes, 0..) |n, i| {
+            const scope: u32 = @intCast(i);
+            report.site = .{ .scope = scope, .kind = .override };
+            const patches = if (n.local.state.len != 0) blk: {
+                const combined = try a.alloc(schema.Patch, n.local.overrides.len + 1);
+                combined[0] = .{ .prop = .state, .value = .{ .state = n.local.state } };
+                @memcpy(combined[1..], n.local.overrides);
+                break :blk combined;
+            } else n.local.overrides;
+            try g.uniqueSelections(a, &selections, patches, report);
+            last.clearRetainingCapacity();
+            for (patches, 0..) |p, patch_index| {
+                if (p.prop == .state) continue;
+                report.site.patch = patch_index;
+                if (!g.work.spend(p.node.len +| 1)) return error.ValidationLimit;
+                const entry = try last.getOrPut(a, .{ .scope = scope, .path = p.node, .prop = p.prop });
+                if (entry.found_existing) try report.emit(p.node, p.prop, "duplicate override");
+                entry.value_ptr.* = patch_index;
+            }
+            var expanded = try g.expand(a, temp.allocator(), scope, patches, work, report);
+            if (n.local.state.len != 0 and g.template(scope) == null)
+                expanded = try applyNodeFields(a, n.local, expanded);
+            _ = temp.reset(.retain_capacity);
+            g.override_lists[i] = expanded;
+            last.clearRetainingCapacity();
+            for (expanded.patches, 0..) |p, patch_index| {
+                if (p.value != schema.propertyType(p.prop) or p.prop == .state) continue;
+                try last.put(a, .{ .scope = scope, .path = p.node, .prop = p.prop }, patch_index);
+            }
+            if (last.count() == expanded.patches.len) {
+                g.effective_overrides[i] = expanded.patches;
+            } else {
+                const effective = try a.alloc(schema.Patch, last.count());
+                var entries = last.valueIterator();
+                for (effective) |*p| p.* = expanded.patches[entries.next().?.*];
+                g.effective_overrides[i] = effective;
+            }
+        }
+        try g.indexDefinitions(a, .overrides, report);
+    }
+
+    fn checkPatches(g: Graph, a: Allocator, textures: TextureLookup, expansion: Expansion, report: *Report) ReadError!void {
+        const scope = report.site.scope;
+        const include_local = report.site.kind == .state;
+        const Update = struct { value: schema.Value, origin: usize };
+        var updates: AddressKey.Map(Update) = .empty;
+        for (expansion.patches, 0..) |p, i| {
+            const path = p.node;
+            report.site.patch = expansion.origin(i);
+            if (!g.work.spend(path.len +| 1)) return error.ValidationLimit;
+            if (p.prop != .gap and !g.address(scope, path, p.prop, "")) {
+                if (g.work.exhausted) return error.ValidationLimit;
+                try report.emit(path, p.prop, "patch targets a missing node or property");
+                continue;
+            }
+            if (p.value != schema.propertyType(p.prop)) continue;
+            if (p.value == .size and p.value.size == .texture_aspect and !g.address(scope, path, .tex, "")) {
+                if (g.work.exhausted) return error.ValidationLimit;
+                try report.emit(path, p.prop, "texture aspect requires a sprite or nine-slice");
+            }
+            switch (p.prop) {
+                .min_w, .min_h, .max_w, .max_h, .tex, .region, .border, .layout => {
+                    try updates.put(a, .{ .scope = scope, .path = path, .prop = p.prop }, .{ .value = p.value, .origin = report.site.patch.? });
+                },
+                .gap => {
+                    const layout = g.updated(updates, scope, path, .layout, include_local);
+                    if (g.work.exhausted) return error.ValidationLimit;
+                    if (layout == null or layout.?.layout == .free) try report.emit(path, .gap, "gap requires an active stack layout");
+                },
+                else => {},
+            }
+        }
+        var iter = updates.iterator();
+        while (iter.next()) |entry| {
+            const key = entry.key_ptr.*;
+            const path = key.path;
+            const prop = key.prop.?;
+            report.site.patch = entry.value_ptr.origin;
+            switch (prop) {
+                .min_w, .max_w, .min_h, .max_h => {
+                    const width = prop == .min_w or prop == .max_w;
+                    const min = if (width) schema.Property.min_w else .min_h;
+                    const max = if (width) schema.Property.max_w else .max_h;
+                    if (prop == min and updates.contains(.{ .scope = scope, .path = path, .prop = max })) continue;
+                    const lo = g.updated(updates, scope, path, min, include_local);
+                    const hi = g.updated(updates, scope, path, max, include_local);
+                    if (g.work.exhausted) return error.ValidationLimit;
+                    if (!schema.boundsOrdered(if (lo) |v| v.limit else null, if (hi) |v| v.limit else null))
+                        try report.emit(path, prop, if (width) "min_w exceeds max_w" else "min_h exceeds max_h");
+                },
+                .tex, .region, .border => {
+                    // Check texture geometry once per target, even when several inputs changed.
+                    if (prop != .region and updates.contains(.{ .scope = scope, .path = path, .prop = .region })) continue;
+                    if (prop == .tex and updates.contains(.{ .scope = scope, .path = path, .prop = .border })) continue;
+                    const tex = g.updated(updates, scope, path, .tex, include_local);
+                    if (g.work.exhausted) return error.ValidationLimit;
+                    const texture_path = (tex orelse continue).string;
+                    if (!g.work.spend(texture_path.len +| 1)) return error.ValidationLimit;
+                    const t = textures.get(texture_path) orelse continue;
+                    const region = g.updated(updates, scope, path, .region, include_local);
+                    const border = g.updated(updates, scope, path, .border, include_local);
+                    if (g.work.exhausted) return error.ValidationLimit;
+                    if (schema.textureIssue(t.width, t.height, if (region) |v| v.region else null, if (border) |v| v.number else 0)) |issue|
+                        try report.emit(path, prop, switch (issue) {
+                            .region_outside_texture => "region is outside the texture",
+                            .border_exceeds_extent => "twice the nine-slice border exceeds the smaller texture extent",
+                        });
+                },
+                .layout => {},
+                else => unreachable,
+            }
+        }
+    }
+
+    fn updated(g: Graph, updates: anytype, scope: u32, path: []const u8, prop: schema.Property, is_state: bool) ?schema.Value {
+        return if (updates.get(.{ .scope = scope, .path = path, .prop = prop })) |value| value.value else g.property(scope, path, prop, is_state);
+    }
+};
+
+const TextureLookup = union(enum) {
+    decoded: StringMap(Texture),
+    baked: std.StringHashMapUnmanaged(Texture),
+
+    fn get(table: TextureLookup, path: []const u8) ?Texture {
+        return switch (table) {
+            .decoded => |texture| if (path.len == 0) null else texture.get(path.ptr),
+            .baked => |texture| texture.get(path),
+        };
+    }
+};
+
+fn indexGraph(a: Allocator, model: Model, work: *WorkBudget, report: *Report) ReadError!Graph {
+    const len = model.nodes.len;
+    var g: Graph = .{
+        .model = model,
+        .roots = try a.alloc(?u32, len),
+        .longest_mount = try a.alloc(usize, len),
+        .stamps = try a.alloc(u32, len),
+        .terminal = try a.alloc(u32, len),
+        .child_keys = try a.alloc([]const u8, len),
+        .override_lists = try a.alloc(Graph.Expansion, len),
+        .effective_overrides = try a.alloc([]const schema.Patch, len),
+        .work = work,
+    };
+    @memset(g.roots, null);
+    @memset(g.longest_mount, 0);
+    for (model.documents, 0..) |d, i| g.roots[d.root] = @intCast(i);
+    for (model.nodes, 0..) |n, i| {
+        const scope: u32 = @intCast(i);
+        var child = scope + 1;
+        while (child < n.end) : (child = model.nodes[child].end) {
+            const local = model.nodes[child].local;
+            report.site = .{ .scope = child, .kind = .mount };
+            if (!work.spend(local.name.len +| local.mount.len +| 1)) return error.ValidationLimit;
+            g.child_keys[child] = if (local.mount.len == 0) local.name else try std.fmt.allocPrint(a, "{s}/{s}", .{ local.mount, local.name });
+            if (local.mount.len != 0) {
+                g.has_mounts = true;
+                g.longest_mount[scope] = @max(g.longest_mount[scope], g.child_keys[child].len);
+            }
+        }
+    }
+    try g.indexDefinitions(a, .addresses, report);
+    return g;
+}
+
+pub const Issue = struct {
+    site: Site,
+    path: []const u8,
+    property: ?schema.Property = null,
+    selection: ?schema.Selection = null,
+    nested: bool = false,
+    message: []const u8,
+
+    pub const Site = struct {
+        scope: u32 = 0,
+        kind: enum { node, mount, child, exposure, category, override, state } = .node,
+        name: []const u8 = "",
+        category: []const u8 = "",
+        patch: ?usize = null,
+    };
+};
+
+pub const IssueSink = struct {
+    context: *anyopaque,
+    report: *const fn (*anyopaque, Issue) Allocator.Error!void,
+};
+
+const Report = struct {
+    site: Issue.Site = .{},
+    sink: ?IssueSink,
+    limit_reported: bool = false,
+
+    fn emit(report: Report, path: []const u8, property: ?schema.Property, message: []const u8) ReadError!void {
+        const sink = report.sink orelse return error.BadUiBinary;
+        try sink.report(sink.context, .{ .site = report.site, .path = path, .property = property, .message = message });
+    }
+
+    fn emitSelection(report: Report, path: []const u8, selection: schema.Selection, nested: bool, message: []const u8) ReadError!void {
+        const sink = report.sink orelse return error.BadUiBinary;
+        try sink.report(sink.context, .{ .site = report.site, .path = path, .selection = selection, .nested = nested, .message = message });
+    }
+};
+
+/// The reader and baker use the same graph checks and work budget. The baker supplies source locations.
+pub fn checkBaked(gpa: Allocator, model: Model, sink: IssueSink) ReadError!void {
+    var sizing: DecodedSize = .{};
+    encodeValue(&sizing, model) catch return error.BadUiBinary;
+    var textures: std.StringHashMapUnmanaged(Texture) = .empty;
+    defer textures.deinit(gpa);
+    for (model.textures) |t| try textures.put(gpa, t.path, t);
+    try checkGraph(gpa, model, .{ .baked = textures }, sizing.bytes, sink);
+}
+
+fn checkGraph(arena: Allocator, model: Model, textures: TextureLookup, decoded_size: usize, sink: ?IssueSink) ReadError!void {
+    var report: Report = .{ .sink = sink };
+    var budget: WorkBudget = .{ .remaining = decoded_size *| 128 };
+    validateGraph(arena, model, textures, &budget, &report) catch |err| switch (err) {
+        error.ValidationLimit => if (sink == null) return err else if (!report.limit_reported) try report.emit("", null, "graph exceeds the validation budget"),
+        else => return err,
+    };
+}
+
+fn validateGraph(gpa: Allocator, model: Model, table: TextureLookup, budget: *WorkBudget, report: *Report) ReadError!void {
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var g = try indexGraph(a, model, budget, report);
+    var work = patchWork(model);
+    var temp = std.heap.ArenaAllocator.init(gpa);
+    defer temp.deinit();
+    const validation = temp.allocator();
+    try g.indexOverrides(a, &temp, &work, report);
+    var children: std.StringHashMapUnmanaged(void) = .empty;
+    for (model.nodes, 0..) |n, i| {
+        const scope: u32 = @intCast(i);
+        var child = scope + 1;
+        children.clearRetainingCapacity();
+        while (child < n.end) : (child = model.nodes[child].end) {
+            const mount = model.nodes[child].local.mount;
+            const key = g.child_keys[child];
+            report.site = .{ .scope = child, .kind = .child };
+            if (!budget.spend(key.len +| 1)) return error.ValidationLimit;
+            if ((try children.getOrPut(a, key)).found_existing) try report.emit(key, null, "duplicate child at mount");
+            report.site.kind = .mount;
+            if (g.template(scope)) |parent| {
+                if (g.lookup(parent, mount) == null) {
+                    if (budget.exhausted) return error.ValidationLimit;
+                    try report.emit(mount, null, "unknown inherited parent");
+                } else if (g.lookup(parent, key) != null) {
+                    try report.emit(key, null, "child conflicts with an inherited node");
+                }
+            } else if (mount.len != 0) try report.emit(mount, null, "unknown inherited parent");
+            if (budget.exhausted) return error.ValidationLimit;
+        }
+    }
+    for (g.override_lists, 0..) |expansion, i| {
+        if (expansion.patches.len == 0) continue;
+        report.site = .{ .scope = @intCast(i), .kind = .override };
+        try g.checkPatches(validation, table, expansion, report);
+        _ = temp.reset(.retain_capacity);
+    }
+    var selectors: schema.SelectionKey.Set = .empty;
+    for (model.documents) |d| {
+        for (d.exposes) |x| {
+            report.site = .{ .scope = d.root, .kind = .exposure, .name = x.name };
+            if (!g.address(d.root, x.node, x.prop, x.category)) {
+                if (budget.exhausted) return error.ValidationLimit;
+                try report.emit(x.node, x.prop, if (x.prop == .gap) "gap requires an active stack layout" else "exposure targets a missing node, property, or category");
+            }
+        }
+        for (d.states) |category| {
+            report.site = .{ .scope = d.root, .kind = .category, .category = category.name };
+            if (d.base) |base| {
+                if (g.definitionAt(.{ .kind = .category, .path = category.name }, model.documents[base].root) != null)
+                    try report.emit("", null, "category is also declared in a base component");
+                if (budget.exhausted) return error.ValidationLimit;
+            }
+            for (category.states) |state| {
+                if (state.set.len == 0) continue;
+                report.site = .{ .scope = d.root, .kind = .state, .category = category.name, .name = state.name };
+                try g.uniqueSelections(a, &selectors, state.set, report);
+                const expansion = try g.expand(validation, validation, d.root, state.set, &work, report);
+                try g.checkPatches(validation, table, expansion, report);
+                _ = temp.reset(.retain_capacity);
+            }
+        }
+    }
+}
+
+fn authoredWork(patches: []const schema.Patch) usize {
+    var total: usize = 0;
+    for (patches) |p| {
+        total +|= p.node.len +| 1;
+        if (p.value == .state) total +|= selectionWork(p.value.state);
+    }
+    return total;
+}
+
+fn selectionWork(selections: []const schema.Selection) usize {
+    var total: usize = 0;
+    for (selections) |selection| total +|= selection.category.len +| selection.name.len +| 1;
+    return total;
+}
+
+const min_expansion_budget = 4_000_000;
+
+fn patchWork(model: Model) usize {
+    var total: usize = 0;
+    for (model.nodes) |n| {
+        total +|= authoredWork(n.local.overrides);
+        if (n.local.state.len != 0) total +|= 1 +| selectionWork(n.local.state);
+    }
+    for (model.documents) |d| for (d.states) |category| for (category.states) |state| {
+        total +|= authoredWork(state.set);
+    };
+    // Component instances are stored once, but selectors can fan out over many concrete paths.
+    return @max(total *| 64, min_expansion_budget);
+}
+
+fn hasSelector(patches: []const schema.Patch) bool {
+    for (patches) |p| if (p.prop == .state and p.value == .state) return true;
+    return false;
+}
+
+fn componentIndex(model: Model, ref: ?u32) bool {
+    const index = ref orelse return true;
+    return index < model.documents.len and model.documents[index].kind == .component;
+}
+
+pub const Edge = struct { from: u32, to: u32, node: ?u32 };
+
+/// All table indices and subtree extents must already have been validated.
+pub fn cycles(a: Allocator, model: Model) Allocator.Error![]Edge {
+    var edges: std.ArrayList(Edge) = .empty;
+    errdefer edges.deinit(a);
+    const marks = try a.alloc(enum { unseen, active, done }, model.documents.len);
+    defer a.free(marks);
+    @memset(marks, .unseen);
+    const Frame = struct { doc: u32, cursor: u32, base: bool = true };
+    var stack: std.ArrayList(Frame) = .empty;
+    defer stack.deinit(a);
+    for (marks, 0..) |mark, i| {
+        if (mark != .unseen) continue;
+        marks[i] = .active;
+        try stack.append(a, .{ .doc = @intCast(i), .cursor = model.documents[i].root });
+        while (stack.items.len != 0) {
+            const f = &stack.items[stack.items.len - 1];
+            const d = model.documents[f.doc];
+            var node: ?u32 = null;
+            const next = next: {
+                if (f.base) {
+                    f.base = false;
+                    if (d.base) |base| break :next base;
+                }
+                const end = model.nodes[d.root].end;
+                while (f.cursor < end) {
+                    defer f.cursor += 1;
+                    if (model.nodes[f.cursor].component) |component| {
+                        node = f.cursor;
+                        break :next component;
+                    }
+                }
+                marks[f.doc] = .done;
+                _ = stack.pop();
+                continue;
+            };
+            switch (marks[next]) {
+                .active => try edges.append(a, .{ .from = f.doc, .to = next, .node = node }),
+                .unseen => {
+                    marks[next] = .active;
+                    try stack.append(a, .{ .doc = next, .cursor = model.documents[next].root });
+                },
+                .done => {},
+            }
+        }
+    }
+    return edges.toOwnedSlice(a);
+}
+
+const test_patches: []const schema.Patch = &.{
+    .{ .prop = .tex, .value = .{ .string = "art.png" } },
+    .{ .prop = .x, .value = .{ .number = 2 } },
+};
+
+fn testFixture() Model {
+    return .{
+        .textures = &.{.{ .path = "art.png", .width = 8, .height = 8 }},
+        .documents = &.{
+            .{
+                .name = "Base",
+                .kind = .component,
+                .canvas = .{ 64, 64 },
+                .base = null,
+                .root = 0,
+                .exposes = &.{.{ .name = "Picture", .prop = .tex }},
+                .states = &.{.{ .name = "", .states = &.{.{ .name = "active", .set = test_patches }} }},
+                .behaviors = &.{"Widget"},
+            },
+            .{ .name = "Home", .kind = .screen, .canvas = null, .base = null, .root = 2, .exposes = &.{}, .states = &.{}, .behaviors = &.{} },
+        },
+        .nodes = &.{
+            .{ .end = 2, .component = null, .local = .{ .name = "Root", .sprite = .{ .tex = "art.png", .region = .{ 1, 1, 6, 6 } } } },
+            .{ .end = 2, .component = null, .local = .{ .name = "Label", .text = .{ .style = "body" } } },
+            .{ .end = 3, .component = 0, .local = .{ .name = "Home", .overrides = test_patches } },
+        },
+    };
+}
+
+fn refreshHash(bytes: []u8) void {
+    put(u64, bytes, 8, Hash.hash(0, bytes[16..]));
+}
+
+test "schema changes have a separate read error" {
+    const a = std.testing.allocator;
+    const bytes = try write(a, testFixture());
+    defer a.free(bytes);
+    put(u64, bytes, 24, schema_id ^ 1);
+    refreshHash(bytes);
+    try std.testing.expectError(error.SchemaMismatch, read(a, a, bytes));
+}
+
+test "hash-valid binary rejects invalid patch kinds, asset paths, floats and required names" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var model = testFixture();
+    var nodes: [3]Node = model.nodes[0..3].*;
+    model.nodes = &nodes;
+
+    var bad = nodes;
+    bad[2].local.overrides = &.{.{ .prop = .visible, .value = .{ .byte = 1 } }};
+    bad[1].local.text.?.style = "";
+    bad[0].local.sprite.?.tex = "missing.png";
+    for (bad, 0..) |node, i| {
+        nodes[i] = node;
+        const bytes = try write(a, model);
+        defer a.free(bytes);
+        try std.testing.expectError(error.BadUiBinary, read(a, arena.allocator(), bytes));
+        nodes[i] = testFixture().nodes[i];
+    }
+    nodes[0].local.offset[0] = std.math.nan(f32);
+    const bytes = try write(a, model);
+    defer a.free(bytes);
+    try std.testing.expectError(error.BadUiBinary, read(a, arena.allocator(), bytes));
+}
+
+test "ordered patch lists use the current layout and enforce selected-state bounds" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var model = testFixture();
+    var docs: [2]Document = model.documents[0..2].*;
+    model.documents = &docs;
+    var states = [_]schema.State{
+        .{ .name = "large", .set = &.{.{ .prop = .min_w, .value = .{ .limit = 50 } }} },
+        .{ .name = "stack", .set = &.{
+            .{ .prop = .layout, .value = .{ .layout = .{ .row = .{} } } },
+            .{ .prop = .gap, .value = .{ .number = 3 } },
+        } },
+    };
+    docs[0].states = &.{.{ .name = "", .states = &states }};
+    const valid = try write(a, model);
+    defer a.free(valid);
+    _ = try read(a, arena.allocator(), valid);
+    states[1].set = &.{
+        .{ .prop = .state, .value = .{ .state = &.{.{ .category = "", .name = "large" }} } },
+        .{ .prop = .max_w, .value = .{ .limit = 40 } },
+    };
+    const invalid = try write(a, model);
+    defer a.free(invalid);
+    try std.testing.expectError(error.BadUiBinary, read(a, arena.allocator(), invalid));
+}
+
+test "rehashed word mutations reject corrupt models or decode safely" {
+    const a = std.testing.allocator;
+    const fixture = try write(a, testFixture());
+    defer a.free(fixture);
+    const bytes = try a.dupe(u8, fixture);
+    defer a.free(bytes);
+    const end_word = get(u32, fixture, 20) / 4;
+    var prng: std.Random.DefaultPrng = .init(1234);
+    const random = prng.random();
+    var accepted: usize = 0;
+    var rejected: usize = 0;
+    for (0..1024) |_| {
+        @memcpy(bytes, fixture);
+        for (0..random.intRangeAtMost(usize, 1, 4)) |_| {
+            const pos = random.intRangeLessThan(usize, 4, end_word) * 4;
+            const word = get(u32, bytes, pos);
+            put(u32, bytes, pos, switch (random.intRangeLessThan(u8, 0, 7)) {
+                0 => random.int(u32),
+                1 => 0,
+                2 => 1,
+                3 => 0xffffffff,
+                4 => word +% 1,
+                5 => word -% 1,
+                else => @bitCast(std.math.nan(f32)),
+            });
+        }
+        refreshHash(bytes);
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const decoded = read(a, arena.allocator(), bytes) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.BadUiBinary, error.SchemaMismatch, error.ValidationLimit => {
+                rejected += 1;
+                continue;
+            },
+        };
+        accepted += 1;
+        const encoded = try write(a, decoded);
+        defer a.free(encoded);
+        try std.testing.expectEqualDeep(decoded, try read(a, arena.allocator(), encoded));
+    }
+    try std.testing.expect(accepted > 0 and rejected > 0);
+}
+
+test "a hidden sprite does not inherit the first texture's dimensions" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var model = testFixture();
+    var nodes: [3]Node = model.nodes[0..3].*;
+    model.nodes = &nodes;
+    nodes[0].local.sprite = .{ .region = .{ 0, 0, 30, 30 } };
+    nodes[2].local.overrides = &.{.{ .prop = .tex, .value = .{ .string = "" } }};
+    var docs: [2]Document = model.documents[0..2].*;
+    model.documents = &docs;
+    docs[0].states = &.{};
+    const bytes = try write(a, model);
+    defer a.free(bytes);
+    const decoded = try read(a, arena.allocator(), bytes);
+    try std.testing.expectEqualStrings("", decoded.nodes[0].local.sprite.?.tex);
+}
+
+test "state validation uses defaults set by an inherited override selector" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var model = testFixture();
+    var docs: [2]Document = model.documents[0..2].*;
+    var nodes: [3]Node = model.nodes[0..3].*;
+    model.documents = &docs;
+    model.nodes = &nodes;
+    docs[0].states = &.{.{ .name = "limits", .states = &.{.{
+        .name = "large",
+        .set = &.{.{ .prop = .min_w, .value = .{ .limit = 50 } }},
+    }} }};
+    nodes[2].local.overrides = &.{.{ .prop = .state, .value = .{ .state = &.{.{ .category = "limits", .name = "large" }} } }};
+    docs[1].states = &.{.{ .name = "", .states = &.{.{
+        .name = "small",
+        .set = &.{.{ .prop = .max_w, .value = .{ .limit = 40 } }},
+    }} }};
+    const bytes = try write(a, model);
+    defer a.free(bytes);
+    try std.testing.expectError(error.BadUiBinary, read(a, arena.allocator(), bytes));
+}
+
+test "reader rejects duplicate path and category pairs in each selector scope" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var model = testFixture();
+    var docs: [2]Document = model.documents[0..2].*;
+    var nodes: [3]Node = model.nodes[0..3].*;
+    model.documents = &docs;
+    model.nodes = &nodes;
+    const selection: schema.Selection = .{ .category = "", .name = "active" };
+    const patch: schema.Patch = .{ .prop = .state, .value = .{ .state = &.{selection} } };
+    nodes[2].local.state = &.{selection};
+    nodes[2].local.overrides = &.{patch};
+    const duplicate_scope = try write(a, model);
+    defer a.free(duplicate_scope);
+    try std.testing.expectError(error.BadUiBinary, read(a, arena.allocator(), duplicate_scope));
+
+    nodes[2].local.state = &.{};
+    nodes[2].local.overrides = &.{.{ .prop = .state, .value = .{ .state = &.{ selection, selection } } }};
+    const duplicate_map = try write(a, model);
+    defer a.free(duplicate_map);
+    try std.testing.expectError(error.BadUiBinary, read(a, arena.allocator(), duplicate_map));
+
+    nodes[2].local.overrides = &.{};
+    docs[1].states = &.{.{ .name = "check", .states = &.{.{ .name = "bad", .set = &.{ patch, patch } }} }};
+    const duplicate_state = try write(a, model);
+    defer a.free(duplicate_state);
+    try std.testing.expectError(error.BadUiBinary, read(a, arena.allocator(), duplicate_state));
+}
