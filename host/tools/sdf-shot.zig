@@ -79,7 +79,7 @@ fn run(a: std.mem.Allocator, path: [:0]const u8) !void {
         .shadow = .{ .offset = .{ 12, 9 }, .color = .{ .r = 90, .g = 40, .b = 160, .a = 210 } },
     } };
     _ = try drawer.render(target, .{
-        .ui_commands = &.{command},
+        .layers = &.{.{ .ui = .{ .commands = &.{command} } }},
         .clear = .{ .r = 14, .g = 22, .b = 38, .a = 255 },
         .text = .{ .engine = engine, .uploads = &.{upload} },
     });

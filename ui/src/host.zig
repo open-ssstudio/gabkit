@@ -123,6 +123,14 @@ pub const Screen = struct {
 
     /// Apply uploads before drawing. Finish drawing before another frame on this text engine.
     pub fn frame(s: *Screen) emit.Error!Frame {
+        var result = try s.collect();
+        if (result.atlases.engine) |engine| result.uploads = engine.takeUploads();
+        return result;
+    }
+
+    /// Build commands while leaving uploads pending. Collect all screens sharing an engine,
+    /// then take one upload snapshot before drawing any of them.
+    pub fn collect(s: *Screen) emit.Error!Frame {
         const relayout = try layout.ensure(&s.runtime, s.view);
         const display = try s.cache.get(&s.runtime);
         const engine = s.runtime.engine;
@@ -131,7 +139,7 @@ pub const Screen = struct {
             .changed = display.changed,
             .patched = display.patched,
             .relayout = relayout,
-            .uploads = if (engine) |e| e.takeUploads() else &.{},
+            .uploads = &.{},
             .atlases = .{ .engine = engine },
         };
     }

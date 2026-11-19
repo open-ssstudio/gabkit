@@ -55,14 +55,15 @@ for a field. The optional IME area uses SDL window coordinates. Committed text a
 
 1. Load encoded PNG bytes supplied by the host with `Drawer.loadPng` (SDL 3.4's `SDL_LoadPNG_IO`), or use
    `loadRgba`. Keep a texture slice indexed by the UI model's texture table. The caller releases textures.
-2. Apply UI mutations, lay out the tree and build or retrieve the draw list. Call the text engine's
-   `takeUploads` after collecting glyphs. Pass that snapshot and the tree's device-per-canvas scale as
-   `Frame.text`. The drawer owns a copy and retries queued uploads in order if preparation or submission
-   fails. Submit each snapshot once. On an enqueue allocation failure the caller can retry the same snapshot
-   before its next `takeUploads`.
-3. Call `Drawer.present` to render directly into the window's swapchain with pipelines for its texture
-   format. Optional world commands draw below and above the UI. Sprites rotate in radians around their
-   destination center after applying per-axis scale. Solid quads use a reusable white texture.
+2. Call `Screen.collect` on every screen sharing the text engine. After all screens have collected
+   glyphs, call `Text.capture(engine)` once and pass that snapshot as `Frame.text`. Set each UI layer's
+   `canvas_scale` from its tree when using the SDF scale override. The drawer copies the snapshot
+   and retries queued uploads in order if preparation or submission fails. Submit each snapshot
+   once. On an enqueue allocation failure, retry the same snapshot before the next capture.
+3. Pass UI and world command slices to `Frame.layers` in paint order. Each UI layer has its own
+   texture table and balanced clips. Adjacent compatible runs can batch across layers. Call
+   `Drawer.present` to draw directly to the window's swapchain. Sprites rotate in radians around
+   their destination center after applying per-axis scale. Solid quads use a reusable white texture.
 4. For screenshots, call `Drawer.render` with a same-device RGBA8 `Offscreen`. `readRgba` takes a caller-owned
    slice and waits on a fence. `writePng` makes an opaque PNG for comparison with `ui-shot`.
 
@@ -93,8 +94,8 @@ boundary and uses bounded index chunks inside one render pass. It preserves text
 paint order. Default and Forge settings both reserve 15.125 MiB of host-visible GPU transfer capacity
 (7.125 MiB vertex staging plus 8 MiB atlas staging). This excludes the CPU queue, assets and readback.
 
-The host GPU test warms the shaped engine and redraws a scrolling tree with changing text for 64
-measured frames. It checks UI, text engine and drawer allocations, and counts SDL allocation calls
+The host GPU test warms a shared shaped engine and redraws four screens interleaved with world
+sprites for 64 measured frames, including scrolling and text changes. It checks UI, text engine and drawer allocations, and counts SDL allocation calls
 and requested bytes through `SDL_SetMemoryFunctions`. The test also checks atlas upload retries and
 growth with controlled glyph data.
 It covers offscreen drawing. Allocation counts for swapchain presentation and the callback shell

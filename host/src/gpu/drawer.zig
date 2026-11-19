@@ -37,15 +37,52 @@ pub const Text = struct {
     uploads: []const ui.text_api.Upload,
     /// Device pixels per canvas pixel when sdf_scale_override is set.
     canvas_scale: f32 = 1,
+
+    /// Call once after collecting every screen that shares this engine.
+    pub fn capture(engine: ui.text_api.Engine) Text {
+        return .{ .engine = engine, .uploads = engine.takeUploads() };
+    }
+};
+
+pub const UiLayer = struct {
+    commands: []const draw.Command,
+    textures: []const ?Texture = &.{},
+    /// Device pixels per canvas pixel when sdf_scale_override is set.
+    canvas_scale: f32 = 1,
+};
+
+pub const Layer = union(enum) {
+    ui: UiLayer,
+    world: []const World,
 };
 
 pub const Frame = struct {
+    layers: []const Layer = &.{},
+    // Existing single-screen callers can still use these four fields.
     below_ui: []const World = &.{},
     ui_commands: []const draw.Command = &.{},
     ui_textures: []const ?Texture = &.{},
     above_ui: []const World = &.{},
     text: ?Text = null,
     clear: draw.Color = .{ .r = 0, .g = 0, .b = 0, .a = 255 },
+
+    fn orderedLayers(frame: Frame, legacy: *[3]Layer) ![]const Layer {
+        if (frame.layers.len != 0) {
+            if (frame.below_ui.len != 0 or frame.ui_commands.len != 0 or
+                frame.ui_textures.len != 0 or frame.above_ui.len != 0) return error.MixedFrameLayers;
+            return frame.layers;
+        }
+        legacy.* = .{
+            .{ .world = frame.below_ui },
+            .{ .ui = .{
+                .commands = frame.ui_commands,
+                .textures = frame.ui_textures,
+                .canvas_scale = if (frame.text) |t| t.canvas_scale else 1,
+            } },
+            .{ .world = frame.above_ui },
+        };
+        return legacy;
+    }
 };
 
 const Slot = struct {
@@ -263,24 +300,29 @@ pub const Drawer = struct {
         return ib;
     }
 
-    fn prepare(drawer: *Drawer, frame: Frame, w: u32, h: u32) !void {
+    fn prepare(drawer: *Drawer, layers: []const Layer, w: u32, h: u32) !void {
         drawer.batch.reset(w, h);
         const sample: batch.Sample = if (drawer.options.linear) .sprite_linear else .sprite_point;
-        drawer.world(frame.below_ui, sample);
-        for (frame.ui_commands) |cmd| switch (cmd) {
+        for (layers) |layer| switch (layer) {
+            .world => |commands| drawer.world(commands, sample),
+            .ui => |display| try drawer.prepareUi(display, sample),
+        };
+    }
+
+    fn prepareUi(drawer: *Drawer, display: UiLayer, sample: batch.Sample) !void {
+        for (display.commands) |cmd| switch (cmd) {
             .quad => |q| drawer.batch.quad(.{
-                .texture = try lookup(frame.ui_textures, q.texture),
+                .texture = try lookup(display.textures, q.texture),
                 .src = q.src,
                 .dst = q.dst,
                 .tint = q.tint,
             }, sample, .{}),
-            .nine_slice => |q| drawer.batch.nineSlice(q, try lookup(frame.ui_textures, q.texture), sample),
+            .nine_slice => |q| drawer.batch.nineSlice(q, try lookup(display.textures, q.texture), sample),
             .scissor_push => |clip| try drawer.batch.push(clip),
             .scissor_pop => try drawer.batch.pop(),
-            .glyph => |g| try drawer.glyph(g, if (frame.text) |t| t.canvas_scale else 1),
+            .glyph => |g| try drawer.glyph(g, display.canvas_scale),
         };
         if (drawer.batch.depth != 0) return error.BadScissor;
-        drawer.world(frame.above_ui, sample);
     }
 
     fn world(drawer: *Drawer, commands: []const World, sample: batch.Sample) void {
@@ -382,15 +424,18 @@ pub const Drawer = struct {
         if (capacity_error) return error.AtlasCapacity;
     }
 
-    fn grow(drawer: *Drawer, frame: Frame) !void {
-        var quads = try std.math.add(usize, frame.below_ui.len, frame.above_ui.len);
-        for (frame.ui_commands) |cmd| {
-            quads = try std.math.add(usize, quads, switch (cmd) {
-                .quad, .glyph => 1,
-                .nine_slice => 9,
-                else => 0,
-            });
-        }
+    fn grow(drawer: *Drawer, layers: []const Layer) !void {
+        var quads: usize = 0;
+        for (layers) |layer| switch (layer) {
+            .world => |commands| quads = try std.math.add(usize, quads, commands.len),
+            .ui => |display| for (display.commands) |cmd| {
+                quads = try std.math.add(usize, quads, switch (cmd) {
+                    .quad, .glyph => 1,
+                    .nine_slice => 9,
+                    else => 0,
+                });
+            },
+        };
         if (quads > drawer.batch.vertices.len / 4) {
             const capacity = @max(quads, drawer.batch.vertices.len / 2);
             const vertex_bytes = std.math.cast(u32, try std.math.mul(usize, capacity, 4 * @sizeOf(batch.Vertex))) orelse
@@ -561,13 +606,15 @@ pub const Drawer = struct {
 
     fn renderTarget(drawer: *Drawer, target: Target, frame: Frame, pipelines: [2]?*sdl.SDL_GPUGraphicsPipeline) !Stats {
         try drawer.waitUnfenced();
-        try drawer.grow(frame);
+        var legacy: [3]Layer = undefined;
+        const layers = try frame.orderedLayers(&legacy);
+        try drawer.grow(layers);
         const device = drawer.device;
         const slot = &drawer.slots[drawer.next_slot];
         try slot.wait(device);
         errdefer for (&drawer.arrays) |*array| array.rollback();
         try drawer.ensureAtlasTextures();
-        try drawer.prepare(frame, target.width, target.height);
+        try drawer.prepare(layers, target.width, target.height);
         const uploads = try drawer.uploadBeforeDraw(slot);
         const vertices = std.mem.sliceAsBytes(drawer.batch.vertices[0..drawer.batch.used]);
         if (vertices.len != 0) {

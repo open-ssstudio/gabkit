@@ -47,8 +47,7 @@ pub const Scene = struct {
     pub fn frame(scene: *Scene, drawer: *gpu.Drawer) !gpu.Frame {
         const screen = &scene.screen;
         // Keep glyph uploads pending until any newly visible textures have loaded.
-        _ = try ui.layout.ensure(&screen.runtime, screen.view);
-        const list = (try screen.cache.get(&screen.runtime)).list;
+        const list = (try screen.collect()).list;
         for (list.commands) |cmd| {
             const id = switch (cmd) {
                 .quad => |q| q.texture,
@@ -64,15 +63,9 @@ pub const Scene = struct {
                 return failure;
             };
         }
-        return .{
-            .ui_commands = list.commands,
-            .ui_textures = scene.textures,
-            .text = .{
-                .engine = scene.engine.apiEngine(),
-                .uploads = scene.engine.takeUploads(),
-                .canvas_scale = screen.runtime.scale,
-            },
-        };
+        var text = gpu.Text.capture(scene.engine.apiEngine());
+        text.canvas_scale = screen.runtime.scale;
+        return .{ .ui_commands = list.commands, .ui_textures = scene.textures, .text = text };
     }
 
     fn load(scene: *Scene, drawer: *gpu.Drawer, path: []const u8) !gpu.Texture {

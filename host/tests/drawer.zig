@@ -180,10 +180,10 @@ test "renderer retries owned uploads and redraws changing UI without warm alloca
     try target.readRgba(&pixels);
     try std.testing.expectEqual(64, pixels[4 * 4]);
 
-    try checkWarmShapedFrames(device, target);
+    try checkWarmShapedFrames(device, &target);
 }
 
-fn checkWarmShapedFrames(device: gpu.Device, target: gpu.Offscreen) !void {
+fn checkWarmShapedFrames(device: gpu.Device, target: *gpu.Offscreen) !void {
     var ui_counts = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     var engine_counts = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     var drawer_counts = std.testing.FailingAllocator.init(std.testing.allocator, .{});
@@ -193,13 +193,23 @@ fn checkWarmShapedFrames(device: gpu.Device, target: gpu.Offscreen) !void {
     defer shaped.deinit();
     _ = try shaped.addStyle(.{ .name = "fixture", .fonts = host.text.bundled_fonts[0..1], .size = 12, .mode = .bitmap });
     const engine = shaped.apiEngine();
-    const view: ui.tree.Tree.View = .{ .reference = .{ 32, 32 }, .pixels = .{ 32, 32 } };
-    var tree = try ui.tree.Tree.init(ui_counts.allocator(), scroll_model, "Screen", engine);
-    defer tree.deinit();
-    var cache = ui.emit.Cache.init(ui_counts.allocator());
-    defer cache.deinit();
-    const scroll = tree.find("Scroll").?;
-    const label = tree.find("Scroll/Label").?;
+    var project: ui.Project = .{ .arena = .init(std.testing.allocator), .model = scroll_model, .content_hash = 0 };
+    defer project.deinit();
+    var screens: [4]ui.Screen = undefined;
+    var created: usize = 0;
+    defer for (screens[0..created]) |*screen| screen.deinit();
+    for (&screens) |*screen| {
+        screen.* = try project.create(ui_counts.allocator(), "Screen", .{ .pixels = .{ 32, 32 }, .engine = engine });
+        created += 1;
+    }
+    const scroll = screens[0].runtime.find("Scroll").?;
+    const label = screens[0].runtime.find("Scroll/Label").?;
+    // The second screen shares the page's first glyph. The HUD introduces a new glyph.
+    for (&screens, 0..) |*screen, i| {
+        try screen.node(scroll).set(.y, @floatFromInt(i * 6));
+        try screen.node(label).set(.text, .{ .literal = if (i == 3) "C" else "B" });
+    }
+    try checkLayerOrder(&drawer, target);
     const below: gpu.World = .{ .solid = .{ .dst = .{ .x = 30, .y = 30, .w = 2, .h = 2 }, .tint = .{ .r = 255, .g = 0, .b = 0, .a = 255 } } };
     const frames: usize = 64;
     for (0..2) |phase| {
@@ -210,19 +220,34 @@ fn checkWarmShapedFrames(device: gpu.Device, target: gpu.Offscreen) !void {
         const sdl_bytes = Memory.bytes.load(.monotonic);
         const sdl_calls = Memory.calls.load(.monotonic);
         for (0..frames) |i| {
-            try tree.set(scroll, .y, if (i % 2 == 0) 1 else 2);
-            try tree.set(label, .text, .{ .literal = if (i % 2 == 0) "B" else "A" });
-            _ = try ui.layout.ensure(&tree, view);
-            const emitted = (try cache.get(&tree)).list;
-            const update = engine.takeUploads();
-            uploads_seen += update.len;
-            const stats = try drawer.render(target, .{
-                .below_ui = &.{below},
-                .ui_commands = emitted.commands,
-                .text = .{ .engine = engine, .uploads = update },
-            });
-            try std.testing.expectEqual(2, stats.quads);
-            try std.testing.expectEqual(2, stats.draws);
+            try screens[0].node(scroll).set(.y, if (i % 2 == 0) 1 else 2);
+            try screens[0].node(label).set(.text, .{ .literal = if (i % 2 == 0) "B" else "A" });
+            var layers: [5]gpu.Layer = undefined;
+            layers[1] = .{ .world = &.{below} };
+            for (&screens, [_]usize{ 0, 2, 3, 4 }) |*screen, slot| {
+                const collected = try screen.collect();
+                try std.testing.expectEqual(0, collected.uploads.len);
+                layers[slot] = .{ .ui = .{ .commands = collected.list.commands } };
+            }
+            const snapshot: gpu.Text = .capture(engine);
+            uploads_seen += snapshot.uploads.len;
+            const stats = try drawer.render(target.*, .{ .layers = &layers, .text = snapshot });
+            try std.testing.expectEqual(5, stats.quads);
+            try std.testing.expectEqual(3, stats.draws);
+            if (phase == 0 and i == 0) {
+                try std.testing.expect(snapshot.uploads.len > 0);
+                try std.testing.expectEqual(0, engine.takeUploads().len);
+                var pixels: [32 * 32 * 4]u8 = undefined;
+                try target.readRgba(&pixels);
+                // Both screens render the shared glyph and the HUD renders its new glyph.
+                for ([_]usize{ 1, 6, 18 }) |top| {
+                    var visible = false;
+                    for (top..top + 6) |y| for (0..8) |x| {
+                        visible = visible or pixels[(y * 32 + x) * 4] != 0;
+                    };
+                    try std.testing.expect(visible);
+                }
+            }
         }
         try drawer.wait();
         if (phase == 0) {
@@ -234,11 +259,51 @@ fn checkWarmShapedFrames(device: gpu.Device, target: gpu.Offscreen) !void {
             const actual_drawer_bytes = drawer_counts.allocated_bytes - drawer_bytes;
             const allocs = Memory.calls.load(.monotonic) - sdl_calls;
             const bytes = Memory.bytes.load(.monotonic) - sdl_bytes;
-            std.debug.print("Shaped text and scroll, {d} measured frames: UI {d} B, text engine {d} B, drawer {d} B, SDL {d} allocation calls and {d} requested bytes\n", .{ frames, actual_ui_bytes, actual_engine_bytes, actual_drawer_bytes, allocs, bytes });
+            std.debug.print("Layered shaped text and scroll, {d} measured frames: UI {d} B, text engine {d} B, drawer {d} B, SDL {d} allocation calls and {d} requested bytes\n", .{ frames, actual_ui_bytes, actual_engine_bytes, actual_drawer_bytes, allocs, bytes });
             try std.testing.expectEqual(0, actual_ui_bytes);
             try std.testing.expectEqual(0, actual_engine_bytes);
             try std.testing.expectEqual(0, actual_drawer_bytes);
             try std.testing.expectEqual(0, allocs);
         }
     }
+}
+
+fn checkLayerOrder(drawer: *gpu.Drawer, target: *gpu.Offscreen) !void {
+    const colors = [_]ui.draw.Color{
+        .{ .r = 255, .g = 0, .b = 0, .a = 255 },
+        .{ .r = 0, .g = 255, .b = 0, .a = 255 },
+        .{ .r = 0, .g = 0, .b = 255, .a = 255 },
+        .{ .r = 0, .g = 255, .b = 255, .a = 255 },
+        .{ .r = 255, .g = 255, .b = 255, .a = 255 },
+    };
+    const tex = try drawer.loadRgba(&.{ 255, 255, 255, 255 }, 1, 1, 4);
+    defer drawer.releaseTexture(tex);
+    const source: ui.draw.Rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 };
+    const textures: []const ?gpu.Texture = &.{tex};
+    var quads: [colors.len]ui.draw.Command = undefined;
+    for (&quads, colors, 0..) |*command, color, i| {
+        const x: f32 = @floatFromInt(4 * i);
+        command.* = .{ .quad = .{ .texture = 0, .src = source, .dst = .{ .x = x, .y = 0, .w = 32 - x, .h = 32 }, .tint = color } };
+    }
+    const layers: []const gpu.Layer = &.{
+        .{ .ui = .{ .commands = quads[0..1], .textures = textures } }, // Page
+        .{ .world = &.{.{ .sprite = .{
+            .texture = tex,
+            .src = source,
+            .dst = quads[1].quad.dst,
+            .tint = colors[1],
+        } }} },
+        .{ .ui = .{ .commands = quads[2..3], .textures = textures } }, // Popup
+        .{ .ui = .{ .commands = quads[3..4], .textures = textures } }, // Overlay
+        .{ .ui = .{ .commands = quads[4..5], .textures = textures } }, // HUD
+    };
+    const stats = try drawer.render(target.*, .{ .layers = layers });
+    try std.testing.expectEqual(5, stats.quads);
+    try std.testing.expectEqual(1, stats.draws);
+    var pixels: [32 * 32 * 4]u8 = undefined;
+    try target.readRgba(&pixels);
+    for (0..32) |y| for (0..32) |x| {
+        const want = colors[@min(x / 4, colors.len - 1)];
+        try std.testing.expectEqualSlices(u8, &.{ want.r, want.g, want.b, want.a }, pixels[(y * 32 + x) * 4 ..][0..4]);
+    };
 }
