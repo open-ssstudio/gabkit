@@ -308,6 +308,22 @@ root and an optional snapshot path. Drag or wheel-scroll and tap to highlight th
 Pass `--benchmark 240` in place of the snapshot path for 1080 × 2160, fence-complete direct presentation
 timing after warm-up. The example uses immediate presentation when the window supports it.
 
+`zig build text-stress` runs Fill, Random colour, Random rich text and Rainbow on a 1080 × 2160
+reference canvas, with a vsynced window and a GabKit statistics panel. Press Space or tap to advance
+and Esc to quit. `--bench` runs both presets offscreen with 60 warm and 300 measured frames per phase.
+SDF is the default. Pass `--bitmap` for coverage glyphs and `--standard` or `--dense` to select one preset.
+`--rich-percent N` sets the share of rows replaced each frame (default 25). `--video FILE.mp4` captures
+both SDF presets at 60 fps with ffmpeg and writes a 540 × 1080 `-discord.mp4` copy. `--shots DIR`
+writes four PNGs and a 540 × 1080 animated rainbow GIF with ImageMagick. The tool uses a local
+monospace family when available, accepts `--font` for a local monospace font, and falls back to
+bundled Noto Sans with approximate diagonal bands. The host's default ReleaseFast build measures
+UI update and layout, text-engine layout including shaping and rasterization, command emission,
+and atlas snapshot plus drawer preparation and submission. Offscreen CPU times exclude the explicit
+post-submit wait, readback and encoding. Capture panels show the last completed frame's counts
+and the last second's timings. The samples exclude panel text updates and layout and include
+drawing the panel and shared atlas uploads. Allocation counters cover GabKit's Zig allocators
+and SDL memory calls.
+
 ```sh
 zig build example -- <resss02.uib> <asset-base> <font-asset-root> [screenshot.png]
 zig build shot -- <resss02.uib> Forge 1080 2160 forge.png <font-asset-root> --assets <asset-base>
