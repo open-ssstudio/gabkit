@@ -60,8 +60,9 @@ pub const UiLayer = struct {
     canvas_scale: f32 = 1,
     /// In the first layer, reuse geometry while this revision and the layer's slice identities
     /// match. Change the revision whenever command, texture table or filter contents change,
-    /// including when repurposing the same backing storage. A missed bump can draw stale geometry
-    /// or bind a released texture. Null always prepares fresh geometry.
+    /// including when repurposing the same backing storage. Debug also fingerprints the full
+    /// command list. ReleaseSafe and other release modes check slice identities and hash textures
+    /// and filters. A missed bump can draw stale geometry. Null always prepares fresh geometry.
     revision: ?u64 = null,
     /// Commands changed since revision -% 1 in the first layer, as reported by Screen.collect.
     /// Leave null for a rebuild or a change to shared textures or filters.
@@ -150,9 +151,11 @@ const VertexRange = struct {
     }
 };
 
+const slot_count = 3;
+
 const VertexRanges = struct {
-    // A fenced slot can miss two frames, receive one new patch and have a live suffix.
-    items: [4]VertexRange = undefined,
+    // Each fenced slot can accumulate one patch per frame before reuse, plus the live suffix.
+    items: [slot_count + 1]VertexRange = undefined,
     len: usize = 0,
 
     fn include(ranges: *VertexRanges, range: VertexRange) void {
@@ -167,6 +170,7 @@ const VertexRanges = struct {
                 ranges.items[i] = ranges.items[ranges.len];
             } else i += 1;
         }
+        std.debug.assert(ranges.len < ranges.items.len);
         ranges.items[ranges.len] = merged;
         ranges.len += 1;
     }
@@ -238,11 +242,16 @@ const RenderPass = struct {
     end_run: usize = 0,
 };
 
-const check_revision = builtin.mode == .debug or builtin.mode == .safe;
+const check_revision = builtin.mode == .debug;
 
-fn uiFingerprint(layer: UiLayer) u64 {
+fn uiFingerprint(commands: []const draw.Command) u64 {
     var h: hash.Fnv64 = .{};
-    hash.hashValue(&h, layer.commands);
+    hash.hashValue(&h, commands);
+    return h.final();
+}
+
+fn bindingFingerprint(layer: UiLayer) u64 {
+    var h: hash.Fnv64 = .{};
     for (layer.textures) |entry| {
         h.boolean(entry != null);
         if (entry) |texture| {
@@ -264,6 +273,7 @@ const Prefix = struct {
     linear: bool,
     sdf_spread: f32,
     sdf_scale_override: ?f32,
+    binding_fingerprint: u64,
     fingerprint: if (check_revision) u64 else void,
     quad_capacity: usize,
     vertices: usize,
@@ -337,7 +347,7 @@ pub const Drawer = struct {
     logged_atlas_growth: bool = false,
     logged_upload_growth: bool = false,
     unfenced_submit: bool = false,
-    slots: [3]Slot = @splat(.{}),
+    slots: [slot_count]Slot = @splat(.{}),
     next_slot: usize = 0,
     index: ?*sdl.SDL_GPUBuffer = null,
     pipelines: pipeline.Set = .{},
@@ -400,14 +410,14 @@ pub const Drawer = struct {
         return drawer;
     }
 
-    fn allocateSlots(drawer: *Drawer, slots: *[3]Slot, vertex_bytes: u32) !void {
+    fn allocateSlots(drawer: *Drawer, slots: *[slot_count]Slot, vertex_bytes: u32) !void {
         for (slots) |*slot| {
             slot.staging = try drawer.device.transfer(sdl.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, vertex_bytes);
             slot.vertices = try buffer(drawer.device, sdl.SDL_GPU_BUFFERUSAGE_VERTEX, vertex_bytes);
         }
     }
 
-    fn releaseSlots(drawer: *Drawer, slots: [3]Slot) void {
+    fn releaseSlots(drawer: *Drawer, slots: [slot_count]Slot) void {
         const gpu = drawer.device.handle;
         for (slots) |slot| {
             if (slot.fence) |fence| sdl.SDL_ReleaseGPUFence(gpu, fence);
@@ -564,7 +574,8 @@ pub const Drawer = struct {
                 .linear = drawer.options.linear,
                 .sdf_spread = drawer.options.sdf_spread,
                 .sdf_scale_override = drawer.options.sdf_scale_override,
-                .fingerprint = if (check_revision) uiFingerprint(display) else {},
+                .binding_fingerprint = bindingFingerprint(display),
+                .fingerprint = if (check_revision) uiFingerprint(display.commands) else {},
                 .quad_capacity = head_quads,
                 .vertices = drawer.batch.used,
                 .runs = runs,
@@ -679,6 +690,7 @@ pub const Drawer = struct {
         const span = display.patched orelse return false;
         if (span.begin >= span.end or span.end > display.commands.len) return false;
         const prefix = &drawer.prefix.?;
+        if (prefix.binding_fingerprint != bindingFingerprint(display)) return false;
         const positions = drawer.command_positions.items;
         const runs = drawer.batch.runs[0..prefix.runs];
         if (prefix.last) |last| runs[runs.len - 1] = last;
@@ -735,7 +747,7 @@ pub const Drawer = struct {
         }
         if (runs.len != 0) prefix.last = runs[runs.len - 1];
         prefix.layer = display;
-        prefix.fingerprint = if (check_revision) uiFingerprint(display) else {};
+        prefix.fingerprint = if (check_revision) uiFingerprint(display.commands) else {};
         for (&drawer.slots) |*slot| {
             if (slot.prefix_uploaded) slot.dirty_vertices.include(range);
         }
@@ -904,7 +916,7 @@ pub const Drawer = struct {
             var next_batch = try batch.Batch.init(drawer.allocator, @intCast(capacity));
             errdefer next_batch.deinit(drawer.allocator);
             next_batch.chunk_vertices = drawer.batch.chunk_vertices;
-            var next_slots: [3]Slot = @splat(.{});
+            var next_slots: [slot_count]Slot = @splat(.{});
             errdefer drawer.releaseSlots(next_slots);
             try drawer.allocateSlots(&next_slots, vertex_bytes);
             try drawer.wait();
@@ -1089,8 +1101,10 @@ pub const Drawer = struct {
             if (head == null or !prefix.matchesStorage(head.?, target, drawer.options)) {
                 drawer.prefix = null;
             } else if (prefix.layer.revision == head.?.revision) {
-                if (check_revision and prefix.fingerprint != uiFingerprint(head.?))
+                const bindings_changed = prefix.binding_fingerprint != bindingFingerprint(head.?);
+                if (check_revision and (bindings_changed or prefix.fingerprint != uiFingerprint(head.?.commands)))
                     @panic("UiLayer contents changed without advancing revision");
+                if (bindings_changed) drawer.prefix = null;
             } else if (head.?.revision.? != prefix.layer.revision.? +% 1 or !try drawer.patchPrefix(head.?)) {
                 drawer.prefix = null;
             }

@@ -877,6 +877,37 @@ test "cached UI prefix matches uncached frames through atlas growth and recovery
         const layers = [_]gpu.Layer{ .{ .ui = head }, .{ .world = world[0 .. i + 1] } };
         try expectCachedFrame(&cached, &reference, &ct, &rt, &layers, null, "options");
     }
+
+    // Shared bindings can change in place outside a reported command patch.
+    const red_texture = try cached.loadRgba(&.{ 255, 0, 0, 255, 255, 0, 0, 255 }, 2, 1, 8);
+    defer cached.releaseTexture(red_texture);
+    const split_texture = try cached.loadRgba(&.{ 0, 255, 0, 255, 0, 0, 255, 255 }, 2, 1, 8);
+    defer cached.releaseTexture(split_texture);
+    var textures = [_]?gpu.Texture{red_texture};
+    var filters = [_]?gpu.Filter{ .point, null };
+    var commands = [_]ui.draw.Command{
+        .{ .quad = .{ .texture = 0, .src = .{ .x = 0, .y = 0, .w = 2, .h = 1 }, .dst = .{ .x = 0, .y = 0, .w = 16, .h = 8 }, .tint = white } },
+        head_cmds[0],
+    };
+    commands[1].solid.dst.x = 16;
+    var layers = [_]gpu.Layer{.{ .ui = .{
+        .commands = &commands,
+        .textures = &textures,
+        .filters = &filters,
+        .revision = 1,
+    } }};
+    try expectCachedFrame(&cached, &reference, &ct, &rt, &layers, null, "original binding");
+
+    textures[0] = split_texture;
+    commands[1].solid.tint.g = 150;
+    layers[0].ui.revision = 2;
+    layers[0].ui.patched = .{ .begin = 1, .end = 2 };
+    try expectCachedFrame(&cached, &reference, &ct, &rt, &layers, null, "patch with texture swap");
+
+    filters[0] = .linear;
+    commands[1].solid.tint.g = 200;
+    layers[0].ui.revision = 3;
+    try expectCachedFrame(&cached, &reference, &ct, &rt, &layers, null, "patch with filter swap");
 }
 
 fn checkRuntimeTexture(drawer: *gpu.Drawer, target: *gpu.Offscreen) !void {

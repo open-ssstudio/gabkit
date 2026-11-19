@@ -256,13 +256,17 @@ pub const Cache = struct {
         c.valid = true;
     }
 
-    fn refreshSlot(c: *Cache, t: *Tree, id: u16, span: *Span) Error!bool {
+    fn refreshSlot(c: *Cache, t: *Tree, id: u16, own_geometry_changed: bool, span: *Span) Error!bool {
         const slot = &c.slots.items[id - 1];
         const entry = &c.entries.items[id];
         const n = &t.nodes[slot.index];
         const parent = if (n.parent) |index| paintGeometry(t, index).map else Paint{};
         const map = parent.compose(n, t.view.?.rtl);
         const reference = slot.reference;
+        // A slot root's layout rect is also its rotation and scale pivot.
+        if (own_geometry_changed and (reference.rotated or map.rotated or
+            reference.sx != 1 or reference.sy != 1 or map.sx != 1 or map.sy != 1 or
+            n.paint.sx != 1 or n.paint.sy != 1)) return false;
         const rotation_changed = reference.rotated != map.rotated;
         const same_linear = sameLinear(reference, map);
         if (rotation_changed or !same_linear) {
@@ -380,19 +384,23 @@ pub const Cache = struct {
             const id = if (c.table_active) enclosingSlot(t, n) else 0;
             if (id != 0) {
                 if (!visible(t, n)) continue;
-                const slot = c.slots.items[id - 1];
                 if (n.table_slot != 0) {
-                    if (n.paint_geometry_dirty) {
-                        // Layout or authored transforms on the slot root can also change its reference.
-                        if (n.paint_subtree) return null;
-                        if (!try c.patchOwn(t, n, slotRoot(t, slot), index == 0 and t.has_safe_area_bleed, id, &span)) return null;
-                    }
                     if (n.paint_subtree) {
-                        if (n.table_nested) {
-                            refresh = true;
-                        } else if (!try c.refreshSlot(t, id, &span)) return null;
+                        if (n.table_nested) refresh = true;
+                        if (!n.table_nested or n.paint_geometry_dirty) {
+                            if (!try c.refreshSlot(t, id, n.paint_geometry_dirty, &span)) return null;
+                        }
+                    }
+                    if (n.paint_geometry_dirty) {
+                        const root = slotRoot(t, c.slots.items[id - 1]);
+                        const mixed_root = index == 0 and t.has_safe_area_bleed;
+                        // A resized clip can expose descendants omitted from the cached range.
+                        if (n.paint_subtree and n.p.clip and n.first != null and
+                            (mixed_root or !schema.equal(c.commands.items[n.cmd_self_end], scissor(root.bounds, id)))) return null;
+                        if (!try c.patchOwn(t, n, root, mixed_root, id, &span)) return null;
                     }
                 } else {
+                    const slot = c.slots.items[id - 1];
                     if (n.paint_subtree and (n.table_subtree or eligible(t, n))) return null;
                     switch (c.slotScope(t, n.parent.?, slot)) {
                         .rebuild => return null,
@@ -418,7 +426,7 @@ pub const Cache = struct {
         }
         if (refresh) {
             for (1..c.entries.items.len) |id| {
-                if (!try c.refreshSlot(t, @intCast(id), &span)) return null;
+                if (!try c.refreshSlot(t, @intCast(id), false, &span)) return null;
             }
         }
         return if (span.begin < span.end) span else .{ .begin = 0, .end = 0 };

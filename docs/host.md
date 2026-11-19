@@ -265,9 +265,9 @@ Offscreen switches reserve pass records at the frame boundary and share the same
 Set `UiLayer.revision` on the first layer of `Frame.layers` to retain that layer's prepared runs
 and vertex prefix. Advance a caller-owned revision whenever `Screen.collect().changed` is true
 or texture table or filter contents change. This covers in-place patches and viewport changes
-at the same target size. Advance it when reusing backing storage for another list. Debug and
-ReleaseSafe validate command, texture table and filter contents on cache hits. A stale revision
-can draw stale geometry or bind a released texture. An unchanged prefix stays resident in each
+at the same target size. Advance it when reusing backing storage for another list. All build modes
+check slice identities and hash texture table and filter contents. Debug also fingerprints commands
+on cache hits. A stale revision can draw stale geometry. An unchanged prefix stays resident in each
 fenced slot, which stages and uploads the suffix. Later layers can extend the same draw run. Resize,
 atlas replacement, and vertex buffer growth rebuild the prefix. Keep collecting screens and
 handing off atlas uploads on cache hits. The cache retains command positions and uses the
@@ -290,7 +290,8 @@ and the three GPU slots reuse their allocations after their fences signal.
 For in-place command changes in the first layer, advance `UiLayer.revision` by one and pass
 `Screen.collect().patched` or `Screen.collectPaint(true).patched` into `UiLayer.patched`. Leave the span
 null when rebuilding the command list, changing shared textures or filters, or when the span no
-longer covers the edits since the last submitted frame. The drawer re-prepares the commands in
+longer covers the edits since the last submitted frame. A changed texture table or filter hash
+forces a rebuild even when a span is supplied. The drawer re-prepares the commands in
 the span and updates their vertex range when per-command quad counts, scissors and run bindings
 remain compatible. Otherwise it prepares and uploads the whole first layer. Each fenced slot
 accumulates pending vertex ranges until its next submission. The drawer keeps paint order and
