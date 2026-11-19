@@ -153,6 +153,7 @@ pub const Drawer = struct {
     logged_growth: bool = false,
     logged_pass_growth: bool = false,
     logged_atlas_growth: bool = false,
+    logged_upload_growth: bool = false,
     unfenced_submit: bool = false,
     slots: [3]Slot = @splat(.{}),
     next_slot: usize = 0,
@@ -294,7 +295,7 @@ pub const Drawer = struct {
         sdl.SDL_UploadToGPUTexture(pass, &.{ .transfer_buffer = staging }, &.{ .texture = texture, .w = w, .h = h, .d = 1 }, false);
         sdl.SDL_EndGPUCopyPass(pass);
         if (!sdl.SDL_SubmitGPUCommandBuffer(cmd)) return error.GpuSubmit;
-        return .{ .handle = texture, .width = w, .height = h };
+        return .{ .handle = texture, .width = w, .height = h, .owner = device.handle };
     }
 
     pub fn releaseTexture(drawer: *Drawer, texture: Texture) void {
@@ -335,6 +336,7 @@ pub const Drawer = struct {
             .ui => |display| try drawer.prepareUi(display, sample),
             .offscreen => |next| {
                 if (next.target.device.handle != drawer.device.handle) return error.WrongDevice;
+                if (next.target.texture == main.texture) return error.PrimaryTargetAlias;
                 if (try drawer.finishPass(active, main, false)) main_started = true;
                 active = .{ .offscreen = next.target, .clear = next.clear, .first_run = drawer.batch.run_count };
                 drawer.batch.beginPass(next.target.width, next.target.height);
@@ -361,10 +363,9 @@ pub const Drawer = struct {
         const end = drawer.batch.run_count;
         if (active.offscreen == null and active.first_run == end and !require_main) return false;
         const attachment = if (active.offscreen) |target| target.texture else main.texture;
-        if (attachment) |texture| {
-            for (drawer.batch.runs[active.first_run..end]) |run| {
-                if (run.texture == texture) return error.TextureFeedback;
-            }
+        for (drawer.batch.runs[active.first_run..end]) |run| {
+            if (run.owner) |owner| if (owner != drawer.device.handle) return error.WrongDevice;
+            if (run.texture == attachment) return error.TextureFeedback;
         }
         var pass = active;
         pass.end_run = end;
@@ -449,14 +450,31 @@ pub const Drawer = struct {
     }
 
     /// Retain a valid snapshot until a submission succeeds.
+    fn queueFrameText(drawer: *Drawer, text: ?Text) !void {
+        if (text) |snapshot| drawer.queueUploads(snapshot) catch |failure| switch (failure) {
+            error.OutOfMemory => return error.UploadQueueAllocation,
+            else => return failure,
+        };
+    }
+
     fn queueUploads(drawer: *Drawer, text: Text) !void {
         if (text.uploads.len == 0) return;
         const queued_count = drawer.queued.items.len;
         const queued_bytes = drawer.upload_pixels.items.len;
         var end = queued_bytes;
         for (text.uploads) |u| end = try std.math.add(usize, end, u.pixels.len);
-        try drawer.upload_pixels.ensureTotalCapacity(drawer.allocator, end);
-        try drawer.queued.ensureUnusedCapacity(drawer.allocator, text.uploads.len);
+        {
+            const pixel_capacity = drawer.upload_pixels.capacity;
+            const queue_capacity = drawer.queued.capacity;
+            defer if (!drawer.logged_upload_growth and
+                (drawer.upload_pixels.capacity != pixel_capacity or drawer.queued.capacity != queue_capacity))
+            {
+                drawer.logged_upload_growth = true;
+                sdl.SDL_Log("GabKit drawer grew atlas upload queue capacity at a frame boundary");
+            };
+            try drawer.upload_pixels.ensureTotalCapacity(drawer.allocator, end);
+            try drawer.queued.ensureUnusedCapacity(drawer.allocator, text.uploads.len);
+        }
 
         // Validate against both applied and pending pages without publishing the new mapping.
         defer for (&drawer.arrays) |*array| array.rollback();
@@ -656,13 +674,13 @@ pub const Drawer = struct {
     }
 
     pub fn render(drawer: *Drawer, target: Offscreen, frame: Frame) !Stats {
-        if (frame.text) |text| try drawer.queueUploads(text);
+        try drawer.queueFrameText(frame.text);
         if (drawer.device.handle != target.device.handle) return error.WrongDevice;
         return drawer.renderTarget(.{ .texture = target.texture, .width = target.width, .height = target.height }, frame, drawer.pipelines);
     }
 
     pub fn present(drawer: *Drawer, window: *sdl.SDL_Window, frame: Frame) !Stats {
-        if (frame.text) |text| try drawer.queueUploads(text);
+        try drawer.queueFrameText(frame.text);
         const format = sdl.SDL_GetGPUSwapchainTextureFormat(drawer.device.handle, window);
         if (format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID) return error.SwapchainAcquire;
         if (format != dev.rgba and format != drawer.swapchain_format) {
@@ -820,9 +838,10 @@ pub const Offscreen = struct {
         };
     }
 
-    /// Borrow the color attachment as a sprite texture. The Offscreen still owns it.
+    /// Borrow the color attachment as a sprite texture for a drawer on the same device.
+    /// The Offscreen still owns the attachment.
     pub fn asTexture(target: Offscreen) Texture {
-        return .{ .handle = target.texture, .width = target.width, .height = target.height };
+        return .{ .handle = target.texture, .width = target.width, .height = target.height, .owner = target.device.handle };
     }
 
     pub fn deinit(target: Offscreen) void {

@@ -59,7 +59,8 @@ for a field. The optional IME area uses SDL window coordinates. Committed text a
    glyphs, call `Text.capture(engine)` once and pass that snapshot as `Frame.text`. Set each UI layer's
    `canvas_scale` from its tree when using the SDF scale override. The drawer copies the snapshot
    and retries queued uploads in order if preparation or submission fails. Submit each snapshot
-   once. On an enqueue allocation failure, retry the same snapshot before the next capture.
+   once. If the drawer returns `error.UploadQueueAllocation`, retry the same snapshot before
+   the next capture. An allocation failure after queuing leaves the snapshot with the drawer.
 3. Pass UI and world command slices to `Frame.layers` in paint order. Each UI layer has its own
    texture table and balanced clips. Adjacent compatible runs can batch across layers. Call
    `Drawer.present` to draw directly to the window's swapchain. Sprites rotate in radians around
@@ -68,17 +69,20 @@ for a field. The optional IME area uses SDL window coordinates. Committed text a
    slice and waits on a fence. `writePng` makes an opaque PNG for comparison with `ui-shot`.
    Use a `.offscreen` layer to switch to and clear a separate same-device target mid-frame.
    Following layers use that target's pixel coordinates. Use `.main` to resume the primary target
-   and preserve earlier primary layers. `Offscreen.asTexture()` borrows its color attachment
-   for sprites in a later pass. Keep the offscreen alive and release it with `Offscreen.deinit`.
-   Each pass stores its output before the next one starts. Sampling the active attachment returns
-   `error.TextureFeedback`.
+   and preserve earlier primary layers. The first primary pass applies `Frame.clear`.
+   `Offscreen.asTexture()` borrows a color attachment for sprites in a later pass on the same
+   device. Keep the offscreen alive and release it with `Offscreen.deinit`. Each pass stores
+   its output before the next one starts, so sampling before a target's first pass uses its
+   prior contents. Sampling the active attachment returns `error.TextureFeedback`.
 
 Quads and nine-slices use the raylib backend's triangle order and rounded destination borders.
 `Options.linear` sets the default sampler. A sprite can override it with `Sprite.filter`, and a UI
-layer can supply one optional filter per draw command through `UiLayer.filters`. Nested clips intersect and restore the enclosing clip. Batches share texture, pipeline,
-filter and clip without reordering commands. Bitmap glyphs point-sample single-channel coverage. SDF glyphs use
-bilinear sampling and the compositing math described in [the text contract](text.md). Outline and shadow lengths
-are interpreted in canvas pixels. Each glyph command supplies the atlas scales for effects and antialiasing.
+layer can supply one optional filter per draw command through `UiLayer.filters`. Nested clips
+intersect and restore the enclosing clip. Batches share texture, pipeline, filter and clip without
+reordering commands. Bitmap glyphs point-sample single-channel coverage. SDF glyphs use bilinear
+sampling and the compositing math described in [the text contract](text.md). Outline and shadow
+lengths are interpreted in canvas pixels. Each glyph command supplies the atlas scales for effects
+and antialiasing.
 
 Set `Sprite.blend` or the solid command's `blend` to select straight alpha, premultiplied alpha,
 additive, additive with premultiplied input, or replacement. Premultiply both texture and tint RGB
@@ -108,16 +112,21 @@ the staging buffer and its region table. A large update can span batches, with a
 reusing the buffer. The final batch can share the draw submission. Geometry grows at the frame
 boundary and uses bounded index chunks. Adjacent layers on the same target share a render pass.
 Offscreen switches reserve pass records at the frame boundary and share the same vertex upload.
-Texture, scissor and paint order are preserved. Default and Forge settings both reserve 15.125 MiB of host-visible GPU transfer capacity
-(7.125 MiB vertex staging plus 8 MiB atlas staging). This excludes the CPU queue, assets and readback.
+Texture, scissor and paint order are preserved. Default and Forge settings both reserve 15.125 MiB
+of host-visible GPU transfer capacity (7.125 MiB vertex staging plus 8 MiB atlas staging). This
+excludes the CPU queue, assets and readback.
 
 The host GPU test warms a shared shaped engine and redraws four screens interleaved with world
-sprites for 64 measured frames, including scrolling and text changes. It checks UI, text engine and drawer allocations, and counts SDL allocation calls
-and requested bytes through `SDL_SetMemoryFunctions`. The test also checks atlas upload retries and
+sprites for 64 measured frames, including scrolling and text changes. It checks UI, text engine and
+drawer allocations, and counts SDL allocation calls and requested bytes through `SDL_SetMemoryFunctions`. The test also checks atlas upload retries and
 growth with controlled glyph data. It checks the full pixels after drawing a low-resolution target,
 resuming the primary attachment and sampling the low-resolution texture at two offsets. That path
-also runs for 64 warm frames with zero drawer bytes and zero SDL allocation calls. Allocation counts for swapchain presentation and the callback shell
-are outside the automated test. The GPU portion skips if a Vulkan or Metal device is unavailable.
+also runs for 64 warm frames with zero drawer bytes and zero SDL allocation calls. Allocation
+counts for swapchain presentation and the callback shell are outside the automated test. The GPU portion skips if a Vulkan or Metal device is unavailable.
+
+Run `zig build shot -- --world-benchmark` in `host/` to time 5,000 sprites alternating between
+straight alpha, premultiplied alpha and additive modes. It reports batches and CPU time for
+preparation, encoding and submission. Fence waits run outside the measured interval.
 
 ## Build and tools
 

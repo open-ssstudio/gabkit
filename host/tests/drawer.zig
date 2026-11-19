@@ -136,6 +136,11 @@ test "renderer retries owned uploads and redraws changing UI without warm alloca
     const original = (try cache.get(&tree)).list.commands;
     const uploads = engine.takeUploads();
     try std.testing.expectEqual(1, uploads.len);
+    drawer_counts.fail_index = drawer_counts.alloc_index;
+    try std.testing.expectError(error.UploadQueueAllocation, drawer.render(target, .{
+        .text = .{ .engine = engine, .uploads = uploads },
+    }));
+    drawer_counts.fail_index = std.math.maxInt(usize);
     try std.testing.expectError(error.BadScissor, drawer.render(target, .{
         .ui_commands = &.{.scissor_pop},
         .text = .{ .engine = engine, .uploads = uploads },
@@ -417,6 +422,14 @@ fn checkOffscreenTexture(device: gpu.Device, target: *gpu.Offscreen) !void {
         .main,
         .{ .world = &.{ .{ .sprite = zoom }, .{ .sprite = offset } } },
     } };
+    try std.testing.expectError(error.PrimaryTargetAlias, drawer.render(target.*, .{ .layers = &.{
+        .{ .offscreen = .{ .target = target.* } },
+    } }));
+    var foreign = zoom;
+    foreign.texture.owner = @ptrFromInt(1);
+    try std.testing.expectError(error.WrongDevice, drawer.render(target.*, .{ .layers = &.{
+        .{ .world = &.{.{ .sprite = foreign }} },
+    } }));
     const feedback: gpu.Layer = .{ .world = &.{.{ .sprite = zoom }} };
     try std.testing.expectError(error.TextureFeedback, drawer.render(low, .{ .layers = &.{feedback} }));
     try std.testing.expectError(error.TextureFeedback, drawer.render(target.*, .{ .layers = &.{
