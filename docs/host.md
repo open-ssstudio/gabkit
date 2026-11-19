@@ -226,10 +226,12 @@ Offscreen switches reserve pass records at the frame boundary and share the same
 Set `UiLayer.revision` on the first layer of `Frame.layers` to retain that layer's prepared runs
 and vertex prefix. Advance a caller-owned revision whenever `Screen.collect().changed` is true
 or texture table or filter contents change. This covers in-place patches and viewport changes
-at the same target size. Advance it when reusing backing storage for another list. Each fenced slot uploads the prefix once, then stages and uploads
-only the suffix. Later layers can still extend the same draw run. Resize, atlas replacement, and
-vertex buffer growth rebuild the prefix. Keep collecting screens and handing off atlas uploads on
-cache hits. The cache uses the existing buffers.
+at the same target size. Advance it when reusing backing storage for another list. Debug and
+ReleaseSafe validate command, texture table and filter contents on cache hits. A stale revision
+can draw stale geometry or bind a released texture. Each fenced slot uploads the prefix once,
+then stages and uploads only the suffix. Later layers can still extend the same draw run. Resize,
+atlas replacement, and vertex buffer growth rebuild the prefix. Keep collecting screens and
+handing off atlas uploads on cache hits. The cache uses the existing buffers.
 Texture, scissor and paint order are preserved. Default and Forge settings both reserve 15.5 MiB
 of host-visible GPU transfer capacity (7.5 MiB vertex staging plus 8 MiB atlas staging). This
 excludes the CPU queue, assets and readback.
@@ -324,7 +326,9 @@ CPU, other) and rejects a Vulkan 1.0 device that ties or outranks the best Vulka
 requires sampled R8 arrays and RGBA8 color targets. macOS uses Metal and the MSL shader set.
 
 `zig build shot --` accepts the same arguments as `ui-shot` and can append `--benchmark 240` for fence-complete
-frame latency. Both tools load the shaped text catalog from `<file.uib>.fonts.zon`, emitted by
+frame latency. The default measures warm geometry cache hits. Add `--uncached` to advance the
+revision every frame and include full geometry preparation and upload, as in older baselines.
+Both tools load the shaped text catalog from `<file.uib>.fonts.zon`, emitted by
 `ui-bake --fonts`. The font asset root is the directory relative to which the catalog names its font
 files. Pass `--mode bitmap` or `--mode sdf` to override the catalog's glyph modes in a screenshot.
 Use `--scaler expand` or `--scaler match:0.5` to override the document scaler and `--safe L,T,R,B`
@@ -333,7 +337,9 @@ Set `VK_DRIVER_FILES` to select a local Vulkan ICD. `zig build sdf-shot -- <out.
 and shadow fixture. The portrait example takes a Forge `.uib`, its image asset base, the font asset
 root and an optional snapshot path. Drag or wheel-scroll and tap to highlight the hit node.
 Pass `--benchmark 240` in place of the snapshot path for 1080 × 2160, fence-complete direct presentation
-timing after warm-up. The example uses immediate presentation when the window supports it.
+timing after warm-up. The default measures cached Forge geometry plus the live overlay.
+Add `--uncached` to rebuild and upload Forge geometry each frame for comparison with older
+baselines. The example uses immediate presentation when the window supports it.
 
 `zig build text-stress` runs Fill, Random colour, Random rich text and Rainbow on a 1080 × 2160
 reference canvas, with a vsynced window and a GabKit statistics panel. Press Space or tap to advance
@@ -497,11 +503,11 @@ array layers share a texture binding.
 `adb logcat -v raw -s GabKitStress` shows the phase rows, drawer profiles, SDL calls by drawer
 stage, and the full Markdown table. Calls on other threads and beyond the drawer use the
 `outside` bucket.
-The panel and each phase's last sample report SDL live bytes using the native allocator's usable
-sizes. Allocation calls and requested bytes count malloc, calloc and realloc calls, while live bytes
-track successful allocations after frees and reallocations since hook installation in the native
-app's pre-init. Early SDL JNI startup allocations predate that hook. Vulkan
-driver, JNI and other libc allocations can contribute to process memory separately.
+The panel and each phase's last sample report the change in SDL live bytes relative to hook
+installation in the native app's pre-init, using the native allocator's usable sizes. Freeing
+an early SDL JNI allocation can reduce the total below zero. Allocation calls and requested bytes
+count malloc, calloc and realloc calls. Vulkan driver, JNI and other libc allocations can
+contribute to process memory separately.
 
 Set the debug property before launching the app to run a ten-minute soak.
 
@@ -512,10 +518,11 @@ adb shell am start -n dev.gabkit.textstress/.MainActivity
 adb logcat -v raw -s GabKitStress
 ```
 
-Soak runs standard SDF Fill and exits after 600 active seconds after warm-up. It logs at the start
-of measurement and every 30 seconds with SDL live bytes, total SDL allocation calls and their
-stage counts, Bionic `mallinfo2().uordblks`, and resident bytes from `/proc/self/statm`
-using the device page size. Restore the normal cycle with
+Soak runs standard SDF Fill and exits after 600 active seconds after warm-up. A viewport change
+logs a re-warm and preserves elapsed active time and the next sample time. The soak logs SDL
+live bytes, total SDL allocation calls and their stage counts, Bionic `mallinfo2().uordblks`, and
+RSS at the start of measurement and every 30 seconds. RSS uses `/proc/self/statm` and the device
+page size. Restore the normal cycle with
 `adb shell setprop debug.gabkit.textstress.mode cycle`.
 
 #### SDL 3.4.20 allocation candidates

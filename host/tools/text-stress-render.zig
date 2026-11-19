@@ -312,7 +312,7 @@ pub const Panel = struct {
                 try panel.line(11, "CPU thread time | Tap / Back{s}", .{if (warmed) "" else " | Warming up"});
                 try panel.line(12, "Device {s}", .{panel.model.?});
                 try panel.line(13, "GPU {s}", .{r.device_name});
-                try panel.line(14, "SDL live {d} B", .{metrics.Memory.liveBytes()});
+                try panel.line(14, "SDL live since hook {d} B", .{metrics.Memory.liveBytes()});
             },
             .video => try panel.line(11, "CPU time measured in an uncaptured pass / {s}", .{r.device_name}),
         }

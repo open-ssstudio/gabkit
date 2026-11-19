@@ -123,6 +123,12 @@ const Game = struct {
     }
 
     fn startPhase(g: *Game) !void {
+        g.elapsed = 0;
+        g.soak_next = 0;
+        try g.warmPhase();
+    }
+
+    fn warmPhase(g: *Game) !void {
         const phase = phases[g.phase];
         try g.runner.start(phase);
         g.warm_left = switch (phase) {
@@ -133,8 +139,6 @@ const Game = struct {
         g.prime = false;
         g.update_index = 0;
         g.previous_present = null;
-        g.elapsed = 0;
-        g.soak_next = 0;
         g.totals = .{};
         g.timing_count = 0;
     }
@@ -172,7 +176,14 @@ const Game = struct {
         g.runner.scene.screen.view = view;
         panel.screen.view = ctx.metrics.apply(&panel.screen.runtime);
         if (g.pixels == null or !std.meta.eql(g.pixels.?, view.pixels)) {
-            if (g.pixels != null) try g.startPhase();
+            if (g.pixels != null) {
+                if (g.soak) {
+                    log("Soak re-warm (viewport change)");
+                    try g.warmPhase();
+                } else {
+                    try g.startPhase();
+                }
+            }
             try panel.prewarm();
             g.pixels = view.pixels;
         }

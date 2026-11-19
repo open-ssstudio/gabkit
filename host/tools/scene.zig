@@ -15,10 +15,12 @@ pub const Scene = struct {
     textures: []?gpu.Texture,
     layer: [1]gpu.Layer,
     geometry_revision: u64,
+    uncached: bool,
 
     pub fn init(scene: *Scene, process: std.process.Init, a: std.mem.Allocator, blob: []const u8, element: []const u8, font_root: []const u8, assets: []const u8, pixels: [2]f32, mode: ?ui.text_api.GlyphMode) !void {
         scene.a = a;
         scene.geometry_revision = 0;
+        scene.uncached = false;
         scene.io = process.io;
         scene.assets = assets;
         scene.asset_memory = .init(a);
@@ -51,7 +53,7 @@ pub const Scene = struct {
         const screen = &scene.screen;
         // Keep glyph uploads pending until any newly visible textures have loaded.
         const display = try screen.collect();
-        if (display.changed) scene.geometry_revision +%= 1;
+        if (display.changed or scene.uncached) scene.geometry_revision +%= 1;
         const list = display.list;
         for (list.commands) |cmd| {
             const id = switch (cmd) {
@@ -67,6 +69,7 @@ pub const Scene = struct {
                 std.debug.print("Texture {s}: {s}\n", .{ path, @errorName(failure) });
                 return failure;
             };
+            scene.geometry_revision +%= 1;
         }
         scene.layer[0] = .{ .ui = .{
             .commands = list.commands,
