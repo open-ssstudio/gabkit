@@ -57,6 +57,11 @@ vendor or fork GabKit code into a game.
 
 - **Sources** are `.ui.zon` files (components, screens, states), baked to `.uib`. Game code reaches nodes through
   generated typed bindings (C#; typed Zig node ids at U4a), never by looking up names.
+- **Canvas:** set `.canvas` to the design resolution and optionally declare a `.scaler` beside it.
+  Imported Gum screens use `letterbox`. Use `scale_with_screen_size` and `.screen_match_mode = .expand`
+  for an edge-to-edge canvas that keeps every device at least as large as the design in canvas units.
+  Pass the host's drawable metrics to layout for safe insets. See the Canvas scaler section of `docs/ui-stack.md`
+  for overrides, physical sizing, and full-bleed backgrounds.
 - **From Gum:** `ui/tools/import.zig` converts a `.gumx` project and writes a report of what did not map; read the
   report and give each imported screen one visual check.
 - **Check a screen** by rendering it (`cd ui && zig build shot -- …`, from milestone U2) and looking at the PNG next to the reference.

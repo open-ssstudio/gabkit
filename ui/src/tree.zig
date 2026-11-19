@@ -203,6 +203,10 @@ pub const Tree = struct {
     laid_out: bool = false,
     view: ?View = null,
     scale: f32 = 1,
+    /// Resolved canvas extent before safe insets and zoom.
+    reference: [2]f32 = .{ 0, 0 },
+    sprite_unit_scale: f64 = 1,
+    letterboxed: bool = true,
     state_writes: std.ArrayList(Write) = .empty,
     base_values: BaseValues,
     pending: std.ArrayList(schema.Node) = .empty,
@@ -223,6 +227,7 @@ pub const Tree = struct {
     };
 
     pub const View = struct {
+        /// Design resolution used unless the scaler declares its own reference_resolution.
         reference: [2]f32,
         pixels: [2]f32,
         zoom: f32 = 1,
@@ -231,6 +236,10 @@ pub const Tree = struct {
         rtl: bool = false,
         /// Set by a host that supplies an explicit text direction, including LTR.
         text_direction: ?text.Direction = null,
+        /// A host override takes precedence over the document's scaler.
+        scaler: ?schema.CanvasScaler = null,
+        /// Drawable pixels per inch, when available.
+        screen_dpi: ?f32 = null,
 
         pub fn textDirection(view: View) ?text.Direction {
             return view.text_direction orelse if (view.rtl) @as(?text.Direction, .rtl) else null;

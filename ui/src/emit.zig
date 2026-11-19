@@ -43,7 +43,7 @@ fn own(t: *Tree, n: *Node, map: Paint, a: Allocator, commands: *std.ArrayList(dr
                 .dst = dst,
                 .tint = tint,
                 .border = nine.border,
-                .dst_border = @floatCast(@as(f64, nine.border) * nine.border_scale * map.border * t.scale),
+                .dst_border = @floatCast(@as(f64, nine.border) * nine.border_scale * map.border * t.scale * t.sprite_unit_scale),
                 .affine = affine,
             } });
         } else {

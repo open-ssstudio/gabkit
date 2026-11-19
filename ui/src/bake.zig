@@ -109,6 +109,7 @@ pub fn buildWithRichNames(gpa: Allocator, diag: *zon.Diagnostics, io: Io, projec
             if (!std.math.isFinite(v) or v <= 0) try b.problem(loc, ".canvas", "expected positive finite extents", .{});
         };
         if (!schema.assetPath(doc.asset_root)) try b.problem(loc, ".asset_root", "expected a relative directory", .{});
+        if (!doc.scaler.valid()) try b.problem(loc, ".scaler", "expected positive finite scales, extents and DPI, and match between 0 and 1", .{});
         const base = try b.reference(loc, ".extends", doc.extends);
         const root: u32 = @intCast(b.nodes.items.len);
         if (doc.root.mount.len != 0) try b.problem(loc, "mount", "a document root cannot be mounted", .{});
@@ -146,6 +147,7 @@ pub fn buildWithRichNames(gpa: Allocator, diag: *zon.Diagnostics, io: Io, projec
             .name = doc.name,
             .kind = doc.kind,
             .canvas = doc.canvas,
+            .scaler = doc.scaler,
             .base = base,
             .root = root,
             .states = categories,

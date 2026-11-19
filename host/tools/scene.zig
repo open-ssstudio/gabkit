@@ -47,7 +47,8 @@ pub const Scene = struct {
     pub fn frame(scene: *Scene, drawer: *gpu.Drawer) !gpu.Frame {
         const screen = &scene.screen;
         // Keep glyph uploads pending until any newly visible textures have loaded.
-        const list = (try screen.collect()).list;
+        const display = try screen.collect();
+        const list = display.list;
         for (list.commands) |cmd| {
             const id = switch (cmd) {
                 .quad => |q| q.texture,
@@ -66,7 +67,7 @@ pub const Scene = struct {
         return .{
             .ui_commands = list.commands,
             .ui_textures = scene.textures,
-            .ui_canvas_scale = screen.runtime.scale,
+            .ui_canvas_scale = display.canvas_scale,
             .text = .capture(scene.engine.apiEngine()),
         };
     }

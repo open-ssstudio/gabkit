@@ -59,6 +59,7 @@ pub const Frame = struct {
     changed: bool,
     patched: ?emit.Cache.Span,
     relayout: bool,
+    canvas_scale: f32 = 1,
     uploads: []const text.Upload,
     atlases: AtlasInfos,
 
@@ -142,6 +143,7 @@ pub const Screen = struct {
             .changed = display.changed,
             .patched = display.patched,
             .relayout = relayout,
+            .canvas_scale = s.runtime.scale,
             .uploads = &.{},
             .atlases = .{ .engine = engine },
         };

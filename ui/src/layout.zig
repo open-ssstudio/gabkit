@@ -50,11 +50,40 @@ pub fn full(t: *Tree, view: Tree.View) Error!void {
     for (view.safe) |v| {
         if (!std.math.isFinite(v) or v < 0) return error.InvalidView;
     }
-    const scale = @min(view.pixels[0] / view.reference[0], view.pixels[1] / view.reference[1]) * view.zoom;
+    const scaler = view.scaler orelse t.document.scaler;
+    if (!scaler.valid()) return error.InvalidView;
+    var reference = view.reference;
+    var sprite_unit_scale: f64 = 1;
+    const scale: f32 = if (scaler == .letterbox)
+        @min(view.pixels[0] / reference[0], view.pixels[1] / reference[1]) * view.zoom
+    else blk: {
+        const base: f64 = switch (scaler) {
+            .letterbox => unreachable,
+            .constant_pixel_size => |mode| mode.scale_factor,
+            .scale_with_screen_size => |mode| matchScale(view.pixels, mode.reference_resolution orelse reference, mode.screen_match_mode, mode.match),
+            .constant_physical_size => |mode| physical: {
+                const units = mode.physical_unit.unitsPerInch();
+                const dpi = view.screen_dpi orelse mode.fallback_screen_dpi;
+                sprite_unit_scale = units / mode.default_sprite_dpi;
+                break :physical if (std.math.isFinite(dpi) and dpi > 0)
+                    @as(f64, dpi) / units
+                else
+                    @as(f64, mode.fallback_screen_dpi) / units;
+            },
+        };
+        for (&reference, view.pixels) |*extent, pixels| {
+            extent.* = @floatCast(@as(f64, pixels) / base);
+            if (!std.math.isFinite(extent.*) or extent.* <= 0) return error.InvalidView;
+        }
+        break :blk @floatCast(base * view.zoom);
+    };
     if (!std.math.isFinite(scale) or scale <= 0) return error.InvalidView;
     const changed_text_view = scale != t.scale or t.view == null or t.view.?.textDirection() != view.textDirection();
     t.view = view;
     t.scale = scale;
+    t.reference = reference;
+    t.letterboxed = scaler == .letterbox;
+    t.sprite_unit_scale = sprite_unit_scale;
     for (t.nodes) |*n| {
         n.measure_dirty = true;
         n.arrange_dirty = true;
@@ -67,6 +96,19 @@ pub fn full(t: *Tree, view: Tree.View) Error!void {
     try root(t, view);
     try updateInk(t, 0);
     finish(t);
+}
+
+fn matchScale(pixels: Vec, reference: Vec, mode: schema.CanvasScaler.ScreenMatchMode, match: f32) f64 {
+    const x = @as(f64, pixels[0]) / reference[0];
+    const y = @as(f64, pixels[1]) / reference[1];
+    return switch (mode) {
+        .expand => @min(x, y),
+        .shrink => @max(x, y),
+        .match_width_or_height => if (match == 0 or x == y) x else if (match == 1) y else scaled: {
+            const log_x = @log2(x);
+            break :scaled @exp2(log_x + (@log2(y) - log_x) * match);
+        },
+    };
 }
 
 fn finish(t: *Tree) void {
@@ -93,12 +135,25 @@ fn deferHidden(t: *Tree, start: Index) bool {
 }
 
 pub fn origin(t: *const Tree) Vec {
+    if (!t.letterboxed) return .{ 0, 0 };
     const view = t.view.?;
     const base_scale = t.scale / view.zoom;
     return .{
         @max(0, (view.pixels[0] - view.reference[0] * base_scale) / 2),
         @max(0, (view.pixels[1] - view.reference[1] * base_scale) / 2),
     };
+}
+
+/// Transform a canvas point before paint transforms or edge snapping. Layout must be current.
+pub fn canvasToDevice(t: *const Tree, point: Vec) Vec {
+    const offset = origin(t);
+    return .{ point[0] * t.scale + offset[0], point[1] * t.scale + offset[1] };
+}
+
+/// Convert drawable-pixel input to canvas units, including points in the margins. Layout must be current.
+pub fn deviceToCanvas(t: *const Tree, point: Vec) Vec {
+    const offset = origin(t);
+    return .{ (point[0] - offset[0]) / t.scale, (point[1] - offset[1]) / t.scale };
 }
 
 fn root(t: *Tree, view: Tree.View) Error!void {
@@ -110,8 +165,8 @@ fn root(t: *Tree, view: Tree.View) Error!void {
     const left = safe[0];
     const top = safe[1];
     var key: Constraint = .{ .available = .{
-        @max(0, view.reference[0] - left - safe[2]),
-        @max(0, view.reference[1] - top - safe[3]),
+        @max(0, t.reference[0] - left - safe[2]),
+        @max(0, t.reference[1] - top - safe[3]),
     } };
     if (t.nodes[0].p.anchor == .stretch) key.forced = .{ key.available[0], key.available[1] };
     const size = try measure(t, 0, key);

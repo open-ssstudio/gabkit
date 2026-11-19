@@ -832,6 +832,126 @@ test "Gum stacks stop measuring at max and use unclamped parent sizes in ratio b
     try rect(&t, "Second", 40, 0, 70, 10);
 }
 
+test "canvas scaler formulas, safe layout, hit testing and retained allocation across view changes" {
+    const reference: [2]f32 = .{ 270, 480 };
+    var screen_doc = doc("Screen", .screen, 0);
+    screen_doc.canvas = reference;
+    screen_doc.scaler = .{ .scale_with_screen_size = .{ .screen_match_mode = .expand } };
+    const model: uib.Model = .{
+        .documents = &.{screen_doc},
+        .textures = textures,
+        .nodes = &.{
+            .{ .end = 3, .component = null, .local = .{ .name = "Root", .clip = true } },
+            .{ .end = 2, .component = null, .local = .{
+                .name = "Button",
+                .anchor = .bottom,
+                .pivot = .{ 0.5, 1 },
+                .size = px(30, 12),
+                .nine = .{ .tex = "art.png", .border = 3 },
+            } },
+            .{ .end = 3, .component = null, .local = .{
+                .name = "Outside",
+                .anchor = .bottom_end,
+                .offset = .{ 10, 10 },
+                .size = px(10, 10),
+                .sprite = .{ .tex = "art.png" },
+            } },
+        },
+    };
+    var counter = testing.FailingAllocator.init(a, .{});
+    var t = try tree.Tree.init(counter.allocator(), model, "Screen", null);
+    defer t.deinit();
+    var cache = emit.Cache.init(counter.allocator());
+    defer cache.deinit();
+    const button = t.find("Button").?;
+    const outside = t.slot(t.find("Outside").?).?;
+    const button_slot = t.slot(button).?;
+    var target = layout.defaultView(&t, .{ 720, 1600 });
+    target.safe = .{ 14, 190, 26, 170 };
+    _ = try layout.ensure(&t, target);
+    _ = try cache.get(&t);
+    try testing.expectEqual([2]f32{ 270, 600 }, t.reference);
+    const allocated = counter.allocated_bytes;
+
+    const cases = [_]struct { scaler: schema.CanvasScaler, dpi: ?f32 = null }{
+        .{ .scaler = .letterbox },
+        .{ .scaler = .{ .constant_pixel_size = .{ .scale_factor = 2 } } },
+        .{ .scaler = .{ .scale_with_screen_size = .{} } },
+        .{ .scaler = .{ .scale_with_screen_size = .{ .match = 0.5 } } },
+        .{ .scaler = .{ .scale_with_screen_size = .{ .match = 1 } } },
+        .{ .scaler = .{ .scale_with_screen_size = .{ .screen_match_mode = .expand } } },
+        .{ .scaler = .{ .scale_with_screen_size = .{ .screen_match_mode = .shrink } } },
+        .{ .scaler = .{ .constant_physical_size = .{ .physical_unit = .centimeter } }, .dpi = 254 },
+        .{ .scaler = .{ .constant_physical_size = .{ .physical_unit = .millimeter } }, .dpi = 254 },
+        .{ .scaler = .{ .constant_physical_size = .{ .physical_unit = .inch } }, .dpi = 240 },
+        .{ .scaler = .{ .constant_physical_size = .{ .physical_unit = .point } }, .dpi = 144 },
+        .{ .scaler = .{ .constant_physical_size = .{ .physical_unit = .pica, .fallback_screen_dpi = 120 } }, .dpi = 0 },
+        .{ .scaler = .{ .constant_physical_size = .{} } },
+        .{ .scaler = .{ .scale_with_screen_size = .{ .reference_resolution = .{ 360, 640 }, .match = 0.5 } } },
+    };
+    for ([_][2]f32{ .{ 720, 1600 }, .{ 1080, 2160 }, .{ 1600, 720 }, .{ 1080, 1920 } }) |pixels| {
+        const x: f64 = @as(f64, pixels[0]) / 270;
+        const y: f64 = @as(f64, pixels[1]) / 480;
+        const expected_scales = [_]f64{
+            @min(x, y), 2,  x,   @sqrt(x * y), y,  @min(x, y),  @max(x, y),
+            100,        10, 240, 2,            20, 96.0 / 72.0, @sqrt((@as(f64, pixels[0]) / 360) * (@as(f64, pixels[1]) / 640)),
+        };
+        for (cases, expected_scales) |case, expected_scale| {
+            target.pixels = pixels;
+            target.scaler = case.scaler;
+            target.screen_dpi = case.dpi;
+            _ = try layout.ensure(&t, target);
+            const frame = try cache.get(&t);
+            const expected: f32 = @floatCast(expected_scale);
+            try testing.expectApproxEqAbs(expected, t.scale, 1e-6);
+
+            const letterbox = case.scaler == .letterbox;
+            const offset = layout.origin(&t);
+            var expected_safe: [4]f32 = undefined;
+            for (0..2) |axis| {
+                const extent: f32 = if (letterbox) reference[axis] else @floatCast(@as(f64, pixels[axis]) / expected_scale);
+                const margin = if (letterbox) @max(0, (pixels[axis] - reference[axis] * expected) / 2) else 0;
+                try testing.expectApproxEqRel(extent, t.reference[axis], 1e-6);
+                try testing.expectApproxEqAbs(margin, offset[axis], 1e-6);
+                expected_safe[axis] = @max(0, target.safe[axis] - margin) / expected;
+                expected_safe[axis + 2] = @max(0, target.safe[axis + 2] - margin) / expected;
+            }
+
+            const root_rect = t.nodes[0].rect;
+            try testing.expectApproxEqAbs(expected_safe[0], root_rect.x, 1e-6);
+            try testing.expectApproxEqAbs(expected_safe[1], root_rect.y, 1e-6);
+            try testing.expectApproxEqRel(@max(0, t.reference[0] - expected_safe[0] - expected_safe[2]), root_rect.w, 1e-6);
+            try testing.expectApproxEqRel(@max(0, t.reference[1] - expected_safe[1] - expected_safe[3]), root_rect.h, 1e-6);
+            const culled = emit.commandNode(&t, outside);
+            try testing.expectEqual(culled.cmd_begin, culled.cmd_end);
+
+            const command = frame.list.commands[emit.commandNode(&t, button_slot).cmd_begin];
+            const border_scale = switch (case.scaler) {
+                .constant_physical_size => |physical| physical.physical_unit.unitsPerInch() / physical.default_sprite_dpi,
+                else => 1,
+            };
+            try testing.expectApproxEqRel(@as(f32, @floatCast(3 * expected_scale * border_scale)), command.nine_slice.dst_border, 1e-6);
+
+            // The physical sizes can place most of this button outside the root clip.
+            // Pick one drawable pixel inside the visible part at the bottom center.
+            const pick = [2]f32{
+                offset[0] + (root_rect.x + root_rect.w / 2) * expected,
+                offset[1] + (root_rect.y + root_rect.h) * expected - 1,
+            };
+            try testing.expectEqual(button, hit.hitTest(&t, pick[0], pick[1], null));
+            const canvas = layout.deviceToCanvas(&t, pick);
+            try testing.expectApproxEqRel(root_rect.x + root_rect.w / 2, canvas[0], 1e-6);
+            try testing.expectApproxEqRel(root_rect.y + root_rect.h - 1 / expected, canvas[1], 1e-6);
+            const device = layout.canvasToDevice(&t, canvas);
+            for (device, pick) |actual, want| try testing.expectApproxEqRel(want, actual, 1e-6);
+        }
+    }
+    try testing.expectEqual(allocated, counter.allocated_bytes);
+
+    target.scaler = .{ .scale_with_screen_size = .{ .match = -0.1 } };
+    try testing.expectError(error.InvalidView, layout.ensure(&t, target));
+}
+
 test "safe area only consumes the part beyond the letterbox" {
     const model: uib.Model = .{
         .documents = &.{doc("Screen", .screen, 0)},

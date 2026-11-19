@@ -39,11 +39,26 @@ pub const Metrics = struct {
     pixel_density: f32,
     display_scale: f32,
     safe: [4]f32,
+    /// Calibrated drawable DPI, if supplied by the platform integration.
+    screen_dpi: ?f32 = null,
 
     pub fn apply(metrics: Metrics, tree: *const ui.tree.Tree) ui.tree.Tree.View {
+        return metrics.applyWithScaler(tree, null);
+    }
+
+    pub fn applyWithScaler(metrics: Metrics, tree: *const ui.tree.Tree, scaler: ?ui.schema.CanvasScaler) ui.tree.Tree.View {
         var view = ui.layout.defaultView(tree, metrics.pixels);
         view.safe = metrics.safe;
+        view.scaler = scaler;
+        view.screen_dpi = metrics.screen_dpi orelse estimateScreenDpi(metrics.display_scale);
         return view;
+    }
+
+    fn estimateScreenDpi(display_scale: f32) ?f32 {
+        // SDL combines display content scale and the window's drawable pixel density.
+        const baseline: f32 = if (builtin.abi.isAndroid()) 160 else if (builtin.os.tag == .ios) 163 else 96;
+        const dpi = baseline * display_scale;
+        return if (std.math.isFinite(dpi) and dpi > 0) dpi else null;
     }
 
     fn fetch(window: *sdl.SDL_Window) !Metrics {

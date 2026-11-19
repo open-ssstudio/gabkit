@@ -1,11 +1,14 @@
-//! Little-endian GKUI v4. See docs/formats/ui-bin.md.
+//! Little-endian GKUI v4 and v5. See docs/formats/ui-bin.md.
 const std = @import("std");
 const schema = @import("schema.zig");
 const Hash = @import("gk_hash").XxHash3;
 const Allocator = std.mem.Allocator;
 
 pub const magic = "GKUI";
-pub const version: u16 = 4;
+const scaler_version: u16 = 5;
+pub const version: u16 = scaler_version;
+const letterbox_version: u16 = 4;
+const letterbox_schema_id: u64 = 0xfd3b53c3ff3fc2ff;
 const text = @import("gk_ui_text_api");
 const rich_wire = text.rich_wire;
 const header_size = 32;
@@ -25,6 +28,7 @@ pub const Document = struct {
     exposes: []const schema.Exposure,
     states: []const schema.Category,
     behaviors: []const []const u8,
+    scaler: schema.CanvasScaler = .letterbox,
 };
 
 pub const Node = struct {
@@ -87,6 +91,8 @@ const Encoder = struct {
     bytes: std.ArrayList(u8) = .empty,
     pool: std.ArrayList(u8) = .empty,
     strings: std.StringHashMapUnmanaged(StrRef) = .empty,
+
+    wire_version: u16,
 
     const Error = error{ OutOfMemory, TooLarge, InvalidModel };
 
@@ -153,7 +159,8 @@ fn encodeValue(w: anytype, v: anytype) Encoder.Error!void {
             if (T == schema.Node and (v.children.len != 0 or v.instance != null)) return error.InvalidModel;
             inline for (info.field_names) |field| {
                 if ((T != schema.Node or !skipNodeField(field)) and
-                    (T != Model or !std.mem.eql(u8, field, "rich_catalog"))) try encodeValue(w, @field(v, field));
+                    (T != Model or !std.mem.eql(u8, field, "rich_catalog")) and
+                    (!scalerField(T, field) or w.wire_version >= scaler_version)) try encodeValue(w, @field(v, field));
             }
         },
         .@"union" => switch (v) {
@@ -167,6 +174,7 @@ fn encodeValue(w: anytype, v: anytype) Encoder.Error!void {
 }
 const DecodedSize = struct {
     bytes: usize = header_size,
+    wire_version: u16,
 
     fn blob(size: *DecodedSize, bytes: []const u8) Encoder.Error!void {
         size.bytes +|= 4 +| bytes.len +| ((4 - bytes.len % 4) % 4);
@@ -184,6 +192,10 @@ const DecodedSize = struct {
         size.bytes +|= 8 +| value.len;
     }
 };
+
+fn scalerField(comptime T: type, comptime name: []const u8) bool {
+    return T == Document and std.mem.eql(u8, name, "scaler");
+}
 
 fn skipNodeField(comptime name: []const u8) bool {
     return std.mem.eql(u8, name, "instance") or std.mem.eql(u8, name, "children");
@@ -232,6 +244,7 @@ const schema_id: u64 = blk: {
 };
 
 fn minimumSize(comptime T: type, comptime wire_version: u16) comptime_int {
+    @setEvalBranchQuota(10_000);
     if (T == []const u8) return 8;
     return switch (@typeInfo(T)) {
         .void => 0,
@@ -244,6 +257,7 @@ fn minimumSize(comptime T: type, comptime wire_version: u16) comptime_int {
                 if (T == schema.Node and (skipNodeField(name) or
                     (wire_version < 4 and std.mem.eql(u8, name, "rotation")))) continue;
                 if (T == schema.Text and wire_version < 3 and std.mem.eql(u8, name, "shrink")) continue;
+                if (wire_version < scaler_version and scalerField(T, name)) continue;
                 bytes += minimumSize(Field, wire_version);
             }
             break :blk bytes;
@@ -257,11 +271,22 @@ fn minimumSize(comptime T: type, comptime wire_version: u16) comptime_int {
     };
 }
 
+fn wireVersion(model: Model) u16 {
+    for (model.documents) |doc| {
+        if (doc.scaler != .letterbox) return version;
+    }
+    return letterbox_version;
+}
+
 /// Returns owned deterministic bytes.
 pub fn write(gpa: Allocator, model: Model) Encoder.Error![]align(8) u8 {
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
-    var w: Encoder = .{ .arena = scratch.allocator() };
+    for (model.documents) |doc| {
+        if (!doc.scaler.valid()) return error.InvalidModel;
+    }
+    const wire_version = wireVersion(model);
+    var w: Encoder = .{ .arena = scratch.allocator(), .wire_version = wire_version };
     if (!model.rich_catalog.ordered()) return error.InvalidModel;
     try encodeValue(&w, model.rich_catalog);
     try encodeValue(&w, model);
@@ -271,11 +296,11 @@ pub fn write(gpa: Allocator, model: Model) Encoder.Error![]align(8) u8 {
     const bytes = try gpa.alignedAlloc(u8, .@"8", size);
     @memset(bytes[0..header_size], 0);
     @memcpy(bytes[0..4], magic);
-    put(u16, bytes, 4, version);
+    put(u16, bytes, 4, wire_version);
     put(u16, bytes, 6, header_size);
     put(u32, bytes, 16, @intCast(size));
     put(u32, bytes, 20, @intCast(pool_off));
-    put(u64, bytes, 24, schema_id);
+    put(u64, bytes, 24, if (wire_version == letterbox_version) letterbox_schema_id else schema_id);
     @memcpy(bytes[header_size..pool_off], w.bytes.items);
     @memcpy(bytes[pool_off..], w.pool.items);
     put(u64, bytes, 8, Hash.hash(0, bytes[16..]));
@@ -428,6 +453,7 @@ const Decoder = struct {
                 const minimum: usize = switch (r.wire_version) {
                     1, 2 => comptime minimumSize(info.child, 2),
                     3 => comptime minimumSize(info.child, 3),
+                    4 => comptime minimumSize(info.child, 4),
                     else => comptime minimumSize(info.child, version),
                 };
                 if (n > (r.records.len - r.pos) / minimum) return error.BadUiBinary;
@@ -444,6 +470,8 @@ const Decoder = struct {
                         if (r.wire_version < 4) 0 else try r.value(Field)
                     else if (comptime T == schema.Text and std.mem.eql(u8, field, "shrink"))
                         if (r.wire_version < 3) null else try r.value(Field)
+                    else if (comptime scalerField(T, field))
+                        if (r.wire_version < scaler_version) .letterbox else try r.value(Field)
                     else if (comptime T == Model and std.mem.eql(u8, field, "rich_catalog"))
                         r.rich_catalog
                     else
@@ -508,6 +536,7 @@ fn decode(gpa: Allocator, arena: Allocator, bytes: []const u8, owned: ?*WireOwne
         1 => 0x9e04b74f72d718dd,
         2 => 0x9bd39271b17f4dc3,
         3 => 0xe220aee60a552ff2,
+        letterbox_version => letterbox_schema_id,
         version => schema_id,
         else => return error.BadUiBinary,
     };
@@ -567,6 +596,7 @@ fn validate(arena: Allocator, graph_allocator: Allocator, model: Model, strings:
         if (d.canvas) |canvas| for (canvas) |extent| {
             if (!std.math.isFinite(extent) or extent <= 0) return error.BadUiBinary;
         };
+        if (!d.scaler.valid()) return error.BadUiBinary;
         try validateDocument(arena, d, textures, strings);
         if (d.root != root or root >= model.nodes.len or !componentIndex(model, d.base)) return error.BadUiBinary;
         if (model.nodes[root].local.mount.len != 0 or (d.base != null and model.nodes[root].component != null))
@@ -1521,7 +1551,7 @@ pub fn checkBaked(gpa: Allocator, model: Model, sink: IssueSink, runtime_checks:
         error.ValidationLimit => return,
         else => return err,
     };
-    var sizing: DecodedSize = .{};
+    var sizing: DecodedSize = .{ .wire_version = wireVersion(model) };
     encodeValue(&sizing, model) catch return error.BadUiBinary;
     var textures: std.StringHashMapUnmanaged(Texture) = .empty;
     defer textures.deinit(gpa);
@@ -1535,7 +1565,7 @@ pub fn bakeStateDefaults(gpa: Allocator, output: Allocator, model: Model, sink: 
     defer scratch.deinit();
     var group = std.heap.ArenaAllocator.init(gpa);
     defer group.deinit();
-    var sizing: DecodedSize = .{};
+    var sizing: DecodedSize = .{ .wire_version = wireVersion(model) };
     encodeValue(&sizing, model) catch return error.BadUiBinary;
     var budget: WorkBudget = .{ .remaining = sizing.bytes *| 128 };
     var defaults_budget: WorkBudget = .{ .remaining = patchWork(model) };
@@ -1901,6 +1931,35 @@ test "v4 round trips authored rotation and rotation patches" {
     const bytes = try write(a, model);
     defer a.free(bytes);
     try std.testing.expectEqualDeep(model, try read(a, arena.allocator(), bytes));
+}
+
+test "v5 round trips scalers and default letterbox still emits v4" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var model = testFixture();
+    var docs = model.documents[0..2].*;
+    model.documents = &docs;
+
+    const legacy = try write(a, model);
+    defer a.free(legacy);
+    try std.testing.expectEqual(@as(u16, 4), get(u16, legacy, 4));
+    try std.testing.expectEqual(letterbox_schema_id, get(u64, legacy, 24));
+
+    for ([_]schema.CanvasScaler{
+        .{ .constant_pixel_size = .{ .scale_factor = 2 } },
+        .{ .scale_with_screen_size = .{ .reference_resolution = .{ 270, 480 }, .match = 0.5 } },
+        .{ .scale_with_screen_size = .{ .screen_match_mode = .shrink } },
+        .{ .constant_physical_size = .{ .physical_unit = .millimeter, .fallback_screen_dpi = 200, .default_sprite_dpi = 120 } },
+    }) |scaler| {
+        docs[1].scaler = scaler;
+        const bytes = try write(a, model);
+        defer a.free(bytes);
+        try std.testing.expectEqual(version, get(u16, bytes, 4));
+        try std.testing.expectEqualDeep(model, try read(a, arena.allocator(), bytes));
+    }
+    docs[1].scaler = .{ .constant_pixel_size = .{ .scale_factor = 0 } };
+    try std.testing.expectError(error.InvalidModel, write(a, model));
 }
 
 test "schema changes have a separate read error" {
