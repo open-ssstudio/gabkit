@@ -28,20 +28,26 @@ it can parse. See [UI stack §3](../ui-stack.md#3-source-format-uizon) for a com
   Each target path can select at most one state per category in an override scope or state patch list.
   A node's `.state` field shares the override scope and comes before its overrides.
 - A property has the same value syntax in node fields, overrides, and patches. Sizes are bare pixel
-  numbers, `.fit`, `.fill`, `.{ .fill = weight }`, `.{ .percent = amount }`,
-  `.{ .aspect = multiplier }`, or `.{ .texture_aspect = multiplier }`. Text is a plain string
-  or `.{ .key = "catalog.key" }`. Use `null` to clear optional bounds, regions, or font file references.
+  numbers, `.fit` (equivalent to `.{ .fit = 0 }`), `.{ .fit = extra }`, `.fill`,
+  `.{ .fill = weight }`, `.{ .percent = amount }`, `.{ .parent = extra }`,
+  `.{ .texture = amount }`, `.{ .aspect = multiplier }`, or `.{ .texture_aspect = multiplier }`.
+  The additive `extra` values are signed canvas pixels. Text is a plain string or
+  `.{ .key = "catalog.key" }`. Use `null` to clear optional bounds, regions, font file references or outlines.
 
 - An instance or extended root inherits its prototype's properties, children and categories. Set inherited
   properties through `overrides`. Additional children follow inherited children at the destination in
   declaration order. A child with `mount` attaches to an inherited parent at that path, relative to the
   child's declaring parent. The baker checks instance/extends DAGs, mount targets, child name collisions,
   and categories declared by both a component and one of its bases.
-- Percentages use 100 for a full extent. The pivot uses fractions from start/top, padding is symmetric
-  horizontal/vertical, and a sprite or nine-slice can specify an optional four-integer PNG region. An empty
+- Percentages use 100 for a full extent. In free placement and imported Gum stacks, the optional
+  `x_percent` and `y_percent` fields set the axis origin relative to the parent content extent and can
+  be cleared with `null`. The pixel offset still applies. The pivot uses fractions from start/top, padding is symmetric
+  horizontal/vertical, and a sprite or nine-slice can specify an optional four-integer PNG region.
+  A nine-slice's `border_scale` multiplies the source border to compute the destination border. An empty
   texture path hides the renderable. `texture_aspect` multiplies the source aspect on width and its
   reciprocal on height. Bounds must be ordered. A region must fit its PNG, and twice the nine-slice
-  border must fit the smaller extent of the region or full PNG. These checks include the effective
+  border must fit the smaller extent of a nonempty region or full PNG. A zero-sized region retains its
+  authored source extent and emits no draw command. These checks include the effective
   values after applying an override or a state patch list.
 - `asset_root` defaults to `.` relative to the supplied bake project directory. Texture and font references
   use paths relative to that asset directory. Parent segments are allowed for shared or imported assets.
@@ -49,9 +55,14 @@ it can parse. See [UI stack §3](../ui-stack.md#3-source-format-uizon) for a com
   and normalizes the stored paths relative to the bake project root.
   The palette is a JSON object of token to six-digit RGB hex, with an optional leading `#`. Direct tints use
   `#RRGGBB`. Baked tints are uppercase hex. Style names and localization keys belong to host catalogs,
-  which U1 leaves as names. An optional font file retains the source asset reference for migration.
+  which the runtime passes to the host's catalog. An optional font file retains the source asset reference for
+  migration. Text fields `halign`, `valign`, `wrap`, `max_lines`, `line_height` and
+  `outline` are patchable. `halign` and `valign` default to `.start`, `wrap` defaults to `.word`,
+  `max_lines = 0` allows unlimited lines, and `line_height = 1` preserves the style's natural line height.
+  `outline` carries a width in canvas pixels and an RGB byte triplet that defaults to black.
 - The Gum importer records the original project directory relative to its output directory and references
-  existing assets there. It preserves component references and declared state assignments. Gum-only
+  existing assets there. It preserves component references and declared state assignments. With `--palette`,
+  it emits matching colors as palette tokens. Pass the same palette to the baker. Gum-only
   properties and approximate combinations are listed in `import-report.txt`. This includes default state
   selections evaluated into properties and reparenting that falls outside the source hierarchy model.
   The report also lists the generated style names and associated files. A repeat import updates the
@@ -62,9 +73,9 @@ it can parse. See [UI stack §3](../ui-stack.md#3-source-format-uizon) for a com
 Little-endian. All offsets are bytes from the start of the blob unless stated otherwise. The writer returns an
 8-byte-aligned buffer. Records start at 8-byte alignment and each encoded word starts at a multiple of 4; the
 reader uses byte reads and also accepts buffers at an unaligned address. There is no platform struct padding.
-The buffer must outlive the model. Decoding allocates typed record arrays in the caller's arena and borrows the
-strings directly from the byte buffer. Decoding takes a separate allocator for temporary memory and
-releases that memory before returning.
+`uib.read` allocates typed record arrays in the caller's arena, and its strings borrow the input buffer.
+For file-based loading, `uib.load` owns the decoded model and string pool. It releases the encoded file
+before graph validation. Both calls release the temporary validation allocations before returning.
 
 ```text
 0      [4]u8  magic "GKUI"
@@ -85,7 +96,8 @@ document := str(name) enum(kind) optional(canvas[2]) optional(base_doc_index)
             u32(root_node_index) slice(exposure) slice(category) slice(str(behavior))
 node     := u32(subtree_end) optional(component_doc_index) node_fields
 category := str(name) slice(state)
-state    := str(name) slice(patch)
+state    := str(name) slice(patch) slice(state_reset)
+state_reset := str(node_path) enum(property)
 patch    := str(node_path) enum(property) tagged(value)
 selection := str(category) str(state_name)
 exposure := str(name) str(node_path) enum(property) str(category)
@@ -93,16 +105,19 @@ str      := u32(pool_relative_offset) u32(byte_length)
 ```
 
 - Each `slice` is a u32 item count followed by the items. Each `optional` is a u32 0 or 1 followed by the
-  payload when set. Scalars, booleans (0 or 1), enum ordinals and union tags are u32 words. Floats are IEEE
+  payload when set. The u64 authored-default mask is encoded as two little-endian u32 words.
+  Other scalars, booleans (0 or 1), enum ordinals and union tags are u32 words. Floats are IEEE
   754 binary32 bit patterns. Arrays store their fixed number of elements consecutively. A tagged union stores
   its tag followed by its payload, with no additional bytes for a void payload. A state value is a slice
   of selections, as is the node's `state` field. The uncategorized group has an empty category string.
 - `node_fields` follows `schema.Node` declaration order, skipping `instance` and `children` (the record
   header and the pre-order node ranges describe both). All nested structs and tagged unions likewise follow
-  declaration order in `schema.zig`. The `authored_defaults` word uses property ordinals as bit positions
+  declaration order in `schema.zig`. The `authored_defaults` mask uses property ordinals as bit positions
   to preserve explicitly written default values on nodes with state selections. Changes to the
-  published format's encoded order, tags, or types require a binary version change. The schema ID hashes a compile-time signature of encoded field names, types,
-  and order, and enum and union tags with their numeric values. A hash-valid blob with a different
+  published format's encoded order, tags, or types require a binary version change. The schema ID hashes
+  a compile-time signature of encoded field names, types and order, and enum and union tags with their
+  numeric values. Additive and source texture sizes, imported stack and text measurement modes, and text
+  outlines and baked state defaults change this ID while v1 is still unreleased. A hash-valid blob with a different
   schema ID returns `SchemaMismatch`.
 - Documents are sorted by UTF-8 name bytes. Each document's local nodes occupy one contiguous pre-order range.
   `subtree_end` is the exclusive end index of the node and its local descendants, so the next sibling is
@@ -121,11 +136,18 @@ addresses against the stored graph, and validates bounds and texture regions and
 and on the values affected by each patch list. Selections in node fields and overrides contribute to defaults.
 Matching Gum, each assignment list applies state selections in authored order before applying its
 ordinary writes in authored order. Later selections win over earlier selections, and ordinary writes
-win over all selections in the list. The canonical writer preserves selection order. A `.gap` patch
+win over all selections in the list. The baker records the missing property writes for each state from the
+union of the category's writes, including writes made by nested selections. These entries restore the
+instantiated base value, including ordinary instance overrides and authored selections outside the
+category. The baker checks coupled properties such as size bounds against these defaults on the
+defining document. The runtime checks the complete assignment batch on each concrete instance.
+The canonical writer preserves selection order and emits only source assignments. A `.gap` patch
 requires a stack at that point in the list. Cyclic selections and excessive expansion fail validation. Both tools bound graph work
 by decoded size, counting the record stream, header, and the full length of every string reference.
 State expansion also has a budget of 64 times the authored assignment work, with a minimum of
-4,000,000 work units. The reader reports `ValidationLimit` when a budget is exceeded. Slice counts must fit the
+4,000,000 work units. Each document can instantiate up to 64 times the number of stored nodes in the
+model, with a floor of 1,024 and a maximum of 65,536 instantiated nodes. The reader reports
+`ValidationLimit` when a budget is exceeded. Slice counts must fit the
 remaining record bytes at the minimum encoded size of their item type. With `--verify`,
 `ui-bake` checks each source file against its canonical writer and checks that decoding and
 re-encoding the binary reproduces the bytes.

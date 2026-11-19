@@ -10,6 +10,8 @@
         .min = .{ .w = 120, .h = 30 },
         .max = .{ .w = 640, .h = 340 },
         .offset = .{ -3, 2 },
+        .x_percent = -15,
+        .y_percent = null,
         .anchor = .bottom_end,
         .pivot = .{ 1, 0.5 },
         .padding = .{ 16, 2 },
@@ -27,17 +29,17 @@
         .children = .{
             .{
                 .name = "Bg",
-                .size = .{ .w = 48, .h = .{ .texture_aspect = 1 } },
+                .size = .{ .w = .{ .parent = -12 }, .h = .{ .texture_aspect = 1 } },
                 .nine = .{ .tex = "bg.png", .border = 12, .region = .{ 1, 2, 30, 40 }, .tint = "iron" },
             },
             .{
                 .name = "Icon",
-                .size = .{ .w = .{ .aspect = 2 }, .h = .fit },
+                .size = .{ .w = .{ .texture = 50 }, .h = .{ .fit = 0 } },
                 .sprite = .{ .tex = "icon.png", .region = .{ 0, 0, 8, 8 }, .tint = "#123456" },
             },
             .{
                 .name = "Caption",
-                .text = .{ .str = .{ .key = "common.ok" }, .style = "button", .font_file = "font.ttf", .tint = "#B0C0D0" },
+                .text = .{ .str = .{ .key = "common.ok" }, .style = "button", .font_file = "font.ttf", .outline = .{ .width = 2, .color = .{ 8, 16, 32 } }, .tint = "#B0C0D0" },
             },
             .{
                 .name = "Nested",
@@ -62,6 +64,7 @@
                 .{ "", .max_w, 160 },
                 .{ "", .max_h, 120 },
                 .{ "Caption", .x, 1 },
+                .{ "Caption", .x_percent, 42 },
                 .{ "Caption", .anchor, .center },
                 .{ "Caption", .pivot, .{ 0.5, 0.5 } },
                 .{ "", .padding, .{ 6, 2 } },
@@ -76,6 +79,8 @@
                 .{ "Caption", .text, .{ .key = "common.cancel" } },
                 .{ "Caption", .style, "body" },
                 .{ "Caption", .font_file, null },
+                .{ "Caption", .outline, null },
+                .{ "Caption", .w, .{ .fit = 5 } },
             },
         },
         .none = .{ .ready = .{} },

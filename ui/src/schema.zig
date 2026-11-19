@@ -1,6 +1,7 @@
 //! Source vocabulary for one GabKit UI component or screen.
 
 const std = @import("std");
+const text_api = @import("text_api.zig");
 
 pub const Kind = enum {
     /// A named reusable template.
@@ -18,12 +19,20 @@ pub const AxisSize = union(enum) {
     fill,
     /// Takes a weighted share of available space along a stack's main axis.
     fill_weight: f32,
-    /// Fits measured content.
-    fit,
+    /// Adds a signed canvas-pixel inset or outset to the parent's content extent.
+    parent: f32,
+    /// Fits measured content, then adds a signed canvas-pixel term.
+    fit: f32,
+    /// Takes a percentage of the source region or texture extent.
+    texture: f32,
     /// Multiplies the resolved size of the other axis.
     aspect: f32,
     /// Uses the texture aspect, inverting it for height, times this multiplier.
     texture_aspect: f32,
+
+    pub fn usesTexture(size: AxisSize) bool {
+        return size == .texture or size == .texture_aspect;
+    }
 };
 
 pub const Size = struct {
@@ -83,6 +92,8 @@ pub const Stack = struct {
     align_main: Align = .start,
     /// Alignment along the stack's cross axis.
     align_cross: Align = .start,
+    /// Uses each child's anchor and pivot, with the previous sibling's far edge as the stack origin.
+    gum_positions: bool = false,
 };
 
 pub const Layout = union(enum) {
@@ -108,6 +119,8 @@ pub const Nine = struct {
     tex: []const u8 = "",
     /// Shared width of the texture's edge strips in pixels.
     border: f32 = 0,
+    /// Destination border per source pixel at reference scale.
+    border_scale: f32 = 1,
     /// Source rectangle in PNG pixels as left, top, width and height.
     region: ?[4]u32 = null,
     /// RGB hex value or palette token.
@@ -121,6 +134,13 @@ pub const String = union(enum) {
     key: []const u8,
 };
 
+pub const VAlign = enum { start, center, end };
+
+pub const Outline = struct {
+    width: f32,
+    color: [3]u8 = .{ 0, 0, 0 },
+};
+
 pub const Text = struct {
     /// Literal or localizable text.
     str: String = .{ .literal = "" },
@@ -128,6 +148,14 @@ pub const Text = struct {
     style: []const u8,
     /// Existing font asset, when supplied, relative to the document's asset root.
     font_file: ?[]const u8 = null,
+    halign: text_api.HAlign = .start,
+    valign: VAlign = .start,
+    wrap: text_api.Wrap = .word,
+    max_lines: u32 = 0,
+    line_height: f32 = 1,
+    outline: ?Outline = null,
+    /// Measures a fit width unwrapped and a fit height against max width if both axes fit.
+    fit_unwrapped: bool = false,
     /// RGB hex value or palette token.
     tint: []const u8 = "#FFFFFF",
 };
@@ -183,6 +211,15 @@ pub const Property = enum {
     font_file,
     /// Named state selection in the specified category.
     state,
+    halign,
+    valign,
+    wrap,
+    max_lines,
+    line_height,
+    border_scale,
+    outline,
+    x_percent,
+    y_percent,
 };
 
 pub const Value = union(enum) {
@@ -212,6 +249,11 @@ pub const Value = union(enum) {
     font_file: ?[]const u8,
     /// Selections on a single target.
     state: []const Selection,
+    halign: text_api.HAlign,
+    valign: VAlign,
+    wrap: text_api.Wrap,
+    count: u32,
+    outline: ?Outline,
 };
 
 pub const Selection = struct {
@@ -257,11 +299,37 @@ pub const Exposure = struct {
     category: []const u8 = "",
 };
 
+pub const StateConstraint = enum {
+    aspect,
+    width,
+    height,
+    texture,
+    stack,
+
+    pub fn forProperty(prop: Property) ?StateConstraint {
+        return switch (prop) {
+            .w, .h => .aspect,
+            .min_w, .max_w => .width,
+            .min_h, .max_h => .height,
+            .tex, .region, .border => .texture,
+            .layout, .gap => .stack,
+            else => null,
+        };
+    }
+};
+
+pub const StateReset = struct {
+    node: []const u8,
+    prop: Property,
+};
+
 pub const State = struct {
     /// State name within its category.
     name: []const u8,
     /// Assignments applied in order when the state is selected.
     set: []const Patch = &.{},
+    /// Baked assignments that restore the instantiated base value. Omitted from ZON.
+    reset: []const StateReset = &.{},
 };
 
 pub const Category = struct {
@@ -282,6 +350,9 @@ pub const Node = struct {
     max: Limits = .{},
     /// Horizontal and vertical displacements in pixels.
     offset: [2]f32 = .{ 0, 0 },
+    /// Optional position as a percentage of the parent content extent, plus the pixel offset.
+    x_percent: ?f32 = null,
+    y_percent: ?f32 = null,
     /// Point of the parent's content box used in free placement.
     anchor: Anchor = .top_start,
     /// Fraction of this node's extent placed on the anchor, measured from start/top.
@@ -309,7 +380,7 @@ pub const Node = struct {
     /// Default state selections on this node.
     state: []const Selection = &.{},
     /// Default-valued properties explicitly written alongside a state selection.
-    authored_defaults: u32 = 0,
+    authored_defaults: u64 = 0,
     /// Assignments relative to an instance or extended root.
     overrides: []const Patch = &.{},
     /// Path to an inherited parent of this child, relative to its declaring parent.
@@ -342,8 +413,12 @@ pub const Document = struct {
 pub fn propertyType(prop: Property) std.meta.Tag(Value) {
     return switch (prop) {
         .w, .h => .size,
-        .min_w, .min_h, .max_w, .max_h => .limit,
-        .x, .y, .gap, .border => .number,
+        .min_w, .min_h, .max_w, .max_h, .x_percent, .y_percent => .limit,
+        .x, .y, .gap, .border, .line_height, .border_scale => .number,
+        .halign => .halign,
+        .valign => .valign,
+        .wrap => .wrap,
+        .max_lines => .count,
         .anchor => .anchor,
         .pivot, .padding => .pair,
         .layout => .layout,
@@ -354,6 +429,7 @@ pub fn propertyType(prop: Property) std.meta.Tag(Value) {
         .region => .region,
         .text => .text,
         .font_file => .font_file,
+        .outline => .outline,
     };
 }
 
@@ -368,6 +444,8 @@ pub fn property(node: Node, prop: Property) ?Value {
         .max_h => .{ .limit = node.max.h },
         .x => .{ .number = node.offset[0] },
         .y => .{ .number = node.offset[1] },
+        .x_percent => .{ .limit = node.x_percent },
+        .y_percent => .{ .limit = node.y_percent },
         .anchor => .{ .anchor = node.anchor },
         .pivot => .{ .pair = node.pivot },
         .padding => .{ .pair = node.padding },
@@ -383,10 +461,17 @@ pub fn property(node: Node, prop: Property) ?Value {
         .tex => .{ .string = if (node.sprite) |s| s.tex else if (node.nine) |n| n.tex else return null },
         .region => .{ .region = if (node.sprite) |s| s.region else if (node.nine) |n| n.region else return null },
         .border => .{ .number = if (node.nine) |n| n.border else return null },
+        .border_scale => .{ .number = if (node.nine) |n| n.border_scale else return null },
         .tint => .{ .string = if (node.sprite) |s| s.tint else if (node.nine) |n| n.tint else if (node.text) |t| t.tint else return null },
         .text => .{ .text = if (node.text) |t| t.str else return null },
         .style => .{ .string = if (node.text) |t| t.style else return null },
         .font_file => .{ .font_file = if (node.text) |t| t.font_file else return null },
+        .halign => .{ .halign = if (node.text) |t| t.halign else return null },
+        .valign => .{ .valign = if (node.text) |t| t.valign else return null },
+        .wrap => .{ .wrap = if (node.text) |t| t.wrap else return null },
+        .max_lines => .{ .count = if (node.text) |t| t.max_lines else return null },
+        .line_height => .{ .number = if (node.text) |t| t.line_height else return null },
+        .outline => .{ .outline = if (node.text) |t| t.outline else return null },
         .state => null,
     };
 }
@@ -404,21 +489,27 @@ pub fn nodeField(n: Node, prop: Property) []const u8 {
         .tex => if (n.sprite != null) "sprite.tex" else "nine.tex",
         .region => if (n.sprite != null) "sprite.region" else "nine.region",
         .border => "nine.border",
+        .border_scale => "nine.border_scale",
         .tint => if (n.sprite != null) "sprite.tint" else if (n.nine != null) "nine.tint" else "text.tint",
         .text => "text.str",
         .style => "text.style",
         .font_file => "text.font_file",
+        inline .halign, .valign, .wrap, .max_lines, .line_height, .outline => |p| "text." ++ @tagName(p),
         inline else => |p| @tagName(p),
     };
 }
 
 pub const property_count = @typeInfo(Property).@"enum".field_names.len;
 
-pub fn propertyBit(prop: Property) u32 {
-    return @as(u32, 1) << @intCast(@backingInt(prop));
+comptime {
+    if (property_count > @bitSizeOf(u64)) @compileError("authored_defaults cannot represent every property");
 }
 
-pub fn defaultPropertyBits(node: Node) u32 {
+pub fn propertyBit(prop: Property) u64 {
+    return @as(u64, 1) << @intCast(@backingInt(prop));
+}
+
+pub fn defaultPropertyBits(node: Node) u64 {
     const defaults: Node = .{
         .name = node.name,
         .sprite = if (node.sprite != null) .{} else null,
@@ -430,7 +521,7 @@ pub fn defaultPropertyBits(node: Node) u32 {
             .column => .{ .column = .{} },
         },
     };
-    var bits: u32 = 0;
+    var bits: u64 = 0;
     for (std.enums.values(Property)) |prop| {
         const value = property(node, prop) orelse continue;
         if (prop == .layout and node.layout != .free) continue;
@@ -497,25 +588,33 @@ pub fn validValue(prop: Property, v: Value) bool {
     if (v != propertyType(prop)) return false;
     return switch (v) {
         .size => |s| switch (s) {
-            .px, .percent, .aspect, .texture_aspect => |n| nonnegative(n),
+            .px, .percent, .texture, .aspect, .texture_aspect => |n| nonnegative(n),
             .fill_weight => |n| nonnegative(n) and n > 0,
-            .fit, .fill => true,
+            .parent, .fit => |n| std.math.isFinite(n),
+            .fill => true,
         },
-        .number => |n| if (prop == .border) nonnegative(n) else std.math.isFinite(n),
-        .limit => |n| if (n) |bound| nonnegative(bound) else true,
+        .number => |n| std.math.isFinite(n) and switch (prop) {
+            .border, .border_scale => n >= 0,
+            .line_height => n > 0,
+            else => true,
+        },
+        .limit => |n| if (n) |bound| switch (prop) {
+            .x_percent, .y_percent => std.math.isFinite(bound),
+            else => nonnegative(bound),
+        } else true,
         .pair => |p| nonnegative(p[0]) and nonnegative(p[1]) and
             (prop == .padding or (p[0] <= 1 and p[1] <= 1)),
         .layout => |layout| switch (layout) {
             .free => true,
             .row, .column => |stack| std.math.isFinite(stack.gap) and stack.align_cross != .space_between,
         },
-        .region => |maybe| if (maybe) |r| r[2] > 0 and r[3] > 0 else true,
         .text => |s| switch (s) {
             .literal => |t| validString(t, true),
             .key => |k| validString(k, false),
         },
         .string => |s| if (prop == .tex) s.len == 0 or assetPath(s) else validString(s, false),
         .font_file => |maybe| if (maybe) |path| assetPath(path) else true,
+        .outline => |maybe| if (maybe) |o| nonnegative(o.width) else true,
         .state => |selections| blk: {
             if (selections.len == 0) break :blk false;
             for (selections) |selection| {
@@ -540,6 +639,7 @@ pub fn textureIssue(width: u32, height: u32, region: ?[4]u32, border: f32) ?Text
         if (r[0] > width or r[1] > height or r[2] > width - r[0] or r[3] > height - r[1])
             return .region_outside_texture;
         extent = @min(r[2], r[3]);
+        if (extent == 0) return null;
     }
     if (@as(f64, border) * 2 > @as(f64, @floatFromInt(extent))) return .border_exceeds_extent;
     return null;

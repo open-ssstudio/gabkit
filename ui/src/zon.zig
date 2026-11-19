@@ -362,6 +362,7 @@ const Reader = struct {
         const first = r.ast.firstToken(node);
         if (r.ast.nodeTag(node) == .enum_literal) {
             const name = try r.key(first + 1, path);
+            if (T == schema.AxisSize and eql(name, "fit")) return .{ .fit = 0 };
             inline for (@typeInfo(T).@"union".field_names, @typeInfo(T).@"union".field_types) |field, Field| {
                 if (Field == void and eql(name, field)) return @unionInit(T, field, {});
             }
@@ -615,6 +616,9 @@ const SourceWriter = struct {
                 inline else => |payload, tag| {
                     const name = @tagName(tag);
                     if (@TypeOf(payload) == void) return w.zon.ident(name);
+                    if (T == schema.AxisSize and comptime eql(name, "fit")) {
+                        if (payload == 0) return w.zon.ident(name);
+                    }
                     if ((T == schema.AxisSize and comptime eql(name, "px")) or
                         (T == schema.String and comptime eql(name, "literal"))) return w.value(payload);
                     var object = try w.zon.beginStruct(compact);

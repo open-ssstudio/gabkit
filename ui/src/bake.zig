@@ -3,6 +3,7 @@ const std = @import("std");
 const schema = @import("schema.zig");
 const zon = @import("zon.zig");
 const uib = @import("uib.zig");
+const Tree = @import("tree.zig").Tree;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -96,6 +97,7 @@ pub fn build(gpa: Allocator, diag: *zon.Diagnostics, io: Io, project: Io.Dir, in
             for (states) |*state| {
                 const field = try stateField(b.a, category.name, state.name);
                 state.set = try b.patches(loc, doc.asset_root, state.set, field, true);
+                state.reset = &.{};
             }
             category.states = states;
         }
@@ -118,7 +120,20 @@ pub fn build(gpa: Allocator, diag: *zon.Diagnostics, io: Io, project: Io.Dir, in
         // Remove the back edge so validation can continue through independent assignments.
         if (edge.node) |node| b.nodes.items[node].component = null else docs[edge.from].base = null;
     }
-    try uib.checkBaked(gpa, model, b.issueSink());
+    var normalization_error: ?uib.ReadError = null;
+    if (diag.messages.items.len == 0) {
+        uib.bakeStateDefaults(gpa, b.a, model, b.issueSink()) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            normalization_error = err;
+        };
+    }
+    const runtime_checks = try gpa.alloc(bool, model.nodes.len);
+    defer gpa.free(runtime_checks);
+    @memset(runtime_checks, false);
+    try uib.checkBaked(gpa, model, b.issueSink(), runtime_checks);
+    if (diag.messages.items.len != 0) return error.BakeFailed;
+    if (normalization_error) |err| return err;
+    try b.checkStateDefaults(gpa, model, runtime_checks);
     if (diag.messages.items.len != 0) return error.BakeFailed;
     return model;
 }
@@ -154,6 +169,34 @@ const Baker = struct {
     textures: std.ArrayList(uib.Texture) = .empty,
     nodes: std.ArrayList(uib.Node) = .empty,
     locations: std.ArrayList(Location) = .empty,
+
+    fn checkStateDefaults(b: *Baker, gpa: Allocator, model: uib.Model, runtime_checks: []const bool) !void {
+        var budget = @max(65_536, model.nodes.len *| 64);
+        for (model.documents, 0..) |doc, i| {
+            if (std.mem.indexOfScalar(bool, runtime_checks[doc.root..model.nodes[doc.root].end], true) == null) continue;
+            const loc = b.locations.items[doc.root];
+            const count = try uib.countInstances(gpa, model, @intCast(i), null);
+            const cost = count +| model.documents.len;
+            if (cost > budget) {
+                try b.problem(loc, "", "state defaults exceed the validation budget", .{});
+                return;
+            }
+            budget -= cost;
+            var instance = Tree.init(gpa, model, doc.name, null) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                try b.problem(loc, "", "cannot instantiate document defaults: {s}", .{@errorName(err)});
+                continue;
+            };
+            defer instance.deinit();
+            for (doc.states) |group| for (group.states) |state| {
+                instance.validateRootState(group.name, state.name) catch |err| {
+                    if (err == error.OutOfMemory) return err;
+                    const field = try stateField(b.a, group.name, state.name);
+                    try b.problem(loc, field, "state writes conflict with restored base properties: {s}", .{@errorName(err)});
+                };
+            };
+        }
+    }
 
     fn problem(b: *Baker, loc: Location, field: []const u8, comptime fmt: []const u8, args: anytype) Allocator.Error!void {
         const path = if (field.len == 0) loc.field else if (field[0] == '.') field else try std.fmt.allocPrint(b.a, "{s}.{s}", .{ loc.field, field });
@@ -849,8 +892,8 @@ test "node fields win over selections including an explicitly written default" {
     var diag: zon.Diagnostics = .{ .arena = arena.allocator() };
     const head =
         \\.{ .kind = .component, .name = "Button",
-        \\   .states = .{ .button = .{ .pressed = .{ .{ "", .min_w, 50 }, .{ "", .max_w, 60 } } } },
-        \\   .root = .{ .name = "Root", .max = .{ .w = 30 }, .state = .{ .button = "pressed" },
+        \\   .states = .{ .button = .{ .pressed = .{ .{ "", .min_w, 50 }, .{ "", .max_w, 60 }, .{ "", .x_percent, 50 } } } },
+        \\   .root = .{ .name = "Root", .max = .{ .w = 30 }, .x_percent = null, .state = .{ .button = "pressed" },
     ;
     for ([_][:0]const u8{
         head ++ " .min = .{ .w = 5 } } }",
@@ -863,6 +906,7 @@ test "node fields win over selections including an explicitly written default" {
         defer gpa.free(terminated);
         const reparsed = try zon.parse(gpa, "Button.ui.zon", terminated, &diag);
         try std.testing.expectEqualDeep(doc, reparsed);
+        try std.testing.expect(reparsed.root.authored_defaults & schema.propertyBit(.x_percent) != 0);
         const model = try build(gpa, &diag, std.testing.io, Io.Dir.cwd(), &.{
             .{ .path = "Button.ui.zon", .document = reparsed },
         }, .{});

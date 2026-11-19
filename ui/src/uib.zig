@@ -88,7 +88,10 @@ fn encodeValue(w: anytype, v: anytype) Encoder.Error!void {
     if (T == []const u8) return w.string(v);
     switch (@typeInfo(T)) {
         .void => {},
-        .int => try w.word(v),
+        .int => if (T == u64) {
+            try w.word(@truncate(v));
+            try w.word(@intCast(v >> 32));
+        } else try w.word(v),
         .float => try w.word(@bitCast(v)),
         .bool => try w.word(@intFromBool(v)),
         .@"enum" => try w.word(@intCast(@backingInt(v))),
@@ -171,7 +174,7 @@ fn signature(comptime T: type) []const u8 {
 }
 
 const schema_id: u64 = blk: {
-    @setEvalBranchQuota(100_000);
+    @setEvalBranchQuota(150_000);
     break :blk Hash.hash(0, signature(Model));
 };
 
@@ -179,7 +182,8 @@ fn minimumSize(comptime T: type) comptime_int {
     if (T == []const u8) return 8;
     return switch (@typeInfo(T)) {
         .void => 0,
-        .int, .float, .bool, .@"enum", .optional, .pointer => 4,
+        .int => if (T == u64) 8 else 4,
+        .float, .bool, .@"enum", .optional, .pointer => 4,
         .array => |info| info.len * minimumSize(info.child),
         .@"struct" => |info| blk: {
             var bytes = 0;
@@ -267,6 +271,7 @@ const Decoder = struct {
     scratch: Allocator,
     strings: StringTable = .{},
     interned: std.StringHashMapUnmanaged(void) = .empty,
+    interning_allocator: Allocator,
     pool_end: usize = 0,
     referenced_bytes: usize = 0,
     pos: usize = 0,
@@ -297,7 +302,7 @@ const Decoder = struct {
             return s;
         }
         if (ref.offset != r.pool_end or !schema.validString(s, false) or
-            (try r.interned.getOrPut(r.scratch, s)).found_existing) return error.BadUiBinary;
+            (try r.interned.getOrPut(r.interning_allocator, s)).found_existing) return error.BadUiBinary;
         try r.strings.values.put(r.scratch, s.ptr, StringTable.inspect(s));
         r.pool_end += ref.len;
         return s;
@@ -307,7 +312,11 @@ const Decoder = struct {
         if (T == []const u8) return r.string();
         return switch (@typeInfo(T)) {
             .void => {},
-            .int => std.math.cast(T, try r.word()) orelse error.BadUiBinary,
+            .int => if (T == u64) blk: {
+                const low = try r.word();
+                const high = try r.word();
+                break :blk @as(u64, high) << 32 | low;
+            } else std.math.cast(T, try r.word()) orelse error.BadUiBinary,
             .float => blk: {
                 const number: T = @bitCast(try r.word());
                 if (!std.math.isFinite(number)) return error.BadUiBinary;
@@ -346,8 +355,37 @@ const Decoder = struct {
     }
 };
 
+pub const Loaded = struct {
+    arena: std.heap.ArenaAllocator,
+    model: Model,
+    pool: []const u8,
+
+    pub fn deinit(loaded: *Loaded) void {
+        loaded.arena.child_allocator.free(loaded.pool);
+        loaded.arena.deinit();
+    }
+};
+
+/// Read a file and retain only the typed records and their string pool.
+pub fn load(gpa: Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8) !Loaded {
+    const bytes = try dir.readFileAlloc(io, path, gpa, .limited(1 << 30));
+    var owned: WireOwnership = .{ .blob = bytes };
+    defer if (owned.blob) |blob| gpa.free(blob);
+    errdefer gpa.free(owned.pool);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    errdefer arena.deinit();
+    const model = try decode(gpa, arena.allocator(), bytes, &owned);
+    return .{ .arena = arena, .model = model, .pool = owned.pool };
+}
+
+const WireOwnership = struct { blob: ?[]const u8, pool: []const u8 = &.{} };
+
 /// Record arrays live in `arena` and strings borrow `bytes`. Temporary memory is freed through `gpa` before returning.
 pub fn read(gpa: Allocator, arena: Allocator, bytes: []const u8) ReadError!Model {
+    return decode(gpa, arena, bytes, null);
+}
+
+fn decode(gpa: Allocator, arena: Allocator, bytes: []const u8, owned: ?*WireOwnership) ReadError!Model {
     if (bytes.len < header_size or !std.mem.eql(u8, bytes[0..4], magic) or
         get(u16, bytes, 4) != version or get(u16, bytes, 6) != header_size or
         get(u32, bytes, 16) != bytes.len)
@@ -357,16 +395,28 @@ pub fn read(gpa: Allocator, arena: Allocator, bytes: []const u8) ReadError!Model
         get(u64, bytes, 8) != Hash.hash(0, bytes[16..]))
         return error.BadUiBinary;
     if (get(u64, bytes, 24) != schema_id) return error.SchemaMismatch;
+    const pool = if (owned) |out| blk: {
+        out.pool = try gpa.dupe(u8, bytes[pool_off..]);
+        break :blk out.pool;
+    } else bytes[pool_off..];
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
     var r: Decoder = .{
         .arena = arena,
         .records = bytes[header_size..pool_off],
-        .pool = bytes[pool_off..],
+        .pool = pool,
         .scratch = scratch.allocator(),
+        .interning_allocator = gpa,
     };
+    errdefer r.interned.deinit(gpa);
     const model = try r.value(Model);
+    r.interned.deinit(gpa);
+    r.interned = .empty;
     if (r.pos != r.records.len or r.pool_end != r.pool.len) return error.BadUiBinary;
+    if (owned) |out| {
+        gpa.free(bytes);
+        out.blob = null;
+    }
     try validate(scratch.allocator(), gpa, model, r.strings, header_size +| r.pos +| r.referenced_bytes);
     return model;
 }
@@ -415,7 +465,8 @@ fn validate(arena: Allocator, graph_allocator: Allocator, model: Model, strings:
     const bad_edges = try cycles(arena, model);
     defer arena.free(bad_edges);
     if (bad_edges.len != 0) return error.BadUiBinary;
-    try checkGraph(graph_allocator, model, .{ .decoded = textures }, decoded_size, null);
+    _ = try countInstances(graph_allocator, model, null, null);
+    try checkGraph(graph_allocator, model, .{ .decoded = textures }, decoded_size, .{ .sink = null });
 }
 
 fn validateDocument(arena: Allocator, d: Document, textures: StringMap(Texture), strings: StringTable) ReadError!void {
@@ -440,6 +491,9 @@ fn validateDocument(arena: Allocator, d: Document, textures: StringMap(Texture),
             if (state.name.len == 0 or (try states.getOrPut(arena, state.name.ptr)).found_existing)
                 return error.BadUiBinary;
             try validatePatches(state.set, textures, strings);
+            for (state.reset) |reset| {
+                if (reset.prop == .state or !validAddress(reset.node, reset.prop, "", strings)) return error.BadUiBinary;
+            }
         }
     }
 }
@@ -576,7 +630,7 @@ const Definition = struct {
 const InheritedIndex = struct {
     keys: std.HashMapUnmanaged(Definition, Timeline, Definition.Context, std.hash_map.default_max_load_percentage) = .empty,
 
-    const Payload = union(enum) { child: u32, override: schema.Value, state: []const schema.Patch, present };
+    const Payload = union(enum) { child: u32, override: *const schema.Patch, state: *const schema.State, category: *const schema.Category };
     const Match = struct { scope: u32, payload: Payload };
     const Event = struct {
         stamp: u32,
@@ -659,9 +713,9 @@ const Graph = struct {
 
     fn definitions(g: *Graph, a: Allocator, scope: u32, stamp: u32, entering: bool, pass: IndexPass) ReadError!void {
         if (pass == .overrides) {
-            for (g.effective_overrides[scope]) |patch| {
+            for (g.effective_overrides[scope]) |*patch| {
                 const key: Definition = .{ .kind = .override, .path = patch.node, .prop = patch.prop };
-                try g.event(a, key, stamp, scope, .{ .override = patch.value }, entering);
+                try g.event(a, key, stamp, scope, .{ .override = patch }, entering);
             }
             return;
         }
@@ -671,10 +725,10 @@ const Graph = struct {
             const key: Definition = .{ .kind = .child, .path = g.child_keys[child] };
             try g.event(a, key, stamp, scope, .{ .child = child }, entering);
         }
-        if (g.roots[scope]) |doc| for (g.model.documents[doc].states) |group| {
-            try g.event(a, .{ .kind = .category, .path = group.name }, stamp, scope, .present, entering);
-            for (group.states) |state| {
-                try g.event(a, .{ .kind = .state, .path = group.name, .state = state.name }, stamp, scope, .{ .state = state.set }, entering);
+        if (g.roots[scope]) |doc| for (g.model.documents[doc].states) |*group| {
+            try g.event(a, .{ .kind = .category, .path = group.name }, stamp, scope, .{ .category = group }, entering);
+            for (group.states) |*state| {
+                try g.event(a, .{ .kind = .state, .path = group.name, .state = state.name }, stamp, scope, .{ .state = state }, entering);
             }
         };
     }
@@ -776,7 +830,7 @@ const Graph = struct {
             const child = if (tail.len == 0) null else g.childAt(scope, tail);
             if (override_scope) |from| {
                 if (g.definitionAt(.{ .kind = .override, .path = tail, .prop = prop }, from)) |match| {
-                    if (child == null or g.stamps[match.scope] >= g.stamps[child.?.scope]) return match.payload.override;
+                    if (child == null or g.stamps[match.scope] >= g.stamps[child.?.scope]) return match.payload.override.value;
                 }
             }
             const found = child orelse return if (tail.len == 0) schema.property(g.model.nodes[g.terminal[scope]].local, prop) else null;
@@ -800,6 +854,7 @@ const Graph = struct {
     const Expansion = struct {
         patches: []const schema.Patch,
         origins: []const usize = &.{},
+        resets: []const schema.StateReset = &.{},
 
         fn origin(expansion: Expansion, index: usize) usize {
             return if (expansion.origins.len == 0) index else expansion.origins[index];
@@ -852,13 +907,47 @@ const Graph = struct {
         return true;
     }
 
-    fn selectedPatches(g: Graph, target: u32, selection: schema.Selection) ?[]const schema.Patch {
+    fn selectedState(g: Graph, target: u32, selection: schema.Selection) ?*const schema.State {
         const match = g.definitionAt(.{ .kind = .state, .path = selection.category, .state = selection.name }, target) orelse return null;
         return match.payload.state;
     }
 
     fn joinPath(a: Allocator, prefix: []const u8, path: []const u8) Allocator.Error![]const u8 {
         return if (path.len == 0) prefix else if (prefix.len == 0) path else std.fmt.allocPrint(a, "{s}/{s}", .{ prefix, path });
+    }
+
+    fn stateFootprint(g: Graph, a: Allocator, scope: u32, patches: []const schema.Patch, work: *WorkBudget) ReadError![]const AddressKey {
+        const Frame = struct { prefix: []const u8, patches: []const schema.Patch };
+        var queue: std.ArrayList(Frame) = .empty;
+        var seen: schema.SelectionKey.Set = .empty;
+        var addresses: std.ArrayList(AddressKey) = .empty;
+        try queue.append(a, .{ .prefix = "", .patches = patches });
+        var cursor: usize = 0;
+        while (cursor < queue.items.len) : (cursor += 1) {
+            const frame = queue.items[cursor];
+            for (frame.patches) |patch| {
+                if (!work.spend(frame.prefix.len +| patch.node.len +| 1)) return error.ValidationLimit;
+                const path = try joinPath(a, frame.prefix, patch.node);
+                if (patch.prop != .state) {
+                    try addresses.append(a, .{ .scope = scope, .path = path, .prop = patch.prop });
+                    continue;
+                }
+                const target = g.lookup(scope, path) orelse return if (g.work.exhausted) error.ValidationLimit else error.BadUiBinary;
+                for (patch.value.state) |selection| {
+                    if (!work.spend(path.len +| selection.category.len +| 1)) return error.ValidationLimit;
+                    const earlier = try seen.getOrPut(a, .{ .path = path, .category = selection.category });
+                    if (earlier.found_existing) continue;
+                    const key: Definition = .{ .kind = .category, .path = selection.category };
+                    const category = g.definitionAt(key, target) orelse return if (g.work.exhausted) error.ValidationLimit else error.BadUiBinary;
+                    // Selecting any nested state writes its category's complete footprint.
+                    for (category.payload.category.states) |state| {
+                        if (!work.spend(1)) return error.ValidationLimit;
+                        try queue.append(a, .{ .prefix = path, .patches = state.set });
+                    }
+                }
+            }
+        }
+        return addresses.items;
     }
 
     const ExpansionCost = struct {
@@ -921,9 +1010,9 @@ const Graph = struct {
             const step: SelectedState = .{ .path = patch.node, .selection = selection };
             if (frame.next_selection == 0) frame.target = g.lookup(frame.scope, patch.node);
             frame.next_selection += 1;
-            const child = if (frame.target) |target| g.selectedPatches(target, selection) else null;
+            const child = if (frame.target) |target| g.selectedState(target, selection) else null;
             if (g.work.exhausted) return g.expansionLimit(a, report, frames.items, step);
-            const selected = child orelse return;
+            const selected = (child orelse return).set;
             frame.cost.units +|= selection.category.len +| selection.name.len +| 1;
             if (selected.len != 0) {
                 if (active.contains(selected.ptr)) return;
@@ -945,6 +1034,7 @@ const Graph = struct {
         try g.checkExpansionCost(scratch, scope, patches, work.*, report);
         var expanded: std.ArrayList(schema.Patch) = .empty;
         var origins: std.ArrayList(usize) = .empty;
+        var resets: std.ArrayList(schema.StateReset) = .empty;
         var frames: std.ArrayList(ExpansionFrame) = .empty;
         try frames.append(scratch, .{ .patches = patches });
         var active: std.AutoHashMapUnmanaged([*]const schema.Patch, void) = .empty;
@@ -984,9 +1074,16 @@ const Graph = struct {
                 frame.next_selection += 1;
                 if (!g.spendExpansion(work, step.selection.category.len +| step.selection.name.len +| 1))
                     return g.expansionLimit(scratch, report, frames.items, step);
-                const found = if (frame.target) |target| g.selectedPatches(target, step.selection) else null;
+                const found = if (frame.target) |target| g.selectedState(target, step.selection) else null;
                 if (g.work.exhausted) return g.expansionLimit(scratch, report, frames.items, step);
-                if (found) |selected| {
+                if (found) |state| {
+                    for (state.reset) |reset| {
+                        if (!g.spendExpansion(work, frame.path.len +| reset.node.len +| 1))
+                            return g.expansionLimit(scratch, report, frames.items, step);
+                        const path = try joinPath(a, frame.path, reset.node);
+                        try resets.append(a, .{ .node = path, .prop = reset.prop });
+                    }
+                    const selected = state.set;
                     if (selected.len == 0) continue;
                     if ((try active.getOrPut(scratch, selected.ptr)).found_existing) {
                         try report.emit(step.path, .state, "cyclic state selection");
@@ -1003,12 +1100,12 @@ const Graph = struct {
             try expanded.append(a, patch);
             if (report.sink != null) try origins.append(a, origin);
         }
-        return .{ .patches = expanded.items, .origins = origins.items };
+        return .{ .patches = expanded.items, .origins = origins.items, .resets = resets.items };
     }
 
     fn applyNodeFields(a: Allocator, node: schema.Node, expansion: Expansion) Allocator.Error!Expansion {
         const defaults = schema.defaultPropertyBits(node) & ~node.authored_defaults;
-        var touched: u32 = 0;
+        var touched: u64 = 0;
         for (expansion.patches) |p| {
             if (p.node.len == 0) touched |= schema.propertyBit(p.prop);
         }
@@ -1025,11 +1122,11 @@ const Graph = struct {
         const patches = try a.alloc(schema.Patch, expansion.patches.len + count);
         @memcpy(patches[0..expansion.patches.len], expansion.patches);
         @memcpy(patches[expansion.patches.len..], replay[0..count]);
-        if (expansion.origins.len == 0) return .{ .patches = patches };
+        if (expansion.origins.len == 0) return .{ .patches = patches, .resets = expansion.resets };
         const origins = try a.alloc(usize, patches.len);
         @memcpy(origins[0..expansion.origins.len], expansion.origins);
         @memset(origins[expansion.origins.len..], 0);
-        return .{ .patches = patches, .origins = origins };
+        return .{ .patches = patches, .origins = origins, .resets = expansion.resets };
     }
 
     fn uniqueSelections(g: Graph, a: Allocator, seen: *schema.SelectionKey.Set, patches: []const schema.Patch, report: *Report) ReadError!void {
@@ -1089,12 +1186,20 @@ const Graph = struct {
         try g.indexDefinitions(a, .overrides, report);
     }
 
-    fn checkPatches(g: Graph, a: Allocator, textures: TextureLookup, expansion: Expansion, report: *Report) ReadError!void {
+    fn checkPatches(g: Graph, a: Allocator, textures: TextureLookup, expansion: Expansion, resets: []const schema.StateReset, report: *Report) ReadError!void {
         const scope = report.site.scope;
         const include_local = report.site.kind == .state;
-        const Update = struct { value: schema.Value, origin: usize };
+        const Update = struct { patch: *const schema.Patch, origin: usize };
         var updates: AddressKey.Map(Update) = .empty;
-        for (expansion.patches, 0..) |p, i| {
+        var reset_groups: schema.SelectionKey.Set = .empty;
+        for ([_][]const schema.StateReset{ resets, expansion.resets }) |list| for (list) |reset| {
+            const group = schema.StateConstraint.forProperty(reset.prop) orelse continue;
+            try reset_groups.put(a, .{ .path = reset.node, .category = @tagName(group) }, {});
+        };
+        if (reset_groups.count() != 0) {
+            if (report.runtime_checks) |checks| checks[scope] = true;
+        }
+        for (expansion.patches, 0..) |*p, i| {
             const path = p.node;
             report.site.patch = expansion.origin(i);
             if (!g.work.spend(path.len +| 1)) return error.ValidationLimit;
@@ -1109,10 +1214,11 @@ const Graph = struct {
                 try report.emit(path, p.prop, "texture aspect requires a sprite or nine-slice");
             }
             switch (p.prop) {
-                .min_w, .min_h, .max_w, .max_h, .tex, .region, .border, .layout => {
-                    try updates.put(a, .{ .scope = scope, .path = path, .prop = p.prop }, .{ .value = p.value, .origin = report.site.patch.? });
+                .w, .h, .min_w, .min_h, .max_w, .max_h, .tex, .region, .border, .layout => {
+                    try updates.put(a, .{ .scope = scope, .path = path, .prop = p.prop }, .{ .patch = p, .origin = report.site.patch.? });
                 },
                 .gap => {
+                    if (reset_groups.contains(.{ .path = path, .category = @tagName(schema.StateConstraint.stack) })) continue;
                     const layout = g.updated(updates, scope, path, .layout, include_local);
                     if (g.work.exhausted) return error.ValidationLimit;
                     if (layout == null or layout.?.layout == .free) try report.emit(path, .gap, "gap requires an active stack layout");
@@ -1126,7 +1232,20 @@ const Graph = struct {
             const path = key.path;
             const prop = key.prop.?;
             report.site.patch = entry.value_ptr.origin;
+            const group = schema.StateConstraint.forProperty(prop).?;
+            // These combinations depend on the instantiated defaults checked by the baker and tree.
+            if (reset_groups.contains(.{ .path = path, .category = @tagName(group) })) continue;
             switch (prop) {
+                .w, .h => {
+                    if (prop == .w and updates.contains(.{ .scope = scope, .path = path, .prop = .h })) continue;
+                    const width = g.updated(updates, scope, path, .w, include_local);
+                    const height = g.updated(updates, scope, path, .h, include_local);
+                    if (g.work.exhausted) return error.ValidationLimit;
+                    const w = (width orelse continue).size;
+                    const h = (height orelse continue).size;
+                    if ((w == .aspect or w == .texture_aspect) and (h == .aspect or h == .texture_aspect))
+                        try report.emit(path, prop, "both axes depend on the other axis");
+                },
                 .min_w, .max_w, .min_h, .max_h => {
                     const width = prop == .min_w or prop == .max_w;
                     const min = if (width) schema.Property.min_w else .min_h;
@@ -1163,7 +1282,7 @@ const Graph = struct {
     }
 
     fn updated(g: Graph, updates: anytype, scope: u32, path: []const u8, prop: schema.Property, is_state: bool) ?schema.Value {
-        return if (updates.get(.{ .scope = scope, .path = path, .prop = prop })) |value| value.value else g.property(scope, path, prop, is_state);
+        return if (updates.get(.{ .scope = scope, .path = path, .prop = prop })) |value| value.patch.value else g.property(scope, path, prop, is_state);
     }
 };
 
@@ -1239,6 +1358,7 @@ const Report = struct {
     site: Issue.Site = .{},
     sink: ?IssueSink,
     limit_reported: bool = false,
+    runtime_checks: ?[]bool = null,
 
     fn emit(report: Report, path: []const u8, property: ?schema.Property, message: []const u8) ReadError!void {
         const sink = report.sink orelse return error.BadUiBinary;
@@ -1252,20 +1372,116 @@ const Report = struct {
 };
 
 /// The reader and baker use the same graph checks and work budget. The baker supplies source locations.
-pub fn checkBaked(gpa: Allocator, model: Model, sink: IssueSink) ReadError!void {
+pub fn checkBaked(gpa: Allocator, model: Model, sink: IssueSink, runtime_checks: []bool) ReadError!void {
+    _ = countInstances(gpa, model, null, sink) catch |err| switch (err) {
+        error.ValidationLimit => return,
+        else => return err,
+    };
     var sizing: DecodedSize = .{};
     encodeValue(&sizing, model) catch return error.BadUiBinary;
     var textures: std.StringHashMapUnmanaged(Texture) = .empty;
     defer textures.deinit(gpa);
     for (model.textures) |t| try textures.put(gpa, t.path, t);
-    try checkGraph(gpa, model, .{ .baked = textures }, sizing.bytes, sink);
+    try checkGraph(gpa, model, .{ .baked = textures }, sizing.bytes, .{ .sink = sink, .runtime_checks = runtime_checks });
 }
 
-fn checkGraph(arena: Allocator, model: Model, textures: TextureLookup, decoded_size: usize, sink: ?IssueSink) ReadError!void {
-    var report: Report = .{ .sink = sink };
+/// Normalize effective categories while leaving the source documents untouched.
+pub fn bakeStateDefaults(gpa: Allocator, output: Allocator, model: Model, sink: IssueSink) ReadError!void {
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    var group = std.heap.ArenaAllocator.init(gpa);
+    defer group.deinit();
+    var sizing: DecodedSize = .{};
+    encodeValue(&sizing, model) catch return error.BadUiBinary;
+    var budget: WorkBudget = .{ .remaining = sizing.bytes *| 128 };
+    var defaults_budget: WorkBudget = .{ .remaining = patchWork(model) };
+    try inheritCategoryStates(scratch.allocator(), output, model, sink, &defaults_budget);
+    var report: Report = .{ .sink = null };
+    const g = try indexGraph(scratch.allocator(), model, &budget, &report);
+    for (model.documents) |d| for (d.states) |category| {
+        if (category.states.len < 2) continue;
+        const a = group.allocator();
+        const maps = try a.alloc(AddressKey.Map(void), category.states.len);
+        @memset(maps, .empty);
+        var all: AddressKey.Map(void) = .empty;
+        var order: std.ArrayList(AddressKey) = .empty;
+        var cost: usize = 0;
+        for (category.states, maps) |state, *written| {
+            report.site = .{ .scope = d.root, .kind = .state, .category = category.name, .name = state.name };
+            const footprint = g.stateFootprint(a, d.root, state.set, &defaults_budget) catch |err| {
+                if (err == error.ValidationLimit) {
+                    report.sink = sink;
+                    try report.emit("", null, "state defaults exceed the expansion budget");
+                }
+                return err;
+            };
+            for (footprint) |key| {
+                try written.put(a, key, {});
+                if (!(try all.getOrPut(a, key)).found_existing) {
+                    try order.append(a, key);
+                    cost +|= key.path.len +| 1;
+                }
+            }
+        }
+        if (!defaults_budget.spend(cost *| category.states.len)) {
+            report.sink = sink;
+            report.site = .{ .scope = d.root, .kind = .category, .category = category.name };
+            try report.emit("", null, "state defaults exceed the expansion budget");
+            return error.ValidationLimit;
+        }
+        for (@constCast(category.states), maps) |*state, written| {
+            var missing: std.ArrayList(schema.StateReset) = .empty;
+            for (order.items) |key| {
+                if (written.contains(key)) continue;
+                if (key.prop.? == .gap and all.contains(.{ .scope = d.root, .path = key.path, .prop = .layout })) continue;
+                try missing.append(output, .{ .node = try output.dupe(u8, key.path), .prop = key.prop.? });
+            }
+            state.reset = try missing.toOwnedSlice(output);
+        }
+        _ = group.reset(.retain_capacity);
+    };
+}
+
+fn inheritCategoryStates(a: Allocator, output: Allocator, model: Model, sink: IssueSink, budget: *WorkBudget) ReadError!void {
+    var names: std.StringHashMapUnmanaged(void) = .empty;
+    var inherited: std.ArrayList(schema.State) = .empty;
+    for (model.documents) |d| {
+        const prototype = model.nodes[d.root].component orelse continue;
+        for (@constCast(d.states)) |*category| {
+            inherited.clearRetainingCapacity();
+            names.clearRetainingCapacity();
+            for (category.states) |state| try names.put(a, state.name, {});
+            var current: ?u32 = prototype;
+            while (current) |index| {
+                const base = model.documents[index];
+                current = base.base orelse model.nodes[base.root].component;
+                if (!budget.spend(1 +| base.states.len *| (category.name.len +| 1))) break;
+                for (base.states) |parent| {
+                    if (!schema.eql(parent.name, category.name)) continue;
+                    for (parent.states) |state| {
+                        if (!budget.spend(state.name.len +| authoredWork(state.set))) break;
+                        if (!(try names.getOrPut(a, state.name)).found_existing) try inherited.append(a, state);
+                    }
+                }
+            }
+            if (budget.exhausted) {
+                try sink.report(sink.context, .{
+                    .site = .{ .scope = d.root, .kind = .category, .category = category.name },
+                    .path = "",
+                    .message = "inherited states exceed the expansion budget",
+                });
+                return error.ValidationLimit;
+            }
+            if (inherited.items.len != 0) category.states = try std.mem.concat(output, schema.State, &.{ category.states, inherited.items });
+        }
+    }
+}
+
+fn checkGraph(arena: Allocator, model: Model, textures: TextureLookup, decoded_size: usize, options: Report) ReadError!void {
+    var report = options;
     var budget: WorkBudget = .{ .remaining = decoded_size *| 128 };
     validateGraph(arena, model, textures, &budget, &report) catch |err| switch (err) {
-        error.ValidationLimit => if (sink == null) return err else if (!report.limit_reported) try report.emit("", null, "graph exceeds the validation budget"),
+        error.ValidationLimit => if (report.sink == null) return err else if (!report.limit_reported) try report.emit("", null, "graph exceeds the validation budget"),
         else => return err,
     };
 }
@@ -1304,9 +1520,9 @@ fn validateGraph(gpa: Allocator, model: Model, table: TextureLookup, budget: *Wo
         }
     }
     for (g.override_lists, 0..) |expansion, i| {
-        if (expansion.patches.len == 0) continue;
+        if (expansion.patches.len == 0 and expansion.resets.len == 0) continue;
         report.site = .{ .scope = @intCast(i), .kind = .override };
-        try g.checkPatches(validation, table, expansion, report);
+        try g.checkPatches(validation, table, expansion, &.{}, report);
         _ = temp.reset(.retain_capacity);
     }
     var selectors: schema.SelectionKey.Set = .empty;
@@ -1326,11 +1542,18 @@ fn validateGraph(gpa: Allocator, model: Model, table: TextureLookup, budget: *Wo
                 if (budget.exhausted) return error.ValidationLimit;
             }
             for (category.states) |state| {
-                if (state.set.len == 0) continue;
                 report.site = .{ .scope = d.root, .kind = .state, .category = category.name, .name = state.name };
+                for (state.reset) |reset| {
+                    const prop = if (reset.prop == .gap) .layout else reset.prop;
+                    if (!g.address(d.root, reset.node, prop, "")) {
+                        if (budget.exhausted) return error.ValidationLimit;
+                        try report.emit(reset.node, reset.prop, "state default targets a missing node or property");
+                    }
+                }
+                if (state.set.len == 0 and state.reset.len == 0) continue;
                 try g.uniqueSelections(a, &selectors, state.set, report);
                 const expansion = try g.expand(validation, validation, d.root, state.set, &work, report);
-                try g.checkPatches(validation, table, expansion, report);
+                try g.checkPatches(validation, table, expansion, state.reset, report);
                 _ = temp.reset(.retain_capacity);
             }
         }
@@ -1425,6 +1648,63 @@ pub fn cycles(a: Allocator, model: Model) Allocator.Error![]Edge {
         }
     }
     return edges.toOwnedSlice(a);
+}
+
+/// Count each document once in dependency order. A reference reuses the template's root.
+pub fn countInstances(a: Allocator, model: Model, requested: ?u32, sink: ?IssueSink) ReadError!usize {
+    const limit = @min(65_536, @max(1024, model.nodes.len *| 64));
+    const Count = union(enum) { unseen, active, done: usize };
+    const counts = try a.alloc(Count, model.documents.len);
+    defer a.free(counts);
+    @memset(counts, .unseen);
+    const Frame = struct { doc: u32, cursor: usize, total: usize };
+    var stack: std.ArrayList(Frame) = .empty;
+    defer stack.deinit(a);
+    const start = requested orelse 0;
+    if (requested != null and start >= counts.len) return error.BadUiBinary;
+    const stop = if (requested != null) @as(usize, start) + 1 else counts.len;
+    for (start..stop) |i| {
+        if (counts[i] != .unseen) continue;
+        counts[i] = .active;
+        try stack.append(a, .{ .doc = @intCast(i), .cursor = model.documents[i].root, .total = 0 });
+        while (stack.items.len != 0) {
+            const f = &stack.items[stack.items.len - 1];
+            const d = model.documents[f.doc];
+            if (d.root >= model.nodes.len) return error.BadUiBinary;
+            const end = model.nodes[d.root].end;
+            if (end <= d.root or end > model.nodes.len) return error.BadUiBinary;
+            if (f.cursor == end) {
+                counts[f.doc] = .{ .done = f.total };
+                _ = stack.pop();
+                continue;
+            }
+            const record = model.nodes[f.cursor];
+            const ref = record.component orelse if (f.cursor == d.root) d.base else null;
+            const added = if (ref) |target| blk: {
+                if (!componentIndex(model, target)) return error.BadUiBinary;
+                switch (counts[target]) {
+                    .done => |n| break :blk n,
+                    .active => return error.BadUiBinary,
+                    .unseen => {
+                        counts[target] = .active;
+                        try stack.append(a, .{ .doc = target, .cursor = model.documents[target].root, .total = 0 });
+                        continue;
+                    },
+                }
+            } else 1;
+            f.total +|= added;
+            if (f.total > limit) {
+                if (sink) |report| {
+                    var buf: [128]u8 = undefined;
+                    const message = std.fmt.bufPrint(&buf, "instantiation exceeds the limit of {d} nodes", .{limit}) catch unreachable;
+                    try report.report(report.context, .{ .site = .{ .scope = d.root }, .path = "", .message = message });
+                }
+                return error.ValidationLimit;
+            }
+            f.cursor += 1;
+        }
+    }
+    return if (requested) |doc| counts[doc].done else 0;
 }
 
 const test_patches: []const schema.Patch = &.{
