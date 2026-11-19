@@ -169,6 +169,13 @@ fn textureExtent(t: *const Tree, n: *const Node) ?Vec {
     return .{ @floatFromInt(asset.width), @floatFromInt(asset.height) };
 }
 
+fn normalizeFitWidth(n: *const Node, width: f32, measured: f32) f32 {
+    if (!std.math.isFinite(measured)) return width;
+    // Padding addition and subtraction can round a fitted width down by a few ULPs.
+    const epsilon = 2 * std.math.floatEps(f32) * @max(measured, 2 * n.p.padding[0]);
+    return if (@abs(measured - width) <= epsilon) measured else width;
+}
+
 fn dependent(mode: schema.AxisSize) bool {
     return mode == .aspect or mode == .texture_aspect;
 }
@@ -212,16 +219,32 @@ fn measure(t: *Tree, id: Index, key: Constraint) Error!Vec {
         var required = try measureChildren(t, n, child_key);
         if (n.p.text) |style| {
             const intrinsic = fit[0] and style.fit_unwrapped;
-            const width = if (intrinsic) null else child_key.available[0];
+            // A parent-relative width may still be provisional while an ancestor fits its children.
+            // Full-size metrics reserve room for any height the final width can give a shrinking label.
+            const provisional = key.forced[0] == null and !key.definite[0] and switch (modes[0]) {
+                .percent, .parent, .fill, .fill_weight => true,
+                else => false,
+            };
+            const width = if (intrinsic or (style.shrink != null and (!definite[0] or provisional))) null else child_key.available[0];
             if (try t.textLayout(n, width)) |block| {
-                if (fit[0]) n.fit_text_width = block.metrics.w;
-                required[0] = @max(required[0], block.metrics.w);
+                const outline = tree.shrinkOutline(n.p);
+                if (fit[0]) n.fit_text_width = block.metrics.w + 2 * outline;
+                required[0] = @max(required[0], n.fit_text_width orelse block.metrics.w);
                 const height = height: {
+                    if (!fit[0] or !fit[1]) break :height block.metrics.h;
                     const max_width = n.p.max.w orelse break :height block.metrics.h;
-                    if (!intrinsic or !fit[1]) break :height block.metrics.h;
-                    const wrap_width = @max(0, max_width - 2 * n.p.padding[0]);
-                    if (wrap_width >= block.metrics.w) break :height block.metrics.h;
-                    break :height if (try t.textLayout(n, wrap_width)) |wrapped| wrapped.metrics.h else block.metrics.h;
+                    const padding = 2 * n.p.padding[0];
+                    const fit_width = if (style.shrink != null)
+                        clamp(n, 0, required[0] + padding + modes[0].fit)
+                    else if (intrinsic)
+                        max_width
+                    else
+                        break :height block.metrics.h;
+                    const available_width = @max(0, fit_width - padding);
+                    const measured = n.fit_text_width.?;
+                    const wrap_width = if (style.shrink != null) normalizeFitWidth(n, available_width, measured) else available_width;
+                    if (wrap_width >= measured) break :height block.metrics.h;
+                    break :height if (try t.textLayout(n, wrap_width)) |fitted| fitted.metrics.h else block.metrics.h;
                 };
                 required[1] = @max(required[1], height);
             }
@@ -614,13 +637,12 @@ fn prepareText(t: *Tree, n: *Node) Error!void {
         const pad = n.p.padding;
         const available = content(n, .{ n.rect.w, n.rect.h });
         const width = available[0];
-        const wrap_width = if (n.fit_text_width) |measured| blk: {
-            // Padding addition and subtraction can round a fitted width down by a few ULPs.
-            const epsilon = 2 * std.math.floatEps(f32) * @max(measured, 2 * pad[0]);
-            break :blk if (@abs(measured - width) <= epsilon) measured else width;
-        } else width;
-        if (try t.textLayout(n, wrap_width)) |block| {
-            const spare = width - block.metrics.w;
+        const wrap_width = if (n.fit_text_width) |measured| normalizeFitWidth(n, width, measured) else width;
+        const intrinsic_fits = if (n.fit_text_width) |measured| measured <= wrap_width else false;
+        // Reuse the intrinsic layout before subtracting the outline can round its width down.
+        if (try t.textLayout(n, if (style.shrink != null and intrinsic_fits) null else wrap_width)) |block| {
+            const outline = @min(width / 2, tree.shrinkOutline(n.p));
+            const spare = width - 2 * outline - block.metrics.w;
             const start = textAlignment(style.halign, spare);
             const direction = block.direction orelse if (t.view.?.rtl) text.Direction.rtl else .ltr;
             const inset = if (direction == .rtl) spare - start else start;
@@ -638,7 +660,7 @@ fn prepareText(t: *Tree, n: *Node) Error!void {
                 .id = block.id,
                 .em = block.em,
                 .sdf_base = block.sdf_base,
-                .x = n.rect.x + pad[0] + if (align_block) inset else 0,
+                .x = n.rect.x + pad[0] + outline + if (align_block) inset else 0,
                 .y = n.rect.y + pad[1] + textAlignment(style.valign, available[1] - block.metrics.h),
                 .line_alignment = line_alignment,
                 .rich_wire = n.text_cache[0].?.rich_wire,

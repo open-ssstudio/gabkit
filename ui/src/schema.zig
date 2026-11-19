@@ -149,6 +149,8 @@ pub const Outline = struct {
     color: [3]u8 = .{ 0, 0, 0 },
 };
 
+pub const Shrink = struct { min_scale: f32 = 0.6 };
+
 pub const Text = struct {
     /// Literal or localizable text.
     str: String = .{ .literal = "" },
@@ -166,6 +168,7 @@ pub const Text = struct {
     fit_unwrapped: bool = false,
     /// RGB hex value or palette token.
     tint: []const u8 = "#FFFFFF",
+    shrink: ?Shrink = null,
 };
 
 pub const Property = enum {
@@ -228,6 +231,7 @@ pub const Property = enum {
     outline,
     x_percent,
     y_percent,
+    shrink,
 };
 
 pub const Value = union(enum) {
@@ -262,6 +266,7 @@ pub const Value = union(enum) {
     wrap: text_api.Wrap,
     count: u32,
     outline: ?Outline,
+    shrink: ?Shrink,
 };
 
 pub const Selection = struct {
@@ -313,6 +318,7 @@ pub const StateConstraint = enum {
     height,
     texture,
     stack,
+    text_wrap,
 
     pub fn forProperty(prop: Property) ?StateConstraint {
         return switch (prop) {
@@ -321,6 +327,7 @@ pub const StateConstraint = enum {
             .min_h, .max_h => .height,
             .tex, .region, .border => .texture,
             .layout, .gap => .stack,
+            .shrink, .wrap => .text_wrap,
             else => null,
         };
     }
@@ -438,6 +445,7 @@ pub fn propertyType(prop: Property) std.meta.Tag(Value) {
         .text => .text,
         .font_file => .font_file,
         .outline => .outline,
+        .shrink => .shrink,
     };
 }
 
@@ -480,6 +488,7 @@ pub fn property(node: Node, prop: Property) ?Value {
         .max_lines => .{ .count = if (node.text) |t| t.max_lines else return null },
         .line_height => .{ .number = if (node.text) |t| t.line_height else return null },
         .outline => .{ .outline = if (node.text) |t| t.outline else return null },
+        .shrink => .{ .shrink = if (node.text) |t| t.shrink else return null },
         .state => null,
     };
 }
@@ -502,7 +511,7 @@ pub fn nodeField(n: Node, prop: Property) []const u8 {
         .text => "text.str",
         .style => "text.style",
         .font_file => "text.font_file",
-        inline .halign, .valign, .wrap, .max_lines, .line_height, .outline => |p| "text." ++ @tagName(p),
+        inline .halign, .valign, .wrap, .max_lines, .line_height, .outline, .shrink => |p| "text." ++ @tagName(p),
         inline else => |p| @tagName(p),
     };
 }
@@ -626,6 +635,7 @@ pub fn validValue(prop: Property, v: Value) bool {
         .string => |s| if (prop == .tex) s.len == 0 or assetPath(s) else validString(s, false),
         .font_file => |maybe| if (maybe) |path| assetPath(path) else true,
         .outline => |maybe| if (maybe) |o| nonnegative(o.width) else true,
+        .shrink => |maybe| if (maybe) |s| s.min_scale > 0 and s.min_scale <= 1 else true,
         .state => |selections| blk: {
             if (selections.len == 0) break :blk false;
             for (selections) |selection| {

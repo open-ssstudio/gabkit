@@ -23,7 +23,9 @@ defer engine.release(layout.id);
 // Collect engine.glyphs(layout.id), apply engine.takeUploads(), then draw.
 ```
 
-Set `Options.text_scale` from the OS content size and call `setTextScale` when it changes. Rebuild active layouts after changing it. Canvas metrics use the scaled style size and the primary face’s natural line height. `Request.scale` controls bitmap raster resolution. Changing device zoom preserves the measured size, wrapping and baseline in either mode.
+Set `Options.text_scale` from the OS content size and call `setTextScale` when it changes. Rebuild active layouts after changing it. Canvas metrics use the scaled style size and the primary face’s natural line height. `Request.scale` controls bitmap raster resolution. Changing device zoom preserves the measured size, wrapping and baseline in either mode by default. With
+`Request.shrink`, the engine may choose a new canvas em at a different zoom to keep its reduced device em
+on whole pixels. `Layout.em` gives the chosen size.
 
 ## Shaping and layout
 

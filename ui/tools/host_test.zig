@@ -527,3 +527,222 @@ test "twin matches full layout and draw lists with interleaved rich writes" {
         }
     }
 }
+
+test "v2 blob from c36d180 loads with shrink disabled" {
+    var project = try ui.Project.load(a, @embedFile("testdata/host/legacy-v2.uib"));
+    defer project.deinit();
+    var labels: usize = 0;
+    for (project.model.nodes) |entry| {
+        if (entry.local.text) |label| {
+            labels += 1;
+            try std.testing.expectEqual(null, label.shrink);
+        }
+    }
+    try std.testing.expectEqual(2, labels);
+}
+
+test "bitmap and SDF shrink reflow fit height, rich links and fill widths without warm allocations" {
+    for ([_]ui.text_api.GlyphMode{ .bitmap, .sdf }) |mode| try checkShrink(mode);
+}
+
+fn checkShrink(mode: ui.text_api.GlyphMode) !void {
+    const expect = std.testing.expect;
+    const equal = std.testing.expectEqual;
+    const approx = std.testing.expectApproxEqAbs;
+    var project = try ui.Project.load(a, @embedFile("rich.uib"));
+    defer project.deinit();
+
+    var engine_counts = std.testing.FailingAllocator.init(a, .{});
+    var ui_counts = std.testing.FailingAllocator.init(a, .{});
+    const files: []const shaped.FontFile = &.{.{ .path = "fixture.ttf" }};
+    const assets: []const shaped.FontAsset = &.{.{ .path = "fixture.ttf", .bytes = @embedFile("testdata/rich/fixture.ttf") }};
+    var engine = try shaped.Engine.init(engine_counts.allocator(), .failing, .{ .assets = assets, .default_fonts = files });
+    defer engine.deinit();
+    const style = try engine.addStyle(.{ .name = "body", .fonts = files, .size = 19, .mode = mode });
+    _ = try engine.addStyle(.{ .name = "large", .fonts = files, .size = 22, .mode = mode });
+    const clamp_style = try engine.addStyle(.{ .name = "clamp", .fonts = files, .size = 38, .mode = mode });
+    const face = engine.apiEngine();
+    var screen = try project.create(ui_counts.allocator(), "Gold", .{ .pixels = .{ 320, 120 }, .engine = face });
+    defer screen.deinit();
+    const label = screen.node(screen.runtime.find("FitRow/Shrink").?);
+    const spacer = screen.node(screen.runtime.find("FitRow/Spacer").?);
+    const node = screen.runtime.readNode(label.id).?;
+    try equal(@as(f32, 0.5), node.p.text.?.shrink.?.min_scale);
+    try std.testing.expectError(error.InvalidValue, label.set(.wrap, .word));
+    try std.testing.expectError(error.InvalidValue, label.set(.shrink, .{ .min_scale = 1.1 }));
+
+    // The baked ZON fixture uses actual size markup, links and centered alignment.
+    const rich = try screen.frame();
+    const block = node.text_block.?;
+    const line = face.lines(block.id)[0];
+    try expect(block.em < 19 and line.width <= 150);
+    try equal(mode, rich.list.commands[screen.commands(label.id).?.begin].glyph.mode);
+    try approx(block.em * 1.25, face.richGlyphs(block.id)[0].em, 0.0001);
+    try approx(line.bottom + 6, node.rect.h, 0.0001);
+    const cell = face.linkCells(block.id)[0];
+    const inset = (150 - line.width) / 2;
+    const hit_x = block.x + inset + (cell.left + cell.right) / 2;
+    const hit_y = block.y + (cell.top + cell.bottom) / 2;
+    try equal(ui.hit.LinkHit{ .node = label.id, .link = 1 }, (try screen.linkAt(hit_x, hit_y)).?);
+    try equal(null, try screen.linkAt(block.x + inset - 1, hit_y));
+
+    const quiet = try screen.frame();
+    try equal(block.id, node.text_block.?.id);
+    try equal(0, quiet.uploads.len);
+
+    const min_scale: f32 = 0.6;
+    const minimum = try face.layout(&.{
+        .style = clamp_style,
+        .text = "Minimum size",
+        .wrap = .none,
+        .max_width = null,
+        .shrink = .{ .width = 0, .min_scale = min_scale },
+    });
+    defer face.release(minimum.id);
+    try expect(minimum.em / 38 >= min_scale);
+    try equal(23, minimum.em);
+
+    const short = "OK";
+    const long = "i\nWWWWWWWWWW";
+    try label.set(.text, .{ .literal = short });
+    _ = try screen.frame();
+    try equal(19, node.text_block.?.em);
+
+    try label.set(.w, .{ .px = 120 });
+    try label.set(.max_lines, 1);
+    try label.set(.text, .{ .literal = "Short\nExtraordinarily long inventory label" });
+    _ = try screen.frame();
+    const truncated = node.text_block.?;
+    try equal(19, truncated.em);
+    try equal(1, face.lines(truncated.id).len);
+    try expect(face.lines(truncated.id)[0].width <= 112);
+    try label.set(.max_lines, 0);
+    try label.set(.shrink, .{ .min_scale = 0.3 });
+    try label.set(.text, .{ .literal = "Gold\nWWWWWWWWWWWW" });
+    _ = try screen.frame();
+    const plain = node.text_block.?;
+    try label.set(.outline, .{ .width = 2 });
+    _ = try screen.frame();
+    const outlined = node.text_block.?;
+    try expect(outlined.em < plain.em);
+    try expect(face.lines(outlined.id)[1].width + 4 <= 112);
+    try label.set(.outline, null);
+    try label.set(.shrink, .{ .min_scale = 0.5 });
+    try label.set(.w, .fill);
+
+    const full = try face.layout(&.{ .style = style, .text = long, .wrap = .none, .max_width = null });
+    defer face.release(full.id);
+    const need = face.lines(full.id)[1].width;
+    try equal(need, full.metrics.w);
+    try label.set(.text, .{ .literal = long });
+    _ = try screen.frame();
+    const reduced = node.text_block.?;
+    try equal(@floor(19 * (150 / need)), reduced.em);
+    try expect(reduced.em < 19 and reduced.em > 10);
+    const lines = face.lines(reduced.id);
+    try equal(2, lines.len);
+    try expect(lines[0].width < lines[1].width and lines[1].width <= 150);
+    try approx(lines[1].bottom + 6, node.rect.h, 0.0001);
+    try expect(node.rect.h < full.metrics.h + 6);
+
+    // Changing a fixed sibling redistributes fill width and remeasures the label.
+    try spacer.set(.w, .{ .px = 49 });
+    _ = try screen.frame();
+    try equal(@floor(19 * (117 / need)), node.text_block.?.em);
+    try expect(node.text_block.?.em < reduced.em);
+    try spacer.set(.w, .{ .px = 140 });
+    _ = try screen.frame();
+    const clamped = node.text_block.?;
+    try equal(10, clamped.em);
+    try expect(face.lines(clamped.id)[1].width > 26);
+    try label.set(.style, "large");
+    _ = try screen.frame();
+    try equal(11, node.text_block.?.em);
+
+    try label.set(.w, .{ .px = 100 });
+    try label.set(.h, .{ .px = 70 });
+    try label.set(.style, "body");
+    _ = try screen.frame();
+    const fixed = node.text_block.?;
+    try expect(fixed.em < 19);
+    const fixed_height = face.lines(fixed.id)[1].bottom;
+    try approx(node.rect.y + 3 + (64 - fixed_height) / 2, fixed.y, 0.0001);
+    try label.set(.w, .{ .fit = 0 });
+    _ = try screen.frame();
+    try equal(19, node.text_block.?.em);
+    try approx(need + 8, node.rect.w, 0.0001);
+
+    try label.set(.h, .{ .fit = 0 });
+    try label.set(.max_w, 158);
+    _ = try screen.frame();
+    const capped = node.text_block.?;
+    try equal(158, node.rect.w);
+    try equal(reduced.em, capped.em);
+    try expect(face.lines(capped.id)[1].width <= 150);
+    try approx(face.lines(capped.id)[1].bottom + 6, node.rect.h, 0.0001);
+    try label.set(.max_w, 250);
+    _ = try screen.frame();
+    try equal(19, node.text_block.?.em);
+    try approx(need + 8, node.rect.w, 0.0001);
+    try label.set(.text, .{ .literal = "-" });
+    try label.set(.outline, .{ .width = 1 });
+    _ = try screen.frame();
+    try equal(19, node.text_block.?.em);
+    try label.set(.outline, .{ .width = std.math.floatMax(f32) });
+    _ = try screen.frame();
+    try equal(10, node.text_block.?.em);
+    try label.set(.outline, null);
+    try label.set(.text, .{ .literal = long });
+    try label.set(.max_w, null);
+
+    try label.set(.w, .{ .px = 158 });
+    try label.set(.h, .{ .fit = 0 });
+    // Canvas stays 320 × 120, so an integer device em need not be an integer canvas em.
+    screen.setCanvas(.{ 480, 180 }, null);
+    _ = try screen.frame();
+    try approx(@floor(19 * 1.5 * (150 / need)), node.text_block.?.em * 1.5, 0.0001);
+    for (0..4) |i| {
+        try label.set(.text, .{ .literal = if (i % 2 == 0) short else long });
+        _ = try screen.frame();
+    }
+    const ui_bytes = ui_counts.allocated_bytes;
+    const engine_bytes = engine_counts.allocated_bytes;
+    const ui_allocations = ui_counts.allocations;
+    const engine_allocations = engine_counts.allocations;
+    for (0..64) |i| {
+        try label.set(.text, .{ .literal = if (i % 2 == 0) short else long });
+        const frame = try screen.frame();
+        try equal(0, frame.uploads.len);
+    }
+    try equal(ui_bytes, ui_counts.allocated_bytes);
+    try equal(engine_bytes, engine_counts.allocated_bytes);
+    try equal(ui_allocations, ui_counts.allocations);
+    try equal(engine_allocations, engine_counts.allocations);
+    std.debug.print("Shrink {s}, 64 frames: 0 UI allocations, 0 text engine allocations, 0 glyph uploads\n", .{@tagName(mode)});
+
+    // A stretch anchor forces the same rect after an authored width mode change.
+    const stretched = screen.node(screen.runtime.find("Opaque").?);
+    const stretched_node = screen.runtime.readNode(stretched.id).?;
+    try stretched.set(.anchor, .stretch);
+    try stretched.set(.wrap, .none);
+    try stretched.set(.shrink, .{});
+    try stretched.set(.text, .{ .literal = "WWWWWWWWWWWWWWWWWWWWWWW" });
+    _ = try screen.frame();
+    const stretched_rect = stretched_node.rect;
+    try expect(stretched_node.text_block.?.em < 19);
+    try stretched.set(.w, .{ .fit = 0 });
+    _ = try screen.frame();
+    try equal(stretched_rect, stretched_node.rect);
+    try equal(19, stretched_node.text_block.?.em);
+
+    const row = screen.node(screen.runtime.find("FitRow").?);
+    try row.set(.layout, .free);
+    try row.set(.w, .{ .fit = 0 });
+    try spacer.set(.w, .{ .px = 158 });
+    try label.set(.w, .fill);
+    _ = try screen.frame();
+    try equal(158, node.rect.w);
+    try expect(node.text_block.?.em < 19);
+    try approx(face.lines(node.text_block.?.id)[1].bottom + 6, node.rect.h, 0.0001);
+    try expect((try screen.read(row.id)).rect.h >= node.rect.h);
+}

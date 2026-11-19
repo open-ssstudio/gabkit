@@ -1041,3 +1041,43 @@ test "bad rich markup reports file, node, and byte offset" {
     try std.testing.expect(std.mem.indexOf(u8, diag.messages.items[0], ".root.children[0].text.str") != null);
     try std.testing.expect(std.mem.indexOf(u8, diag.messages.items[0], "rich text byte 11: mismatched_close") != null);
 }
+
+test "shrink validates its scale and effective wrap across state patches" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var diag: zon.Diagnostics = .{ .arena = arena.allocator() };
+    const source =
+        \\.{
+        \\    .kind = .screen, .name = "InvalidShrink",
+        \\    .root = .{ .name = "Root", .children = .{
+        \\        .{ .name = "Wrapped", .text = .{ .style = "body", .wrap = .word, .shrink = .{} } },
+        \\        .{ .name = "InvalidScale", .text = .{ .style = "body", .wrap = .none, .shrink = .{ .min_scale = 0 } } },
+        \\    } },
+        \\}
+    ;
+    const document = try zon.parse(gpa, "InvalidShrink.ui.zon", source, &diag);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try std.testing.expectError(error.BakeFailed, build(gpa, &diag, std.testing.io, tmp.dir, &.{
+        .{ .path = "InvalidShrink.ui.zon", .document = document },
+    }, .{}));
+    try std.testing.expectEqual(2, diag.messages.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, diag.messages.items[0], "shrink requires wrap = .none") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diag.messages.items[1], "min_scale must be in (0, 1]") != null);
+
+    diag.messages.clearRetainingCapacity();
+    const state_source =
+        \\.{
+        \\    .kind = .screen, .name = "WrapState",
+        \\    .root = .{ .name = "Root", .text = .{ .style = "body", .wrap = .none, .shrink = .{} } },
+        \\    .states = .{ .none = .{ .wrapped = .{ .{ "", .wrap, .word } } } },
+        \\}
+    ;
+    const state_document = try zon.parse(gpa, "WrapState.ui.zon", state_source, &diag);
+    try std.testing.expectError(error.BakeFailed, build(gpa, &diag, std.testing.io, tmp.dir, &.{
+        .{ .path = "WrapState.ui.zon", .document = state_document },
+    }, .{}));
+    try std.testing.expectEqual(1, diag.messages.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, diag.messages.items[0], "shrink requires wrap = .none") != null);
+}

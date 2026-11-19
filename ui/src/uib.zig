@@ -5,7 +5,7 @@ const Hash = @import("gk_hash").XxHash3;
 const Allocator = std.mem.Allocator;
 
 pub const magic = "GKUI";
-pub const version: u16 = 2;
+pub const version: u16 = 3;
 const text = @import("gk_ui_text_api");
 const rich_wire = text.rich_wire;
 const header_size = 32;
@@ -190,8 +190,7 @@ fn skipNodeField(comptime name: []const u8) bool {
 }
 
 /// Includes only fields written by Encoder, in wire order.
-fn signature(comptime T: type, comptime legacy: bool) []const u8 {
-    if (T == schema.String and legacy) return "unionenum{literal=0;key=1;}{literal:string;key:string;}";
+fn signature(comptime T: type) []const u8 {
     if (T == schema.String.BakedRich) return "{key:?string;wire:blob;}";
 
     if (T == []const u8) return "string;";
@@ -200,14 +199,14 @@ fn signature(comptime T: type, comptime legacy: bool) []const u8 {
         .int => @typeName(T) ++ ";",
         .float => @typeName(T) ++ ";",
         .bool => "bool;",
-        .optional => |info| "?" ++ signature(info.child, legacy),
-        .array => |info| std.fmt.comptimePrint("[{d}]", .{info.len}) ++ signature(info.child, legacy),
-        .pointer => |info| "[]" ++ signature(info.child, legacy),
+        .optional => |info| "?" ++ signature(info.child),
+        .array => |info| std.fmt.comptimePrint("[{d}]", .{info.len}) ++ signature(info.child),
+        .pointer => |info| "[]" ++ signature(info.child),
         .@"struct" => |info| blk: {
             var fields: []const u8 = "{";
             for (info.field_names, info.field_types) |name, Field| {
                 if ((T != schema.Node or !skipNodeField(name)) and
-                    (T != Model or !std.mem.eql(u8, name, "rich_catalog"))) fields = fields ++ name ++ ":" ++ signature(Field, legacy);
+                    (T != Model or !std.mem.eql(u8, name, "rich_catalog"))) fields = fields ++ name ++ ":" ++ signature(Field);
             }
             break :blk fields ++ "}";
         },
@@ -219,8 +218,8 @@ fn signature(comptime T: type, comptime legacy: bool) []const u8 {
             break :blk tags ++ "}";
         },
         .@"union" => |info| blk: {
-            var tags: []const u8 = "union" ++ signature(info.tag_type.?, legacy) ++ "{";
-            for (info.field_names, info.field_types) |name, Field| tags = tags ++ name ++ ":" ++ signature(Field, legacy);
+            var tags: []const u8 = "union" ++ signature(info.tag_type.?) ++ "{";
+            for (info.field_names, info.field_types) |name, Field| tags = tags ++ name ++ ":" ++ signature(Field);
             break :blk tags ++ "}";
         },
         else => @compileError("unsupported GKUI field type"),
@@ -229,12 +228,7 @@ fn signature(comptime T: type, comptime legacy: bool) []const u8 {
 
 const schema_id: u64 = blk: {
     @setEvalBranchQuota(150_000);
-    break :blk Hash.hash(0, signature(RichCatalog, false) ++ signature(Model, false));
-};
-
-const legacy_schema_id: u64 = blk: {
-    @setEvalBranchQuota(150_000);
-    break :blk Hash.hash(0, signature(Model, true));
+    break :blk Hash.hash(0, signature(RichCatalog) ++ signature(Model));
 };
 
 fn minimumSize(comptime T: type) comptime_int {
@@ -336,7 +330,7 @@ const Decoder = struct {
     pool_end: usize = 0,
     referenced_bytes: usize = 0,
     pos: usize = 0,
-    legacy: bool,
+    wire_version: u16,
     rich_catalog: RichCatalog = .{},
     required_textures: u64 = 0,
 
@@ -378,7 +372,7 @@ const Decoder = struct {
             return switch (try r.value(std.meta.Tag(T))) {
                 .literal => .{ .literal = try r.string() },
                 .key => .{ .key = try r.string() },
-                .baked_rich => if (r.legacy) error.BadUiBinary else .{ .baked_rich = try r.value(schema.String.BakedRich) },
+                .baked_rich => if (r.wire_version == 1) error.BadUiBinary else .{ .baked_rich = try r.value(schema.String.BakedRich) },
                 .rich, .rich_key => error.BadUiBinary,
             };
         }
@@ -413,7 +407,12 @@ const Decoder = struct {
                 break :blk number;
             },
             .bool => r.flag(),
-            .@"enum" => std.enums.fromInt(T, try r.word()) orelse error.BadUiBinary,
+            .@"enum" => blk: {
+                const tag = std.enums.fromInt(T, try r.word()) orelse return error.BadUiBinary;
+                if ((T == schema.Property or T == std.meta.Tag(schema.Value)) and
+                    tag == .shrink and r.wire_version < 3) return error.BadUiBinary;
+                break :blk tag;
+            },
             .optional => |info| if (try r.flag()) try r.value(info.child) else null,
             .array => |info| blk: {
                 var out: T = undefined;
@@ -432,11 +431,15 @@ const Decoder = struct {
                 inline for (info.field_names, info.field_types) |field, Field| {
                     @field(out, field) = if (T == schema.Node and skipNodeField(field))
                         info.field_attrs[std.meta.fieldIndex(T, field).?].defaultValue(Field).?
+                    else if (comptime T == schema.Text and std.mem.eql(u8, field, "shrink"))
+                        if (r.wire_version < 3) null else try r.value(Field)
                     else if (comptime T == Model and std.mem.eql(u8, field, "rich_catalog"))
                         r.rich_catalog
                     else
                         try r.value(Field);
                 }
+                if (T == schema.Node and r.wire_version < 3 and
+                    out.authored_defaults & schema.propertyBit(.shrink) != 0) return error.BadUiBinary;
                 break :blk out;
             },
             .@"union" => |info| switch (try r.value(info.tag_type.?)) {
@@ -489,7 +492,8 @@ fn decode(gpa: Allocator, arena: Allocator, bytes: []const u8, owned: ?*WireOwne
         return error.BadUiBinary;
     const wire_version = get(u16, bytes, 4);
     const expected_schema = switch (wire_version) {
-        1 => legacy_schema_id,
+        1 => 0x9e04b74f72d718dd,
+        2 => 0x9bd39271b17f4dc3,
         version => schema_id,
         else => return error.BadUiBinary,
     };
@@ -510,10 +514,10 @@ fn decode(gpa: Allocator, arena: Allocator, bytes: []const u8, owned: ?*WireOwne
         .pool = pool,
         .scratch = scratch.allocator(),
         .interning_allocator = gpa,
-        .legacy = wire_version == 1,
+        .wire_version = wire_version,
     };
     errdefer r.interned.deinit(gpa);
-    if (!r.legacy) r.rich_catalog = try r.value(RichCatalog);
+    if (wire_version >= 2) r.rich_catalog = try r.value(RichCatalog);
     if (!r.rich_catalog.ordered()) return error.BadUiBinary;
     const model = try r.value(Model);
     r.interned.deinit(gpa);
@@ -664,6 +668,10 @@ pub fn validateNode(n: schema.Node, inherits: bool, texture: ?Texture, wire: ?Wi
         try report.emit(schema.nodeField(n, if (n.size.w == .texture_aspect) .w else .h), null, "texture aspect requires a sprite or nine-slice");
     if (!schema.boundsOrdered(n.min.w, n.max.w)) try report.emit("min.w", null, "exceeds max.w");
     if (!schema.boundsOrdered(n.min.h, n.max.h)) try report.emit("min.h", null, "exceeds max.h");
+    if (n.text) |t| {
+        if (t.shrink != null and t.wrap != .none)
+            try report.emit("text.shrink", .shrink, "shrink requires wrap = .none");
+    }
     for (std.enums.values(schema.Property)) |prop| {
         const v = schema.property(n, prop) orelse continue;
         const valid = if (wire) |w| validValue(prop, v, w.textures, w.strings) else switch (prop) {
@@ -671,7 +679,10 @@ pub fn validateNode(n: schema.Node, inherits: bool, texture: ?Texture, wire: ?Wi
             .tex, .tint, .font_file => true,
             else => schema.validValue(prop, v),
         };
-        if (!valid) try report.emit(schema.nodeField(n, prop), prop, "invalid value");
+        if (!valid) try report.emit(schema.nodeField(n, prop), prop, if (prop == .shrink)
+            "min_scale must be in (0, 1]"
+        else
+            "invalid value");
     }
     if (texture) |t| {
         const region = schema.property(n, .region).?.region;
@@ -1325,7 +1336,7 @@ const Graph = struct {
                 try report.emit(path, p.prop, "texture aspect requires a sprite or nine-slice");
             }
             switch (p.prop) {
-                .w, .h, .min_w, .min_h, .max_w, .max_h, .tex, .region, .border, .layout => {
+                .w, .h, .min_w, .min_h, .max_w, .max_h, .tex, .region, .border, .layout, .shrink, .wrap => {
                     try updates.put(a, .{ .scope = scope, .path = path, .prop = p.prop }, .{ .patch = p, .origin = report.site.patch.? });
                 },
                 .gap => {
@@ -1385,6 +1396,14 @@ const Graph = struct {
                             .region_outside_texture => "region is outside the texture",
                             .border_exceeds_extent => "twice the nine-slice border exceeds the smaller texture extent",
                         });
+                },
+                .shrink, .wrap => {
+                    if (prop == .wrap and updates.contains(.{ .scope = scope, .path = path, .prop = .shrink })) continue;
+                    const shrink = g.updated(updates, scope, path, .shrink, include_local);
+                    const wrap = g.updated(updates, scope, path, .wrap, include_local);
+                    if (g.work.exhausted) return error.ValidationLimit;
+                    if (shrink != null and shrink.?.shrink != null and wrap != null and wrap.?.wrap != .none)
+                        try report.emit(path, prop, "shrink requires wrap = .none");
                 },
                 .layout => {},
                 else => unreachable,
@@ -2070,7 +2089,7 @@ test "rich style and FX references require their bake-time catalog at load" {
         const bytes = try write(a, model);
         defer a.free(bytes);
         if (i == 0) {
-            try std.testing.expectEqual(@as(u16, 2), get(u16, bytes, 4));
+            try std.testing.expectEqual(@as(u16, 3), get(u16, bytes, 4));
             const loaded = try read(a, scratch, bytes);
             try std.testing.expectEqualSlices(text.StyleId, catalog.styles, loaded.rich_catalog.styles);
             try std.testing.expectEqualSlices(u16, catalog.fx, loaded.rich_catalog.fx);

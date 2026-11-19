@@ -745,14 +745,15 @@ pub const Tree = struct {
             !schema.equal(old.offset, new.offset) or old.x_percent != new.x_percent or old.y_percent != new.y_percent;
         const flow = old.visible != new.visible or old.ignore_layout != new.ignore_layout;
         const container = !schema.equal(old.layout, new.layout) or !schema.equal(old.padding, new.padding);
-        if (container and new.text != null) {
+        const shrink_changed = dimensions and (shrinkForWidth(old) != null) != (shrinkForWidth(new) != null);
+        if (new.text != null and (container or shrink_changed)) {
             n.text_dirty = true;
             t.markInk(id);
         }
         const asset = !schema.equal(schema.property(old, .tex), schema.property(new, .tex));
         if (asset) n.texture = textureId(t.model, new);
         const texture_size = new.size.w.usesTexture() or new.size.h.usesTexture();
-        const text_changed = textChanged(old.text, new.text);
+        const text_changed = textChanged(old.text, new.text) or shrinkOutline(old) != shrinkOutline(new);
         if (text_changed) {
             t.invalidateText(n);
             t.markInk(id);
@@ -870,7 +871,8 @@ pub const Tree = struct {
 
     pub fn textLayout(t: *Tree, n: *Node, wrap_width: ?f32) text.Error!?text.Layout {
         const style = n.p.text orelse return null;
-        const width = if (style.wrap == .word) wrap_width else null;
+        const shrink = shrinkForWidth(n.p);
+        const width = if (style.wrap == .word or shrink != null) wrap_width else null;
 
         for (&n.text_cache, 0..) |*cached, i| {
             if (cached.*) |entry| {
@@ -880,9 +882,9 @@ pub const Tree = struct {
             }
         }
         const result = switch (style.str) {
-            .literal => |bytes| try t.shapeText(n, style, width, bytes, null),
-            .key => |key| try t.shapeText(n, style, width, if (t.localize) |loc| loc.lookup(loc.ptr, key) else key, null),
-            .baked_rich => |b| try t.shapeRich(n, style, width, b),
+            .literal => |bytes| try t.shapeText(n, style, width, shrink, bytes, null),
+            .key => |key| try t.shapeText(n, style, width, shrink, if (t.localize) |loc| loc.lookup(loc.ptr, key) else key, null),
+            .baked_rich => |b| try t.shapeRich(n, style, width, shrink, b),
             .rich, .rich_key => return error.InvalidAttributes,
         } orelse return null;
         n.text_cache[1] = n.text_cache[0];
@@ -890,11 +892,11 @@ pub const Tree = struct {
         return result.layout;
     }
 
-    fn shapeRich(t: *Tree, n: *Node, style: schema.Text, width: ?f32, baked: schema.String.BakedRich) text.Error!?Node.TextEntry {
+    fn shapeRich(t: *Tree, n: *Node, style: schema.Text, width: ?f32, shrink: ?schema.Shrink, baked: schema.String.BakedRich) text.Error!?Node.TextEntry {
         const args = if (n.text_args) |storage| &storage.table else null;
         if (baked.key) |key| if (t.localize) |loc| if (loc.lookupRich) |lookup| {
             if (lookup(loc.ptr, key)) |wire| {
-                if (t.shapeRichWire(n, style, width, wire, args, t.model.rich_catalog)) |result| {
+                if (t.shapeRichWire(n, style, width, shrink, wire, args, t.model.rich_catalog)) |result| {
                     return result;
                 } else |err| switch (err) {
                     error.InvalidAttributes, error.UnknownStyle, error.FontLoad => std.log.scoped(.gk_ui).warn(
@@ -905,17 +907,17 @@ pub const Tree = struct {
                 }
             }
         };
-        return t.shapeRichWire(n, style, width, baked.wire, args, null);
+        return t.shapeRichWire(n, style, width, shrink, baked.wire, args, null);
     }
 
-    fn shapeRichWire(t: *Tree, n: *Node, style: schema.Text, width: ?f32, wire: []const u8, args: ?*const text.rich.Arguments, catalog: ?uib.RichCatalog) text.Error!?Node.TextEntry {
+    fn shapeRichWire(t: *Tree, n: *Node, style: schema.Text, width: ?f32, shrink: ?schema.Shrink, wire: []const u8, args: ?*const text.rich.Arguments, catalog: ?uib.RichCatalog) text.Error!?Node.TextEntry {
         const attributed = try t.decodeRich(wire, args, catalog);
-        var result = (try t.shapeText(n, style, width, attributed.text, attributed.attrs)) orelse return null;
+        var result = (try t.shapeText(n, style, width, shrink, attributed.text, attributed.attrs)) orelse return null;
         result.rich_wire = wire;
         return result;
     }
 
-    fn shapeText(t: *Tree, n: *Node, style: schema.Text, width: ?f32, bytes: []const u8, attrs: ?text.Attributes) text.Error!?Node.TextEntry {
+    fn shapeText(t: *Tree, n: *Node, style: schema.Text, width: ?f32, shrink: ?schema.Shrink, bytes: []const u8, attrs: ?text.Attributes) text.Error!?Node.TextEntry {
         if (bytes.len == 0) return null;
         const engine = t.engine orelse return error.UnknownStyle;
         if (n.style == null) n.style = try engine.style(style.style);
@@ -924,7 +926,11 @@ pub const Tree = struct {
         const result = try engine.layout(&.{
             .style = n.style.?,
             .text = bytes,
-            .max_width = width,
+            .max_width = if (style.wrap == .word) width else null,
+            .shrink = if (shrink != null and width != null) .{
+                .width = @max(0, width.? - 2 * shrinkOutline(n.p)),
+                .min_scale = shrink.?.min_scale,
+            } else null,
             .wrap = style.wrap,
             .max_lines = style.max_lines,
             .halign = style.halign,
@@ -965,6 +971,18 @@ pub const Tree = struct {
     }
 };
 
+fn shrinkForWidth(p: schema.Node) ?schema.Shrink {
+    const style = p.text orelse return null;
+    if ((p.size.w == .fit and p.max.w == null) or (p.size.w == .aspect and p.size.h == .fit)) return null;
+    return style.shrink;
+}
+
+pub fn shrinkOutline(p: schema.Node) f32 {
+    if (shrinkForWidth(p) == null) return 0;
+    const outline = p.text.?.outline orelse return 0;
+    return outline.width;
+}
+
 fn textChanged(a: ?schema.Text, b: ?schema.Text) bool {
     var first = a orelse return b != null;
     const second = b orelse return true;
@@ -983,6 +1001,10 @@ fn textureId(model: uib.Model, p: schema.Node) ?draw.TextureId {
 }
 
 fn validateProperties(model: uib.Model, p: schema.Node) Error!void {
+    if (p.text) |style| {
+        if (style.shrink != null and (style.wrap != .none or !schema.validValue(.shrink, .{ .shrink = style.shrink })))
+            return error.InvalidValue;
+    }
     if (!schema.boundsOrdered(p.min.w, p.max.w) or !schema.boundsOrdered(p.min.h, p.max.h)) return error.InvalidValue;
     if ((p.size.w == .aspect or p.size.w == .texture_aspect) and
         (p.size.h == .aspect or p.size.h == .texture_aspect)) return error.InvalidValue;
@@ -1075,6 +1097,9 @@ fn assign(n: *schema.Node, prop: schema.Property, v: schema.Value) bool {
         } else return false,
         .outline => if (n.text) |*s| {
             s.outline = v.outline;
+        } else return false,
+        .shrink => if (n.text) |*s| {
+            s.shrink = v.shrink;
         } else return false,
         .state => return false,
     }
