@@ -235,6 +235,10 @@ Source: GabCore (`Hexpion/GabCore`) at `d1935e7e` on `feat/hex-collections`, rea
 
 ## B. Gameplay and numeric tier
 
+| GabKit API | Status | Consumers |
+|---|---|---|
+| [`numeric.dmath`](numeric-dmath.md) | Implemented with fixed algorithms and cross-language bit vectors | snkrx and resss02 simulation parity |
+
 ### B1. Stats — Port (M / L)
 
 - **Source:** `Stats/` (3,710: contracts 517, Burst store 1,738, managed store 1,455; +840 tests).

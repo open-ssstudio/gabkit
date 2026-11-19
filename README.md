@@ -30,5 +30,6 @@ cd gum && zig build test-gum -Dgum-project=<path>.gumx   # pixel conformance aga
 | [docs/gum-runtime.md](docs/gum-runtime.md) | The Zig runtime for Gum UI projects on Zig/raylib hosts (`gum/`, separate package): baker, layout, controls, raylib backend, pixel conformance |
 | [docs/ui-stack.md](docs/ui-stack.md) | GabKit UI (gkui), replacing Gum: `.ui.zon` format, bake, layout model, text, states, editor, milestones (`ui/`, separate package) |
 | [docs/text.md](docs/text.md) | The shaped text engine: HarfBuzz, FreeType SDF, line breaking, atlas, caches, fonts and fallback |
+| [docs/numeric-dmath.md](docs/numeric-dmath.md) | Deterministic simulation math, mirror rules, and bit vectors |
 | [docs/formats/](docs/formats/) | On-disk formats: config blob, save, recording, `.uib` |
 | [AGENTS.md](AGENTS.md) | Rules for agents changing GabKit; games use the skill in [.agents/skills/gabkit](.agents/skills/gabkit/SKILL.md) |

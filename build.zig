@@ -100,6 +100,21 @@ pub fn build(b: *std.Build) void {
         }
     }
 
+    const dmath_vectors = b.addExecutable(.{
+        .name = "dmath-vectors",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/numeric/dmath_vectors.zig"),
+            .target = host,
+            .optimize = .Debug,
+            .imports = &.{.{ .name = "gk_rng", .module = host_gabkit.import_table.get("gk_rng").? }},
+        }),
+    });
+    const dmath_vectors_run = b.addRunArtifact(dmath_vectors);
+    const dmath_vectors_file = dmath_vectors_run.addOutputFileArg("dmath_vectors.txt");
+    const update_dmath_vectors = b.addUpdateSourceFiles();
+    update_dmath_vectors.addCopyFileToSource(dmath_vectors_file, "src/numeric/dmath_vectors.txt");
+    b.step("dmath-vectors", "Regenerate the committed deterministic math vectors").dependOn(&update_dmath_vectors.step);
+
     // Config baker: JSON/CSV sources -> GabKit blob v1.
     const bake = b.addExecutable(.{
         .name = "gk-bake",
