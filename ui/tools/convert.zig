@@ -13,10 +13,9 @@ const anchors = [3][3]s.Anchor{
 
 pub const Convert = struct {
     a: Allocator,
-    source: gum.project.Source,
     data: *const gum.data.Data,
     report: *Report,
-    fonts: std.StringHashMapUnmanaged(?[]const u8) = .empty,
+    font_map: ?ui.fonts.Map = null,
     styles: std.StringHashMapUnmanaged(void) = .empty,
     palette: ui.bake.Palette = .{},
     no_wrap: std.AutoHashMapUnmanaged(*const gum.tree.Node, void) = .empty,
@@ -95,11 +94,9 @@ pub const Convert = struct {
                         if (p.italic) "italic" else "upright",
                         if (p.smooth) "" else ":noSmooth",
                     });
-                const font_file = try c.fontFile(p);
                 out.text = .{
                     .str = .{ .literal = try c.a.dupe(u8, p.text) },
                     .style = style,
-                    .font_file = font_file,
                     .tint = tint,
                     .halign = switch (p.halign) {
                         1 => .center,
@@ -139,40 +136,11 @@ pub const Convert = struct {
     }
 
     pub fn noteStyle(c: *Convert, style: s.Text) !void {
-        const key = try std.fmt.allocPrint(c.a, "{s}\x00{s}", .{ style.style, style.font_file orelse "" });
-        const entry = try c.styles.getOrPut(c.a, key);
-        if (entry.found_existing) {
-            c.a.free(key);
-        } else {
-            try c.report.add(.style, "{s} | font file: {s}", .{ style.style, style.font_file orelse "(no existing font asset)" });
-        }
-    }
-
-    fn fontFile(c: *Convert, p: *const gum.tree.Props) !?[]const u8 {
-        if (p.use_custom and p.custom_font.len != 0) return c.existingFont(p.custom_font);
-        for ([_][]const u8{ ".ttf", ".otf", ".ttc", ".fnt" }) |ext| {
-            if (std.ascii.endsWithIgnoreCase(p.font, ext)) {
-                if (try c.existingFont(p.font)) |path| return path;
-                break;
-            }
-        }
-        var buf: [4096]u8 = undefined;
-        const key = try gum.tree.fontKey(p, &buf);
-        return c.existingFont(key);
-    }
-
-    pub fn existingFont(c: *Convert, key: []const u8) !?[]const u8 {
-        const entry = try c.fonts.getOrPut(c.a, key);
-        if (entry.found_existing) return entry.value_ptr.*;
-        entry.key_ptr.* = try c.a.dupe(u8, key);
-        if (c.source.read(c.a, key)) |bytes| {
-            c.a.free(bytes);
-            entry.value_ptr.* = entry.key_ptr.*;
-        } else |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            entry.value_ptr.* = null;
-        }
-        return entry.value_ptr.*;
+        const font_map = c.font_map orelse return;
+        const family = ui.fonts.familyName(style.style);
+        const entry = try c.styles.getOrPut(c.a, family);
+        if (entry.found_existing) return;
+        if (font_map.find(family) == null) try c.report.add(.font, "add a font family mapping for {f}", .{std.zig.fmtId(family)});
     }
 
     fn axis(c: *Convert, n: *const gum.tree.Node, location: ?[]const u8, horizontal: bool) !s.AxisSize {
@@ -284,12 +252,12 @@ pub fn properties(prop: gum.data.Prop) []const s.Property {
         .VerticalAlignment => &.{.valign},
         .LineHeightMultiplier => &.{.line_height},
         .MaxNumberOfLines => &.{.max_lines},
-        .Font, .FontSize, .IsBold, .IsItalic => &.{ .style, .font_file },
+        .Font, .FontSize, .IsBold, .IsItalic => &.{.style},
         .Wrap => &.{.wrap},
-        .OutlineThickness => &.{ .style, .font_file, .outline },
+        .OutlineThickness => &.{ .style, .outline },
         .FontScale => &.{.outline},
-        .UseCustomFont, .CustomFontFile => &.{ .style, .font_file },
-        .UseFontSmoothing => &.{ .style, .font_file },
+        .UseCustomFont, .CustomFontFile => &.{.style},
+        .UseFontSmoothing => &.{.style},
         else => &.{},
     };
 }

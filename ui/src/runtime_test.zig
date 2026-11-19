@@ -5,7 +5,7 @@ const tree = @import("tree.zig");
 const layout = @import("layout.zig");
 const emit = @import("emit.zig");
 const hit = @import("hit.zig");
-const text = @import("text_api.zig");
+const text = @import("gk_ui_text_api");
 const twin = @import("twin.zig");
 const bake = @import("bake.zig");
 const zon = @import("zon.zig");
@@ -191,6 +191,7 @@ test "nested fit resolves against incoming width and keeps final parent-relative
 
 const TextProbe = struct {
     last_width: ?f32 = null,
+    mode: text.GlyphMode = .bitmap,
     slots: [64]Slot = @splat(.{}),
     created: u32 = 0,
     released: u32 = 0,
@@ -208,15 +209,20 @@ const TextProbe = struct {
     fn style(_: *anyopaque, name: []const u8) text.Error!text.StyleId {
         if (schema.eql(name, "test")) return 0;
         if (schema.eql(name, "alternate")) return 1;
+        if (schema.eql(name, "wide")) return 2;
         return error.UnknownStyle;
     }
 
     fn shape(ptr: *anyopaque, req: *const text.Request) text.Error!text.Layout {
         const p: *TextProbe = @ptrCast(@alignCast(ptr));
         p.last_width = req.max_width;
-        const char_width: f32 = if (req.style == 0) 10 else 7.1;
+        const char_width: f32 = switch (req.style) {
+            0 => 10,
+            1 => 7.1,
+            else => 9.5,
+        };
         const advance = char_width * @as(f32, @floatFromInt(req.text.len));
-        const width = @max(if (req.style == 0) @as(f32, 10) else 1, req.max_width orelse advance);
+        const width = if (req.style == 2) advance else @max(if (req.style == 0) @as(f32, 10) else 1, req.max_width orelse advance);
         const lines = @ceil(advance / width);
         const i = for (&p.slots, 0..) |*slot, index| {
             if (slot.id == null) break index;
@@ -227,11 +233,12 @@ const TextProbe = struct {
         slot.len = req.text.len;
         for (slot.glyphs[0..slot.len], 0..) |*glyph, character| {
             const offset = @as(f32, @floatFromInt(character)) * char_width;
+            const padding: f32 = if (p.mode == .sdf) 3 else 0;
             glyph.* = .{
                 .atlas = 0,
-                .mode = .bitmap,
+                .mode = p.mode,
                 .src = .{ .x = 0, .y = 0, .w = 8, .h = 8 },
-                .dst = .{ .x = @mod(offset, width), .y = @floor(offset / width) * 12, .w = char_width, .h = 8 },
+                .dst = .{ .x = @mod(offset, width) - padding, .y = @floor(offset / width) * 12, .w = char_width + 2 * padding, .h = 8 },
             };
         }
         return .{ .id = slot.id.?, .metrics = .{
@@ -477,7 +484,7 @@ test "twin matches full layout and draw lists over random writes" {
         try testing.expect(probe.created > 0);
         try testing.expectEqual(probe.created, probe.released);
     }
-    for (applied, 0..) |count, op| {
+    for (applied[0..42], 0..) |count, op| {
         if (count == 0) std.debug.print("twin never applied operation {d}\n", .{op});
         try testing.expect(count > 0);
     }
@@ -704,6 +711,7 @@ test "outline is carried on glyph commands in canvas units and patched without r
     defer cache.deinit();
     var zoomed = view;
     zoomed.zoom = 2;
+    try t.set(t.find("Clip/Stack").?, .y, -20);
     _ = try layout.ensure(&t, zoomed);
     _ = try cache.get(&t);
     const label = t.find("Clip/Stack/Text").?;
@@ -856,7 +864,7 @@ test "fit text emission keeps the measured width across padding roundoff" {
                 .name = "Label",
                 .size = .{ .w = .{ .fit = 0 }, .h = .{ .fit = 0 } },
                 .padding = .{ 0.9, 0.9 },
-                .text = .{ .style = "alternate", .str = .{ .literal = "x" } },
+                .text = .{ .style = "alternate", .str = .{ .literal = "x" }, .wrap = .word },
             } },
         },
     };
@@ -1078,4 +1086,386 @@ test "layered root instances normalize inherited states and remember authored re
     try testing.expectEqual([2]f32{ 0, 6 }, t.nodes[0].p.offset);
     try t.setState(0, "look", "B");
     try testing.expectEqual([2]f32{ 5, 0 }, t.nodes[0].p.offset);
+}
+
+test "batched twin checks item recycling, nesting, reordering and writes" {
+    const model: uib.Model = .{
+        .textures = textures,
+        .documents = &.{ doc("List", .screen, 0), doc("Row", .component, 2) },
+        .nodes = &.{
+            .{ .end = 2, .component = null, .local = .{ .name = "Root", .clip = true } },
+            .{ .end = 2, .component = null, .local = .{ .name = "Rows", .layout = .{ .column = .{} } } },
+            .{ .end = 4, .component = null, .local = .{ .name = "Row", .size = px(40, 24) } },
+            .{ .end = 4, .component = null, .local = .{ .name = "Icon", .size = px(12, 12), .sprite = .{ .tex = "art.png" } } },
+        },
+    };
+    var pair = try twin.Twin.init(a, model, "List", null, view.pixels);
+    defer pair.deinit();
+    pair.batch = 8;
+    try pair.incremental.reserve("Row", 5);
+    try pair.reference.reserve("Row", 5);
+    try pair.check();
+    const first = try pair.addItem(1, "Row");
+    const second = try pair.addItem(1, "Row");
+    const nested = try pair.addItem(first, "Row");
+    const icon = try pair.incremental.itemNode(first, 1);
+    try testing.expectEqual(icon, pair.incremental.findFrom(first, "Icon").?);
+    try pair.check();
+    try pair.moveItem(second, first);
+    try testing.expectEqual(@as(f32, 24), pair.incremental.readNode(second).?.rect.y);
+    try pair.check();
+    try testing.expectEqual(@as(f32, 0), pair.incremental.readNode(second).?.rect.y);
+    try pair.removeItem(first);
+    try testing.expectEqual(null, pair.incremental.slot(nested));
+    try testing.expectEqual(null, pair.incremental.slot(icon));
+    const replacement = try pair.addItem(1, "Row");
+    try testing.expect(replacement > nested);
+    var prng = std.Random.DefaultPrng.init(42);
+    var nested_randomly = false;
+    for (0..1024) |step| {
+        if (step == 512) {
+            try pair.check();
+            pair.batch = 1;
+        }
+        try pair.step(prng.random());
+        if (pair.last_operation != 42) continue;
+        const parent = pair.incremental.readNode(pair.last_node).?;
+        if (parent.item_root != null and parent.last != null and pair.incremental.nodes[parent.last.?].component != null)
+            nested_randomly = true;
+    }
+    try pair.check();
+    try testing.expect(nested_randomly);
+    for (pair.applied[42..45]) |count| try testing.expect(count > 0);
+}
+
+test "non-wrapping text aligns signed overflow and reuses intrinsic layout" {
+    const model: uib.Model = .{
+        .documents = &.{doc("Screen", .screen, 0)},
+        .textures = &.{},
+        .nodes = &.{
+            .{ .end = 2, .component = null, .local = .{ .name = "Root" } },
+            .{ .end = 2, .component = null, .local = .{
+                .name = "Label",
+                .size = .{ .w = .{ .px = 80 }, .h = .{ .fit = 0 } },
+                .text = .{ .style = "wide", .str = .{ .literal = "0123456789" }, .wrap = .none, .halign = .center },
+            } },
+        },
+    };
+    var probe: TextProbe = .{};
+    var t = try tree.Tree.init(a, model, "Screen", probe.engine());
+    defer t.deinit();
+    var cache = emit.Cache.init(a);
+    defer cache.deinit();
+    _ = try layout.ensure(&t, view);
+    const center = try cache.get(&t);
+    try testing.expectEqual(@as(f32, -7), center.list.commands[0].glyph.dst.x);
+    try testing.expectEqual(@as(?f32, null), probe.last_width);
+    try testing.expectEqual(@as(u32, 1), probe.created);
+    var rtl = view;
+    rtl.rtl = true;
+    _ = try layout.ensure(&t, rtl);
+    _ = try cache.get(&t);
+    try testing.expectEqual(@as(u32, 1), probe.created);
+    try t.set(1, .halign, .end);
+    _ = try layout.ensure(&t, view);
+    const end = try cache.get(&t);
+    try testing.expectEqual(@as(f32, -15), end.list.commands[0].glyph.dst.x);
+    try t.set(1, .wrap, .word);
+    _ = try layout.ensure(&t, view);
+    const wrapped = try cache.get(&t);
+    try testing.expectEqual(@as(?f32, 80), probe.last_width);
+    try testing.expectEqual(@as(f32, -15), wrapped.list.commands[0].glyph.dst.x);
+}
+
+test "runtime IDs reject stale generations and skip zero on wrap" {
+    const model: uib.Model = .{
+        .textures = &.{},
+        .documents = &.{ doc("List", .screen, 0), doc("Row", .component, 2) },
+        .nodes = &.{
+            .{ .end = 2, .component = null, .local = .{ .name = "Root" } },
+            .{ .end = 2, .component = null, .local = .{ .name = "Row" } },
+            .{ .end = 4, .component = null, .local = .{ .name = "Row" } },
+            .{ .end = 4, .component = null, .local = .{ .name = "Icon" } },
+        },
+    };
+    var t = try tree.Tree.init(a, model, "List", null);
+    defer t.deinit();
+    const first = try t.addItem(0, "Row");
+    const icon = try t.itemNode(first, 1);
+    const slot = t.slot(first).?;
+    try t.moveItem(first, 1);
+    try testing.expectEqual(@as(?tree.Id, 1), t.find("Row"));
+    try testing.expectEqual(first + 1, icon);
+    try testing.expectEqual(@as(tree.Id, 1), first >> 32);
+    try testing.expectEqual(null, t.slot(slot));
+    try testing.expectEqual(null, t.slot((@as(tree.Id, 1) << 32) | 1));
+
+    try t.removeItem(first);
+    const second = try t.addItem(0, "Row");
+    try testing.expectEqual(slot, t.slot(second).?);
+    try testing.expectEqual(@as(tree.Id, 2), second >> 32);
+    try testing.expectError(error.UnknownNode, t.set(icon, .visible, false));
+    try testing.expectError(error.UnknownNode, t.removeItem(first));
+
+    try t.removeItem(second);
+    t.nodes[slot].generation = std.math.maxInt(u32) - 1;
+    const last = try t.addItem(0, "Row");
+    try testing.expectEqual(@as(tree.Id, std.math.maxInt(u32)), last >> 32);
+    try t.removeItem(last);
+    const wrapped = try t.addItem(0, "Row");
+    try testing.expectEqual(first, wrapped);
+    try testing.expectEqual(slot, t.slot(wrapped).?);
+    try testing.expectError(error.UnknownNode, t.removeItem(last));
+    try testing.expectEqual(@as(?tree.Id, 1), t.find("Row"));
+}
+
+test "50 eleven-node rows recycle for 200000 frames without growing at the default cap" {
+    var nodes: [13]uib.Node = undefined;
+    nodes[0] = .{ .end = 2, .component = null, .local = .{ .name = "Viewport" } };
+    nodes[1] = .{ .end = 2, .component = null, .local = .{ .name = "List" } };
+    nodes[2] = .{ .end = 13, .component = null, .local = .{ .name = "Row" } };
+    for (3..13) |i| nodes[i] = .{ .end = @intCast(i + 1), .component = null, .local = .{ .name = "Child" } };
+    const model: uib.Model = .{
+        .textures = &.{},
+        .documents = &.{ doc("List", .screen, 0), doc("Row", .component, 2) },
+        .nodes = &nodes,
+    };
+    var allocator = testing.FailingAllocator.init(a, .{});
+    var t = try tree.Tree.init(allocator.allocator(), model, "List", null);
+    defer t.deinit();
+    try testing.expectEqual(@as(usize, 1024), t.max_nodes);
+    var ids: [50]tree.Id = undefined;
+    for (&ids) |*id| id.* = try t.addItem(1, "Row");
+    const first = ids[0];
+    const list_node = t.readNode(1).?;
+    const allocated = allocator.allocated_bytes;
+    for (0..200_000) |_| {
+        for (ids) |id| try t.removeItem(id);
+        for (&ids) |*id| id.* = try t.addItem(1, "Row");
+    }
+    try testing.expectEqual(allocated, allocator.allocated_bytes);
+    try testing.expect(list_node == t.readNode(1).?);
+    try testing.expectEqual(@as(usize, 552), t.nodes.len);
+    try testing.expectEqual(@as(tree.Id, 200_001), ids[0] >> 32);
+    try testing.expectError(error.UnknownNode, t.removeItem(first));
+}
+
+test "scroll patches visible nodes and culls subtrees consistently with picking" {
+    const model: uib.Model = .{
+        .textures = textures,
+        .documents = &.{doc("Screen", .screen, 0)},
+        .nodes = &.{
+            .{ .end = 6, .component = null, .local = .{ .name = "Root", .size = px(60, 30), .clip = true } },
+            .{ .end = 6, .component = null, .local = .{ .name = "NestedClip", .size = px(60, 60), .clip = true } },
+            .{ .end = 6, .component = null, .local = .{ .name = "Content", .size = px(60, 80) } },
+            .{ .end = 4, .component = null, .local = .{ .name = "First", .size = px(20, 20), .sprite = .{ .tex = "art.png" } } },
+            .{ .end = 6, .component = null, .local = .{ .name = "Second", .size = px(20, 20), .offset = .{ 0, 35 } } },
+            .{ .end = 6, .component = null, .local = .{ .name = "Overflow", .size = px(20, 20), .offset = .{ 0, -10 }, .sprite = .{ .tex = "art.png" } } },
+        },
+    };
+    var pair = try twin.Twin.init(a, model, "Screen", null, view.pixels);
+    defer pair.deinit();
+    try pair.check();
+    const t = &pair.incremental;
+    try testing.expectEqual(@as(usize, 6), pair.cache.commands.items.len);
+    try testing.expectEqual(@as(?tree.Id, 5), hit.hitTest(t, 5, 27, null));
+
+    for ([_]f32{ -2, -12, 6, 0 }) |offset| {
+        try t.setPositionOffset(2, .{ 0, offset });
+        try pair.reference.setPositionOffset(2, .{ 0, offset });
+        try testing.expect(!try layout.ensure(t, pair.view));
+        // An individual paint write can share a dirty subtree with a scroll write.
+        try t.set(3, .alpha, 170);
+        try pair.reference.set(3, .alpha, 170);
+        _ = try layout.ensure(t, pair.view);
+        const frame = try pair.cache.get(t);
+        if (offset == -2) try testing.expectEqual(emit.Cache.Span{ .begin = 2, .end = 4 }, frame.patched.?);
+        if (offset == 6) {
+            try testing.expect(frame.patched == null);
+            try testing.expectEqual(@as(usize, 5), frame.list.commands.len);
+            const culled = emit.commandNode(t, 5);
+            try testing.expectEqual(culled.cmd_begin, culled.cmd_end);
+            try testing.expectEqual(@as(?tree.Id, 2), hit.hitTest(t, 5, 27, null));
+        } else {
+            try testing.expectEqual(@as(usize, 6), frame.list.commands.len);
+            const y: f32 = if (offset == -12) 15 else 27;
+            try testing.expectEqual(@as(?tree.Id, 5), hit.hitTest(t, 5, y, null));
+        }
+        try pair.check();
+    }
+}
+
+test "dirty descendant rebuilds when its arranged ancestor returns to the clip" {
+    const model: uib.Model = .{
+        .textures = textures,
+        .documents = &.{doc("Screen", .screen, 0)},
+        .nodes = &.{
+            .{ .end = 8, .component = null, .local = .{ .name = "Root", .size = px(100, 100), .clip = true } },
+            .{ .end = 8, .component = null, .local = .{ .name = "Y", .size = px(100, 100) } },
+            .{ .end = 3, .component = null, .local = .{ .name = "S1", .size = px(5, 5), .sprite = .{ .tex = "art.png" } } },
+            .{ .end = 4, .component = null, .local = .{ .name = "S2", .size = px(5, 5), .sprite = .{ .tex = "art.png" } } },
+            .{ .end = 5, .component = null, .local = .{ .name = "S3", .size = px(5, 5), .sprite = .{ .tex = "art.png" } } },
+            .{ .end = 6, .component = null, .local = .{ .name = "S4", .size = px(5, 5), .sprite = .{ .tex = "art.png" } } },
+            .{ .end = 7, .component = null, .local = .{ .name = "S5", .size = px(5, 5), .sprite = .{ .tex = "art.png" } } },
+            .{ .end = 8, .component = null, .local = .{ .name = "X", .size = px(5, 5), .sprite = .{ .tex = "art.png" } } },
+        },
+    };
+    var t = try tree.Tree.init(a, model, "Screen", null);
+    defer t.deinit();
+    var cache = emit.Cache.init(a);
+    defer cache.deinit();
+    _ = try layout.ensure(&t, view);
+    try testing.expectEqual(@as(usize, 8), (try cache.get(&t)).list.commands.len);
+    try t.set(1, .y, 300);
+    _ = try layout.ensure(&t, view);
+    try testing.expectEqual(@as(usize, 2), (try cache.get(&t)).list.commands.len);
+    try t.set(7, .alpha, 100); // X queued before Y
+    try t.set(1, .y, 0);
+    _ = try layout.ensure(&t, view);
+    const frame = try cache.get(&t);
+    try testing.expect(frame.patched == null);
+    try testing.expectEqual(@as(usize, 8), frame.list.commands.len);
+    try testing.expectEqual(@as(u8, 100), frame.list.commands[6].quad.tint.a);
+}
+
+test "zero-size groups and transformed overflowing children draw and hit inside the ancestor clip" {
+    const model: uib.Model = .{
+        .textures = textures,
+        .documents = &.{doc("Screen", .screen, 0)},
+        .nodes = &.{
+            .{ .end = 5, .component = null, .local = .{ .name = "Viewport", .size = px(100, 100), .clip = true } },
+            .{ .end = 3, .component = null, .local = .{ .name = "Row", .size = px(100, 20), .offset = .{ 0, -25 } } },
+            .{ .end = 3, .component = null, .local = .{ .name = "Badge", .size = px(20, 20), .offset = .{ 0, 15 }, .sprite = .{ .tex = "art.png" } } },
+            .{ .end = 5, .component = null, .local = .{ .name = "Group", .size = px(0, 0) } },
+            .{ .end = 5, .component = null, .local = .{ .name = "Icon", .size = px(20, 20), .offset = .{ 40, 10 }, .sprite = .{ .tex = "art.png" } } },
+        },
+    };
+    var t = try tree.Tree.init(a, model, "Screen", null);
+    defer t.deinit();
+    var cache = emit.Cache.init(a);
+    defer cache.deinit();
+    _ = try layout.ensure(&t, view);
+    const frame = try cache.get(&t);
+    try testing.expectEqual(@as(usize, 4), frame.list.commands.len);
+    try testing.expectEqual(@as(f32, -10), frame.list.commands[1].quad.dst.y);
+    try testing.expectEqual(@as(?tree.Id, 2), hit.hitTest(&t, 5, 5, null));
+    try testing.expectEqual(@as(?tree.Id, 4), hit.hitTest(&t, 45, 15, null));
+    try testing.expectEqual(@as(?tree.Id, null), hit.hitTest(&t, 5, -5, null));
+
+    try t.setPaintTransform(2, .{ .dy = -20 });
+    try testing.expect(!try layout.ensure(&t, view));
+    try testing.expectEqual(@as(usize, 3), (try cache.get(&t)).list.commands.len);
+    try testing.expect(t.nodes[1].paint_skipped);
+    try testing.expectEqual(@as(?tree.Id, 0), hit.hitTest(&t, 5, 5, null));
+    try t.setPaintTransform(2, .{ .dy = 5, .sy = 2, .py = 0 });
+    try testing.expect(!try layout.ensure(&t, view));
+    try testing.expectEqual(@as(usize, 4), (try cache.get(&t)).list.commands.len);
+    try testing.expectEqual(@as(?tree.Id, 2), hit.hitTest(&t, 5, 5, null));
+
+    try t.set(1, .clip, true);
+    _ = try layout.ensure(&t, view);
+    try testing.expectEqual(@as(usize, 3), (try cache.get(&t)).list.commands.len);
+    try testing.expectEqual(@as(?tree.Id, 0), hit.hitTest(&t, 5, 5, null));
+}
+
+test "text layout precedes culling and accounts for signed overflow and outline extent" {
+    const model: uib.Model = .{
+        .textures = &.{},
+        .documents = &.{doc("Screen", .screen, 0)},
+        .nodes = &.{
+            .{ .end = 4, .component = null, .local = .{ .name = "Viewport", .size = px(100, 100), .clip = true } },
+            .{ .end = 2, .component = null, .local = .{
+                .name = "Overflow",
+                .size = px(5, 12),
+                .offset = .{ 104, 0 },
+                .text = .{ .style = "test", .str = .{ .literal = "AB" }, .wrap = .none, .halign = .end },
+            } },
+            .{ .end = 3, .component = null, .local = .{
+                .name = "Outlined",
+                .size = px(10, 12),
+                .offset = .{ 102, 25 },
+                .text = .{
+                    .style = "test",
+                    .str = .{ .literal = "C" },
+                    .wrap = .none,
+                    .outline = .{ .width = 3, .color = .{ 8, 16, 32 } },
+                },
+            } },
+            .{ .end = 4, .component = null, .local = .{
+                .name = "Offscreen",
+                .size = px(10, 12),
+                .offset = .{ 120, 50 },
+                .text = .{ .style = "test", .str = .{ .literal = "D" }, .wrap = .none },
+            } },
+        },
+    };
+    var probe: TextProbe = .{ .mode = .sdf };
+    var t = try tree.Tree.init(a, model, "Screen", probe.engine());
+    defer t.deinit();
+    var cache = emit.Cache.init(a);
+    defer cache.deinit();
+    _ = try layout.ensure(&t, view);
+    try testing.expectEqual(@as(u32, 3), probe.created);
+    const initial = try cache.get(&t);
+    try testing.expectEqual(@as(usize, 5), initial.list.commands.len);
+    try testing.expectEqual(@as(f32, 86), initial.list.commands[1].glyph.dst.x);
+    try testing.expectEqual(@as(?tree.Id, 1), hit.hitTest(&t, 90, 5, null));
+    try testing.expectEqual(@as(f32, 102), t.nodes[2].rect.x);
+    try testing.expectEqual(@as(f32, 99), initial.list.commands[3].glyph.dst.x);
+    try testing.expectEqual(@as(f32, 3), initial.list.commands[3].glyph.outline.?.width);
+    try testing.expectEqual(@as(?tree.Id, 2), hit.hitTest(&t, 99, 29, null));
+
+    try t.setPositionOffset(3, .{ -30, 0 });
+    try testing.expect(!try layout.ensure(&t, view));
+    try testing.expectEqual(@as(usize, 6), (try cache.get(&t)).list.commands.len);
+    try testing.expectEqual(@as(u32, 3), probe.created);
+}
+
+test "subtree bounds retain pixels at fractional paint boundaries" {
+    const edge: f32 = 1 + 0x1p-23;
+    const model: uib.Model = .{
+        .textures = textures,
+        .documents = &.{doc("Screen", .screen, 0)},
+        .nodes = &.{
+            .{ .end = 3, .component = null, .local = .{ .name = "Clip", .size = px(1, 10), .clip = true } },
+            .{ .end = 3, .component = null, .local = .{ .name = "Group", .size = px(0, 0) } },
+            .{ .end = 3, .component = null, .local = .{
+                .name = "Icon",
+                .size = px(edge, 10),
+                .offset = .{ edge, 0 },
+                .sprite = .{ .tex = "art.png" },
+            } },
+        },
+    };
+    var t = try tree.Tree.init(a, model, "Screen", null);
+    defer t.deinit();
+    var cache = emit.Cache.init(a);
+    defer cache.deinit();
+    try t.setPaintTransform(1, .{ .dx = 1024 });
+    try t.setPaintTransform(2, .{ .dx = -1024, .sx = 0.5 - 0x1p-24, .px = -1 });
+    _ = try layout.ensure(&t, view);
+    const frame = try cache.get(&t);
+    try testing.expectEqual(@as(usize, 3), frame.list.commands.len);
+    try testing.expectEqual(@as(f32, 0), frame.list.commands[1].quad.dst.x);
+    try testing.expectEqual(@as(?tree.Id, 2), hit.hitTest(&t, 0, 5, null));
+}
+
+fn acceptAll(_: *anyopaque, _: tree.Id) bool {
+    return true;
+}
+
+test "hit policy follows Gum: a non-root parent only exposes children over its own rect" {
+    const nodes = [_]uib.Node{
+        .{ .end = 3, .component = null, .local = .{ .name = "Root", .size = px(200, 200) } },
+        .{ .end = 3, .component = null, .local = .{ .name = "Panel", .size = px(50, 50) } },
+        .{ .end = 3, .component = null, .local = .{ .name = "Button", .size = px(20, 20), .offset = .{ 100, 100 }, .sprite = .{ .tex = "art.png" } } },
+    };
+    const model: uib.Model = .{ .textures = textures, .documents = &.{doc("Screen", .screen, 0)}, .nodes = &nodes };
+    var t = try tree.Tree.init(a, model, "Screen", null);
+    defer t.deinit();
+    _ = try layout.ensure(&t, view);
+    var dummy: u8 = 0;
+    const policy: hit.Policy = .{ .ptr = &dummy, .accepts = acceptAll, .expose_children = acceptAll };
+    try testing.expectEqual(@as(?tree.Id, 0), hit.hitTest(&t, 110, 110, policy));
+    try testing.expectEqual(@as(?tree.Id, 2), hit.hitTest(&t, 110, 110, null));
 }

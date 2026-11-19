@@ -1,6 +1,6 @@
 const std = @import("std");
 const ui = @import("gk_ui");
-const bmfont = @import("gk_ui_bmfont");
+const fonts = @import("font_assets.zig");
 const render = @import("gk_ui_raylib");
 const Io = std.Io;
 
@@ -10,7 +10,7 @@ pub fn main(init: std.process.Init) !void {
 
 fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err: *Io.Writer) !u8 {
     if (args.len < 6 or (args.len - 6) % 2 != 0) {
-        try err.writeAll("usage: ui-shot <file.uib> <element> <W> <H> <out.png> <font project dir> [--assets DIR] [--reference WIDTH,HEIGHT] [--zoom Z] [--bg RRGGBB] [--filter point|linear]\n");
+        try err.writeAll("usage: ui-shot <file.uib> <element> <W> <H> <out.png> <font asset root> [--mode sdf|bitmap] [--assets DIR] [--reference WIDTH,HEIGHT] [--zoom Z] [--bg RRGGBB] [--filter point|linear]\n");
         return 2;
     }
     const a = init.gpa;
@@ -19,6 +19,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
     const height = try std.fmt.parseInt(u31, args[3], 10);
     if (width == 0 or height == 0) return error.InvalidSize;
     const pixels: [2]f32 = .{ @floatFromInt(width), @floatFromInt(height) };
+    var mode: ?ui.text_api.GlyphMode = null;
     var assets = std.fs.path.dirname(args[0]) orelse ".";
     var reference: ?[2]f32 = null;
     var zoom: f32 = 1;
@@ -30,6 +31,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
         const value = args[i + 1];
         if (ui.schema.eql(key, "--assets")) {
             assets = value;
+        } else if (ui.schema.eql(key, "--mode")) {
+            mode = std.meta.stringToEnum(ui.text_api.GlyphMode, value) orelse return error.InvalidGlyphMode;
         } else if (ui.schema.eql(key, "--reference")) {
             const comma = std.mem.indexOfScalar(u8, value, ',') orelse return error.InvalidSize;
             reference = .{ try std.fmt.parseFloat(f32, value[0..comma]), try std.fmt.parseFloat(f32, value[comma + 1 ..]) };
@@ -47,34 +50,25 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
         } else return error.UnknownOption;
     }
 
-    var loaded = try ui.uib.load(a, io, Io.Dir.cwd(), args[0]);
-    defer loaded.deinit();
-    var font_dir = try Io.Dir.cwd().openDir(io, args[5], .{});
-    defer font_dir.close(io);
-    var adapter = bmfont.BMFont.init(a, io, font_dir);
-    defer adapter.deinit();
-    const engine = adapter.engine();
-    var t = try ui.tree.Tree.init(a, loaded.model, args[1], engine);
-    defer t.deinit();
-    var view = ui.layout.defaultView(&t, pixels);
-    if (reference) |v| view.reference = v;
-    view.zoom = zoom;
-    var cache = ui.emit.Cache.init(a);
-    defer cache.deinit();
-
-    const frame = blk: {
-        errdefer if (adapter.failedFile()) |path| err.print("FontCache: {s}\n", .{path}) catch {};
-        _ = try ui.layout.ensure(&t, view);
-        break :blk try cache.get(&t);
-    };
-    render.Window.open();
-    if (!render.Window.isReady()) return error.DisplayUnavailable;
-    defer render.Window.close();
+    const bytes = try Io.Dir.cwd().readFileAlloc(io, args[0], a, .limited(1 << 30));
+    defer a.free(bytes);
+    const catalog = try fonts.readCatalog(init, args[0], mode, err);
+    var project = try ui.Project.loadWithCatalog(a, bytes, catalog);
+    defer project.deinit();
+    var engine = try fonts.load(init, a, project, catalog, args[5], err);
+    defer engine.deinit();
+    var screen = try project.create(a, args[1], .{ .pixels = pixels, .engine = engine.apiEngine() });
+    defer screen.deinit();
+    screen.setCanvas(pixels, reference);
+    screen.setZoom(zoom);
+    const frame = try screen.frame();
+    const context = try render.OffscreenContext.open();
+    defer context.close();
     var renderer = render.Renderer.init(a);
     defer renderer.deinit();
     renderer.linear = linear;
     try renderer.prepare(frame.list, assets);
-    try renderer.upload(engine, engine.takeUploads());
+    try renderer.upload(frame.atlases, frame.uploads);
     var off = try render.Offscreen.init(width, height);
     defer off.deinit();
     off.begin(background);
@@ -86,6 +80,6 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
     var alpha: usize = 3;
     while (alpha < rgba.len) : (alpha += 4) rgba[alpha] = 255;
     try render.writePng(rgba, width, height, args[4]);
-    try out.print("{s} {d}x{d}: {d} nodes, {d} commands → {s}\n", .{ args[1], width, height, t.nodes.len, frame.list.commands.len, args[4] });
+    try out.print("{s} {d}x{d}: {d} nodes, {d} commands → {s}\n", .{ args[1], width, height, screen.runtime.nodes.len, frame.list.commands.len, args[4] });
     return 0;
 }

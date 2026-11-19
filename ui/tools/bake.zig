@@ -1,11 +1,13 @@
 const std = @import("std");
 const ui = @import("gk_ui");
+const cli = @import("cli.zig");
+const fonts = @import("font_catalog.zig");
 const Io = std.Io;
 
-const usage = "usage: ui-bake <dir with .ui.zon> -o out.uib [--palette p.json] [--verify]\n";
+const usage = "usage: ui-bake <dir with .ui.zon> -o out.uib [--palette p.json] [--verify] [--fonts map.zon] [--emit-zig FILE]\n";
 
 pub fn main(init: std.process.Init) !void {
-    try @import("cli.zig").main(init, "ui-bake", run);
+    try cli.main(init, "ui-bake", run);
 }
 
 fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err: *Io.Writer) !u8 {
@@ -17,11 +19,19 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
     const cwd = Io.Dir.cwd();
     var palette_path: ?[]const u8 = null;
     var verify = false;
+    var font_map_path: ?[]const u8 = null;
+    var zig_path: ?[]const u8 = null;
     var i: usize = 3;
     while (i < args.len) : (i += 1) {
         if (std.mem.eql(u8, args[i], "--palette") and palette_path == null and i + 1 < args.len) {
             i += 1;
             palette_path = args[i];
+        } else if (std.mem.eql(u8, args[i], "--fonts") and font_map_path == null and i + 1 < args.len) {
+            i += 1;
+            font_map_path = args[i];
+        } else if (std.mem.eql(u8, args[i], "--emit-zig") and zig_path == null and i + 1 < args.len) {
+            i += 1;
+            zig_path = args[i];
         } else if (std.mem.eql(u8, args[i], "--verify") and !verify) {
             verify = true;
         } else {
@@ -29,6 +39,19 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
             return 2;
         }
     }
+    const sidecar_path = if (font_map_path != null) try std.fmt.allocPrint(a, "{s}.fonts.zon", .{args[2]}) else null;
+    const outputs = [_]?[]const u8{ args[2], zig_path, sidecar_path };
+    var destinations: std.StringHashMapUnmanaged([]const u8) = .empty;
+    for (outputs) |maybe| if (maybe) |path| {
+        const resolved = try cli.outputPath(a, init.io, cwd, path);
+        const entry = try destinations.getOrPut(a, resolved);
+        if (entry.found_existing) return conflictingPaths(err, path, entry.value_ptr.*);
+        entry.value_ptr.* = path;
+    };
+    for ([_]?[]const u8{ args[0], palette_path, font_map_path }) |maybe| if (maybe) |path| {
+        const resolved = try cli.outputPath(a, init.io, cwd, path);
+        if (destinations.get(resolved)) |output| return conflictingPaths(err, output, path);
+    };
     var diag: ui.zon.Diagnostics = .{ .arena = a };
     var palette: ui.bake.Palette = .{};
     if (palette_path) |p| {
@@ -43,6 +66,10 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
     var dir = try cwd.openDir(init.io, args[0], .{ .iterate = true });
     defer dir.close(init.io);
     const inputs = try ui.bake.readDir(init.gpa, &diag, init.io, dir, verify);
+    for (inputs) |input| {
+        const resolved = try dir.realPathFileAlloc(init.io, input.path, a);
+        if (destinations.get(resolved)) |output| return conflictingPaths(err, output, input.path);
+    }
     const model = ui.bake.build(init.gpa, &diag, init.io, dir, inputs, palette) catch |e| {
         for (diag.messages.items) |msg| try err.print("{s}\n", .{msg});
         try err.print("bake failed: {d} problem(s)\n", .{diag.messages.items.len});
@@ -64,6 +91,18 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
         if (!std.mem.eql(u8, bytes, rewritten)) return error.BinaryRoundTripMismatch;
         try out.print("verified {d} canonical ZON files and binary round trip\n", .{inputs.len});
     }
+    const binding_hash = ui.uib.bindingHash(bytes);
+    const catalog_bytes = if (font_map_path) |path| blk: {
+        const map = try fonts.readMap(init, path, err);
+        const catalog = try fonts.collect(a, decoded, map, binding_hash, err);
+        break :blk try std.fmt.allocPrint(a, "{f}\n", .{std.zon.fmt(catalog, .{})});
+    } else null;
+    const zig_bytes = if (zig_path != null)
+        try @import("bindings.zig").generate(a, decoded, binding_hash)
+    else
+        null;
+    if (sidecar_path) |path| try cwd.writeFile(init.io, .{ .sub_path = path, .data = catalog_bytes.? });
+    if (zig_path) |path| try cwd.writeFile(init.io, .{ .sub_path = path, .data = zig_bytes.? });
     try cwd.writeFile(init.io, .{ .sub_path = args[2], .data = bytes });
     var states: usize = 0;
     var instances: usize = 0;
@@ -75,4 +114,9 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
         args[2], bytes.len, model.documents.len, model.nodes.len, states, instances, model.textures.len,
     });
     return 0;
+}
+
+fn conflictingPaths(err: *Io.Writer, output: []const u8, other: []const u8) Io.Writer.Error!u8 {
+    try err.print("bake output '{s}' conflicts with '{s}'\n", .{ output, other });
+    return 2;
 }

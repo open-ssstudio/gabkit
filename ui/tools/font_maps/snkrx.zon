@@ -1,0 +1,23 @@
+.{
+    .families = .{
+        .{
+            .name = "Lilita One",
+            .file = "src/Snapback.Desktop/Content/Fonts/LilitaOne-Regular.ttf",
+            .weight = 400,
+            .static_face = true,
+        },
+        .{
+            .name = "Fredoka SemiBold",
+            .file = "src/Snapback.Desktop/Content/Fonts/Fredoka-SemiBold.ttf",
+            .weight = 600,
+            .static_face = true,
+        },
+        .{
+            .name = "Fonts/LiberationSans-Regular.ttf",
+            .file = "src/Snapback.Desktop/Content/Fonts/LiberationSans-Regular.ttf",
+            .weight = 400,
+            .static_face = true,
+        },
+    },
+    .fallbacks = .{"src/Snapback.Desktop/Content/Fonts/LiberationSans-Regular.ttf"},
+}

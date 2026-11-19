@@ -15,3 +15,14 @@ pub fn main(init: std.process.Init, comptime tool: []const u8, run: anytype) !vo
     try err.interface.flush();
     if (code != 0) std.process.exit(code);
 }
+
+pub fn outputPath(a: std.mem.Allocator, io: Io, cwd: Io.Dir, path: []const u8) (std.mem.Allocator.Error || Io.Dir.RealPathFileAllocError)![]const u8 {
+    return cwd.realPathFileAlloc(io, path, a) catch |err| switch (err) {
+        error.FileNotFound => {
+            const parent = std.fs.path.dirname(path) orelse ".";
+            const actual = try outputPath(a, io, cwd, parent);
+            return std.fs.path.resolveAlloc(a, &.{ actual, std.fs.path.basename(path) });
+        },
+        else => return err,
+    };
+}

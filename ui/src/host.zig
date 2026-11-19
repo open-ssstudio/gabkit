@@ -1,0 +1,239 @@
+const std = @import("std");
+const uib = @import("uib.zig");
+const tree = @import("tree.zig");
+const layout = @import("layout.zig");
+const emit = @import("emit.zig");
+const hit = @import("hit.zig");
+const draw = @import("draw.zig");
+const schema = @import("schema.zig");
+const fonts = @import("fonts.zig");
+const text = @import("gk_ui_text_api");
+const Allocator = std.mem.Allocator;
+/// Stable 64-bit node identifier for the lifetime of a live node.
+pub const Id = tree.Id;
+
+pub const Project = struct {
+    arena: std.heap.ArenaAllocator,
+    model: uib.Model,
+    content_hash: u64,
+
+    /// The byte buffer and project must outlive all trees created from it.
+    pub fn load(a: Allocator, bytes: []const u8) uib.ReadError!Project {
+        var arena = std.heap.ArenaAllocator.init(a);
+        errdefer arena.deinit();
+        const model = try uib.read(a, arena.allocator(), bytes);
+        return .{ .arena = arena, .model = model, .content_hash = uib.bindingHash(bytes) };
+    }
+
+    /// Load a project together with its font sidecar and validate all baked style names.
+    pub fn loadWithCatalog(a: Allocator, bytes: []const u8, catalog: fonts.Catalog) !Project {
+        var project = try load(a, bytes);
+        errdefer project.deinit();
+        try catalog.validate(a, project);
+        return project;
+    }
+
+    pub fn deinit(p: *Project) void {
+        p.arena.deinit();
+    }
+
+    pub fn create(p: Project, a: Allocator, name: []const u8, options: Options) tree.Error!Screen {
+        return .init(try tree.Tree.initWithLimit(a, p.model, name, options.engine, options.max_nodes), options.pixels, p.content_hash);
+    }
+
+    pub fn createBound(p: Project, a: Allocator, hash: u64, doc: u32, options: Options) (tree.Error || error{StaleBindings})!Screen {
+        if (hash != p.content_hash) return error.StaleBindings;
+        return .init(try tree.Tree.initDocument(a, p.model, doc, options.engine, options.max_nodes), options.pixels, p.content_hash);
+    }
+};
+
+pub const Options = struct {
+    pixels: [2]f32,
+    engine: ?text.Engine = null,
+    max_nodes: ?u32 = null,
+};
+
+pub const Frame = struct {
+    list: draw.CommandList,
+    changed: bool,
+    patched: ?emit.Cache.Span,
+    relayout: bool,
+    uploads: []const text.Upload,
+    atlases: AtlasInfos,
+
+    pub const AtlasInfos = struct {
+        engine: ?text.Engine,
+
+        /// Use an atlas ID from this frame's glyphs or uploads.
+        pub fn get(infos: AtlasInfos, id: u16) text.AtlasInfo {
+            return infos.engine.?.atlasInfo(id);
+        }
+    };
+};
+
+pub const Screen = struct {
+    runtime: tree.Tree,
+    view: tree.Tree.View,
+    cache: emit.Cache,
+    content_hash: u64,
+
+    fn init(runtime: tree.Tree, pixels: [2]f32, hash: u64) Screen {
+        return .{ .runtime = runtime, .view = layout.defaultView(&runtime, pixels), .cache = .init(runtime.a), .content_hash = hash };
+    }
+
+    pub fn deinit(s: *Screen) void {
+        s.cache.deinit();
+        s.runtime.deinit();
+    }
+
+    pub fn setCanvas(s: *Screen, pixels: [2]f32, reference: ?[2]f32) void {
+        s.view.pixels = pixels;
+        s.view.reference = reference orelse s.runtime.document.canvas orelse pixels;
+    }
+
+    pub fn setZoom(s: *Screen, zoom: f32) void {
+        s.view.zoom = zoom;
+    }
+
+    pub fn setSafeArea(s: *Screen, insets: [4]f32) void {
+        s.view.safe = insets;
+    }
+
+    pub fn setLocale(s: *Screen, language: []const u8, rtl: bool, lookup: ?tree.Localize) void {
+        const direction_only = s.view.rtl != rtl and schema.eql(s.runtime.language, language) and
+            std.meta.eql(s.runtime.localize, lookup);
+        s.view.rtl = rtl;
+        if (direction_only) {
+            s.runtime.language = language;
+        } else {
+            s.runtime.setLocale(language, lookup);
+        }
+    }
+
+    /// When trees share an engine, refresh every other tree's text after setting the scale.
+    pub fn setTextScale(s: *Screen, engine: anytype, scale: f32) text.Error!void {
+        if (s.runtime.engine == null or s.runtime.engine.?.ptr != engine.apiEngine().ptr) return error.FontLoad;
+        try engine.setTextScale(scale);
+        s.refreshText();
+    }
+
+    pub fn refreshText(s: *Screen) void {
+        s.runtime.refreshText();
+    }
+
+    /// Apply uploads before drawing. Finish drawing before another frame on this text engine.
+    pub fn frame(s: *Screen) emit.Error!Frame {
+        const relayout = try layout.ensure(&s.runtime, s.view);
+        const display = try s.cache.get(&s.runtime);
+        const engine = s.runtime.engine;
+        return .{
+            .list = display.list,
+            .changed = display.changed,
+            .patched = display.patched,
+            .relayout = relayout,
+            .uploads = if (engine) |e| e.takeUploads() else &.{},
+            .atlases = .{ .engine = engine },
+        };
+    }
+
+    pub fn node(s: *Screen, id: Id) NodeHandle {
+        return .{ .screen = s, .id = id };
+    }
+
+    pub fn hitTest(s: *Screen, x: f32, y: f32, policy: ?hit.Policy) layout.Error!?Id {
+        _ = try layout.ensure(&s.runtime, s.view);
+        return hit.hitTest(&s.runtime, x, y, policy);
+    }
+
+    pub const Info = struct {
+        rect: draw.Rect,
+        measured: [2]f32,
+        visible: bool,
+    };
+
+    pub fn read(s: *Screen, id: Id) (layout.Error || error{UnknownNode})!Info {
+        const index = s.runtime.slot(id) orelse return error.UnknownNode;
+        _ = try layout.ensure(&s.runtime, s.view);
+        const n = &s.runtime.nodes[index];
+        const geometry = emit.paintGeometry(&s.runtime, index);
+        return .{ .rect = geometry.map.canvasRect(n.rect), .measured = n.measured, .visible = geometry.visible };
+    }
+
+    /// Subtree range in the last successful frame. Hidden and culled subtrees have empty ranges.
+    /// Call frame again after a mutation.
+    pub fn commands(s: *const Screen, id: Id) ?emit.Cache.Span {
+        if (!s.cache.valid or s.cache.revision != s.runtime.revision or s.cache.epoch != s.runtime.emit_epoch or
+            !schema.equal(s.runtime.view, @as(?tree.Tree.View, s.view))) return null;
+        const index = s.runtime.slot(id) orelse return null;
+        const n = emit.commandNode(&s.runtime, index);
+        return .{ .begin = n.cmd_begin, .end = n.cmd_end };
+    }
+
+    pub fn reserve(s: *Screen, component: []const u8, count: usize) tree.Error!void {
+        try s.runtime.reserve(component, count);
+    }
+
+    pub fn addItem(s: *Screen, parent: Id, component: []const u8) tree.Error!Id {
+        return s.runtime.addItem(parent, component);
+    }
+
+    pub fn removeItem(s: *Screen, item: Id) tree.Error!void {
+        try s.runtime.removeItem(item);
+    }
+
+    pub fn moveItem(s: *Screen, item: Id, before: ?Id) tree.Error!void {
+        try s.runtime.moveItem(item, before);
+    }
+};
+
+pub fn PropertyType(comptime prop: schema.Property) type {
+    return @FieldType(schema.Value, @tagName(schema.propertyType(prop)));
+}
+
+pub const NodeHandle = struct {
+    screen: *Screen,
+    id: Id,
+
+    pub fn set(n: NodeHandle, comptime prop: schema.Property, value: PropertyType(prop)) tree.Error!void {
+        try n.screen.runtime.set(n.id, prop, value);
+    }
+
+    pub fn setState(n: NodeHandle, category: []const u8, name: []const u8) tree.Error!void {
+        try n.screen.runtime.setState(n.id, category, name);
+    }
+
+    pub fn setPaintTransform(n: NodeHandle, transform: tree.PaintTransform) tree.Error!void {
+        try n.screen.runtime.setPaintTransform(n.id, transform);
+    }
+
+    pub fn setPositionOffset(n: NodeHandle, offset: [2]f32) tree.Error!void {
+        try n.screen.runtime.setPositionOffset(n.id, offset);
+    }
+};
+
+pub fn TypedNode(comptime properties: []const schema.Property, comptime StateEnums: type) type {
+    return struct {
+        screen: *Screen,
+        id: Id,
+        const Self = @This();
+        pub const States = StateEnums;
+
+        pub fn set(n: Self, comptime prop: schema.Property, value: PropertyType(prop)) tree.Error!void {
+            comptime if (std.mem.indexOfScalar(schema.Property, properties, prop) == null)
+                @compileError("node has no '" ++ @tagName(prop) ++ "' setter");
+            try n.screen.node(n.id).set(prop, value);
+        }
+
+        pub fn setState(n: Self, comptime category: []const u8, state: @field(States, category)) tree.Error!void {
+            try n.screen.node(n.id).setState(if (comptime schema.eql(category, "none")) "" else category, @tagName(state));
+        }
+
+        pub fn setPaintTransform(n: Self, transform: tree.PaintTransform) tree.Error!void {
+            try n.screen.node(n.id).setPaintTransform(transform);
+        }
+
+        pub fn setPositionOffset(n: Self, offset: [2]f32) tree.Error!void {
+            try n.screen.node(n.id).setPositionOffset(offset);
+        }
+    };
+}

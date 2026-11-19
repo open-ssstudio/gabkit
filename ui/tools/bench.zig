@@ -1,6 +1,6 @@
 const std = @import("std");
 const ui = @import("gk_ui");
-const bmfont = @import("gk_ui_bmfont");
+const fonts = @import("font_assets.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
@@ -14,169 +14,255 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
         return 0;
     }
     if (args.len < 6) {
-        try err.writeAll("usage: ui-bench <file.uib> <element> <W> <H> <font project dir> <text/path> [frames]\n");
-        try err.writeAll("       ui-bench <file.uib> <element> <W> <H> <font project dir> --verify <steps> [seed ...]\n");
+        try err.writeAll("usage: ui-bench <file.uib> <element> <W> <H> <font asset root> <text/path> [frames]\n");
+        try err.writeAll("       ui-bench <file.uib> <element> <W> <H> <font asset root> --verify <steps> [--batch N] [seed ...]\n");
         try err.writeAll("       ui-bench --load <file.uib>\n");
         return 2;
     }
     var count: Counting = .{ .parent = init.gpa };
     const a = count.allocator();
     const io = init.io;
-    var loaded = try ui.uib.load(a, io, Io.Dir.cwd(), args[0]);
-    defer loaded.deinit();
-    var dir = try Io.Dir.cwd().openDir(io, args[4], .{});
-    defer dir.close(io);
-    var adapter = bmfont.BMFont.init(a, io, dir);
-    defer adapter.deinit();
-    errdefer if (adapter.failedFile()) |path| err.print("FontCache: {s}\n", .{path}) catch {};
+    const bytes = try Io.Dir.cwd().readFileAlloc(io, args[0], a, .limited(1 << 30));
+    defer a.free(bytes);
+    const catalog = try fonts.readCatalog(init, args[0], null, err);
+    var project = try ui.Project.loadWithCatalog(a, bytes, catalog);
+    defer project.deinit();
+    var engine = try fonts.load(init, a, project, catalog, args[4], err);
+    defer engine.deinit();
     const pixels: [2]f32 = .{ try std.fmt.parseFloat(f32, args[2]), try std.fmt.parseFloat(f32, args[3]) };
     if (ui.schema.eql(args[5], "--verify")) {
-        if (args.len < 7) return error.MissingSteps;
+        if (args.len < 7) return error.InvalidArguments;
         const steps = try std.fmt.parseInt(usize, args[6], 10);
-        const seeds: []const [:0]const u8 = if (args.len > 7) args[7..] else &.{ "1", "42", "9001" };
-        for (seeds) |seed_arg| {
-            const seed = try std.fmt.parseInt(u64, seed_arg, 0);
-            var twin = try ui.twin.Twin.init(a, loaded.model, args[1], adapter.engine(), pixels);
+        var tail = args[7..];
+        var batch: usize = 1;
+        if (tail.len != 0 and ui.schema.eql(tail[0], "--batch")) {
+            if (tail.len < 2) return error.InvalidArguments;
+            batch = try std.fmt.parseInt(usize, tail[1], 10);
+            if (batch == 0) return error.InvalidArguments;
+            tail = tail[2..];
+        }
+        const seeds: []const [:0]const u8 = if (tail.len == 0) &.{ "1", "42", "9001" } else tail;
+        for (seeds) |value| {
+            const seed = try std.fmt.parseInt(u64, value, 0);
+            var twin = try ui.twin.Twin.init(a, project.model, args[1], engine.apiEngine(), pixels);
             defer twin.deinit();
-            errdefer err.print("{s}: seed {d}, step {d}, op {d}, node {d} ({s})\n", .{
-                args[1], seed, twin.steps, twin.last_operation, twin.last_node, twin.incremental.nodes[twin.last_node].p.name,
+            twin.batch = batch;
+            errdefer err.print("{s}: seed {d}, step {d}, op {d}, node {d}\n", .{
+                args[1], seed, twin.steps, twin.last_operation, twin.last_node,
             }) catch {};
             try twin.check();
             var random = std.Random.DefaultPrng.init(seed);
-            for (0..steps) |_| try twin.step(random.random());
-            try out.print("{s}: seed {d}, {d} identical steps ({d} patched, {d} rebuilt)\n  applied:", .{
-                args[1], seed, steps, twin.cache.patches, twin.cache.rebuilds,
-            });
-            for (twin.applied, 0..) |hits, op| {
-                if (hits != 0) try out.print(" {d}={d}", .{ op, hits });
+            for (0..steps) |_| {
+                try twin.step(random.random());
+                _ = engine.takeUploads();
             }
-            try out.writeByte('\n');
+            try twin.check();
+            _ = engine.takeUploads();
+            try out.print("{s}: seed {d}, {d} identical writes in batches of {d} ({d} patched, {d} rebuilt)\n", .{
+                args[1], seed, steps, batch, twin.cache.patches, twin.cache.rebuilds,
+            });
         }
         return 0;
     }
-
     if (args.len > 7) return error.UnknownOption;
     const frames = if (args.len == 7) try std.fmt.parseInt(usize, args[6], 10) else 2000;
     if (frames == 0) return error.InvalidFrames;
-    var tree = try ui.tree.Tree.init(a, loaded.model, args[1], adapter.engine());
-    defer tree.deinit();
-    var cache = ui.emit.Cache.init(a);
-    defer cache.deinit();
-    const view = ui.layout.defaultView(&tree, pixels);
-    const target = tree.find(args[5]) orelse blk: {
+    const options: ui.host.Options = .{ .pixels = pixels, .engine = engine.apiEngine() };
+    var screen = try project.create(a, args[1], options);
+    defer screen.deinit();
+    const target = screen.runtime.find(args[5]) orelse blk: {
         const dot = std.mem.lastIndexOfScalar(u8, args[5], '.') orelse return error.UnknownTextNode;
-        const scope = tree.find(args[5][0..dot]) orelse return error.UnknownTextNode;
-        const address = tree.exposure(scope, args[5][dot + 1 ..]) orelse return error.UnknownTextNode;
+        const scope = screen.runtime.find(args[5][0..dot]) orelse return error.UnknownTextNode;
+        const address = screen.runtime.exposure(scope, args[5][dot + 1 ..]) orelse return error.UnknownTextNode;
         if (address.prop != .text) return error.UnknownTextNode;
         break :blk address.id;
     };
+    const body_style = (screen.runtime.readNode(target).?.p.text orelse return error.UnknownTextNode).style;
 
-    var same_buf: [64][16]u8 = undefined;
-    var vary_buf: [64][16]u8 = undefined;
-    var same: [64][]const u8 = undefined;
-    var vary: [64][]const u8 = undefined;
-    for (0..64) |j| {
-        same[j] = try std.fmt.bufPrint(&same_buf[j], "{d},{d:0>3}", .{ 10 + j * 37 / 1000, (j * 37) % 1000 });
-        vary[j] = try std.fmt.bufPrint(&vary_buf[j], "{d}", .{std.math.pow(u64, 7, j % 12 + 1)});
-    }
-    for (same ++ vary ++ vary ++ same) |value| try frame(&tree, &cache, target, value, view);
-    try out.print("{s}: {d} nodes, {d} frames per case\n", .{ args[1], tree.nodes.len, frames });
+    const list = try listBlob(a, body_style);
+    defer a.free(list);
+    var list_project = try ui.Project.load(a, list);
+    defer list_project.deinit();
+    var rows = try list_project.create(a, "List", options);
+    defer rows.deinit();
+    var ids: [50]ui.host.Id = undefined;
+    for (&ids) |*id| id.* = try rows.addItem(1, "Row");
 
-    for (0..3) |_| {
-        try ui.layout.full(&tree, view);
-        _ = try cache.get(&tree);
-    }
-    const state = findSwitch(&tree);
-    const visible = tree.nodes[target].p.visible;
-    const cases = [_][]const u8{
-        "text set, same length", "text set, varying length", "unchanged",         "full layout only",
-        "full emit only",        "state switch",             "visibility toggle", "paint transform",
+    var large_rows = try list_project.create(a, "List", .{
+        .pixels = pixels,
+        .engine = options.engine,
+        .max_nodes = 2 + 500 * 11,
+    });
+    defer large_rows.deinit();
+    for (0..500) |_| _ = try large_rows.addItem(1, "Row");
+    _ = try rows.frame();
+    _ = try large_rows.frame();
+    _ = try screen.frame();
+
+    var bench: Bench = .{
+        .screen = &screen,
+        .list = &rows,
+        .large_list = &large_rows,
+        .target = target,
+        .ids = ids,
+        .scroll_distance = @max(0, (try large_rows.read(1)).rect.h - (try large_rows.read(0)).rect.h),
     };
-    if (state) |change| {
-        try out.print("  state target {s}.{s} ({s} / {s})\n", .{
-            tree.nodes[change.id].p.name, change.category.name, change.category.states[0].name, change.category.states[1].name,
+    try out.print("{s}, {d} frames per sample, 7 samples, ReleaseFast\n", .{ args[1], frames });
+    try out.writeAll("List workloads: 11 nodes per row, default cap for 50 rows, 5502-node cap for 500 rows\n");
+    for (std.enums.values(Bench.Case)) |case| {
+        const full_scroll = case == .scroll_500_full;
+        const sample_frames = if (full_scroll) Bench.full_scroll_frames else frames;
+        const scroll_cache = if (bench.scrollList(case)) |scrolled| &scrolled.cache else null;
+        for (0..if (full_scroll) sample_frames else 64) |i| try bench.step(case, i);
+        const patches_before = if (scroll_cache) |cache| cache.patches else 0;
+        const rebuilds_before = if (scroll_cache) |cache| cache.rebuilds else 0;
+        var elapsed: [7]f64 = undefined;
+        var growth: usize = 0;
+        bench.uploads = 0;
+        for (&elapsed, 0..) |*result, sample| {
+            count.growth = 0;
+            const start = Io.Timestamp.now(io, .awake);
+            for (0..sample_frames) |i| try bench.step(case, i);
+            const ns: f64 = @floatFromInt(start.durationTo(Io.Timestamp.now(io, .awake)).toNanoseconds());
+            result.* = ns / @as(f64, @floatFromInt(sample_frames)) / 1000;
+            growth += count.growth;
+            if (full_scroll and sample == 0) {
+                try out.print("500-row second end-to-end scroll ({d} frames): {d} bytes, {d} uploads\n", .{
+                    sample_frames, count.growth, bench.uploads,
+                });
+            }
+        }
+        std.mem.sort(f64, &elapsed, {}, std.sort.asc(f64));
+        try out.print("{s}: {d:.3} us/frame, {d:.3} bytes/frame ({d} counted bytes)", .{
+            @tagName(case),                                                                         elapsed[elapsed.len / 2],
+            @as(f64, @floatFromInt(growth)) / @as(f64, @floatFromInt(sample_frames * elapsed.len)), growth,
         });
-    }
-    for (cases, 0..) |name, i| {
-        switch (i) {
-            5 => if (state) |change| {
-                for (0..4) |f| try stateFrame(&tree, &cache, view, change, f);
-            } else {
-                try out.writeAll("  state switch               no node with two states\n");
-                continue;
-            },
-            6 => for (0..4) |f| try visibilityFrame(&tree, &cache, view, target, visible, f),
-            7 => {
-                try tree.set(target, .visible, visible);
-                for (0..4) |f| try paintFrame(&tree, &cache, view, target, f);
-            },
-            else => {},
+        if (scroll_cache) |cache| {
+            try out.print(", {d} patches, {d} rebuilds, {d} uploads", .{
+                cache.patches - patches_before, cache.rebuilds - rebuilds_before, bench.uploads,
+            });
         }
-        count.growth = 0;
-        const start = Io.Timestamp.now(io, .awake);
-        switch (i) {
-            0 => for (0..frames) |f| try frame(&tree, &cache, target, same[f & 63], view),
-            1 => for (0..frames) |f| try frame(&tree, &cache, target, vary[f & 63], view),
-            2 => {
-                const last = vary[(frames - 1) & 63];
-                for (0..frames) |_| try frame(&tree, &cache, target, last, view);
-            },
-            3 => for (0..frames) |_| try ui.layout.full(&tree, view),
-            4 => for (0..frames) |_| {
-                cache.invalidate();
-                const result = try cache.get(&tree);
-                std.mem.doNotOptimizeAway(result.list.commands.len);
-            },
-            5 => for (0..frames) |f| try stateFrame(&tree, &cache, view, state.?, f),
-            6 => for (0..frames) |f| try visibilityFrame(&tree, &cache, view, target, visible, f),
-            7 => for (0..frames) |f| try paintFrame(&tree, &cache, view, target, f),
-            else => unreachable,
-        }
-        const ns = start.untilNow(io, .awake).toNanoseconds();
-        const per_frame = @as(f64, @floatFromInt(ns)) / 1000 / @as(f64, @floatFromInt(frames));
-        const bytes_per_frame = @as(f64, @floatFromInt(count.growth)) / @as(f64, @floatFromInt(frames));
-        try out.print("  {s:<26} {d:>8.3} us/frame   {d:.3} bytes/frame ({d} total)\n", .{ name, per_frame, bytes_per_frame, count.growth });
-        if (count.growth != 0) return error.AllocatedInSteadyState;
+        try out.writeByte('\n');
+        if (full_scroll and (growth != 0 or bench.uploads != 0)) return error.WarmScrollGrowth;
     }
     return 0;
 }
 
-fn frame(t: *ui.tree.Tree, cache: *ui.emit.Cache, id: ui.tree.Id, value: []const u8, view: ui.tree.Tree.View) !void {
-    try t.set(id, .text, .{ .literal = value });
-    try renderFrame(t, cache, view);
-}
+const Bench = struct {
+    screen: *ui.Screen,
+    list: *ui.Screen,
+    large_list: *ui.Screen,
+    target: ui.host.Id,
+    ids: [50]ui.host.Id,
+    scroll_distance: f32,
+    uploads: usize = 0,
 
-const StateSwitch = struct { id: ui.tree.Id, category: ui.schema.Category };
+    const full_scroll_frames = 501;
+    const Case = enum { text_change, scroll_50_rows, scroll_500_rows, scroll_500_full, rebuild_50_rows, paint_transform };
 
-fn findSwitch(t: *const ui.tree.Tree) ?StateSwitch {
-    for (t.nodes, 0..) |n, i| {
-        const doc = n.state_doc orelse continue;
-        for (t.model.documents[doc].states) |category| {
-            if (category.states.len >= 2) return .{ .id = @intCast(i), .category = category };
+    fn scrollList(b: *Bench, case: Case) ?*ui.Screen {
+        return switch (case) {
+            .scroll_50_rows => b.list,
+            .scroll_500_rows, .scroll_500_full => b.large_list,
+            else => null,
+        };
+    }
+
+    fn step(b: *Bench, case: Case, i: usize) !void {
+        const phase: f32 = @floatFromInt(i % 32);
+        switch (case) {
+            .text_change => {
+                var buffer: [8]u8 = undefined;
+                const bytes = try std.fmt.bufPrint(&buffer, "{d}", .{10_000 + i % 32});
+                try b.screen.node(b.target).set(.text, .{ .literal = bytes });
+                std.mem.doNotOptimizeAway((try b.screen.frame()).list.commands.len);
+            },
+            .scroll_50_rows, .scroll_500_rows, .scroll_500_full => {
+                const list = b.scrollList(case).?;
+                const offset = if (case == .scroll_500_full)
+                    b.scroll_distance * (@as(f32, @floatFromInt(i)) / (full_scroll_frames - 1))
+                else
+                    phase;
+                try list.node(1).setPositionOffset(.{ 0, -offset });
+                const frame = try list.frame();
+                if (frame.relayout) return error.ScrollRelayout;
+                b.uploads += frame.uploads.len;
+                std.mem.doNotOptimizeAway(frame.list.commands.len);
+            },
+            .rebuild_50_rows => {
+                for (b.ids) |id| try b.list.removeItem(id);
+                for (&b.ids) |*id| id.* = try b.list.addItem(1, "Row");
+                std.mem.doNotOptimizeAway((try b.list.frame()).list.commands.len);
+            },
+            .paint_transform => {
+                try b.screen.node(b.target).setPaintTransform(.{ .dx = phase / 4, .sx = 0.95 });
+                const frame = try b.screen.frame();
+                if (frame.relayout) return error.PaintRelayout;
+                std.mem.doNotOptimizeAway(frame.list.commands.len);
+            },
         }
     }
-    return null;
+};
+
+fn listBlob(a: Allocator, style: []const u8) ![]align(8) u8 {
+    return ui.uib.write(a, .{
+        .textures = &.{
+            .{ .path = "frame.png", .width = 24, .height = 24 },
+            .{ .path = "icon.png", .width = 36, .height = 36 },
+        },
+        .documents = &.{
+            .{ .name = "List", .kind = .screen, .root = 0, .base = null, .canvas = .{ 270, 480 }, .exposes = &.{}, .states = &.{}, .behaviors = &.{} },
+            .{ .name = "Row", .kind = .component, .root = 2, .base = null, .canvas = null, .exposes = &.{}, .states = &.{}, .behaviors = &.{} },
+        },
+        .nodes = &.{
+            .{ .end = 2, .component = null, .local = .{ .name = "Viewport", .clip = true } },
+            .{ .end = 2, .component = null, .local = .{ .name = "List", .size = .{ .w = .fill, .h = .{ .fit = 0 } }, .layout = .{ .column = .{ .gap = 4 } } } },
+            .{ .end = 13, .component = null, .local = .{
+                .name = "Row",
+                .size = .{ .w = .fill, .h = .{ .px = 52 } },
+                .nine = .{ .tex = "frame.png", .border = 6 },
+                .padding = .{ 8, 6 },
+                .layout = .{ .row = .{ .gap = 8, .align_cross = .center } },
+            } },
+            .{ .end = 6, .component = null, .local = .{ .name = "IconFrame", .size = px(40, 40), .nine = .{ .tex = "frame.png", .border = 4 } } },
+            .{ .end = 5, .component = null, .local = .{ .name = "Icon", .offset = .{ 2, 2 }, .size = px(36, 36), .sprite = .{ .tex = "icon.png" } } },
+            .{ .end = 6, .component = null, .local = .{ .name = "Badge", .offset = .{ 27, 27 }, .size = px(12, 12), .sprite = .{ .tex = "icon.png" } } },
+            .{ .end = 9, .component = null, .local = .{
+                .name = "Description",
+                .size = .{ .w = .fill, .h = .{ .fit = 0 } },
+                .layout = .{ .column = .{} },
+            } },
+            .{ .end = 8, .component = null, .local = .{
+                .name = "Title",
+                .size = .{ .w = .fill, .h = .{ .fit = 0 } },
+                .text = .{ .style = style, .str = .{ .literal = "Iron ring" }, .wrap = .none },
+            } },
+            .{ .end = 9, .component = null, .local = .{
+                .name = "Detail",
+                .size = .{ .w = .fill, .h = .{ .fit = 0 } },
+                .text = .{ .style = style, .str = .{ .literal = "+5 defence" }, .wrap = .none },
+            } },
+            .{ .end = 12, .component = null, .local = .{ .name = "Button", .size = px(86, 32), .nine = .{ .tex = "frame.png", .border = 6 } } },
+            .{ .end = 11, .component = null, .local = .{ .name = "Coin", .offset = .{ 5, 8 }, .size = px(16, 16), .sprite = .{ .tex = "icon.png" } } },
+            .{ .end = 12, .component = null, .local = .{
+                .name = "Price",
+                .offset = .{ 24, 0 },
+                .size = px(55, 32),
+                .text = .{ .style = style, .str = .{ .literal = "120" }, .halign = .center, .valign = .center, .wrap = .none },
+            } },
+            .{ .end = 13, .component = null, .local = .{
+                .name = "Divider",
+                .size = .{ .w = .fill, .h = .{ .px = 1 } },
+                .anchor = .bottom_start,
+                .ignore_layout = true,
+                .sprite = .{ .tex = "frame.png" },
+            } },
+        },
+    });
 }
 
-fn stateFrame(t: *ui.tree.Tree, cache: *ui.emit.Cache, view: ui.tree.Tree.View, change: StateSwitch, f: usize) !void {
-    try t.setState(change.id, change.category.name, change.category.states[f & 1].name);
-    try renderFrame(t, cache, view);
-}
-
-fn visibilityFrame(t: *ui.tree.Tree, cache: *ui.emit.Cache, view: ui.tree.Tree.View, id: ui.tree.Id, visible: bool, f: usize) !void {
-    try t.set(id, .visible, if (f & 1 == 0) !visible else visible);
-    try renderFrame(t, cache, view);
-}
-
-fn paintFrame(t: *ui.tree.Tree, cache: *ui.emit.Cache, view: ui.tree.Tree.View, id: ui.tree.Id, f: usize) !void {
-    try t.setPaintTransform(id, if (f & 1 == 0) .{ .sx = 1.25, .sy = 1.25, .dx = 3 } else .{});
-    try renderFrame(t, cache, view);
-}
-
-fn renderFrame(t: *ui.tree.Tree, cache: *ui.emit.Cache, view: ui.tree.Tree.View) !void {
-    _ = try ui.layout.ensure(t, view);
-    const result = try cache.get(t);
-    std.mem.doNotOptimizeAway(result.list.commands.len);
+fn px(w: f32, h: f32) ui.schema.Size {
+    return .{ .w = .{ .px = w }, .h = .{ .px = h } };
 }
 
 fn measureLoad(init: std.process.Init, file: []const u8, out: *Io.Writer) !void {

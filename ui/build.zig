@@ -12,15 +12,12 @@ pub fn build(b: *std.Build) void {
     });
     const renderer_enabled = b.option(bool, "renderer", "Build the raylib backend, ui-shot and the text demo") orelse b.isRoot();
     const text_engine = addText(b, target, optimize, ui, renderer_enabled);
-    // U2 runtime and interim BMFont adapter.
-    const bmfont = addBmfont(b, ui, gabkit.module("gk_gum"), true);
     const renderer = if (renderer_enabled) addRenderer(b, ui) else null;
     if (!b.isRoot()) return;
 
     const tests = b.step("test", "Run UI format, bake, runtime and importer tests");
     if (text_engine) |step| tests.dependOn(step);
     tests.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = ui })).step);
-    tests.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = bmfont })).step);
     const bake = tool(b, ui, "ui-bake", "tools/bake.zig");
     b.installArtifact(bake);
 
@@ -29,7 +26,7 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(importer);
     tests.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = importer.root_module })).step);
 
-    // U2 runtime tools. Benchmarks share a fixed ReleaseFast build.
+    // Benchmarks share a fixed ReleaseFast build.
     const fast_gabkit = b.dependency("gabkit", .{ .target = target, .optimize = .ReleaseFast });
     const fast_ui = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
@@ -37,17 +34,43 @@ pub fn build(b: *std.Build) void {
         .optimize = .ReleaseFast,
         .imports = &.{.{ .name = "gk_hash", .module = fast_gabkit.module("gk_hash") }},
     });
+    fast_ui.addImport("gk_ui_text_api", b.modules.get("gk_ui_text_api").?);
+    if (b.modules.get("gk_ui_text")) |shaped| addHostTools(b, tests, bake, ui, fast_ui, shaped, renderer);
+}
+
+fn addHostTools(b: *std.Build, tests: *std.Build.Step, bake: *std.Build.Step.Compile, ui: *std.Build.Module, fast_ui: *std.Build.Module, shaped: *std.Build.Module, renderer: ?*std.Build.Module) void {
+    const fast_text = b.createModule(textOptions(b, fast_ui.resolved_target.?, .ReleaseFast, shaped.import_table.get("gk_ui_text_api").?, shaped.import_table.get("text_native").?));
     const bench = tool(b, fast_ui, "ui-bench", "tools/bench.zig");
-    bench.root_module.addImport("gk_ui_bmfont", addBmfont(b, fast_ui, fast_gabkit.module("gk_gum"), false));
+    bench.root_module.addImport("gk_ui_text", fast_text);
     b.installArtifact(bench);
     const bench_run = b.addRunArtifact(bench);
     bench_run.addPassthruArgs();
     b.step("bench", "Run the UI benchmark or twin check").dependOn(&bench_run.step);
 
+    const fixture = b.addRunArtifact(bake);
+    fixture.addDirectoryArg(b.path("tools/testdata/host"));
+    for ([_][]const u8{ "Alias.ui.zon", "List.ui.zon", "Row.ui.zon" }) |file|
+        fixture.addFileInput(b.path(b.fmt("tools/testdata/host/{s}", .{file})));
+    fixture.addArg("-o");
+    const fixture_blob = fixture.addOutputFileArg("host.uib");
+    fixture.addArg("--emit-zig");
+    const fixture_bindings = fixture.addOutputFileArg("host_bindings.zig");
+    fixture.addArg("--fonts");
+    fixture.addFileArg(b.path("tools/testdata/host/fonts.zon"));
+    const example = b.createModule(.{
+        .root_source_file = b.path("tools/host_test.zig"),
+        .target = ui.resolved_target.?,
+        .optimize = ui.optimize.?,
+        .imports = &.{ .{ .name = "gk_ui", .module = ui }, .{ .name = "gk_ui_text", .module = shaped } },
+    });
+    example.addAnonymousImport("host.uib", .{ .root_source_file = fixture_blob });
+    example.addAnonymousImport("host.fonts.zon", .{ .root_source_file = fixture_blob.dirname().path(b, "host.uib.fonts.zon") });
+    example.addAnonymousImport("host_bindings", .{ .root_source_file = fixture_bindings, .imports = &.{.{ .name = "gk_ui", .module = ui }} });
+    tests.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = example })).step);
     if (renderer) |render| {
         const shot = tool(b, ui, "ui-shot", "tools/shot.zig");
         shot.root_module.addImport("gk_ui_raylib", render);
-        shot.root_module.addImport("gk_ui_bmfont", bmfont);
+        shot.root_module.addImport("gk_ui_text", shaped);
         b.installArtifact(shot);
         const run = b.addRunArtifact(shot);
         run.addPassthruArgs();
@@ -347,18 +370,6 @@ fn addTextDemo(b: *std.Build, engine: *std.Build.Module) void {
 }
 // ── End U3 text ──────────────────────────────────────────────────────────
 
-fn addBmfont(b: *std.Build, ui: *std.Build.Module, gum: *std.Build.Module, publish: bool) *std.Build.Module {
-    const options: std.Build.Module.CreateOptions = .{
-        .root_source_file = b.path("src/text_bmfont.zig"),
-        .target = ui.resolved_target.?,
-        .optimize = ui.optimize.?,
-    };
-    const bmfont = if (publish) b.addModule("gk_ui_bmfont", options) else b.createModule(options);
-    bmfont.addImport("gk_ui", ui);
-    bmfont.addImport("gk_gum", gum);
-    return bmfont;
-}
-
 fn addRenderer(b: *std.Build, ui: *std.Build.Module) ?*std.Build.Module {
     const raylib = b.lazyDependency("raylib", .{
         .target = ui.resolved_target.?,
@@ -393,10 +404,16 @@ fn addRenderer(b: *std.Build, ui: *std.Build.Module) ?*std.Build.Module {
     const c = translate.createModule();
     c.linkLibrary(lib);
     if (ui.resolved_target.?.result.os.tag == .linux) c.addLibraryPath(b.path("artifacts/syslibs"));
-    return b.addModule("gk_ui_raylib", .{
+    const render = b.addModule("gk_ui_raylib", .{
         .root_source_file = b.path("render/renderer.zig"),
         .target = ui.resolved_target.?,
         .optimize = ui.optimize.?,
         .imports = &.{ .{ .name = "gk_ui", .module = ui }, .{ .name = "rl", .module = c } },
     });
+    if (ui.resolved_target.?.result.os.tag == .linux) {
+        render.addIncludePath(raylib.path("src"));
+        render.addCSourceFile(.{ .file = b.path("tools/text_demo_context.c") });
+        render.linkSystemLibrary("dl", .{});
+    }
+    return render;
 }
