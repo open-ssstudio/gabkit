@@ -101,6 +101,10 @@ pub fn main() !void {
     var argv = [_][*c]u8{&name};
     const result = host.app.Callbacks(Game).run(1, &argv);
     if (Game.pre_init_ran and !Game.game_initialized and result != 0) {
+        // The failed run wrote last.txt; a second init rotates it to previous.txt, where pending() reads.
+        const config = Game.config;
+        try host.crash.init(config.org, config.app_name orelse config.title, config.app_version);
+        defer host.crash.deinit();
         var buf: [host.crash.max_report_bytes]u8 = undefined;
         if (host.crash.pending(&buf)) |report| {
             for ([_][]const u8{ "GpuUnavailable", "SwapchainInit" }) |reason| {
