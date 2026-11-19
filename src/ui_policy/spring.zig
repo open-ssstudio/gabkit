@@ -87,16 +87,10 @@ pub const Bank = struct {
             self.rows.items(.velocity)[index] == 0;
     }
 
-    fn snapRow(self: *Bank, index: usize) void {
-        const rows = self.rows.slice();
-        snapToRest(&rows.items(.value)[index], &rows.items(.velocity)[index], rows.items(.target)[index]);
-    }
-
     pub fn setTarget(self: *Bank, handle: Handle, target: f32) !void {
         const index = try self.handles.get(handle);
         if (!std.math.isFinite(target)) return error.InvalidSpring;
         self.rows.items(.target)[index] = target;
-        self.snapRow(index);
     }
 
     /// Displaces the current value and applies the supplied tuning.
@@ -105,7 +99,6 @@ pub const Bank = struct {
         if (!std.math.isFinite(displacement) or !params.valid()) return error.InvalidSpring;
         self.rows.items(.value)[index] += displacement;
         self.rows.items(.params)[index] = params;
-        self.snapRow(index);
     }
 
     /// Adds to velocity without displacing the current value.
@@ -113,7 +106,6 @@ pub const Bank = struct {
         const index = try self.handles.get(handle);
         if (!std.math.isFinite(velocity)) return error.InvalidSpring;
         self.rows.items(.velocity)[index] += velocity;
-        self.snapRow(index);
     }
 
     pub fn step(self: *Bank, dt: f32) void {
@@ -218,6 +210,9 @@ test "spring rest requires both a small offset and small velocity" {
 
     try bank.setTarget(offset, rest_offset);
     try bank.impulse(speed, rest_velocity);
+    try std.testing.expect(!(try bank.settled(offset)));
+    try std.testing.expect(!(try bank.settled(speed)));
+    bank.step(1.0 / 60.0);
     try std.testing.expect(try bank.settled(offset));
     try std.testing.expectEqual(rest_offset, try bank.value(offset));
     try std.testing.expect(try bank.settled(speed));
@@ -234,4 +229,19 @@ test "spring rest requires both a small offset and small velocity" {
     try std.testing.expect(try bank.settled(speed));
     try std.testing.expectEqual(@as(f32, 0), try bank.value(speed));
     try std.testing.expect(!bank.moving());
+}
+
+test "a tiny pull displaces a resting spring until it steps" {
+    const allocator = std.testing.allocator;
+    var bank = try Bank.init(allocator, 1);
+    defer bank.deinit(allocator);
+    const handle = try bank.create(0, .{});
+    const displacement = rest_offset / 2;
+    try bank.pull(handle, displacement, .{});
+    try std.testing.expectEqual(displacement, try bank.value(handle));
+    try std.testing.expect(bank.moving());
+
+    bank.step(1.0 / 60.0);
+    try std.testing.expectEqual(@as(f32, 0), try bank.value(handle));
+    try std.testing.expect(try bank.settled(handle));
 }
