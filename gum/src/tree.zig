@@ -95,6 +95,9 @@ pub const Node = struct {
     /// This element's own instances, in declaration order (independent of re-parenting).
     insts: []*Node = &.{},
     p: Props = .{},
+    /// Storage `p.text` points into after a host write, reused while it fits and grown by doubling, so a label that
+    /// changes every frame does not grow the tree's arena without bound.
+    text_buf: []u8 = &.{},
     // layout results, relative to the parent's top-left corner
     x: f32 = 0,
     y: f32 = 0,
@@ -114,12 +117,17 @@ pub const LayoutKey = struct {
     }
 };
 
-/// Revisions come from one process-wide counter, so two trees never share one and a cache can follow a host that
-/// switches trees.
-var next_rev: std.atomic.Value(u64) = .init(1);
+/// A revision is `tree id << 32 | per-tree counter`. Tree ids come from one process-wide counter, so two trees never
+/// share a revision and a cache can follow a host that switches trees. The counter is 32-bit because armeabi-v7a
+/// has no 64-bit atomic read-modify-write.
+var next_tree: std.atomic.Value(u32) = .init(1);
 
-fn nextRev() u64 {
-    return next_rev.fetchAdd(1, .monotonic);
+fn firstRev() u64 {
+    return @as(u64, next_tree.fetchAdd(1, .monotonic)) << 32;
+}
+
+fn bumpRev(rev: u64) u64 {
+    return (rev & ~@as(u64, 0xFFFF_FFFF)) | @as(u32, @truncate(rev)) +% 1;
 }
 
 pub const Tree = struct {
@@ -131,6 +139,8 @@ pub const Tree = struct {
     root: *Node,
     tex_index: std.StringHashMapUnmanaged(u32) = .empty,
     font_index: std.StringHashMapUnmanaged(u32) = .empty,
+    /// Interned string property values (`storeStr`).
+    strings: std.StringHashMapUnmanaged(void) = .empty,
     nodes: u32 = 0,
     depth: u16 = 0,
     state_depth: u8 = 0,
@@ -139,6 +149,11 @@ pub const Tree = struct {
     rev: u64,
     /// Set by `layout.layout`; null until the first layout.
     layout_key: ?LayoutKey = null,
+    /// Text raster scale `k` (`setTextScale`): glyphs are drawn from FontCache pages rasterized at `k` times the
+    /// drawn size. 1 draws the regular pages.
+    text_scale: f32 = 1,
+    /// Camera zoom the host draws at (`setZoom`). It only decides how text snaps to screen pixels.
+    zoom: f32 = 1,
 
     const max_nodes = 1 << 20;
     const max_depth = 256;
@@ -149,21 +164,43 @@ pub const Tree = struct {
     pub fn init(gpa: Allocator, d: *const data.Data, element: []const u8) Error!*Tree {
         const t = try gpa.create(Tree);
         errdefer gpa.destroy(t);
-        t.* = .{ .gpa = gpa, .data = d, .arena = .init(gpa), .scratch = .init(gpa), .root = undefined, .rev = nextRev() };
+        t.* = .{ .gpa = gpa, .data = d, .arena = .init(gpa), .scratch = .init(gpa), .root = undefined, .rev = firstRev() };
         errdefer t.arena.deinit();
         errdefer t.scratch.deinit();
         const ei = d.findElement(element) orelse return error.UnknownElement;
         const a = t.arena.allocator();
         for (d.textures, 0..) |tx, i| try t.tex_index.put(a, tx.path, @intCast(i));
         for (d.fonts, 0..) |f, i| try t.font_index.put(a, f.name, @intCast(i));
-        t.root = try t.instantiate(ei, element);
+        t.root = try t.instantiate(ei, d.elements[ei].name); // the baked name: `element` is the caller's
         return t;
     }
 
     /// Marks the tree changed. `set`, `setState` and `setEnabled` call it; call it after writing `Node.p`
     /// directly, then lay out again before emitting.
     pub fn touch(t: *Tree) void {
-        t.rev = nextRev();
+        t.rev = bumpRev(t.rev);
+    }
+
+    /// Sets the text raster scale, Gum's oversampling ratio (`TextRuntime.RegenerateOversampledFont`): a text
+    /// draws from the FontCache page rasterized at `FontSize * max(1, FontScale * k)`, shrunk back by
+    /// `OversampleCompensationScale`, and falls back to its regular page when the bake has no such size. Layout
+    /// does not change: Gum measures against the regular page at the nominal scale. 1 turns it off. The value must
+    /// be finite and positive (anything else is ignored). An unchanged value keeps the revision.
+    pub fn setTextScale(t: *Tree, k: f32) void {
+        std.debug.assert(std.math.isFinite(k) and k > 0);
+        if (!std.math.isFinite(k) or k <= 0 or t.text_scale == k) return;
+        t.text_scale = k;
+        t.touch();
+    }
+
+    /// Sets the camera zoom the draw list is emitted for: Gum's glyph placement snaps to screen pixels at the
+    /// zoom (`BitmapFont.DrawTextLines`). Must be finite and positive (anything else is ignored). An unchanged
+    /// value keeps the revision.
+    pub fn setZoom(t: *Tree, z: f32) void {
+        std.debug.assert(std.math.isFinite(z) and z > 0);
+        if (!std.math.isFinite(z) or z <= 0 or t.zoom == z) return;
+        t.zoom = z;
+        t.touch();
     }
 
     /// True when the last layout used the current revision (no change since).
@@ -190,15 +227,35 @@ pub const Tree = struct {
         n.* = .{ .name = name, .elem = ei, .kind = el.root_kind };
         n.is_screen = isScreen(t.data, ei);
         if (n.is_screen) n.p = .{ .wu = 2, .hu = 2 };
-        n.insts = try a.alloc(*Node, el.instances.len);
-        for (el.instances, 0..) |inst, i| {
-            const c = try t.instantiate(inst.base, inst.name);
-            c.parent = n;
-            n.insts[i] = c;
-            try n.children.append(a, c);
-        }
+        // A derived component also gets its base components' instances, base-most first, as Gum creates them
+        // (a project need not list them with DefinedByBase). An instance the derived file lists again by name keeps
+        // its first position.
+        var count: usize = 0;
+        var e: ?u32 = ei;
+        while (e) |x| : (e = t.data.elements[x].base) count += t.data.elements[x].instances.len;
+        var insts: std.ArrayList(*Node) = try .initCapacity(a, count);
+        try t.instantiateChain(n, ei, &insts);
+        n.insts = insts.items;
         try t.applyDefaults(n, ei);
         return n;
+    }
+
+    fn instantiateChain(t: *Tree, n: *Node, ei: u32, insts: *std.ArrayList(*Node)) Error!void {
+        const el = &t.data.elements[ei];
+        if (el.base) |b| try t.instantiateChain(n, b, insts);
+        const a = t.arena.allocator();
+        for (el.instances) |inst| {
+            if (findIn(insts.items, inst.name) != null) continue;
+            const c = try t.instantiate(inst.base, inst.name);
+            c.parent = n;
+            insts.appendAssumeCapacity(c);
+            try n.children.append(a, c);
+        }
+    }
+
+    fn findIn(nodes: []const *Node, name: []const u8) ?*Node {
+        for (nodes) |c| if (std.mem.eql(u8, c.name, name)) return c;
+        return null;
     }
 
     fn isScreen(d: *const data.Data, ei: u32) bool {
@@ -212,8 +269,7 @@ pub const Tree = struct {
     }
 
     fn findInst(n: *Node, name: []const u8) ?*Node {
-        for (n.insts) |c| if (std.mem.eql(u8, c.name, name)) return c;
-        return null;
+        return findIn(n.insts, name);
     }
 
     /// Finds a descendant instance by a dotted path of instance names ("Row.Badge1"), or the root for "".
@@ -237,6 +293,7 @@ pub const Tree = struct {
         const np = if (parent_name.len == 0) n else findInst(n, parent_name) orelse return error.UnknownInstance;
         var up: ?*Node = np;
         while (up) |a| : (up = a.parent) if (a == child) return error.Cyclic;
+        if (child.parent == np) return; // Gum's Parent setter ignores the same parent: no touch, order kept
         t.touch();
         if (child.parent) |op| {
             for (op.children.items, 0..) |c, i| if (c == child) {
@@ -291,9 +348,11 @@ pub const Tree = struct {
 
     /// Sets a variable by name, as `GraphicalUiElement.SetProperty`: exposed names forward to the instance they
     /// expose, `Inst.Var` routes to a child, `<Category>State` applies a state, anything else is a property.
+    /// Only a write that changes a value marks the tree changed, so a host may set the same value every frame
+    /// without invalidating the layout or the draw list cache. A string value is copied when stored, so the caller's
+    /// buffer is read during the call only.
     pub fn set(t: *Tree, n: *Node, name: []const u8, value: data.Value) Error!void {
         if (value == .none) return;
-        t.touch();
         if (t.findExposure(n.elem, name)) |x| {
             const c = findInst(n, x.inst) orelse return error.UnknownInstance;
             return t.set(c, x.var_name, value);
@@ -312,7 +371,6 @@ pub const Tree = struct {
 
     /// Applies the state `state` of `category` (empty category: an uncategorized state) to `n`.
     pub fn setState(t: *Tree, n: *Node, category: []const u8, state: []const u8) Error!void {
-        t.touch();
         var saw_cat = false;
         const found = try t.applyCategoryState(n, n.elem, category, state, &saw_cat);
         if (!found) return if (saw_cat) error.UnknownState else error.UnknownCategory;
@@ -337,7 +395,7 @@ pub const Tree = struct {
     /// behavior of the element (`ButtonBehavior` -> `ButtonCategory`). Elements without a matching state are
     /// unaffected, as in Forms.
     pub fn setEnabled(t: *Tree, n: *Node, enabled: bool) Error!void {
-        t.touch();
+        if (n.p.enabled != enabled) t.touch();
         n.p.enabled = enabled;
         const state = if (enabled) "Enabled" else "Disabled";
         var ei: ?u32 = n.elem;
@@ -360,7 +418,7 @@ pub const Tree = struct {
     }
 
     pub fn setString(t: *Tree, n: *Node, name: []const u8, v: []const u8) Error!void {
-        return t.set(n, name, .{ .str = try t.arena.allocator().dupe(u8, v) });
+        return t.set(n, name, .{ .str = v });
     }
 
     fn fl(v: data.Value) Error!f32 {
@@ -387,6 +445,12 @@ pub const Tree = struct {
     }
 
     fn setProp(t: *Tree, n: *Node, prop: data.Prop, v: data.Value) Error!void {
+        const before = n.p;
+        try t.writeProp(n, prop, v);
+        if (!propsEql(&before, &n.p)) t.touch();
+    }
+
+    fn writeProp(t: *Tree, n: *Node, prop: data.Prop, v: data.Value) Error!void {
         const p = &n.p;
         switch (prop) {
             .X => p.x = try fl(v),
@@ -414,8 +478,13 @@ pub const Tree = struct {
             .Alpha => p.a = try chan(v),
             .SourceFile => {
                 const s = try st(v);
-                if (s.len != 0 and !t.tex_index.contains(s)) return error.UnknownTexture;
-                p.source = s;
+                if (s.len == 0) {
+                    p.source = "";
+                } else {
+                    // Point at the texture table's own key, which lives as long as the tree.
+                    const key = t.tex_index.getKeyPtr(s) orelse return error.UnknownTexture;
+                    p.source = key.*;
+                }
             },
             .TextureAddress => p.tex_addr = try u(v),
             .TextureLeft => p.tex_l = try in(v),
@@ -426,14 +495,14 @@ pub const Tree = struct {
             .TextureHeightScale => p.tex_hs = try fl(v),
             .BorderScale => p.border_scale = try fl(v),
             .CustomFrameTextureCoordinateWidth => p.frame_w = try optFl(v),
-            .Text => p.text = try st(v),
-            .Font => p.font = try st(v),
+            .Text => p.text = try t.storeText(n, try st(v)),
+            .Font => p.font = try t.storeStr(p.font, try st(v)),
             .FontSize => p.font_size = try fl(v),
             .FontScale => p.font_scale = try fl(v),
             .IsBold => p.bold = try bo(v),
             .IsItalic => p.italic = try bo(v),
             .UseCustomFont => p.use_custom = try bo(v),
-            .CustomFontFile => p.custom_font = try st(v),
+            .CustomFontFile => p.custom_font = try t.storeStr(p.custom_font, try st(v)),
             .OutlineThickness => p.outline = try in(v),
             .LineHeightMultiplier => p.line_mult = try fl(v),
             .HorizontalAlignment => p.halign = try u(v),
@@ -448,13 +517,73 @@ pub const Tree = struct {
         }
     }
 
+    /// `p.text` for a new value: unchanged when equal, else a copy in the node's reusable buffer. It touches the
+    /// tree itself, because `setProp`'s snapshot of `p.text` aliases the same buffer and cannot see the change.
+    fn storeText(t: *Tree, n: *Node, s: []const u8) Error![]const u8 {
+        if (std.mem.eql(u8, n.p.text, s)) return n.p.text;
+        if (s.len > n.text_buf.len) n.text_buf = try t.arena.allocator().alloc(u8, @max(s.len, 2 * n.text_buf.len, 16));
+        @memcpy(n.text_buf[0..s.len], s);
+        t.touch();
+        return n.text_buf[0..s.len];
+    }
+
+    /// A string property from a small set of values (font names): interned, so a state that toggles between
+    /// two values allocates each once and the host's buffer is never kept.
+    fn storeStr(t: *Tree, old: []const u8, s: []const u8) Error![]const u8 {
+        if (std.mem.eql(u8, old, s)) return old;
+        const a = t.arena.allocator();
+        const e = try t.strings.getOrPut(a, s);
+        if (!e.found_existing) e.key_ptr.* = try a.dupe(u8, s);
+        return e.key_ptr.*;
+    }
+
     /// Resolves the BMFont a text node uses (Gum's font cache naming, `BmfcSave.GetFontCacheFileNameFor`).
     pub fn fontFor(t: *Tree, n: *const Node, buf: []u8) error{ MissingFont, NameTooLong }!*const data.Font {
         const name = fontKey(&n.p, buf) catch return error.NameTooLong;
         const i = t.font_index.get(name) orelse return error.MissingFont;
         return &t.data.fonts[i];
     }
+
+    /// The font a text node draws its glyphs from, with the scale that shrinks it back (Gum's
+    /// `OversampleCompensationScale`). Measurement always uses `fontFor`; this differs from it only while a text
+    /// scale is set and the bake holds the page at the raster size `FontSize * max(1, FontScale * k)`. Without
+    /// that page, and for custom font files, Gum keeps the regular font, and so does this.
+    pub fn rasterFor(t: *Tree, n: *const Node, regular: *const data.Font) Raster {
+        const none: Raster = .{ .font = regular, .comp = 1 };
+        const p = &n.p;
+        if (t.text_scale == 1 or p.use_custom) return none;
+        const raster = p.font_size * @max(@as(f32, 1), p.font_scale * t.text_scale);
+        if (!(raster > 0) or !std.math.isFinite(raster)) return none;
+        // `TextRuntime.OversamplingRegenerateThresholdPixels`: a raster under a pixel above the font size is not worth a new font.
+        if (raster - p.font_size < 1) return none;
+        var q = p.*;
+        q.font_size = raster;
+        var buf: [256]u8 = undefined;
+        const name = fontKey(&q, &buf) catch return none;
+        const i = t.font_index.get(name) orelse return none;
+        return .{ .font = &t.data.fonts[i], .comp = p.font_size / raster };
+    }
 };
+
+/// See `Tree.rasterFor`.
+pub const Raster = struct {
+    font: *const data.Font,
+    /// `FontSize / rasterFontSize`; 1 for the regular font.
+    comp: f32,
+};
+
+/// Field-wise equality, strings by content.
+fn propsEql(a: *const Props, b: *const Props) bool {
+    const info = @typeInfo(Props).@"struct";
+    inline for (info.field_names, info.field_types) |name, F| {
+        const x = @field(a, name);
+        const y = @field(b, name);
+        if (F == []const u8) {
+            if (!std.mem.eql(u8, x, y)) return false;
+        } else if (!std.meta.eql(x, y)) return false;
+    }
+    return true;
+}
 
 fn fmtSize(w: *std.Io.Writer, v: f32) !void {
     // "0.###" invariant format

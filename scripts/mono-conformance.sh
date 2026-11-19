@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Builds libgabkit, the bindings and the Gum tools, then runs the GabKit.Mono conformance app against resss02's Gum project:
+# default = Forge and Shop pixel-identical to Gum's own renders (tolerance 0); --bench = per-frame CPU and allocation of
+# GabKit.Mono vs Gum.MonoGame. With no other args, also runs the snkrx Home screen when gum/artifacts/snkrx/Home.bin exists. Other args pass to the app (see Program.cs), e.g. --gum-project DIR --bin Home.bin --screen Home:540x960:ref.png.
+# Same SDK and state layout as scripts/csharp-smoke.sh (repo-local .NET from the resss02 checkout, NuGet under artifacts/).
+set -euo pipefail
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$root"
+zig="${ZIG:-$HOME/.local/bin/zig}"
+dn="${DOTNET_DIR:-$HOME/ws/idle-001/artifacts/dotnet}"
+[[ -x "$dn/dotnet" ]] || { echo "missing .NET SDK at $dn (set DOTNET_DIR)" >&2; exit 2; }
+
+"$zig" build abi bindings
+(cd gum && "$zig" build -Doptimize=ReleaseSafe)
+
+export DOTNET_ROOT="$dn" DOTNET_CLI_HOME="$root/artifacts/dotnet-home" DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1 \
+  DOTNET_CLI_TELEMETRY_OPTOUT=1 NUGET_PACKAGES="$root/artifacts/packages" \
+  NUGET_HTTP_CACHE_PATH="$root/artifacts/nuget-http-cache"
+export LD_LIBRARY_PATH="$root/zig-out/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+props=(-c Release -p:GabKitBindings="$root/zig-out/bindings" -p:GabKitLib="$root/zig-out/lib")
+proj=mono/GabKit.Mono.Conformance/GabKit.Mono.Conformance.csproj
+"$dn/dotnet" build "$proj" "${props[@]}" -v q --nologo | grep -E "error|Warn|Error" || true
+app=(env "DOTNET_ROOT=$dn" "$dn/dotnet" "$root/artifacts/mono/bin/GabKit.Mono.Conformance/Release/net11.0/GabKit.Mono.Conformance.dll" --repo "$root")
+
+status=0
+"${app[@]}" "$@" || status=1
+
+# The snkrx Home screen (Linear filter, 270x480) when its bake and Gum's reference exist (gum/scripts/snkrx-bake.sh, snkrx-proof.sh).
+snk=gum/artifacts/snkrx-gum/Snapback.Game/Gum
+if [[ $# -eq 0 || "$1" == "--bench" ]] && [[ -f gum/artifacts/snkrx/Home.bin && -f gum/artifacts/snkrx-ref/Home-gum.png ]]; then
+  "${app[@]}" "$@" --out artifacts/mono/conformance-home --gum-project "$snk" --gumx Snapback.gumx --bin gum/artifacts/snkrx/Home.bin \
+    --canvas 270x480 --screen Home:270x480:gum/artifacts/snkrx-ref/Home-gum.png --text-var Profile.LevelText || status=1
+fi
+
+# The same screen zoomed (canvas * zoom), against Gum.MonoGame in-process with Camera.Zoom = zoom and text oversampling from the
+# prebuilt FontCache pages (Home.bin is baked with --text-scale 2 3 2.6666667, gum/scripts/snkrx-bake.sh). Tolerance 0.
+if [[ $# -eq 0 && -f gum/artifacts/snkrx/Home.bin ]]; then
+  zoomed() { # zoom, text scale, [extra app args]
+    local z="$1" k="$2"; shift 2
+    local w h
+    w=$(python3 -c "from fractions import Fraction as F; print(round(270*F('$z')))")
+    h=$(python3 -c "from fractions import Fraction as F; print(round(480*F('$z')))")
+    "${app[@]}" --out "artifacts/mono/conformance-home-z${z//\//_}-k${k//\//_}" --gum-project "$snk" --gumx Snapback.gumx \
+      --bin gum/artifacts/snkrx/Home.bin --canvas 270x480 --screen "Home:${w}x${h}" --zoom "$z" --text-scale "$k" --gum-ref "$@"
+  }
+  zoomed 2 2 || status=1
+  zoomed 3 3 || status=1
+  zoomed 8/3 8/3 || status=1
+  # k=3 at zoom 8/3: Gum swaps the 15px text to its Font40 page itself (15 * 8/3), GabKit draws it from Font45 (missing, regular font).
+  zoomed 8/3 3 --informational || true
+fi
+exit $status

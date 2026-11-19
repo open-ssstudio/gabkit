@@ -1,19 +1,25 @@
 //! gum-bake: Gum project (.gumx + .gucx/.gusx/.gutx) -> baked binary for the runtime.
 //!
-//!   gum-bake <project.gumx | baked.bin> [out.bin] [--root NAME|PREFIX/]... [--dump-layout ELEMENT] [--dump-draw ELEMENT]
+//!   gum-bake <project.gumx | baked.bin> [out.bin] [--root NAME|PREFIX/]... [--text-scale K]...
+//!            [--dump-layout ELEMENT] [--dump-draw ELEMENT]
 //!
 //! * `--root` limits the bake to the named screens/components (a name ending in `/` is a prefix); default is all.
+//! * `--text-scale K` (repeatable) also bakes the FontCache pages at the raster sizes Gum's text oversampling asks for
+//!   at ratio K: `FontSize * max(1, FontScale * K)` for every size and `FontScale` the project uses. Only pages that
+//!   exist in the project are baked (see gum/scripts/snkrx-bake.sh to generate them), and the runtime then draws
+//!   with `Tree.setTextScale(K)` from them, falling back to the regular page where one is missing.
 //! * `--dump-layout E` prints the laid-out tree of element E; `--dump-draw E` prints its draw list as JSON
 //!   (readable by `gum-shot --json`). Both run on the baked data read back from bytes, as a game would load it.
 //! * A `.bin` input skips the bake.
-//! * Unsupported variables are all listed before the bake fails (exit code 1).
+//! * Unsupported variables are all listed before the bake fails (exit code 1). Warnings (variables skipped because
+//!   their instance no longer exists) go to stderr and do not fail the bake.
 
 const std = @import("std");
 const Io = std.Io;
 const gum = @import("gk_gum");
 
 const usage =
-    \\usage: gum-bake <project.gumx | baked.bin> [out.bin] [--root NAME|PREFIX/]... [--dump-layout ELEMENT] [--dump-draw ELEMENT]
+    \\usage: gum-bake <project.gumx | baked.bin> [out.bin] [--root NAME|PREFIX/]... [--text-scale K]... [--dump-layout ELEMENT] [--dump-draw ELEMENT]
     \\
 ;
 
@@ -21,8 +27,9 @@ pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     var out_buf: [8192]u8 = undefined;
     var err_buf: [2048]u8 = undefined;
-    var out = Io.File.stdout().writer(init.io, &out_buf);
-    var errw = Io.File.stderr().writer(init.io, &err_buf);
+    // streaming: a positional writer would write at offset 0 of a file stdout is redirected to (appending logs)
+    var out = Io.File.stdout().writerStreaming(init.io, &out_buf);
+    var errw = Io.File.stderr().writerStreaming(init.io, &err_buf);
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const code = run(gpa, init.io, args[1..], &out.interface, &errw.interface) catch |e| blk: {
         errw.interface.print("error: {s}\n", .{@errorName(e)}) catch {};
@@ -43,6 +50,7 @@ fn run(gpa: std.mem.Allocator, io: Io, args: []const [:0]const u8, out: *Io.Writ
     var dump_layout: ?[]const u8 = null;
     var dump_draw: ?[]const u8 = null;
     var roots: std.ArrayList([]const u8) = .empty;
+    var text_scales: std.ArrayList(f32) = .empty;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a: []const u8 = args[i];
@@ -55,6 +63,13 @@ fn run(gpa: std.mem.Allocator, io: Io, args: []const [:0]const u8, out: *Io.Writ
             const v: []const u8 = args[i];
             if (std.mem.eql(u8, a, "--root")) {
                 try roots.append(arena, v);
+            } else if (std.mem.eql(u8, a, "--text-scale")) {
+                const k = std.fmt.parseFloat(f32, v) catch 0;
+                if (!(k > 0) or !std.math.isFinite(k)) {
+                    try err.print("--text-scale needs a positive number, got '{s}'\n", .{v});
+                    return 2;
+                }
+                try text_scales.append(arena, k);
             } else if (std.mem.eql(u8, a, "--dump-layout")) {
                 dump_layout = v;
             } else if (std.mem.eql(u8, a, "--dump-draw")) {
@@ -91,12 +106,14 @@ fn run(gpa: std.mem.Allocator, io: Io, args: []const [:0]const u8, out: *Io.Writ
         defer dir.close(io);
         var ds: gum.bake.DirSource = .{ .dir = dir, .io = io };
         var diag: gum.project.Diag = .{ .arena = arena };
-        bytes = gum.bake.bakeToBytes(gpa, arena, ds.source(), &diag, std.fs.path.basename(in_path), roots.items) catch |e| {
+        bytes = gum.bake.bakeToBytesWith(gpa, arena, ds.source(), &diag, std.fs.path.basename(in_path), .{ .roots = roots.items, .text_scales = text_scales.items }) catch |e| {
+            for (diag.warnings.items) |m| try err.print("warning: {s}\n", .{m});
             for (diag.msgs.items) |m| try err.print("{s}\n", .{m});
             try err.print("bake failed: {s} ({d} problem(s))\n", .{ @errorName(e), diag.msgs.items.len });
             return 1;
         };
         defer gpa.free(bytes);
+        for (diag.warnings.items) |m| try err.print("warning: {s}\n", .{m});
         if (out_path) |p| {
             try cwd.writeFile(io, .{ .sub_path = p, .data = bytes });
             try out.print("baked {s}: {d} bytes\n", .{ p, bytes.len });

@@ -5,13 +5,24 @@
 //! would need an unimplemented feature (rotation, wrapped stacks, dropshadow, ...), is reported with its element,
 //! instance and name, and the bake fails once every problem has been listed.
 //!
+//! Three kinds of variable are dropped from the baked data instead (the runtime never sees them):
+//! * a variable whose target instance no longer exists (a state naming a deleted instance): Gum's
+//!   `SetPropertyCore` finds no child and skips it, so the baker skips it too and records a warning
+//!   (`Diag.warnings`);
+//! * a standard-element variable newer than the runtime that has no visual effect while it holds Gum's default
+//!   (`ColorOperation` 3 = Modulate, `ShaderParameters` and `SourceShaderFile` empty); any other value is rejected;
+//! * `Wrap` on a text or container element, which Gum ignores (it is a sprite texture-address setting).
+//!
 //! Tables
 //! * Textures: every `SourceFile` value reachable in the baked elements plus every font page. Sizes come from the
 //!   PNG IHDR. A runtime `SourceFile` must name a texture of this table.
 //! * Fonts: Gum names BMFont caches after the font settings (`tree.fontKey`). The baker cannot know which
 //!   combination a runtime variable will pick, so it takes the cross product of every font name, size, outline,
 //!   bold, italic and smoothing value found in the data and bakes those whose `.fnt` exists in the project.
-//!   `CustomFontFile` values are baked as named.
+//!   `CustomFontFile` values are baked as named. A text scale `k` (`Options.text_scales`, `gum-bake --text-scale k`,
+//!   repeatable) adds the raster sizes Gum's oversampling asks for, `FontSize * max(1, FontScale * k)` for every
+//!   size and every `FontScale` found (and 1), so `Tree.setTextScale(k)` finds its pages. Only pages that exist
+//!   are baked: a missing one makes the text draw from its regular page, as Gum does.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -58,6 +69,8 @@ const FontUse = struct {
     names: std.StringArrayHashMapUnmanaged(void) = .empty,
     custom: std.StringArrayHashMapUnmanaged(void) = .empty,
     sizes: std.ArrayList(f32) = .empty,
+    /// `FontScale` values (the raster size of a scaled text depends on it).
+    scales: std.ArrayList(f32) = .empty,
     outlines: std.ArrayList(i32) = .empty,
     bold: bool = false,
     italic: bool = false,
@@ -72,6 +85,7 @@ const Baker = struct {
     /// texture path -> first place that references it
     tex_refs: std.StringArrayHashMapUnmanaged([]const u8) = .empty,
     fonts: FontUse = .{},
+    text_scales: []const f32 = &.{},
     out_of_memory: bool = false,
 
     fn fail(b: *Baker, loc: Loc, comptime fmt: []const u8, args: anytype) void {
@@ -79,8 +93,11 @@ const Baker = struct {
         b.diag.add("{s} / {s}: variable '{s}': " ++ fmt, .{ loc.element, target, loc.name } ++ args);
     }
 
+    /// An instance of the element or of its base chain (a derived component owns its base's instances too).
     fn findInstance(b: *const Baker, ei: u32, name: []const u8) ?data.Instance {
-        for (b.d.elements[ei].instances) |i| if (std.mem.eql(u8, i.name, name)) return i;
+        const el = &b.d.elements[ei];
+        for (el.instances) |i| if (std.mem.eql(u8, i.name, name)) return i;
+        if (el.base) |base| return b.findInstance(base, name);
         return null;
     }
 
@@ -107,32 +124,78 @@ const Baker = struct {
         return res;
     }
 
+    fn skip(b: *Baker, loc: Loc, comptime fmt: []const u8, args: anytype) void {
+        const target = if (loc.inst.len != 0) loc.inst else "(element)";
+        b.diag.warn("{s} / {s}: variable '{s}' skipped: " ++ fmt, .{ loc.element, target, loc.name } ++ args);
+    }
+
+    /// Standard variables newer than the runtime whose Gum default has no visual effect. Returns true when `name`
+    /// is one of them (so the caller drops it); a non-default value is a failure.
+    fn checkIgnoredDefault(b: *Baker, name: []const u8, value: data.Value, loc: Loc) bool {
+        if (std.mem.eql(u8, name, "ColorOperation")) {
+            // ColorOperation.Modulate
+            if (value.asInt() == null) b.fail(loc, "wrong value type", .{}) else if (value.asInt().? != 3)
+                b.fail(loc, "color operations other than Modulate are not implemented", .{});
+            return true;
+        }
+        if (std.mem.eql(u8, name, "ShaderParameters") or std.mem.eql(u8, name, "SourceShaderFile")) {
+            if (value.asStr()) |s| {
+                if (s.len != 0) b.fail(loc, "shaders are not implemented (only an empty value is accepted)", .{});
+            } else b.fail(loc, "wrong value type", .{});
+            return true;
+        }
+        return false;
+    }
+
+    const Verdict = enum { keep, skip };
+
     /// Checks `name = value` applied to an element `ei` (or a node instantiated from it), following exposures and
-    /// dotted instance paths the way `Tree.set` does.
-    fn checkVar(b: *Baker, ei: u32, name: []const u8, value: data.Value, loc: Loc, depth: u32) void {
-        if (value == .none) return;
-        if (depth > 16) return b.fail(loc, "exposure chain too deep", .{});
+    /// dotted instance paths the way `Tree.set` does. `.skip` means the variable has no target and is dropped.
+    fn checkVar(b: *Baker, ei: u32, name: []const u8, value: data.Value, loc: Loc, depth: u32) Verdict {
+        if (value == .none) return .keep;
+        if (depth > 16) {
+            b.fail(loc, "exposure chain too deep", .{});
+            return .keep;
+        }
         if (b.findExposure(ei, name)) |e| {
-            const inst = b.findInstance(e.decl, e.x.inst) orelse
-                return b.fail(loc, "exposure '{s}' targets missing instance '{s}'", .{ name, e.x.inst });
+            const inst = b.findInstance(e.decl, e.x.inst) orelse {
+                b.skip(loc, "exposure '{s}' targets missing instance '{s}'", .{ name, e.x.inst });
+                return .skip;
+            };
             return b.checkVar(inst.base, e.x.var_name, value, loc, depth + 1);
         }
         if (std.mem.indexOfScalar(u8, name, '.')) |dot| {
-            const inst = b.findInstance(ei, name[0..dot]) orelse
-                return b.fail(loc, "unknown instance '{s}'", .{name[0..dot]});
+            const inst = b.findInstance(ei, name[0..dot]) orelse {
+                b.skip(loc, "unknown instance '{s}'", .{name[0..dot]});
+                return .skip;
+            };
             return b.checkVar(inst.base, name[dot + 1 ..], value, loc, depth + 1);
         }
-        if (data.Prop.parse(name)) |p| return b.checkProp(p, value, loc);
+        if (b.checkIgnoredDefault(name, value, loc)) return .skip;
+        // `Wrap` is the texture-address wrap of sprites; Gum's text and container renderables ignore it (Text.Wrap and
+        // RenderableBase.Wrap are constant false), so any value is harmless there.
+        if (std.mem.eql(u8, name, "Wrap")) switch (b.d.elements[ei].root_kind) {
+            .text, .container => return .skip,
+            else => {},
+        };
+        if (data.Prop.parse(name)) |p| {
+            b.checkProp(p, value, loc);
+            return .keep;
+        }
         if (std.mem.endsWith(u8, name, "State")) {
-            const s = value.asStr() orelse return b.fail(loc, "state name must be a string", .{});
+            const s = value.asStr() orelse {
+                b.fail(loc, "state name must be a string", .{});
+                return .keep;
+            };
             switch (b.findCategory(ei, name[0 .. name.len - 5], s)) {
                 .ok => {},
                 .none => b.fail(loc, "no category '{s}' on the target element", .{name[0 .. name.len - 5]}),
                 .no_state => b.fail(loc, "category '{s}' has no state '{s}'", .{ name[0 .. name.len - 5], s }),
             }
-            return;
+            return .keep;
         }
         b.fail(loc, "unsupported variable", .{});
+        return .keep;
     }
 
     const Ty = enum { num, int, boolean, str, any };
@@ -180,6 +243,7 @@ const Baker = struct {
             .Font => b.fonts.names.put(b.arena, v.asStr().?, {}) catch b.oom(),
             .CustomFontFile => if (v.asStr().?.len != 0) b.fonts.custom.put(b.arena, v.asStr().?, {}) catch b.oom(),
             .FontSize => b.addUnique(f32, &b.fonts.sizes, v.asFloat().?),
+            .FontScale => b.addUnique(f32, &b.fonts.scales, v.asFloat().?),
             .OutlineThickness => b.addUnique(i32, &b.fonts.outlines, iv),
             .IsBold => if (v.asBool().?) {
                 b.fonts.bold = true;
@@ -221,21 +285,35 @@ const Baker = struct {
         }
     }
 
-    fn checkStates(b: *Baker) void {
-        for (b.d.elements, 0..) |*el, i| {
+    /// Checks every state and returns the elements with unreachable and ignorable variables removed.
+    fn checkStates(b: *Baker) ![]data.Element {
+        const out = try b.arena.alloc(data.Element, b.d.elements.len);
+        for (b.d.elements, out, 0..) |el, *o, i| {
             const ei: u32 = @intCast(i);
-            b.checkState(ei, el, &el.default);
-            for (el.categories) |c| for (c.states) |*s| b.checkState(ei, el, s);
+            o.* = el;
+            o.default.vars = try b.checkState(ei, &el, &el.default);
+            const cats = try b.arena.alloc(data.Category, el.categories.len);
+            for (el.categories, cats) |c, *oc| {
+                const states = try b.arena.alloc(data.State, c.states.len);
+                for (c.states, states) |*s, *os| {
+                    os.* = s.*;
+                    os.vars = try b.checkState(ei, &el, s);
+                }
+                oc.* = .{ .name = c.name, .states = states };
+            }
+            o.categories = cats;
         }
+        return out;
     }
 
-    fn checkState(b: *Baker, ei: u32, el: *const data.Element, s: *const data.State) void {
+    fn checkState(b: *Baker, ei: u32, el: *const data.Element, s: *const data.State) ![]const data.Var {
+        var kept: std.ArrayList(data.Var) = .empty;
         for (s.vars) |v| {
             const loc: Loc = .{ .element = el.name, .inst = v.inst, .name = v.name };
             var target = ei;
             if (v.inst.len != 0) {
                 const inst = b.findInstance(ei, v.inst) orelse {
-                    b.fail(loc, "unknown instance '{s}'", .{v.inst});
+                    b.skip(loc, "unknown instance '{s}'", .{v.inst});
                     continue;
                 };
                 target = inst.base;
@@ -246,10 +324,12 @@ const Baker = struct {
                     continue;
                 };
                 if (ps.len != 0 and b.findInstance(ei, ps) == null) b.fail(loc, "unknown parent instance '{s}'", .{ps});
+                try kept.append(b.arena, v);
                 continue;
             }
-            b.checkVar(target, v.name, v.value, loc, 0);
+            if (b.checkVar(target, v.name, v.value, loc, 0) == .keep) try kept.append(b.arena, v);
         }
+        return kept.items;
     }
 
     // ── tables ───────────────────────────────────────────────────────────────────────────────
@@ -284,8 +364,21 @@ const Baker = struct {
         if (!has0) try u.outlines.append(b.arena, 0);
         const flags = [_]bool{ false, true };
         var buf: [512]u8 = undefined;
+        // Regular sizes, then the raster sizes of each text scale (the same arithmetic as `Tree.rasterFor`).
+        var sizes: std.ArrayList(f32) = .empty;
+        try sizes.appendSlice(b.arena, u.sizes.items);
+        if (b.text_scales.len != 0) {
+            var scales: std.ArrayList(f32) = .empty;
+            try scales.append(b.arena, 1);
+            for (u.scales.items) |fsc| if (std.mem.indexOfScalar(f32, scales.items, fsc) == null) try scales.append(b.arena, fsc);
+            for (u.sizes.items) |size| for (scales.items) |fsc| for (b.text_scales) |k| {
+                const raster = size * @max(@as(f32, 1), fsc * k);
+                if (raster > 0 and std.math.isFinite(raster) and std.mem.indexOfScalar(f32, sizes.items, raster) == null)
+                    try sizes.append(b.arena, raster);
+            };
+        }
         for (u.names.keys()) |fname| {
-            for (u.sizes.items) |size| for (u.outlines.items) |outline| {
+            for (sizes.items) |size| for (u.outlines.items) |outline| {
                 for (flags) |bold| for (flags) |italic| for (flags) |nosmooth| {
                     if (bold and !u.bold) continue;
                     if (italic and !u.italic) continue;
@@ -356,9 +449,20 @@ const Baker = struct {
 /// Loads, validates and bakes the project. `roots` selects screens and components (see `project.load`). Problems
 /// go to `diag`; `error.LoadFailed` means the bake produced nothing usable. Everything is allocated in `arena`.
 pub fn bake(arena: Allocator, src: project.Source, diag: *project.Diag, gumx_path: []const u8, roots: []const []const u8) Error!data.Data {
-    var d = try project.load(arena, src, diag, gumx_path, roots);
-    var b: Baker = .{ .arena = arena, .src = src, .diag = diag, .d = &d };
-    b.checkStates();
+    return bakeWith(arena, src, diag, gumx_path, .{ .roots = roots });
+}
+
+pub const Options = struct {
+    /// Screens and components to bake (see `project.load`); empty bakes everything.
+    roots: []const []const u8 = &.{},
+    /// Text scales `k` whose raster sizes join the font table (see the header).
+    text_scales: []const f32 = &.{},
+};
+
+pub fn bakeWith(arena: Allocator, src: project.Source, diag: *project.Diag, gumx_path: []const u8, opts: Options) Error!data.Data {
+    var d = try project.load(arena, src, diag, gumx_path, opts.roots);
+    var b: Baker = .{ .arena = arena, .src = src, .diag = diag, .d = &d, .text_scales = opts.text_scales };
+    d.elements = try b.checkStates();
     if (b.out_of_memory) return error.OutOfMemory;
     b.buildTables(&d) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -369,7 +473,11 @@ pub fn bake(arena: Allocator, src: project.Source, diag: *project.Diag, gumx_pat
 
 /// `bake` followed by serialization. The caller owns the returned bytes.
 pub fn bakeToBytes(gpa: Allocator, arena: Allocator, src: project.Source, diag: *project.Diag, gumx_path: []const u8, roots: []const []const u8) Error![]u8 {
-    const d = try bake(arena, src, diag, gumx_path, roots);
+    return bakeToBytesWith(gpa, arena, src, diag, gumx_path, .{ .roots = roots });
+}
+
+pub fn bakeToBytesWith(gpa: Allocator, arena: Allocator, src: project.Source, diag: *project.Diag, gumx_path: []const u8, opts: Options) Error![]u8 {
+    const d = try bakeWith(arena, src, diag, gumx_path, opts);
     return data.write(gpa, &d);
 }
 

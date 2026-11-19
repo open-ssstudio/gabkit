@@ -7,7 +7,7 @@
 //!   clamped. `Options.filter` selects it; the default is nearest.
 //! - Snapping: Gum's SpriteRenderer.Draw (SideSnapping, zoom 1) rounds each side of every sprite to a whole pixel and
 //!   hands SpriteBatch `scale = roundedSize / sourceSize`; SpriteBatch then draws `sourceSize * scale` in f32. We do the
-//!   same per quad and per 9-slice piece (`snapDst`), including the f32 round trip, because it decides which texel a
+//!   same per quad (`snapDst`) and per 9-slice piece (`drawPiece`), including the f32 round trip, because it decides which texel a
 //!   pixel centre on an exact texel boundary picks when a sprite is minified.
 //! - Orientation: MonoGame renders with image row 0 at GL y = 0 (it flips y in the vertex shader). `Offscreen.begin`
 //!   installs that projection and `readRgba` reads rows as stored. raylib's default (row 0 at the top of GL space)
@@ -15,8 +15,8 @@
 //! - Texture coordinates: `drawSprite` computes u = x * (1 / texWidth) like SpriteBatch, not x / texWidth like
 //!   `DrawTexturePro`; the last float bit decides the same ties.
 //! - NineSlice: nine sprite pieces (`drawSprite`). raylib's `DrawTextureNPatch` draws corners at source size, which is
-//!   wrong whenever `dst_border != border` (Gum's BorderScale), so it is not used. When the destination is smaller than
-//!   two scaled borders Gum shrinks the corner and its source border together (NineSlice.cs); we do the same.
+//!   wrong whenever `dst_border != border` (Gum's BorderScale), so it is not used. The layout follows NineSlice.cs and
+//!   NineSliceBorders.ComputeAxis per axis (see `nineSlice`), mirroring mono/GabKit.Mono/GumDrawer.cs.
 //! - Scissor: Gum sets an integer scissor rectangle, so rectangles are rounded to whole pixels, then intersected.
 
 const std = @import("std");
@@ -247,34 +247,81 @@ pub const Renderer = struct {
         };
     }
 
+    /// Gum's NineSlice (RefreshSourceRectangles, NineSliceBorders.ComputeAxis, Render) in f32, like GumDrawer.NineSlice.
+    /// Per axis, a length under two scaled borders shrinks the destination border to `length * scale / sum` and the source
+    /// border to `min(full, round(length / sum))` (the axes shrink independently); the middle is `max(0, length - b - b)`
+    /// and the far pieces sit at `b + middle`. A bottom row of an odd-height nine-slice no taller than two full borders
+    /// takes one source row less.
     fn nineSlice(r: *Renderer, tex: rl.Texture2D, n: draw.NineSlice) Error!void {
         _ = r;
         const c = tint(n.tint);
-        var sb = n.border;
-        var db = n.dst_border;
-        if (db > 0 and (n.dst.w < 2 * db or n.dst.h < 2 * db)) {
-            // Gum: corner = min(full corner, round(size / (2 * scale))) in source pixels, drawn at `scale`.
-            const scale = db / n.border;
-            const fit = @min(n.dst.w, n.dst.h) / 2;
-            sb = @max(0, @round(fit / scale));
-            db = sb * scale;
-        }
         const s = n.src;
         const d = n.dst;
-        const sx = [4]f32{ s.x, s.x + sb, s.x + s.w - sb, s.x + s.w };
-        const sy = [4]f32{ s.y, s.y + sb, s.y + s.h - sb, s.y + s.h };
-        const dx = [4]f32{ d.x, d.x + db, d.x + d.w - db, d.x + d.w };
-        const dy = [4]f32{ d.y, d.y + db, d.y + d.h - db, d.y + d.h };
+        const full: i32 = @intFromFloat(@round(n.border));
+        const used_w: i32 = @intFromFloat(@round(s.w));
+        const used_h: i32 = @intFromFloat(@round(s.h));
+        const scale: f32 = n.dst_border / n.border;
+        const ax = axis(full, scale, n.dst_border, d.w);
+        const ay = axis(full, scale, n.dst_border, d.h);
+        var sb_bottom = ay.src;
+        if (d.h <= @as(f32, @floatFromInt(full * 2)) and @mod(d.h, 2) == 1) sb_bottom -= 1;
+
+        const mid_w = @max(0, d.w - ax.dst - ax.dst);
+        const mid_h = @max(0, d.h - ay.dst - ay.dst);
+        const dx = [3]f32{ d.x, d.x + ax.dst, d.x + (ax.dst + mid_w) };
+        const dy = [3]f32{ d.y, d.y + ay.dst, d.y + (ay.dst + mid_h) };
+        const dw = [3]f32{ ax.dst, mid_w, ax.dst };
+        const dh = [3]f32{ ay.dst, mid_h, ay.dst };
+        const fw: f32 = @floatFromInt(full);
+        const uw: f32 = @floatFromInt(used_w);
+        const uh: f32 = @floatFromInt(used_h);
+        const sbx: f32 = @floatFromInt(ax.src);
+        const sby: f32 = @floatFromInt(ay.src);
+        const sbb: f32 = @floatFromInt(sb_bottom);
+        const sx = [3]f32{ s.x, s.x + sbx, s.x + uw - sbx };
+        const sy = [3]f32{ s.y, s.y + sby, s.y + uh - sbb };
+        const sw = [3]f32{ sbx, uw - fw * 2, sbx };
+        const sh = [3]f32{ sby, uh - fw * 2, sbb };
         for (0..3) |j| for (0..3) |i| {
-            const sw = sx[i + 1] - sx[i];
-            const sh = sy[j + 1] - sy[j];
-            const dw = dx[i + 1] - dx[i];
-            const dh = dy[j + 1] - dy[j];
-            if (sw <= 0 or sh <= 0 or dw <= 0 or dh <= 0) continue;
-            drawSprite(tex, .{ .x = sx[i], .y = sy[j], .w = sw, .h = sh }, snapDst(.{ .x = dx[i], .y = dy[j], .w = dw, .h = dh }, sw, sh), c);
+            if (dw[i] <= 0 or dh[j] <= 0 or sw[i] <= 0 or sh[j] <= 0) continue;
+            drawPiece(tex, sx[i], sy[j], sw[i], sh[j], dx[i], dy[j], dw[i], dh[j], c);
         };
     }
 };
+
+const Axis = struct { dst: f32, src: i32 };
+
+/// NineSliceBorders.ComputeAxis for equal near and far scales: destination border and shared source border.
+fn axis(full: i32, scale: f32, dst_border: f32, length_in: f32) Axis {
+    const sum: f32 = scale + scale;
+    const length = @max(0, length_in);
+    const f: f32 = @floatFromInt(full);
+    const dest = if (f * sum > length) length * scale / sum else dst_border;
+    const src: i32 = @min(full, @as(i32, @intFromFloat(@round(length / sum))));
+    return .{ .dst = dest, .src = src };
+}
+
+/// One sprite through Gum's two stages (GumDrawer.Sprite): Sprite.Render turns the destination size into a scale
+/// (`w / (ratio * textureWidth)`, ratio = sourceWidth / textureWidth), then SpriteRenderer.Draw rounds both sides to
+/// whole pixels and hands SpriteBatch `scale = roundedSize / sourceSize`.
+fn drawPiece(tex: rl.Texture2D, sx: f32, sy: f32, sw: f32, sh: f32, px: f32, py: f32, w: f32, h: f32, c: rl.Color) void {
+    if (sw <= 0 or sh <= 0) return;
+    const isw = @round(sw);
+    const ish = @round(sh);
+    const tw: f32 = @floatFromInt(tex.width);
+    const th: f32 = @floatFromInt(tex.height);
+    const ratio_w: f32 = isw / tw;
+    const ratio_h: f32 = ish / th;
+    const scale_x: f32 = w / (ratio_w * tw);
+    const scale_y: f32 = h / (ratio_h * th);
+    const x = @round(px);
+    const y = @round(py);
+    const rw = @round(px + isw * scale_x) - x;
+    const rh = @round(py + ish * scale_y) - y;
+    const kx: f32 = rw / isw;
+    const ky: f32 = rh / ish;
+    drawSprite(tex, .{ .x = @round(sx), .y = @round(sy), .w = isw, .h = ish }, .{ .x = x, .y = y, .width = isw * kx, .height = ish * ky }, c);
+}
 
 /// A hidden window, which exists only to own the GL context. Open before creating textures or render targets.
 pub const Window = struct {

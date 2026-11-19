@@ -45,6 +45,13 @@ pub const MemSource = struct {
 pub const Diag = struct {
     arena: Allocator,
     msgs: std.ArrayList([]const u8) = .empty,
+    /// Findings that do not fail the load or bake (a state variable naming a deleted instance, ...).
+    warnings: std.ArrayList([]const u8) = .empty,
+
+    pub fn warn(d: *Diag, comptime fmt: []const u8, args: anytype) void {
+        const m = std.fmt.allocPrint(d.arena, fmt, args) catch return;
+        d.warnings.append(d.arena, m) catch {};
+    }
 
     pub fn add(d: *Diag, comptime fmt: []const u8, args: anytype) void {
         const m = std.fmt.allocPrint(d.arena, fmt, args) catch return;
@@ -106,20 +113,23 @@ const Loader = struct {
             if (std.mem.eql(u8, s.name, name)) {
                 const path = try std.fmt.allocPrint(l.arena, "Standards/{s}.gutx", .{name});
                 const root = try l.readXml(path);
-                l.elements.items[idx] = try l.parseElement(root, name, s.kind, path);
+                const el = try l.parseElement(root, name, s.kind, path);
+                l.elements.items[idx] = el;
                 return idx;
             }
         }
         if (l.comps.contains(name)) {
             const path = try std.fmt.allocPrint(l.arena, "Components/{s}.gucx", .{name});
             const root = try l.readXml(path);
-            l.elements.items[idx] = try l.parseElement(root, name, .component, path);
+            const el = try l.parseElement(root, name, .component, path);
+            l.elements.items[idx] = el;
             return idx;
         }
         if (l.screens.contains(name)) {
             const path = try std.fmt.allocPrint(l.arena, "Screens/{s}.gusx", .{name});
             const root = try l.readXml(path);
-            l.elements.items[idx] = try l.parseElement(root, name, .screen, path);
+            const el = try l.parseElement(root, name, .screen, path);
+            l.elements.items[idx] = el;
             return idx;
         }
         l.diag.add("unsupported or unknown element type {s} (supported standards: Container, Text, Sprite, NineSlice)", .{name});

@@ -15,6 +15,7 @@ pub const bake = @import("bake.zig");
 pub const dump = @import("dump.zig");
 pub const fixtures_test = @import("fixtures_test.zig");
 pub const project_test = @import("project_test.zig");
+pub const tree_test = @import("tree_test.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());

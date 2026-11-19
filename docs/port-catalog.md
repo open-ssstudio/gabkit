@@ -2,7 +2,7 @@
 
 One entry per GabCore system: what it does, how big it is, what GabKit does with it, and what it costs. It is
 the menu for choosing what to port first. The rules behind every verdict are in [architecture.md](architecture.md):
-**all game logic is Zig**, and **async is for I/O only**.
+**game logic is Zig, or C# on GabKit.Mono for existing C# games**, and **async is for I/O only**.
 
 Source: GabCore (`Hexpion/GabCore`) at `d1935e7e` on `feat/hex-collections`, read in the local checkout
 `~/ws/snkrx-deps/GabCore`. Sizes are non-test C# lines; "+N tests" counts test lines. Surveyed 2026-11-18.
@@ -637,9 +637,20 @@ Don't port these before that review lands, and port its fixes rather than the fr
 
 snkrx's own read of its usage (from its session, 2026-11-18): its sim uses `StateRandom`, `Result`, fixed-string
 keys, the TypedConfig runtime and TypeBinder, and all its content behaviours are C# classes that the sim calls
-through hooks. **Moving snkrx to GabKit means rewriting its `Logic`/`Meta` and every behaviour in Zig.** That is
-a game rewrite, not a library swap. Its pinned fight and run fingerprints would be re-pinned, unless C1, C2 and
-A1 are ported in compat mode.
+through hooks. Moving its `Logic`/`Meta` to Zig would be a game rewrite (about 31k C# lines plus 19k of tests),
+so **snkrx migrates in the C#-logic mode** (architecture §1, decision 7): its rules stay C#, and each GabCore part
+moves as follows.
+
+| snkrx's GabCore use | Moves to |
+|---|---|
+| Gum.MonoGame runtime (UI, not GabCore, but the first stage) | GabKit Gum runtime through GabKit.Mono |
+| C1–C3 config (29 tables, 17 schema locks) | GabKit baker and constants; C# accessors generated into GabKit.Mono |
+| C8 Runestone saves | GabKit `save` behind the ABI; tester saves converted once or reset |
+| A1 `StateRandom` (16 sites) | GabKit.Mono RNG with the `gk_rng` contract; fight fingerprints re-pinned |
+| A5 fixed-string keys, C6 TypeBinder (about 97 behaviours), B7 columnar (1 store) | GabKit.Mono or plain .NET |
+
+Stages: Gum (it also proves the Android `.so` path), then saves and config, then RNG and dispatch, then the GabCore
+references are removed.
 
 resss02 has no game code yet, so it can start on GabKit directly with native formats.
 
@@ -676,3 +687,5 @@ test (wave 1) still passing.
 5. **Zig pin:** 0.17.1 for the whole repo. Moving the pin is a deliberate change that re-runs every test.
 6. **Android minimum:** API 29 (Android 10, about 94.6% of active devices in August 2026). The library's threaded
    I/O uses ELF TLS, which bionic loads only from API 29, and imports `arc4random_buf` (API 28).
+7. **Host modes (2026-11-19):** existing C# games keep their rules in C# on a Zig core, with the C# GabKit cannot
+   hold in a separate module, GabKit.Mono (architecture §1, §3). snkrx is the first; resss02 stays Zig-logic.

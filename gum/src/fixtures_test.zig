@@ -364,3 +364,238 @@ test "cache: one cache following two trees re-emits on each switch" {
     try std.testing.expectEqual(@as(f32, 40), fb.list.commands[0].quad.dst.x);
     try std.testing.expect((try c.get(a)).changed);
 }
+
+// ── baker: newer standard variables, stale instance references ──────────────────────────────────
+
+const project = @import("project.zig");
+const bake = @import("bake.zig");
+
+/// Standards as Gum 2026.11 writes them (ShaderParameters, SourceShaderFile, ColorOperation at their defaults).
+fn putStandards(ms: *project.MemSource) !void {
+    try ms.put("Standards/Container.gutx",
+        \\<StandardElementSave xmlns:xsi="x"><Name>Container</Name><State><Name>Default</Name>
+        \\<Variable Type="float" Name="Width" SetsValue="true"><Value xsi:type="xsd:float">150</Value></Variable>
+        \\<Variable Type="string" Name="ShaderParameters" SetsValue="true"><Value xsi:type="xsd:string"></Value></Variable>
+        \\<Variable IsFile="true" Type="string" Name="SourceShaderFile" SetsValue="true"><Value xsi:type="xsd:string"></Value></Variable>
+        \\</State></StandardElementSave>
+    );
+    try ms.put("Standards/Text.gutx", "<StandardElementSave><Name>Text</Name><State><Name>Default</Name></State></StandardElementSave>");
+    try ms.put("Standards/Sprite.gutx",
+        \\<StandardElementSave xmlns:xsi="x"><Name>Sprite</Name><State><Name>Default</Name>
+        \\<Variable Type="ColorOperation" Name="ColorOperation" SetsValue="true"><Value xsi:type="xsd:int">3</Value></Variable>
+        \\</State></StandardElementSave>
+    );
+    try ms.put("Standards/NineSlice.gutx",
+        \\<StandardElementSave xmlns:xsi="x"><Name>NineSlice</Name><State><Name>Default</Name>
+        \\<Variable Type="ColorOperation" Name="ColorOperation" SetsValue="true"><Value xsi:type="xsd:int">3</Value></Variable>
+        \\</State></StandardElementSave>
+    );
+}
+
+/// One screen `S` whose instances are listed in `insts` (`<Instance .../>` markup) with the state variables `vars`.
+fn bakeScreen(arena: std.mem.Allocator, ms: *project.MemSource, diag: *project.Diag, insts: []const u8, vars: []const u8) !data.Data {
+    try putStandards(ms);
+    try ms.put("P.gumx", "<ProjectSave><ScreenReference Name=\"S\"/></ProjectSave>");
+    const body = try std.fmt.allocPrint(arena,
+        \\<ScreenSave xmlns:xsi="x"><Name>S</Name><State><Name>Default</Name>{s}</State>{s}</ScreenSave>
+    , .{ vars, insts });
+    try ms.put("Screens/S.gusx", body);
+    return bake.bake(arena, ms.source(), diag, "P.gumx", &.{});
+}
+
+fn anyContains(msgs: []const []const u8, needle: []const u8) bool {
+    for (msgs) |m| if (std.mem.indexOf(u8, m, needle) != null) return true;
+    return false;
+}
+
+test "baker accepts newer standard variables at their default and drops them" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var ms: project.MemSource = .{ .gpa = std.testing.allocator };
+    defer ms.deinit();
+    var diag: project.Diag = .{ .arena = a };
+    const d = try bakeScreen(a, &ms, &diag, "<Instance Name=\"B\" BaseType=\"Container\"/><Instance Name=\"Sp\" BaseType=\"Sprite\"/>", "");
+    try std.testing.expect(!diag.failed());
+    try std.testing.expectEqual(@as(usize, 0), diag.warnings.items.len);
+    const container = d.elements[d.findElement("Container").?];
+    try std.testing.expectEqual(@as(usize, 1), container.default.vars.len); // only Width remains
+    try std.testing.expectEqualStrings("Width", container.default.vars[0].name);
+    try std.testing.expectEqual(@as(usize, 0), d.elements[d.findElement("Sprite").?].default.vars.len);
+    // what the baker emits must survive the reader's validation and instantiate
+    const bytes = try data.write(std.testing.allocator, &d);
+    defer std.testing.allocator.free(bytes);
+    const back = try data.read(a, bytes);
+    const t = try Tree.init(std.testing.allocator, &back, "S");
+    t.deinit();
+}
+
+test "baker rejects newer standard variables at a non-default value" {
+    const cases = [_][]const u8{
+        "<Variable Name=\"Sp.ColorOperation\" SetsValue=\"true\"><Value xsi:type=\"xsd:int\">1</Value></Variable>",
+        "<Variable Name=\"B.ShaderParameters\" SetsValue=\"true\"><Value xsi:type=\"xsd:string\">a=1</Value></Variable>",
+        "<Variable Name=\"B.SourceShaderFile\" SetsValue=\"true\"><Value xsi:type=\"xsd:string\">fx.fx</Value></Variable>",
+    };
+    const names = [_][]const u8{ "ColorOperation", "ShaderParameters", "SourceShaderFile" };
+    for (cases, names) |vars, name| {
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        var ms: project.MemSource = .{ .gpa = std.testing.allocator };
+        defer ms.deinit();
+        var diag: project.Diag = .{ .arena = a };
+        try std.testing.expectError(error.LoadFailed, bakeScreen(a, &ms, &diag, "<Instance Name=\"B\" BaseType=\"Container\"/><Instance Name=\"Sp\" BaseType=\"Sprite\"/>", vars));
+        try std.testing.expect(anyContains(diag.msgs.items, name));
+    }
+}
+
+test "baker skips state variables of missing instances with a warning" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var ms: project.MemSource = .{ .gpa = std.testing.allocator };
+    defer ms.deinit();
+    var diag: project.Diag = .{ .arena = a };
+    // Gum's SetPropertyCore finds no child named Gone / Star0 and skips the variable; Width on B stays.
+    const vars =
+        \\<Variable Name="Gone.Visible" SetsValue="true"><Value xsi:type="xsd:boolean">false</Value></Variable>
+        \\<Variable Name="B.Gone.Text" SetsValue="true"><Value xsi:type="xsd:string">x</Value></Variable>
+        \\<Variable Name="B.Width" SetsValue="true"><Value xsi:type="xsd:float">20</Value></Variable>
+    ;
+    const d = try bakeScreen(a, &ms, &diag, "<Instance Name=\"B\" BaseType=\"Container\"/>", vars);
+    try std.testing.expect(!diag.failed());
+    try std.testing.expectEqual(@as(usize, 2), diag.warnings.items.len);
+    try std.testing.expect(anyContains(diag.warnings.items, "unknown instance 'Gone'"));
+    const s = d.elements[d.findElement("S").?];
+    try std.testing.expectEqual(@as(usize, 1), s.default.vars.len);
+    try std.testing.expectEqualStrings("Width", s.default.vars[0].name);
+    const bytes = try data.write(std.testing.allocator, &d);
+    defer std.testing.allocator.free(bytes);
+    const back = try data.read(a, bytes);
+    const t = try Tree.init(std.testing.allocator, &back, "S");
+    defer t.deinit();
+    try layout.layout(t, 100, 100);
+    try expectSize(t, "B", 20, 0);
+}
+
+test "baker adds the raster sizes of a text scale for the pages that exist" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var ms: project.MemSource = .{ .gpa = std.testing.allocator };
+    defer ms.deinit();
+    const png = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x40\x00\x00\x00\x40rest";
+    const fnt =
+        \\info face="T" size=10 outline=0
+        \\common lineHeight=12 base=9 scaleW=64 scaleH=64 pages=1 packed=0
+        \\page id=0 file="{s}_0.png"
+        \\chars count=1
+        \\char id=65 x=0 y=0 width=5 height=8 xoffset=0 yoffset=1 xadvance=6 page=0 chnl=15
+    ;
+    // sizes 10 (regular), 30 (k = 3), 20 (k = 2) exist; 40 (FontScale 2 * k = 2) and 60 (FontScale 2 * k = 3) do not
+    for ([_][]const u8{ "Font10Test", "Font20Test", "Font30Test" }) |name| {
+        try ms.put(try std.fmt.allocPrint(a, "FontCache/{s}.fnt", .{name}), try std.fmt.allocPrint(a, fnt, .{name}));
+        try ms.put(try std.fmt.allocPrint(a, "FontCache/{s}_0.png", .{name}), png);
+    }
+    const vars =
+        \\<Variable Name="T.Font" SetsValue="true"><Value xsi:type="xsd:string">Test</Value></Variable>
+        \\<Variable Name="T.FontSize" SetsValue="true"><Value xsi:type="xsd:int">10</Value></Variable>
+        \\<Variable Name="T.FontScale" SetsValue="true"><Value xsi:type="xsd:float">2</Value></Variable>
+    ;
+    const insts = "<Instance Name=\"T\" BaseType=\"Text\"/>";
+    var diag: project.Diag = .{ .arena = a };
+    try putStandards(&ms);
+    try ms.put("P.gumx", "<ProjectSave><ScreenReference Name=\"S\"/></ProjectSave>");
+    try ms.put("Screens/S.gusx", try std.fmt.allocPrint(a,
+        \\<ScreenSave xmlns:xsi="x"><Name>S</Name><State><Name>Default</Name>{s}</State>{s}</ScreenSave>
+    , .{ vars, insts }));
+
+    const plain = try bake.bakeWith(a, ms.source(), &diag, "P.gumx", .{});
+    try std.testing.expect(!diag.failed());
+    try std.testing.expectEqual(@as(usize, 1), plain.fonts.len);
+    const scaled = try bake.bakeWith(a, ms.source(), &diag, "P.gumx", .{ .text_scales = &.{ 2, 3 } });
+    try std.testing.expect(!diag.failed());
+    // 10 plus the 20 (1 * 2) and 30 (1 * 3) pages that exist; 40 and 60 are absent and skipped
+    try std.testing.expectEqual(@as(usize, 3), scaled.fonts.len);
+    try std.testing.expect(scaled.findFont("FontCache/Font20Test.fnt") != null);
+    try std.testing.expect(scaled.findFont("FontCache/Font30Test.fnt") != null);
+}
+
+test "baker ignores Wrap on text and containers but not on sprites" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    {
+        var ms: project.MemSource = .{ .gpa = std.testing.allocator };
+        defer ms.deinit();
+        var diag: project.Diag = .{ .arena = a };
+        const vars = "<Variable Name=\"T.Wrap\" SetsValue=\"true\"><Value xsi:type=\"xsd:boolean\">true</Value></Variable>";
+        _ = try bakeScreen(a, &ms, &diag, "<Instance Name=\"T\" BaseType=\"Text\"/>", vars);
+        try std.testing.expect(!diag.failed());
+    }
+    {
+        var ms: project.MemSource = .{ .gpa = std.testing.allocator };
+        defer ms.deinit();
+        var diag: project.Diag = .{ .arena = a };
+        const vars = "<Variable Name=\"Sp.Wrap\" SetsValue=\"true\"><Value xsi:type=\"xsd:boolean\">true</Value></Variable>";
+        try std.testing.expectError(error.LoadFailed, bakeScreen(a, &ms, &diag, "<Instance Name=\"Sp\" BaseType=\"Sprite\"/>", vars));
+    }
+}
+
+test "loader keeps a screen's instances when loading nested components grows the element list" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var ms: project.MemSource = .{ .gpa = std.testing.allocator };
+    defer ms.deinit();
+    var diag: project.Diag = .{ .arena = a };
+    try putStandards(&ms);
+    var gumx: std.ArrayList(u8) = .empty;
+    try gumx.appendSlice(a, "<ProjectSave><ScreenReference Name=\"S\"/>");
+    var insts: std.ArrayList(u8) = .empty;
+    for (0..40) |i| {
+        try gumx.print(a, "<ComponentReference Name=\"C{d}\"/>", .{i});
+        try insts.print(a, "<Instance Name=\"I{d}\" BaseType=\"C{d}\"/>", .{ i, i });
+        try ms.put(try std.fmt.allocPrint(a, "Components/C{d}.gucx", .{i}), try std.fmt.allocPrint(a,
+            \\<ComponentSave><Name>C{d}</Name><BaseType>Container</BaseType><State><Name>Default</Name></State>
+            \\<Instance Name="In" BaseType="Container"/></ComponentSave>
+        , .{i}));
+    }
+    try gumx.appendSlice(a, "</ProjectSave>");
+    try ms.put("P.gumx", gumx.items);
+    try ms.put("Screens/S.gusx", try std.fmt.allocPrint(a, "<ScreenSave><Name>S</Name><State><Name>Default</Name></State>{s}</ScreenSave>", .{insts.items}));
+    const d = try bake.bake(a, ms.source(), &diag, "P.gumx", &.{});
+    try std.testing.expectEqual(@as(usize, 40), d.elements[d.findElement("S").?].instances.len);
+    try std.testing.expectEqual(@as(usize, 1), d.elements[d.findElement("C39").?].instances.len);
+}
+
+test "baker keeps state variables that target an instance inherited from the base component" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var ms: project.MemSource = .{ .gpa = std.testing.allocator };
+    defer ms.deinit();
+    var diag: project.Diag = .{ .arena = a };
+    try putStandards(&ms);
+    try ms.put("P.gumx", "<ProjectSave><ScreenReference Name=\"S\"/><ComponentReference Name=\"Base\"/><ComponentReference Name=\"Derived\"/></ProjectSave>");
+    try ms.put("Components/Base.gucx",
+        \\<ComponentSave><Name>Base</Name><BaseType>Container</BaseType><State><Name>Default</Name></State>
+        \\<Instance Name="Bottom" BaseType="Container"/></ComponentSave>
+    );
+    // Derived does not list Bottom again; its state still hides it and re-parents it under its own Face.
+    try ms.put("Components/Derived.gucx",
+        \\<ComponentSave xmlns:xsi="x"><Name>Derived</Name><BaseType>Base</BaseType><State><Name>Default</Name>
+        \\<Variable Name="Bottom.Visible" SetsValue="true"><Value xsi:type="xsd:boolean">false</Value></Variable>
+        \\<Variable Type="string" Name="Bottom.Parent" SetsValue="true"><Value xsi:type="xsd:string">Face</Value></Variable>
+        \\</State><Instance Name="Face" BaseType="Container"/></ComponentSave>
+    );
+    try ms.put("Screens/S.gusx", "<ScreenSave><Name>S</Name><State><Name>Default</Name></State><Instance Name=\"D\" BaseType=\"Derived\"/></ScreenSave>");
+    const d = try bake.bake(a, ms.source(), &diag, "P.gumx", &.{});
+    try std.testing.expect(!diag.failed());
+    try std.testing.expectEqual(@as(usize, 0), diag.warnings.items.len);
+    const t = try Tree.init(std.testing.allocator, &d, "S");
+    defer t.deinit();
+    const bottom = t.find("D.Bottom").?;
+    try std.testing.expect(!bottom.p.visible);
+    try std.testing.expectEqual(t.find("D.Face").?, bottom.parent.?);
+}

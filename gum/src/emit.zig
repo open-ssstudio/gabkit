@@ -40,17 +40,18 @@ const Emitter = struct {
         return .{ .r = n.p.r, .g = n.p.g, .b = n.p.b, .a = n.p.a };
     }
 
-    fn walk(e: *Emitter, n: *const Node, ax: f32, ay: f32) Error!void {
+    /// `pax`/`pay`: the parent's absolute position (0 for the root); only text needs it apart from `ax`/`ay`.
+    fn walk(e: *Emitter, n: *const Node, ax: f32, ay: f32, pax: f32, pay: f32) Error!void {
         if (!n.p.visible) return;
         switch (n.kind) {
             .sprite => try e.sprite(n, ax, ay),
             .nine_slice => try e.nineSlice(n, ax, ay),
-            .text => try e.text(n, ax, ay),
+            .text => try e.text(n, pax, pay),
             else => {},
         }
         const clip = n.p.clips;
         if (clip) try e.cmds.append(e.a, .{ .scissor_push = .{ .x = ax, .y = ay, .w = n.w, .h = n.h } });
-        for (n.children.items) |c| try e.walk(c, ax + c.x, ay + c.y);
+        for (n.children.items) |c| try e.walk(c, ax + c.x, ay + c.y, ax, ay);
         if (clip) try e.cmds.append(e.a, .scissor_pop);
     }
 
@@ -107,55 +108,97 @@ const Emitter = struct {
         } });
     }
 
-    fn roundAway(v: f32) f32 {
-        return @round(v);
+    /// `MathFunctions.RoundToInt`: half away from zero.
+    fn roundInt(v: f32) i32 {
+        return data.sat(i32, @round(v), 1e9);
     }
 
-    fn text(e: *Emitter, n: *const Node, ax: f32, ay: f32) Error!void {
+    fn fi(v: i32) f32 {
+        return @floatFromInt(v);
+    }
+
+    /// `Text.RenderCharacterByCharacter` and `BitmapFont.DrawTextLines` (no inline variables, no rotation, SnapToPixel
+    /// mode), including the oversampled case: layout and alignment of the box come from the regular font at the
+    /// nominal scale, the glyphs from the raster page at `FontScale * compensation`, lines stepping by the regular
+    /// font's line height (`Text.DrawLineHeightMultiplier`).
+    fn text(e: *Emitter, n: *const Node, pax: f32, pay: f32) Error!void {
         const p = &n.p;
         if (p.text.len == 0 or p.a == 0) return;
         const tb = try layout.measureText(e.t, e.a, n, n.w);
-        const f = tb.font;
+        const raster = e.t.rasterFor(n, tb.font);
+        const f = raster.font;
+        const oversampled = f != tb.font;
         const fs = p.font_scale;
+        const s = fs * raster.comp; // EffectiveFontScale
+        const zoom = e.t.zoom;
+
+        // The drawn font's own widths: alignment, and the line widths `DrawTextLines` aligns with.
+        const wrapped = if (oversampled) try font.requiredSize(e.a, f, tb.wrapped.lines) else tb.wrapped;
+        const drawn_w = if (oversampled) fi(wrapped.required_width) * s else tb.w; // Text.GetDrawnWidthForAlignment
         const eff_w = n.w;
         const eff_h = if (n.h != 0) n.h else tb.h;
         var off_x: f32 = 0;
         var off_y: f32 = 0;
-        if (p.halign == 1) off_x = (eff_w - tb.w) / 2 else if (p.halign == 2) off_x = eff_w - tb.w;
+        if (p.halign == 1) off_x = (eff_w - drawn_w) / 2 else if (p.halign == 2) off_x = eff_w - drawn_w;
         if (p.valign == 1) off_y = (eff_h - tb.h) / 2 else if (p.valign == 2) off_y = eff_h - tb.h;
-        const left = ax + off_x;
-        const top = ay + off_y;
-        const snap = fs == 1;
-        const xi: f32 = if (snap) roundAway(left) else left;
-        const yi: f32 = if (snap) roundAway(top) else top;
-        const outline: f32 = @floatFromInt(f.outline);
-        const req_w: f32 = @floatFromInt(tb.wrapped.required_width);
-        const line_h: f32 = @floatFromInt(f.line_height);
+        // `Text.UpdateIpsoForRendering`: the local position plus the alignment offset, then the parent's absolute
+        // position, in that float order (it decides half-pixel ties at fractional zooms).
+        const left = (n.x + off_x) + pax;
+        const top = (n.y + off_y) + pay;
+
+        var mult = p.line_mult;
+        if (oversampled) {
+            const drawn_lh = fi(f.line_height) * s;
+            if (drawn_lh > 0) mult *= fi(tb.font.line_height) * fs / drawn_lh; // OversampledLineHeightRatio
+        }
+        const line_h = fi(f.line_height) * mult * s; // BitmapFont.EffectiveLineHeight
+
+        // DrawTextLines in Gum 2026.11.2.1: a scale other than 1 draws every glyph free-floating, even when it lands on one
+        // screen pixel per source pixel (zoom 3, scale 1/3); the drawer's per-glyph snap then rounds each position on its
+        // own. (Gum's later "snap the block origin once" rule rounds some tie glyphs the other way.)
+        const free_floating = s != 1;
+        const x_px = roundInt(left * zoom);
+        const y_px = roundInt(top * zoom);
+        const outline: f32 = fi(f.outline);
         const color = tint(n);
 
-        for (tb.wrapped.lines, 0..) |line, li| {
-            const lw: f32 = @floatFromInt(tb.wrapped.widths[li]);
-            var ox: f32 = outline * fs;
-            if (p.halign == 2) ox += fs * (req_w - lw) else if (p.halign == 1) ox += fs * (req_w - lw) / 2;
+        for (wrapped.lines, 0..) |line, li| {
+            const lw = wrapped.widths[li];
+            var ox: f32 = outline * s;
+            if (p.halign == 2) ox += s * fi(wrapped.required_width - lw) else if (p.halign == 1) ox += s * fi(wrapped.required_width - lw) / 2;
             var line_offset: f32 = 0;
             for (line, 0..) |cp, ci| {
                 const g = font.glyph(f, cp);
-                const dx = ox + @as(f32, @floatFromInt(g.xoffset)) * fs;
-                const dy = @as(f32, @floatFromInt(li)) * line_h * p.line_mult * fs + @as(f32, @floatFromInt(g.yoffset)) * fs;
-                if (ci == 0 and snap) line_offset = dx - roundAway(dx);
-                ox += @as(f32, @floatFromInt(g.xadvance)) * fs;
+                const gx = fi(g.xoffset) * s;
+                ox += gx;
+                const dx = ox;
+                const dy = fi(@intCast(li)) * line_h + fi(g.yoffset) * s;
+                ox -= gx;
+                ox += fi(g.xadvance) * s;
+                const gw = fi(g.w) * s;
+                const gh = fi(g.h) * s;
+                if (ci == 0) {
+                    line_offset = 0;
+                    if (s != 1) {
+                        line_offset = dx - fi(roundInt(dx * zoom)) / zoom;
+                    } else line_offset = dx - fi(roundInt(dx));
+                }
                 if (cp == '\n' or cp == ' ' or cp == '\t' or g.w == 0 or g.h == 0) continue;
-                const di = f.pages[g.page];
+                var px: f32 = undefined;
+                var py: f32 = undefined;
+                if (free_floating) {
+                    px = dx + left;
+                    py = dy + top;
+                } else {
+                    px = fi(x_px + roundInt((dx + line_offset) * zoom)) / zoom;
+                    py = fi(y_px + roundInt((dy + gh) * zoom)) / zoom - gh;
+                }
                 try e.cmds.append(e.a, .{ .quad = .{
-                    .texture = try e.texId(di),
+                    .texture = try e.texId(f.pages[g.page]),
                     .src = .{ .x = @floatFromInt(g.x), .y = @floatFromInt(g.y), .w = @floatFromInt(g.w), .h = @floatFromInt(g.h) },
-                    .dst = .{
-                        .x = dx + xi + (if (snap) line_offset else 0),
-                        .y = dy + yi,
-                        .w = @as(f32, @floatFromInt(g.w)) * fs,
-                        .h = @as(f32, @floatFromInt(g.h)) * fs,
-                    },
+                    .dst = .{ .x = px, .y = py, .w = gw, .h = gh },
                     .tint = color,
+                    .glyph_scale = s,
                 } });
             }
         }
@@ -166,7 +209,7 @@ const Emitter = struct {
 pub fn emit(t: *Tree, a: Allocator) Error!draw.CommandList {
     var e: Emitter = .{ .t = t, .a = a };
     const abs = layout.absolutePos(t.root);
-    try e.walk(t.root, abs.x, abs.y);
+    try e.walk(t.root, abs.x, abs.y, 0, 0);
     return .{ .textures = e.textures.items, .commands = e.cmds.items };
 }
 

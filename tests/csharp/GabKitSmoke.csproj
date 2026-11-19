@@ -10,11 +10,14 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <UseAppHost>false</UseAppHost>
     <GabKitBindings Condition="'$(GabKitBindings)' == ''">$(MSBuildThisFileDirectory)../../zig-out/bindings</GabKitBindings>
+    <GabKitFixture Condition="'$(GabKitFixture)' == ''">$(MSBuildThisFileDirectory)../../zig-out/gum-fixture.bin</GabKitFixture>
     <GabKitLib Condition="'$(GabKitLib)' == ''">$(MSBuildThisFileDirectory)../../zig-out/lib</GabKitLib>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="$(GabKitBindings)/GabKit.g.cs" Link="GabKit.g.cs" />
     <!-- Next to the dll, where the default native probing finds `libgabkit.so`. -->
     <None Include="$(GabKitLib)/libgabkit.so" Link="libgabkit.so" CopyToOutputDirectory="PreserveNewest" Condition="Exists('$(GabKitLib)/libgabkit.so')" />
+    <!-- `zig build gum-fixture` writes the Gum fixture bake the Gum smoke check loads. -->
+    <None Include="$(GabKitFixture)" Link="gum-fixture.bin" CopyToOutputDirectory="PreserveNewest" Condition="Exists('$(GabKitFixture)')" />
   </ItemGroup>
 </Project>

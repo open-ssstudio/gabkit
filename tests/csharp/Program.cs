@@ -85,6 +85,7 @@ static unsafe partial class Program
         Eq(8, (int)Marshal.OffsetOf<gk_runtime_options>("root_dir"), "offsetof(root_dir)");
 
         Services();
+        Gum();
 
         Console.WriteLine(failures == 0 ? "PASS" : $"{failures} FAILED");
         return failures == 0 ? 0 : 1;

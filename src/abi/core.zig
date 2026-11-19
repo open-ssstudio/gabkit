@@ -93,6 +93,8 @@ pub const HandleKind = enum(u8) {
     ttl_table,
     asset_cache,
     ticket,
+    gum_project,
+    gum_tree,
 };
 
 pub const DestroyFn = *const fn (allocator: std.mem.Allocator, ptr: *anyopaque) void;

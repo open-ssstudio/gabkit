@@ -70,6 +70,7 @@ pub fn build(b: *std.Build) void {
     });
     abi.addImport("gabkit", gabkit);
     for (mods, 0..) |m, i| abi.addImport(m.name, made[i]);
+    abi.addImport("gk_gum", gumModule(b, target, optimize, null, &made));
 
     const lib_dyn = b.addLibrary(.{ .linkage = .dynamic, .name = "gabkit", .root_module = abi });
     const lib_static = b.addLibrary(.{ .linkage = .static, .name = "gabkit", .root_module = abi });
@@ -144,6 +145,20 @@ pub fn build(b: *std.Build) void {
     b.step("test-bindgen", "Run bindgen tests").dependOn(&bindgen_test.step);
     test_all.dependOn(&bindgen_test.step);
 
+    // Gum fixture bake for the ABI tests and the C# smoke test: zig-out/gum-fixture.bin.
+    const gum_fixture = b.addExecutable(.{
+        .name = "gum-fixture",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/abi/gum_fixture.zig"),
+            .target = host,
+            .optimize = .Debug,
+            .imports = &.{.{ .name = "gk_gum", .module = host_abi.import_table.get("gk_gum").? }},
+        }),
+    });
+    const fixture_run = b.addRunArtifact(gum_fixture);
+    const fixture_bin = fixture_run.addOutputFileArg("gum-fixture.bin");
+    b.step("gum-fixture", "Write the Gum test fixture bake to zig-out/gum-fixture.bin").dependOn(&b.addInstallFile(fixture_bin, "gum-fixture.bin").step);
+
     // Cross-compiled libraries for mobile hosts: `zig build cross` builds them all into zig-out/cross/<dir>/.
     // Optimize mode is -Dcross-optimize (default safe: ReleaseSafe keeps the runtime safety checks, so a host mistake
     // that slips past the ABI validation traps instead of corrupting memory). Android links bionic through a generated --libc file that
@@ -214,5 +229,17 @@ fn abiModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
     const abi = b.createModule(.{ .root_source_file = b.path("src/abi/root.zig"), .target = target, .optimize = optimize, .link_libc = if (link_libc) true else null, .strip = strip_opt });
     abi.addImport("gabkit", gabkit);
     for (mods, 0..) |m, i| abi.addImport(m.name, made[i]);
+    abi.addImport("gk_gum", gumModule(b, target, optimize, strip_opt, &made));
     return abi;
+}
+
+/// The Gum runtime (gum/src/root.zig) for `target`, over the subsystem modules `made` (indexed like `mods`). It is
+/// part of the one native library; gum/build.zig builds the same module for its own tests and tools.
+fn gumModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.Optimize, strip: ?bool, made: []const *std.Build.Module) *std.Build.Module {
+    const gum = b.createModule(.{ .root_source_file = b.path("gum/src/root.zig"), .target = target, .optimize = optimize, .strip = strip });
+    for ([_][]const u8{ "gk_foundation", "gk_hash", "gk_ui_policy" }) |name| gum.addImport(name, made[indexOf(name)]);
+    const options = b.addOptions();
+    options.addOption(?[]const u8, "gum_project", null);
+    gum.addImport("gk_gum_options", options.createModule());
+    return gum;
 }

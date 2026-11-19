@@ -13,6 +13,7 @@ dn="${DOTNET_DIR:-$HOME/ws/idle-001/artifacts/dotnet}"
 
 "$zig" build abi "$@"
 "$zig" build bindings "$@"
+"$zig" build gum-fixture "$@"
 
 export DOTNET_ROOT="$dn" DOTNET_CLI_HOME="$root/artifacts/dotnet-home" DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1 \
   DOTNET_CLI_TELEMETRY_OPTOUT=1 NUGET_PACKAGES="$root/artifacts/packages" \

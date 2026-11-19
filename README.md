@@ -14,6 +14,7 @@ zig build                      # libgabkit.so / .a, gk-bake
 zig build bindings             # zig-out/bindings/gabkit.h + GabKit.g.cs
 zig build cross                # Android .so (arm64, x86_64, armv7; API 29) and iOS .a
 scripts/csharp-smoke.sh        # C# smoke test against the real library
+scripts/mono-conformance.sh [--bench]   # GabKit.Mono vs Gum.MonoGame: pixel conformance (Forge, Shop, snkrx Home, Home zoomed) or per-frame cost
 cd gum && zig build test       # Gum runtime
 cd gum && zig build test-gum -Dgum-project=<path>.gumx   # pixel conformance against Gum's own renders
 ```
