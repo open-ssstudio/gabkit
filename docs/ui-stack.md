@@ -97,20 +97,27 @@ game.addAnonymousImport("game.uib", .{ .root_source_file = baked.uib });
 game.addAnonymousImport("game.uib.fonts.zon", .{ .root_source_file = baked.font_sidecar.? });
 ```
 
-`project` is the common input root for source documents and referenced assets. For source directories the
-helper skips `.git`, `.zig-cache`, `zig-pkg` and `zig-out`. Staging copies regular files, so put linked
-assets directly in the source tree. Keep custom build outputs outside the input tree. Add `.gumx` with a
-slash-separated path relative to that root to import all screens and components first. For a Gum tree
-that references sibling art directories, choose their common parent as the root. Baked texture paths
-are relative to that parent and can be used for packaging. `baked.import_report` is available for a Gum
-build. `baked.binding_source` is the generated Zig file, and `baked.font_sidecar` is available when a font
-map is passed. `palette` and `verify` forward to the existing tools. The cache tracks the project tree
-and the font map and palette files. Ship the texture and font files the outputs reference alongside
-the blob or in the application's asset package. The font map's file paths are copied to the catalog
-and resolve relative to the game's chosen font asset root.
+`project` is the common input root for source documents and referenced assets. The staging filter includes
+Gum documents and animations, image files, fonts, and `.zon` and `.json` data by default. Set
+`include_extensions` to a list of case-sensitive suffixes to override those defaults, or to null to
+stage all file types. `exclude_extensions` takes precedence. For source directories the helper skips
+`.git`, `.zig-cache`, `zig-pkg`, `zig-out`, `bin` and `obj` directories. Staging copies regular
+files, so put linked assets directly in the source tree. The cache tracks staged file contents and the font
+map and palette files. Editing an unrelated file such as a C# source leaves the staged inputs unchanged.
 
-From a checkout, run `cd ui && zig build test-consumer` to bake the two-screen Gum fixture and a native project, then
-load the outputs through the generated bindings in a headless test.
+Set `.gumx` to a slash-separated path relative to the project root to import its screens and components
+before baking. A Gum project's staged inputs must be free of native `.ui.zon` files. Split mixed sources
+into separate project roots. For a Gum tree that references sibling art directories, choose their common
+parent as the root. Baked texture paths are relative to that parent and can be used for packaging.
+`baked.import_report` is available for a Gum build. `baked.binding_source` is the generated Zig file,
+and `baked.font_sidecar` is available when a font map is passed. `palette` and `verify` forward to the
+existing tools. Ship the texture and font files the outputs reference alongside the blob or in the
+application's asset package. The font map's file paths are copied to the catalog and resolve relative to
+the game's chosen font asset root.
+
+The `test` step runs the dependent-build fixture as part of the UI test suite. To run the fixture on its
+own, use `cd ui && zig build test-consumer`. It bakes a two-screen Gum fixture and a native project, then
+loads both outputs through the generated bindings in a headless test.
 
 ## 3. Source format (`.ui.zon`)
 

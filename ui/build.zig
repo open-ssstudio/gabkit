@@ -30,6 +30,7 @@ pub fn build(b: *std.Build) void {
     consumer.setCwd(b.path("tests/consumer"));
     consumer.has_side_effects = true;
     b.step("test-consumer", "Test the dependent UI bake API").dependOn(&consumer.step);
+    tests.dependOn(&consumer.step);
 
     // Benchmarks share a fixed ReleaseFast build.
     const fast_gabkit = b.dependency("gabkit", .{ .target = target, .optimize = .ReleaseFast });
@@ -43,12 +44,23 @@ pub fn build(b: *std.Build) void {
     if (b.modules.get("gk_ui_text")) |shaped| addHostTools(b, tests, bake, ui, fast_ui, shaped, renderer);
 }
 
+const ui_source_suffix = ".ui.zon";
+const default_ui_extensions: []const []const u8 = &.{
+    ".gumx", ".gusx", ".gucx", ".gutx", ".ganx",
+    ".png",  ".jpg",  ".jpeg", ".webp", ".bmp",
+    ".tga",  ".dds",  ".fnt",  ".ttf",  ".otf",
+    ".ttc",  ".zon",  ".json",
+};
+
 pub const UiBakeOptions = struct {
     /// A common input directory containing the UI sources and every asset they reference.
-    /// Build outputs and caches belong outside this directory.
     project: std.Build.LazyPath,
-    /// Optional slash-separated .gumx path relative to project. Import precedes the bake.
+    /// Optional slash-separated .gumx path relative to project. Cannot be mixed with native .ui.zon files.
     gumx: ?[]const u8 = null,
+    /// Case-sensitive file suffixes to stage. Null stages files of every type.
+    include_extensions: ?[]const []const u8 = default_ui_extensions,
+    /// Case-sensitive file suffixes to skip, taking precedence over include_extensions.
+    exclude_extensions: []const []const u8 = &.{},
     out_name: []const u8,
     fonts: ?std.Build.LazyPath = null,
     palette: ?std.Build.LazyPath = null,
@@ -82,7 +94,7 @@ pub fn addUiBake(b: *std.Build, dep: *std.Build.Dependency, options: UiBakeOptio
     });
 
     // Stage a content-keyed directory so the tools' directory arguments track all inputs.
-    const snapshot = stageProject(b, options.project) catch |err|
+    const snapshot = stageProject(b, options) catch |err|
         std.debug.panic("addUiBake could not read {f}: {s}", .{ options.project, @errorName(err) });
     var project = snapshot;
     var import_report: ?std.Build.LazyPath = null;
@@ -99,6 +111,7 @@ pub fn addUiBake(b: *std.Build, dep: *std.Build.Dependency, options: UiBakeOptio
         const stage_import = tool(ui_build, tools_ui, "ui-build-import", "tools/build_import.zig");
         const run = b.addRunArtifact(stage_import);
         run.addArtifactArg(importer);
+        run.addDirectoryArg(snapshot);
         run.addFileArg(snapshot.path(b, gumx));
         const imported = run.addOutputDirectoryArg("imported");
         run.addArg(std.fs.path.dirnamePosix(gumx) orelse ".");
@@ -106,8 +119,8 @@ pub fn addUiBake(b: *std.Build, dep: *std.Build.Dependency, options: UiBakeOptio
         import_report = imported.path(b, "import-report.txt");
 
         const stage = b.addWriteFiles();
-        project = stage.addCopyDirectory(snapshot, "project", .{ .exclude_extensions = &.{".ui.zon"} });
-        _ = stage.addCopyDirectory(imported, "project", .{ .include_extensions = &.{".ui.zon"} });
+        project = stage.addCopyDirectory(snapshot, "project", .{});
+        _ = stage.addCopyDirectory(imported, "project", .{ .include_extensions = &.{ui_source_suffix} });
     }
 
     const run = b.addRunArtifact(tool(ui_build, tools_ui, "ui-bake", "tools/bake.zig"));
@@ -132,8 +145,13 @@ pub fn addUiBake(b: *std.Build, dep: *std.Build.Dependency, options: UiBakeOptio
     };
 }
 
-fn stageProject(b: *std.Build, source: std.Build.LazyPath) !std.Build.LazyPath {
+fn stageProject(b: *std.Build, options: UiBakeOptions) !std.Build.LazyPath {
+    const source = options.project;
     const copy = b.addWriteFiles();
+    const filters: std.Build.Step.WriteFile.CopyDirectoryOptions = .{
+        .include_extensions = options.include_extensions,
+        .exclude_extensions = options.exclude_extensions,
+    };
     const root = switch (source) {
         .src_path => |p| try p.owner.root.join(b.allocator, p.sub_path),
         .dependency => |p| try p.dependency.builder.root.join(b.allocator, p.sub_path),
@@ -141,9 +159,9 @@ fn stageProject(b: *std.Build, source: std.Build.LazyPath) !std.Build.LazyPath {
         .relative => |p| switch (p.base) {
             .cwd => std.Build.Cache.Path.initCwd(p.sub_path),
             .build_root => try b.root.join(b.allocator, p.sub_path),
-            else => return copy.addCopyDirectory(source, "project", .{}),
+            else => return copy.addCopyDirectory(source, "project", filters),
         },
-        .generated => return copy.addCopyDirectory(source, "project", .{}),
+        .generated => return copy.addCopyDirectory(source, "project", filters),
     };
 
     const io = b.graph.io;
@@ -152,17 +170,23 @@ fn stageProject(b: *std.Build, source: std.Build.LazyPath) !std.Build.LazyPath {
     var walker = try dir.walkSelectively(b.allocator);
     defer walker.deinit();
     errdefer while (walker.stack.items.len != 0) walker.leave(io);
-    b.dependOnDirectoryContents(source);
+    b.dependOnDirectoryMetadata(source);
     var files: std.ArrayList([]const u8) = .empty;
     while (try walker.next(io)) |entry| {
         if (entry.kind == .directory) {
-            if (std.mem.eql(u8, entry.basename, ".git") or
-                std.mem.eql(u8, entry.basename, ".zig-cache") or
-                std.mem.eql(u8, entry.basename, "zig-pkg") or
-                std.mem.eql(u8, entry.basename, "zig-out")) continue;
-            b.dependOnDirectoryContents(source.path(b, entry.path));
-            try walker.enter(io, entry);
+            const excluded_directories = [_][]const u8{ ".git", ".zig-cache", "zig-pkg", "zig-out", "bin", "obj" };
+            for (excluded_directories) |excluded| {
+                if (std.mem.eql(u8, entry.basename, excluded)) break;
+            } else {
+                b.dependOnDirectoryMetadata(source.path(b, entry.path));
+                try walker.enter(io, entry);
+            }
         } else if (entry.kind == .file and !std.mem.eql(u8, entry.basename, ".git")) {
+            if (matchesSuffix(entry.basename, filters.exclude_extensions)) continue;
+            if (filters.include_extensions) |included| {
+                if (!matchesSuffix(entry.basename, included)) continue;
+            }
+            if (options.gumx != null and std.mem.endsWith(u8, entry.basename, ui_source_suffix)) return error.MixedGumAndNativeUi;
             try files.append(b.allocator, b.dupe(entry.path));
         }
     }
@@ -173,6 +197,11 @@ fn stageProject(b: *std.Build, source: std.Build.LazyPath) !std.Build.LazyPath {
     }.lessThan);
     for (files.items) |path| _ = copy.addCopyFile(source.path(b, path), path);
     return copy.getDirectory();
+}
+
+fn matchesSuffix(name: []const u8, suffixes: []const []const u8) bool {
+    for (suffixes) |suffix| if (std.mem.endsWith(u8, name, suffix)) return true;
+    return false;
 }
 
 fn addBakeInputs(run: *std.Build.Step.Run, options: UiBakeOptions) void {
