@@ -36,6 +36,11 @@ fn headers(ndk: Android, b: *std.Build) [2]std.Build.LazyPath {
     };
 }
 
+pub fn tool(ndk: Android, b: *std.Build, name: []const u8) []const u8 {
+    const suffix = if (b.graph.host.result.os.tag == .windows) ".exe" else "";
+    return b.fmt("{s}/bin/{s}{s}", .{ std.fs.path.dirname(ndk.sysroot).?, name, suffix });
+}
+
 pub fn addTranslateHeaders(ndk: Android, translate: *std.Build.Step.TranslateC) void {
     translate.defineCMacro("_FORTIFY_SOURCE", "0");
     for (ndk.headers(translate.step.owner)) |dir| translate.addSystemIncludePath(dir);
