@@ -37,7 +37,7 @@ Gum.MonoGame) and owns the whole UI stack. resss02 and snkrx both move to it. Th
  runtime (Zig)    tree · layout · states · controls · text · emit  ──►  draw list (+ atlas uploads)
                                     │ C ABI
                                     ▼
- hosts            GabKit.Mono (MonoGame, C#) · raylib (Zig) · later sokol_gfx / SDL3
+ hosts            SDL3 + SDL GPU (Zig, new games) · GabKit.Mono (MonoGame, C#) · raylib (Zig tools, tests)
 ```
 
 Code lives in gabkit beside the Gum runtime until it replaces it: `ui/src` (runtime), `ui/tools` (bake, importer,
@@ -187,7 +187,19 @@ One engine for all text, every script, English included. The U3 [text implementa
   rasterizes nothing while the pre-warmed glyphs remain in the atlas. Match the screen’s language, width and line cap
   when pre-warming ellipsized text.
 - **Effects:** outline, shadow and glow from the SDF; in bitmap mode, outline and shadow from the rasterized glyph.
-- **Rich text:** a span syntax (color, style, inline icon) in strings, parsed once at bake for static strings.
+- **Rich text** (U3b; owner decisions 2026-11-19): TMP-style tags with a strict grammar (properly nested, explicitly
+  closed, a whitelist; an error, never silently literal): `<b>` `<i>` `<style=name>` `<color=palette|#hex>`
+  `<size=%|em>` `<icon=name/>` `<link=id>` `<fx=name>` `<nobr>` and `{0}` arguments. `\<` and `\\` escape.
+  Translated strings may use `<color>` and `<size>`; a nested size replaces the outer one instead of compounding.
+  A string becomes plain text plus flat style runs over codepoints (no tree), parsed at bake and at localization
+  import, so static and translated strings are never parsed at runtime; runtime strings use a push/pop builder,
+  and `{n}` arguments are inserted as plain text, never parsed. Only shaping attributes (face, weight, real italic,
+  features, language) split shaping runs, with full context; paint attributes (tint, size in SDF mode, underline,
+  synthetic bold, effects, links) apply per glyph after shaping, the whole grapheme cluster taking its first
+  codepoint's style (the validator warns at a split cluster). Icons are U+FFFC glyphs replaced after shaping and
+  drawn in the same draw list. Each glyph carries its style, link, effect and logical order, so a tap resolves to a
+  link id and a typewriter reveal follows logical order. The bake checks each translation's icons, links and
+  arguments against the source string.
 - **Order of scripts:** Latin with diacritics (Vietnamese) and Cyrillic, then CJK, then Arabic and Hebrew
   (with mirrored layouts), then Thai and Devanagari. The API is the same from the first version; only test corpora
   and fonts are added.
@@ -203,6 +215,10 @@ One engine for all text, every script, English included. The U3 [text implementa
   writes validate the batch before publishing any changes.
 - **Controls:** button, toggle, radio, tabs, scroll view and text input carry over from `gum/src/controls`, bound
   to state categories by name.
+- **Paint transform:** a node's scale and offset (U2), and rotation (U4b), applied to its subtree's draw commands
+  without relayout, and inverted by hit testing. A rotated clipping node clips to its rotated rectangle's bounding
+  box; squash and stretch combined with rotation (skew) is deferred. Game motion (springs, shakes, tweens from
+  `ui_policy.tween`) drives it.
 - **Transitions:** tweens between states (duration, easing), stepped by the host's `step(dt)`, deterministic for
   tests.
 
@@ -265,14 +281,17 @@ edits.
 | U1 | Format, bake, importer | resss02's Kit and snkrx's Home round-trip Gum → ZON → `.uib`; the bake validates every field |
 | U2 | Layout and runtime | Imported Forge, Shop and snkrx Home render, with measured differences reviewed; twin check passes; per-change cost at or below the Gum runtime's |
 | U3 | Text, Latin and CJK | English, Vietnamese and Japanese strings shaped, wrapped and drawn from the atlas in raylib and GabKit.Mono; pre-warming; zero allocations per frame once warm |
-| U4 | Controls, states, transitions; GabKit.Mono v2 | snkrx runs on it; resss02's gumkit emits ZON |
+| U3b | Rich text | The §5 tag set parsed at bake and localization import with errors; icons and links in the draw list and hit test; translated strings validated against their source; zero allocations per frame once warm |
+| U4a | C ABI and GabKit.Mono v2, states, hit test, runtime item factory, rect and size read-back, cheap per-frame writes (scroll as clip plus offset), U3 text in place of the interim BMFont engine, generated typed bindings for C# and Zig node ids | snkrx moves its Gum screens (all but the Name text input) |
+| U4b | Text input and soft keyboard, paint rotation, transitions, resss02's gumkit emits ZON | snkrx's Name popup moves; resss02's Gum project and .NET tooling are removed |
 | U5 | Editor: viewer and inspector | Open, preview, select, edit, drag, undo, save back |
 | U6 | Editor: structure, states, assets | A new screen built only in the editor |
 | U7 | Text: right-to-left and complex scripts | Arabic and Hebrew with mirrored layouts, Thai and Devanagari, against the corpora |
 
-U3 and U5 can run alongside U2 once the format (U1) is fixed.
+U3 and U5 can run alongside U2 once the format (U1) is fixed. U4a, U4b and U3b run in parallel after U2 and U3.
+The SDL3 host and SDL GPU drawer are a separate GabKit milestone beside U4 (resss02 technical doc, T18).
 
 ## 11. Open questions
 
-- **Host renderers:** raylib now; sokol_gfx or SDL3 later (resss02 technical doc, T12). The draw list and atlas
-  uploads stay API-neutral, so only the backend module changes.
+- **Host renderers:** decided 2026-11-19: new games draw through SDL's GPU API only (architecture.md §2); raylib
+  stays for tools and tests. The draw list and atlas uploads stay API-neutral, so only the backend module changes.
