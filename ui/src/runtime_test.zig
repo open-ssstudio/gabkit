@@ -1449,3 +1449,23 @@ test "subtree bounds retain pixels at fractional paint boundaries" {
     try testing.expectEqual(@as(f32, 0), frame.list.commands[1].quad.dst.x);
     try testing.expectEqual(@as(?tree.Id, 2), hit.hitTest(&t, 0, 5, null));
 }
+
+fn acceptAll(_: *anyopaque, _: tree.Id) bool {
+    return true;
+}
+
+test "hit policy follows Gum: a non-root parent only exposes children over its own rect" {
+    const nodes = [_]uib.Node{
+        .{ .end = 3, .component = null, .local = .{ .name = "Root", .size = px(200, 200) } },
+        .{ .end = 3, .component = null, .local = .{ .name = "Panel", .size = px(50, 50) } },
+        .{ .end = 3, .component = null, .local = .{ .name = "Button", .size = px(20, 20), .offset = .{ 100, 100 }, .sprite = .{ .tex = "art.png" } } },
+    };
+    const model: uib.Model = .{ .textures = textures, .documents = &.{doc("Screen", .screen, 0)}, .nodes = &nodes };
+    var t = try tree.Tree.init(a, model, "Screen", null);
+    defer t.deinit();
+    _ = try layout.ensure(&t, view);
+    var dummy: u8 = 0;
+    const policy: hit.Policy = .{ .ptr = &dummy, .accepts = acceptAll, .expose_children = acceptAll };
+    try testing.expectEqual(@as(?tree.Id, 0), hit.hitTest(&t, 110, 110, policy));
+    try testing.expectEqual(@as(?tree.Id, 2), hit.hitTest(&t, 110, 110, null));
+}

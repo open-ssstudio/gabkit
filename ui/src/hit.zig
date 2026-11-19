@@ -19,7 +19,9 @@ fn visit(t: *const tree.Tree, index: tree.Index, scope: PaintScope, x: f32, y: f
     if (scope.clip) |clip| if (!contains(clip, x, y)) return null;
     const painted = scope.enter(t, n) orelse return null;
     const public = t.publicId(index);
-    const over_children = if (n.p.clip)
+    // Under a host policy Gum's rule applies: only the screen root searches children outside its own rect.
+    const gum_rule = policy != null and index != 0;
+    const over_children = if (n.p.clip or gum_rule)
         contains(painted.bounds, x, y)
     else
         n.subtree_ink.mightContain(painted.map, t, x, y);
