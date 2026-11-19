@@ -145,6 +145,55 @@ Run `zig build shot -- --world-benchmark` in `host/` to time 5,000 sprites acros
 distributions. It reports draw count and CPU time for preparation, encoding and submission.
 Fence waits run outside the measured interval.
 
+## Audio
+
+`host.audio.Mixer.init` returns an allocator-owned mixer at a stable address and opens one initially paused SDL
+playback stream. Size the clip, voice and bus pools at initialization. Call its methods from a single game
+thread. `loadWav` takes WAV bytes and `loadPcm` takes an SDL source format and interleaved mono or stereo PCM. Both copy and convert to 48 kHz stereo f32. A game
+can pass synthesized 22.05 kHz mono f32 with `std.mem.sliceAsBytes`. Loading can run during playback. The
+mixer publishes each clip with a release store to its clip count. The audio thread acquires that count and
+reads published clips as immutable data. Clip IDs stay valid until `deinit`, which closes the SDL stream
+and waits for its callback before releasing memory.
+
+`play` accepts a clip ID, linear volume, pitch ratio (1 is the original pitch) and an optional `loop` flag.
+It returns a voice handle on enqueue, including while paused or before the first resume. `setVoice` changes
+volume and pitch, `stop` stops one voice, and `stopAll` stops the active voices. A finished or stolen handle
+is ignored. The default cap is four voices per clip. At the clip cap the mixer replaces the oldest voice
+of that clip. At the global cap only non-looping voices are eligible, and the mixer steals the oldest
+eligible voice that respects the clip cap. If no voice is eligible, the callback drops the play and
+increments `droppedCommands()`. Audible stops and steals add a 3 ms linear fade using
+the voice's gain at the time of the command. A replacement voice fades in over the same interval.
+`setMasterDb` and `setBusDb` take gains in dB (0 dB is unity, −80 dB is mute). Changes to voice volume,
+bus gain and master gain ramp linearly from their current value to the new target over 3 ms. The initial
+mix and each newly started voice begin at their requested gains. The mixer sums voices and fades, then
+hard-clamps the result to [−1, 1].
+
+The game thread submits play, stop and voice commands through a 256-entry single-producer, single-consumer
+ring. Plays leave 16 slots reserved for `stop`, `stopAll` and `setVoice`. Rejected plays return null,
+and control commands return false if they exhaust the ring. Both increment `droppedCommands()`.
+Master and bus setters publish atomic targets independently of the ring. Each callback picks up the latest
+target for each gain and owns the gain ramps, voices and scratch buffer. The callback consumes one batch
+of commands in order, mixes the requested frames in
+1,024-frame chunks and submits them to SDL. It takes no GabKit locks and needs no per-frame call from the
+game. For an empty stream that needs resampling, the callback also supplies SDL 3.4's filter lookahead.
+SDL holds its own stream lock in the callback and uses it recursively for stream operations. Failed
+writes increment `failedWrites()`.
+
+The mixer prewarms the four 8 KiB chunks retained by SDL 3.4's copy queue. Game-thread commands and the
+mixer's callback use fixed storage. Large-period devices, including some Bluetooth and Android AAudio
+outputs, can exceed the retained queue capacity and make SDL allocate on the audio thread. SDL may also
+allocate for format conversion during warm-up or after a device change.
+
+On this machine's default SDL `pipewire` driver at 48 kHz, the probe measured play-to-SDL-mix latency of
+about 10 ms on average and 21 ms maximum with a 1,024-frame period. At 256 frames it averaged about
+2.5 ms. Device and server buffering add output latency beyond the SDL mix. The probe also checks postmix
+continuity during a 120 ms game-thread stall.
+
+The game calls `mixer.pause()` from its `.background` handler and `mixer.@"resume"()` from `.foreground`.
+Pausing the SDL playback device preserves mixed data and freezes voices at their current mix cursors.
+The first callback after resume drains queued commands in order. Plays accumulated while paused can start
+together in a burst, subject to the clip and voice caps. SDL failures have diagnostic text in `SDL_GetError()`.
+
 ## Build and tools
 
 ```sh
