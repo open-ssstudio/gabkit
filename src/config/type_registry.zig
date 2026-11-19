@@ -25,7 +25,7 @@ pub fn TypeRegistry(comptime Interface: type, comptime behaviours: anytype) type
     const BT = @TypeOf(behaviours);
     const binfo = @typeInfo(BT).@"struct";
     const n = binfo.field_names.len;
-    if (n == 0) @compileError("TypeRegistry needs at least one behaviour");
+    if (n == 0) return Empty(Interface);
 
     const types: [n]type = comptime blk: {
         var t: [n]type = undefined;
@@ -240,6 +240,47 @@ pub fn TypeRegistry(comptime Interface: type, comptime behaviours: anytype) type
             return @fromBackingInt(@intCast(i));
         }
     };
+}
+
+/// A registry with no behaviours yet: every lookup returns null. The key kind is unknown, so any scalar key is
+/// accepted; there is no `Key`, `keys` or `strategy`.
+fn Empty(comptime Interface: type) type {
+    return struct {
+        pub const count = 0;
+        pub const Behaviours: [0]type = .{};
+        pub const behaviour_names: [0][]const u8 = .{};
+        pub const vtables: [0]Interface = .{};
+        pub const Tag = @Enum(noreturn, .exhaustive, &.{}, &.{});
+        pub const Tagged = @Union(.auto, Tag, &.{}, &.{}, &.{});
+
+        pub fn indexOf(key: anytype) ?usize {
+            const info = @typeInfo(@TypeOf(key));
+            if (comptime info == .pointer and info.pointer.size == .slice and info.pointer.child != u8)
+                @compileError("TypeRegistry takes a scalar key; look up list elements individually");
+            return null;
+        }
+
+        pub fn vtable(key: anytype) ?*const Interface {
+            _ = indexOf(key);
+            return null;
+        }
+
+        pub fn tagOf(key: anytype) ?Tag {
+            _ = indexOf(key);
+            return null;
+        }
+    };
+}
+
+test "an empty registry finds nothing" {
+    const VT = struct { run: *const fn (i32) i32 };
+    const R = TypeRegistry(VT, .{});
+    try std.testing.expectEqual(0, R.count);
+    try std.testing.expectEqual(@as(?usize, null), R.indexOf(@as(u32, 1)));
+    try std.testing.expectEqual(@as(?usize, null), R.indexOf(@as(?i64, null)));
+    try std.testing.expect(R.vtable("fire") == null);
+    try std.testing.expect(R.tagOf(7) == null);
+    try std.testing.expectEqual(0, @typeInfo(R.Tagged).@"union".field_names.len);
 }
 
 test "int keys with blocks" {
