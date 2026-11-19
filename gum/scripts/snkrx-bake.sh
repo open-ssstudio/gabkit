@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Bakes screens of snkrx's Gum project with gum-bake, from a private copy (snkrx is read-only here).
-# Usage: gum/scripts/snkrx-bake.sh [Root ...]     (default: Home; a root is a screen/component name or a `Prefix/`)
+# Usage: gum/scripts/snkrx-bake.sh [--out DIR] [Root ...]     (default: Home; a root is a screen/component name or a `Prefix/`)
+# --out DIR (or SNKRX_OUT) exports the bakes, their .deps files and referenced FontCache PNGs.
 # Env:   SNKRX_SRC  snkrx's `src` folder (default ~/ws/snkrx-inspr/src)
 #        RESSS_REPO resss02 checkout whose tools/gum.sh runs gumcli (default ~/ws/idle-001)
 #        SNKRX_TEXT_SCALES  space-separated text scales k (e.g. "2 3"): also generates the FontCache pages at
@@ -36,26 +37,53 @@ src="${SNKRX_SRC:-$HOME/ws/snkrx-inspr/src}"
 repo="${RESSS_REPO:-$HOME/ws/idle-001}"
 art="$here/artifacts"
 mirror="$art/snkrx-gum"
-proj="$mirror/Snapback.Game/Gum"
 bake="$here/zig-out/bin/gum-bake"
 [ -x "$bake" ] || { echo "build first: (cd $here && zig build -Doptimize=ReleaseSafe)" >&2; exit 2; }
 [ -f "$src/Snapback.Game/Gum/Snapback.gumx" ] || { echo "no Snapback.gumx under $src" >&2; exit 2; }
-roots=("$@"); [ "${#roots[@]}" -gt 0 ] || roots=(Home)
+export_dir="${SNKRX_OUT:-}"
+roots=()
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --out)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "--out needs a directory" >&2; exit 2; }
+      export_dir="$2"
+      shift
+      ;;
+    --*) echo "unknown option: $1" >&2; exit 2 ;;
+    *) roots+=("$1") ;;
+  esac
+  shift
+done
+[ "${#roots[@]}" -gt 0 ] || roots=(Home)
 
-mkdir -p "$mirror/Snapback.Game/Gum" "$mirror/Snapback.Desktop/Content/Ui" "$mirror/Snapback.Desktop/Content/Fonts" "$art/snkrx"
+fonts="$art/snkrx-fonts"
+output="$art/snkrx"
+if [ -n "$export_dir" ]; then
+  mkdir -p "$here/.zig-cache"
+  scratch="$(mktemp -d "$here/.zig-cache/snkrx-bake.XXXXXX")"
+  trap 'rm -rf -- "$scratch"' EXIT
+  mirror="$scratch/mirror"
+  fonts="$scratch/fonts"
+  output="$export_dir"
+fi
+(cd "$repo" && tools/dotnet.sh tool restore >/dev/null)
+gum_fonts() {
+  XDG_DATA_HOME="$fonts" GUM_TOOLS_RESTORED=1 "$repo/tools/gum.sh" fonts "$1"
+}
+proj="$mirror/Snapback.Game/Gum"
+
+mkdir -p "$mirror/Snapback.Game/Gum" "$mirror/Snapback.Desktop/Content/Ui" "$mirror/Snapback.Desktop/Content/Fonts" "$output"
 rsync -a --delete "$src/Snapback.Game/Gum/" "$proj/"
 rsync -a --delete "$src/Snapback.Desktop/Content/Ui/" "$mirror/Snapback.Desktop/Content/Ui/"
 rsync -a --delete "$src/Snapback.Desktop/Content/Fonts/" "$mirror/Snapback.Desktop/Content/Fonts/"
 
-fonts="$art/snkrx-fonts"
 mkdir -p "$fonts/fonts"
 cp "$mirror/Snapback.Desktop/Content/Fonts/LilitaOne-Regular.ttf" "$fonts/fonts/LilitaOne-Regular.ttf"
 python3 -I "$here/scripts/ttf-rename.py" "$mirror/Snapback.Desktop/Content/Fonts/Fredoka-SemiBold.ttf" \
   "$fonts/fonts/FredokaSemiBold.ttf" "Fredoka SemiBold"
 
 # the rsync above removed any FontCache from the copy, so every font is generated fresh
-(cd "$repo" && tools/dotnet.sh tool restore >/dev/null)
-fonts_out="$(XDG_DATA_HOME="$fonts" GUM_TOOLS_RESTORED=1 "$repo/tools/gum.sh" fonts "$proj/Snapback.gumx" 2>&1)"
+fonts_out="$(gum_fonts "$proj/Snapback.gumx" 2>&1)"
 if grep -q "is not installed" <<<"$fonts_out"; then
   echo "$fonts_out" | grep "is not installed" | sort -u >&2
   echo "gumcli fell back to another font; see the header of this script" >&2
@@ -87,7 +115,7 @@ for f in list(root.rglob("*.gusx")) + list(root.rglob("*.gucx")) + list(root.rgl
         n += 1
 print(f"k={k:g}: scaled FontSize in {n} files")
 PY
-  out="$(XDG_DATA_HOME="$fonts" GUM_TOOLS_RESTORED=1 "$repo/tools/gum.sh" fonts "$scaled/Snapback.gumx" 2>&1)"
+  out="$(gum_fonts "$scaled/Snapback.gumx" 2>&1)"
   if grep -q "is not installed" <<<"$out"; then echo "$out" | grep "is not installed" | sort -u >&2; exit 1; fi
   echo "k=$k: $(echo "$out" | tail -1)"
   cp -n "$scaled"/FontCache/* "$proj/FontCache/"
@@ -110,8 +138,33 @@ echo "extra textures: ${#extra[@]}"
 status=0
 for root in "${roots[@]}"; do
   name="${root%/}"
-  out="$art/snkrx/${name//\//_}.bin"
+  out="$output/${name//\//_}.bin"
   echo "== $root"
-  "$bake" "$proj/Snapback.gumx" "$out" --root "$root" ${text_scale_args[@]+"${text_scale_args[@]}"} ${texture_args[@]+"${texture_args[@]}"} || status=1
+  deps_args=()
+  [ -z "$export_dir" ] || deps_args=(--deps "${out%.bin}.deps")
+  if ! "$bake" "$proj/Snapback.gumx" "$out" --root "$root" "${text_scale_args[@]}" "${texture_args[@]}" "${deps_args[@]}"; then
+    status=1
+    continue
+  fi
+  [ -n "$export_dir" ] || continue
+  echo "wrote ${out%.bin}.deps"
+  if ! "$bake" "$out" --list-textures > "$scratch/textures"; then
+    status=1
+    continue
+  fi
+  while IFS= read -r path; do
+    case "$path" in
+      FontCache/*.[pP][nN][gG])
+        if [[ "$path/" == */../* ]]; then
+          echo "invalid FontCache path: $path" >&2
+          status=1
+          continue
+        fi
+        mkdir -p "$output/${path%/*}"
+        cp -- "$proj/$path" "$output/$path"
+        echo "wrote $output/$path"
+        ;;
+    esac
+  done < "$scratch/textures"
 done
-exit $status
+exit "$status"

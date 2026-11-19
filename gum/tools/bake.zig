@@ -1,7 +1,7 @@
 //! gum-bake: Gum project (.gumx + .gucx/.gusx/.gutx) -> baked binary for the runtime.
 //!
 //!   gum-bake <project.gumx | baked.bin> [out.bin] [--root NAME|PREFIX/]... [--text-scale K]...
-//!            [--texture PATH]... [--dump-layout ELEMENT] [--dump-draw ELEMENT] [--dump-text ELEMENT]
+//!            [--texture PATH]... [--dump-layout ELEMENT] [--dump-draw ELEMENT] [--dump-text ELEMENT] [--deps FILE] [--list-textures]
 //!
 //! * `--root` limits the bake to the named screens/components (a name ending in `/` is a prefix); default is all.
 //! * `--text-scale K` (repeatable) also bakes the FontCache pages at the raster sizes Gum's text oversampling asks for
@@ -17,6 +17,8 @@
 //!   (readable by `gum-shot --json`). Both run on the baked data read back from bytes, as a game would load it.
 //! * `--dump-text E` prints, for every text node of E, the FontCache page it draws from at the text scale (the last
 //!   `--text-scale K`, else 1) and a count of the nodes that get a raster page (`oversampled`) against the regular font.
+//! * `--deps FILE` records the bake options and hashes of the inputs read from the project.
+//! * `--list-textures` prints the baked texture table paths, one per line.
 //! * A `.bin` input skips the bake.
 //! * Unsupported variables are all listed before the bake fails (exit code 1). Warnings (variables skipped because
 //!   their instance no longer exists) go to stderr and do not fail the bake.
@@ -26,7 +28,7 @@ const Io = std.Io;
 const gum = @import("gk_gum");
 
 const usage =
-    \\usage: gum-bake <project.gumx | baked.bin> [out.bin] [--root NAME|PREFIX/]... [--text-scale K]... [--texture PATH]... [--dump-layout ELEMENT] [--dump-draw ELEMENT] [--dump-text ELEMENT]
+    \\usage: gum-bake <project.gumx | baked.bin> [out.bin] [--root NAME|PREFIX/]... [--text-scale K]... [--texture PATH]... [--dump-layout ELEMENT] [--dump-draw ELEMENT] [--dump-text ELEMENT] [--deps FILE] [--list-textures]
     \\
 ;
 
@@ -57,13 +59,17 @@ fn run(gpa: std.mem.Allocator, io: Io, args: []const [:0]const u8, out: *Io.Writ
     var dump_layout: ?[]const u8 = null;
     var dump_draw: ?[]const u8 = null;
     var dump_text: ?[]const u8 = null;
+    var deps_path: ?[]const u8 = null;
+    var list_textures = false;
     var roots: std.ArrayList([]const u8) = .empty;
     var text_scales: std.ArrayList(f32) = .empty;
     var textures: std.ArrayList([]const u8) = .empty;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a: []const u8 = args[i];
-        if (std.mem.startsWith(u8, a, "--")) {
+        if (std.mem.eql(u8, a, "--list-textures")) {
+            list_textures = true;
+        } else if (std.mem.startsWith(u8, a, "--")) {
             i += 1;
             if (i >= args.len) {
                 try err.writeAll(usage);
@@ -81,6 +87,8 @@ fn run(gpa: std.mem.Allocator, io: Io, args: []const [:0]const u8, out: *Io.Writ
                 try text_scales.append(arena, k);
             } else if (std.mem.eql(u8, a, "--texture")) {
                 try textures.append(arena, v);
+            } else if (std.mem.eql(u8, a, "--deps")) {
+                deps_path = v;
             } else if (std.mem.eql(u8, a, "--dump-layout")) {
                 dump_layout = v;
             } else if (std.mem.eql(u8, a, "--dump-draw")) {
@@ -104,14 +112,29 @@ fn run(gpa: std.mem.Allocator, io: Io, args: []const [:0]const u8, out: *Io.Writ
         try err.writeAll(usage);
         return 2;
     };
-    if (out_path == null and dump_layout == null and dump_draw == null and dump_text == null) {
+    if (out_path == null and dump_layout == null and dump_draw == null and dump_text == null and deps_path == null and !list_textures) {
         try err.writeAll(usage);
         return 2;
     }
 
     const cwd = Io.Dir.cwd();
+    if (deps_path) |lock| {
+        if (out_path) |bin| {
+            const base = try std.process.currentPathAlloc(io, arena);
+            const lock_abs = try std.fs.path.resolveAlloc(arena, &.{ base, lock });
+            const bin_abs = try std.fs.path.resolveAlloc(arena, &.{ base, bin });
+            if (std.mem.eql(u8, lock_abs, bin_abs)) {
+                try err.writeAll("--deps and the bake need separate output files\n");
+                return 2;
+            }
+        }
+    }
     var bytes: []u8 = undefined;
     if (std.mem.endsWith(u8, in_path, ".bin")) {
+        if (deps_path != null) {
+            try err.writeAll("--deps needs a .gumx input\n");
+            return 2;
+        }
         bytes = try cwd.readFileAlloc(io, in_path, arena, .limited(1 << 30));
     } else {
         const dir_path = std.fs.path.dirname(in_path) orelse ".";
@@ -119,7 +142,10 @@ fn run(gpa: std.mem.Allocator, io: Io, args: []const [:0]const u8, out: *Io.Writ
         defer dir.close(io);
         var ds: gum.bake.DirSource = .{ .dir = dir, .io = io };
         var diag: gum.project.Diag = .{ .arena = arena };
-        bytes = gum.bake.bakeToBytesWith(gpa, arena, ds.source(), &diag, std.fs.path.basename(in_path), .{ .roots = roots.items, .text_scales = text_scales.items, .textures = textures.items }) catch |e| {
+        var deps: gum.bake.Dependencies = .{ .upstream = ds.source(), .arena = arena };
+        const opts: gum.bake.Options = .{ .roots = roots.items, .text_scales = text_scales.items, .textures = textures.items };
+        const source = if (deps_path != null) deps.source() else ds.source();
+        bytes = gum.bake.bakeToBytesWith(gpa, arena, source, &diag, std.fs.path.basename(in_path), opts) catch |e| {
             for (diag.warnings.items) |m| try err.print("warning: {s}\n", .{m});
             for (diag.msgs.items) |m| try err.print("{s}\n", .{m});
             try err.print("bake failed: {s} ({d} problem(s))\n", .{ @errorName(e), diag.msgs.items.len });
@@ -127,19 +153,27 @@ fn run(gpa: std.mem.Allocator, io: Io, args: []const [:0]const u8, out: *Io.Writ
         };
         defer gpa.free(bytes);
         for (diag.warnings.items) |m| try err.print("warning: {s}\n", .{m});
+        if (deps_path) |p| {
+            var contents: Io.Writer.Allocating = .init(arena);
+            try deps.write(&contents.writer, opts);
+            try cwd.writeFile(io, .{ .sub_path = p, .data = contents.written() });
+        }
         if (out_path) |p| {
             try cwd.writeFile(io, .{ .sub_path = p, .data = bytes });
-            try out.print("baked {s}: {d} bytes\n", .{ p, bytes.len });
+            const log = if (list_textures) err else out;
+            try log.print("baked {s}: {d} bytes\n", .{ p, bytes.len });
         }
-        return try dumps(gpa, arena, bytes, dump_layout, dump_draw, dump_text, if (text_scales.items.len != 0) text_scales.items[text_scales.items.len - 1] else 1, out, err);
+        return try dumps(gpa, arena, bytes, list_textures, dump_layout, dump_draw, dump_text, if (text_scales.items.len != 0) text_scales.items[text_scales.items.len - 1] else 1, out, err);
     }
-    return try dumps(gpa, arena, bytes, dump_layout, dump_draw, dump_text, if (text_scales.items.len != 0) text_scales.items[text_scales.items.len - 1] else 1, out, err);
+    return try dumps(gpa, arena, bytes, list_textures, dump_layout, dump_draw, dump_text, if (text_scales.items.len != 0) text_scales.items[text_scales.items.len - 1] else 1, out, err);
 }
 
-fn dumps(gpa: std.mem.Allocator, arena: std.mem.Allocator, bytes: []const u8, dump_layout: ?[]const u8, dump_draw: ?[]const u8, dump_text: ?[]const u8, text_scale: f32, out: *Io.Writer, err: *Io.Writer) !u8 {
-    if (dump_layout == null and dump_draw == null and dump_text == null) return 0;
+fn dumps(gpa: std.mem.Allocator, arena: std.mem.Allocator, bytes: []const u8, list_textures: bool, dump_layout: ?[]const u8, dump_draw: ?[]const u8, dump_text: ?[]const u8, text_scale: f32, out: *Io.Writer, err: *Io.Writer) !u8 {
+    const dump_element = dump_layout orelse dump_draw orelse dump_text;
+    if (!list_textures and dump_element == null) return 0;
     const d = try gum.data.read(arena, bytes);
-    const name = dump_layout orelse dump_draw orelse dump_text.?;
+    if (list_textures) for (d.textures) |tx| try out.print("{s}\n", .{tx.path});
+    const name = dump_element orelse return 0;
     const t = gum.tree.Tree.init(gpa, &d, name) catch |e| {
         try err.print("cannot instantiate '{s}': {s}\n", .{ name, @errorName(e) });
         return 1;

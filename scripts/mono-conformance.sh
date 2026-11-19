@@ -30,7 +30,7 @@ snk=gum/artifacts/snkrx-gum/Snapback.Game/Gum
 if [[ $# -eq 0 || "$1" == "--bench" ]] && [[ -f gum/artifacts/snkrx/Home.bin && -f gum/artifacts/snkrx-ref/Home-gum.png ]]; then
   "${app[@]}" "$@" --out artifacts/mono/conformance-home --gum-project "$snk" --gumx Snapback.gumx --bin gum/artifacts/snkrx/Home.bin \
     --canvas 270x480 --screen Home:270x480:gum/artifacts/snkrx-ref/Home-gum.png --text-var Profile.LevelText \
-    --split Scene --swap Profile.Art=../../Snapback.Desktop/Content/Ui/unit-pip.png \
+    --split Scene --paint-transform Gifts --swap Profile.Art=../../Snapback.Desktop/Content/Ui/unit-pip.png \
     --swap Stage.Map=../../Snapback.Desktop/Content/Ui/art_map-glasshollow.png || status=1
 fi
 

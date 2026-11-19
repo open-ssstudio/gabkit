@@ -99,7 +99,7 @@ public sealed class GumDrawer
                         NineSlice(batch, textures[c.texture], in c);
                         break;
                     case gk_gum_cmd_kind.scissor_push:
-                        Push(c.dst, vp, transform);
+                        Push(c.dst, vp);
                         ApplyScissor(batch, device, transform);
                         break;
                     case gk_gum_cmd_kind.scissor_pop:
@@ -184,8 +184,11 @@ public sealed class GumDrawer
     {
         int sw = (int)MathF.Round(c.src.width), sh = (int)MathF.Round(c.src.height);
         if (sw <= 0 || sh <= 0) return;
+        // Preserve Gum's original scale arithmetic when the destination has that same width or height.
+        float scaleX = c.dst.width == sw * c.glyph_scale ? c.glyph_scale : c.dst.width / sw;
+        float scaleY = c.dst.height == sh * c.glyph_scale ? c.glyph_scale : c.dst.height / sh;
         Submit(batch, tex, (int)MathF.Round(c.src.x), (int)MathF.Round(c.src.y), sw, sh, c.dst.x, c.dst.y,
-            c.glyph_scale, c.glyph_scale, c.tint, glyph: true);
+            scaleX, scaleY, c.tint, glyph: true);
     }
 
     /// <summary>
@@ -197,6 +200,9 @@ public sealed class GumDrawer
         float scaleX, float scaleY, gk_gum_color tint, bool glyph)
     {
         float z = zoom;
+        // Extreme finite transforms can overflow the command or the projection to screen pixels.
+        if (!float.IsFinite((MathF.Abs(px) + MathF.Abs(sw * scaleX)) * z) ||
+            !float.IsFinite((MathF.Abs(py) + MathF.Abs(sh * scaleY)) * z)) return;
         bool whole = NearWhole(z);
         if (!whole && scaleX == scaleY) whole = NearWhole(z * scaleX);
         if (whole || glyph)
@@ -231,6 +237,7 @@ public sealed class GumDrawer
             px = x;
             py = y;
         }
+        if (!float.IsFinite(px) || !float.IsFinite(py) || !float.IsFinite(scaleX) || !float.IsFinite(scaleY)) return;
         batch.Draw(tex, new Vector2(px, py), new Rectangle(sx, sy, sw, sh),
             new Color(tint.r, tint.g, tint.b, tint.a), 0f, Vector2.Zero, new Vector2(scaleX, scaleY), SpriteEffects.None, 0f);
     }
@@ -245,9 +252,10 @@ public sealed class GumDrawer
     void NineSlice(SpriteBatch batch, Texture2D tex, in gk_gum_cmd n)
     {
         gk_rect s = n.src, d = n.dst;
+        if (!float.IsFinite(n.dst_border) || !float.IsFinite(d.width) || !float.IsFinite(d.height)) return;
         int full = (int)MathF.Round(n.border);
         int usedW = (int)MathF.Round(s.width), usedH = (int)MathF.Round(s.height);
-        float scale = n.dst_border / n.border;
+        float scale = n.border == 0 ? 0 : n.dst_border / n.border;
         Axis(full, scale, n.dst_border, d.width, out float dbx, out int sbx);
         Axis(full, scale, n.dst_border, d.height, out float dby, out int sby);
         int sbBottom = sby;
@@ -276,8 +284,9 @@ public sealed class GumDrawer
     {
         float sum = scale + scale;
         if (length < 0) length = 0;
-        dest = full * sum > length ? length * scale / sum : dstBorder;
-        source = Math.Min(full, (int)Round(length / sum));
+        float scaledLength = length * scale;
+        dest = full * sum > length ? (float.IsFinite(scaledLength) ? scaledLength / sum : length * 0.5f) : dstBorder;
+        source = sum == 0 ? (length > 0 ? full : 0) : (int)MathF.Min(full, Round(length / sum));
     }
 
     /// <summary>
@@ -287,14 +296,13 @@ public sealed class GumDrawer
     /// target pixels) and rounded to whole pixels, clamped to the viewport, then intersected with the level below
     /// (<c>Rectangle.Intersect</c>: no overlap is the empty rectangle at the origin).
     /// </summary>
-    void Push(gk_rect r, Viewport vp, in Matrix transform)
+    void Push(gk_rect r, Viewport vp)
     {
-        var offset = new Vector3(vp.X, vp.Y, 0);
-        var a = Vector3.Transform(new Vector3(r.x, r.y, 0), transform) + offset;
-        var b = Vector3.Transform(new Vector3(r.x + r.width, r.y + r.height, 0), transform) + offset;
         int minX = vp.X, maxX = vp.X + vp.Width, minY = vp.Y, maxY = vp.Y + vp.Height;
-        int x0 = Math.Clamp((int)Round(a.X), minX, maxX), y0 = Math.Clamp((int)Round(a.Y), minY, maxY);
-        int x1 = Math.Clamp((int)Round(b.X), minX, maxX), y1 = Math.Clamp((int)Round(b.Y), minY, maxY);
+        int x0 = ClipEdge(r.x * zoom + minX, minX, maxX);
+        int y0 = ClipEdge(r.y * zoom + minY, minY, maxY);
+        int x1 = ClipEdge((r.x + r.width) * zoom + minX, minX, maxX);
+        int y1 = ClipEdge((r.y + r.height) * zoom + minY, minY, maxY);
         int w = Math.Max(0, x1 - x0), h = Math.Max(0, y1 - y0);
         x1 = x0 + w;
         y1 = y0 + h;
@@ -311,6 +319,9 @@ public sealed class GumDrawer
         stack[q] = x0; stack[q + 1] = y0; stack[q + 2] = x1; stack[q + 3] = y1;
         depth++;
     }
+
+    static int ClipEdge(float v, int min, int max) =>
+        float.IsNaN(v) ? min : (int)Math.Clamp(Round(v), min, max);
 
     /// <summary>Restarts the batch with the top clip as the device scissor rectangle.</summary>
     void ApplyScissor(SpriteBatch batch, GraphicsDevice device, in Matrix transform)

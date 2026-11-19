@@ -84,6 +84,8 @@ static unsafe partial class Program
         Eq(3u, ce - cb, "T1 owns its three glyphs");
         Eq(gk_status.invalid_argument, GabKitNative.gk_gum_node_cmd_range(rt, tree, 999, &cb, &ce), "gum command range of an unknown node");
 
+        Eq(gk_status.ok, GabKitNative.gk_gum_tree_set_paint_transform(rt, tree, t1, 1.25f, 0.75f, 2, -1, 0.5f, 0.5f), "gum paint transform");
+
         uint hit;
         Eq(gk_status.ok, GabKitNative.gk_gum_hit_test(rt, tree, 20, 20, &hit), "gum hit test");
         gk_rect r;

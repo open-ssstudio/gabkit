@@ -541,6 +541,44 @@ test "baker adds the raster sizes of a text scale for the pages that exist" {
     var found = false;
     for (extra.textures) |tx| found = found or std.mem.eql(u8, tx.path, "Extra/x.png");
     try std.testing.expect(found);
+    const opts: bake.Options = .{ .roots = &.{"S"}, .text_scales = &.{2}, .textures = &.{"Extra/x.png"} };
+    var deps: bake.Dependencies = .{ .upstream = ms.source(), .arena = a };
+    _ = try bake.bakeWith(a, deps.source(), &diag, "P.gumx", opts);
+    const paths = [_][]const u8{
+        "Extra/x.png",
+        "FontCache/Font10Test.fnt",
+        "FontCache/Font10Test_0.png",
+        "FontCache/Font20Test.fnt",
+        "FontCache/Font20Test_0.png",
+        "P.gumx",
+        "Screens/S.gusx",
+        "Standards/Container.gutx",
+        "Standards/NineSlice.gutx",
+        "Standards/Sprite.gutx",
+        "Standards/Text.gutx",
+    };
+    var lock: std.Io.Writer.Allocating = .init(a);
+    try deps.write(&lock.writer, opts);
+    var lines = std.mem.splitScalar(u8, lock.written(), '\n');
+    try std.testing.expectEqualStrings("# gum-bake --root \"S\" --text-scale 2 --texture \"Extra/x.png\"", lines.next().?);
+    for (paths) |path| {
+        const input = try ms.source().read(a, path);
+        const expected = try std.fmt.allocPrint(a, "{x:0>16}  {s}", .{ @import("gk_hash").XxHash3.hash(0, input), path });
+        try std.testing.expectEqualStrings(expected, lines.next().?);
+    }
+    try std.testing.expectEqualStrings("", lines.rest());
+
+    try ms.put("Extra/x.png", png[0 .. png.len - 1] ++ "T");
+    var modified: bake.Dependencies = .{ .upstream = ms.source(), .arena = a };
+    _ = try bake.bakeWith(a, modified.source(), &diag, "P.gumx", opts);
+    var updated: std.Io.Writer.Allocating = .init(a);
+    try modified.write(&updated.writer, opts);
+    var old_lines = std.mem.splitScalar(u8, lock.written(), '\n');
+    var new_lines = std.mem.splitScalar(u8, updated.written(), '\n');
+    try std.testing.expectEqualStrings(old_lines.next().?, new_lines.next().?);
+    try std.testing.expect(!std.mem.eql(u8, old_lines.next().?, new_lines.next().?));
+    try std.testing.expectEqualStrings(old_lines.rest(), new_lines.rest());
+
     try std.testing.expectError(error.LoadFailed, bake.bakeWith(a, ms.source(), &diag, "P.gumx", .{ .textures = &.{"Extra/none.png"} }));
 }
 
@@ -621,4 +659,73 @@ test "baker keeps state variables that target an instance inherited from the bas
     const bottom = t.find("D.Bottom").?;
     try std.testing.expect(!bottom.p.visible);
     try std.testing.expectEqual(t.find("D.Face").?, bottom.parent.?);
+}
+
+test "paint transform patches the node and subtree without laying out" {
+    var fx = Fixture.init(std.testing.allocator);
+    defer fx.deinit();
+    const t = try run(&fx, &.{
+        .{ .name = "Clip", .vars = &.{ .{ "ClipsChildren", vb(true) }, .{ "X", vf(10) }, .{ "Y", vf(20) }, .{ "Width", vf(40) }, .{ "Height", vf(30) } } },
+        .{ .name = "Sprite", .parent = "Clip", .base = Fixture.sprite, .vars = &.{ .{ "SourceFile", vs("Kit/t.png") }, .{ "X", vf(4) }, .{ "Y", vf(6) }, .{ "WidthUnits", vi(0) }, .{ "HeightUnits", vi(0) }, .{ "Width", vf(8) }, .{ "Height", vf(4) } } },
+        .{ .name = "Glyph", .parent = "Clip", .base = Fixture.text, .vars = &.{ .{ "Text", vs("A") }, .{ "Width", vf(30) }, .{ "Height", vf(20) } } },
+        .{ .name = "Slice", .parent = "Clip", .base = Fixture.nine_slice, .vars = &.{ .{ "SourceFile", vs("Kit/n.png") }, .{ "Width", vf(20) }, .{ "Height", vf(16) } } },
+    });
+    defer t.deinit();
+    var cache = emit.Cache.init(std.testing.allocator);
+    defer cache.deinit();
+    const first = try cache.get(t);
+    const clip = t.find("Clip").?;
+    const sprite = t.find("Sprite").?;
+    const glyph = t.find("Glyph").?;
+    const slice = t.find("Slice").?;
+    const before_sprite = first.list.commands[sprite.cmd_begin].quad;
+    const before_glyph = first.list.commands[glyph.cmd_begin].quad;
+    const before_slice = first.list.commands[slice.cmd_begin].nine_slice;
+    const begin = clip.cmd_begin;
+    const end = clip.cmd_end;
+    const rev = t.rev;
+    try t.setPaintTransform(clip, .{});
+    try std.testing.expectError(error.InvalidArgument, t.setPaintTransform(clip, .{ .sy = 0 }));
+    try std.testing.expectError(error.InvalidArgument, t.setPaintTransform(clip, .{ .sx = -1 }));
+    try std.testing.expectError(error.InvalidArgument, t.setPaintTransform(clip, .{ .px = std.math.inf(f32) }));
+    try std.testing.expectError(error.InvalidArgument, t.setPaintTransform(clip, .{ .dy = std.math.nan(f32) }));
+    try std.testing.expectEqual(rev, t.rev);
+    try std.testing.expect(!(try cache.get(t)).changed);
+
+    try t.setPaintTransform(clip, .{ .sx = 2, .sy = 2, .dx = 3, .dy = -2 });
+    try std.testing.expect(!(try layout.ensure(t, 540, 960)));
+    const centered = try cache.get(t);
+    try std.testing.expectEqual(emit.Cache.Span{ .begin = begin, .end = end - 1 }, centered.patched.?);
+    try std.testing.expectEqual(draw.Rect{ .x = -7, .y = 3, .w = 80, .h = 60 }, centered.list.commands[begin].scissor_push);
+    try std.testing.expectEqual(draw.Rect{ .x = 1, .y = 15, .w = 16, .h = 8 }, centered.list.commands[sprite.cmd_begin].quad.dst);
+    try std.testing.expectEqual(draw.Rect{ .x = before_glyph.dst.x * 2 - 27, .y = before_glyph.dst.y * 2 - 37, .w = 10, .h = 16 }, centered.list.commands[glyph.cmd_begin].quad.dst);
+    try std.testing.expectEqual(@as(f32, 2), centered.list.commands[glyph.cmd_begin].quad.glyph_scale);
+    try std.testing.expectEqual(before_slice.dst_border * 2, centered.list.commands[slice.cmd_begin].nine_slice.dst_border);
+
+    try t.setPaintTransform(sprite, .{ .sx = 3, .sy = 0.5, .px = 1, .py = 0, .dx = 2 });
+    try t.setPaintTransform(glyph, .{ .sx = 1.5, .sy = 0.5, .px = 0, .py = 0 });
+    try t.setPaintTransform(slice, .{ .sx = 0.5, .sy = 1.5, .px = 0, .py = 1 });
+    const nested = try cache.get(t);
+    try std.testing.expectEqual(draw.Rect{ .x = -27, .y = 15, .w = 48, .h = 4 }, nested.list.commands[sprite.cmd_begin].quad.dst);
+    try std.testing.expectEqual(@as(f32, 15), nested.list.commands[glyph.cmd_begin].quad.dst.w);
+    try std.testing.expectEqual(@as(f32, 8), nested.list.commands[glyph.cmd_begin].quad.dst.h);
+    try std.testing.expectEqual(@as(f32, 1), nested.list.commands[glyph.cmd_begin].quad.glyph_scale);
+    try std.testing.expectEqual(before_slice.dst_border, nested.list.commands[slice.cmd_begin].nine_slice.dst_border);
+    try std.testing.expectEqual(begin, clip.cmd_begin);
+    try std.testing.expectEqual(end, clip.cmd_end);
+    try std.testing.expectEqual(before_sprite.dst.x, layout.absolutePos(sprite).x);
+    try std.testing.expectEqual(before_sprite.dst.w, sprite.w);
+
+    try t.setPaintTransform(clip, .{});
+    try t.setPaintTransform(slice, .{});
+    try t.setPaintTransform(glyph, .{});
+    try t.setPaintTransform(sprite, .{ .sx = 0x1p60, .px = 0 });
+    const large = try cache.get(t);
+    try std.testing.expectEqual(before_sprite.dst.x, large.list.commands[sprite.cmd_begin].quad.dst.x);
+    try std.testing.expectEqual(before_sprite.dst.w * 0x1p60, large.list.commands[sprite.cmd_begin].quad.dst.w);
+    try t.setPaintTransform(sprite, .{});
+    const reset = try cache.get(t);
+    try std.testing.expectEqual(before_sprite, reset.list.commands[sprite.cmd_begin].quad);
+    try std.testing.expectEqual(before_glyph, reset.list.commands[glyph.cmd_begin].quad);
+    try std.testing.expectEqual(before_slice, reset.list.commands[slice.cmd_begin].nine_slice);
 }

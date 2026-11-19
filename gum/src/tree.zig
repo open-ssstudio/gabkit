@@ -85,6 +85,15 @@ pub const Props = struct {
     smooth: bool = true,
 };
 
+pub const PaintTransform = struct {
+    sx: f32 = 1,
+    sy: f32 = 1,
+    dx: f32 = 0,
+    dy: f32 = 0,
+    px: f32 = 0.5,
+    py: f32 = 0.5,
+};
+
 pub const Node = struct {
     name: []const u8,
     elem: u32,
@@ -96,6 +105,7 @@ pub const Node = struct {
     /// This element's own instances, in declaration order (independent of re-parenting).
     insts: []*Node = &.{},
     p: Props = .{},
+    paint_transform: PaintTransform = .{},
     /// Storage `p.text` points into after a host write, reused while it fits and grown by doubling, so a label that
     /// changes every frame does not grow the tree's arena without bound.
     text_buf: []u8 = &.{},
@@ -211,6 +221,7 @@ pub const Tree = struct {
         for (d.fonts, 0..) |f, i| try t.font_index.put(a, f.name, @intCast(i));
         try t.indexFontSizes();
         t.root = try t.instantiate(ei, d.elements[ei].name); // the baked name: `element` is the caller's
+        try t.paint_dirty.ensureTotalCapacity(gpa, @min(t.nodes, max_dirty));
         return t;
     }
 
@@ -321,6 +332,29 @@ pub const Tree = struct {
         if (!std.math.isFinite(z) or z <= 0 or t.zoom == z) return;
         t.zoom = z;
         t.changedPaintAll();
+    }
+
+    /// Maps the node's emitted subtree about a pivot in its laid-out rectangle.
+    pub fn setPaintTransform(t: *Tree, n: *Node, transform: PaintTransform) error{InvalidArgument}!void {
+        for ([_]f32{ transform.sx, transform.sy, transform.dx, transform.dy, transform.px, transform.py }) |v| {
+            if (!std.math.isFinite(v)) return error.InvalidArgument;
+        }
+        if (transform.sx <= 0 or transform.sy <= 0) return error.InvalidArgument;
+        if (std.meta.eql(n.paint_transform, transform)) return;
+        n.paint_transform = transform;
+        const laid_out = t.isLaidOut();
+        t.rev = bumpRev(t.rev);
+        if (laid_out) t.layout_key.?.rev = t.rev;
+        t.markPaintSubtree(n);
+    }
+
+    fn markPaintSubtree(t: *Tree, n: *Node) void {
+        if (t.paint_full) return;
+        t.markPaint(n);
+        for (n.children.items) |child| {
+            if (t.paint_full) break;
+            t.markPaintSubtree(child);
+        }
     }
 
     /// True when the last layout used the current revision (no change since).

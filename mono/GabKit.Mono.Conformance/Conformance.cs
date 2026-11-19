@@ -137,6 +137,7 @@ static class Conformance
             }
             if (o.TextScale > 1 && o.Bin != null) failures += TextPages(o, s);
             if (o.SplitNode != null && s == o.Screens[0]) failures += Splits(device, batch, drawer, tree, o, s, target);
+            if (o.TransformNode != null && s == o.Screens[0]) failures += PaintTransform(device, batch, drawer, tree, o, s, target);
             if (o.Swaps.Count > 0 && s == o.Screens[0]) failures += Swaps(device, batch, drawer, tree, project, o, s, target);
             if (s.Reference == null && !o.GumRef) { Console.WriteLine($"{s.Name}: rendered {shot} (no reference)"); continue; }
             string diff = Path.Combine(o.OutDir, baseName + "-diff.png");
@@ -251,6 +252,39 @@ static class Conformance
         try { drawer.Draw(tree, batch, cw, ch, o.Zoom, 0, count + 1); failures++; Console.WriteLine("range past the end was not refused"); }
         catch (ArgumentOutOfRangeException) { }
         return failures;
+    }
+
+    static int PaintTransform(GraphicsDevice device, SpriteBatch batch, GumDrawer drawer, GumTree tree, Options o, Screen s, RenderTarget2D target)
+    {
+        GumNode node = tree.Find(o.TransformNode!);
+        GumRect rect = tree.NodeRect(node);
+        var range = tree.CommandRange(node);
+        Color[] before = Common.Pixels(target);
+        const float sx = 1.25f, sy = 1.125f, dx = 2, dy = -1;
+        tree.SetPaintTransform(node, sx, sy, dx, dy);
+        Common.Bind(device, target, o);
+        drawer.Draw(tree, batch, o.CanvasW, o.CanvasH, o.Zoom);
+        device.SetRenderTarget(null);
+        Color[] after = Common.Pixels(target);
+        float left = (rect.X + (1 - sx) * rect.Width / 2 + dx) * o.Zoom + o.ViewportX;
+        float top = (rect.Y + (1 - sy) * rect.Height / 2 + dy) * o.Zoom + o.ViewportY;
+        int x0 = (int)MathF.Floor(left), x1 = (int)MathF.Ceiling(left + rect.Width * sx * o.Zoom);
+        int y0 = (int)MathF.Floor(top), y1 = (int)MathF.Ceiling(top + rect.Height * sy * o.Zoom);
+        int inside = 0, outside = 0;
+        for (int i = 0; i < before.Length; i++)
+        {
+            if (before[i] == after[i]) continue;
+            int x = i % target.Width, y = i / target.Width;
+            if (x >= x0 && x < x1 && y >= y0 && y < y1) inside++;
+            else outside++;
+        }
+        bool sameGeometry = tree.NodeRect(node) == rect && tree.CommandRange(node) == range;
+        Console.WriteLine($"{s.Name}: paint transform on {o.TransformNode}: {inside} differing pixels inside the scaled rect, {outside} outside, layout and range {(sameGeometry ? "identical" : "DIFFERENT")}");
+        tree.SetPaintTransform(node, 1, 1);
+        Common.Bind(device, target, o);
+        drawer.Draw(tree, batch, o.CanvasW, o.CanvasH, o.Zoom);
+        device.SetRenderTarget(null);
+        return inside > 0 && outside == 0 && sameGeometry && SamePixels(before, Common.Pixels(target)) ? 0 : 1;
     }
 
     /// <summary>

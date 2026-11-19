@@ -38,6 +38,7 @@ sealed class Options
     public bool ExpectOversampled;
     /// <summary>`--split NODE`: draw `[0, end(NODE))` then the rest and compare with one full draw, and sweep other split points.</summary>
     public string? SplitNode;
+    public string? TransformNode;
     /// <summary>`--swap NODE=PATH` (repeatable): set the node's SourceFile at runtime and check sizing and drawing follow the new texture.</summary>
     public List<(string Node, string Path)> Swaps = new();
     public int Frames = 2000, Warmup = 500;
@@ -82,6 +83,7 @@ sealed class Options
                 case "--crop-node": o.CropNode = Next(); break;
                 case "--expect-oversampled": o.ExpectOversampled = true; break;
                 case "--split": o.SplitNode = Next(); break;
+                case "--paint-transform": o.TransformNode = Next(); break;
                 case "--swap":
                     var sw = Next().Split('=', 2);
                     if (sw.Length != 2) throw new ArgumentException("--swap NODE=PATH");
@@ -153,7 +155,7 @@ static class Program
             Console.Error.WriteLine("usage: GabKit.Mono.Conformance [--bench] [--gum-project DIR] [--gumx FILE] [--bin BAKE] [--canvas WxH]\n" +
                                     "       [--screen Name:WxH[:ref.png]]... [--text-var Node.Var] [--frames N] [--tools DIR] [--out DIR] [--repo DIR] [--show-window]\n" +
                                     "       [--zoom Z] [--text-scale K] [--gum-ref [--informational]] [--crop-node PATH] [--expect-oversampled]\n" +
-                                    "       [--split NODE] [--swap NODE=PATH]...   (target = canvas * Z; --gum-ref renders the reference with Gum.MonoGame in-process)");
+                                    "       [--split NODE] [--paint-transform NODE] [--swap NODE=PATH]...   (target = canvas * Z; --gum-ref renders the reference with Gum.MonoGame in-process)");
             return 2;
         }
         Directory.CreateDirectory(o.OutDir);

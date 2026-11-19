@@ -127,6 +127,20 @@ pub const Twin = struct {
                 _ = try emit.emit(tw.inc, tw.ref_arena.allocator());
             }
         }
+        if (r.uintLessThan(u8, 4) == 0) {
+            const i = r.uintLessThan(usize, tw.inc_nodes.items.len);
+            const sx = 0.5 + r.float(f32);
+            const transform: tree.PaintTransform = if (r.boolean()) .{} else .{
+                .sx = sx,
+                .sy = if (r.boolean()) sx else 0.5 + r.float(f32),
+                .dx = r.float(f32) * 10 - 5,
+                .dy = r.float(f32) * 10 - 5,
+                .px = r.float(f32),
+                .py = r.float(f32),
+            };
+            try tw.inc.setPaintTransform(tw.inc_nodes.items[i], transform);
+            try tw.ref.setPaintTransform(tw.ref_nodes.items[i], transform);
+        }
         try tw.check(stats);
     }
 

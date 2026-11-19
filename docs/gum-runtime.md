@@ -218,6 +218,36 @@ draws from that page in Gum but from the `k` page (or the regular font) here. Ke
 Gum's later "snap a text block once" rule for one-to-one glyphs is not mirrored: 2026.11.2.1 draws every glyph whose scale
 is not 1 free-floating and snaps each glyph's position on its own, and so does the emitter.
 
+## Paint transform
+
+`Tree.setPaintTransform(node, transform)`, ABI `gk_gum_tree_set_paint_transform`, and
+`GumTree.SetPaintTransform` scale and offset the node's drawn subtree. The pivot fractions default to
+`(0.5, 0.5)`, the centre of its laid-out rectangle. The default scales are 1 and the default offsets are 0.
+A point `p` maps to `P + (p - P) * scale + offset` on each axis, with pivot `P` in absolute canvas units.
+The child's map applies first, then each ancestor's. All six values must be finite and both scales must be
+positive. Non-positive scales return `invalid_argument` because the draw contract does not support mirroring.
+
+The map covers quad and nine-slice destinations and scissor pushes. Each transform scales the nine-slice
+destination border by the smaller axis scale, an approximation for non-uniform scaling. Glyph destinations
+scale on both axes and `glyph_scale` follows the vertical scale. GabKit.Mono uses the destination dimensions
+for glyphs and preserves its usual snapping for identity transforms.
+
+A changed value advances the revision and queues the node and all descendants for draw-list patching.
+Queue overflow falls back to full emission. Unchanged values keep the revision. Layout, node rectangles,
+hit testing and command ranges continue to use the laid-out tree.
+
+## Bake dependencies and snkrx export
+
+`gum-bake --deps FILE` writes one path-sorted line per successful file read, with the lowercase, 16-digit
+xxHash3-64 of the bytes followed by two spaces and the project-relative path. The first line starts with
+`# gum-bake` and records the roots, text scales and explicit textures. `gum-bake <baked.bin> --list-textures`
+prints the baked texture table paths, one per line.
+
+`gum/scripts/snkrx-bake.sh --out DIR` (or `SNKRX_OUT=DIR`) stages a private project copy and exports each
+requested root's `.bin` and `.deps` files. It copies the FontCache PNGs listed in those bakes at their
+runtime-relative paths under `DIR/FontCache/`. Use an empty directory for an exact inventory. The export
+leaves existing files outside the current export in place.
+
 ## Controls
 
 Gum Forms behaviour reimplemented in Zig (`src/controls/`). The host feeds pointer events (down, move, up,
@@ -257,7 +287,7 @@ All Zig; `zig build test` in `gum/` runs every step.
   at each of the three scales (75 of 75). `Home.bin` is baked with `SNKRX_TEXT_SCALES="2.6666667 2 3"`.
 - **Incremental updates:** `src/twin.zig` gives two trees of one element the same random writes (texts, tints,
   positions, sizes, width and height units, children layout, spacing, clipping, `IgnoredByParentSize`, origins,
-  visibility, enabled, zoom, text scale, canvas size, and another emitter drawing the tree in between). One is updated
+  visibility, enabled, zoom, text scale, paint transforms, canvas size, and another emitter drawing the tree in between). One is updated
   as a host does (setters, `ensure`, `emit.Cache`); the other is laid out and emitted in full after every change.
   Geometry, command ranges and every command (textures compared by path) must be bit-identical. `test-core` runs it on
   a fixture with stacks, ratio siblings, children-sized text and a clip. `zig build bench -- <bin> <ELEMENT> <W> <H>
@@ -267,6 +297,9 @@ All Zig; `zig build test` in `gum/` runs every step.
 - **Offset viewport, GabKit.Mono:** `mono-conformance.sh` renders snkrx Home through a viewport at (13, 7) of a larger
   target, as a letterboxed window drawing straight to the back buffer does, against Gum.MonoGame in-process: 0 differing
   pixels (1762 before clips added the viewport offset).
+- **Paint transform, GabKit.Mono:** the same script scales and offsets Home's Gifts button and checks that every
+  changed pixel is inside its scaled rectangle. It also checks the node's layout rectangle and command range,
+  and compares the render after restoring identity with the original.
 - **Host-swapped textures and command ranges:** the same script swaps Home's `Profile.Art` and `Stage.Map` to baked
   `--texture` files at runtime (sizing in percent of the source file follows, the render changes, a path outside the
   bake is refused) and draws Home as `[0, end(Scene))` + the rest, pixel-identical to one full draw, with a sweep of

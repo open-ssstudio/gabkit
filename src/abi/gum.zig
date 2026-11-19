@@ -58,8 +58,8 @@ pub const gk_gum_cmd = extern struct {
     dst: gk_rect,
     border: f32,
     dst_border: f32,
-    /// Quads only: the scale a text glyph is drawn at (`dst` size is `src` size times it; 0 for anything else). A host
-    /// that snaps like Gum's SpriteRenderer rounds glyph sizes by it.
+    /// Quads only: the vertical scale of a text glyph (0 for other quads). Use `dst` for both dimensions after a
+    /// non-uniform paint transform. A host that snaps like Gum's SpriteRenderer also uses this scale for snapping.
     glyph_scale: f32,
 };
 
@@ -264,6 +264,16 @@ pub export fn gk_gum_tree_set_zoom(rt: ?*gk_runtime, tree: u64, zoom: f32) gk_st
     const tb = treeOf(rt, tree) orelse return .stale_handle;
     if (!std.math.isFinite(zoom) or zoom <= 0) return failScale(rt, "zoom", zoom);
     tb.tree.setZoom(zoom);
+    return .ok;
+}
+
+/// Sets the paint-only scale, offset and fractional pivot of the node's subtree.
+pub export fn gk_gum_tree_set_paint_transform(rt: ?*gk_runtime, tree: u64, node: u32, sx: f32, sy: f32, dx: f32, dy: f32, px: f32, py: f32) gk_status {
+    var t: Target = undefined;
+    const st = resolve(rt, tree, node, &t);
+    if (st != .ok) return st;
+    t.tb.tree.setPaintTransform(t.n, .{ .sx = sx, .sy = sy, .dx = dx, .dy = dy, .px = px, .py = py }) catch
+        return core.fail(rt, .invalid_argument, "paint transform requires finite values and positive scales", .{});
     return .ok;
 }
 
@@ -511,6 +521,7 @@ pub const meta = struct {
         .gk_gum_tree_destroy = .{ "rt", "tree" },
         .gk_gum_tree_set_text_scale = .{ "rt", "tree", "k" },
         .gk_gum_tree_set_zoom = .{ "rt", "tree", "zoom" },
+        .gk_gum_tree_set_paint_transform = .{ "rt", "tree", "node", "sx", "sy", "dx", "dy", "px", "py" },
         .gk_gum_tree_find = .{ "rt", "tree", "path_ptr", "path_len", "out_node" },
         .gk_gum_set_float = .{ "rt", "tree", "node", "name_ptr", "name_len", "value" },
         .gk_gum_set_int = .{ "rt", "tree", "node", "name_ptr", "name_len", "value" },
@@ -532,6 +543,7 @@ pub const meta = struct {
         .gk_gum_tree_destroy = "Destroys the tree and invalidates its command buffer and node ids. `stale_handle` when already gone.",
         .gk_gum_tree_set_text_scale = "Gum text oversampling: raster text at `k` (the camera zoom, as Gum's `UseFontOversampling` sees it). A text then draws from the FontCache page of size `FontSize * max(1, FontScale * k)` when the bake holds it, else from the smallest baked page of the same font variant above that size (compensated by `FontSize / page size`), else from its regular page; laid out as before. 1 is off. A change re-emits; the same value is not a change. `invalid_argument` for a value that is not finite and positive.",
         .gk_gum_tree_set_zoom = "The camera zoom the host draws the list at (screen pixels per canvas pixel). Glyph positions snap to the screen pixel grid at this zoom, as Gum's does. 1 by default. A change re-emits; the same value is not a change. `invalid_argument` for a value that is not finite and positive.",
+        .gk_gum_tree_set_paint_transform = "Sets the node subtree's paint scale about a fractional pivot (0.5, 0.5 is its laid-out centre), then adds a canvas-space offset. Layout, hit testing and command ranges are unchanged. All values must be finite and scales must be positive.",
         .gk_gum_tree_find = "Resolves `path` (dotted instance names, \"Row.Badge1\"; empty is the root, id 0) to a node id. `not_found` when no such instance.",
         .gk_gum_set_float = "Sets a variable by Gum name (\"Width\", \"Inst.X\", an exposed name) to a float. `not_found` for an unknown variable or instance, `invalid_argument` when the variable does not take a number.",
         .gk_gum_set_int = "Like `gk_gum_set_float` for an integer variable (units, origins, colour channels, enum values).",

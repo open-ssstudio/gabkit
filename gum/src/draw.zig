@@ -16,9 +16,9 @@ pub const Quad = struct {
     src: Rect,
     dst: Rect,
     tint: Color,
-    /// Non-zero for a text glyph: the scale it is drawn at (`dst` size is `src` size times it). A host that snaps
-    /// like Gum's `SpriteRenderer` needs it, because glyphs snap by size and Gum compares the scale itself
-    /// (`scale.X == scale.Y`), which `dst / src` cannot reproduce bit for bit. 0 for every other quad.
+    /// Vertical scale for a text glyph, 0 for other quads. A non-uniform paint transform can give `dst` a
+    /// different horizontal scale. Gum's `SpriteRenderer` uses the scale for snapping decisions, and recovering
+    /// it from `dst / src` can introduce rounding.
     glyph_scale: f32 = 0,
 };
 

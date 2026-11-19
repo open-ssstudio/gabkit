@@ -191,6 +191,10 @@ public sealed unsafe class GumTree : IDisposable
         return ((int)b, (int)e);
     }
 
+    /// <summary>Scales and offsets the node's drawn subtree about a fractional pivot in its laid-out rectangle.</summary>
+    public void SetPaintTransform(GumNode node, float sx, float sy, float dx = 0, float dy = 0, float pivotX = 0.5f, float pivotY = 0.5f) =>
+        Rt.Check(GabKitNative.gk_gum_tree_set_paint_transform(Rt.Ptr, Handle, node.Id, sx, sy, dx, dy, pivotX, pivotY), "gum set paint transform");
+
     float textScale = 1, zoomSet = 1;
 
     /// <summary>

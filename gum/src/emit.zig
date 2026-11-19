@@ -25,6 +25,84 @@ pub const Error = layout.Error;
 /// `NewTexture`: a patch (`Cache`) would need a texture the list does not have yet.
 const EmitError = Error || error{NewTexture};
 
+// Keep the innermost pivot as an anchor so even a very large scale leaves points at that pivot fixed.
+const PaintMap = struct {
+    x: Axis = .{},
+    y: Axis = .{},
+    border_scale: f64 = 1,
+
+    const Axis = struct {
+        s: f64 = 1,
+        pivot: f64 = 0,
+        at_pivot: f64 = 0,
+
+        fn identity(m: Axis) bool {
+            return m.s == 1 and m.pivot == m.at_pivot;
+        }
+
+        fn position(m: Axis, v: f64, offset: f64) f64 {
+            if (m.identity()) return v + offset;
+            const delta = (v - m.pivot) + offset;
+            return if (delta == 0) m.at_pivot else m.at_pivot + delta * m.s;
+        }
+
+        fn compose(m: Axis, s: f32, d: f32, fraction: f32, origin: f32, size: f32) Axis {
+            if (s == 1) {
+                if (d == 0) return m;
+                return .{ .s = m.s, .pivot = m.pivot, .at_pivot = m.at_pivot + m.s * d };
+            }
+            const pivot = @as(f64, origin) + @as(f64, fraction) * size;
+            return .{ .s = m.s * s, .pivot = pivot, .at_pivot = m.position(pivot, d) };
+        }
+
+        fn coord(m: Axis, v: f32) f32 {
+            return if (m.identity()) v else @floatCast(m.position(v, 0));
+        }
+    };
+
+    fn withNode(parent: PaintMap, n: *const Node, ax: f32, ay: f32) PaintMap {
+        const t = n.paint_transform;
+        if (t.sx == 1 and t.sy == 1 and t.dx == 0 and t.dy == 0) return parent;
+        return .{
+            .x = parent.x.compose(t.sx, t.dx, t.px, ax, n.w),
+            .y = parent.y.compose(t.sy, t.dy, t.py, ay, n.h),
+            .border_scale = parent.border_scale * @min(@as(f64, t.sx), t.sy),
+        };
+    }
+
+    fn scale(v: f32, s: f64) f32 {
+        return if (v == 0 or s == 1) v else @floatCast(@as(f64, v) * s);
+    }
+
+    fn rect(m: PaintMap, r: draw.Rect) draw.Rect {
+        return .{
+            .x = m.x.coord(r.x),
+            .y = m.y.coord(r.y),
+            .w = scale(r.w, m.x.s),
+            .h = scale(r.h, m.y.s),
+        };
+    }
+
+    fn clip(m: PaintMap, n: *const Node, ax: f32, ay: f32) draw.Command {
+        return .{ .scissor_push = m.rect(.{ .x = ax, .y = ay, .w = n.w, .h = n.h }) };
+    }
+
+    fn apply(m: PaintMap, commands: []draw.Command) void {
+        if (m.x.identity() and m.y.identity() and m.border_scale == 1) return;
+        for (commands) |*cmd| switch (cmd.*) {
+            .quad => |*q| {
+                q.dst = m.rect(q.dst);
+                q.glyph_scale = scale(q.glyph_scale, m.y.s);
+            },
+            .nine_slice => |*q| {
+                q.dst = m.rect(q.dst);
+                q.dst_border = scale(q.dst_border, m.border_scale);
+            },
+            else => unreachable,
+        };
+    }
+};
+
 const Emitter = struct {
     t: *Tree,
     a: Allocator,
@@ -49,7 +127,7 @@ const Emitter = struct {
     }
 
     /// `pax`/`pay`: the parent's absolute position (0 for the root); only text needs it apart from `ax`/`ay`.
-    fn walk(e: *Emitter, n: *Node, ax: f32, ay: f32, pax: f32, pay: f32) EmitError!void {
+    fn walk(e: *Emitter, n: *Node, ax: f32, ay: f32, pax: f32, pay: f32, parent: PaintMap) EmitError!void {
         const begin: u32 = @intCast(e.cmds.items.len);
         n.cmd_begin = begin;
         n.cmd_end = begin;
@@ -58,11 +136,13 @@ const Emitter = struct {
             e.emptyRanges(n, begin);
             return;
         }
+        const map = parent.withNode(n, ax, ay);
         try e.own(n, ax, ay, pax, pay);
+        map.apply(e.cmds.items[begin..]);
         n.cmd_self_end = @intCast(e.cmds.items.len);
         const clip = n.p.clips;
-        if (clip) try e.cmds.append(e.a, .{ .scissor_push = .{ .x = ax, .y = ay, .w = n.w, .h = n.h } });
-        for (n.children.items) |c| try e.walk(c, ax + c.x, ay + c.y, ax, ay);
+        if (clip) try e.cmds.append(e.a, map.clip(n, ax, ay));
+        for (n.children.items) |c| try e.walk(c, ax + c.x, ay + c.y, ax, ay, map);
         if (clip) try e.cmds.append(e.a, .scissor_pop);
         n.cmd_end = @intCast(e.cmds.items.len);
     }
@@ -247,7 +327,7 @@ pub fn emit(t: *Tree, a: Allocator) Error!draw.CommandList {
 fn full(e: *Emitter) Error!void {
     const t = e.t;
     const abs = layout.absolutePos(t.root);
-    e.walk(t.root, abs.x, abs.y, 0, 0) catch |err| switch (err) {
+    e.walk(t.root, abs.x, abs.y, 0, 0, .{}) catch |err| switch (err) {
         error.NewTexture => unreachable, // only when frozen
         else => |x| return x,
     };
@@ -363,6 +443,7 @@ pub const Cache = struct {
             var ay = root.y;
             var pax: f32 = 0;
             var pay: f32 = 0;
+            var map = (PaintMap{}).withNode(root, ax, ay);
             var i = len - 1;
             while (i > 0) {
                 i -= 1;
@@ -370,6 +451,7 @@ pub const Cache = struct {
                 pay = ay;
                 ax = ax + path[i].x;
                 ay = ay + path[i].y;
+                map = map.withNode(path[i], ax, ay);
             }
             e.cmds.clearRetainingCapacity();
             e.own(n, ax, ay, pax, pay) catch |err| switch (err) {
@@ -377,11 +459,12 @@ pub const Cache = struct {
                 else => |x| return x,
             };
             if (e.cmds.items.len != n.cmd_self_end - n.cmd_begin) return null;
+            map.apply(e.cmds.items);
             @memcpy(c.cmds[n.cmd_begin..n.cmd_self_end], e.cmds.items);
             var end = n.cmd_self_end;
             if (n.p.clips) {
                 std.debug.assert(c.cmds[end] == .scissor_push);
-                c.cmds[end] = .{ .scissor_push = .{ .x = ax, .y = ay, .w = n.w, .h = n.h } };
+                c.cmds[end] = map.clip(n, ax, ay);
                 end += 1;
             }
             if (end > n.cmd_begin) {

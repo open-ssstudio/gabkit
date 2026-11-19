@@ -54,6 +54,59 @@ pub const DirSource = struct {
     }
 };
 
+/// Records successful reads by their project-relative spelling.
+pub const Dependencies = struct {
+    upstream: project.Source,
+    arena: Allocator,
+    hashes: std.StringHashMapUnmanaged(u64) = .empty,
+    failed: bool = false,
+
+    pub fn source(d: *Dependencies) project.Source {
+        return .{ .ctx = d, .readFn = readImpl };
+    }
+
+    fn readImpl(ctx: *anyopaque, gpa: Allocator, path: []const u8) anyerror![]u8 {
+        const d: *Dependencies = @ptrCast(@alignCast(ctx));
+        const bytes = try d.upstream.read(gpa, path);
+        errdefer gpa.free(bytes);
+        errdefer d.failed = true;
+        const hash = @import("gk_hash").XxHash3.hash(0, bytes);
+        if (d.hashes.getPtr(path)) |prev| {
+            if (prev.* != hash) {
+                return error.InputChanged;
+            }
+        } else {
+            const key = try d.arena.dupe(u8, path);
+            try d.hashes.put(d.arena, key, hash);
+        }
+        return bytes;
+    }
+
+    pub fn write(d: *const Dependencies, writer: *Io.Writer, opts: Options) !void {
+        if (d.failed) return error.DependencyRecordingFailed;
+        try writer.writeAll("# gum-bake");
+        for (opts.roots) |root| {
+            try writer.writeAll(" --root ");
+            try std.json.Stringify.value(root, .{}, writer);
+        }
+        for (opts.text_scales) |k| try writer.print(" --text-scale {d}", .{k});
+        for (opts.textures) |path| {
+            try writer.writeAll(" --texture ");
+            try std.json.Stringify.value(path, .{}, writer);
+        }
+        try writer.writeByte('\n');
+        const paths = try d.arena.alloc([]const u8, d.hashes.count());
+        var keys = d.hashes.keyIterator();
+        for (paths) |*path| path.* = keys.next().?.*;
+        std.mem.sort([]const u8, paths, {}, struct {
+            fn lt(_: void, x: []const u8, y: []const u8) bool {
+                return std.mem.lessThan(u8, x, y);
+            }
+        }.lt);
+        for (paths) |path| try writer.print("{x:0>16}  {s}\n", .{ d.hashes.get(path).?, path });
+    }
+};
+
 /// Width and height from a PNG header, or null when `bytes` is not a PNG.
 pub fn pngSize(bytes: []const u8) ?struct { w: u32, h: u32 } {
     const sig = "\x89PNG\r\n\x1a\n";
