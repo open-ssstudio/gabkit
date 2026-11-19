@@ -1,0 +1,76 @@
+---
+name: gabkit
+description: Use when a game (resss02, snkrx or a new game) consumes GabKit, the Zig rewrite of GabCore — adding it as a Zig package or through the C ABI and GabKit.Mono, using its RNG, config blobs, saves, flow, sequencing or UI policy modules, building screens with GabKit UI (.ui.zon, bake, Gum importer, text styles), or deciding whether a change belongs in GabKit or in the game.
+---
+
+# Using GabKit from a game
+
+GabKit lives at `~/ws/gabkit` (`gabins123/gabkit`, Zig 0.17.1). This skill is for the **game** side. Changing GabKit
+itself follows the repo's `AGENTS.md`.
+
+## First: read before you call
+
+1. `docs/architecture.md` (the rules) and the module's row in `docs/port-catalog.md`.
+2. For UI: `docs/ui-stack.md`, and `docs/text.md` for text. §10 of `ui-stack.md` says which milestone is built.
+3. The module's source in `src/<module>/` (or `ui/src/`) for the exact API. Never describe or call an API that is not
+   there; a module the catalog has not built is "GabKit: to port" in the game's docs.
+
+## Where code goes
+
+| It is… | It lives in… |
+|---|---|
+| Game rules, schemas, balance, content, screens, strings | the game |
+| Reusable by a second game, game-agnostic (a container, a format, a UI feature, a host piece) | GabKit, changed in the GabKit repo, never copied into the game |
+| Rendering, audio, input, platform SDK glue | the host (SDL3 for new games, MonoGame for snkrx) |
+
+Need something GabKit lacks? Make the change in GabKit (on a worktree, per its `AGENTS.md`), then consume it. Do not
+vendor or fork GabKit code into a game.
+
+## Zig games (resss02 and new games)
+
+- **Package:** depend on GabKit in `build.zig.zon` (`.gabkit = .{ .path = "../gabkit" }` locally, or a pinned URL and
+  hash), then import the umbrella module `gabkit` (`gabkit.rng`, `.config`, `.save`, `.flow`, `.sequencing`,
+  `.numeric`, `.collections`, `.ui_policy`, `.io`, `.hash`, `.foundation`). GabKit UI is the separate package in
+  `ui/` with modules `gk_ui` (format, bake, runtime) and `gk_ui_text` (text engine).
+- A Zig game calls GabKit directly; the C ABI is only for hosts in other languages.
+- **Layering:** the game's rules modules import only GabKit and std, never SDL or a platform SDK, so `zig build test`
+  runs them headless.
+- **RNG** is `gabkit.Rng`, never `std.Random` or a platform random. No wall clock in rules.
+- **Async** (`std.Io`) only for I/O: loading, saves, network. Battle and game flow are tick-driven.
+- **Allocation:** zero per tick and per frame once warm; exceptions are third-party code and zero that costs a lot of
+  CPU, each listed with its reason.
+- **Host:** SDL 3.4 for window, lifecycle, input and IME, audio and platform glue, drawing through SDL's GPU API only
+  (Vulkan on Android 10+, Metal on iOS). GabKit's SDL3 host and SDL GPU drawer are a GabKit milestone; until they
+  land, check `ui-stack.md` §10 before building host pieces in the game.
+
+## C# games on GabKit (snkrx)
+
+- Rules stay in C#; coarse services run in Zig behind the C ABI. Reference **GabKit.Mono** (`mono/GabKit.Mono`), which
+  carries the generated bindings (`GabKit.g.cs`); never hand-write P/Invoke or use `[DllImport]` with marshalling.
+- The game builds against `~/ws/gabkit/zig-out` (bindings, desktop library, `zig-out/cross/android/<abi>/libgabkit.so`).
+  After a GabKit merge those are rebuilt in the GabKit checkout; if bindings look stale, ask the GabKit side to
+  rebuild rather than editing generated files.
+- Gum-format screens bake with `gum/scripts/snkrx-bake.sh` (see its header for `SNKRX_TEXT_SCALES`,
+  `SNKRX_EXTRA_TEXTURES`, `--cs-namespace` typed bindings).
+
+## GabKit UI (gkui)
+
+- **Sources** are `.ui.zon` files (components, screens, states), baked to `.uib`. Game code reaches nodes through
+  generated typed bindings (C#; typed Zig node ids at U4a), never by looking up names.
+- **From Gum:** `ui/tools/import.zig` converts a `.gumx` project and writes a report of what did not map; read the
+  report and give each imported screen one visual check.
+- **Check a screen** by rendering it (`cd ui && zig build shot -- …`, from milestone U2) and looking at the PNG next to the reference.
+  A clean bake or a passing test is not a visual check.
+- **Text** goes through text styles (font chain, size, mode SDF or bitmap, effects). Frame order: layout → glyphs →
+  `takeUploads` (apply atlas uploads) → draw. Prewarm a screen's strings before it opens. No emoji or colour fonts;
+  text symbols render through the bundled font or OS fallback.
+- **Rich text** (U3b, see `ui-stack.md`): strict TMP-style tags, `\<` escapes a literal `<`; translated strings are
+  validated against the source string's tags at bake and localization import.
+- Motion: state transitions come from GabKit UI states; game motion drives the paint transform from `ui_policy.tween`.
+  Never build on Gum's `InterpolateBetween`, Tweener or `.ganx`.
+
+## Verify in the game
+
+- `zig build test` (Zig) or the game's test suite proves the headless rules only; device behaviour, GPU drivers and
+  60 fps need a device run.
+- After pulling a newer GabKit, rebuild, rerun the game's tests and re-render its screens.

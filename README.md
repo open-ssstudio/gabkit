@@ -28,3 +28,7 @@ cd gum && zig build test-gum -Dgum-project=<path>.gumx   # pixel conformance aga
 | [docs/architecture.md](docs/architecture.md) | The rules: all game logic in Zig, async only for I/O, the C ABI boundary and MonoGame consumption, determinism, comptime instead of source generators, compatibility policy |
 | [docs/port-catalog.md](docs/port-catalog.md) | Every GabCore system: size, verdict (port / redesign / comptime / drop / gated), effort, consumers, suggested waves, open decisions |
 | [docs/gum-runtime.md](docs/gum-runtime.md) | The Zig runtime for Gum UI projects on Zig/raylib hosts (`gum/`, separate package): baker, layout, controls, raylib backend, pixel conformance |
+| [docs/ui-stack.md](docs/ui-stack.md) | GabKit UI (gkui), replacing Gum: `.ui.zon` format, bake, layout model, text, states, editor, milestones (`ui/`, separate package) |
+| [docs/text.md](docs/text.md) | The shaped text engine: HarfBuzz, FreeType SDF, line breaking, atlas, caches, fonts and fallback |
+| [docs/formats/](docs/formats/) | On-disk formats: config blob, save, recording, `.uib` |
+| [AGENTS.md](AGENTS.md) | Rules for agents changing GabKit; games use the skill in [.agents/skills/gabkit](.agents/skills/gabkit/SKILL.md) |

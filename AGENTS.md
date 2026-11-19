@@ -1,0 +1,106 @@
+# GabKit agent guide
+
+Rules for agents working **on** GabKit. Claude Code reads this through the `@AGENTS.md` import in `CLAUDE.md`; Codex
+and opencode read it directly. A game that **uses** GabKit reads the consumer skill
+[`.agents/skills/gabkit/SKILL.md`](.agents/skills/gabkit/SKILL.md) instead. The machine-wide doctrine
+(`~/.config/opencode/AGENTS.md`) still applies; where the two overlap on workflow, the doctrine wins.
+
+## What this is
+
+GabKit is the Zig rewrite of Hexpion's C# framework GabCore, with no engine dependency. Games put all their rules in
+Zig on GabKit; a host only renders, plays audio, samples input and binds platform SDKs. Consumers: **resss02**
+(`~/ws/idle-001`, Zig logic, SDL3 host) and **snkrx** (`~/ws/snkrx-inspr`, C# logic on GabKit through the C ABI and
+GabKit.Mono). New games use an SDL3 host drawing through SDL's GPU API only (`docs/architecture.md` §2).
+
+## Sources of truth
+
+| Fact | Owner |
+|---|---|
+| Rules: logic in Zig, async for I/O only, host boundary, determinism, comptime, compatibility, testing, layout | `docs/architecture.md` |
+| Every GabCore system: verdict, status, consumers | `docs/port-catalog.md` |
+| GabKit UI (gkui): format, layout, text, states, editor, milestones U1–U7, open questions | `docs/ui-stack.md` |
+| Text engine internals: atlas, caches, fonts, fallback, licences, how bundled fonts are regenerated | `docs/text.md` |
+| Gum-format runtime (`gum/`, used by snkrx Home until it moves to GabKit UI) | `docs/gum-runtime.md` |
+| On-disk formats (config blob, save, recording, `.uib`) | `docs/formats/*.md` |
+
+One home per fact: change the owning doc and link to it. If a doc disagrees with the code, the code wins; fix the doc in
+the same change. A module the catalog has not built is "to port"; never describe an API that does not exist.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `src/<module>/` | One named module per directory (`foundation`, `hash`, `rng`, `collections`, `numeric`, `io`, `config`, `save`, `flow`, `sequencing`, `ui_policy`); `src/root.zig` is the umbrella `gabkit` |
+| `src/abi/` | The C ABI: the only place `export fn` appears |
+| `tools/bake`, `tools/bindgen` | Config baker CLI (`gk-bake`); generator of `gabkit.h` and `GabKit.g.cs` |
+| `tools/render-bench` | Device GPU benchmark (separate package) |
+| `mono/` | GabKit.Mono (C# for MonoGame hosts) and its pixel-conformance app |
+| `gum/` | Gum-format UI runtime, a separate package (baker, layout, raylib backend, bench, shot) |
+| `ui/` | GabKit UI, a separate package: `src/` format, bake and runtime; `src/text/` the shaped text engine (`gk_ui_text`); `render/` raylib backend and shaders; `tools/` importer, shot, bench, font pack, text demo |
+| `tests/csharp/`, `scripts/` | C# smoke test; `csharp-smoke.sh`, `mono-conformance.sh` |
+
+`gk_ui` core imports only std and `gk_hash`. raylib appears only in `render/` directories and tools, behind a build
+option. HarfBuzz, FreeType, libunibreak and zstd appear only in `gk_ui_text`.
+
+## Build and verify
+
+Zig **0.17.1**. Build settings live in the build files: never vary `-D` options, `-O` modes or env per command, apart
+from the release steps listed below, which every agent runs identically.
+
+```bash
+zig build test --summary all                 # root: every module (headless)
+zig build test-<module>                      # one module
+zig build cross                              # libgabkit for Android (arm64, x86_64, armv7; API 29) and iOS
+cd gum && zig build test --summary all       # Gum runtime (test-core: no GL window)
+cd ui && zig build test --summary all        # GabKit UI: format, bake, runtime, importer
+cd ui && zig build test-text --summary all   # text engine and Unicode conformance
+cd ui && zig build cross                     # text engine for Android and iOS
+scripts/csharp-smoke.sh                      # C# against the real library
+scripts/mono-conformance.sh [--bench]        # GabKit.Mono vs Gum.MonoGame pixels or per-frame cost (needs a GL desktop)
+```
+
+- Run the tests of every package a change touches, plus `zig build cross` for anything that ships on devices.
+- Tests are hermetic: they pass in a fresh clone with only the Zig global cache. Test data is committed (small) or a
+  pinned `build.zig.zon` dependency, never a file in a git-ignored folder.
+- Visual changes end with renders (`zig build shot`, the text demo, or conformance) that a person looks at. A passing
+  test is not a visual check.
+- Performance claims cite `zig build bench` / `text-bench` medians (ReleaseFast) and bytes per frame.
+
+## Rules
+
+- **Game rules never live here.** GabKit is game-agnostic: schemas, balance, screens and content stay in each game.
+- **Zero allocation per tick and per frame** once warm. Exceptions: allocation inside third-party code, and zero that
+  would cost a lot of CPU time. List each exception with its reason; prove the rest with a counting allocator.
+- **Determinism:** randomness is GabKit's `Rng`, never `std.Random`; no wall clock in logic; float and RNG goldens are
+  the contract (`docs/architecture.md` §4, §8).
+- **Expected failures are error returns** with diagnostics; assertions are for internal invariants.
+- **Formats are versioned** and documented in `docs/formats/`; a layout change bumps the version and its doc.
+- **Bindings are generated** (`zig build bindings`), never hand-written; never `[DllImport]` with marshalling.
+- **Text:** no emoji or colour fonts, ever (no COLR/CBDT/sbix, no colour atlas); text symbols such as © ™ ♥ must
+  render.
+- **GabCore** (`~/ws/snkrx-deps/GabCore`) is read-only: never edit, commit, switch branches, pull or clean it.
+- Comments only for non-obvious constraints. Do not touch unrelated code.
+
+## After a merge to `main`
+
+snkrx builds against this checkout's `zig-out` (bindings, desktop and Android libraries), which is not in git. After a
+merge that touches `src/abi`, `mono/`, `gum/` or the cross targets, rebuild in `~/ws/gabkit`, then tell snkrx:
+
+```bash
+zig build abi bindings -Doptimize=ReleaseSafe
+(cd gum && zig build -Doptimize=ReleaseSafe)
+zig build cross
+```
+
+## Parallel work
+
+- One git worktree per job, beside the main checkout: `~/ws/gabkit-<job>` on branch `<job>`. Link the large
+  git-ignored inputs from the main checkout instead of copying them: `gum/artifacts`, `artifacts/packages`,
+  `artifacts/nuget-http-cache`. Read through those links; never write through or delete them.
+- Scratch output goes under the package's `artifacts/` (`ui/artifacts/`, `gum/artifacts/` in the main checkout only).
+- Remove the worktree after its branch merges (`git worktree remove`, then delete the branch).
+
+## Git
+
+- Remote `origin` is `gabins123/gabkit`; the branch is `main`. Commit or push only when asked.
+- One-line commit messages. Never stage `artifacts/`, `zig-out/`, `.zig-cache/` or anything secret.
