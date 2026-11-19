@@ -31,5 +31,6 @@ cd gum && zig build test-gum -Dgum-project=<path>.gumx   # pixel conformance aga
 | [docs/ui-stack.md](docs/ui-stack.md) | GabKit UI (gkui), replacing Gum: `.ui.zon` format, bake, layout model, text, states, editor, milestones (`ui/`, separate package) |
 | [docs/host.md](docs/host.md) | SDL3 host and SDL GPU drawer, offscreen tools, examples and mobile builds in `host/` |
 | [docs/text.md](docs/text.md) | The shaped text engine: HarfBuzz, FreeType SDF, line breaking, atlas, caches, fonts and fallback |
+| [docs/numeric-dmath.md](docs/numeric-dmath.md) | Deterministic simulation math and bit vectors |
 | [docs/formats/](docs/formats/) | On-disk formats: config blob, save, recording, `.uib` |
 | [AGENTS.md](AGENTS.md) | Rules for agents changing GabKit; games use the skill in [.agents/skills/gabkit](.agents/skills/gabkit/SKILL.md) |

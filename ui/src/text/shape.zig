@@ -32,6 +32,7 @@ pub const Direction = enum {
 };
 
 pub fn script(cp: u32) ?Script {
+    if (cp <= 0x7f) return if (std.ascii.isAlphabetic(@intCast(cp))) c.HB_SCRIPT_LATIN else null;
     const value = c.hb_unicode_script(c.hb_unicode_funcs_get_default(), cp);
     return switch (value) {
         c.HB_SCRIPT_COMMON, c.HB_SCRIPT_INHERITED, c.HB_SCRIPT_UNKNOWN => null,
@@ -52,6 +53,29 @@ pub const Properties = struct {
     features: []const c.hb_feature_t,
 };
 
+pub const Item = struct {
+    paragraph: []const u32,
+    offset: usize,
+    style: api.StyleId,
+};
+
+// Keep exactly the surrounding codepoints HarfBuzz copies into its context buffers.
+const ContextKey = struct {
+    style: api.StyleId,
+    before: [5]u32 = @splat(std.math.maxInt(u32)),
+    after: [5]u32 = @splat(std.math.maxInt(u32)),
+
+    fn init(item: Item, len: usize) ContextKey {
+        var key: ContextKey = .{ .style = item.style };
+        const before = item.paragraph[item.offset -| key.before.len..item.offset];
+        const end = item.offset + len;
+        const after = item.paragraph[end..@min(item.paragraph.len, end + key.after.len)];
+        @memcpy(key.before[0..before.len], before);
+        @memcpy(key.after[0..after.len], after);
+        return key;
+    }
+};
+
 const Entry = struct {
     valid: bool = false,
     face: fonts.FaceId = 0,
@@ -63,11 +87,12 @@ const Entry = struct {
     features: std.ArrayList(c.hb_feature_t) = .empty,
     glyphs: std.ArrayList(Glyph) = .empty,
     width: f32 = 0,
+    context: ?ContextKey = null,
 
-    fn matches(entry: *const Entry, props: Properties, cps: []const u32) bool {
+    fn matches(entry: *const Entry, props: Properties, cps: []const u32, context: ?ContextKey) bool {
         return entry.valid and entry.face == props.face and entry.script == props.script and
             entry.dir == props.dir and entry.lang == props.language and entry.size_class == props.size_class and
-            std.mem.eql(u32, entry.cps.items, cps) and
+            std.mem.eql(u32, entry.cps.items, cps) and std.meta.eql(entry.context, context) and
             std.mem.eql(u8, std.mem.sliceAsBytes(entry.features.items), std.mem.sliceAsBytes(props.features));
     }
 };
@@ -114,22 +139,27 @@ pub const Cache = struct {
         entry.glyphs.deinit(cache.a);
     }
 
-    pub fn get(cache: *Cache, face: *const fonts.Face, props: Properties, cps: []const u32) api.Error!Run {
+    pub fn get(cache: *Cache, face: *const fonts.Face, props: Properties, cps: []const u32, item: ?Item) api.Error!Run {
+        const context = if (item) |it| ContextKey.init(it, cps.len) else null;
         const can_cache = cps.len <= max_cached_codepoints and props.features.len <= max_cached_features;
         var destination = &cache.scratch;
         var cached_destination: ?*Entry = null;
         if (can_cache) {
+            const Header = extern struct { language: usize, script: u32, size_and_direction: u32 };
+            const header: Header = .{
+                .language = @intFromPtr(props.language),
+                .script = props.script,
+                .size_and_direction = props.size_class << 1 | @backingInt(props.dir),
+            };
             var hash = std.hash.Wyhash.init(props.face);
-            hash.update(std.mem.asBytes(&props.size_class));
-            hash.update(std.mem.asBytes(&props.script));
-            hash.update(std.mem.asBytes(&props.dir));
-            hash.update(std.mem.asBytes(&props.language));
-            hash.update(std.mem.sliceAsBytes(props.features));
+            hash.update(std.mem.asBytes(&header));
+            if (props.features.len != 0) hash.update(std.mem.sliceAsBytes(props.features));
             hash.update(std.mem.sliceAsBytes(cps));
+            if (context) |key| hash.update(std.mem.asBytes(&key));
             const set: usize = @intCast(hash.final() % cache.next.len);
             const entries = cache.entries[set * ways ..][0..ways];
             for (entries) |*entry| {
-                if (entry.matches(props, cps)) {
+                if (entry.matches(props, cps, context)) {
                     cache.hits += 1;
                     return .{ .glyphs = entry.glyphs.items, .width = entry.width };
                 }
@@ -143,8 +173,10 @@ pub const Cache = struct {
         c.hb_buffer_set_direction(cache.buffer, props.dir.hb());
         c.hb_buffer_set_script(cache.buffer, props.script);
         c.hb_buffer_set_language(cache.buffer, props.language);
+        const offset: u32 = if (item) |it| @intCast(it.offset) else 0;
         if (cps.len != 0) {
-            c.hb_buffer_add_utf32(cache.buffer, cps.ptr, @intCast(cps.len), 0, @intCast(cps.len));
+            const paragraph = if (item) |it| it.paragraph else cps;
+            c.hb_buffer_add_utf32(cache.buffer, paragraph.ptr, @intCast(paragraph.len), offset, @intCast(cps.len));
             c.hb_shape(face.hb, cache.buffer, props.features.ptr, @intCast(props.features.len));
         }
         if (c.hb_buffer_allocation_successful(cache.buffer) == 0) return error.OutOfMemory;
@@ -157,6 +189,7 @@ pub const Cache = struct {
                 entry.dir = props.dir;
                 entry.lang = props.language;
                 entry.size_class = props.size_class;
+                entry.context = context;
                 try entry.cps.resize(cache.a, cps.len);
                 @memcpy(entry.cps.items, cps);
                 try entry.features.resize(cache.a, props.features.len);
@@ -182,7 +215,7 @@ pub const Cache = struct {
             const advance = @as(f32, @floatFromInt(pos.x_advance)) * inverse_em;
             glyph.* = .{
                 .id = info.codepoint,
-                .cluster = info.cluster,
+                .cluster = info.cluster - offset,
                 .advance = advance,
                 .x_offset = @as(f32, @floatFromInt(pos.x_offset)) * inverse_em,
                 .y_offset = @as(f32, @floatFromInt(pos.y_offset)) * inverse_em,

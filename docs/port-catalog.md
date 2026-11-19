@@ -235,6 +235,10 @@ Source: GabCore (`Hexpion/GabCore`) at `d1935e7e` on `feat/hex-collections`, rea
 
 ## B. Gameplay and numeric tier
 
+| GabKit API | Status | Consumers |
+|---|---|---|
+| [`numeric.dmath`](numeric-dmath.md) | Implemented with fixed algorithms and cross-target bit vectors | deterministic simulation (snkrx, resss02) |
+
 ### B1. Stats — Port (M / L)
 
 - **Source:** `Stats/` (3,710: contracts 517, Burst store 1,738, managed store 1,455; +840 tests).
@@ -390,9 +394,7 @@ Source: GabCore (`Hexpion/GabCore`) at `d1935e7e` on `feat/hex-collections`, rea
   - A registry tracks each config's content version (FNV-1a 64 over the blob), suspends and resumes reloads,
     and computes an order-independent `AggregateVersion` (XOR of `fmix64` per entry) that replays stamp.
 - **GabKit shape:**
-  - A **GabKit blob v1** format: a header (magic, format version, schema hash, index plan), then explicitly
-    laid-out columns. Columns are `extern struct` or primitive arrays, aligned and padded on purpose, never
-    "whatever the CLR did".
+  - A header and explicitly laid-out columns. See the [GabKit config blob format](formats/config-blob.md).
   - Blob bytes come from the host (`gk_config_load_bytes`, because packaged assets) or from `std.Io` files.
   - The registry is a struct in `gk_runtime`.
 - **Exact only in compat mode:** reading GabCore TSCB v3 blobs, which hold column-major raw CLR managed layout
@@ -413,15 +415,14 @@ Source: GabCore (`Hexpion/GabCore`) at `d1935e7e` on `feat/hex-collections`, rea
   - **Output:** a baked blob, plus generated C# accessors (`XxxTable.At(i)`, `Get(key)`, views, overrides).
 - **GabKit shape:**
   - **Schema** is a Zig struct.
-  - **`config.Table(Schema, .{ .key = .id, .index = .auto })`** builds the accessors at comptime, and the
-    schema hash is computed at comptime.
-  - **`tools/bake`** is a Zig CLI that reads the JSON/CSV sources against the same comptime schema descriptors,
-    validates them and writes blob v1. The baker and runtime share one schema definition, so the duplicated
-    hash code goes away.
+  - **`config.Table(Schema, .{})`** builds the accessors and schema hash at comptime. The schema declares the
+    key, and the baker selects the index plan.
+  - **`tools/bake`** is a Zig CLI that validates JSON/CSV sources and writes the config blob. The baker and
+    runtime share one schema definition.
   - **Strings** are `StrRef`s into the pool. Keys and cross-table references become row ids or generated enums at
     bake time (A5), so a typical row has no runtime string at all.
-  - **Port first:** the core features (scalar columns, key index plan, string pool, child tables). Views,
-    constructor cells and overrides come when a game needs them.
+  - **Supported columns:** scalars, scalar lists, child lists, and optional scalars or child objects. See the
+    [config module](../src/config/root.zig) for the read API. Constructor expressions and overrides are later work.
 - **Exact only in compat mode:** byte-identical TSCB blobs and UTF-16 FNV schema hashes using C# type names.
   This is the XL part, and it isn't needed if a game re-bakes its sources.
 - **Used by:** snkrx (tables plus the `DataBake` tool) and resss02.
@@ -438,7 +439,8 @@ Source: GabCore (`Hexpion/GabCore`) at `d1935e7e` on `feat/hex-collections`, rea
   - A value edit re-bakes about 3 KB and hot-reloads; only a shape change recompiles.
 - **GabKit shape:**
   - A build step parses the constants JSON (`std.json`) and emits a `.zig` file of typed accessors with
-    constant offsets, plus the schema lock.
+    constant offsets, plus the schema lock. Sources can opt into f32 float accessors through the
+    [config module](../src/config/root.zig).
   - The values stay in a blob, so a value edit still hot-reloads without recompiling.
 - **Exact only in compat mode:** GCST v1 layout, the lock JSON shape, and FNV-over-UTF-16 schema hashes.
 - **Used by:** snkrx and resss02 (`Engine.Battle.TickHz` and every tunable).

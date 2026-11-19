@@ -5,8 +5,10 @@ const provider = @import("provider.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
+pub const synthetic_bold = 0.035;
 pub const sdf_px = 48;
 pub const sdf_spread = 6;
+pub const max_canvas_size = 16384;
 const max_font_bytes = 128 << 20;
 const max_fallback_attempts = 32;
 const max_coverage_entries = 4096;
@@ -14,8 +16,7 @@ const max_cached_cluster = 64;
 const max_chain_misses = 4096;
 
 fn skipsSystemFallback(cp: u32) bool {
-    return (cp >= 0xe000 and cp <= 0xf8ff) or (cp >= 0xf0000 and cp <= 0xffffd) or
-        (cp >= 0x100000 and cp <= 0x10fffd) or (cp >= 0xa9 and c.ub_is_extended_pictographic(cp));
+    return @import("emoji_presentation.zig").contains(cp);
 }
 
 fn coverageIgnorable(cp: u32) bool {
@@ -39,6 +40,7 @@ pub const Style = struct {
     italic: bool = false,
     effects: Effects = .{},
     features: []const []const u8 = &.{},
+    language: []const u8 = "",
 };
 
 pub const Catalog = struct {
@@ -124,6 +126,7 @@ const FaceKey = struct {
     weight: f32,
     width: f32,
     italic: bool,
+    paint_synthesis: bool,
 };
 
 const MissingGlyph = packed struct(u96) {
@@ -137,23 +140,40 @@ const MissingGlyph = packed struct(u96) {
     }
 };
 
+const SystemMiss = struct {
+    path: []const u8,
+    index: u32,
+    cp: u32,
+
+    fn slot(key: SystemMiss) usize {
+        const seed = (@as(u64, key.index) << 32) | key.cp;
+        return @intCast(std.hash.Wyhash.hash(seed, key.path) % max_chain_misses);
+    }
+
+    fn eql(key: SystemMiss, other: SystemMiss) bool {
+        return key.index == other.index and key.cp == other.cp and std.mem.eql(u8, key.path, other.path);
+    }
+};
+
 const CoverageKey = struct {
     style: api.StyleId,
     language: c.hb_language_t,
     cps: []const u32,
     chain_only: bool = false,
+    emphasis: u2 = 0,
 
     const Context = struct {
         pub fn hash(_: @This(), key: CoverageKey) u32 {
             var h = std.hash.Wyhash.init(key.style);
             h.update(std.mem.asBytes(&key.language));
             h.update(std.mem.asBytes(&key.chain_only));
+            h.update(std.mem.asBytes(&key.emphasis));
             h.update(std.mem.sliceAsBytes(key.cps));
             return @truncate(h.final());
         }
 
         pub fn eql(_: @This(), a: CoverageKey, b: CoverageKey, _: usize) bool {
-            return a.style == b.style and a.language == b.language and a.chain_only == b.chain_only and
+            return a.style == b.style and a.language == b.language and a.chain_only == b.chain_only and a.emphasis == b.emphasis and
                 std.mem.eql(u32, a.cps, b.cps);
         }
     };
@@ -167,6 +187,10 @@ pub const Face = struct {
     baseline: f32,
     height: f32,
     embolden: f32,
+    slanted: bool,
+    real_bold: bool,
+    real_italic: bool,
+    cap_height: f32,
     raster_size: u32 = 0,
 
     fn deinit(face: Face) void {
@@ -181,7 +205,7 @@ pub const Face = struct {
         return null;
     }
 
-    pub fn raster(face: *Face, glyph: u32, size: u32, mode: api.GlyphMode, max_edge: u16) api.Error!*const c.FT_GlyphSlotRec {
+    pub fn raster(face: *Face, glyph: u32, size: u32, mode: api.GlyphMode, embolden: bool, max_edge: u16) api.Error!*const c.FT_GlyphSlotRec {
         if (face.raster_size != size) {
             if (c.FT_Set_Char_Size(face.ft, 0, @intCast(size), 72, 72) != 0) return error.FontLoad;
             face.raster_size = size;
@@ -191,8 +215,15 @@ pub const Face = struct {
         const slot = face.ft.*.glyph;
         if (slot.*.format != c.FT_GLYPH_FORMAT_OUTLINE) return error.FontLoad;
         if (slot.*.outline.n_points == 0) return slot;
-        if (face.embolden > 0 and c.FT_Outline_Embolden(&slot.*.outline, @intFromFloat(@as(f32, @floatFromInt(size)) * face.embolden)) != 0)
-            return error.FontLoad;
+        const weight = if (embolden) synthetic_bold else face.embolden;
+        if (weight > 0) {
+            const strength: c.FT_Pos = @intFromFloat(@as(f32, @floatFromInt(size)) * weight);
+            if (c.FT_Outline_Embolden(&slot.*.outline, strength) != 0) return error.FontLoad;
+            if (mode == .bitmap) {
+                const offset = -@divTrunc(strength, 2);
+                c.FT_Outline_Translate(&slot.*.outline, offset, offset);
+            }
+        }
         var bounds: c.FT_BBox = undefined;
         c.FT_Outline_Get_CBox(&slot.*.outline, &bounds);
         const field_pad: i64 = if (mode == .sdf) 2 * sdf_spread else 0;
@@ -223,6 +254,7 @@ pub const Fonts = struct {
     coverage: std.array_hash_map.Custom(CoverageKey, ?FaceId, CoverageKey.Context, true) = .empty,
     coverage_victim: usize = 0,
     chain_misses: []?MissingGlyph = &.{},
+    system_misses: []?SystemMiss = &.{},
     desktop_cmaps: std.AutoHashMapUnmanaged(usize, ?*c.hb_set_t) = .empty,
     defaults: []const provider.File,
 
@@ -256,6 +288,8 @@ pub const Fonts = struct {
         for (fonts.coverage.keys()) |key| fonts.a.free(key.cps);
         fonts.coverage.deinit(fonts.a);
         fonts.a.free(fonts.chain_misses);
+        for (fonts.system_misses) |entry| if (entry) |key| fonts.a.free(key.path);
+        fonts.a.free(fonts.system_misses);
         var cmaps = fonts.desktop_cmaps.valueIterator();
         while (cmaps.next()) |entry| if (entry.*) |set| c.hb_set_destroy(set);
         fonts.desktop_cmaps.deinit(fonts.a);
@@ -284,7 +318,7 @@ pub const Fonts = struct {
     }
 
     pub fn add(fonts: *Fonts, style: Style) api.Error!api.StyleId {
-        if (style.name.len == 0 or fonts.names.contains(style.name) or style.fonts.len == 0 or
+        if (style.name.len == 0 or fonts.names.contains(style.name) or style.fonts.len == 0 or style.language.len >= 128 or std.mem.indexOfScalar(u8, style.language, 0) != null or
             !positive(style.size) or !positive(style.weight) or !positive(style.width)) return error.UnknownStyle;
         for (style.fonts) |file| if (file.path.len == 0) return error.UnknownStyle;
         var feature_buffer: [32]c.hb_feature_t = undefined;
@@ -301,6 +335,7 @@ pub const Fonts = struct {
         for (files) |*file| file.path = try own.dupe(u8, file.path);
         saved.fonts = files;
         saved.name = try own.dupe(u8, style.name);
+        saved.language = try own.dupe(u8, style.language);
         const sources = try own.dupe([]const u8, style.features);
         for (sources) |*feature| feature.* = try own.dupe(u8, feature.*);
         saved.features = sources;
@@ -383,12 +418,12 @@ pub const Fonts = struct {
     }
 
     pub fn open(fonts: *Fonts, file: provider.File, spec: Style, system: bool) api.Error!FaceId {
-        return fonts.openFace(try fonts.dataFor(file.path, system), file.index, spec);
+        return fonts.openFace(try fonts.dataFor(file.path, system), file.index, spec, false);
     }
 
-    fn openFace(fonts: *Fonts, data: u32, index: u32, spec: Style) api.Error!FaceId {
+    fn openFace(fonts: *Fonts, data: u32, index: u32, spec: Style, paint_synthesis: bool) api.Error!FaceId {
         const bytes = try fonts.blobs.items[data].memory.bytes();
-        const key: FaceKey = .{ .data = data, .index = index, .weight = spec.weight, .width = spec.width, .italic = spec.italic };
+        const key: FaceKey = .{ .data = data, .index = index, .weight = spec.weight, .width = spec.width, .italic = spec.italic, .paint_synthesis = paint_synthesis };
         for (fonts.faces.items, 0..) |face, i| {
             if (std.meta.eql(face.key, key)) return @intCast(i);
         }
@@ -447,16 +482,16 @@ pub const Fonts = struct {
                 switch (axis.tag) {
                     tag("wght") => {
                         requested = key.weight;
-                        has_weight = true;
+                        has_weight = axis.maximum >= 600 * 65536;
                     },
                     tag("wdth") => requested = key.width,
                     tag("ital") => if (key.italic) {
                         requested = 1;
-                        has_italic = true;
+                        has_italic = axis.maximum >= 32768;
                     },
                     tag("slnt") => if (key.italic) {
                         requested = -12;
-                        has_italic = true;
+                        has_italic = axis.minimum < 0;
                     },
                     else => {},
                 }
@@ -466,14 +501,19 @@ pub const Fonts = struct {
             if (c.FT_Set_Var_Design_Coordinates(ft, n, coords.ptr) != 0) return error.FontLoad;
             c.hb_font_set_var_coords_design(hb, design.ptr, n);
         }
-        const embolden: f32 = if (key.weight >= 600 and !has_weight and ft.*.style_flags & c.FT_STYLE_FLAG_BOLD == 0) 0.035 else 0;
+        const real_bold = (key.weight >= 600 and has_weight) or ft.*.style_flags & c.FT_STYLE_FLAG_BOLD != 0;
+        const real_italic = has_italic or ft.*.style_flags & c.FT_STYLE_FLAG_ITALIC != 0;
+        const embolden: f32 = if (!key.paint_synthesis and key.weight >= 600 and !real_bold) 0.035 else 0;
+        const slanted = !key.paint_synthesis and key.italic and !real_italic;
         if (embolden > 0) c.hb_font_set_synthetic_bold(hb, embolden, embolden, 1);
-        if (key.italic and !has_italic and ft.*.style_flags & c.FT_STYLE_FLAG_ITALIC == 0) {
+        if (slanted) {
             var matrix: c.FT_Matrix = .{ .xx = 65536, .xy = 13933, .yx = 0, .yy = 65536 };
             c.FT_Set_Transform(ft, &matrix, null);
             c.hb_font_set_synthetic_slant(hb, 13933.0 / 65536.0);
         }
         const em: f32 = @floatFromInt(ft.*.units_per_EM);
+        var cap: c.hb_position_t = 0;
+        const has_cap = c.hb_ot_metrics_get_position(hb, c.HB_OT_METRICS_TAG_CAP_HEIGHT, &cap) != 0;
         return .{
             .key = key,
             .ft = ft,
@@ -482,6 +522,10 @@ pub const Fonts = struct {
             .baseline = @as(f32, @floatFromInt(ft.*.ascender)) / em,
             .height = @as(f32, @floatFromInt(ft.*.height)) / em,
             .embolden = embolden,
+            .slanted = slanted,
+            .real_bold = real_bold,
+            .real_italic = real_italic,
+            .cap_height = if (has_cap) @as(f32, @floatFromInt(cap)) / em else 0.7,
         };
     }
 
@@ -516,7 +560,7 @@ pub const Fonts = struct {
     fn findCoverage(fonts: *Fonts, key: CoverageKey) api.Error!?FaceId {
         if (fonts.coverage.get(key)) |cached| return cached;
         const spec = fonts.styles.items[key.style].style;
-        const face = try fonts.searchCoverage(spec, key);
+        const face = if (key.emphasis != 0) try fonts.searchEmphasis(spec, key) else try fonts.searchCoverage(spec, key);
         if (key.cps.len > max_cached_cluster) return face;
         if (fonts.coverage.count() < max_coverage_entries) try fonts.coverage.ensureUnusedCapacity(fonts.a, 1);
         var saved = key;
@@ -533,7 +577,7 @@ pub const Fonts = struct {
 
     fn searchCoverage(fonts: *Fonts, spec: Style, key: CoverageKey) api.Error!?FaceId {
         for (spec.fonts) |file| {
-            if (try fonts.tryCoverage(file, spec, false, key.cps)) |id| return id;
+            if (try fonts.tryCoverage(file, spec, false, key.cps, false)) |id| return id;
         }
         if (key.chain_only) return null;
         var script: c.hb_script_t = c.HB_SCRIPT_COMMON;
@@ -571,7 +615,7 @@ pub const Fonts = struct {
             if (count == best.len and best[count - 1].rank == 0) break;
         }
         for (best[0..count]) |candidate| {
-            if (try fonts.tryCoverage(candidate.file, spec, true, key.cps)) |id| return id;
+            if (try fonts.tryCoverage(candidate.file, spec, true, key.cps, false)) |id| return id;
         }
         return null;
     }
@@ -605,7 +649,54 @@ pub const Fonts = struct {
         return cmap;
     }
 
-    fn tryCoverage(fonts: *Fonts, file: provider.File, spec: Style, system: bool, cps: []const u32) api.Error!?FaceId {
+    pub fn selectEmphasis(fonts: *Fonts, style: api.StyleId, plain: FaceId, cps: []const u32, language: c.hb_language_t, bold: bool, italic: bool, allow_paint_synthesis: bool) api.Error!FaceId {
+        const emphasis = @as(u2, @intFromBool(bold)) | (@as(u2, @intFromBool(italic)) << 1);
+        if (emphasis == 0 or emphasisScore(fonts.faces.items[plain], emphasis) == @popCount(emphasis)) return plain;
+        const real = try fonts.findCoverage(.{ .style = style, .language = language, .cps = cps, .emphasis = emphasis });
+        if (real) |id| {
+            if (emphasisScore(fonts.faces.items[id], emphasis) > emphasisScore(fonts.faces.items[plain], emphasis))
+                return id;
+        }
+        const key = fonts.faces.items[plain].key;
+        const face = fonts.faces.items[plain];
+        if (allow_paint_synthesis and (face.embolden != 0 or face.slanted)) {
+            return fonts.openFace(key.data, key.index, fonts.styles.items[style].style, true);
+        }
+        return plain;
+    }
+
+    fn emphasisScore(face: Face, emphasis: u2) u2 {
+        return @as(u2, @intFromBool(emphasis & 1 != 0 and face.real_bold)) +
+            @as(u2, @intFromBool(emphasis & 2 != 0 and face.real_italic));
+    }
+
+    fn searchEmphasis(fonts: *Fonts, base: Style, key: CoverageKey) api.Error!?FaceId {
+        var spec = base;
+        if (key.emphasis & 1 != 0) spec.weight = @max(700, spec.weight);
+        if (key.emphasis & 2 != 0) spec.italic = true;
+        var best: ?FaceId = null;
+        var best_score: u2 = 0;
+        for (spec.fonts) |file| {
+            const id = try fonts.tryCoverage(file, spec, false, key.cps, true) orelse continue;
+            const score = emphasisScore(fonts.faces.items[id], key.emphasis);
+            if (score == @popCount(key.emphasis)) return id;
+            if (score > best_score) {
+                best = id;
+                best_score = score;
+            }
+        }
+        return best;
+    }
+
+    fn tryCoverage(fonts: *Fonts, file: provider.File, spec: Style, system: bool, cps: []const u32, paint_synthesis: bool) api.Error!?FaceId {
+        if (system and fonts.system_misses.len != 0) {
+            for (cps) |cp| {
+                const key: SystemMiss = .{ .path = file.path, .index = file.index, .cp = cp };
+                if (fonts.system_misses[key.slot()]) |cached| {
+                    if (key.eql(cached)) return null;
+                }
+            }
+        }
         const face_count = fonts.faces.items.len;
         const blob_count = fonts.blobs.items.len;
         const data = fonts.dataFor(file.path, system) catch |err| switch (err) {
@@ -620,7 +711,7 @@ pub const Fonts = struct {
                 }
             }
         }
-        const id = fonts.openFace(data, file.index, spec) catch |err| switch (err) {
+        const id = fonts.openFace(data, file.index, spec, paint_synthesis) catch |err| switch (err) {
             error.FontLoad => return null,
             else => return err,
         };
@@ -630,7 +721,17 @@ pub const Fonts = struct {
             var blob = fonts.blobs.pop().?;
             blob.deinit(fonts.a, fonts.io);
         }
-        if (!system) {
+        if (system) {
+            if (fonts.system_misses.len == 0) {
+                fonts.system_misses = try fonts.a.alloc(?SystemMiss, max_chain_misses);
+                @memset(fonts.system_misses, null);
+            }
+            const key: SystemMiss = .{ .path = file.path, .index = file.index, .cp = missing };
+            const slot = &fonts.system_misses[key.slot()];
+            const path = try fonts.a.dupe(u8, key.path);
+            if (slot.*) |previous| fonts.a.free(previous.path);
+            slot.* = .{ .path = path, .index = key.index, .cp = key.cp };
+        } else {
             if (fonts.chain_misses.len == 0) {
                 fonts.chain_misses = try fonts.a.alloc(?MissingGlyph, max_chain_misses);
                 @memset(fonts.chain_misses, null);

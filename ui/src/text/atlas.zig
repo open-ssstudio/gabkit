@@ -21,7 +21,9 @@ pub const Config = struct {
 pub const Key = packed struct(u96) {
     face: font.FaceId,
     glyph: u32,
-    size: u31,
+    size: u22,
+    embolden: bool = false,
+    reserved: u8 = 0,
     mode: u1,
 };
 
@@ -191,7 +193,7 @@ pub const Atlas = struct {
         const pad = padding(mode);
         if (atlas.size <= 2 * pad or (mode == .sdf and atlas.pages[0].mode != .sdf) or
             (mode == .bitmap and atlas.pages[atlas.pages.len - 1].mode != .bitmap)) return error.OutOfMemory;
-        const slot = face.raster(key.glyph, key.size, mode, atlas.size - 2 * pad) catch |err| switch (err) {
+        const slot = face.raster(key.glyph, key.size, mode, key.embolden, atlas.size - 2 * pad) catch |err| switch (err) {
             error.FontLoad => return atlas.rememberEmpty(key),
             else => return err,
         };

@@ -188,7 +188,7 @@ test "released layouts protect atlas pixels until the next takeUploads" {
     try t.expectEqual(@as(usize, 0), api.takeUploads().len);
 }
 
-test "uncovered codepoints cache misses and pictographic or private-use characters skip the provider" {
+test "system cmap misses survive different requests and emoji presentation skips the provider" {
     const CountingProvider = struct {
         calls: usize = 0,
 
@@ -206,11 +206,11 @@ test "uncovered codepoints cache misses and pictographic or private-use characte
     defer engine.deinit();
     const style = try engine.addStyle(.{ .name = "Latin", .size = 20, .fonts = text.bundled_fonts[0..1] });
     const plain = try engine.layout(&.{ .style = style, .text = "Hi", .max_width = null });
-    const symbols: text.api.Request = .{ .style = style, .text = "Hi 😀😁😂\u{e000}", .max_width = null };
+    const symbols: text.api.Request = .{ .style = style, .text = "Hi 😀😁😂", .max_width = null };
     const first = try engine.layout(&symbols);
     try t.expectEqual(@as(usize, 0), provider.calls);
     try t.expectEqual(@as(usize, 2), engine.glyphs(first.id).len);
-    const mixed = try engine.layout(&.{ .style = style, .text = "©😀\u{f0000}\u{100000}", .max_width = null });
+    const mixed = try engine.layout(&.{ .style = style, .text = "©😀😁😂", .max_width = null });
     try t.expectEqual(@as(usize, 4), engine.shaped.items.len);
     try t.expect(engine.shaped.items[0].id != 0);
     for (engine.shaped.items[1..]) |glyph| try t.expectEqual(@as(u32, 0), glyph.id);
@@ -242,6 +242,16 @@ test "uncovered codepoints cache misses and pictographic or private-use characte
     try t.expectEqual(@as(usize, 0), engine.takeUploads().len);
     try t.expectEqual(calls, provider.calls);
     try t.expectEqual(before_missing, counting.allocated_bytes);
+
+    try engine.fonts.coverage.ensureUnusedCapacity(counting.allocator(), 1);
+    const before_retry = counting.allocations;
+    const primary = try engine.fonts.first(engine.styleSpec(style).?);
+    const french = c.hb_language_from_string("fr", 2);
+    try t.expectEqual(primary, try engine.fonts.select(style, primary, &.{0x10fffe}, french));
+    try t.expectEqual(calls * 2, provider.calls);
+    // A different language misses the cluster cache. Only the new cache key allocates.
+    try t.expectEqual(before_retry + 1, counting.allocations);
+    try t.expectEqual(@as(usize, 1), engine.fonts.blobs.items.len);
 }
 
 test "each invalid UTF-8 byte is replaced, including truncated sequences" {
@@ -541,7 +551,7 @@ test "fresh copyright layout and zero-output HarfBuzz runs" {
         .features = &.{},
     };
     for (0..2) |_| {
-        const run = try cache.get(face, props, &.{});
+        const run = try cache.get(face, props, &.{}, null);
         try t.expectEqual(@as(usize, 0), run.glyphs.len);
         try t.expectEqual(@as(f32, 0), run.width);
     }

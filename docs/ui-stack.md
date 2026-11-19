@@ -172,7 +172,7 @@ One engine for all text, every script, English included. The U3 [text implementa
   does now, over a global cache of shaped words shared by every node.
 - **Fonts on phones** (decided 2026-11-19, as UniText): the game bundles Noto subsets for its languages; a run
   whose characters no bundled font covers falls back to the OS's system fonts, ranked by cluster script and request language.
-  Extended_Pictographic and private-use characters use the style chain’s glyphs.
+  Emoji_Presentation characters use the style chain’s glyphs. Monochrome text symbols can use system fallback.
   The engine maps compressed files and decompresses each font once into a page-backed region, shared by all faces and styles that use it.
 - **Platform settings:** text follows the OS text-size setting; text with no strong direction (numbers, symbols)
   takes the interface direction.
@@ -199,7 +199,9 @@ One engine for all text, every script, English included. The U3 [text implementa
   codepoint's style (the validator warns at a split cluster). Icons are U+FFFC glyphs replaced after shaping and
   drawn in the same draw list. Each glyph carries its style, link, effect and logical order, so a tap resolves to a
   link id and a typewriter reveal follows logical order. The bake checks each translation's icons, links and
-  arguments against the source string.
+  arguments against the source string. The [rich-text engine contract and localization tool](text.md#rich-text) are
+  available in U3b. Baking and host draw-list wiring follow the U3b and U4a merge. **Open** — how translators
+  should write a literal opening brace (`{`).
 - **Order of scripts:** Latin with diacritics (Vietnamese) and Cyrillic, then CJK, then Arabic and Hebrew
   (with mirrored layouts), then Thai and Devanagari. The API is the same from the first version; only test corpora
   and fonts are added.

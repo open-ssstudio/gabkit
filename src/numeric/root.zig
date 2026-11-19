@@ -1,5 +1,6 @@
 //! gk_numeric: stat store, resource store, big-number display, small formatters, struct merge.
 
+pub const dmath = @import("dmath.zig");
 pub const stats = @import("stats.zig");
 pub const StatStore = stats.StatStore;
 pub const resources = @import("resources.zig");

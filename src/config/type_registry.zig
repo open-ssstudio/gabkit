@@ -11,7 +11,9 @@
 //!
 //! Int and enum keys go through a comptime block table (runs of consecutive keys); when the keys are too
 //! scattered for blocks to pay off it falls back to a sorted array with binary search. String keys use
-//! `std.StaticStringMap`. `Tagged` is a tagged union over the behaviour types for stateful dispatch by `switch`.
+//! `std.StaticStringMap`. Optional lookup keys return null when absent. For scalar lists, dispatch each
+//! element individually. Convert pooled string keys with `Table.str` before lookup.
+//! `Tagged` is a tagged union over the behaviour types for stateful dispatch by `switch`.
 
 const std = @import("std");
 
@@ -117,12 +119,14 @@ pub fn TypeRegistry(comptime Interface: type, comptime behaviours: anytype) type
         };
 
         // --- lookup tables (int and enum keys) ---
-        const Block = struct { first_key: i64, start: u32, len: u32 };
+        const TagInt = if (kind == .@"enum") @typeInfo(Key).@"enum".tag_type else i64;
+        const NumericKey = if (@typeInfo(TagInt).int.signedness == .unsigned and @bitSizeOf(TagInt) == 64) i128 else i64;
+        const Block = struct { first_key: NumericKey, start: u32, len: u32 };
 
-        fn intKey(comptime k: Key) i64 {
+        fn intKey(comptime k: Key) NumericKey {
             return switch (kind) {
                 .int => k,
-                .@"enum" => @intFromEnum(k),
+                .@"enum" => @backingInt(k),
                 .string => unreachable,
             };
         }
@@ -178,12 +182,17 @@ pub fn TypeRegistry(comptime Interface: type, comptime behaviours: anytype) type
             break :blk std.StaticStringMap(usize).initComptime(kvs);
         } else {};
 
-        /// Behaviour index for a key, or null.
+        /// Behaviour index for a scalar key, or null if the key is absent or unknown.
         pub fn indexOf(key: anytype) ?usize {
+            const info = @typeInfo(@TypeOf(key));
+            if (comptime info == .optional) return indexOf(key orelse return null);
+            if (comptime info == .pointer and info.pointer.size == .slice and
+                (kind != .string or info.pointer.child != u8))
+                @compileError("TypeRegistry takes a scalar key; look up list elements individually");
             if (comptime kind == .string) return string_map.get(key);
-            const k: i64 = switch (comptime kind) {
+            const k: NumericKey = switch (comptime kind) {
                 .int => if (@TypeOf(key) == comptime_int) key else std.math.cast(i64, key) orelse return null,
-                .@"enum" => @intFromEnum(@as(Key, key)),
+                .@"enum" => @backingInt(@as(Key, key)),
                 .string => unreachable,
             };
             switch (comptime strategy) {
@@ -196,7 +205,7 @@ pub fn TypeRegistry(comptime Interface: type, comptime behaviours: anytype) type
                     }
                     if (lo == 0) return null;
                     const b = blocks[lo - 1];
-                    const delta = k - b.first_key;
+                    const delta = @as(i128, k) - b.first_key;
                     return if (delta < b.len) order[b.start + @as(usize, @intCast(delta))] else null;
                 },
                 .sorted => {
@@ -214,9 +223,9 @@ pub fn TypeRegistry(comptime Interface: type, comptime behaviours: anytype) type
             }
         }
 
-        const comptime_keys: [if (kind == .string) 0 else n]i64 = blk: {
+        const comptime_keys: [if (kind == .string) 0 else n]NumericKey = blk: {
             if (kind == .string) break :blk .{};
-            var out: [n]i64 = undefined;
+            var out: [n]NumericKey = undefined;
             for (&out, 0..) |*x, i| x.* = intKey(keys[order[i]]);
             break :blk out;
         };
@@ -228,7 +237,7 @@ pub fn TypeRegistry(comptime Interface: type, comptime behaviours: anytype) type
 
         pub fn tagOf(key: anytype) ?Tag {
             const i = indexOf(key) orelse return null;
-            return @enumFromInt(i);
+            return @fromBackingInt(@intCast(i));
         }
     };
 }
@@ -267,21 +276,23 @@ test "int keys with blocks" {
 }
 
 test "runs of consecutive int keys use the block table" {
-    const VT = struct { id: *const fn () u32 };
+    const VT = struct { id: *const fn () i32 };
     const mk = struct {
-        fn B(comptime k: u32) type {
+        fn B(comptime k: i32) type {
             return struct {
                 pub const key = k;
-                pub fn id() u32 {
+                pub fn id() i32 {
                     return k;
                 }
             };
         }
     }.B;
-    const R = TypeRegistry(VT, .{ mk(10), mk(11), mk(12), mk(13), mk(50), mk(51), mk(52), mk(53) });
+    const R = TypeRegistry(VT, .{ mk(-10), mk(-9), mk(-8), mk(-7), mk(50), mk(51), mk(52), mk(53) });
     try std.testing.expectEqual(Strategy.blocks, R.strategy);
-    for ([_]u32{ 10, 11, 12, 13, 50, 51, 52, 53 }) |k| try std.testing.expectEqual(k, R.vtable(k).?.id());
+    for ([_]i32{ -10, -9, -8, -7, 50, 51, 52, 53 }) |k| try std.testing.expectEqual(k, R.vtable(k).?.id());
     for ([_]u32{ 0, 9, 14, 49, 54, 1000 }) |k| try std.testing.expect(R.vtable(k) == null);
+    const Negative = TypeRegistry(VT, .{ mk(-10), mk(-9) });
+    try std.testing.expect(Negative.vtable(@as(?i64, std.math.maxInt(i64))) == null);
 }
 
 test "enum and string keys" {
@@ -300,7 +311,8 @@ test "enum and string keys" {
         }
     };
     const R = TypeRegistry(VT, .{ .fire = Fire, .ice = Ice });
-    try std.testing.expectEqualStrings("ice", R.vtable(Kind.ice).?.name());
+    try std.testing.expectEqualStrings("ice", R.vtable(@as(?Kind, .ice)).?.name());
+    try std.testing.expect(R.vtable(@as(?Kind, null)) == null);
     try std.testing.expectEqual(R.Tag.fire, R.tagOf(Kind.fire).?);
 
     const S1 = struct {
@@ -318,4 +330,19 @@ test "enum and string keys" {
     const RS = TypeRegistry(VT, .{ S1, S2 });
     try std.testing.expectEqualStrings("b", RS.vtable("beta").?.name());
     try std.testing.expect(RS.vtable("gamma") == null);
+}
+
+test "optional wide enum keys preserve their unsigned tags" {
+    const Key = enum(u64) { first = 0xffff_ffff_ffff_fffe, last, _ };
+    const VT = struct {};
+    const First = struct {
+        pub const key = Key.first;
+    };
+    const Last = struct {
+        pub const key = Key.last;
+    };
+    const R = TypeRegistry(VT, .{ First, Last });
+    try std.testing.expectEqual(Strategy.blocks, R.strategy);
+    try std.testing.expectEqual(@as(?usize, 1), R.indexOf(@as(?Key, .last)));
+    try std.testing.expectEqual(@as(?usize, null), R.indexOf(@as(?Key, @fromBackingInt(@intCast(0)))));
 }

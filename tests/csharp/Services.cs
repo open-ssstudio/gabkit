@@ -146,9 +146,10 @@ static unsafe partial class Program
     // The smallest valid table blob: a 48-byte header, no tables. The content version is XXH3-64 (seed 0) of bytes[16..].
     static byte[] MakeBlob(ulong schemaId)
     {
+        const ushort ConfigBlobFormatVersion = 2;
         var b = new byte[48];
         "GKCB"u8.CopyTo(b);
-        BitConverter.TryWriteBytes(b.AsSpan(4), (ushort)1);
+        BitConverter.TryWriteBytes(b.AsSpan(4), ConfigBlobFormatVersion);
         BitConverter.TryWriteBytes(b.AsSpan(6), (ushort)48);
         BitConverter.TryWriteBytes(b.AsSpan(16), schemaId);
         BitConverter.TryWriteBytes(b.AsSpan(24), 48u);
