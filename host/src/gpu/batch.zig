@@ -213,6 +213,7 @@ pub const Batch = struct {
         if (local != 0 and batch.run_count != batch.first_run) {
             const last = &batch.runs[batch.run_count - 1];
             if (last.texture == texture.handle and last.owner == texture.owner and last.sample == sample and last.sprite_pipeline == sprite_pipeline and std.meta.eql(last.clip, clip)) {
+                // A mixed run keeps its draw boundary and uses shader premultiplication.
                 last.straight_only = last.straight_only and straight;
                 return last;
             }

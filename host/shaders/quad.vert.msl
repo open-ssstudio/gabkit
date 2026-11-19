@@ -1,4 +1,4 @@
-// GabKit source SHA-256: e9772e8741523d3c8613773e67149a91a0e90c299b7b2f3c2044154306926d62
+// GabKit source SHA-256: ba7f3dcc9bd925589f9ae8354b35649dcda30cde1dc45ef4784976d47234a259
 #include <metal_stdlib>
 #include <simd/simd.h>
 
@@ -7,7 +7,6 @@ using namespace metal;
 struct View
 {
     float2 pixelToClip;
-    float straightOnly;
 };
 
 struct main0_out
@@ -39,10 +38,6 @@ vertex main0_out main0(main0_in in [[stage_in]], constant View& _22 [[buffer(0)]
     out.texcoord = in.uv;
     out.color = in.tint;
     out.mode = in.glyphMode;
-    if (_22.straightOnly != 0.0)
-    {
-        out.mode.x = 0.0;
-    }
     out.outlineColor = in.glyphOutline;
     out.shadowColor = in.glyphShadow;
     out.offsetAndBold = in.glyphOffsetAndBold;

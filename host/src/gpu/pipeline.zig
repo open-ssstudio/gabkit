@@ -28,16 +28,18 @@ pub const Set = struct {
         defer sdl.SDL_ReleaseGPUShader(device.handle, vs);
         const fs = try shader(device, .{ host.shaders.sprite[0], host.shaders.sprite[1] }, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0);
         defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
+        const raw = try shader(device, .{ host.shaders.sprite_straight[0], host.shaders.sprite_straight[1] }, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, raw);
         const glyph = try shader(device, .{ host.shaders.glyph[0], host.shaders.glyph[1] }, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0);
         defer sdl.SDL_ReleaseGPUShader(device.handle, glyph);
 
         var set: Set = .{};
         errdefer set.deinit(device);
         for (std.enums.values(batch.SpritePipeline)) |blend| {
-            set.sprite[@backingInt(blend)] = try create(device, vs, fs, format, blendState(blend));
+            set.sprite[@backingInt(blend)] = try create(device, vs, if (blend == .alpha) fs else raw, format, blendState(blend));
         }
         const straight = over(sdl.SDL_GPU_BLENDFACTOR_SRC_ALPHA);
-        set.straight_sprite = try create(device, vs, fs, format, straight);
+        set.straight_sprite = try create(device, vs, raw, format, straight);
         set.glyph = try create(device, vs, glyph, format, straight);
         return set;
     }
