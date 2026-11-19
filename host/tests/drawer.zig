@@ -459,18 +459,24 @@ fn checkOffscreenTexture(device: gpu.Device, target: *gpu.Offscreen) !void {
         .{ .offscreen = .{ .target = low } }, feedback,
     } }));
 
-    for (0..8) |_| _ = try drawer.render(target.*, frame);
-    try drawer.wait();
-    const bytes = counter.allocated_bytes;
-    const sdl_calls = Memory.calls.load(.monotonic);
-    for (0..64) |_| {
-        const stats = try drawer.render(target.*, frame);
-        try std.testing.expectEqual(3, stats.passes);
-        try std.testing.expectEqual(4, stats.draws);
+    const frames: usize = 64;
+    for (0..2) |phase| {
+        const bytes = counter.allocated_bytes;
+        const sdl_calls = Memory.calls.load(.monotonic);
+        for (0..frames) |_| {
+            const stats = try drawer.render(target.*, frame);
+            try std.testing.expectEqual(3, stats.passes);
+            try std.testing.expectEqual(4, stats.draws);
+        }
+        try drawer.wait();
+        if (phase == 1) {
+            const allocated = counter.allocated_bytes - bytes;
+            const allocs = Memory.calls.load(.monotonic) - sdl_calls;
+            std.debug.print("Offscreen texture, {d} measured frames: drawer {d} B, SDL {d} allocation calls\n", .{ frames, allocated, allocs });
+            try std.testing.expectEqual(0, allocated);
+            try std.testing.expectEqual(0, allocs);
+        }
     }
-    try drawer.wait();
-    try std.testing.expectEqual(bytes, counter.allocated_bytes);
-    try std.testing.expectEqual(sdl_calls, Memory.calls.load(.monotonic));
 
     var pixels: [32 * 32 * 4]u8 = undefined;
     try target.readRgba(&pixels);
