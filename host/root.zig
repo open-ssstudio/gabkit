@@ -6,10 +6,12 @@ pub const safe_area = @import("gk_ui_policy").safe_area;
 pub const assets = @import("src/assets.zig");
 pub const crash = @import("src/crash.zig");
 pub const app = @import("src/app.zig");
+pub const audio = @import("src/audio.zig");
 pub const gpu = @import("src/gpu/drawer.zig");
 
 pub const shaders = struct {
     pub const vertex = .{ @embedFile("shaders/quad.vert.spv"), @embedFile("shaders/quad.vert.msl") };
+    pub const sprite_straight = .{ @embedFile("shaders/sprite-straight.frag.spv"), @embedFile("shaders/sprite-straight.frag.msl") };
     pub const sprite = .{ @embedFile("shaders/sprite.frag.spv"), @embedFile("shaders/sprite.frag.msl") };
     pub const glyph = .{ @embedFile("shaders/glyph.frag.spv"), @embedFile("shaders/glyph.frag.msl") };
 };
@@ -25,7 +27,7 @@ test {
 test "committed shaders match the recorded SHA-256 digests" {
     const std = @import("std");
     const manifest = @embedFile("shaders/SHA256SUMS");
-    inline for (.{ "quad.vert", "sprite.frag", "glyph.frag" }) |name| {
+    inline for (.{ "quad.vert", "sprite.frag", "sprite-straight.frag", "glyph.frag" }) |name| {
         const source = @embedFile("shaders/" ++ name);
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(source, &digest, .{});

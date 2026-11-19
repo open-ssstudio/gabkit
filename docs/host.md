@@ -128,26 +128,58 @@ The mobile consumer requests `fixture/message.txt` at startup and logs its conte
 
 1. Load encoded PNG bytes supplied by the host with `Drawer.loadPng` (SDL 3.4's `SDL_LoadPNG_IO`), or use
    `loadRgba`. Keep a texture slice indexed by the UI model's texture table. The caller releases textures.
-2. Apply UI mutations, lay out the tree and build or retrieve the draw list. Call the text engine's
-   `takeUploads` after collecting glyphs. Pass that snapshot and the tree's device-per-canvas scale as
-   `Frame.text`. The drawer owns a copy and retries queued uploads in order if preparation or submission
-   fails. Submit each snapshot once. On an enqueue allocation failure the caller can retry the same snapshot
-   before its next `takeUploads`.
-3. Call `Drawer.present` to render directly into the window's swapchain with pipelines for its texture
-   format. Optional world commands draw below and above the UI. Sprites rotate in radians around their
-   destination center after applying per-axis scale. Solid quads use a reusable white texture.
+2. Call `Screen.collect` on every screen sharing the text engine. After all screens have collected
+   glyphs, call `Text.capture(engine)` once and pass that snapshot as `Frame.text`. Set each UI layer's
+   `canvas_scale` from its tree when using the SDF scale override. Single-screen frames use
+   `Frame.ui_canvas_scale`. The drawer copies the snapshot
+   and retries queued uploads in order if preparation or submission fails. Submit each snapshot
+   once. If the drawer returns `error.UploadQueueAllocation`, retry the same snapshot before
+   the next capture. An allocation failure after queuing leaves the snapshot with the drawer.
+3. Pass UI and world command slices to `Frame.layers` in paint order. Each UI layer has its own
+   texture table and balanced clips. Adjacent compatible runs can batch across layers. Call
+   `Drawer.present` to draw directly to the window's swapchain. Sprites rotate in radians around
+   their destination center after applying per-axis scale. Solid quads use a reusable white texture.
 4. For screenshots, call `Drawer.render` with a same-device RGBA8 `Offscreen`. `readRgba` takes a caller-owned
    slice and waits on a fence. `writePng` makes an opaque PNG for comparison with `ui-shot`.
+   An `.offscreen` layer switches to a separate same-device target mid-frame. It clears to opaque
+   black by default. Set `clear = null` to load its existing contents; `Offscreen.init` clears a new
+target to transparent black, so a first load never reads undefined memory. Following layers use that
+   target's pixel coordinates. Use `.main` to resume the primary target
+   and preserve earlier primary layers. The first primary pass applies `Frame.clear`.
+   `Offscreen.asTexture()` borrows a color attachment for sprites in a later pass on the same
+   device. Keep the offscreen alive and release it with `Offscreen.deinit`. Each pass stores
+   its output before the next one starts, so sampling before a target's first pass uses its
+   prior contents. Sampling the active attachment returns `error.TextureFeedback`.
+   Offscreen passes accumulate premultiplied RGB and coverage alpha. Additive sprites contribute
+   RGB and preserve coverage alpha. Sample the result with `.premultiplied_alpha` to composite it
+   or `.replace` to copy it. Supply premultiplied colors for translucent clears and replacement
+   writes when the target will be composited.
 
-Quads and nine-slices use the raylib backend's triangle order, point filtering by default, and rounded
-destination borders. Nested clips intersect and restore the enclosing clip. Batches share texture, pipeline,
-filter and clip without reordering commands. Bitmap glyphs point-sample single-channel coverage. SDF glyphs use
-bilinear sampling and the compositing math described in [the text contract](text.md). Outline and shadow lengths
-are interpreted in canvas pixels. Each glyph command supplies the atlas scales for effects and antialiasing. Rich glyph commands include
-the composited tint, top and bottom horizontal offsets for synthetic italic, and the SDF weight offset.
-Inline icons use regular texture quads and underline or strike use the white texture. When a text engine
-reports a uniform SDF raster em, the runtime uses it to keep adjacent glyphs of the same size and
-effects in one raylib batch.
+Quads and nine-slices use the raylib backend's triangle order and rounded destination borders.
+`Options.linear` sets the default sampler. A sprite can override it with `Sprite.filter`, and a UI
+layer can supply one optional filter per draw command through `UiLayer.filters`. Nested clips
+intersect and restore the enclosing clip. Texture, sampler, clip and pipeline changes split
+batches in paint order, as do render pass and index chunk boundaries. Bitmap glyphs point-sample single-channel coverage. SDF glyphs use bilinear
+sampling and the compositing math described in [the text contract](text.md). Outline and shadow
+lengths are interpreted in canvas pixels. Each glyph command supplies the atlas scales for effects
+and antialiasing. Rich glyph commands include the composited tint, top and bottom horizontal offsets
+for synthetic italic, and the SDF weight offset. Inline icons use regular texture quads and
+underline or strike use the white texture. When a text engine reports a uniform SDF raster em,
+the runtime uses it to keep adjacent glyphs of the same size and effects in one raylib batch.
+
+Set `Sprite.blend` or the solid command's `blend` to select straight alpha, premultiplied alpha,
+additive, additive with premultiplied input, or replacement. Premultiply both texture and tint RGB
+for premultiplied modes. Straight alpha, premultiplied alpha and both additive modes share one
+sprite pipeline. A run consisting entirely of straight-alpha sprites uses fixed-function blending
+to preserve pixel rounding. A compatible sprite of another common mode switches the whole run
+to the shared pipeline, so straight sprites in a mixed run may differ by up to 1 LSB on some GPUs
+(none on lavapipe; at most 1 LSB on an RTX 3060). Replacement, reverse subtraction and each channel write use dedicated
+pipelines. The drawer initializes these pipelines and the glyph pipeline for the primary target
+format and initializes a different swapchain format on first use.
+
+The PostFx path can use `replace` for filtered scale copies, `reverse_subtract` for the bloom
+threshold, channel-only writes for chromatic offsets, `additive` for glow, and
+`premultiplied_alpha` for vignette and flash. Shockwave UV distortion needs a custom shader.
 
 The drawer creates one R8 array per glyph mode on first use. Page IDs map to stable array layers, and
 a smaller bitmap page occupies the top left of its layer. The layer counts in the options are initial
@@ -158,28 +190,87 @@ copy is submitted, so peak memory is about 1.5× the new array. If a page needs 
 the drawer returns `error.AtlasCapacity` with a diagnostic in `SDL_GetError()`; if the GPU cannot allocate
 the larger array, it returns `error.TextureCreation`. Treat both as fatal configuration errors: raise or
 lower the cap, or use fewer or smaller pages.
-The drawer retains valid uploads from that snapshot. A new text engine needs its own drawer and
-its own atlas uploads.
+The drawer retains valid uploads from that snapshot. Use one text engine per drawer per frame,
+shared by every text layer. Glyph commands carry engine-local atlas IDs. A glyph from another
+engine returns `error.BadAtlasId` for a missing ID and may sample the wrong glyph if the ID
+collides. Give each engine its own drawer and atlas uploads.
 
 The three fenced slots each hold vertex staging and a device vertex buffer. The atlas uses one
 fixed-size GPU upload buffer and a retained CPU queue for retrying snapshots. Set `upload_bytes` to
 zero to defer allocation of the default-size buffer until the first upload. Each copy batch fits
 the staging buffer and its region table. A large update can span batches, with a fence wait before
 reusing the buffer. The final batch can share the draw submission. Geometry grows at the frame
-boundary and uses bounded index chunks inside one render pass. It preserves texture, scissor and
-paint order. Default and Forge settings both reserve 15.5 MiB of host-visible GPU transfer capacity
-(7.5 MiB vertex staging plus 8 MiB atlas staging). This excludes the CPU queue, assets and readback.
+boundary and uses bounded index chunks. Adjacent layers on the same target share a render pass.
+Offscreen switches reserve pass records at the frame boundary and share the same vertex upload.
+Texture, scissor and paint order are preserved. Default and Forge settings both reserve 15.5 MiB
+of host-visible GPU transfer capacity (7.5 MiB vertex staging plus 8 MiB atlas staging). This
+excludes the CPU queue, assets and readback.
 
-The host GPU test warms the shaped engine and redraws a scrolling tree with changing text for 64
-measured frames. It checks UI, text engine and drawer allocations, and counts SDL allocation calls
-and requested bytes through `SDL_SetMemoryFunctions`. The test also checks atlas upload retries and
-growth with controlled glyph data.
-It covers offscreen drawing and skips if a Vulkan or Metal device is unavailable. The Linux callback-shell
-fixture separately installs counting SDL allocators through `pre_init`, requests dummy audio, and runs
-the real app loop with offscreen video. In a measured run it recorded 669 startup allocation calls
-(242,523 requested bytes) and zero calls and bytes over 64 warm frames. Startup totals depend on the SDL
-backend and environment. The warm measurement skips when Vulkan is unavailable or the device cannot
-claim the offscreen window's swapchain. Swapchain presentation is outside these allocation measurements.
+The host GPU test warms a shared shaped engine and redraws four screens interleaved with world
+sprites for 64 measured frames, including scrolling and text changes. It checks UI, text engine and
+drawer allocations, and counts SDL allocation calls and requested bytes through `SDL_SetMemoryFunctions`. The test also checks atlas upload retries and
+growth with controlled glyph data. It checks the full pixels after drawing a low-resolution target,
+resuming the primary attachment and sampling the low-resolution texture at two offsets. That path
+also runs for 64 warm frames with zero drawer bytes and zero SDL allocation calls. Allocation
+counts for swapchain presentation are outside the automated test. The GPU portion skips if a Vulkan or Metal device is unavailable.
+The Linux callback-shell fixture separately installs counting SDL allocators through `pre_init`, requests
+dummy audio, and runs the real app loop with offscreen video. In a measured run it recorded 669 startup
+allocation calls (242,523 requested bytes) and zero calls and bytes over 64 warm frames. Startup totals
+depend on the SDL backend and environment. The warm measurement skips when Vulkan is unavailable or the
+device cannot claim the offscreen window's swapchain.
+
+Run `zig build shot -- --world-benchmark` in `host/` to time 5,000 sprites across four blend
+distributions. It reports draw count and CPU time for preparation, encoding and submission.
+Fence waits run outside the measured interval.
+
+## Audio
+
+`host.audio.Mixer.init` returns an allocator-owned mixer at a stable address and opens one initially paused SDL
+playback stream. Size the clip, voice and bus pools at initialization. Call its methods from a single game
+thread. `loadWav` takes WAV bytes and `loadPcm` takes an SDL source format and interleaved mono or stereo PCM. Both copy and convert to 48 kHz stereo f32. A game
+can pass synthesized 22.05 kHz mono f32 with `std.mem.sliceAsBytes`. Loading can run during playback. The
+mixer publishes each clip with a release store to its clip count. The audio thread acquires that count and
+reads published clips as immutable data. Clip IDs stay valid until `deinit`, which closes the SDL stream
+and waits for its callback before releasing memory.
+
+`play` accepts a clip ID, linear volume, pitch ratio (1 is the original pitch) and an optional `loop` flag.
+It returns a voice handle on enqueue, including while paused or before the first resume. `setVoice` changes
+volume and pitch, `stop` stops one voice, and `stopAll` stops the active voices. A finished or stolen handle
+is ignored. The default cap is four voices per clip. At the clip cap the mixer replaces the oldest voice
+of that clip. At the global cap only non-looping voices are eligible, and the mixer steals the oldest
+eligible voice that respects the clip cap. If no voice is eligible, the callback drops the play and
+increments `droppedCommands()`. Audible stops and steals add a 3 ms linear fade using
+the voice's gain at the time of the command. A replacement voice fades in over the same interval.
+`setMasterDb` and `setBusDb` take gains in dB (0 dB is unity, −80 dB is mute). Changes to voice volume,
+bus gain and master gain ramp linearly from their current value to the new target over 3 ms. The initial
+mix and each newly started voice begin at their requested gains. The mixer sums voices and fades, then
+hard-clamps the result to [−1, 1].
+
+The game thread submits play, stop and voice commands through a 256-entry single-producer, single-consumer
+ring. Plays leave 16 slots reserved for `stop`, `stopAll` and `setVoice`. Rejected plays return null,
+and control commands return false if they exhaust the ring. Both increment `droppedCommands()`.
+Master and bus setters publish atomic targets independently of the ring. Each callback picks up the latest
+target for each gain and owns the gain ramps, voices and scratch buffer. The callback consumes one batch
+of commands in order, mixes the requested frames in
+1,024-frame chunks and submits them to SDL. It takes no GabKit locks and needs no per-frame call from the
+game. For an empty stream that needs resampling, the callback also supplies SDL 3.4's filter lookahead.
+SDL holds its own stream lock in the callback and uses it recursively for stream operations. Failed
+writes increment `failedWrites()`.
+
+The mixer prewarms the four 8 KiB chunks retained by SDL 3.4's copy queue. Game-thread commands and the
+mixer's callback use fixed storage. Large-period devices, including some Bluetooth and Android AAudio
+outputs, can exceed the retained queue capacity and make SDL allocate on the audio thread. SDL may also
+allocate for format conversion during warm-up or after a device change.
+
+On this machine's default SDL `pipewire` driver at 48 kHz, the probe measured play-to-SDL-mix latency of
+about 10 ms on average and 21 ms maximum with a 1,024-frame period. At 256 frames it averaged about
+2.5 ms. Device and server buffering add output latency beyond the SDL mix. The probe also checks postmix
+continuity during a 120 ms game-thread stall.
+
+The game calls `mixer.pause()` from its `.background` handler and `mixer.@"resume"()` from `.foreground`.
+Pausing the SDL playback device preserves mixed data and freezes voices at their current mix cursors.
+The first callback after resume drains queued commands in order. Plays accumulated while paused can start
+together in a burst, subject to the clip and voice caps. SDL failures have diagnostic text in `SDL_GetError()`.
 
 ## Build and tools
 

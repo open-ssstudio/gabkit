@@ -8,21 +8,40 @@ pub const Texture = struct {
     handle: *sdl.SDL_GPUTexture,
     width: u32,
     height: u32,
+    owner: ?*sdl.SDL_GPUDevice = null,
 };
+
+pub const Blend = enum {
+    straight_alpha,
+    premultiplied_alpha,
+    additive,
+    additive_premultiplied,
+    replace,
+    /// Subtract source RGB from the target, preserving target alpha.
+    reverse_subtract,
+    /// Replace only the named channel, preserving other channels and alpha.
+    red_only,
+    green_only,
+    blue_only,
+};
+pub const Filter = enum { point, linear };
 
 pub const Sprite = struct {
     texture: Texture,
     src: Rect,
     dst: Rect,
     tint: draw.Color,
-    rotation: f32 = 0,
+    /// Premultiplied modes expect both texture RGB and tint RGB premultiplied by their own alpha.
+    blend: Blend = .straight_alpha,
+    filter: ?Filter = null,
     shear: [2]f32 = .{ 0, 0 },
+    rotation: f32 = 0,
     scale: [2]f32 = .{ 1, 1 },
 };
 
 pub const World = union(enum) {
     sprite: Sprite,
-    solid: struct { dst: Rect, tint: draw.Color },
+    solid: struct { dst: Rect, tint: draw.Color, blend: Blend = .straight_alpha },
 };
 
 pub const GlyphStyle = extern struct {
@@ -40,6 +59,26 @@ pub const Vertex = extern struct {
 };
 
 pub const Sample = enum { sprite_point, sprite_linear, glyph_point, glyph_linear };
+
+pub const SpritePipeline = enum {
+    alpha,
+    replace,
+    reverse_subtract,
+    red_only,
+    green_only,
+    blue_only,
+
+    fn forBlend(blend: Blend) SpritePipeline {
+        return switch (blend) {
+            .straight_alpha, .premultiplied_alpha, .additive, .additive_premultiplied => .alpha,
+            .replace => .replace,
+            .reverse_subtract => .reverse_subtract,
+            .red_only => .red_only,
+            .green_only => .green_only,
+            .blue_only => .blue_only,
+        };
+    }
+};
 
 pub const Clip = struct {
     left: i32,
@@ -71,7 +110,10 @@ pub const Clip = struct {
 
 pub const Run = struct {
     texture: *sdl.SDL_GPUTexture,
+    owner: ?*sdl.SDL_GPUDevice,
     sample: Sample,
+    sprite_pipeline: SpritePipeline,
+    straight_only: bool,
     clip: Clip,
     first: u32,
     base_vertex: i32,
@@ -83,6 +125,7 @@ pub const Batch = struct {
     runs: []Run,
     used: usize = 0,
     run_count: usize = 0,
+    first_run: usize = 0,
     chunk_vertices: usize,
     clips: [257]Clip = undefined,
     depth: usize = 0,
@@ -98,9 +141,13 @@ pub const Batch = struct {
         a.free(batch.runs);
     }
 
-    pub fn reset(batch: *Batch, w: u32, h: u32) void {
+    pub fn reset(batch: *Batch) void {
         batch.used = 0;
         batch.run_count = 0;
+    }
+
+    pub fn beginPass(batch: *Batch, w: u32, h: u32) void {
+        batch.first_run = batch.run_count;
         batch.depth = 0;
         batch.clips[0] = .full(w, h);
     }
@@ -120,7 +167,22 @@ pub const Batch = struct {
         const clip = batch.clips[batch.depth];
         if (clip.left == clip.right or clip.top == clip.bottom) return;
         std.debug.assert(batch.used < batch.vertices.len);
-        const run = batch.nextRun(s.texture.handle, sample, clip);
+        var style = glyph;
+        var straight = false;
+        switch (sample) {
+            .sprite_point, .sprite_linear => {
+                straight = s.blend == .straight_alpha;
+                // Sprite quads reuse the glyph atlas layer for the conversion in sprite.frag.
+                style.mode[0] = switch (s.blend) {
+                    .straight_alpha => 1,
+                    .additive => 2,
+                    .additive_premultiplied => 3,
+                    else => 0,
+                };
+            },
+            .glyph_point, .glyph_linear => {},
+        }
+        const run = batch.nextRun(s.texture, sample, SpritePipeline.forBlend(s.blend), straight, clip);
         const iw = 1 / @as(f32, @floatFromInt(s.texture.width));
         const ih = 1 / @as(f32, @floatFromInt(s.texture.height));
         const x = [2]f32{ s.dst.x, s.dst.x + s.dst.w };
@@ -140,21 +202,25 @@ pub const Batch = struct {
                 pos = .{ cx + dx * cos - dy * sin, cy + dx * sin + dy * cos };
             }
             pos[0] += s.shear[iy];
-            batch.vertices[batch.used] = .{ .xy = pos, .uv = .{ u[ix], v[iy] }, .tint = s.tint, .glyph = glyph };
+            batch.vertices[batch.used] = .{ .xy = pos, .uv = .{ u[ix], v[iy] }, .tint = s.tint, .glyph = style };
             batch.used += 1;
         };
         run.count += 6;
     }
 
-    fn nextRun(batch: *Batch, texture: *sdl.SDL_GPUTexture, sample: Sample, clip: Clip) *Run {
+    fn nextRun(batch: *Batch, texture: Texture, sample: Sample, sprite_pipeline: SpritePipeline, straight: bool, clip: Clip) *Run {
         const local = batch.used % batch.chunk_vertices;
-        if (local != 0 and batch.run_count != 0) {
+        if (local != 0 and batch.run_count != batch.first_run) {
             const last = &batch.runs[batch.run_count - 1];
-            if (last.texture == texture and last.sample == sample and std.meta.eql(last.clip, clip)) return last;
+            if (last.texture == texture.handle and last.owner == texture.owner and last.sample == sample and last.sprite_pipeline == sprite_pipeline and std.meta.eql(last.clip, clip)) {
+                // A mixed run keeps its draw boundary and uses shader premultiplication.
+                last.straight_only = last.straight_only and straight;
+                return last;
+            }
         }
         const run = &batch.runs[batch.run_count];
         batch.run_count += 1;
-        run.* = .{ .texture = texture, .sample = sample, .clip = clip, .first = @intCast(local / 4 * 6), .base_vertex = @intCast(batch.used - local) };
+        run.* = .{ .texture = texture.handle, .owner = texture.owner, .sample = sample, .sprite_pipeline = sprite_pipeline, .straight_only = straight, .clip = clip, .first = @intCast(local / 4 * 6), .base_vertex = @intCast(batch.used - local) };
         return run;
     }
 
@@ -190,7 +256,8 @@ test "adjacent runs merge and nested clips restore their parent" {
         .tint = .{ .r = 255, .g = 255, .b = 255, .a = 255 },
     };
     for (0..10) |_| {
-        batch.reset(100, 100);
+        batch.reset();
+        batch.beginPass(100, 100);
         batch.quad(q, .sprite_point, .{});
         batch.quad(q, .sprite_point, .{});
         try batch.push(.{ .x = 4.9, .y = 8, .w = 12, .h = 7 });

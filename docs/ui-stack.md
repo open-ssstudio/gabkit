@@ -325,6 +325,8 @@ One engine for all text, every script, English included. The U3 [text implementa
   Rotation is U4b.
 - **Transitions:** tweens between states (duration, easing), stepped by the host's `step(dt)`, deterministic for
   tests.
+- **Effects:** drive paint transforms with the pooled spring bank and screen offsets with shake.
+  See [presentation policy](port-catalog.md#d2d7-core-runtime-services-policy-cores-only).
 
 ## 7. Editor
 
