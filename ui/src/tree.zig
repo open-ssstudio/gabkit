@@ -11,7 +11,7 @@ pub const Id = u64;
 pub const Index = u32;
 pub const Error = error{ OutOfMemory, UnknownElement, UnknownNode, UnknownState, InvalidProperty, InvalidValue, ExpansionLimit };
 
-pub const TextureRegistryError = error{ OutOfMemory, InvalidTexture, DuplicateTexture, UnknownTexture, TextureInUse };
+pub const TextureRegistryError = error{ OutOfMemory, TextureIdOverflow, InvalidTexture, DuplicateTexture, UnknownTexture, TextureInUse };
 
 const RuntimeTexture = struct {
     name: []const u8,
@@ -589,11 +589,25 @@ pub const Tree = struct {
             schema.textureIssue(width, height, bounds, 0) != null)
             return error.InvalidTexture;
         if (findTexture(t.model, t.runtime_textures.items, name) != null) return error.DuplicateTexture;
-        const id = std.math.cast(draw.TextureId, t.model.textures.len + t.runtime_textures.items.len) orelse return error.OutOfMemory;
+        const slots = t.runtime_textures.items;
+        const index = for (slots, 0..) |entry, i| {
+            if (entry == null) break i;
+        } else slots.len;
+        const id = std.math.cast(draw.TextureId, t.model.textures.len + index) orelse return error.TextureIdOverflow;
         const owned = try t.a.dupe(u8, name);
         errdefer t.a.free(owned);
-        try t.runtime_textures.append(t.a, .{ .name = owned, .bounds = bounds });
+        const texture: RuntimeTexture = .{ .name = owned, .bounds = bounds };
+        if (index < slots.len) {
+            slots[index] = texture;
+        } else {
+            try t.runtime_textures.append(t.a, texture);
+        }
         return id;
+    }
+
+    /// Number of slots required for a host texture table, including vacant runtime IDs.
+    pub fn textureTableLen(t: *const Tree) usize {
+        return t.model.textures.len + t.runtime_textures.items.len;
     }
 
     /// A draw list already collected by the host can still refer to this ID until the next collect.

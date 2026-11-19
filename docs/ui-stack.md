@@ -177,16 +177,18 @@ region. A sprite's own `.region` is relative to that registered rectangle. Textu
 uses the resulting source extent.
 
 Store the host texture at the returned `TextureId` in the renderer's per-screen texture table.
-`CommandList.textures` describes the baked asset prefix. Every runtime ID belongs to one tree and
-is issued once during its lifetime. Keep a registration for recurring assets and share the same
-host texture across multiple registered regions as needed. The tree copies the name and stores
-metadata. The host owns the GPU resource.
+`CommandList.textures` describes the baked asset prefix. `Tree.textureTableLen()` includes the
+runtime registry slots. Runtime IDs belong to one tree, and registration can reuse a vacant slot.
+Replace the host table entry before drawing with a newly registered ID. Raylib hosts bind the
+model with `Renderer.bind` and pass each runtime texture to `Renderer.setTexture`. The renderer
+borrows these handles. The host owns the textures and the tree copies the names and stores metadata.
 
 Use `node.set(.tex, name)` or `node.setTexture(id)` through a generated typed sprite or nine-slice
 binding. Switching assets patches paint when the geometry stays the same. Setters allocate no memory
 for texture names or handles. The display cache uses its usual warm buffers. Unregister returns
 `TextureInUse` while a live node refers to the ID, including hidden nodes. Rebind or remove those
-nodes, then retire any frame that used the old ID before releasing its host texture.
+nodes, then retire any frame that used the old ID before releasing its host texture or replacing
+the table entry. Discard the old ID when unregistering.
 
 ## 4. Layout model
 

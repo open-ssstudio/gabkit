@@ -19,7 +19,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     if (args.len == 1 and ui.schema.eql(args[0], "--world-benchmark"))
         return @import("world-bench.zig").run(init.gpa);
     if (args.len < 6 or (args.len - 6) % 2 != 0) {
-        std.debug.print("usage: host-shot <file.uib> <element> <W> <H> <out.png> <font asset root> [--mode sdf|bitmap] [--assets DIR] [--reference WIDTH,HEIGHT] [--zoom Z] " ++ shot_view.usage ++ " [--bg RRGGBB] [--filter point|linear] [--benchmark FRAMES]\n       host-shot --world-benchmark\n", .{});
+        std.debug.print("usage: host-shot <file.uib> <element> <W> <H> <out.png> <font asset root> [--mode sdf|bitmap] [--assets DIR] [--reference WIDTH,HEIGHT] [--zoom Z] " ++ shot_view.usage ++ " [--bg RRGGBB] [--filter point|linear] [--benchmark FRAMES] [--runtime-texture NODE=FILE]\n       host-shot --world-benchmark\n", .{});
         if (args.len == 0) return;
         return error.InvalidArguments;
     }
@@ -36,6 +36,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     var mode: ?ui.text_api.GlyphMode = null;
     var background: ui.draw.Color = .{ .r = 0, .g = 0, .b = 0, .a = 255 };
     var benchmark: u16 = 0;
+    var runtime_texture: ?shot_view.RuntimeTexture = null;
     var i: usize = 6;
     while (i < args.len) : (i += 2) {
         const key = args[i];
@@ -62,6 +63,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
             hex[0] = '#';
             @memcpy(hex[1..], value);
             background = ui.draw.Color.parse(&hex, 255) orelse return error.InvalidColor;
+        } else if (ui.schema.eql(key, "--runtime-texture")) {
+            runtime_texture = try shot_view.RuntimeTexture.parse(value);
         } else if (ui.schema.eql(key, "--benchmark")) {
             benchmark = try std.fmt.parseInt(u16, value, 10);
         } else return error.UnknownOption;
@@ -84,6 +87,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     scene.screen.setZoom(zoom);
     scene.screen.setScaler(scaler);
     scene.screen.setSafeArea(safe);
+    if (runtime_texture) |replacement| try scene.registerTexture(&drawer, replacement.node, replacement.path);
     var frame = try scene.frame(&drawer);
     frame.clear = background;
     const stats = try drawer.render(target, frame);

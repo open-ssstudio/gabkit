@@ -192,7 +192,9 @@ World textures can opt into mipmaps with
 `Drawer.loadRgbaWithOptions(pixels, width, height, pitch, .{ .mips = true })`. The drawer uploads
 level zero and generates the remaining levels in the same GPU submission. World sprites keep their
 point or linear filter within a level and interpolate linearly between levels. UI commands sample
-level zero, including when they share a texture with a world sprite.
+level zero, including when they share a texture with a world sprite. Mipmapped sprite-sheet
+regions can bleed into adjacent cells at lower levels. Pad each cell or use a separate texture per
+sprite. Any future path that re-uploads level zero must regenerate the mip levels.
 
 On Android, the SDL GPU path uses Vulkan 1.1 on Mali, including devices that also expose GLES.
 Mip generation uses linear blits on RGBA8 UNORM and requires source blit, destination blit, and

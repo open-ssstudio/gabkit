@@ -11,7 +11,7 @@ pub fn main(init: std.process.Init) !void {
 
 fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err: *Io.Writer) !u8 {
     if (args.len < 6 or (args.len - 6) % 2 != 0) {
-        try err.writeAll("usage: ui-shot <file.uib> <element> <W> <H> <out.png> <font asset root> [--mode sdf|bitmap] [--assets DIR] [--reference WIDTH,HEIGHT] [--zoom Z] " ++ shot_view.usage ++ " [--bg RRGGBB] [--filter point|linear]\n");
+        try err.writeAll("usage: ui-shot <file.uib> <element> <W> <H> <out.png> <font asset root> [--mode sdf|bitmap] [--assets DIR] [--reference WIDTH,HEIGHT] [--zoom Z] " ++ shot_view.usage ++ " [--bg RRGGBB] [--filter point|linear] [--runtime-texture NODE=FILE]\n");
         return 2;
     }
     const a = init.gpa;
@@ -27,6 +27,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
     var scaler: ?ui.schema.CanvasScaler = null;
     var safe: [4]f32 = .{ 0, 0, 0, 0 };
     var linear = false;
+    var runtime_texture: ?shot_view.RuntimeTexture = null;
     var background: ui.draw.Color = .{ .r = 0, .g = 0, .b = 0, .a = 255 };
     var i: usize = 6;
     while (i < args.len) : (i += 2) {
@@ -45,6 +46,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
             scaler = try shot_view.parseScaler(value);
         } else if (ui.schema.eql(key, "--safe")) {
             safe = try shot_view.parseSafe(value);
+        } else if (ui.schema.eql(key, "--runtime-texture")) {
+            runtime_texture = try shot_view.RuntimeTexture.parse(value);
         } else if (ui.schema.eql(key, "--filter")) {
             if (!ui.schema.eql(value, "point") and !ui.schema.eql(value, "linear")) return error.InvalidFilter;
             linear = ui.schema.eql(value, "linear");
@@ -70,12 +73,26 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
     screen.setZoom(zoom);
     screen.setScaler(scaler);
     screen.setSafeArea(safe);
-    const frame = try screen.frame();
     const context = try render.OffscreenContext.open();
     defer context.close();
     var renderer = render.Renderer.init(a);
     defer renderer.deinit();
     renderer.linear = linear;
+    var runtime_handle: ?render.rl.Texture2D = null;
+    defer if (runtime_handle) |texture| render.rl.UnloadTexture(texture);
+    if (runtime_texture) |replacement| {
+        const node = screen.runtime.find(replacement.node) orelse return error.UnknownNode;
+        const texture = render.rl.LoadTexture(replacement.path.ptr);
+        if (texture.id == 0) return error.TextureLoadFailed;
+        runtime_handle = texture;
+        render.rl.SetTextureFilter(texture, if (linear) render.rl.TEXTURE_FILTER_BILINEAR else render.rl.TEXTURE_FILTER_POINT);
+        render.rl.SetTextureWrap(texture, render.rl.TEXTURE_WRAP_CLAMP);
+        const id = try screen.registerTexture("runtime/shot-image", @intCast(texture.width), @intCast(texture.height), null);
+        try screen.runtime.setTexture(node, id);
+        try renderer.bind(.{ .textures = project.model.textures, .commands = &.{} });
+        try renderer.setTexture(id, texture);
+    }
+    const frame = try screen.frame();
     try renderer.prepare(frame.list, assets);
     try renderer.upload(frame.atlases, frame.uploads);
     var off = try render.Offscreen.init(width, height);
