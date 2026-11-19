@@ -1,0 +1,220 @@
+const builtin = @import("builtin");
+const std = @import("std");
+const text = @import("gk_ui_text");
+const rl = @import("raylib");
+const gl = @import("rlgl");
+const samples = @import("text_demo_samples.zig");
+
+extern fn gk_text_demo_offscreen_init() bool;
+extern fn gk_text_demo_offscreen_deinit() void;
+
+const directory = "artifacts/u3-demo";
+const symbols = "U3DemoSymbols.ttf";
+const sizes = [_]u16{ 14, 24, 40 };
+const zooms = [_]struct { value: f32, label: []const u8 }{
+    .{ .value = 1, .label = "1" },
+    .{ .value = 2, .label = "2" },
+    .{ .value = 8.0 / 3.0, .label = "2.6667" },
+    .{ .value = 3, .label = "3" },
+};
+const ink: rl.Color = .{ .r = 29, .g = 37, .b = 52, .a = 255 };
+const paper: rl.Color = .{ .r = 249, .g = 246, .b = 239, .a = 255 };
+const dark: rl.Color = .{ .r = 14, .g = 22, .b = 38, .a = 255 };
+const light: rl.Color = .{ .r = 237, .g = 251, .b = 255, .a = 255 };
+
+pub fn main(init: std.process.Init) !void {
+    const a = init.gpa;
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(init.io, directory);
+    rl.SetTraceLogLevel(rl.LOG_WARNING);
+    const offscreen = builtin.os.tag == .linux and gk_text_demo_offscreen_init();
+    if (!offscreen) {
+        rl.SetConfigFlags(rl.FLAG_WINDOW_HIDDEN);
+        rl.InitWindow(64, 64, "GabKit U3 text demo");
+        if (!rl.IsWindowReady()) return error.NoGraphicsContext;
+    }
+    defer if (offscreen) gk_text_demo_offscreen_deinit() else rl.CloseWindow();
+
+    const fragment = try cwd.readFileAlloc(init.io, "render/shaders/sdf.fs", a, .limited(16 << 10));
+    defer a.free(fragment);
+    const glsl = try std.fmt.allocPrintSentinel(a, "#version 330\n{s}", .{fragment}, 0);
+    defer a.free(glsl);
+    const shader = rl.LoadShaderFromMemory(null, glsl.ptr);
+    defer rl.UnloadShader(shader);
+    const bitmap_uniform = rl.GetShaderLocation(shader, "bitmapMode");
+    if (!rl.IsShaderValid(shader) or bitmap_uniform < 0) return error.ShaderCompile;
+
+    var engine = try text.Engine.init(a, init.io, .{
+        .atlas = .{ .sdf_pages = 2, .bitmap_pages = 8 },
+        .assets = text.bundled_assets ++ [_]text.FontAsset{.{ .path = symbols, .bytes = @embedFile("text_demo_assets/symbols.ttf") }},
+    });
+    defer engine.deinit();
+    var pages: [10]?rl.Texture2D = @splat(null);
+    defer for (pages) |maybe| {
+        if (maybe) |page| rl.UnloadTexture(page);
+    };
+
+    const modes = [_]text.api.GlyphMode{ .sdf, .bitmap };
+    var files: usize = 0;
+    for (modes) |mode| {
+        for (sizes) |size| {
+            var style_buf: [40]u8 = undefined;
+            const style_name = try std.fmt.bufPrint(&style_buf, "{s}-{d}", .{ @tagName(mode), size });
+            const style = try engine.addStyle(.{
+                .name = style_name,
+                .fonts = text.bundled_fonts,
+                .size = @floatFromInt(size),
+                .mode = mode,
+            });
+            if (mode == .sdf and size == sizes[0]) {
+                // Exercise a layout with no atlas page before rendering the exported samples.
+                try render(&engine, &pages, shader, bitmap_uniform, style, .{ .lang = "en", .text = "" }, 1, .{}, null, offscreen);
+            }
+            for (zooms) |zoom| {
+                for (samples.paragraphs) |paragraph| {
+                    var path_buf: [160]u8 = undefined;
+                    const path = try std.fmt.bufPrintSentinel(&path_buf, directory ++ "/{s}-{d}px-{s}x-{s}.png", .{
+                        paragraph.lang, size, zoom.label, @tagName(mode),
+                    }, 0);
+                    try render(&engine, &pages, shader, bitmap_uniform, style, paragraph, zoom.value, .{}, path, offscreen);
+                    files += 1;
+                }
+            }
+        }
+    }
+    const effects: text.Effects = .{ .outline = 1.25, .shadow = .{ 2.1, 1.7 }, .glow = 3.4 };
+    const effects_style = try engine.addStyle(.{
+        .name = "effects",
+        .fonts = text.bundled_fonts,
+        .size = 36,
+        .effects = effects,
+    });
+    for (samples.paragraphs) |paragraph| {
+        var path_buf: [160]u8 = undefined;
+        const path = try std.fmt.bufPrintSentinel(&path_buf, directory ++ "/{s}-36px-2.6667x-sdf-effects.png", .{paragraph.lang}, 0);
+        try render(&engine, &pages, shader, bitmap_uniform, effects_style, paragraph, 8.0 / 3.0, effects, path, offscreen);
+        files += 1;
+    }
+    const symbol_style = try engine.addStyle(.{
+        .name = "symbols",
+        .fonts = text.bundled_fonts ++ [_]text.FontFile{.{ .path = symbols }},
+        .size = 24,
+    });
+    try render(&engine, &pages, shader, bitmap_uniform, symbol_style, .{ .lang = "en", .text = "© ™ ♥ ▶ ✔" }, 2, .{}, directory ++ "/en-symbols-24px-2x-sdf.png", offscreen);
+    files += 1;
+    std.debug.print("{d} PNGs in {s}/ ({d} atlas bytes used)\n", .{ files, directory, engine.stats().atlas_bytes });
+}
+
+fn render(
+    engine: *text.Engine,
+    pages: []?rl.Texture2D,
+    shader: rl.Shader,
+    bitmap_location: c_int,
+    style: text.api.StyleId,
+    paragraph: samples.Paragraph,
+    zoom: f32,
+    effects: text.Effects,
+    path: ?[:0]const u8,
+    offscreen: bool,
+) !void {
+    const width = 390;
+    const margin = 24;
+    const spec = engine.styleSpec(style).?;
+    const layout = try engine.layout(&.{
+        .style = style,
+        .text = paragraph.text,
+        .lang = paragraph.lang,
+        .max_width = width,
+        .line_height = 1.15,
+        .scale = zoom,
+    });
+    defer engine.release(layout.id);
+    const glyphs = engine.glyphs(layout.id);
+
+    for (engine.takeUploads()) |upload| {
+        const entry = &pages[upload.atlas];
+        if (entry.* == null) {
+            const desc = engine.atlasInfo(upload.atlas);
+            const image: rl.Image = .{
+                .data = @constCast(upload.pixels.ptr),
+                .width = @intCast(desc.w),
+                .height = @intCast(desc.h),
+                .mipmaps = 1,
+                .format = rl.PIXELFORMAT_UNCOMPRESSED_GRAYSCALE,
+            };
+            if (upload.x != 0 or upload.y != 0 or upload.w != desc.w or upload.h != desc.h) return error.IncompleteFirstUpload;
+            entry.* = rl.LoadTextureFromImage(image);
+            if (!rl.IsTextureValid(entry.*.?)) return error.TextureLoad;
+            rl.SetTextureFilter(entry.*.?, if (desc.mode == .sdf) rl.TEXTURE_FILTER_BILINEAR else rl.TEXTURE_FILTER_POINT);
+            rl.SetTextureWrap(entry.*.?, rl.TEXTURE_WRAP_CLAMP);
+        } else {
+            rl.UpdateTextureRec(entry.*.?, .{
+                .x = float(upload.x),
+                .y = float(upload.y),
+                .width = float(upload.w),
+                .height = float(upload.h),
+            }, upload.pixels.ptr);
+        }
+    }
+
+    const target = rl.LoadRenderTexture(@intFromFloat(@ceil((width + 2 * margin) * zoom)), @intFromFloat(@ceil((layout.metrics.h + 2 * margin) * zoom)));
+    if (!rl.IsRenderTextureValid(target)) return error.RenderTarget;
+    defer rl.UnloadRenderTexture(target);
+
+    const bitmap_mode: c_int = @intFromBool(spec.mode == .bitmap);
+    rl.SetShaderValue(shader, bitmap_location, &bitmap_mode, rl.SHADER_UNIFORM_INT);
+    if (glyphs.len != 0) {
+        const inverse_page: f32 = 1 / float(engine.atlasInfo(glyphs[0].atlas).w);
+        uniform(shader, "atlasTexel", [2]f32{ inverse_page, inverse_page }, rl.SHADER_UNIFORM_VEC2);
+    }
+    uniform(shader, "spread", @as(f32, text.sdf_spread), rl.SHADER_UNIFORM_FLOAT);
+    uniform(shader, "softness", 0.55 * text.sdf_px / (spec.size * zoom), rl.SHADER_UNIFORM_FLOAT);
+    const texels_per_canvas = text.sdf_px / spec.size;
+    uniform(shader, "outlineWidth", effects.outline * texels_per_canvas, rl.SHADER_UNIFORM_FLOAT);
+    uniform(shader, "outlineColor", [4]f32{ 0.07, 0.32, 0.48, 1 }, rl.SHADER_UNIFORM_VEC4);
+    uniform(shader, "shadowOffset", [2]f32{ effects.shadow[0] * texels_per_canvas, effects.shadow[1] * texels_per_canvas }, rl.SHADER_UNIFORM_VEC2);
+    uniform(shader, "shadowColor", [4]f32{ 0.0, 0.0, 0.02, if (effects.shadow[0] != 0) 0.78 else 0 }, rl.SHADER_UNIFORM_VEC4);
+    uniform(shader, "glowWidth", effects.glow * texels_per_canvas, rl.SHADER_UNIFORM_FLOAT);
+    uniform(shader, "glowColor", [4]f32{ 0.25, 0.78, 0.92, 0.66 }, rl.SHADER_UNIFORM_VEC4);
+
+    const show_effects = effects.glow > 0;
+    rl.BeginTextureMode(target);
+    rl.ClearBackground(if (show_effects) dark else paper);
+    rl.BeginShaderMode(shader);
+    for (glyphs) |glyph| {
+        const x = (glyph.dst.x + margin) * zoom;
+        const y = (glyph.dst.y + margin) * zoom;
+        rl.DrawTexturePro(pages[glyph.atlas].?, .{
+            .x = glyph.src.x,
+            .y = glyph.src.y,
+            .width = glyph.src.w,
+            .height = glyph.src.h,
+        }, .{
+            .x = if (spec.mode == .bitmap) @round(x) else x,
+            .y = if (spec.mode == .bitmap) @round(y) else y,
+            .width = glyph.dst.w * zoom,
+            .height = glyph.dst.h * zoom,
+        }, .{ .x = 0, .y = 0 }, 0, if (show_effects) light else ink);
+    }
+    rl.EndShaderMode();
+    if (offscreen) {
+        gl.rlDrawRenderBatchActive();
+        gl.rlDisableFramebuffer();
+    } else {
+        rl.EndTextureMode();
+    }
+    const output = path orelse return;
+    var image = rl.LoadImageFromTexture(target.texture);
+    defer rl.UnloadImage(image);
+    if (!rl.IsImageValid(image)) return error.ReadPixels;
+    rl.ImageFlipVertical(&image);
+    if (!rl.ExportImage(image, output.ptr)) return error.WritePng;
+}
+
+fn float(value: u32) f32 {
+    return @floatFromInt(value);
+}
+
+fn uniform(shader: rl.Shader, name: [:0]const u8, value: anytype, kind: c_int) void {
+    rl.SetShaderValue(shader, rl.GetShaderLocation(shader, name.ptr), &value, kind);
+}
