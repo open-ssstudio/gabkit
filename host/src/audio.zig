@@ -149,11 +149,11 @@ const Core = struct {
         return @fromBackingInt(index);
     }
 
-    fn apply(self: *Core, command: Command, clip_count: usize) void {
+    fn apply(self: *Core, command: Command, clip_count: usize) bool {
         switch (command) {
             .play => |voice| {
                 std.debug.assert(@backingInt(voice.clip) < clip_count);
-                self.play(voice);
+                return self.play(voice);
             },
             .stop => |handle| {
                 for (self.voices.items, 0..) |voice, i| {
@@ -176,20 +176,24 @@ const Core = struct {
             .bus_gain => |change| self.buses[change.bus] = change.gain,
             .master_gain => |gain| self.master = gain,
         }
+        return true;
     }
 
-    fn play(self: *Core, voice: Voice) void {
+    fn play(self: *Core, voice: Voice) bool {
+        const pool_full = self.voices.items.len == self.voices.capacity;
         var matches: usize = 0;
-        var oldest: usize = 0;
+        var oldest_match: ?usize = null;
+        var oldest_one_shot: ?usize = null;
         for (self.voices.items, 0..) |live, i| {
+            if (!live.loop and oldest_one_shot == null) oldest_one_shot = i;
             if (live.clip != voice.clip) continue;
-            if (matches == 0) oldest = i;
             matches += 1;
+            if (oldest_match == null and (!pool_full or !live.loop)) oldest_match = i;
         }
         const steal: ?usize = if (matches == self.clips[@backingInt(voice.clip)].options.max_voices)
-            oldest
-        else if (self.voices.items.len == self.voices.capacity)
-            0
+            oldest_match orelse return false
+        else if (pool_full)
+            oldest_one_shot orelse return false
         else
             null;
 
@@ -200,6 +204,7 @@ const Core = struct {
             self.fade(outgoing);
         }
         self.voices.appendAssumeCapacity(incoming);
+        return true;
     }
 
     fn fade(self: *Core, original: Voice) void {
@@ -405,7 +410,9 @@ pub const Mixer = struct {
     fn render(self: *Mixer, frames: usize, sink: anytype, comptime put: fn (@TypeOf(sink), []const Frame) bool) void {
         const limit = self.commands.write.load(.acquire);
         const clip_count = self.clipCount();
-        while (self.commands.pop(limit)) |command| self.core.apply(command, clip_count);
+        while (self.commands.pop(limit)) |command| {
+            if (!self.core.apply(command, clip_count)) _ = self.commands.dropped.fetchAdd(1, .monotonic);
+        }
 
         var remaining = frames;
         while (remaining > 0) {
@@ -429,12 +436,12 @@ fn testClip(core: *Core, allocator: Allocator, frames: []const Frame, options: C
 }
 
 fn testPlay(core: *Core, handle: u64, clip: ClipId, options: PlayOptions) void {
-    core.play(.{
+    std.debug.assert(core.play(.{
         .handle = @fromBackingInt(handle),
         .clip = clip,
         .params = .{ .volume = options.volume, .pitch = options.pitch },
         .loop = options.loop,
-    });
+    }));
 }
 
 test "mixer copies at unity and interpolates at half rate" {
@@ -472,14 +479,14 @@ test "mixer sums before clamping and applies voice, bus and master gains" {
     try std.testing.expectEqual(Frame{ 0.09375, -0.09375 }, output[0]);
 }
 
-test "mixer steals the oldest matching voice at the clip cap and oldest overall at pool capacity" {
+test "mixer steals the oldest eligible voice at the clip and pool caps" {
     const allocator = std.testing.allocator;
     var core = try Core.init(allocator, .{ .voices = 3, .clips = 3 });
     defer core.deinit(allocator);
     const first = try testClip(&core, allocator, &.{.{ 0.125, 0 }}, .{});
     const repeated = try testClip(&core, allocator, &.{.{ 0.5, 0 }}, .{ .max_voices = 2 });
     const last = try testClip(&core, allocator, &.{.{ 0, 0.5 }}, .{});
-    testPlay(&core, 0, first, .{});
+    testPlay(&core, 0, first, .{ .loop = true });
     testPlay(&core, 1, repeated, .{ .volume = 0.25 });
     testPlay(&core, 2, repeated, .{ .volume = 0.5 });
     testPlay(&core, 3, repeated, .{ .volume = 0.75 });
@@ -488,7 +495,32 @@ test "mixer steals the oldest matching voice at the clip cap and oldest overall 
     testPlay(&core, 4, last, .{});
     var output: [1]Frame = undefined;
     core.mix(&output);
-    try std.testing.expectEqual(Frame{ 0.625, 0.5 }, output[0]);
+    try std.testing.expectEqual(Frame{ 0.5, 0.5 }, output[0]);
+}
+
+test "callback counts and drops plays when the full pool contains only looping voices" {
+    const allocator = std.testing.allocator;
+    var mixer: Mixer = .{
+        .allocator = allocator,
+        .core = try Core.init(allocator, .{ .voices = 1, .clips = 2 }),
+        .stream = undefined,
+    };
+    defer mixer.core.deinit(allocator);
+    const music = try testClip(&mixer.core, allocator, &.{.{ 0.25, 0 }}, .{ .max_voices = 1 });
+    const effect = try testClip(&mixer.core, allocator, &.{.{ 0, 0.5 }}, .{});
+    const handle = (try mixer.play(music, .{ .loop = true })).?;
+    _ = (try mixer.play(effect, .{})).?;
+    _ = (try mixer.play(music, .{})).?;
+
+    const Output = struct {
+        fn write(_: void, frames: []const Frame) bool {
+            return frames.len == 1 and frames[0][0] == 0.25 and frames[0][1] == 0;
+        }
+    };
+    mixer.render(1, {}, Output.write);
+    try std.testing.expectEqual(@as(usize, 0), mixer.failedWrites());
+    try std.testing.expectEqual(@as(usize, 2), mixer.droppedCommands());
+    try std.testing.expectEqual(handle, mixer.core.voices.items[0].handle);
 }
 
 test "loop interpolates across its seam and a handle updates the live voice" {
@@ -500,7 +532,7 @@ test "loop interpolates across its seam and a handle updates the live voice" {
     var output: [5]Frame = undefined;
     core.mix(&output);
     try std.testing.expectEqualSlices(Frame, &.{ .{ 0.25, 0 }, .{ 0.5, 0 }, .{ 0.75, 0 }, .{ 0.5, 0 }, .{ 0.25, 0 } }, &output);
-    core.apply(.{ .set_voice = .{ .handle = @fromBackingInt(0), .params = .{ .pitch = 3, .volume = 0.5 } } }, 1);
+    _ = core.apply(.{ .set_voice = .{ .handle = @fromBackingInt(0), .params = .{ .pitch = 3, .volume = 0.5 } } }, 1);
     core.mix(output[0..3]);
     try std.testing.expectEqualSlices(Frame, &.{ .{ 0.25, 0 }, .{ 0.25, 0 }, .{ 0.25, 0 } }, output[0..3]);
     try std.testing.expectEqual(@as(f64, 1.5), core.voices.items[0].position);
@@ -510,14 +542,15 @@ test "stolen and stopped voices fade over 3 ms and stale handles leave replaceme
     const allocator = std.testing.allocator;
     var core = try Core.init(allocator, .{ .voices = 1, .clips = 1 });
     defer core.deinit(allocator);
-    const clip = try testClip(&core, allocator, &.{.{ 0.25, -0.25 }}, .{});
-    testPlay(&core, 0, clip, .{ .loop = true });
+    const input: [fade_frames * 3]Frame = @splat(.{ 0.25, -0.25 });
+    const clip = try testClip(&core, allocator, &input, .{});
+    testPlay(&core, 0, clip, .{});
     var output: [fade_frames + 1]Frame = undefined;
     core.mix(output[0..1]);
 
-    testPlay(&core, 1, clip, .{ .loop = true });
-    testPlay(&core, 2, clip, .{ .volume = 0.5, .loop = true });
-    core.apply(.{ .stop = @fromBackingInt(0) }, 1);
+    testPlay(&core, 1, clip, .{});
+    testPlay(&core, 2, clip, .{ .volume = 0.5 });
+    _ = core.apply(.{ .stop = @fromBackingInt(0) }, 1);
     core.mix(&output);
     try std.testing.expectEqual(Frame{ 0.25, -0.25 }, output[0]);
     try std.testing.expect(output[1][0] < output[0][0]);
@@ -525,9 +558,9 @@ test "stolen and stopped voices fade over 3 ms and stale handles leave replaceme
     try std.testing.expectEqual(Frame{ 0.125, -0.125 }, output[fade_frames - 1]);
     try std.testing.expectEqual(Frame{ 0.125, -0.125 }, output[fade_frames]);
 
-    core.apply(.{ .stop = @fromBackingInt(2) }, 1);
-    testPlay(&core, 3, clip, .{ .loop = true });
-    core.apply(.stop_all, 1);
+    _ = core.apply(.{ .stop = @fromBackingInt(2) }, 1);
+    testPlay(&core, 3, clip, .{});
+    _ = core.apply(.stop_all, 1);
     core.mix(&output);
     try std.testing.expectEqual(Frame{ 0.125, -0.125 }, output[0]);
     try std.testing.expect(output[1][0] < output[0][0]);

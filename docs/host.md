@@ -117,8 +117,10 @@ and waits for its callback before releasing memory.
 `play` accepts a clip ID, linear volume, pitch ratio (1 is the original pitch) and an optional `loop` flag.
 It returns a voice handle on enqueue, including while paused or before the first resume. `setVoice` changes
 volume and pitch, `stop` stops one voice, and `stopAll` stops the active voices. A finished or stolen handle
-is ignored. The default cap is four voices per clip. The mixer steals the oldest voice of that clip at its
-cap, or the oldest voice overall at the global cap. Audible stops and steals add a 3 ms linear fade using
+is ignored. The default cap is four voices per clip. At the clip cap the mixer replaces the oldest voice
+of that clip. At the global cap only non-looping voices are eligible, and the mixer steals the oldest
+eligible voice that respects the clip cap. If no voice is eligible, the callback drops the play and
+increments `droppedCommands()`. Audible stops and steals add a 3 ms linear fade using
 the voice's gain at the time of the command. A replacement voice fades in over the same interval.
 `setMasterDb` and `setBusDb` take gains in dB (0 dB is unity, −80 dB is mute). The mixer sums voices and
 fades, then hard-clamps the result to [−1, 1].
