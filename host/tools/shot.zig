@@ -15,8 +15,10 @@ pub fn main(init: std.process.Init) !void {
 }
 
 fn run(init: std.process.Init, args: []const [:0]const u8) !void {
+    if (args.len == 1 and ui.schema.eql(args[0], "--world-benchmark"))
+        return @import("world-bench.zig").run(init.gpa);
     if (args.len < 6 or (args.len - 6) % 2 != 0) {
-        std.debug.print("usage: host-shot <file.uib> <element> <W> <H> <out.png> <font asset root> [--mode sdf|bitmap] [--assets DIR] [--reference WIDTH,HEIGHT] [--zoom Z] [--bg RRGGBB] [--filter point|linear] [--benchmark FRAMES]\n", .{});
+        std.debug.print("usage: host-shot <file.uib> <element> <W> <H> <out.png> <font asset root> [--mode sdf|bitmap] [--assets DIR] [--reference WIDTH,HEIGHT] [--zoom Z] [--bg RRGGBB] [--filter point|linear] [--benchmark FRAMES]\n       host-shot --world-benchmark\n", .{});
         if (args.len == 0) return;
         return error.InvalidArguments;
     }

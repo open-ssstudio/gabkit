@@ -11,8 +11,11 @@ const dev = @import("device.zig");
 pub const Device = dev.Device;
 pub const Texture = batch.Texture;
 pub const Sprite = batch.Sprite;
+pub const Blend = batch.Blend;
+pub const Filter = batch.Filter;
 pub const World = batch.World;
 
+const black: draw.Color = .{ .r = 0, .g = 0, .b = 0, .a = 255 };
 const max_dimension = std.math.maxInt(i31);
 
 const default_upload_bytes = 8 * 1024 * 1024;
@@ -26,6 +29,7 @@ pub const Options = struct {
     /// Growth cap per glyph mode, below the device limit. Growth doubles the array and briefly keeps
     /// the old one alive, so peak memory is about 1.5x the new array.
     max_atlas_layers: u16 = 64,
+    /// Default sprite and UI quad filter when no command override is supplied.
     linear: bool = false,
     sdf_spread: f32 = 6,
     /// Override the device pixels per SDF texel carried by the glyph command.
@@ -35,17 +39,59 @@ pub const Options = struct {
 pub const Text = struct {
     engine: ui.text_api.Engine,
     uploads: []const ui.text_api.Upload,
+
+    /// Call once after collecting every screen that shares this engine.
+    pub fn capture(engine: ui.text_api.Engine) Text {
+        return .{ .engine = engine, .uploads = engine.takeUploads() };
+    }
+};
+
+pub const UiLayer = struct {
+    commands: []const draw.Command,
+    textures: []const ?Texture = &.{},
+    /// Optional entry for each command. Null uses Options.linear. Glyphs select their own filter.
+    filters: []const ?Filter = &.{},
     /// Device pixels per canvas pixel when sdf_scale_override is set.
     canvas_scale: f32 = 1,
 };
 
+pub const Layer = union(enum) {
+    ui: UiLayer,
+    world: []const World,
+    /// Switch to this target. Null loads its existing contents. Later layers use its pixel coordinates.
+    offscreen: struct { target: Offscreen, clear: ?draw.Color = black },
+    /// Resume drawing to the primary target, preserving earlier primary layers.
+    main,
+};
+
 pub const Frame = struct {
+    layers: []const Layer = &.{},
+    // Existing single-screen callers can still set the UI layer and surrounding world commands here.
     below_ui: []const World = &.{},
     ui_commands: []const draw.Command = &.{},
     ui_textures: []const ?Texture = &.{},
+    ui_canvas_scale: f32 = 1,
     above_ui: []const World = &.{},
     text: ?Text = null,
-    clear: draw.Color = .{ .r = 0, .g = 0, .b = 0, .a = 255 },
+    clear: draw.Color = black,
+
+    fn orderedLayers(frame: Frame, legacy: *[3]Layer) ![]const Layer {
+        if (frame.layers.len != 0) {
+            if (frame.below_ui.len != 0 or frame.ui_commands.len != 0 or
+                frame.ui_textures.len != 0 or frame.ui_canvas_scale != 1 or frame.above_ui.len != 0) return error.MixedFrameLayers;
+            return frame.layers;
+        }
+        legacy.* = .{
+            .{ .world = frame.below_ui },
+            .{ .ui = .{
+                .commands = frame.ui_commands,
+                .textures = frame.ui_textures,
+                .canvas_scale = frame.ui_canvas_scale,
+            } },
+            .{ .world = frame.above_ui },
+        };
+        return legacy;
+    }
 };
 
 const Slot = struct {
@@ -82,13 +128,21 @@ const Target = struct {
     window: ?*sdl.SDL_Window = null,
 };
 
-pub const Stats = struct { quads: usize, draws: usize };
+const RenderPass = struct {
+    offscreen: ?Offscreen = null,
+    clear: ?draw.Color,
+    first_run: usize,
+    end_run: usize = 0,
+};
+
+pub const Stats = struct { quads: usize, draws: usize, passes: usize = 1 };
 
 pub const Drawer = struct {
     device: Device,
     allocator: std.mem.Allocator,
     options: Options,
     batch: batch.Batch,
+    passes: std.ArrayList(RenderPass),
     arrays: [2]atlas.Array,
     regions: []atlas.Region,
     atlas_staging: ?*sdl.SDL_GPUTransferBuffer = null,
@@ -96,13 +150,15 @@ pub const Drawer = struct {
     queued: std.ArrayList(QueuedUpload) = .empty,
     upload_pixels: std.ArrayList(u8) = .empty,
     logged_growth: bool = false,
+    logged_pass_growth: bool = false,
     logged_atlas_growth: bool = false,
+    logged_upload_growth: bool = false,
     unfenced_submit: bool = false,
     slots: [3]Slot = @splat(.{}),
     next_slot: usize = 0,
     index: ?*sdl.SDL_GPUBuffer = null,
-    pipelines: [2]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
-    swapchain_pipelines: [2]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
+    pipelines: pipeline.Set = .{},
+    swapchain_pipelines: pipeline.Set = .{},
     swapchain_format: sdl.SDL_GPUTextureFormat = sdl.SDL_GPU_TEXTUREFORMAT_INVALID,
     samplers: [2]?*sdl.SDL_GPUSampler = @splat(null),
     solid: ?Texture = null,
@@ -127,11 +183,14 @@ pub const Drawer = struct {
             const sdf = try atlas.Array.init(a, options.sdf);
             errdefer a.free(sdf.pages);
             const regions = try a.alloc(atlas.Region, options.max_uploads);
+            errdefer a.free(regions);
+            const passes = try std.ArrayList(RenderPass).initCapacity(a, 8);
             break :allocate .{
                 .device = device,
                 .allocator = a,
                 .options = options,
                 .batch = geometry,
+                .passes = passes,
                 .arrays = .{ bitmap, sdf },
                 .regions = regions,
             };
@@ -141,8 +200,7 @@ pub const Drawer = struct {
         if (options.upload_bytes != 0)
             drawer.atlas_staging = try device.transfer(sdl.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, options.upload_bytes);
         drawer.index = try drawer.makeIndices();
-        drawer.pipelines[0] = try pipeline.create(device, false, dev.rgba);
-        drawer.pipelines[1] = try pipeline.create(device, true, dev.rgba);
+        drawer.pipelines = try .init(device, dev.rgba);
         for (&drawer.samplers, 0..) |*out, i| {
             const filter: sdl.SDL_GPUFilter = if (i == 0) sdl.SDL_GPU_FILTER_NEAREST else sdl.SDL_GPU_FILTER_LINEAR;
             out.* = sdl.SDL_CreateGPUSampler(device.handle, &.{
@@ -181,7 +239,8 @@ pub const Drawer = struct {
         drawer.upload_pixels.deinit(drawer.allocator);
         if (drawer.index) |index| sdl.SDL_ReleaseGPUBuffer(gpu, index);
         if (drawer.solid) |solid| drawer.releaseTexture(solid);
-        for (drawer.pipelines ++ drawer.swapchain_pipelines) |p| if (p) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(gpu, handle);
+        drawer.pipelines.deinit(drawer.device);
+        drawer.swapchain_pipelines.deinit(drawer.device);
         for (drawer.samplers) |s| if (s) |handle| sdl.SDL_ReleaseGPUSampler(gpu, handle);
         for (drawer.arrays) |array| {
             if (array.handle) |handle| sdl.SDL_ReleaseGPUTexture(gpu, handle);
@@ -189,6 +248,7 @@ pub const Drawer = struct {
         }
         drawer.allocator.free(drawer.regions);
         drawer.batch.deinit(drawer.allocator);
+        drawer.passes.deinit(drawer.allocator);
     }
 
     pub fn wait(drawer: *Drawer) !void {
@@ -234,7 +294,7 @@ pub const Drawer = struct {
         sdl.SDL_UploadToGPUTexture(pass, &.{ .transfer_buffer = staging }, &.{ .texture = texture, .w = w, .h = h, .d = 1 }, false);
         sdl.SDL_EndGPUCopyPass(pass);
         if (!sdl.SDL_SubmitGPUCommandBuffer(cmd)) return error.GpuSubmit;
-        return .{ .handle = texture, .width = w, .height = h };
+        return .{ .handle = texture, .width = w, .height = h, .owner = device.handle };
     }
 
     pub fn releaseTexture(drawer: *Drawer, texture: Texture) void {
@@ -263,37 +323,87 @@ pub const Drawer = struct {
         return ib;
     }
 
-    fn prepare(drawer: *Drawer, frame: Frame, w: u32, h: u32) !void {
-        drawer.batch.reset(w, h);
+    fn prepare(drawer: *Drawer, layers: []const Layer, main: Target, clear: draw.Color) !void {
+        drawer.passes.clearRetainingCapacity();
+        drawer.batch.reset();
+        drawer.batch.beginPass(main.width, main.height);
+        var active: RenderPass = .{ .clear = clear, .first_run = 0 };
+        var main_started = false;
         const sample: batch.Sample = if (drawer.options.linear) .sprite_linear else .sprite_point;
-        drawer.world(frame.below_ui, sample);
-        for (frame.ui_commands) |cmd| switch (cmd) {
-            .quad => |q| drawer.batch.quad(.{
-                .texture = try lookup(frame.ui_textures, q.texture),
-                .src = q.src,
-                .dst = q.dst,
-                .tint = q.tint,
-            }, sample, .{}),
-            .solid => |q| drawer.batch.quad(.{
-                .texture = drawer.solid.?,
-                .src = .{ .x = 0, .y = 0, .w = 1, .h = 1 },
-                .dst = q.dst,
-                .tint = q.tint,
-            }, sample, .{}),
-            .nine_slice => |q| drawer.batch.nineSlice(q, try lookup(frame.ui_textures, q.texture), sample),
-            .scissor_push => |clip| try drawer.batch.push(clip),
-            .scissor_pop => try drawer.batch.pop(),
-            .glyph => |g| try drawer.glyph(g, if (frame.text) |t| t.canvas_scale else 1),
+        for (layers) |layer| switch (layer) {
+            .world => |commands| drawer.world(commands, sample),
+            .ui => |display| try drawer.prepareUi(display, sample),
+            .offscreen => |next| {
+                if (next.target.device.handle != drawer.device.handle) return error.WrongDevice;
+                if (next.target.texture == main.texture) return error.PrimaryTargetAlias;
+                if (try drawer.finishPass(active, main, false)) main_started = true;
+                active = .{ .offscreen = next.target, .clear = next.clear, .first_run = drawer.batch.run_count };
+                drawer.batch.beginPass(next.target.width, next.target.height);
+            },
+            .main => {
+                if (active.offscreen == null) continue;
+                _ = try drawer.finishPass(active, main, false);
+                active = .{ .clear = if (main_started) null else clear, .first_run = drawer.batch.run_count };
+                drawer.batch.beginPass(main.width, main.height);
+            },
         };
+        if (try drawer.finishPass(active, main, !main_started)) main_started = true;
+        if (!main_started) {
+            drawer.passes.appendAssumeCapacity(.{
+                .clear = clear,
+                .first_run = drawer.batch.run_count,
+                .end_run = drawer.batch.run_count,
+            });
+        }
+    }
+
+    /// Return whether the primary attachment was recorded.
+    fn finishPass(drawer: *Drawer, active: RenderPass, main: Target, require_main: bool) !bool {
+        const end = drawer.batch.run_count;
+        if (active.offscreen == null and active.first_run == end and !require_main) return false;
+        const attachment = if (active.offscreen) |target| target.texture else main.texture;
+        for (drawer.batch.runs[active.first_run..end]) |run| {
+            if (run.owner) |owner| if (owner != drawer.device.handle) return error.WrongDevice;
+            if (run.texture == attachment) return error.TextureFeedback;
+        }
+        var pass = active;
+        pass.end_run = end;
+        drawer.passes.appendAssumeCapacity(pass);
+        return active.offscreen == null;
+    }
+
+    fn prepareUi(drawer: *Drawer, display: UiLayer, default: batch.Sample) !void {
+        if (display.filters.len != 0 and display.filters.len != display.commands.len)
+            return error.BadFilterCount;
+        for (display.commands, 0..) |cmd, i| {
+            const sample = spriteSample(if (display.filters.len == 0) null else display.filters[i], default);
+            switch (cmd) {
+                .quad => |q| drawer.batch.quad(.{
+                    .texture = try lookup(display.textures, q.texture),
+                    .src = q.src,
+                    .dst = q.dst,
+                    .tint = q.tint,
+                }, sample, .{}),
+                .solid => |q| drawer.batch.quad(.{
+                    .texture = drawer.solid.?,
+                    .src = .{ .x = 0, .y = 0, .w = 1, .h = 1 },
+                    .dst = q.dst,
+                    .tint = q.tint,
+                }, sample, .{}),
+                .nine_slice => |q| drawer.batch.nineSlice(q, try lookup(display.textures, q.texture), sample),
+                .scissor_push => |clip| try drawer.batch.push(clip),
+                .scissor_pop => try drawer.batch.pop(),
+                .glyph => |g| try drawer.glyph(g, display.canvas_scale),
+            }
+        }
         if (drawer.batch.depth != 0) return error.BadScissor;
-        drawer.world(frame.above_ui, sample);
     }
 
     fn world(drawer: *Drawer, commands: []const World, sample: batch.Sample) void {
         const src: draw.Rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 };
         for (commands) |cmd| switch (cmd) {
-            .sprite => |s| drawer.batch.quad(s, sample, .{}),
-            .solid => |q| drawer.batch.quad(.{ .texture = drawer.solid.?, .src = src, .dst = q.dst, .tint = q.tint }, sample, .{}),
+            .sprite => |s| drawer.batch.quad(s, spriteSample(s.filter, sample), .{}),
+            .solid => |q| drawer.batch.quad(.{ .texture = drawer.solid.?, .src = src, .dst = q.dst, .tint = q.tint, .blend = q.blend }, sample, .{}),
         };
     }
 
@@ -346,14 +456,32 @@ pub const Drawer = struct {
     }
 
     /// Retain a valid snapshot until a submission succeeds.
+    fn queueFrameText(drawer: *Drawer, text: ?Text) !void {
+        if (text) |snapshot| drawer.queueUploads(snapshot) catch |failure| switch (failure) {
+            error.OutOfMemory => return error.UploadQueueAllocation,
+            else => return failure,
+        };
+    }
+
     fn queueUploads(drawer: *Drawer, text: Text) !void {
         if (text.uploads.len == 0) return;
         const queued_count = drawer.queued.items.len;
         const queued_bytes = drawer.upload_pixels.items.len;
         var end = queued_bytes;
         for (text.uploads) |u| end = try std.math.add(usize, end, u.pixels.len);
-        try drawer.upload_pixels.ensureTotalCapacity(drawer.allocator, end);
-        try drawer.queued.ensureUnusedCapacity(drawer.allocator, text.uploads.len);
+        {
+            const pixel_capacity = drawer.upload_pixels.capacity;
+            const queue_capacity = drawer.queued.capacity;
+            defer if (!drawer.logged_upload_growth and
+                ((pixel_capacity != 0 and drawer.upload_pixels.capacity != pixel_capacity) or
+                    (queue_capacity != 0 and drawer.queued.capacity != queue_capacity)))
+            {
+                drawer.logged_upload_growth = true;
+                sdl.SDL_Log("GabKit drawer grew atlas upload queue capacity at a frame boundary");
+            };
+            try drawer.upload_pixels.ensureTotalCapacity(drawer.allocator, end);
+            try drawer.queued.ensureUnusedCapacity(drawer.allocator, text.uploads.len);
+        }
 
         // Validate against both applied and pending pages without publishing the new mapping.
         defer for (&drawer.arrays) |*array| array.rollback();
@@ -389,14 +517,26 @@ pub const Drawer = struct {
         if (capacity_error) return error.AtlasCapacity;
     }
 
-    fn grow(drawer: *Drawer, frame: Frame) !void {
-        var quads = try std.math.add(usize, frame.below_ui.len, frame.above_ui.len);
-        for (frame.ui_commands) |cmd| {
-            quads = try std.math.add(usize, quads, switch (cmd) {
-                .quad, .glyph, .solid => 1,
-                .nine_slice => 9,
-                else => 0,
-            });
+    fn grow(drawer: *Drawer, layers: []const Layer) !void {
+        var quads: usize = 0;
+        var passes: usize = 1;
+        for (layers) |layer| switch (layer) {
+            .world => |commands| quads = try std.math.add(usize, quads, commands.len),
+            .ui => |display| for (display.commands) |cmd| {
+                quads = try std.math.add(usize, quads, switch (cmd) {
+                    .quad, .glyph, .solid => 1,
+                    .nine_slice => 9,
+                    .scissor_push, .scissor_pop => 0,
+                });
+            },
+            .main, .offscreen => passes = try std.math.add(usize, passes, 1),
+        };
+        if (passes > drawer.passes.capacity) {
+            try drawer.passes.ensureTotalCapacity(drawer.allocator, passes);
+            if (!drawer.logged_pass_growth) {
+                drawer.logged_pass_growth = true;
+                sdl.SDL_Log("GabKit drawer grew render pass capacity at a frame boundary");
+            }
         }
         if (quads > drawer.batch.vertices.len / 4) {
             const capacity = @max(quads, drawer.batch.vertices.len / 2);
@@ -541,22 +681,19 @@ pub const Drawer = struct {
     }
 
     pub fn render(drawer: *Drawer, target: Offscreen, frame: Frame) !Stats {
-        if (frame.text) |text| try drawer.queueUploads(text);
+        try drawer.queueFrameText(frame.text);
         if (drawer.device.handle != target.device.handle) return error.WrongDevice;
         return drawer.renderTarget(.{ .texture = target.texture, .width = target.width, .height = target.height }, frame, drawer.pipelines);
     }
 
     pub fn present(drawer: *Drawer, window: *sdl.SDL_Window, frame: Frame) !Stats {
-        if (frame.text) |text| try drawer.queueUploads(text);
+        try drawer.queueFrameText(frame.text);
         const format = sdl.SDL_GetGPUSwapchainTextureFormat(drawer.device.handle, window);
         if (format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID) return error.SwapchainAcquire;
         if (format != dev.rgba and format != drawer.swapchain_format) {
-            const gpu = drawer.device.handle;
-            const sprite = try pipeline.create(drawer.device, false, format);
-            errdefer sdl.SDL_ReleaseGPUGraphicsPipeline(gpu, sprite);
-            const glyph_pipeline = try pipeline.create(drawer.device, true, format);
-            for (drawer.swapchain_pipelines) |p| if (p) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(gpu, handle);
-            drawer.swapchain_pipelines = .{ sprite, glyph_pipeline };
+            const next = try pipeline.Set.init(drawer.device, format);
+            drawer.swapchain_pipelines.deinit(drawer.device);
+            drawer.swapchain_pipelines = next;
             drawer.swapchain_format = format;
         }
         var w: c_int = 0;
@@ -566,15 +703,17 @@ pub const Drawer = struct {
         return drawer.renderTarget(.{ .window = window, .width = @intCast(@max(w, 0)), .height = @intCast(@max(h, 0)) }, frame, pipelines);
     }
 
-    fn renderTarget(drawer: *Drawer, target: Target, frame: Frame, pipelines: [2]?*sdl.SDL_GPUGraphicsPipeline) !Stats {
+    fn renderTarget(drawer: *Drawer, target: Target, frame: Frame, pipelines: pipeline.Set) !Stats {
         try drawer.waitUnfenced();
-        try drawer.grow(frame);
+        var legacy: [3]Layer = undefined;
+        const layers = try frame.orderedLayers(&legacy);
+        try drawer.grow(layers);
         const device = drawer.device;
         const slot = &drawer.slots[drawer.next_slot];
         try slot.wait(device);
         errdefer for (&drawer.arrays) |*array| array.rollback();
         try drawer.ensureAtlasTextures();
-        try drawer.prepare(frame, target.width, target.height);
+        try drawer.prepare(layers, target, frame.clear);
         const uploads = try drawer.uploadBeforeDraw(slot);
         const vertices = std.mem.sliceAsBytes(drawer.batch.vertices[0..drawer.batch.used]);
         if (vertices.len != 0) {
@@ -602,7 +741,14 @@ pub const Drawer = struct {
             sdl.SDL_UploadToGPUBuffer(copy, &.{ .transfer_buffer = slot.staging }, &.{ .buffer = slot.vertices, .size = @intCast(vertices.len) }, false);
             sdl.SDL_EndGPUCopyPass(copy);
         }
-        drawer.encode(cmd, slot, output, frame.clear, pipelines);
+        for (drawer.passes.items) |pass| {
+            const offscreen = pass.offscreen;
+            const pass_target: Target = if (offscreen) |t|
+                .{ .texture = t.texture, .width = t.width, .height = t.height }
+            else
+                output;
+            drawer.encode(cmd, slot, pass_target, pass.clear, drawer.batch.runs[pass.first_run..pass.end_run], if (offscreen != null) drawer.pipelines else pipelines);
+        }
         slot.fence = sdl.SDL_SubmitGPUCommandBufferAndAcquireFence(cmd) orelse {
             // SDL may have submitted the copy before the swapchain presentation failed.
             drawer.unfenced_submit = true;
@@ -613,29 +759,29 @@ pub const Drawer = struct {
         for (&drawer.arrays) |*array| array.committed = array.count;
         drawer.queued.clearRetainingCapacity();
         drawer.upload_pixels.clearRetainingCapacity();
-        return .{ .quads = drawer.batch.used / 4, .draws = drawer.batch.run_count };
+        return .{ .quads = drawer.batch.used / 4, .draws = drawer.batch.run_count, .passes = drawer.passes.items.len };
     }
 
-    fn encode(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, slot: *Slot, target: Target, clear: ui.draw.Color, pipelines: [2]?*sdl.SDL_GPUGraphicsPipeline) void {
-        const c = color(clear);
+    fn encode(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, slot: *Slot, target: Target, clear: ?draw.Color, runs: []const batch.Run, pipelines: pipeline.Set) void {
+        const c = color(clear orelse black);
         const pass = sdl.SDL_BeginGPURenderPass(cmd, &.{
             .texture = target.texture,
-            .load_op = sdl.SDL_GPU_LOADOP_CLEAR,
+            .load_op = if (clear != null) sdl.SDL_GPU_LOADOP_CLEAR else sdl.SDL_GPU_LOADOP_LOAD,
             .store_op = sdl.SDL_GPU_STOREOP_STORE,
             .clear_color = .{ .r = c[0], .g = c[1], .b = c[2], .a = c[3] },
         }, 1, null);
         defer sdl.SDL_EndGPURenderPass(pass);
-        if (drawer.batch.run_count == 0) return;
+        if (runs.len == 0) return;
         const transform: [4]f32 = .{ 2 / @as(f32, @floatFromInt(target.width)), -2 / @as(f32, @floatFromInt(target.height)), 0, 0 };
         sdl.SDL_PushGPUVertexUniformData(cmd, 0, &transform, @sizeOf(@TypeOf(transform)));
         sdl.SDL_BindGPUVertexBuffers(pass, 0, &.{ .buffer = slot.vertices }, 1);
         sdl.SDL_BindGPUIndexBuffer(pass, &.{ .buffer = drawer.index }, sdl.SDL_GPU_INDEXELEMENTSIZE_32BIT);
-        var active_pipeline: ?usize = null;
+        var active_pipeline: ?*sdl.SDL_GPUGraphicsPipeline = null;
         var active_clip: ?batch.Clip = null;
-        for (drawer.batch.runs[0..drawer.batch.run_count]) |run| {
-            const p: usize = @intFromBool(run.sample == .glyph_linear or run.sample == .glyph_point);
+        for (runs) |run| {
+            const p = pipelines.forRun(run);
             if (active_pipeline != p) {
-                sdl.SDL_BindGPUGraphicsPipeline(pass, pipelines[p]);
+                sdl.SDL_BindGPUGraphicsPipeline(pass, p);
                 active_pipeline = p;
             }
             if (!std.meta.eql(active_clip, @as(?batch.Clip, run.clip))) {
@@ -653,6 +799,13 @@ pub const Drawer = struct {
         }
     }
 };
+
+fn spriteSample(filter: ?Filter, default: batch.Sample) batch.Sample {
+    return switch (filter orelse return default) {
+        .point => .sprite_point,
+        .linear => .sprite_linear,
+    };
+}
 
 fn lookup(textures: []const ?Texture, id: draw.TextureId) !Texture {
     if (id >= textures.len) return error.BadTextureId;
@@ -682,14 +835,31 @@ pub const Offscreen = struct {
     height: u32,
     download: ?*sdl.SDL_GPUTransferBuffer = null,
 
+    /// The new target starts transparent black, so a first pass that loads (`clear = null`) or a sampler
+    /// never sees undefined memory (Vulkan and Metal leave fresh images undefined; drivers may recycle them).
     pub fn init(device: Device, w: u32, h: u32) !Offscreen {
         _ = try rgbaBytes(w, h);
-        return .{
-            .device = device,
-            .texture = try device.image(w, h, 1, dev.rgba, sdl.SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER, false),
-            .width = w,
-            .height = h,
+        const texture = try device.image(w, h, 1, dev.rgba, sdl.SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER, false);
+        errdefer sdl.SDL_ReleaseGPUTexture(device.handle, texture);
+        const cmd = try device.command();
+        const pass = sdl.SDL_BeginGPURenderPass(cmd, &.{
+            .texture = texture,
+            .load_op = sdl.SDL_GPU_LOADOP_CLEAR,
+            .store_op = sdl.SDL_GPU_STOREOP_STORE,
+            .clear_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
+        }, 1, null) orelse {
+            _ = sdl.SDL_CancelGPUCommandBuffer(cmd);
+            return error.GpuSubmit;
         };
+        sdl.SDL_EndGPURenderPass(pass);
+        if (!sdl.SDL_SubmitGPUCommandBuffer(cmd)) return error.GpuSubmit;
+        return .{ .device = device, .texture = texture, .width = w, .height = h };
+    }
+
+    /// Borrow the color attachment as a sprite texture for a drawer on the same device.
+    /// The Offscreen still owns the attachment.
+    pub fn asTexture(target: Offscreen) Texture {
+        return .{ .handle = target.texture, .width = target.width, .height = target.height, .owner = target.device.handle };
     }
 
     pub fn deinit(target: Offscreen) void {
