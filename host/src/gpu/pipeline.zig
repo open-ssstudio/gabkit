@@ -5,7 +5,7 @@ const device_api = @import("device.zig");
 const batch = @import("batch.zig");
 const Vertex = batch.Vertex;
 
-fn shader(device: device_api.Device, files: [2][]const u8, stage: sdl.SDL_GPUShaderStage, samplers: u32, uniforms: u32) !*sdl.SDL_GPUShader {
+fn shader(device: device_api.Device, files: [2][]const u8, stage: sdl.SDL_GPUShaderStage, samplers: u32, uniforms: u32, storage: u32) !*sdl.SDL_GPUShader {
     const bytes = files[@intFromBool(device.metal)];
     return sdl.SDL_CreateGPUShader(device.handle, &.{
         .code_size = bytes.len,
@@ -15,6 +15,7 @@ fn shader(device: device_api.Device, files: [2][]const u8, stage: sdl.SDL_GPUSha
         .stage = stage,
         .num_samplers = samplers,
         .num_uniform_buffers = uniforms,
+        .num_storage_buffers = storage,
     }) orelse error.ShaderCreation;
 }
 
@@ -24,13 +25,13 @@ pub const Set = struct {
     glyph: ?*sdl.SDL_GPUGraphicsPipeline = null,
 
     pub fn init(device: device_api.Device, format: sdl.SDL_GPUTextureFormat) !Set {
-        const vs = try shader(device, .{ host.shaders.vertex[0], host.shaders.vertex[1] }, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1);
+        const vs = try shader(device, .{ host.shaders.vertex[0], host.shaders.vertex[1] }, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
         defer sdl.SDL_ReleaseGPUShader(device.handle, vs);
-        const fs = try shader(device, .{ host.shaders.sprite[0], host.shaders.sprite[1] }, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0);
+        const fs = try shader(device, .{ host.shaders.sprite[0], host.shaders.sprite[1] }, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0, 0);
         defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
-        const raw = try shader(device, .{ host.shaders.sprite_straight[0], host.shaders.sprite_straight[1] }, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0);
+        const raw = try shader(device, .{ host.shaders.sprite_straight[0], host.shaders.sprite_straight[1] }, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0, 0);
         defer sdl.SDL_ReleaseGPUShader(device.handle, raw);
-        const glyph = try shader(device, .{ host.shaders.glyph[0], host.shaders.glyph[1] }, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0);
+        const glyph = try shader(device, .{ host.shaders.glyph[0], host.shaders.glyph[1] }, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0, 0);
         defer sdl.SDL_ReleaseGPUShader(device.handle, glyph);
 
         var set: Set = .{};
@@ -64,11 +65,13 @@ fn create(device: device_api.Device, vs: *sdl.SDL_GPUShader, fs: *sdl.SDL_GPUSha
         .pitch = @sizeOf(Vertex),
         .input_rate = sdl.SDL_GPU_VERTEXINPUTRATE_VERTEX,
     }};
+    const glyph = @offsetOf(Vertex, "glyph");
     const attrs = [_]sdl.SDL_GPUVertexAttribute{
         .{ .location = 0, .format = sdl.SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, .offset = @offsetOf(Vertex, "xy") },
         .{ .location = 1, .format = sdl.SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, .offset = @offsetOf(Vertex, "uv") },
         .{ .location = 2, .format = sdl.SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, .offset = @offsetOf(Vertex, "tint") },
-        .{ .location = 3, .format = sdl.SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, .offset = @offsetOf(Vertex, "glyph") },
+        .{ .location = 3, .format = sdl.SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, .offset = glyph + @offsetOf(batch.GlyphStyle, "mode") },
+        .{ .location = 7, .format = sdl.SDL_GPU_VERTEXELEMENTFORMAT_UINT, .offset = glyph },
         .{ .location = 4, .format = sdl.SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, .offset = @offsetOf(Vertex, "glyph") + 16 },
         .{ .location = 5, .format = sdl.SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, .offset = @offsetOf(Vertex, "glyph") + 32 },
         .{ .location = 6, .format = sdl.SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, .offset = @offsetOf(Vertex, "glyph") + 48 },

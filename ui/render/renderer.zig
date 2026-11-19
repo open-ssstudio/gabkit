@@ -480,6 +480,7 @@ pub const Renderer = struct {
                     depth += 1;
                     clips[depth].apply(target);
                 },
+                .paint_scissor_push => return error.BadScissor,
                 .scissor_pop => {
                     if (depth == 0) return error.BadScissor;
                     depth -= 1;

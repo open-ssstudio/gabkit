@@ -27,6 +27,8 @@ pub const PaintTransform = struct {
     py: f32 = 0.5,
     /// Degrees counterclockwise around the node pivot, added to its authored rotation.
     rotation: f32 = 0,
+    /// Multiply the subtree color, including coverage alpha.
+    tint: draw.Color = .white,
 };
 
 pub const Constraint = struct {
@@ -78,6 +80,15 @@ pub const Node = struct {
     paint_subtree: bool = false,
     paint_skipped: bool = false,
     paint: PaintTransform = .{},
+    paint_geometry_dirty: bool = false,
+    table_slot: u16 = 0,
+    enclosing_slot: u16 = 0,
+    table_subtree: bool = false,
+    table_clip: bool = false,
+    table_rotated: bool = false,
+    table_nine: bool = false,
+    table_nested: bool = false,
+    table_scroll_margin: bool = false,
     cmd_begin: u32 = 0,
     cmd_self_end: u32 = 0,
     cmd_end: u32 = 0,
@@ -966,6 +977,11 @@ pub const Tree = struct {
     }
 
     pub fn markPaint(t: *Tree, id: Index) void {
+        t.nodes[id].paint_geometry_dirty = true;
+        t.queuePaint(id);
+    }
+
+    fn queuePaint(t: *Tree, id: Index) void {
         const n = &t.nodes[id];
         if (n.paint_queued) return;
         n.paint_queued = true;
@@ -975,6 +991,7 @@ pub const Tree = struct {
     pub fn clearPaint(t: *Tree) void {
         for (t.paint_dirty.items) |id| {
             t.nodes[id].paint_queued = false;
+            t.nodes[id].paint_geometry_dirty = false;
             t.nodes[id].paint_subtree = false;
         }
         t.paint_dirty.clearRetainingCapacity();
@@ -985,14 +1002,29 @@ pub const Tree = struct {
         const id = t.slot(node_id) orelse return error.UnknownNode;
         if (transform.sx <= 0 or transform.sy <= 0) return error.InvalidValue;
         inline for (@typeInfo(PaintTransform).@"struct".field_names) |field| {
-            if (!std.math.isFinite(@field(transform, field))) return error.InvalidValue;
+            if (@FieldType(PaintTransform, field) == f32 and !std.math.isFinite(@field(transform, field))) return error.InvalidValue;
         }
         const n = &t.nodes[id];
         if (schema.equal(n.paint, transform)) return;
+        var old_geometry = n.paint;
+        old_geometry.tint = transform.tint;
+        const moved = !schema.equal(old_geometry, transform);
         n.paint = transform;
         t.revision +%= 1;
-        t.markSubtreePaint(id);
-        if (n.parent) |parent| t.markInk(parent);
+        t.queuePaint(id);
+        n.paint_subtree = true;
+        if (moved) {
+            if (n.parent) |parent| t.markInk(parent);
+        }
+    }
+
+    pub fn setDynamicPaint(t: *Tree, node_id: Id, hint: schema.DynamicPaint) Error!void {
+        const id = t.slot(node_id) orelse return error.UnknownNode;
+        if (schema.equal(t.nodes[id].p.dynamic, hint)) return;
+        t.nodes[id].p.dynamic = hint;
+        t.revision +%= 1;
+        t.markPaint(id);
+        t.paint_full = true;
     }
 
     /// Translate a subtree in canvas pixels without changing measurement or stack placement.
@@ -1002,7 +1034,8 @@ pub const Tree = struct {
         if (schema.equal(t.nodes[id].position_offset, offset)) return;
         t.nodes[id].position_offset = offset;
         t.revision +%= 1;
-        t.markSubtreePaint(id);
+        t.queuePaint(id);
+        t.nodes[id].paint_subtree = true;
         if (t.nodes[id].parent) |parent| t.markInk(parent);
     }
 
@@ -1524,6 +1557,7 @@ const Builder = struct {
             b.nodes[id].base_record = index;
         }
         b.nodes[id].p.name = local.name;
+        if (local.dynamic.enabled()) b.nodes[id].p.dynamic = local.dynamic;
         b.nodes[id].state_doc = doc orelse record.component;
 
         var child = index + 1;

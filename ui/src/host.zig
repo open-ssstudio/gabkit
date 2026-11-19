@@ -152,8 +152,13 @@ pub const Screen = struct {
     /// Build commands while leaving uploads pending. Collect all screens sharing an engine,
     /// then take one upload snapshot before drawing any of them.
     pub fn collect(s: *Screen) emit.Error!Frame {
+        return s.collectPaint(false);
+    }
+
+    /// Enable only for a renderer that consumes CommandList.paint_table and command slots.
+    pub fn collectPaint(s: *Screen, enabled: bool) emit.Error!Frame {
         const relayout = try layout.ensure(&s.runtime, s.view);
-        const display = try s.cache.get(&s.runtime);
+        const display = try s.cache.getPaint(&s.runtime, enabled);
         const engine = s.runtime.engine;
         return .{
             .list = display.list,
@@ -204,7 +209,8 @@ pub const Screen = struct {
     }
 
     /// Subtree range in the last successful frame. Hidden and culled subtrees have empty ranges.
-    /// Call frame again after a mutation.
+    /// In table mode the commands use their reference pose from the last emission.
+    /// Apply the current paint-table slots to resolve the pose. Call frame again after a mutation.
     pub fn commands(s: *const Screen, id: Id) ?emit.Cache.Span {
         if (!s.cache.valid or s.cache.revision != s.runtime.revision or s.cache.epoch != s.runtime.emit_epoch or
             !schema.equal(s.runtime.view, @as(?tree.Tree.View, s.view))) return null;
@@ -271,6 +277,10 @@ pub const NodeHandle = struct {
         try n.screen.runtime.setPaintTransform(n.id, transform);
     }
 
+    pub fn setDynamicPaint(n: NodeHandle, hint: schema.DynamicPaint) tree.Error!void {
+        try n.screen.runtime.setDynamicPaint(n.id, hint);
+    }
+
     pub fn setPositionOffset(n: NodeHandle, offset: [2]f32) tree.Error!void {
         try n.screen.runtime.setPositionOffset(n.id, offset);
     }
@@ -311,6 +321,10 @@ pub fn TypedNode(comptime properties: []const schema.Property, comptime StateEnu
 
         pub fn setPaintTransform(n: Self, transform: tree.PaintTransform) tree.Error!void {
             try n.screen.node(n.id).setPaintTransform(transform);
+        }
+
+        pub fn setDynamicPaint(n: Self, hint: schema.DynamicPaint) tree.Error!void {
+            try n.screen.node(n.id).setDynamicPaint(hint);
         }
 
         pub fn setPositionOffset(n: Self, offset: [2]f32) tree.Error!void {

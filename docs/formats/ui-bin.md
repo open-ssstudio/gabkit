@@ -1,4 +1,4 @@
-# UI blob v4 and v5 (`GKUI`)
+# UI blob v4–v6 (`GKUI`)
 
 GabKit UI uses one `*.ui.zon` per screen or component. `ui-bake` validates a project and writes one
 `*.uib`. Source of truth: `ui/src/schema.zig`, `zon.zig`, `bake.zig`, and `uib.zig`.
@@ -46,6 +46,8 @@ it can parse. See [UI stack §3](../ui-stack.md#3-source-format-uizon) for a com
   `x_percent` and `y_percent` fields set the axis origin relative to the parent content extent and can
   be cleared with `null`. The pixel offset still applies. The pivot uses fractions from start/top, padding is symmetric
   horizontal/vertical, and a sprite or nine-slice can specify an optional four-integer PNG region.
+  A node can reserve a GPU paint entry with `.dynamic = .{ .transform = true, .color = true }`.
+  See [paint tables](../ui-stack.md#paint-tables) for the runtime contract.
   The `rotation` field defaults to zero degrees and turns counterclockwise on screen about `pivot`.
   RTL mirrors the horizontal pivot and preserves the angle's sign. Rotation affects paint and hit geometry.
   A nine-slice's `border_scale` multiplies the source border to compute the destination border. An empty
@@ -83,7 +85,7 @@ it can parse. See [UI stack §3](../ui-stack.md#3-source-format-uizon) for a com
 
 ## Binary
 
-Version history — v1 (`392ca7a`), v2 (rich text with a baked style and FX catalog), v3 (shrink-to-fit text), v4 (node paint rotation), v5 (document canvas scaler).
+Version history — v1 (`392ca7a`), v2 (rich text with a baked style and FX catalog), v3 (shrink-to-fit text), v4 (node paint rotation), v5 (document canvas scaler), v6 (dynamic paint hints).
 
 Little-endian. All offsets are bytes from the start of the blob unless stated otherwise. The writer returns an
 8-byte-aligned buffer. Records start at 8-byte alignment and each encoded word starts at a multiple of 4; the
@@ -94,7 +96,7 @@ before graph validation. Both calls release the temporary validation allocations
 
 ```text
 0      [4]u8  magic "GKUI"
-4      u16    format_version = 4 or 5
+4      u16    format_version = 4, 5, or 6
 6      u16    header_size = 32
 8      u64    content_hash     XxHash3-64 (seed 0) over bytes [16 .. total_size)
 16     u32    total_size       must equal byte length
@@ -110,7 +112,7 @@ rich_catalog := slice(u32(style_id)) slice(u32(fx_id))
 texture  := str(path) u32(width) u32(height)
 document := str(name) enum(kind) optional(canvas[2]) optional(base_doc_index)
             u32(root_node_index) slice(exposure) slice(category) slice(str(behavior))
-            tagged(canvas_scaler)  // v5 only
+            tagged(canvas_scaler)  // v5 and later
 node     := u32(subtree_end) optional(component_doc_index) node_fields
 category := str(name) slice(state)
 state    := str(name) slice(patch) slice(state_reset)
@@ -146,7 +148,9 @@ str      := u32(pool_relative_offset) u32(byte_length)
   `Node.ignore_safe_area` field and the `ignore_safe_area` property tag, which uses the existing
   `boolean` value tag. v1–v4 default to `letterbox` and `ignore_safe_area = false`. The writer emits
   byte-identical v4 when every document uses `letterbox` and the model has no authored bleed flag
-  or reference to the bleed property.
+  or reference to the bleed property, provided no node enables a dynamic hint.
+- v6 appends `Node.dynamic` as two boolean words in order, `transform` then `color`. Both default to
+  false in earlier blobs. The writer emits v6 when any node enables either hint.
 - The text string union keeps v1 tags 0 (literal) and 1 (localization key) with a string payload.
   Tag 4 holds an optional localization key followed by a u32 length, the raw
   [GKRT record](rich-text.md), and zero padding to a multiple of four bytes. Tags 2 and 3 are source-only.

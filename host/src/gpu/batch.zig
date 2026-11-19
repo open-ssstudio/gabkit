@@ -46,7 +46,9 @@ pub const World = union(enum) {
 };
 
 pub const GlyphStyle = extern struct {
-    mode: [4]f32 = @splat(0),
+    /// Atlas layer or sprite blend mode in the low 16 bits, paint slot in the high 16 bits.
+    layer_and_slot: u32 = 0,
+    mode: [3]f32 = @splat(0),
     outline: [4]f32 = @splat(0),
     shadow: [4]f32 = @splat(0),
     offset_and_bold: [3]f32 = @splat(0),
@@ -109,6 +111,14 @@ pub const Clip = struct {
     }
 };
 
+pub const MovingClip = struct {
+    rect: Rect,
+    slot: u16,
+    parent: u32,
+    fixed: Clip,
+    resolved: Clip = undefined,
+};
+
 pub const Run = struct {
     texture: *sdl.SDL_GPUTexture,
     owner: ?*sdl.SDL_GPUDevice,
@@ -116,6 +126,9 @@ pub const Run = struct {
     sprite_pipeline: SpritePipeline,
     straight_only: bool,
     clip: Clip,
+    moving_clip: u32,
+    paint_slot: u16,
+    bounds: [4]f32 = .{ std.math.inf(f32), std.math.inf(f32), -std.math.inf(f32), -std.math.inf(f32) },
     first: u32,
     base_vertex: i32,
     count: u32 = 0,
@@ -129,34 +142,68 @@ pub const Batch = struct {
     first_run: usize = 0,
     chunk_vertices: usize,
     clips: [257]Clip = undefined,
+    moving_stack: [257]u32 = undefined,
+    moving_clips: std.ArrayList(MovingClip) = .empty,
+    a: std.mem.Allocator,
     depth: usize = 0,
+    paint_slot: u16 = 0,
 
     pub fn init(a: std.mem.Allocator, max_quads: u32) !Batch {
         const vertices = try a.alloc(Vertex, @as(usize, max_quads) * 4);
         errdefer a.free(vertices);
-        return .{ .vertices = vertices, .runs = try a.alloc(Run, max_quads), .chunk_vertices = @as(usize, max_quads) * 4 };
+        return .{ .vertices = vertices, .runs = try a.alloc(Run, max_quads), .chunk_vertices = @as(usize, max_quads) * 4, .a = a };
     }
 
     pub fn deinit(batch: Batch, a: std.mem.Allocator) void {
         a.free(batch.vertices);
         a.free(batch.runs);
+        batch.a.free(batch.moving_clips.allocatedSlice());
     }
 
-    pub fn reset(batch: *Batch) void {
+    pub fn reset(batch: *Batch, retained_clips: usize) void {
         batch.used = 0;
         batch.run_count = 0;
+        batch.moving_clips.items.len = retained_clips;
     }
 
     pub fn beginPass(batch: *Batch, w: u32, h: u32) void {
         batch.first_run = batch.run_count;
         batch.depth = 0;
         batch.clips[0] = .full(w, h);
+        batch.moving_stack[0] = 0;
     }
 
     pub fn push(batch: *Batch, rect: Rect) !void {
+        try batch.pushPaint(rect, 0);
+    }
+
+    pub fn pushPaint(batch: *Batch, rect: Rect, slot: u16) !void {
         if (batch.depth + 1 == batch.clips.len) return error.BadScissor;
-        batch.clips[batch.depth + 1] = batch.clips[batch.depth].within(rect);
-        batch.depth += 1;
+        const parent = batch.moving_stack[batch.depth];
+        const fixed = batch.clips[batch.depth];
+        const next = batch.depth + 1;
+        if (slot != 0 or parent != 0) {
+            try batch.moving_clips.append(batch.a, .{ .rect = rect, .slot = slot, .parent = parent, .fixed = fixed });
+            batch.moving_stack[next] = @intCast(batch.moving_clips.items.len);
+            batch.clips[next] = fixed;
+        } else {
+            batch.moving_stack[next] = 0;
+            batch.clips[next] = fixed.within(rect);
+        }
+        batch.depth = next;
+    }
+
+    pub fn resolveClips(batch: *Batch, entries: []const draw.PaintEntry) void {
+        for (batch.moving_clips.items) |*clip| {
+            const parent = if (clip.parent == 0) clip.fixed else batch.moving_clips.items[clip.parent - 1].resolved;
+            var rect = clip.rect;
+            if (clip.slot != 0) {
+                const entry = entries[clip.slot];
+                rect.x += entry.x[2];
+                rect.y += entry.y[2];
+            }
+            clip.resolved = parent.within(rect);
+        }
     }
 
     pub fn pop(batch: *Batch) !void {
@@ -174,7 +221,7 @@ pub const Batch = struct {
             .sprite_point, .sprite_linear, .sprite_mip_point, .sprite_mip_linear => {
                 straight = s.blend == .straight_alpha;
                 // Sprite quads reuse the glyph atlas layer for the conversion in sprite.frag.
-                style.mode[0] = switch (s.blend) {
+                style.layer_and_slot = switch (s.blend) {
                     .straight_alpha => 1,
                     .additive => 2,
                     .additive_premultiplied => 3,
@@ -183,7 +230,8 @@ pub const Batch = struct {
             },
             .glyph_point, .glyph_linear => {},
         }
-        const run = batch.nextRun(s.texture, sample, SpritePipeline.forBlend(s.blend), straight, clip);
+        style.layer_and_slot |= @as(u32, batch.paint_slot) << 16;
+        const run = batch.nextRun(s.texture, sample, SpritePipeline.forBlend(s.blend), straight, clip, batch.moving_stack[batch.depth]);
         const iw = 1 / @as(f32, @floatFromInt(s.texture.width));
         const ih = 1 / @as(f32, @floatFromInt(s.texture.height));
         const x = [2]f32{ s.dst.x, s.dst.x + s.dst.w };
@@ -204,25 +252,32 @@ pub const Batch = struct {
             }
             pos[0] += s.shear[iy];
             if (affine) |m| pos = m.point(pos[0], pos[1]);
+            if (run.paint_slot != 0) {
+                run.bounds[0] = @min(run.bounds[0], pos[0]);
+                run.bounds[1] = @min(run.bounds[1], pos[1]);
+                run.bounds[2] = @max(run.bounds[2], pos[0]);
+                run.bounds[3] = @max(run.bounds[3], pos[1]);
+            }
             batch.vertices[batch.used] = .{ .xy = pos, .uv = .{ u[ix], v[iy] }, .tint = s.tint, .glyph = style };
             batch.used += 1;
         };
         run.count += 6;
     }
 
-    fn nextRun(batch: *Batch, texture: Texture, sample: Sample, sprite_pipeline: SpritePipeline, straight: bool, clip: Clip) *Run {
+    fn nextRun(batch: *Batch, texture: Texture, sample: Sample, sprite_pipeline: SpritePipeline, straight: bool, clip: Clip, moving_clip: u32) *Run {
         const local = batch.used % batch.chunk_vertices;
         if (local != 0 and batch.run_count != batch.first_run) {
             const last = &batch.runs[batch.run_count - 1];
-            if (last.texture == texture.handle and last.owner == texture.owner and last.sample == sample and last.sprite_pipeline == sprite_pipeline and std.meta.eql(last.clip, clip)) {
+            if (last.texture == texture.handle and last.owner == texture.owner and last.sample == sample and last.sprite_pipeline == sprite_pipeline and last.moving_clip == moving_clip and std.meta.eql(last.clip, clip)) {
                 // A mixed run keeps its draw boundary and uses shader premultiplication.
+                if (last.paint_slot != batch.paint_slot) last.paint_slot = 0;
                 last.straight_only = last.straight_only and straight;
                 return last;
             }
         }
         const run = &batch.runs[batch.run_count];
         batch.run_count += 1;
-        run.* = .{ .texture = texture.handle, .owner = texture.owner, .sample = sample, .sprite_pipeline = sprite_pipeline, .straight_only = straight, .clip = clip, .first = @intCast(local / 4 * 6), .base_vertex = @intCast(batch.used - local) };
+        run.* = .{ .texture = texture.handle, .owner = texture.owner, .sample = sample, .sprite_pipeline = sprite_pipeline, .straight_only = straight, .clip = clip, .moving_clip = moving_clip, .paint_slot = batch.paint_slot, .first = @intCast(local / 4 * 6), .base_vertex = @intCast(batch.used - local) };
         return run;
     }
 
@@ -252,7 +307,7 @@ test "adjacent runs merge and nested clips restore their parent" {
         .tint = .{ .r = 255, .g = 255, .b = 255, .a = 255 },
     };
     for (0..10) |_| {
-        batch.reset();
+        batch.reset(0);
         batch.beginPass(100, 100);
         batch.quad(q, .sprite_point, .{}, null);
         batch.quad(q, .sprite_point, .{}, null);

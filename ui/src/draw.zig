@@ -11,6 +11,21 @@ pub const Color = extern struct {
     b: u8,
     a: u8,
 
+    pub const white: Color = .{ .r = 255, .g = 255, .b = 255, .a = 255 };
+
+    pub fn multiply(base: Color, factor: Color) Color {
+        return .{
+            .r = channel(base.r, factor.r),
+            .g = channel(base.g, factor.g),
+            .b = channel(base.b, factor.b),
+            .a = channel(base.a, factor.a),
+        };
+    }
+
+    fn channel(a: u8, b: u8) u8 {
+        return @intCast((@as(u16, a) * b + 127) / 255);
+    }
+
     pub fn parse(hex: []const u8, alpha: u8) ?Color {
         if (hex.len != 7 or hex[0] != '#') return null;
         for (hex[1..]) |digit| if (!std.ascii.isHex(digit)) return null;
@@ -33,8 +48,8 @@ pub const Affine = struct {
     }
 };
 
-pub const Solid = struct { dst: Rect, tint: Color, affine: ?Affine = null };
-pub const Quad = struct { texture: TextureId, src: Rect, dst: Rect, tint: Color, affine: ?Affine = null };
+pub const Solid = struct { dst: Rect, tint: Color, affine: ?Affine = null, paint_slot: u16 = 0 };
+pub const Quad = struct { texture: TextureId, src: Rect, dst: Rect, tint: Color, affine: ?Affine = null, paint_slot: u16 = 0 };
 pub const NineSlice = struct {
     texture: TextureId,
     src: Rect,
@@ -43,6 +58,8 @@ pub const NineSlice = struct {
     dst_border: f32,
     tint: Color,
     affine: ?Affine = null,
+
+    paint_slot: u16 = 0,
 
     pub fn destinationEdges(q: NineSlice) [2][4]f32 {
         // Keep the same device border width when the local axes stretch by different amounts.
@@ -77,6 +94,8 @@ pub const Glyph = struct {
     sdf_texels_per_canvas: f32 = 1,
     sdf_texels_per_device_pixel: f32 = 1,
 
+    paint_slot: u16 = 0,
+
     pub const Outline = struct { width: f32, color: Color };
 };
 
@@ -86,10 +105,23 @@ pub const Command = union(enum) {
     nine_slice: NineSlice,
     glyph: Glyph,
     scissor_push: Rect,
+    /// Reference bounds translated by the slot’s whole-device-pixel offset.
+    paint_scissor_push: struct { bounds: Rect, slot: u16 },
     scissor_pop,
 };
 
+/// Three std430 vec4s. Slot zero bypasses the transform and shares identity across layers.
+pub const PaintEntry = extern struct {
+    /// The fourth coefficient is the current-to-reference SDF scale ratio.
+    x: [4]f32 = .{ 1, 0, 0, 1 },
+    y: [4]f32 = .{ 0, 1, 0, 0 },
+    color: [4]f32 = @splat(1),
+
+    pub const max_slots = 65536;
+};
+
 pub const CommandList = struct {
+    paint_table: []const PaintEntry = &.{},
     /// Baked assets. The host adds runtime registrations to its own table at their returned IDs.
     textures: []const @import("uib.zig").Texture,
     commands: []const Command,
