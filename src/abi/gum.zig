@@ -841,7 +841,12 @@ test "generated binding ids match ABI find for both fixture bakes" {
     const nested = try gum.data.write(allocator, &fixture.bindings_data);
     defer allocator.free(nested);
 
-    const Member = struct { path: []const u8, field: []const u8 };
+    const Member = struct {
+        path: []const u8,
+        field: []const u8,
+        component: bool = false,
+        relative_to: ?[]const u8 = null,
+    };
     const Case = struct { bytes: []const u8, element: []const u8, members: []const Member };
     const cases: []const Case = &.{
         .{ .bytes = plain, .element = "S", .members = &.{
@@ -851,8 +856,8 @@ test "generated binding ids match ABI find for both fixture bakes" {
             .{ .path = "NS", .field = "NS" },
         } },
         .{ .bytes = nested, .element = "Bindings", .members = &.{
-            .{ .path = "Card", .field = "Node" },
-            .{ .path = "Card.Label", .field = "Label" },
+            .{ .path = "Card", .field = "Card", .component = true },
+            .{ .path = "Card.Label", .field = "Label", .relative_to = "Card" },
             .{ .path = "Play", .field = "Play" },
         } },
     };
@@ -886,8 +891,18 @@ test "generated binding ids match ABI find for both fixture bakes" {
             try expectOk(gk_gum_tree_find(rt, tree, member.path.ptr, member.path.len, &id));
             try std.testing.expectEqual(i + 1, id);
             var buf: [128]u8 = undefined;
-            const assignment = try std.fmt.bufPrint(&buf, "this.{s} = global::GabKit.Mono.GumNode.FromId({d}u);", .{ member.field, id });
+            const assignment = if (member.relative_to) |parent| relative: {
+                var base_id: u32 = 0;
+                try expectOk(gk_gum_tree_find(rt, tree, parent.ptr, parent.len, &base_id));
+                break :relative try std.fmt.bufPrint(&buf, "this.{s} = global::GabKit.Mono.GumNode.FromId(id + {d}u);", .{ member.field, id - base_id });
+            } else if (member.component)
+                try std.fmt.bufPrint(&buf, "this.{s} = new({d}u);", .{ member.field, id })
+            else
+                try std.fmt.bufPrint(&buf, "this.{s} = global::GabKit.Mono.GumNode.FromId({d}u);", .{ member.field, id });
             try std.testing.expect(std.mem.indexOf(u8, generated.written(), assignment) != null);
+            if (member.component) {
+                try std.testing.expect(std.mem.indexOf(u8, generated.written(), "this.Node = global::GabKit.Mono.GumNode.FromId(id);") != null);
+            }
         }
     }
 }

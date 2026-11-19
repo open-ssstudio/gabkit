@@ -252,14 +252,22 @@ leaves existing files outside the current export in place.
 
 `gum-bake Project.gumx Home.bin --root Home --emit-cs Snkrx.Ui HomeNodes.g.cs` emits a C# binding for one
 explicit root. Compile the file with a reference to GabKit.Mono and construct `new HomeNodes(tree)` for the
-matching tree. Members follow Gum's instance paths, so `home.Gifts.Label` corresponds to `Gifts.Label`. A binding
-with child fields exposes its own `GumNode` as `Node`, as in `home.Gifts.Node`. Leaf fields and `home.Root`
-are `GumNode` values.
+matching tree. Members follow Gum's instance paths, so `home.Gifts.Label` corresponds to `Gifts.Label`.
+Instances of the same component share a class nested in the root binding, such as `HomeNodes.InkLabelNodes`.
+That class exposes the instance's own `GumNode` as `Node` and constructs its child fields from offsets relative
+to the instance id. Standard instances, components without child fields, and `home.Root` are `GumNode` values.
+
+Generation verifies the descendant names and offsets across all instances of each component. A derived
+component binding inherits its base binding when the inherited members keep their offsets. If that check fails,
+the generated class declares all its members directly and includes a comment explaining why.
 
 Construction checks the element name, the bake's seed-zero xxHash3-64 (`GumProject.ContentHash`) and the required
 node count before assigning ids. Regenerate the binding alongside the bake. Identifiers replace invalid C#
 characters with underscores, prefix leading digits with an underscore, and escape reserved C# keywords with `@`.
-A member-name collision fails generation. The runtime uses dots as
+A member-name collision fails generation. Component class names use the sanitized last segment of the element name plus `Nodes`
+(`Kit2/InkLabel` → `InkLabelNodes`); the full name is used when two bound components share a last segment
+(`Kit/Button` and `Kit2/Button` → `Kit_ButtonNodes`, `Kit2_ButtonNodes`), and numeric suffixes resolve any
+remaining collision. The runtime uses dots as
 path separators, so a literal dot inside an instance name cannot be addressed by `Find`; its generated member
 still uses the node id.
 

@@ -113,6 +113,7 @@ static unsafe partial class Program
         var nodes = new BindingsNodes(tree);
         Eq(BindingsNodes.BakeHash, project.ContentHash, "gum binding matches the loaded bake hash");
         Eq(BindingsNodes.NodeCount, tree.NodeCount, "gum binding includes all nodes");
+        Eq(tree.Find("Card"), nodes.Card.Node, "gum binding component base id");
         Eq(tree.Find("Card.Label"), nodes.Card.Label, "gum binding nested node id");
         Eq(tree.NodeRect(tree.Find("Play")), tree.NodeRect(nodes.Play), "gum binding node rect");
         Eq(25f, tree.NodeRect(nodes.Play).Width, "gum binding node rect identifies Play");
