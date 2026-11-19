@@ -158,11 +158,14 @@ target to transparent black, so a first load never reads undefined memory. Follo
    or `.replace` to copy it. Supply premultiplied colors for translucent clears and replacement
    writes when the target will be composited.
 
-Quads and nine-slices use the raylib backend's triangle order and rounded destination borders.
+UI quads and nine-slices use the raylib backend's triangle order. Rotated commands carry an affine
+that applies to every vertex, including each nine-slice piece and the italic offsets on glyphs.
+Nine-slice destination borders round to pixels on the unrotated path. Both paths use the
+accumulated minimum paint scale for the border size.
 `Options.linear` sets the default sampler. A sprite can override it with `Sprite.filter`, and a UI
 layer can supply one optional filter per draw command through `UiLayer.filters`. Nested clips
 intersect and restore the enclosing clip. Texture, sampler, clip and pipeline changes split
-batches in paint order, as do render pass and index chunk boundaries. Bitmap glyphs point-sample single-channel coverage. SDF glyphs use bilinear
+batches in paint order, as do render pass and index chunk boundaries. Bitmap glyphs sample single-channel coverage with point filtering on unrotated nodes and bilinear filtering in rotated subtrees. SDF glyphs use bilinear
 sampling and the compositing math described in [the text contract](text.md). Outline and shadow
 lengths are interpreted in canvas pixels. Each glyph command supplies the atlas scales for effects
 and antialiasing. Rich glyph commands include the composited tint, top and bottom horizontal offsets

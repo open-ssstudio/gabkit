@@ -736,12 +736,17 @@ pub const Tree = struct {
         n.p = new;
         t.revision +%= 1;
         t.markPaint(id);
+        const pivot_changed = !schema.equal(old.pivot, new.pivot);
+        if (old.rotation != new.rotation or (new.rotation != 0 and pivot_changed)) {
+            t.markSubtreePaint(id);
+            if (n.parent) |parent| t.markInk(parent);
+        }
         if (old.visible != new.visible or old.clip != new.clip) {
             t.paint_full = true;
             t.markInk(id);
         }
         const dimensions = !schema.equal(old.size, new.size) or !schema.equal(old.min, new.min) or !schema.equal(old.max, new.max);
-        const position = old.anchor != new.anchor or !schema.equal(old.pivot, new.pivot) or
+        const position = old.anchor != new.anchor or pivot_changed or
             !schema.equal(old.offset, new.offset) or old.x_percent != new.x_percent or old.y_percent != new.y_percent;
         const flow = old.visible != new.visible or old.ignore_layout != new.ignore_layout;
         const container = !schema.equal(old.layout, new.layout) or !schema.equal(old.padding, new.padding);
@@ -1037,6 +1042,7 @@ fn assign(n: *schema.Node, prop: schema.Property, v: schema.Value) bool {
         .y_percent => n.y_percent = v.limit,
         .anchor => n.anchor = v.anchor,
         .pivot => n.pivot = v.pair,
+        .rotation => n.rotation = v.number,
         .padding => n.padding = v.pair,
         .layout => n.layout = v.layout,
         .gap => switch (n.layout) {

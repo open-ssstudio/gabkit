@@ -53,6 +53,11 @@ test "Zig host shapes text, adds twenty typed rows, picks and reads a node" {
     try title.set(.text, .{ .literal = "42" });
     const default_direction = try screen.frame();
     try std.testing.expect(default_direction.list.commands[screen.commands(title.id).?.begin].glyph.dst.x > 100);
+    try title.set(.rotation, 15);
+    const rotated = try screen.frame();
+    try std.testing.expect(!rotated.relayout);
+    try std.testing.expect(rotated.list.commands[screen.commands(title.id).?.begin].glyph.affine != null);
+    try title.set(.rotation, 0);
     try title.set(.halign, .center);
     screen.setLocale("vi", false, null);
     try screen.setTextScale(&engine, 1.1);
@@ -473,6 +478,7 @@ test "v1 blob from 392ca7a loads and renders" {
     var screen = try project.create(a, "Legacy", .{ .pixels = .{ 32, 24 }, .engine = engine.apiEngine() });
     defer screen.deinit();
     const frame = try screen.frame();
+    try std.testing.expectEqual(@as(f32, 0), project.model.nodes[0].local.rotation);
     try std.testing.expectEqualStrings("v1", project.model.nodes[0].local.text.?.str.literal);
     try std.testing.expectEqual(2, frame.list.commands.len);
     for (frame.list.commands) |cmd| try std.testing.expect(cmd == .glyph);
@@ -533,6 +539,7 @@ test "v2 blob from c36d180 loads with shrink disabled" {
     defer project.deinit();
     var labels: usize = 0;
     for (project.model.nodes) |entry| {
+        try std.testing.expectEqual(@as(f32, 0), entry.local.rotation);
         if (entry.local.text) |label| {
             labels += 1;
             try std.testing.expectEqual(null, label.shrink);
@@ -745,4 +752,58 @@ fn checkShrink(mode: ui.text_api.GlyphMode) !void {
     try expect(node.text_block.?.em < 19);
     try approx(face.lines(node.text_block.?.id)[1].bottom + 6, node.rect.h, 0.0001);
     try expect((try screen.read(row.id)).rect.h >= node.rect.h);
+}
+
+test "v3 blob from 4f5455a retains text shrink and defaults rotation" {
+    var project = try ui.Project.load(a, @embedFile("testdata/host/legacy-v3.uib"));
+    defer project.deinit();
+    try std.testing.expectEqual(@as(f32, 0), project.model.nodes[0].local.rotation);
+    try std.testing.expectEqual(@as(f32, 0.5), project.model.nodes[0].local.text.?.shrink.?.min_scale);
+}
+
+test "rotated rich text transforms glyph and icon corners and picks links" {
+    var fixture = try RichFixture.init();
+    defer fixture.deinit();
+    var screen = try fixture.project.create(a, "Rich", .{ .pixels = .{ 320, 120 }, .engine = fixture.engine.apiEngine() });
+    defer screen.deinit();
+    const label = screen.runtime.find("Label").?;
+    try screen.node(label).set(.rotation, -90);
+    const frame = try screen.frame();
+    const block = screen.runtime.nodes[screen.runtime.slot(label).?].text_block.?;
+    var lines = block.cursor(fixture.engine.apiEngine());
+    const glyphs = fixture.engine.apiEngine().glyphs(block.id);
+    const span = screen.commands(label).?;
+    var icons: usize = 0;
+    for (frame.list.commands[span.begin..span.end], glyphs, 0..) |cmd, glyph, i| {
+        const dst = block.glyphRect(glyph, lines.offset(i, .glyph_end));
+        const emitted = switch (cmd) {
+            .quad => |q| blk: {
+                icons += 1;
+                break :blk .{ q.dst, q.affine.? };
+            },
+            .glyph => |g| .{ g.dst, g.affine.? },
+            else => return error.UnexpectedCommand,
+        };
+        for ([_]f32{ 0, 1 }) |y| for ([_]f32{ 0, 1 }) |x| {
+            const shear = if (cmd == .glyph) cmd.glyph.shear[if (y == 0) 0 else 1] else 0;
+            const actual = emitted[1].point(emitted[0].x + x * emitted[0].w + shear, emitted[0].y + y * emitted[0].h);
+            const local_x = dst.x + x * dst.w + shear;
+            const local_y = dst.y + y * dst.h;
+            try std.testing.expectApproxEqAbs(@as(f32, 36) - local_y, actual[0], 0.0001);
+            try std.testing.expectApproxEqAbs(@as(f32, 4) + local_x, actual[1], 0.0001);
+        };
+    }
+    try std.testing.expectEqual(@as(usize, 1), icons);
+
+    // Move the same link into the clipping viewport by translating the rotated subtree.
+    try screen.node(label).setPaintTransform(.{ .dx = 100, .dy = -50 });
+    const cells = fixture.engine.apiEngine().linkCells(block.id);
+    for (cells) |cell| {
+        const x = block.x + (cell.left + cell.right) / 2;
+        const y = block.y + (cell.top + cell.bottom) / 2;
+        const hit = (try screen.linkAt(136 - y, x - 46)).?;
+        try std.testing.expectEqual(label, hit.node);
+        try std.testing.expectEqualStrings("details", screen.linkName(hit).?);
+    }
+    try std.testing.expect(cells.len != 0);
 }

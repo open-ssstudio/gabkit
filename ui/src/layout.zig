@@ -539,8 +539,8 @@ fn arrange(t: *Tree, id: Index, rect: draw.Rect, key: Constraint) Error!void {
     if (moved) {
         n.text_dirty = true;
         t.markInk(id);
-        // A moved clip or scale pivot changes the paint geometry of its descendants.
-        if (n.p.clip or n.paint.sx != 1 or n.paint.sy != 1) t.markSubtreePaint(id) else t.markPaint(id);
+        // A moved clip or paint pivot changes the geometry of its descendants.
+        if (n.p.clip or n.p.rotation != 0 or n.paint.sx != 1 or n.paint.sy != 1) t.markSubtreePaint(id) else t.markPaint(id);
     }
     if (!n.p.visible or n.first == null) return;
     const at: Vec = .{ rect.x + n.p.padding[0], rect.y + n.p.padding[1] };

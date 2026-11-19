@@ -19,9 +19,47 @@ pub const Color = extern struct {
     }
 };
 
-pub const Solid = struct { dst: Rect, tint: Color };
-pub const Quad = struct { texture: TextureId, src: Rect, dst: Rect, tint: Color };
-pub const NineSlice = struct { texture: TextureId, src: Rect, dst: Rect, border: f32, dst_border: f32, tint: Color };
+/// Maps unsnapped, node-relative destination vertices (in pixels) to device pixels.
+pub const Affine = struct {
+    xx: f32,
+    xy: f32,
+    yx: f32,
+    yy: f32,
+    dx: f32,
+    dy: f32,
+
+    pub fn point(m: Affine, x: f32, y: f32) [2]f32 {
+        return .{ x * m.xx + y * m.xy + m.dx, x * m.yx + y * m.yy + m.dy };
+    }
+};
+
+pub const Solid = struct { dst: Rect, tint: Color, affine: ?Affine = null };
+pub const Quad = struct { texture: TextureId, src: Rect, dst: Rect, tint: Color, affine: ?Affine = null };
+pub const NineSlice = struct {
+    texture: TextureId,
+    src: Rect,
+    dst: Rect,
+    border: f32,
+    dst_border: f32,
+    tint: Color,
+    affine: ?Affine = null,
+
+    pub fn destinationEdges(q: NineSlice) [2][4]f32 {
+        // Keep the same device border width when the local axes stretch by different amounts.
+        const stretch = if (q.affine) |m| .{ @sqrt(m.xx * m.xx + m.yx * m.yx), @sqrt(m.xy * m.xy + m.yy * m.yy) } else .{ 1, 1 };
+        return .{
+            sliceEdges(q.dst.x, q.dst.w, q.dst_border / stretch[0], q.affine == null),
+            sliceEdges(q.dst.y, q.dst.h, q.dst_border / stretch[1], q.affine == null),
+        };
+    }
+};
+
+fn sliceEdges(start: f32, extent: f32, border: f32, snapped: bool) [4]f32 {
+    const inset = @min(extent / 2, border);
+    const near = start + inset;
+    const far = start + extent - inset;
+    return .{ start, if (snapped) @floor(near + 0.5) else near, if (snapped) @floor(far + 0.5) else far, start + extent };
+}
 
 pub const Glyph = struct {
     atlas: u16,
@@ -29,6 +67,7 @@ pub const Glyph = struct {
     src: Rect,
     dst: Rect,
     tint: Color,
+    affine: ?Affine = null,
     /// Outline width is in canvas pixels.
     outline: ?Outline = null,
     shadow: ?struct { offset: [2]f32, color: Color } = null,

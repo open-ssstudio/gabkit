@@ -11,3 +11,7 @@
     },
 }
 ```
+
+
+`legacy-v3.uib` was baked with `ui-bake` from commit `4f5455a` using the same screen
+with `.str = "v3"`, `.wrap = .none` and `.shrink = .{ .min_scale = 0.5 }`.

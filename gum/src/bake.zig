@@ -146,6 +146,7 @@ const Baker = struct {
     text_scales: []const f32 = &.{},
     textures: []const []const u8 = &.{},
     out_of_memory: bool = false,
+    for_ui_import: bool = false,
 
     fn fail(b: *Baker, loc: Loc, comptime fmt: []const u8, args: anytype) void {
         const target = if (loc.inst.len != 0) loc.inst else "(element)";
@@ -261,7 +262,7 @@ const Baker = struct {
 
     fn typeOf(p: data.Prop) Ty {
         return switch (p) {
-            .X, .Y, .Width, .Height, .MinWidth, .MaxWidth, .MinHeight, .MaxHeight, .StackSpacing, .TextureWidthScale, .TextureHeightScale, .BorderScale, .CustomFrameTextureCoordinateWidth, .FontSize, .FontScale, .LineHeightMultiplier => .num,
+            .X, .Y, .Width, .Height, .MinWidth, .MaxWidth, .MinHeight, .MaxHeight, .StackSpacing, .TextureWidthScale, .TextureHeightScale, .BorderScale, .CustomFrameTextureCoordinateWidth, .FontSize, .FontScale, .LineHeightMultiplier, .Rotation => .num,
             .XUnits, .YUnits, .WidthUnits, .HeightUnits, .XOrigin, .YOrigin, .ChildrenLayout, .Red, .Green, .Blue, .Alpha, .TextureAddress, .TextureLeft, .TextureTop, .TextureWidth, .TextureHeight, .OutlineThickness, .HorizontalAlignment, .VerticalAlignment, .MaxNumberOfLines => .int,
             .IgnoredByParentSize, .ClipsChildren, .Visible, .IsBold, .IsItalic, .UseCustomFont, .UseFontSmoothing => .boolean,
             .SourceFile, .Text, .Font, .CustomFontFile, .Parent => .str,
@@ -292,7 +293,7 @@ const Baker = struct {
             // neutral-only features
             .WrapsChildren, .Wrap, .IsTilingMiddleSections, .FlipHorizontal, .FlipVertical, .IsRenderTarget, .HasDropshadow => if (v.asBool() orelse false)
                 b.fail(loc, "feature not implemented (only false is accepted)", .{}),
-            .Rotation => if ((v.asFloat() orelse 0) != 0) b.fail(loc, "rotation is not implemented", .{}),
+            .Rotation => if (!b.for_ui_import and v.asFloat().? != 0) b.fail(loc, "rotation is not implemented", .{}),
             .Blend => if (!isNeutralBlend(v)) b.fail(loc, "blend modes are not implemented", .{}),
             .TextOverflowHorizontalMode, .TextOverflowVerticalMode => if (!isZeroOrNormal(v))
                 b.fail(loc, "text overflow modes are not implemented", .{}),
@@ -529,8 +530,25 @@ pub const Options = struct {
 };
 
 pub fn bakeWith(arena: Allocator, src: project.Source, diag: *project.Diag, gumx_path: []const u8, opts: Options) Error!data.Data {
+    return bakeProject(arena, src, diag, gumx_path, opts, false);
+}
+
+/// Collects migration inputs with rotation enabled. The result is consumed by the GabKit UI importer.
+pub fn bakeForUiImport(arena: Allocator, src: project.Source, diag: *project.Diag, gumx_path: []const u8) Error!data.Data {
+    return bakeProject(arena, src, diag, gumx_path, .{}, true);
+}
+
+fn bakeProject(arena: Allocator, src: project.Source, diag: *project.Diag, gumx_path: []const u8, opts: Options, for_ui_import: bool) Error!data.Data {
     var d = try project.load(arena, src, diag, gumx_path, opts.roots);
-    var b: Baker = .{ .arena = arena, .src = src, .diag = diag, .d = &d, .text_scales = opts.text_scales, .textures = opts.textures };
+    var b: Baker = .{
+        .arena = arena,
+        .src = src,
+        .diag = diag,
+        .d = &d,
+        .text_scales = opts.text_scales,
+        .textures = opts.textures,
+        .for_ui_import = for_ui_import,
+    };
     d.elements = try b.checkStates();
     if (b.out_of_memory) return error.OutOfMemory;
     b.buildTables(&d) catch |e| switch (e) {

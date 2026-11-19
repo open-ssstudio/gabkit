@@ -98,7 +98,7 @@ const IRect = struct {
 /// `pixel * (1 / textureSize)` (raylib's DrawTexturePro divides instead, which differs in the last float bit) and the
 /// the quad is drawn as two triangles. On a minified sprite a pixel centre often lands exactly on a texel boundary, and
 /// which texel the GPU picks there depends on the last bit of the interpolated coordinate.
-fn drawSprite(tex: rl.Texture2D, src: draw.Rect, d: rl.Rectangle, c: rl.Color, shear: [2]f32) void {
+fn drawSprite(tex: rl.Texture2D, src: draw.Rect, d: rl.Rectangle, c: rl.Color, shear: [2]f32, affine: ?draw.Affine) void {
     const iw: f32 = 1.0 / @as(f32, @floatFromInt(tex.width));
     const ih: f32 = 1.0 / @as(f32, @floatFromInt(tex.height));
     const ul = src.x * iw;
@@ -113,17 +113,18 @@ fn drawSprite(tex: rl.Texture2D, src: draw.Rect, d: rl.Rectangle, c: rl.Color, s
     rl.rlBegin(rl.RL_TRIANGLES);
     rl.rlColor4ub(c.r, c.g, c.b, c.a);
     const V = struct {
-        fn at(u: f32, v: f32, x: f32, y: f32) void {
+        fn at(u: f32, v: f32, x: f32, y: f32, m: ?draw.Affine) void {
             rl.rlTexCoord2f(u, v);
-            rl.rlVertex2f(x, y);
+            const pos = if (m) |map| map.point(x, y) else .{ x, y };
+            rl.rlVertex2f(pos[0], pos[1]);
         }
     };
-    V.at(ul, vt, x0 + shear[0], y0);
-    V.at(ul, vb, x0 + shear[1], y1);
-    V.at(ur, vt, x1 + shear[0], y0);
-    V.at(ul, vb, x0 + shear[1], y1);
-    V.at(ur, vb, x1 + shear[1], y1);
-    V.at(ur, vt, x1 + shear[0], y0);
+    V.at(ul, vt, x0 + shear[0], y0, affine);
+    V.at(ul, vb, x0 + shear[1], y1, affine);
+    V.at(ur, vt, x1 + shear[0], y0, affine);
+    V.at(ul, vb, x0 + shear[1], y1, affine);
+    V.at(ur, vb, x1 + shear[1], y1, affine);
+    V.at(ur, vt, x1 + shear[0], y0, affine);
     rl.rlEnd();
     rl.rlSetTexture(0);
 }
@@ -412,7 +413,18 @@ pub const Renderer = struct {
         }
         var active: ?Sdf.Params = null;
         defer if (active != null) rl.EndShaderMode();
+        var linear_bitmap: ?rl.Texture2D = null;
+        defer if (linear_bitmap) |texture| setBitmapFilter(texture, rl.TEXTURE_FILTER_POINT);
         for (list.commands) |command| {
+            const rotated_bitmap = command == .glyph and command.glyph.mode == .bitmap and command.glyph.affine != null;
+            if (linear_bitmap) |texture| {
+                if (!rotated_bitmap or command.glyph.atlas >= r.atlases.items.len or
+                    r.atlases.items[command.glyph.atlas].id != texture.id)
+                {
+                    setBitmapFilter(texture, rl.TEXTURE_FILTER_POINT);
+                    linear_bitmap = null;
+                }
+            }
             if (command != .glyph or command.glyph.mode != .sdf) {
                 if (active != null) rl.EndShaderMode();
                 active = null;
@@ -420,11 +432,11 @@ pub const Renderer = struct {
             switch (command) {
                 .quad => |q| {
                     if (q.texture >= r.textures.len or r.textures[q.texture].id == 0) return error.BadTextureId;
-                    drawSprite(r.textures[q.texture], q.src, rect(q.dst), tint(q.tint), .{ 0, 0 });
+                    drawSprite(r.textures[q.texture], q.src, rect(q.dst), tint(q.tint), .{ 0, 0 }, q.affine);
                 },
                 .solid => |q| {
                     const white: rl.Texture2D = .{ .id = rl.rlGetTextureIdDefault(), .width = 1, .height = 1 };
-                    drawSprite(white, .{ .x = 0, .y = 0, .w = 1, .h = 1 }, rect(q.dst), tint(q.tint), .{ 0, 0 });
+                    drawSprite(white, .{ .x = 0, .y = 0, .w = 1, .h = 1 }, rect(q.dst), tint(q.tint), .{ 0, 0 }, q.affine);
                 },
                 .nine_slice => |q| {
                     if (q.texture >= r.textures.len or r.textures[q.texture].id == 0) return error.BadTextureId;
@@ -441,7 +453,11 @@ pub const Renderer = struct {
                             active = params;
                         }
                     }
-                    drawSprite(texture, g.src, rect(g.dst), tint(g.tint), g.shear);
+                    if (rotated_bitmap and linear_bitmap == null) {
+                        setBitmapFilter(texture, rl.TEXTURE_FILTER_BILINEAR);
+                        linear_bitmap = texture;
+                    }
+                    drawSprite(texture, g.src, rect(g.dst), tint(g.tint), g.shear, g.affine);
                 },
                 .scissor_push => |clip| {
                     if (depth + 1 == clips.len) return error.BadScissor;
@@ -460,22 +476,20 @@ pub const Renderer = struct {
     }
 };
 
-fn edges(start: f32, extent: f32, border: f32) [4]f32 {
-    const near = @floor(start + @min(extent / 2, border) + 0.5);
-    const far = @floor(start + extent - @min(extent / 2, border) + 0.5);
-    return .{ start, near, far, start + extent };
+fn setBitmapFilter(texture: rl.Texture2D, filter: c_int) void {
+    rl.rlDrawRenderBatchActive();
+    rl.SetTextureFilter(texture, filter);
 }
 
 fn nineSlice(texture: rl.Texture2D, q: draw.NineSlice) void {
     const sx = [4]f32{ q.src.x, q.src.x + q.border, q.src.x + q.src.w - q.border, q.src.x + q.src.w };
     const sy = [4]f32{ q.src.y, q.src.y + q.border, q.src.y + q.src.h - q.border, q.src.y + q.src.h };
-    const dx = edges(q.dst.x, q.dst.w, q.dst_border);
-    const dy = edges(q.dst.y, q.dst.h, q.dst_border);
+    const dx, const dy = q.destinationEdges();
     for (0..3) |y| for (0..3) |x| {
         const src: draw.Rect = .{ .x = sx[x], .y = sy[y], .w = sx[x + 1] - sx[x], .h = sy[y + 1] - sy[y] };
         const dst: draw.Rect = .{ .x = dx[x], .y = dy[y], .w = dx[x + 1] - dx[x], .h = dy[y + 1] - dy[y] };
         if (src.w <= 0 or src.h <= 0 or dst.w <= 0 or dst.h <= 0) continue;
-        drawSprite(texture, src, rect(dst), tint(q.tint), .{ 0, 0 });
+        drawSprite(texture, src, rect(dst), tint(q.tint), .{ 0, 0 }, q.affine);
     };
 }
 
