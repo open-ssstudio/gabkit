@@ -20,14 +20,9 @@ pub const Project = struct {
 
     /// The byte buffer and project must outlive all trees created from it.
     pub fn load(a: Allocator, bytes: []const u8) uib.ReadError!Project {
-        return loadWithLegacyRichCatalog(a, bytes, .{});
-    }
-
-    /// Supply the original bake-time catalog when loading v2 rich text with style or FX references.
-    pub fn loadWithLegacyRichCatalog(a: Allocator, bytes: []const u8, catalog: uib.RichCatalog) uib.ReadError!Project {
         var arena = std.heap.ArenaAllocator.init(a);
         errdefer arena.deinit();
-        const model = try uib.readWithLegacyRichCatalog(a, arena.allocator(), bytes, catalog);
+        const model = try uib.read(a, arena.allocator(), bytes);
         return .{ .arena = arena, .model = model, .content_hash = uib.bindingHash(bytes) };
     }
 

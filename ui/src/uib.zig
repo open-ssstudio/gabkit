@@ -5,7 +5,7 @@ const Hash = @import("gk_hash").XxHash3;
 const Allocator = std.mem.Allocator;
 
 pub const magic = "GKUI";
-pub const version: u16 = 3;
+pub const version: u16 = 2;
 const text = @import("gk_ui_text_api");
 const rich_wire = text.rich_wire;
 const header_size = 32;
@@ -230,11 +230,6 @@ fn signature(comptime T: type, comptime legacy: bool) []const u8 {
 const schema_id: u64 = blk: {
     @setEvalBranchQuota(150_000);
     break :blk Hash.hash(0, signature(RichCatalog, false) ++ signature(Model, false));
-};
-
-const v2_schema_id: u64 = blk: {
-    @setEvalBranchQuota(150_000);
-    break :blk Hash.hash(0, signature(Model, false));
 };
 
 const legacy_schema_id: u64 = blk: {
@@ -476,7 +471,7 @@ pub fn load(gpa: Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8) !Load
     errdefer gpa.free(owned.pool);
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
-    const model = try decode(gpa, arena.allocator(), bytes, &owned, .{});
+    const model = try decode(gpa, arena.allocator(), bytes, &owned);
     return .{ .arena = arena, .model = model, .pool = owned.pool };
 }
 
@@ -484,15 +479,10 @@ const WireOwnership = struct { blob: ?[]const u8, pool: []const u8 = &.{} };
 
 /// Record arrays live in `arena` and strings borrow `bytes`. Temporary memory is freed through `gpa` before returning.
 pub fn read(gpa: Allocator, arena: Allocator, bytes: []const u8) ReadError!Model {
-    return decode(gpa, arena, bytes, null, .{});
+    return decode(gpa, arena, bytes, null);
 }
 
-/// Supply the original bake-time catalog for a v2 blob, which did not store the IDs.
-pub fn readWithLegacyRichCatalog(gpa: Allocator, arena: Allocator, bytes: []const u8, catalog: RichCatalog) ReadError!Model {
-    return decode(gpa, arena, bytes, null, catalog);
-}
-
-fn decode(gpa: Allocator, arena: Allocator, bytes: []const u8, owned: ?*WireOwnership, legacy_catalog: RichCatalog) ReadError!Model {
+fn decode(gpa: Allocator, arena: Allocator, bytes: []const u8, owned: ?*WireOwnership) ReadError!Model {
     if (bytes.len < header_size or !std.mem.eql(u8, bytes[0..4], magic) or
         get(u16, bytes, 6) != header_size or
         get(u32, bytes, 16) != bytes.len)
@@ -500,7 +490,6 @@ fn decode(gpa: Allocator, arena: Allocator, bytes: []const u8, owned: ?*WireOwne
     const wire_version = get(u16, bytes, 4);
     const expected_schema = switch (wire_version) {
         1 => legacy_schema_id,
-        2 => v2_schema_id,
         version => schema_id,
         else => return error.BadUiBinary,
     };
@@ -524,11 +513,7 @@ fn decode(gpa: Allocator, arena: Allocator, bytes: []const u8, owned: ?*WireOwne
         .legacy = wire_version == 1,
     };
     errdefer r.interned.deinit(gpa);
-    r.rich_catalog = switch (wire_version) {
-        2 => .{ .styles = try arena.dupe(text.StyleId, legacy_catalog.styles), .fx = try arena.dupe(u16, legacy_catalog.fx) },
-        version => try r.value(RichCatalog),
-        else => .{},
-    };
+    if (!r.legacy) r.rich_catalog = try r.value(RichCatalog);
     if (!r.rich_catalog.ordered()) return error.BadUiBinary;
     const model = try r.value(Model);
     r.interned.deinit(gpa);
@@ -2085,6 +2070,7 @@ test "rich style and FX references require their bake-time catalog at load" {
         const bytes = try write(a, model);
         defer a.free(bytes);
         if (i == 0) {
+            try std.testing.expectEqual(@as(u16, 2), get(u16, bytes, 4));
             const loaded = try read(a, scratch, bytes);
             try std.testing.expectEqualSlices(text.StyleId, catalog.styles, loaded.rich_catalog.styles);
             try std.testing.expectEqualSlices(u16, catalog.fx, loaded.rich_catalog.fx);
