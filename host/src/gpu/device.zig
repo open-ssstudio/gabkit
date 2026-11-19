@@ -69,6 +69,10 @@ pub const Device = struct {
     }
 
     pub fn image(device: Device, width: u32, height: u32, layers: u32, format: sdl.SDL_GPUTextureFormat, usage: sdl.SDL_GPUTextureUsageFlags, array: bool) !*sdl.SDL_GPUTexture {
+        return device.imageWithLevels(width, height, layers, format, usage, array, 1);
+    }
+
+    pub fn imageWithLevels(device: Device, width: u32, height: u32, layers: u32, format: sdl.SDL_GPUTextureFormat, usage: sdl.SDL_GPUTextureUsageFlags, array: bool, levels: u32) !*sdl.SDL_GPUTexture {
         return sdl.SDL_CreateGPUTexture(device.handle, &.{
             .type = if (array) sdl.SDL_GPU_TEXTURETYPE_2D_ARRAY else sdl.SDL_GPU_TEXTURETYPE_2D,
             .format = format,
@@ -76,7 +80,7 @@ pub const Device = struct {
             .width = width,
             .height = height,
             .layer_count_or_depth = layers,
-            .num_levels = 1,
+            .num_levels = levels,
         }) orelse error.TextureCreation;
     }
 

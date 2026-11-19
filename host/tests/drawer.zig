@@ -187,6 +187,7 @@ test "renderer retries owned uploads and redraws changing UI without warm alloca
 
     try checkWarmShapedFrames(device, &target);
     try checkRuntimeTexture(&drawer, &target);
+    try checkMipmaps(&drawer, device);
     try checkOffscreenTexture(device, &target);
     try checkOffscreenAlpha(&drawer, &target);
 }
@@ -585,4 +586,49 @@ fn checkRuntimeTexture(drawer: *gpu.Drawer, target: *gpu.Offscreen) !void {
     try icon.setTexture(0);
     try screen.unregisterTexture(id);
     try std.testing.expectError(error.InvalidValue, icon.setTexture(id));
+}
+
+fn checkMipmaps(drawer: *gpu.Drawer, device: gpu.Device) !void {
+    const a = std.testing.allocator;
+    const rgba = try a.alloc(u8, 256 * 256 * 4);
+    defer a.free(rgba);
+    for (0..256) |y| for (0..256) |x| {
+        const value: u8 = if ((x + y) % 2 == 0) 0 else 255;
+        rgba[(y * 256 + x) * 4 ..][0..4].* = .{ value, value, value, 255 };
+    };
+    var target = try gpu.Offscreen.init(device, 96, 96);
+    defer target.deinit();
+    var readback: [96 * 96 * 4]u8 = undefined;
+    for ([_][2]u32{ .{ 256, 256 }, .{ 256, 1 } }) |size| {
+        const w, const h = size;
+        for ([_]bool{ false, true }) |mips| {
+            const texture = try drawer.loadRgbaWithOptions(rgba, w, h, w * 4, .{ .mips = mips });
+            defer drawer.releaseTexture(texture);
+            const sprite: gpu.Sprite = .{
+                .texture = texture,
+                .src = .{ .x = 0, .y = 0, .w = @floatFromInt(w), .h = @floatFromInt(h) },
+                .dst = .{ .x = 16, .y = 16, .w = 64, .h = 64 },
+                .tint = .{ .r = 255, .g = 255, .b = 255, .a = 255 },
+                .filter = .point,
+                .rotation = if (w == h) 0.11 else 0,
+            };
+            _ = try drawer.render(target, .{ .layers = &.{.{ .world = &.{.{ .sprite = sprite }} }} });
+            try target.readRgba(&readback);
+            var black: usize = 0;
+            var white: usize = 0;
+            for (28..68) |y| for (28..68) |x| {
+                const value = readback[(y * 96 + x) * 4];
+                if (mips) {
+                    try std.testing.expect(value == 127 or value == 128);
+                } else {
+                    try std.testing.expect(value == 0 or value == 255);
+                    if (value == 0) black += 1 else white += 1;
+                }
+            };
+            if (!mips and w == h) {
+                try std.testing.expect(black > 0);
+                try std.testing.expect(white > 0);
+            }
+        }
+    }
 }

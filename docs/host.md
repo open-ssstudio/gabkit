@@ -188,6 +188,18 @@ for synthetic italic, and the SDF weight offset. Inline icons use regular textur
 underline or strike use the white texture. When a text engine reports a uniform SDF raster em,
 the runtime uses it to keep adjacent glyphs of the same size and effects in one raylib batch.
 
+World textures can opt into mipmaps with
+`Drawer.loadRgbaWithOptions(pixels, width, height, pitch, .{ .mips = true })`. The drawer uploads
+level zero and generates the remaining levels in the same GPU submission. World sprites keep their
+point or linear filter within a level and interpolate linearly between levels. UI commands sample
+level zero, including when they share a texture with a world sprite.
+
+On Android, the SDL GPU path uses Vulkan 1.1 on Mali, including devices that also expose GLES.
+Mip generation uses linear blits on RGBA8 UNORM and requires source blit, destination blit, and
+linear sampling support for that format. The drawer sets both SDL texture usage flags,
+`SAMPLER` and `COLOR_TARGET`. SDL handles the Vulkan transfer usage. The rectangular Vulkan path
+clamps each dimension to at least one texel when generating the smaller levels.
+
 Set `Sprite.blend` or the solid command's `blend` to select straight alpha, premultiplied alpha,
 additive, additive with premultiplied input, or replacement. Premultiply both texture and tint RGB
 for premultiplied modes. Straight alpha, premultiplied alpha and both additive modes share one
