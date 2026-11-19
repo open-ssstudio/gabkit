@@ -753,7 +753,7 @@ pub const Tree = struct {
         const asset = !schema.equal(schema.property(old, .tex), schema.property(new, .tex));
         if (asset) n.texture = textureId(t.model, new);
         const texture_size = new.size.w.usesTexture() or new.size.h.usesTexture();
-        const text_changed = textChanged(old.text, new.text);
+        const text_changed = textChanged(old.text, new.text) or shrinkOutline(old) != shrinkOutline(new);
         if (text_changed) {
             t.invalidateText(n);
             t.markInk(id);
@@ -927,7 +927,10 @@ pub const Tree = struct {
             .style = n.style.?,
             .text = bytes,
             .max_width = if (style.wrap == .word) width else null,
-            .shrink = if (shrink != null and width != null) .{ .width = width.?, .min_scale = shrink.?.min_scale } else null,
+            .shrink = if (shrink != null and width != null) .{
+                .width = @max(0, width.? - 2 * shrinkOutline(n.p)),
+                .min_scale = shrink.?.min_scale,
+            } else null,
             .wrap = style.wrap,
             .max_lines = style.max_lines,
             .halign = style.halign,
@@ -970,8 +973,14 @@ pub const Tree = struct {
 
 fn shrinkForWidth(p: schema.Node) ?schema.Shrink {
     const style = p.text orelse return null;
-    if (p.size.w == .fit or (p.size.w == .aspect and p.size.h == .fit)) return null;
+    if ((p.size.w == .fit and p.max.w == null) or (p.size.w == .aspect and p.size.h == .fit)) return null;
     return style.shrink;
+}
+
+pub fn shrinkOutline(p: schema.Node) f32 {
+    if (shrinkForWidth(p) == null) return 0;
+    const outline = p.text.?.outline orelse return 0;
+    return outline.width;
 }
 
 fn textChanged(a: ?schema.Text, b: ?schema.Text) bool {

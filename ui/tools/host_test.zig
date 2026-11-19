@@ -560,6 +560,7 @@ fn checkShrink(mode: ui.text_api.GlyphMode) !void {
     defer engine.deinit();
     const style = try engine.addStyle(.{ .name = "body", .fonts = files, .size = 19, .mode = mode });
     _ = try engine.addStyle(.{ .name = "large", .fonts = files, .size = 22, .mode = mode });
+    const clamp_style = try engine.addStyle(.{ .name = "clamp", .fonts = files, .size = 38, .mode = mode });
     const face = engine.apiEngine();
     var screen = try project.create(ui_counts.allocator(), "Gold", .{ .pixels = .{ 320, 120 }, .engine = face });
     defer screen.deinit();
@@ -589,11 +590,45 @@ fn checkShrink(mode: ui.text_api.GlyphMode) !void {
     try equal(block.id, node.text_block.?.id);
     try equal(0, quiet.uploads.len);
 
+    const min_scale: f32 = 0.6;
+    const minimum = try face.layout(&.{
+        .style = clamp_style,
+        .text = "Minimum size",
+        .wrap = .none,
+        .max_width = null,
+        .shrink = .{ .width = 0, .min_scale = min_scale },
+    });
+    defer face.release(minimum.id);
+    try expect(minimum.em / 38 >= min_scale);
+    try equal(23, minimum.em);
+
     const short = "OK";
     const long = "i\nWWWWWWWWWW";
     try label.set(.text, .{ .literal = short });
     _ = try screen.frame();
     try equal(19, node.text_block.?.em);
+
+    try label.set(.w, .{ .px = 120 });
+    try label.set(.max_lines, 1);
+    try label.set(.text, .{ .literal = "Short\nExtraordinarily long inventory label" });
+    _ = try screen.frame();
+    const truncated = node.text_block.?;
+    try equal(19, truncated.em);
+    try equal(1, face.lines(truncated.id).len);
+    try expect(face.lines(truncated.id)[0].width <= 112);
+    try label.set(.max_lines, 0);
+    try label.set(.shrink, .{ .min_scale = 0.3 });
+    try label.set(.text, .{ .literal = "Gold\nWWWWWWWWWWWW" });
+    _ = try screen.frame();
+    const plain = node.text_block.?;
+    try label.set(.outline, .{ .width = 2 });
+    _ = try screen.frame();
+    const outlined = node.text_block.?;
+    try expect(outlined.em < plain.em);
+    try expect(face.lines(outlined.id)[1].width + 4 <= 112);
+    try label.set(.outline, null);
+    try label.set(.shrink, .{ .min_scale = 0.5 });
+    try label.set(.w, .fill);
 
     const full = try face.layout(&.{ .style = style, .text = long, .wrap = .none, .max_width = null });
     defer face.release(full.id);
@@ -603,7 +638,7 @@ fn checkShrink(mode: ui.text_api.GlyphMode) !void {
     _ = try screen.frame();
     const reduced = node.text_block.?;
     try equal(@floor(19 * (150 / need)), reduced.em);
-    try expect(reduced.em < 19 and reduced.em > 9);
+    try expect(reduced.em < 19 and reduced.em > 10);
     const lines = face.lines(reduced.id);
     try equal(2, lines.len);
     try expect(lines[0].width < lines[1].width and lines[1].width <= 150);
@@ -618,7 +653,7 @@ fn checkShrink(mode: ui.text_api.GlyphMode) !void {
     try spacer.set(.w, .{ .px = 140 });
     _ = try screen.frame();
     const clamped = node.text_block.?;
-    try equal(@floor(@as(f32, 19 * 0.5)), clamped.em);
+    try equal(10, clamped.em);
     try expect(face.lines(clamped.id)[1].width > 26);
     try label.set(.style, "large");
     _ = try screen.frame();
@@ -636,6 +671,29 @@ fn checkShrink(mode: ui.text_api.GlyphMode) !void {
     _ = try screen.frame();
     try equal(19, node.text_block.?.em);
     try approx(need + 8, node.rect.w, 0.0001);
+
+    try label.set(.h, .{ .fit = 0 });
+    try label.set(.max_w, 158);
+    _ = try screen.frame();
+    const capped = node.text_block.?;
+    try equal(158, node.rect.w);
+    try equal(reduced.em, capped.em);
+    try expect(face.lines(capped.id)[1].width <= 150);
+    try approx(face.lines(capped.id)[1].bottom + 6, node.rect.h, 0.0001);
+    try label.set(.max_w, 250);
+    _ = try screen.frame();
+    try equal(19, node.text_block.?.em);
+    try approx(need + 8, node.rect.w, 0.0001);
+    try label.set(.text, .{ .literal = "-" });
+    try label.set(.outline, .{ .width = 1 });
+    _ = try screen.frame();
+    try equal(19, node.text_block.?.em);
+    try label.set(.outline, .{ .width = std.math.floatMax(f32) });
+    _ = try screen.frame();
+    try equal(10, node.text_block.?.em);
+    try label.set(.outline, null);
+    try label.set(.text, .{ .literal = long });
+    try label.set(.max_w, null);
 
     try label.set(.w, .{ .px = 158 });
     try label.set(.h, .{ .fit = 0 });

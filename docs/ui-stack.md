@@ -169,7 +169,9 @@ cross axis. Imported ratios use Gum's stack budget and clamp each share individu
 Arrangement resolves parent-relative children against the measured parent without reopening its size.
 Fit text uses the incoming width after padding. Imported text sets `fit_unwrapped` for intrinsic fit width
 and uses the authored maximum width to measure height when both axes fit. Emission uses the final content box
-for text alignment and wrapping.
+for text alignment and wrapping. If a fit-width ancestor measures an unresolved parent-relative label,
+it can reserve the label's full-size height. The label uses its shrunk height once its width resolves, and
+the ancestor keeps the height it measured.
 
 **Incremental:** a node whose size does not depend on its content (fixed, parent-relative or fill on both axes) is a
 **layout boundary**. A change marks its node for measuring and climbs to the nearest boundary; only that subtree
@@ -220,14 +222,14 @@ One engine for all text, every script, English included. The U3 [text implementa
 - Enable **shrink to fit** with `.shrink = .{}` in the node's `.text` record. The default
   `min_scale` is 0.6. Use `.shrink = .{ .min_scale = 0.5 }` to change it. The patchable `.shrink`
   property accepts `null` to disable it.
-  It requires `wrap = .none` and supports explicit line breaks. When the widest line's advance exceeds
-  the content width after padding, the engine scales the font by width divided by advance, with no margin.
-  It clamps the ratio to `min_scale` in (0, 1], then floors the reduced base size to a whole device pixel
-  (at least one pixel). Rich spans use the same resulting scale. Fit height, alignment and link hit cells
-  use the resized layout. A fit width measures at the authored size and grows subject to its bounds.
-  Width derived by aspect from fit height also uses the authored size to avoid a circular measurement.
-  If an ancestor measures fit height before the label's parent-relative width resolves, it reserves
-  height at the authored size. The label measures its own fit height at the final width.
+  It requires `wrap = .none` and supports explicit line breaks. The engine measures the widest
+  retained line after `max_lines`, including the ellipsis, against the content width after padding.
+  An outline reserves its width on each side. If the text exceeds that space, the engine scales the
+  font by available width divided by advance and rounds the reduced base size down to a whole device
+  pixel. The lower bound is `ceil(authored_device_size * min_scale)`, with a minimum of one pixel.
+  Rich spans use the same resulting scale. Fit height, alignment and link hit cells use the resized
+  layout. A fit width grows at the authored size up to `max.w`, then shrinks text to the capped
+  content width. An uncapped fit width and a width derived by aspect from fit height use the authored size.
   Text that still exceeds the width at the minimum size follows the usual overflow and clipping rules.
   snkrx's C# `FitLabel` adds a margin and goes back to full size when fitting would require a scale below 0.6.
 - **Effects:** outline, shadow and glow from the SDF; in bitmap mode, outline and shadow from the rasterized glyph.

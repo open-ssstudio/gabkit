@@ -368,20 +368,17 @@ pub const Engine = struct {
         var width: f32 = undefined;
         var truncated: bool = undefined;
         while (true) {
-            const shrink = req.shrink;
-            const full_width = if (shrink != null) engine.widestLine() else 0;
             truncated = req.max_lines != 0 and engine.lines.items.len > req.max_lines;
             if (truncated) {
                 engine.lines.shrinkRetainingCapacity(req.max_lines);
                 try engine.ellipsize(ctx, &engine.lines.items[req.max_lines - 1]);
             }
             width = engine.widestLine();
-            const limit = shrink orelse break;
-            const need = @max(full_width, width);
-            if (need <= limit.width) break;
-            // Bound bitmap variants in device pixels. The clamp is applied before quantization.
-            const min_pixels = @max(1, @floor(base_pixels * limit.min_scale));
-            const target = @max(min_pixels, @floor(raster_pixels * (@as(f64, limit.width) / need)));
+            const limit = req.shrink orelse break;
+            if (width <= limit.width) break;
+            // Bound bitmap variants in device pixels without rounding below the minimum.
+            const min_pixels = @max(1, @ceil(base_pixels * limit.min_scale));
+            const target = @max(min_pixels, @floor(raster_pixels * (@as(f64, limit.width) / width)));
             if (target >= raster_pixels) break;
             raster_pixels = target;
             const size: f32 = @floatCast(target / req.scale);

@@ -37,9 +37,56 @@
                 },
             },
             .{
+                .name = "ShrinkOffCaption",
+                .size = .{ .w = 158, .h = 24 },
+                .offset = .{ 1, 52 },
+                .text = .{
+                    .str = "Shrink off",
+                    .style = "body",
+                    .halign = .center,
+                },
+            },
+            .{
+                .name = "ShrinkOnCaption",
+                .size = .{ .w = 158, .h = 24 },
+                .offset = .{ 161, 52 },
+                .text = .{
+                    .str = "Shrink on",
+                    .style = "body",
+                    .halign = .center,
+                },
+            },
+            .{
+                .name = "ShrinkOffBox",
+                .size = .{ .w = 158, .h = 32 },
+                .offset = .{ 1, 78 },
+                .clip = true,
+                .sprite = .{ .tex = "gem.png", .region = .{ 8, 0, 1, 1 }, .tint = "#434060" },
+                .children = .{
+                    .{
+                        .name = "Unshrunk",
+                        .size = .{ .h = 32 },
+                        .padding = .{ 4, 3 },
+                        .text = .{
+                            .str = .{ .rich = "<size=125%><link=details>Golden inventory</link></size>" },
+                            .style = "body",
+                            .halign = .center,
+                            .valign = .center,
+                            .wrap = .none,
+                        },
+                    },
+                },
+            },
+            .{
+                .name = "ShrinkOnBox",
+                .size = .{ .w = 158, .h = 32 },
+                .offset = .{ 161, 78 },
+                .sprite = .{ .tex = "gem.png", .region = .{ 8, 0, 1, 1 }, .tint = "#434060" },
+            },
+            .{
                 .name = "FitRow",
                 .size = .{ .w = 174, .h = .fit },
-                .offset = .{ 16, 70 },
+                .offset = .{ 145, 80 },
                 .layout = .{ .row = .{} },
                 .children = .{
                     .{
