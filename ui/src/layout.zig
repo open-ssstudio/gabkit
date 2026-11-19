@@ -636,6 +636,8 @@ fn prepareText(t: *Tree, n: *Node) Error!void {
             const align_block = !has_line_insets and (style.wrap == .none or (block.metrics.lines == 1 and spare < 0));
             const placed_text: Node.TextBlock = .{
                 .id = block.id,
+                .em = block.em,
+                .sdf_base = block.sdf_base,
                 .x = n.rect.x + pad[0] + if (align_block) inset else 0,
                 .y = n.rect.y + pad[1] + textAlignment(style.valign, available[1] - block.metrics.h),
                 .line_alignment = line_alignment,

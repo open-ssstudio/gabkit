@@ -380,7 +380,7 @@ fn addTextDemo(b: *std.Build, engine: *std.Build.Module) void {
     demo.root_module.addImport("rlgl", raylib.module("rlgl"));
     if (engine.resolved_target.?.result.os.tag == .linux) {
         demo.root_module.addIncludePath(raylib.path("src"));
-        demo.root_module.addCSourceFile(.{ .file = b.path("tools/text_demo_context.c") });
+        demo.root_module.addCSourceFile(.{ .file = b.path("render/offscreen_context.c") });
         demo.root_module.linkSystemLibrary("dl", .{});
     }
     b.step("text-demo", "Render the SDF and bitmap PNG comparison").dependOn(&b.addRunArtifact(demo).step);
@@ -429,7 +429,7 @@ fn addRenderer(b: *std.Build, ui: *std.Build.Module) ?*std.Build.Module {
     });
     if (ui.resolved_target.?.result.os.tag == .linux) {
         render.addIncludePath(raylib.path("src"));
-        render.addCSourceFile(.{ .file = b.path("tools/text_demo_context.c") });
+        render.addCSourceFile(.{ .file = b.path("render/offscreen_context.c") });
         render.linkSystemLibrary("dl", .{});
     }
     return render;

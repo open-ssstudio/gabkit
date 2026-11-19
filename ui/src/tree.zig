@@ -80,6 +80,8 @@ pub const Node = struct {
         id: text.LayoutId,
         x: f32,
         y: f32,
+        em: f32 = 0,
+        sdf_base: f32 = 0,
         line_alignment: LineAlignment = .none,
 
         pub fn glyphRect(block: TextBlock, glyph: text.Glyph, offset: f32) draw.Rect {

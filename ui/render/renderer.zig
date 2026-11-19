@@ -147,15 +147,15 @@ pub const Window = struct {
     }
 };
 
-extern fn gk_text_demo_offscreen_init() bool;
-extern fn gk_text_demo_offscreen_deinit() void;
+extern fn gk_offscreen_init() bool;
+extern fn gk_offscreen_deinit() void;
 
 pub const OffscreenContext = struct {
     headless: bool,
 
     pub fn open() error{DisplayUnavailable}!OffscreenContext {
         Window.quietLogs();
-        if (@import("builtin").os.tag == .linux and gk_text_demo_offscreen_init()) return .{ .headless = true };
+        if (@import("builtin").os.tag == .linux and gk_offscreen_init()) return .{ .headless = true };
         Window.open();
         if (!Window.isReady()) return error.DisplayUnavailable;
         return .{ .headless = false };
@@ -163,7 +163,7 @@ pub const OffscreenContext = struct {
 
     pub fn close(context: OffscreenContext) void {
         if (@import("builtin").os.tag == .linux and context.headless)
-            gk_text_demo_offscreen_deinit()
+            gk_offscreen_deinit()
         else
             Window.close();
     }
@@ -241,12 +241,14 @@ const Sdf = struct {
         if (!rl.IsShaderValid(shader) or rl.GetShaderLocation(shader, "spread") < 0) return error.SdfShaderFailed;
         var state: Sdf = .{ .shader = shader, .locations = undefined };
         for (std.enums.values(Uniform)) |field| state.locations.set(field, rl.GetShaderLocation(shader, @tagName(field)));
+        rl.rlEnableShader(shader.id);
         state.uniform(.spread, spread, rl.SHADER_UNIFORM_FLOAT);
         return state;
     }
 
     fn uniform(s: Sdf, id: Uniform, value: anytype, kind: c_int) void {
-        rl.SetShaderValue(s.shader, s.locations.get(id), &value, kind);
+        const location = s.locations.get(id);
+        if (location >= 0) rl.rlSetUniform(location, &value, kind, 1);
     }
 
     const Params = struct {
@@ -281,8 +283,9 @@ const Sdf = struct {
         }
     };
 
-    fn apply(s: Sdf, p: Params) void {
-        rl.rlDrawRenderBatchActive();
+    fn apply(s: Sdf, p: Params, begin: bool) void {
+        if (begin) rl.BeginShaderMode(s.shader) else rl.rlDrawRenderBatchActive();
+        rl.rlEnableShader(s.shader.id);
         s.uniform(.softness, p.softness, rl.SHADER_UNIFORM_FLOAT);
         s.uniform(.syntheticBold, p.bold, rl.SHADER_UNIFORM_FLOAT);
         s.uniform(.outlineWidth, p.outline, rl.SHADER_UNIFORM_FLOAT);
@@ -290,7 +293,6 @@ const Sdf = struct {
         s.uniform(.shadowOffset, p.shadow, rl.SHADER_UNIFORM_VEC2);
         s.uniform(.shadowColor, p.shadow_color, rl.SHADER_UNIFORM_VEC4);
         s.uniform(.atlasTexel, p.texel, rl.SHADER_UNIFORM_VEC2);
-        rl.BeginShaderMode(s.shader);
     }
 };
 
@@ -435,7 +437,7 @@ pub const Renderer = struct {
                         const sdf = r.sdf orelse return error.SdfShaderFailed;
                         const params = Sdf.Params.init(g, texture);
                         if (active == null or !std.meta.eql(active.?, params)) {
-                            sdf.apply(params);
+                            sdf.apply(params, active == null);
                             active = params;
                         }
                     }

@@ -40,9 +40,9 @@ pub const Map = struct {
     }
 
     pub fn resolve(map: Map, a: Allocator, name: []const u8) !Style {
-        const request = parseStyle(name);
-        const family = map.find(request.family) orelse return error.UnknownFontFamily;
-        const size = family.size orelse request.size orelse return error.MissingFontSize;
+        const gum = text.gum_style.parse(name) catch return error.UnknownFontFamily;
+        const family = map.find(styleFamily(name, gum)) orelse return error.UnknownFontFamily;
+        const size = family.size orelse if (gum) |style| style.size else return error.MissingFontSize;
         var files: std.ArrayList([]const u8) = .empty;
         errdefer files.deinit(a);
         try files.append(a, family.file);
@@ -52,10 +52,10 @@ pub const Map = struct {
             .name = name,
             .files = try files.toOwnedSlice(a),
             .size = size,
-            .weight = family.weight orelse request.weight,
+            .weight = family.weight orelse if (gum) |style| style.weight else 400,
             .static_face = family.static_face,
-            .mode = if (request.bitmap) .bitmap else family.mode,
-            .italic = request.italic,
+            .mode = if (gum != null and gum.?.bitmap) .bitmap else family.mode,
+            .italic = gum != null and gum.?.italic,
         };
     }
 };
@@ -70,39 +70,14 @@ fn appendUnique(a: Allocator, files: *std.ArrayList([]const u8), file: []const u
     try files.append(a, file);
 }
 
-const Request = struct {
-    family: []const u8,
-    size: ?f32 = null,
-    weight: f32 = 400,
-    italic: bool = false,
-    bitmap: bool = false,
-};
-
-fn parseStyle(name: []const u8) Request {
-    const fallback: Request = .{ .family = name };
-    if (std.mem.startsWith(u8, name, "gum-fnt:")) return .{ .family = name[8..] };
-    if (!std.mem.startsWith(u8, name, "gum:")) return fallback;
-    const suffix = ":noSmooth";
-    const bitmap = std.mem.endsWith(u8, name, suffix);
-    var fields = std.mem.splitBackwardsScalar(u8, name[4..if (bitmap) name.len - suffix.len else name.len], ':');
-    const posture = fields.next() orelse return fallback;
-    const weight = fields.next() orelse return fallback;
-    const outline = fields.next() orelse return fallback;
-    const size = fields.next() orelse return fallback;
-    if (outline.len == 0 or outline[0] != 'o') return fallback;
-    const px = std.fmt.parseFloat(f32, size) catch return fallback;
-    if (!positive(px)) return fallback;
-    return .{
-        .family = fields.rest(),
-        .size = px,
-        .weight = if (std.mem.eql(u8, weight, "bold")) 700 else 400,
-        .italic = std.mem.eql(u8, posture, "italic"),
-        .bitmap = bitmap,
-    };
+fn styleFamily(name: []const u8, gum: ?text.gum_style.Style) []const u8 {
+    if (gum) |style| return style.family;
+    if (std.mem.startsWith(u8, name, "gum-fnt:")) return name[8..];
+    return name;
 }
 
 pub fn familyName(style: []const u8) []const u8 {
-    return parseStyle(style).family;
+    return styleFamily(style, text.gum_style.parse(style) catch null);
 }
 
 pub const Style = struct {

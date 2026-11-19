@@ -6,6 +6,7 @@
 //! to pick raster detail (bitmap mode) and SDF spread, never to change the measured canvas size.
 
 const std = @import("std");
+pub const gum_style = @import("gum_style.zig");
 pub const rich = @import("text/rich.zig");
 pub const rich_wire = @import("text/rich_wire.zig");
 
@@ -98,6 +99,8 @@ pub const Layout = struct {
     direction: ?Direction = null,
     /// Scaled base style size in canvas pixels, or zero if the engine does not supply it.
     em: f32 = 0,
+    /// Uniform SDF raster em in atlas texels. Zero leaves the scale to each quad's rectangles.
+    sdf_base: f32 = 0,
 };
 
 pub const Line = struct {

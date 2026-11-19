@@ -5,8 +5,8 @@ const rl = @import("raylib");
 const gl = @import("rlgl");
 const samples = @import("text_demo_samples.zig");
 
-extern fn gk_text_demo_offscreen_init() bool;
-extern fn gk_text_demo_offscreen_deinit() void;
+extern fn gk_offscreen_init() bool;
+extern fn gk_offscreen_deinit() void;
 
 const directory = "artifacts/u3-demo";
 const rich_directory = "artifacts/u3b-fix";
@@ -29,13 +29,13 @@ pub fn main(init: std.process.Init) !void {
     try cwd.createDirPath(init.io, directory);
     try cwd.createDirPath(init.io, rich_directory);
     rl.SetTraceLogLevel(rl.LOG_WARNING);
-    const offscreen = builtin.os.tag == .linux and gk_text_demo_offscreen_init();
+    const offscreen = builtin.os.tag == .linux and gk_offscreen_init();
     if (!offscreen) {
         rl.SetConfigFlags(rl.FLAG_WINDOW_HIDDEN);
         rl.InitWindow(64, 64, "GabKit U3 text demo");
         if (!rl.IsWindowReady()) return error.NoGraphicsContext;
     }
-    defer if (offscreen) gk_text_demo_offscreen_deinit() else rl.CloseWindow();
+    defer if (offscreen) gk_offscreen_deinit() else rl.CloseWindow();
 
     const fragment = try cwd.readFileAlloc(init.io, "render/shaders/sdf.fs", a, .limited(16 << 10));
     defer a.free(fragment);

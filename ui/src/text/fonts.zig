@@ -57,32 +57,6 @@ pub const Resolved = struct {
     features: []const c.hb_feature_t,
 };
 
-pub fn parseStyle(name: []const u8) api.Error!struct {
-    path: []const u8,
-    size: f32,
-    effects: Effects,
-    weight: f32,
-    italic: bool,
-} {
-    if (!std.mem.startsWith(u8, name, "gum:")) return error.UnknownStyle;
-    var fields = std.mem.splitBackwardsScalar(u8, name[4..], ':');
-    const posture = fields.next() orelse return error.UnknownStyle;
-    const weight = fields.next() orelse return error.UnknownStyle;
-    const outline = fields.next() orelse return error.UnknownStyle;
-    const size = fields.next() orelse return error.UnknownStyle;
-    const path = fields.rest();
-    if (path.len == 0 or outline.len < 2 or outline[0] != 'o') return error.UnknownStyle;
-    const px = std.fmt.parseInt(u16, size, 10) catch return error.UnknownStyle;
-    if (px == 0) return error.UnknownStyle;
-    return .{
-        .path = path,
-        .size = @floatFromInt(px),
-        .effects = .{ .outline = @floatFromInt(std.fmt.parseInt(u16, outline[1..], 10) catch return error.UnknownStyle) },
-        .weight = if (std.mem.eql(u8, weight, "bold")) 700 else if (std.mem.eql(u8, weight, "regular")) 400 else return error.UnknownStyle,
-        .italic = if (std.mem.eql(u8, posture, "italic")) true else if (std.mem.eql(u8, posture, "upright")) false else return error.UnknownStyle,
-    };
-}
-
 const FontMemory = union(enum) {
     map: Io.File.MemoryMap,
     region: []u8,
@@ -348,10 +322,10 @@ pub const Fonts = struct {
 
     pub fn resolveStyle(fonts: *Fonts, name: []const u8) api.Error!api.StyleId {
         if (fonts.names.get(name)) |id| return id;
-        const imported = try parseStyle(name);
+        const imported = (api.gum_style.parse(name) catch return error.UnknownStyle) orelse return error.UnknownStyle;
         var files: std.ArrayList(provider.File) = .empty;
         defer files.deinit(fonts.a);
-        if (!std.mem.eql(u8, imported.path, "Default")) try files.append(fonts.a, .{ .path = imported.path });
+        if (!std.mem.eql(u8, imported.family, "Default")) try files.append(fonts.a, .{ .path = imported.family });
         try files.appendSlice(fonts.a, fonts.defaults);
         return fonts.add(.{
             .name = name,
@@ -359,7 +333,8 @@ pub const Fonts = struct {
             .size = imported.size,
             .weight = imported.weight,
             .italic = imported.italic,
-            .effects = imported.effects,
+            .mode = if (imported.bitmap) .bitmap else .sdf,
+            .effects = .{ .outline = imported.outline },
         });
     }
 

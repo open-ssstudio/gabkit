@@ -72,7 +72,9 @@ filter and clip without reordering commands. Bitmap glyphs point-sample single-c
 bilinear sampling and the compositing math described in [the text contract](text.md). Outline and shadow lengths
 are interpreted in canvas pixels. Each glyph command supplies the atlas scales for effects and antialiasing. Rich glyph commands include
 the composited tint, top and bottom horizontal offsets for synthetic italic, and the SDF weight offset.
-Inline icons use regular texture quads and underline or strike use the white texture.
+Inline icons use regular texture quads and underline or strike use the white texture. When a text engine
+reports a uniform SDF raster em, the runtime uses it to keep adjacent glyphs of the same size and
+effects in one raylib batch.
 
 The drawer creates one R8 array per glyph mode on first use. Page IDs map to stable array layers, and
 a smaller bitmap page occupies the top left of its layer. The layer counts in the options are initial

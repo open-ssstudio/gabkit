@@ -314,3 +314,32 @@ test "baked and localized rich labels, link hit cells, and allocation-free runti
     try std.testing.expectEqual(engine_bytes, engine_counts.allocated_bytes);
     std.debug.print("Rich UI, 64 frames: 0 UI allocations, 0 text engine allocations, 0 glyph uploads\n", .{});
 }
+
+test "Gum names resolve the same attributes in the font map and text engine" {
+    const map: ui.fonts.Map = .{ .families = &.{.{ .name = "Default", .file = "NotoSans.ttf.zst" }} };
+    var engine = try shaped.Engine.init(a, .failing, .{});
+    defer engine.deinit();
+    for ([_][]const u8{
+        "gum:Default:52:o2:bold:italic",
+        "gum:Default:24:o0:regular:upright",
+        "gum:Default:12.5:o0:regular:upright:noSmooth",
+    }) |name| {
+        const mapped = try map.resolve(a, name);
+        defer a.free(mapped.files);
+        const style = engine.styleSpec(try engine.apiEngine().style(name)).?;
+        try std.testing.expectEqualStrings("Default", ui.fonts.familyName(name));
+        try std.testing.expectEqual(mapped.size, style.size);
+        try std.testing.expectEqual(mapped.weight, style.weight);
+        try std.testing.expectEqual(mapped.italic, style.italic);
+        try std.testing.expectEqual(mapped.mode, style.mode);
+    }
+    for ([_][]const u8{
+        "gum:noSmooth",
+        "gum:Default:12:oX:regular:upright",
+        "gum:Default:0:o1:regular:upright",
+        "gum:Default:12:o1:normal:upright",
+    }) |name| {
+        try std.testing.expectError(error.UnknownFontFamily, map.resolve(a, name));
+        try std.testing.expectError(error.UnknownStyle, engine.apiEngine().style(name));
+    }
+}

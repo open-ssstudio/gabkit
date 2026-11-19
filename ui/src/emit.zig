@@ -1,5 +1,6 @@
 //! Emit a cached, flat display list. A patch uses the same node emitter as a rebuild.
 const std = @import("std");
+const text = @import("gk_ui_text_api");
 const draw = @import("draw.zig");
 const layout = @import("layout.zig");
 const tree = @import("tree.zig");
@@ -60,7 +61,8 @@ fn own(t: *Tree, n: *Node, map: Paint, a: Allocator, commands: *std.ArrayList(dr
             const dst = map.rect(t, rect);
             var tint = node_tint;
             var shear: [2]f32 = @splat(0);
-            var sdf_bold: f32 = 0;
+            var bold: f32 = 0;
+            var em = block.em;
             if (rich.len != 0) {
                 const attrs = rich[index];
                 tint = .{
@@ -88,9 +90,20 @@ fn own(t: *Tree, n: *Node, map: Paint, a: Allocator, commands: *std.ArrayList(dr
                 }
                 const slope = attrs.slant * @as(f32, @floatCast(map.sx * t.scale));
                 shear = .{ slope * (attrs.baseline - g.dst.y), slope * (attrs.baseline - g.dst.y - g.dst.h) };
-                sdf_bold = attrs.bold * (@import("gk_ui_text_api").sdf_px / 2.0);
+                bold = attrs.bold;
+                if (attrs.em > 0) em = attrs.em;
             }
-            const texels = if (g.mode == .sdf and g.dst.h > 0) g.src.h / g.dst.h else 1;
+            // Use the common em size so equal SDF styles produce identical parameters.
+            const texels = if (g.mode != .sdf or g.dst.h <= 0)
+                1
+            else if (block.sdf_base > 0 and em > 0)
+                block.sdf_base / em
+            else
+                g.src.h / g.dst.h;
+            const sdf_bold = if (bold == 0 or g.mode != .sdf) 0 else blk: {
+                const raster_em = if (block.sdf_base > 0) block.sdf_base else if (em > 0) texels * em else text.sdf_px;
+                break :blk bold * (raster_em / 2);
+            };
             commands.appendAssumeCapacity(.{ .glyph = .{
                 .atlas = g.atlas,
                 .mode = g.mode,

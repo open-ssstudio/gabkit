@@ -412,7 +412,7 @@ pub const Engine = struct {
                 .link_end = owned.links.items.len,
             });
         }
-        return .{ .id = id, .em = size, .direction = if (engine.lines.items.len != 0) engine.lines.items[0].dir else ctx.direction, .metrics = .{
+        return .{ .id = id, .em = size, .sdf_base = font.sdf_px, .direction = if (engine.lines.items.len != 0) engine.lines.items[0].dir else ctx.direction, .metrics = .{
             .w = width,
             .h = if (req.rich != null) height else @as(f32, @floatFromInt(engine.lines.items.len)) * line_height,
             .baseline = first_baseline,
