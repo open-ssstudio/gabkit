@@ -68,8 +68,9 @@ for a field. The optional IME area uses SDL window coordinates. Committed text a
    their destination center after applying per-axis scale. Solid quads use a reusable white texture.
 4. For screenshots, call `Drawer.render` with a same-device RGBA8 `Offscreen`. `readRgba` takes a caller-owned
    slice and waits on a fence. `writePng` makes an opaque PNG for comparison with `ui-shot`.
-   Use a `.offscreen` layer to switch to and clear a separate same-device target mid-frame.
-   Following layers use that target's pixel coordinates. Use `.main` to resume the primary target
+   An `.offscreen` layer switches to a separate same-device target mid-frame. It clears to opaque
+   black by default. Set `clear = null` to load its existing contents. Following layers use that
+   target's pixel coordinates. Use `.main` to resume the primary target
    and preserve earlier primary layers. The first primary pass applies `Frame.clear`.
    `Offscreen.asTexture()` borrows a color attachment for sprites in a later pass on the same
    device. Keep the offscreen alive and release it with `Offscreen.deinit`. Each pass stores
@@ -115,8 +116,9 @@ the drawer returns `error.AtlasCapacity` with a diagnostic in `SDL_GetError()`; 
 the larger array, it returns `error.TextureCreation`. Treat both as fatal configuration errors: raise or
 lower the cap, or use fewer or smaller pages.
 The drawer retains valid uploads from that snapshot. Use one text engine per drawer per frame,
-shared by every text layer. Atlas IDs are engine-local. Glyphs from another engine whose atlas ID
-is missing fail with `error.BadAtlasId`. Give a separate engine its own drawer and atlas uploads.
+shared by every text layer. Glyph commands carry engine-local atlas IDs. A glyph from another
+engine returns `error.BadAtlasId` for a missing ID and may sample the wrong glyph if the ID
+collides. Give each engine its own drawer and atlas uploads.
 
 The three fenced slots each hold vertex staging and a device vertex buffer. The atlas uses one
 fixed-size GPU upload buffer and a retained CPU queue for retrying snapshots. Set `upload_bytes` to

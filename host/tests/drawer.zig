@@ -522,7 +522,16 @@ fn checkOffscreenAlpha(drawer: *gpu.Drawer, target: *gpu.Offscreen) !void {
     }
     var pixels: [32 * 32 * 4]u8 = undefined;
     try target.readRgba(&pixels);
+    const composited = pixels;
     for (0..2) |y| for (0..2) |x| {
         try std.testing.expectEqualSlices(u8, &.{ 128, 0, 127, 255 }, pixels[(y * 32 + x) * 4 ..][0..4]);
     };
+
+    _ = try drawer.render(target.*, .{ .clear = blue, .layers = &.{
+        .{ .offscreen = .{ .target = low, .clear = null } },
+        .main,
+        .{ .world = &.{sprite} },
+    } });
+    try target.readRgba(&pixels);
+    try std.testing.expectEqualSlices(u8, &composited, &pixels);
 }

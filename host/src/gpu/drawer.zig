@@ -58,8 +58,8 @@ pub const UiLayer = struct {
 pub const Layer = union(enum) {
     ui: UiLayer,
     world: []const World,
-    /// Switch to this target and clear it. Following layers use its pixel coordinates.
-    offscreen: struct { target: Offscreen, clear: draw.Color = black },
+    /// Switch to this target. Null loads its existing contents. Later layers use its pixel coordinates.
+    offscreen: struct { target: Offscreen, clear: ?draw.Color = black },
     /// Resume drawing to the primary target, preserving earlier primary layers.
     main,
 };
