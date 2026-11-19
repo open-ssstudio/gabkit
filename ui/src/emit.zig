@@ -10,61 +10,9 @@ const Node = tree.Node;
 const Index = tree.Index;
 pub const Error = layout.Error || Allocator.Error;
 
-pub const Paint = struct {
-    sx: f64 = 1,
-    sy: f64 = 1,
-    dx: f64 = 0,
-    dy: f64 = 0,
-    border: f64 = 1,
-
-    pub fn compose(parent: Paint, n: *const Node) Paint {
-        const p = n.paint;
-        const dx = @as(f64, p.dx) + n.position_offset[0];
-        const dy = @as(f64, p.dy) + n.position_offset[1];
-        if (p.sx == 1 and p.sy == 1 and dx == 0 and dy == 0) return parent;
-        const pivot_x = @as(f64, n.rect.x) + @as(f64, p.px) * n.rect.w;
-        const pivot_y = @as(f64, n.rect.y) + @as(f64, p.py) * n.rect.h;
-        return .{
-            .sx = parent.sx * p.sx,
-            .sy = parent.sy * p.sy,
-            .dx = parent.dx + parent.sx * (pivot_x * (1 - @as(f64, p.sx)) + dx),
-            .dy = parent.dy + parent.sy * (pivot_y * (1 - @as(f64, p.sy)) + dy),
-            .border = parent.border * @min(@as(f64, p.sx), p.sy),
-        };
-    }
-
-    pub fn canvasRect(map: Paint, r: draw.Rect) draw.Rect {
-        return .{
-            .x = @floatCast(@as(f64, r.x) * map.sx + map.dx),
-            .y = @floatCast(@as(f64, r.y) * map.sy + map.dy),
-            .w = @floatCast(@as(f64, r.w) * map.sx),
-            .h = @floatCast(@as(f64, r.h) * map.sy),
-        };
-    }
-
-    pub fn rect(map: Paint, t: *const Tree, r: draw.Rect) draw.Rect {
-        const offset = layout.origin(t);
-        const x = @as(f64, r.x) * map.sx + map.dx;
-        const y = @as(f64, r.y) * map.sy + map.dy;
-        const left = snap(x * t.scale + offset[0]);
-        const top = snap(y * t.scale + offset[1]);
-        const right = snap((x + @as(f64, r.w) * map.sx) * t.scale + offset[0]);
-        const bottom = snap((y + @as(f64, r.h) * map.sy) * t.scale + offset[1]);
-        return .{ .x = left, .y = top, .w = right - left, .h = bottom - top };
-    }
-};
-
-fn snap(value: f64) f32 {
-    return @floatCast(@floor(value + 0.5));
-}
-
-fn alignment(value: anytype, spare: f32) f32 {
-    return switch (value) {
-        .start => 0,
-        .center => spare / 2,
-        .end => spare,
-    };
-}
+const paint = @import("paint.zig");
+pub const Paint = paint.Paint;
+pub const PaintScope = paint.Scope;
 
 fn fi(value: u32) f32 {
     return @floatFromInt(value);
@@ -95,23 +43,8 @@ fn own(t: *Tree, n: *Node, map: Paint, a: Allocator, commands: *std.ArrayList(dr
         }
     }
     if (n.p.text) |style| {
-        const pad = n.p.padding;
-        const width = @max(0, n.rect.w - 2 * pad[0]);
-        const height = @max(0, n.rect.h - 2 * pad[1]);
-        const wrap_width = if (n.fit_text_width) |measured| blk: {
-            // Padding addition and subtraction can round a fitted width down by a few ULPs.
-            const epsilon = 2 * std.math.floatEps(f32) * @max(measured, 2 * pad[0]);
-            break :blk if (@abs(measured - width) <= epsilon) measured else width;
-        } else width;
-        const block = try t.textLayout(n, wrap_width) orelse return;
+        const block = n.text_block orelse return;
         const tint = draw.Color.parse(style.tint, n.p.alpha).?;
-        const spare = width - block.metrics.w;
-        const start = alignment(style.halign, spare);
-        const inset = if (t.view.?.rtl) spare - start else start;
-        // Wrapped lines are aligned by the engine, which clamps overflow insets to zero.
-        const align_block = style.wrap == .none or (block.metrics.lines == 1 and spare < 0);
-        const left = n.rect.x + pad[0] + if (align_block) inset else 0;
-        const top = n.rect.y + pad[1] + alignment(style.valign, height - block.metrics.h);
         const outline: ?draw.Glyph.Outline = if (style.outline) |effect| .{
             .width = effect.width,
             .color = .{ .r = effect.color[0], .g = effect.color[1], .b = effect.color[2], .a = n.p.alpha },
@@ -120,7 +53,7 @@ fn own(t: *Tree, n: *Node, map: Paint, a: Allocator, commands: *std.ArrayList(dr
         try commands.ensureUnusedCapacity(a, glyphs.len);
         const device_scale: f32 = @floatCast(@min(map.sx, map.sy) * t.scale);
         for (glyphs) |g| {
-            const rect: draw.Rect = .{ .x = left + g.dst.x, .y = top + g.dst.y, .w = g.dst.w, .h = g.dst.h };
+            const rect = block.glyphRect(g);
             const texels = if (g.mode == .sdf and g.dst.h > 0) g.src.h / g.dst.h else 1;
             commands.appendAssumeCapacity(.{ .glyph = .{
                 .atlas = g.atlas,
@@ -228,8 +161,11 @@ pub const Cache = struct {
         var span: Span = .{ .begin = std.math.maxInt(u32), .end = 0 };
         for (t.paint_dirty.items) |index| {
             const n = &t.nodes[index];
-            const scope = patchScope(t, n.parent) orelse continue;
-            if (!try c.patchNode(t, index, scope, n.paint_subtree, &span)) return null;
+            switch (patchScope(t, n.parent)) {
+                .rebuild => return null,
+                .covered => {},
+                .active => |scope| if (!try c.patchNode(t, index, scope, n.paint_subtree, &span)) return null,
+            }
         }
         return if (span.begin < span.end) span else .{ .begin = 0, .end = 0 };
     }
@@ -264,45 +200,23 @@ pub const Cache = struct {
     }
 };
 
-pub const PaintScope = struct {
-    map: Paint = .{},
-    clip: ?draw.Rect = null,
-
-    pub fn enter(scope: PaintScope, t: *const Tree, n: *const Node) ?PaintedNode {
-        if (!n.p.visible) return null;
-        const map = scope.map.compose(n);
-        const bounds = map.rect(t, n.rect);
-        if (scope.clip) |clip| {
-            if (clip.w <= 0 or clip.h <= 0 or
-                bounds.x >= clip.x + clip.w or bounds.x + bounds.w <= clip.x or
-                bounds.y >= clip.y + clip.h or bounds.y + bounds.h <= clip.y) return null;
-        }
-        return .{ .map = map, .bounds = bounds };
-    }
-};
-
-const PaintedNode = struct {
-    map: Paint,
-    bounds: draw.Rect,
-
-    pub fn childScope(p: PaintedNode, clip: ?draw.Rect, clips: bool) PaintScope {
-        if (!clips) return .{ .map = p.map, .clip = clip };
-        const parent = clip orelse return .{ .map = p.map, .clip = p.bounds };
-        const left = @max(parent.x, p.bounds.x);
-        const top = @max(parent.y, p.bounds.y);
-        const right = @min(parent.x + parent.w, p.bounds.x + p.bounds.w);
-        const bottom = @min(parent.y + parent.h, p.bounds.y + p.bounds.h);
-        return .{ .map = p.map, .clip = .{ .x = left, .y = top, .w = right - left, .h = bottom - top } };
-    }
-};
-
-fn patchScope(t: *const Tree, ancestor: ?Index) ?PaintScope {
-    const index = ancestor orelse return .{};
-    const n = &t.nodes[index];
-    if (n.paint_subtree) return null;
-    const scope = patchScope(t, n.parent) orelse return null;
-    const painted = scope.enter(t, n) orelse return null;
-    return painted.childScope(scope.clip, n.p.clip);
+fn patchScope(t: *Tree, ancestor: ?Index) paint.PatchScope {
+    const n = &t.nodes[ancestor orelse return .{ .active = .{} }];
+    if (n.patch_revision == t.revision) return n.patch_scope;
+    n.patch_scope = switch (patchScope(t, n.parent)) {
+        .rebuild => .rebuild,
+        .covered => .covered,
+        .active => |scope| blk: {
+            const entered = scope.enter(t, n);
+            // Descendants of a previously skipped node have no current command ranges.
+            if ((entered == null) != n.paint_skipped) break :blk .rebuild;
+            const p = entered orelse break :blk .covered;
+            if (n.paint_subtree) break :blk .covered;
+            break :blk .{ .active = p.childScope(scope.clip, n.p.clip) };
+        },
+    };
+    n.patch_revision = t.revision;
+    return n.patch_scope;
 }
 
 const Geometry = struct { map: Paint, visible: bool };

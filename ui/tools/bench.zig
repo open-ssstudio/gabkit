@@ -99,25 +99,51 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
     _ = try large_rows.frame();
     _ = try screen.frame();
 
-    var bench: Bench = .{ .screen = &screen, .list = &rows, .large_list = &large_rows, .target = target, .ids = ids };
+    var bench: Bench = .{
+        .screen = &screen,
+        .list = &rows,
+        .large_list = &large_rows,
+        .target = target,
+        .ids = ids,
+        .scroll_distance = @max(0, (try large_rows.read(1)).rect.h - (try large_rows.read(0)).rect.h),
+    };
     try out.print("{s}, {d} frames per sample, 7 samples, ReleaseFast\n", .{ args[1], frames });
     try out.writeAll("List workloads: 11 nodes per row, default cap for 50 rows, 5502-node cap for 500 rows\n");
     for (std.enums.values(Bench.Case)) |case| {
-        for (0..64) |i| try bench.step(case, i);
+        const full_scroll = case == .scroll_500_full;
+        const sample_frames = if (full_scroll) Bench.full_scroll_frames else frames;
+        const scroll_cache = if (bench.scrollList(case)) |scrolled| &scrolled.cache else null;
+        for (0..if (full_scroll) sample_frames else 64) |i| try bench.step(case, i);
+        const patches_before = if (scroll_cache) |cache| cache.patches else 0;
+        const rebuilds_before = if (scroll_cache) |cache| cache.rebuilds else 0;
         var elapsed: [7]f64 = undefined;
         var growth: usize = 0;
-        for (&elapsed) |*result| {
+        bench.uploads = 0;
+        for (&elapsed, 0..) |*result, sample| {
             count.growth = 0;
             const start = Io.Timestamp.now(io, .awake);
-            for (0..frames) |i| try bench.step(case, i);
+            for (0..sample_frames) |i| try bench.step(case, i);
             const ns: f64 = @floatFromInt(start.durationTo(Io.Timestamp.now(io, .awake)).toNanoseconds());
-            result.* = ns / @as(f64, @floatFromInt(frames)) / 1000;
+            result.* = ns / @as(f64, @floatFromInt(sample_frames)) / 1000;
             growth += count.growth;
+            if (full_scroll and sample == 0) {
+                try out.print("500-row second end-to-end scroll ({d} frames): {d} bytes, {d} uploads\n", .{
+                    sample_frames, count.growth, bench.uploads,
+                });
+            }
         }
         std.mem.sort(f64, &elapsed, {}, std.sort.asc(f64));
-        try out.print("{s}: {d:.3} us/frame, {d:.3} bytes/frame ({d} counted bytes)\n", .{
-            @tagName(case), elapsed[elapsed.len / 2], @as(f64, @floatFromInt(growth)) / @as(f64, @floatFromInt(frames * elapsed.len)), growth,
+        try out.print("{s}: {d:.3} us/frame, {d:.3} bytes/frame ({d} counted bytes)", .{
+            @tagName(case),                                                                         elapsed[elapsed.len / 2],
+            @as(f64, @floatFromInt(growth)) / @as(f64, @floatFromInt(sample_frames * elapsed.len)), growth,
         });
+        if (scroll_cache) |cache| {
+            try out.print(", {d} patches, {d} rebuilds, {d} uploads", .{
+                cache.patches - patches_before, cache.rebuilds - rebuilds_before, bench.uploads,
+            });
+        }
+        try out.writeByte('\n');
+        if (full_scroll and (growth != 0 or bench.uploads != 0)) return error.WarmScrollGrowth;
     }
     return 0;
 }
@@ -128,8 +154,19 @@ const Bench = struct {
     large_list: *ui.Screen,
     target: ui.host.Id,
     ids: [50]ui.host.Id,
+    scroll_distance: f32,
+    uploads: usize = 0,
 
-    const Case = enum { text_change, scroll_50_rows, scroll_500_rows, rebuild_50_rows, paint_transform };
+    const full_scroll_frames = 501;
+    const Case = enum { text_change, scroll_50_rows, scroll_500_rows, scroll_500_full, rebuild_50_rows, paint_transform };
+
+    fn scrollList(b: *Bench, case: Case) ?*ui.Screen {
+        return switch (case) {
+            .scroll_50_rows => b.list,
+            .scroll_500_rows, .scroll_500_full => b.large_list,
+            else => null,
+        };
+    }
 
     fn step(b: *Bench, case: Case, i: usize) !void {
         const phase: f32 = @floatFromInt(i % 32);
@@ -140,11 +177,16 @@ const Bench = struct {
                 try b.screen.node(b.target).set(.text, .{ .literal = bytes });
                 std.mem.doNotOptimizeAway((try b.screen.frame()).list.commands.len);
             },
-            .scroll_50_rows, .scroll_500_rows => {
-                const list = if (case == .scroll_50_rows) b.list else b.large_list;
-                try list.node(1).setPositionOffset(.{ 0, -phase });
+            .scroll_50_rows, .scroll_500_rows, .scroll_500_full => {
+                const list = b.scrollList(case).?;
+                const offset = if (case == .scroll_500_full)
+                    b.scroll_distance * (@as(f32, @floatFromInt(i)) / (full_scroll_frames - 1))
+                else
+                    phase;
+                try list.node(1).setPositionOffset(.{ 0, -offset });
                 const frame = try list.frame();
                 if (frame.relayout) return error.ScrollRelayout;
+                b.uploads += frame.uploads.len;
                 std.mem.doNotOptimizeAway(frame.list.commands.len);
             },
             .rebuild_50_rows => {

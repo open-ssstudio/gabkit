@@ -191,6 +191,7 @@ test "nested fit resolves against incoming width and keeps final parent-relative
 
 const TextProbe = struct {
     last_width: ?f32 = null,
+    mode: text.GlyphMode = .bitmap,
     slots: [64]Slot = @splat(.{}),
     created: u32 = 0,
     released: u32 = 0,
@@ -232,11 +233,12 @@ const TextProbe = struct {
         slot.len = req.text.len;
         for (slot.glyphs[0..slot.len], 0..) |*glyph, character| {
             const offset = @as(f32, @floatFromInt(character)) * char_width;
+            const padding: f32 = if (p.mode == .sdf) 3 else 0;
             glyph.* = .{
                 .atlas = 0,
-                .mode = .bitmap,
+                .mode = p.mode,
                 .src = .{ .x = 0, .y = 0, .w = 8, .h = 8 },
-                .dst = .{ .x = @mod(offset, width), .y = @floor(offset / width) * 12, .w = char_width, .h = 8 },
+                .dst = .{ .x = @mod(offset, width) - padding, .y = @floor(offset / width) * 12, .w = char_width + 2 * padding, .h = 8 },
             };
         }
         return .{ .id = slot.id.?, .metrics = .{
@@ -469,10 +471,6 @@ test "twin matches full layout and draw lists over random writes" {
             const stack = check.incremental.find("Stack").?;
             if (!check.incremental.nodes[stack].p.visible) try check.apply(stack, 3, rng);
             if (!check.incremental.nodes[label].p.visible) try check.apply(label, 3, rng);
-            for ([_]tree.Id{ 0, stack }) |id| {
-                try check.incremental.set(id, .clip, false);
-                try check.reference.set(id, .clip, false);
-            }
             try check.apply(label, 39, rng);
             const layouts_before_locale = probe.created;
             try check.apply(label, 40, rng);
@@ -1269,13 +1267,10 @@ test "scroll patches visible nodes and culls subtrees consistently with picking"
     defer pair.deinit();
     try pair.check();
     const t = &pair.incremental;
-    try testing.expectEqual(@as(usize, 5), pair.cache.commands.items.len);
-    const culled = emit.commandNode(t, 5);
-    try testing.expectEqual(culled.cmd_begin, culled.cmd_end);
-    // The overflow child would overlap both clips if its parent were traversed.
-    try testing.expectEqual(@as(?tree.Id, 2), hit.hitTest(t, 5, 27, null));
+    try testing.expectEqual(@as(usize, 6), pair.cache.commands.items.len);
+    try testing.expectEqual(@as(?tree.Id, 5), hit.hitTest(t, 5, 27, null));
 
-    for ([_]f32{ -2, -12, 0 }) |offset| {
+    for ([_]f32{ -2, -12, 6, 0 }) |offset| {
         try t.setPositionOffset(2, .{ 0, offset });
         try pair.reference.setPositionOffset(2, .{ 0, offset });
         try testing.expect(!try layout.ensure(t, pair.view));
@@ -1284,14 +1279,173 @@ test "scroll patches visible nodes and culls subtrees consistently with picking"
         try pair.reference.set(3, .alpha, 170);
         _ = try layout.ensure(t, pair.view);
         const frame = try pair.cache.get(t);
-        if (offset == -2) try testing.expectEqual(emit.Cache.Span{ .begin = 2, .end = 3 }, frame.patched.?);
-        if (offset == -12) {
-            try testing.expectEqual(@as(usize, 6), frame.list.commands.len);
-            try testing.expectEqual(@as(?tree.Id, 5), hit.hitTest(t, 5, 15, null));
-        } else {
+        if (offset == -2) try testing.expectEqual(emit.Cache.Span{ .begin = 2, .end = 4 }, frame.patched.?);
+        if (offset == 6) {
+            try testing.expect(frame.patched == null);
             try testing.expectEqual(@as(usize, 5), frame.list.commands.len);
+            const culled = emit.commandNode(t, 5);
+            try testing.expectEqual(culled.cmd_begin, culled.cmd_end);
             try testing.expectEqual(@as(?tree.Id, 2), hit.hitTest(t, 5, 27, null));
+        } else {
+            try testing.expectEqual(@as(usize, 6), frame.list.commands.len);
+            const y: f32 = if (offset == -12) 15 else 27;
+            try testing.expectEqual(@as(?tree.Id, 5), hit.hitTest(t, 5, y, null));
         }
         try pair.check();
     }
+}
+
+test "dirty descendant rebuilds when its arranged ancestor returns to the clip" {
+    const model: uib.Model = .{
+        .textures = textures,
+        .documents = &.{doc("Screen", .screen, 0)},
+        .nodes = &.{
+            .{ .end = 8, .component = null, .local = .{ .name = "Root", .size = px(100, 100), .clip = true } },
+            .{ .end = 8, .component = null, .local = .{ .name = "Y", .size = px(100, 100) } },
+            .{ .end = 3, .component = null, .local = .{ .name = "S1", .size = px(5, 5), .sprite = .{ .tex = "art.png" } } },
+            .{ .end = 4, .component = null, .local = .{ .name = "S2", .size = px(5, 5), .sprite = .{ .tex = "art.png" } } },
+            .{ .end = 5, .component = null, .local = .{ .name = "S3", .size = px(5, 5), .sprite = .{ .tex = "art.png" } } },
+            .{ .end = 6, .component = null, .local = .{ .name = "S4", .size = px(5, 5), .sprite = .{ .tex = "art.png" } } },
+            .{ .end = 7, .component = null, .local = .{ .name = "S5", .size = px(5, 5), .sprite = .{ .tex = "art.png" } } },
+            .{ .end = 8, .component = null, .local = .{ .name = "X", .size = px(5, 5), .sprite = .{ .tex = "art.png" } } },
+        },
+    };
+    var t = try tree.Tree.init(a, model, "Screen", null);
+    defer t.deinit();
+    var cache = emit.Cache.init(a);
+    defer cache.deinit();
+    _ = try layout.ensure(&t, view);
+    try testing.expectEqual(@as(usize, 8), (try cache.get(&t)).list.commands.len);
+    try t.set(1, .y, 300);
+    _ = try layout.ensure(&t, view);
+    try testing.expectEqual(@as(usize, 2), (try cache.get(&t)).list.commands.len);
+    try t.set(7, .alpha, 100); // X queued before Y
+    try t.set(1, .y, 0);
+    _ = try layout.ensure(&t, view);
+    const frame = try cache.get(&t);
+    try testing.expect(frame.patched == null);
+    try testing.expectEqual(@as(usize, 8), frame.list.commands.len);
+    try testing.expectEqual(@as(u8, 100), frame.list.commands[6].quad.tint.a);
+}
+
+test "zero-size groups and transformed overflowing children draw and hit inside the ancestor clip" {
+    const model: uib.Model = .{
+        .textures = textures,
+        .documents = &.{doc("Screen", .screen, 0)},
+        .nodes = &.{
+            .{ .end = 5, .component = null, .local = .{ .name = "Viewport", .size = px(100, 100), .clip = true } },
+            .{ .end = 3, .component = null, .local = .{ .name = "Row", .size = px(100, 20), .offset = .{ 0, -25 } } },
+            .{ .end = 3, .component = null, .local = .{ .name = "Badge", .size = px(20, 20), .offset = .{ 0, 15 }, .sprite = .{ .tex = "art.png" } } },
+            .{ .end = 5, .component = null, .local = .{ .name = "Group", .size = px(0, 0) } },
+            .{ .end = 5, .component = null, .local = .{ .name = "Icon", .size = px(20, 20), .offset = .{ 40, 10 }, .sprite = .{ .tex = "art.png" } } },
+        },
+    };
+    var t = try tree.Tree.init(a, model, "Screen", null);
+    defer t.deinit();
+    var cache = emit.Cache.init(a);
+    defer cache.deinit();
+    _ = try layout.ensure(&t, view);
+    const frame = try cache.get(&t);
+    try testing.expectEqual(@as(usize, 4), frame.list.commands.len);
+    try testing.expectEqual(@as(f32, -10), frame.list.commands[1].quad.dst.y);
+    try testing.expectEqual(@as(?tree.Id, 2), hit.hitTest(&t, 5, 5, null));
+    try testing.expectEqual(@as(?tree.Id, 4), hit.hitTest(&t, 45, 15, null));
+    try testing.expectEqual(@as(?tree.Id, null), hit.hitTest(&t, 5, -5, null));
+
+    try t.setPaintTransform(2, .{ .dy = -20 });
+    try testing.expect(!try layout.ensure(&t, view));
+    try testing.expectEqual(@as(usize, 3), (try cache.get(&t)).list.commands.len);
+    try testing.expect(t.nodes[1].paint_skipped);
+    try testing.expectEqual(@as(?tree.Id, 0), hit.hitTest(&t, 5, 5, null));
+    try t.setPaintTransform(2, .{ .dy = 5, .sy = 2, .py = 0 });
+    try testing.expect(!try layout.ensure(&t, view));
+    try testing.expectEqual(@as(usize, 4), (try cache.get(&t)).list.commands.len);
+    try testing.expectEqual(@as(?tree.Id, 2), hit.hitTest(&t, 5, 5, null));
+
+    try t.set(1, .clip, true);
+    _ = try layout.ensure(&t, view);
+    try testing.expectEqual(@as(usize, 3), (try cache.get(&t)).list.commands.len);
+    try testing.expectEqual(@as(?tree.Id, 0), hit.hitTest(&t, 5, 5, null));
+}
+
+test "text layout precedes culling and accounts for signed overflow and outline extent" {
+    const model: uib.Model = .{
+        .textures = &.{},
+        .documents = &.{doc("Screen", .screen, 0)},
+        .nodes = &.{
+            .{ .end = 4, .component = null, .local = .{ .name = "Viewport", .size = px(100, 100), .clip = true } },
+            .{ .end = 2, .component = null, .local = .{
+                .name = "Overflow",
+                .size = px(5, 12),
+                .offset = .{ 104, 0 },
+                .text = .{ .style = "test", .str = .{ .literal = "AB" }, .wrap = .none, .halign = .end },
+            } },
+            .{ .end = 3, .component = null, .local = .{
+                .name = "Outlined",
+                .size = px(10, 12),
+                .offset = .{ 102, 25 },
+                .text = .{
+                    .style = "test",
+                    .str = .{ .literal = "C" },
+                    .wrap = .none,
+                    .outline = .{ .width = 3, .color = .{ 8, 16, 32 } },
+                },
+            } },
+            .{ .end = 4, .component = null, .local = .{
+                .name = "Offscreen",
+                .size = px(10, 12),
+                .offset = .{ 120, 50 },
+                .text = .{ .style = "test", .str = .{ .literal = "D" }, .wrap = .none },
+            } },
+        },
+    };
+    var probe: TextProbe = .{ .mode = .sdf };
+    var t = try tree.Tree.init(a, model, "Screen", probe.engine());
+    defer t.deinit();
+    var cache = emit.Cache.init(a);
+    defer cache.deinit();
+    _ = try layout.ensure(&t, view);
+    try testing.expectEqual(@as(u32, 3), probe.created);
+    const initial = try cache.get(&t);
+    try testing.expectEqual(@as(usize, 5), initial.list.commands.len);
+    try testing.expectEqual(@as(f32, 86), initial.list.commands[1].glyph.dst.x);
+    try testing.expectEqual(@as(?tree.Id, 1), hit.hitTest(&t, 90, 5, null));
+    try testing.expectEqual(@as(f32, 102), t.nodes[2].rect.x);
+    try testing.expectEqual(@as(f32, 99), initial.list.commands[3].glyph.dst.x);
+    try testing.expectEqual(@as(f32, 3), initial.list.commands[3].glyph.outline.?.width);
+    try testing.expectEqual(@as(?tree.Id, 2), hit.hitTest(&t, 99, 29, null));
+
+    try t.setPositionOffset(3, .{ -30, 0 });
+    try testing.expect(!try layout.ensure(&t, view));
+    try testing.expectEqual(@as(usize, 6), (try cache.get(&t)).list.commands.len);
+    try testing.expectEqual(@as(u32, 3), probe.created);
+}
+
+test "subtree bounds retain pixels at fractional paint boundaries" {
+    const edge: f32 = 1 + 0x1p-23;
+    const model: uib.Model = .{
+        .textures = textures,
+        .documents = &.{doc("Screen", .screen, 0)},
+        .nodes = &.{
+            .{ .end = 3, .component = null, .local = .{ .name = "Clip", .size = px(1, 10), .clip = true } },
+            .{ .end = 3, .component = null, .local = .{ .name = "Group", .size = px(0, 0) } },
+            .{ .end = 3, .component = null, .local = .{
+                .name = "Icon",
+                .size = px(edge, 10),
+                .offset = .{ edge, 0 },
+                .sprite = .{ .tex = "art.png" },
+            } },
+        },
+    };
+    var t = try tree.Tree.init(a, model, "Screen", null);
+    defer t.deinit();
+    var cache = emit.Cache.init(a);
+    defer cache.deinit();
+    try t.setPaintTransform(1, .{ .dx = 1024 });
+    try t.setPaintTransform(2, .{ .dx = -1024, .sx = 0.5 - 0x1p-24, .px = -1 });
+    _ = try layout.ensure(&t, view);
+    const frame = try cache.get(&t);
+    try testing.expectEqual(@as(usize, 3), frame.list.commands.len);
+    try testing.expectEqual(@as(f32, 0), frame.list.commands[1].quad.dst.x);
+    try testing.expectEqual(@as(?tree.Id, 2), hit.hitTest(&t, 0, 5, null));
 }

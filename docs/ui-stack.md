@@ -264,9 +264,11 @@ One engine for all text, every script, English included. The U3 [text implementa
   relayout. Tint and alpha update paint. Visibility updates stack participation, and text changes relayout
   fit-sized nodes at their layout boundary. A clipped viewport scrolls by writing its child's
   `setPositionOffset` method. This translates its subtree and its hit geometry without measuring or arranging.
-  Paint traverses dirty subtrees top-down. Drawing and hit testing skip a subtree when its transformed root
-  bounds lie outside the active ancestor clip. The draw list patches in place while the culled subtrees and
-  per-node command counts stay the same. Rotation is U4b.
+  Layout prepares text even outside the viewport. Drawing and hit testing skip a subtree when its transformed
+  ink bounds lie outside the active ancestor clip. The bounds include the node rectangle, glyphs and their effects,
+  and descendant ink within any child clips. Paint reuses composed ancestor scopes across a patch pass.
+  The draw list patches in place while the culled subtrees and per-node command counts stay the same.
+  Rotation is U4b.
 - **Transitions:** tweens between states (duration, easing), stepped by the host's `step(dt)`, deterministic for
   tests.
 

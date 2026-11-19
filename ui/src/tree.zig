@@ -1,4 +1,5 @@
 //! An instantiated document with stable public IDs and reusable runtime item storage.
+const paint = @import("paint.zig");
 const std = @import("std");
 const schema = @import("schema.zig");
 const uib = @import("uib.zig");
@@ -46,6 +47,13 @@ pub const Node = struct {
     base_id: Index = 0,
     texture: ?draw.TextureId = null,
     rect: draw.Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+    own_ink: paint.Ink = .{},
+    subtree_ink: paint.Ink = .{},
+    ink_dirty: bool = true,
+    text_dirty: bool = true,
+    text_block: ?TextBlock = null,
+    patch_revision: u64 = 0,
+    patch_scope: paint.PatchScope = .covered,
     allocation: ?f32 = null,
     measured: [2]f32 = .{ 0, 0 },
     measure_key: ?Constraint = null,
@@ -64,6 +72,16 @@ pub const Node = struct {
     style: ?text.StyleId = null,
     text_cache: [2]?TextEntry = .{ null, null },
     owned_strings: [4]std.ArrayList(u8) = @splat(.empty),
+
+    pub const TextBlock = struct {
+        id: text.LayoutId,
+        x: f32,
+        y: f32,
+
+        pub fn glyphRect(block: TextBlock, glyph: text.Glyph) draw.Rect {
+            return .{ .x = block.x + glyph.dst.x, .y = block.y + glyph.dst.y, .w = glyph.dst.w, .h = glyph.dst.h };
+        }
+    };
 
     const TextEntry = struct { width: ?f32, layout: text.Layout };
 
@@ -439,6 +457,7 @@ pub const Tree = struct {
         t.revision +%= 1;
         t.paint_full = true;
         t.markLayout(parent);
+        t.markInk(parent);
     }
 
     pub fn set(t: *Tree, id: Id, comptime prop: schema.Property, value: @FieldType(schema.Value, @tagName(schema.propertyType(prop)))) Error!void {
@@ -549,18 +568,26 @@ pub const Tree = struct {
         n.p = new;
         t.revision +%= 1;
         t.markPaint(id);
-        if (old.visible != new.visible or old.clip != new.clip) t.paint_full = true;
+        if (old.visible != new.visible or old.clip != new.clip) {
+            t.paint_full = true;
+            t.markInk(id);
+        }
         const dimensions = !schema.equal(old.size, new.size) or !schema.equal(old.min, new.min) or !schema.equal(old.max, new.max);
         const position = old.anchor != new.anchor or !schema.equal(old.pivot, new.pivot) or
             !schema.equal(old.offset, new.offset) or old.x_percent != new.x_percent or old.y_percent != new.y_percent;
         const flow = old.visible != new.visible or old.ignore_layout != new.ignore_layout;
         const container = !schema.equal(old.layout, new.layout) or !schema.equal(old.padding, new.padding);
+        if (container and new.text != null) {
+            n.text_dirty = true;
+            t.markInk(id);
+        }
         const asset = !schema.equal(schema.property(old, .tex), schema.property(new, .tex));
         if (asset) n.texture = textureId(t.model, new);
         const texture_size = new.size.w.usesTexture() or new.size.h.usesTexture();
         const text_changed = textChanged(old.text, new.text);
         if (text_changed) {
             t.invalidateText(n);
+            t.markInk(id);
             if (!schema.equal(schema.property(old, .style), schema.property(new, .style))) n.style = null;
         }
         if (dimensions or position or flow or container or
@@ -587,6 +614,15 @@ pub const Tree = struct {
                 return;
             }
             id = n.parent.?;
+        }
+    }
+
+    pub fn markInk(t: *Tree, start: Index) void {
+        var id: ?Index = start;
+        while (id) |i| : (id = t.nodes[i].parent) {
+            const n = &t.nodes[i];
+            if (n.ink_dirty) break;
+            n.ink_dirty = true;
         }
     }
 
@@ -617,6 +653,7 @@ pub const Tree = struct {
         n.paint = transform;
         t.revision +%= 1;
         t.markSubtreePaint(id);
+        if (n.parent) |parent| t.markInk(parent);
     }
 
     /// Translate a subtree in canvas pixels without changing measurement or stack placement.
@@ -627,6 +664,7 @@ pub const Tree = struct {
         t.nodes[id].position_offset = offset;
         t.revision +%= 1;
         t.markSubtreePaint(id);
+        if (t.nodes[id].parent) |parent| t.markInk(parent);
     }
 
     pub fn markSubtreePaint(t: *Tree, id: Index) void {
@@ -647,12 +685,15 @@ pub const Tree = struct {
             t.invalidateText(n);
             const id: Index = @intCast(i);
             t.markPaint(id);
+            t.markInk(id);
             if (n.p.size.w == .fit or n.p.size.h == .fit) t.markLayout(id);
         }
         t.revision +%= 1;
     }
 
     pub fn invalidateText(t: *Tree, n: *Node) void {
+        n.text_dirty = true;
+        n.text_block = null;
         for (&n.text_cache) |*cached| {
             if (cached.*) |entry| t.engine.?.release(entry.layout.id);
             cached.* = null;
