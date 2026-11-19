@@ -1,4 +1,4 @@
-# UI blob v2 (`GKUI`)
+# UI blob v3 (`GKUI`)
 
 GabKit UI uses one `*.ui.zon` per screen or component. `ui-bake` validates a project and writes one
 `*.uib`. Source of truth: `ui/src/schema.zig`, `zon.zig`, `bake.zig`, and `uib.zig`.
@@ -35,7 +35,7 @@ it can parse. See [UI stack §3](../ui-stack.md#3-source-format-uizon) for a com
   `.{ .key = "catalog.key" }`. Rich text uses `.{ .rich = "<b>markup</b>" }`, or
   `.{ .rich_key = .{ .key = "catalog.key", .source = "<b>fallback</b>" } }`.
   A rich localization key has one source string across declarations. The baker reports markup errors
-  at the byte offset in the decoded source string. Use `null` to clear optional bounds, regions, font file references or outlines.
+  at the byte offset in the decoded source string. Use `null` to clear optional bounds, regions, font file references, outlines or shrink settings.
 
 - An instance or extended root inherits its prototype's properties, children and categories. Set inherited
   properties through `overrides`. Additional children follow inherited children at the destination in
@@ -60,9 +60,10 @@ it can parse. See [UI stack §3](../ui-stack.md#3-source-format-uizon) for a com
   `#RRGGBB`. Baked tints are uppercase hex. Style names and localization keys belong to host catalogs,
   which the runtime passes to the host's catalog. Use the [font family map](ui-fonts.md) to resolve imported
   styles to shaped font assets. The legacy optional font file retains source metadata. Text fields `halign`, `valign`, `wrap`, `max_lines`, `line_height` and
-  `outline` are patchable. `halign` and `valign` default to `.start`, `wrap` defaults to `.word`,
+  `outline` and `shrink` are patchable. `halign` and `valign` default to `.start`, `wrap` defaults to `.word`,
   `max_lines = 0` allows unlimited lines, and `line_height = 1` preserves the style's natural line height.
   `outline` carries a width in canvas pixels and an RGB byte triplet that defaults to black.
+  `shrink = .{}` enables [shrink to fit](../ui-stack.md#5-text), with optional `min_scale` in (0, 1].
 - `ui-bake --rich-names names.zon` accepts `.icons` entries with a `.name` and a PNG path as `.value`,
   relative to the bake directory. See [rich-text icons](rich-text.md#baked-inline-icons) for tint behavior.
   Icons occupy one em and align to the baseline. The entries are
@@ -80,7 +81,7 @@ it can parse. See [UI stack §3](../ui-stack.md#3-source-format-uizon) for a com
 
 ## Binary
 
-Version history — v1 (`392ca7a`), v2 (rich text with a baked style and FX catalog).
+Version history — v1 (`392ca7a`), v2 (rich text with a baked style and FX catalog), v3 (shrink-to-fit text).
 
 Little-endian. All offsets are bytes from the start of the blob unless stated otherwise. The writer returns an
 8-byte-aligned buffer. Records start at 8-byte alignment and each encoded word starts at a multiple of 4; the
@@ -91,7 +92,7 @@ before graph validation. Both calls release the temporary validation allocations
 
 ```text
 0      [4]u8  magic "GKUI"
-4      u16    format_version = 2
+4      u16    format_version = 3
 6      u16    header_size = 32
 8      u64    content_hash     XxHash3-64 (seed 0) over bytes [16 .. total_size)
 16     u32    total_size       must equal byte length
@@ -130,7 +131,9 @@ str      := u32(pool_relative_offset) u32(byte_length)
   published format's encoded order, tags, or types require a binary version change. The schema ID hashes
   a compile-time signature of encoded field names, types and order, and enum and union tags with their
   numeric values. A hash-valid blob with a different schema ID returns `SchemaMismatch`. The
-  reader also accepts v1 with the pre-rich-text schema ID and no catalog prefix. The writer emits v2.
+  reader accepts v1 with the pre-rich-text schema ID and no catalog prefix, and v2 with the rich-text
+  schema ID. v3 appends `Text.shrink` as an optional f32 `min_scale` record and appends the
+  `shrink` property and value tags. v1 and v2 default `Text.shrink` to null. The writer emits v3.
 - The text string union keeps v1 tags 0 (literal) and 1 (localization key) with a string payload.
   Tag 4 holds an optional localization key followed by a u32 length, the raw
   [GKRT record](rich-text.md), and zero padding to a multiple of four bytes. Tags 2 and 3 are source-only.

@@ -212,7 +212,13 @@ fn measure(t: *Tree, id: Index, key: Constraint) Error!Vec {
         var required = try measureChildren(t, n, child_key);
         if (n.p.text) |style| {
             const intrinsic = fit[0] and style.fit_unwrapped;
-            const width = if (intrinsic) null else child_key.available[0];
+            // A parent-relative width may still be provisional while an ancestor fits its children.
+            // Full-size metrics reserve room for any height the final width can give a shrinking label.
+            const provisional = key.forced[0] == null and !key.definite[0] and switch (modes[0]) {
+                .percent, .parent, .fill, .fill_weight => true,
+                else => false,
+            };
+            const width = if (intrinsic or (style.shrink != null and (!definite[0] or provisional))) null else child_key.available[0];
             if (try t.textLayout(n, width)) |block| {
                 if (fit[0]) n.fit_text_width = block.metrics.w;
                 required[0] = @max(required[0], block.metrics.w);

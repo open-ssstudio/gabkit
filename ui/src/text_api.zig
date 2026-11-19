@@ -39,6 +39,14 @@ pub const Request = struct {
     rich: ?Attributes = null,
     /// Direction for paragraphs without a strong character. Null uses the engine's default.
     direction: ?Direction = null,
+    /// Reduce the base em and all rich sizes to fit this canvas width. Requires wrap = .none.
+    /// Alignment and line truncation still use max_width.
+    shrink: ?Shrink = null,
+};
+
+pub const Shrink = struct {
+    width: f32,
+    min_scale: f32,
 };
 
 pub const Tint = [4]u8;

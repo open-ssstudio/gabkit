@@ -217,6 +217,19 @@ One engine for all text, every script, English included. The U3 [text implementa
 - **Pre-warming:** at language load, a game's string table is shaped once, so the first time a CJK screen opens
   rasterizes nothing while the pre-warmed glyphs remain in the atlas. Match the screen’s language, width and line cap
   when pre-warming ellipsized text.
+- Enable **shrink to fit** with `.shrink = .{}` in the node's `.text` record. The default
+  `min_scale` is 0.6. Use `.shrink = .{ .min_scale = 0.5 }` to change it. The patchable `.shrink`
+  property accepts `null` to disable it.
+  It requires `wrap = .none` and supports explicit line breaks. When the widest line's advance exceeds
+  the content width after padding, the engine scales the font by width divided by advance, with no margin.
+  It clamps the ratio to `min_scale` in (0, 1], then floors the reduced base size to a whole device pixel
+  (at least one pixel). Rich spans use the same resulting scale. Fit height, alignment and link hit cells
+  use the resized layout. A fit width measures at the authored size and grows subject to its bounds.
+  Width derived by aspect from fit height also uses the authored size to avoid a circular measurement.
+  If an ancestor measures fit height before the label's parent-relative width resolves, it reserves
+  height at the authored size. The label measures its own fit height at the final width.
+  Text that still exceeds the width at the minimum size follows the usual overflow and clipping rules.
+  snkrx's C# `FitLabel` adds a margin and goes back to full size when fitting would require a scale below 0.6.
 - **Effects:** outline, shadow and glow from the SDF; in bitmap mode, outline and shadow from the rasterized glyph.
 - **Rich text** (U3b; owner decisions 2026-11-19): TMP-style tags with a strict grammar (properly nested, explicitly
   closed, a whitelist; an error, never silently literal): `<b>` `<i>` `<style=name>` `<color=palette|#hex>`

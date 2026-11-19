@@ -101,6 +101,7 @@ const Line = struct {
 const Context = struct {
     style: api.StyleId,
     size: f32,
+    size_factor: f32,
     line_height: f32,
     raster_size: u22,
     primary: font.FaceId,
@@ -299,12 +300,13 @@ pub const Engine = struct {
         return failed;
     }
 
-    fn analyzeRequest(engine: *Engine, req: *const api.Request) api.Error!Context {
+    fn analyzeRequest(engine: *Engine, req: *const api.Request, reduced_size: ?f32) api.Error!Context {
         if (req.style >= engine.fonts.styles.items.len) return error.UnknownStyle;
         if (!font.positive(req.scale) or !font.positive(req.line_height) or
             (req.max_width != null and std.math.isNan(req.max_width.?))) return error.FontLoad;
         const spec = &engine.fonts.styles.items[req.style];
-        const size = spec.style.size * engine.text_scale;
+        const base_size = spec.style.size * engine.text_scale;
+        const size = reduced_size orelse base_size;
         if (!font.positive(size) or size > font.max_canvas_size) return error.FontLoad;
         const primary = try engine.fonts.first(spec.style);
         const face = engine.fonts.faces.items[primary];
@@ -320,6 +322,7 @@ pub const Engine = struct {
         const ctx: Context = .{
             .style = req.style,
             .size = size,
+            .size_factor = size / base_size,
             .line_height = req.line_height,
             .raster_size = raster_size,
             .primary = primary,
@@ -338,7 +341,7 @@ pub const Engine = struct {
 
     /// Mark codepoint boundaries inside a shaped cluster for font-aware localization checks.
     pub fn markLigatureBoundaries(engine: *Engine, req: *const api.Request, interior: []bool) api.Error!void {
-        _ = try engine.analyzeRequest(req);
+        _ = try engine.analyzeRequest(req, null);
         if (interior.len < engine.cps.items.len) return error.OutOfMemory;
         @memset(interior, false);
         for (engine.parts.items) |part| {
@@ -348,20 +351,47 @@ pub const Engine = struct {
         }
     }
 
+    fn widestLine(engine: *const Engine) f32 {
+        var width: f32 = 0;
+        for (engine.lines.items) |line| width = @max(width, line.w);
+        return width;
+    }
+
     pub fn layout(engine: *Engine, req: *const api.Request) api.Error!api.Layout {
-        const ctx = try engine.analyzeRequest(req);
+        if (req.shrink) |shrink| {
+            if (req.wrap != .none or !std.math.isFinite(shrink.width) or shrink.width < 0 or
+                !font.positive(shrink.min_scale) or shrink.min_scale > 1) return error.InvalidAttributes;
+        }
+        var ctx = try engine.analyzeRequest(req, null);
+        const base_pixels = if (req.shrink != null) @as(f64, ctx.size) * req.scale else 0;
+        var raster_pixels = base_pixels;
+        var width: f32 = undefined;
+        var truncated: bool = undefined;
+        while (true) {
+            const shrink = req.shrink;
+            const full_width = if (shrink != null) engine.widestLine() else 0;
+            truncated = req.max_lines != 0 and engine.lines.items.len > req.max_lines;
+            if (truncated) {
+                engine.lines.shrinkRetainingCapacity(req.max_lines);
+                try engine.ellipsize(ctx, &engine.lines.items[req.max_lines - 1]);
+            }
+            width = engine.widestLine();
+            const limit = shrink orelse break;
+            const need = @max(full_width, width);
+            if (need <= limit.width) break;
+            // Bound bitmap variants in device pixels. The clamp is applied before quantization.
+            const min_pixels = @max(1, @floor(base_pixels * limit.min_scale));
+            const target = @max(min_pixels, @floor(raster_pixels * (@as(f64, limit.width) / need)));
+            if (target >= raster_pixels) break;
+            raster_pixels = target;
+            const size: f32 = @floatCast(target / req.scale);
+            if (size >= ctx.size) break;
+            ctx = try engine.analyzeRequest(req, size);
+        }
         const size = ctx.size;
         const face = &engine.fonts.faces.items[ctx.primary];
         const baseline = face.baseline * size;
         const line_height = @max(face.height, 0.01) * size * req.line_height;
-        const truncated = req.max_lines != 0 and engine.lines.items.len > req.max_lines;
-        if (truncated) {
-            engine.lines.shrinkRetainingCapacity(req.max_lines);
-            try engine.ellipsize(ctx, &engine.lines.items[req.max_lines - 1]);
-        }
-
-        var width: f32 = 0;
-        for (engine.lines.items) |line| width = @max(width, line.w);
         const id = try engine.acquire();
         const owned = engine.ownedLayout(id).?;
         errdefer engine.recycleLayout(id, owned, false);
@@ -490,7 +520,7 @@ pub const Engine = struct {
             const id = style.font_style orelse ctx.style;
             const spec = engine.styleSpec(id) orelse return error.UnknownStyle;
             const emphasis = style.bold or style.italic or style.font_style != null;
-            const size = (if (id == ctx.style) ctx.size else spec.size * engine.text_scale) * style.size;
+            const size = (if (id == ctx.style) ctx.size else spec.size * engine.text_scale * ctx.size_factor) * style.size;
             if (!font.positive(size) or size > font.max_canvas_size) return error.InvalidAttributes;
             const raster_size = pixelSize(spec.mode, size, scale) catch return error.InvalidAttributes;
             engine.rich_scaled = engine.rich_scaled or size != ctx.size;

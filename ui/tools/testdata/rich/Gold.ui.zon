@@ -36,6 +36,31 @@
                     .tint = "#FFC040",
                 },
             },
+            .{
+                .name = "FitRow",
+                .size = .{ .w = 174, .h = .fit },
+                .offset = .{ 16, 70 },
+                .layout = .{ .row = .{} },
+                .children = .{
+                    .{
+                        .name = "Spacer",
+                        .size = .{ .w = 16, .h = 0 },
+                    },
+                    .{
+                        .name = "Shrink",
+                        .size = .{ .h = .fit },
+                        .padding = .{ 4, 3 },
+                        .text = .{
+                            .str = .{ .rich = "<size=125%><link=details>Golden inventory</link></size>" },
+                            .style = "body",
+                            .halign = .center,
+                            .valign = .center,
+                            .wrap = .none,
+                            .shrink = .{ .min_scale = 0.5 },
+                        },
+                    },
+                },
+            },
         },
     },
 }
