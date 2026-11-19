@@ -30,3 +30,14 @@ pub fn parseSafe(value: []const u8) ![4]f32 {
     if (parts.next() != null) return error.InvalidSafeArea;
     return safe;
 }
+
+pub const RuntimeTexture = struct {
+    node: []const u8,
+    path: [:0]const u8,
+
+    pub fn parse(value: [:0]const u8) !RuntimeTexture {
+        const split = std.mem.indexOfScalar(u8, value, '=') orelse return error.InvalidRuntimeTexture;
+        if (split == 0 or split + 1 == value.len) return error.InvalidRuntimeTexture;
+        return .{ .node = value[0..split], .path = value[split + 1 ..] };
+    }
+};

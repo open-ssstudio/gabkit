@@ -36,7 +36,7 @@ pub const Scene = struct {
         errdefer scene.engine.deinit();
         scene.screen = try scene.project.create(a, element, .{ .pixels = pixels, .engine = scene.engine.apiEngine() });
         errdefer scene.screen.deinit();
-        scene.textures = try a.alloc(?gpu.Texture, scene.project.model.textures.len);
+        scene.textures = try a.alloc(?gpu.Texture, scene.screen.runtime.textureTableLen());
         @memset(scene.textures, null);
     }
 
@@ -63,6 +63,7 @@ pub const Scene = struct {
             };
             if (id >= scene.textures.len) return error.BadTextureId;
             if (scene.textures[id] != null) continue;
+            if (id >= list.textures.len) return error.BadTextureId;
             const path = try std.fs.path.join(scene.a, &.{ scene.assets, list.textures[id].path });
             defer scene.a.free(path);
             scene.textures[id] = scene.load(drawer, path) catch |failure| {
@@ -80,9 +81,26 @@ pub const Scene = struct {
         return .{ .layers = &scene.layer, .text = .capture(scene.engine.apiEngine()) };
     }
 
+    pub fn registerTexture(scene: *Scene, drawer: *gpu.Drawer, node_path: []const u8, path: []const u8) !void {
+        const node = scene.screen.runtime.find(node_path) orelse return error.UnknownNode;
+        const texture = try scene.load(drawer, path);
+        errdefer drawer.releaseTexture(texture);
+        const id = try scene.screen.registerTexture("runtime/shot-image", texture.width, texture.height, null);
+        errdefer scene.screen.unregisterTexture(id) catch unreachable;
+        const old_len = scene.textures.len;
+        const new_len = scene.screen.runtime.textureTableLen();
+        if (new_len > old_len) {
+            scene.textures = try scene.a.realloc(scene.textures, new_len);
+            @memset(scene.textures[old_len..], null);
+        }
+        try scene.screen.runtime.setTexture(node, id);
+        if (scene.textures[id]) |old| drawer.releaseTexture(old);
+        scene.textures[id] = texture;
+    }
+
     fn load(scene: *Scene, drawer: *gpu.Drawer, path: []const u8) !gpu.Texture {
         const bytes = try std.Io.Dir.cwd().readFileAlloc(scene.io, path, scene.a, .limited(128 * 1024 * 1024));
         defer scene.a.free(bytes);
-        return drawer.loadPng(bytes);
+        return drawer.loadImage(bytes, .{});
     }
 };

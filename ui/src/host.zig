@@ -88,6 +88,14 @@ pub const Screen = struct {
         s.runtime.deinit();
     }
 
+    pub fn registerTexture(s: *Screen, name: []const u8, width: u32, height: u32, region: ?[4]u32) tree.TextureRegistryError!draw.TextureId {
+        return s.runtime.registerTexture(name, width, height, region);
+    }
+
+    pub fn unregisterTexture(s: *Screen, id: draw.TextureId) tree.TextureRegistryError!void {
+        try s.runtime.unregisterTexture(id);
+    }
+
     pub fn setCanvas(s: *Screen, pixels: [2]f32, reference: ?[2]f32) void {
         s.view.pixels = pixels;
         s.view.reference = reference orelse s.runtime.document.canvas orelse pixels;
@@ -234,6 +242,10 @@ pub const NodeHandle = struct {
         try n.screen.runtime.set(n.id, prop, value);
     }
 
+    pub fn setTexture(n: NodeHandle, id: draw.TextureId) tree.Error!void {
+        try n.screen.runtime.setTexture(n.id, id);
+    }
+
     /// Copies the builder output into retained node storage.
     pub fn setRich(n: NodeHandle, value: rich.Attributed) tree.Error!void {
         try n.screen.runtime.setRich(n.id, value);
@@ -268,6 +280,12 @@ pub fn TypedNode(comptime properties: []const schema.Property, comptime StateEnu
             comptime if (std.mem.indexOfScalar(schema.Property, properties, prop) == null)
                 @compileError("node has no '" ++ @tagName(prop) ++ "' setter");
             try n.screen.node(n.id).set(prop, value);
+        }
+
+        pub fn setTexture(n: Self, id: draw.TextureId) tree.Error!void {
+            comptime if (std.mem.indexOfScalar(schema.Property, properties, .tex) == null)
+                @compileError("node has no 'tex' setter");
+            try n.screen.node(n.id).setTexture(id);
         }
 
         /// Copies the builder output into retained node storage.

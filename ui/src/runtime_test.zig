@@ -441,6 +441,7 @@ test "twin matches full layout and draw lists over random writes" {
     var nodes = hidden_nodes[0..5].* ++ paint_model.nodes[2..6].*;
     nodes[0].end = nodes.len;
     nodes[5].end = 6;
+    nodes[5].local.size = .{ .w = .{ .texture = 100 }, .h = .{ .texture_aspect = 1 } };
     nodes[6].end = nodes.len;
     nodes[7].end = 8;
     nodes[8].end = 9;
@@ -450,6 +451,7 @@ test "twin matches full layout and draw lists over random writes" {
         .nodes = &nodes,
     };
     var applied: [twin.operation_count]usize = @splat(0);
+    var runtime_texture_swaps: [2]usize = @splat(0);
     for ([_]u64{ 1, 42, 9001 }) |seed| {
         var probe: TextProbe = .{};
         {
@@ -466,6 +468,12 @@ test "twin matches full layout and draw lists over random writes" {
             try check.apply(leaf, 0, rng);
             try check.apply(ancestor, 3, rng);
             for (0..3000) |_| try check.step(rng);
+            const tile = check.incremental.find("Tile").?;
+            for ([_]?[4]u32{ null, .{ 1, 1, 6, 4 } }) |region| {
+                try check.incremental.set(tile, .region, region);
+                try check.reference.set(tile, .region, region);
+                for (0..64) |_| try check.apply(tile, 32, rng);
+            }
             for (23..26) |op| try check.apply(0, @intCast(op), rng);
             const label = check.incremental.find("Stack/Text").?;
             const stack = check.incremental.find("Stack").?;
@@ -476,6 +484,7 @@ test "twin matches full layout and draw lists over random writes" {
             try check.apply(label, 40, rng);
             try testing.expect(probe.created > layouts_before_locale);
             for (&applied, check.applied) |*total, count| total.* += count;
+            for (&runtime_texture_swaps, check.runtime_texture_swaps) |*total, count| total.* += count;
             try testing.expect(check.cache.patches > 0);
             try testing.expect(check.cache.rebuilds > 0);
             try testing.expect(check.size_modes.parent_positive and check.size_modes.parent_negative);
@@ -484,6 +493,7 @@ test "twin matches full layout and draw lists over random writes" {
         try testing.expect(probe.created > 0);
         try testing.expectEqual(probe.created, probe.released);
     }
+    for (runtime_texture_swaps) |count| try testing.expect(count > 0);
     for (applied[0..42], 0..) |count, op| {
         if (count == 0) std.debug.print("twin never applied operation {d}\n", .{op});
         try testing.expect(count > 0);
@@ -1996,4 +2006,52 @@ test "physical sprite DPI sizes source regions, preserves aspect and scales bord
     _ = try layout.ensure(&screen.runtime, screen.view);
     const expected: f32 = @floatCast(30 * @as(f64, tiny_percent) / 100 * 72 / tiny_dpi);
     try testing.expectApproxEqRel(expected, screen.runtime.nodes[screen.runtime.slot(texture).?].rect.w, 1e-6);
+}
+
+test "runtime sprite regions drive intrinsic size and reject unregister while bound" {
+    const model: uib.Model = .{
+        .documents = &.{doc("Screen", .screen, 0)},
+        .textures = textures,
+        .nodes = &.{
+            .{ .end = 2, .component = null, .local = .{ .name = "Root" } },
+            .{ .end = 2, .component = null, .local = .{
+                .name = "Icon",
+                .size = .{ .w = .{ .texture = 100 }, .h = .{ .texture = 100 } },
+                .sprite = .{ .tex = "art.png" },
+            } },
+        },
+    };
+    var t = try tree.Tree.init(a, model, "Screen", null);
+    defer t.deinit();
+    const icon = t.find("Icon").?;
+    var cache = emit.Cache.init(a);
+    defer cache.deinit();
+
+    var name = "runtime".*;
+    const id = try t.registerTexture(&name, 64, 64, .{ 11, 13, 8, 6 });
+    name[0] = 'X';
+    try t.set(icon, .tex, "runtime");
+    try testing.expectError(error.TextureInUse, t.unregisterTexture(id));
+    try testing.expectError(error.InvalidValue, t.set(icon, .region, .{ 0, 0, 9, 6 }));
+    _ = try layout.ensure(&t, view);
+    try rect(&t, "Icon", 0, 0, 8, 6);
+    try testing.expectEqual(id, (try cache.get(&t)).list.commands[0].quad.texture);
+
+    try t.set(icon, .region, .{ 2, 3, 4, 3 });
+    _ = try layout.ensure(&t, view);
+    try rect(&t, "Icon", 0, 0, 4, 3);
+    try testing.expectEqual(text.Rect{ .x = 13, .y = 16, .w = 4, .h = 3 }, (try cache.get(&t)).list.commands[0].quad.src);
+
+    try t.setTexture(icon, 0);
+    try t.unregisterTexture(id);
+    try testing.expectError(error.InvalidValue, t.setTexture(icon, id));
+    try testing.expectError(error.InvalidValue, t.set(icon, .tex, "runtime"));
+    const next_id = try t.registerTexture("other", 12, 10, .{ 3, 4, 8, 6 });
+    try testing.expectEqual(id, next_id);
+    try testing.expectEqual(@as(usize, id) + 1, t.textureTableLen());
+    try t.setTexture(icon, next_id);
+    _ = try layout.ensure(&t, view);
+    const next_quad = (try cache.get(&t)).list.commands[0].quad;
+    try testing.expectEqual(id, next_quad.texture);
+    try testing.expectEqual(text.Rect{ .x = 5, .y = 7, .w = 4, .h = 3 }, next_quad.src);
 }

@@ -23,9 +23,15 @@ pub const Twin = struct {
     steps: usize = 0,
     batch: usize = 1,
     applied: [operation_count]usize = @splat(0),
+    runtime_texture_swaps: [2]usize = @splat(0),
     size_modes: SizeModes = .{},
     alternate_style: ?[]const u8 = null,
     has_components: bool,
+
+    const runtime_textures = [_]struct { name: []const u8, size: [2]u32, region: ?[4]u32 }{
+        .{ .name = "twin.runtime-a", .size = .{ 34, 28 }, .region = null },
+        .{ .name = "twin.runtime-b", .size = .{ 73, 57 }, .region = .{ 1, 2, 64, 48 } },
+    };
 
     const SizeModes = struct {
         parent_positive: bool = false,
@@ -38,7 +44,12 @@ pub const Twin = struct {
     pub fn init(a: std.mem.Allocator, model: uib.Model, name: []const u8, engine: ?text.Engine, pixels: [2]f32) !Twin {
         var incremental = try tree.Tree.init(a, model, name, engine);
         errdefer incremental.deinit();
-        const reference = try tree.Tree.init(a, model, name, engine);
+        var reference = try tree.Tree.init(a, model, name, engine);
+        errdefer reference.deinit();
+        for (runtime_textures) |texture| {
+            _ = try incremental.registerTexture(texture.name, texture.size[0], texture.size[1], texture.region);
+            _ = try reference.registerTexture(texture.name, texture.size[0], texture.size[1], texture.region);
+        }
         const has_components = for (model.documents) |doc| {
             if (doc.kind == .component) break true;
         } else false;
@@ -203,9 +214,8 @@ pub const Twin = struct {
                 _ = try layout.ensure(&twin.incremental, twin.view);
                 _ = try twin.other.get(&twin.incremental);
             },
-            28 => if (n.texture) |texture| {
-                const asset = twin.incremental.model.textures[texture];
-                const region: ?[4]u32 = if (n.p.nine != null or random.boolean()) null else .{ 0, 0, @max(1, asset.width / 2), @max(1, asset.height / 2) };
+            28 => if (twin.incremental.textureSource(&n)) |source| {
+                const region: ?[4]u32 = if (n.p.nine != null or random.boolean()) null else .{ 0, 0, @max(1, source[2] / 2), @max(1, source[3] / 2) };
                 try twin.write(id, .region, region);
             },
             29 => if (n.p.text != null) try twin.write(id, .line_height, 0.5 + @abs(val) / 80),
@@ -213,18 +223,27 @@ pub const Twin = struct {
             31 => try twin.write(id, .y_percent, if (random.boolean()) val else null),
             32 => if (n.p.sprite != null or n.p.nine != null) {
                 const textures = twin.incremental.model.textures;
-                if (textures.len != 0) {
-                    const asset = textures[random.uintLessThan(usize, textures.len)];
-                    const region = schema.property(n.p, .region).?.region;
-                    const border = if (n.p.nine) |nine| nine.border else 0;
-                    if (schema.textureIssue(asset.width, asset.height, region, border) == null) try twin.write(id, .tex, asset.path);
+                const index = random.uintLessThan(usize, textures.len + runtime_textures.len);
+                const name, const width, const height = if (index < textures.len) blk: {
+                    const asset = textures[index];
+                    break :blk .{ asset.path, asset.width, asset.height };
+                } else blk: {
+                    const asset = runtime_textures[index - textures.len];
+                    const extent = asset.region orelse [4]u32{ 0, 0, asset.size[0], asset.size[1] };
+                    break :blk .{ asset.name, extent[2], extent[3] };
+                };
+                const region = schema.property(n.p, .region).?.region;
+                const border = if (n.p.nine) |nine| nine.border else 0;
+                if (schema.textureIssue(width, height, region, border) == null) {
+                    try twin.write(id, .tex, name);
+                    if (n.texture) |previous| {
+                        if (previous >= textures.len and index >= textures.len and previous != index)
+                            twin.runtime_texture_swaps[@intFromBool(region != null)] += 1;
+                    }
                 }
             },
-            33 => if (n.p.nine) |nine| {
-                const extent = if (nine.region) |region| @min(region[2], region[3]) else if (n.texture) |texture| blk: {
-                    const asset = twin.incremental.model.textures[texture];
-                    break :blk @min(asset.width, asset.height);
-                } else 0;
+            33 => if (n.p.nine != null) {
+                const extent = if (twin.incremental.textureSource(&n)) |source| @min(source[2], source[3]) else 0;
                 try twin.write(id, .border, @min(@abs(val), @as(f32, @floatFromInt(extent)) / 2));
             },
             34 => if (n.p.nine != null) try twin.write(id, .border_scale, @abs(val) / 25),

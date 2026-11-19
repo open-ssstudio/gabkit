@@ -168,6 +168,28 @@ and field path.
   the palette, and writes interned strings, a texture table, and pre-order nodes to the `.uib`.
   Text styles and localization keys remain host catalog names.
 
+### Runtime sprite textures
+
+Register a host texture with `Screen.registerTexture(name, width, height, region)` or the equivalent
+`Tree` method. Pass the full texture dimensions and either `null` or a pixel rectangle within the
+texture. This works with uploaded RGBA, a borrowed offscreen color attachment, or a sprite-sheet
+region. A sprite's own `.region` is relative to that registered rectangle. Texture-derived sizing
+uses the resulting source extent.
+
+Store the host texture at the returned `TextureId` in the renderer's per-screen texture table.
+`CommandList.textures` describes the baked asset prefix. `Tree.textureTableLen()` includes the
+runtime registry slots. Runtime IDs belong to one tree, and registration can reuse a vacant slot.
+Replace the host table entry before drawing with a newly registered ID. Raylib hosts bind the
+model with `Renderer.bind` and pass each runtime texture to `Renderer.setTexture`. The renderer
+borrows these handles. The host owns the textures and the tree copies the names and stores metadata.
+
+Use `node.set(.tex, name)` or `node.setTexture(id)` through a generated typed sprite or nine-slice
+binding. Switching assets patches paint when the geometry stays the same. Setters allocate no memory
+for texture names or handles. The display cache uses its usual warm buffers. Unregister returns
+`TextureInUse` while a live node refers to the ID, including hidden nodes. Rebind or remove those
+nodes, then retire any frame that used the old ID before releasing its host texture or replacing
+the table entry. Discard the old ID when unregistering.
+
 ## 4. Layout model
 
 A two-phase layout in the style of Flutter and UI Toolkit: **measure** passes constraints down and sizes up, then
@@ -403,6 +425,56 @@ One engine for all text, every script, English included. The U3 [text implementa
 - **Effects:** drive paint transforms, including runtime rotation, with the P7 pooled spring bank and
   screen offsets with shake.
   See [presentation policy](port-catalog.md#d2d7-core-runtime-services-policy-cores-only).
+
+### View navigation
+
+`ui_policy.navigation.ViewNavigator` emits host operations. `requestSwitch` rewinds history to a
+matching entry or appends a new one. `requestPush` appends an entry even if that view is already deeper
+in history. A push of the current view is ignored once idle. During animation, `current` tracks
+the destination.
+
+The default `busy` policy returns `Busy` (`pending` in the C ABI) for navigation requests while a
+load, step or animation is pending. History commits at a successful `stepDone`. Opt in to `replace`
+or `cancel` with `setInterruptPolicy` or `gk_view_nav_set_interrupt_policy`. Hosts must handle ops 8 and
+9 before opting in. With either interruptible policy, history settles at animation completion.
+
+Under `replace`, Back during a forward Back animation targets the next deeper history entry, or
+coalesces if the target is already at the bottom. When that deeper entry shares the outgoing view
+instance, the host restores its state with `go_back` and then plays `retarget` to return to that
+instance. Back during a push or switch reverses toward the outgoing view. A switch or push to the
+outgoing view also reverses. Under `cancel`, Back and other distinct interrupts reverse toward the
+outgoing view and consume the request. The first animation has no outgoing view, so either policy
+can replace its target and Back returns `NothingToGoBack`.
+
+Repeats of a Back request coalesce while its destination loads or completes `go_back`. A repeated
+switch or push to the active incoming view updates the eventual history kind. A push or a changed
+kind takes the request's state. When Back targets an earlier entry that shares the outgoing instance,
+a push to that instance keeps the current entry and updates its state. A repeated switch of the same kind updates the stored state when
+`can_transition_to_self` is true. These updates leave the sampled animation running. A replacement
+still loading can itself be replaced, and its former load completes as a preload. An outstanding
+step returns `Busy` for distinct requests.
+
+| Op | Host action |
+|---|---|
+| 0 `load` | Load or instantiate `id` and report `loaded(id, ok)`. |
+| 1 `setup` | Run Setup on `id` with `state` and report `stepDone(ok)`. |
+| 2 `go_back` | Restore the history entry on `id` with `state` and report `stepDone(ok)`. |
+| 3 `refresh` | Refresh `id` in place with `state` and report `stepDone(ok)`. |
+| 4 `hide` | Drive the outgoing view `id` toward hidden and deactivate it at the endpoint. |
+| 5 `show` | Activate the incoming view `id` and drive it toward shown. |
+| 6 `abort` | Undo the failed step and restore interactivity for the active view. Keep the discarded target hidden if it was inactive before the step. |
+| 7 `release` | Destroy `id` and release its resource reference. |
+| 8 `retarget` | Sample both tracks. Replace the previous incoming view with `id` at the sampled incoming progress, keeping the instance if its ID is unchanged. Drive the incoming view toward shown and the original outgoing view toward hidden from their respective samples, including after a reversal. If `id` equals the original outgoing view, drive that view toward shown and the original incoming view toward hidden from their own samples. |
+| 9 `reverse` | Sample both tracks. Drive the original incoming view toward hidden and the original outgoing view `id` toward shown from their sampled progress. |
+
+For interruptible navigation, compare `settledView` before and after navigation calls to deliver
+one exit and one enter per settled view change. Pass each animation's `animation_id` to
+`transitionDoneFor` at the endpoint. Hide and show share an ID. Retarget and reverse carry a new ID
+and supersede the previous completion. C and C# hosts can drain IDs using
+`gk_view_nav_ops_with_ids`. If an animation reaches its endpoint while a replacement prepares,
+retain both track endpoints until setup succeeds or fails. The navigator defers history settlement
+in this case. Preload views and reserve history and operation buffers during warmup for
+allocation-free input and animation.
 
 ## 7. Editor
 

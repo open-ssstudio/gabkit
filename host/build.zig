@@ -215,7 +215,44 @@ pub fn addAndroidApk(b: *std.Build, dep: *std.Build.Dependency, options: Android
     return android_apk.package(b, dep, release, sdk.found, options, libs, ndk);
 }
 
+// The pinned stb progressive decoder skips blocks whose bits are already buffered once it meets a
+// marker, and counts padding zeros as data. The two string patches below fix that; a truncated
+// progressive file is then an error rather than a partial image. Re-check both when bumping the pin
+// (the panics fire if the patched text moved). Fuzz corpus from the review:
+// ui/artifacts/review-gaps/jpegfuzz (ui-runtime-gaps branch), 300k mutations clean under ASan/UBSan.
+fn jpegHeaders(b: *std.Build, stb: *std.Build.Dependency) std.Build.LazyPath {
+    const header = "stb_image.h";
+    b.dependOnFileMetadata(stb.path(header));
+    const io = b.graph.io;
+    const dir = stb.builder.root.openDir(io, ".", .{}) catch @panic("Cannot open the pinned stb directory");
+    defer dir.close(io);
+    const original = dir.readFileAlloc(io, header, b.allocator, .limited(1 << 20)) catch @panic("Cannot read the pinned stb header");
+    // Keep consuming real bits and end-of-band runs after the reader sees a progressive scan marker.
+    const with_buffered_scan = patchStb(
+        b.allocator,
+        original,
+        "if (!z->nomore) {\n                  if (z->spec_start == 0)",
+        "if (!z->nomore || z->code_bits > 0 || z->eob_run > 0) {\n                  if (z->spec_start == 0)",
+    );
+    // Preserve the count of real buffered bits instead of padding progressive scans past their marker.
+    const patched = patchStb(
+        b.allocator,
+        with_buffered_scan,
+        "static void stbi__grow_buffer_unsafe(stbi__jpeg *j)\n{\n   do {",
+        "static void stbi__grow_buffer_unsafe(stbi__jpeg *j)\n{\n   if (j->progressive && j->nomore) return;\n   do {",
+    );
+    const files = b.addWriteFiles();
+    _ = files.add(header, patched);
+    return files.getDirectory();
+}
+
+fn patchStb(a: std.mem.Allocator, header: []const u8, old: []const u8, new: []const u8) []const u8 {
+    if (std.mem.count(u8, header, old) != 1) @panic("Unexpected stb progressive scan implementation");
+    return std.mem.replaceOwned(u8, a, header, old, new) catch @panic("out of memory");
+}
+
 fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) ?Modules {
+    const stb = b.lazyDependency("stb", .{}) orelse return null;
     const android = target.result.abi.isAndroid();
     const ios = target.result.os.tag == .ios;
     const source = if (android or ios)
@@ -252,6 +289,12 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         },
     });
     host.addIncludePath(source.path("include"));
+    host.addIncludePath(jpegHeaders(b, stb));
+    host.addCSourceFile(.{ .file = b.path("src/gpu/jpeg.c") });
+    if (ios) {
+        const sdk = b.graph.environ_map.get("IOS_SDKROOT").?;
+        host.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr", "include" }) });
+    }
     if (!ios) {
         host.addSystemIncludePath(source.path("src/video/khronos"));
         host.addCSourceFile(.{ .file = b.path("src/vulkan_probe.c") });

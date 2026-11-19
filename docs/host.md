@@ -202,6 +202,31 @@ for synthetic italic, and the SDF weight offset. Inline icons use regular textur
 underline or strike use the white texture. When a text engine reports a uniform SDF raster em,
 the runtime uses it to keep adjacent glyphs of the same size and effects in one raylib batch.
 
+Use `Drawer.loadImage(bytes, options)` to detect PNG or JPEG by signature and upload RGBA8.
+`loadPng(bytes)` remains available for PNG, and `loadJpeg(bytes, options)` explicitly selects JPEG.
+The JPEG decoder supports eight-bit grayscale and three-component baseline and progressive images.
+CMYK and 12-bit JPEGs return `UnsupportedImage`, as do unknown signatures. Recognized images that
+fail to decode return `ImageDecode` through `loadImage`. Register the uploaded texture's dimensions
+and handle with the runtime UI texture registry and renderer to use it in a sprite.
+
+JPEG reduces packaged size. A decoded 1080 × 2340 RGBA8 texture still uses about 10 MB of GPU
+memory before mipmaps. ASTC or ETC2 compressed textures could reduce GPU memory in a later change.
+
+World textures can opt into mipmaps with
+`Drawer.loadRgbaWithOptions(pixels, width, height, pitch, .{ .mips = true })`. The drawer uploads
+level zero and generates the remaining levels in the same GPU submission. World sprites keep their
+point or linear filter within a level and interpolate linearly between levels. UI commands sample
+level zero, including when they share a texture with a world sprite. The same `.mips` option is
+available through `loadImage` and `loadJpeg`. Mipmapped sprite-sheet regions can bleed into adjacent
+cells at lower levels. Pad each cell or use a separate texture per sprite. Any future path that
+re-uploads level zero must regenerate the mip levels.
+
+On Android, the SDL GPU path uses Vulkan 1.1 on Mali, including devices that also expose GLES.
+Mip generation uses linear blits on RGBA8 UNORM and requires source blit, destination blit, and
+linear sampling support for that format. The drawer sets both SDL texture usage flags,
+`SAMPLER` and `COLOR_TARGET`. SDL handles the Vulkan transfer usage. The rectangular Vulkan path
+clamps each dimension to at least one texel when generating the smaller levels.
+
 Set `Sprite.blend` or the solid command's `blend` to select straight alpha, premultiplied alpha,
 additive, additive with premultiplied input, or replacement. Premultiply both texture and tint RGB
 for premultiplied modes. Straight alpha, premultiplied alpha and both additive modes share one

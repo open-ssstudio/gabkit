@@ -1,3 +1,4 @@
+const image = @import("image.zig");
 const std = @import("std");
 const builtin = @import("builtin");
 const hash = @import("gk_hash");
@@ -12,6 +13,7 @@ const dev = @import("device.zig");
 
 pub const Device = dev.Device;
 pub const Texture = batch.Texture;
+pub const TextureOptions = struct { mips: bool = false };
 pub const Sprite = batch.Sprite;
 pub const Blend = batch.Blend;
 pub const Filter = batch.Filter;
@@ -242,7 +244,7 @@ pub const Drawer = struct {
     pipelines: pipeline.Set = .{},
     swapchain_pipelines: pipeline.Set = .{},
     swapchain_format: sdl.SDL_GPUTextureFormat = sdl.SDL_GPU_TEXTUREFORMAT_INVALID,
-    samplers: [2]?*sdl.SDL_GPUSampler = @splat(null),
+    samplers: [4]?*sdl.SDL_GPUSampler = @splat(null),
     solid: ?Texture = null,
 
     pub fn init(a: std.mem.Allocator, device: Device, options: Options) !Drawer {
@@ -284,10 +286,12 @@ pub const Drawer = struct {
         drawer.index = try drawer.makeIndices();
         drawer.pipelines = try .init(device, dev.rgba);
         for (&drawer.samplers, 0..) |*out, i| {
-            const filter: sdl.SDL_GPUFilter = if (i == 0) sdl.SDL_GPU_FILTER_NEAREST else sdl.SDL_GPU_FILTER_LINEAR;
+            const filter: sdl.SDL_GPUFilter = if (i % 2 == 0) sdl.SDL_GPU_FILTER_NEAREST else sdl.SDL_GPU_FILTER_LINEAR;
             out.* = sdl.SDL_CreateGPUSampler(device.handle, &.{
                 .min_filter = filter,
                 .mag_filter = filter,
+                .mipmap_mode = if (i < 2) sdl.SDL_GPU_SAMPLERMIPMAPMODE_NEAREST else sdl.SDL_GPU_SAMPLERMIPMAPMODE_LINEAR,
+                .max_lod = if (i < 2) 0 else 32,
                 .address_mode_u = sdl.SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
                 .address_mode_v = sdl.SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
                 .address_mode_w = sdl.SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
@@ -344,26 +348,50 @@ pub const Drawer = struct {
         drawer.unfenced_submit = false;
     }
 
+    /// Detects PNG or JPEG by signature and uploads RGBA pixels.
+    pub fn loadImage(drawer: *Drawer, bytes: []const u8, options: TextureOptions) !Texture {
+        return switch (try image.format(bytes)) {
+            .png => drawer.loadPngWithOptions(bytes, options) catch |failure| switch (failure) {
+                error.PngStream, error.PngDecode, error.PngConvert => error.ImageDecode,
+                else => |other| other,
+            },
+            .jpeg => drawer.loadJpeg(bytes, options),
+        };
+    }
+
+    pub fn loadJpeg(drawer: *Drawer, jpeg: []const u8, options: TextureOptions) !Texture {
+        const decoded = try image.decodeJpeg(jpeg);
+        defer decoded.deinit();
+        return drawer.loadRgbaWithOptions(decoded.pixels, decoded.width, decoded.height, decoded.width * 4, options);
+    }
+
     pub fn loadPng(drawer: *Drawer, png: []const u8) !Texture {
-        const stream = sdl.SDL_IOFromConstMem(png.ptr, png.len) orelse return error.PngStream;
-        const surface = sdl.SDL_LoadPNG_IO(stream, true) orelse return error.PngDecode;
-        defer sdl.SDL_DestroySurface(surface);
-        const rgba = sdl.SDL_ConvertSurface(surface, sdl.SDL_PIXELFORMAT_RGBA32) orelse return error.PngConvert;
+        return drawer.loadPngWithOptions(png, .{});
+    }
+
+    fn loadPngWithOptions(drawer: *Drawer, png: []const u8, options: TextureOptions) !Texture {
+        const rgba = try image.decodePng(png);
         defer sdl.SDL_DestroySurface(rgba);
-        if (rgba[0].w <= 0 or rgba[0].h <= 0 or rgba[0].pitch <= 0) return error.InvalidTextureSize;
-        const w: u32 = @intCast(rgba[0].w);
-        const h: u32 = @intCast(rgba[0].h);
-        const pitch: u32 = @intCast(rgba[0].pitch);
-        const pixels: [*]const u8 = @ptrCast(rgba[0].pixels orelse return error.PngConvert);
-        return drawer.loadRgba(pixels[0 .. @as(usize, pitch) * h], w, h, pitch);
+        if (rgba.w <= 0 or rgba.h <= 0 or rgba.pitch <= 0) return error.InvalidTextureSize;
+        const w: u32 = @intCast(rgba.w);
+        const h: u32 = @intCast(rgba.h);
+        const pitch: u32 = @intCast(rgba.pitch);
+        const pixels: [*]const u8 = @ptrCast(rgba.pixels orelse return error.PngConvert);
+        return drawer.loadRgbaWithOptions(pixels[0 .. @as(usize, pitch) * h], w, h, pitch, options);
     }
 
     pub fn loadRgba(drawer: *Drawer, pixels: []const u8, w: u32, h: u32, pitch: u32) !Texture {
+        return drawer.loadRgbaWithOptions(pixels, w, h, pitch, .{});
+    }
+
+    pub fn loadRgbaWithOptions(drawer: *Drawer, pixels: []const u8, w: u32, h: u32, pitch: u32, options: TextureOptions) !Texture {
         const bytes = try rgbaBytes(w, h);
         const stride = w * 4;
         if (pitch < stride or @as(u64, h - 1) * pitch + stride > pixels.len) return error.InvalidTextureSize;
         const device = drawer.device;
-        const texture = try device.image(w, h, 1, dev.rgba, sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER, false);
+        const levels = if (options.mips) std.math.log2_int(u32, @max(w, h)) + 1 else 1;
+        const usage = sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER | (if (levels > 1) sdl.SDL_GPU_TEXTUREUSAGE_COLOR_TARGET else 0);
+        const texture = try device.imageWithLevels(w, h, 1, dev.rgba, usage, false, levels);
         errdefer sdl.SDL_ReleaseGPUTexture(device.handle, texture);
         const staging = try device.transfer(sdl.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, bytes);
         defer sdl.SDL_ReleaseGPUTransferBuffer(device.handle, staging);
@@ -375,8 +403,9 @@ pub const Drawer = struct {
         const pass = sdl.SDL_BeginGPUCopyPass(cmd);
         sdl.SDL_UploadToGPUTexture(pass, &.{ .transfer_buffer = staging }, &.{ .texture = texture, .w = w, .h = h, .d = 1 }, false);
         sdl.SDL_EndGPUCopyPass(pass);
+        if (levels > 1) generateMips(device, cmd, texture, w, h, levels);
         if (!sdl.SDL_SubmitGPUCommandBuffer(cmd)) return error.GpuSubmit;
-        return .{ .handle = texture, .width = w, .height = h, .owner = device.handle };
+        return .{ .handle = texture, .width = w, .height = h, .owner = device.handle, .mips = levels > 1 };
     }
 
     pub fn releaseTexture(drawer: *Drawer, texture: Texture) void {
@@ -508,7 +537,11 @@ pub const Drawer = struct {
     fn world(drawer: *Drawer, commands: []const World, sample: batch.Sample) void {
         const src: draw.Rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 };
         for (commands) |cmd| switch (cmd) {
-            .sprite => |s| drawer.batch.quad(s, spriteSample(s.filter, sample), .{}, null),
+            .sprite => |s| {
+                const base = spriteSample(s.filter, sample);
+                const selected: batch.Sample = if (!s.texture.mips) base else if (base == .sprite_linear) .sprite_mip_linear else .sprite_mip_point;
+                drawer.batch.quad(s, selected, .{}, null);
+            },
             .solid => |q| drawer.batch.quad(.{ .texture = drawer.solid.?, .src = src, .dst = q.dst, .tint = q.tint, .blend = q.blend }, sample, .{}, null),
         };
     }
@@ -948,12 +981,38 @@ pub const Drawer = struct {
                 });
                 active_clip = run.clip;
             }
-            const linear = run.sample == .sprite_linear or run.sample == .glyph_linear;
-            sdl.SDL_BindGPUFragmentSamplers(pass, 0, &.{ .texture = run.texture, .sampler = drawer.samplers[@intFromBool(linear)] }, 1);
+            const sampler: usize = switch (run.sample) {
+                .sprite_point, .glyph_point => 0,
+                .sprite_linear, .glyph_linear => 1,
+                .sprite_mip_point => 2,
+                .sprite_mip_linear => 3,
+            };
+            sdl.SDL_BindGPUFragmentSamplers(pass, 0, &.{ .texture = run.texture, .sampler = drawer.samplers[sampler] }, 1);
             sdl.SDL_DrawGPUIndexedPrimitives(pass, run.count, 1, run.first, run.base_vertex, 0);
         }
     }
 };
+
+fn generateMips(device: Device, cmd: *sdl.SDL_GPUCommandBuffer, texture: *sdl.SDL_GPUTexture, w: u32, h: u32, levels: u32) void {
+    const last: u5 = @intCast(levels - 1);
+    if (device.metal or (@min(w, h) >> last) != 0) {
+        sdl.SDL_GenerateMipmapsForGPUTexture(cmd, texture);
+        return;
+    }
+
+    // SDL 3.4.20's Vulkan generator shifts both axes without clamping the shorter axis to 1.
+    var source: sdl.SDL_GPUBlitRegion = .{ .texture = texture, .w = w, .h = h };
+    for (1..levels) |level| {
+        const dest: sdl.SDL_GPUBlitRegion = .{
+            .texture = texture,
+            .mip_level = @intCast(level),
+            .w = @max(1, source.w / 2),
+            .h = @max(1, source.h / 2),
+        };
+        sdl.SDL_BlitGPUTexture(cmd, &.{ .source = source, .destination = dest, .load_op = sdl.SDL_GPU_LOADOP_DONT_CARE, .filter = sdl.SDL_GPU_FILTER_LINEAR });
+        source = dest;
+    }
+}
 
 fn spriteSample(filter: ?Filter, default: batch.Sample) batch.Sample {
     return switch (filter orelse return default) {
@@ -1052,5 +1111,6 @@ pub const Offscreen = struct {
 };
 
 test {
+    _ = image;
     _ = atlas;
 }
