@@ -112,6 +112,20 @@ For the Android app image, use `<symbols>/<abi>/libmain.so` from the H2 symbols 
 address at a function boundary, symbolize the preceding instruction. Android tombstones can also be
 decoded with `ndk-stack -sym <symbols>/<abi>`.
 
+### Sharing a report
+
+Call `host.share.text(title, body)` from a running host to queue Android's system share sheet.
+The generated `MainActivity` sends both UTF-8 strings as inline `text/plain` on the UI thread.
+The combined 32 KiB UTF-8 input limit leaves room in the shared oneway Binder budget (about
+512 KiB). Android sends the body twice per Binder hop, as UTF-16 in both `EXTRA_TEXT` and
+`ClipData`. A full 16 KiB crash report fits inline, so the APK needs no file provider.
+Success means the UI thread accepted the request. The activity logs and skips the launch if
+it has yet to resume, is paused, or is finishing or destroyed. It also logs exceptions thrown
+while opening the chooser.
+`error.ShareUnavailable` covers invalid UTF-8, oversized input, a missing activity bridge, and
+failures while queuing. Desktop and iOS return `error.Unsupported`. Games can offer Copy using
+`SDL_SetClipboardText`; its argument is a NUL-terminated UTF-8 string.
+
 ## Pre-init
 
 Set `Config.pre_init` to a function accepting `*const host.app.PreInitContext` to configure SDL before
@@ -381,17 +395,25 @@ The generated `<application_id>.MainActivity` subclasses the pinned SDL Java act
 `main`. The APK bundles DEX and both native libraries. The libraries are stored with 16 KiB
 alignment and Android loads them directly from the APK.
 
+To migrate, change `create_game(b, dep, target, optimize)` to
+`create_game(b, dep, target, optimize, modules: host.AndroidApkModules)`. Use `modules.gk_host`,
+`modules.gk_ui`, and `modules.asset_ndk` for any matching imports in the game and its submodules.
+For a separate dependency lookup inside the callback, pass its `target` and `optimize` to
+`b.dependency("gabkit_host", .{ .target = target, .optimize = optimize })` to resolve the same
+per-ABI host and imports. Reserve the consumer-target `dep` argument for package paths.
+
 APK steps require Zig, the Android SDK and NDK, and JDK 17 or newer (`java`, `javac`, `jar`, and
 `keytool` for debug signing). For the default target SDK 35, install SDK platform `android-35` and build-tools
 `36.0.0`. Change `target_sdk` (34 or later) and `build_tools_version` in the options to select
 other installed versions. SDK lookup uses `ANDROID_HOME`, then `ANDROID_SDK_ROOT`, then `~/Android/Sdk`.
 The NDK still follows the native Android lookup above. The SDL glue uses Java 11 bytecode and
-compiles against the selected Android platform JAR. The `test` and `cross` steps run without
-the JDK, Android platform JAR or build-tools.
+compiles against the selected Android platform JAR. Set `native_step` to a build step to compile
+both APK libraries with only the NDK. The `test`, `consumer` and `cross` steps run without the
+JDK, Android platform JAR or build-tools.
 
 ```zig
 const apk = host.addAndroidApk(b, dep, .{
-    .create_game = mobileGame,
+    .create_game = apkGame,
     .assets = b.path("assets"),
     .identity = .{
         .application_id = "dev.example.game",
@@ -411,7 +433,7 @@ const apk = host.addAndroidApk(b, dep, .{
 b.step("apk", "Build the Android APK").dependOn(&b.addInstallFile(apk, "game.apk").step);
 ```
 
-See the [consumer build](../host/tests/consumer/build.zig) for the `mobileGame` callback. Icon
+See the [consumer build](../host/tests/consumer/build.zig) for the `apkGame` callback. Icon
 paths are relative to the game's build root or absolute. Supply density-specific PNGs.
 The manifest enables hardware acceleration and the game category, and uses portrait orientation
 by default. Android version codes are positive integers up to 2,147,483,647.
@@ -474,6 +496,11 @@ zig build apk                         # zig-out/dev.gabkit.consumer.apk
 zig build android-smoke
 ```
 
+To exercise Share on an emulator or device, install the consumer APK, run
+`adb shell setprop debug.gabkit.share 1`, and cold-launch `dev.gabkit.consumer/.MainActivity`.
+The chooser receives the pending crash report or a fixed test message. Set
+`debug.gabkit.share` to `0` to disable the startup request.
+
 Any game can register the same step and supply its launch activity and startup log markers.
 
 ```zig
@@ -513,3 +540,4 @@ timed out. Arm64 devices and real-device Vulkan drivers remain unverified.
 iOS SDL is not built yet. If `IOS_SDKROOT` points to an iPhoneOS SDK, the host cross step can compile the
 arm64 Zig callback archive with target-native SDL header translation. This is a compile check. Device
 linkage would also need an iOS SDL build and the C main-callback shim. iOS packaging is deferred.
+The host has no UIKit share bridge yet.

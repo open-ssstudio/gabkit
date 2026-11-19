@@ -4,6 +4,12 @@ const Build = std.Build;
 const Path = Build.LazyPath;
 const Run = Build.Step.Run;
 
+pub const Modules = struct {
+    gk_host: *Build.Module,
+    gk_ui: *Build.Module,
+    asset_ndk: *Build.Module,
+};
+
 pub const Options = struct {
     identity: Identity,
     optimize: std.builtin.OptimizeMode = .safe,
@@ -11,7 +17,9 @@ pub const Options = struct {
     assets: ?Path = null,
     stored_asset_extensions: []const []const u8 = &.{ "png", "ogg", "mp3", "webp", "ktx", "zip", "jpg", "jpeg", "wav", "opus", "ktx2", "mp4", "webm" },
     symbols_dir: []const u8 = "symbols",
-    create_game: *const fn (*Build, *Build.Dependency, Build.ResolvedTarget, std.builtin.OptimizeMode) *Build.Module,
+    /// Also build both native libraries when this step runs, with only the NDK required.
+    native_step: ?*Build.Step = null,
+    create_game: *const fn (*Build, *Build.Dependency, Build.ResolvedTarget, std.builtin.OptimizeMode, Modules) *Build.Module,
 };
 
 pub const SmokeOptions = struct {
@@ -189,10 +197,50 @@ pub fn package(b: *Build, dep: *Build.Dependency, sdl: *Build.Dependency, sdk: S
     const id = options.identity;
     const activity = b.addWriteFiles().add("MainActivity.java", b.fmt(
         \\package {s};
+        \\
+        \\import android.content.Intent;
+        \\import android.os.Handler;
+        \\import android.os.Looper;
+        \\import android.util.Log;
+        \\
         \\public final class MainActivity extends org.libsdl.app.SDLActivity {{
+        \\    private final Handler shareHandler = new Handler(Looper.getMainLooper());
+        \\    private boolean resumed;
+        \\
         \\    @Override
         \\    protected String[] getLibraries() {{
         \\        return new String[] {{ "main" }};
+        \\    }}
+        \\
+        \\    @Override
+        \\    protected void onResume() {{
+        \\        super.onResume();
+        \\        resumed = true;
+        \\    }}
+        \\
+        \\    @Override
+        \\    protected void onPause() {{
+        \\        resumed = false;
+        \\        super.onPause();
+        \\    }}
+        \\
+        \\    public boolean gkShareText(String title, String body) {{
+        \\        return shareHandler.post(() -> {{
+        \\            if (!resumed || isFinishing() || isDestroyed()) {{
+        \\                Log.w("GabKit", "Skipped the share sheet because the activity is paused or closing");
+        \\                return;
+        \\            }}
+        \\            try {{
+        \\                Intent send = new Intent(Intent.ACTION_SEND);
+        \\                send.setType("text/plain");
+        \\                send.putExtra(Intent.EXTRA_TITLE, title);
+        \\                send.putExtra(Intent.EXTRA_SUBJECT, title);
+        \\                send.putExtra(Intent.EXTRA_TEXT, body);
+        \\                startActivity(Intent.createChooser(send, title));
+        \\            }} catch (RuntimeException failure) {{
+        \\                Log.w("GabKit", "Could not open the share sheet", failure);
+        \\            }}
+        \\        }});
         \\    }}
         \\}}
     , .{id.application_id}));
