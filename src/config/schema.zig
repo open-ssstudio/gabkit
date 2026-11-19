@@ -1,7 +1,9 @@
 //! Schema vocabulary for config tables. A schema is a Zig struct; every field becomes one column.
 //!
 //! Field types: ints of 8/16/32/64 bits, `f32`/`f64`, `bool`, enums with an integer tag, `StrRef`,
-//! `RowRef(OtherSchema)` and `ChildList(ChildSchema)`. A field with a default value is optional in the source.
+//! `RowRef(OtherSchema)`, `ChildList(ChildSchema)`, `ScalarList(T)` and `?T`.
+//! Lists accept scalar elements and support typed defaults. Optional columns accept scalar values or an
+//! unkeyed child struct. Missing and null optional cells both read as null. Other fields use their defaults.
 //! Optional declarations on the schema struct:
 //!   `pub const key = .id;`            the key column (ints of at most 32 bits, or `StrRef`);
 //!   `pub const table_name = "units";` name used in messages, the registry and LiveApply (default `@typeName`).
@@ -26,11 +28,11 @@ pub fn RowRef(comptime Target: type) type {
 
         pub fn fromIndex(i: u32) @This() {
             std.debug.assert(i != 0xFFFF_FFFF);
-            return @enumFromInt(i);
+            return @fromBackingInt(@intCast(i));
         }
 
         pub fn index(self: @This()) ?u32 {
-            return if (self == .none) null else @intFromEnum(self);
+            return if (self == .none) null else @backingInt(self);
         }
     };
 }
@@ -45,7 +47,15 @@ pub fn ChildList(comptime Child: type) type {
     };
 }
 
-pub const Kind = enum { int, float, bool, @"enum", str, ref, child };
+/// JSON array of scalar values. The reader returns a slice borrowed from the blob.
+pub fn ScalarList(comptime T: type) type {
+    requireScalar(T);
+    return []const T;
+}
+
+pub const ListRange = extern struct { off: u32, len: u32 };
+
+pub const Kind = enum { int, float, bool, @"enum", str, ref, child, list, optional };
 
 pub fn kindOf(comptime T: type) Kind {
     switch (@typeInfo(T)) {
@@ -73,8 +83,58 @@ pub fn kindOf(comptime T: type) Kind {
             if (@hasDecl(T, "gk_child")) return .child;
             @compileError("config column type " ++ @typeName(T) ++ " is not supported");
         },
+        .pointer => |p| {
+            if (p.size != .slice or T != []const p.child)
+                @compileError("config scalar lists must be []const T");
+            requireScalar(p.child);
+            return .list;
+        },
+        .optional => |o| {
+            if (comptime childSchema(T)) |Child| {
+                if (comptime keyField(Child) != null) @compileError("optional config child schemas cannot have a key");
+            } else requireScalar(o.child);
+            return .optional;
+        },
         else => @compileError("config column type " ++ @typeName(T) ++ " is not supported"),
     }
+}
+
+fn requireScalar(comptime T: type) void {
+    switch (comptime kindOf(T)) {
+        .int, .float, .bool, .@"enum", .str, .ref => {},
+        else => @compileError("expected a config scalar, got " ++ @typeName(T)),
+    }
+}
+
+pub fn childSchema(comptime T: type) ?type {
+    return switch (@typeInfo(T)) {
+        .@"struct" => if (@hasDecl(T, "gk_child")) T.gk_child else null,
+        .optional => |o| if (@typeInfo(o.child) == .@"struct" and o.child != StrRef and
+            !@hasDecl(o.child, "gk_child")) o.child else null,
+        else => null,
+    };
+}
+
+/// The payload type of a cell, before adding the presence byte for an optional column.
+pub fn Payload(comptime T: type) type {
+    return switch (comptime kindOf(T)) {
+        .list => ListRange,
+        .optional => if (childSchema(T) != null) u32 else @typeInfo(T).optional.child,
+        else => T,
+    };
+}
+
+pub fn cellAlign(comptime T: type) usize {
+    const P = Payload(T);
+    return if (@typeInfo(P) == .@"struct") 4 else @sizeOf(P);
+}
+
+pub fn cellSize(comptime T: type) usize {
+    const P = Payload(T);
+    return if (comptime kindOf(T) == .optional)
+        std.mem.alignForward(usize, @sizeOf(P) + 1, cellAlign(T))
+    else
+        @sizeOf(P);
 }
 
 pub fn tableName(comptime S: type) []const u8 {
@@ -114,7 +174,7 @@ pub fn treeSize(comptime S: type) usize {
     return comptime blk: {
         var n: usize = 1;
         for (@typeInfo(S).@"struct".field_types) |FT| {
-            if (kindOf(FT) == .child) n += treeSize(FT.gk_child);
+            if (childSchema(FT)) |Child| n += treeSize(Child);
         }
         break :blk n;
     };
@@ -126,19 +186,24 @@ pub fn childOffset(comptime S: type, comptime field_index: usize) usize {
         var n: usize = 1;
         const types = @typeInfo(S).@"struct".field_types;
         for (types[0..field_index]) |FT| {
-            if (kindOf(FT) == .child) n += treeSize(FT.gk_child);
+            if (childSchema(FT)) |Child| n += treeSize(Child);
         }
         break :blk n;
     };
 }
 
 fn typeSig(comptime T: type) []const u8 {
-    switch (kindOf(T)) {
+    switch (comptime kindOf(T)) {
         .int, .float => return @typeName(T),
         .bool => return "bool",
         .str => return "str",
         .ref => return "ref(" ++ tableName(T.gk_row_ref) ++ ")",
         .child => return "child" ++ signature(T.gk_child),
+        .list => return "list(" ++ typeSig(@typeInfo(T).pointer.child) ++ ")",
+        .optional => return if (childSchema(T)) |Child|
+            "optional-child" ++ signature(Child)
+        else
+            "optional(" ++ typeSig(@typeInfo(T).optional.child) ++ ")",
         .@"enum" => {
             const e = @typeInfo(T).@"enum";
             return comptime blk: {
@@ -161,6 +226,11 @@ pub fn signature(comptime S: type) []const u8 {
         var out: []const u8 = "gkcb1{";
         for (info.@"struct".field_names, info.@"struct".field_types, info.@"struct".field_attrs, 0..) |name, FT, attr, i| {
             if (attr.@"comptime") @compileError(@typeName(S) ++ "." ++ name ++ ": comptime fields are not columns");
+            if (kindOf(FT) == .optional) {
+                if (attr.defaultValue(FT)) |dv| {
+                    if (dv != null) @compileError(@typeName(S) ++ "." ++ name ++ ": optional columns can only default to null");
+                }
+            }
             out = out ++ (if (i > 0) ";" else "") ++ name ++ ":" ++ typeSig(FT);
         }
         out = out ++ "}";

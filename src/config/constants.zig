@@ -1,8 +1,9 @@
 //! Constants (GConst replacement): constants JSON -> typed Zig accessors + a small blob.
 //!
 //! The JSON is nested objects; arrays are indexed by rank. Types are inferred from the values: integers are `i32`
-//! (or `i64` when any value needs it), other numbers `f64`, `bool`, and strings. Array elements must agree
-//! (ints widen to `f64` next to a float; objects must have the same keys; lengths of nested arrays must match).
+//! (or `i64` when any value needs it), other numbers `f64` by default, plus bools and strings. Set `Options.float_type` to `.f32` for a source.
+//! Array elements must agree
+//! (ints widen to the selected float type next to a float; objects must have the same keys; lengths of nested arrays must match).
 //!
 //! Two products, split so that tuning stays cheap:
 //!   - the blob holds values at constant offsets and changes on every value edit;
@@ -39,7 +40,11 @@ pub const Generated = struct {
     }
 };
 
-const Kind = enum { i32, i64, f64, bool, str, object, array };
+pub const Options = struct {
+    float_type: enum { f64, f32 } = .f64,
+};
+
+const Kind = enum { i32, i64, f32, f64, bool, str, object, array };
 
 const Node = struct {
     kind: Kind,
@@ -59,6 +64,7 @@ const Node = struct {
 const Builder = struct {
     arena: Allocator,
     detail: *ErrorDetail,
+    options: Options,
 
     fn fail(self: *Builder, comptime fmt: []const u8, args: anytype) GenError {
         self.detail.set(fmt, args);
@@ -76,7 +82,17 @@ const Builder = struct {
             .bool => return self.node(.{ .kind = .bool }),
             .integer => |i| return self.node(.{ .kind = if (i >= std.math.minInt(i32) and i <= std.math.maxInt(i32)) .i32 else .i64 }),
             .float => return self.node(.{ .kind = .f64 }),
-            .number_string => return self.fail("{s}: number out of range", .{path}),
+            .number_string => |token| {
+                if (self.options.float_type != .f32) return self.fail("{s}: number out of range", .{path});
+                if (json.isNumberFormattedLikeAnInteger(token)) {
+                    const number = json.Value.parseFromNumberSlice(token);
+                    if (number == .integer) return self.infer(number, path);
+                    return self.fail("{s}: number out of range", .{path});
+                }
+                const number = std.fmt.parseFloat(f32, token) catch return self.fail("{s}: invalid f32", .{path});
+                if (!std.math.isFinite(number)) return self.fail("{s}: number out of f32 range", .{path});
+                return self.node(.{ .kind = .f32 });
+            },
             .string => return self.node(.{ .kind = .str }),
             .null => return self.fail("{s}: null has no type", .{path}),
             .object => |o| {
@@ -126,11 +142,11 @@ const Builder = struct {
         const sb = b.kind;
         const numeric = struct {
             fn isNum(k: Kind) bool {
-                return k == .i32 or k == .i64 or k == .f64;
+                return k == .i32 or k == .i64 or k == .f32 or k == .f64;
             }
         };
         if (numeric.isNum(sa) and numeric.isNum(sb)) {
-            const k: Kind = if (sa == .f64 or sb == .f64) .f64 else .i64;
+            const k: Kind = if (sa == .f64 or sb == .f64) .f64 else if (sa == .f32 or sb == .f32) .f32 else .i64;
             return self.node(.{ .kind = k });
         }
         return self.fail("{s}: mixed types ({s} and {s})", .{ path, @tagName(sa), @tagName(sb) });
@@ -140,7 +156,7 @@ const Builder = struct {
 /// Assigns size/alignment/offsets. Object field offsets are relative to the object start.
 fn layout(arena: Allocator, n: *Node) Allocator.Error!void {
     switch (n.kind) {
-        .i32 => n.* = withLayout(n.*, 4, 4),
+        .i32, .f32 => n.* = withLayout(n.*, 4, 4),
         .i64, .f64 => n.* = withLayout(n.*, 8, 8),
         .bool => n.* = withLayout(n.*, 1, 1),
         .str => n.* = withLayout(n.*, 8, 4),
@@ -205,6 +221,11 @@ fn writeValue(arena: Allocator, pool: *Pool, n: *const Node, v: json.Value, buf:
     switch (n.kind) {
         .i32 => std.mem.writeInt(i32, buf[off..][0..4], @intCast(asInt(v)), .little),
         .i64 => std.mem.writeInt(i64, buf[off..][0..8], asInt(v), .little),
+        .f32 => {
+            // The f32 source keeps number tokens through inference to avoid decimal -> f64 -> f32 rounding.
+            const value = std.fmt.parseFloat(f32, v.number_string) catch unreachable;
+            std.mem.writeInt(u32, buf[off..][0..4], @bitCast(value), .little);
+        },
         .f64 => std.mem.writeInt(u64, buf[off..][0..8], @bitCast(asFloat(v)), .little),
         .bool => buf[off] = @intFromBool(v.bool),
         .str => {
@@ -232,7 +253,7 @@ fn writeValue(arena: Allocator, pool: *Pool, n: *const Node, v: json.Value, buf:
 }
 
 fn asInt(v: json.Value) i64 {
-    return v.integer;
+    return if (v == .integer) v.integer else std.fmt.parseInt(i64, v.number_string, 10) catch unreachable;
 }
 
 fn asFloat(v: json.Value) f64 {
@@ -249,10 +270,10 @@ const Shape = struct {
     id: u64,
 };
 
-fn parseShape(arena: Allocator, source: []const u8, detail: *ErrorDetail) GenError!struct { Shape, json.Value } {
-    var b: Builder = .{ .arena = arena, .detail = detail };
+fn parseShape(arena: Allocator, source: []const u8, options: Options, detail: *ErrorDetail) GenError!struct { Shape, json.Value } {
+    var b: Builder = .{ .arena = arena, .detail = detail, .options = options };
     detail.clear();
-    const v = json.parseFromSliceLeaky(json.Value, arena, source, .{}) catch |e| switch (e) {
+    const v = json.parseFromSliceLeaky(json.Value, arena, source, .{ .parse_numbers = options.float_type == .f64 }) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             detail.set("constants json: {s}", .{@errorName(e)});
@@ -297,10 +318,14 @@ fn buildBlob(gpa: Allocator, arena: Allocator, shape: Shape, v: json.Value) GenE
 /// `shape_id` in the generated file), and returns the new blob. A shape change fails with `SchemaMismatch`:
 /// regenerate with `generate`.
 pub fn bakeBlob(allocator: Allocator, source_json: []const u8, expected_shape_id: ?u64, detail: *ErrorDetail) GenError![]align(8) u8 {
+    return bakeBlobWith(allocator, source_json, expected_shape_id, .{}, detail);
+}
+
+pub fn bakeBlobWith(allocator: Allocator, source_json: []const u8, expected_shape_id: ?u64, options: Options, detail: *ErrorDetail) GenError![]align(8) u8 {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const shape, const v = try parseShape(arena, source_json, detail);
+    const shape, const v = try parseShape(arena, source_json, options, detail);
     if (expected_shape_id) |e| if (e != shape.id) {
         detail.set("constants shape changed (id {x}, generated code has {x}): regenerate the accessors", .{ shape.id, e });
         return error.SchemaMismatch;
@@ -310,9 +335,13 @@ pub fn bakeBlob(allocator: Allocator, source_json: []const u8, expected_shape_id
 
 /// Shape id of `source_json` without building anything.
 pub fn shapeId(allocator: Allocator, source_json: []const u8, detail: *ErrorDetail) GenError!u64 {
+    return shapeIdWith(allocator, source_json, .{}, detail);
+}
+
+pub fn shapeIdWith(allocator: Allocator, source_json: []const u8, options: Options, detail: *ErrorDetail) GenError!u64 {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
-    const shape, _ = try parseShape(arena_state.allocator(), source_json, detail);
+    const shape, _ = try parseShape(arena_state.allocator(), source_json, options, detail);
     return shape.id;
 }
 
@@ -372,6 +401,7 @@ const Gen = struct {
         return switch (n.kind) {
             .i32 => "i32",
             .i64 => "i64",
+            .f32 => "f32",
             .f64 => "f64",
             .bool => "bool",
             .str => "[]const u8",
@@ -382,7 +412,7 @@ const Gen = struct {
 
     fn access(self: *Gen, n: *const Node, ty: []const u8, off_expr: []const u8) GenErr!void {
         switch (n.kind) {
-            .i32, .i64, .f64, .bool => try self.w.print("self._c.read({s}, {s})", .{ ty, off_expr }),
+            .i32, .i64, .f32, .f64, .bool => try self.w.print("self._c.read({s}, {s})", .{ ty, off_expr }),
             .str => try self.w.print("self._c.readStr({s})", .{off_expr}),
             .object, .array => try self.w.print("{s}{{ ._c = self._c, ._off = {s} }}", .{ ty, off_expr }),
         }
@@ -480,10 +510,14 @@ const prelude =
 /// Generates the accessors (`source`) and the value blob from one constants JSON. `source_name` appears in the
 /// header comment only.
 pub fn generate(allocator: Allocator, source_json: []const u8, source_name: []const u8, detail: *ErrorDetail) GenError!Generated {
+    return generateWith(allocator, source_json, source_name, .{}, detail);
+}
+
+pub fn generateWith(allocator: Allocator, source_json: []const u8, source_name: []const u8, options: Options, detail: *ErrorDetail) GenError!Generated {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const shape, const v = try parseShape(arena, source_json, detail);
+    const shape, const v = try parseShape(arena, source_json, options, detail);
 
     // Types first (into a side buffer), because the prelude names the root type.
     var types: std.Io.Writer.Allocating = .init(arena);
@@ -515,12 +549,12 @@ test "generate, shape stability and errors" {
     try validate(g.blob, &d);
 
     // value edit: same shape id, blob differs, no code change
-    const edited = try bakeBlob(a, 
+    const edited = try bakeBlob(a,
         \\{"Engine":{"TickHz":60,"Name":"core"},"Rates":[0.5,1,2],"Skills":[{"Power":3,"Tag":"a"},{"Power":5,"Tag":"b"}],"On":true}
     , g.shape_id, &d);
     defer a.free(edited);
     try std.testing.expect(!std.mem.eql(u8, edited, g.blob));
-    const g2 = try generate(a, 
+    const g2 = try generate(a,
         \\{"Engine":{"TickHz":60,"Name":"core"},"Rates":[0.5,1,2],"Skills":[{"Power":3,"Tag":"a"},{"Power":5,"Tag":"b"}],"On":true}
     , "test.json", &d);
     defer g2.deinit(a);
@@ -535,4 +569,30 @@ test "generate, shape stability and errors" {
     try std.testing.expectError(error.InvalidArgument, generate(a, "{\"A\":[1,\"x\"]}", "x", &d));
     try std.testing.expectError(error.InvalidArgument, generate(a, "{\"A\":[{\"x\":1},{\"y\":1}]}", "x", &d));
     try std.testing.expectError(error.InvalidArgument, generate(a, "[1]", "x", &d));
+}
+
+test "f32 constants use source precision and keep a separate shape" {
+    const a = std.testing.allocator;
+    var d: ErrorDetail = .{};
+    // Just above an f32 midpoint. An intermediate f64 would round back to the midpoint.
+    const source =
+        \\{"Rate":1.00000005960464477540000000000001,"Rates":[0.5,2],"Count":3}
+    ;
+    const opts: Options = .{ .float_type = .f32 };
+    const g = try generateWith(a, source, "rates.json", opts, &d);
+    defer g.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, g.source, "pub fn Rate(self: Root) f32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, g.source, "pub fn at(self: Root_Rates, rank: usize) f32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, g.source, "pub fn Count(self: Root) i32") != null);
+    try std.testing.expectEqual(@as(u32, 0x3f800001), blob.rd32(g.blob, header_size));
+    try std.testing.expectEqual(@as(f32, 0.5), @as(f32, @bitCast(blob.rd32(g.blob, header_size + 4))));
+    try std.testing.expectEqual(@as(f32, 2), @as(f32, @bitCast(blob.rd32(g.blob, header_size + 8))));
+    try std.testing.expectEqual(g.shape_id, try shapeIdWith(a, source, opts, &d));
+    try std.testing.expect(g.shape_id != try shapeId(a, source, &d));
+    try std.testing.expectError(error.SchemaMismatch, bakeBlob(a, source, g.shape_id, &d));
+    const rebaked = try bakeBlobWith(a, source, g.shape_id, opts, &d);
+    defer a.free(rebaked);
+    try std.testing.expectEqualSlices(u8, g.blob, rebaked);
+    try std.testing.expectError(error.InvalidArgument, generateWith(a, "{\"Rate\":1e39}", "rates.json", opts, &d));
+    try std.testing.expectEqualStrings("$.Rate: number out of f32 range", d.message());
 }

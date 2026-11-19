@@ -305,6 +305,7 @@ fn fuzzTable(comptime S: type, good: []const u8, seed: u64, iters: usize) !void 
         const t = T.load(bad) catch continue;
         accepted += 1;
         for (0..t.len()) |i| {
+            std.mem.doNotOptimizeAway(t.row(i));
             const k = t.keyOf(i);
             try testing.expectEqual(@as(?u32, @intCast(i)), t.find(k));
         }
@@ -376,4 +377,294 @@ test "fuzz: mutated blobs never crash load or find" {
         defer testing.allocator.free(b);
         try fuzzTable(Unit, b, 6, iters);
     }
+}
+
+const ScalarList = schema.ScalarList;
+const R2 = struct {
+    pub const key = .id;
+    pub const table_name = "r2";
+
+    const Lane = struct { Top: f32, Bottom: f32 };
+    id: u8,
+    ints: ScalarList(i16) = &.{ -2, 6 },
+    floats: ScalarList(f32) = &.{},
+    doubles: ScalarList(f64) = &.{},
+    flags: ScalarList(bool) = &.{},
+    kinds: ScalarList(Kind) = &.{},
+    strings: ScalarList(StrRef) = &.{},
+    refs: ScalarList(RowRef(Faction)) = &.{},
+    peers: ScalarList(RowRef(@This())) = &.{},
+    scalar: ?f32,
+    flag: ?bool,
+    kind: ?Kind = null,
+    string: ?StrRef,
+    ref: ?RowRef(Faction),
+    peer: ?RowRef(@This()),
+    lane: ?Lane,
+    ordinary: u16 = 42,
+};
+const r2_json =
+    \\[
+    \\ {"id":1,"ints":[2,4,6],"floats":[0.6,0.25],"doubles":[1.5,2],"flags":[true,false],"kinds":["melee","support"],
+    \\  "strings":["Bumper","LogRoller"],"refs":["DOGS","cats"],"peers":[3,2],"scalar":0,"flag":false,
+    \\  "kind":"melee","string":"","ref":"Cats","peer":3,"lane":{"Top":0.048,"Bottom":0.129},"ordinary":null},
+    \\ {"id":2,"ints":[],"scalar":null,"flag":null,"kind":null,"string":null,"ref":null,"peer":null,"lane":null},
+    \\ {"id":3,"floats":[0.5]}
+    \\]
+;
+
+fn expectR2Read(t: table.Table(R2, .{})) !void {
+    try testing.expectEqual(@as(usize, 3), t.len());
+    const first = t.row(0);
+    try testing.expectEqualSlices(i16, &.{ 2, 4, 6 }, first.ints);
+    try testing.expectEqualSlices(f32, &.{ 0.6, 0.25 }, first.floats);
+    try testing.expectEqualSlices(f64, &.{ 1.5, 2 }, first.doubles);
+    try testing.expectEqualSlices(bool, &.{ true, false }, first.flags);
+    try testing.expectEqualSlices(Kind, &.{ .melee, .support }, first.kinds);
+    try testing.expectEqualStrings("Bumper", t.str(first.strings[0]));
+    try testing.expectEqualStrings("LogRoller", t.str(first.strings[1]));
+    try testing.expectEqual(@as(?u32, 1), first.refs[0].index());
+    try testing.expectEqual(@as(?u32, 0), first.refs[1].index());
+    try testing.expectEqual(@as(?u32, 2), first.peers[0].index());
+    try testing.expectEqual(@as(?u32, 1), first.peers[1].index());
+    try testing.expectEqual(@as(?f32, 0), first.scalar);
+    try testing.expectEqual(@as(?bool, false), first.flag);
+    try testing.expectEqual(@as(?Kind, .melee), first.kind);
+    try testing.expectEqualStrings("", t.str(first.string.?));
+    try testing.expectEqual(@as(?u32, 0), first.ref.?.index());
+    try testing.expectEqual(@as(?u32, 2), first.peer.?.index());
+    try testing.expectEqual(R2.Lane{ .Top = 0.048, .Bottom = 0.129 }, first.lane.?);
+    try testing.expectEqualSlices(f32, &.{0.048}, t.optionalChild(.lane, 0).?.col(.Top));
+    try testing.expect(t.optionalChild(.lane, 1) == null);
+    try testing.expectEqual(@as(u16, 42), first.ordinary);
+
+    for (1..3) |i| {
+        const r = t.row(i);
+        inline for (.{ "scalar", "flag", "kind", "string", "ref", "peer", "lane" }) |field|
+            try testing.expect(@field(r, field) == null);
+    }
+    try testing.expectEqualSlices(i16, &.{}, t.get(.ints, 1));
+    try testing.expectEqualSlices(i16, &.{ -2, 6 }, t.get(.ints, 2));
+    try testing.expectEqualSlices(f32, &.{0.5}, t.get(.floats, 2));
+    try testing.expectEqual(@intFromPtr(first.floats.ptr) + first.floats.len * @sizeOf(f32), @intFromPtr(t.get(.floats, 2).ptr));
+    try testing.expect(@intFromPtr(first.doubles.ptr) >= @intFromPtr(t.bytes.ptr));
+    try testing.expect(@intFromPtr(first.doubles.ptr) + first.doubles.len * @sizeOf(f64) <= @intFromPtr(t.bytes.ptr) + t.bytes.len);
+}
+
+test "scalar lists and optional cells read back without an allocator" {
+    const fb = try bakeOk(Faction, factions_json, .{});
+    defer testing.allocator.free(fb);
+    const opts: bake.BakeOptions = .{ .deps = &.{bake.dep(Faction, fb)} };
+    const b = try bakeOk(R2, r2_json, opts);
+    defer testing.allocator.free(b);
+    try expectR2Read(try table.Table(R2, .{}).load(b));
+
+    try bakeFails(R2, "[{\"id\":1,\"ints\":[1,65536]}]", opts, error.InvalidArgument, "r2 row 1 column 'ints'[1]");
+    try bakeFails(R2, "[{\"id\":1,\"flags\":[null]}]", opts, error.InvalidArgument, "row 1 column 'flags'[0]");
+    try bakeFails(R2, "[{\"id\":1,\"kinds\":[\"melee\",\"tank\"]}]", opts, error.InvalidArgument, "row 1 column 'kinds'[1]");
+    try bakeFails(R2, "[{\"id\":1,\"refs\":[\"Cats\",\"bats\"]}]", opts, error.NotFound, "row 1 column 'refs'[1]");
+    try bakeFails(R2, "[{\"id\":1,\"peers\":[1,2]}]", opts, error.NotFound, "row 1 column 'peers'[1]");
+    try bakeFails(R2, "[{\"id\":1,\"lane\":[]}]", opts, error.InvalidArgument, "row 1 column 'lane'");
+}
+
+test "list and optional column changes invalidate schema ids" {
+    const Old = struct { value: u8 };
+    const Optional = struct { value: ?u8 };
+    const List = struct { value: ScalarList(u8) };
+    const b = try bakeOk(Old, "[{\"value\":1}]", .{});
+    defer testing.allocator.free(b);
+    try testing.expectError(error.SchemaMismatch, table.Table(Optional, .{}).load(b));
+    try testing.expectError(error.SchemaMismatch, table.Table(List, .{}).load(b));
+    try testing.expect(table.Table(Optional, .{}).schema_id != table.Table(List, .{}).schema_id);
+    for ([_]u16{ 1, 3 }) |version| {
+        std.mem.writeInt(u16, b[4..6], version, .little);
+        try testing.expectError(error.VersionMismatch, table.Table(Old, .{}).load(b));
+    }
+}
+
+test "mutated list and optional blobs are safe to load and live apply" {
+    const blob = @import("blob.zig");
+    const LiveApply = @import("live_apply.zig");
+    const T = table.Table(R2, .{});
+    const fb = try bakeOk(Faction, factions_json, .{});
+    defer testing.allocator.free(fb);
+    const opts: bake.BakeOptions = .{ .deps = &.{bake.dep(Faction, fb)}, .index = .sorted };
+    const b = try bakeOk(R2, r2_json, opts);
+    defer testing.allocator.free(b);
+    try fuzzTable(R2, b, 7, 1024);
+
+    var reg = @import("registry.zig").ConfigRegistry.init(testing.allocator);
+    defer reg.deinit();
+    var d: foundation.ErrorDetail = .{};
+    const old = try bakeOk(R2, "[{\"id\":1}]", opts);
+    defer testing.allocator.free(old);
+    try reg.register(R2, old, &d);
+    const frame: LiveApply.Frame = .{ .id = "r2", .sha256 = LiveApply.hashBytes(b) };
+    try testing.expectEqual(LiveApply.Decision.ack, LiveApply.apply(&reg, frame, b, &d));
+    try expectR2Read(reg.get(R2).?);
+
+    const bad = try testing.allocator.alignedAlloc(u8, .@"8", b.len);
+    defer testing.allocator.free(bad);
+    const desc = blob.readDesc(b, blob.header_size, 0);
+    const fields: []const T.Field = &.{ .floats, .doubles, .flags, .kinds, .strings, .flag, .kind, .string, .lane, .scalar };
+    for (fields, 0..) |field, i| {
+        @memcpy(bad, b);
+        const off = blob.rd32(b, desc.cols_off + 4 * @as(usize, @backingInt(field)));
+        const corrupt_at = switch (i) {
+            0 => off + 4, // list count
+            1 => off, // list offset alignment
+            2, 3, 4 => blob.rd32(b, off), // bool, enum, string elements
+            9 => off + @sizeOf(f32), // presence
+            else => off, // optional payload
+        };
+        bad[corrupt_at] ^= 0xFF;
+        blob.wr64(bad, 8, blob.contentHash(bad));
+        try testing.expectError(error.CorruptData, T.load(bad));
+        const bad_frame: LiveApply.Frame = .{ .id = frame.id, .sha256 = LiveApply.hashBytes(bad) };
+        try testing.expectEqual(LiveApply.Decision{ .reject = .invalid_blob }, LiveApply.apply(&reg, bad_frame, bad, &d));
+    }
+    const doubles = blob.rd32(b, desc.cols_off + 4 * @as(usize, @backingInt(T.Field.doubles)));
+    const peers = blob.rd32(b, desc.cols_off + 4 * @as(usize, @backingInt(T.Field.peers)));
+    @memcpy(bad, b);
+    blob.wr32(bad, doubles, blob.header_size);
+    blob.wr64(bad, 8, blob.contentHash(bad));
+    try testing.expectError(error.CorruptData, T.load(bad));
+    @memcpy(bad, b);
+    blob.wr32(bad, peers + 4, 1 + (desc.plan_off - blob.rd32(b, peers)) / @sizeOf(u32));
+    blob.wr64(bad, 8, blob.contentHash(bad));
+    try testing.expectError(error.CorruptData, T.load(bad));
+    try testing.expectEqual(@as(?u32, 1), reg.generation("r2"));
+}
+
+// Excerpts from snkrx's eight blocked config tables.
+test "snkrx scalar-list table excerpts" {
+    const Region = struct {
+        pub const key = .id;
+        id: StrRef,
+        traps: ScalarList(enum(u8) { Bumper, LogRoller, SnapRoots, BloomPod }),
+        enemies: ScalarList(enum(u8) { Mite, Splitter, Brute, Healer }),
+        gimmicks: ScalarList(enum(u8) { SlowFloor, Wind }),
+    };
+    const UnitExcerpt = struct { id: StrRef, counters: ScalarList(enum(u8) { ShockWall }) };
+    const EnemyExcerpt = struct { id: StrRef, traits: ScalarList(enum(u8) { FuseOnDeath }) };
+    const BossExcerpt = struct { id: StrRef, phaseAt: ScalarList(f32) };
+    const Synergy = struct { id: StrRef, tiers: ScalarList(i32) };
+    const Den = struct { Key: StrRef, EnemyHpMul: ScalarList(f32), EnemyDamageMul: ScalarList(f32) };
+
+    const a = testing.allocator;
+    const region = try bakeOk(Region,
+        \\[{"id":"Mossbank","traps":["Bumper","LogRoller","SnapRoots","BloomPod"],"enemies":["Mite","Splitter","Brute","Healer"],"gimmicks":["SlowFloor","Wind"]}]
+    , .{});
+    defer a.free(region);
+    const r = (try table.Table(Region, .{}).load(region)).row(0);
+    try testing.expectEqualSlices(@typeInfo(@TypeOf(r.traps)).pointer.child, &.{ .Bumper, .LogRoller, .SnapRoots, .BloomPod }, r.traps);
+    try testing.expectEqual(.Healer, r.enemies[3]);
+    try testing.expectEqual(.Wind, r.gimmicks[1]);
+
+    const units = try bakeOk(UnitExcerpt,
+        \\[{"id":"Lancer","counters":["ShockWall"]}]
+    , .{});
+    defer a.free(units);
+    try testing.expectEqual(.ShockWall, (try table.Table(UnitExcerpt, .{}).load(units)).get(.counters, 0)[0]);
+
+    const enemies = try bakeOk(EnemyExcerpt,
+        \\[{"id":"Mite","traits":[]},{"id":"Bomber","traits":["FuseOnDeath"]}]
+    , .{});
+    defer a.free(enemies);
+    const e = try table.Table(EnemyExcerpt, .{}).load(enemies);
+    try testing.expectEqual(@as(usize, 0), e.get(.traits, 0).len);
+    try testing.expectEqual(.FuseOnDeath, e.get(.traits, 1)[0]);
+
+    const bosses = try bakeOk(BossExcerpt,
+        \\[{"id":"Hive","phaseAt":[0.6,0.25]}]
+    , .{});
+    defer a.free(bosses);
+    try testing.expectEqualSlices(f32, &.{ 0.6, 0.25 }, (try table.Table(BossExcerpt, .{}).load(bosses)).get(.phaseAt, 0));
+
+    const synergies = try bakeOk(Synergy,
+        \\[{"id":"Red","tiers":[2,4,6]}]
+    , .{});
+    defer a.free(synergies);
+    try testing.expectEqualSlices(i32, &.{ 2, 4, 6 }, (try table.Table(Synergy, .{}).load(synergies)).get(.tiers, 0));
+
+    const dens = try bakeOk(Den,
+        \\[{"Key":"Gold","EnemyHpMul":[1.0,1.4,1.8,2.2,2.6,3.0,3.4,3.8,4.2,4.6],"EnemyDamageMul":[1.0,1.25,1.5,1.75,2.0,2.25,2.5,2.75,3.0,3.25]}]
+    , .{});
+    defer a.free(dens);
+    const den = (try table.Table(Den, .{}).load(dens)).row(0);
+    try testing.expectEqualSlices(f32, &.{ 1.0, 1.4, 1.8, 2.2, 2.6, 3.0, 3.4, 3.8, 4.2, 4.6 }, den.EnemyHpMul);
+    try testing.expectEqualSlices(f32, &.{ 1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 2.75, 3.0, 3.25 }, den.EnemyDamageMul);
+}
+
+test "snkrx Formation and RuleNumber excerpts" {
+    const Lane = struct { Top: f32, Bottom: f32 };
+    const Trap = struct { Id: StrRef, Lane: ?Lane };
+    const Region = struct {
+        pub const key = .id;
+        id: StrRef,
+    };
+    const Formation = struct {
+        Id: u32,
+        Boss: ?enum(u8) { Maw },
+        BossX: ?f32,
+        BossY: ?f32,
+        Traps: ChildList(Trap) = .{},
+        Links: ScalarList(i32),
+    };
+    const Level = struct { attack: ?f32, maxHp: ?f32, tempo: ?f32 };
+    const RuleNumber = struct { key: StrRef, region: ?RowRef(Region), levels: ChildList(Level) };
+
+    const a = testing.allocator;
+    const formations = try bakeOk(Formation,
+        \\[
+        \\ {"Id":1,"Boss":null,"BossX":null,"BossY":null,"Traps":[{"Id":"LogRoller","Lane":{"Top":0.048,"Bottom":0.129}},{"Id":"SnapRoots","Lane":null}],"Links":[]},
+        \\ {"Id":12,"Boss":"Maw","BossX":0.5,"BossY":0.17,"Links":[]}
+        \\]
+    , .{});
+    defer a.free(formations);
+    const f = try table.Table(Formation, .{}).load(formations);
+    try testing.expect(f.get(.Boss, 0) == null and f.get(.BossX, 0) == null and f.get(.BossY, 0) == null);
+    try testing.expectEqual(.Maw, f.get(.Boss, 1).?);
+    try testing.expectEqual(@as(?f32, 0.5), f.get(.BossX, 1));
+    try testing.expectEqual(@as(?f32, 0.17), f.get(.BossY, 1));
+    const traps = f.child(.Traps, f.get(.Traps, 0));
+    try testing.expectEqual(Lane{ .Top = 0.048, .Bottom = 0.129 }, traps.get(.Lane, 0).?);
+    try testing.expectEqual(@as(?Lane, null), traps.get(.Lane, 1));
+    try testing.expectEqual(@as(usize, 0), f.get(.Links, 0).len);
+
+    const regions = try bakeOk(Region, "[{\"id\":\"Mossbank\"}]", .{});
+    defer a.free(regions);
+    const rules = try bakeOk(RuleNumber,
+        \\[
+        \\ {"key":"Fang","levels":[{"attack":0.04},{"attack":0.08},{"attack":0.14},{"attack":0.22}]},
+        \\ {"key":"WardRegion0","region":"Mossbank","levels":[{"attack":0},{"attack":0},{"attack":0.05},{"attack":0.1}]}
+        \\]
+    , .{ .deps = &.{bake.dep(Region, regions)} });
+    defer a.free(rules);
+    const n = try table.Table(RuleNumber, .{}).load(rules);
+    try testing.expect(n.get(.region, 0) == null);
+    try testing.expectEqual(@as(?u32, 0), n.get(.region, 1).?.index());
+    const levels = n.child(.levels, n.get(.levels, 1));
+    try testing.expectEqual(@as(?f32, 0), levels.get(.attack, 0));
+    try testing.expectEqual(@as(?f32, 0.1), levels.get(.attack, 3));
+    try testing.expect(levels.get(.tempo, 0) == null);
+}
+
+test "scalar list payloads follow descriptor order across nested tables" {
+    const Lane = struct { rates: ScalarList(f64) };
+    const Track = struct { lane: ?Lane, flags: ScalarList(bool) };
+    const b = try bakeOk(Track,
+        \\[{"lane":{"rates":[0.5,0.1]},"flags":[true]},{"lane":null,"flags":[false]}]
+    , .{});
+    defer testing.allocator.free(b);
+    const t = try table.Table(Track, .{}).load(b);
+    try testing.expectEqualSlices(f64, &.{ 0.5, 0.1 }, t.optionalChild(.lane, 0).?.get(.rates, 0));
+    try testing.expectEqualSlices(bool, &.{false}, t.get(.flags, 1));
+}
+
+test "scalar list defaults cannot publish unresolved reference ids" {
+    const S = struct { refs: ScalarList(RowRef(Faction)) = &.{@fromBackingInt(@intCast(99))} };
+    const fb = try bakeOk(Faction, factions_json, .{});
+    defer testing.allocator.free(fb);
+    try bakeFails(S, "[{}]", .{ .deps = &.{bake.dep(Faction, fb)} }, error.InvalidArgument, "row 1 column 'refs'[0]");
 }

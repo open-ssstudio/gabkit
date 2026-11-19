@@ -100,21 +100,28 @@ pub fn build(b: *std.Build) void {
         }
     }
 
-    // Config baker: JSON/CSV sources -> GabKit blob v1.
-    const bake = b.addExecutable(.{
-        .name = "gk-bake",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/bake/main.zig"),
-            .target = host,
-            .optimize = .Debug,
-            .imports = &.{.{ .name = "gabkit", .module = host_gabkit }},
-        }),
-    });
+    // Config baker: JSON/CSV sources -> GabKit config blobs.
+    const bake_options: std.Build.Module.CreateOptions = .{
+        .root_source_file = b.path("tools/bake/main.zig"),
+        .target = host,
+        .optimize = .Debug,
+        .imports = &.{.{ .name = "gabkit", .module = host_gabkit }},
+    };
+    const bake = b.addExecutable(.{ .name = "gk-bake", .root_module = b.createModule(bake_options) });
     b.installArtifact(bake);
     const bake_run = b.addRunArtifact(bake);
     bake_run.addPassthruArgs();
     b.step("bake", "Run the config baker").dependOn(&bake_run.step);
-    const bake_test = b.addRunArtifact(b.addTest(.{ .root_module = bake.root_module }));
+    const gen_f32 = b.addRunArtifact(bake);
+    gen_f32.addArg("constants");
+    gen_f32.addFileArg(b.path("tools/bake/sample/constants.json"));
+    const f32_source = gen_f32.addOutputFileArg("constants-f32.gen.zig");
+    const f32_blob = gen_f32.addOutputFileArg("constants-f32.gkcn");
+    gen_f32.addArg("--f32");
+    const bake_test_module = b.createModule(bake_options);
+    bake_test_module.addAnonymousImport("constants_f32", .{ .root_source_file = f32_source });
+    bake_test_module.addAnonymousImport("constants_f32_blob", .{ .root_source_file = f32_blob });
+    const bake_test = b.addRunArtifact(b.addTest(.{ .root_module = bake_test_module }));
     b.step("test-bake", "Run baker tests").dependOn(&bake_test.step);
     test_all.dependOn(&bake_test.step);
 

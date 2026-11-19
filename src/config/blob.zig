@@ -1,11 +1,11 @@
-//! GabKit config blob v1: byte-level constants and header/descriptor parsing. Layout is documented in
+//! GabKit config blob v2: byte-level constants and header/descriptor parsing. Layout is documented in
 //! `docs/formats/config-blob.md`; this file and that document change together.
 
 const std = @import("std");
 const hash = @import("gk_hash");
 
 pub const magic = "GKCB".*;
-pub const format_version: u16 = 1;
+pub const format_version: u16 = 2;
 pub const header_size = 48;
 pub const table_desc_size = 32;
 /// Required base alignment of the blob bytes so column slices can point straight into them.
@@ -39,6 +39,7 @@ pub const Header = struct {
     tables_off: u32,
     pool_off: u32,
     pool_len: u32,
+    lists_off: u32,
 };
 
 pub const TableDesc = struct {
@@ -92,13 +93,14 @@ pub fn parseHeader(bytes: []const u8) HeaderError!Header {
         .tables_off = rd32(bytes, 32),
         .pool_off = rd32(bytes, 36),
         .pool_len = rd32(bytes, 40),
+        .lists_off = rd32(bytes, 44),
     };
     if (h.total_size != bytes.len) return error.CorruptData;
-    if (rd32(bytes, 44) != 0) return error.CorruptData;
     if (h.tables_off % 8 != 0) return error.CorruptData;
     const tables_end = @as(u64, h.tables_off) + @as(u64, h.table_count) * table_desc_size;
     if (h.tables_off < header_size or tables_end > bytes.len) return error.CorruptData;
     if (@as(u64, h.pool_off) + h.pool_len > bytes.len) return error.CorruptData;
+    if (h.lists_off != 0 and (h.lists_off < tables_end or h.lists_off > h.pool_off)) return error.CorruptData;
     return h;
 }
 
@@ -108,7 +110,7 @@ pub fn readDesc(bytes: []const u8, tables_off: u32, index: usize) TableDesc {
         .row_count = rd32(bytes, o),
         .col_count = rd32(bytes, o + 4),
         .cols_off = rd32(bytes, o + 8),
-        .plan_kind = @enumFromInt(rd32(bytes, o + 12)),
+        .plan_kind = @fromBackingInt(@intCast(rd32(bytes, o + 12))),
         .plan_off = rd32(bytes, o + 16),
         .plan_len = rd32(bytes, o + 20),
         .plan_base = @bitCast(rd64(bytes, o + 24)),
@@ -120,7 +122,7 @@ pub fn writeDesc(bytes: []u8, tables_off: u32, index: usize, d: TableDesc) void 
     wr32(bytes, o, d.row_count);
     wr32(bytes, o + 4, d.col_count);
     wr32(bytes, o + 8, d.cols_off);
-    wr32(bytes, o + 12, @intFromEnum(d.plan_kind));
+    wr32(bytes, o + 12, @backingInt(d.plan_kind));
     wr32(bytes, o + 16, d.plan_off);
     wr32(bytes, o + 20, d.plan_len);
     wr64(bytes, o + 24, @bitCast(d.plan_base));
