@@ -6,6 +6,7 @@ Gum.MonoGame) and owns the whole UI stack. resss02 and snkrx both move to it. Th
 
 | Decision | Choice |
 |---|---|
+| Name | **GabKit UI** (short **gkui**; binary magic `GKUI`); files `.ui.zon` (source) and `.uib` (baked) |
 | Authoring | Specs written by the developer and agents (code that generates UI files), plus a full visual editor |
 | Source format | ZON text files, baked to a binary the runtime loads |
 | Layout | Our own one-pass measure/arrange model, not Gum's semantics |
@@ -138,20 +139,28 @@ One engine for all text, every script, English included. It is the largest piece
 | Part | Choice | License |
 |---|---|---|
 | Shaping | HarfBuzz, compiled by the Zig build | MIT |
-| Rasterizing | FreeType (hinting off at small UI sizes; measured) | FreeType License (credit in the app's notices) |
+| Rasterizing | FreeType: its SDF renderer by default, plain bitmaps in bitmap mode | FreeType License (credit in the app's notices) |
 | Bidi | SheenBidi (UAX #9) | Apache 2.0 |
-| Line breaking | libunibreak (UAX #14, including CJK rules) | zlib |
-| Fonts | Noto families, subset per game at bake | OFL |
+| Line breaking | libunibreak (UAX #14, including CJK rules); dictionary breaking for Thai, Lao, Khmer and Burmese; UAX #29 graphemes for cursor and truncation | zlib |
+| Fonts | Noto subsets bundled per game, zstd-compressed and memory-mapped; the OS's system fonts as fallback | OFL |
 
 - **Pipeline:** text → bidi runs → script and font runs (fallback chain per style) → shaped glyphs → line breaks →
   positioned glyphs. The cache per node keeps shaped lines keyed by text, style and width, as `text_cache.zig`
-  does now.
-- **Glyph atlas:** glyphs are rasterized at the exact device pixel size, so text stays sharp at any zoom, and the
-  per-scale page bake goes away. One growing atlas per style group. Uploads go to the host next to the draw list
-  (a list of rectangles and pixels per frame), so hosts stay stateless apart from textures.
+  does now, over a global cache of shaped words shared by every node.
+- **Fonts on phones** (decided 2026-11-19, as UniText): the game bundles Noto subsets for its languages; a run
+  whose characters no bundled font covers falls back to the OS's system fonts, chosen by the run's language.
+  Fonts are stored zstd-compressed and memory-mapped, not loaded whole.
+- **Platform settings:** text follows the OS text-size setting; text with no strong direction (numbers, symbols)
+  takes the interface direction.
+- **Glyphs: SDF by default** (decided 2026-11-19, as UniText). One distance-field glyph serves every size and zoom,
+  and outline, shadow and glow are shader parameters, so the per-scale page bake goes away. **Bitmap mode** is a
+  per-style option for small and pixel-art text: glyphs rasterized at the exact device pixel size.
+- **Glyph atlas:** a bounded texture array with reference counts and least-recently-used eviction, so a CJK
+  session cannot grow memory without limit. Uploads go to the host next to the draw list (a list of rectangles and
+  pixels per frame), so hosts stay stateless apart from textures.
 - **Pre-warming:** at language load, a game's string table is shaped once, so the first time a CJK screen opens
   rasterizes nothing.
-- **Effects:** outline and shadow drawn from the rasterized glyph; SDF only if large animated text needs it.
+- **Effects:** outline, shadow and glow from the SDF; in bitmap mode, outline and shadow from the rasterized glyph.
 - **Rich text:** a span syntax (color, style, inline icon) in strings, parsed once at bake for static strings.
 - **Order of scripts:** Latin with diacritics (Vietnamese) and Cyrillic, then CJK, then Arabic and Hebrew
   (with mirrored layouts), then Thai and Devanagari. The API is the same from the first version; only test corpora
@@ -231,8 +240,5 @@ U3 and U5 can run alongside U2 once the format (U1) is fixed.
 
 ## 11. Open questions
 
-- **Name:** "GabKit UI" is a working name, and so are the `.ui.zon` and `.uib` file extensions.
 - **Host renderers:** raylib now; sokol_gfx or SDL3 later (resss02 technical doc, T12). The draw list and atlas
   uploads stay API-neutral, so only the backend module changes.
-- **iOS and Android text:** whether system fonts are used as fallbacks (smaller apps, platform-dependent look) or
-  only bundled Noto subsets (identical everywhere). Recommended: bundled only.
