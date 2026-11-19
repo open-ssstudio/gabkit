@@ -1,11 +1,21 @@
 # Deterministic float math
 
-`gabkit.numeric.dmath` defines the result bits for simulation math shared by Zig and a
-language mirror. Each call is pure and allocation-free. The contract assumes IEEE-754
-round-to-nearest, ties-to-even, gradual underflow, and separate rounding after each
-operation at its declared width. The f32 transcendental target is within 1 ulp of the
-correctly rounded result. `sqrt` is correctly rounded. `pow64` provides deterministic
-binary64 results with no 1-ulp guarantee.
+`gabkit.numeric.dmath` defines result bits for deterministic Zig simulation math. For
+the same input bits, the contract is identical results on x86_64 and aarch64 (including
+Android and iOS), in every build mode, at comptime and runtime, and across Zig upgrades.
+Each call is pure and allocation-free. The transcendental algorithms use only IEEE-754
+binary64 `+`, `−`, `×`, `÷`, and square root for floating-point arithmetic, with
+fixed evaluation order and separate rounding after each operation. Comparisons, bit
+manipulation, and conversions at explicit widths complete the algorithms.
+
+The host thread must use the default floating-point environment in MXCSR on x86_64
+or FPCR on aarch64. It must round to nearest, ties to even, with gradual underflow
+and both flush-to-zero (FTZ) and denormals-are-zero disabled. Enabling FTZ changes
+subnormal results.
+
+The f32 transcendental target is within 1 ulp of the correctly rounded result.
+`sqrt` is correctly rounded. The `pow64` accuracy test allows up to 8 ulp and
+measured a maximum of 7 ulp against the wider reference.
 
 | Signature | Result |
 |---|---|
@@ -13,8 +23,8 @@ binary64 results with no 1-ulp guarantee.
 | `atan(x: f32)`, `atan2(y: f32, x: f32)` | Radian angles in [−π/2, π/2] and [−π, π] respectively. |
 | `pow(x: f32, y: f32)`, `pow64(x: f64, y: f64)` | Base raised to exponent. The f32 form widens both inputs and narrows the binary64 result. |
 | `sqrt(x: f32)` | IEEE binary32 square root. |
-| `roundHalfEven(x: f32)`, `roundHalfAway(x: f32)` | Round to an integral f32. Midpoints go to even (the default for C# `MathF.Round`) or away from zero (Zig `@round`). |
-| `toI32Sat(x: f64)`, `toI64Sat(x: f64)` | Truncate toward zero and clamp to the signed integer range, matching .NET 9+ float-to-int conversion. NaN yields zero. Widen f32 inputs exactly. |
+| `roundHalfEven(x: f32)`, `roundHalfAway(x: f32)` | Round to an integral f32. Midpoints go to even or away from zero, respectively. |
+| `toI32Sat(x: f64)`, `toI64Sat(x: f64)` | Truncate toward zero, saturate to the signed integer range, and return zero for NaN. Widen f32 inputs exactly. |
 | `lerp(a: f32, b: f32, t: f32)` | Evaluate `a + (b - a) * t` with three separate binary32 operations. |
 
 ## Algorithms
@@ -56,9 +66,9 @@ one addition for each subsequent coefficient.
 - **Helpers.** [The helpers](../src/numeric/dmath.zig#L299) use truncating
   casts only inside their defined range. Rounding to an integral f32 uses the magnitude
   below `2^23`, tests the fractional part and restores the sign. Finite f32 magnitudes
-  at or above `2^23` are already integral. `lerp` uses explicit operations because
-  .NET 10's `Vector2.Lerp` uses `MultiplyAddEstimate`, which can fuse on some CPUs
-  and change result bits.
+  at or above `2^23` are already integral. `lerp` uses separate binary32 subtraction,
+  multiplication, and addition in Zig's strict float mode, which prevents LLVM from
+  contracting the multiply and add into an FMA.
 
 ## Special values
 
@@ -97,17 +107,7 @@ NaN inputs with other signs or payloads and arithmetic-generated NaNs in `lerp`.
   is computed from the significand bits, including where consecutive integers cease
   to be representable.
 
-## Mirroring and vectors
-
-Use the same operation widths, parentheses and branch order. Decode exact float
-constants with `BitConverter.Int32BitsToSingle` and `Int64BitsToDouble` in C#,
-including signed zeros and canonical NaNs. Keep range reduction, polynomials, and
-power intermediates in binary64. Preserve the binary32 operation boundaries in
-`sqrt` and `lerp`. Use IEEE square root and explicit truncating casts only after
-the required range checks. Disable flush-to-zero and use SSE2 or AArch64 arithmetic
-without extended intermediates. Avoid FMA, fused or estimate APIs, reassociation
-and platform `MathF`/`Math` transcendental functions. Integer arithmetic for large
-trig reduction must preserve the full 280-bit product.
+## Regression vectors
 
 [The committed vectors](../src/numeric/dmath_vectors.txt) are ASCII with LF line
 endings. Skip lines starting with `#`. Each remaining line has a case-sensitive
@@ -123,3 +123,8 @@ signed zero. The byte comparison requires an LF checkout of this file.
 bytes. The generator covers special values, multiples of π/4 through ±64π, dense
 samples through ±2π, fixed-seed GabKit RNG samples, game-like power inputs and
 saturation boundaries. Run `zig build dmath-vectors` to update the file deliberately.
+
+The vectors ran on x86_64 in Debug, ReleaseSafe, and ReleaseFast, and on the
+`x86_64_v3` CPU baseline. Aarch64 verification so far consists of assembly inspection,
+which found no FMA instructions or libm calls in dmath. A run on a device or under
+QEMU is pending. With QEMU installed, run `zig build test-numeric -Dtarget=aarch64-linux -fqemu`.

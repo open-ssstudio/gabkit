@@ -1,4 +1,4 @@
-//! Fixed IEEE-754 algorithms for simulation and cross-language replay.
+//! Fixed IEEE-754 algorithms for simulation and cross-target replay.
 const sign64: u64 = 0x8000_0000_0000_0000;
 const fraction64: u64 = 0x000f_ffff_ffff_ffff;
 const one64: u64 = 0x3ff0_0000_0000_0000;
@@ -128,7 +128,7 @@ fn atanUnit(x: f64) f64 {
     return center + (r + (r * r2) * horner(r2, &.{
         -0x1.5555555555555p-2, 0x1.999999999999ap-3,  -0x1.2492492492492p-3,
         0x1.c71c71c71c71cp-4,  -0x1.745d1745d1746p-4, 0x1.3b13b13b13b14p-4,
-        -0x1.1111111111111p-4, 0x1.e1e1e1e1e1eep-5,   -0x1.af286bca1af28p-5,
+        -0x1.1111111111111p-4, 0x1.e1e1e1e1e1e1ep-5,  -0x1.af286bca1af28p-5,
         0x1.8618618618618p-5,  -0x1.642c8590b2164p-5,
     }));
 }
@@ -215,7 +215,7 @@ fn logPositive(x: f64) Split {
     const tail = (z * z2) * horner(z2, &.{
         0x1.5555555555555p-2, 0x1.999999999999ap-3, 0x1.2492492492492p-3,
         0x1.c71c71c71c71cp-4, 0x1.745d1745d1746p-4, 0x1.3b13b13b13b14p-4,
-        0x1.1111111111111p-4, 0x1.e1e1e1e1e1eep-5,  0x1.af286bca1af28p-5,
+        0x1.1111111111111p-4, 0x1.e1e1e1e1e1e1ep-5, 0x1.af286bca1af28p-5,
         0x1.8618618618618p-5, 0x1.642c8590b2164p-5,
     });
     const log_m = sum(0x1p1 * z, 0x1p1 * (tail + correction / (0x1p0 - z2)));

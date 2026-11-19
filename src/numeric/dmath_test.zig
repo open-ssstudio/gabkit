@@ -5,8 +5,9 @@ const Rng = @import("gk_rng").Rng;
 const golden = @embedFile("dmath_vectors.txt");
 
 test "dmath regenerates all committed vectors" {
-    var buffer: [golden.len + 4096]u8 = undefined;
-    var writer = std.Io.Writer.fixed(&buffer);
+    const buffer = try std.testing.allocator.alloc(u8, golden.len + 4096);
+    defer std.testing.allocator.free(buffer);
+    var writer = std.Io.Writer.fixed(buffer);
     try vectors.write(&writer);
     var expected = std.mem.splitScalar(u8, golden, '\n');
     var actual = std.mem.splitScalar(u8, writer.buffered(), '\n');
@@ -168,6 +169,7 @@ test "dmath accuracy against wider reference arithmetic" {
     std.debug.print("dmath max ULP: sin {d}, cos {d}, sincos ({d}, {d}), atan {d}, atan2 {d}, pow {d}, sqrt {d}, pow64 {d}, roundHalfEven {d}, roundHalfAway {d}, lerp {d}\n", .{
         max.sin, max.cos, max.sincos_sin, max.sincos_cos, max.atan, max.atan2, max.pow, max.sqrt, max.pow64, max.round_even, max.round_away, max.lerp,
     });
+    try std.testing.expect(max.pow64 <= 8);
 }
 
 test "dmath rounding, saturation and unfused lerp semantics" {

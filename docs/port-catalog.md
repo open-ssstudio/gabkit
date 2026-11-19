@@ -237,7 +237,7 @@ Source: GabCore (`Hexpion/GabCore`) at `d1935e7e` on `feat/hex-collections`, rea
 
 | GabKit API | Status | Consumers |
 |---|---|---|
-| [`numeric.dmath`](numeric-dmath.md) | Implemented with fixed algorithms and cross-language bit vectors | snkrx and resss02 simulation parity |
+| [`numeric.dmath`](numeric-dmath.md) | Implemented with fixed algorithms and cross-target bit vectors | deterministic simulation (snkrx, resss02) |
 
 ### B1. Stats — Port (M / L)
 
