@@ -5,6 +5,11 @@
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .gabkit = .{ .path = ".." },
+        .harfbuzz = .{ .lazy = true, .url = "https://github.com/harfbuzz/harfbuzz/releases/download/15.1.0/harfbuzz-15.1.0.tar.xz", .hash = "N-V-__8AABCJSwZ_b-_pzs_bdrf6CKkC58JNxsp0b1FfvNqV" },
+        .freetype = .{ .lazy = true, .url = "https://gitlab.freedesktop.org/freetype/freetype/-/archive/VER-2-15-0/freetype-VER-2-15-0.tar.gz", .hash = "N-V-__8AAH-MrwAf0TyUzzZD5HQjeEj7gW-BmhiGMR0yAzrJ" },
+        .unibreak = .{ .lazy = true, .url = "https://github.com/adah1972/libunibreak/releases/download/libunibreak_8_0_1/libunibreak-8.0.1.tar.gz", .hash = "N-V-__8AAOW3hQAJ3uP0y0xmBRWAS05iuUGde-sDAiVBVGpi" },
+        .zstd = .{ .lazy = true, .url = "https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz", .hash = "N-V-__8AAPZ7fwBg4JoCzM_0o2A8wxH2hsUUeiU1iuZv53L5" },
+        .raylib = .{ .lazy = true, .url = "https://github.com/raysan5/raylib/archive/refs/tags/6.2.tar.gz", .hash = "raylib-6.0.0-whq8uDpYOAVcH_KyOZ0--nYF1dEsjdQ5r4e9R24UkQOi" },
     },
-    .paths = .{ "build.zig", "build.zig.zon", "src", "tools" },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "tools", "render" },
 }

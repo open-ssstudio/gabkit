@@ -1,0 +1,370 @@
+const std = @import("std");
+const api = @import("gk_ui_text_api");
+const c = @import("text_native");
+const font = @import("fonts.zig");
+const Allocator = std.mem.Allocator;
+
+const tile = 8;
+const max_page_size = 4096;
+const pinned_age = std.math.maxInt(u64);
+const max_empty_entries = 1024;
+fn padding(mode: api.GlyphMode) u16 {
+    return if (mode == .sdf) font.sdf_spread + 1 else 1;
+}
+
+pub const Config = struct {
+    page_size: u16 = 1024,
+    sdf_pages: u16 = 4,
+    bitmap_pages: u16 = 2,
+};
+
+pub const Key = packed struct(u96) {
+    face: font.FaceId,
+    glyph: u32,
+    size: u31,
+    mode: u1,
+};
+
+pub const Id = u32;
+
+const Rect = struct { x: u16, y: u16, w: u16, h: u16 };
+const Placement = struct { page: u16, bin: Rect };
+
+fn overlaps(a: Rect, b: Rect) bool {
+    return a.x < b.x + b.w and b.x < a.x + a.w and a.y < b.y + b.h and b.y < a.y + a.h;
+}
+
+pub const Entry = struct {
+    key: Key,
+    last_used: u64,
+    refs: usize = 1,
+    pending_refs: usize = 0,
+    next_pending: ?Id = null,
+    page: u16,
+    bin: Rect,
+    w: u16,
+    h: u16,
+    left: i32,
+    top: i32,
+    next_free: ?Id = null,
+    active: bool = true,
+
+    pub fn source(entry: Entry) api.Rect {
+        const pad = padding(@fromBackingInt(@intCast(entry.key.mode)));
+        return .{
+            .x = @floatFromInt(@as(u32, entry.bin.x) * tile + pad),
+            .y = @floatFromInt(@as(u32, entry.bin.y) * tile + pad),
+            .w = @floatFromInt(entry.w),
+            .h = @floatFromInt(entry.h),
+        };
+    }
+};
+
+const Page = struct {
+    mode: api.GlyphMode,
+    pixels: []u8 = &.{},
+    snapshot: []u8 = &.{},
+    owners: []u32 = &.{},
+    dirty_top: u16,
+    dirty_end: u16 = 0,
+
+    fn init(page: *Page, a: Allocator, edge: u16) api.Error!void {
+        const area = @as(usize, edge) * edge;
+        const pixels = try a.alloc(u8, area);
+        errdefer a.free(pixels);
+        const snapshot = try a.alloc(u8, area);
+        errdefer a.free(snapshot);
+        const owners = try a.alloc(u32, area / (tile * tile));
+        @memset(pixels, 0);
+        @memset(owners, 0);
+        page.pixels = pixels;
+        page.snapshot = snapshot;
+        page.owners = owners;
+        page.dirty_top = 0;
+        page.dirty_end = edge;
+    }
+
+    fn deinit(page: *Page, a: Allocator) void {
+        a.free(page.pixels);
+        a.free(page.snapshot);
+        a.free(page.owners);
+    }
+
+    fn find(owners: []const u32, edge: u16, width: u16, height: u16) ?Rect {
+        for (0..edge - height + 1) |y| {
+            var x: usize = 0;
+            candidate: while (x + width <= edge) {
+                for (y..y + height) |row| {
+                    const base = row * edge + x;
+                    for (owners[base .. base + width], 0..) |owner, dx| {
+                        if (owner != 0) {
+                            x += dx + 1;
+                            continue :candidate;
+                        }
+                    }
+                }
+                return .{ .x = @intCast(x), .y = @intCast(y), .w = width, .h = height };
+            }
+        }
+        return null;
+    }
+
+    fn mark(owners: []u32, edge: usize, bin: Rect, owner: u32) void {
+        for (bin.y..@as(usize, bin.y) + bin.h) |y| {
+            const start = y * edge + bin.x;
+            @memset(owners[start .. start + bin.w], owner);
+        }
+    }
+
+    fn write(page: *Page, edge: usize, bin: Rect, bitmap: c.FT_Bitmap) void {
+        const pad = padding(page.mode);
+        const stride: usize = @intCast(@abs(bitmap.pitch));
+        const x = @as(usize, bin.x) * tile;
+        const y = @as(usize, bin.y) * tile;
+        const w = @as(usize, bin.w) * tile;
+        const h = @as(usize, bin.h) * tile;
+        for (y..y + h) |row| @memset(page.pixels[row * edge + x ..][0..w], 0);
+        for (0..bitmap.rows) |row| {
+            const src = if (bitmap.pitch >= 0) row else bitmap.rows - row - 1;
+            const dst = (y + pad + row) * edge + x + pad;
+            @memcpy(page.pixels[dst..][0..bitmap.width], bitmap.buffer[src * stride ..][0..bitmap.width]);
+        }
+        page.dirty_top = @min(page.dirty_top, @as(u16, @intCast(y)));
+        page.dirty_end = @max(page.dirty_end, @as(u16, @intCast(y + h)));
+    }
+};
+
+pub const Atlas = struct {
+    a: Allocator,
+    pages: []Page,
+    uploads: []api.Upload,
+    size: u16,
+    entries: std.ArrayList(Entry) = .empty,
+    lookup: std.AutoHashMapUnmanaged(Key, Id) = .empty,
+    empty_glyphs: std.array_hash_map.Auto(Key, void) = .empty,
+    empty_victim: usize = 0,
+    free: ?Id = null,
+    pending: ?Id = null,
+    tick: u64 = 0,
+    ages: []u64 = &.{},
+    evictions: usize = 0,
+
+    pub fn init(a: Allocator, config: Config) api.Error!Atlas {
+        const count = @as(usize, config.sdf_pages) + config.bitmap_pages;
+        if (config.page_size < tile or config.page_size % tile != 0 or config.page_size > max_page_size or
+            count == 0 or count > std.math.maxInt(u16) + 1) return error.FontLoad;
+        const pages = try a.alloc(Page, count);
+        errdefer a.free(pages);
+        const uploads = try a.alloc(api.Upload, count);
+        for (pages, 0..) |*page, i| {
+            page.* = .{ .mode = if (i < config.sdf_pages) .sdf else .bitmap, .dirty_top = config.page_size };
+        }
+        return .{ .a = a, .pages = pages, .uploads = uploads, .size = config.page_size };
+    }
+
+    pub fn deinit(atlas: *Atlas) void {
+        for (atlas.pages) |*page| page.deinit(atlas.a);
+        atlas.a.free(atlas.pages);
+        atlas.a.free(atlas.uploads);
+        atlas.a.free(atlas.ages);
+        atlas.entries.deinit(atlas.a);
+        atlas.lookup.deinit(atlas.a);
+        atlas.empty_glyphs.deinit(atlas.a);
+    }
+
+    pub fn bytesUsed(atlas: *const Atlas) usize {
+        var used: usize = 0;
+        for (atlas.pages) |page| used += page.pixels.len;
+        return used;
+    }
+
+    pub fn pin(atlas: *Atlas, key: Key, face: *font.Face) api.Error!?Id {
+        atlas.tick += 1;
+        if (atlas.lookup.get(key)) |id| {
+            const entry = &atlas.entries.items[id];
+            entry.refs += 1;
+            entry.last_used = atlas.tick;
+            return id;
+        }
+        if (atlas.empty_glyphs.contains(key)) return null;
+        const mode: api.GlyphMode = @fromBackingInt(@intCast(key.mode));
+        const pad = padding(mode);
+        if (atlas.size <= 2 * pad or (mode == .sdf and atlas.pages[0].mode != .sdf) or
+            (mode == .bitmap and atlas.pages[atlas.pages.len - 1].mode != .bitmap)) return error.OutOfMemory;
+        const slot = face.raster(key.glyph, key.size, mode, atlas.size - 2 * pad) catch |err| switch (err) {
+            error.FontLoad => return atlas.rememberEmpty(key),
+            else => return err,
+        };
+        const bitmap = slot.bitmap;
+        if (bitmap.width == 0 or bitmap.rows == 0 or bitmap.buffer == null) return atlas.rememberEmpty(key);
+        if (@as(u64, bitmap.width) + @as(u32, 2) * pad > atlas.size or @as(u64, bitmap.rows) + @as(u32, 2) * pad > atlas.size)
+            return error.OutOfMemory;
+        if (bitmap.pixel_mode != c.FT_PIXEL_MODE_GRAY or bitmap.num_grays != if (mode == .sdf) @as(c_ushort, 255) else 256)
+            return atlas.rememberEmpty(key);
+        const w: u16 = @intCast(std.math.divCeil(u32, bitmap.width + 2 * pad, tile) catch unreachable);
+        const h: u16 = @intCast(std.math.divCeil(u32, bitmap.rows + 2 * pad, tile) catch unreachable);
+        // Reserve metadata before evicting so the insertion cannot leave an untracked rectangle.
+        try atlas.lookup.ensureUnusedCapacity(atlas.a, 1);
+        if (atlas.free == null) try atlas.entries.ensureUnusedCapacity(atlas.a, 1);
+        const placement = (try atlas.place(mode, w, h)) orelse try atlas.reclaim(mode, w, h);
+        const id = atlas.free orelse @as(Id, @intCast(atlas.entries.items.len));
+        if (atlas.free) |free| {
+            atlas.free = atlas.entries.items[free].next_free;
+        } else {
+            atlas.entries.appendAssumeCapacity(undefined);
+        }
+        const page = &atlas.pages[placement.page];
+        Page.mark(page.owners, atlas.size / tile, placement.bin, id + 1);
+        page.write(atlas.size, placement.bin, bitmap);
+        atlas.entries.items[id] = .{
+            .key = key,
+            .last_used = atlas.tick,
+            .page = placement.page,
+            .bin = placement.bin,
+            .w = @intCast(bitmap.width),
+            .h = @intCast(bitmap.rows),
+            .left = slot.bitmap_left,
+            .top = slot.bitmap_top,
+        };
+        atlas.lookup.putAssumeCapacityNoClobber(key, id);
+        return id;
+    }
+
+    fn rememberEmpty(atlas: *Atlas, key: Key) api.Error!?Id {
+        if (atlas.empty_glyphs.count() < max_empty_entries) {
+            try atlas.empty_glyphs.ensureUnusedCapacity(atlas.a, 1);
+        } else {
+            atlas.empty_glyphs.swapRemoveAt(atlas.empty_victim);
+            atlas.empty_victim = (atlas.empty_victim + 1) % max_empty_entries;
+        }
+        atlas.empty_glyphs.putAssumeCapacityNoClobber(key, {});
+        return null;
+    }
+
+    fn place(atlas: *Atlas, mode: api.GlyphMode, w: u16, h: u16) api.Error!?Placement {
+        var unopened: ?u16 = null;
+        for (atlas.pages, 0..) |*page, i| {
+            if (page.mode != mode) continue;
+            if (page.pixels.len == 0) {
+                if (unopened == null) unopened = @intCast(i);
+            } else if (Page.find(page.owners, atlas.size / tile, w, h)) |bin| {
+                return .{ .page = @intCast(i), .bin = bin };
+            }
+        }
+        if (unopened) |i| {
+            try atlas.pages[i].init(atlas.a, atlas.size);
+            return .{ .page = i, .bin = .{ .x = 0, .y = 0, .w = w, .h = h } };
+        }
+        return null;
+    }
+
+    fn reclaim(atlas: *Atlas, mode: api.GlyphMode, w: u16, h: u16) api.Error!Placement {
+        const edge: usize = atlas.size / tile;
+        if (atlas.ages.len == 0) atlas.ages = try atlas.a.alloc(u64, edge * edge);
+        var best: ?Placement = null;
+        var newest: u64 = pinned_age;
+        for (atlas.pages, 0..) |page, i| {
+            if (page.mode != mode or page.owners.len == 0) continue;
+            for (page.owners, atlas.ages) |owner, *age| {
+                age.* = if (owner == 0) 0 else blk: {
+                    const entry = &atlas.entries.items[owner - 1];
+                    break :blk if (entry.refs == 0) entry.last_used else pinned_age;
+                };
+            }
+            // Two sliding maxima score every rectangle by its newest overlapping glyph in linear time.
+            for (0..edge) |y| windowMax(atlas.ages[y * edge ..], 1, edge, w);
+            for (0..edge - w + 1) |x| windowMax(atlas.ages[x..], edge, edge, h);
+            for (0..edge - h + 1) |y| {
+                for (0..edge - w + 1) |x| {
+                    const age = atlas.ages[y * edge + x];
+                    if (age >= newest) continue;
+                    newest = age;
+                    best = .{ .page = @intCast(i), .bin = .{ .x = @intCast(x), .y = @intCast(y), .w = w, .h = h } };
+                }
+            }
+        }
+        const placement = best orelse return error.OutOfMemory;
+        for (atlas.entries.items, 0..) |entry, i| {
+            if (entry.active and entry.page == placement.page and overlaps(entry.bin, placement.bin)) {
+                std.debug.assert(entry.refs == 0);
+                atlas.evict(@intCast(i));
+            }
+        }
+        return placement;
+    }
+
+    fn windowMax(ages: []u64, stride: usize, count: usize, width: usize) void {
+        var queue: [max_page_size / tile]struct { index: usize, age: u64 } = undefined;
+        var head: usize = 0;
+        var tail: usize = 0;
+        for (0..count) |i| {
+            const age = ages[i * stride];
+            if (head < tail and queue[head].index + width == i) head += 1;
+            while (head < tail and queue[tail - 1].age <= age) tail -= 1;
+            queue[tail] = .{ .index = i, .age = age };
+            tail += 1;
+            if (i + 1 >= width) ages[(i + 1 - width) * stride] = queue[head].age;
+        }
+    }
+
+    fn evict(atlas: *Atlas, id: Id) void {
+        const entry = &atlas.entries.items[id];
+        const removed = atlas.lookup.remove(entry.key);
+        std.debug.assert(removed);
+        Page.mark(atlas.pages[entry.page].owners, atlas.size / tile, entry.bin, 0);
+        entry.active = false;
+        entry.next_free = atlas.free;
+        atlas.free = id;
+        atlas.evictions += 1;
+    }
+
+    pub fn release(atlas: *Atlas, id: Id) void {
+        const entry = &atlas.entries.items[id];
+        std.debug.assert(entry.active and entry.refs > 0);
+        entry.refs -= 1;
+    }
+
+    pub fn deferRelease(atlas: *Atlas, id: Id) void {
+        const entry = &atlas.entries.items[id];
+        std.debug.assert(entry.active and entry.pending_refs < entry.refs);
+        if (entry.pending_refs == 0) {
+            entry.next_pending = atlas.pending;
+            atlas.pending = id;
+        }
+        entry.pending_refs += 1;
+    }
+
+    pub fn flushReleases(atlas: *Atlas) void {
+        while (atlas.pending) |id| {
+            const entry = &atlas.entries.items[id];
+            atlas.pending = entry.next_pending;
+            entry.refs -= entry.pending_refs;
+            entry.pending_refs = 0;
+            entry.next_pending = null;
+        }
+    }
+
+    pub fn takeUploads(atlas: *Atlas) []const api.Upload {
+        var count: usize = 0;
+        const w: usize = atlas.size;
+        for (atlas.pages, 0..) |*page, i| {
+            if (page.dirty_top >= page.dirty_end) continue;
+            const offset = @as(usize, page.dirty_top) * w;
+            const h = page.dirty_end - page.dirty_top;
+            const snapshot = page.snapshot[0 .. h * w];
+            @memcpy(snapshot, page.pixels[offset..][0..snapshot.len]);
+            atlas.uploads[count] = .{
+                .atlas = @intCast(i),
+                .x = 0,
+                .y = page.dirty_top,
+                .w = atlas.size,
+                .h = h,
+                .pixels = snapshot,
+            };
+            count += 1;
+            page.dirty_top = atlas.size;
+            page.dirty_end = 0;
+        }
+        return atlas.uploads[0..count];
+    }
+};

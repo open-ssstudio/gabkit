@@ -134,7 +134,7 @@ change return at once. The draw-list cache and in-place patching carry over from
 
 ## 5. Text
 
-One engine for all text, every script, English included. It is the largest piece.
+One engine for all text, every script, English included. The U3 [text implementation and host integration](text.md) covers Latin, Vietnamese and CJK.
 
 | Part | Choice | License |
 |---|---|---|
@@ -142,24 +142,27 @@ One engine for all text, every script, English included. It is the largest piece
 | Rasterizing | FreeType: its SDF renderer by default, plain bitmaps in bitmap mode | FreeType License (credit in the app's notices) |
 | Bidi | SheenBidi (UAX #9) | Apache 2.0 |
 | Line breaking | libunibreak (UAX #14, including CJK rules); dictionary breaking for Thai, Lao, Khmer and Burmese; UAX #29 graphemes for cursor and truncation | zlib |
-| Fonts | Noto subsets bundled per game, zstd-compressed and memory-mapped; the OS's system fonts as fallback | OFL |
+| Fonts | Noto subsets bundled per game, zstd-compressed and memory-mapped, with OS system fonts as fallback | OFL |
 
 - **Pipeline:** text → bidi runs → script and font runs (fallback chain per style) → shaped glyphs → line breaks →
   positioned glyphs. The cache per node keeps shaped lines keyed by text, style and width, as `text_cache.zig`
   does now, over a global cache of shaped words shared by every node.
 - **Fonts on phones** (decided 2026-11-19, as UniText): the game bundles Noto subsets for its languages; a run
-  whose characters no bundled font covers falls back to the OS's system fonts, chosen by the run's language.
-  Fonts are stored zstd-compressed and memory-mapped, not loaded whole.
+  whose characters no bundled font covers falls back to the OS's system fonts, ranked by cluster script and request language.
+  Extended_Pictographic and private-use characters use the style chain’s glyphs.
+  The engine maps compressed files and decompresses each font once into a page-backed region, shared by all faces and styles that use it.
 - **Platform settings:** text follows the OS text-size setting; text with no strong direction (numbers, symbols)
   takes the interface direction.
 - **Glyphs: SDF by default** (decided 2026-11-19, as UniText). One distance-field glyph serves every size and zoom,
   and outline, shadow and glow are shader parameters, so the per-scale page bake goes away. **Bitmap mode** is a
-  per-style option for small and pixel-art text: glyphs rasterized at the exact device pixel size.
+  per-style option for small and pixel-art text. U3 uses a 48 px SDF base with 6 texels of spread.
+  Bitmap glyphs rasterize at the requested device pixel size.
 - **Glyph atlas:** a bounded texture array with reference counts and least-recently-used eviction, so a CJK
   session cannot grow memory without limit. Uploads go to the host next to the draw list (a list of rectangles and
   pixels per frame), so hosts stay stateless apart from textures.
 - **Pre-warming:** at language load, a game's string table is shaped once, so the first time a CJK screen opens
-  rasterizes nothing.
+  rasterizes nothing while the pre-warmed glyphs remain in the atlas. Match the screen’s language, width and line cap
+  when pre-warming ellipsized text.
 - **Effects:** outline, shadow and glow from the SDF; in bitmap mode, outline and shadow from the rasterized glyph.
 - **Rich text:** a span syntax (color, style, inline icon) in strings, parsed once at bake for static strings.
 - **Order of scripts:** Latin with diacritics (Vietnamese) and Cyrillic, then CJK, then Arabic and Hebrew

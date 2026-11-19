@@ -1,0 +1,15 @@
+.{
+    .styles = .{
+        .{
+            .name = "body",
+            .fonts = .{ .{ .path = "NotoSans.ttf.zst" }, .{ .path = "NotoSansJP.ttf.zst" } },
+            .size = 24,
+        },
+        .{
+            .name = "body-bitmap",
+            .fonts = .{ .{ .path = "NotoSans.ttf.zst" }, .{ .path = "NotoSansJP.ttf.zst" } },
+            .size = 24,
+            .mode = .bitmap,
+        },
+    },
+}

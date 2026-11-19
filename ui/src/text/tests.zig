@@ -1,0 +1,739 @@
+const std = @import("std");
+const c = @import("text_native");
+const text = @import("engine.zig");
+const t = std.testing;
+
+const raw_fonts: []const text.FontFile = &.{ .{ .path = "NotoSans.ttf" }, .{ .path = "NotoSansJP.ttf" } };
+
+fn fixture(a: std.mem.Allocator) !text.Engine {
+    return text.Engine.init(a, t.io, .{
+        .font_root = "artifacts/inputs",
+        .default_fonts = raw_fonts,
+    });
+}
+
+test "HarfBuzz reference glyph advances, ligatures and Vietnamese mark positioning" {
+    var engine = try fixture(t.allocator);
+    defer engine.deinit();
+    const normal = try engine.addStyle(.{ .name = "Body", .size = 24, .fonts = raw_fonts });
+    const plain = try engine.addStyle(.{ .name = "Plain", .size = 24, .fonts = raw_fonts, .features = &.{ "-liga", "-mark", "-mkmk" } });
+    const api = engine.apiEngine();
+    const ligature = try api.layout(&.{ .style = normal, .text = "office", .max_width = null });
+    defer api.release(ligature.id);
+    try t.expectEqual(@as(usize, 4), api.glyphs(ligature.id).len);
+    const expected = [_]f32{ 605, 946, 480, 564 };
+    for (engine.shaped.items, expected) |glyph, ref| try t.expectApproxEqAbs(ref / 1000, glyph.advance, 0.00001);
+    const split = try api.layout(&.{ .style = plain, .text = "office", .max_width = null });
+    defer api.release(split.id);
+    try t.expectEqual(@as(usize, 6), api.glyphs(split.id).len);
+
+    const decomposed = try api.layout(&.{ .style = normal, .lang = "vi", .text = "a\u{302}\u{301}", .max_width = null });
+    defer api.release(decomposed.id);
+    const composed = try api.layout(&.{ .style = normal, .lang = "vi", .text = "ấ", .max_width = null });
+    defer api.release(composed.id);
+    try t.expectEqual(composed.metrics, decomposed.metrics);
+    const attached = try api.layout(&.{ .style = normal, .lang = "vi", .text = "x\u{302}\u{301}", .max_width = null });
+    defer api.release(attached.id);
+    // x has no precomposed Vietnamese equivalent, so both combining marks reach GPOS.
+    const accent = engine.shaped.items[2];
+    try t.expectEqual(@as(usize, 3), api.glyphs(attached.id).len);
+    try t.expectApproxEqAbs(@as(f32, -0.268), engine.shaped.items[1].x_offset, 0.00001);
+    try t.expectApproxEqAbs(@as(f32, 0.229), accent.y_offset, 0.00001);
+    try t.expectEqual(@as(f32, 0), accent.advance);
+    const detached = try api.layout(&.{ .style = plain, .lang = "vi", .text = "x\u{302}\u{301}", .max_width = null });
+    defer api.release(detached.id);
+    try t.expect(engine.shaped.items[2].y_offset < accent.y_offset);
+}
+
+test "CJK wraps without leading punctuation and truncation preserves graphemes" {
+    var engine = try fixture(t.allocator);
+    defer engine.deinit();
+    const style = try engine.addStyle(.{ .name = "Body", .size = 20, .fonts = raw_fonts });
+    const japanese = try engine.layout(&.{ .style = style, .text = "日本語。かな、山。", .max_width = 41, .lang = "ja" });
+    defer engine.release(japanese.id);
+    try t.expect(japanese.metrics.lines > 2);
+    for (engine.lines.items) |line| {
+        const first = engine.cps.items[engine.parts.items[line.start].start];
+        try t.expect(first != '。' and first != '、');
+        try t.expect(line.w <= 41);
+    }
+    const case = try engine.layout(&.{
+        .style = style,
+        .text = "x\u{302}\u{301}x\u{302}\u{301}x\u{302}\u{301} words\r\n次",
+        .max_width = 32,
+        .max_lines = 1,
+    });
+    defer engine.release(case.id);
+    try t.expect(case.metrics.truncated);
+    try t.expectEqual(@as(u32, 1), case.metrics.lines);
+    try t.expect(case.metrics.w <= 32);
+    const line = engine.lines.items[0];
+    try t.expect(line.ellipsis != null);
+    const prefix = line.shortened orelse return error.ExpectedPrefix;
+    try t.expectEqual(@as(usize, 3), prefix.end - prefix.start);
+
+    const ligature = try engine.layout(&.{ .style = style, .text = "office\nnext", .max_width = 38, .max_lines = 1 });
+    defer engine.release(ligature.id);
+    const letters = engine.lines.items[0].shortened orelse return error.ExpectedPrefix;
+    try t.expectEqualSlices(u32, &.{ 'o', 'f' }, engine.cps.items[letters.start..letters.end]);
+}
+
+test "zoom-independent canvas measures, SDF reuse and device-size bitmap raster" {
+    var engine = try text.Engine.init(t.allocator, t.io, .{});
+    defer engine.deinit();
+    try engine.loadCatalog(text.bundled_catalog);
+    const api = engine.apiEngine();
+    const sdf = try api.style("body");
+    const bitmap = try api.style("body-bitmap");
+    const imported = try api.style("gum:Default:52:o2:bold:italic");
+    try t.expectEqual(@as(f32, 52), engine.styleSpec(imported).?.size);
+    try t.expectEqual(@as(f32, 700), engine.styleSpec(imported).?.weight);
+    try t.expectEqual(@as(f32, 2), engine.styleSpec(imported).?.effects.outline);
+    try t.expect(engine.styleSpec(imported).?.italic);
+
+    for ([_]text.api.StyleId{ sdf, bitmap }) |style| {
+        var req: text.api.Request = .{ .style = style, .text = "Tiếng Việt 日本語。", .max_width = 130, .halign = .center };
+        const first = try api.layout(&req);
+        defer api.release(first.id);
+        try t.expect(api.takeUploads().len > 0);
+        const first_quad = api.glyphs(first.id)[0];
+        for ([_]f32{ 2, 8.0 / 3.0, 3 }) |zoom| {
+            req.scale = zoom;
+            const next = try api.layout(&req);
+            defer api.release(next.id);
+            try t.expectEqual(first.metrics, next.metrics);
+            const quad = api.glyphs(next.id)[0];
+            if (style == sdf) {
+                try t.expectEqual(first_quad, quad);
+                try t.expectEqual(@as(usize, 0), api.takeUploads().len);
+            } else {
+                try t.expect(quad.src.h > first_quad.src.h);
+                try t.expect(api.takeUploads().len > 0);
+            }
+        }
+    }
+    const regular = try api.layout(&.{ .style = sdf, .text = "Sample", .max_width = null });
+    defer api.release(regular.id);
+    try engine.setTextScale(1.25);
+    const enlarged = try api.layout(&.{ .style = sdf, .text = "Sample", .max_width = null });
+    defer api.release(enlarged.id);
+    try t.expectApproxEqAbs(regular.metrics.w * 1.25, enlarged.metrics.w, 0.00001);
+    try t.expectApproxEqAbs(regular.metrics.h * 1.25, enlarged.metrics.h, 0.00001);
+}
+
+test "neutral text starts from the interface edge and CRLF forms one break" {
+    var engine = try text.Engine.init(t.allocator, t.io, .{ .interface_direction = .rtl });
+    defer engine.deinit();
+    try engine.loadCatalog(text.bundled_catalog);
+    const api = engine.apiEngine();
+    const style = try api.style("body");
+    const number = try api.layout(&.{ .style = style, .text = "42\r\n100\u{2028}", .max_width = 200 });
+    defer api.release(number.id);
+    try t.expectEqual(@as(u32, 3), number.metrics.lines);
+    try t.expect(api.glyphs(number.id)[0].dst.x > 150);
+    try t.expectEqual(text.Direction.rtl, engine.lines.items[0].dir);
+    const digits = [_][]const u8{ "4", "2" };
+    for (digits, api.glyphs(number.id)[0..2]) |digit, actual| {
+        const single = try api.layout(&.{ .style = style, .text = digit, .max_width = null });
+        defer api.release(single.id);
+        try t.expectEqual(api.glyphs(single.id)[0].src, actual.src);
+    }
+}
+
+test "desktop provider covers a missing Japanese run" {
+    var system = try text.SystemFonts.desktop(t.allocator, t.io, "artifacts/inputs");
+    defer system.deinit();
+    var engine = try text.Engine.init(t.allocator, t.io, .{ .fallback = system.provider() });
+    defer engine.deinit();
+    const style = try engine.addStyle(.{ .name = "Latin", .size = 20, .fonts = text.bundled_fonts[0..1] });
+    const result = try engine.layout(&.{ .style = style, .text = "日本語。", .max_width = null, .lang = "ja" });
+    defer engine.release(result.id);
+    try t.expectEqual(@as(usize, 4), engine.glyphs(result.id).len);
+    const expected_ids = [_]u32{ 6369, 6605, 12177, 1142 };
+    for (engine.shaped.items, expected_ids) |glyph, ref| {
+        try t.expectEqual(ref, glyph.id);
+        try t.expectEqual(@as(f32, 1), glyph.advance);
+    }
+}
+
+test "released layouts protect atlas pixels until the next takeUploads" {
+    var engine = try text.Engine.init(t.allocator, t.io, .{
+        .atlas = .{ .page_size = 64, .sdf_pages = 1, .bitmap_pages = 0 },
+    });
+    defer engine.deinit();
+    try engine.loadCatalog(text.bundled_catalog);
+    const api = engine.apiEngine();
+    const style = try api.style("body");
+    const a = try api.layout(&.{ .style = style, .text = "A", .max_width = null });
+    const quad = api.glyphs(a.id)[0];
+    const uploads = api.takeUploads();
+    try t.expectEqual(@as(usize, 1), uploads.len);
+    const fingerprint = std.hash.Wyhash.hash(0, uploads[0].pixels);
+    try t.expectError(error.OutOfMemory, api.layout(&.{ .style = style, .text = "B", .max_width = null }));
+    try t.expectEqual(quad, api.glyphs(a.id)[0]);
+    try t.expectEqual(@as(usize, 0), engine.stats().evictions);
+    api.release(a.id);
+    try t.expectError(error.OutOfMemory, api.layout(&.{ .style = style, .text = "B", .max_width = null }));
+    try t.expectEqual(@as(usize, 0), engine.stats().evictions);
+    try t.expectEqual(fingerprint, std.hash.Wyhash.hash(0, uploads[0].pixels));
+    try t.expectEqual(@as(usize, 0), api.takeUploads().len);
+    const b = try api.layout(&.{ .style = style, .text = "B", .max_width = null });
+    defer api.release(b.id);
+    try t.expectEqual(fingerprint, std.hash.Wyhash.hash(0, uploads[0].pixels));
+    try t.expectEqual(@as(usize, 4096), engine.stats().atlas_bytes);
+    try t.expectEqual(@as(usize, 1), engine.stats().evictions);
+    try t.expectEqual(@as(usize, 1), api.takeUploads().len);
+    try t.expectEqual(@as(usize, 0), api.takeUploads().len);
+}
+
+test "uncovered codepoints cache misses and pictographic or private-use characters skip the provider" {
+    const CountingProvider = struct {
+        calls: usize = 0,
+
+        fn at(ptr: *const anyopaque, index: usize) ?@import("provider.zig").Candidate {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(ptr)));
+            self.calls += 1;
+            return if (index < 185) .{ .file = .{ .path = "artifacts/inputs/NotoSans.ttf" }, .languages = "en" } else null;
+        }
+    };
+    var provider: CountingProvider = .{};
+    var counting = t.FailingAllocator.init(t.allocator, .{});
+    var engine = try text.Engine.init(counting.allocator(), t.io, .{
+        .fallback = .{ .ptr = &provider, .at = CountingProvider.at },
+    });
+    defer engine.deinit();
+    const style = try engine.addStyle(.{ .name = "Latin", .size = 20, .fonts = text.bundled_fonts[0..1] });
+    const plain = try engine.layout(&.{ .style = style, .text = "Hi", .max_width = null });
+    const symbols: text.api.Request = .{ .style = style, .text = "Hi 😀😁😂\u{e000}", .max_width = null };
+    const first = try engine.layout(&symbols);
+    try t.expectEqual(@as(usize, 0), provider.calls);
+    try t.expectEqual(@as(usize, 2), engine.glyphs(first.id).len);
+    const mixed = try engine.layout(&.{ .style = style, .text = "©😀\u{f0000}\u{100000}", .max_width = null });
+    try t.expectEqual(@as(usize, 4), engine.shaped.items.len);
+    try t.expect(engine.shaped.items[0].id != 0);
+    for (engine.shaped.items[1..]) |glyph| try t.expectEqual(@as(u32, 0), glyph.id);
+    try t.expectEqual(@as(usize, 0), provider.calls);
+    engine.release(plain.id);
+    engine.release(mixed.id);
+    engine.release(first.id);
+    _ = engine.takeUploads();
+
+    const before_symbols = counting.allocated_bytes;
+    for (0..3) |_| {
+        const warm = try engine.layout(&symbols);
+        engine.release(warm.id);
+        try t.expectEqual(@as(usize, 0), engine.takeUploads().len);
+    }
+    try t.expectEqual(before_symbols, counting.allocated_bytes);
+    try t.expectEqual(@as(usize, 0), provider.calls);
+    try t.expectEqual(@as(usize, 1), engine.fonts.faces.items.len);
+
+    const missing: text.api.Request = .{ .style = style, .text = "\u{10fffe}", .max_width = null };
+    engine.release((try engine.layout(&missing)).id);
+    _ = engine.takeUploads();
+    const calls = provider.calls;
+    try t.expectEqual(@as(usize, 186), calls);
+    try t.expectEqual(@as(usize, 1), engine.fonts.faces.items.len);
+    try t.expectEqual(@as(usize, 1), engine.fonts.blobs.items.len);
+    const before_missing = counting.allocated_bytes;
+    engine.release((try engine.layout(&missing)).id);
+    try t.expectEqual(@as(usize, 0), engine.takeUploads().len);
+    try t.expectEqual(calls, provider.calls);
+    try t.expectEqual(before_missing, counting.allocated_bytes);
+}
+
+test "each invalid UTF-8 byte is replaced, including truncated sequences" {
+    var engine = try fixture(t.allocator);
+    defer engine.deinit();
+    const style = try engine.addStyle(.{ .name = "body", .size = 24, .fonts = raw_fonts });
+    const malformed = try engine.layout(&.{ .style = style, .text = "\xff\xa9A\xe2\x82B\xf0\x9f\x92", .max_width = null });
+    defer engine.release(malformed.id);
+    try t.expectEqualSlices(u32, &.{ 0xfffd, 0xfffd, 'A', 0xfffd, 0xfffd, 'B', 0xfffd, 0xfffd, 0xfffd }, engine.cps.items);
+    const repaired = try engine.layout(&.{ .style = style, .text = "��A��B���", .max_width = null });
+    defer engine.release(repaired.id);
+    try t.expectEqual(repaired.metrics, malformed.metrics);
+    try t.expectEqualSlices(text.api.Glyph, engine.glyphs(repaired.id), engine.glyphs(malformed.id));
+}
+
+test "stale and duplicate layout releases cannot affect a reused slot" {
+    var engine = try fixture(t.allocator);
+    defer engine.deinit();
+    const api = engine.apiEngine();
+    const style = try engine.addStyle(.{ .name = "body", .size = 24, .fonts = raw_fonts });
+    const a = try api.layout(&.{ .style = style, .text = "A", .max_width = null });
+    try t.expectEqual(@as(usize, 1), api.glyphs(a.id).len);
+    api.release(a.id);
+    api.release(a.id);
+    try t.expectEqual(@as(usize, 0), api.glyphs(a.id).len);
+    const empty = try api.layout(&.{ .style = style, .text = "", .max_width = null });
+    try t.expectEqual(@as(usize, 1), engine.layouts.items.len);
+    try t.expect(a.id != empty.id);
+    try t.expectEqual(@as(usize, 0), api.glyphs(empty.id).len);
+    api.release(empty.id);
+    const b = try api.layout(&.{ .style = style, .text = "B", .max_width = null });
+    defer api.release(b.id);
+    try t.expectEqual(@as(usize, 1), engine.layouts.items.len);
+    try t.expectEqual(@as(usize, 0), api.glyphs(a.id).len);
+    api.release(a.id);
+    api.release(empty.id);
+    const bogus: text.api.LayoutId = @fromBackingInt(std.math.maxInt(u32));
+    try t.expectEqual(@as(usize, 0), api.glyphs(bogus).len);
+    api.release(bogus);
+    try t.expectEqual(@as(usize, 1), api.glyphs(b.id).len);
+}
+
+test "atlas pressure leaves warm glyphs intact if pinned geometry makes placement impossible" {
+    var engine = try text.Engine.init(t.allocator, t.io, .{ .atlas = .{
+        .page_size = 64,
+        .sdf_pages = 0,
+        .bitmap_pages = 1,
+    } });
+    defer engine.deinit();
+    const style = try engine.addStyle(.{ .name = "bitmap", .size = 20, .mode = .bitmap, .fonts = text.bundled_fonts });
+    const pinned = try engine.layout(&.{ .style = style, .text = "W", .scale = 2.5, .max_width = null });
+    const warm = try engine.layout(&.{ .style = style, .text = "i", .max_width = null });
+    const warm_quad = engine.glyphs(warm.id)[0];
+    engine.release(warm.id);
+    _ = engine.takeUploads();
+    const request: text.api.Request = .{ .style = style, .text = "M", .scale = 3, .max_width = null };
+    try t.expectError(error.OutOfMemory, engine.layout(&request));
+    try t.expectEqual(@as(usize, 0), engine.stats().evictions);
+    const hit = try engine.layout(&.{ .style = style, .text = "i", .max_width = null });
+    try t.expectEqual(warm_quad, engine.glyphs(hit.id)[0]);
+    try t.expectEqual(@as(usize, 0), engine.takeUploads().len);
+    engine.release(hit.id);
+    engine.release(pinned.id);
+    _ = engine.takeUploads();
+    const fits = try engine.layout(&request);
+    defer engine.release(fits.id);
+    try t.expectEqual(@as(usize, 1), engine.glyphs(fits.id).len);
+}
+
+test "FreeType glyph failures keep their advance and are cached as empty" {
+    var engine = try fixture(t.allocator);
+    defer engine.deinit();
+    const style = try engine.addStyle(.{ .name = "body", .size = 24, .fonts = raw_fonts });
+    const req: text.api.Request = .{ .style = style, .text = "A", .max_width = null };
+    const original = try engine.layout(&req);
+    engine.release(original.id);
+    _ = engine.takeUploads();
+    // Give FreeType an invalid glyph ID while keeping HarfBuzz's advance.
+    for (engine.words.entries) |*entry| {
+        if (entry.valid and std.mem.eql(u32, entry.cps.items, &.{'A'})) entry.glyphs.items[0].id = std.math.maxInt(u32);
+    }
+    const missing = try engine.layout(&req);
+    defer engine.release(missing.id);
+    try t.expectEqual(original.metrics, missing.metrics);
+    try t.expectEqual(@as(usize, 0), engine.glyphs(missing.id).len);
+    const face = &engine.fonts.faces.items[0];
+    try t.expect(face.raster_size != 0);
+    face.raster_size = 0;
+    const cached = try engine.layout(&req);
+    defer engine.release(cached.id);
+    try t.expectEqual(original.metrics, cached.metrics);
+    try t.expectEqual(@as(usize, 0), engine.glyphs(cached.id).len);
+    try t.expectEqual(@as(u32, 0), face.raster_size);
+}
+
+test "prewarm reports out-of-memory strings and still warms later strings" {
+    var engine = try text.Engine.init(t.allocator, t.io, .{ .atlas = .{
+        .page_size = 64,
+        .sdf_pages = 0,
+        .bitmap_pages = 1,
+    } });
+    defer engine.deinit();
+    const style = try engine.addStyle(.{ .name = "large bitmap", .size = 75, .mode = .bitmap, .fonts = text.bundled_fonts });
+    try t.expectEqual(@as(usize, 2), try engine.prewarmAt(style, &.{ "W", "i", "W", "i" }, .{}));
+    try t.expectEqual(@as(usize, 1), engine.takeUploads().len);
+    const result = try engine.layout(&.{ .style = style, .text = "i", .max_width = null });
+    defer engine.release(result.id);
+    try t.expectEqual(@as(usize, 1), engine.glyphs(result.id).len);
+    try t.expectEqual(@as(usize, 0), engine.takeUploads().len);
+}
+
+test "trailing whitespace never contributes to line width with either wrap mode" {
+    var engine = try fixture(t.allocator);
+    defer engine.deinit();
+    const style = try engine.addStyle(.{ .name = "body", .size = 24, .fonts = raw_fonts });
+    for ([_]text.api.Wrap{ .none, .word }) |wrap| {
+        const plain = try engine.layout(&.{ .style = style, .text = "abc\nx", .wrap = wrap, .max_width = 500 });
+        defer engine.release(plain.id);
+        const padded = try engine.layout(&.{ .style = style, .text = "abc \t\u{2003}\u{3000}\nx  ", .wrap = wrap, .max_width = 500 });
+        defer engine.release(padded.id);
+        try t.expectEqual(plain.metrics, padded.metrics);
+        const whitespace = try engine.layout(&.{ .style = style, .text = " \t\u{3000}", .wrap = wrap, .max_width = 500 });
+        defer engine.release(whitespace.id);
+        try t.expectEqual(@as(f32, 0), whitespace.metrics.w);
+        try t.expectEqual(@as(u32, 1), whitespace.metrics.lines);
+    }
+}
+
+test "prewarm and a retained 200-string screen allocate zero Zig bytes per warm frame" {
+    var counting = t.FailingAllocator.init(t.allocator, .{});
+    var engine = try text.Engine.init(counting.allocator(), t.io, .{});
+    defer engine.deinit();
+    try engine.loadCatalog(text.bundled_catalog);
+    const api = engine.apiEngine();
+    const style = try api.style("body");
+    var storage: [200][120]u8 = undefined;
+    var strings: [200][]const u8 = undefined;
+    for (&strings, &storage, 0..) |*string, *buffer, i| {
+        string.* = try std.fmt.bufPrint(buffer, "Entry {d}: office Tiếng Việt 日本語。", .{i});
+    }
+    try engine.prewarm(style, &strings);
+    try t.expect(api.takeUploads().len > 0);
+    var frames: [strings.len]text.api.Layout = undefined;
+    var frame_bytes: usize = 0;
+    var warm_hits: usize = 0;
+    for (0..10) |frame| {
+        const previous = engine.stats();
+        const before = counting.allocated_bytes;
+        for (strings, &frames) |string, *result| {
+            result.* = try api.layout(&.{ .style = style, .text = string, .max_width = 310 });
+            try t.expect(api.glyphs(result.id).len > 10);
+        }
+        var i = frames.len;
+        while (i > 0) {
+            i -= 1;
+            api.release(frames[i].id);
+        }
+        try t.expectEqual(@as(usize, 0), api.takeUploads().len);
+        if (frame == 0) continue;
+        frame_bytes += counting.allocated_bytes - before;
+        const current = engine.stats();
+        try t.expectEqual(previous.shaped_misses, current.shaped_misses);
+        warm_hits += current.shaped_hits - previous.shaped_hits;
+    }
+    try t.expectEqual(@as(usize, 0), frame_bytes);
+    try t.expect(warm_hits > 0);
+    std.debug.print("text warm screen: {d} Zig bytes, {d}/{d} shaped-word hits over 9 frames, zero uploads\n", .{ frame_bytes, warm_hits, warm_hits });
+}
+
+const Conformance = struct {
+    passed: usize = 0,
+    total: usize = 0,
+    mismatch_indices: std.hash.Wyhash = std.hash.Wyhash.init(0),
+    rule_counts: [64]usize = @splat(0),
+};
+
+fn conformance(path: []const u8, grapheme: bool) !Conformance {
+    const source = try std.Io.Dir.cwd().readFileAlloc(t.io, path, t.allocator, .limited(8 << 20));
+    defer t.allocator.free(source);
+    var lines = std.mem.splitScalar(u8, source, '\n');
+    var result: Conformance = .{};
+    var cps: std.ArrayList(u32) = .empty;
+    defer cps.deinit(t.allocator);
+    var expected: std.ArrayList(bool) = .empty;
+    defer expected.deinit(t.allocator);
+    var actual: std.ArrayList(u8) = .empty;
+    defer actual.deinit(t.allocator);
+    var line_number: u32 = 0;
+    while (lines.next()) |raw| {
+        line_number += 1;
+        const comment = std.mem.indexOfScalar(u8, raw, '#') orelse raw.len;
+        var tokens = std.mem.tokenizeAny(u8, raw[0..comment], " \t\r");
+        const leading = tokens.next() orelse continue;
+        try t.expectEqualStrings(if (grapheme) "÷" else "×", leading);
+        cps.clearRetainingCapacity();
+        expected.clearRetainingCapacity();
+        while (tokens.next()) |codepoint| {
+            try cps.append(t.allocator, try std.fmt.parseInt(u32, codepoint, 16));
+            const mark = tokens.next() orelse return error.CorruptUnicodeTest;
+            if (!std.mem.eql(u8, mark, "÷") and !std.mem.eql(u8, mark, "×")) return error.CorruptUnicodeTest;
+            try expected.append(t.allocator, std.mem.eql(u8, mark, "÷"));
+        }
+        if (cps.items.len == 0) return error.CorruptUnicodeTest;
+        try actual.resize(t.allocator, cps.items.len);
+        if (grapheme) {
+            c.set_graphemebreaks_utf32(cps.items.ptr, cps.items.len, null, actual.items.ptr);
+        } else {
+            c.set_linebreaks_utf32(cps.items.ptr, cps.items.len, null, actual.items.ptr);
+        }
+        result.total += 1;
+        var matches = true;
+        for (actual.items, expected.items, 0..) |got, want, n| {
+            const allowed = if (grapheme) got == c.GRAPHEMEBREAK_BREAK else got == c.LINEBREAK_ALLOWBREAK or got == c.LINEBREAK_MUSTBREAK or
+                (got == c.LINEBREAK_INDETERMINATE and n + 1 == cps.items.len);
+            if (allowed == want) continue;
+            matches = false;
+            var details = std.mem.splitScalar(u8, raw[comment..], '[');
+            _ = details.next();
+            for (0..n + 1) |_| _ = details.next();
+            if (details.next()) |rule| {
+                const dot = std.mem.indexOfScalar(u8, rule, '.') orelse 0;
+                const major = std.fmt.parseInt(usize, rule[0..dot], 10) catch 0;
+                if (major < result.rule_counts.len) result.rule_counts[major] += 1;
+            }
+            var key: [8]u8 = undefined;
+            std.mem.writeInt(u32, key[0..4], line_number, .little);
+            std.mem.writeInt(u32, key[4..8], @intCast(n), .little);
+            result.mismatch_indices.update(&key);
+        }
+        result.passed += @intFromBool(matches);
+    }
+    return result;
+}
+
+test "Unicode 18 line and grapheme break corpora" {
+    for ([_][]const u8{ "LineBreakTest.txt", "GraphemeBreakTest.txt" }, 0..) |name, i| {
+        var buf: [80]u8 = undefined;
+        const path = try std.fmt.bufPrint(&buf, "artifacts/inputs/{s}", .{name});
+        var result = try conformance(path, i == 1);
+        std.debug.print("{s}: {d}/{d} rows pass (fingerprint {x})\n", .{ name, result.passed, result.total, result.mismatch_indices.final() });
+        for (result.rule_counts, 0..) |n, rule| {
+            if (n != 0) std.debug.print("  rule {d}: {d} mismatched boundaries\n", .{ rule, n });
+        }
+        // These are libunibreak 8.0.1's complete mismatch sets on the prefetched Unicode 18 corpora.
+        try t.expectEqual(([_]usize{ 19346, 853 })[i], result.total);
+        try t.expectEqual(([_]usize{ 19174, 843 })[i], result.passed);
+        try t.expectEqual(([_]u64{ 0xac595bbea7d21fc8, 0x8dd87159dcd23aea })[i], result.mismatch_indices.final());
+    }
+}
+
+test "prewarming a capped layout includes the ellipsis and reshaped prefix" {
+    var engine = try text.Engine.init(t.allocator, t.io, .{});
+    defer engine.deinit();
+    try engine.loadCatalog(text.bundled_catalog);
+    const api = engine.apiEngine();
+    const style = try api.style("body-bitmap");
+    const value = "office\nquiet morning";
+    try t.expectEqual(@as(usize, 0), try engine.prewarmAt(style, &.{value}, .{ .max_width = 55, .max_lines = 1, .scale = 2 }));
+    try t.expect(api.takeUploads().len > 0);
+    const layout = try api.layout(&.{ .style = style, .text = value, .max_width = 55, .max_lines = 1, .scale = 2 });
+    defer api.release(layout.id);
+    try t.expect(layout.metrics.truncated);
+    try t.expect(engine.lines.items[0].ellipsis != null);
+    try t.expectEqual(@as(usize, 0), api.takeUploads().len);
+}
+
+test "smallest atlas pages and oversized bitmaps return a recoverable budget error" {
+    var engine = try text.Engine.init(t.allocator, t.io, .{
+        .atlas = .{ .page_size = 8, .sdf_pages = 1, .bitmap_pages = 1 },
+    });
+    defer engine.deinit();
+    try engine.loadCatalog(text.bundled_catalog);
+    const api = engine.apiEngine();
+    const sdf = try api.style("body");
+    const bitmap = try api.style("body-bitmap");
+    try t.expectError(error.OutOfMemory, api.layout(&.{ .style = sdf, .text = "A", .max_width = null }));
+    try t.expectError(error.OutOfMemory, api.layout(&.{ .style = bitmap, .text = "A", .max_width = null, .scale = 1000 }));
+    try t.expectEqual(@as(usize, 0), engine.stats().atlas_bytes);
+}
+
+test "fresh copyright layout and zero-output HarfBuzz runs" {
+    var engine = try text.Engine.init(t.allocator, t.io, .{});
+    defer engine.deinit();
+    try engine.loadCatalog(text.bundled_catalog);
+    const style = try engine.apiEngine().style("body");
+    const copyright = try engine.layout(&.{ .style = style, .text = "©", .max_width = null });
+    defer engine.release(copyright.id);
+    try t.expectEqual(@as(usize, 1), engine.glyphs(copyright.id).len);
+    try t.expect(engine.shaped.items[0].id != 0);
+
+    const shape = @import("shape.zig");
+    var cache = try shape.Cache.init(t.allocator, 1);
+    defer cache.deinit();
+    const face = &engine.fonts.faces.items[0];
+    const props: shape.Properties = .{
+        .face = 0,
+        .script = c.HB_SCRIPT_COMMON,
+        .dir = .ltr,
+        .language = null,
+        .size_class = 20 * 64,
+        .features = &.{},
+    };
+    for (0..2) |_| {
+        const run = try cache.get(face, props, &.{});
+        try t.expectEqual(@as(usize, 0), run.glyphs.len);
+        try t.expectEqual(@as(f32, 0), run.width);
+    }
+    try t.expectEqual(@as(usize, 1), cache.hits);
+}
+
+const symbol_font: text.FontFile = .{ .path = "tools/text_demo_assets/symbols.ttf" };
+
+test "style-chain text symbols and private-use glyphs render in monochrome" {
+    var engine = try text.Engine.init(t.allocator, t.io, .{});
+    defer engine.deinit();
+    const chain = try engine.addStyle(.{
+        .name = "chain",
+        .size = 20,
+        .fonts = &.{ text.bundled_fonts[0], symbol_font },
+    });
+    const symbols = "©™♥▶®‼↔✔\u{e0a0}";
+    const result = try engine.layout(&.{ .style = chain, .text = symbols, .max_width = null });
+    defer engine.release(result.id);
+    try t.expectEqual(@as(usize, 9), engine.glyphs(result.id).len);
+    try t.expectEqual(@as(usize, 9), engine.shaped.items.len);
+    for (engine.shaped.items) |glyph| try t.expect(glyph.id != 0);
+    try t.expect(engine.parts.items[engine.parts.items.len - 1].props.face != 0);
+
+    const heart = try engine.layout(&.{ .style = chain, .text = "♥", .max_width = null });
+    defer engine.release(heart.id);
+    const emoji_presentation = try engine.layout(&.{ .style = chain, .text = "♥\u{fe0f}", .max_width = null });
+    defer engine.release(emoji_presentation.id);
+    try t.expectEqual(heart.metrics, emoji_presentation.metrics);
+    try t.expectEqualSlices(text.api.Glyph, engine.glyphs(heart.id), engine.glyphs(emoji_presentation.id));
+
+    const symbol_only = try engine.addStyle(.{ .name = "symbol only", .size = 20, .fonts = &.{symbol_font} });
+    const missing = try engine.layout(&.{ .style = symbol_only, .text = "😀\u{fe0f}", .max_width = null });
+    defer engine.release(missing.id);
+    try t.expectEqual(@as(u32, 0), engine.shaped.items[0].id);
+    try t.expectEqual(@as(usize, 1), engine.glyphs(missing.id).len);
+}
+
+test "late Thai and Korean families cover names in an English request" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [64]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const earlier_count = 185;
+    const dummy_bytes = try std.Io.Dir.cwd().readFileAlloc(t.io, symbol_font.path, t.allocator, .limited(32 << 10));
+    defer t.allocator.free(dummy_bytes);
+    for (0..earlier_count) |i| {
+        var name: [32]u8 = undefined;
+        const file = try std.fmt.bufPrint(&name, "earlier-{d}.ttf", .{i});
+        try tmp.dir.writeFile(t.io, .{ .sub_path = file, .data = dummy_bytes });
+    }
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "zz-thai.ttf", .data = @embedFile("testdata/thai.ttf") });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "zzz-korean.otf", .data = @embedFile("testdata/korean.otf") });
+    var desktop = try text.SystemFonts.desktop(t.allocator, t.io, path);
+    defer desktop.deinit();
+    var xml: std.ArrayList(u8) = .empty;
+    defer xml.deinit(t.allocator);
+    try xml.appendSlice(t.allocator, "<familyset>");
+    for (0..earlier_count) |i| {
+        var family: [64]u8 = undefined;
+        try xml.appendSlice(t.allocator, try std.fmt.bufPrint(&family, "<family lang='en'><font>earlier-{d}.ttf</font></family>", .{i}));
+        try xml.appendSlice(t.allocator, "<family lang='und-Thai'><font>earlier-0.ttf</font></family>" ++
+            "<family lang='und-Kore'><font>earlier-0.ttf</font></family>");
+    }
+    try xml.appendSlice(t.allocator, "<family lang='und-Thai'><font>zz-thai.ttf</font></family>" ++
+        "<family lang='und-Kore'><font>zzz-korean.otf</font></family></familyset>");
+    var android = try text.SystemFonts.fromAndroidXml(t.allocator, path, xml.items);
+    defer android.deinit();
+    try t.expectEqual(@as(usize, earlier_count + 2), desktop.entries.len);
+    try t.expectEqual(@as(usize, 3 * earlier_count + 2), android.entries.len);
+    for ([_]*const text.SystemFonts{ &desktop, &android }) |system| {
+        try t.expect(std.mem.endsWith(u8, system.entries[system.entries.len - 2].file.path, "zz-thai.ttf"));
+        try t.expect(std.mem.endsWith(u8, system.entries[system.entries.len - 1].file.path, "zzz-korean.otf"));
+        var engine = try text.Engine.init(t.allocator, t.io, .{ .fallback = system.provider() });
+        defer engine.deinit();
+        const style = try engine.addStyle(.{ .name = "Latin", .size = 20, .fonts = text.bundled_fonts[0..1] });
+        const request: text.api.Request = .{ .style = style, .text = "Name: ภาษาไทย 김민수", .max_width = null, .lang = "en" };
+        const layout = try engine.layout(&request);
+        try t.expectEqual(@as(usize, 3), engine.fonts.faces.items.len);
+        try t.expect(std.mem.endsWith(u8, engine.fonts.blobs.items[1].path, "zz-thai.ttf"));
+        try t.expect(std.mem.endsWith(u8, engine.fonts.blobs.items[2].path, "zzz-korean.otf"));
+        for (engine.shaped.items) |glyph| try t.expect(glyph.id != 0);
+        engine.release(layout.id);
+        _ = engine.takeUploads();
+        const warm = try engine.layout(&request);
+        engine.release(warm.id);
+        try t.expectEqual(@as(usize, 0), engine.takeUploads().len);
+    }
+}
+
+test "bitmap page warms a fitting set and evicts the oldest glyph under a cycle" {
+    var engine = try text.Engine.init(t.allocator, t.io, .{
+        .atlas = .{ .page_size = 16, .sdf_pages = 0, .bitmap_pages = 1 },
+    });
+    defer engine.deinit();
+    const style = try engine.addStyle(.{ .name = "tiny", .size = 6, .mode = .bitmap, .fonts = text.bundled_fonts });
+    const Key = @import("atlas.zig").Key;
+    var keys: [6]Key = undefined;
+    for ([_][]const u8{ "A", "B", "C", "D", "A", "E", "F", "B", "C", "D" }, 0..) |character, i| {
+        const layout = try engine.layout(&.{ .style = style, .text = character, .max_width = null });
+        const part = engine.parts.items[0];
+        const key: Key = .{
+            .face = part.props.face,
+            .glyph = engine.shaped.items[0].id,
+            .size = 6 * 64,
+            .mode = @backingInt(text.api.GlyphMode.bitmap),
+        };
+        keys[character[0] - 'A'] = key;
+        if (i >= 5) {
+            const victim = "BCDAE"[i - 5];
+            try t.expect(!engine.atlas.lookup.contains(keys[victim - 'A']));
+        }
+        try t.expectEqual(@max(i, 4) - 4, engine.stats().evictions);
+        engine.release(layout.id);
+        engine.flushReleases();
+    }
+    const warmed = engine.stats().evictions;
+    for (0..3) |_| {
+        for ([_][]const u8{ "F", "B", "C", "D" }) |character| {
+            const layout = try engine.layout(&.{ .style = style, .text = character, .max_width = null });
+            engine.release(layout.id);
+        }
+        engine.flushReleases();
+        try t.expectEqual(warmed, engine.stats().evictions);
+    }
+}
+
+test "layout generations wrap to one and the slot stays reusable" {
+    var engine = try text.Engine.init(t.allocator, t.io, .{});
+    defer engine.deinit();
+    const style = try engine.addStyle(.{ .name = "body", .size = 20, .fonts = text.bundled_fonts });
+    const req: text.api.Request = .{ .style = style, .text = "A", .max_width = null };
+    engine.release((try engine.layout(&req)).id);
+    engine.layouts.items[0].generation = std.math.maxInt(u16) - 1;
+    const before = try engine.layout(&req);
+    engine.release(before.id);
+    const last = try engine.layout(&req);
+    engine.release(last.id);
+    const wrapped = try engine.layout(&req);
+    defer engine.release(wrapped.id);
+    try t.expectEqual(@as(usize, 1), engine.layouts.items.len);
+    try t.expectEqual(@as(u32, 1 << 16), @backingInt(wrapped.id));
+    engine.release(before.id);
+    engine.release(last.id);
+    try t.expectEqual(@as(usize, 1), engine.glyphs(wrapped.id).len);
+}
+
+test "measure-only releases and prewarm can reclaim pages without taking uploads" {
+    var engine = try text.Engine.init(t.allocator, t.io, .{
+        .atlas = .{ .page_size = 64, .sdf_pages = 1, .bitmap_pages = 0 },
+    });
+    defer engine.deinit();
+    const style = try engine.addStyle(.{ .name = "body", .size = 20, .fonts = text.bundled_fonts });
+    const a_req: text.api.Request = .{ .style = style, .text = "A", .max_width = null };
+    const b_req: text.api.Request = .{ .style = style, .text = "B", .max_width = null };
+    const a = try engine.layout(&a_req);
+    engine.flushReleases();
+    try t.expectError(error.OutOfMemory, engine.layout(&b_req));
+    engine.release(a.id);
+    try t.expectError(error.OutOfMemory, engine.layout(&b_req));
+    engine.flushReleases();
+    engine.flushReleases();
+    const b = try engine.layout(&b_req);
+    engine.release(b.id);
+    try t.expectEqual(@as(usize, 1), try engine.prewarmAt(style, &.{"A"}, .{}));
+    engine.flushReleases();
+    try t.expectEqual(@as(usize, 0), try engine.prewarmAt(style, &.{ "A", "B", "A" }, .{}));
+    const last = try engine.layout(&a_req);
+    defer engine.release(last.id);
+    try t.expectEqual(@as(usize, 1), engine.takeUploads().len);
+    try t.expectEqual(@as(usize, 0), engine.takeUploads().len);
+}
+
+test "negative chain cmap results survive style and language coverage misses" {
+    var counting = t.FailingAllocator.init(t.allocator, .{});
+    var engine = try fixture(counting.allocator());
+    defer engine.deinit();
+    const chain: []const text.FontFile = &.{ text.bundled_fonts[0], raw_fonts[0], raw_fonts[1] };
+    const sdf = try engine.addStyle(.{ .name = "SDF", .size = 20, .fonts = chain });
+    const bitmap = try engine.addStyle(.{ .name = "Bitmap", .size = 16, .mode = .bitmap, .fonts = chain });
+    const primary = try engine.fonts.first(engine.styleSpec(sdf).?);
+    const japanese = c.hb_language_from_string("ja", 2);
+    const english = c.hb_language_from_string("en", 2);
+    const first = try engine.fonts.select(sdf, primary, &.{'日'}, japanese);
+    try t.expect(first != primary);
+    try t.expectEqual(@as(usize, 2), engine.fonts.faces.items.len);
+
+    // The new coverage key allocates its codepoint slice. Reopening the rejected variable face also allocates axes.
+    const allocations = counting.allocations;
+    try t.expectEqual(first, try engine.fonts.select(bitmap, primary, &.{'日'}, english));
+    try t.expectEqual(allocations + 1, counting.allocations);
+    try t.expectEqual(@as(usize, 2), engine.fonts.faces.items.len);
+}

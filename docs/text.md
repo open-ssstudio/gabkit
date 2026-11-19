@@ -1,0 +1,103 @@
+# GabKit UI text engine
+
+`gk_ui_text` implements the `gk_ui_text_api.Engine` contract. Its Latin, Vietnamese and CJK pipeline uses HarfBuzz for shaping, libunibreak for line and grapheme boundaries, and FreeType for glyphs. The UI core can use the contract independently. Each engine belongs to one thread and shares its font faces, shaped words and atlas across all layouts on that thread.
+
+## Integration
+
+A Zig host requests the text module with `.text = true` on its UI package dependency. The UI core receives the `gk_ui_text_api` module from the same package. Use that import inside the UI core and in the host so the runtime and the text engine share the same Zig types.
+
+```zig
+var text = try gk_ui_text.Engine.init(allocator, io, .{});
+defer text.deinit();
+try text.loadCatalog(gk_ui_text.bundled_catalog);
+const engine = text.apiEngine();
+const body = try engine.style("body");
+
+const layout = try engine.layout(&.{
+    .style = body,
+    .text = "Tiếng Việt và 日本語。",
+    .lang = "vi",
+    .max_width = 240,
+});
+defer engine.release(layout.id);
+// Collect engine.glyphs(layout.id), apply engine.takeUploads(), then draw.
+```
+
+Set `Options.text_scale` from the OS content size and call `setTextScale` when it changes. Rebuild active layouts after changing it. Canvas metrics use the scaled style size and the primary face’s natural line height. `Request.scale` controls bitmap raster resolution. Changing device zoom preserves the measured size, wrapping and baseline in either mode.
+
+## Shaping and layout
+
+The engine replaces each invalid UTF-8 byte with U+FFFD, including bytes in a truncated sequence. It finds line and grapheme boundaries and itemizes each paragraph by script and font coverage. It tries to keep a whole grapheme in one font so the face can position combining marks. Paragraphs use a single base direction. Neutral text aligns to the interface direction and numeric strings retain digit order. SheenBidi and mixed-direction reordering are U7 work.
+
+The engine shapes runs between word or legal line-break boundaries. Its shared four-way cache keys entries by face and variation, size class in 1/64 canvas pixels, OpenType features, script, direction, language and codepoints. It stores normalized advances and offsets in em units. The default is 1,024 sets. Runs above 128 codepoints or 256 output glyphs use reusable scratch storage.
+
+`Wrap.word` honors the Unicode line opportunities, including Japanese punctuation, and lets an indivisible word overflow if it exceeds the width of an empty line. Both wrapping modes trim trailing whitespace from each line’s advance and measured width. Hard breaks include CRLF, Unicode line separators and paragraph separators. `max_lines` caps the paragraph block and adds U+2026 when it fits, reshaping the surviving prefix at a grapheme boundary. Alignment uses the offered width, or the widest line for an unbounded block. The metrics width is the widest line’s advance.
+
+`prewarmAt` shapes and rasterizes a batch using the screen’s language, bitmap zoom, wrap width and line cap. It continues after individual `OutOfMemory` failures and returns the number of strings that failed. `prewarm` uses default requests and reports `OutOfMemory` if any strings failed. Prewarming releases its own pins after each string, so a batch can exceed the atlas budget and leave the most recently used glyphs resident. Apply `takeUploads` before opening the screen.
+
+## Rasterization and atlas
+
+SDF is the default. FreeType renders an unhinted 48 px coverage mask and converts it to a distance field with its `bsdf` renderer, using a fixed 6 texel spread. The coverage pass resolves overlapping outlines. A face variation has one SDF glyph per glyph ID across style sizes and zooms. Bitmap styles render 8-bit coverage at the requested device size in FreeType’s 26.6 units.
+
+The atlas defaults to four SDF and two bitmap layers at 1024 × 1024, for a 6 MiB maximum texture footprint. Configure the shared page dimension and the page count for each mode. Layers are allocated on demand and IDs keep the same mode and dimensions. On pressure, the atlas scores each rectangle by the most recent use of any glyph it overlaps. It chooses the oldest score among rectangles clear of pinned glyphs and evicts only entries that overlap the chosen rectangle. Scoring takes linear time in the number of tiles in the allocated pages of that mode. A glyph or working set that exceeds the budget returns `OutOfMemory` without evicting existing entries for that glyph. A glyph that FreeType cannot load or render keeps its shaped advance and emits no quad. The atlas caches up to 1,024 empty results by face, glyph, mode and raster size.
+
+For each frame, build layouts, collect glyph quads, take and apply the uploads, then draw. `release` invalidates the handle immediately and queues its glyph references. The host can release a layout as soon as it copies the quads into its draw list. `takeUploads` applies queued releases before preparing the upload snapshot, so the rectangles remain protected through the layout phase. A mass relayout such as a language switch can return transient `OutOfMemory` if earlier releases still have pins queued. Retry after `takeUploads` applies the queued releases. Measure-only consumers can call the concrete engine’s `flushReleases()` when released quads are no longer needed, without preparing an upload snapshot. Uploads accumulate until the next `takeUploads` call.
+
+The 32-bit layout handle supports up to 65,536 concurrent slots. Each slot cycles through 65,535 nonzero generations. Stale handles return no quads and ignore release until the slot cycles back to that generation. Discard handles after releasing them.
+
+The allocator packs glyphs on an 8 × 8 texel grid. Padding protects atlas samples, including shader shadow offsets. The CPU keeps page pixels and a second bounded page buffer for upload snapshots, so its pixel storage can reach twice the texture budget. Occupancy, lookup and reference metadata are separate. On first eviction pressure the engine allocates a reusable age buffer of eight bytes per tile in one page. `takeUploads` coalesces dirty rows into one row-major rectangle per changed layer. The first upload initializes the whole layer. The returned rectangle and pixel slices stay valid until the next take, even if a later layout replaces an atlas entry.
+
+Hosts upload one channel. Sample coverage directly for bitmap. For SDF, bilinearly sample the distance texture with a midpoint of 128/255. Prepend `#version 330` or `#version 100` to [sdf.fs](../ui/render/shaders/sdf.fs) to match the raylib vertex shader. Supply `spread = 6`, reciprocal atlas dimensions as `atlasTexel`, and an antialiasing half-width near `0.55 × 48 / (canvas size × device scale)`. Outline width, shadow offset and glow width are shader texels. Convert canvas-pixel style defaults using `48 / effective canvas size`. The metrics omit effect padding.
+
+## Fonts and fallback
+
+The [sample ZON catalog](../ui/src/text/bundled/styles.ui.zon) defines an ordered font chain and size for each style. Optional fields include `mode`, `weight` and `width` variation axes, `italic`, `effects` and global HarfBuzz feature strings such as `"-liga"`. File references accept a face `index` for collections. The Gum importer’s `gum:Fonts/X.ttf:52:o0:regular:upright` names resolve lazily against `Options.font_root` and the configured default chain. `gum:Default:…` uses that chain directly. Static regular fonts can synthesize bold or italic when the imported style requests it.
+
+Embedded compressed assets and configured font files are resolved on first use. The engine maps readable files through Zig I/O. It decompresses each zstd font once into a page-backed region that it shares across face indices and variations. The options’ font paths, asset bytes and fallback provider must outlive the engine.
+
+The engine checks every face in the style chain for nominal glyph coverage. Unicode Extended_Pictographic symbols and private-use characters use the same shaping path and skip OS fallback. An uncovered character normally uses the primary face’s `.notdef` glyph and advance. If a fallback face supplies the base of a partially covered grapheme, it shapes the whole grapheme and supplies any missing glyphs in it. An empty `.notdef` outline emits no quad. VS16 sequences keep the monochrome base glyph or its `.notdef` result, with the variation selector handled by HarfBuzz. Color and SVG font tables are excluded, and emoji font families are rejected.
+
+After the chain, the cluster’s script ranks first, followed by request language and style. The engine tries at most 32 distinct OS faces per search. Android reads `/system/etc/fonts.xml` and opens `/system/fonts`, using collection indices and family language tags such as `und-Thai`, `und-Kore`, `und-Jpan`, `und-Hans` and `und-Hant`. The desktop test provider enumerates a configured directory in filename order and exposes face zero. On the first search it reads and caches nominal cmap coverage from candidate fonts, opening full faces only for files that cover the cluster. `FallbackProvider.ios` is the CoreText stub.
+
+The engine closes newly opened faces that lack coverage and caches up to 4,096 negative cmap results for chain faces by font file, face index and codepoint. A second cache holds up to 4,096 coverage results by style, language and codepoint or grapheme. Clusters longer than 64 codepoints bypass that cache. If no face covers a grapheme, the base codepoint can get its own search to preserve legible base characters.
+
+The bundled Noto sets cover base Latin, Vietnamese and the shipped Japanese sample strings and kana. Generate each game’s language subsets from its own string table. Supply plain UTF-8 with one resolved string per line. The tool retains base Latin, Vietnamese and common punctuation as well as the table’s characters, and HarfBuzz retains the needed layout and variation data.
+
+```sh
+cd ui
+zig build font-pack -- artifacts/inputs/NotoSans.ttf src/text/bundled/strings.txt artifacts/NotoSans.ttf.zst
+zig build font-pack -- artifacts/inputs/NotoSansJP.ttf src/text/bundled/strings.txt artifacts/NotoSansJP.ttf.zst
+```
+
+| Face | Original bytes | Subset bytes | zstd bytes |
+|---|---:|---:|---:|
+| Noto Sans | 2,049,096 | 176,116 | 96,761 |
+| Noto Sans JP | 9,589,900 | 255,980 | 143,301 |
+| idle-001 Alegreya Sans Black, sample pack | 267,756 | 64,472 | 32,741 |
+
+## Verification
+
+Run `zig build test --summary all`, `zig build text-bench`, `zig build text-demo` and `zig build cross` from `ui/`. The demo is controlled by the `renderer` build option and produces PNGs under `artifacts/u3-demo/`. It uses surfaceless EGL on Linux when available. The cross step builds Android arm64, x86_64 and armv7 for API 29 and iOS device and simulator arm64. Each iOS output directory contains the Zig and native C/C++ archives. The cross symbols exercise the module and are verification entry points.
+
+The Unicode 18.0 corpora produced **19,174/19,346** line-break and **843/853** grapheme-break passes with libunibreak 8.0.1. The tests pin the exact mismatch sets. The same library on its supplied Unicode 17.0 corpora produced 19,196/19,338 and 766/766, respectively. The differences below group the Unicode 18 mismatched boundaries by their expected rule.
+
+| Rule | Observed difference | Count |
+|---|---|---:|
+| LB12.1 | Extra break at glue, for example U+3000 before U+16FE4 | 9 |
+| LB15.4 | Extra break before a closing quote in Chinese context | 2 |
+| LB16.0 | Extra break between a closing character and small kana | 12 |
+| LB20.1 | Extra break after a soft hyphen before an ambiguous class | 18 |
+| LB21.04 | Extra break before a conditional Japanese starter such as U+3041 in default mode | 141 |
+| LB25.04 | Extra break in the closing punctuation and currency context of a number | 1 |
+| LB31.01 | Missing default break after small kana in four contexts | 4 |
+| GB9.3 | Extra break in updated Indic conjunct-linker cases | 10 |
+
+The ReleaseFast benchmark measured 628 µs median and 634 µs p95 for the warmed 200-string screen. Cold Japanese layout measured 30.22 ms median across 15 fresh engines. Both used one 1 MiB atlas layer. The demo draws an empty layout and exports the 75 paragraph images plus an English line of monochrome symbols.
+
+The 200-string counting test measures **0 Zig bytes, 23,400/23,400 cache hits and zero uploads** across nine warmed frames, including glyph access and release. Initial font mapping and zstd decompression, cache misses and rasterization can allocate inside native libraries. The engine retains Zig scratch buffers and layout slots at their observed high-water marks. New strings, glyph variants or concurrency beyond the warmed working set may grow that storage.
+
+## Licences and notices
+
+Runtime dependencies are HarfBuzz 15.1.0 (MIT, including the Microsoft USE notice), FreeType 2.15.0 (FreeType License), libunibreak 8.0.1 (zlib) and zstd 1.5.7 (BSD-3-Clause). Unicode License V3 covers the HarfBuzz and libunibreak Unicode data. The demo also uses raylib 6.2 (zlib) and a subset of [Adwaita Mono](../ui/tools/text_demo_assets/OFL.txt) for its symbol sample. The Thai and Korean test fixtures are [Noto subsets](../ui/src/text/testdata/OFL.txt). The HarfBuzz subsetter and zstd compressor are built only for the font-pack tool. Include the [native licences](../ui/src/text/notices/) and [Noto OFL and copyright notice](../ui/src/text/bundled/OFL.txt) when distributing the corresponding binaries or fonts.
+
+Portions of this software are copyright © 2026 The FreeType Project (www.freetype.org). All rights reserved.

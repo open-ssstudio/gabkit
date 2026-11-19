@@ -1,0 +1,197 @@
+const std = @import("std");
+const c = @import("text_native");
+const api = @import("gk_ui_text_api");
+const fonts = @import("fonts.zig");
+const Allocator = std.mem.Allocator;
+
+pub const Glyph = struct {
+    id: u32,
+    cluster: u32,
+    advance: f32,
+    x_offset: f32,
+    y_offset: f32,
+    visible: bool,
+};
+
+pub const Run = struct {
+    glyphs: []const Glyph,
+    width: f32,
+};
+
+pub const Script = c.hb_script_t;
+pub const Direction = enum {
+    ltr,
+    rtl,
+
+    fn hb(direction: Direction) c.hb_direction_t {
+        return switch (direction) {
+            .ltr => c.HB_DIRECTION_LTR,
+            .rtl => c.HB_DIRECTION_RTL,
+        };
+    }
+};
+
+pub fn script(cp: u32) ?Script {
+    const value = c.hb_unicode_script(c.hb_unicode_funcs_get_default(), cp);
+    return switch (value) {
+        c.HB_SCRIPT_COMMON, c.HB_SCRIPT_INHERITED, c.HB_SCRIPT_UNKNOWN => null,
+        else => value,
+    };
+}
+
+pub fn directionFor(value: Script) Direction {
+    return if (c.hb_script_get_horizontal_direction(value) == c.HB_DIRECTION_RTL) .rtl else .ltr;
+}
+
+pub const Properties = struct {
+    face: fonts.FaceId,
+    script: Script,
+    dir: Direction,
+    language: c.hb_language_t,
+    size_class: u32,
+    features: []const c.hb_feature_t,
+};
+
+const Entry = struct {
+    valid: bool = false,
+    face: fonts.FaceId = 0,
+    script: Script = 0,
+    dir: Direction = .ltr,
+    lang: c.hb_language_t = null,
+    size_class: u32 = 0,
+    cps: std.ArrayList(u32) = .empty,
+    features: std.ArrayList(c.hb_feature_t) = .empty,
+    glyphs: std.ArrayList(Glyph) = .empty,
+    width: f32 = 0,
+
+    fn matches(entry: *const Entry, props: Properties, cps: []const u32) bool {
+        return entry.valid and entry.face == props.face and entry.script == props.script and
+            entry.dir == props.dir and entry.lang == props.language and entry.size_class == props.size_class and
+            std.mem.eql(u32, entry.cps.items, cps) and
+            std.mem.eql(u8, std.mem.sliceAsBytes(entry.features.items), std.mem.sliceAsBytes(props.features));
+    }
+};
+
+const ways = 4;
+const max_cached_codepoints = 128;
+const max_cached_glyphs = 256;
+const max_cached_features = 32;
+
+pub const Cache = struct {
+    a: Allocator,
+    buffer: *c.hb_buffer_t,
+    entries: []Entry,
+    next: []u8,
+    scratch: Entry = .{},
+    hits: usize = 0,
+    misses: usize = 0,
+
+    pub fn init(a: Allocator, sets: usize) api.Error!Cache {
+        if (sets == 0 or sets > 65536) return error.FontLoad;
+        const entries = try a.alloc(Entry, sets * ways);
+        errdefer a.free(entries);
+        const next = try a.alloc(u8, sets);
+        errdefer a.free(next);
+        @memset(entries, .{});
+        @memset(next, 0);
+        const buffer = c.hb_buffer_create() orelse return error.OutOfMemory;
+        errdefer c.hb_buffer_destroy(buffer);
+        if (c.hb_buffer_allocation_successful(buffer) == 0) return error.OutOfMemory;
+        return .{ .a = a, .buffer = buffer, .entries = entries, .next = next };
+    }
+
+    pub fn deinit(cache: *Cache) void {
+        for (cache.entries) |*entry| cache.free(entry);
+        cache.free(&cache.scratch);
+        cache.a.free(cache.entries);
+        cache.a.free(cache.next);
+        c.hb_buffer_destroy(cache.buffer);
+    }
+
+    fn free(cache: *const Cache, entry: *Entry) void {
+        entry.cps.deinit(cache.a);
+        entry.features.deinit(cache.a);
+        entry.glyphs.deinit(cache.a);
+    }
+
+    pub fn get(cache: *Cache, face: *const fonts.Face, props: Properties, cps: []const u32) api.Error!Run {
+        const can_cache = cps.len <= max_cached_codepoints and props.features.len <= max_cached_features;
+        var destination = &cache.scratch;
+        var cached_destination: ?*Entry = null;
+        if (can_cache) {
+            var hash = std.hash.Wyhash.init(props.face);
+            hash.update(std.mem.asBytes(&props.size_class));
+            hash.update(std.mem.asBytes(&props.script));
+            hash.update(std.mem.asBytes(&props.dir));
+            hash.update(std.mem.asBytes(&props.language));
+            hash.update(std.mem.sliceAsBytes(props.features));
+            hash.update(std.mem.sliceAsBytes(cps));
+            const set: usize = @intCast(hash.final() % cache.next.len);
+            const entries = cache.entries[set * ways ..][0..ways];
+            for (entries) |*entry| {
+                if (entry.matches(props, cps)) {
+                    cache.hits += 1;
+                    return .{ .glyphs = entry.glyphs.items, .width = entry.width };
+                }
+            }
+            cached_destination = &entries[cache.next[set]];
+            cache.next[set] = (cache.next[set] + 1) % ways;
+        }
+        cache.misses += 1;
+
+        c.hb_buffer_clear_contents(cache.buffer);
+        c.hb_buffer_set_direction(cache.buffer, props.dir.hb());
+        c.hb_buffer_set_script(cache.buffer, props.script);
+        c.hb_buffer_set_language(cache.buffer, props.language);
+        if (cps.len != 0) {
+            c.hb_buffer_add_utf32(cache.buffer, cps.ptr, @intCast(cps.len), 0, @intCast(cps.len));
+            c.hb_shape(face.hb, cache.buffer, props.features.ptr, @intCast(props.features.len));
+        }
+        if (c.hb_buffer_allocation_successful(cache.buffer) == 0) return error.OutOfMemory;
+        const count = c.hb_buffer_get_length(cache.buffer);
+        if (count <= max_cached_glyphs) {
+            if (cached_destination) |entry| {
+                entry.valid = false;
+                entry.face = props.face;
+                entry.script = props.script;
+                entry.dir = props.dir;
+                entry.lang = props.language;
+                entry.size_class = props.size_class;
+                try entry.cps.resize(cache.a, cps.len);
+                @memcpy(entry.cps.items, cps);
+                try entry.features.resize(cache.a, props.features.len);
+                @memcpy(entry.features.items, props.features);
+                destination = entry;
+            }
+        }
+
+        try destination.glyphs.resize(cache.a, count);
+        if (count == 0) {
+            destination.width = 0;
+            destination.valid = destination != &cache.scratch;
+            return .{ .glyphs = &.{}, .width = 0 };
+        }
+        const infos = c.hb_buffer_get_glyph_infos(cache.buffer, null);
+        const positions = c.hb_buffer_get_glyph_positions(cache.buffer, null);
+        if (infos == null or positions == null) return error.OutOfMemory;
+        var width: f32 = 0;
+        const inverse_em = 1 / face.em;
+        for (infos[0..count], positions[0..count], destination.glyphs.items) |info, pos, *glyph| {
+            var extent: c.hb_glyph_extents_t = undefined;
+            const extent_known = c.hb_font_get_glyph_extents(face.hb, info.codepoint, &extent) != 0;
+            const advance = @as(f32, @floatFromInt(pos.x_advance)) * inverse_em;
+            glyph.* = .{
+                .id = info.codepoint,
+                .cluster = info.cluster,
+                .advance = advance,
+                .x_offset = @as(f32, @floatFromInt(pos.x_offset)) * inverse_em,
+                .y_offset = @as(f32, @floatFromInt(pos.y_offset)) * inverse_em,
+                .visible = !extent_known or (extent.width != 0 and extent.height != 0),
+            };
+            width += advance;
+        }
+        destination.width = width;
+        destination.valid = destination != &cache.scratch;
+        return .{ .glyphs = destination.glyphs.items, .width = width };
+    }
+};
