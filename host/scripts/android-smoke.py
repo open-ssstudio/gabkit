@@ -106,7 +106,6 @@ def exercise(sdk, env, artifacts, apk, app_id, gpu):
     emulator_args = [
         emulator, "-avd", AVD, "-port", str(console), "-no-window", "-no-audio",
         "-no-snapshot", "-gpu", gpu, "-wipe-data", "-no-boot-anim", "-no-metrics",
-        "-wifi-user-mode-options", "restrict=on", "-radio-user-mode-options", "restrict=on",
     ]
 
     def query(*args):
@@ -122,7 +121,8 @@ def exercise(sdk, env, artifacts, apk, app_id, gpu):
     def sdl_log():
         return query("logcat", "-d", "-s", "SDL", "SDL/APP")
 
-    with process([adb, "-L", server_socket, "nodaemon", "server"], env, artifacts / "adb.log") as server:
+    # adb cannot listen on a named host; `tcp:PORT` binds localhost. Clients still use the full socket above.
+    with process([adb, "-L", f"tcp:{server_port}", "nodaemon", "server"], env, artifacts / "adb.log") as server:
         wait_for("the private adb server", 15, lambda: adb_ready(server_port), server)
         with process(emulator_args, env, artifacts / "emulator.log") as emu:
             started = False
