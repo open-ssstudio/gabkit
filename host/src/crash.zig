@@ -7,7 +7,10 @@ const io = std.Io.Threaded.global_single_threaded.io();
 const log_count = 16;
 const line_bytes = 192;
 const trace_count = 32;
-const module_capacity = 24;
+const module_capacity = 512;
+const image_name_bytes = 192;
+const module_index_mask: u8 = 1;
+const module_reader: u8 = 2;
 const build_id_missing = "unavailable";
 pub const max_report_bytes = 16 * 1024;
 const elf_signals = builtin.os.tag == .linux;
@@ -16,13 +19,15 @@ const Line = struct { bytes: [line_bytes]u8 = undefined, len: usize = 0 };
 var path: [std.fs.max_path_bytes:0]u8 = undefined;
 var temp_path: [std.fs.max_path_bytes:0]u8 = undefined;
 var path_len: usize = 0;
+var previous_path: [std.fs.max_path_bytes]u8 = undefined;
+var previous_len: usize = 0;
 var header: [512]u8 = undefined;
 var header_len: usize = 0;
 var output: [max_report_bytes]u8 = undefined;
-var modules: [module_capacity]Image = undefined;
-var module_count: usize = 0;
-var modules_truncated = false;
-var main_image: Image = .{};
+var module_tables: [2]ModuleTable = undefined;
+var module_state: std.atomic.Value(u8) = .init(0);
+var module_refresh_lock: std.Io.Mutex = .init;
+var init_thread: std.Thread.Id = undefined;
 var enabled: std.atomic.Value(bool) = .init(false);
 // Positive values identify the writer. -1 means the report attempt finished.
 var writer: std.atomic.Value(i32) = .init(0);
@@ -36,8 +41,8 @@ pub const panic = std.debug.FullPanic(onPanic);
 
 /// Returns null when there is no report, it cannot be read, or buf is too small.
 pub fn pending(buf: []u8) ?[]const u8 {
-    if (path_len == 0) return null;
-    const file = std.Io.Dir.cwd().openFile(io, path[0..path_len], .{}) catch return null;
+    if (previous_len == 0) return null;
+    const file = std.Io.Dir.cwd().openFile(io, previous_path[0..previous_len], .{}) catch return null;
     defer file.close(io);
     const n = file.readPositionalAll(io, buf, 0) catch return null;
     var extra: [1]u8 = undefined;
@@ -46,39 +51,47 @@ pub fn pending(buf: []u8) ?[]const u8 {
 }
 
 pub fn clear() void {
-    if (path_len != 0) std.Io.Dir.cwd().deleteFile(io, path[0..path_len]) catch {};
+    if (previous_len != 0) std.Io.Dir.cwd().deleteFile(io, previous_path[0..previous_len]) catch {};
 }
 
 pub fn init(org: [:0]const u8, app: [:0]const u8, version: []const u8) !void {
     if (enabled.load(.acquire)) return error.CrashCaptureAlreadyInitialized;
-    path_len = 0;
+    previous_len = 0;
     const pref = sdl.SDL_GetPrefPath(org.ptr, app.ptr) orelse return error.CrashPrefPath;
     defer sdl.SDL_free(pref);
     const dir = try std.fmt.bufPrint(&path, "{s}crash", .{std.mem.span(pref)});
-    try std.Io.Dir.cwd().createDirPath(io, dir);
-    const suffix = "/last.txt";
-    if (dir.len + suffix.len >= path.len) return error.NameTooLong;
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(io, dir);
+    const last = "/last.txt";
+    const prior = "/previous.txt";
+    if (dir.len + prior.len > previous_path.len) return error.NameTooLong;
+    @memcpy(previous_path[0..dir.len], dir);
+    @memcpy(previous_path[dir.len..][0..prior.len], prior);
     @memcpy(temp_path[0..dir.len], dir);
-    @memcpy(temp_path[dir.len..][0..suffix.len], "/last.tmp");
-    @memcpy(path[dir.len..][0..suffix.len], suffix);
-    path_len = dir.len + suffix.len;
+    @memcpy(temp_path[dir.len..][0..last.len], "/last.tmp");
+    @memcpy(path[dir.len..][0..last.len], last);
+    path_len = dir.len + last.len;
     path[path_len] = 0;
     temp_path[path_len] = 0;
+    const prior_len = dir.len + prior.len;
+    cwd.rename(path[0..path_len], cwd, previous_path[0..prior_len], io) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    };
+    previous_len = prior_len;
 
-    main_image = .{};
-    module_count = 0;
-    modules_truncated = false;
+    var main_image: Image = .{};
     if (elf_signals) {
-        var exe: [std.fs.max_path_bytes]u8 = undefined;
-        const len = std.Io.Dir.cwd().readLink(io, "/proc/self/exe", &exe) catch 0;
-        var exe_name: []const u8 = if (len == 0) "<executable>" else exe[0..len];
-        _ = std.c.dl_iterate_phdr(collectImage, @ptrCast(&exe_name));
+        refreshModuleTable();
+        main_image = module_tables[module_state.load(.acquire)].images[0];
     }
     if (builtin.os.tag.isDarwin()) main_image.base = @bitCast(std.c._dyld_get_image_vmaddr_slide(0));
     if (builtin.os.tag == .windows) main_image.base = @intFromPtr(std.os.windows.peb().ImageBaseAddress);
     var version_line: [256]u8 = undefined;
+    var id_hex: [Image.id_bytes * 2]u8 = undefined;
     const version_bytes = singleLine(&version_line, version);
-    header_len = (try std.fmt.bufPrint(&header, "GabKit crash report v2\nbuild-id: {s}\nload-base: 0x{x}\nos: {s}\narch: {s}\nabi: {s}\napp-version: {s}\n", .{ main_image.buildId(), main_image.base, @tagName(builtin.os.tag), @tagName(builtin.cpu.arch), @tagName(builtin.abi), version_bytes })).len;
+    header_len = (try std.fmt.bufPrint(&header, "GabKit crash report v2\nbuild-id: {s}\nload-base: 0x{x}\nos: {s}\narch: {s}\nabi: {s}\napp-version: {s}\n", .{ main_image.buildId(&id_hex), main_image.base, @tagName(builtin.os.tag), @tagName(builtin.cpu.arch), @tagName(builtin.abi), version_bytes })).len;
+    init_thread = std.Thread.getCurrentId();
     lines = @splat(.{});
     next_line = 0;
     writer.store(0, .release);
@@ -91,9 +104,35 @@ pub fn init(org: [:0]const u8, app: [:0]const u8, version: []const u8) !void {
 }
 
 pub fn deinit() void {
-    if (!enabled.swap(false, .acq_rel)) return;
+    if (!enabled.load(.acquire)) return;
+    std.debug.assert(std.Thread.getCurrentId() == init_thread);
+    enabled.store(false, .release);
     if (elf_signals) Signals.restore();
     sdl.SDL_SetLogOutputFunction(previous_log, previous_log_data);
+}
+
+/// Refresh the ELF image snapshot after loading or unloading a shared library.
+pub fn refreshModules() void {
+    if (elf_signals and enabled.load(.acquire)) refreshModuleTable();
+}
+
+fn refreshModuleTable() void {
+    module_refresh_lock.lockUncancelable(io);
+    defer module_refresh_lock.unlock(io);
+    const active = module_state.load(.acquire) & module_index_mask;
+    const next = active ^ module_index_mask;
+    const table = &module_tables[next];
+    table.count = 1;
+    table.truncated = false;
+    table.names_len = image_name_bytes;
+    table.images[0] = .{};
+    var exe: [std.fs.max_path_bytes]u8 = undefined;
+    const len = std.Io.Dir.cwd().readLink(io, "/proc/self/exe", &exe) catch 0;
+    var context: ModuleScan = .{ .table = table, .exe_name = if (len == 0) "<executable>" else exe[0..len] };
+    _ = std.c.dl_iterate_phdr(collectImage, @ptrCast(&context));
+
+    // While the report pins the active slot, leave this refresh unpublished.
+    _ = module_state.cmpxchgStrong(active, next, .acq_rel, .acquire);
 }
 
 /// A game with a custom logger can supply lines directly.
@@ -181,34 +220,7 @@ fn record(kind: []const u8, message: []const u8, fault: ?usize, stack: []const u
         report.append("\nfault-address: ");
         report.hex(addr);
     }
-    report.append("\nmodules:\n");
-    for (modules[0..module_count], 0..) |*image, i| {
-        report.hex(i);
-        report.append(" ");
-        report.hex(image.start);
-        report.append(" ");
-        report.hex(image.end);
-        report.append(" ");
-        report.hex(image.base);
-        report.append(" ");
-        report.append(image.buildId());
-        report.append(" ");
-        report.append(image.name[0..image.name_len]);
-        report.append("\n");
-    }
-    if (modules_truncated) report.append("(module table truncated)\n");
-    report.append("stack:\n");
-    for (stack) |addr| {
-        report.hex(addr);
-        report.append(" ");
-        for (modules[0..module_count], 0..) |*image, i| {
-            if (addr >= image.start and addr < image.end) {
-                report.hex(i);
-                break;
-            }
-        } else report.append("?");
-        report.append("\n");
-    }
+    appendTrace(&report, stack);
     report.append("logs:\n");
     if (!log_lock.swap(true, .acquire)) {
         for (0..log_count) |i| {
@@ -238,18 +250,84 @@ fn record(kind: []const u8, message: []const u8, fault: ?usize, stack: []const u
     }
 }
 
+fn appendTrace(report: *Report, stack: []const usize) void {
+    report.append("\nmodules:\n");
+    var indices: [trace_count]?usize = undefined;
+    if (elf_signals) {
+        // There is only one report writer. Pin its snapshot until the frame tags and module rows are ready.
+        const state = module_state.fetchOr(module_reader, .acq_rel);
+        defer _ = module_state.fetchAnd(~module_reader, .release);
+        const table = &module_tables[state & module_index_mask];
+        var used: std.StaticBitSet(module_capacity) = .empty;
+        if (table.images[0].end != 0) used.set(0);
+        for (stack, indices[0..stack.len]) |addr, *index| {
+            index.* = null;
+            for (table.images[0..table.count], 0..) |*image, i| {
+                if (addr < image.start or addr >= image.end) continue;
+                index.* = i;
+                used.set(i);
+                break;
+            }
+        }
+        var selected = used.iterator(.{});
+        while (selected.next()) |i| {
+            const image = &table.images[i];
+            var id_hex: [Image.id_bytes * 2]u8 = undefined;
+            report.hex(i);
+            report.append(" ");
+            report.hex(image.start);
+            report.append(" ");
+            report.hex(image.end);
+            report.append(" ");
+            report.hex(image.base);
+            report.append(" ");
+            report.append(image.buildId(&id_hex));
+            report.append(" ");
+            report.append(table.names[image.name_offset..][0..image.name_len]);
+            report.append("\n");
+        }
+        if (table.truncated) report.append("(module table truncated)\n");
+    } else {
+        @memset(indices[0..stack.len], null);
+    }
+    report.append("stack:\n");
+    for (stack, indices[0..stack.len]) |addr, index| {
+        report.hex(addr);
+        report.append(" ");
+        if (index) |i| report.hex(i) else report.append("?");
+        report.append("\n");
+    }
+}
+
 const Image = struct {
+    const id_bytes = 20;
+
     base: usize = 0,
     start: usize = std.math.maxInt(usize),
     end: usize = 0,
-    id: [128]u8 = undefined,
-    id_len: usize = 0,
-    name: [192]u8 = undefined,
-    name_len: usize = 0,
+    name_offset: u32 = 0,
+    name_len: u8 = 0,
+    id_len: u8 = 0,
+    id: [id_bytes]u8 = @splat(0),
 
-    fn buildId(image: *const Image) []const u8 {
-        return if (image.id_len != 0) image.id[0..image.id_len] else build_id_missing;
+    fn buildId(image: *const Image, buf: *[id_bytes * 2]u8) []const u8 {
+        if (image.id_len == 0) return build_id_missing;
+        buf.* = std.fmt.bytesToHex(image.id, .lower);
+        return buf[0 .. @as(usize, image.id_len) * 2];
     }
+};
+
+const ModuleTable = struct {
+    images: [module_capacity]Image,
+    names: [module_capacity * image_name_bytes]u8,
+    count: usize,
+    names_len: usize,
+    truncated: bool,
+};
+
+const ModuleScan = struct {
+    table: *ModuleTable,
+    exe_name: []const u8,
 };
 
 fn collectImage(info: *std.c.dl_phdr_info, _: usize, data: ?*anyopaque) callconv(.c) c_int {
@@ -265,23 +343,25 @@ fn collectImage(info: *std.c.dl_phdr_info, _: usize, data: ?*anyopaque) callconv
         if (ph.flags.X and anchor >= start and anchor - start < ph.memsz) is_main = true;
     }
     if (image.end <= image.start) return 0;
-    if (module_count == modules.len and !is_main) {
-        modules_truncated = true;
+    const scan: *const ModuleScan = @ptrCast(@alignCast(data.?));
+    const table = scan.table;
+    if (!is_main and table.count == table.images.len) {
+        table.truncated = true;
         return 0;
     }
 
-    const exe_name: *const []const u8 = @ptrCast(@alignCast(data.?));
     const loaded_name = if (info.name) |name| std.mem.span(name) else "";
-    image.name_len = singleLine(&image.name, if (loaded_name.len != 0) loaded_name else exe_name.*).len;
+    const offset = if (is_main) 0 else table.names_len;
+    const name = singleLine(table.names[offset..][0..image_name_bytes], if (loaded_name.len != 0) loaded_name else scan.exe_name);
+    image.name_offset = @intCast(offset);
+    image.name_len = @intCast(name.len);
     findBuildId(&image, headers);
-    if (is_main) main_image = image;
-    if (module_count == modules.len) {
-        // Keep the app image even when the loader enumerates it late.
-        modules_truncated = true;
-        modules[modules.len - 1] = image;
+    if (is_main) {
+        table.images[0] = image;
     } else {
-        modules[module_count] = image;
-        module_count += 1;
+        table.images[table.count] = image;
+        table.count += 1;
+        table.names_len += name.len;
     }
     return 0;
 }
@@ -305,13 +385,9 @@ fn findBuildId(image: *Image, headers: []const std.elf.ElfN.Phdr) void {
             if (name_len > notes.len) break;
             const desc_start = std.mem.alignForward(usize, name_len, 4);
             if (desc_start > notes.len or desc_len > notes.len - desc_start) break;
-            if (tag == std.elf.NT_GNU_BUILD_ID and std.mem.eql(u8, notes[0..name_len], "GNU\x00") and desc_len > 0 and desc_len <= image.id.len / 2) {
-                const digits = "0123456789abcdef";
-                for (notes[desc_start..][0..desc_len], 0..) |byte, i| {
-                    image.id[i * 2] = digits[byte >> 4];
-                    image.id[i * 2 + 1] = digits[byte & 15];
-                }
-                image.id_len = desc_len * 2;
+            if (tag == std.elf.NT_GNU_BUILD_ID and std.mem.eql(u8, notes[0..name_len], "GNU\x00") and desc_len > 0 and desc_len <= image.id.len) {
+                @memcpy(image.id[0..desc_len], notes[desc_start..][0..desc_len]);
+                image.id_len = @intCast(desc_len);
                 return;
             }
             const next = std.mem.alignForward(usize, desc_start + desc_len, 4);
@@ -322,7 +398,7 @@ fn findBuildId(image: *Image, headers: []const std.elf.ElfN.Phdr) void {
 }
 
 const Signals = struct {
-    const signals: []const std.c.SIG = &.{ .SEGV, .BUS, .ILL, .FPE, .ABRT };
+    const signals: []const std.c.SIG = &.{ .SEGV, .BUS, .ILL, .FPE, .ABRT, .TRAP };
     var previous: [signals.len]std.c.Sigaction = undefined;
     var installed: usize = 0;
     var handoff_thread: std.atomic.Value(linux.pid_t) = .init(0);
@@ -377,48 +453,49 @@ const Signals = struct {
 
     fn handle(sig: std.c.SIG, info: *const std.c.siginfo_t, ctx: ?*anyopaque) callconv(.c) void {
         const thread = linux.gettid();
-        const pause: std.c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
-        if (handoff_thread.cmpxchgStrong(0, thread, .acq_rel, .acquire)) |owner| {
-            // Let the original thread reach the native crash handler first. That
-            // handler can in turn raise a fatal signal on the same thread.
-            if (owner != thread) {
-                // If this fault interrupted report writing, the handoff thread
-                // must proceed without waiting for the abandoned temporary file.
-                _ = writer.cmpxchgStrong(thread, -1, .acq_rel, .acquire);
-                while (true) _ = std.c.nanosleep(&pause, null);
-            }
-        }
+        const owns_handoff = handoff_thread.cmpxchgStrong(0, thread, .acq_rel, .acquire) == null;
         const synchronous = info.code > 0 and sig != .ABRT;
-        const writes_report = claim(thread);
-        if (writes_report) {
+        const refaults = synchronous and !(sig == .TRAP and builtin.cpu.arch == .x86_64);
+        const writes_report = owns_handoff and claim(thread);
+        if (!owns_handoff) {
+            // An interrupted writer cannot finish while waiting in this handler.
+            _ = writer.cmpxchgStrong(thread, -1, .acq_rel, .acquire);
+            waitForOwner(&handoff_thread, thread);
+        } else if (writes_report) {
             var addresses: [trace_count]usize = undefined;
             const count = signalTrace(ctx, &addresses);
-            const fault = if (synchronous) @intFromPtr(info.fields.sigfault.addr) else null;
+            const fault = if (refaults) @intFromPtr(info.fields.sigfault.addr) else null;
             record("signal", switch (sig) {
                 .SEGV => "SIGSEGV",
                 .BUS => "SIGBUS",
                 .ILL => "SIGILL",
                 .FPE => "SIGFPE",
                 .ABRT => "SIGABRT",
+                .TRAP => "SIGTRAP",
                 else => "unknown",
             }, fault, addresses[0..count]);
         } else {
-            while (true) {
-                const owner = writer.load(.acquire);
-                // A fault during this thread's panic reporting cannot wait for itself.
-                if (owner <= 0 or owner == thread) break;
-                _ = std.c.nanosleep(&pause, null);
-            }
+            waitForOwner(&writer, thread);
         }
+        if (writes_report) writer.store(-1, .release);
 
         for (signals, &previous) |caught, *old| {
             if (sig != caught) continue;
             if (std.c.sigaction(sig, old, null) != 0) exitForSignal(sig);
             break;
         }
-        // Re-fault with the original context so native crash handlers see the real PC.
-        if (!synchronous and std.c.raise(sig) != 0) exitForSignal(sig);
-        if (writes_report) writer.store(-1, .release);
+        // Return to repeating faults with the original PC. On x86-64, int3 advances the PC.
+        if (!refaults and std.c.raise(sig) != 0) exitForSignal(sig);
+        if (owns_handoff) handoff_thread.store(0, .release);
+    }
+
+    fn waitForOwner(owner: *const std.atomic.Value(i32), thread: i32) void {
+        const pause: std.c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
+        for (0..2000) |_| {
+            const tid = owner.load(.acquire);
+            if (tid <= 0 or tid == thread) break;
+            _ = std.c.nanosleep(&pause, null);
+        }
     }
 
     fn exitForSignal(sig: std.c.SIG) noreturn {
@@ -479,3 +556,47 @@ const Signals = struct {
         return count;
     }
 };
+
+test "fatal signal chains when another thread holds the handoff or writer" {
+    if (!elf_signals or builtin.abi.isAndroid()) return error.SkipZigTest;
+    const Fake = struct {
+        var calls: std.atomic.Value(u32) = .init(0);
+
+        fn handle(_: std.c.SIG) callconv(.c) void {
+            _ = calls.fetchAdd(1, .monotonic);
+        }
+    };
+    var action: std.c.Sigaction = .{ .handler = .{ .handler = Fake.handle }, .mask = undefined, .flags = 0 };
+    _ = std.c.sigemptyset(&action.mask);
+    const caught: []const std.c.SIG = &.{ .ABRT, .FPE };
+    var old: [caught.len]std.c.Sigaction = undefined;
+    var installed: usize = 0;
+    defer for (caught[0..installed], old[0..installed]) |sig, *prior| {
+        _ = std.c.sigaction(sig, prior, null);
+    };
+    for (caught, &old) |sig, *prior| {
+        try std.testing.expectEqual(0, std.c.sigaction(sig, &action, prior));
+        installed += 1;
+    }
+    try Signals.install();
+    defer Signals.restore();
+    defer {
+        Signals.handoff_thread.store(0, .release);
+        writer.store(0, .release);
+    }
+    _ = std.c.alarm(10);
+    defer _ = std.c.alarm(0);
+
+    const other_thread = linux.gettid() + 1;
+    Signals.handoff_thread.store(other_thread, .release);
+    try std.testing.expectEqual(0, std.c.raise(.ABRT));
+    try std.testing.expectEqual(1, Fake.calls.load(.monotonic));
+    try std.testing.expectEqual(other_thread, Signals.handoff_thread.load(.acquire));
+
+    Signals.handoff_thread.store(0, .release);
+    writer.store(other_thread, .release);
+    try std.testing.expectEqual(0, std.c.raise(.FPE));
+    try std.testing.expectEqual(2, Fake.calls.load(.monotonic));
+    try std.testing.expectEqual(0, Signals.handoff_thread.load(.acquire));
+    try std.testing.expectEqual(other_thread, writer.load(.acquire));
+}

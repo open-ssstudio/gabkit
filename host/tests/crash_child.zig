@@ -18,6 +18,13 @@ pub fn main(init: std.process.Init) !void {
         var argv = [_][*c]u8{@constCast(args[0].ptr)};
         std.process.exit(@intCast(host.app.Callbacks(FailingGame).run(1, &argv)));
     }
+    const recover = std.mem.eql(u8, mode, "recover");
+    if (recover) {
+        var action: std.c.Sigaction = .{ .handler = .{ .handler = returningHandler }, .mask = undefined, .flags = 0 };
+        _ = std.c.sigemptyset(&action.mask);
+        if (std.c.sigaction(.ABRT, &action, null) != 0 or std.c.sigaction(.FPE, &action, null) != 0)
+            return error.InstallReturningHandler;
+    }
     const cfg = FailingGame.config;
     try host.crash.init(cfg.org, cfg.title, cfg.app_version);
     defer host.crash.deinit();
@@ -37,10 +44,40 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, mode, "panic")) @panic("fixture panic\nstack:");
     if (std.mem.eql(u8, mode, "segfault")) fault(0x1234);
     if (std.mem.eql(u8, mode, "abort")) std.c.abort();
+    if (std.mem.eql(u8, mode, "trap")) {
+        const library = std.c.dlopen(args[2].ptr, .{ .NOW = true }) orelse return error.OpenCrashFixture;
+        const trap: *const fn () callconv(.c) void = @ptrCast(std.c.dlsym(library, "fixtureTrap") orelse return error.MissingTrap);
+        host.crash.refreshModules();
+        host.crash.refreshModules();
+        trap();
+        return error.TrapReturned;
+    }
+    if (recover) {
+        if (std.c.raise(.ABRT) != 0 or handled_thread.load(.acquire) != std.os.linux.gettid())
+            return error.AbortHandlerDidNotReturn;
+        var buf: [host.crash.max_report_bytes]u8 = undefined;
+        if (host.crash.pending(&buf) != null) return error.CurrentReportVisible;
+        host.crash.clear();
+
+        const worker = try std.Thread.spawn(.{}, raiseFpe, .{});
+        worker.join();
+        return;
+    }
     return error.UnexpectedMode;
 }
 
 noinline fn fault(addr: usize) void {
     const ptr: *volatile u8 = @ptrFromInt(addr);
     ptr.* = 42;
+}
+
+var handled_thread: std.atomic.Value(std.os.linux.pid_t) = .init(0);
+
+fn returningHandler(_: std.c.SIG) callconv(.c) void {
+    handled_thread.store(std.os.linux.gettid(), .release);
+}
+
+fn raiseFpe() void {
+    if (std.c.raise(.FPE) != 0 or handled_thread.load(.acquire) != std.os.linux.gettid())
+        std.c._exit(2);
 }

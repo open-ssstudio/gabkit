@@ -303,6 +303,7 @@ pub fn Callbacks(comptime Game: type) type {
                 return failure;
             };
             errdefer device.deinit();
+            host.crash.refreshModules();
             if (!sdl.SDL_ClaimWindowForGPUDevice(device.handle, window)) return error.SwapchainInit;
             errdefer sdl.SDL_ReleaseWindowFromGPUDevice(device.handle, window);
 

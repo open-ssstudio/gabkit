@@ -37,6 +37,19 @@ pub fn build(b: *std.Build) void {
         crash_child.use_llvm = true;
         crash_child.pie = true;
         crash_child.root_module.omit_frame_pointer = false;
+        const crash_module = b.addLibrary(.{
+            .name = "crash-fixture",
+            .linkage = .dynamic,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tests/crash_module.zig"),
+                .target = target,
+                .optimize = .debug,
+                .omit_frame_pointer = false,
+            }),
+        });
+        crash_module.build_id = .sha1;
+        crash_module.use_lld = true;
+        crash_module.use_llvm = true;
         const runner = b.addExecutable(.{
             .name = "crash-test",
             .root_module = b.createModule(.{
@@ -49,6 +62,7 @@ pub fn build(b: *std.Build) void {
         const crashes = b.addRunArtifact(runner);
         crashes.addArtifactArg(crash_child);
         crashes.addArg("artifacts");
+        crashes.addArtifactArg(crash_module);
         crashes.stdio = .inherit;
         b.step("test-crash", "Check crash reports from child processes").dependOn(&crashes.step);
         test_step.dependOn(&crashes.step);
