@@ -166,8 +166,8 @@ The generated `<application_id>.MainActivity` subclasses the pinned SDL Java act
 `main`. The APK bundles DEX and both native libraries. The libraries are stored with 16 KiB
 alignment and Android loads them directly from the APK.
 
-APK steps require JDK 17 or newer (`java`, `javac`, `jar`, and `keytool` for debug signing) and
-Python 3 on PATH. For the default target SDK 35, install SDK platform `android-35` and build-tools
+APK steps require Zig, the Android SDK and NDK, and JDK 17 or newer (`java`, `javac`, `jar`, and
+`keytool` for debug signing). For the default target SDK 35, install SDK platform `android-35` and build-tools
 `36.0.0`. Change `target_sdk` (34 or later) and `build_tools_version` in the options to select
 other installed versions. SDK lookup uses `ANDROID_HOME`, then `ANDROID_SDK_ROOT`, then `~/Android/Sdk`.
 The NDK still follows the native Android lookup above. The SDL glue uses Java 8 bytecode and
@@ -177,6 +177,7 @@ the JDK, Android platform JAR or build-tools.
 ```zig
 const apk = host.addAndroidApk(b, dep, .{
     .create_game = mobileGame,
+    .assets = b.path("assets"),
     .identity = .{
         .application_id = "dev.example.game",
         .label = "Example Game",
@@ -200,8 +201,27 @@ paths are relative to the game's build root or absolute. Supply density-specific
 The manifest enables hardware acceleration and the game category, and uses portrait orientation
 by default. Android version codes are positive integers up to 2,147,483,647.
 
-Debug signing creates a machine-local key at `gabkit-android/debug.keystore` under the Zig global
-cache. The same key is reused across local build caches. Set `.identity.signing` for a release:
+Set `.assets` to a source or generated directory. For example, `assets/audio/menu.ogg` is available
+to `SDL_IOFromFile("audio/menu.ogg", "rb")`. The APK build caches the directory tree by path
+and file content. It stores `png`, `ogg`, `mp3`, `webp`, `ktx`, and `zip` files uncompressed
+by default and deflates the other files. Set `.stored_asset_extensions` to replace the list with
+case-insensitive extensions without leading dots. The consumer smoke checks the exact bytes read
+through SDL from `fixture/message.txt`.
+
+The build prints each ABI's GNU build ID and installs an unstripped library at
+`zig-out/symbols/<abi>/libmain.so`. The stripped APK library has the same build ID.
+Set `.symbols_dir` to choose a different directory relative to the install prefix when building
+multiple APKs. Archive the symbols with each APK and use the matching ABI and build ID to
+symbolize a tombstone or an ELF-relative program counter with the NDK tools.
+
+```sh
+ndk-stack -sym zig-out/symbols/arm64-v8a -dump tombstone.txt
+llvm-symbolizer --obj=zig-out/symbols/arm64-v8a/libmain.so 0x1234
+```
+
+Debug signing reuses a per-user key at `gabkit-android/debug.keystore` under the platform's default
+Zig cache directory (for example, `~/.cache/zig` on Linux). Local and global cache overrides share
+this key. Set `.identity.signing` for a release:
 
 ```zig
 .signing = .{ .release = .{
@@ -214,10 +234,11 @@ cache. The same key is reused across local build caches. Set `.identity.signing`
 
 Both password options accept an environment variable name or a password-file path. Omit
 `key_password` when the store password also unlocks the key. Keep the keystore and any password
-files outside source control. To upgrade a previous release in place, use the same application
-ID and signing key and increase the version code. For example, a migration from MonoGame can
-carry over the original application ID and release keystore. The helper emits APK Signature
-Scheme v2 and v3 signatures. Android App Bundle (AAB) support is deferred.
+files outside source control. To upgrade snkrx's existing MonoGame app in place, set
+`.application_id` to its published ID and `.version_code` above its last published code.
+Point `.keystore` and `.alias` at its existing release key and supply its passwords from the
+environment or files as shown above. The helper emits APK Signature Scheme v2 and v3 signatures.
+Android App Bundle (AAB) support is deferred.
 
 ### Android emulator smoke
 
@@ -228,20 +249,36 @@ zig build apk                         # zig-out/dev.gabkit.consumer.apk
 zig build android-smoke
 ```
 
-The smoke step also requires Android command-line tools (`cmdline-tools/latest/bin/avdmanager`),
+Any game can register the same step and supply its launch activity and startup log markers.
+
+```zig
+_ = host.addAndroidSmoke(b, dep, .{
+    .apk = apk,
+    .app_id = "dev.example.game",
+    .activity = ".MainActivity",
+    .expect_logs = &.{"Game first frame submitted"},
+});
+```
+
+The smoke step is a Python 3 development tool. It also requires Android command-line tools (`cmdline-tools/latest/bin/avdmanager`),
 platform-tools (`adb`), the emulator, an installed API 34 Google APIs x86_64 system image,
 CPU virtualization support, and loopback sockets. It creates its AVD under the local Zig cache
 and uses a private adb server and emulator port pair. Each run starts from fresh guest data.
-It tries `swiftshader_indirect` and `host`, records available Vulkan versions, and requires one
-backend to complete the first-frame, HOME, relaunch, resumed-frame, and crash checks. Any backend
-that submits a first frame must complete the lifecycle checks. Screenshots, logcat, and emulator
-output go under `host/artifacts/android-smoke/<gpu>/`. The callback sample
-is self-contained. The desktop Forge example requires external scene and font assets.
+It tries `host` first with a four-minute boot deadline. If startup fails, it falls back to
+`swiftshader_indirect` with a ten-minute deadline. Boot polling retries failed or timed-out
+adb queries. It installs and launches the app, checks the supplied log markers, captures a
+screenshot, sends HOME, and relaunches the same process. Set `.lifecycle_logs` to check additional
+background, foreground, and resumed-frame messages, as the consumer does. A lifecycle failure
+after startup fails the step. The step reports the passing backend and its Vulkan version
+and shuts down its emulator and adb server on exit, including Ctrl-C. By default, logs and
+screenshots go to `.zig-cache/android-smoke/<gpu>/`. The consumer sets `.artifacts` to write
+them under `host/artifacts/android-smoke/<gpu>/`.
 
-The consumer APK has been built and verified for both ABIs, including APK signatures and 16 KiB
-alignment. AVD creation succeeded in the verification sandbox. Loopback sockets were denied and
-`/dev/kvm` was absent, so Android installation, graphics, and lifecycle are awaiting an emulator
-or device run.
+The consumer ran on an x86_64 API 34 emulator with `-gpu host` and Vulkan 1.3. It installed,
+submitted its first frame after a 653 ms cold launch, went to the background via HOME, and
+returned to the foreground and submitted another frame without a crash. Its screenshot showed
+the title and quad. The earlier `swiftshader_indirect` run stopped during boot after an adb query
+timed out. Arm64 devices and real-device Vulkan drivers remain unverified.
 
 ### iOS
 

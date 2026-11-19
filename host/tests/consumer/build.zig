@@ -20,6 +20,7 @@ pub fn build(b: *std.Build) void {
     const apk = host.addAndroidApk(b, dep, .{
         .optimize = optimize,
         .create_game = mobileGame,
+        .assets = b.path("assets"),
         .identity = .{
             .application_id = app_id,
             .label = "GabKit Consumer",
@@ -38,14 +39,17 @@ pub fn build(b: *std.Build) void {
         &b.addInstallFile(apk, app_id ++ ".apk").step,
     );
 
-    const smoke = b.addSystemCommand(&.{"python3"});
-    smoke.addFileArg(dep.path("scripts/android-smoke.py"));
-    smoke.addFileArg(apk);
-    smoke.addArg(app_id);
-    smoke.addDirectoryArg2(.cache_root, .{ .make_absolute = true });
-    smoke.addDirectoryArg2(dep.path("artifacts"), .{ .make_absolute = true });
-    smoke.has_side_effects = true;
-    b.step("android-smoke", "Install and exercise the consumer in an isolated Android emulator").dependOn(&smoke.step);
+    _ = host.addAndroidSmoke(b, dep, .{
+        .apk = apk,
+        .app_id = app_id,
+        .expect_logs = &.{ "GabKit first frame submitted", "GabKit asset (23 bytes): GabKit asset round trip" },
+        .lifecycle_logs = .{
+            .background = "GabKit lifecycle .background",
+            .foreground = "GabKit lifecycle .foreground",
+            .resumed = "GabKit resumed frame submitted",
+        },
+        .artifacts = dep.path("artifacts"),
+    });
 }
 
 fn mobileGame(b: *std.Build, dep: *std.Build.Dependency, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {

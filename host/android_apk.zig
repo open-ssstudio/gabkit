@@ -1,4 +1,5 @@
 const std = @import("std");
+const Android = @import("sdl_android.zig");
 const Build = std.Build;
 const Path = Build.LazyPath;
 const Run = Build.Step.Run;
@@ -7,8 +8,41 @@ pub const Options = struct {
     identity: Identity,
     optimize: std.builtin.OptimizeMode = .safe,
     build_tools_version: []const u8 = "36.0.0",
+    assets: ?Path = null,
+    stored_asset_extensions: []const []const u8 = &.{ "png", "ogg", "mp3", "webp", "ktx", "zip" },
+    symbols_dir: []const u8 = "symbols",
     create_game: *const fn (*Build, *Build.Dependency, Build.ResolvedTarget, std.builtin.OptimizeMode) *Build.Module,
 };
+
+pub const SmokeOptions = struct {
+    apk: Path,
+    app_id: []const u8,
+    activity: []const u8 = ".MainActivity",
+    expect_logs: []const []const u8 = &.{},
+    lifecycle_logs: ?struct {
+        background: []const u8,
+        foreground: []const u8,
+        resumed: []const u8,
+    } = null,
+    artifacts: ?Path = null,
+};
+
+pub fn addSmoke(b: *Build, dep: *Build.Dependency, options: SmokeOptions) *Build.Step {
+    const run = b.addSystemCommand(&.{"python3"});
+    run.addFileArg(dep.path("scripts/android-smoke.py"));
+    run.addFileArg(options.apk);
+    run.addArgs(&.{ options.app_id, options.activity });
+    run.addDirectoryArg2(.cache_root, .{ .make_absolute = true });
+    run.addDirectoryArg2(options.artifacts orelse .cache_root, .{ .make_absolute = true });
+    if (options.lifecycle_logs) |logs| {
+        run.addArgs(&.{ "--lifecycle-logs", logs.background, logs.foreground, logs.resumed });
+    }
+    for (options.expect_logs) |marker| run.addArg(b.fmt("--expect-log={s}", .{marker}));
+    run.has_side_effects = true;
+    const step = b.step("android-smoke", "Install and exercise the APK in an isolated Android emulator");
+    step.dependOn(&run.step);
+    return step;
+}
 
 pub const Identity = struct {
     application_id: []const u8,
@@ -56,8 +90,7 @@ pub const Sdk = struct {
     java: []const u8,
     javac: []const u8,
     jar: []const u8,
-    python: []const u8,
-    keytool: ?[]const u8,
+    debug_key: ?struct { keytool: []const u8, directory: Path },
 
     pub fn init(b: *Build, options: Options) union(enum) { found: Sdk, missing: []const u8 } {
         const root = sdkRoot(b);
@@ -80,19 +113,28 @@ pub const Sdk = struct {
             .java = undefined,
             .javac = undefined,
             .jar = undefined,
-            .python = undefined,
-            .keytool = null,
+            .debug_key = null,
         };
         inline for (.{ "java", "javac", "jar" }) |name| {
             @field(sdk, name) = b.findProgram(.{ .names = &.{name} }) orelse
                 return .{ .missing = "Android APK requires a JDK with " ++ name ++ " on PATH" };
         }
         if (options.identity.signing == .debug) {
-            sdk.keytool = b.findProgram(.{ .names = &.{"keytool"} }) orelse
+            const keytool = b.findProgram(.{ .names = &.{"keytool"} }) orelse
                 return .{ .missing = "Android debug signing requires keytool on PATH" };
+            const home_var = if (b.graph.host.result.os.tag == .windows) "LOCALAPPDATA" else "HOME";
+            const home = b.graph.environ_map.get(home_var) orelse
+                return .{ .missing = b.fmt("Android debug signing requires {s} for the persistent debug key", .{home_var}) };
+            const cache = switch (b.graph.host.result.os.tag) {
+                .windows => "zig",
+                .macos => "Library/Caches/zig",
+                else => ".cache/zig",
+            };
+            sdk.debug_key = .{
+                .keytool = keytool,
+                .directory = b.graph.cwdRelativePath(b.pathJoin(&.{ home, cache, "gabkit-android" })),
+            };
         }
-        sdk.python = b.findProgram(.{ .names = &.{"python3"} }) orelse
-            return .{ .missing = "Android APK requires python3 on PATH" };
         return .{ .found = sdk };
     }
 };
@@ -147,7 +189,8 @@ pub fn failed(b: *Build, message: []const u8) Path {
     return files.add("unavailable.apk", "");
 }
 
-pub fn package(b: *Build, dep: *Build.Dependency, sdl: *Build.Dependency, sdk: Sdk, id: Identity, libs: [2]Path) Path {
+pub fn package(b: *Build, dep: *Build.Dependency, sdl: *Build.Dependency, sdk: Sdk, options: Options, libs: [2]Path, ndk: Android) Path {
+    const id = options.identity;
     const activity = b.addWriteFiles().add("MainActivity.java", b.fmt(
         \\package {s};
         \\public final class MainActivity extends org.libsdl.app.SDLActivity {{
@@ -213,11 +256,31 @@ pub fn package(b: *Build, dep: *Build.Dependency, sdl: *Build.Dependency, sdk: S
     const base = link.addOutputFileArg("base.apk");
     link.addFileArg(resources);
 
-    const pack = pythonTool(b, dep, sdk.python, "pack");
+    const pack = apkTool(b, dep, sdk.java, "pack");
     const unaligned = pack.addOutputFileArg("unaligned.apk");
     pack.addFileArg(base);
     pack.addFileArg(dex);
-    for (libs) |lib| pack.addFileArg(lib);
+    const report = command(b, ndk.tool(b, "llvm-readelf"));
+    report.addArg("--notes");
+    report.has_side_effects = true;
+    for ([_][]const u8{ "arm64-v8a", "x86_64" }, libs) |abi, lib| {
+        const symbols = b.addInstallFile(lib, b.pathJoin(&.{ options.symbols_dir, abi, "libmain.so" }));
+        report.step.dependOn(&symbols.step);
+
+        const strip = command(b, ndk.tool(b, "llvm-strip"));
+        strip.addArgs(&.{ "--strip-all", "-o" });
+        const stripped = strip.addOutputFileArg(b.fmt("{s}-libmain.so", .{abi}));
+        strip.addFileArg(lib);
+        report.addFileArg(stripped);
+        pack.addFileArg(stripped);
+    }
+    if (options.assets) |assets| {
+        // A Run directory argument hashes its path. Stage the tree under a path keyed by its contents.
+        const stage = b.addWriteFiles();
+        _ = stage.addCopyDirectory(assets, "assets", .{});
+        pack.addDirectoryArg(stage.getDirectory());
+        pack.addArgs(options.stored_asset_extensions);
+    }
 
     const align_apk = command(b, sdk.zipalign);
     align_apk.addArgs(&.{ "-P", "16", "4" });
@@ -225,13 +288,15 @@ pub fn package(b: *Build, dep: *Build.Dependency, sdl: *Build.Dependency, sdk: S
     const aligned = align_apk.addOutputFileArg("aligned.apk");
 
     const sign = javaTool(b, sdk.java, sdk.apksigner, "com.android.apksigner.ApkSignerTool");
+    sign.step.dependOn(&report.step);
     sign.addArg("sign");
     switch (id.signing) {
         .debug => {
-            const key = pythonTool(b, dep, sdk.python, "debug-key");
+            const debug_key = sdk.debug_key.?;
+            const key = apkTool(b, dep, sdk.java, "debug-key");
             const cached_key = key.addOutputFileArg("debug.keystore");
-            key.addDirectoryArg2(b.graph.path(.global_cache, "gabkit-android"), .{ .make_absolute = true });
-            key.addFileArg2(b.graph.cwdRelativePath(sdk.keytool.?), .{ .make_absolute = true });
+            key.addDirectoryArg2(debug_key.directory, .{ .make_absolute = true });
+            key.addFileArg2(b.graph.cwdRelativePath(debug_key.keytool), .{ .make_absolute = true });
             sign.addArg("--ks");
             sign.addFileArg(cached_key);
             sign.addArgs(&.{ "--ks-key-alias", "androiddebugkey", "--ks-pass", "pass:android", "--key-pass", "pass:android" });
@@ -273,9 +338,11 @@ fn javaTool(b: *Build, java: []const u8, jar: Path, main: []const u8) *Run {
     return run;
 }
 
-fn pythonTool(b: *Build, dep: *Build.Dependency, python: []const u8, action: []const u8) *Run {
-    const run = command(b, python);
-    run.addFileArg(dep.path("scripts/android-apk.py"));
+fn apkTool(b: *Build, dep: *Build.Dependency, java: []const u8, action: []const u8) *Run {
+    const run = command(b, java);
+    run.addArg("-XX:-UsePerfData");
+    run.addDirectoryArg2(.cache_root, .{ .prefix = "-Djava.io.tmpdir=", .make_absolute = true });
+    run.addFileArg(dep.path("tools/AndroidApk.java"));
     run.addArg(action);
     return run;
 }

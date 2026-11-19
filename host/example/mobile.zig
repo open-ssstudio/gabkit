@@ -28,6 +28,13 @@ const Game = struct {
     log_resumed_frame: bool = false,
 
     pub fn init(game: *Game, ctx: *host.app.Context, _: [][*c]u8) !void {
+        if (builtin.abi.isAndroid()) {
+            var length: usize = 0;
+            if (host.sdl.SDL_LoadFile("fixture/message.txt", &length)) |data| {
+                defer host.sdl.SDL_free(data);
+                host.sdl.SDL_Log("GabKit asset (%zu bytes): %s", length, @as([*:0]const u8, @ptrCast(data)));
+            }
+        }
         const a = std.heap.c_allocator;
         game.drawer = try gpu.Drawer.init(a, ctx.device, .{});
         errdefer game.drawer.deinit();
