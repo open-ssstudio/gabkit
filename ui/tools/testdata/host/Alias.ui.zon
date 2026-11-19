@@ -1,0 +1,10 @@
+.{
+    .kind = .component,
+    .name = "Alias",
+    .root = .{ .name = "Alias", .instance = "Row" },
+    .states = .{
+        .tone = .{
+            .loud = .{.{ "", .alpha, 255 }},
+        },
+    },
+}

@@ -1,8 +1,8 @@
-//! An instantiated document. Node IDs are preorder indices and stay stable for the tree's lifetime.
+//! An instantiated document with stable public IDs and reusable runtime item storage.
 const std = @import("std");
 const schema = @import("schema.zig");
 const uib = @import("uib.zig");
-const text = @import("text_api.zig");
+const text = @import("gk_ui_text_api");
 const draw = @import("draw.zig");
 const Allocator = std.mem.Allocator;
 pub const Id = u32;
@@ -35,7 +35,10 @@ pub const Node = struct {
     last: ?Id = null,
     next: ?Id = null,
     prev: ?Id = null,
-    end: Id = 0,
+    position_offset: [2]f32 = .{ 0, 0 },
+    runtime_id: ?Id = null,
+    item_root: ?Id = null,
+    component: ?u32 = null,
     state_doc: ?u32 = null,
     base_record: u32 = 0,
     base_id: Id = 0,
@@ -78,6 +81,7 @@ pub const Tree = struct {
     a: Allocator,
     model: uib.Model,
     document: uib.Document,
+    document_index: u32,
     nodes: []Node,
     engine: ?text.Engine,
     localize: ?Localize = null,
@@ -97,6 +101,20 @@ pub const Tree = struct {
     pending: std.ArrayList(schema.Node) = .empty,
     pending_ids: std.ArrayList(Id) = .empty,
     pending_index: []?usize,
+    node_capacity: usize,
+    pending_capacity: usize,
+    static_count: Id,
+    next_id: u64,
+    max_nodes: usize,
+    items: std.AutoHashMapUnmanaged(Id, Id) = .empty,
+    components: std.AutoHashMapUnmanaged(u32, Pool) = .empty,
+
+    const Pool = struct {
+        template: *Tree,
+        free: ?Id = null,
+        available: usize = 0,
+        height: usize,
+    };
 
     pub const View = struct {
         reference: [2]f32,
@@ -109,10 +127,19 @@ pub const Tree = struct {
 
     /// The model and engine must outlive the tree.
     pub fn init(a: Allocator, model: uib.Model, name: []const u8, engine: ?text.Engine) Error!Tree {
+        return initWithLimit(a, model, name, engine, null);
+    }
+
+    pub fn initWithLimit(a: Allocator, model: uib.Model, name: []const u8, engine: ?text.Engine, maximum: ?u32) Error!Tree {
         const doc = for (model.documents, 0..) |d, i| {
             if (schema.eql(name, d.name)) break @as(u32, @intCast(i));
         } else return error.UnknownElement;
-        const count = uib.countInstances(a, model, doc, null) catch |err| switch (err) {
+        return initDocument(a, model, doc, engine, maximum);
+    }
+
+    pub fn initDocument(a: Allocator, model: uib.Model, doc: u32, engine: ?text.Engine, maximum: ?u32) Error!Tree {
+        if (doc >= model.documents.len) return error.UnknownElement;
+        const count = uib.countInstancesWithLimit(a, model, doc, null, maximum) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.ValidationLimit => return error.ExpansionLimit,
             else => return error.InvalidValue,
@@ -153,11 +180,17 @@ pub const Tree = struct {
             .a = a,
             .model = model,
             .document = model.documents[doc],
+            .document_index = doc,
             .nodes = nodes,
             .engine = engine,
             .identity = next_identity.fetchAdd(1, .monotonic),
             .pending_index = pending_index,
             .base_values = base_values,
+            .node_capacity = nodes.len,
+            .pending_capacity = nodes.len,
+            .static_count = @intCast(nodes.len),
+            .next_id = nodes.len,
+            .max_nodes = uib.instanceLimit(model, maximum),
         };
         errdefer a.free(pending_index);
         try t.layout_dirty.ensureTotalCapacity(a, nodes.len);
@@ -171,8 +204,15 @@ pub const Tree = struct {
             t.invalidateText(n);
             for (&n.owned_strings) |*buffer| buffer.deinit(t.a);
         }
-        t.a.free(t.nodes);
-        t.a.free(t.pending_index);
+        var pools = t.components.valueIterator();
+        while (pools.next()) |pool| {
+            pool.template.deinit();
+            t.a.destroy(pool.template);
+        }
+        t.components.deinit(t.a);
+        t.items.deinit(t.a);
+        t.a.free(t.nodes.ptr[0..t.node_capacity]);
+        t.a.free(t.pending_index.ptr[0..t.pending_capacity]);
         t.pending.deinit(t.a);
         t.pending_ids.deinit(t.a);
         t.state_writes.deinit(t.a);
@@ -187,15 +227,216 @@ pub const Tree = struct {
     }
 
     pub fn findFrom(t: *const Tree, root: Id, path: []const u8) ?Id {
-        return findIn(t.nodes, root, path);
+        const index = findIn(t.nodes, t.slot(root) orelse return null, path, false) orelse return null;
+        return t.publicId(index);
+    }
+
+    pub fn slot(t: *const Tree, id: Id) ?Id {
+        return if (id < t.static_count) id else t.items.get(id);
+    }
+
+    pub fn publicId(t: *const Tree, index: Id) Id {
+        return if (index < t.static_count) index else t.nodes[index].runtime_id.?;
+    }
+
+    pub fn readNode(t: *const Tree, id: Id) ?*const Node {
+        return &t.nodes[t.slot(id) orelse return null];
+    }
+
+    /// Indices from generated component bindings are relative to the expanded component root.
+    pub fn itemNode(t: *const Tree, item: Id, index: Id) Error!Id {
+        const root = t.slot(item) orelse return error.UnknownNode;
+        const component = t.nodes[root].component orelse return error.UnknownNode;
+        if (index >= t.components.get(component).?.template.nodes.len) return error.UnknownNode;
+        return t.publicId(root + index);
+    }
+
+    fn componentIndex(t: *const Tree, name: []const u8) Error!u32 {
+        return for (t.model.documents, 0..) |d, i| {
+            if (d.kind == .component and schema.eql(d.name, name)) break @as(u32, @intCast(i));
+        } else return error.UnknownElement;
+    }
+
+    fn poolFor(t: *Tree, doc: u32) Error!*Pool {
+        if (doc >= t.model.documents.len or t.model.documents[doc].kind != .component) return error.UnknownElement;
+        if (t.components.getPtr(doc)) |pool| return pool;
+        const template = try t.a.create(Tree);
+        errdefer t.a.destroy(template);
+        template.* = try initDocument(t.a, t.model, doc, null, @intCast(t.max_nodes));
+        errdefer template.deinit();
+        var height: usize = 0;
+        for (template.nodes) |node| {
+            var depth: usize = 1;
+            var parent = node.parent;
+            while (parent) |index| : (parent = template.nodes[index].parent) depth += 1;
+            height = @max(height, depth);
+        }
+        try t.components.put(t.a, doc, .{ .template = template, .height = height });
+        return t.components.getPtr(doc).?;
+    }
+
+    /// Ensure at least count detached items of this type are available.
+    pub fn reserve(t: *Tree, component: []const u8, count: usize) Error!void {
+        try t.reserveDocument(try t.componentIndex(component), count);
+    }
+
+    pub fn reserveDocument(t: *Tree, doc: u32, count: usize) Error!void {
+        if (count == 0) return;
+        try t.reservePool(try t.poolFor(doc), count);
+    }
+
+    fn reservePool(t: *Tree, pool: *Pool, count: usize) Error!void {
+        if (pool.available >= count) return;
+        const width = pool.template.nodes.len;
+        const additional = count - pool.available;
+        if (additional > (t.max_nodes - t.nodes.len) / width) return error.ExpansionLimit;
+        const total = t.nodes.len + additional * width;
+        try t.layout_dirty.ensureTotalCapacity(t.a, total);
+        try t.paint_dirty.ensureTotalCapacity(t.a, total);
+        try t.items.ensureTotalCapacity(t.a, @intCast(total - t.static_count));
+        if (total > t.pending_capacity) {
+            const pending = try t.a.realloc(t.pending_index.ptr[0..t.pending_capacity], total);
+            t.pending_index = pending[0..t.nodes.len];
+            t.pending_capacity = pending.len;
+        }
+        if (total > t.node_capacity) {
+            const nodes = try t.a.realloc(t.nodes.ptr[0..t.node_capacity], total);
+            t.nodes = nodes[0..t.nodes.len];
+            t.node_capacity = nodes.len;
+        }
+        @memset(t.pending_index.ptr[t.nodes.len..total], null);
+        t.pending_index = t.pending_index.ptr[0..total];
+        while (t.nodes.len < total) {
+            const root: Id = @intCast(t.nodes.len);
+            t.nodes = t.nodes.ptr[0 .. root + width];
+            for (t.nodes[root..]) |*node| node.* = .{ .p = .{ .name = "" }, .parent = null };
+            t.nodes[root].next = pool.free;
+            pool.free = root;
+        }
+        pool.available = count;
+    }
+
+    /// Append an instance to the parent's child list and return its fresh public root ID.
+    pub fn addItem(t: *Tree, parent: Id, component: []const u8) Error!Id {
+        return t.addDocument(parent, try t.componentIndex(component));
+    }
+
+    pub fn addDocument(t: *Tree, parent: Id, doc: u32) Error!Id {
+        const target = t.slot(parent) orelse return error.UnknownNode;
+        const pool = try t.poolFor(doc);
+        var depth: usize = 0;
+        var ancestor: ?Id = target;
+        while (ancestor) |index| : (ancestor = t.nodes[index].parent) depth += 1;
+        const template = pool.template;
+        if (depth + pool.height > depth_limit or t.next_id + template.nodes.len > @as(u64, std.math.maxInt(Id)) + 1)
+            return error.ExpansionLimit;
+        try t.reservePool(pool, 1);
+        const root = pool.free.?;
+        pool.free = t.nodes[root].next;
+        pool.available -= 1;
+        for (template.nodes, t.nodes[root..][0..template.nodes.len], 0..) |base, *node, i| {
+            const strings = node.owned_strings;
+            node.* = base;
+            node.owned_strings = strings;
+            node.runtime_id = @intCast(t.next_id + i);
+            node.item_root = root;
+            node.parent = shift(base.parent, root);
+            node.first = shift(base.first, root);
+            node.last = shift(base.last, root);
+            node.next = shift(base.next, root);
+            node.prev = shift(base.prev, root);
+            t.items.putAssumeCapacityNoClobber(node.runtime_id.?, root + @as(Id, @intCast(i)));
+        }
+        t.nodes[root].component = doc;
+        t.next_id += template.nodes.len;
+        t.attach(root, target, null);
+        t.structureChanged(target);
+        return t.publicId(root);
+    }
+
+    pub fn removeItem(t: *Tree, item: Id) Error!void {
+        const root = t.slot(item) orelse return error.UnknownNode;
+        if (t.nodes[root].component == null) return error.UnknownNode;
+        const parent = t.nodes[root].parent.?;
+        t.recycle(root);
+        t.dropRemoved(&t.layout_dirty);
+        t.dropRemoved(&t.paint_dirty);
+        t.structureChanged(parent);
+    }
+
+    fn dropRemoved(t: *Tree, list: *std.ArrayList(Id)) void {
+        var keep: usize = 0;
+        for (list.items) |index| {
+            if (index >= t.static_count and t.nodes[index].runtime_id == null) continue;
+            list.items[keep] = index;
+            keep += 1;
+        }
+        list.shrinkRetainingCapacity(keep);
+    }
+
+    fn recycle(t: *Tree, root: Id) void {
+        const pool = t.components.getPtr(t.nodes[root].component.?).?;
+        t.detach(root);
+        for (t.nodes[root..][0..pool.template.nodes.len]) |*node| {
+            var child = node.first;
+            while (child) |i| {
+                child = t.nodes[i].next;
+                if (t.nodes[i].component != null) t.recycle(i);
+            }
+            t.invalidateText(node);
+            _ = t.items.remove(node.runtime_id.?);
+            node.runtime_id = null;
+        }
+        t.nodes[root].next = pool.free;
+        pool.free = root;
+        pool.available += 1;
+    }
+
+    /// Move the item before a sibling, or to the end when before is null.
+    pub fn moveItem(t: *Tree, item: Id, before: ?Id) Error!void {
+        const root = t.slot(item) orelse return error.UnknownNode;
+        if (t.nodes[root].component == null) return error.UnknownNode;
+        const parent = t.nodes[root].parent.?;
+        const target = if (before) |id| t.slot(id) orelse return error.UnknownNode else null;
+        if (target) |index| {
+            if (t.nodes[index].parent != parent) return error.InvalidValue;
+            if (index == root) return;
+        }
+        if (t.nodes[root].next == target) return;
+        t.detach(root);
+        t.attach(root, parent, target);
+        t.structureChanged(parent);
+    }
+
+    fn attach(t: *Tree, root: Id, parent: Id, before: ?Id) void {
+        const p = &t.nodes[parent];
+        const prev = if (before) |id| t.nodes[id].prev else p.last;
+        t.nodes[root].parent = parent;
+        t.nodes[root].prev = prev;
+        t.nodes[root].next = before;
+        if (prev) |id| t.nodes[id].next = root else p.first = root;
+        if (before) |id| t.nodes[id].prev = root else p.last = root;
+    }
+
+    fn detach(t: *Tree, root: Id) void {
+        const node = &t.nodes[root];
+        const p = &t.nodes[node.parent.?];
+        if (node.prev) |id| t.nodes[id].next = node.next else p.first = node.next;
+        if (node.next) |id| t.nodes[id].prev = node.prev else p.last = node.prev;
+    }
+
+    fn structureChanged(t: *Tree, parent: Id) void {
+        t.revision +%= 1;
+        t.paint_full = true;
+        t.markLayout(parent);
     }
 
     pub fn set(t: *Tree, id: Id, comptime prop: schema.Property, value: @FieldType(schema.Value, @tagName(schema.propertyType(prop)))) Error!void {
         try t.setValue(id, prop, @unionInit(schema.Value, @tagName(schema.propertyType(prop)), value));
     }
 
-    pub fn setValue(t: *Tree, id: Id, prop: schema.Property, value: schema.Value) Error!void {
-        if (id >= t.nodes.len) return error.UnknownNode;
+    pub fn setValue(t: *Tree, node_id: Id, prop: schema.Property, value: schema.Value) Error!void {
+        const id = t.slot(node_id) orelse return error.UnknownNode;
         if (!schema.validValue(prop, value)) return error.InvalidValue;
         if (prop == .state) return t.select(id, value.state, true);
         const n = &t.nodes[id];
@@ -243,14 +484,14 @@ pub const Tree = struct {
 
     pub const Address = struct { id: Id, prop: schema.Property, category: []const u8 };
 
-    pub fn exposure(t: *const Tree, id: Id, name: []const u8) ?Address {
-        if (id >= t.nodes.len) return null;
+    pub fn exposure(t: *const Tree, node_id: Id, name: []const u8) ?Address {
+        const id = t.slot(node_id) orelse return null;
         var current = t.nodes[id].state_doc;
         while (current) |doc| {
             const d = t.model.documents[doc];
             for (d.exposes) |exposed| {
                 if (!schema.eql(exposed.name, name)) continue;
-                return .{ .id = t.findFrom(id, exposed.node) orelse return null, .prop = exposed.prop, .category = exposed.category };
+                return .{ .id = t.publicId(findIn(t.nodes, id, exposed.node, true) orelse return null), .prop = exposed.prop, .category = exposed.category };
             }
             current = d.base orelse t.model.nodes[d.root].component;
         }
@@ -275,6 +516,7 @@ pub const Tree = struct {
             t.pending_ids.clearRetainingCapacity();
             t.pending.clearRetainingCapacity();
         }
+        const base = if (t.nodes[id].item_root) |root| t.components.get(t.nodes[root].component.?).?.template.base_values else t.base_values;
         for (t.state_writes.items) |write| {
             const index = t.pending_index[write.id] orelse blk: {
                 try t.pending.ensureUnusedCapacity(t.a, 1);
@@ -284,7 +526,7 @@ pub const Tree = struct {
                 t.pending_index[write.id] = index;
                 break :blk index;
             };
-            if (!try write.apply(&t.pending.items[index], t.model, &t.nodes[write.id], t.base_values)) return error.InvalidProperty;
+            if (!try write.apply(&t.pending.items[index], t.model, &t.nodes[write.id], base)) return error.InvalidProperty;
         }
         for (t.pending.items) |p| try validateProperties(t.model, p);
         if (!publish) return;
@@ -351,8 +593,8 @@ pub const Tree = struct {
         t.paint_full = false;
     }
 
-    pub fn setPaintTransform(t: *Tree, id: Id, transform: PaintTransform) Error!void {
-        if (id >= t.nodes.len) return error.UnknownNode;
+    pub fn setPaintTransform(t: *Tree, node_id: Id, transform: PaintTransform) Error!void {
+        const id = t.slot(node_id) orelse return error.UnknownNode;
         if (transform.sx <= 0 or transform.sy <= 0) return error.InvalidValue;
         inline for (@typeInfo(PaintTransform).@"struct".field_names) |field| {
             if (!std.math.isFinite(@field(transform, field))) return error.InvalidValue;
@@ -361,15 +603,35 @@ pub const Tree = struct {
         if (schema.equal(n.paint, transform)) return;
         n.paint = transform;
         t.revision +%= 1;
-        for (id..n.end) |i| t.markPaint(@intCast(i));
+        t.markSubtreePaint(id);
+    }
+
+    /// Translate a subtree in canvas pixels without changing measurement or stack placement.
+    pub fn setPositionOffset(t: *Tree, node_id: Id, offset: [2]f32) Error!void {
+        const id = t.slot(node_id) orelse return error.UnknownNode;
+        if (!std.math.isFinite(offset[0]) or !std.math.isFinite(offset[1])) return error.InvalidValue;
+        if (schema.equal(t.nodes[id].position_offset, offset)) return;
+        t.nodes[id].position_offset = offset;
+        t.revision +%= 1;
+        t.markSubtreePaint(id);
+    }
+
+    pub fn markSubtreePaint(t: *Tree, id: Id) void {
+        t.markPaint(id);
+        var child = t.nodes[id].first;
+        while (child) |index| : (child = t.nodes[index].next) t.markSubtreePaint(index);
     }
 
     /// The locale tag and lookup context must stay valid until the next locale change.
     pub fn setLocale(t: *Tree, language: []const u8, localize: ?Localize) void {
         t.language = language;
         t.localize = localize;
+        t.refreshText();
+    }
+
+    pub fn refreshText(t: *Tree) void {
         for (t.nodes, 0..) |*n, i| {
-            if (n.p.text == null) continue;
+            if (n.p.text == null or (i >= t.static_count and n.runtime_id == null)) continue;
             t.invalidateText(n);
             const id: Id = @intCast(i);
             t.markPaint(id);
@@ -393,10 +655,9 @@ pub const Tree = struct {
         };
         if (bytes.len == 0) return null;
         const engine = t.engine orelse return error.UnknownStyle;
-        const wrap_width = if (style.wrap == .word) width else null;
         for (&n.text_cache, 0..) |*cached, i| {
             if (cached.*) |entry| {
-                if (entry.width != wrap_width) continue;
+                if (entry.width != width) continue;
                 if (i != 0) std.mem.swap(?Node.TextEntry, &n.text_cache[0], cached);
                 return entry.layout;
             }
@@ -404,24 +665,19 @@ pub const Tree = struct {
         if (n.style == null) n.style = try engine.style(style.style);
         if (n.text_cache[1]) |entry| engine.release(entry.layout.id);
         n.text_cache[1] = null;
-        const halign: text.HAlign = if (!t.view.?.rtl) style.halign else switch (style.halign) {
-            .start => .end,
-            .end => .start,
-            .center => .center,
-        };
         const result = try engine.layout(&.{
             .style = n.style.?,
             .text = bytes,
-            .max_width = wrap_width,
+            .max_width = width,
             .wrap = style.wrap,
             .max_lines = style.max_lines,
-            .halign = halign,
+            .halign = style.halign,
             .line_height = style.line_height,
             .scale = t.scale,
             .lang = t.language,
         });
         n.text_cache[1] = n.text_cache[0];
-        n.text_cache[0] = .{ .width = wrap_width, .layout = result };
+        n.text_cache[0] = .{ .width = width, .layout = result };
         return result;
     }
 };
@@ -546,7 +802,11 @@ fn remap(indices: []const Id, id: ?Id) ?Id {
     return if (id) |i| indices[i] else null;
 }
 
-fn findIn(nodes: []const Node, root: Id, path: []const u8) ?Id {
+fn shift(id: ?Id, offset: Id) ?Id {
+    return if (id) |i| i + offset else null;
+}
+
+fn findIn(nodes: []const Node, root: Id, path: []const u8, authored_only: bool) ?Id {
     if (root >= nodes.len) return null;
     if (path.len == 0) return root;
     var cur = root;
@@ -554,6 +814,7 @@ fn findIn(nodes: []const Node, root: Id, path: []const u8) ?Id {
     while (parts.next()) |part| {
         var child = nodes[cur].first;
         while (child) |id| : (child = nodes[id].next) {
+            if (authored_only and nodes[id].component != null) continue;
             if (schema.eql(nodes[id].p.name, part)) break;
         }
         cur = child orelse return null;
@@ -704,7 +965,7 @@ const Collector = struct {
             break :blk index;
         } else null;
         for (state.reset) |reset| {
-            const target = findIn(c.nodes, id, reset.node) orelse return error.UnknownNode;
+            const target = findIn(c.nodes, id, reset.node, true) orelse return error.UnknownNode;
             try c.writes.append(c.a, .{ .id = target, .prop = reset.prop, .origin = origin, .restore = category });
         }
         try c.collect(id, state.set, depth, origin);
@@ -714,13 +975,13 @@ const Collector = struct {
         try c.spend(patches.len, depth);
         for (patches) |patch| {
             if (patch.prop != .state) continue;
-            const target = findIn(c.nodes, id, patch.node) orelse return error.UnknownNode;
+            const target = findIn(c.nodes, id, patch.node, true) orelse return error.UnknownNode;
             try c.spend(patch.value.state.len, depth);
             for (patch.value.state) |selection| try c.select(target, selection, depth + 1, origin);
         }
         for (patches) |patch| {
             if (patch.prop == .state) continue;
-            const target = findIn(c.nodes, id, patch.node) orelse return error.UnknownNode;
+            const target = findIn(c.nodes, id, patch.node, true) orelse return error.UnknownNode;
             try c.writes.append(c.a, .{ .id = target, .prop = patch.prop, .value = patch.value, .origin = origin });
         }
     }
@@ -769,7 +1030,7 @@ const Builder = struct {
         var child = index + 1;
         while (child < record.end) : (child = b.model.nodes[child].end) {
             const mount = b.model.nodes[child].local.mount;
-            const target = findIn(b.nodes[0..b.len], id, mount) orelse return error.UnknownNode;
+            const target = findIn(b.nodes[0..b.len], id, mount, true) orelse return error.UnknownNode;
             _ = try b.instantiate(child, null, target, null, depth + 1);
         }
 
@@ -807,6 +1068,5 @@ const Builder = struct {
         next.* += 1;
         var child = b.nodes[id].first;
         while (child) |i| : (child = b.nodes[i].next) try b.order(i, indices, next, depth + 1);
-        b.nodes[id].end = next.*;
     }
 };

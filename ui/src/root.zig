@@ -3,7 +3,7 @@ pub const zon = @import("zon.zig");
 pub const uib = @import("uib.zig");
 pub const bake = @import("bake.zig");
 
-pub const text_api = @import("text_api.zig");
+pub const text_api = @import("gk_ui_text_api");
 pub const tree = @import("tree.zig");
 pub const layout = @import("layout.zig");
 pub const draw = @import("draw.zig");
@@ -17,3 +17,10 @@ test {
     _ = bake;
     _ = @import("runtime_test.zig");
 }
+
+pub const host = @import("host.zig");
+pub const Project = host.Project;
+pub const Screen = host.Screen;
+pub const Frame = host.Frame;
+pub const NodeHandle = host.NodeHandle;
+pub const fonts = @import("fonts.zig");

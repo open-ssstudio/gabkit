@@ -11,34 +11,47 @@ const Io = std.Io;
 const GumNode = gum.tree.Node;
 const GumTree = gum.tree.Tree;
 
-const usage = "usage: ui-import <project.gumx> -o <output-dir> [--palette p.json]\n";
+const usage = "usage: ui-import <project.gumx> -o <output-dir> [--palette p.json] [--fonts map.zon] [--summary]\n";
 
 pub fn main(init: std.process.Init) !void {
     try @import("cli.zig").main(init, "ui-import", run);
 }
 
 fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err: *Io.Writer) !u8 {
-    if ((args.len != 3 and args.len != 5) or !eql(args[1], "-o") or
-        (args.len == 5 and !eql(args[3], "--palette")))
-    {
+    if (args.len < 3 or !eql(args[1], "-o")) {
         try err.writeAll(usage);
         return 2;
     }
     const a = init.arena.allocator();
     const cwd = Io.Dir.cwd();
     var palette: ui.bake.Palette = .{};
-    if (args.len == 5) {
-        var diag: ui.zon.Diagnostics = .{ .arena = a };
-        const bytes = try cwd.readFileAlloc(init.io, args[4], init.gpa, .limited(16 << 20));
-        defer init.gpa.free(bytes);
-        palette = try ui.bake.readPalette(&diag, args[4], bytes);
-        for (diag.messages.items) |message| try err.print("{s}\n", .{message});
-        if (diag.messages.items.len != 0) return 1;
+    var font_map: ?ui.fonts.Map = null;
+    var summary = false;
+    var palette_seen = false;
+    var i: usize = 3;
+    while (i < args.len) : (i += 1) {
+        if (eql(args[i], "--palette") and !palette_seen and i + 1 < args.len) {
+            i += 1;
+            palette_seen = true;
+            var diag: ui.zon.Diagnostics = .{ .arena = a };
+            const bytes = try cwd.readFileAlloc(init.io, args[i], a, .limited(16 << 20));
+            palette = try ui.bake.readPalette(&diag, args[i], bytes);
+            for (diag.messages.items) |message| try err.print("{s}\n", .{message});
+            if (diag.messages.items.len != 0) return 1;
+        } else if (eql(args[i], "--fonts") and font_map == null and i + 1 < args.len) {
+            i += 1;
+            font_map = try @import("font_catalog.zig").readMap(init, args[i], err);
+        } else if (eql(args[i], "--summary") and !summary) {
+            summary = true;
+        } else {
+            try err.writeAll(usage);
+            return 2;
+        }
     }
     var from = try cwd.openDir(init.io, std.fs.path.dirname(args[0]) orelse ".", .{});
     defer from.close(init.io);
     const source_dir = try from.realPathFileAlloc(init.io, ".", a);
-    const output_dir = try outputPath(a, init.io, cwd, args[2]);
+    const output_dir = try @import("cli.zig").outputPath(a, init.io, cwd, args[2]);
     if (std.mem.startsWith(u8, output_dir, source_dir) and (output_dir.len == source_dir.len or
         std.fs.path.isSep(source_dir[source_dir.len - 1]) or std.fs.path.isSep(output_dir[source_dir.len])))
         return error.OutputInsideGumProject;
@@ -52,13 +65,13 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
     defer report_file.close(init.io);
     var report_buf: [8192]u8 = undefined;
     var report_writer = report_file.writerStreaming(init.io, &report_buf);
-    var report: Report = .{ .out = &report_writer.interface };
+    var report: Report = .{ .out = &report_writer.interface, .summary = if (summary) out else null };
     const data = input.load(a, ds.source(), std.fs.path.basename(args[0]), &report) catch |e| {
         try report_writer.interface.flush();
         try err.writeAll("Gum project load failed. See import-report.txt.\n");
         return e;
     };
-    const result = importWithPalette(a, init.gpa, ds.source(), &data, relative, &report, palette) catch |e| {
+    const result = importProject(a, init.gpa, &data, relative, &report, palette, font_map) catch |e| {
         try report_writer.interface.flush();
         try err.writeAll("Gum conversion failed. See import-report.txt.\n");
         return e;
@@ -113,17 +126,6 @@ fn existingDocs(a: Allocator, gpa: Allocator, io: Io, to: Io.Dir, err: *Io.Write
     return paths.items;
 }
 
-fn outputPath(a: Allocator, io: Io, cwd: Io.Dir, path: []const u8) (Allocator.Error || Io.Dir.RealPathFileAllocError)![]const u8 {
-    return cwd.realPathFileAlloc(io, path, a) catch |err| switch (err) {
-        error.FileNotFound => {
-            const parent = std.fs.path.dirname(path) orelse ".";
-            const actual = try outputPath(a, io, cwd, parent);
-            return std.fs.path.resolveAlloc(a, &.{ actual, std.fs.path.basename(path) });
-        },
-        else => return err,
-    };
-}
-
 fn safeName(path: []const u8) bool {
     var parts = std.mem.splitScalar(u8, path, '/');
     while (parts.next()) |seg| {
@@ -135,11 +137,11 @@ fn safeName(path: []const u8) bool {
 const Counts = struct { components: usize = 0, screens: usize = 0, nodes: usize = 0, inherited_declarations: usize = 0, states: usize = 0, instances: usize = 0, prefabs: usize = 0 };
 const Result = struct { docs: []const s.Document, gum_counts: Counts, ui_counts: Counts };
 
-fn import(a: Allocator, gpa: Allocator, source: gum.project.Source, raw: *const gum.data.Data, asset_root: []const u8, report: *Report) !Result {
-    return importWithPalette(a, gpa, source, raw, asset_root, report, .{});
+fn import(a: Allocator, gpa: Allocator, raw: *const gum.data.Data, asset_root: []const u8, report: *Report) !Result {
+    return importProject(a, gpa, raw, asset_root, report, .{}, null);
 }
 
-fn importWithPalette(a: Allocator, gpa: Allocator, source: gum.project.Source, raw: *const gum.data.Data, asset_root: []const u8, report: *Report, palette: ui.bake.Palette) !Result {
+fn importProject(a: Allocator, gpa: Allocator, raw: *const gum.data.Data, asset_root: []const u8, report: *Report, palette: ui.bake.Palette, font_map: ?ui.fonts.Map) !Result {
     var cleaned = raw.*;
     const elements = try a.dupe(gum.data.Element, raw.elements);
     for (elements, 0..) |*element, i| {
@@ -164,7 +166,7 @@ fn importWithPalette(a: Allocator, gpa: Allocator, source: gum.project.Source, r
         .raw = raw,
         .data = &cleaned,
         .templates = templates,
-        .c = .{ .a = a, .source = source, .data = &cleaned, .report = report, .palette = palette },
+        .c = .{ .a = a, .font_map = font_map, .data = &cleaned, .report = report, .palette = palette },
         .asset_root = asset_root,
         .none_alias = try noneAlias(a, raw.elements),
     };
@@ -443,7 +445,7 @@ const Importer = struct {
             if (s.property(before, p)) |prior| {
                 if (!s.equal(value, prior)) {
                     try patches.append(im.a, .{ .node = path, .prop = p, .value = value });
-                    if (p == .style or p == .font_file) try im.c.noteStyle(current.text.?);
+                    if (p == .style) try im.c.noteStyle(current.text.?);
                 }
             }
         }
@@ -470,7 +472,7 @@ const Importer = struct {
                     const mapped = try im.c.node(r.node, null);
                     if (s.property(mapped, p) != null) {
                         if (prop != .Visible and prop != .Text and prop != .SourceFile and prop != .Alpha and prop != .X and prop != .Y)
-                            try im.c.report.add(.exposure, "{s}/{s}: {s} = {s}.{s} now addresses .{s}", .{ element, path, x.name, x.inst, x.var_name, @tagName(p) });
+                            try im.c.report.note(.exposure, "{s}/{s}: {s} = {s}.{s} now addresses .{s}", .{ element, path, x.name, x.inst, x.var_name, @tagName(p) });
                         return .{ .name = x.name, .node = path, .prop = p };
                     }
                 },
@@ -485,7 +487,7 @@ const Importer = struct {
             if (try im.routeVar(el.name, "Default", root, v)) |target| {
                 if (target.dest == .selector) {
                     const path = (try nodePath(im.a, root, target.node)) orelse v.inst;
-                    try im.c.report.add(.combination, "{s}/{s} [Default]: {s} = {f}; default selection evaluated into properties", .{
+                    try im.c.report.note(.combination, "{s}/{s} [Default]: {s} = {f}; default selection evaluated into properties", .{
                         el.name, if (path.len == 0) "Root" else path, v.name, std.zon.fmt(v.value, .{ .whitespace = false }),
                     });
                     continue;
@@ -519,9 +521,15 @@ const Importer = struct {
     }
 
     fn reportVar(im: *Importer, kind: reports.Kind, element: []const u8, scope: []const u8, path: []const u8, v: gum.data.Var) !void {
-        try im.c.report.add(kind, "{s}/{s} [{s}]: {s} = {f}", .{
-            element, if (path.len == 0) "Root" else path, scope, v.name, std.zon.fmt(v.value, .{ .whitespace = false }),
-        });
+        const format = "{s}/{s} [{s}]: {s} = {f}";
+        const args = .{ element, if (path.len == 0) "Root" else path, scope, v.name, std.zon.fmt(v.value, .{ .whitespace = false }) };
+        if (kind == .property and (eql(v.name, "HasEvents") or eql(v.name, "ExposeChildrenEvents")) and v.value.asBool() == false) {
+            try im.c.report.note(kind, format, args);
+        } else if (kind == .property and v.value.asStr() != null and v.value.asStr().?.len == 0) {
+            try im.c.report.note(kind, format, args);
+        } else {
+            try im.c.report.add(kind, format, args);
+        }
     }
 
     fn noteProperty(im: *Importer, element: []const u8, scope: []const u8, root: *const GumNode, r: Routed, v: gum.data.Var) !void {
@@ -534,14 +542,6 @@ const Importer = struct {
                 });
             }
             return;
-        }
-        if ((prop == .CustomFontFile or prop == .UseCustomFont) and r.node.kind == .text and
-            r.node.p.use_custom and r.node.p.custom_font.len != 0 and try im.c.existingFont(r.node.p.custom_font) == null)
-        {
-            const path = (try nodePath(im.a, root, r.node)) orelse v.inst;
-            try im.c.report.add(.font, "{s}/{s} [{s}]: CustomFontFile = {f}; file missing", .{
-                element, if (path.len == 0) "Root" else path, scope, std.zon.fmt(r.node.p.custom_font, .{ .whitespace = false }),
-            });
         }
         const mapped = convert.properties(prop);
         const render_only = switch (prop) {
@@ -611,7 +611,7 @@ const Importer = struct {
             if (props.len == 0) continue;
             const written = writes.get(r.node).?;
             if (coupledProperty(r.dest.prop, written)) |detail| {
-                try im.c.report.add(.combination, "{s}/{s} [{s}]: {s} = {f}; {s}", .{
+                try im.c.report.note(.combination, "{s}/{s} [{s}]: {s} = {f}; {s}", .{
                     el.name,                                        if (path.len == 0) "Root" else path, scope, v.name,
                     std.zon.fmt(v.value, .{ .whitespace = false }), detail,
                 });
@@ -722,7 +722,7 @@ test "Gum fixture maps sizing, hierarchy, anchors, clipping and stack gap" {
     var buf: Io.Writer.Allocating = .init(gpa);
     defer buf.deinit();
     var report: Report = .{ .out = &buf.writer };
-    const result = try import(arena.allocator(), gpa, mem.source(), &fx.d, ".", &report);
+    const result = try import(arena.allocator(), gpa, &fx.d, ".", &report);
     const stack = result.docs[0].root.children[0];
     try std.testing.expect(stack.clip);
     try std.testing.expectEqual(@as(f32, 8), stack.layout.row.gap);
@@ -788,7 +788,7 @@ test "Gum XML bake preserves prefab, behavior, exposure and state writes equal t
     defer buf.deinit();
     var report: Report = .{ .out = &buf.writer };
     const data = try input.load(a, mem.source(), "P.gumx", &report);
-    const result = try import(a, gpa, mem.source(), &data, ".", &report);
+    const result = try import(a, gpa, &data, ".", &report);
     const button = result.docs[0];
     try std.testing.expectEqualStrings("Title", button.exposes[0].name);
     try std.testing.expectEqualStrings("Label", button.exposes[0].node);

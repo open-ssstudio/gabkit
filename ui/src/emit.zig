@@ -19,14 +19,16 @@ const Paint = struct {
 
     fn compose(parent: Paint, n: *const Node) Paint {
         const p = n.paint;
-        if (p.sx == 1 and p.sy == 1 and p.dx == 0 and p.dy == 0) return parent;
+        const dx = @as(f64, p.dx) + n.position_offset[0];
+        const dy = @as(f64, p.dy) + n.position_offset[1];
+        if (p.sx == 1 and p.sy == 1 and dx == 0 and dy == 0) return parent;
         const pivot_x = @as(f64, n.rect.x) + @as(f64, p.px) * n.rect.w;
         const pivot_y = @as(f64, n.rect.y) + @as(f64, p.py) * n.rect.h;
         return .{
             .sx = parent.sx * p.sx,
             .sy = parent.sy * p.sy,
-            .dx = parent.dx + parent.sx * (pivot_x * (1 - @as(f64, p.sx)) + p.dx),
-            .dy = parent.dy + parent.sy * (pivot_y * (1 - @as(f64, p.sy)) + p.dy),
+            .dx = parent.dx + parent.sx * (pivot_x * (1 - @as(f64, p.sx)) + dx),
+            .dy = parent.dy + parent.sy * (pivot_y * (1 - @as(f64, p.sy)) + dy),
             .border = parent.border * @min(@as(f64, p.sx), p.sy),
         };
     }
@@ -94,9 +96,7 @@ fn own(t: *Tree, n: *Node, map: Paint, a: Allocator, commands: *std.ArrayList(dr
         } else width;
         const block = try t.textLayout(n, wrap_width) orelse return;
         const tint = draw.Color.parse(style.tint, n.p.alpha).?;
-        const spare = width - block.metrics.w;
-        const start = alignment(style.halign, spare);
-        const left = n.rect.x + pad[0] + if (t.view.?.rtl) spare - start else start;
+        const left = n.rect.x + pad[0];
         const top = n.rect.y + pad[1] + alignment(style.valign, height - block.metrics.h);
         const outline: ?draw.Glyph.Outline = if (style.outline) |effect| .{
             .width = effect.width,
@@ -104,8 +104,10 @@ fn own(t: *Tree, n: *Node, map: Paint, a: Allocator, commands: *std.ArrayList(dr
         } else null;
         const glyphs = t.engine.?.glyphs(block.id);
         try commands.ensureUnusedCapacity(a, glyphs.len);
+        const device_scale: f32 = @floatCast(@min(map.sx, map.sy) * t.scale);
         for (glyphs) |g| {
             const rect: draw.Rect = .{ .x = left + g.dst.x, .y = top + g.dst.y, .w = g.dst.w, .h = g.dst.h };
+            const texels = if (g.mode == .sdf and g.dst.h > 0) g.src.h / g.dst.h else 1;
             commands.appendAssumeCapacity(.{ .glyph = .{
                 .atlas = g.atlas,
                 .mode = g.mode,
@@ -113,6 +115,8 @@ fn own(t: *Tree, n: *Node, map: Paint, a: Allocator, commands: *std.ArrayList(dr
                 .dst = map.rect(t, rect),
                 .tint = tint,
                 .outline = outline,
+                .sdf_texels_per_canvas = texels,
+                .sdf_texels_per_device_pixel = if (device_scale > 0) texels / device_scale else texels,
             } });
         }
     }
@@ -189,11 +193,7 @@ pub const Cache = struct {
         const n = &t.nodes[id];
         const begin: u32 = @intCast(c.commands.items.len);
         if (!n.p.visible) {
-            for (t.nodes[id..n.end]) |*hidden| {
-                hidden.cmd_begin = begin;
-                hidden.cmd_self_end = begin;
-                hidden.cmd_end = begin;
-            }
+            clearCommands(t, id, begin);
             return;
         }
         n.cmd_begin = begin;
@@ -242,3 +242,12 @@ pub const Cache = struct {
         return if (lo < hi) .{ .begin = lo, .end = hi } else .{ .begin = 0, .end = 0 };
     }
 };
+
+fn clearCommands(t: *Tree, id: Id, begin: u32) void {
+    const n = &t.nodes[id];
+    n.cmd_begin = begin;
+    n.cmd_self_end = begin;
+    n.cmd_end = begin;
+    var child = n.first;
+    while (child) |index| : (child = t.nodes[index].next) clearCommands(t, index, begin);
+}

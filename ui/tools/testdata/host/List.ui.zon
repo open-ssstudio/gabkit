@@ -1,0 +1,22 @@
+.{
+    .kind = .screen,
+    .name = "List",
+    .canvas = .{ 240, 180 },
+    .root = .{
+        .name = "Root",
+        .clip = true,
+        .children = .{
+            .{
+                .name = "Rows",
+                .layout = .{ .column = .{} },
+                .children = .{
+                    .{
+                        .name = "Title",
+                        .size = .{ .h = 20 },
+                        .text = .{ .style = "title", .halign = .center },
+                    },
+                },
+            },
+        },
+    },
+}

@@ -355,6 +355,11 @@ const Decoder = struct {
     }
 };
 
+/// Hash of a validated blob, including its format and schema.
+pub fn bindingHash(bytes: []const u8) u64 {
+    return Hash.hash(0, bytes);
+}
+
 pub const Loaded = struct {
     arena: std.heap.ArenaAllocator,
     model: Model,
@@ -1652,7 +1657,15 @@ pub fn cycles(a: Allocator, model: Model) Allocator.Error![]Edge {
 
 /// Count each document once in dependency order. A reference reuses the template's root.
 pub fn countInstances(a: Allocator, model: Model, requested: ?u32, sink: ?IssueSink) ReadError!usize {
-    const limit = @min(65_536, @max(1024, model.nodes.len *| 64));
+    return countInstancesWithLimit(a, model, requested, sink, null);
+}
+
+pub fn instanceLimit(model: Model, maximum: ?u32) usize {
+    return @min(65_536, maximum orelse @max(1024, model.nodes.len *| 64));
+}
+
+pub fn countInstancesWithLimit(a: Allocator, model: Model, requested: ?u32, sink: ?IssueSink, maximum: ?u32) ReadError!usize {
+    const limit = instanceLimit(model, maximum);
     const Count = union(enum) { unseen, active, done: usize };
     const counts = try a.alloc(Count, model.documents.len);
     defer a.free(counts);

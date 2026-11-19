@@ -2,13 +2,13 @@
 const std = @import("std");
 const schema = @import("schema.zig");
 const uib = @import("uib.zig");
-const text = @import("text_api.zig");
+const text = @import("gk_ui_text_api");
 const tree = @import("tree.zig");
 const layout = @import("layout.zig");
 const emit = @import("emit.zig");
 const draw = @import("draw.zig");
 
-pub const operation_count = 41;
+pub const operation_count = 42;
 
 pub const Twin = struct {
     incremental: tree.Tree,
@@ -20,6 +20,7 @@ pub const Twin = struct {
     last_node: tree.Id = 0,
     last_operation: u8 = 0,
     steps: usize = 0,
+    batch: usize = 1,
     applied: [operation_count]usize = @splat(0),
     size_modes: SizeModes = .{},
     alternate_style: ?[]const u8 = null,
@@ -60,7 +61,11 @@ pub const Twin = struct {
         try layout.full(&twin.reference, twin.view);
         const actual = try twin.cache.get(&twin.incremental);
         const expected = try twin.full_cache.get(&twin.reference);
+        if (twin.incremental.nodes.len != twin.reference.nodes.len) return error.NodeCountMismatch;
         for (twin.incremental.nodes, twin.reference.nodes, 0..) |a, b, i| {
+            if (a.runtime_id != b.runtime_id or a.first != b.first or a.next != b.next or a.parent != b.parent)
+                return error.TopologyMismatch;
+            if (i >= twin.incremental.static_count and a.runtime_id == null) continue;
             if (a.cmd_begin != b.cmd_begin or a.cmd_self_end != b.cmd_self_end or a.cmd_end != b.cmd_end) {
                 twin.last_node = @intCast(i);
                 return error.CommandRangeMismatch;
@@ -82,7 +87,11 @@ pub const Twin = struct {
     }
 
     pub fn step(twin: *Twin, random: std.Random) !void {
-        const id = random.uintLessThan(tree.Id, @intCast(twin.incremental.nodes.len));
+        const index = random.uintLessThan(tree.Id, @intCast(twin.incremental.nodes.len));
+        const id = if (index < twin.incremental.static_count or twin.incremental.nodes[index].runtime_id != null)
+            twin.incremental.publicId(index)
+        else
+            0;
         const op = random.uintLessThan(u8, operation_count);
         // View changes rebuild the incremental side, so leave long runs between them.
         if (op >= 23 and op <= 25 and twin.steps % 127 != 0) {
@@ -94,7 +103,7 @@ pub const Twin = struct {
         twin.last_node = id;
         twin.last_operation = op;
         twin.steps += 1;
-        const n = twin.incremental.nodes[id];
+        const n = (twin.incremental.readNode(id) orelse return error.UnknownNode).*;
         const revision = twin.incremental.revision;
         const val: f32 = @floatFromInt(random.intRangeAtMost(i16, -10, 150));
         switch (op) {
@@ -169,7 +178,8 @@ pub const Twin = struct {
                         twin.incremental.setState(id, category.name, selection.name) catch |e| {
                             twin.reference.setState(id, category.name, selection.name) catch |other| {
                                 if (e != other) return error.StateMismatch;
-                                return twin.check();
+                                if (twin.steps % @max(1, twin.batch) == 0) try twin.check();
+                                return;
                             };
                             return error.StateMismatch;
                         };
@@ -221,11 +231,32 @@ pub const Twin = struct {
                 twin.incremental.setLocale(if (translated) "en" else "", locale);
                 twin.reference.setLocale(if (translated) "en" else "", locale);
             },
+            41 => {
+                const offset: [2]f32 = .{ val / 3, val / 5 };
+                try twin.incremental.setPositionOffset(id, offset);
+                try twin.reference.setPositionOffset(id, offset);
+            },
             else => unreachable,
         }
-        try twin.check();
+        if (twin.steps % @max(1, twin.batch) == 0) try twin.check();
         if (revision != twin.incremental.revision or (op >= 23 and op <= 25) or op == 27)
             twin.applied[op] += 1;
+    }
+
+    pub fn addItem(twin: *Twin, parent: tree.Id, name: []const u8) !tree.Id {
+        const id = try twin.incremental.addItem(parent, name);
+        if (try twin.reference.addItem(parent, name) != id) return error.TopologyMismatch;
+        return id;
+    }
+
+    pub fn removeItem(twin: *Twin, item: tree.Id) !void {
+        try twin.incremental.removeItem(item);
+        try twin.reference.removeItem(item);
+    }
+
+    pub fn moveItem(twin: *Twin, item: tree.Id, before: ?tree.Id) !void {
+        try twin.incremental.moveItem(item, before);
+        try twin.reference.moveItem(item, before);
     }
 
     fn translate(_: *anyopaque, key: []const u8) []const u8 {
@@ -258,7 +289,7 @@ fn sameCommand(a: draw.Command, b: draw.Command) bool {
         .quad => |q| q.texture == b.quad.texture and sameRect(q.src, b.quad.src) and sameRect(q.dst, b.quad.dst) and schema.equal(q.tint, b.quad.tint),
         .nine_slice => |q| q.texture == b.nine_slice.texture and sameRect(q.src, b.nine_slice.src) and sameRect(q.dst, b.nine_slice.dst) and schema.equal(q.tint, b.nine_slice.tint) and
             @as(u32, @bitCast(q.border)) == @as(u32, @bitCast(b.nine_slice.border)) and @as(u32, @bitCast(q.dst_border)) == @as(u32, @bitCast(b.nine_slice.dst_border)),
-        .glyph => |g| g.atlas == b.glyph.atlas and g.mode == b.glyph.mode and sameRect(g.src, b.glyph.src) and sameRect(g.dst, b.glyph.dst) and schema.equal(g.tint, b.glyph.tint) and schema.equal(g.shadow, b.glyph.shadow) and schema.equal(g.outline, b.glyph.outline),
+        .glyph => |g| g.atlas == b.glyph.atlas and g.mode == b.glyph.mode and sameRect(g.src, b.glyph.src) and sameRect(g.dst, b.glyph.dst) and schema.equal(g.tint, b.glyph.tint) and schema.equal(g.shadow, b.glyph.shadow) and schema.equal(g.outline, b.glyph.outline) and g.sdf_texels_per_canvas == b.glyph.sdf_texels_per_canvas and g.sdf_texels_per_device_pixel == b.glyph.sdf_texels_per_device_pixel,
         .scissor_push => |clip| sameRect(clip, b.scissor_push),
         .scissor_pop => true,
     };

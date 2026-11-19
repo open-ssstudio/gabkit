@@ -3,7 +3,7 @@ const std = @import("std");
 const schema = @import("schema.zig");
 const tree = @import("tree.zig");
 const draw = @import("draw.zig");
-const text = @import("text_api.zig");
+const text = @import("gk_ui_text_api");
 const Tree = tree.Tree;
 const Node = tree.Node;
 const Id = tree.Id;
@@ -22,6 +22,7 @@ pub fn ensure(t: *Tree, view: Tree.View) Error!bool {
     }
     if (t.layout_revision == t.revision) return false;
     errdefer t.laid_out = false;
+    var relayout = false;
     for (t.layout_dirty.items) |id| {
         const n = &t.nodes[id];
         if (!n.arrange_dirty or deferHidden(t, id)) continue;
@@ -33,9 +34,10 @@ pub fn ensure(t: *Tree, view: Tree.View) Error!bool {
             _ = try measure(t, id, key);
             try arrange(t, id, n.rect, key);
         }
+        relayout = true;
     }
     finish(t);
-    return true;
+    return relayout;
 }
 
 pub fn full(t: *Tree, view: Tree.View) Error!void {
@@ -564,7 +566,7 @@ fn arrange(t: *Tree, id: Id, rect: draw.Rect, key: Constraint) Error!void {
         if (moved) {
             // Ancestor transforms use their layout box as a pivot, including when a child stays in place.
             if (!schema.equal(n.paint, tree.PaintTransform{})) {
-                for (i..c.end) |descendant| t.markPaint(@intCast(descendant));
+                t.markSubtreePaint(i);
             }
         }
     }

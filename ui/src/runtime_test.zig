@@ -5,7 +5,7 @@ const tree = @import("tree.zig");
 const layout = @import("layout.zig");
 const emit = @import("emit.zig");
 const hit = @import("hit.zig");
-const text = @import("text_api.zig");
+const text = @import("gk_ui_text_api");
 const twin = @import("twin.zig");
 const bake = @import("bake.zig");
 const zon = @import("zon.zig");
@@ -1078,4 +1078,41 @@ test "layered root instances normalize inherited states and remember authored re
     try testing.expectEqual([2]f32{ 0, 6 }, t.nodes[0].p.offset);
     try t.setState(0, "look", "B");
     try testing.expectEqual([2]f32{ 5, 0 }, t.nodes[0].p.offset);
+}
+
+test "batched twin checks item recycling, nesting, reordering and writes" {
+    const model: uib.Model = .{
+        .textures = textures,
+        .documents = &.{ doc("List", .screen, 0), doc("Row", .component, 2) },
+        .nodes = &.{
+            .{ .end = 2, .component = null, .local = .{ .name = "Root", .clip = true } },
+            .{ .end = 2, .component = null, .local = .{ .name = "Rows", .layout = .{ .column = .{} } } },
+            .{ .end = 4, .component = null, .local = .{ .name = "Row", .size = px(40, 24) } },
+            .{ .end = 4, .component = null, .local = .{ .name = "Icon", .size = px(12, 12), .sprite = .{ .tex = "art.png" } } },
+        },
+    };
+    var pair = try twin.Twin.init(a, model, "List", null, view.pixels);
+    defer pair.deinit();
+    pair.batch = 8;
+    try pair.incremental.reserve("Row", 5);
+    try pair.reference.reserve("Row", 5);
+    try pair.check();
+    const first = try pair.addItem(1, "Row");
+    const second = try pair.addItem(1, "Row");
+    const nested = try pair.addItem(first, "Row");
+    const icon = try pair.incremental.itemNode(first, 1);
+    try testing.expectEqual(icon, pair.incremental.findFrom(first, "Icon").?);
+    try pair.check();
+    try pair.moveItem(second, first);
+    try testing.expectEqual(@as(f32, 24), pair.incremental.readNode(second).?.rect.y);
+    try pair.check();
+    try testing.expectEqual(@as(f32, 0), pair.incremental.readNode(second).?.rect.y);
+    try pair.removeItem(first);
+    try testing.expectEqual(@as(?tree.Id, null), pair.incremental.slot(nested));
+    try testing.expectEqual(@as(?tree.Id, null), pair.incremental.slot(icon));
+    const replacement = try pair.addItem(1, "Row");
+    try testing.expect(replacement > nested);
+    var prng = std.Random.DefaultPrng.init(42);
+    for (0..256) |_| try pair.step(prng.random());
+    try pair.check();
 }

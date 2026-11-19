@@ -28,22 +28,50 @@ Gum.MonoGame) and owns the whole UI stack. resss02 and snkrx both move to it. Th
 ## 2. Pieces
 
 ```text
- specs (Zig, C#)  ──generate──►  *.ui.zon  ◄──read/write──  editor (native, in-process runtime)
-                                    │
-                                 ui-bake          (validate, resolve textures, fonts, palette, strings)
-                                    ▼
-                                 *.uib            binary, loaded by the runtime
-                                    ▼
- runtime (Zig)    tree · layout · states · controls · text · emit  ──►  draw list (+ atlas uploads)
-                                    │ C ABI
-                                    ▼
- hosts            SDL3 + SDL GPU (Zig, new games) · GabKit.Mono (MonoGame, C#) · raylib (Zig tools, tests)
+ Zig specs ──generate──► *.ui.zon ◄──read/write── editor (native, in-process runtime)
+                            │
+                         ui-bake ──► typed Zig bindings and font catalog
+                            ▼
+                         *.uib
+                            ▼
+ runtime (Zig)   tree · layout · states · shaped text · emit
+                            │
+                            ▼
+ hosts           SDL3 + SDL GPU (games) · raylib (tools, tests)
 ```
 
-Code lives in gabkit beside the Gum runtime until it replaces it: `ui/src` (runtime), `ui/tools` (bake, importer,
-bench), `ui/editor`, `ui/render` (raylib backend), ABI in `src/abi/ui.zig`, C# in `mono/GabKit.Mono`. Reuse from
-`gum/`: the tree and setter design, dirty tracking, the draw-list cache and patching, the twin check, controls,
-the bake's texture table.
+The UI package exposes `gk_ui`. Enable `.text = true` in the package dependency for `gk_ui_text`.
+Use `ui.Project.load(allocator, bytes)` to validate the `.uib`, then call `project.create` or the generated
+screen's `create` method. Load a [font catalog](formats/ui-fonts.md) and use
+`catalog.createEngine(gk_ui_text, allocator, font_assets, options)` with host-supplied font bytes.
+Pass `engine.apiEngine()` in the tree creation options. Keep the project bytes, font bytes, project and engine
+alive until the trees are destroyed with `screen.deinit()`. Keep each engine and screen at a stable address
+once code holds pointers to them.
+
+- Use `screen.setCanvas` with device and optional reference dimensions, `setZoom` with a multiplier,
+  `setSafeArea` with device pixels in left/top/right/bottom order, and `setLocale` with the BCP 47 tag,
+  interface layout direction and optional string lookup. The text engine's `interface_direction` option
+  controls neutral text. `setTextScale` updates the supplied engine and the screen. Refresh other screens
+  that share that engine with `refreshText`.
+- Call `screen.frame()` to lay out, gather glyphs and take uploads. For each upload, request its page
+  description with `frame.atlases.get(upload.atlas)`, create or update the GPU texture, then draw
+  `frame.list.commands`. Keep a GPU atlas per text engine, including when it serves several trees.
+  Consume each frame before requesting the next one on that engine. When a mass update exhausts pinned atlas
+  space, flush pending releases through the concrete engine and retry. The raylib backend limits outlines
+  to the SDF's sampled distance range and uses plain coverage for bitmap glyphs. See [text engine integration](text.md).
+- `screen.hitTest` takes device pixels. `screen.read` returns the rect and measured size in canvas pixels
+  and effective visibility through the ancestor chain. The rect includes position offsets. Hidden nodes may
+  retain their last laid-out geometry. `screen.commands` returns the subtree's half-open range in the
+  current display list, including its scissor commands. Call `frame` after mutations before reading the range.
+- `ui-bake --emit-zig FILE` emits `screens` and `components` with the document names as Zig declarations.
+  A content hash covering the whole `.uib`, including the schema, is checked on creation and binding.
+  A generated `nodes(&screen)` accessor returns typed handles by baked ordinal. For example,
+  `nodes.@"/Header/Title"().set(.text, .{ .literal = "Forge" })` writes a label. Use `@"/"()` for the root
+  and `setState("category", .state_name)` on a handle for a stateful instance. Generated components also
+  expose `reserve(&screen, count)` and `add(&screen, parent_id)`. The latter returns handles for that item.
+
+The Gum runtime remains available to legacy hosts. snkrx's current C# Home uses the legacy Gum-format
+runtime and GabKit.Mono until its Zig port. See [Gum-format runtime](gum-runtime.md).
 
 ## 3. Source format (`.ui.zon`)
 
@@ -207,7 +235,10 @@ One engine for all text, every script, English included. The U3 [text implementa
 ## 6. States, controls, animation
 
 - **States:** instantiate a component or screen with its inherited declarations, mounted children and overrides.
-  Runtime IDs follow the instantiated tree's depth-first order. Select states through the typed setter. Each
+  Initially authored node IDs follow depth-first order. Each added item assigns fresh consecutive IDs in its
+  own depth-first order. Live IDs stay stable across insertions and moves. Removing an item removes its subtree
+  and invalidates those IDs permanently for the tree's lifetime. A replacement can reuse reserved storage.
+  Select states through the typed setter. Each
   list applies selections in authored order and then applies its ordinary writes. Each baked state restores
   the instance's base values for properties written only by other states in its category. Base values are fixed
   at instantiation: a state selected at runtime in another category does not change them, so when two categories
@@ -215,10 +246,16 @@ One engine for all text, every script, English included. The U3 [text implementa
   writes validate the batch before publishing any changes.
 - **Controls:** button, toggle, radio, tabs, scroll view and text input carry over from `gum/src/controls`, bound
   to state categories by name.
-- **Paint transform:** a node's scale and offset (U2), and rotation (U4b), applied to its subtree's draw commands
-  without relayout, and inverted by hit testing. A rotated clipping node clips to its rotated rectangle's bounding
-  box; squash and stretch combined with rotation (skew) is deferred. Game motion (springs, shakes, tweens from
-  `ui_policy.tween`) drives it.
+- **Runtime items:** reserve detached components in advance, append them under a parent, move them before a
+  sibling (or to the end), and remove them by root ID. The optional host cap counts authored and reserved nodes.
+  Text buffers and display lists retain their warmed capacity. Grow a pool during setup if a list's capacity is known.
+  The twin check can compare groups of writes using `ui-bench ... --verify STEPS --batch N`.
+- **Per-frame writes:** paint transforms update subtree scale and translation around a canvas pivot without
+  relayout. Tint and alpha update paint. Visibility updates stack participation, and text changes relayout
+  fit-sized nodes at their layout boundary. A clipped viewport scrolls by writing its child's
+  `setPositionOffset` method. This translates its subtree and its hit geometry without measuring or arranging.
+  The draw list patches in place when the command counts stay the same. Paint transforms affect visual
+  geometry and leave hit targets on their layout boxes. Rotation is U4b.
 - **Transitions:** tweens between states (duration, easing), stepped by the host's `step(dt)`, deterministic for
   tests.
 
@@ -267,10 +304,10 @@ edits.
    §4; Gum's stack and origin rules map to rows, columns and anchors. What does not map is reported per node.
 2. **resss02:** `gumkit` writes ZON instead of `.gucx`; the Kit galleries, Forge and Shop are checked against their
    mockup boards, as now.
-3. **snkrx:** `Snapback.gumx` is imported; GabKit.Mono gets the new runtime behind an API close to `GumTree`;
-   snkrx's Gum.MonoGame A/B and comparison paths are retired after its screens pass. Its screens move in one pass
-   at U4 (decided 2026-11-19); until then only Home runs on the Gum-format runtime, and another screen moves early
-   only for a measured problem.
+3. **snkrx:** the Zig port uses the same host API as resss02. Import `Snapback.gumx` and use
+   `ui-bake --emit-zig` to bind screens and components. Its C# Home, GabKit.Mono renderer, and Gum.MonoGame
+   comparisons are legacy migration paths. U4a provides the Zig runtime for the port, and U4b covers text input.
+   This Zig-only migration replaces the earlier GabKit.Mono host plan in the milestone table.
 4. **Retire:** gumcli, the `.fnt` FontCache bakes, `snkrx-bake.sh`'s text-scale pages, and the Gum runtime under
    `gum/` once both games run on the new one.
 

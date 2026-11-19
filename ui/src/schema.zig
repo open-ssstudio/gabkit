@@ -1,7 +1,7 @@
 //! Source vocabulary for one GabKit UI component or screen.
 
 const std = @import("std");
-const text_api = @import("text_api.zig");
+const text_api = @import("gk_ui_text_api");
 
 pub const Kind = enum {
     /// A named reusable template.
