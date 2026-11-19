@@ -8,6 +8,10 @@ binary64 `+`, `−`, `×`, `÷`, and square root for floating-point arithmetic, 
 fixed evaluation order and separate rounding after each operation. Comparisons, bit
 manipulation, and conversions at explicit widths complete the algorithms.
 
+Use it only in simulation code: anything whose result feeds game state, replays or saves. Presentation code
+(rendering, tweens, particles, camera, UI, audio) uses `std.math` and the builtins freely, never writes into
+simulation state, and never draws from the simulation's `Rng`.
+
 The host thread must use the default floating-point environment in MXCSR on x86_64
 or FPCR on aarch64. It must round to nearest, ties to even, with gradual underflow
 and both flush-to-zero (FTZ) and denormals-are-zero disabled. Enabling FTZ changes
