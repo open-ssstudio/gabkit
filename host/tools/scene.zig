@@ -13,9 +13,12 @@ pub const Scene = struct {
     engine: host.text.Engine,
     screen: ui.Screen,
     textures: []?gpu.Texture,
+    layer: [1]gpu.Layer,
+    geometry_revision: u64,
 
     pub fn init(scene: *Scene, process: std.process.Init, a: std.mem.Allocator, blob: []const u8, element: []const u8, font_root: []const u8, assets: []const u8, pixels: [2]f32, mode: ?ui.text_api.GlyphMode) !void {
         scene.a = a;
+        scene.geometry_revision = 0;
         scene.io = process.io;
         scene.assets = assets;
         scene.asset_memory = .init(a);
@@ -48,6 +51,7 @@ pub const Scene = struct {
         const screen = &scene.screen;
         // Keep glyph uploads pending until any newly visible textures have loaded.
         const display = try screen.collect();
+        if (display.changed) scene.geometry_revision +%= 1;
         const list = display.list;
         for (list.commands) |cmd| {
             const id = switch (cmd) {
@@ -64,12 +68,13 @@ pub const Scene = struct {
                 return failure;
             };
         }
-        return .{
-            .ui_commands = list.commands,
-            .ui_textures = scene.textures,
-            .ui_canvas_scale = display.canvas_scale,
-            .text = .capture(scene.engine.apiEngine()),
-        };
+        scene.layer[0] = .{ .ui = .{
+            .commands = list.commands,
+            .textures = scene.textures,
+            .canvas_scale = display.canvas_scale,
+            .revision = scene.geometry_revision,
+        } };
+        return .{ .layers = &scene.layer, .text = .capture(scene.engine.apiEngine()) };
     }
 
     fn load(scene: *Scene, drawer: *gpu.Drawer, path: []const u8) !gpu.Texture {

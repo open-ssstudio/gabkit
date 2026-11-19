@@ -223,6 +223,13 @@ the staging buffer and its region table. A large update can span batches, with a
 reusing the buffer. The final batch can share the draw submission. Geometry grows at the frame
 boundary and uses bounded index chunks. Adjacent layers on the same target share a render pass.
 Offscreen switches reserve pass records at the frame boundary and share the same vertex upload.
+Set `UiLayer.revision` on the first layer of `Frame.layers` to retain that layer's prepared runs
+and vertex prefix. Advance a caller-owned revision whenever `Screen.collect().changed` is true
+or texture table or filter contents change. This covers in-place patches and viewport changes
+at the same target size. Advance it when reusing backing storage for another list. Each fenced slot uploads the prefix once, then stages and uploads
+only the suffix. Later layers can still extend the same draw run. Resize, atlas replacement, and
+vertex buffer growth rebuild the prefix. Keep collecting screens and handing off atlas uploads on
+cache hits. The cache uses the existing buffers.
 Texture, scissor and paint order are preserved. Default and Forge settings both reserve 15.5 MiB
 of host-visible GPU transfer capacity (7.5 MiB vertex staging plus 8 MiB atlas staging). This
 excludes the CPU queue, assets and readback.
@@ -339,8 +346,12 @@ writes four PNGs and a 540 × 1080 animated rainbow GIF with ImageMagick. The to
 monospace family when available, accepts `--font` for a local monospace font, and falls back to
 bundled Noto Sans with approximate diagonal bands. The host's default ReleaseFast build measures
 UI update and layout, text-engine layout including shaping and rasterization, command emission,
-and atlas snapshot plus drawer preparation and submission. Offscreen CPU times exclude the explicit
-post-submit wait, readback and encoding. Bench and video first warm Fill and Random colour for 60
+and atlas snapshot plus drawer preparation and submission. Each phase also reports median times for
+snapshot capture, copying queued atlas updates and querying the target, preparing geometry and waiting
+for the vertex slot, staging uploads, acquiring the
+command buffer and any swapchain image, encoding the passes and uniforms, and submitting. Use
+`--bench --uncached` for a matched run with geometry reuse disabled. Offscreen CPU times exclude
+the explicit post-submit wait, readback and video encoding. Bench and video first warm Fill and Random colour for 60
 frames each and run one full warm-up cycle of each rich phase to populate caches. They reset the
 phase and seed before sampling, so the results describe a repeated sequence with warm caches.
 Video measures both presets without capture, then replays the sequence and checks each frame's
@@ -477,9 +488,52 @@ shows the device model, SDL GPU name, and FPS calculated from timestamps after s
 present calls. CPU times measure app-thread execution, including drawer work and excluding fence
 and vsync blocking and panel layout. Allocation and upload counts include the live panel.
 Backgrounding clears the presentation interval and preserves accumulated active time.
+The desktop offscreen benchmark draws the workload alone. Android draws a solid panel backdrop
+over the workload and then the statistics glyphs over that backdrop. This adds two batches to the
+one standard or two dense workload batches. The dense workload exceeds one index chunk.
+The drawer uses the same indexed vertex buffers and batching rules on Mali and desktop. Atlas
+array layers share a texture binding.
 
-`adb logcat -v raw -s GabKitStress` shows each completed phase's benchmark row and the full Markdown
-table after each cycle. A phase skipped before measurement has dashes in its row.
+`adb logcat -v raw -s GabKitStress` shows the phase rows, drawer profiles, SDL calls by drawer
+stage, and the full Markdown table. Calls on other threads and beyond the drawer use the
+`outside` bucket.
+The panel and each phase's last sample report SDL live bytes using the native allocator's usable
+sizes. Allocation calls and requested bytes count malloc, calloc and realloc calls, while live bytes
+track successful allocations after frees and reallocations since hook installation in the native
+app's pre-init. Early SDL JNI startup allocations predate that hook. Vulkan
+driver, JNI and other libc allocations can contribute to process memory separately.
+
+Set the debug property before launching the app to run a ten-minute soak.
+
+```sh
+adb shell setprop debug.gabkit.textstress.mode soak
+adb shell am force-stop dev.gabkit.textstress
+adb shell am start -n dev.gabkit.textstress/.MainActivity
+adb logcat -v raw -s GabKitStress
+```
+
+Soak runs standard SDF Fill and exits after 600 active seconds after warm-up. It logs at the start
+of measurement and every 30 seconds with SDL live bytes, total SDL allocation calls and their
+stage counts, Bionic `mallinfo2().uordblks`, and resident bytes from `/proc/self/statm`
+using the device page size. Restore the normal cycle with
+`adb shell setprop debug.gabkit.textstress.mode cycle`.
+
+#### SDL 3.4.20 allocation candidates
+
+- `VULKAN_INTERNAL_AcquireSwapchainTexture` can allocate on swapchain or surface recreation. Present
+  records and semaphore arrays grow when their command buffer first needs more entries and are
+  retained. Each swapchain image can create a cached Vulkan framebuffer on first use.
+- `VULKAN_Submit` and `VULKAN_SubmitAndAcquireFence` take a fence from a pool and allocate a handle
+  when the pool is empty. Command buffers, their tracked-resource arrays, descriptor sets, and
+  uniform buffers also grow on demand. The Android SDL build uses `alloca` for the scratch arrays
+  in `VULKAN_WaitForFences` and `VULKAN_BeginRenderPass`.
+- `SDL_PumpEventsInternal` releases temporary event memory before dispatch, and the event queue
+  allocates when its free list cannot satisfy a push. `Android_PumpEvents` handles lifecycle events
+  and Android JNI can allocate for platform work such as text input. Native driver and Java heap
+  activity bypass the SDL hooks.
+- The drawer's window size/format queries, warm event pump and normal submit path have no
+  unconditional SDL heap call in the source. Use the soak counters to distinguish pooled
+  growth and transient allocations from a sustained rise in live memory on the phone.
 
 ### Android emulator smoke
 

@@ -81,38 +81,89 @@ pub const Allocation = struct {
 pub const Memory = struct {
     var calls: std.atomic.Value(usize) = .init(0);
     var bytes: std.atomic.Value(usize) = .init(0);
+    var live: std.atomic.Value(isize) = .init(0);
+    pub const Stage = host.gpu.Profile.Stage;
+    pub const StageCalls = std.EnumArray(Stage, usize);
+    var stage_calls = std.EnumArray(Stage, std.atomic.Value(usize)).initFill(.init(0));
+    threadlocal var stage: Stage = .outside;
     var original_malloc: sdl.SDL_malloc_func = null;
     var original_calloc: sdl.SDL_calloc_func = null;
     var original_realloc: sdl.SDL_realloc_func = null;
     var original_free: sdl.SDL_free_func = null;
 
     pub fn install() !void {
-        sdl.SDL_GetMemoryFunctions(&original_malloc, &original_calloc, &original_realloc, &original_free);
-        if (!sdl.SDL_SetMemoryFunctions(malloc, calloc, realloc, original_free)) return error.SdlAllocator;
+        sdl.SDL_GetOriginalMemoryFunctions(&original_malloc, &original_calloc, &original_realloc, &original_free);
+        if (!sdl.SDL_SetMemoryFunctions(malloc, calloc, realloc, free)) return error.SdlAllocator;
     }
 
     pub fn read() Allocation {
         return .{ .calls = calls.load(.monotonic), .bytes = bytes.load(.monotonic) };
     }
 
+    pub fn liveBytes() isize {
+        return live.load(.monotonic);
+    }
+
+    pub fn setStage(next: Stage) void {
+        stage = next;
+    }
+
+    pub fn stageCalls() StageCalls {
+        var result: StageCalls = undefined;
+        for (&result.values, &stage_calls.values) |*out, *counter| out.* = counter.load(.monotonic);
+        return result;
+    }
+
+    pub fn formatStages(writer: *std.Io.Writer, baseline: StageCalls) !void {
+        const now = stageCalls();
+        inline for (std.enums.values(Stage)) |scope| {
+            try writer.print(" {s}={d}", .{ @tagName(scope), now.get(scope) - baseline.get(scope) });
+        }
+    }
+
+    fn usableSize(ptr: ?*anyopaque) isize {
+        const allocation = ptr orelse return 0;
+        const size = switch (builtin.os.tag) {
+            .linux, .freebsd, .serenity => std.c.malloc_usable_size(allocation),
+            .macos => std.c.malloc_size(allocation),
+            .windows => std.c._msize(allocation),
+            else => 0,
+        };
+        return @intCast(size);
+    }
+
     fn count(size: usize) void {
         _ = calls.fetchAdd(1, .monotonic);
         _ = bytes.fetchAdd(size, .monotonic);
+        if (builtin.abi.isAndroid()) _ = stage_calls.getPtr(stage).fetchAdd(1, .monotonic);
     }
 
     fn malloc(size: usize) callconv(.c) ?*anyopaque {
         count(size);
-        return original_malloc.?(size);
+        const ptr = original_malloc.?(size);
+        _ = live.fetchAdd(usableSize(ptr), .monotonic);
+        return ptr;
     }
 
     fn calloc(n: usize, size: usize) callconv(.c) ?*anyopaque {
         count(n *| size);
-        return original_calloc.?(n, size);
+        const ptr = original_calloc.?(n, size);
+        _ = live.fetchAdd(usableSize(ptr), .monotonic);
+        return ptr;
     }
 
     fn realloc(ptr: ?*anyopaque, size: usize) callconv(.c) ?*anyopaque {
         count(size);
-        return original_realloc.?(ptr, size);
+        // SDL normalizes zero to one. A failed realloc retains the original allocation.
+        const old = usableSize(ptr);
+        const next = original_realloc.?(ptr, size);
+        if (next != null) _ = live.fetchAdd(usableSize(next) - old, .monotonic);
+        return next;
+    }
+
+    fn free(ptr: ?*anyopaque) callconv(.c) void {
+        _ = live.fetchSub(usableSize(ptr), .monotonic);
+        original_free.?(ptr);
     }
 };
 
@@ -122,6 +173,8 @@ pub const Times = struct {
     shaping: u64,
     emit: u64,
     drawer: u64,
+    snapshot: u64,
+    gpu: host.gpu.Profile.Times,
 };
 
 pub const Quantiles = struct { median: f64 = 0, p95: f64 = 0, max: f64 = 0 };
@@ -132,14 +185,33 @@ pub fn summarize(samples: []const Times, scratch: []u64) [5]Quantiles {
     const values = scratch[0..samples.len];
     inline for (.{ "total", "layout", "shaping", "emit", "drawer" }, &result) |field, *q| {
         for (samples, values) |sample, *value| value.* = @field(sample, field);
-        std.mem.sort(u64, values, {}, std.sort.asc(u64));
-        q.* = .{
-            .median = ms(values[(values.len - 1) / 2]),
-            .p95 = ms(values[(values.len * 95 + 99) / 100 - 1]),
-            .max = ms(values[values.len - 1]),
-        };
+        q.* = sortedQuantiles(values);
     }
     return result;
+}
+
+fn sortedQuantiles(values: []u64) Quantiles {
+    if (values.len == 0) return .{};
+    std.mem.sort(u64, values, {}, std.sort.asc(u64));
+    return .{
+        .median = ms(values[(values.len - 1) / 2]),
+        .p95 = ms(values[(values.len * 95 + 99) / 100 - 1]),
+        .max = ms(values[values.len - 1]),
+    };
+}
+
+pub fn formatProfile(buf: []u8, name: []const u8, samples: []const Times, scratch: []u64) ![:0]const u8 {
+    const values = scratch[0..samples.len];
+    for (samples, values) |sample, *value| value.* = sample.snapshot;
+    const snapshot = sortedQuantiles(values).median;
+    var writer = std.Io.Writer.fixed(buf);
+    try writer.print("{s} drawer median ms | snapshot {d:.3}", .{ name, snapshot });
+    inline for (.{ "setup", "prepare", "staging", "acquire", "encode", "submit" }) |field| {
+        for (samples, values) |sample, *value| value.* = @field(sample.gpu, field);
+        try writer.print(" | {s} {d:.3}", .{ field, sortedQuantiles(values).median });
+    }
+    try writer.writeByte(0);
+    return writer.buffered()[0 .. writer.end - 1 :0];
 }
 
 pub fn ms(ns: u64) f64 {
@@ -164,6 +236,7 @@ pub const Sample = struct {
     upload_bytes: usize,
     pages: usize,
     allocations: [4]Allocation,
+    sdl_live: isize,
 
     pub fn matchesScene(sample: Sample, replay: Sample) bool {
         return sample.glyphs == replay.glyphs and sample.draw_calls == replay.draw_calls and
@@ -179,8 +252,8 @@ pub fn addAllocations(out: *[4]Allocation, values: [4]Allocation) void {
     }
 }
 
-pub const table_header = "| Phase | CPU frame | Update + layout | Shaping | Emit | Drawer | Glyph range | Max draws/frame | Layout calls | Uploads / bytes | Peak pages | UI alloc | Text alloc | Drawer alloc | SDL alloc |";
-pub const table_separator = "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |";
+pub const table_header = "| Phase | CPU frame | Update + layout | Shaping | Emit | Drawer | Glyph range | Max draws/frame | Layout calls | Uploads / bytes | Peak pages | UI alloc | Text alloc | Drawer alloc | SDL alloc | SDL live B |";
+pub const table_separator = "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |";
 
 pub const Totals = struct {
     min_glyphs: ?usize = null,
@@ -191,6 +264,7 @@ pub const Totals = struct {
     upload_bytes: usize = 0,
     pages: usize = 0,
     allocs: [4]Allocation = @splat(.{}),
+    sdl_live: isize = 0,
 
     pub fn add(t: *Totals, sample: Sample) void {
         t.min_glyphs = @min(t.min_glyphs orelse sample.glyphs, sample.glyphs);
@@ -201,6 +275,7 @@ pub const Totals = struct {
         t.upload_bytes += sample.upload_bytes;
         t.pages = @max(t.pages, sample.pages);
         addAllocations(&t.allocs, sample.allocations);
+        t.sdl_live = sample.sdl_live;
     }
 
     pub fn format(t: Totals, buf: []u8, name: []const u8, quantiles: [5]Quantiles) ![:0]const u8 {
@@ -212,8 +287,9 @@ pub const Totals = struct {
                 min_glyphs, t.max_glyphs, t.max_draws, t.shape_calls, t.uploads, t.upload_bytes, t.pages,
             });
             for (t.allocs) |a| try writer.print(" {d}/{d} |", .{ a.calls, a.bytes });
+            try writer.print(" {d} |", .{t.sdl_live});
         } else {
-            for (0..14) |_| try writer.writeAll(" - |");
+            for (0..15) |_| try writer.writeAll(" - |");
         }
         try writer.writeByte(0);
         return writer.buffered()[0 .. writer.end - 1 :0];

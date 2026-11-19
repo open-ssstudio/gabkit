@@ -147,7 +147,8 @@ test "renderer retries owned uploads and redraws changing UI without warm alloca
     }));
     @memset(&font.coverage, 0);
     try std.testing.expectEqual(0, engine.takeUploads().len);
-    _ = try drawer.render(target, .{ .ui_commands = original });
+    const head: gpu.Layer = .{ .ui = .{ .commands = original, .revision = tree.revision } };
+    _ = try drawer.render(target, .{ .layers = &.{head} });
     var pixels: [32 * 32 * 4]u8 = undefined;
     try target.readRgba(&pixels);
     try std.testing.expectEqual(255, pixels[0]);
@@ -167,7 +168,7 @@ test "renderer retries owned uploads and redraws changing UI without warm alloca
     right.dst.x += 8;
     const growth_commands = [_]ui.draw.Command{ .{ .glyph = left }, .{ .glyph = right } };
     _ = try drawer.render(target, .{
-        .ui_commands = &growth_commands,
+        .layers = &.{ head, .{ .ui = .{ .commands = growth_commands[1..] } } },
         .text = .{ .engine = engine, .uploads = &(.{existing_update} ++ new_pages) },
     });
     try target.readRgba(&pixels);
@@ -188,6 +189,37 @@ test "renderer retries owned uploads and redraws changing UI without warm alloca
     try checkWarmShapedFrames(device, &target);
     try checkOffscreenTexture(device, &target);
     try checkOffscreenAlpha(&drawer, &target);
+}
+
+fn checkCachedPrefix(drawer: *gpu.Drawer, target: *gpu.Offscreen) !void {
+    var commands = [_]ui.draw.Command{
+        .{ .solid = .{ .dst = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .tint = .{ .r = 255, .g = 0, .b = 0, .a = 255 } } },
+        .{ .solid = .{ .dst = .{ .x = 8, .y = 0, .w = 8, .h = 8 }, .tint = .{ .r = 0, .g = 255, .b = 0, .a = 255 } } },
+    };
+    var layers = [_]gpu.Layer{
+        .{ .ui = .{ .commands = commands[0..1], .revision = 1 } },
+        .{ .ui = .{ .commands = commands[1..] } },
+    };
+    var cached: [32 * 32 * 4]u8 = undefined;
+    for (0..8) |i| {
+        if (i == 7) {
+            // A caller can patch commands in place while keeping the same slice.
+            layers[0].ui.revision = 2;
+            commands[0].solid.tint.r = 128;
+        }
+        commands[1].solid.tint.g = @intCast(128 + i);
+        const stats = try drawer.render(target.*, .{ .layers = &layers });
+        try std.testing.expectEqual(2, stats.quads);
+        // The suffix extends the last run without changing the prefix stored for the next frame.
+        try std.testing.expectEqual(1, stats.draws);
+        try target.readRgba(&cached);
+        try std.testing.expectEqual(commands[0].solid.tint.r, cached[0]);
+        try std.testing.expectEqual(commands[1].solid.tint.g, cached[8 * 4 + 1]);
+    }
+    _ = try drawer.render(target.*, .{ .ui_commands = &commands });
+    var uncached: [cached.len]u8 = undefined;
+    try target.readRgba(&uncached);
+    try std.testing.expectEqualSlices(u8, &uncached, &cached);
 }
 
 fn checkWarmShapedFrames(device: gpu.Device, target: *gpu.Offscreen) !void {
@@ -218,6 +250,7 @@ fn checkWarmShapedFrames(device: gpu.Device, target: *gpu.Offscreen) !void {
     }
     try checkLayerOrder(&drawer, target);
     try checkBlendAndFilter(&drawer, target);
+    try checkCachedPrefix(&drawer, target);
     const below: gpu.World = .{ .solid = .{ .dst = .{ .x = 30, .y = 30, .w = 2, .h = 2 }, .tint = .{ .r = 255, .g = 0, .b = 0, .a = 255 } } };
     const frames: usize = 64;
     for ([_]bool{ false, true }) |rich| {

@@ -30,6 +30,7 @@ const Options = struct {
     mode: ui.text_api.GlyphMode = .sdf,
     share: u8 = 25,
     font: ?[]const u8 = null,
+    cache_geometry: bool = true,
 
     fn parse(args: []const [:0]const u8) !Options {
         var opts: Options = .{};
@@ -44,6 +45,8 @@ const Options = struct {
                 opts.mode = .bitmap;
             } else if (std.mem.eql(u8, arg, "--sdf")) {
                 opts.mode = .sdf;
+            } else if (std.mem.eql(u8, arg, "--uncached")) {
+                opts.cache_geometry = false;
             } else if (std.mem.eql(u8, arg, "--bench")) {
                 if (opts.action != .window) return error.InvalidArguments;
                 opts.action = .bench;
@@ -66,6 +69,7 @@ const Options = struct {
                 } else return error.InvalidArguments;
             }
         }
+        if (!opts.cache_geometry and opts.action != .bench) return error.InvalidArguments;
         if (opts.action == .video and (opts.mode != .sdf or opts.preset != null)) return error.InvalidArguments;
         return opts;
     }
@@ -76,7 +80,7 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(a);
     const usage =
         "usage: zig build text-stress -- [--bench | --video FILE.mp4 | --shots DIR] " ++
-        "[--standard | --dense] [--sdf | --bitmap] [--rich-percent 0..100] [--font MONOSPACE.ttf]\n";
+        "[--standard | --dense] [--sdf | --bitmap] [--uncached] [--rich-percent 0..100] [--font MONOSPACE.ttf]\n";
     if (args.len == 2 and std.mem.eql(u8, args[1], "--help")) {
         std.debug.print("{s}", .{usage});
         return;
@@ -193,6 +197,8 @@ fn runOffscreen(init: std.process.Init, opts: Options, fonts: *const workload.Fo
                 var r: Runner = undefined;
                 try r.init(init.gpa, init.io, device, fonts, preset, opts.mode, opts.share, .none);
                 defer r.deinit();
+                r.cache_geometry = opts.cache_geometry;
+                r.profile_drawer = true;
                 try bench(&r, target, high_load);
             }
         },
@@ -229,7 +235,8 @@ fn bench(r: *Runner, target: gpu.Offscreen, high_load: bool) !void {
     );
     if (high_load) std.debug.print("WARNING: 1-minute load average above 2 at start; timings may be noisy.\n", .{});
     std.debug.print("{s}\n{s}\n", .{ metrics.table_header, metrics.table_separator });
-    for (phases) |phase| {
+    var profiles: [phases.len][256]u8 = undefined;
+    for (phases, &profiles) |phase, *profile| {
         try preparePhase(r, target, phase);
         var timing: [measured_frames]metrics.Times = undefined;
         var totals: metrics.Totals = .{};
@@ -244,8 +251,10 @@ fn bench(r: *Runner, target: gpu.Offscreen, high_load: bool) !void {
         var row: [512]u8 = undefined;
         const line = try totals.format(&row, phase.name(), metrics.summarize(&timing, &scratch));
         std.debug.print("{s}\n", .{line});
+        _ = try metrics.formatProfile(profile, phase.name(), &timing, &scratch);
         if (phase == .colour and (totals.shape_calls != 0 or totals.uploads != 0)) return error.ColourChangedLayout;
     }
+    for (&profiles) |*profile| std.debug.print("{s}\n", .{std.mem.sliceTo(profile, 0)});
 }
 
 fn preparePhase(r: *Runner, target: gpu.Offscreen, phase: Phase) !void {

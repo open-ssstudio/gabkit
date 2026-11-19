@@ -26,6 +26,9 @@ pub const Runner = struct {
     mode: ui.text_api.GlyphMode,
     device_name: []const u8,
     phase: Phase = .fill,
+    cache_geometry: bool = true,
+    geometry_revision: u64 = 0,
+    profile_drawer: bool = false,
     history: [512]Timed = undefined,
     head: usize = 0,
     history_len: usize = 0,
@@ -106,14 +109,30 @@ pub const Runner = struct {
         _ = try ui.layout.ensure(&screen.runtime, screen.view);
         const layout_ns = metrics.cpuTime();
         const shape_in_layout = r.timer.ns;
-        const commands = (try screen.cache.get(&screen.runtime)).list.commands;
+        const display = try screen.cache.get(&screen.runtime);
+        if (display.changed) r.geometry_revision +%= 1;
+        const commands = display.list.commands;
         const emit_ns = metrics.cpuTime();
         const layers = [_]gpu.Layer{
-            .{ .ui = .{ .commands = commands } },
+            .{ .ui = .{
+                .commands = commands,
+                .revision = if (r.cache_geometry) r.geometry_revision else null,
+            } },
             .{ .world = if (r.panel) |*panel| &.{panel.backdrop} else &.{} },
             .{ .ui = .{ .commands = overlay orelse &.{} } },
         };
-        const frame_data: gpu.Frame = .{ .layers = &layers, .text = .capture(r.timer.apiEngine()), .clear = dark };
+        const text = gpu.Text.capture(r.timer.apiEngine());
+        const snapshot_ns = if (r.profile_drawer) metrics.cpuTime() - emit_ns else 0;
+        var profile: gpu.Profile = .{
+            .clock = if (r.profile_drawer) metrics.cpuTime else null,
+            .on_stage = if (mobile) metrics.Memory.setStage else null,
+        };
+        const frame_data: gpu.Frame = .{
+            .layers = &layers,
+            .text = text,
+            .clear = dark,
+            .profile = if (r.profile_drawer or mobile) &profile else null,
+        };
         const stats = switch (target) {
             .offscreen => |offscreen| try r.drawer.render(offscreen, frame_data),
             .window => |window| r.drawer.present(window, frame_data) catch |err| {
@@ -143,6 +162,8 @@ pub const Runner = struct {
                 .shaping = r.timer.ns,
                 .emit = emit_ns - layout_ns - (r.timer.ns - shape_in_layout),
                 .drawer = end_ns - emit_ns,
+                .snapshot = snapshot_ns,
+                .gpu = profile.times,
             },
             .glyphs = commands.len, // This screen emits only glyph commands.
             .draw_calls = stats.draws,
@@ -151,6 +172,7 @@ pub const Runner = struct {
             .upload_bytes = uploads.bytes,
             .pages = r.engine.stats().atlas_bytes / (@as(usize, atlas.page_size) * atlas.page_size),
             .allocations = allocs,
+            .sdl_live = metrics.Memory.liveBytes(),
         };
         if (r.panel != null) r.record(sample, presented_at, warmed);
         return sample;
@@ -199,14 +221,14 @@ pub const Panel = struct {
     backdrop: gpu.World,
 
     pub fn init(a: std.mem.Allocator, engine: *host.text.Engine, fonts: *const workload.Fonts, mode: ui.text_api.GlyphMode, model: ?[]const u8) !Panel {
-        const label_names = [_][]const u8{ "Title", "Activity", "Total", "Layout", "Shaping", "Emit", "Drawer", "Atlas", "Allocations", "AllocBytes", "Footer", "Device", "GPU" };
-        const names = label_names[0..if (model == null) label_names.len - 2 else label_names.len];
+        const label_names = [_][]const u8{ "Title", "Activity", "Total", "Layout", "Shaping", "Emit", "Drawer", "Atlas", "Allocations", "AllocBytes", "Footer", "Device", "GPU", "Live" };
+        const names = label_names[0..if (model == null) label_names.len - 3 else label_names.len];
         _ = try engine.addStyle(.{ .name = "panel", .fonts = fonts.chain(), .size = 25, .mode = mode });
         _ = try engine.addStyle(.{ .name = "panel-title", .fonts = fonts.chain(), .size = 33, .mode = mode });
         const nodes = try a.alloc(ui.uib.Node, names.len + 1);
         errdefer a.free(nodes);
         nodes[0] = workload.root(nodes.len);
-        var y: f32 = if (model == null) 1757 else 1691;
+        var y: f32 = if (model == null) 1757 else 1658;
         for (names, nodes[1..], 1..) |name, *node, index| {
             const title = index == 1;
             const pitch: f32 = if (title) 46 else 33;
@@ -290,13 +312,14 @@ pub const Panel = struct {
                 try panel.line(11, "CPU thread time | Tap / Back{s}", .{if (warmed) "" else " | Warming up"});
                 try panel.line(12, "Device {s}", .{panel.model.?});
                 try panel.line(13, "GPU {s}", .{r.device_name});
+                try panel.line(14, "SDL live {d} B", .{metrics.Memory.liveBytes()});
             },
             .video => try panel.line(11, "CPU time measured in an uncaptured pass / {s}", .{r.device_name}),
         }
         const collected = try panel.screen.collect();
         const scaled = panel.screen.runtime.scale;
         const origin = ui.layout.origin(&panel.screen.runtime);
-        const extra: f32 = if (panel.model == null) 0 else 66;
+        const extra: f32 = if (panel.model == null) 0 else 99;
         panel.backdrop.solid.dst = .{
             .x = origin[0] + 24 * scaled,
             .y = origin[1] + (1741 - extra) * scaled,
@@ -311,7 +334,7 @@ pub const Panel = struct {
         const content = try std.fmt.bufPrint(&buf, fmt, args);
         const id = panel.screen.runtime.publicId(@intCast(index));
         const node = panel.screen.node(id);
-        if (panel.model != null and index >= 2 and index <= 10) {
+        if (panel.model != null and (index >= 2 and index <= 10 or index == 14)) {
             // Give each digit a stable shaping-cache key as timings and counters change.
             var display: [1024]u8 = undefined;
             var writer = std.Io.Writer.fixed(&display);

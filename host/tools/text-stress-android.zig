@@ -12,6 +12,20 @@ comptime {
 
 extern "log" fn __android_log_write(priority: c_int, tag: [*:0]const u8, message: [*:0]const u8) c_int;
 extern "c" fn __system_property_get(name: [*:0]const u8, value: [*]u8) c_int;
+const MallInfo = extern struct {
+    arena: usize,
+    ordblks: usize,
+    smblks: usize,
+    hblks: usize,
+    hblkhd: usize,
+    usmblks: usize,
+    fsmblks: usize,
+    uordblks: usize,
+    fordblks: usize,
+    keepcost: usize,
+};
+// Bionic's malloc.h aliases mallinfo2 to this symbol and uses size_t for both structs.
+extern "c" fn mallinfo() MallInfo;
 
 const phases = std.enums.values(workload.Phase);
 const Pair = struct { preset: workload.Preset, mode: host.ui.text_api.GlyphMode };
@@ -22,6 +36,8 @@ const pairs: []const Pair = &.{
     .{ .preset = .dense, .mode = .bitmap },
 };
 const duration = 8 * std.time.ns_per_s;
+const soak_interval = 30 * std.time.ns_per_s;
+const soak_duration = 600 * std.time.ns_per_s;
 const rich_frames = 8 * workload.fps;
 const allocator = std.heap.c_allocator;
 const font_paths = [_][]const u8{
@@ -55,12 +71,15 @@ const Game = struct {
     skip: bool = false,
     previous_present: ?u64 = null,
     elapsed: u64 = 0,
+    soak: bool = false,
+    soak_next: u64 = 0,
+    phase_calls: metrics.Memory.StageCalls = .initFill(0),
     pixels: ?[2]f32 = null,
     totals: metrics.Totals = .{},
     // Eight seconds of timings even at 240 Hz. Counts include every sampled frame.
     timings: [2048]metrics.Times = undefined,
     timing_count: usize = 0,
-    rows: [pairs.len * phases.len][512]u8 = undefined,
+    rows: [pairs.len * phases.len][640]u8 = undefined,
     first_present: bool = false,
     resumed: bool = false,
 
@@ -73,6 +92,10 @@ const Game = struct {
         g.* = .{ .runner = undefined };
         errdefer g.quit(ctx);
         g.model_len = @intCast(@max(0, __system_property_get("ro.product.model", &g.model)));
+        var mode: [92]u8 = undefined;
+        const len = __system_property_get("debug.gabkit.textstress.mode", &mode);
+        g.soak = len == 4 and std.mem.eql(u8, mode[0..4], "soak");
+        if (g.soak) log("Soak Fill / standard / sdf for 600 active seconds after warm-up");
         for (font_paths, &g.fonts.files, &g.font_assets) |path, *file, *asset| {
             file.* = .{ .path = path };
             asset.* = .{ .path = path, .bytes = try host.assets.read(g.font_memory.allocator(), path) };
@@ -94,6 +117,7 @@ const Game = struct {
         const model = if (g.model_len == 0) "unknown" else g.model[0..g.model_len];
         try g.runner.init(allocator, .failing, ctx.device, &g.fonts, pair.preset, pair.mode, 25, .{ .mobile = .{ .model = model, .assets = &g.font_assets } });
         g.runner_ready = true;
+        g.runner.profile_drawer = !g.soak;
         g.pixels = null;
         try g.startPhase();
     }
@@ -110,6 +134,7 @@ const Game = struct {
         g.update_index = 0;
         g.previous_present = null;
         g.elapsed = 0;
+        g.soak_next = 0;
         g.totals = .{};
         g.timing_count = 0;
     }
@@ -117,7 +142,7 @@ const Game = struct {
     pub fn event(g: *Game, ctx: *host.app.Context, e: host.app.Event) !void {
         switch (e) {
             .pointer_up => |p| {
-                if (p.type == .tap) g.skip = true;
+                if (p.type == .tap and !g.soak) g.skip = true;
             },
             .back => ctx.stop = true,
             .background, .foreground => {
@@ -137,7 +162,7 @@ const Game = struct {
     pub fn tick(_: *Game, _: *host.app.Context, _: f32) !void {}
 
     pub fn frame(g: *Game, ctx: *host.app.Context, _: f32) !void {
-        if (g.skip or g.elapsed >= duration) {
+        if (!g.soak and (g.skip or g.elapsed >= duration)) {
             g.skip = false;
             try g.advance(ctx);
         }
@@ -173,6 +198,17 @@ const Game = struct {
         if (warmed) {
             if (g.previous_present) |last| g.elapsed += sample.presented_at - last;
             g.previous_present = sample.presented_at;
+            if (g.soak) {
+                if (g.elapsed >= g.soak_next) {
+                    try logSoak(g.elapsed);
+                    g.soak_next = (g.elapsed / soak_interval + 1) * soak_interval;
+                }
+                if (g.elapsed >= soak_duration) {
+                    log("Soak complete");
+                    ctx.stop = true;
+                }
+                return;
+            }
             g.totals.add(sample);
             if (g.timing_count < g.timings.len) {
                 g.timings[g.timing_count] = sample.times;
@@ -180,6 +216,7 @@ const Game = struct {
             }
         } else if (g.prime) {
             g.prime = false;
+            g.phase_calls = metrics.Memory.stageCalls();
         } else {
             g.warm_left -= 1;
             if (g.warm_left == 0) {
@@ -214,6 +251,15 @@ const Game = struct {
         var scratch: [g.timings.len]u64 = undefined;
         const q = metrics.summarize(g.timings[0..g.timing_count], &scratch);
         log(try g.totals.format(&g.rows[g.pair * phases.len + g.phase], name, q));
+        if (g.timing_count != 0) {
+            var profile_buf: [256]u8 = undefined;
+            log(try metrics.formatProfile(&profile_buf, name, g.timings[0..g.timing_count], &scratch));
+            var alloc_buf: [384]u8 = undefined;
+            var writer = std.Io.Writer.fixed(&alloc_buf);
+            try writer.print("{s} SDL calls by stage |", .{name});
+            try metrics.Memory.formatStages(&writer, g.phase_calls);
+            try logBuffered(&writer);
+        }
         g.phase += 1;
         if (g.phase < phases.len) return g.startPhase();
 
@@ -234,6 +280,39 @@ const Game = struct {
         g.font_memory.deinit();
     }
 };
+
+fn readRss() ?u64 {
+    const fd = std.c.open("/proc/self/statm", .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+    if (fd < 0) return null;
+    defer _ = std.c.close(fd);
+    var buf: [128]u8 = undefined;
+    const n = std.c.read(fd, &buf, buf.len);
+    if (n <= 0) return null;
+    var fields = std.mem.tokenizeAny(u8, buf[0..@intCast(n)], " \t\n");
+    _ = fields.next() orelse return null; // Virtual size.
+    const resident = std.fmt.parseInt(u64, fields.next() orelse return null, 10) catch return null;
+    const page_size = std.c.sysconf(@backingInt(std.c._SC.PAGESIZE));
+    if (page_size <= 0) return null;
+    return resident * @as(u64, @intCast(page_size));
+}
+
+fn logSoak(elapsed: u64) !void {
+    const totals = metrics.Memory.read();
+    const heap = mallinfo();
+    var buf: [512]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buf);
+    try writer.print(
+        "Soak {d}s | SDL live {d} B | SDL calls {d} | mallinfo2 uordblks {d} B | RSS {?d} B | SDL calls by stage",
+        .{ elapsed / std.time.ns_per_s, metrics.Memory.liveBytes(), totals.calls, heap.uordblks, readRss() },
+    );
+    try metrics.Memory.formatStages(&writer, .initFill(0));
+    try logBuffered(&writer);
+}
+
+fn logBuffered(writer: *std.Io.Writer) !void {
+    try writer.writeByte(0);
+    log(writer.buffered()[0 .. writer.end - 1 :0]);
+}
 
 fn log(message: [:0]const u8) void {
     _ = __android_log_write(4, "GabKitStress", message.ptr);

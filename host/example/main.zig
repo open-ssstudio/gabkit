@@ -133,7 +133,8 @@ const Game = struct {
             n += 1;
         }
         n += timer(overlay[n..], self.frame_ns, ctx.metrics.safe);
-        display.above_ui = overlay[0..n];
+        const layers = [_]gpu.Layer{ display.layers[0], .{ .world = overlay[0..n] } };
+        display.layers = &layers;
         _ = self.drawer.present(ctx.window, display) catch |failure| switch (failure) {
             error.SwapchainUnavailable => return,
             error.AtlasCapacity => {

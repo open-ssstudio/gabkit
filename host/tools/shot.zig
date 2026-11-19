@@ -87,8 +87,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     var frame = try scene.frame(&drawer);
     frame.clear = background;
     const stats = try drawer.render(target, frame);
-    try target.writePng(a, args[4]);
-    std.debug.print("{s} {d}x{d}: {d} commands, {d} quads, {d} draws on {s}\n", .{ args[1], width, height, frame.ui_commands.len, stats.quads, stats.draws, device.name() });
+    std.debug.print("{s} {d}x{d}: {d} commands, {d} quads, {d} draws on {s}\n", .{ args[1], width, height, frame.layers[0].ui.commands.len, stats.quads, stats.draws, device.name() });
 
     if (benchmark > 0) {
         const samples = try a.alloc(u64, benchmark);
@@ -115,4 +114,5 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         std.debug.print("{d} frames, median {d:.3} ms, p95 {d:.3} ms, {d} host allocation bytes total\n", .{ samples.len, @as(f64, @floatFromInt(p50)) / 1e6, @as(f64, @floatFromInt(p95)) / 1e6, bytes });
         if (bytes != 0) return error.FrameAllocated;
     }
+    try target.writePng(a, args[4]);
 }
