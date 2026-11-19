@@ -1909,6 +1909,20 @@ test "screen backdrop bleeds across safe insets with canvas clipping" {
     try testing.expectEqual(normal, hit.hitTest(&t, 360, 190, null));
     try testing.expectEqual(null, hit.hitTest(&t, 360, 1600, null));
 
+    try t.setPaintTransform(0, .{ .dy = 3 });
+    _ = try layout.ensure(&t, target);
+    _ = try cache.getPaint(&t, true);
+    try t.setPaintTransform(0, .{ .dy = 6 });
+    _ = try layout.ensure(&t, target);
+    const table = try cache.getPaint(&t, true);
+    try testing.expect(!table.changed);
+    try testing.expectEqual(canvas, table.list.commands[0].scissor_push);
+    const painted_clip = table.list.commands[3].paint_scissor_push;
+    try testing.expectEqual(safe.y + 16, painted_clip.bounds.y + table.list.paint_table[painted_clip.slot].y[2]);
+    try t.setPaintTransform(0, .{});
+    _ = try layout.ensure(&t, target);
+    _ = try cache.get(&t);
+
     try t.set(backdrop, .alpha, 128);
     _ = try layout.ensure(&t, target);
     const patched = try cache.get(&t);
@@ -1998,7 +2012,7 @@ test "physical sprite DPI sizes source regions, preserves aspect and scales bord
     try testing.expectApproxEqRel(expected, screen.runtime.nodes[screen.runtime.slot(texture).?].rect.w, 1e-6);
 }
 
-test "paint table reuses the bytes of nested geometry and falls back for moving scissors" {
+test "paint table reuses the bytes of nested geometry and moves scissors with their slot" {
     const draw = @import("draw.zig");
     const model: uib.Model = .{
         .textures = textures,
@@ -2021,10 +2035,10 @@ test "paint table reuses the bytes of nested geometry and falls back for moving 
     try t.setDynamicPaint(4, .{ .transform = true });
     _ = try layout.ensure(&t, view);
     const first = (try cache.getPaint(&t, true)).list;
-    try testing.expectEqual(@as(usize, 3), first.paint_table.len);
+    try testing.expectEqual(@as(usize, 4), first.paint_table.len);
     try testing.expectEqual(@as(u16, 1), first.commands[0].quad.paint_slot);
     try testing.expectEqual(@as(u16, 2), first.commands[1].quad.paint_slot);
-    try testing.expectEqual(@as(u16, 0), first.commands[3].quad.paint_slot);
+    try testing.expectEqual(@as(u16, 3), first.commands[3].quad.paint_slot);
     const bytes = try a.dupe(u8, std.mem.sliceAsBytes(first.commands));
     defer a.free(bytes);
     const allocated = allocator.allocated_bytes;
@@ -2044,8 +2058,9 @@ test "paint table reuses the bytes of nested geometry and falls back for moving 
     try t.setPaintTransform(4, .{ .dx = 7 });
     _ = try layout.ensure(&t, view);
     const moved = try cache.getPaint(&t, true);
-    try testing.expect(moved.changed);
-    try testing.expectEqual(@as(f32, 7), moved.list.commands[2].scissor_push.x);
+    try testing.expect(!moved.changed);
+    const clip = moved.list.commands[2].paint_scissor_push;
+    try testing.expectEqual(@as(f32, 7), clip.bounds.x + moved.list.paint_table[clip.slot].x[2]);
     const cpu = (try cache.get(&t)).list;
     try testing.expectEqual(@as(usize, 0), cpu.paint_table.len);
     try testing.expectEqual(draw.Color{ .r = 96, .g = 255, .b = 255, .a = 64 }, cpu.commands[1].quad.tint);
@@ -2083,8 +2098,12 @@ test "paint table scroll emits a guard band and rebuilds when it runs out" {
     const outside = try cache.getPaint(&t, true);
     try testing.expect(outside.changed);
     try testing.expectEqual(@as(u64, 1), cache.margin_rebuilds);
-    try testing.expectEqual(@as(usize, 3), outside.list.commands.len);
-    try testing.expectEqual(@as(f32, 9), outside.list.commands[1].quad.dst.y);
+    try testing.expectEqual(@as(f32, 9), outside.list.commands[t.nodes[4].cmd_begin].quad.dst.y);
+    try t.setPositionOffset(1, .{ 0, -1 });
+    _ = try layout.ensure(&t, view);
+    const back = try cache.getPaint(&t, true);
+    try testing.expect(!back.changed);
+    try testing.expectEqual(@as(u64, 1), cache.margin_rebuilds);
 }
 
 test "a dynamic hint on an authored instance survives bake and instantiation" {
@@ -2138,4 +2157,69 @@ test "scaling a snapped dynamic quad recovers collapsed edges" {
     const scaled = try cache.getPaint(&t, true);
     try testing.expect(scaled.changed);
     try testing.expectEqual(@as(f32, 4), scaled.list.commands[0].quad.dst.w);
+}
+
+test "mixed paint frames patch siblings, fade clips, and ignore hidden tweens" {
+    const model: uib.Model = .{
+        .textures = textures,
+        .documents = &.{doc("Screen", .screen, 0)},
+        .nodes = &.{
+            .{ .end = 10, .component = null, .local = .{ .name = "Root" } },
+            .{ .end = 6, .component = null, .local = .{ .name = "Dialog" } },
+            .{ .end = 6, .component = null, .local = .{ .name = "Viewport", .clip = true, .size = px(100, 20) } },
+            .{ .end = 6, .component = null, .local = .{ .name = "Content", .size = px(100, 200) } },
+            .{ .end = 6, .component = null, .local = .{ .name = "Bar", .clip = true, .offset = .{ 5, 15 }, .size = px(10, 10) } },
+            .{ .end = 6, .component = null, .local = .{ .name = "Fill", .sprite = .{ .tex = "art.png" }, .size = px(30, 10) } },
+            .{ .end = 7, .component = null, .local = .{ .name = "Timer", .sprite = .{ .tex = "art.png" }, .size = px(10, 10) } },
+            .{ .end = 8, .component = null, .local = .{ .name = "Button", .sprite = .{ .tex = "art.png" }, .size = px(10, 10) } },
+            .{ .end = 10, .component = null, .local = .{ .name = "Hidden", .visible = false } },
+            .{ .end = 10, .component = null, .local = .{ .name = "HiddenChild", .sprite = .{ .tex = "art.png" }, .size = px(10, 10) } },
+        },
+    };
+    const Case = enum { scroll_timer, parked_timer, fade, scrolled_fade, hidden, pulse, clipped_rows };
+    for (std.enums.values(Case)) |case| {
+        var t = try tree.Tree.init(a, model, "Screen", null);
+        defer t.deinit();
+        var cache = emit.Cache.init(a);
+        defer cache.deinit();
+        const scrolled = case != .fade and case != .hidden;
+        if (scrolled) try t.setPositionOffset(3, .{ 0, -1 });
+        if (case == .fade or case == .scrolled_fade) try t.setPaintTransform(1, .{ .tint = .{ .r = 255, .g = 255, .b = 255, .a = 64 } });
+        _ = try layout.ensure(&t, view);
+        _ = try cache.getPaint(&t, true);
+        for (2..8) |i| {
+            const offset: f32 = @floatFromInt(i);
+            switch (case) {
+                .scroll_timer, .clipped_rows => {
+                    try t.setPositionOffset(3, .{ 0, -offset });
+                    if (case == .scroll_timer) try t.set(6, .tint, if (i % 2 == 0) "#E2BC81" else "#81BCE2");
+                },
+                .parked_timer => try t.set(6, .tint, if (i % 2 == 0) "#E2BC81" else "#81BCE2"),
+                .fade, .scrolled_fade => try t.setPaintTransform(1, .{ .tint = .{ .r = 255, .g = 255, .b = 255, .a = @intCast(64 + i) } }),
+                .hidden => try t.setPaintTransform(9, .{ .dx = offset }),
+                .pulse => try t.setPaintTransform(7, .{ .sx = 1 + offset / 10, .sy = 1 + offset / 10 }),
+            }
+            _ = try layout.ensure(&t, view);
+            const frame = try cache.getPaint(&t, true);
+            const patched = case == .scroll_timer or case == .parked_timer or case == .pulse;
+            try testing.expectEqual(patched, frame.changed);
+            if (patched) {
+                const node = &t.nodes[if (case == .pulse) 7 else 6];
+                try testing.expectEqual(emit.Cache.Span{ .begin = node.cmd_begin, .end = node.cmd_end }, frame.patched.?);
+            }
+            if (case == .clipped_rows) {
+                const clip = frame.list.commands[t.nodes[4].cmd_begin].paint_scissor_push;
+                try testing.expectEqual(@as(f32, 15) - offset, clip.bounds.y + frame.list.paint_table[clip.slot].y[2]);
+            }
+        }
+        try testing.expectEqual(@as(u64, 1), cache.rebuilds);
+        try testing.expectEqual(@as(u64, if (case == .scroll_timer or case == .parked_timer or case == .pulse) 6 else 0), cache.patches);
+        if (case == .pulse) {
+            try t.setPaintTransform(7, .{});
+            try t.setPositionOffset(3, .{ 0, 0 });
+            cache.invalidate();
+            _ = try layout.ensure(&t, view);
+            try testing.expectEqual(@as(usize, 0), (try cache.getPaint(&t, true)).list.paint_table.len);
+        }
+    }
 }

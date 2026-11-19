@@ -145,8 +145,8 @@ const Game = struct {
         const phase = phases[g.phase];
         try g.runner.start(phase);
         g.warm_left = switch (phase) {
-            .fill, .colour, .rainbow, .slide, .fade, .tint => 60,
-            .scroll => workload.phase_frames,
+            .fill, .colour, .rainbow, .slide, .fade, .tint, .parked_timer, .clipped_fade, .scrolled_fade, .hidden_tween, .button_pulse => 60,
+            .scroll, .scroll_timer, .clipped_rows => workload.phase_frames,
             .rich_text => rich_frames,
         };
         g.prime = false;

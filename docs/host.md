@@ -261,6 +261,14 @@ prefix, so a warm first layer can submit only its table. `Stats.vertex_upload_by
 `Stats.paint_upload_bytes` report the two transfers. CPU and GPU capacity grow at frame boundaries
 and the three GPU slots reuse their allocations after their fences signal.
 
+For a mixed first layer with a stable leading region, set `UiLayer.cached_commands` to the command
+count at a balanced scissor boundary. Advance the revision if a patched span overlaps the prefix
+or if the shared textures, filters, canvas scale or prefix change. The drawer prepares the suffix
+each frame. The timer and button stress phases use the same boundary rule with either paint mode.
+Without a boundary the revision covers the whole command slice. The drawer caches the visible runs
+of a stationary prefix. It can group two bindings when their bounds are disjoint and the runs share
+one translation, reducing pipeline and sampler binds.
+
 The host GPU test warms a shared shaped engine and redraws four screens interleaved with world
 sprites for 64 measured frames, including scrolling and text changes. It checks UI, text engine and
 drawer allocations, and counts SDL allocation calls and requested bytes through `SDL_SetMemoryFunctions`. The test also checks atlas upload retries and
@@ -381,16 +389,18 @@ and atlas snapshot plus drawer preparation and submission. Each phase also repor
 snapshot capture, copying queued atlas updates and querying the target, preparing geometry and waiting
 for the vertex slot, staging uploads, acquiring the
 command buffer and any swapchain image, encoding the passes and uniforms, and submitting. Use
-`--bench --uncached` for a matched run with geometry reuse disabled. Offscreen CPU times exclude
-the explicit post-submit wait, readback and video encoding. Bench and video first warm Fill and Random colour for 60
-frames each and run one full warm-up cycle of each rich phase to populate caches. They reset the
+`--bench --uncached` for a matched run with geometry reuse disabled. On Linux the benchmark uses
+app-thread CPU time. Offscreen samples exclude readback and video encoding. Bench and video first
+warm Fill and Random colour for 60 frames each and run one full warm-up cycle of each rich phase. They reset the
 phase and seed before sampling, so the results describe a repeated sequence with warm caches.
 Video measures both presets without capture, then replays the sequence and checks each frame's
 glyphs, layout calls, draws and atlas upload counts, bytes and pages against those samples. A
 separate overlay shows the measured frame's counts, rolling one-second median and p95, and
 allocations since warm-up. Allocation counters cover GabKit's Zig allocators and SDL memory calls.
 
-Use `zig build text-stress -- --bench --paint --standard` for Scroll, Slide, Fade, and Tint only.
+Use `zig build text-stress -- --bench --paint --standard` for the paint workloads, including scrolling
+and parked lists with a ticking label, clipped panel fades with a stationary or previously scrolled
+list, a hidden tween, a button pulse beside a scrolled list, and scrolling rows with clipped bars.
 Scroll runs through a 200-row list with a kit-item sprite and text per row. Slide moves the text panel
 and Fade and Tint update its inherited RGBA. Add `--no-paint-table` for the matched CPU path with
 geometry caching still enabled. The benchmark reports vertex and paint bytes per frame, draw counts,
@@ -528,7 +538,7 @@ Android App Bundle (AAB) support is deferred.
 Run `zig build text-stress-apk` from `host/tests/consumer` to build the debug-signed ReleaseFast
 `zig-out/dev.gabkit.textstress.apk` for arm64-v8a and x86_64. The portrait app uses the desktop stress
 scene on a 1080 × 2160 reference canvas and loads four Liberation Mono 2.1.5 faces from APK assets.
-It runs all eight phases for standard and dense SDF, then standard and dense bitmap, and repeats.
+It runs all phases for standard and dense SDF, then standard and dense bitmap, and repeats.
 Each phase runs for eight active seconds after warm-up, with tap advancing and Back quitting.
 The rich-text phase prewarms 480 deterministic updates and replays those inputs. The statistics panel
 shows the device model, SDL GPU name, and FPS calculated from timestamps after successful vsynced
@@ -550,9 +560,10 @@ an early SDL JNI allocation can reduce the total below zero. Allocation calls an
 count malloc, calloc and realloc calls. Vulkan driver, JNI and other libc allocations can
 contribute to process memory separately.
 
-Set `debug.gabkit.textstress.mode` to `scroll`, `slide`, `fade`, or `tint` to repeat that phase using
-standard SDF. Append `-cpu` (for example, `scroll-cpu`) for the matching CPU path. Restart the app
-after changing the property.
+Set `debug.gabkit.textstress.mode` to repeat a phase using standard SDF. Paint phases accept
+`scroll`, `slide`, `fade`, `tint`, `scroll_timer`, `parked_timer`, `clipped_fade`, `scrolled_fade`,
+`hidden_tween`, `button_pulse`, and `clipped_rows`. Append `-cpu` for the matching CPU path.
+Restart the app after changing the property.
 
 Set the debug property before launching the app to run a ten-minute soak.
 

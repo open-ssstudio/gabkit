@@ -251,7 +251,11 @@ fn schemaId(comptime wire_version: u16) u64 {
 }
 
 const schema_id = schemaId(version);
-const scaler_schema_id = schemaId(scaler_version);
+const scaler_schema_id: u64 = 0xf786e9c9109ba708;
+comptime {
+    if (schemaId(scaler_version) != scaler_schema_id)
+        @compileError("GKUI v5 schema changed");
+}
 comptime {
     if (schemaId(letterbox_version) != letterbox_schema_id)
         @compileError("GKUI v4 schema changed");

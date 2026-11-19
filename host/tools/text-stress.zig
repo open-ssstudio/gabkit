@@ -246,10 +246,18 @@ fn paintParity(init: std.process.Init, r: *Runner, target: *gpu.Offscreen, dir: 
             r.paint_table = true;
             try r.start(phase);
             for (0..4) |_| _ = try r.offscreenSample(target.*, null);
-            try r.scene.updatePaint(phase, 12, fraction);
+            try r.scene.updatePaint(phase, 13, fraction);
             const sample = try r.offscreenSample(target.*, null);
-            if (sample.vertex_bytes != 0 or sample.paint_bytes == 0 or sample.rebuilds != 0 or sample.patches != 0)
-                return error.PaintParityRebuiltGeometry;
+            switch (phase) {
+                .scroll, .slide, .fade, .tint, .clipped_fade, .scrolled_fade, .clipped_rows => {
+                    if (sample.vertex_bytes != 0 or sample.paint_bytes == 0 or sample.rebuilds != 0 or sample.patches != 0)
+                        return error.PaintParityRebuiltGeometry;
+                },
+                .scroll_timer, .parked_timer, .hidden_tween, .button_pulse => {
+                    if (sample.rebuilds != 0) return error.PaintParityRebuiltGeometry;
+                },
+                else => unreachable,
+            }
             try target.readRgba(table);
             try writeParityPng(init, target, dir, phase, kind, "table", r.mode);
 
@@ -289,7 +297,7 @@ fn bench(r: *Runner, target: gpu.Offscreen, high_load: bool, selected: []const P
     std.debug.print(
         "\n{s} / {s}, {d} measured frames per phase, {d}% random rich\n" ++
             "Warm-up: {d} frames for standard phases, {d} for rich text, rainbow and scroll.\n" ++
-            "CPU time in ms, median / p95 / max. Post-submit GPU waits are excluded.\n" ++
+            "CPU time in ms, median / p95 / max. Linux uses app-thread CPU time.\n" ++
             "Uploads count atlas rectangles; allocations are calls / requested growth bytes.\n",
         .{ @tagName(r.scene.preset), @tagName(r.mode), measured_frames, r.scene.share, warm_frames, measured_frames },
     );
@@ -325,7 +333,7 @@ fn bench(r: *Runner, target: gpu.Offscreen, high_load: bool, selected: []const P
 fn preparePhase(r: *Runner, target: gpu.Offscreen, phase: Phase) !void {
     try r.start(phase);
     // Exercise the same deterministic rich sequence before replaying it.
-    const count: usize = if (phase == .rich_text or phase == .rainbow or phase == .scroll) measured_frames else warm_frames;
+    const count: usize = if (phase == .rich_text or phase == .rainbow or phase.scrolls()) measured_frames else warm_frames;
     for (0..count) |i| _ = try r.offscreenSample(target, i);
     try r.start(phase);
     for (0..3) |_| _ = try r.offscreenSample(target, null);

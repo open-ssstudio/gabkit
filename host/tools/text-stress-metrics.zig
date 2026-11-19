@@ -222,7 +222,7 @@ pub fn ms(ns: u64) f64 {
 }
 
 pub fn cpuTime() u64 {
-    if (!builtin.abi.isAndroid()) return sdl.SDL_GetTicksNS();
+    if (builtin.os.tag != .linux) return sdl.SDL_GetTicksNS();
     // The window's vsync and staging fences can block inside the drawer.
     var time: std.c.timespec = undefined;
     if (std.c.clock_gettime(.THREAD_CPUTIME_ID, &time) != 0) @panic("Cannot read thread CPU time");

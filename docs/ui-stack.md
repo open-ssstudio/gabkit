@@ -410,13 +410,15 @@ Call `Screen.collectPaint(true)` with a renderer that consumes `CommandList.pain
 `collect` or `collectPaint(false)` for device-space CPU commands. In the SDL drawer, pass the command
 slice and table to the same layer. Advance the geometry revision when `changed` is true. A frame
 can change table values with `changed == false` and leave the command slice byte-for-byte intact.
-With active slots, a command edit rebuilds the list. Incremental command patching for mixed screens
-is a follow-up.
+Edits outside slotted subtrees patch in place when their command ranges still fit. An edit inside
+a slot rebuilds if it changes which commands the slot must retain. A mixed frame can return both
+a patched span and updated paint entries.
 
 `.dynamic = .{ .transform = true, .color = true }` in `.ui.zon` or
 `node.setDynamicPaint(.{ .transform = true, .color = true })` reserves a slot before the first write.
-Either hint reserves the same slot. `setPaintTransform` also enrolls the node on its first change.
-Its `tint` is an RGBA byte multiplier for the whole subtree, including opacity. Each nested dynamic
+Either hint reserves the same slot. A nonidentity `setPaintTransform` can also enroll a node.
+A rebuild drops the slot when the node has returned to its identity transform and has neither a
+dynamic hint nor an offset on scroll content. The runtime `tint` is an RGBA byte multiplier for the whole subtree, including opacity. Each nested dynamic
 node composes its ancestor's affine and tint before upload. Authored tint and alpha remain properties
 of each renderable. Use the runtime transform's tint to animate inherited color or opacity.
 
@@ -425,15 +427,17 @@ computes the affine from that reference pose to the current pose, including stat
 translation in an unrotated scope rounds the device-pixel delta with `floor(delta + 0.5)`. Fractional
 deltas can differ from the CPU path, which snaps each edge independently. A change between rotated
 and unrotated paint rebuilds geometry to preserve bitmap sampling and edge snapping. Scale changes
-on the snapped path rebuild so rounded edges can expand again. A nine-slice also rebuilds when
-its affine linear part changes.
+on the snapped path re-emit the slot at the new pose when its command ranges still fit. A nine-slice
+also needs re-emission when its affine linear part changes.
 
-The clip remains a CPU scissor. A node with a clip anywhere in its visible subtree uses CPU paint
-so a moving clip can update with its geometry. A content child inside a fixed clip can use
-`setPositionOffset` as its table translation. The emitter retains one viewport of rows in each
-direction around the reference position and rebuilds when scroll leaves that range. If a scroll
-subtree has independently animated descendants, it retains the full subtree so the children can move
-into view. The runtime's layout, ink bounds and hit tests continue to use the current CPU paint
+A clipped panel can fade through the table. The drawer intersects translated scissors with their
+current parent scissors, including clips on individual scroll rows. Changes to a clip's scale or
+rotation fall back to CPU emission. A content child inside a fixed clip uses `setPositionOffset`
+as its table translation. The emitter retains one full viewport in each direction around the
+reference position and rebuilds when scrolling leaves that range. A large jump can expand the next
+guard band up to four viewports. The drawer rejects runs whose translated bounds miss their
+scissor. If a scroll subtree has independently animated descendants, the emitter retains them so
+they can move into view. The runtime’s layout, ink bounds and hit tests use the current CPU paint
 geometry.
 
 Follow-ups include UV and animation-frame swaps, nine-slice resize, and independent text-effect

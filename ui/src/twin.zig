@@ -335,6 +335,7 @@ fn sameCommand(a: draw.Command, b: draw.Command) bool {
             @as(u32, @bitCast(q.border)) == @as(u32, @bitCast(b.nine_slice.border)) and @as(u32, @bitCast(q.dst_border)) == @as(u32, @bitCast(b.nine_slice.dst_border)),
         .glyph => |g| g.atlas == b.glyph.atlas and g.mode == b.glyph.mode and sameRect(g.src, b.glyph.src) and sameRect(g.dst, b.glyph.dst) and schema.equal(g.tint, b.glyph.tint) and schema.equal(g.affine, b.glyph.affine) and schema.equal(g.shadow, b.glyph.shadow) and schema.equal(g.outline, b.glyph.outline) and g.sdf_bold == b.glyph.sdf_bold and schema.equal(g.shear, b.glyph.shear) and g.sdf_texels_per_canvas == b.glyph.sdf_texels_per_canvas and g.sdf_texels_per_device_pixel == b.glyph.sdf_texels_per_device_pixel,
         .scissor_push => |clip| sameRect(clip, b.scissor_push),
+        .paint_scissor_push => |clip| schema.equal(clip, b.paint_scissor_push),
         .scissor_pop => true,
     };
 }

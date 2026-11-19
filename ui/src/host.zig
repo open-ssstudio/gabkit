@@ -201,7 +201,8 @@ pub const Screen = struct {
     }
 
     /// Subtree range in the last successful frame. Hidden and culled subtrees have empty ranges.
-    /// Call frame again after a mutation.
+    /// In table mode the commands use their reference pose from the last emission.
+    /// Apply the current paint-table slots to resolve the pose. Call frame again after a mutation.
     pub fn commands(s: *const Screen, id: Id) ?emit.Cache.Span {
         if (!s.cache.valid or s.cache.revision != s.runtime.revision or s.cache.epoch != s.runtime.emit_epoch or
             !schema.equal(s.runtime.view, @as(?tree.Tree.View, s.view))) return null;

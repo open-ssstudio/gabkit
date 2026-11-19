@@ -22,12 +22,27 @@ pub const Phase = enum {
     slide,
     fade,
     tint,
+    scroll_timer,
+    parked_timer,
+    clipped_fade,
+    scrolled_fade,
+    hidden_tween,
+    button_pulse,
+    clipped_rows,
 
     pub fn usesPaint(phase: Phase) bool {
+        return @backingInt(phase) >= @backingInt(Phase.scroll);
+    }
+
+    pub fn usesList(phase: Phase) bool {
         return switch (phase) {
-            .scroll, .slide, .fade, .tint => true,
+            .scroll, .scroll_timer, .parked_timer, .clipped_fade, .scrolled_fade, .hidden_tween, .button_pulse, .clipped_rows => true,
             else => false,
         };
+    }
+
+    pub fn scrolls(phase: Phase) bool {
+        return phase == .scroll or phase == .scroll_timer or phase == .clipped_rows;
     }
 
     pub fn name(phase: Phase) [:0]const u8 {
@@ -40,12 +55,22 @@ pub const Phase = enum {
             .slide => "Slide",
             .fade => "Fade",
             .tint => "Tint",
+            .scroll_timer => "Scroll + timer",
+            .parked_timer => "Parked list + timer",
+            .clipped_fade => "Panel fade + clip",
+            .scrolled_fade => "Panel fade + scrolled list",
+            .hidden_tween => "Hidden tween",
+            .button_pulse => "Button pulse + scrolled list",
+            .clipped_rows => "Scroll + clipped bars",
         };
     }
 };
 
 pub const original_phases: []const Phase = &.{ .fill, .colour, .rich_text, .rainbow };
-pub const paint_phases: []const Phase = &.{ .scroll, .slide, .fade, .tint };
+pub const paint_phases: []const Phase = &.{
+    .scroll,        .slide,        .fade,         .tint,         .scroll_timer, .parked_timer, .clipped_fade,
+    .scrolled_fade, .hidden_tween, .button_pulse, .clipped_rows,
+};
 
 pub const Preset = enum {
     standard,
@@ -159,34 +184,63 @@ const viewport_height = 1480;
 pub const kit_size = 24;
 const kit: []const ui.uib.Texture = &.{.{ .path = "kit", .width = kit_size, .height = kit_size }};
 
-fn makeScrollScreen(temp: std.mem.Allocator, a: std.mem.Allocator, engine: ui.text_api.Engine, columns: usize) !ui.Screen {
-    const nodes = try temp.alloc(ui.uib.Node, 3 + 2 * scroll_rows);
+const List = struct {
+    const panel = 1;
+    const viewport = 2;
+    const content = 3;
+    const first_row = 4;
+    const tail_nodes = 4;
+};
+
+fn makeScrollScreen(temp: std.mem.Allocator, a: std.mem.Allocator, engine: ui.text_api.Engine, columns: usize, clipped: bool) !ui.Screen {
+    const stride: usize = if (clipped) 4 else 2;
+    const tail = List.first_row + stride * scroll_rows;
+    const nodes = try temp.alloc(ui.uib.Node, tail + List.tail_nodes);
     nodes[0] = root(nodes.len);
-    nodes[1] = .{ .end = nodes[0].end, .component = null, .local = .{
+    nodes[List.panel] = .{ .end = @intCast(tail), .component = null, .local = .{ .name = "Panel" } };
+    nodes[List.viewport] = .{ .end = @intCast(tail), .component = null, .local = .{
         .name = "Viewport",
         .offset = .{ 24, 112 },
         .size = .{ .w = .{ .px = width - 48 }, .h = .{ .px = viewport_height } },
         .clip = true,
     } };
-    nodes[2] = .{ .end = nodes[0].end, .component = null, .local = .{
+    nodes[List.content] = .{ .end = @intCast(tail), .component = null, .local = .{
         .name = "Content",
-        .dynamic = .{ .transform = true },
         .size = .{ .w = .{ .parent = 0 }, .h = .{ .px = scroll_rows * scroll_pitch } },
     } };
     for (0..scroll_rows) |row| {
-        const i = 3 + 2 * row;
+        const i = List.first_row + stride * row;
         const y: f32 = @floatFromInt(row * scroll_pitch);
-        nodes[i] = .{ .end = @intCast(i + 1), .component = null, .local = .{
-            .name = try std.fmt.allocPrint(temp, "Kit{d}", .{row}),
-            .offset = .{ 4, y + 8 },
-            .size = .{ .w = .{ .px = kit_size }, .h = .{ .px = kit_size } },
-            .sprite = .{ .tex = kit[0].path, .tint = if (row % 2 == 0) "#E2BC81" else "#81BCE2" },
-        } };
+        nodes[i] = sprite(i, try std.fmt.allocPrint(temp, "Kit{d}", .{row}), 4, y + 8, kit_size, kit_size);
+        nodes[i].local.sprite.?.tint = if (row % 2 == 0) "#E2BC81" else "#81BCE2";
         const line = try temp.alloc(u8, columns);
         for (line, 0..) |*ch, col| ch.* = plain[(col + row * 11) % plain.len];
         nodes[i + 1] = label(i + 1, try std.fmt.allocPrint(temp, "Row{d}", .{row}), "stress", line, ink, 40, y, scroll_pitch);
+        if (clipped) {
+            const bar = i + 2;
+            nodes[bar] = sprite(bar, try std.fmt.allocPrint(temp, "Bar{d}", .{row}), 910, y + 14, @floatFromInt(16 + row % 80), 12);
+            nodes[bar].end += 1;
+            nodes[bar].local.sprite = null;
+            nodes[bar].local.clip = true;
+            nodes[bar + 1] = sprite(bar + 1, "Fill", 0, 0, 96, 12);
+        }
     }
+    nodes[tail] = label(tail, "Timer", "stress", "00:00", ink, 24, 1700, scroll_pitch);
+    nodes[tail + 1] = sprite(tail + 1, "Button", 600, 1700, 200, 80);
+    nodes[tail + 2] = sprite(tail + 2, "Hidden", 24, 1820, 100, 80);
+    nodes[tail + 2].local.visible = false;
+    nodes[tail + 2].end += 1;
+    nodes[tail + 3] = sprite(tail + 3, "HiddenChild", 0, 0, 40, 40);
     return makeScreenWithTextures(a, engine, nodes, kit);
+}
+
+fn sprite(index: usize, name: []const u8, x: f32, y: f32, w: f32, h: f32) ui.uib.Node {
+    return .{ .end = @intCast(index + 1), .component = null, .local = .{
+        .name = name,
+        .offset = .{ x, y },
+        .size = .{ .w = .{ .px = w }, .h = .{ .px = h } },
+        .sprite = .{ .tex = kit[0].path },
+    } };
 }
 
 pub fn kitPixels() [kit_size * kit_size * 4]u8 {
@@ -204,6 +258,7 @@ pub const Scene = struct {
     memory: std.heap.ArenaAllocator,
     screen: ui.Screen,
     scroll: ui.Screen,
+    clipped_rows: ui.Screen,
     nodes: []const ui.uib.Node,
     buffers: rich.Buffers,
     rng: Rng = .init(seed),
@@ -243,23 +298,43 @@ pub const Scene = struct {
         }).alloc(temp);
         var screen = try makeScreen(ui_a, api, nodes);
         errdefer screen.deinit();
-        const scroll = try makeScrollScreen(temp, ui_a, api, spec.columns);
-        return .{ .memory = arena, .screen = screen, .scroll = scroll, .nodes = nodes, .buffers = buffers, .preset = preset, .share = share };
+        var scroll = try makeScrollScreen(temp, ui_a, api, spec.columns, false);
+        errdefer scroll.deinit();
+        const clipped_rows = try makeScrollScreen(temp, ui_a, api, spec.columns, true);
+        return .{ .memory = arena, .screen = screen, .scroll = scroll, .clipped_rows = clipped_rows, .nodes = nodes, .buffers = buffers, .preset = preset, .share = share };
     }
 
     pub fn deinit(scene: *Scene) void {
+        scene.clipped_rows.deinit();
         scene.scroll.deinit();
         scene.screen.deinit();
         scene.memory.deinit();
     }
 
     pub fn activeScreen(scene: *Scene, phase: Phase) *ui.Screen {
-        return if (phase == .scroll) &scene.scroll else &scene.screen;
+        if (phase == .clipped_rows) return &scene.clipped_rows;
+        return if (phase.usesList()) &scene.scroll else &scene.screen;
+    }
+
+    pub fn cacheBoundary(scene: *Scene, phase: Phase) ?usize {
+        if (phase != .scroll_timer and phase != .parked_timer and phase != .button_pulse) return null;
+        const screen = scene.activeScreen(phase);
+        const tail = screen.runtime.nodes.len - List.tail_nodes;
+        return screen.runtime.nodes[tail].cmd_begin;
     }
 
     pub fn reset(scene: *Scene, phase: Phase) !void {
-        if (phase == .scroll) {
-            try scene.scroll.node(2).setPositionOffset(.{ 0, 0 });
+        if (phase.usesList()) {
+            const screen = scene.activeScreen(phase);
+            const tail = screen.runtime.nodes.len - List.tail_nodes;
+            try screen.node(List.content).setPositionOffset(.{ 0, if (phase == .clipped_fade or phase == .hidden_tween) 0 else -1 });
+            try screen.node(List.panel).setPaintTransform(.{});
+            try screen.node(@intCast(tail)).set(.text, .{ .literal = "00:00" });
+            try screen.node(@intCast(tail + 1)).setPaintTransform(.{});
+            try screen.node(@intCast(tail + 2)).setPaintTransform(.{});
+            // Phase setup provides the first pose before the measured frames.
+            try scene.updatePaint(phase, 0, 0);
+            screen.cache.invalidate();
             return;
         }
         try scene.screen.node(0).setPaintTransform(.{});
@@ -275,7 +350,7 @@ pub const Scene = struct {
     pub fn update(scene: *Scene, phase: Phase, frame: usize) !void {
         switch (phase) {
             .fill => {},
-            .scroll, .slide, .fade, .tint => try scene.updatePaint(phase, frame, 0),
+            else => try scene.updatePaint(phase, frame, 0),
             .colour => for (1..scene.nodes.len) |index| {
                 var tint = [1]u8{'#'} ++ std.fmt.bytesToHex(scene.randomTint()[0..3].*, .upper);
                 const handle = scene.nodeAt(index);
@@ -314,12 +389,22 @@ pub const Scene = struct {
         const wave = if (frame % 120 < 60) frame % 120 else 120 - frame % 120;
         const ramp: u8 = @intCast(64 + wave * 3);
         const root_node = scene.screen.node(0);
+        const list = scene.activeScreen(phase);
+        const tail = if (phase.usesList()) list.runtime.nodes.len - List.tail_nodes else 0;
+        if (phase.scrolls()) {
+            const range = scroll_rows * scroll_pitch - viewport_height;
+            const travel = (frame % (range * 2)) * 24 % (range * 2);
+            const offset: f32 = @floatFromInt(@min(travel, 2 * range - travel));
+            try list.node(List.content).setPositionOffset(.{ 0, -1 - offset + fractional });
+        }
         switch (phase) {
-            .scroll => {
-                const range = scroll_rows * scroll_pitch - viewport_height;
-                const travel = (frame % (range * 2)) * 24 % (range * 2);
-                const offset: f32 = @floatFromInt(@min(travel, 2 * range - travel));
-                try scene.scroll.node(2).setPositionOffset(.{ 0, -offset + fractional });
+            .scroll, .clipped_rows => {},
+            .scroll_timer, .parked_timer => try list.node(@intCast(tail)).set(.text, .{ .literal = if (frame % 2 == 0) "00:00" else "00:01" }),
+            .clipped_fade, .scrolled_fade => try list.node(List.panel).setPaintTransform(.{ .tint = .{ .r = 255, .g = 255, .b = 255, .a = ramp } }),
+            .hidden_tween => try list.node(@intCast(tail + 2)).setPaintTransform(.{ .dx = @floatFromInt(frame) }),
+            .button_pulse => {
+                const scale = 1.001 + @as(f32, @floatFromInt(wave)) * 0.001;
+                try list.node(@intCast(tail + 1)).setPaintTransform(.{ .sx = scale, .sy = scale });
             },
             .slide => try root_node.setPaintTransform(.{ .dx = @as(f32, @floatFromInt(wave * 2)) + fractional, .dy = @floatFromInt(wave) }),
             .fade => try root_node.setPaintTransform(.{ .tint = .{ .r = 255, .g = 255, .b = 255, .a = ramp } }),

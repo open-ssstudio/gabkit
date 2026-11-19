@@ -105,6 +105,8 @@ pub const Command = union(enum) {
     nine_slice: NineSlice,
     glyph: Glyph,
     scissor_push: Rect,
+    /// Reference bounds translated by the slot’s whole-device-pixel offset.
+    paint_scissor_push: struct { bounds: Rect, slot: u16 },
     scissor_pop,
 };
 

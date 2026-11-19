@@ -121,16 +121,19 @@ pub const Runner = struct {
         const layout_ns = metrics.cpuTime();
         const shape_in_layout = r.timer.ns;
         const display = try screen.cache.getPaint(&screen.runtime, r.paint_table and r.phase.usesPaint());
-        if (display.changed) r.geometry_revision +%= 1;
+        const boundary = r.scene.cacheBoundary(r.phase);
+        if (display.changed and (boundary == null or display.patched == null or display.patched.?.begin < boundary.?))
+            r.geometry_revision +%= 1;
         const commands = display.list.commands;
         const emit_ns = metrics.cpuTime();
         const layers = [_]gpu.Layer{
             .{ .ui = .{
                 .commands = commands,
                 .paint_table = display.list.paint_table,
-                .textures = if (r.phase == .scroll) (&r.kit_texture)[0..1] else &.{},
+                .textures = if (r.phase.usesList()) (&r.kit_texture)[0..1] else &.{},
                 .canvas_scale = screen.runtime.scale,
                 .revision = if (r.cache_geometry) r.geometry_revision else null,
+                .cached_commands = boundary,
             } },
             .{ .world = if (r.panel) |*panel| &.{panel.backdrop} else &.{} },
             .{ .ui = .{ .commands = overlay orelse &.{} } },
@@ -168,7 +171,7 @@ pub const Runner = struct {
         var allocs = allocationDelta(before, after);
         metrics.addAllocations(&allocs, r.deferred_allocations);
         r.deferred_allocations = @splat(.{});
-        if (r.phase == .scroll and display.changed) {
+        if (r.phase.usesList() and display.changed and display.patched == null) {
             r.scroll_glyphs = 0;
             for (commands) |*command| r.scroll_glyphs += @intFromBool(command.* == .glyph);
         }
@@ -183,7 +186,7 @@ pub const Runner = struct {
                 .snapshot = snapshot_ns,
                 .gpu = profile.times,
             },
-            .glyphs = if (r.phase == .scroll) r.scroll_glyphs else commands.len,
+            .glyphs = if (r.phase.usesList()) r.scroll_glyphs else commands.len,
             .vertex_bytes = stats.vertex_upload_bytes,
             .paint_bytes = stats.paint_upload_bytes,
             .rebuilds = @intCast(screen.cache.rebuilds - rebuilds),

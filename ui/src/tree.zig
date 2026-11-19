@@ -73,13 +73,14 @@ pub const Node = struct {
     paint_subtree: bool = false,
     paint_skipped: bool = false,
     paint: PaintTransform = .{},
-    has_runtime_paint: bool = false,
-    has_position_offset: bool = false,
     paint_geometry_dirty: bool = false,
     table_slot: u16 = 0,
+    enclosing_slot: u16 = 0,
     table_subtree: bool = false,
     table_clip: bool = false,
+    table_rotated: bool = false,
     table_nine: bool = false,
+    table_nested: bool = false,
     table_scroll_margin: bool = false,
     cmd_begin: u32 = 0,
     cmd_self_end: u32 = 0,
@@ -866,7 +867,6 @@ pub const Tree = struct {
         old_geometry.tint = transform.tint;
         const moved = !schema.equal(old_geometry, transform);
         n.paint = transform;
-        n.has_runtime_paint = true;
         t.revision +%= 1;
         t.queuePaint(id);
         n.paint_subtree = true;
@@ -890,7 +890,6 @@ pub const Tree = struct {
         if (!std.math.isFinite(offset[0]) or !std.math.isFinite(offset[1])) return error.InvalidValue;
         if (schema.equal(t.nodes[id].position_offset, offset)) return;
         t.nodes[id].position_offset = offset;
-        t.nodes[id].has_position_offset = true;
         t.revision +%= 1;
         t.queuePaint(id);
         t.nodes[id].paint_subtree = true;
