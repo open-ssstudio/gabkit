@@ -445,6 +445,22 @@ Point `.keystore` and `.alias` at its existing release key and supply its passwo
 environment or files as shown above. The helper emits APK Signature Scheme v2 and v3 signatures.
 Android App Bundle (AAB) support is deferred.
 
+### Android text stress
+
+Run `zig build text-stress-apk` from `host/tests/consumer` to build the debug-signed ReleaseFast
+`zig-out/dev.gabkit.textstress.apk` for arm64-v8a and x86_64. The portrait app uses the desktop stress
+scene on a 1080 × 2160 reference canvas and loads four Liberation Mono 2.1.5 faces from APK assets.
+It runs all four phases for standard and dense SDF, then standard and dense bitmap, and repeats.
+Each phase runs for eight active seconds after warm-up, with tap advancing and Back quitting.
+The rich-text phase prewarms 480 deterministic updates and replays those inputs. The statistics panel
+shows the device model, SDL GPU name, and FPS calculated from timestamps after successful vsynced
+present calls. CPU times measure app-thread execution, including drawer work and excluding fence
+and vsync blocking and panel layout. Allocation and upload counts include the live panel.
+Backgrounding clears the presentation interval and preserves accumulated active time.
+
+`adb logcat -v raw -s GabKitStress` shows each completed phase's benchmark row and the full Markdown
+table after each cycle. A phase skipped before measurement has dashes in its row.
+
 ### Android emulator smoke
 
 From `host/tests/consumer`:

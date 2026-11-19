@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const host = @import("gk_host");
 const api = host.ui.text_api;
 const sdl = host.sdl;
@@ -33,8 +34,8 @@ pub const TextTimer = struct {
 
     fn layout(ptr: *anyopaque, req: *const api.Request) api.Error!api.Layout {
         const timer = get(ptr);
-        const now = sdl.SDL_GetTicksNS();
-        defer timer.ns += sdl.SDL_GetTicksNS() - now;
+        const now = cpuTime();
+        defer timer.ns += cpuTime() - now;
         timer.calls += 1;
         return timer.engine.layout(req);
     }
@@ -144,3 +145,77 @@ pub fn summarize(samples: []const Times, scratch: []u64) [5]Quantiles {
 pub fn ms(ns: u64) f64 {
     return @as(f64, @floatFromInt(ns)) / 1_000_000;
 }
+
+pub fn cpuTime() u64 {
+    if (!builtin.abi.isAndroid()) return sdl.SDL_GetTicksNS();
+    // The window's vsync and staging fences can block inside the drawer.
+    var time: std.c.timespec = undefined;
+    if (std.c.clock_gettime(.THREAD_CPUTIME_ID, &time) != 0) @panic("Cannot read thread CPU time");
+    return @as(u64, @intCast(time.sec)) * std.time.ns_per_s + @as(u64, @intCast(time.nsec));
+}
+
+pub const Sample = struct {
+    times: Times,
+    presented_at: u64,
+    glyphs: usize,
+    draw_calls: usize,
+    shape_calls: usize,
+    uploads: usize,
+    upload_bytes: usize,
+    pages: usize,
+    allocations: [4]Allocation,
+
+    pub fn matchesScene(sample: Sample, replay: Sample) bool {
+        return sample.glyphs == replay.glyphs and sample.draw_calls == replay.draw_calls and
+            sample.shape_calls == replay.shape_calls and sample.uploads == replay.uploads and
+            sample.upload_bytes == replay.upload_bytes and sample.pages == replay.pages;
+    }
+};
+
+pub fn addAllocations(out: *[4]Allocation, values: [4]Allocation) void {
+    for (out, values) |*total, value| {
+        total.calls += value.calls;
+        total.bytes += value.bytes;
+    }
+}
+
+pub const table_header = "| Phase | CPU frame | Update + layout | Shaping | Emit | Drawer | Glyph range | Max draws/frame | Layout calls | Uploads / bytes | Peak pages | UI alloc | Text alloc | Drawer alloc | SDL alloc |";
+pub const table_separator = "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |";
+
+pub const Totals = struct {
+    min_glyphs: ?usize = null,
+    max_glyphs: usize = 0,
+    max_draws: usize = 0,
+    shape_calls: usize = 0,
+    uploads: usize = 0,
+    upload_bytes: usize = 0,
+    pages: usize = 0,
+    allocs: [4]Allocation = @splat(.{}),
+
+    pub fn add(t: *Totals, sample: Sample) void {
+        t.min_glyphs = @min(t.min_glyphs orelse sample.glyphs, sample.glyphs);
+        t.max_glyphs = @max(t.max_glyphs, sample.glyphs);
+        t.max_draws = @max(t.max_draws, sample.draw_calls);
+        t.shape_calls += sample.shape_calls;
+        t.uploads += sample.uploads;
+        t.upload_bytes += sample.upload_bytes;
+        t.pages = @max(t.pages, sample.pages);
+        addAllocations(&t.allocs, sample.allocations);
+    }
+
+    pub fn format(t: Totals, buf: []u8, name: []const u8, quantiles: [5]Quantiles) ![:0]const u8 {
+        var writer = std.Io.Writer.fixed(buf);
+        try writer.print("| {s} |", .{name});
+        if (t.min_glyphs) |min_glyphs| {
+            for (quantiles) |q| try writer.print(" {d:.3}/{d:.3}/{d:.3} |", .{ q.median, q.p95, q.max });
+            try writer.print(" {d}-{d} | {d} | {d} | {d}/{d} | {d} |", .{
+                min_glyphs, t.max_glyphs, t.max_draws, t.shape_calls, t.uploads, t.upload_bytes, t.pages,
+            });
+            for (t.allocs) |a| try writer.print(" {d}/{d} |", .{ a.calls, a.bytes });
+        } else {
+            for (0..14) |_| try writer.writeAll(" - |");
+        }
+        try writer.writeByte(0);
+        return writer.buffered()[0 .. writer.end - 1 :0];
+    }
+};
