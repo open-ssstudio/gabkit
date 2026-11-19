@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Bakes screens of snkrx's Gum project with gum-bake, from a private copy (snkrx is read-only here).
-# Usage: gum/scripts/snkrx-bake.sh [--out DIR] [Root ...]     (default: Home; a root is a screen/component name or a `Prefix/`)
+# Usage: gum/scripts/snkrx-bake.sh [--out DIR [--cs-namespace NS]] [Root ...]  (default: Home; a root is a name or a `Prefix/`)
 # --out DIR (or SNKRX_OUT) exports the bakes, their .deps files and referenced FontCache PNGs.
+# --cs-namespace NS (or SNKRX_CS_NAMESPACE) also exports typed C# bindings for each named root.
 # Env:   SNKRX_SRC  snkrx's `src` folder (default ~/ws/snkrx-inspr/src)
 #        RESSS_REPO resss02 checkout whose tools/gum.sh runs gumcli (default ~/ws/idle-001)
 #        SNKRX_TEXT_SCALES  space-separated text scales k (e.g. "2 3"): also generates the FontCache pages at
@@ -41,6 +42,7 @@ bake="$here/zig-out/bin/gum-bake"
 [ -x "$bake" ] || { echo "build first: (cd $here && zig build -Doptimize=ReleaseSafe)" >&2; exit 2; }
 [ -f "$src/Snapback.Game/Gum/Snapback.gumx" ] || { echo "no Snapback.gumx under $src" >&2; exit 2; }
 export_dir="${SNKRX_OUT:-}"
+cs_namespace="${SNKRX_CS_NAMESPACE:-}"
 roots=()
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -49,12 +51,23 @@ while [ "$#" -gt 0 ]; do
       export_dir="$2"
       shift
       ;;
+    --cs-namespace)
+      [ "$#" -ge 2 ] && [ -n "$2" ] && [[ "$2" != --* ]] || { echo "--cs-namespace needs a namespace" >&2; exit 2; }
+      cs_namespace="$2"
+      shift
+      ;;
     --*) echo "unknown option: $1" >&2; exit 2 ;;
     *) roots+=("$1") ;;
   esac
   shift
 done
 [ "${#roots[@]}" -gt 0 ] || roots=(Home)
+if [ -n "$cs_namespace" ]; then
+  [ -n "$export_dir" ] || { echo "--cs-namespace needs --out or SNKRX_OUT" >&2; exit 2; }
+  for root in "${roots[@]}"; do
+    [[ "$root" != */ ]] || { echo "--cs-namespace needs named roots, got prefix: $root" >&2; exit 2; }
+  done
+fi
 
 fonts="$art/snkrx-fonts"
 output="$art/snkrx"
@@ -142,12 +155,15 @@ for root in "${roots[@]}"; do
   echo "== $root"
   deps_args=()
   [ -z "$export_dir" ] || deps_args=(--deps "${out%.bin}.deps")
-  if ! "$bake" "$proj/Snapback.gumx" "$out" --root "$root" "${text_scale_args[@]}" "${texture_args[@]}" "${deps_args[@]}"; then
+  cs_args=()
+  [ -z "$cs_namespace" ] || cs_args=(--emit-cs "$cs_namespace" "${out%.bin}Nodes.g.cs")
+  if ! "$bake" "$proj/Snapback.gumx" "$out" --root "$root" "${text_scale_args[@]}" "${texture_args[@]}" "${deps_args[@]}" "${cs_args[@]}"; then
     status=1
     continue
   fi
   [ -n "$export_dir" ] || continue
   echo "wrote ${out%.bin}.deps"
+  [ -z "$cs_namespace" ] || echo "wrote ${out%.bin}Nodes.g.cs"
   if ! "$bake" "$out" --list-textures > "$scratch/textures"; then
     status=1
     continue

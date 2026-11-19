@@ -12,6 +12,7 @@ pub const emit = @import("emit.zig");
 pub const hit = @import("hit.zig");
 pub const controls = @import("controls/root.zig");
 pub const bake = @import("bake.zig");
+pub const cs_bindings = @import("cs_bindings.zig");
 pub const dump = @import("dump.zig");
 pub const twin = @import("twin.zig");
 pub const text_cache = @import("text_cache.zig");

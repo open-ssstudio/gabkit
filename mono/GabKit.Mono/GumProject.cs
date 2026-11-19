@@ -14,10 +14,11 @@ public sealed unsafe class GumProject : IDisposable
     readonly string[] texturePaths;
     int liveTrees;
 
-    GumProject(GumRuntime runtime, ulong handle, Texture2D[] textures, string[] paths)
+    GumProject(GumRuntime runtime, ulong handle, ulong contentHash, Texture2D[] textures, string[] paths)
     {
         this.runtime = runtime;
         this.handle = handle;
+        ContentHash = contentHash;
         this.textures = textures;
         texturePaths = paths;
     }
@@ -36,6 +37,8 @@ public sealed unsafe class GumProject : IDisposable
             runtime.Check(GabKitNative.gk_gum_project_load(runtime.Ptr, bp, (nuint)bake.Length, &h), "gum project load");
         try
         {
+            ulong hash = 0;
+            runtime.Check(GabKitNative.gk_gum_project_content_hash(runtime.Ptr, h, &hash), "gum project content hash");
             uint count = 0;
             runtime.Check(GabKitNative.gk_gum_project_texture_count(runtime.Ptr, h, &count), "gum texture count");
             textures = new Texture2D[count];
@@ -51,7 +54,7 @@ public sealed unsafe class GumProject : IDisposable
                     throw new InvalidOperationException($"texture {path} is {tex.Width}x{tex.Height}, the bake expects {info.w}x{info.h}");
                 paths[i] = path;
             }
-            return new GumProject(runtime, h, textures, paths);
+            return new GumProject(runtime, h, hash, textures, paths);
         }
         catch
         {
@@ -64,6 +67,9 @@ public sealed unsafe class GumProject : IDisposable
     }
 
     public int TextureCount => textures.Length;
+
+    /// <summary>The seed-zero xxHash3-64 of the exact loaded bake bytes.</summary>
+    public ulong ContentHash { get; }
 
     /// <summary>The path (relative to the project directory) of texture <paramref name="index"/>, as the bake records it.</summary>
     public string TexturePath(int index) => texturePaths[index];
@@ -91,10 +97,16 @@ public sealed unsafe class GumProject : IDisposable
         try
         {
             int n = Encoding.UTF8.GetBytes(name, nb);
+            string element = name.ToString();
             ulong t = 0;
             fixed (byte* np = nb)
                 runtime.Check(GabKitNative.gk_gum_tree_create(runtime.Ptr, Handle, np, (nuint)n, &t), "gum tree create");
-            return new GumTree(this, t);
+            try { return new GumTree(this, t, element); }
+            catch
+            {
+                GabKitNative.gk_gum_tree_destroy(runtime.Ptr, t);
+                throw;
+            }
         }
         finally { Utf8.Return(rented); }
     }

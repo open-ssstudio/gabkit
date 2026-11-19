@@ -1,6 +1,6 @@
 //! A small Gum project for the ABI tests and the C# smoke test: one screen `S` with a 50x20 container `Btn` at
-//! (10, 10) that takes events, an "AB" text, a sprite and a nine-slice. `main` writes its bake to argv[1]
-//! (`zig build gum-fixture`).
+//! (10, 10) that takes events, an "AB" text, a sprite and a nine-slice. `main` writes that bake and the
+//! texture-free bindings bake to argv[1] and argv[2] (`zig build gum-fixture`).
 
 const std = @import("std");
 const gum = @import("gk_gum");
@@ -25,12 +25,34 @@ pub fn build(fx: *Fixture) !void {
     });
 }
 
+/// Texture-free fixture that exercises component paths independently of layout parenting.
+pub const bindings_data: gum.data.Data = .{ .elements = &.{
+    .{ .name = "Container", .kind = .container },
+    .{ .name = "Card", .kind = .component, .base = 0, .instances = &.{
+        .{ .name = "Label", .base = 0 },
+    } },
+    .{
+        .name = "Bindings",
+        .kind = .screen,
+        .instances = &.{ .{ .name = "Card", .base = 1 }, .{ .name = "Play", .base = 0 } },
+        .default = .{ .vars = &.{
+            .{ .inst = "Play", .name = "Parent", .prop = .Parent, .value = vs("Card") },
+            .{ .inst = "Play", .name = "Width", .prop = .Width, .value = vf(25) },
+            .{ .inst = "Card", .name = "Width", .prop = .Width, .value = vf(60) },
+        } },
+    },
+    .{ .name = "Small", .kind = .screen },
+} };
+
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
-    if (args.len != 2) return error.InvalidArguments;
+    if (args.len != 3) return error.InvalidArguments;
     var fx = Fixture.init(arena);
     try build(&fx);
     const bytes = try gum.data.write(arena, &fx.d);
-    try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = args[1], .data = bytes });
+    const cwd = std.Io.Dir.cwd();
+    try cwd.writeFile(init.io, .{ .sub_path = args[1], .data = bytes });
+    const bindings_bytes = try gum.data.write(arena, &bindings_data);
+    try cwd.writeFile(init.io, .{ .sub_path = args[2], .data = bindings_bytes });
 }

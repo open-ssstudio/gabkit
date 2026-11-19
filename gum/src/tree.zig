@@ -96,6 +96,8 @@ pub const PaintTransform = struct {
 
 pub const Node = struct {
     name: []const u8,
+    /// Index assigned by `Tree.indexNodes`.
+    id: u32 = 0,
     elem: u32,
     kind: data.Kind,
     is_screen: bool = false,
@@ -223,6 +225,23 @@ pub const Tree = struct {
         t.root = try t.instantiate(ei, d.elements[ei].name); // the baked name: `element` is the caller's
         try t.paint_dirty.ensureTotalCapacity(gpa, @min(t.nodes, max_dirty));
         return t;
+    }
+
+    /// Assigns stable ids in instance-path order, including root 0. Layout parenting can change independently.
+    /// The caller owns the returned table, indexed by id.
+    pub fn indexNodes(t: *Tree, allocator: Allocator) Allocator.Error![]*Node {
+        const table = try allocator.alloc(*Node, t.nodes);
+        var next: u32 = 0;
+        indexNode(t.root, table, &next);
+        std.debug.assert(next == t.nodes); // every instantiated node is in its parent's `insts`
+        return table;
+    }
+
+    fn indexNode(n: *Node, table: []*Node, next: *u32) void {
+        n.id = next.*;
+        table[next.*] = n;
+        next.* += 1;
+        for (n.insts) |inst| indexNode(inst, table, next);
     }
 
     /// Fills `font_sizes` from the baked font names (`FontCache/Font<size><rest>.fnt`). A name without a numeric size

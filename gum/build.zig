@@ -23,7 +23,8 @@ pub fn build(b: *std.Build) void {
 
     const test_all = b.step("test", "Run all gum tests");
     const core_test = b.addRunArtifact(b.addTest(.{ .root_module = core }));
-    b.step("test-core", "Run gum core tests").dependOn(&core_test.step);
+    const test_core = b.step("test-core", "Run gum core tests");
+    test_core.dependOn(&core_test.step);
     test_all.dependOn(&core_test.step);
 
     const bake = b.addExecutable(.{
@@ -60,6 +61,7 @@ pub fn build(b: *std.Build) void {
     b.step("bench", "Run gum-bench: per-change layout and emit cost (always ReleaseFast)").dependOn(&bench_run.step);
 
     const bake_test = b.addRunArtifact(b.addTest(.{ .root_module = bake.root_module }));
+    test_core.dependOn(&bake_test.step);
     test_all.dependOn(&bake_test.step);
 
     // ── raylib renderer (owned by the gum-render work unit) ─────────────────────────────────

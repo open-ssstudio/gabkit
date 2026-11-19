@@ -32,6 +32,11 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+/// xxHash3-64 (seed 0) of the exact bytes of a bake.
+pub fn contentHash(bytes: []const u8) u64 {
+    return @import("gk_hash").XxHash3.hash(0, bytes);
+}
+
 pub const magic = "GUMB";
 pub const version: u32 = 1;
 

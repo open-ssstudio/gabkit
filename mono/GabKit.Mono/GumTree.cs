@@ -10,6 +10,9 @@ public readonly struct GumNode : IEquatable<GumNode>
     internal GumNode(uint id) => Id = id;
 
     public static GumNode Root => default;
+
+    /// <summary>Creates a node from a baked id for generated bindings. Validate the binding against its tree first.</summary>
+    public static GumNode FromId(uint id) => new(id);
     public bool Equals(GumNode other) => Id == other.Id;
     public override bool Equals(object? obj) => obj is GumNode n && Equals(n);
     public override int GetHashCode() => (int)Id;
@@ -29,14 +32,16 @@ public sealed unsafe class GumTree : IDisposable
     gk_gum_cmd* cmds;
     int cmdCount;
 
-    internal GumTree(GumProject project, ulong handle)
+    internal GumTree(GumProject project, ulong handle, string element)
     {
         this.project = project;
         this.handle = handle;
+        Element = element;
         project.TreeCreated();
     }
 
     public GumProject Project => project;
+    internal string Element { get; }
     GumRuntime Rt => project.Runtime;
 
     ulong Handle
@@ -49,6 +54,17 @@ public sealed unsafe class GumTree : IDisposable
     }
 
     public GumNode Root => GumNode.Root;
+
+    /// <summary>The number of nodes, including the root at id 0.</summary>
+    public uint NodeCount
+    {
+        get
+        {
+            uint count = 0;
+            Rt.Check(GabKitNative.gk_gum_tree_node_count(Rt.Ptr, Handle, &count), "gum tree node count");
+            return count;
+        }
+    }
 
     /// <summary>The node at a path of instance names ("Title", "Card.Icon"); throws when there is none.</summary>
     public GumNode Find(ReadOnlySpan<char> path)

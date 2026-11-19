@@ -1,5 +1,5 @@
 <Project Sdk="Microsoft.NET.Sdk">
-  <!-- Calls the real libgabkit through the generated GabKit.g.cs. No NuGet packages. -->
+  <!-- Calls the real libgabkit through the generated GabKit.g.cs and GabKit.Mono. -->
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <!-- The one place the target framework lives: bump to net11.0 when the SDK has it. -->
@@ -11,13 +11,15 @@
     <UseAppHost>false</UseAppHost>
     <GabKitBindings Condition="'$(GabKitBindings)' == ''">$(MSBuildThisFileDirectory)../../zig-out/bindings</GabKitBindings>
     <GabKitFixture Condition="'$(GabKitFixture)' == ''">$(MSBuildThisFileDirectory)../../zig-out/gum-fixture.bin</GabKitFixture>
+    <GabKitTypedFixtureDir>$(MSBuildThisFileDirectory)../../zig-out</GabKitTypedFixtureDir>
     <GabKitLib Condition="'$(GabKitLib)' == ''">$(MSBuildThisFileDirectory)../../zig-out/lib</GabKitLib>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="$(GabKitBindings)/GabKit.g.cs" Link="GabKit.g.cs" />
-    <!-- Next to the dll, where the default native probing finds `libgabkit.so`. -->
-    <None Include="$(GabKitLib)/libgabkit.so" Link="libgabkit.so" CopyToOutputDirectory="PreserveNewest" Condition="Exists('$(GabKitLib)/libgabkit.so')" />
+    <ProjectReference Include="../../mono/GabKit.Mono/GabKit.Mono.csproj" />
+    <PackageReference Include="MonoGame.Framework.DesktopGL" Version="3.8.6" />
     <!-- `zig build gum-fixture` writes the Gum fixture bake the Gum smoke check loads. -->
     <None Include="$(GabKitFixture)" Link="gum-fixture.bin" CopyToOutputDirectory="PreserveNewest" Condition="Exists('$(GabKitFixture)')" />
+    <Compile Include="$(GabKitTypedFixtureDir)/BindingsNodes.g.cs" Link="BindingsNodes.g.cs" />
+    <None Include="$(GabKitTypedFixtureDir)/gum-bindings-fixture.bin" Link="gum-bindings-fixture.bin" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

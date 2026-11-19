@@ -2,9 +2,8 @@
 //!
 //! The model (docs/gum-runtime.md): a *project* is the decoded bake (`gum.data.Data`); a *tree* is one live
 //! instance of a screen or component of it, with its own layout and draw-list cache. Both are `u64` handles of
-//! the runtime (core.zig). A node is a `u32` id into a per-tree table, not a handle: id 0 is the tree root, other
-//! ids come from `gk_gum_tree_find` and `gk_gum_hit_test` (appended on first use, deduplicated, never recycled)
-//! and live as long as the tree.
+//! the runtime (core.zig). A node is a `u32` id into a per-tree table, not a handle: id 0 is the tree root. All ids
+//! are assigned in instance declaration order (depth-first) at creation and live as long as the tree.
 //!
 //! Lifetimes: a project must outlive its trees. `gk_gum_project_destroy` refuses (`invalid_argument`, nothing
 //! freed) while trees of it are live; at runtime teardown every handle is destroyed in any order, so the project
@@ -78,6 +77,7 @@ const Project = struct {
     gpa: std.mem.Allocator,
     arena: std.heap.ArenaAllocator,
     data: gum.data.Data = .{},
+    content_hash: u64 = 0,
     /// 1 for the project handle plus one per live tree.
     refs: u32 = 1,
 
@@ -94,9 +94,7 @@ const TreeBox = struct {
     project: *Project,
     tree: *gum.tree.Tree,
     cache: gum.emit.Cache,
-    /// Node table: index = node id; 0 is the root. `ids` is the reverse lookup.
-    nodes: std.ArrayList(*Node) = .empty,
-    ids: std.AutoHashMapUnmanaged(*Node, u32) = .empty,
+    nodes: []*Node,
     cmds: std.ArrayList(gk_gum_cmd) = .empty,
     /// Project texture index of each texture id of the flattened list.
     tex_map: std.ArrayList(u32) = .empty,
@@ -105,15 +103,6 @@ const TreeBox = struct {
     canvas_h: f32,
     /// True once a draw has produced a list (node command ranges are valid).
     drawn: bool = false,
-
-    fn register(tb: *TreeBox, n: *Node) error{OutOfMemory}!u32 {
-        if (tb.ids.get(n)) |id| return id;
-        const id: u32 = @intCast(tb.nodes.items.len);
-        try tb.nodes.append(tb.gpa, n);
-        errdefer _ = tb.nodes.pop();
-        try tb.ids.put(tb.gpa, n, id);
-        return id;
-    }
 };
 
 fn destroyProject(_: std.mem.Allocator, p: *anyopaque) void {
@@ -125,8 +114,7 @@ fn destroyTree(_: std.mem.Allocator, p: *anyopaque) void {
     const gpa = tb.gpa;
     tb.cmds.deinit(gpa);
     tb.tex_map.deinit(gpa);
-    tb.ids.deinit(gpa);
-    tb.nodes.deinit(gpa);
+    gpa.free(tb.nodes);
     tb.cache.deinit();
     tb.tree.deinit();
     tb.project.unref();
@@ -175,6 +163,7 @@ pub export fn gk_gum_project_load(rt: ?*gk_runtime, bytes_ptr: ?[*]const u8, len
         if (err == error.OutOfMemory) return core.oom(rt);
         return core.fail(rt, .invalid_argument, "not a valid Gum bake: {s}", .{@errorName(err)});
     };
+    p.content_hash = gum.data.contentHash(bytes);
     return core.handlePublish(r, rt, .gum_project, p, destroyProject, out);
 }
 
@@ -184,6 +173,14 @@ pub export fn gk_gum_project_destroy(rt: ?*gk_runtime, project: u64) gk_status {
     const p = projectOf(rt, project) orelse return .stale_handle;
     if (p.refs > 1) return core.fail(rt, .invalid_argument, "project still has {d} live tree(s)", .{p.refs - 1});
     return core.handleDestroy(rt, .gum_project, project);
+}
+
+/// xxHash3-64 (seed 0) of the exact bake bytes passed to `gk_gum_project_load`.
+pub export fn gk_gum_project_content_hash(rt: ?*gk_runtime, project: u64, out_hash: ?*u64) gk_status {
+    const out = out_hash orelse return core.nullArg(rt, "out_hash");
+    const p = projectOf(rt, project) orelse return .stale_handle;
+    out.* = p.content_hash;
+    return .ok;
 }
 
 /// Number of textures the project's draw lists can name (`gk_gum_cmd.texture` is below it).
@@ -208,7 +205,8 @@ pub export fn gk_gum_project_texture(rt: ?*gk_runtime, project: u64, index: u32,
 // ---- tree -----------------------------------------------------------------------------------------------------------
 
 /// Instantiates the screen or component `name` of the project. `not_found` for an unknown element name. The
-/// project cannot be destroyed until the tree is. `out_handle` is 0 on failure.
+/// project cannot be destroyed until the tree is. Node ids are assigned depth-first in instance declaration order,
+/// with root 0. `out_handle` is 0 on failure.
 pub export fn gk_gum_tree_create(rt: ?*gk_runtime, project: u64, name_ptr: ?[*]const u8, name_len: usize, out_handle: ?*u64) gk_status {
     const out = out_handle orelse return core.nullArg(rt, "out_handle");
     out.* = 0;
@@ -220,26 +218,35 @@ pub export fn gk_gum_tree_create(rt: ?*gk_runtime, project: u64, name_ptr: ?[*]c
         tree.deinit();
         return core.oom(rt);
     };
+    const nodes = tree.indexNodes(r.allocator) catch {
+        r.allocator.destroy(tb);
+        tree.deinit();
+        return core.oom(rt);
+    };
     tb.* = .{
         .gpa = r.allocator,
         .project = p,
         .tree = tree,
+        .nodes = nodes,
         .cache = .init(r.allocator),
         .canvas_w = p.data.canvas_w,
         .canvas_h = p.data.canvas_h,
     };
     p.refs += 1;
-    // From here `destroyTree` owns everything (it also drops the project reference, on success or failure).
-    _ = tb.register(tree.root) catch {
-        destroyTree(r.allocator, tb);
-        return core.oom(rt);
-    };
     return core.handlePublish(r, rt, .gum_tree, tb, destroyTree, out);
 }
 
 /// Destroys the tree and invalidates its command buffer and node ids. `stale_handle` when already gone.
 pub export fn gk_gum_tree_destroy(rt: ?*gk_runtime, tree: u64) gk_status {
     return core.handleDestroy(rt, .gum_tree, tree);
+}
+
+/// Number of nodes, including the root. All ids in `[0, out_count)` are valid from tree creation.
+pub export fn gk_gum_tree_node_count(rt: ?*gk_runtime, tree: u64, out_count: ?*u32) gk_status {
+    const out = out_count orelse return core.nullArg(rt, "out_count");
+    const tb = treeOf(rt, tree) orelse return .stale_handle;
+    out.* = @intCast(tb.nodes.len);
+    return .ok;
 }
 
 fn failScale(rt: ?*gk_runtime, what: []const u8, v: f32) gk_status {
@@ -284,7 +291,7 @@ pub export fn gk_gum_tree_find(rt: ?*gk_runtime, tree: u64, path_ptr: ?[*]const 
     const tb = treeOf(rt, tree) orelse return .stale_handle;
     const path = str(rt, path_ptr, path_len, "path_ptr") orelse return .invalid_argument;
     const n = tb.tree.find(path) orelse return core.fail(rt, .not_found, "no instance at path `{s}`", .{path});
-    out.* = tb.register(n) catch return core.oom(rt);
+    out.* = n.id;
     return .ok;
 }
 
@@ -292,8 +299,8 @@ const Target = struct { tb: *TreeBox, n: *Node };
 
 fn resolve(rt: ?*gk_runtime, tree: u64, node: u32, out: *Target) gk_status {
     const tb = treeOf(rt, tree) orelse return .stale_handle;
-    if (node >= tb.nodes.items.len) return core.fail(rt, .invalid_argument, "unknown node id {d}", .{node});
-    out.* = .{ .tb = tb, .n = tb.nodes.items[node] };
+    if (node >= tb.nodes.len) return core.fail(rt, .invalid_argument, "unknown node id {d}", .{node});
+    out.* = .{ .tb = tb, .n = tb.nodes[node] };
     return .ok;
 }
 
@@ -466,15 +473,15 @@ fn layoutFor(rt: ?*gk_runtime, tb: *TreeBox) gk_status {
     return .ok;
 }
 
-/// The node that handles a pointer at canvas point (`x`, `y`): the topmost visible node with events. Registers it
-/// in the node table. `not_found` when nothing handles the point.
+/// The node that handles a pointer at canvas point (`x`, `y`): the topmost visible node with events.
+/// `not_found` when nothing handles the point.
 pub export fn gk_gum_hit_test(rt: ?*gk_runtime, tree: u64, x: f32, y: f32, out_node: ?*u32) gk_status {
     const out = out_node orelse return core.nullArg(rt, "out_node");
     const tb = treeOf(rt, tree) orelse return .stale_handle;
     const st = layoutFor(rt, tb);
     if (st != .ok) return st;
     const n = gum.hit.hitTest(tb.tree.root, x, y) orelse return .not_found;
-    out.* = tb.register(n) catch return core.oom(rt);
+    out.* = n.id;
     return .ok;
 }
 
@@ -515,10 +522,12 @@ pub const meta = struct {
     pub const params = .{
         .gk_gum_project_load = .{ "rt", "bytes_ptr", "len", "out_handle" },
         .gk_gum_project_destroy = .{ "rt", "project" },
+        .gk_gum_project_content_hash = .{ "rt", "project", "out_hash" },
         .gk_gum_project_texture_count = .{ "rt", "project", "out_count" },
         .gk_gum_project_texture = .{ "rt", "project", "index", "out" },
         .gk_gum_tree_create = .{ "rt", "project", "name_ptr", "name_len", "out_handle" },
         .gk_gum_tree_destroy = .{ "rt", "tree" },
+        .gk_gum_tree_node_count = .{ "rt", "tree", "out_count" },
         .gk_gum_tree_set_text_scale = .{ "rt", "tree", "k" },
         .gk_gum_tree_set_zoom = .{ "rt", "tree", "zoom" },
         .gk_gum_tree_set_paint_transform = .{ "rt", "tree", "node", "sx", "sy", "dx", "dy", "px", "py" },
@@ -537,10 +546,12 @@ pub const meta = struct {
     pub const docs = .{
         .gk_gum_project_load = "Decodes a Gum bake (gum-bake output) into a project; the bytes are read during the call only. `invalid_argument` (with detail) for bytes that are not a valid bake of this runtime's format. `out_handle` is 0 on failure.",
         .gk_gum_project_destroy = "`invalid_argument` (and the project stays valid) while trees created from it are live; `stale_handle` for a destroyed or unknown handle.",
+        .gk_gum_project_content_hash = "xxHash3-64 (seed 0) of the exact bake bytes passed to `gk_gum_project_load`.",
         .gk_gum_project_texture_count = "Number of textures the project's draw lists can name (`gk_gum_cmd.texture` is below it).",
         .gk_gum_project_texture = "Texture `index` of the table: path (relative to the project directory) and pixel size. `invalid_argument` when `index` is out of range.",
-        .gk_gum_tree_create = "Instantiates the screen or component `name` of the project. `not_found` for an unknown element name. The project cannot be destroyed until the tree is. `out_handle` is 0 on failure.",
+        .gk_gum_tree_create = "Instantiates the screen or component `name` of the project. `not_found` for an unknown element name. The project cannot be destroyed until the tree is. Node ids are assigned depth-first in instance declaration order, with root 0. `out_handle` is 0 on failure.",
         .gk_gum_tree_destroy = "Destroys the tree and invalidates its command buffer and node ids. `stale_handle` when already gone.",
+        .gk_gum_tree_node_count = "Number of nodes, including the root. All ids in `[0, out_count)` are valid from tree creation.",
         .gk_gum_tree_set_text_scale = "Gum text oversampling: raster text at `k` (the camera zoom, as Gum's `UseFontOversampling` sees it). A text then draws from the FontCache page of size `FontSize * max(1, FontScale * k)` when the bake holds it, else from the smallest baked page of the same font variant above that size (compensated by `FontSize / page size`), else from its regular page; laid out as before. 1 is off. A change re-emits; the same value is not a change. `invalid_argument` for a value that is not finite and positive.",
         .gk_gum_tree_set_zoom = "The camera zoom the host draws the list at (screen pixels per canvas pixel). Glyph positions snap to the screen pixel grid at this zoom, as Gum's does. 1 by default. A change re-emits; the same value is not a change. `invalid_argument` for a value that is not finite and positive.",
         .gk_gum_tree_set_paint_transform = "Sets the node subtree's paint scale about a fractional pivot (0.5, 0.5 is its laid-out centre), then adds a canvas-space offset. Layout, hit testing and command ranges are unchanged. All values must be finite and scales must be positive.",
@@ -552,7 +563,7 @@ pub const meta = struct {
         .gk_gum_set_state = "Applies state `state` of category `category` to the node (empty category: an uncategorized state). `not_found` for an unknown category or state.",
         .gk_gum_set_enabled = "Gum Forms `IsEnabled`: sets the node's enabled flag and applies its behaviours' Enabled/Disabled states.",
         .gk_gum_tree_draw = "Lays out (when anything changed) and returns the draw list in paint order, as `gk_gum_cmd`s. `changed` is 0 when nothing changed since the previous draw at the same canvas size, in which case the buffer is the previous one. The buffer is valid until the next draw, set or destroy of the tree. `invalid_argument` for a canvas size that is not finite and positive. `out` is zeroed on failure.",
-        .gk_gum_hit_test = "The node that handles a pointer at canvas point (`x`, `y`): the topmost visible node with events. Registers it in the node table. `not_found` when nothing handles the point.",
+        .gk_gum_hit_test = "The node that handles a pointer at canvas point (`x`, `y`): the topmost visible node with events. `not_found` when nothing handles the point.",
         .gk_gum_node_rect = "The node's absolute rectangle in canvas pixels (`width`/`height` are its size).",
         .gk_gum_node_cmd_range = "The command range `[begin, end)` of the last drawn list that the node's subtree produced (itself, its scissor push/pop, its descendants), in paint order; `begin == end` for a hidden or empty node. A draw reporting `changed == 0` keeps the previous ranges. `invalid_argument` when the tree has never been drawn or the node id is unknown. Both outputs are zeroed on failure.",
     };
@@ -821,4 +832,62 @@ test "node command range: invalid before a draw, per-node slices of the list, em
     _ = try l.draw();
     try expectOk(gk_gum_node_cmd_range(l.rt, l.tree, spr, &b, &e));
     try std.testing.expectEqual(b, e);
+}
+
+test "generated binding ids match ABI find for both fixture bakes" {
+    const allocator = std.testing.allocator;
+    const plain = try fixtureBytes();
+    defer allocator.free(plain);
+    const nested = try gum.data.write(allocator, &fixture.bindings_data);
+    defer allocator.free(nested);
+
+    const Member = struct { path: []const u8, field: []const u8 };
+    const Case = struct { bytes: []const u8, element: []const u8, members: []const Member };
+    const cases: []const Case = &.{
+        .{ .bytes = plain, .element = "S", .members = &.{
+            .{ .path = "Btn", .field = "Btn" },
+            .{ .path = "T1", .field = "T1" },
+            .{ .path = "Spr", .field = "Spr" },
+            .{ .path = "NS", .field = "NS" },
+        } },
+        .{ .bytes = nested, .element = "Bindings", .members = &.{
+            .{ .path = "Card", .field = "Node" },
+            .{ .path = "Card.Label", .field = "Label" },
+            .{ .path = "Play", .field = "Play" },
+        } },
+    };
+    for (cases) |case| {
+        const rt = core.gk_runtime_create(null).?;
+        defer core.gk_runtime_destroy(rt);
+        var project: u64 = 0;
+        var tree: u64 = 0;
+        try expectOk(gk_gum_project_load(rt, case.bytes.ptr, case.bytes.len, &project));
+        try expectOk(gk_gum_tree_create(rt, project, case.element.ptr, case.element.len, &tree));
+
+        var hash: u64 = 0;
+        try expectOk(gk_gum_project_content_hash(rt, project, &hash));
+        try std.testing.expectEqual(std.hash.XxHash3.hash(0, case.bytes), hash);
+        var count: u32 = 0;
+        try expectOk(gk_gum_tree_node_count(rt, tree, &count));
+        try std.testing.expectEqual(case.members.len + 1, count);
+        var id: u32 = 0;
+        try expectOk(gk_gum_tree_find(rt, tree, null, 0, &id));
+        try std.testing.expectEqual(@as(u32, 0), id);
+
+        var generated: std.Io.Writer.Allocating = .init(allocator);
+        defer generated.deinit();
+        var diagnostic = std.Io.Writer.failing;
+        try gum.cs_bindings.generate(allocator, case.bytes, case.element, "Test", &generated.writer, &diagnostic);
+        // Look up nodes in reverse declaration order, including a reparented instance in the nested fixture.
+        var i = case.members.len;
+        while (i > 0) {
+            i -= 1;
+            const member = case.members[i];
+            try expectOk(gk_gum_tree_find(rt, tree, member.path.ptr, member.path.len, &id));
+            try std.testing.expectEqual(i + 1, id);
+            var buf: [128]u8 = undefined;
+            const assignment = try std.fmt.bufPrint(&buf, "this.{s} = global::GabKit.Mono.GumNode.FromId({d}u);", .{ member.field, id });
+            try std.testing.expect(std.mem.indexOf(u8, generated.written(), assignment) != null);
+        }
+    }
 }

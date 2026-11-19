@@ -157,7 +157,10 @@ pub fn build(b: *std.Build) void {
     });
     const fixture_run = b.addRunArtifact(gum_fixture);
     const fixture_bin = fixture_run.addOutputFileArg("gum-fixture.bin");
-    b.step("gum-fixture", "Write the Gum test fixture bake to zig-out/gum-fixture.bin").dependOn(&b.addInstallFile(fixture_bin, "gum-fixture.bin").step);
+    const bindings_fixture_bin = fixture_run.addOutputFileArg("gum-bindings-fixture.bin");
+    const fixture_step = b.step("gum-fixture", "Write the Gum test fixture bakes to zig-out");
+    fixture_step.dependOn(&b.addInstallFile(fixture_bin, "gum-fixture.bin").step);
+    fixture_step.dependOn(&b.addInstallFile(bindings_fixture_bin, "gum-bindings-fixture.bin").step);
 
     // Cross-compiled libraries for mobile hosts: `zig build cross` builds them all into zig-out/cross/<dir>/.
     // Optimize mode is -Dcross-optimize (default safe: ReleaseSafe keeps the runtime safety checks, so a host mistake

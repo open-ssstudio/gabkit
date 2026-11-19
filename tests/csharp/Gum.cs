@@ -1,5 +1,7 @@
 using System.Text;
 using GabKit;
+using GabKit.Mono;
+using Smoke.Ui;
 
 // Gum runtime through the generated bindings: load the fixture bake (`zig build gum-fixture`), instantiate a screen,
 // set a value, read the cached draw list through a span. The fixture screen draws glyph A, glyph B, a sprite and a
@@ -98,5 +100,54 @@ static unsafe partial class Program
         Eq(gk_status.stale_handle, GabKitNative.gk_gum_tree_draw(rt, tree, 540, 960, &f), "gum draw on a destroyed tree");
         Eq(gk_status.ok, GabKitNative.gk_gum_project_destroy(rt, project), "gum project destroy");
         GabKitNative.gk_runtime_destroy(rt);
+        GumTypedBindings();
+    }
+
+    static void GumTypedBindings()
+    {
+        var path = Path.Combine(AppContext.BaseDirectory, "gum-bindings-fixture.bin");
+        byte[] bake = File.ReadAllBytes(path);
+        using var runtime = new GumRuntime();
+        using var project = GumProject.Load(runtime, bake, _ => throw new InvalidOperationException("Unexpected fixture texture"));
+        using var tree = project.CreateTree("Bindings");
+        var nodes = new BindingsNodes(tree);
+        Eq(BindingsNodes.BakeHash, project.ContentHash, "gum binding matches the loaded bake hash");
+        Eq(BindingsNodes.NodeCount, tree.NodeCount, "gum binding includes all nodes");
+        Eq(tree.Find("Card.Label"), nodes.Card.Label, "gum binding nested node id");
+        Eq(tree.NodeRect(tree.Find("Play")), tree.NodeRect(nodes.Play), "gum binding node rect");
+        Eq(25f, tree.NodeRect(nodes.Play).Width, "gum binding node rect identifies Play");
+
+        try
+        {
+            GumBinding.Check(tree, BindingsNodes.BakeHash ^ 1, "Bindings");
+            Check(false, "gum binding rejects mismatched hash");
+        }
+        catch (InvalidOperationException ex)
+        {
+            Check(ex.Message.Contains("Bindings") &&
+                  ex.Message.Contains($"{BindingsNodes.BakeHash ^ 1:x16}") &&
+                  ex.Message.Contains($"{project.ContentHash:x16}"), "gum binding mismatch reports the element and both hashes");
+        }
+
+        using var small = project.CreateTree("Small");
+        try
+        {
+            _ = new BindingsNodes(small);
+            Check(false, "gum binding rejects too few nodes");
+        }
+        catch (InvalidOperationException ex)
+        {
+            Check(ex.Message.Contains($"requires {BindingsNodes.NodeCount} nodes"), "gum binding reports the required node count");
+        }
+
+        try
+        {
+            GumBinding.Check(tree, BindingsNodes.BakeHash, "Other", BindingsNodes.NodeCount);
+            Check(false, "gum binding rejects a different element of the same bake");
+        }
+        catch (InvalidOperationException ex)
+        {
+            Check(ex.Message.Contains("'Other'") && ex.Message.Contains("'Bindings'"), "gum binding reports the expected and actual element names");
+        }
     }
 }

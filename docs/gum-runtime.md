@@ -248,6 +248,24 @@ requested root's `.bin` and `.deps` files. It copies the FontCache PNGs listed i
 runtime-relative paths under `DIR/FontCache/`. Use an empty directory for an exact inventory. The export
 leaves existing files outside the current export in place.
 
+## Typed bindings
+
+`gum-bake Project.gumx Home.bin --root Home --emit-cs Snkrx.Ui HomeNodes.g.cs` emits a C# binding for one
+explicit root. Compile the file with a reference to GabKit.Mono and construct `new HomeNodes(tree)` for the
+matching tree. Members follow Gum's instance paths, so `home.Gifts.Label` corresponds to `Gifts.Label`. A binding
+with child fields exposes its own `GumNode` as `Node`, as in `home.Gifts.Node`. Leaf fields and `home.Root`
+are `GumNode` values.
+
+Construction checks the element name, the bake's seed-zero xxHash3-64 (`GumProject.ContentHash`) and the required
+node count before assigning ids. Regenerate the binding alongside the bake. Identifiers replace invalid C#
+characters with underscores, prefix leading digits with an underscore, and escape reserved C# keywords with `@`.
+A member-name collision fails generation. The runtime uses dots as
+path separators, so a literal dot inside an instance name cannot be addressed by `Find`; its generated member
+still uses the node id.
+
+Pass `--cs-namespace Snkrx.Ui` (or set `SNKRX_CS_NAMESPACE`) with the snkrx script's export directory to
+write a `<Root>Nodes.g.cs` beside each named root's bake.
+
 ## Controls
 
 Gum Forms behaviour reimplemented in Zig (`src/controls/`). The host feeds pointer events (down, move, up,
