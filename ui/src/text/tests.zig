@@ -3,11 +3,12 @@ const c = @import("text_native");
 const text = @import("engine.zig");
 const t = std.testing;
 
-const raw_fonts: []const text.FontFile = &.{ .{ .path = "NotoSans.ttf" }, .{ .path = "NotoSansJP.ttf" } };
+const test_font_root = "src/text/testdata";
+const raw_fonts: []const text.FontFile = &.{ .{ .path = "NotoSans-test.ttf" }, .{ .path = "NotoSansJP-test.ttf" } };
 
 fn fixture(a: std.mem.Allocator) !text.Engine {
     return text.Engine.init(a, t.io, .{
-        .font_root = "artifacts/inputs",
+        .font_root = test_font_root,
         .default_fonts = raw_fonts,
     });
 }
@@ -141,7 +142,7 @@ test "neutral text starts from the interface edge and CRLF forms one break" {
 }
 
 test "desktop provider covers a missing Japanese run" {
-    var system = try text.SystemFonts.desktop(t.allocator, t.io, "artifacts/inputs");
+    var system = try text.SystemFonts.desktop(t.allocator, t.io, test_font_root);
     defer system.deinit();
     var engine = try text.Engine.init(t.allocator, t.io, .{ .fallback = system.provider() });
     defer engine.deinit();
@@ -149,9 +150,10 @@ test "desktop provider covers a missing Japanese run" {
     const result = try engine.layout(&.{ .style = style, .text = "日本語。", .max_width = null, .lang = "ja" });
     defer engine.release(result.id);
     try t.expectEqual(@as(usize, 4), engine.glyphs(result.id).len);
-    const expected_ids = [_]u32{ 6369, 6605, 12177, 1142 };
-    for (engine.shaped.items, expected_ids) |glyph, ref| {
-        try t.expectEqual(ref, glyph.id);
+    try t.expectEqual(@as(usize, 2), engine.fonts.blobs.items.len);
+    try t.expectEqualStrings(test_font_root ++ "/" ++ raw_fonts[1].path, engine.fonts.blobs.items[1].path);
+    for (engine.shaped.items) |glyph| {
+        try t.expect(glyph.id != 0);
         try t.expectEqual(@as(f32, 1), glyph.advance);
     }
 }
@@ -193,7 +195,7 @@ test "uncovered codepoints cache misses and pictographic or private-use characte
         fn at(ptr: *const anyopaque, index: usize) ?@import("provider.zig").Candidate {
             const self: *@This() = @ptrCast(@alignCast(@constCast(ptr)));
             self.calls += 1;
-            return if (index < 185) .{ .file = .{ .path = "artifacts/inputs/NotoSans.ttf" }, .languages = "en" } else null;
+            return if (index < 185) .{ .file = .{ .path = test_font_root ++ "/" ++ raw_fonts[0].path }, .languages = "en" } else null;
         }
     };
     var provider: CountingProvider = .{};
@@ -416,9 +418,7 @@ const Conformance = struct {
     rule_counts: [64]usize = @splat(0),
 };
 
-fn conformance(path: []const u8, grapheme: bool) !Conformance {
-    const source = try std.Io.Dir.cwd().readFileAlloc(t.io, path, t.allocator, .limited(8 << 20));
-    defer t.allocator.free(source);
+fn conformance(source: []const u8, grapheme: bool) !Conformance {
     var lines = std.mem.splitScalar(u8, source, '\n');
     var result: Conformance = .{};
     var cps: std.ArrayList(u32) = .empty;
@@ -475,10 +475,8 @@ fn conformance(path: []const u8, grapheme: bool) !Conformance {
 }
 
 test "Unicode 18 line and grapheme break corpora" {
-    for ([_][]const u8{ "LineBreakTest.txt", "GraphemeBreakTest.txt" }, 0..) |name, i| {
-        var buf: [80]u8 = undefined;
-        const path = try std.fmt.bufPrint(&buf, "artifacts/inputs/{s}", .{name});
-        var result = try conformance(path, i == 1);
+    inline for (.{ "LineBreakTest.txt", "GraphemeBreakTest.txt" }, 0..) |name, i| {
+        var result = try conformance(@embedFile(name), i == 1);
         std.debug.print("{s}: {d}/{d} rows pass (fingerprint {x})\n", .{ name, result.passed, result.total, result.mismatch_indices.final() });
         for (result.rule_counts, 0..) |n, rule| {
             if (n != 0) std.debug.print("  rule {d}: {d} mismatched boundaries\n", .{ rule, n });

@@ -203,12 +203,16 @@ fn addText(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     if (!(b.option(bool, "text", "Expose the shaped text engine") orelse b.isRoot())) return null;
     const sources = TextSources.get(b) orelse return null;
     const native = textC(b, target, sources, androidSdk(b, target), false);
-    const engine = b.addModule("gk_ui_text", textOptions(b, target, optimize, contract, native.bindings));
+    _ = b.addModule("gk_ui_text", textOptions(b, target, optimize, contract, native.bindings));
     if (!b.isRoot()) return null;
 
     const test_step = b.step("test-text", "Run text engine and Unicode conformance tests");
-    const test_run = b.addRunArtifact(b.addTest(.{ .root_module = engine }));
-    test_step.dependOn(&test_run.step);
+    if (b.lazyDependency("unicode_ucd", .{})) |ucd| {
+        const test_module = b.createModule(textOptions(b, target, optimize, contract, native.bindings));
+        test_module.addAnonymousImport("LineBreakTest.txt", .{ .root_source_file = ucd.path("auxiliary/LineBreakTest.txt") });
+        test_module.addAnonymousImport("GraphemeBreakTest.txt", .{ .root_source_file = ucd.path("auxiliary/GraphemeBreakTest.txt") });
+        test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = test_module })).step);
+    }
 
     const pack = b.addExecutable(.{
         .name = "ui-font-pack",
