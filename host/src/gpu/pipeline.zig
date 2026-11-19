@@ -87,11 +87,12 @@ fn blendState(blend: batch.Blend) sdl.SDL_GPUColorTargetBlendState {
     const one = sdl.SDL_GPU_BLENDFACTOR_ONE;
     const src_alpha = sdl.SDL_GPU_BLENDFACTOR_SRC_ALPHA;
     const inv_alpha = sdl.SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+    const zero = sdl.SDL_GPU_BLENDFACTOR_ZERO;
     return switch (blend) {
-        .straight_alpha => factors(src_alpha, inv_alpha),
-        .premultiplied_alpha => factors(one, inv_alpha),
-        .additive => factors(src_alpha, one),
-        .additive_premultiplied => factors(one, one),
+        .straight_alpha => factors(src_alpha, inv_alpha, one, inv_alpha),
+        .premultiplied_alpha => factors(one, inv_alpha, one, inv_alpha),
+        .additive => factors(src_alpha, one, zero, one),
+        .additive_premultiplied => factors(one, one, zero, one),
         .replace => .{},
         .reverse_subtract => .{
             .enable_blend = true,
@@ -114,14 +115,19 @@ fn blendState(blend: batch.Blend) sdl.SDL_GPUColorTargetBlendState {
     };
 }
 
-fn factors(src: sdl.SDL_GPUBlendFactor, dst: sdl.SDL_GPUBlendFactor) sdl.SDL_GPUColorTargetBlendState {
+fn factors(
+    src: sdl.SDL_GPUBlendFactor,
+    dst: sdl.SDL_GPUBlendFactor,
+    src_alpha: sdl.SDL_GPUBlendFactor,
+    dst_alpha: sdl.SDL_GPUBlendFactor,
+) sdl.SDL_GPUColorTargetBlendState {
     return .{
         .enable_blend = true,
         .src_color_blendfactor = src,
         .dst_color_blendfactor = dst,
         .color_blend_op = sdl.SDL_GPU_BLENDOP_ADD,
-        .src_alpha_blendfactor = src,
-        .dst_alpha_blendfactor = dst,
+        .src_alpha_blendfactor = src_alpha,
+        .dst_alpha_blendfactor = dst_alpha,
         .alpha_blend_op = sdl.SDL_GPU_BLENDOP_ADD,
     };
 }

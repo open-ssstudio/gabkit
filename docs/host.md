@@ -74,6 +74,10 @@ for a field. The optional IME area uses SDL window coordinates. Committed text a
    device. Keep the offscreen alive and release it with `Offscreen.deinit`. Each pass stores
    its output before the next one starts, so sampling before a target's first pass uses its
    prior contents. Sampling the active attachment returns `error.TextureFeedback`.
+   Offscreen passes accumulate premultiplied RGB and coverage alpha. Additive sprites contribute
+   RGB and preserve coverage alpha. Sample the result with `.premultiplied_alpha` to composite it
+   or `.replace` to copy it. Supply premultiplied colors for translucent clears and replacement
+   writes when the target will be composited.
 
 Quads and nine-slices use the raylib backend's triangle order and rounded destination borders.
 `Options.linear` sets the default sampler. A sprite can override it with `Sprite.filter`, and a UI

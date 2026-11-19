@@ -187,6 +187,7 @@ test "renderer retries owned uploads and redraws changing UI without warm alloca
 
     try checkWarmShapedFrames(device, &target);
     try checkOffscreenTexture(device, &target);
+    try checkOffscreenAlpha(&drawer, &target);
 }
 
 fn checkWarmShapedFrames(device: gpu.Device, target: *gpu.Offscreen) !void {
@@ -350,7 +351,7 @@ fn checkBlendAndFilter(drawer: *gpu.Drawer, target: *gpu.Offscreen) !void {
         .filter = .point,
     };
     const cases = [_]struct { blend: gpu.Blend, want: [4]u8 }{
-        .{ .blend = .straight_alpha, .want = .{ 96, 92, 88, 191 } },
+        .{ .blend = .straight_alpha, .want = .{ 96, 92, 88, 255 } },
         .{ .blend = .premultiplied_alpha, .want = .{ 160, 144, 128, 255 } },
         .{ .blend = .additive, .want = .{ 128, 132, 136, 255 } },
         .{ .blend = .additive_premultiplied, .want = .{ 192, 184, 176, 255 } },
@@ -399,6 +400,13 @@ fn checkBlendAndFilter(drawer: *gpu.Drawer, target: *gpu.Offscreen) !void {
     try std.testing.expectError(error.BadFilterCount, drawer.render(target.*, .{ .layers = &.{
         .{ .ui = .{ .commands = commands, .textures = &.{tex}, .filters = &.{.linear} } },
     } }));
+
+    _ = try drawer.render(target.*, .{
+        .layers = &.{.{ .world = solids[2..4] }},
+        .clear = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
+    });
+    try target.readRgba(&pixels);
+    try std.testing.expectEqualSlices(u8, &.{ 64, 52, 40, 0, 128, 104, 80, 0 }, pixels[8..16]);
 }
 
 fn checkOffscreenTexture(device: gpu.Device, target: *gpu.Offscreen) !void {
@@ -480,4 +488,35 @@ fn checkOffscreenTexture(device: gpu.Device, target: *gpu.Offscreen) !void {
     try std.testing.expectEqual(2, stats.passes);
     try target.readRgba(&pixels);
     try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 255 }, pixels[pixels.len - 4 ..]);
+}
+
+fn checkOffscreenAlpha(drawer: *gpu.Drawer, target: *gpu.Offscreen) !void {
+    var low = try gpu.Offscreen.init(drawer.device, 2, 2);
+    defer low.deinit();
+    const rect: ui.draw.Rect = .{ .x = 0, .y = 0, .w = 2, .h = 2 };
+    const red: gpu.World = .{ .solid = .{ .dst = rect, .tint = .{ .r = 255, .g = 0, .b = 0, .a = 128 } } };
+    const blue: ui.draw.Color = .{ .r = 0, .g = 0, .b = 255, .a = 255 };
+    const sprite: gpu.World = .{ .sprite = .{
+        .texture = low.asTexture(),
+        .src = rect,
+        .dst = rect,
+        .tint = .{ .r = 255, .g = 255, .b = 255, .a = 255 },
+        .blend = .premultiplied_alpha,
+    } };
+    _ = try drawer.render(target.*, .{ .clear = blue, .layers = &.{
+        .{ .offscreen = .{ .target = low, .clear = .{ .r = 0, .g = 0, .b = 0, .a = 0 } } },
+        .{ .world = &.{red} },
+        .main,
+        .{ .world = &.{sprite} },
+    } });
+    var low_pixels: [2 * 2 * 4]u8 = undefined;
+    try low.readRgba(&low_pixels);
+    for (0..4) |i| {
+        try std.testing.expectEqualSlices(u8, &.{ 128, 0, 0, 128 }, low_pixels[i * 4 ..][0..4]);
+    }
+    var pixels: [32 * 32 * 4]u8 = undefined;
+    try target.readRgba(&pixels);
+    for (0..2) |y| for (0..2) |x| {
+        try std.testing.expectEqualSlices(u8, &.{ 128, 0, 127, 255 }, pixels[(y * 32 + x) * 4 ..][0..4]);
+    };
 }
