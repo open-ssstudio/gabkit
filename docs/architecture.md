@@ -32,14 +32,19 @@ Toolchain: **Zig 0.17.1** (installed at `~/.local/bin/zig`). Every std API named
    │                  flow, ui-policy, boundary helpers
    │  C ABI (generated header + bindings)
    ▼
- Host                 rendering, audio playback, input sampling,        ← MonoGame/C#, raylib/Zig, …
+ Host                 rendering, audio playback, input sampling,        ← SDL3/Zig (new games), MonoGame/C# (snkrx)
                       platform SDKs (IAP, ads, sign-in UI), packaged asset bytes
 ```
 
 - **The game and GabKit compile into one native library** per platform: an Android `.so` per ABI, an iOS static
   `.a`, and a desktop `.so`/`.dll`/`.dylib`. The host links one library.
-- **A Zig host (raylib) calls GabKit directly** as a Zig package, with no C ABI in between. The C ABI exists for
-  hosts in other languages.
+- **New games use an SDL3 host** (decided 2026-11-19): SDL 3.4 for the window, app lifecycle, input including the
+  phone soft keyboard and IME, audio, and platform glue (JNI through SDL's Android activity, Objective-C on iOS).
+  It draws GabKit's draw list with SDL's GPU API only (Vulkan on Android, Metal on iOS, Vulkan/D3D12 on desktop;
+  no GLES), so Android needs Vulkan 1.1 (Android 10+); shaders are compiled offline per backend. raylib stays for
+  GabKit's desktop tools and test screenshots. MonoGame is only for existing C# games.
+- **A Zig host calls GabKit directly** as a Zig package, with no C ABI in between. The C ABI exists for hosts in
+  other languages.
 - **Game rules depend only on GabKit and std**, never on the host. A test asserts that the rules build and run
   headless (`zig build test`) with no host present. This is the same rule as resss02's G2.
 
