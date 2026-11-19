@@ -101,6 +101,8 @@ const TreeBox = struct {
     /// The canvas size of the last draw; layout queries before a draw use the project's canvas.
     canvas_w: f32,
     canvas_h: f32,
+    /// True once a draw has produced a list (node command ranges are valid).
+    drawn: bool = false,
 
     fn register(tb: *TreeBox, n: *Node) error{OutOfMemory}!u32 {
         if (tb.ids.get(n)) |id| return id;
@@ -426,6 +428,7 @@ pub export fn gk_gum_tree_draw(rt: ?*gk_runtime, tree: u64, canvas_w: f32, canva
             return core.oom(rt);
         };
     }
+    tb.drawn = true;
     const n = tb.cmds.items.len;
     out_p.* = .{
         .cmds_ptr = if (n == 0) null else tb.cmds.items.ptr,
@@ -468,6 +471,24 @@ pub export fn gk_gum_node_rect(rt: ?*gk_runtime, tree: u64, node: u32, out: ?*gk
     return .ok;
 }
 
+/// The range `[begin, end)` of the last drawn list's commands (`gk_gum_tree_draw`) that the node's subtree produced: the node
+/// itself, its scissor push and pop, and its descendants, in paint order. A hidden node, its descendants, and a node that draws
+/// nothing have `begin == end`. A draw that reports `changed == 0` keeps the previous ranges. Valid until the next draw of the
+/// tree; `invalid_argument` when the tree has never been drawn or the node id is unknown.
+pub export fn gk_gum_node_cmd_range(rt: ?*gk_runtime, tree: u64, node: u32, out_begin: ?*u32, out_end: ?*u32) gk_status {
+    const b = out_begin orelse return core.nullArg(rt, "out_begin");
+    const e = out_end orelse return core.nullArg(rt, "out_end");
+    b.* = 0;
+    e.* = 0;
+    var t: Target = undefined;
+    const st = resolve(rt, tree, node, &t);
+    if (st != .ok) return st;
+    if (!t.tb.drawn) return core.fail(rt, .invalid_argument, "the tree has not been drawn", .{});
+    b.* = t.n.cmd_begin;
+    e.* = t.n.cmd_end;
+    return .ok;
+}
+
 // ---- bindgen metadata -----------------------------------------------------------------------------------------------
 
 pub const meta = struct {
@@ -490,6 +511,7 @@ pub const meta = struct {
         .gk_gum_tree_draw = .{ "rt", "tree", "canvas_w", "canvas_h", "out" },
         .gk_gum_hit_test = .{ "rt", "tree", "x", "y", "out_node" },
         .gk_gum_node_rect = .{ "rt", "tree", "node", "out" },
+        .gk_gum_node_cmd_range = .{ "rt", "tree", "node", "out_begin", "out_end" },
     };
     pub const docs = .{
         .gk_gum_project_load = "Decodes a Gum bake (gum-bake output) into a project; the bytes are read during the call only. `invalid_argument` (with detail) for bytes that are not a valid bake of this runtime's format. `out_handle` is 0 on failure.",
@@ -498,7 +520,7 @@ pub const meta = struct {
         .gk_gum_project_texture = "Texture `index` of the table: path (relative to the project directory) and pixel size. `invalid_argument` when `index` is out of range.",
         .gk_gum_tree_create = "Instantiates the screen or component `name` of the project. `not_found` for an unknown element name. The project cannot be destroyed until the tree is. `out_handle` is 0 on failure.",
         .gk_gum_tree_destroy = "Destroys the tree and invalidates its command buffer and node ids. `stale_handle` when already gone.",
-        .gk_gum_tree_set_text_scale = "Gum text oversampling: raster text at `k` (the camera zoom, as Gum's `UseFontOversampling` sees it). A text then draws from the FontCache page of size `FontSize * max(1, FontScale * k)` when the bake holds it (else its regular page), laid out as before. 1 is off. A change re-emits; the same value is not a change. `invalid_argument` for a value that is not finite and positive.",
+        .gk_gum_tree_set_text_scale = "Gum text oversampling: raster text at `k` (the camera zoom, as Gum's `UseFontOversampling` sees it). A text then draws from the FontCache page of size `FontSize * max(1, FontScale * k)` when the bake holds it, else from the smallest baked page of the same font variant above that size (compensated by `FontSize / page size`), else from its regular page; laid out as before. 1 is off. A change re-emits; the same value is not a change. `invalid_argument` for a value that is not finite and positive.",
         .gk_gum_tree_set_zoom = "The camera zoom the host draws the list at (screen pixels per canvas pixel). Glyph positions snap to the screen pixel grid at this zoom, as Gum's does. 1 by default. A change re-emits; the same value is not a change. `invalid_argument` for a value that is not finite and positive.",
         .gk_gum_tree_find = "Resolves `path` (dotted instance names, \"Row.Badge1\"; empty is the root, id 0) to a node id. `not_found` when no such instance.",
         .gk_gum_set_float = "Sets a variable by Gum name (\"Width\", \"Inst.X\", an exposed name) to a float. `not_found` for an unknown variable or instance, `invalid_argument` when the variable does not take a number.",
@@ -510,6 +532,7 @@ pub const meta = struct {
         .gk_gum_tree_draw = "Lays out (when anything changed) and returns the draw list in paint order, as `gk_gum_cmd`s. `changed` is 0 when nothing changed since the previous draw at the same canvas size, in which case the buffer is the previous one. The buffer is valid until the next draw, set or destroy of the tree. `invalid_argument` for a canvas size that is not finite and positive. `out` is zeroed on failure.",
         .gk_gum_hit_test = "The node that handles a pointer at canvas point (`x`, `y`): the topmost visible node with events. Registers it in the node table. `not_found` when nothing handles the point.",
         .gk_gum_node_rect = "The node's absolute rectangle in canvas pixels (`width`/`height` are its size).",
+        .gk_gum_node_cmd_range = "The command range `[begin, end)` of the last drawn list that the node's subtree produced (itself, its scissor push/pop, its descendants), in paint order; `begin == end` for a hidden or empty node. A draw reporting `changed == 0` keeps the previous ranges. `invalid_argument` when the tree has never been drawn or the node id is unknown. Both outputs are zeroed on failure.",
     };
 };
 
@@ -738,4 +761,42 @@ test "runtime teardown frees a project and trees in any order" {
     var second: u64 = 0;
     try expectOk(gk_gum_tree_create(l.rt, l.project, "S", 1, &second));
     l.deinit(); // must not touch freed project memory (run under a sanitizer or Debug allocator to see it)
+}
+
+test "node command range: invalid before a draw, per-node slices of the list, empty when hidden" {
+    const l = try Loaded.init();
+    defer l.deinit();
+    var t1: u32 = 0;
+    var spr: u32 = 0;
+    const root: u32 = 0;
+    try expectOk(gk_gum_tree_find(l.rt, l.tree, "T1", 2, &t1));
+    try expectOk(gk_gum_tree_find(l.rt, l.tree, "Spr", 3, &spr));
+    var b: u32 = 7;
+    var e: u32 = 7;
+    try std.testing.expectEqual(gk_status.invalid_argument, gk_gum_node_cmd_range(l.rt, l.tree, t1, &b, &e));
+    try std.testing.expectEqual(@as(u32, 0), b);
+    const f = try l.draw();
+    try expectOk(gk_gum_node_cmd_range(l.rt, l.tree, root, &b, &e));
+    try std.testing.expectEqual(@as(u32, 0), b);
+    try std.testing.expectEqual(f.cmd_count, e);
+    try expectOk(gk_gum_node_cmd_range(l.rt, l.tree, t1, &b, &e));
+    try std.testing.expectEqual(@as(u32, 0), b);
+    try std.testing.expectEqual(@as(u32, 2), e); // glyph A, glyph B
+    try expectOk(gk_gum_node_cmd_range(l.rt, l.tree, spr, &b, &e));
+    try std.testing.expectEqual(@as(u32, 1), e - b);
+    var bx: u32 = 0;
+    var ex: u32 = 0;
+    try std.testing.expectEqual(gk_status.invalid_argument, gk_gum_node_cmd_range(l.rt, l.tree, 999, &bx, &ex));
+    // unchanged draw keeps the ranges
+    _ = try l.draw();
+    var b2: u32 = 0;
+    var e2: u32 = 0;
+    try expectOk(gk_gum_node_cmd_range(l.rt, l.tree, spr, &b2, &e2));
+    try std.testing.expectEqual(b, b2);
+    try std.testing.expectEqual(e, e2);
+    // hidden: empty
+    try expectOk(gk_gum_set_bool(l.rt, l.tree, spr, "Visible", 7, 0));
+    _ = try l.draw();
+    try expectOk(gk_gum_node_cmd_range(l.rt, l.tree, spr, &b, &e));
+    try std.testing.expectEqual(b, e);
 }

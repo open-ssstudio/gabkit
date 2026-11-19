@@ -157,6 +157,61 @@ test "text scale: the raster page is FontSize * max(1, FontScale * k), the regul
     try std.testing.expectEqual(regular, t2.rasterFor(l, regular).font);
 }
 
+/// Adds pages of the test font at the given sizes (names only: they share the 3x page's glyphs).
+fn addFontSizes(fx: *Fixture, sizes: []const u32) !void {
+    const a = fx.arena.allocator();
+    var fonts: std.ArrayList(data.Font) = .empty;
+    try fonts.appendSlice(a, fx.d.fonts);
+    for (sizes) |size| {
+        var f = fx.d.fonts[1];
+        f.name = try std.fmt.allocPrint(a, "FontCache/Font{d}Test.fnt", .{size});
+        try fonts.append(a, f);
+    }
+    fx.d.fonts = fonts.items;
+}
+
+test "text scale: nearest baked page at or above the raster size, compensated by the page size" {
+    var fx = Fixture.init(std.testing.allocator);
+    defer fx.deinit();
+    try fx.build(&.{.{ .name = "L", .base = Fixture.text, .vars = &.{.{ "Text", data.Value{ .str = "AB" } }} }});
+    try addScaledFont(&fx); // Font10, Font30
+    try addFontSizes(&fx, &.{ 54, 27 }); // unsorted on purpose
+    const t = try tree.Tree.init(std.testing.allocator, &fx.d, "S");
+    defer t.deinit();
+    const l = t.find("L").?;
+    var buf: [256]u8 = undefined;
+    const regular = try t.fontFor(l, &buf);
+    t.setTextScale(8.0 / 3.0);
+    // FontSize 10 * 8/3 = 26.67: no exact page, the smallest at or above is 27
+    var r = t.rasterFor(l, regular);
+    try std.testing.expectEqualStrings("FontCache/Font27Test.fnt", r.font.name);
+    try std.testing.expectApproxEqAbs(@as(f32, 10.0 / 27.0), r.comp, 1e-6);
+    // an exact page still wins: k = 3 asks for Font30
+    t.setTextScale(3);
+    r = t.rasterFor(l, regular);
+    try std.testing.expectEqualStrings("FontCache/Font30Test.fnt", r.font.name);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0 / 3.0), r.comp, 1e-6);
+    // raster 30.0001 (f32 noise above a baked size) still takes that size, not the next
+    t.setTextScale(3.00001);
+    try std.testing.expectEqualStrings("FontCache/Font30Test.fnt", t.rasterFor(l, regular).font.name);
+    // raster 41 skips 30 and picks 54
+    t.setTextScale(4.1);
+    r = t.rasterFor(l, regular);
+    try std.testing.expectEqualStrings("FontCache/Font54Test.fnt", r.font.name);
+    try std.testing.expectApproxEqAbs(@as(f32, 10.0 / 54.0), r.comp, 1e-6);
+    // above the largest page: the regular font
+    t.setTextScale(5.5);
+    r = t.rasterFor(l, regular);
+    try std.testing.expectEqual(regular, r.font);
+    try std.testing.expectEqual(@as(f32, 1), r.comp);
+    // a different variant (bold) has no pages: the regular font, not another variant's page
+    t.setTextScale(3);
+    try t.set(l, "IsBold", .{ .boolean = true });
+    r = t.rasterFor(l, regular);
+    try std.testing.expectEqual(regular, r.font);
+    try std.testing.expectEqual(@as(f32, 1), r.comp);
+}
+
 test "text scale: setters keep the revision when the value is unchanged" {
     var fx = Fixture.init(std.testing.allocator);
     defer fx.deinit();

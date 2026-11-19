@@ -176,12 +176,26 @@ public sealed unsafe class GumTree : IDisposable
         return f.changed != 0;
     }
 
+    /// <summary>
+    /// The commands <c>[start, end)</c> of the last <see cref="Update"/>'s list that <paramref name="node"/>'s subtree produced
+    /// (itself, its clip, its descendants, in paint order); <c>start == end</c> for a hidden or empty node. Execute a range with
+    /// <see cref="GumDrawer.Draw(GumTree, Microsoft.Xna.Framework.Graphics.SpriteBatch, float, float, float, int, int)"/>. An update
+    /// that reports no change keeps the previous ranges. Throws when the tree has never been updated.
+    /// </summary>
+    public (int start, int end) CommandRange(GumNode node)
+    {
+        uint b, e;
+        Rt.Check(GabKitNative.gk_gum_node_cmd_range(Rt.Ptr, Handle, node.Id, &b, &e), "gum node command range");
+        return ((int)b, (int)e);
+    }
+
     float textScale = 1, zoomSet = 1;
 
     /// <summary>
     /// Gum's text oversampling: rasterize text at <paramref name="k"/> times its size (Gum.MonoGame does so at the camera
     /// zoom). A text then draws from the FontCache page of size <c>FontSize * max(1, FontScale * k)</c> when the bake
-    /// holds it (<c>gum-bake --text-scale k</c>), else from its regular page, with the same layout either way. 1 is off.
+    /// holds it (<c>gum-bake --text-scale k</c>), else from the smallest baked page of the same font above that size, else
+    /// from its regular page, with the same layout either way. 1 is off.
     /// </summary>
     public void SetTextScale(float k)
     {

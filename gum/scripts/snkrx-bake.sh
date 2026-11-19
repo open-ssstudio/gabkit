@@ -5,7 +5,13 @@
 #        RESSS_REPO resss02 checkout whose tools/gum.sh runs gumcli (default ~/ws/idle-001)
 #        SNKRX_TEXT_SCALES  space-separated text scales k (e.g. "2 3"): also generates the FontCache pages at
 #                   FontSize * k and bakes them in (`gum-bake --text-scale k`), so `Tree.setTextScale(k)` draws text from
-#                   pages rasterized at k times the size (Gum's font oversampling). Default: none.
+#                   pages rasterized at k times the size (Gum's font oversampling). Default: none. A product that is not a whole
+#                   number is rounded up (the page `ceil(FontSize * k - 1e-4)`), and the runtime draws a text from the smallest
+#                   baked page at or above its raster size, so a few scales cover any device zoom up to the largest.
+#        SNKRX_EXTRA_TEXTURES  space-separated PNG paths, relative to the Gum project folder (as its SourceFile values are,
+#                   `../../Snapback.Desktop/Content/Ui/x.png`), baked into the texture table with `gum-bake --texture` so the
+#                   host can set a SourceFile to them at runtime. Default: every unit-*.png and art_map-*.png of
+#                   Snapback.Desktop/Content/Ui (Home's Profile.Art and Stage.Map swaps). Set it empty for none.
 # Output (all under gum/artifacts/, git-ignored):
 #   snkrx-gum/            mirror of the folders the project references, same relative layout as snkrx's src/:
 #                           Snapback.Game/Gum/ (the project), Snapback.Desktop/Content/{Ui,Fonts}
@@ -19,10 +25,10 @@
 #
 # Text scales: gumcli's `fonts` has no size option, it bakes the FontSize of every variable it finds. So for each scale
 # k the script makes a private copy of the project (snkrx-fonts/scaled-k<k>/) whose integer FontSize values are
-# multiplied by k, runs `gumcli fonts` on it, and copies the resulting pages (named by their raster size, e.g.
-# Font30Lilita_One for a 10 at k = 3) into the project's FontCache. A FontSize*k that is not a whole number cannot be
-# written to the int variable and is skipped, so is a text whose FontScale is not 1 (raster FontSize*FontScale*k):
-# the runtime draws those from the regular page, as Gum does without the file.
+# multiplied by k (rounded up to a whole number, as the baker names it: ceil(FontSize * k - 1e-4)), runs `gumcli fonts`
+# on it, and copies the resulting pages (named by their raster size, e.g. Font30Lilita_One for a 10 at k = 3) into the
+# project's FontCache. A text whose FontScale is not 1 (raster FontSize*FontScale*k) gets no page of its own: the runtime
+# draws it from the smallest baked page at or above its raster size, or the regular page when there is none.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"        # gum/
@@ -65,17 +71,13 @@ for k in ${SNKRX_TEXT_SCALES:-}; do
   mkdir -p "$scaled"
   rsync -a --exclude FontCache "$proj/" "$scaled/"
   python3 -I - "$scaled" "$k" <<'PY'
-import pathlib, re, sys
+import math, pathlib, re, sys
 root, k = pathlib.Path(sys.argv[1]), float(sys.argv[2])
 # <Variable ... Name="Inst.FontSize" ...> ... <Value xsi:type="xsd:int">N</Value>
 pat = re.compile(r'(Name="(?:[A-Za-z0-9_]+\.)*FontSize"[^>]*>\s*<Value xsi:type="xsd:int">)(\d+)(</Value>)')
-skipped = set()
 def mul(m):
-    v = int(m.group(2)) * k
-    if v != int(v):
-        skipped.add(m.group(2))
-        return m.group(0)
-    return m.group(1) + str(int(v)) + m.group(3)
+    v = math.ceil(int(m.group(2)) * k - 1e-4)  # the baker's `ceil(raster - 1e-4)`
+    return m.group(1) + str(v) + m.group(3)
 n = 0
 for f in list(root.rglob("*.gusx")) + list(root.rglob("*.gucx")) + list(root.rglob("*.gutx")):
     t = f.read_text(encoding="utf-8")
@@ -83,8 +85,6 @@ for f in list(root.rglob("*.gusx")) + list(root.rglob("*.gucx")) + list(root.rgl
     if u != t:
         f.write_text(u, encoding="utf-8")
         n += 1
-if skipped:
-    print(f"k={k:g}: FontSize {sorted(skipped, key=int)} * k is not a whole number, left as is", file=sys.stderr)
 print(f"k={k:g}: scaled FontSize in {n} files")
 PY
   out="$(XDG_DATA_HOME="$fonts" GUM_TOOLS_RESTORED=1 "$repo/tools/gum.sh" fonts "$scaled/Snapback.gumx" 2>&1)"
@@ -94,11 +94,24 @@ PY
   text_scale_args+=(--text-scale "$k")
 done
 
+# textures the host swaps in at runtime
+extra=()
+if [ "${SNKRX_EXTRA_TEXTURES+set}" = set ]; then
+  read -r -a extra <<<"$SNKRX_EXTRA_TEXTURES"
+else
+  for f in "$mirror/Snapback.Desktop/Content/Ui"/unit-*.png "$mirror/Snapback.Desktop/Content/Ui"/art_map-*.png; do
+    [ -f "$f" ] && extra+=("../../Snapback.Desktop/Content/Ui/$(basename "$f")")
+  done
+fi
+texture_args=()
+for t in ${extra[@]+"${extra[@]}"}; do texture_args+=(--texture "$t"); done
+echo "extra textures: ${#extra[@]}"
+
 status=0
 for root in "${roots[@]}"; do
   name="${root%/}"
   out="$art/snkrx/${name//\//_}.bin"
   echo "== $root"
-  "$bake" "$proj/Snapback.gumx" "$out" --root "$root" ${text_scale_args[@]+"${text_scale_args[@]}"} || status=1
+  "$bake" "$proj/Snapback.gumx" "$out" --root "$root" ${text_scale_args[@]+"${text_scale_args[@]}"} ${texture_args[@]+"${texture_args[@]}"} || status=1
 done
 exit $status

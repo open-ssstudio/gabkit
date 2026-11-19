@@ -21,8 +21,13 @@
 //!   bold, italic and smoothing value found in the data and bakes those whose `.fnt` exists in the project.
 //!   `CustomFontFile` values are baked as named. A text scale `k` (`Options.text_scales`, `gum-bake --text-scale k`,
 //!   repeatable) adds the raster sizes Gum's oversampling asks for, `FontSize * max(1, FontScale * k)` for every
-//!   size and every `FontScale` found (and 1), so `Tree.setTextScale(k)` finds its pages. Only pages that exist
-//!   are baked: a missing one makes the text draw from its regular page, as Gum does.
+//!   size and every `FontScale` found (and 1), so `Tree.setTextScale(k)` finds its pages. Each raster size R adds the
+//!   page of exactly R (Gum's own choice) and the whole-number page `ceil(R - 1e-4)`, the size gumcli can generate:
+//!   at runtime a text without an exact page draws from the smallest baked page at or above R (`Tree.rasterFor`).
+//!   Only pages that exist are baked: with none at or above R the text draws from its regular page, as Gum does.
+//! * Extra textures: `Options.textures` (`gum-bake --texture PATH`, repeatable) adds PNGs no baked variable names, so a
+//!   host that sets `SourceFile` at runtime (a profile picture, a map) can name them. Paths are relative to the
+//!   project directory, spelled as `SourceFile` values are; a missing file or a non-PNG fails the bake.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -86,6 +91,7 @@ const Baker = struct {
     tex_refs: std.StringArrayHashMapUnmanaged([]const u8) = .empty,
     fonts: FontUse = .{},
     text_scales: []const f32 = &.{},
+    textures: []const []const u8 = &.{},
     out_of_memory: bool = false,
 
     fn fail(b: *Baker, loc: Loc, comptime fmt: []const u8, args: anytype) void {
@@ -373,8 +379,12 @@ const Baker = struct {
             for (u.scales.items) |fsc| if (std.mem.indexOfScalar(f32, scales.items, fsc) == null) try scales.append(b.arena, fsc);
             for (u.sizes.items) |size| for (scales.items) |fsc| for (b.text_scales) |k| {
                 const raster = size * @max(@as(f32, 1), fsc * k);
-                if (raster > 0 and std.math.isFinite(raster) and std.mem.indexOfScalar(f32, sizes.items, raster) == null)
-                    try sizes.append(b.arena, raster);
+                if (!(raster > 0) or !std.math.isFinite(raster)) continue;
+                // the exact page (Gum's choice), and the whole-number page gumcli can generate for it
+                const whole = @ceil(raster - 1e-4);
+                for ([_]f32{ raster, whole }) |sz| {
+                    if (sz > 0 and std.mem.indexOfScalar(f32, sizes.items, sz) == null) try sizes.append(b.arena, sz);
+                }
             };
         }
         for (u.names.keys()) |fname| {
@@ -401,6 +411,10 @@ const Baker = struct {
     }
 
     fn buildTables(b: *Baker, out: *data.Data) !void {
+        for (b.textures) |p| {
+            const e = try b.tex_refs.getOrPut(b.arena, p);
+            if (!e.found_existing) e.value_ptr.* = "--texture";
+        }
         const fonts = try b.enumerateFonts();
         for (fonts.items) |f| for (f.pages) |p| try b.tex_refs.put(b.arena, p, try std.fmt.allocPrint(b.arena, "font {s}", .{f.font.name}));
 
@@ -457,11 +471,13 @@ pub const Options = struct {
     roots: []const []const u8 = &.{},
     /// Text scales `k` whose raster sizes join the font table (see the header).
     text_scales: []const f32 = &.{},
+    /// Extra PNGs for the texture table (see the header), relative to the project directory.
+    textures: []const []const u8 = &.{},
 };
 
 pub fn bakeWith(arena: Allocator, src: project.Source, diag: *project.Diag, gumx_path: []const u8, opts: Options) Error!data.Data {
     var d = try project.load(arena, src, diag, gumx_path, opts.roots);
-    var b: Baker = .{ .arena = arena, .src = src, .diag = diag, .d = &d, .text_scales = opts.text_scales };
+    var b: Baker = .{ .arena = arena, .src = src, .diag = diag, .d = &d, .text_scales = opts.text_scales, .textures = opts.textures };
     d.elements = try b.checkStates();
     if (b.out_of_memory) return error.OutOfMemory;
     b.buildTables(&d) catch |e| switch (e) {

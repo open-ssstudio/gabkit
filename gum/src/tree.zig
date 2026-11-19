@@ -103,6 +103,10 @@ pub const Node = struct {
     y: f32 = 0,
     w: f32 = 0,
     h: f32 = 0,
+    /// The commands this node's subtree produced in the last emitted draw list, `[cmd_begin, cmd_end)` (emit.zig).
+    /// Equal for a hidden or empty node; a clipping node's range holds its scissor push and pop.
+    cmd_begin: u32 = 0,
+    cmd_end: u32 = 0,
 };
 
 /// Identifies what a layout was computed from: the tree revision and the canvas size. Equal keys mean equal
@@ -139,6 +143,9 @@ pub const Tree = struct {
     root: *Node,
     tex_index: std.StringHashMapUnmanaged(u32) = .empty,
     font_index: std.StringHashMapUnmanaged(u32) = .empty,
+    /// Baked FontCache pages grouped by variant (the font key without its size), sizes ascending: `rasterFor`
+    /// picks the smallest page at or above a raster size from it.
+    font_sizes: std.StringHashMapUnmanaged([]const FontPage) = .empty,
     /// Interned string property values (`storeStr`).
     strings: std.StringHashMapUnmanaged(void) = .empty,
     nodes: u32 = 0,
@@ -171,8 +178,39 @@ pub const Tree = struct {
         const a = t.arena.allocator();
         for (d.textures, 0..) |tx, i| try t.tex_index.put(a, tx.path, @intCast(i));
         for (d.fonts, 0..) |f, i| try t.font_index.put(a, f.name, @intCast(i));
+        try t.indexFontSizes();
         t.root = try t.instantiate(ei, d.elements[ei].name); // the baked name: `element` is the caller's
         return t;
+    }
+
+    /// Fills `font_sizes` from the baked font names (`FontCache/Font<size><rest>.fnt`). A name without a numeric size
+    /// (a custom font file) is skipped; a family whose name starts with a digit cannot be split from its size, so
+    /// its pages are only found by exact size.
+    fn indexFontSizes(t: *Tree) Error!void {
+        const a = t.arena.allocator();
+        const prefix = "FontCache/Font";
+        var lists: std.StringHashMapUnmanaged(std.ArrayList(FontPage)) = .empty;
+        for (t.data.fonts, 0..) |f, i| {
+            if (!std.mem.startsWith(u8, f.name, prefix)) continue;
+            const rest = f.name[prefix.len..];
+            var n: usize = 0;
+            while (n < rest.len and (std.ascii.isDigit(rest[n]) or rest[n] == '.')) n += 1;
+            const size = std.fmt.parseFloat(f32, rest[0..n]) catch continue;
+            if (!(size > 0) or !std.math.isFinite(size)) continue;
+            const key = try std.fmt.allocPrint(a, "{s}{s}", .{ prefix, rest[n..] });
+            const e = try lists.getOrPut(a, key);
+            if (!e.found_existing) e.value_ptr.* = .empty;
+            try e.value_ptr.append(a, .{ .size = size, .font = @intCast(i) });
+        }
+        var it = lists.iterator();
+        while (it.next()) |e| {
+            std.mem.sort(FontPage, e.value_ptr.items, {}, struct {
+                fn lt(_: void, x: FontPage, y: FontPage) bool {
+                    return x.size < y.size;
+                }
+            }.lt);
+            try t.font_sizes.put(a, e.key_ptr.*, e.value_ptr.items);
+        }
     }
 
     /// Marks the tree changed. `set`, `setState` and `setEnabled` call it; call it after writing `Node.p`
@@ -182,8 +220,8 @@ pub const Tree = struct {
     }
 
     /// Sets the text raster scale, Gum's oversampling ratio (`TextRuntime.RegenerateOversampledFont`): a text
-    /// draws from the FontCache page rasterized at `FontSize * max(1, FontScale * k)`, shrunk back by
-    /// `OversampleCompensationScale`, and falls back to its regular page when the bake has no such size. Layout
+    /// draws from the FontCache page rasterized at `FontSize * max(1, FontScale * k)` (else the smallest baked page above it,
+    /// see `rasterFor`), shrunk back by `OversampleCompensationScale`, and falls back to its regular page when the bake has none. Layout
     /// does not change: Gum measures against the regular page at the nominal scale. 1 turns it off. The value must
     /// be finite and positive (anything else is ignored). An unchanged value keeps the revision.
     pub fn setTextScale(t: *Tree, k: f32) void {
@@ -546,8 +584,10 @@ pub const Tree = struct {
 
     /// The font a text node draws its glyphs from, with the scale that shrinks it back (Gum's
     /// `OversampleCompensationScale`). Measurement always uses `fontFor`; this differs from it only while a text
-    /// scale is set and the bake holds the page at the raster size `FontSize * max(1, FontScale * k)`. Without
-    /// that page, and for custom font files, Gum keeps the regular font, and so does this.
+    /// scale is set. The raster size is `FontSize * max(1, FontScale * k)`: the page of exactly that size when the
+    /// bake holds it (Gum's own choice), else the smallest baked page of the same font variant (family, outline,
+    /// bold, italic, smoothing) at or above it, drawn at `FontSize / page size`. Without such a page, and for custom
+    /// font files, the regular font stays (Gum does the same when a FontCache file is missing).
     pub fn rasterFor(t: *Tree, n: *const Node, regular: *const data.Font) Raster {
         const none: Raster = .{ .font = regular, .comp = 1 };
         const p = &n.p;
@@ -559,11 +599,34 @@ pub const Tree = struct {
         var q = p.*;
         q.font_size = raster;
         var buf: [256]u8 = undefined;
+        // The sorted pages of the variant cover the exact size too; the exact key is the fallback for a family the
+        // size cannot be split from (a name starting with a digit).
+        const vk = variantKey(&q, &buf) catch return none;
+        if (t.font_sizes.get(vk)) |pages| {
+            if (pageAtLeast(pages, raster)) |page| return .{ .font = &t.data.fonts[page.font], .comp = p.font_size / page.size };
+        }
         const name = fontKey(&q, &buf) catch return none;
         const i = t.font_index.get(name) orelse return none;
         return .{ .font = &t.data.fonts[i], .comp = p.font_size / raster };
     }
 };
+
+/// A baked FontCache page: its size and its index in `Data.fonts`.
+pub const FontPage = struct { size: f32, font: u32 };
+
+/// Page-size slack, the baker's: `ceil(raster - 1e-4)` is the page it asks for.
+const page_slack: f32 = 1e-4;
+
+/// The first of `pages` (sorted by size) whose size is at least `raster`, or null.
+pub fn pageAtLeast(pages: []const FontPage, raster: f32) ?FontPage {
+    var lo: usize = 0;
+    var hi: usize = pages.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (pages[mid].size < raster - page_slack) lo = mid + 1 else hi = mid;
+    }
+    return if (lo < pages.len) pages[lo] else null;
+}
 
 /// See `Tree.rasterFor`.
 pub const Raster = struct {
@@ -602,8 +665,20 @@ fn fmtSize(w: *std.Io.Writer, v: f32) !void {
 pub fn fontKey(p: *const Props, buf: []u8) ![]const u8 {
     if (p.use_custom and p.custom_font.len != 0) return p.custom_font;
     var w = std.Io.Writer.fixed(buf);
+    try writeKey(&w, p, true);
+    return w.buffered();
+}
+
+/// `fontKey` without the size (`FontCache/FontAlegreyaSans-Black_ttf_o1.fnt`): what all pages of one font variant share.
+pub fn variantKey(p: *const Props, buf: []u8) ![]const u8 {
+    var w = std.Io.Writer.fixed(buf);
+    try writeKey(&w, p, false);
+    return w.buffered();
+}
+
+fn writeKey(w: *std.Io.Writer, p: *const Props, with_size: bool) !void {
     try w.writeAll("FontCache/Font");
-    try fmtSize(&w, p.font_size);
+    if (with_size) try fmtSize(w, p.font_size);
     const from_file = std.mem.endsWith(u8, p.font, ".ttf") or std.mem.indexOfScalar(u8, p.font, '/') != null;
     var base = p.font;
     if (from_file) {
@@ -617,7 +692,6 @@ pub fn fontKey(p: *const Props, buf: []u8) ![]const u8 {
     if (p.italic) try w.writeAll("_Italic");
     if (p.bold) try w.writeAll("_Bold");
     try w.writeAll(".fnt");
-    return w.buffered();
 }
 
 test "font cache key" {

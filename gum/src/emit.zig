@@ -7,6 +7,8 @@
 //!   uses unless the font scale is not 1).
 //! * ClipsChildren: `scissor_push` / `scissor_pop` around the children.
 //! * Tint is Red/Green/Blue/Alpha of the node; Gum does not inherit alpha, only Visible.
+//! * Every node records the command range of its subtree, `Node.cmd_begin..cmd_end`, in the list the emission produced
+//!   (a hidden node and its descendants, and a node that draws nothing, get an empty range).
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -41,8 +43,14 @@ const Emitter = struct {
     }
 
     /// `pax`/`pay`: the parent's absolute position (0 for the root); only text needs it apart from `ax`/`ay`.
-    fn walk(e: *Emitter, n: *const Node, ax: f32, ay: f32, pax: f32, pay: f32) Error!void {
-        if (!n.p.visible) return;
+    fn walk(e: *Emitter, n: *Node, ax: f32, ay: f32, pax: f32, pay: f32) Error!void {
+        const begin: u32 = @intCast(e.cmds.items.len);
+        n.cmd_begin = begin;
+        n.cmd_end = begin;
+        if (!n.p.visible) {
+            e.emptyRanges(n, begin);
+            return;
+        }
         switch (n.kind) {
             .sprite => try e.sprite(n, ax, ay),
             .nine_slice => try e.nineSlice(n, ax, ay),
@@ -53,6 +61,16 @@ const Emitter = struct {
         if (clip) try e.cmds.append(e.a, .{ .scissor_push = .{ .x = ax, .y = ay, .w = n.w, .h = n.h } });
         for (n.children.items) |c| try e.walk(c, ax + c.x, ay + c.y, ax, ay);
         if (clip) try e.cmds.append(e.a, .scissor_pop);
+        n.cmd_end = @intCast(e.cmds.items.len);
+    }
+
+    /// The descendants of a node that is not drawn: an empty range at `at`, so a stale one never outlives a hide.
+    fn emptyRanges(e: *Emitter, n: *Node, at: u32) void {
+        for (n.children.items) |c| {
+            c.cmd_begin = at;
+            c.cmd_end = at;
+            e.emptyRanges(c, at);
+        }
     }
 
     const Src = struct { di: u32, rect: draw.Rect };

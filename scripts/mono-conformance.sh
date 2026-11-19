@@ -29,11 +29,16 @@ status=0
 snk=gum/artifacts/snkrx-gum/Snapback.Game/Gum
 if [[ $# -eq 0 || "$1" == "--bench" ]] && [[ -f gum/artifacts/snkrx/Home.bin && -f gum/artifacts/snkrx-ref/Home-gum.png ]]; then
   "${app[@]}" "$@" --out artifacts/mono/conformance-home --gum-project "$snk" --gumx Snapback.gumx --bin gum/artifacts/snkrx/Home.bin \
-    --canvas 270x480 --screen Home:270x480:gum/artifacts/snkrx-ref/Home-gum.png --text-var Profile.LevelText || status=1
+    --canvas 270x480 --screen Home:270x480:gum/artifacts/snkrx-ref/Home-gum.png --text-var Profile.LevelText \
+    --split Scene --swap Profile.Art=../../Snapback.Desktop/Content/Ui/unit-pip.png \
+    --swap Stage.Map=../../Snapback.Desktop/Content/Ui/art_map-glasshollow.png || status=1
 fi
 
 # The same screen zoomed (canvas * zoom), against Gum.MonoGame in-process with Camera.Zoom = zoom and text oversampling from the
-# prebuilt FontCache pages (Home.bin is baked with --text-scale 2 3 2.6666667, gum/scripts/snkrx-bake.sh). Tolerance 0.
+# prebuilt FontCache pages (Home.bin is baked with --text-scale 2 3 2.6666667, gum/scripts/snkrx-bake.sh). Tolerance 0, except
+# zoom 8/3 with k = 8/3: Gum asks for the 53.33-style pages, which do not exist, and keeps its regular font, while GabKit draws
+# from the smallest baked page above the raster size (oversampled, crisper). That case is informational; it saves a text crop of
+# both renders and prints the pixel count that differs in it. GabKit alone must resolve every Home text node to a raster page.
 if [[ $# -eq 0 && -f gum/artifacts/snkrx/Home.bin ]]; then
   zoomed() { # zoom, text scale, [extra app args]
     local z="$1" k="$2"; shift 2
@@ -43,10 +48,10 @@ if [[ $# -eq 0 && -f gum/artifacts/snkrx/Home.bin ]]; then
     "${app[@]}" --out "artifacts/mono/conformance-home-z${z//\//_}-k${k//\//_}" --gum-project "$snk" --gumx Snapback.gumx \
       --bin gum/artifacts/snkrx/Home.bin --canvas 270x480 --screen "Home:${w}x${h}" --zoom "$z" --text-scale "$k" --gum-ref "$@"
   }
-  zoomed 2 2 || status=1
-  zoomed 3 3 || status=1
-  zoomed 8/3 8/3 || status=1
-  # k=3 at zoom 8/3: Gum swaps the 15px text to its Font40 page itself (15 * 8/3), GabKit draws it from Font45 (missing, regular font).
+  zoomed 2 2 --expect-oversampled || status=1
+  zoomed 3 3 --expect-oversampled || status=1
+  zoomed 8/3 8/3 --informational --expect-oversampled --crop-node Coins || status=1
+  # k=3 at zoom 8/3: Gum swaps the 15px text to its Font40 page itself (15 * 8/3), GabKit draws it from Font45.
   zoomed 8/3 3 --informational || true
 fi
 exit $status

@@ -76,6 +76,14 @@ static unsafe partial class Program
         Eq(0f, cmds[4].glyph_scale, "nine-slice has no glyph scale");
         Eq(gk_status.ok, GabKitNative.gk_gum_tree_set_text_scale(rt, tree, 1), "gum text scale back to 1");
 
+        uint cb, ce, root = 0;
+        Eq(gk_status.ok, GabKitNative.gk_gum_node_cmd_range(rt, tree, root, &cb, &ce), "gum command range of the root");
+        Eq(0u, cb, "root range begins at 0");
+        Eq(f.cmd_count, ce, "root range ends at the command count");
+        Eq(gk_status.ok, GabKitNative.gk_gum_node_cmd_range(rt, tree, t1, &cb, &ce), "gum command range of T1");
+        Eq(3u, ce - cb, "T1 owns its three glyphs");
+        Eq(gk_status.invalid_argument, GabKitNative.gk_gum_node_cmd_range(rt, tree, 999, &cb, &ce), "gum command range of an unknown node");
+
         uint hit;
         Eq(gk_status.ok, GabKitNative.gk_gum_hit_test(rt, tree, 20, 20, &hit), "gum hit test");
         gk_rect r;

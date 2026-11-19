@@ -47,16 +47,46 @@ static class Common
         return GumTextures.Load(device, s);
     };
 
-    public static void SavePng(GraphicsDevice device, RenderTarget2D rt, string path)
+    /// <summary>The target's pixels with alpha forced to 255: gumcli's screenshot does so for a requested background (ScreenshotAlphaFlattener), and so does the Zig renderer.</summary>
+    public static Color[] Pixels(RenderTarget2D rt)
     {
         var px = new Color[rt.Width * rt.Height];
         rt.GetData(px);
-        // gumcli's screenshot forces alpha to 255 for a requested background (ScreenshotAlphaFlattener), so does the Zig renderer.
         for (int i = 0; i < px.Length; i++) px[i].A = 255;
-        using var tmp = new Texture2D(device, rt.Width, rt.Height, false, SurfaceFormat.Color);
+        return px;
+    }
+
+    public static void SavePixels(GraphicsDevice device, Color[] px, int w, int h, string path)
+    {
+        using var tmp = new Texture2D(device, w, h, false, SurfaceFormat.Color);
         tmp.SetData(px);
         using var f = File.Create(path);
-        tmp.SaveAsPng(f, rt.Width, rt.Height);
+        tmp.SaveAsPng(f, w, h);
+    }
+
+    public static void SavePng(GraphicsDevice device, RenderTarget2D rt, string path) => SavePixels(device, Pixels(rt), rt.Width, rt.Height, path);
+
+    public static Color[] Crop(Color[] px, int stride, Rectangle r)
+    {
+        var o = new Color[r.Width * r.Height];
+        for (int y = 0; y < r.Height; y++) Array.Copy(px, (r.Y + y) * stride + r.X, o, y * r.Width, r.Width);
+        return o;
+    }
+
+    public static int CountDiff(Color[] a, Color[] b)
+    {
+        int n = 0;
+        for (int i = 0; i < a.Length; i++) if (a[i] != b[i]) n++;
+        return n;
+    }
+
+    /// <summary>The canvas rectangle of `node` as target pixels at `zoom`, padded and clamped to the target.</summary>
+    public static Rectangle CropRect(GumTree tree, string path, float zoom, int pad, int w, int h)
+    {
+        GumRect r = tree.NodeRect(tree.Find(path));
+        int x0 = Math.Max(0, (int)MathF.Floor(r.X * zoom) - pad), y0 = Math.Max(0, (int)MathF.Floor(r.Y * zoom) - pad);
+        int x1 = Math.Min(w, (int)MathF.Ceiling((r.X + r.Width) * zoom) + pad), y1 = Math.Min(h, (int)MathF.Ceiling((r.Y + r.Height) * zoom) + pad);
+        return new Rectangle(x0, y0, Math.Max(1, x1 - x0), Math.Max(1, y1 - y0));
     }
 }
 
@@ -70,7 +100,7 @@ static class Conformance
         using var batch = new SpriteBatch(device);
         var drawer = new GumDrawer { Sampler = o.Sampler };
         int failures = 0;
-        var gumRefs = new System.Collections.Generic.List<(Screen s, string reference, string shot, string diff)>();
+        var gumRefs = new System.Collections.Generic.List<(Screen s, string reference, string shot, string diff, Rectangle crop, Color[]? gabCrop)>();
         foreach (var s in o.Screens)
         {
             using var tree = project.CreateTree(s.Name);
@@ -84,10 +114,21 @@ static class Conformance
             string baseName = Path.GetFileName(s.Name);
             string shot = Path.Combine(o.OutDir, baseName + ".png");
             Common.SavePng(device, target, shot);
+            Rectangle crop = default;
+            Color[]? gabCrop = null;
+            if (o.CropNode != null)
+            {
+                crop = Common.CropRect(tree, o.CropNode, o.Zoom, 6, s.Width, s.Height);
+                gabCrop = Common.Crop(Common.Pixels(target), s.Width, crop);
+                Common.SavePixels(device, gabCrop, crop.Width, crop.Height, Path.Combine(o.OutDir, baseName + "-crop-gabkit.png"));
+            }
+            if (o.TextScale > 1 && o.Bin != null) failures += TextPages(o, s);
+            if (o.SplitNode != null && s == o.Screens[0]) failures += Splits(device, batch, drawer, tree, o, s, target);
+            if (o.Swaps.Count > 0 && s == o.Screens[0]) failures += Swaps(device, batch, drawer, tree, project, o, s, target);
             if (s.Reference == null && !o.GumRef) { Console.WriteLine($"{s.Name}: rendered {shot} (no reference)"); continue; }
             string diff = Path.Combine(o.OutDir, baseName + "-diff.png");
             string reference = s.Reference ?? Path.Combine(o.OutDir, baseName + "-gum.png");
-            if (s.Reference == null) gumRefs.Add((s, reference, shot, diff));
+            if (s.Reference == null) gumRefs.Add((s, reference, shot, diff, crop, gabCrop));
             else
             {
                 Console.Write($"{s.Name}: ");
@@ -99,15 +140,145 @@ static class Conformance
         if (gumRefs.Count > 0)
         {
             using var scope = GumReference.Begin(device, o);
-            foreach (var (s, reference, shot, diff) in gumRefs)
+            foreach (var (s, reference, shot, diff, crop, gabCrop) in gumRefs)
             {
-                scope.Render(device, s, reference);
+                Color[] gumPx = scope.Render(device, s, reference);
                 Console.Write($"{s.Name} (zoom {o.Zoom:0.####}, text scale {o.TextScale:0.####}) vs Gum.MonoGame in-process: ");
                 if (Common.Run(Path.Combine(o.Tools, "gum-diff"), new[] { shot, reference, diff, "--tol", "0" }) != 0 && !o.Informational) failures++;
+                if (gabCrop != null)
+                {
+                    Color[] gumCrop = Common.Crop(gumPx, s.Width, crop);
+                    string baseName = Path.GetFileName(s.Name);
+                    Common.SavePixels(device, gumCrop, crop.Width, crop.Height, Path.Combine(o.OutDir, baseName + "-crop-gum.png"));
+                    Console.WriteLine($"{s.Name} crop {o.CropNode} ({crop.Width}x{crop.Height} at {crop.X},{crop.Y}): {Common.CountDiff(gabCrop, gumCrop)} of {gumCrop.Length} pixels differ " +
+                                      $"(crops in {o.OutDir}: {baseName}-crop-gabkit.png, {baseName}-crop-gum.png)");
+                }
             }
         }
         Console.WriteLine(failures == 0 ? "conformance: PASS" : $"conformance: FAIL ({failures} screen(s))");
         return failures == 0 ? 0 : 1;
+    }
+
+    /// <summary>
+    /// GabKit-only: which FontCache page each text node of the screen resolves to at the text scale (`gum-bake --dump-text` on the
+    /// bake), printed as a count. Fails only with `--expect-oversampled` and a node left on its regular font.
+    /// </summary>
+    static int TextPages(Options o, Screen s)
+    {
+        var psi = new ProcessStartInfo(Path.Combine(o.Tools, "gum-bake")) { UseShellExecute = false, RedirectStandardOutput = true };
+        foreach (var a in new[] { o.Bin!, "--text-scale", o.TextScale.ToString("R", System.Globalization.CultureInfo.InvariantCulture), "--dump-text", s.Name })
+            psi.ArgumentList.Add(a);
+        using var p = Process.Start(psi) ?? throw new InvalidOperationException("cannot start gum-bake");
+        string output = p.StandardOutput.ReadToEnd();
+        p.WaitForExit();
+        var lines = output.Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        string summary = lines.LastOrDefault(l => l.StartsWith("text nodes:")) ?? "no summary";
+        Console.WriteLine($"{s.Name} text pages at text scale {o.TextScale:0.####} (GabKit): {summary}");
+        bool allRaster = p.ExitCode == 0 && summary.Contains("regular: 0 ");
+        if (!allRaster)
+            foreach (var l in lines.Where(l => l.Contains("-> regular") || l.Contains("MissingFont"))) Console.WriteLine("  " + l);
+        return o.ExpectOversampled && !allRaster ? 1 : 0;
+    }
+
+    static bool SamePixels(Color[] a, Color[] b) => Common.CountDiff(a, b) == 0;
+
+    /// <summary>
+    /// Draws `[0, end(node))` then `[end(node), count)` into one target and requires the pixels of one full draw; then the same for
+    /// a sweep of other split points, each of which either draws identically or throws for splitting a clip (and leaves the
+    /// drawer usable).
+    /// </summary>
+    static int Splits(GraphicsDevice device, SpriteBatch batch, GumDrawer drawer, GumTree tree, Options o, Screen s, RenderTarget2D target)
+    {
+        int failures = 0;
+        float cw = o.CanvasW, ch = o.CanvasH;
+        void Full()
+        {
+            device.SetRenderTarget(target);
+            device.Clear(Common.Background);
+            drawer.Draw(tree, batch, cw, ch, o.Zoom);
+            device.SetRenderTarget(null);
+        }
+        Full();
+        Color[] full = Common.Pixels(target);
+        int count = tree.CommandRange(GumNode.Root).end;
+        int at = tree.CommandRange(tree.Find(o.SplitNode!)).end;
+        // 0 identical, 1 refused (a clip is split), 2 different
+        int Split(int cut)
+        {
+            device.SetRenderTarget(target);
+            device.Clear(Common.Background);
+            try
+            {
+                drawer.Draw(tree, batch, cw, ch, o.Zoom, 0, cut);
+                drawer.Draw(tree, batch, cw, ch, o.Zoom, cut, count);
+            }
+            catch (InvalidOperationException) { return 1; }
+            finally { device.SetRenderTarget(null); }
+            return SamePixels(Common.Pixels(target), full) ? 0 : 2;
+        }
+        bool ok = Split(at) == 0;
+        Console.WriteLine($"{s.Name}: draw [0,{at}) + [{at},{count}) ({o.SplitNode}) == one full draw: {(ok ? "identical" : "DIFFERENT or split a clip")}");
+        if (!ok) failures++;
+        int identical = 0, threw = 0, differ = 0;
+        int step = Math.Max(1, count / 64);
+        for (int cut = 1; cut < count; cut += step)
+        {
+            switch (Split(cut))
+            {
+                case 0: identical++; break;
+                case 1: threw++; break;
+                default: differ++; break;
+            }
+        }
+        Full();
+        bool recovered = SamePixels(Common.Pixels(target), full);
+        Console.WriteLine($"{s.Name}: split sweep of {count} commands: {identical} identical, {threw} refused (inside a clip), {differ} different; full draw after the sweep: {(recovered ? "identical" : "DIFFERENT")}");
+        if (differ != 0 || !recovered) failures++;
+        // an out-of-range slice
+        try { drawer.Draw(tree, batch, cw, ch, o.Zoom, 0, count + 1); failures++; Console.WriteLine("range past the end was not refused"); }
+        catch (ArgumentOutOfRangeException) { }
+        return failures;
+    }
+
+    /// <summary>
+    /// A runtime SourceFile write with a path the bake holds through `gum-bake --texture` (a host-swapped sprite): sizing in
+    /// percent of the source file follows the new texture, and the render changes. A path outside the table is refused.
+    /// </summary>
+    static int Swaps(GraphicsDevice device, SpriteBatch batch, GumDrawer drawer, GumTree tree, GumProject project, Options o, Screen s, RenderTarget2D target)
+    {
+        int failures = 0;
+        var load = Common.Loader(device, o.ProjectDir);
+        Color[] Render()
+        {
+            device.SetRenderTarget(target);
+            device.Clear(Common.Background);
+            drawer.Draw(tree, batch, o.CanvasW, o.CanvasH, o.Zoom);
+            device.SetRenderTarget(null);
+            return Common.Pixels(target);
+        }
+        foreach (var (nodePath, path) in o.Swaps)
+        {
+            GumNode node = tree.Find(nodePath);
+            using Texture2D tex = load(path);
+            Color[] before = Render();
+            tree.Set(node, "WidthUnits", 3); // PercentageOfSourceFile
+            tree.Set(node, "HeightUnits", 3);
+            tree.Set(node, "Width", 100f);
+            tree.Set(node, "Height", 100f);
+            tree.Set(node, "SourceFile", path);
+            Color[] after = Render();
+            GumRect r = tree.NodeRect(node);
+            bool sized = MathF.Abs(r.Width - tex.Width) < 1e-3f && MathF.Abs(r.Height - tex.Height) < 1e-3f;
+            bool changed = Common.CountDiff(before, after) > 0;
+            Console.WriteLine($"{s.Name}: swap {nodePath} -> {Path.GetFileName(path)}: node {r.Width:0.###}x{r.Height:0.###} vs texture {tex.Width}x{tex.Height} " +
+                              $"({(sized ? "sizing follows" : "SIZING DOES NOT FOLLOW")}), render {(changed ? "changed" : "UNCHANGED")}");
+            if (!sized || !changed) failures++;
+        }
+        bool refused = false;
+        try { tree.Set(tree.Find(o.Swaps[0].Node), "SourceFile", "../../not-baked.png"); }
+        catch (Exception) { refused = true; }
+        Console.WriteLine($"{s.Name}: swap to a texture outside the bake is {(refused ? "refused" : "NOT REFUSED")}");
+        return failures + (refused ? 0 : 1);
     }
 }
 
@@ -145,7 +316,7 @@ sealed class GumReference : IDisposable
     }
 
     /// <summary>Renders screen <paramref name="s"/> and saves it to <paramref name="png"/>; the element is removed afterwards.</summary>
-    public void Render(GraphicsDevice device, Screen s, string png)
+    public Color[] Render(GraphicsDevice device, Screen s, string png)
     {
         ElementSave element = ObjectFinder.Self.GumProjectSave!.Screens.First(x => x.Name == s.Name);
         var gue = element.ToGraphicalUiElement(SystemManagers.Default)!;
@@ -160,8 +331,10 @@ sealed class GumReference : IDisposable
             service.Draw();
             device.SetRenderTarget(null);
         }
-        Common.SavePng(device, target, png);
+        Color[] px = Common.Pixels(target);
+        Common.SavePixels(device, px, target.Width, target.Height, png);
         gue.RemoveFromRoot();
+        return px;
     }
 
     internal static void Oversample(Gum.Wireframe.GraphicalUiElement e, float k)

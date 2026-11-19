@@ -172,6 +172,16 @@ test "emit: sprite source rectangles, clipping, visibility and tint" {
     try std.testing.expectEqualStrings("Kit/t.png", l.textures[q.texture]);
     try std.testing.expectEqualStrings("Kit/n.png", l.textures[q2.texture]);
     try std.testing.expectEqual(draw.Rect{ .x = 0, .y = 0, .w = 48, .h = 48 }, q2.src);
+    // command ranges: a clipping node owns its push and pop, a hidden node is empty, siblings tile the list
+    const clip = t.find("Clip").?;
+    try std.testing.expectEqual(@as(u32, 0), clip.cmd_begin);
+    try std.testing.expectEqual(@as(u32, 3), clip.cmd_end);
+    const hidden = t.find("Hidden").?;
+    try std.testing.expectEqual(hidden.cmd_begin, hidden.cmd_end);
+    const whole = t.find("Whole").?;
+    try std.testing.expectEqual(@as(u32, 3), whole.cmd_begin);
+    try std.testing.expectEqual(@as(u32, 4), whole.cmd_end);
+    try std.testing.expectEqual(@as(u32, 4), t.root.cmd_end);
 }
 
 test "emit: nine slice border, border scale and center-only frame" {
@@ -493,7 +503,7 @@ test "baker adds the raster sizes of a text scale for the pages that exist" {
         \\char id=65 x=0 y=0 width=5 height=8 xoffset=0 yoffset=1 xadvance=6 page=0 chnl=15
     ;
     // sizes 10 (regular), 30 (k = 3), 20 (k = 2) exist; 40 (FontScale 2 * k = 2) and 60 (FontScale 2 * k = 3) do not
-    for ([_][]const u8{ "Font10Test", "Font20Test", "Font30Test" }) |name| {
+    for ([_][]const u8{ "Font10Test", "Font20Test", "Font27Test", "Font30Test" }) |name| {
         try ms.put(try std.fmt.allocPrint(a, "FontCache/{s}.fnt", .{name}), try std.fmt.allocPrint(a, fnt, .{name}));
         try ms.put(try std.fmt.allocPrint(a, "FontCache/{s}_0.png", .{name}), png);
     }
@@ -519,6 +529,19 @@ test "baker adds the raster sizes of a text scale for the pages that exist" {
     try std.testing.expectEqual(@as(usize, 3), scaled.fonts.len);
     try std.testing.expect(scaled.findFont("FontCache/Font20Test.fnt") != null);
     try std.testing.expect(scaled.findFont("FontCache/Font30Test.fnt") != null);
+    // k = 1.3333: FontScale 2 asks for 26.67, which has no exact page; the whole-number page 27 is baked
+    const frac = try bake.bakeWith(a, ms.source(), &diag, "P.gumx", .{ .text_scales = &.{1.3333} });
+    try std.testing.expect(!diag.failed());
+    try std.testing.expectEqual(@as(usize, 2), frac.fonts.len);
+    try std.testing.expect(frac.findFont("FontCache/Font27Test.fnt") != null);
+    // --texture: a PNG no variable names joins the table; a missing one fails the bake
+    try ms.put("Extra/x.png", png);
+    const extra = try bake.bakeWith(a, ms.source(), &diag, "P.gumx", .{ .textures = &.{"Extra/x.png"} });
+    try std.testing.expect(!diag.failed());
+    var found = false;
+    for (extra.textures) |tx| found = found or std.mem.eql(u8, tx.path, "Extra/x.png");
+    try std.testing.expect(found);
+    try std.testing.expectError(error.LoadFailed, bake.bakeWith(a, ms.source(), &diag, "P.gumx", .{ .textures = &.{"Extra/none.png"} }));
 }
 
 test "baker ignores Wrap on text and containers but not on sprites" {

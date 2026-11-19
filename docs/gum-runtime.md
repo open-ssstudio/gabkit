@@ -6,8 +6,8 @@ and draws the list with GabKit.Mono's `SpriteBatch` executor ([architecture.md](
 Gum.MonoGame; the Gum editor and its files stay the authoring tool either way.
 
 snkrx (2026-11-19): 44 of its 45 screens bake, lay out and emit; `Unit` needs rotation. Its Home renders
-pixel-identical to Gum through both the raylib backend and GabKit.Mono, and through GabKit.Mono also at zoom 2, 3 and
-8/3 with oversampled text. `gum/scripts/snkrx-bake.sh` and `snkrx-proof.sh` reproduce it from a
+pixel-identical to Gum through both the raylib backend and GabKit.Mono, and through GabKit.Mono also at zoom 2 and 3 with
+oversampled text (at 8/3 text is oversampled from the nearest baked page, which Gum cannot match, see "Font pages"). `gum/scripts/snkrx-bake.sh` and `snkrx-proof.sh` reproduce it from a
 copy of the project, never from snkrx's checkout.
 
 UI is presentation, so it belongs to the host, not to GabKit's core. This runtime covers a host written in Zig on
@@ -121,14 +121,51 @@ using the regular font. The runtime reproduces that with two tree-level numbers,
   scissor rectangle (transformed, rounded, clamped to the target, intersected with the parent clip). It allocates nothing
   per frame.
 
-**Font pages.** The bake must contain the raster pages, so `gum-bake --text-scale K` (repeatable) adds every
-`size * max(1, fscale * K)` that has a FontCache file to the font set. The FontCache pages come from Gum's tooling:
-`gum/scripts/snkrx-bake.sh` with `SNKRX_TEXT_SCALES="2 3"` makes a private copy of the project with every integer
-`FontSize` multiplied by `k`, runs `gumcli fonts` on it (it has no size option) and copies the new pages in; a size
-whose product is not a whole number gets no new page and keeps the regular font. A host that draws at a zoom must bake
-with the scale it will use, or its text silently stays at the regular size. Open: a game that runs at any device zoom
-(snkrx rasterizes at runtime with KernSmith) needs the runtime to pick the nearest baked page at or above the raster
-size instead of the regular font, so a few baked scales cover every device.
+**Font pages.** A text of size `FontSize` at raster size `R = FontSize * max(1, FontScale * k)` draws from:
+
+1. the baked page of exactly `R` (Gum's own choice), else
+2. the smallest baked page of the same font variant (everything in the FontCache name but the size: family, outline,
+   bold, italic, smoothing) whose size is at least `R`, else
+3. the regular font.
+
+The compensation scale is `FontSize / page size` in both cases, so a page a little above `R` draws a little smaller
+on the grid, and a few baked scales cover every device zoom up to the largest. `Tree.init` indexes the baked pages
+per variant, sizes ascending, so the pick is a hash lookup and a binary search, with no allocation. A family name that
+starts with a digit cannot be split from its size and is only found by exact size. Zoom 2 and 3 find exact pages, so
+their parity with Gum is unchanged.
+
+The bake must contain the pages. `gum-bake --text-scale K` (repeatable) adds, for every size and `FontScale` found (and
+1), each raster size `R` and its whole-number page `ceil(R - 1e-4)`, the size gumcli can generate; only pages that
+exist in the project are baked. The FontCache pages come from Gum's tooling: `gum/scripts/snkrx-bake.sh` with
+`SNKRX_TEXT_SCALES="2.6666667 2 3"` makes a private copy of the project with every integer `FontSize` replaced by
+`ceil(FontSize * k - 1e-4)`, runs `gumcli fonts` on it (it has no size option) and copies the new pages in. A text whose
+`FontScale` is not 1 gets no page of its own and takes the smallest baked page above its raster size, or the regular
+font. A host that draws at a zoom must bake a scale at or above it, or its text stays at the regular size.
+
+Status at 8/3 (snkrx Home, the 270 px canvas on a 720 px screen, `k` 8/3): all 75 text nodes draw from a raster page
+(`gum-bake Home.bin --text-scale 2.6666667 --dump-text Home` prints the page of each node and the count), e.g. size 8
+from `Font22` (21.33 asked) and size 15 from `Font40`. Gum.MonoGame at 8/3 asks for the `53.33`-style pages, which
+`gumcli` cannot produce, so it keeps its regular font there and draws blurry text; GabKit's render differs from it by
+design, and `mono-conformance.sh` runs that case as informational (it saves a crop of the coin counter from both
+renders and prints how many of its pixels differ).
+
+**Host-swapped textures.** A sprite whose `SourceFile` the host writes at runtime (`tree.Set(node, "SourceFile", path)`)
+needs the PNG in the texture table, and the bake only holds files a baked variable names. `gum-bake --texture PATH`
+(repeatable; relative to the project directory, spelled as a `SourceFile` value, e.g.
+`../../Snapback.Desktop/Content/Ui/unit-pip.png`) adds one; a missing file or a non-PNG fails the bake. `snkrx-bake.sh`
+passes every `unit-*.png` and `art_map-*.png` under `Snapback.Desktop/Content/Ui` by default (`SNKRX_EXTRA_TEXTURES`
+replaces the list). A path outside the table is refused (`UnknownTexture`); sizes in percent of the source file follow
+the new texture on the next layout.
+
+**Command ranges.** A host that draws its own sprites between parts of a screen executes a slice of the list. Every
+emission records, per node, the commands its subtree produced: `Node.cmd_begin..cmd_end`, ABI `gk_gum_node_cmd_range`,
+`GumTree.CommandRange(node)`. The range holds the node, its scissor push and pop, and its descendants; a hidden node
+(and its descendants) or a node that draws nothing has an empty range; a draw that reports `changed == 0` keeps the
+previous ranges; `invalid_argument` before the first draw. `GumDrawer.Draw(tree, batch, w, h, zoom, start, end)`
+executes only `[start, end)`, beginning and ending the batch itself; it throws `InvalidOperationException` when the
+slice starts or ends inside a scissor push/pop pair (top-level siblings never do) and `ArgumentOutOfRangeException` for
+a range outside the list. The full `Draw` is the `0..count` case; drawing `[0, end(Scene))` then `[end(Scene), count)`
+into one target gives the same pixels. Still 0 allocations per frame.
 
 **Differences from Gum.** Mirrored from Gum.MonoGame 2026.11.2.1, the first release with prebuilt oversampling
 (the zoom 1 references still come from gumcli 2026.10.1.1, and zoom 1 renders agree with both). Gum picks the raster
@@ -169,11 +206,15 @@ All Zig; `zig build test` in `gum/` runs every step.
   is the only non-Zig step. Exactness is proven on one GL driver; loosen a screen's threshold only with a measured
   value.
 - **Zoomed text, GabKit.Mono:** `scripts/mono-conformance.sh` also renders snkrx's Home at zoom 2 (`k` 2), 3 (`k` 3) and
-  8/3 (`k` 8/3) into a target of `270 x 480 * zoom` and compares it at tolerance 0 with Gum.MonoGame 2026.11.2.1 in
-  the same process (`Camera.Zoom = z`, `UseFontOversampling`, the project's FontCache pages): 0 differing pixels in all
-  three. Zoom 8/3 with `k` 3 is printed as informational: Gum swaps the 15 px text to its own `Font40` page (15 * 8/3)
-  while GabKit draws it from the `k` page, `Font45`, which does not exist, so that one text keeps the regular font
-  (1392 of 921600 pixels, all inside that text). `Home.bin` is baked with `SNKRX_TEXT_SCALES="2 3 2.6666667"`.
+  8/3 (`k` 8/3) into a target of `270 x 480 * zoom` and compares it with Gum.MonoGame 2026.11.2.1 in the same
+  process (`Camera.Zoom = z`, `UseFontOversampling`, the project's FontCache pages): 0 differing pixels at zoom 2 and 3
+  (tolerance 0). Zoom 8/3 with `k` 8/3 and with `k` 3 are informational (Gum asks for pages that do not exist, or swaps
+  the 15 px text to its own `Font40`), and a GabKit-only check requires every Home text node to resolve to a raster page
+  at each of the three scales (75 of 75). `Home.bin` is baked with `SNKRX_TEXT_SCALES="2.6666667 2 3"`.
+- **Host-swapped textures and command ranges:** the same script swaps Home's `Profile.Art` and `Stage.Map` to baked
+  `--texture` files at runtime (sizing in percent of the source file follows, the render changes, a path outside the
+  bake is refused) and draws Home as `[0, end(Scene))` + the rest, pixel-identical to one full draw, with a sweep of
+  other split points (each identical or refused for splitting a clip).
 
 ## Placement
 

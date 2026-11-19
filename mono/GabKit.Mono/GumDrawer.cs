@@ -40,14 +40,37 @@ public sealed class GumDrawer
     /// crisp text. Begins and ends the batch itself, more than once when the list clips: the batch must not be open on
     /// entry, and is ended on return. The device's scissor rectangle is restored. Returns the tree's `changed` flag.
     /// </summary>
-    public unsafe bool Draw(GumTree tree, SpriteBatch batch, float canvasW, float canvasH, float zoom = 1f)
+    public bool Draw(GumTree tree, SpriteBatch batch, float canvasW, float canvasH, float zoom = 1f) =>
+        DrawRange(tree, batch, canvasW, canvasH, zoom, 0, -1);
+
+    /// <summary>
+    /// <see cref="Draw(GumTree, SpriteBatch, float, float, float)"/> for the commands <c>[start, end)</c> of the tree's list
+    /// only (see <see cref="GumTree.CommandRange"/>: a node's subtree is one range), so a host can draw its own sprites
+    /// between two parts of a screen. It updates the tree, then begins and ends the batch itself, like the full draw
+    /// (<c>0..count</c>, which gives the same pixels). The range must not split a clip: it throws
+    /// <see cref="InvalidOperationException"/> when it starts or ends inside a scissor push/pop pair, and
+    /// <see cref="ArgumentOutOfRangeException"/> when it is not within the list.
+    /// </summary>
+    public bool Draw(GumTree tree, SpriteBatch batch, float canvasW, float canvasH, float zoom, int start, int end)
+    {
+        if (end < 0) throw new ArgumentOutOfRangeException(nameof(end), end, "end must not be negative");
+        return DrawRange(tree, batch, canvasW, canvasH, zoom, start, end);
+    }
+
+    /// <summary>`end` of -1 is the whole list.</summary>
+    unsafe bool DrawRange(GumTree tree, SpriteBatch batch, float canvasW, float canvasH, float zoom, int start, int end)
     {
         if (!(zoom > 0) || !float.IsFinite(zoom)) throw new ArgumentOutOfRangeException(nameof(zoom), zoom, "zoom must be finite and positive");
         this.zoom = zoom;
         tree.SetZoom(zoom);
         bool changed = tree.Update(canvasW, canvasH);
-        ReadOnlySpan<gk_gum_cmd> cmds = tree.Commands;
-        if (cmds.Length == 0) return changed;
+        ReadOnlySpan<gk_gum_cmd> all = tree.Commands;
+        if (end < 0) end = all.Length;
+        if (start < 0 || start > end || end > all.Length)
+            throw new ArgumentOutOfRangeException(nameof(start), $"range [{start}, {end}) is not within the {all.Length} commands of the list");
+        if (start != 0 || end != all.Length) CheckClipBalance(all, start, end);
+        if (start == end) return changed;
+        ReadOnlySpan<gk_gum_cmd> cmds = all.Slice(start, end - start);
 
         Texture2D[] textures = tree.Project.Textures;
         GraphicsDevice device = batch.GraphicsDevice;
@@ -95,6 +118,22 @@ public sealed class GumDrawer
             depth = 0;
         }
         return changed;
+    }
+
+    /// <summary>Throws when `[start, end)` starts or ends inside a scissor push/pop pair (no allocation).</summary>
+    static void CheckClipBalance(ReadOnlySpan<gk_gum_cmd> all, int start, int end)
+    {
+        int depth = 0;
+        for (int i = 0; i < end; i++)
+        {
+            gk_gum_cmd_kind k = all[i].kind;
+            if (k == gk_gum_cmd_kind.scissor_push) depth++;
+            else if (k == gk_gum_cmd_kind.scissor_pop) depth--;
+            if (i == start - 1 && depth != 0)
+                throw new InvalidOperationException($"command range starts at {start}, inside a clip");
+        }
+        if (start == 0 && depth < 0) throw new InvalidOperationException("unbalanced scissor_pop in the draw list");
+        if (depth != 0) throw new InvalidOperationException($"command range ends at {end}, inside a clip");
     }
 
     bool open;

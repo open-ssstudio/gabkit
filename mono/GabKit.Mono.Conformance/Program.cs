@@ -30,6 +30,14 @@ sealed class Options
     /// <summary>`--informational`: a `--gum-ref` difference is printed but does not fail the run (a case whose reference differs by design).</summary>
     public bool Informational;
     public string TextVar = "Title.Text";
+    /// <summary>`--crop-node PATH`: also save and compare (pixel count) the target region of that node, padded by 6 px, from both renders.</summary>
+    public string? CropNode;
+    /// <summary>`--expect-oversampled`: with a text scale above 1, fail unless every text node of each screen draws from a raster page (`gum-bake --dump-text`).</summary>
+    public bool ExpectOversampled;
+    /// <summary>`--split NODE`: draw `[0, end(NODE))` then the rest and compare with one full draw, and sweep other split points.</summary>
+    public string? SplitNode;
+    /// <summary>`--swap NODE=PATH` (repeatable): set the node's SourceFile at runtime and check sizing and drawing follow the new texture.</summary>
+    public List<(string Node, string Path)> Swaps = new();
     public int Frames = 2000, Warmup = 500;
 
     /// <summary>The project's `&lt;TextureFilter&gt;` (Gum clamps either way): Linear selects LinearClamp, anything else PointClamp.</summary>
@@ -68,6 +76,14 @@ sealed class Options
                 case "--text-scale": o.TextScale = Number(Next()); break;
                 case "--gum-ref": o.GumRef = true; break;
                 case "--informational": o.Informational = true; break;
+                case "--crop-node": o.CropNode = Next(); break;
+                case "--expect-oversampled": o.ExpectOversampled = true; break;
+                case "--split": o.SplitNode = Next(); break;
+                case "--swap":
+                    var sw = Next().Split('=', 2);
+                    if (sw.Length != 2) throw new ArgumentException("--swap NODE=PATH");
+                    o.Swaps.Add((sw[0], sw[1]));
+                    break;
                 case "--repo": o.Repo = Path.GetFullPath(Next()); break;
                 case "--tools": o.Tools = Path.GetFullPath(Next()); break;
                 case "--out": o.OutDir = Path.GetFullPath(Next()); break;
@@ -127,7 +143,8 @@ static class Program
             Console.Error.WriteLine(e.Message);
             Console.Error.WriteLine("usage: GabKit.Mono.Conformance [--bench] [--gum-project DIR] [--gumx FILE] [--bin BAKE] [--canvas WxH]\n" +
                                     "       [--screen Name:WxH[:ref.png]]... [--text-var Node.Var] [--frames N] [--tools DIR] [--out DIR] [--repo DIR] [--show-window]\n" +
-                                    "       [--zoom Z] [--text-scale K] [--gum-ref [--informational]]   (target = canvas * Z; --gum-ref renders the reference with Gum.MonoGame in-process)");
+                                    "       [--zoom Z] [--text-scale K] [--gum-ref [--informational]] [--crop-node PATH] [--expect-oversampled]\n" +
+                                    "       [--split NODE] [--swap NODE=PATH]...   (target = canvas * Z; --gum-ref renders the reference with Gum.MonoGame in-process)");
             return 2;
         }
         Directory.CreateDirectory(o.OutDir);

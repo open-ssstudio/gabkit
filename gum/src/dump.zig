@@ -22,6 +22,33 @@ fn layoutNode(w: *Io.Writer, n: *const tree.Node, depth: usize, ax: f32, ay: f32
     for (n.children.items) |c| try layoutNode(w, c, depth + 1, x, y);
 }
 
+/// The font each text node resolves at the tree's text scale: `oversampled` when it draws from a raster page,
+/// `regular` otherwise (no page at or above the raster size, a raster too close to the size, or a custom font).
+pub const TextReport = struct { total: u32 = 0, oversampled: u32 = 0 };
+
+/// One line per text node (`path`, font size, raster page and compensation or `regular`), then a summary line.
+pub fn textReport(w: *Io.Writer, t: *tree.Tree) Io.Writer.Error!TextReport {
+    var r: TextReport = .{};
+    try textNode(w, t, t.root, "", &r);
+    try w.print("text nodes: {d}, oversampled: {d}, regular: {d} (text scale {d})\n", .{ r.total, r.oversampled, r.total - r.oversampled, t.text_scale });
+    return r;
+}
+
+fn textNode(w: *Io.Writer, t: *tree.Tree, n: *const tree.Node, path: []const u8, r: *TextReport) Io.Writer.Error!void {
+    var buf: [256]u8 = undefined;
+    if (n.kind == .text) {
+        r.total += 1;
+        if (t.fontFor(n, &buf)) |regular| {
+            const ras = t.rasterFor(n, regular);
+            if (ras.font != regular) r.oversampled += 1;
+            try w.print("{s}{s}: size {d} scale {d} -> {s} (x{d:.4})\n", .{ path, n.name, n.p.font_size, n.p.font_scale, if (ras.font != regular) ras.font.name else "regular", ras.comp });
+        } else |e| try w.print("{s}{s}: {s}\n", .{ path, n.name, @errorName(e) });
+    }
+    var tmp: [512]u8 = undefined;
+    const sub = std.fmt.bufPrint(&tmp, "{s}{s}.", .{ path, n.name }) catch path;
+    for (n.children.items) |c| try textNode(w, t, c, sub, r);
+}
+
 fn rect(w: *Io.Writer, r: draw.Rect) Io.Writer.Error!void {
     try w.print("[{d},{d},{d},{d}]", .{ r.x, r.y, r.w, r.h });
 }
