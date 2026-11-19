@@ -830,6 +830,7 @@ pub const Tree = struct {
             .line_height = style.line_height,
             .scale = t.scale,
             .lang = t.language,
+            .direction = if (t.view) |view| if (view.rtl) .rtl else .ltr else null,
             .rich = if (attributed) |r| r.attrs else null,
         });
         n.text_cache[1] = n.text_cache[0];

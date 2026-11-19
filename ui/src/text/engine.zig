@@ -101,6 +101,7 @@ const Context = struct {
     features: []const c.hb_feature_t,
     max_width: f32,
     wrap: bool,
+    direction: Direction,
 };
 
 const Paint = struct {
@@ -321,6 +322,7 @@ pub const Engine = struct {
             .features = spec.features,
             .max_width = @max(0, req.max_width orelse std.math.inf(f32)),
             .wrap = req.wrap == .word and req.max_width != null,
+            .direction = req.direction orelse engine.direction,
         };
 
         try engine.analyze(req, lang_buf[0..lang.len :0], ctx);
@@ -398,7 +400,7 @@ pub const Engine = struct {
                 try engine.emitLine(false, draw, line, &x);
             }
         }
-        return .{ .id = id, .metrics = .{
+        return .{ .id = id, .direction = if (engine.lines.items.len != 0) engine.lines.items[0].dir else ctx.direction, .metrics = .{
             .w = width,
             .h = if (req.rich != null) height else @as(f32, @floatFromInt(engine.lines.items.len)) * line_height,
             .baseline = first_baseline,
@@ -578,7 +580,7 @@ pub const Engine = struct {
         const paragraph_cps = cps[begin..end];
         const leading = firstScript(paragraph_cps);
         const strong = firstStrongDirection(paragraph_cps);
-        const dir = strong orelse engine.direction;
+        const dir = strong orelse ctx.direction;
         // A neutral numeric string follows the interface alignment while digits retain reading order.
         const content_dir: Direction = if (strong == null and dir == .rtl and hasDigits(paragraph_cps)) .ltr else dir;
         var current_script: shape.Script = leading orelse c.HB_SCRIPT_COMMON;

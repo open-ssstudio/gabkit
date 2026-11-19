@@ -27,7 +27,8 @@ Set `Options.text_scale` from the OS content size and call `setTextScale` when i
 
 ## Shaping and layout
 
-The engine replaces each invalid UTF-8 byte with U+FFFD, including bytes in a truncated sequence. It finds line and grapheme boundaries and itemizes each paragraph by script and font coverage. It tries to keep a whole grapheme in one font so the face can position combining marks. Paragraphs use a single base direction. Neutral text aligns to the interface direction and numeric strings retain digit order. SheenBidi and mixed-direction reordering are U7 work.
+The engine replaces each invalid UTF-8 byte with U+FFFD, including bytes in a truncated sequence. It finds line and grapheme boundaries and itemizes each paragraph by script and font coverage. It tries to keep a whole grapheme in one font so the face can position combining marks. Paragraphs use a single base direction. For neutral paragraphs, each `Request.direction` can override the engine’s default interface direction.
+Numeric strings retain digit order, and strong LTR paragraphs keep their LTR alignment in an RTL interface. SheenBidi and mixed-direction reordering are U7 work.
 
 The engine shapes runs between word or legal line-break boundaries. Its shared four-way cache keys entries by face and variation, bitmap size class in 1/64 canvas pixels, OpenType features, script, direction, language and codepoints. It stores normalized advances and offsets in em units. The default is 1,024 sets. Runs above 128 codepoints or 256 output glyphs use reusable scratch storage.
 

@@ -19,17 +19,14 @@ pub const Run = struct {
 };
 
 pub const Script = c.hb_script_t;
-pub const Direction = enum {
-    ltr,
-    rtl,
+pub const Direction = @import("gk_ui_text_api").Direction;
 
-    fn hb(direction: Direction) c.hb_direction_t {
-        return switch (direction) {
-            .ltr => c.HB_DIRECTION_LTR,
-            .rtl => c.HB_DIRECTION_RTL,
-        };
-    }
-};
+fn hbDirection(direction: Direction) c.hb_direction_t {
+    return switch (direction) {
+        .ltr => c.HB_DIRECTION_LTR,
+        .rtl => c.HB_DIRECTION_RTL,
+    };
+}
 
 pub fn script(cp: u32) ?Script {
     if (cp <= 0x7f) return if (std.ascii.isAlphabetic(@intCast(cp))) c.HB_SCRIPT_LATIN else null;
@@ -170,7 +167,7 @@ pub const Cache = struct {
         cache.misses += 1;
 
         c.hb_buffer_clear_contents(cache.buffer);
-        c.hb_buffer_set_direction(cache.buffer, props.dir.hb());
+        c.hb_buffer_set_direction(cache.buffer, hbDirection(props.dir));
         c.hb_buffer_set_script(cache.buffer, props.script);
         c.hb_buffer_set_language(cache.buffer, props.language);
         const offset: u32 = if (item) |it| @intCast(it.offset) else 0;

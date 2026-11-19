@@ -1165,7 +1165,7 @@ test "non-wrapping text aligns signed overflow and reuses intrinsic layout" {
     rtl.rtl = true;
     _ = try layout.ensure(&t, rtl);
     _ = try cache.get(&t);
-    try testing.expectEqual(@as(u32, 1), probe.created);
+    try testing.expectEqual(@as(u32, 2), probe.created);
     try t.set(1, .halign, .end);
     _ = try layout.ensure(&t, view);
     const end = try cache.get(&t);

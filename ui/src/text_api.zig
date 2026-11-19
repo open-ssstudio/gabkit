@@ -14,6 +14,7 @@ pub const Error = error{ OutOfMemory, UnknownStyle, FontLoad, InvalidAttributes 
 /// Index into the engine's style table, resolved once per distinct style name (`schema.Text.style`).
 pub const StyleId = u32;
 
+pub const Direction = enum { ltr, rtl };
 pub const HAlign = enum { start, center, end };
 pub const Wrap = enum { none, word };
 
@@ -35,6 +36,8 @@ pub const Request = struct {
     lang: []const u8 = "",
     /// Attributes for text, indexed by Unicode codepoint. Storage is borrowed for layout().
     rich: ?Attributes = null,
+    /// Direction for paragraphs without a strong character. Null uses the engine's default.
+    direction: ?Direction = null,
 };
 
 pub const Tint = [4]u8;
@@ -88,7 +91,12 @@ pub const Metrics = struct {
 /// Opaque handle owned by the engine; valid until `release`.
 pub const LayoutId = enum(u32) { _ };
 
-pub const Layout = struct { id: LayoutId, metrics: Metrics };
+pub const Layout = struct {
+    id: LayoutId,
+    metrics: Metrics,
+    /// Effective direction of the first paragraph, if supplied by the engine.
+    direction: ?Direction = null,
+};
 
 pub const sdf_px = 48;
 pub const GlyphMode = enum(u8) { bitmap, sdf };

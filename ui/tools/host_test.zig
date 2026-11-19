@@ -104,12 +104,24 @@ test "Zig host shapes text, adds twenty typed rows, picks and reads a node" {
     try std.testing.expect(replacement.id != ids[0]);
     try std.testing.expectError(error.UnknownNode, first.@"/"().set(.visible, false));
 
-    _ = try screen.frame();
-    const title_node = screen.runtime.readNode(title.id).?;
-    const title_layout = title_node.text_cache[0].?.layout.id;
-    screen.setLocale("vi", true, null);
-    _ = try screen.frame();
-    try std.testing.expectEqual(title_layout, title_node.text_cache[0].?.layout.id);
+    try title.set(.text, .{ .literal = "42" });
+    try title.set(.halign, .start);
+    for ([_]ui.text_api.Wrap{ .word, .none }) |wrap| {
+        try title.set(.wrap, wrap);
+        screen.setLocale("vi", false, null);
+        const ltr = try screen.frame();
+        const left_x = ltr.list.commands[screen.commands(title.id).?.begin].glyph.dst.x;
+        screen.setLocale("vi", true, null);
+        const rtl = try screen.frame();
+        const right_x = rtl.list.commands[screen.commands(title.id).?.begin].glyph.dst.x;
+        try std.testing.expect(right_x - left_x > 100);
+
+        try title.set(.text, .{ .literal = "Left" });
+        const strong = try screen.frame();
+        const strong_x = strong.list.commands[screen.commands(title.id).?.begin].glyph.dst.x;
+        try std.testing.expectApproxEqAbs(left_x, strong_x, 6);
+        try title.set(.text, .{ .literal = "42" });
+    }
 }
 
 const RichLocale = struct {

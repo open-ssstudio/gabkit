@@ -52,7 +52,7 @@ pub fn full(t: *Tree, view: Tree.View) Error!void {
     }
     const scale = @min(view.pixels[0] / view.reference[0], view.pixels[1] / view.reference[1]) * view.zoom;
     if (!std.math.isFinite(scale) or scale <= 0) return error.InvalidView;
-    const changed_text_view = scale != t.scale or t.view == null;
+    const changed_text_view = scale != t.scale or t.view == null or t.view.?.rtl != view.rtl;
     t.view = view;
     t.scale = scale;
     for (t.nodes) |*n| {
@@ -622,7 +622,8 @@ fn prepareText(t: *Tree, n: *Node) Error!void {
         if (try t.textLayout(n, wrap_width)) |block| {
             const spare = width - block.metrics.w;
             const start = textAlignment(style.halign, spare);
-            const inset = if (t.view.?.rtl) spare - start else start;
+            const direction = block.direction orelse if (t.view.?.rtl) text.Direction.rtl else .ltr;
+            const inset = if (direction == .rtl) spare - start else start;
             // Wrapped lines are aligned by the engine, which clamps overflow insets to zero.
             const align_block = style.wrap == .none or (block.metrics.lines == 1 and spare < 0);
             const placed_text: Node.TextBlock = .{
