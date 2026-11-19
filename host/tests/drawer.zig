@@ -586,6 +586,25 @@ fn checkRuntimeTexture(drawer: *gpu.Drawer, target: *gpu.Offscreen) !void {
     try icon.setTexture(0);
     try screen.unregisterTexture(id);
     try std.testing.expectError(error.InvalidValue, icon.setTexture(id));
+
+    allocations.fail_index = std.math.maxInt(usize);
+    const jpeg = try drawer.loadImage(@embedFile("../src/gpu/testdata/progressive.jpg"), .{ .mips = true });
+    defer drawer.releaseTexture(jpeg);
+    try std.testing.expect(jpeg.mips);
+    try std.testing.expectEqual(48, jpeg.width);
+    try std.testing.expectEqual(64, jpeg.height);
+    const reused = try screen.registerTexture("jpeg", jpeg.width, jpeg.height, .{ 0, 0, 1, 1 });
+    try std.testing.expectEqual(id, reused);
+    try icon.setTexture(reused);
+    const replacement = try screen.collect();
+    _ = try drawer.render(target.*, .{ .ui_commands = replacement.list.commands, .ui_textures = &.{ null, jpeg } });
+    try target.readRgba(&pixels);
+    for (0..32 * 32) |i| {
+        const pixel = pixels[i * 4 ..][0..4];
+        for (pixel, [_]u8{ 0x22, 0x2c, 0x39, 0xff }) |actual, expected| {
+            try std.testing.expect(@abs(@as(i16, actual) - expected) <= 4);
+        }
+    }
 }
 
 fn checkMipmaps(drawer: *gpu.Drawer, device: gpu.Device) !void {

@@ -1,3 +1,4 @@
+const image = @import("image.zig");
 const std = @import("std");
 const host = @import("../../root.zig");
 const sdl = host.sdl;
@@ -265,18 +266,36 @@ pub const Drawer = struct {
         drawer.unfenced_submit = false;
     }
 
+    /// Detects PNG or JPEG by signature and uploads RGBA pixels.
+    pub fn loadImage(drawer: *Drawer, bytes: []const u8, options: TextureOptions) !Texture {
+        return switch (try image.format(bytes)) {
+            .png => drawer.loadPngWithOptions(bytes, options) catch |failure| switch (failure) {
+                error.PngStream, error.PngDecode, error.PngConvert => error.ImageDecode,
+                else => |other| other,
+            },
+            .jpeg => drawer.loadJpeg(bytes, options),
+        };
+    }
+
+    pub fn loadJpeg(drawer: *Drawer, jpeg: []const u8, options: TextureOptions) !Texture {
+        const decoded = try image.decodeJpeg(jpeg);
+        defer decoded.deinit();
+        return drawer.loadRgbaWithOptions(decoded.pixels, decoded.width, decoded.height, decoded.width * 4, options);
+    }
+
     pub fn loadPng(drawer: *Drawer, png: []const u8) !Texture {
-        const stream = sdl.SDL_IOFromConstMem(png.ptr, png.len) orelse return error.PngStream;
-        const surface = sdl.SDL_LoadPNG_IO(stream, true) orelse return error.PngDecode;
-        defer sdl.SDL_DestroySurface(surface);
-        const rgba = sdl.SDL_ConvertSurface(surface, sdl.SDL_PIXELFORMAT_RGBA32) orelse return error.PngConvert;
+        return drawer.loadPngWithOptions(png, .{});
+    }
+
+    fn loadPngWithOptions(drawer: *Drawer, png: []const u8, options: TextureOptions) !Texture {
+        const rgba = try image.decodePng(png);
         defer sdl.SDL_DestroySurface(rgba);
-        if (rgba[0].w <= 0 or rgba[0].h <= 0 or rgba[0].pitch <= 0) return error.InvalidTextureSize;
-        const w: u32 = @intCast(rgba[0].w);
-        const h: u32 = @intCast(rgba[0].h);
-        const pitch: u32 = @intCast(rgba[0].pitch);
-        const pixels: [*]const u8 = @ptrCast(rgba[0].pixels orelse return error.PngConvert);
-        return drawer.loadRgba(pixels[0 .. @as(usize, pitch) * h], w, h, pitch);
+        if (rgba.w <= 0 or rgba.h <= 0 or rgba.pitch <= 0) return error.InvalidTextureSize;
+        const w: u32 = @intCast(rgba.w);
+        const h: u32 = @intCast(rgba.h);
+        const pitch: u32 = @intCast(rgba.pitch);
+        const pixels: [*]const u8 = @ptrCast(rgba.pixels orelse return error.PngConvert);
+        return drawer.loadRgbaWithOptions(pixels[0 .. @as(usize, pitch) * h], w, h, pitch, options);
     }
 
     pub fn loadRgba(drawer: *Drawer, pixels: []const u8, w: u32, h: u32, pitch: u32) !Texture {
@@ -937,5 +956,6 @@ pub const Offscreen = struct {
 };
 
 test {
+    _ = image;
     _ = atlas;
 }

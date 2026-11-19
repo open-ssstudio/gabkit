@@ -93,6 +93,6 @@ pub const Scene = struct {
     fn load(scene: *Scene, drawer: *gpu.Drawer, path: []const u8) !gpu.Texture {
         const bytes = try std.Io.Dir.cwd().readFileAlloc(scene.io, path, scene.a, .limited(128 * 1024 * 1024));
         defer scene.a.free(bytes);
-        return drawer.loadPng(bytes);
+        return drawer.loadImage(bytes, .{});
     }
 };
