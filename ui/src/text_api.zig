@@ -96,6 +96,8 @@ pub const Layout = struct {
     metrics: Metrics,
     /// Effective direction of the first paragraph, if supplied by the engine.
     direction: ?Direction = null,
+    /// Scaled base style size in canvas pixels, or zero if the engine does not supply it.
+    em: f32 = 0,
 };
 
 pub const Line = struct {
@@ -129,6 +131,10 @@ pub const Glyph = struct {
     mode: GlyphMode,
     src: Rect,
     dst: Rect,
+};
+
+/// One entry per quad in an attributed layout. Plain layouts have an empty side array.
+pub const RichGlyph = struct {
     kind: GlyphKind = .glyph,
     /// Zero is the base style, other values are one plus the index into Attributes.styles.
     style: u32 = 0,
@@ -173,6 +179,7 @@ pub const Engine = struct {
         style: *const fn (ptr: *anyopaque, name: []const u8) Error!StyleId,
         layout: *const fn (ptr: *anyopaque, req: *const Request) Error!Layout,
         glyphs: *const fn (ptr: *anyopaque, id: LayoutId) []const Glyph,
+        richGlyphs: ?*const fn (ptr: *anyopaque, id: LayoutId) []const RichGlyph = null,
         lines: ?*const fn (ptr: *anyopaque, id: LayoutId) []const Line = null,
         linkCells: ?*const fn (ptr: *anyopaque, id: LayoutId) []const LinkCell = null,
         release: *const fn (ptr: *anyopaque, id: LayoutId) void,
@@ -189,6 +196,10 @@ pub const Engine = struct {
     }
     pub fn glyphs(e: Engine, id: LayoutId) []const Glyph {
         return e.vtable.glyphs(e.ptr, id);
+    }
+    pub fn richGlyphs(e: Engine, id: LayoutId) []const RichGlyph {
+        const get = e.vtable.richGlyphs orelse return &.{};
+        return get(e.ptr, id);
     }
     pub fn lines(e: Engine, id: LayoutId) []const Line {
         const get = e.vtable.lines orelse return &.{};
@@ -219,19 +230,6 @@ fn hitLinkCells(cells: []const LinkCell, x: f32, y: f32) u16 {
         i -= 1;
         const cell = cells[i];
         if (x >= cell.left and x < cell.right and y >= cell.top and y < cell.bottom) return cell.link;
-    }
-    return 0;
-}
-
-/// Hit-test glyph ink boxes.
-fn hitLink(quads: []const Glyph, x: f32, y: f32) u16 {
-    var i = quads.len;
-    while (i > 0) {
-        i -= 1;
-        const g = quads[i];
-        const r = g.dst;
-        const local_x = x + g.slant * (y - g.baseline);
-        if (local_x >= r.x and local_x < r.x + r.w and y >= r.y and y < r.y + r.h) return g.link;
     }
     return 0;
 }

@@ -262,13 +262,16 @@ test "paint maintains kerning, ffi ligatures and stacked Vietnamese marks and wa
 
     const g = engine.glyphs(painted.id);
     const unpainted = engine.glyphs(plain.id);
+    const paint = engine.richGlyphs(painted.id);
+    try t.expectEqual(0, engine.richGlyphs(plain.id).len);
     try t.expectEqual(unpainted.len, g.len);
-    for (g, unpainted) |quad, reference| {
-        try t.expectEqual(reference.cluster, quad.cluster);
+    for (g, unpainted, paint) |quad, reference, attrs| {
+        try t.expectEqual(attrs.cluster, attrs.order);
+        try t.expect(attrs.cluster != 5 and attrs.cluster != 6 and attrs.cluster != 11 and attrs.cluster != 12);
         try t.expectEqual(reference.src, quad.src);
         try t.expectApproxEqAbs(reference.dst.x, quad.dst.x, 0.0001);
         try t.expectEqual(reference.dst.y, quad.dst.y);
-        if (quad.cluster == 1) try t.expectEqual([4]u8{ 255, 0, 0, 255 }, quad.tint) else try t.expectEqual(api.white, quad.tint);
+        if (attrs.cluster == 1) try t.expectEqual([4]u8{ 255, 0, 0, 255 }, attrs.tint) else try t.expectEqual(api.white, attrs.tint);
     }
     const issues = try text.rich_validate.validate(a, parsed.text, markup, names, .{ .engine = &engine, .style = body });
     var ligatures: usize = 0;
@@ -304,7 +307,7 @@ test "shaping class split inside a word uses paragraph context and caches the jo
         try t.expectEqual(id, engine.shaped.items[part.glyph_end - 1].id);
         try t.expectEqual(@as(usize, 2), part.glyph_end - part.glyph_begin);
     }
-    try t.expectEqual(@as(u32, 2), engine.glyphs(split.id)[0].order);
+    try t.expectEqual(@as(u32, 2), engine.richGlyphs(split.id)[0].order);
     const hits = engine.stats().shaped_hits;
     engine.release((try engine.layout(&req)).id);
     try t.expectEqual(hits + 3, engine.stats().shaped_hits);
@@ -341,12 +344,12 @@ test "real emphasis uses the chain and synthetic emphasis preserves shaping" {
     var req: api.Request = .{ .style = real, .text = "R", .max_width = null, .rich = italic };
     const real_quad = try engine.layout(&req);
     defer engine.release(real_quad.id);
-    try t.expectEqual(@as(f32, 0), engine.glyphs(real_quad.id)[0].slant);
+    try t.expectEqual(@as(f32, 0), engine.richGlyphs(real_quad.id)[0].slant);
     try t.expect(engine.fonts.faces.items[engine.parts.items[0].props.face].real_italic);
     req.style = synthetic;
     const fake = try engine.layout(&req);
     defer engine.release(fake.id);
-    try t.expect(engine.glyphs(fake.id)[0].slant > 0);
+    try t.expect(engine.richGlyphs(fake.id)[0].slant > 0);
     req.rich = null;
     const plain = try engine.layout(&req);
     defer engine.release(plain.id);
@@ -355,7 +358,7 @@ test "real emphasis uses the chain and synthetic emphasis preserves shaping" {
     req.rich = bold;
     const weighted = try engine.layout(&req);
     defer engine.release(weighted.id);
-    try t.expectEqual(@as(f32, 0), engine.glyphs(weighted.id)[0].bold);
+    try t.expectEqual(@as(f32, 0), engine.richGlyphs(weighted.id)[0].bold);
     try t.expect(engine.fonts.faces.items[engine.parts.items[0].props.face].real_bold);
 }
 
@@ -406,7 +409,7 @@ test "linked pen cells include internal whitespace and the area above short lett
     var no_cells = api_engine.vtable.*;
     no_cells.linkCells = null;
     const ink = quads[0].dst;
-    try t.expectEqual(@as(u16, 1), quads[0].link);
+    try t.expectEqual(@as(u16, 1), engine.richGlyphs(layout.id)[0].link);
     const fallback: api.Engine = .{ .ptr = api_engine.ptr, .vtable = &no_cells };
     try t.expectEqual(@as(u16, 0), fallback.linkAt(layout.id, ink.x + ink.w / 2, ink.y + ink.h / 2));
 }
@@ -427,11 +430,16 @@ test "bitmap synthetic bold has distinct raster coverage and the same advance" {
     try t.expect(b.src.w > a.src.w);
     try t.expect(b.dst.x < a.dst.x);
     try t.expectApproxEqAbs((b.src.w - a.src.w) / 2, a.dst.x - b.dst.x, 1);
-    try t.expectEqual(@as(f32, 0), b.bold);
+    try t.expectEqual(@as(f32, 0), engine.richGlyphs(bold.id)[0].bold);
     try t.expectEqual(plain.metrics, bold.metrics);
     const again = try engine.layout(&req);
-    defer engine.release(again.id);
     try t.expectEqual(b, engine.glyphs(again.id)[0]);
+    try t.expectEqual(engine.richGlyphs(bold.id)[0], engine.richGlyphs(again.id)[0]);
+    engine.release(again.id);
+    req.rich = null;
+    const recycled = try engine.layout(&req);
+    defer engine.release(recycled.id);
+    try t.expectEqual(0, engine.richGlyphs(recycled.id).len);
 }
 
 test "malformed attributes report a dedicated error" {
@@ -475,12 +483,13 @@ test "icons grow their line, glue to neighbours, and carry link and fx metadata"
     try t.expectEqual(@as(u32, 2), glued.metrics.lines);
     try t.expect(glued.metrics.h > plain.metrics.h);
     const g = engine.glyphs(glued.id)[1];
-    try t.expectEqual(.icon, g.kind);
-    try t.expectEqual(@as(u32, 42), g.icon);
-    try t.expectEqual(@as(u16, 7), g.fx);
-    try t.expectEqual(@as(u32, 1), g.cluster);
-    try t.expectEqual(@as(u32, 1), g.order);
-    try t.expectEqual(names.palette[0].value, g.tint);
+    const attrs = engine.richGlyphs(glued.id)[1];
+    try t.expectEqual(.icon, attrs.kind);
+    try t.expectEqual(@as(u32, 42), attrs.icon);
+    try t.expectEqual(@as(u16, 7), attrs.fx);
+    try t.expectEqual(@as(u32, 1), attrs.cluster);
+    try t.expectEqual(@as(u32, 1), attrs.order);
+    try t.expectEqual(names.palette[0].value, attrs.tint);
     try t.expect(g.dst.y >= 0);
     try t.expectEqual(@as(u16, 1), engine.apiEngine().linkAt(glued.id, g.dst.x + g.dst.w / 2, g.dst.y + g.dst.h / 2));
     try t.expectEqual(@as(u16, 0), engine.apiEngine().linkAt(glued.id, -500, 0));
@@ -512,9 +521,10 @@ test "decoration quads share glyph metadata and require no atlas pins" {
     defer engine.release(layout.id);
     const quads = engine.glyphs(layout.id);
     try t.expectEqual(@as(usize, 8), quads.len);
-    try t.expectEqual(.underline, quads[1].kind);
-    try t.expectEqual(.strike, quads[2].kind);
-    try t.expectEqual(@as(u16, 2), quads[1].fx);
+    const paint = engine.richGlyphs(layout.id);
+    try t.expectEqual(.underline, paint[1].kind);
+    try t.expectEqual(.strike, paint[2].kind);
+    try t.expectEqual(@as(u16, 2), paint[1].fx);
     try t.expectEqual(@as(u16, 1), engine.apiEngine().linkAt(layout.id, quads[3].dst.x + 1, quads[3].dst.y + 0.1));
 }
 
@@ -528,7 +538,8 @@ test "warm retained 200-string rich screen allocates zero Zig bytes" {
     var inputs: [200]rich.Attributed = undefined;
     for (&inputs, 0..) |*input, i| {
         var buf: [160]u8 = undefined;
-        const markup = try std.fmt.bufPrint(&buf, "<b>Entry {d}</b><color=accent>: office Tiếng Việt 日本語。</color><link=help><icon=gem/></link>", .{i});
+        // Vary the paint while keeping the shaping keys within one cache set's capacity.
+        const markup = try std.fmt.bufPrint(&buf, "<color=#{X:0>6}>A</color> <link=help><icon=gem/></link> A", .{i});
         // Link names borrow the markup, so keep it alongside the attributed result.
         input.* = try parse(arena.allocator(), try arena.allocator().dupe(u8, markup), no_args);
     }
@@ -603,8 +614,8 @@ test "nobr preserves CJK shape segments and icons survive a preceding grapheme p
     const layout = try engine.layout(&.{ .style = style, .text = icons.text, .rich = icons.attrs, .max_width = null });
     defer engine.release(layout.id);
     var found: usize = 0;
-    for (engine.glyphs(layout.id)) |g| {
-        if (g.kind == .icon) found += 1;
+    for (engine.richGlyphs(layout.id)) |attrs| {
+        if (attrs.kind == .icon) found += 1;
     }
     try t.expectEqual(@as(usize, 2), found);
 }

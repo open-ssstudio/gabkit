@@ -51,44 +51,53 @@ fn own(t: *Tree, n: *Node, map: Paint, a: Allocator, commands: *std.ArrayList(dr
         } else null;
         const engine = t.engine.?;
         const glyphs = engine.glyphs(block.id);
+        const rich = engine.richGlyphs(block.id);
         try commands.ensureUnusedCapacity(a, glyphs.len);
         const device_scale: f32 = @floatCast(@min(map.sx, map.sy) * t.scale);
         var lines = block.cursor(engine);
         for (glyphs, 0..) |g, index| {
             const rect = block.glyphRect(g, lines.offset(index, .glyph_end));
             const dst = map.rect(t, rect);
-            const tint: draw.Color = .{
-                .r = multiply(node_tint.r, g.tint[0]),
-                .g = multiply(node_tint.g, g.tint[1]),
-                .b = multiply(node_tint.b, g.tint[2]),
-                .a = multiply(node_tint.a, g.tint[3]),
-            };
-            switch (g.kind) {
-                .glyph => {},
-                .icon => {
-                    const texture = t.model.textures[g.icon];
-                    commands.appendAssumeCapacity(.{ .quad = .{
-                        .texture = g.icon,
-                        .src = .{ .x = 0, .y = 0, .w = fi(texture.width), .h = fi(texture.height) },
-                        .dst = dst,
-                        .tint = tint,
-                    } });
-                    continue;
-                },
-                .underline, .strike => {
-                    commands.appendAssumeCapacity(.{ .solid = .{ .dst = dst, .tint = tint } });
-                    continue;
-                },
+            var tint = node_tint;
+            var shear: [2]f32 = @splat(0);
+            var sdf_bold: f32 = 0;
+            if (rich.len != 0) {
+                const attrs = rich[index];
+                tint = .{
+                    .r = multiply(node_tint.r, attrs.tint[0]),
+                    .g = multiply(node_tint.g, attrs.tint[1]),
+                    .b = multiply(node_tint.b, attrs.tint[2]),
+                    .a = multiply(node_tint.a, attrs.tint[3]),
+                };
+                switch (attrs.kind) {
+                    .glyph => {},
+                    .icon => {
+                        const texture = t.model.textures[attrs.icon];
+                        commands.appendAssumeCapacity(.{ .quad = .{
+                            .texture = attrs.icon,
+                            .src = .{ .x = 0, .y = 0, .w = fi(texture.width), .h = fi(texture.height) },
+                            .dst = dst,
+                            .tint = tint,
+                        } });
+                        continue;
+                    },
+                    .underline, .strike => {
+                        commands.appendAssumeCapacity(.{ .solid = .{ .dst = dst, .tint = tint } });
+                        continue;
+                    },
+                }
+                const slope = attrs.slant * @as(f32, @floatCast(map.sx * t.scale));
+                shear = .{ slope * (attrs.baseline - g.dst.y), slope * (attrs.baseline - g.dst.y - g.dst.h) };
+                sdf_bold = attrs.bold * (@import("gk_ui_text_api").sdf_px / 2.0);
             }
-            const slope = g.slant * @as(f32, @floatCast(map.sx * t.scale));
             const texels = if (g.mode == .sdf and g.dst.h > 0) g.src.h / g.dst.h else 1;
             commands.appendAssumeCapacity(.{ .glyph = .{
                 .atlas = g.atlas,
                 .mode = g.mode,
                 .src = g.src,
                 .dst = dst,
-                .shear = .{ slope * (g.baseline - g.dst.y), slope * (g.baseline - g.dst.y - g.dst.h) },
-                .sdf_bold = g.bold * (@import("gk_ui_text_api").sdf_px / 2.0),
+                .shear = shear,
+                .sdf_bold = sdf_bold,
                 .tint = tint,
                 .outline = outline,
                 .sdf_texels_per_canvas = texels,

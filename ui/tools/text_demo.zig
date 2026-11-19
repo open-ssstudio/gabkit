@@ -161,6 +161,7 @@ fn render(
     });
     defer engine.release(layout.id);
     const glyphs = engine.glyphs(layout.id);
+    const rich = engine.richGlyphs(layout.id);
 
     for (engine.takeUploads()) |upload| {
         const entry = &pages[upload.atlas];
@@ -194,8 +195,8 @@ fn render(
 
     const bitmap_mode: c_int = @intFromBool(spec.mode == .bitmap);
     rl.SetShaderValue(shader, bitmap_location, &bitmap_mode, rl.SHADER_UNIFORM_INT);
-    for (glyphs) |glyph| {
-        if (glyph.kind != .glyph) continue;
+    for (glyphs, 0..) |glyph, i| {
+        if (rich.len != 0 and rich[i].kind != .glyph) continue;
         const inverse_page: f32 = 1 / float(engine.atlasInfo(glyph.atlas).w);
         uniform(shader, "atlasTexel", [2]f32{ inverse_page, inverse_page }, rl.SHADER_UNIFORM_VEC2);
         break;
@@ -217,37 +218,38 @@ fn render(
     rl.BeginShaderMode(shader);
     var em: f32 = 0;
     var bold: f32 = -1;
-    for (glyphs) |glyph| {
+    for (glyphs, 0..) |glyph, i| {
+        const attrs: text.api.RichGlyph = if (rich.len != 0) rich[i] else .{ .em = layout.em };
         const x = (glyph.dst.x + margin) * zoom;
         const y = (glyph.dst.y + margin) * zoom;
-        if (glyph.kind != .glyph) {
+        if (attrs.kind != .glyph) {
             rl.EndShaderMode();
             const center: rl.Vector2 = .{ .x = x + glyph.dst.w * zoom / 2, .y = y + glyph.dst.h * zoom / 2 };
-            if (glyph.kind == .icon) {
+            if (attrs.kind == .icon) {
                 rl.DrawPoly(center, 4, glyph.dst.w * zoom / 2, 0, .{ .r = 27, .g = 104, .b = 98, .a = 255 });
                 rl.DrawPoly(center, 4, glyph.dst.w * zoom / 3, 0, .{ .r = 167, .g = 240, .b = 206, .a = 255 });
             } else {
-                rl.DrawRectangleRec(.{ .x = x, .y = y, .width = glyph.dst.w * zoom, .height = glyph.dst.h * zoom }, tint(ink, glyph.tint));
+                rl.DrawRectangleRec(.{ .x = x, .y = y, .width = glyph.dst.w * zoom, .height = glyph.dst.h * zoom }, tint(ink, attrs.tint));
             }
             rl.BeginShaderMode(shader);
             continue;
         }
-        if (em != glyph.em or bold != glyph.bold) {
+        if (em != attrs.em or bold != attrs.bold) {
             gl.rlDrawRenderBatchActive();
-            em = glyph.em;
-            bold = glyph.bold;
+            em = attrs.em;
+            bold = attrs.bold;
             const edge = 0.55 * text.sdf_px / (em * zoom);
             const dilation = bold * text.sdf_px * 0.5;
             rl.SetShaderValue(shader, softness, &edge, rl.SHADER_UNIFORM_FLOAT);
             rl.SetShaderValue(shader, weight, &dilation, rl.SHADER_UNIFORM_FLOAT);
         }
-        if (glyph.slant != 0) {
-            const pivot = (glyph.baseline + margin) * zoom;
+        if (attrs.slant != 0) {
+            const pivot = (attrs.baseline + margin) * zoom;
             const matrix = [16]f32{
                 1,                   0, 0, 0,
-                -glyph.slant,        1, 0, 0,
+                -attrs.slant,        1, 0, 0,
                 0,                   0, 1, 0,
-                glyph.slant * pivot, 0, 0, 1,
+                attrs.slant * pivot, 0, 0, 1,
             };
             gl.rlPushMatrix();
             gl.rlMultMatrixf(&matrix);
@@ -262,8 +264,8 @@ fn render(
             .y = if (spec.mode == .bitmap) @round(y) else y,
             .width = glyph.dst.w * zoom,
             .height = glyph.dst.h * zoom,
-        }, .{ .x = 0, .y = 0 }, 0, tint(if (show_effects) light else ink, glyph.tint));
-        if (glyph.slant != 0) gl.rlPopMatrix();
+        }, .{ .x = 0, .y = 0 }, 0, tint(if (show_effects) light else ink, attrs.tint));
+        if (attrs.slant != 0) gl.rlPopMatrix();
     }
     rl.EndShaderMode();
     if (offscreen) {

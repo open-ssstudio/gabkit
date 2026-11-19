@@ -643,12 +643,16 @@ fn prepareText(t: *Tree, n: *Node) Error!void {
             n.text_block = placed_text;
             // Glyph quads include the SDF atlas padding used by outlines and shadows.
             var glyph_lines = placed_text.cursor(engine);
+            const rich = engine.richGlyphs(block.id);
             for (engine.glyphs(block.id), 0..) |glyph, index| {
                 var ink = paint.Ink.fromRect(placed_text.glyphRect(glyph, glyph_lines.offset(index, .glyph_end)));
-                const shear_top = glyph.slant * (glyph.baseline - glyph.dst.y);
-                const shear_bottom = glyph.slant * (glyph.baseline - glyph.dst.y - glyph.dst.h);
-                ink.left += @min(shear_top, shear_bottom);
-                ink.right += @max(shear_top, shear_bottom);
+                if (rich.len != 0 and rich[index].slant != 0) {
+                    const attrs = rich[index];
+                    const shear_top = attrs.slant * (attrs.baseline - glyph.dst.y);
+                    const shear_bottom = attrs.slant * (attrs.baseline - glyph.dst.y - glyph.dst.h);
+                    ink.left += @min(shear_top, shear_bottom);
+                    ink.right += @max(shear_top, shear_bottom);
+                }
                 n.own_ink.include(ink);
             }
             var link_lines = placed_text.cursor(engine);
