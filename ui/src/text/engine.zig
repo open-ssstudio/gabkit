@@ -52,6 +52,7 @@ pub const Stats = struct {
 
 const OwnedLayout = struct {
     quads: std.ArrayList(api.Glyph) = .empty,
+    links: std.ArrayList(api.LinkCell) = .empty,
     pins: std.ArrayList(glyph_atlas.Id) = .empty,
     free_next: ?u16 = null,
     generation: u16 = 1,
@@ -74,7 +75,6 @@ const Part = struct {
     icon: ?api.Icon = null,
     above: f32 = -std.math.inf(f32),
     below: f32 = -std.math.inf(f32),
-    explicit_shape: bool = false,
     width: f32,
     space: bool,
 };
@@ -92,6 +92,8 @@ const Line = struct {
 const Context = struct {
     style: api.StyleId,
     size: f32,
+    line_height: f32,
+    raster_size: u22,
     primary: font.FaceId,
     hb_language: c.hb_language_t,
     mode: api.GlyphMode,
@@ -105,6 +107,7 @@ const Paint = struct {
     attrs: api.RichStyle = .{},
     style: u32 = 0,
     size: f32,
+    raster_size: u22 = 0,
     bold: bool = false,
     italic: bool = false,
 
@@ -200,6 +203,7 @@ pub const Engine = struct {
     pub fn deinit(engine: *Engine) void {
         for (engine.layouts.items) |*owned| {
             owned.quads.deinit(engine.a);
+            owned.links.deinit(engine.a);
             owned.pins.deinit(engine.a);
         }
         engine.layouts.deinit(engine.a);
@@ -298,7 +302,7 @@ pub const Engine = struct {
         const face = engine.fonts.faces.items[primary];
         const line_height = @max(face.height, 0.01) * size * req.line_height;
         if (!font.positive(line_height)) return error.FontLoad;
-        _ = try pixelSize(spec.style.mode, size, req.scale);
+        const raster_size = try pixelSize(spec.style.mode, size, req.scale);
 
         var lang_buf: [128]u8 = undefined;
         const lang = if (req.lang.len != 0) req.lang else if (spec.style.language.len != 0) spec.style.language else engine.language;
@@ -308,6 +312,8 @@ pub const Engine = struct {
         const ctx: Context = .{
             .style = req.style,
             .size = size,
+            .line_height = req.line_height,
+            .raster_size = raster_size,
             .primary = primary,
             .hb_language = c.hb_language_from_string(&lang_buf, -1),
             .mode = spec.style.mode,
@@ -374,21 +380,22 @@ pub const Engine = struct {
             }
             const y = if (req.rich != null) height + above else baseline + @as(f32, @floatFromInt(i)) * line_height;
             if (i == 0) first_baseline = y;
+            const top = height;
             height += above + below;
             if (!std.math.isFinite(height) or !std.math.isFinite(width)) return error.FontLoad;
-            const draw: Draw = .{ .owned = owned, .scale = req.scale, .size = size, .y = y };
-            if (line.content_dir == .rtl) {
-                if (line.ellipsis) |part| try engine.emitPart(draw, part, &x);
-                if (line.shortened) |part| try engine.emitPart(draw, part, &x);
-                var n = line.end;
-                while (n > line.start) {
-                    n -= 1;
-                    try engine.emitPart(draw, engine.parts.items[n], &x);
-                }
+            const draw: Draw = .{
+                .owned = owned,
+                .scale = req.scale,
+                .size = size,
+                .raster_size = ctx.raster_size,
+                .y = y,
+                .top = top,
+                .bottom = height,
+            };
+            if (req.rich != null) {
+                try engine.emitLine(true, draw, line, &x);
             } else {
-                for (engine.parts.items[line.start..line.end]) |part| try engine.emitPart(draw, part, &x);
-                if (line.shortened) |part| try engine.emitPart(draw, part, &x);
-                if (line.ellipsis) |part| try engine.emitPart(draw, part, &x);
+                try engine.emitLine(false, draw, line, &x);
             }
         }
         return .{ .id = id, .metrics = .{
@@ -438,7 +445,11 @@ pub const Engine = struct {
             while (end < cps.len and !hardBreak(cps[end])) : (end += 1) {}
             var count: usize = 0;
             while (count < remaining.len and remaining[count].cp < end) : (count += 1) {}
-            try engine.paragraph(ctx, begin, end, remaining[0..count]);
+            if (req.rich != null) {
+                try engine.paragraph(true, ctx, begin, end, remaining[0..count]);
+            } else {
+                try engine.paragraph(false, ctx, begin, end, &.{});
+            }
             remaining = remaining[count..];
             if (end == cps.len) break;
             begin = end + 1;
@@ -453,7 +464,7 @@ pub const Engine = struct {
         const span_count = std.math.add(usize, attrs.styles.len, 1) catch return error.OutOfMemory;
         try engine.rich_spans.resize(engine.a, span_count);
         engine.rich_spans.items[0] = .{
-            .paint = .{ .size = ctx.size },
+            .paint = .{ .size = ctx.size, .raster_size = ctx.raster_size },
             .font_style = ctx.style,
             .primary = ctx.primary,
             .language = ctx.hb_language,
@@ -466,14 +477,15 @@ pub const Engine = struct {
             const spec = engine.styleSpec(id) orelse return error.UnknownStyle;
             const emphasis = style.bold or style.italic or style.font_style != null;
             const size = (if (id == ctx.style) ctx.size else spec.size * engine.text_scale) * style.size;
-            if (!font.positive(size) or size > font.max_canvas_size) return error.FontLoad;
-            _ = try pixelSize(spec.mode, size, scale);
+            if (!font.positive(size) or size > font.max_canvas_size) return error.InvalidAttributes;
+            const raster_size = try pixelSize(spec.mode, size, scale);
             engine.rich_scaled = engine.rich_scaled or size != ctx.size;
             engine.rich_nobr = engine.rich_nobr or style.nobr;
             span.* = .{
                 .paint = .{
                     .attrs = style,
                     .size = size,
+                    .raster_size = raster_size,
                     .style = std.math.cast(u32, i) orelse return error.OutOfMemory,
                     .bold = style.bold or (emphasis and spec.weight >= 600),
                     .italic = style.italic or (emphasis and spec.italic),
@@ -489,13 +501,13 @@ pub const Engine = struct {
         var last: u32 = 0;
         for (attrs.runs) |run| {
             if (run.cp_start < last or run.cp_end <= run.cp_start or run.cp_end > cps.len or run.style_id >= attrs.styles.len)
-                return error.FontLoad;
+                return error.InvalidAttributes;
             @memset(engine.rich_indices.items[run.cp_start..run.cp_end], run.style_id + 1);
             last = run.cp_end;
         }
         last = 0;
         for (attrs.objects) |obj| {
-            if (obj.cp < last or obj.cp >= cps.len or cps[obj.cp] != 0xfffc or !rich.validIcon(obj.icon)) return error.FontLoad;
+            if (obj.cp < last or obj.cp >= cps.len or cps[obj.cp] != 0xfffc or !rich.validIcon(obj.icon)) return error.InvalidAttributes;
             last = obj.cp + 1;
         }
     }
@@ -561,7 +573,7 @@ pub const Engine = struct {
         };
     }
 
-    fn paragraph(engine: *Engine, ctx: Context, begin: usize, end: usize, objects: []const api.Object) api.Error!void {
+    fn paragraph(engine: *Engine, comptime attributed: bool, ctx: Context, begin: usize, end: usize, objects: []const api.Object) api.Error!void {
         const cps = engine.cps.items;
         const paragraph_cps = cps[begin..end];
         const leading = firstScript(paragraph_cps);
@@ -572,17 +584,18 @@ pub const Engine = struct {
         var current_script: shape.Script = leading orelse c.HB_SCRIPT_COMMON;
         const first_part = engine.parts.items.len;
         var part_start = begin;
-        var part_selection: Selection = undefined;
+        const Choice = if (attributed) Selection else struct { face: font.FaceId, script: shape.Script };
+        var part_selection: Choice = undefined;
         var part_space = false;
-        var part_icon: ?api.Icon = null;
+        var part_icon: if (attributed) ?api.Icon else void = if (attributed) null else {};
         var context_left = false;
         var obj_index: usize = 0;
         var cursor = begin;
         while (cursor < end) {
             var after = cursor + 1;
             var icon: ?api.Icon = null;
-            const next_object = if (obj_index < objects.len) objects[obj_index].cp else end;
-            if (next_object == cursor) {
+            const next_object = if (attributed and obj_index < objects.len) objects[obj_index].cp else end;
+            if (attributed and next_object == cursor) {
                 icon = objects[obj_index].icon;
                 obj_index += 1;
             } else {
@@ -590,28 +603,55 @@ pub const Engine = struct {
             }
             const cluster = cps[cursor..after];
             if (firstScript(cluster)) |scr| current_script = scr;
-            const chosen = try engine.select(ctx, current_script, content_dir, cursor, if (icon != null) &.{} else cluster);
+            const chosen: Choice = if (attributed)
+                try engine.select(ctx, current_script, content_dir, cursor, if (icon != null) &.{} else cluster)
+            else
+                .{
+                    .face = try engine.fonts.select(ctx.style, ctx.primary, cluster, ctx.hb_language),
+                    .script = current_script,
+                };
             const space = cluster.len == 1 and isSpace(cluster[0]);
             if (cursor != begin) {
                 const opportunity = engine.breakAfter(cursor);
-                const different = !part_selection.matches(chosen);
-                if (opportunity or different or part_space != space or part_icon != null or icon != null) {
-                    const context_right = different and part_selection.styleChanged(chosen) and !opportunity and
-                        !part_space and !space and part_icon == null and icon == null;
-                    try engine.appendPart(ctx, part_selection, begin, end, part_start, cursor, part_space, part_icon, context_left or context_right);
+                const different = if (attributed) !part_selection.matches(chosen) else part_selection.face != chosen.face or part_selection.script != chosen.script;
+                if (opportunity or different or part_space != space or (attributed and (part_icon != null or icon != null))) {
+                    if (attributed) {
+                        const context_right = different and part_selection.styleChanged(chosen) and !opportunity and
+                            !part_space and !space and part_icon == null and icon == null;
+                        try engine.appendPart(ctx, part_selection, begin, end, part_start, cursor, part_space, part_icon, context_left or context_right);
+                        context_left = context_right;
+                    } else {
+                        try engine.appendPlainPart(ctx, part_selection.face, part_selection.script, content_dir, part_start, cursor, part_space);
+                    }
                     part_start = cursor;
-                    context_left = context_right;
                 }
             }
             part_selection = chosen;
             part_space = space;
-            part_icon = icon;
+            if (attributed) part_icon = icon;
             cursor = after;
         }
         if (part_start < end) {
-            try engine.appendPart(ctx, part_selection, begin, end, part_start, end, part_space, part_icon, context_left);
+            if (attributed) {
+                try engine.appendPart(ctx, part_selection, begin, end, part_start, end, part_space, part_icon, context_left);
+            } else {
+                try engine.appendPlainPart(ctx, part_selection.face, part_selection.script, content_dir, part_start, end, part_space);
+            }
         }
         try engine.wrap(ctx, dir, content_dir, first_part, engine.parts.items.len);
+    }
+
+    fn appendPlainPart(engine: *Engine, ctx: Context, face: font.FaceId, script: shape.Script, dir: Direction, start: usize, end: usize, space: bool) api.Error!void {
+        const props: shape.Properties = .{
+            .face = face,
+            .script = script,
+            .dir = dir,
+            .language = ctx.hb_language,
+            .size_class = ctx.size_class,
+            .features = ctx.features,
+        };
+        const part = try engine.makePart(ctx, props, ctx.mode, start, end, space, null, engine.cps.items[start..end], null);
+        try engine.parts.append(engine.a, part);
     }
 
     fn appendPart(engine: *Engine, ctx: Context, chosen: Selection, begin: usize, paragraph_end: usize, start: usize, end: usize, space: bool, icon: ?api.Icon, contextual: bool) api.Error!void {
@@ -621,12 +661,11 @@ pub const Engine = struct {
             .offset = start - begin,
             .style = chosen.font_style,
         } else null;
-        const explicit_shape = chosen.font_style != ctx.style or chosen.emphasis != 0;
-        const part = try engine.makePart(ctx, chosen.props, chosen.mode, start, end, space, icon, cps[start..end], item, explicit_shape);
+        const part = try engine.makePart(ctx, chosen.props, chosen.mode, start, end, space, icon, cps[start..end], item);
         try engine.parts.append(engine.a, part);
     }
 
-    fn makePart(engine: *Engine, ctx: Context, props: shape.Properties, mode: api.GlyphMode, start: usize, end: usize, space: bool, icon: ?api.Icon, cps: []const u32, item: ?shape.Item, explicit_shape: bool) api.Error!Part {
+    fn makePart(engine: *Engine, ctx: Context, props: shape.Properties, mode: api.GlyphMode, start: usize, end: usize, space: bool, icon: ?api.Icon, cps: []const u32, item: ?shape.Item) api.Error!Part {
         const result = try engine.words.get(&engine.fonts.faces.items[props.face], props, cps, item);
         const first = engine.shaped.items.len;
         try engine.shaped.appendSlice(engine.a, result.glyphs);
@@ -641,7 +680,6 @@ pub const Engine = struct {
             .mode = mode,
             .item = item,
             .icon = icon,
-            .explicit_shape = explicit_shape,
         };
         if (start == end or engine.rich_indices.items.len == 0) return part;
         const face = &engine.fonts.faces.items[props.face];
@@ -651,21 +689,21 @@ pub const Engine = struct {
             part.width = obj.advance * size;
             part.above = top;
             part.below = obj.height * size - top;
-            if (!std.math.isFinite(obj.bearing[0] * size) or !std.math.isFinite(obj.width * size) or
-                !std.math.isFinite(part.above) or !std.math.isFinite(part.below)) return error.FontLoad;
+            if (!std.math.isFinite(part.width) or !std.math.isFinite(obj.bearing[0] * size) or !std.math.isFinite(obj.width * size) or
+                !std.math.isFinite(part.above) or !std.math.isFinite(part.below)) return error.InvalidAttributes;
         } else if (engine.rich_scaled) {
             part.width = 0;
             for (result.glyphs) |glyph| {
                 const size = engine.paintAt(ctx.size, start + glyph.cluster).size;
                 part.width += glyph.advance * size;
-                if (size != ctx.size or explicit_shape) {
-                    part.above = @max(part.above, size * face.baseline);
-                    part.below = @max(part.below, size * (face.height - face.baseline));
+                if (size > ctx.size) {
+                    const base = &engine.fonts.faces.items[ctx.primary];
+                    const above = size * base.baseline;
+                    const height = @max(base.height, 0.01) * size * ctx.line_height;
+                    part.above = @max(part.above, above);
+                    part.below = @max(part.below, height - above);
                 }
             }
-        } else if (explicit_shape and result.glyphs.len != 0) {
-            part.above = ctx.size * face.baseline;
-            part.below = ctx.size * (face.height - face.baseline);
         }
         if (!std.math.isFinite(part.width)) return error.FontLoad;
         return part;
@@ -712,7 +750,7 @@ pub const Engine = struct {
     fn ellipsize(engine: *Engine, ctx: Context, line: *Line) api.Error!void {
         const dots = [_]u32{0x2026};
         const chosen = try engine.select(ctx, c.HB_SCRIPT_COMMON, line.content_dir, engine.cps.items.len, &dots);
-        const mark = try engine.makePart(ctx, chosen.props, chosen.mode, 0, 0, false, null, &dots, null, false);
+        const mark = try engine.makePart(ctx, chosen.props, chosen.mode, 0, 0, false, null, &dots, null);
         if (mark.width > ctx.max_width) {
             line.end = line.start;
             line.w = 0;
@@ -779,69 +817,127 @@ pub const Engine = struct {
             .offset = original.offset,
             .style = original.style,
         } else null;
-        return engine.makePart(ctx, last.props, last.mode, last.start, cut, false, null, engine.cps.items[last.start..cut], item, last.explicit_shape);
+        return engine.makePart(ctx, last.props, last.mode, last.start, cut, false, null, engine.cps.items[last.start..cut], item);
     }
 
     const Draw = struct {
         owned: *OwnedLayout,
         scale: f32,
         size: f32,
+        raster_size: u22,
         y: f32,
+        top: f32,
+        bottom: f32,
     };
 
-    fn emitPart(engine: *Engine, draw: Draw, part: Part, x: *f32) api.Error!void {
-        const face = &engine.fonts.faces.items[part.props.face];
-        if (part.icon) |icon| {
-            const paint = engine.paintAt(draw.size, part.start);
-            var quad = paint.quad(part.start, part.mode, draw.y);
-            quad.kind = .icon;
-            quad.icon = icon.id;
-            if (!icon.inherit_tint) quad.tint = api.white;
-            quad.dst = .{
-                .x = x.* + icon.bearing[0] * paint.size,
-                .y = draw.y - iconTop(icon, face.cap_height) * paint.size,
-                .w = icon.width * paint.size,
-                .h = icon.height * paint.size,
-            };
-            try draw.owned.quads.append(engine.a, quad);
-            x.* += icon.advance * paint.size;
-            return;
+    fn emitLine(engine: *Engine, comptime attributed: bool, draw: Draw, line: Line, x: *f32) api.Error!void {
+        if (line.content_dir == .rtl) {
+            if (line.ellipsis) |part| try engine.emitPart(attributed, draw, part, x);
+            if (line.shortened) |part| try engine.emitPart(attributed, draw, part, x);
+            var n = line.end;
+            while (n > line.start) {
+                n -= 1;
+                try engine.emitPart(attributed, draw, engine.parts.items[n], x);
+            }
+        } else {
+            for (engine.parts.items[line.start..line.end]) |part| try engine.emitPart(attributed, draw, part, x);
+            if (line.shortened) |part| try engine.emitPart(attributed, draw, part, x);
+            if (line.ellipsis) |part| try engine.emitPart(attributed, draw, part, x);
         }
-        for (engine.shaped.items[part.glyph_begin..part.glyph_end]) |shaped| {
-            const cp = if (part.start == part.end) engine.cps.items.len else part.start + shaped.cluster;
-            const paint = engine.paintAt(draw.size, cp);
-            const advance = shaped.advance * paint.size;
+    }
+
+    fn emitLink(engine: *Engine, draw: Draw, link: u16, x: f32, advance: f32) api.Error!void {
+        if (link == 0 or advance <= 0) return;
+        try draw.owned.links.append(engine.a, .{ .left = x, .right = x + advance, .top = draw.top, .bottom = draw.bottom, .link = link });
+    }
+
+    fn emitPart(engine: *Engine, comptime attributed: bool, draw: Draw, part: Part, x: *f32) api.Error!void {
+        const face = &engine.fonts.faces.items[part.props.face];
+        if (attributed) {
+            if (part.icon) |icon| {
+                const paint = engine.paintAt(draw.size, part.start);
+                var quad = paint.quad(part.start, part.mode, draw.y);
+                quad.kind = .icon;
+                quad.icon = icon.id;
+                if (!icon.inherit_tint) quad.tint = api.white;
+                quad.dst = .{
+                    .x = x.* + icon.bearing[0] * paint.size,
+                    .y = draw.y - iconTop(icon, face.cap_height) * paint.size,
+                    .w = icon.width * paint.size,
+                    .h = icon.height * paint.size,
+                };
+                try draw.owned.quads.append(engine.a, quad);
+                const advance = icon.advance * paint.size;
+                try engine.emitLink(draw, paint.attrs.link, x.*, advance);
+                x.* += advance;
+                return;
+            }
+        }
+        const inverse_scale = 1 / draw.scale;
+        const plain_raster_to_canvas = if (part.mode == .sdf) draw.size / font.sdf_px else inverse_scale;
+        const raster_size = if (part.mode == .sdf) font.sdf_px * 64 else draw.raster_size;
+        const cp_start = if (part.start == part.end) engine.cps.items.len else part.start;
+        const glyphs_to_emit = engine.shaped.items[part.glyph_begin..part.glyph_end];
+        if (!attributed and !part.space) {
+            try draw.owned.quads.ensureUnusedCapacity(engine.a, glyphs_to_emit.len);
+            try draw.owned.pins.ensureUnusedCapacity(engine.a, glyphs_to_emit.len);
+        }
+        for (glyphs_to_emit) |shaped| {
+            const cp = cp_start + shaped.cluster;
+            const paint = if (attributed) engine.paintAt(draw.size, cp) else {};
+            const size = if (attributed) paint.size else draw.size;
+            const advance = shaped.advance * size;
             if (shaped.visible) {
+                const bold = if (attributed) paint.bold and !face.real_bold and face.embolden == 0 else false;
                 const key: glyph_atlas.Key = .{
                     .face = part.props.face,
                     .glyph = shaped.id,
                     .mode = @intCast(@backingInt(part.mode)),
-                    .size = try pixelSize(part.mode, paint.size, draw.scale),
+                    .size = if (attributed and part.mode == .bitmap and paint.raster_size != 0) paint.raster_size else raster_size,
+                    .embolden = bold and part.mode == .bitmap,
                 };
-                try draw.owned.quads.ensureUnusedCapacity(engine.a, 1);
-                try draw.owned.pins.ensureUnusedCapacity(engine.a, 1);
+                if (attributed or part.space) {
+                    try draw.owned.quads.ensureUnusedCapacity(engine.a, 1);
+                    try draw.owned.pins.ensureUnusedCapacity(engine.a, 1);
+                }
                 if (try engine.atlas.pin(key, face)) |id| {
-                    const entry = engine.atlas.entries.items[id];
+                    const entry = &engine.atlas.entries.items[id];
                     const src = entry.source();
-                    const raster_to_canvas = if (part.mode == .sdf) paint.size / font.sdf_px else 1 / draw.scale;
-                    var quad = paint.quad(cp, part.mode, draw.y);
-                    quad.atlas = entry.page;
-                    quad.src = src;
-                    quad.dst = .{
-                        .x = x.* + shaped.x_offset * paint.size + @as(f32, @floatFromInt(entry.left)) * raster_to_canvas,
-                        .y = draw.y - shaped.y_offset * paint.size - @as(f32, @floatFromInt(entry.top)) * raster_to_canvas,
+                    const raster_to_canvas = if (attributed and part.mode == .sdf) size / font.sdf_px else plain_raster_to_canvas;
+                    const dst: api.Rect = .{
+                        .x = x.* + shaped.x_offset * size + @as(f32, @floatFromInt(entry.left)) * raster_to_canvas,
+                        .y = draw.y - shaped.y_offset * size - @as(f32, @floatFromInt(entry.top)) * raster_to_canvas,
                         .w = src.w * raster_to_canvas,
                         .h = src.h * raster_to_canvas,
                     };
-                    if (paint.bold and !face.real_bold and face.embolden == 0) quad.bold = 0.035;
-                    if (paint.italic and !face.real_italic and !face.slanted) quad.slant = 13933.0 / 65536.0;
+                    const quad: api.Glyph = if (attributed) blk: {
+                        var q = paint.quad(cp, part.mode, draw.y);
+                        q.atlas = entry.page;
+                        q.src = src;
+                        q.dst = dst;
+                        if (bold and part.mode == .sdf) q.bold = font.synthetic_bold;
+                        if (paint.italic and !face.real_italic and !face.slanted) q.slant = 13933.0 / 65536.0;
+                        break :blk q;
+                    } else .{
+                        .atlas = entry.page,
+                        .mode = part.mode,
+                        .src = src,
+                        .dst = dst,
+                        .cluster = @intCast(cp),
+                        .order = @intCast(cp),
+                        .em = size,
+                        .baseline = draw.y,
+                    };
                     draw.owned.pins.appendAssumeCapacity(id);
                     draw.owned.quads.appendAssumeCapacity(quad);
                 }
             }
-            if (advance > 0 and (paint.attrs.underline or paint.attrs.strike)) {
-                if (paint.attrs.underline) try engine.emitRule(draw, paint, cp, part.mode, .underline, x.*, advance, 0.1);
-                if (paint.attrs.strike) try engine.emitRule(draw, paint, cp, part.mode, .strike, x.*, advance, -0.3);
+            if (attributed) {
+                try engine.emitLink(draw, paint.attrs.link, x.*, advance);
+                if (advance > 0) {
+                    if (paint.attrs.underline) try engine.emitRule(draw, paint, cp, part.mode, .underline, x.*, advance, 0.1);
+                    if (paint.attrs.strike) try engine.emitRule(draw, paint, cp, part.mode, .strike, x.*, advance, -0.3);
+                }
             }
             x.* += advance;
         }
@@ -865,6 +961,7 @@ pub const Engine = struct {
             engine.free_layout = owned.free_next;
         }
         owned.quads.clearRetainingCapacity();
+        owned.links.clearRetainingCapacity();
         owned.in_use = true;
         return @fromBackingInt(@as(u32, @bitCast(LayoutHandle{ .index = index, .generation = owned.generation })));
     }
@@ -917,6 +1014,7 @@ pub const Engine = struct {
         .style = VTable.style,
         .layout = VTable.layout,
         .glyphs = VTable.glyphs,
+        .link_cells = VTable.linkCells,
         .release = VTable.release,
         .atlasInfo = VTable.atlasInfo,
         .takeUploads = VTable.takeUploads,
@@ -934,6 +1032,10 @@ pub const Engine = struct {
         }
         fn glyphs(ptr: *anyopaque, id: api.LayoutId) []const api.Glyph {
             return cast(ptr).glyphs(id);
+        }
+        fn linkCells(ptr: *anyopaque, id: api.LayoutId) []const api.LinkCell {
+            const owned = cast(ptr).ownedLayout(id) orelse return &.{};
+            return owned.links.items;
         }
         fn release(ptr: *anyopaque, id: api.LayoutId) void {
             cast(ptr).release(id);
@@ -955,7 +1057,7 @@ fn sizeClass(mode: api.GlyphMode, size: f32) u32 {
     return if (mode == .bitmap) @intFromFloat(@round(size * 64)) else 0;
 }
 
-fn pixelSize(mode: api.GlyphMode, size: f32, scale: f32) api.Error!u31 {
+fn pixelSize(mode: api.GlyphMode, size: f32, scale: f32) api.Error!u22 {
     if (mode == .sdf) return font.sdf_px * 64;
     const px = @max(64, @round(size * scale * 64));
     if (!std.math.isFinite(px) or px > 32767 * 64) return error.OutOfMemory;
@@ -986,6 +1088,10 @@ fn hardBreak(cp: u32) bool {
 
 fn firstStrongDirection(cps: []const u32) ?Direction {
     for (cps) |cp| {
+        if (cp <= 0x7f) {
+            if (std.ascii.isAlphabetic(@intCast(cp))) return .ltr;
+            continue;
+        }
         switch (c.hb_unicode_general_category(c.hb_unicode_funcs_get_default(), cp)) {
             c.HB_UNICODE_GENERAL_CATEGORY_LOWERCASE_LETTER,
             c.HB_UNICODE_GENERAL_CATEGORY_UPPERCASE_LETTER,

@@ -34,6 +34,8 @@ pub const Buffers = struct {
     text: []u8,
     runs: []api.StyleRun,
     styles: []api.RichStyle,
+    /// Scratch slots for style interning. Provide two slots per entry in styles.
+    style_lookup: []u32,
     objects: []api.Object,
     links: [][]const u8,
     slots: []Slot,
@@ -55,9 +57,11 @@ pub const Builder = struct {
     slots: usize = 0,
     depth: usize = 0,
     current: api.RichStyle = .{},
+    has_style: bool = true,
     offset: usize = 0,
 
     pub fn init(buffers: Buffers) Builder {
+        @memset(buffers.style_lookup, 0);
         return .{ .buffers = buffers };
     }
 
@@ -154,28 +158,53 @@ pub const Builder = struct {
         if (value.len > b.buffers.text.len - b.bytes or count > std.math.maxInt(u32) - b.cp)
             return error.NoSpace;
         const end = b.cp + @as(u32, @intCast(count));
-        const last = if (b.runs == 0) null else &b.buffers.runs[b.runs - 1];
-        if (last != null and std.meta.eql(b.buffers.styles[last.?.style_id], b.current)) {
-            last.?.cp_end = end;
-        } else {
-            if (b.runs == b.buffers.runs.len or (b.buffers.offsets != null and b.runs == b.buffers.offsets.?.len))
-                return error.NoSpace;
-            const id = for (b.buffers.styles[0..b.styles], 0..) |style, i| {
-                if (std.meta.eql(style, b.current)) break i;
-            } else blk: {
-                if (b.styles == b.buffers.styles.len or b.styles == std.math.maxInt(u32)) return error.NoSpace;
-                const id = b.styles;
-                b.buffers.styles[id] = b.current;
-                b.styles += 1;
-                break :blk id;
-            };
-            b.buffers.runs[b.runs] = .{ .cp_start = b.cp, .cp_end = end, .style_id = @intCast(id) };
-            if (b.buffers.offsets) |offsets| offsets[b.runs] = b.offset;
-            b.runs += 1;
-        }
+        if (b.has_style) try b.appendRun(end);
         @memcpy(b.buffers.text[b.bytes..][0..value.len], value);
         b.bytes += value.len;
         b.cp = end;
+    }
+
+    fn appendRun(b: *Builder, end: u32) BuilderError!void {
+        if (b.runs != 0) {
+            const last = &b.buffers.runs[b.runs - 1];
+            if (last.cp_end == b.cp and std.meta.eql(b.buffers.styles[last.style_id], b.current)) {
+                last.cp_end = end;
+                return;
+            }
+        }
+        if (b.runs == b.buffers.runs.len or (b.buffers.offsets != null and b.runs == b.buffers.offsets.?.len))
+            return error.NoSpace;
+        const id = try b.internStyle();
+        b.buffers.runs[b.runs] = .{ .cp_start = b.cp, .cp_end = end, .style_id = id };
+        if (b.buffers.offsets) |offsets| offsets[b.runs] = b.offset;
+        b.runs += 1;
+    }
+
+    fn internStyle(b: *Builder) BuilderError!u32 {
+        const lookup_table = b.buffers.style_lookup;
+        if (lookup_table.len == 0) return error.NoSpace;
+        const style = b.current;
+        var hash = std.hash.Wyhash.init(0);
+        std.hash.autoHash(&hash, .{
+            style.font_style, style.tint,   @as(u32, @bitCast(style.size)), style.link,   style.fx,
+            style.bold,       style.italic, style.underline,                style.strike, style.nobr,
+        });
+        var index: usize = @intCast(hash.final() % lookup_table.len);
+        for (0..lookup_table.len) |_| {
+            const slot = &lookup_table[index];
+            if (slot.* == 0) {
+                if (b.styles == b.buffers.styles.len or b.styles == std.math.maxInt(u32)) return error.NoSpace;
+                const id: u32 = @intCast(b.styles);
+                b.buffers.styles[id] = style;
+                b.styles += 1;
+                slot.* = id + 1;
+                return id;
+            }
+            const id = slot.* - 1;
+            if (std.meta.eql(b.buffers.styles[id], style)) return id;
+            index = (index + 1) % lookup_table.len;
+        }
+        return error.NoSpace;
     }
 };
 
@@ -236,6 +265,7 @@ pub const Capacity = struct {
             .text = try arena.alloc(u8, n.text),
             .runs = try arena.alloc(api.StyleRun, n.runs),
             .styles = try arena.alloc(api.RichStyle, n.styles),
+            .style_lookup = try arena.alloc(u32, std.math.mul(usize, n.styles, 2) catch return error.OutOfMemory),
             .objects = try arena.alloc(api.Object, n.objects),
             .links = try arena.alloc([]const u8, n.links),
             .slots = try arena.alloc(Slot, n.slots),
@@ -440,8 +470,8 @@ pub fn substitute(template: Attributed, args: Arguments, buffers: Buffers) Build
     while (true) {
         const runs = template.attrs.runs;
         while (run < runs.len and runs[run].cp_end <= cp) : (run += 1) {}
-        b.current = .{};
-        if (run < runs.len and runs[run].cp_start <= cp) {
+        b.has_style = run < runs.len and runs[run].cp_start <= cp;
+        if (b.has_style) {
             if (runs[run].style_id >= template.attrs.styles.len) return error.InvalidValue;
             b.current = template.attrs.styles[runs[run].style_id];
         }

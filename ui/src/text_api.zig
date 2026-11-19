@@ -7,7 +7,7 @@
 
 const std = @import("std");
 
-pub const Error = error{ OutOfMemory, UnknownStyle, FontLoad };
+pub const Error = error{ OutOfMemory, UnknownStyle, FontLoad, InvalidAttributes };
 
 /// Index into the engine's style table, resolved once per distinct style name (`schema.Text.style`).
 pub const StyleId = u32;
@@ -107,13 +107,16 @@ pub const Glyph = struct {
     order: u32 = 0,
     tint: Tint = white,
     icon: u32 = 0,
-    /// Em fraction for synthetic weight, and horizontal shear per vertical unit.
+    /// Em fraction for synthetic SDF weight, and horizontal shear per vertical unit.
     bold: f32 = 0,
     slant: f32 = 0,
     /// Effective em size and baseline in layout-local canvas pixels.
     em: f32 = 0,
     baseline: f32 = 0,
 };
+
+/// Advance cell of a linked glyph or object in layout-local canvas coordinates.
+pub const LinkCell = struct { left: f32, right: f32, top: f32, bottom: f32, link: u16 };
 
 pub const Rect = extern struct { x: f32, y: f32, w: f32, h: f32 };
 
@@ -139,6 +142,7 @@ pub const Engine = struct {
         style: *const fn (ptr: *anyopaque, name: []const u8) Error!StyleId,
         layout: *const fn (ptr: *anyopaque, req: *const Request) Error!Layout,
         glyphs: *const fn (ptr: *anyopaque, id: LayoutId) []const Glyph,
+        link_cells: ?*const fn (ptr: *anyopaque, id: LayoutId) []const LinkCell = null,
         release: *const fn (ptr: *anyopaque, id: LayoutId) void,
         atlasInfo: *const fn (ptr: *anyopaque, atlas: u16) AtlasInfo,
         /// Uploads produced since the last call, in order. The host applies them before drawing.
@@ -154,8 +158,9 @@ pub const Engine = struct {
     pub fn glyphs(e: Engine, id: LayoutId) []const Glyph {
         return e.vtable.glyphs(e.ptr, id);
     }
-    /// Hit in layout-local canvas coordinates, with later quads taking precedence.
+    /// Hit a linked advance cell over the full line height, including linked whitespace.
     pub fn linkAt(e: Engine, id: LayoutId, x: f32, y: f32) u16 {
+        if (e.vtable.link_cells) |cells| return hitLinkCells(cells(e.ptr, id), x, y);
         return hitLink(e.glyphs(id), x, y);
     }
     pub fn release(e: Engine, id: LayoutId) void {
@@ -169,6 +174,17 @@ pub const Engine = struct {
     }
 };
 
+fn hitLinkCells(cells: []const LinkCell, x: f32, y: f32) u16 {
+    var i = cells.len;
+    while (i > 0) {
+        i -= 1;
+        const cell = cells[i];
+        if (x >= cell.left and x < cell.right and y >= cell.top and y < cell.bottom) return cell.link;
+    }
+    return 0;
+}
+
+/// Hit-test quads supplied by an engine without advance cells. Prefer Engine.linkAt for shaped text.
 pub fn hitLink(quads: []const Glyph, x: f32, y: f32) u16 {
     var i = quads.len;
     while (i > 0) {

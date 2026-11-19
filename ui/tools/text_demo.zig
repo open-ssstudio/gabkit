@@ -9,7 +9,7 @@ extern fn gk_text_demo_offscreen_init() bool;
 extern fn gk_text_demo_offscreen_deinit() void;
 
 const directory = "artifacts/u3-demo";
-const rich_directory = "artifacts/u3b-demo";
+const rich_directory = "artifacts/u3b-fix";
 const symbols = "U3DemoSymbols.ttf";
 const sizes = [_]u16{ 14, 24, 40 };
 const zooms = [_]struct { value: f32, label: []const u8 }{
@@ -113,7 +113,7 @@ pub fn main(init: std.process.Init) !void {
     const names: text.rich.Names = .{
         .styles = &.{ .{ .name = "italic", .value = italic }, .{ .name = "static", .value = static } },
         .palette = &.{.{ .name = "accent", .value = .{ 192, 46, 105, 255 } }},
-        .icons = &.{.{ .name = "gem", .value = .{ .id = 1, .advance = 1.3, .width = 1.1, .height = 1.15, .align_to = .center, .inherit_tint = false } }},
+        .icons = &.{.{ .name = "gem", .value = .{ .id = 1, .advance = 1.3, .bearing = .{ 0.1, 0 }, .width = 1.1, .height = 1.15, .align_to = .center, .inherit_tint = false } }},
     };
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -127,7 +127,12 @@ pub fn main(init: std.process.Init) !void {
         try render(&engine, &pages, shader, bitmap_uniform, rich_style, .{ .lang = paragraph.lang, .text = parsed.text, .rich = parsed.attrs }, 2, .{}, path, offscreen);
         _ = arena.reset(.retain_capacity);
     }
-    std.debug.print("{d} PNGs in {s}/\n", .{ samples.rich_paragraphs.len, rich_directory });
+    const outlined = text.api.Attributes{
+        .runs = &.{.{ .cp_start = 8, .cp_end = 15, .style_id = 0 }},
+        .styles = &.{.{ .bold = true }},
+    };
+    try render(&engine, &pages, shader, bitmap_uniform, static, .{ .lang = "en", .text = "♥  ♥  ♥\n♥  ♥  ♥", .rich = outlined }, 2, .{ .outline = 1.25 }, rich_directory ++ "/synthetic-bold-outline.png", offscreen);
+    std.debug.print("{d} PNGs in {s}/\n", .{ samples.rich_paragraphs.len + 1, rich_directory });
 }
 
 fn render(

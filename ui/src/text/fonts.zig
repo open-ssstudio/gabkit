@@ -5,6 +5,7 @@ const provider = @import("provider.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
+pub const synthetic_bold = 0.035;
 pub const sdf_px = 48;
 pub const sdf_spread = 6;
 pub const max_canvas_size = 16384;
@@ -204,7 +205,7 @@ pub const Face = struct {
         return null;
     }
 
-    pub fn raster(face: *Face, glyph: u32, size: u32, mode: api.GlyphMode, max_edge: u16) api.Error!*const c.FT_GlyphSlotRec {
+    pub fn raster(face: *Face, glyph: u32, size: u32, mode: api.GlyphMode, embolden: bool, max_edge: u16) api.Error!*const c.FT_GlyphSlotRec {
         if (face.raster_size != size) {
             if (c.FT_Set_Char_Size(face.ft, 0, @intCast(size), 72, 72) != 0) return error.FontLoad;
             face.raster_size = size;
@@ -214,7 +215,8 @@ pub const Face = struct {
         const slot = face.ft.*.glyph;
         if (slot.*.format != c.FT_GLYPH_FORMAT_OUTLINE) return error.FontLoad;
         if (slot.*.outline.n_points == 0) return slot;
-        if (face.embolden > 0 and c.FT_Outline_Embolden(&slot.*.outline, @intFromFloat(@as(f32, @floatFromInt(size)) * face.embolden)) != 0)
+        const weight = if (embolden) synthetic_bold else face.embolden;
+        if (weight > 0 and c.FT_Outline_Embolden(&slot.*.outline, @intFromFloat(@as(f32, @floatFromInt(size)) * weight)) != 0)
             return error.FontLoad;
         var bounds: c.FT_BBox = undefined;
         c.FT_Outline_Get_CBox(&slot.*.outline, &bounds);

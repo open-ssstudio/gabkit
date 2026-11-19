@@ -4,31 +4,40 @@ const clock = std.Io.Clock.awake;
 
 pub fn main(init: std.process.Init) !void {
     const plain = try measure(init, false);
-    const rich = try measure(init, true);
     report("plain", plain);
-    report("rich", rich);
 
     const markup = "<b>静かな朝、窓から入る光が机の上を照らします。</b>" ++
         "<size=120%><color=#8B2E5C>日本語の文章は、句読点と文字の間で</color></size>" ++
         "<link=help>自然に折り返されます。</link>";
     const paragraph = try parse(init.arena.allocator(), markup);
+    try measureCold(init, paragraph.text, null);
+    report("rich", try measure(init, true));
+    try measureCold(init, paragraph.text, paragraph.attrs);
+}
+
+fn measureCold(init: std.process.Init, value: []const u8, attrs: ?text.api.Attributes) !void {
     var cold: [15]u64 = undefined;
+    var cold_bytes: [cold.len]usize = undefined;
     var cold_atlas: usize = 0;
-    for (&cold) |*ns| {
-        var fresh = try text.Engine.init(init.gpa, init.io, .{});
+    for (&cold, &cold_bytes) |*ns, *bytes| {
+        var counting = std.testing.FailingAllocator.init(init.gpa, .{});
+        var fresh = try text.Engine.init(counting.allocator(), init.io, .{});
         defer fresh.deinit();
         try fresh.loadCatalog(text.bundled_catalog);
         const api = fresh.apiEngine();
         const body = try api.style("body");
+        const before_bytes = counting.allocated_bytes;
         const start = clock.now(init.io);
-        const layout = try api.layout(&.{ .style = body, .text = paragraph.text, .rich = paragraph.attrs, .lang = "ja", .max_width = 390 });
+        const layout = try api.layout(&.{ .style = body, .text = value, .rich = attrs, .lang = "ja", .max_width = 390 });
         ns.* = @intCast(start.durationTo(clock.now(init.io)).toNanoseconds());
+        bytes.* = counting.allocated_bytes - before_bytes;
         cold_atlas = fresh.stats().atlas_bytes;
         api.release(layout.id);
     }
     std.mem.sort(u64, &cold, {}, std.sort.asc(u64));
-    std.debug.print("ReleaseFast cold rich Japanese paragraph: median {d} us, {d} atlas bytes, {d} fresh engines\n", .{
-        cold[cold.len / 2] / 1000, cold_atlas, cold.len,
+    std.mem.sort(usize, &cold_bytes, {}, std.sort.asc(usize));
+    std.debug.print("ReleaseFast cold {s} Japanese paragraph: median {d} us, {d} median Zig bytes/layout, {d} atlas bytes, {d} fresh engines\n", .{
+        if (attrs == null) "plain" else "rich", cold[cold.len / 2] / 1000, cold_bytes[cold.len / 2], cold_atlas, cold.len,
     });
 }
 

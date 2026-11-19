@@ -200,7 +200,8 @@ One engine for all text, every script, English included. The U3 [text implementa
   drawn in the same draw list. Each glyph carries its style, link, effect and logical order, so a tap resolves to a
   link id and a typewriter reveal follows logical order. The bake checks each translation's icons, links and
   arguments against the source string. The [rich-text engine contract and localization tool](text.md#rich-text) are
-  available in U3b. Baking and host draw-list wiring follow the U3b and U4a merge.
+  available in U3b. Baking and host draw-list wiring follow the U3b and U4a merge. **Open** — how translators
+  should write a literal opening brace (`{`).
 - **Order of scripts:** Latin with diacritics (Vietnamese) and Cyrillic, then CJK, then Arabic and Hebrew
   (with mirrored layouts), then Thai and Devanagari. The API is the same from the first version; only test corpora
   and fonts are added.

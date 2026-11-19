@@ -85,11 +85,12 @@ test "builder uses exact caller buffers and does not interpret argument markup" 
     var bytes: [64]u8 = undefined;
     var runs: [4]api.StyleRun = undefined;
     var styles: [3]api.RichStyle = undefined;
+    var style_lookup: [styles.len * 2]u32 = undefined;
     var objects: [1]api.Object = undefined;
     var links: [1][]const u8 = undefined;
     var slots: [1]rich.Slot = undefined;
     var stack: [3]rich.Frame = undefined;
-    var b = rich.Builder.init(.{ .text = &bytes, .runs = &runs, .styles = &styles, .objects = &objects, .links = &links, .slots = &slots, .stack = &stack });
+    var b = rich.Builder.init(.{ .text = &bytes, .runs = &runs, .styles = &styles, .style_lookup = &style_lookup, .objects = &objects, .links = &links, .slots = &slots, .stack = &stack });
     const hostile = "<icon=gem/><link=injected>{9}</link>\\<";
     try b.text("A");
     try b.pushColor(.{ 64, 128, 255, 200 });
@@ -125,6 +126,55 @@ test "builder uses exact caller buffers and does not interpret argument markup" 
     try t.expectEqualDeep(parsed, resolved);
     try t.expectEqualStrings("A" ++ hostile ++ "\u{fffc}B" ++ hostile, resolved.text);
     try t.expectEqual(@as(usize, 1), resolved.attrs.objects.len);
+}
+
+test "substitution preserves gaps at exact run and style capacity" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const template: rich.Attributed = .{
+        .text = "a{0}b",
+        .attrs = .{
+            .runs = &.{
+                .{ .cp_start = 0, .cp_end = 1, .style_id = 0 },
+                .{ .cp_start = 4, .cp_end = 5, .style_id = 0 },
+            },
+            .styles = &.{.{}},
+        },
+        .links = &.{},
+        .slots = &.{.{ .index = 0, .cp_start = 1, .cp_end = 4 }},
+    };
+    const capacity: rich.Capacity = .{ .text = 5, .runs = 2, .styles = 1, .objects = 0, .links = 0, .slots = 1, .depth = 0 };
+    var args = no_args;
+    args[0] = "é ";
+    const resolved = try rich.substitute(template, args, try capacity.alloc(arena.allocator()));
+    try t.expectEqualStrings("aé b", resolved.text);
+    try t.expectEqualSlices(api.StyleRun, &.{
+        .{ .cp_start = 0, .cp_end = 1, .style_id = 0 },
+        .{ .cp_start = 3, .cp_end = 4, .style_id = 0 },
+    }, resolved.attrs.runs);
+    try t.expectEqual(@as(usize, 1), resolved.attrs.styles.len);
+    try t.expectEqual(rich.Slot{ .index = 0, .cp_start = 1, .cp_end = 3 }, resolved.slots[0]);
+}
+
+test "style interning handles thousands of distinct sizes and reuses IDs" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const distinct = 4096;
+    var markup: std.ArrayList(u8) = .empty;
+    for (0..2) |_| {
+        for (1..distinct + 1) |size| {
+            var buf: [48]u8 = undefined;
+            try markup.appendSlice(a, try std.fmt.bufPrint(&buf, "<size={d}em>x</size>", .{size}));
+        }
+    }
+    const parsed = try parse(a, markup.items, no_args);
+    try t.expectEqual(@as(usize, distinct), parsed.attrs.styles.len);
+    try t.expectEqual(@as(usize, 2 * distinct), parsed.attrs.runs.len);
+    for (parsed.attrs.runs, 0..) |run, i| {
+        try t.expectEqual(i % distinct, run.style_id);
+        try t.expectEqual(@as(f32, @floatFromInt(i % distinct + 1)), parsed.attrs.styles[run.style_id].size);
+    }
 }
 
 test "wire v1 round trips rich data and rejects malformed or future records" {
@@ -307,6 +357,88 @@ test "real emphasis uses the chain and synthetic emphasis preserves shaping" {
     defer engine.release(weighted.id);
     try t.expectEqual(@as(f32, 0), engine.glyphs(weighted.id)[0].bold);
     try t.expect(engine.fonts.faces.items[engine.parts.items[0].props.face].real_bold);
+}
+
+test "real italic, real bold and catalog faces preserve tight same-size lines" {
+    var engine = try engineFixture(t.allocator);
+    defer engine.deinit();
+    const with_italic = raw_fonts ++ &[_]text.FontFile{.{ .path = "italic.ttf" }};
+    const real = try engine.addStyle(.{ .name = "real", .fonts = with_italic, .size = 24 });
+    const variant = try engine.addStyle(.{ .name = "alt", .fonts = &.{.{ .path = "italic.ttf" }}, .size = 24 });
+    var req: api.Request = .{ .style = real, .text = "Real a\nReal a", .line_height = 0.7, .max_width = null };
+    const plain = try engine.layout(&req);
+    defer engine.release(plain.id);
+    const cases = [_]api.RichStyle{ .{ .italic = true }, .{ .bold = true }, .{ .font_style = variant } };
+    for (cases) |style| {
+        req.rich = .{ .runs = &.{.{ .cp_start = 0, .cp_end = 4, .style_id = 0 }}, .styles = &.{style} };
+        const layout = try engine.layout(&req);
+        defer engine.release(layout.id);
+        try t.expectEqual(@as(u32, 2), layout.metrics.lines);
+        try t.expectApproxEqAbs(plain.metrics.h, layout.metrics.h, 0.0001);
+        try t.expectEqual(plain.metrics.baseline, layout.metrics.baseline);
+        const face = engine.fonts.faces.items[engine.parts.items[0].props.face];
+        if (style.italic) try t.expect(face.real_italic);
+        if (style.bold) try t.expect(face.real_bold);
+    }
+}
+
+test "linked pen cells include internal whitespace and the area above short letters" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var engine = try engineFixture(t.allocator);
+    defer engine.deinit();
+    const body = try engine.addStyle(.{ .name = "body", .fonts = raw_fonts, .size = 20 });
+    const parsed = try parse(arena.allocator(), "<link=help>Terms of use</link> now", no_args);
+    const layout = try engine.layout(&.{ .style = body, .text = parsed.text, .rich = parsed.attrs, .max_width = null });
+    defer engine.release(layout.id);
+    const quads = engine.glyphs(layout.id);
+    const cells = engine.apiEngine().vtable.link_cells.?(engine.apiEngine().ptr, layout.id);
+    try t.expectEqual(@as(usize, 12), cells.len);
+    const gap = (cells[5].left + cells[5].right) / 2;
+    const cap = quads[0].dst.y + 0.5;
+    try t.expect(cap < quads[5].dst.y);
+    try t.expectEqual(@as(u16, 1), engine.apiEngine().linkAt(layout.id, gap, cap));
+    try t.expectEqual(@as(u16, 1), engine.apiEngine().linkAt(layout.id, (cells[6].left + cells[6].right) / 2, cap));
+    try t.expectEqual(@as(u16, 0), engine.apiEngine().linkAt(layout.id, cells[cells.len - 1].right + 0.1, cap));
+    try t.expectEqual(@as(u16, 0), engine.apiEngine().linkAt(layout.id, gap, layout.metrics.h));
+}
+
+test "bitmap synthetic bold has distinct raster coverage and the same advance" {
+    var engine = try engineFixture(t.allocator);
+    defer engine.deinit();
+    const bitmap = try engine.addStyle(.{ .name = "bitmap", .fonts = &.{.{ .path = "italic.ttf" }}, .size = 40, .mode = .bitmap });
+    var req: api.Request = .{ .style = bitmap, .text = "R", .max_width = null };
+    const plain = try engine.layout(&req);
+    defer engine.release(plain.id);
+    req.rich = .{ .runs = &.{.{ .cp_start = 0, .cp_end = 1, .style_id = 0 }}, .styles = &.{.{ .bold = true }} };
+    const bold = try engine.layout(&req);
+    defer engine.release(bold.id);
+    const a = engine.glyphs(plain.id)[0];
+    const b = engine.glyphs(bold.id)[0];
+    try t.expect(a.src.x != b.src.x or a.src.y != b.src.y);
+    try t.expect(b.src.w > a.src.w or b.src.h > a.src.h);
+    try t.expectEqual(@as(f32, 0), b.bold);
+    try t.expectEqual(plain.metrics, bold.metrics);
+    const again = try engine.layout(&req);
+    defer engine.release(again.id);
+    try t.expectEqual(b, engine.glyphs(again.id)[0]);
+}
+
+test "malformed attributes report a dedicated error" {
+    var engine = try engineFixture(t.allocator);
+    defer engine.deinit();
+    const style = try engine.addStyle(.{ .name = "body", .fonts = raw_fonts, .size = 20 });
+    const invalid = [_]api.Attributes{
+        .{ .runs = &.{.{ .cp_start = 0, .cp_end = 2, .style_id = 0 }}, .styles = &.{.{}} },
+        .{ .objects = &.{.{ .cp = 0, .icon = .{ .id = 1 } }} },
+        .{ .styles = &.{.{ .size = 0 }} },
+    };
+    for (invalid) |attrs| try t.expectError(error.InvalidAttributes, engine.layout(&.{
+        .style = style,
+        .text = "a",
+        .rich = attrs,
+        .max_width = null,
+    }));
 }
 
 test "icons grow their line, glue to neighbours, and carry link and fx metadata" {

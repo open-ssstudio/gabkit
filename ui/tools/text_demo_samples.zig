@@ -12,16 +12,16 @@ pub const rich_paragraphs = [_]Paragraph{
         .lang = "en",
         .text = "<b>Real bold</b> and <style=italic><i>Real italic</i></style>\n" ++
             "<i>Synthetic italic</i> and <style=static><b>♥</b></style>\n" ++
-            "The quiet of<color=accent>f</color>ice <icon=gem/> has <size=150%><color=accent>room</color></size> for a <link=help><color=#28538E>link</color></link>.",
+            "The quiet o<color=accent>ffi</color>ce and of<color=accent>f</color>ice <icon=gem/> has <size=150%><color=accent>room</color></size> for a <link=help><color=#28538E>link</color></link>.",
     },
     .{
         .lang = "vi",
-        .text = "Tiếng Việt có <color=accent>nhiều dấu</color>. Những buổi sáng <icon=gem/> yên tĩnh.\n" ++
+        .text = "Tiếng Việt có nh<color=accent>iều</color> dấu. Những buổi sáng <icon=gem/> yên tĩnh.\n" ++
             "Trên trang giấy: a<color=accent>\u{302}\u{301}</color> và <size=1.5em>ánh nắng</size>.",
     },
     .{
         .lang = "ja",
         .text = "静かな朝、窓から入る<color=accent>光</color>が机の上を照らします。\n" ++
-            "<link=read>日本語<icon=gem/>の文章</link>は、<size=140%>句読点</size>と文字の間で自然に折り返されます。",
+            "<link=read>日<color=accent>本語</color><icon=gem/>の文章</link>は、<size=140%>句読点</size>と文字の間で自然に折り返されます。",
     },
 };

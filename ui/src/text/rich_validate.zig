@@ -97,7 +97,7 @@ fn check(arena: std.mem.Allocator, input: []const u8, names: rich.Names, side: S
                     .max_width = null,
                 }, marks) catch |err| switch (err) {
                     error.OutOfMemory => return err,
-                    error.FontLoad, error.UnknownStyle => {
+                    error.FontLoad, error.UnknownStyle, error.InvalidAttributes => {
                         try issues.append(arena, .{ .side = side, .offset = 0, .problem = .shaping_failed });
                         break :blk &.{};
                     },

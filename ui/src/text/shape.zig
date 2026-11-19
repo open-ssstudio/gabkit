@@ -32,6 +32,7 @@ pub const Direction = enum {
 };
 
 pub fn script(cp: u32) ?Script {
+    if (cp <= 0x7f) return if (std.ascii.isAlphabetic(@intCast(cp))) c.HB_SCRIPT_LATIN else null;
     const value = c.hb_unicode_script(c.hb_unicode_funcs_get_default(), cp);
     return switch (value) {
         c.HB_SCRIPT_COMMON, c.HB_SCRIPT_INHERITED, c.HB_SCRIPT_UNKNOWN => null,
@@ -144,12 +145,15 @@ pub const Cache = struct {
         var destination = &cache.scratch;
         var cached_destination: ?*Entry = null;
         if (can_cache) {
+            const Header = extern struct { language: usize, script: u32, size_and_direction: u32 };
+            const header: Header = .{
+                .language = @intFromPtr(props.language),
+                .script = props.script,
+                .size_and_direction = props.size_class << 1 | @backingInt(props.dir),
+            };
             var hash = std.hash.Wyhash.init(props.face);
-            hash.update(std.mem.asBytes(&props.size_class));
-            hash.update(std.mem.asBytes(&props.script));
-            hash.update(std.mem.asBytes(&props.dir));
-            hash.update(std.mem.asBytes(&props.language));
-            hash.update(std.mem.sliceAsBytes(props.features));
+            hash.update(std.mem.asBytes(&header));
+            if (props.features.len != 0) hash.update(std.mem.sliceAsBytes(props.features));
             hash.update(std.mem.sliceAsBytes(cps));
             if (context) |key| hash.update(std.mem.asBytes(&key));
             const set: usize = @intCast(hash.final() % cache.next.len);
