@@ -7,7 +7,7 @@ const eql = @import("gk_ui").schema.eql;
 
 pub fn load(a: Allocator, source: gum.project.Source, path: []const u8, report: *Report) !gum.data.Data {
     var diag: gum.project.Diag = .{ .arena = a };
-    const strict = gum.bake.bake(a, source, &diag, path, &.{}) catch |err| switch (err) {
+    const strict = gum.bake.bakeForUiImport(a, source, &diag, path) catch |err| switch (err) {
         error.OutOfMemory => return err,
         error.LoadFailed => null,
     };

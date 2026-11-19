@@ -232,6 +232,8 @@ pub const Property = enum {
     x_percent,
     y_percent,
     shrink,
+    /// Counterclockwise paint rotation in degrees.
+    rotation,
 };
 
 pub const Value = union(enum) {
@@ -402,6 +404,8 @@ pub const Node = struct {
     mount: []const u8 = "",
     /// Locally declared children, in layout and paint order.
     children: []const Node = &.{},
+    /// Paint rotation in degrees, counterclockwise about pivot.
+    rotation: f32 = 0,
 };
 
 pub const Document = struct {
@@ -429,7 +433,7 @@ pub fn propertyType(prop: Property) std.meta.Tag(Value) {
     return switch (prop) {
         .w, .h => .size,
         .min_w, .min_h, .max_w, .max_h, .x_percent, .y_percent => .limit,
-        .x, .y, .gap, .border, .line_height, .border_scale => .number,
+        .x, .y, .gap, .border, .line_height, .border_scale, .rotation => .number,
         .halign => .halign,
         .valign => .valign,
         .wrap => .wrap,
@@ -464,6 +468,7 @@ pub fn property(node: Node, prop: Property) ?Value {
         .y_percent => .{ .limit = node.y_percent },
         .anchor => .{ .anchor = node.anchor },
         .pivot => .{ .pair = node.pivot },
+        .rotation => .{ .number = node.rotation },
         .padding => .{ .pair = node.padding },
         .layout => .{ .layout = node.layout },
         .gap => switch (node.layout) {

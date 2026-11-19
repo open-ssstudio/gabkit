@@ -471,7 +471,7 @@ const Importer = struct {
                 .prop => |prop| if (convert.exposureProp(prop, r.node.p)) |p| {
                     const mapped = try im.c.node(r.node, null);
                     if (s.property(mapped, p) != null) {
-                        if (prop != .Visible and prop != .Text and prop != .SourceFile and prop != .Alpha and prop != .X and prop != .Y)
+                        if (prop != .Visible and prop != .Text and prop != .SourceFile and prop != .Alpha and prop != .X and prop != .Y and prop != .Rotation)
                             try im.c.report.note(.exposure, "{s}/{s}: {s} = {s}.{s} now addresses .{s}", .{ element, path, x.name, x.inst, x.var_name, @tagName(p) });
                         return .{ .name = x.name, .node = path, .prop = p };
                     }
@@ -534,15 +534,6 @@ const Importer = struct {
 
     fn noteProperty(im: *Importer, element: []const u8, scope: []const u8, root: *const GumNode, r: Routed, v: gum.data.Var) !void {
         const prop = r.dest.prop;
-        if (prop == .Rotation) {
-            if ((v.value.asFloat() orelse 0) != 0) {
-                const path = (try nodePath(im.a, root, r.node)) orelse v.inst;
-                try im.c.report.add(.property, "{s}/{s} [{s}]: Rotation = {f}; rotation is not implemented", .{
-                    element, if (path.len == 0) "Root" else path, scope, std.zon.fmt(v.value, .{ .whitespace = false }),
-                });
-            }
-            return;
-        }
         const mapped = convert.properties(prop);
         const render_only = switch (prop) {
             .Red, .Green, .Blue, .TextureAddress, .TextureLeft, .TextureTop, .TextureWidth, .TextureHeight, .SourceFile => r.node.kind == .container,
@@ -710,6 +701,7 @@ test "Gum fixture maps sizing, hierarchy, anchors, clipping and stack gap" {
             .{ "Height", .{ .float = -10 } },
             .{ "XUnits", .{ .int = 4 } },
             .{ "XOrigin", .{ .int = 1 } },
+            .{ "Rotation", .{ .float = -30 } },
             .{ "YUnits", .{ .int = 8 } },
             .{ "YOrigin", .{ .int = 2 } },
             .{ "Y", .{ .float = 2 } },
@@ -732,6 +724,8 @@ test "Gum fixture maps sizing, hierarchy, anchors, clipping and stack gap" {
     try std.testing.expect(stack.layout.row.gum_positions);
     try std.testing.expectEqual(s.Anchor.end, art.anchor);
     try std.testing.expectEqual([2]f32{ 0.5, 1 }, art.pivot);
+    try std.testing.expectEqual(@as(f32, -30), art.rotation);
+    try std.testing.expect(std.mem.indexOf(u8, buf.written(), "Rotation") == null);
     try std.testing.expectEqual([2]f32{ 0, -2 }, art.offset);
     try std.testing.expectEqualStrings("Kit/t.png", art.sprite.?.tex);
     try std.testing.expect(std.mem.indexOf(u8, buf.written(), "approximated size") == null);
@@ -764,7 +758,9 @@ test "Gum XML bake preserves prefab, behavior, exposure and state writes equal t
         \\      <Variable Name="Label.WidthUnits"><Value xsi:type="xsd:int">5</Value></Variable>
         \\      <Variable Name="Label.Wrap"><Value xsi:type="xsd:boolean">true</Value></Variable>
         \\    </State>
-        \\    <State><Name>Pressed</Name><Variable Name="Label.Visible"><Value xsi:type="xsd:boolean">false</Value></Variable></State>
+        \\    <State><Name>Pressed</Name><Variable Name="Label.Visible"><Value xsi:type="xsd:boolean">false</Value></Variable>
+        \\      <Variable Name="Label.Rotation"><Value xsi:type="xsd:float">15</Value></Variable>
+        \\    </State>
         \\  </Category>
         \\  <Category><Name>none</Name><State><Name>On</Name></State></Category>
         \\  <Category><Name>none_</Name><State><Name>Other</Name></State></Category>
@@ -804,7 +800,11 @@ test "Gum XML bake preserves prefab, behavior, exposure and state writes equal t
     try std.testing.expectEqual(s.AxisSize{ .px = 80 }, rest[1].value.size);
     try std.testing.expectEqual(s.Property.h, rest[2].prop);
     try std.testing.expectEqual(s.AxisSize{ .px = 30 }, rest[2].value.size);
-    try std.testing.expect(!button.states[0].states[1].set[0].value.boolean);
+    const pressed = button.states[0].states[1].set;
+    try std.testing.expect(!pressed[0].value.boolean);
+    try std.testing.expectEqual(s.Property.rotation, pressed[1].prop);
+    try std.testing.expectEqual(@as(f32, 15), pressed[1].value.number);
+    try std.testing.expect(std.mem.indexOf(u8, buf.written(), "Rotation") == null);
     try std.testing.expectEqualStrings("none_2", button.states[1].name);
     try std.testing.expectEqualStrings("none_", button.states[2].name);
     try std.testing.expectEqualStrings("none_2", result.docs[1].states[0].states[0].set[0].value.state[0].category);

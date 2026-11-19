@@ -140,8 +140,10 @@ The mobile consumer requests `fixture/message.txt` at startup and logs its conte
    the next capture. An allocation failure after queuing leaves the snapshot with the drawer.
 3. Pass UI and world command slices to `Frame.layers` in paint order. Each UI layer has its own
    texture table and balanced clips. Adjacent compatible runs can batch across layers. Call
-   `Drawer.present` to draw directly to the window's swapchain. Sprites rotate in radians around
-   their destination center after applying per-axis scale. Solid quads use a reusable white texture.
+   `Drawer.present` to draw directly to the window's swapchain. Positive world sprite rotation is
+   clockwise on screen, in radians around the destination center after applying per-axis scale.
+   UI commands carry the affine computed from [UI paint transforms](ui-stack.md#6-states-controls-animation),
+   whose rotation is counterclockwise in degrees. Solid quads use a reusable white texture.
 4. For screenshots, call `Drawer.render` with a same-device RGBA8 `Offscreen`. `readRgba` takes a caller-owned
    slice and waits on a fence. `writePng` makes an opaque PNG for comparison with `ui-shot`.
    An `.offscreen` layer switches to a separate same-device target mid-frame. It clears to opaque
@@ -158,11 +160,14 @@ target to transparent black, so a first load never reads undefined memory. Follo
    or `.replace` to copy it. Supply premultiplied colors for translucent clears and replacement
    writes when the target will be composited.
 
-Quads and nine-slices use the raylib backend's triangle order and rounded destination borders.
+UI quads and nine-slices use the raylib backend's triangle order. Rotated commands carry an affine
+that applies to every vertex, including each nine-slice piece and the italic offsets on glyphs.
+Nine-slice destination borders round to pixels on the unrotated path. Both paths use the
+accumulated minimum paint scale for the border size.
 `Options.linear` sets the default sampler. A sprite can override it with `Sprite.filter`, and a UI
 layer can supply one optional filter per draw command through `UiLayer.filters`. Nested clips
 intersect and restore the enclosing clip. Texture, sampler, clip and pipeline changes split
-batches in paint order, as do render pass and index chunk boundaries. Bitmap glyphs point-sample single-channel coverage. SDF glyphs use bilinear
+batches in paint order, as do render pass and index chunk boundaries. Bitmap glyphs sample single-channel coverage with point filtering on unrotated nodes and bilinear filtering in rotated subtrees. SDF glyphs use bilinear
 sampling and the compositing math described in [the text contract](text.md). Outline and shadow
 lengths are interpreted in canvas pixels. Each glyph command supplies the atlas scales for effects
 and antialiasing. Rich glyph commands include the composited tint, top and bottom horizontal offsets

@@ -1,11 +1,11 @@
-//! Little-endian GKUI v3. See docs/formats/ui-bin.md.
+//! Little-endian GKUI v4. See docs/formats/ui-bin.md.
 const std = @import("std");
 const schema = @import("schema.zig");
 const Hash = @import("gk_hash").XxHash3;
 const Allocator = std.mem.Allocator;
 
 pub const magic = "GKUI";
-pub const version: u16 = 3;
+pub const version: u16 = 4;
 const text = @import("gk_ui_text_api");
 const rich_wire = text.rich_wire;
 const header_size = 32;
@@ -231,23 +231,26 @@ const schema_id: u64 = blk: {
     break :blk Hash.hash(0, signature(RichCatalog) ++ signature(Model));
 };
 
-fn minimumSize(comptime T: type) comptime_int {
+fn minimumSize(comptime T: type, comptime wire_version: u16) comptime_int {
     if (T == []const u8) return 8;
     return switch (@typeInfo(T)) {
         .void => 0,
         .int => if (T == u64) 8 else 4,
         .float, .bool, .@"enum", .optional, .pointer => 4,
-        .array => |info| info.len * minimumSize(info.child),
+        .array => |info| info.len * minimumSize(info.child, wire_version),
         .@"struct" => |info| blk: {
             var bytes = 0;
             for (info.field_names, info.field_types) |name, Field| {
-                if (T != schema.Node or !skipNodeField(name)) bytes += minimumSize(Field);
+                if (T == schema.Node and (skipNodeField(name) or
+                    (wire_version < 4 and std.mem.eql(u8, name, "rotation")))) continue;
+                if (T == schema.Text and wire_version < 3 and std.mem.eql(u8, name, "shrink")) continue;
+                bytes += minimumSize(Field, wire_version);
             }
             break :blk bytes;
         },
         .@"union" => |info| blk: {
             var bytes = std.math.maxInt(u32);
-            for (info.field_types) |Field| bytes = @min(bytes, minimumSize(Field));
+            for (info.field_types) |Field| bytes = @min(bytes, minimumSize(Field, wire_version));
             break :blk 4 + bytes;
         },
         else => @compileError("unsupported GKUI field type"),
@@ -411,6 +414,7 @@ const Decoder = struct {
                 const tag = std.enums.fromInt(T, try r.word()) orelse return error.BadUiBinary;
                 if ((T == schema.Property or T == std.meta.Tag(schema.Value)) and
                     tag == .shrink and r.wire_version < 3) return error.BadUiBinary;
+                if (T == schema.Property and tag == .rotation and r.wire_version < 4) return error.BadUiBinary;
                 break :blk tag;
             },
             .optional => |info| if (try r.flag()) try r.value(info.child) else null,
@@ -421,7 +425,12 @@ const Decoder = struct {
             },
             .pointer => |info| blk: {
                 const n = try r.word();
-                if (n > (r.records.len - r.pos) / comptime minimumSize(info.child)) return error.BadUiBinary;
+                const minimum: usize = switch (r.wire_version) {
+                    1, 2 => comptime minimumSize(info.child, 2),
+                    3 => comptime minimumSize(info.child, 3),
+                    else => comptime minimumSize(info.child, version),
+                };
+                if (n > (r.records.len - r.pos) / minimum) return error.BadUiBinary;
                 const out = try r.arena.alloc(info.child, n);
                 for (out) |*v| v.* = try r.value(info.child);
                 break :blk out;
@@ -431,6 +440,8 @@ const Decoder = struct {
                 inline for (info.field_names, info.field_types) |field, Field| {
                     @field(out, field) = if (T == schema.Node and skipNodeField(field))
                         info.field_attrs[std.meta.fieldIndex(T, field).?].defaultValue(Field).?
+                    else if (comptime T == schema.Node and std.mem.eql(u8, field, "rotation"))
+                        if (r.wire_version < 4) 0 else try r.value(Field)
                     else if (comptime T == schema.Text and std.mem.eql(u8, field, "shrink"))
                         if (r.wire_version < 3) null else try r.value(Field)
                     else if (comptime T == Model and std.mem.eql(u8, field, "rich_catalog"))
@@ -440,6 +451,8 @@ const Decoder = struct {
                 }
                 if (T == schema.Node and r.wire_version < 3 and
                     out.authored_defaults & schema.propertyBit(.shrink) != 0) return error.BadUiBinary;
+                if (T == schema.Node and r.wire_version < 4 and
+                    out.authored_defaults & schema.propertyBit(.rotation) != 0) return error.BadUiBinary;
                 break :blk out;
             },
             .@"union" => |info| switch (try r.value(info.tag_type.?)) {
@@ -494,6 +507,7 @@ fn decode(gpa: Allocator, arena: Allocator, bytes: []const u8, owned: ?*WireOwne
     const expected_schema = switch (wire_version) {
         1 => 0x9e04b74f72d718dd,
         2 => 0x9bd39271b17f4dc3,
+        3 => 0xe220aee60a552ff2,
         version => schema_id,
         else => return error.BadUiBinary,
     };
@@ -1848,6 +1862,7 @@ pub fn countInstancesWithLimit(a: Allocator, model: Model, requested: ?u32, sink
 const test_patches: []const schema.Patch = &.{
     .{ .prop = .tex, .value = .{ .string = "art.png" } },
     .{ .prop = .x, .value = .{ .number = 2 } },
+    .{ .prop = .rotation, .value = .{ .number = -30 } },
 };
 
 fn testFixture() Model {
@@ -1867,7 +1882,7 @@ fn testFixture() Model {
             .{ .name = "Home", .kind = .screen, .canvas = null, .base = null, .root = 2, .exposes = &.{}, .states = &.{}, .behaviors = &.{} },
         },
         .nodes = &.{
-            .{ .end = 2, .component = null, .local = .{ .name = "Root", .sprite = .{ .tex = "art.png", .region = .{ 1, 1, 6, 6 } } } },
+            .{ .end = 2, .component = null, .local = .{ .name = "Root", .rotation = 15, .sprite = .{ .tex = "art.png", .region = .{ 1, 1, 6, 6 } } } },
             .{ .end = 2, .component = null, .local = .{ .name = "Label", .text = .{ .style = "body" } } },
             .{ .end = 3, .component = 0, .local = .{ .name = "Home", .overrides = test_patches } },
         },
@@ -1876,6 +1891,16 @@ fn testFixture() Model {
 
 fn refreshHash(bytes: []u8) void {
     put(u64, bytes, 8, Hash.hash(0, bytes[16..]));
+}
+
+test "v4 round trips authored rotation and rotation patches" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const model = testFixture();
+    const bytes = try write(a, model);
+    defer a.free(bytes);
+    try std.testing.expectEqualDeep(model, try read(a, arena.allocator(), bytes));
 }
 
 test "schema changes have a separate read error" {
@@ -2089,7 +2114,7 @@ test "rich style and FX references require their bake-time catalog at load" {
         const bytes = try write(a, model);
         defer a.free(bytes);
         if (i == 0) {
-            try std.testing.expectEqual(@as(u16, 3), get(u16, bytes, 4));
+            try std.testing.expectEqual(@as(u16, 4), get(u16, bytes, 4));
             const loaded = try read(a, scratch, bytes);
             try std.testing.expectEqualSlices(text.StyleId, catalog.styles, loaded.rich_catalog.styles);
             try std.testing.expectEqualSlices(u16, catalog.fx, loaded.rich_catalog.fx);

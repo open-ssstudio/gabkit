@@ -21,6 +21,7 @@ fn fi(value: u32) f32 {
 
 fn own(t: *Tree, n: *Node, map: Paint, a: Allocator, commands: *std.ArrayList(draw.Command)) Error!void {
     if (n.p.alpha == 0) return;
+    const affine = map.affine(t, n.rect);
     if (n.texture) |tex| {
         const asset = t.model.textures[tex];
         const src = if (schema.property(n.p, .region).?.region) |r|
@@ -29,7 +30,12 @@ fn own(t: *Tree, n: *Node, map: Paint, a: Allocator, commands: *std.ArrayList(dr
             draw.Rect{ .x = 0, .y = 0, .w = fi(asset.width), .h = fi(asset.height) };
         if (src.w == 0 or src.h == 0) return;
         const tint = draw.Color.parse(schema.property(n.p, .tint).?.string, n.p.alpha).?;
-        const dst = map.rect(t, n.rect);
+        var rect = n.rect;
+        if (map.rotated) {
+            rect.x = 0;
+            rect.y = 0;
+        }
+        const dst = map.destination(t, rect);
         if (n.p.nine) |nine| {
             try commands.append(a, .{ .nine_slice = .{
                 .texture = tex,
@@ -38,13 +44,18 @@ fn own(t: *Tree, n: *Node, map: Paint, a: Allocator, commands: *std.ArrayList(dr
                 .tint = tint,
                 .border = nine.border,
                 .dst_border = @floatCast(@as(f64, nine.border) * nine.border_scale * map.border * t.scale),
+                .affine = affine,
             } });
         } else {
-            try commands.append(a, .{ .quad = .{ .texture = tex, .src = src, .dst = dst, .tint = tint } });
+            try commands.append(a, .{ .quad = .{ .texture = tex, .src = src, .dst = dst, .tint = tint, .affine = affine } });
         }
     }
     if (n.p.text) |style| {
-        const block = n.text_block orelse return;
+        var block = n.text_block orelse return;
+        if (map.rotated) {
+            block.x -= n.rect.x;
+            block.y -= n.rect.y;
+        }
         const node_tint = draw.Color.parse(style.tint, n.p.alpha).?;
         const outline: ?draw.Glyph.Outline = if (style.outline) |effect| .{
             .width = effect.width,
@@ -54,11 +65,11 @@ fn own(t: *Tree, n: *Node, map: Paint, a: Allocator, commands: *std.ArrayList(dr
         const glyphs = engine.glyphs(block.id);
         const rich = engine.richGlyphs(block.id);
         try commands.ensureUnusedCapacity(a, glyphs.len);
-        const device_scale: f32 = @floatCast(@min(map.sx, map.sy) * t.scale);
+        const device_scale: f32 = @floatCast(map.minScale() * t.scale);
         var lines = block.cursor(engine);
         for (glyphs, 0..) |g, index| {
             const rect = block.glyphRect(g, lines.offset(index, .glyph_end));
-            const dst = map.rect(t, rect);
+            const dst = map.destination(t, rect);
             var tint = node_tint;
             var shear: [2]f32 = @splat(0);
             var bold: f32 = 0;
@@ -79,16 +90,17 @@ fn own(t: *Tree, n: *Node, map: Paint, a: Allocator, commands: *std.ArrayList(dr
                             .texture = attrs.icon,
                             .src = .{ .x = 0, .y = 0, .w = fi(texture.width), .h = fi(texture.height) },
                             .dst = dst,
+                            .affine = affine,
                             .tint = if (attrs.inherit_tint) tint else .{ .r = 255, .g = 255, .b = 255, .a = node_tint.a },
                         } });
                         continue;
                     },
                     .underline, .strike => {
-                        commands.appendAssumeCapacity(.{ .solid = .{ .dst = dst, .tint = tint } });
+                        commands.appendAssumeCapacity(.{ .solid = .{ .dst = dst, .tint = tint, .affine = affine } });
                         continue;
                     },
                 }
-                const slope = attrs.slant * @as(f32, @floatCast(map.sx * t.scale));
+                const slope = attrs.slant * @as(f32, @floatCast((if (map.rotated) 1 else map.sx) * t.scale));
                 shear = .{ slope * (attrs.baseline - g.dst.y), slope * (attrs.baseline - g.dst.y - g.dst.h) };
                 bold = attrs.bold;
                 if (attrs.em > 0) em = attrs.em;
@@ -110,6 +122,7 @@ fn own(t: *Tree, n: *Node, map: Paint, a: Allocator, commands: *std.ArrayList(dr
                 .src = g.src,
                 .dst = dst,
                 .shear = shear,
+                .affine = affine,
                 .sdf_bold = sdf_bold,
                 .tint = tint,
                 .outline = outline,
@@ -279,7 +292,7 @@ const Geometry = struct { map: Paint, visible: bool };
 pub fn paintGeometry(t: *const Tree, index: Index) Geometry {
     const n = &t.nodes[index];
     const parent: Geometry = if (n.parent) |i| paintGeometry(t, i) else .{ .map = .{}, .visible = true };
-    return .{ .map = parent.map.compose(n), .visible = parent.visible and n.p.visible };
+    return .{ .map = parent.map.compose(n, t.view.?.rtl), .visible = parent.visible and n.p.visible };
 }
 
 /// Descendants of a skipped node share its empty range. Their own cached ranges may be from an earlier frame.

@@ -1,7 +1,7 @@
 //! Hit testing uses the same transformed, snapped geometry as the display list.
 const std = @import("std");
 const tree = @import("tree.zig");
-const PaintScope = @import("emit.zig").PaintScope;
+const paint = @import("paint.zig");
 
 pub const Policy = struct {
     ptr: *anyopaque,
@@ -26,10 +26,9 @@ pub fn linkAtWithPolicy(t: *const tree.Tree, x: f32, y: f32, policy: ?Policy) ?L
     const n = &t.nodes[target.index];
     const block = n.text_block orelse return null;
     if (n.p.alpha == 0) return null;
-    const origin = @import("layout.zig").origin(t);
-    const map = target.map;
-    const local_x: f32 = @floatCast(((@as(f64, x) - origin[0]) / t.scale - map.dx) / map.sx - block.x);
-    const local_y: f32 = @floatCast(((@as(f64, y) - origin[1]) / t.scale - map.dy) / map.sy - block.y);
+    const local = target.map.inverse(t, x, y);
+    const local_x: f32 = @floatCast(local[0] - block.x);
+    const local_y: f32 = @floatCast(local[1] - block.y);
     const engine = t.engine.?;
     const offset = for (block.lines(engine)) |line| {
         if (local_y < line.bottom) break block.line_alignment.offset(line);
@@ -38,16 +37,22 @@ pub fn linkAtWithPolicy(t: *const tree.Tree, x: f32, y: f32, policy: ?Policy) ?L
     return if (link != 0) .{ .node = t.publicId(target.index), .link = link } else null;
 }
 
-const Target = struct { index: tree.Index, map: @import("paint.zig").Paint };
+const Target = struct { index: tree.Index, map: paint.Paint };
 
-fn visit(t: *const tree.Tree, index: tree.Index, scope: PaintScope, x: f32, y: f32, policy: ?Policy) ?Target {
+fn visit(t: *const tree.Tree, index: tree.Index, scope: paint.Scope, x: f32, y: f32, policy: ?Policy) ?Target {
     const n = &t.nodes[index];
     if (scope.clip) |clip| if (!contains(clip, x, y)) return null;
     const painted = scope.enter(t, n) orelse return null;
     const public = t.publicId(index);
     // Under a host policy Gum's rule applies: only the screen root searches children outside its own rect.
     const gum_rule = policy != null and index != 0;
-    const over_children = if (n.p.clip or gum_rule)
+    const over_node = if (painted.map.rotated)
+        paint.Ink.fromRect(n.rect).contains(painted.map, t, x, y)
+    else
+        contains(painted.bounds, x, y);
+    const over_children = if (gum_rule)
+        over_node
+    else if (n.p.clip)
         contains(painted.bounds, x, y)
     else
         n.subtree_ink.mightContain(painted.map, t, x, y);
@@ -60,7 +65,7 @@ fn visit(t: *const tree.Tree, index: tree.Index, scope: PaintScope, x: f32, y: f
             if (visit(t, i, children, x, y, policy)) |hit| return hit;
         }
     }
-    const over = contains(painted.bounds, x, y) or
+    const over = over_node or
         (n.text_block != null and n.own_ink.contains(painted.map, t, x, y));
     if (over and (policy == null or policy.?.accepts(policy.?.ptr, public)))
         return .{ .index = index, .map = painted.map };

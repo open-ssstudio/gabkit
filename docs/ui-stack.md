@@ -227,9 +227,15 @@ change return at once. The draw-list cache and in-place patching carry over from
 - Each effective safe-area inset is `max(0, safe_inset - letterbox_margin)` in device pixels, divided by the
   viewport scale to convert it to canvas pixels. The root's available extent excludes these effective insets.
   Screen roots start at the effective safe area's top-left. Standalone component roots use their placement fields.
-- Layout rectangles stay in reference pixels. After paint transforms and viewport scaling, the emitter snaps
-  each edge with `floor(device + 0.5)`, including at fractional zoom. Quads, glyphs and scissor rectangles
-  use device pixels. Hit testing uses the same snapped bounds and ancestor clips.
+- Layout rectangles stay in reference pixels. The emitter snaps unrotated edges with
+  `floor(device + 0.5)` after paint transforms and viewport scaling, including at fractional zoom.
+  A rotated subtree emits unsnapped quads, glyphs and nine-slices with a device-pixel affine.
+  Its bitmap glyphs use linear sampling. A clip in that subtree uses the device-space axis-aligned
+  bounds of its transformed rectangle, with each edge rounded outward to an integer pixel. Descendants can
+  show through the corners of that bounding box outside the rotated frame, and the default hit test can
+  pick them there. A Gum-style host hit policy still gates descent through non-root nodes on their own
+  painted geometry. Hit testing respects ancestor scissors and inverse-transforms taps into the rotated
+  node's local frame, including links.
 
 ## 5. Text
 
@@ -329,18 +335,26 @@ One engine for all text, every script, English included. The U3 [text implementa
   sibling (or to the end), and remove them by root ID. The optional host cap counts authored and reserved nodes.
   Text buffers and display lists retain their warmed capacity. Grow a pool during setup if a list's capacity is known.
   The twin check can compare groups of writes using `ui-bench ... --verify STEPS --batch N`.
-- **Per-frame writes:** paint transforms update subtree scale and translation around a canvas pivot without
-  relayout. Tint and alpha update paint. Visibility updates stack participation, and text changes relayout
+- **Per-frame writes:** `.rotation` defaults to zero and uses Gum's degrees convention. Positive angles
+  turn counterclockwise on screen around the node's `pivot`. RTL mirrors the horizontal pivot and
+  preserves the angle's sign. Write the authored angle with `node.set(.rotation, degrees)` or through a
+  state. Each local paint transform scales about the paint scale pivot, applies the authored rotation
+  and then `PaintTransform.rotation` about the same node pivot, and finally applies paint translation
+  and position offset. The runtime angle defaults to zero and is set with `node.setPaintTransform`. State
+  changes preserve it. Descendants inherit the resulting affine. Rotation changes paint and hit geometry
+  without relayout or reshaping. Node read-back returns the axis-aligned canvas-space bounds of the
+  transformed layout rectangle and the layout's measured size. Tint and alpha update paint.
+  Visibility updates stack participation, and text changes relayout
   fit-sized nodes at their layout boundary. A clipped viewport scrolls by writing its child's
   `setPositionOffset` method. This translates its subtree and its hit geometry without measuring or arranging.
   Layout prepares text even outside the viewport. Drawing and hit testing skip a subtree when its transformed
-  ink bounds lie outside the active ancestor clip. The bounds include the node rectangle, glyphs and their effects,
+  axis-aligned ink bounds lie outside the active ancestor clip. The bounds include the node rectangle, glyphs and their effects,
   and descendant ink within any child clips. Paint reuses composed ancestor scopes across a patch pass.
   The draw list patches in place while the culled subtrees and per-node command counts stay the same.
-  Rotation is U4b.
 - **Transitions:** tweens between states (duration, easing), stepped by the host's `step(dt)`, deterministic for
   tests.
-- **Effects:** drive paint transforms with the pooled spring bank and screen offsets with shake.
+- **Effects:** drive paint transforms, including runtime rotation, with the P7 pooled spring bank and
+  screen offsets with shake.
   See [presentation policy](port-catalog.md#d2d7-core-runtime-services-policy-cores-only).
 
 ## 7. Editor
@@ -385,7 +399,8 @@ edits.
 ## 9. Migration
 
 1. **Importer:** Gum project → ZON. The bake already parses `.gumx`/`.gucx`/`.gusx`. Units map per the table in
-   §4; Gum's stack and origin rules map to rows, columns and anchors. What does not map is reported per node.
+   §4. Gum's stack and origin rules map to rows, columns and anchors, and `Rotation` maps directly
+   to `rotation`. The report lists unmapped properties per node.
 2. **resss02:** `gumkit` writes ZON instead of `.gucx`; the Kit galleries, Forge and Shop are checked against their
    mockup boards, as now.
 3. **snkrx:** the Zig port uses the same host API as resss02. Import `Snapback.gumx` and use
@@ -403,7 +418,7 @@ edits.
 | U3 | Text, Latin and CJK | English, Vietnamese and Japanese strings shaped, wrapped and drawn from the atlas in raylib and GabKit.Mono; pre-warming; zero allocations per frame once warm |
 | U3b | Rich text | The §5 tag set parsed at bake and localization import with errors; icons and links in the draw list and hit test; translated strings validated against their source; zero allocations per frame once warm |
 | U4a | Zig host API, states, hit testing, runtime item factory, rect and size read-back, paint-only scrolling and transforms, shaped text and baked font catalogs, generated typed Zig bindings | Zig hosts can drive imported screens with real text, typed access and runtime items. snkrx’s Name input follows in U4b |
-| U4b | Text input and soft keyboard, paint rotation, transitions, resss02's gumkit emits ZON | snkrx's Name popup moves; resss02's Gum project and .NET tooling are removed |
+| U4b | Paint rotation (P9 done), text input and soft keyboard, transitions, resss02's gumkit emits ZON | snkrx's Name popup moves; resss02's Gum project and .NET tooling are removed |
 | U5 | Editor: viewer and inspector | Open, preview, select, edit, drag, undo, save back |
 | U6 | Editor: structure, states, assets | A new screen built only in the editor |
 | U7 | Text: right-to-left and complex scripts | Arabic and Hebrew with mirrored layouts, Thai and Devanagari, against the corpora |

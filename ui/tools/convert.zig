@@ -46,6 +46,7 @@ pub const Convert = struct {
             .y_percent = y.percent,
             .anchor = anchors[y.point][x.point],
             .pivot = .{ pivot(p.xo), pivot(p.yo) },
+            .rotation = p.rotation,
             .layout = switch (p.layout) {
                 1 => .{ .column = .{ .gap = p.spacing, .gum_positions = true } },
                 2 => .{ .row = .{ .gap = p.spacing, .gum_positions = true } },
@@ -237,6 +238,7 @@ pub fn properties(prop: gum.data.Prop) []const s.Property {
         .X, .XUnits => &.{ .anchor, .x, .x_percent },
         .Y, .YUnits => &.{ .anchor, .y, .y_percent },
         .XOrigin, .YOrigin => &.{.pivot},
+        .Rotation => &.{.rotation},
         .ChildrenLayout, .StackSpacing => &.{.layout},
         .IgnoredByParentSize => &.{.ignore_layout},
         .Visible => &.{.visible},

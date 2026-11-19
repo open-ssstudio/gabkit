@@ -383,13 +383,13 @@ pub const Drawer = struct {
                     .src = q.src,
                     .dst = q.dst,
                     .tint = q.tint,
-                }, sample, .{}),
+                }, sample, .{}, q.affine),
                 .solid => |q| drawer.batch.quad(.{
                     .texture = drawer.solid.?,
                     .src = .{ .x = 0, .y = 0, .w = 1, .h = 1 },
                     .dst = q.dst,
                     .tint = q.tint,
-                }, sample, .{}),
+                }, sample, .{}, q.affine),
                 .nine_slice => |q| drawer.batch.nineSlice(q, try lookup(display.textures, q.texture), sample),
                 .scissor_push => |clip| try drawer.batch.push(clip),
                 .scissor_pop => try drawer.batch.pop(),
@@ -402,8 +402,8 @@ pub const Drawer = struct {
     fn world(drawer: *Drawer, commands: []const World, sample: batch.Sample) void {
         const src: draw.Rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 };
         for (commands) |cmd| switch (cmd) {
-            .sprite => |s| drawer.batch.quad(s, spriteSample(s.filter, sample), .{}),
-            .solid => |q| drawer.batch.quad(.{ .texture = drawer.solid.?, .src = src, .dst = q.dst, .tint = q.tint, .blend = q.blend }, sample, .{}),
+            .sprite => |s| drawer.batch.quad(s, spriteSample(s.filter, sample), .{}, null),
+            .solid => |q| drawer.batch.quad(.{ .texture = drawer.solid.?, .src = src, .dst = q.dst, .tint = q.tint, .blend = q.blend }, sample, .{}, null),
         };
     }
 
@@ -436,7 +436,7 @@ pub const Drawer = struct {
                 };
             }
         }
-        drawer.batch.quad(.{ .texture = texture, .src = g.src, .dst = g.dst, .tint = g.tint, .shear = g.shear }, if (is_sdf) .glyph_linear else .glyph_point, style);
+        drawer.batch.quad(.{ .texture = texture, .src = g.src, .dst = g.dst, .tint = g.tint, .shear = g.shear }, if (is_sdf or g.affine != null) .glyph_linear else .glyph_point, style, g.affine);
     }
 
     fn reserveAtlasPage(drawer: *Drawer, info: ui.text_api.AtlasInfo, id: u16) !void {

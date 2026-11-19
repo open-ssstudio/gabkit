@@ -163,7 +163,7 @@ pub const Batch = struct {
         batch.depth -= 1;
     }
 
-    pub fn quad(batch: *Batch, s: Sprite, sample: Sample, glyph: GlyphStyle) void {
+    pub fn quad(batch: *Batch, s: Sprite, sample: Sample, glyph: GlyphStyle, affine: ?draw.Affine) void {
         const clip = batch.clips[batch.depth];
         if (clip.left == clip.right or clip.top == clip.bottom) return;
         std.debug.assert(batch.used < batch.vertices.len);
@@ -202,6 +202,7 @@ pub const Batch = struct {
                 pos = .{ cx + dx * cos - dy * sin, cy + dx * sin + dy * cos };
             }
             pos[0] += s.shear[iy];
+            if (affine) |m| pos = m.point(pos[0], pos[1]);
             batch.vertices[batch.used] = .{ .xy = pos, .uv = .{ u[ix], v[iy] }, .tint = s.tint, .glyph = style };
             batch.used += 1;
         };
@@ -227,21 +228,15 @@ pub const Batch = struct {
     pub fn nineSlice(batch: *Batch, q: draw.NineSlice, texture: Texture, sample: Sample) void {
         const sx = [4]f32{ q.src.x, q.src.x + q.border, q.src.x + q.src.w - q.border, q.src.x + q.src.w };
         const sy = [4]f32{ q.src.y, q.src.y + q.border, q.src.y + q.src.h - q.border, q.src.y + q.src.h };
-        const dx = edges(q.dst.x, q.dst.w, q.dst_border);
-        const dy = edges(q.dst.y, q.dst.h, q.dst_border);
+        const dx, const dy = q.destinationEdges();
         for (0..3) |y| for (0..3) |x| {
             const src: Rect = .{ .x = sx[x], .y = sy[y], .w = sx[x + 1] - sx[x], .h = sy[y + 1] - sy[y] };
             const dst: Rect = .{ .x = dx[x], .y = dy[y], .w = dx[x + 1] - dx[x], .h = dy[y + 1] - dy[y] };
             if (src.w <= 0 or src.h <= 0 or dst.w <= 0 or dst.h <= 0) continue;
-            batch.quad(.{ .src = src, .dst = dst, .texture = texture, .tint = q.tint }, sample, .{});
+            batch.quad(.{ .src = src, .dst = dst, .texture = texture, .tint = q.tint }, sample, .{}, q.affine);
         };
     }
 };
-
-fn edges(start: f32, extent: f32, border: f32) [4]f32 {
-    const center = @min(extent / 2, border);
-    return .{ start, @floor(start + center + 0.5), @floor(start + extent - center + 0.5), start + extent };
-}
 
 test "adjacent runs merge and nested clips restore their parent" {
     var counter = std.testing.FailingAllocator.init(std.testing.allocator, .{});
@@ -258,15 +253,15 @@ test "adjacent runs merge and nested clips restore their parent" {
     for (0..10) |_| {
         batch.reset();
         batch.beginPass(100, 100);
-        batch.quad(q, .sprite_point, .{});
-        batch.quad(q, .sprite_point, .{});
+        batch.quad(q, .sprite_point, .{}, null);
+        batch.quad(q, .sprite_point, .{}, null);
         try batch.push(.{ .x = 4.9, .y = 8, .w = 12, .h = 7 });
         try batch.push(.{ .x = 8, .y = 1, .w = 50, .h = 50 });
-        batch.quad(q, .sprite_point, .{});
+        batch.quad(q, .sprite_point, .{}, null);
         try batch.pop();
-        batch.quad(q, .sprite_point, .{});
+        batch.quad(q, .sprite_point, .{}, null);
         try batch.pop();
-        batch.quad(q, .sprite_point, .{});
+        batch.quad(q, .sprite_point, .{}, null);
         try std.testing.expectEqual(4, batch.run_count);
         try std.testing.expectEqual(12, batch.runs[0].count);
         try std.testing.expectEqual(Clip{ .left = 8, .top = 8, .right = 16, .bottom = 15 }, batch.runs[1].clip);
@@ -274,4 +269,34 @@ test "adjacent runs merge and nested clips restore their parent" {
         try std.testing.expectError(error.BadScissor, batch.pop());
     }
     try std.testing.expectEqual(start, counter.allocated_bytes);
+}
+
+test "affine nine-slice transforms every corner without rounding the slice edges" {
+    var batch = try Batch.init(std.testing.allocator, 9);
+    defer batch.deinit(std.testing.allocator);
+    batch.beginPass(100, 100);
+    const texture: Texture = .{ .handle = @ptrFromInt(1), .width = 12, .height = 12 };
+    const tint: draw.Color = .{ .r = 255, .g = 255, .b = 255, .a = 255 };
+    batch.nineSlice(.{
+        .texture = 0,
+        .src = .{ .x = 0, .y = 0, .w = 12, .h = 12 },
+        .dst = .{ .x = 10.25, .y = 20.5, .w = 15, .h = 12 },
+        .border = 4,
+        .dst_border = 3,
+        .tint = tint,
+        // Counterclockwise turn composed with a nonuniform parent scale.
+        .affine = .{ .xx = 0, .xy = 2, .yx = -0.5, .yy = 0, .dx = 2, .dy = 30 },
+    }, texture, .sprite_point);
+    try std.testing.expectEqual(@as(usize, 36), batch.used);
+    const xs = [4]f32{ 10.25, 16.25, 19.25, 25.25 };
+    const ys = [4]f32{ 20.5, 22, 31, 32.5 };
+    var vertex: usize = 0;
+    for (0..3) |y| for (0..3) |x| {
+        for (0..2) |iy| for (0..2) |ix| {
+            const actual = batch.vertices[vertex].xy;
+            try std.testing.expectApproxEqAbs(2 + 2 * ys[y + iy], actual[0], 0.0001);
+            try std.testing.expectApproxEqAbs(30 - 0.5 * xs[x + ix], actual[1], 0.0001);
+            vertex += 1;
+        };
+    };
 }

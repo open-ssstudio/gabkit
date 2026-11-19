@@ -1128,14 +1128,14 @@ test "batched twin checks item recycling, nesting, reordering and writes" {
             pair.batch = 1;
         }
         try pair.step(prng.random());
-        if (pair.last_operation != 42) continue;
+        if (pair.last_operation != twin.add_item_op) continue;
         const parent = pair.incremental.readNode(pair.last_node).?;
         if (parent.item_root != null and parent.last != null and pair.incremental.nodes[parent.last.?].component != null)
             nested_randomly = true;
     }
     try pair.check();
     try testing.expect(nested_randomly);
-    for (pair.applied[42..45]) |count| try testing.expect(count > 0);
+    for (pair.applied[twin.add_item_op..]) |count| try testing.expect(count > 0);
 }
 
 test "non-wrapping text aligns signed overflow and reuses intrinsic layout" {
@@ -1468,4 +1468,270 @@ test "hit policy follows Gum: a non-root parent only exposes children over its o
     const policy: hit.Policy = .{ .ptr = &dummy, .accepts = acceptAll, .expose_children = acceptAll };
     try testing.expectEqual(@as(?tree.Id, 0), hit.hitTest(&t, 110, 110, policy));
     try testing.expectEqual(@as(?tree.Id, 2), hit.hitTest(&t, 110, 110, null));
+}
+
+test "rotation brings descendant ink into a clip and inverse-picks a badge without relayout or reshape" {
+    const model: uib.Model = .{
+        .documents = &.{doc("Screen", .screen, 0)},
+        .textures = textures,
+        .nodes = &.{
+            .{ .end = 5, .component = null, .local = .{ .name = "Viewport", .size = px(100, 100), .clip = true } },
+            .{ .end = 3, .component = null, .local = .{ .name = "Group", .size = px(0, 0), .offset = .{ 108, 20 } } },
+            .{ .end = 3, .component = null, .local = .{ .name = "Overflow", .size = px(26, 14), .sprite = .{ .tex = "art.png" } } },
+            .{ .end = 5, .component = null, .local = .{
+                .name = "Badge",
+                .size = px(40, 20),
+                .offset = .{ 40, 60 },
+                .pivot = .{ 0.5, 0.5 },
+                .rotation = 45,
+                .nine = .{ .tex = "art.png", .border = 4 },
+            } },
+            .{ .end = 5, .component = null, .local = .{ .name = "Label", .size = px(20, 12), .text = .{ .str = .{ .literal = "Hi" }, .style = "test" } } },
+        },
+    };
+    var counter = testing.FailingAllocator.init(a, .{});
+    var probe: TextProbe = .{};
+    var t = try tree.Tree.init(counter.allocator(), model, "Screen", probe.engine());
+    defer t.deinit();
+    var cache = emit.Cache.init(counter.allocator());
+    defer cache.deinit();
+    _ = try layout.ensure(&t, view);
+    _ = try cache.get(&t);
+    try testing.expect(t.nodes[1].paint_skipped);
+    try testing.expectEqual(@as(?tree.Id, 3), hit.hitTest(&t, 42, 60, null));
+    try testing.expectEqual(@as(?tree.Id, 0), hit.hitTest(&t, 60, 80, null));
+
+    try t.set(1, .rotation, -90);
+    try testing.expect(!try layout.ensure(&t, view));
+    const frame = try cache.get(&t);
+    try testing.expect(!t.nodes[1].paint_skipped);
+    try testing.expectEqual(@as(?tree.Id, 2), hit.hitTest(&t, 96, 25, null));
+    try expectQuadCorners(frame.list.commands[1].quad, .{ .{ 108, 20 }, .{ 108, 46 }, .{ 94, 20 }, .{ 94, 46 } });
+
+    try t.set(3, .rotation, 30);
+    _ = try layout.ensure(&t, view);
+    try testing.expect((try cache.get(&t)).patched != null);
+    const allocated = counter.allocated_bytes;
+    const shaped = probe.created;
+    const before = t.nodes[4].rect;
+    for (0..64) |i| {
+        try t.set(3, .rotation, @as(f32, @floatFromInt(i)) - 32);
+        try testing.expect(!try layout.ensure(&t, view));
+        try testing.expect((try cache.get(&t)).patched != null);
+    }
+    try testing.expectEqual(allocated, counter.allocated_bytes);
+    try testing.expectEqual(shaped, probe.created);
+    try testing.expectEqual(before, t.nodes[4].rect);
+    try testing.expectError(error.InvalidValue, t.set(3, .rotation, std.math.inf(f32)));
+}
+
+test "rotation uses the mirrored placement pivot in RTL and keeps its angle sign" {
+    const model: uib.Model = .{
+        .documents = &.{doc("Screen", .screen, 0)},
+        .textures = textures,
+        .nodes = &.{
+            .{ .end = 3, .component = null, .local = .{ .name = "Root", .clip = true } },
+            .{ .end = 3, .component = null, .local = .{ .name = "Group", .size = px(0, 0) } },
+            .{ .end = 3, .component = null, .local = .{
+                .name = "Badge",
+                .size = px(40, 20),
+                .offset = .{ 10, 10 },
+                .pivot = .{ 0, 0 },
+                .rotation = 90,
+                .sprite = .{ .tex = "art.png" },
+            } },
+        },
+    };
+    var t = try tree.Tree.init(a, model, "Screen", null);
+    defer t.deinit();
+    var cache = emit.Cache.init(a);
+    defer cache.deinit();
+    for ([_]bool{ false, true }) |rtl| {
+        var v = view;
+        v.rtl = rtl;
+        _ = try layout.ensure(&t, v);
+        const q = (try cache.get(&t)).list.commands[1].quad;
+        const expected: [4][2]f32 = if (rtl)
+            .{ .{ 190, 50 }, .{ 190, 10 }, .{ 210, 50 }, .{ 210, 10 } }
+        else
+            .{ .{ 10, 10 }, .{ 10, -30 }, .{ 30, 10 }, .{ 30, -30 } };
+        try expectQuadCorners(q, expected);
+        try testing.expectEqual(@as(?tree.Id, 2), if (rtl) hit.hitTest(&t, 195, 15, null) else hit.hitTest(&t, 15, 5, null));
+        try testing.expectEqual(@as(?tree.Id, 0), hit.hitTest(&t, if (rtl) 155 else 35, 5, null));
+    }
+}
+
+test "runtime rotation adds to authored state and patches without allocating" {
+    var screen = doc("Screen", .screen, 0);
+    screen.states = &.{.{ .name = "tilt", .states = &.{
+        .{ .name = "active", .set = &.{.{ .node = "Badge", .prop = .rotation, .value = .{ .number = 35 } }} },
+    } }};
+    const model: uib.Model = .{
+        .documents = &.{screen},
+        .textures = textures,
+        .nodes = &.{
+            .{ .end = 2, .component = null, .local = .{ .name = "Root" } },
+            .{ .end = 2, .component = null, .local = .{
+                .name = "Badge",
+                .size = px(40, 20),
+                .offset = .{ 60, 60 },
+                .pivot = .{ 0, 0 },
+                .rotation = 15,
+                .sprite = .{ .tex = "art.png" },
+            } },
+        },
+    };
+    var counter = testing.FailingAllocator.init(a, .{});
+    var t = try tree.Tree.init(counter.allocator(), model, "Screen", null);
+    defer t.deinit();
+    var cache = emit.Cache.init(counter.allocator());
+    defer cache.deinit();
+    _ = try layout.ensure(&t, view);
+    _ = try cache.get(&t);
+
+    try testing.expectError(error.InvalidValue, t.setPaintTransform(1, .{ .rotation = std.math.inf(f32) }));
+    try t.setPaintTransform(1, .{ .rotation = 10 });
+    try testing.expect(!try layout.ensure(&t, view));
+    const tilted = try cache.get(&t);
+    try testing.expect(tilted.patched != null);
+    try expectQuadCorners(tilted.list.commands[0].quad, .{
+        .{ 60, 60 }, .{ 96.25231, 43.09527 }, .{ 68.45237, 78.12616 }, .{ 104.70468, 61.22143 },
+    });
+
+    try t.setState(0, "tilt", "active");
+    try testing.expect(!try layout.ensure(&t, view));
+    const active = try cache.get(&t);
+    try testing.expect(active.patched != null);
+    try expectQuadCorners(active.list.commands[0].quad, .{
+        .{ 60, 60 }, .{ 88.28427, 31.71573 }, .{ 74.14214, 74.14214 }, .{ 102.42641, 45.85786 },
+    });
+
+    const allocated = counter.allocated_bytes;
+    for (0..64) |i| {
+        try t.setPaintTransform(1, .{ .rotation = @as(f32, @floatFromInt(i)) - 32 });
+        try testing.expect(!try layout.ensure(&t, view));
+        try testing.expect((try cache.get(&t)).patched != null);
+    }
+    try testing.expectEqual(allocated, counter.allocated_bytes);
+}
+
+fn expectQuadCorners(q: @import("draw.zig").Quad, expected: [4][2]f32) !void {
+    for (expected, 0..) |want, i| {
+        const x = q.dst.x + if (i % 2 == 0) 0 else q.dst.w;
+        const y = q.dst.y + if (i < 2) 0 else q.dst.h;
+        const got = q.affine.?.point(x, y);
+        for (want, got) |axis, value| try testing.expectApproxEqAbs(axis, value, 0.0001);
+    }
+}
+
+test "a rotated clipping node uses the outward-rounded device AABB for descendants" {
+    const model: uib.Model = .{
+        .documents = &.{doc("Screen", .screen, 0)},
+        .textures = textures,
+        .nodes = &.{
+            .{ .end = 3, .component = null, .local = .{ .name = "Root" } },
+            .{ .end = 3, .component = null, .local = .{ .name = "Clip", .size = px(20, 20), .offset = .{ 40, 40 }, .rotation = 45, .clip = true } },
+            .{ .end = 3, .component = null, .local = .{ .name = "Child", .size = px(20, 20), .offset = .{ 0, -12 }, .sprite = .{ .tex = "art.png" } } },
+        },
+    };
+    var t = try tree.Tree.init(a, model, "Screen", null);
+    defer t.deinit();
+    var cache = emit.Cache.init(a);
+    defer cache.deinit();
+    _ = try layout.ensure(&t, view);
+    const frame = try cache.get(&t);
+    try testing.expectEqual(@as(text.Rect, .{ .x = 40, .y = 25, .w = 29, .h = 30 }), frame.list.commands[0].scissor_push);
+    try testing.expectEqual(@as(?tree.Id, 2), hit.hitTest(&t, 42, 28, null));
+    try testing.expectEqual(@as(?tree.Id, 0), hit.hitTest(&t, 38, 28, null));
+    const Hooks = struct {
+        fn all(_: *anyopaque, _: tree.Id) bool {
+            return true;
+        }
+    };
+    const policy: hit.Policy = .{ .ptr = &t, .accepts = Hooks.all, .expose_children = Hooks.all };
+    try testing.expectEqual(@as(?tree.Id, 0), hit.hitTest(&t, 42, 28, policy));
+    try testing.expectEqual(@as(?tree.Id, 2), hit.hitTest(&t, 48, 37, policy));
+}
+
+test "nested rotations compose with each node's scale pivot and translation" {
+    const model: uib.Model = .{
+        .documents = &.{doc("Screen", .screen, 0)},
+        .textures = textures,
+        .nodes = &.{
+            .{ .end = 3, .component = null, .local = .{ .name = "Root" } },
+            .{ .end = 3, .component = null, .local = .{ .name = "Parent", .size = px(48, 36), .offset = .{ 60, 50 }, .rotation = 90 } },
+            .{ .end = 3, .component = null, .local = .{
+                .name = "Badge",
+                .size = px(12, 8),
+                .offset = .{ 10, 6 },
+                .rotation = -45,
+                .sprite = .{ .tex = "art.png" },
+            } },
+        },
+    };
+    var t = try tree.Tree.init(a, model, "Screen", null);
+    defer t.deinit();
+    var cache = emit.Cache.init(a);
+    defer cache.deinit();
+    try t.setPaintTransform(1, .{ .sx = 2, .sy = 3, .dx = 5, .dy = -2, .px = 0, .py = 0 });
+    try t.setPaintTransform(2, .{ .sx = 0.5, .sy = 1.5, .dx = 2, .dy = -1, .px = 0, .py = 0 });
+    _ = try layout.ensure(&t, view);
+    const quad = (try cache.get(&t)).list.commands[0].quad;
+    const diagonal = @sqrt(@as(f32, 0.5));
+    for ([_]f32{ 0, 8 }) |y| for ([_]f32{ 0, 12 }) |x| {
+        const pos = quad.affine.?.point(quad.dst.x + x, quad.dst.y + y);
+        try testing.expectApproxEqAbs(80 + 3 * diagonal * (0.5 * x + 1.5 * y), pos[0], 0.0001);
+        try testing.expectApproxEqAbs(24 - 2 * diagonal * (0.5 * x - 1.5 * y), pos[1], 0.0001);
+    };
+    try testing.expectEqual(@as(?tree.Id, 2), hit.hitTest(&t, 80 + 27 * diagonal, 24 + 6 * diagonal, null));
+}
+
+test "pivot writes and layout size changes update a rotated ancestor's cached child affine" {
+    const model: uib.Model = .{
+        .documents = &.{doc("Screen", .screen, 0)},
+        .textures = textures,
+        .nodes = &.{
+            .{ .end = 2, .component = null, .local = .{ .name = "Root", .size = px(100, 100), .rotation = 90 } },
+            .{ .end = 2, .component = null, .local = .{ .name = "Badge", .size = px(20, 10), .offset = .{ 10, 10 }, .sprite = .{ .tex = "art.png" } } },
+        },
+    };
+    var pair = try twin.Twin.init(a, model, "Screen", null, view.pixels);
+    defer pair.deinit();
+    try pair.check();
+    try testing.expectEqual([2]f32{ 10, -10 }, pair.cache.commands.items[0].quad.affine.?.point(0, 0));
+    try pair.incremental.set(0, .pivot, .{ 0.5, 0.5 });
+    try pair.reference.set(0, .pivot, .{ 0.5, 0.5 });
+    try pair.check();
+    try testing.expectEqual([2]f32{ 10, 90 }, pair.cache.commands.items[0].quad.affine.?.point(0, 0));
+    try pair.incremental.set(0, .w, .{ .px = 120 });
+    try pair.reference.set(0, .w, .{ .px = 120 });
+    try pair.check();
+    try testing.expectEqual([2]f32{ 20, 100 }, pair.cache.commands.items[0].quad.affine.?.point(0, 0));
+}
+
+test "rotated commands retain small dimensions after scrolling from a distant canvas origin" {
+    const model: uib.Model = .{
+        .documents = &.{doc("Screen", .screen, 0)},
+        .textures = textures,
+        .nodes = &.{
+            .{ .end = 2, .component = null, .local = .{ .name = "Root", .clip = true } },
+            .{ .end = 2, .component = null, .local = .{
+                .name = "Badge",
+                .size = px(2, 4),
+                .offset = .{ 100_000_000, 10 },
+                .rotation = 90,
+                .sprite = .{ .tex = "art.png" },
+            } },
+        },
+    };
+    var t = try tree.Tree.init(a, model, "Screen", null);
+    defer t.deinit();
+    var cache = emit.Cache.init(a);
+    defer cache.deinit();
+    try t.setPositionOffset(1, .{ -100_000_000, 0 });
+    _ = try layout.ensure(&t, view);
+    const quad = (try cache.get(&t)).list.commands[1].quad;
+    try testing.expectEqual([2]f32{ 0, 10 }, quad.affine.?.point(0, 0));
+    try testing.expectEqual([2]f32{ 4, 8 }, quad.affine.?.point(quad.dst.w, quad.dst.h));
+    try testing.expectEqual(@as(?tree.Id, 1), hit.hitTest(&t, 2, 9, null));
 }
