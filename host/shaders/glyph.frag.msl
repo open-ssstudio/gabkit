@@ -1,0 +1,69 @@
+// GabKit source SHA-256: 6ac9a393ed7e7648523dc8dfd7c75033a6a6192fbfe9947c0963b9920910b7fc
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct main0_out
+{
+    float4 pixel [[color(0)]];
+};
+
+struct main0_in
+{
+    float2 texcoord [[user(locn0)]];
+    float4 color [[user(locn1)]];
+    float4 mode [[user(locn2), flat]];
+    float4 outlineColor [[user(locn3), flat]];
+    float4 shadowColor [[user(locn4), flat]];
+    float2 offset [[user(locn5), flat]];
+};
+
+static inline __attribute__((always_inline))
+float distanceAt(thread const float2& uv, texture2d_array<float> atlas, sampler atlasSmplr, thread float4& mode)
+{
+    float3 _79 = float3(uv, mode.x);
+    return (atlas.sample(atlasSmplr, _79.xy, uint(rint(_79.z))).x - 0.501960813999176025390625) * (2.0 * mode.y);
+}
+
+static inline __attribute__((always_inline))
+float4 over(thread const float4& fg, thread const float4& bg)
+{
+    float alpha = fg.w + (bg.w * (1.0 - fg.w));
+    float3 rgb = (fg.xyz * fg.w) + ((bg.xyz * bg.w) * (1.0 - fg.w));
+    return float4(rgb / float3(fast::max(alpha, 9.9999997473787516355514526367188e-05)), alpha);
+}
+
+fragment main0_out main0(main0_in in [[stage_in]], texture2d_array<float> atlas [[texture(0)]], sampler atlasSmplr [[sampler(0)]])
+{
+    main0_out out = {};
+    if (in.mode.y == 0.0)
+    {
+        float3 _114 = float3(in.texcoord, in.mode.x);
+        out.pixel = float4(in.color.xyz, in.color.w * atlas.sample(atlasSmplr, _114.xy, uint(rint(_114.z))).x);
+        return out;
+    }
+    float2 param = in.texcoord;
+    float _distance = distanceAt(param, atlas, atlasSmplr, in.mode);
+    float softness = in.mode.z;
+    float4 under = float4(0.0);
+    if (in.shadowColor.w > 0.0)
+    {
+        float2 param_1 = in.texcoord - in.offset;
+        float shadow = smoothstep((-softness) - 0.75, softness + 0.75, distanceAt(param_1, atlas, atlasSmplr, in.mode));
+        under = float4(in.shadowColor.xyz, in.shadowColor.w * shadow);
+    }
+    if (in.mode.w > 0.0)
+    {
+        float outline = smoothstep(-softness, softness, _distance + in.mode.w);
+        float4 param_2 = float4(in.outlineColor.xyz, in.outlineColor.w * outline);
+        float4 param_3 = under;
+        under = over(param_2, param_3);
+    }
+    float4 param_4 = float4(in.color.xyz, in.color.w * smoothstep(-softness, softness, _distance));
+    float4 param_5 = under;
+    out.pixel = over(param_4, param_5);
+    return out;
+}

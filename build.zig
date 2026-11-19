@@ -200,7 +200,17 @@ pub fn build(b: *std.Build) void {
     // Cross outputs are shipped inside apps, so they are stripped by default (the symbols the host needs are the
     // dynamic ones, which strip keeps); -Dcross-strip=false keeps debug info for symbolication.
     const cross_strip = b.option(bool, "cross-strip", "Strip cross-compiled libraries (default true)") orelse true;
-    const cross_all = b.step("cross", "Build libgabkit for every Android and iOS target");
+    const cross_all = b.step("cross", "Build GabKit and the SDL host for Android and iOS");
+    if (b.isRoot()) {
+        const host_cross = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "cross" });
+        host_cross.addArgs(&.{
+            b.fmt("-Dcross-optimize={s}", .{@tagName(cross_optimize)}),
+            b.fmt("-Dcross-strip={s}", .{if (cross_strip) "true" else "false"}),
+        });
+        host_cross.setCwd(b.path("host"));
+        host_cross.setEnvironmentVariable("ANDROID_NDK_HOME", ndk_root);
+        cross_all.dependOn(&host_cross.step);
+    }
     for (cross_targets) |ct| {
         const query = std.Target.Query.parse(.{ .arch_os_abi = ct.triple }) catch @panic("bad cross target triple");
         const is_android = std.mem.find(u8, ct.triple, "android") != null;

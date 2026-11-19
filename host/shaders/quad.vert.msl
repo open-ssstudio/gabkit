@@ -1,0 +1,45 @@
+// GabKit source SHA-256: 1fba777a2d3ac014d55a63f0df2696a300a0197f28735b5be99ad197455ee45d
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct View
+{
+    float2 pixelToClip;
+};
+
+struct main0_out
+{
+    float2 texcoord [[user(locn0)]];
+    float4 color [[user(locn1)]];
+    float4 mode [[user(locn2)]];
+    float4 outlineColor [[user(locn3)]];
+    float4 shadowColor [[user(locn4)]];
+    float2 offset [[user(locn5)]];
+    float4 gl_Position [[position]];
+};
+
+struct main0_in
+{
+    float2 position [[attribute(0)]];
+    float2 uv [[attribute(1)]];
+    float4 tint [[attribute(2)]];
+    float4 glyphMode [[attribute(3)]];
+    float4 glyphOutline [[attribute(4)]];
+    float4 glyphShadow [[attribute(5)]];
+    float2 glyphOffset [[attribute(6)]];
+};
+
+vertex main0_out main0(main0_in in [[stage_in]], constant View& _22 [[buffer(0)]])
+{
+    main0_out out = {};
+    out.gl_Position = float4((in.position * _22.pixelToClip) + float2(-1.0, 1.0), 0.0, 1.0);
+    out.texcoord = in.uv;
+    out.color = in.tint;
+    out.mode = in.glyphMode;
+    out.outlineColor = in.glyphOutline;
+    out.shadowColor = in.glyphShadow;
+    out.offset = in.glyphOffset;
+    return out;
+}

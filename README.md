@@ -29,6 +29,7 @@ cd gum && zig build test-gum -Dgum-project=<path>.gumx   # pixel conformance aga
 | [docs/port-catalog.md](docs/port-catalog.md) | Every GabCore system: size, verdict (port / redesign / comptime / drop / gated), effort, consumers, suggested waves, open decisions |
 | [docs/gum-runtime.md](docs/gum-runtime.md) | The Zig runtime for Gum UI projects on Zig/raylib hosts (`gum/`, separate package): baker, layout, controls, raylib backend, pixel conformance |
 | [docs/ui-stack.md](docs/ui-stack.md) | GabKit UI (gkui), replacing Gum: `.ui.zon` format, bake, layout model, text, states, editor, milestones (`ui/`, separate package) |
+| [docs/host.md](docs/host.md) | SDL3 host and SDL GPU drawer, offscreen tools, examples and mobile builds in `host/` |
 | [docs/text.md](docs/text.md) | The shaped text engine: HarfBuzz, FreeType SDF, line breaking, atlas, caches, fonts and fallback |
 | [docs/numeric-dmath.md](docs/numeric-dmath.md) | Deterministic simulation math and bit vectors |
 | [docs/formats/](docs/formats/) | On-disk formats: config blob, save, recording, `.uib` |

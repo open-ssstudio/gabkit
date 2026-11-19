@@ -70,7 +70,7 @@ fn addHostTools(b: *std.Build, tests: *std.Build.Step, bake: *std.Build.Step.Com
     if (renderer) |render| {
         const shot = tool(b, ui, "ui-shot", "tools/shot.zig");
         shot.root_module.addImport("gk_ui_raylib", render);
-        shot.root_module.addImport("gk_ui_text", shaped);
+        shot.root_module.addImport("gk_ui_font_assets", b.modules.get("gk_ui_font_assets").?);
         b.installArtifact(shot);
         const run = b.addRunArtifact(shot);
         run.addPassthruArgs();
@@ -256,7 +256,13 @@ fn addText(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     if (!(b.option(bool, "text", "Expose the shaped text engine") orelse b.isRoot())) return null;
     const sources = TextSources.get(b) orelse return null;
     const native = textC(b, target, sources, androidSdk(b, target), false);
-    _ = b.addModule("gk_ui_text", textOptions(b, target, optimize, contract, native.bindings));
+    const shaped = b.addModule("gk_ui_text", textOptions(b, target, optimize, contract, native.bindings));
+    _ = b.addModule("gk_ui_font_assets", .{
+        .root_source_file = b.path("tools/font_assets.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{ .{ .name = "gk_ui", .module = ui }, .{ .name = "gk_ui_text", .module = shaped } },
+    });
     if (!b.isRoot()) return null;
 
     const test_step = b.step("test-text", "Run text engine and Unicode conformance tests");

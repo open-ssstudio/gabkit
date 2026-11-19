@@ -43,6 +43,7 @@ Toolchain: **Zig 0.17.1** (installed at `~/.local/bin/zig`). Every std API named
   It draws GabKit's draw list with SDL's GPU API only (Vulkan on Android, Metal on iOS, Vulkan/D3D12 on desktop;
   no GLES), so Android needs Vulkan 1.1 (Android 10+); shaders are compiled offline per backend. raylib stays for
   GabKit's desktop tools and test screenshots. MonoGame is only for existing C# games.
+  The shared SDL package is documented in [host.md](host.md).
 - **A Zig host calls GabKit directly** as a Zig package, with no C ABI in between. The C ABI exists for hosts in
   other languages.
 - **Game rules depend only on GabKit and std**, never on the host. A test asserts that the rules build and run

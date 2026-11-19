@@ -1,0 +1,83 @@
+const std = @import("std");
+const host = @import("gk_host");
+const fonts = @import("gk_ui_font_assets");
+const ui = host.ui;
+const gpu = host.gpu;
+
+pub const Scene = struct {
+    a: std.mem.Allocator,
+    io: std.Io,
+    assets: []const u8,
+    asset_memory: std.heap.ArenaAllocator,
+    project: ui.Project,
+    engine: host.text.Engine,
+    screen: ui.Screen,
+    textures: []?gpu.Texture,
+
+    pub fn init(scene: *Scene, process: std.process.Init, a: std.mem.Allocator, blob: []const u8, element: []const u8, font_root: []const u8, assets: []const u8, pixels: [2]f32, mode: ?ui.text_api.GlyphMode) !void {
+        scene.a = a;
+        scene.io = process.io;
+        scene.assets = assets;
+        scene.asset_memory = .init(a);
+        errdefer scene.asset_memory.deinit();
+        var init_args = process;
+        init_args.arena = &scene.asset_memory;
+        var stderr = std.Io.File.stderr().writerStreaming(scene.io, &.{});
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(scene.io, blob, scene.asset_memory.allocator(), .limited(1 << 30));
+        const catalog = try fonts.readCatalog(init_args, blob, mode, &stderr.interface);
+        scene.project = try ui.Project.loadWithCatalog(a, bytes, catalog);
+        errdefer scene.project.deinit();
+        scene.engine = try fonts.load(init_args, a, scene.project, catalog, font_root, &stderr.interface);
+        errdefer scene.engine.deinit();
+        scene.screen = try scene.project.create(a, element, .{ .pixels = pixels, .engine = scene.engine.apiEngine() });
+        errdefer scene.screen.deinit();
+        scene.textures = try a.alloc(?gpu.Texture, scene.project.model.textures.len);
+        @memset(scene.textures, null);
+    }
+
+    pub fn deinit(scene: *Scene, drawer: *gpu.Drawer) void {
+        for (scene.textures) |maybe| if (maybe) |texture| drawer.releaseTexture(texture);
+        scene.a.free(scene.textures);
+        scene.screen.deinit();
+        scene.engine.deinit();
+        scene.project.deinit();
+        scene.asset_memory.deinit();
+    }
+
+    pub fn frame(scene: *Scene, drawer: *gpu.Drawer) !gpu.Frame {
+        const screen = &scene.screen;
+        // Keep glyph uploads pending until any newly visible textures have loaded.
+        _ = try ui.layout.ensure(&screen.runtime, screen.view);
+        const list = (try screen.cache.get(&screen.runtime)).list;
+        for (list.commands) |cmd| {
+            const id = switch (cmd) {
+                .quad => |q| q.texture,
+                .nine_slice => |q| q.texture,
+                else => continue,
+            };
+            if (id >= scene.textures.len) return error.BadTextureId;
+            if (scene.textures[id] != null) continue;
+            const path = try std.fs.path.join(scene.a, &.{ scene.assets, list.textures[id].path });
+            defer scene.a.free(path);
+            scene.textures[id] = scene.load(drawer, path) catch |failure| {
+                std.debug.print("Texture {s}: {s}\n", .{ path, @errorName(failure) });
+                return failure;
+            };
+        }
+        return .{
+            .ui_commands = list.commands,
+            .ui_textures = scene.textures,
+            .text = .{
+                .engine = scene.engine.apiEngine(),
+                .uploads = scene.engine.takeUploads(),
+                .canvas_scale = screen.runtime.scale,
+            },
+        };
+    }
+
+    fn load(scene: *Scene, drawer: *gpu.Drawer, path: []const u8) !gpu.Texture {
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(scene.io, path, scene.a, .limited(128 * 1024 * 1024));
+        defer scene.a.free(bytes);
+        return drawer.loadPng(bytes);
+    }
+};

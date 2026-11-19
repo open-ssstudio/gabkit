@@ -1,0 +1,197 @@
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.option(std.builtin.OptimizeMode, "optimize", "Host tool optimization") orelse .fast;
+    const test_step = b.step("test", "Test host timing, batching, uploads and shader artifacts");
+    const shaders = b.step("shaders", "Regenerate the committed SPIR-V and MSL");
+    const cross = b.step("cross", "Build Android libraries and compile-check the iOS host");
+    if (b.isRoot() and (b.option(bool, "regenerate-shaders", "Enable shader tool dependencies") orelse false)) {
+        const glslang = b.lazyDependency("glslang", .{});
+        const spirv_cross = b.lazyDependency("spirv_cross", .{});
+        if (glslang != null and spirv_cross != null) {
+            const generate = b.addSystemCommand(&.{"sh"});
+            generate.addFileArg(b.path("scripts/shaders.sh"));
+            generate.addDirectoryArg(glslang.?.path("."));
+            generate.addDirectoryArg(spirv_cross.?.path("."));
+            generate.has_side_effects = true;
+            shaders.dependOn(&generate.step);
+        }
+    } else {
+        shaders.dependOn(&b.addFail("Run zig build shaders -Dregenerate-shaders=true to enable shader dependencies").step);
+    }
+    const native = addHost(b, target, optimize) orelse return;
+    b.modules.put(b.allocator, "gk_host", native.host) catch @panic("out of memory");
+    if (!b.isRoot()) return;
+
+    const debug = addHost(b, target, .debug) orelse return;
+    const tests = b.addTest(.{ .root_module = debug.host });
+    test_step.dependOn(&b.addRunArtifact(tests).step);
+
+    const scene = b.createModule(.{
+        .root_source_file = b.path("tools/scene.zig"),
+        .imports = &.{
+            .{ .name = "gk_host", .module = native.host },
+            .{ .name = "gk_ui_font_assets", .module = native.ui.module("gk_ui_font_assets") },
+        },
+    });
+    const shot = executable(b, native, "host-shot", "tools/shot.zig");
+    shot.root_module.addImport("scene", scene);
+    b.installArtifact(shot);
+    const shot_run = b.addRunArtifact(shot);
+    shot_run.addPassthruArgs();
+    b.step("shot", "Build host-shot, or run it with arguments").dependOn(&shot_run.step);
+
+    const sdf = executable(b, native, "host-sdf-shot", "tools/sdf-shot.zig");
+    b.installArtifact(sdf);
+    const sdf_run = b.addRunArtifact(sdf);
+    sdf_run.addPassthruArgs();
+    b.step("sdf-shot", "Render an offscreen SDF glyph fixture").dependOn(&sdf_run.step);
+
+    const example = executable(b, native, "host-example", "example/main.zig");
+    example.root_module.addImport("scene", scene);
+    b.installArtifact(example);
+    const example_run = b.addRunArtifact(example);
+    example_run.addPassthruArgs();
+    b.step("example", "Build the portrait example, or run it with arguments").dependOn(&example_run.step);
+
+    const cross_optimize = b.option(std.builtin.OptimizeMode, "cross-optimize", "Mobile optimization") orelse .safe;
+    const cross_strip = b.option(bool, "cross-strip", "Strip mobile binaries") orelse true;
+    const consumer = b.step("consumer", "Build the host consumer natively and for both Android ABIs");
+    const desktop_consumer = consumerBuild(b, &.{});
+    const desktop_path = if (b.graph.host.result.os.tag == .windows) "bin/consumer.exe" else "bin/consumer";
+    consumer.dependOn(&b.addInstallFile(desktop_consumer.path(b, desktop_path), b.fmt("consumer/{s}", .{desktop_path})).step);
+    for ([_][]const u8{ "arm64-v8a", "x86_64" }, [_]std.Target.Cpu.Arch{ .aarch64, .x86_64 }) |abi, arch| {
+        const mobile_consumer = consumerBuild(b, &.{
+            b.fmt("-Dtarget={s}-linux-android.29", .{@tagName(arch)}),
+            b.fmt("-Doptimize={s}", .{@tagName(cross_optimize)}),
+            b.fmt("-Dcross-strip={s}", .{if (cross_strip) "true" else "false"}),
+        });
+        consumer.dependOn(&b.addInstallFile(mobile_consumer.path(b, "lib/libmain.so"), b.fmt("cross/{s}/libmain.so", .{abi})).step);
+    }
+    cross.dependOn(consumer);
+    if (b.graph.environ_map.get("IOS_SDKROOT")) |_| {
+        const ios_target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .ios });
+        const ios = addHost(b, ios_target, cross_optimize) orelse return;
+        const ios_lib = b.addLibrary(.{
+            .name = "main",
+            .linkage = .static,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("example/mobile.zig"),
+                .target = ios_target,
+                .optimize = cross_optimize,
+                .strip = cross_strip,
+                .imports = &.{.{ .name = "gk_host", .module = ios.host }},
+            }),
+        });
+        cross.dependOn(&b.addInstallArtifact(ios_lib, .{ .dest_dir = .{ .override = .{ .custom = "cross/ios-arm64" } } }).step);
+    }
+
+    const release = b.lazyDependency("sdl_release", .{}) orelse return;
+    b.step("android-java", "Install SDL's pinned Android Java glue").dependOn(&b.addInstallDirectory(.{
+        .source_dir = release.path("android-project/app/src/main/java"),
+        .install_dir = .prefix,
+        .install_subdir = "android-java",
+    }).step);
+}
+
+fn consumerBuild(b: *std.Build, args: []const []const u8) std.Build.LazyPath {
+    const build_consumer = b.addSystemCommand(&.{ b.graph.zig_exe, "build" });
+    build_consumer.addArgs(args);
+    build_consumer.setCwd(b.path("tests/consumer"));
+    build_consumer.has_side_effects = true;
+    build_consumer.addArg("--prefix");
+    return build_consumer.addOutputDirectoryArg("consumer");
+}
+
+const Modules = struct { host: *std.Build.Module, ui: *std.Build.Dependency };
+
+const Android = @import("sdl_android.zig");
+
+fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) ?Modules {
+    const android = target.result.abi.isAndroid();
+    const ios = target.result.os.tag == .ios;
+    const source = if (android or ios)
+        b.lazyDependency("sdl_release", .{}) orelse return null
+    else
+        b.lazyDependency("sdl", .{ .target = target, .optimize = optimize }) orelse return null;
+
+    const gabkit = b.dependency("gabkit", .{ .target = target, .optimize = optimize });
+    const ui = b.dependency("gabkit_ui", .{ .target = target, .optimize = optimize, .renderer = false, .text = true });
+    const translate = b.addTranslateC(.{
+        .root_source_file = b.path("src/sdl.h"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    translate.addIncludePath(source.path("include"));
+    if (android) Android.init(b, target).addTranslateHeaders(translate);
+    if (ios) {
+        const sdk = b.graph.environ_map.get("IOS_SDKROOT") orelse @panic("Set IOS_SDKROOT to the iPhoneOS SDK");
+        translate.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr", "include" }) });
+    }
+    const host = b.createModule(.{
+        .root_source_file = b.path("root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "sdl", .module = translate.createModule() },
+            .{ .name = "gk_ui", .module = ui.module("gk_ui") },
+            .{ .name = "gk_ui_text", .module = ui.module("gk_ui_text") },
+            .{ .name = "gk_ui_policy", .module = gabkit.module("gk_ui_policy") },
+        },
+    });
+    host.addIncludePath(source.path("include"));
+    if (!ios) {
+        host.addSystemIncludePath(source.path("src/video/khronos"));
+        host.addCSourceFile(.{ .file = b.path("src/vulkan_probe.c") });
+    }
+    if (android) {
+        const ndk = Android.init(b, target);
+        ndk.addHeaders(host);
+        host.linkLibrary(ndk.addSdl(b, source, target, optimize));
+    } else if (!ios) {
+        host.linkLibrary(source.artifact("SDL3"));
+    }
+    return .{ .host = host, .ui = ui };
+}
+
+pub fn androidTarget(b: *std.Build, arch: std.Target.Cpu.Arch) std.Build.ResolvedTarget {
+    return b.resolveTargetQuery(.{ .cpu_arch = arch, .os_tag = .linux, .abi = .android, .android_api_level = 29 });
+}
+
+/// Pass the target-configured dependency's gk_host module and a game root exporting SDL callbacks.
+pub fn addMobileApp(b: *std.Build, host: *std.Build.Module, game: *std.Build.Module) *std.Build.Step.Compile {
+    const target = host.resolved_target.?;
+    std.debug.assert(target.result.abi.isAndroid());
+    const ndk = Android.init(b, target);
+    const host_build = host.owner;
+    const root = b.createModule(.{
+        .target = target,
+        .optimize = host.optimize,
+        .strip = host.optimize.? != .debug,
+        .link_libc = true,
+        .imports = &.{.{ .name = "game", .module = game }},
+        .root_source_file = host_build.path("src/mobile_entry.zig"),
+    });
+    game.addImport("gk_host", host);
+    root.addIncludePath((host_build.lazyDependency("sdl_release", .{}) orelse unreachable).path("include"));
+    root.addCSourceFile(.{ .file = host_build.path("src/main_callbacks.c") });
+    ndk.addLinkPaths(root);
+    const lib = b.addLibrary(.{ .name = "main", .root_module = root, .linkage = .dynamic });
+    lib.link_z_max_page_size = 16 * 1024;
+    lib.link_z_defs = true;
+    lib.setLibCFile(ndk.libcFile(b));
+    return lib;
+}
+
+fn executable(b: *std.Build, m: Modules, name: []const u8, path: []const u8) *std.Build.Step.Compile {
+    const app = b.createModule(.{
+        .root_source_file = b.path(path),
+        .target = m.host.resolved_target.?,
+        .optimize = m.host.optimize.?,
+        .imports = &.{.{ .name = "gk_host", .module = m.host }},
+    });
+    return b.addExecutable(.{ .name = name, .root_module = app });
+}

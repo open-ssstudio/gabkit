@@ -1,0 +1,180 @@
+# GabKit SDL host
+
+The `host/` package exports `gk_host`. A game imports it for SDL callbacks, platform input and the SDL GPU
+drawer. Game rules, saves, tweens and sequencing stay in the game and GabKit core. The drawer accepts world
+layers and the same `gk_ui.draw.Command` stream used by the raylib tools.
+
+## App callbacks
+
+A game defines `pub const config: host.app.Config` and five methods.
+
+```zig
+pub fn init(game: *Game, ctx: *host.app.Context, argv: [][*c]u8) !void
+pub fn event(game: *Game, ctx: *host.app.Context, event: host.app.Event) !void
+pub fn tick(game: *Game, ctx: *host.app.Context, dt: f32) !void
+pub fn frame(game: *Game, ctx: *host.app.Context, alpha: f32) !void
+pub fn quit(game: *Game, ctx: *host.app.Context) void
+```
+
+The desktop entry point calls `host.app.Callbacks(Game).run(argc, argv)`. A mobile entry point calls
+`Callbacks(Game).exportMobile()` at comptime. The Android build helper compiles SDL's main-callback shim.
+Initialize game fields in `init` and release partially created resources with `errdefer`. `quit` runs after successful
+initialization, before the shell releases the window and GPU device. Set `ctx.stop` to exit.
+
+Elapsed time is accumulated in integer nanoseconds scaled by the configured tick rate. `tick` receives
+`1 / hz` seconds. The shell drops whole ticks above `max_catch_up` and keeps the fractional remainder for
+interpolation. Foreground frames begin with a cleared clock after a background transition. On the SDL
+main thread, `.background`, `.low_memory` and `.terminating` run inside the event callback. In
+`.background`, finish saving and pause game audio before returning. iOS may stop running frame callbacks
+as soon as the event returns. If a lifecycle event ever arrives off the main thread, SDL first drains
+queued input on that thread; the shell then defers those events to the next main-thread callback or
+shutdown. This is defensive: SDL 3.4 sends lifecycle events on the main thread on Android, iOS and
+desktop, so it only happens if the game pumps or pushes events from another thread. Order is best
+effort: deferred events can run before older events the main thread had already peeked. Its preallocated
+queue holds 64 events, with up to 1024 bytes of SDL-owned strings and 32 string pointers per event.
+Excess input logs a warning. If the queue fills, the shell delivers coalesced lifecycle signals after the queued input. SDL user-event
+pointers still follow the game's own lifetime rules. The shell cancels active input on suspension and
+pauses ticking and drawing while backgrounded, minimized or occluded. Preserve SDL GPU resources across
+suspension. SDL's Android backend owns surface and swapchain recovery. With
+`SDL_HINT_ANDROID_BLOCK_ON_PAUSE=0`, SDL continues delivering low-memory notifications while paused and
+leaves audio pause and resume to the game. The paused loop wakes roughly every 116 ms (SDL's 100 ms
+Android pump wait plus the shell's 16 ms delay). Handle
+`error.SwapchainUnavailable` by skipping presentation until a swapchain image is available. Creation, acquisition
+and submission failures return errors with details in `SDL_GetError()`. A failed GPU device ends the example.
+
+`ctx.metrics` holds window coordinates, drawable pixels, display scale and pixel density. Pass
+`ctx.metrics.apply(&tree)` to `ui.layout.ensure` to apply drawable-pixel safe insets to the UI root. Refresh
+drawable-sized targets on `.resized`. Pointer positions are drawable pixels. The shell tracks one active
+mouse or finger and passes its gestures through `ui_policy.input.Tracker`. A game can hit-test a press and set
+`ctx.pointer.handled`. If the input policy configures a hold time, `.long_press` fires once during the hold.
+SDL back-key presses become `.back`. Call `ctx.startText(area, cursor)` and `ctx.stopText()`
+for a field. The optional IME area uses SDL window coordinates. Committed text and preedit ranges arrive as
+`.text` and `.editing`. Event slices and raw SDL events are valid only during the callback.
+
+## Drawing and uploads
+
+1. Load encoded PNG bytes supplied by the host with `Drawer.loadPng` (SDL 3.4's `SDL_LoadPNG_IO`), or use
+   `loadRgba`. Keep a texture slice indexed by the UI model's texture table. The caller releases textures.
+2. Apply UI mutations, lay out the tree and build or retrieve the draw list. Call the text engine's
+   `takeUploads` after collecting glyphs. Pass that snapshot and the tree's device-per-canvas scale as
+   `Frame.text`. The drawer owns a copy and retries queued uploads in order if preparation or submission
+   fails. Submit each snapshot once. On an enqueue allocation failure the caller can retry the same snapshot
+   before its next `takeUploads`.
+3. Call `Drawer.present` to render directly into the window's swapchain with pipelines for its texture
+   format. Optional world commands draw below and above the UI. Sprites rotate in radians around their
+   destination center after applying per-axis scale. Solid quads use a reusable white texture.
+4. For screenshots, call `Drawer.render` with a same-device RGBA8 `Offscreen`. `readRgba` takes a caller-owned
+   slice and waits on a fence. `writePng` makes an opaque PNG for comparison with `ui-shot`.
+
+Quads and nine-slices use the raylib backend's triangle order, point filtering by default, and rounded
+destination borders. Nested clips intersect and restore the enclosing clip. Batches share texture, pipeline,
+filter and clip without reordering commands. Bitmap glyphs point-sample single-channel coverage. SDF glyphs use
+bilinear sampling and the compositing math described in [the text contract](text.md). Outline and shadow lengths
+are interpreted in canvas pixels. Each glyph command supplies the atlas scales for effects and antialiasing.
+
+The drawer creates one R8 array per glyph mode on first use. Page IDs map to stable array layers, and
+a smaller bitmap page occupies the top left of its layer. The layer counts in the options are initial
+capacities. On demand the drawer grows the array at a frame boundary, copies existing layers on the
+GPU, and logs the first growth. Growth doubles the layer count up to `Options.max_atlas_layers` (default
+64, 64 MiB for 1024² pages) or the device limit, whichever is lower; the old array stays alive until the
+copy is submitted, so peak memory is about 1.5× the new array. If a page needs a layer beyond that cap,
+the drawer returns `error.AtlasCapacity` with a diagnostic in `SDL_GetError()`; if the GPU cannot allocate
+the larger array, it returns `error.TextureCreation`. Treat both as fatal configuration errors: raise or
+lower the cap, or use fewer or smaller pages.
+The drawer retains valid uploads from that snapshot. A new text engine needs its own drawer and
+its own atlas uploads.
+
+The three fenced slots each hold vertex staging and a device vertex buffer. The atlas uses one
+fixed-size GPU upload buffer and a retained CPU queue for retrying snapshots. Set `upload_bytes` to
+zero to defer allocation of the default-size buffer until the first upload. Each copy batch fits
+the staging buffer and its region table. A large update can span batches, with a fence wait before
+reusing the buffer. The final batch can share the draw submission. Geometry grows at the frame
+boundary and uses bounded index chunks inside one render pass. It preserves texture, scissor and
+paint order. Default and Forge settings both reserve 15.125 MiB of host-visible GPU transfer capacity
+(7.125 MiB vertex staging plus 8 MiB atlas staging). This excludes the CPU queue, assets and readback.
+
+The host GPU test warms the shaped engine and redraws a scrolling tree with changing text for 64
+measured frames. It checks UI, text engine and drawer allocations, and counts SDL allocation calls
+and requested bytes through `SDL_SetMemoryFunctions`. The test also checks atlas upload retries and
+growth with controlled glyph data.
+It covers offscreen drawing. Allocation counts for swapchain presentation and the callback shell
+are outside the automated test. The GPU portion skips if a Vulkan or Metal device is unavailable.
+
+## Build and tools
+
+```sh
+cd host
+zig build test --summary all
+zig build
+zig build shaders -Dregenerate-shaders=true
+zig build cross
+```
+
+Normal builds embed checked-in SPIR-V and MSL. The shader regeneration option enables the pinned
+glslang and SPIRV-Cross packages. Regeneration uses CMake, Ninja and Python 3. Each MSL header comment
+and SPIR-V debug record contains the source SHA-256. The host test checks those records and the artifact
+digests. DXIL is deferred.
+
+Desktop Linux, Windows and macOS use castholm's Zig package for SDL 3.4.20. Linux builds against the
+package's bundled Wayland, X11 and xkbcommon headers and includes the offscreen video backend. Native
+macOS builds use the system SDK. On Vulkan, the host preflights loader and physical device capability
+before SDL creates the GPU device. The probe excludes devices that lack required features or report a
+non-conformant driver. It uses SDL's high-performance device-class order (discrete, integrated, virtual,
+CPU, other) and rejects a Vulkan 1.0 device that ties or outranks the best Vulkan 1.1+ class. The drawer
+requires sampled R8 arrays and RGBA8 color targets. macOS uses Metal and the MSL shader set.
+
+`zig build shot --` accepts the same arguments as `ui-shot` and can append `--benchmark 240` for fence-complete
+frame latency. Both tools load the shaped text catalog from `<file.uib>.fonts.zon`, emitted by
+`ui-bake --fonts`. The font asset root is the directory relative to which the catalog names its font
+files. Pass `--mode bitmap` or `--mode sdf` to override the catalog's glyph modes in a screenshot.
+Set `VK_DRIVER_FILES` to select a local Vulkan ICD. `zig build sdf-shot -- <out.png>` renders the outline
+and shadow fixture. The portrait example takes a Forge `.uib`, its image asset base, the font asset
+root and an optional snapshot path. Drag or wheel-scroll and tap to highlight the hit node.
+Pass `--benchmark 240` in place of the snapshot path for 1080 × 2160, fence-complete direct presentation
+timing after warm-up. The example uses immediate presentation when the window supports it.
+
+```sh
+zig build example -- <resss02.uib> <asset-base> <font-asset-root> [screenshot.png]
+zig build shot -- <resss02.uib> Forge 1080 2160 forge.png <font-asset-root> --assets <asset-base>
+```
+
+## Mobile
+
+The root `zig build cross` also invokes the host cross build. The host produces
+`host/zig-out/cross/{arm64-v8a,x86_64}/libmain.so` for Android API 29. Zig compiles pinned SDL 3.4.20
+sources with the NDK sysroot. Set `ANDROID_NDK_HOME` to override the checkout at
+`~/Android/Sdk/ndk/27.1.12297006`. The build generates its SDL config header in the Zig cache. It
+includes Android video, events, touch and IME, Vulkan GPU, AAudio and OpenSL ES, and the core filesystem,
+JNI, threading and timing support. SDL_Renderer backends, GL/GLES, sensors, camera, joystick, haptics
+and HIDAPI are disabled. SDL's no-op HID JNI registrations keep the Java glue compatible. Android
+outputs are linked with 16 KiB ELF load alignment. The cross build defaults to ReleaseSafe and strips the
+libraries. Root `-Dcross-optimize` and `-Dcross-strip` also configure the host cross build.
+
+The Android host has yet to run on a device or emulator. The verification environment lacks `javac`,
+so no APK was built. The lifecycle path, Vulkan probe, JNI glue and reduced SDL configuration have
+compile and link verification only.
+
+A consumer declares a path or package dependency on `gabkit_host`, passes its own `target` and
+`optimize` to `b.dependency`, and uses the resulting `gk_host` module. The target-configured shaped
+text engine is available as `gk_host.text`. On Android, pass the configured
+host module and the game root exporting SDL callbacks to `addMobileApp(b, host_module, game)` from the
+host build script. It returns a shared-library compile step for `libmain.so`. The
+[consumer fixture](../host/tests/consumer/build.zig) builds the mobile example this way, including its
+bundled-font title. Run `zig build consumer`
+in `host/` to build the native executable and both Android libraries. The host cross step runs the
+same fixture.
+
+iOS SDL is not built yet. If `IOS_SDKROOT` points to an iPhoneOS SDK, the host cross step can compile the
+arm64 Zig callback archive with target-native SDL header translation. This is a compile check. Device
+linkage would also need an iOS SDL build and the C main-callback shim. iOS packaging is deferred.
+
+With a JDK on PATH, package the demo using the SDL Java glue installed by the build.
+
+```sh
+cd host
+zig build cross android-java
+scripts/package-apk.sh "$HOME/Android/Sdk" 36.0.0 35 artifacts/h1/gabkit-host.apk
+```
+
+The script compiles the Java sources, runs D8, packages and aligns both ABI libraries, and verifies the signed
+debug APK. It requires the Android SDK platform and build-tools, plus `javac`, `jar`, `keytool` and `zip`.
