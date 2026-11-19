@@ -1,4 +1,6 @@
 const std = @import("std");
+const builtin = @import("builtin");
+const hash = @import("gk_hash");
 const host = @import("../../root.zig");
 const sdl = host.sdl;
 const ui = host.ui;
@@ -53,6 +55,11 @@ pub const UiLayer = struct {
     filters: []const ?Filter = &.{},
     /// Device pixels per canvas pixel when sdf_scale_override is set.
     canvas_scale: f32 = 1,
+    /// In the first layer, reuse geometry while this revision and the layer's slice identities
+    /// match. Change the revision whenever command, texture table or filter contents change,
+    /// including when repurposing the same backing storage. A missed bump can draw stale geometry
+    /// or bind a released texture. Null always prepares fresh geometry.
+    revision: ?u64 = null,
 };
 
 pub const Layer = union(enum) {
@@ -74,6 +81,8 @@ pub const Frame = struct {
     above_ui: []const World = &.{},
     text: ?Text = null,
     clear: draw.Color = black,
+    /// Optional caller clock and per-submit CPU timing output, in nanoseconds.
+    profile: ?*Profile = null,
 
     fn orderedLayers(frame: Frame, legacy: *[3]Layer) ![]const Layer {
         if (frame.layers.len != 0) {
@@ -94,10 +103,41 @@ pub const Frame = struct {
     }
 };
 
+pub const Profile = struct {
+    clock: ?*const fn () u64 = null,
+    on_stage: ?*const fn (Stage) void = null,
+    times: Times = .{},
+
+    pub const Stage = enum { setup, prepare, staging, acquire, encode, submit, outside };
+
+    pub const Times = struct {
+        setup: u64 = 0,
+        prepare: u64 = 0,
+        staging: u64 = 0,
+        acquire: u64 = 0,
+        encode: u64 = 0,
+        submit: u64 = 0,
+    };
+
+    fn begin(profile: ?*Profile, stage: Stage) u64 {
+        const p = profile orelse return 0;
+        const now = if (p.clock) |clock| clock() else 0;
+        if (p.on_stage) |onStage| onStage(stage);
+        return now;
+    }
+
+    fn mark(profile: ?*Profile, comptime stage: Stage, next: Stage, from: u64) u64 {
+        const end = begin(profile, next);
+        if (profile) |p| @field(p.times, @tagName(stage)) = end - from;
+        return end;
+    }
+};
+
 const Slot = struct {
     staging: ?*sdl.SDL_GPUTransferBuffer = null,
     vertices: ?*sdl.SDL_GPUBuffer = null,
     fence: ?*sdl.SDL_GPUFence = null,
+    prefix_uploaded: bool = false,
 
     fn wait(slot: *Slot, device: Device) !void {
         if (slot.fence) |fence| {
@@ -135,6 +175,47 @@ const RenderPass = struct {
     end_run: usize = 0,
 };
 
+const check_revision = builtin.mode == .debug or builtin.mode == .safe;
+
+fn uiFingerprint(layer: UiLayer) u64 {
+    var h: hash.Fnv64 = .{};
+    hash.hashValue(&h, layer.commands);
+    for (layer.textures) |entry| {
+        h.boolean(entry != null);
+        if (entry) |texture| {
+            h.int(@intFromPtr(texture.handle));
+            h.int(texture.width);
+            h.int(texture.height);
+            h.int(@intFromPtr(texture.owner));
+        }
+    }
+    hash.hashValue(&h, layer.filters);
+    return h.final();
+}
+
+const Prefix = struct {
+    layer: UiLayer,
+    width: u32,
+    height: u32,
+    linear: bool,
+    sdf_spread: f32,
+    sdf_scale_override: ?f32,
+    fingerprint: if (check_revision) u64 else void,
+    quad_capacity: usize,
+    vertices: usize,
+    runs: usize,
+    last: ?batch.Run,
+
+    fn matches(prefix: Prefix, layer: UiLayer, target: Target, options: Options) bool {
+        return prefix.width == target.width and prefix.height == target.height and
+            prefix.linear == options.linear and prefix.sdf_spread == options.sdf_spread and
+            prefix.sdf_scale_override == options.sdf_scale_override and prefix.layer.revision == layer.revision and prefix.layer.canvas_scale == layer.canvas_scale and
+            prefix.layer.commands.ptr == layer.commands.ptr and prefix.layer.commands.len == layer.commands.len and
+            prefix.layer.textures.ptr == layer.textures.ptr and prefix.layer.textures.len == layer.textures.len and
+            prefix.layer.filters.ptr == layer.filters.ptr and prefix.layer.filters.len == layer.filters.len;
+    }
+};
+
 pub const Stats = struct { quads: usize, draws: usize, passes: usize = 1 };
 
 pub const Drawer = struct {
@@ -142,6 +223,7 @@ pub const Drawer = struct {
     allocator: std.mem.Allocator,
     options: Options,
     batch: batch.Batch,
+    prefix: ?Prefix = null,
     passes: std.ArrayList(RenderPass),
     arrays: [2]atlas.Array,
     regions: []atlas.Region,
@@ -298,6 +380,7 @@ pub const Drawer = struct {
     }
 
     pub fn releaseTexture(drawer: *Drawer, texture: Texture) void {
+        drawer.prefix = null;
         sdl.SDL_ReleaseGPUTexture(drawer.device.handle, texture.handle);
     }
 
@@ -323,13 +406,36 @@ pub const Drawer = struct {
         return ib;
     }
 
-    fn prepare(drawer: *Drawer, layers: []const Layer, main: Target, clear: draw.Color) !void {
+    fn prepare(drawer: *Drawer, layers: []const Layer, main: Target, clear: draw.Color, head: ?UiLayer, head_quads: usize) !void {
         drawer.passes.clearRetainingCapacity();
         drawer.batch.reset();
         drawer.batch.beginPass(main.width, main.height);
         var active: RenderPass = .{ .clear = clear, .first_run = 0 };
         var main_started = false;
         const sample: batch.Sample = if (drawer.options.linear) .sprite_linear else .sprite_point;
+        if (drawer.prefix) |prefix| {
+            drawer.batch.used = prefix.vertices;
+            drawer.batch.run_count = prefix.runs;
+            // The previous suffix may have extended the last prefix run.
+            if (prefix.last) |last| drawer.batch.runs[prefix.runs - 1] = last;
+        } else if (head) |display| {
+            try drawer.prepareUi(display, sample);
+            const runs = drawer.batch.run_count;
+            drawer.prefix = .{
+                .layer = display,
+                .width = main.width,
+                .height = main.height,
+                .linear = drawer.options.linear,
+                .sdf_spread = drawer.options.sdf_spread,
+                .sdf_scale_override = drawer.options.sdf_scale_override,
+                .fingerprint = if (check_revision) uiFingerprint(display) else {},
+                .quad_capacity = head_quads,
+                .vertices = drawer.batch.used,
+                .runs = runs,
+                .last = if (runs > 0) drawer.batch.runs[runs - 1] else null,
+            };
+            for (&drawer.slots) |*slot| slot.prefix_uploaded = false;
+        }
         for (layers) |layer| switch (layer) {
             .world => |commands| drawer.world(commands, sample),
             .ui => |display| try drawer.prepareUi(display, sample),
@@ -517,18 +623,22 @@ pub const Drawer = struct {
         if (capacity_error) return error.AtlasCapacity;
     }
 
-    fn grow(drawer: *Drawer, layers: []const Layer) !void {
+    fn uiQuadCapacity(display: UiLayer) !usize {
         var quads: usize = 0;
+        for (display.commands) |cmd| quads = try std.math.add(usize, quads, switch (cmd) {
+            .quad, .glyph, .solid => 1,
+            .nine_slice => 9,
+            .scissor_push, .scissor_pop => 0,
+        });
+        return quads;
+    }
+
+    fn grow(drawer: *Drawer, layers: []const Layer, head_quads: usize) !void {
+        var quads = head_quads;
         var passes: usize = 1;
         for (layers) |layer| switch (layer) {
             .world => |commands| quads = try std.math.add(usize, quads, commands.len),
-            .ui => |display| for (display.commands) |cmd| {
-                quads = try std.math.add(usize, quads, switch (cmd) {
-                    .quad, .glyph, .solid => 1,
-                    .nine_slice => 9,
-                    .scissor_push, .scissor_pop => 0,
-                });
-            },
+            .ui => |display| quads = try std.math.add(usize, quads, try uiQuadCapacity(display)),
             .main, .offscreen => passes = try std.math.add(usize, passes, 1),
         };
         if (passes > drawer.passes.capacity) {
@@ -552,6 +662,7 @@ pub const Drawer = struct {
             drawer.releaseSlots(drawer.slots);
             drawer.batch.deinit(drawer.allocator);
             drawer.batch = next_batch;
+            drawer.prefix = null;
             drawer.slots = next_slots;
             drawer.atlas_slot = null;
             if (!drawer.logged_growth) {
@@ -583,6 +694,7 @@ pub const Drawer = struct {
                 sdl.SDL_ReleaseGPUTexture(device.handle, old);
             }
             array.handle = next;
+            drawer.prefix = null;
             if (layers > array.size.layers and !drawer.logged_atlas_growth) {
                 drawer.logged_atlas_growth = true;
                 sdl.SDL_Log("GabKit drawer grew atlas array layers at a frame boundary");
@@ -681,12 +793,21 @@ pub const Drawer = struct {
     }
 
     pub fn render(drawer: *Drawer, target: Offscreen, frame: Frame) !Stats {
+        const start = Profile.begin(frame.profile, .setup);
+        errdefer {
+            if (frame.profile) |p| if (p.on_stage) |onStage| onStage(.outside);
+        }
         try drawer.queueFrameText(frame.text);
         if (drawer.device.handle != target.device.handle) return error.WrongDevice;
-        return drawer.renderTarget(.{ .texture = target.texture, .width = target.width, .height = target.height }, frame, drawer.pipelines);
+        const ready = Profile.mark(frame.profile, .setup, .prepare, start);
+        return drawer.renderTarget(.{ .texture = target.texture, .width = target.width, .height = target.height }, frame, drawer.pipelines, ready);
     }
 
     pub fn present(drawer: *Drawer, window: *sdl.SDL_Window, frame: Frame) !Stats {
+        const start = Profile.begin(frame.profile, .setup);
+        errdefer {
+            if (frame.profile) |p| if (p.on_stage) |onStage| onStage(.outside);
+        }
         try drawer.queueFrameText(frame.text);
         const format = sdl.SDL_GetGPUSwapchainTextureFormat(drawer.device.handle, window);
         if (format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID) return error.SwapchainAcquire;
@@ -700,29 +821,55 @@ pub const Drawer = struct {
         var h: c_int = 0;
         if (!sdl.SDL_GetWindowSizeInPixels(window, &w, &h)) return error.WindowMetrics;
         const pipelines = if (format == dev.rgba) drawer.pipelines else drawer.swapchain_pipelines;
-        return drawer.renderTarget(.{ .window = window, .width = @intCast(@max(w, 0)), .height = @intCast(@max(h, 0)) }, frame, pipelines);
+        const ready = Profile.mark(frame.profile, .setup, .prepare, start);
+        return drawer.renderTarget(.{ .window = window, .width = @intCast(@max(w, 0)), .height = @intCast(@max(h, 0)) }, frame, pipelines, ready);
     }
 
-    fn renderTarget(drawer: *Drawer, target: Target, frame: Frame, pipelines: pipeline.Set) !Stats {
+    fn renderTarget(drawer: *Drawer, target: Target, frame: Frame, pipelines: pipeline.Set, start: u64) !Stats {
+        const profile = frame.profile;
         try drawer.waitUnfenced();
+        errdefer drawer.prefix = null;
         var legacy: [3]Layer = undefined;
         const layers = try frame.orderedLayers(&legacy);
-        try drawer.grow(layers);
+        const head = if (layers[0] == .ui and layers[0].ui.revision != null) layers[0].ui else null;
+        const suffix = if (head != null) layers[1..] else layers;
         const device = drawer.device;
-        const slot = &drawer.slots[drawer.next_slot];
-        try slot.wait(device);
         errdefer for (&drawer.arrays) |*array| array.rollback();
         try drawer.ensureAtlasTextures();
-        try drawer.prepare(layers, target, frame.clear);
+        if (drawer.prefix) |prefix| {
+            if (head == null or !prefix.matches(head.?, target, drawer.options)) {
+                drawer.prefix = null;
+            } else if (check_revision and prefix.fingerprint != uiFingerprint(head.?)) {
+                @panic("UiLayer contents changed without advancing revision");
+            }
+        }
+        const head_quads = if (drawer.prefix) |prefix|
+            prefix.quad_capacity
+        else if (head) |display|
+            try uiQuadCapacity(display)
+        else
+            0;
+        try drawer.grow(suffix, head_quads);
+        const slot = &drawer.slots[drawer.next_slot];
+        try slot.wait(device);
+        try drawer.prepare(suffix, target, frame.clear, head, head_quads);
+        const prepared = Profile.mark(profile, .prepare, .staging, start);
+
         const uploads = try drawer.uploadBeforeDraw(slot);
-        const vertices = std.mem.sliceAsBytes(drawer.batch.vertices[0..drawer.batch.used]);
+        const first_vertex = if (slot.prefix_uploaded)
+            if (drawer.prefix) |prefix| prefix.vertices else 0
+        else
+            0;
+        const offset: u32 = @intCast(first_vertex * @sizeOf(batch.Vertex));
+        const vertices = std.mem.sliceAsBytes(drawer.batch.vertices[first_vertex..drawer.batch.used]);
         if (vertices.len != 0) {
             const raw = sdl.SDL_MapGPUTransferBuffer(device.handle, slot.staging, false) orelse return error.TransferMap;
             const memory: [*]u8 = @ptrCast(raw);
-            @memcpy(memory[0..vertices.len], vertices);
+            @memcpy(memory[offset..][0..vertices.len], vertices);
             sdl.SDL_UnmapGPUTransferBuffer(device.handle, slot.staging);
         }
 
+        const staged = Profile.mark(profile, .staging, .acquire, prepared);
         const cmd = try device.command();
         var output = target;
         if (target.window) |window| {
@@ -735,10 +882,15 @@ pub const Drawer = struct {
                 return error.SwapchainUnavailable;
             }
         }
+        const acquired = Profile.mark(profile, .acquire, .encode, staged);
         if (uploads.len != 0) drawer.encodeUploads(cmd, uploads);
         if (vertices.len != 0) {
             const copy = sdl.SDL_BeginGPUCopyPass(cmd);
-            sdl.SDL_UploadToGPUBuffer(copy, &.{ .transfer_buffer = slot.staging }, &.{ .buffer = slot.vertices, .size = @intCast(vertices.len) }, false);
+            sdl.SDL_UploadToGPUBuffer(copy, &.{ .transfer_buffer = slot.staging, .offset = offset }, &.{
+                .buffer = slot.vertices,
+                .offset = offset,
+                .size = @intCast(vertices.len),
+            }, false);
             sdl.SDL_EndGPUCopyPass(copy);
         }
         for (drawer.passes.items) |pass| {
@@ -749,11 +901,14 @@ pub const Drawer = struct {
                 output;
             drawer.encode(cmd, slot, pass_target, pass.clear, drawer.batch.runs[pass.first_run..pass.end_run], if (offscreen != null) drawer.pipelines else pipelines);
         }
+        const encoded = Profile.mark(profile, .encode, .submit, acquired);
         slot.fence = sdl.SDL_SubmitGPUCommandBufferAndAcquireFence(cmd) orelse {
             // SDL may have submitted the copy before the swapchain presentation failed.
             drawer.unfenced_submit = true;
             return error.GpuSubmit;
         };
+        _ = Profile.mark(profile, .submit, .outside, encoded);
+        slot.prefix_uploaded = drawer.prefix != null;
         if (uploads.len != 0) drawer.atlas_slot = drawer.next_slot;
         drawer.next_slot = (drawer.next_slot + 1) % drawer.slots.len;
         for (&drawer.arrays) |*array| array.committed = array.count;

@@ -237,6 +237,15 @@ the staging buffer and its region table. A large update can span batches, with a
 reusing the buffer. The final batch can share the draw submission. Geometry grows at the frame
 boundary and uses bounded index chunks. Adjacent layers on the same target share a render pass.
 Offscreen switches reserve pass records at the frame boundary and share the same vertex upload.
+Set `UiLayer.revision` on the first layer of `Frame.layers` to retain that layer's prepared runs
+and vertex prefix. Advance a caller-owned revision whenever `Screen.collect().changed` is true
+or texture table or filter contents change. This covers in-place patches and viewport changes
+at the same target size. Advance it when reusing backing storage for another list. Debug and
+ReleaseSafe validate command, texture table and filter contents on cache hits. A stale revision
+can draw stale geometry or bind a released texture. Each fenced slot uploads the prefix once,
+then stages and uploads only the suffix. Later layers can still extend the same draw run. Resize,
+atlas replacement, and vertex buffer growth rebuild the prefix. Keep collecting screens and
+handing off atlas uploads on cache hits. The cache uses the existing buffers.
 Texture, scissor and paint order are preserved. Default and Forge settings both reserve 15.5 MiB
 of host-visible GPU transfer capacity (7.5 MiB vertex staging plus 8 MiB atlas staging). This
 excludes the CPU queue, assets and readback.
@@ -331,7 +340,9 @@ CPU, other) and rejects a Vulkan 1.0 device that ties or outranks the best Vulka
 requires sampled R8 arrays and RGBA8 color targets. macOS uses Metal and the MSL shader set.
 
 `zig build shot --` accepts the same arguments as `ui-shot` and can append `--benchmark 240` for fence-complete
-frame latency. Both tools load the shaped text catalog from `<file.uib>.fonts.zon`, emitted by
+frame latency. The default measures warm geometry cache hits. Add `--uncached` to advance the
+revision every frame and include full geometry preparation and upload, as in older baselines.
+Both tools load the shaped text catalog from `<file.uib>.fonts.zon`, emitted by
 `ui-bake --fonts`. The font asset root is the directory relative to which the catalog names its font
 files. Pass `--mode bitmap` or `--mode sdf` to override the catalog's glyph modes in a screenshot.
 Use `--scaler expand` or `--scaler match:0.5` to override the document scaler and `--safe L,T,R,B`
@@ -340,7 +351,9 @@ Set `VK_DRIVER_FILES` to select a local Vulkan ICD. `zig build sdf-shot -- <out.
 and shadow fixture. The portrait example takes a Forge `.uib`, its image asset base, the font asset
 root and an optional snapshot path. Drag or wheel-scroll and tap to highlight the hit node.
 Pass `--benchmark 240` in place of the snapshot path for 1080 × 2160, fence-complete direct presentation
-timing after warm-up. The example uses immediate presentation when the window supports it.
+timing after warm-up. The default measures cached Forge geometry plus the live overlay.
+Add `--uncached` to rebuild and upload Forge geometry each frame for comparison with older
+baselines. The example uses immediate presentation when the window supports it.
 
 `zig build text-stress` runs Fill, Random colour, Random rich text and Rainbow on a 1080 × 2160
 reference canvas, with a vsynced window and a GabKit statistics panel. Press Space or tap to advance
@@ -353,8 +366,12 @@ writes four PNGs and a 540 × 1080 animated rainbow GIF with ImageMagick. The to
 monospace family when available, accepts `--font` for a local monospace font, and falls back to
 bundled Noto Sans with approximate diagonal bands. The host's default ReleaseFast build measures
 UI update and layout, text-engine layout including shaping and rasterization, command emission,
-and atlas snapshot plus drawer preparation and submission. Offscreen CPU times exclude the explicit
-post-submit wait, readback and encoding. Bench and video first warm Fill and Random colour for 60
+and atlas snapshot plus drawer preparation and submission. Each phase also reports median times for
+snapshot capture, copying queued atlas updates and querying the target, preparing geometry and waiting
+for the vertex slot, staging uploads, acquiring the
+command buffer and any swapchain image, encoding the passes and uniforms, and submitting. Use
+`--bench --uncached` for a matched run with geometry reuse disabled. Offscreen CPU times exclude
+the explicit post-submit wait, readback and video encoding. Bench and video first warm Fill and Random colour for 60
 frames each and run one full warm-up cycle of each rich phase to populate caches. They reset the
 phase and seed before sampling, so the results describe a repeated sequence with warm caches.
 Video measures both presets without capture, then replays the sequence and checks each frame's
@@ -486,6 +503,66 @@ files outside source control. To upgrade snkrx's existing MonoGame app in place,
 Point `.keystore` and `.alias` at its existing release key and supply its passwords from the
 environment or files as shown above. The helper emits APK Signature Scheme v2 and v3 signatures.
 Android App Bundle (AAB) support is deferred.
+
+### Android text stress
+
+Run `zig build text-stress-apk` from `host/tests/consumer` to build the debug-signed ReleaseFast
+`zig-out/dev.gabkit.textstress.apk` for arm64-v8a and x86_64. The portrait app uses the desktop stress
+scene on a 1080 × 2160 reference canvas and loads four Liberation Mono 2.1.5 faces from APK assets.
+It runs all four phases for standard and dense SDF, then standard and dense bitmap, and repeats.
+Each phase runs for eight active seconds after warm-up, with tap advancing and Back quitting.
+The rich-text phase prewarms 480 deterministic updates and replays those inputs. The statistics panel
+shows the device model, SDL GPU name, and FPS calculated from timestamps after successful vsynced
+present calls. CPU times measure app-thread execution, including drawer work and excluding fence
+and vsync blocking and panel layout. Allocation and upload counts include the live panel.
+Backgrounding clears the presentation interval and preserves accumulated active time.
+The desktop offscreen benchmark draws the workload alone. Android draws a solid panel backdrop
+over the workload and then the statistics glyphs over that backdrop. This adds two batches to the
+one standard or two dense workload batches. The dense workload exceeds one index chunk.
+The drawer uses the same indexed vertex buffers and batching rules on Mali and desktop. Atlas
+array layers share a texture binding.
+
+`adb logcat -v raw -s GabKitStress` shows the phase rows, drawer profiles, SDL calls by drawer
+stage, and the full Markdown table. Calls on other threads and beyond the drawer use the
+`outside` bucket.
+The panel and each phase's last sample report the change in SDL live bytes relative to hook
+installation in the native app's pre-init, using the native allocator's usable sizes. Freeing
+an early SDL JNI allocation can reduce the total below zero. Allocation calls and requested bytes
+count malloc, calloc and realloc calls. Vulkan driver, JNI and other libc allocations can
+contribute to process memory separately.
+
+Set the debug property before launching the app to run a ten-minute soak.
+
+```sh
+adb shell setprop debug.gabkit.textstress.mode soak
+adb shell am force-stop dev.gabkit.textstress
+adb shell am start -n dev.gabkit.textstress/.MainActivity
+adb logcat -v raw -s GabKitStress
+```
+
+Soak runs standard SDF Fill and exits after 600 active seconds after warm-up. A viewport change
+logs a re-warm and preserves elapsed active time and the next sample time. The soak logs SDL
+live bytes, total SDL allocation calls and their stage counts, Bionic `mallinfo2().uordblks`, and
+RSS at the start of measurement and every 30 seconds. RSS uses `/proc/self/statm` and the device
+page size. Restore the normal cycle with
+`adb shell setprop debug.gabkit.textstress.mode cycle`.
+
+#### SDL 3.4.20 allocation candidates
+
+- `VULKAN_INTERNAL_AcquireSwapchainTexture` can allocate on swapchain or surface recreation. Present
+  records and semaphore arrays grow when their command buffer first needs more entries and are
+  retained. Each swapchain image can create a cached Vulkan framebuffer on first use.
+- `VULKAN_Submit` and `VULKAN_SubmitAndAcquireFence` take a fence from a pool and allocate a handle
+  when the pool is empty. Command buffers, their tracked-resource arrays, descriptor sets, and
+  uniform buffers also grow on demand. The Android SDL build uses `alloca` for the scratch arrays
+  in `VULKAN_WaitForFences` and `VULKAN_BeginRenderPass`.
+- `SDL_PumpEventsInternal` releases temporary event memory before dispatch, and the event queue
+  allocates when its free list cannot satisfy a push. `Android_PumpEvents` handles lifecycle events
+  and Android JNI can allocate for platform work such as text input. Native driver and Java heap
+  activity bypass the SDL hooks.
+- The drawer's window size/format queries, warm event pump and normal submit path have no
+  unconditional SDL heap call in the source. Use the soak counters to distinguish pooled
+  growth and transient allocations from a sustained rise in live memory on the phone.
 
 ### Android emulator smoke
 

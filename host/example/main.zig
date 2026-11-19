@@ -8,19 +8,22 @@ const ui = host.ui;
 var process: std.process.Init = undefined;
 var allocator: std.mem.Allocator = undefined;
 var benchmark_frames: u16 = 0;
+var uncached = false;
 
 pub fn main(init: std.process.Init) !void {
     process = init;
     allocator = init.gpa;
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
-    if (args.len == 6 and std.mem.eql(u8, args[4], "--benchmark")) {
+    if ((args.len == 6 or args.len == 7) and std.mem.eql(u8, args[4], "--benchmark")) {
+        uncached = args.len == 7;
+        if (uncached and !std.mem.eql(u8, args[6], "--uncached")) return error.InvalidArguments;
         benchmark_frames = try std.fmt.parseInt(u16, args[5], 10);
         if (benchmark_frames == 0) return error.InvalidArguments;
         Game.config.width = 1080;
         Game.config.height = 2160;
     } else if (args.len < 4 or args.len > 5) {
-        std.debug.print("usage: host-example <resss02.uib> <asset base> <font asset root> [screenshot.png | --benchmark FRAMES]\n", .{});
+        std.debug.print("usage: host-example <resss02.uib> <asset base> <font asset root> [screenshot.png | --benchmark FRAMES [--uncached]]\n", .{});
         if (args.len == 1) return;
         return error.InvalidArguments;
     }
@@ -55,6 +58,7 @@ const Game = struct {
         errdefer self.drawer.deinit();
         try self.scene.init(process, allocator, std.mem.span(args[1]), "Forge", std.mem.span(args[3]), std.mem.span(args[2]), ctx.metrics.pixels, null);
         errdefer self.scene.deinit(&self.drawer);
+        self.scene.uncached = uncached;
         const tree = &self.scene.screen.runtime;
         self.page = tree.find("Page") orelse return error.MissingForgePage;
         self.home = tree.readNode(self.page).?.p.offset[1];
@@ -133,7 +137,8 @@ const Game = struct {
             n += 1;
         }
         n += timer(overlay[n..], self.frame_ns, ctx.metrics.safe);
-        display.above_ui = overlay[0..n];
+        const layers = [_]gpu.Layer{ display.layers[0], .{ .world = overlay[0..n] } };
+        display.layers = &layers;
         _ = self.drawer.present(ctx.window, display) catch |failure| switch (failure) {
             error.SwapchainUnavailable => return,
             error.AtlasCapacity => {
@@ -153,11 +158,11 @@ const Game = struct {
                 std.sort.pdq(u64, self.timings, {}, std.sort.asc(u64));
                 const median = self.timings[self.timings.len / 2];
                 const p95 = self.timings[(self.timings.len * 95 + 99) / 100 - 1];
-                std.debug.print("Forge {d}x{d} on {s}, {s}, {d} frames: median {d:.3} ms, p95 {d:.3} ms\n", .{
+                std.debug.print("Forge {d}x{d} on {s}, {s}, {s}, {d} frames: median {d:.3} ms, p95 {d:.3} ms\n", .{
                     @as(u32, @intFromFloat(ctx.metrics.pixels[0])), @as(u32, @intFromFloat(ctx.metrics.pixels[1])),
                     ctx.device.name(),                              if (self.immediate) "immediate" else "vsync",
-                    self.timings.len,                               @as(f64, @floatFromInt(median)) / 1_000_000,
-                    @as(f64, @floatFromInt(p95)) / 1_000_000,
+                    if (uncached) "uncached" else "cached",         self.timings.len,
+                    @as(f64, @floatFromInt(median)) / 1_000_000,    @as(f64, @floatFromInt(p95)) / 1_000_000,
                 });
                 ctx.stop = true;
             }

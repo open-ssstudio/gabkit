@@ -1,6 +1,15 @@
 const std = @import("std");
 const host = @import("gabkit_host");
 const app_id = "dev.gabkit.consumer";
+const stress_id = "dev.gabkit.textstress";
+const Identity = @FieldType(host.AndroidApkOptions, "identity");
+const icons: @FieldType(Identity, "icons") = &.{
+    .{ .density = .mdpi, .path = "icons/mdpi.png" },
+    .{ .density = .hdpi, .path = "icons/hdpi.png" },
+    .{ .density = .xhdpi, .path = "icons/xhdpi.png" },
+    .{ .density = .xxhdpi, .path = "icons/xxhdpi.png" },
+    .{ .density = .xxxhdpi, .path = "icons/xxxhdpi.png" },
+};
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -39,17 +48,29 @@ pub fn build(b: *std.Build) void {
             .label = "GabKit Consumer",
             .version_code = 1,
             .version_name = "1.0",
-            .icons = &.{
-                .{ .density = .mdpi, .path = "icons/mdpi.png" },
-                .{ .density = .hdpi, .path = "icons/hdpi.png" },
-                .{ .density = .xhdpi, .path = "icons/xhdpi.png" },
-                .{ .density = .xxhdpi, .path = "icons/xxhdpi.png" },
-                .{ .density = .xxxhdpi, .path = "icons/xxxhdpi.png" },
-            },
+            .icons = icons,
         },
     });
     b.step("apk", "Build and install the signed consumer APK").dependOn(
         &b.addInstallFile(apk, app_id ++ ".apk").step,
+    );
+
+    const stress_apk = host.addAndroidApk(b, dep, .{
+        .optimize = .fast,
+        .create_game = stressGame,
+        .assets = b.path("text-stress-assets"),
+        .symbols_dir = "text-stress-symbols",
+        .identity = .{
+            .application_id = stress_id,
+            .label = "GabKit Text Stress",
+            .version_code = 1,
+            .version_name = "1.0",
+            .orientation = .portrait,
+            .icons = icons,
+        },
+    });
+    b.step("text-stress-apk", "Build and install the signed Android text stress APK").dependOn(
+        &b.addInstallFile(stress_apk, stress_id ++ ".apk").step,
     );
 
     const smoke = host.addAndroidSmoke(b, dep, .{
@@ -100,5 +121,21 @@ fn apkGame(
             .{ .name = "example", .module = example },
             .{ .name = "host_from_dependency", .module = abi_dep.module("gk_host") },
         },
+    });
+}
+
+fn stressGame(
+    b: *std.Build,
+    dep: *std.Build.Dependency,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    _: host.AndroidApkModules,
+) *std.Build.Module {
+    const core = dep.builder.dependency("gabkit", .{ .target = target, .optimize = optimize });
+    return b.createModule(.{
+        .root_source_file = dep.path("tools/text-stress-android.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "gk_rng", .module = core.module("gk_rng") }},
     });
 }

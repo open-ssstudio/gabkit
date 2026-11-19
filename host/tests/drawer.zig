@@ -41,6 +41,7 @@ const Font = struct {
     coverage: [64]u8 = @splat(255),
     first: [1]api.Upload = undefined,
     pending: bool = false,
+    sdf_from: ?u16 = null,
 
     fn style(_: *anyopaque, _: []const u8) api.Error!api.StyleId {
         return 0;
@@ -61,8 +62,10 @@ const Font = struct {
 
     fn release(_: *anyopaque, _: api.LayoutId) void {}
 
-    fn atlasInfo(_: *anyopaque, _: u16) api.AtlasInfo {
-        return .{ .w = 8, .h = 8, .mode = .bitmap };
+    fn atlasInfo(ptr: *anyopaque, id: u16) api.AtlasInfo {
+        const f: *Font = @ptrCast(@alignCast(ptr));
+        const sdf = if (f.sdf_from) |first| id >= first else false;
+        return .{ .w = 8, .h = 8, .mode = if (sdf) .sdf else .bitmap };
     }
 
     fn takeUploads(ptr: *anyopaque) []const api.Upload {
@@ -147,7 +150,8 @@ test "renderer retries owned uploads and redraws changing UI without warm alloca
     }));
     @memset(&font.coverage, 0);
     try std.testing.expectEqual(0, engine.takeUploads().len);
-    _ = try drawer.render(target, .{ .ui_commands = original });
+    const head: gpu.Layer = .{ .ui = .{ .commands = original, .revision = tree.revision } };
+    _ = try drawer.render(target, .{ .layers = &.{head} });
     var pixels: [32 * 32 * 4]u8 = undefined;
     try target.readRgba(&pixels);
     try std.testing.expectEqual(255, pixels[0]);
@@ -167,7 +171,7 @@ test "renderer retries owned uploads and redraws changing UI without warm alloca
     right.dst.x += 8;
     const growth_commands = [_]ui.draw.Command{ .{ .glyph = left }, .{ .glyph = right } };
     _ = try drawer.render(target, .{
-        .ui_commands = &growth_commands,
+        .layers = &.{ head, .{ .ui = .{ .commands = growth_commands[1..] } } },
         .text = .{ .engine = engine, .uploads = &(.{existing_update} ++ new_pages) },
     });
     try target.readRgba(&pixels);
@@ -188,6 +192,37 @@ test "renderer retries owned uploads and redraws changing UI without warm alloca
     try checkWarmShapedFrames(device, &target);
     try checkOffscreenTexture(device, &target);
     try checkOffscreenAlpha(&drawer, &target);
+}
+
+fn checkCachedPrefix(drawer: *gpu.Drawer, target: *gpu.Offscreen) !void {
+    var commands = [_]ui.draw.Command{
+        .{ .solid = .{ .dst = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .tint = .{ .r = 255, .g = 0, .b = 0, .a = 255 } } },
+        .{ .solid = .{ .dst = .{ .x = 8, .y = 0, .w = 8, .h = 8 }, .tint = .{ .r = 0, .g = 255, .b = 0, .a = 255 } } },
+    };
+    var layers = [_]gpu.Layer{
+        .{ .ui = .{ .commands = commands[0..1], .revision = 1 } },
+        .{ .ui = .{ .commands = commands[1..] } },
+    };
+    var cached: [32 * 32 * 4]u8 = undefined;
+    for (0..8) |i| {
+        if (i == 7) {
+            // A caller can patch commands in place while keeping the same slice.
+            layers[0].ui.revision = 2;
+            commands[0].solid.tint.r = 128;
+        }
+        commands[1].solid.tint.g = @intCast(128 + i);
+        const stats = try drawer.render(target.*, .{ .layers = &layers });
+        try std.testing.expectEqual(2, stats.quads);
+        // The suffix extends the last run without changing the prefix stored for the next frame.
+        try std.testing.expectEqual(1, stats.draws);
+        try target.readRgba(&cached);
+        try std.testing.expectEqual(commands[0].solid.tint.r, cached[0]);
+        try std.testing.expectEqual(commands[1].solid.tint.g, cached[8 * 4 + 1]);
+    }
+    _ = try drawer.render(target.*, .{ .ui_commands = &commands });
+    var uncached: [cached.len]u8 = undefined;
+    try target.readRgba(&uncached);
+    try std.testing.expectEqualSlices(u8, &uncached, &cached);
 }
 
 fn checkWarmShapedFrames(device: gpu.Device, target: *gpu.Offscreen) !void {
@@ -218,6 +253,7 @@ fn checkWarmShapedFrames(device: gpu.Device, target: *gpu.Offscreen) !void {
     }
     try checkLayerOrder(&drawer, target);
     try checkBlendAndFilter(&drawer, target);
+    try checkCachedPrefix(&drawer, target);
     const below: gpu.World = .{ .solid = .{ .dst = .{ .x = 30, .y = 30, .w = 2, .h = 2 }, .tint = .{ .r = 255, .g = 0, .b = 0, .a = 255 } } };
     const frames: usize = 64;
     for ([_]bool{ false, true }) |rich| {
@@ -459,6 +495,10 @@ fn checkOffscreenTexture(device: gpu.Device, target: *gpu.Offscreen) !void {
         .{ .offscreen = .{ .target = low } }, feedback,
     } }));
 
+    // Drain earlier texture and index uploads before warming the offscreen path.
+    // SDL recycles command buffers and descriptor caches as fences signal. Keep
+    // one submission in flight during both phases so timing cannot change pool use.
+    try std.testing.expect(sdl.SDL_WaitForGPUIdle(device.handle));
     const frames: usize = 64;
     for (0..2) |phase| {
         const bytes = counter.allocated_bytes;
@@ -467,8 +507,8 @@ fn checkOffscreenTexture(device: gpu.Device, target: *gpu.Offscreen) !void {
             const stats = try drawer.render(target.*, frame);
             try std.testing.expectEqual(3, stats.passes);
             try std.testing.expectEqual(4, stats.draws);
+            try drawer.wait();
         }
-        try drawer.wait();
         if (phase == 1) {
             const allocated = counter.allocated_bytes - bytes;
             const allocs = Memory.calls.load(.monotonic) - sdl_calls;
@@ -534,4 +574,159 @@ fn checkOffscreenAlpha(drawer: *gpu.Drawer, target: *gpu.Offscreen) !void {
     } });
     try target.readRgba(&pixels);
     try std.testing.expectEqualSlices(u8, &composited, &pixels);
+}
+
+fn expectCachedFrame(cached: *gpu.Drawer, reference: *gpu.Drawer, ct: *gpu.Offscreen, rt: *gpu.Offscreen, layers: []const gpu.Layer, text: ?gpu.Text, label: []const u8) !void {
+    var ref_layers: [5]gpu.Layer = undefined;
+    const baseline = ref_layers[0..layers.len];
+    @memcpy(baseline, layers);
+    baseline[0].ui.revision = null;
+    const a = try cached.render(ct.*, .{ .layers = layers, .text = text });
+    const b = try reference.render(rt.*, .{ .layers = baseline, .text = text });
+    try std.testing.expectEqual(b.quads, a.quads);
+    try std.testing.expectEqual(b.draws, a.draws);
+    try std.testing.expectEqual(b.passes, a.passes);
+    const n = @as(usize, ct.width) * ct.height * 4;
+    var pa: [64 * 64 * 4]u8 = undefined;
+    var pb: [64 * 64 * 4]u8 = undefined;
+    try ct.readRgba(pa[0..n]);
+    try rt.readRgba(pb[0..n]);
+    std.testing.expectEqualSlices(u8, pb[0..n], pa[0..n]) catch |err| {
+        std.debug.print("Cached frame mismatch: {s}\n", .{label});
+        return err;
+    };
+}
+
+test "cached UI prefix matches uncached frames through atlas growth and recovery" {
+    sdl.SDL_SetMainReady();
+    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen", sdl.SDL_HINT_OVERRIDE));
+    try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
+    defer sdl.SDL_Quit();
+    var device = gpu.Device.init() catch return error.SkipZigTest;
+    defer device.deinit();
+    const opts: gpu.Options = .{
+        .max_quads = 32,
+        .bitmap = .{ .width = 8, .height = 8, .layers = 2 },
+        .sdf = .{ .width = 8, .height = 8, .layers = 1 },
+        .max_atlas_layers = 8,
+        .sdf_scale_override = 1,
+    };
+    var cached = try gpu.Drawer.init(std.testing.allocator, device, opts);
+    defer cached.deinit();
+    var reference = try gpu.Drawer.init(std.testing.allocator, device, opts);
+    defer reference.deinit();
+    var ct = try gpu.Offscreen.init(device, 32, 32);
+    defer ct.deinit();
+    var rt = try gpu.Offscreen.init(device, 32, 32);
+    defer rt.deinit();
+    var ct2 = try gpu.Offscreen.init(device, 24, 40);
+    defer ct2.deinit();
+    var rt2 = try gpu.Offscreen.init(device, 24, 40);
+    defer rt2.deinit();
+
+    var font: Font = .{ .sdf_from = 100 };
+    const engine = font.engine();
+    const full: [64]u8 = @splat(255);
+    // Sample near the outline threshold so changing canvas_scale changes the pixels.
+    const sdfpix: [64]u8 = @splat(106);
+    const half: [64]u8 = @splat(100);
+    const first_uploads = [_]api.Upload{
+        .{ .atlas = 7, .x = 0, .y = 0, .w = 8, .h = 8, .pixels = &full },
+        .{ .atlas = 100, .x = 0, .y = 0, .w = 8, .h = 8, .pixels = &sdfpix },
+    };
+    const red: ui.draw.Color = .{ .r = 255, .g = 0, .b = 0, .a = 255 };
+    const white: ui.draw.Color = .{ .r = 255, .g = 255, .b = 255, .a = 255 };
+    var head_cmds = [_]ui.draw.Command{
+        .{ .solid = .{ .dst = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .tint = red } },
+        .{ .glyph = .{ .atlas = 7, .mode = .bitmap, .src = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .dst = .{ .x = 8, .y = 0, .w = 8, .h = 8 }, .tint = white } },
+        .{ .scissor_push = .{ .x = 0, .y = 8, .w = 12, .h = 12 } },
+        .{ .solid = .{ .dst = .{ .x = 0, .y = 8, .w = 20, .h = 8 }, .tint = .{ .r = 0, .g = 0, .b = 255, .a = 255 }, .affine = .{ .xx = 0.9, .xy = 0.2, .yx = -0.2, .yy = 0.9, .dx = 1, .dy = 2 } } },
+        .scissor_pop,
+        .{ .glyph = .{ .atlas = 100, .mode = .sdf, .src = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .dst = .{ .x = 16, .y = 26, .w = 12, .h = 12 }, .tint = white, .outline = .{ .width = 1, .color = red }, .shadow = .{ .offset = .{ 1, 1 }, .color = red } } },
+    };
+    var head: gpu.UiLayer = .{ .commands = &head_cmds, .revision = 1, .canvas_scale = 1 };
+    var world: [4]gpu.World = undefined;
+    for (&world, 0..) |*w, i| w.* = .{ .solid = .{ .dst = .{ .x = @floatFromInt(4 * i), .y = 24, .w = 4, .h = 4 }, .tint = .{ .r = 0, .g = @intCast(60 * i), .b = 0, .a = 255 } } };
+    const tail_ui = [_]ui.draw.Command{.{ .glyph = .{ .atlas = 7, .mode = .bitmap, .src = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .dst = .{ .x = 20, .y = 0, .w = 8, .h = 8 }, .tint = .{ .r = 9, .g = 99, .b = 199, .a = 255 } } }};
+
+    // 0..7: steady head, suffix length changes every frame (shrink/grow across all three slots).
+    for (0..8) |i| {
+        const layers = [_]gpu.Layer{ .{ .ui = head }, .{ .world = world[0..i % 5 -| 1] }, .{ .ui = .{ .commands = tail_ui[0 .. i % 2] } } };
+        try expectCachedFrame(&cached, &reference, &ct, &rt, &layers, if (i == 0) gpu.Text{ .engine = engine, .uploads = &first_uploads } else null, "steady");
+        try std.testing.expect(cached.prefix != null);
+    }
+    // canvas_scale change with same revision.
+    head.canvas_scale = 2;
+    for (0..4) |i| {
+        const layers = [_]gpu.Layer{ .{ .ui = head }, .{ .world = world[0..i] } };
+        try expectCachedFrame(&cached, &reference, &ct, &rt, &layers, null, "canvas_scale");
+    }
+    // In-place patch with revision bump (tint and glyph UV) mid-ring.
+    head_cmds[1].glyph.src = .{ .x = 2, .y = 2, .w = 4, .h = 4 };
+    head_cmds[0].solid.tint.g = 77;
+    head.revision = 2;
+    for (0..4) |i| {
+        const layers = [_]gpu.Layer{ .{ .ui = head }, .{ .world = world[0 .. 3 - i % 3] } };
+        try expectCachedFrame(&cached, &reference, &ct, &rt, &layers, null, "patch");
+    }
+    // Atlas texture recreation (pages 8,9 exceed 2 layers) with unchanged head; no vertex growth.
+    const grow_uploads = [_]api.Upload{
+        .{ .atlas = 8, .x = 0, .y = 0, .w = 8, .h = 8, .pixels = &half },
+        .{ .atlas = 9, .x = 0, .y = 0, .w = 8, .h = 8, .pixels = &half },
+        .{ .atlas = 7, .x = 0, .y = 0, .w = 4, .h = 4, .pixels = half[0..16] },
+    };
+    const vertex_capacity = cached.batch.vertices.len;
+    const before_atlas = cached.arrays[0].handle;
+    for (&cached.slots) |*slot| try std.testing.expect(slot.prefix_uploaded);
+    for (0..5) |i| {
+        const layers = [_]gpu.Layer{ .{ .ui = head }, .{ .world = world[0..2] } };
+        try expectCachedFrame(&cached, &reference, &ct, &rt, &layers, if (i == 0) gpu.Text{ .engine = engine, .uploads = &grow_uploads } else null, "atlas growth");
+        if (i == 0) {
+            try std.testing.expectEqual(vertex_capacity, cached.batch.vertices.len);
+            try std.testing.expect(before_atlas != cached.arrays[0].handle);
+            // Other slots must upload the rebuilt prefix when reused.
+            const next = cached.next_slot;
+            try std.testing.expect(!cached.slots[next].prefix_uploaded);
+        }
+    }
+    // Alternate target sizes. Only the taller target reveals the bottom of the SDF glyph.
+    for (0..6) |i| {
+        const layers = [_]gpu.Layer{ .{ .ui = head }, .{ .world = world[0 .. i % 3] } };
+        if (i % 2 == 0)
+            try expectCachedFrame(&cached, &reference, &ct2, &rt2, &layers, null, "size B")
+        else
+            try expectCachedFrame(&cached, &reference, &ct, &rt, &layers, null, "size A");
+    }
+    // Error in the suffix after a cache hit, then recovery.
+    const bad = [_]ui.draw.Command{.{ .quad = .{ .texture = 3, .src = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .dst = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .tint = white } }};
+    {
+        const layers = [_]gpu.Layer{ .{ .ui = head }, .{ .world = world[0..1] }, .{ .ui = .{ .commands = &bad } } };
+        try std.testing.expect(cached.prefix != null);
+        try std.testing.expectError(error.BadTextureId, cached.render(ct, .{ .layers = &layers }));
+    }
+    for (0..4) |i| {
+        const layers = [_]gpu.Layer{ .{ .ui = head }, .{ .world = world[0 .. i + 1] } };
+        try expectCachedFrame(&cached, &reference, &ct, &rt, &layers, null, "after error");
+    }
+    // Switch away from the cached primary pass, then resume the primary target.
+    var side = try gpu.Offscreen.init(device, 16, 16);
+    defer side.deinit();
+    for (0..4) |i| {
+        const layers = [_]gpu.Layer{
+            .{ .ui = head },
+            .{ .offscreen = .{ .target = side } },
+            .{ .world = world[0..2] },
+            .main,
+            .{ .world = world[0 .. i + 1] },
+        };
+        try expectCachedFrame(&cached, &reference, &ct, &rt, &layers, null, "offscreen suffix");
+    }
+
+    // Options mutated between frames.
+    cached.options.linear = true;
+    reference.options.linear = true;
+    for (0..3) |i| {
+        const layers = [_]gpu.Layer{ .{ .ui = head }, .{ .world = world[0 .. i + 1] } };
+        try expectCachedFrame(&cached, &reference, &ct, &rt, &layers, null, "options");
+    }
 }

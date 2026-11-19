@@ -247,6 +247,7 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
             .{ .name = "sdl", .module = translate.createModule() },
             .{ .name = "gk_ui", .module = ui.module("gk_ui") },
             .{ .name = "gk_ui_text", .module = ui.module("gk_ui_text") },
+            .{ .name = "gk_hash", .module = gabkit.module("gk_hash") },
             .{ .name = "gk_ui_policy", .module = gabkit.module("gk_ui_policy") },
         },
     });
@@ -266,9 +267,11 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         });
         ndk.addTranslateHeaders(bindings);
         host.addImport("asset_ndk", bindings.createModule());
-        host.linkLibrary(ndk.addSdl(b, source, target, optimize));
-    } else if (!ios) {
-        host.linkLibrary(source.artifact("SDL3"));
+    }
+    if (!ios) {
+        const sdl_lib = if (android) Android.init(b, target).addSdl(b, source, target, optimize) else source.artifact("SDL3");
+        sdl_lib.root_module.addCSourceFile(.{ .file = b.path("src/sdl_allocator_check.c") });
+        host.linkLibrary(sdl_lib);
     }
     return .{ .host = host, .ui = ui, .rng = gabkit.module("gk_rng") };
 }
