@@ -180,7 +180,9 @@ public sealed unsafe class GumTree : IDisposable
     /// The commands <c>[start, end)</c> of the last <see cref="Update"/>'s list that <paramref name="node"/>'s subtree produced
     /// (itself, its clip, its descendants, in paint order); <c>start == end</c> for a hidden or empty node. Execute a range with
     /// <see cref="GumDrawer.Draw(GumTree, Microsoft.Xna.Framework.Graphics.SpriteBatch, float, float, float, int, int)"/>. An update
-    /// that reports no change keeps the previous ranges. Throws when the tree has never been updated.
+    /// that reports no change keeps the previous ranges. Throws when the tree has never been updated. Ask after
+    /// <see cref="SetZoom"/> and <see cref="Update"/> in the same frame, before the ranged draws, or a change made this frame
+    /// (a set, a zoom) leaves the ranges of the previous list.
     /// </summary>
     public (int start, int end) CommandRange(GumNode node)
     {
@@ -204,8 +206,12 @@ public sealed unsafe class GumTree : IDisposable
         textScale = k;
     }
 
-    /// <summary>The camera zoom <see cref="GumDrawer"/> draws at; glyph positions snap to that screen grid.</summary>
-    internal void SetZoom(float zoom)
+    /// <summary>
+    /// The camera zoom <see cref="GumDrawer"/> draws at; glyph positions snap to that screen grid. The drawer sets it
+    /// itself; a host calls it only before <see cref="Update"/> + <see cref="CommandRange"/>, so the ranges come from the
+    /// list the ranged draws will execute: <c>SetZoom(z); Update(w, h); CommandRange(n); Draw(.., z, 0, end); Draw(.., z, end, CommandRange(Root).end)</c>.
+    /// </summary>
+    public void SetZoom(float zoom)
     {
         if (zoom == zoomSet) return;
         Rt.Check(GabKitNative.gk_gum_tree_set_zoom(Rt.Ptr, Handle, zoom), "gum set zoom");
