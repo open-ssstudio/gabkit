@@ -69,7 +69,8 @@ for a field. The optional IME area uses SDL window coordinates. Committed text a
 4. For screenshots, call `Drawer.render` with a same-device RGBA8 `Offscreen`. `readRgba` takes a caller-owned
    slice and waits on a fence. `writePng` makes an opaque PNG for comparison with `ui-shot`.
    An `.offscreen` layer switches to a separate same-device target mid-frame. It clears to opaque
-   black by default. Set `clear = null` to load its existing contents. Following layers use that
+   black by default. Set `clear = null` to load its existing contents; `Offscreen.init` clears a new
+target to transparent black, so a first load never reads undefined memory. Following layers use that
    target's pixel coordinates. Use `.main` to resume the primary target
    and preserve earlier primary layers. The first primary pass applies `Frame.clear`.
    `Offscreen.asTexture()` borrows a color attachment for sprites in a later pass on the same
@@ -98,7 +99,8 @@ additive, additive with premultiplied input, or replacement. Premultiply both te
 for premultiplied modes. Straight alpha, premultiplied alpha and both additive modes share one
 sprite pipeline. A run consisting entirely of straight-alpha sprites uses fixed-function blending
 to preserve pixel rounding. A compatible sprite of another common mode switches the whole run
-to the shared pipeline. Replacement, reverse subtraction and each channel write use dedicated
+to the shared pipeline, so straight sprites in a mixed run may differ by up to 1 LSB on some GPUs
+(none on lavapipe; at most 1 LSB on an RTX 3060). Replacement, reverse subtraction and each channel write use dedicated
 pipelines. The drawer initializes these pipelines and the glyph pipeline for the primary target
 format and initializes a different swapchain format on first use.
 

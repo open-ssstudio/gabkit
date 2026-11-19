@@ -835,14 +835,25 @@ pub const Offscreen = struct {
     height: u32,
     download: ?*sdl.SDL_GPUTransferBuffer = null,
 
+    /// The new target starts transparent black, so a first pass that loads (`clear = null`) or a sampler
+    /// never sees undefined memory (Vulkan and Metal leave fresh images undefined; drivers may recycle them).
     pub fn init(device: Device, w: u32, h: u32) !Offscreen {
         _ = try rgbaBytes(w, h);
-        return .{
-            .device = device,
-            .texture = try device.image(w, h, 1, dev.rgba, sdl.SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER, false),
-            .width = w,
-            .height = h,
+        const texture = try device.image(w, h, 1, dev.rgba, sdl.SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER, false);
+        errdefer sdl.SDL_ReleaseGPUTexture(device.handle, texture);
+        const cmd = try device.command();
+        const pass = sdl.SDL_BeginGPURenderPass(cmd, &.{
+            .texture = texture,
+            .load_op = sdl.SDL_GPU_LOADOP_CLEAR,
+            .store_op = sdl.SDL_GPU_STOREOP_STORE,
+            .clear_color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
+        }, 1, null) orelse {
+            _ = sdl.SDL_CancelGPUCommandBuffer(cmd);
+            return error.GpuSubmit;
         };
+        sdl.SDL_EndGPURenderPass(pass);
+        if (!sdl.SDL_SubmitGPUCommandBuffer(cmd)) return error.GpuSubmit;
+        return .{ .device = device, .texture = texture, .width = w, .height = h };
     }
 
     /// Borrow the color attachment as a sprite texture for a drawer on the same device.
