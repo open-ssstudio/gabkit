@@ -13,6 +13,12 @@ pub fn build(b: *std.Build) void {
     const renderer_enabled = b.option(bool, "renderer", "Build the raylib backend, ui-shot and the text demo") orelse b.isRoot();
     const text_engine = addText(b, target, optimize, ui, renderer_enabled);
     const renderer = if (renderer_enabled) addRenderer(b, ui) else null;
+    _ = b.addModule("gk_ui_shot_view", .{
+        .root_source_file = b.path("tools/shot_view.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "gk_ui", .module = ui }},
+    });
     if (!b.isRoot()) return;
 
     const tests = b.step("test", "Run UI format, bake, runtime and importer tests");
@@ -259,6 +265,7 @@ fn addHostTools(b: *std.Build, tests: *std.Build.Step, bake: *std.Build.Step.Com
     if (renderer) |render| {
         const shot = tool(b, ui, "ui-shot", "tools/shot.zig");
         shot.root_module.addImport("gk_ui_raylib", render);
+        shot.root_module.addImport("gk_ui_shot_view", b.modules.get("gk_ui_shot_view").?);
         shot.root_module.addImport("gk_ui_font_assets", b.modules.get("gk_ui_font_assets").?);
         b.installArtifact(shot);
         const run = b.addRunArtifact(shot);

@@ -1,4 +1,5 @@
 const std = @import("std");
+const shot_view = @import("gk_ui_shot_view");
 const ui = @import("gk_ui");
 const fonts = @import("gk_ui_font_assets");
 const render = @import("gk_ui_raylib");
@@ -10,7 +11,7 @@ pub fn main(init: std.process.Init) !void {
 
 fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err: *Io.Writer) !u8 {
     if (args.len < 6 or (args.len - 6) % 2 != 0) {
-        try err.writeAll("usage: ui-shot <file.uib> <element> <W> <H> <out.png> <font asset root> [--mode sdf|bitmap] [--assets DIR] [--reference WIDTH,HEIGHT] [--zoom Z] [--bg RRGGBB] [--filter point|linear]\n");
+        try err.writeAll("usage: ui-shot <file.uib> <element> <W> <H> <out.png> <font asset root> [--mode sdf|bitmap] [--assets DIR] [--reference WIDTH,HEIGHT] [--zoom Z] " ++ shot_view.usage ++ " [--bg RRGGBB] [--filter point|linear]\n");
         return 2;
     }
     const a = init.gpa;
@@ -23,6 +24,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
     var assets = std.fs.path.dirname(args[0]) orelse ".";
     var reference: ?[2]f32 = null;
     var zoom: f32 = 1;
+    var scaler: ?ui.schema.CanvasScaler = null;
+    var safe: [4]f32 = .{ 0, 0, 0, 0 };
     var linear = false;
     var background: ui.draw.Color = .{ .r = 0, .g = 0, .b = 0, .a = 255 };
     var i: usize = 6;
@@ -38,6 +41,10 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
             reference = .{ try std.fmt.parseFloat(f32, value[0..comma]), try std.fmt.parseFloat(f32, value[comma + 1 ..]) };
         } else if (ui.schema.eql(key, "--zoom")) {
             zoom = try std.fmt.parseFloat(f32, value);
+        } else if (ui.schema.eql(key, "--scaler")) {
+            scaler = try shot_view.parseScaler(value);
+        } else if (ui.schema.eql(key, "--safe")) {
+            safe = try shot_view.parseSafe(value);
         } else if (ui.schema.eql(key, "--filter")) {
             if (!ui.schema.eql(value, "point") and !ui.schema.eql(value, "linear")) return error.InvalidFilter;
             linear = ui.schema.eql(value, "linear");
@@ -61,6 +68,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
     defer screen.deinit();
     screen.setCanvas(pixels, reference);
     screen.setZoom(zoom);
+    screen.setScaler(scaler);
+    screen.setSafeArea(safe);
     const frame = try screen.frame();
     const context = try render.OffscreenContext.open();
     defer context.close();

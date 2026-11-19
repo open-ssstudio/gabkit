@@ -52,7 +52,7 @@ fn visit(t: *const tree.Tree, index: tree.Index, scope: paint.Scope, x: f32, y: 
         contains(painted.bounds, x, y);
     const over_children = if (gum_rule)
         over_node
-    else if (n.p.clip)
+    else if (n.p.clip and !(index == 0 and t.has_safe_area_bleed))
         contains(painted.bounds, x, y)
     else
         n.subtree_ink.mightContain(painted.map, t, x, y);
@@ -62,7 +62,7 @@ fn visit(t: *const tree.Tree, index: tree.Index, scope: paint.Scope, x: f32, y: 
         const children = painted.childScope(scope.clip, n.p.clip);
         var child = n.last;
         while (child) |i| : (child = t.nodes[i].prev) {
-            if (visit(t, i, children, x, y, policy)) |hit| return hit;
+            if (visit(t, i, children.forNode(t, &t.nodes[i]), x, y, policy)) |hit| return hit;
         }
     }
     const over = over_node or

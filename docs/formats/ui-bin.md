@@ -1,4 +1,4 @@
-# UI blob v4 (`GKUI`)
+# UI blob v4 and v5 (`GKUI`)
 
 GabKit UI uses one `*.ui.zon` per screen or component. `ui-bake` validates a project and writes one
 `*.uib`. Source of truth: `ui/src/schema.zig`, `zon.zig`, `bake.zig`, and `uib.zig`.
@@ -83,7 +83,7 @@ it can parse. See [UI stack §3](../ui-stack.md#3-source-format-uizon) for a com
 
 ## Binary
 
-Version history — v1 (`392ca7a`), v2 (rich text with a baked style and FX catalog), v3 (shrink-to-fit text), v4 (node paint rotation).
+Version history — v1 (`392ca7a`), v2 (rich text with a baked style and FX catalog), v3 (shrink-to-fit text), v4 (node paint rotation), v5 (document canvas scaler).
 
 Little-endian. All offsets are bytes from the start of the blob unless stated otherwise. The writer returns an
 8-byte-aligned buffer. Records start at 8-byte alignment and each encoded word starts at a multiple of 4; the
@@ -94,7 +94,7 @@ before graph validation. Both calls release the temporary validation allocations
 
 ```text
 0      [4]u8  magic "GKUI"
-4      u16    format_version = 4
+4      u16    format_version = 4 or 5
 6      u16    header_size = 32
 8      u64    content_hash     XxHash3-64 (seed 0) over bytes [16 .. total_size)
 16     u32    total_size       must equal byte length
@@ -110,6 +110,7 @@ rich_catalog := slice(u32(style_id)) slice(u32(fx_id))
 texture  := str(path) u32(width) u32(height)
 document := str(name) enum(kind) optional(canvas[2]) optional(base_doc_index)
             u32(root_node_index) slice(exposure) slice(category) slice(str(behavior))
+            tagged(canvas_scaler)  // v5 only
 node     := u32(subtree_end) optional(component_doc_index) node_fields
 category := str(name) slice(state)
 state    := str(name) slice(patch) slice(state_reset)
@@ -137,7 +138,15 @@ str      := u32(pool_relative_offset) u32(byte_length)
   schema ID. v3 appends `Text.shrink` as an optional f32 `min_scale` record and appends the
   `shrink` property and value tags. v1 and v2 default `Text.shrink` to null.
   v4 appends the f32 `Node.rotation` field and the `rotation` property tag, which uses the existing
-  `number` value tag. v1–v3 default rotation to zero. The writer emits v4.
+  `number` value tag. v1–v3 default rotation to zero.
+- v5 appends the scaler to each document. Tags 0 through 3 are `letterbox` (void),
+  `constant_pixel_size` (f32 scale factor), `scale_with_screen_size` (optional f32 pair, enum screen
+  match mode, f32 match), and `constant_physical_size` (enum physical unit, f32 fallback DPI, f32 default
+  sprite DPI). The enum orders follow `schema.CanvasScaler`. v5 also appends the boolean
+  `Node.ignore_safe_area` field and the `ignore_safe_area` property tag, which uses the existing
+  `boolean` value tag. v1–v4 default to `letterbox` and `ignore_safe_area = false`. The writer emits
+  byte-identical v4 when every document uses `letterbox` and the model has no authored bleed flag
+  or reference to the bleed property.
 - The text string union keeps v1 tags 0 (literal) and 1 (localization key) with a string payload.
   Tag 4 holds an optional localization key followed by a u32 length, the raw
   [GKRT record](rich-text.md), and zero padding to a multiple of four bytes. Tags 2 and 3 are source-only.

@@ -59,6 +59,7 @@ pub const Frame = struct {
     changed: bool,
     patched: ?emit.Cache.Span,
     relayout: bool,
+    canvas_scale: f32 = 1,
     uploads: []const text.Upload,
     atlases: AtlasInfos,
 
@@ -90,6 +91,15 @@ pub const Screen = struct {
     pub fn setCanvas(s: *Screen, pixels: [2]f32, reference: ?[2]f32) void {
         s.view.pixels = pixels;
         s.view.reference = reference orelse s.runtime.document.canvas orelse pixels;
+    }
+
+    /// Null restores the document scaler.
+    pub fn setScaler(s: *Screen, scaler: ?schema.CanvasScaler) void {
+        s.view.scaler = scaler;
+    }
+
+    pub fn setScreenDpi(s: *Screen, dpi: ?f32) void {
+        s.view.screen_dpi = dpi;
     }
 
     pub fn setZoom(s: *Screen, zoom: f32) void {
@@ -142,6 +152,7 @@ pub const Screen = struct {
             .changed = display.changed,
             .patched = display.patched,
             .relayout = relayout,
+            .canvas_scale = s.runtime.scale,
             .uploads = &.{},
             .atlases = .{ .engine = engine },
         };

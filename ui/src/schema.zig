@@ -234,6 +234,8 @@ pub const Property = enum {
     shrink,
     /// Counterclockwise paint rotation in degrees.
     rotation,
+    /// Place a direct child of a screen root against the full canvas.
+    ignore_safe_area,
 };
 
 pub const Value = union(enum) {
@@ -406,6 +408,61 @@ pub const Node = struct {
     children: []const Node = &.{},
     /// Paint rotation in degrees, counterclockwise about pivot.
     rotation: f32 = 0,
+    /// Use the full canvas for placement and clipping when parented directly to a screen root.
+    ignore_safe_area: bool = false,
+};
+
+pub const CanvasScaler = union(enum) {
+    letterbox,
+    constant_pixel_size: struct { scale_factor: f32 = 1 },
+    scale_with_screen_size: struct {
+        reference_resolution: ?[2]f32 = null,
+        screen_match_mode: ScreenMatchMode = .match_width_or_height,
+        match: f32 = 0,
+    },
+    constant_physical_size: struct {
+        physical_unit: PhysicalUnit = .point,
+        fallback_screen_dpi: f32 = 96,
+        default_sprite_dpi: f32 = 96,
+    },
+
+    pub const ScreenMatchMode = enum { match_width_or_height, expand, shrink };
+
+    pub const PhysicalUnit = enum {
+        centimeter,
+        millimeter,
+        inch,
+        point,
+        pica,
+
+        pub fn unitsPerInch(unit: PhysicalUnit) f64 {
+            return switch (unit) {
+                .centimeter => 2.54,
+                .millimeter => 25.4,
+                .inch => 1,
+                .point => 72,
+                .pica => 6,
+            };
+        }
+    };
+
+    pub fn valid(scaler: CanvasScaler) bool {
+        return switch (scaler) {
+            .letterbox => true,
+            .constant_pixel_size => |mode| positive(mode.scale_factor),
+            .scale_with_screen_size => |mode| blk: {
+                if (mode.reference_resolution) |r| {
+                    if (!positive(r[0]) or !positive(r[1])) break :blk false;
+                }
+                break :blk mode.match >= 0 and mode.match <= 1;
+            },
+            .constant_physical_size => |mode| positive(mode.fallback_screen_dpi) and positive(mode.default_sprite_dpi),
+        };
+    }
+
+    fn positive(value: f32) bool {
+        return std.math.isFinite(value) and value > 0;
+    }
 };
 
 pub const Document = struct {
@@ -417,6 +474,7 @@ pub const Document = struct {
     extends: ?[]const u8 = null,
     /// Canvas dimensions in reference pixels when specified by the project.
     canvas: ?[2]f32 = null,
+    scaler: CanvasScaler = .letterbox,
     /// Asset directory relative to the bake project root.
     asset_root: []const u8 = ".",
     /// Document's top node.
@@ -441,7 +499,7 @@ pub fn propertyType(prop: Property) std.meta.Tag(Value) {
         .anchor => .anchor,
         .pivot, .padding => .pair,
         .layout => .layout,
-        .ignore_layout, .visible, .clip => .boolean,
+        .ignore_layout, .visible, .clip, .ignore_safe_area => .boolean,
         .alpha => .byte,
         .tex, .tint, .style => .string,
         .state => .state,
@@ -478,6 +536,7 @@ pub fn property(node: Node, prop: Property) ?Value {
         .ignore_layout => .{ .boolean = node.ignore_layout },
         .visible => .{ .boolean = node.visible },
         .clip => .{ .boolean = node.clip },
+        .ignore_safe_area => .{ .boolean = node.ignore_safe_area },
         .alpha => .{ .byte = node.alpha },
         .tex => .{ .string = if (node.sprite) |s| s.tex else if (node.nine) |n| n.tex else return null },
         .region => .{ .region = if (node.sprite) |s| s.region else if (node.nine) |n| n.region else return null },

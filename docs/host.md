@@ -43,13 +43,26 @@ Android pump wait plus the shell's 16 ms delay). Handle
 and submission failures return errors with details in `SDL_GetError()`. A failed GPU device ends the example.
 
 `ctx.metrics` holds window coordinates, drawable pixels, display scale and pixel density. Pass
-`ctx.metrics.apply(&tree)` to `ui.layout.ensure` to apply drawable-pixel safe insets to the UI root. Refresh
-drawable-sized targets on `.resized`. Pointer positions are drawable pixels. The shell tracks one active
-mouse or finger and passes its gestures through `ui_policy.input.Tracker`. A game can hit-test a press and set
+`ctx.metrics.apply(&tree)` to `ui.layout.ensure` for the screen's declared scaler and drawable-pixel
+safe insets. `ctx.metrics.applyWithScaler(&tree, scaler)` gives a host override precedence over the
+document. See [Canvas scaler](ui-stack.md#canvas-scaler) for sizing and full-bleed layers.
+Refresh drawable-sized targets on `.resized`. Pointer positions are drawable pixels.
+The shell tracks one active mouse or finger and passes its gestures through `ui_policy.input.Tracker`.
+A game can hit-test a press and set
 `ctx.pointer.handled`. If the input policy configures a hold time, `.long_press` fires once during the hold.
 SDL back-key presses become `.back`. Call `ctx.startText(area, cursor)` and `ctx.stopText()`
 for a field. The optional IME area uses SDL window coordinates. Committed text and preedit ranges arrive as
 `.text` and `.editing`. Event slices and raw SDL events are valid only during the callback.
+
+For physical sizing, `Metrics.screen_dpi` accepts a calibrated drawable DPI supplied by the platform
+integration. Set it on a copy of the current metrics before calling `apply`, or supply
+`View.screen_dpi` directly each time the view is rebuilt. SDL's portable window metrics give a scale
+estimate. GabKit multiplies `SDL_GetWindowDisplayScale` by 160 on Android (the Android density baseline), 163 on iOS (the iPhone
+point-density baseline), and 96 on desktop (the logical DPI baseline). SDL already combines window
+pixel density and display content scale, so multiplying by `pixel_density` again would count it twice.
+These estimates follow platform UI scaling and can differ from panel DPI, for example on iPads or
+desktops with a custom scaling preference. A missing SDL scale leaves DPI unset so that the document's
+`fallback_screen_dpi` applies.
 
 ## Crash reports
 
@@ -307,6 +320,8 @@ requires sampled R8 arrays and RGBA8 color targets. macOS uses Metal and the MSL
 frame latency. Both tools load the shaped text catalog from `<file.uib>.fonts.zon`, emitted by
 `ui-bake --fonts`. The font asset root is the directory relative to which the catalog names its font
 files. Pass `--mode bitmap` or `--mode sdf` to override the catalog's glyph modes in a screenshot.
+Use `--scaler expand` or `--scaler match:0.5` to override the document scaler and `--safe L,T,R,B`
+to set safe insets in drawable pixels.
 Set `VK_DRIVER_FILES` to select a local Vulkan ICD. `zig build sdf-shot -- <out.png>` renders the outline
 and shadow fixture. The portrait example takes a Forge `.uib`, its image asset base, the font asset
 root and an optional snapshot path. Drag or wheel-scroll and tap to highlight the hit node.

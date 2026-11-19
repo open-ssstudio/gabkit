@@ -44,17 +44,51 @@ pub fn ensure(t: *Tree, view: Tree.View) Error!bool {
 
 pub fn full(t: *Tree, view: Tree.View) Error!void {
     t.laid_out = false;
-    for (view.reference ++ view.pixels ++ .{view.zoom}) |v| {
+    const scaler = view.scaler orelse t.document.scaler;
+    if (!scaler.valid()) return error.InvalidView;
+    for (view.pixels ++ .{view.zoom}) |v| {
         if (!std.math.isFinite(v) or v <= 0) return error.InvalidView;
     }
     for (view.safe) |v| {
         if (!std.math.isFinite(v) or v < 0) return error.InvalidView;
     }
-    const scale = @min(view.pixels[0] / view.reference[0], view.pixels[1] / view.reference[1]) * view.zoom;
+    if (scaler == .letterbox or (scaler == .scale_with_screen_size and scaler.scale_with_screen_size.reference_resolution == null)) {
+        for (view.reference) |v| {
+            if (!std.math.isFinite(v) or v <= 0) return error.InvalidView;
+        }
+    }
+    var reference = view.reference;
+    var sprite_unit_scale: f64 = 1;
+    const scale: f32 = if (scaler == .letterbox)
+        @min(view.pixels[0] / reference[0], view.pixels[1] / reference[1]) * view.zoom
+    else blk: {
+        const base: f64 = switch (scaler) {
+            .letterbox => unreachable,
+            .constant_pixel_size => |mode| mode.scale_factor,
+            .scale_with_screen_size => |mode| matchScale(view.pixels, mode.reference_resolution orelse reference, mode.screen_match_mode, mode.match),
+            .constant_physical_size => |mode| physical: {
+                const units = mode.physical_unit.unitsPerInch();
+                const dpi = view.screen_dpi orelse mode.fallback_screen_dpi;
+                sprite_unit_scale = units / mode.default_sprite_dpi;
+                break :physical if (dpi >= 1 and dpi <= 10_000)
+                    @as(f64, dpi) / units
+                else
+                    @as(f64, mode.fallback_screen_dpi) / units;
+            },
+        };
+        for (&reference, view.pixels) |*extent, pixels| {
+            extent.* = @floatCast(@as(f64, pixels) / base);
+            if (!std.math.isFinite(extent.*) or extent.* <= 0) return error.InvalidView;
+        }
+        break :blk @floatCast(base * view.zoom);
+    };
     if (!std.math.isFinite(scale) or scale <= 0) return error.InvalidView;
     const changed_text_view = scale != t.scale or t.view == null or t.view.?.textDirection() != view.textDirection();
     t.view = view;
     t.scale = scale;
+    t.reference = reference;
+    t.letterboxed = scaler == .letterbox;
+    t.sprite_unit_scale = sprite_unit_scale;
     for (t.nodes) |*n| {
         n.measure_dirty = true;
         n.arrange_dirty = true;
@@ -67,6 +101,19 @@ pub fn full(t: *Tree, view: Tree.View) Error!void {
     try root(t, view);
     try updateInk(t, 0);
     finish(t);
+}
+
+fn matchScale(pixels: Vec, reference: Vec, mode: schema.CanvasScaler.ScreenMatchMode, match: f32) f64 {
+    const x = @as(f64, pixels[0]) / reference[0];
+    const y = @as(f64, pixels[1]) / reference[1];
+    return switch (mode) {
+        .expand => @min(x, y),
+        .shrink => @max(x, y),
+        .match_width_or_height => if (match == 0 or x == y) x else if (match == 1) y else scaled: {
+            const log_x = @log2(x);
+            break :scaled @exp2(log_x + (@log2(y) - log_x) * match);
+        },
+    };
 }
 
 fn finish(t: *Tree) void {
@@ -93,12 +140,25 @@ fn deferHidden(t: *Tree, start: Index) bool {
 }
 
 pub fn origin(t: *const Tree) Vec {
+    if (!t.letterboxed) return .{ 0, 0 };
     const view = t.view.?;
     const base_scale = t.scale / view.zoom;
     return .{
         @max(0, (view.pixels[0] - view.reference[0] * base_scale) / 2),
         @max(0, (view.pixels[1] - view.reference[1] * base_scale) / 2),
     };
+}
+
+/// Transform a canvas point before paint transforms or edge snapping. Layout must be current.
+pub fn canvasToDevice(t: *const Tree, point: Vec) Vec {
+    const offset = origin(t);
+    return .{ point[0] * t.scale + offset[0], point[1] * t.scale + offset[1] };
+}
+
+/// Convert drawable-pixel input to canvas units, including points in the margins. Layout must be current.
+pub fn deviceToCanvas(t: *const Tree, point: Vec) Vec {
+    const offset = origin(t);
+    return .{ (point[0] - offset[0]) / t.scale, (point[1] - offset[1]) / t.scale };
 }
 
 fn root(t: *Tree, view: Tree.View) Error!void {
@@ -110,8 +170,8 @@ fn root(t: *Tree, view: Tree.View) Error!void {
     const left = safe[0];
     const top = safe[1];
     var key: Constraint = .{ .available = .{
-        @max(0, view.reference[0] - left - safe[2]),
-        @max(0, view.reference[1] - top - safe[3]),
+        @max(0, t.reference[0] - left - safe[2]),
+        @max(0, t.reference[1] - top - safe[3]),
     } };
     if (t.nodes[0].p.anchor == .stretch) key.forced = .{ key.available[0], key.available[1] };
     const size = try measure(t, 0, key);
@@ -155,9 +215,15 @@ fn weight(size: schema.AxisSize) f64 {
 
 fn aspectSize(t: *const Tree, n: *const Node, mode: schema.AxisSize, i: usize, other: f32) f32 {
     if (mode == .aspect) return other * mode.aspect;
-    const extent = textureExtent(t, n) orelse return 64 * mode.texture_aspect;
-    const scale = if (extent[1 - i] == 0) 1 else other / extent[1 - i];
-    return extent[i] * scale * mode.texture_aspect;
+    const extent = textureExtent(t, n) orelse return textureSize(t, 64, mode.texture_aspect, 1);
+    if (extent[1 - i] == 0) return textureSize(t, extent[i], mode.texture_aspect, 1);
+    // The DPI conversion cancels in the ratio. The other axis is already in canvas units.
+    return extent[i] * (other / extent[1 - i]) * mode.texture_aspect;
+}
+
+fn textureSize(t: *const Tree, pixels: f32, multiplier: f32, divisor: f32) f32 {
+    if (t.sprite_unit_scale == 1) return pixels * multiplier / divisor;
+    return @floatCast(@as(f64, pixels) * multiplier / divisor * t.sprite_unit_scale);
 }
 
 fn textureExtent(t: *const Tree, n: *const Node) ?Vec {
@@ -191,7 +257,7 @@ fn measure(t: *Tree, id: Index, key: Constraint) Error!Vec {
             .px => |v| v,
             .percent => |p| if (key.definite[i]) key.available[i] * (p / 100) else 0,
             .parent => |extra| if (key.definite[i]) key.available[i] + extra else 0,
-            .texture => |p| (textureExtent(t, n) orelse Vec{ 64, 64 })[i] * p / 100,
+            .texture => |p| textureSize(t, (textureExtent(t, n) orelse Vec{ 64, 64 })[i], p, 100),
             .fill, .fill_weight => if (key.definite[i]) key.available[i] else 0,
             .fit, .aspect, .texture_aspect => 0,
         });
@@ -269,18 +335,21 @@ fn stackKey(parent: *const Node, n: *const Node, key: Constraint) Constraint {
         .free => null,
         .row, .column => |stack| stack,
     };
-    if (stack == null or (n.p.ignore_layout and !stack.?.gum_positions)) {
-        if (n.p.anchor == .stretch) {
-            for (0..2) |i| {
-                if (key.definite[i]) result.forced[i] = key.available[i];
-            }
-        }
-        return result;
-    }
+    if (stack == null or (n.p.ignore_layout and !stack.?.gum_positions)) return freeKey(n, key);
     const main: usize = if (parent.p.layout == .row) 0 else 1;
     result.forced[main] = n.allocation;
     if (stack.?.align_cross == .stretch and key.definite[1 - main])
         result.forced[1 - main] = key.available[1 - main];
+    return result;
+}
+
+fn freeKey(n: *const Node, key: Constraint) Constraint {
+    var result = key;
+    if (n.p.anchor == .stretch) {
+        for (0..2) |i| {
+            if (key.definite[i]) result.forced[i] = key.available[i];
+        }
+    }
     return result;
 }
 
@@ -314,7 +383,7 @@ fn measureChildren(t: *Tree, n: *Node, key: Constraint) Error!Vec {
     if (n.p.layout == .free) {
         while (child) |id| : (child = t.nodes[id].next) {
             const c = &t.nodes[id];
-            if (!c.p.visible or c.p.ignore_layout) continue;
+            if (!c.p.visible or t.ignoresSafeArea(c) or c.p.ignore_layout) continue;
             const use = [2]bool{
                 !key.definite[0] and contributes(c, 0),
                 !key.definite[1] and contributes(c, 1),
@@ -341,7 +410,7 @@ fn measureChildren(t: *Tree, n: *Node, key: Constraint) Error!Vec {
     while (child) |id| : (child = t.nodes[id].next) {
         const c = &t.nodes[id];
         c.allocation = null;
-        if (!c.p.visible or (c.p.ignore_layout and !(stack.gum_positions and key.definite[main]))) continue;
+        if (!c.p.visible or t.ignoresSafeArea(c) or (c.p.ignore_layout and !(stack.gum_positions and key.definite[main]))) continue;
         count += 1;
         const mode = axes(c)[main];
         const w = weight(mode);
@@ -388,7 +457,7 @@ fn measureChildren(t: *Tree, n: *Node, key: Constraint) Error!Vec {
             child = n.first;
             while (child) |id| : (child = t.nodes[id].next) {
                 const c = &t.nodes[id];
-                if (!c.p.visible) continue;
+                if (!c.p.visible or t.ignoresSafeArea(c)) continue;
                 const w = weight(axes(c)[main]);
                 if (w != 0) c.allocation = clamp(c, main, room * @as(f32, @floatCast(w / total_weight)));
             }
@@ -413,7 +482,7 @@ fn measureChildren(t: *Tree, n: *Node, key: Constraint) Error!Vec {
         child = n.first;
         while (child) |id| : (child = t.nodes[id].next) {
             const c = &t.nodes[id];
-            if (!c.p.visible or c.p.ignore_layout) continue;
+            if (!c.p.visible or t.ignoresSafeArea(c) or c.p.ignore_layout) continue;
             c.allocation = clamp(c, main, c.measured[main] + extra);
             const size = try measure(t, id, stackKey(n, c, key));
             required[main] += size[main];
@@ -432,7 +501,7 @@ fn stretchShare(t: *const Tree, n: *const Node, main: usize, spare: f32, count: 
         var child = n.first;
         while (child) |id| : (child = t.nodes[id].next) {
             const c = &t.nodes[id];
-            if (!c.p.visible or c.p.ignore_layout) continue;
+            if (!c.p.visible or t.ignoresSafeArea(c) or c.p.ignore_layout) continue;
             const capacity = @as(f64, limits(c, main)[1]) - c.measured[main];
             if (capacity < level) {
                 capped += capacity;
@@ -456,7 +525,7 @@ fn allocateFill(t: *Tree, n: *const Node, main: usize, available: f32, total_wei
         var child = n.first;
         while (child) |id| : (child = t.nodes[id].next) {
             const c = &t.nodes[id];
-            if (!c.p.visible or c.p.ignore_layout or c.allocation != null) continue;
+            if (!c.p.visible or t.ignoresSafeArea(c) or c.p.ignore_layout or c.allocation != null) continue;
             const w = weight(axes(c)[main]);
             if (w == 0) continue;
             const bounds = limits(c, main);
@@ -467,7 +536,7 @@ fn allocateFill(t: *Tree, n: *const Node, main: usize, available: f32, total_wei
         child = n.first;
         while (child) |id| : (child = t.nodes[id].next) {
             const c = &t.nodes[id];
-            if (!c.p.visible or c.p.ignore_layout or c.allocation != null) continue;
+            if (!c.p.visible or t.ignoresSafeArea(c) or c.p.ignore_layout or c.allocation != null) continue;
             const w = weight(axes(c)[main]);
             if (w == 0) continue;
             const bounds = limits(c, main);
@@ -486,7 +555,7 @@ fn allocateFill(t: *Tree, n: *const Node, main: usize, available: f32, total_wei
         child = n.first;
         while (child) |id| : (child = t.nodes[id].next) {
             const c = &t.nodes[id];
-            if (c.p.visible and !c.p.ignore_layout and c.allocation == null) weights += weight(axes(c)[main]);
+            if (c.p.visible and !t.ignoresSafeArea(c) and !c.p.ignore_layout and c.allocation == null) weights += weight(axes(c)[main]);
         }
     }
 }
@@ -564,22 +633,32 @@ fn arrange(t: *Tree, id: Index, rect: draw.Rect, key: Constraint) Error!void {
             var count: usize = 0;
             var child = n.first;
             while (child) |i| : (child = t.nodes[i].next) {
-                if (t.nodes[i].p.visible and !t.nodes[i].p.ignore_layout) count += 1;
+                if (t.nodes[i].p.visible and !t.ignoresSafeArea(&t.nodes[i]) and !t.nodes[i].p.ignore_layout) count += 1;
             }
             if (count > 1) gap += spare / @as(f32, @floatFromInt(count - 1));
         }
     }
     var child = n.first;
     var previous_edge: ?f32 = null;
+    var first_in_flow = true;
     while (child) |i| : (child = t.nodes[i].next) {
         const c = &t.nodes[i];
+        if (t.ignoresSafeArea(c)) {
+            if (!c.p.visible) continue;
+            const canvas_key = freeKey(c, .{ .available = t.reference });
+            const size = try measure(t, i, canvas_key);
+            try arrange(t, i, placed(c, .{ 0, 0 }, t.reference, size, rtl), canvas_key);
+            continue;
+        }
+        const first = first_in_flow;
+        first_in_flow = false;
         if (!c.p.visible) continue;
         const ckey = stackKey(n, c, child_key);
         const size = try measure(t, i, ckey);
         var dst: draw.Rect = undefined;
         if (stack.gum_positions) {
             var anchor = points(c.p.anchor);
-            if (i != n.first.?) anchor[main] = 0;
+            if (!first) anchor[main] = 0;
             var pos: Vec = undefined;
             for (0..2) |axis| {
                 pos[axis] = positionOnAxis(c, axis, anchor[axis], available[axis], size[axis]);
@@ -609,6 +688,7 @@ fn arrange(t: *Tree, id: Index, rect: draw.Rect, key: Constraint) Error!void {
 fn updateInk(t: *Tree, id: Index) Error!void {
     const n = &t.nodes[id];
     if (!n.ink_dirty) return;
+    if (id == 0) t.has_safe_area_bleed = false;
     if (n.p.visible) {
         if (n.text_dirty) try prepareText(t, n);
         var ink = n.own_ink;
@@ -617,7 +697,11 @@ fn updateInk(t: *Tree, id: Index) Error!void {
             const c = &t.nodes[i];
             try updateInk(t, i);
             // The scissor bounds descendants. The node's own commands precede it.
-            if (c.p.visible and !n.p.clip) ink.include(c.subtree_ink.transform((paint.Paint{}).compose(c, t.view.?.rtl)));
+            if (c.p.visible) {
+                const bleed = t.ignoresSafeArea(c);
+                if (bleed) t.has_safe_area_bleed = true;
+                if (bleed or !n.p.clip) ink.include(c.subtree_ink.transform((paint.Paint{}).compose(c, t.view.?.rtl)));
+            }
         }
         n.subtree_ink = ink;
     }
