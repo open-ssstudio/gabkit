@@ -33,6 +33,12 @@ pub fn build(b: *std.Build) void {
     audio_tests.root_source_file = b.path("src/audio.zig");
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = audio_tests })).step);
 
+    const tsan_audio = b.allocator.create(std.Build.Module) catch @panic("out of memory");
+    tsan_audio.init(b, .{ .existing = audio_tests });
+    tsan_audio.sanitize_thread = true;
+    const tsan_tests = b.addTest(.{ .root_module = tsan_audio, .filters = &.{"threaded callback"} });
+    b.step("test-audio-tsan", "Run the threaded audio test with ThreadSanitizer").dependOn(&b.addRunArtifact(tsan_tests).step);
+
     const gabkit = b.dependency("gabkit", .{ .target = target, .optimize = debug.host.optimize.? });
     const shake_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = gabkit.path("src/ui_policy/shake_test.zig"),

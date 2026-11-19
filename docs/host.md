@@ -106,31 +106,45 @@ are outside the automated test. The GPU portion skips if a Vulkan or Metal devic
 
 ## Audio
 
-`host.audio.Mixer` opens one SDL playback stream, initially paused. During loading, use `loadWav`
-for WAV bytes or `loadPcm` with an SDL source format and interleaved mono or stereo PCM. Both copy
-and convert to 48 kHz stereo f32. A game can pass synthesized 22.05 kHz mono f32 samples directly
-using `std.mem.sliceAsBytes`. Clip IDs stay valid until mixer teardown and each clip selects a bus.
-Size the clip, voice and bus pools when opening the mixer.
+`host.audio.Mixer.init` returns an allocator-owned mixer at a stable address and opens one initially paused SDL
+playback stream. Size the clip, voice and bus pools at initialization. Call its methods from a single game
+thread. `loadWav` takes WAV bytes and `loadPcm` takes an SDL source format and interleaved mono or stereo PCM. Both copy and convert to 48 kHz stereo f32. A game
+can pass synthesized 22.05 kHz mono f32 with `std.mem.sliceAsBytes`. Loading can run during playback. The
+mixer publishes each clip with a release store to its clip count. The audio thread acquires that count and
+reads published clips as immutable data. Clip IDs stay valid until `deinit`, which closes the SDL stream
+and waits for its callback before releasing memory.
 
-Call `mixer.@"resume"()` to start, issue `play` with a linear volume and a pitch ratio (1 is the original
-pitch), then call `pump` once per frame after submitting sounds and volume changes. The default cap is
-four voices per clip. At that cap, the mixer steals the oldest voice of that clip. At the global
-cap, it steals the oldest voice overall unless the clip cap already selected a voice. Master and bus
-gains take dB through `setMasterDb` and `setBusDb` (0 dB is unity, −80 dB is mute). Voices sum before
-the final output clamp.
+`play` accepts a clip ID, linear volume, pitch ratio (1 is the original pitch) and an optional `loop` flag.
+It returns a voice handle on enqueue, including while paused or before the first resume. `setVoice` changes
+volume and pitch, `stop` stops one voice, and `stopAll` stops the active voices. A finished or stolen handle
+is ignored. The default cap is four voices per clip. The mixer steals the oldest voice of that clip at its
+cap, or the oldest voice overall at the global cap. Audible stops and steals add a 3 ms linear fade using
+the voice's gain at the time of the command. A replacement voice fades in over the same interval.
+`setMasterDb` and `setBusDb` take gains in dB (0 dB is unity, −80 dB is mute). The mixer sums voices and
+fades, then hard-clamps the result to [−1, 1].
 
-Mixing runs on the game thread. SDL's playback thread consumes copied PCM without accessing game
-state. The queue holds up to 3,072 frames (64 ms) ahead of SDL's device buffers. This bounds how much
-queued audio can delay a new effect or gain change. A stall longer than the buffered audio can
-underrun. If the device period exceeds the queue, opening or pumping returns
-`error.AudioPeriodTooLarge`. The mixer prewarms SDL's copy queue and does not allocate while playing
-or pumping. SDL's device-format conversion can allocate scratch space while warming up or after a
-device-format change.
+The game thread submits commands through a 256-entry single-producer, single-consumer ring. A full ring
+drops the incoming command and increments the atomic `droppedCommands()` counter. `play` returns null on
+a drop and the other command methods return false. SDL's audio thread owns the voices, gains and scratch
+buffer. Its stream callback consumes one batch of commands in order, mixes the requested frames in
+1,024-frame chunks and submits them to SDL. It takes no GabKit locks and needs no per-frame call from the
+game. For an empty stream that needs resampling, the callback also supplies SDL 3.4's filter lookahead.
+SDL holds its own stream lock in the callback and uses it recursively for stream operations. Failed
+writes increment `failedWrites()`.
 
-The game calls `mixer.pause()` from its `.background` handler and `mixer.@"resume"()` from
-`.foreground`. Pausing discards queued audio, freezes voices at their mix cursors and rejects new
-plays with `error.Paused`. Call `deinit` during game teardown. SDL failures have diagnostic text
-in `SDL_GetError()`.
+The mixer prewarms the four 8 KiB chunks retained by SDL 3.4's copy queue. Game-thread commands and the
+mixer's callback use fixed storage. SDL can allocate for a device request that exceeds its retained queue
+chunks or for format conversion during warm-up or after a device change.
+
+On the built-in analog stereo output through PulseAudio on PipeWire, SDL reported a 48 kHz device and a
+768-frame period (16 ms). The probe sampled zero queued mixer frames during steady playback and after a
+120 ms game-thread stall. The final run delivered 22 postmix callbacks during the stall, with zero
+silent callbacks or failed writes. The queue measurement covers SDL's input stream. Device and server
+buffers contribute their own output latency.
+
+The game calls `mixer.pause()` from its `.background` handler and `mixer.@"resume"()` from `.foreground`.
+Pausing the SDL playback device preserves mixed data and freezes voices at their current mix cursors.
+Queued commands are handled by the callback on resume. SDL failures have diagnostic text in `SDL_GetError()`.
 
 ## Build and tools
 

@@ -1,4 +1,4 @@
-//! Preloaded effects mixed on the game thread into one SDL playback stream.
+//! Preloaded audio mixed on SDL’s playback thread.
 const std = @import("std");
 const sdl = @import("sdl");
 const dbToGain = @import("gk_ui_policy").audio.dbToVolume01;
@@ -7,10 +7,14 @@ const Allocator = std.mem.Allocator;
 pub const sample_rate = 48_000;
 const Frame = [2]f32;
 const spec: sdl.SDL_AudioSpec = .{ .format = sdl.SDL_AUDIO_F32, .channels = 2, .freq = sample_rate };
-const queue_frames = 3072;
-const warm_frames = 4096;
+const chunk_frames = 1024;
+const warm_chunks = 4;
+const resampler_lookahead = 7;
+const fade_frames = sample_rate * 3 / 1000;
+const command_capacity = 256;
 
 pub const ClipId = enum(usize) { _ };
+pub const VoiceHandle = enum(u64) { _ };
 pub const Options = struct {
     clips: usize,
     voices: usize,
@@ -20,10 +24,22 @@ pub const ClipOptions = struct {
     bus: usize = 0,
     max_voices: usize = 4,
 };
-pub const PlayOptions = struct {
+pub const VoiceParams = struct {
     volume: f32 = 1,
     /// Playback rate ratio. 1 is original pitch and 2 is one octave higher.
     pitch: f32 = 1,
+
+    fn validate(self: VoiceParams) error{InvalidVoice}!VoiceParams {
+        if (!std.math.isFinite(self.pitch) or self.pitch <= 0 or !std.math.isFinite(self.volume))
+            return error.InvalidVoice;
+        return .{ .volume = std.math.clamp(self.volume, 0, 1), .pitch = self.pitch };
+    }
+};
+
+pub const PlayOptions = struct {
+    volume: f32 = 1,
+    pitch: f32 = 1,
+    loop: bool = false,
 };
 
 const Clip = struct {
@@ -32,19 +48,79 @@ const Clip = struct {
 };
 
 const Voice = struct {
+    handle: VoiceHandle,
     clip: ClipId,
+    params: VoiceParams,
+    loop: bool,
     position: f64 = 0,
-    volume: f32,
-    pitch: f32,
+    started: bool = false,
+    fade_in: usize = 0,
+
+    fn fadeInGain(self: Voice) f32 {
+        return @as(f32, @floatFromInt(fade_frames - 1 - self.fade_in)) / (fade_frames - 1);
+    }
+
+    fn sample(self: *Voice, frames: []const Frame) Frame {
+        const end: f64 = @floatFromInt(frames.len);
+        const index: usize = @intFromFloat(@min(self.position, end - 1));
+        const next = if (self.loop and index + 1 == frames.len) 0 else @min(index + 1, frames.len - 1);
+        const frac: f32 = @floatCast(@min(self.position - @as(f64, @floatFromInt(index)), 1));
+        self.position += self.params.pitch;
+        if (self.loop and self.position >= end) self.position = @mod(self.position, end);
+        return .{
+            frames[index][0] + (frames[next][0] - frames[index][0]) * frac,
+            frames[index][1] + (frames[next][1] - frames[index][1]) * frac,
+        };
+    }
+};
+
+const Command = union(enum) {
+    play: Voice,
+    stop: VoiceHandle,
+    stop_all,
+    set_voice: struct { handle: VoiceHandle, params: VoiceParams },
+    bus_gain: struct { bus: usize, gain: f32 },
+    master_gain: f32,
+};
+
+const Commands = struct {
+    entries: [command_capacity]Command = undefined,
+    read: std.atomic.Value(usize) = .init(0),
+    write: std.atomic.Value(usize) = .init(0),
+    dropped: std.atomic.Value(usize) = .init(0),
+
+    fn push(self: *Commands, command: Command) bool {
+        const write = self.write.load(.monotonic);
+        if (write -% self.read.load(.acquire) == command_capacity) {
+            _ = self.dropped.fetchAdd(1, .monotonic);
+            return false;
+        }
+        self.entries[write % command_capacity] = command;
+        self.write.store(write +% 1, .release);
+        return true;
+    }
+
+    // The consumer takes one write snapshot per callback, bounding the work
+    // even if the producer refills slots while commands are being handled.
+    fn pop(self: *Commands, limit: usize) ?Command {
+        const read = self.read.load(.monotonic);
+        if (read == limit) return null;
+        const command = self.entries[read % command_capacity];
+        self.read.store(read +% 1, .release);
+        return command;
+    }
 };
 
 const Core = struct {
     voices: std.ArrayList(Voice),
     clips: []Clip,
-    clip_count: usize = 0,
+    clip_count: std.atomic.Value(usize) = .init(0),
     buses: []f32,
     master: f32 = 1,
-    paused: bool = true,
+    // Accumulate fades into these future frames so repeated steals can
+    // preserve every audible tail with fixed memory.
+    tails: [fade_frames]Frame = @splat(.{ 0, 0 }),
+    tail_cursor: usize = 0,
 
     fn init(allocator: Allocator, options: Options) !Core {
         if (options.voices == 0 or options.clips == 0 or options.buses == 0) return error.InvalidCapacity;
@@ -58,57 +134,109 @@ const Core = struct {
     }
 
     fn deinit(self: *Core, allocator: Allocator) void {
-        for (self.clips[0..self.clip_count]) |clip| allocator.free(clip.frames);
+        for (self.clips[0..self.clip_count.load(.monotonic)]) |clip| allocator.free(clip.frames);
         allocator.free(self.clips);
         allocator.free(self.buses);
         self.voices.deinit(allocator);
     }
 
-    fn play(self: *Core, id: ClipId, options: PlayOptions) !void {
-        if (@backingInt(id) >= self.clip_count) return error.UnknownClip;
-        if (!std.math.isFinite(options.pitch) or options.pitch <= 0 or
-            !std.math.isFinite(options.volume)) return error.InvalidVoice;
-        if (self.paused) return error.Paused;
+    // Single producer. Published clips stay immutable until the audio
+    // device has closed and its callback has returned.
+    fn publishClip(self: *Core, clip: Clip) ClipId {
+        const index = self.clip_count.load(.monotonic);
+        self.clips[index] = clip;
+        self.clip_count.store(index + 1, .release);
+        return @fromBackingInt(index);
+    }
 
+    fn apply(self: *Core, command: Command, clip_count: usize) void {
+        switch (command) {
+            .play => |voice| {
+                std.debug.assert(@backingInt(voice.clip) < clip_count);
+                self.play(voice);
+            },
+            .stop => |handle| {
+                for (self.voices.items, 0..) |voice, i| {
+                    if (voice.handle != handle) continue;
+                    self.fade(self.voices.orderedRemove(i));
+                    break;
+                }
+            },
+            .stop_all => {
+                for (self.voices.items) |voice| self.fade(voice);
+                self.voices.clearRetainingCapacity();
+            },
+            .set_voice => |update| {
+                for (self.voices.items) |*voice| {
+                    if (voice.handle != update.handle) continue;
+                    voice.params = update.params;
+                    break;
+                }
+            },
+            .bus_gain => |change| self.buses[change.bus] = change.gain,
+            .master_gain => |gain| self.master = gain,
+        }
+    }
+
+    fn play(self: *Core, voice: Voice) void {
         var matches: usize = 0;
         var oldest: usize = 0;
-        for (self.voices.items, 0..) |voice, i| {
-            if (voice.clip != id) continue;
+        for (self.voices.items, 0..) |live, i| {
+            if (live.clip != voice.clip) continue;
             if (matches == 0) oldest = i;
             matches += 1;
         }
-        if (matches == self.clips[@backingInt(id)].options.max_voices) {
-            _ = self.voices.orderedRemove(oldest);
-        } else if (self.voices.items.len == self.voices.capacity) {
-            _ = self.voices.orderedRemove(0);
+        const steal: ?usize = if (matches == self.clips[@backingInt(voice.clip)].options.max_voices)
+            oldest
+        else if (self.voices.items.len == self.voices.capacity)
+            0
+        else
+            null;
+
+        var incoming = voice;
+        if (steal) |index| {
+            const outgoing = self.voices.orderedRemove(index);
+            incoming.fade_in = if (outgoing.started) fade_frames - 1 else outgoing.fade_in;
+            self.fade(outgoing);
         }
-        self.voices.appendAssumeCapacity(.{
-            .clip = id,
-            .volume = std.math.clamp(options.volume, 0, 1),
-            .pitch = options.pitch,
-        });
+        self.voices.appendAssumeCapacity(incoming);
+    }
+
+    fn fade(self: *Core, original: Voice) void {
+        if (!original.started) return;
+        var voice = original;
+        const clip = self.clips[@backingInt(voice.clip)];
+        const gain = voice.params.volume * self.buses[clip.options.bus] * self.master * voice.fadeInGain();
+        for (0..fade_frames) |i| {
+            const frame = &self.tails[(self.tail_cursor + i) % fade_frames];
+            const weight = gain * @as(f32, @floatFromInt(fade_frames - 1 - i)) / (fade_frames - 1);
+            const sample = voice.sample(clip.frames);
+            inline for (0..2) |ch| frame[ch] += sample[ch] * weight;
+        }
     }
 
     fn mix(self: *Core, output: []Frame) void {
-        @memset(output, .{ 0, 0 });
-        if (self.paused) return;
+        for (output) |*frame| {
+            frame.* = self.tails[self.tail_cursor];
+            self.tails[self.tail_cursor] = .{ 0, 0 };
+            self.tail_cursor = (self.tail_cursor + 1) % fade_frames;
+        }
 
         var live: usize = 0;
         for (self.voices.items) |original| {
             var voice = original;
             const clip = self.clips[@backingInt(voice.clip)];
             const end: f64 = @floatFromInt(clip.frames.len);
-            const gain = voice.volume * self.buses[clip.options.bus] * self.master;
+            const gain = voice.params.volume * self.buses[clip.options.bus] * self.master;
             for (output) |*frame| {
                 if (voice.position >= end) break;
-                const index: usize = @intFromFloat(voice.position);
-                const from = clip.frames[index];
-                const to = clip.frames[@min(index + 1, clip.frames.len - 1)];
-                const frac: f32 = @floatCast(voice.position - @as(f64, @floatFromInt(index)));
-                inline for (0..2) |ch| frame[ch] += (from[ch] + (to[ch] - from[ch]) * frac) * gain;
-                voice.position += voice.pitch;
+                const sample = voice.sample(clip.frames);
+                const effective_gain = if (voice.fade_in == 0) gain else gain * voice.fadeInGain();
+                voice.fade_in -|= 1;
+                inline for (0..2) |ch| frame[ch] += sample[ch] * effective_gain;
             }
             if (voice.position < end) {
+                voice.started = voice.started or output.len != 0;
                 self.voices.items[live] = voice;
                 live += 1;
             }
@@ -120,41 +248,47 @@ const Core = struct {
     }
 };
 
-/// All methods run on the game thread. Initialize and load clips before calling resume.
+/// The mixer has a stable address until deinit. Call its methods on one game thread.
 pub const Mixer = struct {
     allocator: Allocator,
     stream: *sdl.SDL_AudioStream,
     core: Core,
-    scratch: [queue_frames]Frame = undefined,
+    commands: Commands = .{},
+    next_handle: u64 = 0,
+    scratch: [chunk_frames]Frame = undefined,
+    failed_writes: std.atomic.Value(usize) = .init(0),
 
-    pub fn init(allocator: Allocator, options: Options) !Mixer {
-        var core = try Core.init(allocator, options);
-        errdefer core.deinit(allocator);
+    pub fn init(allocator: Allocator, options: Options) !*Mixer {
+        const self = try allocator.create(Mixer);
+        errdefer allocator.destroy(self);
+        self.* = .{ .allocator = allocator, .core = try Core.init(allocator, options), .stream = undefined };
+        errdefer self.core.deinit(allocator);
         if (!sdl.SDL_InitSubSystem(sdl.SDL_INIT_AUDIO)) return error.AudioInit;
         errdefer sdl.SDL_QuitSubSystem(sdl.SDL_INIT_AUDIO);
-        const stream = sdl.SDL_OpenAudioDeviceStream(sdl.SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, null, null) orelse
+        const stream = sdl.SDL_OpenAudioDeviceStream(sdl.SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, getCallback, self) orelse
             return error.AudioOpen;
         errdefer sdl.SDL_DestroyAudioStream(stream);
-        try checkDevicePeriod(stream);
 
-        // SDL 3.4 retains four 8 KiB copy-queue chunks. A 24 KiB queue can span four
-        // chunks when the read position is inside the head chunk.
-        const silence: [warm_frames]Frame = @splat(.{ 0, 0 });
-        if (!sdl.SDL_PutAudioStreamData(stream, &silence, @sizeOf(@TypeOf(silence))) or
-            !sdl.SDL_ClearAudioStream(stream)) return error.AudioQueue;
-        return .{ .allocator = allocator, .stream = stream, .core = core };
+        // SDL 3.4 retains four 8 KiB chunks in its copy-queue pool.
+        @memset(&self.scratch, .{ 0, 0 });
+        for (0..warm_chunks) |_| {
+            if (!putFrames(stream, &self.scratch)) return error.AudioQueue;
+        }
+        if (!sdl.SDL_ClearAudioStream(stream)) return error.AudioQueue;
+        self.stream = stream;
+        return self;
     }
 
     pub fn deinit(self: *Mixer) void {
         sdl.SDL_DestroyAudioStream(self.stream);
         sdl.SDL_QuitSubSystem(sdl.SDL_INIT_AUDIO);
         self.core.deinit(self.allocator);
-        self.* = undefined;
+        self.allocator.destroy(self);
     }
 
     /// Copies and converts interleaved PCM into mixer frames at load time.
     pub fn loadPcm(self: *Mixer, source: sdl.SDL_AudioSpec, bytes: []const u8, options: ClipOptions) !ClipId {
-        if (self.core.clip_count == self.core.clips.len) return error.ClipCapacity;
+        if (self.clipCount() == self.core.clips.len) return error.ClipCapacity;
         if (options.bus >= self.core.buses.len or options.max_voices == 0) return error.InvalidClip;
         if (source.freq <= 0 or (source.channels != 1 and source.channels != 2)) return error.InvalidPcm;
         const sample_bits: usize = switch (source.format) {
@@ -185,10 +319,7 @@ pub const Mixer = struct {
             for (frame) |*sample| sample.* = if (std.math.isFinite(sample.*)) std.math.clamp(sample.*, -1, 1) else 0;
         }
 
-        const id: ClipId = @fromBackingInt(@intCast(self.core.clip_count));
-        self.core.clips[self.core.clip_count] = .{ .frames = frames, .options = options };
-        self.core.clip_count += 1;
-        return id;
+        return self.core.publishClip(.{ .frames = frames, .options = options });
     }
 
     pub fn loadWav(self: *Mixer, bytes: []const u8, options: ClipOptions) !ClipId {
@@ -201,102 +332,142 @@ pub const Mixer = struct {
         return self.loadPcm(source, pcm[0..length], options);
     }
 
-    pub fn play(self: *Mixer, clip: ClipId, options: PlayOptions) !void {
-        try self.core.play(clip, options);
+    pub fn clipCount(self: *const Mixer) usize {
+        return self.core.clip_count.load(.acquire);
     }
 
-    pub fn setMasterDb(self: *Mixer, db: f32) void {
-        self.core.master = dbToGain(if (db > 0) 0 else db);
+    /// Returns null when the command ring is full.
+    pub fn play(self: *Mixer, clip: ClipId, options: PlayOptions) error{ UnknownClip, InvalidVoice }!?VoiceHandle {
+        if (@backingInt(clip) >= self.clipCount()) return error.UnknownClip;
+        const params = try (VoiceParams{ .volume = options.volume, .pitch = options.pitch }).validate();
+        const handle: VoiceHandle = @fromBackingInt(self.next_handle);
+        if (!self.commands.push(.{ .play = .{ .handle = handle, .clip = clip, .params = params, .loop = options.loop } }))
+            return null;
+        self.next_handle +%= 1;
+        return handle;
     }
 
-    pub fn setBusDb(self: *Mixer, bus: usize, db: f32) error{UnknownBus}!void {
+    /// Returns whether the command was queued. Finished or stolen handles are ignored.
+    pub fn stop(self: *Mixer, handle: VoiceHandle) bool {
+        return self.commands.push(.{ .stop = handle });
+    }
+
+    pub fn stopAll(self: *Mixer) bool {
+        return self.commands.push(.stop_all);
+    }
+
+    pub fn setVoice(self: *Mixer, handle: VoiceHandle, params: VoiceParams) error{InvalidVoice}!bool {
+        return self.commands.push(.{ .set_voice = .{ .handle = handle, .params = try params.validate() } });
+    }
+
+    pub fn setMasterDb(self: *Mixer, db: f32) bool {
+        return self.commands.push(.{ .master_gain = dbToGain(if (db > 0) 0 else db) });
+    }
+
+    pub fn setBusDb(self: *Mixer, bus: usize, db: f32) error{UnknownBus}!bool {
         if (bus >= self.core.buses.len) return error.UnknownBus;
-        self.core.buses[bus] = dbToGain(if (db > 0) 0 else db);
+        return self.commands.push(.{ .bus_gain = .{ .bus = bus, .gain = dbToGain(if (db > 0) 0 else db) } });
     }
 
-    /// Top up the bounded queue once per frame, after issuing play/volume changes.
-    pub fn pump(self: *Mixer) !void {
-        if (self.core.paused) return;
-        try checkDevicePeriod(self.stream);
-        const queued = sdl.SDL_GetAudioStreamQueued(self.stream);
-        if (queued < 0) return error.AudioQueue;
-        const frames = self.scratch[0..queue_frames -| (@as(usize, @intCast(queued)) / @sizeOf(Frame))];
-        if (frames.len == 0) return;
-        self.core.mix(frames);
-        const bytes = std.mem.sliceAsBytes(frames);
-        if (!sdl.SDL_PutAudioStreamData(self.stream, bytes.ptr, @intCast(bytes.len))) return error.AudioQueue;
+    pub fn droppedCommands(self: *const Mixer) usize {
+        return self.commands.dropped.load(.monotonic);
+    }
+
+    pub fn failedWrites(self: *const Mixer) usize {
+        return self.failed_writes.load(.monotonic);
     }
 
     pub fn pause(self: *Mixer) !void {
         if (!sdl.SDL_PauseAudioStreamDevice(self.stream)) return error.AudioPause;
-        self.core.paused = true;
-        if (!sdl.SDL_ClearAudioStream(self.stream)) return error.AudioQueue;
     }
 
     pub fn @"resume"(self: *Mixer) !void {
         if (!sdl.SDL_ResumeAudioStreamDevice(self.stream)) return error.AudioResume;
-        self.core.paused = false;
+    }
+
+    fn getCallback(userdata: ?*anyopaque, audio_stream: ?*sdl.SDL_AudioStream, additional_amount: c_int, _: c_int) callconv(.c) void {
+        const self: *Mixer = @ptrCast(@alignCast(userdata.?));
+        const stream = audio_stream.?;
+        var frames: usize = @intCast(@divTrunc(additional_amount, @sizeOf(Frame)));
+
+        // SDL 3.4's request from an empty queue omits the resampler's right
+        // lookahead. Once frames are queued, SDL accounts for it on later reads.
+        var destination: sdl.SDL_AudioSpec = undefined;
+        if (frames != 0 and sdl.SDL_GetAudioStreamFormat(stream, null, &destination) and
+            destination.freq != sample_rate and sdl.SDL_GetAudioStreamQueued(stream) == 0)
+        {
+            frames += resampler_lookahead;
+        }
+
+        self.render(frames, stream, putFrames);
+    }
+
+    fn render(self: *Mixer, frames: usize, sink: anytype, comptime put: fn (@TypeOf(sink), []const Frame) bool) void {
+        const limit = self.commands.write.load(.acquire);
+        const clip_count = self.clipCount();
+        while (self.commands.pop(limit)) |command| self.core.apply(command, clip_count);
+
+        var remaining = frames;
+        while (remaining > 0) {
+            const chunk = self.scratch[0..@min(remaining, chunk_frames)];
+            self.core.mix(chunk);
+            if (!put(sink, chunk)) {
+                _ = self.failed_writes.fetchAdd(1, .monotonic);
+                break;
+            }
+            remaining -= chunk.len;
+        }
+    }
+
+    fn putFrames(stream: *sdl.SDL_AudioStream, frames: []const Frame) bool {
+        return sdl.SDL_PutAudioStreamData(stream, frames.ptr, @intCast(frames.len * @sizeOf(Frame)));
     }
 };
 
-fn checkDevicePeriod(stream: *sdl.SDL_AudioStream) !void {
-    var device: sdl.SDL_AudioSpec = undefined;
-    var period: c_int = undefined;
-    if (!sdl.SDL_GetAudioDeviceFormat(sdl.SDL_GetAudioStreamDevice(stream), &device, &period))
-        return error.AudioDeviceFormat;
-    // Leave a few source frames for SDL's resampler lookahead and fractional frame rounding.
-    const usable_frames = queue_frames - @as(i64, if (device.freq == sample_rate) 0 else 16);
-    if (@as(i64, period) * sample_rate > usable_frames * device.freq) {
-        _ = sdl.SDL_SetError("Device period (%d frames at %d Hz) exceeds the mixer queue", period, device.freq);
-        return error.AudioPeriodTooLarge;
-    }
-}
-
 fn testClip(core: *Core, allocator: Allocator, frames: []const Frame, options: ClipOptions) !ClipId {
-    const id: ClipId = @fromBackingInt(@intCast(core.clip_count));
-    core.clips[core.clip_count] = .{ .frames = try allocator.dupe(Frame, frames), .options = options };
-    core.clip_count += 1;
-    return id;
+    return core.publishClip(.{ .frames = try allocator.dupe(Frame, frames), .options = options });
 }
 
-test "mixer copies at unity, interpolates at half rate, and freezes while paused" {
+fn testPlay(core: *Core, handle: u64, clip: ClipId, options: PlayOptions) void {
+    core.play(.{
+        .handle = @fromBackingInt(handle),
+        .clip = clip,
+        .params = .{ .volume = options.volume, .pitch = options.pitch },
+        .loop = options.loop,
+    });
+}
+
+test "mixer copies at unity and interpolates at half rate" {
     const allocator = std.testing.allocator;
     var core = try Core.init(allocator, .{ .voices = 1, .clips = 1 });
     defer core.deinit(allocator);
     const input = [_]Frame{ .{ 0.25, -0.5 }, .{ 0.75, 0.5 } };
     const clip = try testClip(&core, allocator, &input, .{});
-    var output: [3]Frame = undefined;
+    var output: [4]Frame = undefined;
 
-    core.paused = false;
-    try core.play(clip, .{});
-    core.mix(&output);
-    try std.testing.expectEqualSlices(Frame, &.{ input[0], input[1], .{ 0, 0 } }, &output);
+    testPlay(&core, 0, clip, .{});
+    core.mix(output[0..3]);
+    try std.testing.expectEqualSlices(Frame, &.{ input[0], input[1], .{ 0, 0 } }, output[0..3]);
     try std.testing.expectEqual(@as(usize, 0), core.voices.items.len);
 
-    try core.play(clip, .{ .pitch = 0.5 });
-    core.mix(output[0..1]);
-    core.paused = true;
+    testPlay(&core, 1, clip, .{ .pitch = 0.5 });
     core.mix(&output);
-    try std.testing.expectEqualSlices(Frame, &@as([3]Frame, @splat(.{ 0, 0 })), &output);
-    core.paused = false;
-    core.mix(&output);
-    try std.testing.expectEqualSlices(Frame, &.{ .{ 0.5, 0 }, input[1], input[1] }, &output);
+    try std.testing.expectEqualSlices(Frame, &.{ input[0], .{ 0.5, 0 }, input[1], input[1] }, &output);
 }
 
 test "mixer sums before clamping and applies voice, bus and master gains" {
     const allocator = std.testing.allocator;
     var core = try Core.init(allocator, .{ .voices = 2, .clips = 1, .buses = 2 });
     defer core.deinit(allocator);
-    core.paused = false;
     const clip = try testClip(&core, allocator, &.{.{ 0.75, -0.75 }}, .{ .bus = 1 });
     var output: [1]Frame = undefined;
-    try core.play(clip, .{});
-    try core.play(clip, .{});
+    testPlay(&core, 0, clip, .{});
+    testPlay(&core, 1, clip, .{});
     core.mix(&output);
     try std.testing.expectEqual(Frame{ 1, -1 }, output[0]);
     core.master = 0.5;
     core.buses[1] = 0.5;
-    try core.play(clip, .{ .volume = 0.5 });
+    testPlay(&core, 2, clip, .{ .volume = 0.5 });
     core.mix(&output);
     try std.testing.expectEqual(Frame{ 0.09375, -0.09375 }, output[0]);
 }
@@ -305,20 +476,164 @@ test "mixer steals the oldest matching voice at the clip cap and oldest overall 
     const allocator = std.testing.allocator;
     var core = try Core.init(allocator, .{ .voices = 3, .clips = 3 });
     defer core.deinit(allocator);
-    core.paused = false;
     const first = try testClip(&core, allocator, &.{.{ 0.125, 0 }}, .{});
     const repeated = try testClip(&core, allocator, &.{.{ 0.5, 0 }}, .{ .max_voices = 2 });
     const last = try testClip(&core, allocator, &.{.{ 0, 0.5 }}, .{});
-    try core.play(first, .{});
-    try core.play(repeated, .{ .volume = 0.25 });
-    try core.play(repeated, .{ .volume = 0.5 });
-    try core.play(repeated, .{ .volume = 0.75 });
+    testPlay(&core, 0, first, .{});
+    testPlay(&core, 1, repeated, .{ .volume = 0.25 });
+    testPlay(&core, 2, repeated, .{ .volume = 0.5 });
+    testPlay(&core, 3, repeated, .{ .volume = 0.75 });
     try std.testing.expectEqual(first, core.voices.items[0].clip);
-    try std.testing.expectEqual(@as(f32, 0.5), core.voices.items[1].volume);
-    try core.play(last, .{});
+    try std.testing.expectEqual(@as(f32, 0.5), core.voices.items[1].params.volume);
+    testPlay(&core, 4, last, .{});
     var output: [1]Frame = undefined;
     core.mix(&output);
     try std.testing.expectEqual(Frame{ 0.625, 0.5 }, output[0]);
+}
+
+test "loop interpolates across its seam and a handle updates the live voice" {
+    const allocator = std.testing.allocator;
+    var core = try Core.init(allocator, .{ .voices = 1, .clips = 1 });
+    defer core.deinit(allocator);
+    const clip = try testClip(&core, allocator, &.{ .{ 0.25, 0 }, .{ 0.75, 0 } }, .{});
+    testPlay(&core, 0, clip, .{ .pitch = 0.5, .loop = true });
+    var output: [5]Frame = undefined;
+    core.mix(&output);
+    try std.testing.expectEqualSlices(Frame, &.{ .{ 0.25, 0 }, .{ 0.5, 0 }, .{ 0.75, 0 }, .{ 0.5, 0 }, .{ 0.25, 0 } }, &output);
+    core.apply(.{ .set_voice = .{ .handle = @fromBackingInt(0), .params = .{ .pitch = 3, .volume = 0.5 } } }, 1);
+    core.mix(output[0..3]);
+    try std.testing.expectEqualSlices(Frame, &.{ .{ 0.25, 0 }, .{ 0.25, 0 }, .{ 0.25, 0 } }, output[0..3]);
+    try std.testing.expectEqual(@as(f64, 1.5), core.voices.items[0].position);
+}
+
+test "stolen and stopped voices fade over 3 ms and stale handles leave replacements alone" {
+    const allocator = std.testing.allocator;
+    var core = try Core.init(allocator, .{ .voices = 1, .clips = 1 });
+    defer core.deinit(allocator);
+    const clip = try testClip(&core, allocator, &.{.{ 0.25, -0.25 }}, .{});
+    testPlay(&core, 0, clip, .{ .loop = true });
+    var output: [fade_frames + 1]Frame = undefined;
+    core.mix(output[0..1]);
+
+    testPlay(&core, 1, clip, .{ .loop = true });
+    testPlay(&core, 2, clip, .{ .volume = 0.5, .loop = true });
+    core.apply(.{ .stop = @fromBackingInt(0) }, 1);
+    core.mix(&output);
+    try std.testing.expectEqual(Frame{ 0.25, -0.25 }, output[0]);
+    try std.testing.expect(output[1][0] < output[0][0]);
+    try std.testing.expect(output[1][0] > output[fade_frames - 1][0]);
+    try std.testing.expectEqual(Frame{ 0.125, -0.125 }, output[fade_frames - 1]);
+    try std.testing.expectEqual(Frame{ 0.125, -0.125 }, output[fade_frames]);
+
+    core.apply(.{ .stop = @fromBackingInt(2) }, 1);
+    testPlay(&core, 3, clip, .{ .loop = true });
+    core.apply(.stop_all, 1);
+    core.mix(&output);
+    try std.testing.expectEqual(Frame{ 0.125, -0.125 }, output[0]);
+    try std.testing.expect(output[1][0] < output[0][0]);
+    try std.testing.expectEqual(Frame{ 0, 0 }, output[fade_frames - 1]);
+    try std.testing.expectEqual(Frame{ 0, 0 }, output[fade_frames]);
+}
+
+test "command ring wraps in FIFO order and counts drops" {
+    var commands: Commands = .{
+        .read = .init(std.math.maxInt(usize) - 2),
+        .write = .init(std.math.maxInt(usize) - 2),
+    };
+    for (0..command_capacity) |i| {
+        try std.testing.expect(commands.push(.{ .stop = @fromBackingInt(i) }));
+    }
+    try std.testing.expect(!commands.push(.stop_all));
+    const limit = commands.write.load(.acquire);
+    try std.testing.expectEqual(@as(u64, 0), @backingInt(commands.pop(limit).?.stop));
+    try std.testing.expect(commands.push(.stop_all));
+    for (1..command_capacity) |i| {
+        try std.testing.expectEqual(@as(u64, i), @backingInt(commands.pop(limit).?.stop));
+    }
+    try std.testing.expectEqual(@as(?Command, null), commands.pop(limit));
+    try std.testing.expectEqual(Command.stop_all, commands.pop(commands.write.load(.acquire)).?);
+    try std.testing.expectEqual(@as(usize, 1), commands.dropped.load(.monotonic));
+}
+
+test "threaded callback drains commands while the producer publishes clips" {
+    const Stress = struct {
+        mixer: *Mixer,
+        done: std.atomic.Value(bool) = .init(false),
+        saw_final: bool = false,
+        chunks: usize = 0,
+
+        fn write(self: *@This(), frames: []const Frame) bool {
+            self.chunks += 1;
+            for (frames) |frame| {
+                std.debug.assert(frame[0] >= 0 and frame[0] <= 1 and frame[0] == -frame[1]);
+                if (frame[0] == 0.875) self.saw_final = true;
+            }
+            return true;
+        }
+
+        fn consume(self: *@This()) void {
+            while (!self.done.load(.acquire)) self.mixer.render(32, self, write);
+            self.mixer.render(fade_frames + chunk_frames + 1, self, write);
+        }
+    };
+
+    const clip_capacity = 1024;
+    var counting = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const allocator = counting.allocator();
+    var mixer: Mixer = .{
+        .allocator = allocator,
+        .core = try Core.init(allocator, .{ .voices = 8, .clips = clip_capacity, .buses = 2 }),
+        .stream = undefined,
+    };
+    defer mixer.core.deinit(allocator);
+    var stress: Stress = .{ .mixer = &mixer };
+    const consumer = try std.Thread.spawn(.{}, Stress.consume, .{&stress});
+    {
+        defer consumer.join();
+        defer stress.done.store(true, .release);
+        for (0..clip_capacity - 1) |i| {
+            const clip = try testClip(&mixer.core, allocator, &.{.{ 0.125, -0.125 }}, .{ .bus = i % 2 });
+            for (0..32) |_| {
+                const handle = (try mixer.play(clip, .{ .loop = true })) orelse continue;
+                _ = try mixer.setVoice(handle, .{ .volume = 0.5, .pitch = 1.25 });
+                _ = mixer.stop(handle);
+            }
+        }
+
+        const final = try testClip(&mixer.core, allocator, &.{.{ 0.875, -0.875 }}, .{});
+        while (!mixer.stopAll()) std.atomic.spinLoopHint();
+        while ((try mixer.play(final, .{ .loop = true })) == null) std.atomic.spinLoopHint();
+    }
+    try std.testing.expect(stress.saw_final);
+    try std.testing.expect(stress.chunks >= 2);
+    try std.testing.expectEqual(@as(usize, clip_capacity), mixer.clipCount());
+    // The producer allocates one buffer per published clip after the three pool allocations.
+    try std.testing.expectEqual(@as(usize, clip_capacity + 3), counting.allocations);
+}
+
+test "callback supplies complete first and subsequent device buffers when resampling" {
+    const allocator = std.testing.allocator;
+    var mixer: Mixer = .{
+        .allocator = allocator,
+        .core = try Core.init(allocator, .{ .voices = 1, .clips = 1 }),
+        .stream = undefined,
+    };
+    defer mixer.core.deinit(allocator);
+    const clip = try testClip(&mixer.core, allocator, &.{.{ 0.25, -0.25 }}, .{});
+    _ = (try mixer.play(clip, .{ .loop = true })).?;
+
+    for ([_]c_int{ 44_100, 96_000 }) |frequency| {
+        const destination: sdl.SDL_AudioSpec = .{ .format = spec.format, .channels = spec.channels, .freq = frequency };
+        const stream = sdl.SDL_CreateAudioStream(&spec, &destination) orelse return error.AudioOpen;
+        defer sdl.SDL_DestroyAudioStream(stream);
+        try std.testing.expect(sdl.SDL_SetAudioStreamGetCallback(stream, Mixer.getCallback, &mixer));
+        var output: [1024]Frame = undefined;
+        const bytes = std.mem.asBytes(&output);
+        for (0..8) |_| {
+            try std.testing.expectEqual(@as(c_int, bytes.len), sdl.SDL_GetAudioStreamData(stream, bytes.ptr, bytes.len));
+            try std.testing.expectApproxEqAbs(@as(f32, 0.25), output[output.len - 1][0], 0.001);
+        }
+    }
 }
 
 const AudioProbe = struct {
@@ -336,12 +651,11 @@ const AudioProbe = struct {
         _ = self.callbacks.fetchAdd(1, .release);
     }
 
-    fn wait(self: *AudioProbe, mixer: *Mixer, callbacks: u32) !void {
+    fn wait(self: *AudioProbe, callbacks: u32) !void {
         const target = self.callbacks.load(.acquire) + callbacks;
         const deadline = sdl.SDL_GetTicks() + 2000;
         while (self.callbacks.load(.acquire) < target) {
             if (sdl.SDL_GetTicks() >= deadline) return error.AudioCallbackTimeout;
-            try mixer.pump();
             sdl.SDL_Delay(2);
         }
     }
@@ -381,12 +695,10 @@ test "dummy SDL driver plays resampled PCM and allocates no memory during warm p
     defer sdl.SDL_Quit();
 
     try testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "4096", sdl.SDL_HINT_OVERRIDE));
-    try testing.expectError(error.AudioPeriodTooLarge, Mixer.init(testing.allocator, .{ .voices = 1, .clips = 1 }));
-    try testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "1024", sdl.SDL_HINT_OVERRIDE));
 
     var counting = testing.FailingAllocator.init(testing.allocator, .{});
     var probe: AudioProbe = .{};
-    var mixer = try Mixer.init(counting.allocator(), .{ .voices = 4, .clips = 2, .buses = 2 });
+    const mixer = try Mixer.init(counting.allocator(), .{ .voices = 4, .clips = 2, .buses = 2 });
     defer mixer.deinit();
     try testing.expectEqualStrings("dummy", std.mem.span(sdl.SDL_GetCurrentAudioDriver()));
     try testing.expect(sdl.SDL_SetAudioPostmixCallback(sdl.SDL_GetAudioStreamDevice(mixer.stream), AudioProbe.postmix, &probe));
@@ -400,23 +712,45 @@ test "dummy SDL driver plays resampled PCM and allocates no memory during warm p
     @memcpy(unaligned[1..], std.mem.asBytes(&pcm));
     const clip = try mixer.loadPcm(.{ .format = sdl.SDL_AUDIO_F32, .channels = 1, .freq = 22_050 }, unaligned[1..], .{ .bus = 1 });
     try testing.expectEqual(@as(usize, 4800), mixer.core.clips[@backingInt(clip)].frames.len);
-    try mixer.setBusDb(1, -6);
-    mixer.setMasterDb(-3);
+    try testing.expect(try mixer.setBusDb(1, -6));
+    try testing.expect(mixer.setMasterDb(-3));
+    const handle = (try mixer.play(clip, .{ .loop = true })).?;
+    try testing.expect(!probe.audible.load(.acquire));
     try mixer.@"resume"();
-    try probe.wait(&mixer, 4);
+    try probe.wait(4);
+    try testing.expect(probe.audible.load(.acquire));
 
     const zig_allocs = counting.allocations;
     const sdl_allocs = mem.count.load(.monotonic);
-    try mixer.play(clip, .{});
-    try probe.wait(&mixer, 8);
-    try testing.expect(probe.audible.load(.acquire));
+    try testing.expect(try mixer.setVoice(handle, .{ .pitch = 1.25, .volume = 0.75 }));
+    try probe.wait(4);
     try testing.expectEqual(zig_allocs, counting.allocations);
     try testing.expectEqual(sdl_allocs, mem.count.load(.monotonic));
+    try testing.expectEqual(@as(usize, 0), mixer.failedWrites());
 
     try mixer.pause();
-    try mixer.pump();
-    try testing.expectEqual(@as(c_int, 0), sdl.SDL_GetAudioStreamQueued(mixer.stream));
-    try testing.expectError(error.Paused, mixer.play(clip, .{}));
+    const callbacks = probe.callbacks.load(.acquire);
+    // Taking SDL's stream lock synchronizes the cursor reads with its callback.
+    try testing.expect(sdl.SDL_LockAudioStream(mixer.stream));
+    const cursor = mixer.core.voices.items[0].position;
+    try testing.expect(sdl.SDL_UnlockAudioStream(mixer.stream));
+    try testing.expect(mixer.stop(handle));
+    const replacement = (try mixer.play(clip, .{ .loop = true })).?;
+    try testing.expect(replacement != handle);
+    sdl.SDL_Delay(120);
+    try testing.expectEqual(callbacks, probe.callbacks.load(.acquire));
+    try testing.expect(sdl.SDL_LockAudioStream(mixer.stream));
+    const paused_cursor = mixer.core.voices.items[0].position;
+    try testing.expect(sdl.SDL_UnlockAudioStream(mixer.stream));
+    try testing.expectEqual(cursor, paused_cursor);
+
+    for (2..command_capacity) |_| try testing.expect(mixer.setMasterDb(-3));
+    try testing.expectEqual(@as(?VoiceHandle, null), try mixer.play(clip, .{}));
+    try testing.expectEqual(@as(usize, 1), mixer.droppedCommands());
     try mixer.@"resume"();
-    try probe.wait(&mixer, 2);
+    try probe.wait(2);
+    try testing.expect(sdl.SDL_LockAudioStream(mixer.stream));
+    const active = mixer.core.voices.items[0].handle;
+    try testing.expect(sdl.SDL_UnlockAudioStream(mixer.stream));
+    try testing.expectEqual(replacement, active);
 }
