@@ -98,6 +98,11 @@ accessors read with `std.mem.readInt`, so `Constants.load` itself needs no align
 `constants.validate` (the header/hash check used by `registerConstants` and LiveApply) require an 8-byte-aligned
 buffer, like table blobs; a misaligned one is `InvalidArgument` (`ConfigBytes.copyFrom` makes an aligned copy).
 
+## Baking f32 values
+
+The baker parses numeric source text directly to `f32` for plain and optional `f32` cells, `ScalarList(f32)`
+elements, and constants declared as `f32`. Each value rounds once to the stored precision.
+
 ## Content version and aggregate
 
 Per blob: the XxHash3-64 in the header. `ConfigRegistry.aggregateVersion` = XOR over entries of

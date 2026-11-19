@@ -59,13 +59,18 @@ pub const BakeError = error{
 };
 
 const Loc = struct {
+    const Parent = union(enum) { row: *const Loc, cell: *const Cell };
+
     table: []const u8,
     row: usize,
-    parent: ?*const Loc,
+    parent: ?Parent,
 
     pub fn format(self: Loc, w: *std.Io.Writer) std.Io.Writer.Error!void {
         if (self.parent) |p| {
-            try p.format(w);
+            switch (p) {
+                .row => |row| try row.format(w),
+                .cell => |cell| try cell.format(w),
+            }
             try w.writeAll(" > ");
         }
         try w.print("{s} row {d}", .{ self.table, self.row });
@@ -170,7 +175,8 @@ const Ctx = struct {
 // Value conversion
 
 fn toInt(comptime T: type, v: json.Value, allow_str: bool) ?T {
-    switch (v) {
+    const number = if (v == .number_string) json.Value.parseFromNumberSlice(v.number_string) else v;
+    switch (number) {
         .integer => |i| return std.math.cast(T, i),
         .float => |f| {
             if (!std.math.isFinite(f) or f != @floor(f) or @abs(f) >= 9.0e18) return null;
@@ -186,19 +192,18 @@ fn toInt(comptime T: type, v: json.Value, allow_str: bool) ?T {
 }
 
 fn toFloat(comptime T: type, v: json.Value, allow_str: bool) ?T {
-    const f: f64 = switch (v) {
+    const number = if (T == f64 and v == .number_string) json.Value.parseFromNumberSlice(v.number_string) else v;
+    const f: T = switch (number) {
         .integer => |i| @floatFromInt(i),
-        .float => |x| x,
-        .number_string => |s| std.fmt.parseFloat(f64, s) catch return null,
+        .float => |x| @floatCast(x),
+        .number_string => |s| std.fmt.parseFloat(T, s) catch return null,
         .string => |s| blk: {
             if (!allow_str) return null;
-            break :blk std.fmt.parseFloat(f64, std.mem.trim(u8, s, " \t")) catch return null;
+            break :blk std.fmt.parseFloat(T, std.mem.trim(u8, s, " \t")) catch return null;
         },
         else => return null,
     };
-    if (!std.math.isFinite(f)) return null;
-    const out: T = @floatCast(f);
-    return if (std.math.isFinite(out)) out else null;
+    return if (std.math.isFinite(f)) f else null;
 }
 
 fn toBool(v: json.Value, allow_str: bool) ?bool {
@@ -418,7 +423,7 @@ fn fillCell(
                     if (v != .object) return ctx.fail(error.InvalidArgument, "{f}: expected an object, got {f}", .{ cell, show(v) });
                     const cb = base + comptime schema.childOffset(S, ci);
                     const row = ctx.tables[cb].rows;
-                    try fillRows(Root, Child, cb, ctx, &.{v}, cell.row);
+                    try fillRows(Root, Child, cb, ctx, &.{v}, .{ .cell = &cell });
                     break :blk row;
                 } else try convertScalar(Root, P, ctx, v, cell, dest);
                 try col.appendSlice(ctx.arena, std.mem.asBytes(&item));
@@ -434,7 +439,7 @@ fn fillCell(
                 if (ctx.csv) return ctx.fail(error.InvalidArgument, "{f}: child lists need JSON input", .{cell});
                 const cb = base + comptime schema.childOffset(S, ci);
                 const start = ctx.tables[cb].rows;
-                try fillRows(Root, T.gk_child, cb, ctx, v.array.items, cell.row);
+                try fillRows(Root, T.gk_child, cb, ctx, v.array.items, .{ .row = cell.row });
                 break :blk .{ .start = start, .len = @intCast(v.array.items.len) };
             } else default orelse return ctx.fail(error.InvalidArgument, "{f}: missing field '{s}'", .{ cell.row, cell.field });
             try col.appendSlice(ctx.arena, std.mem.asBytes(&item));
@@ -455,7 +460,7 @@ fn fillRows(
     comptime base: usize,
     ctx: *Ctx,
     rows: []const json.Value,
-    parent: ?*const Loc,
+    parent: ?Loc.Parent,
 ) BakeError!void {
     const info = @typeInfo(S).@"struct";
     const tname = comptime schema.tableName(S);
@@ -813,7 +818,7 @@ pub fn bakeWith(
     const rows: []const json.Value = switch (opts.format) {
         .csv => try parseCsv(&ctx, source),
         .json => blk: {
-            const root = json.parseFromSliceLeaky(json.Value, arena, source, .{}) catch |e| switch (e) {
+            const root = json.parseFromSliceLeaky(json.Value, arena, source, .{ .parse_numbers = false }) catch |e| switch (e) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return ctx.fail(error.InvalidArgument, "json: {s}", .{@errorName(e)}),
             };

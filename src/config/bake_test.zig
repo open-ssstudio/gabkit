@@ -465,6 +465,20 @@ test "scalar lists and optional cells read back without an allocator" {
     try bakeFails(R2, "[{\"id\":1,\"refs\":[\"Cats\",\"bats\"]}]", opts, error.NotFound, "row 1 column 'refs'[1]");
     try bakeFails(R2, "[{\"id\":1,\"peers\":[1,2]}]", opts, error.NotFound, "row 1 column 'peers'[1]");
     try bakeFails(R2, "[{\"id\":1,\"lane\":[]}]", opts, error.InvalidArgument, "row 1 column 'lane'");
+    try bakeFails(R2, "[{\"id\":1,\"lane\":{\"Top\":false,\"Bottom\":0}}]", opts, error.InvalidArgument, "r2 row 1 column 'lane' > " ++ @typeName(R2.Lane) ++ " row 1 column 'Top'");
+}
+
+test "f32 cells round the original token once" {
+    const S = struct { plain: f32, list: ScalarList(f32), maybe: ?f32 };
+    const token = "1.00000005960464477540000000000001";
+    const b = try bakeOk(S, "[{\"plain\":" ++ token ++ ",\"list\":[" ++ token ++ "],\"maybe\":" ++ token ++ "}]", .{});
+    defer testing.allocator.free(b);
+    const row = (try table.Table(S, .{}).load(b)).row(0);
+
+    const expected: u32 = 0x3f800001;
+    try testing.expectEqual(expected, @as(u32, @bitCast(row.plain)));
+    try testing.expectEqual(expected, @as(u32, @bitCast(row.list[0])));
+    try testing.expectEqual(expected, @as(u32, @bitCast(row.maybe.?)));
 }
 
 test "list and optional column changes invalidate schema ids" {

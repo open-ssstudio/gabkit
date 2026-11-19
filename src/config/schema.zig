@@ -4,6 +4,7 @@
 //! `RowRef(OtherSchema)`, `ChildList(ChildSchema)`, `ScalarList(T)` and `?T`.
 //! Lists accept scalar elements and support typed defaults. Optional columns accept scalar values or an
 //! unkeyed child struct. Missing and null optional cells both read as null. Other fields use their defaults.
+//! Use `StrRef` for strings. Zig treats `[]const u8` and `ScalarList(u8)` as the same type, a byte list.
 //! Optional declarations on the schema struct:
 //!   `pub const key = .id;`            the key column (ints of at most 32 bits, or `StrRef`);
 //!   `pub const table_name = "units";` name used in messages, the registry and LiveApply (default `@typeName`).
