@@ -84,6 +84,16 @@ const Font = struct {
     }
 };
 
+const scroll_model: ui.uib.Model = .{
+    .documents = &.{.{ .name = "Screen", .kind = .screen, .canvas = .{ 32, 32 }, .base = null, .root = 0, .exposes = &.{}, .states = &.{}, .behaviors = &.{} }},
+    .nodes = &.{
+        .{ .end = 3, .component = null, .local = .{ .name = "Root", .clip = true } },
+        .{ .end = 3, .component = null, .local = .{ .name = "Scroll" } },
+        .{ .end = 3, .component = null, .local = .{ .name = "Label", .text = .{ .style = "fixture", .str = .{ .literal = "A" } } } },
+    },
+    .textures = &.{},
+};
+
 test "renderer retries owned uploads and redraws changing UI without warm allocator traffic" {
     sdl.SDL_GetMemoryFunctions(&Memory.original_malloc, &Memory.original_calloc, &Memory.original_realloc, &Memory.original_free);
     try std.testing.expect(sdl.SDL_SetMemoryFunctions(Memory.malloc, Memory.calloc, Memory.realloc, Memory.original_free));
@@ -112,20 +122,10 @@ test "renderer retries owned uploads and redraws changing UI without warm alloca
 
     var font: Font = .{};
     const view: ui.tree.Tree.View = .{ .reference = .{ 32, 32 }, .pixels = .{ 32, 32 } };
-    var tree = try ui.tree.Tree.init(ui_counts.allocator(), .{
-        .documents = &.{.{ .name = "Screen", .kind = .screen, .canvas = view.reference, .base = null, .root = 0, .exposes = &.{}, .states = &.{}, .behaviors = &.{} }},
-        .nodes = &.{
-            .{ .end = 3, .component = null, .local = .{ .name = "Root", .clip = true } },
-            .{ .end = 3, .component = null, .local = .{ .name = "Scroll" } },
-            .{ .end = 3, .component = null, .local = .{ .name = "Label", .text = .{ .style = "fixture", .str = .{ .literal = "A" } } } },
-        },
-        .textures = &.{},
-    }, "Screen", font.engine());
+    var tree = try ui.tree.Tree.init(ui_counts.allocator(), scroll_model, "Screen", font.engine());
     defer tree.deinit();
     var cache = ui.emit.Cache.init(ui_counts.allocator());
     defer cache.deinit();
-    const scroll = tree.find("Scroll").?;
-    const label = tree.find("Scroll/Label").?;
     const engine = font.engine();
 
     _ = try ui.layout.ensure(&tree, view);
@@ -166,40 +166,6 @@ test "renderer retries owned uploads and redraws changing UI without warm alloca
     try std.testing.expectEqual(64, pixels[4 * 4]); // Update to the existing layer.
     try std.testing.expectEqual(192, pixels[8 * 4]); // A newly added layer.
     try std.testing.expectEqual(192, pixels[(7 * 32 + 15) * 4]); // Last row of the upload.
-    const below: gpu.World = .{ .solid = .{ .dst = .{ .x = 30, .y = 30, .w = 2, .h = 2 }, .tint = .{ .r = 255, .g = 0, .b = 0, .a = 255 } } };
-    const frames: usize = 64;
-    for (0..2) |phase| {
-        const ui_bytes = ui_counts.allocated_bytes;
-        const drawer_bytes = drawer_counts.allocated_bytes;
-        const sdl_bytes = Memory.bytes.load(.monotonic);
-        const sdl_calls = Memory.calls.load(.monotonic);
-        for (0..frames) |i| {
-            try tree.set(scroll, .y, if (i % 2 == 0) 1 else 2);
-            try tree.set(label, .text, .{ .literal = if (i % 2 == 0) "B" else "A" });
-            _ = try ui.layout.ensure(&tree, view);
-            const emitted = (try cache.get(&tree)).list;
-            const update = engine.takeUploads();
-            try std.testing.expectEqual(1, update.len);
-            const stats = try drawer.render(target, .{
-                .below_ui = &.{below},
-                .ui_commands = emitted.commands,
-                .text = .{ .engine = engine, .uploads = update },
-            });
-            try std.testing.expectEqual(2, stats.quads);
-            try std.testing.expectEqual(2, stats.draws);
-        }
-        try drawer.wait();
-        if (phase == 1) {
-            const actual_ui_bytes = ui_counts.allocated_bytes - ui_bytes;
-            const actual_drawer_bytes = drawer_counts.allocated_bytes - drawer_bytes;
-            const allocs = Memory.calls.load(.monotonic) - sdl_calls;
-            const bytes = Memory.bytes.load(.monotonic) - sdl_bytes;
-            std.debug.print("Changing text and scroll, {d} measured frames: UI {d} B, drawer {d} B, SDL {d} allocation calls and {d} requested bytes\n", .{ frames, actual_ui_bytes, actual_drawer_bytes, allocs, bytes });
-            try std.testing.expectEqual(0, actual_ui_bytes);
-            try std.testing.expectEqual(0, actual_drawer_bytes);
-            try std.testing.expectEqual(0, allocs);
-        }
-    }
     drawer.device.max_array_layers = 4;
     const overflow: api.Upload = .{ .atlas = 11, .x = 0, .y = 0, .w = 8, .h = 8, .pixels = &full_page };
     try std.testing.expectError(error.AtlasCapacity, drawer.render(target, .{
@@ -209,4 +175,66 @@ test "renderer retries owned uploads and redraws changing UI without warm alloca
     _ = try drawer.render(target, .{ .ui_commands = &growth_commands });
     try target.readRgba(&pixels);
     try std.testing.expectEqual(64, pixels[4 * 4]);
+
+    try checkWarmShapedFrames(device, target);
+}
+
+fn checkWarmShapedFrames(device: gpu.Device, target: gpu.Offscreen) !void {
+    var ui_counts = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var engine_counts = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var drawer_counts = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var drawer = try gpu.Drawer.init(drawer_counts.allocator(), device, .{});
+    defer drawer.deinit();
+    var shaped = try host.text.Engine.init(engine_counts.allocator(), .failing, .{});
+    defer shaped.deinit();
+    _ = try shaped.addStyle(.{ .name = "fixture", .fonts = host.text.bundled_fonts[0..1], .size = 12, .mode = .bitmap });
+    const engine = shaped.apiEngine();
+    const view: ui.tree.Tree.View = .{ .reference = .{ 32, 32 }, .pixels = .{ 32, 32 } };
+    var tree = try ui.tree.Tree.init(ui_counts.allocator(), scroll_model, "Screen", engine);
+    defer tree.deinit();
+    var cache = ui.emit.Cache.init(ui_counts.allocator());
+    defer cache.deinit();
+    const scroll = tree.find("Scroll").?;
+    const label = tree.find("Scroll/Label").?;
+    const below: gpu.World = .{ .solid = .{ .dst = .{ .x = 30, .y = 30, .w = 2, .h = 2 }, .tint = .{ .r = 255, .g = 0, .b = 0, .a = 255 } } };
+    const frames: usize = 64;
+    for (0..2) |phase| {
+        const ui_bytes = ui_counts.allocated_bytes;
+        const engine_bytes = engine_counts.allocated_bytes;
+        var uploads_seen: usize = 0;
+        const drawer_bytes = drawer_counts.allocated_bytes;
+        const sdl_bytes = Memory.bytes.load(.monotonic);
+        const sdl_calls = Memory.calls.load(.monotonic);
+        for (0..frames) |i| {
+            try tree.set(scroll, .y, if (i % 2 == 0) 1 else 2);
+            try tree.set(label, .text, .{ .literal = if (i % 2 == 0) "B" else "A" });
+            _ = try ui.layout.ensure(&tree, view);
+            const emitted = (try cache.get(&tree)).list;
+            const update = engine.takeUploads();
+            uploads_seen += update.len;
+            const stats = try drawer.render(target, .{
+                .below_ui = &.{below},
+                .ui_commands = emitted.commands,
+                .text = .{ .engine = engine, .uploads = update },
+            });
+            try std.testing.expectEqual(2, stats.quads);
+            try std.testing.expectEqual(2, stats.draws);
+        }
+        try drawer.wait();
+        if (phase == 0) {
+            try std.testing.expect(uploads_seen > 0);
+        } else {
+            try std.testing.expectEqual(0, uploads_seen);
+            const actual_engine_bytes = engine_counts.allocated_bytes - engine_bytes;
+            const actual_ui_bytes = ui_counts.allocated_bytes - ui_bytes;
+            const actual_drawer_bytes = drawer_counts.allocated_bytes - drawer_bytes;
+            const allocs = Memory.calls.load(.monotonic) - sdl_calls;
+            const bytes = Memory.bytes.load(.monotonic) - sdl_bytes;
+            std.debug.print("Shaped text and scroll, {d} measured frames: UI {d} B, text engine {d} B, drawer {d} B, SDL {d} allocation calls and {d} requested bytes\n", .{ frames, actual_ui_bytes, actual_engine_bytes, actual_drawer_bytes, allocs, bytes });
+            try std.testing.expectEqual(0, actual_ui_bytes);
+            try std.testing.expectEqual(0, actual_engine_bytes);
+            try std.testing.expectEqual(0, actual_drawer_bytes);
+            try std.testing.expectEqual(0, allocs);
+        }
+    }
 }

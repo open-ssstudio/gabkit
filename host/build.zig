@@ -32,7 +32,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("tools/scene.zig"),
         .imports = &.{
             .{ .name = "gk_host", .module = native.host },
-            .{ .name = "gk_ui_bmfont", .module = native.ui.module("gk_ui_bmfont") },
+            .{ .name = "gk_ui_font_assets", .module = native.ui.module("gk_ui_font_assets") },
         },
     });
     const shot = executable(b, native, "host-shot", "tools/shot.zig");
@@ -117,7 +117,7 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         b.lazyDependency("sdl", .{ .target = target, .optimize = optimize }) orelse return null;
 
     const gabkit = b.dependency("gabkit", .{ .target = target, .optimize = optimize });
-    const ui = b.dependency("gabkit_ui", .{ .target = target, .optimize = optimize, .renderer = false, .text = false });
+    const ui = b.dependency("gabkit_ui", .{ .target = target, .optimize = optimize, .renderer = false, .text = true });
     const translate = b.addTranslateC(.{
         .root_source_file = b.path("src/sdl.h"),
         .target = target,
@@ -138,6 +138,7 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .imports = &.{
             .{ .name = "sdl", .module = translate.createModule() },
             .{ .name = "gk_ui", .module = ui.module("gk_ui") },
+            .{ .name = "gk_ui_text", .module = ui.module("gk_ui_text") },
             .{ .name = "gk_ui_policy", .module = gabkit.module("gk_ui_policy") },
         },
     });
@@ -190,11 +191,7 @@ fn executable(b: *std.Build, m: Modules, name: []const u8, path: []const u8) *st
         .root_source_file = b.path(path),
         .target = m.host.resolved_target.?,
         .optimize = m.host.optimize.?,
-        .imports = &.{
-            .{ .name = "gk_host", .module = m.host },
-            .{ .name = "gk_ui", .module = m.ui.module("gk_ui") },
-            .{ .name = "gk_ui_bmfont", .module = m.ui.module("gk_ui_bmfont") },
-        },
+        .imports = &.{.{ .name = "gk_host", .module = m.host }},
     });
     return b.addExecutable(.{ .name = name, .root_module = app });
 }

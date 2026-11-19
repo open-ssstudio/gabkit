@@ -1,6 +1,6 @@
 const std = @import("std");
 const ui = @import("gk_ui");
-const fonts = @import("font_assets.zig");
+const fonts = @import("gk_ui_font_assets");
 const render = @import("gk_ui_raylib");
 const Io = std.Io;
 

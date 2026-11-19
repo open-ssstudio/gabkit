@@ -5,12 +5,12 @@ const sdl = host.sdl;
 const gpu = host.gpu;
 const ui = host.ui;
 
-var io: std.Io = undefined;
+var process: std.process.Init = undefined;
 var allocator: std.mem.Allocator = undefined;
 var benchmark_frames: u16 = 0;
 
 pub fn main(init: std.process.Init) !void {
-    io = init.io;
+    process = init;
     allocator = init.gpa;
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
@@ -20,7 +20,7 @@ pub fn main(init: std.process.Init) !void {
         Game.config.width = 1080;
         Game.config.height = 2160;
     } else if (args.len < 4 or args.len > 5) {
-        std.debug.print("usage: host-example <resss02.uib> <asset base> <Gum project directory> [screenshot.png | --benchmark FRAMES]\n", .{});
+        std.debug.print("usage: host-example <resss02.uib> <asset base> <font asset root> [screenshot.png | --benchmark FRAMES]\n", .{});
         if (args.len == 1) return;
         return error.InvalidArguments;
     }
@@ -51,12 +51,13 @@ const Game = struct {
     const warm_frames = 24;
 
     pub fn init(self: *Game, ctx: *host.app.Context, args: [][*c]u8) !void {
-        self.drawer = try gpu.Drawer.init(allocator, ctx.device, @import("scene").drawer_options);
+        self.drawer = try gpu.Drawer.init(allocator, ctx.device, .{});
         errdefer self.drawer.deinit();
-        try self.scene.init(allocator, io, std.mem.span(args[1]), "Forge", std.mem.span(args[3]), std.mem.span(args[2]));
+        try self.scene.init(process, allocator, std.mem.span(args[1]), "Forge", std.mem.span(args[3]), std.mem.span(args[2]), ctx.metrics.pixels, null);
         errdefer self.scene.deinit(&self.drawer);
-        self.page = self.scene.tree.find("Page") orelse return error.MissingForgePage;
-        self.home = self.scene.tree.nodes[self.page].p.offset[1];
+        const tree = &self.scene.screen.runtime;
+        self.page = tree.find("Page") orelse return error.MissingForgePage;
+        self.home = tree.readNode(self.page).?.p.offset[1];
         self.scroll = 0;
         self.drag_start = 0;
         self.pressed = null;
@@ -83,7 +84,7 @@ const Game = struct {
                 ctx.pointer.handled = self.pressed != null;
             },
             .pointer_move => |p| if (ctx.pointer.isMoved()) {
-                try self.setScroll(self.drag_start + p.direction.y / self.scene.tree.scale);
+                try self.setScroll(self.drag_start + p.direction.y / self.scene.screen.runtime.scale);
             },
             .pointer_up => |p| {
                 const released = self.hit(ctx, p.position);
@@ -101,13 +102,14 @@ const Game = struct {
     }
 
     fn hit(self: *Game, ctx: *host.app.Context, p: host.input.Vec2) ?ui.tree.Id {
-        _ = ui.layout.ensure(&self.scene.tree, ctx.metrics.apply(&self.scene.tree)) catch return null;
-        return ui.hit.hitTest(&self.scene.tree, p.x, p.y, null);
+        const screen = &self.scene.screen;
+        screen.view = ctx.metrics.apply(&screen.runtime);
+        return screen.hitTest(p.x, p.y, null) catch null;
     }
 
     fn setScroll(self: *Game, y: f32) !void {
         self.scroll = std.math.clamp(y, -420, 0);
-        try self.scene.tree.set(self.page, .y, self.home + self.scroll);
+        try self.scene.screen.node(self.page).set(.y, self.home + self.scroll);
     }
 
     pub fn tick(_: *Game, _: *host.app.Context, _: f32) !void {}
@@ -119,14 +121,15 @@ const Game = struct {
             self.frame_ns = if (self.frame_ns == 0) elapsed else (7 * self.frame_ns + elapsed) / 8;
         }
         self.last_frame = now;
-        var display = try self.scene.frame(&self.drawer, ctx.metrics.apply(&self.scene.tree));
+        const tree = &self.scene.screen.runtime;
+        self.scene.screen.view = ctx.metrics.apply(tree);
+        var display = try self.scene.frame(&self.drawer);
         var overlay: [47]gpu.World = undefined;
         var n: usize = 0;
         if (self.selected) |id| {
-            const t = &self.scene.tree;
-            const r = t.nodes[id].rect;
-            const origin = ui.layout.origin(t);
-            overlay[n] = solid(r.x * t.scale + origin[0], r.y * t.scale + origin[1], r.w * t.scale, r.h * t.scale, .{ .r = 255, .g = 222, .b = 137, .a = 45 });
+            const r = tree.readNode(id).?.rect;
+            const origin = ui.layout.origin(tree);
+            overlay[n] = solid(r.x * tree.scale + origin[0], r.y * tree.scale + origin[1], r.w * tree.scale, r.h * tree.scale, .{ .r = 255, .g = 222, .b = 137, .a = 45 });
             n += 1;
         }
         n += timer(overlay[n..], self.frame_ns, ctx.metrics.safe);

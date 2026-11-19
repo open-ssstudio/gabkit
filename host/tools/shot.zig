@@ -16,7 +16,7 @@ pub fn main(init: std.process.Init) !void {
 
 fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     if (args.len < 6 or (args.len - 6) % 2 != 0) {
-        std.debug.print("usage: host-shot <file.uib> <element> <W> <H> <out.png> <font project dir> [--assets DIR] [--reference WIDTH,HEIGHT] [--zoom Z] [--bg RRGGBB] [--filter point|linear] [--benchmark FRAMES]\n", .{});
+        std.debug.print("usage: host-shot <file.uib> <element> <W> <H> <out.png> <font asset root> [--mode sdf|bitmap] [--assets DIR] [--reference WIDTH,HEIGHT] [--zoom Z] [--bg RRGGBB] [--filter point|linear] [--benchmark FRAMES]\n", .{});
         if (args.len == 0) return;
         return error.InvalidArguments;
     }
@@ -27,7 +27,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     var assets = std.fs.path.dirname(args[0]) orelse ".";
     var reference: ?[2]f32 = null;
     var zoom: f32 = 1;
-    var options = @import("scene").drawer_options;
+    var options: gpu.Options = .{};
+    var mode: ?ui.text_api.GlyphMode = null;
     var background: ui.draw.Color = .{ .r = 0, .g = 0, .b = 0, .a = 255 };
     var benchmark: u16 = 0;
     var i: usize = 6;
@@ -36,6 +37,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         const value = args[i + 1];
         if (ui.schema.eql(key, "--assets")) {
             assets = value;
+        } else if (ui.schema.eql(key, "--mode")) {
+            mode = std.meta.stringToEnum(ui.text_api.GlyphMode, value) orelse return error.InvalidGlyphMode;
         } else if (ui.schema.eql(key, "--reference")) {
             const comma = std.mem.indexOfScalar(u8, value, ',') orelse return error.InvalidSize;
             reference = .{ try std.fmt.parseFloat(f32, value[0..comma]), try std.fmt.parseFloat(f32, value[comma + 1 ..]) };
@@ -66,12 +69,11 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     var target = try gpu.Offscreen.init(device, width, height);
     defer target.deinit();
     var scene: Scene = undefined;
-    try scene.init(a, init.io, args[0], args[1], args[5], assets);
+    try scene.init(init, a, args[0], args[1], args[5], assets, pixels, mode);
     defer scene.deinit(&drawer);
-    var view = ui.layout.defaultView(&scene.tree, pixels);
-    if (reference) |v| view.reference = v;
-    view.zoom = zoom;
-    var frame = try scene.frame(&drawer, view);
+    scene.screen.setCanvas(pixels, reference);
+    scene.screen.setZoom(zoom);
+    var frame = try scene.frame(&drawer);
     frame.clear = background;
     const stats = try drawer.render(target, frame);
     try target.writePng(a, args[4]);
@@ -81,7 +83,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         const samples = try a.alloc(u64, benchmark);
         defer a.free(samples);
         for (0..12) |_| {
-            frame = try scene.frame(&drawer, view);
+            frame = try scene.frame(&drawer);
             frame.clear = background;
             _ = try drawer.render(target, frame);
             try drawer.wait();
@@ -89,7 +91,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         const start = counter.allocated_bytes;
         for (samples) |*sample| {
             const now = sdl.SDL_GetTicksNS();
-            frame = try scene.frame(&drawer, view);
+            frame = try scene.frame(&drawer);
             frame.clear = background;
             _ = try drawer.render(target, frame);
             try drawer.wait();

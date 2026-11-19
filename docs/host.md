@@ -65,9 +65,9 @@ for a field. The optional IME area uses SDL window coordinates. Committed text a
 
 Quads and nine-slices use the raylib backend's triangle order, point filtering by default, and rounded
 destination borders. Nested clips intersect and restore the enclosing clip. Batches share texture, pipeline,
-filter and clip without reordering commands. Bitmap glyphs sample single-channel coverage. SDF glyphs use
+filter and clip without reordering commands. Bitmap glyphs point-sample single-channel coverage. SDF glyphs use
 bilinear sampling and the compositing math described in [the text contract](text.md). Outline and shadow lengths
-are interpreted in canvas pixels. The drawer derives antialiasing softness from the glyph's device-to-atlas scale.
+are interpreted in canvas pixels. Each glyph command supplies the atlas scales for effects and antialiasing.
 
 The drawer creates one R8 array per glyph mode on first use. Page IDs map to stable array layers, and
 a smaller bitmap page occupies the top left of its layer. The layer counts in the options are initial
@@ -86,8 +86,10 @@ boundary and uses bounded index chunks inside one render pass. It preserves text
 paint order. Default and Forge settings both reserve 15.125 MiB of host-visible GPU transfer capacity
 (7.125 MiB vertex staging plus 8 MiB atlas staging). This excludes the CPU queue, assets and readback.
 
-The host GPU test redraws a scrolling tree with changing text and glyph uploads. It checks UI and
-drawer allocations, and counts SDL allocation calls and requested bytes through `SDL_SetMemoryFunctions`.
+The host GPU test warms the shaped engine and redraws a scrolling tree with changing text for 64
+measured frames. It checks UI, text engine and drawer allocations, and counts SDL allocation calls
+and requested bytes through `SDL_SetMemoryFunctions`. The test also checks atlas upload retries and
+growth with controlled glyph data.
 It covers offscreen drawing. Allocation counts for swapchain presentation and the callback shell
 are outside the automated test. The GPU portion skips if a Vulkan or Metal device is unavailable.
 
@@ -115,14 +117,18 @@ CPU, other) and rejects a Vulkan 1.0 device that ties or outranks the best Vulka
 requires sampled R8 arrays and RGBA8 color targets. macOS uses Metal and the MSL shader set.
 
 `zig build shot --` accepts the same arguments as `ui-shot` and can append `--benchmark 240` for fence-complete
-frame latency. Set `VK_DRIVER_FILES` to select a local Vulkan ICD. `zig build sdf-shot -- <out.png>` renders the
-outline and shadow fixture. The portrait example takes a Forge `.uib`, its asset base directory, a BMFont
-project directory and an optional snapshot path. Drag or wheel-scroll and tap to highlight the hit node.
+frame latency. Both tools load the shaped text catalog from `<file.uib>.fonts.zon`, emitted by
+`ui-bake --fonts`. The font asset root is the directory relative to which the catalog names its font
+files. Pass `--mode bitmap` or `--mode sdf` to override the catalog's glyph modes in a screenshot.
+Set `VK_DRIVER_FILES` to select a local Vulkan ICD. `zig build sdf-shot -- <out.png>` renders the outline
+and shadow fixture. The portrait example takes a Forge `.uib`, its image asset base, the font asset
+root and an optional snapshot path. Drag or wheel-scroll and tap to highlight the hit node.
 Pass `--benchmark 240` in place of the snapshot path for 1080 × 2160, fence-complete direct presentation
 timing after warm-up. The example uses immediate presentation when the window supports it.
 
 ```sh
-zig build example -- <resss02.uib> <asset-base> <Gum-project-dir> [screenshot.png]
+zig build example -- <resss02.uib> <asset-base> <font-asset-root> [screenshot.png]
+zig build shot -- <resss02.uib> Forge 1080 2160 forge.png <font-asset-root> --assets <asset-base>
 ```
 
 ## Mobile
@@ -142,10 +148,12 @@ so no APK was built. The lifecycle path, Vulkan probe, JNI glue and reduced SDL 
 compile and link verification only.
 
 A consumer declares a path or package dependency on `gabkit_host`, passes its own `target` and
-`optimize` to `b.dependency`, and uses the resulting `gk_host` module. On Android, pass the configured
+`optimize` to `b.dependency`, and uses the resulting `gk_host` module. The target-configured shaped
+text engine is available as `gk_host.text`. On Android, pass the configured
 host module and the game root exporting SDL callbacks to `addMobileApp(b, host_module, game)` from the
 host build script. It returns a shared-library compile step for `libmain.so`. The
-[consumer fixture](../host/tests/consumer/build.zig) builds the example this way. Run `zig build consumer`
+[consumer fixture](../host/tests/consumer/build.zig) builds the mobile example this way, including its
+bundled-font title. Run `zig build consumer`
 in `host/` to build the native executable and both Android libraries. The host cross step runs the
 same fixture.
 

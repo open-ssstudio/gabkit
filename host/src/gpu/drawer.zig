@@ -25,14 +25,14 @@ pub const Options = struct {
     sdf: atlas.Size = .{ .layers = 4 },
     linear: bool = false,
     sdf_spread: f32 = 6,
-    /// Device pixels per SDF texel when converting source-to-destination size is insufficient.
+    /// Override the device pixels per SDF texel carried by the glyph command.
     sdf_scale_override: ?f32 = null,
 };
 
 pub const Text = struct {
     engine: ui.text_api.Engine,
     uploads: []const ui.text_api.Upload,
-    /// Device pixels per canvas pixel. Draw commands carry outline width in canvas pixels.
+    /// Device pixels per canvas pixel when sdf_scale_override is set.
     canvas_scale: f32 = 1,
 };
 
@@ -296,23 +296,25 @@ pub const Drawer = struct {
         const is_sdf = g.mode == .sdf;
         if (is_sdf) {
             const spread = drawer.options.sdf_spread;
-            const scale_x = drawer.options.sdf_scale_override orelse g.dst.w / g.src.w;
-            const scale_y = drawer.options.sdf_scale_override orelse g.dst.h / g.src.h;
+            const override = drawer.options.sdf_scale_override;
+            const device_factor = if (override) |scale| 1 / scale else g.sdf_texels_per_device_pixel;
+            const canvas_factor = if (override) |scale| canvas_scale / scale else g.sdf_texels_per_canvas;
+            const min_softness = @min(0.01, spread * 0.5);
             style.mode[1] = spread;
-            style.mode[2] = @max(0.001, 0.55 / @min(scale_x, scale_y));
+            style.mode[2] = std.math.clamp(0.55 * device_factor, min_softness, spread - min_softness);
             if (g.outline) |o| {
-                style.mode[3] = o.width * canvas_scale / scale_y;
+                style.mode[3] = @min(o.width * canvas_factor, spread - style.mode[2]);
                 style.outline = color(o.color);
             }
             if (g.shadow) |s| {
                 style.shadow = color(s.color);
                 style.offset = .{
-                    std.math.clamp(s.offset[0] * canvas_scale / scale_x, -spread, spread) / @as(f32, @floatFromInt(texture.width)),
-                    std.math.clamp(s.offset[1] * canvas_scale / scale_y, -spread, spread) / @as(f32, @floatFromInt(texture.height)),
+                    std.math.clamp(s.offset[0] * canvas_factor, -spread, spread) / @as(f32, @floatFromInt(texture.width)),
+                    std.math.clamp(s.offset[1] * canvas_factor, -spread, spread) / @as(f32, @floatFromInt(texture.height)),
                 };
             }
         }
-        drawer.batch.quad(.{ .texture = texture, .src = g.src, .dst = g.dst, .tint = g.tint }, if (is_sdf or drawer.options.linear) .glyph_linear else .glyph_point, style);
+        drawer.batch.quad(.{ .texture = texture, .src = g.src, .dst = g.dst, .tint = g.tint }, if (is_sdf) .glyph_linear else .glyph_point, style);
     }
 
     fn reserveAtlasPage(drawer: *Drawer, info: ui.text_api.AtlasInfo, id: u16) !void {

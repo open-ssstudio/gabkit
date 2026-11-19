@@ -72,6 +72,8 @@ fn run(a: std.mem.Allocator, path: [:0]const u8) !void {
         .mode = .sdf,
         .src = .{ .x = 0, .y = 0, .w = 64, .h = 64 },
         .dst = .{ .x = 24, .y = 16, .w = 192, .h = 192 },
+        .sdf_texels_per_canvas = 1.0 / 3.0,
+        .sdf_texels_per_device_pixel = 1.0 / 3.0,
         .tint = .{ .r = 237, .g = 251, .b = 255, .a = 255 },
         .outline = .{ .width = 6, .color = .{ .r = 36, .g = 164, .b = 213, .a = 255 } },
         .shadow = .{ .offset = .{ 12, 9 }, .color = .{ .r = 90, .g = 40, .b = 160, .a = 210 } },

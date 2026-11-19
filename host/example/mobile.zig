@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const host = @import("gk_host");
 const gpu = host.gpu;
+const ui = host.ui;
 
 comptime {
     if (builtin.abi.isAndroid() or builtin.os.tag == .ios) host.app.Callbacks(Game).exportMobile();
@@ -19,10 +20,28 @@ pub fn main(init: std.process.Init) !void {
 const Game = struct {
     pub const config: host.app.Config = .{ .title = "GabKit Host" };
     drawer: gpu.Drawer,
+    text: host.text.Engine,
+    tree: ui.tree.Tree,
+    cache: ui.emit.Cache,
     elapsed: f32 = 0,
 
     pub fn init(game: *Game, ctx: *host.app.Context, _: [][*c]u8) !void {
-        game.drawer = try gpu.Drawer.init(std.heap.c_allocator, ctx.device, .{});
+        const a = std.heap.c_allocator;
+        game.drawer = try gpu.Drawer.init(a, ctx.device, .{});
+        errdefer game.drawer.deinit();
+        game.text = try host.text.Engine.init(a, .failing, .{});
+        errdefer game.text.deinit();
+        _ = try game.text.addStyle(.{ .name = "title", .fonts = host.text.bundled_fonts[0..1], .size = 24 });
+        game.tree = try ui.tree.Tree.init(a, .{
+            .documents = &.{.{ .name = "Title", .kind = .screen, .canvas = .{ 360, 640 }, .base = null, .root = 0, .exposes = &.{}, .states = &.{}, .behaviors = &.{} }},
+            .nodes = &.{.{ .end = 1, .component = null, .local = .{
+                .name = "Title",
+                .padding = .{ 16, 16 },
+                .text = .{ .style = "title", .str = .{ .literal = config.title } },
+            } }},
+            .textures = &.{},
+        }, "Title", game.text.apiEngine());
+        game.cache = .init(a);
         game.elapsed = 0;
     }
 
@@ -42,13 +61,22 @@ const Game = struct {
             .dst = .{ .x = w * 0.25, .y = h * (0.45 + 0.15 * pulse), .w = w * 0.5, .h = h * 0.1 },
             .tint = .{ .r = 181, .g = 205, .b = 178, .a = 255 },
         } };
-        _ = game.drawer.present(ctx.window, .{ .below_ui = &.{rect} }) catch |failure| switch (failure) {
+        _ = try ui.layout.ensure(&game.tree, ctx.metrics.apply(&game.tree));
+        const display = try game.cache.get(&game.tree);
+        _ = game.drawer.present(ctx.window, .{
+            .below_ui = &.{rect},
+            .ui_commands = display.list.commands,
+            .text = .{ .engine = game.text.apiEngine(), .uploads = game.text.takeUploads() },
+        }) catch |failure| switch (failure) {
             error.SwapchainUnavailable => return,
             else => return failure,
         };
     }
 
     pub fn quit(game: *Game, _: *host.app.Context) void {
+        game.cache.deinit();
+        game.tree.deinit();
+        game.text.deinit();
         game.drawer.deinit();
     }
 };

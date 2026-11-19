@@ -1,5 +1,6 @@
 pub const sdl = @import("sdl");
 pub const ui = @import("gk_ui");
+pub const text = @import("gk_ui_text");
 pub const input = @import("gk_ui_policy").input;
 pub const safe_area = @import("gk_ui_policy").safe_area;
 pub const app = @import("src/app.zig");
