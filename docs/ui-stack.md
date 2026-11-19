@@ -404,6 +404,32 @@ One engine for all text, every script, English included. The U3 [text implementa
   screen offsets with shake.
   See [presentation policy](port-catalog.md#d2d7-core-runtime-services-policy-cores-only).
 
+### View navigation
+
+`ui_policy.navigation.ViewNavigator` emits host operations. `requestSwitch` rewinds history to a
+matching entry or appends a new one. `requestPush` appends an entry even if that view is already deeper
+in history. A push of the current view is ignored. The host plays the animation and reports
+`transitionDone`; the stack settles at that point. `current` tracks the destination while animating.
+
+The default `replace` interrupt policy keeps the outgoing animation running while the new target
+loads and sets up. `retarget` discards the old incoming view and starts the new view at the sampled
+incoming progress. `reverse` plays both tracks backward from their sampled progress. Back during an
+animation returns to its outgoing view, as does switching or pushing that view. Under `cancel`, a distinct
+interrupt with an outgoing view reverses the animation and consumes the request. The first animation
+has no outgoing view, so switch and push can replace its target and back returns `NothingToGoBack`.
+Repeats of the active target or the current reversal coalesce. A replacement still loading can
+itself be replaced. Its former load completes as a preload. An outstanding setup, go-back, refresh or
+initial load returns `Busy` while its host completion is pending.
+
+Treat hide/show/retarget/reverse as visual operations. Compare `settledView` before and after
+navigation calls to deliver one exit and one enter per settled change. Retargeted incoming views
+and reversals leave the settled lifecycle untouched. Pass the operation's `animation_id` to
+`transitionDoneFor` so superseded completions are ignored. C and C# hosts can drain the IDs using
+`gk_view_nav_ops_with_ids`.
+If the old animation reaches its endpoint while a replacement prepares, retain its endpoint until setup
+succeeds or fails. The navigator defers history settlement in this case. Preload views and reserve
+history and operation buffers during warmup for allocation-free input and animation.
+
 ## 7. Editor
 
 A full visual editor: a desktop app on Linux first. **Stack (decided): a native Zig app using Dear ImGui (docking
