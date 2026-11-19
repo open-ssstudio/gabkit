@@ -112,6 +112,14 @@ pub fn build(b: *std.Build) void {
     example_run.addPassthruArgs();
     b.step("example", "Build the portrait example, or run it with arguments").dependOn(&example_run.step);
 
+    const stress = executable(b, native, "text-stress", "tools/text-stress.zig");
+    stress.root_module.addImport("gk_rng", native.rng);
+    b.installArtifact(stress);
+    const stress_run = b.addRunArtifact(stress);
+    stress_run.addPassthruArgs();
+    stress_run.stdio = .inherit;
+    b.step("text-stress", "Run the UI text renderer stress sequence").dependOn(&stress_run.step);
+
     const cross_optimize = b.option(std.builtin.OptimizeMode, "cross-optimize", "Mobile optimization") orelse .safe;
     const cross_strip = b.option(bool, "cross-strip", "Strip mobile binaries") orelse true;
     const consumer = b.step("consumer", "Build the host consumer natively and for both Android ABIs");
@@ -164,7 +172,7 @@ fn consumerBuild(b: *std.Build, args: []const []const u8) std.Build.LazyPath {
     return build_consumer.addOutputDirectoryArg("consumer");
 }
 
-const Modules = struct { host: *std.Build.Module, ui: *std.Build.Dependency };
+const Modules = struct { host: *std.Build.Module, ui: *std.Build.Dependency, rng: *std.Build.Module };
 
 const Android = @import("sdl_android.zig");
 const android_apk = @import("android_apk.zig");
@@ -253,7 +261,7 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     } else if (!ios) {
         host.linkLibrary(source.artifact("SDL3"));
     }
-    return .{ .host = host, .ui = ui };
+    return .{ .host = host, .ui = ui, .rng = gabkit.module("gk_rng") };
 }
 
 pub fn androidTarget(b: *std.Build, arch: std.Target.Cpu.Arch) std.Build.ResolvedTarget {

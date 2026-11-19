@@ -308,6 +308,26 @@ root and an optional snapshot path. Drag or wheel-scroll and tap to highlight th
 Pass `--benchmark 240` in place of the snapshot path for 1080 × 2160, fence-complete direct presentation
 timing after warm-up. The example uses immediate presentation when the window supports it.
 
+`zig build text-stress` runs Fill, Random colour, Random rich text and Rainbow on a 1080 × 2160
+reference canvas, with a vsynced window and a GabKit statistics panel. Press Space or tap to advance
+and Esc to quit. `--bench` runs both presets offscreen with 300 measured frames per phase. It prints
+the load averages from `/proc/loadavg` at startup and flags a one-minute average above 2 in each table.
+SDF is the default. Pass `--bitmap` for coverage glyphs and `--standard` or `--dense` to select one preset.
+`--rich-percent N` sets the share of rows replaced each frame (default 25). `--video FILE.mp4` captures
+both SDF presets at 60 fps with ffmpeg and writes a 540 × 1080 `-discord.mp4` copy. `--shots DIR`
+writes four PNGs and a 540 × 1080 animated rainbow GIF with ImageMagick. The tool uses a local
+monospace family when available, accepts `--font` for a local monospace font, and falls back to
+bundled Noto Sans with approximate diagonal bands. The host's default ReleaseFast build measures
+UI update and layout, text-engine layout including shaping and rasterization, command emission,
+and atlas snapshot plus drawer preparation and submission. Offscreen CPU times exclude the explicit
+post-submit wait, readback and encoding. Bench and video first warm Fill and Random colour for 60
+frames each and run one full warm-up cycle of each rich phase to populate caches. They reset the
+phase and seed before sampling, so the results describe a repeated sequence with warm caches.
+Video measures both presets without capture, then replays the sequence and checks each frame's
+glyphs, layout calls, draws and atlas upload counts, bytes and pages against those samples. A
+separate overlay shows the measured frame's counts, rolling one-second median and p95, and
+allocations since warm-up. Allocation counters cover GabKit's Zig allocators and SDL memory calls.
+
 ```sh
 zig build example -- <resss02.uib> <asset-base> <font-asset-root> [screenshot.png]
 zig build shot -- <resss02.uib> Forge 1080 2160 forge.png <font-asset-root> --assets <asset-base>
