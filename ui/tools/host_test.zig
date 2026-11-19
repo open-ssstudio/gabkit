@@ -86,7 +86,7 @@ test "Zig host shapes text, adds twenty typed rows, picks and reads a node" {
     try nodes.@"/Rows"().setPositionOffset(.{ 0, -20 });
     const scrolled = try screen.frame();
     try std.testing.expect(!scrolled.relayout);
-    try std.testing.expect(scrolled.patched != null);
+    try std.testing.expect(scrolled.changed);
     try std.testing.expectEqual(ids[1], try screen.hitTest(5, 25, null));
     try std.testing.expectEqual(null, try screen.hitTest(5, 190, null));
     try std.testing.expectEqual(@as(f32, 0), (try screen.read(ids[0])).rect.y);
@@ -100,7 +100,7 @@ test "Zig host shapes text, adds twenty typed rows, picks and reads a node" {
     try std.testing.expectEqual(ids[1], try screen.hitTest(5, 75, null));
     try screen.removeItem(ids[0]);
     const replacement = (try row.add(&screen, parent)).@"/"();
-    try std.testing.expectEqual(@as(u16, @truncate(ids[0])), @as(u16, @truncate(replacement.id)));
+    try std.testing.expectEqual(@as(u32, @truncate(ids[0])), @as(u32, @truncate(replacement.id)));
     try std.testing.expect(replacement.id != ids[0]);
     try std.testing.expectError(error.UnknownNode, first.@"/"().set(.visible, false));
 

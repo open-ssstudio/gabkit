@@ -469,6 +469,10 @@ test "twin matches full layout and draw lists over random writes" {
             const stack = check.incremental.find("Stack").?;
             if (!check.incremental.nodes[stack].p.visible) try check.apply(stack, 3, rng);
             if (!check.incremental.nodes[label].p.visible) try check.apply(label, 3, rng);
+            for ([_]tree.Id{ 0, stack }) |id| {
+                try check.incremental.set(id, .clip, false);
+                try check.reference.set(id, .clip, false);
+            }
             try check.apply(label, 39, rng);
             const layouts_before_locale = probe.created;
             try check.apply(label, 40, rng);
@@ -709,6 +713,7 @@ test "outline is carried on glyph commands in canvas units and patched without r
     defer cache.deinit();
     var zoomed = view;
     zoomed.zoom = 2;
+    try t.set(t.find("Clip/Stack").?, .y, -20);
     _ = try layout.ensure(&t, zoomed);
     _ = try cache.get(&t);
     const label = t.find("Clip/Stack/Text").?;
@@ -1113,8 +1118,8 @@ test "batched twin checks item recycling, nesting, reordering and writes" {
     try pair.check();
     try testing.expectEqual(@as(f32, 0), pair.incremental.readNode(second).?.rect.y);
     try pair.removeItem(first);
-    try testing.expectEqual(@as(?tree.Id, null), pair.incremental.slot(nested));
-    try testing.expectEqual(@as(?tree.Id, null), pair.incremental.slot(icon));
+    try testing.expectEqual(null, pair.incremental.slot(nested));
+    try testing.expectEqual(null, pair.incremental.slot(icon));
     const replacement = try pair.addItem(1, "Row");
     try testing.expect(replacement > nested);
     var prng = std.Random.DefaultPrng.init(42);
@@ -1174,7 +1179,7 @@ test "non-wrapping text aligns signed overflow and reuses intrinsic layout" {
     try testing.expectEqual(@as(f32, -15), wrapped.list.commands[0].glyph.dst.x);
 }
 
-test "runtime IDs reject stale generations through a million recycling cycles" {
+test "runtime IDs reject stale generations and skip zero on wrap" {
     const model: uib.Model = .{
         .textures = &.{},
         .documents = &.{ doc("List", .screen, 0), doc("Row", .component, 2) },
@@ -1189,27 +1194,104 @@ test "runtime IDs reject stale generations through a million recycling cycles" {
     defer t.deinit();
     const first = try t.addItem(0, "Row");
     const icon = try t.itemNode(first, 1);
+    const slot = t.slot(first).?;
     try t.moveItem(first, 1);
     try testing.expectEqual(@as(?tree.Id, 1), t.find("Row"));
     try testing.expectEqual(first + 1, icon);
+    try testing.expectEqual(@as(tree.Id, 1), first >> 32);
+    try testing.expectEqual(null, t.slot(slot));
+    try testing.expectEqual(null, t.slot((@as(tree.Id, 1) << 32) | 1));
+
     try t.removeItem(first);
-    var previous = first;
-    for (1..1_000_000) |cycle| {
-        const id = try t.addItem(0, "Row");
-        if (cycle == 1) {
-            try testing.expectEqual(@as(u16, @truncate(first)), @as(u16, @truncate(id)));
-            try testing.expectError(error.UnknownNode, t.set(icon, .visible, false));
-            try testing.expectEqual(@as(tree.Id, 2), id >> 16);
-        }
-        if (cycle == std.math.maxInt(u16)) {
-            try testing.expectEqual(@as(tree.Id, std.math.maxInt(u16)), previous >> 16);
-            try testing.expectEqual(@as(tree.Id, 1), id >> 16);
-            try testing.expect(@as(u16, @truncate(id)) != @as(u16, @truncate(previous)));
-        }
-        try testing.expectError(error.UnknownNode, t.removeItem(previous));
-        try t.removeItem(id);
-        previous = id;
-    }
+    const second = try t.addItem(0, "Row");
+    try testing.expectEqual(slot, t.slot(second).?);
+    try testing.expectEqual(@as(tree.Id, 2), second >> 32);
+    try testing.expectError(error.UnknownNode, t.set(icon, .visible, false));
     try testing.expectError(error.UnknownNode, t.removeItem(first));
+
+    try t.removeItem(second);
+    t.nodes[slot].generation = std.math.maxInt(u32) - 1;
+    const last = try t.addItem(0, "Row");
+    try testing.expectEqual(@as(tree.Id, std.math.maxInt(u32)), last >> 32);
+    try t.removeItem(last);
+    const wrapped = try t.addItem(0, "Row");
+    try testing.expectEqual(first, wrapped);
+    try testing.expectEqual(slot, t.slot(wrapped).?);
+    try testing.expectError(error.UnknownNode, t.removeItem(last));
     try testing.expectEqual(@as(?tree.Id, 1), t.find("Row"));
+}
+
+test "50 eleven-node rows recycle for 200000 frames without growing at the default cap" {
+    var nodes: [13]uib.Node = undefined;
+    nodes[0] = .{ .end = 2, .component = null, .local = .{ .name = "Viewport" } };
+    nodes[1] = .{ .end = 2, .component = null, .local = .{ .name = "List" } };
+    nodes[2] = .{ .end = 13, .component = null, .local = .{ .name = "Row" } };
+    for (3..13) |i| nodes[i] = .{ .end = @intCast(i + 1), .component = null, .local = .{ .name = "Child" } };
+    const model: uib.Model = .{
+        .textures = &.{},
+        .documents = &.{ doc("List", .screen, 0), doc("Row", .component, 2) },
+        .nodes = &nodes,
+    };
+    var allocator = testing.FailingAllocator.init(a, .{});
+    var t = try tree.Tree.init(allocator.allocator(), model, "List", null);
+    defer t.deinit();
+    try testing.expectEqual(@as(usize, 1024), t.max_nodes);
+    var ids: [50]tree.Id = undefined;
+    for (&ids) |*id| id.* = try t.addItem(1, "Row");
+    const first = ids[0];
+    const list_node = t.readNode(1).?;
+    const allocated = allocator.allocated_bytes;
+    for (0..200_000) |_| {
+        for (ids) |id| try t.removeItem(id);
+        for (&ids) |*id| id.* = try t.addItem(1, "Row");
+    }
+    try testing.expectEqual(allocated, allocator.allocated_bytes);
+    try testing.expect(list_node == t.readNode(1).?);
+    try testing.expectEqual(@as(usize, 552), t.nodes.len);
+    try testing.expectEqual(@as(tree.Id, 200_001), ids[0] >> 32);
+    try testing.expectError(error.UnknownNode, t.removeItem(first));
+}
+
+test "scroll patches visible nodes and culls subtrees consistently with picking" {
+    const model: uib.Model = .{
+        .textures = textures,
+        .documents = &.{doc("Screen", .screen, 0)},
+        .nodes = &.{
+            .{ .end = 6, .component = null, .local = .{ .name = "Root", .size = px(60, 30), .clip = true } },
+            .{ .end = 6, .component = null, .local = .{ .name = "NestedClip", .size = px(60, 60), .clip = true } },
+            .{ .end = 6, .component = null, .local = .{ .name = "Content", .size = px(60, 80) } },
+            .{ .end = 4, .component = null, .local = .{ .name = "First", .size = px(20, 20), .sprite = .{ .tex = "art.png" } } },
+            .{ .end = 6, .component = null, .local = .{ .name = "Second", .size = px(20, 20), .offset = .{ 0, 35 } } },
+            .{ .end = 6, .component = null, .local = .{ .name = "Overflow", .size = px(20, 20), .offset = .{ 0, -10 }, .sprite = .{ .tex = "art.png" } } },
+        },
+    };
+    var pair = try twin.Twin.init(a, model, "Screen", null, view.pixels);
+    defer pair.deinit();
+    try pair.check();
+    const t = &pair.incremental;
+    try testing.expectEqual(@as(usize, 5), pair.cache.commands.items.len);
+    const culled = emit.commandNode(t, 5);
+    try testing.expectEqual(culled.cmd_begin, culled.cmd_end);
+    // The overflow child would overlap both clips if its parent were traversed.
+    try testing.expectEqual(@as(?tree.Id, 2), hit.hitTest(t, 5, 27, null));
+
+    for ([_]f32{ -2, -12, 0 }) |offset| {
+        try t.setPositionOffset(2, .{ 0, offset });
+        try pair.reference.setPositionOffset(2, .{ 0, offset });
+        try testing.expect(!try layout.ensure(t, pair.view));
+        // An individual paint write can share a dirty subtree with a scroll write.
+        try t.set(3, .alpha, 170);
+        try pair.reference.set(3, .alpha, 170);
+        _ = try layout.ensure(t, pair.view);
+        const frame = try pair.cache.get(t);
+        if (offset == -2) try testing.expectEqual(emit.Cache.Span{ .begin = 2, .end = 3 }, frame.patched.?);
+        if (offset == -12) {
+            try testing.expectEqual(@as(usize, 6), frame.list.commands.len);
+            try testing.expectEqual(@as(?tree.Id, 5), hit.hitTest(t, 5, 15, null));
+        } else {
+            try testing.expectEqual(@as(usize, 5), frame.list.commands.len);
+            try testing.expectEqual(@as(?tree.Id, 2), hit.hitTest(t, 5, 27, null));
+        }
+        try pair.check();
+    }
 }

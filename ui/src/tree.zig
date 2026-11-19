@@ -5,7 +5,9 @@ const uib = @import("uib.zig");
 const text = @import("gk_ui_text_api");
 const draw = @import("draw.zig");
 const Allocator = std.mem.Allocator;
-pub const Id = u32;
+/// The high 32 bits store a generation. Authored nodes use generation zero.
+pub const Id = u64;
+pub const Index = u32;
 pub const Error = error{ OutOfMemory, UnknownElement, UnknownNode, UnknownState, InvalidProperty, InvalidValue, ExpansionLimit };
 
 pub const PaintTransform = struct {
@@ -30,18 +32,18 @@ pub const Localize = struct {
 
 pub const Node = struct {
     p: schema.Node,
-    parent: ?Id,
-    first: ?Id = null,
-    last: ?Id = null,
-    next: ?Id = null,
-    prev: ?Id = null,
+    parent: ?Index,
+    first: ?Index = null,
+    last: ?Index = null,
+    next: ?Index = null,
+    prev: ?Index = null,
     position_offset: [2]f32 = .{ 0, 0 },
-    generation: u16 = 0,
-    item_root: ?Id = null,
+    generation: u32 = 0,
+    item_root: ?Index = null,
     component: ?u32 = null,
     state_doc: ?u32 = null,
     base_record: u32 = 0,
-    base_id: Id = 0,
+    base_id: Index = 0,
     texture: ?draw.TextureId = null,
     rect: draw.Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
     allocation: ?f32 = null,
@@ -53,6 +55,8 @@ pub const Node = struct {
     arrange_dirty: bool = true,
     queued: bool = false,
     paint_queued: bool = false,
+    paint_subtree: bool = false,
+    paint_skipped: bool = false,
     paint: PaintTransform = .{},
     cmd_begin: u32 = 0,
     cmd_self_end: u32 = 0,
@@ -89,8 +93,8 @@ pub const Tree = struct {
     identity: u32,
     revision: u64 = 1,
     layout_revision: u64 = 0,
-    layout_dirty: std.ArrayList(Id) = .empty,
-    paint_dirty: std.ArrayList(Id) = .empty,
+    layout_dirty: std.ArrayList(Index) = .empty,
+    paint_dirty: std.ArrayList(Index) = .empty,
     paint_full: bool = true,
     emit_epoch: u64 = 0,
     laid_out: bool = false,
@@ -99,18 +103,18 @@ pub const Tree = struct {
     state_writes: std.ArrayList(Write) = .empty,
     base_values: BaseValues,
     pending: std.ArrayList(schema.Node) = .empty,
-    pending_ids: std.ArrayList(Id) = .empty,
+    pending_ids: std.ArrayList(Index) = .empty,
     pending_index: []?usize,
     node_capacity: usize,
     pending_capacity: usize,
-    static_count: Id,
+    static_count: Index,
     max_nodes: usize,
     components: std.AutoHashMapUnmanaged(u32, Pool) = .empty,
 
     const Pool = struct {
         template: *Tree,
-        free: ?Id = null,
-        free_last: ?Id = null,
+        free: ?Index = null,
+        free_last: ?Index = null,
         available: usize = 0,
         height: usize,
     };
@@ -152,9 +156,9 @@ pub const Tree = struct {
             defer build.writes.deinit(a);
             _ = try build.instantiate(model.documents[doc].root, doc, null, null, 0);
             if (build.len != nodes.len) return error.ExpansionLimit;
-            const indices = try a.alloc(Id, nodes.len);
+            const indices = try a.alloc(Index, nodes.len);
             defer a.free(indices);
-            var next: Id = 0;
+            var next: Index = 0;
             try build.order(0, indices, &next, 0);
             for (nodes) |*n| {
                 n.parent = remap(indices, n.parent);
@@ -169,7 +173,7 @@ pub const Tree = struct {
                 while (destination.* != i) {
                     const j = destination.*;
                     std.mem.swap(Node, &nodes[i], &nodes[j]);
-                    std.mem.swap(Id, destination, &indices[j]);
+                    std.mem.swap(Index, destination, &indices[j]);
                 }
             }
         }
@@ -229,18 +233,18 @@ pub const Tree = struct {
         return t.publicId(index);
     }
 
-    pub fn slot(t: *const Tree, id: Id) ?Id {
-        const index: u16 = @truncate(id);
-        const generation: u16 = @truncate(id >> 16);
+    pub fn slot(t: *const Tree, id: Id) ?Index {
+        const index: Index = @truncate(id);
+        const generation: u32 = @intCast(id >> 32);
         if (generation == 0) return if (index < t.static_count) index else null;
         if (index >= t.nodes.len) return null;
         const node = &t.nodes[index];
         return if (node.item_root != null and node.generation == generation) index else null;
     }
 
-    pub fn publicId(t: *const Tree, index: Id) Id {
+    pub fn publicId(t: *const Tree, index: Index) Id {
         std.debug.assert(index < t.static_count or t.nodes[index].item_root != null);
-        return (@as(Id, t.nodes[index].generation) << 16) | index;
+        return (@as(Id, t.nodes[index].generation) << 32) | index;
     }
 
     /// The returned pointer can be invalidated by reserve or addItem.
@@ -249,7 +253,7 @@ pub const Tree = struct {
     }
 
     /// Indices from generated component bindings are relative to the expanded component root.
-    pub fn itemNode(t: *const Tree, item: Id, index: Id) Error!Id {
+    pub fn itemNode(t: *const Tree, item: Id, index: Index) Error!Id {
         const root = t.slot(item) orelse return error.UnknownNode;
         const component = t.nodes[root].component orelse return error.UnknownNode;
         if (index >= t.components.get(component).?.template.nodes.len) return error.UnknownNode;
@@ -311,14 +315,14 @@ pub const Tree = struct {
         @memset(t.pending_index.ptr[t.nodes.len..total], null);
         t.pending_index = t.pending_index.ptr[0..total];
         while (t.nodes.len < total) {
-            const root: Id = @intCast(t.nodes.len);
+            const root: Index = @intCast(t.nodes.len);
             t.nodes = t.nodes.ptr[0 .. root + width];
             for (t.nodes[root..]) |*node| node.* = .{ .p = .{ .name = "" }, .parent = null };
             t.enqueueFree(pool, root);
         }
     }
 
-    fn enqueueFree(t: *Tree, pool: *Pool, root: Id) void {
+    fn enqueueFree(t: *Tree, pool: *Pool, root: Index) void {
         t.nodes[root].next = null;
         if (pool.free_last) |last| t.nodes[last].next = root else pool.free = root;
         pool.free_last = root;
@@ -334,7 +338,7 @@ pub const Tree = struct {
         const target = t.slot(parent) orelse return error.UnknownNode;
         const pool = try t.poolFor(doc);
         var depth: usize = 0;
-        var ancestor: ?Id = target;
+        var ancestor: ?Index = target;
         while (ancestor) |index| : (ancestor = t.nodes[index].parent) depth += 1;
         const template = pool.template;
         if (depth + pool.height > depth_limit) return error.ExpansionLimit;
@@ -343,7 +347,8 @@ pub const Tree = struct {
         pool.free = t.nodes[root].next;
         if (pool.free == null) pool.free_last = null;
         pool.available -= 1;
-        const generation = t.nodes[root].generation + 1;
+        const previous = t.nodes[root].generation;
+        const generation = if (previous == std.math.maxInt(u32)) 1 else previous + 1;
         for (template.nodes, t.nodes[root..][0..template.nodes.len]) |base, *node| {
             const strings = node.owned_strings;
             node.* = base;
@@ -372,7 +377,7 @@ pub const Tree = struct {
         t.structureChanged(parent);
     }
 
-    fn dropRemoved(t: *Tree, list: *std.ArrayList(Id)) void {
+    fn dropRemoved(t: *Tree, list: *std.ArrayList(Index)) void {
         var keep: usize = 0;
         for (list.items) |index| {
             if (index >= t.static_count and t.nodes[index].item_root == null) continue;
@@ -382,7 +387,7 @@ pub const Tree = struct {
         list.shrinkRetainingCapacity(keep);
     }
 
-    fn recycle(t: *Tree, root: Id) void {
+    fn recycle(t: *Tree, root: Index) void {
         const pool = t.components.getPtr(t.nodes[root].component.?).?;
         t.detach(root);
         for (t.nodes[root..][0..pool.template.nodes.len]) |*node| {
@@ -394,17 +399,7 @@ pub const Tree = struct {
             t.invalidateText(node);
             node.item_root = null;
         }
-        // A component's contiguous slots share one generation so bindings can add a node ordinal.
-        if (t.nodes[root].generation != std.math.maxInt(u16)) {
-            t.enqueueFree(pool, root);
-        } else {
-            for (t.nodes[root..][0..pool.template.nodes.len]) |*node| {
-                for (&node.owned_strings) |*buffer| {
-                    buffer.deinit(t.a);
-                    buffer.* = .empty;
-                }
-            }
-        }
+        t.enqueueFree(pool, root);
     }
 
     /// Move the item before a sibling, or to the end when before is null.
@@ -423,7 +418,7 @@ pub const Tree = struct {
         t.structureChanged(parent);
     }
 
-    fn attach(t: *Tree, root: Id, parent: Id, before: ?Id) void {
+    fn attach(t: *Tree, root: Index, parent: Index, before: ?Index) void {
         const p = &t.nodes[parent];
         const prev = if (before) |id| t.nodes[id].prev else p.last;
         t.nodes[root].parent = parent;
@@ -433,14 +428,14 @@ pub const Tree = struct {
         if (before) |id| t.nodes[id].prev = root else p.last = root;
     }
 
-    fn detach(t: *Tree, root: Id) void {
+    fn detach(t: *Tree, root: Index) void {
         const node = &t.nodes[root];
         const p = &t.nodes[node.parent.?];
         if (node.prev) |id| t.nodes[id].next = node.next else p.first = node.next;
         if (node.next) |id| t.nodes[id].prev = node.prev else p.last = node.prev;
     }
 
-    fn structureChanged(t: *Tree, parent: Id) void {
+    fn structureChanged(t: *Tree, parent: Index) void {
         t.revision +%= 1;
         t.paint_full = true;
         t.markLayout(parent);
@@ -521,7 +516,7 @@ pub const Tree = struct {
         try t.select(0, &.{.{ .category = category, .name = state }}, false);
     }
 
-    fn select(t: *Tree, id: Id, selections: []const schema.Selection, publish: bool) Error!void {
+    fn select(t: *Tree, id: Index, selections: []const schema.Selection, publish: bool) Error!void {
         t.state_writes.clearRetainingCapacity();
         var budget: usize = work_limit;
         const collector: Collector = .{ .a = t.a, .model = t.model, .nodes = t.nodes, .writes = &t.state_writes, .budget = &budget };
@@ -548,7 +543,7 @@ pub const Tree = struct {
         for (t.pending_ids.items, t.pending.items) |target, p| t.commit(target, t.nodes[target].p, p);
     }
 
-    fn commit(t: *Tree, id: Id, old: schema.Node, new: schema.Node) void {
+    fn commit(t: *Tree, id: Index, old: schema.Node, new: schema.Node) void {
         if (schema.equal(old, new)) return;
         const n = &t.nodes[id];
         n.p = new;
@@ -578,7 +573,7 @@ pub const Tree = struct {
         }
     }
 
-    pub fn markLayout(t: *Tree, start: Id) void {
+    pub fn markLayout(t: *Tree, start: Index) void {
         var id = start;
         while (true) {
             const n = &t.nodes[id];
@@ -595,7 +590,7 @@ pub const Tree = struct {
         }
     }
 
-    pub fn markPaint(t: *Tree, id: Id) void {
+    pub fn markPaint(t: *Tree, id: Index) void {
         const n = &t.nodes[id];
         if (n.paint_queued) return;
         n.paint_queued = true;
@@ -603,7 +598,10 @@ pub const Tree = struct {
     }
 
     pub fn clearPaint(t: *Tree) void {
-        for (t.paint_dirty.items) |id| t.nodes[id].paint_queued = false;
+        for (t.paint_dirty.items) |id| {
+            t.nodes[id].paint_queued = false;
+            t.nodes[id].paint_subtree = false;
+        }
         t.paint_dirty.clearRetainingCapacity();
         t.paint_full = false;
     }
@@ -631,10 +629,9 @@ pub const Tree = struct {
         t.markSubtreePaint(id);
     }
 
-    pub fn markSubtreePaint(t: *Tree, id: Id) void {
+    pub fn markSubtreePaint(t: *Tree, id: Index) void {
         t.markPaint(id);
-        var child = t.nodes[id].first;
-        while (child) |index| : (child = t.nodes[index].next) t.markSubtreePaint(index);
+        t.nodes[id].paint_subtree = true;
     }
 
     /// The locale tag and lookup context must stay valid until the next locale change.
@@ -648,7 +645,7 @@ pub const Tree = struct {
         for (t.nodes, 0..) |*n, i| {
             if (n.p.text == null or (i >= t.static_count and n.item_root == null)) continue;
             t.invalidateText(n);
-            const id: Id = @intCast(i);
+            const id: Index = @intCast(i);
             t.markPaint(id);
             if (n.p.size.w == .fit or n.p.size.h == .fit) t.markLayout(id);
         }
@@ -814,21 +811,21 @@ fn assign(n: *schema.Node, prop: schema.Property, v: schema.Value) bool {
     return true;
 }
 
-fn remap(indices: []const Id, id: ?Id) ?Id {
+fn remap(indices: []const Index, id: ?Index) ?Index {
     return if (id) |i| indices[i] else null;
 }
 
-fn shift(id: ?Id, offset: Id) ?Id {
+fn shift(id: ?Index, offset: Index) ?Index {
     return if (id) |i| i + offset else null;
 }
 
-fn findIn(nodes: []const Node, root: Id, path: []const u8, authored_only: bool) ?Id {
+fn findIn(nodes: []const Node, root: Index, path: []const u8, authored_only: bool) ?Index {
     if (root >= nodes.len) return null;
     if (path.len == 0) return root;
     var cur = root;
     var parts = std.mem.splitScalar(u8, path, '/');
     while (parts.next()) |part| {
-        var runtime_match: ?Id = null;
+        var runtime_match: ?Index = null;
         var child = nodes[cur].first;
         while (child) |id| : (child = nodes[id].next) {
             if (!schema.eql(nodes[id].p.name, part)) continue;
@@ -857,14 +854,14 @@ fn findState(model: uib.Model, origin: ?u32, selection: schema.Selection) ?schem
 
 const work_limit = 4_000_000;
 const depth_limit = 256;
-const CategoryKey = struct { scope: Id, name: []const u8 };
+const CategoryKey = struct { scope: Index, name: []const u8 };
 
 const BaseValues = struct {
     heads: std.AutoHashMapUnmanaged(Address, usize) = .empty,
     records: std.ArrayList(Record) = .empty,
     origins: std.ArrayList(Origin) = .empty,
 
-    const Address = struct { id: Id, prop: schema.Property };
+    const Address = struct { id: Index, prop: schema.Property };
     const Record = struct { write: Write, prev: ?usize };
     const Origin = struct { category: CategoryKey, parent: ?usize };
     const empty: BaseValues = .{};
@@ -875,7 +872,7 @@ const BaseValues = struct {
         base.origins.deinit(a);
     }
 
-    fn remember(base: *BaseValues, a: Allocator, id: Id, write: Write) Error!void {
+    fn remember(base: *BaseValues, a: Allocator, id: Index, write: Write) Error!void {
         const prop = if (write.prop == .gap) .layout else write.prop;
         try base.records.ensureUnusedCapacity(a, 1);
         const head = try base.heads.getOrPut(a, .{ .id = id, .prop = prop });
@@ -931,7 +928,7 @@ const BaseValues = struct {
 };
 
 const Write = struct {
-    id: Id,
+    id: Index,
     prop: schema.Property,
     value: schema.Value = undefined,
     origin: ?usize = null,
@@ -973,7 +970,7 @@ const Collector = struct {
         c.budget.* -= n;
     }
 
-    fn select(c: Collector, id: Id, selection: schema.Selection, depth: usize, parent: ?usize) Error!void {
+    fn select(c: Collector, id: Index, selection: schema.Selection, depth: usize, parent: ?usize) Error!void {
         const state = findState(c.model, c.nodes[id].state_doc, selection) orelse return error.UnknownState;
         try c.spend(state.reset.len, depth);
         const category: CategoryKey = .{ .scope = c.nodes[id].base_id, .name = selection.category };
@@ -989,7 +986,7 @@ const Collector = struct {
         try c.collect(id, state.set, depth, origin);
     }
 
-    fn collect(c: Collector, id: Id, patches: []const schema.Patch, depth: usize, origin: ?usize) Error!void {
+    fn collect(c: Collector, id: Index, patches: []const schema.Patch, depth: usize, origin: ?usize) Error!void {
         try c.spend(patches.len, depth);
         for (patches) |patch| {
             if (patch.prop != .state) continue;
@@ -1015,7 +1012,7 @@ const Builder = struct {
     base_values: *BaseValues,
     keep_base: bool,
 
-    fn instantiate(b: *Builder, index: u32, doc: ?u32, parent: ?Id, reuse: ?Id, depth: usize) Error!Id {
+    fn instantiate(b: *Builder, index: u32, doc: ?u32, parent: ?Index, reuse: ?Index, depth: usize) Error!Index {
         if (depth >= depth_limit or b.budget == 0) return error.ExpansionLimit;
         b.budget -= 1;
         const record = b.model.nodes[index];
@@ -1023,7 +1020,7 @@ const Builder = struct {
         const id = if (reuse) |id| id else blk: {
             // countInstances checks only document-root extents; an unvalidated model can disagree with it.
             if (b.len == b.nodes.len) return error.ExpansionLimit;
-            const id: Id = @intCast(b.len);
+            const id: Index = @intCast(b.len);
             b.len += 1;
             b.nodes[id] = .{ .p = local, .parent = parent, .base_id = id };
             if (parent) |p| {
@@ -1079,7 +1076,7 @@ const Builder = struct {
         return id;
     }
 
-    fn order(b: Builder, id: Id, indices: []Id, next: *Id, depth: usize) Error!void {
+    fn order(b: Builder, id: Index, indices: []Index, next: *Index, depth: usize) Error!void {
         if (depth >= depth_limit) return error.ExpansionLimit;
         const index = next.*;
         indices[id] = index;

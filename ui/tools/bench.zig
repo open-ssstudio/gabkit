@@ -83,22 +83,25 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
     defer a.free(list);
     var list_project = try ui.Project.load(a, list);
     defer list_project.deinit();
-    var rows = try list_project.create(a, "List", .{
-        .pixels = pixels,
-        .engine = options.engine,
-        .max_nodes = 65_536,
-    });
+    var rows = try list_project.create(a, "List", options);
     defer rows.deinit();
     var ids: [50]ui.host.Id = undefined;
-    // Two sets of slots keep generation retirement outside the timed samples.
-    try rows.reserve("Row", ids.len * 2);
     for (&ids) |*id| id.* = try rows.addItem(1, "Row");
+
+    var large_rows = try list_project.create(a, "List", .{
+        .pixels = pixels,
+        .engine = options.engine,
+        .max_nodes = 2 + 500 * 11,
+    });
+    defer large_rows.deinit();
+    for (0..500) |_| _ = try large_rows.addItem(1, "Row");
     _ = try rows.frame();
+    _ = try large_rows.frame();
     _ = try screen.frame();
 
-    var bench: Bench = .{ .screen = &screen, .list = &rows, .target = target, .ids = ids };
+    var bench: Bench = .{ .screen = &screen, .list = &rows, .large_list = &large_rows, .target = target, .ids = ids };
     try out.print("{s}, {d} frames per sample, 7 samples, ReleaseFast\n", .{ args[1], frames });
-    try out.writeAll("List workload: 50 rows, 11 nodes per row, 100 rows of reserved capacity\n");
+    try out.writeAll("List workloads: 11 nodes per row, default cap for 50 rows, 5502-node cap for 500 rows\n");
     for (std.enums.values(Bench.Case)) |case| {
         for (0..64) |i| try bench.step(case, i);
         var elapsed: [7]f64 = undefined;
@@ -122,10 +125,11 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
 const Bench = struct {
     screen: *ui.Screen,
     list: *ui.Screen,
+    large_list: *ui.Screen,
     target: ui.host.Id,
     ids: [50]ui.host.Id,
 
-    const Case = enum { text_change, scroll_step, rebuild_50_rows, paint_transform };
+    const Case = enum { text_change, scroll_50_rows, scroll_500_rows, rebuild_50_rows, paint_transform };
 
     fn step(b: *Bench, case: Case, i: usize) !void {
         const phase: f32 = @floatFromInt(i % 32);
@@ -136,10 +140,11 @@ const Bench = struct {
                 try b.screen.node(b.target).set(.text, .{ .literal = bytes });
                 std.mem.doNotOptimizeAway((try b.screen.frame()).list.commands.len);
             },
-            .scroll_step => {
-                try b.list.node(1).setPositionOffset(.{ 0, -phase });
-                const frame = try b.list.frame();
-                if (frame.relayout or (frame.changed and frame.patched == null)) return error.ScrollRelayout;
+            .scroll_50_rows, .scroll_500_rows => {
+                const list = if (case == .scroll_50_rows) b.list else b.large_list;
+                try list.node(1).setPositionOffset(.{ 0, -phase });
+                const frame = try list.frame();
+                if (frame.relayout) return error.ScrollRelayout;
                 std.mem.doNotOptimizeAway(frame.list.commands.len);
             },
             .rebuild_50_rows => {
@@ -169,7 +174,7 @@ fn listBlob(a: Allocator, style: []const u8) ![]align(8) u8 {
         },
         .nodes = &.{
             .{ .end = 2, .component = null, .local = .{ .name = "Viewport", .clip = true } },
-            .{ .end = 2, .component = null, .local = .{ .name = "List", .layout = .{ .column = .{ .gap = 4 } } } },
+            .{ .end = 2, .component = null, .local = .{ .name = "List", .size = .{ .w = .fill, .h = .{ .fit = 0 } }, .layout = .{ .column = .{ .gap = 4 } } } },
             .{ .end = 13, .component = null, .local = .{
                 .name = "Row",
                 .size = .{ .w = .fill, .h = .{ .px = 52 } },

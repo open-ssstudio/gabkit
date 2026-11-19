@@ -73,13 +73,18 @@ pub const Twin = struct {
                 a.first != b.first or a.last != b.last or a.next != b.next or a.prev != b.prev or a.parent != b.parent)
                 return error.TopologyMismatch;
             if (i >= twin.incremental.static_count and a.item_root == null) continue;
-            if (a.cmd_begin != b.cmd_begin or a.cmd_self_end != b.cmd_self_end or a.cmd_end != b.cmd_end) {
-                twin.last_node = @intCast(i);
+            const index: tree.Index = @intCast(i);
+            const actual_range = emit.commandNode(&twin.incremental, index);
+            const expected_range = emit.commandNode(&twin.reference, index);
+            if (actual_range.cmd_begin != expected_range.cmd_begin or actual_range.cmd_self_end != expected_range.cmd_self_end or
+                actual_range.cmd_end != expected_range.cmd_end)
+            {
+                twin.last_node = twin.incremental.publicId(index);
                 return error.CommandRangeMismatch;
             }
-            if (!effectivelyVisible(&twin.reference, @intCast(i))) continue;
+            if (!effectivelyVisible(&twin.reference, index)) continue;
             if (!sameRect(a.rect, b.rect)) {
-                twin.last_node = @intCast(i);
+                twin.last_node = twin.incremental.publicId(index);
                 std.debug.print("rect for {s}: {any} != {any}\n", .{ a.p.name, a.rect, b.rect });
                 return error.LayoutMismatch;
             }
@@ -94,7 +99,7 @@ pub const Twin = struct {
     }
 
     pub fn step(twin: *Twin, random: std.Random) !void {
-        const index = random.uintLessThan(tree.Id, @intCast(twin.incremental.nodes.len));
+        const index = random.uintLessThan(tree.Index, @intCast(twin.incremental.nodes.len));
         const id = if (index < twin.incremental.static_count or twin.incremental.nodes[index].item_root != null)
             twin.incremental.publicId(index)
         else
@@ -308,8 +313,8 @@ pub const Twin = struct {
     }
 };
 
-fn effectivelyVisible(t: *const tree.Tree, id: tree.Id) bool {
-    var current: ?tree.Id = id;
+fn effectivelyVisible(t: *const tree.Tree, id: tree.Index) bool {
+    var current: ?tree.Index = id;
     while (current) |i| : (current = t.nodes[i].parent) {
         if (!t.nodes[i].p.visible) return false;
     }

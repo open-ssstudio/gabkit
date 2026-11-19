@@ -121,9 +121,19 @@ pub const Catalog = struct {
     styles: []const Style,
 
     pub fn parse(options: std.zon.parse.Options) !Catalog {
-        const catalog = try std.zon.parse.fromSlice(Catalog, options);
-        if (catalog.version != 2) return error.FontCatalogVersion;
-        return catalog;
+        const Wire = struct {
+            version: ?u32 = null,
+            binding_hash: ?u64 = null,
+            styles: []const Style,
+        };
+        const catalog = try std.zon.parse.fromSlice(Wire, options);
+        const version = catalog.version orelse if (catalog.binding_hash == null) @as(u32, 1) else 2;
+        if (version != 2) return error.FontCatalogVersion;
+        return .{
+            .version = version,
+            .binding_hash = catalog.binding_hash orelse return error.MissingBindingHash,
+            .styles = catalog.styles,
+        };
     }
 
     pub fn validate(catalog: Catalog, a: Allocator, project: @import("host.zig").Project) !void {
@@ -185,4 +195,25 @@ fn collectPatches(a: Allocator, names: *std.StringArrayHashMapUnmanaged(void), p
     for (patches) |patch| if (patch.prop == .style) {
         try names.put(a, patch.value.string, {});
     };
+}
+
+test "font catalog v1 reports its version before checking the binding hash" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var diag: std.zon.parse.Diagnostics = undefined;
+    for ([_][:0]const u8{ ".{ .version = 1, .styles = .{} }", ".{ .styles = .{} }" }) |source| {
+        try std.testing.expectError(error.FontCatalogVersion, Catalog.parse(.{
+            .gpa = a,
+            .arena = arena.allocator(),
+            .source = source,
+            .diagnostics = &diag,
+        }));
+    }
+    try std.testing.expectError(error.MissingBindingHash, Catalog.parse(.{
+        .gpa = a,
+        .arena = arena.allocator(),
+        .source = ".{ .version = 2, .styles = .{} }",
+        .diagnostics = &diag,
+    }));
 }

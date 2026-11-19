@@ -9,6 +9,7 @@ const schema = @import("schema.zig");
 const fonts = @import("fonts.zig");
 const text = @import("gk_ui_text_api");
 const Allocator = std.mem.Allocator;
+/// Stable 64-bit node identifier for the lifetime of a live node.
 pub const Id = tree.Id;
 
 pub const Project = struct {
@@ -158,11 +159,13 @@ pub const Screen = struct {
         return .{ .rect = geometry.map.canvasRect(n.rect), .measured = n.measured, .visible = geometry.visible };
     }
 
-    /// Subtree range in the last successful frame. Call frame again after a mutation.
+    /// Subtree range in the last successful frame. Hidden and culled subtrees have empty ranges.
+    /// Call frame again after a mutation.
     pub fn commands(s: *const Screen, id: Id) ?emit.Cache.Span {
         if (!s.cache.valid or s.cache.revision != s.runtime.revision or s.cache.epoch != s.runtime.emit_epoch or
             !schema.equal(s.runtime.view, @as(?tree.Tree.View, s.view))) return null;
-        const n = s.runtime.readNode(id) orelse return null;
+        const index = s.runtime.slot(id) orelse return null;
+        const n = emit.commandNode(&s.runtime, index);
         return .{ .begin = n.cmd_begin, .end = n.cmd_end };
     }
 

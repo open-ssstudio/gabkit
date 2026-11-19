@@ -58,8 +58,8 @@ pub fn generate(a: Allocator, model: ui.uib.Model, hash: u64) ![]const u8 {
     return out.toOwnedSlice();
 }
 
-fn writeNode(a: Allocator, w: *Writer, t: *const ui.tree.Tree, id: ui.host.Id, path: []const u8) (Allocator.Error || Writer.Error)!void {
-    const node = &t.nodes[id];
+fn writeNode(a: Allocator, w: *Writer, t: *const ui.tree.Tree, index: ui.tree.Index, path: []const u8) (Allocator.Error || Writer.Error)!void {
+    const node = &t.nodes[index];
     try w.print("            pub fn {f}(self: Self) ui.host.TypedNode(&.{{", .{std.zig.fmtId(if (path.len == 0) "/" else path)});
     for (std.enums.values(ui.schema.Property)) |prop| {
         if (prop == .font_file or ui.schema.property(node.p, prop) == null) continue;
@@ -67,12 +67,12 @@ fn writeNode(a: Allocator, w: *Writer, t: *const ui.tree.Tree, id: ui.host.Id, p
     }
     try w.writeAll(" }, struct {\n");
     try writeStates(a, w, t.model, node.state_doc);
-    try w.print("            }}) {{\n                return .{{ .screen = self.screen, .id = self.base + {d} }};\n            }}\n", .{id});
+    try w.print("            }}) {{\n                return .{{ .screen = self.screen, .id = self.base + @as(ui.host.Id, {d}) }};\n            }}\n", .{index});
     var child = node.first;
-    while (child) |index| : (child = t.nodes[index].next) {
-        const next = try std.fmt.allocPrint(a, "{s}/{s}", .{ path, t.nodes[index].p.name });
+    while (child) |i| : (child = t.nodes[i].next) {
+        const next = try std.fmt.allocPrint(a, "{s}/{s}", .{ path, t.nodes[i].p.name });
         defer a.free(next);
-        try writeNode(a, w, t, index, next);
+        try writeNode(a, w, t, i, next);
     }
 }
 

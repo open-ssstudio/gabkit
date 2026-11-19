@@ -184,7 +184,7 @@ change return at once. The draw-list cache and in-place patching carry over from
   Screen roots start at the effective safe area's top-left. Standalone component roots use their placement fields.
 - Layout rectangles stay in reference pixels. After paint transforms and viewport scaling, the emitter snaps
   each edge with `floor(device + 0.5)`, including at fractional zoom. Quads, glyphs and scissor rectangles
-  use device pixels. Hit testing uses unsnapped layout geometry and ancestor clips.
+  use device pixels. Hit testing uses the same snapped bounds and ancestor clips.
 
 ## 5. Text
 
@@ -238,11 +238,12 @@ One engine for all text, every script, English included. The U3 [text implementa
 ## 6. States, controls, animation
 
 - **States:** instantiate a component or screen with its inherited declarations, mounted children and overrides.
-  A node ID holds a 16-bit slot in its low bits and a 16-bit generation in its high bits. Authored nodes use
-  generation zero and depth-first slots, so their typed binding ordinals are their IDs. Each runtime item uses
-  contiguous slots in depth-first order and one shared generation. Live IDs stay stable across insertions and
-  moves. Removing an item invalidates the IDs of its whole subtree. Reusing its storage increments the
-  generation. After generation 65,535, the item's slots are retired and still count toward the tree's node cap.
+  A 64-bit node ID holds a 32-bit slot in its low bits and a 32-bit generation in its high bits. Authored nodes
+  use generation zero and depth-first slots, so their typed binding ordinals are their IDs. Each runtime item
+  uses contiguous slots in depth-first order and one shared generation. Live IDs stay stable across insertions
+  and moves. Removing an item invalidates the IDs of its whole subtree. Reusing its storage increments the
+  generation, wrapping from 2³²−1 to 1. A stale ID can match a live runtime node again after 2³²−1 reuses of
+  the same slot.
   Path lookup prefers authored children over added items with the same name, at each path segment.
   Select states through the typed setter. Each
   list applies selections in authored order and then applies its ordinary writes. Each baked state restores
@@ -261,8 +262,9 @@ One engine for all text, every script, English included. The U3 [text implementa
   relayout. Tint and alpha update paint. Visibility updates stack participation, and text changes relayout
   fit-sized nodes at their layout boundary. A clipped viewport scrolls by writing its child's
   `setPositionOffset` method. This translates its subtree and its hit geometry without measuring or arranging.
-  The draw list patches in place when the command counts stay the same. Hit testing follows the transformed
-  geometry, including transformed clip bounds. Rotation is U4b.
+  Paint traverses dirty subtrees top-down. Drawing and hit testing skip a subtree when its transformed root
+  bounds lie outside the active ancestor clip. The draw list patches in place while the culled subtrees and
+  per-node command counts stay the same. Rotation is U4b.
 - **Transitions:** tweens between states (duration, easing), stepped by the host's `step(dt)`, deterministic for
   tests.
 

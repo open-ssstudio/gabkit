@@ -7,7 +7,7 @@ const schema = @import("schema.zig");
 const Allocator = std.mem.Allocator;
 const Tree = tree.Tree;
 const Node = tree.Node;
-const Id = tree.Id;
+const Index = tree.Index;
 pub const Error = layout.Error || Allocator.Error;
 
 pub const Paint = struct {
@@ -203,62 +203,122 @@ pub const Cache = struct {
         c.valid = true;
     }
 
-    fn walk(c: *Cache, t: *Tree, id: Id, parent: Paint) Error!void {
-        const n = &t.nodes[id];
+    fn walk(c: *Cache, t: *Tree, index: Index, scope: PaintScope) Error!void {
+        const n = &t.nodes[index];
         const begin: u32 = @intCast(c.commands.items.len);
-        if (!n.p.visible) {
-            clearCommands(t, id, begin);
-            return;
-        }
         n.cmd_begin = begin;
-        const map = parent.compose(n);
-        try own(t, n, map, c.a, &c.commands);
+        const painted = scope.enter(t, n) orelse {
+            n.paint_skipped = true;
+            n.cmd_self_end = begin;
+            n.cmd_end = begin;
+            return;
+        };
+        n.paint_skipped = false;
+        try own(t, n, painted.map, c.a, &c.commands);
         n.cmd_self_end = @intCast(c.commands.items.len);
-        if (n.p.clip) try c.commands.append(c.a, .{ .scissor_push = map.rect(t, n.rect) });
+        if (n.p.clip) try c.commands.append(c.a, .{ .scissor_push = painted.bounds });
+        const children = painted.childScope(scope.clip, n.p.clip);
         var child = n.first;
-        while (child) |i| : (child = t.nodes[i].next) try c.walk(t, i, map);
+        while (child) |i| : (child = t.nodes[i].next) try c.walk(t, i, children);
         if (n.p.clip) try c.commands.append(c.a, .scissor_pop);
         n.cmd_end = @intCast(c.commands.items.len);
     }
 
     fn patch(c: *Cache, t: *Tree) Error!?Span {
-        var lo: u32 = std.math.maxInt(u32);
-        var hi: u32 = 0;
-        for (t.paint_dirty.items) |id| {
-            const n = &t.nodes[id];
-            const geometry = paintGeometry(t, id);
-            if (!geometry.visible) continue;
-            const map = geometry.map;
-            c.scratch.clearRetainingCapacity();
-            try own(t, n, map, c.a, &c.scratch);
-            if (c.scratch.items.len != n.cmd_self_end - n.cmd_begin) return null;
-            var end = n.cmd_self_end;
-            @memcpy(c.commands.items[n.cmd_begin..end], c.scratch.items);
-            if (n.p.clip) {
-                c.commands.items[end] = .{ .scissor_push = map.rect(t, n.rect) };
-                end += 1;
-            }
-            if (end == n.cmd_begin) continue;
-            lo = @min(lo, n.cmd_begin);
-            hi = @max(hi, end);
+        var span: Span = .{ .begin = std.math.maxInt(u32), .end = 0 };
+        for (t.paint_dirty.items) |index| {
+            const n = &t.nodes[index];
+            const scope = patchScope(t, n.parent) orelse continue;
+            if (!try c.patchNode(t, index, scope, n.paint_subtree, &span)) return null;
         }
-        return if (lo < hi) .{ .begin = lo, .end = hi } else .{ .begin = 0, .end = 0 };
+        return if (span.begin < span.end) span else .{ .begin = 0, .end = 0 };
+    }
+
+    fn patchNode(c: *Cache, t: *Tree, index: Index, scope: PaintScope, subtree: bool, span: *Span) Error!bool {
+        const n = &t.nodes[index];
+        const painted = scope.enter(t, n);
+        // A subtree crossing a clip edge can change the flattened command ranges.
+        if ((painted == null) != n.paint_skipped) return false;
+        const p = painted orelse return true;
+
+        c.scratch.clearRetainingCapacity();
+        try own(t, n, p.map, c.a, &c.scratch);
+        if (c.scratch.items.len != n.cmd_self_end - n.cmd_begin) return false;
+        var end = n.cmd_self_end;
+        @memcpy(c.commands.items[n.cmd_begin..end], c.scratch.items);
+        if (n.p.clip) {
+            c.commands.items[end] = .{ .scissor_push = p.bounds };
+            end += 1;
+        }
+        if (end > n.cmd_begin) {
+            span.begin = @min(span.begin, n.cmd_begin);
+            span.end = @max(span.end, end);
+        }
+        if (!subtree) return true;
+        const children = p.childScope(scope.clip, n.p.clip);
+        var child = n.first;
+        while (child) |i| : (child = t.nodes[i].next) {
+            if (!try c.patchNode(t, i, children, true, span)) return false;
+        }
+        return true;
     }
 };
 
+pub const PaintScope = struct {
+    map: Paint = .{},
+    clip: ?draw.Rect = null,
+
+    pub fn enter(scope: PaintScope, t: *const Tree, n: *const Node) ?PaintedNode {
+        if (!n.p.visible) return null;
+        const map = scope.map.compose(n);
+        const bounds = map.rect(t, n.rect);
+        if (scope.clip) |clip| {
+            if (clip.w <= 0 or clip.h <= 0 or
+                bounds.x >= clip.x + clip.w or bounds.x + bounds.w <= clip.x or
+                bounds.y >= clip.y + clip.h or bounds.y + bounds.h <= clip.y) return null;
+        }
+        return .{ .map = map, .bounds = bounds };
+    }
+};
+
+const PaintedNode = struct {
+    map: Paint,
+    bounds: draw.Rect,
+
+    pub fn childScope(p: PaintedNode, clip: ?draw.Rect, clips: bool) PaintScope {
+        if (!clips) return .{ .map = p.map, .clip = clip };
+        const parent = clip orelse return .{ .map = p.map, .clip = p.bounds };
+        const left = @max(parent.x, p.bounds.x);
+        const top = @max(parent.y, p.bounds.y);
+        const right = @min(parent.x + parent.w, p.bounds.x + p.bounds.w);
+        const bottom = @min(parent.y + parent.h, p.bounds.y + p.bounds.h);
+        return .{ .map = p.map, .clip = .{ .x = left, .y = top, .w = right - left, .h = bottom - top } };
+    }
+};
+
+fn patchScope(t: *const Tree, ancestor: ?Index) ?PaintScope {
+    const index = ancestor orelse return .{};
+    const n = &t.nodes[index];
+    if (n.paint_subtree) return null;
+    const scope = patchScope(t, n.parent) orelse return null;
+    const painted = scope.enter(t, n) orelse return null;
+    return painted.childScope(scope.clip, n.p.clip);
+}
+
 const Geometry = struct { map: Paint, visible: bool };
 
-pub fn paintGeometry(t: *const Tree, id: Id) Geometry {
-    const n = &t.nodes[id];
-    const parent: Geometry = if (n.parent) |index| paintGeometry(t, index) else .{ .map = .{}, .visible = true };
+pub fn paintGeometry(t: *const Tree, index: Index) Geometry {
+    const n = &t.nodes[index];
+    const parent: Geometry = if (n.parent) |i| paintGeometry(t, i) else .{ .map = .{}, .visible = true };
     return .{ .map = parent.map.compose(n), .visible = parent.visible and n.p.visible };
 }
 
-fn clearCommands(t: *Tree, id: Id, begin: u32) void {
-    const n = &t.nodes[id];
-    n.cmd_begin = begin;
-    n.cmd_self_end = begin;
-    n.cmd_end = begin;
-    var child = n.first;
-    while (child) |index| : (child = t.nodes[index].next) clearCommands(t, index, begin);
+/// Descendants of a skipped node share its empty range. Their own cached ranges may be from an earlier frame.
+pub fn commandNode(t: *const Tree, index: Index) *const Node {
+    var owner = &t.nodes[index];
+    var ancestor = owner.parent;
+    while (ancestor) |i| : (ancestor = t.nodes[i].parent) {
+        if (t.nodes[i].paint_skipped) owner = &t.nodes[i];
+    }
+    return owner;
 }

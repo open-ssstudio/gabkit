@@ -6,7 +6,7 @@ const draw = @import("draw.zig");
 const text = @import("gk_ui_text_api");
 const Tree = tree.Tree;
 const Node = tree.Node;
-const Id = tree.Id;
+const Index = tree.Index;
 const Constraint = tree.Constraint;
 const Vec = [2]f32;
 pub const Error = text.Error || error{InvalidView};
@@ -71,9 +71,9 @@ fn finish(t: *Tree) void {
     t.layout_revision = t.revision;
 }
 
-fn deferHidden(t: *Tree, start: Id) bool {
-    var outermost: ?Id = null;
-    var id: ?Id = start;
+fn deferHidden(t: *Tree, start: Index) bool {
+    var outermost: ?Index = null;
+    var id: ?Index = start;
     while (id) |i| : (id = t.nodes[i].parent) {
         if (!t.nodes[i].p.visible) outermost = i;
     }
@@ -168,7 +168,7 @@ fn dependent(mode: schema.AxisSize) bool {
     return mode == .aspect or mode == .texture_aspect;
 }
 
-fn measure(t: *Tree, id: Id, key: Constraint) Error!Vec {
+fn measure(t: *Tree, id: Index, key: Constraint) Error!Vec {
     const n = &t.nodes[id];
     if (!n.measure_dirty and schema.equal(n.measure_key, @as(?Constraint, key))) return n.measured;
     const modes = axes(n);
@@ -496,14 +496,17 @@ fn alignmentOffset(alignment: schema.Align, spare: f32) f32 {
     };
 }
 
-fn arrange(t: *Tree, id: Id, rect: draw.Rect, key: Constraint) Error!void {
+fn arrange(t: *Tree, id: Index, rect: draw.Rect, key: Constraint) Error!void {
     const n = &t.nodes[id];
     const moved = !schema.equal(n.rect, rect);
     n.layout_key = key;
     if (!moved and !n.arrange_dirty) return;
     n.rect = rect;
     n.arrange_dirty = false;
-    if (moved) t.markPaint(id);
+    if (moved) {
+        // A moved clip or scale pivot changes the paint geometry of its descendants.
+        if (n.p.clip or n.paint.sx != 1 or n.paint.sy != 1) t.markSubtreePaint(id) else t.markPaint(id);
+    }
     if (!n.p.visible or n.first == null) return;
     const at: Vec = .{ rect.x + n.p.padding[0], rect.y + n.p.padding[1] };
     const available = content(n, .{ rect.w, rect.h });
@@ -563,11 +566,5 @@ fn arrange(t: *Tree, id: Id, rect: draw.Rect, key: Constraint) Error!void {
             dst = .{ .x = at[0] + pos[0], .y = at[1] + pos[1], .w = size[0], .h = size[1] };
         }
         try arrange(t, i, dst, ckey);
-        if (moved) {
-            // Ancestor transforms use their layout box as a pivot, including when a child stays in place.
-            if (!schema.equal(n.paint, tree.PaintTransform{})) {
-                t.markSubtreePaint(i);
-            }
-        }
     }
 }
