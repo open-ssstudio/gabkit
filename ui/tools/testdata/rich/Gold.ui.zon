@@ -1,0 +1,41 @@
+.{
+    .kind = .screen,
+    .name = "Gold",
+    .canvas = .{ 320, 120 },
+    .root = .{
+        .name = "Root",
+        .children = .{
+            .{
+                .name = "Opaque",
+                .size = .{ .w = 96, .h = 50 },
+                .offset = .{ 16, 20 },
+                .text = .{
+                    .str = .{ .rich = "<icon=gem/> Gold" },
+                    .style = "body",
+                    .tint = "#FFC040",
+                },
+            },
+            .{
+                .name = "Faded",
+                .size = .{ .w = 96, .h = 50 },
+                .offset = .{ 120, 20 },
+                .alpha = 128,
+                .text = .{
+                    .str = .{ .rich = "<icon=gem/> Gold" },
+                    .style = "body",
+                    .tint = "#FFC040",
+                },
+            },
+            .{
+                .name = "Inherit",
+                .size = .{ .w = 96, .h = 50 },
+                .offset = .{ 224, 20 },
+                .text = .{
+                    .str = .{ .rich = "<icon=tinted/> Gold" },
+                    .style = "body",
+                    .tint = "#FFC040",
+                },
+            },
+        },
+    },
+}

@@ -215,6 +215,18 @@ fn addHostTools(b: *std.Build, tests: *std.Build.Step, bake: *std.Build.Step.Com
     example.addAnonymousImport("host.fonts.zon", .{ .root_source_file = fixture_blob.dirname().path(b, "host.uib.fonts.zon") });
     example.addAnonymousImport("host_bindings", .{ .root_source_file = fixture_bindings, .imports = &.{.{ .name = "gk_ui", .module = ui }} });
     tests.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = example })).step);
+    const rich_fixture = b.addRunArtifact(bake);
+    rich_fixture.addDirectoryArg(b.path("tools/testdata/rich"));
+    rich_fixture.addFileInput(b.path("tools/testdata/rich/Rich.ui.zon"));
+    rich_fixture.addFileInput(b.path("tools/testdata/rich/Gold.ui.zon"));
+    rich_fixture.addFileInput(b.path("tools/testdata/rich/gem.png"));
+    rich_fixture.addArg("-o");
+    const rich_blob = rich_fixture.addOutputFileArg("rich.uib");
+    rich_fixture.addArg("--rich-names");
+    rich_fixture.addFileArg(b.path("tools/testdata/rich/names.zon"));
+    rich_fixture.addArg("--fonts");
+    rich_fixture.addFileArg(b.path("tools/testdata/rich/fonts.zon"));
+    example.addAnonymousImport("rich.uib", .{ .root_source_file = rich_blob });
     if (renderer) |render| {
         const shot = tool(b, ui, "ui-shot", "tools/shot.zig");
         shot.root_module.addImport("gk_ui_raylib", render);
@@ -517,7 +529,7 @@ fn addTextDemo(b: *std.Build, engine: *std.Build.Module) void {
     demo.root_module.addImport("rlgl", raylib.module("rlgl"));
     if (engine.resolved_target.?.result.os.tag == .linux) {
         demo.root_module.addIncludePath(raylib.path("src"));
-        demo.root_module.addCSourceFile(.{ .file = b.path("tools/text_demo_context.c") });
+        demo.root_module.addCSourceFile(.{ .file = b.path("render/offscreen_context.c") });
         demo.root_module.linkSystemLibrary("dl", .{});
     }
     b.step("text-demo", "Render the SDF and bitmap PNG comparison").dependOn(&b.addRunArtifact(demo).step);
@@ -566,7 +578,7 @@ fn addRenderer(b: *std.Build, ui: *std.Build.Module) ?*std.Build.Module {
     });
     if (ui.resolved_target.?.result.os.tag == .linux) {
         render.addIncludePath(raylib.path("src"));
-        render.addCSourceFile(.{ .file = b.path("tools/text_demo_context.c") });
+        render.addCSourceFile(.{ .file = b.path("render/offscreen_context.c") });
         render.linkSystemLibrary("dl", .{});
     }
     return render;

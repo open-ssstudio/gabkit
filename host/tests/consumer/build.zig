@@ -1,16 +1,17 @@
 const std = @import("std");
 const host = @import("gabkit_host");
+const app_id = "dev.gabkit.consumer";
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.option(std.builtin.OptimizeMode, "optimize", "Consumer optimization") orelse .safe;
     const dep = b.dependency("gabkit_host", .{ .target = target, .optimize = optimize });
     const host_module = dep.module("gk_host");
-    const game = b.createModule(.{
-        .root_source_file = dep.path("example/mobile.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
+    const ui = host_module.import_table.get("gk_ui").?;
+    const text = host_module.import_table.get("gk_ui_text").?;
+    if (ui.import_table.get("gk_ui_text_api").? != text.import_table.get("gk_ui_text_api").?)
+        @panic("gk_ui and gk_ui_text must share the consumer's text API module");
+    const game = mobileGame(b, dep, target, optimize);
     if (target.result.abi.isAndroid()) {
         const lib = host.addMobileApp(b, host_module, game);
         lib.root_module.strip = b.option(bool, "cross-strip", "Strip the Android library") orelse lib.root_module.strip;
@@ -27,4 +28,47 @@ pub fn build(b: *std.Build) void {
         }
         b.installArtifact(exe);
     }
+
+    const apk = host.addAndroidApk(b, dep, .{
+        .optimize = optimize,
+        .create_game = mobileGame,
+        .assets = b.path("assets"),
+        .identity = .{
+            .application_id = app_id,
+            .label = "GabKit Consumer",
+            .version_code = 1,
+            .version_name = "1.0",
+            .icons = &.{
+                .{ .density = .mdpi, .path = "icons/mdpi.png" },
+                .{ .density = .hdpi, .path = "icons/hdpi.png" },
+                .{ .density = .xhdpi, .path = "icons/xhdpi.png" },
+                .{ .density = .xxhdpi, .path = "icons/xxhdpi.png" },
+                .{ .density = .xxxhdpi, .path = "icons/xxxhdpi.png" },
+            },
+        },
+    });
+    b.step("apk", "Build and install the signed consumer APK").dependOn(
+        &b.addInstallFile(apk, app_id ++ ".apk").step,
+    );
+
+    const smoke = host.addAndroidSmoke(b, dep, .{
+        .apk = apk,
+        .app_id = app_id,
+        .expect_logs = &.{ "GabKit first frame submitted", "GabKit asset (23 bytes): GabKit asset round trip" },
+        .lifecycle_logs = .{
+            .background = "GabKit lifecycle .background",
+            .foreground = "GabKit lifecycle .foreground",
+            .resumed = "GabKit resumed frame submitted",
+        },
+        .artifacts = dep.path("artifacts"),
+    });
+    b.step("android-smoke", "Install and exercise the APK in an isolated Android emulator").dependOn(smoke);
+}
+
+fn mobileGame(b: *std.Build, dep: *std.Build.Dependency, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = dep.path("example/mobile.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
 }

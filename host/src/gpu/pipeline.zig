@@ -38,7 +38,7 @@ pub fn create(device: device_api.Device, glyph: bool, format: sdl.SDL_GPUTexture
         .{ .location = 3, .format = sdl.SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, .offset = @offsetOf(Vertex, "glyph") },
         .{ .location = 4, .format = sdl.SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, .offset = @offsetOf(Vertex, "glyph") + 16 },
         .{ .location = 5, .format = sdl.SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, .offset = @offsetOf(Vertex, "glyph") + 32 },
-        .{ .location = 6, .format = sdl.SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, .offset = @offsetOf(Vertex, "glyph") + 48 },
+        .{ .location = 6, .format = sdl.SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, .offset = @offsetOf(Vertex, "glyph") + 48 },
     };
     const color = [_]sdl.SDL_GPUColorTargetDescription{.{
         .format = format,

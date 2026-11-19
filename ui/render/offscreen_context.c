@@ -44,7 +44,7 @@ static void close_context(void)
     dlclose(egl);
 }
 
-bool gk_text_demo_offscreen_init(void)
+bool gk_offscreen_init(void)
 {
     egl = dlopen("libEGL.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!egl) return false;
@@ -90,7 +90,7 @@ fail:
     return false;
 }
 
-void gk_text_demo_offscreen_deinit(void)
+void gk_offscreen_deinit(void)
 {
     rlglClose();
     close_context();

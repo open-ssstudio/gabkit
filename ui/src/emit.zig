@@ -1,5 +1,6 @@
 //! Emit a cached, flat display list. A patch uses the same node emitter as a rebuild.
 const std = @import("std");
+const text = @import("gk_ui_text_api");
 const draw = @import("draw.zig");
 const layout = @import("layout.zig");
 const tree = @import("tree.zig");
@@ -44,22 +45,72 @@ fn own(t: *Tree, n: *Node, map: Paint, a: Allocator, commands: *std.ArrayList(dr
     }
     if (n.p.text) |style| {
         const block = n.text_block orelse return;
-        const tint = draw.Color.parse(style.tint, n.p.alpha).?;
+        const node_tint = draw.Color.parse(style.tint, n.p.alpha).?;
         const outline: ?draw.Glyph.Outline = if (style.outline) |effect| .{
             .width = effect.width,
             .color = .{ .r = effect.color[0], .g = effect.color[1], .b = effect.color[2], .a = n.p.alpha },
         } else null;
-        const glyphs = t.engine.?.glyphs(block.id);
+        const engine = t.engine.?;
+        const glyphs = engine.glyphs(block.id);
+        const rich = engine.richGlyphs(block.id);
         try commands.ensureUnusedCapacity(a, glyphs.len);
         const device_scale: f32 = @floatCast(@min(map.sx, map.sy) * t.scale);
-        for (glyphs) |g| {
-            const rect = block.glyphRect(g);
-            const texels = if (g.mode == .sdf and g.dst.h > 0) g.src.h / g.dst.h else 1;
+        var lines = block.cursor(engine);
+        for (glyphs, 0..) |g, index| {
+            const rect = block.glyphRect(g, lines.offset(index, .glyph_end));
+            const dst = map.rect(t, rect);
+            var tint = node_tint;
+            var shear: [2]f32 = @splat(0);
+            var bold: f32 = 0;
+            var em = block.em;
+            if (rich.len != 0) {
+                const attrs = rich[index];
+                tint = .{
+                    .r = multiply(node_tint.r, attrs.tint[0]),
+                    .g = multiply(node_tint.g, attrs.tint[1]),
+                    .b = multiply(node_tint.b, attrs.tint[2]),
+                    .a = multiply(node_tint.a, attrs.tint[3]),
+                };
+                switch (attrs.kind) {
+                    .glyph => {},
+                    .icon => {
+                        const texture = t.model.textures[attrs.icon];
+                        commands.appendAssumeCapacity(.{ .quad = .{
+                            .texture = attrs.icon,
+                            .src = .{ .x = 0, .y = 0, .w = fi(texture.width), .h = fi(texture.height) },
+                            .dst = dst,
+                            .tint = if (attrs.inherit_tint) tint else .{ .r = 255, .g = 255, .b = 255, .a = node_tint.a },
+                        } });
+                        continue;
+                    },
+                    .underline, .strike => {
+                        commands.appendAssumeCapacity(.{ .solid = .{ .dst = dst, .tint = tint } });
+                        continue;
+                    },
+                }
+                const slope = attrs.slant * @as(f32, @floatCast(map.sx * t.scale));
+                shear = .{ slope * (attrs.baseline - g.dst.y), slope * (attrs.baseline - g.dst.y - g.dst.h) };
+                bold = attrs.bold;
+                if (attrs.em > 0) em = attrs.em;
+            }
+            // Use the common em size so equal SDF styles produce identical parameters.
+            const texels = if (g.mode != .sdf or g.dst.h <= 0)
+                1
+            else if (block.sdf_base > 0 and em > 0)
+                block.sdf_base / em
+            else
+                g.src.h / g.dst.h;
+            const sdf_bold = if (bold == 0 or g.mode != .sdf) 0 else blk: {
+                const raster_em = if (block.sdf_base > 0) block.sdf_base else if (em > 0) texels * em else text.sdf_px;
+                break :blk bold * (raster_em / 2);
+            };
             commands.appendAssumeCapacity(.{ .glyph = .{
                 .atlas = g.atlas,
                 .mode = g.mode,
                 .src = g.src,
-                .dst = map.rect(t, rect),
+                .dst = dst,
+                .shear = shear,
+                .sdf_bold = sdf_bold,
                 .tint = tint,
                 .outline = outline,
                 .sdf_texels_per_canvas = texels,
@@ -67,6 +118,10 @@ fn own(t: *Tree, n: *Node, map: Paint, a: Allocator, commands: *std.ArrayList(dr
             } });
         }
     }
+}
+
+fn multiply(a: u8, b: u8) u8 {
+    return @intCast((@as(u16, a) * b + 127) / 255);
 }
 
 pub const Cache = struct {

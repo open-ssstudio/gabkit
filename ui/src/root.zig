@@ -3,6 +3,8 @@ pub const zon = @import("zon.zig");
 pub const uib = @import("uib.zig");
 pub const bake = @import("bake.zig");
 
+pub const rich = text_api.rich;
+pub const rich_wire = text_api.rich_wire;
 pub const text_api = @import("gk_ui_text_api");
 pub const tree = @import("tree.zig");
 pub const layout = @import("layout.zig");
