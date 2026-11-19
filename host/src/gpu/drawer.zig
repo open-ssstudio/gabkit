@@ -473,7 +473,8 @@ pub const Drawer = struct {
             const pixel_capacity = drawer.upload_pixels.capacity;
             const queue_capacity = drawer.queued.capacity;
             defer if (!drawer.logged_upload_growth and
-                (drawer.upload_pixels.capacity != pixel_capacity or drawer.queued.capacity != queue_capacity))
+                ((pixel_capacity != 0 and drawer.upload_pixels.capacity != pixel_capacity) or
+                    (queue_capacity != 0 and drawer.queued.capacity != queue_capacity)))
             {
                 drawer.logged_upload_growth = true;
                 sdl.SDL_Log("GabKit drawer grew atlas upload queue capacity at a frame boundary");
