@@ -44,8 +44,14 @@ pub fn rgb(arena: Allocator, color: u24) Allocator.Error![]const u8 {
 pub const RichNames = struct {
     styles: []const rich.Named(text.StyleId) = &.{},
     /// PNG paths relative to the bake directory, with one-em baseline metrics.
-    icons: []const rich.Named([]const u8) = &.{},
+    icons: []const Icon = &.{},
     fx: []const rich.Named(u16) = &.{},
+
+    pub const Icon = struct {
+        name: []const u8,
+        value: []const u8,
+        inherit_tint: bool = false,
+    };
 };
 
 /// Builds a model in the diagnostics arena. Existing diagnostics also cause BakeFailed.
@@ -79,7 +85,7 @@ pub fn buildWithRichNames(gpa: Allocator, diag: *zon.Diagnostics, io: Io, projec
         }
         const path = try b.texture(loc, ".", "", icon.value);
         const id = b.texture_index.get(path) orelse continue;
-        icons[icon_count] = .{ .name = icon.name, .value = .{ .id = id } };
+        icons[icon_count] = .{ .name = icon.name, .value = .{ .id = id, .inherit_tint = icon.inherit_tint } };
         icon_count += 1;
     }
     b.rich_names = .{ .styles = names.styles, .palette = colors[0..color_count], .icons = icons[0..icon_count], .fx = names.fx };
@@ -147,7 +153,15 @@ pub fn buildWithRichNames(gpa: Allocator, diag: *zon.Diagnostics, io: Io, projec
             .behaviors = doc.behaviors,
         };
     }
-    const model: uib.Model = .{ .documents = docs, .nodes = b.nodes.items, .textures = b.textures.items };
+    const model: uib.Model = .{
+        .documents = docs,
+        .nodes = b.nodes.items,
+        .textures = b.textures.items,
+        .rich_catalog = .{
+            .styles = try catalogIds(text.StyleId, b.a, names.styles),
+            .fx = try catalogIds(u16, b.a, names.fx),
+        },
+    };
     for (try uib.cycles(b.a, model)) |edge| {
         const field = if (edge.node == null) ".extends" else "instance";
         const loc: Location = if (edge.node) |node| b.locations.items[node] else .{ .file = b.inputs[edge.from].path, .field = ".root" };
@@ -171,6 +185,19 @@ pub fn buildWithRichNames(gpa: Allocator, diag: *zon.Diagnostics, io: Io, projec
     try b.checkStateDefaults(gpa, model, runtime_checks);
     if (diag.messages.items.len != 0) return error.BakeFailed;
     return model;
+}
+
+fn catalogIds(comptime T: type, a: Allocator, names: []const rich.Named(T)) Allocator.Error![]const T {
+    const ids = try a.alloc(T, names.len);
+    for (names, ids) |name, *id| id.* = name.value;
+    std.mem.sort(T, ids, {}, std.sort.asc(T));
+    var count: usize = 0;
+    for (ids) |id| {
+        if (count != 0 and ids[count - 1] == id) continue;
+        ids[count] = id;
+        count += 1;
+    }
+    return ids[0..count];
 }
 
 fn iconNameExists(icons: []const rich.Named(text.Icon), name: []const u8) bool {

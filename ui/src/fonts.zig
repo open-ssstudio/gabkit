@@ -113,6 +113,9 @@ pub const Catalog = struct {
 
     pub fn validate(catalog: Catalog, a: Allocator, project: @import("host.zig").Project) !void {
         if (catalog.binding_hash != project.content_hash) return error.StaleFontCatalog;
+        for (project.model.rich_catalog.styles) |id| {
+            if (id >= catalog.styles.len) return error.UnresolvedFontStyles;
+        }
         var names = try collectStyleNames(a, project.model);
         defer names.deinit(a);
         for (catalog.styles) |style| _ = names.swapRemove(style.name);

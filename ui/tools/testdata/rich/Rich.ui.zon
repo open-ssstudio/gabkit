@@ -16,6 +16,11 @@
                 },
             },
             .{
+                .name = "Cover",
+                .size = .{ .w = 320, .h = 120 },
+                .visible = false,
+            },
+            .{
                 .name = "Arguments",
                 .size = .{ .w = 288, .h = 40 },
                 .offset = .{ 16, 79 },

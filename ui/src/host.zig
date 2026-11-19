@@ -20,9 +20,14 @@ pub const Project = struct {
 
     /// The byte buffer and project must outlive all trees created from it.
     pub fn load(a: Allocator, bytes: []const u8) uib.ReadError!Project {
+        return loadWithLegacyRichCatalog(a, bytes, .{});
+    }
+
+    /// Supply the original bake-time catalog when loading v2 rich text with style or FX references.
+    pub fn loadWithLegacyRichCatalog(a: Allocator, bytes: []const u8, catalog: uib.RichCatalog) uib.ReadError!Project {
         var arena = std.heap.ArenaAllocator.init(a);
         errdefer arena.deinit();
-        const model = try uib.read(a, arena.allocator(), bytes);
+        const model = try uib.readWithLegacyRichCatalog(a, arena.allocator(), bytes, catalog);
         return .{ .arena = arena, .model = model, .content_hash = uib.bindingHash(bytes) };
     }
 
@@ -149,8 +154,17 @@ pub const Screen = struct {
     }
 
     pub fn linkAt(s: *Screen, x: f32, y: f32) layout.Error!?hit.LinkHit {
+        return s.linkAtWithPolicy(x, y, null);
+    }
+
+    pub fn linkAtWithPolicy(s: *Screen, x: f32, y: f32, policy: ?hit.Policy) layout.Error!?hit.LinkHit {
         _ = try layout.ensure(&s.runtime, s.view);
-        return hit.linkAt(&s.runtime, x, y);
+        return hit.linkAtWithPolicy(&s.runtime, x, y, policy);
+    }
+
+    /// Resolve a hit against the laid-out text. The name borrows the node's current template.
+    pub fn linkName(s: *Screen, target: hit.LinkHit) ?[]const u8 {
+        return s.runtime.linkName(target.node, target.link);
     }
 
     pub const Info = struct {
@@ -211,7 +225,7 @@ pub const NodeHandle = struct {
         try n.screen.runtime.setRich(n.id, value);
     }
 
-    /// Borrow the argument table and its strings until the next call or node removal.
+    /// Copies the argument table and its strings into retained storage for a rich template.
     pub fn setTextArgs(n: NodeHandle, args: ?*const rich.Arguments) tree.Error!void {
         try n.screen.runtime.setTextArgs(n.id, args);
     }
@@ -247,7 +261,7 @@ pub fn TypedNode(comptime properties: []const schema.Property, comptime StateEnu
             try n.screen.node(n.id).setRich(value);
         }
 
-        /// Borrow the argument table and its strings until the next call or node removal.
+        /// Copies the argument table and its strings into retained storage for a rich template.
         pub fn setTextArgs(n: Self, args: ?*const rich.Arguments) tree.Error!void {
             try n.screen.node(n.id).setTextArgs(args);
         }

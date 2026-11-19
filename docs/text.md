@@ -49,7 +49,8 @@ Parse localized templates with `gk_ui_text.rich.parse` and pass the returned UTF
 `rich_wire` encodes the [versioned rich-text record](formats/rich-text.md) used in baked UI and locale data.
 Games can call `rich_validate.importWire` with the original and translated markup and the project's
 matching name tables. It returns the issues and a wire record when validation produces no errors.
-Translated links keep their IDs from the source string. Use that record in the host's `lookupRich` callback. A null lookup uses the baked source.
+Translated links keep their IDs from the source string. Use that record in the host's `lookupRich` callback. The wire must remain valid until the next locale change. A null lookup uses the baked source.
+Invalid wire records log a warning and use the baked source.
 
 Itemization splits for face and real emphasis, features, language, raster mode and bitmap size class. An interior shaping-style boundary supplies the paragraph via HarfBuzz’s item offset and length. Those cache entries additionally key on the catalog style and the five codepoints of context on each side used by HarfBuzz. Paint-only spans reuse the same shaped words as plain text. The first codepoint of a shaped cluster supplies tint, link, FX, decoration, synthetic weight and slant, and SDF size. SDF size scales the normalized glyph advance, offset and quad after shaping. A requested emphasis uses a real face or variation when the chain has one covering the cluster. The base style defines line metrics at a given size. Larger text can grow the line using those metrics and the requested line-height multiplier. Malformed run ranges, object entries and unrepresentable rich sizes return `InvalidAttributes`.
 

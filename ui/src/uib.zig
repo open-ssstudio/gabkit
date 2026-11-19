@@ -1,12 +1,13 @@
-//! Little-endian GKUI v2. See docs/formats/ui-bin.md.
+//! Little-endian GKUI v3. See docs/formats/ui-bin.md.
 const std = @import("std");
 const schema = @import("schema.zig");
 const Hash = @import("gk_hash").XxHash3;
 const Allocator = std.mem.Allocator;
 
 pub const magic = "GKUI";
-pub const version: u16 = 2;
-const rich_wire = @import("gk_ui_text_api").rich_wire;
+pub const version: u16 = 3;
+const text = @import("gk_ui_text_api");
+const rich_wire = text.rich_wire;
 const header_size = 32;
 
 pub const Texture = struct {
@@ -34,10 +35,41 @@ pub const Node = struct {
     local: schema.Node,
 };
 
+pub const RichCatalog = struct {
+    styles: []const text.StyleId = &.{},
+    fx: []const u16 = &.{},
+
+    pub fn accepts(catalog: RichCatalog, styles: []const text.RichStyle) bool {
+        for (styles) |style| {
+            if (style.font_style) |id| if (!hasId(text.StyleId, catalog.styles, id)) return false;
+            if (style.fx != 0 and !hasId(u16, catalog.fx, style.fx)) return false;
+        }
+        return true;
+    }
+
+    fn hasId(comptime T: type, ids: []const T, id: T) bool {
+        return std.sort.binarySearch(T, ids, id, struct {
+            fn order(key: T, value: T) std.math.Order {
+                return std.math.order(key, value);
+            }
+        }.order) != null;
+    }
+
+    fn ordered(catalog: RichCatalog) bool {
+        return strictlyIncreasing(text.StyleId, catalog.styles) and strictlyIncreasing(u16, catalog.fx);
+    }
+
+    fn strictlyIncreasing(comptime T: type, ids: []const T) bool {
+        for (ids, 0..) |id, i| if (i != 0 and ids[i - 1] >= id) return false;
+        return true;
+    }
+};
+
 pub const Model = struct {
     textures: []const Texture,
     documents: []const Document,
     nodes: []const Node,
+    rich_catalog: RichCatalog = .{},
 };
 
 fn put(comptime Int: type, bytes: []u8, offset: usize, value: Int) void {
@@ -120,7 +152,8 @@ fn encodeValue(w: anytype, v: anytype) Encoder.Error!void {
         .@"struct" => |info| {
             if (T == schema.Node and (v.children.len != 0 or v.instance != null)) return error.InvalidModel;
             inline for (info.field_names) |field| {
-                if (T != schema.Node or !skipNodeField(field)) try encodeValue(w, @field(v, field));
+                if ((T != schema.Node or !skipNodeField(field)) and
+                    (T != Model or !std.mem.eql(u8, field, "rich_catalog"))) try encodeValue(w, @field(v, field));
             }
         },
         .@"union" => switch (v) {
@@ -173,7 +206,8 @@ fn signature(comptime T: type, comptime legacy: bool) []const u8 {
         .@"struct" => |info| blk: {
             var fields: []const u8 = "{";
             for (info.field_names, info.field_types) |name, Field| {
-                if (T != schema.Node or !skipNodeField(name)) fields = fields ++ name ++ ":" ++ signature(Field, legacy);
+                if ((T != schema.Node or !skipNodeField(name)) and
+                    (T != Model or !std.mem.eql(u8, name, "rich_catalog"))) fields = fields ++ name ++ ":" ++ signature(Field, legacy);
             }
             break :blk fields ++ "}";
         },
@@ -194,6 +228,11 @@ fn signature(comptime T: type, comptime legacy: bool) []const u8 {
 }
 
 const schema_id: u64 = blk: {
+    @setEvalBranchQuota(150_000);
+    break :blk Hash.hash(0, signature(RichCatalog, false) ++ signature(Model, false));
+};
+
+const v2_schema_id: u64 = blk: {
     @setEvalBranchQuota(150_000);
     break :blk Hash.hash(0, signature(Model, false));
 };
@@ -231,6 +270,8 @@ pub fn write(gpa: Allocator, model: Model) Encoder.Error![]align(8) u8 {
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
     var w: Encoder = .{ .arena = scratch.allocator() };
+    if (!model.rich_catalog.ordered()) return error.InvalidModel;
+    try encodeValue(&w, model.rich_catalog);
     try encodeValue(&w, model);
     const pool_off = std.math.add(usize, header_size, w.bytes.items.len) catch return error.TooLarge;
     const size = std.math.add(usize, pool_off, w.pool.items.len) catch return error.TooLarge;
@@ -301,6 +342,7 @@ const Decoder = struct {
     referenced_bytes: usize = 0,
     pos: usize = 0,
     legacy: bool,
+    rich_catalog: RichCatalog = .{},
     required_textures: u64 = 0,
 
     fn word(r: *Decoder) ReadError!u32 {
@@ -358,6 +400,7 @@ const Decoder = struct {
             var scratch = std.heap.ArenaAllocator.init(r.interning_allocator);
             defer scratch.deinit();
             const parsed = rich_wire.decode(wire, try capacity.alloc(scratch.allocator())) catch return error.BadUiBinary;
+            if (!r.rich_catalog.accepts(parsed.attrs.styles)) return error.BadUiBinary;
             for (parsed.attrs.objects) |object|
                 r.required_textures = @max(r.required_textures, @as(u64, object.icon.id) + 1);
             return .{ .key = key, .wire = wire };
@@ -394,6 +437,8 @@ const Decoder = struct {
                 inline for (info.field_names, info.field_types) |field, Field| {
                     @field(out, field) = if (T == schema.Node and skipNodeField(field))
                         info.field_attrs[std.meta.fieldIndex(T, field).?].defaultValue(Field).?
+                    else if (comptime T == Model and std.mem.eql(u8, field, "rich_catalog"))
+                        r.rich_catalog
                     else
                         try r.value(Field);
                 }
@@ -431,7 +476,7 @@ pub fn load(gpa: Allocator, io: std.Io, dir: std.Io.Dir, path: []const u8) !Load
     errdefer gpa.free(owned.pool);
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
-    const model = try decode(gpa, arena.allocator(), bytes, &owned);
+    const model = try decode(gpa, arena.allocator(), bytes, &owned, .{});
     return .{ .arena = arena, .model = model, .pool = owned.pool };
 }
 
@@ -439,21 +484,31 @@ const WireOwnership = struct { blob: ?[]const u8, pool: []const u8 = &.{} };
 
 /// Record arrays live in `arena` and strings borrow `bytes`. Temporary memory is freed through `gpa` before returning.
 pub fn read(gpa: Allocator, arena: Allocator, bytes: []const u8) ReadError!Model {
-    return decode(gpa, arena, bytes, null);
+    return decode(gpa, arena, bytes, null, .{});
 }
 
-fn decode(gpa: Allocator, arena: Allocator, bytes: []const u8, owned: ?*WireOwnership) ReadError!Model {
+/// Supply the original bake-time catalog for a v2 blob, which did not store the IDs.
+pub fn readWithLegacyRichCatalog(gpa: Allocator, arena: Allocator, bytes: []const u8, catalog: RichCatalog) ReadError!Model {
+    return decode(gpa, arena, bytes, null, catalog);
+}
+
+fn decode(gpa: Allocator, arena: Allocator, bytes: []const u8, owned: ?*WireOwnership, legacy_catalog: RichCatalog) ReadError!Model {
     if (bytes.len < header_size or !std.mem.eql(u8, bytes[0..4], magic) or
         get(u16, bytes, 6) != header_size or
         get(u32, bytes, 16) != bytes.len)
         return error.BadUiBinary;
     const wire_version = get(u16, bytes, 4);
-    if (wire_version != 1 and wire_version != version) return error.BadUiBinary;
+    const expected_schema = switch (wire_version) {
+        1 => legacy_schema_id,
+        2 => v2_schema_id,
+        version => schema_id,
+        else => return error.BadUiBinary,
+    };
     const pool_off = get(u32, bytes, 20);
     if (pool_off < header_size or pool_off > bytes.len or pool_off % 4 != 0 or
         get(u64, bytes, 8) != Hash.hash(0, bytes[16..]))
         return error.BadUiBinary;
-    if (get(u64, bytes, 24) != (if (wire_version == 1) legacy_schema_id else schema_id)) return error.SchemaMismatch;
+    if (get(u64, bytes, 24) != expected_schema) return error.SchemaMismatch;
     const pool = if (owned) |out| blk: {
         out.pool = try gpa.dupe(u8, bytes[pool_off..]);
         break :blk out.pool;
@@ -469,6 +524,12 @@ fn decode(gpa: Allocator, arena: Allocator, bytes: []const u8, owned: ?*WireOwne
         .legacy = wire_version == 1,
     };
     errdefer r.interned.deinit(gpa);
+    r.rich_catalog = switch (wire_version) {
+        2 => .{ .styles = try arena.dupe(text.StyleId, legacy_catalog.styles), .fx = try arena.dupe(u16, legacy_catalog.fx) },
+        version => try r.value(RichCatalog),
+        else => .{},
+    };
+    if (!r.rich_catalog.ordered()) return error.BadUiBinary;
     const model = try r.value(Model);
     r.interned.deinit(gpa);
     r.interned = .empty;
@@ -1987,4 +2048,48 @@ test "reader rejects duplicate path and category pairs in each selector scope" {
     const duplicate_state = try write(a, model);
     defer a.free(duplicate_state);
     try std.testing.expectError(error.BadUiBinary, read(a, arena.allocator(), duplicate_state));
+}
+
+test "rich style and FX references require their bake-time catalog at load" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const attributed: text.rich.Attributed = .{
+        .text = "A",
+        .attrs = .{
+            .runs = &.{.{ .cp_start = 0, .cp_end = 1, .style_id = 0 }},
+            .styles = &.{.{ .font_style = 7, .fx = 9 }},
+        },
+        .links = &.{},
+        .slots = &.{},
+    };
+    const wire = try rich_wire.encode(attributed, try scratch.alloc(u8, try rich_wire.encodedSize(attributed)));
+    const node: Node = .{
+        .end = 1,
+        .component = null,
+        .local = .{ .name = "Root", .text = .{ .style = "body", .str = .{ .baked_rich = .{ .key = null, .wire = wire } } } },
+    };
+    var model: Model = .{
+        .textures = &.{},
+        .documents = &.{.{ .kind = .screen, .name = "Test", .canvas = null, .base = null, .root = 0, .exposes = &.{}, .states = &.{}, .behaviors = &.{} }},
+        .nodes = &.{node},
+    };
+
+    for ([_]RichCatalog{
+        .{ .styles = &.{7}, .fx = &.{9} },
+        .{ .styles = &.{8}, .fx = &.{9} },
+        .{ .styles = &.{7}, .fx = &.{8} },
+    }, 0..) |catalog, i| {
+        model.rich_catalog = catalog;
+        const bytes = try write(a, model);
+        defer a.free(bytes);
+        if (i == 0) {
+            const loaded = try read(a, scratch, bytes);
+            try std.testing.expectEqualSlices(text.StyleId, catalog.styles, loaded.rich_catalog.styles);
+            try std.testing.expectEqualSlices(u16, catalog.fx, loaded.rich_catalog.fx);
+        } else {
+            try std.testing.expectError(error.BadUiBinary, read(a, scratch, bytes));
+        }
+    }
 }

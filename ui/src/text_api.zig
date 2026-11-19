@@ -147,6 +147,7 @@ pub const RichGlyph = struct {
     order: u32 = 0,
     tint: Tint = white,
     icon: u32 = 0,
+    inherit_tint: bool = true,
     /// Em fraction for synthetic SDF weight, and horizontal shear per vertical unit.
     bold: f32 = 0,
     slant: f32 = 0,

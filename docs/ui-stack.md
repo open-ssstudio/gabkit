@@ -232,10 +232,10 @@ One engine for all text, every script, English included. The U3 [text implementa
   link id and a typewriter reveal follows logical order. The bake checks each translation's icons, links and
   arguments against the source string at localization import. Declare rich strings in the
   [UI source format](formats/ui-bin.md#source). `gk_ui.host.rich.Builder` produces attributed text
-  for `NodeHandle.setRich`, which copies into the node's retained storage. Hosts may supply a borrowed
-  table of plain arguments for baked and localized templates with `NodeHandle.setTextArgs`. Call it
-  again after changing the table. For builder output, append arguments with `Builder.argument` before
-  calling `setRich`.
+  for `NodeHandle.setRich`, which copies into the node's retained storage. `NodeHandle.setTextArgs`
+  copies the argument table and its strings for baked and localized rich templates. Pass null to
+  clear the arguments. For builder output, append arguments with `Builder.argument` before calling
+  `setRich`.
   **Open** — how translators
   should write a literal opening brace (`{`).
 - **Order of scripts:** Latin with diacritics (Vietnamese) and Cyrillic, then CJK, then Arabic and Hebrew
@@ -262,10 +262,11 @@ One engine for all text, every script, English included. The U3 [text implementa
   to state categories by name. GabKit.Mono and the `gum/` runtime remain solely for snkrx until its Zig port,
   then both are removed.
 - **Link taps:** call `Screen.linkAt` with device-pixel coordinates on a tap. It lays out pending
-  changes and finds the frontmost hit in the visible, clipped link advance cells, including linked
-  whitespace. The result contains the node ID and the one-based link ID from that string's link
-  table. Localization import preserves the source string’s link IDs. A host can dispatch the link action
-  first and route a tap without a link through its usual node hit test.
+  changes and checks link advance cells, including linked whitespace, on the frontmost node selected
+  by the normal hit test. Use `Screen.linkAtWithPolicy` if the host supplies a policy to `Screen.hitTest`.
+  Resolve the hit's one-based ordinal with `Screen.linkName(hit)` before changing the screen text.
+  The returned name borrows the current template. Dispatch a link action when present and route other
+  taps through the usual node hit test.
 - **Runtime items:** reserve detached components in advance, append them under a parent, move them before a
   sibling (or to the end), and remove them by root ID. The optional host cap counts authored and reserved nodes.
   Text buffers and display lists retain their warmed capacity. Grow a pool during setup if a list's capacity is known.

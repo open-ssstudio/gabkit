@@ -79,7 +79,7 @@ fn own(t: *Tree, n: *Node, map: Paint, a: Allocator, commands: *std.ArrayList(dr
                             .texture = attrs.icon,
                             .src = .{ .x = 0, .y = 0, .w = fi(texture.width), .h = fi(texture.height) },
                             .dst = dst,
-                            .tint = tint,
+                            .tint = if (attrs.inherit_tint) tint else .{ .r = 255, .g = 255, .b = 255, .a = node_tint.a },
                         } });
                         continue;
                     },

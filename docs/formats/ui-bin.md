@@ -1,4 +1,4 @@
-# UI blob v2 (`GKUI`)
+# UI blob v3 (`GKUI`)
 
 GabKit UI uses one `*.ui.zon` per screen or component. `ui-bake` validates a project and writes one
 `*.uib`. Source of truth: `ui/src/schema.zig`, `zon.zig`, `bake.zig`, and `uib.zig`.
@@ -64,7 +64,8 @@ it can parse. See [UI stack §3](../ui-stack.md#3-source-format-uizon) for a com
   `max_lines = 0` allows unlimited lines, and `line_height = 1` preserves the style's natural line height.
   `outline` carries a width in canvas pixels and an RGB byte triplet that defaults to black.
 - `ui-bake --rich-names names.zon` accepts `.icons` entries with a `.name` and a PNG path as `.value`,
-  relative to the bake directory. Icons occupy one em and align to the baseline. The entries are
+  relative to the bake directory. See [rich-text icons](rich-text.md#baked-inline-icons) for tint behavior.
+  Icons occupy one em and align to the baseline. The entries are
   registered in declaration order at the head of the project's texture table. The optional `.styles`
   and `.fx` lists map names to numeric catalog IDs. For a generated font sidecar, rich style IDs must
   be consecutive from zero. A custom host catalog must use the IDs supplied at bake. Named colors
@@ -88,7 +89,7 @@ before graph validation. Both calls release the temporary validation allocations
 
 ```text
 0      [4]u8  magic "GKUI"
-4      u16    format_version = 2
+4      u16    format_version = 3
 6      u16    header_size = 32
 8      u64    content_hash     XxHash3-64 (seed 0) over bytes [16 .. total_size)
 16     u32    total_size       must equal byte length
@@ -99,7 +100,8 @@ pool_off ... interned UTF-8 string bytes
 ```
 
 ```text
-records  := slice(texture) slice(document) slice(node)
+records  := rich_catalog slice(texture) slice(document) slice(node)
+rich_catalog := slice(u32(style_id)) slice(u32(fx_id))
 texture  := str(path) u32(width) u32(height)
 document := str(name) enum(kind) optional(canvas[2]) optional(base_doc_index)
             u32(root_node_index) slice(exposure) slice(category) slice(str(behavior))
@@ -126,11 +128,17 @@ str      := u32(pool_relative_offset) u32(byte_length)
   published format's encoded order, tags, or types require a binary version change. The schema ID hashes
   a compile-time signature of encoded field names, types and order, and enum and union tags with their
   numeric values. A hash-valid blob with a different schema ID returns `SchemaMismatch`. The
-  reader also accepts v1 with the schema ID from the release preceding rich text. The writer emits v2.
+  reader accepts v1 with the pre-rich-text schema ID and v2 with the original rich-text schema ID.
+  Both omit the catalog prefix. A v2 project with explicit style or FX references can supply its
+  original sorted ID lists via `Project.loadWithLegacyRichCatalog` or `uib.readWithLegacyRichCatalog`.
+  The writer emits v3.
 - The text string union keeps v1 tags 0 (literal) and 1 (localization key) with a string payload.
   Tag 4 holds an optional localization key followed by a u32 length, the raw
   [GKRT record](rich-text.md), and zero padding to a multiple of four bytes. Tags 2 and 3 are source-only.
   Decoded GKRT bytes belong to the model arena. Rich wire objects use texture-table indices.
+  The v3 catalog prefix contains sorted unique IDs from the bake's rich names. The loader checks
+  every explicit GKRT style ID and every nonzero FX ID against those lists. FX ID zero means no effect.
+  The font sidecar must supply every declared rich style ID.
 - Documents are sorted by UTF-8 name bytes. Each document's local nodes occupy one contiguous pre-order range.
   `subtree_end` is the exclusive end index of the node and its local descendants, so the next sibling is
   at that index. The base and component references are document indices. Reusable component nodes are

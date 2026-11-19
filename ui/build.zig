@@ -70,6 +70,7 @@ fn addHostTools(b: *std.Build, tests: *std.Build.Step, bake: *std.Build.Step.Com
     const rich_fixture = b.addRunArtifact(bake);
     rich_fixture.addDirectoryArg(b.path("tools/testdata/rich"));
     rich_fixture.addFileInput(b.path("tools/testdata/rich/Rich.ui.zon"));
+    rich_fixture.addFileInput(b.path("tools/testdata/rich/Gold.ui.zon"));
     rich_fixture.addFileInput(b.path("tools/testdata/rich/gem.png"));
     rich_fixture.addArg("-o");
     const rich_blob = rich_fixture.addOutputFileArg("rich.uib");

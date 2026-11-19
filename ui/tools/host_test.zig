@@ -204,6 +204,7 @@ test "baked and localized rich labels, link hit cells, and allocation-free runti
     });
     defer screen.deinit();
     const label = screen.node(screen.runtime.find("Label").?);
+    const cover = screen.node(screen.runtime.find("Cover").?);
     const first = try screen.frame();
     var bold = false;
     var italic = false;
@@ -228,6 +229,26 @@ test "baked and localized rich labels, link hit cells, and allocation-free runti
     const x = block.x + (cell.left + cell.right) / 2;
     const y = block.y + (cell.top + cell.bottom) / 2;
     try std.testing.expectEqual(ui.hit.LinkHit{ .node = label.id, .link = 1 }, (try screen.linkAt(x, y)).?);
+    try cover.set(.visible, true);
+    try std.testing.expectEqual(cover.id, try screen.hitTest(x, y, null));
+    try std.testing.expectEqual(null, try screen.linkAt(x, y));
+    const Policy = struct {
+        fn accepts(ptr: *anyopaque, id: ui.host.Id) bool {
+            const excluded: *const ui.host.Id = @ptrCast(@alignCast(ptr));
+            return id != excluded.*;
+        }
+        fn exposeChildren(_: *anyopaque, _: ui.host.Id) bool {
+            return true;
+        }
+    };
+    var excluded = cover.id;
+    const policy: ui.hit.Policy = .{ .ptr = &excluded, .accepts = Policy.accepts, .expose_children = Policy.exposeChildren };
+    try std.testing.expectEqual(label.id, try screen.hitTest(x, y, policy));
+    try std.testing.expectEqual(label.id, (try screen.linkAtWithPolicy(x, y, policy)).?.node);
+    try cover.set(.visible, false);
+    const uncovered = (try screen.linkAt(x, y)).?;
+    try std.testing.expectEqual(label.id, uncovered.node);
+    try std.testing.expectEqualStrings("details", screen.linkName(uncovered).?);
     try std.testing.expectEqual(null, try screen.linkAt(0, 0));
     try label.setPositionOffset(.{ 0, -70 });
     try std.testing.expectEqual(null, try screen.linkAt(x, y - 70));
@@ -252,17 +273,59 @@ test "baked and localized rich labels, link hit cells, and allocation-free runti
         localized_block.y + (localized_link.top + localized_link.bottom) / 2,
     )).?);
 
-    const args: ui.rich.Arguments = .{ "<b>literal</b>", null, null, null, null, null, null, null, null, null };
+    locale.wire = "invalid GKRT";
+    screen.setLocale("fr", false, .{ .ptr = &locale, .lookup = RichLocale.lookup, .lookupRich = RichLocale.lookupRich });
+    _ = try screen.frame();
+    try std.testing.expectEqualStrings("details", screen.linkName((try screen.linkAt(x, y)).?).?);
+
+    const huge: ui.text_api.Icon = .{ .id = 0, .advance = 1e37 };
+    const too_wide: ui.rich.Attributed = .{
+        .text = "\u{fffc}\u{fffc}\u{fffc}",
+        .attrs = .{ .objects = &.{
+            .{ .cp = 0, .icon = huge },
+            .{ .cp = 1, .icon = huge },
+            .{ .cp = 2, .icon = huge },
+        } },
+        .links = &.{},
+        .slots = &.{},
+    };
+    try label.set(.wrap, .none);
+    locale.wire = try ui.rich_wire.encode(too_wide, try scratch.alloc(u8, try ui.rich_wire.encodedSize(too_wide)));
+    screen.setLocale("fr", false, .{ .ptr = &locale, .lookup = RichLocale.lookup, .lookupRich = RichLocale.lookupRich });
+    _ = try screen.frame();
+    try std.testing.expectEqualStrings("details", screen.linkName((try screen.linkAt(x, y)).?).?);
+    try label.set(.wrap, .word);
+    screen.setLocale("", false, null);
+
+    const argument = "<b>literal</b>";
+    var bytes: [argument.len]u8 = argument.*;
+    var args: ui.rich.Arguments = @splat(null);
+    args[0] = &bytes;
     const argument_label = screen.node(screen.runtime.find("Arguments").?);
     try argument_label.setTextArgs(&args);
+    args[0] = null;
+    @memset(&bytes, ' ');
+    screen.setCanvas(.{ 640, 240 }, null);
     try argument_label.set(.visible, true);
     const with_args = try screen.frame();
     const argument_span = screen.commands(argument_label.id).?;
-    try std.testing.expectEqual(args[0].?.len, argument_span.end - argument_span.begin);
+    try std.testing.expectEqual(argument.len, argument_span.end - argument_span.begin);
     for (with_args.list.commands[argument_span.begin..argument_span.end]) |cmd| {
         try std.testing.expect(cmd.glyph.sdf_bold > 0);
     }
+    args[0] = argument;
+    const args_before = ui_counts.allocations;
+    for (0..64) |_| {
+        try argument_label.setTextArgs(&args);
+        _ = try screen.frame();
+    }
+    try std.testing.expectEqual(args_before, ui_counts.allocations);
+    try argument_label.set(.text, .{ .literal = "plain" });
+    try std.testing.expectError(error.InvalidProperty, argument_label.setTextArgs(&args));
+    try argument_label.set(.text, .{ .key = "plain" });
+    try std.testing.expectError(error.InvalidProperty, argument_label.setTextArgs(&args));
     try argument_label.set(.visible, false);
+    screen.setCanvas(.{ 320, 120 }, null);
 
     const capacity: ui.rich.Capacity = .{ .text = 64, .runs = 3, .styles = 3, .objects = 0, .links = 1, .slots = 1, .depth = 2 };
     var builder = ui.host.rich.Builder.init(try capacity.alloc(scratch));
@@ -341,5 +404,126 @@ test "Gum names resolve the same attributes in the font map and text engine" {
     }) |name| {
         try std.testing.expectError(error.UnknownFontFamily, map.resolve(a, name));
         try std.testing.expectError(error.UnknownStyle, engine.apiEngine().style(name));
+    }
+}
+
+test "rich link names follow the current link table" {
+    var fixture = try RichFixture.init();
+    defer fixture.deinit();
+    var screen = try fixture.project.create(a, "Rich", .{ .pixels = .{ 320, 120 }, .engine = fixture.engine.apiEngine() });
+    defer screen.deinit();
+    const label = screen.node(screen.runtime.find("Label").?);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const cap: ui.rich.Capacity = .{ .text = 32, .runs = 2, .styles = 2, .objects = 0, .links = 2, .slots = 0, .depth = 1 };
+    const buffers = try cap.alloc(arena.allocator());
+    for ([_][2][]const u8{ .{ "open", "close" }, .{ "close", "open" } }) |order| {
+        var builder = ui.rich.Builder.init(buffers);
+        for (order) |name| {
+            try builder.pushLink(name);
+            try builder.text(name);
+            try builder.pop();
+        }
+        try label.setRich(builder.result());
+        _ = try screen.frame();
+        const block = screen.runtime.readNode(label.id).?.text_block.?;
+        for (order, 1..) |name, i| {
+            const cells = fixture.engine.apiEngine().linkCells(block.id);
+            const cell = for (cells) |cell| {
+                if (cell.link == i) break cell;
+            } else return error.MissingLink;
+            const target = (try screen.linkAt(block.x + (cell.left + cell.right) / 2, block.y + (cell.top + cell.bottom) / 2)).?;
+            try std.testing.expectEqual(i, target.link);
+            try std.testing.expectEqualStrings(name, screen.linkName(target).?);
+        }
+        try std.testing.expectEqual(null, screen.linkName(.{ .node = label.id, .link = 3 }));
+    }
+}
+
+const RichFixture = struct {
+    project: ui.Project,
+    engine: shaped.Engine,
+
+    fn init() !RichFixture {
+        var project = try ui.Project.load(a, @embedFile("rich.uib"));
+        errdefer project.deinit();
+        return .{ .project = project, .engine = try makeEngine() };
+    }
+
+    fn makeEngine() !shaped.Engine {
+        const assets: []const shaped.FontAsset = &.{.{ .path = "fixture.ttf", .bytes = @embedFile("testdata/rich/fixture.ttf") }};
+        const files: []const shaped.FontFile = &.{.{ .path = "fixture.ttf" }};
+        var engine = try shaped.Engine.init(a, .failing, .{ .assets = assets, .default_fonts = files });
+        errdefer engine.deinit();
+        _ = try engine.addStyle(.{ .name = "body", .fonts = files, .size = 19 });
+        return engine;
+    }
+
+    fn deinit(f: *RichFixture) void {
+        f.engine.deinit();
+        f.project.deinit();
+    }
+};
+
+test "v1 blob from 392ca7a loads and renders" {
+    var project = try ui.Project.load(a, @embedFile("testdata/host/legacy.uib"));
+    defer project.deinit();
+    var engine = try RichFixture.makeEngine();
+    defer engine.deinit();
+    var screen = try project.create(a, "Legacy", .{ .pixels = .{ 32, 24 }, .engine = engine.apiEngine() });
+    defer screen.deinit();
+    const frame = try screen.frame();
+    try std.testing.expectEqualStrings("v1", project.model.nodes[0].local.text.?.str.literal);
+    try std.testing.expectEqual(2, frame.list.commands.len);
+    for (frame.list.commands) |cmd| try std.testing.expect(cmd == .glyph);
+    try std.testing.expect(frame.uploads.len != 0);
+}
+
+test "rich icon draw commands preserve colors and apply node alpha" {
+    var fixture = try RichFixture.init();
+    defer fixture.deinit();
+    var screen = try fixture.project.create(a, "Gold", .{ .pixels = .{ 320, 120 }, .engine = fixture.engine.apiEngine() });
+    defer screen.deinit();
+    const frame = try screen.frame();
+    for ([_][]const u8{ "Opaque", "Faded", "Inherit" }, [_]u8{ 255, 128, 255 }, 0..) |name, alpha, i| {
+        const span = screen.commands(screen.runtime.find(name).?).?;
+        const icon = frame.list.commands[span.begin].quad;
+        const expected = if (i == 2) ui.draw.Color{ .r = 255, .g = 192, .b = 64, .a = alpha } else ui.draw.Color{ .r = 255, .g = 255, .b = 255, .a = alpha };
+        try std.testing.expectEqual(expected, icon.tint);
+    }
+}
+
+test "twin matches full layout and draw lists with interleaved rich writes" {
+    var fixture = try RichFixture.init();
+    defer fixture.deinit();
+    var twin = try ui.twin.Twin.init(a, fixture.project.model, "Rich", fixture.engine.apiEngine(), .{ 320, 120 });
+    defer twin.deinit();
+    try twin.check();
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const cap: ui.rich.Capacity = .{ .text = 64, .runs = 4, .styles = 4, .objects = 1, .links = 1, .slots = 0, .depth = 2 };
+    var short = ui.rich.Builder.init(try cap.alloc(arena.allocator()));
+    try short.push(.{ .underline = true });
+    try short.pushLink("go");
+    try short.text("short");
+    var long = ui.rich.Builder.init(try cap.alloc(arena.allocator()));
+    try long.push(.{ .italic = true, .tint = .{ 255, 0, 0, 255 } });
+    try long.text("a much longer rich line that wraps around");
+    try long.icon(.{ .id = 0, .inherit_tint = false });
+
+    const label = twin.incremental.find("Label").?;
+    var prng = std.Random.DefaultPrng.init(7);
+    const random = prng.random();
+    for (0..3000) |i| {
+        errdefer std.debug.print("rich twin step {d}, operation {d}, node {d}\n", .{ i, twin.last_operation, twin.last_node });
+        if (i % 5 == 0) {
+            const value = if (random.boolean()) short.result() else long.result();
+            try twin.incremental.setRich(label, value);
+            try twin.reference.setRich(label, value);
+            try twin.check();
+        } else {
+            try twin.step(random);
+        }
     }
 }

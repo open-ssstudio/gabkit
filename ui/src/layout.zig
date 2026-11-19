@@ -641,6 +641,7 @@ fn prepareText(t: *Tree, n: *Node) Error!void {
                 .x = n.rect.x + pad[0] + if (align_block) inset else 0,
                 .y = n.rect.y + pad[1] + textAlignment(style.valign, available[1] - block.metrics.h),
                 .line_alignment = line_alignment,
+                .rich_wire = n.text_cache[0].?.rich_wire,
             };
             n.text_block = placed_text;
             // Glyph quads include the SDF atlas padding used by outlines and shadows.

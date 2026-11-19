@@ -158,6 +158,7 @@ fn read(r: *Reader, b: rich.Buffers) (Error || Reader.Error)!rich.Attributed {
         const flags = try r.takeByte();
         if (flags & 0xc0 != 0) return error.InvalidData;
         const id = try r.takeInt(u32, .little);
+        if (flags & 1 == 0 and id != 0) return error.InvalidData;
         style.* = .{
             .font_style = if (flags & 1 != 0) id else null,
             .tint = (try r.take(4))[0..4].*,

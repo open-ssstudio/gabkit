@@ -873,6 +873,7 @@ pub const Engine = struct {
                 var rich_quad = paint.quad(part.start, draw.y);
                 rich_quad.kind = .icon;
                 rich_quad.icon = icon.id;
+                rich_quad.inherit_tint = icon.inherit_tint;
                 if (!icon.inherit_tint) rich_quad.tint = api.white;
                 try draw.owned.appendRich(engine.a, .{
                     .atlas = 0,
