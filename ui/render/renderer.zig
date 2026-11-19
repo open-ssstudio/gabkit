@@ -339,6 +339,8 @@ pub const Renderer = struct {
 
     /// After binding the model, store a borrowed runtime texture handle.
     /// Replace the handle when reusing an ID. Pass a zero texture to clear an entry.
+    /// Rebinding a different model (`bind`, or `prepare` with a new texture slice) clears every
+    /// runtime entry, so set them again afterwards.
     pub fn setTexture(r: *Renderer, id: draw.TextureId, texture: rl.Texture2D) !void {
         if (id < r.assets.len) return error.BadTextureId;
         if (id >= r.textures.len) {

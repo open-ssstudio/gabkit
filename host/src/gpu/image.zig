@@ -6,6 +6,11 @@ extern "c" fn gk_host_decode_jpeg(bytes: [*]const u8, len: c_int, width: *c_int,
 pub const Format = enum { png, jpeg };
 pub const Error = error{ ImageDecode, UnsupportedImage };
 
+/// Checked from the frame header before decoding: a tiny file can claim a frame whose decode
+/// buffers take gigabytes. The side limit matches the guaranteed 2D texture size on our targets.
+pub const max_jpeg_side = 16384;
+pub const max_jpeg_pixels = 32 * 1024 * 1024;
+
 pub fn format(bytes: []const u8) Error!Format {
     if (std.mem.startsWith(u8, bytes, "\x89PNG\r\n\x1a\n")) return .png;
     if (std.mem.startsWith(u8, bytes, "\xff\xd8")) return .jpeg;
@@ -60,6 +65,12 @@ fn checkJpegFrame(bytes: []const u8) Error!void {
         if (marker >= 0xc0 and marker <= 0xcf and marker != 0xc4 and marker != 0xc8 and marker != 0xcc) {
             if (size < 8) break;
             if (rest[2] != 8 or (rest[7] != 1 and rest[7] != 3)) return error.UnsupportedImage;
+            const height = std.mem.readInt(u16, rest[3..5], .big);
+            const width = std.mem.readInt(u16, rest[5..7], .big);
+            // Height 0 defers it to a DNL marker, which stb does not support either.
+            if (width == 0 or height == 0) return error.UnsupportedImage;
+            if (width > max_jpeg_side or height > max_jpeg_side or
+                @as(u32, width) * height > max_jpeg_pixels) return error.UnsupportedImage;
             return;
         }
         rest = rest[size..];
@@ -101,4 +112,15 @@ test "JPEG rejects CMYK and 12-bit frames and diagnoses broken data" {
     try std.testing.expectError(error.UnsupportedImage, format("GIF89a"));
     try std.testing.expectError(error.ImageDecode, decodeJpeg("\xff\xd8\xff"));
     try std.testing.expectError(error.ImageDecode, decodeJpeg(baseline[0 .. sof + 19]));
+}
+
+test "JPEG frames above the size limits are rejected before decoding" {
+    const progressive = @embedFile("testdata/progressive.jpg");
+    const sof = std.mem.indexOf(u8, progressive, "\xff\xc2").?;
+    for ([_][2]u16{ .{ 16000, 16000 }, .{ 16385, 8 }, .{ 8, 16385 }, .{ 0, 64 } }) |size| {
+        var bomb = progressive[0..progressive.len].*;
+        std.mem.writeInt(u16, bomb[sof + 5 ..][0..2], size[1], .big);
+        std.mem.writeInt(u16, bomb[sof + 7 ..][0..2], size[0], .big);
+        try std.testing.expectError(error.UnsupportedImage, decodeJpeg(&bomb));
+    }
 }

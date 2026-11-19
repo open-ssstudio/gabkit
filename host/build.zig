@@ -207,6 +207,11 @@ pub fn addAndroidApk(b: *std.Build, dep: *std.Build.Dependency, options: Android
     return android_apk.package(b, dep, release, sdk, options, libs, ndk);
 }
 
+// The pinned stb progressive decoder skips blocks whose bits are already buffered once it meets a
+// marker, and counts padding zeros as data. The two string patches below fix that; a truncated
+// progressive file is then an error rather than a partial image. Re-check both when bumping the pin
+// (the panics fire if the patched text moved). Fuzz corpus from the review:
+// ui/artifacts/review-gaps/jpegfuzz (ui-runtime-gaps branch), 300k mutations clean under ASan/UBSan.
 fn jpegHeaders(b: *std.Build, stb: *std.Build.Dependency) std.Build.LazyPath {
     const header = "stb_image.h";
     b.dependOnFileMetadata(stb.path(header));
