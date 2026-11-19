@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const sdl = @import("../../root.zig").sdl;
 
+extern fn gk_probe_vulkan() bool;
 pub const rgba = sdl.SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
 pub const coverage = sdl.SDL_GPU_TEXTUREFORMAT_R8_UNORM;
 
@@ -12,10 +13,12 @@ pub const Device = struct {
     /// SDL_GetError carries a diagnostic usable by the game's startup UI.
     pub fn init() !Device {
         const metal = builtin.os.tag == .ios or builtin.os.tag == .macos;
+        if (!metal and !gk_probe_vulkan()) return error.GpuUnavailable;
         const props = sdl.SDL_CreateProperties();
         if (props == 0) return error.GpuProperties;
         defer sdl.SDL_DestroyProperties(props);
         var vulkan: sdl.SDL_GPUVulkanOptions = .{ .vulkan_api_version = (1 << 22) | (1 << 12) };
+        if (!sdl.SDL_SetBooleanProperty(props, sdl.SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, builtin.mode == .debug)) return error.GpuProperties;
         if (!sdl.SDL_SetStringProperty(props, sdl.SDL_PROP_GPU_DEVICE_CREATE_NAME_STRING, if (metal) "metal" else "vulkan") or
             !sdl.SDL_SetBooleanProperty(props, if (metal) sdl.SDL_PROP_GPU_DEVICE_CREATE_SHADERS_MSL_BOOLEAN else sdl.SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN, true))
             return error.GpuProperties;

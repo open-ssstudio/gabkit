@@ -1,3 +1,4 @@
+// GabKit source SHA-256: 1fba777a2d3ac014d55a63f0df2696a300a0197f28735b5be99ad197455ee45d
 #include <metal_stdlib>
 #include <simd/simd.h>
 

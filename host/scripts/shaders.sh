@@ -16,5 +16,6 @@ for source in quad.vert sprite.frag glyph.frag; do
   "$work/glslang/StandAlone/glslang" --target-env vulkan1.0 -V "$source" -o "$source.spv"
   "$work/cross/spirv-cross" "$source.spv" --msl --msl-version 20000 --msl-decoration-binding --output "$source.msl"
   sed -i '${/^$/d;}' "$source.msl"
+  python3 ../scripts/shader-source-hash.py "$source"
 done
 sha256sum quad.vert* sprite.frag* glyph.frag* > SHA256SUMS

@@ -46,6 +46,7 @@ pub const Lifecycle = struct {
     const suspended: u8 = 2;
     const pressure: u8 = 4;
     const resumed: u8 = 8;
+    const terminating: u8 = 16;
     bits: std.atomic.Value(u8) = .init(visible),
 
     pub fn pauseApp(life: *Lifecycle) void {
@@ -66,13 +67,18 @@ pub const Lifecycle = struct {
         _ = life.bits.fetchOr(pressure, .monotonic);
     }
 
-    pub fn poll(life: *Lifecycle) struct { active: bool, suspended: bool, low_memory: bool, resumed: bool } {
+    pub fn terminate(life: *Lifecycle) void {
+        _ = life.bits.fetchOr(terminating, .monotonic);
+    }
+
+    pub fn poll(life: *Lifecycle) struct { active: bool, suspended: bool, low_memory: bool, resumed: bool, terminating: bool } {
         const flags = life.bits.fetchAnd(visible, .monotonic);
         return .{
             .active = flags & visible != 0,
             .suspended = flags & suspended != 0,
             .low_memory = flags & pressure != 0,
             .resumed = flags & resumed != 0,
+            .terminating = flags & terminating != 0,
         };
     }
 };

@@ -16,7 +16,7 @@ fn shader(device: device_api.Device, files: [2][]const u8, stage: sdl.SDL_GPUSha
     }) orelse error.ShaderCreation;
 }
 
-pub fn create(device: device_api.Device, glyph: bool) !*sdl.SDL_GPUGraphicsPipeline {
+pub fn create(device: device_api.Device, glyph: bool, format: sdl.SDL_GPUTextureFormat) !*sdl.SDL_GPUGraphicsPipeline {
     const vs = try shader(device, .{ host.shaders.vertex[0], host.shaders.vertex[1] }, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1);
     defer sdl.SDL_ReleaseGPUShader(device.handle, vs);
     const files = if (glyph)
@@ -41,7 +41,7 @@ pub fn create(device: device_api.Device, glyph: bool) !*sdl.SDL_GPUGraphicsPipel
         .{ .location = 6, .format = sdl.SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, .offset = @offsetOf(Vertex, "glyph") + 48 },
     };
     const color = [_]sdl.SDL_GPUColorTargetDescription{.{
-        .format = device_api.rgba,
+        .format = format,
         .blend_state = .{
             .enable_blend = true,
             .src_color_blendfactor = sdl.SDL_GPU_BLENDFACTOR_SRC_ALPHA,

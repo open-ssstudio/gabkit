@@ -30,21 +30,30 @@ pub const Array = struct {
         return null;
     }
 
-    pub fn stage(array: *Array, info: api.AtlasInfo, u: api.Upload, memory: []u8, cursor: *usize) !Region {
-        if (info.w == 0 or info.h == 0 or info.w > array.size.width or info.h > array.size.height)
-            return error.InvalidAtlasSize;
+    pub fn validateUpload(info: api.AtlasInfo, u: api.Upload) !void {
         const bytes = @as(u64, u.w) * u.h;
         if (u.w == 0 or u.h == 0 or u.x > info.w or u.w > info.w - u.x or
             u.y > info.h or u.h > info.h - u.y or bytes != u.pixels.len)
             return error.InvalidAtlasUpload;
-        const offset = std.mem.alignForward(usize, cursor.*, 4);
-        if (offset > memory.len or u.pixels.len > memory.len - offset) return error.UploadCapacity;
-        const layer = array.find(u.atlas) orelse array.count;
+    }
+
+    pub fn reservePage(array: *Array, info: api.AtlasInfo, id: u16) !u32 {
+        if (info.w == 0 or info.h == 0 or info.w > array.size.width or info.h > array.size.height)
+            return error.InvalidAtlasSize;
+        const layer = array.find(id) orelse array.count;
         if (layer == array.count) {
             if (array.count == array.pages.len) return error.AtlasCapacity;
-            array.pages[array.count] = .{ .id = u.atlas, .info = info };
+            array.pages[array.count] = .{ .id = id, .info = info };
             array.count += 1;
         } else if (!std.meta.eql(array.pages[layer].info, info)) return error.InvalidAtlasSize;
+        return layer;
+    }
+
+    pub fn stage(array: *Array, info: api.AtlasInfo, u: api.Upload, memory: []u8, cursor: *usize) !Region {
+        try validateUpload(info, u);
+        const offset = std.mem.alignForward(usize, cursor.*, 4);
+        if (offset > memory.len or u.pixels.len > memory.len - offset) return error.UploadCapacity;
+        const layer = try array.reservePage(info, u.atlas);
         @memcpy(memory[offset..][0..u.pixels.len], u.pixels);
         cursor.* = offset + u.pixels.len;
         return .{ .offset = @intCast(offset), .layer = layer, .mode = info.mode, .x = u.x, .y = u.y, .w = u.w, .h = u.h };

@@ -73,6 +73,7 @@ pub const Run = struct {
     sample: Sample,
     clip: Clip,
     first: u32,
+    base_vertex: i32,
     count: u32 = 0,
 };
 
@@ -81,13 +82,14 @@ pub const Batch = struct {
     runs: []Run,
     used: usize = 0,
     run_count: usize = 0,
+    chunk_vertices: usize,
     clips: [257]Clip = undefined,
     depth: usize = 0,
 
     pub fn init(a: std.mem.Allocator, max_quads: u32) !Batch {
         const vertices = try a.alloc(Vertex, @as(usize, max_quads) * 4);
         errdefer a.free(vertices);
-        return .{ .vertices = vertices, .runs = try a.alloc(Run, max_quads) };
+        return .{ .vertices = vertices, .runs = try a.alloc(Run, max_quads), .chunk_vertices = @as(usize, max_quads) * 4 };
     }
 
     pub fn deinit(batch: Batch, a: std.mem.Allocator) void {
@@ -113,10 +115,10 @@ pub const Batch = struct {
         batch.depth -= 1;
     }
 
-    pub fn quad(batch: *Batch, s: Sprite, sample: Sample, glyph: GlyphStyle) !void {
+    pub fn quad(batch: *Batch, s: Sprite, sample: Sample, glyph: GlyphStyle) void {
         const clip = batch.clips[batch.depth];
         if (clip.left == clip.right or clip.top == clip.bottom) return;
-        if (batch.used == batch.vertices.len) return error.GeometryCapacity;
+        std.debug.assert(batch.used < batch.vertices.len);
         const run = batch.nextRun(s.texture.handle, sample, clip);
         const iw = 1 / @as(f32, @floatFromInt(s.texture.width));
         const ih = 1 / @as(f32, @floatFromInt(s.texture.height));
@@ -143,17 +145,18 @@ pub const Batch = struct {
     }
 
     fn nextRun(batch: *Batch, texture: *sdl.SDL_GPUTexture, sample: Sample, clip: Clip) *Run {
-        if (batch.run_count != 0) {
+        const local = batch.used % batch.chunk_vertices;
+        if (local != 0 and batch.run_count != 0) {
             const last = &batch.runs[batch.run_count - 1];
             if (last.texture == texture and last.sample == sample and std.meta.eql(last.clip, clip)) return last;
         }
         const run = &batch.runs[batch.run_count];
         batch.run_count += 1;
-        run.* = .{ .texture = texture, .sample = sample, .clip = clip, .first = @intCast(batch.used / 4 * 6) };
+        run.* = .{ .texture = texture, .sample = sample, .clip = clip, .first = @intCast(local / 4 * 6), .base_vertex = @intCast(batch.used - local) };
         return run;
     }
 
-    pub fn nineSlice(batch: *Batch, q: draw.NineSlice, texture: Texture, sample: Sample) !void {
+    pub fn nineSlice(batch: *Batch, q: draw.NineSlice, texture: Texture, sample: Sample) void {
         const sx = [4]f32{ q.src.x, q.src.x + q.border, q.src.x + q.src.w - q.border, q.src.x + q.src.w };
         const sy = [4]f32{ q.src.y, q.src.y + q.border, q.src.y + q.src.h - q.border, q.src.y + q.src.h };
         const dx = edges(q.dst.x, q.dst.w, q.dst_border);
@@ -162,7 +165,7 @@ pub const Batch = struct {
             const src: Rect = .{ .x = sx[x], .y = sy[y], .w = sx[x + 1] - sx[x], .h = sy[y + 1] - sy[y] };
             const dst: Rect = .{ .x = dx[x], .y = dy[y], .w = dx[x + 1] - dx[x], .h = dy[y + 1] - dy[y] };
             if (src.w <= 0 or src.h <= 0 or dst.w <= 0 or dst.h <= 0) continue;
-            try batch.quad(.{ .src = src, .dst = dst, .texture = texture, .tint = q.tint }, sample, .{});
+            batch.quad(.{ .src = src, .dst = dst, .texture = texture, .tint = q.tint }, sample, .{});
         };
     }
 };
@@ -186,15 +189,15 @@ test "adjacent runs merge and nested clips restore their parent" {
     };
     for (0..10) |_| {
         batch.reset(100, 100);
-        try batch.quad(q, .sprite_point, .{});
-        try batch.quad(q, .sprite_point, .{});
+        batch.quad(q, .sprite_point, .{});
+        batch.quad(q, .sprite_point, .{});
         try batch.push(.{ .x = 4.9, .y = 8, .w = 12, .h = 7 });
         try batch.push(.{ .x = 8, .y = 1, .w = 50, .h = 50 });
-        try batch.quad(q, .sprite_point, .{});
+        batch.quad(q, .sprite_point, .{});
         try batch.pop();
-        try batch.quad(q, .sprite_point, .{});
+        batch.quad(q, .sprite_point, .{});
         try batch.pop();
-        try batch.quad(q, .sprite_point, .{});
+        batch.quad(q, .sprite_point, .{});
         try std.testing.expectEqual(4, batch.run_count);
         try std.testing.expectEqual(12, batch.runs[0].count);
         try std.testing.expectEqual(Clip{ .left = 8, .top = 8, .right = 16, .bottom = 15 }, batch.runs[1].clip);

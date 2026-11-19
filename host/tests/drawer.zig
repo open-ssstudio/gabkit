@@ -1,0 +1,183 @@
+const std = @import("std");
+const host = @import("../root.zig");
+const gpu = host.gpu;
+const ui = host.ui;
+const sdl = host.sdl;
+const api = ui.text_api;
+
+const Memory = struct {
+    var calls: std.atomic.Value(usize) = .init(0);
+    var bytes: std.atomic.Value(usize) = .init(0);
+    var original_malloc: sdl.SDL_malloc_func = null;
+    var original_calloc: sdl.SDL_calloc_func = null;
+    var original_realloc: sdl.SDL_realloc_func = null;
+    var original_free: sdl.SDL_free_func = null;
+
+    fn count(size: usize) void {
+        _ = calls.fetchAdd(1, .monotonic);
+        _ = bytes.fetchAdd(size, .monotonic);
+    }
+
+    fn malloc(size: usize) callconv(.c) ?*anyopaque {
+        count(size);
+        return original_malloc.?(size);
+    }
+
+    fn calloc(n: usize, size: usize) callconv(.c) ?*anyopaque {
+        count(n *| size);
+        return original_calloc.?(n, size);
+    }
+
+    fn realloc(ptr: ?*anyopaque, size: usize) callconv(.c) ?*anyopaque {
+        count(size);
+        return original_realloc.?(ptr, size);
+    }
+};
+
+const Font = struct {
+    const atlas_id = 7;
+    const glyph_size = api.Rect{ .x = 0, .y = 0, .w = 8, .h = 8 };
+    glyph: [1]api.Glyph = .{.{ .atlas = atlas_id, .mode = .bitmap, .src = glyph_size, .dst = glyph_size }},
+    coverage: [64]u8 = @splat(255),
+    first: [1]api.Upload = undefined,
+    pending: bool = false,
+
+    fn style(_: *anyopaque, _: []const u8) api.Error!api.StyleId {
+        return 0;
+    }
+
+    fn layout(ptr: *anyopaque, req: *const api.Request) api.Error!api.Layout {
+        const f: *Font = @ptrCast(@alignCast(ptr));
+        @memset(&f.coverage, if (req.text[0] == 'A') 255 else 128);
+        f.first = .{.{ .atlas = atlas_id, .x = 0, .y = 0, .w = 8, .h = 8, .pixels = &f.coverage }};
+        f.pending = true;
+        return .{ .id = @fromBackingInt(@intCast(0)), .metrics = .{ .w = 8, .h = 8, .baseline = 8, .lines = 1 } };
+    }
+
+    fn glyphs(ptr: *anyopaque, _: api.LayoutId) []const api.Glyph {
+        const f: *Font = @ptrCast(@alignCast(ptr));
+        return &f.glyph;
+    }
+
+    fn release(_: *anyopaque, _: api.LayoutId) void {}
+
+    fn atlasInfo(_: *anyopaque, _: u16) api.AtlasInfo {
+        return .{ .w = 8, .h = 8, .mode = .bitmap };
+    }
+
+    fn takeUploads(ptr: *anyopaque) []const api.Upload {
+        const f: *Font = @ptrCast(@alignCast(ptr));
+        if (!f.pending) return &.{};
+        f.pending = false;
+        return &f.first;
+    }
+
+    fn engine(font: *Font) api.Engine {
+        return .{ .ptr = font, .vtable = &.{
+            .style = style,
+            .layout = layout,
+            .glyphs = glyphs,
+            .release = release,
+            .atlasInfo = atlasInfo,
+            .takeUploads = takeUploads,
+        } };
+    }
+};
+
+test "renderer retries owned uploads and redraws changing UI without warm allocator traffic" {
+    sdl.SDL_GetMemoryFunctions(&Memory.original_malloc, &Memory.original_calloc, &Memory.original_realloc, &Memory.original_free);
+    try std.testing.expect(sdl.SDL_SetMemoryFunctions(Memory.malloc, Memory.calloc, Memory.realloc, Memory.original_free));
+    defer _ = sdl.SDL_SetMemoryFunctions(Memory.original_malloc, Memory.original_calloc, Memory.original_realloc, Memory.original_free);
+    sdl.SDL_SetMainReady();
+    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen", sdl.SDL_HINT_OVERRIDE));
+    try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
+    defer sdl.SDL_Quit();
+    var device = gpu.Device.init() catch {
+        std.debug.print("GPU test skipped: {s}\n", .{sdl.SDL_GetError()});
+        return error.SkipZigTest;
+    };
+    defer device.deinit();
+
+    var ui_counts = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var drawer_counts = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var drawer = try gpu.Drawer.init(drawer_counts.allocator(), device, .{
+        .max_quads = 1,
+        .max_uploads = 1,
+        .upload_bytes = 1,
+        .bitmap = .{ .width = 8, .height = 8, .layers = 2 },
+    });
+    defer drawer.deinit();
+    var target = try gpu.Offscreen.init(device, 32, 32);
+    defer target.deinit();
+
+    var font: Font = .{};
+    const view: ui.tree.Tree.View = .{ .reference = .{ 32, 32 }, .pixels = .{ 32, 32 } };
+    var tree = try ui.tree.Tree.init(ui_counts.allocator(), .{
+        .documents = &.{.{ .name = "Screen", .kind = .screen, .canvas = view.reference, .base = null, .root = 0, .exposes = &.{}, .states = &.{}, .behaviors = &.{} }},
+        .nodes = &.{
+            .{ .end = 3, .component = null, .local = .{ .name = "Root", .clip = true } },
+            .{ .end = 3, .component = null, .local = .{ .name = "Scroll" } },
+            .{ .end = 3, .component = null, .local = .{ .name = "Label", .text = .{ .style = "fixture", .str = .{ .literal = "A" } } } },
+        },
+        .textures = &.{},
+    }, "Screen", font.engine());
+    defer tree.deinit();
+    var cache = ui.emit.Cache.init(ui_counts.allocator());
+    defer cache.deinit();
+    const scroll = tree.find("Scroll").?;
+    const label = tree.find("Scroll/Label").?;
+    const engine = font.engine();
+
+    _ = try ui.layout.ensure(&tree, view);
+    const original = (try cache.get(&tree)).list.commands;
+    const uploads = engine.takeUploads();
+    try std.testing.expectEqual(1, uploads.len);
+    const another: api.Upload = .{ .atlas = 8, .x = 0, .y = 0, .w = 8, .h = 8, .pixels = &font.coverage };
+    try std.testing.expectError(error.BadScissor, drawer.render(target, .{
+        .ui_commands = &.{.scissor_pop},
+        .text = .{ .engine = engine, .uploads = &.{ uploads[0], another } },
+    }));
+    @memset(&font.coverage, 0);
+    try std.testing.expectEqual(0, engine.takeUploads().len);
+    _ = try drawer.render(target, .{ .ui_commands = original });
+    var pixels: [32 * 32 * 4]u8 = undefined;
+    try target.readRgba(&pixels);
+    try std.testing.expectEqual(255, pixels[0]);
+    const below: gpu.World = .{ .solid = .{ .dst = .{ .x = 30, .y = 30, .w = 2, .h = 2 }, .tint = .{ .r = 255, .g = 0, .b = 0, .a = 255 } } };
+    const frames: usize = 64;
+    for (0..2) |phase| {
+        const ui_bytes = ui_counts.allocated_bytes;
+        const drawer_bytes = drawer_counts.allocated_bytes;
+        const sdl_bytes = Memory.bytes.load(.monotonic);
+        const sdl_calls = Memory.calls.load(.monotonic);
+        for (0..frames) |i| {
+            try tree.set(scroll, .y, if (i % 2 == 0) 1 else 2);
+            try tree.set(label, .text, .{ .literal = if (i % 2 == 0) "B" else "A" });
+            _ = try ui.layout.ensure(&tree, view);
+            const emitted = (try cache.get(&tree)).list;
+            const update = engine.takeUploads();
+            try std.testing.expectEqual(1, update.len);
+            const stats = try drawer.render(target, .{
+                .below_ui = &.{below},
+                .ui_commands = emitted.commands,
+                .text = .{ .engine = engine, .uploads = update },
+            });
+            try std.testing.expectEqual(2, stats.quads);
+            try std.testing.expectEqual(2, stats.draws);
+        }
+        try drawer.wait();
+        if (phase == 1) {
+            try std.testing.expectEqual(ui_bytes, ui_counts.allocated_bytes);
+            try std.testing.expectEqual(drawer_bytes, drawer_counts.allocated_bytes);
+            const allocs = Memory.calls.load(.monotonic) - sdl_calls;
+            const bytes = Memory.bytes.load(.monotonic) - sdl_bytes;
+            std.debug.print("Changing text and scroll, {d} measured frames: UI 0 B, drawer 0 B, SDL {d} allocation calls and {d} requested bytes\n", .{ frames, allocs, bytes });
+            try std.testing.expectEqual(0, allocs);
+        }
+    }
+    try std.testing.expectError(error.AtlasCapacity, drawer.render(target, .{
+        .text = .{ .engine = engine, .uploads = &.{.{ .atlas = 9, .x = 0, .y = 0, .w = 8, .h = 8, .pixels = &font.coverage }} },
+    }));
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(sdl.SDL_GetError()), "no layer for page 9") != null);
+    _ = try drawer.render(target, .{ .ui_commands = (try cache.get(&tree)).list.commands });
+}

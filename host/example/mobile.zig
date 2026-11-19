@@ -1,36 +1,33 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const host = @import("gk_host");
 const gpu = host.gpu;
 
 comptime {
-    host.app.Callbacks(Game).exportMobile();
+    if (builtin.abi.isAndroid() or builtin.os.tag == .ios) host.app.Callbacks(Game).exportMobile();
+}
+
+pub fn main(init: std.process.Init) !void {
+    const arena = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(arena);
+    const argv = try arena.allocSentinel(?[*:0]const u8, args.len, null);
+    for (args, argv) |arg, *ptr| ptr.* = arg.ptr;
+    const result = host.app.Callbacks(Game).run(@intCast(args.len), argv.ptr);
+    if (result != 0) std.process.exit(@intCast(result));
 }
 
 const Game = struct {
     pub const config: host.app.Config = .{ .title = "GabKit Host" };
     drawer: gpu.Drawer,
-    target: gpu.Offscreen,
     elapsed: f32 = 0,
 
     pub fn init(game: *Game, ctx: *host.app.Context, _: [][*c]u8) !void {
         game.drawer = try gpu.Drawer.init(std.heap.c_allocator, ctx.device, .{});
-        errdefer game.drawer.deinit();
-        game.target = try makeTarget(ctx);
         game.elapsed = 0;
     }
 
-    pub fn event(game: *Game, ctx: *host.app.Context, e: host.app.Event) !void {
-        switch (e) {
-            .resized => |m| {
-                if (@as(u32, @intFromFloat(m.pixels[0])) == game.target.width and
-                    @as(u32, @intFromFloat(m.pixels[1])) == game.target.height) return;
-                const next = try makeTarget(ctx);
-                game.target.deinit();
-                game.target = next;
-            },
-            .back => ctx.stop = true,
-            else => {},
-        }
+    pub fn event(_: *Game, ctx: *host.app.Context, e: host.app.Event) !void {
+        if (e == .back) ctx.stop = true;
     }
 
     pub fn tick(game: *Game, _: *host.app.Context, dt: f32) !void {
@@ -45,19 +42,13 @@ const Game = struct {
             .dst = .{ .x = w * 0.25, .y = h * (0.45 + 0.15 * pulse), .w = w * 0.5, .h = h * 0.1 },
             .tint = .{ .r = 181, .g = 205, .b = 178, .a = 255 },
         } };
-        _ = try game.drawer.render(game.target, .{ .below_ui = &.{rect} });
-        game.target.present(ctx.window) catch |failure| switch (failure) {
-            error.SwapchainUnavailable => {},
+        _ = game.drawer.present(ctx.window, .{ .below_ui = &.{rect} }) catch |failure| switch (failure) {
+            error.SwapchainUnavailable => return,
             else => return failure,
         };
     }
 
     pub fn quit(game: *Game, _: *host.app.Context) void {
-        game.target.deinit();
         game.drawer.deinit();
-    }
-
-    fn makeTarget(ctx: *host.app.Context) !gpu.Offscreen {
-        return gpu.Offscreen.init(ctx.device, @intFromFloat(ctx.metrics.pixels[0]), @intFromFloat(ctx.metrics.pixels[1]));
     }
 };

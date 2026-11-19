@@ -15,12 +15,20 @@ test {
     _ = app;
     _ = gpu;
     _ = @import("src/gpu/batch.zig");
+    _ = @import("tests/drawer.zig");
 }
 
 test "committed shaders match the recorded SHA-256 digests" {
     const std = @import("std");
     const manifest = @embedFile("shaders/SHA256SUMS");
     inline for (.{ "quad.vert", "sprite.frag", "glyph.frag" }) |name| {
+        const source = @embedFile("shaders/" ++ name);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(source, &digest, .{});
+        var header_buf: [3 + "GabKit source SHA-256: ".len + 64 + 1]u8 = undefined;
+        const header = try std.fmt.bufPrint(&header_buf, "// GabKit source SHA-256: {s}\n", .{std.fmt.bytesToHex(digest, .lower)});
+        try std.testing.expect(std.mem.startsWith(u8, @embedFile("shaders/" ++ name ++ ".msl"), header));
+        try std.testing.expect(hasSpirvSourceHash(@embedFile("shaders/" ++ name ++ ".spv"), header[3 .. header.len - 1]));
         inline for (.{ "", ".msl", ".spv" }) |suffix| {
             const file = name ++ suffix;
             const bytes = @embedFile("shaders/" ++ file);
@@ -35,4 +43,18 @@ test "committed shaders match the recorded SHA-256 digests" {
             } else return error.MissingShaderDigest;
         }
     }
+}
+
+fn hasSpirvSourceHash(bytes: []const u8, marker: []const u8) bool {
+    const std = @import("std");
+    var offset: usize = 20;
+    while (offset + 4 <= bytes.len) {
+        const instruction = std.mem.readInt(u32, bytes[offset..][0..4], .little);
+        const length = (instruction >> 16) * 4;
+        if (length == 0 or length > bytes.len - offset) return false;
+        if (instruction & 0xffff == 4 and
+            std.mem.eql(u8, marker, std.mem.sliceTo(bytes[offset + 4 ..][0 .. length - 4], 0))) return true;
+        offset += length;
+    }
+    return false;
 }

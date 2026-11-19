@@ -7,25 +7,34 @@ const ui = host.ui;
 
 var io: std.Io = undefined;
 var allocator: std.mem.Allocator = undefined;
+var benchmark_frames: u16 = 0;
 
 pub fn main(init: std.process.Init) !void {
     io = init.io;
     allocator = init.gpa;
-    const args = init.minimal.args.vector;
-    if (args.len < 4 or args.len > 5) {
-        std.debug.print("usage: host-example <resss02.uib> <asset base> <Gum project directory> [screenshot.png]\n", .{});
+    const arena = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(arena);
+    if (args.len == 6 and std.mem.eql(u8, args[4], "--benchmark")) {
+        benchmark_frames = try std.fmt.parseInt(u16, args[5], 10);
+        if (benchmark_frames == 0) return error.InvalidArguments;
+        Game.config.width = 1080;
+        Game.config.height = 2160;
+    } else if (args.len < 4 or args.len > 5) {
+        std.debug.print("usage: host-example <resss02.uib> <asset base> <Gum project directory> [screenshot.png | --benchmark FRAMES]\n", .{});
+        if (args.len == 1) return;
         return error.InvalidArguments;
     }
-    const result = host.app.Callbacks(Game).run(@intCast(args.len), @ptrCast(@constCast(args.ptr)));
+    const argv = try arena.allocSentinel(?[*:0]const u8, args.len, null);
+    for (args, argv) |arg, *ptr| ptr.* = arg.ptr;
+    const result = host.app.Callbacks(Game).run(@intCast(argv.len), @ptrCast(argv.ptr));
     if (result != 0) std.process.exit(@intCast(result));
 }
 
 const Game = struct {
-    pub const config: host.app.Config = .{ .title = "GabKit Forge", .width = 450, .height = 900 };
+    pub var config: host.app.Config = .{ .title = "GabKit Forge", .width = 450, .height = 900 };
 
     drawer: gpu.Drawer,
     scene: Scene,
-    target: gpu.Offscreen,
     page: ui.tree.Id,
     home: f32,
     scroll: f32 = 0,
@@ -36,6 +45,10 @@ const Game = struct {
     last_frame: ?u64 = null,
     frame_ns: u64 = 0,
     presented: u32 = 0,
+    timings: []u64,
+    immediate: bool = false,
+
+    const warm_frames = 24;
 
     pub fn init(self: *Game, ctx: *host.app.Context, args: [][*c]u8) !void {
         self.drawer = try gpu.Drawer.init(allocator, ctx.device, @import("scene").drawer_options);
@@ -52,12 +65,17 @@ const Game = struct {
         self.last_frame = null;
         self.frame_ns = 0;
         self.presented = 0;
-        self.target = try gpu.Offscreen.init(ctx.device, @intFromFloat(ctx.metrics.pixels[0]), @intFromFloat(ctx.metrics.pixels[1]));
+        if (benchmark_frames != 0 and
+            (!sdl.SDL_SetWindowResizable(ctx.window, false) or
+                !sdl.SDL_SetWindowSize(ctx.window, config.width, config.height))) return error.WindowMetrics;
+        self.timings = try allocator.alloc(u64, benchmark_frames);
+        self.immediate = self.timings.len != 0 and
+            sdl.SDL_WindowSupportsGPUPresentMode(ctx.device.handle, ctx.window, sdl.SDL_GPU_PRESENTMODE_IMMEDIATE) and
+            sdl.SDL_SetGPUSwapchainParameters(ctx.device.handle, ctx.window, sdl.SDL_GPU_SWAPCHAINCOMPOSITION_SDR, sdl.SDL_GPU_PRESENTMODE_IMMEDIATE);
     }
 
     pub fn event(self: *Game, ctx: *host.app.Context, e: host.app.Event) !void {
         switch (e) {
-            .resized => |m| try self.resize(ctx.device, @intFromFloat(m.pixels[0]), @intFromFloat(m.pixels[1])),
             .background => self.last_frame = null,
             .pointer_down => |p| {
                 self.drag_start = self.scroll;
@@ -92,13 +110,6 @@ const Game = struct {
         try self.scene.tree.set(self.page, .y, self.home + self.scroll);
     }
 
-    fn resize(self: *Game, device: gpu.Device, width: u32, height: u32) !void {
-        if (width == self.target.width and height == self.target.height) return;
-        const next = try gpu.Offscreen.init(device, width, height);
-        self.target.deinit();
-        self.target = next;
-    }
-
     pub fn tick(_: *Game, _: *host.app.Context, _: f32) !void {}
 
     pub fn frame(self: *Game, ctx: *host.app.Context, _: f32) !void {
@@ -120,22 +131,48 @@ const Game = struct {
         }
         n += timer(overlay[n..], self.frame_ns, ctx.metrics.safe);
         display.above_ui = overlay[0..n];
-        _ = try self.drawer.render(self.target, display);
-        self.target.present(ctx.window) catch |failure| switch (failure) {
+        _ = self.drawer.present(ctx.window, display) catch |failure| switch (failure) {
             error.SwapchainUnavailable => return,
+            error.AtlasCapacity => {
+                sdl.SDL_Log("%s", sdl.SDL_GetError());
+                ctx.stop = true;
+                return;
+            },
             else => return failure,
         };
         self.presented += 1;
+        if (self.timings.len != 0) {
+            try self.drawer.wait();
+            if (self.presented <= warm_frames) return;
+            const index = self.presented - warm_frames - 1;
+            self.timings[index] = sdl.SDL_GetTicksNS() - now;
+            if (index + 1 == self.timings.len) {
+                std.sort.pdq(u64, self.timings, {}, std.sort.asc(u64));
+                const median = self.timings[self.timings.len / 2];
+                const p95 = self.timings[(self.timings.len * 95 + 99) / 100 - 1];
+                std.debug.print("Forge {d}x{d} on {s}, {s}, {d} frames: median {d:.3} ms, p95 {d:.3} ms\n", .{
+                    @as(u32, @intFromFloat(ctx.metrics.pixels[0])), @as(u32, @intFromFloat(ctx.metrics.pixels[1])),
+                    ctx.device.name(),                              if (self.immediate) "immediate" else "vsync",
+                    self.timings.len,                               @as(f64, @floatFromInt(median)) / 1_000_000,
+                    @as(f64, @floatFromInt(p95)) / 1_000_000,
+                });
+                ctx.stop = true;
+            }
+        }
         if (self.capture) |path| {
             if (self.presented == 12) {
-                try self.target.writePng(allocator, path);
+                var target = try gpu.Offscreen.init(ctx.device, @intFromFloat(ctx.metrics.pixels[0]), @intFromFloat(ctx.metrics.pixels[1]));
+                defer target.deinit();
+                if (display.text) |*text| text.uploads = &.{};
+                _ = try self.drawer.render(target, display);
+                try target.writePng(allocator, path);
                 ctx.stop = true;
             }
         }
     }
 
     pub fn quit(self: *Game, _: *host.app.Context) void {
-        self.target.deinit();
+        allocator.free(self.timings);
         self.scene.deinit(&self.drawer);
         self.drawer.deinit();
     }

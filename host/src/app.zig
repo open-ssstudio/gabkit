@@ -71,6 +71,7 @@ pub const Event = union(enum) {
     background,
     foreground,
     low_memory,
+    terminating,
     back,
     text: []const u8,
     editing: struct { text: []const u8, start: i32, length: i32 },
@@ -78,6 +79,7 @@ pub const Event = union(enum) {
     pointer_move: input.Snapshot,
     pointer_up: input.Snapshot,
     pointer_cancel,
+    long_press: input.Snapshot,
     sdl: *const sdl.SDL_Event,
 };
 
@@ -114,6 +116,8 @@ pub fn Callbacks(comptime Game: type) type {
             ctx: Context,
             clock: Clock,
             life: Lifecycle = .{},
+            minimized: bool = false,
+            occluded: bool = false,
         };
 
         pub fn run(argc: c_int, argv: [*][*:0]u8) c_int {
@@ -192,13 +196,17 @@ pub fn Callbacks(comptime Game: type) type {
                 try state.game.event(ctx, .{ .resized = ctx.metrics });
                 try state.game.event(ctx, .foreground);
             }
+            if (life.terminating) {
+                ctx.stop = true;
+                try state.game.event(ctx, .terminating);
+            }
             return life.active;
         }
 
         fn advance(state: *State) !void {
             const ctx = &state.ctx;
             if (ctx.stop) return;
-            if (!try synchronizeLifecycle(state)) {
+            if (!try synchronizeLifecycle(state) or state.minimized or state.occluded) {
                 // Desktop callbacks may keep running when the platform has no blocking pump.
                 sdl.SDL_Delay(16);
                 return;
@@ -207,7 +215,13 @@ pub fn Callbacks(comptime Game: type) type {
             const now = sdl.SDL_GetTicksNS();
             const step = state.clock.advance(now);
             const dt = 1 / @as(f32, @floatFromInt(state.clock.hz));
-            _ = ctx.pointer.pollLongPress(seconds(now -| ctx.origin));
+            const time = seconds(now -| ctx.origin);
+            if (ctx.pointer.pollLongPress(time)) {
+                var snapshot = ctx.pointer.peek(ctx.pointer.last, time);
+                snapshot.type = .long_press;
+                try state.game.event(ctx, .{ .long_press = snapshot });
+                if (ctx.stop) return;
+            }
             for (0..step.ticks) |_| {
                 try state.game.tick(ctx, dt);
                 if (ctx.stop) return;
@@ -216,20 +230,57 @@ pub fn Callbacks(comptime Game: type) type {
         }
 
         fn event(raw: ?*anyopaque, e: [*c]sdl.SDL_Event) callconv(.c) sdl.SDL_AppResult {
-            if (e[0].type == sdl.SDL_EVENT_QUIT or e[0].type == sdl.SDL_EVENT_TERMINATING)
-                return sdl.SDL_APP_SUCCESS;
             const state: *State = @ptrCast(@alignCast(raw orelse return sdl.SDL_APP_CONTINUE));
-            switch (e[0].type) {
+            const main_thread = sdl.SDL_IsMainThread();
+            if (e[0].type == sdl.SDL_EVENT_QUIT) {
+                // Android queues QUIT just before TERMINATING. Stay in the callback loop for the latter.
+                if (!builtin.abi.isAndroid()) return sdl.SDL_APP_SUCCESS;
+                if (main_thread) state.ctx.stop = true;
+                return sdl.SDL_APP_CONTINUE;
+            }
+            handleEvent(state, @ptrCast(e), main_thread) catch |failure| return report(failure);
+            // SDL ends the callback loop on TERMINATING even if it arrived off-thread.
+            return if (main_thread and state.ctx.stop) sdl.SDL_APP_SUCCESS else sdl.SDL_APP_CONTINUE;
+        }
+
+        fn handleEvent(state: *State, e: *const sdl.SDL_Event, main_thread: bool) !void {
+            switch (e.type) {
                 sdl.SDL_EVENT_WILL_ENTER_BACKGROUND, sdl.SDL_EVENT_DID_ENTER_BACKGROUND => state.life.pauseApp(),
                 sdl.SDL_EVENT_DID_ENTER_FOREGROUND => state.life.resumeApp(),
                 sdl.SDL_EVENT_LOW_MEMORY => state.life.lowMemory(),
-                else => if (sdl.SDL_IsMainThread()) {
-                    const active = synchronizeLifecycle(state) catch |failure| return report(failure);
-                    if (active and !state.ctx.stop)
-                        dispatch(state, @ptrCast(e)) catch |failure| return report(failure);
+                sdl.SDL_EVENT_TERMINATING => state.life.terminate(),
+                sdl.SDL_EVENT_WINDOW_MINIMIZED,
+                sdl.SDL_EVENT_WINDOW_OCCLUDED,
+                sdl.SDL_EVENT_WINDOW_RESTORED,
+                sdl.SDL_EVENT_WINDOW_MAXIMIZED,
+                sdl.SDL_EVENT_WINDOW_EXPOSED,
+                => {
+                    if (main_thread and e.window.windowID == sdl.SDL_GetWindowID(state.ctx.window))
+                        try updateVisibility(state, e.type);
+                    return;
+                },
+                else => {
+                    if (main_thread and try synchronizeLifecycle(state) and !state.ctx.stop) try dispatch(state, e);
+                    return;
                 },
             }
-            return sdl.SDL_APP_CONTINUE;
+            if (main_thread) _ = try synchronizeLifecycle(state);
+        }
+
+        fn updateVisibility(state: *State, kind: u32) !void {
+            switch (kind) {
+                sdl.SDL_EVENT_WINDOW_MINIMIZED, sdl.SDL_EVENT_WINDOW_OCCLUDED => {
+                    if (kind == sdl.SDL_EVENT_WINDOW_MINIMIZED) state.minimized = true else state.occluded = true;
+                    state.clock.reset();
+                    try cancelPointer(state);
+                },
+                sdl.SDL_EVENT_WINDOW_RESTORED, sdl.SDL_EVENT_WINDOW_MAXIMIZED => {
+                    state.minimized = false;
+                    state.occluded = false;
+                },
+                sdl.SDL_EVENT_WINDOW_EXPOSED => state.occluded = false,
+                else => unreachable,
+            }
         }
 
         fn dispatch(state: *State, e: *const sdl.SDL_Event) !void {
@@ -307,6 +358,10 @@ pub fn Callbacks(comptime Game: type) type {
             if (raw) |ptr| {
                 const state: *State = @ptrCast(@alignCast(ptr));
                 const ctx = &state.ctx;
+                _ = synchronizeLifecycle(state) catch |failure| logged: {
+                    _ = report(failure);
+                    break :logged false;
+                };
                 state.game.quit(ctx);
                 sdl.SDL_ReleaseWindowFromGPUDevice(ctx.device.handle, ctx.window);
                 ctx.device.deinit();
@@ -333,4 +388,113 @@ fn report(failure: anyerror) sdl.SDL_AppResult {
 
 test {
     _ = @import("clock.zig");
+}
+
+test "SDL callbacks deliver lifecycle events before returning and route only the active pointer" {
+    const Fake = struct {
+        const Tag = std.meta.Tag(Event);
+        var log: [24]Tag = undefined;
+        var len: usize = 0;
+        var frames: usize = 0;
+        var position: input.Vec2 = undefined;
+        var gesture: input.InputType = .none;
+
+        pub fn event(_: *@This(), _: *Context, payload: Event) !void {
+            log[len] = payload;
+            len += 1;
+            if (payload == .pointer_down) position = payload.pointer_down;
+            if (payload == .long_press) gesture = payload.long_press.type;
+        }
+        pub fn tick(_: *@This(), _: *Context, _: f32) !void {}
+        pub fn frame(_: *@This(), _: *Context, _: f32) !void {
+            frames += 1;
+        }
+    };
+    const C = Callbacks(Fake);
+    sdl.SDL_SetMainReady();
+    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen", sdl.SDL_HINT_OVERRIDE));
+    try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
+    defer sdl.SDL_Quit();
+    const window = sdl.SDL_CreateWindow("Lifecycle test", 128, 64, sdl.SDL_WINDOW_HIDDEN) orelse return error.WindowInit;
+    defer sdl.SDL_DestroyWindow(window);
+
+    var state: C.State = .{
+        .game = .{},
+        .ctx = .{
+            .window = window,
+            .device = undefined,
+            .metrics = try Metrics.fetch(window),
+            .pointer = .init(.{
+                .max_tap_distance = 12,
+                .max_tap_time = 0.35,
+                .min_swipe_distance = 24,
+                .max_swipe_time = 0.5,
+                .move_threshold = 64,
+                .long_press_time = 0.01,
+            }),
+            .origin = 0,
+        },
+        .clock = .{ .hz = 60, .max_catch_up = 4 },
+    };
+    var e: sdl.SDL_Event = .{ .tfinger = .{
+        .type = sdl.SDL_EVENT_FINGER_DOWN,
+        .touchID = 3,
+        .fingerID = 5,
+        .x = 0.5,
+        .y = 0.25,
+    } };
+    try std.testing.expectEqual(@as(sdl.SDL_AppResult, sdl.SDL_APP_CONTINUE), C.event(&state, &e));
+    try std.testing.expectEqual(input.Vec2{ .x = 64, .y = 16 }, Fake.position);
+    e.tfinger.type = sdl.SDL_EVENT_FINGER_MOTION;
+    e.tfinger.fingerID = 6;
+    _ = C.event(&state, &e);
+    e.tfinger.fingerID = 5;
+    _ = C.event(&state, &e);
+    e.type = sdl.SDL_EVENT_WILL_ENTER_BACKGROUND;
+    _ = C.event(&state, &e);
+    try std.testing.expectEqualSlices(Fake.Tag, &.{ .pointer_down, .pointer_move, .pointer_cancel, .background }, Fake.log[0..Fake.len]);
+    try std.testing.expect(!state.ctx.pointer.pressed);
+    e.type = sdl.SDL_EVENT_DID_ENTER_BACKGROUND;
+    _ = C.event(&state, &e);
+    e = .{ .key = .{ .type = sdl.SDL_EVENT_KEY_DOWN, .key = sdl.SDLK_AC_BACK } };
+    _ = C.event(&state, &e);
+    e.type = sdl.SDL_EVENT_LOW_MEMORY;
+    _ = C.event(&state, &e);
+    try std.testing.expectEqual(Fake.Tag.low_memory, Fake.log[Fake.len - 1]);
+    try std.testing.expectEqual(5, Fake.len);
+    e = .{ .window = .{ .type = sdl.SDL_EVENT_WINDOW_OCCLUDED, .windowID = sdl.SDL_GetWindowID(window) } };
+    _ = C.event(&state, &e);
+    try std.testing.expect(state.occluded);
+    e.type = sdl.SDL_EVENT_WINDOW_EXPOSED;
+    _ = C.event(&state, &e);
+    try std.testing.expect(!state.occluded);
+    e.type = sdl.SDL_EVENT_DID_ENTER_FOREGROUND;
+    _ = C.event(&state, &e);
+    e = .{ .key = .{ .type = sdl.SDL_EVENT_KEY_DOWN, .key = sdl.SDLK_AC_BACK } };
+    _ = C.event(&state, &e);
+    e = .{ .window = .{ .type = sdl.SDL_EVENT_WINDOW_MINIMIZED, .windowID = sdl.SDL_GetWindowID(window) } };
+    _ = C.event(&state, &e);
+    _ = C.iterate(&state);
+    try std.testing.expectEqual(0, Fake.frames);
+    e.type = sdl.SDL_EVENT_WINDOW_RESTORED;
+    _ = C.event(&state, &e);
+    _ = C.iterate(&state);
+    try std.testing.expectEqual(1, Fake.frames);
+
+    e = .{ .tfinger = .{ .type = sdl.SDL_EVENT_FINGER_DOWN, .touchID = 3, .fingerID = 5 } };
+    _ = C.event(&state, &e);
+    sdl.SDL_Delay(12);
+    _ = C.iterate(&state);
+    _ = C.iterate(&state);
+    try std.testing.expectEqual(.long_press, Fake.gesture);
+    e.type = sdl.SDL_EVENT_FINGER_UP;
+    _ = C.event(&state, &e);
+
+    e.type = sdl.SDL_EVENT_LOW_MEMORY;
+    try C.handleEvent(&state, &e, false);
+    try std.testing.expectEqual(11, Fake.len);
+    _ = C.iterate(&state);
+    e.type = sdl.SDL_EVENT_TERMINATING;
+    try std.testing.expectEqual(@as(sdl.SDL_AppResult, sdl.SDL_APP_SUCCESS), C.event(&state, &e));
+    try std.testing.expectEqualSlices(Fake.Tag, &.{ .resized, .foreground, .back, .pointer_down, .long_press, .pointer_up, .low_memory, .terminating }, Fake.log[5..Fake.len]);
 }
