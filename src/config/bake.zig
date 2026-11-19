@@ -1,7 +1,7 @@
-//! Baker: JSON (array of row objects) or CSV rows -> blob v1, validated against a comptime schema.
+//! Baker: JSON (array of row objects) or CSV rows -> blob v2, validated against a comptime schema.
 //!
 //! Checks: unknown and missing fields (a field with a schema default is optional; JSON `null` and empty CSV cells
-//! count as absent), value types and ranges, duplicate keys (ASCII case-insensitive for string keys), and
+//! count as absent), nullable columns, value types and ranges, duplicate keys (ASCII case-insensitive for string keys), and
 //! cross-table references, which resolve to row ids through the target table's baked blob (`Dep`) or, for a
 //! self-reference, through this table's own keys. Messages go to the `ErrorDetail` as `row N column 'x': ...`
 //! (rows are 1-based; child rows are prefixed with the parent location).
@@ -59,16 +59,32 @@ pub const BakeError = error{
 };
 
 const Loc = struct {
+    const Parent = union(enum) { row: *const Loc, cell: *const Cell };
+
     table: []const u8,
     row: usize,
-    parent: ?*const Loc,
+    parent: ?Parent,
 
     pub fn format(self: Loc, w: *std.Io.Writer) std.Io.Writer.Error!void {
         if (self.parent) |p| {
-            try p.format(w);
+            switch (p) {
+                .row => |row| try row.format(w),
+                .cell => |cell| try cell.format(w),
+            }
             try w.writeAll(" > ");
         }
         try w.print("{s} row {d}", .{ self.table, self.row });
+    }
+};
+
+const Cell = struct {
+    row: *const Loc,
+    field: []const u8,
+    element: ?usize = null,
+
+    pub fn format(self: Cell, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print("{f} column '{s}'", .{ self.row, self.field });
+        if (self.element) |i| try w.print("[{d}]", .{i});
     }
 };
 
@@ -96,16 +112,31 @@ fn show(v: json.Value) Show {
 const TableBuf = struct {
     rows: u32 = 0,
     cols: []std.ArrayList(u8) = &.{},
-    elem_size: []u32 = &.{},
+    lists: []std.ArrayList(u8) = &.{},
     elem_align: []u32 = &.{},
 };
 
+const Destination = struct {
+    table: usize,
+    col: usize,
+    offset: usize,
+    list: bool = false,
+
+    fn bytes(self: Destination, ctx: *Ctx) *std.ArrayList(u8) {
+        const t = &ctx.tables[self.table];
+        return if (self.list) &t.lists[self.col] else &t.cols[self.col];
+    }
+};
+
 const Fixup = struct {
-    table: u32,
-    col: u32,
-    row: u32,
+    dest: Destination,
     key: json.Value,
     where: []const u8,
+};
+
+const DepKeys = union(enum) {
+    string: std.StringHashMapUnmanaged(u32),
+    integer: std.AutoHashMapUnmanaged(i64, u32),
 };
 
 const Ctx = struct {
@@ -117,7 +148,7 @@ const Ctx = struct {
     pool_map: std.StringHashMapUnmanaged(StrRef) = .empty,
     tables: []TableBuf = &.{},
     fixups: std.ArrayList(Fixup) = .empty,
-    checked: std.ArrayList(u64) = .empty,
+    dep_keys: std.AutoHashMapUnmanaged(u64, DepKeys) = .empty,
 
     fn fail(self: *Ctx, e: BakeError, comptime fmt: []const u8, args: anytype) BakeError {
         self.detail.set(fmt, args);
@@ -144,7 +175,8 @@ const Ctx = struct {
 // Value conversion
 
 fn toInt(comptime T: type, v: json.Value, allow_str: bool) ?T {
-    switch (v) {
+    const number = if (v == .number_string) json.Value.parseFromNumberSlice(v.number_string) else v;
+    switch (number) {
         .integer => |i| return std.math.cast(T, i),
         .float => |f| {
             if (!std.math.isFinite(f) or f != @floor(f) or @abs(f) >= 9.0e18) return null;
@@ -160,19 +192,18 @@ fn toInt(comptime T: type, v: json.Value, allow_str: bool) ?T {
 }
 
 fn toFloat(comptime T: type, v: json.Value, allow_str: bool) ?T {
-    const f: f64 = switch (v) {
+    const number = if (T == f64 and v == .number_string) json.Value.parseFromNumberSlice(v.number_string) else v;
+    const f: T = switch (number) {
         .integer => |i| @floatFromInt(i),
-        .float => |x| x,
-        .number_string => |s| std.fmt.parseFloat(f64, s) catch return null,
+        .float => |x| @floatCast(x),
+        .number_string => |s| std.fmt.parseFloat(T, s) catch return null,
         .string => |s| blk: {
             if (!allow_str) return null;
-            break :blk std.fmt.parseFloat(f64, std.mem.trim(u8, s, " \t")) catch return null;
+            break :blk std.fmt.parseFloat(T, std.mem.trim(u8, s, " \t")) catch return null;
         },
         else => return null,
     };
-    if (!std.math.isFinite(f)) return null;
-    const out: T = @floatCast(f);
-    return if (std.math.isFinite(out)) out else null;
+    return if (std.math.isFinite(f)) f else null;
 }
 
 fn toBool(v: json.Value, allow_str: bool) ?bool {
@@ -217,14 +248,14 @@ fn initTables(comptime S: type, comptime base: usize, ctx: *Ctx) BakeError!void 
     const n = info.field_names.len;
     const t = &ctx.tables[base];
     t.cols = try ctx.arena.alloc(std.ArrayList(u8), n);
-    t.elem_size = try ctx.arena.alloc(u32, n);
+    t.lists = try ctx.arena.alloc(std.ArrayList(u8), n);
+    @memset(t.lists, .empty);
     t.elem_align = try ctx.arena.alloc(u32, n);
     inline for (info.field_types, 0..) |T, ci| {
         t.cols[ci] = .empty;
-        t.elem_size[ci] = @sizeOf(T);
-        t.elem_align[ci] = @alignOf(T);
-        if (comptime schema.kindOf(T) == .child) {
-            try initTables(T.gk_child, base + comptime schema.childOffset(S, ci), ctx);
+        t.elem_align[ci] = @intCast(schema.cellAlign(T));
+        if (comptime schema.childSchema(T)) |Child| {
+            try initTables(Child, base + comptime schema.childOffset(S, ci), ctx);
         }
     }
 }
@@ -232,27 +263,41 @@ fn initTables(comptime S: type, comptime base: usize, ctx: *Ctx) BakeError!void 
 /// Checks that every external reference target has a loadable dep blob (once per target).
 fn checkDeps(comptime Root: type, comptime S: type, ctx: *Ctx) BakeError!void {
     inline for (@typeInfo(S).@"struct".field_types) |T| {
-        switch (comptime schema.kindOf(T)) {
-            .ref => {
-                const Target = T.gk_row_ref;
-                if (comptime Target != Root) {
-                    const id = comptime schema.schemaIdOf(Target);
-                    var seen = false;
-                    for (ctx.checked.items) |c| seen = seen or c == id;
-                    if (!seen) {
-                        try ctx.checked.append(ctx.arena, id);
-                        const dp = ctx.findDep(id) orelse return ctx.fail(
-                            error.SchemaMismatch,
-                            "{s} references table {s}, but no baked blob of it was given",
-                            .{ schema.tableName(S), schema.tableName(Target) },
-                        );
-                        _ = table_mod.Table(Target, .{}).loadDetail(dp.blob, ctx.detail) catch |e| return mapLoad(e);
-                    }
-                }
-            },
-            .child => try checkDeps(Root, T.gk_child, ctx),
-            else => {},
+        if (comptime schema.childSchema(T)) |Child| {
+            try checkDeps(Root, Child, ctx);
+        } else {
+            const P = switch (comptime schema.kindOf(T)) {
+                .list => @typeInfo(T).pointer.child,
+                .optional => @typeInfo(T).optional.child,
+                else => T,
+            };
+            try checkDep(Root, P, schema.tableName(S), ctx);
         }
+    }
+}
+
+fn checkDep(comptime Root: type, comptime T: type, comptime table_name: []const u8, ctx: *Ctx) BakeError!void {
+    if (comptime schema.kindOf(T) != .ref or T.gk_row_ref == Root) return;
+    const Target = T.gk_row_ref;
+    const id = comptime schema.schemaIdOf(Target);
+    if (ctx.dep_keys.contains(id)) return;
+    const dp = ctx.findDep(id) orelse return ctx.fail(
+        error.SchemaMismatch,
+        "{s} references table {s}, but no baked blob of it was given",
+        .{ table_name, schema.tableName(Target) },
+    );
+    const TT = table_mod.Table(Target, .{});
+    if (comptime TT.Key == void) @compileError("RowRef target " ++ schema.tableName(Target) ++ " has no key");
+    const table = TT.loadDetail(dp.blob, ctx.detail) catch |e| return mapLoad(e);
+    // Index a dependency once so list elements do not each search its sorted index.
+    if (comptime TT.Key == []const u8) {
+        var keys: std.StringHashMapUnmanaged(u32) = .empty;
+        for (0..table.len()) |i| try keys.put(ctx.arena, try lowerKey(ctx, table.keyOf(i)), @intCast(i));
+        try ctx.dep_keys.put(ctx.arena, id, .{ .string = keys });
+    } else {
+        var keys: std.AutoHashMapUnmanaged(i64, u32) = .empty;
+        for (0..table.len()) |i| try keys.put(ctx.arena, table.keyOf(i), @intCast(i));
+        try ctx.dep_keys.put(ctx.arena, id, .{ .integer = keys });
     }
 }
 
@@ -265,70 +310,146 @@ fn mapLoad(e: table_mod.LoadError) BakeError {
     };
 }
 
-fn convert(
+fn convertScalar(
     comptime Root: type,
-    comptime S: type,
     comptime T: type,
-    comptime base: usize,
-    comptime ci: usize,
     ctx: *Ctx,
     v: json.Value,
-    loc: *const Loc,
-    fname: []const u8,
-    row_index: u32,
+    cell: Cell,
+    dest: Destination,
 ) BakeError!T {
     const csv = ctx.csv;
     switch (comptime schema.kindOf(T)) {
         .int => return toInt(T, v, csv) orelse
-            ctx.fail(error.InvalidArgument, "{f} column '{s}': expected {s}, got {f}", .{ loc, fname, @typeName(T), show(v) }),
+            ctx.fail(error.InvalidArgument, "{f}: expected {s}, got {f}", .{ cell, @typeName(T), show(v) }),
         .float => return toFloat(T, v, csv) orelse
-            ctx.fail(error.InvalidArgument, "{f} column '{s}': expected {s}, got {f}", .{ loc, fname, @typeName(T), show(v) }),
+            ctx.fail(error.InvalidArgument, "{f}: expected {s}, got {f}", .{ cell, @typeName(T), show(v) }),
         .bool => return toBool(v, csv) orelse
-            ctx.fail(error.InvalidArgument, "{f} column '{s}': expected bool, got {f}", .{ loc, fname, show(v) }),
+            ctx.fail(error.InvalidArgument, "{f}: expected bool, got {f}", .{ cell, show(v) }),
         .@"enum" => return toEnum(T, v, csv) orelse
-            ctx.fail(error.InvalidArgument, "{f} column '{s}': {f} is not a value of {s}", .{ loc, fname, show(v), @typeName(T) }),
+            ctx.fail(error.InvalidArgument, "{f}: {f} is not a value of {s}", .{ cell, show(v), @typeName(T) }),
         .str => switch (v) {
             .string => |s| return try ctx.intern(s),
-            else => return ctx.fail(error.InvalidArgument, "{f} column '{s}': expected string, got {f}", .{ loc, fname, show(v) }),
+            else => return ctx.fail(error.InvalidArgument, "{f}: expected string, got {f}", .{ cell, show(v) }),
         },
         .ref => {
             const Target = T.gk_row_ref;
             if (comptime Target == Root) {
                 if (comptime schema.keyField(Root) == null) @compileError(schema.tableName(Root) ++ " has self references but no key");
-                const where = try std.fmt.allocPrint(ctx.arena, "{f} column '{s}'", .{ loc, fname });
-                try ctx.fixups.append(ctx.arena, .{ .table = base, .col = ci, .row = row_index, .key = v, .where = where });
+                const where = try std.fmt.allocPrint(ctx.arena, "{f}", .{cell});
+                try ctx.fixups.append(ctx.arena, .{ .dest = dest, .key = v, .where = where });
                 return .none;
             }
-            const TT = table_mod.Table(Target, .{ .verify_hash = false });
-            const dp = ctx.findDep(comptime schema.schemaIdOf(Target)).?;
-            const t = TT.viewValidated(dp.blob);
-            const KT = TT.Key;
-            if (comptime KT == void) @compileError("RowRef target " ++ schema.tableName(Target) ++ " has no key");
+            const KT = table_mod.Table(Target, .{}).Key;
+            const keys = ctx.dep_keys.get(comptime schema.schemaIdOf(Target)).?;
             const found: ?u32 = if (comptime KT == []const u8) switch (v) {
-                .string => |s| t.find(s),
-                else => return ctx.fail(error.InvalidArgument, "{f} column '{s}': expected key string, got {f}", .{ loc, fname, show(v) }),
+                .string => |s| keys.string.get(try lowerKey(ctx, s)),
+                else => return ctx.fail(error.InvalidArgument, "{f}: expected key string, got {f}", .{ cell, show(v) }),
             } else blk: {
                 const k = toInt(KT, v, true) orelse
-                    return ctx.fail(error.InvalidArgument, "{f} column '{s}': expected {s} key, got {f}", .{ loc, fname, @typeName(KT), show(v) });
-                break :blk t.find(k);
+                    return ctx.fail(error.InvalidArgument, "{f}: expected {s} key, got {f}", .{ cell, @typeName(KT), show(v) });
+                break :blk keys.integer.get(k);
             };
             const id = found orelse return ctx.fail(
                 error.NotFound,
-                "{f} column '{s}': no row with key {f} in table {s}",
-                .{ loc, fname, show(v), schema.tableName(Target) },
+                "{f}: no row with key {f} in table {s}",
+                .{ cell, show(v), schema.tableName(Target) },
             );
             return T.fromIndex(id);
         },
-        .child => {
-            const arr = switch (v) {
-                .array => |a| a.items,
-                else => return ctx.fail(error.InvalidArgument, "{f} column '{s}': expected an array of rows, got {f}", .{ loc, fname, show(v) }),
+        else => unreachable,
+    }
+}
+
+fn fillCell(
+    comptime Root: type,
+    comptime S: type,
+    comptime T: type,
+    comptime base: usize,
+    comptime ci: usize,
+    comptime default: ?T,
+    ctx: *Ctx,
+    value: ?json.Value,
+    cell: Cell,
+) BakeError!void {
+    const col = &ctx.tables[base].cols[ci];
+    const dest: Destination = .{ .table = base, .col = ci, .offset = col.items.len };
+    switch (comptime schema.kindOf(T)) {
+        .list => {
+            const E = @typeInfo(T).pointer.child;
+            const payload = &ctx.tables[base].lists[ci];
+            const start = payload.items.len;
+            if (value) |v| {
+                if (ctx.csv) return ctx.fail(error.InvalidArgument, "{f}: scalar lists need JSON input", .{cell});
+                if (v != .array) return ctx.fail(error.InvalidArgument, "{f}: expected an array, got {f}", .{ cell, show(v) });
+                for (v.array.items, 0..) |item, i| {
+                    var element = cell;
+                    element.element = i;
+                    const elem_dest: Destination = .{ .table = base, .col = ci, .offset = payload.items.len, .list = true };
+                    const elem = try convertScalar(Root, E, ctx, item, element, elem_dest);
+                    try payload.appendSlice(ctx.arena, std.mem.asBytes(&elem));
+                }
+            } else if (default) |values| {
+                if (comptime schema.kindOf(E) == .str or schema.kindOf(E) == .ref) {
+                    for (values, 0..) |ref, i| {
+                        const valid = if (comptime E == StrRef) ref.off == 0 and ref.len == 0 else ref == .none;
+                        if (!valid) {
+                            var element = cell;
+                            element.element = i;
+                            const message = if (comptime E == StrRef) "expected an empty string in the list default" else "expected .none in the reference list default";
+                            return ctx.fail(error.InvalidArgument, "{f}: {s}", .{ element, message });
+                        }
+                    }
+                }
+                try payload.appendSlice(ctx.arena, std.mem.sliceAsBytes(values));
+            } else {
+                return ctx.fail(error.InvalidArgument, "{f}: missing field '{s}'", .{ cell.row, cell.field });
+            }
+            if (payload.items.len > std.math.maxInt(u32))
+                return ctx.fail(error.CapacityExceeded, "{f}: scalar list data exceeds 4 GiB", .{cell});
+            const len = (payload.items.len - start) / @sizeOf(E);
+            const range: schema.ListRange = .{
+                .off = if (len == 0) 0 else @intCast(start),
+                .len = @intCast(len),
             };
-            if (csv) return ctx.fail(error.InvalidArgument, "{f} column '{s}': child lists need JSON input", .{ loc, fname });
-            const cb = base + comptime schema.childOffset(S, ci);
-            const start = ctx.tables[cb].rows;
-            try fillRows(Root, T.gk_child, cb, ctx, arr, loc);
-            return .{ .start = start, .len = @intCast(arr.len) };
+            try col.appendSlice(ctx.arena, std.mem.asBytes(&range));
+        },
+        .optional => {
+            const P = schema.Payload(T);
+            const size = schema.cellSize(T);
+            if (value) |v| {
+                const item: P = if (comptime schema.childSchema(T)) |Child| blk: {
+                    if (ctx.csv) return ctx.fail(error.InvalidArgument, "{f}: optional child objects need JSON input", .{cell});
+                    if (v != .object) return ctx.fail(error.InvalidArgument, "{f}: expected an object, got {f}", .{ cell, show(v) });
+                    const cb = base + comptime schema.childOffset(S, ci);
+                    const row = ctx.tables[cb].rows;
+                    try fillRows(Root, Child, cb, ctx, &.{v}, .{ .cell = &cell });
+                    break :blk row;
+                } else try convertScalar(Root, P, ctx, v, cell, dest);
+                try col.appendSlice(ctx.arena, std.mem.asBytes(&item));
+                try col.append(ctx.arena, 1);
+                try col.appendNTimes(ctx.arena, 0, size - @sizeOf(P) - 1);
+            } else {
+                try col.appendNTimes(ctx.arena, 0, size);
+            }
+        },
+        .child => {
+            const item: T = if (value) |v| blk: {
+                if (v != .array) return ctx.fail(error.InvalidArgument, "{f}: expected an array of rows, got {f}", .{ cell, show(v) });
+                if (ctx.csv) return ctx.fail(error.InvalidArgument, "{f}: child lists need JSON input", .{cell});
+                const cb = base + comptime schema.childOffset(S, ci);
+                const start = ctx.tables[cb].rows;
+                try fillRows(Root, T.gk_child, cb, ctx, v.array.items, .{ .row = cell.row });
+                break :blk .{ .start = start, .len = @intCast(v.array.items.len) };
+            } else default orelse return ctx.fail(error.InvalidArgument, "{f}: missing field '{s}'", .{ cell.row, cell.field });
+            try col.appendSlice(ctx.arena, std.mem.asBytes(&item));
+        },
+        else => {
+            const item = if (value) |v|
+                try convertScalar(Root, T, ctx, v, cell, dest)
+            else
+                default orelse return ctx.fail(error.InvalidArgument, "{f}: missing field '{s}'", .{ cell.row, cell.field });
+            try col.appendSlice(ctx.arena, std.mem.asBytes(&item));
         },
     }
 }
@@ -339,10 +460,12 @@ fn fillRows(
     comptime base: usize,
     ctx: *Ctx,
     rows: []const json.Value,
-    parent: ?*const Loc,
+    parent: ?Loc.Parent,
 ) BakeError!void {
     const info = @typeInfo(S).@"struct";
     const tname = comptime schema.tableName(S);
+    if (@as(u64, ctx.tables[base].rows) + rows.len > std.math.maxInt(u32))
+        return ctx.fail(error.CapacityExceeded, "{s}: too many rows", .{tname});
     for (rows, 1..) |rv, rn| {
         const loc: Loc = .{ .table = tname, .row = rn, .parent = parent };
         const obj = switch (rv) {
@@ -353,16 +476,9 @@ fn fillRows(
         while (it.next()) |e| {
             if (!isField(S, e.key_ptr.*)) return ctx.fail(error.InvalidArgument, "{f}: unknown field '{s}'", .{ loc, e.key_ptr.* });
         }
-        const row_index = ctx.tables[base].rows;
         inline for (info.field_names, info.field_types, info.field_attrs, 0..) |fname, T, attr, ci| {
             const present: ?json.Value = if (obj.get(fname)) |pv| (if (pv == .null) null else pv) else null;
-            const cell: T = if (present) |pv|
-                try convert(Root, S, T, base, ci, ctx, pv, &loc, fname, row_index)
-            else if (comptime attr.defaultValue(T)) |dv|
-                dv
-            else
-                return ctx.fail(error.InvalidArgument, "{f}: missing field '{s}'", .{ loc, fname });
-            try ctx.tables[base].cols[ci].appendSlice(ctx.arena, std.mem.asBytes(&cell));
+            try fillCell(Root, S, T, base, ci, comptime attr.defaultValue(T), ctx, present, .{ .row = &loc, .field = fname });
         }
         ctx.tables[base].rows += 1;
     }
@@ -406,7 +522,7 @@ fn parseCsv(ctx: *Ctx, src_in: []const u8) BakeError![]const json.Value {
             any = true;
             continue;
         }
-        if (c == ',' ) {
+        if (c == ',') {
             try cells.append(arena, try cur.toOwnedSlice(arena));
             any = true;
             i += 1;
@@ -457,7 +573,6 @@ const Plan = struct {
     aux: []const u8 = &.{},
     len: u32 = 0,
 };
-
 
 const IntSortCtx = struct {
     keys: []const i64,
@@ -566,7 +681,7 @@ fn finishRoot(comptime S: type, ctx: *Ctx, mode: IndexMode) BakeError!Plan {
             };
             const lower = try lowerKey(ctx, s);
             const id = map.get(lower) orelse return ctx.fail(error.NotFound, "{s}: no row with key \"{s}\" in table {s}", .{ fx.where, s, tname });
-            blob.wr32(ctx.tables[fx.table].cols[fx.col].items, fx.row * 4, id);
+            blob.wr32(fx.dest.bytes(ctx).items, fx.dest.offset, id);
         }
         return planStr(ctx, keys, mode);
     } else {
@@ -584,10 +699,10 @@ fn finishRoot(comptime S: type, ctx: *Ctx, mode: IndexMode) BakeError!Plan {
             gop.value_ptr.* = @intCast(r);
         }
         for (ctx.fixups.items) |fx| {
-            const k = toInt(i64, fx.key, true) orelse
+            const k = toInt(KT, fx.key, true) orelse
                 return ctx.fail(error.InvalidArgument, "{s}: expected integer key, got {f}", .{ fx.where, show(fx.key) });
             const id = map.get(k) orelse return ctx.fail(error.NotFound, "{s}: no row with key {d} in table {s}", .{ fx.where, k, tname });
-            blob.wr32(ctx.tables[fx.table].cols[fx.col].items, fx.row * 4, id);
+            blob.wr32(fx.dest.bytes(ctx).items, fx.dest.offset, id);
         }
         return planInt(ctx, keys, mode);
     }
@@ -613,9 +728,18 @@ fn assemble(gpa: Allocator, ctx: *Ctx, schema_id: u64, plan: Plan) BakeError![]a
         for (cs.*, 0..) |*o, ci| {
             cur = blob.alignUp(cur, t.elem_align[ci]);
             o.* = cur;
-            cur += @as(usize, t.rows) * t.elem_size[ci];
+            cur += t.cols[ci].items.len;
         }
     }
+    const lists_start = cur;
+    for (ctx.tables) |t| {
+        for (t.lists) |data| {
+            if (data.items.len == 0) continue;
+            cur = blob.alignUp(cur, blob.base_align);
+            cur += data.items.len;
+        }
+    }
+    const has_lists = cur != lists_start;
     const plan_off = blob.alignUp(cur, 8);
     cur = plan_off + plan.aux.len;
     const pool_off = cur;
@@ -634,7 +758,9 @@ fn assemble(gpa: Allocator, ctx: *Ctx, schema_id: u64, plan: Plan) BakeError![]a
     blob.wr32(out, 32, @intCast(tables_off));
     blob.wr32(out, 36, @intCast(pool_off));
     blob.wr32(out, 40, @intCast(ctx.pool.items.len));
+    if (has_lists) blob.wr32(out, 44, @intCast(lists_start));
 
+    var list_off = lists_start;
     for (ctx.tables, 0..) |t, ti| {
         blob.writeDesc(out, @intCast(tables_off), ti, .{
             .row_count = t.rows,
@@ -647,7 +773,18 @@ fn assemble(gpa: Allocator, ctx: *Ctx, schema_id: u64, plan: Plan) BakeError![]a
         });
         for (t.cols, 0..) |c, ci| {
             blob.wr32(out, cols_offs[ti] + 4 * ci, @intCast(col_offs[ti][ci]));
-            @memcpy(out[col_offs[ti][ci]..][0..c.items.len], c.items);
+            const col = out[col_offs[ti][ci]..][0..c.items.len];
+            @memcpy(col, c.items);
+            const list = t.lists[ci].items;
+            if (list.len == 0) continue;
+            list_off = blob.alignUp(list_off, blob.base_align);
+            @memcpy(out[list_off..][0..list.len], list);
+            var at: usize = 0;
+            while (at < col.len) : (at += @sizeOf(schema.ListRange)) {
+                if (blob.rd32(col, at + 4) != 0)
+                    blob.wr32(col, at, @intCast(list_off + blob.rd32(col, at)));
+            }
+            list_off += list.len;
         }
     }
     @memcpy(out[plan_off..][0..plan.aux.len], plan.aux);
@@ -681,7 +818,7 @@ pub fn bakeWith(
     const rows: []const json.Value = switch (opts.format) {
         .csv => try parseCsv(&ctx, source),
         .json => blk: {
-            const root = json.parseFromSliceLeaky(json.Value, arena, source, .{}) catch |e| switch (e) {
+            const root = json.parseFromSliceLeaky(json.Value, arena, source, .{ .parse_numbers = false }) catch |e| switch (e) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return ctx.fail(error.InvalidArgument, "json: {s}", .{@errorName(e)}),
             };
@@ -715,4 +852,3 @@ pub fn emitKeyEnum(comptime S: type, bytes: []const u8, name: []const u8, w: *st
     }
     try w.print("\n    pub const count = {d};\n    pub const schema_id: u64 = 0x{x};\n}};\n", .{ t.len(), T.schema_id });
 }
-

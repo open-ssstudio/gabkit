@@ -35,58 +35,116 @@ fn keyColumn(comptime S: type, bytes: []const u8, desc: blob.TableDesc, key_idx:
     return @ptrCast(@alignCast(bytes.ptr + columnOffset(bytes, desc, key_idx)));
 }
 
-fn validateTable(comptime S: type, comptime base: usize, bytes: []const u8, hdr: blob.Header, d: ?*ErrorDetail) LoadError!void {
+fn sliceAt(comptime T: type, bytes: []const u8, off: usize, count: usize) []const T {
+    const ptr: [*]const T = @ptrCast(@alignCast(bytes.ptr + off));
+    return ptr[0..count];
+}
+
+fn validateScalars(comptime T: type, bytes: []const u8, off: usize, count: usize, pool_len: u32) bool {
+    switch (comptime schema.kindOf(T)) {
+        .bool => for (bytes[off..][0..count]) |b| {
+            if (b > 1) return false;
+        },
+        .@"enum" => {
+            const e = @typeInfo(T).@"enum";
+            if (e.mode == .exhaustive) {
+                for (sliceAt(e.tag_type, bytes, off, count)) |v| {
+                    if (std.enums.fromInt(T, v) == null) return false;
+                }
+            }
+        },
+        .str => for (sliceAt(StrRef, bytes, off, count)) |ref| {
+            if (@as(u64, ref.off) + ref.len > pool_len) return false;
+        },
+        else => {},
+    }
+    return true;
+}
+
+const ListBounds = struct {
+    cursor: u64,
+    end: u64,
+};
+
+fn validateTable(
+    comptime S: type,
+    comptime base: usize,
+    bytes: []const u8,
+    hdr: blob.Header,
+    lists: *ListBounds,
+    d: ?*ErrorDetail,
+) LoadError!void {
     const info = @typeInfo(S).@"struct";
     const name = comptime schema.tableName(S);
     const desc = blob.readDesc(bytes, hdr.tables_off, base);
     if (desc.col_count != info.field_names.len)
         return fail(d, error.SchemaMismatch, "{s}: {d} columns in blob, schema has {d}", .{ name, desc.col_count, info.field_names.len });
-    if (desc.cols_off % 4 != 0 or @as(u64, desc.cols_off) + 4 * @as(u64, desc.col_count) > bytes.len)
+    const column_limit = if (hdr.lists_off == 0) bytes.len else hdr.lists_off;
+    if (desc.cols_off % 4 != 0 or @as(u64, desc.cols_off) + 4 * @as(u64, desc.col_count) > column_limit)
         return fail(d, error.CorruptData, "{s}: column offset table out of range", .{name});
     const rows: u64 = desc.row_count;
 
     inline for (info.field_names, info.field_types, 0..) |fname, T, ci| {
         const off = columnOffset(bytes, desc, ci);
-        if (off % @alignOf(T) != 0)
+        const P = schema.Payload(T);
+        const size = schema.cellSize(T);
+        if (off % schema.cellAlign(T) != 0)
             return fail(d, error.CorruptData, "{s}.{s}: misaligned column", .{ name, fname });
-        if (@as(u64, off) + rows * @sizeOf(T) > bytes.len)
+        if (@as(u64, off) + rows * size > column_limit)
             return fail(d, error.CorruptData, "{s}.{s}: column out of range", .{ name, fname });
+        const child_base = base + comptime schema.childOffset(S, ci);
+        const child_rows = if (comptime schema.childSchema(T) != null)
+            blob.readDesc(bytes, hdr.tables_off, child_base).row_count
+        else
+            0;
         switch (comptime schema.kindOf(T)) {
-            .int, .float, .ref => {},
-            .bool => {
-                for (bytes[off..][0..desc.row_count], 0..) |b, r| {
-                    if (b > 1) return fail(d, error.CorruptData, "{s}.{s} row {d}: invalid bool {d}", .{ name, fname, r, b });
-                }
+            .child => for (sliceAt(T, bytes, off, desc.row_count), 0..) |c, r| {
+                if (@as(u64, c.start) + c.len > child_rows)
+                    return fail(d, error.CorruptData, "{s}.{s} row {d}: child range outside table", .{ name, fname, r });
             },
-            .@"enum" => {
-                const e = @typeInfo(T).@"enum";
-                if (e.mode == .exhaustive) {
-                    const raw: [*]const e.tag_type = @ptrCast(@alignCast(bytes.ptr + off));
-                    for (raw[0..desc.row_count], 0..) |v, r| {
-                        if (std.enums.fromInt(T, v) == null)
-                            return fail(d, error.CorruptData, "{s}.{s} row {d}: invalid enum value {d}", .{ name, fname, r, v });
+            .optional => {
+                for (0..desc.row_count) |r| {
+                    const at = off + r * size;
+                    switch (bytes[at + @sizeOf(P)]) {
+                        0 => {},
+                        1 => {
+                            const valid = if (comptime schema.childSchema(T) != null)
+                                blob.rd32(bytes, at) < child_rows
+                            else
+                                validateScalars(P, bytes, at, 1, hdr.pool_len);
+                            if (!valid)
+                                return fail(d, error.CorruptData, "{s}.{s} row {d}: invalid optional payload", .{ name, fname, r });
+                        },
+                        else => return fail(d, error.CorruptData, "{s}.{s} row {d}: invalid presence byte", .{ name, fname, r }),
                     }
                 }
             },
-            .str => {
-                const col: [*]const StrRef = @ptrCast(@alignCast(bytes.ptr + off));
-                for (col[0..desc.row_count], 0..) |s, r| {
-                    if (@as(u64, s.off) + s.len > hdr.pool_len)
-                        return fail(d, error.CorruptData, "{s}.{s} row {d}: string outside pool", .{ name, fname, r });
+            .list => {
+                const E = @typeInfo(T).pointer.child;
+                var next = std.mem.alignForward(u64, lists.cursor, blob.base_align);
+                for (sliceAt(P, bytes, off, desc.row_count), 0..) |list, r| {
+                    if (list.len == 0) {
+                        if (list.off != 0)
+                            return fail(d, error.CorruptData, "{s}.{s} row {d}: invalid empty list", .{ name, fname, r });
+                        continue;
+                    }
+                    const end = @as(u64, list.off) + @as(u64, list.len) * @sizeOf(E);
+                    if (hdr.lists_off == 0 or list.off != next or end > lists.end)
+                        return fail(d, error.CorruptData, "{s}.{s} row {d}: invalid list range", .{ name, fname, r });
+                    next = end;
+                    lists.cursor = end;
+                    if (!validateScalars(E, bytes, list.off, list.len, hdr.pool_len))
+                        return fail(d, error.CorruptData, "{s}.{s} row {d}: invalid list element", .{ name, fname, r });
                 }
             },
-            .child => {
-                const Child = T.gk_child;
-                const child_base = base + comptime schema.childOffset(S, ci);
-                const child_rows = blob.readDesc(bytes, hdr.tables_off, child_base).row_count;
-                const col: [*]const T = @ptrCast(@alignCast(bytes.ptr + off));
-                for (col[0..desc.row_count], 0..) |c, r| {
-                    if (@as(u64, c.start) + c.len > child_rows)
-                        return fail(d, error.CorruptData, "{s}.{s} row {d}: child range outside table", .{ name, fname, r });
-                }
-                try validateTable(Child, child_base, bytes, hdr, d);
-            },
+            else => if (!validateScalars(T, bytes, off, desc.row_count, hdr.pool_len))
+                return fail(d, error.CorruptData, "{s}.{s}: invalid scalar column value", .{ name, fname }),
         }
+    }
+    // Payloads are stored in descriptor order, so finish the parent before visiting its children.
+    inline for (info.field_types, 0..) |T, ci| {
+        if (comptime schema.childSchema(T)) |Child|
+            try validateTable(Child, base + comptime schema.childOffset(S, ci), bytes, hdr, lists, d);
     }
 
     // Index plan.
@@ -99,9 +157,10 @@ fn validateTable(comptime S: type, comptime base: usize, bytes: []const u8, hdr:
         .none, .sequential => 0,
         .sorted => @as(u64, desc.plan_len) * 4,
         .ranges => @as(u64, desc.plan_len) * @sizeOf(blob.Block),
-        _ => return fail(d, error.CorruptData, "{s}: unknown index plan {d}", .{ name, @intFromEnum(desc.plan_kind) }),
+        _ => return fail(d, error.CorruptData, "{s}: unknown index plan {d}", .{ name, @backingInt(desc.plan_kind) }),
     };
-    if (@as(u64, desc.plan_off) + plan_bytes > bytes.len or desc.plan_off % 8 != 0)
+    const plan_limit = if (hdr.lists_off == 0) bytes.len else hdr.pool_off;
+    if (@as(u64, desc.plan_off) + plan_bytes > plan_limit or desc.plan_off % 8 != 0)
         return fail(d, error.CorruptData, "{s}: index plan out of range", .{name});
     const key_is_str = comptime schema.kindOf(@FieldType(S, schema.keyField(S).?)) == .str;
     switch (desc.plan_kind) {
@@ -215,7 +274,18 @@ pub fn Table(comptime Schema: type, comptime opts: anytype) type {
                 return fail(d, error.CorruptData, "{s}: content hash mismatch", .{schema.tableName(Schema)});
             if (hdr.table_count != comptime schema.treeSize(Schema))
                 return fail(d, error.SchemaMismatch, "{s}: table count mismatch", .{schema.tableName(Schema)});
-            try validateTable(Schema, 0, bytes, hdr, d);
+            const root = blob.readDesc(bytes, hdr.tables_off, 0);
+            var lists: ListBounds = .{
+                .cursor = hdr.lists_off,
+                .end = switch (root.plan_kind) {
+                    .sorted, .ranges => @min(root.plan_off, hdr.pool_off),
+                    else => hdr.pool_off,
+                },
+            };
+            try validateTable(Schema, 0, bytes, hdr, &lists, d);
+            if (hdr.lists_off != 0 and
+                (lists.cursor == hdr.lists_off or std.mem.alignForward(u64, lists.cursor, blob.base_align) != lists.end))
+                return fail(d, error.CorruptData, "invalid scalar list payload extent", .{});
             return view(bytes, hdr);
         }
 
@@ -249,21 +319,54 @@ pub fn Table(comptime Schema: type, comptime opts: anytype) type {
             return blob.readDesc(self.bytes, self.tables_off, self.table);
         }
 
-        /// The whole column as a slice into the blob (restricted to this view's rows).
+        /// The whole fixed-width, non-optional column as a slice into the blob.
         pub fn col(self: Self, comptime f: Field) []const ColType(f) {
             const T = ColType(f);
+            switch (comptime schema.kindOf(T)) {
+                .list, .optional => @compileError("use get or row for scalar list and optional columns"),
+                else => {},
+            }
             const ci = comptime std.meta.fieldIndex(Schema, @tagName(f)).?;
             const off = columnOffset(self.bytes, self.desc(), ci);
-            const ptr: [*]const T = @ptrCast(@alignCast(self.bytes.ptr + off));
-            return ptr[self.start..][0..self.count];
+            return sliceAt(T, self.bytes, off, @as(usize, self.start) + self.count)[self.start..];
         }
 
-        /// Row `i` by value (every column read once). Prefer `col` in hot loops.
+        fn cellOffset(self: Self, comptime f: Field, i: usize) usize {
+            std.debug.assert(i < self.count);
+            const ci = comptime std.meta.fieldIndex(Schema, @tagName(f)).?;
+            const off = columnOffset(self.bytes, self.desc(), ci);
+            return off + (self.start + i) * comptime schema.cellSize(ColType(f));
+        }
+
+        /// One cell. Scalar lists borrow the blob. Optional child rows are returned by value.
+        pub fn get(self: Self, comptime f: Field, i: usize) ColType(f) {
+            const T = ColType(f);
+            const P = schema.Payload(T);
+            if (comptime schema.kindOf(T) == .optional and schema.childSchema(T) != null) {
+                const child_row = self.optionalChild(f, i) orelse return null;
+                return child_row.row(0);
+            }
+            const at = self.cellOffset(f, i);
+            switch (comptime schema.kindOf(T)) {
+                .list => {
+                    const range = sliceAt(P, self.bytes, at, 1)[0];
+                    if (range.len == 0) return &.{};
+                    return sliceAt(@typeInfo(T).pointer.child, self.bytes, range.off, range.len);
+                },
+                .optional => {
+                    if (self.bytes[at + @sizeOf(P)] == 0) return null;
+                    return sliceAt(P, self.bytes, at, 1)[0];
+                },
+                else => return sliceAt(T, self.bytes, at, 1)[0],
+            }
+        }
+
+        /// Row `i` by value (every column read once). Prefer `col` or `get` in hot loops.
         pub fn row(self: Self, i: usize) Row {
             std.debug.assert(i < self.count);
             var r: Row = undefined;
             inline for (@typeInfo(Schema).@"struct".field_names) |n| {
-                @field(r, n) = self.col(@field(Field, n))[i];
+                @field(r, n) = self.get(@field(Field, n), i);
             }
             return r;
         }
@@ -276,16 +379,34 @@ pub fn Table(comptime Schema: type, comptime opts: anytype) type {
         /// Rows of a child list as a view of the child table.
         pub fn child(self: Self, comptime f: Field, list: ColType(f)) Table(ColType(f).gk_child, opts) {
             const ci = comptime std.meta.fieldIndex(Schema, @tagName(f)).?;
+            return self.childView(ColType(f).gk_child, ci, list.start, list.len);
+        }
+
+        fn OptionalChild(comptime f: Field) type {
+            const T = ColType(f);
+            if (schema.kindOf(T) != .optional) @compileError("expected an optional child column");
+            return schema.childSchema(T) orelse @compileError("expected an optional child column");
+        }
+
+        /// A one-row child table view when the optional object is present.
+        pub fn optionalChild(self: Self, comptime f: Field, i: usize) ?Table(OptionalChild(f), opts) {
+            const ci = comptime std.meta.fieldIndex(Schema, @tagName(f)).?;
+            const at = self.cellOffset(f, i);
+            if (self.bytes[at + @sizeOf(u32)] == 0) return null;
+            return self.childView(OptionalChild(f), ci, blob.rd32(self.bytes, at), 1);
+        }
+
+        fn childView(self: Self, comptime Child: type, comptime ci: usize, start: u32, count: u32) Table(Child, opts) {
             const idx: u32 = self.table + @as(u32, comptime schema.childOffset(Schema, ci));
             const cd = blob.readDesc(self.bytes, self.tables_off, idx);
-            std.debug.assert(@as(u64, list.start) + list.len <= cd.row_count);
+            std.debug.assert(@as(u64, start) + count <= cd.row_count);
             return .{
                 .bytes = self.bytes,
                 .pool = self.pool,
                 .tables_off = self.tables_off,
                 .table = idx,
-                .start = list.start,
-                .count = list.len,
+                .start = start,
+                .count = count,
             };
         }
 
