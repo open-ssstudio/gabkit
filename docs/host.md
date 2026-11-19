@@ -170,7 +170,7 @@ APK steps require Zig, the Android SDK and NDK, and JDK 17 or newer (`java`, `ja
 `keytool` for debug signing). For the default target SDK 35, install SDK platform `android-35` and build-tools
 `36.0.0`. Change `target_sdk` (34 or later) and `build_tools_version` in the options to select
 other installed versions. SDK lookup uses `ANDROID_HOME`, then `ANDROID_SDK_ROOT`, then `~/Android/Sdk`.
-The NDK still follows the native Android lookup above. The SDL glue uses Java 8 bytecode and
+The NDK still follows the native Android lookup above. The SDL glue uses Java 11 bytecode and
 compiles against the selected Android platform JAR. The `test` and `cross` steps run without
 the JDK, Android platform JAR or build-tools.
 
@@ -201,9 +201,17 @@ paths are relative to the game's build root or absolute. Supply density-specific
 The manifest enables hardware acceleration and the game category, and uses portrait orientation
 by default. Android version codes are positive integers up to 2,147,483,647.
 
+The manifest handles the Android configuration changes it can declare. On Android 12 and newer,
+theme palette, overlay, or navigation mode changes can change the assets paths, which Android
+does not expose as a manifest `configChanges` flag. Android can recreate `MainActivity` in that
+case, and SDL 3.4.20 exits the process by default. The game relies on the save-on-`.background`
+contract to restore progress on the next launch. Re-entrant host initialization is a tracked
+follow-up because enabling SDL activity recreation can re-enter `main()`.
+
 Set `.assets` to a source or generated directory. For example, `assets/audio/menu.ogg` is available
 to `SDL_IOFromFile("audio/menu.ogg", "rb")`. The APK build caches the directory tree by path
-and file content. It stores `png`, `ogg`, `mp3`, `webp`, `ktx`, and `zip` files uncompressed
+and file content. Assets must contain no symlinks. It stores `png`, `ogg`, `mp3`, `webp`, `ktx`,
+`zip`, `jpg`, `jpeg`, `wav`, `opus`, `ktx2`, `mp4`, and `webm` files uncompressed
 by default and deflates the other files. Set `.stored_asset_extensions` to replace the list with
 case-insensitive extensions without leading dots. The consumer smoke checks the exact bytes read
 through SDL from `fixture/message.txt`.
@@ -219,21 +227,23 @@ ndk-stack -sym zig-out/symbols/arm64-v8a -dump tombstone.txt
 llvm-symbolizer --obj=zig-out/symbols/arm64-v8a/libmain.so 0x1234
 ```
 
-Debug signing reuses a per-user key at `gabkit-android/debug.keystore` under the platform's default
-Zig cache directory (for example, `~/.cache/zig` on Linux). Local and global cache overrides share
-this key. Set `.identity.signing` for a release:
+Debug signing shares the Android Studio key at `$ANDROID_USER_HOME/debug.keystore`, defaulting
+to `~/.android/debug.keystore` when the variable is unset. The build creates it if missing, using
+alias `androiddebugkey` and `android` for both passwords. Clearing Zig's caches preserves this key.
+Set `.identity.signing` for a release:
 
 ```zig
 .signing = .{ .release = .{
     .keystore = b.graph.cwdRelativePath("/path/to/release.jks"),
     .alias = "release",
     .store_password = .{ .env = "GAME_STORE_PASSWORD" },
-    .key_password = .{ .file = b.graph.cwdRelativePath("/path/to/key-password.txt") },
+    .key_password = .{ .file = "/path/to/key-password.txt" },
 } },
 ```
 
-Both password options accept an environment variable name or a password-file path. Omit
-`key_password` when the store password also unlocks the key. Keep the keystore and any password
+Both password options accept an environment variable name or a password-file path. The path can be
+absolute or relative to the game's build root. Omit `key_password` when the store password also
+unlocks the key. Keep the keystore and any password
 files outside source control. To upgrade snkrx's existing MonoGame app in place, set
 `.application_id` to its published ID and `.version_code` above its last published code.
 Point `.keystore` and `.alias` at its existing release key and supply its passwords from the
@@ -252,25 +262,28 @@ zig build android-smoke
 Any game can register the same step and supply its launch activity and startup log markers.
 
 ```zig
-_ = host.addAndroidSmoke(b, dep, .{
+const smoke = host.addAndroidSmoke(b, dep, .{
     .apk = apk,
     .app_id = "dev.example.game",
     .activity = ".MainActivity",
     .expect_logs = &.{"Game first frame submitted"},
 });
+b.step("android-smoke", "Exercise the APK in an emulator").dependOn(smoke);
 ```
 
 The smoke step is a Python 3 development tool. It also requires Android command-line tools (`cmdline-tools/latest/bin/avdmanager`),
 platform-tools (`adb`), the emulator, an installed API 34 Google APIs x86_64 system image,
 CPU virtualization support, and loopback sockets. It creates its AVD under the local Zig cache
 and uses a private adb server and emulator port pair. Each run starts from fresh guest data.
-It tries `host` first with a four-minute boot deadline. If startup fails, it falls back to
-`swiftshader_indirect` with a ten-minute deadline. Boot polling retries failed or timed-out
-adb queries. It installs and launches the app, checks the supplied log markers, captures a
-screenshot, sends HOME, and relaunches the same process. Set `.lifecycle_logs` to check additional
-background, foreground, and resumed-frame messages, as the consumer does. A lifecycle failure
-after startup fails the step. The step reports the passing backend and its Vulkan version
-and shuts down its emulator and adb server on exit, including Ctrl-C. By default, logs and
+It tries `host` first with a four-minute boot deadline. An emulator, boot, or Vulkan probe failure
+triggers fallback to `swiftshader_indirect` with a ten-minute deadline. Boot polling retries failed
+or timed-out adb queries. The runner waits for broadcasts to drain after boot and after install.
+It retries launch once if the app finishes or its process dies before the first startup marker.
+It checks the supplied log markers, captures a screenshot, sends HOME, and relaunches the same
+process. Set `.lifecycle_logs` to check additional background, foreground, and resumed-frame
+messages, as the consumer does. App failures fail the step and report available exit diagnostics
+from logcat. The step reports the passing backend and its Vulkan version and shuts down its
+emulator and adb server on exit, including Ctrl-C and SIGHUP. By default, logs and
 screenshots go to `.zig-cache/android-smoke/<gpu>/`. The consumer sets `.artifacts` to write
 them under `host/artifacts/android-smoke/<gpu>/`.
 

@@ -4,7 +4,6 @@ import java.io.OutputStream;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.PosixFilePermission;
 import java.time.LocalDateTime;
 import java.util.Arrays;
@@ -21,11 +20,20 @@ final class AndroidApk {
     private static final LocalDateTime ZIP_TIME = LocalDateTime.of(1980, 1, 1, 0, 0, 2);
 
     public static void main(String[] args) throws IOException, InterruptedException {
-        Path output = Path.of(args[1]);
         switch (args[0]) {
-            case "pack" -> pack(output, args);
-            case "debug-key" -> debugKey(output, Path.of(args[2]), args[3]);
+            case "pack" -> pack(Path.of(args[1]), args);
+            case "check-assets" -> checkAssets(Path.of(args[1]));
+            case "debug-key" -> debugKey(Path.of(args[1]), args[2]);
             default -> throw new IllegalArgumentException("Unknown APK tool action: " + args[0]);
+        }
+    }
+
+    private static void checkAssets(Path root) throws IOException {
+        try (var paths = Files.walk(root)) {
+            var link = paths.filter(Files::isSymbolicLink).findFirst();
+            if (link.isPresent()) {
+                throw new IOException("Android APK assets cannot contain symlinks: " + link.get());
+            }
         }
     }
 
@@ -97,7 +105,7 @@ final class AndroidApk {
         return entry;
     }
 
-    private static void debugKey(Path output, Path directory, String keytool) throws IOException, InterruptedException {
+    private static void debugKey(Path directory, String keytool) throws IOException, InterruptedException {
         Files.createDirectories(directory);
         Path key = directory.resolve("debug.keystore");
         if (!Files.isRegularFile(key)) {
@@ -125,6 +133,5 @@ final class AndroidApk {
                 Files.delete(temp);
             }
         }
-        Files.copy(key, output, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.COPY_ATTRIBUTES);
     }
 }

@@ -86,13 +86,6 @@ pub fn build(b: *std.Build) void {
         });
         cross.dependOn(&b.addInstallArtifact(ios_lib, .{ .dest_dir = .{ .override = .{ .custom = "cross/ios-arm64" } } }).step);
     }
-
-    const release = b.lazyDependency("sdl_release", .{}) orelse return;
-    b.step("android-java", "Install SDL's pinned Android Java glue").dependOn(&b.addInstallDirectory(.{
-        .source_dir = release.path("android-project/app/src/main/java"),
-        .install_dir = .prefix,
-        .install_subdir = "android-java",
-    }).step);
 }
 
 fn consumerBuild(b: *std.Build, args: []const []const u8) std.Build.LazyPath {

@@ -39,7 +39,7 @@ pub fn build(b: *std.Build) void {
         &b.addInstallFile(apk, app_id ++ ".apk").step,
     );
 
-    _ = host.addAndroidSmoke(b, dep, .{
+    const smoke = host.addAndroidSmoke(b, dep, .{
         .apk = apk,
         .app_id = app_id,
         .expect_logs = &.{ "GabKit first frame submitted", "GabKit asset (23 bytes): GabKit asset round trip" },
@@ -50,6 +50,7 @@ pub fn build(b: *std.Build) void {
         },
         .artifacts = dep.path("artifacts"),
     });
+    b.step("android-smoke", "Install and exercise the APK in an isolated Android emulator").dependOn(smoke);
 }
 
 fn mobileGame(b: *std.Build, dep: *std.Build.Dependency, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Module {

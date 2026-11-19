@@ -9,7 +9,7 @@ pub const Options = struct {
     optimize: std.builtin.OptimizeMode = .safe,
     build_tools_version: []const u8 = "36.0.0",
     assets: ?Path = null,
-    stored_asset_extensions: []const []const u8 = &.{ "png", "ogg", "mp3", "webp", "ktx", "zip" },
+    stored_asset_extensions: []const []const u8 = &.{ "png", "ogg", "mp3", "webp", "ktx", "zip", "jpg", "jpeg", "wav", "opus", "ktx2", "mp4", "webm" },
     symbols_dir: []const u8 = "symbols",
     create_game: *const fn (*Build, *Build.Dependency, Build.ResolvedTarget, std.builtin.OptimizeMode) *Build.Module,
 };
@@ -39,9 +39,7 @@ pub fn addSmoke(b: *Build, dep: *Build.Dependency, options: SmokeOptions) *Build
     }
     for (options.expect_logs) |marker| run.addArg(b.fmt("--expect-log={s}", .{marker}));
     run.has_side_effects = true;
-    const step = b.step("android-smoke", "Install and exercise the APK in an isolated Android emulator");
-    step.dependOn(&run.step);
-    return step;
+    return &run.step;
 }
 
 pub const Identity = struct {
@@ -72,7 +70,7 @@ pub const Icon = struct {
 
 pub const Password = union(enum) {
     env: []const u8,
-    file: Path,
+    file: []const u8,
 };
 
 pub fn sdkRoot(b: *Build) []const u8 {
@@ -122,17 +120,15 @@ pub const Sdk = struct {
         if (options.identity.signing == .debug) {
             const keytool = b.findProgram(.{ .names = &.{"keytool"} }) orelse
                 return .{ .missing = "Android debug signing requires keytool on PATH" };
-            const home_var = if (b.graph.host.result.os.tag == .windows) "LOCALAPPDATA" else "HOME";
-            const home = b.graph.environ_map.get(home_var) orelse
-                return .{ .missing = b.fmt("Android debug signing requires {s} for the persistent debug key", .{home_var}) };
-            const cache = switch (b.graph.host.result.os.tag) {
-                .windows => "zig",
-                .macos => "Library/Caches/zig",
-                else => ".cache/zig",
+            const home_var = if (b.graph.host.result.os.tag == .windows) "USERPROFILE" else "HOME";
+            const directory = b.graph.environ_map.get("ANDROID_USER_HOME") orelse directory: {
+                const home = b.graph.environ_map.get(home_var) orelse
+                    return .{ .missing = b.fmt("Android debug signing requires ANDROID_USER_HOME or {s}", .{home_var}) };
+                break :directory b.pathJoin(&.{ home, ".android" });
             };
             sdk.debug_key = .{
                 .keytool = keytool,
-                .directory = b.graph.cwdRelativePath(b.pathJoin(&.{ home, cache, "gabkit-android" })),
+                .directory = b.graph.cwdRelativePath(directory),
             };
         }
         return .{ .found = sdk };
@@ -214,8 +210,7 @@ pub fn package(b: *Build, dep: *Build.Dependency, sdl: *Build.Dependency, sdk: S
     }
 
     const javac = command(b, sdk.javac);
-    // SDL's glue uses Java 8 language features. Android APIs come from the target platform jar.
-    javac.addArgs(&.{ "-J-XX:-UsePerfData", "--release", "8", "-encoding", "UTF-8", "-classpath" });
+    javac.addArgs(&.{ "-J-XX:-UsePerfData", "--release", "11", "-encoding", "UTF-8", "-classpath" });
     javac.addFileArg(sdk.android_jar);
     javac.addArg("-d");
     const classes = javac.addOutputDirectoryArg("classes");
@@ -275,8 +270,13 @@ pub fn package(b: *Build, dep: *Build.Dependency, sdl: *Build.Dependency, sdk: S
         pack.addFileArg(stripped);
     }
     if (options.assets) |assets| {
+        // Validate the source on every build: WriteFile ignores links even when its staged tree is cached.
+        const check_assets = apkTool(b, dep, sdk.java, "check-assets");
+        check_assets.addDirectoryArg(assets);
+        check_assets.has_side_effects = true;
         // A Run directory argument hashes its path. Stage the tree under a path keyed by its contents.
         const stage = b.addWriteFiles();
+        stage.step.dependOn(&check_assets.step);
         _ = stage.addCopyDirectory(assets, "assets", .{});
         pack.addDirectoryArg(stage.getDirectory());
         pack.addArgs(options.stored_asset_extensions);
@@ -294,14 +294,16 @@ pub fn package(b: *Build, dep: *Build.Dependency, sdl: *Build.Dependency, sdk: S
         .debug => {
             const debug_key = sdk.debug_key.?;
             const key = apkTool(b, dep, sdk.java, "debug-key");
-            const cached_key = key.addOutputFileArg("debug.keystore");
             key.addDirectoryArg2(debug_key.directory, .{ .make_absolute = true });
             key.addFileArg2(b.graph.cwdRelativePath(debug_key.keytool), .{ .make_absolute = true });
+            key.has_side_effects = true;
+            sign.step.dependOn(&key.step);
             sign.addArg("--ks");
-            sign.addFileArg(cached_key);
+            sign.addFileArg(debug_key.directory.path(b, "debug.keystore"));
             sign.addArgs(&.{ "--ks-key-alias", "androiddebugkey", "--ks-pass", "pass:android", "--key-pass", "pass:android" });
         },
         .release => |release| {
+            sign.setCwd(b.path("."));
             sign.addArg("--ks");
             sign.addFileArg(release.keystore);
             sign.addArgs(&.{ "--ks-key-alias", release.alias, "--ks-pass" });
@@ -350,7 +352,8 @@ fn apkTool(b: *Build, dep: *Build.Dependency, java: []const u8, action: []const 
 fn addPassword(b: *Build, run: *Run, password: Password) void {
     switch (password) {
         .env => |name| run.addArg(b.fmt("env:{s}", .{name})),
-        .file => |path| run.addPrefixedFileArg("file:", path),
+        // Passwords only unlock the key. A file argument would persist a digest of the secret.
+        .file => |path| run.addArg(b.fmt("file:{s}", .{path})),
     }
 }
 
@@ -374,7 +377,7 @@ fn manifest(b: *Build, id: Identity) []const u8 {
         \\        android:enableOnBackInvokedCallback="false"
         \\        android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
         \\        <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleInstance"
-        \\            android:configChanges="layoutDirection|locale|grammaticalGender|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|density"
+        \\            android:configChanges="mcc|mnc|touchscreen|colorMode|layoutDirection|locale|grammaticalGender|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|density"
         \\            android:screenOrientation="{t}">
         \\            <intent-filter>
         \\                <action android:name="android.intent.action.MAIN" />

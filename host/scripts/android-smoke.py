@@ -4,6 +4,7 @@ import argparse
 from contextlib import contextmanager
 import errno
 import fcntl
+import json
 import os
 from pathlib import Path
 import re
@@ -18,9 +19,15 @@ import time
 IMAGE = "system-images;android-34;google_apis;x86_64"
 AVD = "gabkit-h2-api34"
 BACKENDS = (("host", 240), ("swiftshader_indirect", 600))
+STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+SMOKE_LOG = ("logcat", "-d", "-v", "threadtime", "-b", "main", "-b", "system", "-b", "crash", "-b", "events")
 
 
-class LifecycleFailure(RuntimeError):
+class AppFailure(RuntimeError):
+    pass
+
+
+class BackendFailure(RuntimeError):
     pass
 
 
@@ -37,13 +44,15 @@ def process(args, env, log):
     print(describe(args), flush=True)
     child = None
     pending = []
-    signals = (signal.SIGINT, signal.SIGTERM)
-    handlers = {sig: signal.signal(sig, lambda caught, _: pending.append(caught)) for sig in signals}
+    handlers = {sig: signal.signal(sig, lambda caught, _: pending.append(caught)) for sig in STOP_SIGNALS}
     try:
         try:
             with log.open("w") as output:
-                child = subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL, stdout=output,
-                                         stderr=subprocess.STDOUT, start_new_session=True)
+                try:
+                    child = subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL, stdout=output,
+                                             stderr=subprocess.STDOUT, start_new_session=True)
+                except OSError as error:
+                    raise BackendFailure(f"could not start {describe(args)}: {error}") from error
         finally:
             for sig, handler in handlers.items():
                 signal.signal(sig, handler)
@@ -71,22 +80,22 @@ def signal_group(child, sig):
 
 def interrupt(sig, _):
     # Let the cleanup finish if the caller sends another signal.
-    signal.signal(signal.SIGINT, signal.SIG_IGN)
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    for stopped in STOP_SIGNALS:
+        signal.signal(stopped, signal.SIG_IGN)
     raise KeyboardInterrupt(sig)
 
 
-def wait_for(reason, seconds, check, *children):
+def wait_for(reason, seconds, check, *children, failure=RuntimeError):
     end = time.monotonic() + seconds
     while (remaining := end - time.monotonic()) > 0:
         for child in children:
             if child.poll() is not None:
-                raise RuntimeError(f"{describe(child.args)} exited with status {child.returncode}")
+                raise BackendFailure(f"{describe(child.args)} exited with status {child.returncode}")
         result = check(remaining)
         if result:
             return result
         time.sleep(max(0, min(1, end - time.monotonic())))
-    raise RuntimeError(f"timed out waiting for {reason}")
+    raise failure(f"timed out waiting for {reason}")
 
 
 def ports():
@@ -98,7 +107,7 @@ def ports():
         with server:
             server.bind(("127.0.0.1", 0))
             adb_port = server.getsockname()[1]
-            for console in range(5584, 5552, -2):
+            for console in range(5680, 5585, -2):
                 with socket.socket() as first, socket.socket() as second:
                     try:
                         first.bind(("127.0.0.1", console))
@@ -118,6 +127,59 @@ def adb_ready(port):
             return True
     except ConnectionRefusedError:
         return False
+
+
+def wait_for_broadcast_idle(query, phase, sdk, *children, failure=RuntimeError):
+    if sdk < 30:
+        time.sleep(3)
+        return
+    wait_for(f"broadcast queues to drain {phase}", 180,
+             lambda remaining: query("shell", "am", "wait-for-broadcast-idle",
+                                     timeout=min(60, remaining)) is not None,
+             *children, failure=failure)
+
+
+def app_status(log, app_id, pid):
+    """Return app log lines, exit diagnostics, and whether an early exit can be retried."""
+    records = []
+    pids = {pid} if pid else set()
+    tombstones = set()
+    died = set()
+    app = re.escape(app_id)
+    for line in log.splitlines():
+        record = re.match(r"\S+\s+\S+\s+(\d+)\s+\d+\s+[A-Z]\s+([^:]+):\s*(.*)", line)
+        if not record:
+            continue
+        source, tag, message = record.groups()
+        tag = tag.strip()
+        records.append((source, tag, message, line))
+        if tag == "am_proc_start":
+            match = re.match(rf"\[\d+,(\d+),\d+,{app},", message)
+            if match:
+                pids.add(match[1])
+        elif tag == "am_proc_died":
+            match = re.match(rf"\[\d+,(\d+),{app}(?:,|\])", message)
+            if match:
+                pids.add(match[1])
+                died.add(line)
+        elif tag == "AndroidRuntime" and message.startswith(f"Process: {app_id},"):
+            pids.add(source)
+        elif tag == "DEBUG" and f">>> {app_id} <<<" in message:
+            tombstones.add(source)
+
+    app_lines = []
+    exits = []
+    retryable = False
+    for source, tag, message, line in records:
+        if source in pids:
+            app_lines.append(line)
+        finished = source in pids and tag == "SDL" and message == "activity finished"
+        crashed = source in pids and (tag == "AndroidRuntime" or "Fatal signal " in message)
+        if finished or line in died:
+            retryable = True
+        if finished or line in died or crashed or (tag == "DEBUG" and source in tombstones):
+            exits.append(line)
+    return "\n".join(app_lines), "\n".join(exits), retryable
 
 
 def exercise(sdk, env, artifacts, apk, options, gpu, boot_timeout):
@@ -150,44 +212,89 @@ def exercise(sdk, env, artifacts, apk, options, gpu, boot_timeout):
 
     # adb cannot listen on a named host; `tcp:PORT` binds localhost. Clients still use the full socket above.
     with process([adb, "-L", f"tcp:{server_port}", "nodaemon", "server"], env, artifacts / "adb.log") as server:
-        wait_for("the private adb server", 15, lambda _: adb_ready(server_port), server)
+        wait_for("the private adb server", 15, lambda _: adb_ready(server_port), server, failure=BackendFailure)
         with process(emulator_args, env, artifacts / "emulator.log") as emu:
-            started = False
+            installed = False
+            pid = None
             interrupted = False
             try:
                 def booted(remaining):
                     return query("shell", "getprop", "sys.boot_completed", timeout=min(10, remaining)) == "1"
 
-                wait_for("Android boot", boot_timeout, booted, server, emu)
-                run([adb, "-s", serial, "shell", "input", "keyevent", "82"], env)
+                wait_for("Android boot", boot_timeout, booted, server, emu, failure=BackendFailure)
+
+                def api_level(remaining):
+                    value = query("shell", "getprop", "ro.build.version.sdk", timeout=min(10, remaining))
+                    return int(value) if value and value.isdecimal() else None
+
+                api = wait_for("the Android API level", 60, api_level, server, emu, failure=BackendFailure)
+                wait_for_broadcast_idle(query, "after boot", api, server, emu, failure=BackendFailure)
+                try:
+                    run([adb, "-s", serial, "shell", "input", "keyevent", "82"], env)
+                except subprocess.SubprocessError as error:
+                    raise BackendFailure(f"could not unlock the booted emulator: {error}") from error
                 features = query("shell", "pm", "list", "features") or ""
                 feature = re.search(r"android\.hardware\.vulkan\.version=(\d+)", features)
-                advertised = vulkan_version(int(feature[1])) if feature else "unreported"
+                advertised_version = int(feature[1]) if feature else 0
+                advertised = vulkan_version(advertised_version) if feature else "unreported"
                 print(f"{gpu} advertised Vulkan {advertised}", flush=True)
                 vkjson = query("shell", "cmd", "gpu", "vkjson") or ""
                 (artifacts / "vulkan.json").write_text(vkjson + "\n")
-                versions = sorted(set(int(version) for version in re.findall(r'"apiVersion"\s*:\s*(\d+)', vkjson)))
-                device_versions = ", ".join(map(vulkan_version, versions))
+                versions = vulkan_devices(vkjson)
+                device_versions = ", ".join(map(vulkan_version, versions or ()))
                 if device_versions:
                     print(f"{gpu} device Vulkan {device_versions}", flush=True)
+                best_version = advertised_version if versions is None else max(versions, default=0)
+                if best_version < 0x00401000:
+                    raise BackendFailure("Vulkan probe found no Vulkan 1.1 or newer device")
                 run([adb, "-s", serial, "install", "-r", apk], env)
-                launch()
-                pid = wait_for("app process", 15, lambda _: query("shell", "pidof", "-s", app_id), server, emu)
+                installed = True
+                wait_for_broadcast_idle(query, "after install", api, server, emu)
+
+                def startup(remaining):
+                    current = query("shell", "pidof", "-s", app_id, timeout=min(10, remaining))
+                    status = query(*SMOKE_LOG, timeout=min(10, remaining))
+                    if status is None:
+                        return None
+                    log, exits, retryable = app_status(status, app_id, current)
+                    if exits:
+                        before_first = not options.expect_log or options.expect_log[0] not in log
+                        return current, exits, retryable and before_first
+                    if current and all(marker in log for marker in options.expect_log):
+                        return current, "", False
+
+                for attempt in range(2):
+                    run([adb, "-s", serial, "logcat", "-b", "all", "-c"], env)
+                    try:
+                        launch()
+                    except (RuntimeError, subprocess.SubprocessError):
+                        result = startup(10)
+                        if result is None or not result[1]:
+                            raise
+                    else:
+                        result = wait_for("app startup " + repr(options.expect_log), 45, startup, server, emu)
+                    pid, exits, retryable = result
+                    if not exits:
+                        break
+                    if attempt == 0 and retryable:
+                        print(f"{exits}\nApp exited before its first startup marker. Retrying launch once.", flush=True)
+                        run([adb, "-s", serial, "shell", "am", "force-stop", app_id], env)
+                    else:
+                        raise AppFailure(f"App exited during startup:\n{exits}\nLogs in {artifacts}")
 
                 def app_log(remaining=10):
-                    return query("logcat", "-d", f"--pid={pid}", timeout=min(10, remaining))
-
-                def expected_logs(remaining):
-                    log = app_log(remaining) or ""
-                    return all(marker in log for marker in options.expect_log)
+                    log = query(*SMOKE_LOG, timeout=min(10, remaining))
+                    if log is None:
+                        return None
+                    app, exits, _ = app_status(log, app_id, pid)
+                    if exits:
+                        raise AppFailure(f"App exited during lifecycle smoke:\n{exits}\nLogs in {artifacts}")
+                    return app
 
                 def snapshot(remaining):
                     log = app_log(remaining)
                     return (log,) if log is not None else None
 
-                if options.expect_log:
-                    wait_for("startup logs " + repr(options.expect_log), 45, expected_logs, server, emu)
-                started = True
                 screen = artifacts / "screen.png"
                 with screen.open("wb") as png:
                     run([adb, "-s", serial, "exec-out", "screencap", "-p"], env, stdout=png)
@@ -217,29 +324,36 @@ def exercise(sdk, env, artifacts, apk, options, gpu, boot_timeout):
                         return front is not None and resumed_frame is not None and front < resumed_frame
 
                     wait_for(f"{foreground} followed by {resumed}", 30, resumed_log, server, emu)
-                crash = run([adb, "-s", serial, "logcat", "-b", "crash", "-d"], env,
-                            capture_output=True, text=True).stdout
-                if f"Process: {app_id}," in crash or f">>> {app_id} <<<" in crash or query("shell", "pidof", "-s", app_id) != pid:
-                    raise RuntimeError("app crashed or restarted during the lifecycle smoke")
-                for line in (app_log() or "").splitlines():
+                log, = wait_for("final app logcat snapshot", 15, snapshot, server, emu)
+                if query("shell", "pidof", "-s", app_id) != pid:
+                    raise RuntimeError("app exited or restarted during the lifecycle smoke")
+                for line in log.splitlines():
                     if any(marker in line for marker in markers):
                         print(line, flush=True)
                 return device_versions or advertised
             except KeyboardInterrupt:
                 interrupted = True
                 raise
-            except (RuntimeError, OSError, subprocess.SubprocessError) as error:
-                if started:
-                    raise LifecycleFailure(str(error)) from error
+            except (AppFailure, BackendFailure):
                 raise
+            except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+                for child in (emu, server):
+                    if child.poll() is not None:
+                        raise BackendFailure(f"{describe(child.args)} exited with status {child.returncode}") from error
+                details = ""
+                if installed:
+                    _, exits, _ = app_status(query(*SMOKE_LOG) or "", app_id, pid)
+                    if exits:
+                        details = "\n" + exits
+                raise AppFailure(f"{error}{details}\nLogs in {artifacts}") from error
             finally:
                 if not interrupted and emu.poll() is None and server.poll() is None:
-                    with (artifacts / "logcat.txt").open("w") as output:
-                        try:
+                    try:
+                        with (artifacts / "logcat.txt").open("w") as output:
                             subprocess.run([adb, "-s", serial, "logcat", "-d", "-b", "all"],
                                            env=env, stdout=output, stderr=subprocess.STDOUT, timeout=15)
-                        except subprocess.TimeoutExpired:
-                            print("logcat collection timed out", file=sys.stderr, flush=True)
+                    except (OSError, subprocess.SubprocessError) as error:
+                        print(f"logcat collection failed: {error}", file=sys.stderr, flush=True)
 
 
 def new_marker(log, before, marker):
@@ -250,6 +364,14 @@ def new_marker(log, before, marker):
 
 def vulkan_version(version):
     return f"{version >> 22 & 0x7f}.{version >> 12 & 0x3ff}.{version & 0xfff}"
+
+
+def vulkan_devices(vkjson):
+    try:
+        devices = json.loads(vkjson)["devices"]
+        return sorted({int(device["properties"]["apiVersion"]) for device in devices})
+    except (ValueError, KeyError, TypeError, OverflowError):
+        return None
 
 
 def main(options):
@@ -288,9 +410,7 @@ def main(options):
                 version = exercise(sdk, env, artifacts, apk, options, gpu, boot_timeout)
                 print(f"Android lifecycle smoke passed with {gpu} (Vulkan {version})", flush=True)
                 return
-            except LifecycleFailure:
-                raise
-            except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+            except BackendFailure as error:
                 print(f"{gpu}: {error}. Logs in {artifacts}", file=sys.stderr, flush=True)
         raise RuntimeError("neither GPU backend completed the Android lifecycle smoke")
 
@@ -304,8 +424,8 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     parser.add_argument("--expect-log", action="append", default=[])
     parser.add_argument("--lifecycle-logs", nargs=3, metavar=("BACKGROUND", "FOREGROUND", "RESUMED"))
-    signal.signal(signal.SIGINT, interrupt)
-    signal.signal(signal.SIGTERM, interrupt)
+    for stopped in STOP_SIGNALS:
+        signal.signal(stopped, interrupt)
     try:
         main(parser.parse_args())
     except KeyboardInterrupt as error:
