@@ -428,27 +428,51 @@ One engine for all text, every script, English included. The U3 [text implementa
 
 `ui_policy.navigation.ViewNavigator` emits host operations. `requestSwitch` rewinds history to a
 matching entry or appends a new one. `requestPush` appends an entry even if that view is already deeper
-in history. A push of the current view is ignored. The host plays the animation and reports
-`transitionDone`; the stack settles at that point. `current` tracks the destination while animating.
+in history. A push of the current view is ignored once idle. During animation, `current` tracks
+the destination.
 
-The default `replace` interrupt policy keeps the outgoing animation running while the new target
-loads and sets up. `retarget` discards the old incoming view and starts the new view at the sampled
-incoming progress. `reverse` plays both tracks backward from their sampled progress. Back during an
-animation returns to its outgoing view, as does switching or pushing that view. Under `cancel`, a distinct
-interrupt with an outgoing view reverses the animation and consumes the request. The first animation
-has no outgoing view, so switch and push can replace its target and back returns `NothingToGoBack`.
-Repeats of the active target or the current reversal coalesce. A replacement still loading can
-itself be replaced. Its former load completes as a preload. An outstanding setup, go-back, refresh or
-initial load returns `Busy` while its host completion is pending.
+The default `busy` policy returns `Busy` (`pending` in the C ABI) for navigation requests while a
+load, step or animation is pending. History commits at a successful `stepDone`. Opt in to `replace`
+or `cancel` with `setInterruptPolicy` or `gk_view_nav_set_interrupt_policy`. Hosts must handle ops 8 and
+9 before opting in. With either interruptible policy, history settles at animation completion.
 
-Treat hide/show/retarget/reverse as visual operations. Compare `settledView` before and after
-navigation calls to deliver one exit and one enter per settled change. Retargeted incoming views
-and reversals leave the settled lifecycle untouched. Pass the operation's `animation_id` to
-`transitionDoneFor` so superseded completions are ignored. C and C# hosts can drain the IDs using
-`gk_view_nav_ops_with_ids`.
-If the old animation reaches its endpoint while a replacement prepares, retain its endpoint until setup
-succeeds or fails. The navigator defers history settlement in this case. Preload views and reserve
-history and operation buffers during warmup for allocation-free input and animation.
+Under `replace`, Back during a forward Back animation targets the next deeper history entry, or
+coalesces if the target is already at the bottom. When that deeper entry shares the outgoing view
+instance, the host restores its state with `go_back` and then plays `retarget` to return to that
+instance. Back during a push or switch reverses toward the outgoing view. A switch or push to the
+outgoing view also reverses. Under `cancel`, Back and other distinct interrupts reverse toward the
+outgoing view and consume the request. The first animation has no outgoing view, so either policy
+can replace its target and Back returns `NothingToGoBack`.
+
+Repeats of a Back request coalesce while its destination loads or completes `go_back`. A repeated
+switch or push to the active incoming view updates the eventual history kind. A push or a changed
+kind takes the request's state. When Back targets an earlier entry that shares the outgoing instance,
+a push to that instance keeps the current entry and updates its state. A repeated switch of the same kind updates the stored state when
+`can_transition_to_self` is true. These updates leave the sampled animation running. A replacement
+still loading can itself be replaced, and its former load completes as a preload. An outstanding
+step returns `Busy` for distinct requests.
+
+| Op | Host action |
+|---|---|
+| 0 `load` | Load or instantiate `id` and report `loaded(id, ok)`. |
+| 1 `setup` | Run Setup on `id` with `state` and report `stepDone(ok)`. |
+| 2 `go_back` | Restore the history entry on `id` with `state` and report `stepDone(ok)`. |
+| 3 `refresh` | Refresh `id` in place with `state` and report `stepDone(ok)`. |
+| 4 `hide` | Drive the outgoing view `id` toward hidden and deactivate it at the endpoint. |
+| 5 `show` | Activate the incoming view `id` and drive it toward shown. |
+| 6 `abort` | Undo the failed step and restore interactivity for the active view. Keep the discarded target hidden if it was inactive before the step. |
+| 7 `release` | Destroy `id` and release its resource reference. |
+| 8 `retarget` | Sample both tracks. Replace the previous incoming view with `id` at the sampled incoming progress, keeping the instance if its ID is unchanged. Drive the incoming view toward shown and the original outgoing view toward hidden from their respective samples, including after a reversal. If `id` equals the original outgoing view, drive that view toward shown and the original incoming view toward hidden from their own samples. |
+| 9 `reverse` | Sample both tracks. Drive the original incoming view toward hidden and the original outgoing view `id` toward shown from their sampled progress. |
+
+For interruptible navigation, compare `settledView` before and after navigation calls to deliver
+one exit and one enter per settled view change. Pass each animation's `animation_id` to
+`transitionDoneFor` at the endpoint. Hide and show share an ID. Retarget and reverse carry a new ID
+and supersede the previous completion. C and C# hosts can drain IDs using
+`gk_view_nav_ops_with_ids`. If an animation reaches its endpoint while a replacement prepares,
+retain both track endpoints until setup succeeds or fails. The navigator defers history settlement
+in this case. Preload views and reserve history and operation buffers during warmup for
+allocation-free input and animation.
 
 ## 7. Editor
 

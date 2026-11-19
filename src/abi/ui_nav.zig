@@ -27,15 +27,17 @@ const resource = ui.resource;
 pub const gk_time_type = resource.TimeType;
 pub const gk_nav_op_kind = nav.OpKind;
 pub const gk_nav_layer = nav.Layer;
-pub const gk_view_interrupt_policy = enum(u8) { replace = 0, cancel = 1, _ };
+pub const gk_view_interrupt_policy = enum(u8) { replace = 0, cancel = 1, busy = 2, _ };
 
 /// One thing the host must do. `kind`: 0 load `id` then report `loaded`; 1 run Setup(`state`) on `id` then report
 /// `step_done` (views) / `setup_done` (popups); 2 run GoBack(`state`) on `id` then `step_done`; 3 refresh `id` with
 /// `state` in place then `step_done`; 4 play the hide animation of `id` and deactivate it; 5 activate `id` and play
 /// its show animation; 6 undo a step that failed or was cancelled (keep `id` hidden, restore interactivity); 7 TTL
 /// eviction: destroy `id` and release its resource reference; 8 retarget the incoming animation to `id` at
-/// its current progress; 9 reverse the current animation toward outgoing view `id`. Retarget and reverse
-/// supersede the old animation completion. `state` is the host's opaque token, 0 for none.
+/// its current progress and drive the outgoing view toward hidden. If `id` is the original outgoing view, drive
+/// it toward shown and the original incoming view toward hidden. 9 reverse the animation toward outgoing view
+/// `id`. Retarget and reverse supersede the previous completion. Enable a non-busy policy only if the host
+/// handles both ops. `state` is the host's opaque token, 0 for none.
 pub const gk_nav_op = extern struct {
     kind: gk_nav_op_kind,
     layer: gk_nav_layer,
@@ -191,7 +193,7 @@ pub export fn gk_view_nav_request_switch(rt: ?*gk_runtime, h: u64, view: u32, st
     return .ok;
 }
 
-/// Pushes a view onto history, including an earlier view. Pushing the current view is a no-op.
+/// Pushes a view onto history, including an earlier view. Pushing the current view is a no-op while idle.
 pub export fn gk_view_nav_request_push(rt: ?*gk_runtime, h: u64, view: u32, state: u64) gk_status {
     const b = viewOf(rt, h) catch |e| return enterFail(rt, e);
     defer leave(rt, b);
@@ -199,19 +201,20 @@ pub export fn gk_view_nav_request_push(rt: ?*gk_runtime, h: u64, view: u32, stat
     return .ok;
 }
 
-/// Selects replacement (0, default) or cancellation (1) for animation interrupts.
+/// Selects replacement (0), cancellation (1), or busy (2, default) for animation interrupts.
 pub export fn gk_view_nav_set_interrupt_policy(rt: ?*gk_runtime, h: u64, policy: gk_view_interrupt_policy) gk_status {
     const b = viewOf(rt, h) catch |e| return enterFail(rt, e);
     defer leave(rt, b);
-    b.nav.interrupt_policy = switch (policy) {
+    b.nav.setInterruptPolicy(switch (policy) {
         .replace => .replace,
         .cancel => .cancel,
+        .busy => .busy,
         _ => return core.fail(rt, .invalid_argument, "invalid view interrupt policy", .{}),
-    };
+    });
     return .ok;
 }
 
-/// Returns to the previous view on the stack, or reverses an active animation toward its outgoing view.
+/// Returns to the previous view on the stack, with policy-dependent interruption behavior.
 pub export fn gk_view_nav_request_back(rt: ?*gk_runtime, h: u64) gk_status {
     const b = viewOf(rt, h) catch |e| return enterFail(rt, e);
     defer leave(rt, b);
@@ -747,8 +750,12 @@ test "view navigation flow through the ABI" {
     try expectOk(gk_view_nav_step_done(rt, v, 1));
     try expectOk(gk_view_nav_ops(rt, v, &ops, ops.len, &n));
     try std.testing.expect(n >= 1);
-    try expectOk(gk_view_nav_transition_done(rt, v));
+    try std.testing.expectEqual(gk_status.pending, gk_view_nav_request_back(rt, v));
+    try std.testing.expectEqual(gk_status.pending, gk_view_nav_request_switch(rt, v, 1, 101, 1));
     var cur: u32 = 0;
+    try expectOk(gk_view_nav_settled_view(rt, v, &cur));
+    try std.testing.expectEqual(@as(u32, 1), cur);
+    try expectOk(gk_view_nav_transition_done(rt, v));
     try expectOk(gk_view_nav_current(rt, v, &cur));
     try std.testing.expectEqual(@as(u32, 1), cur);
     try std.testing.expectEqual(gk_status.not_found, gk_view_nav_request_back(rt, v));
@@ -975,13 +982,13 @@ pub const meta = struct {
         .gk_view_nav_create = "`out_handle` is 0 on failure.",
         .gk_view_nav_destroy = "`stale_handle` for a destroyed or unknown handle (also on a second destroy).",
         .gk_view_nav_ops = "Moves up to `max` queued ops into `out` (oldest first) and returns how many; call again while it returns `max`.",
-        .gk_view_nav_request_switch = "Asks for `view` to become current with `state`. Requests can interrupt an active animation. Switching to the current view only refreshes it when `can_transition_to_self` is non-zero.",
-        .gk_view_nav_request_push = "Pushes a view onto history, including an earlier view. Pushing the current view is a no-op.",
-        .gk_view_nav_set_interrupt_policy = "Selects replacement (default) or cancellation for animation interrupts.",
+        .gk_view_nav_request_switch = "Asks for `view` to become current with `state`. Interrupting an active animation requires opting in. Switching to the current view only refreshes it when `can_transition_to_self` is non-zero.",
+        .gk_view_nav_request_push = "Pushes a view onto history, including an earlier view. Pushing the current view is a no-op while idle.",
+        .gk_view_nav_set_interrupt_policy = "Defaults to busy. Enable replacement or cancellation only when the host handles ops 8 and 9.",
         .gk_view_nav_ops_with_ids = "Drains ops and their parallel animation IDs. Non-animation ops have ID zero.",
         .gk_view_nav_transition_done_for = "Reports completion for the given animation. Superseded completions are ignored.",
         .gk_view_nav_settled_view = "Returns the last settled view for lifecycle callbacks, or not_found.",
-        .gk_view_nav_request_back = "Returns to the previous view, or reverses an active animation toward its outgoing view.",
+        .gk_view_nav_request_back = "Returns to the previous view. During animation, behavior depends on the interrupt policy.",
         .gk_view_nav_preload = "Queues a load of `view` ahead of time; no-op when loaded or loading.",
         .gk_view_nav_loaded = "The host finished (`ok` non-zero) or failed loading `view`.",
         .gk_view_nav_step_done = "Reports setup / go_back / refresh. Success starts or retargets the animation. Failure abandons the request.",

@@ -1,6 +1,6 @@
 //! View/popup navigation as synchronous state machines. They decide; the host performs the returned `Op`s (load,
 //! setup, show, hide, release) and reports each step back (`loaded`, `stepDone`, `transitionDoneFor`).
-//! View history and lifecycle settle when an animation completes. Preparing a replacement leaves the
+//! Interruptible view history and lifecycle settle when an animation completes. Preparing a replacement leaves the
 //! current animation in place until the target is ready.
 
 const std = @import("std");
@@ -27,7 +27,7 @@ pub const OpKind = enum(u8) {
     abort = 6,
     /// TTL eviction: destroy `id` and release its resource reference.
     release = 7,
-    /// Discard the previous incoming view and show `id` at its current progress. Keep the outgoing animation.
+    /// Replace the incoming view at sampled progress. If `id` is the outgoing view, drive it toward shown.
     retarget = 8,
     /// Reverse the current animation from its current progress, returning to the outgoing view.
     reverse = 9,
@@ -98,31 +98,38 @@ pub fn defaultTimeType(_: ?*anyopaque, _: u32) TimeType {
 
 const Ttl = resource.TtlTable(u32);
 
-fn emitReleases(gpa: std.mem.Allocator, ttl: *Ttl, shower: ?u32, layer: Layer, ops: *Ops) std.mem.Allocator.Error!void {
-    var released: std.ArrayList(u32) = .empty;
-    defer released.deinit(gpa);
-    try ttl.update(gpa, shower, &released);
-    for (released.items) |id| try ops.append(gpa, .{ .kind = .release, .layer = layer, .id = id });
-}
+const ReleaseOps = struct {
+    allocator: std.mem.Allocator,
+    ops: *Ops,
+    layer: Layer,
+
+    fn append(out: ReleaseOps, id: u32) std.mem.Allocator.Error!void {
+        try out.ops.append(out.allocator, .{ .kind = .release, .layer = out.layer, .id = id });
+    }
+};
 
 // ---- views ------------------------------------------------------------------------------------------------------
 
 pub const ViewNavigator = struct {
     const Phase = enum(u8) { idle, loading, stepping, refreshing, transitioning };
     const PendingKind = enum(u8) { switch_to, push, back };
-    pub const InterruptPolicy = enum(u8) { replace, cancel };
+    pub const InterruptPolicy = enum(u8) { replace = 0, cancel = 1, busy = 2 };
+    const SourceReturn = struct { index: usize, kind: PendingKind, state: u64 };
     const Transition = struct {
         source: ?u32,
         target: StackEntry,
         kind: PendingKind,
+        back_index: usize,
+        committed: bool = false,
         reversing: bool = false,
+        source_return: ?SourceReturn = null,
         finished: bool = false,
     };
 
     stack: std.ArrayList(StackEntry) = .empty,
     ttl: Ttl,
     current: ?u32 = null,
-    interrupt_policy: InterruptPolicy = .replace,
+    interrupt_policy: InterruptPolicy = .busy,
     animation_id: u64 = 0,
     transition: ?Transition = null,
 
@@ -130,11 +137,16 @@ pub const ViewNavigator = struct {
     pending_kind: PendingKind = .switch_to,
     pending_view: u32 = 0,
     pending_state: u64 = 0,
+    pending_back_index: usize = 0,
     /// Views with an outstanding `load` op (a Preload or the pending transition's target).
     in_flight: std.ArrayList(u32) = .empty,
 
     pub fn init(time_type_fn: Ttl.TimeTypeFn, ctx: ?*anyopaque) ViewNavigator {
         return .{ .ttl = Ttl.init(time_type_fn, ctx) };
+    }
+
+    pub fn setInterruptPolicy(self: *ViewNavigator, policy: InterruptPolicy) void {
+        self.interrupt_policy = policy;
     }
 
     pub fn deinit(self: *ViewNavigator, gpa: std.mem.Allocator) void {
@@ -166,6 +178,7 @@ pub const ViewNavigator = struct {
     }
 
     fn request(self: *ViewNavigator, gpa: std.mem.Allocator, ops: *Ops, kind: PendingKind, view: u32, state: u64, refresh: bool) Error!void {
+        if (self.phase != .idle and self.interrupt_policy == .busy) return error.Busy;
         switch (self.phase) {
             .idle => if (kind != .back and self.isSameView(view)) {
                 if (!refresh) return;
@@ -182,12 +195,26 @@ pub const ViewNavigator = struct {
                 if (self.phase == .loading and self.pending_view == view and
                     self.pending_kind == kind and self.pending_state == state) return;
                 const active = self.transition orelse return error.Busy;
+                if (active.committed) return error.Busy;
+                if (active.source == view and kind != .back) {
+                    if (self.transition.?.source_return) |*target| {
+                        if (kind == .push or refresh or target.kind != kind) target.state = state;
+                        target.kind = kind;
+                        target.index = if (kind == .push) self.stack.items.len - 1 else findStateIndex(self.stack.items, view).?;
+                        self.resumeTransition();
+                        return;
+                    }
+                }
                 if (active.target.view == view and !active.reversing) {
+                    if (kind == .push) try self.stack.ensureUnusedCapacity(gpa, 1);
+                    if (active.kind == .back and kind != .back) self.ttl.free(view);
+                    if (kind == .push or refresh or active.kind != kind) self.transition.?.target.state = state;
+                    self.transition.?.kind = kind;
                     self.resumeTransition();
                     return;
                 }
-                if (active.source == view or (active.source != null and self.interrupt_policy == .cancel))
-                    return self.reverse(gpa, ops);
+                if (kind != .back and (active.source == view or (active.source != null and self.interrupt_policy == .cancel)))
+                    return self.returnToSource(gpa, ops, null);
             },
             else => return error.Busy,
         }
@@ -202,36 +229,61 @@ pub const ViewNavigator = struct {
         try self.loadOrProceed(gpa, ops);
     }
 
-    fn reverse(self: *ViewNavigator, gpa: std.mem.Allocator, ops: *Ops) Error!void {
+    fn returnToSource(self: *ViewNavigator, gpa: std.mem.Allocator, ops: *Ops, rewind_index: ?usize) Error!void {
         const active = &self.transition.?;
-        if (active.reversing) {
+        if (active.reversing and rewind_index == null) {
+            active.source_return = null;
             self.resumeTransition();
             return;
         }
         const source = active.source.?;
         const id = nextAnimationId(self.animation_id);
-        try ops.append(gpa, .{ .kind = .reverse, .layer = .view, .id = source, .animation_id = id });
+        const state = if (rewind_index) |_| self.pending_state else 0;
+        try ops.append(gpa, .{
+            .kind = if (rewind_index != null) .retarget else .reverse,
+            .layer = .view,
+            .id = source,
+            .state = state,
+            .animation_id = id,
+        });
         active.reversing = true;
+        active.source_return = if (rewind_index) |index| .{ .index = index, .kind = .back, .state = state } else null;
         active.finished = false;
         self.animation_id = id;
         self.phase = .transitioning;
         self.current = source;
     }
 
-    /// An interrupting back returns to the outgoing view. Repeated back requests coalesce until it settles.
+    /// Under replacement, Back during a forward Back animation moves one entry deeper if possible.
     pub fn requestBack(self: *ViewNavigator, gpa: std.mem.Allocator, ops: *Ops) Error!void {
+        if (self.phase != .idle and self.interrupt_policy == .busy) return error.Busy;
+        var depth = self.stack.items.len;
         switch (self.phase) {
             .transitioning, .loading => {
-                const active = self.transition orelse return error.Busy;
+                const active = self.transition orelse {
+                    if (self.phase == .loading and self.pending_kind == .back) return;
+                    return error.Busy;
+                };
+                if (active.committed) return error.Busy;
                 if (active.source == null) return error.NothingToGoBack;
-                return self.reverse(gpa, ops);
+                const kind = if (active.source_return) |target| target.kind else active.kind;
+                if (kind != .back or self.interrupt_policy == .cancel or
+                    (active.reversing and active.source_return == null))
+                    return self.returnToSource(gpa, ops, null);
+                const target_index = if (active.source_return) |target| target.index else active.back_index;
+                if (target_index == 0) return;
+                depth = target_index + 1;
             },
             .idle => {},
             .stepping => if (self.pending_kind == .back) return else return error.Busy,
             else => return error.Busy,
         }
-        if (self.stack.items.len < 2) return error.NothingToGoBack;
-        const prior = self.stack.items[self.stack.items.len - 2];
+        if (depth < 2) return error.NothingToGoBack;
+        const index = depth - 2;
+        const prior = self.stack.items[index];
+        const previous = self.pending_back_index;
+        self.pending_back_index = index;
+        errdefer self.pending_back_index = previous;
         try self.request(gpa, ops, .back, prior.view, prior.state, false);
     }
 
@@ -300,23 +352,39 @@ pub const ViewNavigator = struct {
                 try ops.ensureUnusedCapacity(gpa, 2);
                 const target: StackEntry = .{ .view = view, .state = self.pending_state };
                 if (self.transition == null and self.isSameView(view)) {
-                    _ = self.stack.pop(); // GoBack already restored the previous entry on this same instance.
+                    self.stack.shrinkRetainingCapacity(self.pending_back_index + 1);
                     self.ttl.free(view);
                     self.phase = .idle;
                     return;
                 }
                 const id = nextAnimationId(self.animation_id);
                 if (self.transition) |*active| {
+                    if (self.pending_kind == .back and active.source == view) {
+                        // GoBack restored the earlier entry on the outgoing instance itself.
+                        try self.returnToSource(gpa, ops, self.pending_back_index);
+                        self.stack.items[self.stack.items.len - 1].state = target.state;
+                        self.ttl.free(view);
+                        return;
+                    }
                     ops.appendAssumeCapacity(.{ .kind = .retarget, .layer = .view, .id = view, .state = target.state, .animation_id = id });
                     if (active.kind == .back) self.ttl.free(active.target.view);
                     active.target = target;
                     active.kind = self.pending_kind;
+                    active.back_index = self.pending_back_index;
+                    active.source_return = null;
                     active.reversing = false;
                     active.finished = false;
                 } else {
                     if (self.current) |source| ops.appendAssumeCapacity(.{ .kind = .hide, .layer = .view, .id = source, .animation_id = id });
                     ops.appendAssumeCapacity(.{ .kind = .show, .layer = .view, .id = view, .state = target.state, .animation_id = id });
-                    self.transition = .{ .source = self.current, .target = target, .kind = self.pending_kind };
+                    self.transition = .{
+                        .source = self.current,
+                        .target = target,
+                        .kind = self.pending_kind,
+                        .back_index = self.pending_back_index,
+                        .committed = self.interrupt_policy == .busy,
+                    };
+                    if (self.transition.?.committed) self.commit(self.transition.?);
                 }
                 self.current = view;
                 self.animation_id = id;
@@ -349,32 +417,46 @@ pub const ViewNavigator = struct {
             return;
         }
         if (active.reversing and active.kind == .back) self.ttl.free(active.target.view);
-        if (!active.reversing) switch (active.kind) {
+        if (active.source_return) |target| {
+            self.stack.shrinkRetainingCapacity(target.index + 1);
+            self.stack.items[target.index].state = target.state;
+        }
+        if (!active.reversing and !active.committed) self.commit(active);
+        self.transition = null;
+        self.phase = .idle;
+    }
+
+    fn commit(self: *ViewNavigator, active: Transition) void {
+        switch (active.kind) {
             .switch_to => if (findStateIndex(self.stack.items, active.target.view)) |found| {
                 self.stack.shrinkRetainingCapacity(found + 1);
                 self.stack.items[found] = active.target;
             } else self.stack.appendAssumeCapacity(active.target),
             .push => self.stack.appendAssumeCapacity(active.target),
             .back => {
-                _ = self.stack.pop();
+                self.stack.shrinkRetainingCapacity(active.back_index + 1);
                 self.stack.items[self.stack.items.len - 1] = active.target;
                 self.ttl.stopReserve(active.source.?);
             },
-        };
-        self.transition = null;
-        self.phase = .idle;
+        }
     }
 
     /// Updates the current view or the topmost other history entry, as in NavigationHistory.
     pub fn setState(self: *ViewNavigator, view: u32, state: u64) bool {
         const cur = self.current orelse return false;
         if (self.transition) |*active| {
-            if (!active.reversing) {
+            if (!active.reversing and !active.committed and cur == view) {
                 active.target.state = state;
+                return true;
+            }
+            if (!active.committed and active.source == view) {
+                self.stack.items[self.stack.items.len - 1].state = state;
+                if (active.source_return) |*target| target.state = state;
                 return true;
             }
         }
         if (cur != view) return setNonCurrentState(self.stack.items, view, state);
+        if (self.stack.items.len == 0) return false;
         self.stack.items[self.stack.items.len - 1].state = state;
         return true;
     }
@@ -394,19 +476,7 @@ pub const ViewNavigator = struct {
             pinned.appendAssumeCapacity(active.target.view);
         }
         if (self.phase == .stepping) pinned.appendAssumeCapacity(self.pending_view);
-        var i: usize = 0;
-        while (i < self.ttl.entries.items.len) {
-            const entry = &self.ttl.entries.items[i];
-            if (entry.ref_count == 0 and std.mem.indexOfScalar(u32, pinned.items, entry.key) == null) {
-                if (entry.time <= 1) {
-                    try ops.append(gpa, .{ .kind = .release, .layer = .view, .id = entry.key });
-                    _ = self.ttl.entries.swapRemove(i);
-                    continue;
-                }
-                entry.time -= 1;
-            }
-            i += 1;
-        }
+        try self.ttl.updatePinned(pinned.items, ReleaseOps{ .allocator = gpa, .ops = ops, .layer = .view }, ReleaseOps.append);
     }
 };
 
@@ -519,7 +589,7 @@ pub const PopupNavigator = struct {
     }
 
     pub fn tick(self: *PopupNavigator, gpa: std.mem.Allocator, ops: *Ops) std.mem.Allocator.Error!void {
-        try emitReleases(gpa, &self.ttl, null, .popup, ops);
+        try self.ttl.updatePinned(&.{}, ReleaseOps{ .allocator = gpa, .ops = ops, .layer = .popup }, ReleaseOps.append);
     }
 };
 
@@ -640,8 +710,8 @@ test "view switch, back, rollback and refresh" {
     ops.clearRetainingCapacity();
     try nav.stepDone(gpa, &ops, true);
     try expectOps(ops, &.{ .{ .hide, 2 }, .{ .show, 1 } });
-    nav.transitionDone();
     try t.expectEqual(@as(usize, 1), nav.stack.items.len);
+    nav.transitionDone();
     try t.expectError(error.NothingToGoBack, nav.requestBack(gpa, &ops));
 }
 
@@ -736,6 +806,7 @@ test "view animation can be retargeted or reversed across ticks without allocati
     const warm = std.mem.Allocator.failing;
     var nav = ViewNavigator.init(defaultTimeType, null);
     defer nav.deinit(gpa);
+    nav.setInterruptPolicy(.replace);
     var ops: Ops = .empty;
     defer ops.deinit(gpa);
     try nav.stack.ensureTotalCapacity(gpa, 8);
@@ -796,6 +867,7 @@ test "settled lifecycle ignores discarded views, reversals and stale completions
     const gpa = t.allocator;
     var nav = ViewNavigator.init(defaultTimeType, null);
     defer nav.deinit(gpa);
+    nav.setInterruptPolicy(.replace);
     var ops: Ops = .empty;
     defer ops.deinit(gpa);
     for (1..5) |id| try nav.loaded(gpa, &ops, @intCast(id), true);
@@ -857,4 +929,152 @@ test "settled lifecycle ignores discarded views, reversals and stale completions
     try t.expectEqual(@as(?u32, 3), lifecycle.current);
     try t.expectEqual([5]u8{ 0, 1, 0, 1, 0 }, lifecycle.entered);
     try t.expectEqual([5]u8{ 0, 1, 0, 0, 0 }, lifecycle.exited);
+}
+
+test "back during back rewinds deeper, coalesces at the bottom, or reverses under cancel" {
+    const gpa = t.allocator;
+    for ([_]ViewNavigator.InterruptPolicy{ .busy, .replace, .cancel }) |policy| {
+        var nav = ViewNavigator.init(defaultTimeType, null);
+        defer nav.deinit(gpa);
+        nav.setInterruptPolicy(policy);
+        var ops: Ops = .empty;
+        defer ops.deinit(gpa);
+        for (1..4) |id| {
+            try nav.loaded(gpa, &ops, @intCast(id), true);
+            try nav.requestPush(gpa, &ops, @intCast(id), id * 10);
+            try nav.stepDone(gpa, &ops, true);
+            nav.transitionDone();
+        }
+        ops.clearRetainingCapacity();
+
+        try nav.requestBack(gpa, &ops);
+        try nav.stepDone(gpa, &ops, true);
+        switch (policy) {
+            .busy => {
+                try t.expectError(error.Busy, nav.requestBack(gpa, &ops));
+                try t.expectEqual(@as(?u32, 2), nav.settledView());
+            },
+            .replace => {
+                // Force the deeper destination to load, and coalesce duplicate requests while it loads.
+                nav.ttl.stopReserve(1);
+                for (0..60) |_| try nav.tick(gpa, &ops);
+                try t.expect(!nav.isLoaded(1));
+                ops.clearRetainingCapacity();
+                try nav.requestBack(gpa, &ops);
+                try nav.requestBack(gpa, &ops);
+                try expectOps(ops, &.{.{ .load, 1 }});
+                try nav.loaded(gpa, &ops, 1, true);
+                try nav.stepDone(gpa, &ops, true);
+                try nav.requestBack(gpa, &ops);
+                try expectOps(ops, &.{ .{ .load, 1 }, .{ .go_back, 1 }, .{ .retarget, 1 } });
+            },
+            .cancel => {
+                try nav.requestBack(gpa, &ops);
+                try nav.requestBack(gpa, &ops);
+                try expectOps(ops, &.{ .{ .go_back, 2 }, .{ .hide, 3 }, .{ .show, 2 }, .{ .reverse, 3 } });
+            },
+        }
+        nav.transitionDone();
+        const want: u32 = switch (policy) {
+            .replace => 1,
+            .busy => 2,
+            .cancel => 3,
+        };
+        try t.expectEqual(want, nav.stack.items.len);
+        try t.expectEqual(@as(?u32, want), nav.current);
+    }
+}
+
+test "back can rewind to an earlier entry of the outgoing instance" {
+    const gpa = t.allocator;
+    var nav = ViewNavigator.init(defaultTimeType, null);
+    defer nav.deinit(gpa);
+    nav.setInterruptPolicy(.replace);
+    var ops: Ops = .empty;
+    defer ops.deinit(gpa);
+    try nav.loaded(gpa, &ops, 1, true);
+    try nav.loaded(gpa, &ops, 2, true);
+    try nav.loaded(gpa, &ops, 3, true);
+    for ([_]StackEntry{ .{ .view = 3, .state = 5 }, .{ .view = 1, .state = 10 }, .{ .view = 2, .state = 20 }, .{ .view = 1, .state = 30 } }) |entry| {
+        try nav.requestPush(gpa, &ops, entry.view, entry.state);
+        try nav.stepDone(gpa, &ops, true);
+        nav.transitionDone();
+    }
+    try nav.requestBack(gpa, &ops);
+    try nav.stepDone(gpa, &ops, true);
+    ops.clearRetainingCapacity();
+    try nav.requestBack(gpa, &ops);
+    try t.expectEqual(@as(u64, 10), ops.items[0].state);
+    try nav.stepDone(gpa, &ops, true);
+    try expectOps(ops, &.{ .{ .go_back, 1 }, .{ .retarget, 1 } });
+    try t.expect(nav.setState(1, 11));
+    try t.expectEqual(@as(u64, 11), nav.transition.?.source_return.?.state);
+    try nav.requestBack(gpa, &ops);
+    try nav.stepDone(gpa, &ops, true);
+    try expectOps(ops, &.{ .{ .go_back, 1 }, .{ .retarget, 1 }, .{ .go_back, 3 }, .{ .retarget, 3 } });
+    nav.transitionDone();
+    try t.expectEqualSlices(StackEntry, &.{.{ .view = 3, .state = 5 }}, nav.stack.items);
+}
+
+test "retarget after reversal and apply the latest history kind and opt-in state" {
+    const gpa = t.allocator;
+    var nav = ViewNavigator.init(defaultTimeType, null);
+    defer nav.deinit(gpa);
+    nav.setInterruptPolicy(.replace);
+    var ops: Ops = .empty;
+    defer ops.deinit(gpa);
+    for (1..3) |id| {
+        try nav.loaded(gpa, &ops, @intCast(id), true);
+        try nav.requestPush(gpa, &ops, @intCast(id), id * 10);
+        try nav.stepDone(gpa, &ops, true);
+        nav.transitionDone();
+    }
+
+    try nav.loaded(gpa, &ops, 3, true);
+    try nav.requestPush(gpa, &ops, 3, 30);
+    try nav.stepDone(gpa, &ops, true);
+    ops.clearRetainingCapacity();
+    try nav.requestBack(gpa, &ops);
+    const reversal = nav.animation_id;
+    try nav.requestSwitch(gpa, &ops, 1, 11, false);
+    try nav.stepDone(gpa, &ops, true);
+    try expectOps(ops, &.{ .{ .reverse, 2 }, .{ .setup, 1 }, .{ .retarget, 1 } });
+    try t.expect(!nav.transition.?.reversing);
+    nav.transitionDoneFor(reversal);
+
+    try nav.requestPush(gpa, &ops, 1, 12);
+    try nav.requestPush(gpa, &ops, 1, 16);
+    try t.expectEqual(@as(u64, 16), nav.transition.?.target.state);
+    try nav.requestSwitch(gpa, &ops, 1, 13, false);
+    try nav.requestSwitch(gpa, &ops, 1, 14, false);
+    try t.expectEqual(@as(u64, 13), nav.transition.?.target.state);
+    try nav.requestSwitch(gpa, &ops, 1, 15, true);
+    nav.transitionDone();
+    try t.expectEqualSlices(StackEntry, &.{.{ .view = 1, .state = 15 }}, nav.stack.items);
+}
+
+test "push supersedes an in-flight rewind to the outgoing instance without duplicating it" {
+    const gpa = t.allocator;
+    var nav = ViewNavigator.init(defaultTimeType, null);
+    defer nav.deinit(gpa);
+    nav.setInterruptPolicy(.replace);
+    var ops: Ops = .empty;
+    defer ops.deinit(gpa);
+    for ([_]u32{ 1, 2, 1 }) |view| {
+        try nav.loaded(gpa, &ops, view, true);
+        try nav.requestPush(gpa, &ops, view, 0);
+        try nav.stepDone(gpa, &ops, true);
+        nav.transitionDone();
+    }
+    for (0..2) |_| {
+        try nav.requestBack(gpa, &ops);
+        try nav.stepDone(gpa, &ops, true);
+    }
+    ops.clearRetainingCapacity();
+    try nav.requestSwitch(gpa, &ops, 1, 10, true);
+    try nav.requestPush(gpa, &ops, 1, 20);
+    try t.expectEqual(@as(usize, 0), ops.items.len);
+    nav.transitionDone();
+    try t.expectEqual(@as(usize, 3), nav.stack.items.len);
+    try t.expectEqual(StackEntry{ .view = 1, .state = 20 }, nav.stack.items[2]);
 }
