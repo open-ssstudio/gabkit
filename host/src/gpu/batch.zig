@@ -45,7 +45,9 @@ pub const World = union(enum) {
 };
 
 pub const GlyphStyle = extern struct {
-    mode: [4]f32 = @splat(0),
+    /// Atlas layer or sprite blend mode in the low 16 bits, paint slot in the high 16 bits.
+    layer_and_slot: u32 = 0,
+    mode: [3]f32 = @splat(0),
     outline: [4]f32 = @splat(0),
     shadow: [4]f32 = @splat(0),
     offset_and_bold: [3]f32 = @splat(0),
@@ -129,6 +131,7 @@ pub const Batch = struct {
     chunk_vertices: usize,
     clips: [257]Clip = undefined,
     depth: usize = 0,
+    paint_slot: u16 = 0,
 
     pub fn init(a: std.mem.Allocator, max_quads: u32) !Batch {
         const vertices = try a.alloc(Vertex, @as(usize, max_quads) * 4);
@@ -173,7 +176,7 @@ pub const Batch = struct {
             .sprite_point, .sprite_linear => {
                 straight = s.blend == .straight_alpha;
                 // Sprite quads reuse the glyph atlas layer for the conversion in sprite.frag.
-                style.mode[0] = switch (s.blend) {
+                style.layer_and_slot = switch (s.blend) {
                     .straight_alpha => 1,
                     .additive => 2,
                     .additive_premultiplied => 3,
@@ -182,6 +185,7 @@ pub const Batch = struct {
             },
             .glyph_point, .glyph_linear => {},
         }
+        style.layer_and_slot |= @as(u32, batch.paint_slot) << 16;
         const run = batch.nextRun(s.texture, sample, SpritePipeline.forBlend(s.blend), straight, clip);
         const iw = 1 / @as(f32, @floatFromInt(s.texture.width));
         const ih = 1 / @as(f32, @floatFromInt(s.texture.height));

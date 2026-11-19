@@ -25,12 +25,15 @@ const Options = struct {
         bench,
         video: []const u8,
         shots: []const u8,
+        parity: []const u8,
     } = .window,
     preset: ?Preset = null,
     mode: ui.text_api.GlyphMode = .sdf,
     share: u8 = 25,
     font: ?[]const u8 = null,
     cache_geometry: bool = true,
+    paint_table: bool = true,
+    paint_only: bool = false,
 
     fn parse(args: []const [:0]const u8) !Options {
         var opts: Options = .{};
@@ -47,6 +50,10 @@ const Options = struct {
                 opts.mode = .sdf;
             } else if (std.mem.eql(u8, arg, "--uncached")) {
                 opts.cache_geometry = false;
+            } else if (std.mem.eql(u8, arg, "--no-paint-table")) {
+                opts.paint_table = false;
+            } else if (std.mem.eql(u8, arg, "--paint")) {
+                opts.paint_only = true;
             } else if (std.mem.eql(u8, arg, "--bench")) {
                 if (opts.action != .window) return error.InvalidArguments;
                 opts.action = .bench;
@@ -66,9 +73,12 @@ const Options = struct {
                     opts.action = .{ .video = value };
                 } else if (std.mem.eql(u8, arg, "--shots")) {
                     opts.action = .{ .shots = value };
+                } else if (std.mem.eql(u8, arg, "--parity")) {
+                    opts.action = .{ .parity = value };
                 } else return error.InvalidArguments;
             }
         }
+        if (opts.paint_only and opts.action != .bench) return error.InvalidArguments;
         if (!opts.cache_geometry and opts.action != .bench) return error.InvalidArguments;
         if (opts.action == .video and (opts.mode != .sdf or opts.preset != null)) return error.InvalidArguments;
         return opts;
@@ -79,8 +89,8 @@ pub fn main(init: std.process.Init) !void {
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
     const usage =
-        "usage: zig build text-stress -- [--bench | --video FILE.mp4 | --shots DIR] " ++
-        "[--standard | --dense] [--sdf | --bitmap] [--uncached] [--rich-percent 0..100] [--font MONOSPACE.ttf]\n";
+        "usage: zig build text-stress -- [--bench | --video FILE.mp4 | --shots DIR | --parity DIR] " ++
+        "[--standard | --dense] [--sdf | --bitmap] [--uncached] [--paint] [--no-paint-table] [--rich-percent 0..100] [--font MONOSPACE.ttf]\n";
     if (args.len == 2 and std.mem.eql(u8, args[1], "--help")) {
         std.debug.print("{s}", .{usage});
         return;
@@ -125,6 +135,7 @@ const Window = struct {
         const opts = window_options.opts;
         try w.runner.init(window_options.init.gpa, window_options.init.io, ctx.device, &window_options.fonts, opts.preset orelse .standard, opts.mode, opts.share, .desktop);
         errdefer w.runner.deinit();
+        w.runner.paint_table = opts.paint_table;
         w.phase_index = 0;
         w.skip = false;
         try w.start(ctx.window);
@@ -164,7 +175,8 @@ const Window = struct {
             try w.start(ctx.window);
             now = sdl.SDL_GetTicksNS();
         }
-        w.runner.scene.screen.view = ctx.metrics.apply(&w.runner.scene.screen.runtime);
+        const screen = w.runner.scene.activeScreen(w.runner.phase);
+        screen.view = ctx.metrics.apply(&screen.runtime);
         if (w.runner.panel) |*panel| panel.screen.view = ctx.metrics.apply(&panel.screen.runtime);
         const animation_frame: usize = @intCast((now - w.phase_start) * fps / std.time.ns_per_s);
         _ = w.runner.frame(.{ .window = ctx.window }, animation_frame, now, w.frame_index >= warm_frames) catch |err| {
@@ -199,7 +211,8 @@ fn runOffscreen(init: std.process.Init, opts: Options, fonts: *const workload.Fo
                 defer r.deinit();
                 r.cache_geometry = opts.cache_geometry;
                 r.profile_drawer = true;
-                try bench(&r, target, high_load);
+                r.paint_table = opts.paint_table;
+                try bench(&r, target, high_load, if (opts.paint_only) workload.paint_phases else phases);
             }
         },
         .video => |path| try video(init, device, &target, fonts, opts, path),
@@ -209,8 +222,55 @@ fn runOffscreen(init: std.process.Init, opts: Options, fonts: *const workload.Fo
             defer r.deinit();
             try shots(init, device, &r, &target, path);
         },
+        .parity => |dir| {
+            var r: Runner = undefined;
+            try r.init(init.gpa, init.io, device, fonts, opts.preset orelse .standard, opts.mode, opts.share, .none);
+            defer r.deinit();
+            try paintParity(init, &r, &target, dir);
+        },
         .window => unreachable,
     }
+}
+
+fn paintParity(init: std.process.Init, r: *Runner, target: *gpu.Offscreen, dir: []const u8) !void {
+    try std.Io.Dir.cwd().createDirPath(init.io, dir);
+    const pixels = @as(usize, target.width) * target.height;
+    const cpu = try init.gpa.alloc(u8, pixels * 4);
+    defer init.gpa.free(cpu);
+    const table = try init.gpa.alloc(u8, pixels * 4);
+    defer init.gpa.free(table);
+    for (workload.paint_phases) |phase| {
+        const offsets: []const f32 = if (phase == .scroll or phase == .slide) &.{ 0, 0.375 } else &.{0};
+        for (offsets) |fraction| {
+            const kind = if (fraction == 0) "whole" else "fractional";
+            r.paint_table = true;
+            try r.start(phase);
+            for (0..4) |_| _ = try r.offscreenSample(target.*, null);
+            try r.scene.updatePaint(phase, 12, fraction);
+            const sample = try r.offscreenSample(target.*, null);
+            if (sample.vertex_bytes != 0 or sample.paint_bytes == 0 or sample.rebuilds != 0 or sample.patches != 0)
+                return error.PaintParityRebuiltGeometry;
+            try target.readRgba(table);
+            try writeParityPng(init, target, dir, phase, kind, "table", r.mode);
+
+            r.paint_table = false;
+            _ = try r.offscreenSample(target.*, null);
+            try target.readRgba(cpu);
+            try writeParityPng(init, target, dir, phase, kind, "cpu", r.mode);
+            var ae: usize = 0;
+            for (0..pixels) |i| {
+                ae += @intFromBool(!std.mem.eql(u8, cpu[i * 4 ..][0..4], table[i * 4 ..][0..4]));
+            }
+            std.debug.print("{s} / {s} / {s}: AE {d}\n", .{ phase.name(), @tagName(r.mode), kind, ae });
+            if (fraction == 0 and ae != 0) return error.WholePixelParity;
+        }
+    }
+}
+
+fn writeParityPng(init: std.process.Init, target: *gpu.Offscreen, dir: []const u8, phase: Phase, kind: []const u8, path: []const u8, mode: ui.text_api.GlyphMode) !void {
+    const a = init.arena.allocator();
+    const name = try std.fmt.allocPrint(a, "{s}-{s}-{s}-{s}.png", .{ @tagName(phase), @tagName(mode), kind, path });
+    try target.writePng(init.gpa, try std.fs.path.joinZ(a, &.{ dir, name }));
 }
 
 fn printLoad(io: std.Io) bool {
@@ -225,18 +285,20 @@ fn printLoad(io: std.Io) bool {
     return (std.fmt.parseFloat(f64, minute) catch 0) > 2;
 }
 
-fn bench(r: *Runner, target: gpu.Offscreen, high_load: bool) !void {
+fn bench(r: *Runner, target: gpu.Offscreen, high_load: bool, selected: []const Phase) !void {
     std.debug.print(
         "\n{s} / {s}, {d} measured frames per phase, {d}% random rich\n" ++
-            "Warm-up: {d} frames for Fill and Random colour, {d} for each rich phase.\n" ++
+            "Warm-up: {d} frames for standard phases, {d} for rich text, rainbow and scroll.\n" ++
             "CPU time in ms, median / p95 / max. Post-submit GPU waits are excluded.\n" ++
             "Uploads count atlas rectangles; allocations are calls / requested growth bytes.\n",
         .{ @tagName(r.scene.preset), @tagName(r.mode), measured_frames, r.scene.share, warm_frames, measured_frames },
     );
     if (high_load) std.debug.print("WARNING: 1-minute load average above 2 at start; timings may be noisy.\n", .{});
     std.debug.print("{s}\n{s}\n", .{ metrics.table_header, metrics.table_separator });
+    std.debug.print("Paint table {s}\n", .{if (r.paint_table) "enabled" else "disabled"});
     var profiles: [phases.len][256]u8 = undefined;
-    for (phases, &profiles) |phase, *profile| {
+    var uploads: [phases.len][256]u8 = undefined;
+    for (selected, profiles[0..selected.len], uploads[0..selected.len]) |phase, *profile, *upload| {
         try preparePhase(r, target, phase);
         var timing: [measured_frames]metrics.Times = undefined;
         var totals: metrics.Totals = .{};
@@ -252,24 +314,27 @@ fn bench(r: *Runner, target: gpu.Offscreen, high_load: bool) !void {
         const line = try totals.format(&row, phase.name(), metrics.summarize(&timing, &scratch));
         std.debug.print("{s}\n", .{line});
         _ = try metrics.formatProfile(profile, phase.name(), &timing, &scratch);
+        _ = try totals.formatPaint(upload, phase.name());
         if (phase == .colour and (totals.shape_calls != 0 or totals.uploads != 0)) return error.ColourChangedLayout;
     }
-    for (&profiles) |*profile| std.debug.print("{s}\n", .{std.mem.sliceTo(profile, 0)});
+    for (profiles[0..selected.len], uploads[0..selected.len]) |*profile, *upload| {
+        std.debug.print("{s}\n{s}\n", .{ std.mem.sliceTo(profile, 0), std.mem.sliceTo(upload, 0) });
+    }
 }
 
 fn preparePhase(r: *Runner, target: gpu.Offscreen, phase: Phase) !void {
     try r.start(phase);
     // Exercise the same deterministic rich sequence before replaying it.
-    const count: usize = if (phase == .rich_text or phase == .rainbow) measured_frames else warm_frames;
+    const count: usize = if (phase == .rich_text or phase == .rainbow or phase == .scroll) measured_frames else warm_frames;
     for (0..count) |i| _ = try r.offscreenSample(target, i);
     try r.start(phase);
-    _ = try r.offscreenSample(target, null);
+    for (0..3) |_| _ = try r.offscreenSample(target, null);
 }
 
 fn video(init: std.process.Init, device: gpu.Device, target: *gpu.Offscreen, fonts: *const workload.Fonts, opts: Options, path: []const u8) !void {
     const cwd = std.Io.Dir.cwd();
     if (std.fs.path.dirname(path)) |parent| try cwd.createDirPath(init.io, parent);
-    const samples = try init.gpa.alloc(Sample, presets.len * phases.len * measured_frames);
+    const samples = try init.gpa.alloc(Sample, presets.len * workload.original_phases.len * measured_frames);
     defer init.gpa.free(samples);
     std.debug.print("Measuring video frames without capture\n", .{});
     try videoPass(init, device, target.*, fonts, opts, samples, null);
@@ -355,7 +420,7 @@ fn videoPass(init: std.process.Init, device: gpu.Device, target: gpu.Offscreen, 
         var r: Runner = undefined;
         try r.init(init.gpa, init.io, device, fonts, preset, opts.mode, opts.share, .none);
         defer r.deinit();
-        for (phases) |phase| {
+        for (workload.original_phases) |phase| {
             std.debug.print("{s} / {s}\n", .{ @tagName(preset), phase.name() });
             try preparePhase(&r, target, phase);
             for (samples[next..][0..measured_frames], 0..) |*stored, i| {
@@ -380,7 +445,7 @@ fn videoPass(init: std.process.Init, device: gpu.Device, target: gpu.Offscreen, 
 fn shots(init: std.process.Init, device: gpu.Device, r: *Runner, target: *gpu.Offscreen, dir: []const u8) !void {
     try std.Io.Dir.cwd().createDirPath(init.io, dir);
     const a = init.arena.allocator();
-    for (phases) |phase| {
+    for (workload.original_phases) |phase| {
         try r.start(phase);
         for (0..warm_frames + 1) |i| {
             _ = try r.frame(.{ .offscreen = target.* }, i, i * std.time.ns_per_s / fps, i >= warm_frames);
@@ -391,6 +456,7 @@ fn shots(init: std.process.Init, device: gpu.Device, r: *Runner, target: *gpu.Of
             .colour => "random-colour.png",
             .rich_text => "random-rich-text.png",
             .rainbow => "rainbow.png",
+            else => unreachable,
         } });
         try target.writePng(init.gpa, path);
     }

@@ -231,6 +231,11 @@ pub const Sample = struct {
     presented_at: u64,
     glyphs: usize,
     draw_calls: usize,
+    vertex_bytes: usize,
+    paint_bytes: usize,
+    rebuilds: usize,
+    patches: usize,
+    margin_rebuilds: usize,
     shape_calls: usize,
     uploads: usize,
     upload_bytes: usize,
@@ -259,6 +264,14 @@ pub const Totals = struct {
     min_glyphs: ?usize = null,
     max_glyphs: usize = 0,
     max_draws: usize = 0,
+    frames: usize = 0,
+    vertex_bytes: usize = 0,
+    peak_vertex_bytes: usize = 0,
+    paint_bytes: usize = 0,
+    peak_paint_bytes: usize = 0,
+    rebuilds: usize = 0,
+    patches: usize = 0,
+    margin_rebuilds: usize = 0,
     shape_calls: usize = 0,
     uploads: usize = 0,
     upload_bytes: usize = 0,
@@ -270,12 +283,30 @@ pub const Totals = struct {
         t.min_glyphs = @min(t.min_glyphs orelse sample.glyphs, sample.glyphs);
         t.max_glyphs = @max(t.max_glyphs, sample.glyphs);
         t.max_draws = @max(t.max_draws, sample.draw_calls);
+        t.frames += 1;
+        t.vertex_bytes += sample.vertex_bytes;
+        t.peak_vertex_bytes = @max(t.peak_vertex_bytes, sample.vertex_bytes);
+        t.paint_bytes += sample.paint_bytes;
+        t.peak_paint_bytes = @max(t.peak_paint_bytes, sample.paint_bytes);
+        t.rebuilds += sample.rebuilds;
+        t.patches += sample.patches;
+        t.margin_rebuilds += sample.margin_rebuilds;
         t.shape_calls += sample.shape_calls;
         t.uploads += sample.uploads;
         t.upload_bytes += sample.upload_bytes;
         t.pages = @max(t.pages, sample.pages);
         addAllocations(&t.allocs, sample.allocations);
         t.sdl_live = sample.sdl_live;
+    }
+
+    pub fn formatPaint(t: Totals, buf: []u8, name: []const u8) ![:0]const u8 {
+        const frames = @max(1, t.frames);
+        const row = try std.fmt.bufPrint(buf[0 .. buf.len - 1], "{s} | bytes/frame mean/peak: vertices {d}/{d}, paint {d}/{d}, atlas {d} mean | rebuilds {d}, patches {d}, margin exits {d}", .{
+            name,                    t.vertex_bytes / frames, t.peak_vertex_bytes, t.paint_bytes / frames, t.peak_paint_bytes,
+            t.upload_bytes / frames, t.rebuilds,              t.patches,           t.margin_rebuilds,
+        });
+        buf[row.len] = 0;
+        return buf[0..row.len :0];
     }
 
     pub fn format(t: Totals, buf: []u8, name: []const u8, quantiles: [5]Quantiles) ![:0]const u8 {

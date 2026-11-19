@@ -404,6 +404,41 @@ One engine for all text, every script, English included. The U3 [text implementa
   screen offsets with shake.
   See [presentation policy](port-catalog.md#d2d7-core-runtime-services-policy-cores-only).
 
+### Paint tables
+
+Call `Screen.collectPaint(true)` with a renderer that consumes `CommandList.paint_table`. Use
+`collect` or `collectPaint(false)` for device-space CPU commands. In the SDL drawer, pass the command
+slice and table to the same layer. Advance the geometry revision when `changed` is true. A frame
+can change table values with `changed == false` and leave the command slice byte-for-byte intact.
+With active slots, a command edit rebuilds the list. Incremental command patching for mixed screens
+is a follow-up.
+
+`.dynamic = .{ .transform = true, .color = true }` in `.ui.zon` or
+`node.setDynamicPaint(.{ .transform = true, .color = true })` reserves a slot before the first write.
+Either hint reserves the same slot. `setPaintTransform` also enrolls the node on its first change.
+Its `tint` is an RGBA byte multiplier for the whole subtree, including opacity. Each nested dynamic
+node composes its ancestor's affine and tint before upload. Authored tint and alpha remain properties
+of each renderable. Use the runtime transform's tint to animate inherited color or opacity.
+
+Vertices keep their device-pixel coordinates from the last geometry build. For each slot, the CPU
+computes the affine from that reference pose to the current pose, including static ancestors. A
+translation in an unrotated scope rounds the device-pixel delta with `floor(delta + 0.5)`. Fractional
+deltas can differ from the CPU path, which snaps each edge independently. A change between rotated
+and unrotated paint rebuilds geometry to preserve bitmap sampling and edge snapping. Scale changes
+on the snapped path rebuild so rounded edges can expand again. A nine-slice also rebuilds when
+its affine linear part changes.
+
+The clip remains a CPU scissor. A node with a clip anywhere in its visible subtree uses CPU paint
+so a moving clip can update with its geometry. A content child inside a fixed clip can use
+`setPositionOffset` as its table translation. The emitter retains one viewport of rows in each
+direction around the reference position and rebuilds when scroll leaves that range. If a scroll
+subtree has independently animated descendants, it retains the full subtree so the children can move
+into view. The runtime's layout, ink bounds and hit tests continue to use the current CPU paint
+geometry.
+
+Follow-ups include UV and animation-frame swaps, nine-slice resize, and independent text-effect
+colors. See [drawer storage and upload behavior](host.md#drawing-and-uploads).
+
 ## 7. Editor
 
 A full visual editor: a desktop app on Linux first. **Stack (decided): a native Zig app using Dear ImGui (docking

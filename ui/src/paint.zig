@@ -1,5 +1,6 @@
 //! Geometry shared by subtree ink, display-list emission, and hit testing.
 const std = @import("std");
+const schema = @import("schema.zig");
 const draw = @import("draw.zig");
 const layout = @import("layout.zig");
 const tree = @import("tree.zig");
@@ -15,8 +16,12 @@ pub const Paint = struct {
     yx: f64 = 0,
     border: f64 = 1,
     rotated: bool = false,
+    tint: draw.Color = .white,
 
-    pub fn compose(parent: Paint, n: *const Node, rtl: bool) Paint {
+    pub fn compose(ancestor: Paint, n: *const Node, rtl: bool) Paint {
+        var parent = ancestor;
+        if (!schema.equal(n.paint.tint, draw.Color.white))
+            parent.tint = ancestor.tint.multiply(n.paint.tint);
         const p = n.paint;
         const dx = @as(f64, p.dx) + n.position_offset[0];
         const dy = @as(f64, p.dy) + n.position_offset[1];
@@ -53,6 +58,7 @@ pub const Paint = struct {
                 .dy = parent.yx * tx + parent.sy * ty + parent.dy,
                 .border = parent.border * @min(@as(f64, p.sx), p.sy),
                 .rotated = true,
+                .tint = parent.tint,
             };
         }
         const pivot_x = @as(f64, n.rect.x) + @as(f64, p.px) * n.rect.w;
@@ -63,6 +69,7 @@ pub const Paint = struct {
             .dx = parent.dx + parent.sx * (pivot_x * (1 - @as(f64, p.sx)) + dx),
             .dy = parent.dy + parent.sy * (pivot_y * (1 - @as(f64, p.sy)) + dy),
             .border = parent.border * @min(@as(f64, p.sx), p.sy),
+            .tint = parent.tint,
         };
     }
 

@@ -23,11 +23,14 @@ pub const Runner = struct {
     scene: workload.Scene,
     drawer: gpu.Drawer,
     panel: ?Panel,
+    kit_texture: ?gpu.Texture = null,
+    paint_table: bool = true,
     mode: ui.text_api.GlyphMode,
     device_name: []const u8,
     phase: Phase = .fill,
     cache_geometry: bool = true,
     geometry_revision: u64 = 0,
+    scroll_glyphs: usize = 0,
     profile_drawer: bool = false,
     history: [512]Timed = undefined,
     head: usize = 0,
@@ -62,6 +65,9 @@ pub const Runner = struct {
         errdefer r.scene.deinit();
         r.drawer = try .init(r.drawer_count.allocator(), device, .{});
         errdefer r.drawer.deinit();
+        const pixels = workload.kitPixels();
+        r.kit_texture = try r.drawer.loadRgba(&pixels, workload.kit_size, workload.kit_size, workload.kit_size * 4);
+        errdefer r.drawer.releaseTexture(r.kit_texture.?);
         switch (panel_config) {
             .none => {},
             .desktop => r.panel = try .init(a, &r.engine, fonts, mode, null),
@@ -71,6 +77,7 @@ pub const Runner = struct {
 
     pub fn deinit(r: *Runner) void {
         if (r.panel) |*panel| panel.deinit();
+        r.drawer.releaseTexture(r.kit_texture.?);
         r.drawer.deinit();
         r.scene.deinit();
         r.engine.deinit();
@@ -78,6 +85,7 @@ pub const Runner = struct {
 
     pub fn start(r: *Runner, phase: Phase) !void {
         try r.scene.reset(phase);
+        if (r.phase != phase) r.geometry_revision +%= 1;
         r.phase = phase;
         r.clearHistory();
         r.latest = null;
@@ -105,17 +113,23 @@ pub const Runner = struct {
         r.timer.calls = 0;
         const start_ns = metrics.cpuTime();
         if (index) |frame_index| try r.scene.update(r.phase, frame_index);
-        const screen = &r.scene.screen;
+        const screen = r.scene.activeScreen(r.phase);
+        const rebuilds = screen.cache.rebuilds;
+        const patches = screen.cache.patches;
+        const margins = screen.cache.margin_rebuilds;
         _ = try ui.layout.ensure(&screen.runtime, screen.view);
         const layout_ns = metrics.cpuTime();
         const shape_in_layout = r.timer.ns;
-        const display = try screen.cache.get(&screen.runtime);
+        const display = try screen.cache.getPaint(&screen.runtime, r.paint_table and r.phase.usesPaint());
         if (display.changed) r.geometry_revision +%= 1;
         const commands = display.list.commands;
         const emit_ns = metrics.cpuTime();
         const layers = [_]gpu.Layer{
             .{ .ui = .{
                 .commands = commands,
+                .paint_table = display.list.paint_table,
+                .textures = if (r.phase == .scroll) (&r.kit_texture)[0..1] else &.{},
+                .canvas_scale = screen.runtime.scale,
                 .revision = if (r.cache_geometry) r.geometry_revision else null,
             } },
             .{ .world = if (r.panel) |*panel| &.{panel.backdrop} else &.{} },
@@ -154,6 +168,10 @@ pub const Runner = struct {
         var allocs = allocationDelta(before, after);
         metrics.addAllocations(&allocs, r.deferred_allocations);
         r.deferred_allocations = @splat(.{});
+        if (r.phase == .scroll and display.changed) {
+            r.scroll_glyphs = 0;
+            for (commands) |*command| r.scroll_glyphs += @intFromBool(command.* == .glyph);
+        }
         const sample: metrics.Sample = .{
             .presented_at = presented_at,
             .times = .{
@@ -165,7 +183,12 @@ pub const Runner = struct {
                 .snapshot = snapshot_ns,
                 .gpu = profile.times,
             },
-            .glyphs = commands.len, // This screen emits only glyph commands.
+            .glyphs = if (r.phase == .scroll) r.scroll_glyphs else commands.len,
+            .vertex_bytes = stats.vertex_upload_bytes,
+            .paint_bytes = stats.paint_upload_bytes,
+            .rebuilds = @intCast(screen.cache.rebuilds - rebuilds),
+            .patches = @intCast(screen.cache.patches - patches),
+            .margin_rebuilds = @intCast(screen.cache.margin_rebuilds - margins),
             .draw_calls = stats.draws,
             .shape_calls = r.timer.calls,
             .uploads = uploads.count,

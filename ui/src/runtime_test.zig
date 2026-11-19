@@ -1997,3 +1997,145 @@ test "physical sprite DPI sizes source regions, preserves aspect and scales bord
     const expected: f32 = @floatCast(30 * @as(f64, tiny_percent) / 100 * 72 / tiny_dpi);
     try testing.expectApproxEqRel(expected, screen.runtime.nodes[screen.runtime.slot(texture).?].rect.w, 1e-6);
 }
+
+test "paint table reuses the bytes of nested geometry and falls back for moving scissors" {
+    const draw = @import("draw.zig");
+    const model: uib.Model = .{
+        .textures = textures,
+        .documents = &.{doc("Screen", .screen, 0)},
+        .nodes = &.{
+            .{ .end = 6, .component = null, .local = .{ .name = "Root" } },
+            .{ .end = 4, .component = null, .local = .{ .name = "Panel", .dynamic = .{ .transform = true } } },
+            .{ .end = 3, .component = null, .local = .{ .name = "Icon", .sprite = .{ .tex = "art.png" }, .size = px(10, 10) } },
+            .{ .end = 4, .component = null, .local = .{ .name = "Tint", .sprite = .{ .tex = "art.png" }, .size = px(5, 5) } },
+            .{ .end = 6, .component = null, .local = .{ .name = "ClippingPanel", .clip = true, .size = px(30, 30) } },
+            .{ .end = 6, .component = null, .local = .{ .name = "Clipped", .sprite = .{ .tex = "art.png" }, .size = px(10, 10) } },
+        },
+    };
+    var allocator = testing.FailingAllocator.init(a, .{});
+    var t = try tree.Tree.init(allocator.allocator(), model, "Screen", null);
+    defer t.deinit();
+    var cache = emit.Cache.init(allocator.allocator());
+    defer cache.deinit();
+    try t.setDynamicPaint(3, .{ .color = true });
+    try t.setDynamicPaint(4, .{ .transform = true });
+    _ = try layout.ensure(&t, view);
+    const first = (try cache.getPaint(&t, true)).list;
+    try testing.expectEqual(@as(usize, 3), first.paint_table.len);
+    try testing.expectEqual(@as(u16, 1), first.commands[0].quad.paint_slot);
+    try testing.expectEqual(@as(u16, 2), first.commands[1].quad.paint_slot);
+    try testing.expectEqual(@as(u16, 0), first.commands[3].quad.paint_slot);
+    const bytes = try a.dupe(u8, std.mem.sliceAsBytes(first.commands));
+    defer a.free(bytes);
+    const allocated = allocator.allocated_bytes;
+    for (2..66) |i| {
+        const x: f32 = @floatFromInt(i);
+        try t.setPaintTransform(1, .{ .dx = x + 0.25, .tint = .{ .r = 255, .g = 255, .b = 255, .a = 128 } });
+        try t.setPaintTransform(3, .{ .dx = 4, .tint = .{ .r = 96, .g = 255, .b = 255, .a = 128 } });
+        try testing.expect(!try layout.ensure(&t, view));
+        const next = try cache.getPaint(&t, true);
+        try testing.expect(!next.changed);
+        try testing.expectEqualSlices(u8, bytes, std.mem.sliceAsBytes(next.list.commands));
+        try testing.expectEqual(x, next.list.paint_table[1].x[2]);
+        try testing.expectEqual(x + 4, next.list.paint_table[2].x[2]);
+        try testing.expectApproxEqAbs(@as(f32, 64.0 / 255.0), next.list.paint_table[2].color[3], 0.00001);
+    }
+    try testing.expectEqual(allocated, allocator.allocated_bytes);
+    try t.setPaintTransform(4, .{ .dx = 7 });
+    _ = try layout.ensure(&t, view);
+    const moved = try cache.getPaint(&t, true);
+    try testing.expect(moved.changed);
+    try testing.expectEqual(@as(f32, 7), moved.list.commands[2].scissor_push.x);
+    const cpu = (try cache.get(&t)).list;
+    try testing.expectEqual(@as(usize, 0), cpu.paint_table.len);
+    try testing.expectEqual(draw.Color{ .r = 96, .g = 255, .b = 255, .a = 64 }, cpu.commands[1].quad.tint);
+}
+
+test "paint table scroll emits a guard band and rebuilds when it runs out" {
+    const model: uib.Model = .{
+        .textures = textures,
+        .documents = &.{doc("Screen", .screen, 0)},
+        .nodes = &.{
+            .{ .end = 5, .component = null, .local = .{ .name = "Root", .size = px(100, 20), .clip = true } },
+            .{ .end = 5, .component = null, .local = .{ .name = "Content", .size = px(100, 100) } },
+            .{ .end = 3, .component = null, .local = .{ .name = "First", .sprite = .{ .tex = "art.png" }, .size = px(8, 8) } },
+            .{ .end = 4, .component = null, .local = .{ .name = "Next", .sprite = .{ .tex = "art.png" }, .size = px(8, 8), .offset = .{ 0, 24 } } },
+            .{ .end = 5, .component = null, .local = .{ .name = "Far", .sprite = .{ .tex = "art.png" }, .size = px(8, 8), .offset = .{ 0, 64 } } },
+        },
+    };
+    var t = try tree.Tree.init(a, model, "Screen", null);
+    defer t.deinit();
+    var cache = emit.Cache.init(a);
+    defer cache.deinit();
+    try t.setPositionOffset(1, .{ 0, -1 });
+    _ = try layout.ensure(&t, view);
+    const first = try cache.getPaint(&t, true);
+    try testing.expectEqual(@as(usize, 4), first.list.commands.len);
+    try testing.expectEqual(@as(f32, 23), first.list.commands[2].quad.dst.y);
+    try t.setPositionOffset(1, .{ 0, -7 });
+    _ = try layout.ensure(&t, view);
+    const inside = try cache.getPaint(&t, true);
+    try testing.expect(!inside.changed);
+    try testing.expectEqual(@as(f32, -6), inside.list.paint_table[1].y[2]);
+    try testing.expectEqual(@as(?tree.Id, 3), hit.hitTest(&t, 3, 18, null));
+    try t.setPositionOffset(1, .{ 0, -55 });
+    _ = try layout.ensure(&t, view);
+    const outside = try cache.getPaint(&t, true);
+    try testing.expect(outside.changed);
+    try testing.expectEqual(@as(u64, 1), cache.margin_rebuilds);
+    try testing.expectEqual(@as(usize, 3), outside.list.commands.len);
+    try testing.expectEqual(@as(f32, 9), outside.list.commands[1].quad.dst.y);
+}
+
+test "a dynamic hint on an authored instance survives bake and instantiation" {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var diag: zon.Diagnostics = .{ .arena = arena.allocator() };
+    const part = try zon.parse(a, "Part.ui.zon",
+        \\.{ .kind = .component, .name = "Part", .root = .{ .name = "Part" } }
+    , &diag);
+    const screen = try zon.parse(a, "Screen.ui.zon",
+        \\.{ .kind = .screen, .name = "Screen", .root = .{
+        \\    .name = "Root",
+        \\    .children = .{ .{ .name = "Instance", .instance = "Part", .dynamic = .{ .color = true } } },
+        \\} }
+    , &diag);
+    const model = try bake.build(a, &diag, testing.io, std.Io.Dir.cwd(), &.{
+        .{ .path = "Part.ui.zon", .document = part },
+        .{ .path = "Screen.ui.zon", .document = screen },
+    }, .{});
+    const bytes = try uib.write(a, model);
+    defer a.free(bytes);
+    var t = try tree.Tree.init(a, try uib.read(a, arena.allocator(), bytes), "Screen", null);
+    defer t.deinit();
+    const index = t.find("Instance").?;
+    try testing.expect(t.nodes[index].p.dynamic.color);
+}
+
+test "scaling a snapped dynamic quad recovers collapsed edges" {
+    const model: uib.Model = .{
+        .textures = textures,
+        .documents = &.{doc("Screen", .screen, 0)},
+        .nodes = &.{
+            .{ .end = 2, .component = null, .local = .{ .name = "Root" } },
+            .{ .end = 2, .component = null, .local = .{
+                .name = "Line",
+                .dynamic = .{ .transform = true },
+                .sprite = .{ .tex = "art.png" },
+                .size = px(0.4, 10),
+            } },
+        },
+    };
+    var t = try tree.Tree.init(a, model, "Screen", null);
+    defer t.deinit();
+    var cache = emit.Cache.init(a);
+    defer cache.deinit();
+    _ = try layout.ensure(&t, view);
+    const first = try cache.getPaint(&t, true);
+    try testing.expectEqual(@as(f32, 0), first.list.commands[0].quad.dst.w);
+    try t.setPaintTransform(1, .{ .sx = 10, .px = 0 });
+    _ = try layout.ensure(&t, view);
+    const scaled = try cache.getPaint(&t, true);
+    try testing.expect(scaled.changed);
+    try testing.expectEqual(@as(f32, 4), scaled.list.commands[0].quad.dst.w);
+}

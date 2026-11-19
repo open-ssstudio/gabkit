@@ -7,7 +7,7 @@ const Allocator = std.mem.Allocator;
 pub const magic = "GKUI";
 const scaler_version: u16 = 5;
 /// Latest supported version. wireVersion chooses the lowest version that can represent the model.
-pub const version: u16 = scaler_version;
+pub const version: u16 = 6;
 const letterbox_version: u16 = 4;
 const letterbox_schema_id: u64 = 0xfd3b53c3ff3fc2ff;
 const text = @import("gk_ui_text_api");
@@ -161,7 +161,7 @@ fn encodeValue(w: anytype, v: anytype) Encoder.Error!void {
             inline for (info.field_names) |field| {
                 if ((T != schema.Node or !skipNodeField(field)) and
                     (T != Model or !std.mem.eql(u8, field, "rich_catalog")) and
-                    (!v5Field(T, field) or w.wire_version >= scaler_version)) try encodeValue(w, @field(v, field));
+                    w.wire_version >= fieldVersion(T, field)) try encodeValue(w, @field(v, field));
             }
         },
         .@"union" => switch (v) {
@@ -194,9 +194,11 @@ const DecodedSize = struct {
     }
 };
 
-fn v5Field(comptime T: type, comptime name: []const u8) bool {
-    return (T == Document and std.mem.eql(u8, name, "scaler")) or
-        (T == schema.Node and std.mem.eql(u8, name, "ignore_safe_area"));
+fn fieldVersion(comptime T: type, comptime name: []const u8) u16 {
+    if (T == schema.Node and std.mem.eql(u8, name, "dynamic")) return 6;
+    if ((T == Document and std.mem.eql(u8, name, "scaler")) or
+        (T == schema.Node and std.mem.eql(u8, name, "ignore_safe_area"))) return scaler_version;
+    return 1;
 }
 
 fn skipNodeField(comptime name: []const u8) bool {
@@ -221,7 +223,7 @@ fn signature(comptime T: type, comptime wire_version: u16) []const u8 {
             for (info.field_names, info.field_types) |name, Field| {
                 if ((T != schema.Node or !skipNodeField(name)) and
                     (T != Model or !std.mem.eql(u8, name, "rich_catalog")) and
-                    (wire_version >= scaler_version or !v5Field(T, name)))
+                    wire_version >= fieldVersion(T, name))
                     fields = fields ++ name ++ ":" ++ signature(Field, wire_version);
             }
             break :blk fields ++ "}";
@@ -249,6 +251,7 @@ fn schemaId(comptime wire_version: u16) u64 {
 }
 
 const schema_id = schemaId(version);
+const scaler_schema_id = schemaId(scaler_version);
 comptime {
     if (schemaId(letterbox_version) != letterbox_schema_id)
         @compileError("GKUI v4 schema changed");
@@ -268,7 +271,7 @@ fn minimumSize(comptime T: type, comptime wire_version: u16) comptime_int {
                 if (T == schema.Node and (skipNodeField(name) or
                     (wire_version < 4 and std.mem.eql(u8, name, "rotation")))) continue;
                 if (T == schema.Text and wire_version < 3 and std.mem.eql(u8, name, "shrink")) continue;
-                if (wire_version < scaler_version and v5Field(T, name)) continue;
+                if (wire_version < fieldVersion(T, name)) continue;
                 bytes += minimumSize(Field, wire_version);
             }
             break :blk bytes;
@@ -283,18 +286,19 @@ fn minimumSize(comptime T: type, comptime wire_version: u16) comptime_int {
 }
 
 fn wireVersion(model: Model) u16 {
+    for (model.nodes) |node| if (node.local.dynamic.enabled()) return version;
     for (model.documents) |doc| {
-        if (doc.scaler != .letterbox) return version;
-        for (doc.exposes) |exposure| if (exposure.prop == .ignore_safe_area) return version;
+        if (doc.scaler != .letterbox) return scaler_version;
+        for (doc.exposes) |exposure| if (exposure.prop == .ignore_safe_area) return scaler_version;
         for (doc.states) |category| for (category.states) |state| {
-            for (state.set) |patch| if (patch.prop == .ignore_safe_area) return version;
-            for (state.reset) |reset| if (reset.prop == .ignore_safe_area) return version;
+            for (state.set) |patch| if (patch.prop == .ignore_safe_area) return scaler_version;
+            for (state.reset) |reset| if (reset.prop == .ignore_safe_area) return scaler_version;
         };
     }
     for (model.nodes) |node| {
         if (node.local.ignore_safe_area or node.local.authored_defaults & schema.propertyBit(.ignore_safe_area) != 0)
-            return version;
-        for (node.local.overrides) |patch| if (patch.prop == .ignore_safe_area) return version;
+            return scaler_version;
+        for (node.local.overrides) |patch| if (patch.prop == .ignore_safe_area) return scaler_version;
     }
     return letterbox_version;
 }
@@ -321,7 +325,11 @@ pub fn write(gpa: Allocator, model: Model) Encoder.Error![]align(8) u8 {
     put(u16, bytes, 6, header_size);
     put(u32, bytes, 16, @intCast(size));
     put(u32, bytes, 20, @intCast(pool_off));
-    put(u64, bytes, 24, if (wire_version == letterbox_version) letterbox_schema_id else schema_id);
+    put(u64, bytes, 24, switch (wire_version) {
+        letterbox_version => letterbox_schema_id,
+        scaler_version => scaler_schema_id,
+        else => schema_id,
+    });
     @memcpy(bytes[header_size..pool_off], w.bytes.items);
     @memcpy(bytes[pool_off..], w.pool.items);
     put(u64, bytes, 8, Hash.hash(0, bytes[16..]));
@@ -476,6 +484,7 @@ const Decoder = struct {
                     1, 2 => comptime minimumSize(info.child, 2),
                     3 => comptime minimumSize(info.child, 3),
                     4 => comptime minimumSize(info.child, 4),
+                    5 => comptime minimumSize(info.child, scaler_version),
                     else => comptime minimumSize(info.child, version),
                 };
                 if (n > (r.records.len - r.pos) / minimum) return error.BadUiBinary;
@@ -492,8 +501,8 @@ const Decoder = struct {
                         if (r.wire_version < 4) 0 else try r.value(Field)
                     else if (comptime T == schema.Text and std.mem.eql(u8, field, "shrink"))
                         if (r.wire_version < 3) null else try r.value(Field)
-                    else if (comptime v5Field(T, field))
-                        if (r.wire_version < scaler_version)
+                    else if (comptime fieldVersion(T, field) > 1)
+                        if (r.wire_version < comptime fieldVersion(T, field))
                             info.field_attrs[std.meta.fieldIndex(T, field).?].defaultValue(Field).?
                         else
                             try r.value(Field)
@@ -564,6 +573,7 @@ fn decode(gpa: Allocator, arena: Allocator, bytes: []const u8, owned: ?*WireOwne
         2 => 0x9bd39271b17f4dc3,
         3 => 0xe220aee60a552ff2,
         letterbox_version => letterbox_schema_id,
+        scaler_version => scaler_schema_id,
         version => schema_id,
         else => return error.BadUiBinary,
     };
@@ -726,6 +736,7 @@ pub fn validateNode(n: schema.Node, inherits: bool, texture: ?Texture, wire: ?Wi
         var local = n;
         local.overrides = &.{};
         local.state = &.{};
+        local.dynamic = .{};
         if (!schema.equal(local, schema.Node{ .name = n.name, .mount = n.mount }))
             try report.emit("overrides", null, "inherited properties must be assigned through overrides");
     } else if (n.overrides.len != 0) try report.emit("overrides", null, "requires an instance or extended root");
@@ -1982,7 +1993,7 @@ test "v5 round trips scalers and default letterbox still emits v4" {
         docs[1].scaler = scaler;
         const bytes = try write(a, model);
         defer a.free(bytes);
-        try std.testing.expectEqual(version, get(u16, bytes, 4));
+        try std.testing.expectEqual(scaler_version, get(u16, bytes, 4));
         try std.testing.expectEqualDeep(model, try read(a, arena.allocator(), bytes));
     }
     docs[1].scaler = .{ .constant_pixel_size = .{ .scale_factor = 0 } };
@@ -2233,4 +2244,18 @@ test "rich style and FX references require their bake-time catalog at load" {
             try std.testing.expectError(error.BadUiBinary, read(a, scratch, bytes));
         }
     }
+}
+
+test "v6 persists a dynamic paint hint through the baked model" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var model = testFixture();
+    const nodes = try arena.allocator().dupe(Node, model.nodes);
+    nodes[0].local.dynamic = .{ .transform = true, .color = true };
+    model.nodes = nodes;
+    const bytes = try write(a, model);
+    defer a.free(bytes);
+    try std.testing.expectEqual(@as(u16, 6), get(u16, bytes, 4));
+    try std.testing.expectEqualDeep(model, try read(a, arena.allocator(), bytes));
 }

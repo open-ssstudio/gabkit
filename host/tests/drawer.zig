@@ -189,6 +189,7 @@ test "renderer retries owned uploads and redraws changing UI without warm alloca
     try checkWarmShapedFrames(device, &target);
     try checkOffscreenTexture(device, &target);
     try checkOffscreenAlpha(&drawer, &target);
+    try checkPaintLayers(&drawer, &target, &drawer_counts);
 }
 
 fn checkCachedPrefix(drawer: *gpu.Drawer, target: *gpu.Offscreen) !void {
@@ -220,6 +221,45 @@ fn checkCachedPrefix(drawer: *gpu.Drawer, target: *gpu.Offscreen) !void {
     var uncached: [cached.len]u8 = undefined;
     try target.readRgba(&uncached);
     try std.testing.expectEqualSlices(u8, &uncached, &cached);
+}
+
+fn checkPaintLayers(drawer: *gpu.Drawer, target: *gpu.Offscreen, counter: *const std.testing.FailingAllocator) !void {
+    const commands = [_]ui.draw.Command{.{ .solid = .{
+        .dst = .{ .x = 0, .y = 0, .w = 4, .h = 4 },
+        .tint = .white,
+        .paint_slot = 1,
+    } }};
+    var head = [_]ui.draw.PaintEntry{ .{}, .{ .color = .{ 1, 0, 0, 1 } } };
+    const suffix = [_]ui.draw.PaintEntry{ .{}, .{ .x = .{ 1, 0, 8, 1 }, .color = .{ 0, 1, 0, 1 } } };
+    var layers = [_]gpu.Layer{
+        .{ .ui = .{ .commands = &commands, .paint_table = &head, .revision = 1 } },
+        .{ .ui = .{ .commands = &commands, .paint_table = &suffix } },
+    };
+    var pixels: [32 * 32 * 4]u8 = undefined;
+    for (0..6) |_| {
+        _ = try drawer.render(target.*, .{ .layers = &layers });
+        try target.readRgba(&pixels);
+    }
+    const drawer_bytes = counter.allocated_bytes;
+    const sdl_calls = Memory.calls.load(.monotonic);
+    for (0..64) |frame| {
+        const x = frame % 4;
+        head[1].x[2] = @floatFromInt(x);
+        const stats = try drawer.render(target.*, .{ .layers = &layers });
+        try std.testing.expectEqual(3 * @sizeOf(ui.draw.PaintEntry), stats.paint_upload_bytes);
+        try std.testing.expectEqual(@as(usize, 4 * 80), stats.vertex_upload_bytes);
+        try target.readRgba(&pixels);
+        try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255 }, pixels[x * 4 ..][0..4]);
+        try std.testing.expectEqualSlices(u8, &.{ 0, 255, 0, 255 }, pixels[8 * 4 ..][0..4]);
+    }
+    const table_only = try drawer.render(target.*, .{ .layers = layers[0..1] });
+    try std.testing.expectEqual(@as(usize, 0), table_only.vertex_upload_bytes);
+    try std.testing.expectEqual(2 * @sizeOf(ui.draw.PaintEntry), table_only.paint_upload_bytes);
+    try std.testing.expectEqual(drawer_bytes, counter.allocated_bytes);
+    try std.testing.expectEqual(sdl_calls, Memory.calls.load(.monotonic));
+
+    layers[0].ui.paint_table = &.{};
+    try std.testing.expectError(error.BadPaintSlot, drawer.render(target.*, .{ .layers = &layers }));
 }
 
 fn checkWarmShapedFrames(device: gpu.Device, target: *gpu.Offscreen) !void {

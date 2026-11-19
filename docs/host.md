@@ -234,6 +234,17 @@ Texture, scissor and paint order are preserved. Default and Forge settings both 
 of host-visible GPU transfer capacity (7.5 MiB vertex staging plus 8 MiB atlas staging). This
 excludes the CPU queue, assets and readback.
 
+For a [paint table](ui-stack.md#paint-tables), pass `display.list.paint_table` into
+`UiLayer.paint_table`. The drawer remaps local slots into one read-only vertex storage buffer per
+fenced frame slot. This uses one Vulkan 1.1 storage-buffer binding and supports 65,535 dynamic slots
+plus identity at slot zero (48 bytes each, 3 MiB maximum per table). A storage buffer keeps the
+table within Vulkan's guaranteed buffer range without relying on large uniform arrays. Each vertex
+packs its u16 slot in the high half of the atlas-layer or sprite-mode word. The vertex stride stays
+80 bytes. Identity vertices bypass the lookup. Paint tables copy independently of the cached vertex
+prefix, so a warm first layer can submit only its table. `Stats.vertex_upload_bytes` and
+`Stats.paint_upload_bytes` report the two transfers. CPU and GPU capacity grow at frame boundaries
+and the three GPU slots reuse their allocations after their fences signal.
+
 The host GPU test warms a shared shaped engine and redraws four screens interleaved with world
 sprites for 64 measured frames, including scrolling and text changes. It checks UI, text engine and
 drawer allocations, and counts SDL allocation calls and requested bytes through `SDL_SetMemoryFunctions`. The test also checks atlas upload retries and
@@ -359,6 +370,14 @@ glyphs, layout calls, draws and atlas upload counts, bytes and pages against tho
 separate overlay shows the measured frame's counts, rolling one-second median and p95, and
 allocations since warm-up. Allocation counters cover GabKit's Zig allocators and SDL memory calls.
 
+Use `zig build text-stress -- --bench --paint --standard` for Scroll, Slide, Fade, and Tint only.
+Scroll runs through a 200-row list with a kit-item sprite and text per row. Slide moves the text panel
+and Fade and Tint update its inherited RGBA. Add `--no-paint-table` for the matched CPU path with
+geometry caching still enabled. The benchmark reports vertex and paint bytes per frame, draw counts,
+rebuilds, patches, and scroll margin exits. `--parity DIR` writes matched CPU and table snapshots
+and checks whole-pixel cases before reporting fractional pixel differences. See the
+[RTX 3060 and lavapipe measurements](paint-table-benchmark.md).
+
 ```sh
 zig build example -- <resss02.uib> <asset-base> <font-asset-root> [screenshot.png]
 zig build shot -- <resss02.uib> Forge 1080 2160 forge.png <font-asset-root> --assets <asset-base>
@@ -481,7 +500,7 @@ Android App Bundle (AAB) support is deferred.
 Run `zig build text-stress-apk` from `host/tests/consumer` to build the debug-signed ReleaseFast
 `zig-out/dev.gabkit.textstress.apk` for arm64-v8a and x86_64. The portrait app uses the desktop stress
 scene on a 1080 × 2160 reference canvas and loads four Liberation Mono 2.1.5 faces from APK assets.
-It runs all four phases for standard and dense SDF, then standard and dense bitmap, and repeats.
+It runs all eight phases for standard and dense SDF, then standard and dense bitmap, and repeats.
 Each phase runs for eight active seconds after warm-up, with tap advancing and Back quitting.
 The rich-text phase prewarms 480 deterministic updates and replays those inputs. The statistics panel
 shows the device model, SDL GPU name, and FPS calculated from timestamps after successful vsynced
@@ -502,6 +521,10 @@ sizes. Allocation calls and requested bytes count malloc, calloc and realloc cal
 track successful allocations after frees and reallocations since hook installation in the native
 app's pre-init. Early SDL JNI startup allocations predate that hook. Vulkan
 driver, JNI and other libc allocations can contribute to process memory separately.
+
+Set `debug.gabkit.textstress.mode` to `scroll`, `slide`, `fade`, or `tint` to repeat that phase using
+standard SDF. Append `-cpu` (for example, `scroll-cpu`) for the matching CPU path. Restart the app
+after changing the property.
 
 Set the debug property before launching the app to run a ten-minute soak.
 

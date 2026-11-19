@@ -72,6 +72,8 @@ const Game = struct {
     previous_present: ?u64 = null,
     elapsed: u64 = 0,
     soak: bool = false,
+    selected: ?workload.Phase = null,
+    paint_table: bool = true,
     soak_next: u64 = 0,
     phase_calls: metrics.Memory.StageCalls = .initFill(0),
     pixels: ?[2]f32 = null,
@@ -94,7 +96,17 @@ const Game = struct {
         g.model_len = @intCast(@max(0, __system_property_get("ro.product.model", &g.model)));
         var mode: [92]u8 = undefined;
         const len = __system_property_get("debug.gabkit.textstress.mode", &mode);
-        g.soak = len == 4 and std.mem.eql(u8, mode[0..4], "soak");
+        const value = mode[0..@intCast(@max(0, len))];
+        g.soak = std.mem.eql(u8, value, "soak");
+        var name = value;
+        if (std.mem.endsWith(u8, value, "-cpu")) {
+            g.paint_table = false;
+            name = value[0 .. value.len - "-cpu".len];
+        }
+        if (std.meta.stringToEnum(workload.Phase, name)) |phase| {
+            g.selected = phase;
+            g.phase = @backingInt(phase);
+        }
         if (g.soak) log("Soak Fill / standard / sdf for 600 active seconds after warm-up");
         for (font_paths, &g.fonts.files, &g.font_assets) |path, *file, *asset| {
             file.* = .{ .path = path };
@@ -118,6 +130,7 @@ const Game = struct {
         try g.runner.init(allocator, .failing, ctx.device, &g.fonts, pair.preset, pair.mode, 25, .{ .mobile = .{ .model = model, .assets = &g.font_assets } });
         g.runner_ready = true;
         g.runner.profile_drawer = !g.soak;
+        g.runner.paint_table = g.paint_table;
         g.pixels = null;
         try g.startPhase();
     }
@@ -126,9 +139,9 @@ const Game = struct {
         const phase = phases[g.phase];
         try g.runner.start(phase);
         g.warm_left = switch (phase) {
-            .fill, .colour => 60,
+            .fill, .colour, .rainbow, .slide, .fade, .tint => 60,
+            .scroll => workload.phase_frames,
             .rich_text => rich_frames,
-            .rainbow => 60,
         };
         g.prime = false;
         g.update_index = 0;
@@ -167,9 +180,10 @@ const Game = struct {
             try g.advance(ctx);
         }
 
-        const view = ctx.metrics.apply(&g.runner.scene.screen.runtime);
+        const screen = g.runner.scene.activeScreen(g.runner.phase);
+        const view = ctx.metrics.apply(&screen.runtime);
         const panel = &g.runner.panel.?;
-        g.runner.scene.screen.view = view;
+        screen.view = view;
         panel.screen.view = ctx.metrics.apply(&panel.screen.runtime);
         if (g.pixels == null or !std.meta.eql(g.pixels.?, view.pixels)) {
             if (g.pixels != null) try g.startPhase();
@@ -245,8 +259,9 @@ const Game = struct {
     fn advance(g: *Game, ctx: *host.app.Context) !void {
         const pair = pairs[g.pair];
         var name_buf: [64]u8 = undefined;
-        const name = try std.fmt.bufPrint(&name_buf, "{s} / {s} / {s}", .{
-            phases[g.phase].name(), @tagName(pair.preset), @tagName(pair.mode),
+        const name = try std.fmt.bufPrint(&name_buf, "{s} / {s} / {s}{s}", .{
+            phases[g.phase].name(),                                                                @tagName(pair.preset), @tagName(pair.mode),
+            if (g.runner.phase.usesPaint()) (if (g.paint_table) " / table" else " / CPU") else "",
         });
         var scratch: [g.timings.len]u64 = undefined;
         const q = metrics.summarize(g.timings[0..g.timing_count], &scratch);
@@ -258,8 +273,13 @@ const Game = struct {
             var writer = std.Io.Writer.fixed(&alloc_buf);
             try writer.print("{s} SDL calls by stage |", .{name});
             try metrics.Memory.formatStages(&writer, g.phase_calls);
+            if (g.runner.phase.usesPaint()) {
+                var paint_buf: [256]u8 = undefined;
+                log(try g.totals.formatPaint(&paint_buf, name));
+            }
             try logBuffered(&writer);
         }
+        if (g.selected != null) return g.startPhase();
         g.phase += 1;
         if (g.phase < phases.len) return g.startPhase();
 

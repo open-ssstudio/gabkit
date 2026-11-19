@@ -15,6 +15,11 @@ cd shaders
 for source in quad.vert sprite.frag sprite-straight.frag glyph.frag; do
   "$work/glslang/StandAlone/glslang" --target-env vulkan1.0 -V "$source" -o "$source.spv"
   "$work/cross/spirv-cross" "$source.spv" --msl --msl-version 20000 --msl-decoration-binding --output "$source.msl"
+  if [ "$source" = quad.vert ]; then
+    # SPIR-V has separate descriptor sets. SDL Metal puts storage after uniforms.
+    sed -i -E 's/(const device PaintTable\& [[:alnum:]_]+) \[\[buffer\(0\)\]\]/\1 [[buffer(1)]]/' "$source.msl"
+    grep -q 'PaintTable.*\[\[buffer(1)\]\]' "$source.msl"
+  fi
   sed -i '${/^$/d;}' "$source.msl"
   python3 ../scripts/shader-source-hash.py "$source"
 done
