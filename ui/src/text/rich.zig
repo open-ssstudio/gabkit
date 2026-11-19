@@ -1,5 +1,5 @@
 const std = @import("std");
-const api = @import("gk_ui_text_api");
+const api = @import("../text_api.zig");
 const Allocator = std.mem.Allocator;
 
 pub const object_character = "\u{fffc}";

@@ -202,43 +202,58 @@ fn checkWarmShapedFrames(device: gpu.Device, target: gpu.Offscreen) !void {
     const label = tree.find("Scroll/Label").?;
     const below: gpu.World = .{ .solid = .{ .dst = .{ .x = 30, .y = 30, .w = 2, .h = 2 }, .tint = .{ .r = 255, .g = 0, .b = 0, .a = 255 } } };
     const frames: usize = 64;
-    for (0..2) |phase| {
-        const ui_bytes = ui_counts.allocated_bytes;
-        const engine_bytes = engine_counts.allocated_bytes;
-        var uploads_seen: usize = 0;
-        const drawer_bytes = drawer_counts.allocated_bytes;
-        const sdl_bytes = Memory.bytes.load(.monotonic);
-        const sdl_calls = Memory.calls.load(.monotonic);
-        for (0..frames) |i| {
-            try tree.set(scroll, .y, if (i % 2 == 0) 1 else 2);
-            try tree.set(label, .text, .{ .literal = if (i % 2 == 0) "B" else "A" });
-            _ = try ui.layout.ensure(&tree, view);
-            const emitted = (try cache.get(&tree)).list;
-            const update = engine.takeUploads();
-            uploads_seen += update.len;
-            const stats = try drawer.render(target, .{
-                .below_ui = &.{below},
-                .ui_commands = emitted.commands,
-                .text = .{ .engine = engine, .uploads = update },
-            });
-            try std.testing.expectEqual(2, stats.quads);
-            try std.testing.expectEqual(2, stats.draws);
-        }
-        try drawer.wait();
-        if (phase == 0) {
-            try std.testing.expect(uploads_seen > 0);
-        } else {
-            try std.testing.expectEqual(0, uploads_seen);
-            const actual_engine_bytes = engine_counts.allocated_bytes - engine_bytes;
-            const actual_ui_bytes = ui_counts.allocated_bytes - ui_bytes;
-            const actual_drawer_bytes = drawer_counts.allocated_bytes - drawer_bytes;
-            const allocs = Memory.calls.load(.monotonic) - sdl_calls;
-            const bytes = Memory.bytes.load(.monotonic) - sdl_bytes;
-            std.debug.print("Shaped text and scroll, {d} measured frames: UI {d} B, text engine {d} B, drawer {d} B, SDL {d} allocation calls and {d} requested bytes\n", .{ frames, actual_ui_bytes, actual_engine_bytes, actual_drawer_bytes, allocs, bytes });
-            try std.testing.expectEqual(0, actual_ui_bytes);
-            try std.testing.expectEqual(0, actual_engine_bytes);
-            try std.testing.expectEqual(0, actual_drawer_bytes);
-            try std.testing.expectEqual(0, allocs);
+    for ([_]bool{ false, true }) |rich| {
+        for (0..2) |phase| {
+            const ui_bytes = ui_counts.allocated_bytes;
+            const engine_bytes = engine_counts.allocated_bytes;
+            var uploads_seen: usize = 0;
+            const drawer_bytes = drawer_counts.allocated_bytes;
+            const sdl_bytes = Memory.bytes.load(.monotonic);
+            const sdl_calls = Memory.calls.load(.monotonic);
+            for (0..frames) |i| {
+                try tree.set(scroll, .y, if (i % 2 == 0) 1 else 2);
+                if (rich) {
+                    const styles: []const ui.text_api.RichStyle = if (i % 2 == 0)
+                        &.{.{ .bold = true, .underline = true, .link = 1 }}
+                    else
+                        &.{.{ .italic = true, .underline = true, .link = 1, .tint = .{ 255, 192, 64, 255 } }};
+                    try tree.setRich(label, .{
+                        .text = if (i % 2 == 0) "B" else "A",
+                        .attrs = .{ .runs = &.{.{ .cp_start = 0, .cp_end = 1, .style_id = 0 }}, .styles = styles },
+                        .links = &.{"details"},
+                        .slots = &.{},
+                    });
+                } else {
+                    try tree.set(label, .text, .{ .literal = if (i % 2 == 0) "B" else "A" });
+                }
+                _ = try ui.layout.ensure(&tree, view);
+                const emitted = (try cache.get(&tree)).list;
+                const update = engine.takeUploads();
+                uploads_seen += update.len;
+                const stats = try drawer.render(target, .{
+                    .below_ui = &.{below},
+                    .ui_commands = emitted.commands,
+                    .text = .{ .engine = engine, .uploads = update },
+                });
+                try std.testing.expectEqual(if (rich) @as(usize, 3) else 2, stats.quads);
+                try std.testing.expectEqual(if (rich) @as(usize, 3) else 2, stats.draws);
+            }
+            try drawer.wait();
+            if (phase == 0) {
+                try std.testing.expect(uploads_seen > 0);
+            } else {
+                try std.testing.expectEqual(0, uploads_seen);
+                const actual_engine_bytes = engine_counts.allocated_bytes - engine_bytes;
+                const actual_ui_bytes = ui_counts.allocated_bytes - ui_bytes;
+                const actual_drawer_bytes = drawer_counts.allocated_bytes - drawer_bytes;
+                const allocs = Memory.calls.load(.monotonic) - sdl_calls;
+                const bytes = Memory.bytes.load(.monotonic) - sdl_bytes;
+                std.debug.print("{s} text and scroll, {d} measured frames: UI {d} B, text engine {d} B, drawer {d} B, SDL {d} allocation calls and {d} requested bytes\n", .{ if (rich) "Rich" else "Plain", frames, actual_ui_bytes, actual_engine_bytes, actual_drawer_bytes, allocs, bytes });
+                try std.testing.expectEqual(0, actual_ui_bytes);
+                try std.testing.expectEqual(0, actual_engine_bytes);
+                try std.testing.expectEqual(0, actual_drawer_bytes);
+                try std.testing.expectEqual(0, allocs);
+            }
         }
     }
 }

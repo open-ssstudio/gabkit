@@ -19,6 +19,7 @@ pub const Color = extern struct {
     }
 };
 
+pub const Solid = struct { dst: Rect, tint: Color };
 pub const Quad = struct { texture: TextureId, src: Rect, dst: Rect, tint: Color };
 pub const NineSlice = struct { texture: TextureId, src: Rect, dst: Rect, border: f32, dst_border: f32, tint: Color };
 
@@ -31,6 +32,9 @@ pub const Glyph = struct {
     /// Outline width is in canvas pixels.
     outline: ?Outline = null,
     shadow: ?struct { offset: [2]f32, color: Color } = null,
+    /// SDF weight in atlas texels and horizontal device-pixel shifts at the top and bottom edges.
+    sdf_bold: f32 = 0,
+    shear: [2]f32 = .{ 0, 0 },
     sdf_texels_per_canvas: f32 = 1,
     sdf_texels_per_device_pixel: f32 = 1,
 
@@ -39,6 +43,7 @@ pub const Glyph = struct {
 
 pub const Command = union(enum) {
     quad: Quad,
+    solid: Solid,
     nine_slice: NineSlice,
     glyph: Glyph,
     scissor_push: Rect,

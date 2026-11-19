@@ -70,7 +70,11 @@ Quads and nine-slices use the raylib backend's triangle order, point filtering b
 destination borders. Nested clips intersect and restore the enclosing clip. Batches share texture, pipeline,
 filter and clip without reordering commands. Bitmap glyphs point-sample single-channel coverage. SDF glyphs use
 bilinear sampling and the compositing math described in [the text contract](text.md). Outline and shadow lengths
-are interpreted in canvas pixels. Each glyph command supplies the atlas scales for effects and antialiasing.
+are interpreted in canvas pixels. Each glyph command supplies the atlas scales for effects and antialiasing. Rich glyph commands include
+the composited tint, top and bottom horizontal offsets for synthetic italic, and the SDF weight offset.
+Inline icons use regular texture quads and underline or strike use the white texture. When a text engine
+reports a uniform SDF raster em, the runtime uses it to keep adjacent glyphs of the same size and
+effects in one raylib batch.
 
 The drawer creates one R8 array per glyph mode on first use. Page IDs map to stable array layers, and
 a smaller bitmap page occupies the top left of its layer. The layer counts in the options are initial
@@ -90,8 +94,8 @@ zero to defer allocation of the default-size buffer until the first upload. Each
 the staging buffer and its region table. A large update can span batches, with a fence wait before
 reusing the buffer. The final batch can share the draw submission. Geometry grows at the frame
 boundary and uses bounded index chunks inside one render pass. It preserves texture, scissor and
-paint order. Default and Forge settings both reserve 15.125 MiB of host-visible GPU transfer capacity
-(7.125 MiB vertex staging plus 8 MiB atlas staging). This excludes the CPU queue, assets and readback.
+paint order. Default and Forge settings both reserve 15.5 MiB of host-visible GPU transfer capacity
+(7.5 MiB vertex staging plus 8 MiB atlas staging). This excludes the CPU queue, assets and readback.
 
 The host GPU test warms the shaped engine and redraws a scrolling tree with changing text for 64
 measured frames. It checks UI, text engine and drawer allocations, and counts SDL allocation calls

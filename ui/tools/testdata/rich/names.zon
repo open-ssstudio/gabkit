@@ -1,0 +1,6 @@
+.{
+    .icons = .{
+        .{ .name = "gem", .value = "gem.png" },
+        .{ .name = "tinted", .value = "gem.png", .inherit_tint = true },
+    },
+}

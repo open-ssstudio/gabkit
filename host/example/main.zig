@@ -24,9 +24,9 @@ pub fn main(init: std.process.Init) !void {
         if (args.len == 1) return;
         return error.InvalidArguments;
     }
-    const argv = try arena.allocSentinel(?[*:0]const u8, args.len, null);
-    for (args, argv) |arg, *ptr| ptr.* = arg.ptr;
-    const result = host.app.Callbacks(Game).run(@intCast(argv.len), @ptrCast(argv.ptr));
+    const argv = try arena.allocSentinel([*c]u8, args.len, null);
+    for (args, argv) |arg, *ptr| ptr.* = @constCast(arg.ptr);
+    const result = host.app.Callbacks(Game).run(@intCast(argv.len), argv.ptr);
     if (result != 0) std.process.exit(@intCast(result));
 }
 
