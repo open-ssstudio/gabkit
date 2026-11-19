@@ -709,3 +709,22 @@ test "ellipsizing a word keeps the internal space before the shortened part" {
     const expected_first_letter = engine.glyphs(reference.id)[1].dst.x;
     try t.expectApproxEqAbs(expected_first_letter, engine.glyphs(capped.id)[1].dst.x, 0.0001);
 }
+
+test "localized wire preserves source link IDs after reordering" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const imported = try text.rich_validate.importWire(
+        a,
+        "<link=one>One</link> <link=two>Two</link>",
+        "<link=two>Deux</link> <link=one>Un</link>",
+        .{},
+        null,
+    );
+    try t.expectEqual(0, imported.issues.len);
+    const wire = imported.wire.?;
+    const parsed = try text.rich_wire.decode(wire, try (try text.rich_wire.capacity(wire)).alloc(a));
+    try t.expectEqualStrings("one", parsed.links[0]);
+    try t.expectEqualStrings("two", parsed.links[1]);
+    try t.expectEqual(2, parsed.attrs.styles[parsed.attrs.runs[0].style_id].link);
+}

@@ -1,4 +1,4 @@
-# UI blob v1 (`GKUI`)
+# UI blob v2 (`GKUI`)
 
 GabKit UI uses one `*.ui.zon` per screen or component. `ui-bake` validates a project and writes one
 `*.uib`. Source of truth: `ui/src/schema.zig`, `zon.zig`, `bake.zig`, and `uib.zig`.
@@ -32,7 +32,10 @@ it can parse. See [UI stack §3](../ui-stack.md#3-source-format-uizon) for a com
   `.{ .fill = weight }`, `.{ .percent = amount }`, `.{ .parent = extra }`,
   `.{ .texture = amount }`, `.{ .aspect = multiplier }`, or `.{ .texture_aspect = multiplier }`.
   The additive `extra` values are signed canvas pixels. Text is a plain string or
-  `.{ .key = "catalog.key" }`. Use `null` to clear optional bounds, regions, font file references or outlines.
+  `.{ .key = "catalog.key" }`. Rich text uses `.{ .rich = "<b>markup</b>" }`, or
+  `.{ .rich_key = .{ .key = "catalog.key", .source = "<b>fallback</b>" } }`.
+  A rich localization key has one source string across declarations. The baker reports markup errors
+  at the byte offset in the decoded source string. Use `null` to clear optional bounds, regions, font file references or outlines.
 
 - An instance or extended root inherits its prototype's properties, children and categories. Set inherited
   properties through `overrides`. Additional children follow inherited children at the destination in
@@ -60,6 +63,12 @@ it can parse. See [UI stack §3](../ui-stack.md#3-source-format-uizon) for a com
   `outline` are patchable. `halign` and `valign` default to `.start`, `wrap` defaults to `.word`,
   `max_lines = 0` allows unlimited lines, and `line_height = 1` preserves the style's natural line height.
   `outline` carries a width in canvas pixels and an RGB byte triplet that defaults to black.
+- `ui-bake --rich-names names.zon` accepts `.icons` entries with a `.name` and a PNG path as `.value`,
+  relative to the bake directory. Icons occupy one em and align to the baseline. The entries are
+  registered in declaration order at the head of the project's texture table. The optional `.styles`
+  and `.fx` lists map names to numeric catalog IDs. For a generated font sidecar, rich style IDs must
+  be consecutive from zero. A custom host catalog must use the IDs supplied at bake. Named colors
+  use the project palette.
 - The Gum importer records the original project directory relative to its output directory and references
   existing assets there. It preserves component references and declared state assignments. With `--palette`,
   it emits matching colors as palette tokens. Pass the same palette to the baker. Gum-only
@@ -79,7 +88,7 @@ before graph validation. Both calls release the temporary validation allocations
 
 ```text
 0      [4]u8  magic "GKUI"
-4      u16    format_version = 1
+4      u16    format_version = 2
 6      u16    header_size = 32
 8      u64    content_hash     XxHash3-64 (seed 0) over bytes [16 .. total_size)
 16     u32    total_size       must equal byte length
@@ -116,15 +125,18 @@ str      := u32(pool_relative_offset) u32(byte_length)
   to preserve explicitly written default values on nodes with state selections. Changes to the
   published format's encoded order, tags, or types require a binary version change. The schema ID hashes
   a compile-time signature of encoded field names, types and order, and enum and union tags with their
-  numeric values. Additive and source texture sizes, imported stack and text measurement modes, and text
-  outlines and baked state defaults change this ID while v1 is still unreleased. A hash-valid blob with a different
-  schema ID returns `SchemaMismatch`.
+  numeric values. A hash-valid blob with a different schema ID returns `SchemaMismatch`. The
+  reader also accepts v1 with the schema ID from the release preceding rich text. The writer emits v2.
+- The text string union keeps v1 tags 0 (literal) and 1 (localization key) with a string payload.
+  Tag 4 holds an optional localization key followed by a u32 length, the raw
+  [GKRT record](rich-text.md), and zero padding to a multiple of four bytes. Tags 2 and 3 are source-only.
+  Decoded GKRT bytes belong to the model arena. Rich wire objects use texture-table indices.
 - Documents are sorted by UTF-8 name bytes. Each document's local nodes occupy one contiguous pre-order range.
   `subtree_end` is the exclusive end index of the node and its local descendants, so the next sibling is
   at that index. The base and component references are document indices. Reusable component nodes are
   stored once. Property addresses have been checked in this graph and retain their interned path and
   typed property for instantiation.
-- Textures are ordered by first reference during validation in the sorted project. Sprite, nine-slice and property
+- Textures after the rich icon entries are ordered by first reference during validation in the sorted project. Sprite, nine-slice and property
   assignments share the interned texture path with the table entry. All strings are deduplicated in
   first-use order. Each distinct nonempty string occupies a contiguous, non-overlapping range. An empty
   string is `{0,0}`, and strings have no terminators.

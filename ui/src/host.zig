@@ -11,6 +11,7 @@ const text = @import("gk_ui_text_api");
 const Allocator = std.mem.Allocator;
 /// Stable 64-bit node identifier for the lifetime of a live node.
 pub const Id = tree.Id;
+pub const rich = text.rich;
 
 pub const Project = struct {
     arena: std.heap.ArenaAllocator,
@@ -145,6 +146,11 @@ pub const Screen = struct {
         return hit.hitTest(&s.runtime, x, y, policy);
     }
 
+    pub fn linkAt(s: *Screen, x: f32, y: f32) layout.Error!?hit.LinkHit {
+        _ = try layout.ensure(&s.runtime, s.view);
+        return hit.linkAt(&s.runtime, x, y);
+    }
+
     pub const Info = struct {
         rect: draw.Rect,
         measured: [2]f32,
@@ -198,6 +204,16 @@ pub const NodeHandle = struct {
         try n.screen.runtime.set(n.id, prop, value);
     }
 
+    /// Copies the builder output into retained node storage.
+    pub fn setRich(n: NodeHandle, value: rich.Attributed) tree.Error!void {
+        try n.screen.runtime.setRich(n.id, value);
+    }
+
+    /// Borrow the argument table and its strings until the next call or node removal.
+    pub fn setTextArgs(n: NodeHandle, args: ?*const rich.Arguments) tree.Error!void {
+        try n.screen.runtime.setTextArgs(n.id, args);
+    }
+
     pub fn setState(n: NodeHandle, category: []const u8, name: []const u8) tree.Error!void {
         try n.screen.runtime.setState(n.id, category, name);
     }
@@ -222,6 +238,16 @@ pub fn TypedNode(comptime properties: []const schema.Property, comptime StateEnu
             comptime if (std.mem.indexOfScalar(schema.Property, properties, prop) == null)
                 @compileError("node has no '" ++ @tagName(prop) ++ "' setter");
             try n.screen.node(n.id).set(prop, value);
+        }
+
+        /// Copies the builder output into retained node storage.
+        pub fn setRich(n: Self, value: rich.Attributed) tree.Error!void {
+            try n.screen.node(n.id).setRich(value);
+        }
+
+        /// Borrow the argument table and its strings until the next call or node removal.
+        pub fn setTextArgs(n: Self, args: ?*const rich.Arguments) tree.Error!void {
+            try n.screen.node(n.id).setTextArgs(args);
         }
 
         pub fn setState(n: Self, comptime category: []const u8, state: @field(States, category)) tree.Error!void {

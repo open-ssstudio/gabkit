@@ -29,6 +29,8 @@ pub const Constraint = struct {
 pub const Localize = struct {
     ptr: *anyopaque,
     lookup: *const fn (*anyopaque, []const u8) []const u8,
+    /// Return a validated GKRT template, or null to use the baked source.
+    lookupRich: ?*const fn (*anyopaque, []const u8) ?[]const u8 = null,
 };
 
 pub const Node = struct {
@@ -71,6 +73,7 @@ pub const Node = struct {
     cmd_end: u32 = 0,
     style: ?text.StyleId = null,
     text_cache: [2]?TextEntry = .{ null, null },
+    text_args: ?*const text.rich.Arguments = null,
     owned_strings: [4]std.ArrayList(u8) = @splat(.empty),
 
     pub const TextBlock = struct {
@@ -97,6 +100,39 @@ pub const Node = struct {
     }
 };
 
+const RichScratch = struct {
+    bytes: std.ArrayList(u8) = .empty,
+    runs: std.ArrayList(text.StyleRun) = .empty,
+    styles: std.ArrayList(text.RichStyle) = .empty,
+    style_lookup: std.ArrayList(u32) = .empty,
+    objects: std.ArrayList(text.Object) = .empty,
+    links: std.ArrayList([]const u8) = .empty,
+    slots: std.ArrayList(text.rich.Slot) = .empty,
+
+    fn deinit(s: *RichScratch, a: Allocator) void {
+        inline for (@typeInfo(RichScratch).@"struct".field_names) |field| @field(s, field).deinit(a);
+    }
+
+    fn buffers(s: *RichScratch, a: Allocator, cap: text.rich.Capacity, substitute: bool) Allocator.Error!text.rich.Buffers {
+        if (substitute) {
+            try s.bytes.resize(a, cap.text);
+            try s.style_lookup.resize(a, std.math.mul(usize, cap.styles, 2) catch return error.OutOfMemory);
+        }
+        inline for (.{ "runs", "styles", "objects", "links", "slots" }) |field|
+            try @field(s, field).resize(a, @field(cap, field));
+        return .{
+            .text = s.bytes.items,
+            .runs = s.runs.items,
+            .styles = s.styles.items,
+            .style_lookup = s.style_lookup.items,
+            .objects = s.objects.items,
+            .links = s.links.items,
+            .slots = s.slots.items,
+            .stack = &.{},
+        };
+    }
+};
+
 var next_identity: std.atomic.Value(u32) = .init(1);
 
 pub const Tree = struct {
@@ -107,6 +143,9 @@ pub const Tree = struct {
     nodes: []Node,
     engine: ?text.Engine,
     localize: ?Localize = null,
+    rich_wire_scratch: std.ArrayList(u8) = .empty,
+    rich_decode: RichScratch = .{},
+    rich_substitute: RichScratch = .{},
     language: []const u8 = "",
     identity: u32,
     revision: u64 = 1,
@@ -224,6 +263,9 @@ pub const Tree = struct {
             t.invalidateText(n);
             for (&n.owned_strings) |*buffer| buffer.deinit(t.a);
         }
+        t.rich_wire_scratch.deinit(t.a);
+        t.rich_decode.deinit(t.a);
+        t.rich_substitute.deinit(t.a);
         var pools = t.components.valueIterator();
         while (pools.next()) |pool| {
             pool.template.deinit();
@@ -466,7 +508,11 @@ pub const Tree = struct {
 
     pub fn setValue(t: *Tree, node_id: Id, prop: schema.Property, value: schema.Value) Error!void {
         const id = t.slot(node_id) orelse return error.UnknownNode;
-        if (!schema.validValue(prop, value)) return error.InvalidValue;
+        if (!schema.validValue(prop, value) or (prop == .text and (value.text == .rich or value.text == .rich_key or value.text == .baked_rich))) return error.InvalidValue;
+        return t.setResolvedValue(id, prop, value);
+    }
+
+    fn setResolvedValue(t: *Tree, id: Index, prop: schema.Property, value: schema.Value) Error!void {
         if (prop == .state) return t.select(id, value.state, true);
         const n = &t.nodes[id];
         const old = n.p;
@@ -476,7 +522,12 @@ pub const Tree = struct {
         if (!assign(&new, prop, value)) unreachable;
         try validateProperties(t.model, new);
         const owned = switch (prop) {
-            .text => .{ &n.owned_strings[0], if (value.text == .literal) value.text.literal else value.text.key },
+            .text => .{ &n.owned_strings[0], switch (value.text) {
+                .literal => |bytes| bytes,
+                .key => |bytes| bytes,
+                .baked_rich => |b| b.wire,
+                .rich, .rich_key => unreachable,
+            } },
             .style => .{ &n.owned_strings[1], value.string },
             .tint => .{ &n.owned_strings[2], value.string },
             .font_file => .{ &n.owned_strings[3], value.font_file orelse "" },
@@ -496,7 +547,12 @@ pub const Tree = struct {
             buffer.items.len = bytes.len;
             std.mem.copyForwards(u8, buffer.items, bytes);
             const stored: schema.Value = switch (prop) {
-                .text => .{ .text = if (value.text == .literal) .{ .literal = buffer.items } else .{ .key = buffer.items } },
+                .text => .{ .text = switch (value.text) {
+                    .literal => .{ .literal = buffer.items },
+                    .key => .{ .key = buffer.items },
+                    .baked_rich => .{ .baked_rich = .{ .key = null, .wire = buffer.items } },
+                    .rich, .rich_key => unreachable,
+                } },
                 .style, .tint => .{ .string = buffer.items },
                 .font_file => .{ .font_file = if (value.font_file != null) buffer.items else null },
                 else => unreachable,
@@ -509,6 +565,40 @@ pub const Tree = struct {
             }
             t.commit(id, old, new);
         }
+    }
+
+    pub fn setRich(t: *Tree, node_id: Id, value: text.rich.Attributed) Error!void {
+        const id = t.slot(node_id) orelse return error.UnknownNode;
+        if (t.nodes[id].p.text == null) return error.InvalidProperty;
+        // Builder arguments are already part of the text. Slot metadata belongs to compiled templates.
+        var built = value;
+        built.slots = &.{};
+        const len = text.rich_wire.encodedSize(built) catch return error.InvalidValue;
+        try t.rich_wire_scratch.resize(t.a, len);
+        const wire = text.rich_wire.encode(built, t.rich_wire_scratch.items) catch return error.InvalidValue;
+        _ = t.decodeRich(wire, null) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.InvalidValue,
+        };
+        return t.setResolvedValue(id, .text, .{ .text = .{ .baked_rich = .{ .key = null, .wire = wire } } });
+    }
+
+    /// The table and its strings must outlive this node's use of them. Call again after changing their contents.
+    pub fn setTextArgs(t: *Tree, node_id: Id, args: ?*const text.rich.Arguments) Error!void {
+        const id = t.slot(node_id) orelse return error.UnknownNode;
+        const n = &t.nodes[id];
+        if (n.p.text == null) return error.InvalidProperty;
+        if (args) |table| {
+            for (table) |argument| if (argument) |bytes| {
+                if (!std.unicode.utf8ValidateSlice(bytes)) return error.InvalidValue;
+            };
+        }
+        n.text_args = args;
+        t.invalidateText(n);
+        t.markInk(id);
+        t.markPaint(id);
+        if (n.p.size.w == .fit or n.p.size.h == .fit) t.markLayout(id);
+        t.revision +%= 1;
     }
 
     pub const Address = struct { id: Id, prop: schema.Property, category: []const u8 };
@@ -703,12 +793,7 @@ pub const Tree = struct {
     pub fn textLayout(t: *Tree, n: *Node, wrap_width: ?f32) text.Error!?text.Layout {
         const style = n.p.text orelse return null;
         const width = if (style.wrap == .word) wrap_width else null;
-        const bytes = switch (style.str) {
-            .literal => |s| s,
-            .key => |key| if (t.localize) |loc| loc.lookup(loc.ptr, key) else key,
-        };
-        if (bytes.len == 0) return null;
-        const engine = t.engine orelse return error.UnknownStyle;
+
         for (&n.text_cache, 0..) |*cached, i| {
             if (cached.*) |entry| {
                 if (entry.width != width) continue;
@@ -716,6 +801,22 @@ pub const Tree = struct {
                 return entry.layout;
             }
         }
+        var attributed: ?text.rich.Attributed = null;
+        const bytes = switch (style.str) {
+            .literal => |s| s,
+            .key => |key| if (t.localize) |loc| loc.lookup(loc.ptr, key) else key,
+            .baked_rich => |b| blk: {
+                const localized = if (b.key) |key| if (t.localize) |loc|
+                    if (loc.lookupRich) |lookup| lookup(loc.ptr, key) else null
+                else
+                    null else null;
+                attributed = try t.decodeRich(localized orelse b.wire, n.text_args);
+                break :blk attributed.?.text;
+            },
+            .rich, .rich_key => return error.InvalidAttributes,
+        };
+        if (bytes.len == 0) return null;
+        const engine = t.engine orelse return error.UnknownStyle;
         if (n.style == null) n.style = try engine.style(style.style);
         if (n.text_cache[1]) |entry| engine.release(entry.layout.id);
         n.text_cache[1] = null;
@@ -729,10 +830,24 @@ pub const Tree = struct {
             .line_height = style.line_height,
             .scale = t.scale,
             .lang = t.language,
+            .rich = if (attributed) |r| r.attrs else null,
         });
         n.text_cache[1] = n.text_cache[0];
         n.text_cache[0] = .{ .width = width, .layout = result };
         return result;
+    }
+    fn decodeRich(t: *Tree, wire: []const u8, args: ?*const text.rich.Arguments) text.Error!text.rich.Attributed {
+        var capacity = text.rich_wire.capacity(wire) catch return error.InvalidAttributes;
+        const parsed = text.rich_wire.decode(wire, try t.rich_decode.buffers(t.a, capacity, false)) catch return error.InvalidAttributes;
+        for (parsed.attrs.objects) |object| {
+            if (object.icon.id >= t.model.textures.len) return error.InvalidAttributes;
+        }
+        if (args == null or parsed.slots.len == 0) return parsed;
+        capacity.text = parsed.text.len;
+        for (parsed.slots) |arg_slot| {
+            if (args.?[arg_slot.index]) |arg| capacity.text = std.math.add(usize, capacity.text, arg.len) catch return error.OutOfMemory;
+        }
+        return text.rich.substitute(parsed, args.?.*, try t.rich_substitute.buffers(t.a, capacity, true)) catch return error.InvalidAttributes;
     }
 };
 

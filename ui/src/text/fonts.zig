@@ -6,7 +6,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
 pub const synthetic_bold = 0.035;
-pub const sdf_px = 48;
+pub const sdf_px = api.sdf_px;
 pub const sdf_spread = 6;
 pub const max_canvas_size = 16384;
 const max_font_bytes = 128 << 20;

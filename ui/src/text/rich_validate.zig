@@ -1,7 +1,7 @@
 const std = @import("std");
 const c = @import("text_native");
 const text = @import("engine.zig");
-const rich = @import("rich.zig");
+const rich = api.rich;
 const api = @import("gk_ui_text_api");
 const font = @import("fonts.zig");
 
@@ -39,22 +39,58 @@ pub const Shaping = struct {
 
 const Checked = struct {
     tokens: []const rich.Token,
-    valid: bool,
+    parsed: ?rich.Attributed,
 };
 
 /// Result and token names borrow the arena and input strings, respectively.
 pub fn validate(arena: std.mem.Allocator, source: []const u8, translation: []const u8, names: rich.Names, shaping: ?Shaping) ![]const Issue {
+    return (try checkPair(arena, source, translation, names, shaping)).issues;
+}
+
+pub const Import = struct {
+    issues: []const Issue,
+    wire: ?[]const u8,
+};
+
+/// Validate a translation against its source and encode it only when all errors are resolved.
+pub fn importWire(arena: std.mem.Allocator, source: []const u8, translation: []const u8, names: rich.Names, shaping: ?Shaping) !Import {
+    const result = try checkPair(arena, source, translation, names, shaping);
+    for (result.issues) |issue| {
+        if (!issue.isWarning()) return .{ .issues = result.issues, .wire = null };
+    }
+    const wire = api.rich_wire;
+    var template = result.translation.?;
+    const source_links = result.source.?.links;
+    if (source_links.len != 0) {
+        var ids: std.StringHashMapUnmanaged(u16) = .empty;
+        try ids.ensureTotalCapacity(arena, @intCast(source_links.len));
+        for (source_links, 1..) |name, id| ids.putAssumeCapacity(name, @intCast(id));
+        const styles = try arena.dupe(api.RichStyle, template.attrs.styles);
+        for (styles) |*style| {
+            if (style.link != 0) style.link = ids.get(template.links[style.link - 1]).?;
+        }
+        template.links = source_links;
+        template.attrs.styles = styles;
+    }
+    return .{ .issues = result.issues, .wire = try wire.encode(template, try arena.alloc(u8, try wire.encodedSize(template))) };
+}
+
+fn checkPair(arena: std.mem.Allocator, source: []const u8, translation: []const u8, names: rich.Names, shaping: ?Shaping) !struct {
+    issues: []const Issue,
+    source: ?rich.Attributed,
+    translation: ?rich.Attributed,
+} {
     var issues: std.ArrayList(Issue) = .empty;
     const base = try check(arena, source, names, .source, shaping, &issues);
     const target = try check(arena, translation, names, .translation, shaping, &issues);
-    if (base.valid and target.valid) try compare(arena, base.tokens, target.tokens, &issues);
+    if (base.parsed != null and target.parsed != null) try compare(arena, base.tokens, target.tokens, &issues);
     std.mem.sort(Issue, issues.items, {}, struct {
         fn less(_: void, a: Issue, b: Issue) bool {
             if (a.side != b.side) return a.side == .source;
             return a.offset < b.offset;
         }
     }.less);
-    return issues.items;
+    return .{ .issues = issues.items, .source = base.parsed, .translation = target.parsed };
 }
 
 fn check(arena: std.mem.Allocator, input: []const u8, names: rich.Names, side: Side, shaping: ?Shaping, issues: *std.ArrayList(Issue)) !Checked {
@@ -119,7 +155,7 @@ fn check(arena: std.mem.Allocator, input: []const u8, names: rich.Names, side: S
             }
         }
     }
-    return .{ .tokens = track.tokens.items, .valid = parsed != null };
+    return .{ .tokens = track.tokens.items, .parsed = parsed };
 }
 
 fn checkStyles(arena: std.mem.Allocator, cfg: Shaping, data: rich.Attributed, offsets: []const usize, side: Side, issues: *std.ArrayList(Issue)) !bool {

@@ -6,6 +6,8 @@
 //! to pick raster detail (bitmap mode) and SDF spread, never to change the measured canvas size.
 
 const std = @import("std");
+pub const rich = @import("text/rich.zig");
+pub const rich_wire = @import("text/rich_wire.zig");
 
 pub const Error = error{ OutOfMemory, UnknownStyle, FontLoad, InvalidAttributes };
 
@@ -88,6 +90,7 @@ pub const LayoutId = enum(u32) { _ };
 
 pub const Layout = struct { id: LayoutId, metrics: Metrics };
 
+pub const sdf_px = 48;
 pub const GlyphMode = enum(u8) { bitmap, sdf };
 pub const GlyphKind = enum(u8) { glyph, icon, underline, strike };
 
@@ -160,8 +163,11 @@ pub const Engine = struct {
     }
     /// Hit a linked advance cell over the full line height, including linked whitespace. Returns zero without cells.
     pub fn linkAt(e: Engine, id: LayoutId, x: f32, y: f32) u16 {
-        const cells = e.vtable.linkCells orelse return 0;
-        return hitLinkCells(cells(e.ptr, id), x, y);
+        return hitLinkCells(e.linkCells(id), x, y);
+    }
+    pub fn linkCells(e: Engine, id: LayoutId) []const LinkCell {
+        const get = e.vtable.linkCells orelse return &.{};
+        return get(e.ptr, id);
     }
     pub fn release(e: Engine, id: LayoutId) void {
         e.vtable.release(e.ptr, id);

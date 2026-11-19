@@ -43,7 +43,10 @@ Parse localized templates with `gk_ui_text.rich.parse` and pass the returned UTF
 
 `rich.Capacity.markup` calculates upper bounds. For N input bytes and T occurrences of `<`, reserve N plus the byte lengths of the argument values at every matching slot spelling for the clean text, T + 1 runs and flattened styles, and T stack frames. Reserve one slot per `{`, one object per `<icon=`, and one link per `<link=` up to 65,535 distinct names. For manually supplied buffers, reserve two u32 `style_lookup` slots per style. Run byte offsets are optional. `Capacity.alloc` accepts one arena for all tables. For substitution of a parsed template, reserve its text bytes plus all replacement bytes, its existing runs and styles, objects, links and slots, and zero stack frames.
 
-`rich_wire` encodes the [versioned rich-text record](formats/rich-text.md) for the future string table.
+`rich_wire` encodes the [versioned rich-text record](formats/rich-text.md) used in baked UI and locale data.
+Games can call `rich_validate.importWire` with the original and translated markup and the project's
+matching name tables. It returns the issues and a wire record when validation produces no errors.
+Translated links keep their IDs from the source string. Use that record in the host's `lookupRich` callback. A null lookup uses the baked source.
 
 Itemization splits for face and real emphasis, features, language, raster mode and bitmap size class. An interior shaping-style boundary supplies the paragraph via HarfBuzz’s item offset and length. Those cache entries additionally key on the catalog style and the five codepoints of context on each side used by HarfBuzz. Paint-only spans reuse the same shaped words as plain text. The first codepoint of a shaped cluster supplies tint, link, FX, decoration, synthetic weight and slant, and SDF size. SDF size scales the normalized glyph advance, offset and quad after shaping. A requested emphasis uses a real face or variation when the chain has one covering the cluster. The base style defines line metrics at a given size. Larger text can grow the line using those metrics and the requested line-height multiplier. Malformed run ranges, object entries and unrepresentable rich sizes return `InvalidAttributes`.
 

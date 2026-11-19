@@ -230,8 +230,13 @@ One engine for all text, every script, English included. The U3 [text implementa
   codepoint's style (the validator warns at a split cluster). Icons are U+FFFC glyphs replaced after shaping and
   drawn in the same draw list. Each glyph carries its style, link, effect and logical order, so a tap resolves to a
   link id and a typewriter reveal follows logical order. The bake checks each translation's icons, links and
-  arguments against the source string. The [rich-text engine contract and localization tool](text.md#rich-text) are
-  available in U3b. Baking and host draw-list wiring follow the U3b and U4a merge. **Open** — how translators
+  arguments against the source string at localization import. Declare rich strings in the
+  [UI source format](formats/ui-bin.md#source). `gk_ui.host.rich.Builder` produces attributed text
+  for `NodeHandle.setRich`, which copies into the node's retained storage. Hosts may supply a borrowed
+  table of plain arguments for baked and localized templates with `NodeHandle.setTextArgs`. Call it
+  again after changing the table. For builder output, append arguments with `Builder.argument` before
+  calling `setRich`.
+  **Open** — how translators
   should write a literal opening brace (`{`).
 - **Order of scripts:** Latin with diacritics (Vietnamese) and Cyrillic, then CJK, then Arabic and Hebrew
   (with mirrored layouts), then Thai and Devanagari. The API is the same from the first version; only test corpora
@@ -256,6 +261,11 @@ One engine for all text, every script, English included. The U3 [text implementa
 - **Controls:** button, toggle, radio, tabs, scroll view and text input carry over from `gum/src/controls`, bound
   to state categories by name. GabKit.Mono and the `gum/` runtime remain solely for snkrx until its Zig port,
   then both are removed.
+- **Link taps:** call `Screen.linkAt` with device-pixel coordinates on a tap. It lays out pending
+  changes and finds the frontmost hit in the visible, clipped link advance cells, including linked
+  whitespace. The result contains the node ID and the one-based link ID from that string's link
+  table. Localization import preserves the source string’s link IDs. A host can dispatch the link action
+  first and route a tap without a link through its usual node hit test.
 - **Runtime items:** reserve detached components in advance, append them under a parent, move them before a
   sibling (or to the end), and remove them by root ID. The optional host cap counts authored and reserved nodes.
   Text buffers and display lists retain their warmed capacity. Grow a pool during setup if a list's capacity is known.

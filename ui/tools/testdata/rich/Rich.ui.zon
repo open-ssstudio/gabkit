@@ -1,0 +1,30 @@
+.{
+    .kind = .screen,
+    .name = "Rich",
+    .canvas = .{ 320, 120 },
+    .root = .{
+        .name = "Rich",
+        .clip = true,
+        .children = .{
+            .{
+                .name = "Label",
+                .size = .{ .w = 288, .h = 80 },
+                .offset = .{ 16, 20 },
+                .text = .{
+                    .str = .{ .rich_key = .{ .key = "label", .source = "<b>Bold</b> <i>italic</i> <color=#84DEBB>mint</color>\n<size=145%><icon=gem/> <link=details>Details</link></size>" } },
+                    .style = "body",
+                },
+            },
+            .{
+                .name = "Arguments",
+                .size = .{ .w = 288, .h = 40 },
+                .offset = .{ 16, 79 },
+                .visible = false,
+                .text = .{
+                    .str = .{ .rich = "<b>{0}</b>" },
+                    .style = "body",
+                },
+            },
+        },
+    },
+}

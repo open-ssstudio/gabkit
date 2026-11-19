@@ -7,8 +7,8 @@ const providers = @import("provider.zig");
 const Allocator = std.mem.Allocator;
 
 pub const api = @import("gk_ui_text_api");
-pub const rich = @import("rich.zig");
-pub const rich_wire = @import("rich_wire.zig");
+pub const rich = api.rich;
+pub const rich_wire = api.rich_wire;
 pub const rich_validate = @import("rich_validate.zig");
 pub const AtlasConfig = glyph_atlas.Config;
 pub const Direction = shape.Direction;

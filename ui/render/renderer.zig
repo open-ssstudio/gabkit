@@ -98,7 +98,7 @@ const IRect = struct {
 /// `pixel * (1 / textureSize)` (raylib's DrawTexturePro divides instead, which differs in the last float bit) and the
 /// the quad is drawn as two triangles. On a minified sprite a pixel centre often lands exactly on a texel boundary, and
 /// which texel the GPU picks there depends on the last bit of the interpolated coordinate.
-fn drawSprite(tex: rl.Texture2D, src: draw.Rect, d: rl.Rectangle, c: rl.Color) void {
+fn drawSprite(tex: rl.Texture2D, src: draw.Rect, d: rl.Rectangle, c: rl.Color, shear: [2]f32) void {
     const iw: f32 = 1.0 / @as(f32, @floatFromInt(tex.width));
     const ih: f32 = 1.0 / @as(f32, @floatFromInt(tex.height));
     const ul = src.x * iw;
@@ -118,12 +118,12 @@ fn drawSprite(tex: rl.Texture2D, src: draw.Rect, d: rl.Rectangle, c: rl.Color) v
             rl.rlVertex2f(x, y);
         }
     };
-    V.at(ul, vt, x0, y0);
-    V.at(ul, vb, x0, y1);
-    V.at(ur, vt, x1, y0);
-    V.at(ul, vb, x0, y1);
-    V.at(ur, vb, x1, y1);
-    V.at(ur, vt, x1, y0);
+    V.at(ul, vt, x0 + shear[0], y0);
+    V.at(ul, vb, x0 + shear[1], y1);
+    V.at(ur, vt, x1 + shear[0], y0);
+    V.at(ul, vb, x0 + shear[1], y1);
+    V.at(ur, vb, x1 + shear[1], y1);
+    V.at(ur, vt, x1 + shear[0], y0);
     rl.rlEnd();
     rl.rlSetTexture(0);
 }
@@ -228,7 +228,7 @@ const Allocator = std.mem.Allocator;
 
 const Sdf = struct {
     const spread: f32 = 6;
-    const Uniform = enum { softness, spread, outlineWidth, outlineColor, shadowOffset, shadowColor, atlasTexel };
+    const Uniform = enum { softness, spread, syntheticBold, outlineWidth, outlineColor, shadowOffset, shadowColor, atlasTexel };
     shader: rl.Shader,
     locations: std.EnumArray(Uniform, c_int),
 
@@ -251,6 +251,7 @@ const Sdf = struct {
 
     const Params = struct {
         softness: f32,
+        bold: f32,
         outline: f32,
         outline_color: [4]f32,
         shadow: [2]f32,
@@ -262,6 +263,7 @@ const Sdf = struct {
             const softness = std.math.clamp(0.55 * g.sdf_texels_per_device_pixel, 0.01, spread - 0.01);
             return .{
                 .softness = softness,
+                .bold = g.sdf_bold,
                 .outline = if (g.outline) |effect| @min(effect.width * factor, spread - softness) else 0,
                 .outline_color = if (g.outline) |effect| rgba(effect.color) else @splat(0),
                 .shadow = if (g.shadow) |effect| .{ effect.offset[0] * factor, effect.offset[1] * factor } else @splat(0),
@@ -282,6 +284,7 @@ const Sdf = struct {
     fn apply(s: Sdf, p: Params) void {
         rl.rlDrawRenderBatchActive();
         s.uniform(.softness, p.softness, rl.SHADER_UNIFORM_FLOAT);
+        s.uniform(.syntheticBold, p.bold, rl.SHADER_UNIFORM_FLOAT);
         s.uniform(.outlineWidth, p.outline, rl.SHADER_UNIFORM_FLOAT);
         s.uniform(.outlineColor, p.outline_color, rl.SHADER_UNIFORM_VEC4);
         s.uniform(.shadowOffset, p.shadow, rl.SHADER_UNIFORM_VEC2);
@@ -415,7 +418,11 @@ pub const Renderer = struct {
             switch (command) {
                 .quad => |q| {
                     if (q.texture >= r.textures.len or r.textures[q.texture].id == 0) return error.BadTextureId;
-                    drawSprite(r.textures[q.texture], q.src, rect(q.dst), tint(q.tint));
+                    drawSprite(r.textures[q.texture], q.src, rect(q.dst), tint(q.tint), .{ 0, 0 });
+                },
+                .solid => |q| {
+                    const white: rl.Texture2D = .{ .id = rl.rlGetTextureIdDefault(), .width = 1, .height = 1 };
+                    drawSprite(white, .{ .x = 0, .y = 0, .w = 1, .h = 1 }, rect(q.dst), tint(q.tint), .{ 0, 0 });
                 },
                 .nine_slice => |q| {
                     if (q.texture >= r.textures.len or r.textures[q.texture].id == 0) return error.BadTextureId;
@@ -432,7 +439,7 @@ pub const Renderer = struct {
                             active = params;
                         }
                     }
-                    drawSprite(texture, g.src, rect(g.dst), tint(g.tint));
+                    drawSprite(texture, g.src, rect(g.dst), tint(g.tint), g.shear);
                 },
                 .scissor_push => |clip| {
                     if (depth + 1 == clips.len) return error.BadScissor;
@@ -466,7 +473,7 @@ fn nineSlice(texture: rl.Texture2D, q: draw.NineSlice) void {
         const src: draw.Rect = .{ .x = sx[x], .y = sy[y], .w = sx[x + 1] - sx[x], .h = sy[y + 1] - sy[y] };
         const dst: draw.Rect = .{ .x = dx[x], .y = dy[y], .w = dx[x + 1] - dx[x], .h = dy[y + 1] - dy[y] };
         if (src.w <= 0 or src.h <= 0 or dst.w <= 0 or dst.h <= 0) continue;
-        drawSprite(texture, src, rect(dst), tint(q.tint));
+        drawSprite(texture, src, rect(dst), tint(q.tint), .{ 0, 0 });
     };
 }
 

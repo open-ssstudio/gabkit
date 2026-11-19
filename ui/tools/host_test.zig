@@ -111,3 +111,146 @@ test "Zig host shapes text, adds twenty typed rows, picks and reads a node" {
     _ = try screen.frame();
     try std.testing.expectEqual(title_layout, title_node.text_cache[0].?.layout.id);
 }
+
+const RichLocale = struct {
+    wire: []const u8,
+
+    fn lookup(_: *anyopaque, key: []const u8) []const u8 {
+        return key;
+    }
+
+    fn lookupRich(ptr: *anyopaque, key: []const u8) ?[]const u8 {
+        const locale: *const RichLocale = @ptrCast(@alignCast(ptr));
+        return if (std.mem.eql(u8, key, "label")) locale.wire else null;
+    }
+};
+
+test "baked and localized rich labels, link hit cells, and allocation-free runtime changes" {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var project = try ui.Project.load(a, @embedFile("rich.uib"));
+    defer project.deinit();
+    var engine_counts = std.testing.FailingAllocator.init(a, .{});
+    var ui_counts = std.testing.FailingAllocator.init(a, .{});
+    const assets: []const shaped.FontAsset = &.{.{ .path = "fixture.ttf", .bytes = @embedFile("testdata/rich/fixture.ttf") }};
+    const files: []const shaped.FontFile = &.{.{ .path = "fixture.ttf" }};
+    var engine = try shaped.Engine.init(engine_counts.allocator(), .failing, .{ .assets = assets, .default_fonts = files });
+    defer engine.deinit();
+    _ = try engine.addStyle(.{ .name = "body", .fonts = files, .size = 19 });
+    var screen = try project.create(ui_counts.allocator(), "Rich", .{
+        .pixels = .{ 320, 120 },
+        .engine = engine.apiEngine(),
+    });
+    defer screen.deinit();
+    const label = screen.node(screen.runtime.find("Label").?);
+    const first = try screen.frame();
+    var bold = false;
+    var italic = false;
+    var mint = false;
+    var icon = false;
+    for (first.list.commands) |command| switch (command) {
+        .glyph => |g| {
+            bold = bold or g.sdf_bold > 0;
+            italic = italic or g.shear[0] != g.shear[1];
+            mint = mint or (g.tint.r == 0x84 and g.tint.g == 0xde and g.tint.b == 0xbb);
+        },
+        .quad => |q| {
+            icon = true;
+            try std.testing.expectEqualStrings("gem.png", first.list.textures[q.texture].path);
+        },
+        else => {},
+    };
+    try std.testing.expect(bold and italic and mint and icon);
+    const node = screen.runtime.readNode(label.id).?;
+    const block = node.text_block.?;
+    const cell = engine.apiEngine().linkCells(block.id)[0];
+    const x = block.x + (cell.left + cell.right) / 2;
+    const y = block.y + (cell.top + cell.bottom) / 2;
+    try std.testing.expectEqual(ui.hit.LinkHit{ .node = label.id, .link = 1 }, (try screen.linkAt(x, y)).?);
+    try std.testing.expectEqual(null, try screen.linkAt(0, 0));
+    try label.setPositionOffset(.{ 0, -70 });
+    try std.testing.expectEqual(null, try screen.linkAt(x, y - 70));
+    try label.setPositionOffset(.{ 0, 0 });
+
+    const names: ui.rich.Names = .{ .icons = &.{.{ .name = "gem", .value = .{ .id = 0 } }} };
+    var diagnostics: ui.zon.Diagnostics = .{ .arena = scratch };
+    const source_doc = try ui.zon.parse(a, "Rich.ui.zon", @embedFile("testdata/rich/Rich.ui.zon"), &diagnostics);
+    const source = source_doc.root.children[0].text.?.str.rich_key.source;
+    const bad = try shaped.rich_validate.importWire(scratch, source, "Une traduction", names, null);
+    try std.testing.expect(bad.wire == null and bad.issues.len == 2);
+    const translation = try shaped.rich_validate.importWire(scratch, source, "<icon=gem/> <link=details>Détails</link>", names, null);
+    try std.testing.expectEqual(0, translation.issues.len);
+    var locale: RichLocale = .{ .wire = translation.wire.? };
+    screen.setLocale("fr", false, .{ .ptr = &locale, .lookup = RichLocale.lookup, .lookupRich = RichLocale.lookupRich });
+    const localized = try screen.frame();
+    try std.testing.expect(localized.list.commands.len < 14);
+    const localized_block = node.text_block.?;
+    const localized_link = engine.apiEngine().linkCells(localized_block.id)[0];
+    try std.testing.expectEqual(ui.hit.LinkHit{ .node = label.id, .link = 1 }, (try screen.linkAt(
+        localized_block.x + (localized_link.left + localized_link.right) / 2,
+        localized_block.y + (localized_link.top + localized_link.bottom) / 2,
+    )).?);
+
+    const args: ui.rich.Arguments = .{ "<b>literal</b>", null, null, null, null, null, null, null, null, null };
+    const argument_label = screen.node(screen.runtime.find("Arguments").?);
+    try argument_label.setTextArgs(&args);
+    try argument_label.set(.visible, true);
+    const with_args = try screen.frame();
+    const argument_span = screen.commands(argument_label.id).?;
+    try std.testing.expectEqual(args[0].?.len, argument_span.end - argument_span.begin);
+    for (with_args.list.commands[argument_span.begin..argument_span.end]) |cmd| {
+        try std.testing.expect(cmd.glyph.sdf_bold > 0);
+    }
+    try argument_label.set(.visible, false);
+
+    const capacity: ui.rich.Capacity = .{ .text = 64, .runs = 3, .styles = 3, .objects = 0, .links = 1, .slots = 1, .depth = 2 };
+    var builder = ui.host.rich.Builder.init(try capacity.alloc(scratch));
+    try builder.push(.{ .underline = true });
+    try builder.pushLink("details");
+    try builder.argument(0, args[0]);
+    try builder.pop();
+    try builder.pop();
+    const normal = builder.result();
+
+    builder = ui.host.rich.Builder.init(try capacity.alloc(scratch));
+    try builder.push(.{ .underline = true, .tint = .{ 255, 192, 64, 255 } });
+    try builder.pushLink("details");
+    try builder.text("See ");
+    try builder.argument(0, args[0]);
+    const highlight = builder.result();
+    try label.setTextArgs(&args);
+    for (0..2) |_| for ([_]ui.rich.Attributed{ normal, highlight }) |value| {
+        try label.setRich(value);
+        _ = try screen.frame();
+    };
+    const ui_before = ui_counts.allocations;
+    const engine_before = engine_counts.allocations;
+    const ui_bytes = ui_counts.allocated_bytes;
+    const engine_bytes = engine_counts.allocated_bytes;
+    for (0..64) |i| {
+        const selected = i % 2 != 0;
+        try label.setRich(if (selected) highlight else normal);
+        const frame = try screen.frame();
+        try std.testing.expectEqual(0, frame.uploads.len);
+        const span = screen.commands(label.id).?;
+        const commands = frame.list.commands[span.begin..span.end];
+        var glyph_count: usize = 0;
+        var underlined = false;
+        for (commands) |cmd| switch (cmd) {
+            .glyph => |g| {
+                glyph_count += 1;
+                try std.testing.expectEqual(@as(u8, if (selected) 192 else 255), g.tint.g);
+            },
+            .solid => underlined = true,
+            else => {},
+        };
+        // The angle brackets survive argument substitution, so the label has at least fourteen visible glyphs.
+        try std.testing.expect(glyph_count >= 14 and underlined);
+    }
+    try std.testing.expectEqual(ui_before, ui_counts.allocations);
+    try std.testing.expectEqual(engine_before, engine_counts.allocations);
+    try std.testing.expectEqual(ui_bytes, ui_counts.allocated_bytes);
+    try std.testing.expectEqual(engine_bytes, engine_counts.allocated_bytes);
+    std.debug.print("Rich UI, 64 frames: 0 UI allocations, 0 text engine allocations, 0 glyph uploads\n", .{});
+}

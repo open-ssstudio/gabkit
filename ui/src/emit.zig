@@ -44,7 +44,7 @@ fn own(t: *Tree, n: *Node, map: Paint, a: Allocator, commands: *std.ArrayList(dr
     }
     if (n.p.text) |style| {
         const block = n.text_block orelse return;
-        const tint = draw.Color.parse(style.tint, n.p.alpha).?;
+        const node_tint = draw.Color.parse(style.tint, n.p.alpha).?;
         const outline: ?draw.Glyph.Outline = if (style.outline) |effect| .{
             .width = effect.width,
             .color = .{ .r = effect.color[0], .g = effect.color[1], .b = effect.color[2], .a = n.p.alpha },
@@ -54,12 +54,39 @@ fn own(t: *Tree, n: *Node, map: Paint, a: Allocator, commands: *std.ArrayList(dr
         const device_scale: f32 = @floatCast(@min(map.sx, map.sy) * t.scale);
         for (glyphs) |g| {
             const rect = block.glyphRect(g);
+            const dst = map.rect(t, rect);
+            const tint: draw.Color = .{
+                .r = multiply(node_tint.r, g.tint[0]),
+                .g = multiply(node_tint.g, g.tint[1]),
+                .b = multiply(node_tint.b, g.tint[2]),
+                .a = multiply(node_tint.a, g.tint[3]),
+            };
+            switch (g.kind) {
+                .glyph => {},
+                .icon => {
+                    const texture = t.model.textures[g.icon];
+                    commands.appendAssumeCapacity(.{ .quad = .{
+                        .texture = g.icon,
+                        .src = .{ .x = 0, .y = 0, .w = fi(texture.width), .h = fi(texture.height) },
+                        .dst = dst,
+                        .tint = tint,
+                    } });
+                    continue;
+                },
+                .underline, .strike => {
+                    commands.appendAssumeCapacity(.{ .solid = .{ .dst = dst, .tint = tint } });
+                    continue;
+                },
+            }
+            const slope = g.slant * @as(f32, @floatCast(map.sx * t.scale));
             const texels = if (g.mode == .sdf and g.dst.h > 0) g.src.h / g.dst.h else 1;
             commands.appendAssumeCapacity(.{ .glyph = .{
                 .atlas = g.atlas,
                 .mode = g.mode,
                 .src = g.src,
-                .dst = map.rect(t, rect),
+                .dst = dst,
+                .shear = .{ slope * (g.baseline - g.dst.y), slope * (g.baseline - g.dst.y - g.dst.h) },
+                .sdf_bold = g.bold * (@import("gk_ui_text_api").sdf_px / 2.0),
                 .tint = tint,
                 .outline = outline,
                 .sdf_texels_per_canvas = texels,
@@ -67,6 +94,10 @@ fn own(t: *Tree, n: *Node, map: Paint, a: Allocator, commands: *std.ArrayList(dr
             } });
         }
     }
+}
+
+fn multiply(a: u8, b: u8) u8 {
+    return @intCast((@as(u16, a) * b + 127) / 255);
 }
 
 pub const Cache = struct {

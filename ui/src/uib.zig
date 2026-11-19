@@ -1,11 +1,12 @@
-//! Little-endian GKUI v1. See docs/formats/ui-bin.md.
+//! Little-endian GKUI v2. See docs/formats/ui-bin.md.
 const std = @import("std");
 const schema = @import("schema.zig");
 const Hash = @import("gk_hash").XxHash3;
 const Allocator = std.mem.Allocator;
 
 pub const magic = "GKUI";
-pub const version: u16 = 1;
+pub const version: u16 = 2;
+const rich_wire = @import("gk_ui_text_api").rich_wire;
 const header_size = 32;
 
 pub const Texture = struct {
@@ -63,6 +64,13 @@ const Encoder = struct {
         try w.bytes.appendSlice(w.arena, &b);
     }
 
+    fn blob(w: *Encoder, bytes: []const u8) Error!void {
+        try w.count(bytes.len);
+        try w.bytes.appendSlice(w.arena, bytes);
+        const padding = (4 - bytes.len % 4) % 4;
+        try w.bytes.appendSlice(w.arena, (&[_]u8{ 0, 0, 0 })[0..padding]);
+    }
+
     fn count(w: *Encoder, n: usize) Error!void {
         try w.word(std.math.cast(u32, n) orelse return error.TooLarge);
     }
@@ -86,6 +94,11 @@ const Encoder = struct {
 fn encodeValue(w: anytype, v: anytype) Encoder.Error!void {
     const T = @TypeOf(v);
     if (T == []const u8) return w.string(v);
+    if (T == schema.String and (v == .rich or v == .rich_key)) return error.InvalidModel;
+    if (T == schema.String.BakedRich) {
+        try encodeValue(w, v.key);
+        return w.blob(v.wire);
+    }
     switch (@typeInfo(T)) {
         .void => {},
         .int => if (T == u64) {
@@ -122,6 +135,10 @@ fn encodeValue(w: anytype, v: anytype) Encoder.Error!void {
 const DecodedSize = struct {
     bytes: usize = header_size,
 
+    fn blob(size: *DecodedSize, bytes: []const u8) Encoder.Error!void {
+        size.bytes +|= 4 +| bytes.len +| ((4 - bytes.len % 4) % 4);
+    }
+
     fn word(size: *DecodedSize, _: u32) Encoder.Error!void {
         size.bytes +|= 4;
     }
@@ -140,20 +157,23 @@ fn skipNodeField(comptime name: []const u8) bool {
 }
 
 /// Includes only fields written by Encoder, in wire order.
-fn signature(comptime T: type) []const u8 {
+fn signature(comptime T: type, comptime legacy: bool) []const u8 {
+    if (T == schema.String and legacy) return "unionenum{literal=0;key=1;}{literal:string;key:string;}";
+    if (T == schema.String.BakedRich) return "{key:?string;wire:blob;}";
+
     if (T == []const u8) return "string;";
     return switch (@typeInfo(T)) {
         .void => "void;",
         .int => @typeName(T) ++ ";",
         .float => @typeName(T) ++ ";",
         .bool => "bool;",
-        .optional => |info| "?" ++ signature(info.child),
-        .array => |info| std.fmt.comptimePrint("[{d}]", .{info.len}) ++ signature(info.child),
-        .pointer => |info| "[]" ++ signature(info.child),
+        .optional => |info| "?" ++ signature(info.child, legacy),
+        .array => |info| std.fmt.comptimePrint("[{d}]", .{info.len}) ++ signature(info.child, legacy),
+        .pointer => |info| "[]" ++ signature(info.child, legacy),
         .@"struct" => |info| blk: {
             var fields: []const u8 = "{";
             for (info.field_names, info.field_types) |name, Field| {
-                if (T != schema.Node or !skipNodeField(name)) fields = fields ++ name ++ ":" ++ signature(Field);
+                if (T != schema.Node or !skipNodeField(name)) fields = fields ++ name ++ ":" ++ signature(Field, legacy);
             }
             break :blk fields ++ "}";
         },
@@ -165,8 +185,8 @@ fn signature(comptime T: type) []const u8 {
             break :blk tags ++ "}";
         },
         .@"union" => |info| blk: {
-            var tags: []const u8 = "union" ++ signature(info.tag_type.?) ++ "{";
-            for (info.field_names, info.field_types) |name, Field| tags = tags ++ name ++ ":" ++ signature(Field);
+            var tags: []const u8 = "union" ++ signature(info.tag_type.?, legacy) ++ "{";
+            for (info.field_names, info.field_types) |name, Field| tags = tags ++ name ++ ":" ++ signature(Field, legacy);
             break :blk tags ++ "}";
         },
         else => @compileError("unsupported GKUI field type"),
@@ -175,7 +195,12 @@ fn signature(comptime T: type) []const u8 {
 
 const schema_id: u64 = blk: {
     @setEvalBranchQuota(150_000);
-    break :blk Hash.hash(0, signature(Model));
+    break :blk Hash.hash(0, signature(Model, false));
+};
+
+const legacy_schema_id: u64 = blk: {
+    @setEvalBranchQuota(150_000);
+    break :blk Hash.hash(0, signature(Model, true));
 };
 
 fn minimumSize(comptime T: type) comptime_int {
@@ -275,6 +300,8 @@ const Decoder = struct {
     pool_end: usize = 0,
     referenced_bytes: usize = 0,
     pos: usize = 0,
+    legacy: bool,
+    required_textures: u64 = 0,
 
     fn word(r: *Decoder) ReadError!u32 {
         if (r.records.len - r.pos < 4) return error.BadUiBinary;
@@ -310,6 +337,31 @@ const Decoder = struct {
 
     fn value(r: *Decoder, comptime T: type) ReadError!T {
         if (T == []const u8) return r.string();
+        if (T == schema.String) {
+            return switch (try r.value(std.meta.Tag(T))) {
+                .literal => .{ .literal = try r.string() },
+                .key => .{ .key = try r.string() },
+                .baked_rich => if (r.legacy) error.BadUiBinary else .{ .baked_rich = try r.value(schema.String.BakedRich) },
+                .rich, .rich_key => error.BadUiBinary,
+            };
+        }
+        if (T == schema.String.BakedRich) {
+            const key = try r.value(?[]const u8);
+            const len = try r.word();
+            const padding = (4 - len % 4) % 4;
+            if (@as(u64, len) + padding > r.records.len - r.pos) return error.BadUiBinary;
+            const bytes = r.records[r.pos..][0..len];
+            r.pos += len + padding;
+            for (r.records[r.pos - padding .. r.pos]) |byte| if (byte != 0) return error.BadUiBinary;
+            const wire = try r.arena.dupe(u8, bytes);
+            const capacity = rich_wire.capacity(wire) catch return error.BadUiBinary;
+            var scratch = std.heap.ArenaAllocator.init(r.interning_allocator);
+            defer scratch.deinit();
+            const parsed = rich_wire.decode(wire, try capacity.alloc(scratch.allocator())) catch return error.BadUiBinary;
+            for (parsed.attrs.objects) |object|
+                r.required_textures = @max(r.required_textures, @as(u64, object.icon.id) + 1);
+            return .{ .key = key, .wire = wire };
+        }
         return switch (@typeInfo(T)) {
             .void => {},
             .int => if (T == u64) blk: {
@@ -392,14 +444,16 @@ pub fn read(gpa: Allocator, arena: Allocator, bytes: []const u8) ReadError!Model
 
 fn decode(gpa: Allocator, arena: Allocator, bytes: []const u8, owned: ?*WireOwnership) ReadError!Model {
     if (bytes.len < header_size or !std.mem.eql(u8, bytes[0..4], magic) or
-        get(u16, bytes, 4) != version or get(u16, bytes, 6) != header_size or
+        get(u16, bytes, 6) != header_size or
         get(u32, bytes, 16) != bytes.len)
         return error.BadUiBinary;
+    const wire_version = get(u16, bytes, 4);
+    if (wire_version != 1 and wire_version != version) return error.BadUiBinary;
     const pool_off = get(u32, bytes, 20);
     if (pool_off < header_size or pool_off > bytes.len or pool_off % 4 != 0 or
         get(u64, bytes, 8) != Hash.hash(0, bytes[16..]))
         return error.BadUiBinary;
-    if (get(u64, bytes, 24) != schema_id) return error.SchemaMismatch;
+    if (get(u64, bytes, 24) != (if (wire_version == 1) legacy_schema_id else schema_id)) return error.SchemaMismatch;
     const pool = if (owned) |out| blk: {
         out.pool = try gpa.dupe(u8, bytes[pool_off..]);
         break :blk out.pool;
@@ -412,12 +466,13 @@ fn decode(gpa: Allocator, arena: Allocator, bytes: []const u8, owned: ?*WireOwne
         .pool = pool,
         .scratch = scratch.allocator(),
         .interning_allocator = gpa,
+        .legacy = wire_version == 1,
     };
     errdefer r.interned.deinit(gpa);
     const model = try r.value(Model);
     r.interned.deinit(gpa);
     r.interned = .empty;
-    if (r.pos != r.records.len or r.pool_end != r.pool.len) return error.BadUiBinary;
+    if (r.pos != r.records.len or r.pool_end != r.pool.len or r.required_textures > model.textures.len) return error.BadUiBinary;
     if (owned) |out| {
         gpa.free(bytes);
         out.blob = null;
@@ -522,7 +577,12 @@ fn validValue(prop: schema.Property, value: schema.Value, textures: StringMap(Te
         },
         .style => value.string.len != 0,
         .font_file => if (value.font_file) |path| path.len != 0 and strings.get(path).asset else true,
-        .text => value.text == .literal or value.text.key.len != 0,
+        .text => switch (value.text) {
+            .literal => true,
+            .key => |key| key.len != 0,
+            .baked_rich => |rich| if (rich.key) |key| key.len != 0 else true,
+            .rich, .rich_key => false,
+        },
         else => schema.validValue(prop, value),
     };
 }
