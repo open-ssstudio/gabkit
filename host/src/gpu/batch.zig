@@ -60,6 +60,26 @@ pub const Vertex = extern struct {
 
 pub const Sample = enum { sprite_point, sprite_linear, glyph_point, glyph_linear };
 
+pub const SpritePipeline = enum {
+    alpha,
+    replace,
+    reverse_subtract,
+    red_only,
+    green_only,
+    blue_only,
+
+    fn forBlend(blend: Blend) SpritePipeline {
+        return switch (blend) {
+            .straight_alpha, .premultiplied_alpha, .additive, .additive_premultiplied => .alpha,
+            .replace => .replace,
+            .reverse_subtract => .reverse_subtract,
+            .red_only => .red_only,
+            .green_only => .green_only,
+            .blue_only => .blue_only,
+        };
+    }
+};
+
 pub const Clip = struct {
     left: i32,
     top: i32,
@@ -92,7 +112,8 @@ pub const Run = struct {
     texture: *sdl.SDL_GPUTexture,
     owner: ?*sdl.SDL_GPUDevice,
     sample: Sample,
-    blend: Blend,
+    sprite_pipeline: SpritePipeline,
+    straight_only: bool,
     clip: Clip,
     first: u32,
     base_vertex: i32,
@@ -146,7 +167,22 @@ pub const Batch = struct {
         const clip = batch.clips[batch.depth];
         if (clip.left == clip.right or clip.top == clip.bottom) return;
         std.debug.assert(batch.used < batch.vertices.len);
-        const run = batch.nextRun(s.texture, sample, s.blend, clip);
+        var style = glyph;
+        var straight = false;
+        switch (sample) {
+            .sprite_point, .sprite_linear => {
+                straight = s.blend == .straight_alpha;
+                // Sprite quads reuse the glyph atlas layer for the conversion in sprite.frag.
+                style.mode[0] = switch (s.blend) {
+                    .straight_alpha => 1,
+                    .additive => 2,
+                    .additive_premultiplied => 3,
+                    else => 0,
+                };
+            },
+            .glyph_point, .glyph_linear => {},
+        }
+        const run = batch.nextRun(s.texture, sample, SpritePipeline.forBlend(s.blend), straight, clip);
         const iw = 1 / @as(f32, @floatFromInt(s.texture.width));
         const ih = 1 / @as(f32, @floatFromInt(s.texture.height));
         const x = [2]f32{ s.dst.x, s.dst.x + s.dst.w };
@@ -166,21 +202,24 @@ pub const Batch = struct {
                 pos = .{ cx + dx * cos - dy * sin, cy + dx * sin + dy * cos };
             }
             pos[0] += s.shear[iy];
-            batch.vertices[batch.used] = .{ .xy = pos, .uv = .{ u[ix], v[iy] }, .tint = s.tint, .glyph = glyph };
+            batch.vertices[batch.used] = .{ .xy = pos, .uv = .{ u[ix], v[iy] }, .tint = s.tint, .glyph = style };
             batch.used += 1;
         };
         run.count += 6;
     }
 
-    fn nextRun(batch: *Batch, texture: Texture, sample: Sample, blend: Blend, clip: Clip) *Run {
+    fn nextRun(batch: *Batch, texture: Texture, sample: Sample, sprite_pipeline: SpritePipeline, straight: bool, clip: Clip) *Run {
         const local = batch.used % batch.chunk_vertices;
         if (local != 0 and batch.run_count != batch.first_run) {
             const last = &batch.runs[batch.run_count - 1];
-            if (last.texture == texture.handle and last.owner == texture.owner and last.sample == sample and last.blend == blend and std.meta.eql(last.clip, clip)) return last;
+            if (last.texture == texture.handle and last.owner == texture.owner and last.sample == sample and last.sprite_pipeline == sprite_pipeline and std.meta.eql(last.clip, clip)) {
+                last.straight_only = last.straight_only and straight;
+                return last;
+            }
         }
         const run = &batch.runs[batch.run_count];
         batch.run_count += 1;
-        run.* = .{ .texture = texture.handle, .owner = texture.owner, .sample = sample, .blend = blend, .clip = clip, .first = @intCast(local / 4 * 6), .base_vertex = @intCast(batch.used - local) };
+        run.* = .{ .texture = texture.handle, .owner = texture.owner, .sample = sample, .sprite_pipeline = sprite_pipeline, .straight_only = straight, .clip = clip, .first = @intCast(local / 4 * 6), .base_vertex = @intCast(batch.used - local) };
         return run;
     }
 

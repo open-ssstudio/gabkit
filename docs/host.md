@@ -82,8 +82,8 @@ for a field. The optional IME area uses SDL window coordinates. Committed text a
 Quads and nine-slices use the raylib backend's triangle order and rounded destination borders.
 `Options.linear` sets the default sampler. A sprite can override it with `Sprite.filter`, and a UI
 layer can supply one optional filter per draw command through `UiLayer.filters`. Nested clips
-intersect and restore the enclosing clip. Batches share texture, pipeline, filter and clip without
-reordering commands. Bitmap glyphs point-sample single-channel coverage. SDF glyphs use bilinear
+intersect and restore the enclosing clip. Texture, sampler, clip and pipeline changes split
+batches in paint order, as do render pass and index chunk boundaries. Bitmap glyphs point-sample single-channel coverage. SDF glyphs use bilinear
 sampling and the compositing math described in [the text contract](text.md). Outline and shadow
 lengths are interpreted in canvas pixels. Each glyph command supplies the atlas scales for effects
 and antialiasing. Rich glyph commands include the composited tint, top and bottom horizontal offsets
@@ -93,8 +93,12 @@ the runtime uses it to keep adjacent glyphs of the same size and effects in one 
 
 Set `Sprite.blend` or the solid command's `blend` to select straight alpha, premultiplied alpha,
 additive, additive with premultiplied input, or replacement. Premultiply both texture and tint RGB
-for premultiplied modes. The drawer creates one sprite pipeline per blend state when it initializes
-the target format. It initializes a different swapchain format on first use.
+for premultiplied modes. Straight alpha, premultiplied alpha and both additive modes share one
+sprite pipeline. A run consisting entirely of straight-alpha sprites uses fixed-function blending
+to preserve pixel rounding. A compatible sprite of another common mode switches the whole run
+to the shared pipeline. Replacement, reverse subtraction and each channel write use dedicated
+pipelines. The drawer initializes these pipelines and the glyph pipeline for the primary target
+format and initializes a different swapchain format on first use.
 
 The PostFx path can use `replace` for filtered scale copies, `reverse_subtract` for the bloom
 threshold, channel-only writes for chromatic offsets, `additive` for glow, and
@@ -109,8 +113,9 @@ copy is submitted, so peak memory is about 1.5× the new array. If a page needs 
 the drawer returns `error.AtlasCapacity` with a diagnostic in `SDL_GetError()`; if the GPU cannot allocate
 the larger array, it returns `error.TextureCreation`. Treat both as fatal configuration errors: raise or
 lower the cap, or use fewer or smaller pages.
-The drawer retains valid uploads from that snapshot. A new text engine needs its own drawer and
-its own atlas uploads.
+The drawer retains valid uploads from that snapshot. Use one text engine per drawer per frame,
+shared by every text layer. Atlas IDs are engine-local. Glyphs from another engine whose atlas ID
+is missing fail with `error.BadAtlasId`. Give a separate engine its own drawer and atlas uploads.
 
 The three fenced slots each hold vertex staging and a device vertex buffer. The atlas uses one
 fixed-size GPU upload buffer and a retained CPU queue for retrying snapshots. Set `upload_bytes` to
@@ -131,9 +136,9 @@ resuming the primary attachment and sampling the low-resolution texture at two o
 also runs for 64 warm frames with zero drawer bytes and zero SDL allocation calls. Allocation
 counts for swapchain presentation and the callback shell are outside the automated test. The GPU portion skips if a Vulkan or Metal device is unavailable.
 
-Run `zig build shot -- --world-benchmark` in `host/` to time 5,000 sprites alternating between
-straight alpha, premultiplied alpha and additive modes. It reports batches and CPU time for
-preparation, encoding and submission. Fence waits run outside the measured interval.
+Run `zig build shot -- --world-benchmark` in `host/` to time 5,000 sprites across four blend
+distributions. It reports draw count and CPU time for preparation, encoding and submission.
+Fence waits run outside the measured interval.
 
 ## Build and tools
 

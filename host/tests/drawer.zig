@@ -380,8 +380,8 @@ fn checkBlendAndFilter(drawer: *gpu.Drawer, target: *gpu.Offscreen) !void {
         .clear = .{ .r = 64, .g = 80, .b = 96, .a = 255 },
     });
     try std.testing.expectEqual(cases.len + 4, stats.quads);
-    // The neighboring linear UI and world draws merge, even across the layer boundary.
-    try std.testing.expectEqual(cases.len + 3, stats.draws);
+    // The four common modes share one draw. Neighboring linear quads merge across layers.
+    try std.testing.expectEqual(9, stats.draws);
     var pixels: [32 * 32 * 4]u8 = undefined;
     try target.readRgba(&pixels);
     for (cases, 0..) |item, i| {

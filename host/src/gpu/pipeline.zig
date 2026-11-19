@@ -19,7 +19,8 @@ fn shader(device: device_api.Device, files: [2][]const u8, stage: sdl.SDL_GPUSha
 }
 
 pub const Set = struct {
-    sprite: [std.enums.values(batch.Blend).len]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
+    sprite: [std.enums.values(batch.SpritePipeline).len]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
+    straight_sprite: ?*sdl.SDL_GPUGraphicsPipeline = null,
     glyph: ?*sdl.SDL_GPUGraphicsPipeline = null,
 
     pub fn init(device: device_api.Device, format: sdl.SDL_GPUTextureFormat) !Set {
@@ -32,27 +33,30 @@ pub const Set = struct {
 
         var set: Set = .{};
         errdefer set.deinit(device);
-        for (std.enums.values(batch.Blend)) |blend| {
-            set.sprite[@backingInt(blend)] = try create(device, vs, fs, format, blend);
+        for (std.enums.values(batch.SpritePipeline)) |blend| {
+            set.sprite[@backingInt(blend)] = try create(device, vs, fs, format, blendState(blend));
         }
-        set.glyph = try create(device, vs, glyph, format, .straight_alpha);
+        const straight = over(sdl.SDL_GPU_BLENDFACTOR_SRC_ALPHA);
+        set.straight_sprite = try create(device, vs, fs, format, straight);
+        set.glyph = try create(device, vs, glyph, format, straight);
         return set;
     }
 
     pub fn deinit(set: Set, device: device_api.Device) void {
         for (set.sprite) |p| if (p) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
+        if (set.straight_sprite) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
         if (set.glyph) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
     }
 
     pub fn forRun(set: Set, run: batch.Run) *sdl.SDL_GPUGraphicsPipeline {
         return switch (run.sample) {
             .glyph_linear, .glyph_point => set.glyph.?,
-            .sprite_linear, .sprite_point => set.sprite[@backingInt(run.blend)].?,
+            .sprite_linear, .sprite_point => if (run.straight_only) set.straight_sprite.? else set.sprite[@backingInt(run.sprite_pipeline)].?,
         };
     }
 };
 
-fn create(device: device_api.Device, vs: *sdl.SDL_GPUShader, fs: *sdl.SDL_GPUShader, format: sdl.SDL_GPUTextureFormat, blend: batch.Blend) !*sdl.SDL_GPUGraphicsPipeline {
+fn create(device: device_api.Device, vs: *sdl.SDL_GPUShader, fs: *sdl.SDL_GPUShader, format: sdl.SDL_GPUTextureFormat, blend: sdl.SDL_GPUColorTargetBlendState) !*sdl.SDL_GPUGraphicsPipeline {
     const streams = [_]sdl.SDL_GPUVertexBufferDescription{.{
         .slot = 0,
         .pitch = @sizeOf(Vertex),
@@ -67,7 +71,7 @@ fn create(device: device_api.Device, vs: *sdl.SDL_GPUShader, fs: *sdl.SDL_GPUSha
         .{ .location = 5, .format = sdl.SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, .offset = @offsetOf(Vertex, "glyph") + 32 },
         .{ .location = 6, .format = sdl.SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, .offset = @offsetOf(Vertex, "glyph") + 48 },
     };
-    const color = [_]sdl.SDL_GPUColorTargetDescription{.{ .format = format, .blend_state = blendState(blend) }};
+    const color = [_]sdl.SDL_GPUColorTargetDescription{.{ .format = format, .blend_state = blend }};
     return sdl.SDL_CreateGPUGraphicsPipeline(device.handle, &.{
         .vertex_shader = vs,
         .fragment_shader = fs,
@@ -83,16 +87,10 @@ fn create(device: device_api.Device, vs: *sdl.SDL_GPUShader, fs: *sdl.SDL_GPUSha
     }) orelse error.PipelineCreation;
 }
 
-fn blendState(blend: batch.Blend) sdl.SDL_GPUColorTargetBlendState {
+fn blendState(blend: batch.SpritePipeline) sdl.SDL_GPUColorTargetBlendState {
     const one = sdl.SDL_GPU_BLENDFACTOR_ONE;
-    const src_alpha = sdl.SDL_GPU_BLENDFACTOR_SRC_ALPHA;
-    const inv_alpha = sdl.SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
-    const zero = sdl.SDL_GPU_BLENDFACTOR_ZERO;
     return switch (blend) {
-        .straight_alpha => factors(src_alpha, inv_alpha, one, inv_alpha),
-        .premultiplied_alpha => factors(one, inv_alpha, one, inv_alpha),
-        .additive => factors(src_alpha, one, zero, one),
-        .additive_premultiplied => factors(one, one, zero, one),
+        .alpha => over(one),
         .replace => .{},
         .reverse_subtract => .{
             .enable_blend = true,
@@ -115,19 +113,15 @@ fn blendState(blend: batch.Blend) sdl.SDL_GPUColorTargetBlendState {
     };
 }
 
-fn factors(
-    src: sdl.SDL_GPUBlendFactor,
-    dst: sdl.SDL_GPUBlendFactor,
-    src_alpha: sdl.SDL_GPUBlendFactor,
-    dst_alpha: sdl.SDL_GPUBlendFactor,
-) sdl.SDL_GPUColorTargetBlendState {
+fn over(src: sdl.SDL_GPUBlendFactor) sdl.SDL_GPUColorTargetBlendState {
+    const inv_alpha = sdl.SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
     return .{
         .enable_blend = true,
         .src_color_blendfactor = src,
-        .dst_color_blendfactor = dst,
+        .dst_color_blendfactor = inv_alpha,
         .color_blend_op = sdl.SDL_GPU_BLENDOP_ADD,
-        .src_alpha_blendfactor = src_alpha,
-        .dst_alpha_blendfactor = dst_alpha,
+        .src_alpha_blendfactor = sdl.SDL_GPU_BLENDFACTOR_ONE,
+        .dst_alpha_blendfactor = inv_alpha,
         .alpha_blend_op = sdl.SDL_GPU_BLENDOP_ADD,
     };
 }

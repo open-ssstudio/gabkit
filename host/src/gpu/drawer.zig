@@ -772,13 +772,19 @@ pub const Drawer = struct {
         }, 1, null);
         defer sdl.SDL_EndGPURenderPass(pass);
         if (runs.len == 0) return;
-        const transform: [4]f32 = .{ 2 / @as(f32, @floatFromInt(target.width)), -2 / @as(f32, @floatFromInt(target.height)), 0, 0 };
-        sdl.SDL_PushGPUVertexUniformData(cmd, 0, &transform, @sizeOf(@TypeOf(transform)));
+        var transform: [4]f32 = .{ 2 / @as(f32, @floatFromInt(target.width)), -2 / @as(f32, @floatFromInt(target.height)), 0, 0 };
         sdl.SDL_BindGPUVertexBuffers(pass, 0, &.{ .buffer = slot.vertices }, 1);
         sdl.SDL_BindGPUIndexBuffer(pass, &.{ .buffer = drawer.index }, sdl.SDL_GPU_INDEXELEMENTSIZE_32BIT);
         var active_pipeline: ?*sdl.SDL_GPUGraphicsPipeline = null;
         var active_clip: ?batch.Clip = null;
+        var straight_only: ?bool = null;
         for (runs) |run| {
+            // Preserve fixed-function rounding in straight-only runs without splitting mixed runs.
+            if (straight_only == null or straight_only.? != run.straight_only) {
+                straight_only = run.straight_only;
+                transform[2] = if (run.straight_only) 1 else 0;
+                sdl.SDL_PushGPUVertexUniformData(cmd, 0, &transform, @sizeOf(@TypeOf(transform)));
+            }
             const p = pipelines.forRun(run);
             if (active_pipeline != p) {
                 sdl.SDL_BindGPUGraphicsPipeline(pass, p);
