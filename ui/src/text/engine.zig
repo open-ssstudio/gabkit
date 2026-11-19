@@ -7,8 +7,8 @@ const providers = @import("provider.zig");
 const Allocator = std.mem.Allocator;
 
 pub const api = @import("gk_ui_text_api");
-pub const rich = @import("rich.zig");
-pub const rich_wire = @import("rich_wire.zig");
+pub const rich = api.rich;
+pub const rich_wire = api.rich_wire;
 pub const rich_validate = @import("rich_validate.zig");
 pub const AtlasConfig = glyph_atlas.Config;
 pub const Direction = shape.Direction;
@@ -52,11 +52,20 @@ pub const Stats = struct {
 
 const OwnedLayout = struct {
     quads: std.ArrayList(api.Glyph) = .empty,
+    rich_quads: std.ArrayList(api.RichGlyph) = .empty,
+    lines: std.ArrayList(api.Line) = .empty,
     links: std.ArrayList(api.LinkCell) = .empty,
     pins: std.ArrayList(glyph_atlas.Id) = .empty,
     free_next: ?u16 = null,
     generation: u16 = 1,
     in_use: bool = true,
+
+    fn appendRich(owned: *OwnedLayout, a: Allocator, quad: api.Glyph, rich_quad: api.RichGlyph) Allocator.Error!void {
+        try owned.quads.ensureUnusedCapacity(a, 1);
+        try owned.rich_quads.ensureUnusedCapacity(a, 1);
+        owned.quads.appendAssumeCapacity(quad);
+        owned.rich_quads.appendAssumeCapacity(rich_quad);
+    }
 };
 
 const LayoutHandle = packed struct(u32) {
@@ -101,6 +110,7 @@ const Context = struct {
     features: []const c.hb_feature_t,
     max_width: f32,
     wrap: bool,
+    direction: Direction,
 };
 
 const Paint = struct {
@@ -111,12 +121,8 @@ const Paint = struct {
     bold: bool = false,
     italic: bool = false,
 
-    fn quad(p: Paint, cp: usize, mode: api.GlyphMode, baseline: f32) api.Glyph {
+    fn quad(p: Paint, cp: usize, baseline: f32) api.RichGlyph {
         return .{
-            .atlas = 0,
-            .mode = mode,
-            .src = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
-            .dst = undefined,
             .style = p.style,
             .link = p.attrs.link,
             .fx = p.attrs.fx,
@@ -203,6 +209,8 @@ pub const Engine = struct {
     pub fn deinit(engine: *Engine) void {
         for (engine.layouts.items) |*owned| {
             owned.quads.deinit(engine.a);
+            owned.rich_quads.deinit(engine.a);
+            owned.lines.deinit(engine.a);
             owned.links.deinit(engine.a);
             owned.pins.deinit(engine.a);
         }
@@ -321,6 +329,7 @@ pub const Engine = struct {
             .features = spec.features,
             .max_width = @max(0, req.max_width orelse std.math.inf(f32)),
             .wrap = req.wrap == .word and req.max_width != null,
+            .direction = req.direction orelse engine.direction,
         };
 
         try engine.analyze(req, lang_buf[0..lang.len :0], ctx);
@@ -356,16 +365,13 @@ pub const Engine = struct {
         const id = try engine.acquire();
         const owned = engine.ownedLayout(id).?;
         errdefer engine.recycleLayout(id, owned, false);
+        try owned.lines.ensureTotalCapacity(engine.a, engine.lines.items.len);
         var height: f32 = 0;
         var first_baseline: f32 = 0;
         for (engine.lines.items, 0..) |line, i| {
             const available = if (std.math.isFinite(ctx.max_width)) ctx.max_width else width;
-            const inset = @max(0, available - line.w);
-            var x: f32 = switch (req.halign) {
-                .start => if (line.dir == .ltr) 0 else inset,
-                .center => inset / 2,
-                .end => if (line.dir == .ltr) inset else 0,
-            };
+            const inset = api.lineInset(available - line.w, line.dir, req.halign);
+            var x = @max(0, inset);
             var above = baseline;
             var below = line_height - baseline;
             if (req.rich != null) {
@@ -397,8 +403,16 @@ pub const Engine = struct {
             } else {
                 try engine.emitLine(false, draw, line, &x);
             }
+            owned.lines.appendAssumeCapacity(.{
+                .width = line.w,
+                .inset = inset,
+                .bottom = height,
+                .direction = line.dir,
+                .glyph_end = owned.quads.items.len,
+                .link_end = owned.links.items.len,
+            });
         }
-        return .{ .id = id, .metrics = .{
+        return .{ .id = id, .em = size, .sdf_base = font.sdf_px, .direction = if (engine.lines.items.len != 0) engine.lines.items[0].dir else ctx.direction, .metrics = .{
             .w = width,
             .h = if (req.rich != null) height else @as(f32, @floatFromInt(engine.lines.items.len)) * line_height,
             .baseline = first_baseline,
@@ -578,7 +592,7 @@ pub const Engine = struct {
         const paragraph_cps = cps[begin..end];
         const leading = firstScript(paragraph_cps);
         const strong = firstStrongDirection(paragraph_cps);
-        const dir = strong orelse engine.direction;
+        const dir = strong orelse ctx.direction;
         // A neutral numeric string follows the interface alignment while digits retain reading order.
         const content_dir: Direction = if (strong == null and dir == .rtl and hasDigits(paragraph_cps)) .ltr else dir;
         var current_script: shape.Script = leading orelse c.HB_SCRIPT_COMMON;
@@ -856,17 +870,22 @@ pub const Engine = struct {
         if (attributed) {
             if (part.icon) |icon| {
                 const paint = engine.paintAt(draw.size, part.start);
-                var quad = paint.quad(part.start, part.mode, draw.y);
-                quad.kind = .icon;
-                quad.icon = icon.id;
-                if (!icon.inherit_tint) quad.tint = api.white;
-                quad.dst = .{
-                    .x = x.* + icon.bearing[0] * paint.size,
-                    .y = draw.y - iconTop(icon, face.cap_height) * paint.size,
-                    .w = icon.width * paint.size,
-                    .h = icon.height * paint.size,
-                };
-                try draw.owned.quads.append(engine.a, quad);
+                var rich_quad = paint.quad(part.start, draw.y);
+                rich_quad.kind = .icon;
+                rich_quad.icon = icon.id;
+                rich_quad.inherit_tint = icon.inherit_tint;
+                if (!icon.inherit_tint) rich_quad.tint = api.white;
+                try draw.owned.appendRich(engine.a, .{
+                    .atlas = 0,
+                    .mode = part.mode,
+                    .src = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+                    .dst = .{
+                        .x = x.* + icon.bearing[0] * paint.size,
+                        .y = draw.y - iconTop(icon, face.cap_height) * paint.size,
+                        .w = icon.width * paint.size,
+                        .h = icon.height * paint.size,
+                    },
+                }, rich_quad);
                 const advance = icon.advance * paint.size;
                 try engine.emitLink(draw, paint.attrs.link, x.*, advance);
                 x.* += advance;
@@ -900,6 +919,7 @@ pub const Engine = struct {
                     try draw.owned.quads.ensureUnusedCapacity(engine.a, 1);
                     try draw.owned.pins.ensureUnusedCapacity(engine.a, 1);
                 }
+                if (attributed) try draw.owned.rich_quads.ensureUnusedCapacity(engine.a, 1);
                 if (try engine.atlas.pin(key, face)) |id| {
                     const entry = &engine.atlas.entries.items[id];
                     const src = entry.source();
@@ -910,26 +930,19 @@ pub const Engine = struct {
                         .w = src.w * raster_to_canvas,
                         .h = src.h * raster_to_canvas,
                     };
-                    const quad: api.Glyph = if (attributed) blk: {
-                        var q = paint.quad(cp, part.mode, draw.y);
-                        q.atlas = entry.page;
-                        q.src = src;
-                        q.dst = dst;
-                        if (bold and part.mode == .sdf) q.bold = font.synthetic_bold;
-                        if (paint.italic and !face.real_italic and !face.slanted) q.slant = 13933.0 / 65536.0;
-                        break :blk q;
-                    } else .{
+                    draw.owned.pins.appendAssumeCapacity(id);
+                    draw.owned.quads.appendAssumeCapacity(.{
                         .atlas = entry.page,
                         .mode = part.mode,
                         .src = src,
                         .dst = dst,
-                        .cluster = @intCast(cp),
-                        .order = @intCast(cp),
-                        .em = size,
-                        .baseline = draw.y,
-                    };
-                    draw.owned.pins.appendAssumeCapacity(id);
-                    draw.owned.quads.appendAssumeCapacity(quad);
+                    });
+                    if (attributed) {
+                        var q = paint.quad(cp, draw.y);
+                        if (bold and part.mode == .sdf) q.bold = font.synthetic_bold;
+                        if (paint.italic and !face.real_italic and !face.slanted) q.slant = 13933.0 / 65536.0;
+                        draw.owned.rich_quads.appendAssumeCapacity(q);
+                    }
                 }
             }
             if (attributed) {
@@ -944,10 +957,14 @@ pub const Engine = struct {
     }
 
     fn emitRule(engine: *Engine, draw: Draw, paint: Paint, cp: usize, mode: api.GlyphMode, kind: api.GlyphKind, x: f32, width: f32, offset: f32) api.Error!void {
-        var quad = paint.quad(cp, mode, draw.y);
-        quad.kind = kind;
-        quad.dst = .{ .x = x, .y = draw.y + offset * paint.size, .w = width, .h = 0.05 * paint.size };
-        try draw.owned.quads.append(engine.a, quad);
+        var rich_quad = paint.quad(cp, draw.y);
+        rich_quad.kind = kind;
+        try draw.owned.appendRich(engine.a, .{
+            .atlas = 0,
+            .mode = mode,
+            .src = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+            .dst = .{ .x = x, .y = draw.y + offset * paint.size, .w = width, .h = 0.05 * paint.size },
+        }, rich_quad);
     }
 
     fn acquire(engine: *Engine) api.Error!api.LayoutId {
@@ -961,6 +978,8 @@ pub const Engine = struct {
             engine.free_layout = owned.free_next;
         }
         owned.quads.clearRetainingCapacity();
+        owned.rich_quads.clearRetainingCapacity();
+        owned.lines.clearRetainingCapacity();
         owned.links.clearRetainingCapacity();
         owned.in_use = true;
         return @fromBackingInt(@as(u32, @bitCast(LayoutHandle{ .index = index, .generation = owned.generation })));
@@ -976,6 +995,11 @@ pub const Engine = struct {
     pub fn glyphs(engine: *const Engine, id: api.LayoutId) []const api.Glyph {
         const owned = engine.ownedLayout(id) orelse return &.{};
         return owned.quads.items;
+    }
+
+    pub fn richGlyphs(engine: *const Engine, id: api.LayoutId) []const api.RichGlyph {
+        const owned = engine.ownedLayout(id) orelse return &.{};
+        return owned.rich_quads.items;
     }
 
     pub fn release(engine: *Engine, id: api.LayoutId) void {
@@ -1014,6 +1038,8 @@ pub const Engine = struct {
         .style = VTable.style,
         .layout = VTable.layout,
         .glyphs = VTable.glyphs,
+        .richGlyphs = VTable.richGlyphs,
+        .lines = VTable.lines,
         .linkCells = VTable.linkCells,
         .release = VTable.release,
         .atlasInfo = VTable.atlasInfo,
@@ -1032,6 +1058,13 @@ pub const Engine = struct {
         }
         fn glyphs(ptr: *anyopaque, id: api.LayoutId) []const api.Glyph {
             return cast(ptr).glyphs(id);
+        }
+        fn richGlyphs(ptr: *anyopaque, id: api.LayoutId) []const api.RichGlyph {
+            return cast(ptr).richGlyphs(id);
+        }
+        fn lines(ptr: *anyopaque, id: api.LayoutId) []const api.Line {
+            const owned = cast(ptr).ownedLayout(id) orelse return &.{};
+            return owned.lines.items;
         }
         fn linkCells(ptr: *anyopaque, id: api.LayoutId) []const api.LinkCell {
             const owned = cast(ptr).ownedLayout(id) orelse return &.{};

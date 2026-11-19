@@ -3,6 +3,9 @@ const std = @import("std");
 const schema = @import("schema.zig");
 const zon = @import("zon.zig");
 const uib = @import("uib.zig");
+const rich = @import("gk_ui_text_api").rich;
+const rich_wire = @import("gk_ui_text_api").rich_wire;
+const text = @import("gk_ui_text_api");
 const Tree = @import("tree.zig").Tree;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -38,8 +41,25 @@ pub fn rgb(arena: Allocator, color: u24) Allocator.Error![]const u8 {
     return std.fmt.allocPrint(arena, "#{X:0>6}", .{color});
 }
 
+pub const RichNames = struct {
+    styles: []const rich.Named(text.StyleId) = &.{},
+    /// PNG paths relative to the bake directory, with one-em baseline metrics.
+    icons: []const Icon = &.{},
+    fx: []const rich.Named(u16) = &.{},
+
+    pub const Icon = struct {
+        name: []const u8,
+        value: []const u8,
+        inherit_tint: bool = false,
+    };
+};
+
 /// Builds a model in the diagnostics arena. Existing diagnostics also cause BakeFailed.
 pub fn build(gpa: Allocator, diag: *zon.Diagnostics, io: Io, project: Io.Dir, inputs: []const Input, palette: Palette) !uib.Model {
+    return buildWithRichNames(gpa, diag, io, project, inputs, palette, .{});
+}
+
+pub fn buildWithRichNames(gpa: Allocator, diag: *zon.Diagnostics, io: Io, project: Io.Dir, inputs: []const Input, palette: Palette, names: RichNames) !uib.Model {
     var b: Baker = .{
         .a = diag.arena,
         .diag = diag,
@@ -48,6 +68,27 @@ pub fn build(gpa: Allocator, diag: *zon.Diagnostics, io: Io, project: Io.Dir, in
         .inputs = try diag.arena.dupe(Input, inputs),
         .palette = palette,
     };
+    const colors = try b.a.alloc(rich.Named(text.Tint), palette.map.count());
+    var color_count: usize = 0;
+    for (palette.map.keys(), palette.map.values()) |name, value| {
+        const rgb_value = hex(value) orelse continue;
+        colors[color_count] = .{ .name = name, .value = .{ @truncate(rgb_value >> 16), @truncate(rgb_value >> 8), @truncate(rgb_value), 255 } };
+        color_count += 1;
+    }
+    const icons = try b.a.alloc(rich.Named(text.Icon), names.icons.len);
+    var icon_count: usize = 0;
+    for (names.icons) |icon| {
+        const loc: Location = .{ .file = "<rich names>", .field = ".icons" };
+        if (!rich.validName(icon.name) or icon.value.len == 0 or iconNameExists(icons[0..icon_count], icon.name)) {
+            try b.problem(loc, "", "invalid or duplicate icon '{s}'", .{icon.name});
+            continue;
+        }
+        const path = try b.texture(loc, ".", "", icon.value);
+        const id = b.texture_index.get(path) orelse continue;
+        icons[icon_count] = .{ .name = icon.name, .value = .{ .id = id, .inherit_tint = icon.inherit_tint } };
+        icon_count += 1;
+    }
+    b.rich_names = .{ .styles = names.styles, .palette = colors[0..color_count], .icons = icons[0..icon_count], .fx = names.fx };
     std.mem.sort(Input, b.inputs, {}, lessThan);
     if (inputs.len == 0 and diag.messages.items.len == 0) try diag.add("no .ui.zon documents", .{});
     for (b.inputs, 0..) |in, i| {
@@ -112,7 +153,15 @@ pub fn build(gpa: Allocator, diag: *zon.Diagnostics, io: Io, project: Io.Dir, in
             .behaviors = doc.behaviors,
         };
     }
-    const model: uib.Model = .{ .documents = docs, .nodes = b.nodes.items, .textures = b.textures.items };
+    const model: uib.Model = .{
+        .documents = docs,
+        .nodes = b.nodes.items,
+        .textures = b.textures.items,
+        .rich_catalog = .{
+            .styles = try catalogIds(text.StyleId, b.a, names.styles),
+            .fx = try catalogIds(u16, b.a, names.fx),
+        },
+    };
     for (try uib.cycles(b.a, model)) |edge| {
         const field = if (edge.node == null) ".extends" else "instance";
         const loc: Location = if (edge.node) |node| b.locations.items[node] else .{ .file = b.inputs[edge.from].path, .field = ".root" };
@@ -136,6 +185,24 @@ pub fn build(gpa: Allocator, diag: *zon.Diagnostics, io: Io, project: Io.Dir, in
     try b.checkStateDefaults(gpa, model, runtime_checks);
     if (diag.messages.items.len != 0) return error.BakeFailed;
     return model;
+}
+
+fn catalogIds(comptime T: type, a: Allocator, names: []const rich.Named(T)) Allocator.Error![]const T {
+    const ids = try a.alloc(T, names.len);
+    for (names, ids) |name, *id| id.* = name.value;
+    std.mem.sort(T, ids, {}, std.sort.asc(T));
+    var count: usize = 0;
+    for (ids) |id| {
+        if (count != 0 and ids[count - 1] == id) continue;
+        ids[count] = id;
+        count += 1;
+    }
+    return ids[0..count];
+}
+
+fn iconNameExists(icons: []const rich.Named(text.Icon), name: []const u8) bool {
+    for (icons) |icon| if (eql(icon.name, name)) return true;
+    return false;
 }
 
 fn categoryKey(name: []const u8) []const u8 {
@@ -164,6 +231,8 @@ const Baker = struct {
     project: Io.Dir,
     inputs: []Input,
     palette: Palette,
+    rich_names: rich.Names = .{},
+    rich_sources: std.StringHashMapUnmanaged([]const u8) = .empty,
     names: std.StringHashMapUnmanaged(u32) = .empty,
     texture_index: std.StringHashMapUnmanaged(u32) = .empty,
     textures: std.ArrayList(uib.Texture) = .empty,
@@ -287,7 +356,7 @@ const Baker = struct {
         var local = node.*;
         local.children = &.{};
         local.instance = null;
-        for ([_]schema.Property{ .tex, .tint, .font_file }) |prop| {
+        for ([_]schema.Property{ .tex, .tint, .font_file, .text }) |prop| {
             if (schema.property(node.*, prop)) |v| {
                 const normalized = try b.value(loc, asset_root, schema.nodeField(node.*, prop), prop, v);
                 switch (prop) {
@@ -300,6 +369,7 @@ const Baker = struct {
                         if (local.nine) |*nine| nine.tint = normalized.string;
                         if (local.text) |*t| t.tint = normalized.string;
                     },
+                    .text => local.text.?.str = normalized.text,
                     .font_file => if (local.text) |*t| {
                         t.font_file = normalized.font_file;
                     },
@@ -326,6 +396,7 @@ const Baker = struct {
     fn value(b: *Baker, loc: Location, asset_root: []const u8, field: []const u8, prop: schema.Property, v: schema.Value) !schema.Value {
         switch (prop) {
             .tex => return .{ .string = try b.texture(loc, asset_root, field, v.string) },
+            .text => return .{ .text = try b.bakeString(loc, field, v.text) },
             .tint => {
                 const s = v.string;
                 const parsed = if (std.mem.startsWith(u8, s, "#")) hex(s) else if (b.palette.map.get(s)) |color| hex(color) else null;
@@ -336,6 +407,39 @@ const Baker = struct {
             else => if (!schema.validValue(prop, v)) try b.problem(loc, field, "invalid .{s} value", .{@tagName(prop)}),
         }
         return v;
+    }
+
+    fn bakeString(b: *Baker, loc: Location, field: []const u8, source_value: schema.String) !schema.String {
+        if (!schema.validValue(.text, .{ .text = source_value }) or source_value == .baked_rich) {
+            try b.problem(loc, field, "invalid .text value", .{});
+            return .{ .literal = "" };
+        }
+        const markup, const key = switch (source_value) {
+            .rich => |source| .{ source, @as(?[]const u8, null) },
+            .rich_key => |source| .{ source.source, @as(?[]const u8, source.key) },
+            else => return source_value,
+        };
+        if (key) |name| {
+            const entry = try b.rich_sources.getOrPut(b.a, name);
+            if (!entry.found_existing) {
+                entry.value_ptr.* = markup;
+            } else if (!eql(entry.value_ptr.*, markup)) {
+                try b.problem(loc, field, "conflicting source markup for rich localization key '{s}'", .{name});
+            }
+        }
+        const args: rich.Arguments = @splat(null);
+        const capacity = try rich.Capacity.markup(markup, args);
+        const buffers = try capacity.alloc(b.a);
+        var diag: rich.Diagnostic = undefined;
+        const parsed = rich.parse(markup, b.rich_names, args, buffers, &diag) catch |err| switch (err) {
+            error.NoSpace => return err,
+            error.InvalidMarkup => {
+                try b.problem(loc, field, "rich text byte {d}: {s}", .{ diag.offset, @tagName(diag.reason) });
+                return .{ .literal = "" };
+            },
+        };
+        const wire = try rich_wire.encode(parsed, try b.a.alloc(u8, try rich_wire.encodedSize(parsed)));
+        return .{ .baked_rich = .{ .key = key, .wire = wire } };
     }
 
     fn asset(b: *Baker, loc: Location, root: []const u8, field: []const u8, path: []const u8) ![]const u8 {
@@ -919,4 +1023,21 @@ test "node fields win over selections including an explicitly written default" {
         .{ .path = "Button.ui.zon", .document = omitted },
     }, .{}));
     try std.testing.expect(std.mem.endsWith(u8, diag.messages.items[0], "min_w exceeds max_w"));
+}
+
+test "bad rich markup reports file, node, and byte offset" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var diag: zon.Diagnostics = .{ .arena = arena.allocator() };
+    const document = try zon.parse(a, "Broken.ui.zon",
+        \\.{ .name = "Broken", .kind = .screen, .root = .{ .name = "Root", .children = .{
+        \\    .{ .name = "Label", .text = .{ .style = "body", .str = .{ .rich = "Hi <b>there</i>" } } },
+        \\} } }
+    , &diag);
+    try std.testing.expectError(error.BakeFailed, build(a, &diag, .failing, Io.Dir.cwd(), &.{.{ .path = "Broken.ui.zon", .document = document }}, .{}));
+    try std.testing.expectEqual(1, diag.messages.items.len);
+    try std.testing.expect(std.mem.startsWith(u8, diag.messages.items[0], "Broken.ui.zon:"));
+    try std.testing.expect(std.mem.indexOf(u8, diag.messages.items[0], ".root.children[0].text.str") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diag.messages.items[0], "rich text byte 11: mismatched_close") != null);
 }

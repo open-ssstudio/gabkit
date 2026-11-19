@@ -219,59 +219,74 @@ fn checkWarmShapedFrames(device: gpu.Device, target: *gpu.Offscreen) !void {
     try checkBlendAndFilter(&drawer, target);
     const below: gpu.World = .{ .solid = .{ .dst = .{ .x = 30, .y = 30, .w = 2, .h = 2 }, .tint = .{ .r = 255, .g = 0, .b = 0, .a = 255 } } };
     const frames: usize = 64;
-    for (0..2) |phase| {
-        const ui_bytes = ui_counts.allocated_bytes;
-        const engine_bytes = engine_counts.allocated_bytes;
-        var uploads_seen: usize = 0;
-        const drawer_bytes = drawer_counts.allocated_bytes;
-        const sdl_bytes = Memory.bytes.load(.monotonic);
-        const sdl_calls = Memory.calls.load(.monotonic);
-        for (0..frames) |i| {
-            try screens[0].node(scroll).set(.y, if (i % 2 == 0) 1 else 2);
-            try screens[0].node(label).set(.text, .{ .literal = if (i % 2 == 0) "B" else "A" });
-            var layers: [5]gpu.Layer = undefined;
-            layers[1] = .{ .world = &.{below} };
-            for (&screens, [_]usize{ 0, 2, 3, 4 }) |*screen, slot| {
-                const collected = try screen.collect();
-                try std.testing.expectEqual(0, collected.uploads.len);
-                layers[slot] = .{ .ui = .{ .commands = collected.list.commands } };
-            }
-            const snapshot: gpu.Text = .capture(engine);
-            uploads_seen += snapshot.uploads.len;
-            const stats = try drawer.render(target.*, .{ .layers = &layers, .text = snapshot });
-            try std.testing.expectEqual(5, stats.quads);
-            try std.testing.expectEqual(1, stats.passes);
-            try std.testing.expectEqual(3, stats.draws);
-            if (phase == 0 and i == 0) {
-                try std.testing.expect(snapshot.uploads.len > 0);
-                try std.testing.expectEqual(0, engine.takeUploads().len);
-                var pixels: [32 * 32 * 4]u8 = undefined;
-                try target.readRgba(&pixels);
-                // Both screens render the shared glyph and the HUD renders its new glyph.
-                for ([_]usize{ 1, 6, 18 }) |top| {
-                    var visible = false;
-                    for (top..top + 6) |y| for (0..8) |x| {
-                        visible = visible or pixels[(y * 32 + x) * 4] != 0;
-                    };
-                    try std.testing.expect(visible);
+    for ([_]bool{ false, true }) |rich| {
+        for (0..2) |phase| {
+            const ui_bytes = ui_counts.allocated_bytes;
+            const engine_bytes = engine_counts.allocated_bytes;
+            var uploads_seen: usize = 0;
+            const drawer_bytes = drawer_counts.allocated_bytes;
+            const sdl_bytes = Memory.bytes.load(.monotonic);
+            const sdl_calls = Memory.calls.load(.monotonic);
+            for (0..frames) |i| {
+                try screens[0].node(scroll).set(.y, if (i % 2 == 0) 1 else 2);
+                if (rich) {
+                    const styles: []const ui.text_api.RichStyle = if (i % 2 == 0)
+                        &.{.{ .bold = true, .underline = true, .link = 1 }}
+                    else
+                        &.{.{ .italic = true, .underline = true, .link = 1, .tint = .{ 255, 192, 64, 255 } }};
+                    try screens[0].node(label).setRich(.{
+                        .text = if (i % 2 == 0) "B" else "A",
+                        .attrs = .{ .runs = &.{.{ .cp_start = 0, .cp_end = 1, .style_id = 0 }}, .styles = styles },
+                        .links = &.{"details"},
+                        .slots = &.{},
+                    });
+                } else {
+                    try screens[0].node(label).set(.text, .{ .literal = if (i % 2 == 0) "B" else "A" });
+                }
+                var layers: [5]gpu.Layer = undefined;
+                layers[1] = .{ .world = &.{below} };
+                for (&screens, [_]usize{ 0, 2, 3, 4 }) |*screen, slot| {
+                    const collected = try screen.collect();
+                    try std.testing.expectEqual(0, collected.uploads.len);
+                    layers[slot] = .{ .ui = .{ .commands = collected.list.commands } };
+                }
+                const snapshot: gpu.Text = .capture(engine);
+                uploads_seen += snapshot.uploads.len;
+                const stats = try drawer.render(target.*, .{ .layers = &layers, .text = snapshot });
+                try std.testing.expectEqual(if (rich) @as(usize, 6) else 5, stats.quads);
+                try std.testing.expectEqual(1, stats.passes);
+                try std.testing.expectEqual(3, stats.draws);
+                if (!rich and phase == 0 and i == 0) {
+                    try std.testing.expect(snapshot.uploads.len > 0);
+                    try std.testing.expectEqual(0, engine.takeUploads().len);
+                    var pixels: [32 * 32 * 4]u8 = undefined;
+                    try target.readRgba(&pixels);
+                    // Both screens render the shared glyph and the HUD renders its new glyph.
+                    for ([_]usize{ 1, 6, 18 }) |top| {
+                        var visible = false;
+                        for (top..top + 6) |y| for (0..8) |x| {
+                            visible = visible or pixels[(y * 32 + x) * 4] != 0;
+                        };
+                        try std.testing.expect(visible);
+                    }
                 }
             }
-        }
-        try drawer.wait();
-        if (phase == 0) {
-            try std.testing.expect(uploads_seen > 0);
-        } else {
-            try std.testing.expectEqual(0, uploads_seen);
-            const actual_engine_bytes = engine_counts.allocated_bytes - engine_bytes;
-            const actual_ui_bytes = ui_counts.allocated_bytes - ui_bytes;
-            const actual_drawer_bytes = drawer_counts.allocated_bytes - drawer_bytes;
-            const allocs = Memory.calls.load(.monotonic) - sdl_calls;
-            const bytes = Memory.bytes.load(.monotonic) - sdl_bytes;
-            std.debug.print("Layered shaped text and scroll, {d} measured frames: UI {d} B, text engine {d} B, drawer {d} B, SDL {d} allocation calls and {d} requested bytes\n", .{ frames, actual_ui_bytes, actual_engine_bytes, actual_drawer_bytes, allocs, bytes });
-            try std.testing.expectEqual(0, actual_ui_bytes);
-            try std.testing.expectEqual(0, actual_engine_bytes);
-            try std.testing.expectEqual(0, actual_drawer_bytes);
-            try std.testing.expectEqual(0, allocs);
+            try drawer.wait();
+            if (phase == 0) {
+                if (!rich) try std.testing.expect(uploads_seen > 0);
+            } else {
+                try std.testing.expectEqual(0, uploads_seen);
+                const actual_engine_bytes = engine_counts.allocated_bytes - engine_bytes;
+                const actual_ui_bytes = ui_counts.allocated_bytes - ui_bytes;
+                const actual_drawer_bytes = drawer_counts.allocated_bytes - drawer_bytes;
+                const allocs = Memory.calls.load(.monotonic) - sdl_calls;
+                const bytes = Memory.bytes.load(.monotonic) - sdl_bytes;
+                std.debug.print("Layered {s} text and scroll, {d} measured frames: UI {d} B, text engine {d} B, drawer {d} B, SDL {d} allocation calls and {d} requested bytes\n", .{ if (rich) "rich" else "plain", frames, actual_ui_bytes, actual_engine_bytes, actual_drawer_bytes, allocs, bytes });
+                try std.testing.expectEqual(0, actual_ui_bytes);
+                try std.testing.expectEqual(0, actual_engine_bytes);
+                try std.testing.expectEqual(0, actual_drawer_bytes);
+                try std.testing.expectEqual(0, allocs);
+            }
         }
     }
 }

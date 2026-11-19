@@ -11,9 +11,9 @@ comptime {
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
-    const argv = try arena.allocSentinel(?[*:0]const u8, args.len, null);
-    for (args, argv) |arg, *ptr| ptr.* = arg.ptr;
-    const result = host.app.Callbacks(Game).run(@intCast(argv.len), @ptrCast(argv.ptr));
+    const argv = try arena.allocSentinel([*c]u8, args.len, null);
+    for (args, argv) |arg, *ptr| ptr.* = @constCast(arg.ptr);
+    const result = host.app.Callbacks(Game).run(@intCast(argv.len), argv.ptr);
     if (result != 0) std.process.exit(@intCast(result));
 }
 
@@ -24,8 +24,17 @@ const Game = struct {
     tree: ui.tree.Tree,
     cache: ui.emit.Cache,
     elapsed: f32 = 0,
+    logged_first_frame: bool = false,
+    log_resumed_frame: bool = false,
 
     pub fn init(game: *Game, ctx: *host.app.Context, _: [][*c]u8) !void {
+        if (builtin.abi.isAndroid()) {
+            var length: usize = 0;
+            if (host.sdl.SDL_LoadFile("fixture/message.txt", &length)) |data| {
+                defer host.sdl.SDL_free(data);
+                host.sdl.SDL_Log("GabKit asset (%zu bytes): %s", length, @as([*:0]const u8, @ptrCast(data)));
+            }
+        }
         const a = std.heap.c_allocator;
         game.drawer = try gpu.Drawer.init(a, ctx.device, .{});
         errdefer game.drawer.deinit();
@@ -43,10 +52,20 @@ const Game = struct {
         }, "Title", game.text.apiEngine());
         game.cache = .init(a);
         game.elapsed = 0;
+        game.logged_first_frame = false;
+        game.log_resumed_frame = false;
     }
 
-    pub fn event(_: *Game, ctx: *host.app.Context, e: host.app.Event) !void {
+    pub fn event(game: *Game, ctx: *host.app.Context, e: host.app.Event) !void {
         if (e == .back) ctx.stop = true;
+        if (builtin.abi.isAndroid()) switch (e) {
+            .background => host.sdl.SDL_Log("GabKit lifecycle .background"),
+            .foreground => {
+                host.sdl.SDL_Log("GabKit lifecycle .foreground");
+                game.log_resumed_frame = game.logged_first_frame;
+            },
+            else => {},
+        };
     }
 
     pub fn tick(game: *Game, _: *host.app.Context, dt: f32) !void {
@@ -71,6 +90,15 @@ const Game = struct {
             error.SwapchainUnavailable => return,
             else => return failure,
         };
+        if (builtin.abi.isAndroid()) {
+            if (!game.logged_first_frame) {
+                host.sdl.SDL_Log("GabKit first frame submitted");
+                game.logged_first_frame = true;
+            } else if (game.log_resumed_frame) {
+                host.sdl.SDL_Log("GabKit resumed frame submitted");
+                game.log_resumed_frame = false;
+            }
+        }
     }
 
     pub fn quit(game: *Game, _: *host.app.Context) void {

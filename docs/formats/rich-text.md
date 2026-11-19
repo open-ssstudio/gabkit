@@ -16,3 +16,10 @@ Style flags use bits 0–5 for catalog style presence, bold, italic, underline, 
 Object flags use bits 0–1 for alignment (0 baseline, 1 center, 2 cap), and bit 2 for tint inheritance. The other bits must be zero. Objects point to U+FFFC and appear in increasing codepoint order. Runs and slots are sorted and nonoverlapping. Runs are nonempty and gaps use the base style. Slots can be empty after argument substitution.
 
 Decoding borrows text and link names from the wire and writes records into caller-provided buffers. The record ends immediately after the slot table.
+
+## Baked inline icons
+
+A `ui-bake --rich-names names.zon` icon entry supplies `.name` and a PNG path in `.value`, relative to
+the bake directory. `.inherit_tint` defaults to false for full-color icons, which keep their texture
+RGB and use the node's alpha. Set `.inherit_tint = true` for monochrome icons that should take the
+label's tint and enclosing rich color.

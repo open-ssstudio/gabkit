@@ -29,6 +29,9 @@ pub const Constraint = struct {
 pub const Localize = struct {
     ptr: *anyopaque,
     lookup: *const fn (*anyopaque, []const u8) []const u8,
+    /// Return a validated GKRT template that stays valid until the next locale change,
+    /// or null to use the baked source.
+    lookupRich: ?*const fn (*anyopaque, []const u8) ?[]const u8 = null,
 };
 
 pub const Node = struct {
@@ -71,19 +74,63 @@ pub const Node = struct {
     cmd_end: u32 = 0,
     style: ?text.StyleId = null,
     text_cache: [2]?TextEntry = .{ null, null },
+    text_args: ?*TextArgs = null,
     owned_strings: [4]std.ArrayList(u8) = @splat(.empty),
 
     pub const TextBlock = struct {
         id: text.LayoutId,
         x: f32,
         y: f32,
+        em: f32 = 0,
+        sdf_base: f32 = 0,
+        line_alignment: LineAlignment = .none,
+        rich_wire: ?[]const u8 = null,
 
-        pub fn glyphRect(block: TextBlock, glyph: text.Glyph) draw.Rect {
-            return .{ .x = block.x + glyph.dst.x, .y = block.y + glyph.dst.y, .w = glyph.dst.w, .h = glyph.dst.h };
+        pub fn glyphRect(block: TextBlock, glyph: text.Glyph, offset: f32) draw.Rect {
+            return .{ .x = block.x + offset + glyph.dst.x, .y = block.y + glyph.dst.y, .w = glyph.dst.w, .h = glyph.dst.h };
         }
+
+        pub fn lines(block: TextBlock, engine: text.Engine) []const text.Line {
+            return if (block.line_alignment != .none) engine.lines(block.id) else &.{};
+        }
+
+        pub fn cursor(block: TextBlock, engine: text.Engine) LineCursor {
+            return .{ .lines = block.lines(engine), .alignment = block.line_alignment };
+        }
+
+        pub const LineAlignment = union(enum) {
+            none,
+            wrapped_overflow,
+            unwrapped: struct { spare: f32, halign: text.HAlign },
+
+            pub fn offset(alignment: LineAlignment, line: text.Line) f32 {
+                return switch (alignment) {
+                    .none => 0,
+                    .wrapped_overflow => @min(0, line.inset),
+                    .unwrapped => |value| text.lineInset(value.spare, line.direction, value.halign),
+                };
+            }
+        };
+
+        const LineCursor = struct {
+            lines: []const text.Line,
+            alignment: LineAlignment,
+
+            pub fn offset(c: *LineCursor, index: usize, comptime end_field: enum { glyph_end, link_end }) f32 {
+                while (c.lines.len != 0 and index >= @field(c.lines[0], @tagName(end_field))) {
+                    c.lines = c.lines[1..];
+                }
+                return if (c.lines.len != 0) c.alignment.offset(c.lines[0]) else 0;
+            }
+        };
     };
 
-    const TextEntry = struct { width: ?f32, layout: text.Layout };
+    const TextArgs = struct {
+        table: text.rich.Arguments = @splat(null),
+        bytes: std.ArrayList(u8) = .empty,
+    };
+
+    const TextEntry = struct { width: ?f32, layout: text.Layout, rich_wire: ?[]const u8 = null };
 
     pub fn boundary(n: *const Node) bool {
         return independent(n.p.size.w) and independent(n.p.size.h);
@@ -93,6 +140,39 @@ pub const Node = struct {
         return switch (size) {
             .px, .percent, .parent, .fill, .fill_weight => true,
             else => false,
+        };
+    }
+};
+
+const RichScratch = struct {
+    bytes: std.ArrayList(u8) = .empty,
+    runs: std.ArrayList(text.StyleRun) = .empty,
+    styles: std.ArrayList(text.RichStyle) = .empty,
+    style_lookup: std.ArrayList(u32) = .empty,
+    objects: std.ArrayList(text.Object) = .empty,
+    links: std.ArrayList([]const u8) = .empty,
+    slots: std.ArrayList(text.rich.Slot) = .empty,
+
+    fn deinit(s: *RichScratch, a: Allocator) void {
+        inline for (@typeInfo(RichScratch).@"struct".field_names) |field| @field(s, field).deinit(a);
+    }
+
+    fn buffers(s: *RichScratch, a: Allocator, cap: text.rich.Capacity, substitute: bool) Allocator.Error!text.rich.Buffers {
+        if (substitute) {
+            try s.bytes.resize(a, cap.text);
+            try s.style_lookup.resize(a, std.math.mul(usize, cap.styles, 2) catch return error.OutOfMemory);
+        }
+        inline for (.{ "runs", "styles", "objects", "links", "slots" }) |field|
+            try @field(s, field).resize(a, @field(cap, field));
+        return .{
+            .text = s.bytes.items,
+            .runs = s.runs.items,
+            .styles = s.styles.items,
+            .style_lookup = s.style_lookup.items,
+            .objects = s.objects.items,
+            .links = s.links.items,
+            .slots = s.slots.items,
+            .stack = &.{},
         };
     }
 };
@@ -107,6 +187,9 @@ pub const Tree = struct {
     nodes: []Node,
     engine: ?text.Engine,
     localize: ?Localize = null,
+    rich_wire_scratch: std.ArrayList(u8) = .empty,
+    rich_decode: RichScratch = .{},
+    rich_substitute: RichScratch = .{},
     language: []const u8 = "",
     identity: u32,
     revision: u64 = 1,
@@ -144,6 +227,12 @@ pub const Tree = struct {
         /// Left, top, right, bottom in device pixels.
         safe: [4]f32 = .{ 0, 0, 0, 0 },
         rtl: bool = false,
+        /// Set by a host that supplies an explicit text direction, including LTR.
+        text_direction: ?text.Direction = null,
+
+        pub fn textDirection(view: View) ?text.Direction {
+            return view.text_direction orelse if (view.rtl) @as(?text.Direction, .rtl) else null;
+        }
     };
 
     /// The model and engine must outlive the tree.
@@ -223,7 +312,14 @@ pub const Tree = struct {
         for (t.nodes) |*n| {
             t.invalidateText(n);
             for (&n.owned_strings) |*buffer| buffer.deinit(t.a);
+            if (n.text_args) |args| {
+                args.bytes.deinit(t.a);
+                t.a.destroy(args);
+            }
         }
+        t.rich_wire_scratch.deinit(t.a);
+        t.rich_decode.deinit(t.a);
+        t.rich_substitute.deinit(t.a);
         var pools = t.components.valueIterator();
         while (pools.next()) |pool| {
             pool.template.deinit();
@@ -369,8 +465,11 @@ pub const Tree = struct {
         const generation = if (previous == std.math.maxInt(u32)) 1 else previous + 1;
         for (template.nodes, t.nodes[root..][0..template.nodes.len]) |base, *node| {
             const strings = node.owned_strings;
+            const args = node.text_args;
             node.* = base;
             node.owned_strings = strings;
+            node.text_args = args;
+            if (args) |storage| storage.table = @splat(null);
             node.generation = generation;
             node.item_root = root;
             node.parent = shift(base.parent, root);
@@ -466,7 +565,11 @@ pub const Tree = struct {
 
     pub fn setValue(t: *Tree, node_id: Id, prop: schema.Property, value: schema.Value) Error!void {
         const id = t.slot(node_id) orelse return error.UnknownNode;
-        if (!schema.validValue(prop, value)) return error.InvalidValue;
+        if (!schema.validValue(prop, value) or (prop == .text and (value.text == .rich or value.text == .rich_key or value.text == .baked_rich))) return error.InvalidValue;
+        return t.setResolvedValue(id, prop, value);
+    }
+
+    fn setResolvedValue(t: *Tree, id: Index, prop: schema.Property, value: schema.Value) Error!void {
         if (prop == .state) return t.select(id, value.state, true);
         const n = &t.nodes[id];
         const old = n.p;
@@ -476,7 +579,12 @@ pub const Tree = struct {
         if (!assign(&new, prop, value)) unreachable;
         try validateProperties(t.model, new);
         const owned = switch (prop) {
-            .text => .{ &n.owned_strings[0], if (value.text == .literal) value.text.literal else value.text.key },
+            .text => .{ &n.owned_strings[0], switch (value.text) {
+                .literal => |bytes| bytes,
+                .key => |bytes| bytes,
+                .baked_rich => |b| b.wire,
+                .rich, .rich_key => unreachable,
+            } },
             .style => .{ &n.owned_strings[1], value.string },
             .tint => .{ &n.owned_strings[2], value.string },
             .font_file => .{ &n.owned_strings[3], value.font_file orelse "" },
@@ -496,7 +604,12 @@ pub const Tree = struct {
             buffer.items.len = bytes.len;
             std.mem.copyForwards(u8, buffer.items, bytes);
             const stored: schema.Value = switch (prop) {
-                .text => .{ .text = if (value.text == .literal) .{ .literal = buffer.items } else .{ .key = buffer.items } },
+                .text => .{ .text = switch (value.text) {
+                    .literal => .{ .literal = buffer.items },
+                    .key => .{ .key = buffer.items },
+                    .baked_rich => .{ .baked_rich = .{ .key = null, .wire = buffer.items } },
+                    .rich, .rich_key => unreachable,
+                } },
                 .style, .tint => .{ .string = buffer.items },
                 .font_file => .{ .font_file = if (value.font_file != null) buffer.items else null },
                 else => unreachable,
@@ -509,6 +622,61 @@ pub const Tree = struct {
             }
             t.commit(id, old, new);
         }
+    }
+
+    pub fn setRich(t: *Tree, node_id: Id, value: text.rich.Attributed) Error!void {
+        const id = t.slot(node_id) orelse return error.UnknownNode;
+        if (t.nodes[id].p.text == null) return error.InvalidProperty;
+        // Builder arguments are already part of the text. Slot metadata belongs to compiled templates.
+        var built = value;
+        built.slots = &.{};
+        const len = text.rich_wire.encodedSize(built) catch return error.InvalidValue;
+        try t.rich_wire_scratch.resize(t.a, len);
+        const wire = text.rich_wire.encode(built, t.rich_wire_scratch.items) catch return error.InvalidValue;
+        _ = t.decodeRich(wire, null, null) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.InvalidValue,
+        };
+        return t.setResolvedValue(id, .text, .{ .text = .{ .baked_rich = .{ .key = null, .wire = wire } } });
+    }
+
+    /// Copies arguments into retained node storage. Pass null to clear them.
+    pub fn setTextArgs(t: *Tree, node_id: Id, args: ?*const text.rich.Arguments) Error!void {
+        const id = t.slot(node_id) orelse return error.UnknownNode;
+        const n = &t.nodes[id];
+        const style = n.p.text orelse return error.InvalidProperty;
+        if (style.str != .baked_rich) return error.InvalidProperty;
+        if (args) |table| {
+            var size: usize = 0;
+            for (table) |argument| if (argument) |bytes| {
+                if (!std.unicode.utf8ValidateSlice(bytes)) return error.InvalidValue;
+                size = std.math.add(usize, size, bytes.len) catch return error.OutOfMemory;
+            };
+            const storage = n.text_args orelse blk: {
+                const storage = try t.a.create(Node.TextArgs);
+                storage.* = .{};
+                break :blk storage;
+            };
+            errdefer if (n.text_args == null) t.a.destroy(storage);
+            try storage.bytes.resize(t.a, size);
+            var offset: usize = 0;
+            for (table, &storage.table) |argument, *saved| {
+                saved.* = if (argument) |bytes| blk: {
+                    const dest = storage.bytes.items[offset..][0..bytes.len];
+                    @memcpy(dest, bytes);
+                    offset += bytes.len;
+                    break :blk dest;
+                } else null;
+            }
+            n.text_args = storage;
+        } else if (n.text_args) |storage| {
+            storage.table = @splat(null);
+        }
+        t.invalidateText(n);
+        t.markInk(id);
+        t.markPaint(id);
+        if (n.p.size.w == .fit or n.p.size.h == .fit) t.markLayout(id);
+        t.revision +%= 1;
     }
 
     pub const Address = struct { id: Id, prop: schema.Property, category: []const u8 };
@@ -703,12 +871,7 @@ pub const Tree = struct {
     pub fn textLayout(t: *Tree, n: *Node, wrap_width: ?f32) text.Error!?text.Layout {
         const style = n.p.text orelse return null;
         const width = if (style.wrap == .word) wrap_width else null;
-        const bytes = switch (style.str) {
-            .literal => |s| s,
-            .key => |key| if (t.localize) |loc| loc.lookup(loc.ptr, key) else key,
-        };
-        if (bytes.len == 0) return null;
-        const engine = t.engine orelse return error.UnknownStyle;
+
         for (&n.text_cache, 0..) |*cached, i| {
             if (cached.*) |entry| {
                 if (entry.width != width) continue;
@@ -716,6 +879,45 @@ pub const Tree = struct {
                 return entry.layout;
             }
         }
+        const result = switch (style.str) {
+            .literal => |bytes| try t.shapeText(n, style, width, bytes, null),
+            .key => |key| try t.shapeText(n, style, width, if (t.localize) |loc| loc.lookup(loc.ptr, key) else key, null),
+            .baked_rich => |b| try t.shapeRich(n, style, width, b),
+            .rich, .rich_key => return error.InvalidAttributes,
+        } orelse return null;
+        n.text_cache[1] = n.text_cache[0];
+        n.text_cache[0] = result;
+        return result.layout;
+    }
+
+    fn shapeRich(t: *Tree, n: *Node, style: schema.Text, width: ?f32, baked: schema.String.BakedRich) text.Error!?Node.TextEntry {
+        const args = if (n.text_args) |storage| &storage.table else null;
+        if (baked.key) |key| if (t.localize) |loc| if (loc.lookupRich) |lookup| {
+            if (lookup(loc.ptr, key)) |wire| {
+                if (t.shapeRichWire(n, style, width, wire, args, t.model.rich_catalog)) |result| {
+                    return result;
+                } else |err| switch (err) {
+                    error.InvalidAttributes, error.UnknownStyle, error.FontLoad => std.log.scoped(.gk_ui).warn(
+                        "lookupRich for '{s}' failed with {s}; using baked source",
+                        .{ key, @errorName(err) },
+                    ),
+                    else => return err,
+                }
+            }
+        };
+        return t.shapeRichWire(n, style, width, baked.wire, args, null);
+    }
+
+    fn shapeRichWire(t: *Tree, n: *Node, style: schema.Text, width: ?f32, wire: []const u8, args: ?*const text.rich.Arguments, catalog: ?uib.RichCatalog) text.Error!?Node.TextEntry {
+        const attributed = try t.decodeRich(wire, args, catalog);
+        var result = (try t.shapeText(n, style, width, attributed.text, attributed.attrs)) orelse return null;
+        result.rich_wire = wire;
+        return result;
+    }
+
+    fn shapeText(t: *Tree, n: *Node, style: schema.Text, width: ?f32, bytes: []const u8, attrs: ?text.Attributes) text.Error!?Node.TextEntry {
+        if (bytes.len == 0) return null;
+        const engine = t.engine orelse return error.UnknownStyle;
         if (n.style == null) n.style = try engine.style(style.style);
         if (n.text_cache[1]) |entry| engine.release(entry.layout.id);
         n.text_cache[1] = null;
@@ -729,10 +931,37 @@ pub const Tree = struct {
             .line_height = style.line_height,
             .scale = t.scale,
             .lang = t.language,
+            .direction = if (t.view) |view| view.textDirection() else null,
+            .rich = attrs,
         });
-        n.text_cache[1] = n.text_cache[0];
-        n.text_cache[0] = .{ .width = width, .layout = result };
-        return result;
+        return .{ .width = width, .layout = result };
+    }
+
+    pub fn linkName(t: *Tree, node: Id, link: u16) ?[]const u8 {
+        const n = t.readNode(node) orelse return null;
+        const block = n.text_block orelse return null;
+        const wire = block.rich_wire orelse return null;
+        const capacity = text.rich_wire.capacity(wire) catch return null;
+        if (link == 0 or link > capacity.links) return null;
+        // Layout already reserved these buffers for this wire.
+        const buffers = t.rich_decode.buffers(.failing, capacity, false) catch return null;
+        const parsed = text.rich_wire.decode(wire, buffers) catch return null;
+        return parsed.links[link - 1];
+    }
+
+    fn decodeRich(t: *Tree, wire: []const u8, args: ?*const text.rich.Arguments, catalog: ?uib.RichCatalog) text.Error!text.rich.Attributed {
+        var capacity = text.rich_wire.capacity(wire) catch return error.InvalidAttributes;
+        const parsed = text.rich_wire.decode(wire, try t.rich_decode.buffers(t.a, capacity, false)) catch return error.InvalidAttributes;
+        for (parsed.attrs.objects) |object| {
+            if (object.icon.id >= t.model.textures.len) return error.InvalidAttributes;
+        }
+        if (catalog) |ids| if (!ids.accepts(parsed.attrs.styles)) return error.InvalidAttributes;
+        if (args == null or parsed.slots.len == 0) return parsed;
+        capacity.text = parsed.text.len;
+        for (parsed.slots) |arg_slot| {
+            if (args.?[arg_slot.index]) |arg| capacity.text = std.math.add(usize, capacity.text, arg.len) catch return error.OutOfMemory;
+        }
+        return text.rich.substitute(parsed, args.?.*, try t.rich_substitute.buffers(t.a, capacity, true)) catch return error.InvalidAttributes;
     }
 };
 

@@ -11,6 +11,7 @@ const text = @import("gk_ui_text_api");
 const Allocator = std.mem.Allocator;
 /// Stable 64-bit node identifier for the lifetime of a live node.
 pub const Id = tree.Id;
+pub const rich = text.rich;
 
 pub const Project = struct {
     arena: std.heap.ArenaAllocator,
@@ -100,9 +101,11 @@ pub const Screen = struct {
     }
 
     pub fn setLocale(s: *Screen, language: []const u8, rtl: bool, lookup: ?tree.Localize) void {
-        const direction_only = s.view.rtl != rtl and schema.eql(s.runtime.language, language) and
+        const direction: text.Direction = if (rtl) .rtl else .ltr;
+        const direction_only = s.view.textDirection() != direction and schema.eql(s.runtime.language, language) and
             std.meta.eql(s.runtime.localize, lookup);
         s.view.rtl = rtl;
+        s.view.text_direction = direction;
         if (direction_only) {
             s.runtime.language = language;
         } else {
@@ -151,6 +154,20 @@ pub const Screen = struct {
     pub fn hitTest(s: *Screen, x: f32, y: f32, policy: ?hit.Policy) layout.Error!?Id {
         _ = try layout.ensure(&s.runtime, s.view);
         return hit.hitTest(&s.runtime, x, y, policy);
+    }
+
+    pub fn linkAt(s: *Screen, x: f32, y: f32) layout.Error!?hit.LinkHit {
+        return s.linkAtWithPolicy(x, y, null);
+    }
+
+    pub fn linkAtWithPolicy(s: *Screen, x: f32, y: f32, policy: ?hit.Policy) layout.Error!?hit.LinkHit {
+        _ = try layout.ensure(&s.runtime, s.view);
+        return hit.linkAtWithPolicy(&s.runtime, x, y, policy);
+    }
+
+    /// Resolve a hit against the laid-out text. The name borrows the node's current template.
+    pub fn linkName(s: *Screen, target: hit.LinkHit) ?[]const u8 {
+        return s.runtime.linkName(target.node, target.link);
     }
 
     pub const Info = struct {
@@ -206,6 +223,16 @@ pub const NodeHandle = struct {
         try n.screen.runtime.set(n.id, prop, value);
     }
 
+    /// Copies the builder output into retained node storage.
+    pub fn setRich(n: NodeHandle, value: rich.Attributed) tree.Error!void {
+        try n.screen.runtime.setRich(n.id, value);
+    }
+
+    /// Copies the argument table and its strings into retained storage for a rich template.
+    pub fn setTextArgs(n: NodeHandle, args: ?*const rich.Arguments) tree.Error!void {
+        try n.screen.runtime.setTextArgs(n.id, args);
+    }
+
     pub fn setState(n: NodeHandle, category: []const u8, name: []const u8) tree.Error!void {
         try n.screen.runtime.setState(n.id, category, name);
     }
@@ -230,6 +257,16 @@ pub fn TypedNode(comptime properties: []const schema.Property, comptime StateEnu
             comptime if (std.mem.indexOfScalar(schema.Property, properties, prop) == null)
                 @compileError("node has no '" ++ @tagName(prop) ++ "' setter");
             try n.screen.node(n.id).set(prop, value);
+        }
+
+        /// Copies the builder output into retained node storage.
+        pub fn setRich(n: Self, value: rich.Attributed) tree.Error!void {
+            try n.screen.node(n.id).setRich(value);
+        }
+
+        /// Copies the argument table and its strings into retained storage for a rich template.
+        pub fn setTextArgs(n: Self, args: ?*const rich.Arguments) tree.Error!void {
+            try n.screen.node(n.id).setTextArgs(args);
         }
 
         pub fn setState(n: Self, comptime category: []const u8, state: @field(States, category)) tree.Error!void {

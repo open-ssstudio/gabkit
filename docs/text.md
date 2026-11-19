@@ -27,11 +27,14 @@ Set `Options.text_scale` from the OS content size and call `setTextScale` when i
 
 ## Shaping and layout
 
-The engine replaces each invalid UTF-8 byte with U+FFFD, including bytes in a truncated sequence. It finds line and grapheme boundaries and itemizes each paragraph by script and font coverage. It tries to keep a whole grapheme in one font so the face can position combining marks. Paragraphs use a single base direction. Neutral text aligns to the interface direction and numeric strings retain digit order. SheenBidi and mixed-direction reordering are U7 work.
+The engine replaces each invalid UTF-8 byte with U+FFFD, including bytes in a truncated sequence. It finds line and grapheme boundaries and itemizes each paragraph by script and font coverage. It tries to keep a whole grapheme in one font so the face can position combining marks. Paragraphs use a single base direction. For neutral paragraphs, each `Request.direction` can override the engine’s default interface direction.
+Numeric strings retain digit order, and strong LTR paragraphs keep their LTR alignment in an RTL interface. SheenBidi and mixed-direction reordering are U7 work.
 
 The engine shapes runs between word or legal line-break boundaries. Its shared four-way cache keys entries by face and variation, bitmap size class in 1/64 canvas pixels, OpenType features, script, direction, language and codepoints. It stores normalized advances and offsets in em units. The default is 1,024 sets. Runs above 128 codepoints or 256 output glyphs use reusable scratch storage.
 
 `Wrap.word` honors the Unicode line opportunities, including Japanese punctuation, and lets an indivisible word overflow if it exceeds the width of an empty line. Both wrapping modes trim trailing whitespace from each line’s advance and measured width. Hard breaks include CRLF, Unicode line separators and paragraph separators. `max_lines` caps the paragraph block and adds U+2026 when it fits, reshaping the surviving prefix at a grapheme boundary. Alignment uses the offered width, or the widest line for an unbounded block. The metrics width is the widest line’s advance.
+`Engine.lines` returns each line’s width, signed inset, direction, and glyph and link-cell ranges. Glyph and link coordinates include
+positive insets. The UI runtime applies the negative part for an overflowing wrapped line, including link hit testing. Unwrapped paragraphs also align independently to the UI box.
 
 `prewarmAt` shapes and rasterizes a batch using the screen’s language, bitmap zoom, wrap width and line cap. It continues after individual `OutOfMemory` failures and returns the number of strings that failed. `prewarm` uses default requests and reports `OutOfMemory` if any strings failed. Prewarming releases its own pins after each string, so a batch can exceed the atlas budget and leave the most recently used glyphs resident. Apply `takeUploads` before opening the screen.
 
@@ -43,13 +46,20 @@ Parse localized templates with `gk_ui_text.rich.parse` and pass the returned UTF
 
 `rich.Capacity.markup` calculates upper bounds. For N input bytes and T occurrences of `<`, reserve N plus the byte lengths of the argument values at every matching slot spelling for the clean text, T + 1 runs and flattened styles, and T stack frames. Reserve one slot per `{`, one object per `<icon=`, and one link per `<link=` up to 65,535 distinct names. For manually supplied buffers, reserve two u32 `style_lookup` slots per style. Run byte offsets are optional. `Capacity.alloc` accepts one arena for all tables. For substitution of a parsed template, reserve its text bytes plus all replacement bytes, its existing runs and styles, objects, links and slots, and zero stack frames.
 
-`rich_wire` encodes the [versioned rich-text record](formats/rich-text.md) for the future string table.
+`rich_wire` encodes the [versioned rich-text record](formats/rich-text.md) used in baked UI and locale data.
+Games can call `rich_validate.importWire` with the original and translated markup and the project's
+matching name tables. It returns the issues and a wire record when validation produces no errors.
+Translated links keep their IDs from the source string. Use that record in the host's `lookupRich` callback. The wire must remain valid until the next locale change. A null lookup uses the baked source.
+Invalid wire records log a warning and use the baked source.
 
 Itemization splits for face and real emphasis, features, language, raster mode and bitmap size class. An interior shaping-style boundary supplies the paragraph via HarfBuzz’s item offset and length. Those cache entries additionally key on the catalog style and the five codepoints of context on each side used by HarfBuzz. Paint-only spans reuse the same shaped words as plain text. The first codepoint of a shaped cluster supplies tint, link, FX, decoration, synthetic weight and slant, and SDF size. SDF size scales the normalized glyph advance, offset and quad after shaping. A requested emphasis uses a real face or variation when the chain has one covering the cluster. The base style defines line metrics at a given size. Larger text can grow the line using those metrics and the requested line-height multiplier. Malformed run ranges, object entries and unrepresentable rich sizes return `InvalidAttributes`.
 
 An attributed U+FFFC emits an icon quad in place of its shaped glyph. Advances, dimensions and bearings are em-relative. Baseline aligns the bottom, cap aligns the top to cap height, and center aligns the icon midpoint halfway between cap height and baseline. A vertical bearing moves the icon up. The surrounding line grows to enclose the icon. The engine suppresses adjacent soft breaks unless whitespace separates the icon from its neighbour. `nobr` suppresses soft breaks inside its span. Hard breaks still end paragraphs.
 
-Each quad carries its kind, one-based index into the flattened style table, tint, link, FX, cluster and logical reveal order. Order is the zero-based codepoint index of the cluster, so marks and ligatures reveal together in reading order even when quads are emitted right-to-left. `linkAt` takes a layout-local point and returns the link for the shaped pen-advance cell under that point, or zero. Cells span the full line height and include linked whitespace between words. Icons and underline or strike rules share the quad stream and use no atlas entry.
+For attributed layouts, `richGlyphs(id)` returns a side array parallel to `glyphs(id)`, with kind,
+one-based index into the flattened style table, tint, link, FX, cluster and logical reveal order.
+Plain layouts return an empty side array. Request `.rich = .{}` to collect logical order for
+unstyled text. `Layout.em` is the scaled base style size. Order is the zero-based codepoint index of the cluster, so marks and ligatures reveal together in reading order even when quads are emitted right-to-left. `linkAt` takes a layout-local point and returns the link for the shaped pen-advance cell under that point, or zero. Cells span the full line height and include linked whitespace between words. Icons and underline or strike rules share the quad stream and use no atlas entry.
 
 For host drawing, combine quad RGBA8 with the node tint and pass it as vertex colour. Use `kind` to route icon IDs to the host’s icon texture and decoration quads to solid fill. Shear a synthetic italic quad horizontally around its `baseline` by `slant × (baseline − y)`. Apply synthetic `bold` to the distance field for fill, outline, glow and shadow. The per-side offset is `bold × sdf_px / 2` texels, so the total widening matches bitmap synthesis. Bitmap synthesis centers the emboldened FreeType outline before rasterization and caches the result as a separate atlas variant. Bitmap quads use ordinary coverage sampling. `em` supplies per-quad SDF antialiasing scale. A host can pass FX, logical order and time to a vertex or paint stage for wave, shake and fade without relayout. A typewriter can discard quads with `order >= reveal_until`. Layout coordinates and link hit testing describe the unanimated layout.
 
@@ -142,20 +152,28 @@ The tests embed the corpora from the pinned Unicode 18.0 UCD dependency and load
 | LB31.01 | Missing default break after small kana in four contexts | 4 |
 | GB9.3 | Extra break in updated Indic conjunct-linker cases | 10 |
 
-Six interleaved ReleaseFast benchmark pairs on the same machine compared the committed U3b fixes with `bbcd817`. The baseline checkout uses the same timing and allocation counters for the plain workload. Each warm screen lays out 200 strings across 101 measured frames. The rich screen uses three style runs per string. Cold measurements use 15 fresh engines per case. The table shows the median of each set of six run results and the range of run medians.
+Six interleaved ReleaseFast `zig build text-bench` pairs compared the integration through the
+glyph side array with `392ca7a`. Both checkouts ran on CPU 2 of an Intel Core i5-13600KF, reversing
+the order in alternate pairs. Each warm run laid out 200 strings over 101 measured frames.
+Cold runs used 15 fresh engines per case. Times are medians of six run results, with the span
+of run medians in parentheses. Paired changes use the median and span of the six within-pair
+percentage changes. The ranges include one slower integration run.
 
-| Workload | `bbcd817` | U3b review fixes |
-|---|---:|---:|
-| Warm plain screen, median / p95 (range) | 626 / 634 µs (626–631 µs) | 653 / 661 µs (649–668 µs) |
-| Warm rich screen, median / p95 (range) | — | 739.5 / 744.5 µs (729–752 µs) |
-| Cold plain Japanese, median (range) | 30.023 ms (30.007–30.136 ms) | 29.957 ms (29.924–30.418 ms) |
-| Cold rich Japanese, median (range) | — | 33.715 ms (33.307–33.964 ms) |
-| Cold plain Japanese, median Zig bytes/layout | 2,327,160 | 2,336,868 |
-| Cold rich Japanese, median Zig bytes/layout | — | 2,344,020 |
+| Workload | `392ca7a` | Integration | Paired change |
+|---|---:|---:|---:|
+| Warm plain screen, median / p95 (µs) | 655.5 / 672 (650–667) | 630 / 637 (624–886) | −3.82% (−4.69% to +32.83%) |
+| Warm rich screen, median / p95 (µs) | 736.5 / 748 (732–750) | 766.5 / 789 (756–1,109) | +3.17% (+2.13% to +51.30%) |
+| Cold plain Japanese, median (µs) | 30,534 (30,003–30,946) | 30,446 (30,412–35,353) | −0.04% (−0.70% to +15.23%) |
+| Cold rich Japanese, median (µs) | 33,848 (33,310–34,069) | 33,528.5 (33,385–35,104) | −0.58% (−1.28% to +3.04%) |
+| Cold plain Japanese, median Zig bytes/layout | 2,336,868 | 2,333,832 | |
+| Cold rich Japanese, median Zig bytes/layout | 2,344,020 | 2,344,116 | |
 
-Across all six pairs, warm plain layout took a median of 27 µs (+4.31%) longer, with paired differences of 20–37 µs (+3.18% to +5.86%). The remaining cost comes from the larger `api.Glyph`. U3b keeps its added fields for additivity and defers moving them to a side array to the integration pass. Every warm case measured zero Zig bytes per frame and 262,600/262,600 shaped-word cache hits. Each case used one 1 MiB atlas layer.
+The median within-pair warm plain change was −25 µs. The warm benchmark cases allocated zero Zig
+bytes per frame and recorded 262,600/262,600 shaped-word cache hits in every run. Each case used one
+1 MiB atlas layer.
 
-The retained 200-string counting tests include glyph access and release. Across nine warmed frames each, plain text measured 23,400/23,400 hits and rich text measured 27,000/27,000 hits. Both allocated zero Zig bytes and produced zero uploads. Initial font mapping and zstd decompression, cache misses and rasterization can allocate inside native libraries. The engine retains Zig scratch buffers and layout slots at their observed high-water marks. New strings, glyph variants or concurrency beyond the warmed working set may grow that storage.
+The retained 200-string tests include glyph access and release. Both allocated zero Zig bytes and
+produced zero uploads across nine warmed frames. Initial font mapping and zstd decompression, cache misses and rasterization can allocate inside native libraries. The engine retains Zig scratch buffers and layout slots at their observed high-water marks. New strings, glyph variants or concurrency beyond the warmed working set may grow that storage.
 
 ## Licences and notices
 

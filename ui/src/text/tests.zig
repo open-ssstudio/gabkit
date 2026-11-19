@@ -133,6 +133,14 @@ test "neutral text starts from the interface edge and CRLF forms one break" {
     try t.expectEqual(@as(u32, 3), number.metrics.lines);
     try t.expect(api.glyphs(number.id)[0].dst.x > 150);
     try t.expectEqual(text.Direction.rtl, engine.lines.items[0].dir);
+    const ltr = try api.layout(&.{ .style = style, .text = "42", .max_width = 200, .direction = .ltr });
+    defer api.release(ltr.id);
+    try t.expectEqual(text.Direction.ltr, ltr.direction.?);
+    try t.expect(api.glyphs(ltr.id)[0].dst.x < 10);
+    const word = try api.layout(&.{ .style = style, .text = "left", .max_width = 200, .direction = .rtl });
+    defer api.release(word.id);
+    try t.expectEqual(text.Direction.ltr, word.direction.?);
+    try t.expect(api.glyphs(word.id)[0].dst.x < 10);
     const digits = [_][]const u8{ "4", "2" };
     for (digits, api.glyphs(number.id)[0..2]) |digit, actual| {
         const single = try api.layout(&.{ .style = style, .text = digit, .max_width = null });

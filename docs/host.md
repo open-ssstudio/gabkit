@@ -82,7 +82,10 @@ intersect and restore the enclosing clip. Batches share texture, pipeline, filte
 reordering commands. Bitmap glyphs point-sample single-channel coverage. SDF glyphs use bilinear
 sampling and the compositing math described in [the text contract](text.md). Outline and shadow
 lengths are interpreted in canvas pixels. Each glyph command supplies the atlas scales for effects
-and antialiasing.
+and antialiasing. Rich glyph commands include the composited tint, top and bottom horizontal offsets
+for synthetic italic, and the SDF weight offset. Inline icons use regular texture quads and
+underline or strike use the white texture. When a text engine reports a uniform SDF raster em,
+the runtime uses it to keep adjacent glyphs of the same size and effects in one raylib batch.
 
 Set `Sprite.blend` or the solid command's `blend` to select straight alpha, premultiplied alpha,
 additive, additive with premultiplied input, or replacement. Premultiply both texture and tint RGB
@@ -112,8 +115,8 @@ the staging buffer and its region table. A large update can span batches, with a
 reusing the buffer. The final batch can share the draw submission. Geometry grows at the frame
 boundary and uses bounded index chunks. Adjacent layers on the same target share a render pass.
 Offscreen switches reserve pass records at the frame boundary and share the same vertex upload.
-Texture, scissor and paint order are preserved. Default and Forge settings both reserve 15.125 MiB
-of host-visible GPU transfer capacity (7.125 MiB vertex staging plus 8 MiB atlas staging). This
+Texture, scissor and paint order are preserved. Default and Forge settings both reserve 15.5 MiB
+of host-visible GPU transfer capacity (7.5 MiB vertex staging plus 8 MiB atlas staging). This
 excludes the CPU queue, assets and readback.
 
 The host GPU test warms a shared shaped engine and redraws four screens interleaved with world
@@ -178,31 +181,151 @@ and HIDAPI are disabled. SDL's no-op HID JNI registrations keep the Java glue co
 outputs are linked with 16 KiB ELF load alignment. The cross build defaults to ReleaseSafe and strips the
 libraries. Root `-Dcross-optimize` and `-Dcross-strip` also configure the host cross build.
 
-The Android host has yet to run on a device or emulator. The verification environment lacks `javac`,
-so no APK was built. The lifecycle path, Vulkan probe, JNI glue and reduced SDL configuration have
-compile and link verification only.
-
 A consumer declares a path or package dependency on `gabkit_host`, passes its own `target` and
 `optimize` to `b.dependency`, and uses the resulting `gk_host` module. The target-configured shaped
-text engine is available as `gk_host.text`. On Android, pass the configured
-host module and the game root exporting SDL callbacks to `addMobileApp(b, host_module, game)` from the
-host build script. It returns a shared-library compile step for `libmain.so`. The
-[consumer fixture](../host/tests/consumer/build.zig) builds the mobile example this way, including its
-bundled-font title. Run `zig build consumer`
-in `host/` to build the native executable and both Android libraries. The host cross step runs the
-same fixture.
+text engine is available as `gk_host.text`. On Android, pass the configured host module and the
+game root exporting SDL callbacks to `addMobileApp(b, host_module, game)` for a standalone
+`libmain.so` compile step. Run `zig build consumer` in `host/` to build the fixture natively and
+for both Android ABIs. The host cross step runs the same fixture.
+
+### Android APK
+
+Use `host.addAndroidApk(b, dep, options)` for an installable APK. Its game callback runs once per
+ABI and returns the game module for the supplied target and optimization mode. The helper
+adds the `gk_host` import and uses `addMobileApp` to statically link SDL into each `libmain.so`.
+The generated `<application_id>.MainActivity` subclasses the pinned SDL Java activity and loads
+`main`. The APK bundles DEX and both native libraries. The libraries are stored with 16 KiB
+alignment and Android loads them directly from the APK.
+
+APK steps require Zig, the Android SDK and NDK, and JDK 17 or newer (`java`, `javac`, `jar`, and
+`keytool` for debug signing). For the default target SDK 35, install SDK platform `android-35` and build-tools
+`36.0.0`. Change `target_sdk` (34 or later) and `build_tools_version` in the options to select
+other installed versions. SDK lookup uses `ANDROID_HOME`, then `ANDROID_SDK_ROOT`, then `~/Android/Sdk`.
+The NDK still follows the native Android lookup above. The SDL glue uses Java 11 bytecode and
+compiles against the selected Android platform JAR. The `test` and `cross` steps run without
+the JDK, Android platform JAR or build-tools.
+
+```zig
+const apk = host.addAndroidApk(b, dep, .{
+    .create_game = mobileGame,
+    .assets = b.path("assets"),
+    .identity = .{
+        .application_id = "dev.example.game",
+        .label = "Example Game",
+        .version_code = 1,
+        .version_name = "1.0",
+        .min_sdk = 29,
+        .target_sdk = 35,
+        .orientation = .portrait,
+        .icons = &.{
+            .{ .density = .mdpi, .path = "icons/mdpi.png" },
+            .{ .density = .xhdpi, .path = "icons/xhdpi.png" },
+        },
+        .permissions = &.{"android.permission.VIBRATE"},
+    },
+});
+b.step("apk", "Build the Android APK").dependOn(&b.addInstallFile(apk, "game.apk").step);
+```
+
+See the [consumer build](../host/tests/consumer/build.zig) for the `mobileGame` callback. Icon
+paths are relative to the game's build root or absolute. Supply density-specific PNGs.
+The manifest enables hardware acceleration and the game category, and uses portrait orientation
+by default. Android version codes are positive integers up to 2,147,483,647.
+
+The manifest handles the Android configuration changes it can declare. On Android 12 and newer,
+theme palette, overlay, or navigation mode changes can change the assets paths, which Android
+does not expose as a manifest `configChanges` flag. Android can recreate `MainActivity` in that
+case, and SDL 3.4.20 exits the process by default. The game relies on the save-on-`.background`
+contract to restore progress on the next launch. Re-entrant host initialization is a tracked
+follow-up because enabling SDL activity recreation can re-enter `main()`.
+
+Set `.assets` to a source or generated directory. For example, `assets/audio/menu.ogg` is available
+to `SDL_IOFromFile("audio/menu.ogg", "rb")`. The APK build caches the directory tree by path
+and file content. Assets must contain no symlinks. It stores `png`, `ogg`, `mp3`, `webp`, `ktx`,
+`zip`, `jpg`, `jpeg`, `wav`, `opus`, `ktx2`, `mp4`, and `webm` files uncompressed
+by default and deflates the other files. Set `.stored_asset_extensions` to replace the list with
+case-insensitive extensions without leading dots. The consumer smoke checks the exact bytes read
+through SDL from `fixture/message.txt`.
+
+The build prints each ABI's GNU build ID and installs an unstripped library at
+`zig-out/symbols/<abi>/libmain.so`. The stripped APK library has the same build ID.
+Set `.symbols_dir` to choose a different directory relative to the install prefix when building
+multiple APKs. Archive the symbols with each APK and use the matching ABI and build ID to
+symbolize a tombstone or an ELF-relative program counter with the NDK tools.
+
+```sh
+ndk-stack -sym zig-out/symbols/arm64-v8a -dump tombstone.txt
+llvm-symbolizer --obj=zig-out/symbols/arm64-v8a/libmain.so 0x1234
+```
+
+Debug signing shares the Android Studio key at `$ANDROID_USER_HOME/debug.keystore`, defaulting
+to `~/.android/debug.keystore` when the variable is unset. The build creates it if missing, using
+alias `androiddebugkey` and `android` for both passwords. Clearing Zig's caches preserves this key.
+Set `.identity.signing` for a release:
+
+```zig
+.signing = .{ .release = .{
+    .keystore = b.graph.cwdRelativePath("/path/to/release.jks"),
+    .alias = "release",
+    .store_password = .{ .env = "GAME_STORE_PASSWORD" },
+    .key_password = .{ .file = "/path/to/key-password.txt" },
+} },
+```
+
+Both password options accept an environment variable name or a password-file path. The path can be
+absolute or relative to the game's build root. Omit `key_password` when the store password also
+unlocks the key. Keep the keystore and any password
+files outside source control. To upgrade snkrx's existing MonoGame app in place, set
+`.application_id` to its published ID and `.version_code` above its last published code.
+Point `.keystore` and `.alias` at its existing release key and supply its passwords from the
+environment or files as shown above. The helper emits APK Signature Scheme v2 and v3 signatures.
+Android App Bundle (AAB) support is deferred.
+
+### Android emulator smoke
+
+From `host/tests/consumer`:
+
+```sh
+zig build apk                         # zig-out/dev.gabkit.consumer.apk
+zig build android-smoke
+```
+
+Any game can register the same step and supply its launch activity and startup log markers.
+
+```zig
+const smoke = host.addAndroidSmoke(b, dep, .{
+    .apk = apk,
+    .app_id = "dev.example.game",
+    .activity = ".MainActivity",
+    .expect_logs = &.{"Game first frame submitted"},
+});
+b.step("android-smoke", "Exercise the APK in an emulator").dependOn(smoke);
+```
+
+The smoke step is a Python 3 development tool. It also requires Android command-line tools (`cmdline-tools/latest/bin/avdmanager`),
+platform-tools (`adb`), the emulator, an installed API 34 Google APIs x86_64 system image,
+CPU virtualization support, and loopback sockets. It creates its AVD under the local Zig cache
+and uses a private adb server and emulator port pair. Each run starts from fresh guest data.
+It tries `host` first with a four-minute boot deadline. An emulator, boot, or Vulkan probe failure
+triggers fallback to `swiftshader_indirect` with a ten-minute deadline. Boot polling retries failed
+or timed-out adb queries. The runner waits for broadcasts to drain after boot and after install.
+It retries launch once if the app finishes or its process dies before the first startup marker.
+It checks the supplied log markers, captures a screenshot, sends HOME, and relaunches the same
+process. Set `.lifecycle_logs` to check additional background, foreground, and resumed-frame
+messages, as the consumer does. App failures fail the step and report available exit diagnostics
+from logcat. The step reports the passing backend and its Vulkan version and shuts down its
+emulator and adb server on exit, including Ctrl-C and SIGHUP. By default, logs and
+screenshots go to `.zig-cache/android-smoke/<gpu>/`. The consumer sets `.artifacts` to write
+them under `host/artifacts/android-smoke/<gpu>/`.
+
+The consumer ran on an x86_64 API 34 emulator with `-gpu host` and Vulkan 1.3. It installed,
+submitted its first frame after a 653 ms cold launch, went to the background via HOME, and
+returned to the foreground and submitted another frame without a crash. Its screenshot showed
+the title and quad. The earlier `swiftshader_indirect` run stopped during boot after an adb query
+timed out. Arm64 devices and real-device Vulkan drivers remain unverified.
+
+### iOS
 
 iOS SDL is not built yet. If `IOS_SDKROOT` points to an iPhoneOS SDK, the host cross step can compile the
 arm64 Zig callback archive with target-native SDL header translation. This is a compile check. Device
 linkage would also need an iOS SDL build and the C main-callback shim. iOS packaging is deferred.
-
-With a JDK on PATH, package the demo using the SDL Java glue installed by the build.
-
-```sh
-cd host
-zig build cross android-java
-scripts/package-apk.sh "$HOME/Android/Sdk" 36.0.0 35 artifacts/h1/gabkit-host.apk
-```
-
-The script compiles the Java sources, runs D8, packages and aligns both ABI libraries, and verifies the signed
-debug APK. It requires the Android SDK platform and build-tools, plus `javac`, `jar`, `keytool` and `zip`.

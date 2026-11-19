@@ -1,0 +1,3 @@
+.{
+    .families = .{.{ .name = "body", .size = 19, .file = "fixture.ttf" }},
+}

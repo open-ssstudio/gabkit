@@ -385,6 +385,12 @@ pub const Drawer = struct {
                     .dst = q.dst,
                     .tint = q.tint,
                 }, sample, .{}),
+                .solid => |q| drawer.batch.quad(.{
+                    .texture = drawer.solid.?,
+                    .src = .{ .x = 0, .y = 0, .w = 1, .h = 1 },
+                    .dst = q.dst,
+                    .tint = q.tint,
+                }, sample, .{}),
                 .nine_slice => |q| drawer.batch.nineSlice(q, try lookup(display.textures, q.texture), sample),
                 .scissor_push => |clip| try drawer.batch.push(clip),
                 .scissor_pop => try drawer.batch.pop(),
@@ -422,15 +428,16 @@ pub const Drawer = struct {
                 style.mode[3] = @min(o.width * canvas_factor, spread - style.mode[2]);
                 style.outline = color(o.color);
             }
+            style.offset_and_bold[2] = g.sdf_bold;
             if (g.shadow) |s| {
                 style.shadow = color(s.color);
-                style.offset = .{
+                style.offset_and_bold[0..2].* = .{
                     std.math.clamp(s.offset[0] * canvas_factor, -spread, spread) / @as(f32, @floatFromInt(texture.width)),
                     std.math.clamp(s.offset[1] * canvas_factor, -spread, spread) / @as(f32, @floatFromInt(texture.height)),
                 };
             }
         }
-        drawer.batch.quad(.{ .texture = texture, .src = g.src, .dst = g.dst, .tint = g.tint }, if (is_sdf) .glyph_linear else .glyph_point, style);
+        drawer.batch.quad(.{ .texture = texture, .src = g.src, .dst = g.dst, .tint = g.tint, .shear = g.shear }, if (is_sdf) .glyph_linear else .glyph_point, style);
     }
 
     fn reserveAtlasPage(drawer: *Drawer, info: ui.text_api.AtlasInfo, id: u16) !void {
@@ -517,9 +524,9 @@ pub const Drawer = struct {
             .world => |commands| quads = try std.math.add(usize, quads, commands.len),
             .ui => |display| for (display.commands) |cmd| {
                 quads = try std.math.add(usize, quads, switch (cmd) {
-                    .quad, .glyph => 1,
+                    .quad, .glyph, .solid => 1,
                     .nine_slice => 9,
-                    else => 0,
+                    .scissor_push, .scissor_pop => 0,
                 });
             },
             .main, .offscreen => passes = try std.math.add(usize, passes, 1),
