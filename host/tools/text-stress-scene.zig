@@ -316,13 +316,6 @@ pub const Scene = struct {
         return if (phase.usesList()) &scene.scroll else &scene.screen;
     }
 
-    pub fn cacheBoundary(scene: *Scene, phase: Phase) ?usize {
-        if (phase != .scroll_timer and phase != .parked_timer and phase != .button_pulse) return null;
-        const screen = scene.activeScreen(phase);
-        const tail = screen.runtime.nodes.len - List.tail_nodes;
-        return screen.runtime.nodes[tail].cmd_begin;
-    }
-
     pub fn reset(scene: *Scene, phase: Phase) !void {
         if (phase.usesList()) {
             const screen = scene.activeScreen(phase);

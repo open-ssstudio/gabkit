@@ -263,7 +263,7 @@ pub const Scope = struct {
     }
 };
 
-const Painted = struct {
+pub const Painted = struct {
     map: Paint,
     bounds: draw.Rect,
 

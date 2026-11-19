@@ -121,9 +121,7 @@ pub const Runner = struct {
         const layout_ns = metrics.cpuTime();
         const shape_in_layout = r.timer.ns;
         const display = try screen.cache.getPaint(&screen.runtime, r.paint_table and r.phase.usesPaint());
-        const boundary = r.scene.cacheBoundary(r.phase);
-        if (display.changed and (boundary == null or display.patched == null or display.patched.?.begin < boundary.?))
-            r.geometry_revision +%= 1;
+        if (display.changed) r.geometry_revision +%= 1;
         const commands = display.list.commands;
         const emit_ns = metrics.cpuTime();
         const layers = [_]gpu.Layer{
@@ -133,7 +131,7 @@ pub const Runner = struct {
                 .textures = if (r.phase.usesList()) (&r.kit_texture)[0..1] else &.{},
                 .canvas_scale = screen.runtime.scale,
                 .revision = if (r.cache_geometry) r.geometry_revision else null,
-                .cached_commands = boundary,
+                .patched = display.patched,
             } },
             .{ .world = if (r.panel) |*panel| &.{panel.backdrop} else &.{} },
             .{ .ui = .{ .commands = overlay orelse &.{} } },

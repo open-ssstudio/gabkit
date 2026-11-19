@@ -158,6 +158,7 @@ pub const Cache = struct {
         index: Index,
         reference: Paint,
         margin: ?[2]f64,
+        cull: ?draw.Rect = null,
     };
 
     a: Allocator,
@@ -335,7 +336,7 @@ pub const Cache = struct {
                     margin = guard;
                 }
             }
-            c.slots.appendAssumeCapacity(.{ .index = index, .reference = painted.map, .margin = margin });
+            c.slots.appendAssumeCapacity(.{ .index = index, .reference = painted.map, .margin = margin, .cull = child_cull });
             c.entries.appendAssumeCapacity((Delta{}).entry(painted.map.tint));
         }
         n.enclosing_slot = slot;
@@ -376,12 +377,29 @@ pub const Cache = struct {
         for (t.paint_dirty.items) |index| {
             const n = &t.nodes[index];
             if (!n.p.visible) continue;
-            if (c.table_active and n.enclosing_slot != 0) {
+            const id = if (c.table_active) enclosingSlot(t, n) else 0;
+            if (id != 0) {
                 if (!visible(t, n)) continue;
-                if (n.paint_geometry_dirty or n.table_slot == 0) return null;
-                if (n.table_nested) {
-                    refresh = true;
-                } else if (!try c.refreshSlot(t, n.table_slot, &span)) return null;
+                const slot = c.slots.items[id - 1];
+                if (n.table_slot != 0) {
+                    if (n.paint_geometry_dirty) {
+                        // Layout or authored transforms on the slot root can also change its reference.
+                        if (n.paint_subtree) return null;
+                        if (!try c.patchOwn(t, n, slotRoot(t, slot), index == 0 and t.has_safe_area_bleed, id, &span)) return null;
+                    }
+                    if (n.paint_subtree) {
+                        if (n.table_nested) {
+                            refresh = true;
+                        } else if (!try c.refreshSlot(t, id, &span)) return null;
+                    }
+                } else {
+                    if (n.paint_subtree and (n.table_subtree or eligible(t, n))) return null;
+                    switch (c.slotScope(t, n.parent.?, slot)) {
+                        .rebuild => return null,
+                        .covered => {},
+                        .active => |scope| if (!try c.patchNode(t, index, scope, n.paint_subtree, id, false, &span)) return null,
+                    }
+                }
                 continue;
             }
             switch (patchScope(t, n.parent, c.table_active)) {
@@ -404,6 +422,29 @@ pub const Cache = struct {
             }
         }
         return if (span.begin < span.end) span else .{ .begin = 0, .end = 0 };
+    }
+
+    fn slotRoot(t: *const Tree, slot: Slot) paint.Painted {
+        return .{ .map = slot.reference, .bounds = slot.reference.scissor(t, t.nodes[slot.index].rect) };
+    }
+
+    fn slotScope(c: *Cache, t: *const Tree, index: Index, slot: Slot) paint.PatchScope {
+        const n = &t.nodes[index];
+        if (index == slot.index) {
+            const mixed_root = index == 0 and t.has_safe_area_bleed;
+            return .{ .active = slotRoot(t, slot).childScope(slot.cull, n.p.clip and !mixed_root) };
+        }
+        switch (c.slotScope(t, n.parent.?, slot)) {
+            .active => |parent| {
+                var cull = parent;
+                if (n.table_subtree) cull.clip = null;
+                const entered = cull.enter(t, n);
+                if ((entered == null) != n.paint_skipped) return .rebuild;
+                const p = entered orelse return .covered;
+                return .{ .active = p.childScope(parent.clip, n.p.clip) };
+            },
+            else => |result| return result,
+        }
     }
 
     fn enroll(c: *Cache, t: *Tree, index: Index, scope: PaintScope, span: *Span) Error!bool {
@@ -439,6 +480,17 @@ pub const Cache = struct {
         if (assign_slot) n.enclosing_slot = slot;
         const p = painted orelse return true;
 
+        if (!try c.patchOwn(t, n, p, mixed_root, slot, span)) return false;
+        if (!subtree) return true;
+        const children = p.childScope(scope.clip, n.p.clip);
+        var child = n.first;
+        while (child) |i| : (child = t.nodes[i].next) {
+            if (!try c.patchNode(t, i, children, true, slot, assign_slot, span)) return false;
+        }
+        return true;
+    }
+
+    fn patchOwn(c: *Cache, t: *Tree, n: *Node, p: paint.Painted, mixed_root: bool, slot: u16, span: *Span) Error!bool {
         c.scratch.clearRetainingCapacity();
         try own(t, n, p.map, slot, c.a, &c.scratch);
         if (c.scratch.items.len != n.cmd_self_end - n.cmd_begin) return false;
@@ -451,12 +503,6 @@ pub const Cache = struct {
         if (end > n.cmd_begin) {
             span.begin = @min(span.begin, n.cmd_begin);
             span.end = @max(span.end, end);
-        }
-        if (!subtree) return true;
-        const children = p.childScope(scope.clip, n.p.clip);
-        var child = n.first;
-        while (child) |i| : (child = t.nodes[i].next) {
-            if (!try c.patchNode(t, i, children, true, slot, assign_slot, span)) return false;
         }
         return true;
     }
@@ -485,6 +531,13 @@ fn visible(t: *const Tree, node: *const Node) bool {
     var n = node;
     while (n.p.visible) n = &t.nodes[n.parent orelse return true];
     return false;
+}
+
+fn enclosingSlot(t: *const Tree, node: *const Node) u16 {
+    var n = node;
+    // The walk stops at a culled ancestor before visiting any of its descendants.
+    while (n.enclosing_slot == 0) n = &t.nodes[n.parent orelse return 0];
+    return n.enclosing_slot;
 }
 
 fn scissor(bounds: draw.Rect, slot: u16) draw.Command {
@@ -551,8 +604,11 @@ fn slotDelta(t: *const Tree, reference: Paint, current: Paint) Delta {
         var dx = (current.dx - reference.dx) * t.scale;
         var dy = (current.dy - reference.dy) * t.scale;
         if (!current.rotated) {
-            dx = @floor(dx + 0.5);
-            dy = @floor(dy + 0.5);
+            // Reference geometry is already snapped. Preserve the origin's pixel phase
+            // when a margin rebuild captures a fractional scroll offset.
+            const origin = layout.origin(t);
+            dx = @floor(current.dx * t.scale + origin[0] + 0.5) - @floor(reference.dx * t.scale + origin[0] + 0.5);
+            dy = @floor(current.dy * t.scale + origin[1] + 0.5) - @floor(reference.dy * t.scale + origin[1] + 0.5);
         }
         return .{ .dx = dx, .dy = dy };
     }

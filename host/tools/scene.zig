@@ -54,6 +54,7 @@ pub const Scene = struct {
         // Keep glyph uploads pending until any newly visible textures have loaded.
         const display = try screen.collectPaint(true);
         if (display.changed or scene.uncached) scene.geometry_revision +%= 1;
+        var patched = display.patched;
         const list = display.list;
         for (list.commands) |cmd| {
             const id = switch (cmd) {
@@ -71,6 +72,7 @@ pub const Scene = struct {
                 return failure;
             };
             scene.geometry_revision +%= 1;
+            patched = null;
         }
         scene.layer[0] = .{ .ui = .{
             .commands = list.commands,
@@ -78,6 +80,7 @@ pub const Scene = struct {
             .textures = scene.textures,
             .canvas_scale = display.canvas_scale,
             .revision = scene.geometry_revision,
+            .patched = patched,
         } };
         return .{ .layers = &scene.layer, .text = .capture(scene.engine.apiEngine()) };
     }

@@ -432,9 +432,10 @@ Call `Screen.collectPaint(true)` with a renderer that consumes `CommandList.pain
 `collect` or `collectPaint(false)` for device-space CPU commands. In the SDL drawer, pass the command
 slice and table to the same layer. Advance the geometry revision when `changed` is true. A frame
 can change table values with `changed == false` and leave the command slice byte-for-byte intact.
-Edits outside slotted subtrees patch in place when their command ranges still fit. An edit inside
-a slot rebuilds if it changes which commands the slot must retain. A mixed frame can return both
-a patched span and updated paint entries.
+Content edits inside a slot patch in its reference coordinates, using the same retained scroll
+margin and clip bounds as a rebuild. An edit that changes the retained command ranges rebuilds
+the list. A mixed frame can return both a patched span and updated paint entries. Pass the span
+to the SDL drawer to update only the affected vertices when their run layout still fits.
 
 `.dynamic = .{ .transform = true, .color = true }` in `.ui.zon` or
 `node.setDynamicPaint(.{ .transform = true, .color = true })` reserves a slot before the first write.
@@ -464,7 +465,6 @@ geometry.
 
 Follow-ups include UV and animation-frame swaps, nine-slice resize, and independent text-effect
 colors. See [drawer storage and upload behavior](host.md#drawing-and-uploads).
-
 
 ### View navigation
 

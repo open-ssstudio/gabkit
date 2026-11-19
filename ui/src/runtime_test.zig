@@ -2224,6 +2224,40 @@ test "mixed paint frames patch siblings, fade clips, and ignore hidden tweens" {
     }
 }
 
+test "a content edit can bring a skipped descendant into the scroll margin" {
+    const model: uib.Model = .{
+        .documents = &.{doc("Screen", .screen, 0)},
+        .textures = textures,
+        .nodes = &.{
+            .{ .end = 5, .component = null, .local = .{ .name = "Root" } },
+            .{ .end = 5, .component = null, .local = .{ .name = "Viewport", .clip = true, .size = px(100, 100) } },
+            .{ .end = 5, .component = null, .local = .{ .name = "Scroll", .size = px(100, 300) } },
+            .{ .end = 5, .component = null, .local = .{ .name = "Group", .offset = .{ 0, 220 }, .size = px(10, 10) } },
+            .{ .end = 5, .component = null, .local = .{ .name = "Icon", .sprite = .{ .tex = "art.png" }, .size = px(10, 10) } },
+        },
+    };
+    var t = try tree.Tree.init(a, model, "Screen", null);
+    defer t.deinit();
+    var cache = emit.Cache.init(a);
+    defer cache.deinit();
+    try t.setPositionOffset(2, .{ 0, -1 });
+    _ = try layout.ensure(&t, view);
+    try testing.expectEqual(@as(usize, 2), (try cache.getPaint(&t, true)).list.commands.len);
+
+    try t.setPositionOffset(4, .{ 0, -40 });
+    _ = try layout.ensure(&t, view);
+    const retained = try cache.getPaint(&t, true);
+    try testing.expect(retained.changed and retained.patched == null);
+    try testing.expectEqual(@as(usize, 3), retained.list.commands.len);
+
+    try t.setPositionOffset(2, .{ 0, -90 });
+    _ = try layout.ensure(&t, view);
+    const moved = try cache.getPaint(&t, true);
+    try testing.expect(!moved.changed);
+    const icon = moved.list.commands[1].quad;
+    try testing.expectEqual(@as(f32, 90), icon.dst.y + moved.list.paint_table[icon.paint_slot].y[2]);
+}
+
 test "runtime sprite regions drive intrinsic size and reject unregister while bound" {
     const model: uib.Model = .{
         .documents = &.{doc("Screen", .screen, 0)},
