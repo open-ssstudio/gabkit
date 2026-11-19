@@ -57,7 +57,8 @@ for a field. The optional IME area uses SDL window coordinates. Committed text a
    `loadRgba`. Keep a texture slice indexed by the UI model's texture table. The caller releases textures.
 2. Call `Screen.collect` on every screen sharing the text engine. After all screens have collected
    glyphs, call `Text.capture(engine)` once and pass that snapshot as `Frame.text`. Set each UI layer's
-   `canvas_scale` from its tree when using the SDF scale override. The drawer copies the snapshot
+   `canvas_scale` from its tree when using the SDF scale override. Single-screen frames use
+   `Frame.ui_canvas_scale`. The drawer copies the snapshot
    and retries queued uploads in order if preparation or submission fails. Submit each snapshot
    once. If the drawer returns `error.UploadQueueAllocation`, retry the same snapshot before
    the next capture. An allocation failure after queuing leaves the snapshot with the drawer.

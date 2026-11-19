@@ -63,9 +63,12 @@ pub const Scene = struct {
                 return failure;
             };
         }
-        var text = gpu.Text.capture(scene.engine.apiEngine());
-        text.canvas_scale = screen.runtime.scale;
-        return .{ .ui_commands = list.commands, .ui_textures = scene.textures, .text = text };
+        return .{
+            .ui_commands = list.commands,
+            .ui_textures = scene.textures,
+            .ui_canvas_scale = screen.runtime.scale,
+            .text = .capture(scene.engine.apiEngine()),
+        };
     }
 
     fn load(scene: *Scene, drawer: *gpu.Drawer, path: []const u8) !gpu.Texture {

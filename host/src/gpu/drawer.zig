@@ -39,8 +39,6 @@ pub const Options = struct {
 pub const Text = struct {
     engine: ui.text_api.Engine,
     uploads: []const ui.text_api.Upload,
-    /// Device pixels per canvas pixel when sdf_scale_override is set.
-    canvas_scale: f32 = 1,
 
     /// Call once after collecting every screen that shares this engine.
     pub fn capture(engine: ui.text_api.Engine) Text {
@@ -68,10 +66,11 @@ pub const Layer = union(enum) {
 
 pub const Frame = struct {
     layers: []const Layer = &.{},
-    // Existing single-screen callers can still use these four fields.
+    // Existing single-screen callers can still set the UI layer and surrounding world commands here.
     below_ui: []const World = &.{},
     ui_commands: []const draw.Command = &.{},
     ui_textures: []const ?Texture = &.{},
+    ui_canvas_scale: f32 = 1,
     above_ui: []const World = &.{},
     text: ?Text = null,
     clear: draw.Color = black,
@@ -79,7 +78,7 @@ pub const Frame = struct {
     fn orderedLayers(frame: Frame, legacy: *[3]Layer) ![]const Layer {
         if (frame.layers.len != 0) {
             if (frame.below_ui.len != 0 or frame.ui_commands.len != 0 or
-                frame.ui_textures.len != 0 or frame.above_ui.len != 0) return error.MixedFrameLayers;
+                frame.ui_textures.len != 0 or frame.ui_canvas_scale != 1 or frame.above_ui.len != 0) return error.MixedFrameLayers;
             return frame.layers;
         }
         legacy.* = .{
@@ -87,7 +86,7 @@ pub const Frame = struct {
             .{ .ui = .{
                 .commands = frame.ui_commands,
                 .textures = frame.ui_textures,
-                .canvas_scale = if (frame.text) |t| t.canvas_scale else 1,
+                .canvas_scale = frame.ui_canvas_scale,
             } },
             .{ .world = frame.above_ui },
         };
