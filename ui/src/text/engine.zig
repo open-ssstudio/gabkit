@@ -264,6 +264,59 @@ pub const Engine = struct {
         };
     }
 
+    pub const TextCapacity = struct {
+        max_text_bytes: usize,
+        /// Total shaped glyphs for one request, including whitespace and temporary ellipsis reshaping.
+        max_glyphs: usize,
+        /// Simultaneously live layouts across all users of this engine.
+        layouts: usize,
+        /// Set for rich requests, including requests with zero explicit styles.
+        max_rich_styles: ?usize = null,
+        /// Resident rasterized glyph variants plus one insertion slot.
+        atlas_entries: u32,
+    };
+
+    /// Call after registering the styles used by the reserved layouts.
+    pub fn reserveText(engine: *Engine, cap: TextCapacity) api.Error!void {
+        if (cap.max_text_bytes > std.math.maxInt(c_int) or cap.layouts > std.math.maxInt(u16) + 1)
+            return error.OutOfMemory;
+        const max_lines = cap.max_text_bytes + 1;
+        const max_quads = if (cap.max_rich_styles != null) blk: {
+            // One quad per glyph and two decorations, plus inline objects.
+            const decorated = std.math.mul(usize, cap.max_glyphs, 3) catch return error.OutOfMemory;
+            break :blk std.math.add(usize, decorated, cap.max_text_bytes) catch return error.OutOfMemory;
+        } else cap.max_glyphs;
+        if (cap.max_rich_styles) |styles| {
+            const spans = std.math.add(usize, styles, 1) catch return error.OutOfMemory;
+            try engine.rich_spans.ensureTotalCapacityPrecise(engine.a, spans);
+            try engine.rich_indices.ensureTotalCapacityPrecise(engine.a, cap.max_text_bytes);
+            try engine.wrap_breaks.ensureTotalCapacityPrecise(engine.a, cap.max_text_bytes);
+        }
+        inline for (.{ "cps", "breaks", "graphemes", "parts" }) |field| {
+            try @field(engine, field).ensureTotalCapacityPrecise(engine.a, cap.max_text_bytes);
+        }
+        try engine.lines.ensureTotalCapacityPrecise(engine.a, max_lines);
+        try engine.shaped.ensureTotalCapacityPrecise(engine.a, cap.max_glyphs);
+        try engine.layouts.ensureTotalCapacityPrecise(engine.a, cap.layouts);
+        while (engine.layouts.items.len < cap.layouts) {
+            const index: u16 = @intCast(engine.layouts.items.len);
+            engine.layouts.appendAssumeCapacity(.{ .in_use = false, .free_next = engine.free_layout });
+            engine.free_layout = index;
+        }
+        for (engine.layouts.items) |*owned| {
+            try owned.lines.ensureTotalCapacityPrecise(engine.a, max_lines);
+            try owned.quads.ensureTotalCapacityPrecise(engine.a, max_quads);
+            try owned.pins.ensureTotalCapacityPrecise(engine.a, cap.max_glyphs);
+            if (cap.max_rich_styles != null) {
+                try owned.rich_quads.ensureTotalCapacityPrecise(engine.a, max_quads);
+                try owned.links.ensureTotalCapacityPrecise(engine.a, max_quads);
+            }
+        }
+        const features = try engine.fonts.reserve(cap.max_rich_styles != null);
+        try engine.words.reserve(cap.max_text_bytes, cap.max_glyphs, features);
+        try engine.atlas.reserve(cap.atlas_entries);
+    }
+
     pub const PrewarmOptions = struct {
         scale: f32 = 1,
         lang: []const u8 = "",

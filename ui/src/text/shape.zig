@@ -136,6 +136,17 @@ pub const Cache = struct {
         entry.glyphs.deinit(cache.a);
     }
 
+    pub fn reserve(cache: *Cache, max_bytes: usize, max_glyphs: usize, max_features: usize) api.Error!void {
+        const buffer_size = std.math.cast(c_uint, @max(max_bytes, max_glyphs)) orelse return error.OutOfMemory;
+        if (c.hb_buffer_pre_allocate(cache.buffer, buffer_size) == 0) return error.OutOfMemory;
+        try cache.scratch.glyphs.ensureTotalCapacityPrecise(cache.a, max_glyphs);
+        for (cache.entries) |*entry| {
+            try entry.cps.ensureTotalCapacityPrecise(cache.a, @min(max_bytes, max_cached_codepoints));
+            try entry.features.ensureTotalCapacityPrecise(cache.a, @min(max_features, max_cached_features));
+            try entry.glyphs.ensureTotalCapacityPrecise(cache.a, @min(max_glyphs, max_cached_glyphs));
+        }
+    }
+
     pub fn get(cache: *Cache, face: *const fonts.Face, props: Properties, cps: []const u32, item: ?Item) api.Error!Run {
         const context = if (item) |it| ContextKey.init(it, cps.len) else null;
         const can_cache = cps.len <= max_cached_codepoints and props.features.len <= max_cached_features;

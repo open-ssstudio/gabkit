@@ -337,6 +337,22 @@ One engine for all text, every script, English included. The U3 [text implementa
 - **Pre-warming:** at language load, a game's string table is shaped once, so the first time a CJK screen opens
   rasterizes nothing while the pre-warmed glyphs remain in the atlas. Match the screen’s language, width and line cap
   when pre-warming ellipsized text.
+- **Changing labels:** reserve the [shared text engine](text.md#reserving-capacity-for-changing-strings) once at
+  boot. After expanding any runtime items with `Tree.reserve` and adding them, call
+  `screen.runtime.reserveTextFor(node_id, storage_bytes, argument_bytes)` on each changing label. Budget
+  the largest UTF-8 string, localization key, or encoded rich record stored by that node. Use
+  `rich_wire.encodedSize` to size a representative rich record. Pass the total argument bytes for
+  `setTextArgs`, or null for labels without arguments. For runtime rich text and template substitution,
+  reserve shared encoding, decoding and substitution buffers with
+  `screen.runtime.reserveRichText(wire_bytes, rich_capacity)`. Include the rich table counts and the
+  template byte count plus the replacement bytes at every matching slot.
+  `Screen.reserveTextCommands(frame_commands, node_commands)` budgets the full display list and the
+  largest single node's patch. Count glyphs, icons, decorations, sprites and scissor commands in the
+  frame, and the text quads plus any sprite on a single node for the patch.
+  Warm the screen after reserving. Later in-budget label updates through `set(.text, …)`, `setRich`,
+  and `setTextArgs` reuse that storage through layout and command emission. Larger inputs still work
+  with ordinary allocator growth. Rich markup parsed at runtime uses caller-owned buffers sized
+  separately with `rich.Capacity.markup`.
 - Enable **shrink to fit** with `.shrink = .{}` in the node's `.text` record. The default
   `min_scale` is 0.6. Use `.shrink = .{ .min_scale = 0.5 }` to change it. The patchable `.shrink`
   property accepts `null` to disable it.

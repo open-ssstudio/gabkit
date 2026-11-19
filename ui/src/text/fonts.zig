@@ -118,6 +118,7 @@ const SystemMiss = struct {
     path: []const u8,
     index: u32,
     cp: u32,
+    owns_path: bool = false,
 
     fn slot(key: SystemMiss) usize {
         const seed = (@as(u64, key.index) << 32) | key.cp;
@@ -226,6 +227,7 @@ pub const Fonts = struct {
     styles: std.ArrayList(Resolved) = .empty,
     names: std.StringHashMapUnmanaged(api.StyleId) = .empty,
     coverage: std.array_hash_map.Custom(CoverageKey, ?FaceId, CoverageKey.Context, true) = .empty,
+    coverage_storage: [][max_cached_cluster]u32 = &.{},
     coverage_victim: usize = 0,
     chain_misses: []?MissingGlyph = &.{},
     system_misses: []?SystemMiss = &.{},
@@ -259,10 +261,15 @@ pub const Fonts = struct {
         fonts.blobs.deinit(fonts.a);
         fonts.styles.deinit(fonts.a);
         fonts.names.deinit(fonts.a);
-        for (fonts.coverage.keys()) |key| fonts.a.free(key.cps);
+        if (fonts.coverage_storage.len == 0) {
+            for (fonts.coverage.keys()) |key| fonts.a.free(key.cps);
+        }
+        fonts.a.free(fonts.coverage_storage);
         fonts.coverage.deinit(fonts.a);
         fonts.a.free(fonts.chain_misses);
-        for (fonts.system_misses) |entry| if (entry) |key| fonts.a.free(key.path);
+        for (fonts.system_misses) |entry| if (entry) |key| {
+            if (key.owns_path) fonts.a.free(key.path);
+        };
         fonts.a.free(fonts.system_misses);
         var cmaps = fonts.desktop_cmaps.valueIterator();
         while (cmaps.next()) |entry| if (entry.*) |set| c.hb_set_destroy(set);
@@ -336,6 +343,47 @@ pub const Fonts = struct {
             .mode = if (imported.bitmap) .bitmap else .sdf,
             .effects = .{ .outline = imported.outline },
         });
+    }
+
+    pub fn reserve(fonts: *Fonts, attributed: bool) api.Error!usize {
+        if (fonts.coverage_storage.len == 0) {
+            try fonts.coverage.ensureTotalCapacity(fonts.a, max_coverage_entries);
+            const storage = try fonts.a.alloc([max_cached_cluster]u32, max_coverage_entries);
+            for (fonts.coverage.keys(), storage[0..fonts.coverage.count()]) |*key, *buf| {
+                const saved = buf[0..key.cps.len];
+                @memcpy(saved, key.cps);
+                fonts.a.free(key.cps);
+                key.cps = saved;
+            }
+            fonts.coverage_storage = storage;
+        }
+        try fonts.reserveChainMisses();
+        if (fonts.fallback.candidate(0) != null) try fonts.reserveSystemMisses();
+        var features: usize = 0;
+        for (fonts.styles.items) |resolved| {
+            features = @max(features, resolved.features.len);
+            const spec = resolved.style;
+            for (spec.fonts) |file| {
+                const data = fonts.dataFor(file.path, false) catch |err| switch (err) {
+                    error.FontLoad => continue,
+                    else => return err,
+                };
+                try fonts.warmFace(data, file.index, spec, false);
+                if (attributed) {
+                    for (0..4) |emphasis| {
+                        try fonts.warmFace(data, file.index, emphasisStyle(spec, @intCast(emphasis)), true);
+                    }
+                }
+            }
+        }
+        return features;
+    }
+
+    fn warmFace(fonts: *Fonts, data: u32, index: u32, spec: Style, paint_synthesis: bool) api.Error!void {
+        _ = fonts.openFace(data, index, spec, paint_synthesis) catch |err| switch (err) {
+            error.FontLoad => return,
+            else => return err,
+        };
     }
 
     fn loadData(fonts: *Fonts, file: []const u8, system: bool) api.Error!u32 {
@@ -537,14 +585,25 @@ pub const Fonts = struct {
         const spec = fonts.styles.items[key.style].style;
         const face = if (key.emphasis != 0) try fonts.searchEmphasis(spec, key) else try fonts.searchCoverage(spec, key);
         if (key.cps.len > max_cached_cluster) return face;
-        if (fonts.coverage.count() < max_coverage_entries) try fonts.coverage.ensureUnusedCapacity(fonts.a, 1);
+        const full = fonts.coverage.count() == max_coverage_entries;
+        if (!full) try fonts.coverage.ensureUnusedCapacity(fonts.a, 1);
         var saved = key;
-        saved.cps = try fonts.a.dupe(u32, key.cps);
-        if (fonts.coverage.count() == max_coverage_entries) {
+        if (fonts.coverage_storage.len == 0) saved.cps = try fonts.a.dupe(u32, key.cps);
+        if (full) {
             const victim = fonts.coverage.keys()[fonts.coverage_victim];
             fonts.coverage.swapRemoveAt(fonts.coverage_victim);
-            fonts.a.free(victim.cps);
+            if (fonts.coverage_storage.len == 0) {
+                fonts.a.free(victim.cps);
+            } else {
+                const dest = @constCast(victim.cps.ptr)[0..key.cps.len];
+                @memcpy(dest, key.cps);
+                saved.cps = dest;
+            }
             fonts.coverage_victim = (fonts.coverage_victim + 1) % max_coverage_entries;
+        } else if (fonts.coverage_storage.len != 0) {
+            const dest = fonts.coverage_storage[fonts.coverage.count()][0..key.cps.len];
+            @memcpy(dest, key.cps);
+            saved.cps = dest;
         }
         fonts.coverage.putAssumeCapacityNoClobber(saved, face);
         return face;
@@ -645,10 +704,15 @@ pub const Fonts = struct {
             @as(u2, @intFromBool(emphasis & 2 != 0 and face.real_italic));
     }
 
-    fn searchEmphasis(fonts: *Fonts, base: Style, key: CoverageKey) api.Error!?FaceId {
+    fn emphasisStyle(base: Style, emphasis: u2) Style {
         var spec = base;
-        if (key.emphasis & 1 != 0) spec.weight = @max(700, spec.weight);
-        if (key.emphasis & 2 != 0) spec.italic = true;
+        if (emphasis & 1 != 0) spec.weight = @max(700, spec.weight);
+        if (emphasis & 2 != 0) spec.italic = true;
+        return spec;
+    }
+
+    fn searchEmphasis(fonts: *Fonts, base: Style, key: CoverageKey) api.Error!?FaceId {
+        const spec = emphasisStyle(base, key.emphasis);
         var best: ?FaceId = null;
         var best_score: u2 = 0;
         for (spec.fonts) |file| {
@@ -691,30 +755,38 @@ pub const Fonts = struct {
             else => return err,
         };
         const missing = fonts.faces.items[id].missingCodepoint(cps) orelse return id;
-        if (fonts.faces.items.len != face_count) fonts.faces.pop().?.deinit();
-        if (system and fonts.blobs.items.len != blob_count) {
+        // A reserved engine keeps a probed system face for future clusters and can borrow its path.
+        const retain_system = system and fonts.coverage_storage.len != 0;
+        if (!retain_system and fonts.faces.items.len != face_count) fonts.faces.pop().?.deinit();
+        if (system and !retain_system and fonts.blobs.items.len != blob_count) {
             var blob = fonts.blobs.pop().?;
             blob.deinit(fonts.a, fonts.io);
         }
         if (system) {
-            if (fonts.system_misses.len == 0) {
-                fonts.system_misses = try fonts.a.alloc(?SystemMiss, max_chain_misses);
-                @memset(fonts.system_misses, null);
-            }
+            try fonts.reserveSystemMisses();
             const key: SystemMiss = .{ .path = file.path, .index = file.index, .cp = missing };
             const slot = &fonts.system_misses[key.slot()];
-            const path = try fonts.a.dupe(u8, key.path);
-            if (slot.*) |previous| fonts.a.free(previous.path);
-            slot.* = .{ .path = path, .index = key.index, .cp = key.cp };
+            const path = if (retain_system) fonts.blobs.items[data].path else try fonts.a.dupe(u8, key.path);
+            if (slot.*) |previous| if (previous.owns_path) fonts.a.free(previous.path);
+            slot.* = .{ .path = path, .index = key.index, .cp = key.cp, .owns_path = !retain_system };
         } else {
-            if (fonts.chain_misses.len == 0) {
-                fonts.chain_misses = try fonts.a.alloc(?MissingGlyph, max_chain_misses);
-                @memset(fonts.chain_misses, null);
-            }
+            try fonts.reserveChainMisses();
             const key: MissingGlyph = .{ .data = data, .index = file.index, .cp = missing };
             fonts.chain_misses[key.slot()] = key;
         }
         return null;
+    }
+
+    fn reserveChainMisses(fonts: *Fonts) api.Error!void {
+        if (fonts.chain_misses.len != 0) return;
+        fonts.chain_misses = try fonts.a.alloc(?MissingGlyph, max_chain_misses);
+        @memset(fonts.chain_misses, null);
+    }
+
+    fn reserveSystemMisses(fonts: *Fonts) api.Error!void {
+        if (fonts.system_misses.len != 0) return;
+        fonts.system_misses = try fonts.a.alloc(?SystemMiss, max_chain_misses);
+        @memset(fonts.system_misses, null);
     }
 };
 

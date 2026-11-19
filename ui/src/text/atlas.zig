@@ -64,6 +64,7 @@ pub const Entry = struct {
 
 const Page = struct {
     mode: api.GlyphMode,
+    used: bool = false,
     pixels: []u8 = &.{},
     snapshot: []u8 = &.{},
     owners: []u32 = &.{},
@@ -180,6 +181,21 @@ pub const Atlas = struct {
         return used;
     }
 
+    pub fn reserve(atlas: *Atlas, entries: u32) api.Error!void {
+        const edge: usize = atlas.size / tile;
+        // At most one entry fits per tile. The hash map rounds to a power of two in a u32.
+        const slots = @min(entries, @as(u64, edge * edge) * atlas.pages.len + 1);
+        const max_hash_entries = ((@as(u64, 1) << 31) * std.hash_map.default_max_load_percentage - 1) / 100;
+        if (slots > max_hash_entries) return error.OutOfMemory;
+        try atlas.entries.ensureTotalCapacityPrecise(atlas.a, @intCast(slots));
+        try atlas.lookup.ensureTotalCapacity(atlas.a, @intCast(slots));
+        try atlas.empty_glyphs.ensureTotalCapacity(atlas.a, max_empty_entries);
+        if (atlas.ages.len == 0) atlas.ages = try atlas.a.alloc(u64, edge * edge);
+        for (atlas.pages) |*page| {
+            if (page.pixels.len == 0) try page.init(atlas.a, atlas.size);
+        }
+    }
+
     pub fn pin(atlas: *Atlas, key: Key, face: *font.Face) api.Error!?Id {
         atlas.tick += 1;
         if (atlas.lookup.get(key)) |id| {
@@ -216,6 +232,7 @@ pub const Atlas = struct {
             atlas.entries.appendAssumeCapacity(undefined);
         }
         const page = &atlas.pages[placement.page];
+        page.used = true;
         Page.mark(page.owners, atlas.size / tile, placement.bin, id + 1);
         page.write(atlas.size, placement.bin, bitmap);
         atlas.entries.items[id] = .{
@@ -350,7 +367,7 @@ pub const Atlas = struct {
         var count: usize = 0;
         const w: usize = atlas.size;
         for (atlas.pages, 0..) |*page, i| {
-            if (page.dirty_top >= page.dirty_end) continue;
+            if (!page.used or page.dirty_top >= page.dirty_end) continue;
             const offset = @as(usize, page.dirty_top) * w;
             const h = page.dirty_end - page.dirty_top;
             const snapshot = page.snapshot[0 .. h * w];

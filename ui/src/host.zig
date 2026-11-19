@@ -217,6 +217,13 @@ pub const Screen = struct {
         try s.runtime.reserve(component, count);
     }
 
+    /// Reserve commands for both full frames and per-node patches, including sprites and clips.
+    /// Can invalidate the command slice from a previous frame.
+    pub fn reserveTextCommands(s: *Screen, frame_commands: usize, node_commands: usize) Allocator.Error!void {
+        try s.cache.commands.ensureTotalCapacityPrecise(s.cache.a, frame_commands);
+        try s.cache.scratch.ensureTotalCapacityPrecise(s.cache.a, node_commands);
+    }
+
     pub fn addItem(s: *Screen, parent: Id, component: []const u8) tree.Error!Id {
         return s.runtime.addItem(parent, component);
     }

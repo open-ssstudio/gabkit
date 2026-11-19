@@ -810,3 +810,120 @@ test "rotated rich text transforms glyph and icon corners and picks links" {
     }
     try std.testing.expect(cells.len != 0);
 }
+
+test "reserved text handles 1000 frames of new plain and rich values without allocation" {
+    var ui_counts = std.testing.FailingAllocator.init(a, .{});
+    // The engine passes this same allocator to the word cache, font tables and atlas.
+    var text_counts = std.testing.FailingAllocator.init(a, .{});
+    var engine = try shaped.Engine.init(text_counts.allocator(), .failing, .{
+        .word_cache_sets = 2,
+        .atlas = .{ .page_size = 512, .sdf_pages = 2, .bitmap_pages = 1 },
+    });
+    defer engine.deinit();
+    _ = try engine.addStyle(.{ .name = "title", .fonts = shaped.bundled_fonts, .size = 16, .features = &.{"kern=1"} });
+    _ = try engine.addStyle(.{ .name = "body", .fonts = shaped.bundled_fonts, .size = 16, .mode = .bitmap });
+
+    var project = try ui.Project.load(a, @embedFile("host.uib"));
+    defer project.deinit();
+    var rich_project = try ui.Project.load(a, @embedFile("rich.uib"));
+    defer rich_project.deinit();
+    var screen = try project.create(ui_counts.allocator(), "List", .{ .pixels = .{ 240, 180 }, .engine = engine.apiEngine() });
+    defer screen.deinit();
+    var rich_screen = try rich_project.create(ui_counts.allocator(), "Rich", .{ .pixels = .{ 320, 120 }, .engine = engine.apiEngine() });
+    defer rich_screen.deinit();
+
+    const parent = screen.runtime.find("Rows").?;
+    const title = screen.node(screen.runtime.find("Rows/Title").?);
+    const argument_label = rich_screen.node(rich_screen.runtime.find("Arguments").?);
+    try title.set(.text, .{ .literal = "0" });
+    var labels: [6]ui.NodeHandle = undefined;
+    try screen.reserve("Row", labels.len);
+    for (&labels) |*label| label.* = screen.node(try screen.addItem(parent, "Row"));
+    try labels[4].set(.wrap, .word);
+    try labels[4].set(.max_lines, 1);
+    try argument_label.set(.visible, true);
+
+    const max_text_bytes = 144;
+    const max_glyphs = 192;
+    const wire_bytes = 512;
+    const rich_cap: ui.rich.Capacity = .{ .text = max_text_bytes, .runs = 8, .styles = 8, .objects = 1, .links = 2, .slots = 1, .depth = 4 };
+    try engine.reserveText(.{
+        .max_text_bytes = max_text_bytes,
+        .max_glyphs = max_glyphs,
+        .max_rich_styles = rich_cap.styles,
+        .layouts = 2 * (1 + labels.len + 2),
+        .atlas_entries = 256,
+    });
+    try std.testing.expectEqual(0, engine.takeUploads().len);
+    try screen.runtime.reserveTextFor(title.id, max_text_bytes, null);
+    for (labels) |label| try screen.runtime.reserveTextFor(label.id, wire_bytes, null);
+    try screen.runtime.reserveRichText(wire_bytes, rich_cap);
+    try rich_screen.runtime.reserveTextFor(argument_label.id, 0, 40);
+    try rich_screen.runtime.reserveRichText(wire_bytes, rich_cap);
+    try screen.reserveTextCommands(800, 400);
+    try rich_screen.reserveTextCommands(300, 240);
+
+    try std.testing.expectEqualStrings("0", screen.runtime.readNode(title.id).?.p.text.?.str.literal);
+    _ = try screen.frame();
+    _ = try rich_screen.frame();
+    const ui_bytes = ui_counts.allocated_bytes;
+    const text_bytes = text_counts.allocated_bytes;
+    const ui_calls = ui_counts.allocations;
+    const text_calls = text_counts.allocations;
+    const cache_misses = engine.stats().shaped_misses;
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const buffers = try rich_cap.alloc(arena.allocator());
+    var saw_new_upload = false;
+    for (0..1000) |i| {
+        var digits_buf: [4]u8 = undefined;
+        const digits = try std.fmt.bufPrint(&digits_buf, "{d:0>4}", .{i + 1});
+        var name: [40]u8 = "0000ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij".*;
+        @memcpy(name[0..digits.len], digits);
+        var long_word: [136]u8 = @splat('x');
+        @memcpy(long_word[0..digits.len], digits);
+        var mixed: [80]u8 = undefined;
+        var markup: [128]u8 = undefined;
+        const tagged = try std.fmt.bufPrint(&markup, "<b><nobr><link=details>{s}</link></nobr></b>", .{digits});
+        var diagnostics: ui.rich.Diagnostic = undefined;
+        var value = try ui.rich.parse(tagged, .{}, @splat(null), buffers, &diagnostics);
+        var decoration = [1]ui.text_api.RichStyle{value.attrs.styles[0]};
+        decoration[0].underline = true;
+        decoration[0].strike = true;
+        value.attrs.styles = &decoration;
+
+        try title.set(.text, .{ .literal = digits });
+        try labels[0].set(.text, .{ .literal = &name });
+        try labels[1].set(.text, .{ .literal = try std.fmt.bufPrint(&mixed, "{s} Tiếng Việt 日本語", .{digits}) });
+        try labels[2].set(.text, .{ .literal = &long_word });
+        try labels[3].setRich(value);
+        try labels[4].set(.text, .{ .literal = try std.fmt.bufPrint(&mixed, "{s} many words that wrap on the second line\nlast", .{digits}) });
+        try labels[5].set(.text, .{ .literal = digits });
+        var args: ui.rich.Arguments = @splat(null);
+        args[0] = &name;
+        try argument_label.setTextArgs(&args);
+
+        const frame = try screen.frame();
+        saw_new_upload = saw_new_upload or frame.uploads.len != 0;
+        const rich_range = screen.commands(labels[3].id).?;
+        try std.testing.expectEqual(3 * digits.len, rich_range.end - rich_range.begin);
+        const wrapped = screen.runtime.readNode(labels[4].id).?.text_cache[0].?.layout;
+        try std.testing.expect(wrapped.metrics.truncated);
+        _ = try rich_screen.frame();
+    }
+    try std.testing.expect(saw_new_upload);
+    try std.testing.expect(engine.stats().shaped_misses - cache_misses >= 1000);
+    try std.testing.expectEqual(ui_calls, ui_counts.allocations);
+    try std.testing.expectEqual(text_calls, text_counts.allocations);
+    try std.testing.expectEqual(ui_bytes, ui_counts.allocated_bytes);
+    try std.testing.expectEqual(text_bytes, text_counts.allocated_bytes);
+
+    const over_capacity: [600]u8 = @splat('x');
+    try title.set(.text, .{ .literal = &over_capacity });
+    _ = try screen.frame();
+    try std.testing.expect(ui_counts.allocated_bytes > ui_bytes);
+    try std.testing.expect(text_counts.allocated_bytes > text_bytes);
+    const grown = screen.commands(title.id).?;
+    try std.testing.expectEqual(over_capacity.len, grown.end - grown.begin);
+}

@@ -709,6 +709,63 @@ pub const Tree = struct {
         }
     }
 
+    /// Reserve the larger of the node's UTF-8 strings, localization keys and encoded rich records.
+    /// Pass an argument byte budget to also reserve storage for setTextArgs.
+    pub fn reserveTextFor(t: *Tree, node_id: Id, storage_bytes: usize, argument_bytes: ?usize) Error!void {
+        const id = t.slot(node_id) orelse return error.UnknownNode;
+        const n = &t.nodes[id];
+        const style = n.p.text orelse return error.InvalidProperty;
+        const buffer = &n.owned_strings[0];
+        if (storage_bytes > buffer.capacity) {
+            const bytes = switch (style.str) {
+                .literal, .key => |bytes| bytes,
+                .baked_rich => |b| b.wire,
+                .rich, .rich_key => unreachable,
+            };
+            const owned = bytes.ptr == buffer.items.ptr;
+            try buffer.ensureTotalCapacityPrecise(t.a, storage_bytes);
+            if (owned) {
+                n.p.text.?.str = switch (style.str) {
+                    .literal => .{ .literal = buffer.items },
+                    .key => .{ .key = buffer.items },
+                    .baked_rich => |b| .{ .baked_rich = .{ .key = b.key, .wire = buffer.items } },
+                    .rich, .rich_key => unreachable,
+                };
+                if (style.str == .baked_rich) {
+                    t.invalidateText(n);
+                    t.markInk(id);
+                    t.markPaint(id);
+                    if (n.p.size.w == .fit or n.p.size.h == .fit) t.markLayout(id);
+                    t.revision +%= 1;
+                }
+            }
+        }
+        if (argument_bytes) |size| {
+            const args = n.text_args orelse blk: {
+                const storage = try t.a.create(Node.TextArgs);
+                storage.* = .{};
+                break :blk storage;
+            };
+            errdefer if (n.text_args == null) t.a.destroy(args);
+            var offsets: [args.table.len]usize = @splat(0);
+            for (args.table, &offsets) |entry, *offset| {
+                if (entry) |bytes| offset.* = @intFromPtr(bytes.ptr) - @intFromPtr(args.bytes.items.ptr);
+            }
+            try args.bytes.ensureTotalCapacityPrecise(t.a, size);
+            for (&args.table, offsets) |*entry, offset| {
+                if (entry.*) |bytes| entry.* = args.bytes.items[offset..][0..bytes.len];
+            }
+            n.text_args = args;
+        }
+    }
+
+    /// Reserve shared rich encoding, decoding and substitution buffers.
+    pub fn reserveRichText(t: *Tree, wire_bytes: usize, cap: text.rich.Capacity) Error!void {
+        try t.rich_wire_scratch.ensureTotalCapacityPrecise(t.a, wire_bytes);
+        _ = try t.rich_decode.buffers(t.a, cap, false);
+        _ = try t.rich_substitute.buffers(t.a, cap, true);
+    }
+
     pub fn setRich(t: *Tree, node_id: Id, value: text.rich.Attributed) Error!void {
         const id = t.slot(node_id) orelse return error.UnknownNode;
         if (t.nodes[id].p.text == null) return error.InvalidProperty;

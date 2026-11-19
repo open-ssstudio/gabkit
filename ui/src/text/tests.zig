@@ -260,6 +260,13 @@ test "system cmap misses survive different requests and emoji presentation skips
     // A different language misses the cluster cache. Only the new cache key allocates.
     try t.expectEqual(before_retry + 1, counting.allocations);
     try t.expectEqual(@as(usize, 1), engine.fonts.blobs.items.len);
+
+    _ = try engine.fonts.reserve(false);
+    try t.expectEqual(primary, try engine.fonts.select(style, primary, &.{0x10fffd}, french));
+    try t.expectEqual(@as(usize, 2), engine.fonts.blobs.items.len);
+    const reserved = counting.allocated_bytes;
+    try t.expectEqual(primary, try engine.fonts.select(style, primary, &.{0x10fffc}, french));
+    try t.expectEqual(reserved, counting.allocated_bytes);
 }
 
 test "each invalid UTF-8 byte is replaced, including truncated sequences" {
@@ -651,11 +658,15 @@ test "late Thai and Korean families cover names in an English request" {
 }
 
 test "bitmap page warms a fitting set and evicts the oldest glyph under a cycle" {
-    var engine = try text.Engine.init(t.allocator, t.io, .{
+    var counting = t.FailingAllocator.init(t.allocator, .{});
+    var engine = try text.Engine.init(counting.allocator(), t.io, .{
+        .word_cache_sets = 1,
         .atlas = .{ .page_size = 16, .sdf_pages = 0, .bitmap_pages = 1 },
     });
     defer engine.deinit();
     const style = try engine.addStyle(.{ .name = "tiny", .size = 6, .mode = .bitmap, .fonts = text.bundled_fonts });
+    try engine.reserveText(.{ .max_text_bytes = 1, .max_glyphs = 1, .layouts = 1, .atlas_entries = 5 });
+    const bytes = counting.allocated_bytes;
     const Key = @import("atlas.zig").Key;
     var keys: [6]Key = undefined;
     for ([_][]const u8{ "A", "B", "C", "D", "A", "E", "F", "B", "C", "D" }, 0..) |character, i| {
@@ -685,6 +696,7 @@ test "bitmap page warms a fitting set and evicts the oldest glyph under a cycle"
         engine.flushReleases();
         try t.expectEqual(warmed, engine.stats().evictions);
     }
+    try t.expectEqual(bytes, counting.allocated_bytes);
 }
 
 test "layout generations wrap to one and the slot stays reusable" {
@@ -752,4 +764,23 @@ test "negative chain cmap results survive style and language coverage misses" {
     try t.expectEqual(first, try engine.fonts.select(bitmap, primary, &.{'日'}, english));
     try t.expectEqual(allocations + 1, counting.allocations);
     try t.expectEqual(@as(usize, 2), engine.fonts.faces.items.len);
+}
+
+test "reserved font coverage retains existing keys and replaces entries without allocation" {
+    var counting = t.FailingAllocator.init(t.allocator, .{});
+    var engine = try fixture(counting.allocator());
+    defer engine.deinit();
+    const style = try engine.addStyle(.{ .name = "Body", .size = 16, .fonts = raw_fonts });
+    const primary = try engine.fonts.first(engine.styleSpec(style).?);
+    const lang = c.hb_language_from_string("ja", 2);
+    const japanese = try engine.fonts.select(style, primary, &.{'日'}, lang);
+    try t.expect(japanese != primary);
+    _ = try engine.fonts.reserve(false);
+    const bytes = counting.allocated_bytes;
+    try t.expectEqual(japanese, try engine.fonts.select(style, primary, &.{'日'}, lang));
+    for (0xF0000..0xF1100) |cp| {
+        try t.expectEqual(primary, try engine.fonts.select(style, primary, &.{@intCast(cp)}, lang));
+    }
+    try t.expectEqual(japanese, try engine.fonts.select(style, primary, &.{'日'}, lang));
+    try t.expectEqual(bytes, counting.allocated_bytes);
 }

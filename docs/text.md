@@ -40,6 +40,58 @@ positive insets. The UI runtime applies the negative part for an overflowing wra
 
 `prewarmAt` shapes and rasterizes a batch using the screen’s language, bitmap zoom, wrap width and line cap. It continues after individual `OutOfMemory` failures and returns the number of strings that failed. `prewarm` uses default requests and reports `OutOfMemory` if any strings failed. Prewarming releases its own pins after each string, so a batch can exceed the atlas budget and leave the most recently used glyphs resident. Apply `takeUploads` before opening the screen.
 
+### Reserving capacity for changing strings
+
+Call `Engine.reserveText` during setup after registering the styles the engine will use. For example, an
+engine shared by counters and name labels might reserve:
+
+```zig
+try engine.reserveText(.{
+    .max_text_bytes = 64,
+    .max_glyphs = 64,
+    .layouts = 40,
+    .atlas_entries = 513,
+});
+```
+
+- `max_text_bytes` bounds the UTF-8 sent to layout, including substituted arguments. The engine reserves
+  at most one shaping part per input byte and up to that many lines plus one. It includes whitespace and
+  lines later removed by `max_lines`.
+- `max_glyphs` bounds the total shaped glyphs held during a request. Include whitespace and OpenType
+  expansions. For ellipsized text, allow for the original shaping, the ellipsis, and one reshaped
+  candidate prefix at the same time. Set `max_rich_styles` to the largest flattened style table to
+  also reserve rich quads, decorations, link cells and rich layout scratch. Use `0` for attributed
+  requests with an empty style table.
+- `layouts` counts concurrently retained layouts across all screens and any direct engine users. Allow
+  up to two per text node in GabKit UI because it caches two widths. Each recyclable slot gets the
+  same capacity. Call reserve before borrowing layout glyph, line or link slices for a frame.
+- `atlas_entries` is a budget for resident raster keys plus one temporary insertion slot. A key includes
+  the face, glyph, mode, and bitmap size and weight variants. A conservative upper bound is one raster
+  key per 8×8 tile across all configured pages, plus one. Both the current layout and released layouts
+  awaiting the next upload snapshot can still pin glyphs, so the live set must fit the configured pages.
+
+Reserve runs before the usual warm-up. Shape-cache misses, replacement and uncached long runs can reuse
+reserved storage. Every cache way gets space for `min(max_text_bytes, 128)` codepoints,
+`min(max_glyphs, 256)` glyphs and the most features in any registered style, up to 32. With the default
+1,024 sets and four ways, the example budgets **7 MiB** of array payload for the cache entries, before
+their headers, features (64 KiB per feature across all ways), or long-run scratch. Reduce
+`Options.word_cache_sets` to trade hit rate for memory. The coverage cache reserves 1 MiB for its
+4,096 reusable codepoint keys, plus the index, and reserve opens the registered font chains and
+the requested rich face variants.
+
+Reserve allocates CPU backing for the configured atlas pages, including the pixel and snapshot arrays
+(two bytes per texel), tile ownership and eviction scratch. With default pages this backing costs
+12.5 MiB before entry tables. GPU uploads remain on demand. When a new glyph is rasterized or an
+evicted glyph returns, the host still applies the dirty rows from `takeUploads` before drawing. A page
+first uploads when a glyph uses it.
+
+Later requests can exceed the reserve and grow storage as usual. The zero-Zig-byte budget covers
+registered font chains. With OS fallback enabled, discovery of a new face or cmap can allocate.
+The reserve keeps probed system faces for future requests, so prewarming their strings can move
+some of that work into setup. The HarfBuzz buffer is preallocated, while HarfBuzz and FreeType
+use native allocators outside GabKit’s allocator for shaping internals and rasterization. See
+[UI stack §5](ui-stack.md#5-text) for the screen and node budgets.
+
 ## Rich text
 
 Parse localized templates with `gk_ui_text.rich.parse` and pass the returned UTF-8 and attributes as `Request.text` and `Request.rich`. The grammar in [UI stack §5](ui-stack.md#5-text) is case-sensitive. Names accept ASCII letters, digits, underscores, hyphens, periods and colons. Size accepts a positive finite decimal followed by `%` or `em`, relative to the selected catalog style’s original size. `<style=name>` selects a catalog entry, including its chain, size, features and optional language. The parser retains enclosing paint attributes until their tags close. An opening brace starts a numbered argument slot. Diagnostics report a zero-based byte offset into the markup. An unclosed tag reports the end of input.
@@ -98,7 +150,7 @@ The engine checks every face in the style chain for nominal glyph coverage. Char
 
 After the chain, the cluster’s script ranks first, followed by request language and style. The engine tries at most 32 distinct OS faces per search. Android reads `/system/etc/fonts.xml` and opens `/system/fonts`, using collection indices and family language tags such as `und-Thai`, `und-Kore`, `und-Jpan`, `und-Hans` and `und-Hant`. The desktop test provider enumerates a configured directory in filename order and exposes face zero. On the first search it reads and caches nominal cmap coverage from candidate fonts, opening full faces only for files that cover the cluster. `FallbackProvider.ios` is the CoreText stub.
 
-The engine closes newly opened faces that lack coverage and keeps separate bounded caches of 4,096 negative cmap results each for chain and system faces, keyed by font file, face index and codepoint. A second cache holds up to 4,096 coverage results by style, language and codepoint or grapheme. Clusters longer than 64 codepoints bypass that cache. If no face covers a grapheme, the base codepoint can get its own search to preserve legible base characters.
+By default the engine closes newly opened faces that lack coverage. It keeps separate bounded caches of 4,096 negative cmap results each for chain and system faces, keyed by font file, face index and codepoint. A second cache holds up to 4,096 coverage results by style, language and codepoint or grapheme. Clusters longer than 64 codepoints bypass that cache. If no face covers a grapheme, the base codepoint can get its own search to preserve legible base characters.
 
 The bundled Noto sets cover base Latin, Vietnamese and the shipped Japanese sample strings and kana. Generate each game’s language subsets from its own string table. Supply plain UTF-8 with one resolved string per line. The tool retains base Latin, Vietnamese and common punctuation as well as the table’s characters, and HarfBuzz retains the needed layout and variation data.
 
