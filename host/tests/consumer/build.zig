@@ -16,6 +16,7 @@ pub fn build(b: *std.Build) void {
         lib.root_module.strip = b.option(bool, "cross-strip", "Strip the Android library") orelse lib.root_module.strip;
         b.installArtifact(lib);
     } else {
+        b.installBinFile("assets/fixture/message.txt", "fixture/message.txt");
         game.addImport("gk_host", host_module);
         game.omit_frame_pointer = false;
         const exe = b.addExecutable(.{ .name = "consumer", .root_module = game });

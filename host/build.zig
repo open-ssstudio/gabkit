@@ -85,6 +85,7 @@ pub fn build(b: *std.Build) void {
     const desktop_consumer = consumerBuild(b, &.{});
     const desktop_path = if (b.graph.host.result.os.tag == .windows) "bin/consumer.exe" else "bin/consumer";
     consumer.dependOn(&b.addInstallFile(desktop_consumer.path(b, desktop_path), b.fmt("consumer/{s}", .{desktop_path})).step);
+    consumer.dependOn(&b.addInstallFile(desktop_consumer.path(b, "bin/fixture/message.txt"), "consumer/bin/fixture/message.txt").step);
     for ([_][]const u8{ "arm64-v8a", "x86_64" }, [_]std.Target.Cpu.Arch{ .aarch64, .x86_64 }) |abi, arch| {
         const mobile_consumer = consumerBuild(b, &.{
             b.fmt("-Dtarget={s}-linux-android.29", .{@tagName(arch)}),
@@ -175,6 +176,14 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     if (android) {
         const ndk = Android.init(b, target);
         ndk.addHeaders(host);
+        const bindings = b.addTranslateC(.{
+            .root_source_file = b.addWriteFiles().add("asset_ndk.h", "#include <jni.h>\n#include <android/asset_manager_jni.h>\n"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        ndk.addTranslateHeaders(bindings);
+        host.addImport("asset_ndk", bindings.createModule());
         host.linkLibrary(ndk.addSdl(b, source, target, optimize));
     } else if (!ios) {
         host.linkLibrary(source.artifact("SDL3"));

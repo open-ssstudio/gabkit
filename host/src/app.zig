@@ -14,6 +14,7 @@ pub const Config = struct {
     app_version: []const u8 = "unknown",
     pre_init: ?*const fn (*const PreInitContext) anyerror!void = null,
     init_flags: sdl.SDL_InitFlags = 0,
+    asset_root: []const u8 = "",
     width: c_int = 540,
     height: c_int = 1080,
     hz: u16 = 60,
@@ -293,6 +294,7 @@ pub fn Callbacks(comptime Game: type) type {
             _ = sdl.SDL_SetHint(sdl.SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
             _ = sdl.SDL_SetHint(sdl.SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
             if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO | config.init_flags)) return error.SdlInit;
+            try host.assets.init(config.asset_root);
             const window = sdl.SDL_CreateWindow(config.title, config.width, config.height, sdl.SDL_WINDOW_RESIZABLE | sdl.SDL_WINDOW_HIGH_PIXEL_DENSITY) orelse return error.WindowInit;
             errdefer sdl.SDL_DestroyWindow(window);
             var device = host.gpu.Device.init() catch |failure| {
@@ -559,6 +561,7 @@ pub fn Callbacks(comptime Game: type) type {
                 sdl.SDL_DestroyMutex(state.deferred.mutex);
                 std.heap.c_allocator.destroy(state);
             }
+            host.assets.deinit();
             host.crash.deinit();
             // SDL calls SDL_Quit after the callback returns.
         }

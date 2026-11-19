@@ -3,6 +3,7 @@ pub const ui = @import("gk_ui");
 pub const text = @import("gk_ui_text");
 pub const input = @import("gk_ui_policy").input;
 pub const safe_area = @import("gk_ui_policy").safe_area;
+pub const assets = @import("src/assets.zig");
 pub const crash = @import("src/crash.zig");
 pub const app = @import("src/app.zig");
 pub const gpu = @import("src/gpu/drawer.zig");
@@ -18,6 +19,7 @@ test {
     _ = gpu;
     _ = @import("src/gpu/batch.zig");
     _ = @import("tests/drawer.zig");
+    _ = @import("tests/assets.zig");
 }
 
 test "committed shaders match the recorded SHA-256 digests" {

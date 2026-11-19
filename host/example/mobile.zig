@@ -27,6 +27,12 @@ const Game = struct {
     elapsed: f32 = 0,
 
     pub fn init(game: *Game, ctx: *host.app.Context, _: [][*c]u8) !void {
+        var message: [256]u8 = undefined;
+        const len = host.assets.readInto("fixture/message.txt", &message) catch |failure| switch (failure) {
+            error.NotFound => 0,
+            else => return failure,
+        };
+        if (len != 0) host.sdl.SDL_Log("GabKit asset (%zu bytes): %.*s", len, @as(c_int, @intCast(len)), message[0..len].ptr);
         const a = std.heap.c_allocator;
         game.drawer = try gpu.Drawer.init(a, ctx.device, .{});
         errdefer game.drawer.deinit();

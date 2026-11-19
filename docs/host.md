@@ -92,6 +92,24 @@ the host makes its first SDL calls. The context supplies the config and command-
 can install `SDL_SetMemoryFunctions`, register a log callback, or set hints. An error stops startup.
 `Config.init_flags` requests extra SDL subsystems through `SDL_Init(SDL_INIT_VIDEO | config.init_flags)`.
 
+## Assets
+
+Use `host.assets.read(allocator, path)` at load time and free its returned slice with that allocator.
+`readInto(path, buf)` fills caller-owned storage and returns the byte count. `size(path)` returns the byte
+count without reading the contents, and `exists(path)` reports whether that succeeds. Use slash-separated
+relative file paths. Absolute paths, drive prefixes, empty segments, and `.` or `..` are rejected.
+Errors include `InvalidPath`, `NotFound`, `TooLarge` and `Io`.
+
+On desktop, an empty `Config.asset_root` uses `SDL_GetBasePath()`. Set it to an executable-relative
+subdirectory or an absolute directory. Use a trusted desktop asset tree because the operating system can
+follow symlinks during file lookup. On Android the root is an optional prefix inside the APK's `assets/`.
+SDL 3.4.20's `SDL_IOFromFile` checks internal storage before opening the relative path through
+`Android_JNI_FileOpen` and `AAssetManager_open`. The host resolves the asset manager through SDL's
+Android JNI and activity APIs at startup, then uses the same native asset API directly for APK-only
+reads. APK contents stay in the package. `readInto` uses no GabKit allocation. On Android, opening and
+decompressing an asset can allocate inside the platform library, so read packaged files during load.
+The mobile consumer requests `fixture/message.txt` at startup and logs its contents when packaged.
+
 ## Drawing and uploads
 
 1. Load encoded PNG bytes supplied by the host with `Drawer.loadPng` (SDL 3.4's `SDL_LoadPNG_IO`), or use
@@ -140,9 +158,10 @@ and requested bytes through `SDL_SetMemoryFunctions`. The test also checks atlas
 growth with controlled glyph data.
 It covers offscreen drawing and skips if a Vulkan or Metal device is unavailable. The Linux callback-shell
 fixture separately installs counting SDL allocators through `pre_init`, requests dummy audio, and runs
-the real app loop with offscreen video. In a measured run it recorded 666 startup allocation calls
-(242,253 requested bytes) and zero calls and bytes over 64 warm frames. Startup totals depend on the SDL
-backend and environment. Swapchain presentation is outside these allocation measurements.
+the real app loop with offscreen video. In a measured run it recorded 669 startup allocation calls
+(242,523 requested bytes) and zero calls and bytes over 64 warm frames. Startup totals depend on the SDL
+backend and environment. The warm measurement skips when Vulkan is unavailable. Swapchain presentation
+is outside these allocation measurements.
 
 ## Build and tools
 
