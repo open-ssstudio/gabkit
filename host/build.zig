@@ -179,6 +179,7 @@ const Android = @import("sdl_android.zig");
 const android_apk = @import("android_apk.zig");
 
 pub const AndroidApkOptions = android_apk.Options;
+pub const AndroidApkModules = android_apk.Modules;
 pub const AndroidSmokeOptions = android_apk.SmokeOptions;
 pub const addAndroidSmoke = android_apk.addSmoke;
 
@@ -198,7 +199,12 @@ pub fn addAndroidApk(b: *std.Build, dep: *std.Build.Dependency, options: Android
         const target = androidTarget(b, arch);
         const mobile = addHost(host_build, target, options.optimize) orelse
             return android_apk.failed(b, "missing pinned Android host dependency");
-        const compile = addMobileApp(b, mobile.host, options.create_game(b, dep, target, options.optimize));
+        const game = options.create_game(b, dep, target, options.optimize, .{
+            .gk_host = mobile.host,
+            .gk_ui = mobile.host.import_table.get("gk_ui").?,
+            .asset_ndk = mobile.host.import_table.get("asset_ndk").?,
+        });
+        const compile = addMobileApp(b, mobile.host, game);
         compile.root_module.strip = false;
         compile.build_id = .sha1;
         lib.* = compile.getEmittedBin();

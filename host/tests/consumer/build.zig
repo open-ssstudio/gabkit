@@ -31,7 +31,7 @@ pub fn build(b: *std.Build) void {
 
     const apk = host.addAndroidApk(b, dep, .{
         .optimize = optimize,
-        .create_game = mobileGame,
+        .create_game = apkGame,
         .assets = b.path("assets"),
         .identity = .{
             .application_id = app_id,
@@ -71,4 +71,23 @@ fn mobileGame(b: *std.Build, dep: *std.Build.Dependency, target: std.Build.Resol
         .target = target,
         .optimize = optimize,
     });
+}
+
+fn apkGame(
+    b: *std.Build,
+    dep: *std.Build.Dependency,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    modules: host.AndroidApkModules,
+) *std.Build.Module {
+    if (modules.gk_host.resolved_target.?.result.cpu.arch != target.result.cpu.arch or
+        modules.gk_host.optimize.? != optimize or
+        modules.gk_host.import_table.get("gk_ui").? != modules.gk_ui or
+        modules.gk_host.import_table.get("asset_ndk").? != modules.asset_ndk)
+        @panic("APK game and host must share the same target and modules");
+    const game = mobileGame(b, dep, target, optimize);
+    game.addImport("gk_host", modules.gk_host);
+    game.addImport("gk_ui", modules.gk_ui);
+    game.addImport("asset_ndk", modules.asset_ndk);
+    return game;
 }

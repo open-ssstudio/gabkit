@@ -29,7 +29,7 @@ const Game = struct {
     log_resumed_frame: bool = false,
 
     pub fn init(game: *Game, ctx: *host.app.Context, _: [][*c]u8) !void {
-        if (builtin.abi.isAndroid()) crashSmoke();
+        if (builtin.abi.isAndroid()) debugSmoke();
         var message: [256]u8 = undefined;
         const len = host.assets.readInto("fixture/message.txt", &message) catch |failure| switch (failure) {
             error.NotFound => 0,
@@ -112,16 +112,23 @@ const Game = struct {
 
 extern fn __system_property_get(name: [*:0]const u8, value: [*]u8) c_int;
 
-/// Emulator check for `host.crash`: logs a report left by the previous run, then faults on request
-/// (`adb shell setprop debug.gabkit.crash segv|abort|panic`).
-fn crashSmoke() void {
+/// Android startup checks for `debug.gabkit.share=1` and `debug.gabkit.crash=segv|abort|panic`.
+fn debugSmoke() void {
     var report: [host.crash.max_report_bytes]u8 = undefined;
-    if (host.crash.pending(&report)) |text| {
+    const pending = host.crash.pending(&report);
+    if (pending) |text| {
         const line = std.mem.sliceTo(text, '\n');
         host.sdl.SDL_Log("GabKit pending crash report (%zu bytes): %.*s", text.len, @as(c_int, @intCast(line.len)), line.ptr);
         host.crash.clear();
     }
     var value: [92]u8 = undefined;
+    if (__system_property_get("debug.gabkit.share", &value) == 1 and value[0] == '1') {
+        if (host.share.text("GabKit Host", pending orelse "GabKit Android share test.")) {
+            host.sdl.SDL_Log("GabKit share request queued");
+        } else |failure| {
+            host.sdl.SDL_Log("GabKit share request failed: %s", @errorName(failure).ptr);
+        }
+    }
     const len: usize = @intCast(@max(0, __system_property_get("debug.gabkit.crash", &value)));
     const mode = value[0..len];
     if (mode.len == 0) return;
