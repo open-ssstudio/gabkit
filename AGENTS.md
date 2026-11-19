@@ -19,6 +19,7 @@ GabKit.Mono). New games use an SDL3 host drawing through SDL's GPU API only (`do
 | Rules: logic in Zig, async for I/O only, host boundary, determinism, comptime, compatibility, testing, layout | `docs/architecture.md` |
 | Every GabCore system: verdict, status, consumers | `docs/port-catalog.md` |
 | GabKit UI (gkui): format, layout, text, states, editor, milestones U1–U7, open questions | `docs/ui-stack.md` |
+| SDL3 shell, SDL GPU drawer, shader artifacts and mobile host | `docs/host.md` |
 | Text engine internals: atlas, caches, fonts, fallback, licences, how bundled fonts are regenerated | `docs/text.md` |
 | Gum-format runtime (`gum/`, used by snkrx Home until it moves to GabKit UI) | `docs/gum-runtime.md` |
 | On-disk formats (config blob, save, recording, `.uib`) | `docs/formats/*.md` |
@@ -37,6 +38,7 @@ the same change. A module the catalog has not built is "to port"; never describe
 | `mono/` | GabKit.Mono (C# for MonoGame hosts) and its pixel-conformance app |
 | `gum/` | Gum-format UI runtime, a separate package (baker, layout, raylib backend, bench, shot) |
 | `ui/` | GabKit UI, a separate package: `src/` format, bake and runtime; `src/text/` the shaped text engine (`gk_ui_text`); `render/` raylib backend and shaders; `tools/` importer, shot, bench, font pack, text demo |
+| `host/` | SDL3 host package: callbacks, input, SDL GPU drawer, offscreen tools and example |
 | `tests/csharp/`, `scripts/` | C# smoke test; `csharp-smoke.sh`, `mono-conformance.sh` |
 
 `gk_ui` core imports only std and `gk_hash`. raylib appears only in `render/` directories and tools, behind a build

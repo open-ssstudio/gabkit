@@ -1,0 +1,62 @@
+--- a/src/gpu/vulkan/SDL_gpu_vulkan.c
++++ b/src/gpu/vulkan/SDL_gpu_vulkan.c
+@@ -12056,6 +12056,7 @@
+     VulkanRenderer *renderer,
+     VkPhysicalDevice physicalDevice,
+     VulkanExtensions *physicalDeviceExtensions,
++    Uint32 minimumApiVersion,
+     Uint64 *deviceRank)
+ {
+     static const Uint8 DEVICE_PRIORITY_HIGHPERFORMANCE[] = {
+@@ -12076,6 +12077,7 @@
+     bool isConformant;
+
+     VkPhysicalDeviceType deviceType;
++    Uint32 apiVersion;
+     if (physicalDeviceExtensions->KHR_driver_properties || physicalDeviceExtensions->MSFT_layered_driver) {
+         VkPhysicalDeviceProperties2KHR physicalDeviceProperties;
+         VkPhysicalDeviceDriverPropertiesKHR physicalDeviceDriverProperties = { 0 };
+@@ -12105,6 +12107,7 @@
+         renderer->vkGetPhysicalDeviceProperties2KHR(
+             physicalDevice,
+             &physicalDeviceProperties);
++        apiVersion = physicalDeviceProperties.properties.apiVersion;
+
+         if (physicalDeviceExtensions->KHR_driver_properties) {
+             isConformant = (physicalDeviceDriverProperties.conformanceVersion.major >= 1);
+@@ -12132,7 +12135,12 @@
+             physicalDevice,
+             &physicalDeviceProperties);
+         deviceType = physicalDeviceProperties.deviceType;
++        apiVersion = physicalDeviceProperties.apiVersion;
+         isConformant = true; // We can't check this, so just assume it's conformant
++    }
++
++    if (apiVersion < minimumApiVersion) {
++        return false;
+     }
+
+     if (renderer->requireHardwareAcceleration) {
+@@ -12394,6 +12402,7 @@
+                 renderer,
+                 physicalDevices[i],
+                 &physicalDeviceExtensions[i],
++                features->usesCustomVulkanOptions ? features->desiredApiVersion : 0,
+                 &deviceRank)) {
+             /* Use this for rendering.
+              * Note that this may override a previous device that
+--- a/src/main/SDL_main_callbacks.c
++++ b/src/main/SDL_main_callbacks.c
+@@ -72,8 +72,10 @@
+ static bool SDLCALL SDL_MainCallbackEventWatcher(void *userdata, SDL_Event *event)
+ {
+     if (ShouldDispatchImmediately(event)) {
+-        // Make sure any currently queued events are processed then dispatch this before continuing
+-        SDL_DispatchMainCallbackEvents();
++        // Ordinary events are dispatched on the thread that owns the window.
++        if (SDL_IsMainThread()) {
++            SDL_DispatchMainCallbackEvents();
++        }
+         SDL_DispatchMainCallbackEvent(event);
+
+         // Make sure that we quit if we get a terminating event

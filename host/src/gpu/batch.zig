@@ -1,0 +1,205 @@
+const std = @import("std");
+const host = @import("../../root.zig");
+const draw = host.ui.draw;
+const sdl = host.sdl;
+const Rect = draw.Rect;
+
+pub const Texture = struct {
+    handle: *sdl.SDL_GPUTexture,
+    width: u32,
+    height: u32,
+};
+
+pub const Sprite = struct {
+    texture: Texture,
+    src: Rect,
+    dst: Rect,
+    tint: draw.Color,
+    rotation: f32 = 0,
+    scale: [2]f32 = .{ 1, 1 },
+};
+
+pub const World = union(enum) {
+    sprite: Sprite,
+    solid: struct { dst: Rect, tint: draw.Color },
+};
+
+pub const GlyphStyle = extern struct {
+    mode: [4]f32 = @splat(0),
+    outline: [4]f32 = @splat(0),
+    shadow: [4]f32 = @splat(0),
+    offset: [2]f32 = @splat(0),
+};
+
+pub const Vertex = extern struct {
+    xy: [2]f32,
+    uv: [2]f32,
+    tint: draw.Color,
+    glyph: GlyphStyle,
+};
+
+pub const Sample = enum { sprite_point, sprite_linear, glyph_point, glyph_linear };
+
+pub const Clip = struct {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+
+    pub fn full(w: u32, h: u32) Clip {
+        return .{ .left = 0, .top = 0, .right = @intCast(w), .bottom = @intCast(h) };
+    }
+
+    fn edge(value: f32, low: i32, high: i32) i32 {
+        if (std.math.isNan(value) or value <= @as(f32, @floatFromInt(low))) return low;
+        if (value >= @as(f32, @floatFromInt(high))) return high;
+        return @intFromFloat(value);
+    }
+
+    fn within(clip: Clip, rect: Rect) Clip {
+        const x = edge(rect.x, clip.left, clip.right);
+        const y = edge(rect.y, clip.top, clip.bottom);
+        return .{
+            .left = x,
+            .top = y,
+            .right = edge(rect.x + rect.w, x, clip.right),
+            .bottom = edge(rect.y + rect.h, y, clip.bottom),
+        };
+    }
+};
+
+pub const Run = struct {
+    texture: *sdl.SDL_GPUTexture,
+    sample: Sample,
+    clip: Clip,
+    first: u32,
+    count: u32 = 0,
+};
+
+pub const Batch = struct {
+    vertices: []Vertex,
+    runs: []Run,
+    used: usize = 0,
+    run_count: usize = 0,
+    clips: [257]Clip = undefined,
+    depth: usize = 0,
+
+    pub fn init(a: std.mem.Allocator, max_quads: u32) !Batch {
+        const vertices = try a.alloc(Vertex, @as(usize, max_quads) * 4);
+        errdefer a.free(vertices);
+        return .{ .vertices = vertices, .runs = try a.alloc(Run, max_quads) };
+    }
+
+    pub fn deinit(batch: Batch, a: std.mem.Allocator) void {
+        a.free(batch.vertices);
+        a.free(batch.runs);
+    }
+
+    pub fn reset(batch: *Batch, w: u32, h: u32) void {
+        batch.used = 0;
+        batch.run_count = 0;
+        batch.depth = 0;
+        batch.clips[0] = .full(w, h);
+    }
+
+    pub fn push(batch: *Batch, rect: Rect) !void {
+        if (batch.depth + 1 == batch.clips.len) return error.BadScissor;
+        batch.clips[batch.depth + 1] = batch.clips[batch.depth].within(rect);
+        batch.depth += 1;
+    }
+
+    pub fn pop(batch: *Batch) !void {
+        if (batch.depth == 0) return error.BadScissor;
+        batch.depth -= 1;
+    }
+
+    pub fn quad(batch: *Batch, s: Sprite, sample: Sample, glyph: GlyphStyle) !void {
+        const clip = batch.clips[batch.depth];
+        if (clip.left == clip.right or clip.top == clip.bottom) return;
+        if (batch.used == batch.vertices.len) return error.GeometryCapacity;
+        const run = batch.nextRun(s.texture.handle, sample, clip);
+        const iw = 1 / @as(f32, @floatFromInt(s.texture.width));
+        const ih = 1 / @as(f32, @floatFromInt(s.texture.height));
+        const x = [2]f32{ s.dst.x, s.dst.x + s.dst.w };
+        const y = [2]f32{ s.dst.y, s.dst.y + s.dst.h };
+        const u = [2]f32{ s.src.x * iw, (s.src.x + s.src.w) * iw };
+        const v = [2]f32{ s.src.y * ih, (s.src.y + s.src.h) * ih };
+        const cx = s.dst.x + s.dst.w * 0.5;
+        const cy = s.dst.y + s.dst.h * 0.5;
+        const transformed = s.rotation != 0 or s.scale[0] != 1 or s.scale[1] != 1;
+        const sin = if (transformed) @sin(s.rotation) else 0;
+        const cos = if (transformed) @cos(s.rotation) else 1;
+        for (0..2) |iy| for (0..2) |ix| {
+            var pos = [2]f32{ x[ix], y[iy] };
+            if (transformed) {
+                const dx = (pos[0] - cx) * s.scale[0];
+                const dy = (pos[1] - cy) * s.scale[1];
+                pos = .{ cx + dx * cos - dy * sin, cy + dx * sin + dy * cos };
+            }
+            batch.vertices[batch.used] = .{ .xy = pos, .uv = .{ u[ix], v[iy] }, .tint = s.tint, .glyph = glyph };
+            batch.used += 1;
+        };
+        run.count += 6;
+    }
+
+    fn nextRun(batch: *Batch, texture: *sdl.SDL_GPUTexture, sample: Sample, clip: Clip) *Run {
+        if (batch.run_count != 0) {
+            const last = &batch.runs[batch.run_count - 1];
+            if (last.texture == texture and last.sample == sample and std.meta.eql(last.clip, clip)) return last;
+        }
+        const run = &batch.runs[batch.run_count];
+        batch.run_count += 1;
+        run.* = .{ .texture = texture, .sample = sample, .clip = clip, .first = @intCast(batch.used / 4 * 6) };
+        return run;
+    }
+
+    pub fn nineSlice(batch: *Batch, q: draw.NineSlice, texture: Texture, sample: Sample) !void {
+        const sx = [4]f32{ q.src.x, q.src.x + q.border, q.src.x + q.src.w - q.border, q.src.x + q.src.w };
+        const sy = [4]f32{ q.src.y, q.src.y + q.border, q.src.y + q.src.h - q.border, q.src.y + q.src.h };
+        const dx = edges(q.dst.x, q.dst.w, q.dst_border);
+        const dy = edges(q.dst.y, q.dst.h, q.dst_border);
+        for (0..3) |y| for (0..3) |x| {
+            const src: Rect = .{ .x = sx[x], .y = sy[y], .w = sx[x + 1] - sx[x], .h = sy[y + 1] - sy[y] };
+            const dst: Rect = .{ .x = dx[x], .y = dy[y], .w = dx[x + 1] - dx[x], .h = dy[y + 1] - dy[y] };
+            if (src.w <= 0 or src.h <= 0 or dst.w <= 0 or dst.h <= 0) continue;
+            try batch.quad(.{ .src = src, .dst = dst, .texture = texture, .tint = q.tint }, sample, .{});
+        };
+    }
+};
+
+fn edges(start: f32, extent: f32, border: f32) [4]f32 {
+    const center = @min(extent / 2, border);
+    return .{ start, @floor(start + center + 0.5), @floor(start + extent - center + 0.5), start + extent };
+}
+
+test "adjacent runs merge and nested clips restore their parent" {
+    var counter = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var batch = try Batch.init(counter.allocator(), 8);
+    defer batch.deinit(counter.allocator());
+    const start = counter.allocated_bytes;
+    const texture: Texture = .{ .handle = @ptrFromInt(1), .width = 16, .height = 16 };
+    const q: Sprite = .{
+        .texture = texture,
+        .src = .{ .x = 0, .y = 0, .w = 16, .h = 16 },
+        .dst = .{ .x = 1, .y = 2, .w = 16, .h = 16 },
+        .tint = .{ .r = 255, .g = 255, .b = 255, .a = 255 },
+    };
+    for (0..10) |_| {
+        batch.reset(100, 100);
+        try batch.quad(q, .sprite_point, .{});
+        try batch.quad(q, .sprite_point, .{});
+        try batch.push(.{ .x = 4.9, .y = 8, .w = 12, .h = 7 });
+        try batch.push(.{ .x = 8, .y = 1, .w = 50, .h = 50 });
+        try batch.quad(q, .sprite_point, .{});
+        try batch.pop();
+        try batch.quad(q, .sprite_point, .{});
+        try batch.pop();
+        try batch.quad(q, .sprite_point, .{});
+        try std.testing.expectEqual(4, batch.run_count);
+        try std.testing.expectEqual(12, batch.runs[0].count);
+        try std.testing.expectEqual(Clip{ .left = 8, .top = 8, .right = 16, .bottom = 15 }, batch.runs[1].clip);
+        try std.testing.expectEqual(Clip.full(100, 100), batch.runs[3].clip);
+        try std.testing.expectError(error.BadScissor, batch.pop());
+    }
+    try std.testing.expectEqual(start, counter.allocated_bytes);
+}
