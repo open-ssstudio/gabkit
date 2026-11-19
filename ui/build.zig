@@ -26,6 +26,11 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(importer);
     tests.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = importer.root_module })).step);
 
+    const consumer = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "test", "--summary", "all" });
+    consumer.setCwd(b.path("tests/consumer"));
+    consumer.has_side_effects = true;
+    b.step("test-consumer", "Test the dependent UI bake API").dependOn(&consumer.step);
+
     // Benchmarks share a fixed ReleaseFast build.
     const fast_gabkit = b.dependency("gabkit", .{ .target = target, .optimize = .ReleaseFast });
     const fast_ui = b.createModule(.{
@@ -36,6 +41,149 @@ pub fn build(b: *std.Build) void {
     });
     fast_ui.addImport("gk_ui_text_api", b.modules.get("gk_ui_text_api").?);
     if (b.modules.get("gk_ui_text")) |shaped| addHostTools(b, tests, bake, ui, fast_ui, shaped, renderer);
+}
+
+pub const UiBakeOptions = struct {
+    /// A common input directory containing the UI sources and every asset they reference.
+    /// Build outputs and caches belong outside this directory.
+    project: std.Build.LazyPath,
+    /// Optional slash-separated .gumx path relative to project. Import precedes the bake.
+    gumx: ?[]const u8 = null,
+    out_name: []const u8,
+    fonts: ?std.Build.LazyPath = null,
+    palette: ?std.Build.LazyPath = null,
+    verify: bool = false,
+};
+
+pub const UiBake = struct {
+    uib: std.Build.LazyPath,
+    font_sidecar: ?std.Build.LazyPath,
+    binding_source: std.Build.LazyPath,
+    bindings: *std.Build.Module,
+    import_report: ?std.Build.LazyPath,
+};
+
+/// Run the native tools even when the dependency's runtime module targets another platform.
+pub fn addUiBake(b: *std.Build, dep: *std.Build.Dependency, options: UiBakeOptions) UiBake {
+    if (options.out_name.len == 0 or std.mem.indexOfAny(u8, options.out_name, "/\\:") != null or
+        !std.mem.endsWith(u8, options.out_name, ".uib")) @panic("addUiBake out_name must be a .uib filename");
+    const ui = dep.module("gk_ui");
+    const ui_build = dep.builder;
+    const native = b.graph.host;
+    const gabkit = ui_build.dependency("gabkit", .{ .target = native, .optimize = .debug });
+    const tools_ui = ui_build.createModule(.{
+        .root_source_file = dep.path("src/root.zig"),
+        .target = native,
+        .optimize = .debug,
+        .imports = &.{
+            .{ .name = "gk_hash", .module = gabkit.module("gk_hash") },
+            .{ .name = "gk_ui_text_api", .module = dep.module("gk_ui_text_api") },
+        },
+    });
+
+    // Stage a content-keyed directory so the tools' directory arguments track all inputs.
+    const snapshot = stageProject(b, options.project) catch |err|
+        std.debug.panic("addUiBake could not read {f}: {s}", .{ options.project, @errorName(err) });
+    var project = snapshot;
+    var import_report: ?std.Build.LazyPath = null;
+    if (options.gumx) |gumx| {
+        if (std.fs.path.isAbsolute(gumx) or std.mem.indexOfAny(u8, gumx, "\\:") != null or
+            !std.mem.endsWith(u8, gumx, ".gumx")) @panic("addUiBake gumx must be a project-relative .gumx path");
+        var parts = std.mem.splitScalar(u8, gumx, '/');
+        while (parts.next()) |part| {
+            if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, ".."))
+                @panic("addUiBake gumx must stay within project");
+        }
+        const importer = tool(ui_build, tools_ui, "ui-import", "tools/import.zig");
+        importer.root_module.addImport("gk_gum", gabkit.module("gk_gum"));
+        const stage_import = tool(ui_build, tools_ui, "ui-build-import", "tools/build_import.zig");
+        const run = b.addRunArtifact(stage_import);
+        run.addArtifactArg(importer);
+        run.addFileArg(snapshot.path(b, gumx));
+        const imported = run.addOutputDirectoryArg("imported");
+        run.addArg(std.fs.path.dirnamePosix(gumx) orelse ".");
+        addBakeInputs(run, options);
+        import_report = imported.path(b, "import-report.txt");
+
+        const stage = b.addWriteFiles();
+        project = stage.addCopyDirectory(snapshot, "project", .{ .exclude_extensions = &.{".ui.zon"} });
+        _ = stage.addCopyDirectory(imported, "project", .{ .include_extensions = &.{".ui.zon"} });
+    }
+
+    const run = b.addRunArtifact(tool(ui_build, tools_ui, "ui-bake", "tools/bake.zig"));
+    run.addDirectoryArg(project);
+    run.addArg("-o");
+    const uib = run.addOutputFileArg(options.out_name);
+    run.addArg("--emit-zig");
+    const source = run.addOutputFileArg("bindings.zig");
+    addBakeInputs(run, options);
+    if (options.verify) run.addArg("--verify");
+    return .{
+        .uib = uib,
+        .font_sidecar = if (options.fonts != null) uib.dirname().path(b, b.fmt("{s}.fonts.zon", .{options.out_name})) else null,
+        .binding_source = source,
+        .bindings = b.createModule(.{
+            .root_source_file = source,
+            .target = ui.resolved_target,
+            .optimize = ui.optimize,
+            .imports = &.{.{ .name = "gk_ui", .module = ui }},
+        }),
+        .import_report = import_report,
+    };
+}
+
+fn stageProject(b: *std.Build, source: std.Build.LazyPath) !std.Build.LazyPath {
+    const copy = b.addWriteFiles();
+    const root = switch (source) {
+        .src_path => |p| try p.owner.root.join(b.allocator, p.sub_path),
+        .dependency => |p| try p.dependency.builder.root.join(b.allocator, p.sub_path),
+        .cwd_relative => |path| std.Build.Cache.Path.initCwd(path),
+        .relative => |p| switch (p.base) {
+            .cwd => std.Build.Cache.Path.initCwd(p.sub_path),
+            .build_root => try b.root.join(b.allocator, p.sub_path),
+            else => return copy.addCopyDirectory(source, "project", .{}),
+        },
+        .generated => return copy.addCopyDirectory(source, "project", .{}),
+    };
+
+    const io = b.graph.io;
+    const dir = try root.openDir(io, ".", .{ .iterate = true });
+    defer dir.close(io);
+    var walker = try dir.walkSelectively(b.allocator);
+    defer walker.deinit();
+    errdefer while (walker.stack.items.len != 0) walker.leave(io);
+    b.dependOnDirectoryContents(source);
+    var files: std.ArrayList([]const u8) = .empty;
+    while (try walker.next(io)) |entry| {
+        if (entry.kind == .directory) {
+            if (std.mem.eql(u8, entry.basename, ".git") or
+                std.mem.eql(u8, entry.basename, ".zig-cache") or
+                std.mem.eql(u8, entry.basename, "zig-pkg") or
+                std.mem.eql(u8, entry.basename, "zig-out")) continue;
+            b.dependOnDirectoryContents(source.path(b, entry.path));
+            try walker.enter(io, entry);
+        } else if (entry.kind == .file and !std.mem.eql(u8, entry.basename, ".git")) {
+            try files.append(b.allocator, b.dupe(entry.path));
+        }
+    }
+    std.mem.sortUnstable([]const u8, files.items, {}, struct {
+        fn lessThan(_: void, a: []const u8, z: []const u8) bool {
+            return std.mem.lessThan(u8, a, z);
+        }
+    }.lessThan);
+    for (files.items) |path| _ = copy.addCopyFile(source.path(b, path), path);
+    return copy.getDirectory();
+}
+
+fn addBakeInputs(run: *std.Build.Step.Run, options: UiBakeOptions) void {
+    if (options.fonts) |fonts| {
+        run.addArg("--fonts");
+        run.addFileArg(fonts);
+    }
+    if (options.palette) |palette| {
+        run.addArg("--palette");
+        run.addFileArg(palette);
+    }
 }
 
 fn addHostTools(b: *std.Build, tests: *std.Build.Step, bake: *std.Build.Step.Compile, ui: *std.Build.Module, fast_ui: *std.Build.Module, shaped: *std.Build.Module, renderer: ?*std.Build.Module) void {

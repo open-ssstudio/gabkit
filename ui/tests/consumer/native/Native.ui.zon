@@ -1,0 +1,6 @@
+.{
+    .kind = .screen,
+    .name = "Native",
+    .canvas = .{ 320, 180 },
+    .root = .{ .name = "Root" },
+}
