@@ -85,6 +85,13 @@ address at a function boundary, symbolize the preceding instruction. Addresses i
 that module's symbols and load bias. On Windows, `load-base` is the PE image base. On macOS,
 it is the Mach-O slide. Text fields use `\xNN` escapes for non-ASCII bytes, backslashes and control characters.
 
+## Pre-init
+
+Set `Config.pre_init` to a function accepting `*const host.app.PreInitContext` to configure SDL before
+the host makes its first SDL calls. The context supplies the config and command-line arguments. The hook
+can install `SDL_SetMemoryFunctions`, register a log callback, or set hints. An error stops startup.
+`Config.init_flags` requests extra SDL subsystems through `SDL_Init(SDL_INIT_VIDEO | config.init_flags)`.
+
 ## Drawing and uploads
 
 1. Load encoded PNG bytes supplied by the host with `Drawer.loadPng` (SDL 3.4's `SDL_LoadPNG_IO`), or use
@@ -131,8 +138,11 @@ The host GPU test warms the shaped engine and redraws a scrolling tree with chan
 measured frames. It checks UI, text engine and drawer allocations, and counts SDL allocation calls
 and requested bytes through `SDL_SetMemoryFunctions`. The test also checks atlas upload retries and
 growth with controlled glyph data.
-It covers offscreen drawing. Allocation counts for swapchain presentation and the callback shell
-are outside the automated test. The GPU portion skips if a Vulkan or Metal device is unavailable.
+It covers offscreen drawing and skips if a Vulkan or Metal device is unavailable. The Linux callback-shell
+fixture separately installs counting SDL allocators through `pre_init`, requests dummy audio, and runs
+the real app loop with offscreen video. In a measured run it recorded 666 startup allocation calls
+(242,253 requested bytes) and zero calls and bytes over 64 warm frames. Startup totals depend on the SDL
+backend and environment. Swapchain presentation is outside these allocation measurements.
 
 ## Build and tools
 

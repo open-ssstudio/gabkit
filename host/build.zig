@@ -44,6 +44,12 @@ pub fn build(b: *std.Build) void {
         crashes.stdio = .inherit;
         b.step("test-crash", "Check crash reports from child processes").dependOn(&crashes.step);
         test_step.dependOn(&crashes.step);
+
+        const shell = b.addRunArtifact(executable(b, debug, "shell-test", "tests/shell.zig"));
+        shell.setEnvironmentVariable("XDG_DATA_HOME", "artifacts/shell-prefs");
+        shell.stdio = .inherit;
+        b.step("test-shell", "Measure allocations in the SDL callback shell").dependOn(&shell.step);
+        test_step.dependOn(&shell.step);
     }
 
     const scene = b.createModule(.{
