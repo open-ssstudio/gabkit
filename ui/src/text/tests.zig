@@ -257,15 +257,16 @@ test "system cmap misses survive different requests and emoji presentation skips
     const french = c.hb_language_from_string("fr", 2);
     try t.expectEqual(primary, try engine.fonts.select(style, primary, &.{0x10fffe}, french));
     try t.expectEqual(calls * 2, provider.calls);
-    // A different language misses the cluster cache. Only the new cache key allocates.
-    try t.expectEqual(before_retry + 1, counting.allocations);
+    // A different language misses the cluster cache. The system cmap miss still applies.
+    try t.expectEqual(before_retry, counting.allocations);
     try t.expectEqual(@as(usize, 1), engine.fonts.blobs.items.len);
 
     _ = try engine.fonts.reserve(false);
     try t.expectEqual(primary, try engine.fonts.select(style, primary, &.{0x10fffd}, french));
-    try t.expectEqual(@as(usize, 2), engine.fonts.blobs.items.len);
+    try t.expectEqual(@as(usize, 1), engine.fonts.blobs.items.len);
+    try t.expectEqual(@as(usize, 1), engine.fonts.faces.items.len);
     const reserved = counting.allocated_bytes;
-    try t.expectEqual(primary, try engine.fonts.select(style, primary, &.{0x10fffc}, french));
+    try t.expectEqual(primary, try engine.fonts.select(style, primary, &.{0x10fffd}, c.hb_language_from_string("de", 2)));
     try t.expectEqual(reserved, counting.allocated_bytes);
 }
 
@@ -317,6 +318,7 @@ test "atlas pressure leaves warm glyphs intact if pinned geometry makes placemen
     } });
     defer engine.deinit();
     const style = try engine.addStyle(.{ .name = "bitmap", .size = 20, .mode = .bitmap, .fonts = text.bundled_fonts });
+    try engine.reserveText(.{ .max_text_bytes = 1, .max_glyphs = 1, .max_lines = 1, .layouts = 2, .atlas_entries = 2 });
     const pinned = try engine.layout(&.{ .style = style, .text = "W", .scale = 2.5, .max_width = null });
     const warm = try engine.layout(&.{ .style = style, .text = "i", .max_width = null });
     const warm_quad = engine.glyphs(warm.id)[0];
@@ -346,7 +348,7 @@ test "FreeType glyph failures keep their advance and are cached as empty" {
     _ = engine.takeUploads();
     // Give FreeType an invalid glyph ID while keeping HarfBuzz's advance.
     for (engine.words.entries) |*entry| {
-        if (entry.valid and std.mem.eql(u32, entry.cps.items, &.{'A'})) entry.glyphs.items[0].id = std.math.maxInt(u32);
+        if (entry.valid and std.mem.eql(u32, entry.cps[0..entry.cp_count], &.{'A'})) entry.glyphs[0].id = std.math.maxInt(u32);
     }
     const missing = try engine.layout(&req);
     defer engine.release(missing.id);
@@ -759,10 +761,10 @@ test "negative chain cmap results survive style and language coverage misses" {
     try t.expect(first != primary);
     try t.expectEqual(@as(usize, 2), engine.fonts.faces.items.len);
 
-    // The new coverage key allocates its codepoint slice. Reopening the rejected variable face also allocates axes.
+    // Reopening the rejected variable face would allocate its axes.
     const allocations = counting.allocations;
     try t.expectEqual(first, try engine.fonts.select(bitmap, primary, &.{'日'}, english));
-    try t.expectEqual(allocations + 1, counting.allocations);
+    try t.expectEqual(allocations, counting.allocations);
     try t.expectEqual(@as(usize, 2), engine.fonts.faces.items.len);
 }
 
@@ -783,4 +785,59 @@ test "reserved font coverage retains existing keys and replaces entries without 
     }
     try t.expectEqual(japanese, try engine.fonts.select(style, primary, &.{'日'}, lang));
     try t.expectEqual(bytes, counting.allocated_bytes);
+}
+
+test "reserved atlas evicts the least recently used unpinned entry at the cap" {
+    var counts = t.FailingAllocator.init(t.allocator, .{});
+    var engine = try text.Engine.init(counts.allocator(), .failing, .{ .atlas = .{ .page_size = 256 } });
+    defer engine.deinit();
+    const style = try engine.addStyle(.{ .name = "bitmap", .size = 16, .mode = .bitmap, .fonts = text.bundled_fonts });
+    try engine.reserveText(.{ .max_text_bytes = 2, .max_glyphs = 2, .max_lines = 1, .layouts = 2, .atlas_entries = 2 });
+    try t.expectEqual(256 * 256, engine.stats().atlas_bytes);
+    const allocations = counts.allocations;
+
+    const ab = try engine.layout(&.{ .style = style, .text = "AB", .max_width = null });
+    try t.expectError(error.OutOfMemory, engine.layout(&.{ .style = style, .text = "C", .max_width = null }));
+    engine.release(ab.id);
+    _ = engine.takeUploads();
+    const a = try engine.layout(&.{ .style = style, .text = "A", .max_width = null });
+    engine.release(a.id);
+    _ = engine.takeUploads();
+    const c_only = try engine.layout(&.{ .style = style, .text = "C", .max_width = null });
+    engine.release(c_only.id);
+    _ = engine.takeUploads();
+    try t.expectEqual(2, engine.atlas.entries.items.len);
+    try t.expectEqual(1, engine.stats().evictions);
+    const a_again = try engine.layout(&.{ .style = style, .text = "A", .max_width = null });
+    engine.release(a_again.id);
+    try t.expectEqual(0, engine.takeUploads().len);
+    try t.expectEqual(allocations, counts.allocations);
+}
+
+test "ellipsized text at the reserve bound reuses the layout and shaping scratch" {
+    var counts = t.FailingAllocator.init(t.allocator, .{});
+    var engine = try text.Engine.init(counts.allocator(), .failing, .{});
+    defer engine.deinit();
+    const style = try engine.addStyle(.{ .name = "body", .size = 16, .mode = .bitmap, .fonts = text.bundled_fonts });
+    try engine.reserveText(.{ .max_text_bytes = 96, .max_glyphs = 96, .max_lines = 1, .layouts = 1, .atlas_entries = 16 });
+    try t.expectEqual(0, try engine.prewarmAt(style, &.{"ab abab abab abab abab"}, .{
+        .max_width = 70,
+        .max_lines = 1,
+    }));
+    _ = engine.takeUploads();
+    const allocations = counts.allocations;
+    const bytes = counts.allocated_bytes;
+    var input: [96]u8 = undefined;
+    for (&input, 0..) |*ch, i| ch.* = if (i % 6 == 5) ' ' else 'a' + @as(u8, @intCast(i % 2));
+
+    text.native_alloc.start();
+    const result = engine.layout(&.{ .style = style, .text = &input, .max_width = 70, .max_lines = 1 });
+    const native = text.native_alloc.stop();
+    const layout = try result;
+    defer engine.release(layout.id);
+    try t.expect(layout.metrics.truncated);
+    try t.expectEqual(1, engine.apiEngine().lines(layout.id).len);
+    try t.expectEqual(0, native.calls);
+    try t.expectEqual(allocations, counts.allocations);
+    try t.expectEqual(bytes, counts.allocated_bytes);
 }

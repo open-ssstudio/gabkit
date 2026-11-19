@@ -93,6 +93,7 @@ pub const Node = struct {
     cmd_self_end: u32 = 0,
     cmd_end: u32 = 0,
     style: ?text.StyleId = null,
+    reserved_text: bool = false,
     text_cache: [2]?TextEntry = .{ null, null },
     text_args: ?*TextArgs = null,
     owned_strings: [4]std.ArrayList(u8) = @splat(.empty),
@@ -500,9 +501,11 @@ pub const Tree = struct {
         for (template.nodes, t.nodes[root..][0..template.nodes.len]) |base, *node| {
             const strings = node.owned_strings;
             const args = node.text_args;
+            const reserved_text = node.reserved_text;
             node.* = base;
             node.owned_strings = strings;
             node.text_args = args;
+            node.reserved_text = reserved_text;
             if (args) |storage| storage.table = @splat(null);
             node.generation = generation;
             node.item_root = root;
@@ -614,6 +617,41 @@ pub const Tree = struct {
             try t.runtime_textures.append(t.a, texture);
         }
         return id;
+    }
+
+    /// Update a registered texture's metadata, keeping its ID and all node bindings.
+    /// The host replaces the borrowed handle at this ID before drawing.
+    pub fn replaceTexture(t: *Tree, id: draw.TextureId, width: u32, height: u32, region: ?[4]u32) TextureRegistryError!void {
+        if (id < t.model.textures.len) return error.UnknownTexture;
+        const index = id - t.model.textures.len;
+        if (index >= t.runtime_textures.items.len) return error.UnknownTexture;
+        const texture = if (t.runtime_textures.items[index]) |*entry| entry else return error.UnknownTexture;
+        const bounds = region orelse [4]u32{ 0, 0, width, height };
+        if (bounds[2] == 0 or bounds[3] == 0 or schema.textureIssue(width, height, bounds, 0) != null)
+            return error.InvalidTexture;
+        for (t.nodes, 0..) |node, i| {
+            if (node.texture != id or (i >= t.static_count and node.item_root == null)) continue;
+            const subregion = schema.property(node.p, .region).?.region;
+            const border = if (node.p.nine) |nine| nine.border else 0;
+            if (schema.textureIssue(bounds[2], bounds[3], subregion, border) != null) return error.InvalidTexture;
+        }
+        const width_changed = texture.bounds[2] != bounds[2];
+        const height_changed = texture.bounds[3] != bounds[3];
+        texture.bounds = bounds;
+        for (t.nodes, 0..) |node, i| {
+            if (node.texture != id or (i >= t.static_count and node.item_root == null)) continue;
+            const node_index: Index = @intCast(i);
+            t.markPaint(node_index);
+            const size = node.p.size;
+            const extent_changed = (width_changed and size.w.usesTexture()) or (height_changed and size.h.usesTexture()) or
+                ((width_changed or height_changed) and (size.w == .texture_aspect or size.h == .texture_aspect));
+            if (extent_changed and schema.property(node.p, .region).?.region == null) t.markLayout(node_index);
+        }
+        t.revision +%= 1;
+    }
+
+    pub fn replaceTextureNamed(t: *Tree, name: []const u8, width: u32, height: u32, region: ?[4]u32) TextureRegistryError!void {
+        try t.replaceTexture(findTexture(t.model, t.runtime_textures.items, name) orelse return error.UnknownTexture, width, height, region);
     }
 
     /// Number of slots required for a host texture table, including vacant runtime IDs.
@@ -767,6 +805,14 @@ pub const Tree = struct {
                 if (entry.*) |bytes| entry.* = args.bytes.items[offset..][0..bytes.len];
             }
             n.text_args = args;
+        }
+        if (!n.reserved_text) {
+            n.reserved_text = true;
+            t.invalidateText(n);
+            t.markInk(id);
+            t.markPaint(id);
+            if (n.p.size.w == .fit or n.p.size.h == .fit) t.markLayout(id);
+            t.revision +%= 1;
         }
     }
 
@@ -1142,6 +1188,7 @@ pub const Tree = struct {
             .lang = t.language,
             .direction = if (t.view) |view| view.textDirection() else null,
             .rich = attrs,
+            .use_reserved_layout = n.reserved_text,
         });
         return .{ .width = width, .layout = result };
     }

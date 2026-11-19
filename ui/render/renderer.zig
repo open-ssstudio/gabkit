@@ -519,3 +519,59 @@ pub fn writePng(rgba: []u8, width: u32, height: u32, path: [:0]const u8) !void {
     };
     if (!rl.ExportImage(img, path.ptr)) return error.ExportFailed;
 }
+
+test "runtime texture replacement draws through the same raylib texture ID" {
+    const context = OffscreenContext.open() catch return error.SkipZigTest;
+    defer context.close();
+    const a = std.testing.allocator;
+    const model: ui.uib.Model = .{
+        .textures = &.{},
+        .documents = &.{.{
+            .name = "Screen",
+            .kind = .screen,
+            .canvas = .{ 4, 4 },
+            .base = null,
+            .root = 0,
+            .exposes = &.{},
+            .states = &.{},
+            .behaviors = &.{},
+        }},
+        .nodes = &.{
+            .{ .end = 2, .component = null, .local = .{ .name = "Root" } },
+            .{ .end = 2, .component = null, .local = .{ .name = "Icon", .sprite = .{ .tex = "" } } },
+        },
+    };
+    var project: ui.Project = .{ .arena = .init(a), .model = model, .content_hash = 0 };
+    defer project.deinit();
+    var screen = try project.create(a, "Screen", .{ .pixels = .{ 4, 4 } });
+    defer screen.deinit();
+    var renderer = Renderer.init(a);
+    defer renderer.deinit();
+    var target = try Offscreen.init(4, 4);
+    defer target.deinit();
+
+    const id = try screen.registerTexture("live", 1, 1, null);
+    const icon = screen.node(screen.runtime.find("Icon").?);
+    try icon.setTexture(id);
+    try renderer.bind((try screen.collect()).list);
+
+    const colors = [_][4]u8{ .{ 0, 255, 0, 255 }, .{ 255, 0, 0, 255 } };
+    for (&colors, 0..) |*color, i| {
+        const handle = rl.rlLoadTexture(color, 1, 1, rl.PIXELFORMAT_UNCOMPRESSED_R8G8B8A8, 1);
+        try std.testing.expect(handle != 0);
+        const texture: rl.Texture2D = .{ .id = handle, .width = 1, .height = 1, .mipmaps = 1, .format = rl.PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 };
+        defer rl.UnloadTexture(texture);
+        if (i != 0) try screen.replaceTexture(id, 1, 1, null);
+        try renderer.setTexture(id, texture);
+        const frame = try screen.collect();
+        try std.testing.expect(!frame.relayout);
+        try std.testing.expectEqual(id, frame.list.commands[0].quad.texture);
+        try renderer.prepare(frame.list, "");
+        target.begin(.{ .r = 0, .g = 0, .b = 0, .a = 255 });
+        try renderer.execute(frame.list, 4, 4, .offscreen);
+        target.end();
+        const pixels = try target.readRgba(a);
+        defer a.free(pixels);
+        for (0..16) |pixel| try std.testing.expectEqualSlices(u8, color, pixels[pixel * 4 ..][0..4]);
+    }
+}

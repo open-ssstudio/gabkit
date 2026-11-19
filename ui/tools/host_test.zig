@@ -855,13 +855,13 @@ test "reserved text handles 1000 frames of new plain and rich values without all
         .atlas_entries = 256,
     });
     try std.testing.expectEqual(0, engine.takeUploads().len);
-    try screen.runtime.reserveTextFor(title.id, max_text_bytes, null);
-    for (labels) |label| try screen.runtime.reserveTextFor(label.id, wire_bytes, null);
-    try screen.runtime.reserveRichText(wire_bytes, rich_cap);
-    try rich_screen.runtime.reserveTextFor(argument_label.id, 0, 40);
-    try rich_screen.runtime.reserveRichText(wire_bytes, rich_cap);
-    try screen.reserveTextCommands(800, 400);
-    try rich_screen.reserveTextCommands(300, 240);
+    try title.reserveText(max_text_bytes, null);
+    for (labels) |label| try label.reserveText(wire_bytes, null);
+    try screen.reserveRichText(wire_bytes, rich_cap);
+    try argument_label.reserveText(0, 40);
+    try rich_screen.reserveRichText(wire_bytes, rich_cap);
+    try screen.reserveCommands(800, 400);
+    try rich_screen.reserveCommands(300, 240);
 
     try std.testing.expectEqualStrings("0", screen.runtime.readNode(title.id).?.p.text.?.str.literal);
     _ = try screen.frame();
@@ -875,10 +875,19 @@ test "reserved text handles 1000 frames of new plain and rich values without all
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const buffers = try rich_cap.alloc(arena.allocator());
+    const warm_frames = 10;
     var saw_new_upload = false;
-    for (0..1000) |i| {
+    var tracking_native = false;
+    defer if (tracking_native) {
+        _ = shaped.native_alloc.stop();
+    };
+    for (0..warm_frames + 1000) |i| {
+        if (i == warm_frames) {
+            shaped.native_alloc.start();
+            tracking_native = true;
+        }
         var digits_buf: [4]u8 = undefined;
-        const digits = try std.fmt.bufPrint(&digits_buf, "{d:0>4}", .{i + 1});
+        const digits = try std.fmt.bufPrint(&digits_buf, "{d:0>4}", .{if (i < warm_frames) i * 1111 else i - warm_frames + 1});
         var name: [40]u8 = "0000ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij".*;
         @memcpy(name[0..digits.len], digits);
         var long_word: [136]u8 = @splat('x');
@@ -905,13 +914,22 @@ test "reserved text handles 1000 frames of new plain and rich values without all
         try argument_label.setTextArgs(&args);
 
         const frame = try screen.frame();
-        saw_new_upload = saw_new_upload or frame.uploads.len != 0;
+        if (i < warm_frames) saw_new_upload = saw_new_upload or frame.uploads.len != 0;
+        if (i >= warm_frames) try std.testing.expectEqual(0, frame.uploads.len);
         const rich_range = screen.commands(labels[3].id).?;
         try std.testing.expectEqual(3 * digits.len, rich_range.end - rich_range.begin);
         const wrapped = screen.runtime.readNode(labels[4].id).?.text_cache[0].?.layout;
         try std.testing.expect(wrapped.metrics.truncated);
         _ = try rich_screen.frame();
     }
+    const native = shaped.native_alloc.stop();
+    tracking_native = false;
+    try std.testing.expectEqual(0, native.calls);
+    try std.testing.expectEqual(0, native.bytes);
+    try screen.removeItem(labels[5].id);
+    labels[5] = screen.node(try screen.addItem(parent, "Row"));
+    try labels[5].set(.text, .{ .literal = "0000" });
+    _ = try screen.frame();
     try std.testing.expect(saw_new_upload);
     try std.testing.expect(engine.stats().shaped_misses - cache_misses >= 1000);
     try std.testing.expectEqual(ui_calls, ui_counts.allocations);
@@ -926,4 +944,94 @@ test "reserved text handles 1000 frames of new plain and rich values without all
     try std.testing.expect(text_counts.allocated_bytes > text_bytes);
     const grown = screen.commands(title.id).?;
     try std.testing.expectEqual(over_capacity.len, grown.end - grown.begin);
+}
+
+test "default text reserve and 1600 live layouts across 32 screens stay within budget" {
+    const mib = 1024 * 1024;
+    var counts = std.testing.FailingAllocator.init(a, .{});
+    var engine = try shaped.Engine.init(counts.allocator(), .failing, .{});
+    defer engine.deinit();
+    _ = try engine.addStyle(.{ .name = "title", .fonts = shaped.bundled_fonts, .size = 16, .features = &.{"kern=1"} });
+    _ = try engine.addStyle(.{ .name = "body", .fonts = shaped.bundled_fonts, .size = 16, .mode = .bitmap });
+    const init_bytes = counts.allocated_bytes - counts.freed_bytes;
+    const init_calls = counts.allocations;
+    try engine.reserveText(.{
+        .max_text_bytes = 64,
+        .max_glyphs = 64,
+        .max_lines = 2,
+        .layouts = 40,
+        .atlas_entries = 513,
+    });
+    const doc_bytes = counts.allocated_bytes - counts.freed_bytes;
+    std.debug.print("Doc reserve: {d} live bytes and {d} allocations (engine + reserve: {d} bytes and {d} allocations)\n", .{
+        doc_bytes - init_bytes, counts.allocations - init_calls, doc_bytes, counts.allocations,
+    });
+    try std.testing.expect(doc_bytes < 8 * mib);
+    try std.testing.expect(counts.allocations - init_calls < 240);
+
+    const screen_count = 32;
+    const labels_per_screen = 50;
+    const dynamic_per_screen = 2;
+    try engine.reserveText(.{
+        .max_text_bytes = 64,
+        .max_glyphs = 64,
+        .max_lines = 2,
+        .max_rich_styles = 8,
+        .max_objects = 2,
+        .layouts = 2 * dynamic_per_screen * screen_count + 1,
+        .atlas_entries = 513,
+    });
+    var nodes: [labels_per_screen + 1]ui.uib.Node = undefined;
+    nodes[0] = .{ .end = nodes.len, .component = null, .local = .{ .name = "Root" } };
+    var names: [labels_per_screen][16]u8 = undefined;
+    for (nodes[1..], &names, 1..) |*node, *name, index| {
+        node.* = .{
+            .end = @intCast(index + 1),
+            .component = null,
+            .local = .{
+                .name = try std.fmt.bufPrint(name, "Label{d}", .{index}),
+                .text = .{ .style = if (index % 2 == 0) "body" else "title", .str = .{ .literal = "Settings" } },
+            },
+        };
+    }
+    const docs = [_]ui.uib.Document{.{
+        .name = "Screen",
+        .kind = .screen,
+        .canvas = .{ 240, 180 },
+        .base = null,
+        .root = 0,
+        .exposes = &.{},
+        .states = &.{},
+        .behaviors = &.{},
+    }};
+    var project: ui.Project = .{
+        .arena = .init(a),
+        .model = .{ .nodes = &nodes, .textures = &.{}, .documents = &docs },
+        .content_hash = 0,
+    };
+    defer project.deinit();
+
+    var ui_counts = std.testing.FailingAllocator.init(a, .{});
+    var screens: [screen_count]ui.Screen = undefined;
+    var opened: usize = 0;
+    defer for (screens[0..opened]) |*screen| screen.deinit();
+    for (&screens) |*screen| {
+        screen.* = try project.create(ui_counts.allocator(), "Screen", .{ .pixels = .{ 240, 180 }, .engine = engine.apiEngine() });
+        opened += 1;
+        for (nodes[1 .. dynamic_per_screen + 1]) |node| {
+            try screen.node(screen.runtime.find(node.local.name).?).reserveText(64, null);
+        }
+        _ = try screen.frame();
+        for (nodes[1..]) |node| {
+            const live_node = screen.runtime.readNode(screen.runtime.find(node.local.name).?).?;
+            try std.testing.expect(live_node.text_cache[0] != null);
+        }
+    }
+    const text_bytes = counts.allocated_bytes - counts.freed_bytes;
+    const ui_bytes = ui_counts.allocated_bytes - ui_counts.freed_bytes;
+    std.debug.print("32 screens, 1600 live layouts: text {d} bytes / {d} allocations; UI {d} bytes / {d} allocations\n", .{
+        text_bytes, counts.allocations, ui_bytes, ui_counts.allocations,
+    });
+    try std.testing.expect(text_bytes + ui_bytes < 15 * mib);
+    try std.testing.expect(counts.allocations < 6500);
 }

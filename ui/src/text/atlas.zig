@@ -93,14 +93,14 @@ const Page = struct {
         a.free(page.owners);
     }
 
-    fn find(owners: []const u32, edge: u16, width: u16, height: u16) ?Rect {
+    fn find(owners: []const u32, edge: u16, width: u16, height: u16, excluded: u32) ?Rect {
         for (0..edge - height + 1) |y| {
             var x: usize = 0;
             candidate: while (x + width <= edge) {
                 for (y..y + height) |row| {
                     const base = row * edge + x;
                     for (owners[base .. base + width], 0..) |owner, dx| {
-                        if (owner != 0) {
+                        if (owner != 0 and owner != excluded) {
                             x += dx + 1;
                             continue :candidate;
                         }
@@ -151,6 +151,7 @@ pub const Atlas = struct {
     tick: u64 = 0,
     ages: []u64 = &.{},
     evictions: usize = 0,
+    entry_limit: ?usize = null,
 
     pub fn init(a: Allocator, config: Config) api.Error!Atlas {
         const count = @as(usize, config.sdf_pages) + config.bitmap_pages;
@@ -181,19 +182,24 @@ pub const Atlas = struct {
         return used;
     }
 
-    pub fn reserve(atlas: *Atlas, entries: u32) api.Error!void {
+    pub fn reserve(atlas: *Atlas, entries: u32, sdf_pages: u16, bitmap_pages: u16) api.Error!void {
         const edge: usize = atlas.size / tile;
         // At most one entry fits per tile. The hash map rounds to a power of two in a u32.
-        const slots = @min(entries, @as(u64, edge * edge) * atlas.pages.len + 1);
+        const slots = @max(atlas.entry_limit orelse atlas.entries.items.len, @min(entries, @as(u64, edge * edge) * atlas.pages.len));
         const max_hash_entries = ((@as(u64, 1) << 31) * std.hash_map.default_max_load_percentage - 1) / 100;
         if (slots > max_hash_entries) return error.OutOfMemory;
         try atlas.entries.ensureTotalCapacityPrecise(atlas.a, @intCast(slots));
         try atlas.lookup.ensureTotalCapacity(atlas.a, @intCast(slots));
         try atlas.empty_glyphs.ensureTotalCapacity(atlas.a, max_empty_entries);
         if (atlas.ages.len == 0) atlas.ages = try atlas.a.alloc(u64, edge * edge);
+        var remaining = [2]u16{ bitmap_pages, sdf_pages };
         for (atlas.pages) |*page| {
+            const mode = @backingInt(page.mode);
+            if (remaining[mode] == 0) continue;
+            remaining[mode] -= 1;
             if (page.pixels.len == 0) try page.init(atlas.a, atlas.size);
         }
+        atlas.entry_limit = @intCast(slots);
     }
 
     pub fn pin(atlas: *Atlas, key: Key, face: *font.Face) api.Error!?Id {
@@ -221,10 +227,23 @@ pub const Atlas = struct {
             return atlas.rememberEmpty(key);
         const w: u16 = @intCast(std.math.divCeil(u32, bitmap.width + 2 * pad, tile) catch unreachable);
         const h: u16 = @intCast(std.math.divCeil(u32, bitmap.rows + 2 * pad, tile) catch unreachable);
-        // Reserve metadata before evicting so the insertion cannot leave an untracked rectangle.
-        try atlas.lookup.ensureUnusedCapacity(atlas.a, 1);
-        if (atlas.free == null) try atlas.entries.ensureUnusedCapacity(atlas.a, 1);
-        const placement = (try atlas.place(mode, w, h)) orelse try atlas.reclaim(mode, w, h);
+        const victim = if (atlas.entry_limit != null and atlas.lookup.count() >= atlas.entry_limit.?)
+            atlas.oldestUnpinned() orelse return error.OutOfMemory
+        else
+            null;
+        if (victim == null) {
+            // Reserve metadata before modifying page ownership.
+            try atlas.lookup.ensureUnusedCapacity(atlas.a, 1);
+            if (atlas.free == null) try atlas.entries.ensureUnusedCapacity(atlas.a, 1);
+        }
+        // Treat the LRU entry as empty during search, then evict it only if the glyph fits.
+        const excluded = if (victim) |id| id + 1 else 0;
+        const placement = (try atlas.place(mode, w, h, atlas.entry_limit == null, excluded)) orelse
+            (try atlas.reclaim(mode, w, h, excluded)) orelse
+            (try atlas.place(mode, w, h, true, excluded)) orelse return error.OutOfMemory;
+        if (victim) |id| {
+            if (atlas.entries.items[id].active) atlas.evict(id);
+        }
         const id = atlas.free orelse @as(Id, @intCast(atlas.entries.items.len));
         if (atlas.free) |free| {
             atlas.free = atlas.entries.items[free].next_free;
@@ -260,24 +279,24 @@ pub const Atlas = struct {
         return null;
     }
 
-    fn place(atlas: *Atlas, mode: api.GlyphMode, w: u16, h: u16) api.Error!?Placement {
+    fn place(atlas: *Atlas, mode: api.GlyphMode, w: u16, h: u16, open: bool, excluded: u32) api.Error!?Placement {
         var unopened: ?u16 = null;
         for (atlas.pages, 0..) |*page, i| {
             if (page.mode != mode) continue;
             if (page.pixels.len == 0) {
                 if (unopened == null) unopened = @intCast(i);
-            } else if (Page.find(page.owners, atlas.size / tile, w, h)) |bin| {
+            } else if (Page.find(page.owners, atlas.size / tile, w, h, excluded)) |bin| {
                 return .{ .page = @intCast(i), .bin = bin };
             }
         }
-        if (unopened) |i| {
+        if (if (open) unopened else null) |i| {
             try atlas.pages[i].init(atlas.a, atlas.size);
             return .{ .page = i, .bin = .{ .x = 0, .y = 0, .w = w, .h = h } };
         }
         return null;
     }
 
-    fn reclaim(atlas: *Atlas, mode: api.GlyphMode, w: u16, h: u16) api.Error!Placement {
+    fn reclaim(atlas: *Atlas, mode: api.GlyphMode, w: u16, h: u16, excluded: u32) api.Error!?Placement {
         const edge: usize = atlas.size / tile;
         if (atlas.ages.len == 0) atlas.ages = try atlas.a.alloc(u64, edge * edge);
         var best: ?Placement = null;
@@ -285,7 +304,7 @@ pub const Atlas = struct {
         for (atlas.pages, 0..) |page, i| {
             if (page.mode != mode or page.owners.len == 0) continue;
             for (page.owners, atlas.ages) |owner, *age| {
-                age.* = if (owner == 0) 0 else blk: {
+                age.* = if (owner == 0 or owner == excluded) 0 else blk: {
                     const entry = &atlas.entries.items[owner - 1];
                     break :blk if (entry.refs == 0) entry.last_used else pinned_age;
                 };
@@ -302,7 +321,7 @@ pub const Atlas = struct {
                 }
             }
         }
-        const placement = best orelse return error.OutOfMemory;
+        const placement = best orelse return null;
         for (atlas.entries.items, 0..) |entry, i| {
             if (entry.active and entry.page == placement.page and overlaps(entry.bin, placement.bin)) {
                 std.debug.assert(entry.refs == 0);
@@ -324,6 +343,18 @@ pub const Atlas = struct {
             tail += 1;
             if (i + 1 >= width) ages[(i + 1 - width) * stride] = queue[head].age;
         }
+    }
+
+    fn oldestUnpinned(atlas: *const Atlas) ?Id {
+        var victim: ?Id = null;
+        var oldest: u64 = pinned_age;
+        for (atlas.entries.items, 0..) |entry, i| {
+            if (entry.active and entry.refs == 0 and entry.last_used < oldest) {
+                oldest = entry.last_used;
+                victim = @intCast(i);
+            }
+        }
+        return victim;
     }
 
     fn evict(atlas: *Atlas, id: Id) void {
