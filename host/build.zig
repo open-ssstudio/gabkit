@@ -94,6 +94,7 @@ pub fn build(b: *std.Build) void {
     });
     const shot = executable(b, native, "host-shot", "tools/shot.zig");
     shot.root_module.addImport("scene", scene);
+    shot.root_module.addImport("gk_ui_shot_view", native.ui.module("gk_ui_shot_view"));
     b.installArtifact(shot);
     const shot_run = b.addRunArtifact(shot);
     shot_run.addPassthruArgs();

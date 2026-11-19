@@ -234,6 +234,8 @@ pub const Property = enum {
     shrink,
     /// Counterclockwise paint rotation in degrees.
     rotation,
+    /// Place a direct child of a screen root against the full canvas.
+    ignore_safe_area,
 };
 
 pub const Value = union(enum) {
@@ -406,6 +408,8 @@ pub const Node = struct {
     children: []const Node = &.{},
     /// Paint rotation in degrees, counterclockwise about pivot.
     rotation: f32 = 0,
+    /// Use the full canvas for placement and clipping when parented directly to a screen root.
+    ignore_safe_area: bool = false,
 };
 
 pub const CanvasScaler = union(enum) {
@@ -495,7 +499,7 @@ pub fn propertyType(prop: Property) std.meta.Tag(Value) {
         .anchor => .anchor,
         .pivot, .padding => .pair,
         .layout => .layout,
-        .ignore_layout, .visible, .clip => .boolean,
+        .ignore_layout, .visible, .clip, .ignore_safe_area => .boolean,
         .alpha => .byte,
         .tex, .tint, .style => .string,
         .state => .state,
@@ -532,6 +536,7 @@ pub fn property(node: Node, prop: Property) ?Value {
         .ignore_layout => .{ .boolean = node.ignore_layout },
         .visible => .{ .boolean = node.visible },
         .clip => .{ .boolean = node.clip },
+        .ignore_safe_area => .{ .boolean = node.ignore_safe_area },
         .alpha => .{ .byte = node.alpha },
         .tex => .{ .string = if (node.sprite) |s| s.tex else if (node.nine) |n| n.tex else return null },
         .region => .{ .region = if (node.sprite) |s| s.region else if (node.nine) |n| n.region else return null },

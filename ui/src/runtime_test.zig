@@ -1855,3 +1855,145 @@ test "rotated commands retain small dimensions after scrolling from a distant ca
     try testing.expectEqual([2]f32{ 4, 8 }, quad.affine.?.point(quad.dst.w, quad.dst.h));
     try testing.expectEqual(@as(?tree.Id, 1), hit.hitTest(&t, 2, 9, null));
 }
+
+test "screen backdrop bleeds across safe insets with canvas clipping" {
+    var screen_doc = doc("Screen", .screen, 0);
+    screen_doc.canvas = .{ 270, 480 };
+    screen_doc.scaler = .{ .scale_with_screen_size = .{ .screen_match_mode = .expand } };
+    const model: uib.Model = .{
+        .documents = &.{screen_doc},
+        .textures = textures,
+        .nodes = &.{
+            .{ .end = 4, .component = null, .local = .{ .name = "Root", .clip = true, .layout = .{ .column = .{} } } },
+            .{ .end = 3, .component = null, .local = .{
+                .name = "Backdrop",
+                .ignore_safe_area = true,
+                .sprite = .{ .tex = "art.png" },
+            } },
+            .{ .end = 3, .component = null, .local = .{
+                .name = "Corner",
+                .anchor = .bottom_end,
+                .pivot = .{ 1, 1 },
+                .size = px(5, 8),
+                .ignore_safe_area = true,
+            } },
+            .{ .end = 4, .component = null, .local = .{
+                .name = "Content",
+                .sprite = .{ .tex = "art.png" },
+            } },
+        },
+    };
+    var t = try tree.Tree.init(a, model, "Screen", null);
+    defer t.deinit();
+    var cache = emit.Cache.init(a);
+    defer cache.deinit();
+
+    var target = layout.defaultView(&t, .{ 720, 1600 });
+    target.safe = .{ 0, 190, 0, 96 };
+    _ = try layout.ensure(&t, target);
+    const commands = (try cache.get(&t)).list.commands;
+    const backdrop = t.find("Backdrop").?;
+    const normal = t.find("Content").?;
+    const canvas: @import("draw.zig").Rect = .{ .x = 0, .y = 0, .w = 720, .h = 1600 };
+    const safe: @import("draw.zig").Rect = .{ .x = 0, .y = 190, .w = 720, .h = 1314 };
+    try rect(&t, "Backdrop", 0, 0, 270, 600);
+    try rect(&t, "Backdrop/Corner", 265, 592, 5, 8);
+    try rect(&t, "Content", 0, 190 / t.scale, 270, 1314 / t.scale);
+    try testing.expectEqual(canvas, commands[0].scissor_push);
+    try testing.expectEqual(canvas, commands[1].quad.dst);
+    try testing.expectEqual(.scissor_pop, std.meta.activeTag(commands[2]));
+    try testing.expectEqual(safe, commands[3].scissor_push);
+    try testing.expectEqual(safe, commands[4].quad.dst);
+    try testing.expectEqual(backdrop, hit.hitTest(&t, 360, 0, null));
+    try testing.expectEqual(backdrop, hit.hitTest(&t, 360, 1599, null));
+    try testing.expectEqual(normal, hit.hitTest(&t, 360, 190, null));
+    try testing.expectEqual(null, hit.hitTest(&t, 360, 1600, null));
+
+    try t.set(backdrop, .alpha, 128);
+    _ = try layout.ensure(&t, target);
+    const patched = try cache.get(&t);
+    try testing.expect(patched.patched != null);
+    try testing.expectEqual(@as(u8, 128), patched.list.commands[1].quad.tint.a);
+
+    try t.set(backdrop, .y, -700);
+    _ = try layout.ensure(&t, target);
+    _ = try cache.get(&t);
+    const culled = emit.commandNode(&t, t.slot(backdrop).?);
+    try testing.expectEqual(culled.cmd_begin, culled.cmd_end);
+    try testing.expectEqual(null, hit.hitTest(&t, 360, 0, null));
+    try testing.expectEqual(normal, hit.hitTest(&t, 360, 190, null));
+
+    try t.set(backdrop, .y, 0);
+    target.scaler = .letterbox;
+    _ = try layout.ensure(&t, target);
+    const boxed = (try cache.get(&t)).list.commands;
+    const letterbox: @import("draw.zig").Rect = .{ .x = 0, .y = 160, .w = 720, .h = 1280 };
+    try testing.expectEqual(letterbox, boxed[0].scissor_push);
+    try testing.expectEqual(letterbox, boxed[1].quad.dst);
+    try testing.expectEqual(null, hit.hitTest(&t, 360, 159, null));
+    try testing.expectEqual(backdrop, hit.hitTest(&t, 360, 160, null));
+
+    try t.set(backdrop, .ignore_safe_area, false);
+    _ = try layout.ensure(&t, target);
+    const inset = (try cache.get(&t)).list.commands;
+    try testing.expectEqual(@as(usize, 4), inset.len);
+    try testing.expectEqual(@as(f32, 190), inset[0].scissor_push.y);
+    try testing.expectEqual(null, hit.hitTest(&t, 360, 160, null));
+}
+
+test "physical sprite DPI sizes source regions, preserves aspect and scales borders" {
+    const model: uib.Model = .{
+        .documents = &.{doc("Screen", .screen, 0)},
+        .textures = textures,
+        .nodes = &.{
+            .{ .end = 3, .component = null, .local = .{ .name = "Root" } },
+            .{ .end = 2, .component = null, .local = .{
+                .name = "Texture",
+                .size = .{ .w = .{ .texture = 100 }, .h = .{ .texture = 100 } },
+                .nine = .{ .tex = "art.png", .border = 2 },
+            } },
+            .{ .end = 3, .component = null, .local = .{
+                .name = "Region",
+                .size = .{ .w = .{ .texture = 100 }, .h = .{ .texture_aspect = 1 } },
+                .nine = .{ .tex = "art.png", .region = .{ 0, 0, 16, 8 }, .border = 2 },
+            } },
+        },
+    };
+    const bytes = try uib.write(a, model);
+    defer a.free(bytes);
+    const ui_host = @import("host.zig");
+    var project = try ui_host.Project.load(a, bytes);
+    defer project.deinit();
+    var screen = try project.create(a, "Screen", .{ .pixels = .{ 200, 200 } });
+    defer screen.deinit();
+
+    screen.setScaler(.{ .constant_physical_size = .{ .default_sprite_dpi = 144, .fallback_screen_dpi = 144 } });
+    for ([_]?f32{ null, 0.5, 10_001, std.math.nan(f32), std.math.inf(f32) }) |dpi| {
+        screen.setScreenDpi(dpi);
+        const frame = try screen.frame();
+        try testing.expectEqual(@as(f32, 2), frame.canvas_scale);
+        try rect(&screen.runtime, "Texture", 0, 0, 15, 10);
+        try rect(&screen.runtime, "Region", 0, 0, 8, 4);
+        try testing.expectEqual(@as(f32, 2), frame.list.commands[1].nine_slice.dst_border);
+    }
+    for ([_]f32{ 1, 10_000 }) |dpi| {
+        screen.setScreenDpi(dpi);
+        try testing.expectEqual(dpi / 72, (try screen.frame()).canvas_scale);
+    }
+
+    screen.setScreenDpi(null);
+    screen.setScaler(null);
+    try testing.expectEqual(@as(f32, 1), (try screen.frame()).canvas_scale);
+    try rect(&screen.runtime, "Texture", 0, 0, 30, 20);
+    try rect(&screen.runtime, "Region", 0, 0, 16, 8);
+
+    const tiny_dpi: f32 = 1e-39;
+    const tiny_percent: f32 = 1e-36;
+    const texture = screen.runtime.find("Texture").?;
+    try screen.runtime.set(texture, .w, .{ .texture = tiny_percent });
+    try screen.runtime.set(texture, .h, .{ .texture = tiny_percent });
+    screen.setScaler(.{ .constant_physical_size = .{ .default_sprite_dpi = tiny_dpi } });
+    _ = try layout.ensure(&screen.runtime, screen.view);
+    const expected: f32 = @floatCast(30 * @as(f64, tiny_percent) / 100 * 72 / tiny_dpi);
+    try testing.expectApproxEqRel(expected, screen.runtime.nodes[screen.runtime.slot(texture).?].rect.w, 1e-6);
+}

@@ -320,6 +320,8 @@ requires sampled R8 arrays and RGBA8 color targets. macOS uses Metal and the MSL
 frame latency. Both tools load the shaped text catalog from `<file.uib>.fonts.zon`, emitted by
 `ui-bake --fonts`. The font asset root is the directory relative to which the catalog names its font
 files. Pass `--mode bitmap` or `--mode sdf` to override the catalog's glyph modes in a screenshot.
+Use `--scaler expand` or `--scaler match:0.5` to override the document scaler and `--safe L,T,R,B`
+to set safe insets in drawable pixels.
 Set `VK_DRIVER_FILES` to select a local Vulkan ICD. `zig build sdf-shot -- <out.png>` renders the outline
 and shadow fixture. The portrait example takes a Forge `.uib`, its image asset base, the font asset
 root and an optional snapshot path. Drag or wheel-scroll and tap to highlight the hit node.

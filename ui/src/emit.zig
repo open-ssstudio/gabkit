@@ -217,11 +217,26 @@ pub const Cache = struct {
         n.paint_skipped = false;
         try own(t, n, painted.map, c.a, &c.commands);
         n.cmd_self_end = @intCast(c.commands.items.len);
-        if (n.p.clip) try c.commands.append(c.a, .{ .scissor_push = painted.bounds });
         const children = painted.childScope(scope.clip, n.p.clip);
         var child = n.first;
-        while (child) |i| : (child = t.nodes[i].next) try c.walk(t, i, children);
-        if (n.p.clip) try c.commands.append(c.a, .scissor_pop);
+        if (index == 0 and t.has_safe_area_bleed) {
+            // Scissors intersect in the renderer. Switch clips between siblings to preserve paint order.
+            var current_clip: ?draw.Rect = null;
+            while (child) |i| : (child = t.nodes[i].next) {
+                const child_scope = children.forNode(t, &t.nodes[i]);
+                if (!schema.equal(current_clip, child_scope.clip)) {
+                    if (current_clip != null) try c.commands.append(c.a, .scissor_pop);
+                    if (child_scope.clip) |clip| try c.commands.append(c.a, .{ .scissor_push = clip });
+                    current_clip = child_scope.clip;
+                }
+                try c.walk(t, i, child_scope);
+            }
+            if (current_clip != null) try c.commands.append(c.a, .scissor_pop);
+        } else {
+            if (n.p.clip) try c.commands.append(c.a, .{ .scissor_push = painted.bounds });
+            while (child) |i| : (child = t.nodes[i].next) try c.walk(t, i, children);
+            if (n.p.clip) try c.commands.append(c.a, .scissor_pop);
+        }
         n.cmd_end = @intCast(c.commands.items.len);
     }
 
@@ -232,7 +247,7 @@ pub const Cache = struct {
             switch (patchScope(t, n.parent)) {
                 .rebuild => return null,
                 .covered => {},
-                .active => |scope| if (!try c.patchNode(t, index, scope, n.paint_subtree, &span)) return null,
+                .active => |scope| if (!try c.patchNode(t, index, scope.forNode(t, n), n.paint_subtree, &span)) return null,
             }
         }
         return if (span.begin < span.end) span else .{ .begin = 0, .end = 0 };
@@ -240,6 +255,8 @@ pub const Cache = struct {
 
     fn patchNode(c: *Cache, t: *Tree, index: Index, scope: PaintScope, subtree: bool, span: *Span) Error!bool {
         const n = &t.nodes[index];
+        const mixed_root = index == 0 and t.has_safe_area_bleed;
+        if (mixed_root and subtree) return false;
         const painted = scope.enter(t, n);
         // A subtree crossing a clip edge can change the flattened command ranges.
         if ((painted == null) != n.paint_skipped) return false;
@@ -250,7 +267,7 @@ pub const Cache = struct {
         if (c.scratch.items.len != n.cmd_self_end - n.cmd_begin) return false;
         var end = n.cmd_self_end;
         @memcpy(c.commands.items[n.cmd_begin..end], c.scratch.items);
-        if (n.p.clip) {
+        if (n.p.clip and !mixed_root) {
             c.commands.items[end] = .{ .scissor_push = p.bounds };
             end += 1;
         }
@@ -274,7 +291,8 @@ fn patchScope(t: *Tree, ancestor: ?Index) paint.PatchScope {
     n.patch_scope = switch (patchScope(t, n.parent)) {
         .rebuild => .rebuild,
         .covered => .covered,
-        .active => |scope| blk: {
+        .active => |parent_scope| blk: {
+            const scope = parent_scope.forNode(t, n);
             const entered = scope.enter(t, n);
             // Descendants of a previously skipped node have no current command ranges.
             if ((entered == null) != n.paint_skipped) break :blk .rebuild;

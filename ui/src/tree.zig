@@ -207,6 +207,7 @@ pub const Tree = struct {
     reference: [2]f32 = .{ 0, 0 },
     sprite_unit_scale: f64 = 1,
     letterboxed: bool = true,
+    has_safe_area_bleed: bool = false,
     state_writes: std.ArrayList(Write) = .empty,
     base_values: BaseValues,
     pending: std.ArrayList(schema.Node) = .empty,
@@ -227,7 +228,8 @@ pub const Tree = struct {
     };
 
     pub const View = struct {
-        /// Design resolution used unless the scaler declares its own reference_resolution.
+        /// Design resolution for letterbox and scale_with_screen_size unless it declares a reference_resolution.
+        /// Ignored by constant_pixel_size and constant_physical_size.
         reference: [2]f32,
         pixels: [2]f32,
         zoom: f32 = 1,
@@ -759,7 +761,12 @@ pub const Tree = struct {
         const dimensions = !schema.equal(old.size, new.size) or !schema.equal(old.min, new.min) or !schema.equal(old.max, new.max);
         const position = old.anchor != new.anchor or pivot_changed or
             !schema.equal(old.offset, new.offset) or old.x_percent != new.x_percent or old.y_percent != new.y_percent;
-        const flow = old.visible != new.visible or old.ignore_layout != new.ignore_layout;
+        const bleed_changed = old.ignore_safe_area != new.ignore_safe_area and n.parent == 0 and t.document.kind == .screen;
+        if (bleed_changed) {
+            t.paint_full = true;
+            t.markInk(0);
+        }
+        const flow = old.visible != new.visible or old.ignore_layout != new.ignore_layout or bleed_changed;
         const container = !schema.equal(old.layout, new.layout) or !schema.equal(old.padding, new.padding);
         const shrink_changed = dimensions and (shrinkForWidth(old) != null) != (shrinkForWidth(new) != null);
         if (new.text != null and (container or shrink_changed)) {
@@ -783,6 +790,10 @@ pub const Tree = struct {
             n.arrange_dirty = true;
             t.markLayout(if (dimensions or position or flow) n.parent orelse id else id);
         }
+    }
+
+    pub fn ignoresSafeArea(t: *const Tree, n: *const Node) bool {
+        return n.p.ignore_safe_area and n.parent == 0 and t.document.kind == .screen;
     }
 
     pub fn markLayout(t: *Tree, start: Index) void {
@@ -1064,6 +1075,7 @@ fn assign(n: *schema.Node, prop: schema.Property, v: schema.Value) bool {
         .ignore_layout => n.ignore_layout = v.boolean,
         .visible => n.visible = v.boolean,
         .clip => n.clip = v.boolean,
+        .ignore_safe_area => n.ignore_safe_area = v.boolean,
         .alpha => n.alpha = v.byte,
         .tex => if (n.sprite) |*s| {
             s.tex = v.string;

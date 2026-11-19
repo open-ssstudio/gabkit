@@ -1,4 +1,5 @@
 const std = @import("std");
+const shot_view = @import("gk_ui_shot_view");
 const host = @import("gk_host");
 const Scene = @import("scene").Scene;
 const sdl = host.sdl;
@@ -18,7 +19,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     if (args.len == 1 and ui.schema.eql(args[0], "--world-benchmark"))
         return @import("world-bench.zig").run(init.gpa);
     if (args.len < 6 or (args.len - 6) % 2 != 0) {
-        std.debug.print("usage: host-shot <file.uib> <element> <W> <H> <out.png> <font asset root> [--mode sdf|bitmap] [--assets DIR] [--reference WIDTH,HEIGHT] [--zoom Z] [--bg RRGGBB] [--filter point|linear] [--benchmark FRAMES]\n       host-shot --world-benchmark\n", .{});
+        std.debug.print("usage: host-shot <file.uib> <element> <W> <H> <out.png> <font asset root> [--mode sdf|bitmap] [--assets DIR] [--reference WIDTH,HEIGHT] [--zoom Z] " ++ shot_view.usage ++ " [--bg RRGGBB] [--filter point|linear] [--benchmark FRAMES]\n       host-shot --world-benchmark\n", .{});
         if (args.len == 0) return;
         return error.InvalidArguments;
     }
@@ -29,6 +30,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     var assets = std.fs.path.dirname(args[0]) orelse ".";
     var reference: ?[2]f32 = null;
     var zoom: f32 = 1;
+    var scaler: ?ui.schema.CanvasScaler = null;
+    var safe: [4]f32 = .{ 0, 0, 0, 0 };
     var options: gpu.Options = .{};
     var mode: ?ui.text_api.GlyphMode = null;
     var background: ui.draw.Color = .{ .r = 0, .g = 0, .b = 0, .a = 255 };
@@ -46,6 +49,10 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
             reference = .{ try std.fmt.parseFloat(f32, value[0..comma]), try std.fmt.parseFloat(f32, value[comma + 1 ..]) };
         } else if (ui.schema.eql(key, "--zoom")) {
             zoom = try std.fmt.parseFloat(f32, value);
+        } else if (ui.schema.eql(key, "--scaler")) {
+            scaler = try shot_view.parseScaler(value);
+        } else if (ui.schema.eql(key, "--safe")) {
+            safe = try shot_view.parseSafe(value);
         } else if (ui.schema.eql(key, "--filter")) {
             if (!ui.schema.eql(value, "point") and !ui.schema.eql(value, "linear")) return error.InvalidFilter;
             options.linear = ui.schema.eql(value, "linear");
@@ -75,6 +82,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     defer scene.deinit(&drawer);
     scene.screen.setCanvas(pixels, reference);
     scene.screen.setZoom(zoom);
+    scene.screen.setScaler(scaler);
+    scene.screen.setSafeArea(safe);
     var frame = try scene.frame(&drawer);
     frame.clear = background;
     const stats = try drawer.render(target, frame);

@@ -93,6 +93,15 @@ pub const Screen = struct {
         s.view.reference = reference orelse s.runtime.document.canvas orelse pixels;
     }
 
+    /// Null restores the document scaler.
+    pub fn setScaler(s: *Screen, scaler: ?schema.CanvasScaler) void {
+        s.view.scaler = scaler;
+    }
+
+    pub fn setScreenDpi(s: *Screen, dpi: ?f32) void {
+        s.view.screen_dpi = dpi;
+    }
+
     pub fn setZoom(s: *Screen, zoom: f32) void {
         s.view.zoom = zoom;
     }

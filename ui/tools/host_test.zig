@@ -48,6 +48,9 @@ test "Zig host shapes text, adds twenty typed rows, picks and reads a node" {
     var screen = try list.create(project, a, options);
     defer screen.deinit();
     const nodes = try list.nodes(&screen);
+    const rows = nodes.@"/Rows"();
+    try rows.set(.ignore_safe_area, true);
+    try rows.set(.ignore_safe_area, false);
     const title = nodes.@"/Rows/Title"();
     try title.set(.halign, .start);
     try title.set(.text, .{ .literal = "42" });

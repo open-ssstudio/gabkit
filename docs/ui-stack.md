@@ -256,15 +256,17 @@ The ratios `x = P.w / R.w` and `y = P.h / R.h` express drawable pixels per canva
 Match ranges from 0 (width, default) to 1 (height). `reference_resolution` overrides the view's design
 reference within `scale_with_screen_size`. `layout.defaultView` uses the document canvas as the design
 reference, falling back to the drawable extent. For example, `expand` on a 720 × 1600 drawable with
-a 270 × 480 reference gives a 270 × 600 canvas. `View.scaler`, when set, overrides the document scaler.
-The Gum importer uses the default `letterbox` policy for its fixed canvases.
+a 270 × 480 reference gives a 270 × 600 canvas. The host override takes precedence over the document.
+Set it with `View.scaler` or `Screen.setScaler`. The Gum importer uses the default `letterbox` policy for its fixed canvases.
 
 The physical mode supports `centimeter`, `millimeter`, `inch`, `point` (default), and `pica`, with
-2.54, 25.4, 1, 72, and 6 units per inch respectively. Missing or invalid DPI uses
-`fallback_screen_dpi` (96 by default). `default_sprite_dpi` (also 96) converts nine-slice source border
-pixels to canvas units using `units_per_inch / default_sprite_dpi`, in addition to the authored
-`border_scale`. Sprite rectangles use their authored layout sizes. GabKit uses explicit texture and
-border sizing, so there is no Unity-style `reference_pixels_per_unit` asset-to-canvas setting.
+2.54, 25.4, 1, 72, and 6 units per inch respectively. The host can supply drawable DPI with
+`Screen.setScreenDpi`. Missing DPI or values outside [1, 10000] use `fallback_screen_dpi` (96 by
+default). `default_sprite_dpi` (also 96) converts source pixels to canvas units using
+`units_per_inch / default_sprite_dpi` for texture-derived sizes and nine-slice borders. The conversion
+cancels in texture aspect ratios, so a texture-sized axis sets the scale for both axes and preserves
+the proportions. Nine-slices also apply the authored `border_scale`. The conversion factor is 1 in
+the other scaler modes.
 
 The resolved extent in `Tree.reference` is measured before safe insets and zoom. All screen-filling
 modes start at the drawable origin. Zoom multiplies the base scale about the canvas origin. Each safe
@@ -272,10 +274,13 @@ inset is `max(0, device_inset - letterbox_margin) / Tree.scale`, where the margi
 screen-filling modes. Layout subtracts the resulting insets from the root's available extent. Screen
 roots start at the effective safe area's top-left. Standalone component roots use their placement fields.
 
-For a full-bleed background, draw a world layer first or give a background screen a view with zero safe
-insets and a screen-filling scaler. Draw the content screen after it with its safe insets. Each screen
-supplies its own `Frame.canvas_scale` to the host UI layer. Hit tests take drawable pixels. After layout,
-use `layout.deviceToCanvas` and `layout.canvasToDevice` to convert points before node paint transforms
+For a full-bleed background, set `.ignore_safe_area = true` on a direct child of the screen root and
+size it to fill. For a component instance, assign the property in its `.overrides`. The child lays
+out against the full canvas and can draw and receive hits up to its edges, including inside the
+device insets. It bypasses the root's flow and safe-area scissor. Its own padding, child layout,
+and clipping still apply. With letterbox, the full canvas ends at the letterbox margins. Each screen
+supplies its own `Frame.canvas_scale` to the host UI layer. Hit tests take drawable pixels. After
+layout, use `layout.deviceToCanvas` and `layout.canvasToDevice` to convert points before node paint transforms
 and snapping. View changes reuse warmed layout and display-list storage. New text wrap widths or raster
 sizes can still grow text caches or the glyph atlas.
 

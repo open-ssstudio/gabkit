@@ -6,6 +6,7 @@ const Allocator = std.mem.Allocator;
 
 pub const magic = "GKUI";
 const scaler_version: u16 = 5;
+/// Latest supported version. wireVersion chooses the lowest version that can represent the model.
 pub const version: u16 = scaler_version;
 const letterbox_version: u16 = 4;
 const letterbox_schema_id: u64 = 0xfd3b53c3ff3fc2ff;
@@ -160,7 +161,7 @@ fn encodeValue(w: anytype, v: anytype) Encoder.Error!void {
             inline for (info.field_names) |field| {
                 if ((T != schema.Node or !skipNodeField(field)) and
                     (T != Model or !std.mem.eql(u8, field, "rich_catalog")) and
-                    (!scalerField(T, field) or w.wire_version >= scaler_version)) try encodeValue(w, @field(v, field));
+                    (!v5Field(T, field) or w.wire_version >= scaler_version)) try encodeValue(w, @field(v, field));
             }
         },
         .@"union" => switch (v) {
@@ -193,8 +194,9 @@ const DecodedSize = struct {
     }
 };
 
-fn scalerField(comptime T: type, comptime name: []const u8) bool {
-    return T == Document and std.mem.eql(u8, name, "scaler");
+fn v5Field(comptime T: type, comptime name: []const u8) bool {
+    return (T == Document and std.mem.eql(u8, name, "scaler")) or
+        (T == schema.Node and std.mem.eql(u8, name, "ignore_safe_area"));
 }
 
 fn skipNodeField(comptime name: []const u8) bool {
@@ -202,7 +204,7 @@ fn skipNodeField(comptime name: []const u8) bool {
 }
 
 /// Includes only fields written by Encoder, in wire order.
-fn signature(comptime T: type) []const u8 {
+fn signature(comptime T: type, comptime wire_version: u16) []const u8 {
     if (T == schema.String.BakedRich) return "{key:?string;wire:blob;}";
 
     if (T == []const u8) return "string;";
@@ -211,37 +213,46 @@ fn signature(comptime T: type) []const u8 {
         .int => @typeName(T) ++ ";",
         .float => @typeName(T) ++ ";",
         .bool => "bool;",
-        .optional => |info| "?" ++ signature(info.child),
-        .array => |info| std.fmt.comptimePrint("[{d}]", .{info.len}) ++ signature(info.child),
-        .pointer => |info| "[]" ++ signature(info.child),
+        .optional => |info| "?" ++ signature(info.child, wire_version),
+        .array => |info| std.fmt.comptimePrint("[{d}]", .{info.len}) ++ signature(info.child, wire_version),
+        .pointer => |info| "[]" ++ signature(info.child, wire_version),
         .@"struct" => |info| blk: {
             var fields: []const u8 = "{";
             for (info.field_names, info.field_types) |name, Field| {
                 if ((T != schema.Node or !skipNodeField(name)) and
-                    (T != Model or !std.mem.eql(u8, name, "rich_catalog"))) fields = fields ++ name ++ ":" ++ signature(Field);
+                    (T != Model or !std.mem.eql(u8, name, "rich_catalog")) and
+                    (wire_version >= scaler_version or !v5Field(T, name)))
+                    fields = fields ++ name ++ ":" ++ signature(Field, wire_version);
             }
             break :blk fields ++ "}";
         },
         .@"enum" => |info| blk: {
             var tags: []const u8 = "enum{";
             for (info.field_names) |name| {
+                if (wire_version < scaler_version and T == schema.Property and std.mem.eql(u8, name, "ignore_safe_area")) continue;
                 tags = tags ++ std.fmt.comptimePrint("{s}={d};", .{ name, @backingInt(@field(T, name)) });
             }
             break :blk tags ++ "}";
         },
         .@"union" => |info| blk: {
-            var tags: []const u8 = "union" ++ signature(info.tag_type.?) ++ "{";
-            for (info.field_names, info.field_types) |name, Field| tags = tags ++ name ++ ":" ++ signature(Field);
+            var tags: []const u8 = "union" ++ signature(info.tag_type.?, wire_version) ++ "{";
+            for (info.field_names, info.field_types) |name, Field| tags = tags ++ name ++ ":" ++ signature(Field, wire_version);
             break :blk tags ++ "}";
         },
         else => @compileError("unsupported GKUI field type"),
     };
 }
 
-const schema_id: u64 = blk: {
+fn schemaId(comptime wire_version: u16) u64 {
     @setEvalBranchQuota(150_000);
-    break :blk Hash.hash(0, signature(RichCatalog) ++ signature(Model));
-};
+    return Hash.hash(0, signature(RichCatalog, wire_version) ++ signature(Model, wire_version));
+}
+
+const schema_id = schemaId(version);
+comptime {
+    if (schemaId(letterbox_version) != letterbox_schema_id)
+        @compileError("GKUI v4 schema changed");
+}
 
 fn minimumSize(comptime T: type, comptime wire_version: u16) comptime_int {
     @setEvalBranchQuota(10_000);
@@ -257,7 +268,7 @@ fn minimumSize(comptime T: type, comptime wire_version: u16) comptime_int {
                 if (T == schema.Node and (skipNodeField(name) or
                     (wire_version < 4 and std.mem.eql(u8, name, "rotation")))) continue;
                 if (T == schema.Text and wire_version < 3 and std.mem.eql(u8, name, "shrink")) continue;
-                if (wire_version < scaler_version and scalerField(T, name)) continue;
+                if (wire_version < scaler_version and v5Field(T, name)) continue;
                 bytes += minimumSize(Field, wire_version);
             }
             break :blk bytes;
@@ -274,6 +285,16 @@ fn minimumSize(comptime T: type, comptime wire_version: u16) comptime_int {
 fn wireVersion(model: Model) u16 {
     for (model.documents) |doc| {
         if (doc.scaler != .letterbox) return version;
+        for (doc.exposes) |exposure| if (exposure.prop == .ignore_safe_area) return version;
+        for (doc.states) |category| for (category.states) |state| {
+            for (state.set) |patch| if (patch.prop == .ignore_safe_area) return version;
+            for (state.reset) |reset| if (reset.prop == .ignore_safe_area) return version;
+        };
+    }
+    for (model.nodes) |node| {
+        if (node.local.ignore_safe_area or node.local.authored_defaults & schema.propertyBit(.ignore_safe_area) != 0)
+            return version;
+        for (node.local.overrides) |patch| if (patch.prop == .ignore_safe_area) return version;
     }
     return letterbox_version;
 }
@@ -440,6 +461,7 @@ const Decoder = struct {
                 if ((T == schema.Property or T == std.meta.Tag(schema.Value)) and
                     tag == .shrink and r.wire_version < 3) return error.BadUiBinary;
                 if (T == schema.Property and tag == .rotation and r.wire_version < 4) return error.BadUiBinary;
+                if (T == schema.Property and tag == .ignore_safe_area and r.wire_version < scaler_version) return error.BadUiBinary;
                 break :blk tag;
             },
             .optional => |info| if (try r.flag()) try r.value(info.child) else null,
@@ -470,8 +492,11 @@ const Decoder = struct {
                         if (r.wire_version < 4) 0 else try r.value(Field)
                     else if (comptime T == schema.Text and std.mem.eql(u8, field, "shrink"))
                         if (r.wire_version < 3) null else try r.value(Field)
-                    else if (comptime scalerField(T, field))
-                        if (r.wire_version < scaler_version) .letterbox else try r.value(Field)
+                    else if (comptime v5Field(T, field))
+                        if (r.wire_version < scaler_version)
+                            info.field_attrs[std.meta.fieldIndex(T, field).?].defaultValue(Field).?
+                        else
+                            try r.value(Field)
                     else if (comptime T == Model and std.mem.eql(u8, field, "rich_catalog"))
                         r.rich_catalog
                     else
@@ -481,6 +506,8 @@ const Decoder = struct {
                     out.authored_defaults & schema.propertyBit(.shrink) != 0) return error.BadUiBinary;
                 if (T == schema.Node and r.wire_version < 4 and
                     out.authored_defaults & schema.propertyBit(.rotation) != 0) return error.BadUiBinary;
+                if (T == schema.Node and r.wire_version < scaler_version and
+                    out.authored_defaults & schema.propertyBit(.ignore_safe_area) != 0) return error.BadUiBinary;
                 break :blk out;
             },
             .@"union" => |info| switch (try r.value(info.tag_type.?)) {
@@ -1960,6 +1987,31 @@ test "v5 round trips scalers and default letterbox still emits v4" {
     }
     docs[1].scaler = .{ .constant_pixel_size = .{ .scale_factor = 0 } };
     try std.testing.expectError(error.InvalidModel, write(a, model));
+}
+
+test "an authored bleed flag or property reference alone forces v5" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var model = testFixture();
+    var nodes = model.nodes[0..3].* ++ [_]Node{
+        .{ .end = 4, .component = null, .local = .{ .name = "Backdrop", .ignore_safe_area = true } },
+    };
+    nodes[2].end = 4;
+    model.nodes = &nodes;
+    const authored = try write(a, model);
+    defer a.free(authored);
+    try std.testing.expectEqual(@as(u16, 5), get(u16, authored, 4));
+    try std.testing.expectEqualDeep(model, try read(a, arena.allocator(), authored));
+
+    nodes[3].local.ignore_safe_area = false;
+    var docs = model.documents[0..2].*;
+    model.documents = &docs;
+    docs[0].exposes = &.{.{ .name = "bleed", .prop = .ignore_safe_area }};
+    const exposed = try write(a, model);
+    defer a.free(exposed);
+    try std.testing.expectEqual(@as(u16, 5), get(u16, exposed, 4));
+    try std.testing.expectEqualDeep(model, try read(a, arena.allocator(), exposed));
 }
 
 test "schema changes have a separate read error" {

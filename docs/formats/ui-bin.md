@@ -142,8 +142,11 @@ str      := u32(pool_relative_offset) u32(byte_length)
 - v5 appends the scaler to each document. Tags 0 through 3 are `letterbox` (void),
   `constant_pixel_size` (f32 scale factor), `scale_with_screen_size` (optional f32 pair, enum screen
   match mode, f32 match), and `constant_physical_size` (enum physical unit, f32 fallback DPI, f32 default
-  sprite DPI). The enum orders follow `schema.CanvasScaler`. v1–v4 load with `letterbox` on all
-  documents. The writer still emits byte-identical v4 when every document uses `letterbox`.
+  sprite DPI). The enum orders follow `schema.CanvasScaler`. v5 also appends the boolean
+  `Node.ignore_safe_area` field and the `ignore_safe_area` property tag, which uses the existing
+  `boolean` value tag. v1–v4 default to `letterbox` and `ignore_safe_area = false`. The writer emits
+  byte-identical v4 when every document uses `letterbox` and the model has no authored bleed flag
+  or reference to the bleed property.
 - The text string union keeps v1 tags 0 (literal) and 1 (localization key) with a string payload.
   Tag 4 holds an optional localization key followed by a u32 length, the raw
   [GKRT record](rich-text.md), and zero padding to a multiple of four bytes. Tags 2 and 3 are source-only.

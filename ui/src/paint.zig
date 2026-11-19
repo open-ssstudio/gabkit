@@ -236,6 +236,16 @@ pub const Scope = struct {
     map: Paint = .{},
     clip: ?draw.Rect = null,
 
+    pub fn forNode(scope: Scope, t: *const Tree, n: *const Node) Scope {
+        if (!t.ignoresSafeArea(n)) return scope;
+        const reference = t.reference;
+        var canvas = (Paint{}).scissor(t, .{ .x = 0, .y = 0, .w = reference[0], .h = reference[1] });
+        const pixels = t.view.?.pixels;
+        canvas.w = @min(canvas.w, pixels[0] - canvas.x);
+        canvas.h = @min(canvas.h, pixels[1] - canvas.y);
+        return .{ .map = scope.map, .clip = canvas };
+    }
+
     pub fn enter(scope: Scope, t: *const Tree, n: *const Node) ?Painted {
         if (!n.p.visible) return null;
         const map = scope.map.compose(n, t.view.?.rtl);
