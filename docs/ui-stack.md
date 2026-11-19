@@ -168,6 +168,26 @@ and field path.
   the palette, and writes interned strings, a texture table, and pre-order nodes to the `.uib`.
   Text styles and localization keys remain host catalog names.
 
+### Runtime sprite textures
+
+Register a host texture with `Screen.registerTexture(name, width, height, region)` or the equivalent
+`Tree` method. Pass the full texture dimensions and either `null` or a pixel rectangle within the
+texture. This works with uploaded RGBA, a borrowed offscreen color attachment, or a sprite-sheet
+region. A sprite's own `.region` is relative to that registered rectangle. Texture-derived sizing
+uses the resulting source extent.
+
+Store the host texture at the returned `TextureId` in the renderer's per-screen texture table.
+`CommandList.textures` describes the baked asset prefix. Every runtime ID belongs to one tree and
+is issued once during its lifetime. Keep a registration for recurring assets and share the same
+host texture across multiple registered regions as needed. The tree copies the name and stores
+metadata. The host owns the GPU resource.
+
+Use `node.set(.tex, name)` or `node.setTexture(id)` through a generated typed sprite or nine-slice
+binding. Switching assets patches paint when the geometry stays the same. Setters allocate no memory
+for texture names or handles. The display cache uses its usual warm buffers. Unregister returns
+`TextureInUse` while a live node refers to the ID, including hidden nodes. Rebind or remove those
+nodes, then retire any frame that used the old ID before releasing its host texture.
+
 ## 4. Layout model
 
 A two-phase layout in the style of Flutter and UI Toolkit: **measure** passes constraints down and sizes up, then

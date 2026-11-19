@@ -230,9 +230,8 @@ fn textureExtent(t: *const Tree, n: *const Node) ?Vec {
     if (schema.property(n.p, .region)) |value| {
         if (value.region) |region| return .{ @floatFromInt(region[2]), @floatFromInt(region[3]) };
     }
-    const id = n.texture orelse return null;
-    const asset = t.model.textures[id];
-    return .{ @floatFromInt(asset.width), @floatFromInt(asset.height) };
+    const source = t.textureSource(n) orelse return null;
+    return .{ @floatFromInt(source[2]), @floatFromInt(source[3]) };
 }
 
 fn normalizeFitWidth(n: *const Node, width: f32, measured: f32) f32 {

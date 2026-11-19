@@ -1997,3 +1997,44 @@ test "physical sprite DPI sizes source regions, preserves aspect and scales bord
     const expected: f32 = @floatCast(30 * @as(f64, tiny_percent) / 100 * 72 / tiny_dpi);
     try testing.expectApproxEqRel(expected, screen.runtime.nodes[screen.runtime.slot(texture).?].rect.w, 1e-6);
 }
+
+test "runtime sprite regions drive intrinsic size and reject unregister while bound" {
+    const model: uib.Model = .{
+        .documents = &.{doc("Screen", .screen, 0)},
+        .textures = textures,
+        .nodes = &.{
+            .{ .end = 2, .component = null, .local = .{ .name = "Root" } },
+            .{ .end = 2, .component = null, .local = .{
+                .name = "Icon",
+                .size = .{ .w = .{ .texture = 100 }, .h = .{ .texture = 100 } },
+                .sprite = .{ .tex = "art.png" },
+            } },
+        },
+    };
+    var t = try tree.Tree.init(a, model, "Screen", null);
+    defer t.deinit();
+    const icon = t.find("Icon").?;
+    var cache = emit.Cache.init(a);
+    defer cache.deinit();
+
+    var name = "runtime".*;
+    const id = try t.registerTexture(&name, 64, 64, .{ 11, 13, 8, 6 });
+    name[0] = 'X';
+    try t.set(icon, .tex, "runtime");
+    try testing.expectError(error.TextureInUse, t.unregisterTexture(id));
+    try testing.expectError(error.InvalidValue, t.set(icon, .region, .{ 0, 0, 9, 6 }));
+    _ = try layout.ensure(&t, view);
+    try rect(&t, "Icon", 0, 0, 8, 6);
+    try testing.expectEqual(id, (try cache.get(&t)).list.commands[0].quad.texture);
+
+    try t.set(icon, .region, .{ 2, 3, 4, 3 });
+    _ = try layout.ensure(&t, view);
+    try rect(&t, "Icon", 0, 0, 4, 3);
+    try testing.expectEqual(text.Rect{ .x = 13, .y = 16, .w = 4, .h = 3 }, (try cache.get(&t)).list.commands[0].quad.src);
+
+    try t.setTexture(icon, 0);
+    try t.unregisterTexture(id);
+    const next_id = try t.registerTexture("runtime", 8, 6, null);
+    try testing.expect(next_id != id);
+    try testing.expectError(error.InvalidValue, t.setTexture(icon, id));
+}

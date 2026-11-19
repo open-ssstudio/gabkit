@@ -186,6 +186,7 @@ test "renderer retries owned uploads and redraws changing UI without warm alloca
     try std.testing.expectEqual(64, pixels[4 * 4]);
 
     try checkWarmShapedFrames(device, &target);
+    try checkRuntimeTexture(&drawer, &target);
     try checkOffscreenTexture(device, &target);
     try checkOffscreenAlpha(&drawer, &target);
 }
@@ -534,4 +535,54 @@ fn checkOffscreenAlpha(drawer: *gpu.Drawer, target: *gpu.Offscreen) !void {
     } });
     try target.readRgba(&pixels);
     try std.testing.expectEqualSlices(u8, &composited, &pixels);
+}
+
+fn checkRuntimeTexture(drawer: *gpu.Drawer, target: *gpu.Offscreen) !void {
+    const rgba = [_]u8{
+        0,   0,   255, 255,
+        0,   255, 0,   255,
+        255, 0,   0,   255,
+        0,   255, 0,   255,
+    };
+    const texture = try drawer.loadRgba(&rgba, 2, 2, 8);
+    defer drawer.releaseTexture(texture);
+
+    const model: ui.uib.Model = .{
+        .documents = scroll_model.documents,
+        .textures = &.{.{ .path = "authored.png", .width = 1, .height = 1 }},
+        .nodes = &.{
+            .{ .end = 2, .component = null, .local = .{ .name = "Root" } },
+            .{ .end = 2, .component = null, .local = .{ .name = "Icon", .sprite = .{ .tex = "authored.png" } } },
+        },
+    };
+    var allocations = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var project: ui.Project = .{ .arena = .init(std.testing.allocator), .model = model, .content_hash = 0 };
+    defer project.deinit();
+    var screen = try project.create(allocations.allocator(), "Screen", .{ .pixels = .{ 32, 32 } });
+    defer screen.deinit();
+    const icon: ui.host.TypedNode(&.{ .tex, .alpha }, struct {}) = .{ .screen = &screen, .id = screen.runtime.find("Icon").? };
+    _ = try screen.collect();
+    const id = try screen.registerTexture("procedural", texture.width, texture.height, .{ 1, 0, 1, 2 });
+    try std.testing.expectEqual(1, id);
+    try std.testing.expectError(error.DuplicateTexture, screen.registerTexture("authored.png", 2, 2, null));
+    try std.testing.expectError(error.InvalidTexture, screen.registerTexture("bad region", 2, 2, .{ 1, 0, 2, 1 }));
+    // Warm the display cache's existing paint-patch scratch buffer.
+    try icon.set(.alpha, 254);
+    _ = try screen.collect();
+    try icon.set(.alpha, 255);
+    allocations.fail_index = allocations.alloc_index;
+    try icon.set(.tex, "procedural");
+    try std.testing.expectError(error.TextureInUse, screen.unregisterTexture(id));
+    const frame = try screen.collect();
+    try std.testing.expect(!frame.relayout);
+    try std.testing.expectEqual(id, frame.list.commands[0].quad.texture);
+    try std.testing.expectEqual(@as(f32, 1), frame.list.commands[0].quad.src.x);
+    _ = try drawer.render(target.*, .{ .ui_commands = frame.list.commands, .ui_textures = &.{ null, texture } });
+    var pixels: [32 * 32 * 4]u8 = undefined;
+    try target.readRgba(&pixels);
+    for (0..32 * 32) |i| try std.testing.expectEqualSlices(u8, &.{ 0, 255, 0, 255 }, pixels[i * 4 ..][0..4]);
+
+    try icon.setTexture(0);
+    try screen.unregisterTexture(id);
+    try std.testing.expectError(error.InvalidValue, icon.setTexture(id));
 }
