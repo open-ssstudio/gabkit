@@ -32,13 +32,73 @@ on whole pixels. `Layout.em` gives the chosen size.
 The engine replaces each invalid UTF-8 byte with U+FFFD, including bytes in a truncated sequence. It finds line and grapheme boundaries and itemizes each paragraph by script and font coverage. It tries to keep a whole grapheme in one font so the face can position combining marks. Paragraphs use a single base direction. For neutral paragraphs, each `Request.direction` can override the engine’s default interface direction.
 Numeric strings retain digit order, and strong LTR paragraphs keep their LTR alignment in an RTL interface. SheenBidi and mixed-direction reordering are U7 work.
 
-The engine shapes runs between word or legal line-break boundaries. Its shared four-way cache keys entries by face and variation, bitmap size class in 1/64 canvas pixels, OpenType features, script, direction, language and codepoints. It stores normalized advances and offsets in em units. The default is 1,024 sets. Runs above 128 codepoints or 256 output glyphs use reusable scratch storage.
+The engine shapes runs between word or legal line-break boundaries. Its shared four-way cache keys entries by face and variation, bitmap size class in 1/64 canvas pixels, OpenType features, script, direction, language and codepoints. It stores normalized advances and offsets in em units. The default is 1,024 sets. Short runs of up to 16 codepoints and 24 output glyphs share a fixed-stride cache. Longer runs use reusable scratch storage.
 
 `Wrap.word` honors the Unicode line opportunities, including Japanese punctuation, and lets an indivisible word overflow if it exceeds the width of an empty line. Both wrapping modes trim trailing whitespace from each line’s advance and measured width. Hard breaks include CRLF, Unicode line separators and paragraph separators. `max_lines` caps the paragraph block and adds U+2026 when it fits, reshaping the surviving prefix at a grapheme boundary. Alignment uses the offered width, or the widest line for an unbounded block. The metrics width is the widest line’s advance.
 `Engine.lines` returns each line’s width, signed inset, direction, and glyph and link-cell ranges. Glyph and link coordinates include
 positive insets. The UI runtime applies the negative part for an overflowing wrapped line, including link hit testing. Unwrapped paragraphs also align independently to the UI box.
 
 `prewarmAt` shapes and rasterizes a batch using the screen’s language, bitmap zoom, wrap width and line cap. It continues after individual `OutOfMemory` failures and returns the number of strings that failed. `prewarm` uses default requests and reports `OutOfMemory` if any strings failed. Prewarming releases its own pins after each string, so a batch can exceed the atlas budget and leave the most recently used glyphs resident. Apply `takeUploads` before opening the screen.
+
+### Reserving capacity for changing strings
+
+Call `Engine.reserveText` during setup after registering the styles the engine will use. For example, an
+engine shared by counters and name labels might reserve:
+
+```zig
+try engine.reserveText(.{
+    .max_text_bytes = 64,
+    .max_glyphs = 64,
+    .max_lines = 2,
+    .layouts = 40,
+    .atlas_entries = 513,
+});
+```
+
+- `max_text_bytes` bounds the UTF-8 sent to layout, including substituted arguments.
+- `max_glyphs` counts shaped glyphs in the input, including whitespace and OpenType expansions. The
+  engine reserves additional scratch for the ellipsis and a reshaped prefix.
+- `max_lines` bounds retained lines per layout, after request truncation. It defaults to one line
+  per possible input byte plus one. The engine sizes the shared line-breaking scratch from the
+  input byte bound so it can inspect lines it later drops.
+- Set `max_rich_styles` for attributed requests, using `0` for an empty style table.
+  `max_objects` bounds inline objects per layout and defaults to the input byte limit. The engine
+  budgets up to two decoration quads per glyph and one link cell per glyph or object.
+- `layouts` sizes the pool for changing labels. Budget two per changing UI node across all screens,
+  plus one spare for transient use, and any concurrent direct engine requests using the reserve.
+  Nodes enabled with `NodeHandle.reserveText` draw from that pool. Static nodes use layout slots
+  sized to their own glyphs and lines. Direct layout requests use ordinary slots by default and
+  can opt into the reserve with `Request.use_reserved_layout = true`.
+- `atlas_entries` is a soft cap on resident raster keys. A key includes the face, glyph, mode, and
+  bitmap size and weight variants. Insertion at or above the cap evicts the least-recently-used
+  unpinned entry. If every entry is pinned, insertion can grow the atlas within the configured
+  page limits and increments `Engine.stats().atlas_over_budget` on success. To avoid growth,
+  budget the full pinned set, including released layouts awaiting the next upload snapshot.
+  Reserving after use preserves the atlas's existing entry slots. A later reserve can raise the
+  cap and retains any larger cap already established.
+
+`TextCapacity.sdf_pages` and `bitmap_pages` reserve CPU backing for each mode, defaulting to one
+page per registered mode. Set these to cover the atlas pages needed by the pinned set.
+`Options.atlas` limits the total pages in each mode. The engine tries placement and eviction on
+existing pages first, then lazily allocates another configured page if necessary. A default
+1024×1024 page uses about 2.06 MiB for the CPU pixels, upload snapshot, and tile ownership. The
+first upload for a page still occurs when a glyph uses it.
+
+With the default 1,024 sets and four ways, the fixed-stride shape cache takes one allocation of
+about 2.9 MiB, independent of the text reserve. Each entry borrows the registered style feature
+slice. The coverage table holds inline keys of up to eight codepoints. Reserve opens the
+registered font chains and the requested rich face variants.
+
+Reserve before the usual warm-up. In-budget updates reuse Zig storage when the glyphs fit the
+reserved atlas pages and entry count. Warm all needed glyph variants, including the ellipsis,
+bitmap sizes and weights, to avoid native rasterization allocations during updates. A never-seen
+glyph rasterizes on its first use, and an evicted glyph rasterizes again on its next use. Apply
+the dirty rows from `takeUploads` before drawing. HarfBuzz preallocates its buffer at reserve
+time. Warming the language and shaping combinations also initializes its internal caches.
+OS fallback can allocate when it discovers a new face or cmap. System faces that fail a coverage
+probe are closed. Later text requests can exceed the text or layout reserve and grow storage.
+
+See [UI stack §5](ui-stack.md#5-text) for the screen and node budgets.
 
 ## Rich text
 
@@ -98,7 +158,7 @@ The engine checks every face in the style chain for nominal glyph coverage. Char
 
 After the chain, the cluster’s script ranks first, followed by request language and style. The engine tries at most 32 distinct OS faces per search. Android reads `/system/etc/fonts.xml` and opens `/system/fonts`, using collection indices and family language tags such as `und-Thai`, `und-Kore`, `und-Jpan`, `und-Hans` and `und-Hant`. The desktop test provider enumerates a configured directory in filename order and exposes face zero. On the first search it reads and caches nominal cmap coverage from candidate fonts, opening full faces only for files that cover the cluster. `FallbackProvider.ios` is the CoreText stub.
 
-The engine closes newly opened faces that lack coverage and keeps separate bounded caches of 4,096 negative cmap results each for chain and system faces, keyed by font file, face index and codepoint. A second cache holds up to 4,096 coverage results by style, language and codepoint or grapheme. Clusters longer than 64 codepoints bypass that cache. If no face covers a grapheme, the base codepoint can get its own search to preserve legible base characters.
+The engine closes newly opened faces that lack coverage. It keeps separate bounded caches of 4,096 negative cmap results each for chain and system faces, keyed by font file, face index and codepoint. A second cache holds up to 4,096 coverage results by style, language and codepoint or grapheme. Clusters longer than eight codepoints bypass that cache. If no face covers a grapheme, the base codepoint can get its own search to preserve legible base characters.
 
 The bundled Noto sets cover base Latin, Vietnamese and the shipped Japanese sample strings and kana. Generate each game’s language subsets from its own string table. Supply plain UTF-8 with one resolved string per line. The tool retains base Latin, Vietnamese and common punctuation as well as the table’s characters, and HarfBuzz retains the needed layout and variation data.
 

@@ -92,6 +92,14 @@ pub const Screen = struct {
         return s.runtime.registerTexture(name, width, height, region);
     }
 
+    pub fn replaceTexture(s: *Screen, id: draw.TextureId, width: u32, height: u32, region: ?[4]u32) tree.TextureRegistryError!void {
+        try s.runtime.replaceTexture(id, width, height, region);
+    }
+
+    pub fn replaceTextureNamed(s: *Screen, name: []const u8, width: u32, height: u32, region: ?[4]u32) tree.TextureRegistryError!void {
+        try s.runtime.replaceTextureNamed(name, width, height, region);
+    }
+
     pub fn unregisterTexture(s: *Screen, id: draw.TextureId) tree.TextureRegistryError!void {
         try s.runtime.unregisterTexture(id);
     }
@@ -223,6 +231,17 @@ pub const Screen = struct {
         try s.runtime.reserve(component, count);
     }
 
+    /// Reserve commands for both full frames and per-node patches, including sprites and clips.
+    /// Can invalidate the command slice from a previous frame.
+    pub fn reserveCommands(s: *Screen, frame_commands: usize, node_commands: usize) Allocator.Error!void {
+        try s.cache.commands.ensureTotalCapacityPrecise(s.cache.a, frame_commands);
+        try s.cache.scratch.ensureTotalCapacityPrecise(s.cache.a, node_commands);
+    }
+
+    pub fn reserveRichText(s: *Screen, wire_bytes: usize, cap: rich.Capacity) tree.Error!void {
+        try s.runtime.reserveRichText(wire_bytes, cap);
+    }
+
     pub fn addItem(s: *Screen, parent: Id, component: []const u8) tree.Error!Id {
         return s.runtime.addItem(parent, component);
     }
@@ -255,6 +274,11 @@ pub const NodeHandle = struct {
     /// Copies the builder output into retained node storage.
     pub fn setRich(n: NodeHandle, value: rich.Attributed) tree.Error!void {
         try n.screen.runtime.setRich(n.id, value);
+    }
+
+    /// Reserves storage for a changing label and its optional arguments.
+    pub fn reserveText(n: NodeHandle, storage_bytes: usize, argument_bytes: ?usize) tree.Error!void {
+        try n.screen.runtime.reserveTextFor(n.id, storage_bytes, argument_bytes);
     }
 
     /// Copies the argument table and its strings into retained storage for a rich template.
@@ -301,6 +325,11 @@ pub fn TypedNode(comptime properties: []const schema.Property, comptime StateEnu
         /// Copies the builder output into retained node storage.
         pub fn setRich(n: Self, value: rich.Attributed) tree.Error!void {
             try n.screen.node(n.id).setRich(value);
+        }
+
+        /// Reserves storage for a changing label and its optional arguments.
+        pub fn reserveText(n: Self, storage_bytes: usize, argument_bytes: ?usize) tree.Error!void {
+            try n.screen.node(n.id).reserveText(storage_bytes, argument_bytes);
         }
 
         /// Copies the argument table and its strings into retained storage for a rich template.

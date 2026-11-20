@@ -1074,10 +1074,33 @@ fn checkRuntimeTexture(drawer: *gpu.Drawer, target: *gpu.Offscreen) !void {
     try std.testing.expect(!frame.relayout);
     try std.testing.expectEqual(id, frame.list.commands[0].quad.texture);
     try std.testing.expectEqual(@as(f32, 1), frame.list.commands[0].quad.src.x);
-    _ = try drawer.render(target.*, .{ .ui_commands = frame.list.commands, .ui_textures = &.{ null, texture } });
+    var texture_table = [2]?gpu.Texture{ null, texture };
+    _ = try drawer.render(target.*, .{ .layers = &.{.{ .ui = .{
+        .commands = frame.list.commands,
+        .textures = &texture_table,
+        .revision = screen.runtime.revision,
+    } }} });
     var pixels: [32 * 32 * 4]u8 = undefined;
     try target.readRgba(&pixels);
     for (0..32 * 32) |i| try std.testing.expectEqualSlices(u8, &.{ 0, 255, 0, 255 }, pixels[i * 4 ..][0..4]);
+
+    const red_rgba = [_]u8{ 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255 };
+    const red = try drawer.loadRgba(&red_rgba, 2, 2, 8);
+    defer drawer.releaseTexture(red);
+    try screen.replaceTextureNamed("procedural", red.width, red.height, .{ 0, 0, 1, 2 });
+    const replaced = try screen.collect();
+    try std.testing.expect(!replaced.relayout);
+    try std.testing.expectEqual(id, replaced.list.commands[0].quad.texture);
+    try std.testing.expectEqual(@as(f32, 0), replaced.list.commands[0].quad.src.x);
+    texture_table[id] = red;
+    _ = try drawer.render(target.*, .{ .layers = &.{.{ .ui = .{
+        .commands = replaced.list.commands,
+        .textures = &texture_table,
+        .revision = screen.runtime.revision,
+        .patched = replaced.patched,
+    } }} });
+    try target.readRgba(&pixels);
+    for (0..32 * 32) |i| try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255 }, pixels[i * 4 ..][0..4]);
 
     try icon.setTexture(0);
     try screen.unregisterTexture(id);

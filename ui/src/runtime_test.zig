@@ -2287,10 +2287,26 @@ test "runtime sprite regions drive intrinsic size and reject unregister while bo
     try rect(&t, "Icon", 0, 0, 8, 6);
     try testing.expectEqual(id, (try cache.get(&t)).list.commands[0].quad.texture);
 
+    try t.replaceTexture(id, 64, 64, .{ 3, 2, 8, 6 });
+    try testing.expect(!try layout.ensure(&t, view));
+    const moved = try cache.get(&t);
+    try testing.expect(moved.changed);
+    try testing.expectEqual(id, moved.list.commands[0].quad.texture);
+    try testing.expectEqual(text.Rect{ .x = 3, .y = 2, .w = 8, .h = 6 }, moved.list.commands[0].quad.src);
+
+    try t.replaceTextureNamed("runtime", 64, 64, .{ 11, 13, 10, 8 });
+    try testing.expect(try layout.ensure(&t, view));
+    try rect(&t, "Icon", 0, 0, 10, 8);
+
     try t.set(icon, .region, .{ 2, 3, 4, 3 });
     _ = try layout.ensure(&t, view);
     try rect(&t, "Icon", 0, 0, 4, 3);
     try testing.expectEqual(text.Rect{ .x = 13, .y = 16, .w = 4, .h = 3 }, (try cache.get(&t)).list.commands[0].quad.src);
+
+    try testing.expectError(error.InvalidTexture, t.replaceTexture(id, 3, 3, null));
+    try testing.expectEqual(text.Rect{ .x = 13, .y = 16, .w = 4, .h = 3 }, (try cache.get(&t)).list.commands[0].quad.src);
+    try t.replaceTexture(id, 64, 64, .{ 11, 13, 8, 6 });
+    try testing.expect(!try layout.ensure(&t, view));
 
     try t.setTexture(icon, 0);
     try t.unregisterTexture(id);

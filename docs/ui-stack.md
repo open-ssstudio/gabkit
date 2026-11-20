@@ -190,6 +190,14 @@ for texture names or handles. The display cache uses its usual warm buffers. Unr
 nodes, then retire any frame that used the old ID before releasing its host texture or replacing
 the table entry. Discard the old ID when unregistering.
 
+Use `Screen.replaceTexture(id, width, height, region)` or `replaceTextureNamed` to update a
+registered runtime texture in place. The tree keeps the ID and bindings, validates live sprite
+regions and nine-slice borders against the new extent, and marks affected nodes for paint.
+Source extent changes trigger layout for nodes whose sizing depends on the changed dimensions.
+Set the replacement handle at that ID in the SDL GPU layer's texture slice or via
+`Renderer.setTexture` in raylib before drawing the new frame. Retire any submitted work using the
+old handle before releasing it.
+
 ## 4. Layout model
 
 A two-phase layout in the style of Flutter and UI Toolkit: **measure** passes constraints down and sizes up, then
@@ -337,6 +345,24 @@ One engine for all text, every script, English included. The U3 [text implementa
 - **Pre-warming:** at language load, a game's string table is shaped once, so the first time a CJK screen opens
   rasterizes nothing while the pre-warmed glyphs remain in the atlas. Match the screen’s language, width and line cap
   when pre-warming ellipsized text.
+- **Changing labels:** reserve the [shared text engine](text.md#reserving-capacity-for-changing-strings) once at
+  boot. After expanding any runtime items with `Tree.reserve` and adding them, call
+  `node.reserveText(storage_bytes, argument_bytes)` on each changing label. Budget
+  the largest UTF-8 string, localization key, or encoded rich record stored by that node. Reserve
+  nodes that can reflow when nearby text changes as well. Pass zero storage bytes if the node's
+  string is fixed. A pooled component slot keeps its text reserve when reused. Use
+  `rich_wire.encodedSize` to size a representative rich record. Pass the total argument bytes for
+  `setTextArgs`, or null for labels without arguments. For runtime rich text and template substitution,
+  reserve shared encoding, decoding and substitution buffers with
+  `screen.reserveRichText(wire_bytes, rich_capacity)`. Include the rich table counts and the
+  template byte count plus the replacement bytes at every matching slot.
+  `Screen.reserveCommands(frame_commands, node_commands)` budgets the full display list and the
+  largest single node's patch. Count glyphs, icons, decorations, sprites and scissor commands in the
+  frame, and the text quads plus any sprite on a single node for the patch.
+  Warm the screen after reserving. Later in-budget label updates through `set(.text, …)`, `setRich`,
+  and `setTextArgs` reuse that storage through layout and command emission. Larger inputs still work
+  with ordinary allocator growth. Rich markup parsed at runtime uses caller-owned buffers sized
+  separately with `rich.Capacity.markup`.
 - Enable **shrink to fit** with `.shrink = .{}` in the node's `.text` record. The default
   `min_scale` is 0.6. Use `.shrink = .{ .min_scale = 0.5 }` to change it. The patchable `.shrink`
   property accepts `null` to disable it.
