@@ -176,8 +176,9 @@ The decoder sniffs signatures and checks both headers before decoding. Each side
 `image.max_side` (16,384) pixels and the image can contain up to `image.max_pixels` (32 Mi)
 pixels; larger images return `UnsupportedImage`, as do Apple CgBI PNGs. PNG chunk CRCs are checked.
 Inflation writes into a buffer of the exact filtered scanline size (including Adam7 passes) plus
-bounded slack, so trailing zlib data is accepted as it is by SDL and libpng while a DEFLATE bomb
-cannot grow the buffer. PNG samples expand to RGBA8, retaining the high byte of 16-bit channels.
+slack of up to the filtered size or 64 KiB, whichever is smaller, so trailing zlib data is accepted
+as it is by SDL and libpng while a DEFLATE bomb cannot grow the buffer. More extra output than that
+is `ImageDecode`. PNG samples expand to RGBA8, retaining the high byte of 16-bit channels.
 Gamma, sRGB and ICC metadata do not transform the decoded samples. RGBA is straight
 (non-premultiplied) alpha, matching the bytes accepted by `Drawer.loadRgba`. The drawer copies
 those bytes for upload and applies the selected blend mode during drawing.
@@ -240,7 +241,8 @@ the runtime uses it to keep adjacent glyphs of the same size and effects in one 
 
 Use `Drawer.loadImage(bytes, options)` to detect PNG or JPEG by signature and upload RGBA8.
 For PNG, it uses the CPU decoder with short-lived scratch. Only an `ImageDecode` failure, such as a
-bad chunk CRC, falls back to SDL; size limits and allocation failures are returned. `loadPng(bytes)` uses SDL directly, and `loadJpeg(bytes, options)` explicitly selects
+bad chunk CRC, falls back to SDL; size limits, Apple CgBI PNGs (`UnsupportedImage`) and allocation
+failures are returned. `loadPng(bytes)` uses SDL directly, and `loadJpeg(bytes, options)` explicitly selects
 JPEG.
 The JPEG decoder supports eight-bit grayscale and three-component baseline and progressive images.
 CMYK and 12-bit JPEGs return `UnsupportedImage`, as do unknown signatures. Recognized images that
