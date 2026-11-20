@@ -202,11 +202,164 @@ test "renderer retries owned uploads and redraws changing UI without warm alloca
     try checkMipmaps(&drawer, device);
     try checkOffscreenTexture(device, &target);
     try checkOffscreenAlpha(&drawer, &target);
+    try checkManyWorldSprites(device, &target);
     try checkPaintLayers(&drawer, &target, &drawer_counts);
     try checkMovingScissor(&drawer, &target);
     try checkMirroredSprite(&drawer, &target);
     try checkMirroredGlyph(&drawer, &target);
     try checkScreenPatches(&drawer, &target);
+}
+
+fn checkSpriteFlash(drawer: *gpu.Drawer, target: *gpu.Offscreen) !void {
+    const texture = try drawer.loadRgba(&.{ 128, 64, 32, 128, 64, 32, 16, 128, 0, 0, 0, 0 }, 3, 1, 12);
+    defer drawer.releaseTexture(texture);
+    const clear: ui.draw.Color = .{ .r = 180, .g = 160, .b = 140, .a = 192 };
+    const cases = [_]struct { blend: gpu.Blend, want: [4]u8, premultiplied_input: bool = false }{
+        .{ .blend = .straight_alpha, .want = .{ 155, 144, 137, 208 } },
+        .{ .blend = .replace, .want = .{ 80, 96, 128, 64 } },
+        .{ .blend = .reverse_subtract, .want = .{ 100, 64, 12, 192 } },
+        .{ .blend = .red_only, .want = .{ 80, 160, 140, 192 } },
+        .{ .blend = .green_only, .want = .{ 180, 96, 140, 192 } },
+        .{ .blend = .blue_only, .want = .{ 180, 160, 128, 192 } },
+        .{ .blend = .straight_alpha, .want = .{ 155, 144, 137, 208 } },
+        .{ .blend = .premultiplied_alpha, .want = .{ 155, 144, 137, 208 } },
+        .{ .blend = .additive, .want = .{ 200, 184, 172, 192 } },
+        .{ .blend = .additive_premultiplied, .want = .{ 200, 184, 172, 192 } },
+        .{ .blend = .reverse_subtract, .want = .{ 160, 136, 108, 192 }, .premultiplied_input = true },
+        .{ .blend = .red_only, .want = .{ 20, 160, 140, 192 }, .premultiplied_input = true },
+        .{ .blend = .green_only, .want = .{ 180, 24, 140, 192 }, .premultiplied_input = true },
+        .{ .blend = .blue_only, .want = .{ 180, 160, 32, 192 }, .premultiplied_input = true },
+        .{ .blend = .replace, .want = .{ 20, 24, 32, 64 }, .premultiplied_input = true },
+    };
+    var world: [cases.len + 1]gpu.World = undefined;
+    for (cases, 0..) |item, i| {
+        const premultiplied = item.premultiplied_input or item.blend == .premultiplied_alpha or item.blend == .additive_premultiplied;
+        world[i] = .{ .sprite = .{
+            .texture = texture,
+            .src = .{ .x = if (premultiplied) 1 else 0, .y = 0, .w = 1, .h = 1 },
+            .dst = .{ .x = @floatFromInt(i), .y = 0, .w = 1, .h = 1 },
+            .tint = if (premultiplied)
+                .{ .r = 128, .g = 64, .b = 128, .a = 128 }
+            else
+                .{ .r = 255, .g = 128, .b = 255, .a = 128 },
+            .flash = .{ .r = 32, .g = 160, .b = 224, .a = 128 },
+            .blend = item.blend,
+            .premultiplied_input = item.premultiplied_input,
+            .filter = .point,
+        } };
+    }
+    world[cases.len] = world[cases.len - 1];
+    world[cases.len].sprite.src.x = 2;
+    world[cases.len].sprite.dst.x = @floatFromInt(cases.len);
+    world[cases.len].sprite.flash = .white;
+    const stats = try drawer.render(target.*, .{ .clear = clear, .layers = &.{.{ .world = &world }} });
+    try std.testing.expectEqual(12, stats.draws);
+    var pixels: [32 * 32 * 4]u8 = undefined;
+    try target.readRgba(&pixels);
+    for (cases, 0..) |item, i| {
+        for (item.want, pixels[i * 4 ..][0..4]) |want, got| {
+            try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(want)), @as(f32, @floatFromInt(got)), 1);
+        }
+    }
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, pixels[cases.len * 4 ..][0..4]);
+}
+
+fn checkManyWorldSprites(device: gpu.Device, small_target: *gpu.Offscreen) !void {
+    const columns = 40;
+    const rows = 25;
+    const cell = 8;
+    const width = columns * cell;
+    const height = rows * cell;
+    const red = [4]u8{ 255, 0, 0, 255 };
+    const green = [4]u8{ 0, 255, 0, 255 };
+    const blue = [4]u8{ 0, 0, 255, 255 };
+    const yellow = [4]u8{ 255, 255, 0, 255 };
+    var counter = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var drawer = try gpu.Drawer.init(counter.allocator(), device, .{ .max_quads = columns * rows });
+    defer drawer.deinit();
+    try checkSpriteFlash(&drawer, small_target);
+    var target = try gpu.Offscreen.init(device, width, height);
+    defer target.deinit();
+    const atlas = try drawer.loadRgba(&(red ++ green ++ blue ++ yellow), 2, 2, 8);
+    defer drawer.releaseTexture(atlas);
+
+    var world: [columns * rows]gpu.World = undefined;
+    for (&world, 0..) |*item, i| {
+        item.* = .{ .sprite = .{
+            .texture = atlas,
+            .src = if (i < 4)
+                .{ .x = 0, .y = 0, .w = 2, .h = 2 }
+            else
+                .{ .x = @floatFromInt(i % 2), .y = @floatFromInt(i / 2 % 2), .w = 1, .h = 1 },
+            .dst = .{ .x = @floatFromInt(i % columns * cell + 1), .y = @floatFromInt(i / columns * cell + 1), .w = 6, .h = 6 },
+            .tint = if (i < 4 or i % 2 == 0) .white else .{ .r = 192, .g = 128, .b = 224, .a = 192 },
+            .flash = if (i == 0 or (i >= 4 and i % 3 == 0)) .white else .{ .r = 0, .g = 0, .b = 0, .a = 0 },
+            .filter = .point,
+            .rotation = if (i < 4) 0 else 0.125,
+            .scale = .{ if (i % 2 == 1) -1 else 1, if (i % 4 >= 2) -1 else 1 },
+        } };
+    }
+    world[0].sprite.dst.x -= 0.6;
+    world[0].sprite.dst.w += 0.25;
+    world[0].sprite.snap = true;
+    var profile: gpu.Profile = .{ .clock = struct {
+        fn now() u64 {
+            return sdl.SDL_GetTicksNS();
+        }
+    }.now };
+    const frame: gpu.Frame = .{ .layers = &.{.{ .world = &world }}, .profile = &profile };
+    try drawer.warm(.{ .target = target, .frame = frame });
+    const bytes = counter.allocated_bytes;
+    const sdl_calls = Memory.calls.load(.monotonic);
+    const sdl_bytes = Memory.bytes.load(.monotonic);
+    for (0..64) |_| {
+        const stats = try drawer.render(target, frame);
+        try std.testing.expectEqual(world.len, stats.quads);
+        try std.testing.expectEqual(1, stats.draws);
+        try drawer.wait();
+    }
+    try std.testing.expectEqual(bytes, counter.allocated_bytes);
+    try std.testing.expectEqual(sdl_calls, Memory.calls.load(.monotonic));
+    try std.testing.expectEqual(sdl_bytes, Memory.bytes.load(.monotonic));
+    std.debug.print("1,000 world sprites, 1 draw (Debug): prepare {d} ns, encode {d} ns. 64 warm frames, 0 drawer bytes and SDL allocation calls\n", .{ profile.times.prepare, profile.times.encode });
+
+    var pixels: [width * height * 4]u8 = undefined;
+    try target.readRgba(&pixels);
+    const corners = [_][4][4]u8{
+        @splat(.{ 255, 255, 255, 255 }),
+        .{ green, red, yellow, blue },
+        .{ blue, yellow, red, green },
+        .{ yellow, blue, green, red },
+    };
+    for (corners, 0..) |want, i| {
+        for (want, 0..) |rgba, corner| {
+            const x = i * cell + @as(usize, if (i == 0) 0 else 1) + corner % 2 * 5;
+            const y = 1 + corner / 2 * 5;
+            try std.testing.expectEqualSlices(u8, &rgba, pixels[(y * width + x) * 4 ..][0..4]);
+        }
+    }
+    // Without snapping, the fractional right edge would cover the center of pixel 6.
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 255 }, pixels[(width + 6) * 4 ..][0..4]);
+
+    const scaled: gpu.World = .{ .sprite = .{
+        .texture = atlas,
+        .src = .{ .x = 0, .y = 0, .w = 2, .h = 1 },
+        .dst = .{ .x = 10.3, .y = 2, .w = 5, .h = 1 },
+        .tint = .white,
+        .filter = .linear,
+        .scale = .{ 2, 1 },
+        .snap = true,
+    } };
+    _ = try drawer.render(target, .{ .layers = &.{.{ .world = &.{scaled} }} });
+    try target.readRgba(&pixels);
+    const row = pixels[2 * width * 4 ..][0 .. width * 4];
+    for (7..19) |x| {
+        const rgba = row[x * 4 ..][0..4];
+        try std.testing.expectEqual(x >= 8 and x < 18, rgba[0] != 0 or rgba[1] != 0);
+    }
+    // The red-green midpoint lies between pixel centers, even if coverage ties rasterize differently.
+    try std.testing.expect(row[12 * 4] > 140);
+    try std.testing.expect(row[13 * 4 + 1] > 140);
 }
 
 fn checkWarmTracking(device: gpu.Device, target: gpu.Offscreen) !void {

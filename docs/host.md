@@ -213,6 +213,10 @@ separate thread-local pointer scoped to the call. No SDL calls or SDL allocator 
    texture table and balanced clips. Adjacent compatible runs can batch across layers. Call
    `Drawer.present` to draw directly to the window's swapchain. Positive world sprite rotation is
    clockwise on screen, in radians around the destination center after applying per-axis scale.
+   A negative `Sprite.scale` component mirrors the sprite about that center on the corresponding
+   axis. Both triangle windings are drawn. Set `Sprite.snap = true` to round the scaled minimum
+   corner to the nearest target pixel, with ties toward positive infinity. The scaled size is
+   preserved. With rotation or shear, snapping rounds the destination origin before transforming.
    UI commands carry the affine computed from [UI paint transforms](ui-stack.md#6-states-controls-animation),
    whose rotation is counterclockwise in degrees. Solid quads use a reusable white texture.
 4. For screenshots, call `Drawer.render` with a same-device RGBA8 `Offscreen`. `readRgba` takes a caller-owned
@@ -284,9 +288,29 @@ to the shared pipeline, so straight sprites in a mixed run may differ by up to 1
 pipelines. The drawer initializes these pipelines and the glyph pipeline for the primary target
 format and initializes a different swapchain format on first use.
 
+`Sprite.flash` mixes the tinted sample toward the supplied RGB using `flash.a / 255` as the
+weight. Zero disables the effect. The sample alpha times tint alpha still determines coverage.
+Straight-alpha input mixes in straight RGB before coverage is applied. Premultiplied input
+mixes in premultiplied RGB, so the shader multiplies the flash RGB by the combined coverage.
+Both additive modes add the resulting coverage-weighted RGB to the destination and preserve its
+alpha. Straight-input flash in replacement, reverse subtraction and channel-only modes mixes
+the raw tinted RGB across the whole quad, including transparent texels. Use
+`Sprite.premultiplied_input = true` with premultiplied texture and tint for atlas frames in those
+modes, or when copying a premultiplied offscreen texture with an opaque white tint. The shader
+then weights the flash RGB by the combined coverage. The flag is valid only in these modes.
+Replacement writes source coverage alpha. Reverse subtraction and channel-only writes preserve
+destination alpha.
+
+For many animated sprites, submit the world commands in paint order, for example sorted by
+increasing ground-contact y with a stable tie-breaker. Use one atlas texture page and one sampler
+per draw scope. Source rectangles, tint, flash, snapping, scale and rotation can vary within a
+draw. The four common blend modes can share a draw. Changing to or between replacement, reverse
+subtraction and channel-only writes splits the draw. Texture changes, clip changes, passes and
+index chunk boundaries also split runs.
+
 The PostFx path can use `replace` for filtered scale copies, `reverse_subtract` for the bloom
 threshold, channel-only writes for chromatic offsets, `additive` for glow, and
-`premultiplied_alpha` for vignette and flash. Shockwave UV distortion needs a custom shader.
+`premultiplied_alpha` for vignette and screen flash. Shockwave UV distortion needs a custom shader.
 
 The drawer creates one R8 array per glyph mode on first use. Page IDs map to stable array layers, and
 a smaller bitmap page occupies the top left of its layer. The layer counts in the options are initial
@@ -420,6 +444,9 @@ the full pixels after drawing a low-resolution target,
 resuming the primary attachment and sampling the low-resolution texture at two offsets. That path
 also runs for 64 warm frames with zero drawer bytes and zero SDL allocation calls. Allocation
 counts for swapchain presentation are outside the automated test. The GPU portion skips if a Vulkan or Metal device is unavailable.
+The world-sprite regression draws 1,000 sprites from one atlas in one draw and checks drawer
+and SDL allocations across 64 warm frames. It also checks pixel readback for flash, both mirror
+axes and pixel snapping, and reports Debug preparation and command encoding time for one warm frame.
 The Linux callback-shell fixture separately installs counting SDL allocators through `pre_init`, requests
 dummy audio, and runs the real app loop with offscreen video. In a measured run it recorded 669 startup
 allocation calls (242,523 requested bytes) and zero calls and bytes over 64 warm frames. Startup totals

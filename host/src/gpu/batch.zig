@@ -32,12 +32,20 @@ pub const Sprite = struct {
     src: Rect,
     dst: Rect,
     tint: draw.Color,
+    /// Straight RGB and an 8-bit mix weight, applied after tint without changing coverage.
+    flash: draw.Color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
     /// Premultiplied modes expect both texture RGB and tint RGB premultiplied by their own alpha.
     blend: Blend = .straight_alpha,
+    /// Use premultiplied flash math for replacement, subtraction and channel writes.
+    /// Alpha and additive blends select their input format through blend.
+    premultiplied_input: bool = false,
     filter: ?Filter = null,
     shear: [2]f32 = .{ 0, 0 },
     rotation: f32 = 0,
     scale: [2]f32 = .{ 1, 1 },
+    /// Round the scaled min corner in target pixels, with ties toward positive infinity.
+    /// With rotation or shear, round the destination origin before transforming instead.
+    snap: bool = false,
 };
 
 pub const World = union(enum) {
@@ -46,7 +54,7 @@ pub const World = union(enum) {
 };
 
 pub const GlyphStyle = extern struct {
-    /// Atlas layer or sprite blend mode in the low 16 bits, paint slot in the high 16 bits.
+    /// Atlas layer or sprite blend/input format in the low 16 bits, paint slot in the high 16 bits.
     layer_and_slot: u32 = 0,
     mode: [3]f32 = @splat(0),
     outline: [4]f32 = @splat(0),
@@ -62,6 +70,17 @@ pub const Vertex = extern struct {
 };
 
 pub const Sample = enum { sprite_point, sprite_linear, glyph_point, glyph_linear, sprite_mip_point, sprite_mip_linear };
+
+fn snapPixel(value: f32) f32 {
+    return @floor(value + 0.5);
+}
+
+fn snapScaledEdges(origin: f32, size: f32, scale: f32) [2]f32 {
+    const scaled_size = size * scale;
+    const extent = @abs(scaled_size);
+    const min = snapPixel(origin + (size - extent) * 0.5);
+    return if (scaled_size < 0) .{ min + extent, min } else .{ min, min + extent };
+}
 
 pub const SpritePipeline = enum {
     alpha,
@@ -212,6 +231,8 @@ pub const Batch = struct {
     }
 
     pub fn quad(batch: *Batch, s: Sprite, sample: Sample, glyph: GlyphStyle, affine: ?draw.Affine) void {
+        const pipeline = SpritePipeline.forBlend(s.blend);
+        std.debug.assert(!s.premultiplied_input or pipeline != .alpha);
         const clip = batch.clips[batch.depth];
         if (clip.left == clip.right or clip.top == clip.bottom) return;
         std.debug.assert(batch.used < batch.vertices.len);
@@ -220,27 +241,39 @@ pub const Batch = struct {
         switch (sample) {
             .sprite_point, .sprite_linear, .sprite_mip_point, .sprite_mip_linear => {
                 straight = s.blend == .straight_alpha;
-                // Sprite quads reuse the glyph atlas layer for the conversion in sprite.frag.
+                // Sprite shaders use the atlas-layer field for blend conversion or premultiplied input (4).
                 style.layer_and_slot = switch (s.blend) {
                     .straight_alpha => 1,
                     .additive => 2,
                     .additive_premultiplied => 3,
-                    else => 0,
+                    .premultiplied_alpha => 0,
+                    else => if (s.premultiplied_input) 4 else 0,
+                };
+                // Sprite fragments reuse the glyph outline varying for flash.
+                style.outline = if (s.flash.a == 0) @splat(0) else .{
+                    @as(f32, @floatFromInt(s.flash.r)) / 255,
+                    @as(f32, @floatFromInt(s.flash.g)) / 255,
+                    @as(f32, @floatFromInt(s.flash.b)) / 255,
+                    @as(f32, @floatFromInt(s.flash.a)) / 255,
                 };
             },
             .glyph_point, .glyph_linear => {},
         }
         style.layer_and_slot |= @as(u32, batch.paint_slot) << 16;
-        const run = batch.nextRun(s.texture, sample, SpritePipeline.forBlend(s.blend), straight, clip, batch.moving_stack[batch.depth]);
+        const run = batch.nextRun(s.texture, sample, pipeline, straight, clip, batch.moving_stack[batch.depth]);
         const iw = 1 / @as(f32, @floatFromInt(s.texture.width));
         const ih = 1 / @as(f32, @floatFromInt(s.texture.height));
-        const x = [2]f32{ s.dst.x, s.dst.x + s.dst.w };
-        const y = [2]f32{ s.dst.y, s.dst.y + s.dst.h };
+        const snap_edges = s.snap and s.rotation == 0 and s.shear[0] == 0 and s.shear[1] == 0;
+        const snap_origin = s.snap and !snap_edges;
+        const left = if (snap_origin) snapPixel(s.dst.x) else s.dst.x;
+        const top = if (snap_origin) snapPixel(s.dst.y) else s.dst.y;
+        const x = if (snap_edges) snapScaledEdges(left, s.dst.w, s.scale[0]) else [2]f32{ left, left + s.dst.w };
+        const y = if (snap_edges) snapScaledEdges(top, s.dst.h, s.scale[1]) else [2]f32{ top, top + s.dst.h };
         const u = [2]f32{ s.src.x * iw, (s.src.x + s.src.w) * iw };
         const v = [2]f32{ s.src.y * ih, (s.src.y + s.src.h) * ih };
-        const cx = s.dst.x + s.dst.w * 0.5;
-        const cy = s.dst.y + s.dst.h * 0.5;
-        const transformed = s.rotation != 0 or s.scale[0] != 1 or s.scale[1] != 1;
+        const cx = left + s.dst.w * 0.5;
+        const cy = top + s.dst.h * 0.5;
+        const transformed = !snap_edges and (s.rotation != 0 or s.scale[0] != 1 or s.scale[1] != 1);
         const sin = if (transformed) @sin(s.rotation) else 0;
         const cos = if (transformed) @cos(s.rotation) else 1;
         for (0..2) |iy| for (0..2) |ix| {
