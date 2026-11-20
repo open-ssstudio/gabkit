@@ -51,6 +51,12 @@ pub const Set = struct {
         if (set.glyph) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
     }
 
+    pub fn bindAll(set: Set, pass: *sdl.SDL_GPURenderPass) void {
+        for (set.sprite) |p| if (p) |handle| sdl.SDL_BindGPUGraphicsPipeline(pass, handle);
+        if (set.straight_sprite) |handle| sdl.SDL_BindGPUGraphicsPipeline(pass, handle);
+        if (set.glyph) |handle| sdl.SDL_BindGPUGraphicsPipeline(pass, handle);
+    }
+
     pub fn forRun(set: Set, run: batch.Run) *sdl.SDL_GPUGraphicsPipeline {
         return switch (run.sample) {
             .glyph_linear, .glyph_point => set.glyph.?,

@@ -311,6 +311,27 @@ pass entry for the swapchain format and one framebuffer entry per swapchain imag
 again after each swapchain recreate. Start a zero-allocation window after one full cycle of
 swapchain images. Larger workloads and new glyphs can still require allocation as they appear.
 
+Warm binds all eight drawer graphics pipelines on every command buffer it acquires, including
+the six sprite blend pipelines, straight-alpha sprites and the shared bitmap/SDF glyph pipeline.
+The Vulkan backend tracks a graphics pipeline, sampled texture, sampler or vertex buffer on bind.
+These bindings require no draws and preserve the boot frame in the warm target. Set
+`WarmOptions.textures`, `.samplers` and `.buffers` to cover the peak distinct resources within
+one command buffer, including attachments, sampled textures and upload destinations. By default
+the texture budget is eight plus the sum of the boot frame's UI texture table lengths. The eight
+entries cover the two atlas array textures, the solid and boot-upload textures, a color target and
+three spare entries. The sampler and buffer budgets default to four each. Every atlas page of a
+given glyph mode lives in the same array texture. Warm uses available frame textures and tops up
+the budget with temporary one-pixel textures. On Vulkan it also binds a temporary second pipeline
+set to cover frames that combine RGBA8 offscreen passes and a different-format swapchain.
+
+Snapback's world and post-fx layers use drawer pipelines, so they need no additional pipeline
+handles. A game recording its own draws on this device and render thread can pass
+`WarmOptions.extra_pipelines` to warm the tracking entries for its custom graphics pipelines.
+Create those pipelines before warm and keep them alive through the call. They must support one
+single-sample RGBA8 color attachment with no depth attachment, like the warm pass.
+The options cover tracking arrays. Descriptor pools, copy tracking and attachment caches
+still depend on the GPU commands exercised by the boot workload.
+
 SDL 3.4.20's Vulkan backend acquires command buffers from a per-thread LIFO pool. Submission checks
 earlier fences after acquiring the new fence and adds the current buffer to the submitted list after
 cleanup. On Vulkan the drawer reserves four command buffers before submitting, covering its three
@@ -318,12 +339,24 @@ fenced slots and one auxiliary submission such as a readback or atlas copy. It s
 slot and holds all fences through one wait. Metal's fence wait leaves completed buffers in the
 submitted list, so a GPU-bound ring can hold all three slots plus the new buffer; there the drawer
 reserves five, doubling SDL's Metal pool to eight, and uses one device wait. The drawer then records
-and cancels into the next buffers in the pool to cover buffers SDL may have reclaimed from earlier boot copies during the wait.
+and cancels into the next four Vulkan buffers or all eight Metal buffers, including any older boot
+copies recycled during the wait. Warm releases the temporary resources and drains Vulkan's
+deferred destruction before returning.
+
+Vulkan starts each tracking array at four entries: GPU buffers, GPU buffers in pending transfers,
+textures, textures in pending transfers, samplers, graphics and compute pipelines, framebuffers,
+and uniform buffers. Metal starts the buffer and texture arrays at four and the uniform buffer
+array at zero. Metal has no tracking arrays for samplers or pipelines. Both backends deduplicate
+by pointer, grow by one entry when full, and reset counts while retaining capacity on recycle.
 
 The host GPU test warms a shared shaped engine and redraws four screens interleaved with world
 sprites for 64 measured frames, including scroll, paint-table and text changes. It checks UI, text engine and
 drawer allocations, and counts SDL allocation calls and requested bytes through `SDL_SetMemoryFunctions`. The test also checks atlas upload retries and
-growth with controlled glyph data. It checks the full pixels after drawing a low-resolution target,
+growth with controlled glyph data. The tracking regression alternates a single glyph with all eight
+pipelines, both glyph modes and 16 sprite textures for 64 frames across all three fenced slots,
+with zero SDL allocation calls. A Vulkan bind-only check also exercises two pipeline sets, an extra
+pipeline and raised sampler and buffer capacities on all four command buffers. The host test checks
+the full pixels after drawing a low-resolution target,
 resuming the primary attachment and sampling the low-resolution texture at two offsets. That path
 also runs for 64 warm frames with zero drawer bytes and zero SDL allocation calls. Allocation
 counts for swapchain presentation are outside the automated test. The GPU portion skips if a Vulkan or Metal device is unavailable.

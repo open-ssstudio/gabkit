@@ -197,6 +197,7 @@ test "renderer retries owned uploads and redraws changing UI without warm alloca
     try std.testing.expectEqual(64, pixels[4 * 4]);
 
     try checkWarmShapedFrames(device, &target);
+    try checkWarmTracking(device, target);
     try checkRuntimeTexture(&drawer, &target);
     try checkMipmaps(&drawer, device);
     try checkOffscreenTexture(device, &target);
@@ -206,6 +207,122 @@ test "renderer retries owned uploads and redraws changing UI without warm alloca
     try checkMirroredSprite(&drawer, &target);
     try checkMirroredGlyph(&drawer, &target);
     try checkScreenPatches(&drawer, &target);
+}
+
+fn checkWarmTracking(device: gpu.Device, target: gpu.Offscreen) !void {
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 32 });
+    defer drawer.deinit();
+    const blends = [_]gpu.Blend{
+        .straight_alpha, .premultiplied_alpha, .replace,   .reverse_subtract,
+        .red_only,       .green_only,          .blue_only,
+    };
+    var sprites: [16]gpu.World = undefined;
+    var loaded: usize = 0;
+    defer for (sprites[0..loaded]) |sprite| drawer.releaseTexture(sprite.sprite.texture);
+    for (&sprites, 0..) |*sprite, i| {
+        sprite.* = .{ .sprite = .{
+            .texture = try drawer.loadRgbaWithOptions(&(@as([16]u8, @splat(255))), 2, 2, 8, .{ .mips = i % 4 >= 2 }),
+            .src = .{ .x = 0, .y = 0, .w = 2, .h = 2 },
+            .dst = .{ .x = @floatFromInt(i), .y = 8, .w = 1, .h = 1 },
+            .tint = .white,
+            .blend = blends[i % blends.len],
+            .filter = if (i % 2 == 0) .point else .linear,
+        } };
+        loaded += 1;
+    }
+
+    var font: Font = .{ .sdf_from = Font.atlas_id + 1 };
+    const bitmap: ui.draw.Glyph = .{ .atlas = Font.atlas_id, .mode = .bitmap, .src = Font.glyph_size, .dst = Font.glyph_size, .tint = .white };
+    var sdf = bitmap;
+    sdf.atlas += 1;
+    sdf.mode = .sdf;
+    const glyphs = [_]ui.draw.Command{ .{ .glyph = bitmap }, .{ .glyph = sdf } };
+    const coverage: [64]u8 = @splat(255);
+    const uploads = [_]api.Upload{
+        .{ .atlas = bitmap.atlas, .x = 0, .y = 0, .w = 8, .h = 8, .pixels = &coverage },
+        .{ .atlas = sdf.atlas, .x = 0, .y = 0, .w = 8, .h = 8, .pixels = &coverage },
+    };
+    try drawer.warm(.{
+        .target = target,
+        .frame = .{ .ui_commands = glyphs[0..1], .text = .{ .engine = font.engine(), .uploads = &uploads } },
+        .textures = sprites.len + glyphs.len + 1,
+    });
+
+    const calls_before = Memory.calls.load(.monotonic);
+    const bytes_before = Memory.bytes.load(.monotonic);
+    for (0..64) |i| {
+        // The alternating workloads visit each of the three drawer slots.
+        const frame: gpu.Frame = if (i % 2 == 0)
+            .{ .ui_commands = glyphs[0..1] }
+        else
+            .{ .ui_commands = &glyphs, .below_ui = &sprites };
+        const stats = try drawer.render(target, frame);
+        try std.testing.expectEqual(if (i % 2 == 0) @as(usize, 1) else sprites.len + glyphs.len, stats.draws);
+    }
+    try drawer.wait();
+    const calls = Memory.calls.load(.monotonic) - calls_before;
+    const bytes = Memory.bytes.load(.monotonic) - bytes_before;
+    if (calls != 0) std.debug.print("Drawer tracking over 64 frames: {d} SDL calls, {d} B\n", .{ calls, bytes });
+    try std.testing.expectEqual(0, calls);
+    try std.testing.expectEqual(0, bytes);
+    if (!device.metal) try checkWarmTrackingBindings(&drawer, target, sprites[0].sprite.texture);
+}
+
+fn checkWarmTrackingBindings(drawer: *gpu.Drawer, target: gpu.Offscreen, texture: gpu.Texture) !void {
+    const device = drawer.device;
+    const handle = device.handle;
+    const Set = @TypeOf(drawer.pipelines);
+    const second = try Set.init(device, sdl.SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM);
+    defer second.deinit(device);
+    const custom = try Set.init(device, sdl.SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM);
+    defer custom.deinit(device);
+    const extra = custom.straight_sprite.?;
+    var samplers: [6]?*sdl.SDL_GPUSampler = @splat(null);
+    defer for (samplers) |sampler| if (sampler) |s| sdl.SDL_ReleaseGPUSampler(handle, s);
+    for (&samplers) |*sampler| sampler.* = sdl.SDL_CreateGPUSampler(handle, &.{}) orelse return error.SamplerCreation;
+    // Exceed the buffers already tracked by the boot draws and their staging copies.
+    var buffers: [12]?*sdl.SDL_GPUBuffer = @splat(null);
+    defer for (buffers) |buffer| if (buffer) |b| sdl.SDL_ReleaseGPUBuffer(handle, b);
+    for (&buffers) |*buffer| buffer.* = sdl.SDL_CreateGPUBuffer(handle, &.{
+        .usage = sdl.SDL_GPU_BUFFERUSAGE_VERTEX,
+        .size = 16,
+    }) orelse return error.BufferCreation;
+
+    try drawer.warm(.{
+        .target = target,
+        .extra_pipelines = &.{extra},
+        .samplers = samplers.len,
+        .buffers = buffers.len,
+    });
+    const calls = Memory.calls.load(.monotonic);
+    // The second set models a different-format swapchain set by its distinct pointers.
+    // Hold the four buffers simultaneously to verify the whole warmed Vulkan pool depth.
+    var commands: [4]?*sdl.SDL_GPUCommandBuffer = @splat(null);
+    defer for (commands) |cmd| if (cmd) |c| {
+        _ = sdl.SDL_CancelGPUCommandBuffer(c);
+    };
+    for (&commands) |*out| {
+        const cmd = try device.command();
+        out.* = cmd;
+        const pass = sdl.SDL_BeginGPURenderPass(cmd, &.{
+            .texture = target.texture,
+            .load_op = sdl.SDL_GPU_LOADOP_LOAD,
+            .store_op = sdl.SDL_GPU_STOREOP_STORE,
+        }, 1, null) orelse return error.GpuRenderPass;
+        drawer.pipelines.bindAll(pass);
+        second.bindAll(pass);
+        sdl.SDL_BindGPUGraphicsPipeline(pass, extra);
+        for (samplers) |sampler|
+            sdl.SDL_BindGPUFragmentSamplers(pass, 0, &.{ .texture = texture.handle, .sampler = sampler }, 1);
+        for (buffers) |buffer|
+            sdl.SDL_BindGPUVertexBuffers(pass, 0, &.{ .buffer = buffer }, 1);
+        sdl.SDL_EndGPURenderPass(pass);
+    }
+    for (&commands) |*out| {
+        try std.testing.expect(sdl.SDL_CancelGPUCommandBuffer(out.*.?));
+        out.* = null;
+    }
+    try std.testing.expectEqual(calls, Memory.calls.load(.monotonic));
 }
 
 fn checkCachedPrefix(drawer: *gpu.Drawer, target: *gpu.Offscreen) !void {

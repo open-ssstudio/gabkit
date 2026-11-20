@@ -119,6 +119,15 @@ pub const WarmOptions = struct {
     target: ?Offscreen = null,
     /// Representative boot frame with a single target. Null uses a one-pixel sample.
     frame: ?Frame = null,
+    /// Minimum distinct textures per command buffer, including render targets.
+    /// Null budgets for the drawer's atlas textures, the frame's UI texture tables and spare entries.
+    textures: ?usize = null,
+    /// Minimum distinct samplers on Vulkan. Metal has no sampler tracking array.
+    samplers: usize = 4,
+    /// Minimum distinct GPU buffers per command buffer.
+    buffers: usize = 4,
+    /// Additional pipelines from this device compatible with one single-sample RGBA8 color target.
+    extra_pipelines: []const *sdl.SDL_GPUGraphicsPipeline = &.{},
 };
 
 pub const Profile = struct {
@@ -166,11 +175,121 @@ const slot_count = 3;
 // one more acquire doubles its pool (2, 4, 8) and leaves spares for a copy.
 const warm_depth_vulkan = slot_count + 1;
 const warm_depth_metal = slot_count + 2;
+const warm_pool_metal = 8;
 
 const StagedAtlas = struct {
     staging: *sdl.SDL_GPUTransferBuffer,
     regions: []const atlas.Region,
     scratch_texture: ?*sdl.SDL_GPUTexture = null,
+};
+
+const WarmTracking = struct {
+    textures: std.ArrayList(*sdl.SDL_GPUTexture) = .empty,
+    borrowed_textures: usize = 0,
+    samplers: std.ArrayList(*sdl.SDL_GPUSampler) = .empty,
+    buffers: std.ArrayList(*sdl.SDL_GPUBuffer) = .empty,
+    swapchain_budget: pipeline.Set = .{},
+
+    fn init(drawer: *Drawer, options: WarmOptions, frame: Frame, target: Target) !WarmTracking {
+        const device = drawer.device;
+        const a = drawer.allocator;
+        var tracking: WarmTracking = .{};
+        errdefer tracking.deinit(drawer);
+
+        // The bitmap and SDF pages each share one array texture. Include the target, solid,
+        // boot upload and room for additional targets or sampled world textures.
+        var textures = drawer.arrays.len + 6;
+        if (options.textures == null) {
+            var legacy: [3]Layer = undefined;
+            for (try frame.orderedLayers(&legacy)) |layer| {
+                if (layer == .ui) textures = try std.math.add(usize, textures, layer.ui.textures.len);
+            }
+        }
+        try tracking.textures.ensureTotalCapacityPrecise(a, (options.textures orelse textures) -| 2);
+        for (drawer.arrays) |array| tracking.addTexture(array.handle, target, drawer.solid.?.handle);
+        for (drawer.batch.runs[0..drawer.batch.run_count]) |run| {
+            if (tracking.textures.items.len == tracking.textures.capacity) break;
+            tracking.addTexture(run.texture, target, drawer.solid.?.handle);
+        }
+        tracking.borrowed_textures = tracking.textures.items.len;
+        const missing = tracking.textures.capacity - tracking.borrowed_textures;
+        if (missing != 0 and !device.metal) try waitIdle(device);
+        for (0..missing) |i| {
+            tracking.textures.appendAssumeCapacity(try device.image(1, 1, 1, dev.rgba, sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER, false));
+            // Vulkan submits a layout transition for each new texture. With a claimed window
+            // it leaves those buffers pending until present or a wait.
+            if (!device.metal and ((i + 1) % warm_depth_vulkan == 0 or i + 1 == missing)) try waitIdle(device);
+        }
+
+        if (!device.metal) {
+            // A frame can use both the offscreen set and a different-format swapchain set.
+            // Only the pointer count matters, so reserve the second set on the RGBA target.
+            tracking.swapchain_budget = try .init(device, dev.rgba);
+            try tracking.samplers.ensureTotalCapacityPrecise(a, options.samplers -| drawer.samplers.len);
+            while (tracking.samplers.items.len < tracking.samplers.capacity) {
+                tracking.samplers.appendAssumeCapacity(sdl.SDL_CreateGPUSampler(device.handle, &.{
+                    .address_mode_u = sdl.SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+                    .address_mode_v = sdl.SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+                    .address_mode_w = sdl.SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+                }) orelse return error.SamplerCreation);
+            }
+        }
+        try tracking.buffers.ensureTotalCapacityPrecise(a, options.buffers -| (slot_count + 1));
+        while (tracking.buffers.items.len < tracking.buffers.capacity) {
+            tracking.buffers.appendAssumeCapacity(try buffer(device, sdl.SDL_GPU_BUFFERUSAGE_VERTEX, @sizeOf(batch.Vertex)));
+        }
+        return tracking;
+    }
+
+    fn addTexture(tracking: *WarmTracking, maybe: ?*sdl.SDL_GPUTexture, target: Target, solid: *sdl.SDL_GPUTexture) void {
+        const texture = maybe orelse return;
+        if (tracking.textures.items.len == tracking.textures.capacity or texture == target.texture or texture == solid) return;
+        if (std.mem.indexOfScalar(*sdl.SDL_GPUTexture, tracking.textures.items, texture) == null)
+            tracking.textures.appendAssumeCapacity(texture);
+    }
+
+    fn deinit(tracking: *WarmTracking, drawer: *Drawer) void {
+        const gpu = drawer.device.handle;
+        for (tracking.textures.items[tracking.borrowed_textures..]) |texture| sdl.SDL_ReleaseGPUTexture(gpu, texture);
+        for (tracking.samplers.items) |sampler| sdl.SDL_ReleaseGPUSampler(gpu, sampler);
+        for (tracking.buffers.items) |handle| sdl.SDL_ReleaseGPUBuffer(gpu, handle);
+        tracking.swapchain_budget.deinit(drawer.device);
+        tracking.textures.deinit(drawer.allocator);
+        tracking.samplers.deinit(drawer.allocator);
+        tracking.buffers.deinit(drawer.allocator);
+        tracking.* = .{};
+    }
+
+    fn waitIdle(device: Device) !void {
+        if (!sdl.SDL_WaitForGPUIdle(device.handle)) return error.GpuWait;
+    }
+
+    fn encode(tracking: WarmTracking, drawer: *const Drawer, cmd: *sdl.SDL_GPUCommandBuffer, target: Target, extra: []const *sdl.SDL_GPUGraphicsPipeline) !void {
+        const pass = sdl.SDL_BeginGPURenderPass(cmd, &.{
+            .texture = target.texture,
+            .load_op = sdl.SDL_GPU_LOADOP_LOAD,
+            .store_op = sdl.SDL_GPU_STOREOP_STORE,
+        }, 1, null) orelse return error.GpuRenderPass;
+        defer sdl.SDL_EndGPURenderPass(pass);
+
+        // SDL 3.4.20 tracks these resources during bind, before any draw or descriptor updates.
+        drawer.pipelines.bindAll(pass);
+        tracking.swapchain_budget.bindAll(pass);
+        const solid = drawer.solid.?.handle;
+        for (drawer.samplers) |sampler|
+            sdl.SDL_BindGPUFragmentSamplers(pass, 0, &.{ .texture = solid, .sampler = sampler }, 1);
+        for (tracking.samplers.items) |sampler|
+            sdl.SDL_BindGPUFragmentSamplers(pass, 0, &.{ .texture = solid, .sampler = sampler }, 1);
+        for (tracking.textures.items) |texture|
+            sdl.SDL_BindGPUFragmentSamplers(pass, 0, &.{ .texture = texture, .sampler = drawer.samplers[0] }, 1);
+
+        sdl.SDL_BindGPUIndexBuffer(pass, &.{ .buffer = drawer.index }, sdl.SDL_GPU_INDEXELEMENTSIZE_32BIT);
+        for (drawer.slots) |slot|
+            sdl.SDL_BindGPUVertexBuffers(pass, 0, &.{ .buffer = slot.vertices }, 1);
+        for (tracking.buffers.items) |handle|
+            sdl.SDL_BindGPUVertexBuffers(pass, 0, &.{ .buffer = handle }, 1);
+        for (extra) |p| sdl.SDL_BindGPUGraphicsPipeline(pass, p);
+    }
 };
 
 const VertexRanges = struct {
@@ -558,10 +677,12 @@ pub const Drawer = struct {
         };
         std.debug.assert(cursor.item == count);
 
+        var tracking = try WarmTracking.init(drawer, options, frame, target);
+        defer tracking.deinit(drawer);
         const depth: usize = if (device.metal) warm_depth_metal else warm_depth_vulkan;
-        var command_storage: [warm_depth_metal]?*sdl.SDL_GPUCommandBuffer = @splat(null);
+        var command_storage: [warm_pool_metal]?*sdl.SDL_GPUCommandBuffer = @splat(null);
         const commands = command_storage[0..depth];
-        defer for (commands) |cmd| if (cmd) |pending| {
+        defer for (command_storage) |cmd| if (cmd) |pending| {
             _ = sdl.SDL_CancelGPUCommandBuffer(pending);
         };
         var fence_storage: [warm_depth_metal]?*sdl.SDL_GPUFence = @splat(null);
@@ -576,6 +697,7 @@ pub const Drawer = struct {
         for (commands, 0..) |*out, i| {
             out.* = try device.command();
             _ = drawer.encodeFrame(out.*.?, &drawer.slots[i % slot_count], target, drawer.pipelines, 0, &ranges, paints.len, uploads);
+            try tracking.encode(drawer, out.*.?, target, options.extra_pipelines);
         }
         drawer.unfenced_submit = true;
         for (commands, fences) |*out, *fence| {
@@ -590,12 +712,22 @@ pub const Drawer = struct {
             sdl.SDL_WaitForGPUFences(gpu, true, fences.ptr, @intCast(fences.len));
         if (!waited) return error.GpuWait;
         drawer.unfenced_submit = false;
-        // The wait also recycles earlier startup copies. Prime the next buffers in the
-        // LIFO pool in case those copies returned with smaller tracking arrays.
-        for (commands, 0..) |*out, i| {
+        // The wait also recycles startup copies. Prime the next buffers in the Vulkan LIFO
+        // pool and the full eight-buffer Metal pool.
+        const recycled = if (device.metal) &command_storage else commands;
+        for (recycled, 0..) |*out, i| {
             out.* = try device.command();
             _ = drawer.encodeFrame(out.*.?, &drawer.slots[i % slot_count], target, drawer.pipelines, 0, &ranges, paints.len, uploads);
+            try tracking.encode(drawer, out.*.?, target, options.extra_pipelines);
         }
+        for (recycled) |*out| {
+            const cmd = out.*.?;
+            if (!sdl.SDL_CancelGPUCommandBuffer(cmd)) return error.GpuCancel;
+            out.* = null;
+        }
+        tracking.deinit(drawer);
+        // Vulkan can allocate while reclaiming the temporary resources' memory regions.
+        if (!device.metal) try WarmTracking.waitIdle(device);
         for (&drawer.arrays) |*array| array.committed = array.count;
         drawer.queued.clearRetainingCapacity();
         drawer.upload_pixels.clearRetainingCapacity();
