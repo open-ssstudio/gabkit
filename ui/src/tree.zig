@@ -1046,7 +1046,7 @@ pub const Tree = struct {
 
     pub fn setPaintTransform(t: *Tree, node_id: Id, transform: PaintTransform) Error!void {
         const id = t.slot(node_id) orelse return error.UnknownNode;
-        if (transform.sx <= 0 or transform.sy <= 0) return error.InvalidValue;
+        if (transform.sx == 0 or transform.sy == 0) return error.InvalidValue;
         inline for (@typeInfo(PaintTransform).@"struct".field_names) |field| {
             if (@FieldType(PaintTransform, field) == f32 and !std.math.isFinite(@field(transform, field))) return error.InvalidValue;
         }

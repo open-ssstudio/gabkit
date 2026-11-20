@@ -21,9 +21,9 @@ pub fn build(b: *std.Build) void {
     });
     if (!b.isRoot()) return;
 
-    const tests = b.step("test", "Run UI format, bake, runtime and importer tests");
+    const tests = b.step("test", "Run UI format, bake, runtime, importer and renderer tests");
+    if (renderer) |render| tests.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = render })).step);
     if (text_engine) |step| tests.dependOn(step);
-    if (renderer) |module| tests.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module })).step);
     tests.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = ui })).step);
     const bake = tool(b, ui, "ui-bake", "tools/bake.zig");
     b.installArtifact(bake);

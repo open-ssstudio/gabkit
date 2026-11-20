@@ -34,7 +34,7 @@ pub const Color = extern struct {
     }
 };
 
-/// Maps unsnapped, node-relative destination vertices (in pixels) to device pixels.
+/// Maps destination vertices (in pixels) to device pixels.
 pub const Affine = struct {
     xx: f32,
     xy: f32,
@@ -42,6 +42,8 @@ pub const Affine = struct {
     yy: f32,
     dx: f32,
     dy: f32,
+    /// Axis-aligned reflection of already snapped vertices.
+    snapped: bool = false,
 
     pub fn point(m: Affine, x: f32, y: f32) [2]f32 {
         return .{ x * m.xx + y * m.xy + m.dx, x * m.yx + y * m.yy + m.dy };
@@ -64,9 +66,10 @@ pub const NineSlice = struct {
     pub fn destinationEdges(q: NineSlice) [2][4]f32 {
         // Keep the same device border width when the local axes stretch by different amounts.
         const stretch = if (q.affine) |m| .{ @sqrt(m.xx * m.xx + m.yx * m.yx), @sqrt(m.xy * m.xy + m.yy * m.yy) } else .{ 1, 1 };
+        const snapped = if (q.affine) |m| m.snapped else true;
         return .{
-            sliceEdges(q.dst.x, q.dst.w, q.dst_border / stretch[0], q.affine == null),
-            sliceEdges(q.dst.y, q.dst.h, q.dst_border / stretch[1], q.affine == null),
+            sliceEdges(q.dst.x, q.dst.w, q.dst_border / stretch[0], snapped),
+            sliceEdges(q.dst.y, q.dst.h, q.dst_border / stretch[1], snapped),
         };
     }
 };

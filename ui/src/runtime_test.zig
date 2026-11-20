@@ -2321,3 +2321,44 @@ test "runtime sprite regions drive intrinsic size and reject unregister while bo
     try testing.expectEqual(id, next_quad.texture);
     try testing.expectEqual(text.Rect{ .x = 5, .y = 7, .w = 4, .h = 3 }, next_quad.src);
 }
+
+test "mirrored clipping and picking follow scroll and both scale signs" {
+    const model: uib.Model = .{
+        .documents = &.{doc("Screen", .screen, 0)},
+        .textures = textures,
+        .nodes = &.{
+            .{ .end = 4, .component = null, .local = .{ .name = "Viewport", .size = px(40, 30), .clip = true } },
+            .{ .end = 4, .component = null, .local = .{ .name = "Content", .size = px(40, 60) } },
+            .{ .end = 4, .component = null, .local = .{ .name = "Clip", .offset = .{ 12, 24 }, .size = px(10, 10), .clip = true } },
+            .{ .end = 4, .component = null, .local = .{ .name = "Sprite", .offset = .{ -2, -1 }, .size = px(5, 5), .sprite = .{ .tex = "art.png" } } },
+        },
+    };
+    var t = try tree.Tree.init(a, model, "Screen", null);
+    defer t.deinit();
+    var cpu = emit.Cache.init(a);
+    defer cpu.deinit();
+    var table = emit.Cache.init(a);
+    defer table.deinit();
+    _ = try layout.ensure(&t, view);
+    try testing.expectError(error.InvalidValue, t.setPaintTransform(2, .{ .sx = 0 }));
+    try testing.expectError(error.InvalidValue, t.setPaintTransform(2, .{ .sy = -std.math.inf(f32) }));
+
+    try t.setPaintTransform(2, .{ .sx = -1, .sy = -1 });
+    try t.setPositionOffset(1, .{ 0, -8 });
+    _ = try layout.ensure(&t, view);
+    const cpu_frame = try cpu.get(&t);
+    const scissor = cpu_frame.list.commands[1].scissor_push;
+    try testing.expectEqual(@as(text.Rect, .{ .x = 12, .y = 16, .w = 10, .h = 10 }), scissor);
+    const sprite = cpu_frame.list.commands[2].quad;
+    try testing.expectEqual(@as([2]f32, .{ 24, 27 }), sprite.affine.?.point(sprite.dst.x, sprite.dst.y));
+    try testing.expectEqual(@as(?tree.Id, 3), hit.hitTest(&t, 20, 24, null));
+    try testing.expectEqual(@as(?tree.Id, 2), hit.hitTest(&t, 13, 17, null));
+    try testing.expect(hit.hitTest(&t, 23, 24, null) != 3);
+
+    const table_frame = try table.getPaint(&t, true);
+    try testing.expectEqual(5, table_frame.list.commands.len);
+    try t.setPositionOffset(1, .{ 0, -40 });
+    _ = try layout.ensure(&t, view);
+    try testing.expect((try cpu.get(&t)).list.commands.len < 5);
+    try testing.expect(hit.hitTest(&t, 20, 24, null) != 3);
+}
