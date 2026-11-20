@@ -8,6 +8,7 @@ pub const crash = @import("src/crash.zig");
 pub const share = @import("src/share.zig");
 pub const app = @import("src/app.zig");
 pub const audio = @import("src/audio.zig");
+pub const image = @import("src/gpu/image.zig");
 pub const gpu = @import("src/gpu/drawer.zig");
 
 pub const shaders = struct {
@@ -21,6 +22,7 @@ test {
     _ = app;
     _ = share;
     _ = gpu;
+    _ = image;
     _ = @import("src/gpu/batch.zig");
     _ = @import("tests/drawer.zig");
     _ = @import("tests/assets.zig");

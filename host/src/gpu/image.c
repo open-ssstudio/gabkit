@@ -1,0 +1,78 @@
+#include <limits.h>
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct {
+    void *context;
+    void *(*alloc)(void *, size_t);
+    void *(*realloc)(void *, void *, size_t);
+    void (*free)(void *, void *);
+} GkImageAllocator;
+
+static _Thread_local const GkImageAllocator *active_allocator;
+
+static unsigned char *inflate_png(const unsigned char *data, int len, uint32_t *raw_len,
+                                  uint32_t width, uint32_t height, int bits_per_pixel, int interlace);
+
+#define STB_IMAGE_STATIC
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_JPEG
+#define STBI_ONLY_PNG
+#define STBI_NO_STDIO
+#define STBI_NO_HDR
+#define STBI_NO_LINEAR
+// The private stb instance has no configuration setters in use and never writes a failure reason.
+#define STBI_NO_THREAD_LOCALS
+#define STBI_NO_FAILURE_STRINGS
+#define STBI_MAX_DIMENSIONS 16384
+#define STBI_MALLOC(size) active_allocator->alloc(active_allocator->context, size)
+#define STBI_REALLOC(ptr, size) active_allocator->realloc(active_allocator->context, ptr, size)
+#define STBI_FREE(ptr) active_allocator->free(active_allocator->context, ptr)
+#include "stb_image.h"
+
+static unsigned char *inflate_png(const unsigned char *data, int len, uint32_t *raw_len,
+                                  uint32_t width, uint32_t height, int bits_per_pixel, int interlace)
+{
+    static const unsigned char x_start[] = {0, 4, 0, 2, 0, 1, 0};
+    static const unsigned char y_start[] = {0, 0, 4, 0, 2, 0, 1};
+    static const unsigned char x_step[] = {8, 8, 4, 4, 2, 2, 1};
+    static const unsigned char y_step[] = {8, 8, 8, 4, 4, 2, 2};
+    uint64_t size = ((uint64_t)width * bits_per_pixel + 7) / 8 * height + height;
+    if (interlace) {
+        size = 0;
+        for (int pass = 0; pass < 7; ++pass) {
+            if (width <= x_start[pass] || height <= y_start[pass]) continue;
+            uint64_t cols = (width - x_start[pass] + x_step[pass] - 1) / x_step[pass];
+            uint64_t rows = (height - y_start[pass] + y_step[pass] - 1) / y_step[pass];
+            size += ((cols * bits_per_pixel + 7) / 8 + 1) * rows;
+        }
+    }
+    // stb, SDL and libpng accept encoders that inflate a few bytes past the image or append data
+    // after the zlib stream, so allow bounded slack. Chunk CRCs, checked before decoding, catch
+    // corruption; the fixed-size buffer keeps a DEFLATE bomb from growing it.
+    uint64_t slack = size < 65536 ? size : 65536;
+    if (size + slack > INT_MAX) return NULL;
+    unsigned char *raw = STBI_MALLOC((size_t)(size + slack));
+    if (raw == NULL) return NULL;
+    stbi__zbuf stream;
+    stream.zbuffer = (unsigned char *)data;
+    stream.zbuffer_end = (unsigned char *)data + len;
+    if (stbi__do_zlib(&stream, (char *)raw, (int)(size + slack), 0, 1) &&
+        stream.zout >= (char *)raw + size) {
+        *raw_len = (uint32_t)(stream.zout - (char *)raw);
+        return raw;
+    }
+    STBI_FREE(raw);
+    return NULL;
+}
+
+__attribute__((visibility("hidden")))
+unsigned char *gk_host_decode_image(const unsigned char *bytes, int len, int *width, int *height,
+                                    const GkImageAllocator *allocator)
+{
+    const GkImageAllocator *previous = active_allocator;
+    active_allocator = allocator;
+    unsigned char *pixels = stbi_load_from_memory(bytes, len, width, height, NULL, STBI_rgb_alpha);
+    active_allocator = previous;
+    return pixels;
+}
