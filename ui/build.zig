@@ -23,6 +23,7 @@ pub fn build(b: *std.Build) void {
 
     const tests = b.step("test", "Run UI format, bake, runtime and importer tests");
     if (text_engine) |step| tests.dependOn(step);
+    if (renderer) |module| tests.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module })).step);
     tests.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = ui })).step);
     const bake = tool(b, ui, "ui-bake", "tools/bake.zig");
     b.installArtifact(bake);
@@ -379,10 +380,15 @@ fn textC(
     if (target.result.os.tag == .ios) m.addSystemIncludePath(darwin_headers);
     m.addCSourceFile(.{
         .file = sources.hb.path(b, if (pack) "harfbuzz-subset.cc" else "harfbuzz.cc"),
-        .flags = &.{
+        .flags = &[_][]const u8{
             "-std=c++17",    "-fno-exceptions", "-fno-rtti",     "-DHB_NO_MMAP", "-DHB_NO_OPEN",
             "-DHB_NO_COLOR", "-DHB_NO_BITMAP",  "-DHB_NO_PAINT", "-DHB_NO_SVG",  "-fvisibility=hidden",
-        },
+        } ++ (if (pack) &[_][]const u8{} else &[_][]const u8{
+            "-Dhb_malloc_impl=gk_ui_hb_malloc",
+            "-Dhb_calloc_impl=gk_ui_hb_calloc",
+            "-Dhb_realloc_impl=gk_ui_hb_realloc",
+            "-Dhb_free_impl=gk_ui_hb_free",
+        }),
     });
     if (!pack) {
         m.addIncludePath(b.path("src/text"));

@@ -12,7 +12,7 @@ pub const max_canvas_size = 16384;
 const max_font_bytes = 128 << 20;
 const max_fallback_attempts = 32;
 const max_coverage_entries = 4096;
-const max_cached_cluster = 64;
+const max_cached_cluster = 8;
 const max_chain_misses = 4096;
 
 fn skipsSystemFallback(cp: u32) bool {
@@ -115,17 +115,13 @@ const MissingGlyph = packed struct(u96) {
 };
 
 const SystemMiss = struct {
-    path: []const u8,
+    path_hash: u64,
     index: u32,
     cp: u32,
 
     fn slot(key: SystemMiss) usize {
         const seed = (@as(u64, key.index) << 32) | key.cp;
-        return @intCast(std.hash.Wyhash.hash(seed, key.path) % max_chain_misses);
-    }
-
-    fn eql(key: SystemMiss, other: SystemMiss) bool {
-        return key.index == other.index and key.cp == other.cp and std.mem.eql(u8, key.path, other.path);
+        return @intCast(std.hash.Wyhash.hash(seed, std.mem.asBytes(&key.path_hash)) % max_chain_misses);
     }
 };
 
@@ -135,20 +131,41 @@ const CoverageKey = struct {
     cps: []const u32,
     chain_only: bool = false,
     emphasis: u2 = 0,
+};
+
+const SavedCoverageKey = struct {
+    style: api.StyleId,
+    language: c.hb_language_t,
+    cps: [max_cached_cluster]u32 = undefined,
+    len: u8,
+    chain_only: bool,
+    emphasis: u2,
+
+    fn init(key: CoverageKey) SavedCoverageKey {
+        var saved: SavedCoverageKey = .{
+            .style = key.style,
+            .language = key.language,
+            .len = @intCast(key.cps.len),
+            .chain_only = key.chain_only,
+            .emphasis = key.emphasis,
+        };
+        @memcpy(saved.cps[0..key.cps.len], key.cps);
+        return saved;
+    }
 
     const Context = struct {
-        pub fn hash(_: @This(), key: CoverageKey) u32 {
+        pub fn hash(_: @This(), key: SavedCoverageKey) u32 {
             var h = std.hash.Wyhash.init(key.style);
             h.update(std.mem.asBytes(&key.language));
             h.update(std.mem.asBytes(&key.chain_only));
             h.update(std.mem.asBytes(&key.emphasis));
-            h.update(std.mem.sliceAsBytes(key.cps));
+            h.update(std.mem.sliceAsBytes(key.cps[0..key.len]));
             return @truncate(h.final());
         }
 
-        pub fn eql(_: @This(), a: CoverageKey, b: CoverageKey, _: usize) bool {
+        pub fn eql(_: @This(), a: SavedCoverageKey, b: SavedCoverageKey, _: usize) bool {
             return a.style == b.style and a.language == b.language and a.chain_only == b.chain_only and a.emphasis == b.emphasis and
-                std.mem.eql(u32, a.cps, b.cps);
+                std.mem.eql(u32, a.cps[0..a.len], b.cps[0..b.len]);
         }
     };
 };
@@ -217,6 +234,7 @@ pub const Fonts = struct {
     arena: std.heap.ArenaAllocator,
     io: Io,
     ft: c.FT_Library,
+    ft_memory: *c.FT_MemoryRec_,
     root: []const u8,
     assets: []const Asset,
     fallback: provider.Provider,
@@ -225,7 +243,7 @@ pub const Fonts = struct {
     bad_faces: std.ArrayList(FaceKey) = .empty,
     styles: std.ArrayList(Resolved) = .empty,
     names: std.StringHashMapUnmanaged(api.StyleId) = .empty,
-    coverage: std.array_hash_map.Custom(CoverageKey, ?FaceId, CoverageKey.Context, true) = .empty,
+    coverage: std.array_hash_map.Custom(SavedCoverageKey, ?FaceId, SavedCoverageKey.Context, true) = .empty,
     coverage_victim: usize = 0,
     chain_misses: []?MissingGlyph = &.{},
     system_misses: []?SystemMiss = &.{},
@@ -234,8 +252,13 @@ pub const Fonts = struct {
 
     pub fn init(a: Allocator, io: Io, root: []const u8, assets: []const Asset, fallback: provider.Provider, defaults: []const provider.File) api.Error!Fonts {
         var ft: c.FT_Library = null;
-        if (c.FT_Init_FreeType(&ft) != 0) return error.FontLoad;
-        errdefer _ = c.FT_Done_FreeType(ft);
+        const memory = try a.create(c.FT_MemoryRec_);
+        errdefer a.destroy(memory);
+        memory.* = @import("native_alloc.zig").ft_memory;
+        if (c.FT_New_Library(memory, &ft) != 0) return error.FontLoad;
+        errdefer _ = c.FT_Done_Library(ft);
+        c.FT_Add_Default_Modules(ft);
+        c.FT_Set_Default_Properties(ft);
         const spread: c_uint = sdf_spread;
         if (c.FT_Property_Set(ft, "bsdf", "spread", &spread) != 0) return error.FontLoad;
         return .{
@@ -243,6 +266,7 @@ pub const Fonts = struct {
             .arena = .init(a),
             .io = io,
             .ft = ft,
+            .ft_memory = memory,
             .root = root,
             .assets = assets,
             .fallback = fallback,
@@ -252,17 +276,16 @@ pub const Fonts = struct {
 
     pub fn deinit(fonts: *Fonts) void {
         for (fonts.faces.items) |face| face.deinit();
-        _ = c.FT_Done_FreeType(fonts.ft);
+        _ = c.FT_Done_Library(fonts.ft);
+        fonts.a.destroy(fonts.ft_memory);
         for (fonts.blobs.items) |*blob| blob.deinit(fonts.a, fonts.io);
         fonts.faces.deinit(fonts.a);
         fonts.bad_faces.deinit(fonts.a);
         fonts.blobs.deinit(fonts.a);
         fonts.styles.deinit(fonts.a);
         fonts.names.deinit(fonts.a);
-        for (fonts.coverage.keys()) |key| fonts.a.free(key.cps);
         fonts.coverage.deinit(fonts.a);
         fonts.a.free(fonts.chain_misses);
-        for (fonts.system_misses) |entry| if (entry) |key| fonts.a.free(key.path);
         fonts.a.free(fonts.system_misses);
         var cmaps = fonts.desktop_cmaps.valueIterator();
         while (cmaps.next()) |entry| if (entry.*) |set| c.hb_set_destroy(set);
@@ -336,6 +359,34 @@ pub const Fonts = struct {
             .mode = if (imported.bitmap) .bitmap else .sdf,
             .effects = .{ .outline = imported.outline },
         });
+    }
+
+    pub fn reserve(fonts: *Fonts, attributed: bool) api.Error!void {
+        try fonts.coverage.ensureTotalCapacity(fonts.a, max_coverage_entries);
+        try fonts.reserveChainMisses();
+        if (fonts.fallback.candidate(0) != null) try fonts.reserveSystemMisses();
+        for (fonts.styles.items) |resolved| {
+            const spec = resolved.style;
+            for (spec.fonts) |file| {
+                const data = fonts.dataFor(file.path, false) catch |err| switch (err) {
+                    error.FontLoad => continue,
+                    else => return err,
+                };
+                try fonts.warmFace(data, file.index, spec, false);
+                if (attributed) {
+                    for (0..4) |emphasis| {
+                        try fonts.warmFace(data, file.index, emphasisStyle(spec, @intCast(emphasis)), true);
+                    }
+                }
+            }
+        }
+    }
+
+    fn warmFace(fonts: *Fonts, data: u32, index: u32, spec: Style, paint_synthesis: bool) api.Error!void {
+        _ = fonts.openFace(data, index, spec, paint_synthesis) catch |err| switch (err) {
+            error.FontLoad => return,
+            else => return err,
+        };
     }
 
     fn loadData(fonts: *Fonts, file: []const u8, system: bool) api.Error!u32 {
@@ -533,20 +584,21 @@ pub const Fonts = struct {
     }
 
     fn findCoverage(fonts: *Fonts, key: CoverageKey) api.Error!?FaceId {
-        if (fonts.coverage.get(key)) |cached| return cached;
+        const saved: ?SavedCoverageKey = if (key.cps.len <= max_cached_cluster) .init(key) else null;
+        if (saved) |small| {
+            if (fonts.coverage.get(small)) |cached| return cached;
+        }
         const spec = fonts.styles.items[key.style].style;
         const face = if (key.emphasis != 0) try fonts.searchEmphasis(spec, key) else try fonts.searchCoverage(spec, key);
-        if (key.cps.len > max_cached_cluster) return face;
-        if (fonts.coverage.count() < max_coverage_entries) try fonts.coverage.ensureUnusedCapacity(fonts.a, 1);
-        var saved = key;
-        saved.cps = try fonts.a.dupe(u32, key.cps);
-        if (fonts.coverage.count() == max_coverage_entries) {
-            const victim = fonts.coverage.keys()[fonts.coverage_victim];
-            fonts.coverage.swapRemoveAt(fonts.coverage_victim);
-            fonts.a.free(victim.cps);
-            fonts.coverage_victim = (fonts.coverage_victim + 1) % max_coverage_entries;
+        if (saved) |small| {
+            if (fonts.coverage.count() < max_coverage_entries) {
+                try fonts.coverage.ensureUnusedCapacity(fonts.a, 1);
+            } else {
+                fonts.coverage.swapRemoveAt(fonts.coverage_victim);
+                fonts.coverage_victim = (fonts.coverage_victim + 1) % max_coverage_entries;
+            }
+            fonts.coverage.putAssumeCapacityNoClobber(small, face);
         }
-        fonts.coverage.putAssumeCapacityNoClobber(saved, face);
         return face;
     }
 
@@ -645,10 +697,15 @@ pub const Fonts = struct {
             @as(u2, @intFromBool(emphasis & 2 != 0 and face.real_italic));
     }
 
-    fn searchEmphasis(fonts: *Fonts, base: Style, key: CoverageKey) api.Error!?FaceId {
+    fn emphasisStyle(base: Style, emphasis: u2) Style {
         var spec = base;
-        if (key.emphasis & 1 != 0) spec.weight = @max(700, spec.weight);
-        if (key.emphasis & 2 != 0) spec.italic = true;
+        if (emphasis & 1 != 0) spec.weight = @max(700, spec.weight);
+        if (emphasis & 2 != 0) spec.italic = true;
+        return spec;
+    }
+
+    fn searchEmphasis(fonts: *Fonts, base: Style, key: CoverageKey) api.Error!?FaceId {
+        const spec = emphasisStyle(base, key.emphasis);
         var best: ?FaceId = null;
         var best_score: u2 = 0;
         for (spec.fonts) |file| {
@@ -664,11 +721,12 @@ pub const Fonts = struct {
     }
 
     fn tryCoverage(fonts: *Fonts, file: provider.File, spec: Style, system: bool, cps: []const u32, paint_synthesis: bool) api.Error!?FaceId {
+        const path_hash = if (system) std.hash.Wyhash.hash(0, file.path) else 0;
         if (system and fonts.system_misses.len != 0) {
             for (cps) |cp| {
-                const key: SystemMiss = .{ .path = file.path, .index = file.index, .cp = cp };
+                const key: SystemMiss = .{ .path_hash = path_hash, .index = file.index, .cp = cp };
                 if (fonts.system_misses[key.slot()]) |cached| {
-                    if (key.eql(cached)) return null;
+                    if (std.meta.eql(key, cached)) return null;
                 }
             }
         }
@@ -697,24 +755,27 @@ pub const Fonts = struct {
             blob.deinit(fonts.a, fonts.io);
         }
         if (system) {
-            if (fonts.system_misses.len == 0) {
-                fonts.system_misses = try fonts.a.alloc(?SystemMiss, max_chain_misses);
-                @memset(fonts.system_misses, null);
-            }
-            const key: SystemMiss = .{ .path = file.path, .index = file.index, .cp = missing };
-            const slot = &fonts.system_misses[key.slot()];
-            const path = try fonts.a.dupe(u8, key.path);
-            if (slot.*) |previous| fonts.a.free(previous.path);
-            slot.* = .{ .path = path, .index = key.index, .cp = key.cp };
+            try fonts.reserveSystemMisses();
+            const key: SystemMiss = .{ .path_hash = path_hash, .index = file.index, .cp = missing };
+            fonts.system_misses[key.slot()] = key;
         } else {
-            if (fonts.chain_misses.len == 0) {
-                fonts.chain_misses = try fonts.a.alloc(?MissingGlyph, max_chain_misses);
-                @memset(fonts.chain_misses, null);
-            }
+            try fonts.reserveChainMisses();
             const key: MissingGlyph = .{ .data = data, .index = file.index, .cp = missing };
             fonts.chain_misses[key.slot()] = key;
         }
         return null;
+    }
+
+    fn reserveChainMisses(fonts: *Fonts) api.Error!void {
+        if (fonts.chain_misses.len != 0) return;
+        fonts.chain_misses = try fonts.a.alloc(?MissingGlyph, max_chain_misses);
+        @memset(fonts.chain_misses, null);
+    }
+
+    fn reserveSystemMisses(fonts: *Fonts) api.Error!void {
+        if (fonts.system_misses.len != 0) return;
+        fonts.system_misses = try fonts.a.alloc(?SystemMiss, max_chain_misses);
+        @memset(fonts.system_misses, null);
     }
 };
 

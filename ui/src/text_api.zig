@@ -42,6 +42,8 @@ pub const Request = struct {
     /// Reduce the base em and all rich sizes to fit this canvas width. Requires wrap = .none.
     /// Alignment and line truncation still use max_width.
     shrink: ?Shrink = null,
+    /// Allow this request to use a layout slot reserved for changing labels.
+    use_reserved_layout: bool = false,
 };
 
 pub const Shrink = struct {

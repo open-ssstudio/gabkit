@@ -93,6 +93,7 @@ pub const Node = struct {
     cmd_self_end: u32 = 0,
     cmd_end: u32 = 0,
     style: ?text.StyleId = null,
+    reserved_text: bool = false,
     text_cache: [2]?TextEntry = .{ null, null },
     text_args: ?*TextArgs = null,
     owned_strings: [4]std.ArrayList(u8) = @splat(.empty),
@@ -500,9 +501,11 @@ pub const Tree = struct {
         for (template.nodes, t.nodes[root..][0..template.nodes.len]) |base, *node| {
             const strings = node.owned_strings;
             const args = node.text_args;
+            const reserved_text = node.reserved_text;
             node.* = base;
             node.owned_strings = strings;
             node.text_args = args;
+            node.reserved_text = reserved_text;
             if (args) |storage| storage.table = @splat(null);
             node.generation = generation;
             node.item_root = root;
@@ -616,6 +619,41 @@ pub const Tree = struct {
         return id;
     }
 
+    /// Update a registered texture's metadata, keeping its ID and all node bindings.
+    /// The host replaces the borrowed handle at this ID before drawing.
+    pub fn replaceTexture(t: *Tree, id: draw.TextureId, width: u32, height: u32, region: ?[4]u32) TextureRegistryError!void {
+        if (id < t.model.textures.len) return error.UnknownTexture;
+        const index = id - t.model.textures.len;
+        if (index >= t.runtime_textures.items.len) return error.UnknownTexture;
+        const texture = if (t.runtime_textures.items[index]) |*entry| entry else return error.UnknownTexture;
+        const bounds = region orelse [4]u32{ 0, 0, width, height };
+        if (bounds[2] == 0 or bounds[3] == 0 or schema.textureIssue(width, height, bounds, 0) != null)
+            return error.InvalidTexture;
+        for (t.nodes, 0..) |node, i| {
+            if (node.texture != id or (i >= t.static_count and node.item_root == null)) continue;
+            const subregion = schema.property(node.p, .region).?.region;
+            const border = if (node.p.nine) |nine| nine.border else 0;
+            if (schema.textureIssue(bounds[2], bounds[3], subregion, border) != null) return error.InvalidTexture;
+        }
+        const width_changed = texture.bounds[2] != bounds[2];
+        const height_changed = texture.bounds[3] != bounds[3];
+        texture.bounds = bounds;
+        for (t.nodes, 0..) |node, i| {
+            if (node.texture != id or (i >= t.static_count and node.item_root == null)) continue;
+            const node_index: Index = @intCast(i);
+            t.markPaint(node_index);
+            const size = node.p.size;
+            const extent_changed = (width_changed and size.w.usesTexture()) or (height_changed and size.h.usesTexture()) or
+                ((width_changed or height_changed) and (size.w == .texture_aspect or size.h == .texture_aspect));
+            if (extent_changed and schema.property(node.p, .region).?.region == null) t.markLayout(node_index);
+        }
+        t.revision +%= 1;
+    }
+
+    pub fn replaceTextureNamed(t: *Tree, name: []const u8, width: u32, height: u32, region: ?[4]u32) TextureRegistryError!void {
+        try t.replaceTexture(findTexture(t.model, t.runtime_textures.items, name) orelse return error.UnknownTexture, width, height, region);
+    }
+
     /// Number of slots required for a host texture table, including vacant runtime IDs.
     pub fn textureTableLen(t: *const Tree) usize {
         return t.model.textures.len + t.runtime_textures.items.len;
@@ -718,6 +756,71 @@ pub const Tree = struct {
             }
             t.commit(id, old, new);
         }
+    }
+
+    /// Reserve the larger of the node's UTF-8 strings, localization keys and encoded rich records.
+    /// Pass an argument byte budget to also reserve storage for setTextArgs.
+    pub fn reserveTextFor(t: *Tree, node_id: Id, storage_bytes: usize, argument_bytes: ?usize) Error!void {
+        const id = t.slot(node_id) orelse return error.UnknownNode;
+        const n = &t.nodes[id];
+        const style = n.p.text orelse return error.InvalidProperty;
+        const buffer = &n.owned_strings[0];
+        if (storage_bytes > buffer.capacity) {
+            const bytes = switch (style.str) {
+                .literal, .key => |bytes| bytes,
+                .baked_rich => |b| b.wire,
+                .rich, .rich_key => unreachable,
+            };
+            const owned = bytes.ptr == buffer.items.ptr;
+            try buffer.ensureTotalCapacityPrecise(t.a, storage_bytes);
+            if (owned) {
+                n.p.text.?.str = switch (style.str) {
+                    .literal => .{ .literal = buffer.items },
+                    .key => .{ .key = buffer.items },
+                    .baked_rich => |b| .{ .baked_rich = .{ .key = b.key, .wire = buffer.items } },
+                    .rich, .rich_key => unreachable,
+                };
+                if (style.str == .baked_rich) {
+                    t.invalidateText(n);
+                    t.markInk(id);
+                    t.markPaint(id);
+                    if (n.p.size.w == .fit or n.p.size.h == .fit) t.markLayout(id);
+                    t.revision +%= 1;
+                }
+            }
+        }
+        if (argument_bytes) |size| {
+            const args = n.text_args orelse blk: {
+                const storage = try t.a.create(Node.TextArgs);
+                storage.* = .{};
+                break :blk storage;
+            };
+            errdefer if (n.text_args == null) t.a.destroy(args);
+            var offsets: [args.table.len]usize = @splat(0);
+            for (args.table, &offsets) |entry, *offset| {
+                if (entry) |bytes| offset.* = @intFromPtr(bytes.ptr) - @intFromPtr(args.bytes.items.ptr);
+            }
+            try args.bytes.ensureTotalCapacityPrecise(t.a, size);
+            for (&args.table, offsets) |*entry, offset| {
+                if (entry.*) |bytes| entry.* = args.bytes.items[offset..][0..bytes.len];
+            }
+            n.text_args = args;
+        }
+        if (!n.reserved_text) {
+            n.reserved_text = true;
+            t.invalidateText(n);
+            t.markInk(id);
+            t.markPaint(id);
+            if (n.p.size.w == .fit or n.p.size.h == .fit) t.markLayout(id);
+            t.revision +%= 1;
+        }
+    }
+
+    /// Reserve shared rich encoding, decoding and substitution buffers.
+    pub fn reserveRichText(t: *Tree, wire_bytes: usize, cap: text.rich.Capacity) Error!void {
+        try t.rich_wire_scratch.ensureTotalCapacityPrecise(t.a, wire_bytes);
+        _ = try t.rich_decode.buffers(t.a, cap, false);
+        _ = try t.rich_substitute.buffers(t.a, cap, true);
     }
 
     pub fn setRich(t: *Tree, node_id: Id, value: text.rich.Attributed) Error!void {
@@ -1085,6 +1188,7 @@ pub const Tree = struct {
             .lang = t.language,
             .direction = if (t.view) |view| view.textDirection() else null,
             .rich = attrs,
+            .use_reserved_layout = n.reserved_text,
         });
         return .{ .width = width, .layout = result };
     }
