@@ -123,12 +123,18 @@ before trimming and repacking. The tests use handwritten descriptors and generat
 
 Load the blob once at scope load. Its immutable bytes must be four-byte aligned and outlive the
 `SpriteSet`, which borrows its tables without allocation. When embedding, declare an aligned
-constant such as `const blob align(4) = @embedFile("bulldog_blob").*;`. Load each PNG during scope
-load and retain its texture handle in page order. With the SDL host, use
-`host.image.decodeCpu` and `drawer.loadRgba`, or `drawer.loadImage`. The stored RGB bytes already
-encode the alpha mode. Select `.premultiplied_alpha` or `.straight_alpha` to match the page,
-and premultiply tint RGB for premultiplied blending. The default extrusion is for level-zero
-bilinear sampling. Lower mip levels need larger gutters or independent textures.
+constant such as `const blob align(4) = @embedFile("bulldog_blob").*;`. At scope load, pass the baked
+PNG bytes in numbered page order to `drawer.loadSpriteSet(set, pages, .{})`. The SDL host checks the
+page count and decoded dimensions against the blob and uploads one
+[texture array](host.md#drawing-and-uploads). Use the same `gk_anim` module instance for the host,
+the game, and the generated set bindings. If your build uses different dependency options, wire
+the game and a module rooted at `bulldog.zig_module.root_source_file` to
+`host_module.import_table.get("gk_anim").?`, as the horde build does.
+
+Retain the array handle for the scope and release it once with `drawer.releaseTexture(atlas)`. The stored RGB
+bytes already encode the alpha mode. Select `.premultiplied_alpha` or `.straight_alpha` to match the
+page, and premultiply tint RGB for premultiplied blending. The default extrusion is for level-zero
+bilinear sampling. Lower mip levels need larger gutters.
 
 ```zig
 const Bulldog = @import("bulldog");
@@ -141,7 +147,8 @@ var events: anim.EventSink = .{ .buffer = &event_buffer };
 player.step(set, dt_ms, &events);
 if (player.frame(set)) |region| {
     const q = set.quad(region, .{ .x = enemy_x, .y = feet_y, .flip_x = facing_left });
-    // Transform q.src and q.dst into gpu.Sprite rects and bind textures[q.page].
+    // Use atlas as gpu.Sprite.texture and q.page as gpu.Sprite.layer.
+    // Copy q.src and q.dst into gpu.Sprite rects.
 }
 ```
 
@@ -167,5 +174,5 @@ caller-owned scratch index per input index and preserves ties.
 `quad` anchors the untrimmed source pivot at the requested point and positions the tight rectangle
 with its original trim offset. A horizontal flip mirrors the destination around the anchor and
 returns a reversed source interval (right-edge X and negative width). Keep the source width signed
-when constructing `gpu.World.sprite` commands. Submit sprites in draw order. How many batches the
-drawer can make depends on page bindings and pipeline state in that order.
+when constructing `gpu.World.sprite` commands. Submit sprites in draw order. Page changes within the
+same array share a batch when the sampler, pipeline, and other draw state match.

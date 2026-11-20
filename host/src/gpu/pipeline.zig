@@ -19,48 +19,58 @@ fn shader(device: device_api.Device, files: [2][]const u8, stage: sdl.SDL_GPUSha
     }) orelse error.ShaderCreation;
 }
 
+const sprite_blends = std.enums.values(batch.SpritePipeline);
+const straight_slot = sprite_blends.len;
+
 pub const Set = struct {
-    sprite: [std.enums.values(batch.SpritePipeline).len]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
-    straight_sprite: ?*sdl.SDL_GPUGraphicsPipeline = null,
+    sprites: [2][sprite_blends.len + 1]?*sdl.SDL_GPUGraphicsPipeline = @splat(@splat(null)),
     glyph: ?*sdl.SDL_GPUGraphicsPipeline = null,
 
     pub fn init(device: device_api.Device, format: sdl.SDL_GPUTextureFormat) !Set {
         const vs = try shader(device, .{ host.shaders.vertex[0], host.shaders.vertex[1] }, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
         defer sdl.SDL_ReleaseGPUShader(device.handle, vs);
-        const fs = try shader(device, .{ host.shaders.sprite[0], host.shaders.sprite[1] }, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0, 0);
-        defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
-        const raw = try shader(device, .{ host.shaders.sprite_straight[0], host.shaders.sprite_straight[1] }, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0, 0);
-        defer sdl.SDL_ReleaseGPUShader(device.handle, raw);
         const glyph = try shader(device, .{ host.shaders.glyph[0], host.shaders.glyph[1] }, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0, 0);
         defer sdl.SDL_ReleaseGPUShader(device.handle, glyph);
 
         var set: Set = .{};
         errdefer set.deinit(device);
-        for (std.enums.values(batch.SpritePipeline)) |blend| {
-            set.sprite[@backingInt(blend)] = try create(device, vs, if (blend == .alpha) fs else raw, format, blendState(blend));
-        }
         const straight = over(sdl.SDL_GPU_BLENDFACTOR_SRC_ALPHA);
-        set.straight_sprite = try create(device, vs, raw, format, straight);
+        for (
+            &set.sprites,
+            [_][2][]const u8{ host.shaders.sprite, host.shaders.sprite_array },
+            [_][2][]const u8{ host.shaders.sprite_straight, host.shaders.sprite_straight_array },
+        ) |*sprites, shared_files, straight_files| {
+            const fs = try shader(device, shared_files, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0, 0);
+            defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
+            const raw = try shader(device, straight_files, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0, 0);
+            defer sdl.SDL_ReleaseGPUShader(device.handle, raw);
+            for (sprite_blends) |blend| {
+                sprites[@backingInt(blend)] = try create(device, vs, if (blend == .alpha) fs else raw, format, blendState(blend));
+            }
+            sprites[straight_slot] = try create(device, vs, raw, format, straight);
+        }
         set.glyph = try create(device, vs, glyph, format, straight);
         return set;
     }
 
     pub fn deinit(set: Set, device: device_api.Device) void {
-        for (set.sprite) |p| if (p) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
-        if (set.straight_sprite) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
+        for (set.sprites) |sprites| {
+            for (sprites) |p| if (p) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
+        }
         if (set.glyph) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
     }
 
     pub fn bindAll(set: Set, pass: *sdl.SDL_GPURenderPass) void {
-        for (set.sprite) |p| if (p) |handle| sdl.SDL_BindGPUGraphicsPipeline(pass, handle);
-        if (set.straight_sprite) |handle| sdl.SDL_BindGPUGraphicsPipeline(pass, handle);
+        for (set.sprites) |sprites| {
+            for (sprites) |p| if (p) |handle| sdl.SDL_BindGPUGraphicsPipeline(pass, handle);
+        }
         if (set.glyph) |handle| sdl.SDL_BindGPUGraphicsPipeline(pass, handle);
     }
 
     pub fn forRun(set: Set, run: batch.Run) *sdl.SDL_GPUGraphicsPipeline {
         return switch (run.sample) {
             .glyph_linear, .glyph_point => set.glyph.?,
-            .sprite_linear, .sprite_point, .sprite_mip_point, .sprite_mip_linear => if (run.straight_only) set.straight_sprite.? else set.sprite[@backingInt(run.sprite_pipeline)].?,
+            .sprite_linear, .sprite_point, .sprite_mip_point, .sprite_mip_linear => set.sprites[@intFromBool(run.array)][if (run.straight_only) straight_slot else @backingInt(run.sprite_pipeline)].?,
         };
     }
 };

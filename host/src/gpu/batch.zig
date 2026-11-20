@@ -10,6 +10,8 @@ pub const Texture = struct {
     height: u32,
     owner: ?*sdl.SDL_GPUDevice = null,
     mips: bool = false,
+    /// Zero for a regular 2D texture, otherwise the number of array layers.
+    layers: u32 = 0,
 };
 
 pub const Blend = enum {
@@ -29,6 +31,7 @@ pub const Filter = enum { point, linear };
 
 pub const Sprite = struct {
     texture: Texture,
+    layer: u16 = 0,
     src: Rect,
     dst: Rect,
     tint: draw.Color,
@@ -141,6 +144,7 @@ pub const MovingClip = struct {
 pub const Run = struct {
     texture: *sdl.SDL_GPUTexture,
     owner: ?*sdl.SDL_GPUDevice,
+    array: bool,
     sample: Sample,
     sprite_pipeline: SpritePipeline,
     straight_only: bool,
@@ -249,7 +253,8 @@ pub const Batch = struct {
                     .premultiplied_alpha => 0,
                     else => if (s.premultiplied_input) 4 else 0,
                 };
-                // Sprite fragments reuse the glyph outline varying for flash.
+                // Sprites reuse the glyph weight cutoff for the layer and outline for flash.
+                style.mode[2] = @floatFromInt(s.layer);
                 style.outline = if (s.flash.a == 0) @splat(0) else .{
                     @as(f32, @floatFromInt(s.flash.r)) / 255,
                     @as(f32, @floatFromInt(s.flash.g)) / 255,
@@ -299,9 +304,10 @@ pub const Batch = struct {
 
     fn nextRun(batch: *Batch, texture: Texture, sample: Sample, sprite_pipeline: SpritePipeline, straight: bool, clip: Clip, moving_clip: u32) *Run {
         const local = batch.used % batch.chunk_vertices;
+        const array = texture.layers != 0;
         if (local != 0 and batch.run_count != batch.first_run) {
             const last = &batch.runs[batch.run_count - 1];
-            if (last.texture == texture.handle and last.owner == texture.owner and last.sample == sample and last.sprite_pipeline == sprite_pipeline and last.moving_clip == moving_clip and std.meta.eql(last.clip, clip)) {
+            if (last.texture == texture.handle and last.owner == texture.owner and last.array == array and last.sample == sample and last.sprite_pipeline == sprite_pipeline and last.moving_clip == moving_clip and std.meta.eql(last.clip, clip)) {
                 // A mixed run keeps its draw boundary and uses shader premultiplication.
                 if (last.paint_slot != batch.paint_slot) last.paint_slot = 0;
                 last.straight_only = last.straight_only and straight;
@@ -310,7 +316,7 @@ pub const Batch = struct {
         }
         const run = &batch.runs[batch.run_count];
         batch.run_count += 1;
-        run.* = .{ .texture = texture.handle, .owner = texture.owner, .sample = sample, .sprite_pipeline = sprite_pipeline, .straight_only = straight, .clip = clip, .moving_clip = moving_clip, .paint_slot = batch.paint_slot, .first = @intCast(local / 4 * 6), .base_vertex = @intCast(batch.used - local) };
+        run.* = .{ .texture = texture.handle, .owner = texture.owner, .array = array, .sample = sample, .sprite_pipeline = sprite_pipeline, .straight_only = straight, .clip = clip, .moving_clip = moving_clip, .paint_slot = batch.paint_slot, .first = @intCast(local / 4 * 6), .base_vertex = @intCast(batch.used - local) };
         return run;
     }
 

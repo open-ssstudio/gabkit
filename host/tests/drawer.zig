@@ -203,6 +203,7 @@ test "renderer retries owned uploads and redraws changing UI without warm alloca
     try checkOffscreenTexture(device, &target);
     try checkOffscreenAlpha(&drawer, &target);
     try checkManyWorldSprites(device, &target);
+    try checkSpriteArray(device);
     try checkPaintLayers(&drawer, &target, &drawer_counts);
     try checkMovingScissor(&drawer, &target);
     try checkMirroredSprite(&drawer, &target);
@@ -262,6 +263,79 @@ fn checkSpriteFlash(drawer: *gpu.Drawer, target: *gpu.Offscreen) !void {
         }
     }
     try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, pixels[cases.len * 4 ..][0..4]);
+}
+
+fn checkSpriteArray(device: gpu.Device) !void {
+    const red = [4]u8{ 255, 0, 0, 255 };
+    const green = [4]u8{ 0, 255, 0, 255 };
+    const blue = [4]u8{ 0, 0, 255, 255 };
+    const clear = [4]u8{ 0, 0, 0, 0 };
+    const width = 4;
+    var counter = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var drawer = try gpu.Drawer.init(counter.allocator(), device, .{});
+    defer drawer.deinit();
+    var target = try gpu.Offscreen.init(device, width, 1);
+    defer target.deinit();
+    const red_pixels: [16][4]u8 = @splat(red);
+    var green_pixels: [17][4]u8 = @splat(green);
+    green_pixels[8] = clear;
+    const blue_pixels: [4][4]u8 = @splat(blue);
+    const pages: []const gpu.RgbaPage = &.{
+        .{ .pixels = std.mem.asBytes(&red_pixels), .width = 8, .height = 2, .pitch = 32 },
+        .{ .pixels = std.mem.asBytes(&green_pixels), .width = 8, .height = 2, .pitch = 36 },
+        .{ .pixels = std.mem.asBytes(&blue_pixels), .width = 4, .height = 1, .pitch = 16 },
+    };
+    drawer.device.max_array_layers = 2;
+    try std.testing.expectError(error.TextureArrayCapacity, drawer.loadRgbaArray(pages, .{}));
+    drawer.device.max_array_layers = device.max_array_layers;
+    try std.testing.expectError(error.InvalidTextureSize, drawer.loadRgbaArray(&.{}, .{}));
+    const texture = try drawer.loadRgbaArray(pages, .{ .mips = true });
+    defer drawer.releaseTexture(texture);
+    try std.testing.expectEqual(@as(u32, 3), texture.layers);
+    try std.testing.expect(texture.mips);
+
+    var world: [width]gpu.World = undefined;
+    const layers = [_]u16{ 2, 0, 1, 2 };
+    for (&world, layers, 0..) |*command, layer, i| {
+        command.* = .{ .sprite = .{
+            .texture = texture,
+            .layer = layer,
+            .src = switch (i) {
+                0 => .{ .x = 0, .y = 0, .w = 1, .h = 1 },
+                3 => .{ .x = 7, .y = 1, .w = 1, .h = 1 },
+                else => .{ .x = 0, .y = 0, .w = 8, .h = 2 },
+            },
+            .dst = .{ .x = @floatFromInt(i), .y = 0, .w = 1, .h = 1 },
+            .tint = .white,
+            .blend = .premultiplied_alpha,
+            .filter = .point,
+        } };
+    }
+    const frame: gpu.Frame = .{ .layers = &.{.{ .world = &world }}, .clear = .{ .r = 0, .g = 0, .b = 0, .a = 0 } };
+    try drawer.warm(.{ .target = target, .frame = frame });
+    const bytes = counter.allocated_bytes;
+    const sdl_calls = Memory.calls.load(.monotonic);
+    for (0..8) |_| {
+        const stats = try drawer.render(target, frame);
+        try std.testing.expectEqual(@as(usize, 1), stats.draws);
+        try drawer.wait();
+    }
+    try std.testing.expectEqual(bytes, counter.allocated_bytes);
+    try std.testing.expectEqual(sdl_calls, Memory.calls.load(.monotonic));
+
+    var pixels: [width * 4]u8 = undefined;
+    const expected = blue ++ red ++ green ++ clear;
+    try target.readRgba(&pixels);
+    try std.testing.expectEqualSlices(u8, &expected, &pixels);
+    for (&world) |*command| {
+        command.sprite.blend = .straight_alpha;
+        command.sprite.filter = .linear;
+    }
+    try std.testing.expectEqual(@as(usize, 1), (try drawer.render(target, frame)).draws);
+    try target.readRgba(&pixels);
+    try std.testing.expectEqualSlices(u8, &expected, &pixels);
+    world[0].sprite.layer = 3;
+    try std.testing.expectError(error.InvalidTextureLayer, drawer.render(target, frame));
 }
 
 fn checkManyWorldSprites(device: gpu.Device, small_target: *gpu.Offscreen) !void {

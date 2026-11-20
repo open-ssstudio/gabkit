@@ -138,9 +138,9 @@ pub fn build(b: *std.Build) void {
     const art_dir = gen_run.addOutputDirectoryArg2("horde-art", .{});
 
     const gabkit_dep = b.dependency("gabkit", .{ .target = target, .optimize = optimize });
-    const horde_set = gabkit_build.addSpriteSet(b, gabkit_dep, .{ .name = "horde", .source = art_dir });
+    const horde_set = gabkit_build.addSpriteSet(b, gabkit_dep, .{ .name = "horde", .source = art_dir, .page_size = 384, .page_count = 3 });
 
-    const horde = addHorde(b, native, gabkit_dep, horde_set);
+    const horde = addHorde(b, native, horde_set);
     b.installArtifact(horde);
     const horde_run = b.addRunArtifact(horde);
     horde_run.addPassthruArgs();
@@ -150,7 +150,7 @@ pub fn build(b: *std.Build) void {
     horde_step.dependOn(&horde_run.step);
 
     // The check only needs the debug modules `zig build test` already compiles.
-    const horde_check = b.addRunArtifact(addHorde(b, debug, gabkit_dep, horde_set));
+    const horde_check = b.addRunArtifact(addHorde(b, debug, horde_set));
     horde_check.addArg("--check");
     horde_check.stdio = .inherit;
     horde_check.setCwd(b.path(".."));
@@ -398,6 +398,7 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
             .{ .name = "gk_ui", .module = ui.module("gk_ui") },
             .{ .name = "gk_ui_text", .module = ui.module("gk_ui_text") },
             .{ .name = "gk_hash", .module = gabkit.module("gk_hash") },
+            .{ .name = "gk_anim", .module = gabkit.module("gk_anim") },
             .{ .name = "gk_ui_policy", .module = gabkit.module("gk_ui_policy") },
         },
     });
@@ -474,15 +475,23 @@ pub fn addMobileApp(b: *std.Build, host: *std.Build.Module, game: *std.Build.Mod
 fn addHorde(
     b: *std.Build,
     m: Modules,
-    gabkit: *std.Build.Dependency,
     set: gabkit_build.BakedSpriteSet,
 ) *std.Build.Step.Compile {
     const horde = executable(b, m, "horde", "tools/horde.zig");
+    const anim = m.host.import_table.get("gk_anim").?;
     horde.root_module.addImport("gk_rng", m.rng);
-    horde.root_module.addImport("gk_anim", gabkit.module("gk_anim"));
-    horde.root_module.addImport("horde_set", set.zig_module);
+    horde.root_module.addImport("gk_anim", anim);
+    horde.root_module.addImport("horde_set", b.createModule(.{
+        .root_source_file = set.zig_module.root_source_file,
+        .imports = &.{.{ .name = "gk_anim", .module = anim }},
+    }));
     horde.root_module.addAnonymousImport("horde_blob", .{ .root_source_file = set.blob });
-    horde.root_module.addAnonymousImport("horde_page_0", .{ .root_source_file = set.pages[0] });
+    for (set.pages, 0..) |page, i| {
+        horde.root_module.addAnonymousImport(b.fmt("horde_page_{d}", .{i}), .{ .root_source_file = page });
+    }
+    const options = b.addOptions();
+    options.addOption(usize, "page_count", set.pages.len);
+    horde.root_module.addOptions("horde_options", options);
     return horde;
 }
 

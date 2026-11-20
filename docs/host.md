@@ -260,6 +260,16 @@ CMYK and 12-bit JPEGs return `UnsupportedImage`, as do unknown signatures. Recog
 fail to decode return `ImageDecode` through `loadImage`. Register the uploaded texture's dimensions
 and handle with the runtime UI texture registry and renderer to use it in a sprite.
 
+Use `Drawer.loadImageArray(pages, options)` for encoded PNG or JPEG pages decoded by
+`host.image.decodeCpu`, or `Drawer.loadRgbaArray(pages, options)` for raw RGBA8 pages with their row
+pitches. Pages become zero-based layers in input order. Layers take the largest width and height
+in the array, with transparent black padding to the right and below smaller pages. Keep source
+rectangles in page pixels. Set `Sprite.layer` to select a page. Regular 2D textures and UI texture
+commands use layer zero. An array over the device's layer limit returns `error.TextureArrayCapacity`,
+and submitting an out-of-range layer returns `error.InvalidTextureLayer`. Release the array once
+with `Drawer.releaseTexture`. For baked animation sets, see
+[`Drawer.loadSpriteSet`](anim.md#load-step-and-draw).
+
 JPEG reduces packaged size. A decoded 1080 × 2340 RGBA8 texture still uses about 10 MB of GPU
 memory before mipmaps. ASTC or ETC2 compressed textures could reduce GPU memory in a later change.
 
@@ -268,9 +278,9 @@ World textures can opt into mipmaps with
 level zero and generates the remaining levels in the same GPU submission. World sprites keep their
 point or linear filter within a level and interpolate linearly between levels. UI commands sample
 level zero, including when they share a texture with a world sprite. The same `.mips` option is
-available through `loadImage` and `loadJpeg`. Mipmapped sprite-sheet regions can bleed into adjacent
-cells at lower levels. Pad each cell or use a separate texture per sprite. Any future path that
-re-uploads level zero must regenerate the mip levels.
+available through the encoded-image and array loaders. Each layer gets its own mip chain. Regions
+can bleed into adjacent cells or into the padding of their own layer at lower levels. Pad each cell
+for the intended minification. Re-uploading level zero requires regenerating the mip levels.
 
 On Android, the SDL GPU path uses Vulkan 1.1 on Mali, including devices that also expose GLES.
 Mip generation uses linear blits on RGBA8 UNORM and requires source blit, destination blit, and
@@ -302,8 +312,8 @@ Replacement writes source coverage alpha. Reverse subtraction and channel-only w
 destination alpha.
 
 For many animated sprites, submit the world commands in paint order, for example sorted by
-increasing ground-contact y with a stable tie-breaker. Use one atlas texture page and one sampler
-per draw scope. Source rectangles, tint, flash, snapping, scale and rotation can vary within a
+increasing ground-contact y with a stable tie-breaker. Use one atlas array and one sampler
+per draw scope. Layer, source rectangles, tint, flash, snapping, scale and rotation can vary within a
 draw. The four common blend modes can share a draw. Changing to or between replacement, reverse
 subtraction and channel-only writes splits the draw. Texture changes, clip changes, passes and
 index chunk boundaries also split runs.
@@ -391,8 +401,9 @@ the next frame recovers. The cache holds one window: a drawer that alternates be
 re-registers its watch on every switch and allocates. Presenting reads SDL's event filter, which
 takes SDL's event-watch lock, so an event watch callback must never wait for the render thread. If the window is unavailable at boot, pass its
 `WarmOptions.swapchain_format` when known. With both options omitted, warm reuses any existing
-swapchain set. A swapchain with the RGBA8 offscreen format shares the offscreen pipelines. Warm binds all eight variants in each applicable set, including the six sprite blend
-pipelines, straight-alpha sprites and the shared bitmap/SDF glyph pipeline. The binds use compatible
+swapchain set. A swapchain with the RGBA8 offscreen format shares the offscreen pipelines. Warm binds
+the sprite blend and straight-alpha pipelines for both texture types, plus the shared bitmap/SDF
+glyph pipeline. The binds use compatible
 attachments and require no draws. The real swapchain images still need their per-image framebuffer
 cache. On Vulkan, start a zero-allocation window after one full cycle of swapchain images at
 startup and after each swapchain recreation.
@@ -615,14 +626,15 @@ and checks whole-pixel cases before reporting fractional pixel differences. See 
 `zig build horde` runs the animated horde: 400 enemies (Up/Down changes the count by 100, Space pauses,
 Escape or the platform back action quits) wandering a 1080 × 2160 arena, attacking a hero marker at the
 centre, flashing on hits and dying into an edge respawn. The simulation owns every state duration and
-only tells the sprite player which clip to show. A build-time Zig program draws all frames into one
-atlas page (`tools/horde-gen.zig`); the demo sorts a preallocated index array with per-index y keys and
+only tells the sprite player which clip to show. A build-time Zig program generates the art
+(`tools/horde-gen.zig`), which the baker packs into three pages at a 384-pixel cap. The demo uploads
+them as one array, sorts a preallocated index array with per-index y keys and
 scratch using `gk_anim.sortByY`, and submits one world-sprite draw plus one solid draw, with a third draw
 for the text HUD. `--count N` changes the starting count. `--shot FILE.png` writes a frame and
 `--video FILE.mp4 --seconds S` records 60 fps, writing a 540 × 1080 Discord copy under 10 MB plus a
 `-full.mp4`; both paths resolve from the repository root. `--check` runs 1000 enemies offscreen for 300
 frames with the HUD label rebuilt every frame, and asserts zero allocation after warm-up, two world
-draws and at most three draws overall, every clip played and an impact event. `zig build test` runs
+draws and at most three draws overall, all three pages submitted, every clip played and an impact event. `zig build test` runs
 `--check` from the debug modules; without a Vulkan device it prints `horde check skipped:` and passes.
 
 ```sh
