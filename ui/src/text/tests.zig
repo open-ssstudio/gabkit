@@ -672,7 +672,7 @@ test "bitmap page warms a fitting set and evicts the oldest glyph under a cycle"
     const Key = @import("atlas.zig").Key;
     var keys: [6]Key = undefined;
     for ([_][]const u8{ "A", "B", "C", "D", "A", "E", "F", "B", "C", "D" }, 0..) |character, i| {
-        const layout = try engine.layout(&.{ .style = style, .text = character, .max_width = null });
+        const layout = try engine.layout(&.{ .style = style, .text = character, .max_width = null, .use_reserved_layout = true });
         const part = engine.parts.items[0];
         const key: Key = .{
             .face = part.props.face,
@@ -692,7 +692,7 @@ test "bitmap page warms a fitting set and evicts the oldest glyph under a cycle"
     const warmed = engine.stats().evictions;
     for (0..3) |_| {
         for ([_][]const u8{ "F", "B", "C", "D" }) |character| {
-            const layout = try engine.layout(&.{ .style = style, .text = character, .max_width = null });
+            const layout = try engine.layout(&.{ .style = style, .text = character, .max_width = null, .use_reserved_layout = true });
             engine.release(layout.id);
         }
         engine.flushReleases();
@@ -787,7 +787,7 @@ test "reserved font coverage retains existing keys and replaces entries without 
     try t.expectEqual(bytes, counting.allocated_bytes);
 }
 
-test "reserved atlas evicts the least recently used unpinned entry at the cap" {
+test "reserved atlas evicts unpinned LRU entries and grows when all entries are pinned" {
     var counts = t.FailingAllocator.init(t.allocator, .{});
     var engine = try text.Engine.init(counts.allocator(), .failing, .{ .atlas = .{ .page_size = 256 } });
     defer engine.deinit();
@@ -796,22 +796,31 @@ test "reserved atlas evicts the least recently used unpinned entry at the cap" {
     try t.expectEqual(256 * 256, engine.stats().atlas_bytes);
     const allocations = counts.allocations;
 
-    const ab = try engine.layout(&.{ .style = style, .text = "AB", .max_width = null });
-    try t.expectError(error.OutOfMemory, engine.layout(&.{ .style = style, .text = "C", .max_width = null }));
+    const ab = try engine.layout(&.{ .style = style, .text = "AB", .max_width = null, .use_reserved_layout = true });
     engine.release(ab.id);
     _ = engine.takeUploads();
-    const a = try engine.layout(&.{ .style = style, .text = "A", .max_width = null });
+    const a = try engine.layout(&.{ .style = style, .text = "A", .max_width = null, .use_reserved_layout = true });
     engine.release(a.id);
     _ = engine.takeUploads();
-    const c_only = try engine.layout(&.{ .style = style, .text = "C", .max_width = null });
+    const c_only = try engine.layout(&.{ .style = style, .text = "C", .max_width = null, .use_reserved_layout = true });
     engine.release(c_only.id);
     _ = engine.takeUploads();
     try t.expectEqual(2, engine.atlas.entries.items.len);
     try t.expectEqual(1, engine.stats().evictions);
-    const a_again = try engine.layout(&.{ .style = style, .text = "A", .max_width = null });
-    engine.release(a_again.id);
+    const a_again = try engine.layout(&.{ .style = style, .text = "A", .max_width = null, .use_reserved_layout = true });
+    defer engine.release(a_again.id);
     try t.expectEqual(0, engine.takeUploads().len);
     try t.expectEqual(allocations, counts.allocations);
+    try t.expectEqual(0, engine.stats().atlas_over_budget);
+
+    const reserved_head = engine.free_reserved_layout;
+    const cd = try engine.layout(&.{ .style = style, .text = "CD", .max_width = null });
+    defer engine.release(cd.id);
+    try t.expectEqual(reserved_head, engine.free_reserved_layout);
+    try t.expectEqual(2, engine.glyphs(cd.id).len);
+    try t.expectEqual(3, engine.atlas.lookup.count());
+    try t.expectEqual(1, engine.stats().atlas_over_budget);
+    try t.expectEqual(1, engine.stats().evictions);
 }
 
 test "ellipsized text at the reserve bound reuses the layout and shaping scratch" {
@@ -831,7 +840,7 @@ test "ellipsized text at the reserve bound reuses the layout and shaping scratch
     for (&input, 0..) |*ch, i| ch.* = if (i % 6 == 5) ' ' else 'a' + @as(u8, @intCast(i % 2));
 
     text.native_alloc.start();
-    const result = engine.layout(&.{ .style = style, .text = &input, .max_width = 70, .max_lines = 1 });
+    const result = engine.layout(&.{ .style = style, .text = &input, .max_width = 70, .max_lines = 1, .use_reserved_layout = true });
     const native = text.native_alloc.stop();
     const layout = try result;
     defer engine.release(layout.id);

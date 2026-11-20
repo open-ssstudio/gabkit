@@ -64,21 +64,28 @@ fn ftRealloc(memory: c.FT_Memory, _: c_long, size: c_long, ptr: ?*anyopaque) cal
     return block.ptr + header_size;
 }
 
-export fn gk_ui_hb_malloc(size: usize) ?*anyopaque {
+comptime {
+    @export(&hbMalloc, .{ .name = "gk_ui_hb_malloc", .visibility = .hidden });
+    @export(&hbCalloc, .{ .name = "gk_ui_hb_calloc", .visibility = .hidden });
+    @export(&hbRealloc, .{ .name = "gk_ui_hb_realloc", .visibility = .hidden });
+    @export(&hbFree, .{ .name = "gk_ui_hb_free", .visibility = .hidden });
+}
+
+fn hbMalloc(size: usize) callconv(.c) ?*anyopaque {
     record(size);
     return std.c.malloc(size);
 }
 
-export fn gk_ui_hb_calloc(count: usize, size: usize) ?*anyopaque {
+fn hbCalloc(count: usize, size: usize) callconv(.c) ?*anyopaque {
     record(std.math.mul(usize, count, size) catch return null);
     return std.c.calloc(count, size);
 }
 
-export fn gk_ui_hb_realloc(ptr: ?*anyopaque, size: usize) ?*anyopaque {
+fn hbRealloc(ptr: ?*anyopaque, size: usize) callconv(.c) ?*anyopaque {
     record(size);
     return std.c.realloc(ptr, size);
 }
 
-export fn gk_ui_hb_free(ptr: ?*anyopaque) void {
+fn hbFree(ptr: ?*anyopaque) callconv(.c) void {
     std.c.free(ptr);
 }

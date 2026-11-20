@@ -43,7 +43,7 @@ pub const Request = struct {
     /// Alignment and line truncation still use max_width.
     shrink: ?Shrink = null,
     /// Allow this request to use a layout slot reserved for changing labels.
-    use_reserved_layout: bool = true,
+    use_reserved_layout: bool = false,
 };
 
 pub const Shrink = struct {

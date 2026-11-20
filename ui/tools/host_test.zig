@@ -963,14 +963,68 @@ test "default text reserve and 1600 live layouts across 32 screens stay within b
         .atlas_entries = 513,
     });
     const doc_bytes = counts.allocated_bytes - counts.freed_bytes;
+    const reserve_bytes = doc_bytes - init_bytes;
     std.debug.print("Doc reserve: {d} live bytes and {d} allocations (engine + reserve: {d} bytes and {d} allocations)\n", .{
-        doc_bytes - init_bytes, counts.allocations - init_calls, doc_bytes, counts.allocations,
+        reserve_bytes, counts.allocations - init_calls, doc_bytes, counts.allocations,
     });
-    try std.testing.expect(doc_bytes < 8 * mib);
+    // The default reserve uses 5.01 MiB, leaving 16.4% headroom.
+    try std.testing.expect(reserve_bytes < 6 * mib);
     try std.testing.expect(counts.allocations - init_calls < 240);
 
     const screen_count = 32;
-    const labels_per_screen = 50;
+    const labels = [_][]const u8{
+        "1:42",
+        "Lv. 17",
+        "Settings",
+        "Play",
+        "Load game",
+        "New profile",
+        "Accessibility",
+        "Sound effects",
+        "Music volume",
+        "80%",
+        "V-Sync",
+        "Full screen",
+        "Resolution",
+        "1920 × 1080",
+        "Reset to defaults",
+        "Apply changes",
+        "Cancel",
+        "Continue",
+        "Pause",
+        "Return to main menu",
+        "Chapter 3",
+        "The Lost Observatory",
+        "Next objective",
+        "Find the eastern gate",
+        "Checkpoint reached",
+        "Waiting for players…",
+        "3 / 8",
+        "Ready",
+        "Party leader",
+        "Invite a friend",
+        "Offline",
+        "Connection restored",
+        "Try again",
+        "+250 XP",
+        "12,480",
+        "High score",
+        "Time remaining",
+        "Bonus ×2",
+        "Attack +15%",
+        "Defense −8%",
+        "An Nguyễn",
+        "Đi tiếp",
+        "Tiếng Việt",
+        "Résumé",
+        "Déjà vu",
+        "© Hexpion",
+        "♥ 4 / 5",
+        "Page 2 of 12",
+        "Save and exit",
+        "Hold to confirm",
+    };
+    const labels_per_screen = labels.len;
     const dynamic_per_screen = 2;
     try engine.reserveText(.{
         .max_text_bytes = 64,
@@ -990,7 +1044,7 @@ test "default text reserve and 1600 live layouts across 32 screens stay within b
             .component = null,
             .local = .{
                 .name = try std.fmt.bufPrint(name, "Label{d}", .{index}),
-                .text = .{ .style = if (index % 2 == 0) "body" else "title", .str = .{ .literal = "Settings" } },
+                .text = .{ .style = if (index % 2 == 0) "body" else "title", .str = .{ .literal = labels[index - 1] } },
             },
         };
     }
@@ -1032,6 +1086,7 @@ test "default text reserve and 1600 live layouts across 32 screens stay within b
     std.debug.print("32 screens, 1600 live layouts: text {d} bytes / {d} allocations; UI {d} bytes / {d} allocations\n", .{
         text_bytes, counts.allocations, ui_bytes, ui_counts.allocations,
     });
-    try std.testing.expect(text_bytes + ui_bytes < 15 * mib);
+    // The mixed-label fixture uses 15.81 MiB, leaving 12.2% headroom.
+    try std.testing.expect(text_bytes + ui_bytes < 18 * mib);
     try std.testing.expect(counts.allocations < 6500);
 }

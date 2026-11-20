@@ -67,12 +67,13 @@ try engine.reserveText(.{
 - `layouts` sizes the pool for changing labels. Budget two per changing UI node across all screens,
   plus one spare for transient use, and any concurrent direct engine requests using the reserve.
   Nodes enabled with `NodeHandle.reserveText` draw from that pool. Static nodes use layout slots
-  sized to their own glyphs and lines. Direct callers can opt out by setting
-  `Request.use_reserved_layout` to false.
-- `atlas_entries` caps resident raster keys. A key includes the face, glyph, mode, and bitmap size
-  and weight variants. Insertion at the cap evicts the least-recently-used unpinned entry.
-  Budget the full pinned set, including released layouts awaiting the next upload snapshot. If
-  every entry is pinned at the cap, a request for an additional key returns `OutOfMemory`.
+  sized to their own glyphs and lines. Direct layout requests use ordinary slots by default and
+  can opt into the reserve with `Request.use_reserved_layout = true`.
+- `atlas_entries` is a soft cap on resident raster keys. A key includes the face, glyph, mode, and
+  bitmap size and weight variants. Insertion at or above the cap evicts the least-recently-used
+  unpinned entry. If every entry is pinned, insertion can grow the atlas within the configured
+  page limits and increments `Engine.stats().atlas_over_budget` on success. To avoid growth,
+  budget the full pinned set, including released layouts awaiting the next upload snapshot.
   Reserving after use preserves the atlas's existing entry slots. A later reserve can raise the
   cap and retains any larger cap already established.
 

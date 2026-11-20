@@ -151,6 +151,7 @@ pub const Atlas = struct {
     tick: u64 = 0,
     ages: []u64 = &.{},
     evictions: usize = 0,
+    over_budget: usize = 0,
     entry_limit: ?usize = null,
 
     pub fn init(a: Allocator, config: Config) api.Error!Atlas {
@@ -227,10 +228,9 @@ pub const Atlas = struct {
             return atlas.rememberEmpty(key);
         const w: u16 = @intCast(std.math.divCeil(u32, bitmap.width + 2 * pad, tile) catch unreachable);
         const h: u16 = @intCast(std.math.divCeil(u32, bitmap.rows + 2 * pad, tile) catch unreachable);
-        const victim = if (atlas.entry_limit != null and atlas.lookup.count() >= atlas.entry_limit.?)
-            atlas.oldestUnpinned() orelse return error.OutOfMemory
-        else
-            null;
+        const at_budget = if (atlas.entry_limit) |limit| atlas.lookup.count() >= limit else false;
+        const victim = if (at_budget) atlas.oldestUnpinned() else null;
+        const grow_past_budget = at_budget and victim == null;
         if (victim == null) {
             // Reserve metadata before modifying page ownership.
             try atlas.lookup.ensureUnusedCapacity(atlas.a, 1);
@@ -238,7 +238,7 @@ pub const Atlas = struct {
         }
         // Treat the LRU entry as empty during search, then evict it only if the glyph fits.
         const excluded = if (victim) |id| id + 1 else 0;
-        const placement = (try atlas.place(mode, w, h, atlas.entry_limit == null, excluded)) orelse
+        const placement = (try atlas.place(mode, w, h, atlas.entry_limit == null or grow_past_budget, excluded)) orelse
             (try atlas.reclaim(mode, w, h, excluded)) orelse
             (try atlas.place(mode, w, h, true, excluded)) orelse return error.OutOfMemory;
         if (victim) |id| {
@@ -265,6 +265,7 @@ pub const Atlas = struct {
             .top = slot.bitmap_top,
         };
         atlas.lookup.putAssumeCapacityNoClobber(key, id);
+        if (grow_past_budget) atlas.over_budget += 1;
         return id;
     }
 

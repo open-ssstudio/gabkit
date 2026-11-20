@@ -50,6 +50,8 @@ pub const Stats = struct {
     shaped_misses: usize,
     atlas_bytes: usize,
     evictions: usize,
+    /// Successful glyph insertions past the entry budget while all resident entries were pinned.
+    atlas_over_budget: usize,
 };
 
 const OwnedLayout = struct {
@@ -266,6 +268,7 @@ pub const Engine = struct {
             .shaped_misses = engine.words.misses,
             .atlas_bytes = engine.atlas.bytesUsed(),
             .evictions = engine.atlas.evictions,
+            .atlas_over_budget = engine.atlas.over_budget,
         };
     }
 
@@ -284,7 +287,7 @@ pub const Engine = struct {
         /// CPU atlas pages to reserve per registered raster mode.
         sdf_pages: u16 = 1,
         bitmap_pages: u16 = 1,
-        /// Hard cap on resident rasterized glyph variants.
+        /// Soft cap on resident rasterized glyph variants. Pinned entries can force growth.
         atlas_entries: u32,
     };
 
@@ -365,6 +368,7 @@ pub const Engine = struct {
                 .wrap = opts.wrap,
                 .scale = opts.scale,
                 .lang = opts.lang,
+                .use_reserved_layout = true,
             }) catch |err| switch (err) {
                 error.OutOfMemory => {
                     failed += 1;
