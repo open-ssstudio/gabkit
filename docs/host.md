@@ -159,6 +159,38 @@ reads. APK contents stay in the package. `readInto` uses no GabKit allocation. O
 decompressing an asset can allocate inside the platform library, so read packaged files during load.
 The mobile consumer requests `fixture/message.txt` at startup and logs its contents when packaged.
 
+### CPU image decoding
+
+Use `host.image.decodeCpu(allocator, bytes)` to decode an encoded PNG or JPEG on a loading worker.
+The call is synchronous and can run concurrently on any thread, before `SDL_Init` or after
+`SDL_Quit`. Keep the input bytes valid until the call returns. An asset read must finish before
+asset deinitialization, but a decode of already-owned bytes can finish later.
+
+The returned `Decoded` contains `width`, `height` and tightly packed `rgba` (four bytes per
+pixel, row stride `width * 4`). The decoder uses the caller's allocator for scratch and output.
+`rgba` starts inside a larger allocation, so release it only with `decoded.deinit(allocator)`, never
+with `allocator.free(decoded.rgba)`, and copy it to move ownership into another container. Use an
+allocator that supports how you share it across threads.
+
+The decoder sniffs signatures and checks both headers before decoding. Each side can be up to
+`image.max_side` (16,384) pixels and the image can contain up to `image.max_pixels` (32 Mi)
+pixels; larger images return `UnsupportedImage`, as do Apple CgBI PNGs. PNG chunk CRCs are checked.
+Inflation writes into a buffer of the exact filtered scanline size (including Adam7 passes) plus
+slack of up to the filtered size or 64 KiB, whichever is smaller, so trailing zlib data is accepted
+as it is by SDL and libpng while a DEFLATE bomb cannot grow the buffer. More extra output than that
+is `ImageDecode`. PNG samples expand to RGBA8, retaining the high byte of 16-bit channels.
+Gamma, sRGB and ICC metadata do not transform the decoded samples. RGBA is straight
+(non-premultiplied) alpha, matching the bytes accepted by `Drawer.loadRgba`. The drawer copies
+those bytes for upload and applies the selected blend mode during drawing.
+
+The private stb instance enables PNG and JPEG from memory and is shared with `decodeJpeg` and
+`loadJpeg`. Its JPEG patches make these `ImageDecode` where stock stb returns a partial or
+uninitialized image: a scan that ends before its last MCU (even with an EOI marker after it), a
+restart interval without its restart marker, an image component no scan covers, and a component
+repeated in a sequential JPEG. `STBI_NO_THREAD_LOCALS` disables stb's option TLS, and
+`STBI_NO_FAILURE_STRINGS` prevents writes to its global failure reason. The allocator bridge uses a
+separate thread-local pointer scoped to the call. No SDL calls or SDL allocator are involved.
+
 ## Drawing and uploads
 
 1. Load encoded PNG bytes supplied by the host with `Drawer.loadPng` (SDL 3.4's `SDL_LoadPNG_IO`), or use
@@ -208,7 +240,10 @@ underline or strike use the white texture. When a text engine reports a uniform 
 the runtime uses it to keep adjacent glyphs of the same size and effects in one raylib batch.
 
 Use `Drawer.loadImage(bytes, options)` to detect PNG or JPEG by signature and upload RGBA8.
-`loadPng(bytes)` remains available for PNG, and `loadJpeg(bytes, options)` explicitly selects JPEG.
+For PNG, it uses the CPU decoder with short-lived scratch. Only an `ImageDecode` failure, such as a
+bad chunk CRC, falls back to SDL; size limits, Apple CgBI PNGs (`UnsupportedImage`) and allocation
+failures are returned. `loadPng(bytes)` uses SDL directly, and `loadJpeg(bytes, options)` explicitly selects
+JPEG.
 The JPEG decoder supports eight-bit grayscale and three-component baseline and progressive images.
 CMYK and 12-bit JPEGs return `UnsupportedImage`, as do unknown signatures. Recognized images that
 fail to decode return `ImageDecode` through `loadImage`. Register the uploaded texture's dimensions
