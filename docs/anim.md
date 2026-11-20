@@ -1,0 +1,171 @@
+# Frame-by-frame sprites
+
+`gabkit.anim` (also `gk_anim`) is headless sprite presentation. **The simulation decides; animation
+describes.** Gameplay decides when to start an attack and when damage happens. A sprite event can play
+a sound or spawn a visual effect. A simulation must never wait for a sprite event or an animation to finish.
+
+## Bake one atlas per asset scope
+
+Put the inputs for a scope in a dedicated directory. The host-side baker uses the pinned stb PNG codec
+and needs Zig and host libc. It writes `<name>.gkss`, `<name>.zig` and `<name>-0.png`, `<name>-1.png`,
+etc. See the [sprite-set layout](formats/sprite-set.md) for the binary contract.
+
+```sh
+zig build sprite-bake -- bulldog assets/bulldog out/bulldog
+zig build sprite-bake -- bulldog export out/bulldog --format aseprite --descriptor bulldog.json
+zig build sprite-example
+```
+
+Use a separate output directory for each manual bake configuration. The CLI overwrites its output names
+and leaves older files in place. The blob gives the authoritative page count.
+
+From a Zig game's build:
+
+```zig
+const gabkit = @import("gabkit");
+const dep = b.dependency("gabkit", .{ .target = target, .optimize = optimize });
+const bulldog = gabkit.addSpriteSet(b, dep, .{
+    .name = "bulldog",
+    .source = b.path("assets/bulldog"),
+});
+game.addImport("bulldog", bulldog.zig_module);
+game.addAnonymousImport("bulldog_blob", .{ .root_source_file = bulldog.blob });
+for (bulldog.pages, 0..) |page, i| {
+    b.getInstallStep().dependOn(&b.addInstallFile(page, b.fmt("bulldog-{d}.png", .{i})).step);
+}
+```
+
+The helper runs the native baker and tracks the input directory. Its default `.page_count = 1` gives
+one individual page path and checks the bake produced exactly one page. Set an exact count for a known
+multipage set, or set `.page_count = null` and package the returned `.directory` to support a changing
+count. With null, `.pages` is empty and the directory contains every output. The CLI discovers the count
+by default. Keep the output directory outside the input directory.
+
+The baker trims alpha-zero borders. An entirely transparent image becomes one clear texel. Identical
+trimmed RGBA frames share a tile, including when their pivots and trim offsets differ. The baker sorts
+unique tiles by decreasing long side, then short side, then first input occurrence. It uses MaxRects
+best short side fit, then best long side fit, then first page and free rectangle encountered. It opens
+more pages as needed and crops each page to its used extent. The default page cap is 2048 pixels per
+axis and the configurable maximum is 4096. One pixel of edge extrusion is the default. Set
+`--page-size` and `--padding` (positive) or the corresponding build options to suit the scope.
+An oversized tile reports the source frame's name. The default multiplies RGB by alpha with integer
+rounding. Use `--straight` or `.premultiply = false` for straight RGBA. The resulting alpha mode is
+recorded per page.
+
+## PNG frames and `.anim.zon`
+
+Use one PNG per frame in the input directory, with any chroma key already converted to transparency. Apple CgBI PNGs are unsupported.
+The default manifest filename is `sprites.anim.zon`. Use `--manifest` or `.manifest` for another name.
+
+```zig
+.{
+    .default_pivot = .{ 0.5, 1.0 },
+    .default_ms = 90,
+    .pivots = .{.{ .frame = "attack_3.png", .pivot = .{ 0.4, 0.9 } }},
+    .clips = .{
+        .{ .name = .idle, .frames = .{"idle_*"} },
+        .{
+            .name = .attack,
+            .frames = .{ "attack_1.png", "attack_2.png", "attack_3.png" },
+            .durations_ms = .{ 50, 100, 60 },
+            .loop = .once,
+            .events = .{.{ .frame = 1, .name = .impact }},
+        },
+    },
+}
+```
+
+A name can be a string or a ZON enum literal. Frame patterns are exact names or a prefix followed by
+`*`. A wildcard matches the prefix followed by decimal digits before the last file extension.
+It sorts by numeric value, then by full name. Exact PNG names include `.png`. The expanded list
+determines the zero-based event indices. A clip uses `.ms` or `.durations_ms` when specified, otherwise
+a frame's imported duration, otherwise `.default_ms`. Every frame needs a positive duration.
+
+Pivots in the manifest are normalized in the **untrimmed source**, with top-left origin and increasing
+Y downward. The default `{0.5, 1.0}` is bottom centre. Per-frame overrides win over imported pivots.
+Coordinates outside the frame are allowed. Loop modes are `.loop` (default), `.once` and `.ping_pong`.
+
+Generated `Clip` and `Event` enums use dense `u16` ids. Names are lowercased in ASCII, non-alphanumeric
+bytes become underscores, and an underscore prefix makes leading digits, keywords, and the lone
+underscore valid. Collisions within either enum are bake errors. Clip ids follow clip declaration
+order (imported tags first). Event ids follow the first appearance in the authoring data.
+IDs may change when reordering authored content. Blob and generated Zig source are a matched pair.
+The generated module's `play` function takes that set's `Clip` type. When wiring up CLI-generated code
+manually, give the module a `gk_anim` import from the GabKit dependency.
+
+## JSON-hash sheets
+
+Use `--format caelus` or `--format aseprite`, or set `.format` in the build helper. The default
+descriptor is `sheet.json`. The PNG is `meta.image` if present, otherwise the descriptor's stem with
+`.png`. `--image` or `.image` overrides either. Each filename is relative to the input directory
+and has no directory components. Export one sheet page per descriptor. Multipage input descriptors,
+overlapping frame rectangles, JSON arrays, and scaled sheet metadata are unsupported. Turn packer
+rotation off before exporting. The importer rejects frames marked `rotated: true`. It crops `frame`
+in page pixels and uses `spriteSourceSize` and `sourceSize` to place the crop in the original source
+before trimming and repacking. The tests use handwritten descriptors and generated PNGs.
+
+- **Caelus** requires a sidecar for clips. JSON carries the authored pivot, normalized in the
+  untrimmed source with a bottom-left origin. The baker converts it to top-left source pixels as
+  `x * sourceSize.w` and `(1 - y) * sourceSize.h`. When a Caelus alignment preset is selected,
+  the JSON still carries the authored pivot. Unity's `.meta` applies the preset, so the pivots
+  can differ.
+- **Aseprite** reads per-frame `duration`, `meta.frameTags` and `meta.slices`. Frame indices use JSON
+  member order. Export all frames in one sheet, without a frame range, layer split, tag filter, or
+  tag split. Aseprite does not rotate frames. Tag endpoints are inclusive. Forward and reverse map to loops, and ping-pong
+  starts at the first tag frame (last for `pingpong_reverse`). Tag repeat counts are ignored.
+  A slice pivot is a top-left-origin pixel offset from the active key's bounds. The last key at
+  or before the current frame applies until the next key. A key without a pivot clears that
+  slice's pivot. Multiple active slice pivots on a frame are ambiguous and fail the bake.
+  An optional sidecar can match a tag by name to supply events or override its loop mode,
+  durations, or frames. A new clip must declare its frames. An explicitly named sidecar must exist.
+
+## Load, step and draw
+
+Load the blob once at scope load. Its immutable bytes must be four-byte aligned and outlive the
+`SpriteSet`, which borrows its tables without allocation. When embedding, declare an aligned
+constant such as `const blob align(4) = @embedFile("bulldog_blob").*;`. Load each PNG during scope
+load and retain its texture handle in page order. With the SDL host, use
+`host.image.decodeCpu` and `drawer.loadRgba`, or `drawer.loadImage`. The stored RGB bytes already
+encode the alpha mode. Select `.premultiplied_alpha` or `.straight_alpha` to match the page,
+and premultiply tint RGB for premultiplied blending. The default extrusion is for level-zero
+bilinear sampling. Lower mip levels need larger gutters or independent textures.
+
+```zig
+const Bulldog = @import("bulldog");
+const anim = @import("gabkit").anim;
+
+var player: anim.Player = .{};
+try Bulldog.play(&player, .attack, .{ .restart = true, .speed = 1 });
+var event_buffer: [8]anim.Event = undefined;
+var events: anim.EventSink = .{ .buffer = &event_buffer };
+player.step(set, dt_ms, &events);
+if (player.frame(set)) |region| {
+    const q = set.quad(region, .{ .x = enemy_x, .y = feet_y, .flip_x = facing_left });
+    // Transform q.src and q.dst into gpu.Sprite rects and bind textures[q.page].
+}
+```
+
+The player occupies 16 bytes or less and reads only the supplied set and delta. Use the same set
+throughout a playback, or restart when switching sets. The current frame is available immediately
+after `play`, and the next `step` emits its entry events even at zero delta. If the clip or current
+frame is outside the supplied set, `frame` returns null and `step` does nothing. A step appends every
+subsequent frame entry in traversal order, including entries at exact boundaries, wraparounds,
+and backwards ping-pong traversal. Ping-pong holds endpoints once per cycle. A once clip holds its
+last frame and reports finished when that frame's duration elapses. Replaying the active clip updates
+its speed without disturbing time unless `.restart` is true.
+
+Speed is quantized down to unsigned Q16.16. For example, 0 pauses and 2 doubles time. Negative,
+nonfinite, and values at or above 65536 return `InvalidSpeed`. Fractional milliseconds carry between
+steps. In an `EventSink`, `items()` shows stored entries and `overflow` counts unstored entries
+with saturating `u64` arithmetic. Reinitialize the sink or reset both counters when consuming it.
+When sharing one sink across entities, record `sink.len` before each `step` and read
+`sink.items()[start..]` afterwards for that entity's stored events.
+With a full sink, complete cycles are counted arithmetically. Playback, quad generation, and the
+stable ascending `sortByY` helper use zero allocations and read no clock. Y sorting takes one
+caller-owned scratch index per input index and preserves ties.
+
+`quad` anchors the untrimmed source pivot at the requested point and positions the tight rectangle
+with its original trim offset. A horizontal flip mirrors the destination around the anchor and
+returns a reversed source interval (right-edge X and negative width). Keep the source width signed
+when constructing `gpu.World.sprite` commands. Submit sprites in draw order. How many batches the
+drawer can make depends on page bindings and pipeline state in that order.

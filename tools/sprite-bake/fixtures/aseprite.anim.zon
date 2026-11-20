@@ -1,0 +1,10 @@
+.{
+    .clips = .{.{
+        .name = "Rewind",
+        .loop = .once,
+        .events = .{
+            .{ .frame = 2, .name = "Hit!" },
+            .{ .frame = 0, .name = .@"Wind Down" },
+        },
+    }},
+}

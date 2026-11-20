@@ -1,6 +1,7 @@
 //! GabKit umbrella module: `@import("gabkit")` re-exports every subsystem. Games may import single modules
 //! (`gk_rng`, `gk_config`, …) instead.
 
+pub const anim = @import("gk_anim");
 pub const foundation = @import("gk_foundation");
 pub const hash = @import("gk_hash");
 pub const rng = @import("gk_rng");
