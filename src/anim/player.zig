@@ -37,13 +37,9 @@ pub const Player = struct {
 
     pub const Options = struct { restart: bool = false, speed: f32 = 1 };
 
-    /// Use a generated Clip enum member or a u16 clip id. Replaying the active id
-    /// updates speed in place unless restart is requested.
-    pub fn play(player: *Player, clip: anytype, options: Options) error{InvalidSpeed}!void {
-        const id: u16 = switch (@typeInfo(@TypeOf(clip))) {
-            .@"enum" => @backingInt(clip),
-            else => clip,
-        };
+    /// Starts a raw clip id. Prefer the generated set module's typed play function.
+    /// Replaying the active id updates speed in place unless restart is requested.
+    pub fn play(player: *Player, id: u16, options: Options) error{InvalidSpeed}!void {
         if (!std.math.isFinite(options.speed) or options.speed < 0 or options.speed >= 65536)
             return error.InvalidSpeed;
         const speed: u32 = @intFromFloat(@as(f64, options.speed) * 65536);
@@ -56,6 +52,7 @@ pub const Player = struct {
     pub fn step(player: *Player, set: SpriteSet, dt_ms: u32, sink: *EventSink) void {
         if (!player.flags.active or player.flags.done or player.clip_id >= set.clips.len) return;
         const clip = set.clips[player.clip_id];
+        if (player.frame_index >= clip.frame_count) return;
         const frames = set.frames[clip.first_frame..][0..clip.frame_count];
         const mode: format.Loop = @fromBackingInt(@intCast(clip.loop_mode));
         if (player.flags.pending_entry) {
@@ -108,11 +105,12 @@ pub const Player = struct {
         sink.push(set.events[entry.first_event..][0..entry.event_count]);
     }
 
-    /// Returns null before play or if the clip is outside the supplied set.
+    /// Returns null before play or if the clip or current frame is outside the supplied set.
     /// Keep using the same set for a playback, or restart when switching sets.
     pub fn frame(player: Player, set: SpriteSet) ?u16 {
         if (!player.flags.active or player.clip_id >= set.clips.len) return null;
         const clip = set.clips[player.clip_id];
+        if (player.frame_index >= clip.frame_count) return null;
         return set.frames[clip.first_frame + player.frame_index].region;
     }
 

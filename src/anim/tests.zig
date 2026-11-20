@@ -130,7 +130,7 @@ test "loop, once, and ping-pong crossing order and held last frame" {
         const set = try format.SpriteSet.load(fixture.bytes());
         var player: runtime.Player = .{};
         try testing.expectEqual(null, player.frame(set));
-        try player.play(@as(u16, 0), .{});
+        try player.play(0, .{});
         var buffer: [12]format.Event = undefined;
         var sink: runtime.EventSink = .{ .buffer = &buffer };
         player.step(set, 13, &sink);
@@ -146,13 +146,29 @@ test "loop, once, and ping-pong crossing order and held last frame" {
     }
 }
 
+test "an out-of-range current frame returns null and leaves playback and events untouched" {
+    const fixture: Fixture = .{};
+    const set = try format.SpriteSet.load(fixture.bytes());
+    var player: runtime.Player = .{};
+    try player.play(0, .{});
+    player.frame_index = set.clips[0].frame_count;
+    const before = player;
+    var buffer: [4]format.Event = undefined;
+    var sink: runtime.EventSink = .{ .buffer = &buffer };
+    try testing.expectEqual(null, player.frame(set));
+    player.step(set, 10, &sink);
+    try testing.expectEqualDeep(before, player);
+    try testing.expectEqual(0, sink.len);
+    try testing.expectEqual(0, sink.overflow);
+}
+
 test "huge dt counts overflow without visiting every wrap" {
     var fixture: Fixture = .{};
     fixture.clips[0].loop_mode = @backingInt(format.Loop.ping_pong);
     fixture.clips[0].cycle_events = 4;
     const set = try format.SpriteSet.load(fixture.bytes());
     var player: runtime.Player = .{};
-    try player.play(@as(u16, 0), .{});
+    try player.play(0, .{});
     var buffer: [2]format.Event = undefined;
     var sink: runtime.EventSink = .{ .buffer = &buffer };
     player.step(set, std.math.maxInt(u32), &sink);
@@ -164,23 +180,22 @@ test "huge dt counts overflow without visiting every wrap" {
 test "zero, double and fractional speeds, restart, invalid speed" {
     const fixture: Fixture = .{};
     const set = try format.SpriteSet.load(fixture.bytes());
-    const Id = enum(u16) { run };
     var player: runtime.Player = .{};
     var buffer: [8]format.Event = undefined;
     var sink: runtime.EventSink = .{ .buffer = &buffer };
-    try player.play(Id.run, .{ .speed = 0 });
+    try player.play(0, .{ .speed = 0 });
     player.step(set, 800, &sink);
     try testing.expectEqual(@as(?u16, 0), player.frame(set));
     try testing.expectEqual(1, sink.len);
-    try player.play(Id.run, .{ .speed = 2 });
+    try player.play(0, .{ .speed = 2 });
     player.step(set, 1, &sink);
     try testing.expectEqual(@as(?u16, 1), player.frame(set));
-    try player.play(Id.run, .{ .restart = true, .speed = 0.5 });
+    try player.play(0, .{ .restart = true, .speed = 0.5 });
     for (0..4) |_| player.step(set, 1, &sink);
     try testing.expectEqual(@as(?u16, 1), player.frame(set));
     try testing.expectEqual(4, sink.len);
     for ([_]f32{ -1, std.math.nan(f32), std.math.inf(f32), 65536 }) |speed| {
-        try testing.expectError(error.InvalidSpeed, player.play(Id.run, .{ .speed = speed }));
+        try testing.expectError(error.InvalidSpeed, player.play(0, .{ .speed = speed }));
     }
     try testing.expectEqual(@as(u32, 1 << 15), player.speed_q16);
 }

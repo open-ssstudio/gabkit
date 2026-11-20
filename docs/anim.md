@@ -90,25 +90,28 @@ bytes become underscores, and an underscore prefix makes leading digits, keyword
 underscore valid. Collisions within either enum are bake errors. Clip ids follow clip declaration
 order (imported tags first). Event ids follow the first appearance in the authoring data.
 IDs may change when reordering authored content. Blob and generated Zig source are a matched pair.
+The generated module's `play` function takes that set's `Clip` type. When wiring up CLI-generated code
+manually, give the module a `gk_anim` import from the GabKit dependency.
 
 ## JSON-hash sheets
 
 Use `--format caelus` or `--format aseprite`, or set `.format` in the build helper. The default
 descriptor is `sheet.json`. The PNG is `meta.image` if present, otherwise the descriptor's stem with
 `.png`. `--image` or `.image` overrides either. Each filename is relative to the input directory
-and has no directory components. The importers support one descriptor and one PNG per scope.
-They crop `frame` in page pixels, undo clockwise packing rotation, and reconstruct the original trim
-offset from `spriteSourceSize` and `sourceSize` before trimming and repacking. A frame's source rectangle
-uses unrotated dimensions. JSON arrays, multipage input descriptors, and scaled sheet metadata
-are outside this contract. The tests use handwritten descriptors and generated PNGs.
+and has no directory components. Export one sheet page per descriptor. Multipage input descriptors,
+overlapping frame rectangles, JSON arrays, and scaled sheet metadata are unsupported. Turn packer
+rotation off before exporting. The importer rejects frames marked `rotated: true`. It crops `frame`
+in page pixels and uses `spriteSourceSize` and `sourceSize` to place the crop in the original source
+before trimming and repacking. The tests use handwritten descriptors and generated PNGs.
 
-- **Caelus** requires a sidecar for clips. By default `pivot` is normalized within the tight
-  unrotated frame with bottom-left origin, as produced by Caelus's `pivot_in_frame` calculation.
-  The inspected Caelus JSON writer instead writes the authored pivot in untrimmed source
-  coordinates. For that writer use `--caelus-pivot source` or `.caelus_pivot = .source`, still
-  with bottom-left origin.
+- **Caelus** requires a sidecar for clips. JSON carries the authored pivot, normalized in the
+  untrimmed source with a bottom-left origin. The baker converts it to top-left source pixels as
+  `x * sourceSize.w` and `(1 - y) * sourceSize.h`. When a Caelus alignment preset is selected,
+  the JSON still carries the authored pivot. Unity's `.meta` applies the preset, so the pivots
+  can differ.
 - **Aseprite** reads per-frame `duration`, `meta.frameTags` and `meta.slices`. Frame indices use JSON
-  member order. Tag endpoints are inclusive. Forward and reverse map to loops, and ping-pong
+  member order. Export all frames in one sheet, without a frame range, layer split, tag filter, or
+  tag split. Aseprite does not rotate frames. Tag endpoints are inclusive. Forward and reverse map to loops, and ping-pong
   starts at the first tag frame (last for `pingpong_reverse`). Tag repeat counts are ignored.
   A slice pivot is a top-left-origin pixel offset from the active key's bounds. The last key at
   or before the current frame applies until the next key. A key without a pivot clears that
@@ -132,7 +135,7 @@ const Bulldog = @import("bulldog");
 const anim = @import("gabkit").anim;
 
 var player: anim.Player = .{};
-try player.play(Bulldog.Clip.attack, .{ .restart = true, .speed = 1 });
+try Bulldog.play(&player, .attack, .{ .restart = true, .speed = 1 });
 var event_buffer: [8]anim.Event = undefined;
 var events: anim.EventSink = .{ .buffer = &event_buffer };
 player.step(set, dt_ms, &events);
@@ -144,7 +147,8 @@ if (player.frame(set)) |region| {
 
 The player occupies 16 bytes or less and reads only the supplied set and delta. Use the same set
 throughout a playback, or restart when switching sets. The current frame is available immediately
-after `play`, and the next `step` emits its entry events even at zero delta. A step appends every
+after `play`, and the next `step` emits its entry events even at zero delta. If the clip or current
+frame is outside the supplied set, `frame` returns null and `step` does nothing. A step appends every
 subsequent frame entry in traversal order, including entries at exact boundaries, wraparounds,
 and backwards ping-pong traversal. Ping-pong holds endpoints once per cycle. A once clip holds its
 last frame and reports finished when that frame's duration elapses. Replaying the active clip updates
@@ -154,6 +158,8 @@ Speed is quantized down to unsigned Q16.16. For example, 0 pauses and 2 doubles 
 nonfinite, and values at or above 65536 return `InvalidSpeed`. Fractional milliseconds carry between
 steps. In an `EventSink`, `items()` shows stored entries and `overflow` counts unstored entries
 with saturating `u64` arithmetic. Reinitialize the sink or reset both counters when consuming it.
+When sharing one sink across entities, record `sink.len` before each `step` and read
+`sink.items()[start..]` afterwards for that entity's stored events.
 With a full sink, complete cycles are counted arithmetically. Playback, quad generation, and the
 stable ascending `sortByY` helper use zero allocations and read no clock. Y sorting takes one
 caller-owned scratch index per input index and preserves ties.

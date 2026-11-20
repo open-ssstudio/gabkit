@@ -29,13 +29,12 @@ pub fn main(init: std.process.Init) !void {
     try writePng(a, io, out, "png/walk_10.png", 5, 5, &hold);
     try writePng(a, io, out, "png/attack_1.png", 3, 2, &.{ green, red, blue, yellow, cyan, pink });
 
-    const sheet: [12]png.Pixel = .{
-        yellow, green, blue,  pink,
-        cyan,   red,   clear, clear,
-        pink,   blue,  clear, clear,
+    const sheet: [8]png.Pixel = .{
+        green,  red,  blue, pink,
+        yellow, cyan, pink, blue,
     };
-    try writePng(a, io, out, "caelus/sheet.png", 4, 3, &sheet);
-    try writePng(a, io, out, "aseprite/art.png", 4, 3, &sheet);
+    try writePng(a, io, out, "caelus/sheet.png", 4, 2, &sheet);
+    try writePng(a, io, out, "aseprite/art.png", 4, 2, &sheet);
 }
 
 fn writePng(a: std.mem.Allocator, io: std.Io, out: std.Io.Dir, path: []const u8, w: u16, h: u16, pixels: []const png.Pixel) !void {

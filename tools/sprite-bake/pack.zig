@@ -1,6 +1,7 @@
 const std = @import("std");
 const anim = @import("gk_anim");
 const png = @import("png.zig");
+const diagnostics = @import("diagnostics.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Source = struct {
@@ -95,7 +96,7 @@ pub fn pack(a: Allocator, sources: []const Source, opts: Options) !Result {
         if (@as(u32, image.width) + 2 * @as(u32, opts.padding) > opts.page_size or
             @as(u32, image.height) + 2 * @as(u32, opts.padding) > opts.page_size)
         {
-            std.log.err("frame '{s}' trims to {d}x{d}, too large for a {d}px page with {d}px extrusion", .{
+            diagnostics.err("frame '{s}' trims to {d}x{d}, too large for a {d}px page with {d}px extrusion", .{
                 source.name, image.width, image.height, opts.page_size, opts.padding,
             });
             return error.OversizedFrame;

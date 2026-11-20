@@ -2,11 +2,11 @@ const std = @import("std");
 const anim = @import("gk_anim");
 const pack = @import("pack.zig");
 const png = @import("png.zig");
+const diagnostics = @import("diagnostics.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
 pub const Format = enum { png, caelus, aseprite };
-pub const CaelusPivot = enum { trimmed, source };
 const Point = [2]f32;
 const Size = struct { w: u16, h: u16 };
 const Rect = struct { x: u16, y: u16, w: u16, h: u16 };
@@ -45,7 +45,6 @@ pub const Options = struct {
     manifest: ?[]const u8 = null,
     descriptor: []const u8 = "sheet.json",
     image: ?[]const u8 = null,
-    caelus_pivot: CaelusPivot = .trimmed,
 };
 
 const JsonFrame = struct {
@@ -105,7 +104,7 @@ pub fn load(a: Allocator, io: Io, dir: Io.Dir, opts: Options) !Result {
     const manifest = readManifest(ctx, manifest_path) catch |err| blk: {
         if (err == error.FileNotFound and opts.format == .aseprite and opts.manifest == null)
             break :blk Manifest{};
-        if (err != error.ParseZon) std.log.err("manifest '{s}': {s}", .{ manifest_path, @errorName(err) });
+        if (err != error.ParseZon) diagnostics.err("manifest '{s}': {s}", .{ manifest_path, @errorName(err) });
         return err;
     };
     const default_pivot = manifest.default_pivot orelse Point{ 0.5, 1 };
@@ -158,7 +157,7 @@ fn readManifest(ctx: Context, path: []const u8) !Manifest {
         .source = normalized,
         .diagnostics = &diagnostic,
     }) catch |err| {
-        if (err == error.ParseZon) diagnostic.log(path);
+        if (err == error.ParseZon) diagnostics.err("{f}", .{diagnostic.fmt(path)});
         return err;
     };
 }
@@ -204,7 +203,7 @@ fn loadPngs(ctx: Context, pivot: Point, sources: *std.ArrayList(pack.Source)) !v
     std.mem.sortUnstable([]const u8, files.items, {}, lexical);
     for (files.items) |name| {
         const image = ctx.image(name) catch |err| {
-            std.log.err("PNG frame '{s}': {s}", .{ name, @errorName(err) });
+            diagnostics.err("PNG frame '{s}': {s}", .{ name, @errorName(err) });
             return err;
         };
         try sources.append(ctx.a, .{
@@ -236,7 +235,7 @@ fn loadSheet(ctx: Context, opts: Options, pivot: Point, sources: *std.ArrayList(
         .{};
     const image_name = opts.image orelse meta.image orelse try std.fmt.allocPrint(a, "{s}.png", .{fileStem(opts.descriptor)});
     const image = ctx.image(image_name) catch |err| {
-        std.log.err("sheet PNG '{s}': {s}", .{ image_name, @errorName(err) });
+        diagnostics.err("sheet PNG '{s}': {s}", .{ image_name, @errorName(err) });
         return err;
     };
     if (meta.size) |size| {
@@ -250,15 +249,22 @@ fn loadSheet(ctx: Context, opts: Options, pivot: Point, sources: *std.ArrayList(
             }
         }
     }
+    var occupied = try std.DynamicBitSetUnmanaged.initEmpty(a, image.pixels.len);
+    defer occupied.deinit(a);
     var it = entries.object.iterator();
     var index: usize = 0;
     while (it.next()) |entry| : (index += 1) {
         const frame = std.json.parseFromValueLeaky(JsonFrame, a, entry.value_ptr.*, .{ .ignore_unknown_fields = true }) catch |err| {
-            std.log.err("descriptor frame '{s}': {s}", .{ entry.key_ptr.*, @errorName(err) });
+            diagnostics.err("descriptor frame '{s}': {s}", .{ entry.key_ptr.*, @errorName(err) });
             return err;
         };
-        const imported = importFrame(a, opts, pivot, frame, entry.key_ptr.*, image, meta, index) catch |err| {
-            std.log.err("descriptor frame '{s}': {s}", .{ entry.key_ptr.*, @errorName(err) });
+        const imported = importFrame(a, opts.format, pivot, frame, entry.key_ptr.*, image, meta, index, &occupied) catch |err| {
+            const reason = switch (err) {
+                error.RotatedFrame => "turn packer rotation off and export again",
+                error.OverlappingSheetRects => "overlapping frame rectangles; export one sheet page per descriptor",
+                else => @errorName(err),
+            };
+            diagnostics.err("descriptor frame '{s}': {s}", .{ entry.key_ptr.*, reason });
             return err;
         };
         try sources.append(a, imported);
@@ -281,11 +287,12 @@ fn loadSheet(ctx: Context, opts: Options, pivot: Point, sources: *std.ArrayList(
     }
 }
 
-fn importFrame(a: Allocator, opts: Options, pivot: Point, frame: JsonFrame, name: []const u8, image: png.Image, meta: Meta, index: usize) !pack.Source {
+fn importFrame(a: Allocator, format: Format, pivot: Point, frame: JsonFrame, name: []const u8, image: png.Image, meta: Meta, index: usize, occupied: *std.DynamicBitSetUnmanaged) !pack.Source {
+    if (frame.rotated) return error.RotatedFrame;
     if (frame.page != 0) return error.MultiImageDescriptor;
     const r = frame.frame;
-    const w = if (frame.rotated) r.h else r.w;
-    const h = if (frame.rotated) r.w else r.h;
+    const w = r.w;
+    const h = r.h;
     if (frame.trimmed and (frame.spriteSourceSize == null or frame.sourceSize == null))
         return error.MissingTrimGeometry;
     const tight = frame.spriteSourceSize orelse Rect{ .x = 0, .y = 0, .w = w, .h = h };
@@ -297,25 +304,20 @@ fn importFrame(a: Allocator, opts: Options, pivot: Point, frame: JsonFrame, name
         return error.InvalidSheetRect;
 
     const pixels = try a.alloc(png.Pixel, @as(usize, w) * h);
-    // A clockwise stored frame maps unrotated (x,y) to (h-1-y,x).
     for (0..h) |y| {
-        for (0..w) |x| {
-            const sx = @as(usize, r.x) + if (frame.rotated) h - 1 - y else x;
-            const sy = @as(usize, r.y) + if (frame.rotated) x else y;
-            pixels[y * w + x] = image.pixels[sy * image.width + sx];
+        const start = (@as(usize, r.y) + y) * image.width + r.x;
+        for (start..start + w) |pixel| {
+            if (occupied.isSet(pixel)) return error.OverlappingSheetRects;
+            occupied.set(pixel);
         }
+        @memcpy(pixels[y * w ..][0..w], image.pixels[start..][0..w]);
     }
     var px = pivot[0] * @as(f32, @floatFromInt(size.w));
     var py = pivot[1] * @as(f32, @floatFromInt(size.h));
-    if (opts.format == .caelus) {
+    if (format == .caelus) {
         if (frame.pivot) |p| {
-            if (opts.caelus_pivot == .trimmed) {
-                px = @as(f32, @floatFromInt(tight.x)) + p.x * @as(f32, @floatFromInt(w));
-                py = @as(f32, @floatFromInt(tight.y)) + (1 - p.y) * @as(f32, @floatFromInt(h));
-            } else {
-                px = p.x * @as(f32, @floatFromInt(size.w));
-                py = (1 - p.y) * @as(f32, @floatFromInt(size.h));
-            }
+            px = p.x * @as(f32, @floatFromInt(size.w));
+            py = (1 - p.y) * @as(f32, @floatFromInt(size.h));
         }
     } else {
         var found = false;
@@ -405,6 +407,6 @@ fn fileStem(name: []const u8) []const u8 {
 }
 
 fn unknownFrame(name: []const u8) error{UnknownFrame} {
-    std.log.err("no frame matches '{s}'", .{name});
+    diagnostics.err("no frame matches '{s}'", .{name});
     return error.UnknownFrame;
 }

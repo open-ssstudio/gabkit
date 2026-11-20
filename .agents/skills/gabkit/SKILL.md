@@ -30,8 +30,10 @@ vendor or fork GabKit code into a game.
 
 - **Package:** depend on GabKit in `build.zig.zon` (`.gabkit = .{ .path = "../gabkit" }` locally, or a pinned URL and
   hash), then import the umbrella module `gabkit` (`gabkit.rng`, `.config`, `.save`, `.flow`, `.sequencing`,
-  `.numeric`, `.collections`, `.ui_policy`, `.io`, `.hash`, `.foundation`). GabKit UI is the separate package in
+  `.anim`, `.numeric`, `.collections`, `.ui_policy`, `.io`, `.hash`, `.foundation`). GabKit UI is the separate package in
   `ui/` with modules `gk_ui` (format, bake, runtime) and `gk_ui_text` (text engine).
+- **Sprite animation:** bake sprite sets with `gabkit.addSpriteSet` and play them through the generated set module.
+  See [the sprite animation guide](../../../docs/anim.md).
 - A Zig game calls GabKit directly; the C ABI is only for hosts in other languages.
 - **Layering:** the game's rules modules import only GabKit and std, never SDL or a platform SDK, so `zig build test`
   runs them headless.

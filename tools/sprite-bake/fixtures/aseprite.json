@@ -1,22 +1,22 @@
 {
   "frames": {
     "c": {
-      "frame": {"x": 0, "y": 0, "w": 2, "h": 3},
-      "rotated": true,
+      "frame": {"x": 0, "y": 0, "w": 3, "h": 2},
+      "rotated": false,
       "trimmed": true,
       "spriteSourceSize": {"x": 2, "y": 1, "w": 3, "h": 2},
       "sourceSize": {"w": 9, "h": 6},
       "duration": 40
     },
     "a": {
-      "frame": {"x": 2, "y": 0, "w": 1, "h": 1},
+      "frame": {"x": 3, "y": 0, "w": 1, "h": 1},
       "rotated": false,
       "trimmed": false,
       "sourceSize": {"w": 1, "h": 1},
       "duration": 55
     },
     "b": {
-      "frame": {"x": 3, "y": 0, "w": 1, "h": 1},
+      "frame": {"x": 3, "y": 1, "w": 1, "h": 1},
       "rotated": false,
       "trimmed": false,
       "sourceSize": {"w": 1, "h": 1},
@@ -26,7 +26,7 @@
   "meta": {
     "app": "https://www.aseprite.org/",
     "image": "art.png",
-    "size": {"w": 4, "h": 3},
+    "size": {"w": 4, "h": 2},
     "frameTags": [
       {"name": "Run", "from": 0, "to": 2, "direction": "forward"},
       {"name": "Rewind", "from": 0, "to": 2, "direction": "reverse"},

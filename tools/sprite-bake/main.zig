@@ -7,9 +7,8 @@ const usage =
     \\Usage: gk-sprite-bake NAME SOURCE_DIR OUTPUT_DIR [options]
     \\  --format png|caelus|aseprite        --manifest FILE.anim.zon
     \\  --descriptor FILE.json             --image FILE.png
-    \\  --caelus-pivot trimmed|source       --page-size PIXELS
+    \\  --page-size PIXELS                  --page-count COUNT
     \\  --padding PIXELS                   --straight
-    \\  --page-count COUNT
     \\
 ;
 
@@ -57,8 +56,6 @@ fn run(a: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !void {
             import_options.descriptor = value;
         } else if (std.mem.eql(u8, arg, "--image")) {
             import_options.image = value;
-        } else if (std.mem.eql(u8, arg, "--caelus-pivot")) {
-            import_options.caelus_pivot = std.meta.stringToEnum(input.CaelusPivot, value) orelse return error.Usage;
         } else if (std.mem.eql(u8, arg, "--page-size")) {
             pack_options.page_size = try std.fmt.parseInt(u16, value, 10);
         } else if (std.mem.eql(u8, arg, "--padding")) {

@@ -4,6 +4,7 @@ const pack = @import("pack.zig");
 const png = @import("png.zig");
 const input = @import("import.zig");
 const bake = @import("bake.zig");
+const diagnostics = @import("diagnostics.zig");
 const testing = std.testing;
 
 fn load(comptime name: []const u8) !anim.SpriteSet {
@@ -28,7 +29,8 @@ test "PNG wildcard ordering, sidecar settings, deduplicated pixels, typed ids" {
     try durations(set, walk, &.{ 80, 80 });
     try durations(set, attack, &.{ 35, 60 });
     var player: anim.Player = .{};
-    try player.play(ids.Clip.attack, .{});
+    try ids.play(&player, .attack, .{});
+    try testing.expect(@typeInfo(@TypeOf(ids.play)).@"fn".param_types[1] == ids.Clip);
     var buffer: [1]anim.Event = undefined;
     var sink: anim.EventSink = .{ .buffer = &buffer };
     player.step(set, 35, &sink);
@@ -50,7 +52,7 @@ test "PNG wildcard ordering, sidecar settings, deduplicated pixels, typed ids" {
     try testing.expectEqual(png.Pixel{ 120, 0, 0, 128 }, image.pixels[@as(usize, first.y) * image.width + first.x]);
 }
 
-test "Caelus imports stored rotation and both pivot conventions" {
+test "Caelus crops the frame and converts its authored untrimmed bottom-left pivot" {
     const ids = @import("caelus");
     const set = try load("caelus_blob");
     _ = ids.Event;
@@ -60,11 +62,10 @@ test "Caelus imports stored rotation and both pivot conventions" {
     const r = set.regions[set.frames[clip.first_frame].region];
     try testing.expectEqual(@as(u16, 3), r.w);
     try testing.expectEqual(@as(u16, 2), r.h);
-    try testing.expectEqual(@as(f32, 4.25), r.pivot_x);
-    try testing.expectEqual(@as(f32, 2.5), r.pivot_y);
-    const alternative = try load("caelus_source_blob");
-    try testing.expectEqual(@as(f32, 6.75), alternative.regions[0].pivot_x);
-    try testing.expectEqual(@as(f32, 4.5), alternative.regions[0].pivot_y);
+    try testing.expectEqual(@as(u16, 2), r.trim_x);
+    try testing.expectEqual(@as(u16, 1), r.trim_y);
+    try testing.expectEqual(@as(f32, 6.75), r.pivot_x);
+    try testing.expectEqual(@as(f32, 4.5), r.pivot_y);
     const image = try png.decode(testing.allocator, @embedFile("caelus_page"));
     defer testing.allocator.free(image.pixels);
     const top = @as(usize, r.y) * image.width + r.x;
@@ -133,6 +134,82 @@ test "multipage MaxRects packing keeps padded rectangles disjoint and extrudes e
                 try testing.expectEqual(source.image.pixels[sy * r.w + sx], page.pixels[(@as(usize, r.y - 2) + y) * page.width + r.x - 2 + x]);
             }
         }
+    }
+}
+
+test "bake emits every declared atlas page and references both from the blob" {
+    const set = try load("multipage_blob");
+    const pngs = .{ @embedFile("multipage_page_0"), @embedFile("multipage_page_1") };
+    try testing.expectEqual(pngs.len, set.pages.len);
+    inline for (pngs, 0..) |bytes, i| {
+        const image = try png.decode(testing.allocator, bytes);
+        defer testing.allocator.free(image.pixels);
+        try testing.expectEqual(set.pages[i].width, image.width);
+        try testing.expectEqual(set.pages[i].height, image.height);
+    }
+    const walk = set.clips[@backingInt(@import("example").Clip.walk)];
+    const attack = set.clips[@backingInt(@import("example").Clip.attack)];
+    const hold_tile = set.regions[set.frames[walk.first_frame].region];
+    const attack_tile = set.regions[set.frames[attack.first_frame + 1].region];
+    try testing.expect(hold_tile.page != attack_tile.page);
+}
+
+test "bake rejects oversized frames and identifiers that collide after sanitizing" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    diagnostics.expected_test_error = true;
+    defer diagnostics.expected_test_error = false;
+    const set: input.Result = .{
+        .sources = &.{.{
+            .name = "wide",
+            .image = .{ .width = 2, .height = 1, .pixels = &.{ .{ 255, 0, 0, 255 }, .{ 255, 0, 0, 255 } } },
+            .source_w = 2,
+            .source_h = 1,
+            .pivot_x = 1,
+            .pivot_y = 1,
+        }},
+        .clips = &.{
+            .{ .name = "Swipe Left", .frames = &.{0} },
+            .{ .name = "swipe-left", .frames = &.{0} },
+        },
+        .default_ms = 50,
+    };
+    try testing.expectError(error.OversizedFrame, bake.bake(a, set, .{ .page_size = 3 }));
+    try testing.expectError(error.IdentifierCollision, bake.bake(a, set, .{}));
+}
+
+test "import rejects malformed manifests and malformed, rotated, or overlapping descriptors" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var dir = testing.tmpDir(.{});
+    defer dir.cleanup();
+    diagnostics.expected_test_error = true;
+    defer diagnostics.expected_test_error = false;
+
+    const manifest = "sprites.anim.zon";
+    try dir.dir.writeFile(io, .{ .sub_path = manifest, .data = ".{ .default_ms = }" });
+    try testing.expectError(error.ParseZon, input.load(a, io, dir.dir, .{}));
+
+    try dir.dir.writeFile(io, .{ .sub_path = manifest, .data = @embedFile("fixtures/caelus.anim.zon") });
+    try dir.dir.writeFile(io, .{ .sub_path = "sheet.png", .data = @embedFile("caelus_page") });
+    const descriptors = .{
+        .{ error.MissingField, "{\"frames\":{\"swipe\":{}}}" },
+        .{
+            error.RotatedFrame,
+            \\{"frames":{"swipe":{"frame":{"x":0,"y":0,"w":2,"h":1},"rotated":true}}}
+        },
+        .{
+            error.OverlappingSheetRects,
+            \\{"frames":{"first":{"frame":{"x":0,"y":0,"w":2,"h":2}},
+            \\"second":{"frame":{"x":1,"y":1,"w":2,"h":2}}}}
+        },
+    };
+    inline for (descriptors) |case| {
+        try dir.dir.writeFile(io, .{ .sub_path = "sheet.json", .data = case[1] });
+        try testing.expectError(case[0], input.load(a, io, dir.dir, .{ .format = .caelus }));
     }
 }
 
