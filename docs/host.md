@@ -305,13 +305,20 @@ paint-table entry, and a scratch atlas upload. Warm renders the primary passes i
 one-pixel target using the supplied dimensions for preparation and clipping. Supply
 `WarmOptions.target` to render to an existing primary attachment and use its dimensions. Warm
 renders every offscreen layer into its actual target. Targets passed through `.target` or
-`.offscreen` may be overwritten according to the frame's clears and draws. Warm waits for
-in-flight frames and can also run after presentation starts.
+`.offscreen` may be overwritten according to the frame's clears and draws. Warm submits the frame
+several times (four command buffers on Vulkan, five on Metal), so an offscreen layer without a
+clear accumulates the boot draws that many times. Warm waits for in-flight frames and can also run
+after presentation starts. With `window` set and no `width`/`height`, warm prepares and clips at the
+window's drawable size.
 
 Pass the claimed `WarmOptions.window` to initialize cached drawable metrics and warm the real
 swapchain pipelines. The drawer caches pixel size on first use of a window and updates it from
 `SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED`. If that event is disabled or a global SDL event filter is
-installed, the drawer queries pixel sizes directly. If the window is unavailable at boot, pass its
+installed, the drawer queries pixel sizes directly. That check runs at present time, so after
+re-enabling the event or removing a filter, the first present can prepare at the previous size;
+the next frame recovers. The cache holds one window: a drawer that alternates between windows
+re-registers its watch on every switch and allocates. Presenting reads SDL's event filter, which
+takes SDL's event-watch lock, so an event watch callback must never wait for the render thread. If the window is unavailable at boot, pass its
 `WarmOptions.swapchain_format` when known. With both options omitted, warm reuses any existing
 swapchain set. A swapchain with the RGBA8 offscreen format shares the offscreen pipelines. Warm binds all eight variants in each applicable set, including the six sprite blend
 pipelines, straight-alpha sprites and the shared bitmap/SDF glyph pipeline. The binds use compatible

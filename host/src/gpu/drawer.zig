@@ -113,8 +113,10 @@ pub const Frame = struct {
 };
 
 pub const WarmOptions = struct {
-    width: u32 = 1,
-    height: u32 = 1,
+    /// Preparation and clip size for the primary passes. Defaults to the window's drawable size
+    /// when `window` is set, else 1.
+    width: ?u32 = null,
+    height: ?u32 = null,
     /// Optional persistent offscreen target. Warm overwrites its contents.
     target: ?Offscreen = null,
     /// Representative boot frame. Warm renders its offscreen layers into their actual targets.
@@ -656,11 +658,14 @@ pub const Drawer = struct {
         }
         // Cheap at boot; lets warm follow already-rendered frames.
         try drawer.wait();
+        var window_size: DrawableSize.Pixels = .{ .width = 1, .height = 1 };
         const format = if (options.window) |window| blk: {
             const format = try drawer.windowFormat(window);
-            _ = try drawer.drawableSize(window);
+            window_size = try drawer.drawableSize(window);
             break :blk format;
         } else options.swapchain_format orelse drawer.swapchain_format;
+        const width = options.width orelse window_size.width;
+        const height = options.height orelse window_size.height;
         if (options.swapchain_format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID) return error.SwapchainAcquire;
         _ = try drawer.pipelinesForFormat(format);
         drawer.atlas_slot = null;
@@ -671,11 +676,11 @@ pub const Drawer = struct {
         const target: Target = if (options.target) |target|
             .{ .texture = target.texture, .width = target.width, .height = target.height }
         else blk: {
-            _ = try rgbaBytes(options.width, options.height);
+            _ = try rgbaBytes(width, height);
             // Retain the tiny attachments so Vulkan defers their allocating destruction to teardown.
             if (drawer.warm_target == null)
                 drawer.warm_target = try device.image(1, 1, 1, dev.rgba, sdl.SDL_GPU_TEXTUREUSAGE_COLOR_TARGET, false);
-            break :blk .{ .texture = drawer.warm_target, .width = options.width, .height = options.height, .scratch = true };
+            break :blk .{ .texture = drawer.warm_target, .width = width, .height = height, .scratch = true };
         };
 
         const sample: Frame = .{
