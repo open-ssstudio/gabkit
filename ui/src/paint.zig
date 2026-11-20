@@ -56,7 +56,7 @@ pub const Paint = struct {
                 .yx = parent.yx * xx + parent.sy * yx,
                 .dx = parent.sx * tx + parent.xy * ty + parent.dx,
                 .dy = parent.yx * tx + parent.sy * ty + parent.dy,
-                .border = parent.border * @min(@as(f64, p.sx), p.sy),
+                .border = parent.border * @min(@as(f64, @abs(p.sx)), @abs(p.sy)),
                 .rotated = true,
                 .tint = parent.tint,
             };
@@ -68,7 +68,7 @@ pub const Paint = struct {
             .sy = parent.sy * p.sy,
             .dx = parent.dx + parent.sx * (pivot_x * (1 - @as(f64, p.sx)) + dx),
             .dy = parent.dy + parent.sy * (pivot_y * (1 - @as(f64, p.sy)) + dy),
-            .border = parent.border * @min(@as(f64, p.sx), p.sy),
+            .border = parent.border * @min(@as(f64, @abs(p.sx)), @abs(p.sy)),
             .tint = parent.tint,
         };
     }
@@ -87,7 +87,7 @@ pub const Paint = struct {
     }
 
     pub fn minScale(map: Paint) f64 {
-        if (!map.rotated) return @min(map.sx, map.sy);
+        if (!map.rotated) return @min(@abs(map.sx), @abs(map.sy));
         const a = map.sx * map.sx + map.yx * map.yx;
         const b = map.xy * map.xy + map.sy * map.sy;
         const cross = map.sx * map.xy + map.yx * map.sy;
@@ -98,7 +98,18 @@ pub const Paint = struct {
     }
 
     pub fn affine(map: Paint, t: *const Tree, origin: draw.Rect) ?draw.Affine {
-        if (!map.rotated) return null;
+        if (!map.rotated) {
+            if (map.sx > 0 and map.sy > 0) return null;
+            return .{
+                .xx = if (map.sx < 0) -1 else 1,
+                .yy = if (map.sy < 0) -1 else 1,
+                .xy = 0,
+                .yx = 0,
+                .dx = 0,
+                .dy = 0,
+                .snapped = true,
+            };
+        }
         const at = layout.origin(t);
         const x = @as(f64, origin.x) * map.sx + @as(f64, origin.y) * map.xy + map.dx;
         const y = @as(f64, origin.x) * map.yx + @as(f64, origin.y) * map.sy + map.dy;
@@ -113,7 +124,13 @@ pub const Paint = struct {
     }
 
     pub fn destination(map: Paint, t: *const Tree, r: draw.Rect) draw.Rect {
-        if (!map.rotated) return map.scissor(t, r);
+        if (!map.rotated) {
+            var bounds = map.scissor(t, r);
+            // Keep positive extents in paint order. The affine reflects the snapped vertices.
+            if (map.sx < 0) bounds.x = -bounds.x - bounds.w;
+            if (map.sy < 0) bounds.y = -bounds.y - bounds.h;
+            return bounds;
+        }
         return .{ .x = r.x * t.scale, .y = r.y * t.scale, .w = r.w * t.scale, .h = r.h * t.scale };
     }
 
@@ -123,10 +140,10 @@ pub const Paint = struct {
             return .{ .x = @floatCast(ink.left), .y = @floatCast(ink.top), .w = @floatCast(ink.right - ink.left), .h = @floatCast(ink.bottom - ink.top) };
         }
         return .{
-            .x = @floatCast(@as(f64, r.x) * map.sx + map.dx),
-            .y = @floatCast(@as(f64, r.y) * map.sy + map.dy),
-            .w = @floatCast(@as(f64, r.w) * map.sx),
-            .h = @floatCast(@as(f64, r.h) * map.sy),
+            .x = @floatCast((@as(f64, r.x) + if (map.sx < 0) r.w else 0) * map.sx + map.dx),
+            .y = @floatCast((@as(f64, r.y) + if (map.sy < 0) r.h else 0) * map.sy + map.dy),
+            .w = @floatCast(@as(f64, r.w) * @abs(map.sx)),
+            .h = @floatCast(@as(f64, r.h) * @abs(map.sy)),
         };
     }
 
@@ -147,7 +164,12 @@ pub const Paint = struct {
         const top = snap(y * t.scale + offset[1]);
         const right = snap((x + @as(f64, r.w) * map.sx) * t.scale + offset[0]);
         const bottom = snap((y + @as(f64, r.h) * map.sy) * t.scale + offset[1]);
-        return .{ .x = left, .y = top, .w = right - left, .h = bottom - top };
+        return .{
+            .x = if (map.sx < 0) right else left,
+            .y = if (map.sy < 0) bottom else top,
+            .w = if (map.sx < 0) left - right else right - left,
+            .h = if (map.sy < 0) top - bottom else bottom - top,
+        };
     }
 };
 
@@ -199,10 +221,10 @@ pub const Ink = struct {
             };
         }
         return .{
-            .left = ink.left * map.sx + map.dx,
-            .top = ink.top * map.sy + map.dy,
-            .right = ink.right * map.sx + map.dx,
-            .bottom = ink.bottom * map.sy + map.dy,
+            .left = (if (map.sx < 0) ink.right else ink.left) * map.sx + map.dx,
+            .top = (if (map.sy < 0) ink.bottom else ink.top) * map.sy + map.dy,
+            .right = (if (map.sx < 0) ink.left else ink.right) * map.sx + map.dx,
+            .bottom = (if (map.sy < 0) ink.top else ink.bottom) * map.sy + map.dy,
         };
     }
 

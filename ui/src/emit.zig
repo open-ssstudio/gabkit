@@ -116,7 +116,7 @@ fn ownGeometry(t: *Tree, n: *Node, map: Paint, a: Allocator, commands: *std.Arra
                         continue;
                     },
                 }
-                const slope = attrs.slant * @as(f32, @floatCast((if (map.rotated) 1 else map.sx) * t.scale));
+                const slope = attrs.slant * @as(f32, @floatCast((if (map.rotated) 1 else @abs(map.sx)) * t.scale));
                 shear = .{ slope * (attrs.baseline - g.dst.y), slope * (attrs.baseline - g.dst.y - g.dst.h) };
                 bold = attrs.bold;
                 if (attrs.em > 0) em = attrs.em;

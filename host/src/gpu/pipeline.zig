@@ -81,7 +81,7 @@ fn create(device: device_api.Device, vs: *sdl.SDL_GPUShader, fs: *sdl.SDL_GPUSha
         .vertex_shader = vs,
         .fragment_shader = fs,
         .primitive_type = sdl.SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
-        .rasterizer_state = .{ .enable_depth_clip = true },
+        .rasterizer_state = .{ .cull_mode = sdl.SDL_GPU_CULLMODE_NONE, .enable_depth_clip = true },
         .vertex_input_state = .{
             .vertex_buffer_descriptions = &streams,
             .num_vertex_buffers = streams.len,

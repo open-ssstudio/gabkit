@@ -189,8 +189,8 @@ target to transparent black, so a first load never reads undefined memory. Follo
 
 UI quads and nine-slices use the raylib backend's triangle order. Rotated commands carry an affine
 that applies to every vertex, including each nine-slice piece and the italic offsets on glyphs.
-Nine-slice destination borders round to pixels on the unrotated path. Both paths use the
-accumulated minimum paint scale for the border size.
+Nine-slice destination borders round to pixels on the unrotated path, including axis-aligned
+reflections. Both paths use the accumulated minimum absolute paint scale for the border size.
 `Options.linear` sets the default sampler. A sprite can override it with `Sprite.filter`, and a UI
 layer can supply one optional filter per draw command through `UiLayer.filters`. Nested clips
 intersect and restore the enclosing clip. Texture, sampler, clip and pipeline changes split
@@ -256,9 +256,10 @@ engine returns `error.BadAtlasId` for a missing ID and may sample the wrong glyp
 collides. Give each engine its own drawer and atlas uploads.
 
 The three fenced slots each hold vertex staging and a device vertex buffer. The atlas uses one
-fixed-size GPU upload buffer and a retained CPU queue for retrying snapshots. Set `upload_bytes` to
-zero to defer allocation of the default-size buffer until the first upload. Each copy batch fits
-the staging buffer and its region table. A large update can span batches, with a fence wait before
+reusable GPU upload buffer and a retained CPU queue for retrying snapshots. Set `upload_bytes` to
+zero to defer allocation of the default-size buffer until the first upload or boot warm-up. Normal
+copy batches fit the configured byte limit and region table. Boot warm-up can retain a larger
+staging buffer to fit a full snapshot in a single mapping. A large update can span batches, with a fence wait before
 reusing the buffer. The final batch can share the draw submission. Geometry grows at the frame
 boundary and uses bounded index chunks. Adjacent layers on the same target share a render pass.
 Offscreen switches reserve pass records at the frame boundary and share the same vertex upload.
@@ -297,8 +298,26 @@ remain compatible. Otherwise it prepares and uploads the whole first layer. Each
 accumulates pending vertex ranges until its next submission. The drawer keeps paint order and
 caches the visible runs when a paint table stays stationary.
 
+Call `Drawer.warm(.{})` once during boot on the thread that submits frames, after creating the
+drawer and before presenting. This replaces per-screen priming of SDL's submission pools. To warm
+with real resources, pass the first prepared `Frame` and its drawable width and height. Include the
+text snapshot as in a normal frame and use a workload representative of the resources drawn together.
+The default exercises one solid quad, a paint-table entry, and a scratch atlas upload. Warm renders
+through a single offscreen attachment. By default it prepares and clips against the supplied dimensions
+and rasterizes into a retained one-pixel target. Supply an existing `WarmOptions.target` to warm and
+overwrite that attachment instead. Swapchain resources, larger workloads and new glyphs can still
+require allocation as they are introduced.
+
+SDL 3.4.20's Vulkan backend acquires command buffers from a per-thread LIFO pool. Submission checks
+earlier fences after acquiring the new fence and adds the current buffer to the submitted list after
+cleanup. The drawer reserves four command buffers before submitting, covering its three fenced slots
+and one auxiliary submission such as a readback or atlas copy. It stages each vertex slot and holds
+all four fences through one wait. Metal uses one device wait because its fence wait leaves completed
+buffers in the submitted list. The drawer then records and cancels into the next four buffers in the
+pool to cover buffers SDL may have reclaimed from earlier boot copies during the wait.
+
 The host GPU test warms a shared shaped engine and redraws four screens interleaved with world
-sprites for 64 measured frames, including scrolling and text changes. It checks UI, text engine and
+sprites for 64 measured frames, including scroll, paint-table and text changes. It checks UI, text engine and
 drawer allocations, and counts SDL allocation calls and requested bytes through `SDL_SetMemoryFunctions`. The test also checks atlas upload retries and
 growth with controlled glyph data. It checks the full pixels after drawing a low-resolution target,
 resuming the primary attachment and sampling the low-resolution texture at two offsets. That path

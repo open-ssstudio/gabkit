@@ -112,6 +112,15 @@ pub const Frame = struct {
     }
 };
 
+pub const WarmOptions = struct {
+    width: u32 = 1,
+    height: u32 = 1,
+    /// Optional persistent offscreen target. Warm overwrites its contents.
+    target: ?Offscreen = null,
+    /// Representative boot frame with a single target. Null uses a one-pixel sample.
+    frame: ?Frame = null,
+};
+
 pub const Profile = struct {
     clock: ?*const fn () u64 = null,
     on_stage: ?*const fn (Stage) void = null,
@@ -152,6 +161,14 @@ const VertexRange = struct {
 };
 
 const slot_count = 3;
+// A readback or atlas copy can acquire before SDL's next submit recycles the frame buffers.
+const warm_depth = slot_count + 1;
+
+const StagedAtlas = struct {
+    staging: *sdl.SDL_GPUTransferBuffer,
+    regions: []const atlas.Region,
+    scratch_texture: ?*sdl.SDL_GPUTexture = null,
+};
 
 const VertexRanges = struct {
     // Each fenced slot can accumulate one patch per frame before reuse, plus the live suffix.
@@ -233,6 +250,7 @@ const Target = struct {
     width: u32,
     height: u32,
     window: ?*sdl.SDL_Window = null,
+    scratch: bool = false,
 };
 
 const RenderPass = struct {
@@ -339,6 +357,7 @@ pub const Drawer = struct {
     arrays: [2]atlas.Array,
     regions: []atlas.Region,
     atlas_staging: ?*sdl.SDL_GPUTransferBuffer = null,
+    atlas_staging_capacity: u32 = 0,
     atlas_slot: ?usize = null,
     queued: std.ArrayList(QueuedUpload) = .empty,
     upload_pixels: std.ArrayList(u8) = .empty,
@@ -355,6 +374,8 @@ pub const Drawer = struct {
     swapchain_format: sdl.SDL_GPUTextureFormat = sdl.SDL_GPU_TEXTUREFORMAT_INVALID,
     samplers: [4]?*sdl.SDL_GPUSampler = @splat(null),
     solid: ?Texture = null,
+    warm_target: ?*sdl.SDL_GPUTexture = null,
+    warm_atlas: ?*sdl.SDL_GPUTexture = null,
 
     pub fn init(a: std.mem.Allocator, device: Device, options: Options) !Drawer {
         if (options.max_quads == 0 or options.max_uploads == 0 or !std.math.isFinite(options.sdf_spread) or options.sdf_spread <= 0)
@@ -390,8 +411,7 @@ pub const Drawer = struct {
         };
         errdefer drawer.deinit();
         try drawer.allocateSlots(&drawer.slots, vertex_bytes);
-        if (options.upload_bytes != 0)
-            drawer.atlas_staging = try device.transfer(sdl.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, options.upload_bytes);
+        try drawer.reserveAtlasStaging(options.upload_bytes);
         drawer.index = try drawer.makeIndices();
         drawer.pipelines = try .init(device, dev.rgba);
         for (&drawer.samplers, 0..) |*out, i| {
@@ -435,6 +455,8 @@ pub const Drawer = struct {
         drawer.upload_pixels.deinit(drawer.allocator);
         if (drawer.index) |index| sdl.SDL_ReleaseGPUBuffer(gpu, index);
         if (drawer.solid) |solid| drawer.releaseTexture(solid);
+        if (drawer.warm_target) |target| sdl.SDL_ReleaseGPUTexture(gpu, target);
+        if (drawer.warm_atlas) |texture| sdl.SDL_ReleaseGPUTexture(gpu, texture);
         drawer.pipelines.deinit(drawer.device);
         drawer.swapchain_pipelines.deinit(drawer.device);
         for (drawer.samplers) |s| if (s) |handle| sdl.SDL_ReleaseGPUSampler(gpu, handle);
@@ -454,6 +476,119 @@ pub const Drawer = struct {
     pub fn wait(drawer: *Drawer) !void {
         try drawer.waitUnfenced();
         for (&drawer.slots) |*slot| try slot.wait(drawer.device);
+    }
+
+    /// Prime frame submission on the render thread during boot.
+    pub fn warm(drawer: *Drawer, options: WarmOptions) !void {
+        const device = drawer.device;
+        const gpu = device.handle;
+        if (options.target) |target| {
+            if (target.device.handle != gpu) return error.WrongDevice;
+        }
+        if (options.frame) |frame| for (frame.layers) |layer| {
+            if (layer == .offscreen) return error.WarmSecondaryTarget;
+        };
+        for (drawer.slots) |slot| if (slot.fence != null) return error.DrawerBusy;
+        try drawer.waitUnfenced();
+        drawer.atlas_slot = null;
+        drawer.prefix = null;
+        defer drawer.prefix = null;
+        errdefer for (&drawer.arrays) |*array| array.rollback();
+
+        const target: Target = if (options.target) |target|
+            .{ .texture = target.texture, .width = target.width, .height = target.height }
+        else blk: {
+            _ = try rgbaBytes(options.width, options.height);
+            // Retain the tiny attachments so Vulkan defers their allocating destruction to teardown.
+            if (drawer.warm_target == null)
+                drawer.warm_target = try device.image(1, 1, 1, dev.rgba, sdl.SDL_GPU_TEXTUREUSAGE_COLOR_TARGET, false);
+            break :blk .{ .texture = drawer.warm_target, .width = options.width, .height = options.height, .scratch = true };
+        };
+
+        const sample: Frame = .{
+            .clear = if (options.frame) |frame| frame.clear else black,
+            .ui_commands = &.{.{ .solid = .{
+                .dst = .{ .x = 0, .y = 0, .w = 1, .h = 1 },
+                .tint = .{ .r = 255, .g = 255, .b = 255, .a = 0 },
+                .paint_slot = 1,
+            } }},
+            .ui_paint_table = &.{ .{}, .{} },
+        };
+        const frame = options.frame orelse sample;
+        try drawer.queueFrameText(frame.text);
+        try drawer.prepareFrame(target, frame);
+        if (drawer.batch.used == 0) try drawer.prepareFrame(target, sample);
+        if (drawer.paint_entries.items.len == 1) try drawer.paint_entries.append(drawer.allocator, .{});
+        const paints = std.mem.sliceAsBytes(drawer.paint_entries.items);
+        const ranges = [_]VertexRange{.{ .begin = 0, .end = drawer.batch.used }};
+        for (&drawer.slots) |*slot| {
+            try slot.reservePaint(device, drawer.paint_entries.items.len);
+            _ = try drawer.stageVertices(slot, &ranges);
+            try drawer.stagePaint(slot, paints);
+            slot.paint_revision = null;
+        }
+        drawer.batch.resolveClips(drawer.paint_entries.items);
+        const staging_bytes = drawer.atlasUploadBytes();
+        const count = drawer.queued.items.len;
+        // Fit the complete boot snapshot in one mapping even if normal frames split uploads.
+        var needed: usize = 0;
+        for (drawer.queued.items) |item|
+            needed = try std.math.add(usize, std.mem.alignForward(usize, needed, 4), @as(usize, item.upload.w) * item.upload.h);
+        const bytes = std.math.cast(u32, needed) orelse return error.AtlasUploadSize;
+        try drawer.reserveAtlasStaging(@max(bytes, staging_bytes));
+        const staging = drawer.atlas_staging.?;
+        const regions = if (count > drawer.regions.len) try drawer.allocator.alloc(atlas.Region, count) else drawer.regions;
+        defer if (count > drawer.regions.len) drawer.allocator.free(regions);
+
+        const sample_region: atlas.Region = .{ .offset = 0, .layer = 0, .mode = .bitmap, .x = 0, .y = 0, .w = 1, .h = 1 };
+        var cursor: UploadCursor = .{};
+        const uploads: StagedAtlas = if (count == 0) blk: {
+            if (drawer.warm_atlas == null)
+                drawer.warm_atlas = try device.image(1, 1, 1, dev.coverage, sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER, true);
+            const raw = sdl.SDL_MapGPUTransferBuffer(gpu, staging, false) orelse return error.TransferMap;
+            @as(*u8, @ptrCast(raw)).* = 0;
+            sdl.SDL_UnmapGPUTransferBuffer(gpu, staging);
+            break :blk .{ .staging = staging, .regions = (&sample_region)[0..1], .scratch_texture = drawer.warm_atlas };
+        } else .{
+            .staging = staging,
+            .regions = try drawer.stageUploadBatch(&cursor, staging, drawer.atlas_staging_capacity, regions),
+        };
+        std.debug.assert(cursor.item == count);
+
+        var commands: [warm_depth]?*sdl.SDL_GPUCommandBuffer = @splat(null);
+        defer for (commands) |cmd| if (cmd) |pending| {
+            _ = sdl.SDL_CancelGPUCommandBuffer(pending);
+        };
+        var fences: [warm_depth]?*sdl.SDL_GPUFence = @splat(null);
+        defer for (fences) |fence| if (fence) |submitted| sdl.SDL_ReleaseGPUFence(gpu, submitted);
+
+        // Acquire the entire batch before submitting any of it so pool depth cannot depend on GPU timing.
+        for (&commands, 0..) |*out, i| {
+            out.* = try device.command();
+            _ = drawer.encodeFrame(out.*.?, &drawer.slots[i % slot_count], target, drawer.pipelines, 0, &ranges, paints.len, uploads);
+        }
+        drawer.unfenced_submit = true;
+        for (&commands, &fences) |*out, *fence| {
+            const cmd = out.*.?;
+            out.* = null;
+            fence.* = sdl.SDL_SubmitGPUCommandBufferAndAcquireFence(cmd) orelse return error.GpuSubmit;
+        }
+        // Metal only recycles completed command buffers on a device wait or another submit.
+        const waited = if (device.metal)
+            sdl.SDL_WaitForGPUIdle(gpu)
+        else
+            sdl.SDL_WaitForGPUFences(gpu, true, &fences, fences.len);
+        if (!waited) return error.GpuWait;
+        drawer.unfenced_submit = false;
+        // The wait also recycles earlier startup copies. Prime the next buffers in the
+        // LIFO pool in case those copies returned with smaller tracking arrays.
+        for (&commands, 0..) |*out, i| {
+            out.* = try device.command();
+            _ = drawer.encodeFrame(out.*.?, &drawer.slots[i % slot_count], target, drawer.pipelines, 0, &ranges, paints.len, uploads);
+        }
+        for (&drawer.arrays) |*array| array.committed = array.count;
+        drawer.queued.clearRetainingCapacity();
+        drawer.upload_pixels.clearRetainingCapacity();
     }
 
     fn waitUnfenced(drawer: *Drawer) !void {
@@ -803,7 +938,7 @@ pub const Drawer = struct {
                 };
             }
         }
-        geometry.quad(.{ .texture = texture, .src = g.src, .dst = g.dst, .tint = g.tint, .shear = g.shear }, if (is_sdf or g.affine != null) .glyph_linear else .glyph_point, style, g.affine);
+        geometry.quad(.{ .texture = texture, .src = g.src, .dst = g.dst, .tint = g.tint, .shear = g.shear }, if (is_sdf or (if (g.affine) |m| !m.snapped else false)) .glyph_linear else .glyph_point, style, g.affine);
     }
 
     fn reserveAtlasPage(drawer: *Drawer, info: ui.text_api.AtlasInfo, id: u16) !void {
@@ -971,16 +1106,15 @@ pub const Drawer = struct {
         }
     }
 
-    fn stageUploadBatch(drawer: *Drawer, cursor: *UploadCursor) ![]const atlas.Region {
+    fn stageUploadBatch(drawer: *Drawer, cursor: *UploadCursor, staging: *sdl.SDL_GPUTransferBuffer, staging_bytes: u32, regions: []atlas.Region) ![]const atlas.Region {
         const gpu = drawer.device.handle;
-        const raw = sdl.SDL_MapGPUTransferBuffer(gpu, drawer.atlas_staging, false) orelse return error.TransferMap;
-        defer sdl.SDL_UnmapGPUTransferBuffer(gpu, drawer.atlas_staging);
+        const raw = sdl.SDL_MapGPUTransferBuffer(gpu, staging, false) orelse return error.TransferMap;
+        defer sdl.SDL_UnmapGPUTransferBuffer(gpu, staging);
         const memory: [*]u8 = @ptrCast(raw);
         var count: usize = 0;
         var end: usize = 0;
         const queued = drawer.queued.items;
-        const staging_bytes = if (drawer.options.upload_bytes == 0) default_upload_bytes else drawer.options.upload_bytes;
-        while (cursor.item < queued.len and count < drawer.regions.len) : (count += 1) {
+        while (cursor.item < queued.len and count < regions.len) : (count += 1) {
             const offset = std.mem.alignForward(usize, end, 4);
             if (offset >= staging_bytes) break;
             const item = queued[cursor.item];
@@ -995,7 +1129,7 @@ pub const Drawer = struct {
             @memcpy(memory[offset..][0..bytes], drawer.upload_pixels.items[start..][0..bytes]);
             end = offset + bytes;
             const array = drawer.arrays[@backingInt(item.info.mode)];
-            drawer.regions[count] = .{
+            regions[count] = .{
                 .offset = @intCast(offset),
                 .layer = array.find(u.atlas).?,
                 .mode = item.info.mode,
@@ -1014,15 +1148,15 @@ pub const Drawer = struct {
                 cursor.y = 0;
             }
         }
-        return drawer.regions[0..count];
+        return regions[0..count];
     }
 
-    fn encodeUploads(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, regions: []const atlas.Region) void {
+    fn encodeUploads(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, uploads: StagedAtlas) void {
         const copy = sdl.SDL_BeginGPUCopyPass(cmd);
         defer sdl.SDL_EndGPUCopyPass(copy);
-        for (regions) |region| {
-            sdl.SDL_UploadToGPUTexture(copy, &.{ .transfer_buffer = drawer.atlas_staging, .offset = region.offset }, &.{
-                .texture = drawer.arrays[@backingInt(region.mode)].handle,
+        for (uploads.regions) |region| {
+            sdl.SDL_UploadToGPUTexture(copy, &.{ .transfer_buffer = uploads.staging, .offset = region.offset }, &.{
+                .texture = uploads.scratch_texture orelse drawer.arrays[@backingInt(region.mode)].handle,
                 .layer = region.layer,
                 .x = region.x,
                 .y = region.y,
@@ -1033,17 +1167,31 @@ pub const Drawer = struct {
         }
     }
 
+    fn atlasUploadBytes(drawer: *const Drawer) u32 {
+        return if (drawer.options.upload_bytes == 0) default_upload_bytes else drawer.options.upload_bytes;
+    }
+
+    fn reserveAtlasStaging(drawer: *Drawer, bytes: u32) !void {
+        if (bytes <= drawer.atlas_staging_capacity) return;
+        const device = drawer.device;
+        const next = try device.transfer(sdl.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, bytes);
+        if (drawer.atlas_staging) |old| sdl.SDL_ReleaseGPUTransferBuffer(device.handle, old);
+        drawer.atlas_staging = next;
+        drawer.atlas_staging_capacity = bytes;
+    }
+
     fn uploadBeforeDraw(drawer: *Drawer, slot: *Slot) ![]const atlas.Region {
         if (drawer.queued.items.len == 0) return &.{};
-        if (drawer.atlas_staging == null)
-            drawer.atlas_staging = try drawer.device.transfer(sdl.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, default_upload_bytes);
         try drawer.waitAtlas();
         var cursor: UploadCursor = .{};
+        const staging_bytes = drawer.atlasUploadBytes();
+        try drawer.reserveAtlasStaging(staging_bytes);
+        const staging = drawer.atlas_staging.?;
         while (true) {
-            const regions = try drawer.stageUploadBatch(&cursor);
+            const regions = try drawer.stageUploadBatch(&cursor, staging, staging_bytes, drawer.regions);
             if (cursor.item == drawer.queued.items.len) return regions;
             const cmd = try drawer.device.command();
-            drawer.encodeUploads(cmd, regions);
+            drawer.encodeUploads(cmd, .{ .staging = staging, .regions = regions });
             slot.fence = sdl.SDL_SubmitGPUCommandBufferAndAcquireFence(cmd) orelse {
                 drawer.unfenced_submit = true;
                 return error.GpuSubmit;
@@ -1086,16 +1234,11 @@ pub const Drawer = struct {
         return drawer.renderTarget(.{ .window = window, .width = @intCast(@max(w, 0)), .height = @intCast(@max(h, 0)) }, frame, pipelines, ready);
     }
 
-    fn renderTarget(drawer: *Drawer, target: Target, frame: Frame, pipelines: pipeline.Set, start: u64) !Stats {
-        const profile = frame.profile;
-        try drawer.waitUnfenced();
-        errdefer drawer.prefix = null;
+    fn prepareFrame(drawer: *Drawer, target: Target, frame: Frame) !void {
         var legacy: [3]Layer = undefined;
         const layers = try frame.orderedLayers(&legacy);
         const head = if (layers[0] == .ui and layers[0].ui.revision != null) layers[0].ui else null;
         const suffix = if (head != null) layers[1..] else layers;
-        const device = drawer.device;
-        errdefer for (&drawer.arrays) |*array| array.rollback();
         try drawer.ensureAtlasTextures();
         if (drawer.prefix) |prefix| {
             if (head == null or !prefix.matchesStorage(head.?, target, drawer.options)) {
@@ -1116,20 +1259,13 @@ pub const Drawer = struct {
         else
             0;
         try drawer.grow(suffix, head_quads);
-        const slot = &drawer.slots[drawer.next_slot];
-        try slot.wait(device);
         drawer.paint_entries.clearRetainingCapacity();
         try drawer.paint_entries.append(drawer.allocator, .{});
         try drawer.prepare(suffix, target, frame.clear, head, head_quads);
-        try slot.reservePaint(device, drawer.paint_entries.items.len);
-        const prepared = Profile.mark(profile, .prepare, .staging, start);
+    }
 
-        const uploads = try drawer.uploadBeforeDraw(slot);
-        const prefix_vertices = if (drawer.prefix) |prefix| prefix.vertices else 0;
-        const reuse_prefix = drawer.prefix != null and slot.prefix_uploaded;
-        var dirty = if (reuse_prefix) slot.dirty_vertices else VertexRanges{};
-        dirty.include(.{ .begin = if (reuse_prefix) prefix_vertices else 0, .end = drawer.batch.used });
-        const ranges = dirty.items[0..dirty.len];
+    fn stageVertices(drawer: *Drawer, slot: *Slot, ranges: []const VertexRange) !usize {
+        const device = drawer.device;
         var vertex_bytes: usize = 0;
         if (ranges.len != 0) {
             const raw = sdl.SDL_MapGPUTransferBuffer(device.handle, slot.staging, false) orelse return error.TransferMap;
@@ -1143,6 +1279,37 @@ pub const Drawer = struct {
             sdl.SDL_UnmapGPUTransferBuffer(device.handle, slot.staging);
         }
 
+        return vertex_bytes;
+    }
+
+    fn stagePaint(drawer: *Drawer, slot: *Slot, paints: []const u8) !void {
+        if (paints.len == 0) return;
+        const raw = sdl.SDL_MapGPUTransferBuffer(drawer.device.handle, slot.paint_staging, false) orelse return error.TransferMap;
+        const memory: [*]u8 = @ptrCast(raw);
+        @memcpy(memory[0..paints.len], paints);
+        sdl.SDL_UnmapGPUTransferBuffer(drawer.device.handle, slot.paint_staging);
+    }
+
+    fn renderTarget(drawer: *Drawer, target: Target, frame: Frame, pipelines: pipeline.Set, start: u64) !Stats {
+        const profile = frame.profile;
+        try drawer.waitUnfenced();
+        errdefer drawer.prefix = null;
+        const device = drawer.device;
+        errdefer for (&drawer.arrays) |*array| array.rollback();
+        try drawer.prepareFrame(target, frame);
+        const slot = &drawer.slots[drawer.next_slot];
+        try slot.wait(device);
+        try slot.reservePaint(device, drawer.paint_entries.items.len);
+        const prepared = Profile.mark(profile, .prepare, .staging, start);
+
+        const uploads = try drawer.uploadBeforeDraw(slot);
+        const prefix_vertices = if (drawer.prefix) |prefix| prefix.vertices else 0;
+        const reuse_prefix = drawer.prefix != null and slot.prefix_uploaded;
+        var dirty = if (reuse_prefix) slot.dirty_vertices else VertexRanges{};
+        dirty.include(.{ .begin = if (reuse_prefix) prefix_vertices else 0, .end = drawer.batch.used });
+        const ranges = dirty.items[0..dirty.len];
+        const vertex_bytes = try drawer.stageVertices(slot, ranges);
+
         const paints = if (drawer.paint_entries.items.len == 1) &.{} else blk: {
             const bytes = std.mem.sliceAsBytes(drawer.paint_entries.items);
             if (!std.mem.eql(u8, bytes, drawer.last_paint.items)) {
@@ -1152,12 +1319,7 @@ pub const Drawer = struct {
             }
             break :blk if (slot.paint_revision == drawer.paint_revision) &.{} else bytes;
         };
-        if (paints.len != 0) {
-            const raw = sdl.SDL_MapGPUTransferBuffer(device.handle, slot.paint_staging, false) orelse return error.TransferMap;
-            const memory: [*]u8 = @ptrCast(raw);
-            @memcpy(memory[0..paints.len], paints);
-            sdl.SDL_UnmapGPUTransferBuffer(device.handle, slot.paint_staging);
-        }
+        try drawer.stagePaint(slot, paints);
         drawer.batch.resolveClips(drawer.paint_entries.items);
         const visible_prefix = drawer.visiblePrefix();
         const staged = Profile.mark(profile, .staging, .acquire, prepared);
@@ -1174,32 +1336,11 @@ pub const Drawer = struct {
             }
         }
         const acquired = Profile.mark(profile, .acquire, .encode, staged);
-        if (uploads.len != 0) drawer.encodeUploads(cmd, uploads);
-        if (ranges.len != 0 or paints.len != 0) {
-            const copy = sdl.SDL_BeginGPUCopyPass(cmd);
-            if (paints.len != 0) sdl.SDL_UploadToGPUBuffer(copy, &.{ .transfer_buffer = slot.paint_staging }, &.{
-                .buffer = slot.paint_buffer,
-                .size = @intCast(paints.len),
-            }, false);
-            for (ranges) |range| {
-                const offset: u32 = @intCast(range.begin * @sizeOf(batch.Vertex));
-                sdl.SDL_UploadToGPUBuffer(copy, &.{ .transfer_buffer = slot.staging, .offset = offset }, &.{
-                    .buffer = slot.vertices,
-                    .offset = offset,
-                    .size = @intCast((range.end - range.begin) * @sizeOf(batch.Vertex)),
-                }, false);
-            }
-            sdl.SDL_EndGPUCopyPass(copy);
-        }
-        var draws: usize = 0;
-        for (drawer.passes.items) |pass| {
-            const offscreen = pass.offscreen;
-            const pass_target: Target = if (offscreen) |t|
-                .{ .texture = t.texture, .width = t.width, .height = t.height }
-            else
-                output;
-            draws += drawer.encode(cmd, slot, pass_target, pass.clear, drawer.batch.runs[pass.first_run..pass.end_run], if (offscreen != null) drawer.pipelines else pipelines, if (pass.first_run == 0 and offscreen == null) visible_prefix else 0);
-        }
+        const atlas_uploads: ?StagedAtlas = if (uploads.len == 0) null else .{
+            .staging = drawer.atlas_staging.?,
+            .regions = uploads,
+        };
+        const draws = drawer.encodeFrame(cmd, slot, output, pipelines, visible_prefix, ranges, paints.len, atlas_uploads);
         const encoded = Profile.mark(profile, .encode, .submit, acquired);
         slot.fence = sdl.SDL_SubmitGPUCommandBufferAndAcquireFence(cmd) orelse {
             // SDL may have submitted the copy before the swapchain presentation failed.
@@ -1222,6 +1363,36 @@ pub const Drawer = struct {
             .vertex_upload_bytes = vertex_bytes,
             .paint_upload_bytes = paints.len,
         };
+    }
+
+    fn encodeFrame(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, slot: *Slot, output: Target, pipelines: pipeline.Set, visible_prefix: usize, ranges: []const VertexRange, paint_bytes: usize, uploads: ?StagedAtlas) usize {
+        if (uploads) |staged| drawer.encodeUploads(cmd, staged);
+        if (ranges.len != 0 or paint_bytes != 0) {
+            const copy = sdl.SDL_BeginGPUCopyPass(cmd);
+            if (paint_bytes != 0) sdl.SDL_UploadToGPUBuffer(copy, &.{ .transfer_buffer = slot.paint_staging }, &.{
+                .buffer = slot.paint_buffer,
+                .size = @intCast(paint_bytes),
+            }, false);
+            for (ranges) |range| {
+                const offset: u32 = @intCast(range.begin * @sizeOf(batch.Vertex));
+                sdl.SDL_UploadToGPUBuffer(copy, &.{ .transfer_buffer = slot.staging, .offset = offset }, &.{
+                    .buffer = slot.vertices,
+                    .offset = offset,
+                    .size = @intCast((range.end - range.begin) * @sizeOf(batch.Vertex)),
+                }, false);
+            }
+            sdl.SDL_EndGPUCopyPass(copy);
+        }
+        var draws: usize = 0;
+        for (drawer.passes.items) |pass| {
+            const offscreen = pass.offscreen;
+            const pass_target: Target = if (offscreen) |t|
+                .{ .texture = t.texture, .width = t.width, .height = t.height }
+            else
+                output;
+            draws += drawer.encode(cmd, slot, pass_target, pass.clear, drawer.batch.runs[pass.first_run..pass.end_run], if (offscreen != null) drawer.pipelines else pipelines, if (pass.first_run == 0 and offscreen == null) visible_prefix else 0);
+        }
+        return draws;
     }
 
     fn visibleClip(drawer: *const Drawer, run: batch.Run) ?batch.Clip {
@@ -1278,7 +1449,8 @@ pub const Drawer = struct {
             else
                 runs[visible_prefix..];
             for (selected) |run| {
-                const clip = if (cached) run.clip else drawer.visibleClip(run) orelse continue;
+                const visible = if (cached) run.clip else drawer.visibleClip(run) orelse continue;
+                const clip: batch.Clip = if (target.scratch) .{ .left = 0, .top = 0, .right = 1, .bottom = 1 } else visible;
                 const p = pipelines.forRun(run);
                 if (active_pipeline != p) {
                     sdl.SDL_BindGPUGraphicsPipeline(pass, p);

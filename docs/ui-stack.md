@@ -410,7 +410,10 @@ One engine for all text, every script, English included. The U3 [text implementa
   state. Each local paint transform scales about the paint scale pivot, applies the authored rotation
   and then `PaintTransform.rotation` about the same node pivot, and finally applies paint translation
   and position offset. The runtime angle defaults to zero and is set with `node.setPaintTransform`. State
-  changes preserve it. Descendants inherit the resulting affine. Rotation changes paint and hit geometry
+  changes preserve it. Each scale axis accepts finite nonzero values. A negative axis reflects the node
+  and its descendants about the scale pivot, including sprites, nine-slices and glyphs. Axis-aligned
+  reflections retain pixel snapping and rectangular clips. Descendants inherit the resulting affine.
+  Rotation changes paint and hit geometry
   without relayout or reshaping. Node read-back returns the axis-aligned canvas-space bounds of the
   transformed layout rectangle and the layout's measured size. Tint and alpha update paint.
   Visibility updates stack participation, and text changes relayout

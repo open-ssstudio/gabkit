@@ -126,6 +126,13 @@ test "renderer retries owned uploads and redraws changing UI without warm alloca
     }));
     var target = try gpu.Offscreen.init(device, 32, 32);
     defer target.deinit();
+    try drawer.warm(.{});
+    const after_warm = Memory.bytes.load(.monotonic);
+    _ = try drawer.render(target, .{
+        .ui_commands = &.{.{ .solid = .{ .dst = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .tint = .white } }},
+    });
+    try drawer.wait();
+    try std.testing.expectEqual(after_warm, Memory.bytes.load(.monotonic));
 
     var font: Font = .{};
     const view: ui.tree.Tree.View = .{ .reference = .{ 32, 32 }, .pixels = .{ 32, 32 } };
@@ -196,6 +203,8 @@ test "renderer retries owned uploads and redraws changing UI without warm alloca
     try checkOffscreenAlpha(&drawer, &target);
     try checkPaintLayers(&drawer, &target, &drawer_counts);
     try checkMovingScissor(&drawer, &target);
+    try checkMirroredSprite(&drawer, &target);
+    try checkMirroredGlyph(&drawer, &target);
     try checkScreenPatches(&drawer, &target);
 }
 
@@ -373,6 +382,95 @@ fn checkScreenPatches(drawer: *gpu.Drawer, target: *gpu.Offscreen) !void {
     try std.testing.expectEqual(@as(u64, 4), screen.cache.patches);
 }
 
+fn checkMirroredSprite(drawer: *gpu.Drawer, target: *gpu.Offscreen) !void {
+    const texture = try drawer.loadRgba(&.{
+        255, 0,  0,  255, 0,  255, 0,   255, 0,   0,   255, 255,
+        32,  64, 96, 255, 16, 128, 8,   255, 0,   255, 255, 255,
+        8,   64, 32, 255, 96, 8,   128, 255, 128, 32,  255, 255,
+    }, 3, 3, 12);
+    defer drawer.releaseTexture(texture);
+    const model: ui.uib.Model = .{
+        .documents = scroll_model.documents,
+        .textures = &.{.{ .path = "mirror.png", .width = 3, .height = 3 }},
+        .nodes = &.{
+            .{ .end = 2, .component = null, .local = .{ .name = "Root", .clip = true } },
+            .{ .end = 2, .component = null, .local = .{
+                .name = "Sprite",
+                .anchor = .center,
+                .pivot = .{ 0.5, 0.5 },
+                .size = .{ .w = .{ .px = 12 }, .h = .{ .px = 12 } },
+                .sprite = .{ .tex = "mirror.png" },
+                .dynamic = .{ .transform = true },
+            } },
+        },
+    };
+    var project: ui.Project = .{ .arena = .init(std.testing.allocator), .model = model, .content_hash = 0 };
+    defer project.deinit();
+    var screen = try project.create(std.testing.allocator, "Screen", .{ .pixels = .{ 32, 32 } });
+    defer screen.deinit();
+    const sprite = screen.node(1);
+    var reference: [32 * 32 * 4]u8 = undefined;
+    var mirrored: [32 * 32 * 4]u8 = undefined;
+    for ([_]f32{ 0, 180 }) |angle| {
+        try sprite.set(.rotation, angle);
+        try sprite.setPaintTransform(.{});
+        const original = try screen.collectPaint(true);
+        _ = try drawer.render(target.*, .{
+            .ui_commands = original.list.commands,
+            .ui_paint_table = original.list.paint_table,
+            .ui_textures = &.{texture},
+        });
+        try target.readRgba(&reference);
+        try std.testing.expect(reference[(12 * 32 + 12) * 4] != 0);
+
+        try sprite.setPaintTransform(.{ .sx = -1 });
+        for ([_]bool{ true, false }) |table| {
+            const display = try screen.collectPaint(table);
+            if (table and angle != 0) {
+                try std.testing.expect(!display.changed);
+                try std.testing.expectEqual(-1, display.list.paint_table[1].x[0]);
+            }
+            _ = try drawer.render(target.*, .{
+                .ui_commands = display.list.commands,
+                .ui_paint_table = display.list.paint_table,
+                .ui_textures = &.{texture},
+            });
+            try target.readRgba(&mirrored);
+            try expectHorizontalFlip(&reference, &mirrored);
+        }
+    }
+}
+
+fn checkMirroredGlyph(drawer: *gpu.Drawer, target: *gpu.Offscreen) !void {
+    var font: Font = .{};
+    const engine = font.engine();
+    var project: ui.Project = .{ .arena = .init(std.testing.allocator), .model = scroll_model, .content_hash = 0 };
+    defer project.deinit();
+    var screen = try project.create(std.testing.allocator, "Screen", .{ .pixels = .{ 32, 32 }, .engine = engine });
+    defer screen.deinit();
+    const original = try screen.collect();
+    for (0..8) |y| @memset(font.coverage[y * 8 ..][0..3], 64);
+    _ = try drawer.render(target.*, .{ .ui_commands = original.list.commands, .text = .capture(engine) });
+    var reference: [32 * 32 * 4]u8 = undefined;
+    try target.readRgba(&reference);
+    try std.testing.expectEqual(64, reference[0]);
+
+    try screen.node(0).setPaintTransform(.{ .sx = -1 });
+    const display = try screen.collect();
+    _ = try drawer.render(target.*, .{ .ui_commands = display.list.commands, .text = .capture(engine) });
+    var mirrored: [32 * 32 * 4]u8 = undefined;
+    try target.readRgba(&mirrored);
+    try expectHorizontalFlip(&reference, &mirrored);
+}
+
+fn expectHorizontalFlip(reference: *const [32 * 32 * 4]u8, mirrored: *const [32 * 32 * 4]u8) !void {
+    for (0..32) |y| for (0..32) |x| {
+        const dst = (y * 32 + x) * 4;
+        const src = (y * 32 + (31 - x)) * 4;
+        try std.testing.expectEqualSlices(u8, reference[src..][0..4], mirrored[dst..][0..4]);
+    };
+}
+
 fn checkWarmShapedFrames(device: gpu.Device, target: *gpu.Offscreen) !void {
     var ui_counts = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     var engine_counts = std.testing.FailingAllocator.init(std.testing.allocator, .{});
@@ -399,10 +497,40 @@ fn checkWarmShapedFrames(device: gpu.Device, target: *gpu.Offscreen) !void {
         try screen.node(scroll).set(.y, @floatFromInt(i * 6));
         try screen.node(label).set(.text, .{ .literal = if (i == 3) "C" else "B" });
     }
-    try checkLayerOrder(&drawer, target);
-    try checkBlendAndFilter(&drawer, target);
-    try checkCachedPrefix(&drawer, target);
-    const below: gpu.World = .{ .solid = .{ .dst = .{ .x = 30, .y = 30, .w = 2, .h = 2 }, .tint = .{ .r = 255, .g = 0, .b = 0, .a = 255 } } };
+    var textures: [3]?gpu.Texture = @splat(null);
+    defer for (textures) |tex| if (tex) |t| drawer.releaseTexture(t);
+    var world: [4]gpu.World = undefined;
+    world[0] = .{ .solid = .{ .dst = .{ .x = 30, .y = 30, .w = 2, .h = 2 }, .tint = .{ .r = 255, .g = 0, .b = 0, .a = 255 } } };
+    for (&textures, 0..) |*tex, i| {
+        tex.* = try drawer.loadRgba(&.{ 255, 255, 255, 255 }, 1, 1, 4);
+        world[i + 1] = .{ .sprite = .{
+            .texture = tex.*.?,
+            .tint = .white,
+            .src = .{ .x = 0, .y = 0, .w = 1, .h = 1 },
+            .dst = .{ .x = @floatFromInt(28 - i), .y = 30, .w = 1, .h = 1 },
+        } };
+    }
+    try screens[0].node(scroll).setPositionOffset(.{ 0, 1 });
+    try screens[0].node(label).setDynamicPaint(.{ .color = true });
+    var layers: [5]gpu.Layer = undefined;
+    layers[1] = .{ .world = &world };
+    try collectWarmLayers(&screens, &layers);
+    const boot_text: gpu.Text = .capture(engine);
+    try std.testing.expect(boot_text.uploads.len > 0);
+    const start = sdl.SDL_GetTicksNS();
+    try drawer.warm(.{ .target = target.*, .frame = .{ .layers = &layers, .text = boot_text } });
+    const elapsed_ms = @as(f64, @floatFromInt(sdl.SDL_GetTicksNS() - start)) / 1_000_000;
+    std.debug.print("Drawer.warm: {d:.3} ms\n", .{elapsed_ms});
+
+    var pixels: [32 * 32 * 4]u8 = undefined;
+    try target.readRgba(&pixels);
+    for ([_]usize{ 1, 6, 18 }) |top| {
+        var visible = false;
+        for (top..top + 6) |y| for (0..8) |x| {
+            visible = visible or pixels[(y * 32 + x) * 4] != 0;
+        };
+        try std.testing.expect(visible);
+    }
     const frames: usize = 64;
     for ([_]bool{ false, true }) |rich| {
         for (0..2) |phase| {
@@ -413,7 +541,10 @@ fn checkWarmShapedFrames(device: gpu.Device, target: *gpu.Offscreen) !void {
             const sdl_bytes = Memory.bytes.load(.monotonic);
             const sdl_calls = Memory.calls.load(.monotonic);
             for (0..frames) |i| {
-                try screens[0].node(scroll).set(.y, if (i % 2 == 0) 1 else 2);
+                try screens[0].node(scroll).setPositionOffset(.{ 0, if (i % 2 == 0) 1 else 2 });
+                try screens[0].node(label).setPaintTransform(.{
+                    .tint = .{ .r = if (i % 2 == 0) 255 else 192, .g = 255, .b = 255, .a = 255 },
+                });
                 if (rich) {
                     const styles: []const ui.text_api.RichStyle = if (i % 2 == 0)
                         &.{.{ .bold = true, .underline = true, .link = 1 }}
@@ -428,35 +559,18 @@ fn checkWarmShapedFrames(device: gpu.Device, target: *gpu.Offscreen) !void {
                 } else {
                     try screens[0].node(label).set(.text, .{ .literal = if (i % 2 == 0) "B" else "A" });
                 }
-                var layers: [5]gpu.Layer = undefined;
-                layers[1] = .{ .world = &.{below} };
-                for (&screens, [_]usize{ 0, 2, 3, 4 }) |*screen, slot| {
-                    const collected = try screen.collect();
-                    try std.testing.expectEqual(0, collected.uploads.len);
-                    layers[slot] = .{ .ui = .{ .commands = collected.list.commands } };
-                }
+                try collectWarmLayers(&screens, &layers);
                 const snapshot: gpu.Text = .capture(engine);
                 uploads_seen += snapshot.uploads.len;
                 const stats = try drawer.render(target.*, .{ .layers = &layers, .text = snapshot });
-                try std.testing.expectEqual(if (rich) @as(usize, 6) else 5, stats.quads);
+                try std.testing.expectEqual(if (rich) @as(usize, 9) else 8, stats.quads);
                 try std.testing.expectEqual(1, stats.passes);
-                try std.testing.expectEqual(3, stats.draws);
-                if (!rich and phase == 0 and i == 0) {
-                    try std.testing.expect(snapshot.uploads.len > 0);
-                    try std.testing.expectEqual(0, engine.takeUploads().len);
-                    var pixels: [32 * 32 * 4]u8 = undefined;
-                    try target.readRgba(&pixels);
-                    // Both screens render the shared glyph and the HUD renders its new glyph.
-                    for ([_]usize{ 1, 6, 18 }) |top| {
-                        var visible = false;
-                        for (top..top + 6) |y| for (0..8) |x| {
-                            visible = visible or pixels[(y * 32 + x) * 4] != 0;
-                        };
-                        try std.testing.expect(visible);
-                    }
-                }
+                try std.testing.expectEqual(6, stats.draws);
+                try std.testing.expect(stats.paint_upload_bytes > 0 or i >= 3);
             }
             try drawer.wait();
+            const allocs = Memory.calls.load(.monotonic) - sdl_calls;
+            const bytes = Memory.bytes.load(.monotonic) - sdl_bytes;
             if (phase == 0) {
                 if (!rich) try std.testing.expect(uploads_seen > 0);
             } else {
@@ -464,15 +578,25 @@ fn checkWarmShapedFrames(device: gpu.Device, target: *gpu.Offscreen) !void {
                 const actual_engine_bytes = engine_counts.allocated_bytes - engine_bytes;
                 const actual_ui_bytes = ui_counts.allocated_bytes - ui_bytes;
                 const actual_drawer_bytes = drawer_counts.allocated_bytes - drawer_bytes;
-                const allocs = Memory.calls.load(.monotonic) - sdl_calls;
-                const bytes = Memory.bytes.load(.monotonic) - sdl_bytes;
                 std.debug.print("Layered {s} text and scroll, {d} measured frames: UI {d} B, text engine {d} B, drawer {d} B, SDL {d} allocation calls and {d} requested bytes\n", .{ if (rich) "rich" else "plain", frames, actual_ui_bytes, actual_engine_bytes, actual_drawer_bytes, allocs, bytes });
                 try std.testing.expectEqual(0, actual_ui_bytes);
                 try std.testing.expectEqual(0, actual_engine_bytes);
                 try std.testing.expectEqual(0, actual_drawer_bytes);
-                try std.testing.expectEqual(0, allocs);
             }
+            try std.testing.expectEqual(0, allocs);
+            try std.testing.expectEqual(0, bytes);
         }
+    }
+    try checkLayerOrder(&drawer, target);
+    try checkBlendAndFilter(&drawer, target);
+    try checkCachedPrefix(&drawer, target);
+}
+
+fn collectWarmLayers(screens: *[4]ui.Screen, layers: *[5]gpu.Layer) !void {
+    for (screens, [_]usize{ 0, 2, 3, 4 }) |*screen, slot| {
+        const collected = try screen.collectPaint(true);
+        try std.testing.expectEqual(0, collected.uploads.len);
+        layers[slot] = .{ .ui = .{ .commands = collected.list.commands, .paint_table = collected.list.paint_table } };
     }
 }
 

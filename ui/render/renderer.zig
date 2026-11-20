@@ -431,7 +431,7 @@ pub const Renderer = struct {
         var linear_bitmap: ?rl.Texture2D = null;
         defer if (linear_bitmap) |texture| setBitmapFilter(texture, rl.TEXTURE_FILTER_POINT);
         for (list.commands) |command| {
-            const rotated_bitmap = command == .glyph and command.glyph.mode == .bitmap and command.glyph.affine != null;
+            const rotated_bitmap = command == .glyph and command.glyph.mode == .bitmap and (if (command.glyph.affine) |m| !m.snapped else false);
             if (linear_bitmap) |texture| {
                 if (!rotated_bitmap or command.glyph.atlas >= r.atlases.items.len or
                     r.atlases.items[command.glyph.atlas].id != texture.id)
@@ -518,4 +518,82 @@ pub fn writePng(rgba: []u8, width: u32, height: u32, path: [:0]const u8) !void {
         .format = rl.PIXELFORMAT_UNCOMPRESSED_R8G8B8A8,
     };
     if (!rl.ExportImage(img, path.ptr)) return error.ExportFailed;
+}
+
+test "mirrored sprites and nine-slices match horizontally flipped pixels" {
+    const a = std.testing.allocator;
+    const context = OffscreenContext.open() catch return error.SkipZigTest;
+    defer context.close();
+    var target = try Offscreen.init(16, 16);
+    defer target.deinit();
+    const pixels = [_]u8{
+        255, 0,  0,  255, 0,  255, 0,   255, 0,   0,   255, 255,
+        32,  64, 96, 255, 16, 128, 8,   255, 0,   255, 255, 255,
+        8,   64, 32, 255, 96, 8,   128, 255, 128, 32,  255, 255,
+    };
+    const id = rl.rlLoadTexture(&pixels, 3, 3, rl.PIXELFORMAT_UNCOMPRESSED_R8G8B8A8, 1);
+    try std.testing.expect(id != 0);
+    const texture: rl.Texture2D = .{ .id = id, .width = 3, .height = 3 };
+    defer rl.UnloadTexture(texture);
+    rl.SetTextureFilter(texture, rl.TEXTURE_FILTER_POINT);
+    var renderer = Renderer.init(a);
+    defer renderer.deinit();
+    const model: ui.uib.Model = .{
+        .documents = &.{.{ .name = "Screen", .kind = .screen, .canvas = .{ 16, 16 }, .base = null, .root = 0, .exposes = &.{}, .states = &.{}, .behaviors = &.{} }},
+        .nodes = &.{
+            .{ .end = 3, .component = null, .local = .{ .name = "Root" } },
+            .{ .end = 2, .component = null, .local = .{
+                .name = "Sprite",
+                .anchor = .center,
+                .pivot = .{ 0.5, 0.5 },
+                .size = .{ .w = .{ .px = 12 }, .h = .{ .px = 12 } },
+                .sprite = .{ .tex = "mirror.png" },
+            } },
+            .{ .end = 3, .component = null, .local = .{
+                .name = "Panel",
+                .anchor = .center,
+                .pivot = .{ 0.5, 0.5 },
+                .size = .{ .w = .{ .px = 12 }, .h = .{ .px = 12 } },
+                .nine = .{ .tex = "mirror.png", .border = 1, .border_scale = 2.5 },
+            } },
+        },
+        .textures = &.{.{ .path = "mirror.png", .width = 3, .height = 3 }},
+    };
+    var project: ui.Project = .{ .arena = .init(a), .model = model, .content_hash = 0 };
+    defer project.deinit();
+    var screen = try project.create(a, "Screen", .{ .pixels = .{ 16, 16 } });
+    defer screen.deinit();
+    try renderer.setTexture(0, texture);
+
+    for ([_]ui.tree.Id{ 1, 2 }) |node| {
+        try screen.node(1).set(.visible, node == 1);
+        try screen.node(2).set(.visible, node == 2);
+        const sprite = screen.node(node);
+        var reference: [16 * 16 * 4]u8 = undefined;
+        for ([_]f32{ 1, -1 }) |sx| {
+            try sprite.setPaintTransform(.{ .sx = sx });
+            const display = try screen.collect();
+            try std.testing.expectEqual(1, display.list.commands.len);
+            target.begin(.{ .r = 0, .g = 0, .b = 0, .a = 255 });
+            {
+                defer target.end();
+                try renderer.execute(display.list, 16, 16, .offscreen);
+            }
+            const actual = try target.readRgba(a);
+            defer a.free(actual);
+            if (sx > 0) {
+                @memcpy(&reference, actual);
+                try std.testing.expect(reference[(2 * 16 + 2) * 4] != 0);
+            } else {
+                for (0..16) |y| for (0..16) |x| {
+                    const dst = (y * 16 + x) * 4;
+                    const src = (y * 16 + (15 - x)) * 4;
+                    std.testing.expectEqualSlices(u8, reference[src..][0..4], actual[dst..][0..4]) catch |err| {
+                        std.debug.print("node {d} at ({d}, {d})\n", .{ node, x, y });
+                        return err;
+                    };
+                };
+            }
+        }
+    }
 }
