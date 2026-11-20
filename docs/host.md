@@ -159,6 +159,31 @@ reads. APK contents stay in the package. `readInto` uses no GabKit allocation. O
 decompressing an asset can allocate inside the platform library, so read packaged files during load.
 The mobile consumer requests `fixture/message.txt` at startup and logs its contents when packaged.
 
+### CPU image decoding
+
+Use `host.image.decodeCpu(allocator, bytes)` to decode an encoded PNG or JPEG on a loading worker.
+The call is synchronous and can run concurrently on any thread, before `SDL_Init` or after
+`SDL_Quit`. Keep the input bytes valid until the call returns. An asset read must finish before
+asset deinitialization, but a decode of already-owned bytes can finish later.
+
+The returned `Decoded` contains `width`, `height` and tightly packed `rgba` (four bytes per
+pixel, row stride `width * 4`). Call `decoded.deinit(allocator)` with the same allocator to
+release it. The decoder uses that allocator for scratch and output, and returns the output
+allocation directly. Use an allocator that supports how you share it across threads.
+
+The decoder sniffs signatures and checks both headers before decoding. Each side can be up to
+16,384 pixels and the image can contain up to 32 × 1,024 × 1,024 pixels. PNG chunk boundaries and
+CRCs and the zlib checksum are checked. Inflation is capped at the exact filtered scanline size,
+including Adam7 passes. PNG samples expand to RGBA8, retaining the high byte of 16-bit channels. Gamma, sRGB and
+ICC metadata do not transform the decoded samples. RGB is straight alpha, matching the bytes
+accepted by `Drawer.loadRgba`. The drawer copies those bytes for upload and applies the selected
+blend mode during drawing.
+
+The private stb instance enables PNG and JPEG from memory and keeps the progressive JPEG fixes.
+`STBI_NO_THREAD_LOCALS` disables stb's option TLS, and `STBI_NO_FAILURE_STRINGS` prevents writes
+to its global failure reason. The allocator bridge uses a separate thread-local pointer scoped to
+the call. No SDL calls or SDL allocator are involved.
+
 ## Drawing and uploads
 
 1. Load encoded PNG bytes supplied by the host with `Drawer.loadPng` (SDL 3.4's `SDL_LoadPNG_IO`), or use
@@ -208,7 +233,9 @@ underline or strike use the white texture. When a text engine reports a uniform 
 the runtime uses it to keep adjacent glyphs of the same size and effects in one raylib batch.
 
 Use `Drawer.loadImage(bytes, options)` to detect PNG or JPEG by signature and upload RGBA8.
-`loadPng(bytes)` remains available for PNG, and `loadJpeg(bytes, options)` explicitly selects JPEG.
+For PNG, it tries the CPU decoder with short-lived scratch and falls back to SDL for legacy PNG
+support. `loadPng(bytes)` uses SDL directly, and `loadJpeg(bytes, options)` explicitly selects
+JPEG.
 The JPEG decoder supports eight-bit grayscale and three-component baseline and progressive images.
 CMYK and 12-bit JPEGs return `UnsupportedImage`, as do unknown signatures. Recognized images that
 fail to decode return `ImageDecode` through `loadImage`. Register the uploaded texture's dimensions

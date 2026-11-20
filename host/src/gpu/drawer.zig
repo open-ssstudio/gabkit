@@ -810,13 +810,17 @@ pub const Drawer = struct {
 
     /// Detects PNG or JPEG by signature and uploads RGBA pixels.
     pub fn loadImage(drawer: *Drawer, bytes: []const u8, options: TextureOptions) !Texture {
-        return switch (try image.format(bytes)) {
-            .png => drawer.loadPngWithOptions(bytes, options) catch |failure| switch (failure) {
+        if (try image.format(bytes) == .jpeg) return drawer.loadJpeg(bytes, options);
+        const scratch = std.heap.c_allocator;
+        const decoded = image.decodeCpu(scratch, bytes) catch {
+            // Preserve the SDL PNG acceptance and error behavior for legacy inputs.
+            return drawer.loadPngWithOptions(bytes, options) catch |failure| switch (failure) {
                 error.PngStream, error.PngDecode, error.PngConvert => error.ImageDecode,
                 else => |other| other,
-            },
-            .jpeg => drawer.loadJpeg(bytes, options),
+            };
         };
+        defer decoded.deinit(scratch);
+        return drawer.loadRgbaWithOptions(decoded.rgba, decoded.width, decoded.height, decoded.width * 4, options);
     }
 
     pub fn loadJpeg(drawer: *Drawer, jpeg: []const u8, options: TextureOptions) !Texture {

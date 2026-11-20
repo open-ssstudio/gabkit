@@ -216,11 +216,11 @@ pub fn addAndroidApk(b: *std.Build, dep: *std.Build.Dependency, options: Android
 }
 
 // The pinned stb progressive decoder skips blocks whose bits are already buffered once it meets a
-// marker, and counts padding zeros as data. The two string patches below fix that; a truncated
-// progressive file is then an error rather than a partial image. Re-check both when bumping the pin
-// (the panics fire if the patched text moved). Fuzz corpus from the review:
+// marker, and counts padding zeros as data. Keep the buffered bits and reject incomplete JPEG
+// scans. Re-check the patches when bumping stb (the panics fire if the pinned text moves).
+// Fuzz corpus from the original progressive JPEG review:
 // ui/artifacts/review-gaps/jpegfuzz (ui-runtime-gaps branch), 300k mutations clean under ASan/UBSan.
-fn jpegHeaders(b: *std.Build, stb: *std.Build.Dependency) std.Build.LazyPath {
+fn imageHeaders(b: *std.Build, stb: *std.Build.Dependency) std.Build.LazyPath {
     const header = "stb_image.h";
     b.dependOnFileMetadata(stb.path(header));
     const io = b.graph.io;
@@ -232,14 +232,117 @@ fn jpegHeaders(b: *std.Build, stb: *std.Build.Dependency) std.Build.LazyPath {
         b.allocator,
         original,
         "if (!z->nomore) {\n                  if (z->spec_start == 0)",
-        "if (!z->nomore || z->code_bits > 0 || z->eob_run > 0) {\n                  if (z->spec_start == 0)",
+        "{\n                  if (z->nomore && z->code_bits == 0 && z->eob_run == 0) return 0;\n                  if (z->spec_start == 0)",
     );
-    // Preserve the count of real buffered bits instead of padding progressive scans past their marker.
-    const patched = patchStb(
+    // Preserve the count of real buffered bits instead of padding scans past their marker.
+    const with_marker_check = patchStb(
         b.allocator,
         with_buffered_scan,
         "static void stbi__grow_buffer_unsafe(stbi__jpeg *j)\n{\n   do {",
-        "static void stbi__grow_buffer_unsafe(stbi__jpeg *j)\n{\n   if (j->progressive && j->nomore) return;\n   do {",
+        "static void stbi__grow_buffer_unsafe(stbi__jpeg *j)\n{\n   if (j->nomore) return;\n   do {",
+    );
+    // Fully decode every JPEG MCU unless the scan ends at the final restart interval.
+    const restart = "if (!STBI__RESTART(z->marker)) return 1;";
+    const with_restart_check = patchStbRepeated(
+        b.allocator,
+        with_marker_check,
+        4,
+        restart,
+        \\if (!STBI__RESTART(z->marker)) {
+        \\                     int last_x = z->scan_n == 1 ? (z->img_comp[z->order[0]].x + 7) / 8 : z->img_mcu_x;
+        \\                     int last_y = z->scan_n == 1 ? (z->img_comp[z->order[0]].y + 7) / 8 : z->img_mcu_y;
+        \\                     return i == last_x - 1 && j == last_y - 1;
+        \\                  }
+        ,
+    );
+    const with_huffman_check = patchStb(
+        b.allocator,
+        with_restart_check,
+        "if (s > j->code_bits)\n         return -1;",
+        "if (s == 0 || s > j->code_bits)\n         return -1;",
+    );
+    const with_entropy_flag = patchStb(
+        b.allocator,
+        with_huffman_check,
+        "int            code_bits;   // number of valid bits",
+        "int            code_bits;   // number of valid bits\n   int            entropy_error;",
+    );
+    const with_entropy_check = patchStbRepeated(
+        b.allocator,
+        with_entropy_flag,
+        3,
+        "return 0; // ran out of bits from stream, return 0s intead of continuing",
+        "{ j->entropy_error = 1; return 0; }",
+    );
+    // Baseline plane buffers are uninitialized until their component's scan has decoded.
+    const with_component_mask = patchStb(
+        b.allocator,
+        with_entropy_check,
+        "int got_data = 0;",
+        "unsigned int components = 0;",
+    );
+    const with_scan_check = patchStb(
+        b.allocator,
+        with_component_mask,
+        "got_data = 1;\n         if (!stbi__process_scan_header(j)) return 0;",
+        \\unsigned int scan = 0;
+        \\         if (!stbi__process_scan_header(j)) return 0;
+        \\         for (int i = 0; i < j->scan_n; ++i) {
+        \\            unsigned int bit = 1u << j->order[i];
+        \\            if (scan & bit) return 0;
+        \\            scan |= bit;
+        \\         }
+        \\         if (!j->progressive && (components & scan)) return 0;
+        \\         if (!j->progressive || (j->spec_start == 0 && j->succ_high == 0))
+        \\            components |= scan;
+        ,
+    );
+    const with_jpeg_checks = patchStb(
+        b.allocator,
+        with_scan_check,
+        "return got_data;",
+        "return !j->entropy_error && components == (1u << j->s->img_n) - 1;",
+    );
+    // Replace stb's growing PNG inflate buffer with one bounded by the checked IHDR.
+    const with_bounded_png = patchStb(
+        b.allocator,
+        with_jpeg_checks,
+        \\            // initial guess for decoded data size to avoid unnecessary reallocs
+        \\            bpl = (s->img_x * z->depth + 7) / 8; // bytes per line, per component
+        \\            raw_len = bpl * s->img_y * s->img_n /* pixels */ + s->img_y /* filter mode per row */;
+        \\            z->expanded = (stbi_uc *) stbi_zlib_decode_malloc_guesssize_headerflag((char *) z->idata, ioff, raw_len, (int *) &raw_len, !z->is_iphone);
+    ,
+        "            z->expanded = inflate_png(z->idata, ioff, &raw_len, s->img_x, s->img_y, z->depth * s->img_n, interlace);",
+    );
+    // The inflater can synthesize lookahead bits after its final input byte. Count those
+    // separately so the PNG wrapper can locate the real end of the DEFLATE stream.
+    const with_padding_count = patchStb(
+        b.allocator,
+        with_bounded_png,
+        "int hit_zeof_once;",
+        "int hit_zeof_once;\n   int implicit_bits;",
+    );
+    const with_padding_tracking = patchStb(
+        b.allocator,
+        with_padding_count,
+        "z->code_buffer |= (unsigned int) stbi__zget8(z) << z->num_bits;",
+        "if (stbi__zeof(z)) z->implicit_bits += 8;\n      z->code_buffer |= (unsigned int) stbi__zget8(z) << z->num_bits;",
+    );
+    const with_padding_reset = patchStb(
+        b.allocator,
+        with_padding_tracking,
+        "a->hit_zeof_once = 0;",
+        "a->hit_zeof_once = 0;\n   a->implicit_bits = 0;",
+    );
+    const with_raw_length = patchStb(b.allocator, with_padding_reset, "stbi__uint32 raw_len, bpl;", "stbi__uint32 raw_len;");
+    const patched = patchStb(
+        b.allocator,
+        with_raw_length,
+        "p = (stbi_uc *) stbi__malloc_mad2(pixel_count, pal_img_n, 0);",
+        \\for (i = 0; i < pixel_count; ++i)
+        \\      if (orig[i] >= len) return 0;
+        \\   p = (stbi_uc *) stbi__malloc_mad2(pixel_count, pal_img_n, 0);
+        ,
     );
     const files = b.addWriteFiles();
     _ = files.add(header, patched);
@@ -247,7 +350,11 @@ fn jpegHeaders(b: *std.Build, stb: *std.Build.Dependency) std.Build.LazyPath {
 }
 
 fn patchStb(a: std.mem.Allocator, header: []const u8, old: []const u8, new: []const u8) []const u8 {
-    if (std.mem.count(u8, header, old) != 1) @panic("Unexpected stb progressive scan implementation");
+    return patchStbRepeated(a, header, 1, old, new);
+}
+
+fn patchStbRepeated(a: std.mem.Allocator, header: []const u8, count: usize, old: []const u8, new: []const u8) []const u8 {
+    if (std.mem.count(u8, header, old) != count) @panic("Unexpected pinned stb implementation");
     return std.mem.replaceOwned(u8, a, header, old, new) catch @panic("out of memory");
 }
 
@@ -289,8 +396,8 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         },
     });
     host.addIncludePath(source.path("include"));
-    host.addIncludePath(jpegHeaders(b, stb));
-    host.addCSourceFile(.{ .file = b.path("src/gpu/jpeg.c") });
+    host.addIncludePath(imageHeaders(b, stb));
+    host.addCSourceFile(.{ .file = b.path("src/gpu/image.c") });
     if (ios) {
         const sdk = b.graph.environ_map.get("IOS_SDKROOT").?;
         host.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr", "include" }) });
