@@ -520,7 +520,9 @@ baselines. The example uses immediate presentation when the window supports it.
 
 `zig build text-stress` runs Fill, Random colour, Random rich text and Rainbow on a 1080 × 2160
 reference canvas, with a vsynced window and a GabKit statistics panel. Press Space or tap to advance
-and Esc to quit. `--bench` runs both presets offscreen with 300 measured frames per phase. It prints
+and Esc to quit. `--no-vsync` runs the window without callback pacing, using immediate presentation
+if available and mailbox otherwise. It logs the selected mode and fails if neither mode is available.
+`--bench` runs both presets offscreen with 300 measured frames per phase. It prints
 the load averages from `/proc/loadavg` at startup and flags a one-minute average above 2 in each table.
 SDF is the default. Pass `--bitmap` for coverage glyphs and `--standard` or `--dense` to select one preset.
 `--rich-percent N` sets the share of rows replaced each frame (default 25). `--video FILE.mp4` captures
@@ -534,13 +536,44 @@ snapshot capture, copying queued atlas updates and querying the target, preparin
 for the vertex slot, staging uploads, acquiring the
 command buffer and any swapchain image, encoding the passes and uniforms, and submitting. Use
 `--bench --uncached` for a matched run with geometry reuse disabled. On Linux the benchmark uses
-app-thread CPU time. Offscreen samples exclude readback and video encoding. Bench and video first
+app-thread CPU time. **Frame, no vsync** is wall-clock time from the start of the render workload
+through completion of its GPU submission fence, waited once per sample before starting the next frame.
+It includes UI work, driver work and waits, and GPU execution. The `--no-vsync` window measurement
+also includes the live panel and any wait for a swapchain image. In mailbox mode the display still
+selects completed images at vblank. The offscreen benchmark and video measurement omit the panel,
+swapchain, readback, encoding, and frame pacing. The panel shows median, p95, and FPS implied by
+the median. It leaves this timing blank during normal vsynced desktop use. Bench and video first
 warm Fill and Random colour for 60 frames each and run one full warm-up cycle of each rich phase. They reset the
 phase and seed before sampling, so the results describe a repeated sequence with warm caches.
 Video measures both presets without capture, then replays the sequence and checks each frame's
 glyphs, layout calls, draws and atlas upload counts, bytes and pages against those samples. A
 separate overlay shows the measured frame's counts, rolling one-second median and p95, and
 allocations since warm-up. Allocation counters cover GabKit's Zig allocators and SDL memory calls.
+
+Add `--intl` for Re-wrap and Re-wrap + churn. A single column of 28 standard or 56 dense
+paragraphs follows a three-second width sweep from 361 to 1032 canvas pixels, updated once per
+frame. The panel shows the current wrap width and total line count, including lines below the
+visible area. The inputs cover NFC and NFD Vietnamese with up to four combining marks on one
+base, Arabic joining and Hebrew in separate RTL paragraphs, emoji ZWJ/VS16 sequences, flags and
+skin tones in Latin and Vietnamese, and unspaced Japanese, Chinese and Thai. The text engine
+uses one base direction per paragraph. Mixed-direction reordering is U7 work. Unspaced Thai
+uses the Unicode line breaker without dictionary segmentation and can overflow a narrow column.
+Desktop uses bundled Noto Sans and local Noto Arabic, Hebrew, Thai and CJK faces at Fedora
+package paths. `--intl` checks all four paths at startup and reports any unavailable faces.
+The emoji sequences still pass through segmentation and shaping and can produce blank advances.
+
+Churn replaces one in four paragraphs per script per frame with seeded sentences of approximately
+the same visible length as each script's sample to keep wrap line counts comparable. It cycles
+through a finite repertoire of Han characters. Churn is an exception to steady-state zero
+allocation because new glyphs can trigger font fallback allocations and grow atlas storage.
+Bench and video warm each phase for 300 frames,
+then reset the sentences and RNG while continuing through the Han repertoire so new glyphs can
+reach the atlas during measurement. `--bench --intl` reports width, lines, word-cache hits and
+misses, atlas growth and evictions alongside the usual table. `--video FILE.mp4 --intl` measures
+and replays ten seconds per phase and preset, for a 40-second video and a Discord-sized copy.
+Both actions accept SDF or `--bitmap`. Android mode `debug.gabkit.textstress.mode=intl` runs the
+two phases for both sizes and glyph modes, with bundled Noto Sans and Japanese plus the system
+font catalog for fallback.
 
 Use `zig build text-stress -- --bench --paint --standard` for the paint workloads, including scrolling
 and parked lists with a ticking label, clipped panel fades with a stationary or previously scrolled
@@ -687,7 +720,12 @@ Each phase runs for eight active seconds after warm-up, with tap advancing and B
 The rich-text phase prewarms 480 deterministic updates and replays those inputs. The statistics panel
 shows the device model, SDL GPU name, and FPS calculated from timestamps after successful vsynced
 present calls. CPU times measure app-thread execution, including drawer work and excluding fence
-and vsync blocking and panel layout. Allocation and upload counts include the live panel.
+and vsync blocking and panel layout. By default the app pipelines frames and leaves **Frame to
+fence (vsync)** blank. Append `-fence` to a mode (for example, `intl-fence` or `cycle-fence`) to
+wait after every submission. This measures wall time from the start of the frame through GPU
+completion, including the live panel and any FIFO vblank wait. The extra wait serializes CPU and
+GPU work and can affect presented FPS and soak pacing. Allocation and upload counts include the
+live panel. SDL allocation counts also include the extra wait when enabled.
 Backgrounding clears the presentation interval and preserves accumulated active time.
 The desktop offscreen benchmark draws the workload alone. Android draws a solid panel backdrop
 over the workload and then the statistics glyphs over that backdrop. This adds two batches to the
@@ -704,9 +742,11 @@ an early SDL JNI allocation can reduce the total below zero. Allocation calls an
 count malloc, calloc and realloc calls. Vulkan driver, JNI and other libc allocations can
 contribute to process memory separately.
 
-Set `debug.gabkit.textstress.mode` to repeat a phase using standard SDF. Paint phases accept
+Set `debug.gabkit.textstress.mode` to repeat a phase using standard SDF. The international phases
+are `rewrap` and `rewrap_churn`. Paint phases accept
 `scroll`, `slide`, `fade`, `tint`, `scroll_timer`, `parked_timer`, `clipped_fade`, `scrolled_fade`,
-`hidden_tween`, `button_pulse`, and `clipped_rows`. Append `-cpu` for the matching CPU path.
+`hidden_tween`, `button_pulse`, and `clipped_rows`. Append `-cpu` for the matching CPU path,
+before `-fence` if using both.
 Restart the app after changing the property.
 
 Set the debug property before launching the app to run a ten-minute soak.

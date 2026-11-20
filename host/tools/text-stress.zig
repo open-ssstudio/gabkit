@@ -1,5 +1,6 @@
 const std = @import("std");
 const host = @import("gk_host");
+const intl = @import("text-stress-intl.zig");
 const workload = @import("text-stress-scene.zig");
 const metrics = @import("text-stress-metrics.zig");
 const rendering = @import("text-stress-render.zig");
@@ -16,7 +17,7 @@ const warm_frames = 60;
 const measured_frames = workload.phase_frames;
 const presets = std.enums.values(Preset);
 const fps = workload.fps;
-const phases = std.enums.values(Phase);
+const phases = workload.legacy_phases;
 const atlas: host.text.AtlasConfig = .{};
 
 const Options = struct {
@@ -34,6 +35,13 @@ const Options = struct {
     cache_geometry: bool = true,
     paint_table: bool = true,
     paint_only: bool = false,
+    international: bool = false,
+    no_vsync: bool = false,
+
+    fn selectedPhases(opts: Options) []const Phase {
+        if (opts.international) return workload.intl_phases;
+        return if (opts.paint_only) workload.paint_phases else phases;
+    }
 
     fn parse(args: []const [:0]const u8) !Options {
         var opts: Options = .{};
@@ -52,6 +60,10 @@ const Options = struct {
                 opts.cache_geometry = false;
             } else if (std.mem.eql(u8, arg, "--no-paint-table")) {
                 opts.paint_table = false;
+            } else if (std.mem.eql(u8, arg, "--intl")) {
+                opts.international = true;
+            } else if (std.mem.eql(u8, arg, "--no-vsync")) {
+                opts.no_vsync = true;
             } else if (std.mem.eql(u8, arg, "--paint")) {
                 opts.paint_only = true;
             } else if (std.mem.eql(u8, arg, "--bench")) {
@@ -79,8 +91,10 @@ const Options = struct {
             }
         }
         if (opts.paint_only and opts.action != .bench) return error.InvalidArguments;
+        if (opts.international and (opts.paint_only or opts.action == .parity or opts.action == .shots)) return error.InvalidArguments;
         if (!opts.cache_geometry and opts.action != .bench) return error.InvalidArguments;
-        if (opts.action == .video and (opts.mode != .sdf or opts.preset != null)) return error.InvalidArguments;
+        if (opts.no_vsync and opts.action != .window) return error.InvalidArguments;
+        if (opts.action == .video and ((!opts.international and opts.mode != .sdf) or opts.preset != null)) return error.InvalidArguments;
         return opts;
     }
 };
@@ -90,7 +104,7 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(a);
     const usage =
         "usage: zig build text-stress -- [--bench | --video FILE.mp4 | --shots DIR | --parity DIR] " ++
-        "[--standard | --dense] [--sdf | --bitmap] [--uncached] [--paint] [--no-paint-table] [--rich-percent 0..100] [--font MONOSPACE.ttf]\n";
+        "[--standard | --dense] [--sdf | --bitmap] [--uncached] [--paint | --intl] [--no-vsync] [--no-paint-table] [--rich-percent 0..100] [--font MONOSPACE.ttf]\n";
     if (args.len == 2 and std.mem.eql(u8, args[1], "--help")) {
         std.debug.print("{s}", .{usage});
         return;
@@ -99,12 +113,15 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("{s}", .{usage});
         return err;
     };
+    if (opts.international) try intl.checkDesktopFonts(init.io);
     try metrics.Memory.install();
     const fonts = try workload.Fonts.detect(init.io, opts.font);
     if (fonts.count == 0) {
         std.debug.print("Using bundled Noto Sans; rainbow diagonals are approximate with proportional glyphs.\n", .{});
     } else std.debug.print("Monospace: {s}\n", .{fonts.files[0].path});
     if (opts.action == .window) {
+        if (opts.no_vsync and !sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_MAIN_CALLBACK_RATE, "0", sdl.SDL_HINT_OVERRIDE))
+            return error.UncappedCallbacksUnavailable;
         window_options = .{ .init = init, .opts = opts, .fonts = fonts };
         const argv = try a.allocSentinel([*c]u8, args.len, null);
         for (args, argv) |arg, *ptr| ptr.* = @constCast(arg.ptr);
@@ -130,10 +147,9 @@ const Window = struct {
     skip: bool,
 
     pub fn init(w: *Window, ctx: *host.app.Context, _: [][*c]u8) !void {
-        if (!sdl.SDL_SetGPUSwapchainParameters(ctx.device.handle, ctx.window, sdl.SDL_GPU_SWAPCHAINCOMPOSITION_SDR, sdl.SDL_GPU_PRESENTMODE_VSYNC))
-            return error.VsyncUnavailable;
         const opts = window_options.opts;
-        try w.runner.init(window_options.init.gpa, window_options.init.io, ctx.device, &window_options.fonts, opts.preset orelse .standard, opts.mode, opts.share, .desktop);
+        try setPresentMode(ctx, opts.no_vsync);
+        try w.runner.init(window_options.init.gpa, window_options.init.io, ctx.device, &window_options.fonts, opts.preset orelse .standard, opts.mode, opts.share, opts.international, .desktop);
         errdefer w.runner.deinit();
         w.runner.paint_table = opts.paint_table;
         w.phase_index = 0;
@@ -141,8 +157,33 @@ const Window = struct {
         try w.start(ctx.window);
     }
 
+    fn setPresentMode(ctx: *const host.app.Context, no_vsync: bool) !void {
+        const device = ctx.device.handle;
+        const window = ctx.window;
+        const sdr = sdl.SDL_GPU_SWAPCHAINCOMPOSITION_SDR;
+        if (!no_vsync) {
+            if (!sdl.SDL_SetGPUSwapchainParameters(device, window, sdr, sdl.SDL_GPU_PRESENTMODE_VSYNC))
+                return error.VsyncUnavailable;
+            return;
+        }
+        const choices = .{
+            .{ sdl.SDL_GPU_PRESENTMODE_IMMEDIATE, "immediate" },
+            .{ sdl.SDL_GPU_PRESENTMODE_MAILBOX, "mailbox" },
+        };
+        inline for (choices) |choice| {
+            if (sdl.SDL_WindowSupportsGPUPresentMode(device, window, choice[0]) and
+                sdl.SDL_SetGPUSwapchainParameters(device, window, sdr, choice[0]))
+            {
+                std.debug.print("Present mode: {s}\n", .{choice[1]});
+                return;
+            }
+        }
+        std.debug.print("--no-vsync requires immediate or mailbox presentation.\n", .{});
+        return error.NoVsyncUnavailable;
+    }
+
     fn start(w: *Window, window: *sdl.SDL_Window) !void {
-        try w.runner.start(phases[w.phase_index]);
+        try w.runner.start(window_options.opts.selectedPhases()[w.phase_index]);
         _ = sdl.SDL_SetWindowTitle(window, w.runner.phase.name());
         w.phase_start = sdl.SDL_GetTicksNS();
         w.frame_index = 0;
@@ -171,7 +212,7 @@ const Window = struct {
         var now = sdl.SDL_GetTicksNS();
         if (w.skip or now - w.phase_start >= workload.phase_seconds * std.time.ns_per_s) {
             w.skip = false;
-            w.phase_index = (w.phase_index + 1) % phases.len;
+            w.phase_index = (w.phase_index + 1) % window_options.opts.selectedPhases().len;
             try w.start(ctx.window);
             now = sdl.SDL_GetTicksNS();
         }
@@ -179,7 +220,7 @@ const Window = struct {
         screen.view = ctx.metrics.apply(&screen.runtime);
         if (w.runner.panel) |*panel| panel.screen.view = ctx.metrics.apply(&panel.screen.runtime);
         const animation_frame: usize = @intCast((now - w.phase_start) * fps / std.time.ns_per_s);
-        _ = w.runner.frame(.{ .window = ctx.window }, animation_frame, now, w.frame_index >= warm_frames) catch |err| {
+        _ = w.runner.frame(.{ .window = ctx.window }, animation_frame, now, w.frame_index >= warm_frames, window_options.opts.no_vsync) catch |err| {
             if (err == error.SwapchainUnavailable) return;
             return err;
         };
@@ -207,24 +248,24 @@ fn runOffscreen(init: std.process.Init, opts: Options, fonts: *const workload.Fo
             for (presets) |preset| {
                 if (opts.preset) |selected| if (preset != selected) continue;
                 var r: Runner = undefined;
-                try r.init(init.gpa, init.io, device, fonts, preset, opts.mode, opts.share, .none);
+                try r.init(init.gpa, init.io, device, fonts, preset, opts.mode, opts.share, opts.international, .none);
                 defer r.deinit();
                 r.cache_geometry = opts.cache_geometry;
                 r.profile_drawer = true;
                 r.paint_table = opts.paint_table;
-                try bench(&r, target, high_load, if (opts.paint_only) workload.paint_phases else phases);
+                try bench(&r, target, high_load, opts.selectedPhases());
             }
         },
         .video => |path| try video(init, device, &target, fonts, opts, path),
         .shots => |path| {
             var r: Runner = undefined;
-            try r.init(init.gpa, init.io, device, fonts, opts.preset orelse .standard, opts.mode, opts.share, .desktop);
+            try r.init(init.gpa, init.io, device, fonts, opts.preset orelse .standard, opts.mode, opts.share, opts.international, .desktop);
             defer r.deinit();
             try shots(init, device, &r, &target, path);
         },
         .parity => |dir| {
             var r: Runner = undefined;
-            try r.init(init.gpa, init.io, device, fonts, opts.preset orelse .standard, opts.mode, opts.share, .none);
+            try r.init(init.gpa, init.io, device, fonts, opts.preset orelse .standard, opts.mode, opts.share, opts.international, .none);
             defer r.deinit();
             try paintParity(init, &r, &target, dir);
         },
@@ -294,26 +335,46 @@ fn printLoad(io: std.Io) bool {
 }
 
 fn bench(r: *Runner, target: gpu.Offscreen, high_load: bool, selected: []const Phase) !void {
-    std.debug.print(
+    if (selected[0].usesIntl()) {
+        std.debug.print("\n{s} / {s}, {d} warm-up and {d} measured frames per phase, 25% paragraph churn\n", .{
+            @tagName(r.scene.preset), @tagName(r.mode), measured_frames, measured_frames,
+        });
+    } else std.debug.print(
         "\n{s} / {s}, {d} measured frames per phase, {d}% random rich\n" ++
-            "Warm-up: {d} frames for standard phases, {d} for rich text, rainbow and scroll.\n" ++
-            "CPU time in ms, median / p95 / max. Linux uses app-thread CPU time.\n" ++
-            "Uploads count atlas rectangles; allocations are calls / requested growth bytes.\n",
+            "Warm-up: {d} frames for standard phases, {d} for rich text, rainbow and scroll.\n",
         .{ @tagName(r.scene.preset), @tagName(r.mode), measured_frames, r.scene.share, warm_frames, measured_frames },
     );
+    std.debug.print(
+        "Times in ms, median / p95 / max. Linux uses app-thread CPU time for CPU columns.\n" ++
+            "Uploads count atlas rectangles; allocations are calls / requested growth bytes.\n",
+        .{},
+    );
     if (high_load) std.debug.print("WARNING: 1-minute load average above 2 at start; timings may be noisy.\n", .{});
-    std.debug.print("{s}\n{s}\n", .{ metrics.table_header, metrics.table_separator });
-    std.debug.print("Paint table {s}\n", .{if (r.paint_table) "enabled" else "disabled"});
+    std.debug.print("{s}\n{s}\n", .{ metrics.tableHeader("Frame, no vsync"), metrics.table_separator });
+    if (!selected[0].usesIntl()) std.debug.print("Paint table {s}\n", .{if (r.paint_table) "enabled" else "disabled"});
     var profiles: [phases.len][256]u8 = undefined;
     var uploads: [phases.len][256]u8 = undefined;
-    for (selected, profiles[0..selected.len], uploads[0..selected.len]) |phase, *profile, *upload| {
+    var wrap_details: [workload.intl_phases.len][256]u8 = undefined;
+    for (selected, profiles[0..selected.len], uploads[0..selected.len], 0..) |phase, *profile, *upload, phase_index| {
         try preparePhase(r, target, phase);
         var timing: [measured_frames]metrics.Times = undefined;
         var totals: metrics.Totals = .{};
+        var min_width = std.math.inf(f32);
+        var max_width: f32 = 0;
+        var min_lines: usize = std.math.maxInt(usize);
+        var max_lines: usize = 0;
+        const before = r.engine.stats();
         for (&timing, 0..) |*times, i| {
             const sample = try r.offscreenSample(target, i);
             times.* = sample.times;
             totals.add(sample);
+            try verifyRewrap(r, sample);
+            if (phase.usesIntl()) {
+                min_width = @min(min_width, sample.wrap_width);
+                max_width = @max(max_width, sample.wrap_width);
+                min_lines = @min(min_lines, sample.line_count);
+                max_lines = @max(max_lines, sample.line_count);
+            }
             if (phase == .rainbow and sample.shape_calls != r.scene.nodes.len - 1) return error.RainbowDidNotRelayout;
             if (phase == .rich_text and sample.shape_calls != r.scene.richRows()) return error.RichRowsDidNotRelayout;
         }
@@ -323,17 +384,32 @@ fn bench(r: *Runner, target: gpu.Offscreen, high_load: bool, selected: []const P
         std.debug.print("{s}\n", .{line});
         _ = try metrics.formatProfile(profile, phase.name(), &timing, &scratch);
         _ = try totals.formatPaint(upload, phase.name());
+        if (phase.usesIntl()) {
+            const after = r.engine.stats();
+            _ = try std.fmt.bufPrintSentinel(&wrap_details[phase_index], "{s} | width {d:.1}-{d:.1} px | lines {d}-{d} | new atlas pages {d} | evictions {d} | word-cache hits/misses {d}/{d}", .{
+                phase.name(),                                                                               min_width,                          max_width,                              min_lines,                                  max_lines,
+                (after.atlas_bytes - before.atlas_bytes) / (@as(usize, atlas.page_size) * atlas.page_size), after.evictions - before.evictions, after.shaped_hits - before.shaped_hits, after.shaped_misses - before.shaped_misses,
+            }, 0);
+        }
         if (phase == .colour and (totals.shape_calls != 0 or totals.uploads != 0)) return error.ColourChangedLayout;
     }
+    if (selected[0].usesIntl()) for (wrap_details[0..selected.len]) |*detail| {
+        std.debug.print("{s}\n", .{std.mem.sliceTo(detail, 0)});
+    };
     for (profiles[0..selected.len], uploads[0..selected.len]) |*profile, *upload| {
         std.debug.print("{s}\n{s}\n", .{ std.mem.sliceTo(profile, 0), std.mem.sliceTo(upload, 0) });
     }
 }
 
+fn verifyRewrap(r: *const Runner, sample: Sample) !void {
+    if (r.phase.usesIntl() and (sample.shape_calls < r.scene.international.?.count or sample.line_count == 0))
+        return error.IntlDidNotRelayout;
+}
+
 fn preparePhase(r: *Runner, target: gpu.Offscreen, phase: Phase) !void {
     try r.start(phase);
-    // Exercise the same deterministic rich sequence before replaying it.
-    const count: usize = if (phase == .rich_text or phase == .rainbow or phase.scrolls()) measured_frames else warm_frames;
+    // Warm the width cycle and churn machinery. The Han cursor continues into measurement.
+    const count: usize = if (phase == .rich_text or phase == .rainbow or phase.scrolls() or phase.usesIntl()) measured_frames else warm_frames;
     for (0..count) |i| _ = try r.offscreenSample(target, i);
     try r.start(phase);
     for (0..3) |_| _ = try r.offscreenSample(target, null);
@@ -342,10 +418,12 @@ fn preparePhase(r: *Runner, target: gpu.Offscreen, phase: Phase) !void {
 fn video(init: std.process.Init, device: gpu.Device, target: *gpu.Offscreen, fonts: *const workload.Fonts, opts: Options, path: []const u8) !void {
     const cwd = std.Io.Dir.cwd();
     if (std.fs.path.dirname(path)) |parent| try cwd.createDirPath(init.io, parent);
-    const samples = try init.gpa.alloc(Sample, presets.len * workload.original_phases.len * measured_frames);
+    const selected = if (opts.international) workload.intl_phases else workload.original_phases;
+    const frames: usize = if (opts.international) workload.intl_video_frames else measured_frames;
+    const samples = try init.gpa.alloc(Sample, presets.len * selected.len * frames);
     defer init.gpa.free(samples);
     std.debug.print("Measuring video frames without capture\n", .{});
-    try videoPass(init, device, target.*, fonts, opts, samples, null);
+    try videoPass(init, device, target.*, fonts, opts, selected, frames, samples, null);
 
     const discord = try std.fmt.allocPrint(init.arena.allocator(), "{s}-discord.mp4", .{path[0 .. path.len - ".mp4".len]});
     const full_output = try std.fmt.allocPrint(init.arena.allocator(), "file:{s}", .{path});
@@ -373,7 +451,7 @@ fn video(init: std.process.Init, device: gpu.Device, target: *gpu.Offscreen, fon
     defer output.deinit();
     var panel_engine = try host.text.Engine.init(init.gpa, init.io, .{ .atlas = atlas });
     defer panel_engine.deinit();
-    var panel = try Panel.init(init.gpa, &panel_engine, fonts, opts.mode, null);
+    var panel = try Panel.init(init.gpa, &panel_engine, fonts, opts.mode, null, opts.international);
     defer panel.deinit();
     var panel_drawer = try gpu.Drawer.init(init.gpa, device, .{});
     defer panel_drawer.deinit();
@@ -386,7 +464,7 @@ fn video(init: std.process.Init, device: gpu.Device, target: *gpu.Offscreen, fon
         .rgba = rgba,
     };
     std.debug.print("Capturing video frames\n", .{});
-    try videoPass(init, device, target.*, fonts, opts, samples, &capture);
+    try videoPass(init, device, target.*, fonts, opts, selected, frames, samples, &capture);
     try finishEncoder(init.io, &encoder);
     if ((try cwd.statFile(init.io, discord, .{})).size >= 10_000_000) return error.DiscordFileTooLarge;
     std.debug.print("Wrote {s} and {s}\n", .{ path, discord });
@@ -422,18 +500,18 @@ const VideoCapture = struct {
     }
 };
 
-fn videoPass(init: std.process.Init, device: gpu.Device, target: gpu.Offscreen, fonts: *const workload.Fonts, opts: Options, samples: []Sample, capture: ?*VideoCapture) !void {
+fn videoPass(init: std.process.Init, device: gpu.Device, target: gpu.Offscreen, fonts: *const workload.Fonts, opts: Options, selected: []const Phase, frames: usize, samples: []Sample, capture: ?*VideoCapture) !void {
     var next: usize = 0;
     for (presets) |preset| {
         var r: Runner = undefined;
-        try r.init(init.gpa, init.io, device, fonts, preset, opts.mode, opts.share, .none);
+        try r.init(init.gpa, init.io, device, fonts, preset, opts.mode, opts.share, opts.international, .none);
         defer r.deinit();
-        for (workload.original_phases) |phase| {
+        for (selected) |phase| {
             std.debug.print("{s} / {s}\n", .{ @tagName(preset), phase.name() });
             try preparePhase(&r, target, phase);
-            for (samples[next..][0..measured_frames], 0..) |*stored, i| {
+            for (samples[next..][0..frames], 0..) |*stored, i| {
                 if (capture) |output| {
-                    const rendered = try r.frame(.{ .offscreen = target }, i, 0, false);
+                    const rendered = try r.frame(.{ .offscreen = target }, i, 0, false, false);
                     if (!stored.matchesScene(rendered)) {
                         std.debug.print("Video replay differs at {s} / {s}, frame {d}\n", .{ @tagName(preset), phase.name(), i });
                         return error.VideoReplayMismatch;
@@ -443,9 +521,10 @@ fn videoPass(init: std.process.Init, device: gpu.Device, target: gpu.Offscreen, 
                     try output.write(init.io, target, &r, stamp);
                 } else {
                     stored.* = try r.offscreenSample(target, i);
+                    try verifyRewrap(&r, stored.*);
                 }
             }
-            next += measured_frames;
+            next += frames;
         }
     }
 }
@@ -456,8 +535,7 @@ fn shots(init: std.process.Init, device: gpu.Device, r: *Runner, target: *gpu.Of
     for (workload.original_phases) |phase| {
         try r.start(phase);
         for (0..warm_frames + 1) |i| {
-            _ = try r.frame(.{ .offscreen = target.* }, i, i * std.time.ns_per_s / fps, i >= warm_frames);
-            try r.drawer.wait();
+            _ = try r.frame(.{ .offscreen = target.* }, i, i * std.time.ns_per_s / fps, i >= warm_frames, true);
         }
         const path = try std.fs.path.joinZ(a, &.{ dir, switch (phase) {
             .fill => "fill.png",
@@ -491,7 +569,7 @@ fn shots(init: std.process.Init, device: gpu.Device, r: *Runner, target: *gpu.Of
     r.panel.?.screen.setCanvas(pixels, null);
     try r.start(.rainbow);
     for (0..2 * fps) |i| {
-        _ = try r.frame(.{ .offscreen = half }, i, i * std.time.ns_per_s / fps, i >= warm_frames);
+        _ = try r.frame(.{ .offscreen = half }, i, i * std.time.ns_per_s / fps, i >= warm_frames, true);
         if (i % 2 != 0) continue;
         try half.readRgba(rgba);
         try encoder.stdin.?.writeStreamingAll(init.io, rgba);

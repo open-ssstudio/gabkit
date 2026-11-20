@@ -172,6 +172,7 @@ pub const Memory = struct {
 
 pub const Times = struct {
     total: u64,
+    fence: u64,
     layout: u64,
     shaping: u64,
     emit: u64,
@@ -182,11 +183,11 @@ pub const Times = struct {
 
 pub const Quantiles = struct { median: f64 = 0, p95: f64 = 0, max: f64 = 0 };
 
-pub fn summarize(samples: []const Times, scratch: []u64) [5]Quantiles {
-    var result: [5]Quantiles = @splat(.{});
+pub fn summarize(samples: []const Times, scratch: []u64) [6]Quantiles {
+    var result: [6]Quantiles = @splat(.{});
     if (samples.len == 0) return result;
     const values = scratch[0..samples.len];
-    inline for (.{ "total", "layout", "shaping", "emit", "drawer" }, &result) |field, *q| {
+    inline for (.{ "total", "fence", "layout", "shaping", "emit", "drawer" }, &result) |field, *q| {
         for (samples, values) |sample, *value| value.* = @field(sample, field);
         q.* = sortedQuantiles(values);
     }
@@ -245,11 +246,14 @@ pub const Sample = struct {
     pages: usize,
     allocations: [4]Allocation,
     sdl_live: isize,
+    wrap_width: f32,
+    line_count: usize,
 
     pub fn matchesScene(sample: Sample, replay: Sample) bool {
         return sample.glyphs == replay.glyphs and sample.draw_calls == replay.draw_calls and
             sample.shape_calls == replay.shape_calls and sample.uploads == replay.uploads and
-            sample.upload_bytes == replay.upload_bytes and sample.pages == replay.pages;
+            sample.upload_bytes == replay.upload_bytes and sample.pages == replay.pages and
+            sample.wrap_width == replay.wrap_width and sample.line_count == replay.line_count;
     }
 };
 
@@ -260,8 +264,10 @@ pub fn addAllocations(out: *[4]Allocation, values: [4]Allocation) void {
     }
 }
 
-pub const table_header = "| Phase | CPU frame | Update + layout | Shaping | Emit | Drawer | Glyph range | Max draws/frame | Layout calls | Uploads / bytes | Peak pages | UI alloc | Text alloc | Drawer alloc | SDL alloc | SDL live B |";
-pub const table_separator = "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |";
+pub fn tableHeader(comptime fence_label: []const u8) [:0]const u8 {
+    return "| Phase | CPU frame | " ++ fence_label ++ " | Update + layout | Shaping | Emit | Drawer | Glyph range | Max draws/frame | Layout calls | Uploads / bytes | Peak pages | UI alloc | Text alloc | Drawer alloc | SDL alloc | SDL live B |";
+}
+pub const table_separator = "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |";
 
 pub const Totals = struct {
     min_glyphs: ?usize = null,
@@ -312,18 +318,24 @@ pub const Totals = struct {
         return buf[0..row.len :0];
     }
 
-    pub fn format(t: Totals, buf: []u8, name: []const u8, quantiles: [5]Quantiles) ![:0]const u8 {
+    pub fn format(t: Totals, buf: []u8, name: []const u8, quantiles: [6]Quantiles) ![:0]const u8 {
         var writer = std.Io.Writer.fixed(buf);
         try writer.print("| {s} |", .{name});
         if (t.min_glyphs) |min_glyphs| {
-            for (quantiles) |q| try writer.print(" {d:.3}/{d:.3}/{d:.3} |", .{ q.median, q.p95, q.max });
+            for (quantiles, 0..) |q, i| {
+                if (i == 1 and q.max == 0) {
+                    try writer.writeAll(" - |");
+                } else {
+                    try writer.print(" {d:.3}/{d:.3}/{d:.3} |", .{ q.median, q.p95, q.max });
+                }
+            }
             try writer.print(" {d}-{d} | {d} | {d} | {d}/{d} | {d} |", .{
                 min_glyphs, t.max_glyphs, t.max_draws, t.shape_calls, t.uploads, t.upload_bytes, t.pages,
             });
             for (t.allocs) |a| try writer.print(" {d}/{d} |", .{ a.calls, a.bytes });
             try writer.print(" {d} |", .{t.sdl_live});
         } else {
-            for (0..15) |_| try writer.writeAll(" - |");
+            for (0..16) |_| try writer.writeAll(" - |");
         }
         try writer.writeByte(0);
         return writer.buffered()[0 .. writer.end - 1 :0];
