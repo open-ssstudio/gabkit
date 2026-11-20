@@ -298,39 +298,42 @@ remain compatible. Otherwise it prepares and uploads the whole first layer. Each
 accumulates pending vertex ranges until its next submission. The drawer keeps paint order and
 caches the visible runs when a paint table stays stationary.
 
-Call `Drawer.warm(.{})` once during boot on the thread that submits frames, after creating the
-drawer and before presenting. This replaces per-screen priming of SDL's submission pools. To warm
-with real resources, pass the first prepared `Frame` and its drawable width and height. Include the
-text snapshot as in a normal frame and use a workload representative of the resources drawn together.
-The default exercises one solid quad, a paint-table entry, and a scratch atlas upload. Warm renders
-through a single offscreen attachment. By default it prepares and clips against the supplied dimensions
-and rasterizes into a retained one-pixel target. Supply an existing `WarmOptions.target` to warm and
-overwrite that attachment instead. Warm waits for frames already in flight, so it can also run
-after the first frames. It does not prime swapchain resources: SDL's Vulkan backend adds one render
-pass entry for the swapchain format and one framebuffer entry per swapchain image on first use, and
-again after each swapchain recreate. Start a zero-allocation window after one full cycle of
-swapchain images. Larger workloads and new glyphs can still require allocation as they appear.
+Call `Drawer.warm(.{})` during boot on the thread that submits frames, after creating the drawer
+and before presenting. Pass a representative `WarmOptions.frame` with its drawable width and height
+and the text snapshot you would submit for a normal frame. The default exercises one solid quad, a
+paint-table entry, and a scratch atlas upload. Warm renders the primary passes into a retained
+one-pixel target using the supplied dimensions for preparation and clipping. Supply
+`WarmOptions.target` to render to an existing primary attachment and use its dimensions. Warm
+renders every offscreen layer into its actual target. Targets passed through `.target` or
+`.offscreen` may be overwritten according to the frame's clears and draws. Warm waits for
+in-flight frames and can also run after presentation starts.
 
-Warm binds all eight drawer graphics pipelines on every command buffer it acquires, including
-the six sprite blend pipelines, straight-alpha sprites and the shared bitmap/SDF glyph pipeline.
-The Vulkan backend tracks a graphics pipeline, sampled texture, sampler or vertex buffer on bind.
-These bindings require no draws and preserve the boot frame in the warm target. Set
-`WarmOptions.textures`, `.samplers` and `.buffers` to cover the peak distinct resources within
-one command buffer, including attachments, sampled textures and upload destinations. By default
-the texture budget is eight plus the sum of the boot frame's UI texture table lengths. The eight
-entries cover the two atlas array textures, the solid and boot-upload textures, a color target and
-three spare entries. The sampler and buffer budgets default to four each. Every atlas page of a
-given glyph mode lives in the same array texture. Warm uses available frame textures and tops up
-the budget with temporary one-pixel textures. On Vulkan it also binds a temporary second pipeline
-set to cover frames that combine RGBA8 offscreen passes and a different-format swapchain.
+Pass the claimed `WarmOptions.window` to initialize cached drawable metrics and warm the real
+swapchain pipelines. The drawer caches pixel size on first use of a window and updates it from
+`SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED`. If that event is disabled or a global SDL event filter is
+installed, the drawer queries pixel sizes directly. If the window is unavailable at boot, pass its
+`WarmOptions.swapchain_format` when known. With both options omitted, warm reuses any existing
+swapchain set. A swapchain with the RGBA8 offscreen format shares the offscreen pipelines. Warm binds all eight variants in each applicable set, including the six sprite blend
+pipelines, straight-alpha sprites and the shared bitmap/SDF glyph pipeline. The binds use compatible
+attachments and require no draws. The real swapchain images still need their per-image framebuffer
+cache. On Vulkan, start a zero-allocation window after one full cycle of swapchain images at
+startup and after each swapchain recreation.
 
-Snapback's world and post-fx layers use drawer pipelines, so they need no additional pipeline
-handles. A game recording its own draws on this device and render thread can pass
-`WarmOptions.extra_pipelines` to warm the tracking entries for its custom graphics pipelines.
-Create those pipelines before warm and keep them alive through the call. They must support one
-single-sample RGBA8 color attachment with no depth attachment, like the warm pass.
-The options cover tracking arrays. Descriptor pools, copy tracking and attachment caches
-still depend on the GPU commands exercised by the boot workload.
+For a boot frame smaller than the peak workload, set `WarmOptions.textures` to cover the peak
+number of distinct textures in one command buffer. Count all world sprite and UI table textures,
+offscreen targets, one main color target, the two atlas arrays, the solid texture, plus four spare
+entries for transient textures such as a scratch upload. Count each texture once, even when it is
+sampled and rendered to in different passes. This is also the default formula, using the boot frame
+rather than the peak. Each glyph mode uses one array texture for all its atlas pages. Warm tracks
+the boot frame's textures and fills remaining entries with one-pixel textures.
+
+Set `WarmOptions.render_targets` to the peak number of distinct color targets used together on
+Vulkan. The default is the boot frame's distinct offscreen targets plus the primary target and one
+spare. Warm opens LOAD passes on retained one-pixel attachments to reach the requested tracking
+count. It also binds the drawer's four samplers. The drawer fits within Vulkan's starting GPU
+buffer capacity. Metal counts transfer buffers in the same array and warms it through the boot
+uploads and draws. Descriptor pools, upload tracking and attachment caches still depend on the
+commands exercised by the boot workload.
 
 SDL 3.4.20's Vulkan backend acquires command buffers from a per-thread LIFO pool. Submission checks
 earlier fences after acquiring the new fence and adds the current buffer to the submitted list after
@@ -348,6 +351,9 @@ textures, textures in pending transfers, samplers, graphics and compute pipeline
 and uniform buffers. Metal starts the buffer and texture arrays at four and the uniform buffer
 array at zero. Metal has no tracking arrays for samplers or pipelines. Both backends deduplicate
 by pointer, grow by one entry when full, and reset counts while retaining capacity on recycle.
+Exceeding a warmed tracking peak does not cause a crash. SDL reallocates space for one pointer
+per new peak on each pooled command buffer independently. Exceeding capacity by `k` entries
+can cost up to `k × pool depth` small reallocations over later frames.
 
 The host GPU test warms a shared shaped engine and redraws four screens interleaved with world
 sprites for 64 measured frames, including scroll, paint-table and text changes. It checks UI, text engine and

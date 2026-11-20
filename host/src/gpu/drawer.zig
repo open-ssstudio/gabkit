@@ -117,17 +117,17 @@ pub const WarmOptions = struct {
     height: u32 = 1,
     /// Optional persistent offscreen target. Warm overwrites its contents.
     target: ?Offscreen = null,
-    /// Representative boot frame with a single target. Null uses a one-pixel sample.
+    /// Representative boot frame. Warm renders its offscreen layers into their actual targets.
     frame: ?Frame = null,
+    /// Claimed window, used to warm its swapchain pipeline set and initialize drawable metrics.
+    window: ?*sdl.SDL_Window = null,
+    /// Swapchain format for warm without a window. Null reuses any previously created set.
+    swapchain_format: ?sdl.SDL_GPUTextureFormat = null,
     /// Minimum distinct textures per command buffer, including render targets.
-    /// Null budgets for the drawer's atlas textures, the frame's UI texture tables and spare entries.
+    /// Null budgets for the boot frame's textures, atlas arrays, solid, and spare entries.
     textures: ?usize = null,
-    /// Minimum distinct samplers on Vulkan. Metal has no sampler tracking array.
-    samplers: usize = 4,
-    /// Minimum distinct GPU buffers per command buffer.
-    buffers: usize = 4,
-    /// Additional pipelines from this device compatible with one single-sample RGBA8 color target.
-    extra_pipelines: []const *sdl.SDL_GPUGraphicsPipeline = &.{},
+    /// Minimum distinct render targets per Vulkan command buffer. Null adds one spare to the boot frame.
+    render_targets: ?usize = null,
 };
 
 pub const Profile = struct {
@@ -184,79 +184,92 @@ const StagedAtlas = struct {
 };
 
 const WarmTracking = struct {
-    textures: std.ArrayList(*sdl.SDL_GPUTexture) = .empty,
-    borrowed_textures: usize = 0,
-    samplers: std.ArrayList(*sdl.SDL_GPUSampler) = .empty,
-    buffers: std.ArrayList(*sdl.SDL_GPUBuffer) = .empty,
-    swapchain_budget: pipeline.Set = .{},
+    // True for attachments and upload destinations already tracked by the warm commands.
+    textures: std.AutoHashMapUnmanaged(*sdl.SDL_GPUTexture, bool) = .empty,
+    temporary: std.ArrayList(*sdl.SDL_GPUTexture) = .empty,
+    extra_targets: []const *sdl.SDL_GPUTexture = &.{},
+    swapchain_target: ?*sdl.SDL_GPUTexture = null,
 
-    fn init(drawer: *Drawer, options: WarmOptions, frame: Frame, target: Target) !WarmTracking {
+    fn init(drawer: *Drawer, options: WarmOptions, frame: Frame, target: Target, uploads: StagedAtlas, format: sdl.SDL_GPUTextureFormat) !WarmTracking {
         const device = drawer.device;
         const a = drawer.allocator;
         var tracking: WarmTracking = .{};
         errdefer tracking.deinit(drawer);
 
-        // The bitmap and SDF pages each share one array texture. Include the target, solid,
-        // boot upload and room for additional targets or sampled world textures.
-        var textures = drawer.arrays.len + 6;
-        if (options.textures == null) {
-            var legacy: [3]Layer = undefined;
-            for (try frame.orderedLayers(&legacy)) |layer| {
-                if (layer == .ui) textures = try std.math.add(usize, textures, layer.ui.textures.len);
+        try tracking.textures.put(a, target.texture.?, true);
+        var targets: usize = 1;
+        for (drawer.passes.items) |pass| if (pass.offscreen) |offscreen| {
+            const entry = try tracking.textures.getOrPut(a, offscreen.texture);
+            if (!entry.found_existing) targets += 1;
+            entry.value_ptr.* = true;
+        };
+        try tracking.textures.put(a, drawer.solid.?.handle, false);
+        var unallocated_arrays: usize = 0;
+        for (drawer.arrays) |array| {
+            if (array.handle) |handle| {
+                try tracking.textures.put(a, handle, false);
+            } else {
+                unallocated_arrays += 1;
             }
         }
-        try tracking.textures.ensureTotalCapacityPrecise(a, (options.textures orelse textures) -| 2);
-        for (drawer.arrays) |array| tracking.addTexture(array.handle, target, drawer.solid.?.handle);
-        for (drawer.batch.runs[0..drawer.batch.run_count]) |run| {
-            if (tracking.textures.items.len == tracking.textures.capacity) break;
-            tracking.addTexture(run.texture, target, drawer.solid.?.handle);
-        }
-        tracking.borrowed_textures = tracking.textures.items.len;
-        const missing = tracking.textures.capacity - tracking.borrowed_textures;
-        if (missing != 0 and !device.metal) try waitIdle(device);
-        for (0..missing) |i| {
-            tracking.textures.appendAssumeCapacity(try device.image(1, 1, 1, dev.rgba, sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER, false));
-            // Vulkan submits a layout transition for each new texture. With a claimed window
-            // it leaves those buffers pending until present or a wait.
-            if (!device.metal and ((i + 1) % warm_depth_vulkan == 0 or i + 1 == missing)) try waitIdle(device);
+        var legacy: [3]Layer = undefined;
+        for (try frame.orderedLayers(&legacy)) |layer| switch (layer) {
+            .world => |commands| for (commands) |command| {
+                if (command == .sprite) try tracking.addSample(drawer, command.sprite.texture);
+            },
+            .ui => |display| for (display.textures) |texture| {
+                if (texture) |sample| try tracking.addSample(drawer, sample);
+            },
+            .offscreen, .main => {},
+        };
+        // The scratch upload, if used, occupies one of the spare entries.
+        const texture_budget = options.textures orelse try std.math.add(usize, tracking.textures.count(), unallocated_arrays + 4);
+        if (uploads.scratch_texture) |scratch| try tracking.textures.put(a, scratch, true);
+
+        if (format != dev.rgba and format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID) {
+            if (drawer.warm_swapchain_target == null or drawer.warm_swapchain_format != format) {
+                const next = try device.image(1, 1, 1, format, sdl.SDL_GPU_TEXTUREUSAGE_COLOR_TARGET, false);
+                if (drawer.warm_swapchain_target) |old| sdl.SDL_ReleaseGPUTexture(device.handle, old);
+                drawer.warm_swapchain_target = next;
+                drawer.warm_swapchain_format = format;
+            }
+            tracking.swapchain_target = drawer.warm_swapchain_target;
+            try tracking.textures.put(a, tracking.swapchain_target.?, true);
         }
 
         if (!device.metal) {
-            // A frame can use both the offscreen set and a different-format swapchain set.
-            // Only the pointer count matters, so reserve the second set on the RGBA target.
-            tracking.swapchain_budget = try .init(device, dev.rgba);
-            try tracking.samplers.ensureTotalCapacityPrecise(a, options.samplers -| drawer.samplers.len);
-            while (tracking.samplers.items.len < tracking.samplers.capacity) {
-                tracking.samplers.appendAssumeCapacity(sdl.SDL_CreateGPUSampler(device.handle, &.{
-                    .address_mode_u = sdl.SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
-                    .address_mode_v = sdl.SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
-                    .address_mode_w = sdl.SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
-                }) orelse return error.SamplerCreation);
+            const target_budget = options.render_targets orelse try std.math.add(usize, targets, 1);
+            const extra = target_budget -| (targets + @intFromBool(tracking.swapchain_target != null));
+            try drawer.warm_targets.ensureTotalCapacityPrecise(a, extra);
+            while (drawer.warm_targets.items.len < extra) {
+                drawer.warm_targets.appendAssumeCapacity(try device.image(1, 1, 1, dev.rgba, sdl.SDL_GPU_TEXTUREUSAGE_COLOR_TARGET, false));
             }
+            tracking.extra_targets = drawer.warm_targets.items[0..extra];
+            for (tracking.extra_targets) |attachment| try tracking.textures.put(a, attachment, true);
         }
-        try tracking.buffers.ensureTotalCapacityPrecise(a, options.buffers -| (slot_count + 1));
-        while (tracking.buffers.items.len < tracking.buffers.capacity) {
-            tracking.buffers.appendAssumeCapacity(try buffer(device, sdl.SDL_GPU_BUFFERUSAGE_VERTEX, @sizeOf(batch.Vertex)));
+
+        const missing = texture_budget -| tracking.textures.count();
+        try tracking.temporary.ensureTotalCapacityPrecise(a, missing);
+        if (missing != 0 and !device.metal) try waitIdle(device);
+        for (0..missing) |i| {
+            tracking.temporary.appendAssumeCapacity(try device.image(1, 1, 1, dev.rgba, sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER, false));
+            // Vulkan submits a layout transition for each new sampled texture. With a claimed
+            // window it leaves those buffers pending until present or a wait.
+            if (!device.metal and ((i + 1) % warm_depth_vulkan == 0 or i + 1 == missing)) try waitIdle(device);
         }
         return tracking;
     }
 
-    fn addTexture(tracking: *WarmTracking, maybe: ?*sdl.SDL_GPUTexture, target: Target, solid: *sdl.SDL_GPUTexture) void {
-        const texture = maybe orelse return;
-        if (tracking.textures.items.len == tracking.textures.capacity or texture == target.texture or texture == solid) return;
-        if (std.mem.indexOfScalar(*sdl.SDL_GPUTexture, tracking.textures.items, texture) == null)
-            tracking.textures.appendAssumeCapacity(texture);
+    fn addSample(tracking: *WarmTracking, drawer: *const Drawer, texture: Texture) !void {
+        if (texture.owner) |owner| if (owner != drawer.device.handle) return error.WrongDevice;
+        const entry = try tracking.textures.getOrPut(drawer.allocator, texture.handle);
+        if (!entry.found_existing) entry.value_ptr.* = false;
     }
 
     fn deinit(tracking: *WarmTracking, drawer: *Drawer) void {
-        const gpu = drawer.device.handle;
-        for (tracking.textures.items[tracking.borrowed_textures..]) |texture| sdl.SDL_ReleaseGPUTexture(gpu, texture);
-        for (tracking.samplers.items) |sampler| sdl.SDL_ReleaseGPUSampler(gpu, sampler);
-        for (tracking.buffers.items) |handle| sdl.SDL_ReleaseGPUBuffer(gpu, handle);
-        tracking.swapchain_budget.deinit(drawer.device);
+        for (tracking.temporary.items) |texture| sdl.SDL_ReleaseGPUTexture(drawer.device.handle, texture);
+        tracking.temporary.deinit(drawer.allocator);
         tracking.textures.deinit(drawer.allocator);
-        tracking.samplers.deinit(drawer.allocator);
-        tracking.buffers.deinit(drawer.allocator);
         tracking.* = .{};
     }
 
@@ -264,31 +277,37 @@ const WarmTracking = struct {
         if (!sdl.SDL_WaitForGPUIdle(device.handle)) return error.GpuWait;
     }
 
-    fn encode(tracking: WarmTracking, drawer: *const Drawer, cmd: *sdl.SDL_GPUCommandBuffer, target: Target, extra: []const *sdl.SDL_GPUGraphicsPipeline) !void {
-        const pass = sdl.SDL_BeginGPURenderPass(cmd, &.{
-            .texture = target.texture,
+    fn loadPass(cmd: *sdl.SDL_GPUCommandBuffer, texture: *sdl.SDL_GPUTexture) !*sdl.SDL_GPURenderPass {
+        return sdl.SDL_BeginGPURenderPass(cmd, &.{
+            .texture = texture,
             .load_op = sdl.SDL_GPU_LOADOP_LOAD,
             .store_op = sdl.SDL_GPU_STOREOP_STORE,
-        }, 1, null) orelse return error.GpuRenderPass;
-        defer sdl.SDL_EndGPURenderPass(pass);
+        }, 1, null) orelse error.GpuRenderPass;
+    }
 
-        // SDL 3.4.20 tracks these resources during bind, before any draw or descriptor updates.
-        drawer.pipelines.bindAll(pass);
-        tracking.swapchain_budget.bindAll(pass);
-        const solid = drawer.solid.?.handle;
-        for (drawer.samplers) |sampler|
-            sdl.SDL_BindGPUFragmentSamplers(pass, 0, &.{ .texture = solid, .sampler = sampler }, 1);
-        for (tracking.samplers.items) |sampler|
-            sdl.SDL_BindGPUFragmentSamplers(pass, 0, &.{ .texture = solid, .sampler = sampler }, 1);
-        for (tracking.textures.items) |texture|
-            sdl.SDL_BindGPUFragmentSamplers(pass, 0, &.{ .texture = texture, .sampler = drawer.samplers[0] }, 1);
-
-        sdl.SDL_BindGPUIndexBuffer(pass, &.{ .buffer = drawer.index }, sdl.SDL_GPU_INDEXELEMENTSIZE_32BIT);
-        for (drawer.slots) |slot|
-            sdl.SDL_BindGPUVertexBuffers(pass, 0, &.{ .buffer = slot.vertices }, 1);
-        for (tracking.buffers.items) |handle|
-            sdl.SDL_BindGPUVertexBuffers(pass, 0, &.{ .buffer = handle }, 1);
-        for (extra) |p| sdl.SDL_BindGPUGraphicsPipeline(pass, p);
+    fn encode(tracking: WarmTracking, drawer: *const Drawer, cmd: *sdl.SDL_GPUCommandBuffer, target: Target) !void {
+        {
+            const pass = try loadPass(cmd, target.texture.?);
+            defer sdl.SDL_EndGPURenderPass(pass);
+            // SDL tracks these resources on bind, before any draw or descriptor update.
+            drawer.pipelines.bindAll(pass);
+            const solid = drawer.solid.?.handle;
+            for (drawer.samplers) |sampler|
+                sdl.SDL_BindGPUFragmentSamplers(pass, 0, &.{ .texture = solid, .sampler = sampler }, 1);
+            var textures = tracking.textures.iterator();
+            while (textures.next()) |entry| {
+                if (!entry.value_ptr.* and entry.key_ptr.* != solid)
+                    sdl.SDL_BindGPUFragmentSamplers(pass, 0, &.{ .texture = entry.key_ptr.*, .sampler = drawer.samplers[0] }, 1);
+            }
+            for (tracking.temporary.items) |texture|
+                sdl.SDL_BindGPUFragmentSamplers(pass, 0, &.{ .texture = texture, .sampler = drawer.samplers[0] }, 1);
+        }
+        for (tracking.extra_targets) |texture| sdl.SDL_EndGPURenderPass(try loadPass(cmd, texture));
+        if (tracking.swapchain_target) |texture| {
+            const pass = try loadPass(cmd, texture);
+            defer sdl.SDL_EndGPURenderPass(pass);
+            drawer.swapchain_pipelines.bindAll(pass);
+        }
     }
 };
 
@@ -464,6 +483,26 @@ pub const Stats = struct {
     paint_upload_bytes: usize = 0,
 };
 
+const DrawableSize = struct {
+    const Pixels = packed struct(u64) { width: u32, height: u32 };
+
+    window_id: sdl.SDL_WindowID,
+    pixels: std.atomic.Value(u64),
+
+    fn read(width: c_int, height: c_int) Pixels {
+        return .{ .width = @intCast(@max(width, 0)), .height = @intCast(@max(height, 0)) };
+    }
+
+    fn update(userdata: ?*anyopaque, event: [*c]sdl.SDL_Event) callconv(.c) bool {
+        if (event.*.type == sdl.SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
+            const cache: *DrawableSize = @ptrCast(@alignCast(userdata));
+            if (cache.window_id == event.*.window.windowID)
+                cache.pixels.store(@bitCast(read(event.*.window.data1, event.*.window.data2)), .monotonic);
+        }
+        return true;
+    }
+};
+
 pub const Drawer = struct {
     device: Device,
     allocator: std.mem.Allocator,
@@ -498,6 +537,10 @@ pub const Drawer = struct {
     solid: ?Texture = null,
     warm_target: ?*sdl.SDL_GPUTexture = null,
     warm_atlas: ?*sdl.SDL_GPUTexture = null,
+    warm_targets: std.ArrayList(*sdl.SDL_GPUTexture) = .empty,
+    warm_swapchain_target: ?*sdl.SDL_GPUTexture = null,
+    warm_swapchain_format: sdl.SDL_GPUTextureFormat = sdl.SDL_GPU_TEXTUREFORMAT_INVALID,
+    drawable: ?*DrawableSize = null,
 
     pub fn init(a: std.mem.Allocator, device: Device, options: Options) !Drawer {
         if (options.max_quads == 0 or options.max_uploads == 0 or !std.math.isFinite(options.sdf_spread) or options.sdf_spread <= 0)
@@ -571,6 +614,7 @@ pub const Drawer = struct {
 
     pub fn deinit(drawer: *Drawer) void {
         const gpu = drawer.device.handle;
+        if (drawer.drawable) |cache| drawer.releaseDrawable(cache);
         drawer.releaseSlots(drawer.slots);
         if (drawer.atlas_staging) |staging| sdl.SDL_ReleaseGPUTransferBuffer(gpu, staging);
         drawer.queued.deinit(drawer.allocator);
@@ -579,6 +623,9 @@ pub const Drawer = struct {
         if (drawer.solid) |solid| drawer.releaseTexture(solid);
         if (drawer.warm_target) |target| sdl.SDL_ReleaseGPUTexture(gpu, target);
         if (drawer.warm_atlas) |texture| sdl.SDL_ReleaseGPUTexture(gpu, texture);
+        for (drawer.warm_targets.items) |target| sdl.SDL_ReleaseGPUTexture(gpu, target);
+        drawer.warm_targets.deinit(drawer.allocator);
+        if (drawer.warm_swapchain_target) |target| sdl.SDL_ReleaseGPUTexture(gpu, target);
         drawer.pipelines.deinit(drawer.device);
         drawer.swapchain_pipelines.deinit(drawer.device);
         for (drawer.samplers) |s| if (s) |handle| sdl.SDL_ReleaseGPUSampler(gpu, handle);
@@ -607,11 +654,15 @@ pub const Drawer = struct {
         if (options.target) |target| {
             if (target.device.handle != gpu) return error.WrongDevice;
         }
-        if (options.frame) |frame| for (frame.layers) |layer| {
-            if (layer == .offscreen) return error.WarmSecondaryTarget;
-        };
         // Cheap at boot; lets warm follow already-rendered frames.
         try drawer.wait();
+        const format = if (options.window) |window| blk: {
+            const format = try drawer.windowFormat(window);
+            _ = try drawer.drawableSize(window);
+            break :blk format;
+        } else options.swapchain_format orelse drawer.swapchain_format;
+        if (options.swapchain_format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID) return error.SwapchainAcquire;
+        _ = try drawer.pipelinesForFormat(format);
         drawer.atlas_slot = null;
         drawer.prefix = null;
         defer drawer.prefix = null;
@@ -639,7 +690,20 @@ pub const Drawer = struct {
         const frame = options.frame orelse sample;
         try drawer.queueFrameText(frame.text);
         try drawer.prepareFrame(target, frame);
-        if (drawer.batch.used == 0) try drawer.prepareFrame(target, sample);
+        if (drawer.batch.used == 0) {
+            // Keep even clear-only offscreen passes when adding the fallback draw.
+            var legacy: [3]Layer = undefined;
+            const layers = try frame.orderedLayers(&legacy);
+            const with_sample = try drawer.allocator.alloc(Layer, layers.len + 2);
+            defer drawer.allocator.free(with_sample);
+            @memcpy(with_sample[0..layers.len], layers);
+            with_sample[layers.len..][0..2].* = .{
+                .main,
+                .{ .ui = .{ .commands = sample.ui_commands, .paint_table = sample.ui_paint_table } },
+            };
+            drawer.prefix = null;
+            try drawer.prepareFrame(target, .{ .layers = with_sample, .clear = frame.clear });
+        }
         if (drawer.paint_entries.items.len == 1) try drawer.paint_entries.append(drawer.allocator, .{});
         const paints = std.mem.sliceAsBytes(drawer.paint_entries.items);
         const ranges = [_]VertexRange{.{ .begin = 0, .end = drawer.batch.used }};
@@ -677,7 +741,7 @@ pub const Drawer = struct {
         };
         std.debug.assert(cursor.item == count);
 
-        var tracking = try WarmTracking.init(drawer, options, frame, target);
+        var tracking = try WarmTracking.init(drawer, options, frame, target, uploads, format);
         defer tracking.deinit(drawer);
         const depth: usize = if (device.metal) warm_depth_metal else warm_depth_vulkan;
         var command_storage: [warm_pool_metal]?*sdl.SDL_GPUCommandBuffer = @splat(null);
@@ -697,7 +761,7 @@ pub const Drawer = struct {
         for (commands, 0..) |*out, i| {
             out.* = try device.command();
             _ = drawer.encodeFrame(out.*.?, &drawer.slots[i % slot_count], target, drawer.pipelines, 0, &ranges, paints.len, uploads);
-            try tracking.encode(drawer, out.*.?, target, options.extra_pipelines);
+            try tracking.encode(drawer, out.*.?, target);
         }
         drawer.unfenced_submit = true;
         for (commands, fences) |*out, *fence| {
@@ -718,12 +782,12 @@ pub const Drawer = struct {
         for (recycled, 0..) |*out, i| {
             out.* = try device.command();
             _ = drawer.encodeFrame(out.*.?, &drawer.slots[i % slot_count], target, drawer.pipelines, 0, &ranges, paints.len, uploads);
-            try tracking.encode(drawer, out.*.?, target, options.extra_pipelines);
+            try tracking.encode(drawer, out.*.?, target);
         }
         for (recycled) |*out| {
             const cmd = out.*.?;
-            if (!sdl.SDL_CancelGPUCommandBuffer(cmd)) return error.GpuCancel;
             out.* = null;
+            if (!sdl.SDL_CancelGPUCommandBuffer(cmd)) return error.GpuCancel;
         }
         tracking.deinit(drawer);
         // Vulkan can allocate while reclaiming the temporary resources' memory regions.
@@ -1360,20 +1424,58 @@ pub const Drawer = struct {
             if (frame.profile) |p| if (p.on_stage) |onStage| onStage(.outside);
         }
         try drawer.queueFrameText(frame.text);
+        const pipelines = try drawer.pipelinesForFormat(try drawer.windowFormat(window));
+        const pixels = try drawer.drawableSize(window);
+        const ready = Profile.mark(frame.profile, .setup, .prepare, start);
+        return drawer.renderTarget(.{ .window = window, .width = pixels.width, .height = pixels.height }, frame, pipelines, ready);
+    }
+
+    fn windowFormat(drawer: *const Drawer, window: *sdl.SDL_Window) !sdl.SDL_GPUTextureFormat {
         const format = sdl.SDL_GetGPUSwapchainTextureFormat(drawer.device.handle, window);
         if (format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID) return error.SwapchainAcquire;
-        if (format != dev.rgba and format != drawer.swapchain_format) {
+        return format;
+    }
+
+    fn pipelinesForFormat(drawer: *Drawer, format: sdl.SDL_GPUTextureFormat) !pipeline.Set {
+        if (format == dev.rgba or format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID) return drawer.pipelines;
+        if (format != drawer.swapchain_format) {
             const next = try pipeline.Set.init(drawer.device, format);
             drawer.swapchain_pipelines.deinit(drawer.device);
             drawer.swapchain_pipelines = next;
             drawer.swapchain_format = format;
         }
+        return drawer.swapchain_pipelines;
+    }
+
+    fn drawableSize(drawer: *Drawer, window: *sdl.SDL_Window) !DrawableSize.Pixels {
+        const id = sdl.SDL_GetWindowID(window);
+        if (id == 0) return error.WindowMetrics;
+        const previous = drawer.drawable;
+        const matching = if (previous) |cache| cache.window_id == id else false;
+        // Public watches miss disabled events and events discarded by a global SDL filter.
+        if (matching and sdl.SDL_EventEnabled(sdl.SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) and !sdl.SDL_GetEventFilter(null, null))
+            return @bitCast(previous.?.pixels.load(.monotonic));
         var w: c_int = 0;
         var h: c_int = 0;
         if (!sdl.SDL_GetWindowSizeInPixels(window, &w, &h)) return error.WindowMetrics;
-        const pipelines = if (format == dev.rgba) drawer.pipelines else drawer.swapchain_pipelines;
-        const ready = Profile.mark(frame.profile, .setup, .prepare, start);
-        return drawer.renderTarget(.{ .window = window, .width = @intCast(@max(w, 0)), .height = @intCast(@max(h, 0)) }, frame, pipelines, ready);
+        const pixels = DrawableSize.read(w, h);
+        if (matching) {
+            previous.?.pixels.store(@bitCast(pixels), .monotonic);
+            return pixels;
+        }
+        // Drawer can move after init. SDL's event userdata needs a stable address.
+        const cache = try drawer.allocator.create(DrawableSize);
+        errdefer drawer.allocator.destroy(cache);
+        cache.* = .{ .window_id = id, .pixels = .init(@bitCast(pixels)) };
+        if (!sdl.SDL_AddEventWatch(DrawableSize.update, cache)) return error.WindowMetrics;
+        if (previous) |old| drawer.releaseDrawable(old);
+        drawer.drawable = cache;
+        return pixels;
+    }
+
+    fn releaseDrawable(drawer: *Drawer, cache: *DrawableSize) void {
+        sdl.SDL_RemoveEventWatch(DrawableSize.update, cache);
+        drawer.allocator.destroy(cache);
     }
 
     fn prepareFrame(drawer: *Drawer, target: Target, frame: Frame) !void {
@@ -1475,6 +1577,12 @@ pub const Drawer = struct {
             if (output.texture == null) {
                 _ = sdl.SDL_CancelGPUCommandBuffer(cmd);
                 return error.SwapchainUnavailable;
+            }
+            if (output.width != target.width or output.height != target.height) {
+                // Recover from a missed event without overwriting a newer size from the watch.
+                const before: DrawableSize.Pixels = .{ .width = target.width, .height = target.height };
+                const actual: DrawableSize.Pixels = .{ .width = output.width, .height = output.height };
+                _ = drawer.drawable.?.pixels.cmpxchgStrong(@bitCast(before), @bitCast(actual), .monotonic, .monotonic);
             }
         }
         const acquired = Profile.mark(profile, .acquire, .encode, staged);

@@ -265,64 +265,207 @@ fn checkWarmTracking(device: gpu.Device, target: gpu.Offscreen) !void {
     if (calls != 0) std.debug.print("Drawer tracking over 64 frames: {d} SDL calls, {d} B\n", .{ calls, bytes });
     try std.testing.expectEqual(0, calls);
     try std.testing.expectEqual(0, bytes);
-    if (!device.metal) try checkWarmTrackingBindings(&drawer, target, sprites[0].sprite.texture);
+    if (!device.metal) try checkWarmTrackingBindings(&drawer, target);
 }
 
-fn checkWarmTrackingBindings(drawer: *gpu.Drawer, target: gpu.Offscreen, texture: gpu.Texture) !void {
-    const device = drawer.device;
-    const handle = device.handle;
-    const Set = @TypeOf(drawer.pipelines);
-    const second = try Set.init(device, sdl.SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM);
-    defer second.deinit(device);
-    const custom = try Set.init(device, sdl.SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM);
-    defer custom.deinit(device);
-    const extra = custom.straight_sprite.?;
-    var samplers: [6]?*sdl.SDL_GPUSampler = @splat(null);
-    defer for (samplers) |sampler| if (sampler) |s| sdl.SDL_ReleaseGPUSampler(handle, s);
-    for (&samplers) |*sampler| sampler.* = sdl.SDL_CreateGPUSampler(handle, &.{}) orelse return error.SamplerCreation;
-    // Exceed the buffers already tracked by the boot draws and their staging copies.
-    var buffers: [12]?*sdl.SDL_GPUBuffer = @splat(null);
-    defer for (buffers) |buffer| if (buffer) |b| sdl.SDL_ReleaseGPUBuffer(handle, b);
-    for (&buffers) |*buffer| buffer.* = sdl.SDL_CreateGPUBuffer(handle, &.{
-        .usage = sdl.SDL_GPU_BUFFERUSAGE_VERTEX,
-        .size = 16,
-    }) orelse return error.BufferCreation;
+fn checkWarmTrackingBindings(drawer: *gpu.Drawer, target: gpu.Offscreen) !void {
+    const format = sdl.SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
+    const render_targets = 6;
+    try drawer.warm(.{ .target = target, .swapchain_format = format, .render_targets = render_targets });
+    const swapchain = drawer.swapchain_pipelines;
+    try drawer.warm(.{ .target = target, .render_targets = render_targets });
+    try std.testing.expectEqual(swapchain.glyph.?, drawer.swapchain_pipelines.glyph.?);
 
-    try drawer.warm(.{
-        .target = target,
-        .extra_pipelines = &.{extra},
-        .samplers = samplers.len,
-        .buffers = buffers.len,
-    });
+    const rgba_targets = drawer.warm_targets.items;
+    try std.testing.expectEqual(render_targets - 2, rgba_targets.len);
     const calls = Memory.calls.load(.monotonic);
-    // The second set models a different-format swapchain set by its distinct pointers.
-    // Hold the four buffers simultaneously to verify the whole warmed Vulkan pool depth.
+    // Hold the four buffers simultaneously to exercise the warmed Vulkan pool depth.
     var commands: [4]?*sdl.SDL_GPUCommandBuffer = @splat(null);
     defer for (commands) |cmd| if (cmd) |c| {
         _ = sdl.SDL_CancelGPUCommandBuffer(c);
     };
     for (&commands) |*out| {
-        const cmd = try device.command();
+        const cmd = try drawer.device.command();
         out.* = cmd;
-        const pass = sdl.SDL_BeginGPURenderPass(cmd, &.{
-            .texture = target.texture,
-            .load_op = sdl.SDL_GPU_LOADOP_LOAD,
-            .store_op = sdl.SDL_GPU_STOREOP_STORE,
-        }, 1, null) orelse return error.GpuRenderPass;
-        drawer.pipelines.bindAll(pass);
-        second.bindAll(pass);
-        sdl.SDL_BindGPUGraphicsPipeline(pass, extra);
-        for (samplers) |sampler|
-            sdl.SDL_BindGPUFragmentSamplers(pass, 0, &.{ .texture = texture.handle, .sampler = sampler }, 1);
-        for (buffers) |buffer|
-            sdl.SDL_BindGPUVertexBuffers(pass, 0, &.{ .buffer = buffer }, 1);
-        sdl.SDL_EndGPURenderPass(pass);
+        try bindTrackingTarget(cmd, target.texture, drawer.pipelines);
+        for (rgba_targets) |attachment|
+            try bindTrackingTarget(cmd, attachment, drawer.pipelines);
+        try bindTrackingTarget(cmd, drawer.warm_swapchain_target.?, swapchain);
     }
     for (&commands) |*out| {
-        try std.testing.expect(sdl.SDL_CancelGPUCommandBuffer(out.*.?));
+        const cmd = out.*.?;
         out.* = null;
+        try std.testing.expect(sdl.SDL_CancelGPUCommandBuffer(cmd));
     }
     try std.testing.expectEqual(calls, Memory.calls.load(.monotonic));
+}
+
+fn bindTrackingTarget(cmd: *sdl.SDL_GPUCommandBuffer, texture: *sdl.SDL_GPUTexture, pipelines: @FieldType(gpu.Drawer, "pipelines")) !void {
+    const pass = sdl.SDL_BeginGPURenderPass(cmd, &.{
+        .texture = texture,
+        .load_op = sdl.SDL_GPU_LOADOP_LOAD,
+        .store_op = sdl.SDL_GPU_STOREOP_STORE,
+    }, 1, null) orelse return error.GpuRenderPass;
+    pipelines.bindAll(pass);
+    sdl.SDL_EndGPURenderPass(pass);
+}
+
+test "Fight-shaped warm covers world and UI textures and offscreen passes with defaults" {
+    sdl.SDL_GetMemoryFunctions(&Memory.original_malloc, &Memory.original_calloc, &Memory.original_realloc, &Memory.original_free);
+    try std.testing.expect(sdl.SDL_SetMemoryFunctions(Memory.malloc, Memory.calloc, Memory.realloc, Memory.original_free));
+    defer _ = sdl.SDL_SetMemoryFunctions(Memory.original_malloc, Memory.original_calloc, Memory.original_realloc, Memory.original_free);
+    sdl.SDL_SetMainReady();
+    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen", sdl.SDL_HINT_OVERRIDE));
+    try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
+    defer sdl.SDL_Quit();
+    var device = gpu.Device.init() catch {
+        std.debug.print("GPU test skipped: {s}\n", .{sdl.SDL_GetError()});
+        return error.SkipZigTest;
+    };
+    defer device.deinit();
+
+    const width = 64;
+    const height = 128;
+    var window: ?*sdl.SDL_Window = null;
+    defer if (window) |w| {
+        sdl.SDL_ReleaseWindowFromGPUDevice(device.handle, w);
+        sdl.SDL_DestroyWindow(w);
+    };
+    if (!device.metal) {
+        const w = sdl.SDL_CreateWindow("Fight tracking test", width, height, sdl.SDL_WINDOW_RESIZABLE) orelse return error.WindowInit;
+        if (sdl.SDL_ClaimWindowForGPUDevice(device.handle, w)) {
+            window = w;
+        } else {
+            sdl.SDL_DestroyWindow(w);
+        }
+    }
+    var main = try gpu.Offscreen.init(device, width, height);
+    defer main.deinit();
+    var scene = try gpu.Offscreen.init(device, width, height);
+    defer scene.deinit();
+    var chroma = try gpu.Offscreen.init(device, width, height);
+    defer chroma.deinit();
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 32 });
+    defer drawer.deinit();
+
+    const world_count = 8;
+    var textures: [world_count + 3]gpu.Texture = undefined;
+    var loaded: usize = 0;
+    defer for (textures[0..loaded]) |texture| drawer.releaseTexture(texture);
+    for (&textures) |*out| {
+        out.* = try drawer.loadRgba(&(@as([16]u8, @splat(255))), 2, 2, 8);
+        loaded += 1;
+    }
+    const src: ui.draw.Rect = .{ .x = 0, .y = 0, .w = 2, .h = 2 };
+    const blends = [_]gpu.Blend{ .premultiplied_alpha, .straight_alpha, .replace, .reverse_subtract };
+    var world: [world_count]gpu.World = undefined;
+    for (&world, 0..) |*out, i| out.* = .{ .sprite = .{
+        .texture = textures[i],
+        .src = src,
+        .dst = .{ .x = @floatFromInt(i), .y = 4, .w = 1, .h = 1 },
+        .tint = .white,
+        .blend = blends[i % blends.len],
+        .filter = if (i < blends.len) .point else .linear,
+    } };
+
+    var font: Font = .{ .sdf_from = Font.atlas_id + 1 };
+    const bitmap: ui.draw.Glyph = .{ .atlas = Font.atlas_id, .mode = .bitmap, .src = Font.glyph_size, .dst = Font.glyph_size, .tint = .white };
+    var sdf = bitmap;
+    sdf.atlas += 1;
+    sdf.mode = .sdf;
+    const coverage: [64]u8 = @splat(255);
+    const uploads = [_]api.Upload{
+        .{ .atlas = bitmap.atlas, .x = 0, .y = 0, .w = 8, .h = 8, .pixels = &coverage },
+        .{ .atlas = sdf.atlas, .x = 0, .y = 0, .w = 8, .h = 8, .pixels = &coverage },
+    };
+    var commands: [5]ui.draw.Command = .{ .{ .glyph = bitmap }, .{ .glyph = sdf }, undefined, undefined, undefined };
+    var table: [3]?gpu.Texture = undefined;
+    for (&table, 0..) |*out, i| {
+        out.* = textures[world_count + i];
+        commands[i + 2] = .{ .quad = .{
+            .texture = @intCast(i),
+            .src = src,
+            .dst = .{ .x = @floatFromInt(i), .y = 20, .w = 1, .h = 1 },
+            .tint = .white,
+        } };
+    }
+    const ui_layer: gpu.Layer = .{ .ui = .{ .commands = &commands, .textures = &table } };
+    const rect: ui.draw.Rect = .{ .x = 0, .y = 0, .w = width, .h = height };
+    const scene_sprite: gpu.Sprite = .{ .texture = scene.asTexture(), .src = rect, .dst = rect, .tint = .white, .blend = .replace, .filter = .point };
+    var post = [_]gpu.World{ .{ .sprite = scene_sprite }, .{ .sprite = scene_sprite }, .{ .sprite = scene_sprite } };
+    post[1].sprite.blend = .red_only;
+    post[2].sprite.blend = .blue_only;
+    const composite = [_]gpu.World{.{ .sprite = .{
+        .texture = chroma.asTexture(),
+        .src = rect,
+        .dst = rect,
+        .tint = .white,
+        .blend = .premultiplied_alpha,
+        .filter = .linear,
+    } }};
+    const fight = [_]gpu.Layer{
+        .{ .offscreen = .{ .target = scene } },
+        .{ .world = &world },
+        ui_layer,
+        .{ .offscreen = .{ .target = chroma } },
+        .{ .world = &post },
+        .main,
+        .{ .world = &composite },
+        ui_layer,
+    };
+
+    try drawer.warm(.{
+        .width = width,
+        .height = height,
+        .target = if (window == null) main else null,
+        .window = window,
+        .frame = .{ .layers = &fight, .text = .{ .engine = font.engine(), .uploads = &uploads } },
+    });
+    const swapchain = drawer.swapchain_pipelines;
+    const hub: gpu.Frame = .{ .layers = &.{ui_layer} };
+    // The swapchain still needs its per-image framebuffer cache.
+    if (window) |w| {
+        for (0..8) |_| _ = try drawer.present(w, hub);
+        try drawer.wait();
+        try std.testing.expectEqual(swapchain.glyph, drawer.swapchain_pipelines.glyph);
+    }
+    const calls = Memory.calls.load(.monotonic);
+    const bytes = Memory.bytes.load(.monotonic);
+    for (0..64) |i| {
+        const frame: gpu.Frame = if (i % 2 == 0) hub else .{ .layers = &fight };
+        const stats = if (window) |w| try drawer.present(w, frame) else try drawer.render(main, frame);
+        try std.testing.expectEqual(if (i % 2 == 0) 1 else @as(usize, 3), stats.passes);
+        try std.testing.expectEqual(if (i % 2 == 0) commands.len else world.len + post.len + composite.len + 2 * commands.len, stats.draws);
+    }
+    try drawer.wait();
+    try std.testing.expectEqual(calls, Memory.calls.load(.monotonic));
+    try std.testing.expectEqual(bytes, Memory.bytes.load(.monotonic));
+
+    if (window) |w| {
+        try checkPresentResize(&drawer, w, width, height);
+        sdl.SDL_SetEventFilter(dropPixelSizeEvents, null);
+        defer sdl.SDL_SetEventFilter(null, null);
+        try checkPresentResize(&drawer, w, width + 16, height);
+    }
+}
+
+fn dropPixelSizeEvents(_: ?*anyopaque, event: [*c]sdl.SDL_Event) callconv(.c) bool {
+    return event.*.type != sdl.SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED;
+}
+
+fn checkPresentResize(drawer: *gpu.Drawer, window: *sdl.SDL_Window, width: c_int, height: c_int) !void {
+    const rect: ui.draw.Rect = .{ .x = @floatFromInt(width + 4), .y = 4, .w = 1, .h = 1 };
+    const frame: gpu.Frame = .{ .ui_commands = &.{
+        .{ .scissor_push = rect },
+        .{ .solid = .{ .dst = rect, .tint = .white } },
+        .scissor_pop,
+    } };
+    try std.testing.expectEqual(0, (try drawer.present(window, frame)).draws);
+    try std.testing.expect(sdl.SDL_SetWindowSize(window, width + 16, height));
+    try std.testing.expect(sdl.SDL_SyncWindow(window));
+    sdl.SDL_PumpEvents();
+    try std.testing.expectEqual(1, (try drawer.present(window, frame)).draws);
+    try drawer.wait();
 }
 
 fn checkCachedPrefix(drawer: *gpu.Drawer, target: *gpu.Offscreen) !void {
