@@ -1,5 +1,6 @@
 const std = @import("std");
 const host = @import("gk_host");
+const intl = @import("text-stress-intl.zig");
 const workload = @import("text-stress-scene.zig");
 const metrics = @import("text-stress-metrics.zig");
 const rendering = @import("text-stress-render.zig");
@@ -112,6 +113,7 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("{s}", .{usage});
         return err;
     };
+    if (opts.international) try intl.checkDesktopFonts(init.io);
     try metrics.Memory.install();
     const fonts = try workload.Fonts.detect(init.io, opts.font);
     if (fonts.count == 0) {

@@ -77,6 +77,7 @@ const Game = struct {
     soak: bool = false,
     selected: ?workload.Phase = null,
     paint_table: bool = true,
+    wait_for_frame: bool = false,
     soak_next: u64 = 0,
     phase_calls: metrics.Memory.StageCalls = .initFill(0),
     pixels: ?[2]f32 = null,
@@ -99,7 +100,11 @@ const Game = struct {
         g.model_len = @intCast(@max(0, __system_property_get("ro.product.model", &g.model)));
         var mode: [92]u8 = undefined;
         const len = __system_property_get("debug.gabkit.textstress.mode", &mode);
-        const value = mode[0..@intCast(@max(0, len))];
+        var value = mode[0..@intCast(@max(0, len))];
+        if (std.mem.endsWith(u8, value, "-fence")) {
+            g.wait_for_frame = true;
+            value = value[0 .. value.len - "-fence".len];
+        }
         g.soak = std.mem.eql(u8, value, "soak");
         var name = value;
         if (std.mem.endsWith(u8, value, "-cpu")) {
@@ -136,7 +141,8 @@ const Game = struct {
         if (!sdl.SDL_SetWindowFullscreen(ctx.window, true)) return error.FullscreenUnavailable;
         if (!sdl.SDL_SetGPUSwapchainParameters(ctx.device.handle, ctx.window, sdl.SDL_GPU_SWAPCHAINCOMPOSITION_SDR, sdl.SDL_GPU_PRESENTMODE_VSYNC))
             return error.VsyncUnavailable;
-        log("Present mode: vsync. Frame-to-fence wall time can include swapchain throttling.");
+        log("Present mode: vsync");
+        if (g.wait_for_frame) log("Frame-to-fence timing enabled. Each frame waits for GPU completion and the timing includes any FIFO vblank wait.");
         try g.startPair(ctx);
     }
 
@@ -231,7 +237,7 @@ const Game = struct {
 
         const warmed = g.warm_left == 0 and !g.prime;
         const index = if (!g.prime) g.nextUpdateIndex() else null;
-        const sample = g.runner.frame(.{ .window = ctx.window }, index, sdl.SDL_GetTicksNS(), warmed, true) catch |err| switch (err) {
+        const sample = g.runner.frame(.{ .window = ctx.window }, index, sdl.SDL_GetTicksNS(), warmed, g.wait_for_frame) catch |err| switch (err) {
             error.SwapchainUnavailable => {
                 g.interruptPresentation();
                 return;

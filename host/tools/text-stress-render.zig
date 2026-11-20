@@ -176,11 +176,11 @@ pub const Runner = struct {
         };
         const end_ns = metrics.cpuTime();
         const presented_at = if (mobile) sdl.SDL_GetTicksNS() else stamp;
-        const after = r.allocations();
         const fence_ns = if (wait_for_frame) ns: {
             try r.drawer.wait();
             break :ns sdl.SDL_GetTicksNS() - wall_start;
         } else 0;
+        const after = r.allocations();
 
         var uploads = r.queued_uploads;
         uploads.add(frame_data.text.?.uploads);

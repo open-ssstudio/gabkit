@@ -322,7 +322,13 @@ pub const Totals = struct {
         var writer = std.Io.Writer.fixed(buf);
         try writer.print("| {s} |", .{name});
         if (t.min_glyphs) |min_glyphs| {
-            for (quantiles) |q| try writer.print(" {d:.3}/{d:.3}/{d:.3} |", .{ q.median, q.p95, q.max });
+            for (quantiles, 0..) |q, i| {
+                if (i == 1 and q.max == 0) {
+                    try writer.writeAll(" - |");
+                } else {
+                    try writer.print(" {d:.3}/{d:.3}/{d:.3} |", .{ q.median, q.p95, q.max });
+                }
+            }
             try writer.print(" {d}-{d} | {d} | {d} | {d}/{d} | {d} |", .{
                 min_glyphs, t.max_glyphs, t.max_draws, t.shape_calls, t.uploads, t.upload_bytes, t.pages,
             });

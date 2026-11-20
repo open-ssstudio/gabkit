@@ -558,13 +558,15 @@ base, Arabic joining and Hebrew in separate RTL paragraphs, emoji ZWJ/VS16 seque
 skin tones in Latin and Vietnamese, and unspaced Japanese, Chinese and Thai. The text engine
 uses one base direction per paragraph. Mixed-direction reordering is U7 work. Unspaced Thai
 uses the Unicode line breaker without dictionary segmentation and can overflow a narrow column.
-Desktop uses bundled Noto Sans and the local Noto Arabic, Hebrew, Thai and CJK faces. The style
-chain also tries monochrome Noto Emoji. GabKit rejects its emoji family and the sample emoji,
-including the standalone VS16 heart, render as blank advances on this desktop chain. The
-sequences still pass through segmentation and shaping.
+Desktop uses bundled Noto Sans and local Noto Arabic, Hebrew, Thai and CJK faces at Fedora
+package paths. `--intl` checks all four paths at startup and reports any unavailable faces.
+The emoji sequences still pass through segmentation and shaping and can produce blank advances.
 
-Churn replaces one in four paragraphs per script per frame with seeded sentences and cycles
-through a finite repertoire of Han characters. Bench and video warm each phase for 300 frames,
+Churn replaces one in four paragraphs per script per frame with seeded sentences of approximately
+the same visible length as each script's sample to keep wrap line counts comparable. It cycles
+through a finite repertoire of Han characters. Churn is an exception to steady-state zero
+allocation because new glyphs can trigger font fallback allocations and grow atlas storage.
+Bench and video warm each phase for 300 frames,
 then reset the sentences and RNG while continuing through the Han repertoire so new glyphs can
 reach the atlas during measurement. `--bench --intl` reports width, lines, word-cache hits and
 misses, atlas growth and evictions alongside the usual table. `--video FILE.mp4 --intl` measures
@@ -718,9 +720,12 @@ Each phase runs for eight active seconds after warm-up, with tap advancing and B
 The rich-text phase prewarms 480 deterministic updates and replays those inputs. The statistics panel
 shows the device model, SDL GPU name, and FPS calculated from timestamps after successful vsynced
 present calls. CPU times measure app-thread execution, including drawer work and excluding fence
-and vsync blocking and panel layout. **Frame to fence (vsync)** uses the same wall clock and per-frame
-fence wait as desktop, includes the live panel, and can include swapchain throttling under Android's
-vsynced present mode. Allocation and upload counts include the live panel.
+and vsync blocking and panel layout. By default the app pipelines frames and leaves **Frame to
+fence (vsync)** blank. Append `-fence` to a mode (for example, `intl-fence` or `cycle-fence`) to
+wait after every submission. This measures wall time from the start of the frame through GPU
+completion, including the live panel and any FIFO vblank wait. The extra wait serializes CPU and
+GPU work and can affect presented FPS and soak pacing. Allocation and upload counts include the
+live panel. SDL allocation counts also include the extra wait when enabled.
 Backgrounding clears the presentation interval and preserves accumulated active time.
 The desktop offscreen benchmark draws the workload alone. Android draws a solid panel backdrop
 over the workload and then the statistics glyphs over that backdrop. This adds two batches to the
@@ -737,9 +742,11 @@ an early SDL JNI allocation can reduce the total below zero. Allocation calls an
 count malloc, calloc and realloc calls. Vulkan driver, JNI and other libc allocations can
 contribute to process memory separately.
 
-Set `debug.gabkit.textstress.mode` to repeat a phase using standard SDF. Paint phases accept
+Set `debug.gabkit.textstress.mode` to repeat a phase using standard SDF. The international phases
+are `rewrap` and `rewrap_churn`. Paint phases accept
 `scroll`, `slide`, `fade`, `tint`, `scroll_timer`, `parked_timer`, `clipped_fade`, `scrolled_fade`,
-`hidden_tween`, `button_pulse`, and `clipped_rows`. Append `-cpu` for the matching CPU path.
+`hidden_tween`, `button_pulse`, and `clipped_rows`. Append `-cpu` for the matching CPU path,
+before `-fence` if using both.
 Restart the app after changing the property.
 
 Set the debug property before launching the app to run a ten-minute soak.
