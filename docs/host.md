@@ -144,6 +144,11 @@ count without reading the contents, and `exists(path)` reports whether that succ
 relative file paths. Absolute paths, drive prefixes, empty segments, and `.` or `..` are rejected.
 Errors include `InvalidPath`, `NotFound`, `TooLarge` and `Io`.
 
+All four functions can run concurrently on any thread. Initialize on the app thread and publish
+that initialization to the readers before they start. Finish all reads before calling `deinit`
+on the app thread. Each call opens its own file or Android asset handle. Give concurrent calls
+separate destination buffers and use an allocator that supports the way you share it.
+
 On desktop, an empty `Config.asset_root` uses `SDL_GetBasePath()`. Set it to an executable-relative
 subdirectory or an absolute directory. Use a trusted desktop asset tree because the operating system can
 follow symlinks during file lookup. On Android the root is an optional prefix inside the APK's `assets/`.

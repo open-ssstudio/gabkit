@@ -47,13 +47,20 @@ engine shared by counters and name labels might reserve:
 
 ```zig
 try engine.reserveText(.{
-    .max_text_bytes = 64,
-    .max_glyphs = 64,
-    .max_lines = 2,
-    .layouts = 40,
+    .classes = &.{
+        .{ .max_text_bytes = 40, .max_glyphs = 40, .max_lines = 1, .layouts = 300 },
+        .{ .max_text_bytes = 400, .max_glyphs = 400, .max_lines = 6, .layouts = 8 },
+    },
     .atlas_entries = 513,
 });
 ```
+
+Set the top-level layout limits and leave `classes` empty to reserve a single class. With
+`classes`, put the layout limits in each entry and keep the atlas settings at the top level.
+Mixing both forms returns `error.InvalidReserve`. With all layout fields at their defaults,
+an atlas-only call leaves layout classes as they were.
+Shared shaping, line-breaking and ellipsis scratch uses the largest configured bound for each
+dimension. Later calls can raise limits and slot counts by class index or append new classes.
 
 - `max_text_bytes` bounds the UTF-8 sent to layout, including substituted arguments.
 - `max_glyphs` counts shaped glyphs in the input, including whitespace and OpenType expansions. The
@@ -66,9 +73,19 @@ try engine.reserveText(.{
   budgets up to two decoration quads per glyph and one link cell per glyph or object.
 - `layouts` sizes the pool for changing labels. Budget two per changing UI node across all screens,
   plus one spare for transient use, and any concurrent direct engine requests using the reserve.
-  Nodes enabled with `NodeHandle.reserveText` draw from that pool. Static nodes use layout slots
-  sized to their own glyphs and lines. Direct layout requests use ordinary slots by default and
-  can opt into the reserve with `Request.use_reserved_layout = true`.
+  For `NodeHandle.reserveText`, the sum of the storage and argument byte budgets is a lower-bound
+  hint capped at the largest class's byte limit. Each layout selects the smallest class by
+  `max_text_bytes`, breaking ties by class index, that covers the hint, actual UTF-8 bytes, shaped
+  glyphs, retained lines, rich styles, and objects. A node can move between classes as its text or
+  wrapping changes. If no class meets every bound, the engine can use spare slot capacity in
+  a class that meets the hint.
+  Use `NodeHandle.reserveTextInClass` to pin an index. Direct requests can use
+  `Request.use_reserved_layout = true` for automatic selection without a hint, or
+  `Request.reserve_layout` for a hint or explicit index. The engine best-fits free slots within the
+  selected class. When its slots are exhausted or no slot fits, the layout uses ordinary storage,
+  which can allocate. Static nodes also use ordinary slots. A successful reserved
+  request increments `Engine.stats().reserve_misses` once if it falls back or grows Zig layout scratch.
+  Engine prewarming leaves the counter alone. Query a live handle with `Engine.isReserved`.
 - `atlas_entries` is a soft cap on resident raster keys. A key includes the face, glyph, mode, and
   bitmap size and weight variants. Insertion at or above the cap evicts the least-recently-used
   unpinned entry. If every entry is pinned, insertion can grow the atlas within the configured

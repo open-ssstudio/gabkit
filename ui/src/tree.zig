@@ -93,7 +93,7 @@ pub const Node = struct {
     cmd_self_end: u32 = 0,
     cmd_end: u32 = 0,
     style: ?text.StyleId = null,
-    reserved_text: bool = false,
+    reserved_text: ?text.ReserveLayout = null,
     text_cache: [2]?TextEntry = .{ null, null },
     text_args: ?*TextArgs = null,
     owned_strings: [4]std.ArrayList(u8) = @splat(.empty),
@@ -761,6 +761,12 @@ pub const Tree = struct {
     /// Reserve the larger of the node's UTF-8 strings, localization keys and encoded rich records.
     /// Pass an argument byte budget to also reserve storage for setTextArgs.
     pub fn reserveTextFor(t: *Tree, node_id: Id, storage_bytes: usize, argument_bytes: ?usize) Error!void {
+        try t.reserveTextForClass(node_id, storage_bytes, argument_bytes, .{
+            .storage_bytes = storage_bytes +| (argument_bytes orelse 0),
+        });
+    }
+
+    pub fn reserveTextForClass(t: *Tree, node_id: Id, storage_bytes: usize, argument_bytes: ?usize, selection: text.ReserveLayout) Error!void {
         const id = t.slot(node_id) orelse return error.UnknownNode;
         const n = &t.nodes[id];
         const style = n.p.text orelse return error.InvalidProperty;
@@ -806,8 +812,8 @@ pub const Tree = struct {
             }
             n.text_args = args;
         }
-        if (!n.reserved_text) {
-            n.reserved_text = true;
+        if (!std.meta.eql(n.reserved_text, @as(?text.ReserveLayout, selection))) {
+            n.reserved_text = selection;
             t.invalidateText(n);
             t.markInk(id);
             t.markPaint(id);
@@ -1188,7 +1194,8 @@ pub const Tree = struct {
             .lang = t.language,
             .direction = if (t.view) |view| view.textDirection() else null,
             .rich = attrs,
-            .use_reserved_layout = n.reserved_text,
+            .use_reserved_layout = n.reserved_text != null,
+            .reserve_layout = n.reserved_text,
         });
         return .{ .width = width, .layout = result };
     }

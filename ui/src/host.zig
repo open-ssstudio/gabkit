@@ -281,6 +281,11 @@ pub const NodeHandle = struct {
         try n.screen.runtime.reserveTextFor(n.id, storage_bytes, argument_bytes);
     }
 
+    /// Selects a text engine class by index, independently of the node's storage budget.
+    pub fn reserveTextInClass(n: NodeHandle, storage_bytes: usize, argument_bytes: ?usize, class: usize) tree.Error!void {
+        try n.screen.runtime.reserveTextForClass(n.id, storage_bytes, argument_bytes, .{ .class = class });
+    }
+
     /// Copies the argument table and its strings into retained storage for a rich template.
     pub fn setTextArgs(n: NodeHandle, args: ?*const rich.Arguments) tree.Error!void {
         try n.screen.runtime.setTextArgs(n.id, args);
@@ -330,6 +335,11 @@ pub fn TypedNode(comptime properties: []const schema.Property, comptime StateEnu
         /// Reserves storage for a changing label and its optional arguments.
         pub fn reserveText(n: Self, storage_bytes: usize, argument_bytes: ?usize) tree.Error!void {
             try n.screen.node(n.id).reserveText(storage_bytes, argument_bytes);
+        }
+
+        /// Selects a text engine class by index, independently of the node's storage budget.
+        pub fn reserveTextInClass(n: Self, storage_bytes: usize, argument_bytes: ?usize, class: usize) tree.Error!void {
+            try n.screen.node(n.id).reserveTextInClass(storage_bytes, argument_bytes, class);
         }
 
         /// Copies the argument table and its strings into retained storage for a rich template.

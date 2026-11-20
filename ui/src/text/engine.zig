@@ -52,6 +52,8 @@ pub const Stats = struct {
     evictions: usize,
     /// Successful glyph insertions past the entry budget while all resident entries were pinned.
     atlas_over_budget: usize,
+    /// Successful reserved requests that used ordinary layout storage or grew layout scratch.
+    reserve_misses: usize,
 };
 
 const OwnedLayout = struct {
@@ -63,7 +65,15 @@ const OwnedLayout = struct {
     free_next: ?u16 = null,
     generation: u16 = 1,
     in_use: bool = true,
-    reserved: bool = false,
+    reserve_class: ?u16 = null,
+
+    fn deinit(owned: *OwnedLayout, a: Allocator) void {
+        owned.quads.deinit(a);
+        owned.rich_quads.deinit(a);
+        owned.lines.deinit(a);
+        owned.links.deinit(a);
+        owned.pins.deinit(a);
+    }
 
     fn appendRich(owned: *OwnedLayout, a: Allocator, quad: api.Glyph, rich_quad: api.RichGlyph) Allocator.Error!void {
         try owned.quads.ensureUnusedCapacity(a, 1);
@@ -191,8 +201,14 @@ pub const Engine = struct {
     lines: std.ArrayList(Line) = .empty,
     layouts: std.ArrayList(OwnedLayout) = .empty,
     free_layout: ?u16 = null,
-    free_reserved_layout: ?u16 = null,
-    reserved_layouts: usize = 0,
+    reserve_classes: std.ArrayList(ReservedClass) = .empty,
+    reserve_misses: usize = 0,
+
+    const ReservedClass = struct {
+        limits: LayoutClass = .{},
+        head: ?u16 = null,
+        first_slot: ?u16 = null,
+    };
 
     /// The options' font paths, asset bytes and fallback provider must outlive the engine.
     pub fn init(a: Allocator, io: std.Io, options: Options) api.Error!Engine {
@@ -215,14 +231,9 @@ pub const Engine = struct {
     }
 
     pub fn deinit(engine: *Engine) void {
-        for (engine.layouts.items) |*owned| {
-            owned.quads.deinit(engine.a);
-            owned.rich_quads.deinit(engine.a);
-            owned.lines.deinit(engine.a);
-            owned.links.deinit(engine.a);
-            owned.pins.deinit(engine.a);
-        }
+        for (engine.layouts.items) |*owned| owned.deinit(engine.a);
         engine.layouts.deinit(engine.a);
+        engine.reserve_classes.deinit(engine.a);
         engine.cps.deinit(engine.a);
         engine.breaks.deinit(engine.a);
         engine.wrap_breaks.deinit(engine.a);
@@ -269,20 +280,32 @@ pub const Engine = struct {
             .atlas_bytes = engine.atlas.bytesUsed(),
             .evictions = engine.atlas.evictions,
             .atlas_over_budget = engine.atlas.over_budget,
+            .reserve_misses = engine.reserve_misses,
         };
     }
 
-    pub const TextCapacity = struct {
-        max_text_bytes: usize,
+    pub const LayoutClass = struct {
+        max_text_bytes: usize = 0,
         /// Total shaped glyphs in the input, including whitespace.
-        max_glyphs: usize,
+        max_glyphs: usize = 0,
         /// Maximum retained lines. Null budgets every input byte plus one line.
         max_lines: ?usize = null,
         /// Inline objects in one rich layout. Null budgets one per input byte.
         max_objects: ?usize = null,
-        /// Reserved slots across users. Budget two per changing node, plus a temporary slot.
-        layouts: usize,
+        /// Budget two per changing node, plus a temporary slot.
+        layouts: usize = 0,
         /// Set for rich requests, including requests with zero explicit styles.
+        max_rich_styles: ?usize = null,
+    };
+
+    pub const TextCapacity = struct {
+        /// Classes are indexed by their position in this slice. An empty slice uses the legacy fields.
+        classes: []const LayoutClass = &.{},
+        max_text_bytes: usize = 0,
+        max_glyphs: usize = 0,
+        max_lines: ?usize = null,
+        max_objects: ?usize = null,
+        layouts: usize = 0,
         max_rich_styles: ?usize = null,
         /// CPU atlas pages to reserve per registered raster mode.
         sdf_pages: u16 = 1,
@@ -292,49 +315,59 @@ pub const Engine = struct {
     };
 
     /// Call after registering the styles used by the reserved layouts.
-    pub fn reserveText(engine: *Engine, cap: TextCapacity) api.Error!void {
-        if (cap.max_text_bytes > std.math.maxInt(c_int) or cap.layouts > std.math.maxInt(u16) + 1)
-            return error.OutOfMemory;
-        const glyphs_with_ellipsis = std.math.add(usize, cap.max_glyphs, 8) catch return error.OutOfMemory;
-        const scratch_glyphs = std.math.add(usize, glyphs_with_ellipsis, cap.max_glyphs) catch return error.OutOfMemory;
-        const objects = if (cap.max_rich_styles != null) cap.max_objects orelse cap.max_text_bytes else 0;
-        const max_lines = cap.max_lines orelse cap.max_text_bytes + 1;
-        const max_quads = if (cap.max_rich_styles != null) blk: {
-            // One quad per glyph and two decorations, plus inline objects.
-            const decorated = std.math.mul(usize, glyphs_with_ellipsis, 3) catch return error.OutOfMemory;
-            break :blk std.math.add(usize, decorated, objects) catch return error.OutOfMemory;
-        } else glyphs_with_ellipsis;
-        const links = std.math.add(usize, cap.max_glyphs, objects) catch return error.OutOfMemory;
-        if (cap.max_rich_styles) |styles| {
+    /// Later calls can grow existing classes in place or append more classes.
+    pub fn reserveText(engine: *Engine, cap: TextCapacity) (api.Error || error{InvalidReserve})!void {
+        const legacy: LayoutClass = .{
+            .max_text_bytes = cap.max_text_bytes,
+            .max_glyphs = cap.max_glyphs,
+            .max_lines = cap.max_lines,
+            .max_objects = cap.max_objects,
+            .layouts = cap.layouts,
+            .max_rich_styles = cap.max_rich_styles,
+        };
+        const has_legacy = !std.meta.eql(legacy, LayoutClass{});
+        if (has_legacy and cap.classes.len != 0) return error.InvalidReserve;
+        const classes = if (has_legacy) (&legacy)[0..1] else cap.classes;
+        const slot_limit = std.math.maxInt(u16) + 1;
+        if (classes.len > slot_limit) return error.OutOfMemory;
+        var new_slots: usize = 0;
+        var max_bytes: usize = 0;
+        var max_glyphs: usize = 0;
+        var max_styles: ?usize = null;
+        for (classes, 0..) |class, i| {
+            if (class.max_text_bytes > std.math.maxInt(c_int) or class.layouts > slot_limit)
+                return error.OutOfMemory;
+            const slots = if (i < engine.reserve_classes.items.len) engine.reserve_classes.items[i].limits.layouts else 0;
+            new_slots += class.layouts -| slots;
+            if (new_slots > slot_limit - engine.layouts.items.len) return error.OutOfMemory;
+            max_bytes = @max(max_bytes, class.max_text_bytes);
+            max_glyphs = @max(max_glyphs, class.max_glyphs);
+            if (class.max_rich_styles) |styles| max_styles = @max(max_styles orelse 0, styles);
+        }
+
+        const glyphs_with_ellipsis = std.math.add(usize, max_glyphs, 8) catch return error.OutOfMemory;
+        const scratch_glyphs = std.math.add(usize, glyphs_with_ellipsis, max_glyphs) catch return error.OutOfMemory;
+        if (max_styles) |styles| {
             const spans = std.math.add(usize, styles, 1) catch return error.OutOfMemory;
             try engine.rich_spans.ensureTotalCapacityPrecise(engine.a, spans);
-            try engine.rich_indices.ensureTotalCapacityPrecise(engine.a, cap.max_text_bytes);
-            try engine.wrap_breaks.ensureTotalCapacityPrecise(engine.a, cap.max_text_bytes);
+        }
+        if (max_styles != null or engine.rich_spans.capacity != 0) {
+            const rich_bytes = @max(max_bytes, engine.cps.capacity);
+            try engine.rich_indices.ensureTotalCapacityPrecise(engine.a, rich_bytes);
+            try engine.wrap_breaks.ensureTotalCapacityPrecise(engine.a, rich_bytes);
         }
         inline for (.{ "cps", "breaks", "graphemes", "parts" }) |field| {
-            try @field(engine, field).ensureTotalCapacityPrecise(engine.a, cap.max_text_bytes);
+            try @field(engine, field).ensureTotalCapacityPrecise(engine.a, max_bytes);
         }
-        try engine.lines.ensureTotalCapacityPrecise(engine.a, cap.max_text_bytes + 1);
+        try engine.lines.ensureTotalCapacityPrecise(engine.a, max_bytes + 1);
         try engine.shaped.ensureTotalCapacityPrecise(engine.a, scratch_glyphs);
-        try engine.layouts.ensureUnusedCapacity(engine.a, cap.layouts -| engine.reserved_layouts);
-        while (engine.reserved_layouts < cap.layouts) {
-            const index = std.math.cast(u16, engine.layouts.items.len) orelse return error.OutOfMemory;
-            engine.layouts.appendAssumeCapacity(.{ .in_use = false, .reserved = true, .free_next = engine.free_reserved_layout });
-            engine.free_reserved_layout = index;
-            engine.reserved_layouts += 1;
-        }
-        for (engine.layouts.items) |*owned| {
-            if (!owned.reserved) continue;
-            try owned.lines.ensureTotalCapacityPrecise(engine.a, max_lines);
-            try owned.quads.ensureTotalCapacityPrecise(engine.a, max_quads);
-            try owned.pins.ensureTotalCapacityPrecise(engine.a, glyphs_with_ellipsis);
-            if (cap.max_rich_styles != null) {
-                try owned.rich_quads.ensureTotalCapacityPrecise(engine.a, max_quads);
-                try owned.links.ensureTotalCapacityPrecise(engine.a, links);
-            }
-        }
-        try engine.fonts.reserve(cap.max_rich_styles != null);
-        try engine.words.reserve(cap.max_text_bytes, glyphs_with_ellipsis);
+        try engine.fonts.reserve(max_styles != null);
+        try engine.words.reserve(max_bytes, glyphs_with_ellipsis);
+        try engine.layouts.ensureUnusedCapacity(engine.a, new_slots);
+        try engine.reserve_classes.ensureTotalCapacity(engine.a, classes.len);
+        while (engine.reserve_classes.items.len < classes.len) engine.reserve_classes.appendAssumeCapacity(.{});
+        for (classes, 0..) |class, i| try engine.reserveClass(@intCast(i), class);
+
         var sdf = false;
         var bitmap = false;
         for (engine.fonts.styles.items) |resolved| {
@@ -342,6 +375,42 @@ pub const Engine = struct {
             bitmap = bitmap or resolved.style.mode == .bitmap;
         }
         try engine.atlas.reserve(cap.atlas_entries, if (sdf) cap.sdf_pages else 0, if (bitmap) cap.bitmap_pages else 0);
+    }
+
+    fn reserveClass(engine: *Engine, index: u16, cap: LayoutClass) api.Error!void {
+        const class = &engine.reserve_classes.items[index];
+        const old = class.limits;
+        const limits: LayoutClass = .{
+            .max_text_bytes = @max(old.max_text_bytes, cap.max_text_bytes),
+            .max_glyphs = @max(old.max_glyphs, cap.max_glyphs),
+            .max_lines = @max(old.max_lines orelse 0, cap.max_lines orelse cap.max_text_bytes + 1),
+            .max_objects = @max(old.max_objects orelse 0, if (cap.max_rich_styles != null) cap.max_objects orelse cap.max_text_bytes else 0),
+            .max_rich_styles = if (cap.max_rich_styles) |styles| @max(old.max_rich_styles orelse 0, styles) else old.max_rich_styles,
+            .layouts = @max(old.layouts, cap.layouts),
+        };
+        const pins = limits.max_glyphs + 8;
+        const objects = limits.max_objects.?;
+        const needs: LayoutNeeds = if (limits.max_rich_styles != null) blk: {
+            // One quad per glyph and two decorations, plus inline objects.
+            const decorated = std.math.mul(usize, pins, 3) catch return error.OutOfMemory;
+            const quads = std.math.add(usize, decorated, objects) catch return error.OutOfMemory;
+            const links = std.math.add(usize, limits.max_glyphs, objects) catch return error.OutOfMemory;
+            break :blk .{ .lines = limits.max_lines.?, .quads = quads, .pins = pins, .rich_quads = quads, .links = links };
+        } else .{ .lines = limits.max_lines.?, .quads = pins, .pins = pins };
+        for (engine.layouts.items) |*owned| {
+            if (owned.reserve_class == index) try needs.ensureCapacity(owned, engine.a);
+        }
+        class.limits = limits;
+        class.limits.layouts = old.layouts;
+        while (class.limits.layouts < limits.layouts) {
+            var owned: OwnedLayout = .{ .in_use = false, .reserve_class = index, .free_next = class.head };
+            errdefer owned.deinit(engine.a);
+            try needs.ensureCapacity(&owned, engine.a);
+            class.head = @intCast(engine.layouts.items.len);
+            if (class.first_slot == null) class.first_slot = class.head;
+            engine.layouts.appendAssumeCapacity(owned);
+            class.limits.layouts += 1;
+        }
     }
 
     pub const PrewarmOptions = struct {
@@ -360,7 +429,7 @@ pub const Engine = struct {
     pub fn prewarmAt(engine: *Engine, style: api.StyleId, strings: []const []const u8, opts: PrewarmOptions) api.Error!usize {
         var failed: usize = 0;
         for (strings) |value| {
-            const result = engine.layout(&.{
+            const result = engine.layoutImpl(&.{
                 .style = style,
                 .text = value,
                 .max_width = opts.max_width,
@@ -369,7 +438,7 @@ pub const Engine = struct {
                 .scale = opts.scale,
                 .lang = opts.lang,
                 .use_reserved_layout = true,
-            }) catch |err| switch (err) {
+            }, false) catch |err| switch (err) {
                 error.OutOfMemory => {
                     failed += 1;
                     continue;
@@ -439,6 +508,29 @@ pub const Engine = struct {
     }
 
     pub fn layout(engine: *Engine, req: *const api.Request) api.Error!api.Layout {
+        return engine.layoutImpl(req, true);
+    }
+
+    fn scratchCapacities(engine: *const Engine) [10]usize {
+        return .{
+            engine.cps.capacity,
+            engine.breaks.capacity,
+            engine.wrap_breaks.capacity,
+            engine.graphemes.capacity,
+            engine.rich_spans.capacity,
+            engine.rich_indices.capacity,
+            engine.shaped.capacity,
+            engine.parts.capacity,
+            engine.lines.capacity,
+            engine.words.scratch.capacity,
+        };
+    }
+
+    fn layoutImpl(engine: *Engine, req: *const api.Request, comptime track_reserve_misses: bool) api.Error!api.Layout {
+        const scratch_before = if (track_reserve_misses and (req.use_reserved_layout or req.reserve_layout != null))
+            engine.scratchCapacities()
+        else
+            null;
         if (req.shrink) |shrink| {
             if (req.wrap != .none or !std.math.isFinite(shrink.width) or shrink.width < 0 or
                 !font.positive(shrink.min_scale) or shrink.min_scale > 1) return error.InvalidAttributes;
@@ -448,7 +540,9 @@ pub const Engine = struct {
         var raster_pixels = base_pixels;
         var width: f32 = undefined;
         var truncated: bool = undefined;
+        var input_glyphs: usize = 0;
         while (true) {
+            input_glyphs = @max(input_glyphs, engine.shaped.items.len);
             truncated = req.max_lines != 0 and engine.lines.items.len > req.max_lines;
             if (truncated) {
                 engine.lines.shrinkRetainingCapacity(req.max_lines);
@@ -471,14 +565,11 @@ pub const Engine = struct {
         const baseline = face.baseline * size;
         const line_height = @max(face.height, 0.01) * size * req.line_height;
         const needs = engine.layoutNeeds(ctx.size, req.rich != null);
-        const id = try engine.acquire(req.use_reserved_layout, needs);
+        const class = engine.selectClass(req, input_glyphs, needs);
+        const id = try engine.acquire(class, needs);
         const owned = engine.ownedLayout(id).?;
         errdefer engine.recycleLayout(id, owned, false);
-        try owned.lines.ensureTotalCapacityPrecise(engine.a, needs.lines);
-        try owned.quads.ensureTotalCapacityPrecise(engine.a, needs.quads);
-        try owned.pins.ensureTotalCapacityPrecise(engine.a, needs.pins);
-        try owned.rich_quads.ensureTotalCapacityPrecise(engine.a, needs.rich_quads);
-        try owned.links.ensureTotalCapacityPrecise(engine.a, needs.links);
+        try needs.ensureCapacity(owned, engine.a);
         var height: f32 = 0;
         var first_baseline: f32 = 0;
         for (engine.lines.items, 0..) |line, i| {
@@ -524,6 +615,10 @@ pub const Engine = struct {
                 .glyph_end = owned.quads.items.len,
                 .link_end = owned.links.items.len,
             });
+        }
+        if (scratch_before) |before| {
+            if (owned.reserve_class == null or !std.mem.eql(usize, &before, &engine.scratchCapacities()))
+                engine.reserve_misses += 1;
         }
         return .{ .id = id, .em = size, .sdf_base = font.sdf_px, .direction = if (engine.lines.items.len != 0) engine.lines.items[0].dir else ctx.direction, .metrics = .{
             .w = width,
@@ -1114,6 +1209,14 @@ pub const Engine = struct {
             }
         }
 
+        fn ensureCapacity(needs: LayoutNeeds, owned: *OwnedLayout, a: Allocator) Allocator.Error!void {
+            try owned.lines.ensureTotalCapacityPrecise(a, needs.lines);
+            try owned.quads.ensureTotalCapacityPrecise(a, needs.quads);
+            try owned.pins.ensureTotalCapacityPrecise(a, needs.pins);
+            try owned.rich_quads.ensureTotalCapacityPrecise(a, needs.rich_quads);
+            try owned.links.ensureTotalCapacityPrecise(a, needs.links);
+        }
+
         fn waste(needs: LayoutNeeds, owned: OwnedLayout) ?usize {
             if (owned.lines.capacity < needs.lines or owned.quads.capacity < needs.quads or
                 owned.pins.capacity < needs.pins or owned.rich_quads.capacity < needs.rich_quads or
@@ -1158,8 +1261,46 @@ pub const Engine = struct {
         return index;
     }
 
-    fn acquire(engine: *Engine, reserved: bool, needs: LayoutNeeds) api.Error!api.LayoutId {
-        const index = (if (reserved) engine.takeBest(&engine.free_reserved_layout, needs, false) else null) orelse
+    fn selectClass(engine: *const Engine, req: *const api.Request, glyphs_count: usize, needs: LayoutNeeds) ?usize {
+        const selection = req.reserve_layout orelse if (req.use_reserved_layout)
+            api.ReserveLayout{ .storage_bytes = 0 }
+        else
+            return null;
+        const classes = engine.reserve_classes.items;
+        if (selection == .class) return if (selection.class < classes.len) selection.class else null;
+
+        var largest: usize = 0;
+        for (classes) |class| largest = @max(largest, class.limits.max_text_bytes);
+        const hint = @min(selection.storage_bytes, largest);
+        const text_bytes = @max(hint, req.text.len);
+        var smallest: ?usize = null;
+        var spare: ?usize = null;
+        for (classes, 0..) |class, i| {
+            const limits = class.limits;
+            const bound = limits.max_text_bytes;
+            if (bound < hint) continue;
+            if (bound >= text_bytes and glyphs_count <= limits.max_glyphs and
+                needs.lines <= (limits.max_lines orelse 0) and fitsAttributes(limits, req.rich))
+            {
+                if (smallest == null or bound < classes[smallest.?].limits.max_text_bytes) smallest = i;
+            } else if (class.first_slot) |slot| {
+                // Reserve grows slots in index order. The first slot has the largest capacity,
+                // and checking it even when live keeps class selection independent of exhaustion.
+                if ((spare == null or bound < classes[spare.?].limits.max_text_bytes) and
+                    needs.waste(engine.layouts.items[slot]) != null) spare = i;
+            }
+        }
+        return smallest orelse spare;
+    }
+
+    fn fitsAttributes(limits: LayoutClass, attrs: ?api.Attributes) bool {
+        const rich_attrs = attrs orelse return true;
+        return rich_attrs.styles.len <= (limits.max_rich_styles orelse return false) and
+            rich_attrs.objects.len <= limits.max_objects.?;
+    }
+
+    fn acquire(engine: *Engine, class: ?usize, needs: LayoutNeeds) api.Error!api.LayoutId {
+        const index = (if (class) |i| engine.takeBest(&engine.reserve_classes.items[i].head, needs, false) else null) orelse
             engine.takeBest(&engine.free_layout, needs, true) orelse blk: {
             const index = std.math.cast(u16, engine.layouts.items.len) orelse return error.OutOfMemory;
             try engine.layouts.append(engine.a, .{});
@@ -1179,6 +1320,12 @@ pub const Engine = struct {
         if (handle.index >= engine.layouts.items.len) return null;
         const owned = &engine.layouts.items[handle.index];
         return if (owned.in_use and owned.generation == handle.generation) owned else null;
+    }
+
+    /// Whether a live handle uses a slot from a reserved class.
+    pub fn isReserved(engine: *const Engine, id: api.LayoutId) bool {
+        const owned = engine.ownedLayout(id) orelse return false;
+        return owned.reserve_class != null;
     }
 
     pub fn glyphs(engine: *const Engine, id: api.LayoutId) []const api.Glyph {
@@ -1204,7 +1351,7 @@ pub const Engine = struct {
         owned.in_use = false;
         owned.generation +%= 1;
         if (owned.generation == 0) owned.generation = 1;
-        const head = if (owned.reserved) &engine.free_reserved_layout else &engine.free_layout;
+        const head = if (owned.reserve_class) |i| &engine.reserve_classes.items[i].head else &engine.free_layout;
         owned.free_next = head.*;
         const handle: LayoutHandle = @bitCast(@backingInt(id));
         head.* = handle.index;

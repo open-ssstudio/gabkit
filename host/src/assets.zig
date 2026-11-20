@@ -3,12 +3,20 @@ const builtin = @import("builtin");
 const sdl = @import("sdl");
 
 pub const Error = error{ InvalidPath, NotFound, TooLarge, Io };
+// In Zig 0.17.1, Threaded's blocking openFile, length, readPositionalAll and close
+// (including openFile's stat and path handling) use per-call state and thread-local
+// cancellation on desktop. They do not use the instance's async/concurrent scheduler.
+comptime {
+    if (builtin.zig_version.order(.{ .major = 0, .minor = 17, .patch = 1 }) != .eq or builtin.zig_version.build != null)
+        @compileError("host.assets requires Zig 0.17.1: re-audit these ops on upgrade");
+}
 const io = std.Io.Threaded.global_single_threaded.io();
 const android = builtin.abi.isAndroid();
 var directory: ?std.Io.Dir = null;
 
 /// Initialize on the app thread before loading assets. Desktop roots may be absolute.
 /// An Android root is a relative directory inside the APK's assets.
+/// Publish initialization to reader threads and finish all reads before deinit.
 pub fn init(root: []const u8) Error!void {
     if (android) return Apk.init(root);
     if (directory != null) return error.Io;
@@ -151,6 +159,7 @@ const Apk = struct {
         const name = std.fmt.bufPrintSentinel(&buf, "{s}{s}{s}", .{
             prefix[0..prefix_len], if (prefix_len == 0) "" else "/", path,
         }, 0) catch return error.TooLarge;
+        // The manager can be shared across threads. Each call owns its AAsset.
         return .{ .asset = ndk.AAssetManager_open(assets, name.ptr, ndk.AASSET_MODE_STREAMING) orelse return error.NotFound };
     }
 
