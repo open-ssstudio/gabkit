@@ -12,6 +12,7 @@ extern "c" fn gk_host_decode_image(bytes: [*]const u8, len: c_int, width: *c_int
 
 pub const Format = enum { png, jpeg };
 pub const Error = error{ ImageDecode, UnsupportedImage };
+pub const Dimensions = struct { width: u32, height: u32 };
 
 /// Checked from the frame header before decoding: a tiny file can claim a frame whose decode
 /// buffers take gigabytes. The side limit matches the guaranteed 2D texture size on our targets.
@@ -24,6 +25,15 @@ pub fn format(bytes: []const u8) Error!Format {
     if (std.mem.startsWith(u8, bytes, "\x89PNG\r\n\x1a\n")) return .png;
     if (std.mem.startsWith(u8, bytes, "\xff\xd8")) return .jpeg;
     return error.UnsupportedImage;
+}
+
+/// Bounds the frame dimensions and validates PNG chunks without allocating or decoding pixels.
+pub fn dimensions(bytes: []const u8) Error!Dimensions {
+    if (bytes.len > std.math.maxInt(c_int)) return error.ImageDecode;
+    return switch (try format(bytes)) {
+        .png => pngDimensions(bytes),
+        .jpeg => jpegDimensions(bytes),
+    };
 }
 
 pub const Decoded = struct {
@@ -40,11 +50,7 @@ pub const Decoded = struct {
 /// allocator. Concurrent calls may share bytes and may share an allocator that supports it.
 /// Release the result with Decoded.deinit and the same allocator.
 pub fn decodeCpu(allocator: std.mem.Allocator, bytes: []const u8) (Error || std.mem.Allocator.Error)!Decoded {
-    const len = std.math.cast(c_int, bytes.len) orelse return error.ImageDecode;
-    switch (try format(bytes)) {
-        .png => try checkPng(bytes),
-        .jpeg => try checkJpegFrame(bytes),
-    }
+    const size = try dimensions(bytes);
     var state: CpuAllocator = .{ .allocator = allocator };
     const callbacks: StbAllocator = .{
         .context = &state,
@@ -54,11 +60,15 @@ pub fn decodeCpu(allocator: std.mem.Allocator, bytes: []const u8) (Error || std.
     };
     var width: c_int = 0;
     var height: c_int = 0;
-    const pixels = gk_host_decode_image(bytes.ptr, len, &width, &height, &callbacks) orelse
+    const pixels = gk_host_decode_image(bytes.ptr, @intCast(bytes.len), &width, &height, &callbacks) orelse
         return if (state.out_of_memory) error.OutOfMemory else error.ImageDecode;
+    if (width != size.width or height != size.height) {
+        allocator.free(allocation(pixels));
+        return error.ImageDecode;
+    }
     return .{
-        .width = @intCast(width),
-        .height = @intCast(height),
+        .width = size.width,
+        .height = size.height,
         .rgba = pixels[0..rgbaLen(width, height)],
     };
 }
@@ -114,7 +124,7 @@ fn rgbaLen(width: c_int, height: c_int) usize {
     return @as(usize, @intCast(width)) * @as(usize, @intCast(height)) * 4;
 }
 
-fn checkPng(bytes: []const u8) Error!void {
+fn pngDimensions(bytes: []const u8) Error!Dimensions {
     if (bytes.len < 33 or !std.mem.eql(u8, bytes[8..16], "\x00\x00\x00\x0dIHDR")) return error.ImageDecode;
     const width = std.mem.readInt(u32, bytes[16..20], .big);
     const height = std.mem.readInt(u32, bytes[20..24], .big);
@@ -129,7 +139,7 @@ fn checkPng(bytes: []const u8) Error!void {
         if (std.hash.Crc32.hash(chunk) != crc) break;
         const kind = chunk[0..4];
         if (std.mem.eql(u8, kind, "CgBI")) return error.UnsupportedImage;
-        if (std.mem.eql(u8, kind, "IEND")) return if (len == 0) {} else error.ImageDecode;
+        if (std.mem.eql(u8, kind, "IEND")) return if (len == 0) .{ .width = width, .height = height } else error.ImageDecode;
         rest = rest[12 + @as(usize, len) ..];
     }
     return error.ImageDecode;
@@ -159,7 +169,8 @@ pub const Jpeg = struct {
 
 pub fn decodeJpeg(bytes: []const u8) Error!Jpeg {
     const len = std.math.cast(c_int, bytes.len) orelse return error.ImageDecode;
-    try checkJpegFrame(bytes);
+    if (try format(bytes) != .jpeg) return error.UnsupportedImage;
+    _ = try jpegDimensions(bytes);
     var width: c_int = 0;
     var height: c_int = 0;
     const pixels = gk_host_decode_image(bytes.ptr, len, &width, &height, &sdl_allocator) orelse return error.ImageDecode;
@@ -189,8 +200,7 @@ fn sdlFree(_: ?*anyopaque, ptr: ?[*]u8) callconv(.c) void {
     sdl.SDL_free(ptr);
 }
 
-fn checkJpegFrame(bytes: []const u8) Error!void {
-    if (try format(bytes) != .jpeg) return error.UnsupportedImage;
+fn jpegDimensions(bytes: []const u8) Error!Dimensions {
     // Read the first SOF before stb normalizes the reported component count to RGB.
     var rest = bytes[2..];
     while (rest.len != 0 and rest[0] == 0xff) {
@@ -209,7 +219,8 @@ fn checkJpegFrame(bytes: []const u8) Error!void {
             const height = std.mem.readInt(u16, rest[3..5], .big);
             const width = std.mem.readInt(u16, rest[5..7], .big);
             // Height 0 defers it to a DNL marker, which stb does not support either.
-            return checkSize(width, height);
+            try checkSize(width, height);
+            return .{ .width = width, .height = height };
         }
         rest = rest[size..];
     }

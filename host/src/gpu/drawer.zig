@@ -2,7 +2,6 @@ const image = @import("image.zig");
 const std = @import("std");
 const builtin = @import("builtin");
 const hash = @import("gk_hash");
-const anim = @import("gk_anim");
 const host = @import("../../root.zig");
 const sdl = host.sdl;
 const ui = host.ui;
@@ -918,49 +917,30 @@ pub const Drawer = struct {
         return drawer.uploadPages(&.{.{ .pixels = pixels, .width = w, .height = h, .pitch = pitch }}, false, options);
     }
 
-    /// Decode PNG or JPEG pages in layer order using the CPU image decoder.
+    /// Decode PNG or JPEG pages in layer order using only the CPU image decoder.
     pub fn loadImageArray(drawer: *Drawer, pages: []const []const u8, options: TextureOptions) !Texture {
         return drawer.loadImages(pages, null, options);
     }
 
-    /// Upload the baked PNGs in SpriteSet page order and check their dimensions against the blob.
-    pub fn loadSpriteSet(drawer: *Drawer, set: anim.SpriteSet, pages: []const []const u8, options: TextureOptions) !Texture {
+    /// Decode baked pages with the CPU decoder and check their dimensions against set.pages.
+    pub fn loadSpriteSet(drawer: *Drawer, set: anytype, pages: []const []const u8, options: TextureOptions) !Texture {
         if (pages.len != set.pages.len) return error.SpritePageMismatch;
         return drawer.loadImages(pages, set.pages, options);
     }
 
-    fn loadImages(drawer: *Drawer, pages: []const []const u8, metadata: ?[]const anim.Page, options: TextureOptions) !Texture {
+    fn loadImages(drawer: *Drawer, pages: []const []const u8, metadata: anytype, options: TextureOptions) !Texture {
         try drawer.checkArrayLayers(pages.len);
-        const layers: u32 = @intCast(pages.len);
         var width: u32 = 0;
         var height: u32 = 0;
-        if (metadata) |expected| {
-            for (expected) |page| {
-                width = @max(width, page.width);
-                height = @max(height, page.height);
+        for (pages, 0..) |bytes, i| {
+            const size = try image.dimensions(bytes);
+            if (@TypeOf(metadata) != @TypeOf(null)) {
+                if (size.width != metadata[i].width or size.height != metadata[i].height) return error.SpritePageMismatch;
             }
-            _ = try rgbaArrayBytes(width, height, layers);
+            width = @max(width, size.width);
+            height = @max(height, size.height);
         }
-        const scratch = std.heap.c_allocator;
-        const decoded = try scratch.alloc(image.Decoded, pages.len);
-        defer scratch.free(decoded);
-        const rgba = try scratch.alloc(RgbaPage, pages.len);
-        defer scratch.free(rgba);
-        var count: usize = 0;
-        defer for (decoded[0..count]) |page| page.deinit(scratch);
-        for (pages, decoded, rgba, 0..) |bytes, *out, *page, i| {
-            out.* = try image.decodeCpu(scratch, bytes);
-            count += 1;
-            if (metadata) |expected| {
-                if (out.width != expected[i].width or out.height != expected[i].height) return error.SpritePageMismatch;
-            } else {
-                width = @max(width, out.width);
-                height = @max(height, out.height);
-                _ = try rgbaArrayBytes(width, height, layers);
-            }
-            page.* = .{ .pixels = out.rgba, .width = out.width, .height = out.height, .pitch = out.width * 4 };
-        }
-        return drawer.uploadPages(rgba, true, options);
+        return drawer.uploadTexture(pages, width, height, true, options);
     }
 
     /// Upload RGBA8 pages in layer order, padding the right and bottom with transparent black.
@@ -978,6 +958,7 @@ pub const Drawer = struct {
         var w: u32 = 0;
         var h: u32 = 0;
         for (pages) |page| {
+            if (page.width == 0 or page.height == 0) return error.InvalidTextureSize;
             _ = try rgbaBytes(page.width, page.height);
             const stride = page.width * 4;
             if (page.pitch < stride or @as(u64, page.height - 1) * page.pitch + stride > page.pixels.len)
@@ -985,10 +966,13 @@ pub const Drawer = struct {
             w = @max(w, page.width);
             h = @max(h, page.height);
         }
+        return drawer.uploadTexture(pages, w, h, array, options);
+    }
+
+    fn uploadTexture(drawer: *Drawer, pages: anytype, w: u32, h: u32, array: bool, options: TextureOptions) !Texture {
         const layer_bytes = try rgbaBytes(w, h);
         const layers: u32 = @intCast(pages.len);
         const bytes = try rgbaArrayBytes(w, h, layers);
-        const stride = w * 4;
         const device = drawer.device;
         const levels = if (options.mips) std.math.log2_int(u32, @max(w, h)) + 1 else 1;
         const usage = sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER | (if (levels > 1) sdl.SDL_GPU_TEXTUREUSAGE_COLOR_TARGET else 0);
@@ -998,15 +982,27 @@ pub const Drawer = struct {
         errdefer sdl.SDL_ReleaseGPUTexture(device.handle, texture);
         const staging = try device.transfer(sdl.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, bytes);
         defer sdl.SDL_ReleaseGPUTransferBuffer(device.handle, staging);
-        const raw = sdl.SDL_MapGPUTransferBuffer(device.handle, staging, false) orelse return error.TransferMap;
-        const dest: [*]u8 = @ptrCast(raw);
-        for (pages, 0..) |page, layer| {
-            const padded = dest[layer * layer_bytes ..][0..layer_bytes];
-            if (page.width != w or page.height != h) @memset(padded, 0);
-            const row_bytes = page.width * 4;
-            for (0..page.height) |y| @memcpy(padded[y * stride ..][0..row_bytes], page.pixels[y * page.pitch ..][0..row_bytes]);
+        {
+            const raw = sdl.SDL_MapGPUTransferBuffer(device.handle, staging, false) orelse return error.TransferMap;
+            defer sdl.SDL_UnmapGPUTransferBuffer(device.handle, staging);
+            const dest: [*]u8 = @ptrCast(raw);
+            for (pages, 0..) |page, layer| {
+                const padded = dest[layer * layer_bytes ..][0..layer_bytes];
+                if (@TypeOf(page) == RgbaPage) {
+                    copyPage(padded, w, h, page);
+                } else {
+                    const scratch = std.heap.c_allocator;
+                    const decoded = try image.decodeCpu(scratch, page);
+                    defer decoded.deinit(scratch);
+                    copyPage(padded, w, h, .{
+                        .pixels = decoded.rgba,
+                        .width = decoded.width,
+                        .height = decoded.height,
+                        .pitch = decoded.width * 4,
+                    });
+                }
+            }
         }
-        sdl.SDL_UnmapGPUTransferBuffer(device.handle, staging);
         const cmd = try device.command();
         const pass = sdl.SDL_BeginGPUCopyPass(cmd);
         for (0..layers) |layer| {
@@ -1022,6 +1018,13 @@ pub const Drawer = struct {
         if (levels > 1) generateMips(device, cmd, texture, w, h, levels, layers);
         if (!sdl.SDL_SubmitGPUCommandBuffer(cmd)) return error.GpuSubmit;
         return .{ .handle = texture, .width = w, .height = h, .owner = device.handle, .mips = levels > 1, .layers = if (array) layers else 0 };
+    }
+
+    fn copyPage(padded: []u8, width: u32, height: u32, page: RgbaPage) void {
+        if (page.width != width or page.height != height) @memset(padded, 0);
+        const stride = width * 4;
+        const row_bytes = page.width * 4;
+        for (0..page.height) |y| @memcpy(padded[y * stride ..][0..row_bytes], page.pixels[y * page.pitch ..][0..row_bytes]);
     }
 
     pub fn releaseTexture(drawer: *Drawer, texture: Texture) void {

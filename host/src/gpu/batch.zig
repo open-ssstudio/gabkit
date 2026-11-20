@@ -307,7 +307,7 @@ pub const Batch = struct {
         const array = texture.layers != 0;
         if (local != 0 and batch.run_count != batch.first_run) {
             const last = &batch.runs[batch.run_count - 1];
-            if (last.texture == texture.handle and last.owner == texture.owner and last.array == array and last.sample == sample and last.sprite_pipeline == sprite_pipeline and last.moving_clip == moving_clip and std.meta.eql(last.clip, clip)) {
+            if (last.texture == texture.handle and last.owner == texture.owner and last.sample == sample and last.sprite_pipeline == sprite_pipeline and last.moving_clip == moving_clip and std.meta.eql(last.clip, clip)) {
                 // A mixed run keeps its draw boundary and uses shader premultiplication.
                 if (last.paint_slot != batch.paint_slot) last.paint_slot = 0;
                 last.straight_only = last.straight_only and straight;

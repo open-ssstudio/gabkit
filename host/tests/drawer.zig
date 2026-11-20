@@ -289,6 +289,10 @@ fn checkSpriteArray(device: gpu.Device) !void {
     try std.testing.expectError(error.TextureArrayCapacity, drawer.loadRgbaArray(pages, .{}));
     drawer.device.max_array_layers = device.max_array_layers;
     try std.testing.expectError(error.InvalidTextureSize, drawer.loadRgbaArray(&.{}, .{}));
+    for ([_][2]u32{ .{ 4, 0 }, .{ 0, 4 } }) |size| {
+        const empty: gpu.RgbaPage = .{ .pixels = &.{}, .width = size[0], .height = size[1], .pitch = size[0] * 4 };
+        try std.testing.expectError(error.InvalidTextureSize, drawer.loadRgbaArray(&.{empty}, .{}));
+    }
     const texture = try drawer.loadRgbaArray(pages, .{ .mips = true });
     defer drawer.releaseTexture(texture);
     try std.testing.expectEqual(@as(u32, 3), texture.layers);
@@ -336,6 +340,62 @@ fn checkSpriteArray(device: gpu.Device) !void {
     try std.testing.expectEqualSlices(u8, &expected, &pixels);
     world[0].sprite.layer = 3;
     try std.testing.expectError(error.InvalidTextureLayer, drawer.render(target, frame));
+
+    try checkSquareArrayMips(&drawer, &target);
+    try checkEncodedArray(&drawer);
+}
+
+fn checkSquareArrayMips(drawer: *gpu.Drawer, target: *gpu.Offscreen) !void {
+    const side = 4;
+    var texels: [3][side * side][4]u8 = undefined;
+    var pages: [texels.len]gpu.RgbaPage = undefined;
+    for (&texels, &pages, 0..) |*layer, *page, channel| {
+        for (layer, 0..) |*pixel, i| {
+            const x = i % side;
+            const y = i / side;
+            pixel.* = .{ 0, 0, 0, 255 };
+            if (x == 0 or x == side - 1 or y == 0 or y == side - 1) pixel[channel] = 128;
+        }
+        page.* = .{ .pixels = std.mem.asBytes(layer), .width = side, .height = side, .pitch = side * 4 };
+    }
+    const texture = try drawer.loadRgbaArray(&pages, .{ .mips = true });
+    defer drawer.releaseTexture(texture);
+    var world: [texels.len]gpu.World = undefined;
+    for (&world, 0..) |*command, i| {
+        command.* = .{ .sprite = .{
+            .texture = texture,
+            .layer = @intCast(i),
+            .src = .{ .x = 0, .y = 0, .w = side, .h = side },
+            .dst = .{ .x = @floatFromInt(i), .y = 0, .w = 1, .h = 1 },
+            .tint = .white,
+            .filter = .point,
+        } };
+    }
+    try std.testing.expectEqual(1, (try drawer.render(target.*, .{ .below_ui = &world })).draws);
+    var pixels: [4 * 4]u8 = undefined;
+    try target.readRgba(&pixels);
+    // The center of level zero is black. Level two averages the 12 colored border texels.
+    try std.testing.expectEqualSlices(u8, &.{ 96, 0, 0, 255, 0, 96, 0, 255, 0, 0, 96, 255 }, pixels[0..12]);
+}
+
+fn checkEncodedArray(drawer: *gpu.Drawer) !void {
+    const jpeg = @embedFile("../src/gpu/testdata/baseline.jpg");
+    const png = @embedFile("../src/gpu/testdata/rgba16.png");
+    var bad_crc = png[0..png.len].*;
+    bad_crc[32] ^= 1;
+    try std.testing.expectError(error.ImageDecode, drawer.loadImageArray(&.{ jpeg, &bad_crc }, .{}));
+    const inflate_overrun = @embedFile("../src/gpu/testdata/inflate-overrun.png");
+    try std.testing.expectError(error.ImageDecode, drawer.loadImageArray(&.{ jpeg, inflate_overrun }, .{}));
+
+    const Page = struct { width: u32, height: u32 };
+    const set = .{ .pages = [_]Page{ .{ .width = 48, .height = 64 }, .{ .width = 2, .height = 1 } } };
+    try std.testing.expectError(error.SpritePageMismatch, drawer.loadSpriteSet(set, &.{jpeg}, .{}));
+    try std.testing.expectError(error.SpritePageMismatch, drawer.loadSpriteSet(set, &.{ png, jpeg }, .{}));
+    const texture = try drawer.loadSpriteSet(set, &.{ jpeg, png }, .{});
+    defer drawer.releaseTexture(texture);
+    try std.testing.expectEqual(@as(u32, 2), texture.layers);
+    try std.testing.expectEqual(@as(u32, 48), texture.width);
+    try std.testing.expectEqual(@as(u32, 64), texture.height);
 }
 
 fn checkManyWorldSprites(device: gpu.Device, small_target: *gpu.Offscreen) !void {

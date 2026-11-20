@@ -125,11 +125,8 @@ Load the blob once at scope load. Its immutable bytes must be four-byte aligned 
 `SpriteSet`, which borrows its tables without allocation. When embedding, declare an aligned
 constant such as `const blob align(4) = @embedFile("bulldog_blob").*;`. At scope load, pass the baked
 PNG bytes in numbered page order to `drawer.loadSpriteSet(set, pages, .{})`. The SDL host checks the
-page count and decoded dimensions against the blob and uploads one
-[texture array](host.md#drawing-and-uploads). Use the same `gk_anim` module instance for the host,
-the game, and the generated set bindings. If your build uses different dependency options, wire
-the game and a module rooted at `bulldog.zig_module.root_source_file` to
-`host_module.import_table.get("gk_anim").?`, as the horde build does.
+page count and dimensions against the blob and uploads one
+[texture array](host.md#drawing-and-uploads).
 
 Retain the array handle for the scope and release it once with `drawer.releaseTexture(atlas)`. The stored RGB
 bytes already encode the alpha mode. Select `.premultiplied_alpha` or `.straight_alpha` to match the

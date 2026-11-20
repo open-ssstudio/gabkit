@@ -260,13 +260,15 @@ CMYK and 12-bit JPEGs return `UnsupportedImage`, as do unknown signatures. Recog
 fail to decode return `ImageDecode` through `loadImage`. Register the uploaded texture's dimensions
 and handle with the runtime UI texture registry and renderer to use it in a sprite.
 
-Use `Drawer.loadImageArray(pages, options)` for encoded PNG or JPEG pages decoded by
-`host.image.decodeCpu`, or `Drawer.loadRgbaArray(pages, options)` for raw RGBA8 pages with their row
-pitches. Pages become zero-based layers in input order. Layers take the largest width and height
+Use `Drawer.loadImageArray(pages, options)` for encoded PNG or JPEG pages, or
+`Drawer.loadRgbaArray(pages, options)` for raw RGBA8 pages with their row pitches.
+`loadImageArray` and `loadSpriteSet` use only the CPU decoder and return its decode errors directly.
+Pages become zero-based layers in input order. Layers take the largest width and height
 in the array, with transparent black padding to the right and below smaller pages. Keep source
 rectangles in page pixels. Set `Sprite.layer` to select a page. Regular 2D textures and UI texture
-commands use layer zero. An array over the device's layer limit returns `error.TextureArrayCapacity`,
-and submitting an out-of-range layer returns `error.InvalidTextureLayer`. Release the array once
+commands use layer zero. The layer limit is the smaller of the device limit and 65,536. Exceeding
+it returns `error.TextureArrayCapacity`. Submitting an out-of-range layer returns
+`error.InvalidTextureLayer`. Release the array once
 with `Drawer.releaseTexture`. For baked animation sets, see
 [`Drawer.loadSpriteSet`](anim.md#load-step-and-draw).
 
