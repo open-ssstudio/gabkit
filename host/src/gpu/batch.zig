@@ -32,12 +32,19 @@ pub const Sprite = struct {
     src: Rect,
     dst: Rect,
     tint: draw.Color,
+    /// Straight RGB and an 8-bit mix weight, applied after tint without changing coverage.
+    flash: draw.Color = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
     /// Premultiplied modes expect both texture RGB and tint RGB premultiplied by their own alpha.
     blend: Blend = .straight_alpha,
+    /// Use premultiplied flash math for replacement, subtraction and channel writes.
+    /// Alpha and additive blends select their input format through blend.
+    premultiplied_input: bool = false,
     filter: ?Filter = null,
     shear: [2]f32 = .{ 0, 0 },
     rotation: f32 = 0,
     scale: [2]f32 = .{ 1, 1 },
+    /// Round the destination origin in target pixels before scaling and rotating.
+    snap: bool = false,
 };
 
 pub const World = union(enum) {
@@ -225,8 +232,18 @@ pub const Batch = struct {
                     .straight_alpha => 1,
                     .additive => 2,
                     .additive_premultiplied => 3,
-                    else => 0,
+                    .premultiplied_alpha => 0,
+                    else => if (s.premultiplied_input) 4 else 0,
                 };
+                // Sprite fragments reuse the glyph outline varying for flash.
+                if (s.flash.a != 0) {
+                    style.outline = .{
+                        @as(f32, @floatFromInt(s.flash.r)) / 255,
+                        @as(f32, @floatFromInt(s.flash.g)) / 255,
+                        @as(f32, @floatFromInt(s.flash.b)) / 255,
+                        @as(f32, @floatFromInt(s.flash.a)) / 255,
+                    };
+                }
             },
             .glyph_point, .glyph_linear => {},
         }
@@ -234,12 +251,14 @@ pub const Batch = struct {
         const run = batch.nextRun(s.texture, sample, SpritePipeline.forBlend(s.blend), straight, clip, batch.moving_stack[batch.depth]);
         const iw = 1 / @as(f32, @floatFromInt(s.texture.width));
         const ih = 1 / @as(f32, @floatFromInt(s.texture.height));
-        const x = [2]f32{ s.dst.x, s.dst.x + s.dst.w };
-        const y = [2]f32{ s.dst.y, s.dst.y + s.dst.h };
+        const left = if (s.snap) @round(s.dst.x) else s.dst.x;
+        const top = if (s.snap) @round(s.dst.y) else s.dst.y;
+        const x = [2]f32{ left, left + s.dst.w };
+        const y = [2]f32{ top, top + s.dst.h };
         const u = [2]f32{ s.src.x * iw, (s.src.x + s.src.w) * iw };
         const v = [2]f32{ s.src.y * ih, (s.src.y + s.src.h) * ih };
-        const cx = s.dst.x + s.dst.w * 0.5;
-        const cy = s.dst.y + s.dst.h * 0.5;
+        const cx = left + s.dst.w * 0.5;
+        const cy = top + s.dst.h * 0.5;
         const transformed = s.rotation != 0 or s.scale[0] != 1 or s.scale[1] != 1;
         const sin = if (transformed) @sin(s.rotation) else 0;
         const cos = if (transformed) @cos(s.rotation) else 1;
