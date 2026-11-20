@@ -27,6 +27,7 @@ const dep = b.dependency("gabkit", .{ .target = target, .optimize = optimize });
 const bulldog = gabkit.addSpriteSet(b, dep, .{
     .name = "bulldog",
     .source = b.path("assets/bulldog"),
+    .scale = 0.25,
 });
 game.addImport("bulldog", bulldog.zig_module);
 game.addAnonymousImport("bulldog_blob", .{ .root_source_file = bulldog.blob });
@@ -40,6 +41,26 @@ one individual page path and checks the bake produced exactly one page. Set an e
 multipage set, or set `.page_count = null` and package the returned `.directory` to support a changing
 count. With null, `.pages` is empty and the directory contains every output. The CLI discovers the count
 by default. Keep the output directory outside the input directory.
+
+Choose the bake scale by dividing the typical draw size in pixels by the untrimmed source size on
+the same axis. For example, bake a 256 px sprite normally drawn at 64 px with `--scale 1/4` or
+`--scale 0.25`. The manifest accepts `.scale = "1/4"` or `.scale = 0.25`. The build helper
+accepts `.scale_ratio = "1/4"` or `.scale = 0.25`, with `scale_ratio` taking precedence.
+CLI and build values override the manifest. The default is 1 and the valid range is
+`0 < scale <= 1`.
+
+One rational factor `n/d` applies to both axes of every frame. Explicit ratios are reduced and
+support denominators up to 4,294,967,295. Decimal values use the nearest positive fraction to
+the parsed binary64 value with a denominator of at most 4096. Ties favor a smaller denominator
+and then a smaller numerator.
+
+Each baked source dimension is `ceil(source_size * n/d)`. The baker area-averages in premultiplied
+RGBA, treating omitted sheet borders and coverage beyond the source edge in a trailing partial texel
+as transparent, then trims and deduplicates. Straight-alpha pages convert the averaged color back
+to straight RGBA. Trim offsets locate the first retained texel on that grid, and pivots are
+multiplied by `n/d` with fractional coordinates preserved. Quads use baked pixels. The generated
+module exposes `scale_num` and `scale_den` to convert source-pixel coordinates into baked pixels.
+Use `scale_den / scale_num` as a floating-point draw scale to recover source-space registration.
 
 The baker trims alpha-zero borders. An entirely transparent image becomes one clear texel. Identical
 trimmed RGBA frames share a tile, including when their pivots and trim offsets differ. The baker sorts
@@ -59,6 +80,7 @@ The default manifest filename is `sprites.anim.zon`. Use `--manifest` or `.manif
 
 ```zig
 .{
+    .scale = 0.25,
     .default_pivot = .{ 0.5, 1.0 },
     .default_ms = 90,
     .pivots = .{.{ .frame = "attack_3.png", .pivot = .{ 0.4, 0.9 } }},
@@ -169,7 +191,7 @@ stable ascending `sortByY` helper use zero allocations and read no clock. Y sort
 caller-owned scratch index per input index and preserves ties.
 
 `quad` anchors the untrimmed source pivot at the requested point and positions the tight rectangle
-with its original trim offset. A horizontal flip mirrors the destination around the anchor and
+with its baked trim offset. A horizontal flip mirrors the destination around the anchor and
 returns a reversed source interval (right-edge X and negative width). Keep the source width signed
 when constructing `gpu.World.sprite` commands. Submit sprites in draw order. Page changes within the
 same array share a batch when the sampler, pipeline, and other draw state match.

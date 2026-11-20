@@ -9,6 +9,7 @@ The base address must be four-byte aligned. Tables are contiguous, uncopied, and
 their record sizes. The caller keeps the blob immutable and alive while using the view.
 All integers are unsigned. Floats are IEEE 754 binary32. Coordinates are pixel edges, top-left
 origin, with positive Y downward.
+Region source sizes, trim offsets, and pivots are expressed in baked pixels.
 
 | Header offset | Type | Field |
 |---:|---|---|

@@ -3,6 +3,7 @@ const anim = @import("gk_anim");
 const pack = @import("pack.zig");
 const png = @import("png.zig");
 const diagnostics = @import("diagnostics.zig");
+const Scale = @import("scale.zig").Scale;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
@@ -22,12 +23,15 @@ const AuthorClip = struct {
     loop: ?anim.Loop = null,
     events: []const AuthorEvent = &.{},
 };
-const Manifest = struct {
-    default_pivot: ?Point = null,
-    default_ms: ?u32 = null,
-    pivots: []const FramePivot = &.{},
-    clips: []const AuthorClip = &.{},
-};
+fn Manifest(ScaleType: type) type {
+    return struct {
+        scale: ?ScaleType = null,
+        default_pivot: ?Point = null,
+        default_ms: ?u32 = null,
+        pivots: []const FramePivot = &.{},
+        clips: []const AuthorClip = &.{},
+    };
+}
 
 pub const Clip = struct {
     name: []const u8,
@@ -38,13 +42,19 @@ pub const Clip = struct {
     events: []const AuthorEvent = &.{},
 };
 
-pub const Result = struct { sources: []const pack.Source, clips: []const Clip, default_ms: ?u32 };
+pub const Result = struct {
+    sources: []const pack.Source,
+    clips: []const Clip,
+    default_ms: ?u32,
+    scale: Scale = .{},
+};
 
 pub const Options = struct {
     format: Format = .png,
     manifest: ?[]const u8 = null,
     descriptor: []const u8 = "sheet.json",
     image: ?[]const u8 = null,
+    scale: ?Scale = null,
 };
 
 const JsonFrame = struct {
@@ -103,8 +113,12 @@ pub fn load(a: Allocator, io: Io, dir: Io.Dir, opts: Options) !Result {
     const manifest_path = opts.manifest orelse "sprites.anim.zon";
     const manifest = readManifest(ctx, manifest_path) catch |err| blk: {
         if (err == error.FileNotFound and opts.format == .aseprite and opts.manifest == null)
-            break :blk Manifest{};
-        if (err != error.ParseZon) diagnostics.err("manifest '{s}': {s}", .{ manifest_path, @errorName(err) });
+            break :blk Manifest(Scale){};
+        switch (err) {
+            error.ParseZon => {},
+            error.InvalidScale => diagnostics.err("manifest '{s}': {s}", .{ manifest_path, Scale.diagnostic }),
+            else => diagnostics.err("manifest '{s}': {s}", .{ manifest_path, @errorName(err) }),
+        }
         return err;
     };
     const default_pivot = manifest.default_pivot orelse Point{ 0.5, 1 };
@@ -144,21 +158,59 @@ pub fn load(a: Allocator, io: Io, dir: Io.Dir, opts: Options) !Result {
         }
     }
     if (clips.items.len == 0) return error.NoClips;
-    return .{ .sources = sources.items, .clips = clips.items, .default_ms = manifest.default_ms };
+    return .{
+        .sources = sources.items,
+        .clips = clips.items,
+        .default_ms = manifest.default_ms,
+        .scale = opts.scale orelse manifest.scale orelse .{},
+    };
 }
 
-fn readManifest(ctx: Context, path: []const u8) !Manifest {
+fn readManifest(ctx: Context, path: []const u8) !Manifest(Scale) {
     const source = try ctx.read(path, 8 << 20);
     const normalized = try normalizeNames(ctx.a, source);
+    var ast = try std.zig.Ast.parse(ctx.a, normalized, .{ .mode = .zon });
+    defer ast.deinit(ctx.a);
+    var zoir = try std.zig.ZonGen.generate(ctx.a, ast, .{ .parse_str_lits = false });
+    defer zoir.deinit(ctx.a);
     var diagnostic: std.zon.parse.Diagnostics = undefined;
-    return std.zon.parse.fromSlice(Manifest, .{
-        .gpa = ctx.a,
+    const options: std.zon.parse.FromZoirOptions = .{
         .arena = ctx.a,
-        .source = normalized,
+        .ast = &ast,
+        .zoir = &zoir,
         .diagnostics = &diagnostic,
-    }) catch |err| {
+    };
+    // The ZON parser requires a concrete field type. Select it from the
+    // top-level scale node, then let the parser validate the whole manifest.
+    const use_string = blk: {
+        if (zoir.hasCompileErrors()) break :blk false;
+        const root = std.zig.Zoir.Node.Index.root.get(&zoir);
+        if (root != .struct_literal) break :blk false;
+        const fields = root.struct_literal;
+        for (fields.names, 0..) |name, index| {
+            if (std.mem.eql(u8, name.get(&zoir), "scale"))
+                break :blk fields.vals.at(@intCast(index)).get(&zoir) == .string_literal;
+        }
+        break :blk false;
+    };
+    const result = if (use_string) parseManifest([]const u8, options) else parseManifest(f64, options);
+    return result catch |err| {
         if (err == error.ParseZon) diagnostics.err("{f}", .{diagnostic.fmt(path)});
         return err;
+    };
+}
+
+fn parseManifest(T: type, options: std.zon.parse.FromZoirOptions) !Manifest(Scale) {
+    const manifest = try std.zon.parse.fromZoir(Manifest(T), options);
+    return .{
+        .scale = if (manifest.scale) |value|
+            if (T == f64) try Scale.fromDecimal(value) else try Scale.parse(value)
+        else
+            null,
+        .default_pivot = manifest.default_pivot,
+        .default_ms = manifest.default_ms,
+        .pivots = manifest.pivots,
+        .clips = manifest.clips,
     };
 }
 

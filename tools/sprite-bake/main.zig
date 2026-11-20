@@ -2,6 +2,8 @@ const std = @import("std");
 const input = @import("import.zig");
 const pack = @import("pack.zig");
 const baker = @import("bake.zig");
+const diagnostics = @import("diagnostics.zig");
+const Scale = @import("scale.zig").Scale;
 
 const usage =
     \\Usage: gk-sprite-bake NAME SOURCE_DIR OUTPUT_DIR [options]
@@ -9,6 +11,7 @@ const usage =
     \\  --descriptor FILE.json             --image FILE.png
     \\  --page-size PIXELS                  --page-count COUNT
     \\  --padding PIXELS                   --straight
+    \\  --scale DECIMAL|N/D                (0 < scale <= 1)
     \\
 ;
 
@@ -62,6 +65,11 @@ fn run(a: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !void {
             pack_options.padding = try std.fmt.parseInt(u16, value, 10);
         } else if (std.mem.eql(u8, arg, "--page-count")) {
             page_count = try std.fmt.parseInt(usize, value, 10);
+        } else if (std.mem.eql(u8, arg, "--scale")) {
+            import_options.scale = Scale.parse(value) catch |err| {
+                diagnostics.err("--scale '{s}': {s}", .{ value, Scale.diagnostic });
+                return err;
+            };
         } else return error.Usage;
     }
 
