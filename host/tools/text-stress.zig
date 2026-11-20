@@ -35,6 +35,7 @@ const Options = struct {
     paint_table: bool = true,
     paint_only: bool = false,
     international: bool = false,
+    no_vsync: bool = false,
 
     fn selectedPhases(opts: Options) []const Phase {
         if (opts.international) return workload.intl_phases;
@@ -60,6 +61,8 @@ const Options = struct {
                 opts.paint_table = false;
             } else if (std.mem.eql(u8, arg, "--intl")) {
                 opts.international = true;
+            } else if (std.mem.eql(u8, arg, "--no-vsync")) {
+                opts.no_vsync = true;
             } else if (std.mem.eql(u8, arg, "--paint")) {
                 opts.paint_only = true;
             } else if (std.mem.eql(u8, arg, "--bench")) {
@@ -89,6 +92,7 @@ const Options = struct {
         if (opts.paint_only and opts.action != .bench) return error.InvalidArguments;
         if (opts.international and (opts.paint_only or opts.action == .parity or opts.action == .shots)) return error.InvalidArguments;
         if (!opts.cache_geometry and opts.action != .bench) return error.InvalidArguments;
+        if (opts.no_vsync and opts.action != .window) return error.InvalidArguments;
         if (opts.action == .video and ((!opts.international and opts.mode != .sdf) or opts.preset != null)) return error.InvalidArguments;
         return opts;
     }
@@ -99,7 +103,7 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(a);
     const usage =
         "usage: zig build text-stress -- [--bench | --video FILE.mp4 | --shots DIR | --parity DIR] " ++
-        "[--standard | --dense] [--sdf | --bitmap] [--uncached] [--paint | --intl] [--no-paint-table] [--rich-percent 0..100] [--font MONOSPACE.ttf]\n";
+        "[--standard | --dense] [--sdf | --bitmap] [--uncached] [--paint | --intl] [--no-vsync] [--no-paint-table] [--rich-percent 0..100] [--font MONOSPACE.ttf]\n";
     if (args.len == 2 and std.mem.eql(u8, args[1], "--help")) {
         std.debug.print("{s}", .{usage});
         return;
@@ -114,6 +118,8 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("Using bundled Noto Sans; rainbow diagonals are approximate with proportional glyphs.\n", .{});
     } else std.debug.print("Monospace: {s}\n", .{fonts.files[0].path});
     if (opts.action == .window) {
+        if (opts.no_vsync and !sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_MAIN_CALLBACK_RATE, "0", sdl.SDL_HINT_OVERRIDE))
+            return error.UncappedCallbacksUnavailable;
         window_options = .{ .init = init, .opts = opts, .fonts = fonts };
         const argv = try a.allocSentinel([*c]u8, args.len, null);
         for (args, argv) |arg, *ptr| ptr.* = @constCast(arg.ptr);
@@ -139,15 +145,39 @@ const Window = struct {
     skip: bool,
 
     pub fn init(w: *Window, ctx: *host.app.Context, _: [][*c]u8) !void {
-        if (!sdl.SDL_SetGPUSwapchainParameters(ctx.device.handle, ctx.window, sdl.SDL_GPU_SWAPCHAINCOMPOSITION_SDR, sdl.SDL_GPU_PRESENTMODE_VSYNC))
-            return error.VsyncUnavailable;
         const opts = window_options.opts;
+        try setPresentMode(ctx, opts.no_vsync);
         try w.runner.init(window_options.init.gpa, window_options.init.io, ctx.device, &window_options.fonts, opts.preset orelse .standard, opts.mode, opts.share, opts.international, .desktop);
         errdefer w.runner.deinit();
         w.runner.paint_table = opts.paint_table;
         w.phase_index = 0;
         w.skip = false;
         try w.start(ctx.window);
+    }
+
+    fn setPresentMode(ctx: *const host.app.Context, no_vsync: bool) !void {
+        const device = ctx.device.handle;
+        const window = ctx.window;
+        const sdr = sdl.SDL_GPU_SWAPCHAINCOMPOSITION_SDR;
+        if (!no_vsync) {
+            if (!sdl.SDL_SetGPUSwapchainParameters(device, window, sdr, sdl.SDL_GPU_PRESENTMODE_VSYNC))
+                return error.VsyncUnavailable;
+            return;
+        }
+        const choices = .{
+            .{ sdl.SDL_GPU_PRESENTMODE_IMMEDIATE, "immediate" },
+            .{ sdl.SDL_GPU_PRESENTMODE_MAILBOX, "mailbox" },
+        };
+        inline for (choices) |choice| {
+            if (sdl.SDL_WindowSupportsGPUPresentMode(device, window, choice[0]) and
+                sdl.SDL_SetGPUSwapchainParameters(device, window, sdr, choice[0]))
+            {
+                std.debug.print("Present mode: {s}\n", .{choice[1]});
+                return;
+            }
+        }
+        std.debug.print("--no-vsync requires immediate or mailbox presentation.\n", .{});
+        return error.NoVsyncUnavailable;
     }
 
     fn start(w: *Window, window: *sdl.SDL_Window) !void {
@@ -188,7 +218,7 @@ const Window = struct {
         screen.view = ctx.metrics.apply(&screen.runtime);
         if (w.runner.panel) |*panel| panel.screen.view = ctx.metrics.apply(&panel.screen.runtime);
         const animation_frame: usize = @intCast((now - w.phase_start) * fps / std.time.ns_per_s);
-        _ = w.runner.frame(.{ .window = ctx.window }, animation_frame, now, w.frame_index >= warm_frames) catch |err| {
+        _ = w.runner.frame(.{ .window = ctx.window }, animation_frame, now, w.frame_index >= warm_frames, window_options.opts.no_vsync) catch |err| {
             if (err == error.SwapchainUnavailable) return;
             return err;
         };
@@ -313,12 +343,12 @@ fn bench(r: *Runner, target: gpu.Offscreen, high_load: bool, selected: []const P
         .{ @tagName(r.scene.preset), @tagName(r.mode), measured_frames, r.scene.share, warm_frames, measured_frames },
     );
     std.debug.print(
-        "CPU time in ms, median / p95 / max. Linux uses app-thread CPU time.\n" ++
+        "Times in ms, median / p95 / max. Linux uses app-thread CPU time for CPU columns.\n" ++
             "Uploads count atlas rectangles; allocations are calls / requested growth bytes.\n",
         .{},
     );
     if (high_load) std.debug.print("WARNING: 1-minute load average above 2 at start; timings may be noisy.\n", .{});
-    std.debug.print("{s}\n{s}\n", .{ metrics.table_header, metrics.table_separator });
+    std.debug.print("{s}\n{s}\n", .{ metrics.tableHeader("Frame, no vsync"), metrics.table_separator });
     if (!selected[0].usesIntl()) std.debug.print("Paint table {s}\n", .{if (r.paint_table) "enabled" else "disabled"});
     var profiles: [phases.len][256]u8 = undefined;
     var uploads: [phases.len][256]u8 = undefined;
@@ -479,7 +509,7 @@ fn videoPass(init: std.process.Init, device: gpu.Device, target: gpu.Offscreen, 
             try preparePhase(&r, target, phase);
             for (samples[next..][0..frames], 0..) |*stored, i| {
                 if (capture) |output| {
-                    const rendered = try r.frame(.{ .offscreen = target }, i, 0, false);
+                    const rendered = try r.frame(.{ .offscreen = target }, i, 0, false, false);
                     if (!stored.matchesScene(rendered)) {
                         std.debug.print("Video replay differs at {s} / {s}, frame {d}\n", .{ @tagName(preset), phase.name(), i });
                         return error.VideoReplayMismatch;
@@ -503,8 +533,7 @@ fn shots(init: std.process.Init, device: gpu.Device, r: *Runner, target: *gpu.Of
     for (workload.original_phases) |phase| {
         try r.start(phase);
         for (0..warm_frames + 1) |i| {
-            _ = try r.frame(.{ .offscreen = target.* }, i, i * std.time.ns_per_s / fps, i >= warm_frames);
-            try r.drawer.wait();
+            _ = try r.frame(.{ .offscreen = target.* }, i, i * std.time.ns_per_s / fps, i >= warm_frames, true);
         }
         const path = try std.fs.path.joinZ(a, &.{ dir, switch (phase) {
             .fill => "fill.png",
@@ -538,7 +567,7 @@ fn shots(init: std.process.Init, device: gpu.Device, r: *Runner, target: *gpu.Of
     r.panel.?.screen.setCanvas(pixels, null);
     try r.start(.rainbow);
     for (0..2 * fps) |i| {
-        _ = try r.frame(.{ .offscreen = half }, i, i * std.time.ns_per_s / fps, i >= warm_frames);
+        _ = try r.frame(.{ .offscreen = half }, i, i * std.time.ns_per_s / fps, i >= warm_frames, true);
         if (i % 2 != 0) continue;
         try half.readRgba(rgba);
         try encoder.stdin.?.writeStreamingAll(init.io, rgba);

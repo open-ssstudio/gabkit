@@ -172,6 +172,7 @@ pub const Memory = struct {
 
 pub const Times = struct {
     total: u64,
+    fence: u64,
     layout: u64,
     shaping: u64,
     emit: u64,
@@ -182,11 +183,11 @@ pub const Times = struct {
 
 pub const Quantiles = struct { median: f64 = 0, p95: f64 = 0, max: f64 = 0 };
 
-pub fn summarize(samples: []const Times, scratch: []u64) [5]Quantiles {
-    var result: [5]Quantiles = @splat(.{});
+pub fn summarize(samples: []const Times, scratch: []u64) [6]Quantiles {
+    var result: [6]Quantiles = @splat(.{});
     if (samples.len == 0) return result;
     const values = scratch[0..samples.len];
-    inline for (.{ "total", "layout", "shaping", "emit", "drawer" }, &result) |field, *q| {
+    inline for (.{ "total", "fence", "layout", "shaping", "emit", "drawer" }, &result) |field, *q| {
         for (samples, values) |sample, *value| value.* = @field(sample, field);
         q.* = sortedQuantiles(values);
     }
@@ -263,8 +264,10 @@ pub fn addAllocations(out: *[4]Allocation, values: [4]Allocation) void {
     }
 }
 
-pub const table_header = "| Phase | CPU frame | Update + layout | Shaping | Emit | Drawer | Glyph range | Max draws/frame | Layout calls | Uploads / bytes | Peak pages | UI alloc | Text alloc | Drawer alloc | SDL alloc | SDL live B |";
-pub const table_separator = "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |";
+pub fn tableHeader(comptime fence_label: []const u8) [:0]const u8 {
+    return "| Phase | CPU frame | " ++ fence_label ++ " | Update + layout | Shaping | Emit | Drawer | Glyph range | Max draws/frame | Layout calls | Uploads / bytes | Peak pages | UI alloc | Text alloc | Drawer alloc | SDL alloc | SDL live B |";
+}
+pub const table_separator = "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |";
 
 pub const Totals = struct {
     min_glyphs: ?usize = null,
@@ -315,7 +318,7 @@ pub const Totals = struct {
         return buf[0..row.len :0];
     }
 
-    pub fn format(t: Totals, buf: []u8, name: []const u8, quantiles: [5]Quantiles) ![:0]const u8 {
+    pub fn format(t: Totals, buf: []u8, name: []const u8, quantiles: [6]Quantiles) ![:0]const u8 {
         var writer = std.Io.Writer.fixed(buf);
         try writer.print("| {s} |", .{name});
         if (t.min_glyphs) |min_glyphs| {
@@ -326,7 +329,7 @@ pub const Totals = struct {
             for (t.allocs) |a| try writer.print(" {d}/{d} |", .{ a.calls, a.bytes });
             try writer.print(" {d} |", .{t.sdl_live});
         } else {
-            for (0..15) |_| try writer.writeAll(" - |");
+            for (0..16) |_| try writer.writeAll(" - |");
         }
         try writer.writeByte(0);
         return writer.buffered()[0 .. writer.end - 1 :0];

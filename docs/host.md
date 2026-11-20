@@ -478,7 +478,9 @@ baselines. The example uses immediate presentation when the window supports it.
 
 `zig build text-stress` runs Fill, Random colour, Random rich text and Rainbow on a 1080 × 2160
 reference canvas, with a vsynced window and a GabKit statistics panel. Press Space or tap to advance
-and Esc to quit. `--bench` runs both presets offscreen with 300 measured frames per phase. It prints
+and Esc to quit. `--no-vsync` runs the window without callback pacing, using immediate presentation
+if available and mailbox otherwise. It logs the selected mode and fails if neither mode is available.
+`--bench` runs both presets offscreen with 300 measured frames per phase. It prints
 the load averages from `/proc/loadavg` at startup and flags a one-minute average above 2 in each table.
 SDF is the default. Pass `--bitmap` for coverage glyphs and `--standard` or `--dense` to select one preset.
 `--rich-percent N` sets the share of rows replaced each frame (default 25). `--video FILE.mp4` captures
@@ -492,7 +494,13 @@ snapshot capture, copying queued atlas updates and querying the target, preparin
 for the vertex slot, staging uploads, acquiring the
 command buffer and any swapchain image, encoding the passes and uniforms, and submitting. Use
 `--bench --uncached` for a matched run with geometry reuse disabled. On Linux the benchmark uses
-app-thread CPU time. Offscreen samples exclude readback and video encoding. Bench and video first
+app-thread CPU time. **Frame, no vsync** is wall-clock time from the start of the render workload
+through completion of its GPU submission fence, waited once per sample before starting the next frame.
+It includes UI work, driver work and waits, and GPU execution. The `--no-vsync` window measurement
+also includes the live panel and any wait for a swapchain image. In mailbox mode the display still
+selects completed images at vblank. The offscreen benchmark and video measurement omit the panel,
+swapchain, readback, encoding, and frame pacing. The panel shows median, p95, and FPS implied by
+the median. It leaves this timing blank during normal vsynced desktop use. Bench and video first
 warm Fill and Random colour for 60 frames each and run one full warm-up cycle of each rich phase. They reset the
 phase and seed before sampling, so the results describe a repeated sequence with warm caches.
 Video measures both presets without capture, then replays the sequence and checks each frame's
@@ -668,7 +676,9 @@ Each phase runs for eight active seconds after warm-up, with tap advancing and B
 The rich-text phase prewarms 480 deterministic updates and replays those inputs. The statistics panel
 shows the device model, SDL GPU name, and FPS calculated from timestamps after successful vsynced
 present calls. CPU times measure app-thread execution, including drawer work and excluding fence
-and vsync blocking and panel layout. Allocation and upload counts include the live panel.
+and vsync blocking and panel layout. **Frame to fence (vsync)** uses the same wall clock and per-frame
+fence wait as desktop, includes the live panel, and can include swapchain throttling under Android's
+vsynced present mode. Allocation and upload counts include the live panel.
 Backgrounding clears the presentation interval and preserves accumulated active time.
 The desktop offscreen benchmark draws the workload alone. Android draws a solid panel backdrop
 over the workload and then the statistics glyphs over that backdrop. This adds two batches to the

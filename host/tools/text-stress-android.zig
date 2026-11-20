@@ -136,6 +136,7 @@ const Game = struct {
         if (!sdl.SDL_SetWindowFullscreen(ctx.window, true)) return error.FullscreenUnavailable;
         if (!sdl.SDL_SetGPUSwapchainParameters(ctx.device.handle, ctx.window, sdl.SDL_GPU_SWAPCHAINCOMPOSITION_SDR, sdl.SDL_GPU_PRESENTMODE_VSYNC))
             return error.VsyncUnavailable;
+        log("Present mode: vsync. Frame-to-fence wall time can include swapchain throttling.");
         try g.startPair(ctx);
     }
 
@@ -230,7 +231,7 @@ const Game = struct {
 
         const warmed = g.warm_left == 0 and !g.prime;
         const index = if (!g.prime) g.nextUpdateIndex() else null;
-        const sample = g.runner.frame(.{ .window = ctx.window }, index, sdl.SDL_GetTicksNS(), warmed) catch |err| switch (err) {
+        const sample = g.runner.frame(.{ .window = ctx.window }, index, sdl.SDL_GetTicksNS(), warmed, true) catch |err| switch (err) {
             error.SwapchainUnavailable => {
                 g.interruptPresentation();
                 return;
@@ -323,8 +324,8 @@ const Game = struct {
         g.phase = 0;
         g.pair += 1;
         if (g.pair == pairs.len) {
-            log("Full cycle (CPU thread ms median/p95/max)");
-            log(metrics.table_header);
+            log("Full cycle (ms median/p95/max, CPU columns measure app-thread time)");
+            log(metrics.tableHeader("Frame to fence (vsync)"));
             log(metrics.table_separator);
             for (g.rows[0 .. pairs.len * g.sequence.len]) |*row| log(row[0..std.mem.sliceTo(row, 0).len :0]);
             g.pair = 0;
