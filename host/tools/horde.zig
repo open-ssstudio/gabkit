@@ -1,0 +1,839 @@
+//! Horde: hundreds of frame-animated enemies on one atlas, sorted and batched.
+const std = @import("std");
+const builtin = @import("builtin");
+const host = @import("gk_host");
+const gpu = host.gpu;
+const sdl = host.sdl;
+const ui = host.ui;
+const anim = @import("gk_anim");
+const Rng = @import("gk_rng").Rng;
+const horde_set = @import("horde_set");
+
+const blob_file = @embedFile("horde_blob");
+const blob: [blob_file.len:0]u8 align(4) = blob_file.*;
+const page_png = @embedFile("horde_page_0");
+
+const arena_w: f32 = 1080;
+const arena_h: f32 = 2160;
+const max_count: usize = 2000;
+const default_count: usize = 400;
+const hero_x: f32 = 540;
+const hero_y: f32 = 1080;
+const shadow_region: u16 = 0;
+const hero_region: u16 = 1;
+const hero_sentinel: u32 = max_count;
+const fps = 60;
+const dt: f32 = 1.0 / 60.0;
+const bg: ui.draw.Color = .{ .r = 6, .g = 10, .b = 20, .a = 255 };
+const white: ui.draw.Color = .{ .r = 255, .g = 255, .b = 255, .a = 255 };
+
+const Base = enum { walk, attack, hit, die };
+
+fn clipFor(kind: u2, base: Base) horde_set.Clip {
+    return switch (kind) {
+        0 => switch (base) {
+            .walk => .blob_walk,
+            .attack => .blob_attack,
+            .hit => .blob_hit,
+            .die => .blob_die,
+        },
+        1 => switch (base) {
+            .walk => .beetle_walk,
+            .attack => .beetle_attack,
+            .hit => .beetle_hit,
+            .die => .beetle_die,
+        },
+        else => switch (base) {
+            .walk => .bat_walk,
+            .attack => .bat_attack,
+            .hit => .bat_hit,
+            .die => .bat_die,
+        },
+    };
+}
+
+const Entity = struct {
+    x: f32 = 0,
+    y: f32 = 0,
+    tx: f32 = 0,
+    ty: f32 = 0,
+    speed: f32 = 150,
+    anim_speed: f32 = 1,
+    scale: f32 = 0.55,
+    kind: u2 = 0,
+    state: Base = .walk,
+    pending_die: bool = false,
+    cooldown: f32 = 0,
+    flash: f32 = 0,
+    flip: bool = false,
+    player: anim.Player = .{},
+};
+
+fn toRect(r: anim.SpriteSet.Rect) ui.draw.Rect {
+    return .{ .x = r.x, .y = r.y, .w = r.w, .h = r.h };
+}
+
+const View = struct {
+    scale: f32,
+    ox: f32,
+    oy: f32,
+};
+
+const Options = struct {
+    action: union(enum) {
+        window,
+        check,
+        video: []const u8,
+        shot: []const u8,
+    } = .window,
+    count: usize = default_count,
+    seconds: f32 = 10,
+
+    fn parse(args: []const [:0]const u8) !Options {
+        var o: Options = .{};
+        var i: usize = 0;
+        while (i < args.len) : (i += 1) {
+            const arg = args[i];
+            if (std.mem.eql(u8, arg, "--check")) {
+                o.action = .check;
+            } else if (std.mem.eql(u8, arg, "--window")) {
+                o.action = .window;
+            } else if (std.mem.eql(u8, arg, "--count")) {
+                i += 1;
+                if (i >= args.len) return error.InvalidArguments;
+                o.count = try std.fmt.parseInt(usize, args[i], 10);
+            } else if (std.mem.eql(u8, arg, "--seconds")) {
+                i += 1;
+                if (i >= args.len) return error.InvalidArguments;
+                o.seconds = try std.fmt.parseFloat(f32, args[i]);
+            } else if (std.mem.eql(u8, arg, "--video")) {
+                i += 1;
+                if (i >= args.len) return error.InvalidArguments;
+                o.action = .{ .video = args[i] };
+            } else if (std.mem.eql(u8, arg, "--shot")) {
+                i += 1;
+                if (i >= args.len) return error.InvalidArguments;
+                o.action = .{ .shot = args[i] };
+            } else return error.InvalidArguments;
+        }
+        if (o.count == 0) return error.InvalidArguments;
+        o.count = @min(o.count, max_count);
+        if (!std.math.isFinite(o.seconds) or o.seconds <= 0) return error.InvalidArguments;
+        return o;
+    }
+};
+
+const Hud = struct {
+    a: std.mem.Allocator,
+    // apiEngine() captures this address, so the engine must not move.
+    engine: *host.text.Engine,
+    screen: ui.Screen,
+    revision: u64 = 1,
+
+    fn init(a: std.mem.Allocator, io: std.Io) !Hud {
+        const engine = try a.create(host.text.Engine);
+        errdefer a.destroy(engine);
+        engine.* = try host.text.Engine.init(a, io, .{
+            .atlas = .{},
+            .assets = host.text.bundled_assets,
+            .fallback = .none,
+        });
+        errdefer engine.deinit();
+        _ = try engine.addStyle(.{ .name = "hud", .fonts = host.text.bundled_fonts, .size = 34, .mode = .sdf });
+        const nodes = [_]ui.uib.Node{
+            .{ .end = 3, .component = null, .local = .{ .name = "Root" } },
+            .{ .end = 2, .component = null, .local = .{
+                .name = "Line",
+                .offset = .{ 36, 30 },
+                .size = .{ .w = .{ .px = 1000 }, .h = .{ .px = 46 } },
+                .text = .{ .style = "hud", .str = .{ .literal = "horde" }, .tint = "#D8F2FF", .wrap = .none },
+            } },
+            .{ .end = 3, .component = null, .local = .{
+                .name = "Hint",
+                .offset = .{ 36, 84 },
+                .size = .{ .w = .{ .px = 1000 }, .h = .{ .px = 40 } },
+                .text = .{ .style = "hud", .str = .{ .literal = "up/down count  |  space pause" }, .tint = "#7E93B5", .wrap = .none },
+            } },
+        };
+        const document: ui.uib.Document = .{
+            .name = "Horde",
+            .kind = .screen,
+            .canvas = .{ arena_w, arena_h },
+            .base = null,
+            .root = 0,
+            .exposes = &.{},
+            .states = &.{},
+            .behaviors = &.{},
+        };
+        const project: ui.Project = .{
+            .arena = .init(a),
+            .model = .{ .documents = &.{document}, .nodes = &nodes, .textures = &.{} },
+            .content_hash = 0,
+        };
+        const screen = try project.create(a, document.name, .{ .pixels = .{ arena_w, arena_h }, .engine = engine.apiEngine() });
+        return .{ .a = a, .engine = engine, .screen = screen };
+    }
+
+    fn deinit(h: *Hud) void {
+        h.screen.deinit();
+        h.engine.deinit();
+        h.a.destroy(h.engine);
+    }
+
+    fn setLine(h: *Hud, line: []const u8) void {
+        h.screen.node(h.screen.runtime.publicId(1)).set(.text, .{ .literal = line }) catch {};
+    }
+};
+
+const Demo = struct {
+    a: std.mem.Allocator,
+    io: std.Io,
+    drawer: gpu.Drawer,
+    set: anim.SpriteSet,
+    page: gpu.Texture,
+    ents: []Entity,
+    count: usize,
+    rng: Rng,
+    hero_flash: f32 = 0,
+    paused: bool = false,
+    world: []gpu.World,
+    order: []u32,
+    ys: []f32,
+    scratch: []u32,
+    hud: ?Hud = null,
+    hud_buf: [192]u8 = undefined,
+    hud_timer: u32 = 0,
+    frame_times: [60]u64 = @splat(0),
+    frame_time_count: usize = 0,
+    frame_time_head: usize = 0,
+    played_mask: u32 = 0,
+    impacts: u32 = 0,
+    max_draws: usize = 0,
+    max_quads: usize = 0,
+    stats: ?gpu.Stats = null,
+    last_ns: u64 = 0,
+    accum: f32 = 0,
+
+    fn init(a: std.mem.Allocator, io: std.Io, device: gpu.Device, count: usize, with_hud: bool) !Demo {
+        var d: Demo = .{
+            .a = a,
+            .io = io,
+            .drawer = undefined,
+            .set = undefined,
+            .page = undefined,
+            .ents = &.{},
+            .count = 0,
+            .rng = Rng.init(0x484f524445),
+            .world = &.{},
+            .order = &.{},
+            .ys = &.{},
+            .scratch = &.{},
+        };
+        d.set = try anim.SpriteSet.load(&blob);
+        d.drawer = try gpu.Drawer.init(a, device, .{ .linear = true });
+        errdefer d.drawer.deinit();
+        d.page = try d.drawer.loadImage(page_png, .{});
+        errdefer d.drawer.releaseTexture(d.page);
+        d.ents = try a.alloc(Entity, max_count);
+        errdefer a.free(d.ents);
+        d.world = try a.alloc(gpu.World, max_count * 2 + 64);
+        errdefer a.free(d.world);
+        d.order = try a.alloc(u32, max_count + 1);
+        errdefer a.free(d.order);
+        d.ys = try a.alloc(f32, max_count + 1);
+        errdefer a.free(d.ys);
+        d.scratch = try a.alloc(u32, max_count + 1);
+        errdefer a.free(d.scratch);
+        d.count = @min(@max(count, 1), max_count);
+        d.rng = Rng.init(0x484f524445);
+        d.hud = if (with_hud) try Hud.init(a, io) else null;
+        for (d.ents, 0..) |*e, i| {
+            e.* = .{};
+            d.place(e, @intCast(i % 3), true);
+        }
+        return d;
+    }
+
+    fn deinit(d: *Demo) void {
+        if (d.hud) |*h| h.deinit();
+        d.drawer.releaseTexture(d.page);
+        d.drawer.deinit();
+        d.a.free(d.scratch);
+        d.a.free(d.ys);
+        d.a.free(d.order);
+        d.a.free(d.world);
+        d.a.free(d.ents);
+    }
+
+    fn playBase(d: *Demo, e: *Entity, base: Base, restart: bool, speed: f32) void {
+        const clip = clipFor(e.kind, base);
+        horde_set.play(&e.player, clip, .{ .restart = restart, .speed = speed }) catch {};
+        d.played_mask |= @as(u32, 1) << @intCast(@backingInt(clip));
+    }
+
+    fn pickTarget(d: *Demo, e: *Entity) void {
+        if (d.rng.chance(0.7)) {
+            const angle = d.rng.float01() * std.math.tau;
+            const radius = 150 + d.rng.float01() * 250;
+            e.tx = std.math.clamp(hero_x + @cos(angle) * radius, 40, arena_w - 40);
+            e.ty = std.math.clamp(hero_y + @sin(angle) * radius * 1.15, 90, arena_h - 80);
+        } else {
+            e.tx = 50 + d.rng.float01() * (arena_w - 100);
+            e.ty = 100 + d.rng.float01() * (arena_h - 180);
+        }
+    }
+
+    fn place(d: *Demo, e: *Entity, kind: u2, initial: bool) void {
+        const edge = d.rng.below(4);
+        if (initial) {
+            e.x = 50 + d.rng.float01() * (arena_w - 100);
+            e.y = 100 + d.rng.float01() * (arena_h - 180);
+        } else switch (edge) {
+            0 => {
+                e.x = 40;
+                e.y = 100 + d.rng.float01() * (arena_h - 180);
+            },
+            1 => {
+                e.x = arena_w - 40;
+                e.y = 100 + d.rng.float01() * (arena_h - 180);
+            },
+            2 => {
+                e.x = 50 + d.rng.float01() * (arena_w - 100);
+                e.y = 90;
+            },
+            else => {
+                e.x = 50 + d.rng.float01() * (arena_w - 100);
+                e.y = arena_h - 70;
+            },
+        }
+        e.kind = kind;
+        e.state = .walk;
+        e.pending_die = false;
+        e.cooldown = d.rng.float01() * 1.5;
+        e.flash = 0;
+        e.speed = 110 + d.rng.float01() * 150;
+        e.anim_speed = 0.82 + d.rng.float01() * 0.45;
+        e.scale = 0.50 + d.rng.float01() * 0.20;
+        e.player = .{};
+        d.playBase(e, .walk, true, e.anim_speed);
+        // Random phase so the horde does not march in lockstep.
+        var buf: [2]anim.Event = undefined;
+        var sink: anim.EventSink = .{ .buffer = &buf };
+        anim.Player.step(&e.player, d.set, d.rng.below(560), &sink);
+        d.pickTarget(e);
+        e.flip = e.tx < e.x;
+    }
+
+    fn setCount(d: *Demo, count: usize) void {
+        d.count = std.math.clamp(count, 1, max_count);
+    }
+
+    fn startAttack(d: *Demo, e: *Entity) void {
+        e.state = .attack;
+        e.cooldown = 1.2 + d.rng.float01() * 2.2;
+        d.playBase(e, .attack, true, 1.0 + d.rng.float01() * 0.2);
+        e.flip = hero_x < e.x;
+    }
+
+    fn startHit(d: *Demo, e: *Entity) void {
+        e.state = .hit;
+        e.pending_die = d.rng.chance(0.22);
+        e.flash = 0.12;
+        d.playBase(e, .hit, true, 1.0 + d.rng.float01() * 0.25);
+    }
+
+    fn startDie(d: *Demo, e: *Entity) void {
+        e.state = .die;
+        e.pending_die = false;
+        e.flash = 0;
+        d.playBase(e, .die, true, 0.9 + d.rng.float01() * 0.2);
+    }
+
+    fn update(d: *Demo, dt_s: f32) void {
+        if (d.paused) return;
+        d.hero_flash = @max(0, d.hero_flash - dt_s);
+        var buf: [4]anim.Event = undefined;
+        for (d.ents[0..d.count]) |*e| {
+            e.cooldown = @max(0, e.cooldown - dt_s);
+            e.flash = @max(0, e.flash - dt_s);
+            switch (e.state) {
+                .walk => {
+                    const dx = e.tx - e.x;
+                    const dy = e.ty - e.y;
+                    const dist = @sqrt(dx * dx + dy * dy);
+                    if (dist < 20) {
+                        d.pickTarget(e);
+                    } else {
+                        const move = @min(e.speed * dt_s, dist);
+                        e.x = std.math.clamp(e.x + dx / dist * move, 30, arena_w - 30);
+                        e.y = std.math.clamp(e.y + dy / dist * move, 70, arena_h - 50);
+                        if (@abs(dx) > 2) e.flip = dx < 0;
+                    }
+                    const hx = e.x - hero_x;
+                    const hy = e.y - hero_y;
+                    if (e.cooldown <= 0 and hx * hx + hy * hy < 210 * 210) d.startAttack(e);
+                },
+                .attack => {
+                    if (e.player.finished()) {
+                        e.state = .walk;
+                        d.playBase(e, .walk, true, e.anim_speed);
+                    }
+                },
+                .hit => {
+                    if (e.player.finished()) {
+                        if (e.pending_die) d.startDie(e) else {
+                            e.state = .walk;
+                            d.playBase(e, .walk, true, e.anim_speed);
+                        }
+                    }
+                },
+                .die => {
+                    if (e.player.finished()) d.place(e, @intCast(d.rng.below(3)), false);
+                },
+            }
+            var sink: anim.EventSink = .{ .buffer = &buf };
+            anim.Player.step(&e.player, d.set, @intFromFloat(dt_s * 1000), &sink);
+            for (sink.items()) |ev| {
+                if (ev.id == @backingInt(horde_set.Event.impact)) {
+                    d.hero_flash = 0.08;
+                    d.impacts += 1;
+                }
+            }
+        }
+        const attempts = d.count / 60 + 1;
+        for (0..attempts) |_| {
+            if (!d.rng.chance(0.55)) continue;
+            var tries: usize = 0;
+            while (tries < 8) : (tries += 1) {
+                const e = &d.ents[d.rng.below(@intCast(d.count))];
+                if (e.state == .hit or e.state == .die) continue;
+                d.startHit(e);
+                break;
+            }
+        }
+    }
+
+    fn buildWorld(d: *Demo, view: View) []gpu.World {
+        var n: usize = 0;
+        d.world[n] = .{ .solid = .{ .dst = .{
+            .x = view.ox + 10 * view.scale,
+            .y = view.oy + 10 * view.scale,
+            .w = (arena_w - 20) * view.scale,
+            .h = (arena_h - 20) * view.scale,
+        }, .tint = .{ .r = 12, .g = 20, .b = 36, .a = 255 } } };
+        n += 1;
+        var gx: f32 = 120;
+        while (gx < arena_w) : (gx += 120) {
+            d.world[n] = .{ .solid = .{ .dst = .{
+                .x = view.ox + gx * view.scale,
+                .y = view.oy + 20 * view.scale,
+                .w = @max(1, view.scale),
+                .h = (arena_h - 40) * view.scale,
+            }, .tint = .{ .r = 32, .g = 50, .b = 82, .a = 60 } } };
+            n += 1;
+        }
+        var gy: f32 = 120;
+        while (gy < arena_h) : (gy += 120) {
+            d.world[n] = .{ .solid = .{ .dst = .{
+                .x = view.ox + 20 * view.scale,
+                .y = view.oy + gy * view.scale,
+                .w = (arena_w - 40) * view.scale,
+                .h = @max(1, view.scale),
+            }, .tint = .{ .r = 32, .g = 50, .b = 82, .a = 60 } } };
+            n += 1;
+        }
+
+        for (d.ents[0..d.count]) |*e| {
+            const q = d.set.quad(shadow_region, .{
+                .x = view.ox + e.x * view.scale,
+                .y = view.oy + (e.y + 2) * view.scale,
+                .scale = e.scale * view.scale,
+            });
+            d.world[n] = .{ .sprite = .{ .texture = d.page, .src = toRect(q.src), .dst = toRect(q.dst), .tint = white } };
+            n += 1;
+        }
+
+        const len = d.count + 1;
+        for (d.order[0..d.count], 0..) |*idx, i| idx.* = @intCast(i);
+        d.ys[d.count] = hero_y + 30;
+        d.order[d.count] = hero_sentinel;
+        for (d.ents[0..d.count], 0..) |e, i| d.ys[i] = e.y;
+        anim.sortByY(d.order[0..len], d.ys[0..len], d.scratch[0..len]);
+
+        for (d.order[0..len]) |idx| {
+            var region: u16 = undefined;
+            var x: f32 = undefined;
+            var y: f32 = undefined;
+            var scale: f32 = undefined;
+            var flip = false;
+            var flash: f32 = 0;
+            if (idx == hero_sentinel) {
+                region = hero_region;
+                x = hero_x;
+                y = hero_y;
+                scale = 1.15;
+                flash = std.math.clamp(d.hero_flash / 0.08, 0, 1);
+            } else {
+                const e = &d.ents[idx];
+                region = anim.Player.frame(e.player, d.set) orelse continue;
+                x = e.x;
+                y = e.y;
+                scale = e.scale;
+                flip = e.flip;
+                flash = std.math.clamp(e.flash / 0.12, 0, 1);
+            }
+            const q = d.set.quad(region, .{
+                .x = view.ox + x * view.scale,
+                .y = view.oy + y * view.scale,
+                .scale = scale * view.scale,
+                .flip_x = flip,
+            });
+            d.world[n] = .{ .sprite = .{
+                .texture = d.page,
+                .src = toRect(q.src),
+                .dst = toRect(q.dst),
+                .tint = white,
+                .flash = .{ .r = 255, .g = 255, .b = 255, .a = @intFromFloat(flash * 255) },
+            } };
+            n += 1;
+        }
+        return d.world[0..n];
+    }
+
+    fn recordTime(d: *Demo, ns: u64) void {
+        d.frame_times[d.frame_time_head] = ns;
+        d.frame_time_head = (d.frame_time_head + 1) % d.frame_times.len;
+        d.frame_time_count = @min(d.frame_time_count + 1, d.frame_times.len);
+    }
+
+    fn medianMs(d: *const Demo) f64 {
+        if (d.frame_time_count == 0) return 0;
+        var tmp: [60]u64 = undefined;
+        @memcpy(tmp[0..d.frame_time_count], d.frame_times[0..d.frame_time_count]);
+        std.mem.sort(u64, tmp[0..d.frame_time_count], {}, std.sort.asc(u64));
+        return @as(f64, @floatFromInt(tmp[(d.frame_time_count - 1) / 2])) / 1e6;
+    }
+
+    fn refreshHud(d: *Demo) void {
+        const h = &(d.hud orelse return);
+        const s = d.stats orelse gpu.Stats{ .quads = 0, .draws = 0 };
+        const line = std.fmt.bufPrint(&d.hud_buf, "{d} enemies  |  {d} draws  |  {d} quads  |  {d:.1} ms", .{
+            d.count, s.draws, s.quads, d.medianMs(),
+        }) catch return;
+        h.setLine(line);
+    }
+
+    fn hudTick(d: *Demo) void {
+        if (d.hud == null) return;
+        d.hud_timer += 1;
+        if (d.hud_timer >= 10) {
+            d.hud_timer = 0;
+            d.refreshHud();
+        }
+    }
+
+    fn renderOffscreen(d: *Demo, target: gpu.Offscreen) !gpu.Stats {
+        var layers: [2]gpu.Layer = undefined;
+        layers[0] = .{ .world = d.buildWorld(.{ .scale = 1, .ox = 0, .oy = 0 }) };
+        var count: usize = 1;
+        var text: ?gpu.Text = null;
+        var hf: ui.Frame = undefined;
+        if (d.hud) |*h| {
+            h.screen.setCanvas(.{ arena_w, arena_h }, null);
+            hf = try h.screen.collect();
+            if (hf.changed) h.revision +%= 1;
+            layers[1] = .{ .ui = .{
+                .commands = hf.list.commands,
+                .paint_table = hf.list.paint_table,
+                .canvas_scale = hf.canvas_scale,
+                .revision = h.revision,
+                .patched = hf.patched,
+            } };
+            count = 2;
+            text = gpu.Text.capture(h.engine.apiEngine());
+        }
+        const stats = try d.drawer.render(target, .{ .layers = layers[0..count], .text = text, .clear = bg });
+        try d.drawer.wait();
+        return stats;
+    }
+
+    fn renderWindow(d: *Demo, ctx: *host.app.Context) !gpu.Stats {
+        const pixels = ctx.metrics.pixels;
+        const scale = @min(pixels[0] / arena_w, pixels[1] / arena_h);
+        const view: View = .{
+            .scale = scale,
+            .ox = (pixels[0] - arena_w * scale) * 0.5,
+            .oy = (pixels[1] - arena_h * scale) * 0.5,
+        };
+        var layers: [2]gpu.Layer = undefined;
+        layers[0] = .{ .world = d.buildWorld(view) };
+        var count: usize = 1;
+        var text: ?gpu.Text = null;
+        var hf: ui.Frame = undefined;
+        if (d.hud) |*h| {
+            h.screen.view = ctx.metrics.applyWithScaler(&h.screen.runtime, .letterbox);
+            hf = try h.screen.collect();
+            if (hf.changed) h.revision +%= 1;
+            layers[1] = .{ .ui = .{
+                .commands = hf.list.commands,
+                .paint_table = hf.list.paint_table,
+                .canvas_scale = hf.canvas_scale,
+                .revision = h.revision,
+                .patched = hf.patched,
+            } };
+            count = 2;
+            text = gpu.Text.capture(h.engine.apiEngine());
+        }
+        return d.drawer.present(ctx.window, .{ .layers = layers[0..count], .text = text, .clear = bg });
+    }
+};
+
+fn cpuTime() u64 {
+    if (builtin.os.tag != .linux) return sdl.SDL_GetTicksNS();
+    var time: std.c.timespec = undefined;
+    if (std.c.clock_gettime(.THREAD_CPUTIME_ID, &time) != 0) return sdl.SDL_GetTicksNS();
+    return @as(u64, @intCast(time.sec)) * std.time.ns_per_s + @as(u64, @intCast(time.nsec));
+}
+
+fn fullPath(a: std.mem.Allocator, path: []const u8) ![]u8 {
+    const ext = std.fs.path.extension(path);
+    if (ext.len == 0) return std.fmt.allocPrint(a, "{s}-full.mp4", .{path});
+    return std.fmt.allocPrint(a, "{s}-full{s}", .{ path[0 .. path.len - ext.len], ext });
+}
+
+fn finishEncoder(io: std.Io, child: *std.process.Child) !void {
+    child.stdin.?.close(io);
+    child.stdin = null;
+    const term = try child.wait(io);
+    if (term != .exited or term.exited != 0) return error.EncoderFailed;
+}
+
+fn ensureParent(io: std.Io, path: []const u8) !void {
+    if (std.fs.path.dirname(path)) |dir| {
+        if (dir.len != 0) try std.Io.Dir.cwd().createDirPath(io, dir);
+    }
+}
+
+fn runCheck(init: std.process.Init, count: usize) !void {
+    _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen");
+    if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) return error.SdlInit;
+    defer sdl.SDL_Quit();
+    var device = try gpu.Device.init();
+    defer device.deinit();
+    var counter = std.testing.FailingAllocator.init(init.gpa, .{});
+    const a = counter.allocator();
+    var target = try gpu.Offscreen.init(device, 720, 1440);
+    defer target.deinit();
+    var demo = try Demo.init(a, init.io, device, count, false);
+    defer demo.deinit();
+    for (0..30) |_| demo.update(dt);
+    var stats: gpu.Stats = undefined;
+    for (0..30) |_| {
+        stats = try demo.renderOffscreen(target);
+        demo.update(dt);
+    }
+    const baseline = counter.allocated_bytes;
+    const start = cpuTime();
+    var samples: [300]u64 = undefined;
+    for (&samples) |*sample| {
+        const t = cpuTime();
+        demo.update(dt);
+        stats = try demo.renderOffscreen(target);
+        sample.* = cpuTime() - t;
+        demo.max_draws = @max(demo.max_draws, stats.draws);
+        demo.max_quads = @max(demo.max_quads, stats.quads);
+    }
+    const total = cpuTime() - start;
+    std.mem.sort(u64, &samples, {}, std.sort.asc(u64));
+    const median = samples[(samples.len - 1) / 2];
+    const allocated = counter.allocated_bytes - baseline;
+    const clips: u32 = (1 << (std.enums.values(horde_set.Clip).len)) - 1;
+    if (allocated != 0) return error.FrameAllocated;
+    if (demo.max_draws > 3) return error.TooManyDraws;
+    if (demo.played_mask != clips) return error.MissingClip;
+    if (demo.impacts == 0) return error.NoImpact;
+    if (demo.set.pages.len != 1) return error.MultiplePages;
+    std.debug.print(
+        "horde check: 300 frames, {d} enemies, {d} draws max, {d} quads max, {d:.2} ms median CPU, {d:.2} ms total/frame, {d} allocation bytes, {d}/12 clips, {d} impacts\n",
+        .{ demo.count, demo.max_draws, demo.max_quads, @as(f64, @floatFromInt(median)) / 1e6, @as(f64, @floatFromInt(total)) / 1e6 / 300, allocated, @popCount(demo.played_mask), demo.impacts },
+    );
+}
+
+fn runShot(init: std.process.Init, opts: Options, path: []const u8) !void {
+    _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen");
+    if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) return error.SdlInit;
+    defer sdl.SDL_Quit();
+    var device = try gpu.Device.init();
+    defer device.deinit();
+    std.debug.print("GPU: {s}\n", .{device.name()});
+    var target = try gpu.Offscreen.init(device, arena_w, arena_h);
+    defer target.deinit();
+    var demo = try Demo.init(init.gpa, init.io, device, opts.count, true);
+    defer demo.deinit();
+    for (0..150) |_| {
+        const t = cpuTime();
+        demo.update(dt);
+        demo.stats = try demo.renderOffscreen(target);
+        demo.recordTime(cpuTime() - t);
+    }
+    demo.refreshHud();
+    demo.stats = try demo.renderOffscreen(target);
+    try ensureParent(init.io, path);
+    const path_z = try init.arena.allocator().allocSentinel(u8, path.len, 0);
+    @memcpy(path_z, path);
+    try target.writePng(init.gpa, path_z);
+    std.debug.print("Wrote {s}\n", .{path});
+}
+
+fn runVideo(init: std.process.Init, opts: Options, path: []const u8) !void {
+    _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen");
+    if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) return error.SdlInit;
+    defer sdl.SDL_Quit();
+    var device = try gpu.Device.init();
+    defer device.deinit();
+    std.debug.print("GPU: {s}\n", .{device.name()});
+    var target = try gpu.Offscreen.init(device, arena_w, arena_h);
+    defer target.deinit();
+    var demo = try Demo.init(init.gpa, init.io, device, opts.count, true);
+    defer demo.deinit();
+    const a = init.arena.allocator();
+    const full = try fullPath(a, path);
+    try ensureParent(init.io, path);
+    const frames: usize = @intFromFloat(opts.seconds * fps);
+    var encoder = try std.process.spawn(init.io, .{
+        .argv = &.{
+            "ffmpeg",                                       "-hide_banner",                                             "-loglevel",     "warning",    "-nostdin",                "-y",
+            "-f",                                           "rawvideo",                                                 "-pixel_format", "rgba",       "-video_size",             "1080x2160",
+            "-framerate",                                   "60",                                                       "-i",            "pipe:0",     "-filter_complex_threads", "2",
+            "-filter_complex",                              "[0:v]split=2[full][small];[small]scale=540:1080[discord]", "-map",          "[full]",     "-c:v",                    "libx264",
+            "-threads",                                     "4",                                                        "-preset",       "veryfast",   "-crf",                    "20",
+            "-pix_fmt",                                     "yuv420p",                                                  "-movflags",     "+faststart", "-g",                      "120",
+            try std.fmt.allocPrint(a, "file:{s}", .{full}), "-map",                                                     "[discord]",     "-c:v",       "libx264",                 "-threads",
+            "2",                                            "-preset",                                                  "veryfast",      "-crf",       "23",                      "-maxrate",
+            "1700k",                                        "-bufsize",                                                 "800k",          "-pix_fmt",   "yuv420p",                 "-movflags",
+            "+faststart",                                   try std.fmt.allocPrint(a, "file:{s}", .{path}),
+        },
+        .stdin = .pipe,
+        .stdout = .ignore,
+        .stderr = .inherit,
+    });
+    defer encoder.kill(init.io);
+    for (0..90) |_| {
+        demo.update(dt);
+        demo.stats = try demo.renderOffscreen(target);
+        demo.recordTime(0);
+        demo.hudTick();
+    }
+    const rgba = try init.gpa.alloc(u8, @as(usize, target.width) * target.height * 4);
+    defer init.gpa.free(rgba);
+    for (0..frames) |_| {
+        const t = cpuTime();
+        demo.update(dt);
+        demo.hudTick();
+        demo.stats = try demo.renderOffscreen(target);
+        demo.recordTime(cpuTime() - t);
+        try target.readRgba(rgba);
+        try encoder.stdin.?.writeStreamingAll(init.io, rgba);
+    }
+    try finishEncoder(init.io, &encoder);
+    const small = (try std.Io.Dir.cwd().statFile(init.io, path, .{})).size;
+    const large = (try std.Io.Dir.cwd().statFile(init.io, full, .{})).size;
+    std.debug.print("Wrote {s} ({d} bytes) and {s} ({d} bytes), {d} frames\n", .{ path, small, full, large, frames });
+    if (small >= 10_000_000) return error.DiscordCopyTooLarge;
+}
+
+var window_init: std.process.Init = undefined;
+var window_opts: Options = .{};
+
+const Window = struct {
+    pub const config: host.app.Config = .{ .title = "GabKit horde", .width = 450, .height = 900 };
+    demo: Demo = undefined,
+
+    pub fn init(w: *Window, ctx: *host.app.Context, _: [][*c]u8) !void {
+        w.demo = try Demo.init(window_init.gpa, window_init.io, ctx.device, window_opts.count, true);
+        w.demo.last_ns = sdl.SDL_GetTicksNS();
+    }
+
+    pub fn event(w: *Window, ctx: *host.app.Context, e: host.app.Event) !void {
+        switch (e) {
+            .back => ctx.stop = true,
+            .sdl => |ev| {
+                if (ev.type != sdl.SDL_EVENT_KEY_DOWN or ev.key.repeat) return;
+                if (ev.key.key == sdl.SDLK_ESCAPE) ctx.stop = true;
+                if (ev.key.key == sdl.SDLK_SPACE) {
+                    w.demo.paused = !w.demo.paused;
+                    w.demo.hud_timer = 10;
+                }
+                if (ev.key.key == sdl.SDLK_UP and w.demo.count < max_count) {
+                    w.demo.setCount(w.demo.count + 100);
+                    w.demo.hud_timer = 10;
+                }
+                if (ev.key.key == sdl.SDLK_DOWN and w.demo.count > 100) {
+                    w.demo.setCount(w.demo.count - 100);
+                    w.demo.hud_timer = 10;
+                }
+            },
+            else => {},
+        }
+    }
+
+    pub fn tick(_: *Window, _: *host.app.Context, _: f32) !void {}
+
+    pub fn frame(w: *Window, ctx: *host.app.Context, _: f32) !void {
+        const now = sdl.SDL_GetTicksNS();
+        const elapsed = @as(f32, @floatFromInt(now - w.demo.last_ns)) / 1e9;
+        w.demo.last_ns = now;
+        if (!w.demo.paused) {
+            w.demo.accum = @min(w.demo.accum + elapsed, 0.2);
+            var steps: usize = 0;
+            while (w.demo.accum >= dt and steps < 5) : (steps += 1) {
+                w.demo.update(dt);
+                w.demo.accum -= dt;
+            }
+        }
+        w.demo.hudTick();
+        const t = cpuTime();
+        w.demo.stats = w.demo.renderWindow(ctx) catch |err| {
+            if (err == error.SwapchainUnavailable) return;
+            return err;
+        };
+        w.demo.recordTime(cpuTime() - t);
+        w.demo.max_draws = @max(w.demo.max_draws, w.demo.stats.?.draws);
+        w.demo.max_quads = @max(w.demo.max_quads, w.demo.stats.?.quads);
+    }
+
+    pub fn quit(w: *Window, _: *host.app.Context) void {
+        w.demo.deinit();
+    }
+};
+
+pub fn main(init: std.process.Init) !void {
+    const a = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(a);
+    const usage =
+        "usage: zig build horde -- [--count N] [--check] [--shot FILE.png] [--video FILE.mp4 --seconds S]\n";
+    if (args.len == 2 and std.mem.eql(u8, args[1], "--help")) {
+        std.debug.print("{s}", .{usage});
+        return;
+    }
+    const opts = Options.parse(args[1..]) catch |err| {
+        std.debug.print("{s}", .{usage});
+        return err;
+    };
+    switch (opts.action) {
+        .check => runCheck(init, 1000) catch |err| {
+            std.debug.print("horde check: {s}\n", .{@errorName(err)});
+            return err;
+        },
+        .shot => |path| try runShot(init, opts, path),
+        .video => |path| try runVideo(init, opts, path),
+        .window => {
+            window_init = init;
+            window_opts = opts;
+            const argv = try a.allocSentinel([*c]u8, args.len, null);
+            for (args, argv) |arg, *ptr| ptr.* = @constCast(arg.ptr);
+            const rc = host.app.Callbacks(Window).run(@intCast(argv.len), argv.ptr);
+            if (rc != 0) return error.WindowFailed;
+        },
+    }
+}

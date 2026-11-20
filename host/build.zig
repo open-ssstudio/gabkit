@@ -1,4 +1,5 @@
 const std = @import("std");
+const gabkit_build = @import("gabkit");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -120,6 +121,48 @@ pub fn build(b: *std.Build) void {
     stress_run.addPassthruArgs();
     stress_run.stdio = .inherit;
     b.step("text-stress", "Run the UI text renderer stress sequence").dependOn(&stress_run.step);
+
+    const stb = b.lazyDependency("stb", .{}) orelse return;
+    const horde_gen = b.addExecutable(.{
+        .name = "horde-gen",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/horde-gen.zig"),
+            .target = b.graph.host,
+            .optimize = .debug,
+            .link_libc = true,
+        }),
+    });
+    horde_gen.root_module.addIncludePath(stb.path("."));
+    horde_gen.root_module.addCSourceFile(.{ .file = b.path("tools/horde-png.c"), .flags = &.{} });
+    const gen_run = b.addRunArtifact(horde_gen);
+    const art_dir = gen_run.addOutputDirectoryArg2("horde-art", .{});
+
+    const gabkit_dep = b.dependency("gabkit", .{ .target = target, .optimize = optimize });
+    const horde_set = gabkit_build.addSpriteSet(b, gabkit_dep, .{
+        .name = "horde",
+        .source = art_dir,
+        .premultiply = false,
+    });
+
+    const horde = executable(b, native, "horde", "tools/horde.zig");
+    horde.root_module.addImport("gk_rng", native.rng);
+    horde.root_module.addImport("gk_anim", gabkit_dep.module("gk_anim"));
+    horde.root_module.addImport("horde_set", horde_set.zig_module);
+    horde.root_module.addAnonymousImport("horde_blob", .{ .root_source_file = horde_set.blob });
+    horde.root_module.addAnonymousImport("horde_page_0", .{ .root_source_file = horde_set.pages[0] });
+    b.installArtifact(horde);
+    const horde_run = b.addRunArtifact(horde);
+    horde_run.addPassthruArgs();
+    horde_run.stdio = .inherit;
+    horde_run.setCwd(b.path(".."));
+    const horde_step = b.step("horde", "Run the animated horde demo");
+    horde_step.dependOn(&horde_run.step);
+
+    const horde_check = b.addRunArtifact(horde);
+    horde_check.addArg("--check");
+    horde_check.stdio = .inherit;
+    horde_check.setCwd(b.path(".."));
+    test_step.dependOn(&horde_check.step);
 
     const cross_optimize = b.option(std.builtin.OptimizeMode, "cross-optimize", "Mobile optimization") orelse .safe;
     const cross_strip = b.option(bool, "cross-strip", "Strip mobile binaries") orelse true;

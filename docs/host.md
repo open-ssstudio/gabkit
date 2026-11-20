@@ -612,6 +612,16 @@ rebuilds, patches, and scroll margin exits. `--parity DIR` writes matched CPU an
 and checks whole-pixel cases before reporting fractional pixel differences. See the
 [RTX 3060 and lavapipe measurements](paint-table-benchmark.md).
 
+`zig build horde` runs the animated horde: 400 enemies (Up/Down changes the count by 100, Space pauses)
+wandering a 1080 × 2160 arena, attacking a hero marker at the centre, flashing on hits and dying into an
+edge respawn. A build-time Zig program draws all frames into one atlas page (`tools/horde-gen.zig`); the
+demo sorts a preallocated entity array with `gk_anim.sortByY` and submits one world-sprite draw plus one
+solid draw, with a third draw for the text HUD. `--count N` changes the starting count, `--shot FILE.png`
+writes a frame, `--video FILE.mp4 --seconds S` records 60 fps and writes a 540 × 1080 Discord copy under
+10 MB plus a `-full.mp4`, and `--check` runs 1000 enemies offscreen for 300 frames and asserts zero
+allocation after warm-up, at most three draws, every clip played and an impact event. `zig build test`
+runs `--check`.
+
 ```sh
 zig build example -- <resss02.uib> <asset-base> <font-asset-root> [screenshot.png]
 zig build shot -- <resss02.uib> Forge 1080 2160 forge.png <font-asset-root> --assets <asset-base>
