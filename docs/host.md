@@ -40,7 +40,14 @@ suspension. SDL's Android backend owns surface and swapchain recovery. With
 leaves audio pause and resume to the game. The paused loop wakes roughly every 116 ms (SDL's 100 ms
 Android pump wait plus the shell's 16 ms delay). Handle
 `error.SwapchainUnavailable` by skipping presentation until a swapchain image is available. Creation, acquisition
-and submission failures return errors with details in `SDL_GetError()`. A failed GPU device ends the example.
+and submission failures return errors with details in `SDL_GetError()`. SDL 3.4 exposes neither the swapchain image count nor
+recreation, so `present` reports what it can observe. `Stats.swapchain_generation` steps when the
+acquired extent changes and after a failed or empty acquire. `Stats.swapchain_images_seen` counts the
+distinct swapchain textures acquired in the current generation. SDL's Vulkan backend returns one
+stable texture per image, so the count rises to the image count once each image has been presented.
+Metal reuses one texture, so it stays at 1. A recreation at the same size is invisible unless SDL
+returns new textures. A strict allocation gate can wait until the images-seen count has stopped
+rising within an unchanged generation. A failed GPU device ends the example.
 
 `ctx.metrics` holds window coordinates, drawable pixels, display scale and pixel density. Pass
 `ctx.metrics.apply(&tree)` to `ui.layout.ensure` for the screen's declared scaler and drawable-pixel

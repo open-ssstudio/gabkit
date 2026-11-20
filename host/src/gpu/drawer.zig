@@ -483,7 +483,62 @@ pub const Stats = struct {
     passes: usize = 1,
     vertex_upload_bytes: usize = 0,
     paint_upload_bytes: usize = 0,
+    /// Window presents only; see `SwapchainTracker`.
+    swapchain_generation: u32 = 0,
+    swapchain_images_seen: u32 = 0,
 };
+
+/// What the drawer can observe about the window swapchain through SDL 3.4, which exposes neither
+/// the image count nor recreation. The generation steps when the acquired extent changes and after
+/// a failed or empty acquire. Images seen counts distinct swapchain textures acquired in the current
+/// generation: SDL's Vulkan backend returns one stable texture per swapchain image, so it rises to
+/// the image count once each image has been presented; Metal reuses one texture, so it stays 1.
+/// A recreation at the same size is invisible unless SDL returns new textures.
+const SwapchainTracker = struct {
+    const capacity = 8;
+
+    generation: u32 = 0,
+    width: u32 = 0,
+    height: u32 = 0,
+    seen: [capacity]usize = @splat(0),
+    seen_len: u32 = 0,
+
+    fn reset(tracker: *SwapchainTracker) void {
+        tracker.generation +%= 1;
+        tracker.seen_len = 0;
+    }
+
+    fn acquired(tracker: *SwapchainTracker, texture: usize, width: u32, height: u32) void {
+        if (tracker.seen_len == 0 or width != tracker.width or height != tracker.height) {
+            if (tracker.seen_len != 0) tracker.reset();
+            tracker.width = width;
+            tracker.height = height;
+        }
+        for (tracker.seen[0..tracker.seen_len]) |known| if (known == texture) return;
+        if (tracker.seen_len == capacity) {
+            // More distinct textures than any swapchain has: SDL replaced them.
+            tracker.reset();
+        }
+        tracker.seen[tracker.seen_len] = texture;
+        tracker.seen_len += 1;
+    }
+};
+
+test "swapchain tracker counts images and steps on extent changes and failures" {
+    var tracker: SwapchainTracker = .{};
+    for ([_]usize{ 1, 2, 3, 1, 2, 3 }) |texture| tracker.acquired(texture, 720, 1600);
+    try std.testing.expectEqual(@as(u32, 0), tracker.generation);
+    try std.testing.expectEqual(@as(u32, 3), tracker.seen_len);
+    tracker.acquired(1, 1600, 720);
+    try std.testing.expectEqual(@as(u32, 1), tracker.generation);
+    try std.testing.expectEqual(@as(u32, 1), tracker.seen_len);
+    tracker.reset();
+    tracker.acquired(4, 1600, 720);
+    try std.testing.expectEqual(@as(u32, 2), tracker.generation);
+    try std.testing.expectEqual(@as(u32, 1), tracker.seen_len);
+    for (5..13) |texture| tracker.acquired(texture, 1600, 720);
+    try std.testing.expectEqual(@as(u32, 3), tracker.generation);
+}
 
 const DrawableSize = struct {
     const Pixels = packed struct(u64) { width: u32, height: u32 };
@@ -529,6 +584,7 @@ pub const Drawer = struct {
     logged_atlas_growth: bool = false,
     logged_upload_growth: bool = false,
     unfenced_submit: bool = false,
+    swapchain: SwapchainTracker = .{},
     slots: [slot_count]Slot = @splat(.{}),
     next_slot: usize = 0,
     index: ?*sdl.SDL_GPUBuffer = null,
@@ -1583,12 +1639,15 @@ pub const Drawer = struct {
         if (target.window) |window| {
             if (!sdl.SDL_WaitAndAcquireGPUSwapchainTexture(cmd, window, &output.texture, &output.width, &output.height)) {
                 _ = sdl.SDL_CancelGPUCommandBuffer(cmd);
+                drawer.swapchain.reset();
                 return error.SwapchainAcquire;
             }
             if (output.texture == null) {
                 _ = sdl.SDL_CancelGPUCommandBuffer(cmd);
+                drawer.swapchain.reset();
                 return error.SwapchainUnavailable;
             }
+            drawer.swapchain.acquired(@intFromPtr(output.texture), output.width, output.height);
             if (output.width != target.width or output.height != target.height) {
                 // Recover from a missed event without overwriting a newer size from the watch.
                 const before: DrawableSize.Pixels = .{ .width = target.width, .height = target.height };
@@ -1623,6 +1682,8 @@ pub const Drawer = struct {
             .passes = drawer.passes.items.len,
             .vertex_upload_bytes = vertex_bytes,
             .paint_upload_bytes = paints.len,
+            .swapchain_generation = if (target.window != null) drawer.swapchain.generation else 0,
+            .swapchain_images_seen = if (target.window != null) drawer.swapchain.seen_len else 0,
         };
     }
 
