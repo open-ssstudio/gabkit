@@ -27,6 +27,7 @@ const dep = b.dependency("gabkit", .{ .target = target, .optimize = optimize });
 const bulldog = gabkit.addSpriteSet(b, dep, .{
     .name = "bulldog",
     .source = b.path("assets/bulldog"),
+    .scale = 0.25,
 });
 game.addImport("bulldog", bulldog.zig_module);
 game.addAnonymousImport("bulldog_blob", .{ .root_source_file = bulldog.blob });
@@ -40,6 +41,18 @@ one individual page path and checks the bake produced exactly one page. Set an e
 multipage set, or set `.page_count = null` and package the returned `.directory` to support a changing
 count. With null, `.pages` is empty and the directory contains every output. The CLI discovers the count
 by default. Keep the output directory outside the input directory.
+
+Choose the bake scale by dividing the typical draw size in pixels by the untrimmed source size on
+the same axis. For example, bake a 256 px sprite normally drawn at 64 px with `--scale 0.25` or
+`.scale = 0.25` in the build helper. Either overrides `.scale` in the manifest. The default is 1
+and the valid range is `0 < scale <= 1`.
+
+Each source dimension rounds to the nearest pixel (ties round up), with a minimum of one. The baker
+area-averages in premultiplied RGBA over the untrimmed source, treating omitted sheet borders as
+transparent, then trims and deduplicates. Straight-alpha pages convert the averaged color back to
+straight RGBA. The rounded dimensions define the filter grid and the per-axis pivot transform, which
+keeps fractional pivot coordinates. Quads already use baked pixel dimensions. Use the draw-time
+`.scale` passed to `set.quad` for small size changes around the baked size.
 
 The baker trims alpha-zero borders. An entirely transparent image becomes one clear texel. Identical
 trimmed RGBA frames share a tile, including when their pivots and trim offsets differ. The baker sorts
@@ -59,6 +72,7 @@ The default manifest filename is `sprites.anim.zon`. Use `--manifest` or `.manif
 
 ```zig
 .{
+    .scale = 0.25,
     .default_pivot = .{ 0.5, 1.0 },
     .default_ms = 90,
     .pivots = .{.{ .frame = "attack_3.png", .pivot = .{ 0.4, 0.9 } }},
@@ -165,7 +179,7 @@ stable ascending `sortByY` helper use zero allocations and read no clock. Y sort
 caller-owned scratch index per input index and preserves ties.
 
 `quad` anchors the untrimmed source pivot at the requested point and positions the tight rectangle
-with its original trim offset. A horizontal flip mirrors the destination around the anchor and
+with its baked trim offset. A horizontal flip mirrors the destination around the anchor and
 returns a reversed source interval (right-edge X and negative width). Keep the source width signed
 when constructing `gpu.World.sprite` commands. Submit sprites in draw order. How many batches the
 drawer can make depends on page bindings and pipeline state in that order.

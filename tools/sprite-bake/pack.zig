@@ -82,15 +82,21 @@ const Bin = struct {
 pub const Options = struct { page_size: u16 = 2048, padding: u16 = 1, premultiply: bool = true };
 pub const Result = struct { regions: []anim.Region, images: []png.Image };
 
+pub fn validateScale(scale: f64) error{InvalidScale}!void {
+    if (!(scale > 0 and scale <= 1)) return error.InvalidScale;
+}
+
 /// All allocations belong to the bake arena.
-pub fn pack(a: Allocator, sources: []const Source, opts: Options) !Result {
+pub fn pack(a: Allocator, sources: []const Source, opts: Options, scale: f64) !Result {
+    try validateScale(scale);
     if (opts.page_size == 0 or opts.page_size > 4096 or opts.padding == 0 or @as(u32, opts.padding) * 2 >= opts.page_size)
         return error.InvalidPackingOptions;
     const regions = try a.alloc(anim.Region, sources.len);
     const tile_ids = try a.alloc(usize, sources.len);
     var tiles: std.ArrayList(Tile) = .empty;
     var by_pixels: std.StringHashMapUnmanaged(usize) = .empty;
-    for (sources, regions, tile_ids) |source, *region, *tile_id| {
+    for (sources, regions, tile_ids) |original, *region, *tile_id| {
+        const source = if (scale == 1) original else try downscale(a, original, scale, opts.premultiply);
         const trimmed = try trim(a, source.image);
         const image = trimmed.image;
         if (@as(u32, image.width) + 2 * @as(u32, opts.padding) > opts.page_size or
@@ -194,7 +200,7 @@ pub fn pack(a: Allocator, sources: []const Source, opts: Options) !Result {
             for (0..tile.rect.w) |x| {
                 const sx: usize = @min(x -| opts.padding, tile.image.width - 1);
                 var sample = tile.image.pixels[sy * tile.image.width + sx];
-                if (opts.premultiply) {
+                if (opts.premultiply and scale == 1) {
                     for (sample[0..3]) |*channel| channel.* = @intCast((@as(u16, channel.*) * sample[3] + 127) / 255);
                 }
                 pixels[tile.page][(@as(usize, tile.rect.y) + y) * page.width + tile.rect.x + x] = sample;
@@ -202,6 +208,68 @@ pub fn pack(a: Allocator, sources: []const Source, opts: Options) !Result {
         }
     }
     return .{ .regions = regions, .images = images };
+}
+
+fn scaledSize(size: u16, scale: f64) u16 {
+    return @max(1, @as(u16, @intFromFloat(@round(@as(f64, @floatFromInt(size)) * scale))));
+}
+
+fn scaledPivot(pivot: f32, old_size: u16, new_size: u16) f32 {
+    const numerator = @as(f64, pivot) * @as(f64, @floatFromInt(new_size));
+    return @floatCast(numerator / @as(f64, @floatFromInt(old_size)));
+}
+
+fn downscale(a: Allocator, src: Source, scale: f64, premultiply: bool) !Source {
+    const w: usize = scaledSize(src.source_w, scale);
+    const h: usize = scaledSize(src.source_h, scale);
+    const left: usize = src.trim_x;
+    const top: usize = src.trim_y;
+    const right = left + src.image.width;
+    const bottom = top + src.image.height;
+
+    // Filter on the full source grid, allocating only boxes that intersect the crop.
+    // In integer grid units, an input texel is w by h and an output texel is source_w by source_h.
+    const x0 = left * w / src.source_w;
+    const y0 = top * h / src.source_h;
+    const x1 = (right * w - 1) / src.source_w + 1;
+    const y1 = (bottom * h - 1) / src.source_h + 1;
+    const pixels = try a.alloc(png.Pixel, (x1 - x0) * (y1 - y0));
+    const area = @as(u64, src.source_w) * src.source_h;
+    for (y0..y1) |y| {
+        const start_y = @max(y * src.source_h, top * h);
+        const end_y = @min((y + 1) * src.source_h, bottom * h);
+        for (x0..x1) |x| {
+            const start_x = @max(x * src.source_w, left * w);
+            const end_x = @min((x + 1) * src.source_w, right * w);
+            var alpha: u64 = 0;
+            var rgb: [3]u64 = @splat(0);
+            for (start_y / h..(end_y - 1) / h + 1) |sy| {
+                const overlap_y = @min(end_y, (sy + 1) * h) - @max(start_y, sy * h);
+                for (start_x / w..(end_x - 1) / w + 1) |sx| {
+                    const overlap_x = @min(end_x, (sx + 1) * w) - @max(start_x, sx * w);
+                    const pixel = src.image.pixels[(sy - top) * src.image.width + sx - left];
+                    const weight = @as(u64, overlap_x) * overlap_y * pixel[3];
+                    alpha += weight;
+                    for (&rgb, pixel[0..3]) |*sum, channel| sum.* += weight * channel;
+                }
+            }
+            const out = &pixels[(y - y0) * (x1 - x0) + x - x0];
+            out.* = .{ 0, 0, 0, @intCast((alpha + area / 2) / area) };
+            if (out[3] != 0) {
+                const divisor = if (premultiply) area * 255 else alpha;
+                for (out[0..3], rgb) |*channel, sum| channel.* = @intCast((sum + divisor / 2) / divisor);
+            }
+        }
+    }
+    var dst = src;
+    dst.image = .{ .width = @intCast(x1 - x0), .height = @intCast(y1 - y0), .pixels = pixels };
+    dst.source_w = @intCast(w);
+    dst.source_h = @intCast(h);
+    dst.trim_x = @intCast(x0);
+    dst.trim_y = @intCast(y0);
+    dst.pivot_x = scaledPivot(src.pivot_x, src.source_w, dst.source_w);
+    dst.pivot_y = scaledPivot(src.pivot_y, src.source_h, dst.source_h);
+    return dst;
 }
 
 fn trim(a: Allocator, image: png.Image) !struct { x: u16, y: u16, image: png.Image } {

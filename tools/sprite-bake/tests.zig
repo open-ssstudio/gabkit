@@ -115,8 +115,8 @@ test "multipage MaxRects packing keeps padded rectangles disjoint and extrudes e
         };
     }
     const opts: pack.Options = .{ .page_size = 16, .padding = 2 };
-    const result = try pack.pack(a, &sources, opts);
-    const again = try pack.pack(a, &sources, opts);
+    const result = try pack.pack(a, &sources, opts, 1);
+    const again = try pack.pack(a, &sources, opts, 1);
     try testing.expect(result.images.len > 1);
     try testing.expectEqualDeep(result, again);
     for (result.regions, sources, 0..) |r, source, i| {
@@ -153,7 +153,7 @@ test "frames larger than 65535 pixels pack without u16 index overflow" {
         .pivot_x = 0,
         .pivot_y = 0,
     }};
-    const result = try pack.pack(a, &sources, .{ .page_size = 512, .padding = 1 });
+    const result = try pack.pack(a, &sources, .{ .page_size = 512, .padding = 1 }, 1);
     const r = result.regions[0];
     const page = result.images[r.page];
     try testing.expectEqual(pixels[pixels.len - 1], page.pixels[(@as(usize, r.y) + h - 1) * page.width + r.x + w - 1]);
@@ -243,18 +243,124 @@ test "all bake outputs are byte-deterministic across independent arenas" {
     const set: input.Result = .{
         .sources = &.{.{
             .name = "red",
-            .image = .{ .width = 1, .height = 1, .pixels = &.{.{ 255, 0, 0, 127 }} },
-            .source_w = 1,
+            .image = .{ .width = 2, .height = 1, .pixels = &.{ .{ 255, 0, 0, 127 }, .{ 0, 255, 0, 192 } } },
+            .source_w = 2,
             .source_h = 1,
             .pivot_x = 0.5,
             .pivot_y = 1,
         }},
         .clips = &.{.{ .name = "blink", .frames = &.{0} }},
         .default_ms = 50,
+        .scale = 0.5,
     };
     const lhs = try bake.bake(first.allocator(), set, .{});
     const rhs = try bake.bake(second.allocator(), set, .{});
     try testing.expectEqualDeep(lhs, rhs);
+}
+
+test "box filter weights fractional overlaps on both axes" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const result = try pack.pack(arena.allocator(), &.{.{
+        .name = "pattern",
+        .image = .{ .width = 3, .height = 3, .pixels = &.{
+            .{ 0, 0, 0, 255 },  .{ 90, 0, 0, 255 },  .{ 210, 0, 0, 255 },
+            .{ 60, 0, 0, 255 }, .{ 150, 0, 0, 255 }, .{ 255, 0, 0, 255 },
+            .{ 0, 0, 0, 255 },  .{ 0, 0, 0, 255 },   .{ 0, 0, 0, 255 },
+        } },
+        .source_w = 3,
+        .source_h = 3,
+        .pivot_x = 1,
+        .pivot_y = 3,
+    }}, .{}, 0.5);
+    const r = result.regions[0];
+    try testing.expectEqual(@as(u16, 2), r.w);
+    try testing.expectEqual(@as(u16, 2), r.h);
+    try testing.expectEqual(@as(f32, 2.0 / 3.0), r.pivot_x);
+    try testing.expectEqual(@as(f32, 2), r.pivot_y);
+    const page = result.images[r.page];
+    const top = @as(usize, r.y) * page.width + r.x;
+    try testing.expectEqualSlices(png.Pixel, &.{ .{ 50, 0, 0, 255 }, .{ 187, 0, 0, 255 } }, page.pixels[top..][0..r.w]);
+    try testing.expectEqualSlices(png.Pixel, &.{ .{ 30, 0, 0, 255 }, .{ 73, 0, 0, 255 } }, page.pixels[top + page.width ..][0..r.w]);
+}
+
+test "downscale filters premultiplied edges and deduplicates after filtering and trimming" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const red: png.Pixel = .{ 255, 0, 0, 255 };
+    const clear_blue: png.Pixel = .{ 0, 0, 255, 0 };
+    const clear: png.Pixel = @splat(0);
+    const sources: [2]pack.Source = .{
+        .{
+            .name = "full",
+            .image = .{ .width = 4, .height = 1, .pixels = &.{ clear, clear, red, clear_blue } },
+            .source_w = 4,
+            .source_h = 1,
+            .pivot_x = 2.5,
+            .pivot_y = 1,
+        },
+        .{
+            .name = "crop",
+            .image = .{ .width = 1, .height = 1, .pixels = &.{red} },
+            .source_w = 4,
+            .source_h = 1,
+            .trim_x = 1,
+            .pivot_x = 2.5,
+            .pivot_y = 1,
+        },
+    };
+    for ([_]bool{ true, false }) |premultiply| {
+        const result = try pack.pack(arena.allocator(), &sources, .{ .premultiply = premultiply }, 0.5);
+        const full, const crop = result.regions[0..2].*;
+        try testing.expectEqual(@as(u16, 1), full.trim_x);
+        try testing.expectEqual(@as(u16, 0), crop.trim_x);
+        try testing.expectEqual(@as(u16, 2), full.source_w);
+        try testing.expectEqual(@as(u16, 1), full.source_h);
+        try testing.expectEqual(@as(f32, 1.25), full.pivot_x);
+        try testing.expectEqual(full.page, crop.page);
+        try testing.expectEqual(full.x, crop.x);
+        try testing.expectEqual(full.y, crop.y);
+        const page = result.images[full.page];
+        try testing.expectEqual(@as(png.Pixel, .{ if (premultiply) 128 else 255, 0, 0, 128 }), page.pixels[@as(usize, full.y) * page.width + full.x]);
+    }
+}
+
+test "scale rejects values outside (0, 1] and nonfinite values" {
+    for ([_]f64{ 0, -0.5, 1.0001, std.math.inf(f64), std.math.nan(f64) }) |invalid| {
+        try testing.expectError(error.InvalidScale, pack.validateScale(invalid));
+        try testing.expectError(error.InvalidScale, input.load(testing.allocator, testing.io, .cwd(), .{ .scale = invalid }));
+    }
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const io = testing.io;
+    var dir = testing.tmpDir(.{});
+    defer dir.cleanup();
+    diagnostics.expected_test_error = true;
+    defer diagnostics.expected_test_error = false;
+    try dir.dir.writeFile(io, .{ .sub_path = "sprites.anim.zon", .data = ".{ .scale = 0.0 }" });
+    try testing.expectError(error.InvalidScale, input.load(arena.allocator(), io, dir.dir, .{ .scale = 1 }));
+}
+
+test "scaled Caelus and Aseprite sheets preserve crop geometry and authored pivots" {
+    const caelus = try load("caelus_scaled_blob");
+    const aseprite = try load("aseprite_scaled_blob");
+    for ([_]anim.SpriteSet{ caelus, aseprite }) |set| {
+        const r = set.regions[0];
+        try testing.expectEqual(@as(u16, 5), r.source_w);
+        try testing.expectEqual(@as(u16, 3), r.source_h);
+        try testing.expectEqual(@as(u16, 1), r.trim_x);
+        try testing.expectEqual(@as(u16, 0), r.trim_y);
+        try testing.expectEqual(@as(u16, 2), r.w);
+        try testing.expectEqual(@as(u16, 2), r.h);
+    }
+    try testing.expectEqual(@as(f32, 3.75), caelus.regions[0].pivot_x);
+    try testing.expectEqual(@as(f32, 2.25), caelus.regions[0].pivot_y);
+    try testing.expectEqual(@as(f32, 20.0 / 9.0), aseprite.regions[0].pivot_x);
+    try testing.expectEqual(@as(f32, 2), aseprite.regions[0].pivot_y);
+    const image = try png.decode(testing.allocator, @embedFile("aseprite_scaled_page"));
+    defer testing.allocator.free(image.pixels);
+    const r = aseprite.regions[0];
+    try testing.expectEqual(png.Pixel{ 20, 71, 0, 92 }, image.pixels[@as(usize, r.y) * image.width + r.x]);
 }
 
 test "Apple CgBI PNG is rejected before decoding as straight RGBA" {

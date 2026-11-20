@@ -9,6 +9,7 @@ const usage =
     \\  --descriptor FILE.json             --image FILE.png
     \\  --page-size PIXELS                  --page-count COUNT
     \\  --padding PIXELS                   --straight
+    \\  --scale FACTOR                     (0 < FACTOR <= 1)
     \\
 ;
 
@@ -62,6 +63,8 @@ fn run(a: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !void {
             pack_options.padding = try std.fmt.parseInt(u16, value, 10);
         } else if (std.mem.eql(u8, arg, "--page-count")) {
             page_count = try std.fmt.parseInt(usize, value, 10);
+        } else if (std.mem.eql(u8, arg, "--scale")) {
+            import_options.scale = std.fmt.parseFloat(f64, value) catch return error.InvalidScale;
         } else return error.Usage;
     }
 

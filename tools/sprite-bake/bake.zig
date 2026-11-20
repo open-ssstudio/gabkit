@@ -51,7 +51,7 @@ const Names = struct {
 };
 
 pub fn bake(a: Allocator, set: input.Result, options: pack.Options) !Files {
-    const packed_set = try pack.pack(a, set.sources, options);
+    const packed_set = try pack.pack(a, set.sources, options, set.scale);
     const pages = try a.alloc(anim.Page, packed_set.images.len);
     for (pages, packed_set.images) |*page, image| {
         page.* = .{ .width = image.width, .height = image.height, .alpha = @backingInt(if (options.premultiply) anim.Alpha.premultiplied else anim.Alpha.straight) };

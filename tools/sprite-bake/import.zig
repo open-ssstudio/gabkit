@@ -23,6 +23,7 @@ const AuthorClip = struct {
     events: []const AuthorEvent = &.{},
 };
 const Manifest = struct {
+    scale: ?f64 = null,
     default_pivot: ?Point = null,
     default_ms: ?u32 = null,
     pivots: []const FramePivot = &.{},
@@ -38,13 +39,19 @@ pub const Clip = struct {
     events: []const AuthorEvent = &.{},
 };
 
-pub const Result = struct { sources: []const pack.Source, clips: []const Clip, default_ms: ?u32 };
+pub const Result = struct {
+    sources: []const pack.Source,
+    clips: []const Clip,
+    default_ms: ?u32,
+    scale: f64 = 1,
+};
 
 pub const Options = struct {
     format: Format = .png,
     manifest: ?[]const u8 = null,
     descriptor: []const u8 = "sheet.json",
     image: ?[]const u8 = null,
+    scale: ?f64 = null,
 };
 
 const JsonFrame = struct {
@@ -99,6 +106,7 @@ fn validFile(path: []const u8) bool {
 }
 
 pub fn load(a: Allocator, io: Io, dir: Io.Dir, opts: Options) !Result {
+    if (opts.scale) |scale| try pack.validateScale(scale);
     const ctx: Context = .{ .a = a, .io = io, .dir = dir };
     const manifest_path = opts.manifest orelse "sprites.anim.zon";
     const manifest = readManifest(ctx, manifest_path) catch |err| blk: {
@@ -107,6 +115,12 @@ pub fn load(a: Allocator, io: Io, dir: Io.Dir, opts: Options) !Result {
         if (err != error.ParseZon) diagnostics.err("manifest '{s}': {s}", .{ manifest_path, @errorName(err) });
         return err;
     };
+    if (manifest.scale) |scale| {
+        pack.validateScale(scale) catch |err| {
+            diagnostics.err("manifest '{s}': scale must be greater than 0 and at most 1", .{manifest_path});
+            return err;
+        };
+    }
     const default_pivot = manifest.default_pivot orelse Point{ 0.5, 1 };
     var sources: std.ArrayList(pack.Source) = .empty;
     var clips: std.ArrayList(Clip) = .empty;
@@ -144,7 +158,12 @@ pub fn load(a: Allocator, io: Io, dir: Io.Dir, opts: Options) !Result {
         }
     }
     if (clips.items.len == 0) return error.NoClips;
-    return .{ .sources = sources.items, .clips = clips.items, .default_ms = manifest.default_ms };
+    return .{
+        .sources = sources.items,
+        .clips = clips.items,
+        .default_ms = manifest.default_ms,
+        .scale = opts.scale orelse manifest.scale orelse 1,
+    };
 }
 
 fn readManifest(ctx: Context, path: []const u8) !Manifest {

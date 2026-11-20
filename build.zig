@@ -320,6 +320,8 @@ pub const SpriteSetOptions = struct {
     page_size: u16 = 2048,
     padding: u16 = 1,
     premultiply: bool = true,
+    /// Bake at this fraction of source size. Null uses the manifest or 1.
+    scale: ?f64 = null,
     /// Declares the exact number of individually addressable output paths. Null
     /// allows any count and leaves the pages accessed via the output directory.
     page_count: ?usize = 1,
@@ -351,6 +353,7 @@ fn runSpriteBake(b: *std.Build, baker: std.Build.LazyPath, anim: *std.Build.Modu
         "--padding",    b.fmt("{d}", .{options.padding}),
     });
     if (options.manifest) |manifest| run.addArgs(&.{ "--manifest", manifest });
+    if (options.scale) |scale| run.addArgs(&.{ "--scale", b.fmt("{e}", .{scale}) });
     if (!options.premultiply) run.addArg("--straight");
     if (options.image) |image| run.addArgs(&.{ "--image", image });
     if (options.page_count) |count| run.addArgs(&.{ "--page-count", b.fmt("{d}", .{count}) });
@@ -393,22 +396,31 @@ fn addSpriteBakeTests(b: *std.Build, stb: *std.Build.Dependency, baker: std.Buil
     multipage.page_size = 5;
     multipage.page_count = 2;
     const pages = runSpriteBake(b, baker, anim, multipage);
-    const caelus = runSpriteBake(b, baker, anim, .{
+    var caelus_options: SpriteSetOptions = .{
         .name = "caelus",
         .source = inputs.path(b, "caelus"),
         .format = .caelus,
         .premultiply = false,
-    });
-    const aseprite = runSpriteBake(b, baker, anim, .{
+        .scale = 1,
+    };
+    const caelus = runSpriteBake(b, baker, anim, caelus_options);
+    caelus_options.scale = null;
+    const caelus_scaled = runSpriteBake(b, baker, anim, caelus_options);
+    var aseprite_options: SpriteSetOptions = .{
         .name = "aseprite",
         .source = inputs.path(b, "aseprite"),
         .format = .aseprite,
-    });
+    };
+    const aseprite = runSpriteBake(b, baker, anim, aseprite_options);
+    aseprite_options.scale = 0.5;
+    const aseprite_scaled = runSpriteBake(b, baker, anim, aseprite_options);
     const test_mod = spriteBakeModule(b, stb, anim, "tests.zig");
     for ([_]struct { name: []const u8, set: BakedSpriteSet }{
         .{ .name = "example", .set = baked },
         .{ .name = "caelus", .set = caelus },
         .{ .name = "aseprite", .set = aseprite },
+        .{ .name = "caelus_scaled", .set = caelus_scaled },
+        .{ .name = "aseprite_scaled", .set = aseprite_scaled },
     }) |fixture| {
         test_mod.addAnonymousImport(b.fmt("{s}_blob", .{fixture.name}), .{ .root_source_file = fixture.set.blob });
         test_mod.addAnonymousImport(b.fmt("{s}_page", .{fixture.name}), .{ .root_source_file = fixture.set.pages[0] });
