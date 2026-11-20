@@ -44,6 +44,13 @@ pub const Request = struct {
     shrink: ?Shrink = null,
     /// Allow this request to use a layout slot reserved for changing labels.
     use_reserved_layout: bool = false,
+    /// Select a class explicitly or by the node's configured storage budget.
+    reserve_layout: ?ReserveLayout = null,
+};
+
+pub const ReserveLayout = union(enum) {
+    storage_bytes: usize,
+    class: usize,
 };
 
 pub const Shrink = struct {

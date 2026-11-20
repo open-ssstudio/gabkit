@@ -813,10 +813,10 @@ test "reserved atlas evicts unpinned LRU entries and grows when all entries are 
     try t.expectEqual(allocations, counts.allocations);
     try t.expectEqual(0, engine.stats().atlas_over_budget);
 
-    const reserved_head = engine.free_reserved_layout;
+    const reserved_head = engine.reserve_classes.items[0].head;
     const cd = try engine.layout(&.{ .style = style, .text = "CD", .max_width = null });
     defer engine.release(cd.id);
-    try t.expectEqual(reserved_head, engine.free_reserved_layout);
+    try t.expectEqual(reserved_head, engine.reserve_classes.items[0].head);
     try t.expectEqual(2, engine.glyphs(cd.id).len);
     try t.expectEqual(3, engine.atlas.lookup.count());
     try t.expectEqual(1, engine.stats().atlas_over_budget);
@@ -849,4 +849,74 @@ test "ellipsized text at the reserve bound reuses the layout and shaping scratch
     try t.expectEqual(0, native.calls);
     try t.expectEqual(allocations, counts.allocations);
     try t.expectEqual(bytes, counts.allocated_bytes);
+}
+
+test "reserved classes stay isolated when a class runs out of slots" {
+    var engine = try text.Engine.init(t.allocator, .failing, .{ .atlas = .{ .page_size = 256 } });
+    defer engine.deinit();
+    const style = try engine.addStyle(.{ .name = "body", .size = 16, .mode = .bitmap, .fonts = text.bundled_fonts });
+    try engine.reserveText(.{
+        .classes = &.{
+            .{ .max_text_bytes = 400, .max_glyphs = 400, .max_lines = 6, .layouts = 1 },
+            .{ .max_text_bytes = 40, .max_glyphs = 40, .max_lines = 1, .layouts = 1 },
+        },
+        .atlas_entries = 16,
+    });
+    try engine.prewarm(style, &.{ "abc", &(@as([401]u8, @splat('a'))) });
+    try t.expectEqual(0, engine.stats().reserve_misses);
+    var req: text.api.Request = .{ .style = style, .text = "abc", .max_width = null, .reserve_layout = .{ .storage_bytes = 40 } };
+    const small = try engine.layout(&req);
+    try t.expect(engine.isReserved(small.id));
+    const exhausted = try engine.layout(&req);
+    defer engine.release(exhausted.id);
+    try t.expect(!engine.isReserved(exhausted.id));
+    try t.expectEqual(1, engine.stats().reserve_misses);
+
+    req.reserve_layout = .{ .class = 0 };
+    const large = try engine.layout(&req);
+    try t.expect(engine.isReserved(large.id));
+
+    engine.release(small.id);
+    req.reserve_layout = .{ .storage_bytes = 40 };
+    const reused = try engine.layout(&req);
+    defer engine.release(reused.id);
+    try t.expect(engine.isReserved(reused.id));
+    try t.expect(!engine.isReserved(small.id));
+    try t.expectEqual(1, engine.stats().reserve_misses);
+
+    // Simulate a shaping pass that exceeds the shared scratch budget while the slot still fits.
+    engine.shaped.deinit(engine.a);
+    engine.shaped = .empty;
+    req.reserve_layout = .{ .class = 0 };
+    engine.release(large.id);
+    const grew_scratch = try engine.layout(&req);
+    defer engine.release(grew_scratch.id);
+    try t.expect(engine.isReserved(grew_scratch.id));
+    try t.expectEqual(2, engine.stats().reserve_misses);
+}
+
+test "text reserve size classes reduce live memory for mixed label budgets" {
+    const small: text.Engine.LayoutClass = .{ .max_text_bytes = 40, .max_glyphs = 40, .max_lines = 1, .layouts = 300 };
+    const large: text.Engine.LayoutClass = .{ .max_text_bytes = 400, .max_glyphs = 400, .max_lines = 6, .layouts = 8 };
+    const measure = struct {
+        fn reserve(cap: text.Engine.TextCapacity) !usize {
+            var counts = t.FailingAllocator.init(t.allocator, .{});
+            var engine = try text.Engine.init(counts.allocator(), .failing, .{});
+            defer engine.deinit();
+            _ = try engine.addStyle(.{ .name = "body", .size = 16, .mode = .bitmap, .fonts = text.bundled_fonts });
+            const before = counts.allocated_bytes - counts.freed_bytes;
+            try engine.reserveText(cap);
+            return counts.allocated_bytes - counts.freed_bytes - before;
+        }
+    }.reserve;
+    const mixed = try measure(.{ .classes = &.{ small, large }, .atlas_entries = 513 });
+    const uniform = try measure(.{
+        .max_text_bytes = large.max_text_bytes,
+        .max_glyphs = large.max_glyphs,
+        .max_lines = large.max_lines,
+        .layouts = small.layouts + large.layouts,
+        .atlas_entries = 513,
+    });
+    std.debug.print("308-layout text reserve: {d} bytes with size classes, {d} bytes with one class\n", .{ mixed, uniform });
+    try t.expect(mixed * 2 < uniform);
 }

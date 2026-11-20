@@ -350,8 +350,10 @@ One engine for all text, every script, English included. The U3 [text implementa
   `node.reserveText(storage_bytes, argument_bytes)` on each changing label. Budget
   the largest UTF-8 string, localization key, or encoded rich record stored by that node. Reserve
   nodes that can reflow when nearby text changes as well. Pass zero storage bytes if the node's
-  string is fixed. A pooled component slot keeps its text reserve when reused. Use
-  `rich_wire.encodedSize` to size a representative rich record. Pass the total argument bytes for
+  string is fixed. With size classes, the storage byte budget selects the smallest matching class.
+  Use `node.reserveTextInClass(storage_bytes, argument_bytes, class_index)` to select by the shaped
+  text budget when it differs from the storage budget. A pooled component slot keeps its text
+  reserve when reused. Use `rich_wire.encodedSize` to size a representative rich record. Pass the total argument bytes for
   `setTextArgs`, or null for labels without arguments. For runtime rich text and template substitution,
   reserve shared encoding, decoding and substitution buffers with
   `screen.reserveRichText(wire_bytes, rich_capacity)`. Include the rich table counts and the

@@ -31,3 +31,58 @@ test "desktop packaged assets resolve a fixture and validate paths and capacity"
         try std.testing.expectError(error.InvalidPath, assets.readInto(invalid, &buf));
     }
 }
+
+test "desktop asset reads on four workers and the app thread" {
+    if (builtin.abi.isAndroid()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const root = try std.Io.Dir.cwd().realPathFileAlloc(io, "tests/consumer/assets", a);
+    defer a.free(root);
+    try assets.init(root);
+    defer assets.deinit();
+
+    const Reader = struct {
+        result: anyerror!void = {},
+        ready: std.Io.Event = .unset,
+        start: *std.Io.Event,
+        io: std.Io,
+
+        fn run(reader: *@This()) void {
+            reader.ready.set(reader.io);
+            reader.start.waitUncancelable(reader.io);
+            reader.result = check();
+        }
+
+        fn check() !void {
+            const path = "fixture/message.txt";
+            const expected = @embedFile("consumer/assets/fixture/message.txt");
+            for (0..1000) |_| {
+                var buf: [expected.len]u8 = undefined;
+                try std.testing.expectEqual(expected.len, try assets.readInto(path, &buf));
+                try std.testing.expectEqualSlices(u8, expected, &buf);
+                var storage: [expected.len]u8 = undefined;
+                var allocator = std.heap.FixedBufferAllocator.init(&storage);
+                const copy = try assets.read(allocator.allocator(), path);
+                try std.testing.expectEqualSlices(u8, expected, copy);
+                try std.testing.expectEqual(expected.len, try assets.size(path));
+                try std.testing.expect(assets.exists(path));
+            }
+        }
+    };
+    var start: std.Io.Event = .unset;
+    var readers: [4]Reader = @splat(.{ .start = &start, .io = io });
+    var threads: [readers.len]std.Thread = undefined;
+    var spawned: usize = 0;
+    {
+        defer for (threads[0..spawned]) |thread| thread.join();
+        errdefer start.set(io);
+        for (&readers, &threads) |*reader, *thread| {
+            thread.* = try std.Thread.spawn(.{}, Reader.run, .{reader});
+            spawned += 1;
+        }
+        for (&readers) |*reader| reader.ready.waitUncancelable(io);
+        start.set(io);
+        try Reader.check();
+    }
+    for (readers) |reader| try reader.result;
+}
