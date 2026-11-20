@@ -11,7 +11,12 @@ const horde_set = @import("horde_set");
 
 const blob_file = @embedFile("horde_blob");
 const blob: [blob_file.len:0]u8 align(4) = blob_file.*;
-const page_png = @embedFile("horde_page_0");
+const page_count = @import("horde_options").page_count;
+const page_pngs: [page_count][]const u8 = pages: {
+    var pages: [page_count][]const u8 = undefined;
+    for (&pages, 0..) |*png, i| png.* = @embedFile(std.fmt.comptimePrint("horde_page_{d}", .{i}));
+    break :pages pages;
+};
 
 const arena_w: f32 = 1080;
 const arena_h: f32 = 2160;
@@ -83,6 +88,7 @@ const View = struct {
     ox: f32,
     oy: f32,
 };
+const offscreen_view: View = .{ .scale = 1, .ox = 0, .oy = 0 };
 
 const Options = struct {
     action: union(enum) {
@@ -201,7 +207,7 @@ const Demo = struct {
     io: std.Io,
     drawer: gpu.Drawer,
     set: anim.SpriteSet,
-    page: gpu.Texture,
+    atlas: gpu.Texture,
     ents: []Entity,
     count: usize,
     rng: Rng,
@@ -235,7 +241,7 @@ const Demo = struct {
             .io = io,
             .drawer = undefined,
             .set = undefined,
-            .page = undefined,
+            .atlas = undefined,
             .ents = &.{},
             .count = 0,
             .rng = Rng.init(0x484f524445),
@@ -248,8 +254,8 @@ const Demo = struct {
         d.set = try anim.SpriteSet.load(&blob);
         d.drawer = try gpu.Drawer.init(a, device, .{ .linear = true });
         errdefer d.drawer.deinit();
-        d.page = try d.drawer.loadImage(page_png, .{});
-        errdefer d.drawer.releaseTexture(d.page);
+        d.atlas = try d.drawer.loadSpriteSet(d.set, &page_pngs, .{});
+        errdefer d.drawer.releaseTexture(d.atlas);
         d.ents = try a.alloc(Entity, max_count);
         errdefer a.free(d.ents);
         d.world = try a.alloc(gpu.World, max_count * 2 + 64);
@@ -273,7 +279,7 @@ const Demo = struct {
 
     fn deinit(d: *Demo) void {
         if (d.hud) |*h| h.deinit();
-        d.drawer.releaseTexture(d.page);
+        d.drawer.releaseTexture(d.atlas);
         d.drawer.deinit();
         d.a.free(d.events);
         d.a.free(d.scratch);
@@ -474,7 +480,7 @@ const Demo = struct {
                 .y = view.oy + (e.y + 2) * view.scale,
                 .scale = e.scale * view.scale,
             });
-            d.world[n] = .{ .sprite = .{ .texture = d.page, .src = toRect(q.src), .dst = toRect(q.dst), .tint = white, .blend = .premultiplied_alpha } };
+            d.world[n] = .{ .sprite = .{ .texture = d.atlas, .layer = q.page, .src = toRect(q.src), .dst = toRect(q.dst), .tint = white, .blend = .premultiplied_alpha } };
             n += 1;
         }
 
@@ -515,7 +521,8 @@ const Demo = struct {
                 .flip_x = flip,
             });
             d.world[n] = .{ .sprite = .{
-                .texture = d.page,
+                .texture = d.atlas,
+                .layer = q.page,
                 .src = toRect(q.src),
                 .dst = toRect(q.dst),
                 .tint = white,
@@ -559,9 +566,9 @@ const Demo = struct {
         }
     }
 
-    fn renderOffscreen(d: *Demo, target: gpu.Offscreen, with_hud: bool) !gpu.Stats {
+    fn renderOffscreen(d: *Demo, target: gpu.Offscreen, world: []const gpu.World, with_hud: bool) !gpu.Stats {
         var layers: [2]gpu.Layer = undefined;
-        layers[0] = .{ .world = d.buildWorld(.{ .scale = 1, .ox = 0, .oy = 0 }) };
+        layers[0] = .{ .world = world };
         var count: usize = 1;
         var text: ?gpu.Text = null;
         var hf: ui.Frame = undefined;
@@ -658,12 +665,13 @@ fn runCheck(init: std.process.Init, count: usize) !void {
     defer target.deinit();
     var demo = try Demo.init(a, init.io, device, count, true, false);
     defer demo.deinit();
+    if (demo.set.pages.len < 3) return error.ExpectedMultiplePages;
     for (0..30) |_| try demo.update(dt);
     for (0..150) |i| {
         // Distinct labels warm the text layout cache past its first growth.
         demo.recordTime((i + 1) * 100_000);
         demo.refreshHud();
-        _ = try demo.renderOffscreen(target, true);
+        _ = try demo.renderOffscreen(target, demo.buildWorld(offscreen_view), true);
         try demo.update(dt);
     }
     demo.played_mask = 0;
@@ -671,12 +679,17 @@ fn runCheck(init: std.process.Init, count: usize) !void {
     const baseline = counter.allocated_bytes;
     const start = cpuTime();
     var samples: [300]u64 = undefined;
+    var seen_layers: std.StaticBitSet(page_count) = .empty;
     for (&samples) |*sample| {
         const t = cpuTime();
         try demo.update(dt);
         demo.refreshHud();
-        const stats = try demo.renderOffscreen(target, true);
+        const commands = demo.buildWorld(offscreen_view);
+        const stats = try demo.renderOffscreen(target, commands, true);
         sample.* = cpuTime() - t;
+        for (commands) |command| {
+            if (command == .sprite) seen_layers.set(command.sprite.layer);
+        }
         demo.recordTime(sample.*);
         demo.max_draws = @max(demo.max_draws, stats.draws);
         demo.max_quads = @max(demo.max_quads, stats.quads);
@@ -685,17 +698,17 @@ fn runCheck(init: std.process.Init, count: usize) !void {
     const allocated = counter.allocated_bytes - baseline;
     std.mem.sort(u64, &samples, {}, std.sort.asc(u64));
     const median = samples[(samples.len - 1) / 2];
-    const world = try demo.renderOffscreen(target, false);
+    const world = try demo.renderOffscreen(target, demo.buildWorld(offscreen_view), false);
     const clips: u32 = (1 << (std.enums.values(horde_set.Clip).len)) - 1;
     if (allocated != 0) return error.FrameAllocated;
     if (world.draws != 2) return error.WorldDraws;
     if (demo.max_draws > 3) return error.TooManyDraws;
     if (demo.played_mask != clips) return error.MissingClip;
     if (demo.impacts == 0) return error.NoImpact;
-    if (demo.set.pages.len != 1) return error.MultiplePages;
+    if (seen_layers.count() != demo.set.pages.len) return error.MissingPage;
     std.debug.print(
-        "horde check: 300 frames, {d} enemies, {d} world draws, {d} draws max, {d} quads max, {d:.2} ms median CPU, {d:.2} ms total/frame, {d} allocation bytes, {d}/12 clips, {d} impacts\n",
-        .{ demo.count, world.draws, demo.max_draws, demo.max_quads, @as(f64, @floatFromInt(median)) / 1e6, @as(f64, @floatFromInt(total)) / 1e6 / 300, allocated, @popCount(demo.played_mask), demo.impacts },
+        "horde check: 300 frames, {d} enemies, {d} atlas pages, {d} world draws, {d} draws max, {d} quads max, {d:.2} ms median CPU, {d:.2} ms total/frame, {d} allocation bytes, {d}/12 clips, {d} impacts\n",
+        .{ demo.count, seen_layers.count(), world.draws, demo.max_draws, demo.max_quads, @as(f64, @floatFromInt(median)) / 1e6, @as(f64, @floatFromInt(total)) / 1e6 / 300, allocated, @popCount(demo.played_mask), demo.impacts },
     );
 }
 
@@ -713,11 +726,11 @@ fn runShot(init: std.process.Init, opts: Options, path: []const u8) !void {
     for (0..150) |_| {
         const t = cpuTime();
         try demo.update(dt);
-        demo.stats = try demo.renderOffscreen(target, true);
+        demo.stats = try demo.renderOffscreen(target, demo.buildWorld(offscreen_view), true);
         demo.recordTime(cpuTime() - t);
     }
     demo.refreshHud();
-    demo.stats = try demo.renderOffscreen(target, true);
+    demo.stats = try demo.renderOffscreen(target, demo.buildWorld(offscreen_view), true);
     try ensureParent(init.io, path);
     const path_z = try init.arena.allocator().allocSentinel(u8, path.len, 0);
     @memcpy(path_z, path);
@@ -760,7 +773,7 @@ fn runVideo(init: std.process.Init, opts: Options, path: []const u8) !void {
     defer encoder.kill(init.io);
     for (0..90) |_| {
         try demo.update(dt);
-        demo.stats = try demo.renderOffscreen(target, true);
+        demo.stats = try demo.renderOffscreen(target, demo.buildWorld(offscreen_view), true);
         demo.recordTime(0);
         demo.hudTick();
     }
@@ -770,7 +783,7 @@ fn runVideo(init: std.process.Init, opts: Options, path: []const u8) !void {
         const t = cpuTime();
         try demo.update(dt);
         demo.hudTick();
-        demo.stats = try demo.renderOffscreen(target, true);
+        demo.stats = try demo.renderOffscreen(target, demo.buildWorld(offscreen_view), true);
         demo.recordTime(cpuTime() - t);
         try target.readRgba(rgba);
         try encoder.stdin.?.writeStreamingAll(init.io, rgba);

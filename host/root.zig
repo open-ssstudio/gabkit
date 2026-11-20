@@ -15,6 +15,8 @@ pub const shaders = struct {
     pub const vertex = .{ @embedFile("shaders/quad.vert.spv"), @embedFile("shaders/quad.vert.msl") };
     pub const sprite_straight = .{ @embedFile("shaders/sprite-straight.frag.spv"), @embedFile("shaders/sprite-straight.frag.msl") };
     pub const sprite = .{ @embedFile("shaders/sprite.frag.spv"), @embedFile("shaders/sprite.frag.msl") };
+    pub const sprite_array = .{ @embedFile("shaders/sprite-array.frag.spv"), @embedFile("shaders/sprite-array.frag.msl") };
+    pub const sprite_straight_array = .{ @embedFile("shaders/sprite-straight-array.frag.spv"), @embedFile("shaders/sprite-straight-array.frag.msl") };
     pub const glyph = .{ @embedFile("shaders/glyph.frag.spv"), @embedFile("shaders/glyph.frag.msl") };
 };
 
@@ -31,8 +33,16 @@ test {
 test "committed shaders match the recorded SHA-256 digests" {
     const std = @import("std");
     const manifest = @embedFile("shaders/SHA256SUMS");
-    inline for (.{ "quad.vert", "sprite.frag", "sprite-straight.frag", "glyph.frag" }) |name| {
-        const source = @embedFile("shaders/" ++ name);
+    inline for (.{
+        .{ "quad.vert", "quad.vert" },
+        .{ "sprite.frag", "sprite.frag" },
+        .{ "sprite-straight.frag", "sprite-straight.frag" },
+        .{ "sprite-array.frag", "sprite.frag" },
+        .{ "sprite-straight-array.frag", "sprite-straight.frag" },
+        .{ "glyph.frag", "glyph.frag" },
+    }) |pair| {
+        const name, const source_name = pair;
+        const source = @embedFile("shaders/" ++ source_name);
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(source, &digest, .{});
         var header_buf: [3 + "GabKit source SHA-256: ".len + 64 + 1]u8 = undefined;
@@ -40,7 +50,7 @@ test "committed shaders match the recorded SHA-256 digests" {
         try std.testing.expect(std.mem.startsWith(u8, @embedFile("shaders/" ++ name ++ ".msl"), header));
         try std.testing.expect(hasSpirvSourceHash(@embedFile("shaders/" ++ name ++ ".spv"), header[3 .. header.len - 1]));
         inline for (.{ "", ".msl", ".spv" }) |suffix| {
-            const file = name ++ suffix;
+            const file = if (suffix.len == 0) source_name else name ++ suffix;
             const bytes = @embedFile("shaders/" ++ file);
             var lines = std.mem.tokenizeScalar(u8, manifest, '\n');
             while (lines.next()) |line| {

@@ -1,0 +1,69 @@
+// GabKit source SHA-256: ff019a0e39d88673206ad7f42975fd09510e9ebdf0817b6ecd3a493bc4d53680
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct main0_out
+{
+    float4 pixel [[color(0)]];
+};
+
+struct main0_in
+{
+    float2 texcoord [[user(locn0)]];
+    float4 color [[user(locn1)]];
+    float4 mode [[user(locn2), flat]];
+    float4 flash [[user(locn3), flat]];
+};
+
+fragment main0_out main0(main0_in in [[stage_in]], texture2d_array<float> imageTexture [[texture(0)]], sampler imageTextureSmplr [[sampler(0)]])
+{
+    main0_out out = {};
+    float3 _29 = float3(in.texcoord, in.mode.w);
+    float4 c = imageTexture.sample(imageTextureSmplr, _29.xy, uint(rint(_29.z))) * in.color;
+    bool _39 = in.mode.x == 1.0;
+    bool _47;
+    if (!_39)
+    {
+        _47 = in.mode.x == 2.0;
+    }
+    else
+    {
+        _47 = _39;
+    }
+    if (_47)
+    {
+        float _52 = c.w;
+        float4 _53 = c;
+        float3 _55 = _53.xyz * _52;
+        c.x = _55.x;
+        c.y = _55.y;
+        c.z = _55.z;
+    }
+    if (in.flash.w > 0.0)
+    {
+        float4 _71 = c;
+        float _76 = c.w;
+        float3 _81 = mix(_71.xyz, in.flash.xyz * _76, float3(in.flash.w));
+        c.x = _81.x;
+        c.y = _81.y;
+        c.z = _81.z;
+    }
+    bool _90 = in.mode.x == 2.0;
+    bool _98;
+    if (!_90)
+    {
+        _98 = in.mode.x == 3.0;
+    }
+    else
+    {
+        _98 = _90;
+    }
+    if (_98)
+    {
+        c.w = 0.0;
+    }
+    out.pixel = c;
+    return out;
+}

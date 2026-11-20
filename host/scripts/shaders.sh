@@ -12,15 +12,23 @@ cmake -S "$cross" -B "$work/cross" -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DSPIRV_CROSS_ENABLE_TESTS=OFF
 cmake --build "$work/cross" --target spirv-cross -j 4
 cd shaders
-for source in quad.vert sprite.frag sprite-straight.frag glyph.frag; do
-  "$work/glslang/StandAlone/glslang" --target-env vulkan1.0 -V "$source" -o "$source.spv"
-  "$work/cross/spirv-cross" "$source.spv" --msl --msl-version 20000 --msl-decoration-binding --output "$source.msl"
-  if [ "$source" = quad.vert ]; then
+for artifact in quad.vert sprite.frag sprite-straight.frag sprite-array.frag sprite-straight-array.frag glyph.frag; do
+  source=$artifact
+  set --
+  case "$artifact" in
+    *-array.frag)
+      source=${artifact%-array.frag}.frag
+      set -- -DSPRITE_ARRAY
+      ;;
+  esac
+  "$work/glslang/StandAlone/glslang" --target-env vulkan1.0 -V "$@" "$source" -o "$artifact.spv"
+  "$work/cross/spirv-cross" "$artifact.spv" --msl --msl-version 20000 --msl-decoration-binding --output "$artifact.msl"
+  if [ "$artifact" = quad.vert ]; then
     # SPIR-V has separate descriptor sets. SDL Metal puts storage after uniforms.
     sed -i -E 's/(const device PaintTable\& [[:alnum:]_]+) \[\[buffer\(0\)\]\]/\1 [[buffer(1)]]/' "$source.msl"
     grep -q 'PaintTable.*\[\[buffer(1)\]\]' "$source.msl"
   fi
-  sed -i '${/^$/d;}' "$source.msl"
-  python3 ../scripts/shader-source-hash.py "$source"
+  sed -i '${/^$/d;}' "$artifact.msl"
+  python3 ../scripts/shader-source-hash.py "$source" "$artifact"
 done
-sha256sum quad.vert* sprite.frag* sprite-straight.frag* glyph.frag* > SHA256SUMS
+sha256sum quad.vert* sprite.frag* sprite-straight.frag* sprite-array.frag* sprite-straight-array.frag* glyph.frag* > SHA256SUMS

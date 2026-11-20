@@ -14,6 +14,12 @@ const dev = @import("device.zig");
 pub const Device = dev.Device;
 pub const Texture = batch.Texture;
 pub const TextureOptions = struct { mips: bool = false };
+pub const RgbaPage = struct {
+    pixels: []const u8,
+    width: u32,
+    height: u32,
+    pitch: u32,
+};
 pub const Sprite = batch.Sprite;
 pub const Blend = batch.Blend;
 pub const Filter = batch.Filter;
@@ -421,6 +427,7 @@ fn bindingFingerprint(layer: UiLayer) u64 {
             h.int(texture.height);
             h.int(@intFromPtr(texture.owner));
             h.boolean(texture.mips);
+            h.int(texture.layers);
         }
     }
     hash.hashValue(&h, layer.filters);
@@ -907,27 +914,117 @@ pub const Drawer = struct {
     }
 
     pub fn loadRgbaWithOptions(drawer: *Drawer, pixels: []const u8, w: u32, h: u32, pitch: u32, options: TextureOptions) !Texture {
-        const bytes = try rgbaBytes(w, h);
-        const stride = w * 4;
-        if (pitch < stride or @as(u64, h - 1) * pitch + stride > pixels.len) return error.InvalidTextureSize;
+        return drawer.uploadPages(&.{.{ .pixels = pixels, .width = w, .height = h, .pitch = pitch }}, false, options);
+    }
+
+    /// Decode PNG or JPEG pages in layer order using only the CPU image decoder.
+    pub fn loadImageArray(drawer: *Drawer, pages: []const []const u8, options: TextureOptions) !Texture {
+        return drawer.loadImages(pages, null, options);
+    }
+
+    /// Decode baked pages with the CPU decoder and check their dimensions against set.pages.
+    pub fn loadSpriteSet(drawer: *Drawer, set: anytype, pages: []const []const u8, options: TextureOptions) !Texture {
+        if (pages.len != set.pages.len) return error.SpritePageMismatch;
+        return drawer.loadImages(pages, set.pages, options);
+    }
+
+    fn loadImages(drawer: *Drawer, pages: []const []const u8, metadata: anytype, options: TextureOptions) !Texture {
+        try drawer.checkArrayLayers(pages.len);
+        var width: u32 = 0;
+        var height: u32 = 0;
+        for (pages, 0..) |bytes, i| {
+            const size = try image.dimensions(bytes);
+            if (@TypeOf(metadata) != @TypeOf(null)) {
+                if (size.width != metadata[i].width or size.height != metadata[i].height) return error.SpritePageMismatch;
+            }
+            width = @max(width, size.width);
+            height = @max(height, size.height);
+        }
+        return drawer.uploadTexture(pages, width, height, true, options);
+    }
+
+    /// Upload RGBA8 pages in layer order, padding the right and bottom with transparent black.
+    pub fn loadRgbaArray(drawer: *Drawer, pages: []const RgbaPage, options: TextureOptions) !Texture {
+        try drawer.checkArrayLayers(pages.len);
+        return drawer.uploadPages(pages, true, options);
+    }
+
+    fn checkArrayLayers(drawer: *const Drawer, count: usize) !void {
+        if (count == 0) return error.InvalidTextureSize;
+        if (count > @min(drawer.device.max_array_layers, 1 << 16)) return error.TextureArrayCapacity;
+    }
+
+    fn uploadPages(drawer: *Drawer, pages: []const RgbaPage, array: bool, options: TextureOptions) !Texture {
+        var w: u32 = 0;
+        var h: u32 = 0;
+        for (pages) |page| {
+            if (page.width == 0 or page.height == 0) return error.InvalidTextureSize;
+            _ = try rgbaBytes(page.width, page.height);
+            const stride = page.width * 4;
+            if (page.pitch < stride or @as(u64, page.height - 1) * page.pitch + stride > page.pixels.len)
+                return error.InvalidTextureSize;
+            w = @max(w, page.width);
+            h = @max(h, page.height);
+        }
+        return drawer.uploadTexture(pages, w, h, array, options);
+    }
+
+    fn uploadTexture(drawer: *Drawer, pages: anytype, w: u32, h: u32, array: bool, options: TextureOptions) !Texture {
+        const layer_bytes = try rgbaBytes(w, h);
+        const layers: u32 = @intCast(pages.len);
+        const bytes = try rgbaArrayBytes(w, h, layers);
         const device = drawer.device;
         const levels = if (options.mips) std.math.log2_int(u32, @max(w, h)) + 1 else 1;
         const usage = sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER | (if (levels > 1) sdl.SDL_GPU_TEXTUREUSAGE_COLOR_TARGET else 0);
-        const texture = try device.imageWithLevels(w, h, 1, dev.rgba, usage, false, levels);
+        if (array and !sdl.SDL_GPUTextureSupportsFormat(device.handle, dev.rgba, sdl.SDL_GPU_TEXTURETYPE_2D_ARRAY, usage))
+            return error.TextureCreation;
+        const texture = try device.imageWithLevels(w, h, layers, dev.rgba, usage, array, levels);
         errdefer sdl.SDL_ReleaseGPUTexture(device.handle, texture);
         const staging = try device.transfer(sdl.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, bytes);
         defer sdl.SDL_ReleaseGPUTransferBuffer(device.handle, staging);
-        const raw = sdl.SDL_MapGPUTransferBuffer(device.handle, staging, false) orelse return error.TransferMap;
-        const dest: [*]u8 = @ptrCast(raw);
-        for (0..h) |y| @memcpy(dest[y * stride ..][0..stride], pixels[y * pitch ..][0..stride]);
-        sdl.SDL_UnmapGPUTransferBuffer(device.handle, staging);
+        {
+            const raw = sdl.SDL_MapGPUTransferBuffer(device.handle, staging, false) orelse return error.TransferMap;
+            defer sdl.SDL_UnmapGPUTransferBuffer(device.handle, staging);
+            const dest: [*]u8 = @ptrCast(raw);
+            for (pages, 0..) |page, layer| {
+                const padded = dest[layer * layer_bytes ..][0..layer_bytes];
+                if (@TypeOf(page) == RgbaPage) {
+                    copyPage(padded, w, h, page);
+                } else {
+                    const scratch = std.heap.c_allocator;
+                    const decoded = try image.decodeCpu(scratch, page);
+                    defer decoded.deinit(scratch);
+                    copyPage(padded, w, h, .{
+                        .pixels = decoded.rgba,
+                        .width = decoded.width,
+                        .height = decoded.height,
+                        .pitch = decoded.width * 4,
+                    });
+                }
+            }
+        }
         const cmd = try device.command();
         const pass = sdl.SDL_BeginGPUCopyPass(cmd);
-        sdl.SDL_UploadToGPUTexture(pass, &.{ .transfer_buffer = staging }, &.{ .texture = texture, .w = w, .h = h, .d = 1 }, false);
+        for (0..layers) |layer| {
+            sdl.SDL_UploadToGPUTexture(pass, &.{ .transfer_buffer = staging, .offset = @as(u32, @intCast(layer)) * layer_bytes }, &.{
+                .texture = texture,
+                .layer = @intCast(layer),
+                .w = w,
+                .h = h,
+                .d = 1,
+            }, false);
+        }
         sdl.SDL_EndGPUCopyPass(pass);
-        if (levels > 1) generateMips(device, cmd, texture, w, h, levels);
+        if (levels > 1) generateMips(device, cmd, texture, w, h, levels, layers);
         if (!sdl.SDL_SubmitGPUCommandBuffer(cmd)) return error.GpuSubmit;
-        return .{ .handle = texture, .width = w, .height = h, .owner = device.handle, .mips = levels > 1 };
+        return .{ .handle = texture, .width = w, .height = h, .owner = device.handle, .mips = levels > 1, .layers = if (array) layers else 0 };
+    }
+
+    fn copyPage(padded: []u8, width: u32, height: u32, page: RgbaPage) void {
+        if (page.width != width or page.height != height) @memset(padded, 0);
+        const stride = width * 4;
+        const row_bytes = page.width * 4;
+        for (0..page.height) |y| @memcpy(padded[y * stride ..][0..row_bytes], page.pixels[y * page.pitch ..][0..row_bytes]);
     }
 
     pub fn releaseTexture(drawer: *Drawer, texture: Texture) void {
@@ -996,7 +1093,7 @@ pub const Drawer = struct {
             }
         }
         for (layers) |layer| switch (layer) {
-            .world => |commands| drawer.world(commands, sample),
+            .world => |commands| try drawer.world(commands, sample),
             .ui => |display| try drawer.prepareUi(display, sample, false),
             .offscreen => |next| {
                 if (next.target.device.handle != drawer.device.handle) return error.WrongDevice;
@@ -1136,7 +1233,7 @@ pub const Drawer = struct {
             if (previous_slot != next.paint_slot) return false;
             while (true) {
                 const run = &runs[run_index];
-                if (run.texture != next.texture or run.owner != next.owner or run.sample != next.sample or
+                if (run.texture != next.texture or run.owner != next.owner or run.array != next.array or run.sample != next.sample or
                     run.sprite_pipeline != next.sprite_pipeline or run.straight_only != next.straight_only) return false;
                 // Retain a conservative bound for runs that also cover unpatched vertices.
                 const bounds = [4]f32{
@@ -1166,10 +1263,11 @@ pub const Drawer = struct {
         return @as(usize, @intCast(run.base_vertex)) + (@as(usize, run.first) + run.count) / 6 * 4;
     }
 
-    fn world(drawer: *Drawer, commands: []const World, sample: batch.Sample) void {
+    fn world(drawer: *Drawer, commands: []const World, sample: batch.Sample) !void {
         const src: draw.Rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 };
         for (commands) |cmd| switch (cmd) {
             .sprite => |s| {
+                if (s.layer >= @max(1, s.texture.layers)) return error.InvalidTextureLayer;
                 const base = spriteSample(s.filter, sample);
                 const selected: batch.Sample = if (!s.texture.mips) base else if (base == .sprite_linear) .sprite_mip_linear else .sprite_mip_point;
                 drawer.batch.quad(s, selected, .{}, null);
@@ -1819,7 +1917,7 @@ fn outside(run: batch.Run, clip: batch.Clip, entry: draw.PaintEntry) bool {
         run.bounds[3] + entry.y[2] <= @as(f32, @floatFromInt(clip.top));
 }
 
-fn generateMips(device: Device, cmd: *sdl.SDL_GPUCommandBuffer, texture: *sdl.SDL_GPUTexture, w: u32, h: u32, levels: u32) void {
+fn generateMips(device: Device, cmd: *sdl.SDL_GPUCommandBuffer, texture: *sdl.SDL_GPUTexture, w: u32, h: u32, levels: u32, layers: u32) void {
     const last: u5 = @intCast(levels - 1);
     if (device.metal or (@min(w, h) >> last) != 0) {
         sdl.SDL_GenerateMipmapsForGPUTexture(cmd, texture);
@@ -1827,16 +1925,19 @@ fn generateMips(device: Device, cmd: *sdl.SDL_GPUCommandBuffer, texture: *sdl.SD
     }
 
     // SDL 3.4.20's Vulkan generator shifts both axes without clamping the shorter axis to 1.
-    var source: sdl.SDL_GPUBlitRegion = .{ .texture = texture, .w = w, .h = h };
-    for (1..levels) |level| {
-        const dest: sdl.SDL_GPUBlitRegion = .{
-            .texture = texture,
-            .mip_level = @intCast(level),
-            .w = @max(1, source.w / 2),
-            .h = @max(1, source.h / 2),
-        };
-        sdl.SDL_BlitGPUTexture(cmd, &.{ .source = source, .destination = dest, .load_op = sdl.SDL_GPU_LOADOP_DONT_CARE, .filter = sdl.SDL_GPU_FILTER_LINEAR });
-        source = dest;
+    for (0..layers) |layer| {
+        var source: sdl.SDL_GPUBlitRegion = .{ .texture = texture, .layer_or_depth_plane = @intCast(layer), .w = w, .h = h };
+        for (1..levels) |level| {
+            const dest: sdl.SDL_GPUBlitRegion = .{
+                .texture = texture,
+                .mip_level = @intCast(level),
+                .layer_or_depth_plane = source.layer_or_depth_plane,
+                .w = @max(1, source.w / 2),
+                .h = @max(1, source.h / 2),
+            };
+            sdl.SDL_BlitGPUTexture(cmd, &.{ .source = source, .destination = dest, .load_op = sdl.SDL_GPU_LOADOP_DONT_CARE, .filter = sdl.SDL_GPU_FILTER_LINEAR });
+            source = dest;
+        }
     }
 }
 
@@ -1866,6 +1967,10 @@ fn buffer(device: Device, usage: sdl.SDL_GPUBufferUsageFlags, bytes: u32) !*sdl.
 fn rgbaBytes(w: u32, h: u32) !u32 {
     if (w == 0 or h == 0 or w > max_dimension or h > max_dimension) return error.InvalidTextureSize;
     return std.math.mul(u32, try std.math.mul(u32, w, h), 4);
+}
+
+fn rgbaArrayBytes(w: u32, h: u32, layers: u32) !u32 {
+    return std.math.mul(u32, try rgbaBytes(w, h), layers);
 }
 
 pub const Offscreen = struct {

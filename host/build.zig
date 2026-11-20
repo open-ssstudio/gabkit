@@ -138,7 +138,7 @@ pub fn build(b: *std.Build) void {
     const art_dir = gen_run.addOutputDirectoryArg2("horde-art", .{});
 
     const gabkit_dep = b.dependency("gabkit", .{ .target = target, .optimize = optimize });
-    const horde_set = gabkit_build.addSpriteSet(b, gabkit_dep, .{ .name = "horde", .source = art_dir });
+    const horde_set = gabkit_build.addSpriteSet(b, gabkit_dep, .{ .name = "horde", .source = art_dir, .page_size = 384, .page_count = 3 });
 
     const horde = addHorde(b, native, gabkit_dep, horde_set);
     b.installArtifact(horde);
@@ -482,7 +482,12 @@ fn addHorde(
     horde.root_module.addImport("gk_anim", gabkit.module("gk_anim"));
     horde.root_module.addImport("horde_set", set.zig_module);
     horde.root_module.addAnonymousImport("horde_blob", .{ .root_source_file = set.blob });
-    horde.root_module.addAnonymousImport("horde_page_0", .{ .root_source_file = set.pages[0] });
+    for (set.pages, 0..) |page, i| {
+        horde.root_module.addAnonymousImport(b.fmt("horde_page_{d}", .{i}), .{ .root_source_file = page });
+    }
+    const options = b.addOptions();
+    options.addOption(usize, "page_count", set.pages.len);
+    horde.root_module.addOptions("horde_options", options);
     return horde;
 }
 

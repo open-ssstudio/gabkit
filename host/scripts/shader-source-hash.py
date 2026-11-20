@@ -6,12 +6,13 @@ from struct import pack, unpack_from
 import sys
 
 source = Path(sys.argv[1])
+artifact = sys.argv[2]
 marker = b"GabKit source SHA-256: " + sha256(source.read_bytes()).hexdigest().encode()
 
-msl = Path(str(source) + ".msl")
+msl = Path(artifact + ".msl")
 msl.write_bytes(b"// " + marker + b"\n" + msl.read_bytes())
 
-spv = Path(str(source) + ".spv")
+spv = Path(artifact + ".spv")
 module = spv.read_bytes()
 assert module[:4] == b"\x03\x02\x23\x07"
 offset = 20
