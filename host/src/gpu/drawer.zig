@@ -161,8 +161,11 @@ const VertexRange = struct {
 };
 
 const slot_count = 3;
-// A readback or atlas copy can acquire before SDL's next submit recycles the frame buffers.
-const warm_depth = slot_count + 1;
+// Vulkan: a readback or atlas copy can acquire before SDL's next submit recycles the frame buffers.
+// Metal's fence wait does not recycle, so a GPU-bound ring can hold all slots plus the new buffer;
+// one more acquire doubles its pool (2, 4, 8) and leaves spares for a copy.
+const warm_depth_vulkan = slot_count + 1;
+const warm_depth_metal = slot_count + 2;
 
 const StagedAtlas = struct {
     staging: *sdl.SDL_GPUTransferBuffer,
@@ -488,8 +491,8 @@ pub const Drawer = struct {
         if (options.frame) |frame| for (frame.layers) |layer| {
             if (layer == .offscreen) return error.WarmSecondaryTarget;
         };
-        for (drawer.slots) |slot| if (slot.fence != null) return error.DrawerBusy;
-        try drawer.waitUnfenced();
+        // Cheap at boot; lets warm follow already-rendered frames.
+        try drawer.wait();
         drawer.atlas_slot = null;
         drawer.prefix = null;
         defer drawer.prefix = null;
@@ -555,20 +558,27 @@ pub const Drawer = struct {
         };
         std.debug.assert(cursor.item == count);
 
-        var commands: [warm_depth]?*sdl.SDL_GPUCommandBuffer = @splat(null);
+        const depth: usize = if (device.metal) warm_depth_metal else warm_depth_vulkan;
+        var command_storage: [warm_depth_metal]?*sdl.SDL_GPUCommandBuffer = @splat(null);
+        const commands = command_storage[0..depth];
         defer for (commands) |cmd| if (cmd) |pending| {
             _ = sdl.SDL_CancelGPUCommandBuffer(pending);
         };
-        var fences: [warm_depth]?*sdl.SDL_GPUFence = @splat(null);
-        defer for (fences) |fence| if (fence) |submitted| sdl.SDL_ReleaseGPUFence(gpu, submitted);
+        var fence_storage: [warm_depth_metal]?*sdl.SDL_GPUFence = @splat(null);
+        const fences = fence_storage[0..depth];
+        defer {
+            // After a failed submit or wait, buffers may still run; SDL would recycle live fences.
+            if (drawer.unfenced_submit and sdl.SDL_WaitForGPUIdle(gpu)) drawer.unfenced_submit = false;
+            for (fences) |fence| if (fence) |submitted| sdl.SDL_ReleaseGPUFence(gpu, submitted);
+        }
 
         // Acquire the entire batch before submitting any of it so pool depth cannot depend on GPU timing.
-        for (&commands, 0..) |*out, i| {
+        for (commands, 0..) |*out, i| {
             out.* = try device.command();
             _ = drawer.encodeFrame(out.*.?, &drawer.slots[i % slot_count], target, drawer.pipelines, 0, &ranges, paints.len, uploads);
         }
         drawer.unfenced_submit = true;
-        for (&commands, &fences) |*out, *fence| {
+        for (commands, fences) |*out, *fence| {
             const cmd = out.*.?;
             out.* = null;
             fence.* = sdl.SDL_SubmitGPUCommandBufferAndAcquireFence(cmd) orelse return error.GpuSubmit;
@@ -577,12 +587,12 @@ pub const Drawer = struct {
         const waited = if (device.metal)
             sdl.SDL_WaitForGPUIdle(gpu)
         else
-            sdl.SDL_WaitForGPUFences(gpu, true, &fences, fences.len);
+            sdl.SDL_WaitForGPUFences(gpu, true, fences.ptr, @intCast(fences.len));
         if (!waited) return error.GpuWait;
         drawer.unfenced_submit = false;
         // The wait also recycles earlier startup copies. Prime the next buffers in the
         // LIFO pool in case those copies returned with smaller tracking arrays.
-        for (&commands, 0..) |*out, i| {
+        for (commands, 0..) |*out, i| {
             out.* = try device.command();
             _ = drawer.encodeFrame(out.*.?, &drawer.slots[i % slot_count], target, drawer.pipelines, 0, &ranges, paints.len, uploads);
         }

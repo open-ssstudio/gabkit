@@ -305,16 +305,20 @@ text snapshot as in a normal frame and use a workload representative of the reso
 The default exercises one solid quad, a paint-table entry, and a scratch atlas upload. Warm renders
 through a single offscreen attachment. By default it prepares and clips against the supplied dimensions
 and rasterizes into a retained one-pixel target. Supply an existing `WarmOptions.target` to warm and
-overwrite that attachment instead. Swapchain resources, larger workloads and new glyphs can still
-require allocation as they are introduced.
+overwrite that attachment instead. Warm waits for frames already in flight, so it can also run
+after the first frames. It does not prime swapchain resources: SDL's Vulkan backend adds one render
+pass entry for the swapchain format and one framebuffer entry per swapchain image on first use, and
+again after each swapchain recreate. Start a zero-allocation window after one full cycle of
+swapchain images. Larger workloads and new glyphs can still require allocation as they appear.
 
 SDL 3.4.20's Vulkan backend acquires command buffers from a per-thread LIFO pool. Submission checks
 earlier fences after acquiring the new fence and adds the current buffer to the submitted list after
-cleanup. The drawer reserves four command buffers before submitting, covering its three fenced slots
-and one auxiliary submission such as a readback or atlas copy. It stages each vertex slot and holds
-all four fences through one wait. Metal uses one device wait because its fence wait leaves completed
-buffers in the submitted list. The drawer then records and cancels into the next four buffers in the
-pool to cover buffers SDL may have reclaimed from earlier boot copies during the wait.
+cleanup. On Vulkan the drawer reserves four command buffers before submitting, covering its three
+fenced slots and one auxiliary submission such as a readback or atlas copy. It stages each vertex
+slot and holds all fences through one wait. Metal's fence wait leaves completed buffers in the
+submitted list, so a GPU-bound ring can hold all three slots plus the new buffer; there the drawer
+reserves five, doubling SDL's Metal pool to eight, and uses one device wait. The drawer then records
+and cancels into the next buffers in the pool to cover buffers SDL may have reclaimed from earlier boot copies during the wait.
 
 The host GPU test warms a shared shaped engine and redraws four screens interleaved with world
 sprites for 64 measured frames, including scroll, paint-table and text changes. It checks UI, text engine and
