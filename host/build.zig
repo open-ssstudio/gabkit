@@ -1,4 +1,5 @@
 const std = @import("std");
+const gabkit_build = @import("gabkit");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -120,6 +121,40 @@ pub fn build(b: *std.Build) void {
     stress_run.addPassthruArgs();
     stress_run.stdio = .inherit;
     b.step("text-stress", "Run the UI text renderer stress sequence").dependOn(&stress_run.step);
+
+    const stb = b.lazyDependency("stb", .{}) orelse return;
+    const horde_gen = b.addExecutable(.{
+        .name = "horde-gen",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/horde-gen.zig"),
+            .target = b.graph.host,
+            .optimize = .debug,
+            .link_libc = true,
+        }),
+    });
+    horde_gen.root_module.addIncludePath(stb.path("."));
+    horde_gen.root_module.addCSourceFile(.{ .file = b.path("tools/horde-png.c"), .flags = &.{} });
+    const gen_run = b.addRunArtifact(horde_gen);
+    const art_dir = gen_run.addOutputDirectoryArg2("horde-art", .{});
+
+    const gabkit_dep = b.dependency("gabkit", .{ .target = target, .optimize = optimize });
+    const horde_set = gabkit_build.addSpriteSet(b, gabkit_dep, .{ .name = "horde", .source = art_dir });
+
+    const horde = addHorde(b, native, gabkit_dep, horde_set);
+    b.installArtifact(horde);
+    const horde_run = b.addRunArtifact(horde);
+    horde_run.addPassthruArgs();
+    horde_run.stdio = .inherit;
+    horde_run.setCwd(b.path(".."));
+    const horde_step = b.step("horde", "Run the animated horde demo");
+    horde_step.dependOn(&horde_run.step);
+
+    // The check only needs the debug modules `zig build test` already compiles.
+    const horde_check = b.addRunArtifact(addHorde(b, debug, gabkit_dep, horde_set));
+    horde_check.addArg("--check");
+    horde_check.stdio = .inherit;
+    horde_check.setCwd(b.path(".."));
+    test_step.dependOn(&horde_check.step);
 
     const cross_optimize = b.option(std.builtin.OptimizeMode, "cross-optimize", "Mobile optimization") orelse .safe;
     const cross_strip = b.option(bool, "cross-strip", "Strip mobile binaries") orelse true;
@@ -434,6 +469,21 @@ pub fn addMobileApp(b: *std.Build, host: *std.Build.Module, game: *std.Build.Mod
     lib.link_z_defs = true;
     lib.setLibCFile(ndk.libcFile(b));
     return lib;
+}
+
+fn addHorde(
+    b: *std.Build,
+    m: Modules,
+    gabkit: *std.Build.Dependency,
+    set: gabkit_build.BakedSpriteSet,
+) *std.Build.Step.Compile {
+    const horde = executable(b, m, "horde", "tools/horde.zig");
+    horde.root_module.addImport("gk_rng", m.rng);
+    horde.root_module.addImport("gk_anim", gabkit.module("gk_anim"));
+    horde.root_module.addImport("horde_set", set.zig_module);
+    horde.root_module.addAnonymousImport("horde_blob", .{ .root_source_file = set.blob });
+    horde.root_module.addAnonymousImport("horde_page_0", .{ .root_source_file = set.pages[0] });
+    return horde;
 }
 
 fn executable(b: *std.Build, m: Modules, name: []const u8, path: []const u8) *std.Build.Step.Compile {
