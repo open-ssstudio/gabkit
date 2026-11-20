@@ -138,18 +138,9 @@ pub fn build(b: *std.Build) void {
     const art_dir = gen_run.addOutputDirectoryArg2("horde-art", .{});
 
     const gabkit_dep = b.dependency("gabkit", .{ .target = target, .optimize = optimize });
-    const horde_set = gabkit_build.addSpriteSet(b, gabkit_dep, .{
-        .name = "horde",
-        .source = art_dir,
-        .premultiply = false,
-    });
+    const horde_set = gabkit_build.addSpriteSet(b, gabkit_dep, .{ .name = "horde", .source = art_dir });
 
-    const horde = executable(b, native, "horde", "tools/horde.zig");
-    horde.root_module.addImport("gk_rng", native.rng);
-    horde.root_module.addImport("gk_anim", gabkit_dep.module("gk_anim"));
-    horde.root_module.addImport("horde_set", horde_set.zig_module);
-    horde.root_module.addAnonymousImport("horde_blob", .{ .root_source_file = horde_set.blob });
-    horde.root_module.addAnonymousImport("horde_page_0", .{ .root_source_file = horde_set.pages[0] });
+    const horde = addHorde(b, native, gabkit_dep, horde_set);
     b.installArtifact(horde);
     const horde_run = b.addRunArtifact(horde);
     horde_run.addPassthruArgs();
@@ -158,7 +149,8 @@ pub fn build(b: *std.Build) void {
     const horde_step = b.step("horde", "Run the animated horde demo");
     horde_step.dependOn(&horde_run.step);
 
-    const horde_check = b.addRunArtifact(horde);
+    // The check only needs the debug modules `zig build test` already compiles.
+    const horde_check = b.addRunArtifact(addHorde(b, debug, gabkit_dep, horde_set));
     horde_check.addArg("--check");
     horde_check.stdio = .inherit;
     horde_check.setCwd(b.path(".."));
@@ -477,6 +469,21 @@ pub fn addMobileApp(b: *std.Build, host: *std.Build.Module, game: *std.Build.Mod
     lib.link_z_defs = true;
     lib.setLibCFile(ndk.libcFile(b));
     return lib;
+}
+
+fn addHorde(
+    b: *std.Build,
+    m: Modules,
+    gabkit: *std.Build.Dependency,
+    set: gabkit_build.BakedSpriteSet,
+) *std.Build.Step.Compile {
+    const horde = executable(b, m, "horde", "tools/horde.zig");
+    horde.root_module.addImport("gk_rng", m.rng);
+    horde.root_module.addImport("gk_anim", gabkit.module("gk_anim"));
+    horde.root_module.addImport("horde_set", set.zig_module);
+    horde.root_module.addAnonymousImport("horde_blob", .{ .root_source_file = set.blob });
+    horde.root_module.addAnonymousImport("horde_page_0", .{ .root_source_file = set.pages[0] });
+    return horde;
 }
 
 fn executable(b: *std.Build, m: Modules, name: []const u8, path: []const u8) *std.Build.Step.Compile {
