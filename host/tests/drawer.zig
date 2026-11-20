@@ -321,7 +321,7 @@ fn checkManyWorldSprites(device: gpu.Device, small_target: *gpu.Offscreen) !void
     try std.testing.expectEqual(bytes, counter.allocated_bytes);
     try std.testing.expectEqual(sdl_calls, Memory.calls.load(.monotonic));
     try std.testing.expectEqual(sdl_bytes, Memory.bytes.load(.monotonic));
-    std.debug.print("1,000 world sprites, 1 draw: prepare {d} ns, encode {d} ns. 64 warm frames, 0 drawer bytes and SDL allocation calls\n", .{ profile.times.prepare, profile.times.encode });
+    std.debug.print("1,000 world sprites, 1 draw (Debug): prepare {d} ns, encode {d} ns. 64 warm frames, 0 drawer bytes and SDL allocation calls\n", .{ profile.times.prepare, profile.times.encode });
 
     var pixels: [width * height * 4]u8 = undefined;
     try target.readRgba(&pixels);
@@ -340,6 +340,26 @@ fn checkManyWorldSprites(device: gpu.Device, small_target: *gpu.Offscreen) !void
     }
     // Without snapping, the fractional right edge would cover the center of pixel 6.
     try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 255 }, pixels[(width + 6) * 4 ..][0..4]);
+
+    const scaled: gpu.World = .{ .sprite = .{
+        .texture = atlas,
+        .src = .{ .x = 0, .y = 0, .w = 2, .h = 1 },
+        .dst = .{ .x = 10.3, .y = 2, .w = 5, .h = 1 },
+        .tint = .white,
+        .filter = .linear,
+        .scale = .{ 2, 1 },
+        .snap = true,
+    } };
+    _ = try drawer.render(target, .{ .layers = &.{.{ .world = &.{scaled} }} });
+    try target.readRgba(&pixels);
+    const row = pixels[2 * width * 4 ..][0 .. width * 4];
+    for (7..19) |x| {
+        const rgba = row[x * 4 ..][0..4];
+        try std.testing.expectEqual(x >= 8 and x < 18, rgba[0] != 0 or rgba[1] != 0);
+    }
+    // The red-green midpoint lies between pixel centers, even if coverage ties rasterize differently.
+    try std.testing.expect(row[12 * 4] > 140);
+    try std.testing.expect(row[13 * 4 + 1] > 140);
 }
 
 fn checkWarmTracking(device: gpu.Device, target: gpu.Offscreen) !void {
