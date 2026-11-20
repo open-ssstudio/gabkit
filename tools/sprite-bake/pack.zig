@@ -190,9 +190,9 @@ pub fn pack(a: Allocator, sources: []const Source, opts: Options) !Result {
     for (tiles.items) |tile| {
         const page = images[tile.page];
         for (0..tile.rect.h) |y| {
-            const sy = @min(y -| opts.padding, tile.image.height - 1);
+            const sy: usize = @min(y -| opts.padding, tile.image.height - 1);
             for (0..tile.rect.w) |x| {
-                const sx = @min(x -| opts.padding, tile.image.width - 1);
+                const sx: usize = @min(x -| opts.padding, tile.image.width - 1);
                 var sample = tile.image.pixels[sy * tile.image.width + sx];
                 if (opts.premultiply) {
                     for (sample[0..3]) |*channel| channel.* = @intCast((@as(u16, channel.*) * sample[3] + 127) / 255);

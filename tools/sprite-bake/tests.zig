@@ -137,6 +137,28 @@ test "multipage MaxRects packing keeps padded rectangles disjoint and extrudes e
     }
 }
 
+test "frames larger than 65535 pixels pack without u16 index overflow" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const w: u16 = 300;
+    const h: u16 = 300;
+    const pixels = try a.alloc(png.Pixel, @as(usize, w) * h);
+    for (pixels, 0..) |*pixel, j| pixel.* = .{ @truncate(j), @truncate(j >> 8), 7, 255 };
+    const sources = [_]pack.Source{.{
+        .name = "large",
+        .image = .{ .width = w, .height = h, .pixels = pixels },
+        .source_w = w,
+        .source_h = h,
+        .pivot_x = 0,
+        .pivot_y = 0,
+    }};
+    const result = try pack.pack(a, &sources, .{ .page_size = 512, .padding = 1 });
+    const r = result.regions[0];
+    const page = result.images[r.page];
+    try testing.expectEqual(pixels[pixels.len - 1], page.pixels[(@as(usize, r.y) + h - 1) * page.width + r.x + w - 1]);
+}
+
 test "bake emits every declared atlas page and references both from the blob" {
     const set = try load("multipage_blob");
     const pngs = .{ @embedFile("multipage_page_0"), @embedFile("multipage_page_1") };
