@@ -298,18 +298,49 @@ remain compatible. Otherwise it prepares and uploads the whole first layer. Each
 accumulates pending vertex ranges until its next submission. The drawer keeps paint order and
 caches the visible runs when a paint table stays stationary.
 
-Call `Drawer.warm(.{})` once during boot on the thread that submits frames, after creating the
-drawer and before presenting. This replaces per-screen priming of SDL's submission pools. To warm
-with real resources, pass the first prepared `Frame` and its drawable width and height. Include the
-text snapshot as in a normal frame and use a workload representative of the resources drawn together.
-The default exercises one solid quad, a paint-table entry, and a scratch atlas upload. Warm renders
-through a single offscreen attachment. By default it prepares and clips against the supplied dimensions
-and rasterizes into a retained one-pixel target. Supply an existing `WarmOptions.target` to warm and
-overwrite that attachment instead. Warm waits for frames already in flight, so it can also run
-after the first frames. It does not prime swapchain resources: SDL's Vulkan backend adds one render
-pass entry for the swapchain format and one framebuffer entry per swapchain image on first use, and
-again after each swapchain recreate. Start a zero-allocation window after one full cycle of
-swapchain images. Larger workloads and new glyphs can still require allocation as they appear.
+Call `Drawer.warm(.{})` during boot on the thread that submits frames, after creating the drawer
+and before presenting. Pass a representative `WarmOptions.frame` with its drawable width and height
+and the text snapshot you would submit for a normal frame. The default exercises one solid quad, a
+paint-table entry, and a scratch atlas upload. Warm renders the primary passes into a retained
+one-pixel target using the supplied dimensions for preparation and clipping. Supply
+`WarmOptions.target` to render to an existing primary attachment and use its dimensions. Warm
+renders every offscreen layer into its actual target. Targets passed through `.target` or
+`.offscreen` may be overwritten according to the frame's clears and draws. Warm submits the frame
+several times (four command buffers on Vulkan, five on Metal), so an offscreen layer without a
+clear accumulates the boot draws that many times. Warm waits for in-flight frames and can also run
+after presentation starts. With `window` set and no `width`/`height`, warm prepares and clips at the
+window's drawable size.
+
+Pass the claimed `WarmOptions.window` to initialize cached drawable metrics and warm the real
+swapchain pipelines. The drawer caches pixel size on first use of a window and updates it from
+`SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED`. If that event is disabled or a global SDL event filter is
+installed, the drawer queries pixel sizes directly. That check runs at present time, so after
+re-enabling the event or removing a filter, the first present can prepare at the previous size;
+the next frame recovers. The cache holds one window: a drawer that alternates between windows
+re-registers its watch on every switch and allocates. Presenting reads SDL's event filter, which
+takes SDL's event-watch lock, so an event watch callback must never wait for the render thread. If the window is unavailable at boot, pass its
+`WarmOptions.swapchain_format` when known. With both options omitted, warm reuses any existing
+swapchain set. A swapchain with the RGBA8 offscreen format shares the offscreen pipelines. Warm binds all eight variants in each applicable set, including the six sprite blend
+pipelines, straight-alpha sprites and the shared bitmap/SDF glyph pipeline. The binds use compatible
+attachments and require no draws. The real swapchain images still need their per-image framebuffer
+cache. On Vulkan, start a zero-allocation window after one full cycle of swapchain images at
+startup and after each swapchain recreation.
+
+For a boot frame smaller than the peak workload, set `WarmOptions.textures` to cover the peak
+number of distinct textures in one command buffer. Count all world sprite and UI table textures,
+offscreen targets, one main color target, the two atlas arrays, the solid texture, plus four spare
+entries for transient textures such as a scratch upload. Count each texture once, even when it is
+sampled and rendered to in different passes. This is also the default formula, using the boot frame
+rather than the peak. Each glyph mode uses one array texture for all its atlas pages. Warm tracks
+the boot frame's textures and fills remaining entries with one-pixel textures.
+
+Set `WarmOptions.render_targets` to the peak number of distinct color targets used together on
+Vulkan. The default is the boot frame's distinct offscreen targets plus the primary target and one
+spare. Warm opens LOAD passes on retained one-pixel attachments to reach the requested tracking
+count. It also binds the drawer's four samplers. The drawer fits within Vulkan's starting GPU
+buffer capacity. Metal counts transfer buffers in the same array and warms it through the boot
+uploads and draws. Descriptor pools, upload tracking and attachment caches still depend on the
+commands exercised by the boot workload.
 
 SDL 3.4.20's Vulkan backend acquires command buffers from a per-thread LIFO pool. Submission checks
 earlier fences after acquiring the new fence and adds the current buffer to the submitted list after
@@ -318,12 +349,27 @@ fenced slots and one auxiliary submission such as a readback or atlas copy. It s
 slot and holds all fences through one wait. Metal's fence wait leaves completed buffers in the
 submitted list, so a GPU-bound ring can hold all three slots plus the new buffer; there the drawer
 reserves five, doubling SDL's Metal pool to eight, and uses one device wait. The drawer then records
-and cancels into the next buffers in the pool to cover buffers SDL may have reclaimed from earlier boot copies during the wait.
+and cancels into the next four Vulkan buffers or all eight Metal buffers, including any older boot
+copies recycled during the wait. Warm releases the temporary resources and drains Vulkan's
+deferred destruction before returning.
+
+Vulkan starts each tracking array at four entries: GPU buffers, GPU buffers in pending transfers,
+textures, textures in pending transfers, samplers, graphics and compute pipelines, framebuffers,
+and uniform buffers. Metal starts the buffer and texture arrays at four and the uniform buffer
+array at zero. Metal has no tracking arrays for samplers or pipelines. Both backends deduplicate
+by pointer, grow by one entry when full, and reset counts while retaining capacity on recycle.
+Exceeding a warmed tracking peak does not cause a crash. SDL reallocates space for one pointer
+per new peak on each pooled command buffer independently. Exceeding capacity by `k` entries
+can cost up to `k × pool depth` small reallocations over later frames.
 
 The host GPU test warms a shared shaped engine and redraws four screens interleaved with world
 sprites for 64 measured frames, including scroll, paint-table and text changes. It checks UI, text engine and
 drawer allocations, and counts SDL allocation calls and requested bytes through `SDL_SetMemoryFunctions`. The test also checks atlas upload retries and
-growth with controlled glyph data. It checks the full pixels after drawing a low-resolution target,
+growth with controlled glyph data. The tracking regression alternates a single glyph with all eight
+pipelines, both glyph modes and 16 sprite textures for 64 frames across all three fenced slots,
+with zero SDL allocation calls. A Vulkan bind-only check also exercises two pipeline sets, an extra
+pipeline and raised sampler and buffer capacities on all four command buffers. The host test checks
+the full pixels after drawing a low-resolution target,
 resuming the primary attachment and sampling the low-resolution texture at two offsets. That path
 also runs for 64 warm frames with zero drawer bytes and zero SDL allocation calls. Allocation
 counts for swapchain presentation are outside the automated test. The GPU portion skips if a Vulkan or Metal device is unavailable.
