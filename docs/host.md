@@ -500,6 +500,29 @@ glyphs, layout calls, draws and atlas upload counts, bytes and pages against tho
 separate overlay shows the measured frame's counts, rolling one-second median and p95, and
 allocations since warm-up. Allocation counters cover GabKit's Zig allocators and SDL memory calls.
 
+Add `--intl` for Re-wrap and Re-wrap + churn. A single column of 28 standard or 56 dense
+paragraphs follows a three-second width sweep from 361 to 1032 canvas pixels, updated once per
+frame. The panel shows the current wrap width and total line count, including lines below the
+visible area. The inputs cover NFC and NFD Vietnamese with up to four combining marks on one
+base, Arabic joining and Hebrew in separate RTL paragraphs, emoji ZWJ/VS16 sequences, flags and
+skin tones in Latin and Vietnamese, and unspaced Japanese, Chinese and Thai. The text engine
+uses one base direction per paragraph. Mixed-direction reordering is U7 work. Unspaced Thai
+uses the Unicode line breaker without dictionary segmentation and can overflow a narrow column.
+Desktop uses bundled Noto Sans and the local Noto Arabic, Hebrew, Thai and CJK faces. The style
+chain also tries monochrome Noto Emoji. GabKit rejects its emoji family and the sample emoji,
+including the standalone VS16 heart, render as blank advances on this desktop chain. The
+sequences still pass through segmentation and shaping.
+
+Churn replaces one in four paragraphs per script per frame with seeded sentences and cycles
+through a finite repertoire of Han characters. Bench and video warm each phase for 300 frames,
+then reset the sentences and RNG while continuing through the Han repertoire so new glyphs can
+reach the atlas during measurement. `--bench --intl` reports width, lines, word-cache hits and
+misses, atlas growth and evictions alongside the usual table. `--video FILE.mp4 --intl` measures
+and replays ten seconds per phase and preset, for a 40-second video and a Discord-sized copy.
+Both actions accept SDF or `--bitmap`. Android mode `debug.gabkit.textstress.mode=intl` runs the
+two phases for both sizes and glyph modes, with bundled Noto Sans and Japanese plus the system
+font catalog for fallback.
+
 Use `zig build text-stress -- --bench --paint --standard` for the paint workloads, including scrolling
 and parked lists with a ticking label, clipped panel fades with a stationary or previously scrolled
 list, a hidden tween, a button pulse beside a scrolled list, and scrolling rows with clipped bars.

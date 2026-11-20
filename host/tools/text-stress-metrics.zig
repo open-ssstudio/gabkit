@@ -245,11 +245,14 @@ pub const Sample = struct {
     pages: usize,
     allocations: [4]Allocation,
     sdl_live: isize,
+    wrap_width: f32,
+    line_count: usize,
 
     pub fn matchesScene(sample: Sample, replay: Sample) bool {
         return sample.glyphs == replay.glyphs and sample.draw_calls == replay.draw_calls and
             sample.shape_calls == replay.shape_calls and sample.uploads == replay.uploads and
-            sample.upload_bytes == replay.upload_bytes and sample.pages == replay.pages;
+            sample.upload_bytes == replay.upload_bytes and sample.pages == replay.pages and
+            sample.wrap_width == replay.wrap_width and sample.line_count == replay.line_count;
     }
 };
 

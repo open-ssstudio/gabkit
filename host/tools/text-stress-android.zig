@@ -27,7 +27,7 @@ const MallInfo = extern struct {
 // Bionic's malloc.h aliases mallinfo2 to this symbol and uses size_t for both structs.
 extern "c" fn mallinfo() MallInfo;
 
-const phases = std.enums.values(workload.Phase);
+const phases = workload.legacy_phases;
 const Pair = struct { preset: workload.Preset, mode: host.ui.text_api.GlyphMode };
 const pairs: []const Pair = &.{
     .{ .preset = .standard, .mode = .sdf },
@@ -40,6 +40,7 @@ const soak_interval = 30 * std.time.ns_per_s;
 const soak_duration = 600 * std.time.ns_per_s;
 const rich_frames = 8 * workload.fps;
 const allocator = std.heap.c_allocator;
+const system_io = std.Io.Threaded.global_single_threaded.io();
 const font_paths = [_][]const u8{
     "fonts/LiberationMono-Regular.ttf",
     "fonts/LiberationMono-Bold.ttf",
@@ -59,12 +60,14 @@ const Game = struct {
     runner: Runner,
     runner_ready: bool = false,
     fonts: workload.Fonts = .{},
-    font_assets: [font_paths.len]host.text.FontAsset = undefined,
+    font_assets: [font_paths.len + host.text.bundled_assets.len]host.text.FontAsset = undefined,
     font_memory: std.heap.ArenaAllocator = .init(allocator),
+    system_fonts: ?host.text.SystemFonts = null,
     model: [92]u8 = undefined,
     model_len: usize = 0,
     pair: usize = 0,
     phase: usize = 0,
+    sequence: []const workload.Phase = phases,
     warm_left: usize = 0,
     prime: bool = false,
     update_index: usize = 0,
@@ -103,15 +106,31 @@ const Game = struct {
             g.paint_table = false;
             name = value[0 .. value.len - "-cpu".len];
         }
-        if (std.meta.stringToEnum(workload.Phase, name)) |phase| {
+        if (std.mem.eql(u8, name, "intl")) {
+            g.sequence = workload.intl_phases;
+        } else if (std.meta.stringToEnum(workload.Phase, name)) |phase| {
             g.selected = phase;
-            g.phase = @backingInt(phase);
+            if (phase.usesIntl()) {
+                g.sequence = workload.intl_phases;
+                g.phase = if (phase == .rewrap) 0 else 1;
+            } else g.phase = @backingInt(phase);
         }
         if (g.soak) log("Soak Fill / standard / sdf for 600 active seconds after warm-up");
-        for (font_paths, &g.fonts.files, &g.font_assets) |path, *file, *asset| {
+        for (font_paths, &g.fonts.files, g.font_assets[0..font_paths.len]) |path, *file, *asset| {
             file.* = .{ .path = path };
             asset.* = .{ .path = path, .bytes = try host.assets.read(g.font_memory.allocator(), path) };
             g.fonts.count += 1;
+        }
+
+        @memcpy(g.font_assets[font_paths.len..], host.text.bundled_assets);
+        if (g.sequence[0].usesIntl()) {
+            g.system_fonts = host.text.SystemFonts.android(allocator, system_io) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => fonts: {
+                    log("Intl could not read the Android system font catalog");
+                    break :fonts null;
+                },
+            };
         }
 
         if (!sdl.SDL_SetWindowFullscreen(ctx.window, true)) return error.FullscreenUnavailable;
@@ -127,7 +146,14 @@ const Game = struct {
         }
         const pair = pairs[g.pair];
         const model = if (g.model_len == 0) "unknown" else g.model[0..g.model_len];
-        try g.runner.init(allocator, .failing, ctx.device, &g.fonts, pair.preset, pair.mode, 25, .{ .mobile = .{ .model = model, .assets = &g.font_assets } });
+        const international = g.sequence[0].usesIntl();
+        const io = if (international) system_io else std.Io.failing;
+        const assets = if (international) &g.font_assets else g.font_assets[0..font_paths.len];
+        try g.runner.init(allocator, io, ctx.device, &g.fonts, pair.preset, pair.mode, 25, international, .{ .mobile = .{
+            .model = model,
+            .assets = assets,
+            .fallback = if (g.system_fonts) |*fonts| fonts.provider() else .none,
+        } });
         g.runner_ready = true;
         g.runner.profile_drawer = !g.soak;
         g.runner.paint_table = g.paint_table;
@@ -142,11 +168,11 @@ const Game = struct {
     }
 
     fn warmPhase(g: *Game) !void {
-        const phase = phases[g.phase];
+        const phase = g.sequence[g.phase];
         try g.runner.start(phase);
         g.warm_left = switch (phase) {
             .fill, .colour, .rainbow, .slide, .fade, .tint, .parked_timer, .clipped_fade, .scrolled_fade, .hidden_tween, .button_pulse => 60,
-            .scroll, .scroll_timer, .clipped_rows => workload.phase_frames,
+            .scroll, .scroll_timer, .clipped_rows, .rewrap, .rewrap_churn => workload.phase_frames,
             .rich_text => rich_frames,
         };
         g.prime = false;
@@ -246,7 +272,7 @@ const Game = struct {
             g.warm_left -= 1;
             if (g.warm_left == 0) {
                 // Replay the same rich inputs and resolve plain rows before measuring paint-only updates.
-                try g.runner.start(phases[g.phase]);
+                try g.runner.start(g.sequence[g.phase]);
                 g.update_index = 0;
                 g.prime = true;
             }
@@ -271,12 +297,12 @@ const Game = struct {
         const pair = pairs[g.pair];
         var name_buf: [64]u8 = undefined;
         const name = try std.fmt.bufPrint(&name_buf, "{s} / {s} / {s}{s}", .{
-            phases[g.phase].name(),                                                                @tagName(pair.preset), @tagName(pair.mode),
+            g.sequence[g.phase].name(),                                                            @tagName(pair.preset), @tagName(pair.mode),
             if (g.runner.phase.usesPaint()) (if (g.paint_table) " / table" else " / CPU") else "",
         });
         var scratch: [g.timings.len]u64 = undefined;
         const q = metrics.summarize(g.timings[0..g.timing_count], &scratch);
-        log(try g.totals.format(&g.rows[g.pair * phases.len + g.phase], name, q));
+        log(try g.totals.format(&g.rows[g.pair * g.sequence.len + g.phase], name, q));
         if (g.timing_count != 0) {
             var profile_buf: [256]u8 = undefined;
             log(try metrics.formatProfile(&profile_buf, name, g.timings[0..g.timing_count], &scratch));
@@ -292,7 +318,7 @@ const Game = struct {
         }
         if (g.selected != null) return g.startPhase();
         g.phase += 1;
-        if (g.phase < phases.len) return g.startPhase();
+        if (g.phase < g.sequence.len) return g.startPhase();
 
         g.phase = 0;
         g.pair += 1;
@@ -300,7 +326,7 @@ const Game = struct {
             log("Full cycle (CPU thread ms median/p95/max)");
             log(metrics.table_header);
             log(metrics.table_separator);
-            for (&g.rows) |*row| log(row[0..std.mem.sliceTo(row, 0).len :0]);
+            for (g.rows[0 .. pairs.len * g.sequence.len]) |*row| log(row[0..std.mem.sliceTo(row, 0).len :0]);
             g.pair = 0;
         }
         try g.startPair(ctx);
@@ -308,6 +334,7 @@ const Game = struct {
 
     pub fn quit(g: *Game, _: *host.app.Context) void {
         if (g.runner_ready) g.runner.deinit();
+        if (g.system_fonts) |*fonts| fonts.deinit();
         g.font_memory.deinit();
     }
 };

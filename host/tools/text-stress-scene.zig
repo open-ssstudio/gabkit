@@ -4,6 +4,7 @@ const Rng = @import("gk_rng").Rng;
 const ui = host.ui;
 const text = host.text;
 const rich = ui.host.rich;
+const intl = @import("text-stress-intl.zig");
 
 pub const width = 1080;
 pub const height = 2160;
@@ -29,9 +30,15 @@ pub const Phase = enum {
     hidden_tween,
     button_pulse,
     clipped_rows,
+    rewrap,
+    rewrap_churn,
 
     pub fn usesPaint(phase: Phase) bool {
-        return @backingInt(phase) >= @backingInt(Phase.scroll);
+        return @backingInt(phase) >= @backingInt(Phase.scroll) and !phase.usesIntl();
+    }
+
+    pub fn usesIntl(phase: Phase) bool {
+        return phase == .rewrap or phase == .rewrap_churn;
     }
 
     pub fn usesList(phase: Phase) bool {
@@ -62,9 +69,15 @@ pub const Phase = enum {
             .hidden_tween => "Hidden tween",
             .button_pulse => "Button pulse + scrolled list",
             .clipped_rows => "Scroll + clipped bars",
+            .rewrap => "Re-wrap",
+            .rewrap_churn => "Re-wrap + churn",
         };
     }
 };
+
+pub const legacy_phases = std.enums.values(Phase)[0..@backingInt(Phase.rewrap)];
+pub const intl_phases: []const Phase = &.{ .rewrap, .rewrap_churn };
+pub const intl_video_frames = 10 * fps;
 
 pub const original_phases: []const Phase = &.{ .fill, .colour, .rich_text, .rainbow };
 pub const paint_phases: []const Phase = &.{
@@ -259,13 +272,14 @@ pub const Scene = struct {
     screen: ui.Screen,
     scroll: ui.Screen,
     clipped_rows: ui.Screen,
+    international: ?International = null,
     nodes: []const ui.uib.Node,
     buffers: rich.Buffers,
     rng: Rng = .init(seed),
     preset: Preset,
     share: u8,
 
-    pub fn init(a: std.mem.Allocator, ui_a: std.mem.Allocator, engine: *text.Engine, api: ui.text_api.Engine, fonts: *const Fonts, preset: Preset, mode: ui.text_api.GlyphMode, share: u8) !Scene {
+    pub fn init(a: std.mem.Allocator, ui_a: std.mem.Allocator, engine: *text.Engine, api: ui.text_api.Engine, fonts: *const Fonts, preset: Preset, mode: ui.text_api.GlyphMode, share: u8, international: bool, mobile: bool) !Scene {
         var arena: std.heap.ArenaAllocator = .init(a);
         errdefer arena.deinit();
         const temp = arena.allocator();
@@ -300,11 +314,23 @@ pub const Scene = struct {
         errdefer screen.deinit();
         var scroll = try makeScrollScreen(temp, ui_a, api, spec.columns, false);
         errdefer scroll.deinit();
-        const clipped_rows = try makeScrollScreen(temp, ui_a, api, spec.columns, true);
-        return .{ .memory = arena, .screen = screen, .scroll = scroll, .clipped_rows = clipped_rows, .nodes = nodes, .buffers = buffers, .preset = preset, .share = share };
+        var clipped_rows = try makeScrollScreen(temp, ui_a, api, spec.columns, true);
+        errdefer clipped_rows.deinit();
+        return .{
+            .memory = arena,
+            .screen = screen,
+            .scroll = scroll,
+            .clipped_rows = clipped_rows,
+            .international = if (international) try International.init(temp, ui_a, engine, api, preset, mode, mobile) else null,
+            .nodes = nodes,
+            .buffers = buffers,
+            .preset = preset,
+            .share = share,
+        };
     }
 
     pub fn deinit(scene: *Scene) void {
+        if (scene.international) |*column| column.screen.deinit();
         scene.clipped_rows.deinit();
         scene.scroll.deinit();
         scene.screen.deinit();
@@ -312,11 +338,13 @@ pub const Scene = struct {
     }
 
     pub fn activeScreen(scene: *Scene, phase: Phase) *ui.Screen {
+        if (phase.usesIntl()) return &scene.international.?.screen;
         if (phase == .clipped_rows) return &scene.clipped_rows;
         return if (phase.usesList()) &scene.scroll else &scene.screen;
     }
 
     pub fn reset(scene: *Scene, phase: Phase) !void {
+        if (phase.usesIntl()) return scene.international.?.reset();
         if (phase.usesList()) {
             const screen = scene.activeScreen(phase);
             const tail = screen.runtime.nodes.len - List.tail_nodes;
@@ -340,9 +368,10 @@ pub const Scene = struct {
         }
     }
 
-    pub fn update(scene: *Scene, phase: Phase, frame: usize) !void {
+    pub fn update(scene: *Scene, phase: Phase, frame: usize, live_elapsed: ?u64) !void {
         switch (phase) {
             .fill => {},
+            .rewrap, .rewrap_churn => try scene.international.?.update(phase, frame, live_elapsed),
             else => try scene.updatePaint(phase, frame, 0),
             .colour => for (1..scene.nodes.len) |index| {
                 var tint = [1]u8{'#'} ++ std.fmt.bytesToHex(scene.randomTint()[0..3].*, .upper);
@@ -448,6 +477,102 @@ pub const Scene = struct {
             @intCast(80 + scene.rng.below(176)),
             255,
         };
+    }
+};
+
+const International = struct {
+    const scripts = intl.paragraphs.len;
+    const column_id = 1;
+    const first_paragraph = 2;
+    const margin = 24;
+    const max_width = width - 2 * margin;
+    const min_width = max_width * 0.35;
+    const desktop_chain = (&[1]text.FontFile{text.bundled_fonts[0]} ++ intl.desktop_fonts ++ text.bundled_fonts[1..]);
+
+    screen: ui.Screen,
+    count: usize,
+    wrap_width: f32 = max_width,
+    rng: Rng = .init(seed),
+    han_index: usize = 0,
+
+    fn init(temp: std.mem.Allocator, a: std.mem.Allocator, engine: *text.Engine, api: ui.text_api.Engine, preset: Preset, mode: ui.text_api.GlyphMode, mobile: bool) !International {
+        const fonts = if (mobile) text.bundled_fonts else desktop_chain;
+        const size = preset.spec().size;
+        _ = try engine.addStyle(.{ .name = "intl", .fonts = fonts, .size = size, .mode = mode });
+
+        const count: usize = scripts * (if (preset == .standard) @as(usize, 4) else 8);
+        const nodes = try temp.alloc(ui.uib.Node, first_paragraph + count);
+        nodes[0] = root(nodes.len);
+        nodes[column_id] = .{
+            .end = @intCast(nodes.len),
+            .component = null,
+            .local = .{
+                .name = "Paragraphs",
+                .offset = .{ margin, margin },
+                .size = .{ .w = .{ .px = max_width }, .h = .{ .fit = 0 } },
+                .layout = .{ .column = .{ .gap = size * 0.27, .align_cross = .stretch } },
+            },
+        };
+        for (nodes[first_paragraph..], 0..) |*node, row| {
+            const index = row + first_paragraph;
+            const script = row % scripts;
+            node.* = label(index, try std.fmt.allocPrint(temp, "Paragraph{d}", .{row}), "intl", intl.paragraphs[script].sample, ink, 0, 0, 0);
+            node.local.size = .{ .w = .fill, .h = .{ .fit = 0 } };
+            node.local.text.?.wrap = .word;
+            node.local.text.?.line_height = 1.14;
+        }
+        return .{ .screen = try makeScreen(a, api, nodes), .count = count };
+    }
+
+    fn nodeAt(column: *International, index: usize) ui.NodeHandle {
+        return column.screen.node(column.screen.runtime.publicId(@intCast(index)));
+    }
+
+    fn reset(column: *International) !void {
+        column.rng = .init(seed);
+        column.wrap_width = max_width;
+        try column.nodeAt(column_id).set(.w, .{ .px = max_width });
+        for (0..column.count) |row| {
+            try column.nodeAt(first_paragraph + row).set(.text, .{ .literal = intl.paragraphs[row % scripts].sample });
+        }
+    }
+
+    fn update(column: *International, phase: Phase, frame: usize, live_elapsed: ?u64) !void {
+        const period = 3 * fps;
+        const position: f32 = if (live_elapsed) |elapsed|
+            @as(f32, @floatFromInt(elapsed % (3 * std.time.ns_per_s))) * (fps / @as(f32, std.time.ns_per_s))
+        else
+            @floatFromInt(frame % period);
+        // The fractional phase avoids duplicate replay widths in the two-entry layout cache at each reversal.
+        const angle = (2 * std.math.pi / @as(f32, period)) * (position + 0.25);
+        column.wrap_width = min_width + (max_width - min_width) * (0.5 + 0.5 * @cos(angle));
+        try column.nodeAt(column_id).set(.w, .{ .px = column.wrap_width });
+        if (phase != .rewrap_churn) return;
+
+        // Select one of every four copies of each script, spread throughout the column.
+        var buf: [intl.buffer_size]u8 = undefined;
+        for (0..column.count / (4 * scripts)) |group| {
+            for (0..scripts) |script| {
+                const row = (group * 4 + column.rng.below(4)) * scripts + script;
+                const handle = column.nodeAt(first_paragraph + row);
+                const previous = column.screen.runtime.readNode(handle.id).?.p.text.?.str.literal;
+                while (true) {
+                    const sentence = try intl.sentence(&buf, script, &column.rng, column.han_index);
+                    if (script == intl.cjk) column.han_index +%= 1;
+                    if (std.mem.eql(u8, previous, sentence)) continue;
+                    try handle.set(.text, .{ .literal = sentence });
+                    break;
+                }
+            }
+        }
+    }
+
+    pub fn lineCount(column: *const International, api: ui.text_api.Engine) usize {
+        var lines: usize = 0;
+        for (column.screen.runtime.nodes[first_paragraph..]) |*n| {
+            if (n.text_block) |block| lines += api.lines(block.id).len;
+        }
+        return lines;
     }
 };
 

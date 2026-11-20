@@ -12,7 +12,15 @@ const atlas: host.text.AtlasConfig = .{};
 
 const Target = union(enum) { offscreen: gpu.Offscreen, window: *sdl.SDL_Window };
 const PanelSource = enum { window, shots, video, mobile };
-const PanelConfig = union(enum) { none, desktop, mobile: struct { model: []const u8, assets: []const host.text.FontAsset } };
+const PanelConfig = union(enum) {
+    none,
+    desktop,
+    mobile: struct {
+        model: []const u8,
+        assets: []const host.text.FontAsset,
+        fallback: host.text.FallbackProvider,
+    },
+};
 
 pub const Runner = struct {
     ui_count: std.testing.FailingAllocator,
@@ -28,6 +36,7 @@ pub const Runner = struct {
     mode: ui.text_api.GlyphMode,
     device_name: []const u8,
     phase: Phase = .fill,
+    phase_started_at: u64 = 0,
     cache_geometry: bool = true,
     geometry_revision: u64 = 0,
     scroll_glyphs: usize = 0,
@@ -42,7 +51,7 @@ pub const Runner = struct {
 
     const Timed = struct { times: metrics.Times, stamp: u64 };
 
-    pub fn init(r: *Runner, a: std.mem.Allocator, io: std.Io, device: gpu.Device, fonts: *const workload.Fonts, preset: Preset, mode: ui.text_api.GlyphMode, share: u8, panel_config: PanelConfig) !void {
+    pub fn init(r: *Runner, a: std.mem.Allocator, io: std.Io, device: gpu.Device, fonts: *const workload.Fonts, preset: Preset, mode: ui.text_api.GlyphMode, share: u8, international: bool, panel_config: PanelConfig) !void {
         r.* = .{
             .ui_count = .init(a, .{}),
             .text_count = .init(a, .{}),
@@ -58,10 +67,11 @@ pub const Runner = struct {
         r.engine = try .init(r.text_count.allocator(), io, .{
             .atlas = atlas,
             .assets = if (panel_config == .mobile) panel_config.mobile.assets else host.text.bundled_assets,
+            .fallback = if (panel_config == .mobile) panel_config.mobile.fallback else .none,
         });
         errdefer r.engine.deinit();
         r.timer = .{ .engine = r.engine.apiEngine() };
-        r.scene = try .init(a, r.ui_count.allocator(), &r.engine, r.timer.apiEngine(), fonts, preset, mode, share);
+        r.scene = try .init(a, r.ui_count.allocator(), &r.engine, r.timer.apiEngine(), fonts, preset, mode, share, international, panel_config == .mobile);
         errdefer r.scene.deinit();
         r.drawer = try .init(r.drawer_count.allocator(), device, .{});
         errdefer r.drawer.deinit();
@@ -70,8 +80,8 @@ pub const Runner = struct {
         errdefer r.drawer.releaseTexture(r.kit_texture.?);
         switch (panel_config) {
             .none => {},
-            .desktop => r.panel = try .init(a, &r.engine, fonts, mode, null),
-            .mobile => |mobile| r.panel = try .init(r.ui_count.allocator(), &r.engine, fonts, mode, mobile.model),
+            .desktop => r.panel = try .init(a, &r.engine, fonts, mode, null, international),
+            .mobile => |mobile| r.panel = try .init(r.ui_count.allocator(), &r.engine, fonts, mode, mobile.model, international),
         }
     }
 
@@ -87,6 +97,7 @@ pub const Runner = struct {
         try r.scene.reset(phase);
         if (r.phase != phase) r.geometry_revision +%= 1;
         r.phase = phase;
+        if (phase.usesIntl()) r.phase_started_at = sdl.SDL_GetTicksNS();
         r.clearHistory();
         r.latest = null;
         r.accumulated = @splat(.{});
@@ -112,7 +123,10 @@ pub const Runner = struct {
         r.timer.ns = 0;
         r.timer.calls = 0;
         const start_ns = metrics.cpuTime();
-        if (index) |frame_index| try r.scene.update(r.phase, frame_index);
+        if (index) |frame_index| {
+            const live_elapsed = if (target == .window and r.phase.usesIntl()) stamp -| r.phase_started_at else null;
+            try r.scene.update(r.phase, frame_index, live_elapsed);
+        }
         const screen = r.scene.activeScreen(r.phase);
         const rebuilds = screen.cache.rebuilds;
         const patches = screen.cache.patches;
@@ -197,6 +211,8 @@ pub const Runner = struct {
             .pages = r.engine.stats().atlas_bytes / (@as(usize, atlas.page_size) * atlas.page_size),
             .allocations = allocs,
             .sdl_live = metrics.Memory.liveBytes(),
+            .wrap_width = if (r.phase.usesIntl()) r.scene.international.?.wrap_width else 0,
+            .line_count = if (r.phase.usesIntl()) r.scene.international.?.lineCount(r.timer.engine) else 0,
         };
         if (r.panel != null) r.record(sample, presented_at, warmed);
         return sample;
@@ -243,24 +259,27 @@ pub const Panel = struct {
     nodes: []ui.uib.Node,
     model: ?[]const u8,
     backdrop: gpu.World,
+    international: bool,
 
-    pub fn init(a: std.mem.Allocator, engine: *host.text.Engine, fonts: *const workload.Fonts, mode: ui.text_api.GlyphMode, model: ?[]const u8) !Panel {
+    pub fn init(a: std.mem.Allocator, engine: *host.text.Engine, fonts: *const workload.Fonts, mode: ui.text_api.GlyphMode, model: ?[]const u8, international: bool) !Panel {
         const label_names = [_][]const u8{ "Title", "Activity", "Total", "Layout", "Shaping", "Emit", "Drawer", "Atlas", "Allocations", "AllocBytes", "Footer", "Device", "GPU", "Live" };
         const names = label_names[0..if (model == null) label_names.len - 3 else label_names.len];
         _ = try engine.addStyle(.{ .name = "panel", .fonts = fonts.chain(), .size = 25, .mode = mode });
         _ = try engine.addStyle(.{ .name = "panel-title", .fonts = fonts.chain(), .size = 33, .mode = mode });
-        const nodes = try a.alloc(ui.uib.Node, names.len + 1);
+        const nodes = try a.alloc(ui.uib.Node, names.len + 1 + @as(usize, @intFromBool(international)));
         errdefer a.free(nodes);
         nodes[0] = workload.root(nodes.len);
-        var y: f32 = if (model == null) 1757 else 1658;
-        for (names, nodes[1..], 1..) |name, *node, index| {
+        var y: f32 = (if (model == null) @as(f32, 1757) else 1658) - (if (international) @as(f32, 33) else 0);
+        for (names, nodes[1..][0..names.len], 1..) |name, *node, index| {
             const title = index == 1;
             const pitch: f32 = if (title) 46 else 33;
             const tint = if (title) "#91E3FF" else if (index >= 11) "#AAC1D2" else "#F3F8FF";
             node.* = workload.label(index, name, if (title) "panel-title" else "panel", "", tint, 42, y, pitch);
             y += pitch;
         }
+        if (international) nodes[nodes.len - 1] = workload.label(nodes.len - 1, "Wrap", "panel", "", "#91E3FF", 42, y, 33);
         return .{
+            .international = international,
             .screen = try workload.makeScreen(a, engine.apiEngine(), nodes),
             .nodes = nodes,
             .model = model,
@@ -340,10 +359,13 @@ pub const Panel = struct {
             },
             .video => try panel.line(11, "CPU time measured in an uncaptured pass / {s}", .{r.device_name}),
         }
+        if (panel.international) try panel.line(panel.nodes.len - 1, "Wrap {d:.1} px  |  {d} lines", .{
+            if (stats) |s| s.wrap_width else 0, if (stats) |s| s.line_count else 0,
+        });
         const collected = try panel.screen.collect();
         const scaled = panel.screen.runtime.scale;
         const origin = ui.layout.origin(&panel.screen.runtime);
-        const extra: f32 = if (panel.model == null) 0 else 99;
+        const extra: f32 = (if (panel.model == null) @as(f32, 0) else 99) + (if (panel.international) @as(f32, 33) else 0);
         panel.backdrop.solid.dst = .{
             .x = origin[0] + 24 * scaled,
             .y = origin[1] + (1741 - extra) * scaled,
@@ -358,7 +380,7 @@ pub const Panel = struct {
         const content = try std.fmt.bufPrint(&buf, fmt, args);
         const id = panel.screen.runtime.publicId(@intCast(index));
         const node = panel.screen.node(id);
-        if (panel.model != null and (index >= 2 and index <= 10 or index == 14)) {
+        if (panel.model != null and (index >= 2 and index <= 10 or index >= 14)) {
             // Give each digit a stable shaping-cache key as timings and counters change.
             var display: [1024]u8 = undefined;
             var writer = std.Io.Writer.fixed(&display);
