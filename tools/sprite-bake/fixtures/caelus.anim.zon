@@ -1,0 +1,3 @@
+.{
+    .clips = .{.{ .name = "Swipe Left", .frames = .{"swipe"}, .ms = 100, .loop = .once }},
+}

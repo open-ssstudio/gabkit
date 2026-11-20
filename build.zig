@@ -10,6 +10,7 @@ const Mod = struct {
 };
 
 const mods = [_]Mod{
+    .{ .name = "gk_anim", .path = "src/anim/root.zig", .deps = &.{} },
     .{ .name = "gk_foundation", .path = "src/foundation/root.zig", .deps = &.{} },
     .{ .name = "gk_hash", .path = "src/hash/root.zig", .deps = &.{"gk_foundation"} },
     .{ .name = "gk_rng", .path = "src/rng/root.zig", .deps = &.{ "gk_foundation", "gk_hash" } },
@@ -127,6 +128,16 @@ pub fn build(b: *std.Build) void {
     const update_dmath_vectors = b.addUpdateSourceFiles();
     update_dmath_vectors.addCopyFileToSource(dmath_vectors_file, "src/numeric/dmath_vectors.txt");
     b.step("dmath-vectors", "Regenerate the committed deterministic math vectors").dependOn(&update_dmath_vectors.step);
+
+    if (b.isRoot()) {
+        const stb = b.dependency("stb", .{});
+        const sprite_baker = spriteBakeExecutable(b, stb);
+        const sprite_run = b.addRunArtifact(sprite_baker);
+        sprite_run.addPassthruArgs();
+        sprite_run.has_side_effects = true;
+        b.step("sprite-bake", "Run the sprite set baker").dependOn(&sprite_run.step);
+        addSpriteBakeTests(b, stb, sprite_baker, host_gabkit.import_table.get("gk_anim").?, test_all);
+    }
 
     // Config baker: JSON/CSV sources -> GabKit config blobs.
     const bake_options: std.Build.Module.CreateOptions = .{
@@ -291,4 +302,145 @@ fn gumModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
     options.addOption(?[]const u8, "gum_project", null);
     gum.addImport("gk_gum_options", options.createModule());
     return gum;
+}
+
+pub const SpriteSetOptions = struct {
+    name: []const u8,
+    /// Directory containing the sidecar, PNG frames or sheet, and JSON descriptor.
+    source: std.Build.LazyPath,
+    format: enum { png, caelus, aseprite } = .png,
+    manifest: ?[]const u8 = null,
+    descriptor: []const u8 = "sheet.json",
+    image: ?[]const u8 = null,
+    caelus_pivot: enum { trimmed, source } = .trimmed,
+    page_size: u16 = 2048,
+    padding: u16 = 1,
+    premultiply: bool = true,
+    /// Declares the exact number of individually addressable output paths. Null
+    /// allows any count and leaves the pages accessed via the output directory.
+    page_count: ?usize = 1,
+};
+
+pub const BakedSpriteSet = struct {
+    blob: std.Build.LazyPath,
+    pages: []std.Build.LazyPath,
+    zig_module: *std.Build.Module,
+    directory: std.Build.LazyPath,
+};
+
+pub fn addSpriteSet(b: *std.Build, dep: *std.Build.Dependency, options: SpriteSetOptions) BakedSpriteSet {
+    const package = dep.builder;
+    return runSpriteBake(b, spriteBakeExecutable(package, package.dependency("stb", .{})), options);
+}
+
+fn spriteBakeExecutable(b: *std.Build, stb: *std.Build.Dependency) *std.Build.Step.Compile {
+    const name = "gk-sprite-bake";
+    for (b.getInstallStep().dependencies.items) |step| {
+        const install = step.cast(std.Build.Step.InstallArtifact) orelse continue;
+        if (std.mem.eql(u8, install.artifact.name, name)) return install.artifact;
+    }
+    const anim = b.createModule(.{
+        .root_source_file = b.path("src/anim/root.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    const baker = b.addExecutable(.{ .name = name, .root_module = spriteBakeModule(b, stb, anim, "main.zig") });
+    b.installArtifact(baker);
+    return baker;
+}
+
+fn runSpriteBake(b: *std.Build, baker: *std.Build.Step.Compile, options: SpriteSetOptions) BakedSpriteSet {
+    const run = b.addRunArtifact(baker);
+    run.addArg(options.name);
+    // Run hashes directory arguments by path. Snapshot files so edits and wildcard
+    // membership changes produce a different input path.
+    const snapshot = b.addWriteFiles().addCopyDirectory(options.source, "sources", .{});
+    run.addDirectoryArg2(snapshot, .{ .make_absolute = true });
+    const output = run.addOutputDirectoryArg2("sprite-set", .{});
+    run.addArgs(&.{
+        "--format",       @tagName(options.format),
+        "--descriptor",   options.descriptor,
+        "--caelus-pivot", @tagName(options.caelus_pivot),
+        "--page-size",    b.fmt("{d}", .{options.page_size}),
+        "--padding",      b.fmt("{d}", .{options.padding}),
+    });
+    if (options.manifest) |manifest| run.addArgs(&.{ "--manifest", manifest });
+    if (!options.premultiply) run.addArg("--straight");
+    if (options.image) |image| run.addArgs(&.{ "--image", image });
+    if (options.page_count) |count| run.addArgs(&.{ "--page-count", b.fmt("{d}", .{count}) });
+
+    const pages = b.allocator.alloc(std.Build.LazyPath, options.page_count orelse 0) catch @panic("OOM");
+    for (pages, 0..) |*page, i| page.* = output.path(b, b.fmt("{s}-{d}.png", .{ options.name, i }));
+    return .{
+        .blob = output.path(b, b.fmt("{s}.gkss", .{options.name})),
+        .pages = pages,
+        .zig_module = b.createModule(.{ .root_source_file = output.path(b, b.fmt("{s}.zig", .{options.name})) }),
+        .directory = output,
+    };
+}
+
+fn spriteBakeModule(b: *std.Build, stb: *std.Build.Dependency, anim: *std.Build.Module, file: []const u8) *std.Build.Module {
+    const mod = b.createModule(.{
+        .root_source_file = b.path(b.fmt("tools/sprite-bake/{s}", .{file})),
+        .target = b.graph.host,
+        .optimize = .Debug,
+        .link_libc = true,
+        .imports = &.{.{ .name = "gk_anim", .module = anim }},
+    });
+    mod.addIncludePath(stb.path("."));
+    mod.addCSourceFile(.{ .file = b.path("tools/sprite-bake/png.c"), .flags = &.{} });
+    return mod;
+}
+
+fn addSpriteBakeTests(b: *std.Build, stb: *std.Build.Dependency, baker: *std.Build.Step.Compile, anim: *std.Build.Module, test_all: *std.Build.Step) void {
+    const generate = b.addRunArtifact(b.addExecutable(.{
+        .name = "sprite-fixtures",
+        .root_module = spriteBakeModule(b, stb, anim, "generate-fixtures.zig"),
+    }));
+    const inputs = generate.addOutputDirectoryArg2("fixtures", .{});
+    const example = SpriteSetOptions{ .name = "example", .source = inputs.path(b, "png") };
+    const baked = runSpriteBake(b, baker, example);
+    const caelus = runSpriteBake(b, baker, .{
+        .name = "caelus",
+        .source = inputs.path(b, "caelus"),
+        .format = .caelus,
+        .premultiply = false,
+    });
+    const source_pivot = runSpriteBake(b, baker, .{
+        .name = "caelus_source",
+        .source = inputs.path(b, "caelus"),
+        .format = .caelus,
+        .caelus_pivot = .source,
+    });
+    const aseprite = runSpriteBake(b, baker, .{
+        .name = "aseprite",
+        .source = inputs.path(b, "aseprite"),
+        .format = .aseprite,
+    });
+    const test_mod = spriteBakeModule(b, stb, anim, "tests.zig");
+    for ([_]struct { name: []const u8, set: BakedSpriteSet }{
+        .{ .name = "example", .set = baked },
+        .{ .name = "caelus", .set = caelus },
+        .{ .name = "caelus_source", .set = source_pivot },
+        .{ .name = "aseprite", .set = aseprite },
+    }) |fixture| {
+        test_mod.addAnonymousImport(b.fmt("{s}_blob", .{fixture.name}), .{ .root_source_file = fixture.set.blob });
+        test_mod.addAnonymousImport(b.fmt("{s}_page", .{fixture.name}), .{ .root_source_file = fixture.set.pages[0] });
+        test_mod.addImport(fixture.name, fixture.set.zig_module);
+    }
+    const run = b.addRunArtifact(b.addTest(.{ .root_module = test_mod }));
+    b.step("test-sprite-bake", "Run sprite baker and importer tests").dependOn(&run.step);
+    test_all.dependOn(&run.step);
+
+    const step = b.step("sprite-example", "Install the generated example sprite set and its source frames");
+    for ([_]struct { source: std.Build.LazyPath, subdir: []const u8 }{
+        .{ .source = example.source, .subdir = "sprite-example/source" },
+        .{ .source = baked.directory, .subdir = "sprite-example/baked" },
+    }) |dir| {
+        step.dependOn(&b.addInstallDirectory(.{
+            .source_dir = dir.source,
+            .install_dir = .prefix,
+            .install_subdir = dir.subdir,
+        }).step);
+    }
 }

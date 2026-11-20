@@ -29,7 +29,7 @@ Toolchain: **Zig 0.17.1** (installed at `~/.local/bin/zig`). Every std API named
  Game (Zig)           rules, content behaviours, schemas, balance       ← per game, e.g. resss02-core
    │
  GabKit (Zig)         foundation, rng, numeric stores, config, save,    ← this repo, game-agnostic
-   │                  flow, ui-policy, boundary helpers
+   │                  flow, ui-policy, sprite presentation, boundary helpers
    │  C ABI (generated header + bindings)
    ▼
  Host                 rendering, audio playback, input sampling,        ← SDL3/Zig (new games), MonoGame/C# (snkrx)
@@ -48,6 +48,9 @@ Toolchain: **Zig 0.17.1** (installed at `~/.local/bin/zig`). Every std API named
   other languages.
 - **Game rules depend only on GabKit and std**, never on the host. A test asserts that the rules build and run
   headless (`zig build test`) with no host present. This is the same rule as resss02's G2.
+
+- [Sprite animation](anim.md) is a headless presentation subsystem. The game advances it from explicit time
+  deltas, and the host renders its quads using the baked atlas pages. The simulation owns gameplay timing.
 
 ## 3. The host boundary
 
@@ -215,9 +218,11 @@ src/
   flow/                 tick-driven state machines, badges, stage events, time scale
   sequencing/           SoA columns, recording, clip scheduler, speed-up governor
   ui_policy/            input, button timing, layout and safe-area math, tweens, navigation, resources
+  anim/                 baked sprite sets, frame players, pivoted quads, stable Y sorting
   abi/                  exported C functions (the only place `export fn` appears)
 tools/
   bake/                 config baker CLI (JSON/CSV → blob, constants)
+  sprite-bake/          sprite set baker (PNG frames or JSON-hash sheets → GKSS, atlases, Zig IDs)
   bindgen/              gabkit.h + GabKit.g.cs generator
 mono/GabKit.Mono/       C# module for MonoGame hosts: bindings, Gum draw-list executor, C#-logic support (§3)
 tests/csharp/           C# smoke test against the real library (scripts/csharp-smoke.sh)

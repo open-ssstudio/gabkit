@@ -1,0 +1,14 @@
+.{
+    .default_ms = 80,
+    .pivots = .{.{ .frame = "walk_10.png", .pivot = .{ 0.25, 0.5 } }},
+    .clips = .{
+        .{ .name = .walk, .frames = .{"walk_*"} },
+        .{
+            .name = .attack,
+            .frames = .{ "walk_2.png", "attack_1.png" },
+            .durations_ms = .{ 35, 60 },
+            .loop = .once,
+            .events = .{.{ .frame = 1, .name = .impact }},
+        },
+    },
+}

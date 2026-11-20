@@ -72,6 +72,7 @@ Source: GabCore (`Hexpion/GabCore`) at `d1935e7e` on `feat/hex-collections`, rea
 | D5 | Motion | 0.6k | Optional (math) | S / M (tween) | | |
 | D6 | ResourceManager | 2.0k | Optional (cache core) | S–M | | |
 | D7 | GParticle | 1.9k | Port lease pool only | M | | |
+| D8 | [Frame-by-frame sprites](anim.md) | – | Built in GabKit | – | ○ | ○ |
 | E1 | Server / CAS auth | 6.5k | Gated | L | | |
 | E2 | IAP (Purchasing) | 1.1k | Gated | M | | |
 | E3 | Ads | 0.5k | Host | – | | |

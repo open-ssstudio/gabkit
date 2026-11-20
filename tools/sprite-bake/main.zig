@@ -1,0 +1,88 @@
+const std = @import("std");
+const input = @import("import.zig");
+const pack = @import("pack.zig");
+const baker = @import("bake.zig");
+
+const usage =
+    \\Usage: gk-sprite-bake NAME SOURCE_DIR OUTPUT_DIR [options]
+    \\  --format png|caelus|aseprite        --manifest FILE.anim.zon
+    \\  --descriptor FILE.json             --image FILE.png
+    \\  --caelus-pivot trimmed|source       --page-size PIXELS
+    \\  --padding PIXELS                   --straight
+    \\  --page-count COUNT
+    \\
+;
+
+pub fn main(init: std.process.Init) !void {
+    const a = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(a);
+    if (args.len == 2 and std.mem.eql(u8, args[1], "--help")) {
+        try std.Io.File.stdout().writeStreamingAll(init.io, usage);
+        return;
+    }
+    run(a, init.io, args[1..]) catch |err| {
+        if (err == error.Usage) std.Io.File.stderr().writeStreamingAll(init.io, usage) catch {};
+        if (args.len >= 3) {
+            std.log.err("bake '{s}' from '{s}': {s}", .{ args[1], args[2], @errorName(err) });
+        }
+        std.process.exit(1);
+    };
+}
+
+fn run(a: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !void {
+    if (args.len < 3) return error.Usage;
+    const name = args[0];
+    if (name.len == 0) return error.Usage;
+    for (name) |c| if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') return error.Usage;
+
+    var import_options: input.Options = .{};
+    var pack_options: pack.Options = .{};
+    var page_count: ?usize = null;
+    var i: usize = 3;
+    while (i < args.len) {
+        const arg = args[i];
+        i += 1;
+        if (std.mem.eql(u8, arg, "--straight")) {
+            pack_options.premultiply = false;
+            continue;
+        }
+        if (i == args.len) return error.Usage;
+        const value = args[i];
+        i += 1;
+        if (std.mem.eql(u8, arg, "--format")) {
+            import_options.format = std.meta.stringToEnum(input.Format, value) orelse return error.Usage;
+        } else if (std.mem.eql(u8, arg, "--manifest")) {
+            import_options.manifest = value;
+        } else if (std.mem.eql(u8, arg, "--descriptor")) {
+            import_options.descriptor = value;
+        } else if (std.mem.eql(u8, arg, "--image")) {
+            import_options.image = value;
+        } else if (std.mem.eql(u8, arg, "--caelus-pivot")) {
+            import_options.caelus_pivot = std.meta.stringToEnum(input.CaelusPivot, value) orelse return error.Usage;
+        } else if (std.mem.eql(u8, arg, "--page-size")) {
+            pack_options.page_size = try std.fmt.parseInt(u16, value, 10);
+        } else if (std.mem.eql(u8, arg, "--padding")) {
+            pack_options.padding = try std.fmt.parseInt(u16, value, 10);
+        } else if (std.mem.eql(u8, arg, "--page-count")) {
+            page_count = try std.fmt.parseInt(usize, value, 10);
+        } else return error.Usage;
+    }
+
+    const cwd: std.Io.Dir = .cwd();
+    const source = try cwd.openDir(io, args[1], .{ .iterate = true });
+    defer source.close(io);
+    const files = try baker.bake(a, try input.load(a, io, source, import_options), pack_options);
+    if (page_count) |expected| {
+        if (files.pages.len != expected) {
+            std.log.err("expected {d} atlas pages, baked {d}", .{ expected, files.pages.len });
+            return error.PageCountMismatch;
+        }
+    }
+    const out = try cwd.createDirPathOpen(io, args[2], .{});
+    defer out.close(io);
+    try out.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}.gkss", .{name}), .data = files.blob });
+    try out.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}.zig", .{name}), .data = files.enums });
+    for (files.pages, 0..) |page, index| {
+        try out.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}-{d}.png", .{ name, index }), .data = page });
+    }
+}
