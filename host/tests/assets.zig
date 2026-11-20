@@ -41,22 +41,30 @@ test "desktop asset reads on four workers and the app thread" {
     try assets.init(root);
     defer assets.deinit();
 
+    const Overlap = struct {
+        in_flight: std.atomic.Value(usize) = .init(0),
+        peak: std.atomic.Value(usize) = .init(0),
+    };
     const Reader = struct {
         result: anyerror!void = {},
         ready: std.Io.Event = .unset,
         start: *std.Io.Event,
         io: std.Io,
+        overlap: *Overlap,
 
         fn run(reader: *@This()) void {
             reader.ready.set(reader.io);
             reader.start.waitUncancelable(reader.io);
-            reader.result = check();
+            reader.result = check(reader.overlap);
         }
 
-        fn check() !void {
+        fn check(overlap: *Overlap) !void {
             const path = "fixture/message.txt";
             const expected = @embedFile("consumer/assets/fixture/message.txt");
             for (0..1000) |_| {
+                const active = overlap.in_flight.fetchAdd(1, .monotonic) + 1;
+                defer _ = overlap.in_flight.fetchSub(1, .monotonic);
+                _ = overlap.peak.fetchMax(active, .monotonic);
                 var buf: [expected.len]u8 = undefined;
                 try std.testing.expectEqual(expected.len, try assets.readInto(path, &buf));
                 try std.testing.expectEqualSlices(u8, expected, &buf);
@@ -70,7 +78,8 @@ test "desktop asset reads on four workers and the app thread" {
         }
     };
     var start: std.Io.Event = .unset;
-    var readers: [4]Reader = @splat(.{ .start = &start, .io = io });
+    var overlap: Overlap = .{};
+    var readers: [4]Reader = @splat(.{ .start = &start, .io = io, .overlap = &overlap });
     var threads: [readers.len]std.Thread = undefined;
     var spawned: usize = 0;
     {
@@ -82,7 +91,8 @@ test "desktop asset reads on four workers and the app thread" {
         }
         for (&readers) |*reader| reader.ready.waitUncancelable(io);
         start.set(io);
-        try Reader.check();
+        try Reader.check(&overlap);
     }
     for (readers) |reader| try reader.result;
+    try std.testing.expect(overlap.peak.load(.monotonic) >= 2);
 }

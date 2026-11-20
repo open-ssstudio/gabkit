@@ -761,7 +761,9 @@ pub const Tree = struct {
     /// Reserve the larger of the node's UTF-8 strings, localization keys and encoded rich records.
     /// Pass an argument byte budget to also reserve storage for setTextArgs.
     pub fn reserveTextFor(t: *Tree, node_id: Id, storage_bytes: usize, argument_bytes: ?usize) Error!void {
-        try t.reserveTextForClass(node_id, storage_bytes, argument_bytes, .{ .storage_bytes = storage_bytes });
+        try t.reserveTextForClass(node_id, storage_bytes, argument_bytes, .{
+            .storage_bytes = storage_bytes +| (argument_bytes orelse 0),
+        });
     }
 
     pub fn reserveTextForClass(t: *Tree, node_id: Id, storage_bytes: usize, argument_bytes: ?usize, selection: text.ReserveLayout) Error!void {

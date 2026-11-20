@@ -202,12 +202,12 @@ pub const Engine = struct {
     layouts: std.ArrayList(OwnedLayout) = .empty,
     free_layout: ?u16 = null,
     reserve_classes: std.ArrayList(ReservedClass) = .empty,
-    legacy_reserve: bool = false,
     reserve_misses: usize = 0,
 
     const ReservedClass = struct {
         limits: LayoutClass = .{},
         head: ?u16 = null,
+        first_slot: ?u16 = null,
     };
 
     /// The options' font paths, asset bytes and fallback provider must outlive the engine.
@@ -316,7 +316,7 @@ pub const Engine = struct {
 
     /// Call after registering the styles used by the reserved layouts.
     /// Later calls can grow existing classes in place or append more classes.
-    pub fn reserveText(engine: *Engine, cap: TextCapacity) api.Error!void {
+    pub fn reserveText(engine: *Engine, cap: TextCapacity) (api.Error || error{InvalidReserve})!void {
         const legacy: LayoutClass = .{
             .max_text_bytes = cap.max_text_bytes,
             .max_glyphs = cap.max_glyphs,
@@ -325,7 +325,9 @@ pub const Engine = struct {
             .layouts = cap.layouts,
             .max_rich_styles = cap.max_rich_styles,
         };
-        const classes = if (cap.classes.len != 0) cap.classes else (&legacy)[0..1];
+        const has_legacy = !std.meta.eql(legacy, LayoutClass{});
+        if (has_legacy and cap.classes.len != 0) return error.InvalidReserve;
+        const classes = if (has_legacy) (&legacy)[0..1] else cap.classes;
         const slot_limit = std.math.maxInt(u16) + 1;
         if (classes.len > slot_limit) return error.OutOfMemory;
         var new_slots: usize = 0;
@@ -365,7 +367,6 @@ pub const Engine = struct {
         try engine.reserve_classes.ensureTotalCapacity(engine.a, classes.len);
         while (engine.reserve_classes.items.len < classes.len) engine.reserve_classes.appendAssumeCapacity(.{});
         for (classes, 0..) |class, i| try engine.reserveClass(@intCast(i), class);
-        engine.legacy_reserve = cap.classes.len == 0 and engine.reserve_classes.items.len == 1;
 
         var sdf = false;
         var bitmap = false;
@@ -406,6 +407,7 @@ pub const Engine = struct {
             errdefer owned.deinit(engine.a);
             try needs.ensureCapacity(&owned, engine.a);
             class.head = @intCast(engine.layouts.items.len);
+            if (class.first_slot == null) class.first_slot = class.head;
             engine.layouts.appendAssumeCapacity(owned);
             class.limits.layouts += 1;
         }
@@ -563,7 +565,7 @@ pub const Engine = struct {
         const baseline = face.baseline * size;
         const line_height = @max(face.height, 0.01) * size * req.line_height;
         const needs = engine.layoutNeeds(ctx.size, req.rich != null);
-        const class = engine.selectClass(req, input_glyphs);
+        const class = engine.selectClass(req, input_glyphs, needs);
         const id = try engine.acquire(class, needs);
         const owned = engine.ownedLayout(id).?;
         errdefer engine.recycleLayout(id, owned, false);
@@ -1259,33 +1261,42 @@ pub const Engine = struct {
         return index;
     }
 
-    fn selectClass(engine: *const Engine, req: *const api.Request, glyphs_count: usize) ?usize {
+    fn selectClass(engine: *const Engine, req: *const api.Request, glyphs_count: usize, needs: LayoutNeeds) ?usize {
         const selection = req.reserve_layout orelse if (req.use_reserved_layout)
-            api.ReserveLayout{ .storage_bytes = req.text.len }
+            api.ReserveLayout{ .storage_bytes = 0 }
         else
             return null;
         const classes = engine.reserve_classes.items;
-        const index = switch (selection) {
-            .class => |i| i,
-            .storage_bytes => |bytes| blk: {
-                if (engine.legacy_reserve) break :blk 0;
-                var smallest: ?usize = null;
-                for (classes, 0..) |class, i| {
-                    const bound = class.limits.max_text_bytes;
-                    if (bound < bytes) continue;
-                    if (smallest == null or bound < classes[smallest.?].limits.max_text_bytes) smallest = i;
-                }
-                break :blk smallest orelse return null;
-            },
-        };
-        if (index >= classes.len) return null;
-        const limits = classes[index].limits;
-        if (req.text.len > limits.max_text_bytes or glyphs_count > limits.max_glyphs) return null;
-        if (req.rich) |attrs| {
-            if (attrs.styles.len > (limits.max_rich_styles orelse return null) or
-                attrs.objects.len > limits.max_objects.?) return null;
+        if (selection == .class) return if (selection.class < classes.len) selection.class else null;
+
+        var largest: usize = 0;
+        for (classes) |class| largest = @max(largest, class.limits.max_text_bytes);
+        const hint = @min(selection.storage_bytes, largest);
+        const text_bytes = @max(hint, req.text.len);
+        var smallest: ?usize = null;
+        var spare: ?usize = null;
+        for (classes, 0..) |class, i| {
+            const limits = class.limits;
+            const bound = limits.max_text_bytes;
+            if (bound < hint) continue;
+            if (bound >= text_bytes and glyphs_count <= limits.max_glyphs and
+                needs.lines <= (limits.max_lines orelse 0) and fitsAttributes(limits, req.rich))
+            {
+                if (smallest == null or bound < classes[smallest.?].limits.max_text_bytes) smallest = i;
+            } else if (class.first_slot) |slot| {
+                // Reserve grows slots in index order. The first slot has the largest capacity,
+                // and checking it even when live keeps class selection independent of exhaustion.
+                if ((spare == null or bound < classes[spare.?].limits.max_text_bytes) and
+                    needs.waste(engine.layouts.items[slot]) != null) spare = i;
+            }
         }
-        return index;
+        return smallest orelse spare;
+    }
+
+    fn fitsAttributes(limits: LayoutClass, attrs: ?api.Attributes) bool {
+        const rich_attrs = attrs orelse return true;
+        return rich_attrs.styles.len <= (limits.max_rich_styles orelse return false) and
+            rich_attrs.objects.len <= limits.max_objects.?;
     }
 
     fn acquire(engine: *Engine, class: ?usize, needs: LayoutNeeds) api.Error!api.LayoutId {

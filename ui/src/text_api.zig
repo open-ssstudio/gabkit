@@ -44,7 +44,7 @@ pub const Request = struct {
     shrink: ?Shrink = null,
     /// Allow this request to use a layout slot reserved for changing labels.
     use_reserved_layout: bool = false,
-    /// Select a class explicitly or by the node's configured storage budget.
+    /// Select a class explicitly or provide a lower-bound byte hint for automatic selection.
     reserve_layout: ?ReserveLayout = null,
 };
 

@@ -861,11 +861,12 @@ test "reserved text handles 1000 frames of new plain and rich values without all
     });
     try std.testing.expectEqual(0, engine.takeUploads().len);
     try title.reserveText(40, null);
-    for (labels[0..5]) |label| try label.reserveTextInClass(wire_bytes, null, 1);
+    for (labels[0..5]) |label| try label.reserveText(wire_bytes, null);
     try labels[5].reserveText(40, null);
     try screen.reserveRichText(wire_bytes, rich_cap);
     const typed_argument: ui.host.TypedNode(&.{.text}, struct {}) = .{ .screen = &rich_screen, .id = argument_label.id };
-    try typed_argument.reserveTextInClass(0, 40, 1);
+    try typed_argument.reserveText(0, 40);
+    try std.testing.expectEqual(40, rich_screen.runtime.readNode(argument_label.id).?.reserved_text.?.storage_bytes);
     try rich_screen.reserveRichText(wire_bytes, rich_cap);
     try screen.reserveCommands(800, 400);
     try rich_screen.reserveCommands(300, 240);
@@ -949,13 +950,17 @@ test "reserved text handles 1000 frames of new plain and rich values without all
     try std.testing.expectEqual(ui_bytes, ui_counts.allocated_bytes);
     try std.testing.expectEqual(text_bytes, text_counts.allocated_bytes);
 
+    const fixed_label = labels[2];
+    try fixed_label.reserveText(0, null);
     const over_capacity: [80]u8 = @splat('x');
     try title.set(.text, .{ .literal = &over_capacity });
     _ = try screen.frame();
-    try std.testing.expect(text_counts.allocated_bytes > text_bytes);
     const overflow_layout = screen.runtime.readNode(title.id).?.text_cache[0].?.layout.id;
-    try std.testing.expect(!engine.isReserved(overflow_layout));
-    try std.testing.expect(engine.stats().reserve_misses > 0);
+    try std.testing.expect(engine.isReserved(overflow_layout));
+    const fixed_layout = screen.runtime.readNode(fixed_label.id).?.text_cache[0].?.layout.id;
+    try std.testing.expect(engine.isReserved(fixed_layout));
+    try std.testing.expectEqual(0, engine.stats().reserve_misses);
+    try std.testing.expectEqual(text_bytes, text_counts.allocated_bytes);
     const grown = screen.commands(title.id).?;
     try std.testing.expectEqual(over_capacity.len, grown.end - grown.begin);
 
@@ -963,6 +968,9 @@ test "reserved text handles 1000 frames of new plain and rich values without all
     try title.set(.text, .{ .literal = &beyond_scratch });
     _ = try screen.frame();
     try std.testing.expect(ui_counts.allocated_bytes > ui_bytes);
+    const large_layout = screen.runtime.readNode(title.id).?.text_cache[0].?.layout.id;
+    try std.testing.expect(!engine.isReserved(large_layout));
+    try std.testing.expect(engine.stats().reserve_misses > 0);
     const large_range = screen.commands(title.id).?;
     try std.testing.expectEqual(beyond_scratch.len, large_range.end - large_range.begin);
 }

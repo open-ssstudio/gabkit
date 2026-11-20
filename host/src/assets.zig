@@ -6,6 +6,10 @@ pub const Error = error{ InvalidPath, NotFound, TooLarge, Io };
 // In Zig 0.17.1, Threaded's blocking openFile, length, readPositionalAll and close
 // (including openFile's stat and path handling) use per-call state and thread-local
 // cancellation on desktop. They do not use the instance's async/concurrent scheduler.
+comptime {
+    if (builtin.zig_version.order(.{ .major = 0, .minor = 17, .patch = 1 }) != .eq or builtin.zig_version.build != null)
+        @compileError("host.assets requires Zig 0.17.1: re-audit these ops on upgrade");
+}
 const io = std.Io.Threaded.global_single_threaded.io();
 const android = builtin.abi.isAndroid();
 var directory: ?std.Io.Dir = null;
