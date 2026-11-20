@@ -314,36 +314,7 @@ fn imageHeaders(b: *std.Build, stb: *std.Build.Dependency) std.Build.LazyPath {
     ,
         "            z->expanded = inflate_png(z->idata, ioff, &raw_len, s->img_x, s->img_y, z->depth * s->img_n, interlace);",
     );
-    // The inflater can synthesize lookahead bits after its final input byte. Count those
-    // separately so the PNG wrapper can locate the real end of the DEFLATE stream.
-    const with_padding_count = patchStb(
-        b.allocator,
-        with_bounded_png,
-        "int hit_zeof_once;",
-        "int hit_zeof_once;\n   int implicit_bits;",
-    );
-    const with_padding_tracking = patchStb(
-        b.allocator,
-        with_padding_count,
-        "z->code_buffer |= (unsigned int) stbi__zget8(z) << z->num_bits;",
-        "if (stbi__zeof(z)) z->implicit_bits += 8;\n      z->code_buffer |= (unsigned int) stbi__zget8(z) << z->num_bits;",
-    );
-    const with_padding_reset = patchStb(
-        b.allocator,
-        with_padding_tracking,
-        "a->hit_zeof_once = 0;",
-        "a->hit_zeof_once = 0;\n   a->implicit_bits = 0;",
-    );
-    const with_raw_length = patchStb(b.allocator, with_padding_reset, "stbi__uint32 raw_len, bpl;", "stbi__uint32 raw_len;");
-    const patched = patchStb(
-        b.allocator,
-        with_raw_length,
-        "p = (stbi_uc *) stbi__malloc_mad2(pixel_count, pal_img_n, 0);",
-        \\for (i = 0; i < pixel_count; ++i)
-        \\      if (orig[i] >= len) return 0;
-        \\   p = (stbi_uc *) stbi__malloc_mad2(pixel_count, pal_img_n, 0);
-        ,
-    );
+    const patched = patchStb(b.allocator, with_bounded_png, "stbi__uint32 raw_len, bpl;", "stbi__uint32 raw_len;");
     const files = b.addWriteFiles();
     _ = files.add(header, patched);
     return files.getDirectory();

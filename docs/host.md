@@ -167,22 +167,28 @@ The call is synchronous and can run concurrently on any thread, before `SDL_Init
 asset deinitialization, but a decode of already-owned bytes can finish later.
 
 The returned `Decoded` contains `width`, `height` and tightly packed `rgba` (four bytes per
-pixel, row stride `width * 4`). Call `decoded.deinit(allocator)` with the same allocator to
-release it. The decoder uses that allocator for scratch and output, and returns the output
-allocation directly. Use an allocator that supports how you share it across threads.
+pixel, row stride `width * 4`). The decoder uses the caller's allocator for scratch and output.
+`rgba` starts inside a larger allocation, so release it only with `decoded.deinit(allocator)`, never
+with `allocator.free(decoded.rgba)`, and copy it to move ownership into another container. Use an
+allocator that supports how you share it across threads.
 
 The decoder sniffs signatures and checks both headers before decoding. Each side can be up to
-16,384 pixels and the image can contain up to 32 × 1,024 × 1,024 pixels. PNG chunk boundaries and
-CRCs and the zlib checksum are checked. Inflation is capped at the exact filtered scanline size,
-including Adam7 passes. PNG samples expand to RGBA8, retaining the high byte of 16-bit channels. Gamma, sRGB and
-ICC metadata do not transform the decoded samples. RGB is straight alpha, matching the bytes
-accepted by `Drawer.loadRgba`. The drawer copies those bytes for upload and applies the selected
-blend mode during drawing.
+`image.max_side` (16,384) pixels and the image can contain up to `image.max_pixels` (32 Mi)
+pixels; larger images return `UnsupportedImage`, as do Apple CgBI PNGs. PNG chunk CRCs are checked.
+Inflation writes into a buffer of the exact filtered scanline size (including Adam7 passes) plus
+bounded slack, so trailing zlib data is accepted as it is by SDL and libpng while a DEFLATE bomb
+cannot grow the buffer. PNG samples expand to RGBA8, retaining the high byte of 16-bit channels.
+Gamma, sRGB and ICC metadata do not transform the decoded samples. RGBA is straight
+(non-premultiplied) alpha, matching the bytes accepted by `Drawer.loadRgba`. The drawer copies
+those bytes for upload and applies the selected blend mode during drawing.
 
-The private stb instance enables PNG and JPEG from memory and keeps the progressive JPEG fixes.
-`STBI_NO_THREAD_LOCALS` disables stb's option TLS, and `STBI_NO_FAILURE_STRINGS` prevents writes
-to its global failure reason. The allocator bridge uses a separate thread-local pointer scoped to
-the call. No SDL calls or SDL allocator are involved.
+The private stb instance enables PNG and JPEG from memory and is shared with `decodeJpeg` and
+`loadJpeg`. Its JPEG patches make these `ImageDecode` where stock stb returns a partial or
+uninitialized image: a scan that ends before its last MCU (even with an EOI marker after it), a
+restart interval without its restart marker, an image component no scan covers, and a component
+repeated in a sequential JPEG. `STBI_NO_THREAD_LOCALS` disables stb's option TLS, and
+`STBI_NO_FAILURE_STRINGS` prevents writes to its global failure reason. The allocator bridge uses a
+separate thread-local pointer scoped to the call. No SDL calls or SDL allocator are involved.
 
 ## Drawing and uploads
 
@@ -233,8 +239,8 @@ underline or strike use the white texture. When a text engine reports a uniform 
 the runtime uses it to keep adjacent glyphs of the same size and effects in one raylib batch.
 
 Use `Drawer.loadImage(bytes, options)` to detect PNG or JPEG by signature and upload RGBA8.
-For PNG, it tries the CPU decoder with short-lived scratch and falls back to SDL for legacy PNG
-support. `loadPng(bytes)` uses SDL directly, and `loadJpeg(bytes, options)` explicitly selects
+For PNG, it uses the CPU decoder with short-lived scratch. Only an `ImageDecode` failure, such as a
+bad chunk CRC, falls back to SDL; size limits and allocation failures are returned. `loadPng(bytes)` uses SDL directly, and `loadJpeg(bytes, options)` explicitly selects
 JPEG.
 The JPEG decoder supports eight-bit grayscale and three-component baseline and progressive images.
 CMYK and 12-bit JPEGs return `UnsupportedImage`, as do unknown signatures. Recognized images that

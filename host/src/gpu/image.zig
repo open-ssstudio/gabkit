@@ -15,8 +15,8 @@ pub const Error = error{ ImageDecode, UnsupportedImage };
 
 /// Checked from the frame header before decoding: a tiny file can claim a frame whose decode
 /// buffers take gigabytes. The side limit matches the guaranteed 2D texture size on our targets.
-const max_side = 16384;
-const max_pixels = 32 * 1024 * 1024;
+pub const max_side = 16384;
+pub const max_pixels = 32 * 1024 * 1024;
 pub const max_jpeg_side = max_side;
 pub const max_jpeg_pixels = max_pixels;
 
@@ -294,6 +294,9 @@ test "CPU PNG matches the SDL upload pixels" {
         @embedFile("testdata/gray-alpha.png"),
         @embedFile("testdata/palette.png"),
         @embedFile("testdata/interlaced.png"),
+        // Accepted by SDL, libpng and upstream stb: extra inflated bytes, and data after the zlib stream.
+        @embedFile("testdata/extra-inflated.png"),
+        @embedFile("testdata/trailing-zlib.png"),
     }) |bytes| {
         const decoded = try decodeCpu(allocator, bytes);
         defer decoded.deinit(allocator);
@@ -417,24 +420,6 @@ test "CPU decode is independent of SDL lifetime and supports concurrent callers"
         }
     }
     for (&workers) |*worker| try worker.result;
-}
-
-test "CPU PNG rejects malformed zlib footers and palette indices even with valid chunk CRCs" {
-    const malformed = .{
-        // 1×1 RGBA with a missing zlib Adler-32 footer.
-        "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489" ++
-            "0000000949444154789c631054744a06002975d4930000000049454e44ae426082",
-        // Same image with a corrupted Adler-32 footer.
-        "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489" ++
-            "0000000d49444154789c631054744a0600019300d9ac2d12d90000000049454e44ae426082",
-        // 1×1 indexed PNG with a single palette entry and a pixel that references entry 1.
-        "89504e470d0a1a0a0000000d494844520000000100000001080300000028cb34bb" ++
-            "00000003504c54450102030d8764d50000000a49444154789c63600400000300024bf5ddea0000000049454e44ae426082",
-    };
-    inline for (malformed) |hex| {
-        var bytes: [hex.len / 2]u8 = undefined;
-        try std.testing.expectError(error.ImageDecode, decodeCpu(std.testing.allocator, try std.fmt.hexToBytes(&bytes, hex)));
-    }
 }
 
 test "CPU JPEG rejects incomplete scans and missing image components" {
