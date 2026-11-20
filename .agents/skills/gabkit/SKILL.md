@@ -1,6 +1,6 @@
 ---
 name: gabkit
-description: Use when a game (resss02, snkrx or a new game) consumes GabKit, the Zig rewrite of GabCore — adding it as a Zig package or through the C ABI and GabKit.Mono, using its RNG, config blobs, saves, flow, sequencing or UI policy modules, building screens with GabKit UI (.ui.zon, bake, Gum importer, text styles), or deciding whether a change belongs in GabKit or in the game.
+description: Use when a game (resss02, snkrx or a new game) consumes GabKit, the Zig rewrite of GabCore — adding it as a Zig package or through the C ABI and GabKit.Mono, using its RNG, config blobs, saves, flow, sequencing or UI policy modules, frame-by-frame sprite animation (sprite-bake, anim players, SDL host sprite drawing), building screens with GabKit UI (.ui.zon, bake, Gum importer, text styles), or deciding whether a change belongs in GabKit or in the game.
 ---
 
 # Using GabKit from a game
@@ -32,8 +32,14 @@ vendor or fork GabKit code into a game.
   hash), then import the umbrella module `gabkit` (`gabkit.rng`, `.config`, `.save`, `.flow`, `.sequencing`,
   `.anim`, `.numeric`, `.collections`, `.ui_policy`, `.io`, `.hash`, `.foundation`). GabKit UI is the separate package in
   `ui/` with modules `gk_ui` (format, bake, runtime) and `gk_ui_text` (text engine).
-- **Sprite animation:** bake sprite sets with `gabkit.addSpriteSet` and play them through the generated set module.
-  See [the sprite animation guide](../../../docs/anim.md).
+- **Sprite animation:** bake sprite sets with `gabkit.addSpriteSet` (PNG frames, Caelus or Aseprite JSON sheets) and
+  play them through the generated set module (typed `Clip`, 16-byte `Player`, `set.quad`, `sortByY`). The sim decides,
+  animation describes: never wait on a sprite event or clip end in rules. See [the sprite animation guide](../../../docs/anim.md).
+  - Bake large art down with `.scale_ratio = "1/8"` (or `.scale`); the set module's `scale_num`/`scale_den` convert
+    source-pixel data, and drawing at `scale_den/scale_num` matches the source art exactly.
+  - Load every page of a set as one texture array with the host's `Drawer.loadSpriteSet` and set `Sprite.layer` per
+    frame: a horde of any size across several pages costs about two world draws. `cd host && zig build horde -- --check`
+    is the reference (1,000 enemies, 3 pages, 0 bytes allocated per frame).
 - A Zig game calls GabKit directly; the C ABI is only for hosts in other languages.
 - **Layering:** the game's rules modules import only GabKit and std, never SDL or a platform SDK, so `zig build test`
   runs them headless.

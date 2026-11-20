@@ -22,7 +22,8 @@ GabKit.Mono). New games use an SDL3 host drawing through SDL's GPU API only (`do
 | SDL3 shell, SDL GPU drawer, shader artifacts and mobile host | `docs/host.md` |
 | Text engine internals: atlas, caches, fonts, fallback, licences, how bundled fonts are regenerated | `docs/text.md` |
 | Gum-format runtime (`gum/`, used by snkrx Home until it moves to GabKit UI) | `docs/gum-runtime.md` |
-| On-disk formats (config blob, save, recording, `.uib`) | `docs/formats/*.md` |
+| Frame-by-frame sprites: sprite-bake, scale, `anim` players, host sprite loading | `docs/anim.md` |
+| On-disk formats (config blob, save, recording, `.uib`, sprite set) | `docs/formats/*.md` |
 
 One home per fact: change the owning doc and link to it. If a doc disagrees with the code, the code wins; fix the doc in
 the same change. A module the catalog has not built is "to port"; never describe an API that does not exist.
@@ -31,14 +32,15 @@ the same change. A module the catalog has not built is "to port"; never describe
 
 | Path | What |
 |---|---|
-| `src/<module>/` | One named module per directory (`foundation`, `hash`, `rng`, `collections`, `numeric`, `io`, `config`, `save`, `flow`, `sequencing`, `ui_policy`); `src/root.zig` is the umbrella `gabkit` |
+| `src/<module>/` | One named module per directory (`foundation`, `hash`, `rng`, `collections`, `numeric`, `io`, `config`, `save`, `flow`, `sequencing`, `ui_policy`, `anim`); `src/root.zig` is the umbrella `gabkit` |
 | `src/abi/` | The C ABI: the only place `export fn` appears |
 | `tools/bake`, `tools/bindgen` | Config baker CLI (`gk-bake`); generator of `gabkit.h` and `GabKit.g.cs` |
+| `tools/sprite-bake` | Sprite set baker (`zig build sprite-bake`, `gabkit.addSpriteSet`): frames or sheets to `.gkss`, atlas pages, typed Zig ids |
 | `tools/render-bench` | Device GPU benchmark (separate package) |
 | `mono/` | GabKit.Mono (C# for MonoGame hosts) and its pixel-conformance app |
 | `gum/` | Gum-format UI runtime, a separate package (baker, layout, raylib backend, bench, shot) |
 | `ui/` | GabKit UI, a separate package: `src/` format, bake and runtime; `src/text/` the shaped text engine (`gk_ui_text`); `render/` raylib backend and shaders; `tools/` importer, shot, bench, font pack, text demo |
-| `host/` | SDL3 host package: callbacks, input, SDL GPU drawer, offscreen tools and example |
+| `host/` | SDL3 host package: callbacks, input, SDL GPU drawer, offscreen tools, example and the horde sprite demo |
 | `tests/csharp/`, `scripts/` | C# smoke test; `csharp-smoke.sh`, `mono-conformance.sh` |
 
 `gk_ui` core imports only std and `gk_hash`. raylib appears only in `render/` directories and tools, behind a build
@@ -52,6 +54,7 @@ from the release steps listed below, which every agent runs identically.
 ```bash
 zig build test --summary all                 # root: every module (headless)
 zig build test-<module>                      # one module
+zig build test-sprite-bake                   # sprite baker: import, pack, scale
 zig build cross                              # libgabkit for Android (arm64, x86_64, armv7; API 29) and iOS
 cd gum && zig build test --summary all       # Gum runtime (test-core: no GL window)
 cd ui && zig build test --summary all        # GabKit UI: format, bake, runtime, importer
