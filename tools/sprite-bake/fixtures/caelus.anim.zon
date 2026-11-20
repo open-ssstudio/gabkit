@@ -1,4 +1,4 @@
 .{
-    .scale = 0.5,
+    .scale = "1/2",
     .clips = .{.{ .name = "Swipe Left", .frames = .{"swipe"}, .ms = 100, .loop = .once }},
 }

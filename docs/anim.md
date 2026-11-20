@@ -43,16 +43,24 @@ count. With null, `.pages` is empty and the directory contains every output. The
 by default. Keep the output directory outside the input directory.
 
 Choose the bake scale by dividing the typical draw size in pixels by the untrimmed source size on
-the same axis. For example, bake a 256 px sprite normally drawn at 64 px with `--scale 0.25` or
-`.scale = 0.25` in the build helper. Either overrides `.scale` in the manifest. The default is 1
-and the valid range is `0 < scale <= 1`.
+the same axis. For example, bake a 256 px sprite normally drawn at 64 px with `--scale 1/4` or
+`--scale 0.25`. The manifest accepts `.scale = "1/4"` or `.scale = 0.25`. The build helper
+accepts `.scale_ratio = "1/4"` or `.scale = 0.25`, with `scale_ratio` taking precedence.
+CLI and build values override the manifest. The default is 1 and the valid range is
+`0 < scale <= 1`.
 
-Each source dimension rounds to the nearest pixel (ties round up), with a minimum of one. The baker
-area-averages in premultiplied RGBA over the untrimmed source, treating omitted sheet borders as
-transparent, then trims and deduplicates. Straight-alpha pages convert the averaged color back to
-straight RGBA. The rounded dimensions define the filter grid and the per-axis pivot transform, which
-keeps fractional pivot coordinates. Quads already use baked pixel dimensions. Use the draw-time
-`.scale` passed to `set.quad` for small size changes around the baked size.
+One rational factor `n/d` applies to both axes of every frame. Explicit ratios are reduced and
+support denominators up to 4,294,967,295. Decimal values use the nearest positive fraction to
+the parsed binary64 value with a denominator of at most 4096. Ties favor a smaller denominator
+and then a smaller numerator.
+
+Each baked source dimension is `ceil(source_size * n/d)`. The baker area-averages in premultiplied
+RGBA, treating omitted sheet borders and coverage beyond the source edge in a trailing partial texel
+as transparent, then trims and deduplicates. Straight-alpha pages convert the averaged color back
+to straight RGBA. Trim offsets locate the first retained texel on that grid, and pivots are
+multiplied by `n/d` with fractional coordinates preserved. Quads use baked pixels. The generated
+module exposes `scale_num` and `scale_den` to convert source-pixel coordinates into baked pixels.
+Use `scale_den / scale_num` as a floating-point draw scale to recover source-space registration.
 
 The baker trims alpha-zero borders. An entirely transparent image becomes one clear texel. Identical
 trimmed RGBA frames share a tile, including when their pivots and trim offsets differ. The baker sorts

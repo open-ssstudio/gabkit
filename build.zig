@@ -133,7 +133,7 @@ pub fn build(b: *std.Build) void {
     const host_anim = host_gabkit.import_table.get("gk_anim").?;
     const sprite_baker = b.addExecutable(.{
         .name = "gk-sprite-bake",
-        .root_module = spriteBakeModule(b, stb, host_anim, "main.zig"),
+        .root_module = spriteBakeModule(b, stb, host_anim, "main.zig", .ReleaseSafe),
     }).getEmittedBin();
     b.addNamedLazyPath("gk-sprite-bake", sprite_baker);
     if (b.isRoot()) {
@@ -322,6 +322,8 @@ pub const SpriteSetOptions = struct {
     premultiply: bool = true,
     /// Bake at this fraction of source size. Null uses the manifest or 1.
     scale: ?f64 = null,
+    /// Exact N/D spelling. Takes precedence over the decimal scale.
+    scale_ratio: ?[]const u8 = null,
     /// Declares the exact number of individually addressable output paths. Null
     /// allows any count and leaves the pages accessed via the output directory.
     page_count: ?usize = 1,
@@ -353,7 +355,11 @@ fn runSpriteBake(b: *std.Build, baker: std.Build.LazyPath, anim: *std.Build.Modu
         "--padding",    b.fmt("{d}", .{options.padding}),
     });
     if (options.manifest) |manifest| run.addArgs(&.{ "--manifest", manifest });
-    if (options.scale) |scale| run.addArgs(&.{ "--scale", b.fmt("{e}", .{scale}) });
+    if (options.scale_ratio) |ratio| {
+        run.addArgs(&.{ "--scale", ratio });
+    } else if (options.scale) |scale| {
+        run.addArgs(&.{ "--scale", b.fmt("{e}", .{scale}) });
+    }
     if (!options.premultiply) run.addArg("--straight");
     if (options.image) |image| run.addArgs(&.{ "--image", image });
     if (options.page_count) |count| run.addArgs(&.{ "--page-count", b.fmt("{d}", .{count}) });
@@ -371,11 +377,11 @@ fn runSpriteBake(b: *std.Build, baker: std.Build.LazyPath, anim: *std.Build.Modu
     };
 }
 
-fn spriteBakeModule(b: *std.Build, stb: *std.Build.Dependency, anim: *std.Build.Module, file: []const u8) *std.Build.Module {
+fn spriteBakeModule(b: *std.Build, stb: *std.Build.Dependency, anim: *std.Build.Module, file: []const u8, optimize: std.builtin.OptimizeMode) *std.Build.Module {
     const mod = b.createModule(.{
         .root_source_file = b.path(b.fmt("tools/sprite-bake/{s}", .{file})),
         .target = b.graph.host,
-        .optimize = .Debug,
+        .optimize = optimize,
         .link_libc = true,
         .imports = &.{.{ .name = "gk_anim", .module = anim }},
     });
@@ -387,7 +393,7 @@ fn spriteBakeModule(b: *std.Build, stb: *std.Build.Dependency, anim: *std.Build.
 fn addSpriteBakeTests(b: *std.Build, stb: *std.Build.Dependency, baker: std.Build.LazyPath, anim: *std.Build.Module, test_all: *std.Build.Step) void {
     const generate = b.addRunArtifact(b.addExecutable(.{
         .name = "sprite-fixtures",
-        .root_module = spriteBakeModule(b, stb, anim, "generate-fixtures.zig"),
+        .root_module = spriteBakeModule(b, stb, anim, "generate-fixtures.zig", .Debug),
     }));
     const inputs = generate.addOutputDirectoryArg2("fixtures", .{});
     const example = SpriteSetOptions{ .name = "example", .source = inputs.path(b, "png") };
@@ -412,9 +418,9 @@ fn addSpriteBakeTests(b: *std.Build, stb: *std.Build.Dependency, baker: std.Buil
         .format = .aseprite,
     };
     const aseprite = runSpriteBake(b, baker, anim, aseprite_options);
-    aseprite_options.scale = 0.5;
+    aseprite_options.scale_ratio = "1/2";
     const aseprite_scaled = runSpriteBake(b, baker, anim, aseprite_options);
-    const test_mod = spriteBakeModule(b, stb, anim, "tests.zig");
+    const test_mod = spriteBakeModule(b, stb, anim, "tests.zig", .Debug);
     for ([_]struct { name: []const u8, set: BakedSpriteSet }{
         .{ .name = "example", .set = baked },
         .{ .name = "caelus", .set = caelus },
