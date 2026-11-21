@@ -792,8 +792,16 @@ count is the highest binding plus one: bind a dummy texture in every gap. `src/e
 the sources and lists, per shader, the embedded SPIR-V and MSL, entry points (`main`, MSL `main0`) and the
 `SDL_CreateGPUShader` / `SDL_CreateGPUComputePipeline` counts and thread counts. For MSL, `shaders.sh`
 compiles a variant whose storage buffers move behind the uniform buffers (`[[buffer(U + n)]]`, read-only before
-read-write); the variant is not committed. `tests/efk_shaders.zig` checks the SPIR-V bindings and MSL indices
-against the table and creates every shader and pipeline on the host device.
+read-write); the variant is not committed.
+
+`tests/efk_shaders.zig` proves three things. It parses each SPIR-V module's descriptor sets and bindings and each
+MSL's `[[buffer]]`, `[[texture]]` and `[[sampler]]` indices, and compares them with the table and SDL's rules (MSL
+storage buffers follow the uniforms, read-only before read-write). On the host's Vulkan device it creates all 20
+graphics shader modules and 3 compute pipelines, plus 13 graphics pipelines, one per vertex and fragment pair as
+Effekseer's renderer combines them (vertex input from the shader's `in` attributes, one RGBA8 target, no depth),
+without Vulkan validation layers (none are installed on the test machine), so acceptance by the driver (lavapipe) is
+the check, not a validation pass. It does not compile the MSL: Metal tooling is not available here, so the Metal side is
+checked by parsing only.
 
 Upgrading Effekseer, from a checkout at the new tag:
 
