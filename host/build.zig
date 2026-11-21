@@ -693,17 +693,17 @@ fn animEditPatched(b: *std.Build, imgui: *std.Build.Dependency, cimgui: *std.Bui
     const files = b.addWriteFiles();
     const io = b.graph.io;
     // The host's GPU device runs without FEATURE_DEPTH_CLAMPING, so SDL requires depth clip on in every pipeline.
-    const backends = imgui.builder.root.openDir(io, "imgui-1.92.9b/backends", .{}) catch @panic("Cannot open the pinned imgui backends");
+    const backends = imgui.builder.root.openDir(io, "backends", .{}) catch @panic("Cannot open the pinned imgui backends");
     defer backends.close(io);
-    b.dependOnFileMetadata(imgui.path("imgui-1.92.9b/backends/imgui_impl_sdlgpu3.cpp"));
+    b.dependOnFileMetadata(imgui.path("backends/imgui_impl_sdlgpu3.cpp"));
     const backend = backends.readFileAlloc(io, "imgui_impl_sdlgpu3.cpp", b.allocator, .limited(1 << 20)) catch @panic("Cannot read the SDL GPU backend");
     const gpu_backend = files.add("imgui_impl_sdlgpu3.cpp", patchStb(b.allocator, backend, "rasterizer_state.enable_depth_clip = false;", "rasterizer_state.enable_depth_clip = true;"));
     // translate-c turns structs with bitfields into opaque types and rejects C pointers to opaque types, and
     // imgui structs hold an ImGuiContext*. Define a small ImGuiContext first and rename cimgui's full definition,
     // which Zig code never reads, so the pointers translate as single-item pointers.
-    const cimgui_dir = cimgui.builder.root.openDir(io, "cimgui-1.92.9b", .{}) catch @panic("Cannot open the pinned cimgui directory");
+    const cimgui_dir = cimgui.builder.root.openDir(io, ".", .{}) catch @panic("Cannot open the pinned cimgui directory");
     defer cimgui_dir.close(io);
-    b.dependOnFileMetadata(cimgui.path("cimgui-1.92.9b/cimgui.h"));
+    b.dependOnFileMetadata(cimgui.path("cimgui.h"));
     const header = cimgui_dir.readFileAlloc(io, "cimgui.h", b.allocator, .limited(1 << 20)) catch @panic("Cannot read cimgui.h");
     _ = files.add("cimgui.h", patchStb(b.allocator, header, "struct ImGuiContext\n{", "struct ImGuiContext_gk_full\n{"));
     const wrapper = files.add("gk_cimgui.h", "#define CIMGUI_DEFINE_ENUMS_AND_STRUCTS 1\nstruct ImGuiContext { int gk_unused; };\n#include \"cimgui.h\"\n");
@@ -722,9 +722,8 @@ fn addAnimEdit(
 ) *std.Build.Step.Compile {
     const target = m.host.resolved_target.?;
     const optimize = m.host.optimize.?;
-    // These two tarballs unpack with their release directory kept as the package's only entry.
-    const imgui_root = imgui.path("imgui-1.92.9b");
-    const cimgui_root = cimgui.path("cimgui-1.92.9b");
+    const imgui_root = imgui.path(".");
+    const cimgui_root = cimgui.path(".");
     // cimgui.cpp includes "./imgui/imgui.h" and "./imgui/imgui_internal.h": forward them to the real headers.
     const headers = b.addWriteFiles();
     _ = headers.add("imgui/imgui.h", "#include <imgui.h>\n");
