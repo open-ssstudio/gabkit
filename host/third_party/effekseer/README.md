@@ -15,7 +15,7 @@ Upstream paths are kept so upstream includes work with `-I Effekseer -I . -I Eff
 | Directory | Upstream path | Notes |
 |---|---|---|
 | `Effekseer/` | `Dev/Cpp/Effekseer/` | Core runtime: manager, effect format, instances, math |
-| `EffekseerRendererCommon/` | `Dev/Cpp/EffekseerRendererCommon/` | Renderer-independent half of the renderers, for step 2 |
+| `EffekseerRendererCommon/` | `Dev/Cpp/EffekseerRendererCommon/` | Renderer-independent half of the renderers; GabKit's own recording renderer is `host/src/efk/renderer.cpp` |
 
 Left out: every `CMakeLists.txt`, the flatbuffers `.fbs` sources (their generated headers are kept), the
 `Effekseer/Effekseer/Network/*.cpp` sockets (their headers are kept, `Effekseer.h` includes them), and

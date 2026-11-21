@@ -20,6 +20,7 @@ GabKit.Mono). New games use an SDL3 host drawing through SDL's GPU API only (`do
 | Every GabCore system: verdict, status, consumers | `docs/port-catalog.md` |
 | GabKit UI (gkui): format, layout, text, states, editor, milestones U1–U7, open questions | `docs/ui-stack.md` |
 | SDL3 shell, SDL GPU drawer, shader artifacts and mobile host | `docs/host.md` |
+| Effects: Effekseer renderer, effects layer, GPU particles, unsupported-feature check, hot reload, Unity concept map | `docs/effects.md` |
 | Text engine internals: atlas, caches, fonts, fallback, licences, how bundled fonts are regenerated | `docs/text.md` |
 | Gum-format runtime (`gum/`, used by snkrx Home until it moves to GabKit UI) | `docs/gum-runtime.md` |
 | Frame-by-frame sprites: sprite-bake, scale, `anim` players, host sprite loading | `docs/anim.md` |
