@@ -43,12 +43,24 @@
 //!   times slower through `setPointerMods`), Up and Down step, the wheel over a focused field too, the text is the value
 //!   with `setDecimals` digits. A click without a drag (or Enter) raises `edit_request`: the game swaps in a `TextInput`.
 //!   Same events and states (category `number_field`).
-//! * List view: a scroll view (`Clip`, free-layout `Inner`) that recycles a pool of row items. `setRows(list,
-//!   "Row", .{})` (allocates) creates rows for the viewport (its laid-out `Clip`, or `.viewport`) plus two of margin each side,
-//!   `setCount` or `setItems` give the data. Row k lives in pool slot k mod pool size and is placed with a position
-//!   offset, so scrolling moves only the rows that left the window and allocates nothing. Rows have one fixed height (the
-//!   row component's). Fill rows by polling `pollRow` (after input, `step`, `setCount`) or `visibleRange` + `rowNode`;
-//!   `setItems` fills a row's `Label` itself. Selection: single, or `setMultiSelect` (Ctrl and Shift clicks with
+//! * List view: a scroll view (`Clip`, free-layout `Inner`) that recycles a pool of row items (`list.zig`). `setRows(list,
+//!   "Row", .{})` (allocates) creates rows for the viewport (its laid-out `Clip`, or `.viewport`) plus two of margin each
+//!   side, `setCount` or `setItems` give the data. Row k lives in pool slot k mod pool size and is placed with a position
+//!   offset, so scrolling moves only the rows that left the window and allocates nothing.
+//!   Row heights: a row component with a fixed height gives a fixed-height list. A row component sized `.fit` on the
+//!   height axis (text wrapping at the list width) gives a dynamic list: every item has a known height or the estimate
+//!   (`RowsOptions.estimate`, `setEstimatedRowHeight`), kept in a Fenwick tree so offset to item (`visibleRange`, the
+//!   window) and item to offset (`itemOffset`, row placement, `scrollToIndex`) are O(log n), and a height change is
+//!   O(log n). A row is measured when it is filled (its layout height is read, the store updated) and the first
+//!   visible row, or the target of `scrollToIndex` until the user scrolls, keeps its place on screen while heights
+//!   change, so content never jumps; `setRowHeight` gives an exact height for an item the game can measure cheaper. The
+//!   pool is sized for rows as short as `RowsOptions.min_row_height` (default the estimate): if more rows are visible
+//!   the rest stay blank and `poolShort` counts them; the pool never grows while scrolling. `setCount` reallocates the
+//!   store (keeping measured heights); scrolling and measuring never allocate once the text engine is warm (it caches
+//!   the layouts of the first few hundred distinct rows). After changing items call `invalidateRows` (or `setCount`):
+//!   the rows are filled and measured again, anchored. PageUp and PageDown move by the viewport's height.
+//!   Fill rows by polling `pollRow` (after input, `step`, `setCount`; its null means the filled rows were measured) or
+//!   `visibleRange` + `rowNode`; `setItems` fills a row's `Label` itself. Selection: single, or `setMultiSelect` (Ctrl and Shift clicks with
 //!   `setPointerMods`, Shift+arrows); rows take the `list_row` states `normal`, `selected`, `highlighted` (hot row under
 //!   the mouse). A press on a row selects it (`selected`, `index`) and activates it (`clicked`, `index`); Up, Down, Home,
 //!   End, `pageKey` and Enter work when focused and scroll the selection into view (`scrollToIndex`).
@@ -122,6 +134,7 @@ const input = policy.input;
 const scroll = @import("scroll.zig");
 const text_input = @import("text_input.zig");
 const widgets = @import("widgets.zig");
+const lists = @import("list.zig");
 const Allocator = std.mem.Allocator;
 const Tree = ui.tree.Tree;
 const Index = ui.tree.Index;
@@ -214,7 +227,7 @@ const Dialect = enum { auto, native, gum };
 const Base = enum { enabled, highlighted, pushed, disabled, focused };
 const Visual = struct { base: Base, checked: ?bool };
 
-const Control = struct {
+pub const Control = struct {
     id: Id,
     kind: Kind,
     dialect: Dialect,
@@ -231,7 +244,7 @@ const Control = struct {
     /// Slider and number field.
     value: widgets.Value = .{},
     /// List view.
-    list: widgets.List = .{},
+    list: lists.List = .{},
     dropdown: widgets.Dropdown = .{},
     /// Borrowed; shown by the tooltip node while the mouse rests on the control.
     tooltip: []const u8 = "",
@@ -327,8 +340,7 @@ pub const Controls = struct {
         c.freePath(ctl.path);
         if (ctl.tabs.len != 0) c.gpa.free(ctl.tabs);
         if (ctl.group.len != 0) c.gpa.free(@constCast(ctl.group));
-        if (ctl.list.bits.len != 0) c.gpa.free(ctl.list.bits);
-        if (ctl.list.rows.len != 0) c.gpa.free(ctl.list.rows);
+        lists.release(c, &ctl.list);
         ctl.* = undefined;
     }
 
@@ -660,7 +672,7 @@ pub const Controls = struct {
         };
         c.hover_ctl = under.ctl;
         if (under.ctl) |n| if (c.list.items[n].kind == .list_view) {
-            c.list.items[n].list.hot = widgets.rowAt(c, n, under.handler.?);
+            c.list.items[n].list.hot = lists.rowAt(c, n, under.handler.?);
         };
     }
 
@@ -785,6 +797,7 @@ pub const Controls = struct {
                 s.last_x = s.tracker.start.x;
                 s.last_y = s.tracker.start.y;
                 c.list.items[s.scroll.?].scroll.beginDrag();
+                c.list.items[s.scroll.?].list.pin = null;
                 if (s.press) |p| {
                     s.press = null;
                     s.over = false;
@@ -906,6 +919,7 @@ pub const Controls = struct {
         const sc = c.findScroll(h) orelse return;
         if (!c.enabled(c.list.items[sc].id)) return;
         const m = &c.list.items[sc].scroll;
+        c.list.items[sc].list.pin = null;
         m.scrollTo(m.x + dx, m.y + dy);
         try c.finish();
     }
@@ -917,7 +931,7 @@ pub const Controls = struct {
         switch (ctl.kind) {
             .tab_group, .scroll_view, .slider => {},
             .number_field => c.emit(.{ .kind = .edit_request, .node = ctl.id, .pointer = pointer, .x = x, .y = y }),
-            .list_view => try widgets.clickRow(c, ci, x, y),
+            .list_view => try lists.clickRow(c, ci, x, y),
             .dropdown => {
                 c.emit(.{ .kind = .clicked, .node = ctl.id, .pointer = pointer, .x = x, .y = y });
                 try widgets.openDropdown(c, ci);
@@ -1036,7 +1050,7 @@ pub const Controls = struct {
         if (ctl.kind == .text_input) return false;
         switch (ctl.kind) {
             .slider, .number_field => if (try widgets.valueKey(c, f, k)) return true,
-            .list_view => return widgets.listKey(c, f, k, mods),
+            .list_view => return lists.listKey(c, f, k, mods),
             .dropdown => if (k == .down) {
                 try widgets.openDropdown(c, f);
                 return true;
@@ -1085,7 +1099,8 @@ pub const Controls = struct {
         try c.refreshAll();
     }
 
-    fn visible(c: *const Controls, id: Id) bool {
+    /// Internal: shared with `widgets.zig`, not part of the API.
+    pub fn visible(c: *const Controls, id: Id) bool {
         const rt = &c.screen.runtime;
         var cur: ?Index = rt.slot(id);
         if (cur == null) return false;
@@ -1444,6 +1459,7 @@ pub const Controls = struct {
     pub fn scrollTo(c: *Controls, id: Id, x: f32, y: f32) Error!void {
         const ci = c.controlOf(id) orelse return;
         if (!scrolls(c.list.items[ci].kind)) return;
+        c.list.items[ci].list.pin = null;
         c.list.items[ci].scroll.scrollTo(x, y);
         try c.finish();
     }
@@ -1487,66 +1503,97 @@ pub const Controls = struct {
         try widgets.setScrub(c, id, px);
     }
 
-    /// List view: creates the pool of rows of `component` (see `widgets.RowsOptions`). Allocates. Fails with
+    /// List view: creates the pool of rows of `component` (see `lists.RowsOptions`). Allocates. Fails with
     /// `NotLaidOut` for a hidden list without a pixel size unless `options.viewport` is given.
-    pub fn setRows(c: *Controls, list: Id, component: []const u8, options: widgets.RowsOptions) Error!void {
-        try widgets.setRows(c, list, component, options);
+    pub fn setRows(c: *Controls, list: Id, component: []const u8, options: lists.RowsOptions) Error!void {
+        try lists.setRows(c, list, component, options);
     }
 
     /// List view: the number of items.
     pub fn setCount(c: *Controls, list: Id, n: u32) Error!void {
-        try widgets.setCount(c, list, n);
+        try lists.setCount(c, list, n);
     }
 
     /// List view of plain strings: the list fills each row's `Label`; the slice must outlive the list.
     pub fn setItems(c: *Controls, list: Id, items: []const []const u8) Error!void {
-        try widgets.setItems(c, list, items);
+        try lists.setItems(c, list, items);
     }
 
     pub fn setMultiSelect(c: *Controls, list: Id, on: bool) Error!void {
-        try widgets.setMultiSelect(c, list, on);
+        try lists.setMultiSelect(c, list, on);
     }
 
     /// The items that are on screen: `first` and how many.
-    pub fn visibleRange(c: *Controls, list: Id) ?widgets.Range {
-        return widgets.visibleRange(c, list);
+    pub fn visibleRange(c: *Controls, list: Id) ?lists.Range {
+        return lists.visibleRange(c, list);
     }
 
     /// The row node that shows item `index` now, if any.
     pub fn rowNode(c: *const Controls, list: Id, index: u32) ?Id {
-        return widgets.rowNode(c, list, index);
+        return lists.rowNode(c, list, index);
     }
 
     /// The next row that shows a new item and has not been filled; loop until null after input, `step`, `setCount`.
-    pub fn pollRow(c: *Controls, list: Id) ?widgets.RowRef {
-        return widgets.pollRow(c, list);
+    /// A dynamic list measures the filled rows when nothing is left, so the null means it is laid out.
+    pub fn pollRow(c: *Controls, list: Id) Error!?lists.RowRef {
+        return lists.pollRow(c, list);
     }
 
+    /// Dynamic list: the height assumed for items that are not measured yet.
+    pub fn setEstimatedRowHeight(c: *Controls, list: Id, h: f32) Error!void {
+        try lists.setEstimatedRowHeight(c, list, h);
+    }
+
+    /// Dynamic list: an exact height for an item the game can measure itself, cheaper than measuring its row.
+    pub fn setRowHeight(c: *Controls, list: Id, index: u32, h: f32) Error!void {
+        try lists.setRowHeight(c, list, index, h);
+    }
+
+    pub fn contentHeight(c: *const Controls, list: Id) ?f32 {
+        return lists.contentHeight(c, list);
+    }
+
+    /// The top edge of item `index` in the list's content (`count` gives the content height).
+    pub fn itemOffset(c: *const Controls, list: Id, index: u32) ?f32 {
+        return lists.itemOffset(c, list, index);
+    }
+
+    /// The known or estimated height of item `index`.
+    pub fn itemHeight(c: *const Controls, list: Id, index: u32) ?f32 {
+        return lists.itemHeight(c, list, index);
+    }
+
+    /// Items visible beyond what the row pool holds (dynamic rows shorter than `RowsOptions.min_row_height`).
+    pub fn poolShort(c: *const Controls, list: Id) u32 {
+        return lists.poolShort(c, list);
+    }
+
+    /// Marks every row of a list unfilled and unmeasured: fill them again (`pollRow`), their heights follow.
     pub fn invalidateRows(c: *Controls, list: Id) void {
-        widgets.invalidateRows(c, list);
+        lists.invalidateRows(c, list);
     }
 
     /// Selects one row (null clears). Raises `selected` when it changes.
     pub fn select(c: *Controls, list: Id, index: ?u32) Error!void {
-        try widgets.select(c, list, index);
+        try lists.select(c, list, index);
     }
 
     /// The selected row, or the active row of a multi selection.
     pub fn selectedIndex(c: *const Controls, list: Id) ?u32 {
-        return c.list.items[widgets.listControl(c, list) orelse return null].list.cursor;
+        return c.list.items[lists.listControl(c, list) orelse return null].list.cursor;
     }
 
     pub fn isSelected(c: *const Controls, list: Id, index: u32) bool {
-        return widgets.isSelected(&c.list.items[widgets.listControl(c, list) orelse return false].list, index);
+        return lists.isSelected(&c.list.items[lists.listControl(c, list) orelse return false].list, index);
     }
 
     pub fn selectedCount(c: *const Controls, list: Id) u32 {
-        return widgets.selectedCount(&c.list.items[widgets.listControl(c, list) orelse return 0].list);
+        return lists.selectedCount(&c.list.items[lists.listControl(c, list) orelse return 0].list);
     }
 
     /// Scrolls the minimum to show the row completely.
     pub fn scrollToIndex(c: *Controls, list: Id, index: u32) Error!void {
-        try widgets.scrollToIndex(c, list, index);
+        try lists.scrollToIndex(c, list, index);
     }
 
     /// PageUp and PageDown for the focused list view, slider or number field (`Key` has no page keys).
@@ -1554,7 +1601,7 @@ pub const Controls = struct {
         try c.validateFocus();
         const f = c.focus_ctl orelse return false;
         return switch (c.list.items[f].kind) {
-            .list_view => widgets.listPage(c, f, down, mods),
+            .list_view => lists.listPage(c, f, down, mods),
             .slider, .number_field => widgets.valuePage(c, f, down),
             else => false,
         };
@@ -1724,9 +1771,11 @@ pub const Controls = struct {
             if (!scrolls(ctl.kind)) continue;
             const clip = rt.slot(ctl.clip) orelse continue;
             const inner = rt.slot(ctl.inner) orelse continue;
-            ctl.scroll.setMax(rt.nodes[inner].rect.w - rt.nodes[clip].rect.w, rt.nodes[inner].rect.h - rt.nodes[clip].rect.h);
+            const rows = ctl.kind == .list_view and ctl.list.row_h > 0;
+            // A list's content height is its height store's, not its inner panel's.
+            ctl.scroll.setMax(rt.nodes[inner].rect.w - rt.nodes[clip].rect.w, if (rows) lists.maxY(c, @intCast(i)) else rt.nodes[inner].rect.h - rt.nodes[clip].rect.h);
+            if (rows) try lists.syncRows(c, @intCast(i));
             try c.screen.node(ctl.inner).setPositionOffset(.{ 0 - ctl.scroll.x, 0 - ctl.scroll.y });
-            if (ctl.kind == .list_view) try widgets.syncRows(c, @intCast(i));
         }
     }
 };

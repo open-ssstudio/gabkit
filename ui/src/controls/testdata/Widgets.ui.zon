@@ -15,6 +15,7 @@
             .{ .name = "Items", .instance = "LList", .overrides = .{ .x = 10, .y = 300 } },
             .{ .name = "DD2", .instance = "Dd", .overrides = .{ .x = 10, .y = 560 } },
             .{ .name = "Hidden", .instance = "PList", .overrides = .{ .x = 10, .y = 400, .visible = false } },
+            .{ .name = "Dyn", .instance = "DList", .overrides = .{ .x = 130, .y = 400 } },
             .{ .name = "NS", .instance = "NumScroll", .overrides = .{ .x = 120, .y = 300 } },
             // Popups and the tooltip are the last children of the root: they draw and hit before everything.
             .{ .name = "Drop", .instance = "Pop", .overrides = .{ .x = 0, .y = 0, .visible = false } },

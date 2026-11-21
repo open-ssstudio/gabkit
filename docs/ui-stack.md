@@ -560,12 +560,20 @@ One engine for all text, every script, English included. The U3 [text implementa
   `value_changed` is live and `value_committed` fires on release or one key step; the thumb moves with
   `setPositionOffset`, so no relayout per frame; vertical by the track's aspect. **Number field** (`number_field`): a
   horizontal drag scrubs the value (Shift slower), Up, Down and the wheel step it, a click raises `edit_request` so the
-  game swaps in a `TextInput`. **List view** (`list_view`, rows of one fixed height, `list_row` states): a scroll
+  game swaps in a `TextInput`. **List view** (`list_view`, `list_row` states, `list.zig`): a scroll
   view whose rows are a pool of runtime items sized for the viewport plus a margin; item k is shown by pool slot k mod
   pool size and placed with a position offset, so scrolling rebinds only rows that left the window (`pollRow` tells the
   caller which to fill, or `setItems` fills `Label`s) and allocates nothing. It reuses the scroll physics and
-  paint-table scrolling of the scroll view. Single or Ctrl and Shift multi selection, keyboard navigation and
-  `scrollToIndex`. Variable row heights are not built. **Popup layer:** popup and tooltip nodes are hidden
+  paint-table scrolling of the scroll view. Single or Ctrl and Shift multi selection, keyboard navigation (page keys by
+  the viewport's height) and `scrollToIndex`. *Recycling contract:* a fixed-height row component gives offsets
+  `index * height`; a row component sized `.fit` in height (text wrapped at the list width) gives a dynamic list whose
+  per-item heights live in a Fenwick tree (allocated by `setCount`/`setRows` only), so item at offset and offset of
+  item are O(log n). Unmeasured items use `RowsOptions.estimate` (`setEstimatedRowHeight`, `setRowHeight` for exact
+  heights the game knows); a row is measured when filled (laid out, its height read), and the first visible row, or
+  the `scrollToIndex` target until the user scrolls, keeps its on-screen place while heights change, so content never
+  jumps in either direction. The pool is sized from `RowsOptions.min_row_height` (default the estimate); items
+  visible beyond the pool stay blank and are counted by `poolShort` (the pool never grows while scrolling). Dynamic
+  scrolling allocates nothing once the text engine has cached its first rows. **Popup layer:** popup and tooltip nodes are hidden
   direct children of the screen root, placed after everything else (`openPopup` and `setTooltipNode` reject any other
   parent). They paint last and hit first without a second screen or any hit-order code, and a host `hit_policy` still
   reaches them (only the root may search children outside its own rectangle). `Controls` adds the modal rules (outside press closes and is swallowed, Tab trapped, Escape, focus in and

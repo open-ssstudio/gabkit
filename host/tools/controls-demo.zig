@@ -1,7 +1,7 @@
 //! Controls demo: a gallery of GabKit UI controls (`tools/controls/*.ui.zon`) driven by `gk_ui_controls.Controls`:
 //! button, toggle, check box, radio group, tabs, a scroll view of 50 rows, a text input and a draggable (the first
 //! tab), then the U4d widgets: a slider, a vertical slider, a number field, a dropdown and a tooltip (second tab) and a
-//! recycled list of 10,000 rows (third tab).
+//! recycled list of 10,000 chat-style rows of different heights (third tab).
 //!
 //!   zig build controls-demo                          a window: hover, click, wheel, drag, Tab, Space, arrows, PageUp/Down
 //!   zig build controls-demo -- --shot FILE.png       renders four showcase states offscreen (SDL offscreen driver): FILE.png
@@ -27,6 +27,18 @@ const usage = "usage: zig build controls-demo -- [--shot FILE.png] [--check]\n";
 const wheel_step: f32 = 48;
 const bg: ui.draw.Color = .{ .r = 20, .g = 22, .b = 28, .a = 255 };
 const big_rows = 10_000;
+const chat_words = [_][]const u8{ "lorem", "ipsum", "dolor", "sit", "amet", "consectetur", "adipiscing", "elit" };
+
+/// The text of chat row `index`: one to thirty words, so the rows wrap to one to five lines.
+fn chatText(buf: []u8, index: u32) []const u8 {
+    var len = (std.fmt.bufPrint(buf, "Item {d}:", .{index + 1}) catch return buf[0..0]).len;
+    const words = 1 + (index * 13 + index / 7) % 30;
+    for (0..words) |k| {
+        const piece = std.fmt.bufPrint(buf[len..], " {s}", .{chat_words[(index + k * 3) % chat_words.len]}) catch break;
+        len += piece.len;
+    }
+    return buf[0..len];
+}
 const quality_items = [_][]const u8{ "Ultra low", "Low", "Medium", "High", "Ultra", "Insane", "Custom A", "Custom B", "Custom C", "Custom D", "Custom E", "Custom F" };
 
 const Options = struct {
@@ -54,6 +66,7 @@ const Options = struct {
 /// The screen, its controls and the text input, with the input methods the window and the check both use.
 const Demo = struct {
     a: std.mem.Allocator,
+    io: std.Io,
     // apiEngine() captures this address, so the engine must not move.
     engine: *host.text.Engine,
     project: ui.Project,
@@ -84,6 +97,7 @@ const Demo = struct {
         const d = try a.create(Demo);
         errdefer a.destroy(d);
         d.a = a;
+        d.io = io;
         // `create` leaves the fields undefined: the defaults do not apply.
         d.handle_offset = .{ 0, 0 };
         d.events = 0;
@@ -130,7 +144,9 @@ const Demo = struct {
         try c.setRange(d.count, 0, 100, 1);
         try c.setValue(d.count, 12);
         // The pages and the popup are hidden, so the lists get their viewport heights explicitly.
-        try c.setRows(d.big, "ListRow", .{ .viewport = 300 });
+        // Rows of the chat list are sized to their wrapped text: an estimate for the unmeasured ones, and the pool is
+        // sized for rows as short as one line.
+        try c.setRows(d.big, "ChatRow", .{ .viewport = 300, .estimate = 80, .min_row_height = 30, .label_bytes = 320 });
         try c.setCount(d.big, big_rows);
         try c.setRows(d.drop_list, "ListRow", .{ .viewport = 150 });
         try c.setDropdown(d.quality, d.drop, &quality_items);
@@ -222,12 +238,13 @@ const Demo = struct {
         for (names, 0..) |name, i| try d.screen.node(d.find(name)).set(.visible, page == i);
     }
 
-    /// Fills the rows of the long list that show new items; the list recycles 15 rows for 10,000 items.
+    /// Fills the rows of the long list that show new items (the list recycles 15 rows for 10,000 items and reads their
+    /// heights when the poll runs dry).
     fn fillRows(d: *Demo) !void {
-        var buf: [32]u8 = undefined;
-        while (d.controls.pollRow(d.big)) |row| {
+        var buf: [320]u8 = undefined;
+        while (try d.controls.pollRow(d.big)) |row| {
             const label = d.screen.runtime.findFrom(row.node, "Label").?;
-            try d.screen.node(label).set(.text, .{ .literal = try std.fmt.bufPrint(&buf, "Item {d}", .{row.index + 1}) });
+            try d.screen.node(label).set(.text, .{ .literal = chatText(&buf, row.index) });
         }
     }
 
@@ -349,9 +366,10 @@ const Demo = struct {
                 try d.clickNode("Tabs/tab3");
                 try d.controls.scrollToIndex(d.big, 5004);
                 try d.handleEvents();
-                const row = try d.centreOf(d.controls.rowNode(d.big, 5001).?);
+                const first = d.controls.visibleRange(d.big).?.first;
+                const row = try d.centreOf(d.controls.rowNode(d.big, first + 1).?);
                 try d.click(row[0], row[1]);
-                const next = try d.centreOf(d.controls.rowNode(d.big, 5003).?);
+                const next = try d.centreOf(d.controls.rowNode(d.big, first + 2).?);
                 try d.controls.hover(next[0], next[1]);
             },
             .dropdown => {
@@ -714,7 +732,7 @@ const Check = struct {
         try d.controls.hoverLeave();
     }
 
-    /// Page three: 10,000 rows in a pool of 15.
+    /// Page three: 10,000 rows of different heights in a pool of 15.
     fn longList(c: *Check) !void {
         const d = c.demo;
         const ctl = &d.controls;
@@ -725,28 +743,35 @@ const Check = struct {
         while (child) |i| : (child = rt.nodes[i].next) rows += 1;
         c.expect(rows == 15, "the 10,000-row list keeps {d} rows", .{rows});
         const range = ctl.visibleRange(d.big).?;
-        c.expect(range.first == 0 and range.count == 10, "ten rows visible, not {d}", .{range.count});
+        c.expect(range.first == 0 and range.count >= 3 and range.count <= 10, "{d} rows visible", .{range.count});
         const first = ctl.rowNode(d.big, 0).?;
-        c.expect(std.mem.eql(u8, c.textOf(first), "Item 1"), "first row says {s}", .{c.textOf(first)});
-        const row = try d.centreOf(ctl.rowNode(d.big, 4).?);
+        c.expect(std.mem.startsWith(u8, c.textOf(first), "Item 1:"), "first row says {s}", .{c.textOf(first)});
+        // rows wrap to different heights, measured from their text
+        const h0 = ctl.itemHeight(d.big, 0).?;
+        var taller = false;
+        for (1..range.count) |i| taller = taller or ctl.itemHeight(d.big, @intCast(i)).? != h0;
+        c.expect(taller, "visible rows have different heights: {d} {d} {d} {s}", .{ h0, ctl.itemHeight(d.big, 1).?, ctl.itemHeight(d.big, 2).?, c.textOf(ctl.rowNode(d.big, 1).?) });
+        const row = try d.centreOf(ctl.rowNode(d.big, 2).?);
         try d.click(row[0], row[1]);
-        c.expectStatus("activated row 4");
-        c.expect(ctl.selectedIndex(d.big) == 4 and std.mem.eql(u8, c.rowTint(ctl.rowNode(d.big, 4).?), "#3B5BA5"), "row 4 is selected", .{});
+        c.expectStatus("activated row 2");
+        c.expect(ctl.selectedIndex(d.big) == 2 and std.mem.eql(u8, c.rowTint(ctl.rowNode(d.big, 2).?), "#3B5BA5"), "row 2 is selected", .{});
 
         // the whole list by wheel: the pool follows, the last row is the last item
         const mid = try d.centre("Long/Big/List");
         var notches: usize = 0;
-        while (notches < 400) : (notches += 1) try d.wheel(mid[0], mid[1], 0, -20);
+        while (notches < 1200) : (notches += 1) try d.wheel(mid[0], mid[1], 0, -20);
         const end = ctl.visibleRange(d.big).?;
         c.expect(end.first + end.count == big_rows, "scrolled to the end, rows {d} to {d}", .{ end.first, end.first + end.count });
         const last = ctl.rowNode(d.big, big_rows - 1).?;
-        c.expect(std.mem.eql(u8, c.textOf(last), "Item 10000"), "last row says {s}", .{c.textOf(last)});
-        c.expect(ctl.rowNode(d.big, 4) == null and ctl.selectedIndex(d.big) == 4, "row 4 left the pool, its selection stays", .{});
-        try ctl.scrollToIndex(d.big, 4);
+        c.expect(std.mem.startsWith(u8, c.textOf(last), "Item 10000:"), "last row says {s}", .{c.textOf(last)});
+        c.expect(ctl.rowNode(d.big, 2) == null and ctl.selectedIndex(d.big) == 2, "row 2 left the pool, its selection stays", .{});
+        const content = ctl.contentHeight(d.big).?;
+        c.expect(@abs(ctl.scrollOffset(d.big).?[1] - (content - 300)) < 1, "scroll at the end of {d} px", .{content});
+        try ctl.scrollToIndex(d.big, 2);
         try d.handleEvents();
-        c.expect(std.mem.eql(u8, c.rowTint(ctl.rowNode(d.big, 4).?), "#3B5BA5"), "the selection returns with the row", .{});
+        c.expect(std.mem.eql(u8, c.rowTint(ctl.rowNode(d.big, 2).?), "#3B5BA5"), "the selection returns with the row", .{});
 
-        // keys
+        // keys: page keys move by the viewport's height
         _ = try ctl.focus(d.big);
         try d.key(.end, .{});
         c.expectStatus("row 9999 selected");
@@ -754,7 +779,8 @@ const Check = struct {
         c.expectStatus("row 0 selected");
         _ = try ctl.pageKey(true, .{});
         try d.handleEvents();
-        c.expectStatus("row 10 selected");
+        const paged = ctl.selectedIndex(d.big).?;
+        c.expect(paged > 0 and ctl.itemOffset(d.big, paged).? <= 300 or paged == 1, "a page down reached row {d}", .{paged});
         try d.clickNode("Tabs/tab1");
     }
 
@@ -764,8 +790,47 @@ const Check = struct {
     }
 
     fn rowTint(c: *Check, row: Id) []const u8 {
-        const bgn = c.demo.screen.runtime.findFrom(row, "Bg").?;
-        return c.demo.screen.runtime.readNode(bgn).?.p.sprite.?.tint;
+        const node = c.demo.screen.runtime.findFrom(row, "Bg") orelse row; // chat rows carry the sprite themselves
+        return c.demo.screen.runtime.readNode(node).?.p.sprite.?.tint;
+    }
+
+    /// Per-frame cost of scrolling the dynamic list: a wheel notch, the step and the row binding and measuring, then the
+    /// same with the display list collected. Median over 600 frames after a warm-up.
+    fn bench(c: *Check, counter: *std.testing.FailingAllocator) !void {
+        const d = c.demo;
+        try d.clickNode("Tabs/tab3");
+        try d.controls.scrollToIndex(d.big, 3000);
+        const mid = try d.centre("Long/Big/List");
+        const clock = std.Io.Clock.awake;
+        var input: [600]u64 = undefined;
+        var painted: [600]u64 = undefined;
+        for (0..2000) |_| {
+            try d.wheel(mid[0], mid[1], 0, -1);
+            try d.step(1.0 / 60.0);
+            _ = try d.screen.collectPaint(true);
+        }
+        const before = counter.allocated_bytes;
+        for (&input) |*ns| {
+            const t0 = clock.now(d.io);
+            try d.wheel(mid[0], mid[1], 0, -1);
+            try d.step(1.0 / 60.0);
+            ns.* = @intCast(t0.durationTo(clock.now(d.io)).toNanoseconds());
+        }
+        const input_bytes = counter.allocated_bytes - before;
+        const before_paint = counter.allocated_bytes;
+        for (&painted) |*ns| {
+            const t0 = clock.now(d.io);
+            try d.wheel(mid[0], mid[1], 0, -1);
+            try d.step(1.0 / 60.0);
+            _ = try d.screen.collectPaint(true);
+            ns.* = @intCast(t0.durationTo(clock.now(d.io)).toNanoseconds());
+        }
+        const paint_bytes = counter.allocated_bytes - before_paint;
+        std.mem.sort(u64, &input, {}, std.sort.asc(u64));
+        std.mem.sort(u64, &painted, {}, std.sort.asc(u64));
+        c.expect(input_bytes == 0, "scrolling the dynamic list allocated {d} bytes", .{input_bytes});
+        std.debug.print("controls-demo bench: dynamic list ({d} rows, 1 to 5 lines), 600 frames: median {d} us per frame scrolling (input, bind, measure, layout), p95 {d} us, {d} bytes allocated; with the display list collected median {d} us, p95 {d} us, {d} bytes\n", .{ big_rows, input[300] / 1000, input[570] / 1000, input_bytes, painted[300] / 1000, painted[570] / 1000, paint_bytes });
+        try d.clickNode("Tabs/tab1");
     }
 
     /// The same inputs without asserts: what a frame loop does, for the allocation count.
@@ -864,6 +929,7 @@ fn runCheck(init: std.process.Init) !void {
     const alloc_calls = counter.alloc_index - calls;
     check.expect(allocated == 0 and alloc_calls == 0, "input allocated {d} bytes in {d} calls", .{ allocated, alloc_calls });
     check.expect(demo.controls.dropped == 0, "{d} events dropped", .{demo.controls.dropped});
+    try check.bench(&counter);
     std.debug.print("controls-demo check: {d} checks passed, {d} failed, {d} events, input allocation {d} bytes in {d} calls\n", .{ check.passed, check.failed, demo.events, allocated, alloc_calls });
     if (check.failed != 0) return error.CheckFailed;
 }

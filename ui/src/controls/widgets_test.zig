@@ -32,7 +32,7 @@ fn rowAlpha(rig: *Rig, list: ui.host.Id, index: u32) u8 {
 /// Fills every row that shows a new item with "row N".
 fn fill(rig: *Rig, list: ui.host.Id) !void {
     var buf: [32]u8 = undefined;
-    while (rig.c.pollRow(list)) |r| {
+    while (try rig.c.pollRow(list)) |r| {
         const label = rig.screen.runtime.findFrom(r.node, "Label").?;
         try rig.screen.node(label).set(.text, .{ .literal = try std.fmt.bufPrint(&buf, "row {d}", .{r.index}) });
     }
@@ -276,7 +276,7 @@ test "list view: 10,000 rows keep a small pool, scrolling recycles it and the se
     while (child) |i| : (child = rt.nodes[i].next) rows += 1;
     try t.expectEqual(@as(usize, 8), rows); // three visible, one more for a partial row, two of margin on each side
     try t.expectEqual(@as(f32, 300_000), (try rect(&rig, "Items/Clip/Inner")).h);
-    try t.expectEqual(kit.widgets.Range{ .first = 0, .count = 3 }, c.visibleRange(list).?);
+    try t.expectEqual(kit.lists.Range{ .first = 0, .count = 3 }, c.visibleRange(list).?);
     try t.expectEqualStrings("row 1", text(&rig, rt.findFrom(c.rowNode(list, 1).?, "Label").?));
     try t.expectEqual(@as(f32, 330), (try rig.screen.read(c.rowNode(list, 1).?)).rect.y);
     try t.expectEqual(normal_row, rowAlpha(&rig, list, 1));
@@ -307,12 +307,12 @@ test "list view: 10,000 rows keep a small pool, scrolling recycles it and the se
     try c.hoverLeave();
     try c.scrollToIndex(list, 0);
     try c.wheel(60, 345, 0, 90);
-    try t.expectEqual(kit.widgets.Range{ .first = 3, .count = 3 }, c.visibleRange(list).?);
+    try t.expectEqual(kit.lists.Range{ .first = 3, .count = 3 }, c.visibleRange(list).?);
 
     // Far away: the pool followed, no row shows the selection; coming back shows it again.
     try c.scrollToIndex(list, 5000);
     try fill(&rig, list);
-    try t.expectEqual(kit.widgets.Range{ .first = 4998, .count = 3 }, c.visibleRange(list).?);
+    try t.expectEqual(kit.lists.Range{ .first = 4998, .count = 3 }, c.visibleRange(list).?);
     try t.expect(c.rowNode(list, 0) == null and c.rowNode(list, 4996) != null and c.rowNode(list, 5003) != null and c.rowNode(list, 5004) == null);
     try t.expectEqualStrings("row 5000", text(&rig, rt.findFrom(c.rowNode(list, 5000).?, "Label").?));
     for (4996..5004) |k| try t.expectEqual(normal_row, rowAlpha(&rig, list, @intCast(k)));
@@ -926,4 +926,266 @@ test "rtl: the slider thumb follows the mirrored track" {
     try c.pointerDown(1, 35, 20);
     try c.pointerUp(1, 35, 20);
     try t.expectEqual(@as(f32, 100), c.value(s).?);
+}
+
+// ── dynamic row heights ──────────────────────────────────────────────────────────────────────
+
+const text_variants = [_][]const u8{
+    "one",
+    "one\ntwo",
+    "one\ntwo\nthree",
+    "one\ntwo\nthree\nfour",
+    "one\ntwo\nthree\nfour\nfive",
+    "one\ntwo\nthree\nfour\nfive\nsix",
+};
+const dyn_count = 10_000;
+
+fn variantOf(i: usize) usize {
+    return (i * 7 + i / 3) % 6;
+}
+
+fn fillTexts(items: *[dyn_count][]const u8) void {
+    for (items, 0..) |*item, i| item.* = text_variants[variantOf(i)];
+}
+
+/// Scrolls from the top to the bottom so that every item is bound, and so measured, once.
+fn measureAll(c: *kit.Controls, list: ui.host.Id) !void {
+    try c.scrollToIndex(list, 0);
+    var guard: usize = 0;
+    while (guard < 20_000) : (guard += 1) {
+        try c.wheel(180, 450, 0, 100);
+        if (c.scrollOffset(list).?[1] >= c.contentHeight(list).? - 120.5) break;
+    }
+    try c.scrollToIndex(list, 0);
+}
+
+fn dynRig(rig: *Rig, a: std.mem.Allocator, items: *[dyn_count][]const u8) !ui.host.Id {
+    try widgetsRig(rig, a, .{});
+    const c = &rig.c;
+    const list = rig.id("Dyn");
+    try c.setRows(list, "DRow", .{ .estimate = 40, .min_row_height = 20 });
+    try c.setItems(list, items);
+    return list;
+}
+
+/// Where the top of item `k` is on screen, from the height store and the scroll offset.
+fn screenY(c: *kit.Controls, list: ui.host.Id, k: u32) f32 {
+    return c.itemOffset(list, k).? - c.scrollOffset(list).?[1];
+}
+
+test "dynamic list: rows are measured on bind, the store stays consistent" {
+    var items: [dyn_count][]const u8 = undefined;
+    fillTexts(&items);
+    var rig: Rig = undefined;
+    const list = try dynRig(&rig, t.allocator, &items);
+    defer rig.deinit();
+    const c = &rig.c;
+    // The bound rows were measured, the rest keep the estimate.
+    const h0 = c.itemHeight(list, 0).?;
+    try t.expect(h0 != 40 and h0 > 0);
+    try t.expectEqual(@as(f32, 40), c.itemHeight(list, 5000).?);
+    var sum: f64 = 0;
+    for (0..dyn_count) |i| sum += c.itemHeight(list, @intCast(i)).?;
+    try t.expectApproxEqAbs(@as(f32, @floatCast(sum)), c.contentHeight(list).?, 1);
+    try t.expectEqual(@as(f32, 0), c.itemOffset(list, 0).?);
+    for ([_]u32{ 1, 7, 100, 4999, 9999 }) |i| {
+        try t.expectApproxEqAbs(c.itemHeight(list, i).?, c.itemOffset(list, i + 1).? - c.itemOffset(list, i).?, 0.05);
+    }
+    // The pool follows the minimum row height: 120 / 20 + 1 + 2 * 2 rows, however many items.
+    const inner = rig.screen.runtime.slot(rig.id("Dyn/Clip/Inner")).?;
+    var rows: usize = 0;
+    var child = rig.screen.runtime.nodes[inner].first;
+    while (child) |i| : (child = rig.screen.runtime.nodes[i].next) rows += 1;
+    try t.expectEqual(@as(usize, 11), rows);
+    try t.expectEqual(@as(u32, 0), c.poolShort(list));
+}
+
+test "dynamic list: scrolling top to bottom measures everything, allocates nothing, offsets add up" {
+    var items: [dyn_count][]const u8 = undefined;
+    fillTexts(&items);
+    var counter = std.testing.FailingAllocator.init(t.allocator, .{});
+    var rig: Rig = undefined;
+    const list = try dynRig(&rig, counter.allocator(), &items);
+    defer rig.deinit();
+    const c = &rig.c;
+    var before: usize = 0;
+    var pass: usize = 0;
+    while (pass < 2) : (pass += 1) {
+        if (pass == 1) before = counter.alloc_index;
+        try c.scrollToIndex(list, 0);
+        var guard: usize = 0;
+        while (guard < 20_000) : (guard += 1) {
+            try c.wheel(180, 450, 0, 100);
+            try c.step(1.0 / 60.0);
+            const max = c.contentHeight(list).? - 120;
+            if (c.scrollOffset(list).?[1] >= max - 0.5) break;
+        }
+        try t.expect(guard < 20_000);
+    }
+    try t.expectEqual(before, counter.alloc_index);
+    // Every item was bound once: every height is measured, and rows of equal text have equal heights.
+    var by_variant: [6]f32 = @splat(0);
+    var sum: f64 = 0;
+    for (0..dyn_count) |i| {
+        const h = c.itemHeight(list, @intCast(i)).?;
+        sum += h;
+        const v = variantOf(i);
+        if (by_variant[v] == 0) by_variant[v] = h;
+        try t.expectEqual(by_variant[v], h);
+    }
+    for (by_variant[1..], 1..) |h, v| try t.expect(h > by_variant[v - 1]);
+    try t.expectApproxEqAbs(@as(f32, @floatCast(sum)), c.contentHeight(list).?, 1);
+    try t.expectApproxEqAbs(c.contentHeight(list).? - 120, c.scrollOffset(list).?[1], 1);
+    try t.expectEqual(@as(u32, dyn_count), c.visibleRange(list).?.first + c.visibleRange(list).?.count);
+}
+
+test "dynamic list: correcting estimates while scrolling up or down never moves the content under the eye" {
+    var items: [dyn_count][]const u8 = undefined;
+    fillTexts(&items);
+    var rig: Rig = undefined;
+    const list = try dynRig(&rig, t.allocator, &items);
+    defer rig.deinit();
+    const c = &rig.c;
+    try c.scrollToIndex(list, 5000);
+    const k = c.visibleRange(list).?.first;
+    const start = screenY(c, list, k);
+    // Up: the rows that enter above are measured and shift every offset above the anchor; the anchor's place changes
+    // only by what the wheel moved.
+    for (1..120) |n| {
+        try c.wheel(180, 450, 0, -17);
+        try t.expectApproxEqAbs(start + 17 * @as(f32, @floatFromInt(n)), screenY(c, list, k), 0.05);
+        try t.expect(c.scrollOffset(list).?[1] > 0);
+    }
+    // Down again over rows that are measured now and rows that are not.
+    try c.scrollToIndex(list, 7000);
+    const k2 = c.visibleRange(list).?.first;
+    const start2 = screenY(c, list, k2);
+    for (1..120) |n| {
+        try c.wheel(180, 450, 0, 17);
+        try t.expectApproxEqAbs(start2 - 17 * @as(f32, @floatFromInt(n)), screenY(c, list, k2), 0.05);
+    }
+    // A caller that knows heights gives them; the item on screen stays put.
+    const k3 = c.visibleRange(list).?.first;
+    const start3 = screenY(c, list, k3);
+    for (k3 - 50..k3) |i| try c.setRowHeight(list, @intCast(i), 90);
+    try t.expectApproxEqAbs(start3, screenY(c, list, k3), 0.05);
+    try c.setEstimatedRowHeight(list, 55);
+    try t.expectApproxEqAbs(start3, screenY(c, list, k3), 0.05);
+    try t.expectEqual(@as(f32, 90), c.itemHeight(list, k3 - 1).?);
+}
+
+test "dynamic list: scrollToIndex lands on the target and stays after the neighbours are measured" {
+    var items: [dyn_count][]const u8 = undefined;
+    fillTexts(&items);
+    var rig: Rig = undefined;
+    const list = try dynRig(&rig, t.allocator, &items);
+    defer rig.deinit();
+    const c = &rig.c;
+    // Forward, so the target is aligned to the bottom edge.
+    try c.scrollToIndex(list, 5000);
+    const bottom = c.itemOffset(list, 5000).? + c.itemHeight(list, 5000).? - c.scrollOffset(list).?[1];
+    try t.expectApproxEqAbs(@as(f32, 120), bottom, 0.05);
+    try t.expect(c.rowNode(list, 5000) != null);
+    for (0..5) |_| try c.step(1.0 / 60.0);
+    try t.expectApproxEqAbs(@as(f32, 120), c.itemOffset(list, 5000).? + c.itemHeight(list, 5000).? - c.scrollOffset(list).?[1], 0.05);
+    // Backwards: aligned to the top edge.
+    try c.scrollToIndex(list, 2500);
+    try t.expectApproxEqAbs(@as(f32, 0), screenY(c, list, 2500), 0.05);
+    try c.scrollToIndex(list, 9999);
+    try t.expectApproxEqAbs(c.contentHeight(list).? - 120, c.scrollOffset(list).?[1], 0.05);
+    try c.scrollToIndex(list, 0);
+    try t.expectEqual(@as(f32, 0), c.scrollOffset(list).?[1]);
+}
+
+test "dynamic list: a row that grows after invalidateRows keeps the anchor" {
+    var items: [dyn_count][]const u8 = undefined;
+    fillTexts(&items);
+    var rig: Rig = undefined;
+    const list = try dynRig(&rig, t.allocator, &items);
+    defer rig.deinit();
+    const c = &rig.c;
+    try c.scrollToIndex(list, 3000);
+    try c.wheel(180, 450, 0, 30); // user scroll: the pin is gone, the first visible row is the anchor
+    const first = c.visibleRange(list).?.first;
+    const at = screenY(c, list, first);
+    const old = c.itemHeight(list, first + 1).?;
+    items[first + 1] = text_variants[5];
+    items[first] = text_variants[5];
+    items[first -| 1] = text_variants[5];
+    c.invalidateRows(list);
+    try c.step(1.0 / 60.0);
+    try t.expectApproxEqAbs(at, screenY(c, list, first), 0.05);
+    try t.expect(c.itemHeight(list, first + 1).? > old or old == c.itemHeight(list, first + 1).?);
+    const six = c.itemHeight(list, first).?;
+    try t.expectEqual(six, c.itemHeight(list, first + 1).?);
+    try t.expect(six >= old);
+    // Changing the count keeps what was measured and the place.
+    try c.setCount(list, dyn_count - 1000);
+    try t.expectApproxEqAbs(at, screenY(c, list, first), 0.05);
+    try c.setCount(list, dyn_count);
+    try t.expectApproxEqAbs(at, screenY(c, list, first), 0.05);
+    try t.expectEqual(six, c.itemHeight(list, first).?);
+}
+
+test "dynamic list: keyboard paging moves by the viewport's height" {
+    var items: [dyn_count][]const u8 = undefined;
+    fillTexts(&items);
+    var rig: Rig = undefined;
+    const list = try dynRig(&rig, t.allocator, &items);
+    defer rig.deinit();
+    const c = &rig.c;
+    try measureAll(c, list); // with exact heights the page arithmetic is exact
+    try c.select(list, 100);
+    try t.expect(try c.focus(list));
+    try c.scrollToIndex(list, 100);
+    for (0..3) |_| {
+        const cur = c.selectedIndex(list).?;
+        try t.expect(try c.pageKey(true, .{}));
+        const next = c.selectedIndex(list).?;
+        try t.expect(next > cur);
+        try t.expect(c.itemOffset(list, next).? <= c.itemOffset(list, cur).? + 120 or next == cur + 1);
+        try t.expect(c.itemOffset(list, next + 1).? > c.itemOffset(list, cur).? + 120 or next == cur + 1);
+        try t.expect(c.visibleRange(list).?.first <= next and next < c.visibleRange(list).?.first + c.visibleRange(list).?.count);
+    }
+    const cur = c.selectedIndex(list).?;
+    try t.expect(try c.pageKey(false, .{}));
+    try t.expect(c.selectedIndex(list).? < cur);
+    try t.expect(try c.key(.end, .{}));
+    try t.expectEqual(@as(?u32, dyn_count - 1), c.selectedIndex(list));
+    try t.expectApproxEqAbs(c.contentHeight(list).? - 120, c.scrollOffset(list).?[1], 0.05);
+}
+
+test "dynamic list: polled rows are measured when the caller has filled them" {
+    var rig: Rig = undefined;
+    try widgetsRig(&rig, t.allocator, .{});
+    defer rig.deinit();
+    const c = &rig.c;
+    const list = rig.id("Dyn");
+    try c.setRows(list, "DRow", .{ .estimate = 40, .min_row_height = 20 });
+    try c.setCount(list, 500);
+    var filled: usize = 0;
+    while (try c.pollRow(list)) |r| {
+        const label = rig.screen.runtime.findFrom(r.node, "Label").?;
+        try rig.screen.node(label).set(.text, .{ .literal = text_variants[variantOf(r.index)] });
+        filled += 1;
+    }
+    try t.expect(filled > 0);
+    // The null already read the heights: the first row is its real height, not the estimate.
+    const one_line = c.itemHeight(list, 0).?;
+    try t.expect(one_line != 40);
+    try t.expectEqual(c.itemHeight(list, 0).?, (try rig.screen.read(c.rowNode(list, 0).?)).rect.h);
+    try t.expectApproxEqAbs(c.itemOffset(list, 1).?, (try rig.screen.read(c.rowNode(list, 1).?)).rect.y - (try rig.screen.read(rig.id("Dyn"))).rect.y, 0.05);
+}
+
+test "dynamic list: very short rows beyond the pool are counted, not allocated" {
+    var items: [dyn_count][]const u8 = undefined;
+    for (&items) |*item| item.* = "x";
+    var rig: Rig = undefined;
+    try widgetsRig(&rig, t.allocator, .{});
+    defer rig.deinit();
+    const c = &rig.c;
+    const list = rig.id("Dyn");
+    try c.setRows(list, "DRow", .{ .estimate = 40, .min_row_height = 120, .margin = 0 }); // a pool of two rows
+    try c.setItems(list, &items);
+    try t.expect(c.poolShort(list) > 0);
 }

@@ -1,0 +1,24 @@
+.{
+    .kind = .component,
+    .name = "ChatRow",
+    .root = .{
+        .name = "ChatRow",
+        .size = .{ .w = .{ .percent = 100 }, .h = .{ .fit = 10 } },
+        .sprite = .{ .tex = "white.png", .tint = "#2B2F3A" },
+        .children = .{
+            .{
+                .name = "Label",
+                .size = .{ .w = .{ .parent = -20 }, .h = .fit },
+                .offset = .{ 10, 5 },
+                .text = .{ .style = "ui", .str = "", .halign = .start, .valign = .start, .wrap = .word, .tint = "#FFFFFF" },
+            },
+        },
+    },
+    .states = .{
+        .list_row = .{
+            .normal = .{.{ "", .tint, "#2B2F3A" }},
+            .highlighted = .{.{ "", .tint, "#3C4252" }},
+            .selected = .{.{ "", .tint, "#3B5BA5" }},
+        },
+    },
+}
