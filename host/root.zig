@@ -8,6 +8,8 @@ pub const crash = @import("src/crash.zig");
 pub const share = @import("src/share.zig");
 pub const keyboard = @import("src/keyboard.zig");
 pub const app = @import("src/app.zig");
+/// Scripted runs for agents: `--gk-script`, `--gk-headless`, recording (docs/host.md "Agent control").
+pub const agent = @import("src/agent/agent.zig");
 pub const audio = @import("src/audio.zig");
 /// The Effekseer binding exists only when the host is built with `.effekseer = true` (docs/host.md "Effects").
 pub const efk = if (@import("host_options").effekseer)
@@ -30,6 +32,9 @@ pub const shaders = struct {
 
 test {
     _ = app;
+    _ = agent;
+    _ = @import("src/agent/script.zig");
+    _ = @import("src/agent/flags.zig");
     _ = share;
     _ = gpu;
     _ = image;

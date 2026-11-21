@@ -108,4 +108,7 @@ vendor or fork GabKit code into a game.
 
 - `zig build test` (Zig) or the game's test suite proves the headless rules only; device behaviour, GPU drivers and
   60 fps need a device run.
+- Drive the game with `--gk-script flow.zon --gk-headless`: taps by UI node path, keys, text, `expect` and `shot` steps,
+  exit 2 on a failed step (`docs/host.md`, Agent control). Register the UI screens with `ctx.agent.addScreen` and call
+  `host.agent.captureFrame` after presenting.
 - After pulling a newer GabKit, rebuild, rerun the game's tests and re-render its screens.
