@@ -23,6 +23,7 @@ GabKit.Mono). New games use an SDL3 host drawing through SDL's GPU API only (`do
 | Text engine internals: atlas, caches, fonts, fallback, licences, how bundled fonts are regenerated | `docs/text.md` |
 | Gum-format runtime (`gum/`, used by snkrx Home until it moves to GabKit UI) | `docs/gum-runtime.md` |
 | Frame-by-frame sprites: sprite-bake, scale, `anim` players, host sprite loading | `docs/anim.md` |
+| Particle effects: `.zon` format, modules, `particles.System`, hot reload, `fx-preview`, particles vs Effekseer | `docs/particles.md` |
 | On-disk formats (config blob, save, recording, `.uib`, sprite set) | `docs/formats/*.md` |
 
 One home per fact: change the owning doc and link to it. If a doc disagrees with the code, the code wins; fix the doc in
@@ -32,7 +33,7 @@ the same change. A module the catalog has not built is "to port"; never describe
 
 | Path | What |
 |---|---|
-| `src/<module>/` | One named module per directory (`foundation`, `hash`, `rng`, `collections`, `numeric`, `io`, `config`, `save`, `flow`, `sequencing`, `motion`, `ui_policy`, `anim`); `src/root.zig` is the umbrella `gabkit` |
+| `src/<module>/` | One named module per directory (`foundation`, `hash`, `rng`, `collections`, `numeric`, `io`, `config`, `save`, `flow`, `sequencing`, `motion`, `ui_policy`, `anim`, `particles`); `src/root.zig` is the umbrella `gabkit` |
 | `src/abi/` | The C ABI: the only place `export fn` appears |
 | `tools/bake`, `tools/bindgen` | Config baker CLI (`gk-bake`); generator of `gabkit.h` and `GabKit.g.cs` |
 | `tools/sprite-bake` | Sprite set baker (`zig build sprite-bake`, `gabkit.addSpriteSet`): frames or sheets to `.gkss`, atlas pages, typed Zig ids |
@@ -40,7 +41,7 @@ the same change. A module the catalog has not built is "to port"; never describe
 | `mono/` | GabKit.Mono (C# for MonoGame hosts) and its pixel-conformance app |
 | `gum/` | Gum-format UI runtime, a separate package (baker, layout, raylib backend, bench, shot) |
 | `ui/` | GabKit UI, a separate package: `src/` format, bake and runtime; `src/text/` the shaped text engine (`gk_ui_text`); `render/` raylib backend and shaders; `tools/` importer, shot, bench, font pack, text demo |
-| `host/` | SDL3 host package: callbacks, input, SDL GPU drawer, offscreen tools, example and the horde and army sprite demos |
+| `host/` | SDL3 host package: callbacks, input, SDL GPU drawer, offscreen tools, example, the horde and army sprite demos, and the particle preview (`tools/fx-preview.zig`, example effects in `tools/fx/`) |
 | `tests/csharp/`, `scripts/` | C# smoke test; `csharp-smoke.sh`, `mono-conformance.sh` |
 
 `gk_ui` core imports only std, `gk_hash` and `gk_motion` (easing). raylib appears only in `render/` directories and tools,

@@ -30,7 +30,7 @@ vendor or fork GabKit code into a game.
 
 - **Package:** depend on GabKit in `build.zig.zon` (`.gabkit = .{ .path = "../gabkit" }` locally, or a pinned URL and
   hash), then import the umbrella module `gabkit` (`gabkit.rng`, `.config`, `.save`, `.flow`, `.sequencing`,
-  `.anim`, `.numeric`, `.collections`, `.ui_policy`, `.io`, `.hash`, `.foundation`). GabKit UI is the separate package in
+  `.anim`, `.particles`, `.numeric`, `.collections`, `.ui_policy`, `.io`, `.hash`, `.foundation`). GabKit UI is the separate package in
   `ui/` with modules `gk_ui` (format, bake, runtime) and `gk_ui_text` (text engine).
 - **Sprite animation:** bake sprite sets with `gabkit.addSpriteSet` (PNG frames, Caelus or Aseprite JSON sheets) and
   play them through the generated set module (typed `Clip`, 16-byte `Player`, `set.quad`, `sortByY`). The sim decides,
@@ -40,7 +40,11 @@ vendor or fork GabKit code into a game.
   - Load every page of a set as one texture array with the host's `Drawer.loadSpriteSet` and set `Sprite.layer` per
     frame: a horde of any size across several pages costs about two world draws. `cd host && zig build horde -- --check`
     is the reference (1,000 enemies, 3 pages, 0 bytes allocated per frame).
-  - Particles and VFX use Effekseer through `host.efk` (vendored runtime; step 1 plays and updates effects headless, drawing
+  - Simple gameplay particles (bursts, dust, auras, level-up flourishes) are `gabkit.particles`: effects written as `.zon`
+    (imported at compile time with the `particles.Effect` type, hot-reloaded in dev), `System.play/step/emit`, drawn through
+    `host.particles`. Preview with `cd host && zig build fx-preview -- <effect.zon> --watch`; see `docs/particles.md`,
+    including how to write an effect from a description.
+  - Authored particle showpieces use Effekseer through `host.efk` (vendored runtime; step 1 plays and updates effects headless, drawing
     is step 2), see `docs/host.md` "Effects (Effekseer)".
   - For a crowd, load with `Drawer.loadSpriteSheet` and draw a `Layer.sprites` (`SpriteLayer`) of 16-byte
     `SpriteInstance` records (anchor, scale, region, flip, flash) instead of one `gpu.World` sprite per quad. The

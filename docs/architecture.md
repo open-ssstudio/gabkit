@@ -220,6 +220,7 @@ src/
   motion/               easing table, Catmull-Rom paths, projectile points (std only; also used by gk_ui)
   ui_policy/            input, button timing, layout and safe-area math, tweens, navigation, resources
   anim/                 baked sprite sets, frame players, pivoted quads, stable Y sorting
+  particles/            .zon particle effects, CPU simulation, draw instances (see particles.md)
   abi/                  exported C functions (the only place `export fn` appears)
 tools/
   bake/                 config baker CLI (JSON/CSV → blob, constants)
