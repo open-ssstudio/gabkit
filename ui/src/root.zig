@@ -2,6 +2,9 @@ pub const schema = @import("schema.zig");
 pub const zon = @import("zon.zig");
 pub const uib = @import("uib.zig");
 pub const bake = @import("bake.zig");
+pub const bindings = @import("bindings.zig");
+pub const reload = @import("reload.zig");
+pub const HotReload = reload.HotReload;
 
 pub const rich = text_api.rich;
 pub const rich_wire = text_api.rich_wire;
@@ -17,6 +20,7 @@ test {
     _ = zon;
     _ = uib;
     _ = bake;
+    _ = reload;
     _ = @import("transition.zig");
     _ = @import("transition_test.zig");
     _ = @import("runtime_test.zig");

@@ -54,6 +54,8 @@ pub const Node = struct {
     next: ?Index = null,
     prev: ?Index = null,
     position_offset: [2]f32 = .{ 0, 0 },
+    /// One bit per property (`@intFromEnum`) set through the public write path, for hot reload carry-over.
+    written: u64 = 0,
     generation: u32 = 0,
     item_root: ?Index = null,
     component: ?u32 = null,
@@ -230,6 +232,11 @@ pub const Tree = struct {
     letterboxed: bool = true,
     has_safe_area_bleed: bool = false,
     state_writes: std.ArrayList(Write) = .empty,
+    /// Set by hot reload (`HotReload.add`): remember state selections. Off, selecting never allocates for the record.
+    remember: bool = false,
+    /// Last state selected through the public write path per authored node and category, oldest first (only while
+    /// `remember`). Names borrow the model. Hot reload replays them; a failed append only loses the carry-over.
+    selections: std.ArrayList(Selected) = .empty,
     /// Running state-change tweens, oldest first. Allocated once when the model declares a transition.
     tweens: []transition.Slot = &.{},
     tween_len: usize = 0,
@@ -242,6 +249,8 @@ pub const Tree = struct {
     static_count: Index,
     max_nodes: usize,
     components: std.AutoHashMapUnmanaged(u32, Pool) = .empty,
+
+    pub const Selected = struct { node: Index, category: []const u8, name: []const u8 };
 
     const Pool = struct {
         template: *Tree,
@@ -380,6 +389,7 @@ pub const Tree = struct {
         t.pending.deinit(t.a);
         t.pending_ids.deinit(t.a);
         t.state_writes.deinit(t.a);
+        t.selections.deinit(t.a);
         if (t.tweens.len != 0) t.a.free(t.tweens);
         t.base_values.deinit(t.a);
         t.layout_dirty.deinit(t.a);
@@ -718,6 +728,30 @@ pub const Tree = struct {
         if (!schema.validValue(prop, value) or (prop == .text and (value.text == .rich or value.text == .rich_key or value.text == .baked_rich))) return error.InvalidValue;
         try t.setResolvedValue(id, prop, value);
         t.cancelTween(node_id, prop);
+        if (prop == .state) t.recordSelections(id, value.state) else t.nodes[id].written |= @as(u64, 1) << @intFromEnum(prop);
+    }
+
+    /// Hot reload: write a value read back from another tree. Unlike `setValue` it accepts rich text, which `setRich` stored.
+    pub fn setCarried(t: *Tree, node_id: Id, prop: schema.Property, value: schema.Value) Error!void {
+        const id = t.slot(node_id) orelse return error.UnknownNode;
+        if (prop == .state or !schema.validValue(prop, value)) return error.InvalidValue;
+        try t.setResolvedValue(id, prop, value);
+        t.cancelTween(node_id, prop);
+        t.nodes[id].written |= @as(u64, 1) << @intFromEnum(prop);
+    }
+
+    fn recordSelections(t: *Tree, id: Index, selections: []const schema.Selection) void {
+        if (!t.remember or id >= t.static_count) return;
+        for (selections) |selection| {
+            const canonical = canonicalSelection(t.model, t.nodes[id].state_doc, selection) orelse continue;
+            for (t.selections.items, 0..) |known, i| {
+                if (known.node == id and schema.eql(known.category, canonical.category)) {
+                    _ = t.selections.orderedRemove(i);
+                    break;
+                }
+            }
+            t.selections.append(t.a, .{ .node = id, .category = canonical.category, .name = canonical.name }) catch {};
+        }
     }
 
     fn setResolvedValue(t: *Tree, id: Index, prop: schema.Property, value: schema.Value) Error!void {
@@ -860,7 +894,8 @@ pub const Tree = struct {
             error.OutOfMemory => error.OutOfMemory,
             else => error.InvalidValue,
         };
-        return t.setResolvedValue(id, .text, .{ .text = .{ .baked_rich = .{ .key = null, .wire = wire } } });
+        try t.setResolvedValue(id, .text, .{ .text = .{ .baked_rich = .{ .key = null, .wire = wire } } });
+        t.nodes[id].written |= @as(u64, 1) << @intFromEnum(schema.Property.text);
     }
 
     /// Copies arguments into retained node storage. Pass null to clear them.
@@ -1605,6 +1640,22 @@ fn findState(model: uib.Model, origin: ?u32, selection: schema.Selection) ?schem
             if (!schema.eql(group.name, selection.category)) continue;
             for (group.states) |state| {
                 if (schema.eql(state.name, selection.name)) return state;
+            }
+        }
+        current = d.base orelse model.nodes[d.root].component;
+    }
+    return null;
+}
+
+/// The selection spelled with the model's own strings, which outlive the caller's.
+fn canonicalSelection(model: uib.Model, origin: ?u32, selection: schema.Selection) ?schema.Selection {
+    var current = origin;
+    while (current) |doc| {
+        const d = model.documents[doc];
+        for (d.states) |group| {
+            if (!schema.eql(group.name, selection.category)) continue;
+            for (group.states) |state| {
+                if (schema.eql(state.name, selection.name)) return .{ .category = group.name, .name = state.name };
             }
         }
         current = d.base orelse model.nodes[d.root].component;

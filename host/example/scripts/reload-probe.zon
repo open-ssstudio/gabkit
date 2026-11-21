@@ -1,0 +1,2 @@
+// Starts the reload example and quits: tests/reload.zig runs it first to see whether a GPU is available.
+.{ .steps = .{.quit} }

@@ -68,6 +68,7 @@ once code holds pointers to them.
   current display list, including its scissor commands. Call `frame` after mutations before reading the range.
 - `ui-bake --emit-zig FILE` emits `screens` and `components` with the document names as Zig declarations.
   A content hash covering the whole `.uib`, including the schema, is checked on creation and binding.
+  A `structure_hash` constant covers only what typed code depends on, for [hot reload](#hot-reload).
   A generated `nodes(&screen)` accessor returns typed handles by baked ordinal. For example,
   `nodes.@"/Header/Title"().set(.text, .{ .literal = "Forge" })` writes a label. Use `@"/"()` for the root
   and `setState("category", .state_name)` on a handle for a stateful instance. Generated components also
@@ -118,6 +119,65 @@ the game's chosen font asset root.
 The `test` step runs the dependent-build fixture as part of the UI test suite. To run the fixture on its
 own, use `cd ui && zig build test-consumer`. It bakes a two-screen Gum fixture and a native project, then
 loads both outputs through the generated bindings in a headless test.
+
+### Hot reload
+
+In desktop development builds, editing a `.ui.zon` source, the palette, the font map or a referenced texture updates
+the running game's screens within about a second and keeps UI state where it can. `ui.HotReload`
+(`ui/src/reload.zig`) does it; hosts reach it through `host.ui_reload` ([host.md](host.md#ui-hot-reload)). Nothing in
+the runtime references it, so a build that never names it does not contain it; the host gates it behind
+`-Dui_hot_reload` (default on for Debug only).
+
+- **Load from the sources.** `HotReload.init(gpa, io, .{ .dir = "ui" }, &diagnostics)` bakes the directory in-process
+  with the same code as `ui-bake` (no verify pass), so the running project always matches the disk. Create screens from
+  `reload.project()` instead of the embedded blob and register each with
+  `reload.add(&screen, "DocName", create_options, callback, userdata)` right after creating it: only registered
+  screens remember their state selections (an opt-in flag, `Tree.remember`, so other screens never allocate for
+  it). The screen's address must stay stable.
+  `Options` also takes `.palette`, `.font_map`, `.rich_names` (as `ui-bake --palette/--fonts/--rich-names`),
+  `.bindings` (below) and `.poll_interval` (seconds, default 1).
+- **Watch.** `update(dt)` once per frame adds `dt` and, once per `poll_interval`, stats every input of the last bake:
+  each `.ui.zon`, the directory of each (so a new or removed file is noticed), the palette, the font map and each
+  texture file the model references, comparing mtime and size. No threads; the poll allocates nothing while nothing
+  changed. `check()` looks now. The result is `Outcome`: `.idle`, `.unchanged` (a file was touched but the baked blob
+  is byte-identical, nothing is swapped), `.reloaded` or `.failed`.
+- **Errors keep the old UI.** A bake or swap error (a parse error, an unresolved reference, a text style the engine
+  does not have, a screen whose document disappeared) leaves the running project and screens untouched, logs the
+  diagnostic once under `ui_reload`, and keeps it in `reload.diagnostic()` (null again after the next good reload) so
+  a game can draw an overlay. The next retry is the next change to any input. A text style missing from the engine is
+  an error because the engine's styles are fixed at start-up: rebuild the game and its font catalog.
+- **Swap.** Every registered screen is recreated from the new project; if any cannot be, none is swapped. Then each
+  old screen is deinitialised and `screen.*` is replaced in place, so the agent control's `addScreen` pointer stays
+  valid. The old project is freed after the swap: never keep `reload.project().model` slices across a reload.
+- **What survives** (matched by node path from the document root; a node that no longer exists is counted in
+  `Report.dropped`): the state selected per node and category through `setState` (replayed in last-write order),
+  every property written through `set` or `setRich` (text, visibility, alpha, offsets, tint and so on;
+  the source value no longer applies to that property on that node), `setTextArgs` arguments, `setPaintTransform`,
+  `setPositionOffset`, and the screen's view (canvas, zoom, scaler, safe area, DPI) and locale. Transitions started
+  by the replay finish at once.
+- **What does not, so re-do it in the callback:** runtime items (`addItem`, counted in `Report.items_dropped`), the
+  `reserve*` capacities and `reserveTransitions`, runtime textures (`registerTexture`) and nodes pointing at them,
+  `setDynamicPaint`, tweens in flight, and any node id the game cached (ids are the same for authored nodes, but look
+  them up again by path when the structure may have changed). The callback is
+  `fn (userdata, screen: *Screen, report: *const Report) anyerror!void`, run per screen after the swap.
+- **Report.** `generation`, `bake_ns` and `swap_ns` (measurement only), `carried`, `dropped`, `items_dropped`,
+  `structure_changed`, `bindings_stale`, `fonts_changed` (the font map changed: restart, the text engine keeps its
+  styles) and `textures_changed` (a texture file changed: reload it on the GPU; sizes read by the bake are already new).
+- **Typed bindings.** `ui-bake --emit-zig` also emits `structure_hash`, a hash of exactly what the typed code depends
+  on (document and node ordinals, per-node setters, state enums). Pass the generated
+  `.bindings = .{ .content_hash = b.content_hash, .structure_hash = b.structure_hash }`. While the structure hash
+  matches, the project and every reloaded screen carry the compiled `content_hash`, so `nodes(&screen)` keeps working
+  through text, size and colour edits. When a node is added, removed or renamed, a setter appears or disappears, or a
+  state enum changes, the reload still shows the new layout (use path-based handles), `Report.bindings_stale` and
+  `reload.bindings_stale` are set, and the log says "structure changed: rebuild needed for typed bindings".
+- **Cost.** `ui-reload-check <dir> [--palette p.json] [--runs N] [--bindings]` bakes the directory as a reload does
+  and prints the median and worst time. resss02's kit (30 documents, 245 nodes, 65 KB blob) takes about 28 ms in a
+  Debug build, about 50 ms with the structure hash for typed bindings. Recreating and carrying one small screen
+  (`host/example`, one document) took about 30 us after a 0.4 ms bake, also in Debug.
+- **For agents.** Edit the `.ui.zon`, wait about two seconds (the poll interval plus the bake), then check: a
+  `--gk-script` step that `expect`s the new text or node, or `gk-ctl shot` and compare. If a screen did not change,
+  read the log for `ui_reload:` (the diagnostic names file, line and field) or the overlay. Texture and font-map
+  edits also need the game's GPU texture or engine reloaded; the report flags them.
 
 ## 3. Source format (`.ui.zon`)
 

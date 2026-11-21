@@ -1,0 +1,15 @@
+// Drives host/example/reload.zig through a UI hot reload: tap, shot, wait for an external edit of
+// ui/Reload.ui.zon (tests/reload.zig makes it), check the game state survived, shot again.
+.{
+    .seed = 1,
+    .steps = .{
+        .{ .tap = .{ .path = "Button" } },
+        .{ .tap = .{ .path = "Button" } },
+        .{ .expect = .{ .text = .{ .path = "Counter", .equals = "2" } } },
+        .{ .shot = "before.png" },
+        .{ .wait_until = .{ .text_equals = .{ .path = "Title", .equals = "Reloaded" }, .timeout_frames = 4000 } },
+        .{ .expect = .{ .text = .{ .path = "Counter", .equals = "2" } } },
+        .{ .shot = "after.png" },
+        .quit,
+    },
+}

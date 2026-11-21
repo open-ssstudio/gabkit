@@ -1,0 +1,29 @@
+.{
+    .kind = .screen,
+    .name = "Reload",
+    .canvas = .{ 360, 640 },
+    .root = .{
+        .name = "Root",
+        .children = .{
+            .{
+                .name = "Title",
+                .offset = .{ 40, 40 },
+                .size = .{ .w = 280, .h = 60 },
+                .text = .{ .style = "ui", .str = "Hello" },
+            },
+            .{
+                .name = "Counter",
+                .offset = .{ 40, 120 },
+                .size = .{ .w = 280, .h = 60 },
+                .text = .{ .style = "ui", .str = "0" },
+            },
+            .{
+                .name = "Button",
+                .offset = .{ 40, 200 },
+                .size = .{ .w = 280, .h = 80 },
+                .padding = .{ 16, 20 },
+                .text = .{ .style = "ui", .str = "Tap me", .tint = "#101820" },
+            },
+        },
+    },
+}

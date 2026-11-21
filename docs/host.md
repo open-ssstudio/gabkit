@@ -347,6 +347,38 @@ The reference is `example/agent.zig` with `example/scripts/smoke.zon`; `tests/ag
 (exit codes, failure messages, shot determinism) and unit tests cover parsing, target resolution, step timing and
 the recorder round trip.
 
+## UI hot reload
+
+`host.ui_reload` is the SDL glue for `ui.HotReload` ([ui-stack.md](ui-stack.md#hot-reload) has the contract). It exists
+for desktop development: the host option `-Dui_hot_reload` defaults to on for Debug and off otherwise, and naming
+`host.ui_reload.Reload` in a build without it is a compile error, so guard a game's use with
+`if (comptime host.ui_reload.enabled)` and load the embedded `.uib` otherwise.
+
+```zig
+var reload = try host.ui_reload.Reload.init(gpa, io, .{ .dir = "ui" });          // bakes the sources now
+var screen = try reload.project().create(gpa, "Main", options);
+try reload.addScreen(ctx, null, &screen, "Main", options, rebind, game);         // reloader and agent control
+// in tick(dt):  _ = reload.tick(dt);   // looks at the files about once a second
+// rebind(userdata, screen, report): reserve capacities, re-add runtime items, re-register textures, push dynamic data
+```
+
+`addScreen` registers the screen with the reloader and with `ctx.agent.addScreen`; a reload swaps the `Screen` in place,
+so the agent keeps the same pointer and no re-registration is needed. `diagnostic()` is the text of the last failed
+reload for an overlay (the example tints the background). The reference is `example/reload.zig`, a screen loaded from
+`example/ui/Reload.ui.zon`; `zig build test-reload` copies the sources to a scratch directory, runs the example
+headless with `example/scripts/reload.zon`, edits the copy once the first shot exists, and checks the script saw the new
+text, kept its tap count, and shot a different frame (it skips without a GPU, like `test-agent`).
+
+### For agents: edit a layout live
+
+1. Run the game from a Debug build with its source directory in `Options.dir` (the example takes it as its first
+   argument), plus `--gk-script` or live control if you want to drive it.
+2. Edit the `.ui.zon` and save. Wait about two seconds: the poll interval plus the bake.
+3. Read back (`expect` a node's text, or a shot) and look at the shot. A reload that fails keeps the old screen: look for
+   `ui_reload:` in the game's log, fix the named file, line and field, save again.
+4. A report with `bindings_stale` means typed bindings need a rebuild; `fonts_changed` and `textures_changed` mean the
+   engine or GPU textures need the game's attention.
+
 ## Assets
 
 Use `host.assets.read(allocator, path)` at load time and free its returned slice with that allocator.
@@ -859,6 +891,7 @@ zig build shaders -Dregenerate-shaders=true
 zig build cross
 zig build agent-smoke        # drive the example headless with a script (see Agent control)
 zig build test-agent         # the same example as a child process: exit codes, messages, shot determinism
+zig build test-reload        # UI hot reload: the reload example edits its own sources while a script runs (see UI hot reload)
 ```
 
 `scripts/shaders.sh` covers `quad.vert`, `sprite-instanced.vert`, `sprite-particle.vert`, the fragment shaders and the
