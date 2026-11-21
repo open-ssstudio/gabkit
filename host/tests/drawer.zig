@@ -1789,3 +1789,279 @@ fn checkMipmaps(drawer: *gpu.Drawer, device: gpu.Device) !void {
         }
     }
 }
+
+const SheetRegion = extern struct {
+    page: u16,
+    x: u16,
+    y: u16,
+    w: u16,
+    h: u16,
+    trim_x: u16,
+    trim_y: u16,
+    source_w: u16,
+    source_h: u16,
+    reserved: u16 = 0,
+    pivot_x: f32,
+    pivot_y: f32,
+};
+
+const sheet_regions = [_]SheetRegion{
+    .{ .page = 0, .x = 4, .y = 6, .w = 20, .h = 24, .trim_x = 2, .trim_y = 3, .source_w = 24, .source_h = 30, .pivot_x = 12, .pivot_y = 28 },
+    .{ .page = 0, .x = 24, .y = 30, .w = 17, .h = 29, .trim_x = 1, .trim_y = 0, .source_w = 19, .source_h = 29, .pivot_x = 8.5, .pivot_y = 29 },
+    .{ .page = 1, .x = 0, .y = 0, .w = 7, .h = 5, .trim_x = 0, .trim_y = 0, .source_w = 7, .source_h = 5, .pivot_x = 3.5, .pivot_y = 5 },
+    .{ .page = 2, .x = 1, .y = 2, .w = 6, .h = 5, .trim_x = 1, .trim_y = 1, .source_w = 8, .source_h = 7, .pivot_x = 4, .pivot_y = 6 },
+    .{ .page = 0, .x = 0, .y = 0, .w = 48, .h = 64, .trim_x = 0, .trim_y = 0, .source_w = 48, .source_h = 64, .pivot_x = 24, .pivot_y = 64 },
+};
+
+const SheetFixture = struct {
+    const Page = struct { width: u32, height: u32 };
+    pages: [3]Page = .{ .{ .width = 48, .height = 64 }, .{ .width = 7, .height = 5 }, .{ .width = 9, .height = 9 } },
+    regions: []const SheetRegion = &sheet_regions,
+
+    const pngs = [3][]const u8{
+        @embedFile("../src/gpu/testdata/image.png"),
+        @embedFile("../src/gpu/testdata/trailing-zlib.png"),
+        @embedFile("../src/gpu/testdata/extra-inflated.png"),
+    };
+};
+
+/// `anim.SpriteSet.quad`, which the host tests cannot import, then the layer transform.
+fn sheetWorldSprite(sheet: gpu.SpriteSheet, layer: gpu.SpriteLayer, inst: gpu.SpriteInstance) gpu.World {
+    const r = sheet_regions[@min(inst.region, sheet_regions.len - 1)];
+    const scale = inst.scale * layer.scale;
+    const x = layer.origin[0] + inst.x * layer.scale;
+    const y = layer.origin[1] + inst.y * layer.scale;
+    const flip = inst.flags & gpu.SpriteInstance.flip_x != 0;
+    const w: f32 = @floatFromInt(r.w);
+    const h: f32 = @floatFromInt(r.h);
+    const sx: f32 = @floatFromInt(r.x);
+    const left = @as(f32, @floatFromInt(r.trim_x)) - r.pivot_x;
+    return .{ .sprite = .{
+        .texture = sheet.texture,
+        .layer = r.page,
+        .src = .{ .x = if (flip) sx + w else sx, .y = @floatFromInt(r.y), .w = if (flip) -w else w, .h = h },
+        .dst = .{
+            .x = x + (if (flip) -left - w else left) * scale,
+            .y = y + (@as(f32, @floatFromInt(r.trim_y)) - r.pivot_y) * scale,
+            .w = w * scale,
+            .h = h * scale,
+        },
+        .tint = layer.tint,
+        .flash = .{ .r = layer.flash.r, .g = layer.flash.g, .b = layer.flash.b, .a = inst.flash },
+        .blend = layer.blend,
+        .filter = layer.filter,
+        .snap = layer.snap,
+    } };
+}
+
+const sheet_instances = [_]gpu.SpriteInstance{
+    .{ .x = 20, .y = 40, .scale = 1, .region = 0 },
+    .{ .x = 36, .y = 44.5, .scale = 1.5, .region = 1, .flags = 1, .flash = 128 },
+    .{ .x = 60.25, .y = 30, .scale = 2, .region = 2 },
+    .{ .x = 72, .y = 52, .scale = 0.5, .region = 3, .flags = 1 },
+    .{ .x = 50, .y = 70, .scale = 0.75, .region = 4, .flash = 255 },
+    .{ .x = 28.5, .y = 62, .scale = 1, .region = 1, .flash = 40 },
+    .{ .x = 44, .y = 36.25, .scale = 1, .region = 0, .flags = 1 },
+    .{ .x = 14, .y = 20, .scale = 2, .region = 3 },
+};
+
+fn expectSheetPixels(drawer: *gpu.Drawer, device: gpu.Device, layer: gpu.SpriteLayer, label: []const u8) !void {
+    var world: [sheet_instances.len]gpu.World = undefined;
+    for (&world, layer.instances) |*command, inst| command.* = sheetWorldSprite(layer.sheet, layer, inst);
+    var expected = try gpu.Offscreen.init(device, 96, 96);
+    defer expected.deinit();
+    var actual = try gpu.Offscreen.init(device, 96, 96);
+    defer actual.deinit();
+    const clear: ui.draw.Color = .{ .r = 30, .g = 60, .b = 90, .a = 200 };
+    const reference = try drawer.render(expected, .{ .clear = clear, .layers = &.{.{ .world = &world }} });
+    const stats = try drawer.render(actual, .{ .clear = clear, .layers = &.{.{ .sprites = layer }} });
+    try std.testing.expectEqual(reference.quads, stats.quads);
+    try std.testing.expectEqual(@as(usize, 1), stats.draws);
+    var want: [96 * 96 * 4]u8 = undefined;
+    var got: [96 * 96 * 4]u8 = undefined;
+    try expected.readRgba(&want);
+    try actual.readRgba(&got);
+    var differing: usize = 0;
+    var covered: usize = 0;
+    var max_delta: u8 = 0;
+    for (want, got, 0..) |w, g, i| {
+        if (w != g) differing += 1;
+        if (i % 4 == 3 and !std.mem.eql(u8, want[i - 3 ..][0..4], &.{ 30, 60, 90, 200 })) covered += 1;
+        max_delta = @max(max_delta, if (w > g) w - g else g - w);
+    }
+    // A blank scene would pass trivially.
+    try std.testing.expect(covered > 1000);
+    if (differing != 0) {
+        std.debug.print("sprite layer pixels differ ({s}): {d} bytes, max channel delta {d}\n", .{ label, differing, max_delta });
+        return error.PixelMismatch;
+    }
+}
+
+test "sprite layer matches world sprites, skips resident instances and survives bad input" {
+    sdl.SDL_GetMemoryFunctions(&Memory.original_malloc, &Memory.original_calloc, &Memory.original_realloc, &Memory.original_free);
+    try std.testing.expect(sdl.SDL_SetMemoryFunctions(Memory.malloc, Memory.calloc, Memory.realloc, Memory.original_free));
+    defer _ = sdl.SDL_SetMemoryFunctions(Memory.original_malloc, Memory.original_calloc, Memory.original_realloc, Memory.original_free);
+    sdl.SDL_SetMainReady();
+    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen", sdl.SDL_HINT_OVERRIDE));
+    try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
+    defer sdl.SDL_Quit();
+    var device = gpu.Device.init() catch return error.SkipZigTest;
+    defer device.deinit();
+
+    var counter = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var drawer = try gpu.Drawer.init(counter.allocator(), device, .{ .max_quads = 4 });
+    defer drawer.deinit();
+    const fixture: SheetFixture = .{};
+    const sheet = try drawer.loadSpriteSheet(fixture, &SheetFixture.pngs, .{});
+    defer drawer.releaseSpriteSheet(sheet);
+    try std.testing.expectEqual(@as(u32, 3), sheet.texture.layers);
+    try std.testing.expectEqual(@as(u32, sheet_regions.len), sheet.region_count);
+
+    const base: gpu.SpriteLayer = .{ .sheet = sheet, .instances = &sheet_instances, .filter = .point };
+    const straight_tint: ui.draw.Color = .{ .r = 200, .g = 150, .b = 255, .a = 180 };
+    const premultiplied_tint: ui.draw.Color = .{ .r = 100, .g = 75, .b = 128, .a = 128 };
+    var layer = base;
+    try expectSheetPixels(&drawer, device, layer, "premultiplied");
+    layer.flash = .{ .r = 255, .g = 64, .b = 0, .a = 255 };
+    layer.tint = premultiplied_tint;
+    try expectSheetPixels(&drawer, device, layer, "premultiplied, tint and flash colour");
+    layer.blend = .straight_alpha;
+    layer.tint = straight_tint;
+    try expectSheetPixels(&drawer, device, layer, "straight");
+    layer.blend = .additive;
+    try expectSheetPixels(&drawer, device, layer, "additive");
+    layer.blend = .additive_premultiplied;
+    layer.tint = premultiplied_tint;
+    try expectSheetPixels(&drawer, device, layer, "additive premultiplied");
+    layer = base;
+    layer.filter = .linear;
+    try expectSheetPixels(&drawer, device, layer, "linear");
+    layer.filter = .point;
+    layer.origin = .{ 3.5, 9.25 };
+    layer.scale = 1.5;
+    try expectSheetPixels(&drawer, device, layer, "origin and scale");
+    layer.scale = 2;
+    layer.origin = .{ -7, 11.5 };
+    layer.snap = true;
+    try expectSheetPixels(&drawer, device, layer, "snap, scale 2");
+    layer.scale = 1.5;
+    layer.origin = .{ 5.25, 0.5 };
+    layer.blend = .straight_alpha;
+    try expectSheetPixels(&drawer, device, layer, "snap, scale 1.5, straight");
+
+    // A region index past the table clamps to the last region.
+    var target = try gpu.Offscreen.init(device, 96, 96);
+    defer target.deinit();
+    var other = try gpu.Offscreen.init(device, 96, 96);
+    defer other.deinit();
+    const wild: [1]gpu.SpriteInstance = .{.{ .x = 40, .y = 60, .scale = 1, .region = 60000 }};
+    var last = wild;
+    last[0].region = sheet_regions.len - 1;
+    _ = try drawer.render(target, .{ .layers = &.{.{ .sprites = .{ .sheet = sheet, .instances = &wild } }} });
+    _ = try drawer.render(other, .{ .layers = &.{.{ .sprites = .{ .sheet = sheet, .instances = &last } }} });
+    var a: [96 * 96 * 4]u8 = undefined;
+    var b: [96 * 96 * 4]u8 = undefined;
+    try target.readRgba(&a);
+    try other.readRgba(&b);
+    try std.testing.expectEqualSlices(u8, &b, &a);
+
+    // Layers keep their order against world layers that share the texture, and later vertex runs
+    // still see the paint buffer and view transform.
+    const solid = [_]gpu.World{.{ .solid = .{ .dst = .{ .x = 0, .y = 0, .w = 96, .h = 96 }, .tint = .{ .r = 40, .g = 0, .b = 0, .a = 255 } } }};
+    var mixed_world: [sheet_instances.len + 2]gpu.World = undefined;
+    mixed_world[0] = solid[0];
+    for (mixed_world[1 .. 1 + sheet_instances.len], &sheet_instances) |*command, inst| command.* = sheetWorldSprite(sheet, base, inst);
+    const above = sheetWorldSprite(sheet, base, .{ .x = 30, .y = 50, .scale = 1, .region = 0, .flags = 1 });
+    mixed_world[mixed_world.len - 1] = above;
+    const mixed_layers = [_]gpu.Layer{
+        .{ .world = &solid },
+        .{ .sprites = base },
+        .{ .world = &.{above} },
+    };
+    const mixed = try drawer.render(target, .{ .layers = &mixed_layers });
+    try std.testing.expectEqual(@as(usize, 3), mixed.draws);
+    try std.testing.expectEqual(sheet_instances.len + 2, mixed.quads);
+    _ = try drawer.render(other, .{ .layers = &.{.{ .world = &mixed_world }} });
+    try target.readRgba(&a);
+    try other.readRgba(&b);
+    try std.testing.expectEqualSlices(u8, &b, &a);
+
+    // An empty layer draws nothing.
+    const empty = try drawer.render(target, .{ .layers = &.{.{ .sprites = .{ .sheet = sheet, .instances = &.{} } }} });
+    try std.testing.expectEqual(@as(usize, 0), empty.draws);
+    try std.testing.expectEqual(@as(usize, 0), empty.quads);
+    try std.testing.expectEqual(@as(usize, 0), empty.instance_upload_bytes);
+
+    // O(1) validation.
+    var invalid = base;
+    invalid.blend = .replace;
+    try std.testing.expectError(error.UnsupportedSpriteBlend, drawer.render(target, .{ .layers = &.{.{ .sprites = invalid }} }));
+    invalid = base;
+    invalid.scale = std.math.nan(f32);
+    try std.testing.expectError(error.InvalidSpriteLayer, drawer.render(target, .{ .layers = &.{.{ .sprites = invalid }} }));
+    invalid = base;
+    invalid.origin[1] = std.math.inf(f32);
+    try std.testing.expectError(error.InvalidSpriteLayer, drawer.render(target, .{ .layers = &.{.{ .sprites = invalid }} }));
+    invalid = base;
+    invalid.sheet.texture = try drawer.loadRgba(&.{ 255, 255, 255, 255 }, 1, 1, 4);
+    defer drawer.releaseTexture(invalid.sheet.texture);
+    try std.testing.expectError(error.InvalidSpriteSheet, drawer.render(target, .{ .layers = &.{.{ .sprites = invalid }} }));
+
+    try checkResidentInstances(&drawer, target, sheet, &counter);
+}
+
+fn checkResidentInstances(drawer: *gpu.Drawer, target: gpu.Offscreen, sheet: gpu.SpriteSheet, counter: *const std.testing.FailingAllocator) !void {
+    const stride = @sizeOf(gpu.SpriteInstance);
+    const bytes = sheet_instances.len * stride;
+    var edited = sheet_instances;
+    var layer: gpu.SpriteLayer = .{ .sheet = sheet, .instances = &sheet_instances, .revision = 1 };
+    var frame: gpu.Frame = .{ .layers = &.{.{ .sprites = layer }} };
+    try drawer.warm(.{ .target = target, .frame = frame });
+    const allocated = counter.allocated_bytes;
+    const sdl_calls = Memory.calls.load(.monotonic);
+
+    // Each slot of the ring stages once per revision, then nothing.
+    for (0..3) |_| try std.testing.expectEqual(bytes, (try drawer.render(target, frame)).instance_upload_bytes);
+    for (0..6) |_| {
+        const stats = try drawer.render(target, frame);
+        try std.testing.expectEqual(@as(usize, 0), stats.instance_upload_bytes);
+        try std.testing.expectEqual(@as(usize, 1), stats.draws);
+        try drawer.wait();
+    }
+    layer.revision = 2;
+    frame.layers = &.{.{ .sprites = layer }};
+    for (0..3) |_| try std.testing.expectEqual(bytes, (try drawer.render(target, frame)).instance_upload_bytes);
+    try std.testing.expectEqual(@as(usize, 0), (try drawer.render(target, frame)).instance_upload_bytes);
+
+    // A new slice or length restages under the same revision.
+    edited[0].x += 8;
+    layer.instances = &edited;
+    frame.layers = &.{.{ .sprites = layer }};
+    for (0..3) |_| try std.testing.expectEqual(bytes, (try drawer.render(target, frame)).instance_upload_bytes);
+    layer.instances = edited[0 .. edited.len - 1];
+    frame.layers = &.{.{ .sprites = layer }};
+    for (0..3) |_| try std.testing.expectEqual(bytes - stride, (try drawer.render(target, frame)).instance_upload_bytes);
+
+    // Without a revision, every frame stages.
+    layer.revision = null;
+    frame.layers = &.{.{ .sprites = layer }};
+    for (0..4) |_| try std.testing.expectEqual(bytes - stride, (try drawer.render(target, frame)).instance_upload_bytes);
+    try drawer.wait();
+    try std.testing.expectEqual(sdl_calls, Memory.calls.load(.monotonic));
+
+    // Fifteen instances outgrow the buffers, which grow at a frame boundary like the paint table.
+    // A second layer without a revision keeps the whole frame staging.
+    layer.revision = 3;
+    var second = layer;
+    second.revision = null;
+    second.instances = &sheet_instances;
+    frame.layers = &.{ .{ .sprites = layer }, .{ .sprites = second } };
+    for (0..4) |_| try std.testing.expectEqual(2 * bytes - stride, (try drawer.render(target, frame)).instance_upload_bytes);
+    second.revision = 4;
+    frame.layers = &.{ .{ .sprites = layer }, .{ .sprites = second } };
+    for (0..3) |_| try std.testing.expectEqual(2 * bytes - stride, (try drawer.render(target, frame)).instance_upload_bytes);
+    for (0..4) |_| try std.testing.expectEqual(@as(usize, 0), (try drawer.render(target, frame)).instance_upload_bytes);
+    try drawer.wait();
+
+    try std.testing.expectEqual(allocated, counter.allocated_bytes);
+}

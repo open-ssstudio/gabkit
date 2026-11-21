@@ -40,6 +40,11 @@ vendor or fork GabKit code into a game.
   - Load every page of a set as one texture array with the host's `Drawer.loadSpriteSet` and set `Sprite.layer` per
     frame: a horde of any size across several pages costs about two world draws. `cd host && zig build horde -- --check`
     is the reference (1,000 enemies, 3 pages, 0 bytes allocated per frame).
+  - For a crowd, load with `Drawer.loadSpriteSheet` and draw a `Layer.sprites` (`SpriteLayer`) of 16-byte
+    `SpriteInstance` records (anchor, scale, region, flip, flash) instead of one `gpu.World` sprite per quad. The
+    shader builds the quads, pixels match the `World` path, and a `revision` skips unchanged uploads. Keep
+    `gpu.World` for rotation, shear and per-sprite tint or blend. Re-sort last frame's order with
+    `anim.resortByY` (`sortByY` when the population changes).
   - `sprite-bake --astc 4x4|5x5|6x6|8x8` / `addSpriteSet(.astc = ...)` writes block-aligned `.astc` pages beside the PNGs;
     pick with `drawer.supportsAstc(Set.astc_block)` and fall back to PNG. ASTC only (no ETC2).
 - A Zig game calls GabKit directly; the C ABI is only for hosts in other languages.
