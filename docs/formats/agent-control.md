@@ -1,0 +1,158 @@
+# Agent live-control protocol v1
+
+Implemented by `host/src/agent/control.zig` (requests parsed in `protocol.zig`, limits and the discovery file in
+`wire.zig`); spoken by `host/tools/gk-ctl.zig`. A development tool protocol, not game data: nothing ships it, and
+release builds do not contain it. How a game is started, what each command is for and how time behaves is in
+[Agent control: live](../host.md#agent-control-live-gk-ctl); this file is the contract for the wire.
+
+## Versioning
+
+The protocol version is 1. It is reported in the discovery file (`.version`) and by `hello` (`"version"`). A client
+that reads another version must not send commands. Adding a command, a request field with a default or a reply field
+keeps version 1 (a client ignores reply fields it does not know; the host ignores request fields it does not know);
+changing what an existing command or field means, or removing one, bumps the version and this file.
+
+## Transport
+
+- TCP on `127.0.0.1` only, one connection at a time. The host listens when started with `--gk-listen[=port]` (port 0
+  or no port picks a free one) and is built with live control (below). Without the flag nothing listens.
+- A second connection receives `{"ok":false,"error":"busy: another client is connected"}` and is closed. The slot
+  frees when the first client disconnects, and a command still running for it is cancelled (a held press is cancelled,
+  never released). A client that only shuts down its sending side keeps being served: every line it sent is answered
+  and the replies are sent before the host closes the connection. While it waits for a long command, another
+  connection takes over the slot and cancels that command: the host cannot tell a half-closed client that waits from
+  one that has gone. (Any local process can take the slot first: loopback TCP has no way to prevent it. Without the
+  token it can do nothing else.)
+- One JSON object per line: UTF-8, ended by `\n` (`\r\n` is accepted; blank lines are ignored). A line longer than
+  65536 bytes (`wire.max_line`) is refused with `{"ok":false,"error":"line too long ..."}`; the rest of that line is
+  dropped and, once the connection is authenticated, it stays usable (before that, see the next rules).
+- Requests are answered in order, one reply line per request line. A client may send several requests without waiting;
+  the host runs them one at a time.
+- The host closes a connection after a missing or wrong token, after any failure before the first valid token (a line
+  that is not JSON, one that is too long) and when no valid token arrived within 5 seconds.
+- While a `--gk-script` runs, requests wait unanswered in the socket and run after it ends.
+
+## Discovery file
+
+`<out>/gk-ctl/<name>-<pid>.zon`, where `<out>` is `--gk-out` (`artifacts` when it is not given or is `.`), `<name>` is
+the game's `Config.app_name` or `Config.title` with every byte outside `[A-Za-z0-9_-]` replaced by `_`, and `<pid>` is the
+process id. Written when listening starts, removed on a clean exit (a crash leaves it behind; clients try the newest
+file first and move on when the port refuses, the token is refused or the process is gone). On POSIX any older file or
+link of that name is removed and the file is created exclusively with mode 0600: it holds the token. On Windows it has
+the access list the folder gives it.
+
+```zon
+.{
+    .version = 1,
+    .port = 41207,
+    .token = "5b0f2d3c4a9e18776655aabbccddeeff",
+    .pid = 624408,
+    .name = "GabKit agent example",
+}
+```
+
+| Field | Type | Meaning |
+|---|---|---|
+| `version` | `u32` | Protocol version; a client refuses any other. |
+| `port` | `u16` | The loopback port. |
+| `token` | string | 128 random bits from the OS CSPRNG as 32 lower-case hex digits, new for every run. |
+| `pid` | `u32` | The host process. |
+| `name` | string | The game's name, as given to the file name before sanitising. |
+
+## Requests and replies
+
+```json
+{"id":7,"token":"5b0f2d3c4a9e18776655aabbccddeeff","cmd":"tap","target":{"path":"Shop/Claim"}}
+{"id":7,"ok":true,"frame":412}
+{"id":8,"cmd":"tap","target":{"path":"Shop/Nope"}}
+{"id":8,"ok":false,"frame":413,"error":"node \"Shop/Nope\" does not exist"}
+```
+
+| Field | Meaning |
+|---|---|
+| `id` | Optional integer, echoed in the reply (absent in the reply when absent in the request, or when the request could not be parsed far enough to read it). |
+| `token` | Required on the first message of a connection; later messages may omit it. When present it must always match. A missing or wrong token gets an error reply and the host closes the connection. Compared in constant time. |
+| `cmd` | The command name (below). Unknown names are an error reply. |
+
+Every reply has `ok` and `frame` (the host's frame counter when the reply was made), except the busy refusal and
+`reply too large`; failures have `error`, a human-readable message that is the same text a failing scripted step prints. Once the connection is
+authenticated, errors never close it. Before the first valid token any failure (a bad or missing token, a line that is
+not JSON, one that is too long) gets one error reply and the host closes the connection; a bad token closes it after
+authentication too. Malformed JSON, a wrong field type, an unknown field value (a key name that does not exist), an
+unknown command and an oversized line are all error replies.
+
+Strings in requests are JSON strings and may contain any escape. Numbers are plain JSON numbers. Strings in replies
+are valid UTF-8: bytes that are not (a node's text, a log line) are replaced by U+FFFD, and a message cut to fit is cut
+on a character boundary.
+
+## Commands
+
+A command that takes time replies when it is done; the others reply at once. Commands run at frame boundaries, one at a
+time, in the order they arrived. "Step" commands are the scripted steps of
+[agent-script.md](agent-script.md), run by the same code with the same checks and messages.
+
+### Steps
+
+| `cmd` | Request fields | Replies when |
+|---|---|---|
+| `tap` | `target` | the press and release were delivered (two frames) |
+| `long_press` | `target`, `frames` (default 30) | the release was delivered |
+| `drag` | `from`, `to`, `frames` (default 10) | the release was delivered |
+| `key` | `key`, `shift`, `ctrl`, `alt` | the key-down was delivered |
+| `key_raw` | `code`, `mod` (default 0) | the key-down was delivered |
+| `text` | `text` | the text was delivered; fails when text input is not active |
+| `wait_frames` | `frames` | that many frames passed |
+| `wait_seconds` | `seconds` | `round(seconds * hz)` frames passed |
+| `wait_until` | one of `visible`, `hidden`, `exists` (paths) or `text_equals` `{path, equals}`; `timeout_frames` (default 600) | the condition holds, or an error at the timeout |
+| `expect` | one of `visible`, `not_visible`, `exists` or `text_equals` | at once |
+| `shot` | `path` (optional) | the frame was captured (below) |
+| `call` | `name`, `args` (default "") | the game's command returned |
+| `log` | `text` | at once |
+
+A `target` is `{"path":"A/B"}` or `{"x":10,"y":20}` (drawable pixels). The same validation as at script load applies
+(`frames` of 0, a target with both forms, `text` over 1023 bytes ...): a reply of `ok:false` with the validator's message.
+A step that fails does not end the run; it is the reply to that command only.
+
+`shot` without `path` renders to a temporary `<out>/gk-ctl/shot-<pid>.png` (removed again) and returns the PNG in the reply: `{"ok":true,"frame":N,"format":"png","bytes":N,"png_base64":"..."}`,
+for PNGs up to 1 MiB (an error beyond that: give a path). With `path` the host writes the file (relative paths land in
+`--gk-out`, parent directories are created) and replies `{"ok":true,"path":"<resolved path>"}`.
+
+### Live commands
+
+| `cmd` | Request fields | Reply fields |
+|---|---|---|
+| `hello` | none | `version`, `name`, `pid`, `paused`, `speed`, `hz`, `headless`, `fixed_hz` (number or null) |
+| `query` | `path` | `path`, `visible`, `rect` `{x,y,w,h}` in drawable pixels (or null), `text` (string or null), `children` |
+| `tree` | `path` (optional subtree root), `depth` (default 3, at most 32) | `nodes`: list of `{path, visible, rect, text, depth}`, parents before children; `truncated` when the reply limit (about 54 KiB) or a path longer than 512 bytes cut it short |
+| `pause` / `resume` | none | `paused` |
+| `step` | `n` (1 to 1000000) | `ticks`, after the last of `n` game ticks ran; an error unless paused |
+| `speed` | `speed` (0.1 to 8) | `speed` |
+| `logs` | `n` (default 50, at most 256) | `lines`: the last `n` log lines, oldest first, each at most 192 bytes |
+| `commands` | none | `commands` and `queries`: the names the game registered |
+| `get` | `name` | `value`: the JSON the game's query wrote; an error if the query fails or writes nothing |
+| `record` | `action` `"start"` with `path`, or `"stop"` | `start`: `path`, `fixed_step`; `stop`: `steps`, `path` |
+| `run` | `source` (the script text) or `path` (a file the host reads); `name` | `steps`, when the script passed; its failure, as `step N (kind): reason`, is an error |
+| `cancel` | none | `cancelled`: true when a command was running (it gets the error `cancelled`; a held press is cancelled, not released); false otherwise. Honoured as soon as it is the next line the host has read; a client that disconnects, or is replaced as described under Transport, cancels its command too |
+| `quit` | none | the host stops after the reply is sent; exit code 0, or 2 when a `--gk-script` of this run had failed |
+
+`query` and `tree` use the screens the game registered with `ctx.agent.addScreen`; paths are the scripts' paths, and
+the rect is where a `tap` would press. Current UI states are not readable from the runtime and are not reported.
+`logs` returns what SDL's log output carried while listening, lines the game passed to `host.agent.logLine`, and
+`log` steps; a game can also route `std.log` through `host.agent.logFn`.
+
+## Limits
+
+| What | Limit |
+|---|---|
+| Request line | 65536 bytes |
+| Reply (except a returned shot) | 56 KiB; a larger one becomes `{"ok":false,"error":"reply too large"}` |
+| Returned shot | 1 MiB of PNG |
+| `text` step | 1023 bytes |
+| Registered commands and queries | 32 each |
+| Log ring | 256 lines of 192 bytes |
+
+Memory is fixed at startup (336 KiB, one allocation) plus the 48 KiB static log ring; a returned shot allocates its 1.4 MiB reply
+buffer once, on first use. Parsing a request, running a step and answering use no heap after that. The exceptions are
+the ones scripts already have: `run` parses a script, `record` appends to a list, shots render and encode a PNG.
+
+Known limit: a client that half-closes its sending side (for example `nc -N`) can be replaced by any new local connection, which cancels the half-closed client's running command before the newcomer authenticates. `gk-ctl` never half-closes.

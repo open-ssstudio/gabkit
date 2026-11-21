@@ -5,7 +5,8 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.option(std.builtin.OptimizeMode, "optimize", "Host tool optimization") orelse .fast;
     const effekseer = b.option(bool, "effekseer", "Build the parked Effekseer runtime and expose host.efk (see docs/host.md)") orelse false;
-    ui_hot_reload = b.option(bool, "ui_hot_reload", "Compile host.ui_reload, the .ui.zon hot reload helper (default: on for Debug builds only)");
+    const agent_control = b.option(bool, "agent-control", "Compile live agent control (--gk-listen, gk-ctl); default on for debug builds only, off for safe, fast and small (see docs/host.md)");
+    const ui_hot_reload = b.option(bool, "ui-hot-reload", "Compile host.ui_reload, the .ui.zon hot reload helper; default on for debug builds only (see docs/host.md)");
     const test_step = b.step("test", "Test host timing, batching, uploads and shader artifacts");
     const shaders = b.step("shaders", "Regenerate the committed SPIR-V and MSL");
     const cross = b.step("cross", "Build Android libraries and compile-check the iOS host");
@@ -23,11 +24,11 @@ pub fn build(b: *std.Build) void {
     } else {
         shaders.dependOn(&b.addFail("Run zig build shaders -Dregenerate-shaders=true to enable shader dependencies").step);
     }
-    const native = addHost(b, target, optimize, effekseer) orelse return;
+    const native = addHost(b, target, optimize, effekseer, agent_control, ui_hot_reload) orelse return;
     b.modules.put(b.allocator, "gk_host", native.host) catch @panic("out of memory");
     if (!b.isRoot()) return;
 
-    const debug = addHost(b, target, .debug, effekseer) orelse return;
+    const debug = addHost(b, target, .debug, effekseer, agent_control, ui_hot_reload) orelse return;
     const tests = b.addTest(.{ .root_module = debug.host });
     test_step.dependOn(&b.addRunArtifact(tests).step);
 
@@ -62,8 +63,46 @@ pub fn build(b: *std.Build) void {
         b.step("test-reload", "Run the reload example headless, edit its .ui.zon source, check the screen followed").dependOn(&reload_tests.step);
         test_step.dependOn(&reload_tests.step);
     } else {
-        b.step("test-reload", "Needs -Dui_hot_reload=true").dependOn(&b.addFail("UI hot reload is disabled; run zig build test-reload -Dui_hot_reload=true").step);
+        b.step("test-reload", "Needs -Dui-hot-reload=true").dependOn(&b.addFail("UI hot reload is disabled; run zig build test-reload -Dui-hot-reload=true").step);
     }
+
+    // The command-line client of live control; it shares only the wire definitions with the host.
+    const wire = b.createModule(.{ .root_source_file = b.path("src/agent/wire.zig"), .target = target, .optimize = optimize });
+    const gk_ctl = b.addExecutable(.{
+        .name = "gk-ctl",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/gk-ctl.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "wire", .module = wire }},
+        }),
+    });
+    b.step("gk-ctl", "Build the live-control client gk-ctl into zig-out/bin").dependOn(&b.addInstallArtifact(gk_ctl, .{}).step);
+
+    // Compile-only checks that the client and the socket shim keep building where they cannot run here.
+    for ([_][]const u8{ "x86_64-windows-gnu", "aarch64-macos" }) |triple| {
+        const other = b.resolveTargetQuery(std.Target.Query.parse(.{ .arch_os_abi = triple }) catch unreachable);
+        const other_wire = b.createModule(.{ .root_source_file = b.path("src/agent/wire.zig"), .target = other, .optimize = .safe });
+        const client = b.addExecutable(.{
+            .name = b.fmt("gk-ctl-{s}", .{triple}),
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tools/gk-ctl.zig"),
+                .target = other,
+                .optimize = .safe,
+                .imports = &.{.{ .name = "wire", .module = other_wire }},
+            }),
+        });
+        cross.dependOn(&client.step);
+        const shim = b.addLibrary(.{
+            .name = b.fmt("gk-net-{s}", .{triple}),
+            .linkage = .static,
+            .root_module = b.createModule(.{ .target = other, .optimize = .safe, .link_libc = true }),
+        });
+        shim.root_module.addCSourceFile(.{ .file = b.path("src/agent/net.c") });
+        cross.dependOn(&shim.step);
+    }
+    // The test host is a debug build: live control is on unless the option turns it off.
+    const live_tests_on = agent_control orelse true;
     if (target.result.os.tag == .linux and !target.result.abi.isAndroid() and
         target.result.cpu.arch == b.graph.host.result.cpu.arch and
         (target.result.cpu.arch == .x86_64 or target.result.cpu.arch == .aarch64))
@@ -139,6 +178,27 @@ pub fn build(b: *std.Build) void {
         agent_tests.stdio = .inherit;
         b.step("test-agent", "Run the agent example as a child process: exit codes, messages, shot determinism").dependOn(&agent_tests.step);
         test_step.dependOn(&agent_tests.step);
+
+        if (live_tests_on) {
+            const live_runner = b.addExecutable(.{
+                .name = "agent-live-test",
+                .root_module = b.createModule(.{
+                    .root_source_file = b.path("tests/agent_live.zig"),
+                    .target = debug.host.resolved_target.?,
+                    .optimize = .debug,
+                    .imports = &.{.{ .name = "wire", .module = wire }},
+                }),
+            });
+            const live_tests = b.addRunArtifact(live_runner);
+            live_tests.addArtifactArg(agent_exe);
+            live_tests.addArtifactArg(gk_ctl);
+            live_tests.addArgs(&.{ ".", "artifacts/agent-live-test" });
+            live_tests.setCwd(b.path("."));
+            live_tests.has_side_effects = true;
+            live_tests.stdio = .inherit;
+            b.step("test-agent-live", "Drive the agent example over its live-control socket with gk-ctl").dependOn(&live_tests.step);
+            test_step.dependOn(&live_tests.step);
+        }
     }
 
     const audio_tests = b.allocator.create(std.Build.Module) catch @panic("out of memory");
@@ -296,10 +356,8 @@ pub fn build(b: *std.Build) void {
     edit_test.dependOn(&model_run.step);
     test_step.dependOn(&model_run.step);
 
-    const imgui = b.lazyDependency("imgui", .{}) orelse return;
-    const cimgui = b.lazyDependency("cimgui", .{}) orelse return;
-    const patched = animEditPatched(b, imgui, cimgui);
-    const anim_edit = addAnimEdit(b, native, gabkit_dep, imgui, cimgui, patched);
+    const imgui_sources = imguiSources(b) orelse return;
+    const anim_edit = addAnimEdit(b, native, gabkit_dep, addImgui(b, native, imgui_sources));
     b.installArtifact(anim_edit);
     const anim_edit_run = b.addRunArtifact(anim_edit);
     anim_edit_run.addPassthruArgs();
@@ -314,7 +372,7 @@ pub fn build(b: *std.Build) void {
     }
 
     // Headless UI shot of the generated army set, like the army check; skips without a Vulkan device.
-    const anim_edit_debug = addAnimEdit(b, debug, gabkit_dep, imgui, cimgui, patched);
+    const anim_edit_debug = addAnimEdit(b, debug, gabkit_dep, addImgui(b, debug, imgui_sources));
     const anim_edit_shot = b.addRunArtifact(anim_edit_debug);
     anim_edit_shot.addArgs(&.{ "--shot", "artifacts/anim-edit-shot.png", "--frames", "4", "--no-gpu-ok" });
     anim_edit_shot.addDirectoryArg(army_art);
@@ -346,7 +404,7 @@ pub fn build(b: *std.Build) void {
         consumer.dependOn(&b.addInstallFile(mobile_consumer.path(b, "lib/libmain.so"), b.fmt("cross/{s}/libmain.so", .{abi})).step);
 
         const android = androidTarget(b, arch);
-        const audio_host = addHost(b, android, cross_optimize, effekseer) orelse return;
+        const audio_host = addHost(b, android, cross_optimize, effekseer, agent_control, ui_hot_reload) orelse return;
         const audio_fixture = b.createModule(.{
             .root_source_file = b.path("tests/audio_android.zig"),
             .target = android,
@@ -357,7 +415,7 @@ pub fn build(b: *std.Build) void {
     cross.dependOn(consumer);
     if (b.graph.environ_map.get("IOS_SDKROOT")) |_| {
         const ios_target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .ios });
-        const ios = addHost(b, ios_target, cross_optimize, effekseer) orelse return;
+        const ios = addHost(b, ios_target, cross_optimize, effekseer, agent_control, ui_hot_reload) orelse return;
         const ios_lib = b.addLibrary(.{
             .name = "main",
             .linkage = .static,
@@ -386,9 +444,6 @@ const Modules = struct { host: *std.Build.Module, ui: *std.Build.Dependency, rng
 
 const Android = @import("sdl_android.zig");
 const android_apk = @import("android_apk.zig");
-/// Set by `build`; null follows the optimize mode of each host module.
-var ui_hot_reload: ?bool = null;
-
 const effekseer_sources = @import("third_party/effekseer/sources.zig").sources;
 
 pub const AndroidApkOptions = android_apk.Options;
@@ -542,7 +597,7 @@ fn patchStbRepeated(a: std.mem.Allocator, header: []const u8, count: usize, old:
     return std.mem.replaceOwned(u8, a, header, old, new) catch @panic("out of memory");
 }
 
-fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, effekseer: bool) ?Modules {
+fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, effekseer: bool, agent_control: ?bool, ui_hot_reload: ?bool) ?Modules {
     const stb = b.lazyDependency("stb", .{}) orelse return null;
     const android = target.result.abi.isAndroid();
     const ios = target.result.os.tag == .ios;
@@ -605,7 +660,13 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const options = b.addOptions();
     options.addOption(bool, "effekseer", effekseer);
     options.addOption(bool, "ui_hot_reload", ui_hot_reload orelse (optimize == .debug));
+    const live_control = agent_control orelse (optimize == .debug);
+    options.addOption(bool, "agent_control", live_control);
     host.addOptions("host_options", options);
+    if (live_control) {
+        host.addCSourceFile(.{ .file = b.path("src/agent/net.c") });
+        if (target.result.os.tag == .windows) host.linkSystemLibrary("ws2_32", .{});
+    }
     if (effekseer) {
         const efk_c = b.addTranslateC(.{
             .root_source_file = b.path("src/efk/gk_efk.h"),
@@ -724,15 +785,20 @@ fn addDemo(
     return demo;
 }
 
-/// Source patches the editor needs, read and applied once however many executables use them.
-const AnimEditPatched = struct {
+/// The Dear ImGui dependencies and the source patches they need, resolved and applied once however many
+/// executables use them. Only the root build gets here: the dependencies are lazy, so downstream packages never fetch them.
+const ImguiSources = struct {
+    imgui: *std.Build.Dependency,
+    cimgui: *std.Build.Dependency,
     /// imgui_impl_sdlgpu3.cpp with depth clip on.
     gpu_backend: std.Build.LazyPath,
     /// A header that includes the patched cimgui.h beside it.
     cimgui_wrapper: std.Build.LazyPath,
 };
 
-fn animEditPatched(b: *std.Build, imgui: *std.Build.Dependency, cimgui: *std.Build.Dependency) AnimEditPatched {
+fn imguiSources(b: *std.Build) ?ImguiSources {
+    const imgui = b.lazyDependency("imgui", .{}) orelse return null;
+    const cimgui = b.lazyDependency("cimgui", .{}) orelse return null;
     const files = b.addWriteFiles();
     const io = b.graph.io;
     // The host's GPU device runs without FEATURE_DEPTH_CLAMPING, so SDL requires depth clip on in every pipeline.
@@ -750,23 +816,24 @@ fn animEditPatched(b: *std.Build, imgui: *std.Build.Dependency, cimgui: *std.Bui
     const header = cimgui_dir.readFileAlloc(io, "cimgui.h", b.allocator, .limited(1 << 20)) catch @panic("Cannot read cimgui.h");
     _ = files.add("cimgui.h", patchStb(b.allocator, header, "struct ImGuiContext\n{", "struct ImGuiContext_gk_full\n{"));
     const wrapper = files.add("gk_cimgui.h", "#define CIMGUI_DEFINE_ENUMS_AND_STRUCTS 1\nstruct ImGuiContext { int gk_unused; };\n#include \"cimgui.h\"\n");
-    return .{ .gpu_backend = gpu_backend, .cimgui_wrapper = wrapper };
+    return .{ .imgui = imgui, .cimgui = cimgui, .gpu_backend = gpu_backend, .cimgui_wrapper = wrapper };
 }
 
-/// The animation editor: Dear ImGui (cimgui's C API over the imgui dependency's sources) with the SDL3 and
-/// SDL GPU backends behind a small C++ shim, plus the in-process sprite baker.
-fn addAnimEdit(
-    b: *std.Build,
-    m: Modules,
-    gabkit: *std.Build.Dependency,
-    imgui: *std.Build.Dependency,
-    cimgui: *std.Build.Dependency,
-    patched: AnimEditPatched,
-) *std.Build.Step.Compile {
+/// Dear ImGui built for the target and optimize mode of one `Modules`.
+const Imgui = struct {
+    /// Static library: imgui, the SDL3 and patched SDL GPU backends, cimgui and the C++ shim.
+    lib: *std.Build.Step.Compile,
+    /// The shell (`tools/imgui/imgui.zig`) that tools import as `gk_imgui`; it re-exports cimgui as `c`.
+    shell: *std.Build.Module,
+};
+
+/// Dear ImGui (cimgui's C API over the imgui dependency's sources) with the SDL3 and SDL GPU backends behind a
+/// small C++ shim, and the Zig shell over them.
+fn addImgui(b: *std.Build, m: Modules, src: ImguiSources) Imgui {
     const target = m.host.resolved_target.?;
     const optimize = m.host.optimize.?;
-    const imgui_root = imgui.path(".");
-    const cimgui_root = cimgui.path(".");
+    const imgui_root = src.imgui.path(".");
+    const cimgui_root = src.cimgui.path(".");
     // cimgui.cpp includes "./imgui/imgui.h" and "./imgui/imgui_internal.h": forward them to the real headers.
     const headers = b.addWriteFiles();
     _ = headers.add("imgui/imgui.h", "#include <imgui.h>\n");
@@ -783,23 +850,42 @@ fn addAnimEdit(
         "imgui.cpp",                    "imgui_demo.cpp", "imgui_draw.cpp", "imgui_tables.cpp", "imgui_widgets.cpp",
         "backends/imgui_impl_sdl3.cpp",
     }, .flags = flags });
-    mod.addCSourceFile(.{ .file = patched.gpu_backend, .flags = flags });
+    mod.addCSourceFile(.{ .file = src.gpu_backend, .flags = flags });
     mod.addCSourceFile(.{ .file = cimgui_root.path(b, "cimgui.cpp"), .flags = flags });
-    mod.addCSourceFile(.{ .file = b.path("tools/anim-edit/gk_imgui_backend.cpp"), .flags = flags });
+    mod.addCSourceFile(.{ .file = b.path("tools/imgui/gk_imgui_backend.cpp"), .flags = flags });
     const lib = b.addLibrary(.{ .name = "imgui", .root_module = mod, .linkage = .static });
 
     const translate = b.addTranslateC(.{
-        .root_source_file = patched.cimgui_wrapper,
+        .root_source_file = src.cimgui_wrapper,
         .target = target,
         .optimize = optimize,
         .link_libc = true,
     });
+    const shell = b.createModule(.{
+        .root_source_file = b.path("tools/imgui/imgui.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "gk_host", .module = m.host },
+            .{ .name = "cimgui", .module = translate.createModule() },
+        },
+    });
+    return .{ .lib = lib, .shell = shell };
+}
 
-    const exe = executable(b, m, "anim-edit", "tools/anim-edit.zig");
-    exe.root_module.addImport("cimgui", translate.createModule());
+/// An executable with the host module, the ImGui shell (`@import("gk_imgui")`) and the ImGui library linked.
+fn addImguiTool(b: *std.Build, m: Modules, imgui: Imgui, name: []const u8, root_source: []const u8) *std.Build.Step.Compile {
+    const exe = executable(b, m, name, root_source);
+    exe.root_module.addImport("gk_imgui", imgui.shell);
+    exe.root_module.linkLibrary(imgui.lib);
+    return exe;
+}
+
+/// The animation editor: the ImGui shell plus the in-process sprite baker.
+fn addAnimEdit(b: *std.Build, m: Modules, gabkit: *std.Build.Dependency, imgui: Imgui) *std.Build.Step.Compile {
+    const exe = addImguiTool(b, m, imgui, "anim-edit", "tools/anim-edit.zig");
     exe.root_module.addImport("gk_anim", gabkit.module("gk_anim"));
     exe.root_module.addImport("gk_sprite_bake", gabkit.module("gk_sprite_bake"));
-    exe.root_module.linkLibrary(lib);
     return exe;
 }
 

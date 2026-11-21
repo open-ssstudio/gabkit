@@ -116,4 +116,6 @@ vendor or fork GabKit code into a game.
 - Drive the game with `--gk-script flow.zon --gk-headless`: taps by UI node path, keys, text, `expect` and `shot` steps,
   exit 2 on a failed step (`docs/host.md`, Agent control). Register the UI screens with `ctx.agent.addScreen` and call
   `host.agent.captureFrame` after presenting.
+- Or attach to a running development build: `game --gk-listen`, then `gk-ctl wait-ready`, `tree`, `query`, `tap`, `shot`
+  (`docs/host.md`, Agent control: live); expose game values with `ctx.agent.registerQuery`.
 - After pulling a newer GabKit, rebuild, rerun the game's tests and re-render its screens.

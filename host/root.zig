@@ -8,7 +8,8 @@ pub const crash = @import("src/crash.zig");
 pub const share = @import("src/share.zig");
 pub const keyboard = @import("src/keyboard.zig");
 pub const app = @import("src/app.zig");
-/// Scripted runs for agents: `--gk-script`, `--gk-headless`, recording (docs/host.md "Agent control").
+/// Agents: scripted runs (`--gk-script`, `--gk-headless`, recording) and live control (`--gk-listen`, `gk-ctl`); see
+/// docs/host.md "Agent control".
 pub const agent = @import("src/agent/agent.zig");
 pub const audio = @import("src/audio.zig");
 /// The Effekseer binding exists only when the host is built with `.effekseer = true` (docs/host.md "Effects").
@@ -38,6 +39,9 @@ test {
     _ = agent;
     _ = @import("src/agent/script.zig");
     _ = @import("src/agent/flags.zig");
+    _ = @import("src/agent/wire.zig");
+    _ = @import("src/agent/protocol.zig");
+    _ = @import("src/agent/control.zig");
     _ = share;
     _ = ui_reload;
     _ = gpu;

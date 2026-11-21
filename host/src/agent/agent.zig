@@ -1,6 +1,6 @@
 //! Agent control, part 1: scripted runs. `Agent` lives in `app.Context.agent`; the host pumps it once per frame, before
 //! `tick`, and delivers the inputs it returns through the same paths as SDL input. See docs/host.md "Agent control".
-//! Every step is a command a later live-control socket can feed one at a time through the same state machine.
+//! Every step is a command the live-control socket (control.zig) feeds one at a time through the same state machine.
 const std = @import("std");
 const host = @import("../../root.zig");
 const sdl = host.sdl;
@@ -9,6 +9,14 @@ const Vec2 = host.input.Vec2;
 pub const format = @import("script.zig");
 pub const flags = @import("flags.zig");
 pub const record = @import("record.zig");
+pub const control = @import("control.zig");
+pub const wire = @import("wire.zig");
+pub const protocol = @import("protocol.zig");
+/// Entries for `host.agent.logLine` and `host.agent.logFn`, which feed live control's `logs`.
+pub const logLine = control.logLine;
+pub const logFn = control.logFn;
+/// False in builds without the `agent-control` option: every live-control path below is then dead code.
+const live_on = control.enabled;
 pub const Script = format.Script;
 pub const Step = format.Step;
 pub const Target = format.Target;
@@ -19,6 +27,9 @@ pub const Input = union(enum) {
     pointer_down: Vec2,
     pointer_move: Vec2,
     pointer_up: Vec2,
+    /// A gesture abandoned (live control's `cancel`, or its client left): the pointer is cancelled, never released, so
+    /// nothing is dropped, tapped or fired by it.
+    pointer_cancel,
     key: format.KeyPress,
     key_raw: format.RawKey,
     /// The release of a `key` or `key_raw`, sent on the frame after it.
@@ -34,19 +45,41 @@ pub const Agent = struct {
     pub const max_commands = 32;
     pub const max_inputs = 32;
     pub const Status = enum { running, passed, failed };
+    pub const max_queries = 32;
     /// `args` is the step's argument string, empty when none.
     pub const CommandFn = *const fn (userdata: ?*anyopaque, args: []const u8) anyerror!void;
+    /// Writes one JSON value, the answer of a `get` over live control. An error fails the `get`.
+    pub const QueryFn = *const fn (userdata: ?*anyopaque, w: *std.Io.Writer) anyerror!void;
+    pub const Live = enum { running, done, done_next_frame, failed };
 
-    const ScreenEntry = struct { name: ?[]const u8, screen: *ui.Screen };
-    const Command = struct { name: []const u8, userdata: ?*anyopaque, run: CommandFn };
+    pub const ScreenEntry = struct { name: ?[]const u8, screen: *ui.Screen };
+    pub const Command = struct { name: []const u8, userdata: ?*anyopaque, run: CommandFn };
+    pub const Query = struct { name: []const u8, userdata: ?*anyopaque, run: QueryFn };
     const Press = struct { from: Vec2, to: Vec2, frames: u32, moves: bool };
-    const Found = struct { screen: *ui.Screen, id: ui.tree.Id };
+    pub const Found = struct { screen: *ui.Screen, id: ui.tree.Id };
     const Cond = enum { visible, hidden, exists, text };
 
-    /// Allocates the script, the recording and nothing else; replaced in tests to prove the frame path allocates nothing.
+    /// Allocates the script, the recording, live control's buffers and nothing else; replaced in tests to prove the frame path allocates nothing.
     gpa: std.mem.Allocator = std.heap.c_allocator,
-    /// Per-frame work is needed: a script, a recording or a fixed step.
+    /// Per-frame work is needed: a script, a recording, a fixed step or live control.
     on: bool = false,
+    /// The game's name, for live control's discovery file and `hello`.
+    name: []const u8 = "",
+    headless: bool = false,
+    /// Live control (control.zig); null unless `--gk-listen`, and then the only cost of it per frame is this check.
+    /// Without the build option it is `void` and nothing that uses it is compiled.
+    control: if (live_on) ?*control.Control else void = if (live_on) null else {},
+    /// The current step is a live command: its failure is a reply, not the end of the run.
+    live_step: bool = false,
+    step_failed: bool = false,
+    /// A `run` script of live control: its failure is a reply, not the exit code.
+    script_live: bool = false,
+    /// The script's first frame, so `max_frames` counts from it.
+    script_start: u32 = 0,
+    /// A script failed, or input could not be delivered: `exitCode` is 2.
+    exit_failed: bool = false,
+    /// The `quit` command asked for the host to stop.
+    stop_requested: bool = false,
     seed: ?u64 = null,
     /// Frames advance one tick of `1 / fixed_hz` each, whatever the wall clock says.
     fixed_hz: ?u16 = null,
@@ -63,11 +96,14 @@ pub const Agent = struct {
     arena: ?std.heap.ArenaAllocator = null,
     recorder: ?record.Recorder = null,
     record_path: []const u8 = "",
+    record_buf: [512]u8 = undefined,
 
     screens: [max_screens]ScreenEntry = undefined,
     screen_count: u8 = 0,
     commands: [max_commands]Command = undefined,
     command_count: u8 = 0,
+    queries: [max_queries]Query = undefined,
+    query_count: u8 = 0,
 
     next: u32 = 0,
     current: ?Step = null,
@@ -93,7 +129,7 @@ pub const Agent = struct {
     /// Builds the agent from the parsed flags. Prints the reason and returns `error.InvalidScript` for a script that
     /// cannot be read, parsed or validated; call before SDL starts.
     pub fn init(f: Flags, hz: u16) error{InvalidScript}!Agent {
-        var a: Agent = .{ .hz = hz, .seed = f.seed, .out_dir = f.out, .fixed_hz = f.fixed_hz };
+        var a: Agent = .{ .hz = hz, .seed = f.seed, .out_dir = f.out, .fixed_hz = f.fixed_hz, .headless = f.headless };
         errdefer a.deinit();
         if (f.script) |path| try a.loadScript(path);
         // A recording is in frames, so the game must run on frame time for it to replay the same.
@@ -107,7 +143,15 @@ pub const Agent = struct {
         return a;
     }
 
+    /// Starts live control on 127.0.0.1:`port` (0 picks a port) when the host was built with it. Call once SDL is up.
+    pub fn listen(a: *Agent, port: u16, name: []const u8) !void {
+        if (!live_on) return error.AgentControlDisabled;
+        a.name = name;
+        try control.Control.start(a, port, name, true);
+    }
+
     pub fn deinit(a: *Agent) void {
+        if (live_on) if (a.control) |c| c.deinit(a);
         if (a.arena) |*arena| arena.deinit();
         if (a.recorder) |*r| r.deinit();
         a.* = .{};
@@ -133,14 +177,14 @@ pub const Agent = struct {
         const source = arena.dupeSentinel(u8, bytes, 0) catch return error.InvalidScript;
         var diagnostics: std.zon.parse.Diagnostics = undefined;
         const parsed = format.parse(a.gpa, arena, source, &diagnostics) catch |failure| {
-            if (failure == error.ParseZon) std.debug.print("{f}", .{diagnostics.fmt(name)}) else std.debug.print("script {s}: out of memory\n", .{name});
+            if (failure == error.ParseZon) a.complain("{f}", .{diagnostics.fmt(name)}) else a.complain("script {s}: out of memory\n", .{name});
             return error.InvalidScript;
         };
         if (format.validate(parsed)) |problem| {
             if (problem.step == 0)
-                std.debug.print("script {s}: {s}\n", .{ name, problem.message })
+                a.complain("script {s}: {s}\n", .{ name, problem.message })
             else
-                std.debug.print("script {s} step {d}: {s}\n", .{ name, problem.step, problem.message });
+                a.complain("script {s} step {d}: {s}\n", .{ name, problem.step, problem.message });
             return error.InvalidScript;
         }
         a.has_script = true;
@@ -148,6 +192,38 @@ pub const Agent = struct {
         a.steps = parsed.steps;
         a.max_frames = parsed.max_frames;
         if (a.seed == null) a.seed = parsed.seed;
+    }
+
+    /// Prints a message and keeps it for `reasonText`, which live control returns to the client.
+    fn complain(a: *Agent, comptime fmt: []const u8, args: anytype) void {
+        const text = std.fmt.bufPrint(&a.reason, fmt, args) catch a.reason[0..];
+        a.reason_len = text.len;
+        std.debug.print("{s}", .{text});
+    }
+
+    /// Loads a script for live control's `run`, replacing the finished one. The script runs on the following frames,
+    /// the same as a script from `--gk-script`, and `scriptDone` is told when it ends. Allocates: parsing is exempt.
+    pub fn startScript(a: *Agent, name: []const u8, bytes: []const u8) error{InvalidScript}!void {
+        if (a.arena) |*arena| _ = arena.reset(.retain_capacity);
+        a.has_script = false;
+        if (a.arena == null) a.arena = .init(a.gpa);
+        const owned = a.arena.?.allocator().dupe(u8, name) catch return error.InvalidScript;
+        try a.setScript(owned, bytes);
+        a.script_live = true;
+        a.status = .running;
+        a.next = 0;
+        a.current = null;
+        a.script_start = a.frame;
+    }
+
+    /// The live script is over: the executor is free for commands again.
+    pub fn endScript(a: *Agent) void {
+        a.has_script = false;
+        a.script_live = false;
+        a.status = .running;
+        a.current = null;
+        a.steps = &.{};
+        a.next = 0;
     }
 
     /// Lets scripts address `screen`'s nodes by path. With a `name`, paths start with `name/`; without one the path is
@@ -176,18 +252,54 @@ pub const Agent = struct {
         a.command_count += 1;
     }
 
-    pub fn exitCode(a: *const Agent) u8 {
-        return if (a.status == .failed) exit_script_failed else 0;
+    /// Makes `get` over live control answer with what `callback` writes. `name` must outlive the agent.
+    pub fn registerQuery(a: *Agent, name: []const u8, userdata: ?*anyopaque, callback: QueryFn) error{TooManyCommands}!void {
+        if (a.query_count == max_queries) return error.TooManyCommands;
+        a.queries[a.query_count] = .{ .name = name, .userdata = userdata, .run = callback };
+        a.query_count += 1;
     }
 
-    /// The script is over: passed, failed or quit.
+    pub fn exitCode(a: *const Agent) u8 {
+        return if (a.exit_failed) exit_script_failed else 0;
+    }
+
+    /// The host should stop: the script is over (passed, failed or quit), or live control said `quit`. Live control keeps
+    /// the game running after a script ends.
     pub fn finished(a: *const Agent) bool {
-        return a.has_script and a.status != .running;
+        return a.stop_requested or (a.has_script and a.status != .running and !a.listening());
+    }
+
+    /// Live control is on.
+    pub fn listening(a: *const Agent) bool {
+        if (!live_on) return false;
+        return a.control != null;
+    }
+
+    /// The clock the shell's `Clock` sees: real time, or live control's scaled time.
+    pub fn clockNs(a: *const Agent, now: u64) u64 {
+        if (live_on) if (a.control) |c| return c.scaledNow(now);
+        return now;
+    }
+
+    /// Ticks to run this frame: the clock's `planned`, or what live control's pause, step and speed make of it.
+    pub fn tickPlan(a: *const Agent, fixed: bool, planned: u8, max: u8) u8 {
+        if (live_on) if (a.control) |c| return c.tickPlan(fixed, planned, max);
+        return planned;
+    }
+
+    /// Nothing paces a headless frame: sleep a little while listening, so an idle game does not spin a core.
+    pub fn pace(a: *const Agent) void {
+        if (live_on) if (a.control != null and a.headless) sdl.SDL_Delay(1);
     }
 
     /// Why the run failed; empty otherwise.
     pub fn message(a: *const Agent) []const u8 {
         return if (a.status == .failed) a.reason[0..a.reason_len] else "";
+    }
+
+    /// The last failure or complaint, whatever the status.
+    pub fn reasonText(a: *const Agent) []const u8 {
+        return a.reason[0..a.reason_len];
     }
 
     /// Simulated time of the current frame in nanoseconds.
@@ -201,12 +313,19 @@ pub const Agent = struct {
     /// the game has laid out its screens; steps start on frame 1.
     pub fn pump(a: *Agent) []const Input {
         a.input_len = 0;
-        if (!a.has_script or a.status != .running or a.frame < 1) return &.{};
+        if (a.frame < 1) return &.{};
+        if (live_on) if (a.control) |c| c.poll(a);
+        const scripted = a.has_script and a.status == .running;
+        if (!scripted and !a.listening()) return &.{};
         if (a.release) |key| {
             a.emit(.{ .key_up = key });
             a.release = null;
         }
-        if (a.frame > a.max_frames) {
+        if (!scripted) {
+            if (live_on) if (a.control) |c| c.drive(a);
+            return a.inputs[0..a.input_len];
+        }
+        if (a.frame -| a.script_start > a.max_frames) {
             a.fail("not finished after {d} frames (max_frames)", .{a.max_frames});
             return &.{};
         }
@@ -230,8 +349,18 @@ pub const Agent = struct {
 
     /// Call after the frame: fails a requested shot the game did not capture, then advances the frame counter.
     pub fn endFrame(a: *Agent) void {
-        if (a.shot_pending and a.status == .running) a.fail("the game did not capture the frame; call host.agent.captureFrame from frame()", .{});
+        if (a.shot_pending and a.status == .running) {
+            a.shot_pending = false;
+            a.fail("the game did not capture the frame; call host.agent.captureFrame from frame()", .{});
+        }
         a.frame +%= 1;
+        if (live_on) {
+            if (a.control) |c| {
+                // A live script is over once its frame is: input it injected last may still fail on delivery.
+                if (a.script_live and a.status != .running) c.scriptDone(a);
+                c.endFrame(a);
+            }
+        }
     }
 
     fn emit(a: *Agent, input: Input) void {
@@ -243,9 +372,54 @@ pub const Agent = struct {
     fn fail(a: *Agent, comptime fmt: []const u8, args: anytype) void {
         const text = std.fmt.bufPrint(&a.reason, fmt, args) catch a.reason[0..];
         a.reason_len = text.len;
-        a.status = .failed;
         a.current = null;
+        // A live command's failure is the reply to it; nothing else has failed.
+        if (a.live_step) {
+            a.step_failed = true;
+            return;
+        }
+        a.status = .failed;
+        if (!a.script_live) a.exit_failed = true;
         std.debug.print("script {s} step {d} ({s}): {s}\n", .{ a.script_name, a.current_index + 1, a.kind, text });
+    }
+
+    // Live commands: one step at a time through `run`, the code the script loop uses.
+
+    /// Starts `step` as the current step. Call only when no script runs and no live step is current.
+    pub fn beginLive(a: *Agent, step: Step) void {
+        std.debug.assert(a.current == null);
+        a.current = step;
+        a.kind = @tagName(std.meta.activeTag(step));
+        a.phase = 0;
+        a.count = 0;
+        a.live_step = true;
+        a.step_failed = false;
+    }
+
+    /// Runs the live step for this frame. `done_next_frame` means it injected input or asked for a shot this frame and
+    /// has nothing more to do; the host delivers that and the frame ends before the answer is known.
+    pub fn runLive(a: *Agent) Live {
+        const step = a.current orelse return .done;
+        const more = a.run(step);
+        if (a.step_failed) return .failed;
+        if (a.current != null) return .running;
+        return if (more) .done else .done_next_frame;
+    }
+
+    pub fn endLive(a: *Agent) void {
+        a.live_step = false;
+        a.step_failed = false;
+    }
+
+    /// Drops the current step (live control's `cancel`, or its client left). A press in progress is cancelled, so the
+    /// game's pointer is not left down and the gesture completes nothing.
+    pub fn cancelStep(a: *Agent) void {
+        if (a.current) |step| switch (step) {
+            .tap, .long_press, .drag => if (a.phase == 1) a.emit(.pointer_cancel),
+            else => {},
+        };
+        a.current = null;
+        a.endLive();
     }
 
     /// For the host: input that cannot be delivered fails the step that sent it.
@@ -324,7 +498,8 @@ pub const Agent = struct {
                 return a.done();
             },
             .log => |m| {
-                std.debug.print("script {s}: {s}\n", .{ a.script_name, m });
+                std.debug.print("{s}: {s}\n", .{ if (a.live_step) "agent" else a.script_name, m });
+                if (live_on) control.logLine(m);
                 return a.done();
             },
             .quit => a.status = .passed,
@@ -448,7 +623,10 @@ pub const Agent = struct {
 
     /// The text a node shows now: a literal, or a key through the active locale. Null for rich text and non-text nodes.
     pub fn textOf(a: *const Agent, path: []const u8) ?[]const u8 {
-        const found = a.find(path) orelse return null;
+        return textOfId(a.find(path) orelse return null);
+    }
+
+    pub fn textOfId(found: Found) ?[]const u8 {
         const rt = &found.screen.runtime;
         const style = (rt.readNode(found.id) orelse return null).p.text orelse return null;
         return switch (style.str) {
@@ -551,16 +729,47 @@ pub const Agent = struct {
 
     /// Writes the recording, if any, to `--gk-record`'s path. Call once at shutdown.
     pub fn finishRecording(a: *Agent) void {
+        a.writeRecording() catch {};
+    }
+
+    fn writeRecording(a: *Agent) error{RecordFailed}!void {
         const r = &(a.recorder orelse return);
         var out: std.Io.Writer.Allocating = .init(a.gpa);
         defer out.deinit();
-        r.write(&out.writer, a.seed) catch return recordFailed();
-        const pathz = a.gpa.dupeSentinel(u8, a.record_path, 0) catch return recordFailed();
+        r.write(&out.writer, a.seed) catch {
+            a.complain("GabKit agent: recording ran out of memory; the script is incomplete\n", .{});
+            return error.RecordFailed;
+        };
+        const pathz = a.gpa.dupeSentinel(u8, a.record_path, 0) catch {
+            a.complain("GabKit agent: recording ran out of memory; the script is incomplete\n", .{});
+            return error.RecordFailed;
+        };
         defer a.gpa.free(pathz);
-        if (!sdl.SDL_SaveFile(pathz.ptr, out.written().ptr, out.written().len))
-            std.debug.print("gk: cannot write {s}: {s}\n", .{ a.record_path, sdl.SDL_GetError() })
-        else
-            std.debug.print("gk: recorded {d} steps to {s}\n", .{ r.steps.items.len, a.record_path });
+        if (!sdl.SDL_SaveFile(pathz.ptr, out.written().ptr, out.written().len)) {
+            a.complain("gk: cannot write {s}: {s}\n", .{ a.record_path, sdl.SDL_GetError() });
+            return error.RecordFailed;
+        }
+        std.debug.print("gk: recorded {d} steps to {s}\n", .{ r.steps.items.len, a.record_path });
+    }
+
+    /// Live control: records from now to `path`, written by `stopRecording`. False when the path does not fit.
+    pub fn startRecording(a: *Agent, path: []const u8) bool {
+        if (path.len > a.record_buf.len) return false;
+        @memcpy(a.record_buf[0..path.len], path);
+        a.record_path = a.record_buf[0..path.len];
+        a.recorder = record.Recorder.init(a.gpa);
+        // The recording replays from its own first frame.
+        a.recorder.?.cursor = a.frame;
+        return true;
+    }
+
+    /// Writes the recording and returns its step count; `reasonText` says why when it cannot.
+    pub fn stopRecording(a: *Agent) error{RecordFailed}!usize {
+        const steps = (a.recorder orelse return 0).steps.items.len;
+        try a.writeRecording();
+        a.recorder.?.deinit();
+        a.recorder = null;
+        return steps;
     }
 };
 
@@ -613,7 +822,7 @@ pub fn applyHeadless() void {
 
 // Tests
 
-const TestUi = struct {
+pub const TestUi = struct {
     engine: host.text.Engine,
     project: ui.Project,
     screen: ui.Screen,
@@ -632,7 +841,7 @@ const TestUi = struct {
         .{ .end = 6, .component = null, .local = .{ .name = "Gone", .visible = false, .offset = .{ 10, 120 }, .size = .{ .w = .{ .px = 30 }, .h = .{ .px = 40 } } } },
     };
 
-    fn init(t: *TestUi, pixels: [2]f32) !void {
+    pub fn init(t: *TestUi, pixels: [2]f32) !void {
         try t.initNodes(pixels, &nodes);
     }
 
@@ -653,7 +862,7 @@ const TestUi = struct {
         t.screen = try t.project.create(a, "Test", .{ .pixels = pixels, .engine = t.engine.apiEngine() });
     }
 
-    fn deinit(t: *TestUi) void {
+    pub fn deinit(t: *TestUi) void {
         t.screen.deinit();
         t.project.deinit();
         t.engine.deinit();

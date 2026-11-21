@@ -1,4 +1,4 @@
-// C entry points for the two Dear ImGui backends the animation editor uses. cimgui covers imgui.h only;
+// C entry points for the two Dear ImGui backends the Dear ImGui tools use. cimgui covers imgui.h only;
 // the backend functions are C++ with default arguments, so they get thin extern "C" wrappers here.
 #include <SDL3/SDL.h>
 #include "imgui.h"
