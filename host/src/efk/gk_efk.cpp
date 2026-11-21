@@ -162,7 +162,7 @@ public:
     FileWriterRef OpenWrite(const char16_t*) override { return nullptr; }
 };
 
-// Parses the model on the CPU only; GPU buffers are the renderer's job (step 2).
+// Parses the model on the CPU only; GPU buffers are the renderer's job.
 class CallbackModelLoader final : public ModelLoader {
 public:
     explicit CallbackModelLoader(RefPtr<CallbackFile> file) : file_(std::move(file)) {}
@@ -249,7 +249,9 @@ struct gk_efk_manager {
     RefPtr<CallbackFile> file;
     gk_efk::Renderer* renderer = nullptr;
     bool gpu_particles = false;
-    // Updates since the last gk_efk_record_compute, capped: each one is a compute step to run.
+    // Updates since the last gk_efk_record_compute, each one a compute step to run. Capped at 4: a host that does not
+    // call compute every frame (a stalled or skipped frame) drops the older steps and its particles lag, rather than
+    // simulating an unbounded burst in one frame.
     int compute_pending = 0;
     Matrix44 view;
     Matrix44 projection;
@@ -439,8 +441,6 @@ void gk_efk_set_light(gk_efk_manager* m, const float direction[3], uint32_t colo
     gk_efk::renderer_set_light(m->renderer, Vector3D(direction[0], direction[1], direction[2]), color(color_rgba), color(ambient_rgba));
 }
 
-gk_efk_status gk_efk_compute(gk_efk_manager*) GK_EFK_NOEXCEPT { return GK_EFK_NOT_IMPLEMENTED; }
-
 gk_efk_status gk_efk_record(gk_efk_manager* m, uint32_t layer_mask, gk_efk_handle only, gk_efk_frame* out) GK_EFK_NOEXCEPT {
     if (out == nullptr) return GK_EFK_INVALID_ARGUMENT;
     if (m->renderer == nullptr) return GK_EFK_NO_RENDERER;
@@ -448,6 +448,8 @@ gk_efk_status gk_efk_record(gk_efk_manager* m, uint32_t layer_mask, gk_efk_handl
         return gk_efk::renderer_record(m->renderer, m->manager.Get(), m->view, m->projection, layer_mask, only, out);
     } catch (const std::bad_alloc&) {
         return GK_EFK_OUT_OF_MEMORY;
+    } catch (...) { // nothing may cross extern "C"
+        return GK_EFK_INTERNAL;
     }
 }
 
@@ -462,11 +464,15 @@ gk_efk_status gk_efk_record_compute(gk_efk_manager* m, gk_efk_compute_frame* out
         return gk_efk::renderer_record_compute(m->renderer, m->manager.Get(), passes, out);
     } catch (const std::bad_alloc&) {
         return GK_EFK_OUT_OF_MEMORY;
+    } catch (...) { // nothing may cross extern "C"
+        return GK_EFK_INTERNAL;
     }
 }
 
 uint32_t gk_efk_gpu_emitters(gk_efk_manager* m) GK_EFK_NOEXCEPT { return m->gpu_particles ? gk_efk::renderer_gpu_emitters(m->renderer) : 0; }
 int32_t gk_efk_gpu_particles(gk_efk_manager* m) GK_EFK_NOEXCEPT { return m->gpu_particles ? gk_efk::renderer_gpu_particles(m->renderer) : 0; }
+
+int32_t gk_efk_effect_version(const gk_efk_effect* e) GK_EFK_NOEXCEPT { return e->effect->GetVersion(); }
 
 uint32_t gk_efk_effect_gpu_blends(const gk_efk_effect* e) GK_EFK_NOEXCEPT {
     uint32_t blends = 0;

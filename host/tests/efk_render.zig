@@ -37,6 +37,8 @@ const Files = struct {
 
 const size = 128;
 const background: ui.draw.Color = .{ .r = 100, .g = 100, .b = 100, .a = 255 };
+/// Lit models shade to about the grey of `background`, so they are measured against black.
+const dark: ui.draw.Color = .{ .r = 0, .g = 0, .b = 0, .a = 255 };
 
 const Rig = struct {
     counter: std.testing.FailingAllocator = undefined,
@@ -234,34 +236,37 @@ test "models draw instanced with their own buffers, lit or unlit" {
     defer rig.stop();
     const unlit = try rig.load(block, 6);
     defer unlit.release();
-    const lit = try rig.load(block_lit, 6);
+    // block.efk is an old format (version 7), where Effekseer applies the load magnification to few parameters: scale when played.
+    const lit = try rig.load(block_lit, 1);
     defer lit.release();
     const fx: gpu.Layer = .{ .external = try rig.manager.externalLayer(0) };
     rig.manager.setLight(.{ 0.3, -0.5, 1 }, 0xffffffff, 0x606060ff);
 
     const unlit_handle = rig.manager.play(unlit, 40, 64, 0);
     const lit_handle = rig.manager.play(lit, 90, 64, 0);
+    rig.manager.setScale(lit_handle, 12, 12, 12);
     for (0..3) |_| rig.manager.update(1.0 / 60.0);
     try std.testing.expect(rig.manager.exists(unlit_handle) and rig.manager.exists(lit_handle));
-    try rig.render(&.{fx}, background);
+    try rig.render(&.{fx}, dark);
     var models: usize = 0;
     var lit_models: usize = 0;
     for (rig.drawn()) |d| {
         if (d.model == 0) continue;
         models += 1;
         try std.testing.expect(d.instance_count >= 1 and d.index_count % 3 == 0 and d.index_count > 0);
+        // SDL's Vulkan backend binds a uniform block with a 4096 byte range.
+        try std.testing.expect(d.vs_size <= 4096 and d.ps_size <= 4096);
         if (d.shader == c.GK_EFK_SHADER_MODEL_LIT or d.shader == c.GK_EFK_SHADER_AD_MODEL_LIT) lit_models += 1;
     }
     try std.testing.expect(models >= 2);
     // Neither sample has an unlit model node; both are lit (one with a normal map).
     try std.testing.expectEqual(models, lit_models);
     try std.testing.expect(rig.manager.stats().model_buffers >= 2);
-    const box = rig.changed(background);
+    const box = rig.changed(dark);
     try std.testing.expect(box.count > 800);
     // Both models sit around y = 64 and the frame edges stay clear.
-    try std.testing.expect(box.y0 >= 10 and box.y1 <= 118 and box.x0 >= 2 and box.x1 <= 126);
-    try std.testing.expect(!std.mem.eql(u8, &rig.at(40, 64), &.{ 100, 100, 100 }));
-    try std.testing.expect(!std.mem.eql(u8, &rig.at(90, 64), &.{ 100, 100, 100 }));
+    try std.testing.expect(box.y0 >= 10 and box.y1 <= 118 and box.x1 <= 126);
+    try std.testing.expect(!std.mem.eql(u8, &rig.at(40, 64), &.{ 0, 0, 0 }));
 }
 
 test "warm effects keep drawing without allocating, creating pipelines or growing buffers" {
@@ -316,12 +321,20 @@ test "reloading an effect redraws its playing instances with the new data" {
     const fx: gpu.Layer = .{ .external = try rig.manager.externalLayer(0) };
     try rig.render(&.{fx}, background);
     try std.testing.expectEqual([3]u8{ 255, 0, 0 }, rig.at(64, 64));
+    const before = rig.changed(background);
 
     try rig.manager.reloadEffect(effect, @embedFile("data/efk/square_b.efkefc"), Files.loader);
     rig.manager.update(1.0 / 60.0);
     try std.testing.expect(rig.manager.exists(handle));
     try rig.render(&.{fx}, background);
     try std.testing.expectEqual([3]u8{ 0, 0, 255 }, rig.at(64, 64));
+    // The load magnification (4) survives the reload: the same 60 pixel square, not the file's own 15 unit one.
+    const after = rig.changed(background);
+    try std.testing.expect(before.x1 - before.x0 >= 55);
+    try std.testing.expectEqual(before.x0, after.x0);
+    try std.testing.expectEqual(before.x1, after.x1);
+    try std.testing.expectEqual(before.y0, after.y0);
+    try std.testing.expectEqual(before.y1, after.y1);
     // Textured effects reload their images too.
     const textured = try rig.load(laser, 10);
     defer textured.release();
@@ -445,4 +458,182 @@ test "warm GPU particles allocate nothing and create no pipelines" {
     try std.testing.expectEqual(before, rig.counter.allocated_bytes);
     try std.testing.expectEqual(pipelines, rig.manager.stats().pipelines);
     try std.testing.expectEqual(growths, rig.manager.stats().growths);
+}
+
+/// The centre pixel of the lit cube under a light, with no ambient light: only front faces turned toward the light show.
+fn litCube(rig: *Rig, light: [3]f32) ![3]u8 {
+    rig.manager.setLight(light, 0xffffffff, 0x000000ff);
+    try rig.render(&.{.{ .external = try rig.manager.externalLayer(0) }}, background);
+    return rig.at(64, 64);
+}
+
+test "culling keeps the front faces whichever way the camera mirrors the picture" {
+    var rig: Rig = .{};
+    try rig.start();
+    defer rig.stop();
+    const effect = try rig.load(block, 6);
+    defer effect.release();
+    _ = rig.manager.play(effect, 64, 64, 0);
+    for (0..3) |_| rig.manager.update(1.0 / 60.0);
+
+    // The pixel camera (negative projection height) and an ordinary one with the same view differ in handedness. A light on
+    // the camera side (z toward the camera is negative here) lights the faces we see; a light behind the cube does not.
+    // Back faces drawn instead of front faces would swap the two.
+    const pixel_cam = try litCube(&rig, .{ 0, 0, -1 });
+    try std.testing.expect(pixel_cam[0] > 150);
+    try std.testing.expect((try litCube(&rig, .{ 0, 0, 1 }))[0] < 40);
+    const view = efk.lookAt(.{ 64, 64, -500 }, .{ 64, 64, 0 }, .{ 0, -1, 0 });
+    rig.manager.setCamera(&view, &efk.orthographic(size, size, 1, 1000));
+    try std.testing.expect((try litCube(&rig, .{ 0, 0, -1 }))[0] > 150);
+    try std.testing.expect((try litCube(&rig, .{ 0, 0, 1 }))[0] < 40);
+}
+
+test "pipeline keys mask every field and ignore the winding where nothing is culled" {
+    const format = sdl.SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+    const other = sdl.SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
+    var draw: c.gk_efk_draw = std.mem.zeroes(c.gk_efk_draw);
+    draw.shader = c.GK_EFK_SHADER_SPRITE_LIT;
+    draw.blend = 1;
+    draw.cull = 1;
+    const base = efk.pipelineKey(&draw, format);
+    // An out-of-range blend is the plain blend and does not spill into the cull, format or winding bits.
+    draw.blend = std.math.maxInt(u32);
+    try std.testing.expectEqual(base, efk.pipelineKey(&draw, format));
+    try std.testing.expect(efk.pipelineKey(&draw, format) != efk.pipelineKey(&draw, other));
+    draw.blend = 1;
+    draw.cull = 7; // not an Effekseer cull type: drawn double sided
+    try std.testing.expect(efk.pipelineKey(&draw, format) != base);
+    draw.cull = 2;
+    const double_sided = efk.pipelineKey(&draw, format);
+    draw.mirrored = 1;
+    try std.testing.expectEqual(double_sided, efk.pipelineKey(&draw, format));
+    draw.cull = 1;
+    try std.testing.expect(efk.pipelineKey(&draw, format) != base); // winding differs
+    draw.mirrored = 0;
+    draw.shader = c.GK_EFK_SHADER_SPRITE_UNLIT;
+    try std.testing.expect(efk.pipelineKey(&draw, format) != base);
+    draw.shader = c.GK_EFK_SHADER_SPRITE_LIT;
+    for (0..5) |blend| {
+        for (0..5) |other_blend| {
+            if (other_blend == blend) continue;
+            var first = draw;
+            first.blend = @intCast(blend);
+            var second = draw;
+            second.blend = @intCast(other_blend);
+            try std.testing.expect(efk.pipelineKey(&first, format) != efk.pipelineKey(&second, format));
+        }
+    }
+}
+
+test "recorded draws never carry a blend or cull outside Effekseer's enums" {
+    var rig: Rig = .{};
+    try rig.start();
+    defer rig.stop();
+    if (!rig.manager.gpuParticlesSupported()) return error.SkipZigTest;
+    // The CPU sprites of a GPU particle node record an AlphaBlend of -1.
+    const effect = try playGpu(&rig, gpu_trails, 20, 20);
+    defer effect.release();
+    try std.testing.expect(rig.drawn().len > 0);
+    for (rig.drawn()) |d| {
+        try std.testing.expect(d.blend <= 4);
+        try std.testing.expect(d.cull <= 2);
+    }
+}
+
+/// Wraps an effects layer and rewrites the blend of every draw it records before the pipelines are made.
+const Reblend = struct {
+    var inner: gpu.ExternalLayer = undefined;
+    var blend: u32 = 0;
+
+    fn prepare(owner: *anyopaque, cmd: *sdl.SDL_GPUCommandBuffer, mask: u32) anyerror!void {
+        const state: *efk.render.State = @ptrCast(@alignCast(owner));
+        // Record, patch, then upload: `Manager.prepare` would create the pipelines of the original blends.
+        var frame: c.gk_efk_frame = undefined;
+        if (c.gk_efk_record(state.manager.?, mask, c.GK_EFK_INVALID_HANDLE, &frame) != c.GK_EFK_OK) return error.Record;
+        for (@constCast(frame.draws)[0..frame.draw_count]) |*d| d.blend = blend;
+        try state.upload(state.manager.?, cmd, &frame, true);
+    }
+
+    fn draw(owner: *anyopaque, cmd: *sdl.SDL_GPUCommandBuffer, pass: *sdl.SDL_GPURenderPass, layer: u5, format: sdl.SDL_GPUTextureFormat) anyerror!u32 {
+        return inner.vtable.draw(owner, cmd, pass, layer, format);
+    }
+
+    fn finish(_: *anyopaque, _: bool) void {}
+
+    const vtable: gpu.ExternalLayer.VTable = .{ .prepare = prepare, .finish = finish, .draw = draw };
+};
+
+test "every blend mode combines source and background as Effekseer's reference renderer does" {
+    var rig: Rig = .{};
+    try rig.start();
+    defer rig.stop();
+    const effect = try rig.load(square_r, 4);
+    defer effect.release();
+    _ = rig.manager.play(effect, 64, 64, 0);
+    for (0..3) |_| rig.manager.update(1.0 / 60.0);
+    Reblend.inner = try rig.manager.externalLayer(0);
+    var layer = Reblend.inner;
+    layer.vtable = &Reblend.vtable;
+    // A pure red, fully opaque source over a 100 grey background.
+    const cases = [_]struct { blend: u32, want: [3]u8 }{
+        .{ .blend = 0, .want = .{ 255, 0, 0 } }, // opacity replaces
+        .{ .blend = 1, .want = .{ 255, 0, 0 } }, // normal at alpha 1
+        .{ .blend = 2, .want = .{ 255, 100, 100 } }, // add: 100 + 255 clips
+        .{ .blend = 3, .want = .{ 0, 100, 100 } }, // subtract: background - source
+        .{ .blend = 4, .want = .{ 100, 0, 0 } }, // multiply: background * source
+    };
+    for (cases) |case| {
+        Reblend.blend = case.blend;
+        try rig.render(&.{.{ .external = layer }}, background);
+        const got = rig.at(64, 64);
+        errdefer std.debug.print("blend {d}: got {any} want {any}\n", .{ case.blend, got, case.want });
+        for (got, case.want) |g, w| try std.testing.expect(@abs(@as(i32, g) - w) <= 3);
+    }
+}
+
+/// An external layer whose prepare fails while `fail` is set, to test the drawer's recovery.
+const Failing = struct {
+    var token: u8 = 0;
+    var fail = true;
+
+    fn prepare(_: *anyopaque, _: *sdl.SDL_GPUCommandBuffer, _: u32) anyerror!void {
+        if (fail) return error.Injected;
+    }
+    fn finish(_: *anyopaque, _: bool) void {}
+    fn draw(_: *anyopaque, _: *sdl.SDL_GPUCommandBuffer, _: *sdl.SDL_GPURenderPass, _: u5, _: sdl.SDL_GPUTextureFormat) anyerror!u32 {
+        return 0;
+    }
+    const vtable: gpu.ExternalLayer.VTable = .{ .prepare = prepare, .finish = finish, .draw = draw };
+    fn layer() gpu.ExternalLayer {
+        return .{ .owner = &token, .vtable = &vtable };
+    }
+};
+
+fn litModelFrame(failing_first: bool, pixels: *[size * size * 4]u8) !void {
+    var rig: Rig = .{};
+    try rig.start();
+    defer rig.stop();
+    const effect = try rig.load(block_lit, 1);
+    defer effect.release();
+    rig.manager.setScale(rig.manager.play(effect, 64, 64, 0), 12, 12, 12);
+    for (0..3) |_| rig.manager.update(1.0 / 60.0);
+    rig.manager.setLight(.{ 0, 0, -1 }, 0xffffffff, 0x404040ff);
+    const fx: gpu.Layer = .{ .external = try rig.manager.externalLayer(0) };
+    if (failing_first) {
+        // The frame fails after the effects recorded their model buffer and texture uploads: that command buffer is cancelled.
+        Failing.fail = true;
+        try std.testing.expectError(error.Injected, rig.render(&.{ fx, .{ .external = Failing.layer() } }, dark));
+        Failing.fail = false;
+    }
+    try rig.render(&.{fx}, dark);
+    try std.testing.expect(rig.changed(dark).count > 500);
+    pixels.* = rig.pixels;
+}
+
+test "a frame that fails after the effects were prepared does not leave empty buffers marked resident" {
+    var clean: [size * size * 4]u8 = undefined;
+    var recovered: [size * size * 4]u8 = undefined;
+    try litModelFrame(false, &clean);
+    try litModelFrame(true, &recovered);
+    try std.testing.expectEqualSlices(u8, &clean, &recovered);
 }

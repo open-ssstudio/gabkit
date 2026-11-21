@@ -131,10 +131,13 @@ pub const UiLayer = struct {
 /// A layer that code outside the drawer records and draws, so the drawer depends on none of it. The only user is
 /// `host.efk` (Effekseer, built with `.effekseer = true`; see `docs/effects.md`), which makes one with
 /// `Manager.externalLayer`; a frame with no external layer pays nothing for it. For each distinct `owner` the frame
-/// calls `vtable.prepare` once per command buffer, outside any render pass and before the first pass, with the bit of
-/// every `layer` that owner has in the frame set in `layer_mask`. `vtable.draw` then runs where the layer sits, inside a
-/// pass whose colour format is `target_format`, and returns its draw count. It leaves its own pipelines and buffers
-/// bound; the drawer rebinds what it needs.
+/// calls `vtable.prepare` once on a command buffer of its own that is submitted before the frame's, outside any render
+/// pass, with the bit of every `layer` that owner has in the frame set in `layer_mask`; a frame that then cannot present
+/// (swapchain lost or minimised) still leaves the owner consistent. `vtable.finish` follows with whether that command
+/// buffer was submitted: when it was not (an error, or a cancelled warm-up), the owner must forget what it recorded as
+/// resident. `vtable.draw` runs where the layer sits, inside a pass of command buffer `cmd` whose colour format is
+/// `target_format`, and returns its draw count. It leaves its own pipelines and buffers bound; the drawer rebinds what
+/// it needs.
 pub const ExternalLayer = struct {
     /// Identity of the owner: layers with the same `owner` are prepared together.
     owner: *anyopaque,
@@ -144,7 +147,8 @@ pub const ExternalLayer = struct {
 
     pub const VTable = struct {
         prepare: *const fn (owner: *anyopaque, cmd: *sdl.SDL_GPUCommandBuffer, layer_mask: u32) anyerror!void,
-        draw: *const fn (owner: *anyopaque, pass: *sdl.SDL_GPURenderPass, layer: u5, target_format: sdl.SDL_GPUTextureFormat) anyerror!u32,
+        finish: *const fn (owner: *anyopaque, submitted: bool) void,
+        draw: *const fn (owner: *anyopaque, cmd: *sdl.SDL_GPUCommandBuffer, pass: *sdl.SDL_GPURenderPass, layer: u5, target_format: sdl.SDL_GPUTextureFormat) anyerror!u32,
     };
 };
 
@@ -937,6 +941,7 @@ pub const Drawer = struct {
 
         var tracking = try WarmTracking.init(drawer, options, frame, target, uploads, format);
         defer tracking.deinit(drawer);
+        errdefer drawer.finishExternal(false);
         const depth: usize = if (device.metal) warm_depth_metal else warm_depth_vulkan;
         var command_storage: [warm_pool_metal]?*sdl.SDL_GPUCommandBuffer = @splat(null);
         const commands = command_storage[0..depth];
@@ -971,6 +976,7 @@ pub const Drawer = struct {
             sdl.SDL_WaitForGPUFences(gpu, true, fences.ptr, @intCast(fences.len));
         if (!waited) return error.GpuWait;
         drawer.unfenced_submit = false;
+        drawer.finishExternal(true);
         // The wait also recycles startup copies. Prime the next buffers in the Vulkan LIFO
         // pool and the full eight-buffer Metal pool.
         const recycled = if (device.metal) &command_storage else commands;
@@ -1539,6 +1545,33 @@ pub const Drawer = struct {
         drawer.batch.externalRun(drawer.solid.?, index);
     }
 
+    /// Tells every owner of the frame's external layers whether what `prepareExternal` recorded for it was submitted.
+    fn finishExternal(drawer: *Drawer, submitted: bool) void {
+        const layers = drawer.external_draws.items;
+        for (layers, 0..) |layer, i| {
+            const seen = for (layers[0..i]) |earlier| {
+                if (earlier.owner == layer.owner) break true;
+            } else false;
+            if (!seen) layer.vtable.finish(layer.owner, submitted);
+        }
+    }
+
+    /// Prepares the frame's external layers on a command buffer of their own, submitted before the frame's is acquired.
+    fn submitExternal(drawer: *Drawer, device: dev.Device) !void {
+        if (drawer.external_draws.items.len == 0) return;
+        const prep = try device.command();
+        drawer.prepareExternal(prep) catch |err| {
+            _ = sdl.SDL_CancelGPUCommandBuffer(prep);
+            drawer.finishExternal(false);
+            return err;
+        };
+        if (!sdl.SDL_SubmitGPUCommandBuffer(prep)) {
+            drawer.finishExternal(false);
+            return error.GpuSubmit;
+        }
+        drawer.finishExternal(true);
+    }
+
     /// Prepares every owner of the frame's external layers once, with all its layers, outside any render pass.
     fn prepareExternal(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer) !void {
         const layers = drawer.external_draws.items;
@@ -2056,11 +2089,8 @@ pub const Drawer = struct {
         drawer.batch.resolveClips(drawer.paint_entries.items);
         const visible_prefix = drawer.visiblePrefix();
         const staged = Profile.mark(profile, .staging, .acquire, prepared);
+        try drawer.submitExternal(device);
         const cmd = try device.command();
-        drawer.prepareExternal(cmd) catch |err| {
-            _ = sdl.SDL_CancelGPUCommandBuffer(cmd);
-            return err;
-        };
         var output = target;
         if (target.window) |window| {
             if (!sdl.SDL_WaitAndAcquireGPUSwapchainTexture(cmd, window, &output.texture, &output.width, &output.height)) {
@@ -2216,7 +2246,7 @@ pub const Drawer = struct {
                     const layer = drawer.external_draws.items[run.first];
                     const full: batch.Clip = if (target.scratch) .{ .left = 0, .top = 0, .right = 1, .bottom = 1 } else .full(target.width, target.height);
                     sdl.SDL_SetGPUScissor(pass, &.{ .x = full.left, .y = full.top, .w = full.right - full.left, .h = full.bottom - full.top });
-                    draws += layer.vtable.draw(layer.owner, pass.?, layer.layer, target.format) catch |err| failed: {
+                    draws += layer.vtable.draw(layer.owner, cmd, pass.?, layer.layer, target.format) catch |err| failed: {
                         if (!drawer.logged_external) {
                             drawer.logged_external = true;
                             sdl.SDL_Log("GabKit external layer not drawn: %s", @errorName(err).ptr);

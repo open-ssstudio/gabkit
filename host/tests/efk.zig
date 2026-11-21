@@ -151,7 +151,7 @@ test "a manager without a drawer cannot draw and the camera helpers follow Effek
     try std.testing.expectError(error.NoRenderer, m.compute(@ptrFromInt(16)));
     try std.testing.expect(!m.gpuParticlesSupported());
     try std.testing.expectError(error.NoRenderer, m.prepare(@ptrFromInt(16), 1));
-    try std.testing.expectError(error.NoRenderer, m.draw(@ptrFromInt(16), 0));
+    try std.testing.expectError(error.NoRenderer, m.draw(@ptrFromInt(16), @ptrFromInt(16), 0));
 
     const projection = efk.orthographic(4, 2, 0, 10);
     try std.testing.expectEqual(0.5, projection[0]);

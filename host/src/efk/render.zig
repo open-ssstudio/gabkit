@@ -22,6 +22,40 @@ pub const Stats = struct {
     dispatches: u32 = 0,
 };
 
+/// SDL's Vulkan backend binds every uniform block with a 4096 byte range, so a larger pushed block would read past it.
+const max_uniform_block = 4096;
+
+/// The fields of a draw that shape its pipeline, sanitised: Effekseer can record values outside its enums, and a pipeline
+/// for one must not alias another's.
+const Params = struct {
+    shader: u8,
+    blend: u8,
+    cull: u8,
+    /// Counter-clockwise faces are front faces: the camera mirrors the picture (see `gk_efk_draw.mirrored`).
+    ccw: bool,
+};
+
+fn params(d: *const c.gk_efk_draw) Params {
+    return .{
+        .shader = @truncate(d.shader),
+        .blend = if (d.blend <= 4) @intCast(d.blend) else 1,
+        .cull = if (d.cull <= 1) @intCast(d.cull) else 2,
+        .ccw = d.cull <= 1 and d.mirrored != 0,
+    };
+}
+
+/// The key of a draw's pipeline on a target format. Every field is masked to its own bits.
+pub fn pipelineKey(d: *const c.gk_efk_draw, format: sdl.SDL_GPUTextureFormat) u64 {
+    const p = params(d);
+    return @as(u64, p.shader) | @as(u64, p.blend) << 8 | @as(u64, p.cull) << 16 | @as(u64, @intFromBool(p.ccw)) << 24 |
+        @as(u64, @as(u32, @intCast(format))) << 32;
+}
+
+fn fitsUniforms(sizes: []const u32) bool {
+    for (sizes) |size| if (size > max_uniform_block) return false;
+    return true;
+}
+
 const Attr = struct { format: sdl.SDL_GPUVertexElementFormat, size: u32 };
 const f1: Attr = .{ .format = sdl.SDL_GPU_VERTEXELEMENTFORMAT_FLOAT, .size = 4 };
 const f2: Attr = .{ .format = sdl.SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, .size = 8 };
@@ -109,7 +143,10 @@ pub const State = struct {
     compute_pipelines: [c.GK_EFK_COMPUTE_SHADER_COUNT]?*sdl.SDL_GPUComputePipeline = @splat(null),
     gpu_particles: bool = false,
     frame: c.gk_efk_frame = std.mem.zeroes(c.gk_efk_frame),
-    cmd: ?*sdl.SDL_GPUCommandBuffer = null,
+    /// Ids of the buffers and textures made since `beginUploads`, whose upload is recorded on a command buffer that
+    /// has not been submitted yet. They are marked resident when they are created, so if that command buffer is
+    /// cancelled `discardUploads` forgets them and the next frame uploads them again.
+    fresh: std.ArrayList(u64) = .empty,
     stats: Stats = .{},
     gpu_growths: u32 = 0,
 
@@ -182,6 +219,7 @@ pub const State = struct {
         if (st.quad_indices) |b| sdl.SDL_ReleaseGPUBuffer(device, b);
         st.stream.deinit(device);
         const a = st.allocator;
+        st.fresh.deinit(a);
         a.destroy(st);
     }
 
@@ -216,10 +254,25 @@ pub const State = struct {
         return m;
     }
 
+    /// Starts a batch of uploads whose command buffer may still be cancelled.
+    pub fn beginUploads(st: *State) void {
+        st.fresh.clearRetainingCapacity();
+    }
+
+    /// Forgets what the batch since `beginUploads` made, because its command buffer was cancelled and never ran.
+    pub fn discardUploads(st: *State) void {
+        for (st.fresh.items) |id| {
+            if (st.models.fetchRemove(id)) |kv| sdl.SDL_ReleaseGPUBuffer(st.device, kv.value);
+            if (st.data_textures.fetchRemove(id)) |kv| sdl.SDL_ReleaseGPUTexture(st.device, kv.value);
+        }
+        st.fresh.clearRetainingCapacity();
+    }
+
     /// The pipeline for a draw's shader, blend and culling on the current target format, created on first use.
     pub fn pipeline(st: *State, d: *const c.gk_efk_draw) !*sdl.SDL_GPUGraphicsPipeline {
-        const key: u64 = @as(u64, d.shader) | @as(u64, d.blend) << 8 | @as(u64, d.cull) << 16 | @as(u64, st.format) << 32;
+        const key = pipelineKey(d, st.format);
         if (st.pipelines.get(key)) |p| return p;
+        const p = params(d);
         const s = spec(d.shader) orelse return error.UnsupportedShader;
         const vs = try st.module(s.vs);
         const fs = try st.module(s.ps);
@@ -230,18 +283,18 @@ pub const State = struct {
             offset += a.size;
         }
         const streams = [_]sdl.SDL_GPUVertexBufferDescription{.{ .slot = 0, .pitch = offset, .input_rate = sdl.SDL_GPU_VERTEXINPUTRATE_VERTEX }};
-        const color = [_]sdl.SDL_GPUColorTargetDescription{.{ .format = st.format, .blend_state = blendState(d.blend) }};
-        const p = sdl.SDL_CreateGPUGraphicsPipeline(st.device, &.{
+        const color = [_]sdl.SDL_GPUColorTargetDescription{.{ .format = st.format, .blend_state = blendState(p.blend) }};
+        const created = sdl.SDL_CreateGPUGraphicsPipeline(st.device, &.{
             .vertex_shader = vs,
             .fragment_shader = fs,
             .primitive_type = sdl.SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
             .rasterizer_state = .{
-                .cull_mode = switch (d.cull) {
+                .cull_mode = switch (p.cull) {
                     0 => sdl.SDL_GPU_CULLMODE_FRONT,
                     1 => sdl.SDL_GPU_CULLMODE_BACK,
                     else => sdl.SDL_GPU_CULLMODE_NONE,
                 },
-                .front_face = sdl.SDL_GPU_FRONTFACE_CLOCKWISE,
+                .front_face = if (p.ccw) sdl.SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE else sdl.SDL_GPU_FRONTFACE_CLOCKWISE,
                 .enable_depth_clip = true,
             },
             .vertex_input_state = .{
@@ -252,10 +305,10 @@ pub const State = struct {
             },
             .target_info = .{ .color_target_descriptions = &color, .num_color_targets = color.len },
         }) orelse return error.PipelineCreation;
-        errdefer sdl.SDL_ReleaseGPUGraphicsPipeline(st.device, p);
-        try st.pipelines.put(st.allocator, key, p);
+        errdefer sdl.SDL_ReleaseGPUGraphicsPipeline(st.device, created);
+        try st.pipelines.put(st.allocator, key, created);
         st.stats.pipelines += 1;
-        return p;
+        return created;
     }
 
     fn sampler(st: *const State, d: *const c.gk_efk_draw, i: usize) *sdl.SDL_GPUSampler {
@@ -290,6 +343,7 @@ pub const State = struct {
         st.stats.upload_bytes = 0;
         try st.ensureResources(manager, frame);
         var copy: ?*sdl.SDL_GPUCopyPass = null;
+        errdefer if (copy) |pass| sdl.SDL_EndGPUCopyPass(pass);
         if (vertices and frame.vertex_bytes != 0) {
             if (try st.stream.reserve(st.device, frame.vertex_bytes)) st.gpu_growths += 1;
             const raw = sdl.SDL_MapGPUTransferBuffer(st.device, st.stream.transfer, true) orelse return error.TransferMap;
@@ -314,8 +368,8 @@ pub const State = struct {
             }
         }
         if (copy) |pass| sdl.SDL_EndGPUCopyPass(pass);
+        copy = null;
         st.frame = frame.*;
-        st.cmd = cmd;
         st.stats.draws = frame.draw_count;
         st.stats.model_buffers = st.models.count();
         st.stats.growths = frame.growths + st.gpu_growths;
@@ -323,6 +377,7 @@ pub const State = struct {
 
     fn uploadModelBuffer(st: *State, copy: *sdl.SDL_GPUCopyPass, id: u64, data: *const anyopaque, bytes: u32, usage: u32) !void {
         try st.models.ensureUnusedCapacity(st.allocator, 1);
+        try st.fresh.ensureUnusedCapacity(st.allocator, 1);
         const buffer = sdl.SDL_CreateGPUBuffer(st.device, &.{ .usage = usage, .size = bytes }) orelse return error.BufferCreation;
         errdefer sdl.SDL_ReleaseGPUBuffer(st.device, buffer);
         const transfer = sdl.SDL_CreateGPUTransferBuffer(st.device, &.{ .usage = sdl.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = bytes }) orelse return error.TransferCreation;
@@ -332,6 +387,7 @@ pub const State = struct {
         sdl.SDL_UnmapGPUTransferBuffer(st.device, transfer);
         sdl.SDL_UploadToGPUBuffer(copy, &.{ .transfer_buffer = transfer }, &.{ .buffer = buffer, .size = bytes }, false);
         st.models.putAssumeCapacity(id, buffer);
+        st.fresh.appendAssumeCapacity(id);
         st.stats.upload_bytes += bytes;
     }
 
@@ -339,6 +395,7 @@ pub const State = struct {
     fn ensureBuffer(st: *State, copy: *?*sdl.SDL_GPUCopyPass, cmd: *sdl.SDL_GPUCommandBuffer, ref: c.gk_efk_buffer) !void {
         if (ref.bytes == 0 or st.models.contains(ref.id)) return;
         try st.models.ensureUnusedCapacity(st.allocator, 1);
+        try st.fresh.ensureUnusedCapacity(st.allocator, 1);
         const usage = sdl.SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ | sdl.SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE | sdl.SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ;
         const buffer = sdl.SDL_CreateGPUBuffer(st.device, &.{ .usage = usage, .size = ref.bytes }) orelse return error.BufferCreation;
         errdefer sdl.SDL_ReleaseGPUBuffer(st.device, buffer);
@@ -351,6 +408,7 @@ pub const State = struct {
         if (copy.* == null) copy.* = sdl.SDL_BeginGPUCopyPass(cmd);
         sdl.SDL_UploadToGPUBuffer(copy.*, &.{ .transfer_buffer = transfer }, &.{ .buffer = buffer, .size = ref.bytes }, false);
         st.models.putAssumeCapacity(ref.id, buffer);
+        st.fresh.appendAssumeCapacity(ref.id);
         st.stats.upload_bytes += ref.bytes;
     }
 
@@ -359,6 +417,7 @@ pub const State = struct {
         const bytes: u32 = ref.width * ref.height * ref.depth * 4;
         const data = ref.data orelse return;
         try st.data_textures.ensureUnusedCapacity(st.allocator, 1);
+        try st.fresh.ensureUnusedCapacity(st.allocator, 1);
         const texture = sdl.SDL_CreateGPUTexture(st.device, &.{
             .type = if (ref.dimension == 3) sdl.SDL_GPU_TEXTURETYPE_3D else sdl.SDL_GPU_TEXTURETYPE_2D,
             .format = rgba,
@@ -377,6 +436,7 @@ pub const State = struct {
         if (copy.* == null) copy.* = sdl.SDL_BeginGPUCopyPass(cmd);
         sdl.SDL_UploadToGPUTexture(copy.*, &.{ .transfer_buffer = transfer }, &.{ .texture = texture, .w = ref.width, .h = ref.height, .d = ref.depth }, false);
         st.data_textures.putAssumeCapacity(ref.id, texture);
+        st.fresh.appendAssumeCapacity(ref.id);
     }
 
     fn computeTexture(st: *const State, ref: c.gk_efk_texref) *sdl.SDL_GPUTexture {
@@ -389,26 +449,38 @@ pub const State = struct {
     }
 
     /// Runs the recorded GPU particle dispatches in compute passes on `cmd`: one pass for each run of the same shader
-    /// (clear, spawn, update), outside any render pass. SDL orders the passes' buffer accesses.
+    /// and read-write buffers (clear, spawn, update), outside any render pass. SDL orders the passes' buffer accesses.
     pub fn runCompute(st: *State, manager: *c.gk_efk_manager, cmd: *sdl.SDL_GPUCommandBuffer, frame: *const c.gk_efk_compute_frame) !void {
         st.stats.dispatches = frame.count;
         if (frame.count == 0) return;
         const ops = frame.ops[0..frame.count];
         var copy: ?*sdl.SDL_GPUCopyPass = null;
+        errdefer if (copy) |pass| sdl.SDL_EndGPUCopyPass(pass);
         _ = manager;
         for (ops) |*op| {
             for (op.storage) |buffer| try st.ensureBuffer(&copy, cmd, buffer);
             for (op.textures) |texture| try st.ensureDataTexture(&copy, cmd, texture);
         }
         if (copy) |pass| sdl.SDL_EndGPUCopyPass(pass);
+        copy = null;
 
         var first: usize = 0;
         while (first < ops.len) {
             var end = first + 1;
-            while (end < ops.len and ops[end].shader == ops[first].shader) end += 1;
+            while (end < ops.len and ops[end].shader == ops[first].shader and sameReadWrite(&ops[end], &ops[first])) end += 1;
             try st.runGroup(cmd, frame, ops[first..end]);
             first = end;
         }
+    }
+
+    /// A compute pass binds its read-write buffers once, so ops can share a pass only when theirs are the same.
+    fn sameReadWrite(a: *const c.gk_efk_dispatch, b: *const c.gk_efk_dispatch) bool {
+        for (a.storage, b.storage) |x, y| {
+            const xid: u64 = if (x.bytes != 0 and x.read_write != 0) x.id else 0;
+            const yid: u64 = if (y.bytes != 0 and y.read_write != 0) y.id else 0;
+            if (xid != yid) return false;
+        }
+        return true;
     }
 
     fn runGroup(st: *State, cmd: *sdl.SDL_GPUCommandBuffer, frame: *const c.gk_efk_compute_frame, ops: []const c.gk_efk_dispatch) !void {
@@ -434,6 +506,8 @@ pub const State = struct {
                     .sampler = st.samplers[@as(usize, ref.filter) * 3 + @min(ref.wrap, 2)].?,
                 };
             }
+            std.debug.assert(fitsUniforms(&op.uniform_size));
+            if (!fitsUniforms(&op.uniform_size)) continue;
             if (sampler_count != 0) sdl.SDL_BindGPUComputeSamplers(pass, 0, &samplers, sampler_count);
             var ro: [2]?*sdl.SDL_GPUBuffer = undefined;
             var ro_count: u32 = 0;
@@ -452,15 +526,17 @@ pub const State = struct {
 
     const compute_names = [c.GK_EFK_COMPUTE_SHADER_COUNT][]const u8{ "gpu_particles_clear_cs", "gpu_particles_spawn_cs", "gpu_particles_update_cs" };
 
-    /// Replays one layer of the last prepared frame. Returns the number of draws.
-    pub fn draw(st: *State, pass: *sdl.SDL_GPURenderPass, layer: u5) !u32 {
-        const cmd = st.cmd orelse return 0;
+    /// Replays one layer of the last prepared frame inside `pass`, which belongs to `cmd`. Returns the number of draws.
+    pub fn draw(st: *State, cmd: *sdl.SDL_GPUCommandBuffer, pass: *sdl.SDL_GPURenderPass, layer: u5) !u32 {
         const frame = &st.frame;
         var count: u32 = 0;
         var bound_pipeline: ?*sdl.SDL_GPUGraphicsPipeline = null;
         for (frame.draws[0..frame.draw_count]) |*d| {
             if (d.layer != layer) continue;
             const s = spec(d.shader) orelse continue;
+            const fits = if (d.shader == c.GK_EFK_SHADER_GPU_PARTICLES) fitsUniforms(&d.gpu_size) else fitsUniforms(&.{ d.vs_size, d.ps_size });
+            std.debug.assert(fits);
+            if (!fits) continue;
             const pipe = try st.pipeline(d);
             if (bound_pipeline != pipe) {
                 sdl.SDL_BindGPUGraphicsPipeline(pass, pipe);

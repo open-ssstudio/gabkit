@@ -42,7 +42,30 @@ namespace {
 namespace efk = Effekseer;
 
 constexpr int32_t kSquareMax = GK_EFK_SQUARE_MAX;
-constexpr int kModelInstances = 40; // the model shaders index mModel_Inst[40]
+// The model shaders index mModel_Inst[18]. SDL's Vulkan backend binds every uniform block with a 4096 byte range, and
+// the advanced model block holds 192 + 16 bytes per instance on top of 160 fixed, so 18 is the most that fits (Effekseer's
+// own 40 needs 8480 bytes). The shaders' array sizes were changed to match (scripts/efk-shaders.py); the model renderer
+// splits a draw into batches of this many instances.
+constexpr int kModelInstances = 18;
+constexpr size_t kMaxUniformBlock = 4096;
+static_assert(sizeof(EffekseerRenderer::ModelRendererVertexConstantBuffer<kModelInstances>) <= kMaxUniformBlock);
+static_assert(sizeof(EffekseerRenderer::ModelRendererAdvancedVertexConstantBuffer<kModelInstances>) <= kMaxUniformBlock);
+static_assert(sizeof(EffekseerRenderer::StandardRendererVertexBuffer) <= kMaxUniformBlock);
+static_assert(sizeof(EffekseerRenderer::PixelConstantBuffer) <= kMaxUniformBlock);
+static_assert(sizeof(EffekseerRenderer::PixelConstantBufferDistortion) <= kMaxUniformBlock);
+
+// Determinant of a row-major 4x4 matrix.
+float determinant(const float m[4][4]) {
+    auto minor3 = [&](int skip) {
+        int c[3], n = 0;
+        for (int i = 0; i < 4; ++i)
+            if (i != skip) c[n++] = i;
+        return m[1][c[0]] * (m[2][c[1]] * m[3][c[2]] - m[2][c[2]] * m[3][c[1]]) -
+               m[1][c[1]] * (m[2][c[0]] * m[3][c[2]] - m[2][c[2]] * m[3][c[0]]) +
+               m[1][c[2]] * (m[2][c[0]] * m[3][c[1]] - m[2][c[1]] * m[3][c[0]]);
+    };
+    return m[0][0] * minor3(0) - m[0][1] * minor3(1) + m[0][2] * minor3(2) - m[0][3] * minor3(3);
+}
 
 uint64_t next_id() { return next_resource_id(); }
 
@@ -345,6 +368,9 @@ public:
         SetProjectionMatrix(projection);
         efk::Manager::DrawParameter parameter;
         efk::Matrix44::Mul(parameter.ViewProjectionMatrix, view, projection);
+        // A camera whose view * projection has a positive determinant (the pixel camera: its negative projection height)
+        // mirrors the picture, so the winding Effekseer's culling assumes is reversed.
+        mirrored_ = determinant(parameter.ViewProjectionMatrix.Values) > 0.0f ? 1 : 0;
         parameter.CameraPosition = GetCameraPosition();
         parameter.CameraFrontDirection = GetCameraFrontDirection();
         parameter.ZNear = 0.0f;
@@ -591,8 +617,12 @@ private:
         const auto& state = render_state_->GetActiveState();
         draw.layer = layer_;
         draw.shader = current_shader_->id;
-        draw.blend = static_cast<uint32_t>(state.AlphaBlend);
-        draw.cull = static_cast<uint32_t>(state.CullingType);
+        // Effekseer can hand over values outside the enums (a CPU sprite of a GPU particle node records -1 for AlphaBlend).
+        const int blend = static_cast<int>(state.AlphaBlend);
+        const int cull = static_cast<int>(state.CullingType);
+        draw.blend = blend >= 0 && blend <= 4 ? static_cast<uint32_t>(blend) : 1;
+        draw.cull = cull >= 0 && cull <= 2 ? static_cast<uint32_t>(cull) : 2;
+        draw.mirrored = mirrored_;
         draw.instance_count = 1;
         draw.texture_count = static_cast<uint32_t>(texture_count_);
         for (int32_t i = 0; i < texture_count_; ++i) {
@@ -678,6 +708,7 @@ private:
     std::array<const Texture*, GK_EFK_TEXTURE_SLOTS> textures_{};
     int32_t texture_count_ = 0;
     uint32_t layer_ = 0;
+    uint32_t mirrored_ = 0;
     uint32_t growths_ = 0;
 public:
     bool gpu_log_flag = false;

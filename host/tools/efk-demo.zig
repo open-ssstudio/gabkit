@@ -21,6 +21,7 @@ const Spec = struct {
     y: f32,
     /// Effekseer layer; the frame draws 0 below the pillar and 1 above it.
     layer: u5,
+    /// Applied to most parameters only for effect format versions 8 and up (see `Effect.version`); older samples use `scale`.
     magnification: f32 = 1,
     scale: f32 = 1,
     /// Rotation around z in radians.
@@ -32,11 +33,11 @@ const Spec = struct {
 const specs = [_]Spec{
     .{ .file = "Laser01.efkefc", .x = 130, .y = 100, .layer = 0, .magnification = 10 },
     .{ .file = "square_b.efkefc", .x = 330, .y = 70, .layer = 0, .magnification = 4 },
-    .{ .file = "Simple_Ring_Shape1.efk", .x = 520, .y = 90, .layer = 0, .magnification = 60, .pitch = 1.5708 },
-    .{ .file = "Simple_Track1.efk", .x = 110, .y = 270, .layer = 0, .magnification = 20 },
-    .{ .file = "Simple_Ribbon_Parent.efk", .x = 280, .y = 270, .layer = 0, .magnification = 40 },
+    .{ .file = "Simple_Ring_Shape1.efk", .x = 520, .y = 90, .layer = 0, .scale = 20, .pitch = 1.5708 },
+    .{ .file = "Simple_Track1.efk", .x = 110, .y = 270, .layer = 0, .scale = 20 },
+    .{ .file = "Simple_Ribbon_Parent.efk", .x = 280, .y = 200, .layer = 0, .scale = 15, .pitch = 1.5708 },
     .{ .file = "block_simple.efk", .x = 420, .y = 250, .layer = 0, .magnification = 6 },
-    .{ .file = "block.efk", .x = 540, .y = 250, .layer = 0, .magnification = 6 },
+    .{ .file = "block.efk", .x = 540, .y = 250, .layer = 0, .scale = 20 },
     // GPU particles: compute shaders move them, a vertex shader reads the pool.
     .{ .file = "GpuParticles_sprite_simple.efkefc", .x = 470, .y = 170, .layer = 0, .magnification = 20 },
     .{ .file = "GpuParticles_trails_simple.efkefc", .x = 170, .y = 180, .layer = 0, .magnification = 20 },
@@ -120,6 +121,8 @@ const Demo = struct {
                 e.watch = efk.Watch.init(io, e.path);
             }
         }
+        // Before warm: the winding of culled pipelines follows the camera.
+        d.manager.setPixelCamera(arena_w, arena_h, 0, 0);
         var effects: [specs.len]efk.Effect = undefined;
         for (d.emitters[0..d.loaded], &effects) |e, *out| out.* = e.effect;
         try d.manager.warm(effects[0..d.loaded], .{});

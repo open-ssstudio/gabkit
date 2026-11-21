@@ -73,14 +73,18 @@ _ = try drawer.present(window, .{ .layers = &.{
   counts and updates but `prepare`, `draw`, `compute` and `externalLayer` return `error.NoRenderer`.
 - **`Layer.external`** (`gpu.ExternalLayer`, made by `Manager.externalLayer(n)`) draws the effects of one Effekseer layer
   (0..31, `Manager.setLayer`) at its place in the frame. The drawer calls `Manager.compute` and `Manager.prepare` once per
-  manager before its first render pass and `Manager.draw` where the layer sits, then restores its own pipeline, scissor,
-  buffers and uniforms. Games using other passes can call the three directly; see their doc comments.
+  manager on a command buffer of its own, submitted before it acquires the frame's (so a frame that cannot present, with
+  the swapchain lost or the window minimised, still leaves every upload and compute step done and nothing marked resident
+  that never ran), and `Manager.draw` where the layer sits, then restores its own pipeline, scissor, buffers and uniforms.
+  A frame that fails while preparing forgets the buffers it had just created, so the next frame uploads them again. Games
+  using other passes can call the three directly (`draw` takes the command buffer of the pass); see their doc comments.
 - **Dependent files:** textures, models and curves come through `FileLoader.read(context, path)` with the effect's relative
   path joined to `base_path`, only during `loadEffect` and `reloadEffect`. Textures are PNG (or JPEG, whatever
   `Drawer.loadImage` decodes) and get a mip chain unless the file name contains `_NoMip`, as in Effekseer.
 - **Errors:** `loadEffect` returns `BadEffect` for a blob the runtime cannot read, `InvalidArgument` for an empty one and
   `OutOfMemory`. `Manager.init` returns `ManagerUnavailable` when the pool or the GPU state cannot be created or the
-  allocator differs from the one a live manager or effect holds.
+  allocator differs from the one a live manager or effect holds. `Internal` means an unexpected C++ exception was caught
+  at the wrapper boundary.
 - **Threads:** one driving thread; the wrapper never starts Effekseer worker threads.
 - **Determinism:** each manager has its own random generator, so replays of the same calls match, GPU particles included.
 
@@ -90,18 +94,23 @@ SDL GPU uploads happen in a copy pass outside the render pass, while Effekseer w
 the renderer records and the host replays:
 
 1. `compute(cmd)`: Effekseer's GPU particle step (only for effects that use them) is recorded as dispatches and run in
-   compute passes: clear new emitters, spawn, update. Compute and render passes never nest.
+   compute passes: clear new emitters, spawn, update. Compute and render passes never nest. A pass binds its read-write
+   buffers once, so a run of ops with the same shader and the same buffers shares a pass. At most the last four updates'
+   steps run: a host that skips frames drops older ones and its particles lag instead of simulating a burst.
 2. `prepare(cmd, mask)`: Effekseer's `Draw` runs once per layer in the mask against `renderer.cpp`, which appends vertices
    to a growable CPU buffer and records a command for each batch (shader pair, blend, cull, uniform blocks, up to eight
    texture and sampler bindings, vertex and index ranges, instance count, layer). The vertices go to one GPU buffer in a
    copy pass. Model vertex and index buffers and GPU particle pools are uploaded once, the first time an id is seen.
-3. `draw(pass, layer)`: for each command of the layer: bind the pipeline, push the uniform blocks, bind textures, vertex
-   and index buffers, draw. Sprites, ribbons, rings and tracks are batches of quads through one 16-bit index buffer;
-   models are instanced draws (the shaders index `mModel_Inst[40]`); GPU particles are instanced draws whose vertex shader
-   reads the particle and trail storage buffers.
+3. `draw(cmd, pass, layer)`: for each command of the layer: bind the pipeline, push the uniform blocks, bind textures,
+   vertex and index buffers, draw. Sprites, ribbons, rings and tracks are batches of quads through one 16-bit index buffer;
+   models are instanced draws of at most 18 instances (the shaders index `mModel_Inst[18]`, so that the advanced block
+   stays within the 4096 bytes SDL's Vulkan backend binds; Effekseer's own 40 would not fit; no pushed block may exceed
+   that); GPU particles are instanced draws whose vertex shader reads the particle and trail storage buffers.
 
-Pipelines are keyed by shader pair, blend mode, culling and target format and created on first use. `Manager.warm(effects)`
-plays each effect aside (one handle, stepped with `UpdateHandle`, other effects untouched) and creates what it needs,
+Pipelines are keyed by shader pair, blend mode, culling, winding (below) and target format, each masked to its own bits,
+and created on first use. A blend or cull type outside Effekseer's enums (a CPU sprite of a GPU particle node records an
+AlphaBlend of -1) is recorded as the plain blend, or double sided. `Manager.warm(effects)`
+(set the camera first: the winding follows it) plays each effect aside (one handle, stepped with `UpdateHandle`, other effects untouched) and creates what it needs,
 including the pipelines of its GPU particle nodes. Warm for the swapchain format with `.format` (the drawer's own
 boot-frame warm also covers an external layer in the frame). Allocation: the recorder's buffers are reserved up front
 and only grow if a frame exceeds them (`stats().growths` counts it); GPU buffers, the pipeline cache and the sampler cache
@@ -109,7 +118,7 @@ allocate at warm-up. A warm frame allocates nothing in GabKit code. Effekseer al
 custom-allocator containers use the hooks behind `Options.allocator`, the rest uses global `new`.
 
 Measured by `zig build efk-demo -Deffekseer=true -- --check` (debug build, 11 effects, up to 905 live instances including GPU particles,
-640x360 target): 14 recorded draws per frame (17 max), 5 pipelines (none created after warm-up), 87 KB uploaded per
+640x360 target): 14 recorded draws per frame (18 max), 5 pipelines (none created after warm-up), 87 KB uploaded per
 frame, 2.9 compute dispatches per frame, GabKit allocation 0 bytes over 600 warm frames, Effekseer hooked allocation
 4.4 KB per frame (global `new` is not counted).
 
@@ -123,15 +132,26 @@ frame, 2.9 compute dispatches per frame, GabKit allocation 0 bytes over 600 warm
   billboards face the camera (+z); flat samples authored in the xz plane (rings, some ribbons) need `setRotation(h, pi/2, 0, 0)`.
 - **Scale:** `LoadOptions.magnification` multiplies the effect's positions, sizes and speeds. Effekseer's unit is
   arbitrary (the square sample is 15 units wide): pick pixels per unit, for example 4 for the 15-unit square (60 px) or
-  20 for the laser. Magnification is baked at load; `setScale` scales a playing instance.
+  20 for the laser. Magnification is baked at load; `setScale` scales a playing instance. **Old effect files:**
+  Effekseer scales a node's parameters by the load magnification only for format versions 8 and up (and files without a
+  version). In versions 2 to 7 only some follow it: in the samples a model node's size does, but a ring's, a track's and a
+  ribbon's do not (`Simple_Ring_Shape1.efk`, `Simple_Track1.efk`, `Simple_Ribbon_Parent.efk`), so those keep their authored
+  size whatever `magnification` says. `loadEffect` logs that once per load when `magnification != 1` and the file is older
+  than 8 (`Effect.version()` returns it); scale the playing instance with `setScale` or re-export the effect from a
+  current Effekseer editor.
 - **Blend and alpha:** the shaders output straight (not premultiplied) colour and the pipelines blend as Effekseer's
   reference Vulkan renderer: normal `src.rgb * src.a + dst.rgb * (1 - src.a)`, add `src.rgb * src.a + dst.rgb`, subtract
   reverse-subtract, multiply `dst.rgb * src.rgb`, opacity replaces; the target's alpha keeps the maximum. On an opaque
   target (the primary one) that is exact. Drawn into a transparent offscreen layer, normal and opacity effects leave
   premultiplied colour with coverage alpha and additive ones add colour and keep alpha, which is what the drawer's
   premultiplied sampling expects.
-- **Culling and winding:** culling follows the node (`Front`, `Back`, `Double`, mapped with clockwise front faces, checked on
-  a lit cube); sprites are normally double sided.
+- **Culling and winding:** culling follows the node (`Front`, `Back`, `Double`); sprites are normally double sided. Which
+  faces count as front depends on the camera: the recorder takes the sign of the determinant of view times projection
+  when it records, and treats clockwise faces as front when it is negative (an ordinary right-handed camera) and
+  counter-clockwise ones when it is positive. `setPixelCamera`'s negative projection height (it cancels the shaders' clip
+  y negation) is the positive case. The tests render a lit cube under both cameras with a light on the camera side and
+  one behind the cube, and the front faces must be the lit ones. Warm and play under the same camera, or the real draws
+  create the other winding's pipelines.
 - **Lighting:** lit shaders use one directional light: `Manager.setLight(direction_to_light, colour, ambient)`, colours
   0xRRGGBBAA. Defaults are Effekseer's.
 - **Texture sampling:** wrap (clamp, repeat, mirror) and filter (nearest, linear) per texture slot come from the effect; mips
@@ -229,7 +249,8 @@ All of these need `-Deffekseer=true`.
   counts, transforms, the file loader, the allocator contract, the unsupported feature flags, reload and the file watch.
 - `tests/efk_render.zig` (lavapipe or any Vulkan/Metal device, skipped without one): placement and y direction, layer order
   against sprite layers, additive versus opaque blending (rendering on black and on grey), textured draws, lit instanced
-  models, reload, GPU particle sprites, trails and meshes, reproducible runs, the capability-off path and zero allocation
+  models, culling under both camera handedness, every blend mode's pixels (opacity, normal, add, subtract, multiply),
+  pipeline keys, the frame-failure recovery, reload keeping its magnification, GPU particle sprites, trails and meshes, reproducible runs, the capability-off path and zero allocation
   and pipeline growth in warm frames.
 - `zig build efk-demo -Deffekseer=true` (`--check`, `--shot FILE.png [--at S]`, `--video FILE.mp4 --seconds S`, `--only EFFECT`,
   `--watch DIR`) draws a ground, effects layer 0, a translucent pillar and effects layer 1. The effects are Effekseer's

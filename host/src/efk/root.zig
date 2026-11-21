@@ -7,9 +7,12 @@ const builtin = @import("builtin");
 const host = @import("../../root.zig");
 const sdl = host.sdl;
 const c = @import("efk_c");
-const render = @import("render.zig");
+/// The SDL GPU half; public for the tests.
+pub const render = @import("render.zig");
 
 pub const RenderStats = render.Stats;
+/// The key of a draw's pipeline on a target format; exposed so tests can check that no two pipelines share one.
+pub const pipelineKey = render.pipelineKey;
 
 /// Dev hot reload helper (desktop only): see `Watch.poll` and `Manager.reloadEffect`.
 pub const Watch = if (builtin.abi.isAndroid() or builtin.os.tag == .ios) void else @import("watch.zig").Watch;
@@ -22,7 +25,8 @@ pub const Unsupported = packed struct(u32) {
     material: bool = false,
     /// Depth fade: there is no depth buffer, so the particles do not fade.
     soft_particles: bool = false,
-    /// GPU particles: `Manager.compute` is not implemented.
+    /// GPU particle nodes, in a manager that does not run them (no drawer, `Options.gpu_particles` off or a device without
+    /// compute workgroups of 256 threads).
     gpu_particles: bool = false,
     /// The effect has sounds; the host plays none.
     sound: bool = false,
@@ -57,8 +61,8 @@ pub const Error = error{
     BadEffect,
     /// The instance pool could not be created, or another manager already installed a different allocator.
     ManagerUnavailable,
-    /// GPU particles.
-    NotImplemented,
+    /// An unexpected exception inside Effekseer or the recorder.
+    Internal,
     /// `prepare`, `draw` and `warm` need `Options.drawer`.
     NoRenderer,
 };
@@ -111,6 +115,13 @@ pub const Effect = struct {
     /// GPU particles and soft particles are skipped or approximated at draw time; this tells you before you play it.
     pub fn unsupported(self: Effect) Unsupported {
         return @bitCast(c.gk_efk_effect_unsupported(self.ptr));
+    }
+
+    /// The effect file's format version. Effekseer applies `LoadOptions.magnification` to a node's parameters only from
+    /// version 8 (a few, like a model's size, follow it earlier); for older files scale the playing instance with
+    /// `Manager.setScale` or re-export the effect from a current editor.
+    pub fn version(self: Effect) i32 {
+        return c.gk_efk_effect_version(self.ptr);
     }
 
     /// The name stored in the effect file, possibly empty. Valid until the effect is reloaded or released.
@@ -241,6 +252,8 @@ pub const Manager = struct {
         try check(status);
         allocator_refs += 1;
         const effect: Effect = .{ .ptr = out.? };
+        if (options.magnification != 1 and effect.version() < 8)
+            sdl.SDL_Log("Effekseer: effect '%s' is format version %d, where the load magnification only scales some parameters; use Manager.setScale or re-export it", @as([*:0]const u8, c.gk_efk_effect_name(effect.ptr)), effect.version());
         if (builtin.mode == .debug and effect.unsupported().any())
             sdl.SDL_Log("Effekseer: effect '%s' uses features that are not drawn: %s", @as([*:0]const u8, c.gk_efk_effect_name(effect.ptr)), unsupportedText(effect).ptr);
         return effect;
@@ -355,7 +368,9 @@ pub const Manager = struct {
 
     /// Runs the compute step of GPU particle emitters for every `update` since the last call, in compute passes on `cmd`:
     /// clear new emitters, spawn, update. Call it outside any render pass, before `prepare`; the drawer does for a frame's
-    /// effects layers. Does nothing when GPU particles are unsupported or nothing was updated.
+    /// effects layers. Does nothing when GPU particles are unsupported or nothing was updated. It runs at most the last
+    /// four updates' steps: a host that skips frames drops older ones and its particles lag, rather than simulating an
+    /// unbounded burst. The steps are consumed when recorded, so if this or the submit then fails they are not retried.
     pub fn compute(self: Manager, cmd: *sdl.SDL_GPUCommandBuffer) !void {
         const state = self.state orelse return error.NoRenderer;
         if (!state.gpu_particles) return;
@@ -380,12 +395,12 @@ pub const Manager = struct {
         try state.upload(self.ptr, cmd, &frame, true);
     }
 
-    /// Replays one layer of the last `prepare` inside `pass` (a pass on the same command buffer) and returns the number
+    /// Replays one layer of the last `prepare` inside `pass` (a render pass of `cmd`) and returns the number
     /// of draws. The pass must target `setTargetFormat`'s format. It binds its own pipelines, buffers, uniforms and
     /// samplers and leaves them bound: rebind what you need afterwards.
-    pub fn draw(self: Manager, pass: *sdl.SDL_GPURenderPass, layer: u5) !u32 {
+    pub fn draw(self: Manager, cmd: *sdl.SDL_GPUCommandBuffer, pass: *sdl.SDL_GPURenderPass, layer: u5) !u32 {
         const state = self.state orelse return error.NoRenderer;
-        return state.draw(pass, layer);
+        return state.draw(cmd, pass, layer);
     }
 
     /// The `gpu.Layer.external` payload that draws this manager's effects set to Effekseer layer `layer` (0..31, see
@@ -397,7 +412,7 @@ pub const Manager = struct {
         return .{ .owner = state, .layer = layer, .vtable = &external_vtable };
     }
 
-    const external_vtable: host.gpu.ExternalLayer.VTable = .{ .prepare = externalPrepare, .draw = externalDraw };
+    const external_vtable: host.gpu.ExternalLayer.VTable = .{ .prepare = externalPrepare, .finish = externalFinish, .draw = externalDraw };
 
     fn externalPrepare(owner: *anyopaque, cmd: *sdl.SDL_GPUCommandBuffer, layer_mask: u32) anyerror!void {
         const state: *render.State = @ptrCast(@alignCast(owner));
@@ -406,10 +421,15 @@ pub const Manager = struct {
         try manager.prepare(cmd, layer_mask);
     }
 
-    fn externalDraw(owner: *anyopaque, pass: *sdl.SDL_GPURenderPass, layer: u5, target_format: sdl.SDL_GPUTextureFormat) anyerror!u32 {
+    fn externalFinish(owner: *anyopaque, submitted: bool) void {
+        const state: *render.State = @ptrCast(@alignCast(owner));
+        if (submitted) state.fresh.clearRetainingCapacity() else state.discardUploads();
+    }
+
+    fn externalDraw(owner: *anyopaque, cmd: *sdl.SDL_GPUCommandBuffer, pass: *sdl.SDL_GPURenderPass, layer: u5, target_format: sdl.SDL_GPUTextureFormat) anyerror!u32 {
         const state: *render.State = @ptrCast(@alignCast(owner));
         state.format = target_format;
-        return state.draw(pass, layer);
+        return state.draw(cmd, pass, layer);
     }
 
     pub const WarmOptions = struct {
@@ -421,12 +441,19 @@ pub const Manager = struct {
 
     /// Creates the pipelines and model buffers `effects` need by playing each one aside and stepping it through its
     /// first `frames`, so the first real draw does not hitch. Other playing effects are not advanced or drawn.
-    /// Effects that start drawing something new after `frames` still create a pipeline on first use.
+    /// Effects that start drawing something new after `frames` still create a pipeline on first use. Set the camera
+    /// (`setPixelCamera`, `setCamera`) and the target format first: a pipeline's front-face winding follows the camera, so
+    /// warming under another camera leaves the real draws to create theirs.
     pub fn warm(self: Manager, effects: []const Effect, options: WarmOptions) !void {
         const state = self.state orelse return error.NoRenderer;
         if (options.format) |format| state.format = format;
+        state.fresh.clearRetainingCapacity();
         const cmd = sdl.SDL_AcquireGPUCommandBuffer(state.device) orelse return error.GpuCommand;
-        errdefer _ = sdl.SDL_CancelGPUCommandBuffer(cmd);
+        var submitted = false;
+        errdefer if (!submitted) {
+            state.discardUploads();
+            _ = sdl.SDL_CancelGPUCommandBuffer(cmd);
+        };
         for (effects) |effect| {
             try self.warmGpuParticles(state, effect);
             const handle = self.play(effect, 0, 0, 0);
@@ -441,7 +468,12 @@ pub const Manager = struct {
                 try state.upload(self.ptr, cmd, &frame, false);
             }
         }
-        if (!sdl.SDL_SubmitGPUCommandBuffer(cmd)) return error.GpuSubmit;
+        submitted = true;
+        if (!sdl.SDL_SubmitGPUCommandBuffer(cmd)) {
+            state.discardUploads();
+            return error.GpuSubmit;
+        }
+        state.fresh.clearRetainingCapacity();
     }
 
     /// GPU particle render pipelines the effects will need (their blend types), made by `warm` too.
@@ -490,8 +522,8 @@ fn check(status: c.gk_efk_status) Error!void {
         c.GK_EFK_INVALID_ARGUMENT => error.InvalidArgument,
         c.GK_EFK_OUT_OF_MEMORY => error.OutOfMemory,
         c.GK_EFK_BAD_EFFECT => error.BadEffect,
-        c.GK_EFK_NOT_IMPLEMENTED => error.NotImplemented,
         c.GK_EFK_NO_RENDERER => error.NoRenderer,
+        c.GK_EFK_INTERNAL => error.Internal,
         else => unreachable,
     };
 }

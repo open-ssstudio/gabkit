@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 486fe7e5f660b4d838f37364f4809b192188566b2c96c2f5b55fcfe7e2353f91
+// GabKit source SHA-256: 5ac78579f5f2b285bfadc32fc4f54a10fe2972b861390bd97a7218500b839f2c
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -32,9 +32,9 @@ struct VS_Output
 struct VS_ConstantBuffer
 {
     float4x4 mCameraProj;
-    float4x4 mModel_Inst[40];
-    float4 fUV[40];
-    float4 fModelColor[40];
+    float4x4 mModel_Inst[18];
+    float4 fUV[18];
+    float4 fModelColor[18];
     float4 fLightDirection;
     float4 fLightColor;
     float4 fLightAmbient;

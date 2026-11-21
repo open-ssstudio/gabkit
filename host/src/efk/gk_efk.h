@@ -3,7 +3,7 @@
 //
 // The manager (load, play, transform, update, counts) works headless. With `gk_efk_options.gpu` set it also owns a
 // recording renderer (renderer.cpp): `gk_efk_record` runs Effekseer's draw and returns the vertices and draw commands
-// for the host to upload and replay. GPU particles (`gk_efk_compute`) are not implemented. All calls are
+// for the host to upload and replay. GPU particles run through `gk_efk_record_compute`. All calls are
 // single-threaded and not reentrant; call them from one thread (the host's update thread).
 #ifndef GK_EFK_H
 #define GK_EFK_H
@@ -33,8 +33,8 @@ typedef enum gk_efk_status {
     GK_EFK_INVALID_ARGUMENT = 1,
     GK_EFK_OUT_OF_MEMORY = 2,
     GK_EFK_BAD_EFFECT = 3, // not a valid effect file, or a version this runtime cannot read
-    GK_EFK_NOT_IMPLEMENTED = 4, // gk_efk_compute
     GK_EFK_NO_RENDERER = 5, // the manager was created without options.gpu
+    GK_EFK_INTERNAL = 6, // an unexpected C++ exception inside Effekseer or the recorder
 } gk_efk_status;
 
 // Allocation hooks for Effekseer's custom-allocator containers and its instance globals. The rest of Effekseer
@@ -105,12 +105,14 @@ typedef enum gk_efk_unsupported {
     GK_EFK_UNSUPPORTED_DISTORTION = 1u << 0, // back distortion and refraction: needs a copy of the target
     GK_EFK_UNSUPPORTED_MATERIAL = 1u << 1, // custom node material files (.efkmat)
     GK_EFK_UNSUPPORTED_SOFT_PARTICLES = 1u << 2, // depth fade: there is no depth buffer, the fade is off
-    GK_EFK_UNSUPPORTED_GPU_PARTICLES = 1u << 3, // gk_efk_compute is not implemented
+    GK_EFK_UNSUPPORTED_GPU_PARTICLES = 1u << 3, // GPU particle nodes, and the manager does not run them
     GK_EFK_UNSUPPORTED_SOUND = 1u << 4, // the effect has sounds: the host plays none
 } gk_efk_unsupported;
 uint32_t gk_efk_effect_unsupported(const gk_efk_effect* effect) GK_EFK_NOEXCEPT;
 // The effect's name from its file, UTF-8, possibly empty. Valid until the effect is reloaded or released.
 const char* gk_efk_effect_name(const gk_efk_effect* effect) GK_EFK_NOEXCEPT;
+// The effect file format version. Effekseer applies the load magnification only from version 8.
+int32_t gk_efk_effect_version(const gk_efk_effect* effect) GK_EFK_NOEXCEPT;
 
 // Starts an effect at a position. GK_EFK_INVALID_HANDLE only for a NULL effect: when the instance pool is full the
 // handle is valid but spawns nothing.
@@ -145,9 +147,6 @@ int32_t gk_efk_total_instance_count(gk_efk_manager* manager) GK_EFK_NOEXCEPT;
 
 // Light for the lit shaders. `direction` points toward the light; colors are RGBA8.
 void gk_efk_set_light(gk_efk_manager* manager, const float direction[3], uint32_t color_rgba, uint32_t ambient_rgba) GK_EFK_NOEXCEPT;
-
-// GPU particles: not implemented.
-gk_efk_status gk_efk_compute(gk_efk_manager* manager) GK_EFK_NOEXCEPT;
 
 // Shader pairs, in Effekseer's names. The host maps each to a vertex and fragment shader and a vertex layout.
 typedef enum gk_efk_shader {
@@ -203,8 +202,11 @@ typedef struct gk_efk_texref {
 typedef struct gk_efk_draw {
     uint32_t layer;
     uint32_t shader; // gk_efk_shader
-    uint32_t blend; // Effekseer AlphaBlendType: 0 opacity, 1 blend, 2 add, 3 sub, 4 mul
+    uint32_t blend; // Effekseer AlphaBlendType: 0 opacity, 1 blend, 2 add, 3 sub, 4 mul; anything else is recorded as 1
     uint32_t cull; // CullingType: 0 front, 1 back, 2 double
+    // 1 when the camera (view * projection) has a positive determinant, which flips the winding Effekseer's culling
+    // assumes: the host then treats counter-clockwise faces as front faces. Irrelevant for cull 2.
+    uint32_t mirrored;
     uint32_t model; // 0: quads from the frame's vertex stream, 1: a model's own buffers
     uint32_t vertex_stride;
     uint32_t vertex_offset; // sprites: byte offset of the first vertex in gk_efk_frame.vertices

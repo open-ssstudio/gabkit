@@ -797,7 +797,10 @@ zig build shot -- <resss02.uib> Forge 1080 2160 forge.png <font-asset-root> --as
 SPIR-V and MSL, and Effekseer's MIT `LICENSE`. They derive from Effekseer 1808 (commit
 `b5700082b49bc5f919610880dafddc90211a9a4e`): its Vulkan GLSL in `Dev/Cpp/EffekseerRendererVulkan/.../Shader`,
 itself generated from the HLSL. `scripts/efk-shaders.py` rewrites only the `set`/`binding` qualifiers to SDL's
-layout and keeps binding indices:
+layout and keeps binding indices, with one change to the sources: the six model vertex shaders declare their instance
+arrays as `[18]`, not Effekseer's `[40]`. SDL's Vulkan backend binds every uniform block with a 4096 byte range, and the
+advanced model block (160 bytes plus 208 per instance) is 8480 bytes at 40 instances but 3904 at 18. The recorder batches
+model draws by the same 18 (`kModelInstances` in `src/efk/renderer.cpp`, asserted to fit at compile time):
 
 | Stage | Uniforms | Samplers | Storage buffers |
 |---|---|---|---|
@@ -813,7 +816,7 @@ the sources and lists, per shader, the embedded SPIR-V and MSL, entry points (`m
 compiles a variant whose storage buffers move behind the uniform buffers (`[[buffer(U + n)]]`, read-only before
 read-write); the variant is not committed.
 
-`tests/efk_shaders.zig` proves three things. It parses each SPIR-V module's descriptor sets and bindings and each
+`tests/efk_shaders.zig` proves four things. Every vertex shader's uniform blocks, summed from the GLSL declarations, fit 4096 bytes. It parses each SPIR-V module's descriptor sets and bindings and each
 MSL's `[[buffer]]`, `[[texture]]` and `[[sampler]]` indices, and compares them with the table and SDL's rules (MSL
 storage buffers follow the uniforms, read-only before read-write). On the host's Vulkan device it creates all 20
 graphics shader modules and 3 compute pipelines, plus 13 graphics pipelines, one per vertex and fragment pair as
