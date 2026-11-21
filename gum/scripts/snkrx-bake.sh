@@ -4,7 +4,8 @@
 # --out DIR (or SNKRX_OUT) exports the bakes, their .deps files and referenced FontCache PNGs.
 # --cs-namespace NS (or SNKRX_CS_NAMESPACE) also exports typed C# bindings for each named root.
 # Env:   SNKRX_SRC  snkrx's `src` folder (default ~/ws/snkrx-inspr/src)
-#        RESSS_REPO resss02 checkout whose tools/gum.sh runs gumcli (default ~/ws/idle-001)
+#        GUMCLI     (required) an executable that behaves like `gumcli` 2026.10.1.1, e.g. the one
+#                   `dotnet tool install --tool-path DIR gumcli --version 2026.10.1.1` puts in DIR (resss02 no longer provides one)
 #        SNKRX_TEXT_SCALES  space-separated text scales k (e.g. "2 3"): also generates the FontCache pages at
 #                   FontSize * k and bakes them in (`gum-bake --text-scale k`), so `Tree.setTextScale(k)` draws text from
 #                   pages rasterized at k times the size (Gum's font oversampling). Default: none. A product that is not a whole
@@ -35,11 +36,12 @@ set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"        # gum/
 src="${SNKRX_SRC:-$HOME/ws/snkrx-inspr/src}"
-repo="${RESSS_REPO:-$HOME/ws/idle-001}"
+gumcli="${GUMCLI:-}"
 art="$here/artifacts"
 mirror="$art/snkrx-gum"
 bake="$here/zig-out/bin/gum-bake"
 [ -x "$bake" ] || { echo "build first: (cd $here && zig build -Doptimize=ReleaseSafe)" >&2; exit 2; }
+[ -x "$gumcli" ] || { echo "GUMCLI must name an executable gumcli (got '$gumcli')" >&2; exit 2; }
 [ -f "$src/Snapback.Game/Gum/Snapback.gumx" ] || { echo "no Snapback.gumx under $src" >&2; exit 2; }
 export_dir="${SNKRX_OUT:-}"
 cs_namespace="${SNKRX_CS_NAMESPACE:-}"
@@ -79,9 +81,8 @@ if [ -n "$export_dir" ]; then
   fonts="$scratch/fonts"
   output="$export_dir"
 fi
-(cd "$repo" && tools/dotnet.sh tool restore >/dev/null)
 gum_fonts() {
-  XDG_DATA_HOME="$fonts" GUM_TOOLS_RESTORED=1 "$repo/tools/gum.sh" fonts "$1"
+  env -u DISPLAY -u WAYLAND_DISPLAY XDG_DATA_HOME="$fonts" "$gumcli" fonts "$1"
 }
 proj="$mirror/Snapback.Game/Gum"
 

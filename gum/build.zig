@@ -117,6 +117,7 @@ pub fn build(b: *std.Build) void {
     test_all.dependOn(&render_test.step);
 
     // `-Dgum-project=PATH/Resss02.gumx`: bake, render every screen and diff against tests/ref (render/conformance_test.zig).
+    // resss02's Gum project was removed in U4b; the option takes one from resss02 history (tests/README.md).
     const conformance = b.addRunArtifact(b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("render/conformance_test.zig"),
@@ -131,7 +132,7 @@ pub fn build(b: *std.Build) void {
     }));
     conformance.setCwd(b.path("."));
     conformance.has_side_effects = true; // reads references, the project and textures at run time: never cache
-    b.step("test-gum", "Render the resss02 screens and diff them against Gum's references (needs -Dgum-project)").dependOn(&conformance.step);
+    b.step("test-gum", "Render the resss02 screens and diff them against Gum's references (needs -Dgum-project: resss02's project is from its history)").dependOn(&conformance.step);
     test_all.dependOn(&conformance.step);
 
     const shot = b.addExecutable(.{

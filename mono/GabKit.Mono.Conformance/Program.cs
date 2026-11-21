@@ -17,7 +17,7 @@ sealed class Options
     public string Repo = FindRepo();
     public string Tools = "";
     public string OutDir = "";
-    public string ProjectDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "ws/idle-001/ui");
+    public string ProjectDir = "";
     public string Gumx = "Resss02.gumx";
     public string? Bin;
     public int CanvasW, CanvasH;
@@ -111,6 +111,9 @@ sealed class Options
         if (o.Screens.Count == 0)
         {
             // The resss02 screens the Zig conformance test compares, at its reference size (render/conformance_test.zig).
+            // resss02's Gum project was removed in U4b: it must come from resss02 history through --gum-project.
+            if (o.ProjectDir.Length == 0)
+                throw new ArgumentException("pass --gum-project DIR (with --gumx NAME.gumx and --screen Name:WxH[:ref.png]); the former default, resss02's Gum project, was removed in U4b");
             foreach (var n in new[] { "Forge", "Shop" })
                 o.Screens.Add(new Screen(n, 1080, 2160, Path.Combine(o.Repo, "gum/tests/ref", n + ".png")));
             if (o.CanvasW == 0) (o.CanvasW, o.CanvasH) = (1080, 2160);

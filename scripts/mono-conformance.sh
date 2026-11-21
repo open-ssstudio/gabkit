@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
-# Builds libgabkit, the bindings and the Gum tools, then runs the GabKit.Mono conformance app against resss02's Gum project:
-# default = Forge and Shop pixel-identical to Gum's own renders (tolerance 0); --bench = per-frame CPU and allocation of
-# GabKit.Mono vs Gum.MonoGame. With no other args, also runs the snkrx Home screen when gum/artifacts/snkrx/Home.bin exists. Other args pass to the app (see Program.cs), e.g. --gum-project DIR --bin Home.bin --screen Home:540x960:ref.png.
-# Same SDK and state layout as scripts/csharp-smoke.sh (repo-local .NET from the resss02 checkout, NuGet under artifacts/).
+# Builds libgabkit, the bindings and the Gum tools, then runs the GabKit.Mono conformance app: pixel-identical to Gum's own
+# renders (tolerance 0), or with --bench the per-frame CPU and allocation of GabKit.Mono vs Gum.MonoGame. With no args it runs
+# the snkrx Home cases when gum/artifacts/snkrx/Home.bin exists (gum/scripts/snkrx-bake.sh, snkrx-proof.sh). Other args pass to the
+# app (see Program.cs), e.g. --gum-project DIR --gumx Name.gumx --bin Home.bin --screen Home:540x960:ref.png. resss02's Gum
+# project (the former default, with gum/tests/ref) was removed in U4b, so the resss02 Forge/Shop cases need that project from
+# resss02 history passed with --gum-project (gum/tests/README.md).
+# DOTNET_DIR (required) and the state layout are the same as in scripts/csharp-smoke.sh.
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
 zig="${ZIG:-$HOME/.local/bin/zig}"
-dn="${DOTNET_DIR:-$HOME/ws/idle-001/artifacts/dotnet}"
-[[ -x "$dn/dotnet" ]] || { echo "missing .NET SDK at $dn (set DOTNET_DIR)" >&2; exit 2; }
+dn="${DOTNET_DIR:-}"
+[[ -n "$dn" && -x "$dn/dotnet" ]] || { echo "DOTNET_DIR must name a .NET SDK directory containing 'dotnet' (got '${dn}')" >&2; exit 2; }
 
 "$zig" build abi bindings -Doptimize=ReleaseSafe # what ships (cross builds are ReleaseSafe); Debug made the bench ~15x slower
 (cd gum && "$zig" build -Doptimize=ReleaseSafe)
@@ -23,7 +26,8 @@ proj=mono/GabKit.Mono.Conformance/GabKit.Mono.Conformance.csproj
 app=(env "DOTNET_ROOT=$dn" "$dn/dotnet" "$root/artifacts/mono/bin/GabKit.Mono.Conformance/Release/net11.0/GabKit.Mono.Conformance.dll" --repo "$root")
 
 status=0
-"${app[@]}" "$@" || status=1
+# the resss02 default screens are gone: the first run needs explicit args (a project and screens)
+if [[ $# -gt 0 ]]; then "${app[@]}" "$@" || status=1; fi
 
 # The snkrx Home screen (Linear filter, 270x480) when its bake and Gum's reference exist (gum/scripts/snkrx-bake.sh, snkrx-proof.sh).
 snk=gum/artifacts/snkrx-gum/Snapback.Game/Gum

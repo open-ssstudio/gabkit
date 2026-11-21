@@ -1,13 +1,20 @@
 #!/usr/bin/env bash
-# Reference screenshots from Gum's own renderer (gumcli, MonoGame backend) for every screen of the resss02 project.
-# Usage: gum/render/ref-shots.sh [Screen ...]        (default: all; names as in ui/Screens, e.g. Forge Gallery/Panel)
-# Env:   RESSS_REPO (default ~/ws/idle-001)   OUT (default ~/ws/gabkit/artifacts/gum/ref)
-# Writes only into $OUT (here) and the repo's git-ignored artifacts/ (gumcli's tool cache); nothing else in the repo.
-# Heights match resss02 tools/gumkit (`galleries()`, Forge, Shop, in canvas units); width is 1080, background 1C1520, as
-# `zig build gumkit -- --shots`.
+# Reference screenshots from Gum's own renderer (gumcli, MonoGame backend) for the screens of the resss02 Gum project.
+# resss02's Gum project was removed in U4b: there is no default. Take it from resss02 history (the commit before the U4b
+# unit D removal) and pass it explicitly. Heights are those resss02 tools/gumkit used for its screens in canvas units.
+# Usage: GUM_PROJECT=/path/Resss02.gumx GUMCLI=/path/gumcli gum/render/ref-shots.sh [Screen ...]
+#        (default: all; names as in the project's Screens folder, e.g. Forge Gallery/Panel)
+# Env:   GUM_PROJECT (required) the .gumx to render; its folder holds Screens/, Components/, Kit/, FontCache/
+#        GUMCLI      (required) an executable that behaves like `gumcli` 2026.10.1.1, e.g. the one
+#                    `dotnet tool install --tool-path DIR gumcli --version 2026.10.1.1` puts in DIR
+#        OUT         output folder (default ~/ws/gabkit/artifacts/gum/ref)
+# Width is 1080, background 1C1520. Writes only into $OUT.
 set -euo pipefail
 
-repo="${RESSS_REPO:-$HOME/ws/idle-001}"
+project="${GUM_PROJECT:-}"
+gumcli="${GUMCLI:-}"
+[ -f "$project" ] || { echo "GUM_PROJECT must name an existing .gumx (got '$project'); resss02's was removed in U4b" >&2; exit 2; }
+[ -x "$gumcli" ] || { echo "GUMCLI must name an executable gumcli (got '$gumcli')" >&2; exit 2; }
 out="${OUT:-$HOME/ws/gabkit/artifacts/gum/ref}"
 
 declare -A heights=(
@@ -21,9 +28,6 @@ if [ "$#" -gt 0 ]; then names=("$@"); else names=(Forge Shop "${!heights[@]}"); 
 mapfile -t names < <(printf '%s\n' "${names[@]}" | awk '!seen[$0]++')
 
 mkdir -p "$out"
-cd "$repo"
-tools/dotnet.sh tool restore >/dev/null
-export GUM_TOOLS_RESTORED=1
 for name in "${names[@]}"; do
   h="${heights[$name]:-}"
   [ -n "$h" ] || { echo "unknown screen: $name" >&2; exit 2; }
@@ -31,7 +35,8 @@ for name in "${names[@]}"; do
   # gumcli 2026.10.1.1 writes the PNG and then hangs instead of exiting (seen on this machine), so run it in its own
   # process group, wait until the PNG exists and its size stops changing, then kill the group.
   rm -f "$png"
-  setsid tools/gum.sh screenshot ui/Resss02.gumx "$name" --output "$png" --width 1080 --height "$h" \
+  # no display: gumcli exits after the screenshot only when it cannot reach one
+  setsid env -u DISPLAY -u WAYLAND_DISPLAY "$gumcli" screenshot "$project" "$name" --output "$png" --width 1080 --height "$h" \
     --background 1C1520 >/dev/null 2>&1 &
   pid=$!
   last=-1 ok=0

@@ -13,6 +13,7 @@ const H = 96;
 const bg: draw.Color = .{ .r = 0x1C, .g = 0x15, .b = 0x20, .a = 255 };
 const white = scene.white;
 const tex_dir = "artifacts/test-tex";
+// resss02's removed Gum project (U4b): the glyph case runs only when a checkout from its history is here
 const resss_ui = "../../idle-001/ui";
 
 const red = [4]u8{ 255, 0, 0, 255 };
@@ -195,7 +196,7 @@ test "raylib renderer" {
     }
 
     // ── tinted glyph quads from a real BMFont page ──
-    if (rl.DirectoryExists(resss_ui)) {
+    if (rl.DirectoryExists(resss_ui ++ "/FontCache")) {
         var frend = try r.Renderer.init(std.testing.allocator, resss_ui, .{});
         defer frend.deinit();
         const font = try scene.BmFont.parse(arena, try scene.readFile(arena, resss_ui ++ "/" ++ scene.demo_font_fnt));

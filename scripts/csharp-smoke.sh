@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 # Builds libgabkit and the bindings, then runs the C# smoke test against them with the repo-local .NET SDK.
-# The SDK is the one bootstrapped in the resss02 repo (override with DOTNET_DIR); all CLI and NuGet state lives
-# in gitignored artifacts/. Usage: scripts/csharp-smoke.sh [zig build args, e.g. -Doptimize=ReleaseSafe]
+# DOTNET_DIR (required) is a .NET SDK 11.0+ directory that contains `dotnet` (resss02 used to provide one; it no longer
+# does); all CLI and NuGet state lives in gitignored artifacts/.
+# Usage: DOTNET_DIR=/path/to/dotnet scripts/csharp-smoke.sh [zig build args, e.g. -Doptimize=ReleaseSafe]
 #
 # The target framework is the single `GabKitTargetFramework` property in tests/csharp/GabKitSmoke.csproj (net11.0).
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
 zig="${ZIG:-$HOME/.local/bin/zig}"
-dn="${DOTNET_DIR:-$HOME/ws/idle-001/artifacts/dotnet}"
-[[ -x "$dn/dotnet" ]] || { echo "missing .NET SDK at $dn (set DOTNET_DIR)" >&2; exit 2; }
+dn="${DOTNET_DIR:-}"
+[[ -n "$dn" && -x "$dn/dotnet" ]] || { echo "DOTNET_DIR must name a .NET SDK directory containing 'dotnet' (got '${dn}')" >&2; exit 2; }
 
 "$zig" build abi "$@"
 "$zig" build bindings "$@"

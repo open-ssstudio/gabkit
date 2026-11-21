@@ -174,7 +174,7 @@ pub fn parseJson(arena: std.mem.Allocator, text: []const u8) JsonError!draw.Comm
 pub const demo_font_fnt = "FontCache/Font14AlegreyaSans-Black_ttf.fnt";
 
 /// Hand-built scene over resss02's `ui/` directory: iron frame (9-slice, two border scales), a stretched sprite,
-/// a scissored child, tinted glyph quads. Canvas 540x300. Needs `project_dir` = resss02 `ui/`.
+/// a scissored child, tinted glyph quads. Canvas 540x300. Needs `project_dir` = the `ui/` of resss02's removed Gum project (from its history).
 pub fn demo(arena: std.mem.Allocator, project_dir: []const u8) !draw.CommandList {
     const fnt_path = try std.fs.path.join(arena, &.{ project_dir, demo_font_fnt });
     const font = try BmFont.parse(arena, try readFile(arena, fnt_path));
