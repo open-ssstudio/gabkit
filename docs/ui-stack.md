@@ -531,10 +531,12 @@ One engine for all text, every script, English included. The U3 [text implementa
   delivers hover, wheel and cursor shapes behind `Config.hover_and_wheel` ([host](host.md#mouse-hover-wheel-and-cursors)).
   `forget(root)` unbinds an item's controls, `rebind()` follows a hot reload, `Config.hit_policy` is passed to every hit
   test and `Config.slop` is in canvas pixels. `zig build controls-demo` in `host/` shows a gallery with `--shot` and a scripted `--check`. Text input exists as
-  `TextInput` and `Editor`. `Editor` is a pure single-line model: a fixed UTF-8
+  `TextInput` and `Editor`. `Editor` is a pure text model: a fixed UTF-8
   buffer with a byte and a codepoint limit, a per-codepoint filter that can drop or transform, caret and selection on
   grapheme boundaries, grapheme backspace and delete, word, home and end motion, select-all, programmatic `setText`
-  and an IME preedit that is shown inline without being committed. Its grapheme and word rules are a compact
+  and an IME preedit that is shown inline without being committed. It is single-line unless `Options.multiline`:
+  then every line-break codepoint (CR LF, CR, VT, FF, NEL, LS, PS) enters as one `\n`, and the filter does not see `\n`
+  unless `filter_newlines`. Its grapheme and word rules are a compact
   approximation of UAX #29 (common combining blocks, joiners, flags, Hangul); the engine's caret stops decide where
   the caret draws. `TextInput` binds one text node plus optional caret, selection, preedit-underline and placeholder nodes.
   The host maps keys to `key(Key, Mods)` and SDL text and editing events to `insertText` and `editing` (SDL's
@@ -549,10 +551,40 @@ One engine for all text, every script, English included. The U3 [text implementa
   (asserted in debug builds, ignoring tint). The input owns the caret's visibility: hidden while unfocused, blinked
   with `alpha` while focused so layout never skips it. A focused caret node can be the `Screen.hitTest` result, so
   route taps through `tap`. It notices outside changes (locale, resize, other writes) by tree revision and view and re-shapes
-  only when the displayed text, style, scale, direction or language changed. Caret blink is deterministic in `step`; a mask codepoint turns it into
-  a password field. It allocates only in `init`. `init` rejects a value node that wraps, shrinks or limits lines.
-  The editor is single-line: line breaks never enter the text, and Enter submits. The field does not scroll to
-  the caret yet, so text wider than the field overflows it; multi-line editing is not built.
+  only when the displayed text, style, scale, direction, language or wrap width changed. Caret blink is deterministic in `step`; a mask codepoint turns it into
+  a password field (not with `multiline`). It allocates only in `init`: key, text, tap, step, caret and scroll paths
+  allocate nothing.
+  - **Scrolling.** When the text is larger than the value node's rect (inset by its padding) the visible text scrolls so
+    the caret stays inside it: horizontally always, vertically in multi-line mode. Horizontally the caret keeps
+    `Config.scroll_margin` canvas pixels from the edge where the text allows it (the scroll never passes the text's
+    ends, with the caret node's width of room at the trailing end); vertically the margin is 0 and the whole caret
+    line stays in view. Hanging spaces of a wrapped line lie past the wrap width and do not scroll the text. The scroll
+    is a paint-only `setPositionOffset` on the value node (whole canvas pixels, no
+    relayout, so it is cheap and works under a paint transform), clamped to the text so deleting never leaves a gap,
+    zero while the text fits, and kept while the field is unfocused. `tap` and `caretRect` account for it. It needs
+    this node setup: a clipping node (`clip = true`) with the size of the text area, holding the value node (same size,
+    so the rect is the viewport) and the caret, selection and preedit nodes as its siblings, because they are shifted by
+    the scroll too and so must not be descendants of the value node. With no clipping parent nothing scrolls, as before.
+    The gallery's `Fld.ui.zon` and `Notes.ui.zon` are the pattern. A field that is the value node itself is hit-tested
+    through its parent so it does not scroll out from under the pointer.
+  - **Multi-line.** `Config.multiline` lets the value node wrap (`wrap = .word` at the node width minus its padding)
+    or not (long lines then scroll sideways); `init` still rejects `shrink` and `max_lines`, and a single-line input
+    still rejects a wrapping node. Enter inserts a line break and Ctrl+Enter submits (`submit_on_enter` swaps them:
+    Enter submits, Shift+Enter inserts). Up and Down move by visual line keeping the preferred x (any other key
+    forgets it; past the first or last line they go to the start or end), Home and End go to the start and end of the
+    visual line (Ctrl+Home and Ctrl+End to the text's), Page Up and Page Down move by the lines that fit the viewport
+    (`Key.page_up` and `page_down`), and Shift extends the selection. Ctrl+Backspace at a line start and Ctrl+Delete
+    at a line end remove just the break. A soft-wrapped line's End stops before its hanging spaces; at any other soft
+    break (inside a word, after a hyphen, between CJK characters) it goes to the next line's start, because without
+    caret affinity (U7) the two positions are the same byte, so End is not idempotent there. The caret and `caretRect` come
+    from the engine's caret stops, so they are right for wrapped lines, RTL and IME. A selection across lines needs one
+    highlight node per line in view: `selection` plus `Config.selection_more` (at most `max_selection_bars` in all, copied
+    by `init`) are reused from the first visible line down, so give a field ceil(viewport height / line height) + 1
+    bars (a partial line shows at both ends); lines beyond them are not highlighted. A selected line break on an empty
+    line is highlighted one space wide. The wrap width is the one the runtime shaped with, so fit-width nodes agree
+    with the drawn text. The preedit underline is
+    drawn under the first line of the composition. Mouse selection and wheel scrolling of the text are not built.
+    A multi-line input still enforces the byte and codepoint limits; `\n` counts as one codepoint and one byte.
   GabKit.Mono and the `gum/` runtime remain solely for snkrx until its Zig port, then both are removed.
 - **Game widgets (U4d)** live in `gk_ui_controls.widgets` behind `Controls` (header of `controls.zig` has the
   node names and states). **Slider** (`slider`, Gum `SliderBehavior`; nodes `Track` and `Thumb`, Gum `TrackInstance`
@@ -588,7 +620,7 @@ One engine for all text, every script, English included. The U3 [text implementa
   is focused. A mirrored (RTL) horizontal slider has its minimum on the right. A number field in a scroll view hands a
   mostly vertical drag to the scroll view. A pointer press focuses a control without scrolling; Tab, arrows and
   `focus()` scroll it into view. Tooltip text longer than `Config.tooltip_bytes` is cut, number fields allow at most 9
-  decimals. `Key` has no page keys, so `pageKey` is separate until it is merged with the text-input key set.
+  decimals. PageUp and PageDown are `Key`s: they page a list by the viewport's height and step a slider or number field ten times.
 - **Link taps:** call `Screen.linkAt` with device-pixel coordinates on a tap. It lays out pending
   changes and checks link advance cells, including linked whitespace, on the frontmost node selected
   by the normal hit test. Use `Screen.linkAtWithPolicy` if the host supplies a policy to `Screen.hitTest`.
@@ -812,7 +844,7 @@ edits.
 | U4a | Zig host API, states, hit testing, runtime item factory, rect and size read-back, paint-only scrolling and transforms, shaped text and baked font catalogs, generated typed Zig bindings | Zig hosts can drive imported screens with real text, typed access and runtime items. snkrx’s Name input follows in U4b |
 | U4b | Paint rotation (P9 done), state transitions (done), text input and soft keyboard, resss02's gumkit emits ZON (done) | snkrx's Name popup moves; resss02's Gum project and .NET tooling are removed (done: resss02 gumkit writes ZON only) |
 | U4c | Controls foundation: `gk_ui_controls.Controls` (button, toggle, check box, radio, tabs, scroll view, draggable, text input focus), hover, wheel and cursor shapes in the host, keyboard focus | The gum controls and their tests run on `Screen`; `zig build controls-demo -- --check` and `--shot` pass in `host/` |
-| U4d | Game widgets: slider and number field, a long recycled list, a popup layer with dropdown and tooltip (done: tests in `widgets_test.zig`, gallery tabs two and three, `--check`), text input scroll-to-caret and multi-line (separate branch) | Each widget has tests, a gallery entry and a headless check |
+| U4d | Game widgets: slider and number field, a long recycled list (fixed and dynamic row heights), a popup layer with dropdown and tooltip, text input scroll-to-caret and multi-line (done: widget tests in `widgets_test.zig`, gallery tabs two and three and the long field and notes box, `--check`) | Each widget has tests, a gallery entry and a headless check |
 | U4e | Editor widgets: tree view, property grid, colour picker, menu bar and context menus, splitter panels, an editor skin | The editor's panels are `.ui.zon` built from them |
 | U5 | Editor: viewer and inspector | Open, preview, select, edit, drag, undo, save back |
 | U6 | Editor: structure, states, assets | A new screen built only in the editor |

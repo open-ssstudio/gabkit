@@ -1,7 +1,7 @@
 .{
     .kind = .screen,
     .name = "Gallery",
-    .canvas = .{ 480, 640 },
+    .canvas = .{ 480, 800 },
     .root = .{
         .name = "Gallery",
         .children = .{
@@ -52,7 +52,7 @@
             },
             // Page three: a recycled list of 10,000 rows.
             .{
-                .name = "Long",
+                .name = "ListPage",
                 .size = .{ .w = 460, .h = 300 },
                 .offset = .{ 10, 255 },
                 .visible = false,
@@ -67,6 +67,9 @@
                 .text = .{ .style = "ui", .str = "ready", .halign = .start, .valign = .center, .wrap = .none, .tint = "#9AA3B8" },
             },
             .{ .name = "Off", .instance = "Btn", .overrides = .{ .x = 10, .y = 598, .@"Label.text" = "Disabled" } },
+            // Text input scrolling and multi-line (U4d): a long single-line field and a notes box.
+            .{ .name = "Long", .instance = "Fld", .overrides = .{ .x = 10, .y = 644 } },
+            .{ .name = "Notes", .instance = "Notes", .overrides = .{ .x = 10, .y = 690 } },
             // Popups and the tooltip are the last children of the root: they draw and hit before everything.
             .{ .name = "DropPanel", .size = .{ .w = 200, .h = 150 }, .visible = false, .children = .{.{ .name = "List", .instance = "ListBox" }} },
             .{ .name = "Tip", .instance = "Tip", .overrides = .{ .x = 0, .y = 0, .visible = false } },

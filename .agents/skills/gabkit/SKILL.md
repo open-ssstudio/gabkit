@@ -102,7 +102,7 @@ vendor or fork GabKit code into a game.
 - **Rich text** (U3b, see `ui-stack.md`): strict TMP-style tags, `\<` and `\{` escape a literal `<` or `{`;
   translated strings are validated against the source string's tags at bake and localization import.
 - **Text input** is `gk_ui_controls.TextInput` (editing model, IME preedit, caret blink, password mask) bound to authored
-  text, caret and highlight nodes; the host forwards key, text and editing events and places the IME with `caretRect`.
+  text, caret and highlight nodes; the host forwards key, text and editing events and places the IME with `caretRect`. It is single-line, or multi-line with `Config.multiline`; text wider than the field scrolls to the caret when the value node sits in a `clip = true` parent (pattern: `host/tools/controls/Fld.ui.zon`, `Notes.ui.zon`).
 - **Controls** are `gk_ui_controls.Controls` over a `Screen`: button, toggle, check box, radio, tabs, scroll view,
   draggable and text-input focus, bound by behavior names in the `.ui.zon` (`.behaviors = .{ "button" }` with a `button`
   state category: `enabled`, `highlighted`, `pushed`, `disabled`, `focused`; gumkit's `ButtonBehavior` names also work).
@@ -110,7 +110,7 @@ vendor or fork GabKit code into a game.
   cursor shapes need `.hover_and_wheel = true` in the host config. Recipe: `ui/src/controls/controls.zig` header and
   `host/tools/controls-demo.zig` (`cd host && zig build controls-demo -- --check | --shot out.png`). Also a slider, number
   field, recycled `list_view` (10,000 rows, `setRows`/`setCount`/`pollRow`), popups with dropdown and tooltip (hidden
-  direct children of the root, last); `setPointerMods` and `pageKey` carry the modifiers and PageUp/PageDown.
+  direct children of the root, last); `setPointerMods` carries the pointer modifiers; PageUp/PageDown are `Key`s.
 - **Hot reload** (Debug only, `-Dui-hot-reload`): load screens from the `.ui.zon` sources with `host.ui_reload.Reload`, edit,
   wait ~2 s, then `expect` or shoot the result; a failed bake keeps the old screen and logs `ui_reload:`. Re-do `reserve*`,
   runtime items and textures in the reload callback. Recipe: `docs/host.md` "UI hot reload"; contract: `docs/ui-stack.md`.

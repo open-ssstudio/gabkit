@@ -125,7 +125,7 @@ test "slider: setValue moves the thumb, a press on the track jumps, a drag on th
     try t.expectEqual(@as(f32, 100), c.value(s).?);
     try t.expect(try c.key(.right, .{})); // at the end: consumed, nothing to report
     try t.expectEqual(@as(u32, 1), drain(c).committed);
-    try t.expect(try c.pageKey(true, .{}));
+    try t.expect(try c.key(.page_down, .{}));
     try t.expectEqual(@as(f32, 50), c.value(s).?);
     try t.expect(try c.key(.home, .{}));
     _ = drain(c);
@@ -337,7 +337,7 @@ test "list view: 10,000 rows keep a small pool, scrolling recycles it and the se
     try t.expectEqual(@as(?u32, 9999), c.selectedIndex(list));
     const view = c.visibleRange(list).?;
     try t.expectEqual(@as(u32, 10_000), view.first + view.count);
-    try t.expect(try c.pageKey(false, .{}));
+    try t.expect(try c.key(.page_up, .{}));
     try t.expectEqual(@as(?u32, 9996), c.selectedIndex(list));
     try t.expect(try c.key(.up, .{}));
     try t.expectEqual(@as(?u32, 9995), c.selectedIndex(list));
@@ -576,7 +576,7 @@ fn churn(rig: *Rig) !void {
     for (0..20) |_| try c.step(1.0 / 60.0);
     _ = try c.key(.end, .{});
     _ = try c.key(.home, .{});
-    _ = try c.pageKey(true, .{});
+    _ = try c.key(.page_down, .{});
     try c.scrollToIndex(list, 7000);
     try fill(rig, list);
     while (c.poll()) |_| {}
@@ -1140,7 +1140,7 @@ test "dynamic list: keyboard paging moves by the viewport's height" {
     try c.scrollToIndex(list, 100);
     for (0..3) |_| {
         const cur = c.selectedIndex(list).?;
-        try t.expect(try c.pageKey(true, .{}));
+        try t.expect(try c.key(.page_down, .{}));
         const next = c.selectedIndex(list).?;
         try t.expect(next > cur);
         try t.expect(c.itemOffset(list, next).? <= c.itemOffset(list, cur).? + 120 or next == cur + 1);
@@ -1148,7 +1148,7 @@ test "dynamic list: keyboard paging moves by the viewport's height" {
         try t.expect(c.visibleRange(list).?.first <= next and next < c.visibleRange(list).?.first + c.visibleRange(list).?.count);
     }
     const cur = c.selectedIndex(list).?;
-    try t.expect(try c.pageKey(false, .{}));
+    try t.expect(try c.key(.page_up, .{}));
     try t.expect(c.selectedIndex(list).? < cur);
     try t.expect(try c.key(.end, .{}));
     try t.expectEqual(@as(?u32, dyn_count - 1), c.selectedIndex(list));

@@ -236,7 +236,7 @@ pub fn placeThumb(c: *Controls, ci: u32) Error!void {
     try c.screen.node(v.thumb).setPositionOffset(if (vertical) .{ 0, (1 - t) * travel } else .{ t * run, 0 });
 }
 
-/// Arrow keys, Home and End. A slider takes all four arrows, a number field Up and Down.
+/// Arrow keys, Home, End, PageUp and PageDown. A slider takes all four arrows, a number field Up and Down.
 pub fn valueKey(c: *Controls, ci: u32, k: Key) Error!bool {
     const ctl = &c.list.items[ci];
     const slider = ctl.kind == .slider;
@@ -249,15 +249,12 @@ pub fn valueKey(c: *Controls, ci: u32, k: Key) Error!bool {
         .up => v.value + u,
         .home => v.min,
         .end => v.max,
+        // Page keys take ten steps: PageUp raises the value.
+        .page_up => v.value + 10 * u,
+        .page_down => v.value - 10 * u,
         else => return false,
     };
     try nudge(c, ci, target);
-    return true;
-}
-
-pub fn valuePage(c: *Controls, ci: u32, down: bool) Error!bool {
-    const v = &c.list.items[ci].value;
-    try nudge(c, ci, v.value + @as(f32, if (down) -10 else 10) * unit(v));
     return true;
 }
 

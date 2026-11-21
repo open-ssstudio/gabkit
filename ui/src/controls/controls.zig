@@ -36,7 +36,7 @@
 //!   a drag never relayouts. A press on the track jumps, a press on the thumb grabs it, a drag follows the pointer (no
 //!   slop), a tall track is vertical (or `setOrientation`) and grows upwards. `setRange`, `setValue`, `value`. Events
 //!   `value_changed` (live) and `value_committed` (release when the value changed, or one key or wheel step). Arrow
-//!   keys, Home, End (`pageKey`: ten steps) step it when focused, and so does the wheel over it, but only while it is
+//!   keys, Home, End, PageUp and PageDown (ten steps) step it when focused, and so does the wheel over it, but only while it is
 //!   focused (otherwise the wheel scrolls the scroll view around it). States as a button
 //!   (category `slider`, Gum `SliderCategory` with `Enabled`, `Focused`, `Highlighted`, `HighlightedFocused`).
 //! * Number field: a text node `Value` (or the field itself); a horizontal drag scrubs (`setScrub` px per step, Shift ten
@@ -63,7 +63,7 @@
 //!   `visibleRange` + `rowNode`; `setItems` fills a row's `Label` itself. Selection: single, or `setMultiSelect` (Ctrl and Shift clicks with
 //!   `setPointerMods`, Shift+arrows); rows take the `list_row` states `normal`, `selected`, `highlighted` (hot row under
 //!   the mouse). A press on a row selects it (`selected`, `index`) and activates it (`clicked`, `index`); Up, Down, Home,
-//!   End, `pageKey` and Enter work when focused and scroll the selection into view (`scrollToIndex`).
+//!   End, PageUp, PageDown and Enter work when focused and scroll the selection into view (`scrollToIndex`).
 //! * Popups: any hidden node that is a direct child of the screen root, after everything else (`openPopup` and
 //!   `setTooltipNode` return `InvalidValue` for any other parent). Last in the root, it paints and hits before
 //!   everything: no second screen, no container to swallow input, and a host `hit_policy` still reaches it (only the
@@ -1594,17 +1594,6 @@ pub const Controls = struct {
     /// Scrolls the minimum to show the row completely.
     pub fn scrollToIndex(c: *Controls, list: Id, index: u32) Error!void {
         try lists.scrollToIndex(c, list, index);
-    }
-
-    /// PageUp and PageDown for the focused list view, slider or number field (`Key` has no page keys).
-    pub fn pageKey(c: *Controls, down: bool, mods: Mods) Error!bool {
-        try c.validateFocus();
-        const f = c.focus_ctl orelse return false;
-        return switch (c.list.items[f].kind) {
-            .list_view => lists.listPage(c, f, down, mods),
-            .slider, .number_field => widgets.valuePage(c, f, down),
-            else => false,
-        };
     }
 
     /// Opens `node` as a popup (see `widgets.PopupOptions`). The node is a hidden child of the overlay root.

@@ -705,7 +705,7 @@ fn moveCursor(c: *Controls, ci: u32, to: u32, mods: Mods) Error!void {
     try scrollIndex(c, ci, to);
 }
 
-/// Up, Down, Home, End; Enter and Space activate the selected row.
+/// Up, Down, Home, End, PageUp, PageDown; Enter and Space activate the selected row.
 pub fn listKey(c: *Controls, ci: u32, k: Key, mods: Mods) Error!bool {
     const l = c.list.items[ci].list;
     switch (k) {
@@ -713,6 +713,7 @@ pub fn listKey(c: *Controls, ci: u32, k: Key, mods: Mods) Error!bool {
             if (l.cursor) |cur| try pick(c, ci, cur);
             return true;
         },
+        .page_up, .page_down => return listPage(c, ci, k == .page_down, mods),
         .up, .down, .home, .end => {},
         else => return false,
     }

@@ -1,7 +1,8 @@
 //! Controls demo: a gallery of GabKit UI controls (`tools/controls/*.ui.zon`) driven by `gk_ui_controls.Controls`:
-//! button, toggle, check box, radio group, tabs, a scroll view of 50 rows, a text input and a draggable (the first
-//! tab), then the U4d widgets: a slider, a vertical slider, a number field, a dropdown and a tooltip (second tab) and a
-//! recycled list of 10,000 chat-style rows of different heights (third tab).
+//! button, toggle, check box, radio group, tabs, a scroll view of 50 rows, a text input, a long single-line field that
+//! scrolls to the caret, a multi-line notes box and a draggable (the first tab), then the U4d widgets: a slider, a
+//! vertical slider, a number field, a dropdown and a tooltip (second tab) and a recycled list of 10,000 chat-style
+//! rows of different heights (third tab).
 //!
 //!   zig build controls-demo                          a window: hover, click, wheel, drag, Tab, Space, arrows, PageUp/Down
 //!   zig build controls-demo -- --shot FILE.png       renders four showcase states offscreen (SDL offscreen driver): FILE.png
@@ -21,7 +22,7 @@ const ui = host.ui;
 const Id = ui.host.Id;
 const blob = @embedFile("controls.uib");
 const white_png = @embedFile("white.png");
-const canvas: [2]f32 = .{ 480, 640 };
+const canvas: [2]f32 = .{ 480, 800 };
 const usage = "usage: zig build controls-demo -- [--shot FILE.png] [--check]\n";
 /// Canvas pixels per wheel notch.
 const wheel_step: f32 = 48;
@@ -73,6 +74,10 @@ const Demo = struct {
     screen: ui.Screen,
     controls: kit.Controls,
     field: kit.TextInput,
+    /// The long single-line field and the multi-line notes box (U4d): their `Clip` nodes scroll the text.
+    long: kit.TextInput,
+    notes: kit.TextInput,
+    notes_bars: [4]Id,
     status: Id,
     handle: Id,
     field_id: Id,
@@ -87,6 +92,8 @@ const Demo = struct {
     drop: Id,
     drop_list: Id,
     page: u32 = 0,
+    long_id: Id,
+    notes_id: Id,
     /// The draggable's offset from its authored place, canvas pixels.
     handle_offset: [2]f32 = .{ 0, 0 },
     events: usize = 0,
@@ -120,10 +127,10 @@ const Demo = struct {
         errdefer d.controls.deinit();
         d.field = try kit.TextInput.init(a, .{
             .screen = &d.screen,
-            .value = d.find("Field/Value"),
+            .value = d.find("Field/Clip/Value"),
             .field = d.field_id,
-            .caret = d.find("Field/Caret"),
-            .selection = d.find("Field/Selection"),
+            .caret = d.find("Field/Clip/Caret"),
+            .selection = d.find("Field/Clip/Selection"),
             .placeholder = d.find("Field/Placeholder"),
             .capacity = 64,
         });
@@ -135,7 +142,7 @@ const Demo = struct {
         d.count = d.find("Widgets/Count");
         d.quality = d.find("Widgets/Quality");
         d.hint = d.find("Widgets/Hint");
-        d.big = d.find("Long/Big/List");
+        d.big = d.find("ListPage/Big/List");
         d.drop = d.find("DropPanel");
         d.drop_list = d.find("DropPanel/List");
         try c.setRange(d.volume, 0, 100, 1);
@@ -158,11 +165,38 @@ const Demo = struct {
         c.setTooltip(d.count, "Drag to scrub, Shift for fine, click to edit");
         c.clearEvents();
         try d.fillRows();
+        d.long_id = d.find("Long");
+        d.long = try kit.TextInput.init(a, .{
+            .screen = &d.screen,
+            .value = d.find("Long/Clip/Value"),
+            .field = d.long_id,
+            .caret = d.find("Long/Clip/Caret"),
+            .selection = d.find("Long/Clip/Selection"),
+            .placeholder = d.find("Long/Placeholder"),
+            .capacity = 256,
+        });
+        errdefer d.long.deinit();
+        d.notes_id = d.find("Notes");
+        // Sel0 is `selection`; Sel1..Sel4 are copied by init, so they need not outlive this call.
+        d.notes_bars = .{ d.find("Notes/Clip/Sel1"), d.find("Notes/Clip/Sel2"), d.find("Notes/Clip/Sel3"), d.find("Notes/Clip/Sel4") };
+        d.notes = try kit.TextInput.init(a, .{
+            .screen = &d.screen,
+            .value = d.find("Notes/Clip/Value"),
+            .field = d.notes_id,
+            .caret = d.find("Notes/Clip/Caret"),
+            .selection = d.find("Notes/Clip/Sel0"),
+            .selection_more = &d.notes_bars,
+            .placeholder = d.find("Notes/Placeholder"),
+            .capacity = 512,
+            .multiline = true,
+        });
         return d;
     }
 
     fn destroy(d: *Demo) void {
         const a = d.a;
+        d.notes.deinit();
+        d.long.deinit();
         d.field.deinit();
         d.controls.deinit();
         d.screen.deinit();
@@ -174,6 +208,19 @@ const Demo = struct {
 
     fn find(d: *Demo, path: []const u8) Id {
         return d.screen.runtime.find(path) orelse std.debug.panic("controls gallery has no node {s}", .{path});
+    }
+
+    /// The text input a control node belongs to, if it is one.
+    fn inputFor(d: *Demo, id: Id) ?*kit.TextInput {
+        if (id == d.field_id) return &d.field;
+        if (id == d.long_id) return &d.long;
+        if (id == d.notes_id) return &d.notes;
+        return null;
+    }
+
+    fn focusedInput(d: *Demo) ?*kit.TextInput {
+        for ([_]*kit.TextInput{ &d.field, &d.long, &d.notes }) |input| if (input.isFocused()) return input;
+        return null;
     }
 
     fn say(d: *Demo, comptime fmt: []const u8, args: anytype) !void {
@@ -191,13 +238,13 @@ const Demo = struct {
                 const name = rt.readNode(e.node).?.p.name;
                 switch (e.kind) {
                     // The text input wiring: focus first, then the press position for the caret.
-                    .focus_changed => if (e.node == d.field_id) d.field.setFocus(e.focused),
-                    .pressed => if (e.node == d.field_id) {
-                        _ = try d.field.tap(e.x, e.y);
+                    .focus_changed => if (d.inputFor(e.node)) |input| input.setFocus(e.focused),
+                    .pressed => if (d.inputFor(e.node)) |input| {
+                        _ = try input.tap(e.x, e.y);
                     },
                     .clicked => if (e.node == d.big) {
                         try d.say("activated row {d}", .{e.index});
-                    } else if (e.node != d.field_id) try d.say("clicked {s}", .{name}),
+                    } else if (d.inputFor(e.node) == null) try d.say("clicked {s}", .{name}),
                     .toggled => try d.say("{s}: {s}", .{ name, if (e.checked == true) "on" else if (e.checked == false) "off" else "mixed" }),
                     .selected => if (e.node == d.tabs) {
                         try d.setPage(e.index);
@@ -215,16 +262,7 @@ const Demo = struct {
                 }
                 continue;
             }
-            if (d.field.poll()) |e| {
-                switch (e) {
-                    .submitted => try d.say("submitted {s}", .{d.field.value()}),
-                    .changed => {},
-                    .canceled => {},
-                }
-                // Enter and Escape end the edit: drop the focus, which comes back as a focus_changed event.
-                if (e != .changed) try d.controls.blur();
-                continue;
-            }
+            if (try d.pollInputs()) continue;
             break;
         }
         try d.fillRows();
@@ -233,7 +271,7 @@ const Demo = struct {
     /// The pages are the tabs: page one is the basics, two the widgets, three the long list.
     fn setPage(d: *Demo, page: u32) !void {
         d.page = page;
-        const names = [_][]const u8{ "List", "Widgets", "Long" };
+        const names = [_][]const u8{ "List", "Widgets", "ListPage" };
         try d.screen.node(d.find("Track")).set(.visible, page == 0);
         for (names, 0..) |name, i| try d.screen.node(d.find(name)).set(.visible, page == i);
     }
@@ -246,6 +284,22 @@ const Demo = struct {
             const label = d.screen.runtime.findFrom(row.node, "Label").?;
             try d.screen.node(label).set(.text, .{ .literal = chatText(&buf, row.index) });
         }
+    }
+
+    /// One text input event, if any. Enter, Ctrl+Enter and Escape end the edit: drop the focus, which comes back as a
+    /// focus_changed event.
+    fn pollInputs(d: *Demo) !bool {
+        const names = [_][]const u8{ "Field", "Long", "Notes" };
+        for ([_]*kit.TextInput{ &d.field, &d.long, &d.notes }, names) |input, name| {
+            const e = input.poll() orelse continue;
+            switch (e) {
+                .submitted => if (input == &d.field) try d.say("submitted {s}", .{input.value()}) else try d.say("{s} submitted {d} bytes", .{ name, input.value().len }),
+                .changed, .canceled => {},
+            }
+            if (e != .changed) try d.controls.blur();
+            return true;
+        }
+        return false;
     }
 
     fn moveHandle(d: *Demo, dx: f32, dy: f32) !void {
@@ -289,7 +343,8 @@ const Demo = struct {
 
     /// A key goes to the focused text input first; Controls gets what it leaves.
     fn key(d: *Demo, k: kit.Key, mods: kit.Mods) !void {
-        if (!(d.field.isFocused() and d.field.key(k, mods))) _ = try d.controls.key(k, mods);
+        const used = if (d.focusedInput()) |input| input.key(k, mods) else false;
+        if (!used) _ = try d.controls.key(k, mods);
         try d.handleEvents();
     }
 
@@ -297,6 +352,8 @@ const Demo = struct {
         try d.controls.step(dt);
         try d.field.step(dt);
         try d.fillRows();
+        try d.long.step(dt);
+        try d.notes.step(dt);
     }
 
     /// Centre of a node in drawable pixels, for a script that clicks by name.
@@ -384,6 +441,33 @@ const Demo = struct {
     }
 };
 
+const long_text = "A long single line of text that does not fit in the field, so it scrolls to follow the caret";
+const notes_text = "Notes have several lines.";
+const notes_more = "They wrap at the width of the box, and the view scrolls with the caret as it moves.";
+
+/// The text inputs of U4d, typed and selected for the screenshot: the long field is scrolled to its end, the notes box
+/// has a selection across two lines.
+fn textShowcase(d: *Demo) !void {
+    try d.clickNode("Long");
+    d.long.insertText(long_text);
+    try d.handleEvents();
+    try d.clickNode("Notes");
+    d.notes.insertText(notes_text);
+    try d.key(.enter, .{});
+    d.notes.insertText(notes_more);
+    try d.key(.enter, .{});
+    d.notes.insertText("Third line.");
+    try d.handleEvents();
+    try d.step(0.1);
+    // Up one line, then select to the end of the next one.
+    try d.key(.up, .{});
+    try d.key(.home, .{});
+    try d.key(.down, .{ .shift = true });
+    try d.key(.end, .{ .shift = true });
+    try d.step(0.1);
+    try d.say("text showcase", .{});
+}
+
 /// The drawer's texture table for the gallery: every texture is the white square, tinted by the document.
 const Gfx = struct {
     a: std.mem.Allocator,
@@ -458,6 +542,7 @@ fn runShot(init: std.process.Init, path: []const u8) !void {
     const stages = [_]struct { Demo.Stage, []const u8 }{ .{ .basics, "" }, .{ .widgets, "widgets" }, .{ .list, "list" }, .{ .dropdown, "dropdown" } };
     for (stages) |stage| {
         try demo.showcase(stage[0]);
+        if (stage[0] == .basics) try textShowcase(demo);
         const display = try gfx.frame(&drawer, demo);
         const stats = try drawer.render(target, display);
         try drawer.wait();
@@ -515,6 +600,87 @@ const Check = struct {
         c.expect(std.mem.eql(u8, c.status(), want), "status \"{s}\", wanted \"{s}\"", .{ c.status(), want });
     }
 
+    /// Scripted typing that scrolls the long field and moves across the lines of the notes box.
+    fn textScript(c: *Check) !void {
+        const d = c.demo;
+        const long_clip = (try d.screen.read(d.find("Long/Clip"))).rect;
+        c.expect(d.controls.kindOf(d.long_id) == .text_input and d.controls.kindOf(d.notes_id) == .text_input, "long and notes are text inputs", .{});
+
+        // Long field: text wider than the field scrolls so the caret stays inside it.
+        try d.clickNode("Long");
+        c.expect(d.long.isFocused() and !d.field.isFocused(), "click focuses the long field", .{});
+        d.long.insertText(long_text);
+        try d.handleEvents();
+        try d.step(1.0 / 60.0);
+        var at = try d.long.caretRect();
+        c.expect(d.long.scroll[0] > 0, "the long text scrolled by {d}", .{d.long.scroll[0]});
+        c.expect(at.x >= long_clip.x and at.x + at.w <= long_clip.x + long_clip.w, "caret at {d} inside the field after typing", .{at.x});
+        c.expect(d.screen.runtime.readNode(d.find("Long/Clip/Value")).?.position_offset[0] == -d.long.scroll[0], "the value node is offset by the scroll", .{});
+        const end_scroll = d.long.scroll[0];
+        try d.key(.home, .{});
+        try d.step(1.0 / 60.0);
+        at = try d.long.caretRect();
+        c.expect(d.long.scroll[0] <= 0 and at.x >= long_clip.x and at.x < long_clip.x + 20, "Home scrolls back to the start", .{});
+        try d.key(.end, .{});
+        try d.step(1.0 / 60.0);
+        c.expect(d.long.scroll[0] == end_scroll, "End scrolls back to the end", .{});
+        for (0..long_text.len - 30) |_| try d.key(.backspace, .{});
+        try d.step(1.0 / 60.0);
+        c.expect(d.long.scroll[0] == 0, "deleting until the text fits leaves no gap", .{});
+        try d.key(.tab, .{});
+
+        // Notes: several lines, wrapped, with the view following the caret.
+        try d.clickNode("Notes");
+        c.expect(d.notes.isFocused() and !d.long.isFocused(), "click focuses the notes box", .{});
+        const clip = (try d.screen.read(d.find("Notes/Clip"))).rect;
+        d.notes.insertText(notes_text);
+        try d.key(.enter, .{});
+        d.notes.insertText(notes_more);
+        try d.key(.enter, .{});
+        d.notes.insertText("Third line.");
+        try d.handleEvents();
+        try d.step(1.0 / 60.0);
+        c.expect(std.mem.count(u8, d.notes.value(), "\n") == 2, "Enter inserted line breaks", .{});
+        c.expect(d.notes.scroll[1] > 0, "the notes scrolled down to the caret ({d})", .{d.notes.scroll[1]});
+        at = try d.notes.caretRect();
+        c.expect(at.y >= clip.y and at.y + at.h <= clip.y + clip.h + 0.5, "caret on the last line is inside the box", .{});
+        try d.key(.home, .{ .ctrl = true });
+        try d.step(1.0 / 60.0);
+        c.expect(d.notes.editor.caret == 0 and d.notes.scroll[1] == 0, "Ctrl+Home goes to the start", .{});
+        const top = (try d.notes.caretRect()).y;
+        try d.key(.down, .{});
+        try d.step(1.0 / 60.0);
+        const second = (try d.notes.caretRect()).y;
+        c.expect(second > top + 20, "Down moves a visual line", .{});
+        try d.key(.down, .{});
+        try d.key(.down, .{});
+        try d.step(1.0 / 60.0);
+        const lower = (try d.notes.caretRect()).y;
+        c.expect(lower > second + 20 and lower + 20 <= clip.y + clip.h + 0.5, "more Downs keep the caret in view (y {d})", .{lower});
+        try d.key(.page_up, .{});
+        try d.step(1.0 / 60.0);
+        c.expect((try d.notes.caretRect()).y < lower, "PageUp moves up", .{});
+        try d.key(.up, .{});
+        try d.key(.end, .{ .shift = true });
+        try d.step(1.0 / 60.0);
+        c.expect(d.notes.editor.hasSelection(), "Shift+End selects", .{});
+        try d.key(.down, .{ .shift = true });
+        try d.step(1.0 / 60.0);
+        c.expect(c.shown("Notes/Clip/Sel0") and c.shown("Notes/Clip/Sel1"), "a selection across lines has a bar per line", .{});
+        // A tap on the second visual line lands there.
+        try d.key(.home, .{ .ctrl = true });
+        try d.step(1.0 / 60.0);
+        const line_h = second - top;
+        const target = ui.layout.canvasToDevice(&d.screen.runtime, .{ clip.x + 30, top + line_h * 1.5 });
+        try d.click(target[0], target[1]);
+        try d.step(1.0 / 60.0);
+        c.expect(d.notes.editor.caret >= notes_text.len + 1 - 20 and d.notes.editor.caret > 0 and (try d.notes.caretRect()).y > top + line_h / 2, "a click on line 2 puts the caret there (byte {d})", .{d.notes.editor.caret});
+        try d.key(.enter, .{ .ctrl = true });
+        var buf: [64]u8 = undefined;
+        c.expectStatus(std.fmt.bufPrint(&buf, "Notes submitted {d} bytes", .{d.notes.value().len}) catch unreachable);
+        c.expect(!d.notes.isFocused(), "Ctrl+Enter submitted and ended the edit", .{});
+    }
+
     fn script(c: *Check) !void {
         const d = c.demo;
         const enabled = "#3B5BA5";
@@ -559,10 +725,10 @@ const Check = struct {
         try d.clickNode("Tabs/tab3");
         c.expectStatus("Tabs selected 2");
         c.expect(c.shown("Tabs/Marker") and d.screen.runtime.readNode(d.find("Tabs/Marker")).?.p.offset[0] == 300, "tab marker moved under tab 3", .{});
-        c.expect(c.shown("Long") and !c.shown("List") and !c.shown("Widgets"), "tab three shows the long list", .{});
+        c.expect(c.shown("ListPage") and !c.shown("List") and !c.shown("Widgets"), "tab three shows the long list", .{});
         try d.clickNode("Tabs/tab1");
         c.expectStatus("Tabs selected 0");
-        c.expect(c.shown("List") and !c.shown("Long"), "tab one shows the basics again", .{});
+        c.expect(c.shown("List") and !c.shown("ListPage"), "tab one shows the basics again", .{});
 
         // scroll view: wheel, drag, and a tap on a row
         const list = try d.centre("List");
@@ -739,7 +905,7 @@ const Check = struct {
         try d.clickNode("Tabs/tab3");
         var rows: usize = 0;
         const rt = &d.screen.runtime;
-        var child = rt.nodes[rt.slot(d.find("Long/Big/List/Clip/Inner")).?].first;
+        var child = rt.nodes[rt.slot(d.find("ListPage/Big/List/Clip/Inner")).?].first;
         while (child) |i| : (child = rt.nodes[i].next) rows += 1;
         c.expect(rows == 15, "the 10,000-row list keeps {d} rows", .{rows});
         const range = ctl.visibleRange(d.big).?;
@@ -757,7 +923,7 @@ const Check = struct {
         c.expect(ctl.selectedIndex(d.big) == 2 and std.mem.eql(u8, c.rowTint(ctl.rowNode(d.big, 2).?), "#3B5BA5"), "row 2 is selected", .{});
 
         // the whole list by wheel: the pool follows, the last row is the last item
-        const mid = try d.centre("Long/Big/List");
+        const mid = try d.centre("ListPage/Big/List");
         var notches: usize = 0;
         while (notches < 1200) : (notches += 1) try d.wheel(mid[0], mid[1], 0, -20);
         const end = ctl.visibleRange(d.big).?;
@@ -777,8 +943,7 @@ const Check = struct {
         c.expectStatus("row 9999 selected");
         try d.key(.home, .{});
         c.expectStatus("row 0 selected");
-        _ = try ctl.pageKey(true, .{});
-        try d.handleEvents();
+        try d.key(.page_down, .{});
         const paged = ctl.selectedIndex(d.big).?;
         c.expect(paged > 0 and ctl.itemOffset(d.big, paged).? <= 300 or paged == 1, "a page down reached row {d}", .{paged});
         try d.clickNode("Tabs/tab1");
@@ -800,7 +965,7 @@ const Check = struct {
         const d = c.demo;
         try d.clickNode("Tabs/tab3");
         try d.controls.scrollToIndex(d.big, 3000);
-        const mid = try d.centre("Long/Big/List");
+        const mid = try d.centre("ListPage/Big/List");
         const clock = std.Io.Clock.awake;
         var input: [600]u64 = undefined;
         var painted: [600]u64 = undefined;
@@ -859,6 +1024,7 @@ const Check = struct {
         d.field.insertText("x");
         try d.handleEvents();
         try c.churnWidgets();
+        try c.textChurn();
     }
 
     /// The widget pages: slider, number field, dropdown, tooltip, the long list.
@@ -897,7 +1063,7 @@ const Check = struct {
         try d.controls.hoverLeave();
         try d.clickNode("Tabs/tab3");
         try d.controls.scrollToIndex(d.big, 0); // every round shows the same rows
-        const mid = try d.centre("Long/Big/List");
+        const mid = try d.centre("ListPage/Big/List");
         try d.wheel(mid[0], mid[1], 0, -20);
         try d.click(mid[0], mid[1]);
         try d.down(mid[0], mid[1]);
@@ -906,10 +1072,35 @@ const Check = struct {
         try d.up(mid[0], mid[1] - 60);
         for (0..10) |_| try d.step(1.0 / 60.0);
         for ([_]kit.Key{ .end, .up, .home, .down }) |k| try d.key(k, .{});
-        _ = try d.controls.pageKey(true, .{});
+        try d.key(.page_down, .{});
         try d.controls.scrollToIndex(d.big, 7000);
         try d.handleEvents();
         try d.clickNode("Tabs/tab1");
+    }
+
+
+    /// Typing, motion and selection in the long field and the notes box, from the same text every round.
+    fn textChurn(c: *Check) !void {
+        const d = c.demo;
+        d.long.setValue(long_text);
+        d.notes.setValue(notes_text ++ "\n" ++ notes_more ++ "\nThird line.");
+        try d.clickNode("Long");
+        d.long.insertText("xx");
+        try d.key(.home, .{ .shift = true });
+        try d.key(.end, .{});
+        try d.step(1.0 / 60.0);
+        try d.clickNode("Notes");
+        for ([_]kit.Key{ .home, .down, .down, .page_down, .up, .end, .enter, .backspace, .page_up, .left }) |k| {
+            try d.key(k, .{ .shift = k == .down });
+            try d.step(1.0 / 60.0);
+        }
+        d.notes.insertText("yy");
+        try d.key(.home, .{ .ctrl = true });
+        try d.key(.end, .{ .ctrl = true, .shift = true });
+        try d.step(1.0 / 60.0);
+        _ = try d.notes.caretRect();
+        try d.controls.blur();
+        try d.handleEvents();
     }
 };
 
@@ -919,6 +1110,7 @@ fn runCheck(init: std.process.Init) !void {
     defer demo.destroy();
     var check: Check = .{ .demo = demo };
     try check.script();
+    try check.textScript();
     // Two warm-up rounds, then one counted: input, wheel, keys and steps allocate nothing.
     try check.churn();
     try check.churn();
@@ -939,13 +1131,16 @@ fn runCheck(init: std.process.Init) !void {
 var window_io: std.Io = undefined;
 
 const Window = struct {
-    pub const config: host.app.Config = .{ .title = "GabKit controls", .width = 480, .height = 640, .hover_and_wheel = true };
+    pub const config: host.app.Config = .{ .title = "GabKit controls", .width = 480, .height = 800, .hover_and_wheel = true };
     const a = std.heap.c_allocator;
 
     drawer: gpu.Drawer,
     demo: *Demo,
     gfx: Gfx,
-    text_active: bool = false,
+    /// The text input the soft keyboard and IME area currently follow.
+    text_target: ?*kit.TextInput = null,
+    /// The caret rectangle last given to the IME, so the area follows the caret as it moves or scrolls.
+    text_area: ?[4]f32 = null,
 
     pub fn init(w: *Window, ctx: *host.app.Context, _: [][*c]u8) !void {
         w.drawer = try gpu.Drawer.init(a, ctx.device, .{});
@@ -998,11 +1193,11 @@ const Window = struct {
                 try d.wheel(m.position.x, m.position.y, m.dx, m.dy);
                 if (d.page == 0) try d.say("scrolled {d}", .{@as(u32, @intFromFloat(d.controls.scrollOffset(d.find("List")).?[1]))});
             },
-            .text => |bytes| {
-                d.field.insertText(bytes);
+            .text => |bytes| if (d.focusedInput()) |input| {
+                input.insertText(bytes);
                 try d.handleEvents();
             },
-            .editing => |ed| d.field.editing(ed.text, ed.start),
+            .editing => |ed| if (d.focusedInput()) |input| input.editing(ed.text, ed.start),
             .key => |k| {
                 const mapped: kit.Key = switch (k.key) {
                     .left => .left,
@@ -1020,42 +1215,52 @@ const Window = struct {
             },
             .sdl => |raw| if (raw.type == sdl.SDL_EVENT_KEY_DOWN) {
                 const shift = raw.key.mod & sdl.SDL_KMOD_SHIFT != 0;
+                const ctrl = raw.key.mod & sdl.SDL_KMOD_CTRL != 0;
                 const mapped: ?kit.Key = switch (raw.key.key) {
                     sdl.SDLK_TAB => .tab,
                     sdl.SDLK_SPACE => .space,
                     sdl.SDLK_UP => .up,
                     sdl.SDLK_DOWN => .down,
+                    sdl.SDLK_PAGEUP => .page_up,
+                    sdl.SDLK_PAGEDOWN => .page_down,
                     sdl.SDLK_LEFT => .left,
                     sdl.SDLK_RIGHT => .right,
                     sdl.SDLK_RETURN => .enter,
                     sdl.SDLK_ESCAPE => .escape,
                     else => null,
                 };
-                if (mapped) |k| try d.key(k, .{ .shift = shift });
-                if (raw.key.key == sdl.SDLK_PAGEUP or raw.key.key == sdl.SDLK_PAGEDOWN) {
-                    _ = try d.controls.pageKey(raw.key.key == sdl.SDLK_PAGEDOWN, .{ .shift = shift });
-                    try d.handleEvents();
-                }
+                if (mapped) |k| try d.key(k, .{ .shift = shift, .ctrl = ctrl });
             },
             else => {},
         }
         try w.syncText(ctx);
     }
 
-    /// The soft keyboard and IME follow the text input's focus.
+    /// The soft keyboard and IME follow the focused text input, and the IME area follows its caret: input starts when
+    /// the focus arrives and the area moves whenever the caret rectangle does (typing, motion, scrolling, resize).
     fn syncText(w: *Window, ctx: *host.app.Context) !void {
-        const want = w.demo.field.wantsText();
-        if (want == w.text_active) return;
-        w.text_active = want;
-        if (!want) return ctx.stopText();
-        const caret = try w.demo.field.caretRect();
+        const input = w.demo.focusedInput();
+        if (input != w.text_target) {
+            w.text_target = input;
+            w.text_area = null;
+            if (input == null) return ctx.stopText();
+        }
+        const target = input orelse return;
+        const caret = try target.caretRect();
+        const now: [4]f32 = .{ caret.x, caret.y, caret.w, caret.h };
+        const old = w.text_area;
+        if (old) |last| if (std.mem.eql(f32, &last, &now)) return;
+        w.text_area = now;
         const sx = ctx.metrics.window[0] / ctx.metrics.pixels[0];
         const sy = ctx.metrics.window[1] / ctx.metrics.pixels[1];
-        try ctx.startTextWith(.{ .area = .{ .x = @intFromFloat(caret.x * sx), .y = @intFromFloat(caret.y * sy), .w = @intFromFloat(@max(1, caret.w * sx)), .h = @intFromFloat(@max(1, caret.h * sy)) } });
+        const area: sdl.SDL_Rect = .{ .x = @intFromFloat(caret.x * sx), .y = @intFromFloat(caret.y * sy), .w = @intFromFloat(@max(1, caret.w * sx)), .h = @intFromFloat(@max(1, caret.h * sy)) };
+        if (old == null) try ctx.startTextWith(.{ .area = area }) else try ctx.setTextArea(area, 0);
     }
 
-    pub fn tick(w: *Window, _: *host.app.Context, dt: f32) !void {
+    pub fn tick(w: *Window, ctx: *host.app.Context, dt: f32) !void {
         try w.demo.step(dt);
+        w.view(ctx);
+        try w.syncText(ctx);
     }
 
     pub fn frame(w: *Window, ctx: *host.app.Context, _: f32) !void {
