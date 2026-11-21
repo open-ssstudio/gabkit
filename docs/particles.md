@@ -230,13 +230,14 @@ neither module:
 
 ```zig
 const n = system.emit(&instances);
-const w = host.particles.world(&world, instances[0..n], set, sheet.texture, .{ .origin = view_origin, .scale = view_scale });
+const w = host.particles.world(&world, instances[0..n], set, sheet.texture, .{ .origin = view_origin, .scale = view_scale, .diag = &diag });
 layers[i] = .{ .world = world[0..w] };
 ```
 
 - `world` writes one `gpu.World` per instance: a sprite with the region's page, rotation, a per-particle tint
   (premultiplied for the premultiplied blends) and the blend mapped from the effect and the page's alpha mode. An
-  instance without a region becomes a solid square (which does not rotate). Sprites rotate and scale about the centre of
+  instance without a region becomes a solid square (which does not rotate); so does one naming a region the set lacks,
+  which is also counted in the caller-owned `diag.unknown_regions` (the adapter keeps no global state). Sprites rotate and scale about the centre of
   the **untrimmed** frame, so trimmed and off-centre-pivot art behaves.
 - The instanced sprite layer (`Layer.sprites`) has no rotation, per-sprite tint or per-sprite blend, so it cannot draw
   fading, spinning particles. `spriteInstances` fills its 16-byte records anyway for the cases it fits (a crowd of upright,

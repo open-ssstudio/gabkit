@@ -16,19 +16,21 @@ const draw = host.ui.draw;
 /// (the preview) assert at compile time that this still equals the enum.
 pub const alpha_premultiplied: u32 = 0;
 
-var warned_region = false;
+/// Caller-owned counters, so the adapter holds no global state. An instance naming a region the set does not have is a
+/// bug in the effect or the wrong set: it is counted here (and drawn as a solid square) for the caller to report.
+pub const Diag = struct {
+    unknown_regions: u32 = 0,
+};
 
-/// An instance naming a region the set does not have is a bug in the effect or the wrong set; say so once.
-fn badRegion(region: u16, count: usize) void {
-    if (warned_region) return;
-    warned_region = true;
-    std.log.scoped(.particles).warn("particle instance names region {d} but the sprite set has {d}; drawing a solid square", .{ region, count });
+fn badRegion(diag: ?*Diag) void {
+    if (diag) |d| d.unknown_regions +|= 1;
 }
 
 /// Layer units to target pixels: pixel = origin + p * scale (the same contract as `gpu.SpriteLayer`).
 pub const View = struct {
     origin: [2]f32 = .{ 0, 0 },
     scale: f32 = 1,
+    diag: ?*Diag = null,
 };
 
 /// The host blend for an effect blend on a page of the given alpha mode. `alpha` and `additive` follow the page;
@@ -72,7 +74,7 @@ pub fn world(out: []gpu.World, instances: anytype, set: anytype, texture: gpu.Te
         const cx = view.origin[0] + i.x * view.scale;
         const cy = view.origin[1] + i.y * view.scale;
         const unknown = i.region != @TypeOf(i).no_region and i.region >= set.regions.len;
-        if (unknown) badRegion(i.region, set.regions.len);
+        if (unknown) badRegion(view.diag);
         if (i.region == @TypeOf(i).no_region or unknown) {
             const blend = hostBlend(i.blend, false);
             o.* = .{ .solid = .{
@@ -111,12 +113,12 @@ pub fn world(out: []gpu.World, instances: anytype, set: anytype, texture: gpu.Te
 /// same set); solid squares are skipped. Returns the count written. The layer has one blend, tint and flash for
 /// all instances, and an instance has no rotation or colour, so those are dropped: use this for crowds of upright,
 /// uniformly coloured particles (the layer's `tint` can carry a shared colour), and `world` for everything else.
-pub fn spriteInstances(out: []gpu.SpriteInstance, instances: anytype, set: anytype) usize {
+pub fn spriteInstances(out: []gpu.SpriteInstance, instances: anytype, set: anytype, diag: ?*Diag) usize {
     const list: []const std.meta.Elem(@TypeOf(instances)) = instances;
     var n: usize = 0;
     for (list) |i| {
         if (n == out.len) break;
-        if (i.region != @TypeOf(i).no_region and i.region >= set.regions.len) badRegion(i.region, set.regions.len);
+        if (i.region != @TypeOf(i).no_region and i.region >= set.regions.len) badRegion(diag);
         if (i.region == @TypeOf(i).no_region or i.region >= set.regions.len or i.size <= 0) continue;
         const r = set.regions[i.region];
         const k = i.size / @as(f32, @floatFromInt(@max(r.source_w, r.source_h)));

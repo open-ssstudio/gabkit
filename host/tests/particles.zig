@@ -105,10 +105,17 @@ test "rotation turns the off-centre tile about the frame centre" {
 
 test "a region the set does not have draws a solid square instead of reading past the table" {
     var out: [1]gpu.World = undefined;
-    try std.testing.expectEqual(@as(usize, 1), adapter.world(&out, &[_]Instance{instance(7, 10, 10, 8, 0)}, fakeSet(0), texture, .{}));
+    var diag: adapter.Diag = .{};
+    try std.testing.expectEqual(@as(usize, 1), adapter.world(&out, &[_]Instance{instance(7, 10, 10, 8, 0)}, fakeSet(0), texture, .{ .diag = &diag }));
     try std.testing.expect(out[0] == .solid);
+    try std.testing.expectEqual(@as(u32, 1), diag.unknown_regions);
     var inst: [1]gpu.SpriteInstance = undefined;
-    try std.testing.expectEqual(@as(usize, 0), adapter.spriteInstances(&inst, &[_]Instance{instance(7, 10, 10, 8, 0)}, fakeSet(0)));
+    try std.testing.expectEqual(@as(usize, 0), adapter.spriteInstances(&inst, &[_]Instance{instance(7, 10, 10, 8, 0)}, fakeSet(0), &diag));
+    try std.testing.expectEqual(@as(u32, 2), diag.unknown_regions);
+    // Valid and region-less instances are not counted, and a null diag is fine.
+    _ = adapter.world(&out, &[_]Instance{instance(Instance.no_region, 0, 0, 4, 0)}, fakeSet(0), texture, .{ .diag = &diag });
+    _ = adapter.world(&out, &[_]Instance{instance(7, 0, 0, 4, 0)}, fakeSet(0), texture, .{});
+    try std.testing.expectEqual(@as(u32, 2), diag.unknown_regions);
 }
 
 test "instances without a region become solid squares; a short buffer truncates" {
@@ -127,7 +134,7 @@ test "instances without a region become solid squares; a short buffer truncates"
 test "sprite instances anchor the pivot so the frame centre lands on the particle" {
     var out: [3]gpu.SpriteInstance = undefined;
     const list = [_]Instance{ instance(0, 100, 50, 16, 1), instance(Instance.no_region, 0, 0, 5, 0), instance(1, 20, 30, 8, 0) };
-    const n = adapter.spriteInstances(&out, &list, fakeSet(0));
+    const n = adapter.spriteInstances(&out, &list, fakeSet(0), null);
     try std.testing.expectEqual(@as(usize, 2), n);
     // Region 0: scale 2, pivot (3, 8) against a centre of (4, 4): anchor = centre - (1, -4) * 2.
     try near(98, out[0].x);

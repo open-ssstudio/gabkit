@@ -166,6 +166,8 @@ const Gfx = struct {
     instances: []particles.Instance,
     world: []gpu.World,
     profile: gpu.Profile = .{ .clock = common.cpuTime },
+    diag: host.particles.Diag = .{},
+    warned: bool = false,
 
     fn init(a: std.mem.Allocator, device: gpu.Device, sprites: Sprites) !Gfx {
         var g: Gfx = .{ .a = a, .drawer = try gpu.Drawer.init(a, device, .{ .linear = true }), .texture = undefined, .instances = &.{}, .world = &.{} };
@@ -187,7 +189,11 @@ const Gfx = struct {
 
     fn layer(g: *Gfx, sim: *Sim) gpu.Layer {
         const n = sim.sys.emit(g.instances);
-        const w = host.particles.world(g.world, g.instances[0..n], sim.sprites.set, g.texture, .{});
+        const w = host.particles.world(g.world, g.instances[0..n], sim.sprites.set, g.texture, .{ .diag = &g.diag });
+        if (g.diag.unknown_regions != 0 and !g.warned) {
+            g.warned = true;
+            std.debug.print("warning: the effect names a sprite region the set does not have; drawing solid squares\n", .{});
+        }
         return .{ .world = g.world[0..w] };
     }
 

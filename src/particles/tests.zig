@@ -1208,3 +1208,58 @@ test "a large sorted group (radix path) orders by age even after deaths scramble
         }
     }
 }
+
+fn repeatAlloc(a: std.mem.Allocator, part: []const u8, n: usize, tail: []const u8) ![:0]u8 {
+    const out = try a.allocSentinel(u8, part.len * n + tail.len, 0);
+    for (0..n) |i| @memcpy(out[i * part.len ..][0..part.len], part);
+    @memcpy(out[part.len * n ..], tail);
+    return out;
+}
+
+test "load refuses nesting that avoids braces, and character literals do not hide it" {
+    var report: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer report.deinit();
+    const cases = [_]struct { part: []const u8, n: usize, tail: []const u8, message: []const u8 }{
+        .{ .part = "(", .n = 8000, .tail = "1", .message = "deeper than 64" },
+        .{ .part = "[", .n = 8000, .tail = "1", .message = "deeper than 64" },
+        // Each '}' is a character literal, not a closing brace: the braces still nest 100 deep.
+        .{ .part = ".{ '}' ", .n = 100, .tail = "", .message = "deeper than 64" },
+        .{ .part = "-", .n = 8000, .tail = "1", .message = "prefix operators" },
+        .{ .part = "try ", .n = 8000, .tail = "1", .message = "prefix operators" },
+    };
+    for (cases) |c| {
+        const source = try repeatAlloc(testing.allocator, c.part, c.n, c.tail);
+        defer testing.allocator.free(source);
+        report.writer.end = 0;
+        try testing.expectError(error.ParseZon, p.load(testing.allocator, "deep.zon", source, &report.writer, .{}));
+        try testing.expect(std.mem.indexOf(u8, report.written(), c.message) != null);
+        try testing.expect(std.mem.startsWith(u8, report.written(), "deep.zon:1:"));
+    }
+    // A '{' character literal is not an opener, and ordinary negative numbers are fine.
+    report.writer.end = 0;
+    const loaded = try p.load(testing.allocator, "ok.zon", ".{ .duration = 2, .gravity = .{ -1, -2 }, .texture = .{ .frames = .{ 1, 2 } } }", &report.writer, .{});
+    defer loaded.deinit(testing.allocator);
+    try testing.expectEqual(@as(f32, 2), loaded.effect.duration);
+}
+
+test "the watcher reads the file only when its stamp changed" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = "fx.zon", .data = ".{ .duration = 1 }" });
+    var buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/fx.zon", .{tmp.sub_path[0..]});
+    var report: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer report.deinit();
+    var counting = testing.FailingAllocator.init(testing.allocator, .{});
+    var w = try p.Watcher.init(counting.allocator(), io, path, &report.writer, .{});
+    defer w.deinit();
+    // An unchanged stamp costs a stat and no allocation at all (no read buffer, no parse).
+    const allocations = counting.allocations;
+    for (0..5) |_| try testing.expect(!w.update(1.1, &report.writer));
+    try testing.expectEqual(allocations, counting.allocations);
+    try tmp.dir.writeFile(io, .{ .sub_path = "fx.zon", .data = ".{ .duration = 2.5 }" });
+    try testing.expect(w.update(1.1, &report.writer));
+    try testing.expect(counting.allocations > allocations);
+    try testing.expectEqual(@as(f32, 2.5), w.effect().duration);
+}

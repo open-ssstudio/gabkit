@@ -14,8 +14,9 @@ const Allocator = std.mem.Allocator;
 
 pub const LoadError = error{ OutOfMemory, ParseZon, InvalidEffect };
 
-/// std's ZON parser recurses per level and overflows its stack on deeply nested input, so the source is refused
-/// beyond this many `{` levels before it is parsed. Real effects nest to about a dozen (sub-emitters included).
+/// std's ZON parser recurses per level and overflows its stack on deeply nested input, so a source is refused before
+/// it is parsed when `(`, `[` and `{` nest deeper than this, or when more than this many prefix or keyword tokens
+/// follow one another. Real effects nest to about a dozen (sub-emitters included).
 pub const max_nesting = 64;
 
 pub const Loaded = struct {
@@ -36,7 +37,7 @@ pub const LoadOptions = struct {
 /// syntax or type error, or `label: error: field: reason` for a value that fails `validate`.
 pub fn load(gpa: Allocator, label: []const u8, source: [:0]const u8, report: *std.Io.Writer, o: LoadOptions) LoadError!*Loaded {
     if (tooDeep(source)) |at| {
-        report.print("{s}:{d}:{d}: error: nesting is deeper than {d} levels\n", .{ label, at[0], at[1], max_nesting }) catch {};
+        report.print("{s}:{d}:{d}: error: {s}\n", .{ label, at.line, at.col, at.what }) catch {};
         return error.ParseZon;
     }
     const l = try gpa.create(Loaded);
@@ -64,39 +65,49 @@ pub fn load(gpa: Allocator, label: []const u8, source: [:0]const u8, report: *st
     return l;
 }
 
-/// Line and column (1-based) of the first `{` that nests deeper than `max_nesting`, skipping comments and strings.
-fn tooDeep(source: []const u8) ?[2]usize {
+const TooDeep = struct { line: usize, col: usize, what: []const u8 };
+
+/// The first place the source nests deeper than `max_nesting`, found with Zig's own tokenizer so string, character
+/// and comment contents never count. Plain ZON tokens (names, numbers, strings, `=`, `,`, closers) reset the run of
+/// "other" tokens (prefix operators, keywords, openers), which the parser also recurses on.
+fn tooDeep(source: [:0]const u8) ?TooDeep {
+    var tokens = std.zig.Tokenizer.init(source);
     var depth: usize = 0;
-    var line: usize = 1;
-    var col: usize = 0;
-    var i: usize = 0;
-    while (i < source.len) : (i += 1) {
-        const c = source[i];
-        col += 1;
-        switch (c) {
-            '\n' => {
-                line += 1;
-                col = 0;
-            },
-            '/' => if (i + 1 < source.len and source[i + 1] == '/') {
-                while (i + 1 < source.len and source[i + 1] != '\n') i += 1;
-            },
-            '"' => {
-                while (i + 1 < source.len and source[i + 1] != '"' and source[i + 1] != '\n') {
-                    i += 1;
-                    if (source[i] == '\\' and i + 1 < source.len) i += 1;
-                }
-                if (i + 1 < source.len and source[i + 1] == '"') i += 1;
-            },
-            '{' => {
+    var run: usize = 0;
+    while (true) {
+        const t = tokens.next();
+        const what: ?[]const u8 = switch (t.tag) {
+            .eof, .invalid => return null, // the parser reports these
+            .l_brace, .l_paren, .l_bracket => blk: {
                 depth += 1;
-                if (depth > max_nesting) return .{ line, col };
+                run += 1;
+                break :blk if (depth > max_nesting) "nesting is deeper than 64 levels" else null;
             },
-            '}' => depth -|= 1,
-            else => {},
+            .r_brace, .r_paren, .r_bracket => blk: {
+                depth -|= 1;
+                run = 0;
+                break :blk null;
+            },
+            .period, .identifier, .number_literal, .string_literal, .multiline_string_literal_line, .char_literal, .equal, .comma => blk: {
+                if (t.tag != .period) run = 0;
+                break :blk null;
+            },
+            else => blk: {
+                run += 1;
+                break :blk null;
+            },
+        };
+        const found = what orelse if (run > max_nesting) "more than 64 prefix operators or keywords in a row" else continue;
+        var line: usize = 1;
+        var line_start: usize = 0;
+        for (source[0..t.loc.start], 0..) |c, i| {
+            if (c == '\n') {
+                line += 1;
+                line_start = i + 1;
+            }
         }
+        return .{ .line = line, .col = t.loc.start - line_start + 1, .what = found };
     }
-    return null;
 }
 
 /// Polls one effect file and swaps in its new definition.
@@ -139,12 +150,16 @@ pub const Watcher = struct {
     pub fn init(gpa: Allocator, io: std.Io, path: []const u8, report: *std.Io.Writer, o: LoadOptions) !Watcher {
         const owned = try gpa.dupe(u8, path);
         errdefer gpa.free(owned);
-        const read = readFile(gpa, io, owned) catch |err| {
+        const stamp = statFile(io, owned) catch |err| {
             report.print("{s}: error: cannot read the file: {s}\n", .{ path, @errorName(err) }) catch {};
             return err;
         };
-        defer gpa.free(read.source);
-        const loaded = try load(gpa, owned, read.source, report, o);
+        const source = readSource(gpa, io, owned) catch |err| {
+            report.print("{s}: error: cannot read the file: {s}\n", .{ path, @errorName(err) }) catch {};
+            return err;
+        };
+        defer gpa.free(source);
+        const loaded = try load(gpa, owned, source, report, o);
         return .{
             .gpa = gpa,
             .io = io,
@@ -152,7 +167,7 @@ pub const Watcher = struct {
             .options = o,
             .current = loaded,
             .id = @intCast(next_id.fetchAdd(1, .monotonic) % 65535 + 1),
-            .stamp = read.stamp,
+            .stamp = stamp,
         };
     }
 
@@ -184,16 +199,20 @@ pub const Watcher = struct {
         w.since_poll += dt;
         if (w.since_poll < poll_interval) return false;
         w.since_poll = 0;
-        const read = readFile(w.gpa, w.io, w.path) catch |err| {
-            if (!w.unreadable) report.print("{s}: error: cannot read the file: {s}\n", .{ w.path, @errorName(err) }) catch {};
-            w.unreadable = true;
+        // Stat first; the file is read only when its stamp changed.
+        const stamp = statFile(w.io, w.path) catch |err| {
+            w.fail(err, report);
             return false;
         };
-        defer w.gpa.free(read.source);
         w.unreadable = false;
-        if (std.meta.eql(read.stamp, w.stamp)) return false;
-        w.stamp = read.stamp;
-        const loaded = load(w.gpa, w.path, read.source, report, w.options) catch return false;
+        if (std.meta.eql(stamp, w.stamp)) return false;
+        w.stamp = stamp;
+        const source = readSource(w.gpa, w.io, w.path) catch |err| {
+            w.fail(err, report);
+            return false;
+        };
+        defer w.gpa.free(source);
+        const loaded = load(w.gpa, w.path, source, report, w.options) catch return false;
         w.retired.append(w.gpa, .{ .loaded = w.current, .owner = w.tag() }) catch {
             loaded.deinit(w.gpa);
             return false;
@@ -202,6 +221,11 @@ pub const Watcher = struct {
         w.generation +%= 1;
         if (w.generation == 0) w.generation = 1;
         return true;
+    }
+
+    fn fail(w: *Watcher, err: anyerror, report: *std.Io.Writer) void {
+        if (!w.unreadable) report.print("{s}: error: cannot read the file: {s}\n", .{ w.path, @errorName(err) }) catch {};
+        w.unreadable = true;
     }
 
     /// Frees retired definitions no emitter of `sys` uses any more.
@@ -218,12 +242,12 @@ pub const Watcher = struct {
         }
     }
 
-    const Read = struct { source: [:0]u8, stamp: Stamp };
+    fn statFile(io: std.Io, path: []const u8) !Stamp {
+        const stat = try std.Io.Dir.cwd().statFile(io, path, .{});
+        return .{ .mtime = stat.mtime.nanoseconds, .size = stat.size };
+    }
 
-    fn readFile(gpa: Allocator, io: std.Io, path: []const u8) !Read {
-        const dir = std.Io.Dir.cwd();
-        const stat = try dir.statFile(io, path, .{});
-        const source = try dir.readFileAllocOptions(io, path, gpa, .limited(1 << 20), .of(u8), 0);
-        return .{ .source = source, .stamp = .{ .mtime = stat.mtime.nanoseconds, .size = stat.size } };
+    fn readSource(gpa: Allocator, io: std.Io, path: []const u8) ![:0]u8 {
+        return std.Io.Dir.cwd().readFileAllocOptions(io, path, gpa, .limited(1 << 20), .of(u8), 0);
     }
 };
