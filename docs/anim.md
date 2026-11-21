@@ -161,12 +161,28 @@ manually, give the module a `gk_anim` import from the GabKit dependency.
 
 ## Editing animations
 
-`zig build anim-edit -- <png-folder> [--manifest NAME.anim.zon]` (from `host/`; paths resolve from the repository root,
-like the demos) is a desktop tool for a PNG-folder set: one PNG per frame plus `sprites.anim.zon`. It previews the clips
+`zig build anim-edit -- <png-folder | project-root> [--manifest NAME.anim.zon] [--set REL_PATH]` (from `host/`; paths
+resolve from the repository root, like the demos) is a desktop tool for PNG-folder sets: one PNG per frame plus
+`sprites.anim.zon`. Give it a set's folder to edit that set, or a project root to work on all of them (below). It previews the clips
 with the real GabKit drawer and `anim.Player`, edits the manifest and saves it. It is a Dear ImGui development tool
 (Linux and Windows; `zig build anim-edit -Dtarget=x86_64-windows` builds the Windows executable) and ships in no game.
 Aseprite and Caelus sheets are rejected with a message: bake those with `zig build sprite-bake`.
 
+- **Project mode:** a folder that holds no `sprites.anim.zon` of its own (and no `--manifest`) is a project root. The editor
+  walks it for every `*.anim.zon`, skipping dot-directories, `zig-pkg`, `zig-out` and `artifacts`; each file is one set, so
+  a folder may hold several. A Sets panel above the clips lists them by path relative to the root (a non-default manifest
+  name is appended) with their clip counts, or "parse error". The manifest names no format, so Aseprite and Caelus
+  manifests are listed too and simply fail to bake in the editor; bake those with `sprite-bake`. One set is open at a
+  time, and clicking another switches to it. The open set shows `*` for unsaved edits and `[bake failed]` after a failed
+  bake. Switching away from unsaved edits asks: Save and switch, Discard and switch, or Cancel; a set that does not
+  open (a manifest that does not parse) leaves the current one open with the reason in the status bar. Below the sets,
+  every folder that holds PNGs but no `*.anim.zon` has a **Create set** button. It writes a starter `sprites.anim.zon`
+  with `.default_ms = 100` and one clip per filename prefix (`walk_1.png`, `walk_2.png`, ... become the clip `walk` with
+  the pattern `walk_*`; the explicit file list is used if that pattern would select anything else), through the same
+  writer and atomic rename as Save, and opens it. PNGs without a `_<digits>` suffix are left out; the status bar counts
+  them. Rescan (and Create set) walk the root again. `--set REL_PATH` opens a set first (its folder, or
+  `folder/NAME.anim.zon`) and forces project mode on a root that holds a manifest of its own. Hot reload watches only the
+  open set.
 - **Preview:** play and pause (Space), step a frame (Left, Right), speed 0.25x to 4x, integer zoom or fit, a checkerboard,
   dark or light background, and a preview-only loop mode that never touches the manifest. Events flash their name in the
   preview when the player enters their frame.
@@ -195,8 +211,9 @@ Keep mine (a later Save overwrites the file). A failing bake or an invalid edit 
 the reason in the status bar. A bake of the 47-frame generated army set takes under 10 ms in a normal build (the three-frame fixture 0.2 ms), so it runs on the UI thread.
 
 `--shot OUT.png [--frames N]` renders the whole UI headless on SDL's offscreen video driver into a texture and writes it;
-`--check` runs a scripted edit, save, hot-reload and conflict session on a scratch copy under `artifacts/`. Both run in
-`zig build test` over the army art (skipped without a Vulkan device).
+`--check` runs a scripted edit, save, hot-reload and conflict session on a scratch copy under `artifacts/`, then a project
+session (dirty switch prompt, Discard and Save switches, Create set, a set that fails to open). `--shot` takes `--set REL_PATH`
+in project mode. Both run in `zig build test` over the army art (skipped without a Vulkan device).
 
 ## JSON-hash sheets
 

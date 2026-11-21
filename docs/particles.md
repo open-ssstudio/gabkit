@@ -2,7 +2,7 @@
 
 `gabkit.particles` (also `gk_particles`) is GabKit's own particle module: effects defined as plain data in `.zon`,
 Unity-Shuriken-style modules, a CPU simulation with zero allocation per step, and draw instances the host sends through
-its sprite layers. It is headless (no SDL), 2D, and meant for **simple high-volume gameplay effects written by hand or
+its sprite layers (the instanced particle layer by default). It is headless (no SDL), 2D, and meant for **simple high-volume gameplay effects written by hand or
 by agents**: hit sparks, coin bursts, dust, auras, level-up flourishes. Presentation only: nothing in the simulation of
 a game may depend on a particle.
 
@@ -226,24 +226,48 @@ set's region id (`Instance.no_region` for a solid square), and the renderer's bl
 
 ## Drawing (host adapter)
 
-`host.particles` (`host/src/particles.zig`) fills the host's draw commands from instances. Like `Drawer.loadSpriteSet` it
+`host.particles` (`host/src/particles.zig`) fills the host's draw data from instances. Like `Drawer.loadSpriteSet` it
 takes the instances and the sprite set structurally (`particles.Instance`, `anim.SpriteSet`), so the host package imports
-neither module:
+neither module. **The default path is the instanced particle layer** (`Layer.particles`, `docs/host.md`): one draw per
+blend, with rotation, a per-particle straight tint (alpha included) and flip done in the vertex shader, and 32 bytes per
+particle instead of a `gpu.World` quad (4 vertices) each:
 
 ```zig
+const sheet = try drawer.loadSpriteSheet(set, pages, .{});    // once; set.regions is the 28-byte gk_anim.Region
 const n = system.emit(&instances);
-const w = host.particles.world(&world, instances[0..n], set, sheet.texture, .{ .origin = view_origin, .scale = view_scale, .diag = &diag });
-layers[i] = .{ .world = world[0..w] };
+var layers: [host.particles.layer_blends.len]gpu.Layer = undefined;   // at most one per blend
+const used = host.particles.particleLayers(&layers, &records, instances[0..n], set, sheet, .{ .origin = view_origin, .scale = view_scale, .diag = &diag });
+// submit `used` in paint order (`gpu.Frame.layers`, with `.ui` and other layers around it)
 ```
 
+- `particleLayers` fills `records` (a `[]gpu.ParticleInstance` with room for every instance) through `particleInstances`
+  once per host blend (`straight_alpha`, `premultiplied_alpha`, `additive`, `additive_premultiplied`) and returns one
+  `gpu.ParticleLayer` per blend that has particles, borrowing `records`. **One particle layer per blend mode:** the host
+  blend follows the instance's effect blend and its page's alpha mode (`hostBlend`), so a set with several pages of
+  different alpha modes can need up to four. `particleInstances(out, instances, set, diag, blend)` is the single-blend
+  building block. The record's anchor is the pivot's position after turning the frame about its centre, `scale` is the
+  size over the frame's longer edge, `scale_y` stays 0 (uniform), `rotation` is the instance's, and `tint` is the
+  straight colour and alpha (the shader premultiplies for premultiplied blends).
+- Draw order is blend by blend (the order of `layer_blends`), not the emit order, so particles of different blends do
+  not interleave by `renderer.layer` or emitter. Within a blend the emit order holds. When exact interleaving matters,
+  use `world`, which draws one command per instance in emit order.
+- An instance without a region is a solid square, which the particle layer cannot draw: `particleInstances` skips it and
+  counts it in `diag.solids`. `host.particles.solids(&squares, instances[0..n], view)` writes those as `gpu.World` solid
+  squares (the same ones `world` draws, without rotation) to submit as a `.world` layer after the particle layers, so
+  they sit on top rather than in emit order. `fx-preview` does this, so an effect without a `.texture` draws fully in
+  both modes.
 - `world` writes one `gpu.World` per instance: a sprite with the region's page, rotation, a per-particle tint
   (premultiplied for the premultiplied blends) and the blend mapped from the effect and the page's alpha mode. An
   instance without a region becomes a solid square (which does not rotate); so does one naming a region the set lacks,
   which is also counted in the caller-owned `diag.unknown_regions` (the adapter keeps no global state). Sprites rotate and scale about the centre of
   the **untrimmed** frame, so trimmed and off-centre-pivot art behaves.
-- The instanced sprite layer (`Layer.sprites`) has no rotation, per-sprite tint or per-sprite blend, so it cannot draw
+- The army sprite layer (`Layer.sprites`) has no rotation, per-sprite tint or per-sprite blend, so it cannot draw
   fading, spinning particles. `spriteInstances` fills its 16-byte records anyway for the cases it fits (a crowd of upright,
   uniformly coloured particles; the layer carries one tint and blend); it drops rotation and colour.
+- On the 2,000-particle `stress.zon` (additive, one blend) the particle layer draws in 1 draw with about 63 KB uploaded
+  per frame against 634 KB for `world`, and the drawer's prepare plus staging drops from about 0.077 ms to 0.0024 ms
+  (ReleaseFast, llvmpipe; `fx-preview --check` against `--check --world`). The adapter fill is about equal (0.08 ms, mostly
+  `emit`), so the saving is in the drawer and the upload.
 
 ## Hot reload
 
@@ -271,19 +295,21 @@ watcher.collect(&system);
 
 ```sh
 cd host
-zig build fx-preview -- <effect.zon> [--sprites <baked set prefix>] [--watch] [--shot out.png] [--seconds S] [--check]
+zig build fx-preview -- <effect.zon> [--sprites <baked set prefix>] [--watch] [--shot out.png] [--seconds S] [--check] [--world]
 ```
 
 Run from the repository root by the build step, so paths are relative to it. It opens a window with a dark background and
 plays the effect at the centre (replayed half a second after it finishes); click to play it at the cursor; counts go to
-the log. `--watch` reloads the file when it changes. Without `--sprites` it draws with the built-in `fx` set generated by
+the log. It draws through the instanced particle layer; `--world` draws per-particle `gpu.World` quads instead, for
+comparison. `--watch` reloads the file when it changes. Without `--sprites` it draws with the built-in `fx` set generated by
 `tools/fx-gen.zig` (clips `dot`, `star`, `ring`, `spark`, `smoke`, `coin`, `twinkle`; no third-party art); a baked set
 prefix names `<prefix>.gkss` and `<prefix>-0.png`, ... from `zig build sprite-bake`.
 
 - `--shot out.png --seconds S` simulates S seconds (default 0.4) of a fresh play offscreen and writes one frame.
 - `--check` is headless (`host/tools/fx/stress.zon` is its high-volume case). It plays the effect for 480 fixed steps, with offscreen rendering when a GPU device exists, and
-  prints particles peak, emitted, dropped, instances drawn, draws, the median step time, and the allocation bytes and
-  calls through a counting allocator over the 300 measured frames. It fails on any warm allocation.
+  prints particles peak, emitted, dropped, instances drawn, draws, the median step time, the median adapter fill time
+  (drain plus records), the median drawer prepare time (prepare plus staging), the median upload bytes per frame, and the
+  allocation bytes and calls through a counting allocator over the 300 measured frames. It fails on any warm allocation.
 
 `cd host && zig build test` runs `--check` for each example and the adapter's unit tests.
 

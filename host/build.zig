@@ -232,7 +232,7 @@ pub fn build(b: *std.Build) void {
     fx_run.addPassthruArgs();
     fx_run.stdio = .inherit;
     fx_run.setCwd(b.path(".."));
-    b.step("fx-preview", "Preview a particle effect: fx-preview -- <effect.zon> [--sprites P] [--watch] [--shot out.png] [--seconds S] [--check]").dependOn(&fx_run.step);
+    b.step("fx-preview", "Preview a particle effect: fx-preview -- <effect.zon> [--sprites P] [--watch] [--shot out.png] [--seconds S] [--check] [--world]").dependOn(&fx_run.step);
     const fx_bench_step = b.step("fx-bench", "Benchmark GabKit particles against Effekseer (needs -Deffekseer=true): fx-bench -- [--counts 500,2000,10000] [--frames N] [--shot-dir DIR] [--shot-count N]");
     if (effekseer) {
         const bench = executable(b, native, "fx-bench", "tools/fx-bench.zig");
@@ -282,7 +282,7 @@ pub fn build(b: *std.Build) void {
     anim_edit_run.addPassthruArgs();
     anim_edit_run.stdio = .inherit;
     anim_edit_run.setCwd(b.path(".."));
-    const anim_edit_step = b.step("anim-edit", "Edit a PNG-folder sprite set's animations (Dear ImGui dev tool)");
+    const anim_edit_step = b.step("anim-edit", "Edit PNG-folder sprite sets (a set folder or a project root; Dear ImGui dev tool)");
     // A cross build (-Dtarget=x86_64-windows from Linux) is built and installed, not run.
     if (target.result.os.tag == b.graph.host.result.os.tag and target.result.cpu.arch == b.graph.host.result.cpu.arch) {
         anim_edit_step.dependOn(&anim_edit_run.step);

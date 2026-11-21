@@ -159,6 +159,8 @@ pub const Run = struct {
     instanced: bool = false,
     /// An external layer, also vertex-less: `first` indexes the drawer's external draws. Always `instanced` too.
     external: bool = false,
+    /// A particle-layer draw, vertex-less: `first` indexes the drawer's particle draws. Always `instanced` too.
+    particles: bool = false,
 };
 
 pub const Batch = struct {
@@ -324,6 +326,12 @@ pub const Batch = struct {
             .instanced = true,
         };
         batch.run_count += 1;
+    }
+
+    /// Add a vertex-less run for a particle layer. The caller has checked that the clip is not empty.
+    pub fn particleRun(batch: *Batch, texture: Texture, sample: Sample, straight: bool, draw_index: u32) void {
+        batch.instancedRun(texture, sample, straight, draw_index);
+        batch.runs[batch.run_count - 1].particles = true;
     }
 
     /// Add a vertex-less run that an external layer draws. `texture` is any texture of the device.

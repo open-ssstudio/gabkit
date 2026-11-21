@@ -734,6 +734,54 @@ Run `zig build shot -- --world-benchmark` in `host/` to time 5,000 sprites acros
 distributions. It reports draw count and CPU time for preparation, encoding and submission.
 Fence waits run outside the measured interval.
 
+### Instanced particle layers
+
+`Layer.particles` draws a `ParticleLayer`: the same `SpriteSheet` as a sprites layer and a slice of 32-byte
+`ParticleInstance` records, so rotated, tinted, fading and stretched particles cost one `6 * n` vertex draw instead of
+one `gpu.World` quad each. The army path (`SpriteInstance`, 16 bytes, `sprite-instanced.vert`) is unchanged.
+
+```zig
+pub const ParticleInstance = extern struct {
+    x: f32, y: f32,      // pivot anchor, layer units
+    scale: f32,          // > 0; the horizontal scale, and the vertical one when scale_y is 0
+    rotation: f32 = 0,   // radians, clockwise positive in y-down target pixels
+    region: u16,         // clamped to the last region by the shader
+    flags: u8 = 0,       // bit 0 = flip_x, as SpriteInstance
+    pad: u8 = 0,
+    tint: u32 = 0xffff_ffff, // straight RGBA, red in the low byte (ParticleInstance.packColor)
+    scale_y: f32 = 0,    // 0 = same as scale (a zeroed record stays uniform); negative flips vertically
+    reserved: u32 = 0,
+};
+```
+
+`ParticleLayer` has `sheet`, `instances`, `origin`, `scale`, `blend`, `filter`, `tint` and `snap` with the meaning they
+have in `SpriteLayer`, and neither `flash` nor `revision`. `spriteLayer`'s validation applies: the blend must be
+`straight_alpha`, `premultiplied_alpha`, `additive` or `additive_premultiplied`, the sheet texture an array, `origin`
+and `scale` finite; an empty slice draws nothing. Blend is per layer, so a frame that mixes blends draws one particle
+layer per blend, in paint order.
+
+`sprite-particle.vert` has no vertex input. It builds each corner from the region record, flips (mirrors the quad
+and its texture coordinates about the anchor), scales by `(scale, scale_y)`, then rotates about the pivot anchor, and it
+feeds the same fragment shaders as the sprites layer (blend code in `mode.x`, page in `mode.w`; the flash output is
+zero). The instance tint is straight: the shader premultiplies it when the layer blend is premultiplied
+(`premultiplied_alpha`, `additive_premultiplied`) and multiplies the result by `ParticleLayer.tint`, which the owner
+premultiplies as for sprites. The region lookup, clamp and snap code is textually identical to
+`sprite-instanced.vert` (the shader build has no include step that would leave the army shader's artifacts untouched),
+so keep the two in step. With rotation 0 the quad matches `sprite-instanced.vert` exactly, including edge snapping;
+with a rotation, `snap` rounds the pivot anchor to a whole pixel and the quad then turns about it unsnapped (within half
+a pixel of the unsnapped position; this is not `Batch.quad`'s rounding of a rotated sprite's top-left corner). It adds
+two pipelines, premultiplied-over and straight-over, beside the instanced pair, created in `Set.init` so warm covers them.
+
+Particles change every frame, so there is no residency: each slot owns a second storage buffer (`particles`) with its
+staging buffer, grown to a power of two at frame boundaries, and every frame stages all particle layers back to back,
+each draw getting a base in 32-byte records. Sprite layers keep their own 16-byte buffer, their leading resident layers
+and `max_resident`/`revision`/Debug fingerprint checks exactly as before; a frame with both uploads both buffers.
+`Stats.quads` counts particles too, `Stats.draws` counts one draw per layer, and `Stats.particle_upload_bytes` reports
+`32 * n` (separate from `instance_upload_bytes`). Zero allocation per frame holds once warm, with this contract: warm
+with a particle layer at the peak particle count (pass it in `WarmOptions.frame`). The particle buffer grows to a power of
+two at a frame boundary, and the growth allocates through SDL, so a frame with more particles than warm saw allocates
+once per slot. Warm reserves all three slots, creates the particle pipelines and tracks the sheet's texture.
+
 ## Audio
 
 `host.audio.Mixer.init` returns an allocator-owned mixer at a stable address and opens one initially paused SDL
@@ -813,9 +861,9 @@ zig build agent-smoke        # drive the example headless with a script (see Age
 zig build test-agent         # the same example as a child process: exit codes, messages, shot determinism
 ```
 
-`scripts/shaders.sh` covers `quad.vert`, `sprite-instanced.vert`, the fragment shaders and the Effekseer shaders
-(below). For Metal it moves the instanced vertex shader's two storage buffers behind its uniform block, as it does
-for the paint table.
+`scripts/shaders.sh` covers `quad.vert`, `sprite-instanced.vert`, `sprite-particle.vert`, the fragment shaders and the
+Effekseer shaders (below). For Metal it moves the two instanced vertex shaders' storage buffers behind their uniform
+block, as it does for the paint table.
 
 Normal builds embed checked-in SPIR-V and MSL. The shader regeneration option enables the pinned
 glslang and SPIRV-Cross packages. Regeneration uses CMake, Ninja and Python 3. Each MSL header comment
@@ -945,11 +993,11 @@ crowd and at most four overall, instance uploads equal to the crowd layer alone 
 full population with nobody free,
 a sorted order and culling. `--video FILE.mp4` records 20 s at 60 fps (plus a 960 x 540 Discord copy), `--shot FILE.png` one frame.
 
-`zig build anim-edit -- <png-folder>` is the sprite animation editor (`tools/anim-edit.zig` and `tools/anim-edit/`): Dear ImGui
+`zig build anim-edit -- <png-folder | project-root>` is the sprite animation editor (`tools/anim-edit.zig` and `tools/anim-edit/`): Dear ImGui
 1.92.9b through cimgui, SDL3 and SDL GPU backends behind a small C++ shim, the in-process sprite baker (`gk_sprite_bake` from the
 root package, built without astc-encoder) and the real `Drawer` for the preview. See [Editing animations](anim.md#editing-animations).
-`zig build test-anim-edit` runs its model tests (manifest round trip, pivot math, edits), a headless UI shot and a scripted
-edit/save/hot-reload session on lavapipe.
+`zig build test-anim-edit` runs its model and project tests (manifest round trip, pivot math, edits, set discovery, starter
+manifests), a headless UI shot and scripted single-set and project sessions on lavapipe.
 
 ```sh
 zig build example -- <resss02.uib> <asset-base> <font-asset-root> [screenshot.png]
