@@ -52,3 +52,22 @@ index references, clip totals, cycle totals, reserved bytes, finite pivots, and 
 Region rectangles must be nonempty and lie within both their atlas page and their untrimmed
 source at the recorded trim offset. The reader validates the metadata separately from PNG
 decoding. A scope loader can compare decoded PNG dimensions with the page records.
+
+## ASTC companion pages
+
+A bake with `--astc` also writes `<name>-<i>.astc` beside each `<name>-<i>.png`. The blob does not change
+and stays version 1. Each `.astc` file has the same dimensions as the page record and the PNG, which are
+multiples of the block size. Each region's padded footprint (the region plus the bake's extrusion on every
+side) starts on the block grid. The file is the standard ARM `.astc` layout, little-endian:
+
+| Offset | Size | Field |
+|---:|---:|---|
+| 0 | 4 | Magic `13 AB A1 5C` |
+| 4 | 3 | Block x, y, z (z is 1) |
+| 7 | 3 | Image width, `u24` |
+| 10 | 3 | Image height, `u24` |
+| 13 | 3 | Image depth, `u24`, 1 |
+| 16 | 16 * ceil(width / bx) * ceil(height / by) | Blocks, row-major, top row first |
+
+The pixels are LDR RGBA with the same alpha mode as the PNG, linear (not sRGB). The generated module's
+`astc_block` is the block size, or null for a bake without ASTC.

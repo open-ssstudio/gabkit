@@ -8,7 +8,7 @@ a sound or spawn a visual effect. A simulation must never wait for a sprite even
 
 Put the inputs for a scope in a dedicated directory. The host-side baker uses the pinned stb PNG codec
 and needs Zig and host libc. It writes `<name>.gkss`, `<name>.zig` and `<name>-0.png`, `<name>-1.png`,
-etc. See the [sprite-set layout](formats/sprite-set.md) for the binary contract.
+etc. Add [`--astc`](#astc-pages) for GPU-compressed `<name>-0.astc`, etc. See the [sprite-set layout](formats/sprite-set.md) for the binary contract.
 
 ```sh
 zig build sprite-bake -- bulldog assets/bulldog out/bulldog
@@ -72,6 +72,50 @@ axis and the configurable maximum is 4096. One pixel of edge extrusion is the de
 An oversized tile reports the source frame's name. The default multiplies RGB by alpha with integer
 rounding. Use `--straight` or `.premultiply = false` for straight RGBA. The resulting alpha mode is
 recorded per page.
+
+## ASTC pages
+
+A PNG page costs 32 bits per pixel in GPU memory. `--astc 4x4|5x5|6x6|8x8` (build option
+`.astc = .@"4x4"`) also encodes every page as ASTC, 8, 5.12, 3.56 or 2 bits per pixel, and writes
+`<name>-<i>.astc` beside `<name>-<i>.png`. Larger blocks are smaller and blurrier. The encoder is ARM
+astc-encoder 5.7.1, built from source into the baker only: LDR profile (linear, matching the host's
+`R8G8B8A8_UNORM` pages), medium quality, encoded from the same RGBA as the PNG after the premultiply or
+straight conversion. It uses every CPU core. The bytes do not depend on the thread count or the CPU.
+Any other `--astc` value is a usage error. The blob and the generated module's ids do not change, apart
+from `pub const astc_block: ?[2]u8`, which is `.{ 4, 4 }` and so on when baked with ASTC and null otherwise.
+Without `--astc` the blob and PNG pages are unchanged; the generated module gains `astc_block = null`.
+
+With ASTC on, each tile's footprint (the tile plus its extrusion) is rounded up to whole blocks on both
+axes and placed on the block grid, so no block holds pixels of two sprites and compression error cannot
+bleed colour across sprites. The rounding area is transparent. Page dimensions are block multiples, and the
+PNG pages use the same dimensions, so the `.gkss` page records match both files. The rounding costs atlas
+area, so a scope may need more pages. A tile whose rounded footprint exceeds `--page-size` is an oversized
+tile.
+
+The build helper returns `.astc_pages`, which follow the rule of `.pages`: individual paths with a
+`.page_count`, empty with `.page_count = null` (the `.directory` holds every `.astc` file then). It is also
+empty without `.astc`. Install both formats and pick at scope load. `supportsAstc` asks the GPU whether it
+samples the block size:
+
+```zig
+const bulldog = gabkit.addSpriteSet(b, dep, .{ .name = "bulldog", .source = b.path("assets/bulldog"), .astc = .@"4x4" });
+for (bulldog.astc_pages, 0..) |page, i| {
+    b.getInstallStep().dependOn(&b.addInstallFile(page, b.fmt("bulldog-{d}.astc", .{i})).step);
+}
+```
+
+```zig
+// png_pages and astc_pages hold the bytes of bulldog-<i>.png and bulldog-<i>.astc in page order.
+const pages = if (Bulldog.astc_block) |block|
+    (if (drawer.supportsAstc(block)) astc_pages else png_pages)
+else
+    png_pages;
+const atlas = try drawer.loadSpriteSet(set, pages, .{});
+```
+
+The host recognises `.astc` bytes by their magic and uploads the blocks without decoding them. All pages
+of a set must share one format. ASTC pages have no mip levels. PNG stays the desktop path: most desktop
+GPUs do not sample ASTC.
 
 ## PNG frames and `.anim.zon`
 

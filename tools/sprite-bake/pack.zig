@@ -1,6 +1,7 @@
 const std = @import("std");
 const anim = @import("gk_anim");
 const png = @import("png.zig");
+const astc = @import("astc.zig");
 const diagnostics = @import("diagnostics.zig");
 const Scale = @import("scale.zig").Scale;
 const Allocator = std.mem.Allocator;
@@ -80,7 +81,15 @@ const Bin = struct {
     }
 };
 
-pub const Options = struct { page_size: u16 = 2048, padding: u16 = 1, premultiply: bool = true };
+pub const Options = struct {
+    page_size: u16 = 2048,
+    padding: u16 = 1,
+    premultiply: bool = true,
+    /// Rounds every tile footprint up to whole blocks so tiles never share an ASTC block. Encoding is `bake`'s job.
+    astc: ?astc.Block = null,
+    /// ASTC encoder threads; 0 means one per CPU. The output does not depend on it.
+    astc_threads: u32 = 0,
+};
 pub const Result = struct { regions: []anim.Region, images: []png.Image };
 
 /// All allocations belong to the bake arena.
@@ -97,12 +106,17 @@ pub fn pack(a: Allocator, sources: []const Source, opts: Options, scale: Scale) 
         const source = if (identity) original else try downscale(a, original, scale, opts.premultiply);
         const trimmed = try trim(a, source.image);
         const image = trimmed.image;
-        if (@as(u32, image.width) + 2 * @as(u32, opts.padding) > opts.page_size or
-            @as(u32, image.height) + 2 * @as(u32, opts.padding) > opts.page_size)
-        {
-            diagnostics.err("frame '{s}' trims to {d}x{d}, too large for a {d}px page with {d}px extrusion", .{
-                source.name, image.width, image.height, opts.page_size, opts.padding,
-            });
+        if (footprint(image.width, opts) > opts.page_size or footprint(image.height, opts) > opts.page_size) {
+            if (opts.astc) |block| {
+                diagnostics.err("frame '{s}' trims to {d}x{d}, too large for a {d}px page with {d}px extrusion: {d}x{d}px after rounding to {d}x{d} ASTC blocks", .{
+                    source.name, image.width, image.height, opts.page_size, opts.padding,
+                    footprint(image.width, opts), footprint(image.height, opts), block.size(), block.size(),
+                });
+            } else {
+                diagnostics.err("frame '{s}' trims to {d}x{d}, too large for a {d}px page with {d}px extrusion", .{
+                    source.name, image.width, image.height, opts.page_size, opts.padding,
+                });
+            }
             return error.OversizedFrame;
         }
         const key = try a.alloc(u8, 4 + image.pixels.len * 4);
@@ -149,8 +163,8 @@ pub fn pack(a: Allocator, sources: []const Source, opts: Options, scale: Scale) 
     var bins: std.ArrayList(Bin) = .empty;
     for (order) |id| {
         const tile = &tiles.items[id];
-        const w = tile.image.width + 2 * opts.padding;
-        const h = tile.image.height + 2 * opts.padding;
+        const w: u16 = @intCast(footprint(tile.image.width, opts));
+        const h: u16 = @intCast(footprint(tile.image.height, opts));
         var page: usize = bins.items.len;
         var used: Rect = .{ .w = w, .h = h };
         var short: u16 = std.math.maxInt(u16);
@@ -194,8 +208,10 @@ pub fn pack(a: Allocator, sources: []const Source, opts: Options, scale: Scale) 
     for (tiles.items) |tile| {
         const page = images[tile.page];
         for (0..tile.rect.h) |y| {
+            if (y >= @as(usize, tile.image.height) + 2 * opts.padding) break;
             const sy: usize = @min(y -| opts.padding, tile.image.height - 1);
             for (0..tile.rect.w) |x| {
+                if (x >= @as(usize, tile.image.width) + 2 * opts.padding) break;
                 const sx: usize = @min(x -| opts.padding, tile.image.width - 1);
                 var sample = tile.image.pixels[sy * tile.image.width + sx];
                 if (opts.premultiply and identity) {
@@ -206,6 +222,13 @@ pub fn pack(a: Allocator, sources: []const Source, opts: Options, scale: Scale) 
         }
     }
     return .{ .regions = regions, .images = images };
+}
+
+/// Extent of a tile plus its extrusion, rounded up to whole ASTC blocks when baking ASTC.
+pub fn footprint(extent: u16, opts: Options) u32 {
+    const padded = @as(u32, extent) + 2 * @as(u32, opts.padding);
+    const block: u32 = if (opts.astc) |b| b.size() else 1;
+    return (padded + block - 1) / block * block;
 }
 
 fn scaledPivot(pivot: f32, scale: Scale) f32 {

@@ -917,22 +917,35 @@ pub const Drawer = struct {
         return drawer.uploadPages(&.{.{ .pixels = pixels, .width = w, .height = h, .pitch = pitch }}, false, options);
     }
 
-    /// Decode PNG or JPEG pages in layer order using only the CPU image decoder.
+    /// Decode PNG or JPEG pages in layer order using only the CPU image decoder, or upload `.astc`
+    /// pages without decoding. All pages must share one format and, for ASTC, one block size.
     pub fn loadImageArray(drawer: *Drawer, pages: []const []const u8, options: TextureOptions) !Texture {
         return drawer.loadImages(pages, null, options);
     }
 
-    /// Decode baked pages with the CPU decoder and check their dimensions against set.pages.
+    /// Load baked pages (PNG, JPEG or ASTC) and check their dimensions against set.pages.
     pub fn loadSpriteSet(drawer: *Drawer, set: anytype, pages: []const []const u8, options: TextureOptions) !Texture {
         if (pages.len != set.pages.len) return error.SpritePageMismatch;
         return drawer.loadImages(pages, set.pages, options);
     }
 
+    /// Whether `.astc` pages with this block footprint can be uploaded and sampled as array layers.
+    pub fn supportsAstc(drawer: *const Drawer, block: [2]u8) bool {
+        const format_id = image.astcFormat(block) orelse return false;
+        return drawer.supportsArray(format_id);
+    }
+
+    fn supportsArray(drawer: *const Drawer, format_id: sdl.SDL_GPUTextureFormat) bool {
+        return sdl.SDL_GPUTextureSupportsFormat(drawer.device.handle, format_id, sdl.SDL_GPU_TEXTURETYPE_2D_ARRAY, sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER);
+    }
+
     fn loadImages(drawer: *Drawer, pages: []const []const u8, metadata: anytype, options: TextureOptions) !Texture {
         try drawer.checkArrayLayers(pages.len);
+        const compressed = try image.format(pages[0]) == .astc;
         var width: u32 = 0;
         var height: u32 = 0;
         for (pages, 0..) |bytes, i| {
+            if ((try image.format(bytes) == .astc) != compressed) return error.MixedTextureFormats;
             const size = try image.dimensions(bytes);
             if (@TypeOf(metadata) != @TypeOf(null)) {
                 if (size.width != metadata[i].width or size.height != metadata[i].height) return error.SpritePageMismatch;
@@ -940,7 +953,58 @@ pub const Drawer = struct {
             width = @max(width, size.width);
             height = @max(height, size.height);
         }
+        if (compressed) return drawer.uploadAstc(pages, width, height, options);
         return drawer.uploadTexture(pages, width, height, true, options);
+    }
+
+    /// Uploads the blocks as they are. A smaller page fills the top left of its layer; the rest of
+    /// that layer is left undefined.
+    fn uploadAstc(drawer: *Drawer, pages: []const []const u8, w: u32, h: u32, options: TextureOptions) !Texture {
+        const first = try image.astcInfo(pages[0]);
+        var total: u32 = 0;
+        for (pages) |bytes| {
+            const info = try image.astcInfo(bytes);
+            if (info.format != first.format) return error.MixedTextureFormats;
+            // Upload regions are whole blocks.
+            if (info.width % info.block[0] != 0 or info.height % info.block[1] != 0) return error.InvalidTextureSize;
+            total = std.math.add(u32, total, @intCast(info.payloadLen())) catch return error.InvalidTextureSize;
+        }
+        if (options.mips) return error.AstcMips;
+        if (!drawer.supportsArray(first.format)) return error.UnsupportedTextureFormat;
+        const device = drawer.device;
+        const layers: u32 = @intCast(pages.len);
+        const texture = try device.image(w, h, layers, first.format, sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER, true);
+        errdefer sdl.SDL_ReleaseGPUTexture(device.handle, texture);
+        const staging = try device.transfer(sdl.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, total);
+        defer sdl.SDL_ReleaseGPUTransferBuffer(device.handle, staging);
+        {
+            const raw = sdl.SDL_MapGPUTransferBuffer(device.handle, staging, false) orelse return error.TransferMap;
+            defer sdl.SDL_UnmapGPUTransferBuffer(device.handle, staging);
+            const dest: [*]u8 = @ptrCast(raw);
+            var offset: usize = 0;
+            for (pages) |bytes| {
+                const payload = (image.astcInfo(bytes) catch unreachable).payload(bytes); // Validated above.
+                @memcpy(dest[offset..][0..payload.len], payload);
+                offset += payload.len;
+            }
+        }
+        const cmd = try device.command();
+        const pass = sdl.SDL_BeginGPUCopyPass(cmd);
+        var offset: u32 = 0;
+        for (pages, 0..) |bytes, layer| {
+            const info = image.astcInfo(bytes) catch unreachable;
+            sdl.SDL_UploadToGPUTexture(pass, &.{ .transfer_buffer = staging, .offset = offset }, &.{
+                .texture = texture,
+                .layer = @intCast(layer),
+                .w = info.width,
+                .h = info.height,
+                .d = 1,
+            }, false);
+            offset += @intCast(info.payloadLen());
+        }
+        sdl.SDL_EndGPUCopyPass(pass);
+        if (!sdl.SDL_SubmitGPUCommandBuffer(cmd)) return error.GpuSubmit;
+        return .{ .handle = texture, .width = w, .height = h, .owner = device.handle, .mips = false, .layers = layers };
     }
 
     /// Upload RGBA8 pages in layer order, padding the right and bottom with transparent black.
