@@ -130,7 +130,7 @@ void gk_efk_set_layer(gk_efk_manager* manager, gk_efk_handle handle, int32_t lay
 // Hidden effects keep playing but are not drawn.
 void gk_efk_set_shown(gk_efk_manager* manager, gk_efk_handle handle, bool shown) GK_EFK_NOEXCEPT;
 
-// Camera for drawing, stored for step 2. Matrices are 16 floats in Effekseer's layout (row-major, row vectors, as
+// Camera for drawing, used by the renderer. Matrices are 16 floats in Effekseer's layout (row-major, row vectors, as
 // produced by the helpers below).
 void gk_efk_set_camera(gk_efk_manager* manager, const float view[16], const float projection[16]) GK_EFK_NOEXCEPT;
 void gk_efk_matrix_orthographic_rh(float width, float height, float near_z, float far_z, float out[16]) GK_EFK_NOEXCEPT;

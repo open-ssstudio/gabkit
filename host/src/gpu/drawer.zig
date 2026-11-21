@@ -128,21 +128,31 @@ pub const UiLayer = struct {
     patched: ?ui.emit.Cache.Span = null,
 };
 
-/// One layer of a `host.efk` manager's effects, drawn between the neighbouring layers in paint order. The frame calls
-/// `Manager.prepare` once per manager before its first render pass, with every layer the manager has in the frame, and
-/// `Manager.draw` where the layer sits. Set the manager's camera for the target first, for example with
-/// `Manager.setPixelCamera`. The manager must have been created with this drawer.
-pub const EffectsLayer = struct {
-    manager: host.efk.Manager,
-    /// Effekseer layer 0..31: the effects set with `Manager.setLayer`.
+/// A layer that code outside the drawer records and draws, so the drawer depends on none of it. The only user is
+/// `host.efk` (Effekseer, built with `.effekseer = true`; see `docs/effects.md`), which makes one with
+/// `Manager.externalLayer`; a frame with no external layer pays nothing for it. For each distinct `owner` the frame
+/// calls `vtable.prepare` once per command buffer, outside any render pass and before the first pass, with the bit of
+/// every `layer` that owner has in the frame set in `layer_mask`. `vtable.draw` then runs where the layer sits, inside a
+/// pass whose colour format is `target_format`, and returns its draw count. It leaves its own pipelines and buffers
+/// bound; the drawer rebinds what it needs.
+pub const ExternalLayer = struct {
+    /// Identity of the owner: layers with the same `owner` are prepared together.
+    owner: *anyopaque,
+    /// The owner's layer number 0..31.
     layer: u5 = 0,
+    vtable: *const VTable,
+
+    pub const VTable = struct {
+        prepare: *const fn (owner: *anyopaque, cmd: *sdl.SDL_GPUCommandBuffer, layer_mask: u32) anyerror!void,
+        draw: *const fn (owner: *anyopaque, pass: *sdl.SDL_GPURenderPass, layer: u5, target_format: sdl.SDL_GPUTextureFormat) anyerror!u32,
+    };
 };
 
 pub const Layer = union(enum) {
     ui: UiLayer,
     world: []const World,
     sprites: SpriteLayer,
-    effects: EffectsLayer,
+    external: ExternalLayer,
     /// Switch to this target. Null loads its existing contents. Later layers use its pixel coordinates.
     offscreen: struct { target: Offscreen, clear: ?draw.Color = black },
     /// Resume drawing to the primary target, preserving earlier primary layers.
@@ -294,7 +304,7 @@ const WarmTracking = struct {
             .ui => |display| for (display.textures) |texture| {
                 if (texture) |sample| try tracking.addSample(drawer, sample);
             },
-            .offscreen, .main, .effects => {},
+            .offscreen, .main, .external => {},
         };
         // The scratch upload, if used, occupies one of the spare entries.
         const texture_budget = options.textures orelse try std.math.add(usize, tracking.textures.count(), unallocated_arrays + 4);
@@ -684,8 +694,8 @@ pub const Drawer = struct {
     last_paint: std.ArrayList(u8) = .empty,
     visible_runs: std.ArrayList(batch.Run) = .empty,
     sprite_draws: std.ArrayList(SpriteDraw) = .empty,
-    effect_draws: std.ArrayList(EffectsLayer) = .empty,
-    logged_effects: bool = false,
+    external_draws: std.ArrayList(ExternalLayer) = .empty,
+    logged_external: bool = false,
     instance_count: u32 = 0,
     paint_revision: u64 = 0,
     passes: std.ArrayList(RenderPass),
@@ -816,7 +826,7 @@ pub const Drawer = struct {
         drawer.last_paint.deinit(drawer.allocator);
         drawer.visible_runs.deinit(drawer.allocator);
         drawer.sprite_draws.deinit(drawer.allocator);
-        drawer.effect_draws.deinit(drawer.allocator);
+        drawer.external_draws.deinit(drawer.allocator);
         drawer.command_positions.deinit(drawer.allocator);
     }
 
@@ -944,7 +954,7 @@ pub const Drawer = struct {
         // Acquire the entire batch before submitting any of it so pool depth cannot depend on GPU timing.
         for (commands, 0..) |*out, i| {
             out.* = try device.command();
-            try drawer.prepareEffects(out.*.?);
+            try drawer.prepareExternal(out.*.?);
             _ = drawer.encodeFrame(out.*.?, &drawer.slots[i % slot_count], target, drawer.pipelines, 0, &ranges, paints.len, instance_bytes, uploads);
             try tracking.encode(drawer, out.*.?, target);
         }
@@ -966,7 +976,7 @@ pub const Drawer = struct {
         const recycled = if (device.metal) &command_storage else commands;
         for (recycled, 0..) |*out, i| {
             out.* = try device.command();
-            try drawer.prepareEffects(out.*.?);
+            try drawer.prepareExternal(out.*.?);
             _ = drawer.encodeFrame(out.*.?, &drawer.slots[i % slot_count], target, drawer.pipelines, 0, &ranges, paints.len, instance_bytes, uploads);
             try tracking.encode(drawer, out.*.?, target);
         }
@@ -1281,7 +1291,7 @@ pub const Drawer = struct {
         drawer.batch.reset(if (drawer.prefix) |prefix| prefix.moving_clips else 0);
         drawer.batch.beginPass(main.width, main.height);
         drawer.sprite_draws.clearRetainingCapacity();
-        drawer.effect_draws.clearRetainingCapacity();
+        drawer.external_draws.clearRetainingCapacity();
         drawer.instance_count = 0;
         var active: RenderPass = .{ .clear = clear, .first_run = 0 };
         var main_started = false;
@@ -1320,7 +1330,7 @@ pub const Drawer = struct {
         for (layers) |layer| switch (layer) {
             .world => |commands| try drawer.world(commands, sample),
             .sprites => |sprites| try drawer.spriteLayer(sprites, sample),
-            .effects => |effects| try drawer.effectsLayer(effects),
+            .external => |external| try drawer.externalLayer(external),
             .ui => |display| try drawer.prepareUi(display, sample, false),
             .offscreen => |next| {
                 if (next.target.device.handle != drawer.device.handle) return error.WrongDevice;
@@ -1521,29 +1531,27 @@ pub const Drawer = struct {
         drawer.batch.instancedRun(sheet.texture, spriteSampleFor(sheet.texture, layer.filter, sample), layer.blend == .straight_alpha, index);
     }
 
-    fn effectsLayer(drawer: *Drawer, layer: EffectsLayer) !void {
-        if (layer.manager.state == null) return error.NoRenderer;
+    fn externalLayer(drawer: *Drawer, layer: ExternalLayer) !void {
         const clip = drawer.batch.clips[drawer.batch.depth];
         if (clip.left == clip.right or clip.top == clip.bottom) return;
-        const index: u32 = @intCast(drawer.effect_draws.items.len);
-        drawer.effect_draws.appendAssumeCapacity(layer);
-        drawer.batch.effectsRun(drawer.solid.?, index);
+        const index: u32 = @intCast(drawer.external_draws.items.len);
+        drawer.external_draws.appendAssumeCapacity(layer);
+        drawer.batch.externalRun(drawer.solid.?, index);
     }
 
-    /// Records every effects manager of the prepared frame once, with all its layers, outside any render pass.
-    fn prepareEffects(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer) !void {
-        const layers = drawer.effect_draws.items;
+    /// Prepares every owner of the frame's external layers once, with all its layers, outside any render pass.
+    fn prepareExternal(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer) !void {
+        const layers = drawer.external_draws.items;
         for (layers, 0..) |layer, i| {
             var seen = false;
             var mask: u32 = 0;
             for (layers, 0..) |other, j| {
-                if (other.manager.ptr != layer.manager.ptr) continue;
+                if (other.owner != layer.owner) continue;
                 if (j < i) seen = true;
                 mask |= @as(u32, 1) << other.layer;
             }
             if (seen) continue;
-            try layer.manager.compute(cmd);
-            try layer.manager.prepare(cmd, mask);
+            try layer.vtable.prepare(layer.owner, cmd, mask);
         }
     }
 
@@ -1675,7 +1683,7 @@ pub const Drawer = struct {
         var quads = head_quads;
         var passes: usize = 1;
         var sprite_layers: usize = 0;
-        var effect_layers: usize = 0;
+        var external_layers: usize = 0;
         for (layers) |layer| switch (layer) {
             .world => |commands| quads = try std.math.add(usize, quads, commands.len),
             // An instanced run takes a run slot but no vertices.
@@ -1683,9 +1691,9 @@ pub const Drawer = struct {
                 quads = try std.math.add(usize, quads, 1);
                 sprite_layers += 1;
             },
-            .effects => {
+            .external => {
                 quads = try std.math.add(usize, quads, 1);
-                effect_layers += 1;
+                external_layers += 1;
             },
             .ui => |display| quads = try std.math.add(usize, quads, try uiQuadCapacity(display)),
             .main, .offscreen => passes = try std.math.add(usize, passes, 1),
@@ -1698,7 +1706,7 @@ pub const Drawer = struct {
             }
         }
         try drawer.sprite_draws.ensureTotalCapacity(drawer.allocator, sprite_layers);
-        try drawer.effect_draws.ensureTotalCapacity(drawer.allocator, effect_layers);
+        try drawer.external_draws.ensureTotalCapacity(drawer.allocator, external_layers);
         if (quads > drawer.batch.vertices.len / 4) {
             const capacity = @max(quads, drawer.batch.vertices.len / 2);
             const vertex_bytes = std.math.cast(u32, try std.math.mul(usize, capacity, 4 * @sizeOf(batch.Vertex))) orelse
@@ -2049,7 +2057,7 @@ pub const Drawer = struct {
         const visible_prefix = drawer.visiblePrefix();
         const staged = Profile.mark(profile, .staging, .acquire, prepared);
         const cmd = try device.command();
-        drawer.prepareEffects(cmd) catch |err| {
+        drawer.prepareExternal(cmd) catch |err| {
             _ = sdl.SDL_CancelGPUCommandBuffer(cmd);
             return err;
         };
@@ -2194,7 +2202,7 @@ pub const Drawer = struct {
         var draws: usize = 0;
         // An instanced draw replaces the uniform block and storage slot 0 that vertex runs rely on.
         var shared_stale = false;
-        // An effects layer replaces the vertex and index buffers too.
+        // An external layer replaces the vertex and index buffers too.
         var vertex_stale = false;
         inline for (.{ true, false }) |cached| {
             const selected = if (cached)
@@ -2204,15 +2212,14 @@ pub const Drawer = struct {
             for (selected) |run| {
                 const visible = if (cached) run.clip else drawer.visibleClip(run) orelse continue;
                 const clip: batch.Clip = if (target.scratch) .{ .left = 0, .top = 0, .right = 1, .bottom = 1 } else visible;
-                if (run.effects) {
-                    const layer = drawer.effect_draws.items[run.first];
+                if (run.external) {
+                    const layer = drawer.external_draws.items[run.first];
                     const full: batch.Clip = if (target.scratch) .{ .left = 0, .top = 0, .right = 1, .bottom = 1 } else .full(target.width, target.height);
                     sdl.SDL_SetGPUScissor(pass, &.{ .x = full.left, .y = full.top, .w = full.right - full.left, .h = full.bottom - full.top });
-                    layer.manager.setTargetFormat(target.format);
-                    draws += layer.manager.draw(pass.?, layer.layer) catch |err| failed: {
-                        if (!drawer.logged_effects) {
-                            drawer.logged_effects = true;
-                            sdl.SDL_Log("GabKit effects layer not drawn: %s", @errorName(err).ptr);
+                    draws += layer.vtable.draw(layer.owner, pass.?, layer.layer, target.format) catch |err| failed: {
+                        if (!drawer.logged_external) {
+                            drawer.logged_external = true;
+                            sdl.SDL_Log("GabKit external layer not drawn: %s", @errorName(err).ptr);
                         }
                         break :failed 0;
                     };

@@ -176,7 +176,7 @@ const Demo = struct {
         .{ .solid = .{ .dst = .{ .x = 296, .y = 40, .w = 4, .h = 280 }, .tint = .{ .r = 220, .g = 230, .b = 255, .a = 255 } } },
     };
 
-    fn layers(d: *Demo, out: *[4]gpu.Layer) []const gpu.Layer {
+    fn layers(d: *Demo, out: *[4]gpu.Layer) error{NoRenderer}![]const gpu.Layer {
         if (!ground_ready) {
             ground_ready = true;
             for (&ground_world, ground, 0..) |*w, cell, i| {
@@ -187,16 +187,16 @@ const Demo = struct {
         d.manager.setPixelCamera(arena_w, arena_h, 0, 0);
         out.* = .{
             .{ .world = &ground_world },
-            .{ .effects = .{ .manager = d.manager, .layer = 0 } },
+            .{ .external = try d.manager.externalLayer(0) },
             .{ .world = &pillar },
-            .{ .effects = .{ .manager = d.manager, .layer = 1 } },
+            .{ .external = try d.manager.externalLayer(1) },
         };
         return out;
     }
 
     fn render(d: *Demo, target: gpu.Offscreen) !gpu.Stats {
         var buffer: [4]gpu.Layer = undefined;
-        const stats = try d.drawer.render(target, .{ .layers = d.layers(&buffer), .clear = bg });
+        const stats = try d.drawer.render(target, .{ .layers = try d.layers(&buffer), .clear = bg });
         try d.drawer.wait();
         return stats;
     }
@@ -390,7 +390,7 @@ const Window = struct {
     pub fn frame(w: *Window, ctx: *host.app.Context, _: f32) !void {
         const pixels = ctx.metrics.pixels;
         var buffer: [4]gpu.Layer = undefined;
-        const layer_list = w.demo.layers(&buffer);
+        const layer_list = try w.demo.layers(&buffer);
         // The scene sits at the window's top left in device pixels.
         w.demo.manager.setPixelCamera(pixels[0], pixels[1], 0, 0);
         _ = w.demo.drawer.present(ctx.window, .{ .layers = layer_list, .clear = bg }) catch |err| {

@@ -213,6 +213,7 @@ pub const Manager = struct {
             return error.ManagerUnavailable;
         };
         allocator_refs += 1;
+        if (state) |s| s.manager = ptr;
         return .{ .ptr = ptr, .state = state };
     }
 
@@ -384,6 +385,30 @@ pub const Manager = struct {
     /// samplers and leaves them bound: rebind what you need afterwards.
     pub fn draw(self: Manager, pass: *sdl.SDL_GPURenderPass, layer: u5) !u32 {
         const state = self.state orelse return error.NoRenderer;
+        return state.draw(pass, layer);
+    }
+
+    /// The `gpu.Layer.external` payload that draws this manager's effects set to Effekseer layer `layer` (0..31, see
+    /// `setLayer`) where it sits in a drawer frame: the drawer runs `compute` and `prepare` once per manager before the
+    /// frame's first pass, with every layer the manager has in the frame, and `draw` in place. Set the manager's camera
+    /// for the target first, for example with `setPixelCamera`. Fails with `NoRenderer` when the manager has no drawer.
+    pub fn externalLayer(self: Manager, layer: u5) error{NoRenderer}!host.gpu.ExternalLayer {
+        const state = self.state orelse return error.NoRenderer;
+        return .{ .owner = state, .layer = layer, .vtable = &external_vtable };
+    }
+
+    const external_vtable: host.gpu.ExternalLayer.VTable = .{ .prepare = externalPrepare, .draw = externalDraw };
+
+    fn externalPrepare(owner: *anyopaque, cmd: *sdl.SDL_GPUCommandBuffer, layer_mask: u32) anyerror!void {
+        const state: *render.State = @ptrCast(@alignCast(owner));
+        const manager: Manager = .{ .ptr = state.manager.?, .state = state };
+        try manager.compute(cmd);
+        try manager.prepare(cmd, layer_mask);
+    }
+
+    fn externalDraw(owner: *anyopaque, pass: *sdl.SDL_GPURenderPass, layer: u5, target_format: sdl.SDL_GPUTextureFormat) anyerror!u32 {
+        const state: *render.State = @ptrCast(@alignCast(owner));
+        state.format = target_format;
         return state.draw(pass, layer);
     }
 

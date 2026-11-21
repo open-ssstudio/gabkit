@@ -131,7 +131,7 @@ test "an effect draws where it was played and nowhere else" {
     const handle = rig.manager.play(effect, 64, 40, 0);
     for (0..3) |_| rig.manager.update(1.0 / 60.0);
     try std.testing.expect(rig.manager.exists(handle));
-    try rig.render(&.{.{ .effects = .{ .manager = rig.manager } }}, background);
+    try rig.render(&.{.{ .external = try rig.manager.externalLayer(0) }}, background);
 
     // A 60 pixel square centred on (64, 40): y is down, like the sprite layers.
     const box = rig.changed(background);
@@ -145,7 +145,7 @@ test "an effect draws where it was played and nowhere else" {
     // Moving the effect moves the square.
     rig.manager.setLocation(handle, 64, 90, 0);
     rig.manager.update(1.0 / 60.0);
-    try rig.render(&.{.{ .effects = .{ .manager = rig.manager } }}, background);
+    try rig.render(&.{.{ .external = try rig.manager.externalLayer(0) }}, background);
     try std.testing.expectEqual([3]u8{ 255, 0, 0 }, rig.at(64, 90));
     try std.testing.expectEqual([3]u8{ 100, 100, 100 }, rig.at(64, 20));
 }
@@ -160,7 +160,7 @@ test "an effects layer sits between its neighbours in paint order" {
     for (0..3) |_| rig.manager.update(1.0 / 60.0);
     const ground = [_]gpu.World{solid(0, size, .{ .r = 100, .g = 100, .b = 100, .a = 255 })};
     const pillar = [_]gpu.World{solid(64, 64, .{ .r = 0, .g = 0, .b = 255, .a = 255 })};
-    const fx: gpu.Layer = .{ .effects = .{ .manager = rig.manager } };
+    const fx: gpu.Layer = .{ .external = try rig.manager.externalLayer(0) };
 
     try rig.render(&.{ .{ .world = &ground }, fx, .{ .world = &pillar } }, background);
     try std.testing.expectEqual([3]u8{ 255, 0, 0 }, rig.at(50, 64)); // left of the pillar: the effect
@@ -172,7 +172,7 @@ test "an effects layer sits between its neighbours in paint order" {
 
     // Effekseer layers select effects: layer 1 draws nothing for an effect on layer 0, and the drawer's own state
     // (pipeline, scissor, buffers) survives the replay for the layers after it.
-    try rig.render(&.{ .{ .world = &ground }, .{ .effects = .{ .manager = rig.manager, .layer = 1 } }, .{ .world = &pillar } }, background);
+    try rig.render(&.{ .{ .world = &ground }, .{ .external = try rig.manager.externalLayer(1) }, .{ .world = &pillar } }, background);
     try std.testing.expectEqual([3]u8{ 100, 100, 100 }, rig.at(50, 64));
     try std.testing.expectEqual([3]u8{ 0, 0, 255 }, rig.at(80, 64));
 }
@@ -186,7 +186,7 @@ test "additive effects add to the background and opaque ones replace it" {
     const handle = rig.manager.play(additive, 64, 64, 0);
     for (0..40) |_| rig.manager.update(1.0 / 60.0);
     try std.testing.expect(rig.manager.exists(handle));
-    const fx: gpu.Layer = .{ .effects = .{ .manager = rig.manager } };
+    const fx: gpu.Layer = .{ .external = try rig.manager.externalLayer(0) };
 
     var on_gray: [size * size * 4]u8 = undefined;
     try rig.render(&.{fx}, background);
@@ -236,7 +236,7 @@ test "models draw instanced with their own buffers, lit or unlit" {
     defer unlit.release();
     const lit = try rig.load(block_lit, 6);
     defer lit.release();
-    const fx: gpu.Layer = .{ .effects = .{ .manager = rig.manager } };
+    const fx: gpu.Layer = .{ .external = try rig.manager.externalLayer(0) };
     rig.manager.setLight(.{ 0.3, -0.5, 1 }, 0xffffffff, 0x606060ff);
 
     const unlit_handle = rig.manager.play(unlit, 40, 64, 0);
@@ -277,7 +277,7 @@ test "warm effects keep drawing without allocating, creating pipelines or growin
     try rig.manager.warm(&effects, .{});
     const after_warm = rig.manager.stats();
     try std.testing.expect(after_warm.pipelines >= 3);
-    const fx: gpu.Layer = .{ .effects = .{ .manager = rig.manager } };
+    const fx: gpu.Layer = .{ .external = try rig.manager.externalLayer(0) };
     const ground = [_]gpu.World{solid(0, size, .{ .r = 40, .g = 40, .b = 40, .a = 255 })};
     var handles: [effects.len]efk.Handle = undefined;
     for (&handles, effects, 0..) |*h, e, i| h.* = rig.manager.play(e, 30 + @as(f32, @floatFromInt(i)) * 30, 64, 0);
@@ -313,7 +313,7 @@ test "reloading an effect redraws its playing instances with the new data" {
     defer effect.release();
     const handle = rig.manager.play(effect, 64, 64, 0);
     for (0..3) |_| rig.manager.update(1.0 / 60.0);
-    const fx: gpu.Layer = .{ .effects = .{ .manager = rig.manager } };
+    const fx: gpu.Layer = .{ .external = try rig.manager.externalLayer(0) };
     try rig.render(&.{fx}, background);
     try std.testing.expectEqual([3]u8{ 255, 0, 0 }, rig.at(64, 64));
 
@@ -335,7 +335,7 @@ fn playGpu(rig: *Rig, bytes: []const u8, magnification: f32, frames: usize) !efk
     _ = rig.manager.play(effect, 64, 64, 0);
     for (0..frames) |_| {
         rig.manager.update(1.0 / 60.0);
-        try rig.render(&.{.{ .effects = .{ .manager = rig.manager } }}, background);
+        try rig.render(&.{.{ .external = try rig.manager.externalLayer(0) }}, background);
     }
     return effect;
 }
@@ -375,7 +375,7 @@ test "GPU particles run in compute passes and draw sprites, trails and meshes fr
         try std.testing.expect(box.x0 < 100 and box.x1 > 28 and box.y0 < 100 and box.y1 > 28);
         rig.manager.stopAll();
         rig.manager.update(1.0 / 60.0);
-        for (0..3) |_| try rig.render(&.{.{ .effects = .{ .manager = rig.manager } }}, background);
+        for (0..3) |_| try rig.render(&.{.{ .external = try rig.manager.externalLayer(0) }}, background);
     }
 }
 
@@ -414,7 +414,7 @@ test "a device without GPU particles skips those nodes cleanly" {
     defer square.release();
     _ = rig.manager.play(square, 64, 64, 0);
     for (0..3) |_| rig.manager.update(1.0 / 60.0);
-    try rig.render(&.{.{ .effects = .{ .manager = rig.manager } }}, background);
+    try rig.render(&.{.{ .external = try rig.manager.externalLayer(0) }}, background);
     try std.testing.expectEqual([3]u8{ 255, 0, 0 }, rig.at(64, 64));
 }
 
@@ -427,7 +427,7 @@ test "warm GPU particles allocate nothing and create no pipelines" {
     defer for (effects) |e| e.release();
     try rig.manager.warm(&effects, .{});
     for (effects, 0..) |e, i| _ = rig.manager.play(e, 44 + @as(f32, @floatFromInt(i)) * 40, 64, 0);
-    const fx: gpu.Layer = .{ .effects = .{ .manager = rig.manager } };
+    const fx: gpu.Layer = .{ .external = try rig.manager.externalLayer(0) };
     for (0..90) |_| {
         rig.manager.update(1.0 / 60.0);
         try rig.render(&.{fx}, background);

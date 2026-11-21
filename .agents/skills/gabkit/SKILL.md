@@ -40,8 +40,10 @@ vendor or fork GabKit code into a game.
   - Load every page of a set as one texture array with the host's `Drawer.loadSpriteSet` and set `Sprite.layer` per
     frame: a horde of any size across several pages costs about two world draws. `cd host && zig build horde -- --check`
     is the reference (1,000 enemies, 3 pages, 0 bytes allocated per frame).
-  - Particles and VFX use Effekseer through `host.efk`: attach the manager to the drawer, put `gpu.Layer.effects` between
-    sprite layers, check `effect.unsupported()` at load, see `docs/effects.md`.
+  - Particles and VFX: GabKit's own particle module is the default (`docs/particles.md`, in progress). Effekseer
+    (`host.efk`, natively 3D, for ready-made effects) is opt-in: build the host with `.effekseer = true`, attach the
+    manager to the drawer, put `gpu.Layer.external` (`manager.externalLayer(n)`) between sprite layers, check
+    `effect.unsupported()` at load, see `docs/effects.md`.
   - For a crowd, load with `Drawer.loadSpriteSheet` and draw a `Layer.sprites` (`SpriteLayer`) of 16-byte
     `SpriteInstance` records (anchor, scale, region, flip, flash) instead of one `gpu.World` sprite per quad. The
     shader builds the quads, pixels match the `World` path, and a `revision` skips unchanged uploads. Keep

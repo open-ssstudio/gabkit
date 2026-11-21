@@ -86,6 +86,8 @@ const Stream = struct {
 
 pub const State = struct {
     drawer: *host.gpu.Drawer,
+    /// The Effekseer manager this state serves, set by `Manager.init`; it is what the drawer's external layers drive.
+    manager: ?*c.gk_efk_manager = null,
     device: *sdl.SDL_GPUDevice,
     metal: bool,
     allocator: std.mem.Allocator,

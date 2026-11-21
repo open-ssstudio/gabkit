@@ -628,12 +628,21 @@ together in a burst, subject to the clip and voice caps. SDL failures have diagn
 
 ## Effects (Effekseer)
 
+**Opt-in: off by default.** GabKit's own particle module (`docs/particles.md`, in progress) is the default for 2D
+effects. Effekseer, natively 3D, is the ready-made effects path for 3D games. The host build option `effekseer`
+(default `false`) builds the vendored runtime and exposes `host.efk`; pass it as a dependency argument,
+`b.dependency("gabkit_host", .{ .target = target, .optimize = optimize, .effekseer = true })`. With the option on,
 `host.efk` plays Effekseer effects (sprites, ribbons, rings, tracks, meshes and GPU particles) and draws them as a
-`gpu.Layer.effects` between a frame's other layers. The renderer records Effekseer's vertices and draws and the drawer
-uploads and replays them; GPU particles run in compute passes before the frame's other passes. Everything about it
-(API, how a frame works, conventions, what is not supported and the load-time check, GPU particles, hot reload, the
-Unity concept map and the licence notice) is in [effects.md](effects.md). The vendored runtime is under
-`host/third_party/effekseer/`; its shaders are described under [Effekseer shaders](#effekseer-shaders) below.
+`gpu.Layer.external` between a frame's other layers, with a load-time unsupported-feature check and hot reload. The
+build, the API, how a frame works, conventions, what is not supported, the Unity concept map and the licence notice
+are all in [effects.md](effects.md).
+
+With the option off, no Effekseer C++ is compiled, libc++ is not linked, `host.efk` is a `@compileError` that fires
+only where it is referenced, `tests/efk.zig`, `tests/efk_render.zig` and `zig build efk-demo` are absent (the step
+fails with a message; use `-Deffekseer=true`), and the drawer holds no Effekseer type: `gpu.Layer.external` is a
+generic callback layer, and a frame without one costs nothing. `src/efk/shaders.zig`, the Effekseer shader artifacts
+and `tests/efk_shaders.zig` need no C++ and stay in the default build and test; the shaders are described under
+[Effekseer shaders](#effekseer-shaders) below.
 
 ## Build and tools
 

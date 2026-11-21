@@ -1,19 +1,49 @@
-# Effects (Effekseer)
+# Effects (Effekseer, opt-in)
 
 `host.efk` plays [Effekseer](https://github.com/effekseer/Effekseer) effects (particles, trails, rings, meshes, GPU
 particles) and draws them through the SDL GPU drawer, between a frame's sprite and UI layers. The renderer is GabKit's
 own and implements Effekseer's renderer interface by recording; the shaders are Effekseer's, remapped to SDL GPU
 ([host.md](host.md#effekseer-shaders)). Effects are presentation: do not feed them into the simulation.
 
+**Opt-in.** GabKit's own particle module (`docs/particles.md`, in progress) is the default for 2D effects: it is plain
+data and costs no C++ build. Effekseer is the ready-made effects path for 3D games (it is natively 3D; the renderer here
+draws it flat into 2D layers today) and for artists who already author in its editor. It exists only when the host is
+built with `.effekseer = true`; see [Enabling it](#enabling-it).
+
+## Enabling it
+
+The host build option `effekseer` (default `false`) builds the vendored runtime and exposes `host.efk`. A consumer passes it
+as a dependency argument,
+`b.dependency("gabkit_host", .{ .target = target, .optimize = optimize, .effekseer = true })`. In the host package itself:
+
+```sh
+cd host
+zig build test -Deffekseer=true            # also runs tests/efk.zig, tests/efk_render.zig and the efk-demo check
+zig build efk-demo -Deffekseer=true -- --check
+zig build cross -Deffekseer=true           # the static library for Android and the iOS compile check
+```
+
+With the option off (the default) none of the following exists: the Effekseer C++ and libc++ are not built or linked,
+`host.efk` is a `@compileError` ("Effekseer is disabled; build the host with `.effekseer = true`") that fires only where
+it is referenced, `tests/efk.zig`, `tests/efk_render.zig` and the efk-demo check are not built, and `zig build efk-demo`
+fails with a message pointing at `-Deffekseer=true`. The drawer itself has no Effekseer dependency: `gpu.Layer.external`
+is a generic layer callback (`gpu.ExternalLayer`: an owner pointer, a layer number and a prepare and a draw function) and a
+frame with no external layer pays nothing. `src/efk/shaders.zig`, the shader artifacts and `tests/efk_shaders.zig` need no
+C++ and stay in the default build. `addAndroidApk` builds its own default-off host dependency and does not forward the
+option, so an APK has no `host.efk` until that is wired.
+
+With it on, `host/build.zig` builds the 73 Effekseer C++17 files, `src/efk/gk_efk.cpp` and `src/efk/renderer.cpp` as one
+static library `effekseer` for every target the host builds, with `-fPIC` and Zig's bundled libc++ (also on Android,
+against the NDK libc): about 16 s cold on the desktop debug build and 32 to 35 s per Android ABI (ReleaseSafe), plus about
+7 s once per target for libc++ in Zig's global cache. The archive links into a binary only through the objects `host.efk`
+references, so unreferenced code is dropped.
+
 Effekseer is MIT-licensed. An app that ships binaries using `host.efk`, or Effekseer's shaders, must include
 [Effekseer's MIT notice](../host/third_party/effekseer/LICENSE), the way the [text engine notices](text.md#licences-and-notices)
 are included. Tag `1808`, commit `b5700082b49b`, is vendored under `host/third_party/effekseer/`; its README lists what
 is vendored, what was left out and how to update. Only the core runtime and `EffekseerRendererCommon` are compiled (73
 C++17 files, no renderer backends, sockets, libpng or third-party code), plus GabKit's `src/efk/gk_efk.cpp` (C wrapper) and
-`src/efk/renderer.cpp` (the recording renderer), as one static library `effekseer` for every target, with `-fPIC` and
-Zig's bundled libc++ (also on Android, against the NDK libc). Every host build compiles it whether or not it uses effects:
-about 20 s cold on the desktop debug build and 35 to 45 s per Android ABI, plus about 7 s once per target for libc++. The
-archive links into a binary only through the objects `host.efk` references.
+`src/efk/renderer.cpp` (the recording renderer).
 
 ## Using it
 
@@ -31,20 +61,20 @@ mgr.update(dt_seconds);
 mgr.setPixelCamera(target_w, target_h, 0, 0); // the target's pixel space, y down, like the sprite layers
 _ = try drawer.present(window, .{ .layers = &.{
     .{ .world = ground },
-    .{ .effects = .{ .manager = mgr, .layer = 0 } }, // Effekseer layer 0, above the ground
+    .{ .external = try mgr.externalLayer(0) }, // Effekseer layer 0, above the ground
     .{ .world = pillar_sprites }, // covers those effects
-    .{ .effects = .{ .manager = mgr, .layer = 1 } }, // layer 1 on top of the sprites
+    .{ .external = try mgr.externalLayer(1) }, // layer 1 on top of the sprites
 } });
 ```
 
 - **`Options.drawer`** attaches the manager to a `gpu.Drawer`: it provides the device and the allocator for the
   renderer's own state, and decodes and uploads effect textures. The drawer must not move and must outlive the manager and
   every effect (their textures are GPU resources). Without a drawer the manager is the headless runtime: it plays,
-  counts and updates but `prepare`, `draw` and `compute` return `error.NoRenderer`.
-- **`Layer.effects`** (`gpu.EffectsLayer`) draws the effects of one Effekseer layer (0..31, `Manager.setLayer`) at its place
-  in the frame. The drawer calls `Manager.compute` and `Manager.prepare` once per manager before its first render pass and
-  `Manager.draw` where the layer sits, then restores its own pipeline, scissor, buffers and uniforms. Games using other
-  passes can call the three directly; see their doc comments.
+  counts and updates but `prepare`, `draw`, `compute` and `externalLayer` return `error.NoRenderer`.
+- **`Layer.external`** (`gpu.ExternalLayer`, made by `Manager.externalLayer(n)`) draws the effects of one Effekseer layer
+  (0..31, `Manager.setLayer`) at its place in the frame. The drawer calls `Manager.compute` and `Manager.prepare` once per
+  manager before its first render pass and `Manager.draw` where the layer sits, then restores its own pipeline, scissor,
+  buffers and uniforms. Games using other passes can call the three directly; see their doc comments.
 - **Dependent files:** textures, models and curves come through `FileLoader.read(context, path)` with the effect's relative
   path joined to `base_path`, only during `loadEffect` and `reloadEffect`. Textures are PNG (or JPEG, whatever
   `Drawer.loadImage` decodes) and get a mip chain unless the file name contains `_NoMip`, as in Effekseer.
@@ -73,12 +103,12 @@ the renderer records and the host replays:
 Pipelines are keyed by shader pair, blend mode, culling and target format and created on first use. `Manager.warm(effects)`
 plays each effect aside (one handle, stepped with `UpdateHandle`, other effects untouched) and creates what it needs,
 including the pipelines of its GPU particle nodes. Warm for the swapchain format with `.format` (the drawer's own
-boot-frame warm also covers an effects layer in the frame). Allocation: the recorder's buffers are reserved up front
+boot-frame warm also covers an external layer in the frame). Allocation: the recorder's buffers are reserved up front
 and only grow if a frame exceeds them (`stats().growths` counts it); GPU buffers, the pipeline cache and the sampler cache
 allocate at warm-up. A warm frame allocates nothing in GabKit code. Effekseer allocates internally: only its
 custom-allocator containers use the hooks behind `Options.allocator`, the rest uses global `new`.
 
-Measured by `zig build efk-demo -- --check` (debug build, 11 effects, up to 905 live instances including GPU particles,
+Measured by `zig build efk-demo -Deffekseer=true -- --check` (debug build, 11 effects, up to 905 live instances including GPU particles,
 640x360 target): 14 recorded draws per frame (17 max), 5 pipelines (none created after warm-up), 87 KB uploaded per
 frame, 2.9 compute dispatches per frame, GabKit allocation 0 bytes over 600 warm frames, Effekseer hooked allocation
 4.4 KB per frame (global `new` is not counted).
@@ -127,7 +157,7 @@ Not drawn, each skipped cleanly (that draw is dropped and a line is logged once)
 `effect.unsupported()` returns these as a packed struct of bools (`distortion`, `material`, `soft_particles`,
 `gpu_particles`, `sound`), found by walking the effect's rendered nodes when it loads (and again after a reload). In debug
 builds `loadEffect` logs one line per effect with a name and the features, for example `Effekseer: effect 'x' uses features
-that are not drawn: distortion`. `zig build efk-demo -- --check` prints it for every demo effect. Check it at load time
+that are not drawn: distortion`. `zig build efk-demo -Deffekseer=true -- --check` prints a line for each demo effect that has any (none of the demo's do). Check it at load time
 in your game and decide whether to drop or swap the effect. Wireframe mode, the back-buffer and depth callbacks are not provided.
 
 ## GPU particles
@@ -141,7 +171,7 @@ write and graphics read. The pool is shared by all playing effects: `Options.gpu
 slots at 80 bytes, 5 MB, plus four times as many 16 byte trail slots, 4 MB); an emitter that finds no room does not play.
 
 Effekseer's `RenderFrame` ignores layers, so the host calls it once per layer with the other layers' emitters hidden:
-`.effects` layers and `setLayer` work for GPU particles as for everything else.
+`.external` layers and `setLayer` work for GPU particles as for everything else.
 
 **Capability check.** Effekseer's update and clear shaders use 256 threads per workgroup, but Vulkan guarantees only 128.
 SDL 3.4 does not expose the limit, so the host's Vulkan probe reads `maxComputeWorkGroupInvocations` and
@@ -168,7 +198,7 @@ and leaves the old effect untouched. It allocates and is for development builds.
 `host.efk.Watch` is a polling helper: `Watch.init(io, path)`, then `watch.poll(io, now_ns)` returns true once per change of
 the file's modification time or size. It looks at the file system at most once per second (`now_ns` is any monotonic clock
 the caller owns, for example `SDL_GetTicksNS`), starts no threads, uses no inotify and allocates nothing. A file that
-disappears and returns counts as changed. `zig build efk-demo -- --watch DIR` reads the demo's effects (by file name) and
+disappears and returns counts as changed. `zig build efk-demo -Deffekseer=true -- --watch DIR` reads the demo's effects (by file name) and
 their textures from DIR, so edit an effect in Effekseer's editor, export it there and the running demo reloads it.
 Android and iOS keep effects in the app bundle: `Watch` is `void` there, and `reloadEffect` is the only piece you could
 drive from your own source.
@@ -193,12 +223,14 @@ layer between your sprite layers (see Conventions). Before using a sample, check
 
 ## Tests, demo and tools
 
+All of these need `-Deffekseer=true`.
+
 - `tests/efk.zig` (headless): loads Effekseer's MIT samples from `tests/data/efk/`, steps them in exact increments, checks
   counts, transforms, the file loader, the allocator contract, the unsupported feature flags, reload and the file watch.
 - `tests/efk_render.zig` (lavapipe or any Vulkan/Metal device, skipped without one): placement and y direction, layer order
   against sprite layers, additive versus opaque blending (rendering on black and on grey), textured draws, lit instanced
   models, reload, GPU particle sprites, trails and meshes, reproducible runs, the capability-off path and zero allocation
   and pipeline growth in warm frames.
-- `zig build efk-demo` (`--check`, `--shot FILE.png [--at S]`, `--video FILE.mp4 --seconds S`, `--only EFFECT`,
+- `zig build efk-demo -Deffekseer=true` (`--check`, `--shot FILE.png [--at S]`, `--video FILE.mp4 --seconds S`, `--only EFFECT`,
   `--watch DIR`) draws a ground, effects layer 0, a translucent pillar and effects layer 1. The effects are Effekseer's
   samples (MIT) in `tests/data/efk/`.

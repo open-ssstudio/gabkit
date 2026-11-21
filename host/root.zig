@@ -9,7 +9,11 @@ pub const share = @import("src/share.zig");
 pub const keyboard = @import("src/keyboard.zig");
 pub const app = @import("src/app.zig");
 pub const audio = @import("src/audio.zig");
-pub const efk = @import("src/efk/root.zig");
+/// The Effekseer binding exists only when the host is built with `.effekseer = true` (docs/host.md "Effects").
+pub const efk = if (@import("host_options").effekseer)
+    @import("src/efk/root.zig")
+else
+    @compileError("Effekseer is disabled; build the host with .effekseer = true (zig build -Deffekseer=true)");
 pub const image = @import("src/gpu/image.zig");
 pub const gpu = @import("src/gpu/drawer.zig");
 
@@ -31,9 +35,11 @@ test {
     _ = @import("src/gpu/batch.zig");
     _ = @import("tests/drawer.zig");
     _ = @import("tests/assets.zig");
-    _ = @import("tests/efk.zig");
+    if (@import("host_options").effekseer) {
+        _ = @import("tests/efk.zig");
+        _ = @import("tests/efk_render.zig");
+    }
     _ = @import("tests/efk_shaders.zig");
-    _ = @import("tests/efk_render.zig");
 }
 
 test "committed shaders match the recorded SHA-256 digests" {
