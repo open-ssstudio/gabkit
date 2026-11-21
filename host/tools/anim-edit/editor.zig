@@ -1,0 +1,993 @@
+//! The animation editor: manifest model, in-process bake, hot reload, the real GabKit drawer for the
+//! preview and the Dear ImGui panels. `anim-edit.zig` owns the window and the frame loop.
+const std = @import("std");
+const host = @import("gk_host");
+const anim = @import("gk_anim");
+const import = @import("gk_sprite_bake").import;
+const gpu = host.gpu;
+const sdl = host.sdl;
+const draw = host.ui.draw;
+const im = @import("imgui.zig");
+const model = @import("model.zig");
+const c = im.c;
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+
+// The last error-level log line the baker wrote. It names the file or pattern a bare error code would not.
+var log_buf: [384]u8 = undefined;
+var log_len: usize = 0;
+
+pub fn captureLog(comptime level: std.log.Level, comptime format: []const u8, args: anytype) void {
+    if (level != .err) return;
+    const s = std.fmt.bufPrint(&log_buf, format, args) catch log_buf[0..];
+    log_len = s.len;
+}
+
+const speeds = [_]f32{ 0.25, 0.5, 1, 2, 4 };
+const speed_labels = [_][:0]const u8{ "0.25x", "0.5x", "1x", "2x", "4x" };
+const zoom_values = [_]i32{ 0, 1, 2, 3, 4, 6, 8, 12, 16 };
+const zoom_labels = [_][:0]const u8{ "Fit", "1x", "2x", "3x", "4x", "6x", "8x", "12x", "16x" };
+const loop_labels = [_][:0]const u8{ "(default: loop)", "loop", "once", "ping_pong" };
+const override_labels = [_][:0]const u8{ "none", "loop", "once", "ping_pong" };
+const bg_labels = [_][:0]const u8{ "Checkerboard", "Dark", "Light" };
+const Background = enum { checker, dark, light };
+const max_patterns = 32;
+const max_world = 4096;
+const checker_tile: f32 = 16;
+
+const FileInfo = struct { name: []u8, size: u64 };
+const Stat = struct { size: u64, mtime: i96 };
+const Flash = struct { text: [64]u8 = undefined, len: usize = 0, ttl_ms: f32 = 0 };
+
+pub const Options = struct {
+    dir_path: []const u8,
+    manifest: []const u8 = "sprites.anim.zon",
+};
+
+pub const Editor = struct {
+    gpa: Allocator,
+    io: Io,
+    device: gpu.Device,
+    drawer: *gpu.Drawer,
+    dir: Io.Dir,
+    dir_path: []u8,
+    manifest_name: []u8,
+    model: model.Model,
+    baked: ?model.Baked = null,
+    sheet: ?gpu.SpriteSheet = null,
+    bake_revision: u32 = 0,
+    needs_bake: bool = true,
+    bake_ms: f64 = 0,
+    bakes: u64 = 0,
+
+    status: [768]u8 = undefined,
+    status_len: usize = 0,
+    status_error: bool = false,
+
+    files: std.ArrayList(FileInfo) = .empty,
+    png_sig: u64 = 0,
+    manifest_seen: ?Stat = null,
+    conflict: bool = false,
+    poll_ms: f64 = 0,
+
+    clip: usize = 0,
+    player: anim.Player = .{},
+    playing: bool = true,
+    speed_index: usize = 2,
+    acc_ms: f64 = 0,
+    loop_override: ?anim.Loop = null,
+    flashes: [6]Flash = @splat(.{}),
+    zoom_index: usize = 0,
+    background: Background = .checker,
+
+    preview: ?gpu.Offscreen = null,
+    want_w: u32 = 640,
+    want_h: u32 = 480,
+    world: []gpu.World,
+
+    rename_buf: [64:0]u8 = @splat(0),
+    patterns_buf: [1024:0]u8 = @splat(0),
+    event_buf: [64:0]u8 = @splat(0),
+    new_name: [64:0]u8 = @splat(0),
+    new_patterns: [512:0]u8 = @splat(0),
+
+    quit_requested: bool = false,
+    quit_now: bool = false,
+    title: [384:0]u8 = @splat(0),
+
+    pub fn init(gpa: Allocator, io: Io, device: gpu.Device, drawer: *gpu.Drawer, options: Options) !Editor {
+        // The errdefers live in this block: once `e` owns the pieces, only `e.deinit` releases them.
+        var e: Editor = blk: {
+            var dir = try Io.Dir.cwd().openDir(io, options.dir_path, .{ .iterate = true });
+            errdefer dir.close(io);
+            const dir_path = try gpa.dupe(u8, options.dir_path);
+            errdefer gpa.free(dir_path);
+            const manifest_name = try gpa.dupe(u8, options.manifest);
+            errdefer gpa.free(manifest_name);
+            const world = try gpa.alloc(gpu.World, max_world);
+            errdefer gpa.free(world);
+            break :blk .{
+                .gpa = gpa,
+                .io = io,
+                .device = device,
+                .drawer = drawer,
+                .dir = dir,
+                .dir_path = dir_path,
+                .manifest_name = manifest_name,
+                .model = try .init(gpa, .{}),
+                .world = world,
+            };
+        };
+        errdefer e.deinit();
+        _ = try e.loadManifest(true);
+        _ = try e.scan();
+        e.refreshBuffers();
+        e.bake();
+        e.playClip(true);
+        return e;
+    }
+
+    pub fn deinit(e: *Editor) void {
+        if (e.sheet != null or e.preview != null) _ = sdl.SDL_WaitForGPUIdle(e.device.handle);
+        if (e.preview) |p| p.deinit();
+        if (e.sheet) |s| e.drawer.releaseSpriteSheet(s);
+        if (e.baked) |*b| b.deinit();
+        for (e.files.items) |f| e.gpa.free(f.name);
+        e.files.deinit(e.gpa);
+        e.model.deinit();
+        e.dir.close(e.io);
+        e.gpa.free(e.world);
+        e.gpa.free(e.manifest_name);
+        e.gpa.free(e.dir_path);
+    }
+
+    // Status
+
+    fn setStatus(e: *Editor, is_error: bool, comptime fmt: []const u8, args: anytype) void {
+        const s = std.fmt.bufPrint(&e.status, fmt, args) catch e.status[0..];
+        e.status_len = s.len;
+        e.status_error = is_error;
+    }
+
+    /// `what` plus the baker's own message when it logged one.
+    fn setFailure(e: *Editor, what: []const u8, err: anyerror) void {
+        if (log_len != 0) {
+            e.setStatus(true, "{s}: {s} ({s})", .{ what, log_buf[0..log_len], @errorName(err) });
+        } else {
+            e.setStatus(true, "{s}: {s}", .{ what, @errorName(err) });
+        }
+    }
+
+    // Manifest and folder
+
+    /// False when the file does not parse (status set, the model kept); startup parse errors are returned.
+    fn loadManifest(e: *Editor, startup: bool) !bool {
+        var arena: std.heap.ArenaAllocator = .init(e.gpa);
+        defer arena.deinit();
+        log_len = 0;
+        const parsed = import.readManifestFile(arena.allocator(), e.io, e.dir, e.manifest_name) catch |err| switch (err) {
+            // No manifest yet: start a new set and let Save create it.
+            error.FileNotFound => model.Manifest{},
+            else => {
+                e.setFailure("manifest", err);
+                if (startup) return err;
+                return false;
+            },
+        };
+        const next: model.Model = try .init(e.gpa, parsed);
+        e.model.deinit();
+        e.model = next;
+        e.needs_bake = true;
+        e.clip = @min(e.clip, e.model.manifest.clips.len -| 1);
+        return true;
+    }
+
+    fn manifestStat(e: *Editor) ?Stat {
+        const st = e.dir.statFile(e.io, e.manifest_name, .{}) catch return null;
+        return .{ .size = st.size, .mtime = st.mtime.nanoseconds };
+    }
+
+    /// Lists the PNGs and returns whether any was added, removed or changed since the last scan.
+    fn scan(e: *Editor) !bool {
+        var next: std.ArrayList(FileInfo) = .empty;
+        errdefer {
+            for (next.items) |f| e.gpa.free(f.name);
+            next.deinit(e.gpa);
+        }
+        var hash: std.hash.Wyhash = .init(0);
+        var it = e.dir.iterate();
+        while (try it.next(e.io)) |entry| {
+            if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".png")) continue;
+            const st = e.dir.statFile(e.io, entry.name, .{}) catch continue;
+            const name = try e.gpa.dupe(u8, entry.name);
+            errdefer e.gpa.free(name);
+            try next.append(e.gpa, .{ .name = name, .size = st.size });
+        }
+        std.mem.sortUnstable(FileInfo, next.items, {}, struct {
+            fn less(_: void, a: FileInfo, b: FileInfo) bool {
+                return std.mem.lessThan(u8, a.name, b.name);
+            }
+        }.less);
+        for (next.items) |f| {
+            hash.update(f.name);
+            hash.update(std.mem.asBytes(&f.size));
+            const st = e.dir.statFile(e.io, f.name, .{}) catch continue;
+            hash.update(std.mem.asBytes(&st.mtime.nanoseconds));
+        }
+        const sig = hash.final();
+        for (e.files.items) |f| e.gpa.free(f.name);
+        e.files.deinit(e.gpa);
+        e.files = next;
+        const changed = sig != e.png_sig;
+        e.png_sig = sig;
+        return changed;
+    }
+
+    pub fn poll(e: *Editor) void {
+        const png_changed = e.scan() catch |err| {
+            e.setFailure("folder scan", err);
+            return;
+        };
+        if (png_changed) {
+            e.needs_bake = true;
+            e.setStatus(false, "PNG files changed, rebaking", .{});
+        }
+        const now = e.manifestStat();
+        if (std.meta.eql(now, e.manifest_seen)) return;
+        e.manifest_seen = now;
+        if (e.model.dirty()) {
+            e.conflict = true;
+            e.setStatus(true, "{s} changed on disk while you have unsaved edits", .{e.manifest_name});
+        } else {
+            e.reload("manifest changed on disk, reloaded");
+        }
+    }
+
+    fn reload(e: *Editor, comptime message: []const u8) void {
+        const loaded = e.loadManifest(false) catch |err| return e.setFailure("reload", err);
+        if (!loaded) return;
+        e.conflict = false;
+        e.refreshBuffers();
+        e.needs_bake = true;
+        e.setStatus(false, message, .{});
+    }
+
+    // Bake
+
+    pub fn bake(e: *Editor) void {
+        e.needs_bake = false;
+        e.bake_revision = e.model.revision;
+        _ = e.bakeManifest(e.model.manifest);
+    }
+
+    /// Bakes `manifest`; a failure leaves the last good set on screen and the reason in the status bar.
+    fn bakeManifest(e: *Editor, manifest: model.Manifest) bool {
+        if (e.model.validate()) |message| {
+            e.setStatus(true, "{s}", .{message});
+            return false;
+        }
+        log_len = 0;
+        const start = sdl.SDL_GetTicksNS();
+        const override: ?model.LoopOverride = if (e.loop_override) |l| .{ .clip = e.clip, .loop = l } else null;
+        var next = model.bakeManifest(e.gpa, e.io, e.dir, manifest, override) catch |err| {
+            e.setFailure("bake failed", err);
+            return false;
+        };
+        const sheet = e.drawer.loadSpriteSheet(next.set, next.files.pages, .{}) catch |err| {
+            next.deinit();
+            e.setFailure("upload failed", err);
+            return false;
+        };
+        // The previous sheet may still be in flight.
+        _ = sdl.SDL_WaitForGPUIdle(e.device.handle);
+        if (e.sheet) |old| e.drawer.releaseSpriteSheet(old);
+        if (e.baked) |*old| old.deinit();
+        e.baked = next;
+        e.sheet = sheet;
+        e.bakes += 1;
+        e.bake_ms = @as(f64, @floatFromInt(sdl.SDL_GetTicksNS() - start)) / 1e6;
+        e.setStatus(false, "baked {d} frames in {d} clips ({d:.1} ms)", .{ next.set.regions.len, next.set.clips.len, e.bake_ms });
+        const clips = next.set.clips.len;
+        if (e.clip >= clips) e.clip = clips - 1;
+        if (e.player.clip_id != e.clip or e.player.frame_index >= next.set.clips[e.clip].frame_count) e.playClip(true);
+        return true;
+    }
+
+    // Selection and playback
+
+    fn clipCount(e: *const Editor) usize {
+        return e.model.manifest.clips.len;
+    }
+
+    pub fn selectClip(e: *Editor, index: usize) void {
+        e.clip = index;
+        if (e.loop_override != null) {
+            e.loop_override = null;
+            e.needs_bake = true;
+        }
+        e.refreshBuffers();
+        e.playClip(true);
+    }
+
+    pub fn playClip(e: *Editor, restart: bool) void {
+        if (e.baked == null) return;
+        e.player.play(@intCast(e.clip), .{ .restart = restart, .speed = speeds[e.speed_index] }) catch {};
+        e.acc_ms = 0;
+    }
+
+    /// The preview shows the baked clip, which lags the model by at most the frame in which a bake fails.
+    fn bakedClip(e: *const Editor) ?anim.Clip {
+        const b = e.baked orelse return null;
+        if (e.clip >= b.set.clips.len) return null;
+        return b.set.clips[e.clip];
+    }
+
+    pub fn setFrame(e: *Editor, index: u16) void {
+        const b = e.baked orelse return;
+        const clip = e.bakedClip() orelse return;
+        e.player.flags = .{ .active = true };
+        e.player.clip_id = @intCast(e.clip);
+        e.player.frame_index = @min(index, clip.frame_count - 1);
+        e.player.elapsed_ms = 0;
+        e.player.fraction = 0;
+        const frame = b.set.frames[clip.first_frame + e.player.frame_index];
+        e.flash(b.set, b.set.events[frame.first_event..][0..frame.event_count]);
+    }
+
+    fn flash(e: *Editor, set: anim.SpriteSet, events: []const anim.Event) void {
+        for (events) |event| {
+            const name = set.nameText(set.event_names[event.id]);
+            var slot: *Flash = &e.flashes[0];
+            for (&e.flashes) |*f| if (f.ttl_ms < slot.ttl_ms) {
+                slot = f;
+            };
+            slot.len = @min(name.len, slot.text.len);
+            @memcpy(slot.text[0..slot.len], name[0..slot.len]);
+            slot.ttl_ms = 1200;
+        }
+    }
+
+    fn refreshBuffers(e: *Editor) void {
+        const clips = e.model.manifest.clips;
+        if (e.clip >= clips.len) {
+            im.setCstr(&e.rename_buf, "");
+            im.setCstr(&e.patterns_buf, "");
+            return;
+        }
+        im.setCstr(&e.rename_buf, clips[e.clip].name);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(e.gpa);
+        for (clips[e.clip].frames orelse &.{}) |p| {
+            out.appendSlice(e.gpa, p) catch break;
+            out.append(e.gpa, '\n') catch break;
+        }
+        im.setCstr(&e.patterns_buf, out.items);
+    }
+
+    // Frame flow
+
+    /// Before the UI: resize the preview target, poll the folder, advance the player.
+    pub fn beginFrame(e: *Editor, dt_ms: f64) void {
+        if (e.preview == null or e.preview.?.width != e.want_w or e.preview.?.height != e.want_h) {
+            _ = sdl.SDL_WaitForGPUIdle(e.device.handle);
+            if (e.preview) |old| old.deinit();
+            e.preview = gpu.Offscreen.init(e.device, e.want_w, e.want_h) catch |err| blk: {
+                e.setFailure("preview target", err);
+                break :blk null;
+            };
+        }
+        e.poll_ms += dt_ms;
+        if (e.poll_ms >= 500) {
+            e.poll_ms = 0;
+            e.poll();
+        }
+        if (e.baked) |b| {
+            if (e.playing) {
+                e.acc_ms += dt_ms;
+                const whole = @floor(e.acc_ms);
+                e.acc_ms -= whole;
+                var buffer: [32]anim.Event = undefined;
+                var sink: anim.EventSink = .{ .buffer = &buffer };
+                e.player.step(b.set, @intFromFloat(@min(whole, 1000)), &sink);
+                e.flash(b.set, sink.items());
+            }
+        }
+        for (&e.flashes) |*f| f.ttl_ms = @max(0, f.ttl_ms - @as(f32, @floatCast(dt_ms)));
+    }
+
+    /// After the UI: bake pending edits so the preview shows them this frame, and refresh the window title.
+    pub fn endFrame(e: *Editor) void {
+        if (e.needs_bake or e.model.revision != e.bake_revision) e.bake();
+        _ = std.mem.printSentinel(&e.title, "GabKit anim-edit - {s}/{s}{s}", .{ e.dir_path, e.manifest_name, if (e.model.dirty()) " *" else "" }, 0) catch {};
+    }
+
+    pub fn windowTitle(e: *const Editor) [*:0]const u8 {
+        return &e.title;
+    }
+
+    // Preview
+
+    const Geometry = struct { zoom: f32, anchor: [2]f32 };
+
+    /// Screen pixels per baked pixel and the anchor (the pivot's screen position). The anchor depends only
+    /// on the clip's largest frame and the default pivot, so a pivot edit visibly moves the sprite.
+    fn geometry(e: *const Editor) Geometry {
+        const w: f32 = @floatFromInt(e.want_w);
+        const h: f32 = @floatFromInt(e.want_h);
+        var max_w: f32 = 1;
+        var max_h: f32 = 1;
+        if (e.baked) |b| if (e.bakedClip()) |clip| {
+            for (0..clip.frame_count) |i| {
+                const r = b.set.regions[b.regionOf(e.clip, i)];
+                max_w = @max(max_w, @as(f32, @floatFromInt(r.source_w)));
+                max_h = @max(max_h, @as(f32, @floatFromInt(r.source_h)));
+            }
+        };
+        const fixed = zoom_values[e.zoom_index];
+        var zoom: f32 = @floatFromInt(fixed);
+        if (fixed == 0) {
+            zoom = @max(0.05, @min(w * 0.85 / max_w, h * 0.85 / max_h));
+            if (zoom >= 1) zoom = @floor(zoom);
+        }
+        const d = e.model.manifest.default_pivot orelse model.default_pivot;
+        return .{ .zoom = zoom, .anchor = .{ w / 2 + (d[0] - 0.5) * max_w * zoom, h / 2 + (d[1] - 0.5) * max_h * zoom } };
+    }
+
+    /// Draws the current frame with the real drawer into the preview target.
+    pub fn renderPreview(e: *Editor) !void {
+        const target = e.preview orelse return;
+        const geo = e.geometry();
+        const clear: draw.Color, const square: draw.Color = switch (e.background) {
+            .checker => .{ .{ .r = 52, .g = 54, .b = 60, .a = 255 }, .{ .r = 70, .g = 72, .b = 80, .a = 255 } },
+            .dark => .{ .{ .r = 24, .g = 25, .b = 28, .a = 255 }, .{ .r = 24, .g = 25, .b = 28, .a = 255 } },
+            .light => .{ .{ .r = 214, .g = 216, .b = 222, .a = 255 }, .{ .r = 214, .g = 216, .b = 222, .a = 255 } },
+        };
+        var n: usize = 0;
+        if (e.background == .checker) {
+            const w: f32 = @floatFromInt(target.width);
+            const h: f32 = @floatFromInt(target.height);
+            // Larger squares on a huge panel keep the quad count inside the world buffer.
+            var tile = checker_tile;
+            while ((w / tile + 1) * (h / tile + 1) / 2 > @as(f32, @floatFromInt(e.world.len))) tile *= 2;
+            var y: f32 = 0;
+            var row: usize = 0;
+            while (y < h) : ({
+                y += tile;
+                row += 1;
+            }) {
+                var x: f32 = if (row % 2 == 0) tile else 0;
+                while (x < w and n < e.world.len) : (x += tile * 2) {
+                    e.world[n] = .{ .solid = .{
+                        .dst = .{ .x = x, .y = y, .w = @min(tile, w - x), .h = @min(tile, h - y) },
+                        .tint = square,
+                        .blend = .straight_alpha,
+                    } };
+                    n += 1;
+                }
+            }
+        }
+        var instance: [1]gpu.SpriteInstance = undefined;
+        var layers: [2]gpu.Layer = undefined;
+        layers[0] = .{ .world = e.world[0..n] };
+        var count: usize = 1;
+        if (e.baked) |b| if (e.sheet) |sheet| if (anim.Player.frame(e.player, b.set)) |region| {
+            instance[0] = .{ .x = 0, .y = 0, .scale = 1, .region = region };
+            layers[1] = .{ .sprites = .{
+                .sheet = sheet,
+                .instances = &instance,
+                .origin = geo.anchor,
+                .scale = geo.zoom,
+                .filter = if (geo.zoom >= 1) .point else .linear,
+                .snap = geo.zoom >= 1,
+            } };
+            count = 2;
+        };
+        _ = try e.drawer.render(target, .{ .layers = layers[0..count], .clear = clear });
+    }
+
+    // Save
+
+    pub fn save(e: *Editor) void {
+        if (e.conflict) return e.setStatus(true, "resolve the on-disk conflict before saving", .{});
+        if (e.model.validate()) |message| return e.setStatus(true, "not saved: {s}", .{message});
+        // Validate by baking exactly what will be written.
+        if (!e.bakeManifest(e.model.manifest)) {
+            var kept: [768]u8 = undefined;
+            const n = e.status_len;
+            @memcpy(kept[0..n], e.status[0..n]);
+            return e.setStatus(true, "not saved: {s}", .{kept[0..n]});
+        }
+        var out: Io.Writer.Allocating = .init(e.gpa);
+        defer out.deinit();
+        e.model.write(e.gpa, &out.writer) catch |err| return e.setFailure("save", err);
+        e.dir.writeFile(e.io, .{ .sub_path = e.manifest_name, .data = out.written() }) catch |err| return e.setFailure("save", err);
+        e.model.markSaved();
+        e.manifest_seen = e.manifestStat();
+        // Rebake from the file the baker will read, so the preview is what the game gets.
+        var arena: std.heap.ArenaAllocator = .init(e.gpa);
+        defer arena.deinit();
+        log_len = 0;
+        const written = import.readManifestFile(arena.allocator(), e.io, e.dir, e.manifest_name) catch |err|
+            return e.setFailure("the written manifest does not parse", err);
+        if (e.bakeManifest(written)) e.setStatus(false, "saved {s} ({d:.1} ms bake)", .{ e.manifest_name, e.bake_ms });
+    }
+
+    fn revert(e: *Editor) void {
+        e.manifest_seen = e.manifestStat();
+        e.reload("reverted to the saved manifest");
+    }
+
+    /// Conflict resolution: take the file on disk and drop the unsaved edits.
+    pub fn reloadFromDisk(e: *Editor) void {
+        e.manifest_seen = e.manifestStat();
+        e.reload("reloaded from disk, your edits were discarded");
+    }
+
+    /// Conflict resolution: keep the edits; the next Save overwrites what is on disk.
+    pub fn keepMine(e: *Editor) void {
+        e.manifest_seen = e.manifestStat();
+        e.conflict = false;
+        e.setStatus(false, "keeping your edits; Save overwrites the file on disk", .{});
+    }
+
+    // UI
+
+    pub fn ui(e: *Editor) void {
+        const io = c.igGetIO_Nil();
+        if (io.*.KeyCtrl and c.igIsKeyPressed_Bool(c.ImGuiKey_S, false)) e.save();
+        if (!io.*.WantTextInput) {
+            if (c.igIsKeyPressed_Bool(c.ImGuiKey_Space, false)) e.togglePlay();
+            if (c.igIsKeyPressed_Bool(c.ImGuiKey_LeftArrow, true)) e.stepPaused(-1);
+            if (c.igIsKeyPressed_Bool(c.ImGuiKey_RightArrow, true)) e.stepPaused(1);
+        }
+        e.menuBar();
+        const display = io.*.DisplaySize;
+        const top = c.igGetFrameHeight();
+        const status_h: f32 = 28;
+        const body_h = display.y - top - status_h;
+        const left_w: f32 = 270;
+        const right_w: f32 = 380;
+        const center_w = display.x - left_w - right_w;
+        const timeline_h: f32 = 170;
+        e.clipsWindow(top, left_w, body_h);
+        e.previewWindow(left_w, top, center_w, body_h - timeline_h);
+        e.timelineWindow(left_w, top + body_h - timeline_h, center_w, timeline_h);
+        e.inspectorWindow(display.x - right_w, top, right_w, body_h);
+        e.statusBar(display.y - status_h, display.x, status_h);
+        e.quitDialog();
+    }
+
+    const panel_flags = c.ImGuiWindowFlags_NoMove | c.ImGuiWindowFlags_NoResize | c.ImGuiWindowFlags_NoCollapse |
+        c.ImGuiWindowFlags_NoSavedSettings | c.ImGuiWindowFlags_NoBringToFrontOnFocus;
+
+    fn panel(name: [:0]const u8, x: f32, y: f32, w: f32, h: f32, extra: c_int) bool {
+        c.igSetNextWindowPos(im.v2(x, y), c.ImGuiCond_Always, im.zero);
+        c.igSetNextWindowSize(im.v2(w, h), c.ImGuiCond_Always);
+        return c.igBegin(name.ptr, null, @intCast(panel_flags | extra));
+    }
+
+    fn menuBar(e: *Editor) void {
+        if (!c.igBeginMainMenuBar()) return;
+        defer c.igEndMainMenuBar();
+        c.igBeginDisabled(e.conflict);
+        if (im.button("Save")) e.save();
+        c.igEndDisabled();
+        c.igSetItemTooltip("Ctrl+S: validate, write %s, rebake", e.manifest_name.ptr);
+        if (im.button("Revert")) e.revert();
+        c.igSetItemTooltip("Discard edits and reload the saved manifest");
+        if (im.button("Rescan")) {
+            e.poll_ms = 500;
+            e.needs_bake = true;
+        }
+        c.igSetItemTooltip("Re-read the folder and rebake");
+        c.igSeparator();
+        im.text("{s}/{s}{s}", .{ e.dir_path, e.manifest_name, if (e.model.dirty()) " *" else "" });
+    }
+
+    fn statusBar(e: *Editor, y: f32, w: f32, h: f32) void {
+        if (panel("##status", 0, y, w, h, c.ImGuiWindowFlags_NoTitleBar | c.ImGuiWindowFlags_NoScrollbar)) {
+            const color = if (e.status_error) im.v4(1, 0.45, 0.4, 1) else im.v4(0.7, 0.85, 0.7, 1);
+            im.textColored(color, "{s}", .{e.status[0..e.status_len]});
+        }
+        c.igEnd();
+    }
+
+    fn quitDialog(e: *Editor) void {
+        if (e.quit_requested and !c.igIsPopupOpen_Str("Unsaved edits", 0)) _ = c.igOpenPopup_Str("Unsaved edits", 0);
+        if (!c.igBeginPopupModal("Unsaved edits", null, c.ImGuiWindowFlags_AlwaysAutoResize)) return;
+        defer c.igEndPopup();
+        im.text("The manifest has unsaved edits.", .{});
+        if (im.button("Save and quit")) {
+            e.save();
+            if (!e.model.dirty()) e.quit_now = true;
+            e.quit_requested = false;
+            c.igCloseCurrentPopup();
+        }
+        c.igSameLine(0, -1);
+        if (im.button("Discard and quit")) e.quit_now = true;
+        c.igSameLine(0, -1);
+        if (im.button("Cancel")) {
+            e.quit_requested = false;
+            c.igCloseCurrentPopup();
+        }
+    }
+
+    fn combo(label: [:0]const u8, items: []const [:0]const u8, current: usize, width: f32) ?usize {
+        var picked: ?usize = null;
+        c.igSetNextItemWidth(width);
+        if (c.igBeginCombo(label.ptr, items[current].ptr, 0)) {
+            defer c.igEndCombo();
+            for (items, 0..) |item, i| {
+                if (c.igSelectable_Bool(item.ptr, i == current, 0, im.zero)) picked = i;
+            }
+        }
+        return picked;
+    }
+
+    fn oom(e: *Editor, err: anyerror) void {
+        e.setFailure("edit", err);
+    }
+
+    fn splitPatterns(text: []const u8, out: *[max_patterns][]const u8) usize {
+        var n: usize = 0;
+        var it = std.mem.tokenizeAny(u8, text, "\n,");
+        while (it.next()) |raw| {
+            const p = std.mem.trim(u8, raw, " \t\r");
+            if (p.len == 0 or n == out.len) continue;
+            out[n] = p;
+            n += 1;
+        }
+        return n;
+    }
+
+    fn clipsWindow(e: *Editor, top: f32, w: f32, h: f32) void {
+        defer c.igEnd();
+        if (!panel("Clips", 0, top, w, h, 0)) return;
+        if (e.conflict) {
+            im.textColored(im.v4(1, 0.7, 0.3, 1), "{s} changed on disk and you have unsaved edits.", .{e.manifest_name});
+            if (im.button("Reload from disk")) e.reloadFromDisk();
+            c.igSameLine(0, -1);
+            if (im.button("Keep mine")) e.keepMine();
+            c.igSeparator();
+        }
+        const b = e.baked;
+        for (e.model.manifest.clips, 0..) |clip, i| {
+            var buf: [160:0]u8 = undefined;
+            const label = if (b != null and i < b.?.set.clips.len)
+                std.mem.printSentinel(&buf, "{s}  ({d} frames, {d} ms)###clip{d}", .{ clip.name, b.?.set.clips[i].frame_count, b.?.set.clips[i].total_ms, i }, 0) catch continue
+            else
+                std.mem.printSentinel(&buf, "{s}###clip{d}", .{ clip.name, i }, 0) catch continue;
+            if (c.igSelectable_Bool(label.ptr, i == e.clip, 0, im.zero) and i != e.clip) e.selectClip(i);
+        }
+        if (e.clipCount() == 0) im.text("No clips yet. Use New clip in the inspector.", .{});
+        c.igSeparatorText("PNG files");
+        c.igPushTextWrapPos(0);
+        im.text("{d} in the folder. Green: matched by this clip's patterns; blue: by the new clip's.", .{e.files.items.len});
+        c.igPopTextWrapPos();
+        var patterns: [max_patterns][]const u8 = undefined;
+        const np = splitPatterns(im.cstr(&e.patterns_buf), &patterns);
+        var fresh: [max_patterns][]const u8 = undefined;
+        const nf = splitPatterns(im.cstr(&e.new_patterns), &fresh);
+        if (c.igBeginChild_Str("files", im.zero, c.ImGuiChildFlags_Borders, 0)) {
+            for (e.files.items) |f| {
+                var by: ?[]const u8 = null;
+                for (patterns[0..np]) |p| if (import.patternMatches(p, f.name)) {
+                    by = p;
+                    break;
+                };
+                var by_new: ?[]const u8 = null;
+                for (fresh[0..nf]) |p| if (import.patternMatches(p, f.name)) {
+                    by_new = p;
+                    break;
+                };
+                if (by) |p| {
+                    im.textColored(im.v4(0.55, 0.9, 0.55, 1), "{s}  <- {s}", .{ f.name, p });
+                } else if (by_new) |p| {
+                    im.textColored(im.v4(0.5, 0.8, 1, 1), "{s}  <- {s} (new clip)", .{ f.name, p });
+                } else {
+                    im.text("{s}", .{f.name});
+                }
+            }
+        }
+        c.igEndChild();
+    }
+
+    fn previewWindow(e: *Editor, x: f32, y: f32, w: f32, h: f32) void {
+        defer c.igEnd();
+        if (!panel("Preview", x, y, w, h, c.ImGuiWindowFlags_NoScrollbar | c.ImGuiWindowFlags_NoScrollWithMouse)) return;
+        const b = e.baked orelse {
+            im.textColored(im.v4(1, 0.45, 0.4, 1), "No baked set yet. See the status bar.", .{});
+            return;
+        };
+        if (im.button(if (e.playing) "Pause" else "Play")) e.togglePlay();
+        c.igSetItemTooltip("Space");
+        c.igSameLine(0, -1);
+        if (im.button("<")) e.stepPaused(-1);
+        c.igSetItemTooltip("Previous frame (Left)");
+        c.igSameLine(0, -1);
+        if (im.button(">")) e.stepPaused(1);
+        c.igSetItemTooltip("Next frame (Right)");
+        c.igSameLine(0, -1);
+        if (combo("##speed", &speed_labels, e.speed_index, 70)) |i| {
+            e.speed_index = i;
+            e.playClip(false);
+        }
+        c.igSameLine(0, -1);
+        const override_index: usize = if (e.loop_override) |l| 1 + @as(usize, @intCast(@backingInt(l))) else 0;
+        im.text("loop:", .{});
+        c.igSameLine(0, -1);
+        if (combo("##override", &override_labels, override_index, 100)) |i| {
+            e.loop_override = if (i == 0) null else @fromBackingInt(@intCast(i - 1));
+            e.needs_bake = true;
+        }
+        c.igSetItemTooltip("Preview-only loop mode; the manifest is not touched");
+        c.igSameLine(0, -1);
+        if (combo("##zoom", &zoom_labels, e.zoom_index, 70)) |i| e.zoom_index = i;
+        c.igSameLine(0, -1);
+        if (combo("##bg", &bg_labels, @intFromEnum(e.background), 120)) |i| e.background = @enumFromInt(i);
+
+        const avail = c.igGetContentRegionAvail();
+        e.want_w = @intFromFloat(@max(16, @floor(avail.x)));
+        e.want_h = @intFromFloat(@max(16, @floor(avail.y)));
+        const target = e.preview orelse return;
+        const origin = c.igGetCursorScreenPos();
+        const size = im.v2(@floatFromInt(target.width), @floatFromInt(target.height));
+        c.igImage(im.textureRef(target.texture), size, im.zero, im.v2(1, 1));
+        c.igSetCursorScreenPos(origin);
+        _ = c.igInvisibleButton("##preview", size, 0);
+        const clicked = c.igIsItemClicked(0);
+        const list = c.igGetWindowDrawList();
+        const geo = e.geometry();
+        const anchor = im.v2(origin.x + geo.anchor[0], origin.y + geo.anchor[1]);
+
+        if (anim.Player.frame(e.player, b.set)) |region_index| {
+            const region = b.set.regions[region_index];
+            const src = b.result.sources[region_index];
+            const left = anchor.x - region.pivot_x * geo.zoom;
+            const top = anchor.y - region.pivot_y * geo.zoom;
+            c.ImDrawList_AddRect(list, im.v2(left, top), im.v2(left + @as(f32, @floatFromInt(region.source_w)) * geo.zoom, top + @as(f32, @floatFromInt(region.source_h)) * geo.zoom), im.col32(90, 160, 255, 180), 0, 1, 0);
+            if (clicked) {
+                const mouse = c.igGetMousePos();
+                const next = model.pivotFromClick(
+                    .{ mouse.x - origin.x, mouse.y - origin.y },
+                    geo.anchor,
+                    geo.zoom,
+                    .{ region.pivot_x, region.pivot_y },
+                    .{ src.source_w, src.source_h },
+                    b.result.scale,
+                );
+                e.model.setFramePivot(src.name, next) catch |err| e.oom(err);
+            }
+        }
+        const yellow = im.col32(255, 220, 60, 255);
+        c.ImDrawList_AddLine(list, im.v2(anchor.x - 12, anchor.y), im.v2(anchor.x + 12, anchor.y), yellow, 1);
+        c.ImDrawList_AddLine(list, im.v2(anchor.x, anchor.y - 12), im.v2(anchor.x, anchor.y + 12), yellow, 1);
+        c.ImDrawList_AddCircle(list, anchor, 4, yellow, 12, 1);
+        var line: f32 = 0;
+        for (e.flashes) |f| {
+            if (f.ttl_ms <= 0) continue;
+            const alpha: u8 = @intFromFloat(255 * @min(1, f.ttl_ms / 400));
+            const begin: [*]const u8 = &f.text;
+            c.ImDrawList_AddText_Vec2(list, im.v2(origin.x + 10, origin.y + 8 + line), im.col32(255, 140, 60, alpha), begin, begin + f.len);
+            line += c.igGetTextLineHeightWithSpacing();
+        }
+    }
+
+    fn togglePlay(e: *Editor) void {
+        e.playing = !e.playing;
+        if (e.playing and e.player.finished()) e.playClip(true);
+    }
+
+    fn stepPaused(e: *Editor, delta: i32) void {
+        e.playing = false;
+        e.stepFrame(delta);
+    }
+
+    fn stepFrame(e: *Editor, delta: i32) void {
+        const clip = e.bakedClip() orelse return;
+        const count: i32 = clip.frame_count;
+        const next = @mod(@as(i32, e.player.frame_index) + delta, count);
+        e.setFrame(@intCast(next));
+    }
+
+    fn timelineWindow(e: *Editor, x: f32, y: f32, w: f32, h: f32) void {
+        defer c.igEnd();
+        if (!panel("Timeline", x, y, w, h, 0)) return;
+        const b = e.baked orelse return;
+        const clip = e.bakedClip() orelse return;
+        if (e.clip >= e.clipCount()) return;
+        im.text("{s}: {d} frames, {d} ms per cycle", .{ e.model.manifest.clips[e.clip].name, clip.frame_count, clip.total_ms });
+        if (!c.igBeginChild_Str("cells", im.zero, 0, c.ImGuiWindowFlags_HorizontalScrollbar)) return c.igEndChild();
+        defer c.igEndChild();
+        const list = c.igGetWindowDrawList();
+        const cell_w: f32 = 118;
+        const cell_h: f32 = 74;
+        for (0..clip.frame_count) |i| {
+            c.igPushID_Int(@intCast(i));
+            defer c.igPopID();
+            const p = c.igGetCursorScreenPos();
+            if (c.igInvisibleButton("##cell", im.v2(cell_w, cell_h), 0)) e.setFrame(@intCast(i));
+            const current = i == e.player.frame_index;
+            const frame = b.set.frames[clip.first_frame + i];
+            c.ImDrawList_AddRectFilled(list, p, im.v2(p.x + cell_w, p.y + cell_h), if (current) im.col32(60, 90, 140, 255) else im.col32(40, 42, 48, 255), 3, 0);
+            if (current) {
+                const into = @as(f32, @floatFromInt(e.player.elapsed_ms)) / @as(f32, @floatFromInt(@max(frame.duration_ms, 1)));
+                c.ImDrawList_AddRectFilled(list, im.v2(p.x, p.y + cell_h - 4), im.v2(p.x + cell_w * into, p.y + cell_h), im.col32(255, 220, 60, 255), 0, 0);
+            }
+            c.ImDrawList_AddRect(list, p, im.v2(p.x + cell_w, p.y + cell_h), if (current) im.col32(255, 220, 60, 255) else im.col32(90, 94, 104, 255), 3, 1, 0);
+            var buf: [96:0]u8 = undefined;
+            const head = std.mem.printSentinel(&buf, "{d}   {d} ms", .{ i, frame.duration_ms }, 0) catch "";
+            c.ImDrawList_AddText_Vec2(list, im.v2(p.x + 6, p.y + 5), im.col32(235, 235, 240, 255), head.ptr, null);
+            c.ImDrawList_PushClipRect(list, p, im.v2(p.x + cell_w - 4, p.y + cell_h), true);
+            const name = b.frameName(e.clip, i);
+            c.ImDrawList_AddText_Vec2(list, im.v2(p.x + 6, p.y + 24), im.col32(170, 175, 190, 255), name.ptr, name.ptr + name.len);
+            var ev_y: f32 = 42;
+            for (b.set.events[frame.first_event..][0..frame.event_count]) |event| {
+                const ev_name = b.set.nameText(b.set.event_names[event.id]);
+                c.ImDrawList_AddText_Vec2(list, im.v2(p.x + 6, p.y + ev_y), im.col32(255, 140, 60, 255), ev_name.ptr, ev_name.ptr + ev_name.len);
+                ev_y += 14;
+            }
+            c.ImDrawList_PopClipRect(list);
+            c.igSameLine(0, 4);
+        }
+    }
+
+    fn inspectorWindow(e: *Editor, x: f32, y: f32, w: f32, h: f32) void {
+        defer c.igEnd();
+        if (!panel("Inspector", x, y, w, h, 0)) return;
+        if (e.clipCount() != 0 and e.clip < e.clipCount()) {
+            e.clipSection();
+            e.frameSection();
+            e.pivotSection();
+            e.eventSection();
+        }
+        e.newClipSection();
+    }
+
+    fn clipSection(e: *Editor) void {
+        if (!c.igCollapsingHeader_TreeNodeFlags("Clip", c.ImGuiTreeNodeFlags_DefaultOpen)) return;
+        const m = &e.model;
+        const clip = m.manifest.clips[e.clip];
+        c.igSetNextItemWidth(220);
+        if (im.inputText("Name##clip", &e.rename_buf, c.ImGuiInputTextFlags_EnterReturnsTrue)) {
+            m.renameClip(e.clip, im.cstr(&e.rename_buf)) catch |err| e.oom(err);
+        }
+        c.igSetItemTooltip("Enter to rename");
+        const loop_index: usize = if (clip.loop) |l| 1 + @as(usize, @intCast(@backingInt(l))) else 0;
+        if (combo("Loop", &loop_labels, loop_index, 140)) |i| {
+            m.setClipLoop(e.clip, if (i == 0) null else @fromBackingInt(@intCast(i - 1)));
+        }
+        var uniform = clip.ms != null;
+        if (c.igCheckbox("Same ms for every frame", &uniform)) {
+            const first: u32 = if (e.baked != null and e.bakedClip() != null) e.baked.?.durations(e.clip)[0].duration_ms else 100;
+            m.setClipMs(e.clip, if (uniform) first else null);
+        }
+        if (clip.ms) |ms| {
+            var v: c_int = @intCast(ms);
+            c.igSetNextItemWidth(140);
+            if (c.igDragInt("ms##clip", &v, 1, 1, 100000, "%d ms", 0)) m.setClipMs(e.clip, @intCast(@max(v, 1)));
+        }
+        var default_ms: c_int = @intCast(m.manifest.default_ms orelse 0);
+        c.igSetNextItemWidth(140);
+        if (c.igDragInt("default_ms", &default_ms, 1, 0, 100000, "%d ms", 0)) m.setDefaultMs(if (default_ms > 0) @intCast(default_ms) else null);
+        c.igSetItemTooltip("Fallback duration for frames with no other source; 0 removes it");
+        c.igText("Frames (one pattern per line: walk_* or walk_2.png)");
+        _ = c.igInputTextMultiline("##patterns", &e.patterns_buf, e.patterns_buf.len, im.v2(-1, 70), 0, null, null);
+        if (im.button("Apply frames")) {
+            var patterns: [max_patterns][]const u8 = undefined;
+            const n = splitPatterns(im.cstr(&e.patterns_buf), &patterns);
+            m.setClipFrames(e.clip, patterns[0..n]) catch |err| e.oom(err);
+        }
+        c.igSetItemTooltip("Replaces the frame list. Per-frame durations are dropped: their count would not match.");
+        c.igSameLine(0, -1);
+        if (im.button("Delete clip")) {
+            m.deleteClip(e.clip) catch |err| e.oom(err);
+            e.selectClip(@min(e.clip, m.manifest.clips.len -| 1));
+        }
+    }
+
+    fn frameSection(e: *Editor) void {
+        if (!c.igCollapsingHeader_TreeNodeFlags("Frame", c.ImGuiTreeNodeFlags_DefaultOpen)) return;
+        const b = e.baked orelse return;
+        const clip = e.bakedClip() orelse return;
+        const index: usize = e.player.frame_index;
+        if (index >= clip.frame_count) return;
+        const region = b.set.regions[b.regionOf(e.clip, index)];
+        im.text("{d}/{d}  {s}", .{ index, clip.frame_count, b.frameName(e.clip, index) });
+        im.text("source {d}x{d}, packed {d}x{d} at trim {d},{d}", .{ region.source_w, region.source_h, region.w, region.h, region.trim_x, region.trim_y });
+        const durations = b.durations(e.clip);
+        var v: c_int = @intCast(durations[index].duration_ms);
+        c.igSetNextItemWidth(140);
+        if (c.igDragInt("Duration##frame", &v, 1, 1, 100000, "%d ms", 0)) {
+            var effective: [4096]u32 = undefined;
+            if (durations.len <= effective.len) {
+                for (durations, effective[0..durations.len]) |f, *d| d.* = f.duration_ms;
+                e.model.setFrameDuration(e.clip, index, @intCast(@max(v, 1)), effective[0..durations.len]) catch |err| e.oom(err);
+            }
+        }
+    }
+
+    fn pivotSection(e: *Editor) void {
+        if (!c.igCollapsingHeader_TreeNodeFlags("Pivot", c.ImGuiTreeNodeFlags_DefaultOpen)) return;
+        const b = e.baked orelse return;
+        const region_index = anim.Player.frame(e.player, b.set) orelse return;
+        const name = b.result.sources[region_index].name;
+        const override = e.model.framePivot(name);
+        var p: model.Point = override orelse e.model.manifest.default_pivot orelse model.default_pivot;
+        im.text("{s}", .{if (override != null) "this frame has an override" else "this frame uses the default pivot"});
+        c.igSetNextItemWidth(220);
+        if (c.igDragFloat2("##framepivot", &p, 0.005, -2, 3, "%.4f", 0)) e.model.setFramePivot(name, p) catch |err| e.oom(err);
+        c.igSameLine(0, -1);
+        c.igBeginDisabled(override == null);
+        if (im.button("Clear")) e.model.setFramePivot(name, null) catch |err| e.oom(err);
+        c.igEndDisabled();
+        im.text("Normalized in the untrimmed source, top-left origin. Click in the preview to set it.", .{});
+        var d: model.Point = e.model.manifest.default_pivot orelse model.default_pivot;
+        c.igSetNextItemWidth(220);
+        if (c.igDragFloat2("default_pivot", &d, 0.005, -2, 3, "%.4f", 0)) e.model.setDefaultPivot(d);
+        c.igSameLine(0, -1);
+        c.igBeginDisabled(e.model.manifest.default_pivot == null);
+        if (im.button("Reset##default")) e.model.setDefaultPivot(null);
+        c.igEndDisabled();
+    }
+
+    fn eventSection(e: *Editor) void {
+        if (!c.igCollapsingHeader_TreeNodeFlags("Events on this frame", c.ImGuiTreeNodeFlags_DefaultOpen)) return;
+        const frame: u16 = e.player.frame_index;
+        const events = e.model.manifest.clips[e.clip].events;
+        var shown: usize = 0;
+        for (events, 0..) |event, i| {
+            if (event.frame != frame) continue;
+            shown += 1;
+            c.igPushID_Int(@intCast(i));
+            defer c.igPopID();
+            var buf: [64:0]u8 = undefined;
+            im.setCstr(&buf, event.name);
+            c.igSetNextItemWidth(220);
+            if (im.inputText("##event", &buf, 0)) e.model.renameEvent(e.clip, i, im.cstr(&buf)) catch |err| e.oom(err);
+            c.igSameLine(0, -1);
+            if (im.button("Delete")) {
+                e.model.deleteEvent(e.clip, i) catch |err| e.oom(err);
+                return;
+            }
+        }
+        if (shown == 0) im.text("none", .{});
+        c.igSetNextItemWidth(220);
+        _ = im.inputText("##newevent", &e.event_buf, 0);
+        c.igSameLine(0, -1);
+        if (im.button("Add event") and im.cstr(&e.event_buf).len != 0) {
+            e.model.addEvent(e.clip, frame, im.cstr(&e.event_buf)) catch |err| e.oom(err);
+            im.setCstr(&e.event_buf, "");
+        }
+    }
+
+    fn newClipSection(e: *Editor) void {
+        if (!c.igCollapsingHeader_TreeNodeFlags("New clip", if (e.clipCount() == 0) c.ImGuiTreeNodeFlags_DefaultOpen else 0)) return;
+        c.igSetNextItemWidth(220);
+        _ = im.inputText("Name##new", &e.new_name, 0);
+        c.igText("Frames (walk_* or explicit files, one per line)");
+        _ = c.igInputTextMultiline("##newpatterns", &e.new_patterns, e.new_patterns.len, im.v2(-1, 70), 0, null, null);
+        var patterns: [max_patterns][]const u8 = undefined;
+        const np = splitPatterns(im.cstr(&e.new_patterns), &patterns);
+        var matched: usize = 0;
+        for (e.files.items) |f| {
+            for (patterns[0..np]) |p| if (import.patternMatches(p, f.name)) {
+                matched += 1;
+                break;
+            };
+        }
+        im.text("{d} of {d} PNG files match", .{ matched, e.files.items.len });
+        if (im.button("Create clip")) {
+            const name = im.cstr(&e.new_name);
+            var dup = false;
+            for (e.model.manifest.clips) |clip| dup = dup or std.mem.eql(u8, clip.name, name);
+            if (name.len == 0 or dup or matched == 0) {
+                e.setStatus(true, "new clip needs a unique name and at least one matching PNG", .{});
+            } else if (e.model.addClip(name, patterns[0..np])) |index| {
+                im.setCstr(&e.new_name, "");
+                im.setCstr(&e.new_patterns, "");
+                e.selectClip(index);
+            } else |err| e.oom(err);
+        }
+    }
+};

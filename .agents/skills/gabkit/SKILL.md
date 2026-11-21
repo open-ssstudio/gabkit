@@ -47,6 +47,9 @@ vendor or fork GabKit code into a game.
     shader builds the quads, pixels match the `World` path, and a `revision` skips unchanged uploads. Keep
     `gpu.World` for rotation, shear and per-sprite tint or blend. Re-sort last frame's order with
     `anim.resortByY` (`sortByY` when the population changes).
+  - Edit a PNG-folder set (timing, loops, pivots, events, clips) with `cd host && zig build anim-edit -- <folder>`: it previews
+    with the real drawer and player and rewrites the manifest on save (the editor owns the file's formatting), see
+    `docs/anim.md` "Editing animations".
   - `sprite-bake --astc 4x4|5x5|6x6|8x8` / `addSpriteSet(.astc = ...)` writes block-aligned `.astc` pages beside the PNGs;
     pick with `drawer.supportsAstc(Set.astc_block)` and fall back to PNG. ASTC only (no ETC2).
 - A Zig game calls GabKit directly; the C ABI is only for hosts in other languages.

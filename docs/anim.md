@@ -159,6 +159,44 @@ IDs may change when reordering authored content. Blob and generated Zig source a
 The generated module's `play` function takes that set's `Clip` type. When wiring up CLI-generated code
 manually, give the module a `gk_anim` import from the GabKit dependency.
 
+## Editing animations
+
+`zig build anim-edit -- <png-folder> [--manifest NAME.anim.zon]` (from `host/`; paths resolve from the repository root,
+like the demos) is a desktop tool for a PNG-folder set: one PNG per frame plus `sprites.anim.zon`. It previews the clips
+with the real GabKit drawer and `anim.Player`, edits the manifest and saves it. It is a Dear ImGui development tool
+(Linux and Windows; `zig build anim-edit -Dtarget=x86_64-windows` builds the Windows executable) and ships in no game.
+Aseprite and Caelus sheets are rejected with a message: bake those with `zig build sprite-bake`.
+
+- **Preview:** play and pause (Space), step a frame (Left, Right), speed 0.25x to 4x, integer zoom or fit, a checkerboard,
+  dark or light background, and a preview-only loop mode that never touches the manifest. Events flash their name in the
+  preview when the player enters their frame.
+- **Timeline:** one cell per frame of the selected clip with its file name and duration. Click a cell to jump. The playhead
+  frame is the frame being edited: set its duration, or a clip-wide `.ms`, and pick the clip's loop mode. The first
+  per-frame edit turns the clip's durations into `.durations_ms`.
+- **Pivots:** the yellow cross is the pivot and the blue box the untrimmed source. Click in the preview to put the playhead
+  frame's pivot there (written to `.pivots`, normalized in the untrimmed source, so trimming and `.scale` do not matter),
+  clear the override, or edit `.default_pivot`.
+- **Events:** add, rename and delete the events of the playhead frame.
+- **Clips:** create a clip from a name and frame patterns (`walk_*` or file names, one per line), edit or delete one.
+  The PNG list beside the clips shows which pattern selects which file as you type.
+- **Save:** Ctrl+S or the Save button validates the manifest by baking it, writes the file and rebakes from what it wrote.
+  The title and the bar show `*` while edits are unsaved. Revert reloads the saved file.
+
+**The editor owns the manifest's formatting.** Save rewrites the whole file with `std.zon.stringify`: comments, custom
+layout and the decimal or enum-literal spellings are lost (names become strings, `.scale = 0.25` becomes `"1/4"`). The
+semantics are unchanged and the baker reads the file back to the same blob. Keep hand-written annotations somewhere else.
+
+**Hot reload.** The editor bakes in memory (default packing, no ASTC) after every edit and on every change in the folder,
+so the preview always shows what a save would produce. It polls the folder twice a second for PNG changes (names, sizes,
+modification times) and rebakes. If the manifest changes on disk and you have no unsaved edits, it reloads silently. With
+unsaved edits it shows a conflict notice and Save stays disabled until you choose Reload from disk (drop your edits) or
+Keep mine (a later Save overwrites the file). A failing bake or an invalid edit keeps the last good set on screen and puts
+the reason in the status bar. A bake of the 47-frame generated army set takes under 10 ms in a normal build (the three-frame fixture 0.2 ms), so it runs on the UI thread.
+
+`--shot OUT.png [--frames N]` renders the whole UI headless on SDL's offscreen video driver into a texture and writes it;
+`--check` runs a scripted edit, save, hot-reload and conflict session on a scratch copy under `artifacts/`. Both run in
+`zig build test` over the army art (skipped without a Vulkan device).
+
 ## JSON-hash sheets
 
 Use `--format caelus` or `--format aseprite`, or set `.format` in the build helper. The default

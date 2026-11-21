@@ -14,8 +14,8 @@ const Rect = struct { x: u16, y: u16, w: u16, h: u16 };
 const JsonPoint = struct { x: f32, y: f32 };
 
 pub const AuthorEvent = struct { frame: u16, name: []const u8 };
-const FramePivot = struct { frame: []const u8, pivot: Point };
-const AuthorClip = struct {
+pub const FramePivot = struct { frame: []const u8, pivot: Point };
+pub const AuthorClip = struct {
     name: []const u8,
     frames: ?[]const []const u8 = null,
     ms: ?u32 = null,
@@ -23,7 +23,7 @@ const AuthorClip = struct {
     loop: ?anim.Loop = null,
     events: []const AuthorEvent = &.{},
 };
-fn Manifest(ScaleType: type) type {
+pub fn Manifest(ScaleType: type) type {
     return struct {
         scale: ?ScaleType = null,
         default_pivot: ?Point = null,
@@ -121,6 +121,17 @@ pub fn load(a: Allocator, io: Io, dir: Io.Dir, opts: Options) !Result {
         }
         return err;
     };
+    return loadWith(a, io, dir, opts, manifest);
+}
+
+/// Reads and validates a manifest file for tools that edit it in memory (the animation editor).
+pub fn readManifestFile(a: Allocator, io: Io, dir: Io.Dir, path: []const u8) !Manifest(Scale) {
+    return readManifest(.{ .a = a, .io = io, .dir = dir }, path);
+}
+
+/// `load` with an already parsed manifest, so an editor can bake unsaved edits.
+pub fn loadWith(a: Allocator, io: Io, dir: Io.Dir, opts: Options, manifest: Manifest(Scale)) !Result {
+    const ctx: Context = .{ .a = a, .io = io, .dir = dir };
     const default_pivot = manifest.default_pivot orelse Point{ 0.5, 1 };
     var sources: std.ArrayList(pack.Source) = .empty;
     var clips: std.ArrayList(Clip) = .empty;
@@ -443,6 +454,12 @@ fn applyClip(a: Allocator, sources: []const pack.Source, names: std.StringHashMa
     clip.durations_ms = authored.durations_ms;
     clip.events = authored.events;
     clip.loop = authored.loop orelse clip.loop;
+}
+
+/// Whether a manifest frame pattern (exact name, or `prefix*` followed by digits) selects the file `name`.
+pub fn patternMatches(pattern: []const u8, name: []const u8) bool {
+    if (!std.mem.endsWith(u8, pattern, "*")) return std.mem.eql(u8, pattern, name);
+    return numericSuffix(name, pattern[0 .. pattern.len - 1]) != null;
 }
 
 fn numericSuffix(name: []const u8, prefix: []const u8) ?[]const u8 {
