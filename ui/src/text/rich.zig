@@ -425,7 +425,7 @@ pub fn parseTracked(input: []const u8, names: Names, args: Arguments, buffers: B
                 offset = stop + 1;
             },
             '\\' => {
-                if (offset + 1 >= input.len or (input[offset + 1] != '<' and input[offset + 1] != '\\'))
+                if (offset + 1 >= input.len or std.mem.indexOfScalar(u8, "<{\\", input[offset + 1]) == null)
                     return fail(diag, offset, .bad_escape);
                 b.append(input[offset + 1 ..][0..1], 1) catch return error.NoSpace;
                 offset += 2;

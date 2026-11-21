@@ -18,6 +18,15 @@ fn parse(a: std.mem.Allocator, input: []const u8, args: rich.Arguments) !rich.At
     return rich.parse(input, names, args, try cap.alloc(a), &diag);
 }
 
+test "backslash escapes a brace so it is never an argument slot" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var args = no_args;
+    args[0] = "X";
+    const data = try parse(arena.allocator(), "a\\{0}b{0}\\{c}", args);
+    try t.expectEqualStrings("a{0}bX{c}", data.text);
+}
+
 test "strict parser flattens every tag and interns nested styles over codepoints" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
