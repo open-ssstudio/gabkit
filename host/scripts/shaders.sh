@@ -12,7 +12,7 @@ cmake -S "$cross" -B "$work/cross" -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DSPIRV_CROSS_ENABLE_TESTS=OFF
 cmake --build "$work/cross" --target spirv-cross -j 4
 cd shaders
-for artifact in quad.vert sprite.frag sprite-straight.frag sprite-array.frag sprite-straight-array.frag glyph.frag; do
+for artifact in quad.vert sprite-instanced.vert sprite.frag sprite-straight.frag sprite-array.frag sprite-straight-array.frag glyph.frag; do
   source=$artifact
   set --
   case "$artifact" in
@@ -28,7 +28,12 @@ for artifact in quad.vert sprite.frag sprite-straight.frag sprite-array.frag spr
     sed -i -E 's/(const device PaintTable\& [[:alnum:]_]+) \[\[buffer\(0\)\]\]/\1 [[buffer(1)]]/' "$source.msl"
     grep -q 'PaintTable.*\[\[buffer(1)\]\]' "$source.msl"
   fi
+  if [ "$artifact" = sprite-instanced.vert ]; then
+    # Same shift for the two storage buffers (regions, instances) behind the uniform block.
+    sed -i -E 's/(const device [[:alnum:]_]+\& [[:alnum:]_]+) \[\[buffer\(1\)\]\]/\1 [[buffer(2)]]/; s/(const device [[:alnum:]_]+\& [[:alnum:]_]+) \[\[buffer\(0\)\]\]/\1 [[buffer(1)]]/' "$source.msl"
+    grep -q 'Regions& [[:alnum:]_]* \[\[buffer(1)\]\].*Instances& [[:alnum:]_]* \[\[buffer(2)\]\]' "$source.msl"
+  fi
   sed -i '${/^$/d;}' "$artifact.msl"
   python3 ../scripts/shader-source-hash.py "$source" "$artifact"
 done
-sha256sum quad.vert* sprite.frag* sprite-straight.frag* sprite-array.frag* sprite-straight-array.frag* glyph.frag* > SHA256SUMS
+sha256sum quad.vert* sprite-instanced.vert* sprite.frag* sprite-straight.frag* sprite-array.frag* sprite-straight-array.frag* glyph.frag* > SHA256SUMS

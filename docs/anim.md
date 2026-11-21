@@ -195,3 +195,28 @@ with its baked trim offset. A horizontal flip mirrors the destination around the
 returns a reversed source interval (right-edge X and negative width). Keep the source width signed
 when constructing `gpu.World.sprite` commands. Submit sprites in draw order. Page changes within the
 same array share a batch when the sampler, pipeline, and other draw state match.
+
+### Instanced sprites
+
+A large crowd from one set can skip the per-sprite `gpu.World` command. Load with
+`drawer.loadSpriteSheet(set, pages, .{})` instead of `loadSpriteSet`. It returns a `gpu.SpriteSheet`: the
+same texture array plus the region table, uploaded once. Release it with `drawer.releaseSpriteSheet(sheet)`.
+Each frame, write one 16-byte `gpu.SpriteInstance` per sprite in draw order (anchor `x`, `y` in layer units,
+uniform `scale`, the region index from `Player.frame`, a flip flag and a 0..255 flash weight) and submit them as
+one `.sprites` layer. The vertex shader builds each quad from the region table with the same math as
+`set.quad`, then maps layer units to target pixels with the layer's `origin` and `scale`. Panning or zooming
+the camera changes those two numbers, not the instances.
+
+```zig
+instances[n] = .{ .x = e.x, .y = e.y, .scale = e.scale, .region = region, .flags = if (e.flip) gpu.SpriteInstance.flip_x else 0 };
+// layers: .{ .sprites = .{ .sheet = sheet, .instances = instances[0..n], .origin = .{ ox, oy }, .scale = view_scale } }
+```
+
+Pixels match the `gpu.World` path for the same scene, including flip, flash, snapping and the four alpha
+blends. A layer applies one tint, one flash colour, one blend (`straight_alpha`, `premultiplied_alpha`,
+`additive` or `additive_premultiplied`) and one filter to all its instances. Stay on `gpu.World` for
+rotation, shear, non-uniform scale, per-sprite tint or blend, or any other blend mode. Both paths can share a
+frame, for example solids as `.world` below a `.sprites` layer. For depth order, keep the index array across
+frames and call `resortByY` on it: it costs about O(n) for a nearly sorted order and falls back to
+`sortByY` otherwise. See [instanced sprite layers](host.md#instanced-sprite-layers) for buffers,
+revisions and limits.

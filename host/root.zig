@@ -17,6 +17,7 @@ pub const shaders = struct {
     pub const sprite = .{ @embedFile("shaders/sprite.frag.spv"), @embedFile("shaders/sprite.frag.msl") };
     pub const sprite_array = .{ @embedFile("shaders/sprite-array.frag.spv"), @embedFile("shaders/sprite-array.frag.msl") };
     pub const sprite_straight_array = .{ @embedFile("shaders/sprite-straight-array.frag.spv"), @embedFile("shaders/sprite-straight-array.frag.msl") };
+    pub const sprite_instanced = .{ @embedFile("shaders/sprite-instanced.vert.spv"), @embedFile("shaders/sprite-instanced.vert.msl") };
     pub const glyph = .{ @embedFile("shaders/glyph.frag.spv"), @embedFile("shaders/glyph.frag.msl") };
 };
 
@@ -35,6 +36,7 @@ test "committed shaders match the recorded SHA-256 digests" {
     const manifest = @embedFile("shaders/SHA256SUMS");
     inline for (.{
         .{ "quad.vert", "quad.vert" },
+        .{ "sprite-instanced.vert", "sprite-instanced.vert" },
         .{ "sprite.frag", "sprite.frag" },
         .{ "sprite-straight.frag", "sprite-straight.frag" },
         .{ "sprite-array.frag", "sprite.frag" },

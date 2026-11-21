@@ -155,6 +155,8 @@ pub const Run = struct {
     first: u32,
     base_vertex: i32,
     count: u32 = 0,
+    /// A sprite-layer draw with no vertices: `first` indexes the drawer's sprite draws.
+    instanced: bool = false,
 };
 
 pub const Batch = struct {
@@ -302,12 +304,32 @@ pub const Batch = struct {
         run.count += 6;
     }
 
+    /// Add a vertex-less run for a sprite layer. The caller has checked that the clip is not empty.
+    pub fn instancedRun(batch: *Batch, texture: Texture, sample: Sample, straight: bool, draw_index: u32) void {
+        std.debug.assert(batch.run_count < batch.runs.len);
+        batch.runs[batch.run_count] = .{
+            .texture = texture.handle,
+            .owner = texture.owner,
+            .array = true,
+            .sample = sample,
+            .sprite_pipeline = .alpha,
+            .straight_only = straight,
+            .clip = batch.clips[batch.depth],
+            .moving_clip = batch.moving_stack[batch.depth],
+            .paint_slot = 0,
+            .first = draw_index,
+            .base_vertex = 0,
+            .instanced = true,
+        };
+        batch.run_count += 1;
+    }
+
     fn nextRun(batch: *Batch, texture: Texture, sample: Sample, sprite_pipeline: SpritePipeline, straight: bool, clip: Clip, moving_clip: u32) *Run {
         const local = batch.used % batch.chunk_vertices;
         const array = texture.layers != 0;
         if (local != 0 and batch.run_count != batch.first_run) {
             const last = &batch.runs[batch.run_count - 1];
-            if (last.texture == texture.handle and last.owner == texture.owner and last.sample == sample and last.sprite_pipeline == sprite_pipeline and last.moving_clip == moving_clip and std.meta.eql(last.clip, clip)) {
+            if (!last.instanced and last.texture == texture.handle and last.owner == texture.owner and last.sample == sample and last.sprite_pipeline == sprite_pipeline and last.moving_clip == moving_clip and std.meta.eql(last.clip, clip)) {
                 // A mixed run keeps its draw boundary and uses shader premultiplication.
                 if (last.paint_slot != batch.paint_slot) last.paint_slot = 0;
                 last.straight_only = last.straight_only and straight;

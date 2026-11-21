@@ -371,6 +371,40 @@ prefix, so a warm first layer can submit only its table. `Stats.vertex_upload_by
 `Stats.paint_upload_bytes` report the two transfers. CPU and GPU capacity grow at frame boundaries
 and the three GPU slots reuse their allocations after their fences signal.
 
+### Instanced sprite layers
+
+`Layer.sprites` draws a `SpriteLayer`: a `SpriteSheet` (the texture array from `Drawer.loadSpriteSheet`
+plus its region table as a read-only storage buffer uploaded once) and a slice of 16-byte `SpriteInstance`
+records. `loadSpriteSheet` is `loadSpriteSet` plus that upload and expects `set.regions` to be the 28-byte
+`gk_anim.Region`. The CPU writes no vertices. `sprite-instanced.vert` has no vertex input. It reads the
+region table and the slot's instance buffer from vertex storage slots 0 and 1, so one `6 * n` vertex draw
+(`SDL_DrawGPUPrimitives`) renders a layer. The layer's constants (target-pixel origin and scale, inverse
+texture size, tint, flash colour, snap, blend code, first instance, region count) go in one vertex uniform
+pushed for that draw. The shader reproduces `SpriteSet.quad` followed by `Batch.quad` for the unrotated
+case, including a flip and `snap` rounding, and feeds the unchanged `sprite-array.frag` or
+`sprite-straight-array.frag` (blend code in `mode.x`, page in `mode.w`, flash in the flat `flash` output).
+It adds two pipelines, premultiplied-over and straight-over, with no vertex input state.
+
+A sprites layer becomes one run in the same list as the vertex runs, so it follows paint order and shares the
+render pass and offscreen handling of its neighbours. A vertex run never merges into it, and after its draw the
+encoder restores the view transform uniform and the paint buffer for later vertex runs. The blend must be
+`straight_alpha`, `premultiplied_alpha`, `additive` or `additive_premultiplied`, the sheet texture must be an
+array, and `origin` and `scale` must be finite. The drawer checks only these, in O(1). A region index past the
+table clamps to its last entry in the shader. An empty `instances` slice draws nothing and is not an error.
+`Stats.quads` counts instances, `Stats.draws` counts the layer's draw, and `Stats.instance_upload_bytes`
+reports the instance transfer.
+
+Each fenced frame slot owns one instance storage buffer and its staging buffer, grown to a power of two at
+frame boundaries like the paint table. All sprites layers of a frame append to that buffer in order, and each
+draw gets its base. `SpriteLayer.revision` works like `UiLayer.revision`: when every sprites layer in the
+frame has a revision, and a slot already holds the same revision, slice pointer and length for each of them in
+order (at most `max_resident` = 8 layers), the slot stages and copies nothing. A slot catches up the first time
+it meets a new revision, so a changed revision uploads once on each of the three slots over three frames.
+Mutating instances in place without a new revision can alternate old and new contents between frames, because
+slots that already hold the revision keep their copy; Debug fingerprints resident instances and panics. Leave the revision null for data that
+changes every frame, which stages `16 * n` bytes. Warm accepts a boot frame with sprites layers. Zero
+allocation per frame holds once warm.
+
 For in-place command changes in the first layer, advance `UiLayer.revision` by one and pass
 `Screen.collect().patched` or `Screen.collectPaint(true).patched` into `UiLayer.patched`. Leave the span
 null when rebuilding the command list, changing shared textures or filters, or when the span no
@@ -529,6 +563,9 @@ zig build shaders -Dregenerate-shaders=true
 zig build cross
 ```
 
+`scripts/shaders.sh` covers `quad.vert`, `sprite-instanced.vert` and the fragment shaders. For Metal it moves
+the instanced vertex shader's two storage buffers behind its uniform block, as it does for the paint table.
+
 Normal builds embed checked-in SPIR-V and MSL. The shader regeneration option enables the pinned
 glslang and SPIRV-Cross packages. Regeneration uses CMake, Ninja and Python 3. Each MSL header comment
 and SPIR-V debug record contains the source SHA-256. The host test checks those records and the artifact
@@ -630,13 +667,19 @@ Escape or the platform back action quits) wandering a 1080 × 2160 arena, attack
 centre, flashing on hits and dying into an edge respawn. The simulation owns every state duration and
 only tells the sprite player which clip to show. A build-time Zig program generates the art
 (`tools/horde-gen.zig`), which the baker packs into three pages at a 384-pixel cap. The demo uploads
-them as one array, sorts a preallocated index array with per-index y keys and
-scratch using `gk_anim.sortByY`, and submits one world-sprite draw plus one solid draw, with a third draw
-for the text HUD. `--count N` changes the starting count. `--shot FILE.png` writes a frame and
+them as a `gpu.SpriteSheet`, keeps its index array across frames and re-sorts it with per-index y keys and
+scratch using `gk_anim.resortByY` while the count is unchanged (`sortByY` after a change), and writes one
+16-byte `SpriteInstance` per sprite (all shadows, then the sorted bodies and the hero) into a `.sprites` layer
+over a `.world` layer of background solids. That is one instanced draw plus one solid draw, with a third draw
+for the text HUD. `--legacy` selects the former path, one `gpu.World` sprite per quad sorted with `sortByY`
+every frame. `--full-sort` keeps the instanced layer but sorts from scratch. Both are for A/B runs.
+`--count N` changes the starting count, up to 10,000. `--shot FILE.png` writes a frame and
 `--video FILE.mp4 --seconds S` records 60 fps, writing a 540 × 1080 Discord copy under 10 MB plus a
 `-full.mp4`; both paths resolve from the repository root. `--check` runs 1000 enemies offscreen for 300
 frames with the HUD label rebuilt every frame, and asserts zero allocation after warm-up, two world
-draws and at most three draws overall, all three pages submitted, every clip played and an impact event. `zig build test` runs
+draws (the background and the sprites) and at most three draws overall, all three pages submitted, every
+clip played and an impact event. It also prints the median update, build (sort included, and shown
+separately), prepare, staging and encode times from `Frame.profile`, and the mean upload bytes per frame. `zig build test` runs
 `--check` from the debug modules; without a Vulkan device it prints `horde check skipped:` and passes.
 
 ```sh

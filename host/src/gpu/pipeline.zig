@@ -24,6 +24,8 @@ const straight_slot = sprite_blends.len;
 
 pub const Set = struct {
     sprites: [2][sprite_blends.len + 1]?*sdl.SDL_GPUGraphicsPipeline = @splat(@splat(null)),
+    /// Vertex-less sprite layers: premultiplied-over, then straight-over.
+    instanced: [2]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
     glyph: ?*sdl.SDL_GPUGraphicsPipeline = null,
 
     pub fn init(device: device_api.Device, format: sdl.SDL_GPUTextureFormat) !Set {
@@ -32,6 +34,9 @@ pub const Set = struct {
         const glyph = try shader(device, .{ host.shaders.glyph[0], host.shaders.glyph[1] }, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0, 0);
         defer sdl.SDL_ReleaseGPUShader(device.handle, glyph);
 
+        const instanced_vs = try shader(device, host.shaders.sprite_instanced, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, instanced_vs);
+
         var set: Set = .{};
         errdefer set.deinit(device);
         const straight = over(sdl.SDL_GPU_BLENDFACTOR_SRC_ALPHA);
@@ -39,17 +44,22 @@ pub const Set = struct {
             &set.sprites,
             [_][2][]const u8{ host.shaders.sprite, host.shaders.sprite_array },
             [_][2][]const u8{ host.shaders.sprite_straight, host.shaders.sprite_straight_array },
-        ) |*sprites, shared_files, straight_files| {
+            [_]bool{ false, true },
+        ) |*sprites, shared_files, straight_files, array| {
             const fs = try shader(device, shared_files, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0, 0);
             defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
             const raw = try shader(device, straight_files, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0, 0);
             defer sdl.SDL_ReleaseGPUShader(device.handle, raw);
             for (sprite_blends) |blend| {
-                sprites[@backingInt(blend)] = try create(device, vs, if (blend == .alpha) fs else raw, format, blendState(blend));
+                sprites[@backingInt(blend)] = try create(device, vs, if (blend == .alpha) fs else raw, format, blendState(blend), true);
             }
-            sprites[straight_slot] = try create(device, vs, raw, format, straight);
+            sprites[straight_slot] = try create(device, vs, raw, format, straight, true);
+            if (array) {
+                set.instanced[0] = try create(device, instanced_vs, fs, format, blendState(.alpha), false);
+                set.instanced[1] = try create(device, instanced_vs, raw, format, straight, false);
+            }
         }
-        set.glyph = try create(device, vs, glyph, format, straight);
+        set.glyph = try create(device, vs, glyph, format, straight, true);
         return set;
     }
 
@@ -57,6 +67,7 @@ pub const Set = struct {
         for (set.sprites) |sprites| {
             for (sprites) |p| if (p) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
         }
+        for (set.instanced) |p| if (p) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
         if (set.glyph) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
     }
 
@@ -64,10 +75,12 @@ pub const Set = struct {
         for (set.sprites) |sprites| {
             for (sprites) |p| if (p) |handle| sdl.SDL_BindGPUGraphicsPipeline(pass, handle);
         }
+        for (set.instanced) |p| if (p) |handle| sdl.SDL_BindGPUGraphicsPipeline(pass, handle);
         if (set.glyph) |handle| sdl.SDL_BindGPUGraphicsPipeline(pass, handle);
     }
 
     pub fn forRun(set: Set, run: batch.Run) *sdl.SDL_GPUGraphicsPipeline {
+        if (run.instanced) return set.instanced[@intFromBool(run.straight_only)].?;
         return switch (run.sample) {
             .glyph_linear, .glyph_point => set.glyph.?,
             .sprite_linear, .sprite_point, .sprite_mip_point, .sprite_mip_linear => set.sprites[@intFromBool(run.array)][if (run.straight_only) straight_slot else @backingInt(run.sprite_pipeline)].?,
@@ -75,7 +88,7 @@ pub const Set = struct {
     }
 };
 
-fn create(device: device_api.Device, vs: *sdl.SDL_GPUShader, fs: *sdl.SDL_GPUShader, format: sdl.SDL_GPUTextureFormat, blend: sdl.SDL_GPUColorTargetBlendState) !*sdl.SDL_GPUGraphicsPipeline {
+fn create(device: device_api.Device, vs: *sdl.SDL_GPUShader, fs: *sdl.SDL_GPUShader, format: sdl.SDL_GPUTextureFormat, blend: sdl.SDL_GPUColorTargetBlendState, vertex_input: bool) !*sdl.SDL_GPUGraphicsPipeline {
     const streams = [_]sdl.SDL_GPUVertexBufferDescription{.{
         .slot = 0,
         .pitch = @sizeOf(Vertex),
@@ -98,7 +111,7 @@ fn create(device: device_api.Device, vs: *sdl.SDL_GPUShader, fs: *sdl.SDL_GPUSha
         .fragment_shader = fs,
         .primitive_type = sdl.SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
         .rasterizer_state = .{ .cull_mode = sdl.SDL_GPU_CULLMODE_NONE, .enable_depth_clip = true },
-        .vertex_input_state = .{
+        .vertex_input_state = if (!vertex_input) .{} else .{
             .vertex_buffer_descriptions = &streams,
             .num_vertex_buffers = streams.len,
             .vertex_attributes = &attrs,

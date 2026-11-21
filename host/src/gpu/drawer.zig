@@ -25,7 +25,60 @@ pub const Blend = batch.Blend;
 pub const Filter = batch.Filter;
 pub const World = batch.World;
 
+/// One instanced sprite. Position is the sprite's pivot anchor in layer units.
+pub const SpriteInstance = extern struct {
+    x: f32,
+    y: f32,
+    /// Uniform, greater than zero.
+    scale: f32,
+    /// Index into the sheet's regions. The shader clamps it to `region_count - 1`.
+    region: u16,
+    /// Bit 0 mirrors around the anchor, like `Placement.flip_x`.
+    flags: u8 = 0,
+    /// Flash weight 0..255, colour from `SpriteLayer.flash`.
+    flash: u8 = 0,
+
+    pub const flip_x: u8 = 1;
+};
+
+comptime {
+    if (@sizeOf(SpriteInstance) != 16) @compileError("sprite-instanced.vert reads 16-byte instances");
+}
+
+/// A sprite texture array plus its region table, uploaded once by `Drawer.loadSpriteSheet`.
+/// Treat it as opaque: the shader trusts `region_count` to match the buffer.
+pub const SpriteSheet = struct {
+    texture: Texture,
+    regions: *sdl.SDL_GPUBuffer,
+    region_count: u32,
+};
+
+/// Draws instances from the vertex shader, with no per-sprite CPU geometry.
+pub const SpriteLayer = struct {
+    sheet: SpriteSheet,
+    instances: []const SpriteInstance,
+    /// Layer units to target pixels: pixel = origin + p * scale. Camera pan and zoom need not dirty instances.
+    origin: [2]f32 = .{ 0, 0 },
+    scale: f32 = 1,
+    /// Alpha family only: straight_alpha, premultiplied_alpha, additive, additive_premultiplied.
+    blend: Blend = .premultiplied_alpha,
+    filter: ?Filter = null,
+    /// Whole layer, premultiplied when the blend is.
+    tint: draw.Color = white,
+    /// RGB mixed in by each instance's flash weight; alpha is ignored.
+    flash: draw.Color = white,
+    /// Round edges to target pixels like `Sprite.snap`.
+    snap: bool = false,
+    /// Advance it whenever instance contents change, including in place. Each of the three frame
+    /// slots skips staging and copying while revision and slice identity match what it holds, so a
+    /// missed bump can alternate old and new contents between frames; Debug fingerprints the
+    /// instances and panics instead. Every sprite layer of the frame needs one, and a frame may
+    /// hold at most `max_resident` of them, for this to apply.
+    revision: ?u64 = null,
+};
+
 const black: draw.Color = .{ .r = 0, .g = 0, .b = 0, .a = 255 };
+const white: draw.Color = .{ .r = 255, .g = 255, .b = 255, .a = 255 };
 const max_dimension = std.math.maxInt(i31);
 
 const default_upload_bytes = 8 * 1024 * 1024;
@@ -78,6 +131,7 @@ pub const UiLayer = struct {
 pub const Layer = union(enum) {
     ui: UiLayer,
     world: []const World,
+    sprites: SpriteLayer,
     /// Switch to this target. Null loads its existing contents. Later layers use its pixel coordinates.
     offscreen: struct { target: Offscreen, clear: ?draw.Color = black },
     /// Resume drawing to the primary target, preserving earlier primary layers.
@@ -225,6 +279,7 @@ const WarmTracking = struct {
             .world => |commands| for (commands) |command| {
                 if (command == .sprite) try tracking.addSample(drawer, command.sprite.texture);
             },
+            .sprites => |sprites| try tracking.addSample(drawer, sprites.sheet.texture),
             .ui => |display| for (display.textures) |texture| {
                 if (texture) |sample| try tracking.addSample(drawer, sample);
             },
@@ -342,35 +397,54 @@ const VertexRanges = struct {
     }
 };
 
+/// Per-slot upload staging beside a GPU storage buffer that grows to a power of two at frame boundaries.
+const StorageBuffer = struct {
+    staging: ?*sdl.SDL_GPUTransferBuffer = null,
+    buffer: ?*sdl.SDL_GPUBuffer = null,
+    capacity: usize = 0,
+
+    /// Returns true when the buffers were replaced, which discards what the GPU buffer held.
+    fn reserve(storage: *StorageBuffer, device: Device, count: usize, stride: usize) !bool {
+        if (storage.capacity >= count) return false;
+        const capacity = std.math.ceilPowerOfTwoAssert(usize, count);
+        const bytes = std.math.cast(u32, capacity * stride) orelse return error.StorageSize;
+        const staging = try device.transfer(sdl.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, bytes);
+        errdefer sdl.SDL_ReleaseGPUTransferBuffer(device.handle, staging);
+        const gpu = try buffer(device, sdl.SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, bytes);
+        storage.release(device);
+        storage.* = .{ .staging = staging, .buffer = gpu, .capacity = capacity };
+        return true;
+    }
+
+    fn release(storage: StorageBuffer, device: Device) void {
+        if (storage.staging) |transfer| sdl.SDL_ReleaseGPUTransferBuffer(device.handle, transfer);
+        if (storage.buffer) |gpu| sdl.SDL_ReleaseGPUBuffer(device.handle, gpu);
+    }
+
+    fn stage(storage: StorageBuffer, device: Device, offset: usize, bytes: []const u8) !void {
+        if (bytes.len == 0) return;
+        const raw = sdl.SDL_MapGPUTransferBuffer(device.handle, storage.staging, false) orelse return error.TransferMap;
+        const memory: [*]u8 = @ptrCast(raw);
+        @memcpy(memory[offset..][0..bytes.len], bytes);
+        sdl.SDL_UnmapGPUTransferBuffer(device.handle, storage.staging);
+    }
+};
+
+/// Sprite layers per frame that a slot can recognise as already resident.
+pub const max_resident = 8;
+
 const Slot = struct {
     staging: ?*sdl.SDL_GPUTransferBuffer = null,
     vertices: ?*sdl.SDL_GPUBuffer = null,
     fence: ?*sdl.SDL_GPUFence = null,
     prefix_uploaded: bool = false,
     dirty_vertices: VertexRanges = .{},
-    paint_staging: ?*sdl.SDL_GPUTransferBuffer = null,
-    paint_buffer: ?*sdl.SDL_GPUBuffer = null,
-    paint_capacity: usize = 0,
+    paint: StorageBuffer = .{},
     paint_revision: ?u64 = null,
-
-    fn reservePaint(slot: *Slot, device: Device, count: usize) !void {
-        if (slot.paint_capacity >= count) return;
-        const capacity = std.math.ceilPowerOfTwoAssert(usize, count);
-        const bytes: u32 = @intCast(capacity * @sizeOf(draw.PaintEntry));
-        const staging = try device.transfer(sdl.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, bytes);
-        errdefer sdl.SDL_ReleaseGPUTransferBuffer(device.handle, staging);
-        const storage = try buffer(device, sdl.SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, bytes);
-        slot.releasePaint(device);
-        slot.paint_staging = staging;
-        slot.paint_buffer = storage;
-        slot.paint_capacity = capacity;
-        slot.paint_revision = null;
-    }
-
-    fn releasePaint(slot: Slot, device: Device) void {
-        if (slot.paint_staging) |transfer| sdl.SDL_ReleaseGPUTransferBuffer(device.handle, transfer);
-        if (slot.paint_buffer) |storage| sdl.SDL_ReleaseGPUBuffer(device.handle, storage);
-    }
+    instances: StorageBuffer = .{},
+    /// Layers whose instances the GPU buffer holds, in order; empty when unknown.
+    resident: [max_resident]struct { revision: u64, instances: []const SpriteInstance, fingerprint: if (check_revision) u64 else void } = undefined,
+    resident_len: usize = 0,
 
     fn wait(slot: *Slot, device: Device) !void {
         if (slot.fence) |fence| {
@@ -394,6 +468,21 @@ const UploadCursor = struct {
     y: u32 = 0,
 };
 
+const SpriteDraw = struct {
+    layer: SpriteLayer,
+    /// First instance in the slot's instance buffer.
+    base: u32,
+};
+
+/// Layout of the `Layer` block in sprite-instanced.vert.
+const SpriteUniform = extern struct {
+    view: [4]f32,
+    sheet: [4]f32,
+    tint: [4]f32,
+    flash: [4]f32,
+    counts: [4]u32,
+};
+
 const Target = struct {
     texture: ?*sdl.SDL_GPUTexture = null,
     width: u32,
@@ -415,6 +504,10 @@ fn uiFingerprint(commands: []const draw.Command) u64 {
     var h: hash.Fnv64 = .{};
     hash.hashValue(&h, commands);
     return h.final();
+}
+
+fn instanceFingerprint(instances: []const SpriteInstance) u64 {
+    return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(instances));
 }
 
 fn bindingFingerprint(layer: UiLayer) u64 {
@@ -490,6 +583,7 @@ pub const Stats = struct {
     passes: usize = 1,
     vertex_upload_bytes: usize = 0,
     paint_upload_bytes: usize = 0,
+    instance_upload_bytes: usize = 0,
     /// Window presents only; see `SwapchainTracker`.
     swapchain_generation: u32 = 0,
     swapchain_images_seen: u32 = 0,
@@ -577,6 +671,8 @@ pub const Drawer = struct {
     paint_entries: std.ArrayList(draw.PaintEntry) = .empty,
     last_paint: std.ArrayList(u8) = .empty,
     visible_runs: std.ArrayList(batch.Run) = .empty,
+    sprite_draws: std.ArrayList(SpriteDraw) = .empty,
+    instance_count: u32 = 0,
     paint_revision: u64 = 0,
     passes: std.ArrayList(RenderPass),
     arrays: [2]atlas.Array,
@@ -673,7 +769,8 @@ pub const Drawer = struct {
             if (slot.fence) |fence| sdl.SDL_ReleaseGPUFence(gpu, fence);
             if (slot.staging) |staging| sdl.SDL_ReleaseGPUTransferBuffer(gpu, staging);
             if (slot.vertices) |vertices| sdl.SDL_ReleaseGPUBuffer(gpu, vertices);
-            slot.releasePaint(drawer.device);
+            slot.paint.release(drawer.device);
+            slot.instances.release(drawer.device);
         }
     }
 
@@ -704,6 +801,7 @@ pub const Drawer = struct {
         drawer.paint_entries.deinit(drawer.allocator);
         drawer.last_paint.deinit(drawer.allocator);
         drawer.visible_runs.deinit(drawer.allocator);
+        drawer.sprite_draws.deinit(drawer.allocator);
         drawer.command_positions.deinit(drawer.allocator);
     }
 
@@ -775,11 +873,14 @@ pub const Drawer = struct {
         if (drawer.paint_entries.items.len == 1) try drawer.paint_entries.append(drawer.allocator, .{});
         const paints = std.mem.sliceAsBytes(drawer.paint_entries.items);
         const ranges = [_]VertexRange{.{ .begin = 0, .end = drawer.batch.used }};
+        var instance_bytes: usize = 0;
         for (&drawer.slots) |*slot| {
-            try slot.reservePaint(device, drawer.paint_entries.items.len);
+            _ = try slot.paint.reserve(device, drawer.paint_entries.items.len, @sizeOf(draw.PaintEntry));
             _ = try drawer.stageVertices(slot, &ranges);
-            try drawer.stagePaint(slot, paints);
+            try slot.paint.stage(device, 0, paints);
             slot.paint_revision = null;
+            slot.resident_len = 0;
+            instance_bytes = try drawer.stageInstances(slot);
         }
         drawer.batch.resolveClips(drawer.paint_entries.items);
         const staging_bytes = drawer.atlasUploadBytes();
@@ -828,7 +929,7 @@ pub const Drawer = struct {
         // Acquire the entire batch before submitting any of it so pool depth cannot depend on GPU timing.
         for (commands, 0..) |*out, i| {
             out.* = try device.command();
-            _ = drawer.encodeFrame(out.*.?, &drawer.slots[i % slot_count], target, drawer.pipelines, 0, &ranges, paints.len, uploads);
+            _ = drawer.encodeFrame(out.*.?, &drawer.slots[i % slot_count], target, drawer.pipelines, 0, &ranges, paints.len, instance_bytes, uploads);
             try tracking.encode(drawer, out.*.?, target);
         }
         drawer.unfenced_submit = true;
@@ -849,7 +950,7 @@ pub const Drawer = struct {
         const recycled = if (device.metal) &command_storage else commands;
         for (recycled, 0..) |*out, i| {
             out.* = try device.command();
-            _ = drawer.encodeFrame(out.*.?, &drawer.slots[i % slot_count], target, drawer.pipelines, 0, &ranges, paints.len, uploads);
+            _ = drawer.encodeFrame(out.*.?, &drawer.slots[i % slot_count], target, drawer.pipelines, 0, &ranges, paints.len, instance_bytes, uploads);
             try tracking.encode(drawer, out.*.?, target);
         }
         for (recycled) |*out| {
@@ -926,6 +1027,46 @@ pub const Drawer = struct {
     pub fn loadSpriteSet(drawer: *Drawer, set: anytype, pages: []const []const u8, options: TextureOptions) !Texture {
         if (pages.len != set.pages.len) return error.SpritePageMismatch;
         return drawer.loadImages(pages, set.pages, options);
+    }
+
+    /// `loadSpriteSet` plus one upload of the region table for `SpriteLayer`.
+    pub fn loadSpriteSheet(drawer: *Drawer, set: anytype, pages: []const []const u8, options: TextureOptions) !SpriteSheet {
+        // sprite-instanced.vert reads little-endian 7-word regions.
+        comptime {
+            const R = @TypeOf(set.regions[0]);
+            std.debug.assert(@sizeOf(R) == 28 and builtin.cpu.arch.endian() == .little);
+            std.debug.assert(@offsetOf(R, "page") == 0 and @offsetOf(R, "x") == 2 and @offsetOf(R, "y") == 4 and
+                @offsetOf(R, "w") == 6 and @offsetOf(R, "h") == 8 and @offsetOf(R, "trim_x") == 10 and
+                @offsetOf(R, "trim_y") == 12 and @offsetOf(R, "pivot_x") == 20 and @offsetOf(R, "pivot_y") == 24);
+        }
+        if (set.regions.len == 0) return error.SpriteSetEmpty;
+        const count = std.math.cast(u32, set.regions.len) orelse return error.SpriteSetEmpty;
+        const texture = try drawer.loadSpriteSet(set, pages, options);
+        errdefer drawer.releaseTexture(texture);
+
+        const device = drawer.device;
+        const bytes = std.mem.sliceAsBytes(set.regions);
+        const size = std.math.cast(u32, bytes.len) orelse return error.StorageSize;
+        const regions = try buffer(device, sdl.SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, size);
+        errdefer sdl.SDL_ReleaseGPUBuffer(device.handle, regions);
+        const transfer = try device.transfer(sdl.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, size);
+        defer sdl.SDL_ReleaseGPUTransferBuffer(device.handle, transfer);
+        {
+            const raw = sdl.SDL_MapGPUTransferBuffer(device.handle, transfer, false) orelse return error.TransferMap;
+            defer sdl.SDL_UnmapGPUTransferBuffer(device.handle, transfer);
+            @memcpy(@as([*]u8, @ptrCast(raw))[0..bytes.len], bytes);
+        }
+        const cmd = try device.command();
+        const pass = sdl.SDL_BeginGPUCopyPass(cmd);
+        sdl.SDL_UploadToGPUBuffer(pass, &.{ .transfer_buffer = transfer }, &.{ .buffer = regions, .size = size }, false);
+        sdl.SDL_EndGPUCopyPass(pass);
+        if (!sdl.SDL_SubmitGPUCommandBuffer(cmd)) return error.GpuSubmit;
+        return .{ .texture = texture, .regions = regions, .region_count = count };
+    }
+
+    pub fn releaseSpriteSheet(drawer: *Drawer, sheet: SpriteSheet) void {
+        sdl.SDL_ReleaseGPUBuffer(drawer.device.handle, sheet.regions);
+        drawer.releaseTexture(sheet.texture);
     }
 
     fn loadImages(drawer: *Drawer, pages: []const []const u8, metadata: anytype, options: TextureOptions) !Texture {
@@ -1058,6 +1199,8 @@ pub const Drawer = struct {
         drawer.passes.clearRetainingCapacity();
         drawer.batch.reset(if (drawer.prefix) |prefix| prefix.moving_clips else 0);
         drawer.batch.beginPass(main.width, main.height);
+        drawer.sprite_draws.clearRetainingCapacity();
+        drawer.instance_count = 0;
         var active: RenderPass = .{ .clear = clear, .first_run = 0 };
         var main_started = false;
         const sample: batch.Sample = if (drawer.options.linear) .sprite_linear else .sprite_point;
@@ -1094,6 +1237,7 @@ pub const Drawer = struct {
         }
         for (layers) |layer| switch (layer) {
             .world => |commands| try drawer.world(commands, sample),
+            .sprites => |sprites| try drawer.spriteLayer(sprites, sample),
             .ui => |display| try drawer.prepareUi(display, sample, false),
             .offscreen => |next| {
                 if (next.target.device.handle != drawer.device.handle) return error.WrongDevice;
@@ -1268,12 +1412,30 @@ pub const Drawer = struct {
         for (commands) |cmd| switch (cmd) {
             .sprite => |s| {
                 if (s.layer >= @max(1, s.texture.layers)) return error.InvalidTextureLayer;
-                const base = spriteSample(s.filter, sample);
-                const selected: batch.Sample = if (!s.texture.mips) base else if (base == .sprite_linear) .sprite_mip_linear else .sprite_mip_point;
-                drawer.batch.quad(s, selected, .{}, null);
+                drawer.batch.quad(s, spriteSampleFor(s.texture, s.filter, sample), .{}, null);
             },
             .solid => |q| drawer.batch.quad(.{ .texture = drawer.solid.?, .src = src, .dst = q.dst, .tint = q.tint, .blend = q.blend }, sample, .{}, null),
         };
+    }
+
+    fn spriteLayer(drawer: *Drawer, layer: SpriteLayer, sample: batch.Sample) !void {
+        const sheet = layer.sheet;
+        if (sheet.texture.layers == 0 or sheet.region_count == 0) return error.InvalidSpriteSheet;
+        switch (layer.blend) {
+            .straight_alpha, .premultiplied_alpha, .additive, .additive_premultiplied => {},
+            else => return error.UnsupportedSpriteBlend,
+        }
+        for ([_]f32{ layer.scale, layer.origin[0], layer.origin[1] }) |value|
+            if (!std.math.isFinite(value)) return error.InvalidSpriteLayer;
+        if (layer.instances.len == 0) return;
+        const clip = drawer.batch.clips[drawer.batch.depth];
+        if (clip.left == clip.right or clip.top == clip.bottom) return;
+        const count = std.math.cast(u32, layer.instances.len) orelse return error.StorageSize;
+        const next = try std.math.add(u32, drawer.instance_count, count);
+        const index: u32 = @intCast(drawer.sprite_draws.items.len);
+        drawer.sprite_draws.appendAssumeCapacity(.{ .layer = layer, .base = drawer.instance_count });
+        drawer.instance_count = next;
+        drawer.batch.instancedRun(sheet.texture, spriteSampleFor(sheet.texture, layer.filter, sample), layer.blend == .straight_alpha, index);
     }
 
     fn glyph(drawer: *const Drawer, geometry: *batch.Batch, g: draw.Glyph, canvas_scale: f32) !void {
@@ -1403,8 +1565,14 @@ pub const Drawer = struct {
     fn grow(drawer: *Drawer, layers: []const Layer, head_quads: usize) !void {
         var quads = head_quads;
         var passes: usize = 1;
+        var sprite_layers: usize = 0;
         for (layers) |layer| switch (layer) {
             .world => |commands| quads = try std.math.add(usize, quads, commands.len),
+            // An instanced run takes a run slot but no vertices.
+            .sprites => {
+                quads = try std.math.add(usize, quads, 1);
+                sprite_layers += 1;
+            },
             .ui => |display| quads = try std.math.add(usize, quads, try uiQuadCapacity(display)),
             .main, .offscreen => passes = try std.math.add(usize, passes, 1),
         };
@@ -1415,6 +1583,7 @@ pub const Drawer = struct {
                 sdl.SDL_Log("GabKit drawer grew render pass capacity at a frame boundary");
             }
         }
+        try drawer.sprite_draws.ensureTotalCapacity(drawer.allocator, sprite_layers);
         if (quads > drawer.batch.vertices.len / 4) {
             const capacity = @max(quads, drawer.batch.vertices.len / 2);
             const vertex_bytes = std.math.cast(u32, try std.math.mul(usize, capacity, 4 * @sizeOf(batch.Vertex))) orelse
@@ -1691,12 +1860,38 @@ pub const Drawer = struct {
         return vertex_bytes;
     }
 
-    fn stagePaint(drawer: *Drawer, slot: *Slot, paints: []const u8) !void {
-        if (paints.len == 0) return;
-        const raw = sdl.SDL_MapGPUTransferBuffer(drawer.device.handle, slot.paint_staging, false) orelse return error.TransferMap;
-        const memory: [*]u8 = @ptrCast(raw);
-        @memcpy(memory[0..paints.len], paints);
-        sdl.SDL_UnmapGPUTransferBuffer(drawer.device.handle, slot.paint_staging);
+    /// Stage this frame's sprite layers back to back unless the slot already holds exactly them.
+    /// Returns the bytes to copy.
+    fn stageInstances(drawer: *Drawer, slot: *Slot) !usize {
+        const draws = drawer.sprite_draws.items;
+        if (draws.len == 0) return 0;
+        const device = drawer.device;
+        if (try slot.instances.reserve(device, drawer.instance_count, @sizeOf(SpriteInstance))) slot.resident_len = 0;
+        resident: {
+            if (slot.resident_len != draws.len) break :resident;
+            for (draws, slot.resident[0..draws.len]) |d, r| {
+                const revision = d.layer.revision orelse break :resident;
+                if (revision != r.revision or d.layer.instances.ptr != r.instances.ptr or d.layer.instances.len != r.instances.len) break :resident;
+                if (check_revision and r.fingerprint != instanceFingerprint(d.layer.instances))
+                    @panic("SpriteLayer instances changed without advancing revision");
+            }
+            return 0;
+        }
+        // Resident again only after the copy is submitted.
+        slot.resident_len = 0;
+        for (draws) |d| try slot.instances.stage(device, d.base * @sizeOf(SpriteInstance), std.mem.sliceAsBytes(d.layer.instances));
+        return @as(usize, drawer.instance_count) * @sizeOf(SpriteInstance);
+    }
+
+    fn markResident(drawer: *const Drawer, slot: *Slot) void {
+        const draws = drawer.sprite_draws.items;
+        if (draws.len > max_resident) return;
+        for (draws, 0..) |d, i| slot.resident[i] = .{
+            .revision = d.layer.revision orelse return,
+            .instances = d.layer.instances,
+            .fingerprint = if (check_revision) instanceFingerprint(d.layer.instances) else {},
+        };
+        slot.resident_len = draws.len;
     }
 
     fn renderTarget(drawer: *Drawer, target: Target, frame: Frame, pipelines: pipeline.Set, start: u64) !Stats {
@@ -1708,7 +1903,7 @@ pub const Drawer = struct {
         try drawer.prepareFrame(target, frame);
         const slot = &drawer.slots[drawer.next_slot];
         try slot.wait(device);
-        try slot.reservePaint(device, drawer.paint_entries.items.len);
+        if (try slot.paint.reserve(device, drawer.paint_entries.items.len, @sizeOf(draw.PaintEntry))) slot.paint_revision = null;
         const prepared = Profile.mark(profile, .prepare, .staging, start);
 
         const uploads = try drawer.uploadBeforeDraw(slot);
@@ -1728,7 +1923,8 @@ pub const Drawer = struct {
             }
             break :blk if (slot.paint_revision == drawer.paint_revision) &.{} else bytes;
         };
-        try drawer.stagePaint(slot, paints);
+        try slot.paint.stage(device, 0, paints);
+        const instance_bytes = try drawer.stageInstances(slot);
         drawer.batch.resolveClips(drawer.paint_entries.items);
         const visible_prefix = drawer.visiblePrefix();
         const staged = Profile.mark(profile, .staging, .acquire, prepared);
@@ -1758,7 +1954,7 @@ pub const Drawer = struct {
             .staging = drawer.atlas_staging.?,
             .regions = uploads,
         };
-        const draws = drawer.encodeFrame(cmd, slot, output, pipelines, visible_prefix, ranges, paints.len, atlas_uploads);
+        const draws = drawer.encodeFrame(cmd, slot, output, pipelines, visible_prefix, ranges, paints.len, instance_bytes, atlas_uploads);
         const encoded = Profile.mark(profile, .encode, .submit, acquired);
         slot.fence = sdl.SDL_SubmitGPUCommandBufferAndAcquireFence(cmd) orelse {
             // SDL may have submitted the copy before the swapchain presentation failed.
@@ -1769,29 +1965,35 @@ pub const Drawer = struct {
         slot.prefix_uploaded = drawer.prefix != null;
         slot.dirty_vertices.len = 0;
         if (paints.len != 0) slot.paint_revision = drawer.paint_revision;
+        if (instance_bytes != 0) drawer.markResident(slot);
         if (uploads.len != 0) drawer.atlas_slot = drawer.next_slot;
         drawer.next_slot = (drawer.next_slot + 1) % drawer.slots.len;
         for (&drawer.arrays) |*array| array.committed = array.count;
         drawer.queued.clearRetainingCapacity();
         drawer.upload_pixels.clearRetainingCapacity();
         return .{
-            .quads = drawer.batch.used / 4,
+            .quads = drawer.batch.used / 4 + drawer.instance_count,
             .draws = draws,
             .passes = drawer.passes.items.len,
             .vertex_upload_bytes = vertex_bytes,
             .paint_upload_bytes = paints.len,
+            .instance_upload_bytes = instance_bytes,
             .swapchain_generation = if (target.window != null) drawer.swapchain.generation else 0,
             .swapchain_images_seen = if (target.window != null) drawer.swapchain.seen_len else 0,
         };
     }
 
-    fn encodeFrame(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, slot: *Slot, output: Target, pipelines: pipeline.Set, visible_prefix: usize, ranges: []const VertexRange, paint_bytes: usize, uploads: ?StagedAtlas) usize {
+    fn encodeFrame(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, slot: *Slot, output: Target, pipelines: pipeline.Set, visible_prefix: usize, ranges: []const VertexRange, paint_bytes: usize, instance_bytes: usize, uploads: ?StagedAtlas) usize {
         if (uploads) |staged| drawer.encodeUploads(cmd, staged);
-        if (ranges.len != 0 or paint_bytes != 0) {
+        if (ranges.len != 0 or paint_bytes != 0 or instance_bytes != 0) {
             const copy = sdl.SDL_BeginGPUCopyPass(cmd);
-            if (paint_bytes != 0) sdl.SDL_UploadToGPUBuffer(copy, &.{ .transfer_buffer = slot.paint_staging }, &.{
-                .buffer = slot.paint_buffer,
+            if (paint_bytes != 0) sdl.SDL_UploadToGPUBuffer(copy, &.{ .transfer_buffer = slot.paint.staging }, &.{
+                .buffer = slot.paint.buffer,
                 .size = @intCast(paint_bytes),
+            }, false);
+            if (instance_bytes != 0) sdl.SDL_UploadToGPUBuffer(copy, &.{ .transfer_buffer = slot.instances.staging }, &.{
+                .buffer = slot.instances.buffer,
+                .size = @intCast(instance_bytes),
             }, false);
             for (ranges) |range| {
                 const offset: u32 = @intCast(range.begin * @sizeOf(batch.Vertex));
@@ -1855,7 +2057,7 @@ pub const Drawer = struct {
         if (runs.len == 0) return 0;
         const transform: [4]f32 = .{ 2 / @as(f32, @floatFromInt(target.width)), -2 / @as(f32, @floatFromInt(target.height)), 0, 0 };
         sdl.SDL_PushGPUVertexUniformData(cmd, 0, &transform, @sizeOf(@TypeOf(transform)));
-        sdl.SDL_BindGPUVertexStorageBuffers(pass, 0, &slot.paint_buffer, 1);
+        sdl.SDL_BindGPUVertexStorageBuffers(pass, 0, &slot.paint.buffer, 1);
         sdl.SDL_BindGPUVertexBuffers(pass, 0, &.{ .buffer = slot.vertices }, 1);
         sdl.SDL_BindGPUIndexBuffer(pass, &.{ .buffer = drawer.index }, sdl.SDL_GPU_INDEXELEMENTSIZE_32BIT);
         var active_pipeline: ?*sdl.SDL_GPUGraphicsPipeline = null;
@@ -1863,6 +2065,8 @@ pub const Drawer = struct {
         var active_texture: ?*sdl.SDL_GPUTexture = null;
         var active_sampler: usize = 0;
         var draws: usize = 0;
+        // An instanced draw replaces the uniform block and storage slot 0 that vertex runs rely on.
+        var shared_stale = false;
         inline for (.{ true, false }) |cached| {
             const selected = if (cached)
                 (if (visible_prefix != 0) drawer.visible_runs.items else &.{})
@@ -1897,13 +2101,50 @@ pub const Drawer = struct {
                     active_texture = run.texture;
                     active_sampler = sampler;
                 }
-                sdl.SDL_DrawGPUIndexedPrimitives(pass, run.count, 1, run.first, run.base_vertex, 0);
+                if (run.instanced) {
+                    drawInstanced(cmd, pass, slot, target, drawer.sprite_draws.items[run.first]);
+                    shared_stale = true;
+                } else {
+                    if (shared_stale) {
+                        sdl.SDL_PushGPUVertexUniformData(cmd, 0, &transform, @sizeOf(@TypeOf(transform)));
+                        sdl.SDL_BindGPUVertexStorageBuffers(pass, 0, &slot.paint.buffer, 1);
+                        shared_stale = false;
+                    }
+                    sdl.SDL_DrawGPUIndexedPrimitives(pass, run.count, 1, run.first, run.base_vertex, 0);
+                }
                 draws += 1;
             }
         }
         return draws;
     }
 };
+
+fn drawInstanced(cmd: *sdl.SDL_GPUCommandBuffer, pass: ?*sdl.SDL_GPURenderPass, slot: *const Slot, target: Target, sprites: SpriteDraw) void {
+    const layer = sprites.layer;
+    const sheet = layer.sheet;
+    const uniform: SpriteUniform = .{
+        .view = .{ 2 / @as(f32, @floatFromInt(target.width)), -2 / @as(f32, @floatFromInt(target.height)), layer.origin[0], layer.origin[1] },
+        .sheet = .{ layer.scale, 1 / @as(f32, @floatFromInt(sheet.texture.width)), 1 / @as(f32, @floatFromInt(sheet.texture.height)), 0 },
+        .tint = color(layer.tint),
+        .flash = color(layer.flash),
+        .counts = .{
+            sprites.base,
+            sheet.region_count,
+            // Same codes as Batch.quad gives sprites in `layer_and_slot`.
+            switch (layer.blend) {
+                .straight_alpha => 1,
+                .additive => 2,
+                .additive_premultiplied => 3,
+                else => 0,
+            },
+            @intFromBool(layer.snap),
+        },
+    };
+    const buffers = [2]?*sdl.SDL_GPUBuffer{ sheet.regions, slot.instances.buffer };
+    sdl.SDL_BindGPUVertexStorageBuffers(pass, 0, &buffers, buffers.len);
+    sdl.SDL_PushGPUVertexUniformData(cmd, 0, &uniform, @sizeOf(SpriteUniform));
+    sdl.SDL_DrawGPUPrimitives(pass, @intCast(layer.instances.len * 6), 1, 0, 0);
+}
 
 fn isTranslation(entry: draw.PaintEntry) bool {
     return entry.x[0] == 1 and entry.x[1] == 0 and entry.y[0] == 0 and entry.y[1] == 1;
@@ -1946,6 +2187,11 @@ fn spriteSample(filter: ?Filter, default: batch.Sample) batch.Sample {
         .point => .sprite_point,
         .linear => .sprite_linear,
     };
+}
+
+fn spriteSampleFor(texture: Texture, filter: ?Filter, default: batch.Sample) batch.Sample {
+    const base = spriteSample(filter, default);
+    return if (!texture.mips) base else if (base == .sprite_linear) .sprite_mip_linear else .sprite_mip_point;
 }
 
 fn lookup(textures: []const ?Texture, id: draw.TextureId) !Texture {
