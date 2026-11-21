@@ -1,0 +1,18 @@
+// Coins thrown up and out of a chest: a cone around "up", pulled down by gravity, spinning through the coin clip.
+.{
+    .duration = 0.2,
+    .lifetime = .{ .range = .{ 0.9, 1.3 } },
+    .speed = .{ .range = .{ 320, 560 } },
+    .size = .{ .range = .{ 30, 38 } },
+    .gravity = .{ 0, 1100 },
+    .drag = 0.4,
+    .emission = .{ .bursts = .{.{ .count = 10, .count_max = 14 }} },
+    .shape = .{ .angle = -90, .spread = 70 },
+    .over_lifetime = .{
+        .alpha = .{ .curve = .{ .{ 0, 1 }, .{ 0.75, 1 }, .{ 1, 0 } } },
+        .angular_velocity = .{ .range = .{ -180, 180 } },
+    },
+    // Flip through the four coin frames at 14 fps, each coin starting on its own frame.
+    .texture = .{ .clip = "coin", .play = .fps, .fps = 14, .random_start = true },
+    .renderer = .{ .sort = .oldest_first },
+}

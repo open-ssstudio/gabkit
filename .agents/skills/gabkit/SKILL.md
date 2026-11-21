@@ -30,7 +30,7 @@ vendor or fork GabKit code into a game.
 
 - **Package:** depend on GabKit in `build.zig.zon` (`.gabkit = .{ .path = "../gabkit" }` locally, or a pinned URL and
   hash), then import the umbrella module `gabkit` (`gabkit.rng`, `.config`, `.save`, `.flow`, `.sequencing`,
-  `.anim`, `.numeric`, `.collections`, `.ui_policy`, `.io`, `.hash`, `.foundation`). GabKit UI is the separate package in
+  `.anim`, `.particles`, `.numeric`, `.collections`, `.ui_policy`, `.io`, `.hash`, `.foundation`). GabKit UI is the separate package in
   `ui/` with modules `gk_ui` (format, bake, runtime) and `gk_ui_text` (text engine).
 - **Sprite animation:** bake sprite sets with `gabkit.addSpriteSet` (PNG frames, Caelus or Aseprite JSON sheets) and
   play them through the generated set module (typed `Clip`, 16-byte `Player`, `set.quad`, `sortByY`). The sim decides,
@@ -40,15 +40,21 @@ vendor or fork GabKit code into a game.
   - Load every page of a set as one texture array with the host's `Drawer.loadSpriteSet` and set `Sprite.layer` per
     frame: a horde of any size across several pages costs about two world draws. `cd host && zig build horde -- --check`
     is the reference (1,000 enemies, 3 pages, 0 bytes allocated per frame).
-  - Particles and VFX: GabKit's own particle module is the default (`docs/particles.md`, in progress). Effekseer
-    (`host.efk`, natively 3D, for ready-made effects) is opt-in: build the host with `.effekseer = true`, attach the
-    manager to the drawer, put `gpu.Layer.external` (`manager.externalLayer(n)`) between sprite layers, check
+  - Simple gameplay particles (bursts, dust, auras, level-up flourishes) are `gabkit.particles`: effects written as `.zon`
+    (imported at compile time with the `particles.Effect` type, hot-reloaded in dev), `System.play/step/emit`, drawn through
+    `host.particles`. Preview with `cd host && zig build fx-preview -- <effect.zon> --watch`; see `docs/particles.md`,
+    including how to write an effect from a description.
+  - Authored particle showpieces: Effekseer (`host.efk`, natively 3D) is opt-in: build the host with `.effekseer = true`,
+    attach the manager to the drawer, put `gpu.Layer.external` (`manager.externalLayer(n)`) between sprite layers, check
     `effect.unsupported()` at load, see `docs/effects.md`.
   - For a crowd, load with `Drawer.loadSpriteSheet` and draw a `Layer.sprites` (`SpriteLayer`) of 16-byte
     `SpriteInstance` records (anchor, scale, region, flip, flash) instead of one `gpu.World` sprite per quad. The
     shader builds the quads, pixels match the `World` path, and a `revision` skips unchanged uploads. Keep
     `gpu.World` for rotation, shear and per-sprite tint or blend. Re-sort last frame's order with
     `anim.resortByY` (`sortByY` when the population changes).
+  - Edit a PNG-folder set (timing, loops, pivots, events, clips) with `cd host && zig build anim-edit -- <folder>`: it previews
+    with the real drawer and player and rewrites the manifest on save (the editor owns the file's formatting), see
+    `docs/anim.md` "Editing animations".
   - `sprite-bake --astc 4x4|5x5|6x6|8x8` / `addSpriteSet(.astc = ...)` writes block-aligned `.astc` pages beside the PNGs;
     pick with `drawer.supportsAstc(Set.astc_block)` and fall back to PNG. ASTC only (no ETC2).
 - A Zig game calls GabKit directly; the C ABI is only for hosts in other languages.
@@ -103,4 +109,7 @@ vendor or fork GabKit code into a game.
 
 - `zig build test` (Zig) or the game's test suite proves the headless rules only; device behaviour, GPU drivers and
   60 fps need a device run.
+- Drive the game with `--gk-script flow.zon --gk-headless`: taps by UI node path, keys, text, `expect` and `shot` steps,
+  exit 2 on a failed step (`docs/host.md`, Agent control). Register the UI screens with `ctx.agent.addScreen` and call
+  `host.agent.captureFrame` after presenting.
 - After pulling a newer GabKit, rebuild, rerun the game's tests and re-render its screens.

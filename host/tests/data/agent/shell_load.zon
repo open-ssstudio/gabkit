@@ -1,0 +1,13 @@
+// Keeps the shell test busy with scripted input for longer than its 72 measured frames:
+// drags, taps, a long press, editing keys and raw keys, all through deliverAgent and dispatch.
+.{ .steps = .{
+    .{ .drag = .{ .from = .{ .x = 10, .y = 10 }, .to = .{ .x = 90, .y = 40 }, .frames = 30 } },
+    .{ .tap = .{ .x = 20, .y = 20 } },
+    .{ .key = .{ .key = .left } },
+    .{ .key_raw = .{ .code = 97 } },
+    .{ .long_press = .{ .target = .{ .x = 30, .y = 30 }, .frames = 25 } },
+    .{ .key = .{ .key = .enter, .shift = true } },
+    .{ .drag = .{ .from = .{ .x = 90, .y = 40 }, .to = .{ .x = 10, .y = 10 }, .frames = 30 } },
+    .{ .wait_frames = 400 },
+    .quit,
+} }

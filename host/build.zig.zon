@@ -9,6 +9,8 @@
         .gabkit_ui = .{ .path = "../ui" },
         .sdl = .{ .lazy = true, .url = "https://github.com/castholm/SDL/archive/refs/tags/v0.6.1+3.4.20.tar.gz", .hash = "sdl-0.6.1+3.4.20-SDL--rskqQH3W9l4AJX-kdZ93M9XuhsqLrUsd2fnUE_X" },
         .sdl_release = .{ .lazy = true, .url = "https://github.com/libsdl-org/SDL/releases/download/release-3.4.20/SDL3-3.4.20.tar.gz", .hash = "N-V-__8AACkX9wLB1xgUXYWCbaEu4T1Bj-V3M--HtRHavvZn" },
+        .imgui = .{ .lazy = true, .url = "https://github.com/ocornut/imgui/archive/refs/tags/v1.92.9b.tar.gz", .hash = "N-V-__8AAPoXegCVO7H5mrRc1uzSYUyDf_hEuJEb8OZx5vNl" },
+        .cimgui = .{ .lazy = true, .url = "https://github.com/cimgui/cimgui/archive/refs/tags/1.92.9b.tar.gz", .hash = "N-V-__8AAKr4OwAFQFAm1zY-vJt_JLnDDnNCtVL92AH2vG7r" },
         .glslang = .{ .lazy = true, .url = "https://github.com/KhronosGroup/glslang/archive/refs/tags/16.6.0.tar.gz", .hash = "N-V-__8AAMmpvgL92dJGQdndHv_3KUj32P-C6QWT83-1-lEM" },
         .spirv_cross = .{ .lazy = true, .url = "https://github.com/KhronosGroup/SPIRV-Cross/archive/refs/tags/vulkan-sdk-1.4.363.0.tar.gz", .hash = "N-V-__8AAKz2vgDwSialcJ9XtdzlVGkyWDyQvQLWj0o_bLzG" },
     },

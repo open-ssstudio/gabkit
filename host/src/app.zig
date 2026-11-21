@@ -6,6 +6,7 @@ const input = host.input;
 const ui = host.ui;
 const Clock = @import("clock.zig").Clock;
 const Lifecycle = @import("clock.zig").Lifecycle;
+const agent = @import("agent/agent.zig");
 
 pub const Config = struct {
     title: [:0]const u8,
@@ -124,6 +125,29 @@ pub fn mapKey(keycode: sdl.SDL_Keycode, mod: sdl.SDL_Keymod, repeat: bool) ?KeyE
     return .{ .key = key, .shift = mod & sdl.SDL_KMOD_SHIFT != 0, .ctrl = ctrl, .alt = alt, .repeat = repeat };
 }
 
+/// The SDL keycode and modifiers `mapKey` turns back into `key`: how scripted editing keys enter as SDL key presses.
+pub fn keyToSdl(key: Key, shift: bool, ctrl: bool, alt: bool) struct { code: sdl.SDL_Keycode, mod: sdl.SDL_Keymod } {
+    const code: sdl.SDL_Keycode, const shortcut = switch (key) {
+        .left => .{ sdl.SDLK_LEFT, false },
+        .right => .{ sdl.SDLK_RIGHT, false },
+        .home => .{ sdl.SDLK_HOME, false },
+        .end => .{ sdl.SDLK_END, false },
+        .backspace => .{ sdl.SDLK_BACKSPACE, false },
+        .delete => .{ sdl.SDLK_DELETE, false },
+        .enter => .{ sdl.SDLK_RETURN, false },
+        .escape => .{ sdl.SDLK_ESCAPE, false },
+        .select_all => .{ sdl.SDLK_A, true },
+        .copy => .{ sdl.SDLK_C, true },
+        .paste => .{ sdl.SDLK_V, true },
+        .cut => .{ sdl.SDLK_X, true },
+    };
+    var mod: sdl.SDL_Keymod = 0;
+    if (shift) mod |= sdl.SDL_KMOD_LSHIFT;
+    if (ctrl or shortcut) mod |= sdl.SDL_KMOD_LCTRL;
+    if (alt) mod |= sdl.SDL_KMOD_LALT;
+    return .{ .code = code, .mod = mod };
+}
+
 pub const TextType = enum { text, name, email, username, password_hidden, password_visible, number, number_password_hidden, number_password_visible };
 pub const Capitalization = enum { none, sentences, words, letters };
 
@@ -214,6 +238,13 @@ pub const Context = struct {
     keyboard_inset: f32 = 0,
     /// Set by `startTextWith`: editing keys arrive as `.key`. Plain `startText` leaves them raw.
     edit_keys: bool = false,
+    /// Agent control (docs/host.md "Agent control"): `--gk-*` flags, scripted input and the UI screens it may address.
+    agent: agent.Agent = .{},
+    /// `--gk-seed`, or the script's `.seed`: games that opt in seed their RNG with it.
+    agent_seed: ?u64 = null,
+    /// Per-frame agent work is on: a script, a recording or a fixed step. Time is then simulated frame time, and with a
+    /// script some input is synthetic.
+    agent_active: bool = false,
 
     /// Starts text input with SDL's defaults for the platform keyboard. Keys stay raw `.sdl` events.
     pub fn startText(ctx: *Context, area: ?sdl.SDL_Rect, cursor: c_int) !void {
@@ -424,12 +455,19 @@ pub fn Callbacks(comptime Game: type) type {
 
         fn initialize(argc: c_int, argv: [*c][*c]u8) !*State {
             const config: Config = Game.config;
-            const args = argv[0..@intCast(argc)];
+            var bad: []const u8 = "";
+            const parsed = agent.flags.parse(argv[0..@intCast(argc)], &bad) catch {
+                std.debug.print("gk: bad agent flag {s} (see docs/host.md \"Agent control\")\n", .{bad});
+                std.process.exit(agent.exit_script_failed);
+            };
+            const args = parsed.rest;
+            const control = agent.Agent.init(parsed.flags, config.hz) catch std.process.exit(agent.exit_script_failed);
             const pre_init_result: anyerror!void = if (config.pre_init) |pre_init| pre_init(&.{ .config = &config, .argv = args }) else {};
             host.crash.init(config.org, config.app_name orelse config.title, config.app_version) catch |failure| {
                 sdl.SDL_Log("GabKit crash setup: %s", @errorName(failure).ptr);
             };
             try pre_init_result;
+            if (parsed.flags.headless) agent.applyHeadless();
             if (config.hz == 0 or config.max_catch_up == 0 or config.width <= 0 or config.height <= 0)
                 return error.InvalidAppConfig;
             if (builtin.abi.isAndroid()) {
@@ -464,10 +502,14 @@ pub fn Callbacks(comptime Game: type) type {
                     .metrics = try Metrics.fetch(window),
                     .pointer = .init(config.input_policy),
                     .origin = sdl.SDL_GetTicksNS(),
+                    .agent = control,
+                    .agent_seed = control.seed,
+                    .agent_active = control.on,
                 },
                 .clock = .{ .hz = config.hz, .max_catch_up = config.max_catch_up },
                 .deferred = .{ .mutex = mutex },
             };
+            errdefer state.ctx.agent.deinit();
             try state.game.init(&state.ctx, args);
             return state;
         }
@@ -520,20 +562,90 @@ pub fn Callbacks(comptime Game: type) type {
                 try setKeyboardInset(state, @floatFromInt(host.keyboard.bottom()));
             if (ctx.stop) return;
             const now = sdl.SDL_GetTicksNS();
-            const step = state.clock.advance(now);
-            const dt = 1 / @as(f32, @floatFromInt(state.clock.hz));
-            const time = seconds(now -| ctx.origin);
-            if (ctx.pointer.pollLongPress(time)) {
-                var snapshot = ctx.pointer.peek(ctx.pointer.last, time);
-                snapshot.type = .long_press;
-                try state.game.event(ctx, .{ .long_press = snapshot });
+            // A fixed step runs one tick per frame and tells time by frame count, so a run is the same on any machine.
+            const fixed = ctx.agent.fixed_hz;
+            var ticks: u8 = 1;
+            var alpha: f32 = 0;
+            if (fixed == null) {
+                const step = state.clock.advance(now);
+                ticks = step.ticks;
+                alpha = step.alpha;
+            }
+            const dt = 1 / @as(f32, @floatFromInt(fixed orelse state.clock.hz));
+            const time = if (fixed != null) seconds(ctx.agent.timeNs()) else seconds(now -| ctx.origin);
+            if (ctx.agent.on) {
+                // A scripted release may arrive in the frame the hold ends: notice the hold first.
+                try pollLongPress(state, time);
+                if (ctx.stop) return;
+                for (ctx.agent.pump()) |scripted| try deliverAgent(state, scripted);
+                if (ctx.agent.finished()) ctx.stop = true;
                 if (ctx.stop) return;
             }
-            for (0..step.ticks) |_| {
+            try pollLongPress(state, time);
+            if (ctx.stop) return;
+            for (0..ticks) |_| {
                 try state.game.tick(ctx, dt);
                 if (ctx.stop) return;
             }
-            try state.game.frame(ctx, step.alpha);
+            try state.game.frame(ctx, alpha);
+            if (ctx.agent.on) {
+                ctx.agent.endFrame();
+                if (ctx.agent.finished()) ctx.stop = true;
+            }
+        }
+
+        /// A hold is noticed once per press. Under a fixed step it is counted in whole frames, which f32 seconds
+        /// cannot do exactly once the run is long.
+        fn pollLongPress(state: *State, time: f32) !void {
+            const ctx = &state.ctx;
+            const fired = if (ctx.agent.fixed_hz) |hz| held: {
+                const p = &ctx.pointer;
+                if (!p.pressed or p.long_press_fired or p.moved or !(p.cfg.long_press_time > 0)) break :held false;
+                // The 1e-3 frame forgives long_press_time * hz landing just above a whole number.
+                const needed: u32 = @intFromFloat(@min(@ceil(p.cfg.long_press_time * @as(f32, @floatFromInt(hz)) - 1e-3), 1e9));
+                if (ctx.agent.frame -% ctx.agent.press_frame < needed) break :held false;
+                p.long_press_fired = true;
+                break :held true;
+            } else ctx.pointer.pollLongPress(time);
+            if (!fired) return;
+            var snapshot = ctx.pointer.peek(ctx.pointer.last, time);
+            snapshot.type = .long_press;
+            try state.game.event(ctx, .{ .long_press = snapshot });
+        }
+
+        /// Scripted input enters the same paths as SDL's: pointer positions are drawable pixels, keys and text become
+        /// SDL events, and the pointer clock is the simulated frame time. The pointer has a reserved id, so a real
+        /// mouse or finger cannot interleave with a scripted gesture.
+        fn deliverAgent(state: *State, scripted: agent.Input) !void {
+            const ctx = &state.ctx;
+            const pointer: Pointer = .{ .touch = .{ .device = std.math.maxInt(sdl.SDL_TouchID), .finger = std.math.maxInt(sdl.SDL_FingerID) } };
+            // Under a fixed step pointerEvent stamps the simulated time itself; without one the stamp would be wrong.
+            std.debug.assert(ctx.agent.fixed_hz != null);
+            const time = ctx.origin;
+            var e: sdl.SDL_Event = undefined;
+            switch (scripted) {
+                .pointer_down => |p| return pointerEvent(state, pointer, .down, p, time),
+                .pointer_move => |p| return pointerEvent(state, pointer, .move, p, time),
+                .pointer_up => |p| return pointerEvent(state, pointer, .up, p, time),
+                .key => |k| {
+                    const sdl_key = keyToSdl(k.key, k.shift, k.ctrl, k.alt);
+                    e = .{ .key = .{ .type = sdl.SDL_EVENT_KEY_DOWN, .scancode = sdl.SDL_GetScancodeFromKey(sdl_key.code, null), .key = sdl_key.code, .mod = sdl_key.mod, .down = true } };
+                },
+                .key_raw => |k| e = .{ .key = .{ .type = sdl.SDL_EVENT_KEY_DOWN, .scancode = sdl.SDL_GetScancodeFromKey(k.code, null), .key = k.code, .mod = k.mod, .down = true } },
+                .key_up => |k| e = .{ .key = .{ .type = sdl.SDL_EVENT_KEY_UP, .scancode = sdl.SDL_GetScancodeFromKey(k.code, null), .key = k.code, .mod = k.mod, .down = false } },
+                .text => |bytes| {
+                    // SDL only sends text while text input is active; a script that types into nothing is wrong.
+                    if (!sdl.SDL_TextInputActive(ctx.window)) {
+                        ctx.agent.failInput("text input is not active; the game must call startText or startTextWith before the text step", .{});
+                        return;
+                    }
+                    var buf: [agent.format.max_text + 1:0]u8 = undefined;
+                    @memcpy(buf[0..bytes.len], bytes);
+                    buf[bytes.len] = 0;
+                    e = .{ .text = .{ .type = sdl.SDL_EVENT_TEXT_INPUT, .text = &buf } };
+                },
+            }
+            try dispatch(state, &e);
         }
 
         fn event(raw: ?*anyopaque, e: [*c]sdl.SDL_Event) callconv(.c) sdl.SDL_AppResult {
@@ -631,6 +743,7 @@ pub fn Callbacks(comptime Game: type) type {
                 },
                 sdl.SDL_EVENT_WINDOW_FOCUS_LOST => try cancelPointer(state),
                 sdl.SDL_EVENT_KEY_DOWN => {
+                    ctx.agent.recordKey(e.key.key, e.key.mod, e.key.repeat);
                     const editing = if (ctx.edit_keys and sdl.SDL_TextInputActive(ctx.window)) mapKey(e.key.key, e.key.mod, e.key.repeat) else null;
                     if (e.key.key == sdl.SDLK_AC_BACK and !e.key.repeat)
                         try state.game.event(ctx, .back)
@@ -641,7 +754,10 @@ pub fn Callbacks(comptime Game: type) type {
                 },
                 sdl.SDL_EVENT_SCREEN_KEYBOARD_SHOWN => try state.game.event(ctx, .keyboard_shown),
                 sdl.SDL_EVENT_SCREEN_KEYBOARD_HIDDEN => try state.game.event(ctx, .keyboard_hidden),
-                sdl.SDL_EVENT_TEXT_INPUT => try state.game.event(ctx, .{ .text = std.mem.span(e.text.text) }),
+                sdl.SDL_EVENT_TEXT_INPUT => {
+                    ctx.agent.recordText(std.mem.span(e.text.text));
+                    try state.game.event(ctx, .{ .text = std.mem.span(e.text.text) });
+                },
                 sdl.SDL_EVENT_TEXT_EDITING => try state.game.event(ctx, .{ .editing = .{
                     .text = std.mem.span(e.edit.text),
                     .start = e.edit.start,
@@ -676,9 +792,13 @@ pub fn Callbacks(comptime Game: type) type {
 
         fn pointerEvent(state: *State, id: Pointer, action: enum { down, move, up, cancel }, pos: input.Vec2, time: u64) !void {
             const ctx = &state.ctx;
-            const t = seconds(time -| ctx.origin);
+            // Under a fixed step every pointer event, real ones too, is stamped with simulated time, so the tracker never
+            // compares SDL's wall clock with frame time.
+            const t = if (ctx.agent.fixed_hz != null) seconds(ctx.agent.timeNs()) else seconds(time -| ctx.origin);
             if (action == .down) {
                 if (ctx.active_pointer != null) return;
+                ctx.agent.recordDown(pos);
+                ctx.agent.press_frame = ctx.agent.frame;
                 ctx.active_pointer = id;
                 ctx.pointer.down(pos, t, false);
                 try state.game.event(ctx, .{ .pointer_down = pos });
@@ -690,7 +810,9 @@ pub fn Callbacks(comptime Game: type) type {
                 .move => try state.game.event(ctx, .{ .pointer_move = ctx.pointer.peek(pos, t) }),
                 .up => {
                     ctx.active_pointer = null;
-                    try state.game.event(ctx, .{ .pointer_up = ctx.pointer.up(pos, t) });
+                    const released = ctx.pointer.up(pos, t);
+                    ctx.agent.recordUp(pos, released.type);
+                    try state.game.event(ctx, .{ .pointer_up = released });
                 },
                 .cancel => try cancelPointer(state),
             }
@@ -705,6 +827,7 @@ pub fn Callbacks(comptime Game: type) type {
 
         fn quit(raw: ?*anyopaque, result: sdl.SDL_AppResult) callconv(.c) void {
             if (result == sdl.SDL_APP_FAILURE) host.crash.callbackFailure(error.SdlCallbackFailure);
+            var script_exit: u8 = 0;
             if (raw) |ptr| {
                 const state: *State = @ptrCast(@alignCast(ptr));
                 const ctx = &state.ctx;
@@ -716,6 +839,9 @@ pub fn Callbacks(comptime Game: type) type {
                     break :logged false;
                 };
                 state.game.quit(ctx);
+                ctx.agent.finishRecording();
+                script_exit = ctx.agent.exitCode();
+                ctx.agent.deinit();
                 sdl.SDL_ReleaseWindowFromGPUDevice(ctx.device.handle, ctx.window);
                 ctx.device.deinit();
                 sdl.SDL_DestroyWindow(ctx.window);
@@ -724,6 +850,11 @@ pub fn Callbacks(comptime Game: type) type {
             }
             host.assets.deinit();
             host.crash.deinit();
+            // A failed script must reach the shell as exit code 2, which SDL's callback result cannot carry.
+            if (script_exit != 0) {
+                sdl.SDL_Quit();
+                std.process.exit(script_exit);
+            }
             // SDL calls SDL_Quit after the callback returns.
         }
     };
@@ -906,6 +1037,19 @@ test "editing keys map from SDL keycodes and modifiers" {
     try std.testing.expectEqual(@as(?KeyEvent, null), mapKey(sdl.SDLK_F1, 0, false));
 }
 
+test "scripted editing keys map back to the same key and modifiers" {
+    for (std.enums.values(Key)) |key| {
+        const sdl_key = keyToSdl(key, true, false, false);
+        const mapped = mapKey(sdl_key.code, sdl_key.mod, false).?;
+        try std.testing.expectEqual(key, mapped.key);
+        try std.testing.expect(mapped.shift);
+    }
+    const word = keyToSdl(.left, false, false, true);
+    try std.testing.expect(mapKey(word.code, word.mod, false).?.alt);
+    const paste = keyToSdl(.paste, false, false, false);
+    try std.testing.expect(mapKey(paste.code, paste.mod, false).?.ctrl);
+}
+
 test "text options become SDL text input properties" {
     const props = try textProperties(.{ .type = .email, .capitalization = .words, .autocorrect = false, .multiline = true });
     defer sdl.SDL_DestroyProperties(props);
@@ -1022,4 +1166,193 @@ test "keyboard events, editing keys, the keyboard inset and the clipboard reach 
     try std.testing.expectEqualStrings("h", state.ctx.clipboardText(&small));
     var big: [16]u8 = undefined;
     try std.testing.expectEqualStrings("h\xc3\xa9llo", state.ctx.clipboardText(&big));
+}
+
+const agent_test_policy: input.Config = .{ .max_tap_distance = 12, .max_tap_time = 0.35, .min_swipe_distance = 24, .max_swipe_time = 0.5, .move_threshold = 64 };
+
+/// A callback shell around a stub game on an offscreen window, driven one `iterate` at a time.
+fn AgentRig(comptime Game: type) type {
+    return struct {
+        const C = Callbacks(Game);
+        mutex: *sdl.SDL_Mutex,
+        window: *sdl.SDL_Window,
+        state: C.State,
+
+        fn init(rig: *@This(), policy: input.Config) !void {
+            sdl.SDL_SetMainReady();
+            try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen", sdl.SDL_HINT_OVERRIDE));
+            try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
+            errdefer sdl.SDL_Quit();
+            rig.window = sdl.SDL_CreateWindow("Agent rig", 128, 64, sdl.SDL_WINDOW_HIDDEN) orelse return error.WindowInit;
+            errdefer sdl.SDL_DestroyWindow(rig.window);
+            rig.mutex = sdl.SDL_CreateMutex() orelse return error.EventQueueInit;
+            rig.state = .{
+                .deferred = .{ .mutex = rig.mutex },
+                .game = .{},
+                .ctx = .{ .window = rig.window, .device = undefined, .metrics = try Metrics.fetch(rig.window), .pointer = .init(policy), .origin = 0 },
+                .clock = .{ .hz = 60, .max_catch_up = 4 },
+            };
+        }
+
+        fn deinit(rig: *@This()) void {
+            rig.state.ctx.agent.deinit();
+            sdl.SDL_DestroyMutex(rig.mutex);
+            sdl.SDL_DestroyWindow(rig.window);
+            sdl.SDL_Quit();
+        }
+
+        /// Frame time instead of the wall clock, as a script or a recording runs.
+        fn fixedStep(rig: *@This(), hz: u16) void {
+            rig.state.ctx.agent.on = true;
+            rig.state.ctx.agent.fixed_hz = hz;
+            rig.state.ctx.agent.hz = hz;
+        }
+
+        fn frames(rig: *@This(), n: usize) void {
+            for (0..n) |_| _ = C.iterate(&rig.state);
+        }
+
+        /// A real touch event; `timestamp` is SDL's wall clock, which a fixed step must ignore.
+        fn finger(rig: *@This(), kind: u32, x: f32, y: f32, timestamp: u64) void {
+            var e: sdl.SDL_Event = .{ .tfinger = .{ .type = kind, .touchID = 3, .fingerID = 5, .x = x, .y = y, .timestamp = timestamp } };
+            _ = C.event(&rig.state, &e);
+        }
+    };
+}
+
+test "a scripted long press fires the hold before it releases" {
+    const Fake = struct {
+        const Tag = std.meta.Tag(Event);
+        var log: [16]Tag = undefined;
+        var len: usize = 0;
+        var up_type: input.InputType = .none;
+        pub fn event(_: *@This(), _: *Context, payload: Event) !void {
+            log[len] = payload;
+            len += 1;
+            if (payload == .pointer_up) up_type = payload.pointer_up.type;
+        }
+        pub fn tick(_: *@This(), _: *Context, _: f32) !void {}
+        pub fn frame(_: *@This(), _: *Context, _: f32) !void {}
+    };
+    var policy = agent_test_policy;
+    policy.long_press_time = 0.5;
+    var rig: AgentRig(Fake) = undefined;
+    try rig.init(policy);
+    defer rig.deinit();
+    try rig.state.ctx.agent.setScript("t.zon", ".{ .steps = .{ .{ .long_press = .{ .target = .{ .x = 10, .y = 10 }, .frames = 30 } }, .quit } }");
+    rig.fixedStep(60);
+    rig.frames(60);
+    try std.testing.expectEqual(agent.Agent.Status.passed, rig.state.ctx.agent.status);
+    try std.testing.expectEqualSlices(Fake.Tag, &.{ .pointer_down, .long_press, .pointer_up }, Fake.log[0..Fake.len]);
+    try std.testing.expectEqual(input.InputType.long_press, Fake.up_type);
+}
+
+test "real pointer events carry simulated time under a fixed step" {
+    const Fake = struct {
+        var held: f32 = -1;
+        var kind: input.InputType = .none;
+        pub fn event(_: *@This(), _: *Context, payload: Event) !void {
+            if (payload == .pointer_up) {
+                held = payload.pointer_up.time_since_pressed;
+                kind = payload.pointer_up.type;
+            }
+        }
+        pub fn tick(_: *@This(), _: *Context, _: f32) !void {}
+        pub fn frame(_: *@This(), _: *Context, _: f32) !void {}
+    };
+    var rig: AgentRig(Fake) = undefined;
+    try rig.init(agent_test_policy);
+    defer rig.deinit();
+    rig.fixedStep(60);
+    // SDL's wall-clock stamps are hours apart from the frame clock; the tracker must see only frames.
+    rig.finger(sdl.SDL_EVENT_FINGER_DOWN, 0.5, 0.5, 9_000_000_000_000);
+    rig.frames(5);
+    rig.finger(sdl.SDL_EVENT_FINGER_UP, 0.5, 0.5, 9_000_000_999_999);
+    try std.testing.expectApproxEqAbs(@as(f32, 5.0 / 60.0), Fake.held, 1e-4);
+    try std.testing.expectEqual(input.InputType.tap, Fake.kind);
+}
+
+test "scripted text needs active text input and fails the step otherwise" {
+    const Fake = struct {
+        var texts: usize = 0;
+        pub fn event(_: *@This(), _: *Context, payload: Event) !void {
+            if (payload == .text) texts += 1;
+        }
+        pub fn tick(_: *@This(), _: *Context, _: f32) !void {}
+        pub fn frame(_: *@This(), _: *Context, _: f32) !void {}
+    };
+    var rig: AgentRig(Fake) = undefined;
+    try rig.init(agent_test_policy);
+    defer rig.deinit();
+    const source = ".{ .steps = .{ .{ .text = \"hi\" }, .quit } }";
+    try rig.state.ctx.agent.setScript("t.zon", source);
+    rig.fixedStep(60);
+    rig.frames(5);
+    try std.testing.expectEqual(agent.Agent.Status.failed, rig.state.ctx.agent.status);
+    try std.testing.expect(std.mem.indexOf(u8, rig.state.ctx.agent.message(), "text input is not active") != null);
+    try std.testing.expectEqualStrings("text", rig.state.ctx.agent.kind);
+    try std.testing.expectEqual(@as(usize, 0), Fake.texts);
+
+    rig.state.ctx.agent.deinit();
+    rig.state.ctx.stop = false;
+    try rig.state.ctx.agent.setScript("t.zon", source);
+    rig.fixedStep(60);
+    try rig.state.ctx.startText(null, 0);
+    rig.frames(5);
+    try std.testing.expectEqual(agent.Agent.Status.passed, rig.state.ctx.agent.status);
+    try std.testing.expectEqual(@as(usize, 1), Fake.texts);
+}
+
+test "a scripted key goes down with its scancode and up on the next frame" {
+    const Fake = struct {
+        var types: [4]u32 = undefined;
+        var scancodes: [4]sdl.SDL_Scancode = undefined;
+        var n: usize = 0;
+        pub fn event(_: *@This(), _: *Context, payload: Event) !void {
+            if (payload == .sdl) {
+                types[n] = payload.sdl.type;
+                scancodes[n] = payload.sdl.key.scancode;
+                n += 1;
+            }
+        }
+        pub fn tick(_: *@This(), _: *Context, _: f32) !void {}
+        pub fn frame(_: *@This(), _: *Context, _: f32) !void {}
+    };
+    var rig: AgentRig(Fake) = undefined;
+    try rig.init(agent_test_policy);
+    defer rig.deinit();
+    try rig.state.ctx.agent.setScript("t.zon", ".{ .steps = .{ .{ .key = .{ .key = .left } }, .{ .key_raw = .{ .code = 97 } } } }");
+    rig.fixedStep(60);
+    rig.frames(8);
+    try std.testing.expectEqual(agent.Agent.Status.passed, rig.state.ctx.agent.status);
+    try std.testing.expectEqualSlices(u32, &.{ sdl.SDL_EVENT_KEY_DOWN, sdl.SDL_EVENT_KEY_UP, sdl.SDL_EVENT_KEY_DOWN, sdl.SDL_EVENT_KEY_UP }, Fake.types[0..Fake.n]);
+    try std.testing.expectEqual(@as(sdl.SDL_Scancode, sdl.SDL_SCANCODE_LEFT), Fake.scancodes[0]);
+    try std.testing.expectEqual(@as(sdl.SDL_Scancode, sdl.SDL_SCANCODE_A), Fake.scancodes[3]);
+}
+
+test "a recording stores the tracker's classification of real presses" {
+    const Fake = struct {
+        pub fn event(_: *@This(), _: *Context, _: Event) !void {}
+        pub fn tick(_: *@This(), _: *Context, _: f32) !void {}
+        pub fn frame(_: *@This(), _: *Context, _: f32) !void {}
+    };
+    var rig: AgentRig(Fake) = undefined;
+    try rig.init(agent_test_policy);
+    defer rig.deinit();
+    rig.state.ctx.agent.recorder = agent.record.Recorder.init(std.heap.c_allocator);
+    rig.fixedStep(60);
+    // An 80 ms press that stays put is a tap, though it spans five frames.
+    rig.finger(sdl.SDL_EVENT_FINGER_DOWN, 0.1, 0.5, 0);
+    rig.frames(5);
+    rig.finger(sdl.SDL_EVENT_FINGER_UP, 0.1, 0.5, 0);
+    rig.frames(2);
+    // A fast press across the window is the swipe the game saw.
+    rig.finger(sdl.SDL_EVENT_FINGER_DOWN, 0.1, 0.5, 0);
+    rig.frames(3);
+    rig.finger(sdl.SDL_EVENT_FINGER_MOTION, 0.9, 0.5, 0);
+    rig.finger(sdl.SDL_EVENT_FINGER_UP, 0.9, 0.5, 0);
+    const steps = rig.state.ctx.agent.recorder.?.steps.items;
+    try std.testing.expect(steps[0] == .tap);
+    try std.testing.expect(steps[steps.len - 1] == .drag);
+    try std.testing.expectEqual(@as(u32, 3), steps[steps.len - 1].drag.frames);
 }

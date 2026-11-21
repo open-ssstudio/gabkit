@@ -1,0 +1,31 @@
+// A stress effect for the checks, not a look: one looping emitter holding about 2,000 live particles with most
+// modules switched on (curves, a gradient over life, radial and angular velocity, animated frames, sorting).
+.{
+    .duration = 1,
+    .looping = true,
+    .lifetime = .{ .range = .{ 0.9, 1.1 } },
+    .speed = .{ .range = .{ 40, 160 } },
+    .size = .{ .range = .{ 10, 24 } },
+    .rotation = .{ .range = .{ 0, 360 } },
+    .color = .{ .gradient = .{
+        .{ 0, 1, 0.9, 0.5, 1 },
+        .{ 1, 0.5, 0.8, 1, 1 },
+    } },
+    .gravity = .{ 0, 60 },
+    .drag = 0.5,
+    .emission = .{ .rate = 2000 },
+    .shape = .{ .kind = .circle, .radius = 60 },
+    .over_lifetime = .{
+        .size = .{ .curve = .{ .{ 0, 0.5 }, .{ 0.3, 1 }, .{ 1, 0.2 } } },
+        .alpha = .{ .curve = .{ .{ 0, 0 }, .{ 0.15, 1 }, .{ 1, 0 } } },
+        .color = .{ .gradient = .{
+            .{ 0, 1, 1, 1, 1 },
+            .{ 1, 1, 0.6, 0.6, 1 },
+        } },
+        .radial = .{ .constant = 30 },
+        .angular_velocity = .{ .range = .{ -120, 120 } },
+    },
+    .texture = .{ .clip = "twinkle", .play = .fps, .fps = 8, .random_start = true },
+    .renderer = .{ .blend = .additive, .sort = .oldest_first },
+    .max_particles = 4096,
+}

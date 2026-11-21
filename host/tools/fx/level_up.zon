@@ -1,0 +1,49 @@
+// Two expanding rings. Each ring, when it appears, launches a fountain of stars (on_birth) and, when it fades,
+// leaves a small puff of light (on_death). The sub-emitter effects are written inline.
+.{
+    .duration = 0.6,
+    .lifetime = .{ .constant = 0.7 },
+    .size = .{ .constant = 260 },
+    .color = .{ .constant = .{ 1, 0.9, 0.4, 1 } },
+    .emission = .{ .bursts = .{ .{ .time = 0 }, .{ .time = 0.25 } } },
+    .over_lifetime = .{
+        .size = .{ .eased = .{ .ease = .out_cubic, .keys = .{ .{ 0, 0.1 }, .{ 1, 1 } } } },
+        .alpha = .{ .curve = .{ .{ 0, 1 }, .{ 1, 0 } } },
+    },
+    .texture = .{ .clip = "ring" },
+    .renderer = .{ .blend = .additive, .layer = 1 },
+    .sub_emitters = .{
+        .on_birth = .{.{ .effect = .{
+            .duration = 0.2,
+            .lifetime = .{ .range = .{ 0.8, 1.2 } },
+            .speed = .{ .range = .{ 220, 480 } },
+            .size = .{ .range = .{ 30, 52 } },
+            .color = .{ .gradient = .{
+                .{ 0, 1, 0.85, 0.3, 1 },
+                .{ 1, 1, 1, 0.9, 1 },
+            } },
+            .gravity = .{ 0, 420 },
+            .drag = 0.8,
+            .emission = .{ .bursts = .{.{ .count = 14 }} },
+            .shape = .{ .angle = -90, .spread = 110 },
+            .over_lifetime = .{
+                .size = .{ .curve = .{ .{ 0, 1 }, .{ 1, 0 } } },
+                .alpha = .{ .curve = .{ .{ 0, 1 }, .{ 0.7, 1 }, .{ 1, 0 } } },
+            },
+            .texture = .{ .clip = "twinkle", .play = .fps, .fps = 10, .random_start = true },
+            .renderer = .{ .blend = .additive, .layer = 2 },
+        } }},
+        .on_death = .{.{ .effect = .{
+            .duration = 0.1,
+            .lifetime = .{ .range = .{ 0.25, 0.4 } },
+            .speed = .{ .range = .{ 20, 70 } },
+            .size = .{ .range = .{ 20, 30 } },
+            .color = .{ .constant = .{ 1, 0.8, 0.35, 1 } },
+            .emission = .{ .bursts = .{.{ .count = 6 }} },
+            .shape = .{ .random_direction = true },
+            .over_lifetime = .{ .alpha = .{ .curve = .{ .{ 0, 1 }, .{ 1, 0 } } } },
+            .texture = .{ .clip = "dot" },
+            .renderer = .{ .blend = .additive, .layer = 2 },
+        } }},
+    },
+}

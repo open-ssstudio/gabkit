@@ -1,0 +1,21 @@
+// A puff of dust where something lands: soft smoke that grows, drifts up and fades.
+.{
+    .duration = 0.2,
+    .lifetime = .{ .range = .{ 0.5, 0.9 } },
+    .speed = .{ .range = .{ 90, 220 } },
+    .size = .{ .range = .{ 60, 90 } },
+    .rotation = .{ .range = .{ 0, 360 } },
+    .color = .{ .range = .{ .{ 0.72, 0.66, 0.55, 0.7 }, .{ 0.85, 0.8, 0.7, 0.7 } } },
+    .gravity = .{ 0, -40 },
+    .drag = 2.5,
+    .emission = .{ .bursts = .{.{ .count = 7, .count_max = 10 }} },
+    // Spawn along the ground, fly mostly sideways and up.
+    .shape = .{ .kind = .rectangle, .size = .{ 50, 6 }, .angle = -90, .spread = 160 },
+    .over_lifetime = .{
+        .size = .{ .curve = .{ .{ 0, 0.6 }, .{ 1, 1.7 } } },
+        .alpha = .{ .curve = .{ .{ 0, 1 }, .{ 1, 0 } } },
+        .angular_velocity = .{ .range = .{ -40, 40 } },
+    },
+    .texture = .{ .clip = "smoke" },
+    .max_particles = 32,
+}

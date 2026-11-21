@@ -1,0 +1,6 @@
+// The counter starts at 0, so this expectation fails at step 2.
+.{ .steps = .{
+    .{ .wait_frames = 1 },
+    .{ .expect = .{ .text = .{ .path = "Counter", .equals = "9" } } },
+    .quit,
+} }

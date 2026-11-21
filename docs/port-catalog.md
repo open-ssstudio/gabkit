@@ -71,7 +71,7 @@ Source: GabCore (`Hexpion/GabCore`) at `d1935e7e` on `feat/hex-collections`, rea
 | D4 | GInputManager | 0.5k | Optional (core only) | S | | |
 | D5 | Motion | 0.6k | Optional (math) | S / M (tween) | | |
 | D6 | ResourceManager | 2.0k | Optional (cache core) | S–M | | |
-| D7 | GParticle | 1.9k | Port lease pool only | M | | |
+| D7 | GParticle | 1.9k | Port lease pool only; particles are new ([particles.md](particles.md)) | M | | |
 | D8 | [Frame-by-frame sprites](anim.md) | – | Built in GabKit | – |  |  |
 | E1 | Server / CAS auth | 6.5k | Gated | L | | |
 | E2 | IAP (Purchasing) | 1.1k | Gated | M | | |
@@ -579,7 +579,7 @@ have golden traces from GabCore's Wave 5 extraction.
 | D5 | Motion (619) | Ease functions and CatmullRom (in D1); a small GabKit tween core is new design (M) | Host: LitMotion bindings |
 | | Spring and shake (snkrx P7, resss02 T19) | `ui_policy.spring.Bank` is a fixed-capacity SoA of springs with generational handles, displacement via `pull`, velocity via `impulse` and a single `step(dt)`. Stiffness and damping use Feel’s unit-mass coefficients (100 and 10 by default). Springs snap to the target at offsets within 5e−4 and speeds within 5e−3. Check `moving()` for the bank and `settled(handle)` for one spring. Use one bank per clock. Step UI springs with real dt and world springs with world dt, corresponding to Feel’s per-spring `Ui` flag. `ui_policy.shake.Shake` holds a GabKit RNG direction between noise samples at the requested frequency, with linear amplitude decay. Both step without allocation. | Zig presentation API |
 | D6 | ResourceManager (1,964) | Keyed refcounts, label sets, allocator stack, TTL eviction with release events | Host: actual loading (ContentManager, `LoadTexture`) |
-| D7 | GParticle (1,861) | Generational lease pool with owner groups and stale-return guards. **Useful beyond particles**: it is the general entity/handle pool for the sim, so it belongs in `collections` | Host: GameObjects, visuals. Particles and VFX: GabKit's own particle module (`docs/particles.md`, in progress); Effekseer (`docs/effects.md`) is opt-in through the host `.effekseer` option, off by default |
+| D7 | GParticle (1,861) | Generational lease pool with owner groups and stale-return guards. **Useful beyond particles**: it is the general entity/handle pool for the sim, so it belongs in `collections` | Host: GameObjects, visuals. Simple high-volume gameplay effects use GabKit's own `particles` module (`.zon` effects, CPU simulation, drawn through the host's sprite layers: [particles.md](particles.md)); Effekseer ([effects.md](effects.md)) is the opt-in path for authored showpieces, through the host `.effekseer` option, off by default |
 
 ---
 

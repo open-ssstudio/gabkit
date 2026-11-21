@@ -1,0 +1,210 @@
+//! The scripted-run format: a `.zon` file parsed into `Script` at startup. See docs/host.md "Agent control".
+const std = @import("std");
+const app = @import("../app.zig");
+
+/// Where to press: the centre of the node at `path`, or `x`, `y` in drawable pixels. Set exactly one form.
+pub const Target = struct {
+    /// Relative to a registered screen's root, `/` separated; prefix the screen name when it was registered with one.
+    path: ?[]const u8 = null,
+    x: ?f32 = null,
+    y: ?f32 = null,
+};
+
+pub const LongPress = struct { target: Target, frames: u32 = 30 };
+/// Press at `from`, move in a straight line over `frames` frames, release at `to`.
+pub const Drag = struct { from: Target, to: Target, frames: u32 = 10 };
+pub const KeyPress = struct { key: app.Key, shift: bool = false, ctrl: bool = false, alt: bool = false };
+/// An SDL keycode (`SDLK_*`) and `SDL_Keymod` bits, delivered as a raw `.sdl` key event unless `mapKey` claims it.
+pub const RawKey = struct { code: u32, mod: u16 = 0 };
+pub const TextCheck = struct { path: []const u8, equals: []const u8 };
+pub const Call = struct { name: []const u8, args: []const u8 = "" };
+
+/// Exactly one condition field is set.
+pub const WaitUntil = struct {
+    visible: ?[]const u8 = null,
+    /// Holds when the node is invisible or does not exist.
+    hidden: ?[]const u8 = null,
+    exists: ?[]const u8 = null,
+    text_equals: ?TextCheck = null,
+    timeout_frames: u32 = 600,
+};
+
+pub const Expect = union(enum) {
+    visible: []const u8,
+    not_visible: []const u8,
+    exists: []const u8,
+    text: TextCheck,
+};
+
+/// A step that injects input takes at least one frame, so the next step sees what the game did with it.
+pub const Step = union(enum) {
+    wait_frames: u32,
+    wait_seconds: f32,
+    tap: Target,
+    long_press: LongPress,
+    drag: Drag,
+    key: KeyPress,
+    key_raw: RawKey,
+    text: []const u8,
+    wait_until: WaitUntil,
+    expect: Expect,
+    shot: []const u8,
+    call: Call,
+    log: []const u8,
+    quit,
+};
+
+/// The only script version this host reads; see docs/formats/agent-script.md.
+pub const version = 1;
+
+pub const Script = struct {
+    /// Format version; absent means 1. A higher one is rejected.
+    version: ?u32 = null,
+    /// Exposed as `ctx.agent_seed`; `--gk-seed` overrides it.
+    seed: ?u64 = null,
+    /// The run fails when it has not finished after this many frames, a hang guard.
+    max_frames: u32 = 36000,
+    steps: []const Step,
+};
+
+/// Longest `text` step: it travels as one SDL text event.
+pub const max_text = 1023;
+
+/// `step` is one-based; 0 means the script as a whole.
+pub const Problem = struct { step: usize, message: []const u8 };
+
+/// Seconds above this cannot be a frame count at any `Config.hz` (a u16).
+const max_wait_seconds = 65535;
+
+/// Parses `source`; results live in `arena`. On `error.ParseZon`, `diagnostics` formats with line and column.
+pub fn parse(gpa: std.mem.Allocator, arena: std.mem.Allocator, source: [:0]const u8, diagnostics: *std.zon.parse.Diagnostics) error{ OutOfMemory, ParseZon }!Script {
+    return std.zon.parse.fromSlice(Script, .{ .gpa = gpa, .arena = arena, .source = source, .diagnostics = diagnostics });
+}
+
+/// The first step that cannot run, one-based; `null` when the script is well formed.
+pub fn validate(script: Script) ?Problem {
+    if ((script.version orelse version) != version) return .{ .step = 0, .message = "unsupported script version (this host reads version 1)" };
+    for (script.steps, 1..) |step, n| {
+        const message: ?[]const u8 = switch (step) {
+            .tap => |t| targetProblem(t),
+            .long_press => |p| targetProblem(p.target) orelse if (p.frames == 0) "frames must be at least 1" else null,
+            .drag => |d| targetProblem(d.from) orelse targetProblem(d.to) orelse if (d.frames == 0) "frames must be at least 1" else null,
+            .text => |t| if (t.len > max_text) "text is longer than 1023 bytes" else null,
+            .wait_seconds => |s| if (!std.math.isFinite(s) or s < 0 or s > max_wait_seconds) "seconds must be between 0 and 65535" else null,
+            .key => |k| switch (k.key) {
+                // mapKey does not take Alt+letter for a shortcut (AltGr typing), so it would arrive as a raw key.
+                .select_all, .copy, .paste, .cut => if (k.alt) "alt with select_all, copy, paste or cut is not a shortcut" else null,
+                else => null,
+            },
+            .wait_until => |w| blk: {
+                const set = @as(u8, @intFromBool(w.visible != null)) + @intFromBool(w.hidden != null) +
+                    @intFromBool(w.exists != null) + @intFromBool(w.text_equals != null);
+                break :blk if (set != 1) "set exactly one of visible, hidden, exists, text_equals" else null;
+            },
+            else => null,
+        };
+        if (message) |m| return .{ .step = n, .message = m };
+    }
+    return null;
+}
+
+fn targetProblem(t: Target) ?[]const u8 {
+    if (t.path != null) return if (t.x != null or t.y != null) "a target has either a path or x and y, not both" else null;
+    return if (t.x == null or t.y == null) "a target needs a path, or both x and y" else null;
+}
+
+fn parseText(source: [:0]const u8, diagnostics: *std.zon.parse.Diagnostics, arena: std.mem.Allocator) !Script {
+    return parse(std.testing.allocator, arena, source, diagnostics);
+}
+
+test "a script with every step kind parses" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var diagnostics: std.zon.parse.Diagnostics = undefined;
+    const script = try parseText(
+        \\.{
+        \\    .seed = 7,
+        \\    .steps = .{
+        \\        .{ .wait_frames = 2 },
+        \\        .{ .wait_seconds = 0.5 },
+        \\        .{ .tap = .{ .path = "Page/Button" } },
+        \\        .{ .tap = .{ .x = 10, .y = 20.5 } },
+        \\        .{ .long_press = .{ .target = .{ .path = "A" }, .frames = 40 } },
+        \\        .{ .drag = .{ .from = .{ .x = 0, .y = 0 }, .to = .{ .path = "B" } } },
+        \\        .{ .key = .{ .key = .backspace, .shift = true } },
+        \\        .{ .key_raw = .{ .code = 97 } },
+        \\        .{ .text = "hi" },
+        \\        .{ .wait_until = .{ .visible = "Done", .timeout_frames = 30 } },
+        \\        .{ .expect = .{ .text = .{ .path = "Counter", .equals = "3" } } },
+        \\        .{ .expect = .{ .not_visible = "Popup" } },
+        \\        .{ .shot = "a.png" },
+        \\        .{ .call = .{ .name = "reset" } },
+        \\        .{ .log = "hello" },
+        \\        .quit,
+        \\    },
+        \\}
+    , &diagnostics, arena.allocator());
+    try std.testing.expectEqual(@as(?u64, 7), script.seed);
+    try std.testing.expectEqual(@as(u32, 36000), script.max_frames);
+    try std.testing.expectEqual(@as(usize, 16), script.steps.len);
+    try std.testing.expectEqualStrings("Page/Button", script.steps[2].tap.path.?);
+    try std.testing.expectEqual(@as(u32, 10), script.steps[5].drag.frames);
+    try std.testing.expectEqual(app.Key.backspace, script.steps[6].key.key);
+    try std.testing.expectEqual(@as(u32, 30), script.steps[9].wait_until.timeout_frames);
+    try std.testing.expect(script.steps[15] == .quit);
+    try std.testing.expectEqual(@as(?Problem, null), validate(script));
+}
+
+test "a syntax or type error reports the line and column" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var diagnostics: std.zon.parse.Diagnostics = undefined;
+    try std.testing.expectError(error.ParseZon, parseText(
+        \\.{
+        \\    .steps = .{ .{ .tap = .{ .path = 5 } } },
+        \\}
+    , &diagnostics, arena.allocator()));
+    var out: [512]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&out);
+    try w.print("{f}", .{diagnostics.fmt("smoke.zon")});
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "smoke.zon:2:") != null);
+
+    try std.testing.expectError(error.ParseZon, parseText(".{ .steps = .{ .{ .tapp = .{} } } }", &diagnostics, arena.allocator()));
+}
+
+test "validation names the offending step" {
+    const bad = [_]Step{
+        .{ .tap = .{ .path = "A" } },
+        .{ .tap = .{ .path = "A", .x = 1 } },
+    };
+    try std.testing.expectEqual(@as(usize, 2), validate(.{ .steps = &bad }).?.step);
+    const both = [_]Step{.{ .wait_until = .{ .visible = "A", .hidden = "B" } }};
+    try std.testing.expectEqual(@as(usize, 1), validate(.{ .steps = &both }).?.step);
+    const none = [_]Step{.{ .tap = .{ .x = 1 } }};
+    try std.testing.expect(validate(.{ .steps = &none }) != null);
+}
+
+test "versions, absurd waits and alt shortcuts are rejected" {
+    const parsed_steps = [_]Step{.{ .quit = {} }};
+    try std.testing.expectEqual(@as(?Problem, null), validate(.{ .version = 1, .steps = &parsed_steps }));
+    try std.testing.expectEqual(@as(usize, 0), validate(.{ .version = 2, .steps = &parsed_steps }).?.step);
+    for ([_]f32{ 70000, std.math.inf(f32), std.math.nan(f32), -1 }) |seconds| {
+        const waits = [_]Step{.{ .wait_seconds = seconds }};
+        try std.testing.expectEqual(@as(usize, 1), validate(.{ .steps = &waits }).?.step);
+    }
+    const shortcut = [_]Step{.{ .key = .{ .key = .paste, .alt = true } }};
+    try std.testing.expect(validate(.{ .steps = &shortcut }) != null);
+    const word = [_]Step{.{ .key = .{ .key = .left, .alt = true } }};
+    try std.testing.expectEqual(@as(?Problem, null), validate(.{ .steps = &word }));
+}
+
+test "a script without a version is version 1 and a higher one is rejected" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var diagnostics: std.zon.parse.Diagnostics = undefined;
+    const plain = try parseText(".{ .steps = .{} }", &diagnostics, arena.allocator());
+    try std.testing.expectEqual(@as(?u32, null), plain.version);
+    try std.testing.expectEqual(@as(?Problem, null), validate(plain));
+    const future = try parseText(".{ .version = 2, .steps = .{} }", &diagnostics, arena.allocator());
+    try std.testing.expect(validate(future) != null);
+}
