@@ -1,0 +1,36 @@
+.{
+    .kind = .component,
+    .name = "TreeRow",
+    .root = .{
+        .name = "TreeRow",
+        .size = .{ .w = .{ .percent = 100 }, .h = 28 },
+        .layout = .{ .row = .{ .align_cross = .center } },
+        .children = .{
+            .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .ignore_layout = true, .sprite = .{ .tex = "white.png", .tint = "#20232B" } },
+            .{ .name = "Mark", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .ignore_layout = true, .visible = false, .sprite = .{ .tex = "white.png", .tint = "#7A5A18" } },
+            .{ .name = "Pad", .size = .{ .w = 4, .h = 28 } },
+            .{ .name = "Indent", .size = .{ .w = 0, .h = 28 } },
+            .{ .name = "Expander", .instance = "Exp" },
+            .{ .name = "Icon", .size = .{ .w = 14, .h = 14 }, .visible = false, .sprite = .{ .tex = "white.png", .tint = "#888888" } },
+            .{ .name = "Gap", .size = .{ .w = 6, .h = 28 } },
+            .{ .name = "Label", .size = .{ .w = .fill, .h = 28 }, .text = .{ .style = "ui", .str = "", .halign = .start, .valign = .center, .wrap = .none, .tint = "#FFFFFF" } },
+        },
+    },
+    .states = .{
+        .list_row = .{
+            .normal = .{.{ "Bg", .tint, "#20232B" }},
+            .highlighted = .{.{ "Bg", .tint, "#2B303C" }},
+            .selected = .{.{ "Bg", .tint, "#3B5BA5" }},
+        },
+        .drop_target = .{
+            .none = .{.{ "Mark", .visible, false }},
+            .drop_into = .{.{ "Mark", .visible, true }},
+        },
+        .icon = .{
+            .i1 = .{.{ "Icon", .tint, "#E0B84C" }},
+            .i2 = .{.{ "Icon", .tint, "#4CA8E0" }},
+            .i3 = .{.{ "Icon", .tint, "#8CE04C" }},
+            .i4 = .{.{ "Icon", .tint, "#D86CC8" }},
+        },
+    },
+}

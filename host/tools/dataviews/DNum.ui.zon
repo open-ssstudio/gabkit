@@ -1,0 +1,22 @@
+.{
+    .kind = .component,
+    .name = "DNum",
+    .root = .{
+        .name = "DNum",
+        .size = .{ .w = .fill, .h = 24 },
+        .children = .{
+            .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "#14161C" } },
+            .{ .name = "Value", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .text = .{ .style = "ui", .str = "", .halign = .center, .valign = .center, .wrap = .none, .tint = "#FFFFFF" } },
+        },
+    },
+    .behaviors = .{"number_field"},
+    .states = .{
+        .number_field = .{
+            .enabled = .{.{ "Bg", .tint, "#14161C" }},
+            .highlighted = .{.{ "Bg", .tint, "#232837" }},
+            .pushed = .{.{ "Bg", .tint, "#3B5BA5" }},
+            .disabled = .{.{ "Bg", .tint, "#22252C" }},
+            .focused = .{.{ "Bg", .tint, "#27407C" }},
+        },
+    },
+}

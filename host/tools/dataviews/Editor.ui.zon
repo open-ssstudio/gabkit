@@ -1,0 +1,21 @@
+.{
+    .kind = .screen,
+    .name = "Editor",
+    .canvas = .{ 1000, 640 },
+    .root = .{
+        .name = "Editor",
+        .children = .{
+            .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "#14161C" } },
+            .{ .name = "Title", .size = .{ .w = 980, .h = 30 }, .offset = .{ 10, 6 }, .text = .{ .style = "ui", .str = "GabKit editor widgets: tree view and property grid", .halign = .start, .valign = .center, .wrap = .none, .tint = "#9AA3B8" } },
+            .{ .name = "Tree", .instance = "TreeBox", .overrides = .{ .x = 10, .y = 40 } },
+            .{ .name = "Props", .instance = "PropBox", .overrides = .{ .x = 380, .y = 40 } },
+            .{ .name = "Status", .size = .{ .w = 980, .h = 28 }, .offset = .{ 10, 568 }, .text = .{ .style = "ui", .str = "ready", .halign = .start, .valign = .center, .wrap = .none, .tint = "#9AA3B8" } },
+            .{ .name = "Hint", .size = .{ .w = 980, .h = 28 }, .offset = .{ 10, 600 }, .text = .{ .style = "ui", .str = "Click, Ctrl and Shift select; F2 renames; drag rows to reorder; Left and Right fold; drag the divider.", .halign = .start, .valign = .center, .wrap = .none, .tint = "#6C7385" } },
+            // The rename and value editor, shown over the row or the value it edits.
+            .{ .name = "Edit", .instance = "Edit", .overrides = .{ .x = 0, .y = 0, .visible = false } },
+            // Popups and the tooltip are the last children of the root: they draw and hit before everything.
+            .{ .name = "DropPanel", .size = .{ .w = 200, .h = 150 }, .visible = false, .children = .{.{ .name = "List", .instance = "ListBox" }} },
+            .{ .name = "Tip", .instance = "Tip", .overrides = .{ .x = 0, .y = 0, .visible = false } },
+        },
+    },
+}

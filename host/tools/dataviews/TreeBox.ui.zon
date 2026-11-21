@@ -1,0 +1,21 @@
+.{
+    .kind = .component,
+    .name = "TreeBox",
+    .root = .{
+        .name = "TreeBox",
+        .size = .{ .w = 360, .h = 520 },
+        .children = .{
+            .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "#1B1E26" } },
+            .{
+                .name = "Clip",
+                .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } },
+                .clip = true,
+                .children = .{
+                    .{ .name = "Inner", .size = .{ .w = .{ .percent = 100 }, .h = 100 } },
+                },
+            },
+            .{ .name = "DropLine", .size = .{ .w = 100, .h = 3 }, .visible = false, .sprite = .{ .tex = "white.png", .tint = "#FFD34D" } },
+        },
+    },
+    .behaviors = .{"tree_view"},
+}

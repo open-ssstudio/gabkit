@@ -1,0 +1,19 @@
+.{
+    .kind = .component,
+    .name = "ListRow",
+    .root = .{
+        .name = "ListRow",
+        .size = .{ .w = .{ .percent = 100 }, .h = 30 },
+        .children = .{
+            .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "#2B2F3A" } },
+            .{ .name = "Label", .size = .{ .w = .{ .percent = 100 }, .h = 30 }, .offset = .{ 10, 0 }, .text = .{ .style = "ui", .str = "", .halign = .start, .valign = .center, .wrap = .none, .tint = "#FFFFFF" } },
+        },
+    },
+    .states = .{
+        .list_row = .{
+            .normal = .{.{ "Bg", .tint, "#2B2F3A" }},
+            .highlighted = .{.{ "Bg", .tint, "#3C4252" }},
+            .selected = .{.{ "Bg", .tint, "#3B5BA5" }},
+        },
+    },
+}

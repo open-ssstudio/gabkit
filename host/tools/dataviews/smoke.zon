@@ -1,0 +1,12 @@
+// Drives host/tools/dataviews-demo.zig through the agent path: a tap on the tree and a tap on a number field of the grid.
+// Run: cd host && zig build test-dataviews-agent
+.{
+    .steps = .{
+        .{ .tap = .{ .path = "Tree/Clip" } },
+        .{ .expect = .{ .text = .{ .path = "Status", .equals = "selected Folder 8 (1 nodes)" } } },
+        .{ .tap = .{ .path = "Props/Clip" } },
+        .{ .expect = .{ .text = .{ .path = "Status", .equals = "editing" } } },
+        .{ .shot = "dataviews-agent.png" },
+        .quit,
+    },
+}

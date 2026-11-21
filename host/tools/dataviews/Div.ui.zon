@@ -1,0 +1,12 @@
+.{
+    .kind = .component,
+    .name = "Div",
+    .root = .{
+        .name = "Div",
+        .size = .{ .w = 10, .h = .{ .percent = 100 } },
+        .children = .{
+            .{ .name = "Line", .size = .{ .w = 2, .h = .{ .percent = 100 } }, .offset = .{ 4, 0 }, .sprite = .{ .tex = "white.png", .tint = "#5A6580" } },
+        },
+    },
+    .behaviors = .{"draggable"},
+}
