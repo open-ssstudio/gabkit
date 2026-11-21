@@ -160,6 +160,20 @@ pub fn build(b: *std.Build) void {
     army_check.setCwd(b.path(".."));
     test_step.dependOn(&army_check.step);
 
+    const efk_demo = executable(b, native, "efk-demo", "tools/efk-demo.zig");
+    b.installArtifact(efk_demo);
+    const efk_demo_run = b.addRunArtifact(efk_demo);
+    efk_demo_run.addPassthruArgs();
+    efk_demo_run.stdio = .inherit;
+    efk_demo_run.setCwd(b.path(".."));
+    b.step("efk-demo", "Run the Effekseer demo: effects drawn between world sprite layers").dependOn(&efk_demo_run.step);
+
+    const efk_demo_check = b.addRunArtifact(executable(b, debug, "efk-demo", "tools/efk-demo.zig"));
+    efk_demo_check.addArg("--check");
+    efk_demo_check.stdio = .inherit;
+    efk_demo_check.setCwd(b.path(".."));
+    test_step.dependOn(&efk_demo_check.step);
+
     const cross_optimize = b.option(std.builtin.OptimizeMode, "cross-optimize", "Mobile optimization") orelse .safe;
     const cross_strip = b.option(bool, "cross-strip", "Strip mobile binaries") orelse true;
     const consumer = b.step("consumer", "Build the host consumer natively and for both Android ABIs");
@@ -457,7 +471,7 @@ fn addEffekseer(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
     // Effekseer's default PNG/DDS/TGA texture loaders need libpng; the host decodes images itself (step 2).
     const flags: []const []const u8 = &.{ "-std=c++17", "-D__DISABLED_DEFAULT_TEXTURE_LOADER__" };
     mod.addCSourceFiles(.{ .root = root, .files = effekseer_sources, .flags = flags });
-    mod.addCSourceFile(.{ .file = b.path("src/efk/gk_efk.cpp"), .flags = flags });
+    for ([_][]const u8{ "src/efk/gk_efk.cpp", "src/efk/renderer.cpp" }) |file| mod.addCSourceFile(.{ .file = b.path(file), .flags = flags });
     const lib = b.addLibrary(.{ .name = "effekseer", .root_module = mod, .linkage = .static });
     if (target.result.abi.isAndroid()) {
         const ndk = Android.init(b, target);

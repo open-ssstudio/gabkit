@@ -145,12 +145,12 @@ test "bad input and the allocator contract" {
     twin.deinit();
 }
 
-test "render entry points are step 2 stubs and the camera helpers follow Effekseer's layout" {
+test "a manager without a drawer cannot draw and the camera helpers follow Effekseer's layout" {
     const m = try efk.Manager.init(.{ .max_instances = 10 });
     defer m.deinit();
     try std.testing.expectError(error.NotImplemented, m.compute());
-    try std.testing.expectError(error.NotImplemented, m.prepare());
-    try std.testing.expectError(error.NotImplemented, m.draw(0));
+    try std.testing.expectError(error.NoRenderer, m.prepare(@ptrFromInt(16), 1));
+    try std.testing.expectError(error.NoRenderer, m.draw(@ptrFromInt(16), 0));
 
     const projection = efk.orthographic(4, 2, 0, 10);
     try std.testing.expectEqual(0.5, projection[0]);

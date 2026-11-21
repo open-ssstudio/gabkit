@@ -1,4 +1,5 @@
 #include "gk_efk.h"
+#include "renderer.h"
 
 #include <Effekseer.h>
 
@@ -175,11 +176,35 @@ private:
     RefPtr<CallbackFile> file_;
 };
 
+// Reads the image through the effect's file loader and hands it to the host to decode and upload.
+class CallbackTextureLoader final : public TextureLoader {
+public:
+    CallbackTextureLoader(RefPtr<CallbackFile> file, const gk_efk_gpu& gpu) : file_(std::move(file)), gpu_(gpu) {}
+    TextureRef Load(const char16_t* path, TextureType) override {
+        std::vector<uint8_t> bytes;
+        if (gpu_.texture_create == nullptr || !file_->read(path, bytes)) return nullptr;
+        const bool mipmaps = TextureLoaderHelper::GetIsMipmapEnabled(path);
+        int32_t width = 0, height = 0;
+        void* handle = gpu_.texture_create(gpu_.create_user, bytes.data(), bytes.size(), mipmaps, &width, &height);
+        if (handle == nullptr) return nullptr;
+        auto backend = MakeRefPtr<gk_efk::Texture>(GK_EFK_TEXTURE_IMAGE, gpu_, handle, width, height, mipmaps);
+        auto texture = MakeRefPtr<Texture>();
+        texture->SetBackend(backend);
+        return texture;
+    }
+    void Unload(TextureRef) override {} // the host texture goes with the last reference
+
+private:
+    RefPtr<CallbackFile> file_;
+    gk_efk_gpu gpu_;
+};
+
 } // namespace
 
 struct gk_efk_manager {
     ManagerRef manager;
     RefPtr<CallbackFile> file;
+    gk_efk::Renderer* renderer = nullptr;
     Matrix44 view;
     Matrix44 projection;
 };
@@ -205,6 +230,11 @@ gk_efk_manager* gk_efk_manager_create(const gk_efk_options* options) GK_EFK_NOEX
         m->file = MakeRefPtr<CallbackFile>();
         m->manager->SetModelLoader(MakeRefPtr<CallbackModelLoader>(m->file));
         m->manager->SetCurveLoader(MakeRefPtr<CurveLoader>(m->file));
+        if (options->gpu != nullptr) {
+            m->renderer = gk_efk::renderer_create(m->manager.Get(), *options->gpu);
+            if (m->renderer == nullptr) throw std::bad_alloc();
+            m->manager->SetTextureLoader(MakeRefPtr<CallbackTextureLoader>(m->file, *options->gpu));
+        }
         // A per-manager generator keeps effect playback reproducible and independent of the C library's rand().
         m->manager->SetRandFunc([state = uint32_t{0x9E3779B9u}]() mutable {
             state ^= state << 13;
@@ -215,6 +245,7 @@ gk_efk_manager* gk_efk_manager_create(const gk_efk_options* options) GK_EFK_NOEX
         m->view.Indentity();
         m->projection.Indentity();
     } catch (...) { // nothing may cross extern "C"
+        if (m != nullptr) gk_efk::renderer_destroy(m->renderer);
         delete m;
         m = nullptr;
     }
@@ -229,6 +260,9 @@ gk_efk_manager* gk_efk_manager_create(const gk_efk_options* options) GK_EFK_NOEX
 void gk_efk_manager_destroy(gk_efk_manager* m) GK_EFK_NOEXCEPT {
     if (m == nullptr) return;
     m->manager->StopAllEffects();
+    // The sub-renderers hold raw pointers to the renderer: drop the manager first.
+    m->manager.Reset();
+    gk_efk::renderer_destroy(m->renderer);
     delete m;
     release_allocator();
 }
@@ -291,6 +325,7 @@ void gk_efk_set_scale(gk_efk_manager* m, gk_efk_handle h, float x, float y, floa
 void gk_efk_set_speed(gk_efk_manager* m, gk_efk_handle h, float speed) GK_EFK_NOEXCEPT { m->manager->SetSpeed(h, speed); }
 void gk_efk_set_paused(gk_efk_manager* m, gk_efk_handle h, bool paused) GK_EFK_NOEXCEPT { m->manager->SetPaused(h, paused); }
 void gk_efk_set_layer(gk_efk_manager* m, gk_efk_handle h, int32_t layer) GK_EFK_NOEXCEPT { m->manager->SetLayer(h, layer); }
+void gk_efk_set_shown(gk_efk_manager* m, gk_efk_handle h, bool shown) GK_EFK_NOEXCEPT { m->manager->SetShown(h, shown); }
 
 void gk_efk_set_camera(gk_efk_manager* m, const float view[16], const float projection[16]) GK_EFK_NOEXCEPT {
     std::memcpy(m->view.Values, view, sizeof(m->view.Values));
@@ -316,8 +351,33 @@ void gk_efk_update(gk_efk_manager* m, float delta_seconds) GK_EFK_NOEXCEPT {
 int32_t gk_efk_instance_count(gk_efk_manager* m, gk_efk_handle h) GK_EFK_NOEXCEPT { return m->manager->GetInstanceCount(h); }
 int32_t gk_efk_total_instance_count(gk_efk_manager* m) GK_EFK_NOEXCEPT { return m->manager->GetTotalInstanceCount(); }
 
+void gk_efk_set_light(gk_efk_manager* m, const float direction[3], uint32_t color_rgba, uint32_t ambient_rgba) GK_EFK_NOEXCEPT {
+    if (m->renderer == nullptr) return;
+    auto color = [](uint32_t rgba) {
+        return Color(static_cast<uint8_t>(rgba >> 24), static_cast<uint8_t>(rgba >> 16), static_cast<uint8_t>(rgba >> 8), static_cast<uint8_t>(rgba));
+    };
+    gk_efk::renderer_set_light(m->renderer, Vector3D(direction[0], direction[1], direction[2]), color(color_rgba), color(ambient_rgba));
+}
+
 gk_efk_status gk_efk_compute(gk_efk_manager*) GK_EFK_NOEXCEPT { return GK_EFK_NOT_IMPLEMENTED; }
-gk_efk_status gk_efk_prepare(gk_efk_manager*) GK_EFK_NOEXCEPT { return GK_EFK_NOT_IMPLEMENTED; }
-gk_efk_status gk_efk_draw(gk_efk_manager*, int32_t) GK_EFK_NOEXCEPT { return GK_EFK_NOT_IMPLEMENTED; }
+
+gk_efk_status gk_efk_record(gk_efk_manager* m, uint32_t layer_mask, gk_efk_handle only, gk_efk_frame* out) GK_EFK_NOEXCEPT {
+    if (out == nullptr) return GK_EFK_INVALID_ARGUMENT;
+    if (m->renderer == nullptr) return GK_EFK_NO_RENDERER;
+    try {
+        return gk_efk::renderer_record(m->renderer, m->manager.Get(), m->view, m->projection, layer_mask, only, out);
+    } catch (const std::bad_alloc&) {
+        return GK_EFK_OUT_OF_MEMORY;
+    }
+}
+
+void gk_efk_update_handle(gk_efk_manager* m, gk_efk_handle h, float frames) GK_EFK_NOEXCEPT {
+    m->manager->UpdateHandle(h, frames);
+    m->manager->Flip(); // DrawHandle reads the rendering copy, which only Update or Flip refreshes
+}
+
+uint32_t gk_efk_take_released(gk_efk_manager* m, uint64_t* out, uint32_t capacity) GK_EFK_NOEXCEPT {
+    return m->renderer == nullptr ? 0 : gk_efk::renderer_take_released(m->renderer, out, capacity);
+}
 
 } // extern "C"

@@ -33,6 +33,7 @@ test {
     _ = @import("tests/assets.zig");
     _ = @import("tests/efk.zig");
     _ = @import("tests/efk_shaders.zig");
+    _ = @import("tests/efk_render.zig");
 }
 
 test "committed shaders match the recorded SHA-256 digests" {

@@ -128,10 +128,21 @@ pub const UiLayer = struct {
     patched: ?ui.emit.Cache.Span = null,
 };
 
+/// One layer of a `host.efk` manager's effects, drawn between the neighbouring layers in paint order. The frame calls
+/// `Manager.prepare` once per manager before its first render pass, with every layer the manager has in the frame, and
+/// `Manager.draw` where the layer sits. Set the manager's camera for the target first, for example with
+/// `Manager.setPixelCamera`. The manager must have been created with this drawer.
+pub const EffectsLayer = struct {
+    manager: host.efk.Manager,
+    /// Effekseer layer 0..31: the effects set with `Manager.setLayer`.
+    layer: u5 = 0,
+};
+
 pub const Layer = union(enum) {
     ui: UiLayer,
     world: []const World,
     sprites: SpriteLayer,
+    effects: EffectsLayer,
     /// Switch to this target. Null loads its existing contents. Later layers use its pixel coordinates.
     offscreen: struct { target: Offscreen, clear: ?draw.Color = black },
     /// Resume drawing to the primary target, preserving earlier primary layers.
@@ -283,7 +294,7 @@ const WarmTracking = struct {
             .ui => |display| for (display.textures) |texture| {
                 if (texture) |sample| try tracking.addSample(drawer, sample);
             },
-            .offscreen, .main => {},
+            .offscreen, .main, .effects => {},
         };
         // The scratch upload, if used, occupies one of the spare entries.
         const texture_budget = options.textures orelse try std.math.add(usize, tracking.textures.count(), unallocated_arrays + 4);
@@ -489,6 +500,7 @@ const Target = struct {
     height: u32,
     window: ?*sdl.SDL_Window = null,
     scratch: bool = false,
+    format: sdl.SDL_GPUTextureFormat = dev.rgba,
 };
 
 const RenderPass = struct {
@@ -672,6 +684,8 @@ pub const Drawer = struct {
     last_paint: std.ArrayList(u8) = .empty,
     visible_runs: std.ArrayList(batch.Run) = .empty,
     sprite_draws: std.ArrayList(SpriteDraw) = .empty,
+    effect_draws: std.ArrayList(EffectsLayer) = .empty,
+    logged_effects: bool = false,
     instance_count: u32 = 0,
     paint_revision: u64 = 0,
     passes: std.ArrayList(RenderPass),
@@ -802,6 +816,7 @@ pub const Drawer = struct {
         drawer.last_paint.deinit(drawer.allocator);
         drawer.visible_runs.deinit(drawer.allocator);
         drawer.sprite_draws.deinit(drawer.allocator);
+        drawer.effect_draws.deinit(drawer.allocator);
         drawer.command_positions.deinit(drawer.allocator);
     }
 
@@ -929,6 +944,7 @@ pub const Drawer = struct {
         // Acquire the entire batch before submitting any of it so pool depth cannot depend on GPU timing.
         for (commands, 0..) |*out, i| {
             out.* = try device.command();
+            try drawer.prepareEffects(out.*.?);
             _ = drawer.encodeFrame(out.*.?, &drawer.slots[i % slot_count], target, drawer.pipelines, 0, &ranges, paints.len, instance_bytes, uploads);
             try tracking.encode(drawer, out.*.?, target);
         }
@@ -950,6 +966,7 @@ pub const Drawer = struct {
         const recycled = if (device.metal) &command_storage else commands;
         for (recycled, 0..) |*out, i| {
             out.* = try device.command();
+            try drawer.prepareEffects(out.*.?);
             _ = drawer.encodeFrame(out.*.?, &drawer.slots[i % slot_count], target, drawer.pipelines, 0, &ranges, paints.len, instance_bytes, uploads);
             try tracking.encode(drawer, out.*.?, target);
         }
@@ -1264,6 +1281,7 @@ pub const Drawer = struct {
         drawer.batch.reset(if (drawer.prefix) |prefix| prefix.moving_clips else 0);
         drawer.batch.beginPass(main.width, main.height);
         drawer.sprite_draws.clearRetainingCapacity();
+        drawer.effect_draws.clearRetainingCapacity();
         drawer.instance_count = 0;
         var active: RenderPass = .{ .clear = clear, .first_run = 0 };
         var main_started = false;
@@ -1302,6 +1320,7 @@ pub const Drawer = struct {
         for (layers) |layer| switch (layer) {
             .world => |commands| try drawer.world(commands, sample),
             .sprites => |sprites| try drawer.spriteLayer(sprites, sample),
+            .effects => |effects| try drawer.effectsLayer(effects),
             .ui => |display| try drawer.prepareUi(display, sample, false),
             .offscreen => |next| {
                 if (next.target.device.handle != drawer.device.handle) return error.WrongDevice;
@@ -1502,6 +1521,30 @@ pub const Drawer = struct {
         drawer.batch.instancedRun(sheet.texture, spriteSampleFor(sheet.texture, layer.filter, sample), layer.blend == .straight_alpha, index);
     }
 
+    fn effectsLayer(drawer: *Drawer, layer: EffectsLayer) !void {
+        if (layer.manager.state == null) return error.NoRenderer;
+        const clip = drawer.batch.clips[drawer.batch.depth];
+        if (clip.left == clip.right or clip.top == clip.bottom) return;
+        const index: u32 = @intCast(drawer.effect_draws.items.len);
+        drawer.effect_draws.appendAssumeCapacity(layer);
+        drawer.batch.effectsRun(drawer.solid.?, index);
+    }
+
+    /// Records every effects manager of the prepared frame once, with all its layers, outside any render pass.
+    fn prepareEffects(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer) !void {
+        const layers = drawer.effect_draws.items;
+        for (layers, 0..) |layer, i| {
+            var seen = false;
+            var mask: u32 = 0;
+            for (layers, 0..) |other, j| {
+                if (other.manager.ptr != layer.manager.ptr) continue;
+                if (j < i) seen = true;
+                mask |= @as(u32, 1) << other.layer;
+            }
+            if (!seen) try layer.manager.prepare(cmd, mask);
+        }
+    }
+
     fn glyph(drawer: *const Drawer, geometry: *batch.Batch, g: draw.Glyph, canvas_scale: f32) !void {
         if (g.dst.w <= 0 or g.dst.h <= 0 or g.src.w <= 0 or g.src.h <= 0) return;
         const array = drawer.arrays[@backingInt(g.mode)];
@@ -1630,12 +1673,17 @@ pub const Drawer = struct {
         var quads = head_quads;
         var passes: usize = 1;
         var sprite_layers: usize = 0;
+        var effect_layers: usize = 0;
         for (layers) |layer| switch (layer) {
             .world => |commands| quads = try std.math.add(usize, quads, commands.len),
             // An instanced run takes a run slot but no vertices.
             .sprites => {
                 quads = try std.math.add(usize, quads, 1);
                 sprite_layers += 1;
+            },
+            .effects => {
+                quads = try std.math.add(usize, quads, 1);
+                effect_layers += 1;
             },
             .ui => |display| quads = try std.math.add(usize, quads, try uiQuadCapacity(display)),
             .main, .offscreen => passes = try std.math.add(usize, passes, 1),
@@ -1648,6 +1696,7 @@ pub const Drawer = struct {
             }
         }
         try drawer.sprite_draws.ensureTotalCapacity(drawer.allocator, sprite_layers);
+        try drawer.effect_draws.ensureTotalCapacity(drawer.allocator, effect_layers);
         if (quads > drawer.batch.vertices.len / 4) {
             const capacity = @max(quads, drawer.batch.vertices.len / 2);
             const vertex_bytes = std.math.cast(u32, try std.math.mul(usize, capacity, 4 * @sizeOf(batch.Vertex))) orelse
@@ -1825,7 +1874,7 @@ pub const Drawer = struct {
         const pipelines = try drawer.pipelinesForFormat(try drawer.windowFormat(window));
         const pixels = try drawer.drawableSize(window);
         const ready = Profile.mark(frame.profile, .setup, .prepare, start);
-        return drawer.renderTarget(.{ .window = window, .width = pixels.width, .height = pixels.height }, frame, pipelines, ready);
+        return drawer.renderTarget(.{ .window = window, .width = pixels.width, .height = pixels.height, .format = try drawer.windowFormat(window) }, frame, pipelines, ready);
     }
 
     fn windowFormat(drawer: *const Drawer, window: *sdl.SDL_Window) !sdl.SDL_GPUTextureFormat {
@@ -1998,6 +2047,10 @@ pub const Drawer = struct {
         const visible_prefix = drawer.visiblePrefix();
         const staged = Profile.mark(profile, .staging, .acquire, prepared);
         const cmd = try device.command();
+        drawer.prepareEffects(cmd) catch |err| {
+            _ = sdl.SDL_CancelGPUCommandBuffer(cmd);
+            return err;
+        };
         var output = target;
         if (target.window) |window| {
             if (!sdl.SDL_WaitAndAcquireGPUSwapchainTexture(cmd, window, &output.texture, &output.width, &output.height)) {
@@ -2139,6 +2192,8 @@ pub const Drawer = struct {
         var draws: usize = 0;
         // An instanced draw replaces the uniform block and storage slot 0 that vertex runs rely on.
         var shared_stale = false;
+        // An effects layer replaces the vertex and index buffers too.
+        var vertex_stale = false;
         inline for (.{ true, false }) |cached| {
             const selected = if (cached)
                 (if (visible_prefix != 0) drawer.visible_runs.items else &.{})
@@ -2147,6 +2202,25 @@ pub const Drawer = struct {
             for (selected) |run| {
                 const visible = if (cached) run.clip else drawer.visibleClip(run) orelse continue;
                 const clip: batch.Clip = if (target.scratch) .{ .left = 0, .top = 0, .right = 1, .bottom = 1 } else visible;
+                if (run.effects) {
+                    const layer = drawer.effect_draws.items[run.first];
+                    const full: batch.Clip = if (target.scratch) .{ .left = 0, .top = 0, .right = 1, .bottom = 1 } else .full(target.width, target.height);
+                    sdl.SDL_SetGPUScissor(pass, &.{ .x = full.left, .y = full.top, .w = full.right - full.left, .h = full.bottom - full.top });
+                    layer.manager.setTargetFormat(target.format);
+                    draws += layer.manager.draw(pass.?, layer.layer) catch |err| failed: {
+                        if (!drawer.logged_effects) {
+                            drawer.logged_effects = true;
+                            sdl.SDL_Log("GabKit effects layer not drawn: %s", @errorName(err).ptr);
+                        }
+                        break :failed 0;
+                    };
+                    active_pipeline = null;
+                    active_clip = null;
+                    active_texture = null;
+                    shared_stale = true;
+                    vertex_stale = true;
+                    continue;
+                }
                 const p = pipelines.forRun(run);
                 if (active_pipeline != p) {
                     sdl.SDL_BindGPUGraphicsPipeline(pass, p);
@@ -2181,6 +2255,11 @@ pub const Drawer = struct {
                         sdl.SDL_PushGPUVertexUniformData(cmd, 0, &transform, @sizeOf(@TypeOf(transform)));
                         sdl.SDL_BindGPUVertexStorageBuffers(pass, 0, &slot.paint.buffer, 1);
                         shared_stale = false;
+                    }
+                    if (vertex_stale) {
+                        sdl.SDL_BindGPUVertexBuffers(pass, 0, &.{ .buffer = slot.vertices }, 1);
+                        sdl.SDL_BindGPUIndexBuffer(pass, &.{ .buffer = drawer.index }, sdl.SDL_GPU_INDEXELEMENTSIZE_32BIT);
+                        vertex_stale = false;
                     }
                     sdl.SDL_DrawGPUIndexedPrimitives(pass, run.count, 1, run.first, run.base_vertex, 0);
                 }

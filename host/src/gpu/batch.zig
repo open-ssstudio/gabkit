@@ -157,6 +157,8 @@ pub const Run = struct {
     count: u32 = 0,
     /// A sprite-layer draw with no vertices: `first` indexes the drawer's sprite draws.
     instanced: bool = false,
+    /// An effects layer, also vertex-less: `first` indexes the drawer's effect draws. Always `instanced` too.
+    effects: bool = false,
 };
 
 pub const Batch = struct {
@@ -322,6 +324,12 @@ pub const Batch = struct {
             .instanced = true,
         };
         batch.run_count += 1;
+    }
+
+    /// Add a vertex-less run that the drawer fills from an effects manager. `texture` is any texture of the device.
+    pub fn effectsRun(batch: *Batch, texture: Texture, draw_index: u32) void {
+        batch.instancedRun(texture, .sprite_point, false, draw_index);
+        batch.runs[batch.run_count - 1].effects = true;
     }
 
     fn nextRun(batch: *Batch, texture: Texture, sample: Sample, sprite_pipeline: SpritePipeline, straight: bool, clip: Clip, moving_clip: u32) *Run {

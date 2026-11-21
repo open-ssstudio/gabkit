@@ -1,8 +1,14 @@
 //! Effects (particles, VFX) on the vendored Effekseer runtime, through the C wrapper in `gk_efk.h`.
-//! Step 1: manager only (load, play, transform, update, counts). Drawing is step 2.
+//! The manager (load, play, transform, update, counts) works headless. With `Options.drawer` it also draws:
+//! `prepare` records and uploads, `draw` replays one layer inside a render pass.
 //! See docs/host.md "Effects (Effekseer)".
 const std = @import("std");
+const host = @import("../../root.zig");
+const sdl = host.sdl;
 const c = @import("efk_c");
+const render = @import("render.zig");
+
+pub const RenderStats = render.Stats;
 
 pub const Error = error{
     InvalidArgument,
@@ -11,7 +17,10 @@ pub const Error = error{
     BadEffect,
     /// The instance pool could not be created, or another manager already installed a different allocator.
     ManagerUnavailable,
+    /// GPU particles.
     NotImplemented,
+    /// `prepare`, `draw` and `warm` need `Options.drawer`.
+    NoRenderer,
 };
 
 /// A playing effect. Stale handles are harmless: `Manager.exists` is false and the setters do nothing.
@@ -35,6 +44,10 @@ pub const Options = struct {
     /// on one (or none). Effekseer does not check for failure, so running out of memory panics. Only called from
     /// the thread that drives the manager.
     allocator: ?std.mem.Allocator = null,
+    /// Enables drawing and effect textures. The drawer provides the device and the allocator for the renderer's own
+    /// state. It must not move and must outlive the manager and every effect loaded from it (their textures are
+    /// GPU resources). Effects are released with `Effect.release` before the drawer goes away.
+    drawer: ?*host.gpu.Drawer = null,
 };
 
 pub const LoadOptions = struct {
@@ -86,8 +99,30 @@ fn readTrampoline(user: ?*anyopaque, path: [*c]const u8, data: [*c]?*const anyop
     return true;
 }
 
+fn textureCreate(user: ?*anyopaque, data: ?*const anyopaque, size: usize, mipmaps: bool, width: [*c]i32, height: [*c]i32) callconv(.c) ?*anyopaque {
+    const state: *render.State = @ptrCast(@alignCast(user.?));
+    const bytes = @as([*]const u8, @ptrCast(data.?))[0..size];
+    const texture = state.drawer.loadImage(bytes, .{ .mips = mipmaps }) catch |err| {
+        sdl.SDL_Log("Effekseer: texture not loaded: %s", @errorName(err).ptr);
+        return null;
+    };
+    width.* = @intCast(texture.width);
+    height.* = @intCast(texture.height);
+    return texture.handle;
+}
+
+fn textureDestroy(user: ?*anyopaque, texture: ?*anyopaque) callconv(.c) void {
+    sdl.SDL_ReleaseGPUTexture(@ptrCast(user.?), @ptrCast(texture.?));
+}
+
+fn logMessage(_: ?*anyopaque, message: [*c]const u8) callconv(.c) void {
+    sdl.SDL_Log("%s", message);
+}
+
 pub const Manager = struct {
     ptr: *c.gk_efk_manager,
+    /// Null without `Options.drawer`.
+    state: ?*render.State = null,
 
     pub fn init(options: Options) Error!Manager {
         if (options.max_instances == 0) return error.InvalidArgument;
@@ -96,23 +131,37 @@ pub const Manager = struct {
         else
             options.allocator == null;
         if (allocator_refs > 0 and !same) return error.ManagerUnavailable;
+        const state: ?*render.State = if (options.drawer) |drawer| render.State.create(drawer) catch return error.ManagerUnavailable else null;
+        errdefer if (state) |s| s.destroy();
         const first = allocator_refs == 0;
         if (first) hook_allocator = options.allocator;
+        var gpu: c.gk_efk_gpu = undefined;
+        if (state) |s| gpu = .{
+            .texture_create = textureCreate,
+            .create_user = s,
+            .texture_destroy = textureDestroy,
+            .destroy_user = s.device,
+            .log = logMessage,
+            .log_user = null,
+        };
         const c_options: c.gk_efk_options = .{
             .max_instances = options.max_instances,
             .allocator = if (options.allocator != null) &c_allocator else null,
+            .gpu = if (state != null) &gpu else null,
         };
         const ptr = c.gk_efk_manager_create(&c_options) orelse {
             if (first) hook_allocator = null;
             return error.ManagerUnavailable;
         };
         allocator_refs += 1;
-        return .{ .ptr = ptr };
+        return .{ .ptr = ptr, .state = state };
     }
 
-    /// Effects loaded from this manager may be released before or after it.
+    /// Without `Options.drawer`, effects loaded from this manager may be released before or after it. With one, release
+    /// them first.
     pub fn deinit(self: Manager) void {
         c.gk_efk_manager_destroy(self.ptr);
+        if (self.state) |s| s.destroy();
         dropAllocatorRef();
     }
 
@@ -197,19 +246,90 @@ pub const Manager = struct {
         return @intCast(@max(0, c.gk_efk_total_instance_count(self.ptr)));
     }
 
-    /// Step 2.
+    /// Hidden effects keep playing but are not drawn.
+    pub fn setShown(self: Manager, handle: Handle, shown: bool) void {
+        c.gk_efk_set_shown(self.ptr, @intFromEnum(handle), shown);
+    }
+
+    /// Light for the lit shaders: `direction` points toward the light, colours are 0xRRGGBBAA.
+    pub fn setLight(self: Manager, direction: [3]f32, color: u32, ambient: u32) void {
+        c.gk_efk_set_light(self.ptr, &direction, color, ambient);
+    }
+
+    /// An orthographic camera in the pixel space of the target: world x and y are pixels, y down, with `x`, `y` at the
+    /// top left corner of a `width` by `height` target like the drawer's sprite layers. An effect played at a sprite's
+    /// position therefore draws there. Effekseer's +y points down the screen with it: flip an effect with
+    /// `setScale(handle, 1, -1, 1)` if it was authored y-up and must look upright. Depth runs over z in -499 to 500.
+    pub fn setPixelCamera(self: Manager, width: f32, height: f32, x: f32, y: f32) void {
+        const center = [3]f32{ x + width / 2, y + height / 2, 0 };
+        const view = lookAt(.{ center[0], center[1], -500 }, center, .{ 0, -1, 0 });
+        // Effekseer's Vulkan shaders negate clip y, so the height is negative to land upright.
+        const projection = orthographic(width, -height, 1, 1000);
+        self.setCamera(&view, &projection);
+    }
+
+    /// GPU particles are not implemented.
     pub fn compute(self: Manager) Error!void {
         try check(c.gk_efk_compute(self.ptr));
     }
 
-    /// Step 2.
-    pub fn prepare(self: Manager) Error!void {
-        try check(c.gk_efk_prepare(self.ptr));
+    /// Colour format of the render pass `draw` records into; the drawer sets it for its own passes. The default is the
+    /// RGBA8 offscreen format.
+    pub fn setTargetFormat(self: Manager, format: sdl.SDL_GPUTextureFormat) void {
+        if (self.state) |s| s.format = format;
     }
 
-    /// Step 2.
-    pub fn draw(self: Manager, layer: i32) Error!void {
-        try check(c.gk_efk_draw(self.ptr, layer));
+    /// Runs Effekseer's draw once per layer in `layer_mask` (bit n selects effects set to layer n) with the current
+    /// camera and records the result, then uploads the vertices in a copy pass on `cmd`. Call it outside any render
+    /// pass of `cmd`, after `update` and `setCamera`. The drawer calls it for a frame's effects layers.
+    pub fn prepare(self: Manager, cmd: *sdl.SDL_GPUCommandBuffer, layer_mask: u32) !void {
+        const state = self.state orelse return error.NoRenderer;
+        var frame: c.gk_efk_frame = undefined;
+        try check(c.gk_efk_record(self.ptr, layer_mask, c.GK_EFK_INVALID_HANDLE, &frame));
+        try state.upload(self.ptr, cmd, &frame, true);
+    }
+
+    /// Replays one layer of the last `prepare` inside `pass` (a pass on the same command buffer) and returns the number
+    /// of draws. The pass must target `setTargetFormat`'s format. It binds its own pipelines, buffers, uniforms and
+    /// samplers and leaves them bound: rebind what you need afterwards.
+    pub fn draw(self: Manager, pass: *sdl.SDL_GPURenderPass, layer: u5) !u32 {
+        const state = self.state orelse return error.NoRenderer;
+        return state.draw(pass, layer);
+    }
+
+    pub const WarmOptions = struct {
+        /// Effekseer frames (1/60 s) to step through each effect.
+        frames: u32 = 90,
+        /// Target format to create pipelines for. Null keeps `setTargetFormat`'s.
+        format: ?sdl.SDL_GPUTextureFormat = null,
+    };
+
+    /// Creates the pipelines and model buffers `effects` need by playing each one aside and stepping it through its
+    /// first `frames`, so the first real draw does not hitch. Other playing effects are not advanced or drawn.
+    /// Effects that start drawing something new after `frames` still create a pipeline on first use.
+    pub fn warm(self: Manager, effects: []const Effect, options: WarmOptions) !void {
+        const state = self.state orelse return error.NoRenderer;
+        if (options.format) |format| state.format = format;
+        const cmd = sdl.SDL_AcquireGPUCommandBuffer(state.device) orelse return error.GpuCommand;
+        errdefer _ = sdl.SDL_CancelGPUCommandBuffer(cmd);
+        for (effects) |effect| {
+            const handle = self.play(effect, 0, 0, 0);
+            defer {
+                self.setShown(handle, false);
+                self.stop(handle);
+            }
+            for (0..options.frames) |_| {
+                c.gk_efk_update_handle(self.ptr, @intFromEnum(handle), 1);
+                var frame: c.gk_efk_frame = undefined;
+                try check(c.gk_efk_record(self.ptr, 0xffff_ffff, @intFromEnum(handle), &frame));
+                try state.upload(self.ptr, cmd, &frame, false);
+            }
+        }
+        if (!sdl.SDL_SubmitGPUCommandBuffer(cmd)) return error.GpuSubmit;
+    }
+
+    pub fn stats(self: Manager) RenderStats {
+        return if (self.state) |s| s.stats else .{};
     }
 };
 
@@ -232,6 +352,7 @@ fn check(status: c.gk_efk_status) Error!void {
         c.GK_EFK_OUT_OF_MEMORY => error.OutOfMemory,
         c.GK_EFK_BAD_EFFECT => error.BadEffect,
         c.GK_EFK_NOT_IMPLEMENTED => error.NotImplemented,
+        c.GK_EFK_NO_RENDERER => error.NoRenderer,
         else => unreachable,
     };
 }
