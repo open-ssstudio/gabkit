@@ -2085,3 +2085,365 @@ fn checkResidentInstances(drawer: *gpu.Drawer, target: gpu.Offscreen, sheet: gpu
 
     try std.testing.expectEqual(allocated, counter.allocated_bytes);
 }
+
+const particle_clear: ui.draw.Color = .{ .r = 30, .g = 60, .b = 90, .a = 200 };
+const target_pixels = 96 * 96 * 4;
+
+fn unpackTint(tint: u32) ui.draw.Color {
+    return .{ .r = @truncate(tint), .g = @truncate(tint >> 8), .b = @truncate(tint >> 16), .a = @truncate(tint >> 24) };
+}
+
+fn mul255(a: u8, b: u8) u8 {
+    return @intCast((@as(u32, a) * b + 127) / 255);
+}
+
+/// The CPU spelling of one particle: `Batch.quad` rotates a destination rectangle about its own centre, so the rect
+/// is the region's quad scaled about the pivot anchor, with its centre turned about the anchor.
+fn particleWorldSprite(sheet: gpu.SpriteSheet, layer: gpu.ParticleLayer, inst: gpu.ParticleInstance) gpu.World {
+    const r = sheet_regions[@min(inst.region, sheet_regions.len - 1)];
+    const kx = inst.scale * layer.scale;
+    const ky = (if (inst.scale_y == 0) inst.scale else inst.scale_y) * layer.scale;
+    const flip = inst.flags & gpu.ParticleInstance.flip_x != 0;
+    const w: f32 = @floatFromInt(r.w);
+    const h: f32 = @floatFromInt(r.h);
+    const sx: f32 = @floatFromInt(r.x);
+    const left = @as(f32, @floatFromInt(r.trim_x)) - r.pivot_x;
+    const top = @as(f32, @floatFromInt(r.trim_y)) - r.pivot_y;
+    const lx = ((if (flip) -left - w else left) + w / 2) * kx;
+    const ly = (top + h / 2) * ky;
+    const c = @cos(inst.rotation);
+    const s = @sin(inst.rotation);
+    const cx = layer.origin[0] + inst.x * layer.scale + lx * c - ly * s;
+    const cy = layer.origin[1] + inst.y * layer.scale + lx * s + ly * c;
+    var tint = unpackTint(inst.tint);
+    if (layer.blend == .premultiplied_alpha or layer.blend == .additive_premultiplied) {
+        tint.r = mul255(tint.r, tint.a);
+        tint.g = mul255(tint.g, tint.a);
+        tint.b = mul255(tint.b, tint.a);
+    }
+    tint = .{ .r = mul255(tint.r, layer.tint.r), .g = mul255(tint.g, layer.tint.g), .b = mul255(tint.b, layer.tint.b), .a = mul255(tint.a, layer.tint.a) };
+    return .{ .sprite = .{
+        .texture = sheet.texture,
+        .layer = r.page,
+        .src = .{ .x = if (flip) sx + w else sx, .y = @floatFromInt(r.y), .w = if (flip) -w else w, .h = h },
+        .dst = .{ .x = cx - w * kx / 2, .y = cy - h * ky / 2, .w = w * kx, .h = h * ky },
+        .tint = tint,
+        .blend = layer.blend,
+        .filter = layer.filter,
+        .rotation = inst.rotation,
+    } };
+}
+
+fn renderPixels(drawer: *gpu.Drawer, target: *gpu.Offscreen, layers: []const gpu.Layer, out: *[target_pixels]u8) !gpu.Stats {
+    const stats = try drawer.render(target.*, .{ .clear = particle_clear, .layers = layers });
+    try target.readRgba(out);
+    return stats;
+}
+
+fn coveredPixels(pixels: *const [target_pixels]u8) usize {
+    var covered: usize = 0;
+    for (0..pixels.len / 4) |i| {
+        if (!std.mem.eql(u8, pixels[i * 4 ..][0..4], &.{ particle_clear.r, particle_clear.g, particle_clear.b, particle_clear.a })) covered += 1;
+    }
+    return covered;
+}
+
+/// Draws particle layers, then the same instances as CPU world sprites, and compares the pixels. `bad` is how many
+/// bytes may differ by more than `delta` (rotated edges can resolve differently from the CPU's vertices).
+fn expectParticlesMatchWorld(
+    drawer: *gpu.Drawer,
+    target: *gpu.Offscreen,
+    other: *gpu.Offscreen,
+    sheet: gpu.SpriteSheet,
+    layers: []const gpu.ParticleLayer,
+    label: []const u8,
+    delta: u8,
+    bad: usize,
+) !void {
+    var world: [32]gpu.World = undefined;
+    var count: usize = 0;
+    var frame: [4]gpu.Layer = undefined;
+    for (layers, 0..) |layer, i| {
+        frame[i] = .{ .particles = layer };
+        for (layer.instances) |inst| {
+            world[count] = particleWorldSprite(sheet, layer, inst);
+            count += 1;
+        }
+    }
+    var want: [target_pixels]u8 = undefined;
+    var got: [target_pixels]u8 = undefined;
+    const stats = try renderPixels(drawer, target, frame[0..layers.len], &got);
+    try std.testing.expectEqual(layers.len, stats.draws);
+    _ = try drawer.render(other.*, .{ .clear = particle_clear, .layers = &.{.{ .world = world[0..count] }} });
+    try other.readRgba(&want);
+    var differing: usize = 0;
+    var max_delta: u8 = 0;
+    for (want, got) |w, g| {
+        const d = if (w > g) w - g else g - w;
+        if (d > delta) differing += 1;
+        max_delta = @max(max_delta, d);
+    }
+    // A blank scene would pass trivially.
+    try std.testing.expect(coveredPixels(&got) > 60);
+    if (differing > bad) {
+        std.debug.print("particle layer pixels differ ({s}): {d} bytes over {d}, max channel delta {d}\n", .{ label, differing, delta, max_delta });
+        return error.PixelMismatch;
+    }
+}
+
+/// `b` is `a` turned a quarter turn clockwise on screen about the integer point (ax, ay): a pixel centre offset
+/// (dx, dy) from the point moves to (-dy, dx). Exact for point-filtered sprites at integer scale, whose edges sit on
+/// pixel edges.
+fn expectQuarterTurn(a: *const [target_pixels]u8, b: *const [target_pixels]u8, ax: i32, ay: i32, label: []const u8) !void {
+    var compared: usize = 0;
+    for (0..96) |py| for (0..96) |px| {
+        const x: i32 = @intCast(px);
+        const y: i32 = @intCast(py);
+        const bx = ax + ay - y - 1;
+        const by = ay + x - ax;
+        if (bx < 0 or bx >= 96 or by < 0 or by >= 96) continue;
+        const from = a[(py * 96 + px) * 4 ..][0..4];
+        const to = b[(@as(usize, @intCast(by)) * 96 + @as(usize, @intCast(bx))) * 4 ..][0..4];
+        if (!std.mem.eql(u8, from, to)) {
+            std.debug.print("quarter turn ({s}): pixel ({d}, {d}) is {any}, its turned image is {any}\n", .{ label, px, py, from.*, to.* });
+            return error.PixelMismatch;
+        }
+        compared += 1;
+    };
+    try std.testing.expect(compared > 3000);
+    try std.testing.expect(coveredPixels(a) > 60 and coveredPixels(b) > 60);
+}
+
+fn tintOf(r: u8, g: u8, b: u8, a: u8) u32 {
+    return gpu.ParticleInstance.packColor(.{ .r = r, .g = g, .b = b, .a = a });
+}
+
+test "particle layer: rotation, tint, flip, scale_y, blends, order and bad input" {
+    sdl.SDL_SetMainReady();
+    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen", sdl.SDL_HINT_OVERRIDE));
+    try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
+    defer sdl.SDL_Quit();
+    var device = gpu.Device.init() catch return error.SkipZigTest;
+    defer device.deinit();
+
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 4 });
+    defer drawer.deinit();
+    const fixture: SheetFixture = .{};
+    const sheet = try drawer.loadSpriteSheet(fixture, &SheetFixture.pngs, .{});
+    defer drawer.releaseSpriteSheet(sheet);
+    var target = try gpu.Offscreen.init(device, 96, 96);
+    defer target.deinit();
+    var other = try gpu.Offscreen.init(device, 96, 96);
+    defer other.deinit();
+    const base: gpu.ParticleLayer = .{ .sheet = sheet, .instances = &.{}, .filter = .point };
+    var a: [target_pixels]u8 = undefined;
+    var b: [target_pixels]u8 = undefined;
+
+    // Rotation: a quarter turn clockwise about the anchor (y down), checked against the unrotated render.
+    var one = [1]gpu.ParticleInstance{.{ .x = 30, .y = 70, .scale = 1, .region = 4 }};
+    var layer = base;
+    layer.instances = &one;
+    _ = try renderPixels(&drawer, &target, &.{.{ .particles = layer }}, &a);
+    one[0].rotation = std.math.pi / 2.0;
+    _ = try renderPixels(&drawer, &target, &.{.{ .particles = layer }}, &b);
+    try expectQuarterTurn(&a, &b, 30, 70, "region 4");
+    // Also under other blends and with a flip (which mirrors before the turn).
+    one[0].rotation = 0;
+    one[0].flags = gpu.ParticleInstance.flip_x;
+    one[0].region = 1;
+    one[0].tint = tintOf(255, 200, 100, 180);
+    for ([_]gpu.Blend{ .straight_alpha, .additive }) |blend| {
+        layer.blend = blend;
+        one[0].rotation = 0;
+        _ = try renderPixels(&drawer, &target, &.{.{ .particles = layer }}, &a);
+        one[0].rotation = std.math.pi / 2.0;
+        _ = try renderPixels(&drawer, &target, &.{.{ .particles = layer }}, &b);
+        try expectQuarterTurn(&a, &b, 30, 70, "flipped region 1");
+    }
+
+    // Per-instance tint and alpha, under every blend, against the CPU's per-sprite tint.
+    const tinted = [_]gpu.ParticleInstance{
+        .{ .x = 20, .y = 40, .scale = 1, .region = 0, .tint = tintOf(255, 128, 64, 255) },
+        .{ .x = 36, .y = 44, .scale = 1.5, .region = 1, .tint = tintOf(200, 255, 255, 128) },
+        .{ .x = 60, .y = 30, .scale = 2, .region = 2, .tint = tintOf(255, 255, 255, 64) },
+        .{ .x = 50, .y = 70, .scale = 1, .region = 4, .tint = tintOf(40, 220, 90, 200) },
+        .{ .x = 24, .y = 80, .scale = 1, .region = 3 },
+    };
+    for ([_]gpu.Blend{ .premultiplied_alpha, .straight_alpha, .additive, .additive_premultiplied }) |blend| {
+        layer = base;
+        layer.instances = &tinted;
+        layer.blend = blend;
+        try expectParticlesMatchWorld(&drawer, &target, &other, sheet, &.{layer}, @tagName(blend), 3, 0);
+    }
+    layer.blend = .premultiplied_alpha;
+    layer.tint = .{ .r = 100, .g = 75, .b = 128, .a = 128 };
+    try expectParticlesMatchWorld(&drawer, &target, &other, sheet, &.{layer}, "layer tint", 3, 0);
+    layer.tint = .{ .r = 255, .g = 255, .b = 255, .a = 255 };
+    layer.origin = .{ 3.5, 9.25 };
+    layer.scale = 1.5;
+    try expectParticlesMatchWorld(&drawer, &target, &other, sheet, &.{layer}, "origin and scale", 3, 0);
+
+    // Flip, and rotation at arbitrary angles, scaled, against the CPU transform.
+    const turned = [_]gpu.ParticleInstance{
+        .{ .x = 28, .y = 40, .scale = 1.25, .rotation = 0.6, .region = 0, .tint = tintOf(255, 255, 255, 220) },
+        .{ .x = 60, .y = 44, .scale = 1, .rotation = -1.1, .region = 4, .flags = gpu.ParticleInstance.flip_x },
+        .{ .x = 70, .y = 78, .scale = 2, .rotation = 3.0, .region = 3 },
+        .{ .x = 20, .y = 78, .scale = 1, .rotation = 0, .region = 1, .flags = gpu.ParticleInstance.flip_x },
+    };
+    layer = base;
+    layer.instances = &turned;
+    try expectParticlesMatchWorld(&drawer, &target, &other, sheet, &.{layer}, "rotated", 8, 200);
+    layer.blend = .additive;
+    try expectParticlesMatchWorld(&drawer, &target, &other, sheet, &.{layer}, "rotated additive", 8, 200);
+
+    // Non-uniform scale: scale 1, scale_y 3 against the CPU, then turned a quarter; scale_y 0 is uniform.
+    var stretch = [1]gpu.ParticleInstance{.{ .x = 40, .y = 50, .scale = 1, .scale_y = 3, .region = 3 }};
+    layer = base;
+    layer.instances = &stretch;
+    try expectParticlesMatchWorld(&drawer, &target, &other, sheet, &.{layer}, "scale_y 3", 3, 0);
+    _ = try renderPixels(&drawer, &target, &.{.{ .particles = layer }}, &a);
+    stretch[0].rotation = std.math.pi / 2.0;
+    _ = try renderPixels(&drawer, &target, &.{.{ .particles = layer }}, &b);
+    try expectQuarterTurn(&a, &b, 40, 50, "scale_y 3");
+    stretch[0].rotation = 0;
+    stretch[0].scale = 2;
+    stretch[0].scale_y = 0;
+    _ = try renderPixels(&drawer, &target, &.{.{ .particles = layer }}, &a);
+    stretch[0].scale_y = 2;
+    _ = try renderPixels(&drawer, &target, &.{.{ .particles = layer }}, &b);
+    try std.testing.expectEqualSlices(u8, &a, &b);
+
+    // A region index past the table clamps to the last region.
+    var wild = [1]gpu.ParticleInstance{.{ .x = 40, .y = 60, .scale = 1, .rotation = 0.3, .region = 60000 }};
+    layer.instances = &wild;
+    _ = try renderPixels(&drawer, &target, &.{.{ .particles = layer }}, &a);
+    wild[0].region = sheet_regions.len - 1;
+    _ = try renderPixels(&drawer, &target, &.{.{ .particles = layer }}, &b);
+    try std.testing.expectEqualSlices(u8, &b, &a);
+
+    // Several particle layers of different blends and a sprite layer keep paint order and each its own base.
+    var second = base;
+    second.instances = turned[0..2];
+    second.blend = .additive;
+    var third = base;
+    third.instances = tinted[1..4];
+    third.blend = .straight_alpha;
+    third.origin = .{ 4, -6 };
+    var sprites: gpu.SpriteLayer = .{ .sheet = sheet, .instances = sheet_instances[0..3], .filter = .point };
+    sprites.revision = 1;
+    const ordered = [_]gpu.Layer{ .{ .particles = third }, .{ .sprites = sprites }, .{ .particles = second }, .{ .particles = third } };
+    var world: [16]gpu.World = undefined;
+    var count: usize = 0;
+    for (ordered) |l| switch (l) {
+        .particles => |p| for (p.instances) |inst| {
+            world[count] = particleWorldSprite(sheet, p, inst);
+            count += 1;
+        },
+        .sprites => |s| for (s.instances) |inst| {
+            world[count] = sheetWorldSprite(sheet, s, inst);
+            count += 1;
+        },
+        else => unreachable,
+    };
+    const stats = try renderPixels(&drawer, &target, &ordered, &a);
+    try std.testing.expectEqual(@as(usize, 4), stats.draws);
+    try std.testing.expectEqual(@as(usize, 3 + 2 + 3 + 3), stats.quads);
+    try std.testing.expectEqual(@as(usize, 3 * @sizeOf(gpu.SpriteInstance)), stats.instance_upload_bytes);
+    try std.testing.expectEqual(@as(usize, 8 * @sizeOf(gpu.ParticleInstance)), stats.particle_upload_bytes);
+    _ = try drawer.render(other, .{ .clear = particle_clear, .layers = &.{.{ .world = world[0..count] }} });
+    try other.readRgba(&b);
+    var differing: usize = 0;
+    for (a, b) |x, y| {
+        if ((if (x > y) x - y else y - x) > 8) differing += 1;
+    }
+    try std.testing.expect(differing < 200);
+
+    // An empty layer draws nothing; validation matches spriteLayer().
+    layer.instances = &.{};
+    const empty = try drawer.render(target, .{ .layers = &.{.{ .particles = layer }} });
+    try std.testing.expectEqual(@as(usize, 0), empty.draws);
+    try std.testing.expectEqual(@as(usize, 0), empty.particle_upload_bytes);
+    var invalid = base;
+    invalid.instances = &tinted;
+    invalid.blend = .replace;
+    try std.testing.expectError(error.UnsupportedSpriteBlend, drawer.render(target, .{ .layers = &.{.{ .particles = invalid }} }));
+    invalid.blend = .premultiplied_alpha;
+    invalid.scale = std.math.nan(f32);
+    try std.testing.expectError(error.InvalidSpriteLayer, drawer.render(target, .{ .layers = &.{.{ .particles = invalid }} }));
+    invalid.scale = 1;
+    invalid.origin[0] = std.math.inf(f32);
+    try std.testing.expectError(error.InvalidSpriteLayer, drawer.render(target, .{ .layers = &.{.{ .particles = invalid }} }));
+    invalid.origin[0] = 0;
+    invalid.sheet.texture = try drawer.loadRgba(&.{ 255, 255, 255, 255 }, 1, 1, 4);
+    defer drawer.releaseTexture(invalid.sheet.texture);
+    try std.testing.expectError(error.InvalidSpriteSheet, drawer.render(target, .{ .layers = &.{.{ .particles = invalid }} }));
+}
+
+test "particle layer allocates nothing per warm frame and leaves sprite residency alone" {
+    sdl.SDL_GetMemoryFunctions(&Memory.original_malloc, &Memory.original_calloc, &Memory.original_realloc, &Memory.original_free);
+    try std.testing.expect(sdl.SDL_SetMemoryFunctions(Memory.malloc, Memory.calloc, Memory.realloc, Memory.original_free));
+    defer _ = sdl.SDL_SetMemoryFunctions(Memory.original_malloc, Memory.original_calloc, Memory.original_realloc, Memory.original_free);
+    sdl.SDL_SetMainReady();
+    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen", sdl.SDL_HINT_OVERRIDE));
+    try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
+    defer sdl.SDL_Quit();
+    var device = gpu.Device.init() catch return error.SkipZigTest;
+    defer device.deinit();
+
+    var counter = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var drawer = try gpu.Drawer.init(counter.allocator(), device, .{ .max_quads = 4 });
+    defer drawer.deinit();
+    const fixture: SheetFixture = .{};
+    const sheet = try drawer.loadSpriteSheet(fixture, &SheetFixture.pngs, .{});
+    defer drawer.releaseSpriteSheet(sheet);
+    var target = try gpu.Offscreen.init(device, 96, 96);
+    defer target.deinit();
+
+    var crowd: [24]gpu.ParticleInstance = undefined;
+    var additive: [8]gpu.ParticleInstance = undefined;
+    const fill = struct {
+        fn run(list: []gpu.ParticleInstance, frame: usize) void {
+            for (list, 0..) |*p, i| {
+                const t: f32 = @floatFromInt(frame + i * 3);
+                p.* = .{
+                    .x = 48 + 30 * @cos(t * 0.1),
+                    .y = 48 + 30 * @sin(t * 0.13),
+                    .scale = 0.5 + @as(f32, @floatFromInt(i % 3)) * 0.25,
+                    .rotation = t * 0.2,
+                    .region = @intCast(i % sheet_regions.len),
+                    .tint = tintOf(255, @intCast(i * 9 % 256), 128, @intCast(255 - i * 7 % 200)),
+                };
+            }
+        }
+    }.run;
+    fill(&crowd, 0);
+    fill(&additive, 0);
+    const sprites: gpu.SpriteLayer = .{ .sheet = sheet, .instances = &sheet_instances, .filter = .point, .revision = 1 };
+    var frame: gpu.Frame = .{ .layers = &.{
+        .{ .sprites = sprites },
+        .{ .particles = .{ .sheet = sheet, .instances = &crowd, .filter = .point } },
+        .{ .particles = .{ .sheet = sheet, .instances = &additive, .filter = .point, .blend = .additive } },
+    } };
+    try drawer.warm(.{ .target = target, .frame = frame });
+    const allocated = counter.allocated_bytes;
+    const sdl_calls = Memory.calls.load(.monotonic);
+    const particle_bytes = (crowd.len + additive.len) * @sizeOf(gpu.ParticleInstance);
+
+    // The sprite layer's revision lets each slot skip it after three frames; particles restage every frame.
+    for (0..64) |i| {
+        fill(&crowd, i);
+        fill(&additive, i + 100);
+        frame.layers = &.{
+            .{ .sprites = sprites },
+            .{ .particles = .{ .sheet = sheet, .instances = &crowd, .filter = .point } },
+            .{ .particles = .{ .sheet = sheet, .instances = &additive, .filter = .point, .blend = .additive } },
+        };
+        const stats = try drawer.render(target, frame);
+        try std.testing.expectEqual(@as(usize, 3), stats.draws);
+        try std.testing.expectEqual(particle_bytes, stats.particle_upload_bytes);
+        if (i >= 3) try std.testing.expectEqual(@as(usize, 0), stats.instance_upload_bytes);
+    }
+    try drawer.wait();
+    try std.testing.expectEqual(allocated, counter.allocated_bytes);
+    try std.testing.expectEqual(sdl_calls, Memory.calls.load(.monotonic));
+}

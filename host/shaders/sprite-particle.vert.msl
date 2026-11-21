@@ -1,0 +1,276 @@
+// GabKit source SHA-256: 41eb5c1b05ec64bb0537f0fd164dc30b6c64c1f510f03df969832efdeaa56200
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+#pragma clang diagnostic ignored "-Wmissing-braces"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+template<typename T, size_t Num>
+struct spvUnsafeArray
+{
+    T elements[Num ? Num : 1];
+    
+    thread T& operator [] (size_t pos) thread
+    {
+        return elements[pos];
+    }
+    constexpr const thread T& operator [] (size_t pos) const thread
+    {
+        return elements[pos];
+    }
+    
+    device T& operator [] (size_t pos) device
+    {
+        return elements[pos];
+    }
+    constexpr const device T& operator [] (size_t pos) const device
+    {
+        return elements[pos];
+    }
+    
+    constexpr const constant T& operator [] (size_t pos) const constant
+    {
+        return elements[pos];
+    }
+    
+    threadgroup T& operator [] (size_t pos) threadgroup
+    {
+        return elements[pos];
+    }
+    constexpr const threadgroup T& operator [] (size_t pos) const threadgroup
+    {
+        return elements[pos];
+    }
+};
+
+template<typename T>
+[[clang::optnone]] T spvFMul(T l, T r)
+{
+    return fma(l, r, T(0));
+}
+
+template<typename T, int Cols, int Rows>
+[[clang::optnone]] vec<T, Cols> spvFMulVectorMatrix(vec<T, Rows> v, matrix<T, Cols, Rows> m)
+{
+    vec<T, Cols> res = vec<T, Cols>(0);
+    for (uint i = Rows; i > 0; --i)
+    {
+        vec<T, Cols> tmp(0);
+        for (uint j = 0; j < Cols; ++j)
+        {
+            tmp[j] = m[j][i - 1];
+        }
+        res = fma(tmp, vec<T, Cols>(v[i - 1]), res);
+    }
+    return res;
+}
+
+template<typename T, int Cols, int Rows>
+[[clang::optnone]] vec<T, Rows> spvFMulMatrixVector(matrix<T, Cols, Rows> m, vec<T, Cols> v)
+{
+    vec<T, Rows> res = vec<T, Rows>(0);
+    for (uint i = Cols; i > 0; --i)
+    {
+        res = fma(m[i - 1], vec<T, Rows>(v[i - 1]), res);
+    }
+    return res;
+}
+
+template<typename T, int LCols, int LRows, int RCols, int RRows>
+[[clang::optnone]] matrix<T, RCols, LRows> spvFMulMatrixMatrix(matrix<T, LCols, LRows> l, matrix<T, RCols, RRows> r)
+{
+    static_assert(LCols == RRows, "column-row configuration mismatch");
+    matrix<T, RCols, LRows> res;
+    for (uint i = 0; i < RCols; i++)
+    {
+        vec<T, LRows> tmp(0);
+        for (uint j = 0; j < LCols; j++)
+        {
+            tmp = fma(vec<T, LRows>(r[i][j]), l[j], tmp);
+        }
+        res[i] = tmp;
+    }
+    return res;
+}
+
+template<typename T>
+[[clang::optnone]] T spvFAdd(T l, T r)
+{
+    return fma(T(1), l, r);
+}
+
+template<typename T>
+[[clang::optnone]] T spvFSub(T l, T r)
+{
+    return fma(T(-1), r, l);
+}
+
+struct Layer
+{
+    float4 view;
+    float4 sheet;
+    float4 tint;
+    float4 flashColor;
+    uint4 counts;
+};
+
+struct Instances
+{
+    uint instances[1];
+};
+
+struct Regions
+{
+    uint regions[1];
+};
+
+constant spvUnsafeArray<uint, 6> _79 = spvUnsafeArray<uint, 6>({ 0u, 2u, 1u, 2u, 3u, 1u });
+
+struct main0_out
+{
+    float2 texcoord [[user(locn0)]];
+    float4 color [[user(locn1)]];
+    float4 mode [[user(locn2)]];
+    float4 flash [[user(locn3)]];
+    float4 gl_Position [[position]];
+};
+
+static inline __attribute__((always_inline))
+float2 snapEdges(thread const float& origin, thread const float& size)
+{
+    float extent = abs(size);
+    float low = floor((origin + ((size - extent) * 0.5)) + 0.5);
+    float2 _32;
+    if (size < 0.0)
+    {
+        _32 = float2(low + extent, low);
+    }
+    else
+    {
+        _32 = float2(low, low + extent);
+    }
+    return _32;
+}
+
+vertex main0_out main0(constant Layer& _62 [[buffer(0)]], const device Regions& _159 [[buffer(1)]], const device Instances& _90 [[buffer(2)]], uint gl_VertexIndex [[vertex_id]])
+{
+    main0_out out = {};
+    uint vertex0 = uint(int(gl_VertexIndex));
+    uint at = (_62.counts.x + (vertex0 / 6u)) * 8u;
+    uint corner = _79[vertex0 % 6u];
+    float2 anchor = float2(as_type<float>(_90.instances[at]), as_type<float>(_90.instances[at + 1u]));
+    float scale = as_type<float>(_90.instances[at + 2u]);
+    float rotation = as_type<float>(_90.instances[at + 3u]);
+    uint bits = _90.instances[at + 4u];
+    bool flip = (bits & 65536u) != 0u;
+    float4 instanceTint = unpack_unorm4x8_to_float(_90.instances[at + 5u]);
+    float scaleY = as_type<float>(_90.instances[at + 6u]);
+    if (scaleY == 0.0)
+    {
+        scaleY = scale;
+    }
+    uint r = min((bits & 65535u), (_62.counts.y - 1u)) * 7u;
+    uint w0 = _159.regions[r];
+    uint w1 = _159.regions[r + 1u];
+    uint w2 = _159.regions[r + 2u];
+    uint w3 = _159.regions[r + 3u];
+    float2 src = float2(float(w0 >> uint(16)), float(w1 & 65535u));
+    float2 size = float2(float(w1 >> uint(16)), float(w2 & 65535u));
+    float2 trim = float2(float(w2 >> uint(16)), float(w3 & 65535u));
+    float2 pivot = float2(as_type<float>(_159.regions[r + 5u]), as_type<float>(_159.regions[r + 6u]));
+    float2 offset = spvFSub(trim, pivot);
+    float _220;
+    if (flip)
+    {
+        _220 = spvFSub(-offset.x, size.x);
+    }
+    else
+    {
+        _220 = offset.x;
+    }
+    offset.x = _220;
+    float2 k = float2(scale, scaleY) * _62.sheet.x;
+    float2 at_pixel = spvFAdd(_62.view.zw, anchor * _62.sheet.x);
+    uint ix = corner & 1u;
+    uint iy = corner >> uint(1);
+    float2 pixel;
+    if (rotation == 0.0)
+    {
+        float2 low = spvFAdd(at_pixel, spvFMul(offset, k));
+        float2 extent = spvFMul(size, k);
+        float2 _277;
+        if (_62.counts.w != 0u)
+        {
+            float param = low.x;
+            float param_1 = extent.x;
+            _277 = snapEdges(param, param_1);
+        }
+        else
+        {
+            _277 = float2(low.x, low.x + extent.x);
+        }
+        float2 xs = _277;
+        float2 _301;
+        if (_62.counts.w != 0u)
+        {
+            float param_2 = low.y;
+            float param_3 = extent.y;
+            _301 = snapEdges(param_2, param_3);
+        }
+        else
+        {
+            _301 = float2(low.y, low.y + extent.y);
+        }
+        float2 ys = _301;
+        pixel = float2(xs[ix], ys[iy]);
+    }
+    else
+    {
+        if (_62.counts.w != 0u)
+        {
+            at_pixel = floor(spvFAdd(at_pixel, float2(0.5)));
+        }
+        float2 local = (offset + (float2(float(ix), float(iy)) * size)) * k;
+        float c = cos(rotation);
+        float s = sin(rotation);
+        pixel = at_pixel + float2((local.x * c) - (local.y * s), (local.x * s) + (local.y * c));
+    }
+    float2 _380;
+    if (flip)
+    {
+        _380 = float2(src.x + size.x, src.x);
+    }
+    else
+    {
+        _380 = float2(src.x, src.x + size.x);
+    }
+    float2 u = _380;
+    float2 v = float2(src.y, src.y + size.y);
+    out.texcoord = float2(u[ix], v[iy]) * _62.sheet.yz;
+    bool _425 = _62.counts.z == 0u;
+    bool _432;
+    if (!_425)
+    {
+        _432 = _62.counts.z == 3u;
+    }
+    else
+    {
+        _432 = _425;
+    }
+    if (_432)
+    {
+        float _436 = instanceTint.w;
+        float4 _438 = instanceTint;
+        float3 _440 = _438.xyz * _436;
+        instanceTint.x = _440.x;
+        instanceTint.y = _440.y;
+        instanceTint.z = _440.z;
+    }
+    out.color = _62.tint * instanceTint;
+    out.mode = float4(float(_62.counts.z), 0.0, 0.0, float(w0 & 65535u));
+    out.flash = float4(0.0);
+    out.gl_Position = float4((pixel * _62.view.xy) + float2(-1.0, 1.0), 0.0, 1.0);
+    return out;
+}
