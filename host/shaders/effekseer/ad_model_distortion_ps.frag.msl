@@ -1,0 +1,321 @@
+// GabKit source SHA-256: be95cf28d2efcdc70965fbbe7aeb186d979a0df0431d08796ea6b11bf69504b6
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct PS_Input
+{
+    float4 PosVS;
+    float4 UV_Others;
+    float4 ProjBinormal;
+    float4 ProjTangent;
+    float4 PosP;
+    float4 Color;
+    float4 Alpha_Dist_UV;
+    float4 Blend_Alpha_Dist_UV;
+    float4 Blend_FBNextIndex_UV;
+};
+
+struct AdvancedParameter
+{
+    float2 AlphaUV;
+    float2 UVDistortionUV;
+    float2 BlendUV;
+    float2 BlendAlphaUV;
+    float2 BlendUVDistortionUV;
+    float2 FlipbookNextIndexUV;
+    float FlipbookRate;
+    float AlphaThreshold;
+};
+
+struct PS_ConstantBuffer
+{
+    float4 g_scale;
+    float4 mUVInversedBack;
+    float4 fFlipbookParameter;
+    float4 fUVDistortionParameter;
+    float4 fBlendTextureParameter;
+    float4 softParticleParam;
+    float4 reconstructionParam1;
+    float4 reconstructionParam2;
+};
+
+struct main0_out
+{
+    float4 _entryPointOutput [[color(0)]];
+};
+
+struct main0_in
+{
+    float4 Input_UV_Others [[user(locn0), centroid_perspective]];
+    float4 Input_ProjBinormal [[user(locn1)]];
+    float4 Input_ProjTangent [[user(locn2)]];
+    float4 Input_PosP [[user(locn3)]];
+    float4 Input_Color [[user(locn4), centroid_perspective]];
+    float4 Input_Alpha_Dist_UV [[user(locn5)]];
+    float4 Input_Blend_Alpha_Dist_UV [[user(locn6)]];
+    float4 Input_Blend_FBNextIndex_UV [[user(locn7)]];
+};
+
+static inline __attribute__((always_inline))
+AdvancedParameter DisolveAdvancedParameter(thread const PS_Input& psinput)
+{
+    AdvancedParameter ret;
+    ret.AlphaUV = psinput.Alpha_Dist_UV.xy;
+    ret.UVDistortionUV = psinput.Alpha_Dist_UV.zw;
+    ret.BlendUV = psinput.Blend_FBNextIndex_UV.xy;
+    ret.BlendAlphaUV = psinput.Blend_Alpha_Dist_UV.xy;
+    ret.BlendUVDistortionUV = psinput.Blend_Alpha_Dist_UV.zw;
+    ret.FlipbookNextIndexUV = psinput.Blend_FBNextIndex_UV.zw;
+    ret.FlipbookRate = psinput.UV_Others.z;
+    ret.AlphaThreshold = psinput.UV_Others.w;
+    return ret;
+}
+
+static inline __attribute__((always_inline))
+float3 PositivePow(thread const float3& base, thread const float3& power)
+{
+    return powr(fast::max(abs(base), float3(1.1920928955078125e-07)), power);
+}
+
+static inline __attribute__((always_inline))
+float3 LinearToSRGB(thread const float3& c)
+{
+    float3 param = c;
+    float3 param_1 = float3(0.4166666567325592041015625);
+    float3 param_2 = param;
+    float3 param_3 = param_1;
+    return fast::max((PositivePow(param_2, param_3) * 1.05499994754791259765625) - float3(0.054999999701976776123046875), float3(0.0));
+}
+
+static inline __attribute__((always_inline))
+float4 LinearToSRGB(thread const float4& c)
+{
+    float3 param = c.xyz;
+    float3 param_1 = param;
+    return float4(LinearToSRGB(param_1), c.w);
+}
+
+static inline __attribute__((always_inline))
+float4 ConvertFromSRGBTexture(thread const float4& c, thread const bool& isValid)
+{
+    if (!isValid)
+    {
+        return c;
+    }
+    float4 param = c;
+    float4 param_1 = param;
+    return LinearToSRGB(param_1);
+}
+
+static inline __attribute__((always_inline))
+float2 UVDistortionOffset(thread const float2& uv, thread const float2& uvInversed, thread const bool& convertFromSRGB, texture2d<float> SPIRV_Cross_Combinedts, sampler SPIRV_Cross_CombinedtsSmplr)
+{
+    float4 sampledColor = SPIRV_Cross_Combinedts.sample(SPIRV_Cross_CombinedtsSmplr, uv);
+    if (convertFromSRGB)
+    {
+        float4 param = sampledColor;
+        bool param_1 = convertFromSRGB;
+        float4 param_2 = param;
+        bool param_3 = param_1;
+        sampledColor = ConvertFromSRGBTexture(param_2, param_3);
+    }
+    float2 UVOffset = (sampledColor.xy * 2.0) - float2(1.0);
+    UVOffset.y *= (-1.0);
+    UVOffset.y = uvInversed.x + (uvInversed.y * UVOffset.y);
+    return UVOffset;
+}
+
+static inline __attribute__((always_inline))
+void ApplyFlipbook(thread float4& dst, thread const float4& flipbookParameter, thread const float4& vcolor, thread const float2& nextUV, thread const float& flipbookRate, thread const bool& convertFromSRGB, texture2d<float> SPIRV_Cross_Combinedts, sampler SPIRV_Cross_CombinedtsSmplr)
+{
+    if (flipbookParameter.x > 0.0)
+    {
+        float4 sampledColor = SPIRV_Cross_Combinedts.sample(SPIRV_Cross_CombinedtsSmplr, nextUV);
+        if (convertFromSRGB)
+        {
+            float4 param = sampledColor;
+            bool param_1 = convertFromSRGB;
+            float4 param_2 = param;
+            bool param_3 = param_1;
+            sampledColor = ConvertFromSRGBTexture(param_2, param_3);
+        }
+        float4 NextPixelColor = sampledColor * vcolor;
+        if (flipbookParameter.y == 1.0)
+        {
+            dst = mix(dst, NextPixelColor, float4(flipbookRate));
+        }
+    }
+}
+
+static inline __attribute__((always_inline))
+void ApplyTextureBlending(thread float4& dstColor, thread const float4& blendColor, thread const float& blendType)
+{
+    if (blendType == 0.0)
+    {
+        float4 _RESERVED_IDENTIFIER_FIXUP_169 = dstColor;
+        float3 _RESERVED_IDENTIFIER_FIXUP_172 = (blendColor.xyz * blendColor.w) + (_RESERVED_IDENTIFIER_FIXUP_169.xyz * (1.0 - blendColor.w));
+        dstColor.x = _RESERVED_IDENTIFIER_FIXUP_172.x;
+        dstColor.y = _RESERVED_IDENTIFIER_FIXUP_172.y;
+        dstColor.z = _RESERVED_IDENTIFIER_FIXUP_172.z;
+    }
+    else
+    {
+        if (blendType == 1.0)
+        {
+            float4 _RESERVED_IDENTIFIER_FIXUP_187 = dstColor;
+            float3 _RESERVED_IDENTIFIER_FIXUP_189 = _RESERVED_IDENTIFIER_FIXUP_187.xyz + (blendColor.xyz * blendColor.w);
+            dstColor.x = _RESERVED_IDENTIFIER_FIXUP_189.x;
+            dstColor.y = _RESERVED_IDENTIFIER_FIXUP_189.y;
+            dstColor.z = _RESERVED_IDENTIFIER_FIXUP_189.z;
+        }
+        else
+        {
+            if (blendType == 2.0)
+            {
+                float4 _RESERVED_IDENTIFIER_FIXUP_204 = dstColor;
+                float3 _RESERVED_IDENTIFIER_FIXUP_206 = _RESERVED_IDENTIFIER_FIXUP_204.xyz - (blendColor.xyz * blendColor.w);
+                dstColor.x = _RESERVED_IDENTIFIER_FIXUP_206.x;
+                dstColor.y = _RESERVED_IDENTIFIER_FIXUP_206.y;
+                dstColor.z = _RESERVED_IDENTIFIER_FIXUP_206.z;
+            }
+            else
+            {
+                if (blendType == 3.0)
+                {
+                    float4 _RESERVED_IDENTIFIER_FIXUP_221 = dstColor;
+                    float3 _RESERVED_IDENTIFIER_FIXUP_223 = _RESERVED_IDENTIFIER_FIXUP_221.xyz * (blendColor.xyz * blendColor.w);
+                    dstColor.x = _RESERVED_IDENTIFIER_FIXUP_223.x;
+                    dstColor.y = _RESERVED_IDENTIFIER_FIXUP_223.y;
+                    dstColor.z = _RESERVED_IDENTIFIER_FIXUP_223.z;
+                }
+            }
+        }
+    }
+}
+
+static inline __attribute__((always_inline))
+float SoftParticle(thread const float& backgroundZ, thread const float& meshZ, thread const float4& softparticleParam, thread const float4& reconstruct1, thread const float4& reconstruct2)
+{
+    float distanceFar = softparticleParam.x;
+    float distanceNear = softparticleParam.y;
+    float distanceNearOffset = softparticleParam.z;
+    float2 rescale = reconstruct1.xy;
+    float4 params = reconstruct2;
+    float2 zs = float2((backgroundZ * rescale.x) + rescale.y, meshZ);
+    float2 depth = ((zs * params.w) - float2(params.y)) / (float2(params.x) - (zs * params.z));
+    float dir = sign(depth.x);
+    depth *= dir;
+    float alphaFar = (depth.x - depth.y) / distanceFar;
+    float alphaNear = (depth.y - distanceNearOffset) / distanceNear;
+    return fast::min(fast::max(fast::min(alphaFar, alphaNear), 0.0), 1.0);
+}
+
+static inline __attribute__((always_inline))
+float4 _main(thread const PS_Input& Input, constant PS_ConstantBuffer& _RESERVED_IDENTIFIER_FIXUP_393, texture2d<float> Sampler_sampler_uvDistortionTex, sampler Sampler_sampler_uvDistortionTexSmplr, texture2d<float> Sampler_sampler_colorTex, sampler Sampler_sampler_colorTexSmplr, texture2d<float> Sampler_sampler_alphaTex, sampler Sampler_sampler_alphaTexSmplr, texture2d<float> Sampler_sampler_blendUVDistortionTex, sampler Sampler_sampler_blendUVDistortionTexSmplr, texture2d<float> Sampler_sampler_blendTex, sampler Sampler_sampler_blendTexSmplr, texture2d<float> Sampler_sampler_blendAlphaTex, sampler Sampler_sampler_blendAlphaTexSmplr, texture2d<float> Sampler_sampler_backTex, sampler Sampler_sampler_backTexSmplr, texture2d<float> Sampler_sampler_depthTex, sampler Sampler_sampler_depthTexSmplr)
+{
+    PS_Input param = Input;
+    PS_Input param_1 = param;
+    AdvancedParameter advancedParam = DisolveAdvancedParameter(param_1);
+    float2 param_1_1 = advancedParam.UVDistortionUV;
+    float2 param_2 = _RESERVED_IDENTIFIER_FIXUP_393.fUVDistortionParameter.zw;
+    bool param_3 = false;
+    float2 param_4 = param_1_1;
+    float2 param_5 = param_2;
+    bool param_6 = param_3;
+    float2 UVOffset = UVDistortionOffset(param_4, param_5, param_6, Sampler_sampler_uvDistortionTex, Sampler_sampler_uvDistortionTexSmplr);
+    UVOffset *= _RESERVED_IDENTIFIER_FIXUP_393.fUVDistortionParameter.x;
+    float4 Output = Sampler_sampler_colorTex.sample(Sampler_sampler_colorTexSmplr, (Input.UV_Others.xy + UVOffset));
+    Output.w *= Input.Color.w;
+    float4 param_4_1 = Output;
+    float param_5_1 = advancedParam.FlipbookRate;
+    bool param_6_1 = false;
+    float4 param_7 = param_4_1;
+    float4 param_8 = _RESERVED_IDENTIFIER_FIXUP_393.fFlipbookParameter;
+    float4 param_9 = Input.Color;
+    float2 param_10 = advancedParam.FlipbookNextIndexUV + UVOffset;
+    float param_11 = param_5_1;
+    bool param_12 = param_6_1;
+    ApplyFlipbook(param_7, param_8, param_9, param_10, param_11, param_12, Sampler_sampler_colorTex, Sampler_sampler_colorTexSmplr);
+    param_4_1 = param_7;
+    Output = param_4_1;
+    float4 AlphaTexColor = Sampler_sampler_alphaTex.sample(Sampler_sampler_alphaTexSmplr, (advancedParam.AlphaUV + UVOffset));
+    Output.w *= (AlphaTexColor.x * AlphaTexColor.w);
+    float2 param_7_1 = advancedParam.BlendUVDistortionUV;
+    float2 param_8_1 = _RESERVED_IDENTIFIER_FIXUP_393.fUVDistortionParameter.zw;
+    bool param_9_1 = false;
+    float2 param_13 = param_7_1;
+    float2 param_14 = param_8_1;
+    bool param_15 = param_9_1;
+    float2 BlendUVOffset = UVDistortionOffset(param_13, param_14, param_15, Sampler_sampler_blendUVDistortionTex, Sampler_sampler_blendUVDistortionTexSmplr);
+    BlendUVOffset *= _RESERVED_IDENTIFIER_FIXUP_393.fUVDistortionParameter.y;
+    float4 BlendTextureColor = Sampler_sampler_blendTex.sample(Sampler_sampler_blendTexSmplr, (advancedParam.BlendUV + BlendUVOffset));
+    float4 BlendAlphaTextureColor = Sampler_sampler_blendAlphaTex.sample(Sampler_sampler_blendAlphaTexSmplr, (advancedParam.BlendAlphaUV + BlendUVOffset));
+    BlendTextureColor.w *= (BlendAlphaTextureColor.x * BlendAlphaTextureColor.w);
+    float4 param_10_1 = Output;
+    float4 param_16 = param_10_1;
+    float4 param_17 = BlendTextureColor;
+    float param_18 = _RESERVED_IDENTIFIER_FIXUP_393.fBlendTextureParameter.x;
+    ApplyTextureBlending(param_16, param_17, param_18);
+    param_10_1 = param_16;
+    Output = param_10_1;
+    if (Output.w <= fast::max(0.0, advancedParam.AlphaThreshold))
+    {
+        discard_fragment();
+    }
+    float2 pos = Input.PosP.xy / float2(Input.PosP.w);
+    float2 posR = Input.ProjTangent.xy / float2(Input.ProjTangent.w);
+    float2 posU = Input.ProjBinormal.xy / float2(Input.ProjBinormal.w);
+    float xscale = (((Output.x * 2.0) - 1.0) * Input.Color.x) * _RESERVED_IDENTIFIER_FIXUP_393.g_scale.x;
+    float yscale = (((Output.y * 2.0) - 1.0) * Input.Color.y) * _RESERVED_IDENTIFIER_FIXUP_393.g_scale.x;
+    float2 uv = (pos + ((posR - pos) * xscale)) + ((posU - pos) * yscale);
+    uv.x = (uv.x + 1.0) * 0.5;
+    uv.y = 1.0 - ((uv.y + 1.0) * 0.5);
+    uv.y = _RESERVED_IDENTIFIER_FIXUP_393.mUVInversedBack.x + (_RESERVED_IDENTIFIER_FIXUP_393.mUVInversedBack.y * uv.y);
+    float3 color = Sampler_sampler_backTex.sample(Sampler_sampler_backTexSmplr, uv).xyz;
+    Output.x = color.x;
+    Output.y = color.y;
+    Output.z = color.z;
+    float4 screenPos = Input.PosP / float4(Input.PosP.w);
+    float2 screenUV = (screenPos.xy + float2(1.0)) / float2(2.0);
+    screenUV.y = 1.0 - screenUV.y;
+    if (_RESERVED_IDENTIFIER_FIXUP_393.softParticleParam.w != 0.0)
+    {
+        float backgroundZ = Sampler_sampler_depthTex.sample(Sampler_sampler_depthTexSmplr, screenUV).x;
+        float param_11_1 = backgroundZ;
+        float param_12_1 = screenPos.z;
+        float4 param_13_1 = _RESERVED_IDENTIFIER_FIXUP_393.softParticleParam;
+        float4 param_14_1 = _RESERVED_IDENTIFIER_FIXUP_393.reconstructionParam1;
+        float4 param_15_1 = _RESERVED_IDENTIFIER_FIXUP_393.reconstructionParam2;
+        float param_19 = param_11_1;
+        float param_20 = param_12_1;
+        float4 param_21 = param_13_1;
+        float4 param_22 = param_14_1;
+        float4 param_23 = param_15_1;
+        Output.w *= SoftParticle(param_19, param_20, param_21, param_22, param_23);
+    }
+    return Output;
+}
+
+fragment main0_out main0(main0_in in [[stage_in]], constant PS_ConstantBuffer& _RESERVED_IDENTIFIER_FIXUP_393 [[buffer(1)]], texture2d<float> Sampler_sampler_colorTex [[texture(0)]], texture2d<float> Sampler_sampler_backTex [[texture(1)]], texture2d<float> Sampler_sampler_alphaTex [[texture(2)]], texture2d<float> Sampler_sampler_uvDistortionTex [[texture(3)]], texture2d<float> Sampler_sampler_blendTex [[texture(4)]], texture2d<float> Sampler_sampler_blendAlphaTex [[texture(5)]], texture2d<float> Sampler_sampler_blendUVDistortionTex [[texture(6)]], texture2d<float> Sampler_sampler_depthTex [[texture(7)]], sampler Sampler_sampler_colorTexSmplr [[sampler(0)]], sampler Sampler_sampler_backTexSmplr [[sampler(1)]], sampler Sampler_sampler_alphaTexSmplr [[sampler(2)]], sampler Sampler_sampler_uvDistortionTexSmplr [[sampler(3)]], sampler Sampler_sampler_blendTexSmplr [[sampler(4)]], sampler Sampler_sampler_blendAlphaTexSmplr [[sampler(5)]], sampler Sampler_sampler_blendUVDistortionTexSmplr [[sampler(6)]], sampler Sampler_sampler_depthTexSmplr [[sampler(7)]], float4 gl_FragCoord [[position]])
+{
+    main0_out out = {};
+    PS_Input Input;
+    Input.PosVS = gl_FragCoord;
+    Input.UV_Others = in.Input_UV_Others;
+    Input.ProjBinormal = in.Input_ProjBinormal;
+    Input.ProjTangent = in.Input_ProjTangent;
+    Input.PosP = in.Input_PosP;
+    Input.Color = in.Input_Color;
+    Input.Alpha_Dist_UV = in.Input_Alpha_Dist_UV;
+    Input.Blend_Alpha_Dist_UV = in.Input_Blend_Alpha_Dist_UV;
+    Input.Blend_FBNextIndex_UV = in.Input_Blend_FBNextIndex_UV;
+    PS_Input param = Input;
+    float4 _782 = _main(param, _RESERVED_IDENTIFIER_FIXUP_393, Sampler_sampler_uvDistortionTex, Sampler_sampler_uvDistortionTexSmplr, Sampler_sampler_colorTex, Sampler_sampler_colorTexSmplr, Sampler_sampler_alphaTex, Sampler_sampler_alphaTexSmplr, Sampler_sampler_blendUVDistortionTex, Sampler_sampler_blendUVDistortionTexSmplr, Sampler_sampler_blendTex, Sampler_sampler_blendTexSmplr, Sampler_sampler_blendAlphaTex, Sampler_sampler_blendAlphaTexSmplr, Sampler_sampler_backTex, Sampler_sampler_backTexSmplr, Sampler_sampler_depthTex, Sampler_sampler_depthTexSmplr);
+    float4 _RESERVED_IDENTIFIER_FIXUP_706 = _782;
+    out._entryPointOutput = _RESERVED_IDENTIFIER_FIXUP_706;
+    return out;
+}

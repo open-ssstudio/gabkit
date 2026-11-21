@@ -1,0 +1,635 @@
+// GabKit source SHA-256: f6bae66936c95aa9530e808cae3233b8dd1245f74fe3d02e4b524b7531a623eb
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+#pragma clang diagnostic ignored "-Wmissing-braces"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+template<typename T, size_t Num>
+struct spvUnsafeArray
+{
+    T elements[Num ? Num : 1];
+    
+    thread T& operator [] (size_t pos) thread
+    {
+        return elements[pos];
+    }
+    constexpr const thread T& operator [] (size_t pos) const thread
+    {
+        return elements[pos];
+    }
+    
+    device T& operator [] (size_t pos) device
+    {
+        return elements[pos];
+    }
+    constexpr const device T& operator [] (size_t pos) const device
+    {
+        return elements[pos];
+    }
+    
+    constexpr const constant T& operator [] (size_t pos) const constant
+    {
+        return elements[pos];
+    }
+    
+    threadgroup T& operator [] (size_t pos) threadgroup
+    {
+        return elements[pos];
+    }
+    constexpr const threadgroup T& operator [] (size_t pos) const threadgroup
+    {
+        return elements[pos];
+    }
+};
+
+struct EmitterData
+{
+    uint FlagBits;
+    uint Seed;
+    uint ParticleHead;
+    uint ParticleSize;
+    uint TrailHead;
+    uint TrailSize;
+    uint TrailPhase;
+    uint NextEmitCount;
+    uint TotalEmitCount;
+    uint EmitPointCount;
+    float TimeCount;
+    float TimeStopped;
+    uint Reserved0;
+    uint Reserved1;
+    float DeltaTime;
+    uint Color;
+    float3x4 Transform;
+};
+
+struct cb2
+{
+    EmitterData emitter;
+};
+
+struct ParticleData
+{
+    uint FlagBits;
+    uint Seed;
+    float LifeAge;
+    uint InheritColor;
+    uint Color;
+    uint Direction;
+    uint2 Velocity;
+    float4x3 Transform;
+};
+
+struct ParticleData_1
+{
+    uint FlagBits;
+    uint Seed;
+    float LifeAge;
+    uint InheritColor;
+    uint Color;
+    uint Direction;
+    uint2 Velocity;
+    float3x4 Transform;
+};
+
+struct Particles
+{
+    ParticleData_1 _data[1];
+};
+
+struct ParameterData
+{
+    int EmitCount;
+    int EmitPerFrame;
+    float EmitOffset;
+    uint Padding0;
+    float2 LifeTime;
+    uint EmitShapeType;
+    uint EmitRotationApplied;
+    float4 EmitShapeData[2];
+    packed_float3 Direction;
+    float Spread;
+    float2 InitialSpeed;
+    float2 Damping;
+    float4 AngularOffset[2];
+    float4 AngularVelocity[2];
+    float4 ScaleData1[2];
+    float4 ScaleData2[2];
+    packed_float3 ScaleEasing;
+    uint ScaleFlags;
+    packed_float3 Gravity;
+    uint Padding2;
+    packed_float3 VortexCenter;
+    float VortexRotation;
+    packed_float3 VortexAxis;
+    float VortexAttraction;
+    float TurbulencePower;
+    uint TurbulenceSeed;
+    float TurbulenceScale;
+    float TurbulenceOctave;
+    uint RenderState;
+    uint ShapeType;
+    uint ShapeData;
+    float ShapeSize;
+    float Emissive;
+    float FadeIn;
+    float FadeOut;
+    uint MaterialType;
+    uint4 ColorData;
+    packed_float3 ColorEasing;
+    uint ColorFlags;
+};
+
+struct cb1
+{
+    ParameterData paramData;
+};
+
+struct TrailData
+{
+    float3 Position;
+    uint Direction;
+};
+
+struct TrailData_1
+{
+    packed_float3 Position;
+    uint Direction;
+};
+
+struct Trails
+{
+    TrailData_1 _data[1];
+};
+
+constant uint3 gl_WorkGroupSize [[maybe_unused]] = uint3(256u, 1u, 1u);
+
+struct ComputeConstants
+{
+    uint CoordinateReversed;
+    float Reserved0;
+    float Reserved1;
+    float Reserved2;
+};
+
+struct cb0
+{
+    ComputeConstants constants;
+};
+
+static inline __attribute__((always_inline))
+uint RandomUint(thread uint& seed)
+{
+    uint state = seed;
+    seed = (seed * 747796405u) + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+static inline __attribute__((always_inline))
+float RandomFloat(thread uint& seed)
+{
+    uint param = seed;
+    uint param_1 = param;
+    uint _131 = RandomUint(param_1);
+    param = param_1;
+    uint _RESERVED_IDENTIFIER_FIXUP_461 = _131;
+    seed = param;
+    return float(_RESERVED_IDENTIFIER_FIXUP_461) / 4294967296.0;
+}
+
+static inline __attribute__((always_inline))
+float RandomFloatRange(thread uint& seed, thread const float2& maxmin)
+{
+    uint param = seed;
+    uint param_1 = param;
+    float _145 = RandomFloat(param_1);
+    param = param_1;
+    float _RESERVED_IDENTIFIER_FIXUP_474 = _145;
+    seed = param;
+    return mix(maxmin.y, maxmin.x, _RESERVED_IDENTIFIER_FIXUP_474);
+}
+
+static inline __attribute__((always_inline))
+float4 RandomFloat4Range(thread uint& seed, thread const spvUnsafeArray<float4, 2>& maxmin)
+{
+    uint param = seed;
+    uint param_1 = param;
+    float _163 = RandomFloat(param_1);
+    param = param_1;
+    float _RESERVED_IDENTIFIER_FIXUP_485 = _163;
+    seed = param;
+    return mix(maxmin[1], maxmin[0], float4(_RESERVED_IDENTIFIER_FIXUP_485));
+}
+
+static inline __attribute__((always_inline))
+float3 UnpackNormalizedFloat3(thread const uint& bits)
+{
+    float3 v = float3(uint3(bits, bits >> 10u, bits >> 20u) & uint3(1023u));
+    return ((v / float3(1023.0)) * 2.0) - float3(1.0);
+}
+
+static inline __attribute__((always_inline))
+float4 UnpackFloat4(thread const uint2& bits)
+{
+    return float4(float2(as_type<half2>(uint4(bits.x, bits.x >> 16u, bits.y, bits.y >> 16u).x)).x, float2(as_type<half2>(uint4(bits.x, bits.x >> 16u, bits.y, bits.y >> 16u).y)).x, float2(as_type<half2>(uint4(bits.x, bits.x >> 16u, bits.y, bits.y >> 16u).z)).x, float2(as_type<half2>(uint4(bits.x, bits.x >> 16u, bits.y, bits.y >> 16u).w)).x);
+}
+
+static inline __attribute__((always_inline))
+uint PackNormalizedFloat3(thread const float3& v)
+{
+    uint3 i = uint3(((v + float3(1.0)) * 0.5) * 1023.0);
+    return (i.x | (i.y << 10u)) | (i.z << 20u);
+}
+
+static inline __attribute__((always_inline))
+float3 Vortex(thread const float& rotation, thread const float& attraction, thread float3& center, thread float3& axis, thread const float3& position, thread const float4x3& transform)
+{
+    center = transform[3] + center;
+    axis = fast::normalize(transform * float4(axis, 0.0));
+    float3 localPos = position - center;
+    float3 axisToPos = localPos - (axis * dot(axis, localPos));
+    float _distance = length(axisToPos);
+    if (_distance < 9.9999997473787516355514526367188e-05)
+    {
+        return float3(0.0);
+    }
+    float3 radial = fast::normalize(axisToPos);
+    float3 tangent = cross(axis, radial);
+    return (tangent * rotation) - (radial * attraction);
+}
+
+static inline __attribute__((always_inline))
+float EasingSpeed(thread const float& t, thread const float3& params)
+{
+    return ((((params.x * t) * t) * t) + ((params.y * t) * t)) + (params.z * t);
+}
+
+static inline __attribute__((always_inline))
+float4 UnpackColor(thread const uint& color32)
+{
+    return float4(float(color32 & 255u), float((color32 >> 8u) & 255u), float((color32 >> 16u) & 255u), float((color32 >> 24u) & 255u)) / float4(255.0);
+}
+
+static inline __attribute__((always_inline))
+float4 RandomColorRange(thread uint& seed, thread const uint2& maxmin)
+{
+    uint param = maxmin.y;
+    uint param_1 = maxmin.x;
+    uint param_2 = seed;
+    uint param_3 = param_2;
+    float _393 = RandomFloat(param_3);
+    param_2 = param_3;
+    float _RESERVED_IDENTIFIER_FIXUP_501 = _393;
+    seed = param_2;
+    uint param_4 = param;
+    uint param_5 = param_1;
+    return mix(UnpackColor(param_4), UnpackColor(param_5), float4(_RESERVED_IDENTIFIER_FIXUP_501));
+}
+
+static inline __attribute__((always_inline))
+float3 HSV2RGB(thread const float3& c)
+{
+    float4 k = float4(1.0, 0.666666686534881591796875, 0.3333333432674407958984375, 3.0);
+    float3 p = abs((fract(c.xxx + k.xyz) * 6.0) - k.www);
+    return mix(k.xxx, fast::clamp(p - k.xxx, float3(0.0), float3(1.0)), float3(c.y)) * c.z;
+}
+
+static inline __attribute__((always_inline))
+float4x3 TRSMatrix(thread const float3& translation, thread const float3& rotation, thread const float3& scale)
+{
+    float3 s = sin(rotation);
+    float3 c = cos(rotation);
+    float4x3 m;
+    m[0].x = scale.x * ((c.z * c.y) + ((s.z * s.x) * s.y));
+    m[1].x = scale.y * (s.z * c.x);
+    m[2].x = scale.z * ((c.z * (-s.y)) + ((s.z * s.x) * c.y));
+    m[3].x = translation.x;
+    m[0].y = scale.x * (((-s.z) * c.y) + ((c.z * s.x) * s.y));
+    m[1].y = scale.y * (c.z * c.x);
+    m[2].y = scale.z * (((-s.z) * (-s.y)) + ((c.z * s.x) * c.y));
+    m[3].y = translation.y;
+    m[0].z = scale.x * (c.x * s.y);
+    m[1].z = scale.y * (-s.x);
+    m[2].z = scale.z * (c.x * c.y);
+    m[3].z = translation.z;
+    return m;
+}
+
+static inline __attribute__((always_inline))
+uint2 PackFloat4(thread const float4& v)
+{
+    uint4 v16 = uint4(as_type<uint>(half2(float2(v.x, 0.0))), as_type<uint>(half2(float2(v.y, 0.0))), as_type<uint>(half2(float2(v.z, 0.0))), as_type<uint>(half2(float2(v.w, 0.0))));
+    return uint2(v16.x | (v16.y << 16u), v16.z | (v16.w << 16u));
+}
+
+static inline __attribute__((always_inline))
+uint PackColor(thread const float4& color)
+{
+    uint4 colori = uint4(fast::clamp(color * 255.0, float4(0.0), float4(255.0)));
+    return ((colori.x | (colori.y << 8u)) | (colori.z << 16u)) | (colori.w << 24u);
+}
+
+static inline __attribute__((always_inline))
+void _main(thread const uint3& dtid, constant cb2& _RESERVED_IDENTIFIER_FIXUP_620, device Particles& Particles_1, constant cb1& _RESERVED_IDENTIFIER_FIXUP_687, device Trails& Trails_1, texture3d<float> Sampler_NoiseSamp, sampler Sampler_NoiseSampSmplr, texture2d<float> Sampler_GradientSamp, sampler Sampler_GradientSampSmplr)
+{
+    uint particleID = _RESERVED_IDENTIFIER_FIXUP_620.emitter.ParticleHead + dtid.x;
+    ParticleData particle;
+    particle.FlagBits = Particles_1._data[particleID].FlagBits;
+    particle.Seed = Particles_1._data[particleID].Seed;
+    particle.LifeAge = Particles_1._data[particleID].LifeAge;
+    particle.InheritColor = Particles_1._data[particleID].InheritColor;
+    particle.Color = Particles_1._data[particleID].Color;
+    particle.Direction = Particles_1._data[particleID].Direction;
+    particle.Velocity = Particles_1._data[particleID].Velocity;
+    particle.Transform = transpose(Particles_1._data[particleID].Transform);
+    if ((particle.FlagBits & 1u) != 0u)
+    {
+        uint updateCount = (particle.FlagBits >> 1u) & 255u;
+        float deltaTime = _RESERVED_IDENTIFIER_FIXUP_620.emitter.DeltaTime;
+        uint seed = particle.Seed;
+        uint param = seed;
+        float2 param_1 = _RESERVED_IDENTIFIER_FIXUP_687.paramData.LifeTime;
+        uint param_2 = param;
+        float2 param_3 = param_1;
+        float _732 = RandomFloatRange(param_2, param_3);
+        param = param_2;
+        float _RESERVED_IDENTIFIER_FIXUP_694 = _732;
+        seed = param;
+        float lifeTime = _RESERVED_IDENTIFIER_FIXUP_694;
+        float lifeRatio = particle.LifeAge / lifeTime;
+        uint param_2_1 = seed;
+        float2 param_3_1 = _RESERVED_IDENTIFIER_FIXUP_687.paramData.Damping;
+        uint param_4 = param_2_1;
+        float2 param_5 = param_3_1;
+        float _753 = RandomFloatRange(param_4, param_5);
+        param_2_1 = param_4;
+        float _RESERVED_IDENTIFIER_FIXUP_708 = _753;
+        seed = param_2_1;
+        float damping = _RESERVED_IDENTIFIER_FIXUP_708 * 0.00999999977648258209228515625;
+        uint param_4_1 = seed;
+        spvUnsafeArray<float4, 2> param_5_1;
+        param_5_1[0] = _RESERVED_IDENTIFIER_FIXUP_687.paramData.AngularOffset[0];
+        param_5_1[1] = _RESERVED_IDENTIFIER_FIXUP_687.paramData.AngularOffset[1];
+        uint param_6 = param_4_1;
+        spvUnsafeArray<float4, 2> param_7 = param_5_1;
+        float4 _776 = RandomFloat4Range(param_6, param_7);
+        param_4_1 = param_6;
+        float4 _RESERVED_IDENTIFIER_FIXUP_724 = _776;
+        seed = param_4_1;
+        float4 angularOffset = _RESERVED_IDENTIFIER_FIXUP_724;
+        uint param_6_1 = seed;
+        spvUnsafeArray<float4, 2> param_7_1;
+        param_7_1[0] = _RESERVED_IDENTIFIER_FIXUP_687.paramData.AngularVelocity[0];
+        param_7_1[1] = _RESERVED_IDENTIFIER_FIXUP_687.paramData.AngularVelocity[1];
+        uint param_8 = param_6_1;
+        spvUnsafeArray<float4, 2> param_9 = param_7_1;
+        float4 _796 = RandomFloat4Range(param_8, param_9);
+        param_6_1 = param_8;
+        float4 _RESERVED_IDENTIFIER_FIXUP_738 = _796;
+        seed = param_6_1;
+        float4 angularVelocity = _RESERVED_IDENTIFIER_FIXUP_738;
+        float3 position = particle.Transform[3];
+        float3 lastPosition = position;
+        uint param_8_1 = particle.Direction;
+        uint param_10 = param_8_1;
+        float3 direction = fast::normalize(UnpackNormalizedFloat3(param_10));
+        uint2 param_9_1 = particle.Velocity;
+        uint2 param_11 = param_9_1;
+        float3 velocity = UnpackFloat4(param_11).xyz;
+        if (_RESERVED_IDENTIFIER_FIXUP_620.emitter.TrailSize > 0u)
+        {
+            uint trailID = (_RESERVED_IDENTIFIER_FIXUP_620.emitter.TrailHead + (dtid.x * _RESERVED_IDENTIFIER_FIXUP_687.paramData.ShapeData)) + _RESERVED_IDENTIFIER_FIXUP_620.emitter.TrailPhase;
+            TrailData trail;
+            trail.Position = position;
+            float3 param_10_1 = direction;
+            float3 param_12 = param_10_1;
+            trail.Direction = PackNormalizedFloat3(param_12);
+            Trails_1._data[trailID].Position = trail.Position;
+            Trails_1._data[trailID].Direction = trail.Direction;
+        }
+        particle.FlagBits &= 4294966785u;
+        particle.FlagBits |= (clamp(updateCount + 1u, 0u, 255u) << 1u);
+        particle.LifeAge += deltaTime;
+        if (particle.LifeAge >= lifeTime)
+        {
+            particle.FlagBits &= 4294967294u;
+        }
+        velocity += (float3(_RESERVED_IDENTIFIER_FIXUP_687.paramData.Gravity) * deltaTime);
+        float speed = length(velocity);
+        if (speed > 0.0)
+        {
+            float newSpeed = fast::max(0.0, speed - (damping * deltaTime));
+            velocity *= (newSpeed / speed);
+        }
+        position += (velocity * deltaTime);
+        bool _928 = _RESERVED_IDENTIFIER_FIXUP_687.paramData.VortexRotation != 0.0;
+        bool _936;
+        if (!_928)
+        {
+            _936 = _RESERVED_IDENTIFIER_FIXUP_687.paramData.VortexAttraction != 0.0;
+        }
+        else
+        {
+            _936 = _928;
+        }
+        if (_936)
+        {
+            float param_11_1 = _RESERVED_IDENTIFIER_FIXUP_687.paramData.VortexRotation;
+            float param_12_1 = _RESERVED_IDENTIFIER_FIXUP_687.paramData.VortexAttraction;
+            float3 param_13 = float3(_RESERVED_IDENTIFIER_FIXUP_687.paramData.VortexCenter);
+            float3 param_14 = float3(_RESERVED_IDENTIFIER_FIXUP_687.paramData.VortexAxis);
+            float3 param_15 = position;
+            float4x3 param_16 = transpose(_RESERVED_IDENTIFIER_FIXUP_620.emitter.Transform);
+            float param_17 = param_11_1;
+            float param_18 = param_12_1;
+            float3 param_19 = param_13;
+            float3 param_20 = param_14;
+            float3 param_21 = param_15;
+            float4x3 param_22 = param_16;
+            float3 _972 = Vortex(param_17, param_18, param_19, param_20, param_21, param_22);
+            param_13 = param_19;
+            param_14 = param_20;
+            float3 _RESERVED_IDENTIFIER_FIXUP_888 = _972;
+            position += (_RESERVED_IDENTIFIER_FIXUP_888 * deltaTime);
+        }
+        if (_RESERVED_IDENTIFIER_FIXUP_687.paramData.TurbulencePower != 0.0)
+        {
+            float4 vfTexel = Sampler_NoiseSamp.sample(Sampler_NoiseSampSmplr, ((position * _RESERVED_IDENTIFIER_FIXUP_687.paramData.TurbulenceScale) + float3(0.5)), level(0.0));
+            position += ((((vfTexel.xyz * 2.0) - float3(1.0)) * _RESERVED_IDENTIFIER_FIXUP_687.paramData.TurbulencePower) * deltaTime);
+        }
+        float3 diff = position - lastPosition;
+        if (length(diff) > 9.9999997473787516355514526367188e-05)
+        {
+            direction = fast::normalize(diff);
+        }
+        float3 rotation = angularOffset.xyz + (angularVelocity.xyz * particle.LifeAge);
+        float4 scale = float4(1.0);
+        uint scaleMode = _RESERVED_IDENTIFIER_FIXUP_687.paramData.ScaleFlags & 7u;
+        if (scaleMode == 0u)
+        {
+            uint param_17_1 = seed;
+            spvUnsafeArray<float4, 2> param_18_1;
+            param_18_1[0] = _RESERVED_IDENTIFIER_FIXUP_687.paramData.ScaleData1[0];
+            param_18_1[1] = _RESERVED_IDENTIFIER_FIXUP_687.paramData.ScaleData1[1];
+            uint param_23 = param_17_1;
+            spvUnsafeArray<float4, 2> param_24 = param_18_1;
+            float4 _1057 = RandomFloat4Range(param_23, param_24);
+            param_17_1 = param_23;
+            float4 _RESERVED_IDENTIFIER_FIXUP_971 = _1057;
+            seed = param_17_1;
+            scale = _RESERVED_IDENTIFIER_FIXUP_971;
+        }
+        else
+        {
+            if (scaleMode == 2u)
+            {
+                uint param_19_1 = seed;
+                spvUnsafeArray<float4, 2> param_20_1;
+                param_20_1[0] = _RESERVED_IDENTIFIER_FIXUP_687.paramData.ScaleData1[0];
+                param_20_1[1] = _RESERVED_IDENTIFIER_FIXUP_687.paramData.ScaleData1[1];
+                uint param_25 = param_19_1;
+                spvUnsafeArray<float4, 2> param_26 = param_20_1;
+                float4 _1080 = RandomFloat4Range(param_25, param_26);
+                param_19_1 = param_25;
+                float4 _RESERVED_IDENTIFIER_FIXUP_988 = _1080;
+                seed = param_19_1;
+                float4 scale1 = _RESERVED_IDENTIFIER_FIXUP_988;
+                uint param_21_1 = seed;
+                spvUnsafeArray<float4, 2> param_22_1;
+                param_22_1[0] = _RESERVED_IDENTIFIER_FIXUP_687.paramData.ScaleData2[0];
+                param_22_1[1] = _RESERVED_IDENTIFIER_FIXUP_687.paramData.ScaleData2[1];
+                uint param_27 = param_21_1;
+                spvUnsafeArray<float4, 2> param_28 = param_22_1;
+                float4 _1100 = RandomFloat4Range(param_27, param_28);
+                param_21_1 = param_27;
+                float4 _RESERVED_IDENTIFIER_FIXUP_1002 = _1100;
+                seed = param_21_1;
+                float4 scale2 = _RESERVED_IDENTIFIER_FIXUP_1002;
+                float param_23_1 = lifeRatio;
+                float3 param_24_1 = float3(_RESERVED_IDENTIFIER_FIXUP_687.paramData.ScaleEasing);
+                float param_29 = param_23_1;
+                float3 param_30 = param_24_1;
+                scale = mix(scale1, scale2, float4(EasingSpeed(param_29, param_30)));
+            }
+        }
+        uint colorMode = _RESERVED_IDENTIFIER_FIXUP_687.paramData.ColorFlags & 7u;
+        float4 color = float4(1.0);
+        if (colorMode == 0u)
+        {
+            uint param_25_1 = _RESERVED_IDENTIFIER_FIXUP_687.paramData.ColorData.x;
+            uint param_31 = param_25_1;
+            color = UnpackColor(param_31);
+        }
+        else
+        {
+            if (colorMode == 1u)
+            {
+                uint param_26_1 = seed;
+                uint2 param_27_1 = _RESERVED_IDENTIFIER_FIXUP_687.paramData.ColorData.xy;
+                uint param_32 = param_26_1;
+                uint2 param_33 = param_27_1;
+                float4 _1153 = RandomColorRange(param_32, param_33);
+                param_26_1 = param_32;
+                float4 _RESERVED_IDENTIFIER_FIXUP_1041 = _1153;
+                seed = param_26_1;
+                color = _RESERVED_IDENTIFIER_FIXUP_1041;
+            }
+            else
+            {
+                if (colorMode == 2u)
+                {
+                    uint param_28_1 = seed;
+                    uint2 param_29_1 = _RESERVED_IDENTIFIER_FIXUP_687.paramData.ColorData.xy;
+                    uint param_34 = param_28_1;
+                    uint2 param_35 = param_29_1;
+                    float4 _1173 = RandomColorRange(param_34, param_35);
+                    param_28_1 = param_34;
+                    float4 _RESERVED_IDENTIFIER_FIXUP_1055 = _1173;
+                    seed = param_28_1;
+                    float4 colorStart = _RESERVED_IDENTIFIER_FIXUP_1055;
+                    uint param_30_1 = seed;
+                    uint2 param_31_1 = _RESERVED_IDENTIFIER_FIXUP_687.paramData.ColorData.zw;
+                    uint param_36 = param_30_1;
+                    uint2 param_37 = param_31_1;
+                    float4 _1189 = RandomColorRange(param_36, param_37);
+                    param_30_1 = param_36;
+                    float4 _RESERVED_IDENTIFIER_FIXUP_1064 = _1189;
+                    seed = param_30_1;
+                    float4 colorEnd = _RESERVED_IDENTIFIER_FIXUP_1064;
+                    float param_32_1 = lifeRatio;
+                    float3 param_33_1 = float3(_RESERVED_IDENTIFIER_FIXUP_687.paramData.ColorEasing);
+                    float param_38 = param_32_1;
+                    float3 param_39 = param_33_1;
+                    color = mix(colorStart, colorEnd, float4(EasingSpeed(param_38, param_39)));
+                }
+                else
+                {
+                    if ((colorMode == 3u) || (colorMode == 4u))
+                    {
+                        color = Sampler_GradientSamp.sample(Sampler_GradientSampSmplr, float2(lifeRatio, 0.0), level(0.0));
+                    }
+                }
+            }
+        }
+        if (((_RESERVED_IDENTIFIER_FIXUP_687.paramData.ColorFlags >> 5u) & 1u) != 0u)
+        {
+            float3 param_34_1 = color.xyz;
+            float3 param_40 = param_34_1;
+            float3 _RESERVED_IDENTIFIER_FIXUP_1106 = HSV2RGB(param_40);
+            color.x = _RESERVED_IDENTIFIER_FIXUP_1106.x;
+            color.y = _RESERVED_IDENTIFIER_FIXUP_1106.y;
+            color.z = _RESERVED_IDENTIFIER_FIXUP_1106.z;
+        }
+        uint colorInherit = (_RESERVED_IDENTIFIER_FIXUP_687.paramData.ColorFlags >> 3u) & 3u;
+        if ((colorInherit == 2u) || (colorInherit == 3u))
+        {
+            uint param_35_1 = _RESERVED_IDENTIFIER_FIXUP_620.emitter.Color;
+            uint param_41 = param_35_1;
+            color *= UnpackColor(param_41);
+        }
+        else
+        {
+            uint param_36_1 = particle.InheritColor;
+            uint param_42 = param_36_1;
+            color *= UnpackColor(param_42);
+        }
+        color.w *= fast::clamp(particle.LifeAge / _RESERVED_IDENTIFIER_FIXUP_687.paramData.FadeIn, 0.0, 1.0);
+        color.w *= fast::clamp((lifeTime - particle.LifeAge) / _RESERVED_IDENTIFIER_FIXUP_687.paramData.FadeOut, 0.0, 1.0);
+        float3 param_37_1 = position;
+        float3 param_38_1 = rotation;
+        float3 param_39_1 = (scale.xyz * scale.w) * _RESERVED_IDENTIFIER_FIXUP_687.paramData.ShapeSize;
+        float3 param_43 = param_37_1;
+        float3 param_44 = param_38_1;
+        float3 param_45 = param_39_1;
+        particle.Transform = TRSMatrix(param_43, param_44, param_45);
+        float4 param_40_1 = float4(velocity, 0.0);
+        float4 param_46 = param_40_1;
+        particle.Velocity = PackFloat4(param_46);
+        float3 param_41_1 = direction;
+        float3 param_47 = param_41_1;
+        particle.Direction = PackNormalizedFloat3(param_47);
+        float4 param_42_1 = color;
+        float4 param_48 = param_42_1;
+        particle.Color = PackColor(param_48);
+        Particles_1._data[particleID].FlagBits = particle.FlagBits;
+        Particles_1._data[particleID].Seed = particle.Seed;
+        Particles_1._data[particleID].LifeAge = particle.LifeAge;
+        Particles_1._data[particleID].InheritColor = particle.InheritColor;
+        Particles_1._data[particleID].Color = particle.Color;
+        Particles_1._data[particleID].Direction = particle.Direction;
+        Particles_1._data[particleID].Velocity = particle.Velocity;
+        Particles_1._data[particleID].Transform = transpose(particle.Transform);
+    }
+}
+
+kernel void main0(constant cb1& _RESERVED_IDENTIFIER_FIXUP_687 [[buffer(1)]], constant cb2& _RESERVED_IDENTIFIER_FIXUP_620 [[buffer(2)]], device Particles& Particles_1 [[buffer(3)]], device Trails& Trails_1 [[buffer(4)]], texture3d<float> Sampler_NoiseSamp [[texture(2)]], texture2d<float> Sampler_GradientSamp [[texture(4)]], sampler Sampler_NoiseSampSmplr [[sampler(2)]], sampler Sampler_GradientSampSmplr [[sampler(4)]], uint3 gl_GlobalInvocationID [[thread_position_in_grid]])
+{
+    uint3 dtid = gl_GlobalInvocationID;
+    uint3 param = dtid;
+    uint3 param_1 = param;
+    _main(param_1, _RESERVED_IDENTIFIER_FIXUP_620, Particles_1, _RESERVED_IDENTIFIER_FIXUP_687, Trails_1, Sampler_NoiseSamp, Sampler_NoiseSampSmplr, Sampler_GradientSamp, Sampler_GradientSampSmplr);
+}

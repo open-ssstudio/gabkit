@@ -32,6 +32,7 @@ test {
     _ = @import("tests/drawer.zig");
     _ = @import("tests/assets.zig");
     _ = @import("tests/efk.zig");
+    _ = @import("tests/efk_shaders.zig");
 }
 
 test "committed shaders match the recorded SHA-256 digests" {
@@ -45,7 +46,7 @@ test "committed shaders match the recorded SHA-256 digests" {
         .{ "sprite-array.frag", "sprite.frag" },
         .{ "sprite-straight-array.frag", "sprite-straight.frag" },
         .{ "glyph.frag", "glyph.frag" },
-    }) |pair| {
+    } ++ @import("src/efk/shaders.zig").artifact_pairs) |pair| {
         const name, const source_name = pair;
         const source = @embedFile("shaders/" ++ source_name);
         var digest: [32]u8 = undefined;

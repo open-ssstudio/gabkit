@@ -695,8 +695,9 @@ zig build shaders -Dregenerate-shaders=true
 zig build cross
 ```
 
-`scripts/shaders.sh` covers `quad.vert`, `sprite-instanced.vert` and the fragment shaders. For Metal it moves
-the instanced vertex shader's two storage buffers behind its uniform block, as it does for the paint table.
+`scripts/shaders.sh` covers `quad.vert`, `sprite-instanced.vert`, the fragment shaders and the Effekseer shaders
+(below). For Metal it moves the instanced vertex shader's two storage buffers behind its uniform block, as it does
+for the paint table.
 
 Normal builds embed checked-in SPIR-V and MSL. The shader regeneration option enables the pinned
 glslang and SPIRV-Cross packages. Regeneration uses CMake, Ninja and Python 3. Each MSL header comment
@@ -829,6 +830,43 @@ a sorted order and culling. `--video FILE.mp4` records 20 s at 60 fps (plus a 96
 ```sh
 zig build example -- <resss02.uib> <asset-base> <font-asset-root> [screenshot.png]
 zig build shot -- <resss02.uib> Forge 1080 2160 forge.png <font-asset-root> --assets <asset-base>
+```
+
+### Effekseer shaders
+
+`shaders/effekseer/` holds Effekseer's 23 shaders (13 vertex, 7 fragment, 3 compute for GPU particles), their
+SPIR-V and MSL, and Effekseer's MIT `LICENSE`. They derive from Effekseer 1808 (commit
+`b5700082b49bc5f919610880dafddc90211a9a4e`): its Vulkan GLSL in `Dev/Cpp/EffekseerRendererVulkan/.../Shader`,
+itself generated from the HLSL. `scripts/efk-shaders.py` rewrites only the `set`/`binding` qualifiers to SDL's
+layout and keeps binding indices:
+
+| Stage | Uniforms | Samplers | Storage buffers |
+|---|---|---|---|
+| vertex | set 1 | set 0 | set 0 after the samplers |
+| fragment | set 3 | set 2 | none |
+| compute | set 2 | set 0 | read-only: set 0 after the samplers; read-write: set 1 |
+
+Effekseer's pixel uniforms sit at binding 1, so `num_uniform_buffers` is 2 and slot 0 stays unpushed. A sampler
+count is the highest binding plus one: bind a dummy texture in every gap. `src/efk/shaders.zig` is generated with
+the sources and lists, per shader, the embedded SPIR-V and MSL, entry points (`main`, MSL `main0`) and the
+`SDL_CreateGPUShader` / `SDL_CreateGPUComputePipeline` counts and thread counts. For MSL, `shaders.sh`
+compiles a variant whose storage buffers move behind the uniform buffers (`[[buffer(U + n)]]`, read-only before
+read-write); the variant is not committed.
+
+`tests/efk_shaders.zig` proves three things. It parses each SPIR-V module's descriptor sets and bindings and each
+MSL's `[[buffer]]`, `[[texture]]` and `[[sampler]]` indices, and compares them with the table and SDL's rules (MSL
+storage buffers follow the uniforms, read-only before read-write). On the host's Vulkan device it creates all 20
+graphics shader modules and 3 compute pipelines, plus 13 graphics pipelines, one per vertex and fragment pair as
+Effekseer's renderer combines them (vertex input from the shader's `in` attributes, one RGBA8 target, no depth),
+without Vulkan validation layers (none are installed on the test machine), so acceptance by the driver (lavapipe) is
+the check, not a validation pass. It does not compile the MSL: Metal tooling is not available here, so the Metal side is
+checked by parsing only.
+
+Upgrading Effekseer, from a checkout at the new tag:
+
+```sh
+python3 -I host/scripts/efk-shaders.py remap <Effekseer checkout>   # sources, LICENSE, src/efk/shaders.zig
+cd host && zig build shaders -Dregenerate-shaders=true               # SPIR-V, MSL, SHA256SUMS
 ```
 
 ## Mobile

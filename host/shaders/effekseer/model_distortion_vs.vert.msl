@@ -1,0 +1,119 @@
+// GabKit source SHA-256: 0e2ab046fa2af2460dfd0a2c6db1467e846c1152a4c1d1959bfcaa9368fc39c4
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct VS_Input
+{
+    float3 Pos;
+    float3 Normal;
+    float3 Binormal;
+    float3 Tangent;
+    float2 UV1;
+    float2 UV2;
+    float4 Color;
+    uint Index;
+};
+
+struct VS_Output
+{
+    float4 PosVS;
+    float2 UV;
+    float4 ProjBinormal;
+    float4 ProjTangent;
+    float4 PosP;
+    float4 Color;
+};
+
+struct VS_ConstantBuffer
+{
+    float4x4 mCameraProj;
+    float4x4 mModel_Inst[40];
+    float4 fUV[40];
+    float4 fModelColor[40];
+    float4 fLightDirection;
+    float4 fLightColor;
+    float4 fLightAmbient;
+    float4 mUVInversed;
+};
+
+struct main0_out
+{
+    float2 _entryPointOutput_UV [[user(locn0)]];
+    float4 _entryPointOutput_ProjBinormal [[user(locn1)]];
+    float4 _entryPointOutput_ProjTangent [[user(locn2)]];
+    float4 _entryPointOutput_PosP [[user(locn3)]];
+    float4 _entryPointOutput_Color [[user(locn4)]];
+    float4 gl_Position [[position]];
+};
+
+struct main0_in
+{
+    float3 Input_Pos [[attribute(0)]];
+    float3 Input_Normal [[attribute(1)]];
+    float3 Input_Binormal [[attribute(2)]];
+    float3 Input_Tangent [[attribute(3)]];
+    float2 Input_UV1 [[attribute(4)]];
+    float2 Input_UV2 [[attribute(5)]];
+    float4 Input_Color [[attribute(6)]];
+};
+
+static inline __attribute__((always_inline))
+VS_Output _main(thread const VS_Input& Input, constant VS_ConstantBuffer& _RESERVED_IDENTIFIER_FIXUP_31)
+{
+    uint index = Input.Index;
+    float4x4 mModel = transpose(_RESERVED_IDENTIFIER_FIXUP_31.mModel_Inst[index]);
+    float4 uv = _RESERVED_IDENTIFIER_FIXUP_31.fUV[index];
+    float4 modelColor = _RESERVED_IDENTIFIER_FIXUP_31.fModelColor[index] * Input.Color;
+    VS_Output Output = VS_Output{ float4(0.0), float2(0.0), float4(0.0), float4(0.0), float4(0.0), float4(0.0) };
+    float4 localPos = float4(Input.Pos.x, Input.Pos.y, Input.Pos.z, 1.0);
+    float4 worldPos = localPos * mModel;
+    Output.PosVS = _RESERVED_IDENTIFIER_FIXUP_31.mCameraProj * worldPos;
+    Output.Color = modelColor;
+    float2 outputUV = Input.UV1;
+    outputUV.x = (outputUV.x * uv.z) + uv.x;
+    outputUV.y = (outputUV.y * uv.w) + uv.y;
+    outputUV.y = _RESERVED_IDENTIFIER_FIXUP_31.mUVInversed.x + (_RESERVED_IDENTIFIER_FIXUP_31.mUVInversed.y * outputUV.y);
+    Output.UV = outputUV;
+    float4 localNormal = float4(Input.Normal.x, Input.Normal.y, Input.Normal.z, 0.0);
+    float4 localBinormal = float4(Input.Binormal.x, Input.Binormal.y, Input.Binormal.z, 0.0);
+    float4 localTangent = float4(Input.Tangent.x, Input.Tangent.y, Input.Tangent.z, 0.0);
+    float4 worldNormal = localNormal * mModel;
+    float4 worldBinormal = localBinormal * mModel;
+    float4 worldTangent = localTangent * mModel;
+    worldNormal = fast::normalize(worldNormal);
+    worldBinormal = fast::normalize(worldBinormal);
+    worldTangent = fast::normalize(worldTangent);
+    Output.ProjBinormal = _RESERVED_IDENTIFIER_FIXUP_31.mCameraProj * (worldPos + worldBinormal);
+    Output.ProjTangent = _RESERVED_IDENTIFIER_FIXUP_31.mCameraProj * (worldPos + worldTangent);
+    Output.PosP = Output.PosVS;
+    return Output;
+}
+
+vertex main0_out main0(main0_in in [[stage_in]], constant VS_ConstantBuffer& _RESERVED_IDENTIFIER_FIXUP_31 [[buffer(0)]], uint gl_InstanceIndex [[instance_id]])
+{
+    main0_out out = {};
+    VS_Input Input;
+    Input.Pos = in.Input_Pos;
+    Input.Normal = in.Input_Normal;
+    Input.Binormal = in.Input_Binormal;
+    Input.Tangent = in.Input_Tangent;
+    Input.UV1 = in.Input_UV1;
+    Input.UV2 = in.Input_UV2;
+    Input.Color = in.Input_Color;
+    Input.Index = uint(int(gl_InstanceIndex));
+    VS_Input param = Input;
+    VS_Output flattenTemp = _main(param, _RESERVED_IDENTIFIER_FIXUP_31);
+    float4 _position = flattenTemp.PosVS;
+    _position.y = -_position.y;
+    out.gl_Position = _position;
+    out._entryPointOutput_UV = flattenTemp.UV;
+    out._entryPointOutput_ProjBinormal = flattenTemp.ProjBinormal;
+    out._entryPointOutput_ProjTangent = flattenTemp.ProjTangent;
+    out._entryPointOutput_PosP = flattenTemp.PosP;
+    out._entryPointOutput_Color = flattenTemp.Color;
+    return out;
+}
