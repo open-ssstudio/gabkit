@@ -145,3 +145,126 @@ test "sprite instances anchor the pivot so the frame centre lands on the particl
     try near(20, out[1].x);
     try near(30, out[1].y);
 }
+
+test "particle instances pack the anchor, scale, rotation, straight tint and region" {
+    var i = instance(0, 100, 50, 16, 1);
+    i.color = .{ 1, 0.5, 0, 0.5 };
+    var out: [2]gpu.ParticleInstance = undefined;
+    try std.testing.expectEqual(@as(usize, 1), adapter.particleInstances(&out, &[_]Instance{i}, fakeSet(premultiplied), null, .premultiplied_alpha));
+    const p = out[0];
+    // Region 0: scale 2, pivot (3, 8) against the frame centre (4, 4): the pivot sits at (-2, 8) from the particle,
+    // turned by the rotation (1 rad clockwise).
+    try near(100 - 2 * @cos(@as(f32, 1)) - 8 * @sin(@as(f32, 1)), p.x);
+    try near(50 - 2 * @sin(@as(f32, 1)) + 8 * @cos(@as(f32, 1)), p.y);
+    try near(2, p.scale);
+    try near(1, p.rotation);
+    try std.testing.expectEqual(@as(f32, 0), p.scale_y);
+    try std.testing.expectEqual(@as(u16, 0), p.region);
+    try std.testing.expectEqual(@as(u8, 0), p.flags);
+    // Straight, red in the low byte, even for a premultiplied blend.
+    try std.testing.expectEqual(@as(u32, 255 | 128 << 8 | 0 << 16 | 128 << 24), p.tint);
+    try std.testing.expectEqual(@as(u32, 0), p.reserved);
+
+    // The quad lands where `world` puts it: the tile centre is the anchor plus the tile's offset from the pivot,
+    // scaled and turned.
+    var world: [1]gpu.World = undefined;
+    _ = adapter.world(&world, &[_]Instance{i}, fakeSet(premultiplied), texture, .{});
+    const d = world[0].sprite.dst;
+    // Region 0: trim (2, 1), 4x6, pivot (3, 8): tile centre (4, 4) - (3, 8) = (1, -4) from the pivot, times scale.
+    const lx: f32 = 1 * p.scale;
+    const ly: f32 = -4 * p.scale;
+    try near(p.x + lx * @cos(p.rotation) - ly * @sin(p.rotation), d.x + d.w / 2);
+    try near(p.y + lx * @sin(p.rotation) + ly * @cos(p.rotation), d.y + d.h / 2);
+
+    // Unrotated, it is the sprite instance's anchor.
+    i.rotation = 0;
+    var sprite: [1]gpu.SpriteInstance = undefined;
+    _ = adapter.spriteInstances(&sprite, &[_]Instance{i}, fakeSet(premultiplied), null);
+    _ = adapter.particleInstances(&out, &[_]Instance{i}, fakeSet(premultiplied), null, .premultiplied_alpha);
+    try near(sprite[0].x, out[0].x);
+    try near(sprite[0].y, out[0].y);
+}
+
+test "particle instances keep only the requested host blend, skip solids and count unknown regions" {
+    var add = instance(1, 5, 5, 8, 0);
+    add.blend = .additive;
+    const list = [_]Instance{ instance(0, 1, 1, 8, 0), add, instance(Instance.no_region, 2, 2, 8, 0), instance(9, 3, 3, 8, 0), instance(1, 4, 4, 0, 0), instance(1, 6, 6, 8, 0) };
+    var out: [8]gpu.ParticleInstance = undefined;
+    var diag: adapter.Diag = .{};
+    try std.testing.expectEqual(@as(usize, 2), adapter.particleInstances(&out, &list, fakeSet(premultiplied), &diag, .premultiplied_alpha));
+    // Region 0's pivot is (-1, 4) from the frame centre at scale 1.
+    try near(0, out[0].x);
+    try near(5, out[0].y);
+    try std.testing.expectEqual(@as(u16, 1), out[1].region);
+    try std.testing.expectEqual(@as(u32, 1), diag.unknown_regions);
+    try std.testing.expectEqual(@as(usize, 1), adapter.particleInstances(&out, &list, fakeSet(premultiplied), null, .additive_premultiplied));
+    try std.testing.expectEqual(@as(f32, 5), out[0].x);
+    // On a straight page the same effect blends map to the straight host blends.
+    try std.testing.expectEqual(@as(usize, 2), adapter.particleInstances(&out, &list, fakeSet(straight), null, .straight_alpha));
+    try std.testing.expectEqual(@as(usize, 1), adapter.particleInstances(&out, &list, fakeSet(straight), null, .additive));
+    // A short buffer truncates.
+    var one: [1]gpu.ParticleInstance = undefined;
+    try std.testing.expectEqual(@as(usize, 1), adapter.particleInstances(&one, &list, fakeSet(premultiplied), null, .premultiplied_alpha));
+}
+
+test "region-less instances are skipped and counted by particleInstances and drawn by solids" {
+    var none = instance(Instance.no_region, 40, 30, 10, 0);
+    none.color = .{ 1, 0.5, 0, 0.5 };
+    none.blend = .additive;
+    const list = [_]Instance{ instance(1, 5, 5, 8, 0), none, instance(0, 1, 1, 8, 0), none };
+    var out: [4]gpu.ParticleInstance = undefined;
+    var diag: adapter.Diag = .{};
+    try std.testing.expectEqual(@as(usize, 2), adapter.particleInstances(&out, &list, fakeSet(premultiplied), &diag, .premultiplied_alpha));
+    try std.testing.expectEqual(@as(u32, 2), diag.solids);
+    try std.testing.expectEqual(@as(u32, 0), diag.unknown_regions);
+
+    var squares: [4]gpu.World = undefined;
+    var world: [list.len]gpu.World = undefined;
+    _ = adapter.world(&world, &list, fakeSet(premultiplied), texture, .{ .origin = .{ 3, 4 }, .scale = 2 });
+    try std.testing.expectEqual(@as(usize, 2), adapter.solids(&squares, &list, .{ .origin = .{ 3, 4 }, .scale = 2 }));
+    // The same squares `world` draws for those instances.
+    for ([_]usize{ 1, 3 }, 0..) |at, k| {
+        try near(world[at].solid.dst.x, squares[k].solid.dst.x);
+        try near(world[at].solid.dst.w, squares[k].solid.dst.w);
+        try std.testing.expectEqual(world[at].solid.tint.a, squares[k].solid.tint.a);
+        try std.testing.expectEqual(gpu.Blend.additive, squares[k].solid.blend);
+    }
+    try near(3 + 80 - 10, squares[0].solid.dst.x);
+    // A short buffer truncates, and an unknown region is not a solid here.
+    try std.testing.expectEqual(@as(usize, 1), adapter.solids(squares[0..1], &list, .{}));
+    try std.testing.expectEqual(@as(usize, 0), adapter.solids(&squares, &[_]Instance{instance(9, 0, 0, 4, 0)}, .{}));
+}
+
+test "particle layers split by blend in a fixed order and borrow one buffer" {
+    var add = instance(1, 5, 5, 8, 0);
+    add.blend = .additive;
+    var prem = instance(1, 7, 7, 8, 0);
+    prem.blend = .premultiplied;
+    const list = [_]Instance{ add, instance(0, 1, 1, 8, 0), add, prem, instance(9, 0, 0, 8, 0) };
+    var out: [list.len]gpu.ParticleInstance = undefined;
+    var layers: [adapter.layer_blends.len]gpu.Layer = undefined;
+    var diag: adapter.Diag = .{};
+    const sheet: gpu.SpriteSheet = .{ .texture = texture, .regions = @ptrFromInt(16), .region_count = 2 };
+    const used = adapter.particleLayers(&layers, &out, &list, fakeSet(straight), sheet, .{ .origin = .{ 4, 5 }, .scale = 2, .diag = &diag });
+    // Straight page: .alpha is straight_alpha, .premultiplied is premultiplied_alpha, .additive is additive.
+    try std.testing.expectEqual(@as(usize, 3), used.len);
+    try std.testing.expectEqual(gpu.Blend.straight_alpha, used[0].particles.blend);
+    try std.testing.expectEqual(@as(usize, 1), used[0].particles.instances.len);
+    try std.testing.expectEqual(gpu.Blend.premultiplied_alpha, used[1].particles.blend);
+    try std.testing.expectEqual(gpu.Blend.additive, used[2].particles.blend);
+    try std.testing.expectEqual(@as(usize, 2), used[2].particles.instances.len);
+    try std.testing.expectEqual(@as(f32, 2), used[0].particles.scale);
+    try std.testing.expectEqual(@as(f32, 4), used[0].particles.origin[0]);
+    // The three layers hold every valid instance, back to back in the one buffer.
+    try std.testing.expectEqual(@intFromPtr(&out[1]), @intFromPtr(used[1].particles.instances.ptr));
+    try std.testing.expectEqual(@as(u32, 1), diag.unknown_regions);
+}
+
+test "particle instance is 32 bytes with the shader's field offsets" {
+    try std.testing.expectEqual(@as(usize, 32), @sizeOf(gpu.ParticleInstance));
+    try std.testing.expectEqual(@as(usize, 16), @offsetOf(gpu.ParticleInstance, "region"));
+    try std.testing.expectEqual(@as(usize, 20), @offsetOf(gpu.ParticleInstance, "tint"));
+    try std.testing.expectEqual(@as(usize, 24), @offsetOf(gpu.ParticleInstance, "scale_y"));
+    try std.testing.expectEqual(@as(usize, 28), @offsetOf(gpu.ParticleInstance, "reserved"));
+    try std.testing.expectEqual(gpu.SpriteInstance.flip_x, gpu.ParticleInstance.flip_x);
+}
