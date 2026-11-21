@@ -1,0 +1,22 @@
+// A looping green glow of sparkles rising from a character. Local space: it follows the emitter.
+.{
+    .duration = 2,
+    .looping = true,
+    .lifetime = .{ .range = .{ 0.9, 1.5 } },
+    .speed = .{ .range = .{ 40, 80 } },
+    .size = .{ .range = .{ 26, 46 } },
+    .color = .{ .gradient = .{
+        .{ 0, 0.45, 1, 0.55, 1 },
+        .{ 1, 0.9, 1, 0.8, 1 },
+    } },
+    .space = .local,
+    .emission = .{ .rate = 28 },
+    .shape = .{ .kind = .rectangle, .size = .{ 90, 20 }, .angle = -90, .spread = 24 },
+    .over_lifetime = .{
+        .size = .{ .curve = .{ .{ 0, 0.4 }, .{ 0.3, 1 }, .{ 1, 0.2 } } },
+        .alpha = .{ .curve = .{ .{ 0, 0 }, .{ 0.2, 1 }, .{ 1, 0 } } },
+    },
+    .texture = .{ .clip = "twinkle", .play = .fps, .fps = 6, .random_start = true },
+    .renderer = .{ .blend = .additive },
+    .max_particles = 64,
+}

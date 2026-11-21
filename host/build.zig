@@ -161,6 +161,26 @@ pub fn build(b: *std.Build) void {
     army_check.setCwd(b.path(".."));
     test_step.dependOn(&army_check.step);
 
+    // The preview tool takes gk_anim and gk_particles from the gabkit dependency of its own build mode, so the check
+    // build (debug) never mixes them with the native ones.
+    const fx_art = addArt(b, stb, "fx-gen", "tools/fx-gen.zig", "fx-art");
+    const fx_set = gabkit_build.addSpriteSet(b, gabkit_dep, .{ .name = "fx", .source = fx_art, .page_size = 256, .page_count = 1 });
+    const fx_preview = addFxPreview(b, native, gabkit_dep, fx_set);
+    b.installArtifact(fx_preview);
+    const fx_run = b.addRunArtifact(fx_preview);
+    fx_run.addPassthruArgs();
+    fx_run.stdio = .inherit;
+    fx_run.setCwd(b.path(".."));
+    b.step("fx-preview", "Preview a particle effect: fx-preview -- <effect.zon> [--sprites P] [--watch] [--shot out.png] [--seconds S] [--check]").dependOn(&fx_run.step);
+    const debug_gabkit = b.dependency("gabkit", .{ .target = target, .optimize = .debug });
+    for ([_][]const u8{ "hit_spark", "coin_burst", "dust_puff", "heal_glow", "level_up", "stress" }) |name| {
+        const fx_check = b.addRunArtifact(addFxPreview(b, debug, debug_gabkit, fx_set));
+        fx_check.addArgs(&.{ b.fmt("host/tools/fx/{s}.zon", .{name}), "--check" });
+        fx_check.stdio = .inherit;
+        fx_check.setCwd(b.path(".."));
+        test_step.dependOn(&fx_check.step);
+    }
+
     const model_test = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("tools/anim-edit/model.zig"),
         .target = target,
@@ -677,6 +697,16 @@ fn addAnimEdit(
     exe.root_module.addImport("gk_anim", gabkit.module("gk_anim"));
     exe.root_module.addImport("gk_sprite_bake", gabkit.module("gk_sprite_bake"));
     exe.root_module.linkLibrary(lib);
+    return exe;
+}
+
+/// The particle preview tool, with the baked `fx` set embedded. `gabkit` must be the dependency built like `m`.
+fn addFxPreview(b: *std.Build, m: Modules, gabkit: *std.Build.Dependency, set: gabkit_build.BakedSpriteSet) *std.Build.Step.Compile {
+    const exe = executable(b, m, "fx-preview", "tools/fx-preview.zig");
+    exe.root_module.addImport("gk_anim", gabkit.module("gk_anim"));
+    exe.root_module.addImport("gk_particles", gabkit.module("gk_particles"));
+    exe.root_module.addAnonymousImport("fx-preview_blob", .{ .root_source_file = set.blob });
+    exe.root_module.addAnonymousImport("fx-preview_page_0", .{ .root_source_file = set.pages[0] });
     return exe;
 }
 

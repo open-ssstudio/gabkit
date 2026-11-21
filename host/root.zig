@@ -14,6 +14,7 @@ pub const efk = if (@import("host_options").effekseer)
     @import("src/efk/root.zig")
 else
     @compileError("Effekseer is disabled; build the host with .effekseer = true (zig build -Deffekseer=true)");
+pub const particles = @import("src/particles.zig");
 pub const image = @import("src/gpu/image.zig");
 pub const gpu = @import("src/gpu/drawer.zig");
 
@@ -36,6 +37,7 @@ test {
     _ = @import("tests/drawer.zig");
     _ = @import("tests/assets.zig");
     if (@import("host_options").effekseer) _ = @import("tests/efk.zig");
+    _ = @import("tests/particles.zig");
     _ = @import("tests/efk_shaders.zig");
 }
 

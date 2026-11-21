@@ -23,6 +23,7 @@ const mods = [_]Mod{
     .{ .name = "gk_sequencing", .path = "src/sequencing/root.zig", .deps = &.{ "gk_foundation", "gk_hash", "gk_collections" } },
     .{ .name = "gk_motion", .path = "src/motion/root.zig", .deps = &.{} },
     .{ .name = "gk_ui_policy", .path = "src/ui_policy/root.zig", .deps = &.{ "gk_foundation", "gk_collections", "gk_rng", "gk_motion" } },
+    .{ .name = "gk_particles", .path = "src/particles/root.zig", .deps = &.{ "gk_anim", "gk_collections", "gk_rng", "gk_motion" } },
 };
 
 fn indexOf(name: []const u8) usize {
@@ -63,6 +64,18 @@ pub fn build(b: *std.Build) void {
         const step = b.step(b.fmt("test-{s}", .{m.name[3..]}), b.fmt("Run {s} tests", .{m.name}));
         step.dependOn(&run.step);
         test_all.dependOn(&run.step);
+    }
+
+    if (b.isRoot()) {
+        // The shipped example effects (host/tools/fx) import with the Effect type at compile time and equal their run-time parse.
+        const fx_examples = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path("host/tools/fx/examples_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "gk_particles", .module = made[indexOf("gk_particles")] }},
+        }) }));
+        b.step("test-particles-examples", "Check the example effects in host/tools/fx").dependOn(&fx_examples.step);
+        test_all.dependOn(&fx_examples.step);
     }
 
     // Umbrella module: `@import("gabkit")` re-exports every subsystem.
