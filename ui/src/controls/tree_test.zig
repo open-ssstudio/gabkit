@@ -736,12 +736,12 @@ test "tree view: rows made after setNodes are prepared, fixed heights only, the 
     try t.expectError(error.InvalidValue, c.setRows(tree, "DRow", .{ .estimate = 20 }));
     // A touch device scrolls on drag; the mouse reorders.
     try c.setRows(tree, "TreeRow", .{});
-    try t.expect(!c.list.items[ci].tree.?.opts.reorder);
+    try t.expect(!kit.tree.reorders(c, ci));
     var mouse: Rig = undefined;
     try mouse.initScreen(t.allocator, .{ .device = .mouse }, .{ 520, 400 }, "Editors");
     defer mouse.deinit();
     try mouse.c.setNodes(mouse.id("Tree"), scene.nodes);
-    try t.expect(mouse.c.list.items[kit.lists.listControl(&mouse.c, mouse.id("Tree")).?].tree.?.opts.reorder);
+    try t.expect(kit.tree.reorders(&mouse.c, kit.lists.listControl(&mouse.c, mouse.id("Tree")).?));
 }
 
 fn orderOf(nodes: []const Node, out: *[16][]const u8) []const []const u8 {
@@ -796,4 +796,81 @@ test "tree view: applyMove gathers the selected subtrees before, after or into t
     try t.expectEqualStrings("Item 1.0", sc2.nodes[first].label);
     try t.expectEqual(@as(u16, 1), sc2.nodes[first].depth);
     try t.expectEqualStrings("Item 0.1", sc2.nodes[first - 1].label);
+}
+
+test "tree view: planMove finds the roots by index, so a deeper later root is not part of an earlier one" {
+    // R0 A1* C1 D2 B3* E0: moving A and B after E must give both depth 0.
+    var nodes = [_]Node{
+        .{ .depth = 0, .label = "R" },
+        .{ .depth = 1, .label = "A", .selected = true },
+        .{ .depth = 1, .label = "C" },
+        .{ .depth = 2, .label = "D" },
+        .{ .depth = 3, .label = "B", .selected = true },
+        .{ .depth = 0, .label = "E" },
+    };
+    var order: [6]u32 = undefined;
+    var aux: [6]u32 = undefined;
+    var depth: [6]u16 = undefined;
+    var tmp: [6]Node = undefined;
+    const s: kit.tree.MoveScratch = .{ .order = &order, .aux = &aux, .depth = &depth };
+    const plan = kit.tree.planMove(&nodes, s, 5, .after).?;
+    try t.expectEqual(@as(u32, 4), plan.first);
+    try t.expectEqual(@as(u32, 3), plan.target);
+    kit.tree.permute(Node, &nodes, &tmp, &order);
+    kit.tree.finishMove(&nodes, s, plan, .after);
+    const want = [_][]const u8{ "R", "C", "D", "E", "A", "B" };
+    const depths = [_]u16{ 0, 1, 2, 0, 0, 0 };
+    for (want, depths, nodes) |label, d, node| {
+        try t.expectEqualStrings(label, node.label);
+        try t.expectEqual(d, node.depth);
+    }
+}
+
+test "tree view: planMove keeps every node once and a valid pre-order, whatever is selected (seeded fuzz)" {
+    var prng = std.Random.DefaultPrng.init(0x5eed);
+    const rnd = prng.random();
+    var order: [12]u32 = undefined;
+    var aux: [12]u32 = undefined;
+    var depth: [12]u16 = undefined;
+    const s: kit.tree.MoveScratch = .{ .order = &order, .aux = &aux, .depth = &depth };
+    var moved_runs: u32 = 0;
+    for (0..4000) |_| {
+        var nodes: [12]Node = undefined;
+        for (&nodes, 0..) |*n, i| {
+            n.* = .{ .depth = if (i == 0) 0 else rnd.uintAtMost(u16, nodes[i - 1].depth + 1), .selected = rnd.boolean() and rnd.boolean() };
+        }
+        const target = rnd.uintLessThan(u32, 12);
+        const pos: kit.tree.DropPos = @enumFromInt(rnd.uintLessThan(u32, 3));
+        const plan = kit.tree.planMove(&nodes, s, target, pos) orelse continue;
+        moved_runs += 1;
+        // Every old node exactly once, the target where the plan says, depths a valid pre-order.
+        var seen: [12]bool = @splat(false);
+        for (order) |old| {
+            try t.expect(!seen[old]);
+            seen[old] = true;
+        }
+        try t.expectEqual(target, order[plan.target]);
+        try t.expectEqual(@as(u16, 0), depth[0]);
+        for (depth[1..], 0..) |d, i| try t.expect(d <= depth[i] + 1);
+    }
+    try t.expect(moved_runs > 500);
+}
+
+test "tree view: a reorder default left to the device survives setTreeOptions on touch" {
+    var scene = try Scene.init(t.allocator, 20, 4, false);
+    defer scene.deinit();
+    var rig: Rig = undefined;
+    try treeRig(&rig, t.allocator, .{});
+    defer rig.deinit();
+    const c = &rig.c;
+    const tree = rig.id("Tree");
+    try c.setNodes(tree, scene.nodes);
+    try c.expandNode(tree, 0, true);
+    try c.setTreeOptions(tree, .{ .indent = 12 });
+    try t.expect(!kit.tree.reorders(c, kit.lists.listControl(c, tree).?));
+    try c.pointerDown(1, label_x, 150);
+    try c.pointerMove(1, label_x, 100);
+    try c.pointerUp(1, label_x, 100);
+    try t.expect(c.scrollOffset(tree).?[1] > 0);
+    try t.expectEqual(@as(u32, 0), drain(c).drops);
 }

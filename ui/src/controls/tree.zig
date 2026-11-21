@@ -54,9 +54,9 @@ pub const DropPos = enum(u32) { before, after, into };
 pub const Options = struct {
     /// Canvas pixels of indentation per depth.
     indent: f32 = 16,
-    /// A drag of a row reorders and reparents. Off, a drag scrolls (touch). The default follows `Config.device`: on for a
-    /// mouse, off for touch (decided when `setNodes` or `setRows` first makes the tree's state).
-    reorder: bool = true,
+    /// A drag of a row reorders and reparents. Off, a drag scrolls (touch). Null (the default) follows `Config.device`: on for a
+    /// mouse, off for touch.
+    reorder: ?bool = null,
     /// Canvas pixels from the clip's top and bottom edge where a drag scrolls the list.
     edge: f32 = 24,
 };
@@ -242,7 +242,6 @@ fn ensureState(c: *Controls, ci: u32) Error!*State {
     if (ctl.tree) |t| return t;
     const made = try c.gpa.create(State);
     made.* = .{};
-    made.opts.reorder = c.cfg.device == .mouse;
     ctl.tree = made;
     return made;
 }
@@ -278,7 +277,7 @@ pub fn setOptions(c: *Controls, id: Id, o: Options) Error!void {
 
 pub fn reorders(c: *const Controls, ci: u32) bool {
     const t = c.list.items[ci].tree orelse return false;
-    return t.opts.reorder;
+    return t.opts.reorder orelse (c.cfg.device == .mouse);
 }
 
 /// Whether the press that just happened landed on a row (not on an expander or blank space): only that may drag.
@@ -811,7 +810,7 @@ pub const MoveScratch = struct {
 pub const Plan = struct {
     /// The new index of the first moved node.
     first: u32,
-    /// The new index of the target node.
+    /// The new index of the target node (a moved target, for before or after a selected root, is in the moved block).
     target: u32,
 };
 
@@ -869,13 +868,20 @@ pub fn planMove(nodes: []const Node, s: MoveScratch, target: u32, pos: DropPos) 
     @memcpy(s.order[at .. at + moved], s.aux[0..moved]);
     for (s.order[0..n], 0..) |old, k| s.depth[k] = nodes[old].depth;
     // A moved root keeps its place relative to the target; its subtree keeps its shape.
+    // Roots are found by index: a later selected root may be deeper than an earlier one without being inside it.
     var root_depth: u16 = 0;
+    var root_end: usize = 0;
+    var target_in_block: usize = 0;
     for (s.aux[0..moved], 0..) |old, k| {
         const d = nodes[old].depth;
-        if (k == 0 or d <= root_depth) root_depth = d;
+        if (k == 0 or old >= root_end) {
+            root_depth = d;
+            root_end = old + subtreeLen(nodes, old);
+        }
         s.depth[at + k] = d - root_depth + base;
+        if (old == target) target_in_block = k;
     }
-    const target_new: usize = if (target_root_at != null) at else if (at <= target_kept.?) target_kept.? + moved else target_kept.?;
+    const target_new: usize = if (target_root_at != null) at + target_in_block else if (at <= target_kept.?) target_kept.? + moved else target_kept.?;
     return .{ .first = @intCast(at), .target = @intCast(target_new) };
 }
 

@@ -523,7 +523,17 @@ test "property grid: a scrub keeps its property when the rows move under it; one
     try c.scrollTo(grid, 0, 24 * 100);
     try c.pointerMove(1, p[0] + 32, p[1]);
     try c.pointerUp(1, p[0] + 32, p[1]);
-    while (c.poll()) |extra| try t.expect(extra.kind != .prop_changed and extra.kind != .prop_committed);
+    // The end of the scrub commits what was last raised for its property, though its row shows another one now.
+    var done = false;
+    while (c.poll()) |extra| {
+        try t.expect(extra.kind != .prop_changed);
+        if (extra.kind == .prop_committed) {
+            try t.expectEqual(@as(u32, 2), extra.index);
+            try t.expectEqual(e.prop.int, extra.prop.int);
+            done = true;
+        }
+    }
+    try t.expect(done);
     try c.scrollTo(grid, 0, 0);
     // A scrub back to its start: changed on the way, so committed.
     p = try centre(&rig, part(&rig, 2, "Num1"));
@@ -605,4 +615,46 @@ test "property grid: the tooltip stays inside the canvas" {
     const r = (try rig.screen.read(rig.id("Tip"))).rect;
     try t.expect(rig.screen.runtime.readNode(rig.id("Tip")).?.p.visible);
     try t.expect(r.x >= 0 and r.x + r.w <= 520);
+}
+
+test "property grid: a vertical drag that becomes a scroll leaves no pin behind; a refresh mid-scrub still commits; a field rounds to what it shows" {
+    const list = try makeProps(t.allocator, 200);
+    defer t.allocator.free(list);
+    list[3].decimals = 0;
+    var rig: Rig = undefined;
+    const grid = try gridRig(&rig, t.allocator, .{}, list);
+    defer rig.deinit();
+    const c = &rig.c;
+    // Press on a number field and drag down: the grid scrolls, the field is not scrubbed.
+    var p = try centre(&rig, part(&rig, 2, "Num1"));
+    try c.pointerDown(1, p[0], p[1]);
+    try c.pointerMove(1, p[0], p[1] + 40);
+    try c.pointerUp(1, p[0], p[1] + 40);
+    // The row of that field now shows another property: a key step on it is that property's edit.
+    try c.scrollTo(grid, 0, 24 * 7);
+    c.clearEvents();
+    try t.expect(try c.key(.up, .{}));
+    const e = try find(c, .prop_changed);
+    try t.expect(e.index != 2 and e.index > 2);
+    c.clearEvents();
+    // A refresh that rebinds the scrubbed row mid-scrub: the end still commits what was last raised.
+    try c.scrollTo(grid, 0, 0);
+    p = try centre(&rig, part(&rig, 2, "Num1"));
+    try c.pointerDown(1, p[0], p[1]);
+    try c.pointerMove(1, p[0] + 16, p[1]);
+    const last = try find(c, .prop_changed);
+    try c.scrollTo(grid, 0, 24 * 100);
+    try c.pointerUp(1, p[0] + 16, p[1]);
+    const done = try find(c, .prop_committed);
+    try t.expectEqual(@as(u32, 2), done.index);
+    try t.expectEqual(last.prop.int, done.prop.int);
+    try c.scrollTo(grid, 0, 0);
+    c.clearEvents();
+    // Step 0.05 with no decimals shown: 0.6 is shown as 1, and the event holds what the field shows.
+    p = try centre(&rig, part(&rig, 3, "Num1"));
+    try c.pointerDown(1, p[0], p[1]);
+    try c.pointerMove(1, p[0] + 16, p[1]);
+    const f = try find(c, .prop_changed);
+    try t.expectEqual(@as(f64, 1), f.prop.float);
+    try c.pointerUp(1, p[0] + 16, p[1]);
 }

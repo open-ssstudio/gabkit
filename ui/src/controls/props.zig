@@ -67,20 +67,9 @@ pub fn eql(a: Value, b: Value) bool {
     };
 }
 
-/// The digits after the point a number field of `p` shows and a float is rounded to: its decimals, or more when its step
-/// is finer.
+/// The digits after the point a number field of `p` shows and a float is rounded to: what the field displays.
 fn precision(p: *const Prop) u32 {
-    if (p.kind == .int) return 0;
-    var digits: u32 = p.decimals;
-    if (p.step > 0) {
-        var k: u32 = 0;
-        while (k < 6) : (k += 1) {
-            const x = @as(f64, p.step) * std.math.pow(f64, 10, @floatFromInt(k));
-            if (@abs(x - @round(x)) < 1e-3) break;
-        }
-        digits = @max(digits, k);
-    }
-    return @min(digits, 9);
+    return if (p.kind == .int) 0 else @min(p.decimals, 9);
 }
 
 fn roundTo(x: f64, digits: u32) f64 {
@@ -142,6 +131,8 @@ pub const Part = struct {
     pin: u32 = lists.none,
     /// The field changed since the press and its end has not been reported yet.
     dirty: bool = false,
+    /// The last value raised for it, which the end of the scrub commits even if its row was rebound meanwhile.
+    last: Value = .none,
 };
 
 /// The nodes of one pool row.
@@ -608,9 +599,8 @@ pub fn endScrub(c: *Controls, ci: u32) Error!void {
     defer part.pin = lists.none;
     if (!part.dirty) return;
     part.dirty = false;
-    const w = whereIs(c, part.*) orelse return;
-    if (part.pin != lists.none and part.pin != w.index) return;
-    c.push(.{ .kind = .prop_committed, .node = part.grid, .index = w.index, .prop = composed(c, w), .aux = fieldOf(part.field) });
+    const index = if (part.pin != lists.none) part.pin else (whereIs(c, part.*) orelse return).index;
+    c.push(.{ .kind = .prop_committed, .node = part.grid, .index = index, .prop = part.last, .aux = fieldOf(part.field) });
 }
 
 /// Called by `Controls.emit` for every event: the events of the controls inside grid rows become property events (or,
@@ -637,8 +627,12 @@ pub fn intercept(c: *Controls, e: Event) bool {
         .check => if (e.kind == .toggled) emitProp(c, grid, w.index, .{ .bool = e.checked == true }, 0, true),
         .num0, .num1, .num2, .num3 => switch (e.kind) {
             .value_changed => {
-                if (c.list.items[ci].cell) |*pt| pt.dirty = true;
-                emitProp(c, grid, w.index, composed(c, w), fieldOf(part.field), false);
+                const v = composed(c, w);
+                if (c.list.items[ci].cell) |*pt| {
+                    pt.dirty = true;
+                    pt.last = v;
+                }
+                emitProp(c, grid, w.index, v, fieldOf(part.field), false);
             },
             .value_committed => {
                 if (c.list.items[ci].cell) |*pt| pt.dirty = false;

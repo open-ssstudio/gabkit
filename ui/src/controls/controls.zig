@@ -1019,7 +1019,11 @@ pub const Controls = struct {
             if (s.slide) |p| try c.slideMove(p, x, y, s.grab);
             if (s.drag) |dp| if (!s.dragging and s.scroll != null and c.list.items[dp].kind == .number_field and s.tracker.isMoved()) {
                 const start = s.tracker.start;
-                if (@abs(y - start.y) > @abs(x - start.x)) s.drag = null;
+                if (@abs(y - start.y) > @abs(x - start.x)) {
+                    // Handed to the scroll view: the scrub is over before it began.
+                    try props.endScrub(c, dp);
+                    s.drag = null;
+                }
             };
             if (s.drag != null and !s.dragging and s.tracker.isMoved()) {
                 s.dragging = true;
