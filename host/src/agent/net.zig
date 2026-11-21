@@ -29,11 +29,12 @@ pub fn accept(listener: Handle) ?Handle {
     return if (h < 0) null else h;
 }
 
-/// Bytes read; 0 when nothing is waiting; `error.Closed` when the peer is gone.
-pub fn recv(sock: Handle, buf: []u8) error{Closed}!usize {
+/// Bytes read; 0 when nothing is waiting; `error.Eof` when the peer shut down its sending side (it may still read);
+/// `error.Closed` when the socket failed.
+pub fn recv(sock: Handle, buf: []u8) error{ Closed, Eof }!usize {
     if (!enabled) return error.Closed;
     const n = gk_net_recv(sock, buf.ptr, buf.len);
-    return if (n < 0) error.Closed else @intCast(n);
+    return if (n == -2) error.Eof else if (n < 0) error.Closed else @intCast(n);
 }
 
 /// Bytes sent, possibly 0; `error.Closed` when the socket failed.

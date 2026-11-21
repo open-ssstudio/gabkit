@@ -55,6 +55,29 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.step("gk-ctl", "Build the live-control client gk-ctl into zig-out/bin").dependOn(&b.addInstallArtifact(gk_ctl, .{}).step);
+
+    // Compile-only checks that the client and the socket shim keep building where they cannot run here.
+    for ([_][]const u8{ "x86_64-windows-gnu", "aarch64-macos" }) |triple| {
+        const other = b.resolveTargetQuery(std.Target.Query.parse(.{ .arch_os_abi = triple }) catch unreachable);
+        const other_wire = b.createModule(.{ .root_source_file = b.path("src/agent/wire.zig"), .target = other, .optimize = .safe });
+        const client = b.addExecutable(.{
+            .name = b.fmt("gk-ctl-{s}", .{triple}),
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tools/gk-ctl.zig"),
+                .target = other,
+                .optimize = .safe,
+                .imports = &.{.{ .name = "wire", .module = other_wire }},
+            }),
+        });
+        cross.dependOn(&client.step);
+        const shim = b.addLibrary(.{
+            .name = b.fmt("gk-net-{s}", .{triple}),
+            .linkage = .static,
+            .root_module = b.createModule(.{ .target = other, .optimize = .safe, .link_libc = true }),
+        });
+        shim.root_module.addCSourceFile(.{ .file = b.path("src/agent/net.c") });
+        cross.dependOn(&shim.step);
+    }
     // The test host is a debug build: live control is on unless the option turns it off.
     const live_tests_on = agent_control orelse true;
     if (target.result.os.tag == .linux and !target.result.abi.isAndroid() and

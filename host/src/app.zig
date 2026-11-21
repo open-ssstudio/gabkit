@@ -641,6 +641,7 @@ pub fn Callbacks(comptime Game: type) type {
                 .pointer_down => |p| return pointerEvent(state, pointer, .down, p, time),
                 .pointer_move => |p| return pointerEvent(state, pointer, .move, p, time),
                 .pointer_up => |p| return pointerEvent(state, pointer, .up, p, time),
+                .pointer_cancel => return pointerEvent(state, pointer, .cancel, .{ .x = 0, .y = 0 }, time),
                 .key => |k| {
                     const sdl_key = keyToSdl(k.key, k.shift, k.ctrl, k.alt);
                     e = .{ .key = .{ .type = sdl.SDL_EVENT_KEY_DOWN, .scancode = sdl.SDL_GetScancodeFromKey(sdl_key.code, null), .key = sdl_key.code, .mod = sdl_key.mod, .down = true } };
@@ -1259,6 +1260,33 @@ test "a scripted long press fires the hold before it releases" {
     try std.testing.expectEqual(agent.Agent.Status.passed, rig.state.ctx.agent.status);
     try std.testing.expectEqualSlices(Fake.Tag, &.{ .pointer_down, .long_press, .pointer_up }, Fake.log[0..Fake.len]);
     try std.testing.expectEqual(input.InputType.long_press, Fake.up_type);
+}
+
+test "a scripted gesture that is cancelled completes nothing" {
+    const Fake = struct {
+        const Tag = std.meta.Tag(Event);
+        var log: [16]Tag = undefined;
+        var len: usize = 0;
+        pub fn event(_: *@This(), _: *Context, payload: Event) !void {
+            log[len] = payload;
+            len += 1;
+        }
+        pub fn tick(_: *@This(), _: *Context, _: f32) !void {}
+        pub fn frame(_: *@This(), _: *Context, _: f32) !void {}
+    };
+    var policy = agent_test_policy;
+    policy.long_press_time = 0.5;
+    var rig: AgentRig(Fake) = undefined;
+    try rig.init(policy);
+    defer rig.deinit();
+    rig.fixedStep(60);
+    try AgentRig(Fake).C.deliverAgent(&rig.state, .{ .pointer_down = .{ .x = 10, .y = 10 } });
+    rig.frames(5);
+    try AgentRig(Fake).C.deliverAgent(&rig.state, .pointer_cancel);
+    // Well past the hold time: no long press, no release, and the pointer is free for the next gesture.
+    rig.frames(60);
+    try std.testing.expectEqualSlices(Fake.Tag, &.{ .pointer_down, .pointer_cancel }, Fake.log[0..Fake.len]);
+    try std.testing.expect(rig.state.ctx.active_pointer == null);
 }
 
 test "real pointer events carry simulated time under a fixed step" {

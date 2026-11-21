@@ -17,11 +17,15 @@ changing what an existing command or field means, or removing one, bumps the ver
 - TCP on `127.0.0.1` only, one connection at a time. The host listens when started with `--gk-listen[=port]` (port 0
   or no port picks a free one) and is built with live control (below). Without the flag nothing listens.
 - A second connection receives `{"ok":false,"error":"busy: another client is connected"}` and is closed. The slot
-  frees when the first client disconnects; a command still running for it is cancelled. (Any local process can take
-  the slot first: loopback TCP has no way to prevent it. Without the token it can do nothing else.)
+  frees when the first client disconnects, and a command still running for it is cancelled (a held press is cancelled,
+  never released). A client that only shuts down its sending side keeps being served: every line it sent is answered
+  and the replies are sent before the host closes the connection. While it waits for a long command, another
+  connection takes over the slot and cancels that command: the host cannot tell a half-closed client that waits from
+  one that has gone. (Any local process can take the slot first: loopback TCP has no way to prevent it. Without the
+  token it can do nothing else.)
 - One JSON object per line: UTF-8, ended by `\n` (`\r\n` is accepted; blank lines are ignored). A line longer than
   65536 bytes (`wire.max_line`) is refused with `{"ok":false,"error":"line too long ..."}`; the rest of that line is
-  dropped and the connection stays usable.
+  dropped and, once the connection is authenticated, it stays usable (before that, see the next rules).
 - Requests are answered in order, one reply line per request line. A client may send several requests without waiting;
   the host runs them one at a time.
 - The host closes a connection after a missing or wrong token, after any failure before the first valid token (a line
@@ -71,9 +75,11 @@ the access list the folder gives it.
 | `cmd` | The command name (below). Unknown names are an error reply. |
 
 Every reply has `ok` and `frame` (the host's frame counter when the reply was made), except the busy refusal and
-`reply too large`; failures have `error`, a human-readable message that is the same text a failing scripted step prints. Errors never close the
-connection except for a bad token. Malformed JSON, a wrong field type, an unknown field value (a key name that does
-not exist), an unknown command and an oversized line are all error replies.
+`reply too large`; failures have `error`, a human-readable message that is the same text a failing scripted step prints. Once the connection is
+authenticated, errors never close it. Before the first valid token any failure (a bad or missing token, a line that is
+not JSON, one that is too long) gets one error reply and the host closes the connection; a bad token closes it after
+authentication too. Malformed JSON, a wrong field type, an unknown field value (a key name that does not exist), an
+unknown command and an oversized line are all error replies.
 
 Strings in requests are JSON strings and may contain any escape. Numbers are plain JSON numbers. Strings in replies
 are valid UTF-8: bytes that are not (a node's text, a log line) are replaced by U+FFFD, and a message cut to fit is cut
@@ -126,7 +132,7 @@ for PNGs up to 1 MiB (an error beyond that: give a path). With `path` the host w
 | `get` | `name` | `value`: the JSON the game's query wrote; an error if the query fails or writes nothing |
 | `record` | `action` `"start"` with `path`, or `"stop"` | `start`: `path`, `fixed_step`; `stop`: `steps`, `path` |
 | `run` | `source` (the script text) or `path` (a file the host reads); `name` | `steps`, when the script passed; its failure, as `step N (kind): reason`, is an error |
-| `cancel` | none | `cancelled`: true when a command was running (it gets the error `cancelled`); false otherwise. Honoured as soon as it is the next line the host has read; a client that disconnects cancels its command too |
+| `cancel` | none | `cancelled`: true when a command was running (it gets the error `cancelled`; a held press is cancelled, not released); false otherwise. Honoured as soon as it is the next line the host has read; a client that disconnects, or is replaced as described under Transport, cancels its command too |
 | `quit` | none | the host stops after the reply is sent; exit code 0, or 2 when a `--gk-script` of this run had failed |
 
 `query` and `tree` use the screens the game registered with `ctx.agent.addScreen`; paths are the scripts' paths, and

@@ -27,6 +27,9 @@ pub const Input = union(enum) {
     pointer_down: Vec2,
     pointer_move: Vec2,
     pointer_up: Vec2,
+    /// A gesture abandoned (live control's `cancel`, or its client left): the pointer is cancelled, never released, so
+    /// nothing is dropped, tapped or fired by it.
+    pointer_cancel,
     key: format.KeyPress,
     key_raw: format.RawKey,
     /// The release of a `key` or `key_raw`, sent on the frame after it.
@@ -408,11 +411,11 @@ pub const Agent = struct {
         a.step_failed = false;
     }
 
-    /// Drops the current step (live control's `cancel`, or its client left). A press in progress is released where it
-    /// was heading, so the game's pointer is not left down.
+    /// Drops the current step (live control's `cancel`, or its client left). A press in progress is cancelled, so the
+    /// game's pointer is not left down and the gesture completes nothing.
     pub fn cancelStep(a: *Agent) void {
         if (a.current) |step| switch (step) {
-            .tap, .long_press, .drag => if (a.phase == 1) a.emit(.{ .pointer_up = a.press.to }),
+            .tap, .long_press, .drag => if (a.phase == 1) a.emit(.pointer_cancel),
             else => {},
         };
         a.current = null;

@@ -384,13 +384,18 @@ they are given: this is a development facility, not a remote interface. The file
 link at that name is replaced, not written through) with mode 0600 on POSIX; on Windows it inherits the folder's access
 list. A missing or wrong token, any failure before the first valid token (a line that is not JSON, one that is too
 long) and 5 seconds without a token get an error reply where there is one and close the connection.
-One client at a time; a second connection is told so and closed. That is inherent to loopback TCP: another local user
+One client at a time; a second connection is told so and closed, except that a client which has shut down its sending
+side (as `printf ... | nc -N` does) is first served: every line it sent is answered and the replies are sent before the
+connection ends. If such a client may be gone rather than waiting (its long command still runs), a new connection takes
+its place and the command is cancelled, so an abandoned command never holds the slot. That is inherent to loopback TCP: another local user
 can connect first and hold the slot (they cannot drive the game without the token, but they can keep you out until
 they disconnect; the 5 second token limit bounds it).
 
 ### `gk-ctl`
 
 `zig build gk-ctl` (in `host/`) installs `zig-out/bin/gk-ctl`, a std-only client that shares only `wire.zig` with the host.
+`zig build cross` also compile-checks it and the socket shim `net.c` for Windows (`x86_64-windows-gnu`) and macOS
+(`aarch64-macos`), compile only: nothing runs there.
 
 ```
 gk-ctl [--dir DIR] [--game NAME] [--pid PID] [--port PORT --token TOKEN] [--timeout S] COMMAND [ARGS]
@@ -399,15 +404,20 @@ gk-ctl [--dir DIR] [--game NAME] [--pid PID] [--port PORT --token TOKEN] [--time
 It reads `DIR/gk-ctl/*.zon` (`DIR` is the game's `--gk-out`, default `artifacts`), tries the newest file first
 (`--game` matches the name, `--pid` the process) and moves to the next when a port refuses; `--port`/`--token` skip
 discovery. A file whose token the game refuses, or whose process no longer exists (POSIX), is skipped for the next one.
+The process check is a `kill(pid, 0)` in gk-ctl's own PID namespace: a game in another one (a container) looks dead
+and is skipped, so reach it with `--port` and `--token`.
 `--timeout S` (default 30) bounds the connection and every wait for a reply, so a game that stops answering ends in
-exit 3 instead of a hang; for `wait-ready` it is the total time to wait. Numbers are checked and sent as parsed
+`gk-ctl: no reply within S s (raise --timeout)` and exit 3 instead of a hang. A command that takes game time gets that
+time on top, at the game's frame rate (a `hello` first tells it): `wait-frames`, `wait-seconds`, `wait-until` (its
+`--timeout-frames`, default 600), `long-press`, `drag` and `step`, so `--timeout 1 wait-frames 120` works at 60 Hz. `run`
+has no known length and waits up to 600 s unless `--timeout` is given. For `wait-ready` it is the total time to wait. Numbers are checked and sent as parsed
 (`+5` is 5, `inf` and `nan` are usage errors). It prints the reply line and exits 0 for `"ok":true`, 2 for an error
 reply, 3 when no game can be reached or answers in time, and 1 for a usage error.
 
 | Command | Sends |
 |---|---|
 | `hello`, `commands`, `pause`, `resume`, `quit` | the command (`quit` ends the game with exit code 0, or 2 when a `--gk-script` it ran had failed) |
-| `cancel` | stops the running command (it gets the error `cancelled`); a long command is also cancelled when its client disconnects |
+| `cancel` | stops the running command (it gets the error `cancelled`; a press it holds is cancelled, never released, so it completes no tap, drop or long press). A command is also cancelled when its client is replaced, see below |
 | `tap PATH` / `tap X Y` | `tap` at a node path or drawable pixels (`long-press` likewise, `--frames N`) |
 | `drag FROM TO [--frames N]` | each end a path or `X,Y` |
 | `key NAME [--shift] [--ctrl] [--alt]`, `key-raw CODE [--mod M]`, `text WORDS...` | input |

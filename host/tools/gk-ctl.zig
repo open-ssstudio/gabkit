@@ -52,11 +52,15 @@ fn run(arena: std.mem.Allocator, io: Io, argv: []const []const u8) !u8 {
     var port: ?u16 = null;
     var token: ?[]const u8 = null;
     var timeout_s: u32 = 30;
+    var timeout_set = false;
     var i: usize = 0;
     while (i < argv.len and std.mem.startsWith(u8, argv[i], "--")) : (i += 2) {
         if (i + 1 >= argv.len) return error.Usage;
         const value = argv[i + 1];
-        if (std.mem.eql(u8, argv[i], "--dir")) dir = value else if (std.mem.eql(u8, argv[i], "--game")) game = value else if (std.mem.eql(u8, argv[i], "--pid")) pid = std.fmt.parseInt(u32, value, 10) catch return error.Usage else if (std.mem.eql(u8, argv[i], "--port")) port = std.fmt.parseInt(u16, value, 10) catch return error.Usage else if (std.mem.eql(u8, argv[i], "--token")) token = value else if (std.mem.eql(u8, argv[i], "--timeout")) timeout_s = std.fmt.parseInt(u32, value, 10) catch return error.Usage else return error.Usage;
+        if (std.mem.eql(u8, argv[i], "--dir")) dir = value else if (std.mem.eql(u8, argv[i], "--game")) game = value else if (std.mem.eql(u8, argv[i], "--pid")) pid = std.fmt.parseInt(u32, value, 10) catch return error.Usage else if (std.mem.eql(u8, argv[i], "--port")) port = std.fmt.parseInt(u16, value, 10) catch return error.Usage else if (std.mem.eql(u8, argv[i], "--token")) token = value else if (std.mem.eql(u8, argv[i], "--timeout")) {
+            timeout_s = std.fmt.parseInt(u32, value, 10) catch return error.Usage;
+            timeout_set = true;
+        } else return error.Usage;
     }
     if (i >= argv.len) return error.Usage;
     const name = try normalize(arena, argv[i]);
@@ -70,15 +74,18 @@ fn run(arena: std.mem.Allocator, io: Io, argv: []const []const u8) !u8 {
 
     var req: std.Io.Writer.Allocating = .init(arena);
     var save_to: ?[]const u8 = null;
-    try buildRequest(arena, io, name, args, &req.writer, &save_to);
+    var wait: Wait = .{};
+    try buildRequest(arena, io, name, args, &req.writer, &save_to, &wait);
+    // A script has no known length: wait up to ten minutes for it unless told otherwise.
+    const reply_s: u32 = if (wait.unbounded and !timeout_set) @max(timeout_s, 600) else timeout_s;
 
     if (port != null and token != null) {
         const target: Target = .{ .addr = .{ .ip4 = .loopback(port.?) }, .token = token.? };
-        return exchange(arena, io, target, req.written(), save_to, timeout_s) catch |failure| return connectionFailed(failure);
+        return exchange(arena, io, target, req.written(), save_to, reply_s, wait) catch |failure| return connectionFailed(failure);
     }
     const found = try candidates(arena, io, dir, game, pid);
     for (found) |target| {
-        return exchange(arena, io, target, req.written(), save_to, timeout_s) catch |failure| switch (failure) {
+        return exchange(arena, io, target, req.written(), save_to, reply_s, wait) catch |failure| switch (failure) {
             error.AuthFailed, error.ConnectionRefused, error.Timeout, error.HostUnreachable, error.NetworkUnreachable, error.ConnectionResetByPeer, error.EndOfStream => continue,
             else => return connectionFailed(failure),
         };
@@ -88,6 +95,7 @@ fn run(arena: std.mem.Allocator, io: Io, argv: []const []const u8) !u8 {
 }
 
 fn connectionFailed(failure: anyerror) u8 {
+    if (failure == error.NoReply) return 3;
     std.debug.print("gk-ctl: cannot talk to the game: {s}\n", .{@errorName(failure)});
     return 3;
 }
@@ -175,7 +183,10 @@ fn joinWords(arena: std.mem.Allocator, words: []const []const u8) ![]const u8 {
 }
 
 /// Writes the request without its id and token, which `exchange` adds: `{"cmd":...}`.
-fn buildRequest(arena: std.mem.Allocator, io: Io, name: []const u8, argv: []const []const u8, w: *Io.Writer, save_to: *?[]const u8) !void {
+/// What a command may take beyond an ordinary reply's wait: frames or seconds of the game's own time, or no known bound.
+const Wait = struct { frames: u64 = 0, seconds: f64 = 0, unbounded: bool = false };
+
+fn buildRequest(arena: std.mem.Allocator, io: Io, name: []const u8, argv: []const []const u8, w: *Io.Writer, save_to: *?[]const u8, wait: *Wait) !void {
     var a = try Args.init(arena, argv);
     const eql = std.mem.eql;
     if (eql(u8, name, "raw")) {
@@ -192,6 +203,7 @@ fn buildRequest(arena: std.mem.Allocator, io: Io, name: []const u8, argv: []cons
         try w.writeAll(",\"target\":");
         try writeTarget(w, r[0], if (r.len == 2) r[1] else null);
         if (frames) |f| try w.print(",\"frames\":{d}", .{try count(u32, f)});
+        if (eql(u8, name, "long-press")) wait.frames = if (frames) |f| try count(u32, f) else 30;
     } else if (eql(u8, name, "drag")) {
         const frames = try a.option("--frames");
         const r = a.rest();
@@ -201,6 +213,7 @@ fn buildRequest(arena: std.mem.Allocator, io: Io, name: []const u8, argv: []cons
         try w.writeAll(",\"to\":");
         try writeTarget(w, r[1], null);
         if (frames) |f| try w.print(",\"frames\":{d}", .{try count(u32, f)});
+        wait.frames = if (frames) |f| try count(u32, f) else 10;
     } else if (eql(u8, name, "key")) {
         const shift = a.flag("--shift");
         const ctrl = a.flag("--ctrl");
@@ -225,9 +238,11 @@ fn buildRequest(arena: std.mem.Allocator, io: Io, name: []const u8, argv: []cons
     } else if (eql(u8, name, "wait-frames")) {
         if (argv.len != 1) return error.Usage;
         try w.print(",\"frames\":{d}", .{try count(u32, argv[0])});
+        wait.frames = try count(u32, argv[0]);
     } else if (eql(u8, name, "wait-seconds")) {
         if (argv.len != 1) return error.Usage;
         try w.print(",\"seconds\":{d}", .{try number(argv[0])});
+        wait.seconds = try number(argv[0]);
     } else if (eql(u8, name, "wait-until") or eql(u8, name, "expect")) {
         const timeout = try a.option("--timeout-frames");
         const r = a.rest();
@@ -247,6 +262,7 @@ fn buildRequest(arena: std.mem.Allocator, io: Io, name: []const u8, argv: []cons
             try jsonString(w, r[1]);
         }
         if (timeout) |t| try w.print(",\"timeout_frames\":{d}", .{try count(u32, t)});
+        if (eql(u8, name, "wait-until")) wait.frames = if (timeout) |t| try count(u32, t) else 600;
     } else if (eql(u8, name, "shot")) {
         const remote = try a.option("--remote");
         const r = a.rest();
@@ -283,6 +299,7 @@ fn buildRequest(arena: std.mem.Allocator, io: Io, name: []const u8, argv: []cons
     } else if (eql(u8, name, "step")) {
         if (argv.len != 1) return error.Usage;
         try w.print(",\"n\":{d}", .{try count(u32, argv[0])});
+        wait.frames = try count(u32, argv[0]);
     } else if (eql(u8, name, "speed")) {
         if (argv.len != 1) return error.Usage;
         try w.print(",\"speed\":{d}", .{try number(argv[0])});
@@ -304,6 +321,7 @@ fn buildRequest(arena: std.mem.Allocator, io: Io, name: []const u8, argv: []cons
         };
         try w.writeAll(",\"name\":");
         try jsonString(w, argv[0]);
+        wait.unbounded = true;
         try w.writeAll(",\"source\":");
         try jsonString(w, source);
     } else if (!(eql(u8, name, "hello") or eql(u8, name, "commands") or eql(u8, name, "pause") or eql(u8, name, "resume") or eql(u8, name, "quit"))) {
@@ -315,31 +333,67 @@ fn buildRequest(arena: std.mem.Allocator, io: Io, name: []const u8, argv: []cons
 // Talking to the game
 
 /// Sends `request` (`{"cmd":...}`) with an id and the token, prints the reply and returns the exit code. A `shot`
-/// reply is decoded into `save_to` instead of printed.
-fn exchange(arena: std.mem.Allocator, io: Io, target: Target, request: []const u8, save_to: ?[]const u8, timeout_s: u32) !u8 {
+/// reply is decoded into `save_to` instead of printed. A reply may take `timeout_s` seconds, plus what `wait` needs
+/// at the game's frame rate, which a `hello` first tells.
+fn exchange(arena: std.mem.Allocator, io: Io, target: Target, request: []const u8, save_to: ?[]const u8, timeout_s: u32, wait: Wait) !u8 {
+    if (request.len < 2 or request[0] != '{') {
+        std.debug.print("gk-ctl: a raw request is a JSON object\n", .{});
+        return 1;
+    }
     const stream = try target.addr.connect(io, .{ .mode = .stream });
     defer stream.close(io);
     setTimeouts(stream, timeout_s);
     var wbuf: [1024]u8 = undefined;
     var writer = stream.writer(io, &wbuf);
-    // The first message of a connection carries the token; the line is `{"id":1,"token":"...",` plus the request body.
-    try writer.interface.print("{{\"id\":1,\"token\":\"{s}\",", .{target.token});
-    if (request.len < 2 or request[0] != '{') {
-        std.debug.print("gk-ctl: a raw request is a JSON object\n", .{});
-        return 1;
+    const rbuf = try arena.alloc(u8, 4 * 1024 * 1024);
+    var reader = stream.reader(io, rbuf);
+
+    // The first message of a connection carries the token, later ones need not.
+    var seconds = timeout_s;
+    if (wait.frames != 0 or wait.seconds != 0) {
+        try writer.interface.print("{{\"id\":0,\"token\":\"{s}\",\"cmd\":\"hello\"}}\n", .{target.token});
+        try writer.interface.flush();
+        const hello = try readReply(arena, &reader, timeout_s);
+        if (hello.reply) |h| {
+            if (!h.ok) return finish(io, hello.line, h, null, arena);
+            const hz: f64 = @floatFromInt(@max(h.hz orelse 60, 1));
+            const extra = wait.seconds + @as(f64, @floatFromInt(wait.frames)) / hz;
+            seconds = timeout_s +| @as(u32, @intFromFloat(@min(@ceil(extra), 1e9)));
+            setTimeouts(stream, seconds);
+        } else return badReply();
+        try writer.interface.writeAll("{\"id\":1,");
+    } else {
+        try writer.interface.print("{{\"id\":1,\"token\":\"{s}\",", .{target.token});
     }
     try writer.interface.writeAll(request[1..]);
     try writer.interface.writeByte('\n');
     try writer.interface.flush();
 
-    const rbuf = try arena.alloc(u8, 4 * 1024 * 1024);
-    var reader = stream.reader(io, rbuf);
-    const line = try reader.interface.takeDelimiter('\n') orelse return error.EndOfStream;
-    const Reply = struct { ok: bool = false, png_base64: ?[]const u8 = null, bytes: ?u64 = null, @"error": ?[]const u8 = null };
-    const parsed = std.json.parseFromSliceLeaky(Reply, arena, line, .{ .ignore_unknown_fields = true }) catch {
-        std.debug.print("gk-ctl: the game sent something that is not a reply\n", .{});
-        return 2;
-    };
+    const got = try readReply(arena, &reader, seconds);
+    const parsed = got.reply orelse return badReply();
+    return finish(io, got.line, parsed, save_to, arena);
+}
+
+const Reply = struct { ok: bool = false, png_base64: ?[]const u8 = null, bytes: ?u64 = null, @"error": ?[]const u8 = null, hz: ?u32 = null };
+
+fn badReply() u8 {
+    std.debug.print("gk-ctl: the game sent something that is not a reply\n", .{});
+    return 2;
+}
+
+fn readReply(arena: std.mem.Allocator, reader: *Io.net.Stream.Reader, waited_s: u32) !struct { line: []const u8, reply: ?Reply } {
+    const line = (reader.interface.takeDelimiter('\n') catch |failure| switch (failure) {
+        error.ReadFailed => {
+            std.debug.print("gk-ctl: no reply within {d} s (raise --timeout)\n", .{waited_s});
+            return error.NoReply;
+        },
+        else => return failure,
+    }) orelse return error.EndOfStream;
+    return .{ .line = line, .reply = std.json.parseFromSliceLeaky(Reply, arena, line, .{ .ignore_unknown_fields = true }) catch null };
+}
+
+/// Prints the reply (or saves its shot) and gives the exit code; a token the game refuses is an error to the caller.
+fn finish(io: Io, line: []const u8, parsed: Reply, save_to: ?[]const u8, arena: std.mem.Allocator) !u8 {
     // This game does not take our token (an older run's file, or another game): let the caller try the next one.
     if (!parsed.ok) if (parsed.@"error") |e| {
         if (std.mem.startsWith(u8, e, "bad token") or std.mem.startsWith(u8, e, "token required")) return error.AuthFailed;
@@ -370,15 +424,17 @@ fn pidAlive(pid: u32) bool {
     return std.c.kill(@intCast(pid), @fromBackingInt(@intCast(0))) == 0 or std.c._errno().* == @backingInt(std.c.E.PERM);
 }
 
+extern "ws2_32" fn setsockopt(s: Io.net.Socket.Handle, level: i32, optname: i32, optval: [*]const u8, optlen: i32) callconv(.winapi) i32;
+
 /// A reply that does not come, or a game that does not read, ends in an error after `seconds` instead of a hang.
 fn setTimeouts(stream: Io.net.Stream, seconds: u32) void {
     const handle = stream.socket.handle;
     switch (builtin.os.tag) {
         .windows => {
-            const ws2 = std.os.windows.ws2_32;
+            // std declares no setsockopt for Winsock. The values are winsock2.h's SOL_SOCKET, SO_SNDTIMEO, SO_RCVTIMEO.
             const ms: u32 = seconds *| 1000;
-            inline for (.{ ws2.SO.RCVTIMEO, ws2.SO.SNDTIMEO }) |option|
-                _ = ws2.setsockopt(handle, ws2.SOL.SOCKET, option, @ptrCast(&ms), @sizeOf(u32));
+            inline for (.{ 0x1005, 0x1006 }) |option|
+                _ = setsockopt(handle, 0xffff, option, @ptrCast(&ms), @sizeOf(u32));
         },
         .linux => if (!builtin.link_libc) {
             const linux = std.os.linux;
@@ -438,10 +494,10 @@ fn waitReady(arena: std.mem.Allocator, io: Io, dir: []const u8, game: ?[]const u
         if (attempt != 0) try io.sleep(.fromMilliseconds(100), .awake);
         if (port != null and token != null) {
             const target: Target = .{ .addr = .{ .ip4 = .loopback(port.?) }, .token = token.? };
-            if (exchange(arena, io, target, hello, null, 10)) |code| return code else |_| continue;
+            if (exchange(arena, io, target, hello, null, 10, .{})) |code| return code else |_| continue;
         }
         for (try candidates(arena, io, dir, game, pid)) |target| {
-            if (exchange(arena, io, target, hello, null, 10)) |code| return code else |_| {}
+            if (exchange(arena, io, target, hello, null, 10, .{})) |code| return code else |_| {}
         }
     }
     std.debug.print("gk-ctl: no game answered within {d} s (is it running with --gk-listen? --dir is its --gk-out)\n", .{seconds});

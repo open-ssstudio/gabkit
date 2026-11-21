@@ -172,6 +172,10 @@ pub fn main(init: std.process.Init) !void {
         try h.expect(&.{"hello"}, 0, &.{"\"ok\":true"});
     }
 
+    // A command that takes frames is waited for by its own length, not the per-reply timeout: 120 frames at 60 Hz are
+    // two seconds of game time against a one second timeout.
+    try h.expect(&.{ "--timeout", "1", "wait-frames", "120" }, 0, &.{"\"ok\":true"});
+
     // Looking.
     try h.expect(&.{ "tree", "--depth", "2" }, 0, &.{ "\"path\":\"Counter\"", "\"path\":\"Button\"", "\"truncated\":false", "\"text\":\"Tap me\"" });
     try h.expect(&.{ "tree", "Button" }, 0, &.{"\"path\":\"Button\""});

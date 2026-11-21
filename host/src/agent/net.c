@@ -19,15 +19,17 @@ typedef SOCKET gk_socket;
 #include <unistd.h>
 typedef int gk_socket;
 #define GK_INVALID (-1)
-#ifndef MSG_NOSIGNAL
-#define MSG_NOSIGNAL 0
-#endif
 #ifndef O_CLOEXEC
 #define O_CLOEXEC 0
 #endif
 #ifndef O_NOFOLLOW
 #define O_NOFOLLOW 0
 #endif
+#endif
+
+// Where a send cannot be told not to raise SIGPIPE (Windows has no such signal; Apple sets SO_NOSIGPIPE instead).
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
 #endif
 
 static int would_block(void)
@@ -116,12 +118,13 @@ int64_t gk_net_accept(int64_t listener)
     return (int64_t)s;
 }
 
-// Bytes read (> 0), 0 when nothing is waiting, -1 when the peer closed or the socket failed.
+// Bytes read (> 0), 0 when nothing is waiting, -2 when the peer has shut down its sending side (it may still read),
+// -1 when the socket failed.
 int64_t gk_net_recv(int64_t s, void *buf, size_t len)
 {
     int64_t n = (int64_t)recv((gk_socket)s, (char *)buf, (int)len, 0);
     if (n > 0) return n;
-    if (n == 0) return -1;
+    if (n == 0) return -2;
     return would_block() ? 0 : -1;
 }
 

@@ -69,6 +69,8 @@ pub const Control = struct {
     in_len: usize = 0,
     discarding: bool = false,
     authed: bool = false,
+    /// The client shut down its sending side: it asks for nothing more but may still read its answers.
+    eof: bool = false,
     connected_ns: u64 = 0,
     auth_timeout_ns: u64 = default_auth_timeout_ns,
     conn_gen: u32 = 0,
@@ -182,22 +184,26 @@ pub const Control = struct {
         if (c.client != net.invalid) {
             c.flush();
             // Until nothing is waiting, so a client that sent a line and left is seen leaving in this very frame.
-            while (c.client != net.invalid and c.in_len < c.in.len) {
-                const n = net.recv(c.client, c.in[c.in_len..]) catch {
-                    c.dropClient();
+            while (c.client != net.invalid and !c.eof and c.in_len < c.in.len) {
+                const n = net.recv(c.client, c.in[c.in_len..]) catch |failure| {
+                    if (failure == error.Eof) c.eof = true else c.dropClient();
                     break;
                 };
                 if (n == 0) break;
                 c.in_len += n;
             }
+            // A client that sent its requests and shut down still gets its answers: it is dropped once every line it
+            // sent was answered and the replies are out.
+            if (c.client != net.invalid and c.eof and c.state == .idle and c.out_len == 0 and c.big_len == 0 and
+                std.mem.indexOfScalar(u8, c.in[0..c.in_len], '\n') == null) c.dropClient();
             if (c.client != net.invalid and !c.authed and sdl.SDL_GetTicksNS() -| c.connected_ns > c.auth_timeout_ns) c.dropClient();
         }
         if (c.client == net.invalid and c.state != .idle) c.cancel(a);
-        c.acceptNew();
+        c.acceptNew(a);
         if (c.client != net.invalid and c.state != .idle) c.peekCancel(a);
     }
 
-    /// Drops the running command, whoever it was for. A press in progress is released.
+    /// Drops the running command, whoever it was for. A press in progress is cancelled.
     fn cancel(c: *Control, a: *Agent) void {
         switch (c.state) {
             .idle => return,
@@ -238,11 +244,21 @@ pub const Control = struct {
         c.dropClient();
     }
 
-    fn acceptNew(c: *Control) void {
+    fn acceptNew(c: *Control, a: *Agent) void {
         // With no client, take one and leave the rest pending: they may be from a client that came and went, and the
         // next frame's read will show that before the next is taken. With one, refuse what is waiting.
         if (c.client == net.invalid) {
             if (net.accept(c.listener)) |h| c.adopt(h);
+            return;
+        }
+        // A client that shut down its sending side is either waiting for its answers or gone; a command of a gone one
+        // would hold the slot for good. Someone else asking for it settles which.
+        if (c.eof) {
+            if (net.accept(c.listener)) |h| {
+                c.dropClient();
+                c.cancel(a);
+                c.adopt(h);
+            }
             return;
         }
         var accepted: u8 = 0;
@@ -256,6 +272,7 @@ pub const Control = struct {
     fn adopt(c: *Control, h: net.Handle) void {
         c.client = h;
         c.authed = false;
+        c.eof = false;
         c.in_len = 0;
         c.discarding = false;
         c.out_len = 0;
@@ -270,6 +287,7 @@ pub const Control = struct {
         if (c.client == net.invalid) return;
         net.close(c.client);
         c.client = net.invalid;
+        c.eof = false;
         c.in_len = 0;
         c.out_len = 0;
         c.out_sent = 0;
@@ -1379,7 +1397,7 @@ test "a command whose client left is cancelled, a held press is released, and th
     try std.testing.expect(std.mem.indexOf(u8, try r.ask(hello), "\"id\":2,\"ok\":true") != null);
     try std.testing.expect(r.agent.current == null and !r.agent.live_step);
 
-    // A press held down is let go where it was heading.
+    // A press held down is cancelled.
     r.seen.clearRetainingCapacity();
     try r.client.sendLine("{\"cmd\":\"long_press\",\"target\":{\"path\":\"Box\"},\"frames\":100000}");
     try r.frames(5);
@@ -1387,7 +1405,9 @@ test "a command whose client left is cancelled, a held press is released, and th
     r.client.close();
     r.client = try TestClient.connect(c.port);
     try std.testing.expect(std.mem.indexOf(u8, try r.ask(hello), "\"ok\":true") != null);
-    try std.testing.expect(r.seen.items[r.seen.items.len - 1][1] == .pointer_up);
+    // Cancelled, not released: a release would have dropped or tapped whatever is under it.
+    try std.testing.expect(r.seen.items[r.seen.items.len - 1][1] == .pointer_cancel);
+    for (r.seen.items) |seen| try std.testing.expect(seen[1] != .pointer_up);
 
     // A long step count.
     try r.expectReply("{\"cmd\":\"pause\"}", &.{"\"paused\":true"});
@@ -1407,6 +1427,40 @@ test "a command whose client left is cancelled, a held press is released, and th
     r.client = try TestClient.connect(c.port);
     try std.testing.expect(std.mem.indexOf(u8, try r.ask(hello), "\"ok\":true") != null);
     try std.testing.expect(!r.agent.has_script and !r.agent.exit_failed);
+}
+
+test "a client that shuts down its sending side still gets its answers" {
+    const r = try Rig.create();
+    defer r.destroy();
+    const c = r.ctl();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const hello = try std.fmt.allocPrint(std.testing.allocator, "{{\"id\":9,\"token\":\"{s}\",\"cmd\":\"hello\"}}", .{c.token});
+    defer std.testing.allocator.free(hello);
+    // One request, then the sending side is shut down at once, as `printf ... | nc -N` does.
+    var before = c.replied;
+    r.client.close();
+    r.client = try TestClient.connect(c.port);
+    try r.client.sendLine(hello);
+    try r.client.stream.shutdown(io, .send);
+    try r.waitReplies(before, 1);
+    try std.testing.expect(std.mem.indexOf(u8, (try r.client.line()).?, "\"id\":9,\"ok\":true") != null);
+    // Served, so the connection ends.
+    try r.frames(3);
+    try std.testing.expect(try r.client.line() == null);
+    try std.testing.expect(c.client == net.invalid);
+
+    // A command that takes frames is still answered after the shutdown.
+    before = c.replied;
+    r.client.close();
+    r.client = try TestClient.connect(c.port);
+    const wait = try std.fmt.allocPrint(std.testing.allocator, "{{\"id\":10,\"token\":\"{s}\",\"cmd\":\"wait_frames\",\"frames\":8}}", .{c.token});
+    defer std.testing.allocator.free(wait);
+    try r.client.sendLine(wait);
+    try r.client.stream.shutdown(io, .send);
+    try r.waitReplies(before, 1);
+    try std.testing.expect(std.mem.indexOf(u8, (try r.client.line()).?, "\"id\":10,\"ok\":true") != null);
+    try r.frames(3);
+    try std.testing.expect(c.client == net.invalid);
 }
 
 test "cancel answers the running command with an error and stops it" {
