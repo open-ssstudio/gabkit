@@ -628,20 +628,33 @@ together in a burst, subject to the clip and voice caps. SDL failures have diagn
 
 ## Effects (Effekseer)
 
-Status: step 1 of the Effekseer integration, the runtime only. `host.efk` loads, plays, transforms and updates
-effects headless; it draws nothing yet. The SDL GPU renderer backend (step 2) will add `compute`, `prepare` and
-`draw`, which return `error.NotImplemented` until then, and the texture loader: effect textures stay empty.
+Status: **parked; off by default.** GabKit's own particle module (`docs/particles.md`, in progress) is the default
+for effects. The SDL GPU renderer, GPU particles, hot reload and feature check exist unreviewed on branch
+`efk-render`. What is merged is step 1, the runtime only: `host.efk` loads, plays, transforms and updates effects
+headless; it draws nothing. `compute`, `prepare` and `draw` return `error.NotImplemented`, and effect textures stay
+empty.
+
+**Enabling it.** The host build option `effekseer` (default `false`) builds the vendored runtime and exposes
+`host.efk`. A consumer passes it as a dependency argument,
+`b.dependency("gabkit_host", .{ .target = target, .optimize = optimize, .effekseer = true })`. `addAndroidApk` builds
+its own default-off host dependency and does not forward the option, so an APK has no `host.efk` until that is wired.
+In this package, `zig build test -Deffekseer=true` is the one command that also
+runs `tests/efk.zig` (also `-Deffekseer=true` for `cross`). With the option off, no Effekseer C++ is compiled and
+libc++ is not linked, and `host.efk` is a `@compileError` ("Effekseer is disabled; build the host with
+`.effekseer = true`") that only fires where it is referenced. `src/efk/shaders.zig`, the Effekseer shader artifacts and
+`tests/efk_shaders.zig` need no C++ and stay in the default build and test. Cold `zig build test` with a fresh
+package cache dir and a warm global cache (libc++ already cached): 43 s off (48 tests) and 50 s on (54 tests).
 
 Effekseer (https://github.com/effekseer/Effekseer) is MIT-licensed. An app that ships binaries using `host.efk`, or
 Effekseer's shaders, must include [Effekseer's MIT notice](../host/third_party/effekseer/LICENSE), the way the
 [text engine notices](text.md#licences-and-notices) are included. Tag `1808`, commit `b5700082b49b`, is vendored
 under `host/third_party/effekseer/` with its `LICENSE`; the README there lists the vendored directories, what was
 left out and how to update. Only the core runtime and `EffekseerRendererCommon` are compiled (73 C++17 files, no
-renderer backends, sockets, libpng or third-party code). `host/build.zig` builds them with the C wrapper
+renderer backends, sockets, libpng or third-party code). With the option on, `host/build.zig` builds them with the C wrapper
 `host/src/efk/gk_efk.cpp` as one static library `effekseer` for every target the host builds, with `-fPIC` and
-Zig's bundled libc++ (also on Android, against the NDK libc). Every host build compiles the vendored Effekseer
-and links libc++ whether or not it uses effects: about 16 s cold on the desktop debug build and 32 to 35 s per
-Android ABI (ReleaseSafe), plus about 7 s once per target for libc++ in Zig's global cache, and cached afterwards.
+Zig's bundled libc++ (also on Android, against the NDK libc): about 16 s cold on the desktop debug build and 32 to
+35 s per Android ABI (ReleaseSafe), plus about 7 s once per target for libc++ in Zig's global cache, and cached
+afterwards.
 The archive links into a binary only through the objects `host.efk` references, so unreferenced code is dropped.
 
 `gk_efk.h` is a host-internal C wrapper (not GabKit's C ABI) with 24 `extern "C"` functions; `host.efk`
@@ -680,7 +693,7 @@ if (!mgr.exists(h)) {} // ended; instanceCount(h) and totalInstanceCount() count
   presentation: do not feed them into the simulation.
 - **Threads:** one driving thread. The wrapper never starts Effekseer worker threads.
 
-`tests/efk.zig` is the headless smoke test (`zig build test`): it loads Effekseer's own MIT sample effects from
+`tests/efk.zig` is the headless smoke test (`zig build test -Deffekseer=true`): it loads Effekseer's own MIT sample effects from
 `tests/data/efk/` (a square and a mesh effect with `Model/Cube.efkmodel`), plays and steps them in exact 30-frame
 increments, checks instance counts and that they end, replays for identical counts, exercises the transform and
 stop calls, the file loader and the allocator contract.
