@@ -254,8 +254,8 @@ GabKit is built so that coding agents can make games with it end to end, and lat
   ([Agent control](host.md#agent-control-scripted-runs)); a running development build can also be inspected and driven
   live over a loopback socket with `gk-ctl` ([live control](host.md#agent-control-live-gk-ctl)), compiled out of
   shipping builds.
-- **Iteration is live.** Where it is cheap, edits apply without a rebuild (hot reload of effects and, later, UI)
-  in desktop development builds.
+- **Iteration is live.** Where it is cheap, edits apply without a rebuild (hot reload of effects and of UI,
+  [`ui.HotReload`](ui-stack.md#hot-reload)) in desktop development builds.
 - **Docs are instructions.** Each module has a doc an agent can act on: its contract, a minimal template and
   common recipes, plus a line in the consumer skill `.agents/skills/gabkit/SKILL.md`.
 - **No closed doors for 3D.** Nothing is abstracted for 3D before a 3D renderer exists, but choices that would

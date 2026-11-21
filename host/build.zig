@@ -6,6 +6,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.option(std.builtin.OptimizeMode, "optimize", "Host tool optimization") orelse .fast;
     const effekseer = b.option(bool, "effekseer", "Build the parked Effekseer runtime and expose host.efk (see docs/host.md)") orelse false;
     const agent_control = b.option(bool, "agent-control", "Compile live agent control (--gk-listen, gk-ctl); default on for debug builds only, off for safe, fast and small (see docs/host.md)");
+    const ui_hot_reload = b.option(bool, "ui-hot-reload", "Compile host.ui_reload, the .ui.zon hot reload helper; default on for debug builds only (see docs/host.md)");
     const test_step = b.step("test", "Test host timing, batching, uploads and shader artifacts");
     const shaders = b.step("shaders", "Regenerate the committed SPIR-V and MSL");
     const cross = b.step("cross", "Build Android libraries and compile-check the iOS host");
@@ -23,11 +24,11 @@ pub fn build(b: *std.Build) void {
     } else {
         shaders.dependOn(&b.addFail("Run zig build shaders -Dregenerate-shaders=true to enable shader dependencies").step);
     }
-    const native = addHost(b, target, optimize, effekseer, agent_control) orelse return;
+    const native = addHost(b, target, optimize, effekseer, agent_control, ui_hot_reload) orelse return;
     b.modules.put(b.allocator, "gk_host", native.host) catch @panic("out of memory");
     if (!b.isRoot()) return;
 
-    const debug = addHost(b, target, .debug, effekseer, agent_control) orelse return;
+    const debug = addHost(b, target, .debug, effekseer, agent_control, ui_hot_reload) orelse return;
     const tests = b.addTest(.{ .root_module = debug.host });
     test_step.dependOn(&b.addRunArtifact(tests).step);
 
@@ -42,6 +43,28 @@ pub fn build(b: *std.Build) void {
     agent_smoke.has_side_effects = true;
     agent_smoke.stdio = .inherit;
     b.step("agent-smoke", "Drive the example headless with its smoke script; a failed step exits with code 2").dependOn(&agent_smoke.step);
+    // UI hot reload: the example reloads its `.ui.zon` sources while a script runs (tests/reload.zig edits them).
+    if (ui_hot_reload orelse true) {
+        const reload_exe = executable(b, debug, "host-reload-example", "example/reload.zig");
+        const reload_runner = b.addExecutable(.{
+            .name = "reload-test",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tests/reload.zig"),
+                .target = debug.host.resolved_target.?,
+                .optimize = .debug,
+            }),
+        });
+        const reload_tests = b.addRunArtifact(reload_runner);
+        reload_tests.addArtifactArg(reload_exe);
+        reload_tests.addArgs(&.{ ".", "artifacts/reload-test" });
+        reload_tests.setCwd(b.path("."));
+        reload_tests.has_side_effects = true;
+        reload_tests.stdio = .inherit;
+        b.step("test-reload", "Run the reload example headless, edit its .ui.zon source, check the screen followed").dependOn(&reload_tests.step);
+        test_step.dependOn(&reload_tests.step);
+    } else {
+        b.step("test-reload", "Needs -Dui-hot-reload=true").dependOn(&b.addFail("UI hot reload is disabled; run zig build test-reload -Dui-hot-reload=true").step);
+    }
 
     // The command-line client of live control; it shares only the wire definitions with the host.
     const wire = b.createModule(.{ .root_source_file = b.path("src/agent/wire.zig"), .target = target, .optimize = optimize });
@@ -381,7 +404,7 @@ pub fn build(b: *std.Build) void {
         consumer.dependOn(&b.addInstallFile(mobile_consumer.path(b, "lib/libmain.so"), b.fmt("cross/{s}/libmain.so", .{abi})).step);
 
         const android = androidTarget(b, arch);
-        const audio_host = addHost(b, android, cross_optimize, effekseer, agent_control) orelse return;
+        const audio_host = addHost(b, android, cross_optimize, effekseer, agent_control, ui_hot_reload) orelse return;
         const audio_fixture = b.createModule(.{
             .root_source_file = b.path("tests/audio_android.zig"),
             .target = android,
@@ -392,7 +415,7 @@ pub fn build(b: *std.Build) void {
     cross.dependOn(consumer);
     if (b.graph.environ_map.get("IOS_SDKROOT")) |_| {
         const ios_target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .ios });
-        const ios = addHost(b, ios_target, cross_optimize, effekseer, agent_control) orelse return;
+        const ios = addHost(b, ios_target, cross_optimize, effekseer, agent_control, ui_hot_reload) orelse return;
         const ios_lib = b.addLibrary(.{
             .name = "main",
             .linkage = .static,
@@ -574,7 +597,7 @@ fn patchStbRepeated(a: std.mem.Allocator, header: []const u8, count: usize, old:
     return std.mem.replaceOwned(u8, a, header, old, new) catch @panic("out of memory");
 }
 
-fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, effekseer: bool, agent_control: ?bool) ?Modules {
+fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, effekseer: bool, agent_control: ?bool, ui_hot_reload: ?bool) ?Modules {
     const stb = b.lazyDependency("stb", .{}) orelse return null;
     const android = target.result.abi.isAndroid();
     const ios = target.result.os.tag == .ios;
@@ -636,6 +659,7 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     }
     const options = b.addOptions();
     options.addOption(bool, "effekseer", effekseer);
+    options.addOption(bool, "ui_hot_reload", ui_hot_reload orelse (optimize == .debug));
     const live_control = agent_control orelse (optimize == .debug);
     options.addOption(bool, "agent_control", live_control);
     host.addOptions("host_options", options);

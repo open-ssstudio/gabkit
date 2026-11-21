@@ -115,7 +115,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
         break :blk try std.fmt.allocPrint(a, "{f}\n", .{std.zon.fmt(catalog, .{})});
     } else null;
     const zig_bytes = if (zig_path != null)
-        try @import("bindings.zig").generate(a, decoded, binding_hash)
+        try ui.bindings.generate(a, decoded, binding_hash)
     else
         null;
     if (sidecar_path) |path| try cwd.writeFile(init.io, .{ .sub_path = path, .data = catalog_bytes.? });

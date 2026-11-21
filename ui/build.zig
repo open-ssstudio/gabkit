@@ -40,6 +40,7 @@ pub fn build(b: *std.Build) void {
     tests.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = ui })).step);
     const bake = tool(b, ui, "ui-bake", "tools/bake.zig");
     b.installArtifact(bake);
+    b.installArtifact(tool(b, ui, "ui-reload-check", "tools/reload_check.zig"));
 
     const importer = tool(b, ui, "ui-import", "tools/import.zig");
     importer.root_module.addImport("gk_gum", gabkit.module("gk_gum"));

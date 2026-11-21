@@ -1119,3 +1119,73 @@ test "default text reserve and 1600 live layouts across 32 screens stay within b
     try std.testing.expect(text_bytes + ui_bytes < 18 * mib);
     try std.testing.expect(counts.allocations < 6500);
 }
+
+test "hot reload carries rich text written with setRich and text arguments through a real engine" {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const gold = @embedFile("testdata/rich/Gold.ui.zon");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "Rich.ui.zon", .data = @embedFile("testdata/rich/Rich.ui.zon") });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "Gold.ui.zon", .data = gold });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "gem.png", .data = @embedFile("testdata/rich/gem.png") });
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", scratch);
+    var diag: std.zon.parse.Diagnostics = undefined;
+    const names = try std.zon.parse.fromSlice(ui.bake.RichNames, .{
+        .gpa = a,
+        .arena = scratch,
+        .source = @embedFile("testdata/rich/names.zon"),
+        .diagnostics = &diag,
+    });
+    var sink: std.Io.Writer.Allocating = .init(a);
+    defer sink.deinit();
+    var hot = try ui.HotReload.init(a, std.testing.io, .{ .dir = dir, .rich_names = names }, &sink.writer);
+    defer hot.deinit();
+
+    const assets: []const shaped.FontAsset = &.{.{ .path = "fixture.ttf", .bytes = @embedFile("testdata/rich/fixture.ttf") }};
+    const files: []const shaped.FontFile = &.{.{ .path = "fixture.ttf" }};
+    var engine = try shaped.Engine.init(a, .failing, .{ .assets = assets, .default_fonts = files });
+    defer engine.deinit();
+    _ = try engine.addStyle(.{ .name = "body", .fonts = files, .size = 19 });
+    const options: ui.host.Options = .{ .pixels = .{ 320, 120 }, .engine = engine.apiEngine() };
+    var screen: ui.Screen = undefined;
+    try hot.create(a, &screen, "Rich", options, null, null);
+    defer screen.deinit();
+
+    const capacity: ui.rich.Capacity = .{ .text = 64, .runs = 2, .styles = 2, .objects = 0, .links = 0, .slots = 0, .depth = 2 };
+    var builder = ui.host.rich.Builder.init(try capacity.alloc(scratch));
+    try builder.push(.{ .underline = true });
+    try builder.text("Written");
+    try builder.pop();
+    const label = screen.node(screen.runtime.find("Label").?);
+    // The authored label is a localized template (it has a key); setRich replaces it with a keyless wire.
+    try label.setRich(builder.result());
+    const argument = "<b>literal</b>";
+    var args: ui.rich.Arguments = @splat(null);
+    args[0] = argument;
+    const arguments = screen.node(screen.runtime.find("Arguments").?);
+    try arguments.set(.visible, true);
+    try arguments.setTextArgs(&args);
+    args[0] = null;
+    const before = try screen.frame();
+    const label_before = before.list.commands.len;
+    const wire_before = try scratch.dupe(u8, screen.runtime.readNode(label.id).?.p.text.?.str.baked_rich.wire);
+
+    // Any source change swaps the screens.
+    const edited = try std.mem.replaceOwned(u8, scratch, gold, ".w = 96", ".w = 97");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "Gold.ui.zon", .data = edited });
+    try std.testing.expectEqual(ui.reload.Outcome.reloaded, hot.check());
+    try std.testing.expectEqual(@as(u32, 3), hot.report.carried);
+    try std.testing.expectEqual(@as(u32, 0), hot.report.dropped);
+
+    const now = screen.runtime.readNode(screen.runtime.find("Label").?).?;
+    try std.testing.expectEqualSlices(u8, wire_before, now.p.text.?.str.baked_rich.wire);
+    try std.testing.expect(now.p.text.?.str.baked_rich.key == null);
+    const argument_node = screen.runtime.readNode(screen.runtime.find("Arguments").?).?;
+    try std.testing.expectEqualStrings(argument, argument_node.text_args.?.table[0].?);
+    const after = try screen.frame();
+    try std.testing.expectEqual(label_before, after.list.commands.len);
+    const span = screen.commands(screen.runtime.find("Arguments").?).?;
+    try std.testing.expectEqual(argument.len, span.end - span.begin);
+}
