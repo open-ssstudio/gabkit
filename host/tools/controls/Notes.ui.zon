@@ -1,0 +1,39 @@
+// A multi-line notes box. `Clip` is the clipping node the wrapped value scrolls inside; `Sel0`..`Sel4` are the
+// selection bars, one per visible line (the clip shows at most four lines of 27 px, so five bars cover it).
+.{
+    .kind = .component,
+    .name = "Notes",
+    .root = .{
+        .name = "Notes",
+        .size = .{ .w = 460, .h = 96 },
+        .children = .{
+            .{ .name = "Frame", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "#1B1E26" } },
+            .{
+                .name = "Placeholder",
+                .size = .{ .w = 440, .h = 30 },
+                .offset = .{ 10, 6 },
+                .text = .{ .style = "ui", .str = "Notes (Ctrl+Enter submits)", .halign = .start, .valign = .start, .wrap = .none, .tint = "#6C7385" },
+            },
+            .{
+                .name = "Clip",
+                .size = .{ .w = 440, .h = 84 },
+                .offset = .{ 10, 6 },
+                .clip = true,
+                .children = .{
+                    .{ .name = "Sel0", .size = .{ .w = 0, .h = 27 }, .visible = false, .sprite = .{ .tex = "white.png", .tint = "#3B5BA5" } },
+                    .{ .name = "Sel1", .size = .{ .w = 0, .h = 27 }, .visible = false, .sprite = .{ .tex = "white.png", .tint = "#3B5BA5" } },
+                    .{ .name = "Sel2", .size = .{ .w = 0, .h = 27 }, .visible = false, .sprite = .{ .tex = "white.png", .tint = "#3B5BA5" } },
+                    .{ .name = "Sel3", .size = .{ .w = 0, .h = 27 }, .visible = false, .sprite = .{ .tex = "white.png", .tint = "#3B5BA5" } },
+                    .{ .name = "Sel4", .size = .{ .w = 0, .h = 27 }, .visible = false, .sprite = .{ .tex = "white.png", .tint = "#3B5BA5" } },
+                    .{
+                        .name = "Value",
+                        .size = .{ .w = 440, .h = 84 },
+                        .text = .{ .style = "ui", .str = "", .halign = .start, .valign = .start, .wrap = .word, .tint = "#FFFFFF" },
+                    },
+                    .{ .name = "Caret", .size = .{ .w = 2, .h = 24 }, .sprite = .{ .tex = "white.png", .tint = "#FFFFFF" } },
+                },
+            },
+        },
+    },
+    .behaviors = .{"text_input"},
+}

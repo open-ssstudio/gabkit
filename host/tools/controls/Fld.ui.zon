@@ -1,3 +1,5 @@
+// A single-line text field. `Clip` is the clipping node the value scrolls inside: it has the size of the text area and
+// holds the value node and the caret and selection, so a long text scrolls to the caret (docs/ui-stack.md, text input).
 .{
     .kind = .component,
     .name = "Fld",
@@ -12,14 +14,21 @@
                 .offset = .{ 10, 0 },
                 .text = .{ .style = "ui", .str = "Type here", .halign = .start, .valign = .center, .wrap = .none, .tint = "#6C7385" },
             },
-            .{ .name = "Selection", .size = .{ .w = 0, .h = 24 }, .offset = .{ 10, 6 }, .visible = false, .sprite = .{ .tex = "white.png", .tint = "#3B5BA5" } },
             .{
-                .name = "Value",
+                .name = "Clip",
                 .size = .{ .w = 440, .h = 36 },
                 .offset = .{ 10, 0 },
-                .text = .{ .style = "ui", .str = "", .halign = .start, .valign = .center, .wrap = .none, .tint = "#FFFFFF" },
+                .clip = true,
+                .children = .{
+                    .{ .name = "Selection", .size = .{ .w = 0, .h = 24 }, .offset = .{ 0, 6 }, .visible = false, .sprite = .{ .tex = "white.png", .tint = "#3B5BA5" } },
+                    .{
+                        .name = "Value",
+                        .size = .{ .w = 440, .h = 36 },
+                        .text = .{ .style = "ui", .str = "", .halign = .start, .valign = .center, .wrap = .none, .tint = "#FFFFFF" },
+                    },
+                    .{ .name = "Caret", .size = .{ .w = 2, .h = 24 }, .offset = .{ 0, 6 }, .sprite = .{ .tex = "white.png", .tint = "#FFFFFF" } },
+                },
             },
-            .{ .name = "Caret", .size = .{ .w = 2, .h = 24 }, .offset = .{ 10, 6 }, .sprite = .{ .tex = "white.png", .tint = "#FFFFFF" } },
         },
     },
     .behaviors = .{"text_input"},

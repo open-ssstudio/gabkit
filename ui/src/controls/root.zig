@@ -1,5 +1,6 @@
 //! Controls for GabKit UI that are built on the runtime and the text API: `Controls` (button, toggle, check box, radio
-//! button, tab group, scroll view, draggable, keyboard focus) and the single-line `TextInput` with its `Editor`.
+//! button, tab group, scroll view, draggable, keyboard focus) and `TextInput` (single-line or multi-line, scrolling to the
+//! caret) with its `Editor`.
 
 pub const edit = @import("edit.zig");
 pub const unicode = @import("unicode.zig");

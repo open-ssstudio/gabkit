@@ -76,9 +76,12 @@ the physical direction matters, such as a zoom. `ctx.setCursor(.arrow | .hand | 
 without one keeps the current cursor. Scripts and live control inject them with the `hover` and `wheel` steps, only into a game that set the flag; for any
 other game the step fails with "did not opt in".
 `gk_ui_controls.Controls.hover`, `hoverLeave` and `wheel` take these events; the controls gallery
-(`tools/controls-demo.zig`) is the example.
+(`tools/controls-demo.zig`) is the example. The gallery also shows the text input wiring for a long single-line
+field and a multi-line notes box: it routes SDL text, editing and key events to whichever of its `TextInput`s is
+focused, maps Page Up and Page Down to `Key.page_up` and `page_down`, and passes the Ctrl modifier so Ctrl+Enter
+submits the notes (`docs/ui-stack.md` section 6, text input).
 
-Source-breaking changes of this release: `gk_ui_controls.Key` gained `tab`, `space`, `up` and `down`, and
+Source-breaking changes of this release: `gk_ui_controls.Key` gained `tab`, `space`, `up`, `down`, `page_up` and `page_down`, and
 `host.app.Event` gained `hover`, `hover_leave` and `wheel` (and `agent.Input`, `agent.Step` and the live `Cmd`
 gained `hover` and `wheel`). A `switch` over any of them without an `else` prong needs the new cases; games that
 do not set `hover_and_wheel` never receive the new events.

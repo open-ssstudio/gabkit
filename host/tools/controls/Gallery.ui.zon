@@ -1,7 +1,7 @@
 .{
     .kind = .screen,
     .name = "Gallery",
-    .canvas = .{ 480, 640 },
+    .canvas = .{ 480, 800 },
     .root = .{
         .name = "Gallery",
         .children = .{
@@ -36,6 +36,9 @@
                 .text = .{ .style = "ui", .str = "ready", .halign = .start, .valign = .center, .wrap = .none, .tint = "#9AA3B8" },
             },
             .{ .name = "Off", .instance = "Btn", .overrides = .{ .x = 10, .y = 598, .@"Label.text" = "Disabled" } },
+            // Text input scrolling and multi-line (U4d): a long single-line field and a notes box.
+            .{ .name = "Long", .instance = "Fld", .overrides = .{ .x = 10, .y = 644 } },
+            .{ .name = "Notes", .instance = "Notes", .overrides = .{ .x = 10, .y = 690 } },
         },
     },
 }
