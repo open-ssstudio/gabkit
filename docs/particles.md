@@ -15,7 +15,9 @@ a game may depend on a particle.
 | It is high volume (hundreds of particles, many instances) and must be cheap | Few instances, large and rich |
 | It must diff and review as text and reload while the game runs | The authored `.efkefc` is the source of truth |
 
-Both can share a frame; neither depends on the other.
+Both can share a frame; neither depends on the other. Effekseer is **opt-in and off by default**: it is parked in the host
+behind `.effekseer = true` (`zig build -Deffekseer=true`), see `docs/host.md` "Effects (Effekseer)" (and `docs/effects.md`
+once it lands). Particles need no option.
 
 ## An effect
 
