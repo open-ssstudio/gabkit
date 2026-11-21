@@ -2,7 +2,7 @@
 
 `gabkit.particles` (also `gk_particles`) is GabKit's own particle module: effects defined as plain data in `.zon`,
 Unity-Shuriken-style modules, a CPU simulation with zero allocation per step, and draw instances the host sends through
-its sprite layers. It is headless (no SDL), 2D, and meant for **simple high-volume gameplay effects written by hand or
+its sprite layers (the instanced particle layer by default). It is headless (no SDL), 2D, and meant for **simple high-volume gameplay effects written by hand or
 by agents**: hit sparks, coin bursts, dust, auras, level-up flourishes. Presentation only: nothing in the simulation of
 a game may depend on a particle.
 
@@ -18,6 +18,8 @@ a game may depend on a particle.
 Both can share a frame; neither depends on the other. Effekseer is **opt-in and off by default**: it is parked in the host
 behind `.effekseer = true` (`zig build -Deffekseer=true`), see `docs/host.md` "Effects (Effekseer)" (and `docs/effects.md`
 once it lands). Particles need no option.
+
+The measured cost of the two on one workload is in [Benchmark vs Effekseer](#benchmark-vs-effekseer).
 
 ## An effect
 
@@ -224,24 +226,48 @@ set's region id (`Instance.no_region` for a solid square), and the renderer's bl
 
 ## Drawing (host adapter)
 
-`host.particles` (`host/src/particles.zig`) fills the host's draw commands from instances. Like `Drawer.loadSpriteSet` it
+`host.particles` (`host/src/particles.zig`) fills the host's draw data from instances. Like `Drawer.loadSpriteSet` it
 takes the instances and the sprite set structurally (`particles.Instance`, `anim.SpriteSet`), so the host package imports
-neither module:
+neither module. **The default path is the instanced particle layer** (`Layer.particles`, `docs/host.md`): one draw per
+blend, with rotation, a per-particle straight tint (alpha included) and flip done in the vertex shader, and 32 bytes per
+particle instead of a `gpu.World` quad (4 vertices) each:
 
 ```zig
+const sheet = try drawer.loadSpriteSheet(set, pages, .{});    // once; set.regions is the 28-byte gk_anim.Region
 const n = system.emit(&instances);
-const w = host.particles.world(&world, instances[0..n], set, sheet.texture, .{ .origin = view_origin, .scale = view_scale, .diag = &diag });
-layers[i] = .{ .world = world[0..w] };
+var layers: [host.particles.layer_blends.len]gpu.Layer = undefined;   // at most one per blend
+const used = host.particles.particleLayers(&layers, &records, instances[0..n], set, sheet, .{ .origin = view_origin, .scale = view_scale, .diag = &diag });
+// submit `used` in paint order (`gpu.Frame.layers`, with `.ui` and other layers around it)
 ```
 
+- `particleLayers` fills `records` (a `[]gpu.ParticleInstance` with room for every instance) through `particleInstances`
+  once per host blend (`straight_alpha`, `premultiplied_alpha`, `additive`, `additive_premultiplied`) and returns one
+  `gpu.ParticleLayer` per blend that has particles, borrowing `records`. **One particle layer per blend mode:** the host
+  blend follows the instance's effect blend and its page's alpha mode (`hostBlend`), so a set with several pages of
+  different alpha modes can need up to four. `particleInstances(out, instances, set, diag, blend)` is the single-blend
+  building block. The record's anchor is the pivot's position after turning the frame about its centre, `scale` is the
+  size over the frame's longer edge, `scale_y` stays 0 (uniform), `rotation` is the instance's, and `tint` is the
+  straight colour and alpha (the shader premultiplies for premultiplied blends).
+- Draw order is blend by blend (the order of `layer_blends`), not the emit order, so particles of different blends do
+  not interleave by `renderer.layer` or emitter. Within a blend the emit order holds. When exact interleaving matters,
+  use `world`, which draws one command per instance in emit order.
+- An instance without a region is a solid square, which the particle layer cannot draw: `particleInstances` skips it and
+  counts it in `diag.solids`. `host.particles.solids(&squares, instances[0..n], view)` writes those as `gpu.World` solid
+  squares (the same ones `world` draws, without rotation) to submit as a `.world` layer after the particle layers, so
+  they sit on top rather than in emit order. `fx-preview` does this, so an effect without a `.texture` draws fully in
+  both modes.
 - `world` writes one `gpu.World` per instance: a sprite with the region's page, rotation, a per-particle tint
   (premultiplied for the premultiplied blends) and the blend mapped from the effect and the page's alpha mode. An
   instance without a region becomes a solid square (which does not rotate); so does one naming a region the set lacks,
   which is also counted in the caller-owned `diag.unknown_regions` (the adapter keeps no global state). Sprites rotate and scale about the centre of
   the **untrimmed** frame, so trimmed and off-centre-pivot art behaves.
-- The instanced sprite layer (`Layer.sprites`) has no rotation, per-sprite tint or per-sprite blend, so it cannot draw
+- The army sprite layer (`Layer.sprites`) has no rotation, per-sprite tint or per-sprite blend, so it cannot draw
   fading, spinning particles. `spriteInstances` fills its 16-byte records anyway for the cases it fits (a crowd of upright,
   uniformly coloured particles; the layer carries one tint and blend); it drops rotation and colour.
+- On the 2,000-particle `stress.zon` (additive, one blend) the particle layer draws in 1 draw with about 63 KB uploaded
+  per frame against 634 KB for `world`, and the drawer's prepare plus staging drops from about 0.077 ms to 0.0024 ms
+  (ReleaseFast, llvmpipe; `fx-preview --check` against `--check --world`). The adapter fill is about equal (0.08 ms, mostly
+  `emit`), so the saving is in the drawer and the upload.
 
 ## Hot reload
 
@@ -269,21 +295,141 @@ watcher.collect(&system);
 
 ```sh
 cd host
-zig build fx-preview -- <effect.zon> [--sprites <baked set prefix>] [--watch] [--shot out.png] [--seconds S] [--check]
+zig build fx-preview -- <effect.zon> [--sprites <baked set prefix>] [--watch] [--shot out.png] [--seconds S] [--check] [--world]
 ```
 
 Run from the repository root by the build step, so paths are relative to it. It opens a window with a dark background and
 plays the effect at the centre (replayed half a second after it finishes); click to play it at the cursor; counts go to
-the log. `--watch` reloads the file when it changes. Without `--sprites` it draws with the built-in `fx` set generated by
+the log. It draws through the instanced particle layer; `--world` draws per-particle `gpu.World` quads instead, for
+comparison. `--watch` reloads the file when it changes. Without `--sprites` it draws with the built-in `fx` set generated by
 `tools/fx-gen.zig` (clips `dot`, `star`, `ring`, `spark`, `smoke`, `coin`, `twinkle`; no third-party art); a baked set
 prefix names `<prefix>.gkss` and `<prefix>-0.png`, ... from `zig build sprite-bake`.
 
 - `--shot out.png --seconds S` simulates S seconds (default 0.4) of a fresh play offscreen and writes one frame.
 - `--check` is headless (`host/tools/fx/stress.zon` is its high-volume case). It plays the effect for 480 fixed steps, with offscreen rendering when a GPU device exists, and
-  prints particles peak, emitted, dropped, instances drawn, draws, the median step time, and the allocation bytes and
-  calls through a counting allocator over the 300 measured frames. It fails on any warm allocation.
+  prints particles peak, emitted, dropped, instances drawn, draws, the median step time, the median adapter fill time
+  (drain plus records), the median drawer prepare time (prepare plus staging), the median upload bytes per frame, and the
+  allocation bytes and calls through a counting allocator over the 300 measured frames. It fails on any warm allocation.
 
 `cd host && zig build test` runs `--check` for each example and the adapter's unit tests.
+
+## Benchmark vs Effekseer
+
+`zig build fx-bench -Deffekseer=true` (`host/tools/fx-bench.zig`) plays the same effect shape in both systems in one offscreen frame loop and prints
+the tables below. Run it from `host/`:
+
+```sh
+cd host
+VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json taskset -c 6-11 \
+  zig build fx-bench -Deffekseer=true -- --counts 500,2000,10000 [--frames 600] [--shot-dir artifacts/fx-bench] [--shot-count 2000]
+```
+
+**Machine and date:** homefed (Core i5-13600KF, 6 P-cores + 8 E-cores; the run is pinned to P-core threads 6-11 so a thread never lands on an
+E-core), lavapipe (llvmpipe, LLVM 22.1.8) at 800x600, Zig 0.17.1, ReleaseFast, 2026-11-21. 600 warm and 600 measured frames at 60 Hz; each cell is
+the median of three full runs (medians and 95th percentiles per run). CPU time is the thread CPU clock, so lavapipe's own worker threads do not
+count. **GPU time is not measured**: lavapipe is a CPU rasterizer and says nothing about a phone's GPU.
+
+**Workload.** K staggered plays of one finite sprite effect, each replayed every 3 s so the live count is steady, spread over the screen at the
+same positions in both systems; K comes from a one-play calibration so both reach about the same live count (the tables show the real counts).
+Effekseer plays its own MIT sample `Simple_Sprite_FixedYAxis.efk` (`host/tests/data/efk/`, the closest plain sprite emitter among the samples:
+60 sprites per second for 1.2 s from a horizontal line, 1.6 s lifetime, textured with the soft dot `Particle01.png`, random pastel colour, almost
+static). Our effect is `host/tools/fx/bench_stream.zon`, matched to it: the same rate, emission time, lifetime, line spawn, additive soft-dot
+sprite (the fx set's `dot`), random colour between two pastels, alpha fading over life. Differences: Effekseer's sprites are about six times
+taller than wide (our sprites are square, so ours look like round dots, theirs like vertical streaks), its colour is a random hue and ours a
+random mix of two pastels, its blend and motion were matched by eye (the blend is not readable from the file, and the sample is binary), and its
+nodes are 3D (one root instance per play is subtracted from the live count). The shots (`artifacts/fx-bench/fx-bench-<system>-2000.png`, written
+by the run) show dense additive blobs saturating to white on horizontal lines; Effekseer's and ours are comparable in density, colour family and
+blend, not pixel-alike, and the `gabkit-particle-layer` shot is indistinguishable from the `gabkit` (`world`) one.
+
+**Columns.** `gabkit`: `System.step`, `System.emit` and `host.particles.world` (one `gpu.World` sprite per particle, rotation, colour and
+blend per particle). `gabkit-particle-layer`: the same simulation drawn through `host.particles.particleLayers` and the instanced particle layer
+(`Layer.particles`, one 32-byte record and one draw per blend); it draws the same picture as `world` (colour, fade, rotation).
+`effekseer`: `Manager.update`, then `Layer.external` (record and upload inside the drawer's prepare, replay in its render pass).
+
+
+#### 500 live particles
+
+| per frame | gabkit | gabkit-particle-layer | effekseer |
+|---|---:|---:|---:|
+| live particles, mean (peak) | 499 (500) | 499 (500) | 513 (528) |
+| plays of the effect (K) | 13 | 13 | 13 |
+| simulation, ns median / p95 | 3219 / 3584 | 3216 / 3543 | 34969 / 37492 |
+| draw build (emit + adapter \| camera), ns median / p95 | 10073 / 10990 | 10039 / 10970 | 258 / 341 |
+| drawer prepare (setup, geometry, staging, Effekseer record + upload), ns median / p95 | 15471 / 16683 | 1409 / 1784 | 40598 / 44654 |
+| drawer encode + submit, ns median / p95 | 2131 / 3181 | 2172 / 3037 | 4419 / 7288 |
+| total effect CPU, ns median / p95 | 31065 / 33561 | 16948 / 19420 | 80234 / 89073 |
+| total effect CPU per particle, ns median | 62.2 | 34.0 | 156.5 |
+| empty-frame floor inside the total, ns median | 2030 | 2006 | 1997 |
+| total minus floor per particle, ns median | 58.2 | 29.9 | 152.6 |
+| draw calls (Effekseer: recorded | drawer) | 1.0 | 1.0 | 12.3 \| 12.3 |
+| upload bytes, mean (Effekseer: recorded | drawer) | 159745 | 15975 | 49226 \| 0 |
+| GabKit allocation, bytes (calls) over warm frames | 0 (0) | 0 (0) | 0 (0) |
+| Effekseer hook allocation, bytes (calls) over warm frames | n/a | n/a | 2927312 (7582) |
+| memory after warm-up: counted live | C heap delta, bytes | 167150 \| 1434416 | 112222 \| 791216 | 7253702 \| 18418928 |
+
+#### 2000 live particles
+
+| per frame | gabkit | gabkit-particle-layer | effekseer |
+|---|---:|---:|---:|
+| live particles, mean (peak) | 1997 (1998) | 1997 (1998) | 2012 (2062) |
+| plays of the effect (K) | 52 | 52 | 51 |
+| simulation, ns median / p95 | 12101 / 12665 | 12060 / 13029 | 150091 / 176152 |
+| draw build (emit + adapter \| camera), ns median / p95 | 41735 / 43440 | 41857 / 45412 | 651 / 790 |
+| drawer prepare (setup, geometry, staging, Effekseer record + upload), ns median / p95 | 58359 / 61321 | 3031 / 3681 | 165331 / 186443 |
+| drawer encode + submit, ns median / p95 | 2958 / 5193 | 2763 / 4863 | 13250 / 15332 |
+| total effect CPU, ns median / p95 | 115409 / 121494 | 59613 / 65519 | 329950 / 374350 |
+| total effect CPU per particle, ns median | 57.8 | 29.9 | 164.0 |
+| empty-frame floor inside the total, ns median | 2024 | 2007 | 2205 |
+| total minus floor per particle, ns median | 56.8 | 28.8 | 162.9 |
+| draw calls (Effekseer: recorded | drawer) | 1.0 | 1.0 | 48.2 \| 48.2 |
+| upload bytes, mean (Effekseer: recorded | drawer) | 638979 | 63898 | 193120 \| 0 |
+| GabKit allocation, bytes (calls) over warm frames | 0 (0) | 0 (0) | 0 (0) |
+| Effekseer hook allocation, bytes (calls) over warm frames | n/a | n/a | 11486560 (29750) |
+| memory after warm-up: counted live | C heap delta, bytes | 614152 \| 1502800 | 409224 \| 226864 | 11451598 \| 22458432 |
+
+#### 10000 live particles
+
+| per frame | gabkit | gabkit-particle-layer | effekseer |
+|---|---:|---:|---:|
+| live particles, mean (peak) | 9984 (9984) | 9984 (9984) | 10019 (10262) |
+| plays of the effect (K) | 260 | 260 | 254 |
+| simulation, ns median / p95 | 65385 / 73327 | 62208 / 69045 | 2061158 / 2409102 |
+| draw build (emit + adapter \| camera), ns median / p95 | 254978 / 290030 | 227165 / 255597 | 1091 / 1639 |
+| drawer prepare (setup, geometry, staging, Effekseer record + upload), ns median / p95 | 506928 / 609979 | 23212 / 30327 | 1597293 / 1757881 |
+| drawer encode + submit, ns median / p95 | 17969 / 20841 | 10855 / 16323 | 42346 / 47471 |
+| total effect CPU, ns median / p95 | 839160 / 987910 | 323020 / 363878 | 3707015 / 4192382 |
+| total effect CPU per particle, ns median | 84.1 | 32.4 | 370.0 |
+| empty-frame floor inside the total, ns median | 1982 | 2010 | 2019 |
+| total minus floor per particle, ns median | 83.9 | 32.2 | 369.8 |
+| draw calls (Effekseer: recorded | drawer) | 1.0 | 1.0 | 170.1 \| 170.1 |
+| upload bytes, mean (Effekseer: recorded | drawer) | 3194880 | 319488 | 961814 \| 0 |
+| GabKit allocation, bytes (calls) over warm frames | 0 (0) | 0 (0) | 0 (0) |
+| Effekseer hook allocation, bytes (calls) over warm frames | n/a | n/a | 57208208 (148168) |
+| memory after warm-up: counted live | C heap delta, bytes | 2997832 \| 7426832 | 1992904 \| 1877328 | 33827298 \| 47712960 |
+
+Rows: `simulation` is the play calls and `step` or `update`. `draw build` is our `emit` and adapter (Effekseer: camera update). `drawer prepare` is the
+drawer's setup, geometry, staging and acquire stages (for Effekseer this is where it records its draws and uploads, `Layer.external`'s prepare);
+`drawer encode + submit` follows. `total` is the sum of the four, including an empty frame's own cost (`floor`, shown separately and subtracted in
+the next row). Draw calls and upload bytes are per frame; Effekseer shows its own recorded count and bytes, then the drawer's. Allocation is over the
+600 measured frames: GabKit's counting allocator, and Effekseer's custom-allocator hooks (its other C++ `new` is not counted). Memory is the live bytes
+the counting allocators hold after warm-up (Effekseer's instance pool is preallocated from `max_instances`, so it is a ceiling-based figure),
+then the glibc heap growth, which also includes driver allocations and is only a rough pointer.
+
+**Reading.** On this desktop CPU, for this workload: our simulation costs about 6 to 7 ns per particle against 70 to 210 ns for Effekseer
+(`Manager.update`); our whole per-frame effect cost (simulation, draw build, drawer) is 2.6 to 4.4 times lower with `world` sprites and 4.7 to 11.5
+times lower with the particle layer, which is itself 1.8 to 2.6 times cheaper than `world` for the same picture; after warm-up we allocate nothing
+while Effekseer still allocates through its hooks every frame (about 19 KB per frame at 2,000 particles). Effekseer does more per particle (3D
+transforms, per-node parameters, a general renderer interface) and records about one draw call per play (170 at 10,000 particles) where ours issues
+one. What the particle layer removes from `world` is the drawer's per-sprite geometry (the drawer prepare row drops by 11 to 22 times) and nine
+tenths of the upload bytes; what it keeps is our simulation and `emit` plus the record fill, so the remaining cost is mostly `emit` and the adapter
+(draw build), then the simulation.
+
+**Caveats.** Desktop CPU only: no phone numbers yet, and a phone's ratios will differ (memory bandwidth, in-order cores, a real GPU driver). One
+effect shape and one Effekseer sample: Effekseer's cost is far more sensitive to what an artist authors (ribbons, models, distortion) than ours is
+to a `.zon`, and this workload is the cheap end of both. The equivalence limits above (aspect, colour, motion matched by eye) mean the two columns
+draw similar, not identical, pictures. Per-particle figures of `gabkit` and `effekseer` grow with count (10,000 particles do not stay in cache the way 500 do), so read
+the 2,000 table as the typical case. The machine was otherwise quiet for these runs; the three runs agreed within about 10 percent except for occasional single-run outliers (one
+Effekseer run at 2,000 particles was 1.7 times slower), which the three-run median rejects. Read differences below about 10 percent as noise.
 
 ## For agents: writing an effect from a description
 

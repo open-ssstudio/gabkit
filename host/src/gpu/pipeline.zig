@@ -26,6 +26,8 @@ pub const Set = struct {
     sprites: [2][sprite_blends.len + 1]?*sdl.SDL_GPUGraphicsPipeline = @splat(@splat(null)),
     /// Vertex-less sprite layers: premultiplied-over, then straight-over.
     instanced: [2]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
+    /// Vertex-less particle layers, in the same order.
+    particles: [2]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
     glyph: ?*sdl.SDL_GPUGraphicsPipeline = null,
 
     pub fn init(device: device_api.Device, format: sdl.SDL_GPUTextureFormat) !Set {
@@ -36,6 +38,8 @@ pub const Set = struct {
 
         const instanced_vs = try shader(device, host.shaders.sprite_instanced, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
         defer sdl.SDL_ReleaseGPUShader(device.handle, instanced_vs);
+        const particle_vs = try shader(device, host.shaders.sprite_particle, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, particle_vs);
 
         var set: Set = .{};
         errdefer set.deinit(device);
@@ -57,6 +61,8 @@ pub const Set = struct {
             if (array) {
                 set.instanced[0] = try create(device, instanced_vs, fs, format, blendState(.alpha), false);
                 set.instanced[1] = try create(device, instanced_vs, raw, format, straight, false);
+                set.particles[0] = try create(device, particle_vs, fs, format, blendState(.alpha), false);
+                set.particles[1] = try create(device, particle_vs, raw, format, straight, false);
             }
         }
         set.glyph = try create(device, vs, glyph, format, straight, true);
@@ -68,6 +74,7 @@ pub const Set = struct {
             for (sprites) |p| if (p) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
         }
         for (set.instanced) |p| if (p) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
+        for (set.particles) |p| if (p) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
         if (set.glyph) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
     }
 
@@ -76,10 +83,12 @@ pub const Set = struct {
             for (sprites) |p| if (p) |handle| sdl.SDL_BindGPUGraphicsPipeline(pass, handle);
         }
         for (set.instanced) |p| if (p) |handle| sdl.SDL_BindGPUGraphicsPipeline(pass, handle);
+        for (set.particles) |p| if (p) |handle| sdl.SDL_BindGPUGraphicsPipeline(pass, handle);
         if (set.glyph) |handle| sdl.SDL_BindGPUGraphicsPipeline(pass, handle);
     }
 
     pub fn forRun(set: Set, run: batch.Run) *sdl.SDL_GPUGraphicsPipeline {
+        if (run.particles) return set.particles[@intFromBool(run.straight_only)].?;
         if (run.instanced) return set.instanced[@intFromBool(run.straight_only)].?;
         return switch (run.sample) {
             .glyph_linear, .glyph_point => set.glyph.?,
