@@ -128,7 +128,7 @@ fn drain(c: *kit.Controls) Seen {
 }
 
 fn setup(rig: *Rig, scene: *Scene) !Id {
-    try treeRig(rig, t.allocator, .{});
+    try treeRig(rig, t.allocator, .{ .device = .mouse });
     const tree = rig.id("Tree");
     try rig.c.setNodes(tree, scene.nodes);
     _ = try rig.c.focus(tree);
@@ -554,4 +554,246 @@ fn churn(rig: *Rig, tree: Id) !void {
     try c.scrollToNode(tree, 1);
     try c.selectNode(tree, 1);
     while (c.poll()) |_| {}
+}
+
+// ── review fixes ─────────────────────────────────────────────────────────────────────────────
+
+test "tree view: a drag that starts on an expander or on blank space moves nothing" {
+    var scene = try Scene.init(t.allocator, 20, 4, false);
+    defer scene.deinit();
+    var rig: Rig = undefined;
+    const tree = try setup(&rig, &scene);
+    defer rig.deinit();
+    const c = &rig.c;
+    try c.expandNode(tree, 0, true);
+    try rig.click(label_x, rowY(2)); // node 6 selected
+    _ = drain(c);
+    // Pressed on the expander of Group 0 and dragged over other rows: no drop, the selection stays.
+    try c.pointerDown(1, 34, rowY(1));
+    try c.pointerMove(1, label_x, rowY(5));
+    try c.pointerUp(1, label_x, rowY(5));
+    var seen = drain(c);
+    try t.expectEqual(@as(u32, 0), seen.drops);
+    try t.expectEqual(@as(u32, 1), c.selectedNodeCount(tree));
+    try t.expectEqual(@as(?u32, 6), c.activeNode(tree));
+    try t.expect(!lineShown(&rig));
+    // Blank space below the last row, with nothing selected.
+    try c.expandNode(tree, 0, false);
+    try c.selectNode(tree, null);
+    _ = drain(c);
+    try c.pointerDown(1, label_x, 160);
+    try c.pointerMove(1, label_x, rowY(1));
+    try c.pointerUp(1, label_x, rowY(1));
+    seen = drain(c);
+    try t.expectEqual(@as(u32, 0), seen.drops);
+    try t.expectEqual(@as(u32, 0), c.selectedNodeCount(tree));
+}
+
+test "tree view: collapsing deselects only the hidden descendants" {
+    var scene = try Scene.init(t.allocator, 20, 4, false);
+    defer scene.deinit();
+    var rig: Rig = undefined;
+    const tree = try setup(&rig, &scene);
+    defer rig.deinit();
+    const c = &rig.c;
+    try c.expandNode(tree, 0, true);
+    try c.expandNode(tree, 1, true);
+    try rig.click(label_x, rowY(2)); // Item 0.0 (node 2)
+    c.setPointerMods(.{ .ctrl = true });
+    try rig.click(label_x, rowY(7)); // Group 2 (node 11), outside Group 0
+    c.setPointerMods(.{});
+    try t.expectEqual(@as(u32, 2), c.selectedNodeCount(tree));
+    _ = drain(c);
+    try c.expandNode(tree, 1, false);
+    try t.expect(scene.nodes[1].selected and !scene.nodes[2].selected and scene.nodes[11].selected);
+    try t.expectEqual(@as(u32, 2), c.selectedNodeCount(tree));
+    // Collapsing the root hides both: the root takes the selection.
+    try c.expandNode(tree, 0, false);
+    try t.expect(scene.nodes[0].selected and !scene.nodes[1].selected and !scene.nodes[11].selected);
+    _ = drain(c);
+    // A collapse that hides nothing selected leaves the selection alone.
+    try c.expandNode(tree, 0, true);
+    try c.expandNode(tree, 1, true);
+    try c.expandNode(tree, 1, false);
+    try t.expectEqual(@as(?u32, 0), c.nextSelectedNode(tree, null));
+    try t.expectEqual(@as(u32, 1), c.selectedNodeCount(tree));
+}
+
+test "tree view: a drop below the last row of a subtree takes its level from the pointer; below the last row is after the last root" {
+    var scene = try Scene.init(t.allocator, 20, 4, false);
+    defer scene.deinit();
+    var rig: Rig = undefined;
+    const tree = try setup(&rig, &scene);
+    defer rig.deinit();
+    const c = &rig.c;
+    try c.revealNode(tree, 100); // Scene and Group 19 open; Item 19.3 (node 100) is the last row before Tail A
+    try c.expandNode(tree, 96, true);
+    _ = drain(c);
+    try rig.click(label_x, rowY(1)); // select whatever row is there: a collapsed group
+    _ = drain(c);
+    const row = (try rig.screen.read(rowOf(&rig, 100))).rect;
+    const bottom = row.y + row.h - 3; // the bottom quarter of the row
+    for ([_]struct { f32, u32 }{ .{ 15, 0 }, .{ 10 + 16 + 3, 96 }, .{ 10 + 32 + 3, 100 } }) |case| {
+        try c.pointerDown(1, label_x, rowY(1));
+        try c.pointerMove(1, label_x, 100);
+        try c.pointerMove(1, case[0], bottom);
+        try t.expect(lineShown(&rig));
+        try c.pointerUp(1, case[0], bottom);
+        const seen = drain(c);
+        try t.expectEqual(@as(u32, 1), seen.drops);
+        try t.expectEqual(case[1], seen.drop_node);
+        try t.expectEqual(@as(u32, @intFromEnum(kit.tree.DropPos.after)), seen.drop_pos);
+        // The line sits at the end of the last row, indented as the chosen level.
+        try c.pointerDown(1, label_x, rowY(1));
+        try c.pointerMove(1, label_x, 100);
+        try c.pointerMove(1, case[0], bottom);
+        const line = try lineRect(&rig);
+        try t.expectEqual(row.y + row.h, line.y + line.h / 2);
+        try t.expectEqual(10 + 16 * @as(f32, if (case[1] == 0) 0 else if (case[1] == 96) 1 else 2), line.x);
+        try c.pointerCancel(1);
+    }
+    // Space below the last row of a short tree is after the last root.
+    try c.expandNode(tree, 0, false);
+    _ = drain(c);
+    try c.pointerDown(1, label_x, rowY(0));
+    try c.pointerMove(1, label_x, 160);
+    try c.pointerUp(1, label_x, 160);
+    const seen = drain(c);
+    try t.expectEqual(@as(u32, 102), seen.drop_node);
+    try t.expectEqual(@as(u32, @intFromEnum(kit.tree.DropPos.after)), seen.drop_pos);
+}
+
+test "tree view: after a node that refuses children is after its whole subtree; before and after a selected node are allowed" {
+    var scene = try Scene.init(t.allocator, 20, 4, false);
+    defer scene.deinit();
+    var rig: Rig = undefined;
+    const tree = try setup(&rig, &scene);
+    defer rig.deinit();
+    const c = &rig.c;
+    try c.expandNode(tree, 0, true);
+    try c.expandNode(tree, 1, true);
+    scene.nodes[1].no_drop_into = true;
+    _ = drain(c);
+    try rig.click(label_x, rowY(7)); // Group 2
+    _ = drain(c);
+    try c.pointerDown(1, label_x, rowY(7));
+    try c.pointerMove(1, label_x, 100);
+    try c.pointerMove(1, 40, rowY(1) + 8); // bottom zone of the open Group 0
+    try t.expect(lineShown(&rig));
+    // Group 0 and its four items are rows 1 to 5: the line is at the bottom of row 5.
+    try t.expectEqual(@as(f32, 10 + 6 * 20), (try lineRect(&rig)).y + 1);
+    try c.pointerUp(1, 40, rowY(1) + 8);
+    var seen = drain(c);
+    try t.expectEqual(@as(u32, 1), seen.drop_node);
+    try t.expectEqual(@as(u32, @intFromEnum(kit.tree.DropPos.after)), seen.drop_pos);
+    // Dropping the selection before a selected root: allowed (the block lands where that root was).
+    try rig.click(label_x, rowY(6)); // Group 1 (node 6) and Group 2
+    c.setPointerMods(.{ .ctrl = true });
+    try rig.click(label_x, rowY(7));
+    c.setPointerMods(.{});
+    _ = drain(c);
+    try c.pointerDown(1, label_x, rowY(7));
+    try c.pointerMove(1, label_x, rowY(6) - 8);
+    try c.pointerUp(1, label_x, rowY(6) - 8);
+    seen = drain(c);
+    try t.expectEqual(@as(u32, 1), seen.drops);
+    try t.expectEqual(@as(u32, @intFromEnum(kit.tree.DropPos.before)), seen.drop_pos);
+}
+
+test "tree view: setNodes during a drag takes the drop line down" {
+    var scene = try Scene.init(t.allocator, 20, 4, false);
+    defer scene.deinit();
+    var rig: Rig = undefined;
+    const tree = try setup(&rig, &scene);
+    defer rig.deinit();
+    const c = &rig.c;
+    try c.expandNode(tree, 0, true);
+    try rig.click(label_x, rowY(2));
+    try c.pointerDown(1, label_x, rowY(2));
+    try c.pointerMove(1, label_x, rowY(5) - 8);
+    try t.expect(lineShown(&rig));
+    try c.setNodes(tree, scene.nodes);
+    try t.expect(!lineShown(&rig));
+    try c.pointerUp(1, label_x, rowY(5));
+    _ = drain(c);
+}
+
+test "tree view: rows made after setNodes are prepared, fixed heights only, the drag default follows the device" {
+    var scene = try Scene.init(t.allocator, 4, 2, false);
+    defer scene.deinit();
+    var long: [100]u8 = undefined;
+    @memset(&long, 'x');
+    scene.nodes[0].label = &long;
+    var rig: Rig = undefined;
+    try rig.initScreen(t.allocator, .{}, .{ 520, 400 }, "Editors");
+    defer rig.deinit();
+    const c = &rig.c;
+    const tree = rig.id("Tree");
+    try c.setNodes(tree, scene.nodes);
+    try c.setRows(tree, "TreeRow", .{});
+    const ci = kit.lists.listControl(c, tree).?;
+    try t.expect(c.list.items[ci].list.label_bytes >= 100);
+    try t.expectError(error.InvalidValue, c.setRows(tree, "DRow", .{ .estimate = 20 }));
+    // A touch device scrolls on drag; the mouse reorders.
+    try c.setRows(tree, "TreeRow", .{});
+    try t.expect(!c.list.items[ci].tree.?.opts.reorder);
+    var mouse: Rig = undefined;
+    try mouse.initScreen(t.allocator, .{ .device = .mouse }, .{ 520, 400 }, "Editors");
+    defer mouse.deinit();
+    try mouse.c.setNodes(mouse.id("Tree"), scene.nodes);
+    try t.expect(mouse.c.list.items[kit.lists.listControl(&mouse.c, mouse.id("Tree")).?].tree.?.opts.reorder);
+}
+
+fn orderOf(nodes: []const Node, out: *[16][]const u8) []const []const u8 {
+    for (nodes, 0..) |n, i| out[i] = n.label;
+    return out[0..nodes.len];
+}
+
+test "tree view: applyMove gathers the selected subtrees before, after or into the target" {
+    var scene = try Scene.init(t.allocator, 3, 2, false);
+    defer scene.deinit();
+    const n = scene.nodes.len;
+    const order = try t.allocator.alloc(u32, n);
+    defer t.allocator.free(order);
+    const aux = try t.allocator.alloc(u32, n);
+    defer t.allocator.free(aux);
+    const depth = try t.allocator.alloc(u16, n);
+    defer t.allocator.free(depth);
+    const tmp = try t.allocator.alloc(Node, n);
+    defer t.allocator.free(tmp);
+    const s: kit.tree.MoveScratch = .{ .order = order, .aux = aux, .depth = depth };
+    // Scene(0) Group0(1) Item(2) Item(3) Group1(4) Item(5) Item(6) Group2(7) Item(8) Item(9) TailA(10) TailB(11) TailB1(12)
+    scene.nodes[1].selected = true;
+    scene.nodes[7].selected = true;
+    scene.nodes[2].selected = true; // inside a selected root: not a root itself
+    var labels: [16][]const u8 = undefined;
+    // Into Tail B: both groups become its first children, in order, with their items.
+    try t.expectEqual(@as(?u32, 6), kit.tree.applyMove(scene.nodes, s, tmp, 11, .into));
+    const want = [_][]const u8{ "Scene", "Group 1", "Item 1.0", "Item 1.1", "Tail A", "Tail B", "Group 0", "Item 0.0", "Item 0.1", "Group 2", "Item 2.0", "Item 2.1", "Tail B1" };
+    const got = orderOf(scene.nodes, &labels);
+    for (want, got) |w, g| try t.expectEqualStrings(w, g);
+    const depths = [_]u16{ 0, 1, 2, 2, 0, 0, 1, 2, 2, 1, 2, 2, 1 };
+    for (depths, scene.nodes) |d, node| try t.expectEqual(d, node.depth);
+    try t.expect(scene.nodes[5].expanded and scene.nodes[5].has_children and scene.nodes[1].has_children);
+
+    // A node into its own subtree is refused; a descendant of a moved root too.
+    var sc2 = try Scene.init(t.allocator, 3, 2, false);
+    defer sc2.deinit();
+    sc2.nodes[1].selected = true;
+    try t.expectEqual(@as(?u32, null), kit.tree.applyMove(sc2.nodes, s, tmp, 3, .after));
+    try t.expectEqual(@as(?u32, null), kit.tree.applyMove(sc2.nodes, s, tmp, 1, .into));
+    // Nothing selected: nothing moves. A leaf moved up a level: its depth follows the target.
+    sc2.nodes[1].selected = false;
+    try t.expectEqual(@as(?u32, null), kit.tree.applyMove(sc2.nodes, s, tmp, 4, .before));
+    sc2.nodes[5].selected = true; // Item 1.0
+    try t.expectEqual(@as(?u32, 1), kit.tree.applyMove(sc2.nodes, s, tmp, 1, .before));
+    try t.expectEqualStrings("Item 1.0", sc2.nodes[1].label);
+    try t.expectEqual(@as(u16, 1), sc2.nodes[1].depth);
+    try t.expectEqualStrings("Group 0", sc2.nodes[2].label);
+    // After a node is after its subtree, as a sibling.
+    sc2.nodes[1].selected = true;
+    const first = kit.tree.applyMove(sc2.nodes, s, tmp, 2, .after).?;
+    try t.expectEqualStrings("Item 1.0", sc2.nodes[first].label);
+    try t.expectEqual(@as(u16, 1), sc2.nodes[first].depth);
+    try t.expectEqualStrings("Item 0.1", sc2.nodes[first - 1].label);
 }

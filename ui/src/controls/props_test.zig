@@ -451,3 +451,158 @@ test "property grid: scrolling 200 rows, editing, sections, popups and tooltips 
     try c.scrollTo(grid, 0, 24 * 150);
     try t.expectEqualStrings("Extra value", textOf(&rig, part(&rig, 160, "Name")));
 }
+
+// ── review fixes ─────────────────────────────────────────────────────────────────────────────
+
+test "property grid: a field of a mixed vec2 is reported alone (aux), floats are rounded to what the field shows" {
+    const list = try makeProps(t.allocator, 0);
+    defer t.allocator.free(list);
+    var rig: Rig = undefined;
+    const grid = try gridRig(&rig, t.allocator, .{}, list);
+    defer rig.deinit();
+    const c = &rig.c;
+    try c.setPropMixed(grid, 4);
+    var p = try centre(&rig, part(&rig, 4, "Num2"));
+    try c.pointerDown(1, p[0], p[1]);
+    try c.pointerMove(1, p[0] + 16, p[1]);
+    var e = try find(c, .prop_changed);
+    try t.expectEqual(@as(u32, 4), e.index);
+    try t.expectEqual(@as(u32, 1), e.aux);
+    try c.pointerUp(1, p[0] + 16, p[1]);
+    e = try find(c, .prop_committed);
+    try t.expectEqual(@as(u32, 1), e.aux);
+    // A float comes out as the number the field shows, not as its f32 neighbour.
+    p = try centre(&rig, part(&rig, 3, "Num1"));
+    try c.pointerDown(1, p[0], p[1]);
+    try c.pointerMove(1, p[0] + 16, p[1]);
+    e = try find(c, .prop_changed);
+    try t.expectEqual(@as(f64, 0.6), e.prop.float);
+    try c.pointerUp(1, p[0] + 16, p[1]);
+    c.clearEvents();
+    // The reset affordance compares with the same tolerance.
+    try c.setPropValue(grid, 3, .{ .float = 0.5000001 });
+    try t.expect(!shown(&rig, 3, "Reset"));
+    try c.setPropValue(grid, 3, .{ .float = 0.55 });
+    try t.expect(shown(&rig, 3, "Reset"));
+}
+
+test "property grid: setRows again keeps the controls of other widgets and the grid working" {
+    const list = try makeProps(t.allocator, 0);
+    defer t.allocator.free(list);
+    var rig: Rig = undefined;
+    const grid = try gridRig(&rig, t.allocator, .{}, list);
+    defer rig.deinit();
+    const c = &rig.c;
+    try c.setRows(grid, "PropRow", .{});
+    try c.setRows(grid, "PropRow", .{});
+    try c.setProps(grid, list, rig.id("Drop"));
+    try t.expectEqual(@as(?kit.controls.Kind, .button), c.kindOf(rig.id("Other")));
+    try t.expectEqual(@as(?kit.controls.Kind, .property_grid), c.kindOf(grid));
+    try clickPart(&rig, 1, "Check");
+    try t.expectEqual(@as(u32, 1), (try find(c, .prop_changed)).index);
+    try c.setPropValue(grid, 1, .{ .bool = false });
+    try rig.click(30, 315); // the button below the grid still works
+    try t.expectEqual(kit.controls.EventKind.pressed, (try find(c, .pressed)).kind);
+}
+
+test "property grid: a scrub keeps its property when the rows move under it; one that returns to its start still commits" {
+    const list = try makeProps(t.allocator, 200);
+    defer t.allocator.free(list);
+    var rig: Rig = undefined;
+    const grid = try gridRig(&rig, t.allocator, .{}, list);
+    defer rig.deinit();
+    const c = &rig.c;
+    var p = try centre(&rig, part(&rig, 2, "Num1"));
+    try c.pointerDown(1, p[0], p[1]);
+    try c.pointerMove(1, p[0] + 16, p[1]);
+    var e = try find(c, .prop_changed);
+    try t.expectEqual(@as(u32, 2), e.index);
+    // The wheel does not scroll the grid under a scrub; a programmatic scroll rebinds the row, and the edit lands nowhere.
+    try c.wheel(450, 100, 0, 480);
+    try t.expectEqual(@as(f32, 0), c.scrollOffset(grid).?[1]);
+    try c.scrollTo(grid, 0, 24 * 100);
+    try c.pointerMove(1, p[0] + 32, p[1]);
+    try c.pointerUp(1, p[0] + 32, p[1]);
+    while (c.poll()) |extra| try t.expect(extra.kind != .prop_changed and extra.kind != .prop_committed);
+    try c.scrollTo(grid, 0, 0);
+    // A scrub back to its start: changed on the way, so committed.
+    p = try centre(&rig, part(&rig, 2, "Num1"));
+    try c.pointerDown(1, p[0], p[1]);
+    try c.pointerMove(1, p[0] + 16, p[1]);
+    try c.pointerMove(1, p[0], p[1]);
+    try c.pointerUp(1, p[0], p[1]);
+    var changed: u32 = 0;
+    var committed: u32 = 0;
+    while (c.poll()) |ev| switch (ev.kind) {
+        .prop_changed => changed += 1,
+        .prop_committed => {
+            committed += 1;
+            e = ev;
+        },
+        else => {},
+    };
+    try t.expectEqual(@as(u32, 2), changed);
+    try t.expectEqual(@as(u32, 1), committed);
+    try t.expectEqual(@as(i64, 5), e.prop.int);
+    // A press that changes nothing commits nothing.
+    try c.pointerDown(1, p[0], p[1]);
+    try c.pointerUp(1, p[0], p[1]);
+    while (c.poll()) |ev| try t.expect(ev.kind != .prop_committed);
+}
+
+test "property grid: a mixed color is clicked on its dash; a huge integer range does not trap" {
+    const list = try makeProps(t.allocator, 0);
+    defer t.allocator.free(list);
+    list[2].min = 0;
+    list[2].max = 3.0e38;
+    list[2].step = 1.0e30;
+    var rig: Rig = undefined;
+    const grid = try gridRig(&rig, t.allocator, .{}, list);
+    defer rig.deinit();
+    const c = &rig.c;
+    try c.setPropMixed(grid, 7);
+    try clickPart(&rig, 7, "Text");
+    try t.expectEqual(@as(u32, 7), (try find(c, .color_request)).index);
+    c.clearEvents();
+    const p = try centre(&rig, part(&rig, 2, "Num1"));
+    try c.pointerDown(1, p[0], p[1]);
+    try c.pointerMove(1, p[0] + 24, p[1]);
+    const e = try find(c, .prop_changed);
+    try t.expect(e.prop.int >= 9000000000000000000 and e.prop.int < std.math.maxInt(i64));
+    try c.pointerUp(1, p[0] + 24, p[1]);
+}
+
+test "property grid: collapsing a section above the viewport keeps what is on screen" {
+    const list = try makeProps(t.allocator, 200);
+    defer t.allocator.free(list);
+    var rig: Rig = undefined;
+    const grid = try gridRig(&rig, t.allocator, .{}, list);
+    defer rig.deinit();
+    const c = &rig.c;
+    try scrollTo(&rig, 50);
+    try c.step(0.1);
+    const before = c.visibleRange(grid).?.first;
+    try t.expectEqual(@as(u32, 50), before);
+    // Section 0 holds ten properties: its collapse takes ten rows from above the viewport.
+    try c.setSectionCollapsed(grid, 0, true);
+    try t.expectEqual(@as(f32, 24 * 40), c.scrollOffset(grid).?[1]);
+    try c.setSectionCollapsed(grid, 0, false);
+    try t.expectEqual(@as(f32, 24 * 50), c.scrollOffset(grid).?[1]);
+}
+
+test "property grid: the tooltip stays inside the canvas" {
+    const list = try makeProps(t.allocator, 0);
+    defer t.allocator.free(list);
+    var rig: Rig = undefined;
+    _ = try gridRig(&rig, t.allocator, .{ .device = .mouse, .tooltip_delay = 0.5 }, list);
+    defer rig.deinit();
+    const c = &rig.c;
+    const p = try centre(&rig, part(&rig, 5, "Num4")); // at the right edge of the screen
+    list[5].desc = "A tip near the edge";
+    try c.refreshProps(rig.id("Grid"));
+    try c.hover(p[0], p[1]);
+    try c.step(0.6);
+    const r = (try rig.screen.read(rig.id("Tip"))).rect;
+    try t.expect(rig.screen.runtime.readNode(rig.id("Tip")).?.p.visible);
+    try t.expect(r.x >= 0 and r.x + r.w <= 520);
+}

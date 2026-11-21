@@ -3,10 +3,10 @@
     .name = "Tip",
     .root = .{
         .name = "Tip",
-        .size = .{ .w = 360, .h = 28 },
+        .size = .{ .w = 260, .h = 28 },
         .children = .{
             .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "#FFD34D" } },
-            .{ .name = "Label", .size = .{ .w = 340, .h = 28 }, .offset = .{ 10, 0 }, .text = .{ .style = "ui", .str = "", .halign = .start, .valign = .center, .wrap = .none, .tint = "#1B1E26" } },
+            .{ .name = "Label", .size = .{ .w = 240, .h = 28 }, .offset = .{ 10, 0 }, .text = .{ .style = "ui", .str = "", .halign = .start, .valign = .center, .wrap = .none, .tint = "#1B1E26" } },
         },
     },
 }

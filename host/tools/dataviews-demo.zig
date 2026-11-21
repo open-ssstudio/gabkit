@@ -60,11 +60,12 @@ const Scene = struct {
     data: []Data,
     names: [][name_bytes]u8,
     tags: [][tag_bytes]u8,
-    /// Scratch of `move`: the nodes that stay and the ones that move.
-    rest_nodes: []Node,
-    rest_data: []Data,
-    moved_nodes: []Node,
-    moved_data: []Data,
+    /// Scratch of `move`: `tree.planMove`'s arrays and the copies `permute` needs.
+    order: []u32,
+    aux: []u32,
+    depth: []u16,
+    tmp_nodes: []Node,
+    tmp_data: []Data,
 
     const folders = 14;
     const screens = 8;
@@ -78,10 +79,11 @@ const Scene = struct {
             .data = try a.alloc(Data, n),
             .names = try a.alloc([name_bytes]u8, n),
             .tags = try a.alloc([tag_bytes]u8, n),
-            .rest_nodes = try a.alloc(Node, n),
-            .rest_data = try a.alloc(Data, n),
-            .moved_nodes = try a.alloc(Node, n),
-            .moved_data = try a.alloc(Data, n),
+            .order = try a.alloc(u32, n),
+            .aux = try a.alloc(u32, n),
+            .depth = try a.alloc(u16, n),
+            .tmp_nodes = try a.alloc(Node, n),
+            .tmp_data = try a.alloc(Data, n),
         };
         var i: usize = 0;
         s.put(&i, 0, .world, "World", .{});
@@ -104,7 +106,7 @@ const Scene = struct {
         s.put(&i, 0, .folder, "Prefabs", .{});
         for (0..3) |k| s.put(&i, 1, .sprite, "prefab {d}", .{k});
         std.debug.assert(i == n);
-        s.fixChildren();
+        kit.tree.fixChildren(s.nodes);
         return s;
     }
 
@@ -139,21 +141,12 @@ const Scene = struct {
     }
 
     fn deinit(s: *Scene) void {
-        for ([_][]Node{ s.nodes, s.rest_nodes, s.moved_nodes }) |x| s.a.free(x);
-        for ([_][]Data{ s.data, s.rest_data, s.moved_data }) |x| s.a.free(x);
+        for ([_][]Node{ s.nodes, s.tmp_nodes }) |x| s.a.free(x);
+        for ([_][]Data{ s.data, s.tmp_data }) |x| s.a.free(x);
+        for ([_][]u32{ s.order, s.aux }) |x| s.a.free(x);
+        s.a.free(s.depth);
         s.a.free(s.names);
         s.a.free(s.tags);
-    }
-
-    /// A node has children when the next node is deeper.
-    fn fixChildren(s: *Scene) void {
-        for (s.nodes, 0..) |*n, i| n.has_children = i + 1 < s.nodes.len and s.nodes[i + 1].depth > n.depth;
-    }
-
-    fn subtreeLen(nodes: []const Node, i: usize) usize {
-        var j = i + 1;
-        while (j < nodes.len and nodes[j].depth > nodes[i].depth) j += 1;
-        return j - i;
     }
 
     /// Opens every node that has children (flags only; the tree shows them on `setNodes`).
@@ -175,53 +168,17 @@ const Scene = struct {
         s.data[i].tag = slot[0..len];
     }
 
-    /// Moves the selected nodes (with their subtrees, in order) before, after or into `target`. Returns the new index of
-    /// the first moved node, or null when the target is inside a moved subtree.
+    /// Moves the selected nodes (with their subtrees, in order) before, after or into `target`, and their data with them:
+    /// `tree.planMove` plans it, the two arrays are permuted, `tree.finishMove` fixes depths and children. Returns the new
+    /// index of the first moved node, or null when the target is inside a moved subtree.
     fn move(s: *Scene, target: u32, pos: kit.tree.DropPos) ?u32 {
-        var rest: usize = 0;
-        var moved: usize = 0;
-        var target_rest: ?usize = null;
-        var i: usize = 0;
-        while (i < s.nodes.len) {
-            if (s.nodes[i].selected) {
-                const len = subtreeLen(s.nodes, i);
-                if (target >= i and target < i + len) return null;
-                const root_depth = s.nodes[i].depth;
-                for (s.nodes[i..][0..len], s.data[i..][0..len], 0..) |n, d, k| {
-                    s.moved_nodes[moved + k] = n;
-                    s.moved_nodes[moved + k].depth = n.depth - root_depth;
-                    s.moved_nodes[moved + k].selected = true;
-                    s.moved_data[moved + k] = d;
-                }
-                moved += len;
-                i += len;
-                continue;
-            }
-            if (i == target) target_rest = rest;
-            s.rest_nodes[rest] = s.nodes[i];
-            s.rest_data[rest] = s.data[i];
-            rest += 1;
-            i += 1;
-        }
-        const t = target_rest orelse return null;
-        const base: u16 = if (pos == .into) s.rest_nodes[t].depth + 1 else s.rest_nodes[t].depth;
-        const at: usize = switch (pos) {
-            .before => t,
-            .after => t + subtreeLen(s.rest_nodes[0..rest], t),
-            .into => t + 1,
-        };
-        if (pos == .into) s.rest_nodes[t].expanded = true;
-        @memcpy(s.nodes[0..at], s.rest_nodes[0..at]);
-        @memcpy(s.data[0..at], s.rest_data[0..at]);
-        for (s.moved_nodes[0..moved], s.moved_data[0..moved], 0..) |n, d, k| {
-            s.nodes[at + k] = n;
-            s.nodes[at + k].depth += base;
-            s.data[at + k] = d;
-        }
-        @memcpy(s.nodes[at + moved .. rest + moved], s.rest_nodes[at..rest]);
-        @memcpy(s.data[at + moved .. rest + moved], s.rest_data[at..rest]);
-        s.fixChildren();
-        return @intCast(at);
+        const scratch: kit.tree.MoveScratch = .{ .order = s.order, .aux = s.aux, .depth = s.depth };
+        const plan = kit.tree.planMove(s.nodes, scratch, target, pos) orelse return null;
+        const n = s.nodes.len;
+        kit.tree.permute(Node, s.nodes, s.tmp_nodes, s.order[0..n]);
+        kit.tree.permute(Data, s.data, s.tmp_data, s.order[0..n]);
+        kit.tree.finishMove(s.nodes, scratch, plan, pos);
+        return plan.first;
     }
 };
 
@@ -467,15 +424,44 @@ const Demo = struct {
         try c.setProps(d.grid, &d.props, d.popup);
     }
 
-    /// Applies a property value to every selected node and shows it.
-    fn applyProp(d: *Demo, index: u32, v: Value) !void {
+    /// Applies a property value to every selected node and shows it. `field` is the component of a vec2 or rect that was
+    /// edited: only that one is written (the others in `v` belong to the first node and are stale when the property is
+    /// mixed); null writes the whole value (a reset).
+    fn applyProp(d: *Demo, index: u32, v: Value, field: ?u32) !void {
         const c = &d.controls;
         var at = c.nextSelectedNode(d.tree, null);
-        const first = at orelse return;
-        while (at) |i| : (at = c.nextSelectedNode(d.tree, i)) store(&d.scene, i, index, v);
+        while (at) |i| : (at = c.nextSelectedNode(d.tree, i)) {
+            const part: Value = if (field) |f| switch (v) {
+                .vec2 => |x| blk: {
+                    var cur = d.scene.data[i].pos;
+                    cur[f] = x[f];
+                    break :blk .{ .vec2 = cur };
+                },
+                .rect => |x| blk: {
+                    var cur = d.scene.data[i].bounds;
+                    cur[f] = x[f];
+                    break :blk .{ .rect = cur };
+                },
+                else => v,
+            } else v;
+            store(&d.scene, i, index, part);
+        }
         if (index == P.name) try c.refreshNodes(d.tree);
-        // Show what the data holds now: the text of an edit is gone once the editor closes.
-        try c.setPropValue(d.grid, index, valueOf(&d.scene.data[first], d.scene.nodes[first].label, index));
+        try d.updateProp(index);
+    }
+
+    /// Shows property `index` from the selected nodes: their value, or a dash when they differ. The text of an edit is
+    /// gone once its editor closes, so the data is what is shown.
+    fn updateProp(d: *Demo, index: u32) !void {
+        const c = &d.controls;
+        const first = c.nextSelectedNode(d.tree, null) orelse return;
+        const v = valueOf(&d.scene.data[first], d.scene.nodes[first].label, index);
+        var mixed = false;
+        var other = c.nextSelectedNode(d.tree, first);
+        while (other) |o| : (other = c.nextSelectedNode(d.tree, o)) {
+            if (!kit.props.eql(v, valueOf(&d.scene.data[o], d.scene.nodes[o].label, index))) mixed = true;
+        }
+        if (mixed) try c.setPropMixed(d.grid, index) else try c.setPropValue(d.grid, index, v);
     }
 
     fn beginEdit(d: *Demo, what: Editing) !void {
@@ -538,7 +524,7 @@ const Demo = struct {
             .prop => |p| {
                 const prop = &d.props[p.index];
                 switch (prop.kind) {
-                    .string => try d.applyProp(p.index, .{ .string = text }),
+                    .string => try d.applyProp(p.index, .{ .string = text }, null),
                     // An asset is one of the project assets: it is picked, not typed.
                     .asset => return d.say("pick an asset with the ... button", .{}),
                     else => {
@@ -558,7 +544,7 @@ const Demo = struct {
                             },
                             else => return,
                         };
-                        try d.applyProp(p.index, v);
+                        try d.applyProp(p.index, v, p.field);
                     },
                 }
                 d.committed += 1;
@@ -600,14 +586,14 @@ const Demo = struct {
                     .activated => try d.say("activated {s}", .{d.scene.nodes[e.index].label}),
                     .rename_request => try d.beginEdit(.{ .rename = e.index }),
                     .drop => try d.applyDrop(e.index, @enumFromInt(e.aux)),
-                    .prop_changed => try d.applyProp(e.index, e.prop),
+                    .prop_changed => try d.applyProp(e.index, e.prop, e.aux),
                     .prop_committed => {
-                        try d.applyProp(e.index, e.prop);
+                        try d.applyProp(e.index, e.prop, e.aux);
                         d.committed += 1;
                         try d.say("{s} committed", .{d.props[e.index].name});
                     },
                     .reset => {
-                        try d.applyProp(e.index, d.props[e.index].default.?);
+                        try d.applyProp(e.index, d.props[e.index].default.?, null);
                         try d.say("{s} reset", .{d.props[e.index].name});
                     },
                     .edit_request => if (e.node == d.grid) {
@@ -621,7 +607,7 @@ const Demo = struct {
                         for (palette, 0..) |p, i| if (std.mem.eql(u8, &p, &cur)) {
                             next = (i + 1) % palette.len;
                         };
-                        try d.applyProp(e.index, .{ .color = palette[next] });
+                        try d.applyProp(e.index, .{ .color = palette[next] }, null);
                         try d.say("color request: stand-in picker chose {d}", .{next});
                     },
                     .pick_request => {
@@ -630,7 +616,7 @@ const Demo = struct {
                         for (assets, 0..) |p, i| if (std.mem.eql(u8, p, cur)) {
                             next = (i + 1) % assets.len;
                         };
-                        try d.applyProp(e.index, .{ .string = assets[next] });
+                        try d.applyProp(e.index, .{ .string = assets[next] }, null);
                         try d.say("asset: {s}", .{assets[next]});
                     },
                     else => {},
@@ -1075,6 +1061,13 @@ const Check = struct {
         // An edit applies to both.
         try c.scrub(P.layer, "Num1", 16);
         c.expect(d.scene.data[2].layer == d.scene.data[7].layer, "an edit reaches every selected node", .{});
+        // Editing y of a mixed Position writes y only: x stays what each node had.
+        const x2 = d.scene.data[2].pos[0];
+        const x7 = d.scene.data[7].pos[0];
+        try c.scrub(P.position, "Num2", 16);
+        c.expect(d.scene.data[2].pos[0] == x2 and d.scene.data[7].pos[0] == x7, "a mixed Position keeps each x", .{});
+        c.expect(d.scene.data[2].pos[1] == d.scene.data[7].pos[1], "a mixed Position shares the edited y", .{});
+        c.expect(c.shown(c.partOf(P.position, "Num1")) and std.mem.eql(u8, c.numText(P.position, "Num1"), "\u{2014}"), "Position stays mixed after the edit", .{});
         try d.clickTree(2, "Label");
     }
 
@@ -1101,6 +1094,7 @@ const Check = struct {
         c.expect(c.shown(d.screen.runtime.findFrom(marked, "Mark").?), "the drop target row shows drop_into", .{});
         try d.up(to[0], to[1]);
         c.expect(d.drops == 1, "one move applied: {d}", .{d.drops});
+        c.expect(ctl.selectedNodeCount(d.tree) == 1, "only the dragged node stays selected, not its subtree: {d}", .{ctl.selectedNodeCount(d.tree)});
         c.expect(d.scene.nodes.len == count, "the move keeps the node count", .{});
         var screen_at: ?usize = null;
         for (d.scene.nodes, 0..) |n, i| if (std.mem.eql(u8, n.label, "Title")) {

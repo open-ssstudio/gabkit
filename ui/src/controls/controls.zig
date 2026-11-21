@@ -99,12 +99,16 @@
 //!   `checked`), `selectNode`, `activeNode`, `nextSelectedNode`, `selectedNodeCount`. A double click or Enter raises
 //!   `activated`; F2, or a second click on the only selected row between 0.4 and 1.5 s after the first, raises
 //!   `rename_request` (the host maps F2 to `Key.f2`; `step` advances the clocks). A drag of a row (`Options.reorder`,
-//!   default on: the mouse's gesture, it replaces drag scrolling) selects it on press (a press on a selected row keeps
-//!   the selection so all of it moves), shows a node `DropLine` (a hidden child of `Inner` or of the tree) between rows
+//!   on for a mouse and off for touch by default: it replaces drag scrolling, and starts only on a row, not on an
+//!   expander or blank space) selects it on press (a press on a selected row keeps the selection so all of it moves), shows a node `DropLine` (a hidden child of `Inner` or of the tree) between rows
 //!   or the `drop_into` state on a row, scrolls the list near its top and bottom edges and raises `drop` on release:
 //!   `index` = target node, `aux` = `tree.DropPos` (`before` and `after` are siblings, `into` a child), the sources are
-//!   the selected nodes. A target in the subtree of a selected node shows nothing and raises nothing; `Node.no_drop_into`
-//!   turns `into` into before or after. The caller applies the move to its array and calls `setNodes`. `treeRowNode`
+//!   the selected nodes. A target below a selected node shows nothing and raises nothing (before or after a selected node
+//!   itself is fine); `Node.no_drop_into` turns `into` into before or after; `after` means after the target's whole
+//!   subtree, and in the bottom quarter of the last row of a subtree (or below the last row) the pointer's x picks which
+//!   ancestor it is after. Collapsing a node deselects the hidden descendants and selects the node if there were any.
+//!   The caller applies the move to its array and calls `setNodes`: `tree.planMove`, `permute` and `finishMove` (or
+//!   `applyMove` for a plain node array) do it with gather semantics for any number of parallel arrays, allocation free. `treeRowNode`
 //!   places a rename `TextInput`; `refreshNodes` shows changed labels.
 //! * Property grid: `setRows(grid, "PropRow", .{})` (a FIXED row height) then `setProps(grid, props, popup)` with an
 //!   array of `props.Prop` the caller owns (the grid writes `value`, `mixed` and `collapsed` back) and the hidden overlay
@@ -114,8 +118,9 @@
 //!   (`dropdown` with a `Label`), `Swatch` (`button` with a `Color` node whose tint shows the color), `Text`, `Pick` and
 //!   `Reset` (`button`s); a row shows the nodes its kind needs and takes the states `list_row` (`normal`,
 //!   `highlighted`) and `row_kind` (`section`, `prop`). The grid raises `prop_changed` (live) and `prop_committed` with
-//!   `Event.index` = the property and `Event.prop` = the new `props.Value`; the controls inside rows raise no events of
-//!   their own. The caller applies the value and calls `setPropValue(index, value)` (which writes it into the array,
+//!   `Event.index` = the property, `Event.prop` = the new `props.Value` and `Event.aux` = the edited field of a vec2 or
+//!   rect (on a mixed property the other components are stale: apply only that one); every edit ends with
+//!   `prop_committed`, also a scrub that came back to its start. The controls inside rows raise no events of their own. The caller applies the value and calls `setPropValue(index, value)` (which writes it into the array,
 //!   shows it and raises nothing); `setPropMixed` shows `—`. A click on a string or number raises `edit_request`
 //!   (`aux` = the field of a vec2 or rect; the caller swaps in a `TextInput` over `propRowNode`), a swatch
 //!   `color_request`, a pick button `pick_request`, the reset button `reset` (shown while the value differs from
@@ -263,7 +268,8 @@ pub const Event = struct {
     focused: bool = false,
     canceled: bool = false,
     value: f32 = 0,
-    /// `drop`: the `tree.DropPos`. `edit_request` of a property grid: the field of a vec2 or rect (0 for the rest).
+    /// `drop`: the `tree.DropPos`. `edit_request`, `prop_changed` and `prop_committed` of a property grid: the field of a vec2
+    /// or rect that was edited (0 for the rest). On a mixed property the caller applies only that component.
     aux: u32 = 0,
     /// `prop_changed` and `prop_committed`: the new value of property `index`.
     prop: props.Value = .none,
@@ -385,6 +391,8 @@ pub const Controls = struct {
     tip: widgets.Tip = .{},
     /// A property grid has rows: events of their controls pass through `props.intercept`.
     has_grid: bool = false,
+    /// A grid row changed a state in the middle of a list sync: `finish` refreshes the visuals once at its end.
+    need_refresh: bool = false,
 
     /// Binds every control the document's behaviors name, applies the initial visual states and allocates the event
     /// queue. `screen` must outlive the controls and not move.
@@ -830,6 +838,7 @@ pub const Controls = struct {
                         s.press = p;
                         s.drag = p;
                         widgets.beginScrub(c, p);
+                        props.beginScrub(c, p);
                     },
                     .tree_view => {
                         // A drag of a row reorders (a mouse gesture; `tree.Options.reorder` off leaves it to scrolling).
@@ -854,7 +863,11 @@ pub const Controls = struct {
         }
         if (c.focus_ctl) |f| if (takesPressFocus(c.list.items[f].kind) and target != f) try c.setFocus(null);
         if (target) |p| if (!s.deferred) c.emit(.{ .kind = .pressed, .node = c.list.items[p].id, .pointer = id, .x = x, .y = y });
-        if (target) |p| if (c.list.items[p].kind == .tree_view) try tree.press(c, p, handler.?);
+        if (target) |p| if (c.list.items[p].kind == .tree_view) {
+            try tree.press(c, p, handler.?);
+            // A press on an expander or on blank space below the rows drags nothing.
+            if (!tree.hasPress(c, p)) s.drag = null;
+        };
         if (s.slide) |p| s.grab = try widgets.sliderPress(c, p, handler.?, x, y);
         try c.refreshAll();
         try c.finish();
@@ -924,6 +937,7 @@ pub const Controls = struct {
     pub fn pointerUp(c: *Controls, id: u32, x: f32, y: f32) Error!void {
         const at = try c.underAt(x, y);
         const under = at.ctl;
+        const field = c.pressedField(id);
         if (c.slotFor(id)) |s| {
             _ = s.tracker.up(pos(x, y), c.time);
             s.active = false;
@@ -949,13 +963,23 @@ pub const Controls = struct {
                 } else if (!s.deferred) c.emit(.{ .kind = .canceled, .node = ctl.id, .pointer = id, .x = x, .y = y });
             }
         }
+        if (field) |f| try props.endScrub(c, f);
         if (c.cfg.device == .mouse) c.setHover(at);
         try c.refreshAll();
         try c.finish();
     }
 
+    /// The number field a pointer pressed, if any.
+    fn pressedField(c: *Controls, id: u32) ?u32 {
+        const s = c.slotFor(id) orelse return null;
+        const p = s.drag orelse return null;
+        return if (c.list.items[p].kind == .number_field) p else null;
+    }
+
     /// The pointer was taken away (window focus lost, gesture stolen): no click, no fling.
     pub fn pointerCancel(c: *Controls, id: u32) Error!void {
+        const field = c.pressedField(id);
+        defer if (field) |f| props.endScrub(c, f) catch {};
         if (c.slotFor(id)) |s| {
             s.tracker.cancel();
             s.active = false;
@@ -1020,6 +1044,8 @@ pub const Controls = struct {
     pub fn wheel(c: *Controls, x: f32, y: f32, dx: f32, dy: f32) Error!void {
         const h = try c.hitAt(x, y) orelse return;
         if (!widgets.insideScope(c, h)) return;
+        // A scrub in progress keeps its row: rows rebound under it would take the edit to another property.
+        for (c.slots) |s| if (s.active and s.dragging and s.drag != null and c.list.items[s.drag.?].kind == .number_field) return;
         if (c.focus_ctl) |f| {
             const ctl = c.list.items[f];
             if ((ctl.kind == .slider or ctl.kind == .number_field) and c.enabled(ctl.id) and isWithin(&c.screen.runtime, h, ctl.id)) {
@@ -1118,7 +1144,9 @@ pub const Controls = struct {
             std.mem.eql(u8, a.group, b.group);
     }
 
-    fn setCheckedAt(c: *Controls, ci: u32, v: ?bool) Error!void {
+    /// Internal: shared with `props.zig`, not part of the API. The visual follows at the end of `finish` when
+    /// `need_refresh` is set.
+    pub fn setCheckedAt(c: *Controls, ci: u32, v: ?bool) Error!void {
         const ctl = &c.list.items[ci];
         if (ctl.checked == v) return;
         ctl.checked = v;
@@ -2013,6 +2041,10 @@ pub const Controls = struct {
             ctl.scroll.setMax(rt.nodes[inner].rect.w - rt.nodes[clip].rect.w, if (rows) lists.maxY(c, @intCast(i)) else rt.nodes[inner].rect.h - rt.nodes[clip].rect.h);
             if (rows) try lists.syncRows(c, @intCast(i));
             try c.screen.node(ctl.inner).setPositionOffset(.{ 0 - ctl.scroll.x, 0 - ctl.scroll.y });
+        }
+        if (c.need_refresh) {
+            c.need_refresh = false;
+            try c.refreshAll();
         }
     }
 };

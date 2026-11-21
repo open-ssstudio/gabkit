@@ -636,18 +636,20 @@ One engine for all text, every script, English included. The U3 [text implementa
   `Expander` (states `collapsed`, `expanded`, `leaf`), `Icon` and `Label`. Click and Left or Right fold; Up, Down, Home,
   End and the page keys move; Ctrl and Shift click and Shift arrows multi select; a double click or Enter raises
   `activated`; F2 or a slow second click on the only selected row raises `rename_request` (the caller swaps in a
-  `TextInput` over `treeRowNode`); `revealNode`, `scrollToNode`. Dragging a row (the mouse's gesture; a touch tree turns
-  `Options.reorder` off and scrolls) shows a `DropLine` between rows or the `drop_into` state on a row and raises `drop`
+  `TextInput` over `treeRowNode`); `revealNode`, `scrollToNode`. Dragging a row (the mouse's gesture: `Options.reorder` is
+  on for a mouse and off for touch, which scrolls instead; it starts only on a row) shows a `DropLine` between rows or the `drop_into` state on a row and raises `drop`
   with the target node, a `DropPos` (`before`, `after`, `into`) and the selection as the sources
-  (`nextSelectedNode`); a target inside a dragged subtree shows nothing and raises nothing, and the list scrolls near its
-  edges. **Property grid** (`property_grid`): rows are generated from a caller array of `props.Prop` (section headers and
+  (`nextSelectedNode`); a target below a dragged node shows nothing and raises nothing, `after` the last row of a subtree
+  takes its level from the pointer, and the list scrolls near its edges. `tree.planMove` with `permute` and `finishMove`
+  apply a multi-source move (gather semantics) to the caller's arrays without allocating. **Property grid** (`property_grid`): rows are generated from a caller array of `props.Prop` (section headers and
   properties with a name, a kind, a value, a default, a range, items, a description, `read_only` and `mixed`). Kinds:
   bool (check box), int and float (number fields with range, step and decimals, so scrubbing and typing),
   enum (one dropdown popup shared by all rows), string and asset (text; a click raises `edit_request` and the caller
   swaps in a `TextInput`; an asset also has a pick button, `pick_request`), color (a swatch, `color_request` for the
   picker), vec2 and rect (two or four number fields in one row), read-only text and a mixed display (`—`, an
   indeterminate check box) for a multi selection. Edits raise `prop_changed` (live) and `prop_committed` (the end of the
-  edit) with the property index and the new value as a `props.Value`; a row shows a reset button while its value differs
+  edit, also a scrub that returned to its start) with the property index, the new value as a `props.Value` and the edited
+  field of a vec2 or rect in `Event.aux` (on a mixed property apply only that component); a row shows a reset button while its value differs
   from its default (`reset`); the description is the tooltip; a section header collapses its rows (`toggled`); the
   name column is shared by all rows and a `Divider` draggable resizes it. Rows have one fixed height (a vec2 or rect is one
   row), so a section collapse reshapes the list without allocating. Both widgets allocate only in `setRows`,

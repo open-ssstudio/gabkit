@@ -269,18 +269,18 @@ fn clipHeight(c: *const Controls, ci: u32) f32 {
     return heightOf(rt, rt.slot(c.list.items[ci].clip) orelse return 0);
 }
 
+/// Removes the rows. A property grid's rows hold controls: they are forgotten once all the rows are gone, which compacts
+/// `c.list`, so the caller must look its control up again by id afterwards.
 fn clearRows(c: *Controls, ci: u32) void {
     const l = &c.list.items[ci].list;
     // Emptied first: `forget` finishes the controls, which must not touch rows that are going away.
     const old = l.rows;
     l.rows = &.{};
     const grid = c.list.items[ci].kind == .property_grid;
-    for (old) |r| {
-        if (grid) c.forget(r.id) catch {};
-        c.screen.removeItem(r.id) catch {};
-    }
-    if (old.len != 0) c.gpa.free(old);
     if (grid) propgrid.detachRows(c, ci);
+    for (old) |r| c.screen.removeItem(r.id) catch {};
+    if (grid and old.len != 0) c.forget(old[0].id) catch {};
+    if (old.len != 0) c.gpa.free(old);
 }
 
 pub const RowsOptions = struct {
@@ -307,12 +307,14 @@ pub const RowsOptions = struct {
 /// the `Inner` of a list is a free container (not a column). A hidden `.fit` row without `RowsOptions.estimate` has no
 /// height yet: `NotLaidOut`. On any error the list is left without rows.
 pub fn setRows(c: *Controls, id: Id, component: []const u8, o: RowsOptions) Error!void {
-    const ci = listControl(c, id) orelse return error.UnknownNode;
+    var ci = listControl(c, id) orelse return error.UnknownNode;
     const rt = &c.screen.runtime;
     _ = try ui.layout.ensure(rt, c.screen.view);
     const view = o.viewport orelse clipHeight(c, ci);
     if (!(view > 0 and std.math.isFinite(view))) return error.NotLaidOut;
     clearRows(c, ci);
+    // Forgetting the controls of a grid's rows compacted the table.
+    ci = listControl(c, id).?;
     const b = try buildRows(c, ci, component, o, view);
     // Everything is allocated: commit. Nothing before this line has touched the list's state.
     const l = &c.list.items[ci].list;
@@ -332,7 +334,11 @@ pub fn setRows(c: *Controls, id: Id, component: []const u8, o: RowsOptions) Erro
     l.component = hash;
     l.warned = false;
     try applyHeight(c, ci);
-    if (c.list.items[ci].kind == .property_grid) try propgrid.attachRows(c, ci);
+    switch (c.list.items[ci].kind) {
+        .property_grid => try propgrid.attachRows(c, ci),
+        .tree_view => try treeview.attachRows(c, ci),
+        else => {},
+    }
     try c.finish();
 }
 
@@ -349,6 +355,8 @@ fn buildRows(c: *Controls, ci: u32, component: []const u8, o: RowsOptions, view:
         .fit => true,
         else => false,
     };
+    // A tree view and a property grid map their rows to data without a height store: fixed heights only.
+    if (dynamic and c.list.items[ci].kind != .list_view) return error.InvalidValue;
     const probe_h = heightOf(rt, at);
     const row_h = if (dynamic) (o.estimate orelse probe_h) else probe_h;
     if (!(row_h > 0 and std.math.isFinite(row_h))) return if (dynamic and o.estimate == null) error.NotLaidOut else error.InvalidValue;

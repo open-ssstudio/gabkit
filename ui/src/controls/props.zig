@@ -2,7 +2,10 @@
 //! `Prop`s, a section header or a property with a name and a value kind. See the `controls.zig` header.
 //!
 //! The caller owns the data and the undo. The grid shows `Prop.value`; an edit raises `prop_changed` (live) and
-//! `prop_committed` (the end of the edit) with the property's index and the new value as a `Value`, and the caller
+//! `prop_committed` (the end of the edit; a scrub that comes back to where it began still commits) with the property's
+//! index, the new value as a `Value` (a float is rounded to the digits the field shows) and, for a vec2 or rect, the field
+//! that was edited in `Event.aux`: on a MIXED property the other components in the value are stale, so the caller applies
+//! only that component to each selected object. The caller
 //! applies it and calls `setPropValue(index, value)`, which writes it into the array and shows it.
 //!
 //! The row component (`setRows(grid, "PropRow", .{})`, a FIXED height: a vec2 or a rect fits in one row, a section header
@@ -64,6 +67,42 @@ pub fn eql(a: Value, b: Value) bool {
     };
 }
 
+/// The digits after the point a number field of `p` shows and a float is rounded to: its decimals, or more when its step
+/// is finer.
+fn precision(p: *const Prop) u32 {
+    if (p.kind == .int) return 0;
+    var digits: u32 = p.decimals;
+    if (p.step > 0) {
+        var k: u32 = 0;
+        while (k < 6) : (k += 1) {
+            const x = @as(f64, p.step) * std.math.pow(f64, 10, @floatFromInt(k));
+            if (@abs(x - @round(x)) < 1e-3) break;
+        }
+        digits = @max(digits, k);
+    }
+    return @min(digits, 9);
+}
+
+fn roundTo(x: f64, digits: u32) f64 {
+    const m = std.math.pow(f64, 10, @floatFromInt(digits));
+    return @round(x * m) / m;
+}
+
+/// Equality for the reset affordance: numbers that print the same are the same (a scrubbed `0.6` is not `0.6000000238`).
+fn same(p: *const Prop, a: Value, b: Value) bool {
+    if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+    const tol = 0.5 * std.math.pow(f64, 10, -@as(f64, @floatFromInt(precision(p)))) + 1e-9;
+    switch (a) {
+        .float => |x| return @abs(x - b.float) <= tol,
+        .vec2 => |x| return @abs(@as(f64, x[0]) - b.vec2[0]) <= tol and @abs(@as(f64, x[1]) - b.vec2[1]) <= tol,
+        .rect => |x| {
+            for (x, b.rect) |u, w| if (@abs(@as(f64, u) - w) > tol) return false;
+            return true;
+        },
+        else => return eql(a, b),
+    }
+}
+
 /// A section header or a property. The array is the caller's; the grid reads it and writes `value`, `mixed` and
 /// `collapsed` back.
 pub const Prop = struct {
@@ -94,7 +133,16 @@ pub const Prop = struct {
 pub const Field = enum { check, num0, num1, num2, num3, drop, swatch, pick, reset, divider };
 
 /// What a control inside a grid row is, for the events it raises.
-pub const Part = struct { grid: Id, slot: u16, field: Field };
+pub const Part = struct {
+    grid: Id,
+    slot: u16,
+    field: Field,
+    /// A number field being scrubbed: the property it was pressed on. The row may be rebound while the pointer is down;
+    /// the edit still belongs to that property, never to the one the row shows now.
+    pin: u32 = lists.none,
+    /// The field changed since the press and its end has not been reported yet.
+    dirty: bool = false,
+};
 
 /// The nodes of one pool row.
 const Parts = struct {
@@ -318,15 +366,17 @@ pub fn fillRow(c: *Controls, ci: u32, slot: usize) Error!void {
     try setVisible(c, parts.swatch, !section and p.kind == .color and !mixed);
     try setVisible(c, parts.pick, editable and p.kind == .asset);
     try setVisible(c, parts.text, text_shown);
-    const reset = editable and !mixed and (if (p.default) |d| !eql(p.value, d) else false);
+    const reset = editable and !mixed and (if (p.default) |d| !same(p, p.value, d) else false);
     try setVisible(c, parts.reset, reset);
     for (parts.num, 0..) |n, k| try setVisible(c, n, k < nums);
 
     var buf: [256]u8 = undefined;
     if (text_shown) try setText(c, parts.text, formatValue(&buf, p));
-    if (editable and p.kind == .bool and parts.check != null) {
-        try c.setChecked(parts.check.?, if (mixed) null else p.value == .bool and p.value.bool);
-    }
+    if (editable and p.kind == .bool) if (parts.check) |chk| if (c.controlOf(chk)) |chi| {
+        try c.setCheckedAt(chi, if (mixed) null else p.value == .bool and p.value.bool);
+        // The visual follows at the end of the list's sync, once for all the rows.
+        c.need_refresh = true;
+    };
     if (editable and p.kind == .choice) {
         try setText(c, parts.drop_label, if (mixed) "\u{2014}" else formatValue(&buf, p));
         if (parts.drop) |d| if (c.controlOf(d)) |di| {
@@ -343,7 +393,7 @@ pub fn fillRow(c: *Controls, ci: u32, slot: usize) Error!void {
     if (nums > 0) {
         const values = numbers(p);
         const whole = p.kind == .int;
-        const range_ok = p.min < p.max;
+        const range_ok = p.min < p.max and std.math.isFinite(p.min) and std.math.isFinite(p.max);
         const step: f32 = if (p.step > 0) p.step else if (whole) 1 else 0.1;
         for (parts.num[0..nums], 0..) |maybe, k| {
             const n = maybe orelse continue;
@@ -456,8 +506,13 @@ fn collapse(c: *Controls, ci: u32, index: u32, collapsed: bool) Error!void {
     const st = ctl.grid.?;
     const p = &st.props[index];
     if (p.collapsed == collapsed) return;
+    // The properties up to the next section leave or return below the header: the scroll anchor moves with its rows.
+    var k: u32 = 0;
+    while (index + 1 + k < st.props.len and st.props[index + 1 + k].kind != .section) k += 1;
+    const v = visIndex(st, ctl.list.count, index);
     p.collapsed = collapsed;
-    try lists.resizeInPlace(c, ci, rebuildVis(st), .{});
+    const map: lists.Map = if (v) |at| (if (collapsed) .{ .at = at + 1, .rem = k } else .{ .at = at + 1, .ins = k }) else .{};
+    try lists.resizeInPlace(c, ci, rebuildVis(st), map);
     c.emit(.{ .kind = .toggled, .node = ctl.id, .index = index, .checked = !collapsed });
 }
 
@@ -504,9 +559,14 @@ fn whereIs(c: *Controls, part: Part) ?Where {
     return .{ .ci = gi, .st = st, .slot = slot, .index = st.vis[rows[slot].index] };
 }
 
-fn emitProp(c: *Controls, grid: Id, index: u32, value: Value, committed: bool) void {
-    c.push(.{ .kind = .prop_changed, .node = grid, .index = index, .prop = value });
-    if (committed) c.push(.{ .kind = .prop_committed, .node = grid, .index = index, .prop = value });
+fn emitProp(c: *Controls, grid: Id, index: u32, value: Value, aux: u32, committed: bool) void {
+    c.push(.{ .kind = .prop_changed, .node = grid, .index = index, .prop = value, .aux = aux });
+    if (committed) c.push(.{ .kind = .prop_committed, .node = grid, .index = index, .prop = value, .aux = aux });
+}
+
+fn toInt(x: f32) i64 {
+    if (!std.math.isFinite(x)) return 0;
+    return @intFromFloat(@round(std.math.clamp(x, -9.0e18, 9.0e18)));
 }
 
 /// The value the number fields of a row hold now.
@@ -518,12 +578,39 @@ fn composed(c: *Controls, w: Where) Value {
         const ni = c.controlOf(n orelse continue) orelse continue;
         v[k] = c.list.items[ni].value.value;
     }
+    // The number fields work in f32: round to what they show, so a scrubbed 0.6 is 0.6 and not 0.6000000238.
+    const digits = precision(p);
+    for (&v) |*x| x.* = @floatCast(roundTo(x.*, digits));
     return switch (p.kind) {
-        .int => .{ .int = @intFromFloat(@round(v[0])) },
-        .float => .{ .float = v[0] },
+        .int => .{ .int = toInt(v[0]) },
+        .float => .{ .float = roundTo(v[0], digits) },
         .vec2 => .{ .vec2 = .{ v[0], v[1] } },
         else => .{ .rect = v },
     };
+}
+
+/// The field of a vec2 or rect a number part edits.
+fn fieldOf(f: Field) u32 {
+    return @intFromEnum(f) - @intFromEnum(Field.num0);
+}
+
+/// A scrub began on number field `ci`: it belongs to the property its row shows now.
+pub fn beginScrub(c: *Controls, ci: u32) void {
+    const part = &(c.list.items[ci].part orelse return);
+    part.dirty = false;
+    part.pin = if (whereIs(c, part.*)) |w| w.index else lists.none;
+}
+
+/// A pointer interaction on number field `ci` ended: a scrub that returned to where it began still changed the value on the
+/// way, so the edit is committed even when `value_committed` was not raised.
+pub fn endScrub(c: *Controls, ci: u32) Error!void {
+    const part = &(c.list.items[ci].part orelse return);
+    defer part.pin = lists.none;
+    if (!part.dirty) return;
+    part.dirty = false;
+    const w = whereIs(c, part.*) orelse return;
+    if (part.pin != lists.none and part.pin != w.index) return;
+    c.push(.{ .kind = .prop_committed, .node = part.grid, .index = w.index, .prop = composed(c, w), .aux = fieldOf(part.field) });
 }
 
 /// Called by `Controls.emit` for every event: the events of the controls inside grid rows become property events (or,
@@ -542,17 +629,25 @@ pub fn intercept(c: *Controls, e: Event) bool {
         return true;
     }
     const w = whereIs(c, part) orelse return true;
+    // A scrub whose row was rebound to another property raises nothing: the edit must not land there.
+    if (part.pin != lists.none and part.pin != w.index) return true;
     const grid = c.list.items[gi].id;
     const p = &st.props[w.index];
     switch (part.field) {
-        .check => if (e.kind == .toggled) emitProp(c, grid, w.index, .{ .bool = e.checked == true }, true),
+        .check => if (e.kind == .toggled) emitProp(c, grid, w.index, .{ .bool = e.checked == true }, 0, true),
         .num0, .num1, .num2, .num3 => switch (e.kind) {
-            .value_changed => emitProp(c, grid, w.index, composed(c, w), false),
-            .value_committed => c.push(.{ .kind = .prop_committed, .node = grid, .index = w.index, .prop = composed(c, w) }),
-            .edit_request => c.push(.{ .kind = .edit_request, .node = grid, .index = w.index, .aux = @intFromEnum(part.field) - @intFromEnum(Field.num0), .x = e.x, .y = e.y }),
+            .value_changed => {
+                if (c.list.items[ci].part) |*pt| pt.dirty = true;
+                emitProp(c, grid, w.index, composed(c, w), fieldOf(part.field), false);
+            },
+            .value_committed => {
+                if (c.list.items[ci].part) |*pt| pt.dirty = false;
+                c.push(.{ .kind = .prop_committed, .node = grid, .index = w.index, .prop = composed(c, w), .aux = fieldOf(part.field) });
+            },
+            .edit_request => c.push(.{ .kind = .edit_request, .node = grid, .index = w.index, .aux = fieldOf(part.field), .x = e.x, .y = e.y }),
             else => {},
         },
-        .drop => if (e.kind == .selected) emitProp(c, grid, w.index, .{ .choice = e.index }, true),
+        .drop => if (e.kind == .selected) emitProp(c, grid, w.index, .{ .choice = e.index }, 0, true),
         .swatch => if (e.kind == .clicked and !p.read_only) c.push(.{ .kind = .color_request, .node = grid, .index = w.index }),
         .pick => if (e.kind == .clicked) c.push(.{ .kind = .pick_request, .node = grid, .index = w.index }),
         .reset => if (e.kind == .clicked) c.push(.{ .kind = .reset, .node = grid, .index = w.index }),
@@ -583,10 +678,12 @@ pub fn click(c: *Controls, ci: u32, x: f32, y: f32) Error!void {
     const index = st.vis[v];
     const p = &st.props[index];
     if (p.kind == .section) return collapse(c, ci, index, !p.collapsed);
-    if (p.read_only or (p.kind != .string and p.kind != .asset)) return;
+    // A mixed color has no swatch to click: its dash does the same.
+    const color = p.kind == .color and p.mixed;
+    if (p.read_only or !(p.kind == .string or p.kind == .asset or color)) return;
     for (ctl.list.rows, 0..) |r, slot| if (r.index == v and slot < st.parts.len) {
         const text = st.parts[slot].text orelse return;
-        if (Controls.isWithin(&c.screen.runtime, h, text)) c.emit(.{ .kind = .edit_request, .node = ctl.id, .index = index, .x = x, .y = y });
+        if (Controls.isWithin(&c.screen.runtime, h, text)) c.emit(.{ .kind = if (color) .color_request else .edit_request, .node = ctl.id, .index = index, .x = x, .y = y });
         return;
     };
 }

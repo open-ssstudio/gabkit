@@ -54,7 +54,8 @@ pub const DropPos = enum(u32) { before, after, into };
 pub const Options = struct {
     /// Canvas pixels of indentation per depth.
     indent: f32 = 16,
-    /// A drag of a row reorders and reparents. Off, a drag scrolls (touch).
+    /// A drag of a row reorders and reparents. Off, a drag scrolls (touch). The default follows `Config.device`: on for a
+    /// mouse, off for touch (decided when `setNodes` or `setRows` first makes the tree's state).
     reorder: bool = true,
     /// Canvas pixels from the clip's top and bottom edge where a drag scrolls the list.
     edge: f32 = 24,
@@ -73,6 +74,8 @@ const Drag = struct {
     /// A valid drop under the pointer.
     target: ?u32 = null,
     pos: DropPos = .into,
+    /// The visible row the drop line sits at the end of (`after`) or at the start of (`before`).
+    line_row: u32 = 0,
 };
 
 pub const State = struct {
@@ -201,12 +204,12 @@ pub fn setNodes(c: *Controls, id: Id, nodes: []Node) Error!void {
     const ctl = &c.list.items[ci];
     const l = &ctl.list;
     if (l.dynamic or nodes.len > std.math.maxInt(u32)) return error.InvalidValue;
-    const t = ctl.tree orelse blk: {
-        const made = try c.gpa.create(State);
-        made.* = .{};
-        ctl.tree = made;
-        break :blk made;
-    };
+    const t = try ensureState(c, ci);
+    // The data under a drag is going away: take the indicator down before forgetting the drag.
+    if (t.drag != null) {
+        t.drag = null;
+        try show(c, ci, null, .into, 0);
+    }
     if (t.vis.len < nodes.len) {
         const vis = try c.gpa.alloc(u32, nodes.len);
         if (t.vis.len != 0) c.gpa.free(t.vis);
@@ -220,20 +223,10 @@ pub fn setNodes(c: *Controls, id: Id, nodes: []Node) Error!void {
         l.bits = bits;
     }
     l.multi = true;
-    var longest: usize = 0;
-    var max_icon: u8 = 0;
-    for (nodes) |n| {
-        longest = @max(longest, n.label.len);
-        max_icon = @max(max_icon, n.icon);
-    }
-    try lists.growLabelBytes(c, l, longest);
     t.nodes = nodes;
-    t.drag = null;
     t.press_node = null;
     t.last_node = null;
-    const rt = &c.screen.runtime;
-    t.line = if (rt.slot(ctl.id)) |at| (if (Controls.findNamed(rt, at, "DropLine", "DropLine")) |n| rt.publicId(n) else null) else null;
-    try warm(c, ci, max_icon);
+    try prepare(c, ci);
     // The active node is the first selected one; the anchor of a range starts there.
     t.active = null;
     for (nodes, 0..) |n, i| if (n.selected) {
@@ -242,6 +235,39 @@ pub fn setNodes(c: *Controls, id: Id, nodes: []Node) Error!void {
         break;
     };
     try applyVis(c, ci, rebuildVis(t), .{});
+}
+
+fn ensureState(c: *Controls, ci: u32) Error!*State {
+    const ctl = &c.list.items[ci];
+    if (ctl.tree) |t| return t;
+    const made = try c.gpa.create(State);
+    made.* = .{};
+    made.opts.reorder = c.cfg.device == .mouse;
+    ctl.tree = made;
+    return made;
+}
+
+/// What a row needs before it is filled: the label storage for the longest label, the warmed states, the `DropLine`.
+/// Called by `setNodes` and, for rows made after it, by `attachRows`.
+fn prepare(c: *Controls, ci: u32) Error!void {
+    const ctl = &c.list.items[ci];
+    const t = ctl.tree orelse return;
+    var longest: usize = 0;
+    var max_icon: u8 = 0;
+    for (t.nodes) |n| {
+        longest = @max(longest, n.label.len);
+        max_icon = @max(max_icon, n.icon);
+    }
+    try lists.growLabelBytes(c, &ctl.list, longest);
+    const rt = &c.screen.runtime;
+    t.line = if (rt.slot(ctl.id)) |at| (if (Controls.findNamed(rt, at, "DropLine", "DropLine")) |n| rt.publicId(n) else null) else null;
+    try warm(c, ci, max_icon);
+}
+
+/// Called by `setRows` of a tree view: the new rows get what `setNodes` gave the old ones.
+pub fn attachRows(c: *Controls, ci: u32) Error!void {
+    _ = try ensureState(c, ci);
+    try prepare(c, ci);
 }
 
 pub fn setOptions(c: *Controls, id: Id, o: Options) Error!void {
@@ -253,6 +279,12 @@ pub fn setOptions(c: *Controls, id: Id, o: Options) Error!void {
 pub fn reorders(c: *const Controls, ci: u32) bool {
     const t = c.list.items[ci].tree orelse return false;
     return t.opts.reorder;
+}
+
+/// Whether the press that just happened landed on a row (not on an expander or blank space): only that may drag.
+pub fn hasPress(c: *const Controls, ci: u32) bool {
+    const t = c.list.items[ci].tree orelse return false;
+    return t.press_node != null;
 }
 
 /// Labels, icons or the indent changed: fill the rows again.
@@ -306,6 +338,8 @@ pub fn fillRow(c: *Controls, ci: u32, r: *lists.Row) Error!void {
     const ctl = &c.list.items[ci];
     const t = ctl.tree orelse return;
     const rt = &c.screen.runtime;
+    // A caller that grew or replaced its array without `setNodes` would index past it.
+    std.debug.assert(r.index < ctl.list.count and t.vis[r.index] < t.nodes.len);
     const n = t.nodes[t.vis[r.index]];
     const at = rt.slot(r.id) orelse return;
     if (r.label) |label| try lists.setLabel(c, label, n.label);
@@ -401,14 +435,19 @@ fn setExpanded(c: *Controls, ci: u32, node: u32, on: bool) Error!void {
     } else {
         var k: u32 = 0;
         while (v + 1 + k < count and t.nodes[t.vis[v + 1 + k]].depth > n.depth) k += 1;
-        // The selection moves up to the node that swallowed it.
-        if (t.active) |a| if (a > node and a < node + subtreeLen(t.nodes, node)) {
-            clearSelection(t);
-            n.selected = true;
-            t.active = node;
-            t.anchor = node;
+        // Selected nodes the collapse hides give way to the node itself; the selection outside the subtree stays.
+        const end = node + subtreeLen(t.nodes, node);
+        for (t.nodes[node + 1 .. end]) |*hidden| if (hidden.selected) {
+            hidden.selected = false;
             moved_selection = true;
         };
+        if (moved_selection) {
+            n.selected = true;
+            if (t.active) |a| if (a > node and a < end) {
+                t.active = node;
+            };
+            if (t.anchor > node and t.anchor < end) t.anchor = node;
+        }
         std.mem.copyForwards(u32, t.vis[v + 1 .. count - k], t.vis[v + 1 + k .. count]);
         try applyVis(c, ci, count - k, .{ .at = v + 1, .rem = k });
     }
@@ -616,7 +655,7 @@ pub fn dragEnd(c: *Controls, ci: u32, x: f32, y: f32) Error!void {
     try dragMove(c, ci, x, y);
     const d = t.drag.?;
     t.drag = null;
-    try show(c, ci, null, .into);
+    try show(c, ci, null, .into, 0);
     if (d.target) |node| c.emit(.{ .kind = .drop, .node = ctl.id, .index = node, .aux = @intFromEnum(d.pos), .x = x, .y = y });
 }
 
@@ -624,7 +663,7 @@ pub fn dragCancel(c: *Controls, ci: u32) void {
     const t = c.list.items[ci].tree orelse return;
     if (t.drag == null) return;
     t.drag = null;
-    show(c, ci, null, .into) catch {};
+    show(c, ci, null, .into, 0) catch {};
 }
 
 /// Scrolls the list while the drag is near its top or bottom edge, and follows with the target.
@@ -648,18 +687,39 @@ pub fn dragStep(c: *Controls, ci: u32, dt: f32) Error!void {
     try updateTarget(c, ci);
 }
 
-/// Whether `node` or one of its ancestors is selected: a drop there would move a node into its own subtree.
-fn inSelectedSubtree(nodes: []const Node, node: u32) bool {
+/// Whether a selected node is an ancestor of `node` (or `node` itself with `include_self`): a drop there would move a node
+/// into its own subtree. A drop before or after a selected node is fine: only its ancestors matter.
+fn inSelectedSubtree(nodes: []const Node, node: u32, include_self: bool) bool {
     var depth: i32 = nodes[node].depth;
     var j: usize = node + 1;
+    var own = true;
     while (j > 0) {
         j -= 1;
         if (nodes[j].depth > depth) continue;
-        if (nodes[j].selected) return true;
+        if (nodes[j].selected and (include_self or !own)) return true;
+        own = false;
         depth = @as(i32, nodes[j].depth) - 1;
         if (depth < 0) break;
     }
     return false;
+}
+
+/// The last visible row of `node`'s subtree.
+fn lastRow(t: *const State, count: u32, node: u32) u32 {
+    return lowerBound(t.vis[0..count], @intCast(node + subtreeLen(t.nodes, node))) - 1;
+}
+
+/// A drop after the last visible row of a subtree can be after any ancestor that ends there: the pointer's x picks the
+/// level (the indent it is over, clamped to the levels that end at this row).
+fn afterTarget(t: *const State, count: u32, v: u32, x: f32) u32 {
+    const node = t.vis[v];
+    const depth = t.nodes[node].depth;
+    const next: u16 = if (v + 1 < count) t.nodes[t.vis[v + 1]].depth else 0;
+    if (next >= depth) return node;
+    const want: u16 = @intFromFloat(std.math.clamp(@floor(x / @max(t.opts.indent, 1)), @as(f32, @floatFromInt(next)), @as(f32, @floatFromInt(depth))));
+    var cur = node;
+    while (t.nodes[cur].depth > want) cur = parentOf(t.nodes, cur) orelse break;
+    return cur;
 }
 
 fn updateTarget(c: *Controls, ci: u32) Error!void {
@@ -672,28 +732,31 @@ fn updateTarget(c: *Controls, ci: u32) Error!void {
     const clip = (try c.screen.read(ctl.clip)).rect;
     const p = ui.layout.deviceToCanvas(&c.screen.runtime, .{ d.x, d.y });
     const content = p[1] - clip.y + ctl.scroll.y;
-    if (p[0] >= clip.x and p[0] < clip.x + clip.w and p[1] >= clip.y and p[1] < clip.y + clip.h and content < lists.totalHeight(l)) {
-        const v = lists.indexAt(l, content);
-        const node = t.vis[v];
-        const rel = (content - lists.offsetOf(l, v)) / lists.itemHeightOf(l, v);
+    if (p[0] >= clip.x and p[0] < clip.x + clip.w and p[1] >= clip.y and p[1] < clip.y + clip.h and l.count > 0) {
+        // Below the last row is the bottom of the last row.
+        const below = content >= lists.totalHeight(l);
+        const v = if (below) l.count - 1 else lists.indexAt(l, content);
+        const rel: f32 = if (below) 1 else (content - lists.offsetOf(l, v)) / lists.itemHeightOf(l, v);
+        var node = t.vis[v];
         const n = t.nodes[node];
         var pos: DropPos = if (rel < 0.25) .before else if (rel > 0.75) .after else .into;
         // The bottom edge of an expanded node is where its first child begins.
-        if (pos == .after and n.has_children and n.expanded) pos = .into;
+        if (pos == .after and n.has_children and n.expanded and !n.no_drop_into) pos = .into;
         if (pos == .into and n.no_drop_into) pos = if (rel < 0.5) .before else .after;
-        // A node cannot go into its own subtree.
-        if (!inSelectedSubtree(t.nodes, node)) {
+        if (pos == .after) node = afterTarget(t, l.count, v, p[0] - clip.x);
+        if (!inSelectedSubtree(t.nodes, node, pos == .into)) {
             d.target = node;
             d.pos = pos;
+            d.line_row = if (pos == .after) lastRow(t, l.count, node) else v;
         }
     }
-    try show(c, ci, d.target, d.pos);
+    try show(c, ci, d.target, d.pos, d.line_row);
 }
 
 /// Shows the drop indicator for `target`: the row state for `into`, the `DropLine` between rows otherwise. The line is
 /// placed with its `x` and `y` offsets from wherever its parent is now, so it can sit in `Inner` (under the rows) or
 /// over the whole tree.
-fn show(c: *Controls, ci: u32, target: ?u32, pos: DropPos) Error!void {
+fn show(c: *Controls, ci: u32, target: ?u32, pos: DropPos, line_row: u32) Error!void {
     const ctl = &c.list.items[ci];
     const t = ctl.tree.?;
     const l = &ctl.list;
@@ -703,8 +766,8 @@ fn show(c: *Controls, ci: u32, target: ?u32, pos: DropPos) Error!void {
         if (pos == .into) {
             into = lists.rowNode(c, ctl.id, v);
         } else {
-            const top = lists.offsetOf(l, v);
-            line = .{ .depth = t.nodes[node].depth, .y = if (pos == .after) top + lists.itemHeightOf(l, v) else top };
+            const top = lists.offsetOf(l, line_row);
+            line = .{ .depth = t.nodes[node].depth, .y = if (pos == .after) top + lists.itemHeightOf(l, line_row) else top };
         }
     };
     if (into != t.into_row) {
@@ -732,4 +795,113 @@ fn show(c: *Controls, ci: u32, target: ?u32, pos: DropPos) Error!void {
     try handle.set(.x, x - origin.x);
     try handle.set(.y, y - origin.y);
     try handle.set(.visible, y + thickness > clip.y and y < clip.y + clip.h);
+}
+
+// ── moving the selection ─────────────────────────────────────────────────────────────────────
+
+/// Scratch for `planMove`: three arrays of at least `nodes.len` entries, the caller's, so a move allocates nothing.
+pub const MoveScratch = struct {
+    /// Out: the old index of the node that is at each new position.
+    order: []u32,
+    aux: []u32,
+    /// Out: the depth of the node at each new position.
+    depth: []u16,
+};
+
+pub const Plan = struct {
+    /// The new index of the first moved node.
+    first: u32,
+    /// The new index of the target node.
+    target: u32,
+};
+
+/// Plans the move a `drop` asks for with GATHER semantics: the selected nodes that have no selected ancestor (the roots),
+/// each with its subtree and in their current order, are taken out and put together before, after (as siblings of) or
+/// into (the first children of) `target`. The nodes themselves are not touched: `s.order` says which old node ends up at
+/// each new position and `s.depth` its new depth, so the caller can permute any number of parallel arrays with
+/// `permute` and then call `finishMove`. Returns null when nothing is selected, when `target` is inside a moved
+/// subtree, or for `into` a selected root. `before` or `after` a selected root is allowed: the block lands where that root was.
+pub fn planMove(nodes: []const Node, s: MoveScratch, target: u32, pos: DropPos) ?Plan {
+    const n = nodes.len;
+    std.debug.assert(s.order.len >= n and s.aux.len >= n and s.depth.len >= n and target < n);
+    var kept: usize = 0;
+    var moved: usize = 0;
+    var target_kept: ?usize = null;
+    var target_root_at: ?usize = null;
+    var i: usize = 0;
+    while (i < n) {
+        if (nodes[i].selected) {
+            const len = subtreeLen(nodes, i);
+            if (target >= i and target < i + len) {
+                if (target != i or pos == .into) return null;
+                target_root_at = kept;
+            }
+            for (i..i + len) |k| {
+                s.aux[moved] = @intCast(k);
+                moved += 1;
+            }
+            i += len;
+            continue;
+        }
+        if (i == target) target_kept = kept;
+        s.order[kept] = @intCast(i);
+        kept += 1;
+        i += 1;
+    }
+    if (moved == 0) return null;
+    const base: u16 = nodes[target].depth + @intFromBool(pos == .into);
+    var at: usize = undefined;
+    if (target_root_at) |r| {
+        at = r;
+    } else {
+        const tk = target_kept.?;
+        at = switch (pos) {
+            .before => tk,
+            .into => tk + 1,
+            .after => blk: {
+                var j = tk + 1;
+                while (j < kept and nodes[s.order[j]].depth > nodes[target].depth) j += 1;
+                break :blk j;
+            },
+        };
+    }
+    std.mem.copyBackwards(u32, s.order[at + moved .. kept + moved], s.order[at..kept]);
+    @memcpy(s.order[at .. at + moved], s.aux[0..moved]);
+    for (s.order[0..n], 0..) |old, k| s.depth[k] = nodes[old].depth;
+    // A moved root keeps its place relative to the target; its subtree keeps its shape.
+    var root_depth: u16 = 0;
+    for (s.aux[0..moved], 0..) |old, k| {
+        const d = nodes[old].depth;
+        if (k == 0 or d <= root_depth) root_depth = d;
+        s.depth[at + k] = d - root_depth + base;
+    }
+    const target_new: usize = if (target_root_at != null) at else if (at <= target_kept.?) target_kept.? + moved else target_kept.?;
+    return .{ .first = @intCast(at), .target = @intCast(target_new) };
+}
+
+/// `items[i] = old items[order[i]]`, with `tmp` (at least `order.len` entries) as scratch.
+pub fn permute(comptime T: type, items: []T, tmp: []T, order: []const u32) void {
+    for (order, 0..) |old, i| tmp[i] = items[old];
+    @memcpy(items[0..order.len], tmp[0..order.len]);
+}
+
+/// A node has children when the next node is deeper.
+pub fn fixChildren(nodes: []Node) void {
+    for (nodes, 0..) |*n, i| n.has_children = i + 1 < nodes.len and nodes[i + 1].depth > n.depth;
+}
+
+/// After `permute`ing the nodes by `s.order`: writes the new depths, fixes `has_children` and opens the target of an `into`.
+pub fn finishMove(nodes: []Node, s: MoveScratch, plan: Plan, pos: DropPos) void {
+    for (nodes, 0..) |*n, i| n.depth = s.depth[i];
+    fixChildren(nodes);
+    if (pos == .into) nodes[plan.target].expanded = true;
+}
+
+/// `planMove`, `permute` and `finishMove` for a plain node array; `tmp` is scratch of `nodes.len` nodes. Returns the new
+/// index of the first moved node. The caller then calls `setNodes` and may `revealNode` it.
+pub fn applyMove(nodes: []Node, s: MoveScratch, tmp: []Node, target: u32, pos: DropPos) ?u32 {
+    const plan = planMove(nodes, s, target, pos) orelse return null;
+    permute(Node, nodes, tmp, s.order[0..nodes.len]);
+    finishMove(nodes, s, plan, pos);
+    return plan.first;
 }
