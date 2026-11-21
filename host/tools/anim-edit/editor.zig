@@ -153,6 +153,8 @@ pub const Editor = struct {
             else
                 try gpa.dupe(u8, options.dir_path);
             errdefer gpa.free(dir_path);
+            // Set labels use `/`; show one separator style in the title and menu bar.
+            if (std.fs.path.sep != '/') std.mem.replaceScalar(u8, dir_path, '/', std.fs.path.sep);
             var dir = try Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
             errdefer dir.close(io);
             const manifest_name = try gpa.dupe(u8, manifest);
@@ -471,7 +473,13 @@ pub const Editor = struct {
     /// After the UI: bake pending edits so the preview shows them this frame, and refresh the window title.
     pub fn endFrame(e: *Editor) void {
         if (e.needs_bake or e.model.revision != e.bake_revision) e.bake();
-        _ = std.mem.printSentinel(&e.title, "GabKit anim-edit - {s}/{s}{s}", .{ e.dir_path, e.manifest_name, if (e.model.dirty()) " *" else "" }, 0) catch {};
+        _ = std.mem.printSentinel(&e.title, "GabKit anim-edit - {s}" ++ std.fs.path.sep_str ++ "{s}{s}", .{ shownPath(e.dir_path), e.manifest_name, if (e.model.dirty()) " *" else "" }, 0) catch {};
+    }
+
+    /// `path` without a leading `./`: a project opened as `.` reads `units/knight`, not `./units/knight`.
+    fn shownPath(path: []const u8) []const u8 {
+        if (path.len > 2 and path[0] == '.' and std.fs.path.isSep(path[1])) return path[2..];
+        return path;
     }
 
     pub fn windowTitle(e: *const Editor) [*:0]const u8 {
@@ -733,7 +741,7 @@ pub const Editor = struct {
         const left_w: f32 = 270;
         const right_w: f32 = 380;
         const center_w = display.x - left_w - right_w;
-        const timeline_h: f32 = 170;
+        const timeline_h: f32 = 112;
         const sets_h = e.setsHeight(body_h);
         if (sets_h > 0) e.setsWindow(top, left_w, sets_h);
         e.clipsWindow(top + sets_h, left_w, body_h - sets_h);
@@ -770,7 +778,7 @@ pub const Editor = struct {
         }
         c.igSetItemTooltip("Re-read the folder (and the project's sets) and rebake");
         c.igSeparator();
-        im.text("{s}/{s}{s}", .{ e.dir_path, e.manifest_name, if (e.model.dirty()) " *" else "" });
+        im.text("{s}" ++ std.fs.path.sep_str ++ "{s}{s}", .{ shownPath(e.dir_path), e.manifest_name, if (e.model.dirty()) " *" else "" });
     }
 
     fn statusBar(e: *Editor, y: f32, w: f32, h: f32) void {
@@ -1074,14 +1082,18 @@ pub const Editor = struct {
 
     fn timelineWindow(e: *Editor, x: f32, y: f32, w: f32, h: f32) void {
         defer c.igEnd();
-        if (!panel("Timeline", x, y, w, h, 0)) return;
+        // The clip summary rides in the title bar, so the panel is only the ruler and one row of frames.
+        var title_buf: [160:0]u8 = undefined;
+        const clip_info = e.bakedClip();
+        const title: [:0]const u8 = if (clip_info != null and e.clip < e.clipCount())
+            std.mem.printSentinel(&title_buf, "Timeline  -  {s}: {d} frames, {d} ms per cycle###Timeline", .{ e.model.manifest.clips[e.clip].name, clip_info.?.frame_count, clip_info.?.total_ms }, 0) catch "Timeline###Timeline"
+        else
+            "Timeline###Timeline";
+        if (!panel(title, x, y, w, h, 0)) return;
         const b = e.baked orelse return;
-        const clip = e.bakedClip() orelse return;
+        const clip = clip_info orelse return;
         if (e.clip >= e.clipCount()) return;
         const frames = b.durations(e.clip);
-        im.text("{s}: {d} frames, {d} ms per cycle", .{ e.model.manifest.clips[e.clip].name, clip.frame_count, clip.total_ms });
-        c.igSameLine(0, 24);
-        im.textColored(im.v4(0.55, 0.58, 0.65, 1), "ruler: scrub   right edge: retime (Shift: 1 ms)", .{});
         if (!c.igBeginChild_Str("track", im.zero, 0, c.ImGuiWindowFlags_HorizontalScrollbar)) return c.igEndChild();
         defer c.igEndChild();
 
@@ -1097,8 +1109,8 @@ pub const Editor = struct {
 
         const list = c.igGetWindowDrawList();
         const origin = c.igGetCursorScreenPos();
-        const ruler_h: f32 = 22;
-        const track_h = std.math.clamp(avail.y - ruler_h - 18, 40, 96);
+        const ruler_h: f32 = 18;
+        const track_h: f32 = 38;
         const width = total * scale;
         const top = origin.y + ruler_h;
         const muted = im.col32(150, 155, 170, 255);
@@ -1125,6 +1137,7 @@ pub const Editor = struct {
         }
         c.igSetCursorScreenPos(origin);
         _ = c.igInvisibleButton("##ruler", im.v2(@max(width, 1), ruler_h), 0);
+        c.igSetItemTooltip("Click or drag to scrub. Drag a frame's right edge to retime (Shift: 1 ms steps).");
         if (c.igIsItemActive()) {
             const ms = (c.igGetMousePos().x - origin.x) / scale;
             var at: f32 = 0;
@@ -1156,16 +1169,17 @@ pub const Editor = struct {
             c.ImDrawList_PushClipRect(list, im.v2(x0 + 1, top), im.v2(x1 - 5, top + track_h), true);
             var buf: [48:0]u8 = undefined;
             const head = std.mem.printSentinel(&buf, "{d}  {d} ms", .{ i, f.duration_ms }, 0) catch "";
-            c.ImDrawList_AddText_Vec2(list, im.v2(x0 + 6, top + 6), im.col32(235, 235, 240, 255), head.ptr, null);
+            c.ImDrawList_AddText_Vec2(list, im.v2(x0 + 6, top + 4), im.col32(235, 235, 240, 255), head.ptr, null);
             const name = b.frameName(e.clip, i);
-            c.ImDrawList_AddText_Vec2(list, im.v2(x0 + 6, top + 22), muted, name.ptr, name.ptr + name.len);
-            var ev_y: f32 = top + 40;
+            c.ImDrawList_AddText_Vec2(list, im.v2(x0 + 6, top + 19), muted, name.ptr, name.ptr + name.len);
+            // Events follow the duration on the first row; the clip rect cuts them at the frame's edge.
+            var ev_x: f32 = x0 + 12 + c.igCalcTextSize(head.ptr, null, false, -1).x;
             for (b.set.events[f.first_event..][0..f.event_count]) |event| {
                 const ev_name = b.set.nameText(b.set.event_names[event.id]);
                 const orange = im.col32(255, 140, 60, 255);
-                c.ImDrawList_AddTriangleFilled(list, im.v2(x0 + 6, ev_y + 2), im.v2(x0 + 14, ev_y + 2), im.v2(x0 + 10, ev_y + 9), orange);
-                c.ImDrawList_AddText_Vec2(list, im.v2(x0 + 18, ev_y - 2), orange, ev_name.ptr, ev_name.ptr + ev_name.len);
-                ev_y += 15;
+                c.ImDrawList_AddTriangleFilled(list, im.v2(ev_x, top + 8), im.v2(ev_x + 8, top + 8), im.v2(ev_x + 4, top + 15), orange);
+                c.ImDrawList_AddText_Vec2(list, im.v2(ev_x + 11, top + 4), orange, ev_name.ptr, ev_name.ptr + ev_name.len);
+                ev_x += 22 + c.igCalcTextSize(ev_name.ptr, ev_name.ptr + ev_name.len, false, -1).x;
             }
             c.ImDrawList_PopClipRect(list);
 
@@ -1203,7 +1217,7 @@ pub const Editor = struct {
 
         // Reserve the full extent so the child scrolls horizontally when the frames don't fit.
         c.igSetCursorScreenPos(origin);
-        c.igDummy(im.v2(width + 12, ruler_h + track_h + 4));
+        c.igDummy(im.v2(width + 12, ruler_h + track_h + 2));
     }
 
     /// Sets one frame's duration, materializing `.durations_ms` from the baked timings when needed.
