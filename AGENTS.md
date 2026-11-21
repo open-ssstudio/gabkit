@@ -40,7 +40,7 @@ the same change. A module the catalog has not built is "to port"; never describe
 | `mono/` | GabKit.Mono (C# for MonoGame hosts) and its pixel-conformance app |
 | `gum/` | Gum-format UI runtime, a separate package (baker, layout, raylib backend, bench, shot) |
 | `ui/` | GabKit UI, a separate package: `src/` format, bake and runtime; `src/text/` the shaped text engine (`gk_ui_text`); `render/` raylib backend and shaders; `tools/` importer, shot, bench, font pack, text demo |
-| `host/` | SDL3 host package: callbacks, input, SDL GPU drawer, offscreen tools, example and the horde sprite demo |
+| `host/` | SDL3 host package: callbacks, input, SDL GPU drawer, offscreen tools, example and the horde and army sprite demos |
 | `tests/csharp/`, `scripts/` | C# smoke test; `csharp-smoke.sh`, `mono-conformance.sh` |
 
 `gk_ui` core imports only std and `gk_hash`. raylib appears only in `render/` directories and tools, behind a build

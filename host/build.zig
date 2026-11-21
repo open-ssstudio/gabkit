@@ -123,24 +123,14 @@ pub fn build(b: *std.Build) void {
     b.step("text-stress", "Run the UI text renderer stress sequence").dependOn(&stress_run.step);
 
     const stb = b.lazyDependency("stb", .{}) orelse return;
-    const horde_gen = b.addExecutable(.{
-        .name = "horde-gen",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/horde-gen.zig"),
-            .target = b.graph.host,
-            .optimize = .debug,
-            .link_libc = true,
-        }),
-    });
-    horde_gen.root_module.addIncludePath(stb.path("."));
-    horde_gen.root_module.addCSourceFile(.{ .file = b.path("tools/horde-png.c"), .flags = &.{} });
-    const gen_run = b.addRunArtifact(horde_gen);
-    const art_dir = gen_run.addOutputDirectoryArg2("horde-art", .{});
+    const horde_art = addArt(b, stb, "horde-gen", "tools/horde-gen.zig", "horde-art");
+    const army_art = addArt(b, stb, "army-gen", "tools/army-gen.zig", "army-art");
 
     const gabkit_dep = b.dependency("gabkit", .{ .target = target, .optimize = optimize });
-    const horde_set = gabkit_build.addSpriteSet(b, gabkit_dep, .{ .name = "horde", .source = art_dir, .page_size = 384, .page_count = 3 });
+    const horde_set = gabkit_build.addSpriteSet(b, gabkit_dep, .{ .name = "horde", .source = horde_art, .page_size = 384, .page_count = 3 });
+    const army_set = gabkit_build.addSpriteSet(b, gabkit_dep, .{ .name = "army", .source = army_art, .page_size = 1024, .page_count = 1 });
 
-    const horde = addHorde(b, native, gabkit_dep, horde_set);
+    const horde = addDemo(b, native, gabkit_dep, horde_set, "horde");
     b.installArtifact(horde);
     const horde_run = b.addRunArtifact(horde);
     horde_run.addPassthruArgs();
@@ -150,11 +140,25 @@ pub fn build(b: *std.Build) void {
     horde_step.dependOn(&horde_run.step);
 
     // The check only needs the debug modules `zig build test` already compiles.
-    const horde_check = b.addRunArtifact(addHorde(b, debug, gabkit_dep, horde_set));
+    const horde_check = b.addRunArtifact(addDemo(b, debug, gabkit_dep, horde_set, "horde"));
     horde_check.addArg("--check");
     horde_check.stdio = .inherit;
     horde_check.setCwd(b.path(".."));
     test_step.dependOn(&horde_check.step);
+
+    const army = addDemo(b, native, gabkit_dep, army_set, "army");
+    b.installArtifact(army);
+    const army_run = b.addRunArtifact(army);
+    army_run.addPassthruArgs();
+    army_run.stdio = .inherit;
+    army_run.setCwd(b.path(".."));
+    b.step("army", "Run the army demo: tents, squads and one instanced draw for the crowd").dependOn(&army_run.step);
+
+    const army_check = b.addRunArtifact(addDemo(b, debug, gabkit_dep, army_set, "army"));
+    army_check.addArgs(&.{ "--check", "--count", "3000" });
+    army_check.stdio = .inherit;
+    army_check.setCwd(b.path(".."));
+    test_step.dependOn(&army_check.step);
 
     const cross_optimize = b.option(std.builtin.OptimizeMode, "cross-optimize", "Mobile optimization") orelse .safe;
     const cross_strip = b.option(bool, "cross-strip", "Strip mobile binaries") orelse true;
@@ -471,24 +475,43 @@ pub fn addMobileApp(b: *std.Build, host: *std.Build.Module, game: *std.Build.Mod
     return lib;
 }
 
-fn addHorde(
+/// Runs a build-time art generator and returns its output directory.
+fn addArt(b: *std.Build, stb: *std.Build.Dependency, name: []const u8, path: []const u8, out: []const u8) std.Build.LazyPath {
+    const gen = b.addExecutable(.{
+        .name = name,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path(path),
+            .target = b.graph.host,
+            .optimize = .debug,
+            .link_libc = true,
+        }),
+    });
+    gen.root_module.addIncludePath(stb.path("."));
+    gen.root_module.addCSourceFile(.{ .file = b.path("tools/horde-png.c"), .flags = &.{} });
+    return b.addRunArtifact(gen).addOutputDirectoryArg2(out, .{});
+}
+
+/// A sprite demo `tools/<name>.zig` with its baked set imported as `<name>_set`, `<name>_blob`,
+/// `<name>_page_<i>` and `<name>_options`.
+fn addDemo(
     b: *std.Build,
     m: Modules,
     gabkit: *std.Build.Dependency,
     set: gabkit_build.BakedSpriteSet,
+    name: []const u8,
 ) *std.Build.Step.Compile {
-    const horde = executable(b, m, "horde", "tools/horde.zig");
-    horde.root_module.addImport("gk_rng", m.rng);
-    horde.root_module.addImport("gk_anim", gabkit.module("gk_anim"));
-    horde.root_module.addImport("horde_set", set.zig_module);
-    horde.root_module.addAnonymousImport("horde_blob", .{ .root_source_file = set.blob });
+    const demo = executable(b, m, name, b.fmt("tools/{s}.zig", .{name}));
+    demo.root_module.addImport("gk_rng", m.rng);
+    demo.root_module.addImport("gk_anim", gabkit.module("gk_anim"));
+    demo.root_module.addImport(b.fmt("{s}_set", .{name}), set.zig_module);
+    demo.root_module.addAnonymousImport(b.fmt("{s}_blob", .{name}), .{ .root_source_file = set.blob });
     for (set.pages, 0..) |page, i| {
-        horde.root_module.addAnonymousImport(b.fmt("horde_page_{d}", .{i}), .{ .root_source_file = page });
+        demo.root_module.addAnonymousImport(b.fmt("{s}_page_{d}", .{ name, i }), .{ .root_source_file = page });
     }
     const options = b.addOptions();
     options.addOption(usize, "page_count", set.pages.len);
-    horde.root_module.addOptions("horde_options", options);
-    return horde;
+    demo.root_module.addOptions(b.fmt("{s}_options", .{name}), options);
+    return demo;
 }
 
 fn executable(b: *std.Build, m: Modules, name: []const u8, path: []const u8) *std.Build.Step.Compile {

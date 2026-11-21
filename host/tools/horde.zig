@@ -1,6 +1,5 @@
 //! Horde: hundreds of frame-animated enemies on one atlas, sorted and batched.
 const std = @import("std");
-const builtin = @import("builtin");
 const host = @import("gk_host");
 const gpu = host.gpu;
 const sdl = host.sdl;
@@ -8,6 +7,11 @@ const ui = host.ui;
 const anim = @import("gk_anim");
 const Rng = @import("gk_rng").Rng;
 const horde_set = @import("horde_set");
+const common = @import("demo-common.zig");
+const Hud = common.Hud;
+const cpuTime = common.cpuTime;
+const ensureParent = common.ensureParent;
+const finishEncoder = common.finishEncoder;
 
 const blob_file = @embedFile("horde_blob");
 const blob: [blob_file.len:0]u8 align(4) = blob_file.*;
@@ -157,69 +161,6 @@ const Options = struct {
     }
 };
 
-const Hud = struct {
-    a: std.mem.Allocator,
-    // apiEngine() captures this address, so the engine must not move.
-    engine: *host.text.Engine,
-    screen: ui.Screen,
-    revision: u64 = 1,
-
-    fn init(a: std.mem.Allocator, io: std.Io, show_hint: bool) !Hud {
-        const engine = try a.create(host.text.Engine);
-        errdefer a.destroy(engine);
-        engine.* = try host.text.Engine.init(a, io, .{
-            .atlas = .{},
-            .assets = host.text.bundled_assets,
-            .fallback = .none,
-        });
-        errdefer engine.deinit();
-        _ = try engine.addStyle(.{ .name = "hud", .fonts = host.text.bundled_fonts, .size = 34, .mode = .sdf });
-        const line: ui.uib.Node = .{ .end = 2, .component = null, .local = .{
-            .name = "Line",
-            .offset = .{ 36, 30 },
-            .size = .{ .w = .{ .px = 1000 }, .h = .{ .px = 46 } },
-            .text = .{ .style = "hud", .str = .{ .literal = "horde" }, .tint = "#D8F2FF", .wrap = .none },
-        } };
-        const root: ui.uib.Node = .{ .end = 3, .component = null, .local = .{ .name = "Root" } };
-        const hint: ui.uib.Node = .{ .end = 3, .component = null, .local = .{
-            .name = "Hint",
-            .offset = .{ 36, 84 },
-            .size = .{ .w = .{ .px = 1000 }, .h = .{ .px = 40 } },
-            .text = .{ .style = "hud", .str = .{ .literal = "up/down count  |  space pause" }, .tint = "#7E93B5", .wrap = .none },
-        } };
-        const hinted = [_]ui.uib.Node{ root, line, hint };
-        const plain = [_]ui.uib.Node{ .{ .end = 2, .component = null, .local = .{ .name = "Root" } }, line };
-        const nodes: []const ui.uib.Node = if (show_hint) &hinted else &plain;
-        const document: ui.uib.Document = .{
-            .name = "Horde",
-            .kind = .screen,
-            .canvas = .{ arena_w, arena_h },
-            .base = null,
-            .root = 0,
-            .exposes = &.{},
-            .states = &.{},
-            .behaviors = &.{},
-        };
-        const project: ui.Project = .{
-            .arena = .init(a),
-            .model = .{ .documents = &.{document}, .nodes = nodes, .textures = &.{} },
-            .content_hash = 0,
-        };
-        const screen = try project.create(a, document.name, .{ .pixels = .{ arena_w, arena_h }, .engine = engine.apiEngine() });
-        return .{ .a = a, .engine = engine, .screen = screen };
-    }
-
-    fn deinit(h: *Hud) void {
-        h.screen.deinit();
-        h.engine.deinit();
-        h.a.destroy(h.engine);
-    }
-
-    fn setLine(h: *Hud, line: []const u8) void {
-        h.screen.node(h.screen.runtime.publicId(1)).set(.text, .{ .literal = line }) catch {};
-    }
-};
-
 const Demo = struct {
     a: std.mem.Allocator,
     io: std.Io,
@@ -297,7 +238,7 @@ const Demo = struct {
         d.events = try a.alloc(anim.Event, max_count + 8);
         errdefer a.free(d.events);
         d.count = @min(@max(count, 1), max_count);
-        d.hud = if (with_hud) try Hud.init(a, io, show_hint) else null;
+        d.hud = if (with_hud) try Hud.init(a, io, .{ arena_w, arena_h }, "horde", if (show_hint) "up/down count  |  space pause" else null) else null;
         for (d.ents, 0..) |*e, i| {
             e.* = .{};
             try d.place(e, @intCast(i % 3), true);
@@ -653,19 +594,10 @@ const Demo = struct {
         var layers: [3]gpu.Layer = undefined;
         var count = d.fillLayers(scene, &layers);
         var text: ?gpu.Text = null;
-        var hf: ui.Frame = undefined;
         if (with_hud) {
             if (d.hud) |*h| {
                 h.screen.setCanvas(.{ arena_w, arena_h }, null);
-                hf = try h.screen.collect();
-                if (hf.changed) h.revision +%= 1;
-                layers[count] = .{ .ui = .{
-                    .commands = hf.list.commands,
-                    .paint_table = hf.list.paint_table,
-                    .canvas_scale = hf.canvas_scale,
-                    .revision = h.revision,
-                    .patched = hf.patched,
-                } };
+                layers[count] = try h.layer();
                 count += 1;
                 text = gpu.Text.capture(h.engine.apiEngine());
             }
@@ -686,50 +618,15 @@ const Demo = struct {
         var layers: [3]gpu.Layer = undefined;
         var count = d.fillLayers(d.build(view), &layers);
         var text: ?gpu.Text = null;
-        var hf: ui.Frame = undefined;
         if (d.hud) |*h| {
             h.screen.view = ctx.metrics.applyWithScaler(&h.screen.runtime, .letterbox);
-            hf = try h.screen.collect();
-            if (hf.changed) h.revision +%= 1;
-            layers[count] = .{ .ui = .{
-                .commands = hf.list.commands,
-                .paint_table = hf.list.paint_table,
-                .canvas_scale = hf.canvas_scale,
-                .revision = h.revision,
-                .patched = hf.patched,
-            } };
+            layers[count] = try h.layer();
             count += 1;
             text = gpu.Text.capture(h.engine.apiEngine());
         }
         return d.drawer.present(ctx.window, .{ .layers = layers[0..count], .text = text, .clear = bg });
     }
 };
-
-fn cpuTime() u64 {
-    if (builtin.os.tag != .linux) return sdl.SDL_GetTicksNS();
-    var time: std.c.timespec = undefined;
-    if (std.c.clock_gettime(.THREAD_CPUTIME_ID, &time) != 0) return sdl.SDL_GetTicksNS();
-    return @as(u64, @intCast(time.sec)) * std.time.ns_per_s + @as(u64, @intCast(time.nsec));
-}
-
-fn fullPath(a: std.mem.Allocator, path: []const u8) ![]u8 {
-    const ext = std.fs.path.extension(path);
-    if (ext.len == 0) return std.fmt.allocPrint(a, "{s}-full.mp4", .{path});
-    return std.fmt.allocPrint(a, "{s}-full{s}", .{ path[0 .. path.len - ext.len], ext });
-}
-
-fn finishEncoder(io: std.Io, child: *std.process.Child) !void {
-    child.stdin.?.close(io);
-    child.stdin = null;
-    const term = try child.wait(io);
-    if (term != .exited or term.exited != 0) return error.EncoderFailed;
-}
-
-fn ensureParent(io: std.Io, path: []const u8) !void {
-    if (std.fs.path.dirname(path)) |dir| {
-        if (dir.len != 0) try std.Io.Dir.cwd().createDirPath(io, dir);
-    }
-}
 
 fn runCheck(init: std.process.Init, count: usize, mode: Mode) !void {
     _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen");
@@ -855,26 +752,10 @@ fn runVideo(init: std.process.Init, opts: Options, path: []const u8) !void {
     var demo = try Demo.init(init.gpa, init.io, device, opts.count, opts.mode, true, false);
     defer demo.deinit();
     const a = init.arena.allocator();
-    const full = try fullPath(a, path);
+    const full = try common.fullPath(a, path);
     try ensureParent(init.io, path);
     const frames: usize = @intFromFloat(opts.seconds * fps);
-    var encoder = try std.process.spawn(init.io, .{
-        .argv = &.{
-            "ffmpeg",                                       "-hide_banner",                                             "-loglevel",     "warning",    "-nostdin",                "-y",
-            "-f",                                           "rawvideo",                                                 "-pixel_format", "rgba",       "-video_size",             "1080x2160",
-            "-framerate",                                   "60",                                                       "-i",            "pipe:0",     "-filter_complex_threads", "2",
-            "-filter_complex",                              "[0:v]split=2[full][small];[small]scale=540:1080[discord]", "-map",          "[full]",     "-c:v",                    "libx264",
-            "-threads",                                     "4",                                                        "-preset",       "veryfast",   "-crf",                    "20",
-            "-pix_fmt",                                     "yuv420p",                                                  "-movflags",     "+faststart", "-g",                      "120",
-            try std.fmt.allocPrint(a, "file:{s}", .{full}), "-map",                                                     "[discord]",     "-c:v",       "libx264",                 "-threads",
-            "2",                                            "-preset",                                                  "veryfast",      "-crf",       "23",                      "-maxrate",
-            "1700k",                                        "-bufsize",                                                 "800k",          "-pix_fmt",   "yuv420p",                 "-movflags",
-            "+faststart",                                   try std.fmt.allocPrint(a, "file:{s}", .{path}),
-        },
-        .stdin = .pipe,
-        .stdout = .ignore,
-        .stderr = .inherit,
-    });
+    var encoder = try common.spawnEncoder(init.io, a, path, full, "1080x2160", "540:1080");
     defer encoder.kill(init.io);
     for (0..90) |_| {
         try demo.update(dt);
