@@ -840,6 +840,12 @@ crowd and at most four overall, instance uploads equal to the crowd layer alone 
 full population with nobody free,
 a sorted order and culling. `--video FILE.mp4` records 20 s at 60 fps (plus a 960 x 540 Discord copy), `--shot FILE.png` one frame.
 
+`zig build anim-edit -- <png-folder>` is the sprite animation editor (`tools/anim-edit.zig` and `tools/anim-edit/`): Dear ImGui
+1.92.9b through cimgui, SDL3 and SDL GPU backends behind a small C++ shim, the in-process sprite baker (`gk_sprite_bake` from the
+root package, built without astc-encoder) and the real `Drawer` for the preview. See [Editing animations](anim.md#editing-animations).
+`zig build test-anim-edit` runs its model tests (manifest round trip, pivot math, edits), a headless UI shot and a scripted
+edit/save/hot-reload session on lavapipe.
+
 ```sh
 zig build example -- <resss02.uib> <asset-base> <font-asset-root> [screenshot.png]
 zig build shot -- <resss02.uib> Forge 1080 2160 forge.png <font-asset-root> --assets <asset-base>

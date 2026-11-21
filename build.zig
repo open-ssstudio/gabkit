@@ -138,6 +138,10 @@ pub fn build(b: *std.Build) void {
         .root_module = spriteBakeModule(b, stb, astcenc, host_anim, "main.zig", .ReleaseSafe),
     }).getEmittedBin();
     b.addNamedLazyPath("gk-sprite-bake", sprite_baker);
+    // The baker as a library for the target (the animation editor bakes in process), without astc-encoder.
+    const sprite_lib = spriteBakeModule(b, stb, null, made[indexOf("gk_anim")], "lib.zig", optimize);
+    sprite_lib.resolved_target = target;
+    b.modules.put(b.allocator, "gk_sprite_bake", sprite_lib) catch @panic("OOM");
     if (b.isRoot()) {
         const sprite_run = b.addRunFile(sprite_baker);
         sprite_run.addPassthruArgs();
@@ -445,6 +449,9 @@ fn spriteBakeModule(b: *std.Build, stb: *std.Build.Dependency, astcenc: ?AstcEnc
     });
     mod.addIncludePath(stb.path("."));
     mod.addCSourceFile(.{ .file = b.path("tools/sprite-bake/png.c"), .flags = &.{} });
+    const options = b.addOptions();
+    options.addOption(bool, "astc", astcenc != null);
+    mod.addOptions("sprite_bake_options", options);
     if (astcenc) |astc| {
         mod.link_libcpp = true;
         mod.linkLibrary(astc.lib);

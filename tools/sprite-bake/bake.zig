@@ -5,6 +5,8 @@ const input = @import("import.zig");
 const pack = @import("pack.zig");
 const png = @import("png.zig");
 const astc = @import("astc.zig");
+/// False in the in-process baker module (`gk_sprite_bake`), which links no astc-encoder.
+const astc_enabled = @import("sprite_bake_options").astc;
 const diagnostics = @import("diagnostics.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -115,6 +117,7 @@ pub fn bake(a: Allocator, set: input.Result, options: pack.Options) !Files {
     for (encoded, packed_set.images) |*bytes, image| bytes.* = try png.encode(a, image);
     var astc_pages: []const []const u8 = &.{};
     if (options.astc) |block| {
+        if (!astc_enabled) return error.AstcUnavailable;
         const encoder: astc.Encoder = try .init(block, options.astc_threads);
         defer encoder.deinit();
         const out = try a.alloc([]const u8, packed_set.images.len);

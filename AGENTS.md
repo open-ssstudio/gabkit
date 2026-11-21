@@ -40,7 +40,7 @@ the same change. A module the catalog has not built is "to port"; never describe
 | `mono/` | GabKit.Mono (C# for MonoGame hosts) and its pixel-conformance app |
 | `gum/` | Gum-format UI runtime, a separate package (baker, layout, raylib backend, bench, shot) |
 | `ui/` | GabKit UI, a separate package: `src/` format, bake and runtime; `src/text/` the shaped text engine (`gk_ui_text`); `render/` raylib backend and shaders; `tools/` importer, shot, bench, font pack, text demo |
-| `host/` | SDL3 host package: callbacks, input, SDL GPU drawer, offscreen tools, example and the horde and army sprite demos |
+| `host/` | SDL3 host package: callbacks, input, SDL GPU drawer, offscreen tools, example, the horde and army sprite demos and the `anim-edit` sprite animation editor (Dear ImGui) |
 | `tests/csharp/`, `scripts/` | C# smoke test; `csharp-smoke.sh`, `mono-conformance.sh` |
 
 `gk_ui` core imports only std, `gk_hash` and `gk_motion` (easing). raylib appears only in `render/` directories and tools,
@@ -55,6 +55,7 @@ from the release steps listed below, which every agent runs identically.
 zig build test --summary all                 # root: every module (headless)
 zig build test-<module>                      # one module
 zig build test-sprite-bake                   # sprite baker: import, pack, scale
+cd host && zig build test-anim-edit            # animation editor: manifest model, pivots, headless UI shot and session
 zig build cross                              # libgabkit for Android (arm64, x86_64, armv7; API 29) and iOS
 cd gum && zig build test --summary all       # Gum runtime (test-core: no GL window)
 cd ui && zig build test --summary all        # GabKit UI: format, bake, runtime, importer

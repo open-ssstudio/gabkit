@@ -161,6 +161,55 @@ pub fn build(b: *std.Build) void {
     army_check.setCwd(b.path(".."));
     test_step.dependOn(&army_check.step);
 
+    const model_test = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("tools/anim-edit/model.zig"),
+        .target = target,
+        .optimize = .debug,
+        .imports = &.{
+            .{ .name = "gk_anim", .module = gabkit_dep.module("gk_anim") },
+            .{ .name = "gk_sprite_bake", .module = gabkit_dep.module("gk_sprite_bake") },
+        },
+    }) });
+    model_test.root_module.addAnonymousImport("png_fixture", .{ .root_source_file = gabkit_dep.path("tools/sprite-bake/fixtures/png.anim.zon") });
+    const model_run = b.addRunArtifact(model_test);
+    const edit_test = b.step("test-anim-edit", "Test the animation editor: manifest model, pivot math, headless UI shot");
+    edit_test.dependOn(&model_run.step);
+    test_step.dependOn(&model_run.step);
+
+    const imgui = b.lazyDependency("imgui", .{}) orelse return;
+    const cimgui = b.lazyDependency("cimgui", .{}) orelse return;
+    const patched = animEditPatched(b, imgui, cimgui);
+    const anim_edit = addAnimEdit(b, native, gabkit_dep, imgui, cimgui, patched);
+    b.installArtifact(anim_edit);
+    const anim_edit_run = b.addRunArtifact(anim_edit);
+    anim_edit_run.addPassthruArgs();
+    anim_edit_run.stdio = .inherit;
+    anim_edit_run.setCwd(b.path(".."));
+    const anim_edit_step = b.step("anim-edit", "Edit a PNG-folder sprite set's animations (Dear ImGui dev tool)");
+    // A cross build (-Dtarget=x86_64-windows from Linux) is built and installed, not run.
+    if (target.result.os.tag == b.graph.host.result.os.tag and target.result.cpu.arch == b.graph.host.result.cpu.arch) {
+        anim_edit_step.dependOn(&anim_edit_run.step);
+    } else {
+        anim_edit_step.dependOn(&b.addInstallArtifact(anim_edit, .{}).step);
+    }
+
+    // Headless UI shot of the generated army set, like the army check; skips without a Vulkan device.
+    const anim_edit_debug = addAnimEdit(b, debug, gabkit_dep, imgui, cimgui, patched);
+    const anim_edit_shot = b.addRunArtifact(anim_edit_debug);
+    anim_edit_shot.addArgs(&.{ "--shot", "artifacts/anim-edit-shot.png", "--frames", "4", "--no-gpu-ok" });
+    anim_edit_shot.addDirectoryArg(army_art);
+    anim_edit_shot.stdio = .inherit;
+    anim_edit_shot.setCwd(b.path(".."));
+    test_step.dependOn(&anim_edit_shot.step);
+    edit_test.dependOn(&anim_edit_shot.step);
+    const anim_edit_check = b.addRunArtifact(anim_edit_debug);
+    anim_edit_check.addArgs(&.{ "--check", "--no-gpu-ok" });
+    anim_edit_check.addDirectoryArg(army_art);
+    anim_edit_check.stdio = .inherit;
+    anim_edit_check.setCwd(b.path(".."));
+    test_step.dependOn(&anim_edit_check.step);
+    edit_test.dependOn(&anim_edit_check.step);
+
     const cross_optimize = b.option(std.builtin.OptimizeMode, "cross-optimize", "Mobile optimization") orelse .safe;
     const cross_strip = b.option(bool, "cross-strip", "Strip mobile binaries") orelse true;
     const consumer = b.step("consumer", "Build the host consumer natively and for both Android ABIs");
@@ -213,7 +262,7 @@ fn consumerBuild(b: *std.Build, args: []const []const u8) std.Build.LazyPath {
     return build_consumer.addOutputDirectoryArg("consumer");
 }
 
-const Modules = struct { host: *std.Build.Module, ui: *std.Build.Dependency, rng: *std.Build.Module };
+const Modules = struct { host: *std.Build.Module, ui: *std.Build.Dependency, rng: *std.Build.Module, sdl_include: std.Build.LazyPath };
 
 const Android = @import("sdl_android.zig");
 const android_apk = @import("android_apk.zig");
@@ -366,7 +415,7 @@ fn patchStb(a: std.mem.Allocator, header: []const u8, old: []const u8, new: []co
 }
 
 fn patchStbRepeated(a: std.mem.Allocator, header: []const u8, count: usize, old: []const u8, new: []const u8) []const u8 {
-    if (std.mem.count(u8, header, old) != count) @panic("Unexpected pinned stb implementation");
+    if (std.mem.count(u8, header, old) != count) std.debug.panic("Pinned source text changed (patch target not found {d} times): {s}", .{ count, old });
     return std.mem.replaceOwned(u8, a, header, old, new) catch @panic("out of memory");
 }
 
@@ -449,7 +498,7 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         sdl_lib.root_module.addCSourceFile(.{ .file = b.path("src/sdl_allocator_check.c") });
         host.linkLibrary(sdl_lib);
     }
-    return .{ .host = host, .ui = ui, .rng = gabkit.module("gk_rng") };
+    return .{ .host = host, .ui = ui, .rng = gabkit.module("gk_rng"), .sdl_include = source.path("include") };
 }
 
 /// The vendored Effekseer core and renderer-common sources plus the C wrapper, as one static library with libc++
@@ -549,6 +598,86 @@ fn addDemo(
     options.addOption(usize, "page_count", set.pages.len);
     demo.root_module.addOptions(b.fmt("{s}_options", .{name}), options);
     return demo;
+}
+
+/// Source patches the editor needs, read and applied once however many executables use them.
+const AnimEditPatched = struct {
+    /// imgui_impl_sdlgpu3.cpp with depth clip on.
+    gpu_backend: std.Build.LazyPath,
+    /// A header that includes the patched cimgui.h beside it.
+    cimgui_wrapper: std.Build.LazyPath,
+};
+
+fn animEditPatched(b: *std.Build, imgui: *std.Build.Dependency, cimgui: *std.Build.Dependency) AnimEditPatched {
+    const files = b.addWriteFiles();
+    const io = b.graph.io;
+    // The host's GPU device runs without FEATURE_DEPTH_CLAMPING, so SDL requires depth clip on in every pipeline.
+    const backends = imgui.builder.root.openDir(io, "imgui-1.92.9b/backends", .{}) catch @panic("Cannot open the pinned imgui backends");
+    defer backends.close(io);
+    b.dependOnFileMetadata(imgui.path("imgui-1.92.9b/backends/imgui_impl_sdlgpu3.cpp"));
+    const backend = backends.readFileAlloc(io, "imgui_impl_sdlgpu3.cpp", b.allocator, .limited(1 << 20)) catch @panic("Cannot read the SDL GPU backend");
+    const gpu_backend = files.add("imgui_impl_sdlgpu3.cpp", patchStb(b.allocator, backend, "rasterizer_state.enable_depth_clip = false;", "rasterizer_state.enable_depth_clip = true;"));
+    // translate-c turns structs with bitfields into opaque types and rejects C pointers to opaque types, and
+    // imgui structs hold an ImGuiContext*. Define a small ImGuiContext first and rename cimgui's full definition,
+    // which Zig code never reads, so the pointers translate as single-item pointers.
+    const cimgui_dir = cimgui.builder.root.openDir(io, "cimgui-1.92.9b", .{}) catch @panic("Cannot open the pinned cimgui directory");
+    defer cimgui_dir.close(io);
+    b.dependOnFileMetadata(cimgui.path("cimgui-1.92.9b/cimgui.h"));
+    const header = cimgui_dir.readFileAlloc(io, "cimgui.h", b.allocator, .limited(1 << 20)) catch @panic("Cannot read cimgui.h");
+    _ = files.add("cimgui.h", patchStb(b.allocator, header, "struct ImGuiContext\n{", "struct ImGuiContext_gk_full\n{"));
+    const wrapper = files.add("gk_cimgui.h", "#define CIMGUI_DEFINE_ENUMS_AND_STRUCTS 1\nstruct ImGuiContext { int gk_unused; };\n#include \"cimgui.h\"\n");
+    return .{ .gpu_backend = gpu_backend, .cimgui_wrapper = wrapper };
+}
+
+/// The animation editor: Dear ImGui (cimgui's C API over the imgui dependency's sources) with the SDL3 and
+/// SDL GPU backends behind a small C++ shim, plus the in-process sprite baker.
+fn addAnimEdit(
+    b: *std.Build,
+    m: Modules,
+    gabkit: *std.Build.Dependency,
+    imgui: *std.Build.Dependency,
+    cimgui: *std.Build.Dependency,
+    patched: AnimEditPatched,
+) *std.Build.Step.Compile {
+    const target = m.host.resolved_target.?;
+    const optimize = m.host.optimize.?;
+    // These two tarballs unpack with their release directory kept as the package's only entry.
+    const imgui_root = imgui.path("imgui-1.92.9b");
+    const cimgui_root = cimgui.path("cimgui-1.92.9b");
+    // cimgui.cpp includes "./imgui/imgui.h" and "./imgui/imgui_internal.h": forward them to the real headers.
+    const headers = b.addWriteFiles();
+    _ = headers.add("imgui/imgui.h", "#include <imgui.h>\n");
+    _ = headers.add("imgui/imgui_internal.h", "#include <imgui_internal.h>\n");
+    const mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true, .link_libcpp = true, .pic = true });
+    mod.addIncludePath(imgui_root);
+    mod.addIncludePath(imgui_root.path(b, "backends"));
+    mod.addIncludePath(cimgui_root);
+    mod.addIncludePath(headers.getDirectory());
+    mod.addIncludePath(m.sdl_include);
+    // Dear ImGui is written for the default build flags; undefined-behavior traps in it are not ours to chase.
+    const flags: []const []const u8 = &.{ "-std=c++17", "-fno-sanitize=undefined" };
+    mod.addCSourceFiles(.{ .root = imgui_root, .files = &.{
+        "imgui.cpp",                       "imgui_demo.cpp",                "imgui_draw.cpp", "imgui_tables.cpp", "imgui_widgets.cpp",
+        "backends/imgui_impl_sdl3.cpp",
+    }, .flags = flags });
+    mod.addCSourceFile(.{ .file = patched.gpu_backend, .flags = flags });
+    mod.addCSourceFile(.{ .file = cimgui_root.path(b, "cimgui.cpp"), .flags = flags });
+    mod.addCSourceFile(.{ .file = b.path("tools/anim-edit/gk_imgui_backend.cpp"), .flags = flags });
+    const lib = b.addLibrary(.{ .name = "imgui", .root_module = mod, .linkage = .static });
+
+    const translate = b.addTranslateC(.{
+        .root_source_file = patched.cimgui_wrapper,
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+
+    const exe = executable(b, m, "anim-edit", "tools/anim-edit.zig");
+    exe.root_module.addImport("cimgui", translate.createModule());
+    exe.root_module.addImport("gk_anim", gabkit.module("gk_anim"));
+    exe.root_module.addImport("gk_sprite_bake", gabkit.module("gk_sprite_bake"));
+    exe.root_module.linkLibrary(lib);
+    return exe;
 }
 
 fn executable(b: *std.Build, m: Modules, name: []const u8, path: []const u8) *std.Build.Step.Compile {
