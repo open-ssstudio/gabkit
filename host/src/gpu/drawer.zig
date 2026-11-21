@@ -1591,7 +1591,9 @@ pub const Drawer = struct {
         };
     }
 
-    fn spriteLayer(drawer: *Drawer, layer: SpriteLayer, sample: batch.Sample) !void {
+    /// Validates a sprite or particle layer and reserves its records after `used.*` in the slot's instance buffer.
+    /// Returns the first record, or null when nothing is drawn (no instances, or an empty clip).
+    fn reserveInstances(drawer: *const Drawer, layer: anytype, used: *u32) !?u32 {
         const sheet = layer.sheet;
         if (sheet.texture.layers == 0 or sheet.region_count == 0) return error.InvalidSpriteSheet;
         switch (layer.blend) {
@@ -1600,35 +1602,27 @@ pub const Drawer = struct {
         }
         for ([_]f32{ layer.scale, layer.origin[0], layer.origin[1] }) |value|
             if (!std.math.isFinite(value)) return error.InvalidSpriteLayer;
-        if (layer.instances.len == 0) return;
+        if (layer.instances.len == 0) return null;
         const clip = drawer.batch.clips[drawer.batch.depth];
-        if (clip.left == clip.right or clip.top == clip.bottom) return;
+        if (clip.left == clip.right or clip.top == clip.bottom) return null;
         const count = std.math.cast(u32, layer.instances.len) orelse return error.StorageSize;
-        const next = try std.math.add(u32, drawer.instance_count, count);
+        const base = used.*;
+        used.* = try std.math.add(u32, base, count);
+        return base;
+    }
+
+    fn spriteLayer(drawer: *Drawer, layer: SpriteLayer, sample: batch.Sample) !void {
+        const base = try drawer.reserveInstances(layer, &drawer.instance_count) orelse return;
         const index: u32 = @intCast(drawer.sprite_draws.items.len);
-        drawer.sprite_draws.appendAssumeCapacity(.{ .layer = layer, .base = drawer.instance_count });
-        drawer.instance_count = next;
-        drawer.batch.instancedRun(sheet.texture, spriteSampleFor(sheet.texture, layer.filter, sample), layer.blend == .straight_alpha, index);
+        drawer.sprite_draws.appendAssumeCapacity(.{ .layer = layer, .base = base });
+        drawer.batch.instancedRun(layer.sheet.texture, spriteSampleFor(layer.sheet.texture, layer.filter, sample), layer.blend == .straight_alpha, index);
     }
 
     fn particleLayer(drawer: *Drawer, layer: ParticleLayer, sample: batch.Sample) !void {
-        const sheet = layer.sheet;
-        if (sheet.texture.layers == 0 or sheet.region_count == 0) return error.InvalidSpriteSheet;
-        switch (layer.blend) {
-            .straight_alpha, .premultiplied_alpha, .additive, .additive_premultiplied => {},
-            else => return error.UnsupportedSpriteBlend,
-        }
-        for ([_]f32{ layer.scale, layer.origin[0], layer.origin[1] }) |value|
-            if (!std.math.isFinite(value)) return error.InvalidSpriteLayer;
-        if (layer.instances.len == 0) return;
-        const clip = drawer.batch.clips[drawer.batch.depth];
-        if (clip.left == clip.right or clip.top == clip.bottom) return;
-        const count = std.math.cast(u32, layer.instances.len) orelse return error.StorageSize;
-        const next = try std.math.add(u32, drawer.particle_count, count);
+        const base = try drawer.reserveInstances(layer, &drawer.particle_count) orelse return;
         const index: u32 = @intCast(drawer.particle_draws.items.len);
-        drawer.particle_draws.appendAssumeCapacity(.{ .layer = layer, .base = drawer.particle_count });
-        drawer.particle_count = next;
-        drawer.batch.particleRun(sheet.texture, spriteSampleFor(sheet.texture, layer.filter, sample), layer.blend == .straight_alpha, index);
+        drawer.particle_draws.appendAssumeCapacity(.{ .layer = layer, .base = base });
+        drawer.batch.particleRun(layer.sheet.texture, spriteSampleFor(layer.sheet.texture, layer.filter, sample), layer.blend == .straight_alpha, index);
     }
 
     fn externalLayer(drawer: *Drawer, layer: ExternalLayer) !void {

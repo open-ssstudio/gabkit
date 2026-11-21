@@ -18,7 +18,8 @@ const draw = host.ui.draw;
 pub const alpha_premultiplied: u32 = 0;
 
 /// Caller-owned counters, so the adapter holds no global state. An instance naming a region the set does not have is a
-/// bug in the effect or the wrong set: it is counted here (and drawn as a solid square) for the caller to report.
+/// bug in the effect or the wrong set: it is counted here for the caller to report, and `world` draws it as a solid
+/// square while `particleInstances` and `spriteInstances` skip it.
 /// `solids` counts region-less instances that `particleInstances` skipped because the particle layer cannot draw them;
 /// draw those with `solids`.
 pub const Diag = struct {
