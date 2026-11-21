@@ -13,7 +13,7 @@ pub const Target = struct {
 pub const LongPress = struct { target: Target, frames: u32 = 30 };
 /// Press at `from`, move in a straight line over `frames` frames, release at `to`.
 pub const Drag = struct { from: Target, to: Target, frames: u32 = 10 };
-/// Scroll the mouse wheel at `target`, in notches (positive `dy` is wheel up, positive `dx` right), as `Event.wheel`.
+/// Scroll the mouse wheel at `target`: `dx` and `dy` are the values `Event.wheel` carries (SDL's sign), with `flipped` false.
 pub const Wheel = struct { target: Target, dx: f32 = 0, dy: f32 = 0 };
 pub const KeyPress = struct { key: app.Key, shift: bool = false, ctrl: bool = false, alt: bool = false };
 /// An SDL keycode (`SDLK_*`) and `SDL_Keymod` bits, delivered as a raw `.sdl` key event unless `mapKey` claims it.

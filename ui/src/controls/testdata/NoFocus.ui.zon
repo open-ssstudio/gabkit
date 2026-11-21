@@ -1,0 +1,14 @@
+.{
+    .kind = .component,
+    .name = "NoFocus",
+    .root = .{ .name = "NoFocus", .size = .{ .w = 80, .h = 30 } },
+    .behaviors = .{"button"},
+    .states = .{
+        .button = .{
+            .enabled = .{.{ "", .alpha, 20 }},
+            .highlighted = .{.{ "", .alpha, 30 }},
+            .pushed = .{.{ "", .alpha, 40 }},
+            .disabled = .{.{ "", .alpha, 50 }},
+        },
+    },
+}

@@ -79,7 +79,9 @@ pub fn build(b: *std.Build) void {
 fn addControlsTest(b: *std.Build, bake: *std.Build.Step.Compile, ui: *std.Build.Module, controls: *std.Build.Module, shaped: *std.Build.Module) *std.Build.Step {
     const fixture = b.addRunArtifact(bake);
     fixture.addDirectoryArg(b.path("src/controls/testdata"));
-    fixture.addFileInput(b.path("src/controls/testdata/Input.ui.zon"));
+    // The directory argument is not hashed by content: list every source so an edit rebakes.
+    for ([_][]const u8{ "Input", "Bare", "Btn", "Chk", "Controls", "Drag", "Fld", "FormScroll", "GumBtn", "GumChk", "GumScroll", "GumTabs", "NoFocus", "Plain", "Rad", "Scroll", "Tabs", "Tgl" }) |name|
+        fixture.addFileInput(b.path(b.fmt("src/controls/testdata/{s}.ui.zon", .{name})));
     fixture.addArg("-o");
     const blob = fixture.addOutputFileArg("input.uib");
     fixture.addArg("--fonts");

@@ -52,7 +52,7 @@ pub const Request = struct {
     to: ?script.Target = null,
     frames: ?u32 = null,
     seconds: ?f32 = null,
-    /// `wheel`: notches, positive `dy` is wheel up.
+    /// `wheel`: the values `Event.wheel` carries (SDL's sign: positive `dy` is away from the user).
     dx: ?f32 = null,
     dy: ?f32 = null,
     key: ?app.Key = null,

@@ -1,7 +1,7 @@
 .{
     .kind = .screen,
     .name = "Controls",
-    .canvas = .{ 240, 500 },
+    .canvas = .{ 240, 600 },
     .root = .{
         .name = "Root",
         .children = .{
@@ -39,6 +39,9 @@
             .{ .name = "Bare", .instance = "Bare", .overrides = .{ .x = 100, .y = 410 } },
             .{ .name = "GumTabs", .instance = "GumTabs", .overrides = .{ .x = 10, .y = 450 } },
             .{ .name = "GumCheck", .instance = "GumChk", .overrides = .{ .x = 170, .y = 410 } },
+            .{ .name = "NoFocus", .instance = "NoFocus", .overrides = .{ .x = 10, .y = 500 } },
+            .{ .name = "FormScroll", .instance = "FormScroll", .overrides = .{ .x = 10, .y = 540 } },
+            .{ .name = "Overlay", .size = .{ .w = 80, .h = 30 }, .offset = .{ 10, 10 }, .visible = false },
         },
     },
 }

@@ -1,0 +1,28 @@
+.{
+    .kind = .component,
+    .name = "FormScroll",
+    .root = .{
+        .name = "FormScroll",
+        .size = .{ .w = 220, .h = 60 },
+        .children = .{
+            .{
+                .name = "Clip",
+                .size = .{ .w = 220, .h = 60 },
+                .clip = true,
+                .children = .{
+                    .{
+                        .name = "Inner",
+                        .size = .{ .w = 220, .h = .fit },
+                        .layout = .{ .column = .{} },
+                        .children = .{
+                            .{ .name = "F1", .instance = "Fld" },
+                            .{ .name = "F2", .instance = "Fld" },
+                            .{ .name = "F3", .instance = "Fld" },
+                        },
+                    },
+                },
+            },
+        },
+    },
+    .behaviors = .{"scroll_view"},
+}

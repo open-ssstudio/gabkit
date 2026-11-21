@@ -30,6 +30,11 @@ const Rig = struct {
     c: Controls,
 
     fn init(rig: *Rig, a: std.mem.Allocator, cfg: kit.controls.Config) !void {
+        try rig.initPixels(a, cfg, .{ 240, 600 });
+    }
+
+    /// `pixels` larger than the 240 x 600 canvas scale the view: 480 x 1200 is a 2x screen.
+    fn initPixels(rig: *Rig, a: std.mem.Allocator, cfg: kit.controls.Config, pixels: [2]f32) !void {
         rig.arena = .init(a);
         errdefer rig.arena.deinit();
         var diag: std.zon.parse.Diagnostics = undefined;
@@ -43,7 +48,7 @@ const Rig = struct {
         errdefer rig.project.deinit();
         rig.engine = try catalog.createEngine(shaped, a, rig.project, shaped.bundled_assets, .{});
         errdefer rig.engine.deinit();
-        rig.screen = try rig.project.create(a, "Controls", .{ .pixels = .{ 240, 500 }, .engine = rig.engine.apiEngine() });
+        rig.screen = try rig.project.create(a, "Controls", .{ .pixels = pixels, .engine = rig.engine.apiEngine() });
         errdefer rig.screen.deinit();
         rig.c = try Controls.init(a, &rig.screen, cfg);
     }
@@ -88,6 +93,13 @@ const Rig = struct {
     fn click(rig: *Rig, x: f32, y: f32) !void {
         try rig.c.pointerDown(1, x, y);
         try rig.c.pointerUp(1, x, y);
+    }
+
+    /// Whether anything wrote the tree since the last call: a state, an offset, a text.
+    fn wrote(rig: *Rig, seen: *u64) bool {
+        const now = rig.screen.runtime.revision;
+        defer seen.* = now;
+        return now != seen.*;
     }
 
     fn top(rig: *Rig, path: []const u8) !f32 {
@@ -575,7 +587,7 @@ test "keyboard: tab walks the enabled visible controls in tree order and focused
     try c.setEnabled(rig.id("Check"), false); // a disabled control loses focus
     try t.expectEqual(@as(?ui.host.Id, null), c.focused());
     try t.expect(try c.key(.tab, .{ .shift = true })); // backwards from nothing: the last one
-    try t.expectEqual(@as(?ui.host.Id, rig.id("GumCheck")), c.focused());
+    try t.expectEqual(@as(?ui.host.Id, rig.id("FormScroll/Clip/Inner/F3")), c.focused());
     try t.expect(try c.key(.escape, .{}));
     try t.expectEqual(@as(?ui.host.Id, null), c.focused());
     try t.expect(!try c.key(.escape, .{}));
@@ -698,6 +710,9 @@ test "no allocation in pointer, hover, wheel, key, step and poll paths" {
         .capacity = 24,
     });
     defer field.deinit();
+    // The first setEnabled(false) of a node keeps its path for rebind, which allocates.
+    try c.setEnabled(rig.id("Button"), false);
+    try c.setEnabled(rig.id("Button"), true);
     const before = counter.alloc_index;
     const bytes = counter.allocated_bytes;
     for (0..2) |_| {
@@ -740,4 +755,281 @@ test "no allocation in pointer, hover, wheel, key, step and poll paths" {
     }
     try t.expectEqual(before, counter.alloc_index);
     try t.expectEqual(bytes, counter.allocated_bytes);
+}
+
+test "a removed item's disabled flag does not carry over to the item that reuses its slot" {
+    var rig: Rig = undefined;
+    try rig.init(t.allocator, .{});
+    defer rig.deinit();
+    const c = &rig.c;
+    try rig.screen.reserve("Btn", 1);
+    const root = rig.screen.runtime.publicId(0);
+    const first = try rig.screen.addItem(root, "Btn");
+    try c.bindTree(first);
+    try t.expectEqual(@as(?kit.controls.Kind, .button), c.kindOf(first));
+    try c.setEnabled(first, false);
+    try t.expect(!c.isEnabled(first));
+    try rig.screen.removeItem(first);
+    const second = try rig.screen.addItem(root, "Btn");
+    try t.expectEqual(@as(u32, @truncate(first)), @as(u32, @truncate(second)));
+    try t.expect(c.isEnabled(second));
+
+    try c.bindTree(second);
+    try c.setEnabled(second, false);
+    try c.forget(second);
+    try rig.screen.removeItem(second);
+    const third = try rig.screen.addItem(root, "Btn");
+    try t.expect(c.isEnabled(third));
+    try c.forget(second); // after the removal: sweeps the dead item's flags, including the first one's
+    try t.expectEqual(@as(usize, 0), c.flags.count());
+    try t.expectEqual(@as(usize, 0), c.off_count);
+}
+
+test "forget drops an item's controls, focus, pointers and flags and keeps the others working" {
+    var rig: Rig = undefined;
+    try rig.init(t.allocator, .{ .device = .mouse });
+    defer rig.deinit();
+    const c = &rig.c;
+    const base = c.list.items.len;
+    try rig.screen.reserve("Btn", 2);
+    const root = rig.screen.runtime.publicId(0);
+    const item = try rig.screen.addItem(root, "Btn"); // at (0, 0), over the Button's corner
+    try c.bindTree(item);
+    try t.expectEqual(base + 1, c.list.items.len);
+    try t.expect(try c.focus(item));
+    c.clearEvents();
+    try c.pointerDown(1, 5, 5);
+    try t.expectEqual(EventKind.pressed, c.poll().?.kind);
+    try c.forget(item);
+    const lost = c.poll().?;
+    try t.expectEqual(EventKind.focus_changed, lost.kind);
+    try t.expect(!lost.focused);
+    try t.expectEqual(item, lost.node);
+    try t.expectEqual(@as(?ui.host.Id, null), c.focused());
+    try t.expectEqual(base, c.list.items.len);
+    try rig.screen.removeItem(item);
+    try c.pointerUp(1, 5, 5); // the dropped press neither clicks nor cancels
+    try rig.none();
+    try rig.click(50, 25); // by_id still maps the others
+    try rig.next(.pressed, "Button");
+    try rig.next(.clicked, "Button");
+
+    // A removed control no longer counts as focused, and Tab does not jump to the first control.
+    const again = try rig.screen.addItem(root, "Btn");
+    try c.bindTree(again);
+    try t.expect(try c.focus(rig.id("Check")));
+    try t.expect(try c.focus(again));
+    try rig.screen.removeItem(again);
+    try t.expectEqual(@as(?ui.host.Id, null), c.focused());
+    try c.forget(again);
+    try t.expectEqual(base, c.list.items.len);
+    try t.expectEqual(@as(?kit.controls.Kind, null), c.kindOf(again));
+}
+
+test "a document without a focused state shows hover while focused" {
+    var rig: Rig = undefined;
+    try rig.init(t.allocator, .{ .device = .mouse });
+    defer rig.deinit();
+    const c = &rig.c;
+    try t.expect(try c.focus(rig.id("NoFocus")));
+    try rig.expectAlpha("NoFocus", code(enabled, off));
+    try c.hover(50, 515);
+    try rig.expectAlpha("NoFocus", code(highlighted, off));
+    try c.hoverLeave();
+    try rig.expectAlpha("NoFocus", code(enabled, off));
+    try c.hover(50, 515);
+    try rig.expectAlpha("NoFocus", code(highlighted, off));
+}
+
+test "a text input inside a scroll view takes focus on release, and a drag that starts on it scrolls instead" {
+    var rig: Rig = undefined;
+    try rig.init(t.allocator, .{});
+    defer rig.deinit();
+    const c = &rig.c;
+    const form = rig.id("FormScroll");
+    const field = "FormScroll/Clip/Inner/F1";
+    try c.pointerDown(1, 110, 555);
+    try rig.none(); // no focus, no pressed (so no tap) yet
+    try c.pointerMove(1, 110, 535);
+    try t.expectApproxEqAbs(@as(f32, 20), c.scrollOffset(form).?[1], 0.001);
+    try c.pointerUp(1, 110, 535);
+    try rig.none(); // a drag neither focused nor canceled the field
+    try t.expectEqual(@as(?ui.host.Id, null), c.focused());
+
+    try c.scrollTo(form, 0, 0);
+    try c.pointerDown(1, 110, 555);
+    try rig.none();
+    try c.pointerUp(1, 110, 555);
+    try t.expect((try rig.nextEvent(.focus_changed, field)).focused);
+    try rig.next(.pressed, field);
+    try rig.next(.clicked, field);
+    try rig.none();
+
+    try c.pointerDown(1, 110, 555); // a cancel before the release leaves it alone, too
+    try c.pointerCancel(1);
+    try rig.none();
+}
+
+const PassThrough = struct {
+    skip: ui.host.Id = std.math.maxInt(ui.host.Id),
+
+    fn accepts(ptr: *anyopaque, id: ui.host.Id) bool {
+        const self: *PassThrough = @ptrCast(@alignCast(ptr));
+        return id != self.skip;
+    }
+
+    fn expose(_: *anyopaque, _: ui.host.Id) bool {
+        return true;
+    }
+};
+
+test "a hit policy lets a transparent overlay pass input through to the control under it" {
+    var pass: PassThrough = .{};
+    var rig: Rig = undefined;
+    try rig.init(t.allocator, .{ .hit_policy = .{ .ptr = &pass, .accepts = PassThrough.accepts, .expose_children = PassThrough.expose } });
+    defer rig.deinit();
+    const c = &rig.c;
+    try rig.screen.node(rig.id("Overlay")).set(.visible, true);
+    try rig.click(50, 25); // the overlay is the frontmost node and not a control
+    try rig.none();
+    try t.expectEqual(@as(?ui.host.Id, null), try c.controlAt(50, 25));
+    pass.skip = rig.id("Overlay");
+    try rig.click(50, 25);
+    try rig.next(.pressed, "Button");
+    try rig.next(.clicked, "Button");
+    try t.expectEqual(@as(?ui.host.Id, rig.id("Button")), try c.controlAt(50, 25));
+}
+
+test "slop is in canvas pixels: a 2x view needs twice the pointer travel" {
+    var rig: Rig = undefined;
+    try rig.initPixels(t.allocator, .{}, .{ 480, 1200 });
+    defer rig.deinit();
+    const c = &rig.c;
+    const list = rig.id("List");
+    try c.pointerDown(1, 100, 450); // a row, canvas (50, 225)
+    try rig.next(.pressed, "List/Clip/Inner/B0");
+    try c.pointerMove(1, 100, 435); // 15 pointer pixels: 7.5 canvas, inside the 10 canvas pixel slop
+    try t.expectEqual(@as(f32, 0), c.scrollOffset(list).?[1]);
+    try rig.none();
+    try c.pointerMove(1, 100, 425); // 25 pointer pixels: 12.5 canvas
+    try rig.next(.canceled, "List/Clip/Inner/B0");
+    try t.expectApproxEqAbs(@as(f32, 12.5), c.scrollOffset(list).?[1], 0.001);
+    try t.expectApproxEqAbs(@as(f32, 197.5), try rig.top("List/Clip/Inner/B0"), 0.001);
+    try c.pointerUp(1, 100, 425);
+}
+
+test "arrow keys in a tab group skip disabled tabs" {
+    var rig: Rig = undefined;
+    try rig.init(t.allocator, .{});
+    defer rig.deinit();
+    const c = &rig.c;
+    try c.setEnabled(rig.id("Tabs/tab2"), false);
+    try t.expect(try c.focus(rig.id("Tabs/tab1")));
+    try t.expect(try c.key(.right, .{}));
+    try t.expectEqual(@as(?ui.host.Id, rig.id("Tabs/tab3")), c.focused());
+    try t.expectEqual(@as(?u32, 2), c.selectedTab(rig.id("Tabs")));
+    try t.expect(try c.key(.left, .{}));
+    try t.expectEqual(@as(?ui.host.Id, rig.id("Tabs/tab1")), c.focused());
+    try t.expectEqual(@as(?u32, 0), c.selectedTab(rig.id("Tabs")));
+}
+
+test "idle steps, still pointers and repeated writes do not touch the tree again" {
+    var rig: Rig = undefined;
+    try rig.init(t.allocator, .{ .device = .mouse });
+    defer rig.deinit();
+    const c = &rig.c;
+    var seen: u64 = 0;
+    _ = rig.wrote(&seen);
+    try c.step(1.0 / 60.0);
+    try t.expect(!rig.wrote(&seen));
+    try c.pointerMove(1, 5, 590); // over nothing
+    try t.expect(!rig.wrote(&seen));
+    try c.hover(50, 25);
+    try t.expect(rig.wrote(&seen));
+    try c.hover(55, 26); // still the same control
+    try c.pointerMove(1, 56, 27);
+    try c.step(1.0 / 60.0);
+    try t.expect(!rig.wrote(&seen));
+    try c.scrollTo(rig.id("List"), 0, 120);
+    try t.expect(rig.wrote(&seen));
+    try c.scrollTo(rig.id("List"), 0, 120);
+    try c.step(1.0 / 60.0);
+    try t.expect(!rig.wrote(&seen));
+}
+
+fn mainSource(a: std.mem.Allocator, extra: bool, check: bool) ![]u8 {
+    return std.fmt.allocPrint(a,
+        \\.{{ .kind = .screen, .name = "Main", .canvas = .{{ 240, 300 }}, .root = .{{ .name = "Root", .children = .{{
+        \\    {s}
+        \\    {s}
+        \\    .{{ .name = "Tabs", .instance = "Tabs", .overrides = .{{ .x = 10, .y = 50 }} }},
+        \\    .{{ .name = "List", .instance = "Scroll", .overrides = .{{ .x = 10, .y = 100 }} }},
+        \\    .{{ .name = "B", .instance = "Btn", .overrides = .{{ .x = 130, .y = 10 }} }},
+        \\}} }} }}
+        \\
+    , .{
+        if (extra) ".{ .name = \"Extra\", .instance = \"Btn\", .overrides = .{ .x = 130, .y = 150 } }," else "",
+        if (check) ".{ .name = \"Check\", .instance = \"Chk\", .overrides = .{ .x = 10, .y = 10 } }," else "",
+    });
+}
+
+test "rebind carries checked, tab, scroll, enabled and focus over a hot reload by node path" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    inline for (.{ "Btn", "Chk", "Tabs", "Scroll" }) |name|
+        try tmp.dir.writeFile(t.io, .{ .sub_path = name ++ ".ui.zon", .data = @embedFile("testdata/" ++ name ++ ".ui.zon") });
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(dir);
+    const v1 = try mainSource(t.allocator, false, true);
+    defer t.allocator.free(v1);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Main.ui.zon", .data = v1 });
+    var sink: std.Io.Writer.Allocating = .init(t.allocator);
+    defer sink.deinit();
+    var h = try ui.HotReload.init(t.allocator, t.io, .{ .dir = dir }, &sink.writer);
+    defer h.deinit();
+    const options: ui.host.Options = .{ .pixels = .{ 240, 300 } };
+    var screen = try h.project().create(t.allocator, "Main", options);
+    defer screen.deinit();
+    try h.add(&screen, "Main", options, null, null);
+    var c = try Controls.init(t.allocator, &screen, .{});
+    defer c.deinit();
+    const rt = &screen.runtime;
+
+    const check_before = rt.find("Check").?;
+    try c.setChecked(check_before, true);
+    try c.selectTab(rt.find("Tabs").?, 1);
+    try c.scrollTo(rt.find("List").?, 0, 50);
+    try c.setEnabled(rt.find("B").?, false);
+    try t.expect(try c.focus(check_before));
+
+    // A node inserted first shifts every ordinal after it, and the new button is bound.
+    const v2 = try mainSource(t.allocator, true, true);
+    defer t.allocator.free(v2);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Main.ui.zon", .data = v2 });
+    try t.expectEqual(ui.reload.Outcome.reloaded, h.check());
+    try c.rebind();
+    const check = rt.find("Check").?;
+    try t.expect(check != check_before);
+    try t.expectEqual(@as(?bool, true), c.checked(check));
+    try t.expectEqual(@as(?u32, 1), c.selectedTab(rt.find("Tabs").?));
+    try t.expectEqual(@as(f32, 50), c.scrollOffset(rt.find("List").?).?[1]);
+    try t.expect(!c.isEnabled(rt.find("B").?));
+    try t.expectEqual(@as(?ui.host.Id, check), c.focused());
+    try t.expectEqual(@as(?kit.controls.Kind, .button), c.kindOf(rt.find("Extra").?));
+    try t.expectEqual(code(focused, on), rt.readNode(check).?.p.alpha);
+    try t.expect(c.poll() == null);
+    try c.pointerDown(1, 135, 165); // the new button works
+    try t.expectEqual(EventKind.pressed, c.poll().?.kind);
+    try c.pointerCancel(1);
+    c.clearEvents();
+
+    // A node that is gone drops its carried values: the focus and the flag of the removed one are not invented.
+    const v3 = try mainSource(t.allocator, true, false);
+    defer t.allocator.free(v3);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Main.ui.zon", .data = v3 });
+    try t.expectEqual(ui.reload.Outcome.reloaded, h.check());
+    try c.rebind();
+    try t.expectEqual(@as(?ui.host.Id, null), c.focused());
+    try t.expect(!c.isEnabled(rt.find("B").?));
+    try t.expectEqual(@as(?u32, 1), c.selectedTab(rt.find("Tabs").?));
 }

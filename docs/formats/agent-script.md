@@ -38,7 +38,7 @@ A tagged union, written `.{ .kind = payload }` (`.quit` has no payload).
 | `long_press` | `{ target: Target, frames: u32 = 30 }` |
 | `drag` | `{ from: Target, to: Target, frames: u32 = 10 }` |
 | `hover` | `Target`: the mouse at the target with no button down (`Event.hover`); fails the step unless the game set `Config.hover_and_wheel` |
-| `wheel` | `{ target: Target, dx: f32 = 0, dy: f32 = 0 }`: `Event.wheel` at the target, in notches (positive `dy` is wheel up, positive `dx` right), not both zero; fails the step unless the game set `Config.hover_and_wheel` |
+| `wheel` | `{ target: Target, dx: f32 = 0, dy: f32 = 0 }`: `Event.wheel` at the target with exactly these `dx`, `dy` (SDL's sign: positive `dy` is away from the user, already after the user's natural-scrolling setting) and `flipped = false`, not both zero; fails the step unless the game set `Config.hover_and_wheel` |
 | `key` | `{ key: Key, shift: bool = false, ctrl: bool = false, alt: bool = false }`; `Key` is `left right home end backspace delete enter escape select_all copy paste cut` |
 | `key_raw` | `{ code: u32, mod: u16 = 0 }`: an SDL keycode and `SDL_Keymod` bits |
 | `text` | string, at most 1023 bytes |

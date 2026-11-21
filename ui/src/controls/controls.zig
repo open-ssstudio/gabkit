@@ -32,7 +32,8 @@
 //! * The handler is the frontmost node under the point; the control is its nearest bound ancestor-or-self. A click needs
 //!   the release over the pressed control, which must be enabled. One pointer captures a control: a second pointer on a
 //!   pressed button or a held scroll view is ignored until the first ends.
-//! * A press that travels more than `Config.slop` over a scroll view becomes a scroll drag (inertia on release) and
+//! * A press that travels more than `Config.slop` (canvas pixels: the slop is scaled by the view's scale, so it is the
+//!   same on a 1x and a 3x screen) over a scroll view becomes a scroll drag (inertia on release) and
 //!   cancels the press under it. Over a draggable it becomes a drag (`drag_start`, `drag`..., `drag_end`) and cancels
 //!   the press; a draggable pressed and released without travel clicks. A press owns its pointer until up or cancel,
 //!   wherever the pointer goes.
@@ -42,8 +43,10 @@
 //! Keyboard: focusable controls (button, toggle, check box, radio, tab, text input; not draggables, scroll views or
 //! tab groups) form a chain in tree pre-order. `key` handles Tab and Shift+Tab, Enter and Space (activate), the arrow
 //! keys within a radio group or tab group (the target is focused and checked or selected) and Escape (clears focus).
-//! It returns whether it consumed the key. A press on a text input focuses it; a press anywhere else drops the focus
-//! of a text input. Pointer presses do not focus other controls, so `focused` visuals mean keyboard focus.
+//! It returns whether it consumed the key. A press on a text input focuses it (inside a scroll view the focus and the
+//! `pressed` event wait for the release, so a drag that starts on the field scrolls instead); a press anywhere else
+//! drops the focus of a text input. Pointer presses do not focus other controls, so `focused` visuals mean keyboard
+//! focus. Arrow keys skip disabled and hidden members of a radio or tab group.
 //!
 //! Text input: a node bound `text_input` is the field node of a `TextInput`. Wire it like this: on `focus_changed` for
 //! that node call `TextInput.setFocus(event.focused)`; on `pressed` call `TextInput.tap(event.x, event.y)` for the
@@ -51,13 +54,25 @@
 //! false (Tab then moves focus; Escape cancels the input and `blur` ends the focus); text and IME go straight to
 //! the `TextInput`. Call `blur` after `submitted` or `canceled` to drop the focus.
 //!
-//! Runtime items: call `bindTree` on an item's root after `Screen.addItem`. Controls of a removed item stay in the
-//! table but are dead: never hit, never focusable, their states are not written.
+//! Hit testing: `Config.hit_policy` is passed to every `Screen.hitTest`, so a host that lets some nodes (a transparent
+//! overlay) pass input through uses the same policy here. Null is the plain frontmost-node test.
 //!
-//! Allocation: `init`, `bind`, `bindTree` and `setRadioGroup` allocate; `setEnabled` allocates only when the tree has
-//! grown since the last call. Pointer, hover, wheel, key, `step`, `poll` and the setters allocate nothing once the
-//! tree and its layout are warm; the event queue is a fixed ring (`Config.event_capacity`, `dropped` counts overflow).
-//! The one exception is state recording for hot reload (`Tree.remember`), which may allocate.
+//! Runtime items: call `bindTree` on an item's root after `Screen.addItem` and `forget` on it before (or after)
+//! `Screen.removeItem`; `forget` drops the controls of the subtree and of every removed node, clears the focus, hover
+//! and pressed pointers that pointed at them (a lost focus raises `focus_changed`) and their `setEnabled` flags. Without
+//! it the dead controls stay in the table (never hit, never focusable) and only cost memory.
+//!
+//! Hot reload: `HotReload` swaps the screen in place and node ids are ordinals, so after a reload call `rebind` (from
+//! the reload callback, or right after `check` reports `.reloaded`). It binds the new tree and carries `checked`,
+//! `three_state`, the radio group name, the selected tab, the scroll offset, `setEnabled` flags and the focus over by
+//! node path; what no longer exists is dropped. Pointers in flight are cancelled silently and queued events dropped. Re-do
+//! `TextInput.init` yourself (see `Report.structure_changed`).
+//!
+//! Allocation: `init`, `bind`, `bindTree`, `forget`, `rebind`, `setRadioGroup` and the first `setEnabled(id, false)` of
+//! a node allocate (a node's path is kept for `rebind`). Pointer, hover, wheel, key, `step`, `poll` and the setters
+//! allocate nothing once the tree and its layout are warm; the event queue is a fixed ring (`Config.event_capacity`,
+//! `dropped` counts overflow). The one exception is state recording for hot reload (`Tree.remember`), which may
+//! allocate.
 
 const std = @import("std");
 const ui = @import("gk_ui");
@@ -125,8 +140,11 @@ pub const Device = enum {
 };
 
 pub const Config = struct {
-    /// Pointer travel (drawable pixels) after which a press over a scroll view or draggable becomes a drag.
+    /// Pointer travel in canvas pixels (multiplied by the view's scale for the drawable-pixel pointer) after which a
+    /// press over a scroll view or draggable becomes a drag.
     slop: f32 = 10,
+    /// Passed to every hit test, like the policy a host gives `Screen.hitTest`. Null hits the frontmost node.
+    hit_policy: ?ui.hit.Policy = null,
     scroll: scroll.Config = .{},
     device: Device = .touch,
     /// Events held between `poll` calls; further events are dropped and counted in `Controls.dropped`.
@@ -145,14 +163,25 @@ const Control = struct {
     dialect: Dialect,
     checked: ?bool = false,
     three_state: bool = false,
+    /// Owned when non-empty.
     group: []const u8 = "",
-    tabs: []const Id = &.{},
+    /// Owned when non-empty.
+    tabs: []Id = &.{},
     selected: ?u32 = null,
     clip: Id = 0,
     inner: Id = 0,
     scroll: scroll.Model = .{},
     applied: ?Visual = null,
+    /// The document has no `focused` state: focus shows as hover or enabled.
+    no_focused: bool = false,
+    /// The node's path from the root for `rebind`; null for runtime items. Owned when non-empty.
+    path: ?[]const u8 = null,
+    /// Set while `forget` compacts the list.
+    drop: bool = false,
 };
+
+/// `setEnabled` state of a node, by id: ids carry a generation, so an entry of a removed item never matches a new one.
+const Flag = struct { path: ?[]const u8, off: bool };
 
 const Slot = struct {
     id: u32 = 0,
@@ -164,19 +193,21 @@ const Slot = struct {
     scrolling: bool = false,
     drag: ?u32 = null,
     dragging: bool = false,
+    /// The press is on a text input inside a scroll view: focus and `pressed` wait for the release.
+    deferred: bool = false,
     last_x: f32 = 0,
     last_y: f32 = 0,
 };
 
 pub const Controls = struct {
     gpa: Allocator,
-    arena: std.heap.ArenaAllocator,
     screen: *ui.Screen,
     cfg: Config,
     list: std.ArrayList(Control) = .empty,
     by_id: std.AutoHashMapUnmanaged(Id, u32) = .empty,
-    /// Nodes switched off with `setEnabled`, by tree slot; their subtrees are disabled with them.
-    disabled: std.DynamicBitSetUnmanaged = .{},
+    /// Nodes `setEnabled` was called on with false, and how many of them are off now; their subtrees are disabled with them.
+    flags: std.AutoHashMapUnmanaged(Id, Flag) = .empty,
+    off_count: usize = 0,
     slots: [max_pointers]Slot = @splat(.{}),
     hover_ctl: ?u32 = null,
     focus_ctl: ?u32 = null,
@@ -190,10 +221,9 @@ pub const Controls = struct {
     /// Binds every control the document's behaviors name, applies the initial visual states and allocates the event
     /// queue. `screen` must outlive the controls and not move.
     pub fn init(gpa: Allocator, screen: *ui.Screen, cfg: Config) Error!Controls {
-        var c: Controls = .{ .gpa = gpa, .arena = .init(gpa), .screen = screen, .cfg = cfg, .events = &.{} };
+        var c: Controls = .{ .gpa = gpa, .screen = screen, .cfg = cfg, .events = &.{} };
         errdefer c.deinit();
         c.events = try gpa.alloc(Event, @max(cfg.event_capacity, 1));
-        try c.disabled.resize(gpa, screen.runtime.nodes.len, false);
         try c.bindTree(screen.runtime.publicId(0));
         try c.refreshAll();
         try c.finish();
@@ -201,12 +231,49 @@ pub const Controls = struct {
     }
 
     pub fn deinit(c: *Controls) void {
+        for (c.list.items) |*ctl| c.release(ctl);
         c.list.deinit(c.gpa);
         c.by_id.deinit(c.gpa);
-        c.disabled.deinit(c.gpa);
+        var it = c.flags.valueIterator();
+        while (it.next()) |f| c.freePath(f.path);
+        c.flags.deinit(c.gpa);
         if (c.events.len != 0) c.gpa.free(c.events);
-        c.arena.deinit();
         c.* = undefined;
+    }
+
+    fn freePath(c: *Controls, path: ?[]const u8) void {
+        if (path) |p| if (p.len != 0) c.gpa.free(@constCast(p));
+    }
+
+    /// Frees what a control owns.
+    fn release(c: *Controls, ctl: *Control) void {
+        c.freePath(ctl.path);
+        if (ctl.tabs.len != 0) c.gpa.free(ctl.tabs);
+        if (ctl.group.len != 0) c.gpa.free(@constCast(ctl.group));
+        ctl.* = undefined;
+    }
+
+    /// The node's path from the root, `/` separated, for `rebind`; null for runtime items, whose ids are not stable.
+    fn pathOf(c: *Controls, index: Index) Allocator.Error!?[]const u8 {
+        const rt = &c.screen.runtime;
+        if (index >= rt.static_count) return null;
+        var len: usize = 0;
+        var cur = index;
+        while (rt.nodes[cur].parent) |parent| : (cur = parent) len += rt.nodes[cur].p.name.len + 1;
+        if (len == 0) return "";
+        const buf = try c.gpa.alloc(u8, len - 1);
+        var end = buf.len;
+        cur = index;
+        while (rt.nodes[cur].parent) |parent| : (cur = parent) {
+            const name = rt.nodes[cur].p.name;
+            end -= name.len;
+            @memcpy(buf[end..][0..name.len], name);
+            if (end > 0) {
+                end -= 1;
+                buf[end] = '/';
+            }
+        }
+        return buf;
     }
 
     // ── events ───────────────────────────────────────────────────────────────────────────────
@@ -295,17 +362,26 @@ pub const Controls = struct {
         const rt = &c.screen.runtime;
         const index = rt.slot(id) orelse return error.UnknownNode;
         if (c.by_id.contains(id)) return;
-        var ctl: Control = .{ .id = id, .kind = kind, .dialect = dialect };
+        const mark = c.list.items.len;
+        const path = try c.pathOf(index);
+        c.list.append(c.gpa, .{ .id = id, .kind = kind, .dialect = dialect, .path = path }) catch |err| {
+            c.freePath(path);
+            return err;
+        };
+        // Whatever fails below, the entries from `mark` on (this control and any tab buttons) go again.
+        errdefer c.truncateTo(mark);
+        try c.by_id.put(c.gpa, id, @intCast(mark));
         switch (kind) {
             .scroll_view => {
                 const clip = findNamed(rt, index, "Clip", "ClipContainerInstance") orelse return error.MissingParts;
                 const inner = findNamed(rt, clip, "Inner", "InnerPanelInstance") orelse
                     findNamed(rt, index, "Inner", "InnerPanelInstance") orelse return error.MissingParts;
-                ctl.clip = rt.publicId(clip);
-                ctl.inner = rt.publicId(inner);
+                c.list.items[mark].clip = rt.publicId(clip);
+                c.list.items[mark].inner = rt.publicId(inner);
             },
             .tab_group => {
                 var tabs: std.ArrayList(Id) = .empty;
+                errdefer tabs.deinit(c.gpa);
                 var n: usize = 1;
                 while (true) : (n += 1) {
                     var native: [16]u8 = undefined;
@@ -313,18 +389,24 @@ pub const Controls = struct {
                     const a = std.fmt.bufPrint(&native, "tab{d}", .{n}) catch break;
                     const b = std.fmt.bufPrint(&gum, "Tab{d}", .{n}) catch break;
                     const tab = findNamed(rt, index, a, b) orelse break;
-                    try tabs.append(c.arena.allocator(), rt.publicId(tab));
+                    try tabs.append(c.gpa, rt.publicId(tab));
                 }
                 if (tabs.items.len == 0) return error.MissingParts;
-                ctl.tabs = tabs.items;
+                c.list.items[mark].tabs = try tabs.toOwnedSlice(c.gpa);
             },
             else => {},
         }
-        try c.by_id.put(c.gpa, id, @intCast(c.list.items.len));
-        errdefer _ = c.by_id.remove(id);
-        try c.list.append(c.gpa, ctl);
-        try c.warm(&c.list.items[c.list.items.len - 1]);
-        for (ctl.tabs) |tab| try c.bindWith(tab, .button, .auto);
+        try c.warm(&c.list.items[mark]);
+        for (c.list.items[mark].tabs) |tab| try c.bindWith(tab, .button, .auto);
+    }
+
+    /// Drops the controls from index `n` on, as a failed bind does.
+    fn truncateTo(c: *Controls, n: usize) void {
+        while (c.list.items.len > n) {
+            var ctl = c.list.pop().?;
+            _ = c.by_id.remove(ctl.id);
+            c.release(&ctl);
+        }
     }
 
     /// Grows the tree's state scratch buffers to the largest selection this control makes, so pointer and key input
@@ -417,7 +499,7 @@ pub const Controls = struct {
     }
 
     fn hitAt(c: *Controls, x: f32, y: f32) Error!?Id {
-        return c.screen.hitTest(x, y, null);
+        return c.screen.hitTest(x, y, c.cfg.hit_policy);
     }
 
     fn pressUnder(c: *Controls, x: f32, y: f32) Error!?u32 {
@@ -447,17 +529,20 @@ pub const Controls = struct {
         const s = for (&c.slots) |*s| {
             if (!s.active) break s;
         } else return;
+        // The hit test lays the tree out first, so the scale is current for the slop.
+        const handler = try c.hitAt(x, y);
+        const slop = c.cfg.slop * c.screen.runtime.scale;
         s.* = .{ .id = id, .active = true, .last_x = x, .last_y = y };
         s.tracker = input.Tracker.init(.{
-            .max_tap_distance = c.cfg.slop,
+            .max_tap_distance = slop,
             .max_tap_time = 0.3,
-            .min_swipe_distance = c.cfg.slop,
+            .min_swipe_distance = slop,
             .max_swipe_time = 0.5,
-            .move_threshold = c.cfg.slop * c.cfg.slop,
+            .move_threshold = slop * slop,
         });
         s.tracker.down(pos(x, y), c.time, false);
         var target: ?u32 = null;
-        if (try c.hitAt(x, y)) |h| {
+        if (handler) |h| {
             // A control captures one pointer: a second pointer on a pressed button or a held scroll view is ignored
             // until the first releases or cancels, so one press is at most one click and a drag has one driver.
             if (c.findPress(h)) |p| if (c.enabled(c.list.items[p].id) and !c.isCaptured(p, null)) {
@@ -465,15 +550,18 @@ pub const Controls = struct {
                 s.press = p;
                 s.over = true;
                 if (c.list.items[p].kind == .draggable) s.drag = p;
-                if (c.list.items[p].kind == .text_input) try c.setFocus(p);
             };
             if (s.drag == null) if (c.findScroll(h)) |sc| if (c.enabled(c.list.items[sc].id) and !c.isCaptured(null, sc)) {
                 s.scroll = sc;
                 c.list.items[sc].scroll.stop();
             };
+            if (target) |p| if (c.list.items[p].kind == .text_input) {
+                // Inside a scroll view the press may become a scroll: focus and `pressed` wait for the release.
+                if (s.scroll != null) s.deferred = true else try c.setFocus(p);
+            };
         }
         if (c.focus_ctl) |f| if (c.list.items[f].kind == .text_input and target != f) try c.setFocus(null);
-        if (target) |p| c.emit(.{ .kind = .pressed, .node = c.list.items[p].id, .pointer = id, .x = x, .y = y });
+        if (target) |p| if (!s.deferred) c.emit(.{ .kind = .pressed, .node = c.list.items[p].id, .pointer = id, .x = x, .y = y });
         try c.refreshAll();
         try c.finish();
     }
@@ -509,7 +597,7 @@ pub const Controls = struct {
                 if (s.press) |p| {
                     s.press = null;
                     s.over = false;
-                    c.emit(.{ .kind = .canceled, .node = c.list.items[p].id, .pointer = id, .x = x, .y = y });
+                    if (!s.deferred) c.emit(.{ .kind = .canceled, .node = c.list.items[p].id, .pointer = id, .x = x, .y = y });
                 }
             }
             if (s.scrolling) {
@@ -535,8 +623,12 @@ pub const Controls = struct {
             } else if (s.press) |p| {
                 const ctl = &c.list.items[p];
                 if (under == p and c.enabled(ctl.id)) {
+                    if (s.deferred) {
+                        try c.setFocus(p);
+                        c.emit(.{ .kind = .pressed, .node = ctl.id, .pointer = id, .x = x, .y = y });
+                    }
                     try c.activate(p, id, x, y);
-                } else c.emit(.{ .kind = .canceled, .node = ctl.id, .pointer = id, .x = x, .y = y });
+                } else if (!s.deferred) c.emit(.{ .kind = .canceled, .node = ctl.id, .pointer = id, .x = x, .y = y });
             }
         }
         if (c.cfg.device == .mouse) c.hover_ctl = under;
@@ -555,7 +647,7 @@ pub const Controls = struct {
                 m.stop();
             }
             if (s.dragging) c.emit(.{ .kind = .drag_end, .node = c.list.items[s.drag.?].id, .pointer = id, .x = s.last_x, .y = s.last_y, .canceled = true });
-            if (s.press) |p| c.emit(.{ .kind = .canceled, .node = c.list.items[p].id, .pointer = id });
+            if (s.press) |p| if (!s.deferred) c.emit(.{ .kind = .canceled, .node = c.list.items[p].id, .pointer = id });
         }
         try c.refreshAll();
         try c.finish();
@@ -719,7 +811,8 @@ pub const Controls = struct {
 
     /// The focused control's node.
     pub fn focused(c: *const Controls) ?Id {
-        return c.list.items[c.focus_ctl orelse return null].id;
+        const id = c.list.items[c.focus_ctl orelse return null].id;
+        return if (c.screen.runtime.slot(id) != null) id else null;
     }
 
     /// Focuses a bound, enabled, visible, focusable control. Returns whether it took the focus.
@@ -823,24 +916,170 @@ pub const Controls = struct {
             const at = for (g.tabs, 0..) |t, i| {
                 if (isWithin(rt, cur.id, t)) break i;
             } else continue;
+            // The next enabled, visible tab in that direction, wrapping; the tab itself is not a candidate.
             const count = g.tabs.len;
-            const n = if (back) (at + count - 1) % count else (at + 1) % count;
-            if (c.controlOf(g.tabs[n])) |tab| if (c.focusable(tab)) try c.setFocus(tab);
-            try c.selectTabAt(@intCast(gi), @intCast(n));
-            return true;
+            var hop: usize = 1;
+            while (hop < count) : (hop += 1) {
+                const n = if (back) (at + count - hop) % count else (at + hop) % count;
+                const tab = c.controlOf(g.tabs[n]) orelse continue;
+                if (!c.focusable(tab)) continue;
+                try c.setFocus(tab);
+                try c.selectTabAt(@intCast(gi), @intCast(n));
+                return true;
+            }
+            return false;
         }
         return false;
+    }
+
+    // ── lifetime of bindings ─────────────────────────────────────────────────────────────────
+
+    /// The new index of control `old` once the dropped ones are gone, or null when it is dropped itself.
+    fn survivor(c: *const Controls, old: ?u32) ?u32 {
+        const o = old orelse return null;
+        if (c.list.items[o].drop) return null;
+        var before: u32 = 0;
+        for (c.list.items[0..o]) |ctl| before += @intFromBool(ctl.drop);
+        return o - before;
+    }
+
+    /// Unbinds the controls in the subtree of `root` and every control whose node is gone, with their `setEnabled`
+    /// flags; clears the focus, hover and pressed pointers that pointed at them (a lost focus raises `focus_changed`).
+    /// Call it for a runtime item before `Screen.removeItem`, or after it (then `root` is stale and only the dead
+    /// controls go). The controls that stay keep their order.
+    pub fn forget(c: *Controls, root: Id) Error!void {
+        const rt = &c.screen.runtime;
+        const live_root = rt.slot(root) != null;
+        var any = false;
+        for (c.list.items) |*ctl| {
+            ctl.drop = rt.slot(ctl.id) == null or (live_root and isWithin(rt, ctl.id, root));
+            any = any or ctl.drop;
+        }
+        var again = true;
+        while (again) {
+            again = false;
+            var it = c.flags.iterator();
+            while (it.next()) |e| {
+                if (rt.slot(e.key_ptr.*) != null and !(live_root and isWithin(rt, e.key_ptr.*, root))) continue;
+                if (e.value_ptr.off) c.off_count -= 1;
+                c.freePath(e.value_ptr.path);
+                c.flags.removeByPtr(e.key_ptr);
+                again = true;
+                break;
+            }
+        }
+        if (!any) return;
+        if (c.focus_ctl) |f| if (c.list.items[f].drop) c.emit(.{ .kind = .focus_changed, .node = c.list.items[f].id });
+        c.focus_ctl = c.survivor(c.focus_ctl);
+        c.hover_ctl = c.survivor(c.hover_ctl);
+        for (&c.slots) |*s| {
+            if (!s.active) continue;
+            if (c.survivor(s.press) == null) {
+                s.press = null;
+                s.over = false;
+                s.deferred = false;
+            }
+            if (s.scroll != null and c.survivor(s.scroll) == null) {
+                s.scroll = null;
+                s.scrolling = false;
+            }
+            if (s.drag != null and c.survivor(s.drag) == null) {
+                s.drag = null;
+                s.dragging = false;
+            }
+        }
+        for (&c.slots) |*s| {
+            if (!s.active) continue;
+            s.press = c.survivor(s.press);
+            s.scroll = c.survivor(s.scroll);
+            s.drag = c.survivor(s.drag);
+        }
+        var w: usize = 0;
+        for (c.list.items) |*ctl| {
+            if (ctl.drop) {
+                c.release(ctl);
+            } else {
+                c.list.items[w] = ctl.*;
+                w += 1;
+            }
+        }
+        c.list.shrinkRetainingCapacity(w);
+        c.by_id.clearRetainingCapacity();
+        for (c.list.items, 0..) |ctl, i| c.by_id.putAssumeCapacity(ctl.id, @intCast(i));
+        try c.refreshAll();
+        try c.finish();
+    }
+
+    /// Re-binds the screen after a hot reload swapped it in place (see the module comment). On an error the controls
+    /// are left partly bound: `deinit` them.
+    pub fn rebind(c: *Controls) Error!void {
+        const rt = &c.screen.runtime;
+        var old = c.list;
+        c.list = .empty;
+        defer {
+            for (old.items) |*o| c.release(o);
+            old.deinit(c.gpa);
+        }
+        var old_flags = c.flags;
+        c.flags = .empty;
+        c.off_count = 0;
+        defer {
+            var it = old_flags.valueIterator();
+            while (it.next()) |f| c.freePath(f.path);
+            old_flags.deinit(c.gpa);
+        }
+        const focus_path: ?[]const u8 = if (c.focus_ctl) |f| old.items[f].path else null;
+        c.by_id.clearRetainingCapacity();
+        c.hover_ctl = null;
+        c.focus_ctl = null;
+        for (&c.slots) |*s| s.active = false;
+        try c.bindTree(rt.publicId(0));
+        for (old.items) |*o| {
+            const path = o.path orelse continue;
+            const id = rt.find(path) orelse continue;
+            const ci = c.by_id.get(id) orelse continue;
+            const n = &c.list.items[ci];
+            if (n.kind != o.kind) continue;
+            n.checked = o.checked;
+            n.three_state = o.three_state;
+            n.group = o.group;
+            o.group = "";
+            n.scroll.x = o.scroll.x;
+            n.scroll.y = o.scroll.y;
+            if (n.kind == .tab_group) if (o.selected) |sel| if (sel < n.tabs.len) try c.selectTabAt(ci, sel);
+        }
+        var flags = old_flags.iterator();
+        while (flags.next()) |e| {
+            if (!e.value_ptr.off) continue;
+            const id = rt.find(e.value_ptr.path orelse continue) orelse continue;
+            try c.setEnabled(id, false);
+        }
+        if (focus_path) |path| if (rt.find(path)) |id| if (c.by_id.get(id)) |ci| if (c.focusable(ci)) {
+            c.focus_ctl = ci;
+        };
+        c.clearEvents();
+        try c.refreshAll();
+        try c.finish();
     }
 
     // ── programmatic API ─────────────────────────────────────────────────────────────────────
 
     /// `IsEnabled`: a disabled node disables the controls in its subtree (the `disabled` state) and drops their
-    /// focus. Allocates only when the tree has grown since the last call.
+    /// focus. The first `setEnabled(id, false)` of a node allocates (its path is kept for `rebind`); toggling it again
+    /// does not.
     pub fn setEnabled(c: *Controls, id: Id, on: bool) Error!void {
         const rt = &c.screen.runtime;
         const index = rt.slot(id) orelse return error.UnknownNode;
-        if (index >= c.disabled.bit_length) try c.disabled.resize(c.gpa, rt.nodes.len, false);
-        c.disabled.setValue(index, !on);
+        if (c.flags.getPtr(id)) |f| {
+            if (f.off == !on) return;
+            f.off = !on;
+            if (on) c.off_count -= 1 else c.off_count += 1;
+        } else if (!on) {
+            const path = try c.pathOf(index);
+            errdefer c.freePath(path);
+            try c.flags.put(c.gpa, id, .{ .path = path, .off = true });
+            c.off_count += 1;
+        } else return;
         try c.validateFocus();
         try c.refreshAll();
     }
@@ -853,8 +1092,9 @@ pub const Controls = struct {
         const rt = &c.screen.runtime;
         var cur: ?Index = rt.slot(id);
         if (cur == null) return false;
+        if (c.off_count == 0) return true;
         while (cur) |index| : (cur = rt.nodes[index].parent) {
-            if (index < c.disabled.bit_length and c.disabled.isSet(index)) return false;
+            if (c.flags.get(rt.publicId(index))) |f| if (f.off) return false;
         }
         return true;
     }
@@ -882,7 +1122,9 @@ pub const Controls = struct {
     /// Radio buttons of one parent with the same name are exclusive (default ""). Allocates.
     pub fn setRadioGroup(c: *Controls, id: Id, name: []const u8) Error!void {
         const ci = c.controlOf(id) orelse return;
-        c.list.items[ci].group = try c.arena.allocator().dupe(u8, name);
+        const owned = try c.gpa.dupe(u8, name);
+        if (c.list.items[ci].group.len != 0) c.gpa.free(@constCast(c.list.items[ci].group));
+        c.list.items[ci].group = owned;
     }
 
     pub fn selectTab(c: *Controls, group: Id, index: u32) Error!void {
@@ -998,7 +1240,7 @@ pub const Controls = struct {
 
     fn desired(c: *const Controls, ci: u32) Visual {
         const ctl = c.list.items[ci];
-        const base: Base = if (!c.enabled(ctl.id)) .disabled else if (c.pushedOn(ci)) .pushed else if (c.focus_ctl == ci) .focused else if (c.hover_ctl == ci and !c.anyPress()) .highlighted else .enabled;
+        const base: Base = if (!c.enabled(ctl.id)) .disabled else if (c.pushedOn(ci)) .pushed else if (c.focus_ctl == ci and !ctl.no_focused) .focused else if (c.hover_ctl == ci and !c.anyPress()) .highlighted else .enabled;
         return .{ .base = base, .checked = ctl.checked };
     }
 
@@ -1008,12 +1250,15 @@ pub const Controls = struct {
                 .button, .toggle, .check_box, .radio_button => {},
                 else => continue,
             }
-            const v = c.desired(@intCast(i));
+            var v = c.desired(@intCast(i));
             if (ctl.applied) |a| if (a.base == v.base and a.checked == v.checked) continue;
             ctl.applied = v;
             if (try c.applyVisual(ctl, v) or v.base != .focused) continue;
-            const fallback: Base = if (c.hover_ctl == @as(u32, @intCast(i)) and !c.anyPress()) .highlighted else .enabled;
-            _ = try c.applyVisual(ctl, .{ .base = fallback, .checked = v.checked });
+            // No `focused` state in the document: show what the control would without focus, now and from then on.
+            ctl.no_focused = true;
+            v = c.desired(@intCast(i));
+            ctl.applied = v;
+            _ = try c.applyVisual(ctl, v);
         }
     }
 

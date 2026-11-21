@@ -176,6 +176,10 @@ the runtime references it, so a build that never names it does not contain it; t
   was added, removed, renamed or moved in this screen: computed per screen from the node paths, with or without
   `Options.bindings`) the ordinals shifted: ids from `find`, generated `Nodes`/`TypedNode` values and
   `gk_ui_controls.TextInput` bound to the old tree address the wrong nodes, so rebuild them by path in the callback.
+  `gk_ui_controls.Controls` has `rebind()` for this: call it in the callback (or after `check` reports `.reloaded`). It
+  binds the new tree by behavior name and carries `checked`, `three_state`, radio group names, the selected tab, scroll
+  offsets, `setEnabled` flags and the focus over by node path, dropping what no longer exists, cancels pointers in
+  flight and drops queued events.
   The callback is `fn (userdata, screen: *Screen, report: *const Report) anyerror!void`, run per screen after the
   swap and after an `.assets_changed` outcome.
 - **Report.** `generation`, `bake_ns` and `swap_ns` (measurement only), `carried`, `dropped`, `items_dropped`,
@@ -525,7 +529,8 @@ One engine for all text, every script, English included. The U3 [text implementa
   (`setFocus`, `tap`) and offers keys to it first (the wiring is in the `controls.zig` header and
   `host/tools/controls-demo.zig`). `init`, `bind` and `bindTree` allocate; input, `step` and `poll` do not. The host
   delivers hover, wheel and cursor shapes behind `Config.hover_and_wheel` ([host](host.md#mouse-hover-wheel-and-cursors)).
-  `zig build controls-demo` in `host/` shows a gallery with `--shot` and a scripted `--check`. Text input exists as
+  `forget(root)` unbinds an item's controls, `rebind()` follows a hot reload, `Config.hit_policy` is passed to every hit
+  test and `Config.slop` is in canvas pixels. `zig build controls-demo` in `host/` shows a gallery with `--shot` and a scripted `--check`. Text input exists as
   `TextInput` and `Editor`. `Editor` is a pure single-line model: a fixed UTF-8
   buffer with a byte and a codepoint limit, a per-codepoint filter that can drop or transform, caret and selection on
   grapheme boundaries, grapheme backspace and delete, word, home and end motion, select-all, programmatic `setText`

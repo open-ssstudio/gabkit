@@ -199,9 +199,11 @@ fn textProperties(options: TextOptions) !sdl.SDL_PropertiesID {
     return props;
 }
 
-/// A mouse wheel or trackpad scroll under the pointer. `dx` and `dy` are SDL's notches with the system's "natural
-/// scrolling" undone: positive `dy` is wheel up, away from the user, and positive `dx` is right.
-pub const Wheel = struct { position: input.Vec2, dx: f32, dy: f32 };
+/// A mouse wheel or trackpad scroll under the pointer. `dx` and `dy` are SDL's values in notches, unchanged: positive `dy`
+/// is away from the user and positive `dx` is right, except that SDL has already negated both when the user chose
+/// natural scrolling (`flipped`), so scrolling content by them follows the user's setting. Read `flipped` only when the
+/// physical direction matters (zoom, a dial): the physical `dy` is `-dy` when it is set.
+pub const Wheel = struct { position: input.Vec2, dx: f32, dy: f32, flipped: bool = false };
 
 pub const Cursor = enum { arrow, hand, text, resize_ew, resize_ns, move };
 
@@ -843,11 +845,11 @@ pub fn Callbacks(comptime Game: type) type {
                     try state.game.event(ctx, .{ .sdl = e }),
                 sdl.SDL_EVENT_MOUSE_WHEEL => if (ctx.hover_and_wheel) {
                     if (e.wheel.which == sdl.SDL_TOUCH_MOUSEID) return;
-                    const sign: f32 = if (e.wheel.direction == sdl.SDL_MOUSEWHEEL_FLIPPED) -1 else 1;
                     try state.game.event(ctx, .{ .wheel = .{
                         .position = mousePosition(ctx.metrics, e.wheel.mouse_x, e.wheel.mouse_y),
-                        .dx = e.wheel.x * sign,
-                        .dy = e.wheel.y * sign,
+                        .dx = e.wheel.x,
+                        .dy = e.wheel.y,
+                        .flipped = e.wheel.direction == sdl.SDL_MOUSEWHEEL_FLIPPED,
                     } });
                 } else try state.game.event(ctx, .{ .sdl = e }),
                 sdl.SDL_EVENT_FINGER_DOWN, sdl.SDL_EVENT_FINGER_UP, sdl.SDL_EVENT_FINGER_MOTION, sdl.SDL_EVENT_FINGER_CANCELED => {
@@ -1300,7 +1302,7 @@ fn AgentRig(comptime Game: type) type {
     };
 }
 
-test "hover, leave and wheel are delivered only when asked for, and the wheel direction is undone" {
+test "hover, leave and wheel are delivered only when asked for, and the wheel passes SDL's values through" {
     const Fake = struct {
         const Tag = std.meta.Tag(Event);
         var log: [16]Tag = undefined;
@@ -1339,10 +1341,15 @@ test "hover, leave and wheel are delivered only when asked for, and the wheel di
     try std.testing.expectEqual(@as(f32, 2), Fake.wheel.dy);
     try std.testing.expectEqual(@as(f32, 0.5), Fake.wheel.dx);
     try std.testing.expectEqual(mousePosition(rig.state.ctx.metrics, 12, 8), Fake.wheel.position);
+    try std.testing.expect(!Fake.wheel.flipped);
+    // Under FLIPPED SDL has already negated the values to follow the user's setting: they pass through unchanged.
     wheel.wheel.direction = sdl.SDL_MOUSEWHEEL_FLIPPED;
+    wheel.wheel.y = -2;
+    wheel.wheel.x = -0.5;
     _ = C.event(&rig.state, &wheel);
     try std.testing.expectEqual(@as(f32, -2), Fake.wheel.dy);
     try std.testing.expectEqual(@as(f32, -0.5), Fake.wheel.dx);
+    try std.testing.expect(Fake.wheel.flipped);
     _ = C.event(&rig.state, &leave);
     var other_leave = leave;
     other_leave.window.windowID = window_id + 100; // another window: raw
