@@ -19,9 +19,19 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{.{ .name = "gk_ui", .module = ui }},
     });
+    const controls = b.addModule("gk_ui_controls", .{
+        .root_source_file = b.path("src/controls/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "gk_ui", .module = ui }},
+    });
     if (!b.isRoot()) return;
 
     const tests = b.step("test", "Run UI format, bake, runtime, importer and renderer tests");
+    const controls_tests = b.step("test-controls", "Run the editing model and the text input control");
+    const controls_run = &b.addRunArtifact(b.addTest(.{ .root_module = controls })).step;
+    tests.dependOn(controls_run);
+    controls_tests.dependOn(controls_run);
     if (renderer) |render| tests.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = render })).step);
     if (text_engine) |step| tests.dependOn(step);
     tests.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = ui })).step);
@@ -48,7 +58,35 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "gk_hash", .module = fast_gabkit.module("gk_hash") }},
     });
     fast_ui.addImport("gk_ui_text_api", b.modules.get("gk_ui_text_api").?);
-    if (b.modules.get("gk_ui_text")) |shaped| addHostTools(b, tests, bake, ui, fast_ui, shaped, renderer);
+    if (b.modules.get("gk_ui_text")) |shaped| {
+        addHostTools(b, tests, bake, ui, fast_ui, shaped, renderer);
+        const input_run = addControlsTest(b, bake, ui, controls, shaped);
+        tests.dependOn(input_run);
+        controls_tests.dependOn(input_run);
+    }
+}
+
+fn addControlsTest(b: *std.Build, bake: *std.Build.Step.Compile, ui: *std.Build.Module, controls: *std.Build.Module, shaped: *std.Build.Module) *std.Build.Step {
+    const fixture = b.addRunArtifact(bake);
+    fixture.addDirectoryArg(b.path("src/controls/testdata"));
+    fixture.addFileInput(b.path("src/controls/testdata/Input.ui.zon"));
+    fixture.addArg("-o");
+    const blob = fixture.addOutputFileArg("input.uib");
+    fixture.addArg("--fonts");
+    fixture.addFileArg(b.path("src/controls/testdata/fonts.zon"));
+    const module = b.createModule(.{
+        .root_source_file = b.path("src/controls/text_input_test.zig"),
+        .target = ui.resolved_target.?,
+        .optimize = ui.optimize.?,
+        .imports = &.{
+            .{ .name = "gk_ui", .module = ui },
+            .{ .name = "gk_ui_text", .module = shaped },
+            .{ .name = "gk_ui_controls", .module = controls },
+        },
+    });
+    module.addAnonymousImport("input.uib", .{ .root_source_file = blob });
+    module.addAnonymousImport("input.fonts.zon", .{ .root_source_file = blob.dirname().path(b, "input.uib.fonts.zon") });
+    return &b.addRunArtifact(b.addTest(.{ .root_module = module })).step;
 }
 
 const ui_source_suffix = ".ui.zon";
