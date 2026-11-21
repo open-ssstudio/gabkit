@@ -565,16 +565,22 @@ One engine for all text, every script, English included. The U3 [text implementa
   pool size and placed with a position offset, so scrolling rebinds only rows that left the window (`pollRow` tells the
   caller which to fill, or `setItems` fills `Label`s) and allocates nothing. It reuses the scroll physics and
   paint-table scrolling of the scroll view. Single or Ctrl and Shift multi selection, keyboard navigation and
-  `scrollToIndex`. Variable row heights are not built. **Popup layer:** an `Overlay` node, zero size, as the last child
-  of the screen root holds the popup nodes. It paints last and hits first without a second screen or any hit-order
-  code; `Controls` adds the modal rules (outside press closes and is swallowed, Tab trapped, Escape, focus in and
+  `scrollToIndex`. Variable row heights are not built. **Popup layer:** popup and tooltip nodes are hidden
+  direct children of the screen root, placed after everything else (`openPopup` and `setTooltipNode` reject any other
+  parent). They paint last and hit first without a second screen or any hit-order code, and a host `hit_policy` still
+  reaches them (only the root may search children outside its own rectangle). `Controls` adds the modal rules (outside press closes and is swallowed, Tab trapped, Escape, focus in and
   back, `popup_closed`) and places popups next to an anchor, flipping above when there is no room. **Dropdown**
   (`dropdown`) opens a popup list view and raises `selected`; **tooltip** shows a node after a mouse hover delay.
   Focusing a control scrolls the scroll views around it into view. The gallery's second and third tabs show them
   (`--check` scripts them and counts input allocation; `--shot FILE.png` also writes `FILE-widgets.png`,
-  `FILE-list.png`, `FILE-dropdown.png`). Notes: call `setRows` while the list is laid out (a hidden popup has no
-  viewport yet), after a hot reload re-run `setRows`, `setDropdown` and `setTooltipNode` (values and tooltip text carry
-  over); `Key` has no page keys, so `pageKey` is separate until it is merged with the text-input key set.
+  `FILE-list.png`, `FILE-dropdown.png`). Notes: `setRows` reads the
+  list's laid-out viewport; a hidden list without a pixel height fails with `NotLaidOut` unless `RowsOptions.viewport`
+  is given. After a hot reload re-run `setRows`, `setDropdown` and `setTooltipNode` (slider and number values, tooltip
+  text, scroll offsets and the dropdown selection carry over). The wheel steps a slider or number field only while it
+  is focused. A mirrored (RTL) horizontal slider has its minimum on the right. A number field in a scroll view hands a
+  mostly vertical drag to the scroll view. A pointer press focuses a control without scrolling; Tab, arrows and
+  `focus()` scroll it into view. Tooltip text longer than `Config.tooltip_bytes` is cut, number fields allow at most 9
+  decimals. `Key` has no page keys, so `pageKey` is separate until it is merged with the text-input key set.
 - **Link taps:** call `Screen.linkAt` with device-pixel coordinates on a tap. It lays out pending
   changes and checks link advance cells, including linked whitespace, on the frontmost node selected
   by the normal hit test. Use `Screen.linkAtWithPolicy` if the host supplies a policy to `Screen.hitTest`.

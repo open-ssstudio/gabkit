@@ -36,14 +36,15 @@
 //!   a drag never relayouts. A press on the track jumps, a press on the thumb grabs it, a drag follows the pointer (no
 //!   slop), a tall track is vertical (or `setOrientation`) and grows upwards. `setRange`, `setValue`, `value`. Events
 //!   `value_changed` (live) and `value_committed` (release when the value changed, or one key or wheel step). Arrow
-//!   keys, Home, End (`pageKey`: ten steps) step it when focused, and so does the wheel over it. States as a button
+//!   keys, Home, End (`pageKey`: ten steps) step it when focused, and so does the wheel over it, but only while it is
+//!   focused (otherwise the wheel scrolls the scroll view around it). States as a button
 //!   (category `slider`, Gum `SliderCategory` with `Enabled`, `Focused`, `Highlighted`, `HighlightedFocused`).
 //! * Number field: a text node `Value` (or the field itself); a horizontal drag scrubs (`setScrub` px per step, Shift ten
 //!   times slower through `setPointerMods`), Up and Down step, the wheel over a focused field too, the text is the value
 //!   with `setDecimals` digits. A click without a drag (or Enter) raises `edit_request`: the game swaps in a `TextInput`.
 //!   Same events and states (category `number_field`).
 //! * List view: a scroll view (`Clip`, free-layout `Inner`) that recycles a pool of row items. `setRows(list,
-//!   "Row")` (allocates; call it while the list is laid out) creates rows for the viewport plus two of margin each side,
+//!   "Row", .{})` (allocates) creates rows for the viewport (its laid-out `Clip`, or `.viewport`) plus two of margin each side,
 //!   `setCount` or `setItems` give the data. Row k lives in pool slot k mod pool size and is placed with a position
 //!   offset, so scrolling moves only the rows that left the window and allocates nothing. Rows have one fixed height (the
 //!   row component's). Fill rows by polling `pollRow` (after input, `step`, `setCount`) or `visibleRange` + `rowNode`;
@@ -51,9 +52,10 @@
 //!   `setPointerMods`, Shift+arrows); rows take the `list_row` states `normal`, `selected`, `highlighted` (hot row under
 //!   the mouse). A press on a row selects it (`selected`, `index`) and activates it (`clicked`, `index`); Up, Down, Home,
 //!   End, `pageKey` and Enter work when focused and scroll the selection into view (`scrollToIndex`).
-//! * Popups: any node (a hidden child of an `Overlay` node last in the screen root, `.size` zero so it never takes input)
-//!   opened with `openPopup`. The overlay is the last root child, so it paints and hits before everything: no second
-//!   screen and no change to hit order. A popup with `dismiss_outside` is modal: input outside it is ignored, a press
+//! * Popups: any hidden node that is a direct child of the screen root, after everything else (`openPopup` and
+//!   `setTooltipNode` return `InvalidValue` for any other parent). Last in the root, it paints and hits before
+//!   everything: no second screen, no container to swallow input, and a host `hit_policy` still reaches it (only the
+//!   root may search children outside its own rectangle). A popup with `dismiss_outside` is modal: input outside it is ignored, a press
 //!   outside closes it and is swallowed (no click underneath), Tab stays inside, the focus moves in on open and back on
 //!   close, Escape closes the top popup. `popup_closed` fires for each. Popups sit below their anchor (above it when
 //!   there is no room) and stay on screen.
@@ -130,6 +132,8 @@ pub const Mods = text_input.Mods;
 pub const Error = ui.tree.Error || ui.layout.Error || error{
     /// `bind`: a scroll view needs its `Clip` and `Inner` nodes, a tab group at least `Tab1`.
     MissingParts,
+    /// `setRows`: the list has no viewport yet (it is hidden and not sized in pixels); pass `RowsOptions.viewport`.
+    NotLaidOut,
 };
 
 pub const Kind = enum { button, toggle, check_box, radio_button, tab_group, scroll_view, text_input, draggable, slider, number_field, list_view, dropdown };
@@ -200,6 +204,8 @@ pub const Config = struct {
     event_capacity: usize = 64,
     /// Seconds a mouse rests on a control with tooltip text before the tooltip shows.
     tooltip_delay: f32 = 0.5,
+    /// Bytes reserved for the tooltip text by `setTooltipNode`; longer text is cut.
+    tooltip_bytes: usize = 128,
 };
 
 const max_pointers = 4;
@@ -365,6 +371,7 @@ pub const Controls = struct {
         c.len = 0;
     }
 
+    /// Internal: shared with `widgets.zig`, not part of the API.
     pub fn emit(c: *Controls, e: Event) void {
         if (c.len == c.events.len) {
             c.dropped += 1;
@@ -459,7 +466,7 @@ pub const Controls = struct {
                 const text = findNamed(rt, index, "Value", "Value") orelse index;
                 if (rt.nodes[text].p.text == null) return error.MissingParts;
                 c.list.items[mark].value = .{ .step = 1, .text = rt.publicId(text) };
-                try c.screen.node(rt.publicId(text)).reserveText(48, null);
+                try c.screen.node(rt.publicId(text)).reserveText(64, null);
                 try widgets.writeText(c, @intCast(mark));
             },
             .scroll_view, .list_view => {
@@ -525,6 +532,7 @@ pub const Controls = struct {
     }
 
     /// Pre-order successor inside the subtree of `root`.
+    /// Internal: shared with `widgets.zig`, not part of the API.
     pub fn nextInSubtree(rt: *const Tree, root: Index, index: Index) ?Index {
         if (rt.nodes[index].first) |child| return child;
         var cur = index;
@@ -536,6 +544,7 @@ pub const Controls = struct {
     }
 
     /// First descendant of `root` (not `root`) named `a` or `b`, in pre-order.
+    /// Internal: shared with `widgets.zig`, not part of the API.
     pub fn findNamed(rt: *const Tree, root: Index, a: []const u8, b: []const u8) ?Index {
         var i = nextInSubtree(rt, root, root);
         while (i) |index| : (i = nextInSubtree(rt, root, index)) {
@@ -545,6 +554,7 @@ pub const Controls = struct {
         return null;
     }
 
+    /// Internal: shared with `widgets.zig`, not part of the API.
     pub fn controlOf(c: *const Controls, id: Id) ?u32 {
         return c.by_id.get(id);
     }
@@ -576,7 +586,7 @@ pub const Controls = struct {
         };
     }
 
-    /// Kinds with a `Clip` and an `Inner` panel and scroll physics.
+    /// Kinds with a `Clip` and an `Inner` panel and scroll physics. Internal, shared with `widgets.zig`.
     pub fn scrolls(k: Kind) bool {
         return k == .scroll_view or k == .list_view;
     }
@@ -625,6 +635,7 @@ pub const Controls = struct {
         return null;
     }
 
+    /// Internal: shared with `widgets.zig`, not part of the API.
     pub fn hitAt(c: *Controls, x: f32, y: f32) Error!?Id {
         return c.screen.hitTest(x, y, c.cfg.hit_policy);
     }
@@ -717,7 +728,8 @@ pub const Controls = struct {
                     else => s.press = p,
                 }
             };
-            if (s.drag == null and s.slide == null) if (c.findScroll(h)) |sc| if (c.enabled(c.list.items[sc].id) and !c.isCaptured(null, sc)) {
+            // A number field scrubs horizontally and leaves a mostly vertical drag to the scroll view around it.
+            if ((s.drag == null or c.list.items[s.drag.?].kind == .number_field) and s.slide == null) if (c.findScroll(h)) |sc| if (c.enabled(c.list.items[sc].id) and !c.isCaptured(null, sc)) {
                 s.scroll = sc;
                 c.list.items[sc].scroll.stop();
             };
@@ -745,6 +757,10 @@ pub const Controls = struct {
             s.tracker.move(pos(x, y), c.time);
             s.over = if (s.press) |p| under == p else false;
             if (s.slide) |p| try widgets.sliderMove(c, p, x, y, s.grab);
+            if (s.drag) |dp| if (!s.dragging and s.scroll != null and c.list.items[dp].kind == .number_field and s.tracker.isMoved()) {
+                const start = s.tracker.start;
+                if (@abs(y - start.y) > @abs(x - start.x)) s.drag = null;
+            };
             if (s.drag != null and !s.dragging and s.tracker.isMoved()) {
                 s.dragging = true;
                 s.last_x = s.tracker.start.x;
@@ -764,7 +780,7 @@ pub const Controls = struct {
                 s.last_x = x;
                 s.last_y = y;
             }
-            if (!s.scrolling and s.scroll != null and s.tracker.isMoved()) {
+            if (!s.scrolling and !s.dragging and s.scroll != null and s.tracker.isMoved()) {
                 s.scrolling = true;
                 s.last_x = s.tracker.start.x;
                 s.last_y = s.tracker.start.y;
@@ -926,6 +942,7 @@ pub const Controls = struct {
         }
     }
 
+    /// Internal: shared with `widgets.zig`, not part of the API.
     pub fn isWithin(rt: *const Tree, node: Id, ancestor: Id) bool {
         const top = rt.slot(ancestor) orelse return false;
         var cur: ?Index = rt.slot(node);
@@ -1045,11 +1062,13 @@ pub const Controls = struct {
         return if (c.screen.runtime.slot(id) != null) id else null;
     }
 
-    /// Focuses a bound, enabled, visible, focusable control. Returns whether it took the focus.
+    /// Focuses a bound, enabled, visible, focusable control and scrolls the scroll views around it to show it (a pointer
+    /// press does not scroll: the control is under the pointer). Returns whether it took the focus.
     pub fn focus(c: *Controls, id: Id) Error!bool {
         const ci = c.controlOf(id) orelse return false;
         if (!c.focusable(ci)) return false;
         try c.setFocus(ci);
+        try widgets.reveal(c, ci);
         return true;
     }
 
@@ -1064,7 +1083,6 @@ pub const Controls = struct {
         c.focus_ctl = ci;
         if (ci) |now| c.emit(.{ .kind = .focus_changed, .node = c.list.items[now].id, .focused = true });
         try c.refreshAll();
-        if (ci) |now| try widgets.reveal(c, now);
     }
 
     fn visible(c: *const Controls, id: Id) bool {
@@ -1075,6 +1093,7 @@ pub const Controls = struct {
         return true;
     }
 
+    /// Internal: shared with `widgets.zig`, not part of the API.
     pub fn focusable(c: *const Controls, ci: u32) bool {
         const ctl = &c.list.items[ci];
         return isFocusKind(ctl.kind) and c.enabled(ctl.id) and c.visible(ctl.id);
@@ -1108,6 +1127,7 @@ pub const Controls = struct {
         const target = if (back) before orelse last else after orelse first;
         const t = target orelse return false;
         try c.setFocus(t);
+        try widgets.reveal(c, t);
         return true;
     }
 
@@ -1136,6 +1156,7 @@ pub const Controls = struct {
             }
             const t = (if (back) prev orelse last else next orelse first) orelse return false;
             try c.setFocus(t);
+            try widgets.reveal(c, t);
             try c.setCheckedAt(t, true);
             try c.refreshAll();
             return true;
@@ -1153,6 +1174,7 @@ pub const Controls = struct {
                 const tab = c.controlOf(g.tabs[n]) orelse continue;
                 if (!c.focusable(tab)) continue;
                 try c.setFocus(tab);
+                try widgets.reveal(c, tab);
                 try c.selectTabAt(@intCast(gi), @intCast(n));
                 return true;
             }
@@ -1197,6 +1219,16 @@ pub const Controls = struct {
                 break;
             }
         }
+        // A dropped dropdown takes its open popup with it, and its list falls back to plain clicks.
+        for (c.list.items) |*ctl| {
+            if (ctl.kind == .dropdown and ctl.drop) if (ctl.dropdown.popup) |popup| try widgets.closePopup(c, popup);
+        }
+        for (c.list.items) |*ctl| if (ctl.kind == .list_view) if (ctl.list.owner) |owner| {
+            if (c.by_id.get(owner)) |oi| {
+                if (!c.list.items[oi].drop) continue;
+            }
+            ctl.list.owner = null;
+        };
         var kept: usize = 0;
         for (c.popups[0..c.popup_len]) |popup| {
             if (rt.slot(popup.node) == null or (live_root and isWithin(rt, popup.node, root))) continue;
@@ -1305,6 +1337,8 @@ pub const Controls = struct {
             n.scroll.x = o.scroll.x;
             n.scroll.y = o.scroll.y;
             n.tooltip = o.tooltip;
+            if (n.kind == .dropdown) n.dropdown.selected = o.dropdown.selected;
+            if (n.kind == .list_view) n.list.cursor = o.list.cursor;
             if (n.kind == .slider or n.kind == .number_field) {
                 const ids = n.value;
                 n.value = o.value;
@@ -1453,9 +1487,10 @@ pub const Controls = struct {
         try widgets.setScrub(c, id, px);
     }
 
-    /// List view: creates the rows (see `widgets.setRows`). Allocates.
-    pub fn setRows(c: *Controls, list: Id, component: []const u8) Error!void {
-        try widgets.setRows(c, list, component);
+    /// List view: creates the pool of rows of `component` (see `widgets.RowsOptions`). Allocates. Fails with
+    /// `NotLaidOut` for a hidden list without a pixel size unless `options.viewport` is given.
+    pub fn setRows(c: *Controls, list: Id, component: []const u8, options: widgets.RowsOptions) Error!void {
+        try widgets.setRows(c, list, component, options);
     }
 
     /// List view: the number of items.
@@ -1582,6 +1617,7 @@ pub const Controls = struct {
     }
 
     /// Selects a state; false when the node has no such category or state.
+    /// Internal: shared with `widgets.zig`, not part of the API.
     pub fn setState(c: *Controls, id: Id, category: []const u8, state: []const u8) Error!bool {
         c.screen.runtime.setState(id, category, state) catch |err| switch (err) {
             error.UnknownState, error.UnknownNode => return false,
@@ -1679,6 +1715,7 @@ pub const Controls = struct {
 
     /// Keeps every scroll view inside its range and writes its offset into the inner panel; a list view then binds
     /// its rows to the window, and a slider moves its thumb.
+    /// Internal: shared with `widgets.zig`, not part of the API.
     pub fn finish(c: *Controls) Error!void {
         const rt = &c.screen.runtime;
         _ = try ui.layout.ensure(rt, c.screen.view);

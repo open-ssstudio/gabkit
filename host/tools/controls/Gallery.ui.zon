@@ -67,15 +67,9 @@
                 .text = .{ .style = "ui", .str = "ready", .halign = .start, .valign = .center, .wrap = .none, .tint = "#9AA3B8" },
             },
             .{ .name = "Off", .instance = "Btn", .overrides = .{ .x = 10, .y = 598, .@"Label.text" = "Disabled" } },
-            // The overlay draws above and hits before everything. Zero size, so it never takes input itself.
-            .{
-                .name = "Overlay",
-                .size = .{ .w = 0, .h = 0 },
-                .children = .{
-                    .{ .name = "DropPanel", .size = .{ .w = 200, .h = 150 }, .visible = false, .children = .{.{ .name = "List", .instance = "ListBox" }} },
-                    .{ .name = "Tip", .instance = "Tip", .overrides = .{ .x = 0, .y = 0, .visible = false } },
-                },
-            },
+            // Popups and the tooltip are the last children of the root: they draw and hit before everything.
+            .{ .name = "DropPanel", .size = .{ .w = 200, .h = 150 }, .visible = false, .children = .{.{ .name = "List", .instance = "ListBox" }} },
+            .{ .name = "Tip", .instance = "Tip", .overrides = .{ .x = 0, .y = 0, .visible = false } },
         },
     },
 }

@@ -16,8 +16,8 @@ const Key = controls.Key;
 const Mods = controls.Mods;
 const Index = ui.tree.Index;
 
-/// Bytes reserved for each row label and the dropdown label.
-pub const label_bytes = 64;
+/// Bytes reserved for each row label and the dropdown label unless a longer item needs more.
+pub const default_label_bytes = 64;
 
 // ── slider and number field ──────────────────────────────────────────────────────────────────
 
@@ -67,8 +67,9 @@ fn put(c: *Controls, ci: u32, x: f32) Error!bool {
 
 pub fn writeText(c: *Controls, ci: u32) Error!void {
     const v = c.list.items[ci].value;
-    var buf: [48]u8 = undefined;
-    const s = std.fmt.bufPrint(&buf, "{d:.[1]}", .{ v.value, @as(usize, v.decimals) }) catch return;
+    // The widest f32 is 39 digits; with a sign, a point and at most 9 decimals this always fits.
+    var buf: [64]u8 = undefined;
+    const s = std.fmt.bufPrint(&buf, "{d:.[1]}", .{ v.value, @as(usize, v.decimals) }) catch unreachable;
     try c.screen.node(v.text).set(.text, .{ .literal = s });
 }
 
@@ -98,6 +99,7 @@ pub fn valueOf(c: *const Controls, id: Id) ?f32 {
 
 pub fn setDecimals(c: *Controls, id: Id, decimals: u8) Error!void {
     const ci = valueControl(c, id) orelse return error.UnknownNode;
+    if (decimals > 9) return error.InvalidValue;
     c.list.items[ci].value.decimals = decimals;
     if (c.list.items[ci].kind == .number_field) try writeText(c, ci);
 }
@@ -188,7 +190,8 @@ fn sliderTo(c: *Controls, ci: u32, p: f32, grab: f32, a: Axis) Error!bool {
     const v = &c.list.items[ci].value;
     if (a.travel <= 0) return put(c, ci, v.min);
     var t = std.math.clamp((p - grab - a.start) / a.travel, 0, 1);
-    if (a.vertical) t = 1 - t; // vertical sliders grow upwards
+    // Vertical sliders grow upwards; a mirrored horizontal one grows leftwards (its track start is on the right).
+    if (a.vertical or c.screen.view.rtl) t = 1 - t;
     return put(c, ci, v.min + t * (v.max - v.min));
 }
 
@@ -227,7 +230,9 @@ pub fn placeThumb(c: *Controls, ci: u32) Error!void {
     const th = rt.nodes[thumb].rect;
     const travel = @max(0, if (vertical) tr.h - th.h else tr.w - th.w);
     const t = if (v.max > v.min) (v.value - v.min) / (v.max - v.min) else 0;
-    try c.screen.node(v.thumb).setPositionOffset(if (vertical) .{ 0, (1 - t) * travel } else .{ t * travel, 0 });
+    // The layout mirrors the thumb's place, a position offset is not mirrored.
+    const run: f32 = if (c.screen.view.rtl) -travel else travel;
+    try c.screen.node(v.thumb).setPositionOffset(if (vertical) .{ 0, (1 - t) * travel } else .{ t * run, 0 });
 }
 
 /// Arrow keys, Home and End. A slider takes all four arrows, a number field Up and Down.
@@ -292,6 +297,8 @@ pub const List = struct {
     row_h: f32 = 0,
     /// Rows kept above and below the viewport.
     margin: u32 = 2,
+    /// Bytes reserved for each row's `Label`.
+    label_bytes: usize = default_label_bytes,
     /// The selected row, or the active one of a multi selection.
     cursor: ?u32 = null,
     anchor: u32 = 0,
@@ -334,13 +341,25 @@ fn clearRows(c: *Controls, ci: u32) void {
     l.rows = &.{};
 }
 
+pub const RowsOptions = struct {
+    /// The viewport height in canvas pixels. Null reads the list's laid-out `Clip`, which must be shown or have a fixed
+    /// height (a hidden percent-sized list has no viewport yet: `setRows` then fails with `NotLaidOut`).
+    viewport: ?f32 = null,
+    /// Rows kept above and below the viewport.
+    margin: u32 = 2,
+    /// Bytes reserved for each row's `Label` (`setItems` grows it to its longest item).
+    label_bytes: usize = default_label_bytes,
+};
+
 /// Creates the pool of row items of `component` under the list's `Inner`: enough for the viewport plus a margin, one
 /// fixed height (the row component's own). Allocates; call it again after the viewport grew. Rows are positioned with
 /// `setPositionOffset`, so the `Inner` of a list is a free container (not a column).
-pub fn setRows(c: *Controls, id: Id, component: []const u8) Error!void {
+pub fn setRows(c: *Controls, id: Id, component: []const u8, o: RowsOptions) Error!void {
     const ci = listControl(c, id) orelse return error.UnknownNode;
     const rt = &c.screen.runtime;
     _ = try ui.layout.ensure(rt, c.screen.view);
+    const view = o.viewport orelse clipHeight(c, ci);
+    if (!(view > 0 and std.math.isFinite(view))) return error.NotLaidOut;
     clearRows(c, ci);
     const inner = c.list.items[ci].inner;
     const probe = try c.screen.addItem(inner, component);
@@ -348,8 +367,11 @@ pub fn setRows(c: *Controls, id: Id, component: []const u8) Error!void {
     _ = try ui.layout.ensure(rt, c.screen.view);
     const row_h = heightOf(rt, rt.slot(probe).?);
     if (!(row_h > 0)) return error.InvalidValue;
-    const margin = c.list.items[ci].list.margin;
-    const n: usize = @as(usize, @intFromFloat(@ceil(clipHeight(c, ci) / row_h))) + 1 + 2 * margin;
+    const n: usize = @as(usize, @intFromFloat(@ceil(view / row_h))) + 1 + 2 * @as(usize, o.margin);
+    var label_len = o.label_bytes;
+    if (c.list.items[ci].list.items) |items| for (items) |item| {
+        label_len = @max(label_len, item.len);
+    };
     try rt.reserve(component, n);
     const rows = try c.gpa.alloc(Row, n);
     errdefer c.gpa.free(rows);
@@ -361,7 +383,7 @@ pub fn setRows(c: *Controls, id: Id, component: []const u8) Error!void {
         try c.screen.node(r.id).set(.visible, false);
         const label = Controls.findNamed(rt, rt.slot(r.id).?, "Label", "Label");
         r.label = if (label) |l| rt.publicId(l) else null;
-        if (label) |l| if (rt.nodes[l].p.text != null) try c.screen.node(rt.publicId(l)).reserveText(label_bytes, null);
+        if (label) |l| if (rt.nodes[l].p.text != null) try c.screen.node(rt.publicId(l)).reserveText(label_len, null);
     }
     // Grow the state scratch buffers now: selecting a row state later must not allocate.
     for ([_][]const u8{ "normal", "selected", "highlighted" }) |name| rt.checkState(probe, "list_row", name) catch |err| switch (err) {
@@ -371,6 +393,8 @@ pub fn setRows(c: *Controls, id: Id, component: []const u8) Error!void {
     const l = &c.list.items[ci].list;
     l.rows = rows;
     l.row_h = row_h;
+    l.margin = o.margin;
+    l.label_bytes = label_len;
     try applyHeight(c, ci);
     try c.finish();
 }
@@ -386,6 +410,7 @@ pub fn setCount(c: *Controls, id: Id, n: u32) Error!void {
     const l = &c.list.items[ci].list;
     if (l.multi) try resizeBits(c, l, n);
     l.count = n;
+    l.anchor = @min(l.anchor, n -| 1);
     if (l.cursor) |cur| if (cur >= n) {
         l.cursor = null;
     };
@@ -411,7 +436,14 @@ fn resizeBits(c: *Controls, l: *List, n: u32) Error!void {
 /// A list of plain strings: sets the count and fills each row's `Label` itself. The slice must outlive the list.
 pub fn setItems(c: *Controls, id: Id, items: []const []const u8) Error!void {
     const ci = listControl(c, id) orelse return error.UnknownNode;
-    c.list.items[ci].list.items = items;
+    var longest: usize = 0;
+    for (items) |item| longest = @max(longest, item.len);
+    const l = &c.list.items[ci].list;
+    if (longest > l.label_bytes) {
+        for (l.rows) |r| if (r.label) |label| try c.screen.node(label).reserveText(longest, null);
+        l.label_bytes = longest;
+    }
+    l.items = items;
     try setCount(c, id, @intCast(items.len));
 }
 
@@ -469,7 +501,8 @@ pub fn selectRow(c: *Controls, ci: u32, index: u32, how: How) void {
         .range => {
             @memset(l.bits, 0);
             var i = @min(l.anchor, index);
-            while (i <= @max(l.anchor, index)) : (i += 1) setBit(l, i);
+            const hi = @min(@max(l.anchor, index), l.count - 1);
+            while (i <= hi) : (i += 1) setBit(l, i);
         },
     }
     l.cursor = index;
@@ -650,7 +683,7 @@ pub fn clickRow(c: *Controls, ci: u32, x: f32, y: f32) Error!void {
 
 fn pick(c: *Controls, ci: u32, index: u32) Error!void {
     const ctl = &c.list.items[ci];
-    if (ctl.list.owner) |dropdown| return pickDropdown(c, dropdown, index);
+    if (ctl.list.owner) |dropdown| if (dropdownControl(c, dropdown) != null) return pickDropdown(c, dropdown, index);
     c.emit(.{ .kind = .clicked, .node = ctl.id, .index = index });
 }
 
@@ -658,7 +691,15 @@ fn pick(c: *Controls, ci: u32, index: u32) Error!void {
 
 pub const max_popups = 4;
 
-pub const Popup = struct { node: Id, dismiss: bool, prev_focus: ?Id };
+pub const Popup = struct {
+    node: Id,
+    dismiss: bool,
+    /// What had the focus when the popup opened.
+    prev_focus: ?Id,
+    /// What the popup focused on opening, and whether it dropped the focus because it had nothing to focus.
+    focus_to: ?Id = null,
+    blurred: bool = false,
+};
 
 pub const PopupOptions = struct {
     /// The popup opens below this node, above it when there is no room below, and stays on screen.
@@ -719,15 +760,25 @@ pub fn closePopup(c: *Controls, node: Id) Error!void {
     if (popupIndex(c, node)) |i| try closeFrom(c, i);
 }
 
-/// Closes popup `i` and the ones above it, raising `popup_closed` for each, and gives the focus back.
+/// Closes popup `i` and the ones above it, raising `popup_closed` for each, and gives the focus back when it was in
+/// them (or they had taken it): a control focused meanwhile elsewhere keeps it.
 fn closeFrom(c: *Controls, i: usize) Error!void {
+    const rt = &c.screen.runtime;
     const restore = c.popups[i].prev_focus;
+    const current = c.focused();
+    var owns = false;
+    for (c.popups[i..c.popup_len]) |p| {
+        if (current) |f| {
+            if (Controls.isWithin(rt, f, p.node) or p.focus_to == f) owns = true;
+        } else if (p.blurred) owns = true;
+    }
     while (c.popup_len > i) {
         c.popup_len -= 1;
         const p = c.popups[c.popup_len];
         if (c.screen.runtime.slot(p.node) != null) try c.screen.node(p.node).set(.visible, false);
         c.emit(.{ .kind = .popup_closed, .node = p.node });
     }
+    if (!owns) return;
     if (restore) |r| if (try c.focus(r)) return;
     try c.blur();
 }
@@ -736,6 +787,7 @@ pub fn openPopup(c: *Controls, node: Id, o: PopupOptions) Error!void {
     const rt = &c.screen.runtime;
     const index = rt.slot(node) orelse return error.UnknownNode;
     if (isOpen(c, node)) return;
+    try checkRootChild(c, node);
     if (c.popup_len == max_popups) return error.OutOfMemory;
     const handle = c.screen.node(node);
     if (o.match_width) if (o.anchor) |a| try handle.set(.w, .{ .px = (try c.screen.read(a)).rect.w });
@@ -747,7 +799,23 @@ pub fn openPopup(c: *Controls, node: Id, o: PopupOptions) Error!void {
     c.popups[c.popup_len] = .{ .node = node, .dismiss = o.dismiss_outside, .prev_focus = c.focused() };
     c.popup_len += 1;
     const target = o.focus orelse firstFocusable(c, index);
-    if (target) |t| _ = try c.focus(t);
+    const took = if (target) |t| try c.focus(t) else false;
+    const entry = &c.popups[c.popup_len - 1];
+    entry.focus_to = if (took) target else null;
+    // A modal popup with nothing to focus still takes the keys: Enter must not click what is underneath.
+    if (!took and o.dismiss_outside) {
+        try c.blur();
+        entry.blurred = true;
+    }
+}
+
+/// Popup and tooltip nodes are direct children of the screen root, after everything else. The root is the one node a
+/// host hit policy lets search outside its own rectangle, and no container sits between a popup and the screen to
+/// swallow input.
+fn checkRootChild(c: *const Controls, node: Id) Error!void {
+    const rt = &c.screen.runtime;
+    const index = rt.slot(node) orelse return error.UnknownNode;
+    if (rt.nodes[index].parent != 0) return error.InvalidValue;
 }
 
 fn firstFocusable(c: *Controls, root: Index) ?Id {
@@ -760,20 +828,29 @@ fn firstFocusable(c: *Controls, root: Index) ?Id {
     return null;
 }
 
+/// The part of the canvas the player sees (the view's pixels less the safe-area insets), in canvas pixels: it follows
+/// zoom and letterboxing.
+fn visibleCanvas(c: *const Controls) [4]f32 {
+    const rt = &c.screen.runtime;
+    const v = c.screen.view;
+    const lo = ui.layout.deviceToCanvas(rt, .{ v.safe[0], v.safe[1] });
+    const hi = ui.layout.deviceToCanvas(rt, .{ v.pixels[0] - v.safe[2], v.pixels[1] - v.safe[3] });
+    return .{ lo[0], lo[1], hi[0], hi[1] };
+}
+
 /// Puts `node` below the rectangle (x, y, h), above it when it does not fit below, and keeps it on screen. The node
-/// is placed by `x` and `y` offsets, so its parent must be a free container (the overlay root).
+/// is placed by `x` and `y` offsets from its parent, the screen root.
 fn place(c: *Controls, node: Id, ax: f32, ay: f32, ah: f32) Error!void {
     const rt = &c.screen.runtime;
     const size = (try c.screen.read(node)).rect;
     const parent = rt.nodes[rt.slot(node).?].parent orelse return;
     const origin = (try c.screen.read(rt.publicId(parent))).rect;
-    const w = rt.reference[0];
-    const h = rt.reference[1];
+    const area = visibleCanvas(c);
     var y = ay + ah;
-    if (y + size.h > h and ay - size.h >= 0) y = ay - size.h;
+    if (y + size.h > area[3] and ay - size.h >= area[1]) y = ay - size.h;
     const handle = c.screen.node(node);
-    try handle.set(.x, std.math.clamp(ax, 0, @max(0, w - size.w)) - origin.x);
-    try handle.set(.y, std.math.clamp(y, 0, @max(0, h - size.h)) - origin.y);
+    try handle.set(.x, std.math.clamp(ax, area[0], @max(area[0], area[2] - size.w)) - origin.x);
+    try handle.set(.y, std.math.clamp(y, area[1], @max(area[1], area[3] - size.h)) - origin.y);
 }
 
 // ── dropdown ─────────────────────────────────────────────────────────────────────────────────
@@ -796,6 +873,7 @@ pub fn setDropdown(c: *Controls, id: Id, popup: Id, items: []const []const u8) E
     const di = dropdownControl(c, id) orelse return error.UnknownNode;
     const rt = &c.screen.runtime;
     const root = rt.slot(popup) orelse return error.UnknownNode;
+    try checkRootChild(c, popup);
     var found: ?u32 = null;
     var i = Controls.nextInSubtree(rt, root, root);
     while (i) |index| : (i = Controls.nextInSubtree(rt, root, index)) {
@@ -808,9 +886,13 @@ pub fn setDropdown(c: *Controls, id: Id, popup: Id, items: []const []const u8) E
     const lci = found orelse return error.MissingParts;
     const list_id = c.list.items[lci].id;
     const label = Controls.findNamed(rt, rt.slot(id).?, "Label", "Label");
-    if (label) |l| if (rt.nodes[l].p.text != null) try c.screen.node(rt.publicId(l)).reserveText(label_bytes, null);
+    var longest: usize = default_label_bytes;
+    for (items) |item| longest = @max(longest, item.len);
+    if (label) |l| if (rt.nodes[l].p.text != null) try c.screen.node(rt.publicId(l)).reserveText(longest, null);
     const d = &c.list.items[di].dropdown;
-    d.* = .{ .popup = popup, .list = list_id, .label = if (label) |l| rt.publicId(l) else null };
+    // A selection carried over a hot reload stays when it still exists.
+    const keep: ?u32 = if (d.selected) |sel| (if (sel < items.len) sel else null) else null;
+    d.* = .{ .popup = popup, .list = list_id, .label = if (label) |l| rt.publicId(l) else null, .selected = keep };
     c.list.items[lci].list.owner = id;
     try setItems(c, list_id, items);
     try writeLabel(c, di);
@@ -865,6 +947,8 @@ pub const Tip = struct {
     /// The control the pointer rests on, when it has tooltip text.
     ctl: ?u32 = null,
     state: TipState = .idle,
+    /// Bytes reserved for the tooltip text (`Config.tooltip_bytes`); longer text is cut.
+    capacity: usize = 0,
     t: f32 = 0,
     /// Pointer, drawable pixels.
     pos: [2]f32 = .{ 0, 0 },
@@ -874,11 +958,12 @@ pub const Tip = struct {
 pub fn setTooltipNode(c: *Controls, node: Id) Error!void {
     const rt = &c.screen.runtime;
     const index = rt.slot(node) orelse return error.UnknownNode;
+    try checkRootChild(c, node);
     const label = Controls.findNamed(rt, index, "Label", "Label") orelse index;
     if (rt.nodes[label].p.text == null) return error.MissingParts;
-    try c.screen.node(rt.publicId(label)).reserveText(128, null);
+    try c.screen.node(rt.publicId(label)).reserveText(c.cfg.tooltip_bytes, null);
     try c.screen.node(node).set(.visible, false);
-    c.tip = .{ .node = node, .label = rt.publicId(label) };
+    c.tip = .{ .node = node, .label = rt.publicId(label), .capacity = c.cfg.tooltip_bytes };
 }
 
 pub fn hideTip(c: *Controls) Error!void {
@@ -897,6 +982,14 @@ pub fn tipHover(c: *Controls, ci: ?u32, x: f32, y: f32) Error!void {
     c.tip.state = if (want != null) .waiting else .idle;
 }
 
+/// `text` cut to `cap` bytes on a character boundary.
+fn clip(text: []const u8, cap: usize) []const u8 {
+    if (text.len <= cap) return text;
+    var n = cap;
+    while (n > 0 and text[n] & 0xC0 == 0x80) n -= 1;
+    return text[0..n];
+}
+
 /// A press hides the tooltip and keeps it hidden until the pointer moves to another control.
 pub fn tipPress(c: *Controls) Error!void {
     const was = c.tip.state;
@@ -910,7 +1003,7 @@ pub fn tipStep(c: *Controls, dt: f32) Error!void {
     if (c.tip.t < c.cfg.tooltip_delay) return;
     const ci = c.tip.ctl orelse return;
     const node = c.tip.node.?;
-    try c.screen.node(c.tip.label.?).set(.text, .{ .literal = c.list.items[ci].tooltip });
+    try c.screen.node(c.tip.label.?).set(.text, .{ .literal = clip(c.list.items[ci].tooltip, c.tip.capacity) });
     try c.screen.node(node).set(.visible, true);
     const p = ui.layout.deviceToCanvas(&c.screen.runtime, c.tip.pos);
     // Below the cursor; above it when there is no room.

@@ -268,7 +268,7 @@ test "list view: 10,000 rows keep a small pool, scrolling recycles it and the se
     const list = rig.id("Items");
     const rt = &rig.screen.runtime;
     try t.expectEqual(@as(?kit.controls.Kind, .list_view), c.kindOf(list));
-    try c.setRows(list, "LRow");
+    try c.setRows(list, "LRow", .{});
     try c.setCount(list, 10_000);
     try fill(&rig, list);
     var rows: usize = 0;
@@ -354,7 +354,7 @@ test "list view: multi selection with Ctrl, Shift and Shift+arrows" {
     defer rig.deinit();
     const c = &rig.c;
     const list = rig.id("Items");
-    try c.setRows(list, "LRow");
+    try c.setRows(list, "LRow", .{});
     try c.setMultiSelect(list, true);
     try c.setCount(list, 100);
     try fill(&rig, list);
@@ -388,10 +388,10 @@ test "dropdown: opens next to its button, picks by click or keys, closes on Esca
     const c = &rig.c;
     const rt = &rig.screen.runtime;
     const dd = rig.id("DD");
-    const drop = rig.id("Overlay/Drop");
-    const list = rig.id("Overlay/Drop/List");
+    const drop = rig.id("Drop");
+    const list = rig.id("Drop/List");
     const items = [_][]const u8{ "Alpha", "Beta", "Gamma", "Delta", "Epsilon", "Zeta", "Eta", "Theta", "Iota", "Kappa" };
-    try c.setRows(list, "LRow");
+    try c.setRows(list, "LRow", .{});
     try c.setDropdown(dd, drop, &items);
     try t.expectEqual(@as(?u32, null), c.dropdownSelected(dd));
     try t.expect(!rt.readNode(drop).?.p.visible);
@@ -400,7 +400,7 @@ test "dropdown: opens next to its button, picks by click or keys, closes on Esca
     const opened = drain(c);
     try t.expectEqual(@as(u32, 1), opened.clicked);
     try t.expect(c.isPopupOpen(drop) and rt.readNode(drop).?.p.visible);
-    const place = try rect(&rig, "Overlay/Drop");
+    const place = try rect(&rig, "Drop");
     try t.expectEqual(@as(f32, 10), place.x);
     try t.expectEqual(@as(f32, 160), place.y);
     try t.expectEqual(list, c.focused().?);
@@ -453,16 +453,16 @@ test "dropdown: opens next to its button, picks by click or keys, closes on Esca
 
     // No room below the second dropdown: the popup opens above it, and stays on screen.
     const dd2 = rig.id("DD2");
-    try c.setRows(rig.id("Overlay/Drop2/List"), "LRow");
-    try c.setDropdown(dd2, rig.id("Overlay/Drop2"), &items);
+    try c.setRows(rig.id("Drop2/List"), "LRow", .{});
+    try c.setDropdown(dd2, rig.id("Drop2"), &items);
     try rig.click(60, 575);
-    const flipped = try rect(&rig, "Overlay/Drop2");
+    const flipped = try rect(&rig, "Drop2");
     try t.expectEqual(@as(f32, 470), flipped.y);
     try t.expectEqual(@as(f32, 10), flipped.x);
     try c.setDropdownSelected(dd2, 9);
     try t.expectEqual(@as(?u32, 9), drain(c).selected);
     try t.expectEqualStrings("Kappa", text(&rig, rig.id("DD2/Label")));
-    try c.closePopup(rig.id("Overlay/Drop2"));
+    try c.closePopup(rig.id("Drop2"));
     try t.expectEqual(@as(u32, 1), drain(c).closed);
 }
 
@@ -472,7 +472,7 @@ test "tooltip: shows after the hover delay near the pointer, hides on press and 
     defer rig.deinit();
     const c = &rig.c;
     const rt = &rig.screen.runtime;
-    const tip = rig.id("Overlay/Tip");
+    const tip = rig.id("Tip");
     try c.setTooltipNode(tip);
     c.setTooltip(rig.id("Hint"), "Hint text");
     c.setTooltip(rig.id("DD2"), "Below");
@@ -481,8 +481,8 @@ test "tooltip: shows after the hover delay near the pointer, hides on press and 
     try t.expect(!rt.readNode(tip).?.p.visible);
     try c.step(0.3);
     try t.expect(rt.readNode(tip).?.p.visible);
-    try t.expectEqualStrings("Hint text", text(&rig, rig.id("Overlay/Tip/Label")));
-    const at = try rect(&rig, "Overlay/Tip");
+    try t.expectEqualStrings("Hint text", text(&rig, rig.id("Tip/Label")));
+    const at = try rect(&rig, "Tip");
     try t.expectEqual(@as(f32, 160), at.x);
     try t.expectEqual(@as(f32, 125), at.y);
 
@@ -502,9 +502,9 @@ test "tooltip: shows after the hover delay near the pointer, hides on press and 
 
     try c.hover(60, 575);
     try c.step(0.6);
-    const edge = try rect(&rig, "Overlay/Tip");
+    const edge = try rect(&rig, "Tip");
     try t.expectEqual(@as(f32, 555), edge.y); // no room below the pointer
-    try t.expectEqualStrings("Below", text(&rig, rig.id("Overlay/Tip/Label")));
+    try t.expectEqualStrings("Below", text(&rig, rig.id("Tip/Label")));
     try c.hover(130, 185); // a control without tooltip text
     try t.expect(!rt.readNode(tip).?.p.visible);
 
@@ -593,11 +593,11 @@ test "no allocation in slider, number field, list, popup and tooltip paths once 
     try c.setRange(rig.id("Slider"), 0, 100, 1);
     try c.setRange(rig.id("Num"), 0, 10, 1);
     try c.setRange(rig.id("VSlider"), 0, 100, 0);
-    try c.setRows(list, "LRow");
+    try c.setRows(list, "LRow", .{});
     try c.setCount(list, 10_000);
-    try c.setRows(rig.id("Overlay/Drop/List"), "LRow");
-    try c.setDropdown(rig.id("DD"), rig.id("Overlay/Drop"), &items);
-    try c.setTooltipNode(rig.id("Overlay/Tip"));
+    try c.setRows(rig.id("Drop/List"), "LRow", .{});
+    try c.setDropdown(rig.id("DD"), rig.id("Drop"), &items);
+    try c.setTooltipNode(rig.id("Tip"));
     c.setTooltip(rig.id("Hint"), "Hint text");
     c.setTooltip(rig.id("DD2"), "Below");
     try c.setEnabled(rig.id("Under"), false);
@@ -618,7 +618,7 @@ test "list view: scrolling the whole list of 10,000 rows allocates nothing once 
     defer rig.deinit();
     const c = &rig.c;
     const list = rig.id("Items");
-    try c.setRows(list, "LRow");
+    try c.setRows(list, "LRow", .{});
     try c.setCount(list, 10_000);
     var pass: usize = 0;
     var before: usize = 0;
@@ -651,18 +651,279 @@ test "rebind carries values and tooltips, and closes popups" {
     defer rig.deinit();
     const c = &rig.c;
     const items = [_][]const u8{ "Alpha", "Beta" };
-    try c.setRows(rig.id("Overlay/Drop/List"), "LRow");
-    try c.setDropdown(rig.id("DD"), rig.id("Overlay/Drop"), &items);
+    try c.setRows(rig.id("Drop/List"), "LRow", .{});
+    try c.setDropdown(rig.id("DD"), rig.id("Drop"), &items);
     try c.setRange(rig.id("Slider"), 0, 10, 0.5);
     try c.setValue(rig.id("Slider"), 4);
     try c.setRange(rig.id("Num"), 0, 10, 1);
     try c.setValue(rig.id("Num"), 7);
     c.setTooltip(rig.id("Hint"), "kept");
-    try c.openPopup(rig.id("Overlay/Drop"), .{ .anchor = rig.id("DD") });
+    try c.openPopup(rig.id("Drop"), .{ .anchor = rig.id("DD") });
     try c.rebind();
-    try t.expect(!c.isPopupOpen(rig.id("Overlay/Drop")));
+    try t.expect(!c.isPopupOpen(rig.id("Drop")));
     try t.expectEqual(@as(?f32, 4), c.value(rig.id("Slider")));
     try t.expectEqual(@as(?f32, 7), c.value(rig.id("Num")));
     try t.expectEqualStrings("7", text(&rig, rig.id("Num/Value")));
     try t.expectEqual(@as(f32, 10 + 0.4 * 180), (try rect(&rig, "Slider/Track/Thumb")).x);
+}
+
+const Skip = struct {
+    skip: ui.host.Id = std.math.maxInt(ui.host.Id),
+    fn accepts(ptr: *anyopaque, id: ui.host.Id) bool {
+        const self: *Skip = @ptrCast(@alignCast(ptr));
+        return id != self.skip;
+    }
+    fn expose(_: *anyopaque, _: ui.host.Id) bool {
+        return true;
+    }
+};
+
+const items10 = [_][]const u8{ "Alpha", "Beta", "Gamma", "Delta", "Epsilon", "Zeta", "Eta", "Theta", "Iota", "Kappa" };
+
+test "multi selection: shrinking the count does not leave a stale anchor" {
+    var rig: Rig = undefined;
+    try widgetsRig(&rig, t.allocator, .{});
+    defer rig.deinit();
+    const c = &rig.c;
+    const list = rig.id("Items");
+    try c.setRows(list, "LRow", .{});
+    try c.setMultiSelect(list, true);
+    try c.setCount(list, 1000);
+    try c.select(list, 900);
+    try c.setCount(list, 10);
+    try t.expect(try c.focus(list));
+    try t.expect(try c.key(.down, .{ .shift = true })); // a range from the clamped anchor, inside the list
+    try t.expect(c.selectedCount(list) <= 10);
+    try c.setCount(list, 0);
+    try c.setCount(list, 3);
+    try c.select(list, 2);
+    try t.expect(try c.key(.up, .{ .shift = true }));
+    try t.expectEqual(@as(u32, 2), c.selectedCount(list));
+}
+
+test "popups work under a host hit policy and a press outside still closes" {
+    var pass: Skip = .{};
+    var rig: Rig = undefined;
+    try rig.initScreen(t.allocator, .{ .hit_policy = .{ .ptr = &pass, .accepts = Skip.accepts, .expose_children = Skip.expose } }, .{ 240, 600 }, "Widgets");
+    defer rig.deinit();
+    const c = &rig.c;
+    const dd = rig.id("DD");
+    const drop = rig.id("Drop");
+    try c.setRows(rig.id("Drop/List"), "LRow", .{});
+    try c.setDropdown(dd, drop, &items10);
+    try rig.click(60, 145);
+    try t.expect(c.isPopupOpen(drop));
+    _ = drain(c);
+    try rig.click(60, 235);
+    try t.expectEqual(@as(?u32, 2), drain(c).selected);
+    try t.expect(!c.isPopupOpen(drop));
+    try t.expectEqual(@as(?u32, 2), c.dropdownSelected(dd));
+    try rig.click(60, 145);
+    _ = drain(c);
+    try rig.click(160, 105);
+    try t.expectEqual(@as(u32, 1), drain(c).closed);
+}
+
+test "popups and the tooltip must be direct children of the root" {
+    var rig: Rig = undefined;
+    try widgetsRig(&rig, t.allocator, .{});
+    defer rig.deinit();
+    const c = &rig.c;
+    try t.expectError(error.InvalidValue, c.openPopup(rig.id("Drop/List"), .{ .at = .{ 0, 0 } }));
+    try t.expectError(error.InvalidValue, c.setTooltipNode(rig.id("Drop/List")));
+    try t.expectError(error.InvalidValue, c.setDropdown(rig.id("DD"), rig.id("Drop/List"), &items10));
+}
+
+test "forget of a dropdown closes its open popup and frees its list for plain clicks" {
+    var rig: Rig = undefined;
+    try widgetsRig(&rig, t.allocator, .{});
+    defer rig.deinit();
+    const c = &rig.c;
+    const dd = rig.id("DD");
+    const drop = rig.id("Drop");
+    try c.setRows(rig.id("Drop/List"), "LRow", .{});
+    try c.setDropdown(dd, drop, &items10);
+    try rig.click(60, 145);
+    _ = drain(c);
+    try t.expect(c.isPopupOpen(drop));
+    try c.forget(dd);
+    const seen = drain(c);
+    try t.expectEqual(@as(u32, 1), seen.closed);
+    try t.expect(!c.isPopupOpen(drop) and !rig.screen.runtime.readNode(drop).?.p.visible);
+    // The popup list still works as a plain list: a click is a `clicked`, not a pick of a dead dropdown.
+    try c.openPopup(drop, .{ .at = .{ 10, 160 } });
+    _ = drain(c);
+    try rig.click(60, 235);
+    const click = drain(c);
+    try t.expectEqual(@as(u32, 1), click.clicked);
+    try t.expect(c.isPopupOpen(drop));
+}
+
+test "closing a popup keeps a focus that moved elsewhere; a modal popup with nothing to focus takes the keys" {
+    var rig: Rig = undefined;
+    try widgetsRig(&rig, t.allocator, .{});
+    defer rig.deinit();
+    const c = &rig.c;
+    const tip = rig.id("Tip");
+    try c.openPopup(tip, .{ .at = .{ 0, 400 }, .dismiss_outside = false });
+    try t.expect(try c.focus(rig.id("Slider")));
+    try c.closePopup(tip);
+    try t.expectEqual(rig.id("Slider"), c.focused().?);
+
+    try t.expect(try c.focus(rig.id("Hint")));
+    _ = drain(c);
+    try c.openPopup(tip, .{ .at = .{ 0, 400 } });
+    try t.expect(c.focused() == null);
+    try t.expect(!try c.key(.enter, .{}));
+    try t.expectEqual(@as(u32, 0), drain(c).clicked);
+    try c.closePopup(tip);
+    try t.expectEqual(rig.id("Hint"), c.focused().?);
+}
+
+test "a pointer press focuses without scrolling; keyboard and programmatic focus scroll" {
+    var rig: Rig = undefined;
+    try widgetsRig(&rig, t.allocator, .{});
+    defer rig.deinit();
+    const c = &rig.c;
+    const ns = rig.id("NS");
+    try c.scrollTo(ns, 0, 15);
+    try rig.click(170, 305); // the visible strip of the first field
+    try t.expectEqual(@as(f32, 15), c.scrollOffset(ns).?[1]);
+    try t.expectEqual(rig.id("NS/Clip/Inner/N1"), c.focused().?);
+    try t.expect(try c.focus(rig.id("NS/Clip/Inner/N1")));
+    try t.expectEqual(@as(f32, 0), c.scrollOffset(ns).?[1]);
+}
+
+test "a number field inside a scroll view: a vertical drag scrolls, a horizontal one scrubs" {
+    var rig: Rig = undefined;
+    try widgetsRig(&rig, t.allocator, .{});
+    defer rig.deinit();
+    const c = &rig.c;
+    const ns = rig.id("NS");
+    const n1 = rig.id("NS/Clip/Inner/N1");
+    try c.setRange(n1, 0, 100, 1);
+    try c.pointerDown(1, 170, 315);
+    try c.pointerMove(1, 172, 295);
+    try c.pointerUp(1, 172, 295);
+    try t.expectApproxEqAbs(@as(f32, 20), c.scrollOffset(ns).?[1], 0.01);
+    try t.expectEqual(@as(f32, 0), c.value(n1).?);
+    try c.scrollTo(ns, 0, 0);
+    try c.pointerDown(1, 150, 315);
+    try c.pointerMove(1, 190, 318);
+    try c.pointerUp(1, 190, 318);
+    try t.expectEqual(@as(f32, 5), c.value(n1).?);
+    try t.expectEqual(@as(f32, 0), c.scrollOffset(ns).?[1]);
+}
+
+test "setRows needs a viewport: a hidden percent-sized list fails unless one is given" {
+    var rig: Rig = undefined;
+    try widgetsRig(&rig, t.allocator, .{});
+    defer rig.deinit();
+    const c = &rig.c;
+    const hidden = rig.id("Hidden");
+    try t.expectError(error.NotLaidOut, c.setRows(hidden, "LRow", .{}));
+    try c.setRows(hidden, "LRow", .{ .viewport = 90 });
+    try c.setCount(hidden, 100);
+    try c.setRows(rig.id("Items"), "LRow", .{ .margin = 0 }); // a shown list reads its own viewport
+    const inner = rig.screen.runtime.slot(rig.id("Items/Clip/Inner")).?;
+    var rows: usize = 0;
+    var child = rig.screen.runtime.nodes[inner].first;
+    while (child) |i| : (child = rig.screen.runtime.nodes[i].next) rows += 1;
+    try t.expectEqual(@as(usize, 4), rows);
+}
+
+test "popups stay inside the visible canvas: zoom and safe areas" {
+    var rig: Rig = undefined;
+    try widgetsRig(&rig, t.allocator, .{});
+    defer rig.deinit();
+    const c = &rig.c;
+    const drop = rig.id("Drop");
+    rig.screen.setSafeArea(.{ 0, 40, 0, 60 });
+    try c.openPopup(drop, .{ .at = .{ 10, 470 } });
+    var r = (try rig.screen.read(drop)).rect;
+    try t.expectEqual(@as(f32, 380), r.y); // 470 + 90 would end below the safe area at 540: above the point instead
+    try c.closePopup(drop);
+    rig.screen.setSafeArea(.{ 0, 0, 0, 0 });
+    rig.screen.setZoom(2); // the player sees 120 x 300 canvas pixels
+    try c.openPopup(drop, .{ .at = .{ 100, 280 } });
+    r = (try rig.screen.read(drop)).rect;
+    try t.expectEqual(@as(f32, 20), r.x);
+    try t.expectEqual(@as(f32, 190), r.y);
+}
+
+test "decimals are bounded and long items and tooltips keep their reservations" {
+    var counter = std.testing.FailingAllocator.init(t.allocator, .{});
+    var rig: Rig = undefined;
+    try widgetsRig(&rig, counter.allocator(), .{ .device = .mouse, .tooltip_bytes = 16 });
+    defer rig.deinit();
+    const c = &rig.c;
+    const n = rig.id("Num");
+    try t.expectError(error.InvalidValue, c.setDecimals(n, 10));
+    try c.setRange(n, -3.4e38, 3.4e38, 0);
+    try c.setDecimals(n, 9);
+    try c.setValue(n, -3.4e38);
+    try t.expect(text(&rig, rig.id("Num/Value")).len > 40);
+
+    var long: [100]u8 = undefined;
+    @memset(&long, 'x');
+    const items = [_][]const u8{ "short", &long, "short", &long, "short", &long, "short", &long, "short", &long, "short", &long };
+    const list = rig.id("Items");
+    try c.setRows(list, "LRow", .{});
+    try c.setItems(list, &items);
+    c.setTooltip(rig.id("Hint"), "a tooltip that is longer than sixteen bytes");
+    try c.setTooltipNode(rig.id("Tip"));
+    var pass: usize = 0;
+    var before: usize = 0;
+    while (pass < 2) : (pass += 1) {
+        if (pass == 1) before = counter.alloc_index;
+        try c.scrollToIndex(list, 11);
+        try c.scrollToIndex(list, 0);
+        try c.hover(160, 105);
+        try c.step(0.6);
+        try c.hoverLeave();
+    }
+    try t.expectEqual(before, counter.alloc_index);
+    try c.hover(160, 105);
+    try c.step(0.6);
+    try t.expect(text(&rig, rig.id("Tip/Label")).len <= 16);
+    try t.expectEqualStrings(&long, text(&rig, rig.screen.runtime.findFrom(c.rowNode(list, 1).?, "Label").?));
+}
+
+test "rebind carries the dropdown selection" {
+    var rig: Rig = undefined;
+    try widgetsRig(&rig, t.allocator, .{});
+    defer rig.deinit();
+    const c = &rig.c;
+    const dd = rig.id("DD");
+    try c.setRows(rig.id("Drop/List"), "LRow", .{});
+    try c.setDropdown(dd, rig.id("Drop"), &items10);
+    try c.setDropdownSelected(dd, 4);
+    try c.rebind();
+    try t.expectEqual(@as(?u32, 4), c.dropdownSelected(dd));
+    try c.setDropdown(dd, rig.id("Drop"), &items10); // the game re-links it: the selection stays
+    try t.expectEqual(@as(?u32, 4), c.dropdownSelected(dd));
+    try t.expectEqualStrings("Epsilon", text(&rig, rig.id("DD/Label")));
+}
+
+test "rtl: the slider thumb follows the mirrored track" {
+    var rig: Rig = undefined;
+    try widgetsRig(&rig, t.allocator, .{});
+    defer rig.deinit();
+    const c = &rig.c;
+    const s = rig.id("Slider");
+    try c.setRange(s, 0, 100, 1);
+    rig.screen.setLocale("ar", true, null);
+    try c.setValue(s, 0);
+    const at0 = (try rect(&rig, "Slider/Track/Thumb")).x;
+    try c.setValue(s, 100);
+    const at100 = (try rect(&rig, "Slider/Track/Thumb")).x;
+    // The slider is mirrored to 30..230: the minimum is at the track's start edge, on the right.
+    try t.expectEqual(@as(f32, 210), at0);
+    try t.expectEqual(@as(f32, 30), at100);
+    try c.pointerDown(1, 225, 20);
+    try c.pointerUp(1, 225, 20);
+    try t.expectEqual(@as(f32, 0), c.value(s).?);
+    try c.pointerDown(1, 35, 20);
+    try c.pointerUp(1, 35, 20);
+    try t.expectEqual(@as(f32, 100), c.value(s).?);
 }

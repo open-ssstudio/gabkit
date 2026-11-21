@@ -1,0 +1,28 @@
+.{
+    .kind = .component,
+    .name = "NumScroll",
+    .root = .{
+        .name = "NumScroll",
+        .size = .{ .w = 100, .h = 60 },
+        .children = .{
+            .{
+                .name = "Clip",
+                .size = .{ .w = 100, .h = 60 },
+                .clip = true,
+                .children = .{
+                    .{
+                        .name = "Inner",
+                        .size = .{ .w = 100, .h = .fit },
+                        .layout = .{ .column = .{} },
+                        .children = .{
+                            .{ .name = "N1", .instance = "Num" },
+                            .{ .name = "N2", .instance = "Num" },
+                            .{ .name = "N3", .instance = "Num" },
+                        },
+                    },
+                },
+            },
+        },
+    },
+    .behaviors = .{"scroll_view"},
+}

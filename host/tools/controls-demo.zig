@@ -122,24 +122,20 @@ const Demo = struct {
         d.quality = d.find("Widgets/Quality");
         d.hint = d.find("Widgets/Hint");
         d.big = d.find("Long/Big/List");
-        d.drop = d.find("Overlay/DropPanel");
-        d.drop_list = d.find("Overlay/DropPanel/List");
+        d.drop = d.find("DropPanel");
+        d.drop_list = d.find("DropPanel/List");
         try c.setRange(d.volume, 0, 100, 1);
         try c.setValue(d.volume, 35);
         try c.setRange(d.pan, -50, 50, 5);
         try c.setRange(d.count, 0, 100, 1);
         try c.setValue(d.count, 12);
-        // A list sizes its row pool from its laid-out viewport, which a hidden page or popup has not got yet.
-        try d.screen.node(d.find("Long")).set(.visible, true);
-        try c.setRows(d.big, "ListRow");
-        try d.screen.node(d.find("Long")).set(.visible, false);
+        // The pages and the popup are hidden, so the lists get their viewport heights explicitly.
+        try c.setRows(d.big, "ListRow", .{ .viewport = 300 });
         try c.setCount(d.big, big_rows);
-        try d.screen.node(d.drop).set(.visible, true);
-        try c.setRows(d.drop_list, "ListRow");
-        try d.screen.node(d.drop).set(.visible, false);
+        try c.setRows(d.drop_list, "ListRow", .{ .viewport = 150 });
         try c.setDropdown(d.quality, d.drop, &quality_items);
         try c.setDropdownSelected(d.quality, 2);
-        try c.setTooltipNode(d.find("Overlay/Tip"));
+        try c.setTooltipNode(d.find("Tip"));
         c.setTooltip(d.find("Button"), "A plain button");
         c.setTooltip(d.hint, "Tooltips show after a short delay");
         c.setTooltip(d.volume, "Volume, 0 to 100");
@@ -683,12 +679,12 @@ const Check = struct {
         const panel = d.drop;
         c.expect(std.mem.eql(u8, c.text("Widgets/Quality/Label"), "Medium"), "dropdown shows Medium", .{});
         try d.clickNode("Widgets/Quality");
-        c.expect(ctl.isPopupOpen(panel) and c.shown("Overlay/DropPanel"), "click opens the popup", .{});
+        c.expect(ctl.isPopupOpen(panel) and c.shown("DropPanel"), "click opens the popup", .{});
         const place = (try d.screen.read(panel)).rect;
         c.expect(place.x == 170 and place.y == 255 + 60 + 34, "popup below the dropdown at {d},{d}", .{ place.x, place.y });
         try d.click((try d.centreOf(ctl.rowNode(d.drop_list, 3).?))[0], (try d.centreOf(ctl.rowNode(d.drop_list, 3).?))[1]);
         c.expectStatus("Quality: High");
-        c.expect(!ctl.isPopupOpen(panel) and !c.shown("Overlay/DropPanel"), "a pick closes the popup", .{});
+        c.expect(!ctl.isPopupOpen(panel) and !c.shown("DropPanel"), "a pick closes the popup", .{});
         c.expect(std.mem.eql(u8, c.text("Widgets/Quality/Label"), "High") and ctl.dropdownSelected(d.quality) == 3, "dropdown shows High", .{});
         try d.clickNode("Widgets/Quality");
         try d.say("idle", .{});
@@ -707,13 +703,13 @@ const Check = struct {
         const hint = try d.centre("Widgets/Hint");
         try d.controls.hover(hint[0], hint[1]);
         try d.step(0.2);
-        c.expect(!c.shown("Overlay/Tip"), "no tooltip before the delay", .{});
+        c.expect(!c.shown("Tip"), "no tooltip before the delay", .{});
         try d.step(0.4);
-        c.expect(c.shown("Overlay/Tip") and std.mem.eql(u8, c.text("Overlay/Tip/Label"), "Tooltips show after a short delay"), "the tooltip shows", .{});
-        const tip = (try d.screen.read(d.find("Overlay/Tip"))).rect;
+        c.expect(c.shown("Tip") and std.mem.eql(u8, c.text("Tip/Label"), "Tooltips show after a short delay"), "the tooltip shows", .{});
+        const tip = (try d.screen.read(d.find("Tip"))).rect;
         c.expect(tip.x == hint[0] and tip.y == hint[1] + 20, "tooltip below the pointer at {d},{d}", .{ tip.x, tip.y });
         try d.down(hint[0], hint[1]);
-        c.expect(!c.shown("Overlay/Tip"), "a press hides the tooltip", .{});
+        c.expect(!c.shown("Tip"), "a press hides the tooltip", .{});
         try d.up(hint[0], hint[1]);
         try d.controls.hoverLeave();
     }

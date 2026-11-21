@@ -109,8 +109,8 @@ vendor or fork GabKit code into a game.
   Feed it `pointerDown/Move/Up/Cancel`, `hover` (mouse), `wheel`, `key` and `step`, drain `poll()`. Hover, wheel and
   cursor shapes need `.hover_and_wheel = true` in the host config. Recipe: `ui/src/controls/controls.zig` header and
   `host/tools/controls-demo.zig` (`cd host && zig build controls-demo -- --check | --shot out.png`). Also a slider, number
-  field, recycled `list_view` (10,000 rows, `setRows`/`setCount`/`pollRow`), popups with dropdown and tooltip (an
-  `Overlay` node last in the root); `setPointerMods` and `pageKey` carry the modifiers and PageUp/PageDown.
+  field, recycled `list_view` (10,000 rows, `setRows`/`setCount`/`pollRow`), popups with dropdown and tooltip (hidden
+  direct children of the root, last); `setPointerMods` and `pageKey` carry the modifiers and PageUp/PageDown.
 - **Hot reload** (Debug only, `-Dui-hot-reload`): load screens from the `.ui.zon` sources with `host.ui_reload.Reload`, edit,
   wait ~2 s, then `expect` or shoot the result; a failed bake keeps the old screen and logs `ui_reload:`. Re-do `reserve*`,
   runtime items and textures in the reload callback. Recipe: `docs/host.md` "UI hot reload"; contract: `docs/ui-stack.md`.

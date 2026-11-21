@@ -14,15 +14,12 @@
             .{ .name = "Under", .instance = "Btn", .overrides = .{ .x = 120, .y = 170 } },
             .{ .name = "Items", .instance = "LList", .overrides = .{ .x = 10, .y = 300 } },
             .{ .name = "DD2", .instance = "Dd", .overrides = .{ .x = 10, .y = 560 } },
-            .{
-                .name = "Overlay",
-                .size = .{ .w = 0, .h = 0 },
-                .children = .{
-                    .{ .name = "Drop", .instance = "Pop", .overrides = .{ .x = 0, .y = 0, .visible = false } },
-                    .{ .name = "Drop2", .instance = "Pop", .overrides = .{ .x = 0, .y = 0, .visible = false } },
-                    .{ .name = "Tip", .instance = "Tip", .overrides = .{ .x = 0, .y = 0, .visible = false } },
-                },
-            },
+            .{ .name = "Hidden", .instance = "PList", .overrides = .{ .x = 10, .y = 400, .visible = false } },
+            .{ .name = "NS", .instance = "NumScroll", .overrides = .{ .x = 120, .y = 300 } },
+            // Popups and the tooltip are the last children of the root: they draw and hit before everything.
+            .{ .name = "Drop", .instance = "Pop", .overrides = .{ .x = 0, .y = 0, .visible = false } },
+            .{ .name = "Drop2", .instance = "Pop", .overrides = .{ .x = 0, .y = 0, .visible = false } },
+            .{ .name = "Tip", .instance = "Tip", .overrides = .{ .x = 0, .y = 0, .visible = false } },
         },
     },
 }
