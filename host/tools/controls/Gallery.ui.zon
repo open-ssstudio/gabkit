@@ -27,8 +27,39 @@
             },
             .{ .name = "Tabs", .instance = "Tabs", .overrides = .{ .x = 10, .y = 150 } },
             .{ .name = "Field", .instance = "Fld", .overrides = .{ .x = 10, .y = 205 } },
+            // Page one: the scroll view of 50 rows and the draggable.
             .{ .name = "List", .instance = "List", .overrides = .{ .x = 10, .y = 255 } },
             .{ .name = "Track", .size = .{ .w = 220, .h = 300 }, .offset = .{ 250, 255 }, .sprite = .{ .tex = "white.png", .tint = "#1B1E26" }, .children = .{.{ .name = "Handle", .instance = "Handle", .overrides = .{ .x = 10, .y = 10 } }} },
+            // Page two: slider, number field, dropdown, tooltip.
+            .{
+                .name = "Widgets",
+                .size = .{ .w = 480, .h = 300 },
+                .offset = .{ 0, 255 },
+                .visible = false,
+                .children = .{
+                    .{ .name = "Volume", .instance = "Slider", .overrides = .{ .x = 10, .y = 10 } },
+                    .{ .name = "Pan", .instance = "VSlider", .overrides = .{ .x = 430, .y = 10 } },
+                    .{ .name = "Count", .instance = "NumField", .overrides = .{ .x = 10, .y = 60 } },
+                    .{ .name = "Quality", .instance = "Dropdown", .overrides = .{ .x = 170, .y = 60 } },
+                    .{ .name = "Hint", .instance = "Btn", .overrides = .{ .x = 10, .y = 120, .@"Label.text" = "Hover me" } },
+                    .{
+                        .name = "Caption",
+                        .size = .{ .w = 400, .h = 60 },
+                        .offset = .{ 10, 180 },
+                        .text = .{ .style = "ui", .str = "Drag or click the slider, scrub the number, pick a quality.", .halign = .start, .valign = .start, .wrap = .word, .tint = "#6C7385" },
+                    },
+                },
+            },
+            // Page three: a recycled list of 10,000 rows.
+            .{
+                .name = "Long",
+                .size = .{ .w = 460, .h = 300 },
+                .offset = .{ 10, 255 },
+                .visible = false,
+                .children = .{
+                    .{ .name = "Big", .size = .{ .w = 460, .h = 300 }, .children = .{.{ .name = "List", .instance = "ListBox" }} },
+                },
+            },
             .{
                 .name = "Status",
                 .size = .{ .w = 460, .h = 30 },
@@ -36,6 +67,15 @@
                 .text = .{ .style = "ui", .str = "ready", .halign = .start, .valign = .center, .wrap = .none, .tint = "#9AA3B8" },
             },
             .{ .name = "Off", .instance = "Btn", .overrides = .{ .x = 10, .y = 598, .@"Label.text" = "Disabled" } },
+            // The overlay draws above and hits before everything. Zero size, so it never takes input itself.
+            .{
+                .name = "Overlay",
+                .size = .{ .w = 0, .h = 0 },
+                .children = .{
+                    .{ .name = "DropPanel", .size = .{ .w = 200, .h = 150 }, .visible = false, .children = .{.{ .name = "List", .instance = "ListBox" }} },
+                    .{ .name = "Tip", .instance = "Tip", .overrides = .{ .x = 0, .y = 0, .visible = false } },
+                },
+            },
         },
     },
 }

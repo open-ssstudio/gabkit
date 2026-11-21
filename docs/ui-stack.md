@@ -554,6 +554,27 @@ One engine for all text, every script, English included. The U3 [text implementa
   The editor is single-line: line breaks never enter the text, and Enter submits. The field does not scroll to
   the caret yet, so text wider than the field overflows it; multi-line editing is not built.
   GabKit.Mono and the `gum/` runtime remain solely for snkrx until its Zig port, then both are removed.
+- **Game widgets (U4d)** live in `gk_ui_controls.widgets` behind `Controls` (header of `controls.zig` has the
+  node names and states). **Slider** (`slider`, Gum `SliderBehavior`; nodes `Track` and `Thumb`, Gum `TrackInstance`
+  and `ThumbInstance`): press on the track jumps, the thumb drags with no slop, keys and the wheel step it,
+  `value_changed` is live and `value_committed` fires on release or one key step; the thumb moves with
+  `setPositionOffset`, so no relayout per frame; vertical by the track's aspect. **Number field** (`number_field`): a
+  horizontal drag scrubs the value (Shift slower), Up, Down and the wheel step it, a click raises `edit_request` so the
+  game swaps in a `TextInput`. **List view** (`list_view`, rows of one fixed height, `list_row` states): a scroll
+  view whose rows are a pool of runtime items sized for the viewport plus a margin; item k is shown by pool slot k mod
+  pool size and placed with a position offset, so scrolling rebinds only rows that left the window (`pollRow` tells the
+  caller which to fill, or `setItems` fills `Label`s) and allocates nothing. It reuses the scroll physics and
+  paint-table scrolling of the scroll view. Single or Ctrl and Shift multi selection, keyboard navigation and
+  `scrollToIndex`. Variable row heights are not built. **Popup layer:** an `Overlay` node, zero size, as the last child
+  of the screen root holds the popup nodes. It paints last and hits first without a second screen or any hit-order
+  code; `Controls` adds the modal rules (outside press closes and is swallowed, Tab trapped, Escape, focus in and
+  back, `popup_closed`) and places popups next to an anchor, flipping above when there is no room. **Dropdown**
+  (`dropdown`) opens a popup list view and raises `selected`; **tooltip** shows a node after a mouse hover delay.
+  Focusing a control scrolls the scroll views around it into view. The gallery's second and third tabs show them
+  (`--check` scripts them and counts input allocation; `--shot FILE.png` also writes `FILE-widgets.png`,
+  `FILE-list.png`, `FILE-dropdown.png`). Notes: call `setRows` while the list is laid out (a hidden popup has no
+  viewport yet), after a hot reload re-run `setRows`, `setDropdown` and `setTooltipNode` (values and tooltip text carry
+  over); `Key` has no page keys, so `pageKey` is separate until it is merged with the text-input key set.
 - **Link taps:** call `Screen.linkAt` with device-pixel coordinates on a tap. It lays out pending
   changes and checks link advance cells, including linked whitespace, on the frontmost node selected
   by the normal hit test. Use `Screen.linkAtWithPolicy` if the host supplies a policy to `Screen.hitTest`.
@@ -777,7 +798,7 @@ edits.
 | U4a | Zig host API, states, hit testing, runtime item factory, rect and size read-back, paint-only scrolling and transforms, shaped text and baked font catalogs, generated typed Zig bindings | Zig hosts can drive imported screens with real text, typed access and runtime items. snkrx’s Name input follows in U4b |
 | U4b | Paint rotation (P9 done), state transitions (done), text input and soft keyboard, resss02's gumkit emits ZON (done) | snkrx's Name popup moves; resss02's Gum project and .NET tooling are removed (done: resss02 gumkit writes ZON only) |
 | U4c | Controls foundation: `gk_ui_controls.Controls` (button, toggle, check box, radio, tabs, scroll view, draggable, text input focus), hover, wheel and cursor shapes in the host, keyboard focus | The gum controls and their tests run on `Screen`; `zig build controls-demo -- --check` and `--shot` pass in `host/` |
-| U4d | Game widgets: slider and number field, a long recycled list, a popup layer with dropdown and tooltip, text input scroll-to-caret and multi-line | Each widget has tests, a gallery entry and a headless check |
+| U4d | Game widgets: slider and number field, a long recycled list, a popup layer with dropdown and tooltip (done: tests in `widgets_test.zig`, gallery tabs two and three, `--check`), text input scroll-to-caret and multi-line (separate branch) | Each widget has tests, a gallery entry and a headless check |
 | U4e | Editor widgets: tree view, property grid, colour picker, menu bar and context menus, splitter panels, an editor skin | The editor's panels are `.ui.zon` built from them |
 | U5 | Editor: viewer and inspector | Open, preview, select, edit, drag, undo, save back |
 | U6 | Editor: structure, states, assets | A new screen built only in the editor |

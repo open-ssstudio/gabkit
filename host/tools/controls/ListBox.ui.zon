@@ -1,0 +1,20 @@
+.{
+    .kind = .component,
+    .name = "ListBox",
+    .root = .{
+        .name = "ListBox",
+        .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } },
+        .children = .{
+            .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "#1B1E26" } },
+            .{
+                .name = "Clip",
+                .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } },
+                .clip = true,
+                .children = .{
+                    .{ .name = "Inner", .size = .{ .w = .{ .percent = 100 }, .h = 100 } },
+                },
+            },
+        },
+    },
+    .behaviors = .{"list_view"},
+}

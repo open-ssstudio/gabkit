@@ -76,7 +76,9 @@ the physical direction matters, such as a zoom. `ctx.setCursor(.arrow | .hand | 
 without one keeps the current cursor. Scripts and live control inject them with the `hover` and `wheel` steps, only into a game that set the flag; for any
 other game the step fails with "did not opt in".
 `gk_ui_controls.Controls.hover`, `hoverLeave` and `wheel` take these events; the controls gallery
-(`tools/controls-demo.zig`) is the example.
+(`tools/controls-demo.zig`) is the example. The U4d widgets need two more inputs from the host: call
+`Controls.setPointerMods` with the held Shift and Ctrl before pointer events, and `Controls.pageKey` for PageUp and
+PageDown (`Key` has none); the demo reads `SDL_GetModState`. Nothing else in the host changes.
 
 Source-breaking changes of this release: `gk_ui_controls.Key` gained `tab`, `space`, `up` and `down`, and
 `host.app.Event` gained `hover`, `hover_leave` and `wheel` (and `agent.Input`, `agent.Step` and the live `Cmd`

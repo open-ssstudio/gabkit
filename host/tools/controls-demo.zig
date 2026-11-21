@@ -1,8 +1,11 @@
 //! Controls demo: a gallery of GabKit UI controls (`tools/controls/*.ui.zon`) driven by `gk_ui_controls.Controls`:
-//! button, toggle, check box, radio group, tabs, a scroll view of 50 rows, a text input and a draggable.
+//! button, toggle, check box, radio group, tabs, a scroll view of 50 rows, a text input and a draggable (the first
+//! tab), then the U4d widgets: a slider, a vertical slider, a number field, a dropdown and a tooltip (second tab) and a
+//! recycled list of 10,000 rows (third tab).
 //!
-//!   zig build controls-demo                          a window: hover, click, wheel, drag, Tab, Space, arrows
-//!   zig build controls-demo -- --shot FILE.png       renders a showcase state offscreen (SDL offscreen driver)
+//!   zig build controls-demo                          a window: hover, click, wheel, drag, Tab, Space, arrows, PageUp/Down
+//!   zig build controls-demo -- --shot FILE.png       renders four showcase states offscreen (SDL offscreen driver): FILE.png
+//!                                                    and FILE-widgets.png, FILE-list.png, FILE-dropdown.png
 //!   zig build controls-demo -- --check               scripted presses, keys and wheel with asserts; exits non-zero on failure
 //!
 //! It shows the wiring a game needs: pointer, hover, wheel and key input go to `Controls`; `Controls.poll` events
@@ -23,6 +26,8 @@ const usage = "usage: zig build controls-demo -- [--shot FILE.png] [--check]\n";
 /// Canvas pixels per wheel notch.
 const wheel_step: f32 = 48;
 const bg: ui.draw.Color = .{ .r = 20, .g = 22, .b = 28, .a = 255 };
+const big_rows = 10_000;
+const quality_items = [_][]const u8{ "Ultra low", "Low", "Medium", "High", "Ultra", "Insane", "Custom A", "Custom B", "Custom C", "Custom D", "Custom E", "Custom F" };
 
 const Options = struct {
     shot: ?[]const u8 = null,
@@ -58,6 +63,17 @@ const Demo = struct {
     status: Id,
     handle: Id,
     field_id: Id,
+    tabs: Id,
+    volume: Id,
+    pan: Id,
+    count: Id,
+    quality: Id,
+    hint: Id,
+    /// The 10,000-row list and the dropdown popup with its list.
+    big: Id,
+    drop: Id,
+    drop_list: Id,
+    page: u32 = 0,
     /// The draggable's offset from its authored place, canvas pixels.
     handle_offset: [2]f32 = .{ 0, 0 },
     events: usize = 0,
@@ -72,6 +88,7 @@ const Demo = struct {
         d.handle_offset = .{ 0, 0 };
         d.events = 0;
         d.hovered = null;
+        d.page = 0;
         d.engine = try a.create(host.text.Engine);
         errdefer a.destroy(d.engine);
         d.engine.* = try host.text.Engine.init(a, io, .{ .atlas = .{}, .assets = host.text.bundled_assets, .fallback = .none });
@@ -96,6 +113,39 @@ const Demo = struct {
             .placeholder = d.find("Field/Placeholder"),
             .capacity = 64,
         });
+        errdefer d.field.deinit();
+        const c = &d.controls;
+        d.tabs = d.find("Tabs");
+        d.volume = d.find("Widgets/Volume");
+        d.pan = d.find("Widgets/Pan");
+        d.count = d.find("Widgets/Count");
+        d.quality = d.find("Widgets/Quality");
+        d.hint = d.find("Widgets/Hint");
+        d.big = d.find("Long/Big/List");
+        d.drop = d.find("Overlay/DropPanel");
+        d.drop_list = d.find("Overlay/DropPanel/List");
+        try c.setRange(d.volume, 0, 100, 1);
+        try c.setValue(d.volume, 35);
+        try c.setRange(d.pan, -50, 50, 5);
+        try c.setRange(d.count, 0, 100, 1);
+        try c.setValue(d.count, 12);
+        // A list sizes its row pool from its laid-out viewport, which a hidden page or popup has not got yet.
+        try d.screen.node(d.find("Long")).set(.visible, true);
+        try c.setRows(d.big, "ListRow");
+        try d.screen.node(d.find("Long")).set(.visible, false);
+        try c.setCount(d.big, big_rows);
+        try d.screen.node(d.drop).set(.visible, true);
+        try c.setRows(d.drop_list, "ListRow");
+        try d.screen.node(d.drop).set(.visible, false);
+        try c.setDropdown(d.quality, d.drop, &quality_items);
+        try c.setDropdownSelected(d.quality, 2);
+        try c.setTooltipNode(d.find("Overlay/Tip"));
+        c.setTooltip(d.find("Button"), "A plain button");
+        c.setTooltip(d.hint, "Tooltips show after a short delay");
+        c.setTooltip(d.volume, "Volume, 0 to 100");
+        c.setTooltip(d.count, "Drag to scrub, Shift for fine, click to edit");
+        c.clearEvents();
+        try d.fillRows();
         return d;
     }
 
@@ -133,11 +183,23 @@ const Demo = struct {
                     .pressed => if (e.node == d.field_id) {
                         _ = try d.field.tap(e.x, e.y);
                     },
-                    .clicked => if (e.node != d.field_id) try d.say("clicked {s}", .{name}),
+                    .clicked => if (e.node == d.big) {
+                        try d.say("activated row {d}", .{e.index});
+                    } else if (e.node != d.field_id) try d.say("clicked {s}", .{name}),
                     .toggled => try d.say("{s}: {s}", .{ name, if (e.checked == true) "on" else if (e.checked == false) "off" else "mixed" }),
-                    .selected => try d.say("{s} selected {d}", .{ name, e.index }),
+                    .selected => if (e.node == d.tabs) {
+                        try d.setPage(e.index);
+                        try d.say("{s} selected {d}", .{ name, e.index });
+                    } else if (e.node == d.quality) {
+                        try d.say("Quality: {s}", .{quality_items[e.index]});
+                    } else if (e.node == d.big) {
+                        try d.say("row {d} selected", .{e.index});
+                    } else try d.say("{s} selected {d}", .{ name, e.index }),
                     .drag => if (e.node == d.handle) try d.moveHandle(e.dx, e.dy),
-                    .canceled, .drag_start, .drag_end => {},
+                    .value_changed => try d.say("{s} = {d:.0}", .{ name, e.value }),
+                    .value_committed => try d.say("committed {s} {d:.0}", .{ name, e.value }),
+                    .edit_request => try d.say("edit {s}", .{name}),
+                    .canceled, .drag_start, .drag_end, .popup_closed => {},
                 }
                 continue;
             }
@@ -152,6 +214,24 @@ const Demo = struct {
                 continue;
             }
             break;
+        }
+        try d.fillRows();
+    }
+
+    /// The pages are the tabs: page one is the basics, two the widgets, three the long list.
+    fn setPage(d: *Demo, page: u32) !void {
+        d.page = page;
+        const names = [_][]const u8{ "List", "Widgets", "Long" };
+        try d.screen.node(d.find("Track")).set(.visible, page == 0);
+        for (names, 0..) |name, i| try d.screen.node(d.find(name)).set(.visible, page == i);
+    }
+
+    /// Fills the rows of the long list that show new items; the list recycles 15 rows for 10,000 items.
+    fn fillRows(d: *Demo) !void {
+        var buf: [32]u8 = undefined;
+        while (d.controls.pollRow(d.big)) |row| {
+            const label = d.screen.runtime.findFrom(row.node, "Label").?;
+            try d.screen.node(label).set(.text, .{ .literal = try std.fmt.bufPrint(&buf, "Item {d}", .{row.index + 1}) });
         }
     }
 
@@ -191,6 +271,7 @@ const Demo = struct {
     /// `dx`, `dy` are wheel notches, positive up and right, as `host.app.Event.wheel` reports them.
     fn wheel(d: *Demo, x: f32, y: f32, dx: f32, dy: f32) !void {
         try d.controls.wheel(x, y, -dx * wheel_step, -dy * wheel_step);
+        try d.handleEvents();
     }
 
     /// A key goes to the focused text input first; Controls gets what it leaves.
@@ -202,6 +283,7 @@ const Demo = struct {
     fn step(d: *Demo, dt: f32) !void {
         try d.controls.step(dt);
         try d.field.step(dt);
+        try d.fillRows();
     }
 
     /// Centre of a node in drawable pixels, for a script that clicks by name.
@@ -215,27 +297,75 @@ const Demo = struct {
         try d.click(c[0], c[1]);
     }
 
-    /// Puts the gallery in a state that shows most visuals.
-    fn showcase(d: *Demo) !void {
-        try d.clickNode("Toggle");
-        try d.clickNode("Check");
-        try d.clickNode("Radios/R2");
-        try d.clickNode("Tabs/tab2");
-        const list = try d.centre("List");
-        try d.wheel(list[0], list[1], 0, -4);
-        const handle = try d.centre("Track/Handle");
-        try d.down(handle[0], handle[1]);
-        try d.move(handle[0] + 40, handle[1] + 30);
-        try d.up(handle[0] + 40, handle[1] + 30);
-        try d.clickNode("Field");
-        d.field.insertText("hello world");
-        try d.handleEvents();
-        try d.step(0.1);
-        try d.controls.setEnabled(d.find("Off"), false);
-        _ = try d.controls.focus(d.find("Check"));
-        const button = try d.centre("Button");
-        try d.controls.hover(button[0], button[1]);
-        try d.say("showcase", .{});
+    /// The point at fraction (`fx`, `fy`) of a node, in drawable pixels.
+    fn pointAt(d: *Demo, path: []const u8, fx: f32, fy: f32) ![2]f32 {
+        const r = (try d.screen.read(d.find(path))).rect;
+        return ui.layout.canvasToDevice(&d.screen.runtime, .{ r.x + r.w * fx, r.y + r.h * fy });
+    }
+
+    fn centreOf(d: *Demo, id: Id) ![2]f32 {
+        const r = (try d.screen.read(id)).rect;
+        return ui.layout.canvasToDevice(&d.screen.runtime, .{ r.x + r.w / 2, r.y + r.h / 2 });
+    }
+
+    const Stage = enum { basics, widgets, list, dropdown };
+
+    /// Puts the gallery in a state that shows most visuals of one stage; the stages run in order on one demo.
+    fn showcase(d: *Demo, stage: Stage) !void {
+        switch (stage) {
+            .basics => {
+                try d.clickNode("Toggle");
+                try d.clickNode("Check");
+                try d.clickNode("Radios/R2");
+                try d.clickNode("Tabs/tab1");
+                const list = try d.centre("List");
+                try d.wheel(list[0], list[1], 0, -4);
+                const handle = try d.centre("Track/Handle");
+                try d.down(handle[0], handle[1]);
+                try d.move(handle[0] + 40, handle[1] + 30);
+                try d.up(handle[0] + 40, handle[1] + 30);
+                try d.clickNode("Field");
+                d.field.insertText("hello world");
+                try d.handleEvents();
+                try d.step(0.1);
+                try d.controls.setEnabled(d.find("Off"), false);
+                _ = try d.controls.focus(d.find("Check"));
+                const button = try d.centre("Button");
+                try d.controls.hover(button[0], button[1]);
+                try d.say("showcase", .{});
+            },
+            .widgets => {
+                try d.controls.blur();
+                try d.clickNode("Tabs/tab2");
+                const track = try d.pointAt("Widgets/Volume/Track", 0.62, 0.5);
+                try d.click(track[0], track[1]);
+                const top = try d.pointAt("Widgets/Pan/Track", 0.5, 0.2);
+                try d.click(top[0], top[1]);
+                const count = try d.centre("Widgets/Count");
+                try d.down(count[0], count[1]);
+                try d.move(count[0] + 96, count[1]);
+                try d.up(count[0] + 96, count[1]);
+                const hint = try d.centre("Widgets/Hint");
+                try d.controls.hover(hint[0], hint[1]);
+                try d.step(0.7);
+            },
+            .list => {
+                try d.clickNode("Tabs/tab3");
+                try d.controls.scrollToIndex(d.big, 5004);
+                try d.handleEvents();
+                const row = try d.centreOf(d.controls.rowNode(d.big, 5001).?);
+                try d.click(row[0], row[1]);
+                const next = try d.centreOf(d.controls.rowNode(d.big, 5003).?);
+                try d.controls.hover(next[0], next[1]);
+            },
+            .dropdown => {
+                try d.clickNode("Tabs/tab2");
+                try d.clickNode("Widgets/Quality");
+                const row = try d.centreOf(d.controls.rowNode(d.drop_list, 4).?);
+                try d.controls.hover(row[0], row[1]);
+                try d.step(0.1);
+            },
+        }
         try d.handleEvents();
     }
 };
@@ -291,6 +421,13 @@ fn initOffscreen() !void {
     if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) return error.SdlInit;
 }
 
+/// `dir/name.png` becomes `dir/name-<suffix>.png`.
+fn stagePath(arena: std.mem.Allocator, path: []const u8, suffix: []const u8) ![]const u8 {
+    if (suffix.len == 0) return path;
+    const stem = if (std.mem.endsWith(u8, path, ".png")) path[0 .. path.len - 4] else path;
+    return std.fmt.allocPrint(arena, "{s}-{s}.png", .{ stem, suffix });
+}
+
 fn runShot(init: std.process.Init, path: []const u8) !void {
     try initOffscreen();
     defer sdl.SDL_Quit();
@@ -304,15 +441,19 @@ fn runShot(init: std.process.Init, path: []const u8) !void {
     defer demo.destroy();
     var gfx = try Gfx.init(init.gpa, demo);
     defer gfx.deinit(&drawer);
-    try demo.showcase();
-    const display = try gfx.frame(&drawer, demo);
-    const stats = try drawer.render(target, display);
-    try drawer.wait();
-    if (std.fs.path.dirname(path)) |dir| if (dir.len != 0) try std.Io.Dir.cwd().createDirPath(init.io, dir);
-    const path_z = try init.arena.allocator().allocSentinel(u8, path.len, 0);
-    @memcpy(path_z, path);
-    try target.writePng(init.gpa, path_z);
-    std.debug.print("controls-demo: {d} commands, {d} draws on {s}, wrote {s}\n", .{ display.layers[0].ui.commands.len, stats.draws, device.name(), path });
+    const stages = [_]struct { Demo.Stage, []const u8 }{ .{ .basics, "" }, .{ .widgets, "widgets" }, .{ .list, "list" }, .{ .dropdown, "dropdown" } };
+    for (stages) |stage| {
+        try demo.showcase(stage[0]);
+        const display = try gfx.frame(&drawer, demo);
+        const stats = try drawer.render(target, display);
+        try drawer.wait();
+        const out = try stagePath(init.arena.allocator(), path, stage[1]);
+        if (std.fs.path.dirname(out)) |dir| if (dir.len != 0) try std.Io.Dir.cwd().createDirPath(init.io, dir);
+        const path_z = try init.arena.allocator().allocSentinel(u8, out.len, 0);
+        @memcpy(path_z, out);
+        try target.writePng(init.gpa, path_z);
+        std.debug.print("controls-demo: {d} commands, {d} draws on {s}, wrote {s}\n", .{ display.layers[0].ui.commands.len, stats.draws, device.name(), out });
+    }
 }
 
 // ── --check ──────────────────────────────────────────────────────────────────────────────────
@@ -345,6 +486,15 @@ const Check = struct {
 
     fn expectTint(c: *Check, path: []const u8, want: []const u8) void {
         c.expect(std.mem.eql(u8, c.tint(path), want), "{s} tint {s}, wanted {s}", .{ path, c.tint(path), want });
+    }
+
+    fn text(c: *Check, path: []const u8) []const u8 {
+        return c.demo.screen.runtime.readNode(c.demo.find(path)).?.p.text.?.str.literal;
+    }
+
+    fn expectValue(c: *Check, id: Id, want: f32) void {
+        const got = c.demo.controls.value(id).?;
+        c.expect(got == want, "value {d}, wanted {d}", .{ got, want });
     }
 
     fn expectStatus(c: *Check, want: []const u8) void {
@@ -395,6 +545,10 @@ const Check = struct {
         try d.clickNode("Tabs/tab3");
         c.expectStatus("Tabs selected 2");
         c.expect(c.shown("Tabs/Marker") and d.screen.runtime.readNode(d.find("Tabs/Marker")).?.p.offset[0] == 300, "tab marker moved under tab 3", .{});
+        c.expect(c.shown("Long") and !c.shown("List") and !c.shown("Widgets"), "tab three shows the long list", .{});
+        try d.clickNode("Tabs/tab1");
+        c.expectStatus("Tabs selected 0");
+        c.expect(c.shown("List") and !c.shown("Long"), "tab one shows the basics again", .{});
 
         // scroll view: wheel, drag, and a tap on a row
         const list = try d.centre("List");
@@ -456,12 +610,172 @@ const Check = struct {
         try d.say("idle", .{});
         try d.clickNode("Off");
         c.expectStatus("idle");
+        try c.widgets();
+        try c.longList();
+    }
+
+    /// Page two: slider, vertical slider, number field, dropdown, tooltip.
+    fn widgets(c: *Check) !void {
+        const d = c.demo;
+        const ctl = &d.controls;
+        try d.clickNode("Tabs/tab2");
+        c.expect(c.shown("Widgets") and !c.shown("List"), "tab two shows the widgets", .{});
+
+        // slider: a click on the track jumps, the thumb drags, keys and the wheel step, each with its events
+        c.expectValue(d.volume, 35);
+        try d.clickNode("Widgets/Volume/Track");
+        c.expectValue(d.volume, 50);
+        c.expectStatus("committed Volume 50");
+        const thumb = try d.centre("Widgets/Volume/Track/Thumb");
+        try d.down(thumb[0], thumb[1]);
+        try d.move(thumb[0] + 69, thumb[1]);
+        c.expectStatus("Volume = 75");
+        try d.up(thumb[0] + 69, thumb[1]);
+        c.expectValue(d.volume, 75);
+        c.expectStatus("committed Volume 75");
+        c.expectTint("Widgets/Volume/Track/Thumb", "#FFD34D"); // focused after the press
+        try d.key(.left, .{});
+        c.expectValue(d.volume, 74);
+        try d.key(.end, .{});
+        c.expectValue(d.volume, 100);
+        c.expectStatus("committed Volume 100");
+        const track = try d.centre("Widgets/Volume/Track");
+        try d.wheel(track[0], track[1], 0, -1);
+        c.expectValue(d.volume, 99);
+        try d.wheel(track[0], track[1], 0, 1);
+        try d.wheel(track[0], track[1], 0, 1);
+        c.expectValue(d.volume, 100);
+        const tx = (try d.screen.read(d.find("Widgets/Volume/Track/Thumb"))).rect.x;
+        c.expect(tx == 10 + 276, "thumb at the end of the track, not {d}", .{tx});
+
+        // vertical slider: grows upwards
+        const bottom = (try d.screen.read(d.find("Widgets/Pan/Track/Thumb"))).rect.y;
+        c.expect(bottom == 255 + 10 + 88, "pan thumb starts in the middle, not at {d}", .{bottom});
+        const top = try d.pointAt("Widgets/Pan/Track", 0.5, 0);
+        try d.click(top[0], top[1]);
+        c.expectValue(d.pan, 50);
+        const high = (try d.screen.read(d.find("Widgets/Pan/Track/Thumb"))).rect.y;
+        c.expect(high == 255 + 10, "pan thumb at the top, not {d}", .{high});
+
+        // number field: scrub, Shift scrubs finely, click asks for editing, keys step
+        c.expectValue(d.count, 12);
+        c.expect(std.mem.eql(u8, c.text("Widgets/Count/Value"), "12"), "number text is {s}", .{c.text("Widgets/Count/Value")});
+        const count = try d.centre("Widgets/Count");
+        try d.down(count[0], count[1]);
+        try d.move(count[0] + 40, count[1]);
+        try d.up(count[0] + 40, count[1]);
+        c.expectValue(d.count, 17);
+        c.expectStatus("committed Count 17");
+        c.expect(std.mem.eql(u8, c.text("Widgets/Count/Value"), "17"), "scrubbed text is {s}", .{c.text("Widgets/Count/Value")});
+        ctl.setPointerMods(.{ .shift = true });
+        try d.down(count[0], count[1]);
+        try d.move(count[0] + 80, count[1]);
+        try d.up(count[0] + 80, count[1]);
+        ctl.setPointerMods(.{});
+        c.expectValue(d.count, 18);
+        try d.click(count[0], count[1]);
+        c.expectStatus("edit Count");
+        try d.key(.up, .{});
+        c.expectValue(d.count, 19);
+        try d.key(.escape, .{});
+
+        // dropdown: click opens below, a click on an item picks it, Escape and outside presses close it
+        const panel = d.drop;
+        c.expect(std.mem.eql(u8, c.text("Widgets/Quality/Label"), "Medium"), "dropdown shows Medium", .{});
+        try d.clickNode("Widgets/Quality");
+        c.expect(ctl.isPopupOpen(panel) and c.shown("Overlay/DropPanel"), "click opens the popup", .{});
+        const place = (try d.screen.read(panel)).rect;
+        c.expect(place.x == 170 and place.y == 255 + 60 + 34, "popup below the dropdown at {d},{d}", .{ place.x, place.y });
+        try d.click((try d.centreOf(ctl.rowNode(d.drop_list, 3).?))[0], (try d.centreOf(ctl.rowNode(d.drop_list, 3).?))[1]);
+        c.expectStatus("Quality: High");
+        c.expect(!ctl.isPopupOpen(panel) and !c.shown("Overlay/DropPanel"), "a pick closes the popup", .{});
+        c.expect(std.mem.eql(u8, c.text("Widgets/Quality/Label"), "High") and ctl.dropdownSelected(d.quality) == 3, "dropdown shows High", .{});
+        try d.clickNode("Widgets/Quality");
+        try d.say("idle", .{});
+        try d.clickNode("Widgets/Hint"); // an outside press closes and does not click underneath
+        c.expect(!ctl.isPopupOpen(panel), "an outside press closes the popup", .{});
+        c.expectStatus("idle");
+        try d.clickNode("Widgets/Quality");
+        try d.key(.escape, .{});
+        c.expect(!ctl.isPopupOpen(panel) and ctl.focused() == d.quality, "Escape closes it and the focus returns", .{});
+        try d.key(.down, .{});
+        try d.key(.down, .{});
+        try d.key(.enter, .{});
+        c.expectStatus("Quality: Ultra");
+
+        // tooltip: after the delay, near the pointer, hidden by a press
+        const hint = try d.centre("Widgets/Hint");
+        try d.controls.hover(hint[0], hint[1]);
+        try d.step(0.2);
+        c.expect(!c.shown("Overlay/Tip"), "no tooltip before the delay", .{});
+        try d.step(0.4);
+        c.expect(c.shown("Overlay/Tip") and std.mem.eql(u8, c.text("Overlay/Tip/Label"), "Tooltips show after a short delay"), "the tooltip shows", .{});
+        const tip = (try d.screen.read(d.find("Overlay/Tip"))).rect;
+        c.expect(tip.x == hint[0] and tip.y == hint[1] + 20, "tooltip below the pointer at {d},{d}", .{ tip.x, tip.y });
+        try d.down(hint[0], hint[1]);
+        c.expect(!c.shown("Overlay/Tip"), "a press hides the tooltip", .{});
+        try d.up(hint[0], hint[1]);
+        try d.controls.hoverLeave();
+    }
+
+    /// Page three: 10,000 rows in a pool of 15.
+    fn longList(c: *Check) !void {
+        const d = c.demo;
+        const ctl = &d.controls;
+        try d.clickNode("Tabs/tab3");
+        var rows: usize = 0;
+        const rt = &d.screen.runtime;
+        var child = rt.nodes[rt.slot(d.find("Long/Big/List/Clip/Inner")).?].first;
+        while (child) |i| : (child = rt.nodes[i].next) rows += 1;
+        c.expect(rows == 15, "the 10,000-row list keeps {d} rows", .{rows});
+        const range = ctl.visibleRange(d.big).?;
+        c.expect(range.first == 0 and range.count == 10, "ten rows visible, not {d}", .{range.count});
+        const first = ctl.rowNode(d.big, 0).?;
+        c.expect(std.mem.eql(u8, c.textOf(first), "Item 1"), "first row says {s}", .{c.textOf(first)});
+        const row = try d.centreOf(ctl.rowNode(d.big, 4).?);
+        try d.click(row[0], row[1]);
+        c.expectStatus("activated row 4");
+        c.expect(ctl.selectedIndex(d.big) == 4 and std.mem.eql(u8, c.rowTint(ctl.rowNode(d.big, 4).?), "#3B5BA5"), "row 4 is selected", .{});
+
+        // the whole list by wheel: the pool follows, the last row is the last item
+        const mid = try d.centre("Long/Big/List");
+        var notches: usize = 0;
+        while (notches < 400) : (notches += 1) try d.wheel(mid[0], mid[1], 0, -20);
+        const end = ctl.visibleRange(d.big).?;
+        c.expect(end.first + end.count == big_rows, "scrolled to the end, rows {d} to {d}", .{ end.first, end.first + end.count });
+        const last = ctl.rowNode(d.big, big_rows - 1).?;
+        c.expect(std.mem.eql(u8, c.textOf(last), "Item 10000"), "last row says {s}", .{c.textOf(last)});
+        c.expect(ctl.rowNode(d.big, 4) == null and ctl.selectedIndex(d.big) == 4, "row 4 left the pool, its selection stays", .{});
+        try ctl.scrollToIndex(d.big, 4);
+        try d.handleEvents();
+        c.expect(std.mem.eql(u8, c.rowTint(ctl.rowNode(d.big, 4).?), "#3B5BA5"), "the selection returns with the row", .{});
+
+        // keys
+        _ = try ctl.focus(d.big);
+        try d.key(.end, .{});
+        c.expectStatus("row 9999 selected");
+        try d.key(.home, .{});
+        c.expectStatus("row 0 selected");
+        _ = try ctl.pageKey(true, .{});
+        try d.handleEvents();
+        c.expectStatus("row 10 selected");
+        try d.clickNode("Tabs/tab1");
+    }
+
+    fn textOf(c: *Check, row: Id) []const u8 {
+        const label = c.demo.screen.runtime.findFrom(row, "Label").?;
+        return c.demo.screen.runtime.readNode(label).?.p.text.?.str.literal;
+    }
+
+    fn rowTint(c: *Check, row: Id) []const u8 {
+        const bgn = c.demo.screen.runtime.findFrom(row, "Bg").?;
+        return c.demo.screen.runtime.readNode(bgn).?.p.sprite.?.tint;
     }
 
     /// The same inputs without asserts: what a frame loop does, for the allocation count.
     fn churn(c: *Check) !void {
         const d = c.demo;
-        const names = [_][]const u8{ "Button", "Toggle", "Check", "Radios/R1", "Radios/R3", "Tabs/tab1", "Tabs/tab2", "Field", "List/Clip/Inner/R01" };
+        const names = [_][]const u8{ "Button", "Toggle", "Check", "Radios/R1", "Radios/R3", "Tabs/tab1", "Tabs/tab1", "Field", "List/Clip/Inner/R01" };
         for (names) |name| {
             const p = try d.centre(name);
             try d.controls.hover(p[0], p[1]);
@@ -483,6 +797,58 @@ const Check = struct {
         try d.controls.setEnabled(d.find("Off"), true);
         d.field.insertText("x");
         try d.handleEvents();
+        try c.churnWidgets();
+    }
+
+    /// The widget pages: slider, number field, dropdown, tooltip, the long list.
+    fn churnWidgets(c: *Check) !void {
+        const d = c.demo;
+        // Every round starts from the same values, so it shows the same texts.
+        try d.controls.setValue(d.volume, 35);
+        try d.controls.setValue(d.pan, 0);
+        try d.controls.setValue(d.count, 12);
+        try d.controls.setDropdownSelected(d.quality, 2);
+        try d.clickNode("Tabs/tab2");
+        const track = try d.centre("Widgets/Volume/Track");
+        try d.down(track[0], track[1]);
+        try d.move(track[0] + 30, track[1]);
+        try d.up(track[0] + 30, track[1]);
+        try d.key(.right, .{});
+        try d.wheel(track[0], track[1], 0, 1);
+        const count = try d.centre("Widgets/Count");
+        try d.down(count[0], count[1]);
+        try d.move(count[0] + 40, count[1]);
+        try d.up(count[0] + 40, count[1]);
+        try d.click(count[0], count[1]);
+        try d.key(.up, .{});
+        try d.clickNode("Widgets/Quality");
+        try d.key(.down, .{});
+        try d.key(.enter, .{});
+        try d.clickNode("Widgets/Quality");
+        try d.clickNode("Widgets/Hint");
+        try d.clickNode("Widgets/Quality");
+        try d.key(.escape, .{});
+        const hint = try d.centre("Widgets/Hint");
+        try d.controls.hover(hint[0], hint[1]);
+        try d.step(0.7);
+        try d.down(hint[0], hint[1]);
+        try d.up(hint[0], hint[1]);
+        try d.controls.hoverLeave();
+        try d.clickNode("Tabs/tab3");
+        try d.controls.scrollToIndex(d.big, 0); // every round shows the same rows
+        const mid = try d.centre("Long/Big/List");
+        try d.wheel(mid[0], mid[1], 0, -20);
+        try d.click(mid[0], mid[1]);
+        try d.down(mid[0], mid[1]);
+        try d.move(mid[0], mid[1] - 60);
+        for (0..10) |_| try d.step(1.0 / 60.0);
+        try d.up(mid[0], mid[1] - 60);
+        for (0..10) |_| try d.step(1.0 / 60.0);
+        for ([_]kit.Key{ .end, .up, .home, .down }) |k| try d.key(k, .{});
+        _ = try d.controls.pageKey(true, .{});
+        try d.controls.scrollToIndex(d.big, 7000);
+        try d.handleEvents();
+        try d.clickNode("Tabs/tab1");
     }
 };
 
@@ -550,6 +916,8 @@ const Window = struct {
     pub fn event(w: *Window, ctx: *host.app.Context, e: host.app.Event) !void {
         const d = w.demo;
         w.view(ctx);
+        const held = sdl.SDL_GetModState();
+        d.controls.setPointerMods(.{ .shift = held & sdl.SDL_KMOD_SHIFT != 0, .ctrl = held & sdl.SDL_KMOD_CTRL != 0 });
         switch (e) {
             .back => ctx.stop = true,
             .pointer_down => |p| try d.down(p.x, p.y),
@@ -566,7 +934,7 @@ const Window = struct {
             },
             .wheel => |m| {
                 try d.wheel(m.position.x, m.position.y, m.dx, m.dy);
-                try d.say("scrolled {d}", .{@as(u32, @intFromFloat(d.controls.scrollOffset(d.find("List")).?[1]))});
+                if (d.page == 0) try d.say("scrolled {d}", .{@as(u32, @intFromFloat(d.controls.scrollOffset(d.find("List")).?[1]))});
             },
             .text => |bytes| {
                 d.field.insertText(bytes);
@@ -602,6 +970,10 @@ const Window = struct {
                     else => null,
                 };
                 if (mapped) |k| try d.key(k, .{ .shift = shift });
+                if (raw.key.key == sdl.SDLK_PAGEUP or raw.key.key == sdl.SDLK_PAGEDOWN) {
+                    _ = try d.controls.pageKey(raw.key.key == sdl.SDLK_PAGEDOWN, .{ .shift = shift });
+                    try d.handleEvents();
+                }
             },
             else => {},
         }

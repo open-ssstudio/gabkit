@@ -1,0 +1,28 @@
+.{
+    .kind = .component,
+    .name = "VSlider",
+    .root = .{
+        .name = "VSlider",
+        .size = .{ .w = 28, .h = 200 },
+        .children = .{
+            .{
+                .name = "Track",
+                .size = .{ .w = 28, .h = 200 },
+                .children = .{
+                    .{ .name = "Bar", .size = .{ .w = 6, .h = 200 }, .offset = .{ 11, 0 }, .sprite = .{ .tex = "white.png", .tint = "#2B2F3A" } },
+                    .{ .name = "Thumb", .size = .{ .w = 28, .h = 24 }, .sprite = .{ .tex = "white.png", .tint = "#8FA6E0" } },
+                },
+            },
+        },
+    },
+    .behaviors = .{"slider"},
+    .states = .{
+        .slider = .{
+            .enabled = .{.{ "Track/Thumb", .tint, "#8FA6E0" }},
+            .highlighted = .{.{ "Track/Thumb", .tint, "#B4C6F2" }},
+            .pushed = .{.{ "Track/Thumb", .tint, "#FFFFFF" }},
+            .disabled = .{.{ "Track/Thumb", .tint, "#4A4F5A" }},
+            .focused = .{.{ "Track/Thumb", .tint, "#FFD34D" }},
+        },
+    },
+}
