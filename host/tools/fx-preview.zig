@@ -172,7 +172,8 @@ const Gfx = struct {
     instances: []particles.Instance,
     world: []gpu.World,
     particle_records: []gpu.ParticleInstance,
-    layers: [host.particles.layer_blends.len]gpu.Layer = undefined,
+    /// One particle layer per blend, then the solid squares the particle layer cannot draw.
+    layers: [host.particles.layer_blends.len + 1]gpu.Layer = undefined,
     use_world: bool,
     /// CPU time of the last `frameLayers` call: draining the system and filling the draw records.
     fill_ns: u64 = 0,
@@ -195,7 +196,7 @@ const Gfx = struct {
         errdefer g.drawer.releaseSpriteSheet(g.sheet);
         g.instances = try a.alloc(particles.Instance, max_particles);
         errdefer a.free(g.instances);
-        g.world = try a.alloc(gpu.World, if (use_world) max_particles else 0);
+        g.world = try a.alloc(gpu.World, max_particles);
         errdefer a.free(g.world);
         g.particle_records = try a.alloc(gpu.ParticleInstance, if (use_world) 0 else max_particles);
         return g;
@@ -209,7 +210,8 @@ const Gfx = struct {
         g.drawer.deinit();
     }
 
-    /// The layers for this frame: one world layer, or one particle layer per blend that has particles.
+    /// The layers for this frame: one world layer, or one particle layer per blend that has particles plus a world
+    /// layer for any solid squares (region-less particles), drawn after them.
     fn frameLayers(g: *Gfx, sim: *Sim) []const gpu.Layer {
         const t0 = common.cpuTime();
         const n = sim.sys.emit(g.instances);
@@ -218,7 +220,13 @@ const Gfx = struct {
             const w = host.particles.world(g.world, g.instances[0..n], sim.sprites.set, g.sheet.texture, view);
             g.layers[0] = .{ .world = g.world[0..w] };
             break :used g.layers[0..1];
-        } else host.particles.particleLayers(&g.layers, g.particle_records, g.instances[0..n], sim.sprites.set, g.sheet, view);
+        } else used: {
+            const sprites = host.particles.particleLayers(g.layers[0..host.particles.layer_blends.len], g.particle_records, g.instances[0..n], sim.sprites.set, g.sheet, view);
+            const squares = host.particles.solids(g.world, g.instances[0..n], view);
+            if (squares == 0) break :used sprites;
+            g.layers[sprites.len] = .{ .world = g.world[0..squares] };
+            break :used g.layers[0 .. sprites.len + 1];
+        };
         g.fill_ns = common.cpuTime() - t0;
         if (g.diag.unknown_regions != 0 and !g.warned) {
             g.warned = true;

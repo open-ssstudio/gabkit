@@ -19,8 +19,11 @@ pub const alpha_premultiplied: u32 = 0;
 
 /// Caller-owned counters, so the adapter holds no global state. An instance naming a region the set does not have is a
 /// bug in the effect or the wrong set: it is counted here (and drawn as a solid square) for the caller to report.
+/// `solids` counts region-less instances that `particleInstances` skipped because the particle layer cannot draw them;
+/// draw those with `solids`.
 pub const Diag = struct {
     unknown_regions: u32 = 0,
+    solids: u32 = 0,
 };
 
 fn badRegion(diag: ?*Diag) void {
@@ -64,6 +67,33 @@ fn byte(v: f32) u8 {
     return @intFromFloat(@round(std.math.clamp(v, 0, 1) * 255));
 }
 
+fn solidSquare(i: anytype, view: View) gpu.World {
+    const size = i.size * view.scale;
+    const cx = view.origin[0] + i.x * view.scale;
+    const cy = view.origin[1] + i.y * view.scale;
+    const blend = hostBlend(i.blend, false);
+    return .{ .solid = .{
+        .dst = .{ .x = cx - size / 2, .y = cy - size / 2, .w = size, .h = size },
+        .tint = tint(i.color, blend),
+        .blend = blend,
+    } };
+}
+
+/// Writes one solid square `gpu.World` per region-less instance (`no_region`), in order, and returns how many fit in
+/// `out`: the particles `particleInstances` skips. Submit them as a `.world` layer after the particle layers; they do
+/// not interleave with the sprites by emit order, and they do not rotate.
+pub fn solids(out: []gpu.World, instances: anytype, view: View) usize {
+    const list: []const std.meta.Elem(@TypeOf(instances)) = instances;
+    var n: usize = 0;
+    for (list) |i| {
+        if (i.region != @TypeOf(i).no_region) continue;
+        if (n == out.len) break;
+        out[n] = solidSquare(i, view);
+        n += 1;
+    }
+    return n;
+}
+
 /// Writes one `gpu.World` command per instance, in order, and returns how many fit in `out`. Region ids index
 /// `set`; `no_region` instances become solid squares (which do not rotate). `texture` is the set's texture array
 /// (from `Drawer.loadSpriteSet` or `SpriteSheet.texture`).
@@ -77,12 +107,7 @@ pub fn world(out: []gpu.World, instances: anytype, set: anytype, texture: gpu.Te
         const unknown = i.region != @TypeOf(i).no_region and i.region >= set.regions.len;
         if (unknown) badRegion(view.diag);
         if (i.region == @TypeOf(i).no_region or unknown) {
-            const blend = hostBlend(i.blend, false);
-            o.* = .{ .solid = .{
-                .dst = .{ .x = cx - size / 2, .y = cy - size / 2, .w = size, .h = size },
-                .tint = tint(i.color, blend),
-                .blend = blend,
-            } };
+            o.* = solidSquare(i, view);
             continue;
         }
         const r = set.regions[i.region];
@@ -112,7 +137,7 @@ pub fn world(out: []gpu.World, instances: anytype, set: anytype, texture: gpu.Te
 
 /// Writes one `gpu.ParticleInstance` per sprite instance whose host blend (`hostBlend`, which depends on the
 /// instance's page) is `blend`, for a `gpu.ParticleLayer` of that blend (`SpriteSheet` loaded from the same set).
-/// Solid squares are skipped (use `world` for them). Returns the count written. The record anchors the sprite's pivot
+/// Solid squares are skipped and counted in `diag.solids` (draw them with `solids`). Returns the count written. The record anchors the sprite's pivot
 /// and rotates about it, so the anchor is the pivot's position after turning the frame about its centre: the quad lands
 /// exactly where `world` puts it. Size becomes the uniform scale; `scale_y` stays 0.
 pub fn particleInstances(out: []gpu.ParticleInstance, instances: anytype, set: anytype, diag: ?*Diag, blend: gpu.Blend) usize {
@@ -120,7 +145,11 @@ pub fn particleInstances(out: []gpu.ParticleInstance, instances: anytype, set: a
     var n: usize = 0;
     for (list) |i| {
         if (i.region != @TypeOf(i).no_region and i.region >= set.regions.len) badRegion(diag);
-        if (i.region == @TypeOf(i).no_region or i.region >= set.regions.len or i.size <= 0) continue;
+        if (i.region == @TypeOf(i).no_region) {
+            if (diag) |d| d.solids +|= 1;
+            continue;
+        }
+        if (i.region >= set.regions.len or i.size <= 0) continue;
         const r = set.regions[i.region];
         if (hostBlend(i.blend, set.pages[r.page].alpha == alpha_premultiplied) != blend) continue;
         if (n == out.len) break;
@@ -154,13 +183,13 @@ pub const layer_blends = [_]gpu.Blend{ .straight_alpha, .premultiplied_alpha, .a
 /// Fills `out` with `particleInstances` for each blend in `layer_blends` and returns one `gpu.ParticleLayer` per blend
 /// that has any, in that order, as a prefix of `layers`. `out` needs room for every sprite instance (an instance has
 /// exactly one blend); the instances it cannot hold are dropped. Draw order is blend by blend, not the emit order: a
-/// frame that mixes blends and needs exact interleaving uses `world`. `View.diag` counts each unknown region once; the
+/// frame that mixes blends and needs exact interleaving uses `world`. `View.diag` counts each unknown region and skipped solid once; the
 /// layers borrow `out`.
 pub fn particleLayers(layers: *[layer_blends.len]gpu.Layer, out: []gpu.ParticleInstance, instances: anytype, set: anytype, sheet: gpu.SpriteSheet, view: View) []const gpu.Layer {
     var n: usize = 0;
     var used: usize = 0;
     for (layer_blends) |blend| {
-        // Every pass scans every instance, so only the first reports unknown regions.
+        // Every pass scans every instance, so only the first reports unknown regions and solids.
         const w = particleInstances(out[n..], instances, set, if (blend == layer_blends[0]) view.diag else null, blend);
         if (w == 0) continue;
         layers[used] = .{ .particles = .{

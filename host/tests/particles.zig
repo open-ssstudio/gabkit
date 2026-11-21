@@ -207,6 +207,34 @@ test "particle instances keep only the requested host blend, skip solids and cou
     try std.testing.expectEqual(@as(usize, 1), adapter.particleInstances(&one, &list, fakeSet(premultiplied), null, .premultiplied_alpha));
 }
 
+test "region-less instances are skipped and counted by particleInstances and drawn by solids" {
+    var none = instance(Instance.no_region, 40, 30, 10, 0);
+    none.color = .{ 1, 0.5, 0, 0.5 };
+    none.blend = .additive;
+    const list = [_]Instance{ instance(1, 5, 5, 8, 0), none, instance(0, 1, 1, 8, 0), none };
+    var out: [4]gpu.ParticleInstance = undefined;
+    var diag: adapter.Diag = .{};
+    try std.testing.expectEqual(@as(usize, 2), adapter.particleInstances(&out, &list, fakeSet(premultiplied), &diag, .premultiplied_alpha));
+    try std.testing.expectEqual(@as(u32, 2), diag.solids);
+    try std.testing.expectEqual(@as(u32, 0), diag.unknown_regions);
+
+    var squares: [4]gpu.World = undefined;
+    var world: [list.len]gpu.World = undefined;
+    _ = adapter.world(&world, &list, fakeSet(premultiplied), texture, .{ .origin = .{ 3, 4 }, .scale = 2 });
+    try std.testing.expectEqual(@as(usize, 2), adapter.solids(&squares, &list, .{ .origin = .{ 3, 4 }, .scale = 2 }));
+    // The same squares `world` draws for those instances.
+    for ([_]usize{ 1, 3 }, 0..) |at, k| {
+        try near(world[at].solid.dst.x, squares[k].solid.dst.x);
+        try near(world[at].solid.dst.w, squares[k].solid.dst.w);
+        try std.testing.expectEqual(world[at].solid.tint.a, squares[k].solid.tint.a);
+        try std.testing.expectEqual(gpu.Blend.additive, squares[k].solid.blend);
+    }
+    try near(3 + 80 - 10, squares[0].solid.dst.x);
+    // A short buffer truncates, and an unknown region is not a solid here.
+    try std.testing.expectEqual(@as(usize, 1), adapter.solids(squares[0..1], &list, .{}));
+    try std.testing.expectEqual(@as(usize, 0), adapter.solids(&squares, &[_]Instance{instance(9, 0, 0, 4, 0)}, .{}));
+}
+
 test "particle layers split by blend in a fixed order and borrow one buffer" {
     var add = instance(1, 5, 5, 8, 0);
     add.blend = .additive;
