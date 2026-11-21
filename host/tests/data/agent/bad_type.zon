@@ -1,0 +1,2 @@
+// A type error on line 2: the path must be a string.
+.{ .steps = .{ .{ .tap = .{ .path = 5 } } } }

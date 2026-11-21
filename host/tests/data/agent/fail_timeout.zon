@@ -1,0 +1,5 @@
+// Nothing ever shows this node, so the wait times out at step 1.
+.{ .steps = .{
+    .{ .wait_until = .{ .visible = "Missing", .timeout_frames = 5 } },
+    .quit,
+} }

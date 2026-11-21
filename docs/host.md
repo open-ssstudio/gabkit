@@ -190,6 +190,145 @@ On Android, SDL's `nativeSetupJNI` can allocate with libc `malloc` before the ho
 free those blocks through the installed callbacks. Wrap SDL's original allocation functions. A custom
 `free` must accept libc blocks, as the fixture's counting wrappers do.
 
+## Agent control: scripted runs
+
+Every game on the host is drivable from the command line: a `.zon` script injects taps (by UI node path), keys
+and text, waits for conditions, asserts on UI state and takes screenshots, deterministically and headless, and
+the process exits non-zero when a step fails. Part 1 (this section) runs a script to completion. Part 2 will add
+live control over a socket (`gk-ctl`) with commands the game registers; it reuses the step vocabulary below, one
+step at a time through the same state machine (`host.agent.Agent`).
+
+### Flags
+
+The host parses these before the game sees `argv` and removes them from it, so a game never handles `--gk-*`.
+An unknown `--gk-*` flag exits with code 2.
+
+| Flag | Effect |
+|---|---|
+| `--gk-script <file.zon>` | Run the script (format below). Implies a fixed step at `Config.hz`. |
+| `--gk-headless` | Offscreen video and dummy audio: no window is shown. On Linux it also selects Mesa lavapipe (a software Vulkan driver) when `VK_DRIVER_FILES` and `VK_ICD_FILENAMES` are unset and its ICD is installed, because the offscreen window's swapchain needs a headless-capable device and pixels then match on every machine. Needs the offscreen video backend, which the Linux desktop build includes. |
+| `--gk-fixed-step <hz>` | One tick per frame of exactly `1/hz` seconds, whatever the wall clock says; simulated time is `frame / hz`. |
+| `--gk-seed <u64>` | Exposed as `ctx.agent_seed`; overrides the script's `.seed`. Decimal or `0x` hex. |
+| `--gk-record <out.zon>` | Record real input as a script, written at shutdown. |
+| `--gk-out <dir>` | Where relative `shot` paths land (default `.`). |
+
+```sh
+cd host && zig build agent-smoke     # headless smoke run of example/agent.zig; exit 2 on a failed step
+zig-out/bin/mygame --gk-script flows/upgrade.zon --gk-headless --gk-out artifacts/shots
+```
+
+Exit codes: 0 when the last step finishes (or `quit` runs); 2 when a step fails, the script does not parse or
+validate, the script file cannot be read, or a flag is invalid; 1 for ordinary startup or runtime failures (no GPU).
+A failed step prints one line to stderr: `script <file> step <n> (<kind>): <reason>`, with `n` counted from 1.
+A script that does not parse prints `file:line:column: error: ...`; one that parses but cannot run prints
+`script <file> step <n>: <reason>`; both exit 2 before any window exists.
+
+### Script format
+
+```zon
+.{
+    .seed = 7,                // optional; ctx.agent_seed
+    .max_frames = 36000,      // optional; the run fails if not finished by then
+    .steps = .{
+        .{ .tap = .{ .path = "Button" } },
+        .{ .expect = .{ .text = .{ .path = "Counter", .equals = "1" } } },
+        .{ .shot = "after-tap.png" },
+        .quit,
+    },
+}
+```
+
+`Script` and `Step` are in `host/src/agent/script.zig` (`host.agent.Script`). Steps run in order. The first frame is
+a warm-up; steps start on frame 1. A step that injects input takes at least one frame (a tap takes two: press, then
+release), so the next step sees what the game did with it. Non-input steps (`expect`, `log`, `call`, finished waits)
+run in the same frame as their predecessor.
+
+A **target** is `.{ .path = "A/B" }` (the centre of that node's rect) or `.{ .x = 10, .y = 20 }` (drawable pixels).
+A path resolves in the registered screens (below) through `Tree.find`, relative to the screen root, reads the
+node's rect, maps canvas to drawable pixels with the screen's layout (`ui.layout.canvasToDevice`: scale and
+letterbox margins included) and fails if the node is missing, invisible, has no area, or another unrelated node
+is drawn over its centre (`"A" is covered at its centre by "B"`). The mapping uses the `screen.view` the game last
+set, so keep it current every frame as the examples do.
+
+| Step | Meaning |
+|---|---|
+| `.{ .wait_frames = n }` | The next step starts `n` frames later. |
+| `.{ .wait_seconds = s }` | `round(s * hz)` frames at the fixed step. |
+| `.{ .tap = target }` | Pointer down, then up one frame later at the same point. |
+| `.{ .long_press = .{ .target = t, .frames = 30 } }` | Down, hold, up `frames` frames after the down (default 30). |
+| `.{ .drag = .{ .from = a, .to = b, .frames = 10 } }` | Down at `a`, a move per frame along the line, up at `b` after `frames` frames. |
+| `.{ .key = .{ .key = .backspace, .shift = false, .ctrl = false, .alt = false } }` | An editing key: the host's `app.Key` (`left right home end backspace delete enter escape select_all copy paste cut`). Injected as the SDL key press that `mapKey` maps back, so it is a `.key` event after `startTextWith` and a raw `.sdl` event otherwise. |
+| `.{ .key_raw = .{ .code = 0x61, .mod = 0 } }` | An SDL keycode and `SDL_Keymod` bits, as a raw `.sdl` key-down event (or `.key` when `mapKey` claims it). |
+| `.{ .text = "hello" }` | One committed-text event (`.text`), at most 1023 bytes. |
+| `.{ .wait_until = .{ .visible = "P", .timeout_frames = 600 } }` | Waits until the condition holds, failing at the timeout (default 600). Exactly one of `.visible`, `.hidden`, `.exists` (paths) or `.text_equals = .{ .path, .equals }`. `hidden` also holds for a missing node. |
+| `.{ .expect = .{ .text = .{ .path = "P", .equals = "3" } } }` | Fails now unless it holds. Forms: `.visible`, `.not_visible` (invisible or missing), `.exists`, `.text`. The message names what it saw: `text of "Counter" is "0", expected "9"`. |
+| `.{ .shot = "a.png" }` | A PNG of the frame this step runs in (see Shots). |
+| `.{ .call = .{ .name = "reset", .args = "" } }` | Runs a command the game registered; an error fails the step. |
+| `.{ .log = "msg" }` | Prints `script <file>: msg` to stderr. |
+| `.quit` | Ends the run successfully. |
+
+`text` reads a node's literal string, or its key through the active locale; rich text nodes have no readable text.
+`expect` runs before that frame's tick, so it sees the state after the previous frame.
+
+### What a game does
+
+Nothing, to be driven by coordinates. To use paths, shots and commands it registers three things, all no-ops
+when no script runs:
+
+```zig
+// init: let scripts address the screen by node path. The name is optional; with one, paths start "Name/...".
+try ctx.agent.addScreen(null, &screen);            // removeScreen(&screen) before destroying it
+try ctx.agent.register("reset", game, resetFn);    // fn (userdata: ?*anyopaque, args: []const u8) anyerror!void
+
+// frame(), after drawer.present(...): captures when a script asked for a shot this frame.
+host.agent.captureFrame(ctx, &drawer, display);   // the same gpu.Frame that was presented
+```
+
+Also on the context: `ctx.agent_seed: ?u64` (seed the game's RNG with it when set) and `ctx.agent_active: bool`
+(a script, recording or fixed step is on). The game cannot otherwise tell scripted input from real input: the host
+synthesises the same `Event` values through the same paths. Pointer input is delivered in drawable pixels through the
+shell's pointer tracker (gestures and `ctx.pointer` work); keys and text enter as SDL key and text events; the
+pointer clock is the simulated frame time, so long presses are deterministic.
+
+### Shots
+
+`captureFrame` renders the presented `gpu.Frame` again into an offscreen target the size of the drawable and writes
+a PNG (the host-shot path: `Offscreen`, `Drawer.render`, `writePng`). A `shot` step fails the run when the game did
+not call it that frame. Parent directories of the path are created. Shots allocate; this is the one exception to the
+zero-allocation-per-frame rule, and only on frames that shoot. Everything else a script does allocates nothing once
+loaded, and an inactive agent costs a branch per frame.
+
+### Recorder
+
+`--gk-record out.zon` writes what the user did as a script. A press and release becomes `tap` (released within one
+frame), `long_press` (held longer), or `drag` (moved more than 12 px: end points and duration are kept, not the
+path). Targets are node paths when the frontmost node under the point is unique and registered, else coordinates.
+Keys become `key` (editing keys) or `key_raw`, committed text becomes `text`, idle frames become `wait_frames`. Replay
+runs one input step per frame at least, so two inputs recorded in the same frame replay a frame apart; otherwise a
+recording replays the same input at the same frames. Edit the result by hand to add `expect` and `shot` steps.
+
+### Determinism contract
+
+With `--gk-headless --gk-fixed-step` (implied by `--gk-script`) a run depends only on the script, the seed, the game
+and the build: one tick per frame at `1/hz`, simulated pointer time, no wall clock. Two runs with the same seed give
+byte-identical shots on lavapipe (`zig build test-agent` checks this for the example and checks that another seed
+differs). A game owns the rest: it must seed its RNG from `ctx.agent_seed`, read time only from `dt`, and keep
+non-deterministic sources (wall clock, threads, network) out of what a script checks.
+
+### For agents: verify a flow
+
+1. Register the screens and commands the flow needs (above). Give every node a script touches a stable name.
+2. Write `flows/<name>.zon`: wait for the screen (`wait_until .visible`), act (`tap`, `text`, `key`), assert
+   (`expect`), and `shot` the end state. Prefer paths over coordinates.
+3. Run it headless: `game --gk-script flows/<name>.zon --gk-headless --gk-out artifacts/shots`. A non-zero exit
+   prints the step and the reason; fix the game or the script and rerun.
+4. Look at the shot. A passing script is not a visual check.
+5. To start from real play, `--gk-record flows/draft.zon`, play the flow, then add `expect` and `shot` steps.
+
+The reference is `example/agent.zig` with `example/scripts/smoke.zon`; `tests/agent.zig` runs it as a child process
+(exit codes, failure messages, shot determinism) and unit tests cover parsing, target resolution, step timing and
+the recorder round trip.
+
 ## Assets
 
 Use `host.assets.read(allocator, path)` at load time and free its returned slice with that allocator.
@@ -706,6 +845,8 @@ zig build test --summary all
 zig build
 zig build shaders -Dregenerate-shaders=true
 zig build cross
+zig build agent-smoke        # drive the example headless with a script (see Agent control)
+zig build test-agent         # the same example as a child process: exit codes, messages, shot determinism
 ```
 
 `scripts/shaders.sh` covers `quad.vert`, `sprite-instanced.vert`, the fragment shaders and the Effekseer shaders

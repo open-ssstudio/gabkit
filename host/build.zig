@@ -29,6 +29,17 @@ pub fn build(b: *std.Build) void {
     const debug = addHost(b, target, .debug, effekseer) orelse return;
     const tests = b.addTest(.{ .root_module = debug.host });
     test_step.dependOn(&b.addRunArtifact(tests).step);
+
+    // The example a script drives; `agent-smoke` runs it headless and fails on a non-zero exit.
+    const agent_exe = executable(b, debug, "host-agent-example", "example/agent.zig");
+    const agent_smoke = b.addRunArtifact(agent_exe);
+    agent_smoke.addArg("--gk-script");
+    agent_smoke.addFileArg(b.path("example/scripts/smoke.zon"));
+    agent_smoke.addArgs(&.{ "--gk-headless", "--gk-out", "artifacts/agent-smoke" });
+    agent_smoke.setEnvironmentVariable("XDG_DATA_HOME", "artifacts/agent-prefs");
+    agent_smoke.has_side_effects = true;
+    agent_smoke.stdio = .inherit;
+    b.step("agent-smoke", "Drive the example headless with its smoke script; a failed step exits with code 2").dependOn(&agent_smoke.step);
     if (target.result.os.tag == .linux and !target.result.abi.isAndroid() and
         target.result.cpu.arch == b.graph.host.result.cpu.arch and
         (target.result.cpu.arch == .x86_64 or target.result.cpu.arch == .aarch64))
@@ -74,6 +85,22 @@ pub fn build(b: *std.Build) void {
         shell.stdio = .inherit;
         b.step("test-shell", "Measure allocations in the SDL callback shell").dependOn(&shell.step);
         test_step.dependOn(&shell.step);
+
+        const agent_runner = b.addExecutable(.{
+            .name = "agent-test",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tests/agent.zig"),
+                .target = debug.host.resolved_target.?,
+                .optimize = .debug,
+            }),
+        });
+        const agent_tests = b.addRunArtifact(agent_runner);
+        agent_tests.addArtifactArg(agent_exe);
+        agent_tests.addArgs(&.{ ".", "artifacts/agent-test" });
+        agent_tests.has_side_effects = true;
+        agent_tests.stdio = .inherit;
+        b.step("test-agent", "Run the agent example as a child process: exit codes, messages, shot determinism").dependOn(&agent_tests.step);
+        test_step.dependOn(&agent_tests.step);
     }
 
     const audio_tests = b.allocator.create(std.Build.Module) catch @panic("out of memory");

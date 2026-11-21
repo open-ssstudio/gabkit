@@ -1,0 +1,849 @@
+//! Agent control, part 1: scripted runs. `Agent` lives in `app.Context.agent`; the host pumps it once per frame, before
+//! `tick`, and delivers the inputs it returns through the same paths as SDL input. See docs/host.md "Agent control".
+//! Every step is a command a later live-control socket can feed one at a time through the same state machine.
+const std = @import("std");
+const host = @import("../../root.zig");
+const sdl = host.sdl;
+const ui = host.ui;
+const Vec2 = host.input.Vec2;
+pub const format = @import("script.zig");
+pub const flags = @import("flags.zig");
+pub const record = @import("record.zig");
+pub const Script = format.Script;
+pub const Step = format.Step;
+pub const Target = format.Target;
+pub const Flags = flags.Flags;
+
+/// Input the agent asks the host to inject this frame.
+pub const Input = union(enum) {
+    pointer_down: Vec2,
+    pointer_move: Vec2,
+    pointer_up: Vec2,
+    key: format.KeyPress,
+    key_raw: format.RawKey,
+    /// Borrowed from the script.
+    text: []const u8,
+};
+
+pub const exit_script_failed = 2;
+
+pub const Agent = struct {
+    pub const max_screens = 8;
+    pub const max_commands = 32;
+    pub const max_inputs = 32;
+    pub const Status = enum { running, passed, failed };
+    /// `args` is the step's argument string, empty when none.
+    pub const CommandFn = *const fn (userdata: ?*anyopaque, args: []const u8) anyerror!void;
+
+    const ScreenEntry = struct { name: ?[]const u8, screen: *ui.Screen };
+    const Command = struct { name: []const u8, userdata: ?*anyopaque, run: CommandFn };
+    const Press = struct { from: Vec2, to: Vec2, frames: u32, moves: bool };
+    const Found = struct { screen: *ui.Screen, id: ui.tree.Id };
+    const Cond = enum { visible, hidden, exists, text };
+
+    /// Per-frame work is needed: a script, a recording or a fixed step.
+    on: bool = false,
+    seed: ?u64 = null,
+    /// Frames advance one tick of `1 / fixed_hz` each, whatever the wall clock says.
+    fixed_hz: ?u16 = null,
+    hz: u16 = 60,
+    out_dir: []const u8 = ".",
+    /// The frame being processed; the first is 0.
+    frame: u32 = 0,
+    status: Status = .running,
+
+    has_script: bool = false,
+    script_name: []const u8 = "",
+    steps: []const Step = &.{},
+    max_frames: u32 = 36000,
+    arena: ?std.heap.ArenaAllocator = null,
+    recorder: ?record.Recorder = null,
+    record_path: []const u8 = "",
+
+    screens: [max_screens]ScreenEntry = undefined,
+    screen_count: u8 = 0,
+    commands: [max_commands]Command = undefined,
+    command_count: u8 = 0,
+
+    next: u32 = 0,
+    current: ?Step = null,
+    current_index: u32 = 0,
+    kind: []const u8 = "",
+    phase: u8 = 0,
+    count: u32 = 0,
+    press: Press = undefined,
+    inputs: [max_inputs]Input = undefined,
+    input_len: u8 = 0,
+    shot_pending: bool = false,
+    shot_buf: [1024:0]u8 = undefined,
+    shot_len: usize = 0,
+    reason: [256]u8 = undefined,
+    reason_len: usize = 0,
+    scratch: [192]u8 = undefined,
+    name_buf: [256]u8 = undefined,
+
+    /// Builds the agent from the parsed flags. Prints the reason and returns `error.InvalidScript` for a script that
+    /// cannot be read, parsed or validated; call before SDL starts.
+    pub fn init(f: Flags, hz: u16) error{InvalidScript}!Agent {
+        var a: Agent = .{ .hz = hz, .seed = f.seed, .out_dir = f.out, .fixed_hz = f.fixed_hz };
+        errdefer a.deinit();
+        if (f.script) |path| try a.loadScript(path);
+        if (a.has_script and a.fixed_hz == null) a.fixed_hz = hz;
+        if (a.fixed_hz) |fixed| a.hz = fixed;
+        if (f.record) |path| {
+            a.recorder = record.Recorder.init(std.heap.c_allocator);
+            a.record_path = path;
+        }
+        a.on = a.has_script or a.recorder != null or a.fixed_hz != null;
+        return a;
+    }
+
+    pub fn deinit(a: *Agent) void {
+        if (a.arena) |*arena| arena.deinit();
+        if (a.recorder) |*r| r.deinit();
+        a.* = .{};
+    }
+
+    fn loadScript(a: *Agent, path: []const u8) error{InvalidScript}!void {
+        const gpa = std.heap.c_allocator;
+        const pathz = gpa.dupeSentinel(u8, path, 0) catch return error.InvalidScript;
+        defer gpa.free(pathz);
+        var size: usize = 0;
+        const raw = sdl.SDL_LoadFile(pathz.ptr, &size) orelse {
+            std.debug.print("script {s}: cannot read: {s}\n", .{ path, sdl.SDL_GetError() });
+            return error.InvalidScript;
+        };
+        defer sdl.SDL_free(raw);
+        try a.setScript(path, @as([*]const u8, @ptrCast(raw))[0..size]);
+    }
+
+    /// Parses and validates `bytes`; on failure prints the line and column (or the step) and returns `error.InvalidScript`.
+    pub fn setScript(a: *Agent, name: []const u8, bytes: []const u8) error{InvalidScript}!void {
+        if (a.arena == null) a.arena = .init(std.heap.c_allocator);
+        const arena = a.arena.?.allocator();
+        const source = arena.dupeSentinel(u8, bytes, 0) catch return error.InvalidScript;
+        var diagnostics: std.zon.parse.Diagnostics = undefined;
+        const parsed = format.parse(std.heap.c_allocator, arena, source, &diagnostics) catch |failure| {
+            if (failure == error.ParseZon) std.debug.print("{f}", .{diagnostics.fmt(name)}) else std.debug.print("script {s}: out of memory\n", .{name});
+            return error.InvalidScript;
+        };
+        if (format.validate(parsed)) |problem| {
+            std.debug.print("script {s} step {d}: {s}\n", .{ name, problem.step, problem.message });
+            return error.InvalidScript;
+        }
+        a.has_script = true;
+        a.script_name = name;
+        a.steps = parsed.steps;
+        a.max_frames = parsed.max_frames;
+        if (a.seed == null) a.seed = parsed.seed;
+    }
+
+    /// Lets scripts address `screen`'s nodes by path. With a `name`, paths start with `name/`; without one the path is
+    /// relative to the screen root. The screen must stay alive until `removeScreen`.
+    pub fn addScreen(a: *Agent, name: ?[]const u8, screen: *ui.Screen) error{TooManyScreens}!void {
+        if (a.screen_count == max_screens) return error.TooManyScreens;
+        a.screens[a.screen_count] = .{ .name = name, .screen = screen };
+        a.screen_count += 1;
+    }
+
+    pub fn removeScreen(a: *Agent, screen: *ui.Screen) void {
+        var kept: u8 = 0;
+        for (a.screens[0..a.screen_count]) |entry| {
+            if (entry.screen == screen) continue;
+            a.screens[kept] = entry;
+            kept += 1;
+        }
+        a.screen_count = kept;
+    }
+
+    /// Makes `call` steps with this `name` run `run`. `name` must outlive the agent.
+    pub fn register(a: *Agent, name: []const u8, userdata: ?*anyopaque, callback: CommandFn) error{TooManyCommands}!void {
+        if (a.command_count == max_commands) return error.TooManyCommands;
+        a.commands[a.command_count] = .{ .name = name, .userdata = userdata, .run = callback };
+        a.command_count += 1;
+    }
+
+    pub fn exitCode(a: *const Agent) u8 {
+        return if (a.status == .failed) exit_script_failed else 0;
+    }
+
+    /// The script is over: passed, failed or quit.
+    pub fn finished(a: *const Agent) bool {
+        return a.has_script and a.status != .running;
+    }
+
+    /// Why the run failed; empty otherwise.
+    pub fn message(a: *const Agent) []const u8 {
+        return if (a.status == .failed) a.reason[0..a.reason_len] else "";
+    }
+
+    /// Simulated time of the current frame in nanoseconds.
+    pub fn timeNs(a: *const Agent) u64 {
+        return @as(u64, a.frame) * std.time.ns_per_s / a.hz;
+    }
+
+    // Running a script
+
+    /// Runs the steps due this frame and returns the input to inject before `tick`. The first frame is a warm-up so
+    /// the game has laid out its screens; steps start on frame 1.
+    pub fn pump(a: *Agent) []const Input {
+        a.input_len = 0;
+        if (!a.has_script or a.status != .running or a.frame < 1) return &.{};
+        if (a.frame > a.max_frames) {
+            a.fail("not finished after {d} frames (max_frames)", .{a.max_frames});
+            return &.{};
+        }
+        while (a.status == .running) {
+            if (a.current == null) {
+                if (a.next >= a.steps.len) {
+                    a.status = .passed;
+                    break;
+                }
+                a.current = a.steps[a.next];
+                a.current_index = a.next;
+                a.kind = @tagName(std.meta.activeTag(a.steps[a.next]));
+                a.next += 1;
+                a.phase = 0;
+                a.count = 0;
+            }
+            if (!a.run(a.current.?)) break;
+        }
+        return a.inputs[0..a.input_len];
+    }
+
+    /// Call after the frame: fails a requested shot the game did not capture, then advances the frame counter.
+    pub fn endFrame(a: *Agent) void {
+        if (a.shot_pending and a.status == .running) a.fail("the game did not capture the frame; call host.agent.captureFrame from frame()", .{});
+        a.frame +%= 1;
+    }
+
+    fn emit(a: *Agent, input: Input) void {
+        std.debug.assert(a.input_len < max_inputs);
+        a.inputs[a.input_len] = input;
+        a.input_len += 1;
+    }
+
+    fn fail(a: *Agent, comptime fmt: []const u8, args: anytype) void {
+        const text = std.fmt.bufPrint(&a.reason, fmt, args) catch a.reason[0..];
+        a.reason_len = text.len;
+        a.status = .failed;
+        a.current = null;
+        std.debug.print("script {s} step {d} ({s}): {s}\n", .{ a.script_name, a.current_index + 1, a.kind, text });
+    }
+
+    fn note(a: *Agent, comptime fmt: []const u8, args: anytype) []const u8 {
+        return std.fmt.bufPrint(&a.scratch, fmt, args) catch a.scratch[0..];
+    }
+
+    /// True when the step is done and the next one may start in this frame; false ends the frame's work.
+    fn run(a: *Agent, step: Step) bool {
+        switch (step) {
+            .wait_frames => |n| return a.wait(n),
+            .wait_seconds => |s| return a.wait(@intFromFloat(@round(s * @as(f32, @floatFromInt(a.hz))))),
+            .tap => |t| return a.pressStep(t, t, 1, false),
+            .long_press => |p| return a.pressStep(p.target, p.target, p.frames, false),
+            .drag => |d| return a.pressStep(d.from, d.to, d.frames, true),
+            .key => |k| a.emit(.{ .key = k }),
+            .key_raw => |k| a.emit(.{ .key_raw = k }),
+            .text => |t| a.emit(.{ .text = t }),
+            .wait_until => |w| {
+                const unmet = a.checkWait(w) orelse return a.done();
+                if (a.count >= w.timeout_frames) {
+                    a.fail("timed out after {d} frames: {s}", .{ w.timeout_frames, unmet });
+                    return false;
+                }
+                a.count += 1;
+                return false;
+            },
+            .expect => |e| {
+                const unmet = switch (e) {
+                    .visible => |p| a.check(.visible, p, ""),
+                    .not_visible => |p| a.check(.hidden, p, ""),
+                    .exists => |p| a.check(.exists, p, ""),
+                    .text => |t| a.check(.text, t.path, t.equals),
+                };
+                if (unmet) |reason| {
+                    a.fail("{s}", .{reason});
+                    return false;
+                }
+                return a.done();
+            },
+            .shot => |path| {
+                const joined = if (std.fs.path.isAbsolute(path) or std.mem.eql(u8, a.out_dir, "."))
+                    std.fmt.bufPrint(&a.shot_buf, "{s}", .{path})
+                else
+                    std.fmt.bufPrint(&a.shot_buf, "{s}/{s}", .{ a.out_dir, path });
+                const written = joined catch {
+                    a.fail("the shot path is too long", .{});
+                    return false;
+                };
+                a.shot_buf[written.len] = 0;
+                a.shot_len = written.len;
+                a.shot_pending = true;
+            },
+            .call => |c| {
+                const command = for (a.commands[0..a.command_count]) |cmd| {
+                    if (std.mem.eql(u8, cmd.name, c.name)) break cmd;
+                } else {
+                    a.fail("no command \"{s}\" is registered", .{c.name});
+                    return false;
+                };
+                command.run(command.userdata, c.args) catch |failure| {
+                    a.fail("command \"{s}\" failed: {s}", .{ c.name, @errorName(failure) });
+                    return false;
+                };
+                return a.done();
+            },
+            .log => |m| {
+                std.debug.print("script {s}: {s}\n", .{ a.script_name, m });
+                return a.done();
+            },
+            .quit => a.status = .passed,
+        }
+        a.current = null;
+        return false;
+    }
+
+    fn done(a: *Agent) bool {
+        a.current = null;
+        return true;
+    }
+
+    fn wait(a: *Agent, frames: u32) bool {
+        if (a.count >= frames) return a.done();
+        a.count += 1;
+        return false;
+    }
+
+    /// Down in this frame, then (for a drag) a move per frame, then up `frames` frames after the down.
+    fn pressStep(a: *Agent, from: Target, to: Target, frames: u32, moves: bool) bool {
+        if (a.phase == 0) {
+            const start = a.resolve(from, true) orelse return false;
+            const end = if (moves) (a.resolve(to, false) orelse return false) else start;
+            a.press = .{ .from = start, .to = end, .frames = frames, .moves = moves };
+            a.phase = 1;
+            a.count = 0;
+            a.emit(.{ .pointer_down = start });
+            return false;
+        }
+        a.count += 1;
+        const p = a.press;
+        if (a.count < frames) {
+            if (p.moves) {
+                const t = @as(f32, @floatFromInt(a.count)) / @as(f32, @floatFromInt(frames));
+                a.emit(.{ .pointer_move = .{ .x = p.from.x + (p.to.x - p.from.x) * t, .y = p.from.y + (p.to.y - p.from.y) * t } });
+            }
+        } else {
+            if (p.moves) a.emit(.{ .pointer_move = p.to });
+            a.emit(.{ .pointer_up = p.to });
+            a.current = null;
+        }
+        return false;
+    }
+
+    // Looking at the UI
+
+    /// A path starting with a registered screen's name addresses that screen; unnamed screens take the whole path.
+    pub fn find(a: *const Agent, path: []const u8) ?Found {
+        for (a.screens[0..a.screen_count]) |entry| {
+            const rest = if (entry.name) |name| strip(path, name) orelse continue else path;
+            if (entry.screen.runtime.find(rest)) |id| return .{ .screen = entry.screen, .id = id };
+        }
+        return null;
+    }
+
+    fn strip(path: []const u8, name: []const u8) ?[]const u8 {
+        if (!std.mem.startsWith(u8, path, name)) return null;
+        if (path.len == name.len) return "";
+        return if (path[name.len] == '/') path[name.len + 1 ..] else null;
+    }
+
+    /// Drawable pixels for a target: the centre of the node's rect through the screen's layout mapping.
+    /// Failures are recorded and return null. A press must not land on an unrelated node drawn over the target.
+    pub fn resolve(a: *Agent, t: Target, press: bool) ?Vec2 {
+        const path = t.path orelse return .{ .x = t.x.?, .y = t.y.? };
+        const found = a.find(path) orelse {
+            a.fail("node \"{s}\" does not exist", .{path});
+            return null;
+        };
+        const info = found.screen.read(found.id) catch |failure| {
+            a.fail("cannot lay out \"{s}\": {s}", .{ path, @errorName(failure) });
+            return null;
+        };
+        if (!info.visible) {
+            a.fail("node \"{s}\" is not visible", .{path});
+            return null;
+        }
+        if (info.rect.w <= 0 or info.rect.h <= 0) {
+            a.fail("node \"{s}\" has no area", .{path});
+            return null;
+        }
+        const rt = &found.screen.runtime;
+        const centre = ui.layout.canvasToDevice(rt, .{ info.rect.x + info.rect.w / 2, info.rect.y + info.rect.h / 2 });
+        if (press) {
+            const hit = found.screen.hitTest(centre[0], centre[1], null) catch null;
+            if (hit) |id| if (!related(rt, id, found.id)) {
+                a.fail("\"{s}\" is covered at its centre by \"{s}\"", .{ path, rt.readNode(id).?.p.name });
+                return null;
+            };
+        }
+        return .{ .x = centre[0], .y = centre[1] };
+    }
+
+    fn related(rt: *const ui.tree.Tree, x: ui.tree.Id, y: ui.tree.Id) bool {
+        return contains(rt, x, y) or contains(rt, y, x);
+    }
+
+    /// Whether `inner` is `outer` or one of its descendants.
+    fn contains(rt: *const ui.tree.Tree, outer: ui.tree.Id, inner: ui.tree.Id) bool {
+        const target = rt.slot(outer) orelse return false;
+        var index: ?ui.tree.Index = rt.slot(inner);
+        while (index) |i| : (index = rt.nodes[i].parent) if (i == target) return true;
+        return false;
+    }
+
+    /// The text a node shows now: a literal, or a key through the active locale. Null for rich text and non-text nodes.
+    pub fn textOf(a: *const Agent, path: []const u8) ?[]const u8 {
+        const found = a.find(path) orelse return null;
+        const rt = &found.screen.runtime;
+        const style = (rt.readNode(found.id) orelse return null).p.text orelse return null;
+        return switch (style.str) {
+            .literal => |s| s,
+            .key => |k| if (rt.localize) |loc| loc.lookup(loc.ptr, k) else k,
+            else => null,
+        };
+    }
+
+    /// Null when the condition holds, else why not.
+    fn check(a: *Agent, cond: Cond, path: []const u8, want: []const u8) ?[]const u8 {
+        const found = a.find(path) orelse return if (cond == .hidden) null else a.note("node \"{s}\" does not exist", .{path});
+        switch (cond) {
+            .exists => return null,
+            .visible, .hidden => {
+                const info = found.screen.read(found.id) catch |failure| return a.note("cannot lay out \"{s}\": {s}", .{ path, @errorName(failure) });
+                if (cond == .visible) return if (info.visible) null else a.note("node \"{s}\" is not visible", .{path});
+                return if (!info.visible) null else a.note("node \"{s}\" is visible", .{path});
+            },
+            .text => {
+                const got = a.textOf(path) orelse return a.note("node \"{s}\" has no readable text", .{path});
+                return if (std.mem.eql(u8, got, want)) null else a.note("text of \"{s}\" is \"{s}\", expected \"{s}\"", .{ path, got, want });
+            },
+        }
+    }
+
+    fn checkWait(a: *Agent, w: format.WaitUntil) ?[]const u8 {
+        if (w.visible) |p| return a.check(.visible, p, "");
+        if (w.hidden) |p| return a.check(.hidden, p, "");
+        if (w.exists) |p| return a.check(.exists, p, "");
+        const t = w.text_equals.?;
+        return a.check(.text, t.path, t.equals);
+    }
+
+    // Recording
+
+    /// Call for every pointer event the host accepts. A no-op unless recording.
+    pub fn recordPointer(a: *Agent, action: enum { down, move, up }, pos: Vec2) void {
+        const r = &(a.recorder orelse return);
+        const named = if (action == .move) null else a.nameAt(pos);
+        switch (action) {
+            .down => r.down(a.frame, pos, named) catch return recordFailed(),
+            .move => r.move(pos),
+            .up => r.up(a.frame, pos, named) catch return recordFailed(),
+        }
+    }
+
+    pub fn recordKey(a: *Agent, code: u32, mod: u16) void {
+        const r = &(a.recorder orelse return);
+        r.key(a.frame, code, mod) catch recordFailed();
+    }
+
+    pub fn recordText(a: *Agent, bytes: []const u8) void {
+        const r = &(a.recorder orelse return);
+        r.text(a.frame, bytes) catch recordFailed();
+    }
+
+    fn recordFailed() void {
+        sdl.SDL_Log("GabKit agent: recording ran out of memory; the script is incomplete");
+    }
+
+    /// The path of the frontmost node under `pos` when it names that node uniquely, else null.
+    fn nameAt(a: *Agent, pos: Vec2) ?[]const u8 {
+        for (a.screens[0..a.screen_count]) |entry| {
+            const rt = &entry.screen.runtime;
+            const hit = (entry.screen.hitTest(pos.x, pos.y, null) catch continue) orelse continue;
+            var index = rt.slot(hit) orelse continue;
+            var end = a.name_buf.len;
+            while (index != 0) {
+                const name = rt.nodes[index].p.name;
+                if (end < name.len + 1) return null;
+                end -= name.len;
+                @memcpy(a.name_buf[end..][0..name.len], name);
+                end -= 1;
+                a.name_buf[end] = '/';
+                index = rt.nodes[index].parent orelse break;
+            }
+            if (end == a.name_buf.len) continue;
+            var path: []const u8 = a.name_buf[end + 1 ..];
+            if (entry.name) |name| {
+                if (end < name.len + 1) return null;
+                end -= name.len;
+                @memcpy(a.name_buf[end..][0..name.len], name);
+                a.name_buf[end + name.len] = '/';
+                path = a.name_buf[end..];
+            }
+            const again = a.find(path) orelse return null;
+            return if (again.screen == entry.screen and again.id == hit) path else null;
+        }
+        return null;
+    }
+
+    /// Writes the recording, if any, to `--gk-record`'s path. Call once at shutdown.
+    pub fn finishRecording(a: *Agent) void {
+        const r = &(a.recorder orelse return);
+        var out: std.Io.Writer.Allocating = .init(std.heap.c_allocator);
+        defer out.deinit();
+        r.write(&out.writer, a.seed) catch return recordFailed();
+        const pathz = std.heap.c_allocator.dupeSentinel(u8, a.record_path, 0) catch return recordFailed();
+        defer std.heap.c_allocator.free(pathz);
+        if (!sdl.SDL_SaveFile(pathz.ptr, out.written().ptr, out.written().len))
+            std.debug.print("gk: cannot write {s}: {s}\n", .{ a.record_path, sdl.SDL_GetError() })
+        else
+            std.debug.print("gk: recorded {d} steps to {s}\n", .{ r.steps.items.len, a.record_path });
+    }
+};
+
+/// Call from `frame()` after presenting: when a script asked for a shot this frame, renders `frame` again into an
+/// offscreen target the size of the drawable and writes it as a PNG. Costs a flag test otherwise. Shots allocate, which
+/// the zero-allocation rule exempts; the flag is the only per-frame cost.
+pub fn captureFrame(ctx: *host.app.Context, drawer: *host.gpu.Drawer, frame: host.gpu.Frame) void {
+    const a = &ctx.agent;
+    if (!a.shot_pending) return;
+    a.shot_pending = false;
+    const path = a.shot_buf[0..a.shot_len :0];
+    writeShot(ctx, drawer, frame, path) catch |failure| a.fail("shot \"{s}\" failed: {s} {s}", .{ path, @errorName(failure), sdl.SDL_GetError() });
+}
+
+fn writeShot(ctx: *host.app.Context, drawer: *host.gpu.Drawer, frame: host.gpu.Frame, path: [:0]const u8) !void {
+    if (std.fs.path.dirname(path)) |dir| {
+        var buf: [1024:0]u8 = undefined;
+        if (dir.len >= buf.len) return error.PathTooLong;
+        @memcpy(buf[0..dir.len], dir);
+        buf[dir.len] = 0;
+        if (!sdl.SDL_CreateDirectory(&buf)) return error.CreateDirectory;
+    }
+    var target = try host.gpu.Offscreen.init(ctx.device, @intFromFloat(ctx.metrics.pixels[0]), @intFromFloat(ctx.metrics.pixels[1]));
+    defer target.deinit();
+    var again = frame;
+    // The present that came first already uploaded this frame's glyphs.
+    if (again.text) |*text| text.uploads = &.{};
+    _ = try drawer.render(target, again);
+    try target.writePng(std.heap.c_allocator, path);
+}
+
+/// Headless runs prefer Mesa's lavapipe: a software rasteriser claims the offscreen window's swapchain on any machine
+/// and renders the same pixels everywhere. Only when the user has not chosen a Vulkan driver. Call before SDL starts.
+pub fn applyHeadless() void {
+    _ = sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen", sdl.SDL_HINT_OVERRIDE);
+    _ = sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_AUDIO_DRIVER, "dummy", sdl.SDL_HINT_OVERRIDE);
+    if (@import("builtin").os.tag != .linux) return;
+    if (sdl.SDL_getenv("VK_DRIVER_FILES") != null or sdl.SDL_getenv("VK_ICD_FILENAMES") != null) return;
+    const arch = @tagName(@import("builtin").cpu.arch);
+    for ([_][]const u8{ "/usr/share/vulkan/icd.d", "/etc/vulkan/icd.d", "/usr/local/share/vulkan/icd.d" }) |dir| {
+        var buf: [128:0]u8 = undefined;
+        const found = std.fmt.bufPrint(&buf, "{s}/lvp_icd.{s}.json", .{ dir, arch }) catch return;
+        buf[found.len] = 0;
+        if (sdl.SDL_GetPathInfo(&buf, null)) {
+            _ = sdl.SDL_setenv_unsafe("VK_DRIVER_FILES", &buf, 0);
+            return;
+        }
+    }
+}
+
+// Tests
+
+const TestUi = struct {
+    engine: host.text.Engine,
+    project: ui.Project,
+    screen: ui.Screen,
+
+    const nodes = [_]ui.uib.Node{
+        .{ .end = 6, .component = null, .local = .{ .name = "Root" } },
+        .{ .end = 2, .component = null, .local = .{ .name = "Box", .offset = .{ 10, 20 }, .size = .{ .w = .{ .px = 30 }, .h = .{ .px = 40 } } } },
+        .{ .end = 3, .component = null, .local = .{
+            .name = "Label",
+            .offset = .{ 10, 70 },
+            .size = .{ .w = .{ .px = 60 }, .h = .{ .px = 20 } },
+            .text = .{ .style = "t", .str = .{ .literal = "3" } },
+        } },
+        .{ .end = 4, .component = null, .local = .{ .name = "Under", .offset = .{ 50, 20 }, .size = .{ .w = .{ .px = 30 }, .h = .{ .px = 40 } } } },
+        .{ .end = 5, .component = null, .local = .{ .name = "Over", .offset = .{ 50, 20 }, .size = .{ .w = .{ .px = 30 }, .h = .{ .px = 40 } } } },
+        .{ .end = 6, .component = null, .local = .{ .name = "Gone", .visible = false, .offset = .{ 10, 120 }, .size = .{ .w = .{ .px = 30 }, .h = .{ .px = 40 } } } },
+    };
+
+    fn init(t: *TestUi, pixels: [2]f32) !void {
+        const a = std.testing.allocator;
+        t.engine = try host.text.Engine.init(a, .failing, .{});
+        errdefer t.engine.deinit();
+        _ = try t.engine.addStyle(.{ .name = "t", .fonts = host.text.bundled_fonts[0..1], .size = 14 });
+        t.project = .{
+            .arena = .init(a),
+            .model = .{
+                .documents = &.{.{ .name = "Test", .kind = .screen, .canvas = .{ 100, 200 }, .base = null, .root = 0, .exposes = &.{}, .states = &.{}, .behaviors = &.{} }},
+                .nodes = &nodes,
+                .textures = &.{},
+            },
+            .content_hash = 0,
+        };
+        t.screen = try t.project.create(a, "Test", .{ .pixels = pixels, .engine = t.engine.apiEngine() });
+    }
+
+    fn deinit(t: *TestUi) void {
+        t.screen.deinit();
+        t.project.deinit();
+        t.engine.deinit();
+    }
+};
+
+fn testAgent(ts: *TestUi, source: []const u8) !Agent {
+    var a: Agent = .{ .hz = 60 };
+    errdefer a.deinit();
+    try a.setScript("test.zon", source);
+    try a.addScreen(null, &ts.screen);
+    return a;
+}
+
+test "a path target resolves to the node centre in drawable pixels, scaled and letterboxed" {
+    var ts: TestUi = undefined;
+    try ts.init(.{ 200, 400 });
+    defer ts.deinit();
+    var a: Agent = .{};
+    try a.addScreen(null, &ts.screen);
+    const box: Target = .{ .path = "Box" };
+    const p = a.resolve(box, true).?;
+    try std.testing.expectEqual(Vec2{ .x = 50, .y = 80 }, p);
+    try std.testing.expectEqual(ts.screen.runtime.find("Box"), (try ts.screen.hitTest(p.x, p.y, null)));
+
+    // A wider drawable letterboxes the 100 x 200 canvas: the same node moves right by the margin.
+    ts.screen.view = ui.layout.defaultView(&ts.screen.runtime, .{ 400, 400 });
+    const wide = a.resolve(box, true).?;
+    try std.testing.expectEqual(@as(f32, 150), wide.x);
+    try std.testing.expectEqual(@as(f32, 80), wide.y);
+    try std.testing.expectEqual(ts.screen.runtime.find("Box"), (try ts.screen.hitTest(wide.x, wide.y, null)));
+    try std.testing.expectEqual(Vec2{ .x = 3, .y = 4 }, a.resolve(.{ .x = 3, .y = 4 }, true).?);
+}
+
+test "a screen name prefixes paths when given" {
+    var ts: TestUi = undefined;
+    try ts.init(.{ 200, 400 });
+    defer ts.deinit();
+    var a: Agent = .{};
+    try a.addScreen("Main", &ts.screen);
+    try std.testing.expect(a.find("Main/Box") != null);
+    try std.testing.expect(a.find("Main") != null);
+    try std.testing.expect(a.find("Box") == null);
+    try std.testing.expect(a.find("Mainly/Box") == null);
+    a.removeScreen(&ts.screen);
+    try std.testing.expect(a.find("Main/Box") == null);
+}
+
+const Marks = struct {
+    agent: *Agent,
+    frames: [8]u32 = undefined,
+    n: usize = 0,
+
+    fn mark(userdata: ?*anyopaque, args: []const u8) anyerror!void {
+        const self: *Marks = @ptrCast(@alignCast(userdata));
+        if (std.mem.eql(u8, args, "boom")) return error.Boom;
+        self.frames[self.n] = self.agent.frame;
+        self.n += 1;
+    }
+};
+
+const Seen = struct { u32, Input };
+
+fn drive(a: *Agent, until: u32, seen: *std.ArrayList(Seen)) !void {
+    while (a.frame < until and !a.finished()) {
+        for (a.pump()) |input| try seen.append(std.testing.allocator, .{ a.frame, input });
+        a.endFrame();
+    }
+}
+
+test "steps run at fixed-step frame boundaries and each input step takes its frames" {
+    var ts: TestUi = undefined;
+    try ts.init(.{ 200, 400 });
+    defer ts.deinit();
+    var a = try testAgent(&ts,
+        \\.{ .steps = .{
+        \\    .{ .wait_frames = 2 }, .{ .call = .{ .name = "mark" } },
+        \\    .{ .wait_seconds = 0.5 }, .{ .call = .{ .name = "mark" } },
+        \\    .{ .tap = .{ .path = "Box" } }, .{ .call = .{ .name = "mark" } },
+        \\    .quit,
+        \\} }
+    );
+    defer a.deinit();
+    var marks: Marks = .{ .agent = &a };
+    try a.register("mark", &marks, Marks.mark);
+    var seen: std.ArrayList(Seen) = .empty;
+    defer seen.deinit(std.testing.allocator);
+    try drive(&a, 100, &seen);
+    try std.testing.expectEqual(Agent.Status.passed, a.status);
+    try std.testing.expectEqual(@as(u8, 0), a.exitCode());
+    // Frame 0 is a warm-up; wait_frames 2 starts at frame 1, so the call runs at 3; 0.5 s at 60 Hz is 30 frames.
+    try std.testing.expectEqualSlices(u32, &.{ 3, 33, 35 }, marks.frames[0..marks.n]);
+    try std.testing.expectEqual(@as(usize, 2), seen.items.len);
+    try std.testing.expectEqual(@as(u32, 33), seen.items[0][0]);
+    try std.testing.expectEqualDeep(Input{ .pointer_down = .{ .x = 50, .y = 80 } }, seen.items[0][1]);
+    try std.testing.expectEqual(@as(u32, 34), seen.items[1][0]);
+    try std.testing.expectEqualDeep(Input{ .pointer_up = .{ .x = 50, .y = 80 } }, seen.items[1][1]);
+    // The driver advanced the counter after the last frame.
+    try std.testing.expectEqual(@as(u64, 36 * std.time.ns_per_s / 60), a.timeNs());
+}
+
+test "a wait_until that never holds fails with exit code 2" {
+    var ts: TestUi = undefined;
+    try ts.init(.{ 200, 400 });
+    defer ts.deinit();
+    var a = try testAgent(&ts, ".{ .steps = .{ .{ .wait_until = .{ .visible = \"Gone\", .timeout_frames = 3 } } } }");
+    defer a.deinit();
+    var seen: std.ArrayList(Seen) = .empty;
+    defer seen.deinit(std.testing.allocator);
+    try drive(&a, 100, &seen);
+    try std.testing.expectEqual(Agent.Status.failed, a.status);
+    try std.testing.expectEqual(@as(u8, 2), a.exitCode());
+    try std.testing.expectEqual(@as(u32, 5), a.frame);
+    try std.testing.expectEqualStrings("timed out after 3 frames: node \"Gone\" is not visible", a.message());
+    try std.testing.expectEqualStrings("wait_until", a.kind);
+}
+
+test "expect checks state and names what it saw" {
+    var ts: TestUi = undefined;
+    try ts.init(.{ 200, 400 });
+    defer ts.deinit();
+    var a = try testAgent(&ts,
+        \\.{ .steps = .{
+        \\    .{ .expect = .{ .text = .{ .path = "Label", .equals = "3" } } },
+        \\    .{ .expect = .{ .visible = "Box" } },
+        \\    .{ .expect = .{ .not_visible = "Gone" } },
+        \\    .{ .expect = .{ .not_visible = "Missing" } },
+        \\    .{ .expect = .{ .exists = "Under" } },
+        \\    .{ .expect = .{ .text = .{ .path = "Label", .equals = "4" } } },
+        \\} }
+    );
+    defer a.deinit();
+    var seen: std.ArrayList(Seen) = .empty;
+    defer seen.deinit(std.testing.allocator);
+    try drive(&a, 10, &seen);
+    try std.testing.expectEqual(Agent.Status.failed, a.status);
+    try std.testing.expectEqual(@as(u32, 5), a.current_index);
+    try std.testing.expectEqualStrings("text of \"Label\" is \"3\", expected \"4\"", a.message());
+}
+
+test "a tap is refused when another node covers the target, and a hidden node cannot be tapped" {
+    var ts: TestUi = undefined;
+    try ts.init(.{ 200, 400 });
+    defer ts.deinit();
+    var a = try testAgent(&ts, ".{ .steps = .{ .{ .tap = .{ .path = \"Under\" } } } }");
+    var seen: std.ArrayList(Seen) = .empty;
+    defer seen.deinit(std.testing.allocator);
+    try drive(&a, 10, &seen);
+    try std.testing.expectEqualStrings("\"Under\" is covered at its centre by \"Over\"", a.message());
+    a.deinit();
+    a = try testAgent(&ts, ".{ .steps = .{ .{ .tap = .{ .path = \"Gone\" } } } }");
+    defer a.deinit();
+    try drive(&a, 10, &seen);
+    try std.testing.expectEqualStrings("node \"Gone\" is not visible", a.message());
+}
+
+test "a failing command or a missing one fails the script" {
+    var ts: TestUi = undefined;
+    try ts.init(.{ 200, 400 });
+    defer ts.deinit();
+    var a = try testAgent(&ts, ".{ .steps = .{ .{ .call = .{ .name = \"mark\", .args = \"boom\" } } } }");
+    defer a.deinit();
+    var marks: Marks = .{ .agent = &a };
+    try a.register("mark", &marks, Marks.mark);
+    var seen: std.ArrayList(Seen) = .empty;
+    defer seen.deinit(std.testing.allocator);
+    try drive(&a, 10, &seen);
+    try std.testing.expectEqualStrings("command \"mark\" failed: Boom", a.message());
+}
+
+test "the frame cap stops a script that never ends" {
+    var ts: TestUi = undefined;
+    try ts.init(.{ 200, 400 });
+    defer ts.deinit();
+    var a = try testAgent(&ts, ".{ .max_frames = 5, .steps = .{ .{ .wait_frames = 1000 } } }");
+    defer a.deinit();
+    var seen: std.ArrayList(Seen) = .empty;
+    defer seen.deinit(std.testing.allocator);
+    try drive(&a, 100, &seen);
+    try std.testing.expectEqual(@as(u8, 2), a.exitCode());
+    try std.testing.expectEqualStrings("not finished after 5 frames (max_frames)", a.message());
+}
+
+test "a recorded event stream replays as the same input at the same frames" {
+    var ts: TestUi = undefined;
+    try ts.init(.{ 200, 400 });
+    defer ts.deinit();
+    var rec: Agent = .{ .recorder = record.Recorder.init(std.heap.c_allocator) };
+    defer rec.deinit();
+    try rec.addScreen(null, &ts.screen);
+    const box: Vec2 = .{ .x = 50, .y = 80 };
+    const corner: Vec2 = .{ .x = 5, .y = 5 };
+    rec.frame = 3;
+    rec.recordPointer(.down, box);
+    rec.frame = 4;
+    rec.recordPointer(.up, box);
+    rec.frame = 6;
+    rec.recordKey(sdl.SDLK_BACKSPACE, 0);
+    rec.frame = 8;
+    rec.recordText("ab");
+    rec.frame = 10;
+    rec.recordPointer(.down, corner);
+    rec.frame = 13;
+    rec.recordPointer(.up, corner);
+
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try rec.recorder.?.write(&out.writer, 9);
+    const text = out.written();
+    try std.testing.expect(std.mem.indexOf(u8, text, ".tap = .{ .path = \"Box\" }") != null);
+
+    var play = try testAgent(&ts, text);
+    defer play.deinit();
+    try std.testing.expectEqual(@as(?u64, 9), play.seed);
+    var seen: std.ArrayList(Seen) = .empty;
+    defer seen.deinit(std.testing.allocator);
+    try drive(&play, 40, &seen);
+    try std.testing.expectEqual(Agent.Status.passed, play.status);
+    const want = [_]Seen{
+        .{ 3, .{ .pointer_down = box } },
+        .{ 4, .{ .pointer_up = box } },
+        .{ 6, .{ .key = .{ .key = .backspace } } },
+        .{ 8, .{ .text = "ab" } },
+        .{ 10, .{ .pointer_down = corner } },
+        .{ 13, .{ .pointer_up = corner } },
+    };
+    try std.testing.expectEqual(want.len, seen.items.len);
+    for (want, seen.items) |w, got| {
+        try std.testing.expectEqual(w[0], got[0]);
+        try std.testing.expectEqual(std.meta.activeTag(w[1]), std.meta.activeTag(got[1]));
+        switch (w[1]) {
+            .text => |s| try std.testing.expectEqualStrings(s, got[1].text),
+            else => try std.testing.expectEqualDeep(w[1], got[1]),
+        }
+    }
+}
+
+test "a drag records its end points and duration" {
+    var rec: Agent = .{ .recorder = record.Recorder.init(std.heap.c_allocator) };
+    defer rec.deinit();
+    rec.frame = 1;
+    rec.recordPointer(.down, .{ .x = 10, .y = 10 });
+    rec.recordPointer(.move, .{ .x = 60, .y = 10 });
+    rec.frame = 9;
+    rec.recordPointer(.up, .{ .x = 110, .y = 10 });
+    const step = rec.recorder.?.steps.items[0].drag;
+    try std.testing.expectEqual(@as(u32, 8), step.frames);
+    try std.testing.expectEqual(@as(?f32, 110), step.to.x);
+}

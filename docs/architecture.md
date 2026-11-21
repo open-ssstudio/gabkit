@@ -247,6 +247,10 @@ GabKit is built so that coding agents can make games with it end to end, and lat
   without a person.
 - **Every visual feature has a shot command.** A `--shot` (or `--video`) path renders the feature offscreen, and
   visual changes end with a render that someone, person or agent, looks at. A passing test is not a visual check.
+- **Every game is drivable from the command line.** The host runs a `.zon` script (`--gk-script`, with
+  `--gk-headless`) that injects taps by UI node path, keys and text, waits, asserts on UI state and takes shots, and
+  exits non-zero on a failed step, so an agent verifies a flow without a person
+  ([Agent control](host.md#agent-control-scripted-runs)).
 - **Iteration is live.** Where it is cheap, edits apply without a rebuild (hot reload of effects and, later, UI)
   in desktop development builds.
 - **Docs are instructions.** Each module has a doc an agent can act on: its contract, a minimal template and

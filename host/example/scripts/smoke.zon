@@ -1,0 +1,20 @@
+// Drives host/example/agent.zig: count three taps, type into the field, take a shot, reset by command.
+// Run: cd host && zig build agent-smoke
+.{
+    .seed = 7,
+    .steps = .{
+        .{ .log = "tap the button three times" },
+        .{ .tap = .{ .path = "Button" } },
+        .{ .tap = .{ .path = "Button" } },
+        .{ .tap = .{ .path = "Button" } },
+        .{ .expect = .{ .text = .{ .path = "Counter", .equals = "3" } } },
+        .{ .tap = .{ .path = "Field" } },
+        .{ .text = "hello" },
+        .{ .key = .{ .key = .backspace } },
+        .{ .wait_until = .{ .text_equals = .{ .path = "Field", .equals = "hell" }, .timeout_frames = 10 } },
+        .{ .shot = "smoke.png" },
+        .{ .call = .{ .name = "reset" } },
+        .{ .expect = .{ .text = .{ .path = "Counter", .equals = "0" } } },
+        .quit,
+    },
+}
