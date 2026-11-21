@@ -382,7 +382,7 @@ One engine for all text, every script, English included. The U3 [text implementa
 - **Effects:** outline, shadow and glow from the SDF; in bitmap mode, outline and shadow from the rasterized glyph.
 - **Rich text** (U3b; owner decisions 2026-11-19): TMP-style tags with a strict grammar (properly nested, explicitly
   closed, a whitelist; an error, never silently literal): `<b>` `<i>` `<style=name>` `<color=palette|#hex>`
-  `<size=%|em>` `<icon=name/>` `<link=id>` `<fx=name>` `<nobr>` and `{0}` arguments. `\<` and `\\` escape.
+  `<size=%|em>` `<icon=name/>` `<link=id>` `<fx=name>` `<nobr>` and `{0}` arguments. `\<`, `\{` and `\\` escape.
   Translated strings may use `<color>` and `<size>`; a nested size replaces the outer one instead of compounding.
   A string becomes plain text plus flat style runs over codepoints (no tree), parsed at bake and at localization
   import, so static and translated strings are never parsed at runtime; runtime strings use a push/pop builder,
@@ -398,8 +398,6 @@ One engine for all text, every script, English included. The U3 [text implementa
   copies the argument table and its strings for baked and localized rich templates. Pass null to
   clear the arguments. For builder output, append arguments with `Builder.argument` before calling
   `setRich`.
-  **Open** — how translators
-  should write a literal opening brace (`{`).
 - **Order of scripts:** Latin with diacritics (Vietnamese) and Cyrillic, then CJK, then Arabic and Hebrew
   (with mirrored layouts), then Thai and Devanagari. The API is the same from the first version; only test corpora
   and fonts are added.

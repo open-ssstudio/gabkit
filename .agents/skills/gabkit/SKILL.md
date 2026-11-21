@@ -77,8 +77,8 @@ vendor or fork GabKit code into a game.
 - **Text** goes through text styles (font chain, size, mode SDF or bitmap, effects). Frame order: layout → glyphs →
   `takeUploads` (apply atlas uploads) → draw. Prewarm a screen's strings before it opens. No emoji or colour fonts;
   text symbols render through the bundled font or OS fallback.
-- **Rich text** (U3b, see `ui-stack.md`): strict TMP-style tags, `\<` escapes a literal `<`; translated strings are
-  validated against the source string's tags at bake and localization import.
+- **Rich text** (U3b, see `ui-stack.md`): strict TMP-style tags, `\<` and `\{` escape a literal `<` or `{`;
+  translated strings are validated against the source string's tags at bake and localization import.
 - Motion: state transitions come from GabKit UI states; game motion drives the paint transform from `ui_policy.tween`.
   Never build on Gum's `InterpolateBetween`, Tweener or `.ganx`.
 
