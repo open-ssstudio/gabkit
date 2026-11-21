@@ -118,6 +118,12 @@ pub fn floor(text: []const u8, i: usize) usize {
     return j;
 }
 
+/// The grapheme boundary at or after `i`.
+pub fn ceil(text: []const u8, i: usize) usize {
+    const at_or_before = floor(text, i);
+    return if (at_or_before == i or at_or_before >= text.len) at_or_before else next(text, at_or_before);
+}
+
 pub fn count(text: []const u8) usize {
     var n: usize = 0;
     var i: usize = 0;

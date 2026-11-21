@@ -33,6 +33,11 @@
                         .visible = false,
                     },
                     .{
+                        .name = "HiddenCaret",
+                        .size = .{ .w = 2, .h = 24 },
+                        .visible = false,
+                    },
+                    .{
                         .name = "Caret",
                         .size = .{ .w = 2, .h = 24 },
                     },

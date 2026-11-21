@@ -61,6 +61,11 @@ const Rig = struct {
         return rig.screen.runtime.readNode(rig.id(path)).?.p.visible;
     }
 
+    fn lit(rig: *Rig, path: []const u8) bool {
+        const p = rig.screen.runtime.readNode(rig.id(path)).?.p;
+        return p.visible and p.alpha != 0;
+    }
+
     fn shown(rig: *Rig) []const u8 {
         return rig.screen.runtime.readNode(rig.id("Field/Value")).?.p.text.?.str.literal;
     }
@@ -154,26 +159,26 @@ test "the caret blinks on a fixed clock and every edit restarts it" {
     var input = try TextInput.init(t.allocator, rig.config());
     defer input.deinit();
     try input.step(0);
-    try t.expect(!rig.visible("Field/Caret"));
+    try t.expect(!rig.lit("Field/Caret"));
     input.setFocus(true);
     try input.step(0);
-    try t.expect(rig.visible("Field/Caret"));
+    try t.expect(rig.lit("Field/Caret"));
     try input.step(0.4);
-    try t.expect(rig.visible("Field/Caret"));
+    try t.expect(rig.lit("Field/Caret"));
     try input.step(0.2);
-    try t.expect(!rig.visible("Field/Caret"));
+    try t.expect(!rig.lit("Field/Caret"));
     try input.step(0.3);
-    try t.expect(!rig.visible("Field/Caret"));
+    try t.expect(!rig.lit("Field/Caret"));
     try input.step(0.2);
-    try t.expect(rig.visible("Field/Caret"));
+    try t.expect(rig.lit("Field/Caret"));
     try input.step(0.55);
-    try t.expect(!rig.visible("Field/Caret"));
+    try t.expect(!rig.lit("Field/Caret"));
     input.insertText("x");
     try input.step(0);
-    try t.expect(rig.visible("Field/Caret"));
+    try t.expect(rig.lit("Field/Caret"));
     input.setFocus(false);
     try input.step(0);
-    try t.expect(!rig.visible("Field/Caret"));
+    try t.expect(!rig.lit("Field/Caret"));
 }
 
 test "the placeholder shows only while empty and unfocused" {
@@ -450,4 +455,89 @@ test "changes made outside the input are noticed on the next step" {
     rig.screen.setCanvas(.{ 480, 360 }, null);
     const rect = try input.caretRect();
     try t.expectApproxEqAbs((10 + try rig.width("ab")) * 2, rect.x, 0.01);
+}
+
+test "a caret that is hidden or dimmed when layout runs is still placed correctly" {
+    // Authored hidden.
+    {
+        var rig: Rig = undefined;
+        try rig.init(t.allocator);
+        defer rig.deinit();
+        var cfg = rig.config();
+        cfg.caret = rig.id("Field/HiddenCaret");
+        var input = try TextInput.init(t.allocator, cfg);
+        defer input.deinit();
+        input.setFocus(true);
+        input.insertText("ab");
+        try input.step(0);
+        try t.expect(rig.lit("Field/HiddenCaret"));
+        try t.expectApproxEqAbs((try input.caretRect()).x, (try rig.canvasRect("Field/HiddenCaret")).x, 0.5);
+    }
+    // A locale switch to RTL while unfocused, then focus.
+    {
+        var rig: Rig = undefined;
+        try rig.init(t.allocator);
+        defer rig.deinit();
+        var input = try TextInput.init(t.allocator, rig.config());
+        defer input.deinit();
+        try input.step(0);
+        try t.expect(!rig.lit("Field/Caret"));
+        rig.screen.setLocale("ar", true, null);
+        try input.step(0);
+        input.setFocus(true);
+        try input.step(0);
+        const rect = try input.caretRect();
+        try t.expectApproxEqAbs(@as(f32, 230), rect.x, 0.01);
+        try t.expectApproxEqAbs(rect.x, (try rig.canvasRect("Field/Caret")).x, 0.5);
+    }
+    // A safe-area change while the blink is off.
+    {
+        var rig: Rig = undefined;
+        try rig.init(t.allocator);
+        defer rig.deinit();
+        var input = try TextInput.init(t.allocator, rig.config());
+        defer input.deinit();
+        input.setFocus(true);
+        input.insertText("ab");
+        try input.step(0);
+        try input.step(0.6);
+        try t.expect(!rig.lit("Field/Caret"));
+        const before = (try input.caretRect()).x;
+        rig.screen.setSafeArea(.{ 40, 0, 0, 0 });
+        try input.step(0);
+        try t.expect(!rig.lit("Field/Caret"));
+        const rect = try input.caretRect();
+        try t.expect(rect.x > before + 20);
+        try t.expectApproxEqAbs(rect.x, (try rig.canvasRect("Field/Caret")).x, 0.5);
+        try input.step(0.5);
+        try t.expect(rig.lit("Field/Caret"));
+        try t.expectApproxEqAbs(rect.x, (try rig.canvasRect("Field/Caret")).x, 0.5);
+    }
+}
+
+test "an unrelated node animating every frame does not shape the text again" {
+    var rig: Rig = undefined;
+    try rig.init(t.allocator);
+    defer rig.deinit();
+    var input = try TextInput.init(t.allocator, rig.config());
+    defer input.deinit();
+    input.setFocus(true);
+    input.insertText("ab");
+    try input.step(0);
+    const computed = input.stops_computed;
+    const other = rig.id("Centered");
+    for (0..6) |frame| {
+        const revision = rig.screen.runtime.revision;
+        try rig.screen.node(other).setPositionOffset(.{ @floatFromInt(frame + 1), 0 });
+        try t.expect(rig.screen.runtime.revision != revision);
+        try input.step(0.016);
+        _ = try rig.screen.frame();
+    }
+    // Moving the caret does not change the text either.
+    _ = input.key(.left, .{});
+    try input.step(0);
+    try t.expectEqual(computed, input.stops_computed);
+    input.insertText("c");
+    try input.step(0);
+    try t.expectEqual(computed + 1, input.stops_computed);
 }

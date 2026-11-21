@@ -432,9 +432,12 @@ One engine for all text, every script, English included. The U3 [text implementa
   passes `caretRect()` to the IME. `tap` takes drawable pixels like `Screen.hitTest` and inverts the paint
   transform, so mirrored or rotated fields work. `caretRect` returns drawable pixels including the letterbox
   margin; SDL's text input area is in window coordinates, so scale by `metrics.window / metrics.pixels` before
-  `startText`. The caret, bars and placeholder may sit anywhere in the tree: the control moves them by the
-  canvas-pixel delta from their laid-out rect, so RTL mirroring works. It notices outside changes (locale, resize,
-  other writes) by tree revision and view. Caret blink is deterministic in `step`; a mask codepoint turns it into
+  `startText`. The control moves the caret, bars and placeholder by the layout-space delta from their laid-out
+  rect, so RTL mirroring works. The runtime applies that delta in the decoration's parent paint space, so
+  decorations must share the value node's paint ancestry and the value node must have no paint transform of its own
+  (asserted in debug builds). The input owns the caret's visibility and blinks it with `alpha` so layout never
+  skips it. It notices outside changes (locale, resize, other writes) by tree revision and view and re-shapes
+  only when the displayed text, style, scale, direction or language changed. Caret blink is deterministic in `step`; a mask codepoint turns it into
   a password field. It allocates only in `init`. `init` rejects a value node that wraps, shrinks or limits lines.
   The editor is single-line: line breaks never enter the text, and Enter submits. The field does not scroll to
   the caret yet, so text wider than the field overflows it; multi-line editing is not built.

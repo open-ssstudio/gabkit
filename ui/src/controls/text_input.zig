@@ -7,6 +7,10 @@
 //! sized with `w`; a placeholder node is shown while the field is empty and unfocused. The host maps its events onto
 //! `key`, `insertText`, `editing` and `setFocus`, calls `step` every frame, and reads `caretRect` to place the IME.
 //!
+//! Decorations are moved by a layout-space delta that the runtime applies in their parent's paint space, so they must
+//! share the value node's paint ancestry and the value node must have no paint transform of its own (checked in
+//! debug builds). The input owns the caret node's visibility and blinks it with `alpha`, so it is always laid out.
+//!
 //! Not built yet: the field does not scroll to the caret, so text wider than the field overflows it.
 
 const std = @import("std");
@@ -53,10 +57,22 @@ pub const Config = struct {
     filter: ?edit.Filter = null,
     /// Masks each grapheme with this codepoint (a password field); `setMasked` toggles it.
     mask: ?u21 = null,
-    /// Added to the caret and bar positions, in canvas pixels.
+    /// Added to the caret and bar positions, in layout-space canvas pixels (the delta is applied in the decoration's
+    /// parent paint space: decorations share the value node's paint ancestry).
     caret_offset: [2]f32 = .{ 0, 0 },
     /// Seconds the caret stays on, and off. Must be positive.
     blink_half_period: f32 = 0.5,
+};
+
+const StopKey = struct {
+    style: text.StyleId,
+    scale: f32,
+    direction: ?text.Direction,
+    line_height: f32,
+    halign: text.HAlign,
+    em: f32,
+    lang_len: usize,
+    text_len: usize,
 };
 
 pub const TextInput = struct {
@@ -79,6 +95,14 @@ pub const TextInput = struct {
     seen_view: ?ui.tree.Tree.View = null,
     blink: f32 = 0,
     caret_visible: ?bool = null,
+    /// The caret's authored alpha, shown while the blink is on.
+    caret_alpha: u8 = 255,
+    /// What the cached stops were computed from.
+    stop_key: ?StopKey = null,
+    stop_lang: [32]u8 = undefined,
+    stop_text: []u8,
+    /// Test hook: how many times the engine was asked for caret stops.
+    stops_computed: usize = 0,
     changed: bool = false,
     submitted: bool = false,
     canceled: bool = false,
@@ -95,7 +119,7 @@ pub const TextInput = struct {
         if (!(config.blink_half_period > 0) or !std.math.isFinite(config.blink_half_period)) return error.InvalidBlinkPeriod;
         const style = try engine.style(authored.style);
         const view_len = edit.viewCapacity(config.capacity, config.preedit_capacity, true);
-        const storage = try a.alloc(u8, config.capacity + config.preedit_capacity + view_len);
+        const storage = try a.alloc(u8, config.capacity + config.preedit_capacity + 2 * view_len);
         errdefer a.free(storage);
         const stops = try a.alloc(caret.Stop, view_len + 1);
         errdefer a.free(stops);
@@ -110,7 +134,12 @@ pub const TextInput = struct {
             .engine = engine,
             .style = style,
             .storage = storage,
-            .view_buf = storage[config.capacity + config.preedit_capacity ..],
+            .view_buf = storage[config.capacity + config.preedit_capacity ..][0..view_len],
+            .stop_text = storage[config.capacity + config.preedit_capacity + view_len ..],
+            .caret_alpha = if (config.caret) |id| blk: {
+                const alpha = (rt.readNode(id) orelse return error.UnknownNode).p.alpha;
+                break :blk if (alpha == 0) 255 else alpha;
+            } else 255,
             .stops = stops,
             .bullet = config.mask orelse 0x2022,
             .masked = config.mask != null,
@@ -232,7 +261,7 @@ pub const TextInput = struct {
         if (local[0] < r.x or local[1] < r.y or local[0] >= r.x + r.w or local[1] >= r.y + r.h) return false;
         i.setFocus(true);
         if (i.editor.composing()) return true;
-        try i.refreshIfStale();
+        // Focus changes nothing the stops depend on, so the refresh above is still current.
         const origin = i.textOrigin();
         const point = ui.emit.paintGeometry(rt, rt.slot(i.cfg.value).?).map.inverse(rt, x, y);
         const stops = i.stops[0..i.stop_count];
@@ -352,16 +381,49 @@ pub const TextInput = struct {
         try i.cfg.screen.node(node).setPositionOffset(.{ x - rect.x, y - rect.y });
     }
 
+    fn sameStops(i: *const TextInput, req: *const text.Request, em: f32) bool {
+        const last = i.stop_key orelse return false;
+        return req.text.len != 0 and last.style == req.style and last.scale == req.scale and last.direction == req.direction and
+            last.line_height == req.line_height and last.halign == req.halign and last.em == em and
+            last.lang_len == req.lang.len and last.text_len == req.text.len and
+            std.mem.eql(u8, i.stop_lang[0..last.lang_len], req.lang) and std.mem.eql(u8, i.stop_text[0..last.text_len], req.text);
+    }
+
+    fn rememberStops(i: *TextInput, req: *const text.Request, em: f32) void {
+        i.stop_key = if (req.lang.len > i.stop_lang.len) null else .{
+            .style = req.style,
+            .scale = req.scale,
+            .direction = req.direction,
+            .line_height = req.line_height,
+            .halign = req.halign,
+            .em = em,
+            .lang_len = req.lang.len,
+            .text_len = req.text.len,
+        };
+        if (i.stop_key == null) return;
+        @memcpy(i.stop_lang[0..req.lang.len], req.lang);
+        @memcpy(i.stop_text[0..req.text.len], req.text);
+    }
+
     fn refresh(i: *TextInput) Error!void {
         i.dirty = false;
         const screen = i.cfg.screen;
-        const authored = screen.runtime.readNode(i.cfg.value).?.p.text.?;
-        i.style = try i.engine.style(authored.style);
+        const value_node = screen.runtime.readNode(i.cfg.value).?;
+        std.debug.assert(ui.schema.equal(value_node.paint, ui.tree.PaintTransform{}));
+        i.style = try i.engine.style(value_node.p.text.?.style);
         i.view = i.editor.view(i.view_buf, i.mask()) catch unreachable;
         try screen.node(i.cfg.value).set(.text, .{ .literal = i.view.text });
-        i.stop_count = (try i.engine.caretStops(&i.request(i.view.text), i.stops)).len;
-        // Layout first: node rects and the text block are needed below.
+        // Layout skips hidden nodes and would leave the caret's rect stale: it is only ever dimmed, never hidden.
+        if (i.cfg.caret) |node| try screen.node(node).set(.visible, true);
+        // Layout first: node rects, the text block and the view's direction are needed below.
         _ = try screen.read(i.cfg.value);
+        const req = i.request(i.view.text);
+        const em = if (screen.runtime.readNode(i.cfg.value).?.text_block) |block| block.em else 0;
+        if (!i.sameStops(&req, em)) {
+            i.stop_count = (try i.engine.caretStops(&req, i.stops)).len;
+            i.stops_computed += 1;
+            i.rememberStops(&req, em);
+        }
         const stops = i.stops[0..i.stop_count];
         const at = stops[caret.indexOfByte(stops, i.view.caret)];
         const origin = i.textOrigin();
@@ -397,7 +459,7 @@ pub const TextInput = struct {
         const on = i.focused and i.blink < i.cfg.blink_half_period;
         if (i.caret_visible == on) return;
         i.caret_visible = on;
-        try i.cfg.screen.node(node).set(.visible, on);
+        try i.cfg.screen.node(node).set(.alpha, if (on) i.caret_alpha else 0);
         i.markSeen();
     }
 };

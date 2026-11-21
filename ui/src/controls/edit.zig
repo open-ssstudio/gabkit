@@ -132,7 +132,7 @@ pub const Editor = struct {
         _ = e.accept(bytes, room_bytes, room_cps, e.buf[sel.start..][0..taken.bytes]);
         e.count = e.count - sel_cps + taken.cps;
         e.len = e.len - (sel.end - sel.start) + taken.bytes;
-        e.caret = uni.floor(e.text(), sel.start + taken.bytes);
+        e.caret = uni.ceil(e.text(), sel.start + taken.bytes);
         e.anchor = e.caret;
         return true;
     }
@@ -235,20 +235,35 @@ pub const Editor = struct {
     }
 
     /// Show an IME composition at the caret without committing it. `cursor` is a byte offset into `bytes`.
-    /// An empty string cancels. Text longer than the preedit storage is cut at a codepoint. Starting a composition
-    /// deletes the selection; returns whether it did.
+    /// An empty string cancels. Line breaks are dropped and text longer than the preedit storage is cut at a codepoint.
+    /// Starting a composition deletes the selection; returns whether it did.
     pub fn setPreedit(e: *Editor, bytes: []const u8, cursor: usize) bool {
         if (bytes.len == 0) {
             e.pre_len = 0;
             return false;
         }
         if (!std.unicode.utf8ValidateSlice(bytes)) return false;
+        var n: usize = 0;
+        var shown_cursor: ?usize = null;
+        var i: usize = 0;
+        while (i < bytes.len) {
+            const len = std.unicode.utf8ByteSequenceLength(bytes[i]) catch unreachable;
+            const cp = std.unicode.utf8Decode(bytes[i..][0..len]) catch unreachable;
+            if (shown_cursor == null and i >= cursor) shown_cursor = n;
+            if (!isLineBreak(cp)) {
+                if (n + len > e.pre.len) break;
+                @memcpy(e.pre[n..][0..len], bytes[i..][0..len]);
+                n += len;
+            }
+            i += len;
+        }
+        if (n == 0) {
+            e.pre_len = 0;
+            return false;
+        }
         const changed = e.pre_len == 0 and e.deleteSelection();
-        var n = @min(bytes.len, e.pre.len);
-        while (n > 0 and n < bytes.len and bytes[n] & 0xc0 == 0x80) n -= 1;
-        @memcpy(e.pre[0..n], bytes[0..n]);
         e.pre_len = n;
-        e.pre_caret = uni.floor(e.pre[0..n], cursor);
+        e.pre_caret = uni.floor(e.pre[0..n], shown_cursor orelse n);
         return changed;
     }
 
@@ -511,7 +526,7 @@ test "a single-line editor drops line breaks and filter results that are not cod
     try testing.expect(!bad.insert("SH"));
 }
 
-test "an insert before a combining mark keeps the caret on a grapheme boundary" {
+test "an insert before a combining mark leaves the caret after the grapheme it formed" {
     var buf: [16]u8 = undefined;
     var pre: [8]u8 = undefined;
     var e: Editor = .init(&buf, &pre, .{});
@@ -519,5 +534,19 @@ test "an insert before a combining mark keeps the caret on a grapheme boundary" 
     e.home(false);
     try testing.expect(e.insert("e"));
     try testing.expectEqualStrings("e\u{301}x", e.text());
-    try testing.expectEqual(@as(usize, 0), e.caret);
+    try testing.expectEqual(@as(usize, 3), e.caret);
+    try testing.expect(e.insert("b"));
+    try testing.expectEqualStrings("e\u{301}bx", e.text());
+}
+
+test "a preedit drops line breaks and keeps its cursor on the shown text" {
+    var buf: [16]u8 = undefined;
+    var pre: [8]u8 = undefined;
+    var e: Editor = .init(&buf, &pre, .{});
+    _ = e.insert("xy");
+    try testing.expect(!e.setPreedit("a\nb\r\u{2028}c", 4));
+    try testing.expectEqualStrings("abc", e.preedit());
+    try testing.expectEqual(@as(usize, 2), e.pre_caret);
+    try testing.expect(!e.setPreedit("\n\r", 0));
+    try testing.expect(!e.composing());
 }
