@@ -9,6 +9,7 @@ const sdl = host.sdl;
 const draw = host.ui.draw;
 const im = @import("imgui.zig");
 const model = @import("model.zig");
+const project = @import("project.zig");
 const c = im.c;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -40,8 +41,15 @@ const Stat = struct { size: u64, mtime: i96 };
 const Flash = struct { text: [64]u8 = undefined, len: usize = 0, ttl_ms: f32 = 0 };
 
 pub const Options = struct {
+    /// The set's folder; in project mode the project root.
     dir_path: []const u8,
-    manifest: []const u8 = "sprites.anim.zon",
+    manifest: []const u8 = project.default_manifest,
+    /// `dir_path` is a project root: discover its sets and open `set` (a set label), else the first set
+    /// that parses, else the root's own (new) default manifest.
+    project: bool = false,
+    set: ?[]const u8 = null,
+    /// Shown in the status bar once the set is open (carried over a set switch).
+    notice: ?[]const u8 = null,
 };
 
 pub const Editor = struct {
@@ -52,6 +60,18 @@ pub const Editor = struct {
     dir: Io.Dir,
     dir_path: []u8,
     manifest_name: []u8,
+    /// Project mode: the root, the discovered sets, this set's folder under the root and its index in the list.
+    project_root: ?[]u8 = null,
+    project: ?project.Project = null,
+    set_dir: []u8,
+    open_set: ?usize = null,
+    /// A set switch: `switch_prompt` waits for the unsaved-edits modal, `switch_to` is confirmed and is
+    /// applied by `applySwitch` between frames. `switch_notice` is the status line for the next set.
+    switch_prompt: ?usize = null,
+    switch_to: ?usize = null,
+    switch_notice: [320]u8 = undefined,
+    switch_notice_len: usize = 0,
+    bake_failed: bool = false,
     model: model.Model,
     baked: ?model.Baked = null,
     sheet: ?gpu.SpriteSheet = null,
@@ -105,11 +125,37 @@ pub const Editor = struct {
     pub fn init(gpa: Allocator, io: Io, device: gpu.Device, drawer: *gpu.Drawer, options: Options) !Editor {
         // The errdefers live in this block: once `e` owns the pieces, only `e.deinit` releases them.
         var e: Editor = blk: {
-            var dir = try Io.Dir.cwd().openDir(io, options.dir_path, .{ .iterate = true });
-            errdefer dir.close(io);
-            const dir_path = try gpa.dupe(u8, options.dir_path);
+            var proj: ?project.Project = null;
+            errdefer if (proj) |*p| p.deinit();
+            var root: ?[]u8 = null;
+            errdefer if (root) |r| gpa.free(r);
+            var set_dir: []const u8 = "";
+            var manifest = options.manifest;
+            if (options.project) {
+                const found = try discoverAt(gpa, io, options.dir_path);
+                proj = found;
+                root = try gpa.dupe(u8, options.dir_path);
+                const pick: ?usize = if (options.set) |label| found.findLabel(label) orelse {
+                    std.debug.print("anim-edit: no set '{s}' under {s}\n", .{ label, options.dir_path });
+                    return error.UnknownSet;
+                } else for (found.sets, 0..) |s, i| {
+                    if (s.clips != null) break i;
+                } else if (found.sets.len != 0) 0 else null;
+                if (pick) |i| {
+                    set_dir = found.sets[i].dir;
+                    manifest = found.sets[i].manifest;
+                }
+            }
+            const rel_dir = try gpa.dupe(u8, set_dir);
+            errdefer gpa.free(rel_dir);
+            const dir_path = if (root != null and set_dir.len != 0)
+                try std.fs.path.join(gpa, &.{ root.?, set_dir })
+            else
+                try gpa.dupe(u8, options.dir_path);
             errdefer gpa.free(dir_path);
-            const manifest_name = try gpa.dupe(u8, options.manifest);
+            var dir = try Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
+            errdefer dir.close(io);
+            const manifest_name = try gpa.dupe(u8, manifest);
             errdefer gpa.free(manifest_name);
             const world = try gpa.alloc(gpu.World, max_world);
             errdefer gpa.free(world);
@@ -121,6 +167,9 @@ pub const Editor = struct {
                 .dir = dir,
                 .dir_path = dir_path,
                 .manifest_name = manifest_name,
+                .project_root = root,
+                .project = proj,
+                .set_dir = rel_dir,
                 .model = try .init(gpa, .{}),
                 .world = world,
             };
@@ -132,6 +181,8 @@ pub const Editor = struct {
         e.refreshBuffers();
         e.bake();
         e.playClip(true);
+        e.refreshOpenSet();
+        if (options.notice) |notice| if (!e.status_error) e.setStatus(false, "{s}", .{notice});
         return e;
     }
 
@@ -147,6 +198,9 @@ pub const Editor = struct {
         e.gpa.free(e.world);
         e.gpa.free(e.manifest_name);
         e.gpa.free(e.dir_path);
+        e.gpa.free(e.set_dir);
+        if (e.project_root) |r| e.gpa.free(r);
+        if (e.project) |*p| p.deinit();
     }
 
     // Status
@@ -270,6 +324,7 @@ pub const Editor = struct {
 
     /// Bakes `manifest`; a failure leaves the last good set on screen and the reason in the status bar.
     fn bakeManifest(e: *Editor, manifest: model.Manifest) bool {
+        e.bake_failed = true;
         if (e.model.validate()) |message| {
             e.setStatus(true, "{s}", .{message});
             return false;
@@ -293,6 +348,7 @@ pub const Editor = struct {
         e.baked = next;
         e.sheet = sheet;
         e.bakes += 1;
+        e.bake_failed = false;
         e.bake_ms = @as(f64, @floatFromInt(sdl.SDL_GetTicksNS() - start)) / 1e6;
         e.setStatus(false, "baked {d} frames in {d} clips ({d:.1} ms)", .{ next.set.regions.len, next.set.clips.len, e.bake_ms });
         const clips = next.set.clips.len;
@@ -534,12 +590,8 @@ pub const Editor = struct {
         if (e.bakeManifest(written)) e.setStatus(false, "saved {s} ({d:.1} ms bake)", .{ e.manifest_name, e.bake_ms });
     }
 
-    /// Temp file in the same directory, renamed over `name`: a crash never leaves a half-written manifest.
     fn writeAtomic(e: *Editor, name: []const u8, data: []const u8) !void {
-        var file = try e.dir.createFileAtomic(e.io, name, .{ .replace = true });
-        defer file.deinit(e.io);
-        try file.file.writeStreamingAll(e.io, data);
-        try file.replace(e.io);
+        try model.writeAtomic(e.io, e.dir, name, data, true);
     }
 
     /// Best effort after a fatal error: unsaved edits go to `<manifest>.recovered` beside the manifest.
@@ -572,6 +624,97 @@ pub const Editor = struct {
         e.setStatus(false, "keeping your edits; Save overwrites the file on disk", .{});
     }
 
+    // Project mode
+
+    fn discoverAt(gpa: Allocator, io: Io, root_path: []const u8) !project.Project {
+        var root = try Io.Dir.cwd().openDir(io, root_path, .{ .iterate = true });
+        defer root.close(io);
+        return project.discover(gpa, io, root);
+    }
+
+    fn refreshOpenSet(e: *Editor) void {
+        e.open_set = if (e.project) |p| p.find(e.set_dir, e.manifest_name) else null;
+    }
+
+    /// Walks the project root again (Rescan, after Create set). Indices into the old list are dead afterwards.
+    pub fn rediscover(e: *Editor) void {
+        const root = e.project_root orelse return;
+        const next = discoverAt(e.gpa, e.io, root) catch |err| return e.setFailure("project scan", err);
+        e.project.?.deinit();
+        e.project = next;
+        e.switch_prompt = null;
+        e.refreshOpenSet();
+        // Unparsable manifests log; the status bar is for the open set's own baker messages.
+        log_len = 0;
+    }
+
+    /// Asks to open set `index`. With unsaved edits the modal decides; otherwise `applySwitch` does it.
+    pub fn requestSwitch(e: *Editor, index: usize, notice: []const u8) void {
+        e.switch_notice_len = @min(notice.len, e.switch_notice.len);
+        @memcpy(e.switch_notice[0..e.switch_notice_len], notice[0..e.switch_notice_len]);
+        if (e.model.dirty()) e.switch_prompt = index else e.switch_to = index;
+    }
+
+    /// The unsaved-edits modal's answer: save first or throw the edits away, then switch.
+    pub fn confirmSwitch(e: *Editor, save_first: bool) void {
+        const index = e.switch_prompt orelse return;
+        e.switch_prompt = null;
+        if (save_first) e.save();
+        if (!save_first or !e.model.dirty()) e.switch_to = index;
+    }
+
+    pub fn cancelSwitch(e: *Editor) void {
+        e.switch_prompt = null;
+    }
+
+    /// Replaces `e` with an editor on the confirmed set (the device, drawer and ImGui context carry over).
+    /// A set that cannot be opened leaves this editor as it was, with the reason in the status bar.
+    pub fn applySwitch(e: *Editor) void {
+        const index = e.switch_to orelse return;
+        e.switch_to = null;
+        log_len = 0; // a failure here must not quote a parse error discovery logged for another set
+        const next = init(e.gpa, e.io, e.device, e.drawer, .{
+            .dir_path = e.project_root.?,
+            .project = true,
+            .set = e.project.?.sets[index].label,
+            .notice = if (e.switch_notice_len != 0) e.switch_notice[0..e.switch_notice_len] else null,
+        }) catch |err| return e.setFailure("cannot open set", err);
+        e.deinit();
+        e.* = next;
+    }
+
+    /// Writes a starter `sprites.anim.zon` into PNG folder `index`, then switches to it.
+    pub fn createSet(e: *Editor, index: usize) void {
+        const root = e.project_root orelse return;
+        // Rescanning frees the folder list, so keep a copy of this folder's name.
+        const folder_dir = e.gpa.dupe(u8, e.project.?.folders[index].dir) catch |err| return e.setFailure("create set", err);
+        defer e.gpa.free(folder_dir);
+        const label: []const u8 = if (folder_dir.len == 0) "." else folder_dir;
+        const path = (if (folder_dir.len == 0) e.gpa.dupe(u8, root) else std.fs.path.join(e.gpa, &.{ root, folder_dir })) catch |err|
+            return e.setFailure("create set", err);
+        defer e.gpa.free(path);
+        var dir = Io.Dir.cwd().openDir(e.io, path, .{ .iterate = true }) catch |err| return e.setFailure("create set", err);
+        defer dir.close(e.io);
+        const made = project.createStarter(e.gpa, e.io, dir) catch |err| switch (err) {
+            error.NoNumberedFrames => return e.setStatus(true, "{s}: no <name>_<digits>.png files to build clips from", .{label}),
+            error.PathAlreadyExists => {
+                e.rediscover();
+                return e.setStatus(true, "{s} already has a manifest", .{label});
+            },
+            else => return e.setFailure("create set", err),
+        };
+        e.rediscover();
+        var buf: [320]u8 = undefined;
+        const note = if (made.skipped == 0)
+            std.fmt.bufPrint(&buf, "created {s}/{s}: {d} clip(s)", .{ label, project.default_manifest, made.clips })
+        else
+            std.fmt.bufPrint(&buf, "created {s}/{s}: {d} clip(s); {d} PNG(s) without a _<digits> suffix left out", .{ label, project.default_manifest, made.clips, made.skipped });
+        const text = note catch buf[0..];
+        e.setStatus(false, "{s}", .{text});
+        const set = e.project.?.find(folder_dir, project.default_manifest) orelse return;
+        e.requestSwitch(set, text);
+    }
+
     // UI
 
     pub fn ui(e: *Editor) void {
@@ -591,12 +734,15 @@ pub const Editor = struct {
         const right_w: f32 = 380;
         const center_w = display.x - left_w - right_w;
         const timeline_h: f32 = 170;
-        e.clipsWindow(top, left_w, body_h);
+        const sets_h = e.setsHeight(body_h);
+        if (sets_h > 0) e.setsWindow(top, left_w, sets_h);
+        e.clipsWindow(top + sets_h, left_w, body_h - sets_h);
         e.previewWindow(left_w, top, center_w, body_h - timeline_h);
         e.timelineWindow(left_w, top + body_h - timeline_h, center_w, timeline_h);
         e.inspectorWindow(display.x - right_w, top, right_w, body_h);
         e.statusBar(display.y - status_h, display.x, status_h);
         e.quitDialog();
+        e.switchDialog();
     }
 
     const panel_flags = c.ImGuiWindowFlags_NoMove | c.ImGuiWindowFlags_NoResize | c.ImGuiWindowFlags_NoCollapse |
@@ -620,8 +766,9 @@ pub const Editor = struct {
         if (im.button("Rescan")) {
             e.poll_ms = 500;
             e.needs_bake = true;
+            e.rediscover();
         }
-        c.igSetItemTooltip("Re-read the folder and rebake");
+        c.igSetItemTooltip("Re-read the folder (and the project's sets) and rebake");
         c.igSeparator();
         im.text("{s}/{s}{s}", .{ e.dir_path, e.manifest_name, if (e.model.dirty()) " *" else "" });
     }
@@ -650,6 +797,28 @@ pub const Editor = struct {
         c.igSameLine(0, -1);
         if (im.button("Cancel")) {
             e.quit_requested = false;
+            c.igCloseCurrentPopup();
+        }
+    }
+
+    fn switchDialog(e: *Editor) void {
+        const title = "Unsaved edits (switch set)";
+        if (e.switch_prompt != null and !c.igIsPopupOpen_Str(title, 0)) _ = c.igOpenPopup_Str(title, 0);
+        if (!c.igBeginPopupModal(title, null, c.ImGuiWindowFlags_AlwaysAutoResize)) return;
+        defer c.igEndPopup();
+        im.text("{s} has unsaved edits.", .{e.manifest_name});
+        if (im.button("Save and switch")) {
+            e.confirmSwitch(true);
+            c.igCloseCurrentPopup();
+        }
+        c.igSameLine(0, -1);
+        if (im.button("Discard and switch")) {
+            e.confirmSwitch(false);
+            c.igCloseCurrentPopup();
+        }
+        c.igSameLine(0, -1);
+        if (im.button("Cancel")) {
+            e.cancelSwitch();
             c.igCloseCurrentPopup();
         }
     }
@@ -697,6 +866,60 @@ pub const Editor = struct {
             total += n;
         }
         return total;
+    }
+
+    /// Height of the Sets panel: its rows, within 40% of the body; none outside project mode.
+    fn setsHeight(e: *const Editor, body_h: f32) f32 {
+        const p = e.project orelse return 0;
+        const rows: f32 = @floatFromInt(p.sets.len + p.folders.len + 3);
+        // Not std.math.clamp: a short window makes the upper bound smaller than 90.
+        return @floor(@min(@max(rows * (c.igGetFrameHeight() + 4) + 20, 90), @max(body_h * 0.4, 0)));
+    }
+
+    fn setsWindow(e: *Editor, top: f32, w: f32, h: f32) void {
+        defer c.igEnd();
+        if (!panel("Sets", 0, top, w, h, 0)) return;
+        const p = e.project orelse return;
+        for (p.sets, 0..) |s, i| {
+            const open = e.open_set == i;
+            var buf: [320:0]u8 = undefined;
+            var marks_buf: [64]u8 = undefined;
+            const marks = std.fmt.bufPrint(&marks_buf, "{s}{s}", .{
+                if (open and e.model.dirty()) " *" else "",
+                if (open and e.bake_failed) " [bake failed]" else "",
+            }) catch "";
+            var counts: [32]u8 = undefined;
+            // The open set shows its live clip count; the others what discovery parsed.
+            const n: ?usize = if (open) e.clipCount() else s.clips;
+            const count = if (n) |clips|
+                std.fmt.bufPrint(&counts, "{d} clip{s}", .{ clips, if (clips == 1) "" else "s" }) catch ""
+            else
+                "parse error";
+            const label = std.mem.printSentinel(&buf, "{s}  ({s}){s}###set{d}", .{ s.label, count, marks, i }, 0) catch continue;
+            if (c.igSelectable_Bool(label.ptr, open, 0, im.zero) and !open) e.requestSwitch(i, "");
+        }
+        if (p.sets.len == 0) {
+            c.igPushTextWrapPos(0);
+            im.text("No *.anim.zon under the project root.", .{});
+            c.igPopTextWrapPos();
+        }
+        // A manifest at the root would turn the next launch into single-set mode, so the root gets no Create set.
+        var creatable: usize = 0;
+        for (p.folders) |f| creatable += @intFromBool(f.dir.len != 0);
+        if (creatable == 0) return;
+        c.igSeparatorText("PNG folders without a set");
+        for (p.folders, 0..) |f, i| {
+            if (f.dir.len == 0) continue;
+            c.igPushID_Int(@intCast(i));
+            defer c.igPopID();
+            if (im.button("Create set")) {
+                e.createSet(i);
+                return;
+            }
+            c.igSetItemTooltip("Write a starter sprites.anim.zon (one clip per name_<digits>.png prefix) and open it");
+            c.igSameLine(0, -1);
+            im.text("{s}", .{f.dir});
+        }
     }
 
     fn clipsWindow(e: *Editor, top: f32, w: f32, h: f32) void {
