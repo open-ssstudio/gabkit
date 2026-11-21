@@ -1144,10 +1144,22 @@ full population with nobody free,
 a sorted order and culling. `--video FILE.mp4` records 20 s at 60 fps (plus a 960 x 540 Discord copy), `--shot FILE.png` one frame.
 
 `zig build anim-edit -- <png-folder | project-root>` is the sprite animation editor (`tools/anim-edit.zig` and `tools/anim-edit/`): Dear ImGui
-1.92.9b through cimgui, SDL3 and SDL GPU backends behind a small C++ shim, the in-process sprite baker (`gk_sprite_bake` from the
+1.92.9b through the shared shell in `tools/imgui/` (see [Dear ImGui tools](#dear-imgui-tools)), the in-process sprite baker (`gk_sprite_bake` from the
 root package, built without astc-encoder) and the real `Drawer` for the preview. See [Editing animations](anim.md#editing-animations).
 `zig build test-anim-edit` runs its model and project tests (manifest round trip, pivot math, edits, set discovery, starter
 manifests), a headless UI shot and scripted single-set and project sessions on lavapipe.
+
+### Dear ImGui tools
+
+`host/build.zig` shares the Dear ImGui setup between dev tools, behind the root-only gate: the `imgui` and `cimgui` dependencies are lazy, so
+packages that depend on host never fetch them and see no ImGui module or step. `imguiSources` resolves them and applies the source patches
+once per build (SDL GPU backend depth clip on; `struct ImGuiContext` renamed in `cimgui.h` so translate-c accepts it).
+`addImgui(b, modules, sources)` builds the static library (imgui, SDL3 and SDL GPU backends, cimgui, `tools/imgui/gk_imgui_backend.cpp`) and
+the shell module for one target and optimize mode; `addImguiTool(b, modules, imgui, name, root_source)` returns an executable that imports
+the shell as `gk_imgui` and links the library. `tools/imgui/imgui.zig` is the shell: `c` (cimgui), `init`/`deinit`, `newFrame`, `render`
+into a color target, `textureRef` and small text and input helpers. `init(null, device, RGBA8)` runs headless into an offscreen texture (no
+window or input; set `DisplaySize` and `DeltaTime` each frame), which is how `--shot` and `--check` work. The pinned imgui is the plain
+1.92.9b tag, not the docking branch, so tools use fixed panels. A new tool calls `addImguiTool` next to `addAnimEdit` in `build.zig`.
 
 ```sh
 zig build example -- <resss02.uib> <asset-base> <font-asset-root> [screenshot.png]
