@@ -12,6 +12,7 @@ const usage =
     \\
     \\  hello | commands | pause | resume | quit
     \\  tap PATH|X Y        long-press PATH|X Y [--frames N]       drag FROM TO [--frames N]   (a point is X,Y)
+    \\  hover PATH|X Y      wheel PATH|X,Y DX DY   (notches, DY > 0 is wheel up; the game must set hover_and_wheel)
     \\  key NAME [--shift] [--ctrl] [--alt]    key-raw CODE [--mod M]    text WORDS...
     \\  wait-frames N | wait-seconds S | wait-until visible|hidden|exists PATH [--timeout-frames N]
     \\  wait-until text PATH EQUALS | expect visible|not-visible|exists PATH | expect text PATH EQUALS
@@ -204,6 +205,17 @@ fn buildRequest(arena: std.mem.Allocator, io: Io, name: []const u8, argv: []cons
         try writeTarget(w, r[0], if (r.len == 2) r[1] else null);
         if (frames) |f| try w.print(",\"frames\":{d}", .{try count(u32, f)});
         if (eql(u8, name, "long-press")) wait.frames = if (frames) |f| try count(u32, f) else 30;
+    } else if (eql(u8, name, "hover")) {
+        const r = a.rest();
+        if (r.len < 1 or r.len > 2) return error.Usage;
+        try w.writeAll(",\"target\":");
+        try writeTarget(w, r[0], if (r.len == 2) r[1] else null);
+    } else if (eql(u8, name, "wheel")) {
+        const r = a.rest();
+        if (r.len != 3) return error.Usage;
+        try w.writeAll(",\"target\":");
+        try writeTarget(w, r[0], null);
+        try w.print(",\"dx\":{d},\"dy\":{d}", .{ try number(r[1]), try number(r[2]) });
     } else if (eql(u8, name, "drag")) {
         const frames = try a.option("--frames");
         const r = a.rest();

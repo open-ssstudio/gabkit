@@ -316,11 +316,23 @@ pub fn build(b: *std.Build) void {
     controls_run.stdio = .inherit;
     controls_run.setCwd(b.path("."));
     b.step("controls-demo", "Run the GabKit UI controls gallery: controls-demo -- [--shot out.png] [--check]").dependOn(&controls_run.step);
-    const controls_check = b.addRunArtifact(addControlsDemo(b, debug, gallery));
+    const controls_debug = addControlsDemo(b, debug, gallery);
+    const controls_check = b.addRunArtifact(controls_debug);
     controls_check.addArg("--check");
     controls_check.stdio = .inherit;
     controls_check.setCwd(b.path("."));
     test_step.dependOn(&controls_check.step);
+    // The window build under an agent script: hover and wheel injected through the agent path.
+    const controls_agent = b.addRunArtifact(controls_debug);
+    controls_agent.addArg("--gk-script");
+    controls_agent.addFileArg(b.path("tools/controls/smoke.zon"));
+    controls_agent.addArgs(&.{ "--gk-headless", "--gk-out", "artifacts/controls-agent" });
+    controls_agent.setEnvironmentVariable("XDG_DATA_HOME", "artifacts/agent-prefs");
+    controls_agent.setCwd(b.path("."));
+    controls_agent.has_side_effects = true;
+    controls_agent.stdio = .inherit;
+    b.step("test-controls-agent", "Drive the controls gallery headless with a script that hovers and scrolls the wheel").dependOn(&controls_agent.step);
+    test_step.dependOn(&controls_agent.step);
 
     // The preview tool takes gk_anim and gk_particles from the gabkit dependency of its own build mode, so the check
     // build (debug) never mixes them with the native ones.

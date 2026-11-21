@@ -71,7 +71,8 @@ exactly the old events (mouse motion without a button is dropped, and wheel and 
 `.wheel` has the pointer position (drawable pixels) and `dx`, `dy` in SDL notches with the system's natural-scrolling
 flip undone: positive `dy` is wheel up, positive `dx` is right. `ctx.setCursor(.arrow | .hand | .text | .resize_ew |
 .resize_ns | .move)` shows an SDL system cursor; each is created on first use and freed at shutdown, and a platform
-without one keeps the current cursor. Scripted and live agent input has no hover or wheel commands yet.
+without one keeps the current cursor. Scripts and live control inject them with the `hover` and `wheel` steps, only into a game that set the flag; for any
+other game the step fails with "did not opt in".
 `gk_ui_controls.Controls.hover`, `hoverLeave` and `wheel` take these events; the controls gallery
 (`tools/controls-demo.zig`) is the example.
 
@@ -277,6 +278,8 @@ set, so keep it current every frame as the examples do.
 | `.{ .tap = target }` | Pointer down, then up one frame later at the same point. |
 | `.{ .long_press = .{ .target = t, .frames = 30 } }` | Down, hold, up `frames` frames after the down (default 30). The shell reports `.long_press` only if the game set `Config.input_policy.long_press_time` (the default 0 disables it) and `frames / hz` reaches it; the hold is noticed before the release in the same frame. |
 | `.{ .drag = .{ .from = a, .to = b, .frames = 10 } }` | Down at `a`, a move per frame along the line, up at `b` after `frames` frames. The game sees what the tracker classifies: a 10-frame drag at 60 Hz is a swipe (`.swipe`, under 0.5 s), not a `.drag`; use more frames for a slow drag. |
+| `.{ .hover = target }` | The mouse at the target with no button down: delivers `Event.hover`. Only for a game with `Config.hover_and_wheel`; otherwise the step fails with "did not opt in". |
+| `.{ .wheel = .{ .target = t, .dx = 0, .dy = -3 } }` | Delivers `Event.wheel` at the target, in notches (positive `dy` is wheel up). Same opt-in rule. |
 | `.{ .key = .{ .key = .backspace, .shift = false, .ctrl = false, .alt = false } }` | An editing key: the host's `app.Key` (`left right home end backspace delete enter escape select_all copy paste cut`). Injected as the SDL key-down (with its scancode) that `mapKey` maps back, so it is a `.key` event after `startTextWith` and a raw `.sdl` event otherwise; the key-up arrives on the next frame. `SDL_GetKeyboardState` is not updated by injection. |
 | `.{ .key_raw = .{ .code = 0x61, .mod = 0 } }` | An SDL keycode and `SDL_Keymod` bits, as a raw `.sdl` key-down event (or `.key` when `mapKey` claims it), released on the next frame. |
 | `.{ .text = "hello" }` | One committed-text event (`.text`), at most 1023 bytes. Like SDL, only while text input is active: without a prior `startText` or `startTextWith` the step fails. |
@@ -467,6 +470,7 @@ reply, 3 when no game can be reached or answers in time, and 1 for a usage error
 | `cancel` | stops the running command (it gets the error `cancelled`; a press it holds is cancelled, never released, so it completes no tap, drop or long press). A command is also cancelled when its client is replaced, see below |
 | `tap PATH` / `tap X Y` | `tap` at a node path or drawable pixels (`long-press` likewise, `--frames N`) |
 | `drag FROM TO [--frames N]` | each end a path or `X,Y` |
+| `hover PATH` / `hover X Y`, `wheel PATH\|X,Y DX DY` | `hover` and `wheel` (notches, `DY > 0` is wheel up); an error reply when the game did not set `hover_and_wheel` |
 | `key NAME [--shift] [--ctrl] [--alt]`, `key-raw CODE [--mod M]`, `text WORDS...` | input |
 | `wait-frames N`, `wait-seconds S`, `wait-until visible\|hidden\|exists PATH`, `wait-until text PATH EQUALS` | waits (`--timeout-frames N`) |
 | `expect visible\|not-visible\|exists PATH`, `expect text PATH EQUALS` | assertions |
@@ -1056,6 +1060,7 @@ zig build agent-smoke        # drive the example headless with a script (see Age
 zig build test-agent         # the same example as a child process: exit codes, messages, shot determinism
 zig build test-reload        # UI hot reload: the reload example edits its own sources while a script runs (see UI hot reload)
 zig build controls-demo      # the UI controls gallery: -- --check (headless, asserts) or -- --shot FILE.png (offscreen)
+zig build test-controls-agent  # the controls gallery under a script that injects hover and wheel (see Mouse hover, wheel and cursors)
 zig build gk-ctl             # the live-control client into zig-out/bin (see Agent control: live)
 zig build test-agent-live    # the example driven over its socket by gk-ctl
 ```

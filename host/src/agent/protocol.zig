@@ -9,6 +9,8 @@ pub const Cmd = enum {
     tap,
     long_press,
     drag,
+    hover,
+    wheel,
     key,
     key_raw,
     text,
@@ -50,6 +52,9 @@ pub const Request = struct {
     to: ?script.Target = null,
     frames: ?u32 = null,
     seconds: ?f32 = null,
+    /// `wheel`: notches, positive `dy` is wheel up.
+    dx: ?f32 = null,
+    dy: ?f32 = null,
     key: ?app.Key = null,
     shift: bool = false,
     ctrl: bool = false,
@@ -100,6 +105,8 @@ pub fn toStep(cmd: Cmd, r: *const Request) Mapped {
             if (r.frames) |f| d.frames = f;
             break :blk .{ .drag = d };
         },
+        .hover => .{ .hover = r.target orelse return bad("hover needs a target") },
+        .wheel => .{ .wheel = .{ .target = r.target orelse return bad("wheel needs a target"), .dx = r.dx orelse 0, .dy = r.dy orelse 0 } },
         .key => .{ .key = .{ .key = r.key orelse return bad("key needs a key"), .shift = r.shift, .ctrl = r.ctrl, .alt = r.alt } },
         .key_raw => .{ .key_raw = .{ .code = r.code orelse return bad("key_raw needs a code"), .mod = r.mod } },
         .text => .{ .text = r.text orelse return bad("text needs text") },
@@ -183,6 +190,8 @@ test "every scripted command maps onto its step and is validated" {
         .{ "{\"cmd\":\"tap\",\"target\":{\"x\":1,\"y\":2}}", .tap },
         .{ "{\"cmd\":\"long_press\",\"target\":{\"path\":\"A\"},\"frames\":9}", .long_press },
         .{ "{\"cmd\":\"drag\",\"from\":{\"x\":0,\"y\":0},\"to\":{\"path\":\"B\"}}", .drag },
+        .{ "{\"cmd\":\"hover\",\"target\":{\"path\":\"A\"}}", .hover },
+        .{ "{\"cmd\":\"wheel\",\"target\":{\"x\":1,\"y\":2},\"dy\":-3}", .wheel },
         .{ "{\"cmd\":\"key\",\"key\":\"backspace\",\"shift\":true}", .key },
         .{ "{\"cmd\":\"key_raw\",\"code\":97}", .key_raw },
         .{ "{\"cmd\":\"text\",\"text\":\"hi\\n\"}", .text },

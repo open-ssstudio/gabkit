@@ -98,6 +98,8 @@ time, in the order they arrived. "Step" commands are the scripted steps of
 | `tap` | `target` | the press and release were delivered (two frames) |
 | `long_press` | `target`, `frames` (default 30) | the release was delivered |
 | `drag` | `from`, `to`, `frames` (default 10) | the release was delivered |
+| `hover` | `target` | the `hover` event was delivered; fails when the game did not set `Config.hover_and_wheel` |
+| `wheel` | `target`, `dx`, `dy` (notches, positive `dy` is wheel up; not both zero) | the `wheel` event was delivered; fails when the game did not set `Config.hover_and_wheel` |
 | `key` | `key`, `shift`, `ctrl`, `alt` | the key-down was delivered |
 | `key_raw` | `code`, `mod` (default 0) | the key-down was delivered |
 | `text` | `text` | the text was delivered; fails when text input is not active |

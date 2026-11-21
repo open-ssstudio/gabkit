@@ -1,0 +1,14 @@
+// Drives host/tools/controls-demo.zig through the agent path: a scripted hover, a tap and a wheel scroll.
+// Run: cd host && zig build test-controls-agent
+.{
+    .steps = .{
+        .{ .hover = .{ .path = "Button" } },
+        .{ .expect = .{ .text = .{ .path = "Status", .equals = "hover Button" } } },
+        .{ .tap = .{ .path = "Button" } },
+        .{ .expect = .{ .text = .{ .path = "Status", .equals = "clicked Button" } } },
+        .{ .wheel = .{ .target = .{ .path = "List" }, .dy = -3 } },
+        .{ .expect = .{ .text = .{ .path = "Status", .equals = "scrolled 144" } } },
+        .{ .shot = "controls-agent.png" },
+        .quit,
+    },
+}

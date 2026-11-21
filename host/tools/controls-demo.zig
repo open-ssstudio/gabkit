@@ -32,6 +32,8 @@ const Options = struct {
         var o: Options = .{};
         var i: usize = 0;
         while (i < args.len) : (i += 1) {
+            // `--gk-*` flags (a script, headless, live control) belong to the host in window mode.
+            if (std.mem.startsWith(u8, args[i], "--gk-")) break;
             if (std.mem.eql(u8, args[i], "--check")) {
                 o.check = true;
             } else if (std.mem.eql(u8, args[i], "--shot")) {
@@ -59,6 +61,8 @@ const Demo = struct {
     /// The draggable's offset from its authored place, canvas pixels.
     handle_offset: [2]f32 = .{ 0, 0 },
     events: usize = 0,
+    /// The control under the mouse, for the hover status line.
+    hovered: ?Id = null,
 
     fn create(a: std.mem.Allocator, io: std.Io, device: kit.controls.Device) !*Demo {
         const d = try a.create(Demo);
@@ -67,6 +71,7 @@ const Demo = struct {
         // `create` leaves the fields undefined: the defaults do not apply.
         d.handle_offset = .{ 0, 0 };
         d.events = 0;
+        d.hovered = null;
         d.engine = try a.create(host.text.Engine);
         errdefer a.destroy(d.engine);
         d.engine.* = try host.text.Engine.init(a, io, .{ .atlas = .{}, .assets = host.text.bundled_assets, .fallback = .none });
@@ -520,6 +525,8 @@ const Window = struct {
         w.demo = try Demo.create(a, window_io, .mouse);
         errdefer w.demo.destroy();
         w.gfx = try Gfx.init(a, w.demo);
+        // Scripts (`--gk-script tools/controls/smoke.zon`) address nodes by path and drive hover and wheel.
+        try ctx.agent.addScreen(null, &w.demo.screen);
     }
 
     fn view(w: *Window, ctx: *host.app.Context) void {
@@ -528,6 +535,10 @@ const Window = struct {
 
     fn cursorAt(w: *Window, ctx: *host.app.Context, p: host.input.Vec2) !void {
         const under = try w.demo.controls.controlAt(p.x, p.y);
+        if (under != w.demo.hovered) {
+            w.demo.hovered = under;
+            if (under) |id| try w.demo.say("hover {s}", .{w.demo.screen.runtime.readNode(id).?.p.name});
+        }
         const kind = if (under) |id| w.demo.controls.kindOf(id) else null;
         ctx.setCursor(if (kind) |k| switch (k) {
             .text_input => .text,
@@ -553,7 +564,10 @@ const Window = struct {
                 try d.controls.hoverLeave();
                 ctx.setCursor(.arrow);
             },
-            .wheel => |m| try d.wheel(m.position.x, m.position.y, m.dx, m.dy),
+            .wheel => |m| {
+                try d.wheel(m.position.x, m.position.y, m.dx, m.dy);
+                try d.say("scrolled {d}", .{@as(u32, @intFromFloat(d.controls.scrollOffset(d.find("List")).?[1]))});
+            },
             .text => |bytes| {
                 d.field.insertText(bytes);
                 try d.handleEvents();
@@ -620,7 +634,8 @@ const Window = struct {
         host.agent.captureFrame(ctx, &w.drawer, display);
     }
 
-    pub fn quit(w: *Window, _: *host.app.Context) void {
+    pub fn quit(w: *Window, ctx: *host.app.Context) void {
+        ctx.agent.removeScreen(&w.demo.screen);
         w.gfx.deinit(&w.drawer);
         w.demo.destroy();
         w.drawer.deinit();

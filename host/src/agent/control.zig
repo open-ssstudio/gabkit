@@ -506,7 +506,7 @@ pub const Control = struct {
         c.kind = cmd;
         const r = &c.req;
         switch (cmd) {
-            .tap, .long_press, .drag, .key, .key_raw, .text, .wait_frames, .wait_seconds, .wait_until, .expect, .call, .log => switch (protocol.toStep(cmd, r)) {
+            .tap, .long_press, .drag, .hover, .wheel, .key, .key_raw, .text, .wait_frames, .wait_seconds, .wait_until, .expect, .call, .log => switch (protocol.toStep(cmd, r)) {
                 .bad => |message| c.fail("{s}", .{message}),
                 .step => |step| {
                     a.beginLive(step);
@@ -1070,6 +1070,15 @@ test "live control answers over a real socket, in order, with the scripted steps
     try std.testing.expectEqualDeep(agent_mod.Input{ .pointer_down = .{ .x = 50, .y = 80 } }, r.seen.items[0][1]);
     try std.testing.expectEqualDeep(agent_mod.Input{ .pointer_up = .{ .x = 50, .y = 80 } }, r.seen.items[1][1]);
     try std.testing.expectEqual(r.seen.items[0][0] + 1, r.seen.items[1][0]);
+    // Hover and wheel are one input each, at the node's centre.
+    r.seen.clearRetainingCapacity();
+    try r.expectReply("{\"cmd\":\"hover\",\"target\":{\"path\":\"Box\"}}", &.{"\"ok\":true"});
+    try r.expectReply("{\"cmd\":\"wheel\",\"target\":{\"path\":\"Box\"},\"dy\":-2}", &.{"\"ok\":true"});
+    try std.testing.expectEqual(@as(usize, 2), r.seen.items.len);
+    try std.testing.expectEqualDeep(agent_mod.Input{ .hover = .{ .x = 50, .y = 80 } }, r.seen.items[0][1]);
+    try std.testing.expectEqualDeep(agent_mod.Input{ .wheel = .{ .position = .{ .x = 50, .y = 80 }, .dx = 0, .dy = -2 } }, r.seen.items[1][1]);
+    try r.expectReply("{\"cmd\":\"wheel\",\"target\":{\"path\":\"Box\"}}", &.{"dx or dy must be non-zero"});
+    try r.expectReply("{\"cmd\":\"hover\"}", &.{"hover needs a target"});
     // The covered, hidden and missing cases fail with the part 1 messages.
     try r.expectReply("{\"cmd\":\"tap\",\"target\":{\"path\":\"Under\"}}", &.{"\\\"Under\\\" is covered at its centre by \\\"Over\\\""});
     try r.expectReply("{\"cmd\":\"tap\",\"target\":{\"path\":\"Gone\"}}", &.{"node \\\"Gone\\\" is not visible"});
@@ -1311,6 +1320,8 @@ test "live control allocates nothing per frame, idle or executing commands" {
         "{\"cmd\":\"wait_frames\",\"frames\":3}",
         "{\"cmd\":\"wait_until\",\"visible\":\"Box\"}",
         "{\"cmd\":\"expect\",\"text_equals\":{\"path\":\"Label\",\"equals\":\"3\"}}",
+        "{\"cmd\":\"hover\",\"target\":{\"path\":\"Box\"}}",
+        "{\"cmd\":\"wheel\",\"target\":{\"x\":5,\"y\":5},\"dy\":-1}",
         "{\"cmd\":\"key\",\"key\":\"left\"}",
         "{\"cmd\":\"key_raw\",\"code\":97}",
         "{\"cmd\":\"text\",\"text\":\"x\"}",

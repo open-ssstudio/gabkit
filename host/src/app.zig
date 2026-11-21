@@ -683,6 +683,14 @@ pub fn Callbacks(comptime Game: type) type {
                 .pointer_move => |p| return pointerEvent(state, pointer, .move, p, time),
                 .pointer_up => |p| return pointerEvent(state, pointer, .up, p, time),
                 .pointer_cancel => return pointerEvent(state, pointer, .cancel, .{ .x = 0, .y = 0 }, time),
+                .hover => |p| {
+                    if (!ctx.hover_and_wheel) return ctx.agent.failInput("hover needs Config.hover_and_wheel = true; this game did not opt in", .{});
+                    return state.game.event(ctx, .{ .hover = p });
+                },
+                .wheel => |w| {
+                    if (!ctx.hover_and_wheel) return ctx.agent.failInput("wheel needs Config.hover_and_wheel = true; this game did not opt in", .{});
+                    return state.game.event(ctx, .{ .wheel = w });
+                },
                 .key => |k| {
                     const sdl_key = keyToSdl(k.key, k.shift, k.ctrl, k.alt);
                     e = .{ .key = .{ .type = sdl.SDL_EVENT_KEY_DOWN, .scancode = sdl.SDL_GetScancodeFromKey(sdl_key.code, null), .key = sdl_key.code, .mod = sdl_key.mod, .down = true } };
@@ -1482,6 +1490,44 @@ test "scripted text needs active text input and fails the step otherwise" {
     rig.frames(5);
     try std.testing.expectEqual(agent.Agent.Status.passed, rig.state.ctx.agent.status);
     try std.testing.expectEqual(@as(usize, 1), Fake.texts);
+}
+
+test "scripted hover and wheel reach a game that opted in and fail the step for one that did not" {
+    const Fake = struct {
+        const Tag = std.meta.Tag(Event);
+        var log: [8]Tag = undefined;
+        var len: usize = 0;
+        var wheel: Wheel = undefined;
+        pub fn event(_: *@This(), _: *Context, payload: Event) !void {
+            log[len] = payload;
+            len += 1;
+            if (payload == .wheel) wheel = payload.wheel;
+        }
+        pub fn tick(_: *@This(), _: *Context, _: f32) !void {}
+        pub fn frame(_: *@This(), _: *Context, _: f32) !void {}
+    };
+    var rig: AgentRig(Fake) = undefined;
+    try rig.init(agent_test_policy);
+    defer rig.deinit();
+    const source = ".{ .steps = .{ .{ .hover = .{ .x = 5, .y = 6 } }, .{ .wheel = .{ .target = .{ .x = 7, .y = 8 }, .dy = -2 } }, .quit } }";
+    try rig.state.ctx.agent.setScript("t.zon", source);
+    rig.fixedStep(60);
+    rig.frames(5);
+    try std.testing.expectEqual(agent.Agent.Status.failed, rig.state.ctx.agent.status);
+    try std.testing.expect(std.mem.indexOf(u8, rig.state.ctx.agent.message(), "did not opt in") != null);
+    try std.testing.expectEqualStrings("hover", rig.state.ctx.agent.kind);
+    try std.testing.expectEqual(@as(usize, 0), Fake.len);
+
+    rig.state.ctx.agent.deinit();
+    rig.state.ctx.stop = false;
+    rig.state.ctx.hover_and_wheel = true;
+    try rig.state.ctx.agent.setScript("t.zon", source);
+    rig.fixedStep(60);
+    rig.frames(6);
+    try std.testing.expectEqual(agent.Agent.Status.passed, rig.state.ctx.agent.status);
+    try std.testing.expectEqualSlices(Fake.Tag, &.{ .hover, .wheel }, Fake.log[0..Fake.len]);
+    try std.testing.expectEqual(@as(f32, -2), Fake.wheel.dy);
+    try std.testing.expectEqual(@as(f32, 7), Fake.wheel.position.x);
 }
 
 test "a scripted key goes down with its scancode and up on the next frame" {
