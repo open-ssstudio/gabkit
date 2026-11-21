@@ -1,4 +1,4 @@
-//! Conformance against Gum's own renderer: bakes the resss02 project (`-Dgum-project=PATH/Resss02.gumx`), lays out and
+//! Conformance against Gum's own renderer: bakes the resss02 project (`-Dgum-project=PATH/Resss02.gumx`; removed from resss02 in U4b, take it from its history), lays out and
 //! renders each screen through the raylib backend, and diffs it with the gumcli (MonoGame) screenshot checked in under
 //! `tests/ref/`. Skips without the option. On a mismatch the render and a diff image (red = differing pixel) are left in
 //! `artifacts/gum-conformance/`. Regenerate the references with `render/ref-shots.sh` (see tests/README.md).

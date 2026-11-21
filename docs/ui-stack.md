@@ -23,7 +23,7 @@ Gum.MonoGame) and owns the whole UI stack. resss02 and snkrx both move to it. Th
 - **Parity cost.** Every Gum feature we use has to be reverse-engineered and kept pixel-identical to a moving
   upstream. Once nobody authors in the Gum editor, that cost buys nothing.
 - **We already own most of it.** The runtime, the bake, the draw list, the controls, GabKit.Mono and resss02's
-  generator (`gumkit`) are ours. Gum still supplies the editor, gumcli and the reference renders.
+  generator (`gumkit`, ZON-only since U4b) are ours. Gum still supplies the editor, gumcli and the reference renders for snkrx.
 
 ## 2. Pieces
 
@@ -647,8 +647,9 @@ edits.
 1. **Importer:** Gum project → ZON. The bake already parses `.gumx`/`.gucx`/`.gusx`. Units map per the table in
    §4. Gum's stack and origin rules map to rows, columns and anchors, and `Rotation` maps directly
    to `rotation`. The report lists unmapped properties per node.
-2. **resss02:** `gumkit` writes ZON instead of `.gucx`; the Kit galleries, Forge and Shop are checked against their
-   mockup boards, as now.
+2. **resss02: done (U4b).** `gumkit` writes ZON instead of `.gucx`; the Kit galleries, Forge and Shop are baked with
+   `ui-bake --verify` and rendered with `ui-shot`, then checked against their mockup boards. resss02's Gum project
+   and .NET tooling are removed.
 3. **snkrx:** the Zig port uses the same host API as resss02. Import `Snapback.gumx` and use
    `ui-bake --emit-zig` to bind screens and components. Its C# Home, GabKit.Mono renderer, and Gum.MonoGame
    comparisons are legacy migration paths. U4a provides the Zig runtime for the port, and U4b covers text input.
@@ -664,7 +665,7 @@ edits.
 | U3 | Text, Latin and CJK | English, Vietnamese and Japanese strings shaped, wrapped and drawn from the atlas in raylib and GabKit.Mono; pre-warming; zero allocations per frame once warm |
 | U3b | Rich text | The §5 tag set parsed at bake and localization import with errors; icons and links in the draw list and hit test; translated strings validated against their source; zero allocations per frame once warm |
 | U4a | Zig host API, states, hit testing, runtime item factory, rect and size read-back, paint-only scrolling and transforms, shaped text and baked font catalogs, generated typed Zig bindings | Zig hosts can drive imported screens with real text, typed access and runtime items. snkrx’s Name input follows in U4b |
-| U4b | Paint rotation (P9 done), state transitions (done), text input and soft keyboard, resss02's gumkit emits ZON | snkrx's Name popup moves; resss02's Gum project and .NET tooling are removed |
+| U4b | Paint rotation (P9 done), state transitions (done), text input and soft keyboard, resss02's gumkit emits ZON (done) | snkrx's Name popup moves; resss02's Gum project and .NET tooling are removed (done: resss02 gumkit writes ZON only) |
 | U5 | Editor: viewer and inspector | Open, preview, select, edit, drag, undo, save back |
 | U6 | Editor: structure, states, assets | A new screen built only in the editor |
 | U7 | Text: right-to-left and complex scripts | Arabic and Hebrew with mirrored layouts, Thai and Devanagari, against the corpora |

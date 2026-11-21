@@ -1,7 +1,9 @@
 # Gum runtime for Zig hosts
 
 Status: built in `gum/`. It renders every resss02 screen it was tested on (Forge, Shop, 13 kit galleries)
-pixel-identical to Gum's own renderer. A Zig host calls it directly. A MonoGame host calls it through the C ABI
+pixel-identical to Gum's own renderer. resss02's Gum project was removed in U4b (its gumkit writes ZON only), so those
+screens and `gum/tests/ref` can be reproduced only from resss02's git history (`gum/tests/README.md`); snkrx's
+`Snapback.gumx` is the remaining Gum project. A Zig host calls it directly. A MonoGame host calls it through the C ABI
 and draws the list with GabKit.Mono's `SpriteBatch` executor ([architecture.md](architecture.md) §3), in place of
 Gum.MonoGame; the Gum editor and its files stay the authoring tool either way.
 
@@ -21,7 +23,7 @@ it, and the Gum Forms controls (Button, ScrollViewer, TextBox, …) are C# behav
 
 ## Shape: keep the editor and the files, replace the runtime
 
-The Gum editor and `.gumx/.gucx/.gusx` stay the authoring format. resss02's kit generator keeps writing them.
+The Gum editor and `.gumx/.gucx/.gusx` stay the authoring format for snkrx. resss02's kit generator wrote them until U4b and now writes GabKit UI ZON.
 Only loading and drawing move to Zig.
 
 | Part | Where | What |
@@ -297,9 +299,9 @@ Run `zig build test` in `gum/` for the Zig checks. Standalone Gum builds enable 
 Use `-Drenderer=false` for a core-only build that skips the lazy raylib dependency. Embedders opt in with `-Drenderer=true`.
 
 - **`test-core`:** fixture tests for parsing, baking, layout, emission, states and controls, plus the real resss02
-  kit button and tab bar when `-Dgum-project=<path to .gumx>` is given.
+  kit button and tab bar when `-Dgum-project=<path to a resss02 .gumx from its history>` is given.
 - **`test-render`:** the backend on synthetic textures (snapping, tint, nine-slice, scissor, glyphs, PNG and diff).
-- **`test-gum`:** with `-Dgum-project`, bakes the project and renders all 15 screens offscreen, then compares
+- **`test-gum`:** with `-Dgum-project` (resss02's project from its history; the one in the tree was removed in U4b), bakes the project and renders all 15 screens offscreen, then compares
   each with a reference PNG in `gum/tests/ref/` at tolerance 0. On failure it writes the render and a diff image to
   `gum/artifacts/gum-conformance/`.
 - **References come from Gum's own renderer**, through `gumcli screenshot` (gumcli 2026.10.1.1), because that is
