@@ -44,8 +44,8 @@ vendor or fork GabKit code into a game.
     (imported at compile time with the `particles.Effect` type, hot-reloaded in dev), `System.play/step/emit`, drawn through
     `host.particles`. Preview with `cd host && zig build fx-preview -- <effect.zon> --watch`; see `docs/particles.md`,
     including how to write an effect from a description.
-  - Authored particle showpieces use Effekseer through `host.efk` (vendored runtime; step 1 plays and updates effects headless, drawing
-    is step 2), see `docs/host.md` "Effects (Effekseer)".
+  - Authored particle showpieces: Effekseer (`host.efk`) is parked and off by default; enable it with the host option
+    `.effekseer = true`, see `docs/host.md` "Effects (Effekseer)".
   - For a crowd, load with `Drawer.loadSpriteSheet` and draw a `Layer.sprites` (`SpriteLayer`) of 16-byte
     `SpriteInstance` records (anchor, scale, region, flip, flash) instead of one `gpu.World` sprite per quad. The
     shader builds the quads, pixels match the `World` path, and a `revision` skips unchanged uploads. Keep
