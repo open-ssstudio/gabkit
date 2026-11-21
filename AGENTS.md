@@ -32,7 +32,7 @@ the same change. A module the catalog has not built is "to port"; never describe
 
 | Path | What |
 |---|---|
-| `src/<module>/` | One named module per directory (`foundation`, `hash`, `rng`, `collections`, `numeric`, `io`, `config`, `save`, `flow`, `sequencing`, `ui_policy`, `anim`); `src/root.zig` is the umbrella `gabkit` |
+| `src/<module>/` | One named module per directory (`foundation`, `hash`, `rng`, `collections`, `numeric`, `io`, `config`, `save`, `flow`, `sequencing`, `motion`, `ui_policy`, `anim`); `src/root.zig` is the umbrella `gabkit` |
 | `src/abi/` | The C ABI: the only place `export fn` appears |
 | `tools/bake`, `tools/bindgen` | Config baker CLI (`gk-bake`); generator of `gabkit.h` and `GabKit.g.cs` |
 | `tools/sprite-bake` | Sprite set baker (`zig build sprite-bake`, `gabkit.addSpriteSet`): frames or sheets to `.gkss`, atlas pages, typed Zig ids |
@@ -43,8 +43,8 @@ the same change. A module the catalog has not built is "to port"; never describe
 | `host/` | SDL3 host package: callbacks, input, SDL GPU drawer, offscreen tools, example and the horde sprite demo |
 | `tests/csharp/`, `scripts/` | C# smoke test; `csharp-smoke.sh`, `mono-conformance.sh` |
 
-`gk_ui` core imports only std and `gk_hash`. raylib appears only in `render/` directories and tools, behind a build
-option. HarfBuzz, FreeType, libunibreak and zstd appear only in `gk_ui_text`.
+`gk_ui` core imports only std, `gk_hash` and `gk_motion` (easing). raylib appears only in `render/` directories and tools,
+behind a build option. HarfBuzz, FreeType, libunibreak and zstd appear only in `gk_ui_text`.
 
 ## Build and verify
 

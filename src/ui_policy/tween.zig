@@ -2,7 +2,7 @@
 //! the sampled value to a property; no clock is read here. New design (GabCore leans on LitMotion for this).
 
 const std = @import("std");
-const motion = @import("motion.zig");
+const motion = @import("gk_motion");
 
 pub const Id = extern struct {
     index: u32,

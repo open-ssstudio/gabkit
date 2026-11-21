@@ -4,7 +4,7 @@
 
 const std = @import("std");
 const math = std.math;
-const motion = @import("motion.zig");
+const motion = @import("gk_motion");
 const layout = @import("layout.zig");
 
 pub const Vec3 = motion.Vec3;
