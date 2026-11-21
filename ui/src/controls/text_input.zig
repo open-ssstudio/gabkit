@@ -10,8 +10,10 @@
 //! `key`, `insertText`, `editing` and `setFocus`, calls `step` every frame, and reads `caretRect` to place the IME.
 //!
 //! Scrolling: when the text is larger than the value node's rect (minus its padding) the visible text scrolls so the
-//! caret stays inside it, `scroll_margin` canvas pixels from the edge: horizontally always, vertically in multi-line
-//! mode. The scroll is a paint-only `setPositionOffset` on the value node (no relayout) and is clamped, so deleting
+//! caret stays inside it: horizontally always, vertically in multi-line mode. Horizontally the caret keeps
+//! `scroll_margin` canvas pixels from the edge where the text allows it (never scrolling past the text's ends, and the
+//! caret node's width at the trailing end); vertically the margin is 0, the whole caret line is kept in view. Hanging
+//! spaces of a wrapped line, which lie past the wrap width, do not scroll the text. The scroll is a paint-only `setPositionOffset` on the value node (no relayout) and is clamped, so deleting
 //! text never leaves a gap, and it is zero while the text fits. It only applies when the value node's parent has
 //! `clip = true`: author a clipping node with the size of the visible text area and put the value node, the caret,
 //! the selection and preedit bars inside it, as siblings (decorations are shifted by the same amount, so they must not
@@ -22,10 +24,13 @@
 //! Shift+Enter inserts). Up and Down move by visual line keeping the preferred x, Home and End go to the start and
 //! end of the visual line (Ctrl+Home and Ctrl+End to the text's), PageUp and PageDown move by the lines that fit the
 //! viewport. A selection spans lines with one highlight bar per visible line: `selection` plus `selection_more`
-//! (at most `max_selection_bars` in all) are reused for the lines in view from the top, so give a field N bars when
-//! up to N lines can be in view (viewport height over line height, plus one). Extra lines are not highlighted. A
-//! soft-wrapped line's End stops before its hanging spaces, or at the next line's start when the break is inside a
-//! word. Filters see no `\n` unless `filter_newlines`.
+//! (at most `max_selection_bars` in all) are reused for the lines in view from the top, so give a field
+//! ceil(viewport height / line height) + 1 bars (a partial line shows at both ends). Extra lines are not highlighted. A
+//! selected line break on an empty line is highlighted one space wide. A soft-wrapped line's End stops before its
+//! hanging spaces; at any other soft break (inside a word, after a hyphen, between CJK characters) it goes to the next
+//! line's start, because a caret there cannot say which line it is on until caret affinity exists (U7), so End is not
+//! idempotent there. Ctrl+Backspace at a line start and Ctrl+Delete at a line end remove just the line break.
+//! Filters see no `\n` unless `filter_newlines`.
 //!
 //! Decorations are moved by a layout-space delta that the runtime applies in their parent's paint space, so they must
 //! share the value node's paint ancestry and the value node must have no paint transform of its own (checked in
@@ -100,7 +105,8 @@ pub const Config = struct {
     submit_on_enter: bool = false,
     /// Multi-line: the filter also sees `\n`.
     filter_newlines: bool = false,
-    /// Canvas pixels the caret keeps from the edge of the value node while scrolling horizontally.
+    /// Canvas pixels the caret keeps from the edge of the value node while scrolling horizontally (vertically the margin
+    /// is 0).
     scroll_margin: f32 = 4,
     /// Added to the caret and bar positions, in layout-space canvas pixels (the delta is applied in the decoration's
     /// parent paint space: decorations share the value node's paint ancestry).
@@ -137,6 +143,8 @@ pub const TextInput = struct {
     /// The x a run of Up and Down keeps, in layout space relative to the text origin.
     want_x: ?f32 = null,
     deferred: ?Error = null,
+    /// The wrap width of the last shaping, infinite when the value node does not wrap.
+    wrap_width: f32 = std.math.inf(f32),
     view: edit.View = .{ .text = "", .caret = 0, .selection = .{ .start = 0, .end = 0 }, .preedit = .{ .start = 0, .end = 0 } },
     bullet: u21,
     masked: bool,
@@ -269,11 +277,14 @@ pub const TextInput = struct {
             .end => if (multi and !mods.ctrl) i.lineEdge(true, mods.shift) else e.end(mods.shift),
             .select_all => e.selectAll(),
             .backspace => {
-                if (mods.ctrl and !e.hasSelection()) e.wordLeft(true);
+                // At a line start the word jump would take the previous word with the break: delete just the break.
+                const at_break = e.caret > 0 and e.text()[e.caret - 1] == '\n';
+                if (mods.ctrl and !e.hasSelection() and !at_break) e.wordLeft(true);
                 i.changed = e.backspace() or i.changed;
             },
             .delete => {
-                if (mods.ctrl and !e.hasSelection()) e.wordRight(true);
+                const at_break = e.caret < e.len and e.text()[e.caret] == '\n';
+                if (mods.ctrl and !e.hasSelection() and !at_break) e.wordRight(true);
                 i.changed = e.delete() or i.changed;
             },
             .enter => {
@@ -475,7 +486,8 @@ pub const TextInput = struct {
         var target = last;
         const t = i.editor.text();
         const b = stops[last].byte;
-        // A line that wraps ends before its hanging spaces; one broken inside a word ends at the next line's start.
+        // A line that wraps ends before its hanging spaces; at any other soft break (inside a word, after a hyphen, between
+        // CJK characters) it ends at the next line's start: without caret affinity the two are the same byte.
         if (last + 1 < stops.len and b < t.len and t[b] != '\n') {
             if (t[b] == ' ' or t[b] == '\t') {
                 while (target > first and (t[stops[target - 1].byte] == ' ' or t[stops[target - 1].byte] == '\t')) target -= 1;
@@ -521,12 +533,15 @@ pub const TextInput = struct {
         const rt = &i.cfg.screen.runtime;
         const node = rt.readNode(i.cfg.value).?;
         const style = node.p.text.?;
-        // The runtime wraps at the node's width minus its padding.
         const wrapped = i.cfg.multiline and style.wrap == .word;
+        // The runtime's own wrap width (it differs from the node's inner width for fit-width nodes), once it has shaped
+        // the text; an empty text has no lines, so the inner width stands in.
+        const inner = @max(0, node.rect.w - 2 * node.p.padding[0]);
+        const width: f32 = if (node.text_cache[0]) |entry| entry.width orelse inner else inner;
         return .{
             .style = i.style,
             .text = bytes,
-            .max_width = if (wrapped) @max(0, node.rect.w - 2 * node.p.padding[0]) else null,
+            .max_width = if (wrapped) width else null,
             .wrap = if (wrapped) .word else .none,
             .halign = style.halign,
             .line_height = style.line_height,
@@ -573,6 +588,20 @@ pub const TextInput = struct {
         try i.cfg.screen.node(node).setPositionOffset(.{ x - i.scroll[0] - rect.x, y - i.scroll[1] - rect.y });
     }
 
+    // The x of a stop for scrolling, in layout space. In a wrapped box the hanging whitespace of a line lies outside the wrap
+    // width (at the far side in right-to-left text): it is not content, so it must not scroll the text.
+    fn scrollX(i: *const TextInput, stop: caret.Stop, origin: f32) f32 {
+        var x = stop.x;
+        if (!std.math.isInf(i.wrap_width) and (x > i.wrap_width or x < 0) and hanging(i.view.text, stop.byte)) x = std.math.clamp(x, 0, i.wrap_width);
+        return origin + i.lineShift(stop.line) + x;
+    }
+
+    // Whether the stop at `byte` is in a run of blanks that ends its line: on a blank, or at a line end after one.
+    fn hanging(t: []const u8, byte: usize) bool {
+        if (byte < t.len and (t[byte] == ' ' or t[byte] == '\t')) return true;
+        return byte > 0 and byte <= t.len and (t[byte - 1] == ' ' or t[byte - 1] == '\t') and (byte == t.len or t[byte] == '\n');
+    }
+
     // Scrolls the value node so the caret is inside its rect, and by no more than the text needs.
     fn updateScroll(i: *TextInput, stops: []const caret.Stop, at: caret.Stop, origin: [2]f32) Error!void {
         const rt = &i.cfg.screen.runtime;
@@ -583,12 +612,13 @@ pub const TextInput = struct {
             var lo: f32 = std.math.inf(f32);
             var hi: f32 = -std.math.inf(f32);
             for (stops) |stop| {
-                const x = origin[0] + i.lineShift(stop.line) + stop.x;
+                const x = i.scrollX(stop, origin[0]);
                 lo = @min(lo, x);
                 hi = @max(hi, x);
             }
-            const x = origin[0] + i.lineShift(at.line) + at.x;
-            next[0] = fitAxis(i.scroll[0], lo, hi, n.rect.x + pad[0], n.rect.x + n.rect.w - pad[0], x, x + 1, i.cfg.scroll_margin);
+            const x = i.scrollX(at, origin[0]);
+            const caret_w = if (i.cfg.caret) |node| @max(1, rt.readNode(node).?.rect.w) else 1;
+            next[0] = fitAxis(i.scroll[0], lo, hi, n.rect.x + pad[0], n.rect.x + n.rect.w - pad[0], x, x + caret_w, i.cfg.scroll_margin, caret_w);
             if (i.cfg.multiline) next[1] = fitAxis(
                 i.scroll[1],
                 origin[1] + stops[0].top,
@@ -598,6 +628,7 @@ pub const TextInput = struct {
                 origin[1] + at.top,
                 origin[1] + at.bottom,
                 0,
+                0,
             );
         }
         // Whole canvas pixels keep the text sharp.
@@ -606,14 +637,16 @@ pub const TextInput = struct {
     }
 
     // The scroll that shows [view_lo, view_hi] of content spanning [lo, hi], starting from `s` and moving only as far as
-    // needed to keep the box [c_lo, c_hi] `margin` inside. Zero while the content fits.
-    fn fitAxis(s: f32, lo: f32, hi: f32, view_lo: f32, view_hi: f32, c_lo: f32, c_hi: f32, margin: f32) f32 {
+    // needed to keep the box [c_lo, c_hi] `margin` inside. Never beyond the content's ends: the scroll stays within
+    // [lo - view_lo, hi + end_pad - view_hi], where `end_pad` leaves room for the caret at the end. Zero while the
+    // content fits.
+    fn fitAxis(s: f32, lo: f32, hi: f32, view_lo: f32, view_hi: f32, c_lo: f32, c_hi: f32, margin: f32, end_pad: f32) f32 {
         if (hi - lo <= view_hi - view_lo) return 0;
         const m = @min(margin, (view_hi - view_lo) / 4);
         var r = s;
         if (c_lo - r < view_lo + m) r = c_lo - view_lo - m;
         if (c_hi - r > view_hi - m) r = c_hi - view_hi + m;
-        return std.math.clamp(r, lo - m - view_lo, hi + m - view_hi);
+        return std.math.clamp(r, lo - view_lo, hi + end_pad - view_hi);
     }
 
     fn sameStops(i: *const TextInput, req: *const text.Request, em: f32) bool {
@@ -643,6 +676,7 @@ pub const TextInput = struct {
 
     fn refresh(i: *TextInput) Error!void {
         i.dirty = false;
+        errdefer i.dirty = true;
         const screen = i.cfg.screen;
         const value_node = screen.runtime.readNode(i.cfg.value).?;
         var geometry = value_node.paint;
@@ -657,6 +691,7 @@ pub const TextInput = struct {
         // Layout first: node rects, the text block and the view's direction are needed below.
         _ = try screen.read(i.cfg.value);
         const req = i.request(i.view.text);
+        i.wrap_width = req.max_width orelse std.math.inf(f32);
         const em = if (screen.runtime.readNode(i.cfg.value).?.text_block) |block| block.em else 0;
         if (!i.sameStops(&req, em)) {
             i.stop_count = (try i.engine.caretStops(&req, i.stops)).len;
@@ -680,6 +715,16 @@ pub const TextInput = struct {
         i.markSeen();
     }
 
+    // The advance of a space in the value node's style: how wide a selected line break on an empty line is drawn.
+    fn spaceWidth(i: *TextInput) f32 {
+        var out: [3]caret.Stop = undefined;
+        var req = i.request(" x");
+        req.max_width = null;
+        req.wrap = .none;
+        const stops = i.engine.caretStops(&req, &out) catch return 0;
+        return if (stops.len >= 2) @max(0, stops[1].x - stops[0].x) else 0;
+    }
+
     // The first line with any part below the top of the viewport.
     fn firstVisibleLine(i: *const TextInput, stops: []const caret.Stop, origin: [2]f32) u32 {
         const n = i.cfg.screen.runtime.readNode(i.cfg.value).?;
@@ -695,7 +740,8 @@ pub const TextInput = struct {
         var lines: [max_selection_bars]u32 = undefined;
         const range = i.view.selection;
         const first: u32 = if (i.cfg.multiline) i.firstVisibleLine(stops, origin) else 0;
-        const count = if (range.start == range.end) 0 else caret.selectionRectsFrom(stops, range.start, range.end, first, rects[0..i.bars.len], &lines);
+        const blank = if (i.cfg.multiline and range.start != range.end and std.mem.indexOfScalar(u8, i.view.text[range.start..range.end], '\n') != null) i.spaceWidth() else 0;
+        const count = if (range.start == range.end) 0 else caret.selectionRectsFrom(stops, range.start, range.end, first, rects[0..i.bars.len], &lines, i.view.text, blank);
         for (i.bars, 0..) |node, k| {
             if (k < count) try i.placeBar(node, rects[k], lines[k], origin, false) else try i.cfg.screen.node(node).set(.visible, false);
         }
@@ -705,7 +751,7 @@ pub const TextInput = struct {
     fn bar(i: *TextInput, node: Id, stops: []const caret.Stop, range: edit.Range, origin: [2]f32) Error!void {
         var rects: [1]text.Rect = undefined;
         var lines: [1]u32 = undefined;
-        const shown = range.start != range.end and caret.selectionRectsFrom(stops, range.start, range.end, 0, &rects, &lines) == 1;
+        const shown = range.start != range.end and caret.selectionRectsFrom(stops, range.start, range.end, 0, &rects, &lines, "", 0) == 1;
         if (shown) try i.placeBar(node, rects[0], lines[0], origin, true) else try i.cfg.screen.node(node).set(.visible, false);
     }
 

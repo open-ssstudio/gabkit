@@ -712,6 +712,8 @@ const Window = struct {
     gfx: Gfx,
     /// The text input the soft keyboard and IME area currently follow.
     text_target: ?*kit.TextInput = null,
+    /// The caret rectangle last given to the IME, so the area follows the caret as it moves or scrolls.
+    text_area: ?[4]f32 = null,
 
     pub fn init(w: *Window, ctx: *host.app.Context, _: [][*c]u8) !void {
         w.drawer = try gpu.Drawer.init(a, ctx.device, .{});
@@ -805,20 +807,31 @@ const Window = struct {
         try w.syncText(ctx);
     }
 
-    /// The soft keyboard and IME follow the focused text input.
+    /// The soft keyboard and IME follow the focused text input, and the IME area follows its caret: input starts when
+    /// the focus arrives and the area moves whenever the caret rectangle does (typing, motion, scrolling, resize).
     fn syncText(w: *Window, ctx: *host.app.Context) !void {
         const input = w.demo.focusedInput();
-        if (input == w.text_target) return;
-        w.text_target = input;
-        const target = input orelse return ctx.stopText();
+        if (input != w.text_target) {
+            w.text_target = input;
+            w.text_area = null;
+            if (input == null) return ctx.stopText();
+        }
+        const target = input orelse return;
         const caret = try target.caretRect();
+        const now: [4]f32 = .{ caret.x, caret.y, caret.w, caret.h };
+        const old = w.text_area;
+        if (old) |last| if (std.mem.eql(f32, &last, &now)) return;
+        w.text_area = now;
         const sx = ctx.metrics.window[0] / ctx.metrics.pixels[0];
         const sy = ctx.metrics.window[1] / ctx.metrics.pixels[1];
-        try ctx.startTextWith(.{ .area = .{ .x = @intFromFloat(caret.x * sx), .y = @intFromFloat(caret.y * sy), .w = @intFromFloat(@max(1, caret.w * sx)), .h = @intFromFloat(@max(1, caret.h * sy)) } });
+        const area: sdl.SDL_Rect = .{ .x = @intFromFloat(caret.x * sx), .y = @intFromFloat(caret.y * sy), .w = @intFromFloat(@max(1, caret.w * sx)), .h = @intFromFloat(@max(1, caret.h * sy)) };
+        if (old == null) try ctx.startTextWith(.{ .area = area }) else try ctx.setTextArea(area, 0);
     }
 
-    pub fn tick(w: *Window, _: *host.app.Context, dt: f32) !void {
+    pub fn tick(w: *Window, ctx: *host.app.Context, dt: f32) !void {
         try w.demo.step(dt);
+        w.view(ctx);
+        try w.syncText(ctx);
     }
 
     pub fn frame(w: *Window, ctx: *host.app.Context, _: f32) !void {

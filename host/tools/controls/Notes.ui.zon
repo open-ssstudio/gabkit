@@ -1,5 +1,5 @@
 // A multi-line notes box. `Clip` is the clipping node the wrapped value scrolls inside; `Sel0`..`Sel4` are the
-// selection bars, one per visible line (the clip shows at most four lines of 27 px, so five bars cover it).
+// selection bars, one per visible line (the clip can show parts of up to five lines of 27 px: ceil(84 / 27) + 1).
 .{
     .kind = .component,
     .name = "Notes",

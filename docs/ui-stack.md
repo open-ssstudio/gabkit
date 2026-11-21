@@ -555,8 +555,11 @@ One engine for all text, every script, English included. The U3 [text implementa
   a password field (not with `multiline`). It allocates only in `init`: key, text, tap, step, caret and scroll paths
   allocate nothing.
   - **Scrolling.** When the text is larger than the value node's rect (inset by its padding) the visible text scrolls so
-    the caret stays inside it with `Config.scroll_margin` canvas pixels to spare: horizontally always, vertically in
-    multi-line mode. The scroll is a paint-only `setPositionOffset` on the value node (whole canvas pixels, no
+    the caret stays inside it: horizontally always, vertically in multi-line mode. Horizontally the caret keeps
+    `Config.scroll_margin` canvas pixels from the edge where the text allows it (the scroll never passes the text's
+    ends, with the caret node's width of room at the trailing end); vertically the margin is 0 and the whole caret
+    line stays in view. Hanging spaces of a wrapped line lie past the wrap width and do not scroll the text. The scroll
+    is a paint-only `setPositionOffset` on the value node (whole canvas pixels, no
     relayout, so it is cheap and works under a paint transform), clamped to the text so deleting never leaves a gap,
     zero while the text fits, and kept while the field is unfocused. `tap` and `caretRect` account for it. It needs
     this node setup: a clipping node (`clip = true`) with the size of the text area, holding the value node (same size,
@@ -570,12 +573,16 @@ One engine for all text, every script, English included. The U3 [text implementa
     Enter submits, Shift+Enter inserts). Up and Down move by visual line keeping the preferred x (any other key
     forgets it; past the first or last line they go to the start or end), Home and End go to the start and end of the
     visual line (Ctrl+Home and Ctrl+End to the text's), Page Up and Page Down move by the lines that fit the viewport
-    (`Key.page_up` and `page_down`), and Shift extends the selection. A soft-wrapped line's End stops before its
-    hanging spaces, or at the next line's start when the break falls inside a word. The caret and `caretRect` come
+    (`Key.page_up` and `page_down`), and Shift extends the selection. Ctrl+Backspace at a line start and Ctrl+Delete
+    at a line end remove just the break. A soft-wrapped line's End stops before its hanging spaces; at any other soft
+    break (inside a word, after a hyphen, between CJK characters) it goes to the next line's start, because without
+    caret affinity (U7) the two positions are the same byte, so End is not idempotent there. The caret and `caretRect` come
     from the engine's caret stops, so they are right for wrapped lines, RTL and IME. A selection across lines needs one
     highlight node per line in view: `selection` plus `Config.selection_more` (at most `max_selection_bars` in all, copied
-    by `init`) are reused from the first visible line down, so give a field N bars when N lines can be in view (the
-    viewport height over the line height, plus one); lines beyond them are not highlighted. The preedit underline is
+    by `init`) are reused from the first visible line down, so give a field ceil(viewport height / line height) + 1
+    bars (a partial line shows at both ends); lines beyond them are not highlighted. A selected line break on an empty
+    line is highlighted one space wide. The wrap width is the one the runtime shaped with, so fit-width nodes agree
+    with the drawn text. The preedit underline is
     drawn under the first line of the composition. Mouse selection and wheel scrolling of the text are not built.
     A multi-line input still enforces the byte and codepoint limits; `\n` counts as one codepoint and one byte.
   GabKit.Mono and the `gum/` runtime remain solely for snkrx until its Zig port, then both are removed.

@@ -153,8 +153,8 @@ test "typing past the edge scrolls the text so the caret stays inside the field"
     // The caret node sits on the caret rectangle.
     const at = try input.caretRect();
     try t.expectApproxEqAbs(at.x, (try rig.canvasRect("Line/Caret")).x, 1.5);
-    // The caret sits `margin` from the field edge.
-    try t.expectApproxEqAbs(@as(f32, 110 - 4), at.x, 1.2);
+    // The caret node (2 px) ends flush with the field's edge.
+    try t.expectApproxEqAbs(@as(f32, 110 - 2), at.x, 1.2);
 }
 
 test "Home and End scroll to the ends and deleting back removes the gap" {
@@ -171,8 +171,8 @@ test "Home and End scroll to the ends and deleting back removes the gap" {
 
     try press(&input, .home, .{});
     var at = try input.caretRect();
-    try t.expect(at.x >= 10 and at.x <= 10 + 4 + 0.5);
-    try t.expect(input.scroll[0] <= 0 and input.scroll[0] >= -4);
+    try t.expectApproxEqAbs(@as(f32, 10), at.x, 0.01);
+    try t.expectEqual(@as(f32, 0), input.scroll[0]);
     try press(&input, .end, .{});
     try t.expectEqual(end_scroll, input.scroll[0]);
 
@@ -181,7 +181,7 @@ test "Home and End scroll to the ends and deleting back removes the gap" {
     while (try rig.width(input.value()) > 100) : (steps += 1) {
         try press(&input, .backspace, .{});
         at = try input.caretRect();
-        if (try rig.width(input.value()) > 100) try t.expectApproxEqAbs(@as(f32, 110 - 4), at.x, 1.2);
+        if (try rig.width(input.value()) > 100) try t.expectApproxEqAbs(@as(f32, 110 - 2), at.x, 1.2);
     }
     try t.expect(steps > 3);
     try t.expectEqual(@as(f32, 0), input.scroll[0]);
@@ -791,4 +791,110 @@ test "taps and the caret rectangle work through the paint transform of a scrolle
         try t.expectApproxEqAbs(at.x, again.x, 0.01);
         try t.expectApproxEqAbs(at.y, again.y, 0.01);
     }
+}
+
+// ── review fixes ────────────────────────────────────────────────────────────────────────────
+
+test "hanging spaces of a wrapped line do not scroll the text sideways" {
+    var rig: Rig = undefined;
+    try rig.init(t.allocator);
+    defer rig.deinit();
+    var input = try TextInput.init(t.allocator, rig.notes());
+    defer input.deinit();
+    input.setFocus(true);
+    try type_(&input, "aaaa bbbb");
+    try type_(&input, &@as([30]u8, @splat(' ')));
+    try t.expectEqual(@as(f32, 0), input.scroll[0]);
+    try t.expectEqual(@as(f32, 120), input.wrap_width);
+    // Typing on: the new letter starts the next line, nothing is clipped on the left.
+    try type_(&input, "c");
+    try t.expectEqual(@as(f32, 0), input.scroll[0]);
+    try t.expectEqual([2]f32{ 0, -input.scroll[1] }, rig.offset("Notes/Value"));
+    // Back on the first line, at its end: still no sideways scroll.
+    try press(&input, .home, ctrl);
+    try press(&input, .end, .{});
+    try t.expectEqual(@as(f32, 0), input.scroll[0]);
+    const at = try input.caretRect();
+    try t.expect(at.x >= 10 and at.x <= 130);
+
+    // Right-to-left: the hanging blanks lie on the other side.
+    var rtl: Rig = undefined;
+    try rtl.init(t.allocator);
+    defer rtl.deinit();
+    rtl.screen.setLocale("ar", true, null);
+    var other = try TextInput.init(t.allocator, rtl.notes());
+    defer other.deinit();
+    other.setFocus(true);
+    try type_(&other, "1111 2222");
+    try type_(&other, &@as([30]u8, @splat(' ')));
+    try t.expectEqual(@as(f32, 0), other.scroll[0]);
+}
+
+test "the scroll stops at the text's ends: Home leaves no margin gap and a fitting text has none" {
+    var rig: Rig = undefined;
+    try rig.init(t.allocator);
+    defer rig.deinit();
+    var input = try TextInput.init(t.allocator, rig.line());
+    defer input.deinit();
+    input.setFocus(true);
+    try type_(&input, "and a much longer line of text");
+    try press(&input, .home, .{});
+    try t.expectEqual(@as(f32, 0), input.scroll[0]);
+    try t.expectApproxEqAbs(@as(f32, 10), (try input.caretRect()).x, 0.01);
+    // At the end the caret node (2 px) fits inside the field.
+    try press(&input, .end, .{});
+    const at = try input.caretRect();
+    try t.expectApproxEqAbs(@as(f32, 110 - 2), at.x, 1);
+    // One char short of fitting: still scrolled, but never by more than the text needs.
+    while (try rig.width(input.value()) > 100) try press(&input, .backspace, .{});
+    try press(&input, .home, .{});
+    try t.expectEqual(@as(f32, 0), input.scroll[0]);
+}
+
+test "blank lines in a selection are highlighted" {
+    var rig: Rig = undefined;
+    try rig.init(t.allocator);
+    defer rig.deinit();
+    var input = try TextInput.init(t.allocator, rig.notes());
+    defer input.deinit();
+    input.setFocus(true);
+    input.setValue("aa\n\n\nbb");
+    try press(&input, .home, .{ .ctrl = true, .shift = true });
+    try t.expectEqual(@as(f32, 0), input.scroll[1]);
+    const space = (try rig.width("a a")) - (try rig.width("aa"));
+    try t.expect(rig.visible("Notes/Sel0") and rig.visible("Notes/Sel1") and rig.visible("Notes/Sel2"));
+    const lh = try rig.lineHeight();
+    try t.expectApproxEqAbs(try rig.width("aa"), (try rig.canvasRect("Notes/Sel0")).w, 0.5);
+    for ([_][]const u8{ "Notes/Sel1", "Notes/Sel2" }, 1..) |path, line| {
+        const bar = try rig.canvasRect(path);
+        try t.expectApproxEqAbs(space, bar.w, 0.5);
+        try t.expectApproxEqAbs(60 + lh * @as(f32, @floatFromInt(line)), bar.y, 0.6);
+    }
+}
+
+test "Ctrl+Backspace and Ctrl+Delete at a line break remove only the break" {
+    var rig: Rig = undefined;
+    try rig.init(t.allocator);
+    defer rig.deinit();
+    var input = try TextInput.init(t.allocator, rig.notes());
+    defer input.deinit();
+    input.setFocus(true);
+    input.setValue("ab cd\nef gh");
+    try press(&input, .home, ctrl);
+    for (0..6) |_| try press(&input, .right, .{});
+    try t.expectEqual(@as(usize, 6), input.editor.caret);
+    try press(&input, .backspace, ctrl);
+    try t.expectEqualStrings("ab cdef gh", input.value());
+    input.setValue("ab cd\nef gh");
+    try press(&input, .home, ctrl);
+    for (0..5) |_| try press(&input, .right, .{});
+    try press(&input, .delete, ctrl);
+    try t.expectEqualStrings("ab cdef gh", input.value());
+    // Elsewhere they still delete a word.
+    try press(&input, .end, ctrl);
+    try press(&input, .backspace, ctrl);
+    try t.expectEqualStrings("ab cdef ", input.value());
+    try press(&input, .home, ctrl);
+    try press(&input, .delete, ctrl);
+    try t.expectEqualStrings(" cdef ", input.value());
 }
