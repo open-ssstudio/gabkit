@@ -36,4 +36,16 @@ for artifact in quad.vert sprite-instanced.vert sprite.frag sprite-straight.frag
   sed -i '${/^$/d;}' "$artifact.msl"
   python3 ../scripts/shader-source-hash.py "$source" "$artifact"
 done
-sha256sum quad.vert* sprite-instanced.vert* sprite.frag* sprite-straight.frag* sprite-array.frag* sprite-straight-array.frag* glyph.frag* > SHA256SUMS
+mkdir -p "$work/efk-metal"
+for source in effekseer/*.vert effekseer/*.frag effekseer/*.comp; do
+  # Effekseer's sources are already in SDL's SPIR-V layout (scripts/efk-shaders.py). SDL Metal wants storage
+  # buffers behind the uniforms, so MSL comes from a variant that differs only in those bindings.
+  "$work/glslang/StandAlone/glslang" --target-env vulkan1.0 -V "$source" -o "$source.spv"
+  variant=$work/efk-metal/${source#effekseer/}
+  python3 -I ../scripts/efk-shaders.py metal "$source" "$variant"
+  "$work/glslang/StandAlone/glslang" --target-env vulkan1.0 -V "$variant" -o "$variant.spv"
+  "$work/cross/spirv-cross" "$variant.spv" --msl --msl-version 20000 --msl-decoration-binding --output "$source.msl"
+  sed -i '${/^$/d;}' "$source.msl"
+  python3 ../scripts/shader-source-hash.py "$source" "$source"
+done
+sha256sum quad.vert* sprite-instanced.vert* sprite.frag* sprite-straight.frag* sprite-array.frag* sprite-straight-array.frag* glyph.frag* effekseer/*.vert* effekseer/*.frag* effekseer/*.comp* > SHA256SUMS
