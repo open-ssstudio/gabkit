@@ -1,5 +1,6 @@
-//! Single-line text editing model: a fixed UTF-8 buffer with a caret, a selection and an IME preedit.
-//! Line breaks never enter the text. No allocation, no SDL and no UI tree. Offsets are bytes on grapheme boundaries (unicode.zig).
+//! Text editing model: a fixed UTF-8 buffer with a caret, a selection and an IME preedit.
+//! Line breaks never enter the text unless `Options.multiline`; then every line-break codepoint becomes one `\n`.
+//! No allocation, no SDL and no UI tree. Offsets are bytes on grapheme boundaries (unicode.zig).
 
 const std = @import("std");
 const uni = @import("unicode.zig");
@@ -16,6 +17,10 @@ pub const Options = struct {
     /// Limit in codepoints, applied with the byte capacity of the storage.
     max_codepoints: usize = std.math.maxInt(usize),
     filter: ?Filter = null,
+    /// Keep line breaks: CR LF, CR, VT, FF, NEL, LS and PS enter the text as one `\n` each.
+    multiline: bool = false,
+    /// A multi-line filter sees `\n` only when this is set; otherwise line breaks bypass it.
+    filter_newlines: bool = false,
 };
 
 /// What to draw: the text with the preedit inline at the caret, optionally masked.
@@ -38,6 +43,8 @@ pub const Editor = struct {
     count: usize = 0,
     max_codepoints: usize,
     filter: ?Filter,
+    multiline: bool,
+    filter_newlines: bool,
     caret: usize = 0,
     anchor: usize = 0,
     pre: []u8,
@@ -46,7 +53,7 @@ pub const Editor = struct {
 
     /// The storage slices must outlive the editor; their lengths are the byte capacities.
     pub fn init(text_storage: []u8, preedit_storage: []u8, options: Options) Editor {
-        return .{ .buf = text_storage, .pre = preedit_storage, .max_codepoints = options.max_codepoints, .filter = options.filter };
+        return .{ .buf = text_storage, .pre = preedit_storage, .max_codepoints = options.max_codepoints, .filter = options.filter, .multiline = options.multiline, .filter_newlines = options.filter_newlines };
     }
 
     pub fn text(e: *const Editor) []const u8 {
@@ -73,24 +80,24 @@ pub const Editor = struct {
         return e.count;
     }
 
-    /// Replace everything with `bytes`, cut at the capacity and the codepoint limit. The filter is not applied, but
-    /// line breaks are dropped (the editor is single-line). `bytes` may be the editor's own text.
-    /// The caret moves to the end and the selection and preedit clear. Returns whether the text changed.
+    /// Replace everything with `bytes`, cut at the capacity and the codepoint limit. The filter is not applied. Line
+    /// breaks are dropped in a single-line editor and normalized to `\n` in a multi-line one. `bytes` may be the
+    /// editor's own text. The caret moves to the end and the selection and preedit clear. Returns whether the text changed.
     pub fn setText(e: *Editor, bytes: []const u8) bool {
         if (!std.unicode.utf8ValidateSlice(bytes)) return false;
         var n: usize = 0;
         var cps: usize = 0;
         var i: usize = 0;
         while (i < bytes.len and cps < e.max_codepoints) {
-            const len = std.unicode.utf8ByteSequenceLength(bytes[i]) catch unreachable;
-            const cp = std.unicode.utf8Decode(bytes[i..][0..len]) catch unreachable;
-            if (isLineBreak(cp)) {
-                i += len;
+            const c = e.decode(bytes, i);
+            if (c.brk and !e.multiline) {
+                i += c.src;
                 continue;
             }
-            if (n + len > e.buf.len) break;
-            n += len;
-            i += len;
+            const size = std.unicode.utf8CodepointSequenceLength(c.cp) catch unreachable;
+            if (n + size > e.buf.len) break;
+            n += size;
+            i += c.src;
             cps += 1;
         }
         const scanned = i;
@@ -98,14 +105,14 @@ pub const Editor = struct {
         n = 0;
         i = 0;
         while (i < scanned) {
-            const len = std.unicode.utf8ByteSequenceLength(bytes[i]) catch unreachable;
-            const cp = std.unicode.utf8Decode(bytes[i..][0..len]) catch unreachable;
-            if (!isLineBreak(cp)) {
-                if (n < e.len and !std.mem.eql(u8, e.buf[n..][0..len], bytes[i..][0..len])) changed = true;
-                @memmove(e.buf[n..][0..len], bytes[i..][0..len]);
-                n += len;
-            }
-            i += len;
+            const c = e.decode(bytes, i);
+            i += c.src;
+            if (c.brk and !e.multiline) continue;
+            var enc: [4]u8 = undefined;
+            const size = std.unicode.utf8Encode(c.cp, &enc) catch unreachable;
+            if (n < e.len and !std.mem.eql(u8, e.buf[n..][0..size], enc[0..size])) changed = true;
+            @memmove(e.buf[n..][0..size], enc[0..size]);
+            n += size;
         }
         e.len = n;
         e.count = cps;
@@ -113,6 +120,18 @@ pub const Editor = struct {
         e.anchor = n;
         e.pre_len = 0;
         return changed;
+    }
+
+    const Decoded = struct { cp: u21, src: usize, brk: bool };
+
+    // The codepoint at `i` and the source bytes it takes: a multi-line editor turns every line break into `\n`, and CR LF
+    // into one.
+    fn decode(e: *const Editor, bytes: []const u8, i: usize) Decoded {
+        const len = std.unicode.utf8ByteSequenceLength(bytes[i]) catch unreachable;
+        const cp = std.unicode.utf8Decode(bytes[i..][0..len]) catch unreachable;
+        if (!isLineBreak(cp)) return .{ .cp = cp, .src = len, .brk = false };
+        const pair = cp == '\r' and i + len < bytes.len and bytes[i + len] == '\n';
+        return .{ .cp = if (e.multiline) '\n' else cp, .src = len + @intFromBool(pair), .brk = true };
     }
 
     /// Replace the selection with `bytes` through the filter, within the byte capacity and the codepoint limit.
@@ -143,12 +162,18 @@ pub const Editor = struct {
         var cps: usize = 0;
         var i: usize = 0;
         while (i < bytes.len and cps < room_cps) {
-            const len = std.unicode.utf8ByteSequenceLength(bytes[i]) catch unreachable;
-            const cp = std.unicode.utf8Decode(bytes[i..][0..len]) catch unreachable;
-            i += len;
-            if (isLineBreak(cp)) continue;
-            const mapped = if (e.filter) |f| f.map(f.ctx, cp) orelse continue else cp;
-            if (isLineBreak(mapped) or !std.unicode.utf8ValidCodepoint(mapped)) continue;
+            const c = e.decode(bytes, i);
+            i += c.src;
+            if (c.brk and !e.multiline) continue;
+            var mapped = c.cp;
+            if (e.filter) |f| if (!c.brk or e.filter_newlines) {
+                mapped = f.map(f.ctx, c.cp) orelse continue;
+            };
+            if (!std.unicode.utf8ValidCodepoint(mapped)) continue;
+            if (isLineBreak(mapped)) {
+                if (!e.multiline) continue;
+                mapped = '\n';
+            }
             const size = std.unicode.utf8CodepointSequenceLength(mapped) catch continue;
             if (n + size > room_bytes) break;
             if (dest) |out| _ = std.unicode.utf8Encode(mapped, out[n..][0..size]) catch unreachable;
@@ -316,7 +341,7 @@ pub const Editor = struct {
     };
 };
 
-/// The editor is single-line: CR, LF, VT, FF, NEL, LS and PS never enter the text.
+/// A single-line editor drops these; a multi-line one turns each into `\n`.
 fn isLineBreak(cp: u21) bool {
     return switch (cp) {
         '\n', '\r', 0x0b, 0x0c, 0x85, 0x2028, 0x2029 => true,
@@ -549,4 +574,41 @@ test "a preedit drops line breaks and keeps its cursor on the shown text" {
     try testing.expectEqual(@as(usize, 2), e.pre_caret);
     try testing.expect(!e.setPreedit("\n\r", 0));
     try testing.expect(!e.composing());
+}
+
+test "a multi-line editor keeps line breaks as one newline each and filters skip them" {
+    var buf: [16]u8 = undefined;
+    var pre: [8]u8 = undefined;
+    var e: Editor = .init(&buf, &pre, .{ .multiline = true });
+    try testing.expect(e.insert("a\r\nb\rc\u{85}d\u{2028}e"));
+    try testing.expectEqualStrings("a\nb\nc\nd\ne", e.text());
+    try testing.expectEqual(@as(usize, 9), e.codepoints());
+    // setText normalizes in place, also from the editor's own text.
+    try testing.expect(!e.setText(e.text()));
+    try testing.expect(e.setText("x\r\ny\u{2029}z"));
+    try testing.expectEqualStrings("x\ny\nz", e.text());
+    try testing.expectEqual(@as(usize, 5), e.codepoints());
+    // A preedit still has no line breaks.
+    _ = e.setPreedit("a\nb", 0);
+    try testing.expectEqualStrings("ab", e.preedit());
+
+    const digits = struct {
+        fn map(_: ?*anyopaque, cp: u21) ?u21 {
+            return if (cp >= '0' and cp <= '9') null else cp;
+        }
+        fn nl(_: ?*anyopaque, cp: u21) ?u21 {
+            return if (cp == '\n') null else cp;
+        }
+    };
+    var f: Editor = .init(&buf, &pre, .{ .multiline = true, .filter = .{ .map = digits.map }, .max_codepoints = 4 });
+    try testing.expect(f.insert("1\n2a\n3b\nc"));
+    try testing.expectEqualStrings("\na\nb", f.text());
+    var g: Editor = .init(&buf, &pre, .{ .multiline = true, .filter = .{ .map = digits.nl }, .filter_newlines = true });
+    try testing.expect(g.insert("a\nb"));
+    try testing.expectEqualStrings("ab", g.text());
+    // The byte capacity counts the one-byte newline, not the source bytes.
+    var tiny: [3]u8 = undefined;
+    var h: Editor = .init(&tiny, &pre, .{ .multiline = true });
+    try testing.expect(h.insert("a\u{2028}b\u{2028}c"));
+    try testing.expectEqualStrings("a\nb", h.text());
 }

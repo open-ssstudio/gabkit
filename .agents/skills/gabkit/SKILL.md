@@ -102,7 +102,7 @@ vendor or fork GabKit code into a game.
 - **Rich text** (U3b, see `ui-stack.md`): strict TMP-style tags, `\<` and `\{` escape a literal `<` or `{`;
   translated strings are validated against the source string's tags at bake and localization import.
 - **Text input** is `gk_ui_controls.TextInput` (editing model, IME preedit, caret blink, password mask) bound to authored
-  text, caret and highlight nodes; the host forwards key, text and editing events and places the IME with `caretRect`.
+  text, caret and highlight nodes; the host forwards key, text and editing events and places the IME with `caretRect`. It is single-line, or multi-line with `Config.multiline`; text wider than the field scrolls to the caret when the value node sits in a `clip = true` parent (pattern: `host/tools/controls/Fld.ui.zon`, `Notes.ui.zon`).
 - **Controls** are `gk_ui_controls.Controls` over a `Screen`: button, toggle, check box, radio, tabs, scroll view,
   draggable and text-input focus, bound by behavior names in the `.ui.zon` (`.behaviors = .{ "button" }` with a `button`
   state category: `enabled`, `highlighted`, `pushed`, `disabled`, `focused`; gumkit's `ButtonBehavior` names also work).
