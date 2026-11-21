@@ -638,8 +638,12 @@ One engine for all text, every script, English included. The U3 [text implementa
   popup layer, so an outside press closes the menu and is swallowed; a mouse that moves over another bar item while
   a bar menu is open switches to that menu, a submenu opens after `Config.submenu_delay` on the pointer or at once
   with Right (it opens to the left when there is no room), and a context menu is `openContextMenu(items, x, y)` at a
-  pointer position (the host's right button, below). Keyboard: Alt (pressed and released alone, a `Key.alt` the host
-  sends) or F10 gives the bar the keyboard, Left and Right move on it, Down, Up or Enter open the menu, arrows move
+  pointer position (the host's right button, below). Only the first level is modal, so one press outside closes the
+  whole chain, and a submenu stays open for `Config.submenu_delay` after the pointer leaves its row (a diagonal move
+  reaches it). Menus are checked when they are given (`setMenuBar`, `setMenuPopups`, `openContextMenu`): a menu with
+  more items than its popup has rows, or nested deeper than the popups there are, is `InvalidValue` there and never
+  fails from input. Keyboard: Alt (pressed and released alone: the host's `Event.alt_tap`, which the app maps to
+  `Key.alt`) or F10 gives the bar the keyboard (a press, a focused control or another open popup ends it), Left and Right move on it, Down, Up or Enter open the menu, arrows move
   with wrap over the enabled rows, Right and Left enter and leave submenus or move to the next menu, Enter chooses,
   Escape closes one level (the bar keeps the keyboard, a second Escape leaves it), Home and End jump, a letter
   (`menuChar`) opens a bar menu or picks the item that starts with it. `setShortcuts(table)` gives the menu texts
@@ -652,15 +656,17 @@ One engine for all text, every script, English included. The U3 [text implementa
   window resize included) and nothing is measured or allocated while dragging; a drag stops at the minimum sizes,
   arrow keys move a focused divider by 16 pixels (Shift 64; Home and End go to the limits), a double click or Enter
   collapses the first pane (the second for a fixed second pane) and brings it back, and `split_changed` reports the
-  first pane's size. Splitters nest by putting one into a pane; `rebind` keeps the ratio. No docking (panes cannot be
-  dragged out, tabbed or floated). **Colour picker** (`color.zig`): a `color_picker` node with a saturation and value
+  first pane's size. Minimum sizes that together exceed the space are scaled down in proportion, so the panes never
+  overflow. A mirrored (RTL) row drags and steps the right way round. Splitters nest by putting one into a pane;
+  `rebind` keeps the ratio. No docking (panes cannot be dragged out, tabbed or floated). **Colour picker** (`color.zig`): a `color_picker` node with a saturation and value
   square (`Sv`), a hue strip, an optional alpha strip, number fields `R`, `G`, `B`, `A`, swatches `New` and `Old`, a
   hex field (the caller's `TextInput`, fed with `colorHex` and `setColorHex`) and a palette row (`setPalette`, the
   colours come from the caller). The square is two static gradients over a tinted base (white to transparent
   horizontally, transparent to black vertically, the base tinted with the pure hue), so a hue change writes one tint
   and uploads nothing; the gradients are four runtime textures (`color.registerRamps(screen)` before `Controls.init`,
   the host uploads `rampPixels`). `color_changed` is live, `color_committed` ends an interaction with another colour
-  (`Event.index` is 0xRRGGBBAA); the picker works in a popup (`openPopup` relays out its markers). A `VThumb` node in a scroll
+  (`Event.index` is 0xRRGGBBAA); hex entries are `#RGB`, `#RGBA`, `#RRGGBB` or `#RRGGBBAA`; `registerRamps` may be called
+  again (it returns the ids it already made); the picker works in a popup (`openPopup` relays out its markers). A `VThumb` node in a scroll
   or list view is sized and moved as a scroll indicator. **Editor skin** (`host/tools/editkit/*.ui.zon`): a dark,
   dense theme (22 px controls, 13 px text) with a component for every control and widget (button, icon button,
   toggle, check, radio, tabs, scroll view, text field, number field, slider, dropdown and its popup list, list rows,
@@ -672,8 +678,10 @@ One engine for all text, every script, English included. The U3 [text implementa
   picker and counts input allocation, `--shot` writes four states at 1x and 2x). Ceilings (`ponytail:` in the code):
   three menu levels and the row count of the popup, no menu mnemonic underline or Alt+letter, hue and alpha strips are
   horizontal, the picker has no keyboard control of the square (its fields and hex field are the keyboard path),
-  `rebind` drops the menu setup (call `setMenuPopups` and `setMenuBar` again), a mirrored (RTL) splitter is not handled
-  and the scroll indicator is not draggable.
+  `rebind` drops the menu setup (call `setMenuPopups` and `setMenuBar` again) and the scroll indicator is not
+  draggable. Source-breaking: `Key` gained `f10` and `alt`, `Mods` gained `alt` (it is three bits now), `Event` gained
+  `menu_activated`, `split_changed`, `color_changed` and `color_committed`, `host.app.Event` gained `secondary_down` and
+  `alt_tap`, and `widgets.max_popups` is 6.
 - **Link taps:** call `Screen.linkAt` with device-pixel coordinates on a tap. It lays out pending
   changes and checks link advance cells, including linked whitespace, on the frontmost node selected
   by the normal hit test. Use `Screen.linkAtWithPolicy` if the host supplies a policy to `Screen.hitTest`.

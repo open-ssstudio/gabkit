@@ -89,7 +89,7 @@ fn item(cmd: Cmd, label: []const u8) kit.menus.Item {
 const MenuData = struct {
     deep: [1]kit.menus.Item = undefined,
     recent: [3]kit.menus.Item = undefined,
-    file: [9]kit.menus.Item = undefined,
+    file: [8]kit.menus.Item = undefined,
     edit: [9]kit.menus.Item = undefined,
     view: [6]kit.menus.Item = undefined,
     help: [1]kit.menus.Item = undefined,
@@ -110,7 +110,6 @@ const MenuData = struct {
             .{ .id = @intFromEnum(Cmd.save_as), .label = "Save As...", .disabled = true },
             sep,
             item(.quit, "Quit"),
-            sep,
         };
         m.edit = .{
             item(.undo, "Undo"),
@@ -190,8 +189,6 @@ const Demo = struct {
     labels: [][]u8,
     events: usize = 0,
     quit: bool = false,
-    /// Alt went down and nothing else has since: its release focuses the menu bar.
-    alt_alone: bool = false,
 
     fn create(a: std.mem.Allocator, io: std.Io, device: kit.controls.Device, mode: Mode) !*Demo {
         const d = try a.create(Demo);
@@ -200,7 +197,6 @@ const Demo = struct {
         d.io = io;
         d.events = 0;
         d.quit = false;
-        d.alt_alone = false;
         d.menu.init();
         d.engine = try a.create(host.text.Engine);
         errdefer a.destroy(d.engine);
@@ -997,7 +993,7 @@ var window_io: std.Io = undefined;
 var window_mode: Mode = .sdf;
 
 const Window = struct {
-    pub const config: host.app.Config = .{ .title = "GabKit editkit", .width = 1280, .height = 720, .hover_and_wheel = true, .secondary_button = true };
+    pub const config: host.app.Config = .{ .title = "GabKit editkit", .width = 1280, .height = 720, .hover_and_wheel = true, .secondary_button = true, .alt_tap = true };
     const a = std.heap.c_allocator;
 
     drawer: gpu.Drawer,
@@ -1041,9 +1037,14 @@ const Window = struct {
                 try d.move(s.position.x, s.position.y);
                 try w.cursorAt(ctx, s.position);
             },
-            .pointer_up => |s| try d.up(s.position.x, s.position.y),
+            .pointer_up => |s| {
+                try d.up(s.position.x, s.position.y);
+                try w.cursorAt(ctx, s.position);
+            },
             .pointer_cancel => try d.cancel(),
             .secondary_down => |p| try d.secondary(p.x, p.y),
+            // Alt pressed and released alone: the host tracks it (`Config.alt_tap`).
+            .alt_tap => try d.key(.alt, .{}),
             .hover => |p| {
                 try d.hover(p.x, p.y);
                 try w.cursorAt(ctx, p);
@@ -1066,7 +1067,16 @@ const Window = struct {
                     .enter => .enter,
                     .escape => .escape,
                     .select_all => .select_all,
-                    .copy, .paste, .cut => return,
+                    // The text input has no clipboard: the keys run the Edit menu's items.
+                    .copy, .paste, .cut => {
+                        const letter: u8 = switch (k.key) {
+                            .copy => 'c',
+                            .paste => 'v',
+                            else => 'x',
+                        };
+                        _ = try d.shortcut(.{ .char = letter }, .{ .ctrl = true });
+                        return;
+                    },
                 };
                 try d.key(mapped, .{ .shift = k.shift, .ctrl = k.ctrl });
             },
@@ -1077,18 +1087,12 @@ const Window = struct {
         try w.syncText(ctx);
     }
 
-    /// Keys the host leaves raw: navigation, Alt and F10 for the menus, and Ctrl combinations for the shortcut table.
+    /// Keys the host leaves raw: navigation, F10 for the menus, and Ctrl combinations for the shortcut table (a lone Alt
+    /// arrives as `.alt_tap`).
     fn rawKey(w: *Window, raw: *const sdl.SDL_Event) !void {
         const d = w.demo;
         const is_alt = raw.key.key == sdl.SDLK_LALT or raw.key.key == sdl.SDLK_RALT;
-        if (raw.type == sdl.SDL_EVENT_KEY_UP) {
-            // Alt pressed and released with nothing between: the menu bar.
-            if (is_alt and d.alt_alone) try d.key(.alt, .{});
-            if (is_alt) d.alt_alone = false;
-            return;
-        }
         if (raw.type != sdl.SDL_EVENT_KEY_DOWN) return;
-        d.alt_alone = is_alt;
         const mods: kit.Mods = .{
             .shift = raw.key.mod & sdl.SDL_KMOD_SHIFT != 0,
             .ctrl = raw.key.mod & sdl.SDL_KMOD_CTRL != 0,

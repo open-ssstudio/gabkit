@@ -26,6 +26,9 @@ pub const Config = struct {
     /// Deliver `Event.secondary_down` for the right mouse button (a context menu). Off by default: the right button is
     /// dropped, as before.
     secondary_button: bool = false,
+    /// Deliver `Event.alt_tap` when Alt is pressed and released with nothing in between (the menu bar's key). Off by
+    /// default.
+    alt_tap: bool = false,
     input_policy: input.Config = .{
         .max_tap_distance = 12,
         .max_tap_time = 0.35,
@@ -241,6 +244,9 @@ pub const Event = union(enum) {
     /// The right mouse button went down at this point, in drawable pixels (touch and the other buttons never raise it).
     /// Only with `Config.secondary_button`.
     secondary_down: input.Vec2,
+    /// Alt went down and came up with no other key, pointer press or focus change in between. Only with
+    /// `Config.alt_tap`; the raw key events still arrive as `.sdl`.
+    alt_tap,
     sdl: *const sdl.SDL_Event,
 };
 
@@ -272,6 +278,9 @@ pub const Context = struct {
     hover_and_wheel: bool = false,
     /// `Config.secondary_button`.
     secondary_button: bool = false,
+    /// `Config.alt_tap`, and whether Alt is down with nothing since.
+    alt_tap: bool = false,
+    alt_alone: bool = false,
     /// System cursors made by `setCursor`, freed at shutdown.
     cursors: [std.enums.values(Cursor).len]?*sdl.SDL_Cursor = @splat(null),
 
@@ -561,6 +570,7 @@ pub fn Callbacks(comptime Game: type) type {
                     .agent_active = control.on,
                     .hover_and_wheel = config.hover_and_wheel,
                     .secondary_button = config.secondary_button,
+                    .alt_tap = config.alt_tap,
                 },
                 .clock = .{ .hz = config.hz, .max_catch_up = config.max_catch_up },
                 .deferred = .{ .mutex = mutex },
@@ -816,8 +826,13 @@ pub fn Callbacks(comptime Game: type) type {
                     ctx.metrics = try Metrics.fetch(ctx.window);
                     try state.game.event(ctx, .{ .resized = ctx.metrics });
                 },
-                sdl.SDL_EVENT_WINDOW_FOCUS_LOST => try cancelPointer(state),
+                sdl.SDL_EVENT_WINDOW_FOCUS_LOST => {
+                    // The Alt release would go to another window.
+                    ctx.alt_alone = false;
+                    try cancelPointer(state);
+                },
                 sdl.SDL_EVENT_KEY_DOWN => {
+                    ctx.alt_alone = ctx.alt_tap and (e.key.key == sdl.SDLK_LALT or e.key.key == sdl.SDLK_RALT);
                     ctx.agent.recordKey(e.key.key, e.key.mod, e.key.repeat);
                     const editing = if (ctx.edit_keys and sdl.SDL_TextInputActive(ctx.window)) mapKey(e.key.key, e.key.mod, e.key.repeat) else null;
                     if (e.key.key == sdl.SDLK_AC_BACK and !e.key.repeat)
@@ -826,6 +841,13 @@ pub fn Callbacks(comptime Game: type) type {
                         try state.game.event(ctx, .{ .key = key })
                     else
                         try state.game.event(ctx, .{ .sdl = e });
+                },
+                sdl.SDL_EVENT_KEY_UP => {
+                    const is_alt = e.key.key == sdl.SDLK_LALT or e.key.key == sdl.SDLK_RALT;
+                    const tap = ctx.alt_alone and is_alt;
+                    if (is_alt) ctx.alt_alone = false;
+                    if (tap) try state.game.event(ctx, .alt_tap);
+                    try state.game.event(ctx, .{ .sdl = e });
                 },
                 sdl.SDL_EVENT_SCREEN_KEYBOARD_SHOWN => try state.game.event(ctx, .keyboard_shown),
                 sdl.SDL_EVENT_SCREEN_KEYBOARD_HIDDEN => try state.game.event(ctx, .keyboard_hidden),
@@ -841,6 +863,7 @@ pub fn Callbacks(comptime Game: type) type {
                 sdl.SDL_EVENT_MOUSE_BUTTON_DOWN, sdl.SDL_EVENT_MOUSE_BUTTON_UP => {
                     if (e.button.which == sdl.SDL_TOUCH_MOUSEID) return;
                     if (e.button.button == sdl.SDL_BUTTON_RIGHT) {
+                        if (e.type == sdl.SDL_EVENT_MOUSE_BUTTON_DOWN) ctx.alt_alone = false;
                         if (ctx.secondary_button and e.type == sdl.SDL_EVENT_MOUSE_BUTTON_DOWN)
                             try state.game.event(ctx, .{ .secondary_down = mousePosition(ctx.metrics, e.button.x, e.button.y) });
                         return;
@@ -892,6 +915,7 @@ pub fn Callbacks(comptime Game: type) type {
             // compares SDL's wall clock with frame time.
             const t = if (ctx.agent.fixed_hz != null) seconds(ctx.agent.timeNs()) else seconds(time -| ctx.origin);
             if (action == .down) {
+                ctx.alt_alone = false;
                 if (ctx.active_pointer != null) return;
                 ctx.agent.recordDown(pos);
                 ctx.agent.press_frame = ctx.agent.frame;
@@ -1422,6 +1446,53 @@ test "the right button is delivered only when asked for, and never as a pointer"
     _ = C.event(&rig.state, &touch);
     _ = C.event(&rig.state, &middle);
     try std.testing.expectEqual(0, Fake.len);
+}
+
+test "a lone Alt tap is delivered only when asked for, and any other input cancels it" {
+    const Fake = struct {
+        const Tag = std.meta.Tag(Event);
+        var log: [12]Tag = undefined;
+        var len: usize = 0;
+        pub fn event(_: *@This(), _: *Context, payload: Event) !void {
+            log[len] = payload;
+            len += 1;
+        }
+        pub fn tick(_: *@This(), _: *Context, _: f32) !void {}
+        pub fn frame(_: *@This(), _: *Context, _: f32) !void {}
+    };
+    var rig: AgentRig(Fake) = undefined;
+    try rig.init(agent_test_policy);
+    defer rig.deinit();
+    const C = AgentRig(Fake).C;
+    var alt_down: sdl.SDL_Event = .{ .key = .{ .type = sdl.SDL_EVENT_KEY_DOWN, .key = sdl.SDLK_LALT } };
+    var alt_up = alt_down;
+    alt_up.key.type = sdl.SDL_EVENT_KEY_UP;
+    var other = alt_down;
+    other.key.key = sdl.SDLK_A;
+    var mouse: sdl.SDL_Event = .{ .button = .{ .type = sdl.SDL_EVENT_MOUSE_BUTTON_DOWN, .which = 1, .button = sdl.SDL_BUTTON_LEFT, .x = 1, .y = 2 } };
+    var lost: sdl.SDL_Event = .{ .window = .{ .type = sdl.SDL_EVENT_WINDOW_FOCUS_LOST, .windowID = sdl.SDL_GetWindowID(rig.window) } };
+    // off: the keys stay raw
+    Fake.len = 0;
+    _ = C.event(&rig.state, &alt_down);
+    _ = C.event(&rig.state, &alt_up);
+    try std.testing.expectEqualSlices(Fake.Tag, &.{ .sdl, .sdl }, Fake.log[0..Fake.len]);
+    rig.state.ctx.alt_tap = true;
+    Fake.len = 0;
+    _ = C.event(&rig.state, &alt_down);
+    _ = C.event(&rig.state, &alt_up);
+    try std.testing.expectEqualSlices(Fake.Tag, &.{ .sdl, .alt_tap, .sdl }, Fake.log[0..Fake.len]);
+    // another key, a pointer press or a focus loss in between: no tap
+    for ([_]*sdl.SDL_Event{ &other, &mouse, &lost }) |between| {
+        Fake.len = 0;
+        _ = C.event(&rig.state, &alt_down);
+        _ = C.event(&rig.state, between);
+        _ = C.event(&rig.state, &alt_up);
+        for (Fake.log[0..Fake.len]) |tag| try std.testing.expect(tag != .alt_tap);
+    }
+    // a second Alt release does not tap again
+    Fake.len = 0;
+    _ = C.event(&rig.state, &alt_up);
+    for (Fake.log[0..Fake.len]) |tag| try std.testing.expect(tag != .alt_tap);
 }
 
 test "system cursors are made lazily, reused and freed" {

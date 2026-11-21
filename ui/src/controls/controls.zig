@@ -91,7 +91,7 @@
 //!   and the `menu_row` states `normal`, `highlighted`, `disabled`, `separator`. Items are a caller-owned `[]menus.Item`
 //!   (kind item, check, radio, separator or submenu; id, label, shortcut text, `checked`, `disabled`, `sub`).
 //!   `openContextMenu(items, x, y)` opens one at a pointer position. Events: `menu_activated` (`index` is the item id).
-//!   Alt (a `Key.alt` the host sends for a lone Alt) or F10 focuses the bar; `shortcut(press, mods)` runs a bound item
+//!   Alt (the host's `Event.alt_tap`, mapped to `Key.alt`) or F10 focuses the bar; `shortcut(press, mods)` runs a bound item
 //!   and `menuChar(letter)` is a mnemonic; arrows, Enter and Escape navigate. See the editkit demo for the wiring.
 //! * Splitter: a `splitter` node, a row or a column, with children `First`, `Divider` and `Second` (a pane may hold
 //!   another splitter). `setSplitter` gives the mode (ratio, fixed first or fixed second pane), the size and the minimum
@@ -569,7 +569,8 @@ pub const Controls = struct {
                     findNamed(rt, index, "Inner", "InnerPanelInstance") orelse return error.MissingParts;
                 c.list.items[mark].clip = rt.publicId(clip);
                 c.list.items[mark].inner = rt.publicId(inner);
-                if (findNamed(rt, index, "VThumb", "VThumb")) |thumb| c.list.items[mark].thumb = rt.publicId(thumb);
+                // Only a direct child: a view nested inside this one has its own indicator.
+                if (panels.childNamed(c, index, "VThumb")) |thumb| c.list.items[mark].thumb = thumb;
             },
             .tab_group => {
                 var tabs: std.ArrayList(Id) = .empty;
@@ -825,9 +826,12 @@ pub const Controls = struct {
         } else return;
         // The hit test lays the tree out first, so the scale is current for the slop.
         const handler = try c.hitAt(x, y);
+        // A press ends a keyboard session on the menu bar (one that is inside an open menu does not).
+        if (!menus.isOpen(c)) c.menus.bar_focus = null;
         try widgets.tipPress(c);
         if (!widgets.insideScope(c, handler)) {
             // A press outside a modal popup closes it and does not also click what is underneath.
+            c.menus.bar_focus = null;
             try widgets.dismissModal(c);
             try c.refreshAll();
             try c.finish();
@@ -1269,7 +1273,11 @@ pub const Controls = struct {
         if (c.focus_ctl == ci) return;
         if (c.focus_ctl) |old| c.emit(.{ .kind = .focus_changed, .node = c.list.items[old].id });
         c.focus_ctl = ci;
-        if (ci) |now| c.emit(.{ .kind = .focus_changed, .node = c.list.items[now].id, .focused = true });
+        if (ci) |now| {
+            // A control with the focus takes the keyboard from the menu bar.
+            c.menus.bar_focus = null;
+            c.emit(.{ .kind = .focus_changed, .node = c.list.items[now].id, .focused = true });
+        }
         try c.refreshAll();
     }
 
@@ -1436,7 +1444,11 @@ pub const Controls = struct {
             for (st.levels[0..st.level_len]) |l| {
                 if (rt.slot(l.popup) == null or (live_root and isWithin(rt, l.popup, root))) gone = true;
             }
-            if (gone) menus.reset(c);
+            if (gone) {
+                // A menu left open would be an orphan modal popup.
+                if (menus.isOpen(c)) try menus.close(c);
+                menus.reset(c);
+            }
         }
         if (!any) return;
         if (c.focus_ctl) |f| if (c.list.items[f].drop) c.emit(.{ .kind = .focus_changed, .node = c.list.items[f].id });
@@ -2105,6 +2117,7 @@ pub const Controls = struct {
         for (c.list.items, 0..) |*ctl, i| {
             if (ctl.kind == .slider) try widgets.placeThumb(c, @intCast(i));
             if (ctl.kind == .color_picker) try color.place(c, @intCast(i));
+            if (ctl.kind == .splitter and try panels.fit(c, @intCast(i))) _ = try ui.layout.ensure(rt, c.screen.view);
             if (!scrolls(ctl.kind)) continue;
             const clip = rt.slot(ctl.clip) orelse continue;
             const inner = rt.slot(ctl.inner) orelse continue;

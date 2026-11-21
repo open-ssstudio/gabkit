@@ -241,8 +241,11 @@ test "menus: hover highlights, moves between top-level menus, opens submenus aft
     try expectNear(0, (try rectOf(&rig, "Menu2")).x);
     try t.expectEqualStrings("deep", text(&rig, "Menu2/r1/Label"));
     try c.hover(170, 114);
+    try t.expect(open(&rig, "Menu2")); // a submenu closes after the delay, not at once
+    try c.step(0.4);
     try t.expect(!open(&rig, "Menu2") and open(&rig, "Menu1"));
     try c.hover(30, 34);
+    try c.step(0.4);
     try t.expect(!open(&rig, "Menu1") and open(&rig, "Menu0"));
     // A press outside closes everything and is not a click.
     c.clearEvents();
@@ -1042,4 +1045,242 @@ test "scroll indicator: sized to the visible share, moved with the scroll offset
     try expectNear(top + 15, thumb.y);
     try c.scrollTo(scroll, 0, 250);
     try expectNear(top + 30, (try rectOf(&rig, "IScroll/VThumb")).y);
+}
+
+// ── review fixes ──
+
+test "menus: one press outside closes every level, a diagonal move keeps the submenu, a tap on another row closes it" {
+    var rig: Rig = undefined;
+    try editorRig(&rig, t.allocator, .{ .device = .mouse, .submenu_delay = 0.3 });
+    defer rig.deinit();
+    const c = &rig.c;
+    var d: Data = undefined;
+    d.init();
+    try d.setup(&rig);
+    try rig.click(30, 12);
+    try c.hover(30, 114);
+    try c.step(0.4);
+    try c.hover(170, 154);
+    try c.step(0.4);
+    try t.expect(open(&rig, "Menu0") and open(&rig, "Menu1") and open(&rig, "Menu2"));
+    try c.pointerDown(1, 200, 500);
+    try t.expect(!c.isMenuOpen() and !open(&rig, "Menu1") and !open(&rig, "Menu2"));
+    try c.pointerUp(1, 200, 500);
+    // A diagonal: from Recent to the row below on the way to the submenu; the pointer reaches the submenu in time.
+    try rig.click(30, 12);
+    try c.hover(30, 114);
+    try c.step(0.4);
+    try c.hover(30, 134);
+    try c.step(0.1);
+    try t.expect(open(&rig, "Menu1"));
+    try c.hover(170, 114);
+    try c.step(1);
+    try t.expect(open(&rig, "Menu1"));
+    try c.hover(30, 134);
+    try c.step(0.4);
+    try t.expect(!open(&rig, "Menu1"));
+    // A tap on another row of the parent closes the open submenu, whatever the delay.
+    try c.hover(30, 114);
+    try c.step(0.4);
+    try t.expect(open(&rig, "Menu1"));
+    c.clearEvents();
+    try rig.click(30, 34);
+    try t.expectEqual(@as(u32, 1), take(c, .menu_activated).?.index);
+    try t.expect(!c.isMenuOpen() and !open(&rig, "Menu1"));
+}
+
+test "menu bar: a press, a focus or another popup ends the keyboard session" {
+    var rig: Rig = undefined;
+    try editorRig(&rig, t.allocator, .{ .device = .mouse });
+    defer rig.deinit();
+    const c = &rig.c;
+    var d: Data = undefined;
+    d.init();
+    try d.setup(&rig);
+    try t.expect(try c.key(.alt, .{}));
+    try rig.click(200, 500);
+    try t.expect(!try c.menuChar('e'));
+    try t.expect(!try c.key(.right, .{}));
+    // F10, Down, Escape leave the bar focused; a press on a focus-taking control ends it.
+    try t.expect(try c.key(.f10, .{}));
+    try t.expect(try c.key(.down, .{}));
+    try t.expect(try c.key(.escape, .{}));
+    const p = try centre(&rig, "Outer/Divider");
+    try rig.click(p[0], p[1]);
+    try rig.expectAlpha("Bar/item1", code(base.enabled, base.off));
+    _ = try c.key(.right, .{}); // the divider has the keys, not the bar
+    try rig.expectAlpha("Bar/item1", code(base.enabled, base.off));
+    try rig.expectAlpha("Bar/item2", code(base.enabled, base.off));
+    // Programmatic focus takes it too.
+    try t.expect(try c.key(.alt, .{}));
+    try t.expect(try c.focus(rig.id("Pick/G")));
+    try t.expect(!try c.menuChar('e'));
+    try rig.expectAlpha("Bar/item1", code(base.enabled, base.off));
+    // Alt and F10 do nothing for the bar while another modal popup is open.
+    const pop = rig.id("PickPop");
+    try c.openPopup(pop, .{ .at = .{ 20, 100 } });
+    try t.expect(!try c.key(.alt, .{}));
+    try t.expect(!try c.key(.f10, .{}));
+    try c.closePopup(pop);
+    try rig.expectAlpha("Bar/item1", code(base.enabled, base.off));
+    try t.expect(!try c.menuChar('f'));
+}
+
+test "menus: a menu that does not fit the popups is refused up front, input never fails" {
+    var rig: Rig = undefined;
+    try editorRig(&rig, t.allocator, .{ .device = .mouse });
+    defer rig.deinit();
+    const c = &rig.c;
+    var items: [9]Item = undefined;
+    for (&items, 0..) |*it, i| it.* = .{ .id = @intCast(i), .label = "x" };
+    var ms = [_]Menu{.{ .label = "Long", .items = &items }};
+    try c.setMenuPopups(&.{ rig.id("Menu0"), rig.id("Menu1"), rig.id("Menu2") }, 64);
+    try t.expectError(error.InvalidValue, c.setMenuBar(rig.id("Bar"), &ms));
+    // A submenu too long, or nested deeper than the popups there are.
+    var long_sub: [9]Item = @splat(.{ .label = "y" });
+    var top = [_]Item{.{ .kind = .submenu, .label = "S", .sub = &long_sub }};
+    ms[0].items = &top;
+    try t.expectError(error.InvalidValue, c.setMenuBar(rig.id("Bar"), &ms));
+    var leaf = [_]Item{.{ .label = "z" }};
+    var l3 = [_]Item{.{ .kind = .submenu, .label = "L3", .sub = &leaf }};
+    var l2 = [_]Item{.{ .kind = .submenu, .label = "L2", .sub = &l3 }};
+    var l1 = [_]Item{.{ .kind = .submenu, .label = "L1", .sub = &l2 }};
+    try t.expectError(error.InvalidValue, c.openContextMenu(&l1, 50, 300));
+    // A bar set first is checked against the popups given later.
+    var rig2: Rig = undefined;
+    try editorRig(&rig2, t.allocator, .{});
+    defer rig2.deinit();
+    ms[0].items = &items;
+    try rig2.c.setMenuBar(rig2.id("Bar"), &ms);
+    try t.expectError(error.InvalidValue, rig2.c.setMenuPopups(&.{rig2.id("Menu0")}, 64));
+    try t.expect(kit.widgets.max_popups >= kit.menus.max_depth + 2);
+}
+
+test "menus: a shortcut of an item in a disabled submenu does nothing" {
+    var rig: Rig = undefined;
+    try editorRig(&rig, t.allocator, .{});
+    defer rig.deinit();
+    const c = &rig.c;
+    var d: Data = undefined;
+    d.init();
+    try d.setup(&rig);
+    d.file[4].disabled = true; // Recent
+    d.shortcuts[1] = .{ .press = .{ .char = 'r' }, .mods = .{ .ctrl = true }, .id = 11 };
+    c.clearEvents();
+    try t.expect(try c.shortcut(.{ .char = 'r' }, .{ .ctrl = true }));
+    try t.expect(take(c, .menu_activated) == null);
+    d.file[4].disabled = false;
+    try t.expect(try c.shortcut(.{ .char = 'r' }, .{ .ctrl = true }));
+    try t.expectEqual(@as(u32, 11), take(c, .menu_activated).?.index);
+}
+
+test "menus: forgetting the bar while a menu is open closes it" {
+    var rig: Rig = undefined;
+    try editorRig(&rig, t.allocator, .{});
+    defer rig.deinit();
+    const c = &rig.c;
+    var d: Data = undefined;
+    d.init();
+    try d.setup(&rig);
+    try rig.click(30, 12);
+    try t.expect(c.isMenuOpen());
+    try c.forget(rig.id("Bar"));
+    try t.expect(!c.isMenuOpen() and !open(&rig, "Menu0"));
+}
+
+test "colour: hex digits only, with the four digit form" {
+    try t.expect(kit.color.parseHex("+F+F+F") == null);
+    try t.expect(kit.color.parseHex("#+1+2+3+4") == null);
+    try t.expect(kit.color.parseHex("#-1-2-3") == null);
+    try t.expect(kit.color.parseHex("#12 456") == null);
+    try t.expectEqual([4]u8{ 0xFF, 0, 0, 0xAA }, kit.color.parseHex("#F00A").?);
+    try t.expectEqual([4]u8{ 0x11, 0x22, 0x33, 255 }, kit.color.parseHex("123").?);
+    try t.expectEqual([4]u8{ 0xDE, 0xAD, 0xBE, 0xEF }, kit.color.parseHex("DEADBEEF").?);
+}
+
+test "colour: registering the ramps twice gives the same ids" {
+    var rig: Rig = undefined;
+    try editorRig(&rig, t.allocator, .{});
+    defer rig.deinit();
+    const again = try kit.color.registerRamps(&rig.screen);
+    for (std.enums.values(kit.color.Ramp)) |r| try t.expectEqual(rig.screen.textureNamed(kit.color.rampName(r)).?, again.get(r));
+}
+
+test "colour: round trip of every 8-bit colour" {
+    var bad: usize = 0;
+    var r: u32 = 0;
+    while (r < 256) : (r += 7) {
+        var g: u32 = 0;
+        while (g < 256) : (g += 5) {
+            var b: u32 = 0;
+            while (b < 256) : (b += 3) {
+                const rgb: [3]u8 = .{ @intCast(r), @intCast(g), @intCast(b) };
+                const h = kit.color.fromRgb(rgb, 0);
+                if (!std.mem.eql(u8, &rgb, &kit.color.toRgb(h.h, h.s, h.v))) bad += 1;
+            }
+        }
+    }
+    try t.expectEqual(@as(usize, 0), bad);
+}
+
+test "splitter: a mirrored row drags and steps the right way round" {
+    var rig: Rig = undefined;
+    try editorRig(&rig, t.allocator, .{ .device = .mouse });
+    defer rig.deinit();
+    const c = &rig.c;
+    const outer = rig.id("Outer");
+    try c.setSplitter(outer, .{ .value = 0.25 });
+    rig.screen.setLocale("ar", true, null);
+    const f0 = try rectOf(&rig, "Outer/First");
+    try t.expect(f0.x > 100); // the first pane is on the right
+    const p = try centre(&rig, "Outer/Divider");
+    try c.pointerDown(1, p[0], p[1]);
+    try c.pointerMove(1, p[0] - 30, p[1]);
+    // The divider follows the pointer to the left: the first pane (on the right) grows.
+    try expectNear(f0.w + 30, (try rectOf(&rig, "Outer/First")).w);
+    try expectNear(p[0] - 30, (try centre(&rig, "Outer/Divider"))[0]);
+    try c.pointerUp(1, p[0] - 30, p[1]);
+    const w1 = (try rectOf(&rig, "Outer/First")).w;
+    // Left moves the divider left, as it looks: the first pane grows.
+    try t.expect(try c.key(.left, .{}));
+    try expectNear(w1 + 16, (try rectOf(&rig, "Outer/First")).w);
+    try t.expect(try c.key(.right, .{}));
+    try expectNear(w1, (try rectOf(&rig, "Outer/First")).w);
+}
+
+test "splitter: minimum sizes that do not fit are scaled down, a drag between two clicks is no double click" {
+    var rig: Rig = undefined;
+    try editorRig(&rig, t.allocator, .{ .device = .mouse });
+    defer rig.deinit();
+    const c = &rig.c;
+    const outer = rig.id("Outer");
+    try c.setSplitter(outer, .{ .value = 0.5, .min_first = 200, .min_second = 200 });
+    // 234 pixels for 400 of minimums: both panes keep their share and nothing overflows.
+    var a = (try rectOf(&rig, "Outer/First")).w;
+    var b = (try rectOf(&rig, "Outer/Second")).w;
+    try expectNear(234, a + b);
+    const p = try centre(&rig, "Outer/Divider");
+    try c.pointerDown(1, p[0], p[1]);
+    try c.pointerMove(1, p[0] - 60, p[1]);
+    try c.pointerUp(1, p[0] - 60, p[1]);
+    a = (try rectOf(&rig, "Outer/First")).w;
+    b = (try rectOf(&rig, "Outer/Second")).w;
+    try expectNear(234, a + b);
+    try expectNear(117, a); // stops at the scaled minimum
+    // The space grows: the real minimums apply again.
+    try rig.screen.node(outer).set(.w, .{ .px = 600 });
+    try c.step(0);
+    try c.setSplitter(outer, .{ .value = 0.5, .min_first = 100, .min_second = 100 });
+    try t.expectEqual(@as(?kit.panels.Collapsed, .none), c.splitterCollapsed(outer));
+    // click, drag, click: the drag clears the first click.
+    const q = try centre(&rig, "Outer/Divider");
+    try rig.click(q[0], q[1]);
+    try c.step(0.05);
+    try c.pointerDown(1, q[0], q[1]);
+    try c.pointerMove(1, q[0] + 20, q[1]);
+    try c.pointerUp(1, q[0] + 20, q[1]);
+    try c.step(0.05);
+    const r2 = try centre(&rig, "Outer/Divider");
+    try rig.click(r2[0], r2[1]);
+    try t.expectEqual(@as(?kit.panels.Collapsed, .none), c.splitterCollapsed(outer));
 }

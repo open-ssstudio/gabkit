@@ -73,7 +73,7 @@ pub const max_selection_bars = 32;
 
 /// `tab` and `space` are for `Controls` (focus and activation), and so are `up` and `down` unless the input is
 /// multi-line. `page_up` and `page_down` are used by multi-line inputs only.
-/// `f10` and `alt` (Alt pressed and released with no other key in between) reach the menu bar only.
+/// `f10` and `alt` (the host's `Event.alt_tap`: Alt pressed and released alone) reach the menu bar only.
 pub const Key = enum { left, right, home, end, backspace, delete, enter, escape, select_all, tab, space, up, down, page_up, page_down, f10, alt };
 /// `ctrl` stands for the platform's word-motion modifier (Command on macOS).
 pub const Mods = packed struct { shift: bool = false, ctrl: bool = false, alt: bool = false };

@@ -8,8 +8,8 @@
 //! allocates. A splitter is nested by putting another splitter into a pane. `controls.zig` owns the input routing and
 //! calls in here; the public API is the matching `Controls` methods.
 //!
-//! ponytail: no docking (panes cannot be dragged out, tabbed or floated), and a mirrored (RTL) row keeps the first pane on
-//! the left of the divider's coordinates only when the layout is not mirrored.
+//! ponytail: no docking (panes cannot be dragged out, tabbed or floated). A mirrored (RTL) row puts the first pane on the
+//! right; its drag and keys are mirrored too.
 
 const std = @import("std");
 const ui = @import("gk_ui");
@@ -20,7 +20,6 @@ const Error = controls.Error;
 const Key = controls.Key;
 const Mods = controls.Mods;
 
-// ponytail: a mirrored (RTL) row would swap the panes' sides; the divider maths here assumes the layout is not mirrored.
 /// Canvas pixels an arrow key moves the divider (four times that with Shift).
 pub const key_step: f32 = 16;
 /// Seconds between the two clicks of a collapsing double click.
@@ -56,6 +55,8 @@ pub const Split = struct {
     value: f32 = 0.5,
     min_first: f32 = 0,
     min_second: f32 = 0,
+    /// Minimum sizes that do not fit the space are scaled down by this factor (`fit`).
+    scale: f32 = 1,
     collapsed: Collapsed = .none,
     /// The space the two panes share along the split, canvas pixels, when last measured with both shown.
     avail: f32 = 0,
@@ -65,7 +66,7 @@ pub const Split = struct {
     last_click: f32 = -10,
 };
 
-fn childNamed(c: *const Controls, index: ui.tree.Index, name: []const u8) ?Id {
+pub fn childNamed(c: *const Controls, index: ui.tree.Index, name: []const u8) ?Id {
     const rt = &c.screen.runtime;
     var child = rt.nodes[index].first;
     while (child) |ch| : (child = rt.nodes[ch].next) {
@@ -105,6 +106,10 @@ fn along(c: *const Controls, x: f32, y: f32, horizontal: bool) f32 {
     return if (horizontal) p[0] else p[1];
 }
 
+fn mirrored(c: *const Controls, s: *const Split) bool {
+    return s.horizontal and c.screen.view.rtl;
+}
+
 fn extent(r: ui.draw.Rect, horizontal: bool) f32 {
     return if (horizontal) r.w else r.h;
 }
@@ -134,8 +139,8 @@ pub fn apply(c: *Controls, ci: u32) Error!void {
     };
     try setSize(c, s.first, s.horizontal, first);
     try setSize(c, s.second, s.horizontal, second);
-    try setMin(c, s.first, s.horizontal, s.min_first);
-    try setMin(c, s.second, s.horizontal, s.min_second);
+    try setMin(c, s.first, s.horizontal, s.min_first * s.scale);
+    try setMin(c, s.second, s.horizontal, s.min_second * s.scale);
     try c.screen.node(s.first).set(.visible, s.collapsed != .first);
     try c.screen.node(s.second).set(.visible, s.collapsed != .second);
 }
@@ -187,8 +192,26 @@ fn measure(c: *Controls, ci: u32) Error!void {
 }
 
 fn clampLen(s: *const Split, want: f32) f32 {
-    const hi = @max(s.min_first, s.avail - s.min_second);
-    return std.math.clamp(want, s.min_first, hi);
+    const lo = s.min_first * s.scale;
+    const hi = @max(lo, s.avail - s.min_second * s.scale);
+    return std.math.clamp(want, lo, hi);
+}
+
+/// Minimum sizes that together exceed the space the panes share are scaled down in proportion, so the panes never
+/// overflow the splitter. Called from `Controls.finish` (a resize included); true when the panes' minimums changed.
+pub fn fit(c: *Controls, ci: u32) Error!bool {
+    const s = &c.list.items[ci].split;
+    if (!s.configured or s.collapsed != .none) return false;
+    const rt = &c.screen.runtime;
+    const cont = rt.slot(c.list.items[ci].id) orelse return false;
+    const div = rt.slot(s.divider) orelse return false;
+    const avail = extent(rt.nodes[cont].rect, s.horizontal) - extent(rt.nodes[div].rect, s.horizontal);
+    const sum = s.min_first + s.min_second;
+    const scale: f32 = if (sum > avail and avail > 0) avail / sum else 1;
+    if (scale == s.scale) return false;
+    s.scale = scale;
+    try apply(c, ci);
+    return true;
 }
 
 /// Sets the first pane to `len` canvas pixels (clamped to the minimum sizes), raises `split_changed`.
@@ -248,7 +271,9 @@ pub fn move(c: *Controls, di: u32, x: f32, y: f32, grab: f32) Error!void {
     try measure(c, sp);
     const first = (try c.screen.read(s.first)).rect;
     const start = if (s.horizontal) first.x else first.y;
-    const want = along(c, x, y, s.horizontal) - grab - start;
+    const p = along(c, x, y, s.horizontal);
+    // A mirrored row has its first pane on the right: the divider's left edge is `first end - first size - divider`.
+    const want = if (mirrored(c, s)) (first.x + first.w) - (try c.screen.read(s.divider)).rect.w - (p - grab) else p - grab - start;
     const before = extent(first, s.horizontal);
     if (clampLen(s, want) == before and !s.moved) return;
     s.moved = true;
@@ -260,7 +285,11 @@ pub fn move(c: *Controls, di: u32, x: f32, y: f32, grab: f32) Error!void {
 pub fn release(c: *Controls, di: u32) Error!void {
     const sp = ownerOf(c, di) orelse return;
     const s = &c.list.items[sp].split;
-    if (s.moved) return;
+    if (s.moved) {
+        // A drag between two clicks is not part of a double click.
+        s.last_click = -10;
+        return;
+    }
     if (c.time - s.last_click <= double_click) {
         s.last_click = -10;
         try toggleCollapse(c, sp);
@@ -273,8 +302,8 @@ pub fn key(c: *Controls, di: u32, k: Key, mods: Mods) Error!bool {
     const s = &c.list.items[sp].split;
     const step = key_step * (if (mods.shift) @as(f32, 4) else 1);
     const delta: f32 = switch (k) {
-        .left => if (s.horizontal) -step else return false,
-        .right => if (s.horizontal) step else return false,
+        .left => if (s.horizontal) (if (mirrored(c, s)) step else -step) else return false,
+        .right => if (s.horizontal) (if (mirrored(c, s)) -step else step) else return false,
         .up => if (!s.horizontal) -step else return false,
         .down => if (!s.horizontal) step else return false,
         .home, .end => 0,

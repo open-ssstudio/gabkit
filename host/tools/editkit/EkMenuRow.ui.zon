@@ -11,7 +11,7 @@
             .{ .name = "Dot", .size = .{ .w = 16, .h = 16 }, .offset = .{ 4, 3 }, .visible = false, .sprite = .{ .tex = "icons.png", .region = .{ 80, 16, 16, 16 }, .tint = "#D6D9E0" } },
             .{ .name = "Label", .size = .{ .w = .{ .parent = -34 }, .h = .{ .percent = 100 } }, .offset = .{ 26, 0 }, .text = .{ .style = "ui", .str = "", .halign = .start, .valign = .center, .wrap = .none, .tint = "#D6D9E0" } },
             .{ .name = "Shortcut", .size = .{ .w = .{ .parent = -30 }, .h = .{ .percent = 100 } }, .offset = .{ 0, 0 }, .text = .{ .style = "ui", .str = "", .halign = .end, .valign = .center, .wrap = .none, .tint = "#8C92A1" } },
-            .{ .name = "Arrow", .size = .{ .w = 16, .h = 16 }, .anchor = .top_end, .offset = .{ -4, 3 }, .visible = false, .sprite = .{ .tex = "icons.png", .region = .{ 96, 16, 16, 16 }, .tint = "#8C92A1" } },
+            .{ .name = "Arrow", .size = .{ .w = 16, .h = 16 }, .anchor = .top_end, .pivot = .{ 1, 0 }, .offset = .{ -4, 3 }, .visible = false, .sprite = .{ .tex = "icons.png", .region = .{ 96, 16, 16, 16 }, .tint = "#8C92A1" } },
         },
     },
     .states = .{

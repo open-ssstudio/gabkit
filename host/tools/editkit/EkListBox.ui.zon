@@ -11,7 +11,7 @@
             .{ .name = "Clip", .size = .{ .w = .{ .parent = -2 }, .h = .{ .parent = -2 } }, .offset = .{ 1, 1 }, .clip = true, .children = .{
                 .{ .name = "Inner", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } } },
             } },
-            .{ .name = "VThumb", .size = .{ .w = 4, .h = 30 }, .anchor = .top_end, .offset = .{ -3, 2 }, .sprite = .{ .tex = "white.png", .tint = "#3B3F4B" } },
+            .{ .name = "VThumb", .size = .{ .w = 4, .h = 30 }, .anchor = .top_end, .pivot = .{ 1, 0 }, .offset = .{ -3, 2 }, .sprite = .{ .tex = "white.png", .tint = "#3B3F4B" } },
         },
     },
     .behaviors = .{"list_view"},

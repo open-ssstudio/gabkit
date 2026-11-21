@@ -119,6 +119,17 @@ const Level = struct {
 
 const Pending = struct { level: usize, row: u32, t: f32 = 0 };
 
+/// A menu (and its submenus) must fit the rows of the popup of its level, and the levels the popups there are.
+fn check(lens: []const usize, items: []const Item, level: usize) Error!void {
+    if (lens.len == 0) return;
+    if (level >= lens.len or items.len > lens[level]) return error.InvalidValue;
+    for (items) |it| if (it.kind == .submenu and it.sub.len != 0) try check(lens, it.sub, level + 1);
+}
+
+fn checkAll(lens: []const usize, menus: []const Menu) Error!void {
+    for (menus) |m| try check(lens, m.items, 0);
+}
+
 pub const State = struct {
     bar: ?Id = null,
     menus: []const Menu = &.{},
@@ -132,11 +143,21 @@ pub const State = struct {
     /// A pointer went down inside a menu: its release activates the row under it.
     down: bool = false,
     pending: ?Pending = null,
+    /// A submenu that closes after `Config.submenu_delay` (the pointer left its row), unless the pointer reaches it.
+    closing: ?Pending = null,
+    lens_buf: [max_depth]usize = undefined,
+
+    /// The row count of each configured popup.
+    fn lens(st: *State) []const usize {
+        for (st.levels[0..st.level_len], 0..) |l, i| st.lens_buf[i] = l.rows.len;
+        return st.lens_buf[0..st.level_len];
+    }
 };
 
 pub fn deinit(c: *Controls) void {
     reset(c);
 }
+
 
 /// Frees the row tables and forgets the bar and the popups (`rebind`, `forget`, `deinit`).
 pub fn reset(c: *Controls) void {
@@ -165,6 +186,7 @@ fn sync(c: *Controls) void {
         st.open_top = null;
         st.down = false;
         st.pending = null;
+        st.closing = null;
     }
 }
 
@@ -214,6 +236,9 @@ pub fn setPopups(c: *Controls, popups: []const Id, label_bytes: usize) Error!voi
             k += 1;
         }
     }
+    var lens: [max_depth]usize = undefined;
+    for (popups, 0..) |_, i| lens[i] = built[i].rows.len;
+    try checkAll(lens[0..popups.len], c.menus.menus);
     const bar = c.menus.bar;
     const menus = c.menus.menus;
     reset(c);
@@ -231,6 +256,7 @@ pub fn setBar(c: *Controls, bar: Id, menus: []const Menu) Error!void {
     const ctl = c.list.items[ci];
     if (ctl.kind != .menu_bar) return error.UnknownNode;
     if (menus.len > ctl.tabs.len) return error.InvalidValue;
+    try checkAll(c.menus.lens(), menus);
     const rt = &c.screen.runtime;
     for (ctl.tabs, 0..) |tab, i| {
         const handle = c.screen.node(tab);
@@ -339,6 +365,8 @@ pub fn close(c: *Controls) Error!void {
 /// Opens a context menu at (`x`, `y`), drawable pixels like a pointer event. `items` is borrowed.
 pub fn openContext(c: *Controls, items: []Item, x: f32, y: f32) Error!void {
     const st = &c.menus;
+    if (st.level_len == 0) return error.MissingParts;
+    try check(st.lens(), items, 0);
     try close(c);
     st.bar_focus = null;
     const p = ui.layout.deviceToCanvas(&c.screen.runtime, .{ x, y });
@@ -352,6 +380,8 @@ fn openTop(c: *Controls, j: u32, kbd: bool) Error!void {
     const tabs = c.list.items[bar].tabs;
     if (j >= st.menus.len or j >= tabs.len) return;
     try close(c);
+    // Input never fails for want of a popup slot: the menu just stays shut.
+    if (c.popup_len >= widgets.max_popups) return;
     try openLevel(c, 0, st.menus[j].items, .{ .anchor = tabs[j], .dismiss_outside = true });
     st.open_top = j;
     if (kbd) {
@@ -374,10 +404,12 @@ fn openSub(c: *Controls, level: usize, row: u32, kbd: bool) Error!void {
     if (it.kind != .submenu or !selectable(it)) return;
     const next = &st.levels[level + 1];
     if (widgets.isOpen(c, next.popup)) try widgets.closePopup(c, next.popup);
+    if (c.popup_len >= widgets.max_popups) return;
     const prect = (try c.screen.read(lv.popup)).rect;
     const rrect = (try c.screen.read(lv.rows[row].node)).rect;
     const x = prect.x + prect.w - 2;
-    try openLevel(c, level + 1, it.sub, .{ .at = .{ x, rrect.y }, .dismiss_outside = true });
+    // Only the first level is modal: one press outside closes the whole chain.
+    try openLevel(c, level + 1, it.sub, .{ .at = .{ x, rrect.y }, .dismiss_outside = false });
     lv.sub_row = row;
     // No room on the right: the submenu opens to the left of its parent.
     const size = (try c.screen.read(next.popup)).rect;
@@ -386,17 +418,20 @@ fn openSub(c: *Controls, level: usize, row: u32, kbd: bool) Error!void {
     try c.finish();
 }
 
-/// Highlights `row` of `level`. The pointer (`hover`) schedules a submenu to open after `Config.submenu_delay`; any
-/// move closes the submenus of another row.
+/// Highlights `row` of `level`. The pointer (`hover`) schedules a submenu to open after `Config.submenu_delay`; a move to
+/// another row closes the open submenu after the same delay.
 fn setHot(c: *Controls, level: usize, row: ?u32, by_pointer: bool) Error!void {
     const st = &c.menus;
     const lv = &st.levels[level];
     lv.hot = row;
     try paint(c, level);
-    const n = depth(c);
-    const sub_open = n > level + 1;
-    if (sub_open and lv.sub_row != row) try widgets.closePopup(c, st.levels[level + 1].popup);
+    const sub_open = depth(c) > level + 1;
     st.pending = null;
+    st.closing = null;
+    if (sub_open and lv.sub_row != row) {
+        // The pointer gets `submenu_delay` to reach the open submenu on a diagonal; the keyboard closes it at once.
+        if (by_pointer) st.closing = .{ .level = level, .row = 0 } else try widgets.closePopup(c, st.levels[level + 1].popup);
+    }
     if (!by_pointer) return;
     if (row) |r| {
         const it = lv.items[r];
@@ -490,8 +525,13 @@ pub fn hover(c: *Controls, x: f32, y: f32) Error!void {
     const h = try c.hitAt(x, y) orelse return;
     if (c.menus.open_top != null) if (barItemAt(c, h)) |j| if (j != c.menus.open_top.?) return openTop(c, j, false);
     if (rowAt(c, h)) |r| {
+        if (c.menus.closing) |cl| if (r.level > cl.level) {
+            c.menus.closing = null;
+        };
         const lv = &c.menus.levels[r.level];
-        if (lv.hot != r.row) {
+        // Back on the row that is already hot while the submenu of another row is open: that submenu still has to close.
+        const stale = depth(c) > r.level + 1 and lv.sub_row != r.row and c.menus.closing == null;
+        if (lv.hot != r.row or stale) {
             const row = if (r.row) |i| (if (selectable(lv.items[i])) i else null) else null;
             try setHot(c, r.level, row, true);
         }
@@ -531,6 +571,14 @@ pub fn cancel(c: *Controls) void {
 /// Submenus open after the pointer rests on their row.
 pub fn step(c: *Controls, dt: f32) Error!void {
     const st = &c.menus;
+    if (st.closing) |*cl| {
+        cl.t += dt;
+        if (cl.t >= c.cfg.submenu_delay) {
+            const at = cl.*;
+            st.closing = null;
+            if (isOpen(c) and depth(c) > at.level + 1) try widgets.closePopup(c, st.levels[at.level + 1].popup);
+        }
+    }
     const p = &(st.pending orelse return);
     p.t += dt;
     if (p.t < c.cfg.submenu_delay) return;
@@ -571,6 +619,8 @@ pub fn key(c: *Controls, k: Key, mods: Mods) Error!bool {
     sync(c);
     const n = depth(c);
     if (n > 0) return openKey(c, n, k);
+    // Another popup (a dropdown, a picker) owns the keyboard: the bar does not take it.
+    if (c.popup_len > 0) return false;
     const bar = c.controlOf(st.bar orelse return false) orelse return false;
     const count: u32 = @intCast(@min(st.menus.len, c.list.items[bar].tabs.len));
     if (count == 0) return false;
@@ -683,14 +733,15 @@ pub fn char(c: *Controls, ch: u8) Error!bool {
 
 // ── shortcuts ────────────────────────────────────────────────────────────────────────────────
 
-const Found = struct { items: []Item, row: u32 };
+/// `enabled` is false when a submenu above the item is disabled.
+const Found = struct { items: []Item, row: u32, enabled: bool };
 
-fn findItem(items: []Item, id: u32) ?Found {
+fn findItem(items: []Item, id: u32, enabled: bool) ?Found {
     for (items, 0..) |it, i| {
         if (it.kind == .separator) continue;
         if (it.kind == .submenu) {
-            if (findItem(it.sub, id)) |f| return f;
-        } else if (it.id == id) return .{ .items = items, .row = @intCast(i) };
+            if (findItem(it.sub, id, enabled and !it.disabled)) |f| return f;
+        } else if (it.id == id) return .{ .items = items, .row = @intCast(i), .enabled = enabled };
     }
     return null;
 }
@@ -700,8 +751,8 @@ fn findItem(items: []Item, id: u32) ?Found {
 pub fn shortcut(c: *Controls, pressed: Press, mods: Mods) Error!bool {
     const st = &c.menus;
     const id = matchShortcut(st.shortcuts, pressed, mods) orelse return false;
-    for (st.menus) |m| if (findItem(m.items, id)) |f| {
-        if (!selectable(f.items[f.row])) return true;
+    for (st.menus) |m| if (findItem(m.items, id, true)) |f| {
+        if (!f.enabled or !selectable(f.items[f.row])) return true;
         try choose(c, f.items, f.row);
         return true;
     };

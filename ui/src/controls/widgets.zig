@@ -283,7 +283,8 @@ fn nudge(c: *Controls, ci: u32, target: f32) Error!void {
 
 // ── popups ───────────────────────────────────────────────────────────────────────────────────
 
-pub const max_popups = 4;
+/// Three menu levels plus a dropdown and a picker popup.
+pub const max_popups = 6;
 
 pub const Popup = struct {
     node: Id,

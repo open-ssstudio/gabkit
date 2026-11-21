@@ -69,11 +69,12 @@ pub fn rampPixels(r: Ramp, out: []u8) void {
 
 /// Registers the four ramps with the screen (names from `rampName`) and returns their texture ids: the host uploads
 /// `rampPixels` and stores each texture at its id. Call it before `Controls.init`, which sets the pickers' sprites.
+/// A ramp that is already registered keeps its id, so a second call (a hot-reload host) returns the same ids.
 pub fn registerRamps(screen: *ui.Screen) !std.EnumArray(Ramp, ui.draw.TextureId) {
     var ids: std.EnumArray(Ramp, ui.draw.TextureId) = .initUndefined();
     for (std.enums.values(Ramp)) |r| {
         const size = rampSize(r);
-        ids.set(r, try screen.registerTexture(rampName(r), size[0], size[1], null));
+        ids.set(r, screen.textureNamed(rampName(r)) orelse try screen.registerTexture(rampName(r), size[0], size[1], null));
     }
     return ids;
 }
@@ -135,21 +136,17 @@ pub fn hexText(c: [4]u8, with_alpha: bool, buf: []u8) []const u8 {
     return std.fmt.bufPrint(buf, "#{X:0>2}{X:0>2}{X:0>2}", .{ c[0], c[1], c[2] }) catch unreachable;
 }
 
-/// "#RGB", "#RRGGBB" or "#RRGGBBAA", the `#` optional; null when it is none of them.
+/// "#RGB", "#RGBA", "#RRGGBB" or "#RRGGBBAA", the `#` optional; null when it is none of them (signs are not digits).
 pub fn parseHex(text: []const u8) ?[4]u8 {
     var s = std.mem.trim(u8, text, " \t");
     if (s.len > 0 and s[0] == '#') s = s[1..];
-    if (s.len != 3 and s.len != 6 and s.len != 8) return null;
+    if (s.len != 3 and s.len != 4 and s.len != 6 and s.len != 8) return null;
+    var nibbles: [8]u8 = undefined;
+    for (s, 0..) |ch, i| nibbles[i] = std.fmt.charToDigit(ch, 16) catch return null;
     var out: [4]u8 = .{ 0, 0, 0, 255 };
-    if (s.len == 3) {
-        for (s, 0..) |ch, i| {
-            const d = std.fmt.charToDigit(ch, 16) catch return null;
-            out[i] = d * 17;
-        }
-        return out;
-    }
-    var i: usize = 0;
-    while (i < s.len) : (i += 2) out[i / 2] = std.fmt.parseInt(u8, s[i..][0..2], 16) catch return null;
+    if (s.len <= 4) {
+        for (0..s.len) |i| out[i] = nibbles[i] * 17;
+    } else for (0..s.len / 2) |i| out[i] = nibbles[2 * i] * 16 + nibbles[2 * i + 1];
     return out;
 }
 
