@@ -1,0 +1,69 @@
+// Scrolling and multi-line text inputs: a clipping node the size of the text area holds the value node and its decorations.
+.{
+    .kind = .screen,
+    .name = "Edit",
+    .canvas = .{ 240, 200 },
+    .root = .{
+        .name = "Root",
+        .children = .{
+            .{
+                .name = "Line",
+                .size = .{ .w = 100, .h = 30 },
+                .offset = .{ 10, 10 },
+                .clip = true,
+                .children = .{
+                    .{ .name = "Selection", .size = .{ .w = 0, .h = 24 }, .visible = false },
+                    .{ .name = "Value", .size = .{ .w = 100, .h = 30 }, .text = .{ .style = "body", .wrap = .none } },
+                    .{ .name = "Underline", .size = .{ .w = 0, .h = 2 }, .offset = .{ 0, 24 }, .visible = false },
+                    .{ .name = "Caret", .size = .{ .w = 2, .h = 24 } },
+                },
+            },
+            .{
+                .name = "Notes",
+                .size = .{ .w = 120, .h = 60 },
+                .offset = .{ 10, 60 },
+                .clip = true,
+                .children = .{
+                    .{ .name = "Sel0", .size = .{ .w = 0, .h = 27 }, .visible = false },
+                    .{ .name = "Sel1", .size = .{ .w = 0, .h = 27 }, .visible = false },
+                    .{ .name = "Sel2", .size = .{ .w = 0, .h = 27 }, .visible = false },
+                    .{ .name = "Sel3", .size = .{ .w = 0, .h = 27 }, .visible = false },
+                    .{ .name = "Value", .size = .{ .w = 120, .h = 60 }, .text = .{ .style = "body", .wrap = .word } },
+                    .{ .name = "Underline", .size = .{ .w = 0, .h = 2 }, .visible = false },
+                    .{ .name = "Caret", .size = .{ .w = 2, .h = 24 } },
+                },
+            },
+            // Hard lines only: long lines scroll sideways as well as the lines.
+            .{
+                .name = "Code",
+                .size = .{ .w = 120, .h = 60 },
+                .offset = .{ 130, 130 },
+                .clip = true,
+                .children = .{
+                    .{ .name = "Value", .size = .{ .w = 120, .h = 60 }, .text = .{ .style = "body", .wrap = .none } },
+                    .{ .name = "Caret", .size = .{ .w = 2, .h = 24 } },
+                },
+            },
+            // Not clipped: the text never scrolls.
+            .{
+                .name = "Loose",
+                .size = .{ .w = 100, .h = 30 },
+                .offset = .{ 10, 140 },
+                .children = .{
+                    .{ .name = "Value", .size = .{ .w = 100, .h = 30 }, .text = .{ .style = "body", .wrap = .none } },
+                    .{ .name = "Caret", .size = .{ .w = 2, .h = 24 } },
+                },
+            },
+            // The field is the value node itself, in a clip of its own.
+            .{
+                .name = "Bare",
+                .size = .{ .w = 100, .h = 30 },
+                .offset = .{ 130, 10 },
+                .clip = true,
+                .children = .{
+                    .{ .name = "Value", .size = .{ .w = 100, .h = 30 }, .text = .{ .style = "body", .wrap = .none } },
+                },
+            },
+        },
+    },
+}

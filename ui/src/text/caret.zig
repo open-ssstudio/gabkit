@@ -62,6 +62,12 @@ pub fn rectAt(stops: []const Stop, index: usize) api.Rect {
 /// stop, so hanging whitespace is not highlighted. Empty rectangles are skipped and extra lines beyond `out` are dropped.
 /// A selection across a direction change can be visually discontiguous; it is reported as one span per line.
 pub fn selectionRects(stops: []const Stop, from: usize, to: usize, out: []api.Rect) usize {
+    return selectionRectsFrom(stops, from, to, 0, out, null);
+}
+
+/// `selectionRects` that skips the lines before `first_line` (so a scrolled view can spend its few highlight bars on the
+/// visible lines). When `lines` is given, `lines[k]` is the line of `out[k]`; it must be at least as long as `out`.
+pub fn selectionRectsFrom(stops: []const Stop, from: usize, to: usize, first_line: u32, out: []api.Rect, lines: ?[]u32) usize {
     if (stops.len == 0 or from >= to) return 0;
     var first = indexOfByte(stops, from);
     if (stops[first].byte < from) first += 1;
@@ -75,8 +81,9 @@ pub fn selectionRects(stops: []const Stop, from: usize, to: usize, out: []api.Re
         var j = i;
         while (j < last and stops[j + 1].line == line) j += 1;
         const width = @abs(stops[j].x - stops[i].x);
-        if (width > 0) {
+        if (width > 0 and line >= first_line) {
             out[count] = .{ .x = @min(stops[i].x, stops[j].x), .y = stops[i].top, .w = width, .h = stops[i].bottom - stops[i].top };
+            if (lines) |l| l[count] = line;
             count += 1;
         }
         i = j + 1;
