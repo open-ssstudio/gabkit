@@ -151,6 +151,14 @@ zig build rich-check -- source.zon translation.json names.zon
 
 Source and translation are JSON objects or ZON named-field literals mapping keys to strings. The optional names file is a ZON or JSON object with `styles` (font-catalog style entries), `palette`, `icons`, and `fx` (arrays of `name` and `value` records), plus optional `font_root`, `base_style`, `source_lang` and `translation_lang`. The CLI loads the bundled catalog, then adds supplied styles, and defaults to `body`. Errors produce exit status 1 and warnings alone produce status 0.
 
+## Caret stops
+
+`Engine.caretStops(&req, out)` lays a plain-text request out exactly as `layout` would and writes one `caret.Stop` per caret position into the caller's buffer, without a retained layout. It reuses the engine's scratch, so it allocates nothing once warm. `out` needs `req.text.len + 1` entries or the call returns `OutOfMemory`. Rich text, `shrink` and `max_lines` return `InvalidAttributes`, as does an engine whose vtable has no `caretStops`.
+
+A stop has the UTF-8 byte offset, the line, the x of the caret and the line's top and bottom, in layout-local canvas pixels before the node's alignment shift (the runtime's `TextBlock.line_alignment`, the same shift it applies to glyphs). Stops are sorted by byte, one per offset. Each lies on a grapheme boundary and a shaping-cluster boundary, so a combining mark never separates from its base and a ligature such as ffi has no stop inside. The x is the leading edge of the cluster that starts at the offset, which is its left edge in a left-to-right line and its right edge in a right-to-left one. The last stop of a line is its trailing edge, and trailing spaces count: the stop after `ab  ` lies beyond the laid-out width, which excludes them. A soft wrap puts its offset at the start of the next line, so the caret cannot sit at the end of a wrapped line; a hanging space keeps its stop on the line it trails. An empty line has one stop. Each paragraph is one direction, as in layout, so stops run monotonically along a line. Mixed-direction reordering and caret affinity are U7 work with SheenBidi.
+
+`caret.indexAt(stops, x, y)` returns the nearest stop to a layout-local point: `y` selects the line, `x` the stop. `caret.indexOfByte` finds the stop at or before a byte offset. `caret.rectAt` returns the zero-width rectangle spanning the line at a stop. `caret.selectionRects(stops, from, to, out)` fills one rectangle per line for a byte range, ending a line that continues at its last stop, so hanging whitespace is not highlighted.
+
 ## Rasterization and atlas
 
 SDF is the default. FreeType renders an unhinted 48 px coverage mask and converts it to a distance field with its `bsdf` renderer, using a fixed 6 texel spread. The coverage pass resolves overlapping outlines. A face variation has one SDF glyph per glyph ID across style sizes and zooms. Bitmap styles render 8-bit coverage at the requested device size in FreeType’s 26.6 units.

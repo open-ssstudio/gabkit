@@ -1025,3 +1025,188 @@ test "text reserve size classes reduce live memory for mixed label budgets" {
     std.debug.print("308-layout text reserve: {d} bytes with size classes, {d} bytes with one class\n", .{ mixed, uniform });
     try t.expect(mixed * 2 < uniform);
 }
+
+fn stopsOf(engine: *text.Engine, buffer: []text.api.caret.Stop, req: text.api.Request) ![]const text.api.caret.Stop {
+    return engine.apiEngine().caretStops(&req, buffer);
+}
+
+fn expectBytes(stops: []const text.api.caret.Stop, bytes: []const u32) !void {
+    var actual: [64]u32 = undefined;
+    for (stops, 0..) |stop, i| actual[i] = stop.byte;
+    try t.expectEqualSlices(u32, bytes, actual[0..stops.len]);
+}
+
+fn expectRoundTrip(stops: []const text.api.caret.Stop) !void {
+    for (stops, 0..) |stop, i| {
+        try t.expectEqual(i, text.api.caret.indexAt(stops, stop.x, stop.top + 1));
+        try t.expectEqual(i, text.api.caret.indexOfByte(stops, stop.byte));
+        const rect = text.api.caret.rectAt(stops, i);
+        try t.expectEqual(stop.x, rect.x);
+        try t.expectEqual(stop.bottom - stop.top, rect.h);
+    }
+}
+
+test "caret stops cover Latin, trailing spaces and end of text with round trips" {
+    var engine = try fixture(t.allocator);
+    defer engine.deinit();
+    const style = try engine.addStyle(.{ .name = "body", .size = 24, .fonts = raw_fonts });
+    var buffer: [32]text.api.caret.Stop = undefined;
+    const hello = try stopsOf(&engine, &buffer, .{ .style = style, .text = "Hello", .max_width = null });
+    try expectBytes(hello, &.{ 0, 1, 2, 3, 4, 5 });
+    try t.expectEqual(@as(f32, 0), hello[0].x);
+    for (hello[1..], hello[0 .. hello.len - 1]) |next, prev| try t.expect(next.x > prev.x);
+    const measured = try engine.layout(&.{ .style = style, .text = "Hello", .max_width = null });
+    defer engine.release(measured.id);
+    try t.expectApproxEqAbs(measured.metrics.w, hello[5].x, 0.001);
+    try t.expectEqual(measured.metrics.h, hello[0].bottom - hello[0].top);
+    try expectRoundTrip(hello);
+
+    // The caret after trailing spaces moves even though the laid-out width does not.
+    const padded = try stopsOf(&engine, &buffer, .{ .style = style, .text = "ab  ", .max_width = null });
+    try expectBytes(padded, &.{ 0, 1, 2, 3, 4 });
+    const plain = try engine.layout(&.{ .style = style, .text = "ab  ", .max_width = null });
+    defer engine.release(plain.id);
+    try t.expectApproxEqAbs(plain.metrics.w, padded[2].x, 0.001);
+    try t.expect(padded[3].x > padded[2].x);
+    try t.expectApproxEqAbs(padded[3].x - padded[2].x, padded[4].x - padded[3].x, 0.001);
+    try expectRoundTrip(padded);
+
+    const empty = try stopsOf(&engine, &buffer, .{ .style = style, .text = "", .max_width = null });
+    try expectBytes(empty, &.{0});
+    try t.expect(empty[0].bottom > 0);
+    const spaces = try stopsOf(&engine, &buffer, .{ .style = style, .text = "  ", .max_width = null });
+    try expectBytes(spaces, &.{ 0, 1, 2 });
+    try t.expect(spaces[2].x > 0);
+
+    try t.expectError(error.OutOfMemory, stopsOf(&engine, buffer[0..5], .{ .style = style, .text = "Hello", .max_width = null }));
+    try t.expectError(error.InvalidAttributes, stopsOf(&engine, &buffer, .{ .style = style, .text = "Hello", .max_width = null, .max_lines = 1 }));
+    try t.expectError(error.InvalidAttributes, stopsOf(&engine, &buffer, .{ .style = style, .text = "Hello", .max_width = null, .rich = .{} }));
+}
+
+test "caret stops skip combining marks, ligature interiors and count Japanese per character" {
+    var engine = try fixture(t.allocator);
+    defer engine.deinit();
+    const style = try engine.addStyle(.{ .name = "body", .size = 24, .fonts = raw_fonts });
+    var buffer: [32]text.api.caret.Stop = undefined;
+    const marks = try stopsOf(&engine, &buffer, .{ .style = style, .lang = "vi", .text = "a\u{302}\u{301}x\u{302}\u{301}e", .max_width = null });
+    try expectBytes(marks, &.{ 0, 5, 10, 11 });
+    try expectRoundTrip(marks);
+    // "ffi" is one glyph: the caret may sit before and after it but not inside.
+    const ligature = try stopsOf(&engine, &buffer, .{ .style = style, .text = "office", .max_width = null });
+    try expectBytes(ligature, &.{ 0, 1, 4, 5, 6 });
+    try expectRoundTrip(ligature);
+    const split = try engine.addStyle(.{ .name = "plain", .size = 24, .fonts = raw_fonts, .features = &.{"-liga"} });
+    const letters = try stopsOf(&engine, &buffer, .{ .style = split, .text = "office", .max_width = null });
+    try expectBytes(letters, &.{ 0, 1, 2, 3, 4, 5, 6 });
+    const japanese = try stopsOf(&engine, &buffer, .{ .style = style, .lang = "ja", .text = "日本語", .max_width = null });
+    try expectBytes(japanese, &.{ 0, 3, 6, 9 });
+    for (japanese, 0..) |stop, i| try t.expectApproxEqAbs(@as(f32, 24) * @as(f32, @floatFromInt(i)), stop.x, 0.001);
+}
+
+test "right-to-left Arabic stops run right to left in logical order" {
+    var engine = try fixture(t.allocator);
+    defer engine.deinit();
+    const fonts: []const text.FontFile = &.{.{ .path = "arabic.ttf" }};
+    const style = try engine.addStyle(.{ .name = "arabic", .fonts = fonts, .size = 24 });
+    var buffer: [32]text.api.caret.Stop = undefined;
+    const stops = try stopsOf(&engine, &buffer, .{ .style = style, .text = "ببب", .max_width = null });
+    try expectBytes(stops, &.{ 0, 2, 4, 6 });
+    const measured = try engine.layout(&.{ .style = style, .text = "ببب", .max_width = null });
+    defer engine.release(measured.id);
+    try t.expectApproxEqAbs(measured.metrics.w, stops[0].x, 0.001);
+    try t.expectApproxEqAbs(@as(f32, 0), stops[3].x, 0.001);
+    for (stops[1..], stops[0 .. stops.len - 1]) |next, prev| try t.expect(next.x < prev.x);
+    try expectRoundTrip(stops);
+    var rects: [2]text.api.Rect = undefined;
+    try t.expectEqual(@as(usize, 1), text.api.caret.selectionRects(stops, 2, 4, &rects));
+    try t.expectApproxEqAbs(stops[2].x, rects[0].x, 0.001);
+    try t.expectApproxEqAbs(stops[1].x - stops[2].x, rects[0].w, 0.001);
+}
+
+test "caret stops follow wrapped lines, hard breaks and selections across lines" {
+    var engine = try fixture(t.allocator);
+    defer engine.deinit();
+    const style = try engine.addStyle(.{ .name = "body", .size = 24, .fonts = raw_fonts });
+    var buffer: [32]text.api.caret.Stop = undefined;
+    const one = try engine.layout(&.{ .style = style, .text = "aaa", .max_width = null });
+    defer engine.release(one.id);
+    // Room for one word per line.
+    const wrapped = try stopsOf(&engine, &buffer, .{ .style = style, .text = "aaa bbb ccc", .max_width = one.metrics.w + 2 });
+    try expectBytes(wrapped, &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 });
+    try t.expectEqual(@as(u32, 0), wrapped[3].line);
+    try t.expectEqual(@as(u32, 1), wrapped[4].line);
+    try t.expectEqual(@as(u32, 2), wrapped[8].line);
+    try t.expectEqual(@as(u32, 2), wrapped[11].line);
+    // The hanging space stays on its line after the word's end.
+    try t.expect(wrapped[3].x > wrapped[2].x);
+    try t.expectEqual(@as(f32, 0), wrapped[4].x);
+    try expectRoundTrip(wrapped);
+    var rects: [4]text.api.Rect = undefined;
+    const count = text.api.caret.selectionRects(wrapped, 1, 9, &rects);
+    try t.expectEqual(@as(usize, 3), count);
+    try t.expectEqual(wrapped[1].x, rects[0].x);
+    try t.expectEqual(wrapped[0].top, rects[0].y);
+    try t.expectEqual(wrapped[4].top, rects[1].y);
+    try t.expectApproxEqAbs(wrapped[7].x, rects[1].w, 0.001);
+    try t.expectApproxEqAbs(wrapped[9].x, rects[2].w, 0.001);
+
+    const breaks = try stopsOf(&engine, &buffer, .{ .style = style, .text = "a\r\nb\n\nc", .max_width = null });
+    try expectBytes(breaks, &.{ 0, 1, 3, 4, 5, 6, 7 });
+    for (breaks, [_]u32{ 0, 0, 1, 1, 2, 3, 3 }) |stop, line| try t.expectEqual(line, stop.line);
+    try expectRoundTrip(breaks);
+}
+
+test "caret stops allocate nothing once the scratch is warm" {
+    var counting = t.FailingAllocator.init(t.allocator, .{});
+    var engine = try text.Engine.init(counting.allocator(), t.io, .{ .font_root = test_font_root, .default_fonts = raw_fonts });
+    defer engine.deinit();
+    const style = try engine.addStyle(.{ .name = "body", .size = 24, .fonts = raw_fonts });
+    var buffer: [64]text.api.caret.Stop = undefined;
+    const warm = "Tiếng Việt office 日本語 ";
+    _ = try stopsOf(&engine, &buffer, .{ .style = style, .text = warm, .max_width = null });
+    const before = counting.allocated_bytes;
+    for (0..8) |_| {
+        _ = try stopsOf(&engine, &buffer, .{ .style = style, .text = warm, .max_width = null });
+        _ = try stopsOf(&engine, &buffer, .{ .style = style, .text = "office ", .max_width = null });
+    }
+    try t.expectEqual(before, counting.allocated_bytes);
+}
+
+
+
+fn caretAt(byte: u32, line: u32, x: f32) text.api.caret.Stop {
+    return .{ .byte = byte, .line = line, .x = x, .top = @as(f32, @floatFromInt(line)) * 10, .bottom = @as(f32, @floatFromInt(line + 1)) * 10 };
+}
+
+test "caret point and byte queries over two lines" {
+    const stops = [_]text.api.caret.Stop{ caretAt(0, 0, 0), caretAt(1, 0, 8), caretAt(2, 0, 16), caretAt(3, 1, 0), caretAt(4, 1, 8) };
+    try t.expectEqual(@as(usize, 1), text.api.caret.indexAt(&stops, 7, 3));
+    try t.expectEqual(@as(usize, 2), text.api.caret.indexAt(&stops, 100, -5));
+    try t.expectEqual(@as(usize, 3), text.api.caret.indexAt(&stops, -4, 12));
+    try t.expectEqual(@as(usize, 4), text.api.caret.indexAt(&stops, 9, 99));
+    try t.expectEqual(@as(usize, 2), text.api.caret.indexOfByte(&stops, 2));
+    try t.expectEqual(@as(usize, 4), text.api.caret.indexOfByte(&stops, 40));
+    try t.expectEqual(@as(usize, 0), text.api.caret.indexOfByte(&stops, 0));
+    for (stops, 0..) |s, i| try t.expectEqual(i, text.api.caret.indexAt(&stops, s.x, s.top + 1));
+    try t.expectEqual(text.api.Rect{ .x = 8, .y = 10, .w = 0, .h = 10 }, text.api.caret.rectAt(&stops, 4));
+}
+
+test "caret selection rectangles split per line and skip empty spans" {
+    const stops = [_]text.api.caret.Stop{ caretAt(0, 0, 0), caretAt(1, 0, 8), caretAt(2, 0, 16), caretAt(3, 1, 0), caretAt(4, 1, 8), caretAt(5, 1, 16) };
+    var out: [4]text.api.Rect = undefined;
+    try t.expectEqual(@as(usize, 1), text.api.caret.selectionRects(&stops, 1, 2, &out));
+    try t.expectEqual(text.api.Rect{ .x = 8, .y = 0, .w = 8, .h = 10 }, out[0]);
+    try t.expectEqual(@as(usize, 2), text.api.caret.selectionRects(&stops, 1, 4, &out));
+    try t.expectEqual(text.api.Rect{ .x = 8, .y = 0, .w = 8, .h = 10 }, out[0]);
+    try t.expectEqual(text.api.Rect{ .x = 0, .y = 10, .w = 8, .h = 10 }, out[1]);
+    try t.expectEqual(@as(usize, 0), text.api.caret.selectionRects(&stops, 2, 2, &out));
+    try t.expectEqual(@as(usize, 1), text.api.caret.selectionRects(&stops, 0, 99, out[0..1]));
+}
+
+test "caret right-to-left stops report ascending bytes with falling x" {
+    const stops = [_]text.api.caret.Stop{ caretAt(0, 0, 24), caretAt(2, 0, 16), caretAt(4, 0, 8), caretAt(6, 0, 0) };
+    var out: [1]text.api.Rect = undefined;
+    try t.expectEqual(@as(usize, 1), text.api.caret.selectionRects(&stops, 2, 4, &out));
+    try t.expectEqual(text.api.Rect{ .x = 8, .y = 0, .w = 8, .h = 10 }, out[0]);
+    try t.expectEqual(@as(usize, 1), text.api.caret.indexAt(&stops, 15, 1));
+}

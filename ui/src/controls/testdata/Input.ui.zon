@@ -1,0 +1,43 @@
+.{
+    .kind = .screen,
+    .name = "Input",
+    .canvas = .{ 240, 120 },
+    .root = .{
+        .name = "Root",
+        .clip = true,
+        .children = .{
+            .{
+                .name = "Field",
+                .size = .{ .w = 200, .h = 30 },
+                .offset = .{ 10, 10 },
+                .children = .{
+                    .{
+                        .name = "Placeholder",
+                        .size = .{ .w = 200, .h = 30 },
+                        .text = .{ .style = "body", .str = "Name", .wrap = .none },
+                    },
+                    .{
+                        .name = "Selection",
+                        .size = .{ .w = 0, .h = 24 },
+                        .visible = false,
+                    },
+                    .{
+                        .name = "Value",
+                        .size = .{ .w = 200, .h = 30 },
+                        .text = .{ .style = "body", .wrap = .none },
+                    },
+                    .{
+                        .name = "Underline",
+                        .size = .{ .w = 0, .h = 2 },
+                        .offset = .{ 0, 24 },
+                        .visible = false,
+                    },
+                    .{
+                        .name = "Caret",
+                        .size = .{ .w = 2, .h = 24 },
+                    },
+                },
+            },
+        },
+    },
+}

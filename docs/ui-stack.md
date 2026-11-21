@@ -418,9 +418,20 @@ One engine for all text, every script, English included. The U3 [text implementa
   at instantiation: a state selected at runtime in another category does not change them, so when two categories
   write the same property, a restore returns the instantiation-time value, not the one on screen. Runtime state
   writes validate the batch before publishing any changes.
-- **Controls:** button, toggle, radio, tabs, scroll view and text input carry over from `gum/src/controls`, bound
-  to state categories by name. GabKit.Mono and the `gum/` runtime remain solely for snkrx until its Zig port,
-  then both are removed.
+- **Controls:** button, toggle, radio, tabs and scroll view carry over from `gum/src/controls`, bound to state
+  categories by name, and stay game-side until ported. Text input exists now as `gk_ui_controls` (`ui/src/controls/`,
+  built on `gk_ui` and the text API; core does not import it). `Editor` is a pure single-line model: a fixed UTF-8
+  buffer with a byte and a codepoint limit, a per-codepoint filter that can drop or transform, caret and selection on
+  grapheme boundaries, grapheme backspace and delete, word, home and end motion, select-all, programmatic `setText`
+  and an IME preedit that is shown inline without being committed. Its grapheme and word rules are a compact
+  approximation of UAX #29 (common combining blocks, joiners, flags, Hangul); the engine's caret stops decide where
+  the caret draws. `TextInput` binds one text node plus optional caret, selection, preedit-underline and placeholder
+  nodes. The host maps keys to `key(Key, Mods)` and SDL text and editing events to `insertText` and `editing`, tells
+  it about focus with `setFocus` and `tap(x, y)`, calls `step(dt)` every frame, polls `changed`, `submitted` and
+  `canceled`, and passes `caretRect()` (device pixels) to `Context.startText`. Caret blink is deterministic in
+  `step`; a mask codepoint turns it into a password field. It allocates only in `init`. The value node must be one
+  line (`wrap = .none`, no `shrink`) and the nodes share its parent; multi-line editing is not built.
+  GabKit.Mono and the `gum/` runtime remain solely for snkrx until its Zig port, then both are removed.
 - **Link taps:** call `Screen.linkAt` with device-pixel coordinates on a tap. It lays out pending
   changes and checks link advance cells, including linked whitespace, on the frontmost node selected
   by the normal hit test. Use `Screen.linkAtWithPolicy` if the host supplies a policy to `Screen.hitTest`.

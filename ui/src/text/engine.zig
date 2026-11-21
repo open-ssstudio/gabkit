@@ -189,6 +189,7 @@ pub const Engine = struct {
     direction: Direction,
     text_scale: f32,
     cps: std.ArrayList(u32) = .empty,
+    cp_bytes: std.ArrayList(u32) = .empty,
     breaks: std.ArrayList(u8) = .empty,
     wrap_breaks: std.ArrayList(u8) = .empty,
     graphemes: std.ArrayList(u8) = .empty,
@@ -235,6 +236,7 @@ pub const Engine = struct {
         engine.layouts.deinit(engine.a);
         engine.reserve_classes.deinit(engine.a);
         engine.cps.deinit(engine.a);
+        engine.cp_bytes.deinit(engine.a);
         engine.breaks.deinit(engine.a);
         engine.wrap_breaks.deinit(engine.a);
         engine.graphemes.deinit(engine.a);
@@ -501,6 +503,97 @@ pub const Engine = struct {
         }
     }
 
+    /// Caret stops at grapheme and shaping-cluster boundaries for a plain-text request (api.Engine.caretStops).
+    pub fn caretStops(engine: *Engine, req: *const api.Request, out: []api.caret.Stop) api.Error![]const api.caret.Stop {
+        if (req.rich != null or req.shrink != null or req.max_lines != 0) return error.InvalidAttributes;
+        const ctx = try engine.analyzeRequest(req, null);
+        const cps = engine.cps.items;
+        try engine.cp_bytes.resize(engine.a, cps.len + 1);
+        var offset: usize = 0;
+        for (engine.cp_bytes.items[0..cps.len]) |*byte| {
+            byte.* = @intCast(offset);
+            offset += decodeAt(req.text, offset).len;
+        }
+        engine.cp_bytes.items[cps.len] = @intCast(offset);
+
+        const face = &engine.fonts.faces.items[ctx.primary];
+        const line_height = @max(face.height, 0.01) * ctx.size * req.line_height;
+        const width = engine.widestLine();
+        const available = if (std.math.isFinite(ctx.max_width)) ctx.max_width else width;
+        var sink: CaretSink = .{ .out = out, .bytes = engine.cp_bytes.items, .top = 0, .bottom = line_height };
+        if (engine.lines.items.len == 0) try sink.add(0, 0);
+        var cursor: usize = 0;
+        for (engine.lines.items, 0..) |line, i| {
+            const parts_end = if (i + 1 < engine.lines.items.len) engine.lines.items[i + 1].start else engine.parts.items.len;
+            const ltr = line.content_dir == .ltr;
+            const x0 = @max(0, api.lineInset(available - line.w, line.dir, req.halign));
+            sink.line = @intCast(i);
+            sink.top = line_height * @as(f32, @floatFromInt(i));
+            sink.bottom = sink.top + line_height;
+            const region = sink.n;
+            // Parts in logical order: the line's own, then the trailing whitespace that wrapping left out of its width.
+            var pos = if (ltr) x0 else x0 + line.w;
+            var end = cursor;
+            for (engine.parts.items[line.start..parts_end], line.start..) |part, index| {
+                if (index == line.start) cursor = part.start;
+                const left = if (ltr) pos else pos - part.width;
+                try engine.partCarets(&sink, part, left, line.content_dir, ctx.size);
+                pos = if (ltr) pos + part.width else pos - part.width;
+                end = part.end;
+            }
+            if (line.start == parts_end) {
+                end = cursor;
+                try sink.add(cursor, pos);
+            } else if (end == cps.len or hardBreak(cps[end])) {
+                try sink.add(end, pos);
+            }
+            std.sort.insertion(api.caret.Stop, sink.out[region..sink.n], {}, struct {
+                fn less(_: void, a: api.caret.Stop, b: api.caret.Stop) bool {
+                    return a.byte < b.byte;
+                }
+            }.less);
+            cursor = end;
+            if (cursor < cps.len and hardBreak(cps[cursor])) cursor += if (cps[cursor] == '\r' and cursor + 1 < cps.len and cps[cursor + 1] == '\n') 2 else 1;
+        }
+        return sink.out[0..sink.n];
+    }
+
+    const CaretSink = struct {
+        out: []api.caret.Stop,
+        bytes: []const u32,
+        n: usize = 0,
+        line: u32 = 0,
+        top: f32,
+        bottom: f32,
+
+        fn add(sink: *CaretSink, cp: usize, x: f32) api.Error!void {
+            if (sink.n == sink.out.len) return error.OutOfMemory;
+            sink.out[sink.n] = .{ .byte = sink.bytes[cp], .line = sink.line, .x = x, .top = sink.top, .bottom = sink.bottom };
+            sink.n += 1;
+        }
+    };
+
+    /// One stop per shaped glyph group that starts on a grapheme boundary, at the group's leading edge.
+    fn partCarets(engine: *const Engine, sink: *CaretSink, part: Part, left: f32, dir: Direction, size: f32) api.Error!void {
+        if (part.start == part.end) return;
+        const glyphs_in_part = engine.shaped.items[part.glyph_begin..part.glyph_end];
+        if (glyphs_in_part.len == 0) return sink.add(part.start, if (dir == .ltr) left else left + part.width);
+        const region = sink.n;
+        var x = left;
+        var i: usize = 0;
+        while (i < glyphs_in_part.len) {
+            const cluster = glyphs_in_part[i].cluster;
+            var advance: f32 = 0;
+            while (i < glyphs_in_part.len and glyphs_in_part[i].cluster == cluster) : (i += 1) advance += glyphs_in_part[i].advance * size;
+            const cp = part.start + cluster;
+            if (cp == part.start or engine.graphemes.items[cp - 1] == c.GRAPHEMEBREAK_BREAK)
+                try sink.add(cp, if (dir == .ltr) x else x + advance);
+            x += advance;
+        }
+        // Right-to-left glyphs come in visual order, so their clusters fall.
+        if (dir == .rtl) std.mem.reverse(api.caret.Stop, sink.out[region..sink.n]);
+    }
+
     fn widestLine(engine: *const Engine) f32 {
         var width: f32 = 0;
         for (engine.lines.items) |line| width = @max(width, line.w);
@@ -644,10 +737,9 @@ pub const Engine = struct {
         try engine.cps.ensureTotalCapacity(engine.a, text.len);
         var offset: usize = 0;
         while (offset < text.len) {
-            const len = std.unicode.utf8ByteSequenceLength(text[offset]) catch 0;
-            const cp = if (len != 0 and offset + len <= text.len) std.unicode.utf8Decode(text[offset..][0..len]) catch null else null;
-            engine.cps.appendAssumeCapacity(cp orelse 0xfffd);
-            offset += if (cp != null) len else 1;
+            const decoded = decodeAt(text, offset);
+            engine.cps.appendAssumeCapacity(decoded.cp);
+            offset += decoded.len;
         }
 
         const cps = engine.cps.items;
@@ -1378,6 +1470,7 @@ pub const Engine = struct {
         .richGlyphs = VTable.richGlyphs,
         .lines = VTable.lines,
         .linkCells = VTable.linkCells,
+        .caretStops = VTable.caretStops,
         .release = VTable.release,
         .atlasInfo = VTable.atlasInfo,
         .takeUploads = VTable.takeUploads,
@@ -1407,6 +1500,9 @@ pub const Engine = struct {
             const owned = cast(ptr).ownedLayout(id) orelse return &.{};
             return owned.links.items;
         }
+        fn caretStops(ptr: *anyopaque, req: *const api.Request, out: []api.caret.Stop) api.Error![]const api.caret.Stop {
+            return cast(ptr).caretStops(req, out);
+        }
         fn release(ptr: *anyopaque, id: api.LayoutId) void {
             cast(ptr).release(id);
         }
@@ -1418,6 +1514,12 @@ pub const Engine = struct {
         }
     };
 };
+
+fn decodeAt(text: []const u8, offset: usize) struct { cp: u32, len: usize } {
+    const len = std.unicode.utf8ByteSequenceLength(text[offset]) catch 0;
+    const cp = if (len != 0 and offset + len <= text.len) std.unicode.utf8Decode(text[offset..][0..len]) catch null else null;
+    return .{ .cp = cp orelse 0xfffd, .len = if (cp != null) len else 1 };
+}
 
 fn isBreak(mark: u8) bool {
     return mark == c.LINEBREAK_ALLOWBREAK or mark == c.LINEBREAK_MUSTBREAK;

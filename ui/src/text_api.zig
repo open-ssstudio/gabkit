@@ -9,6 +9,7 @@ const std = @import("std");
 pub const gum_style = @import("gum_style.zig");
 pub const rich = @import("text/rich.zig");
 pub const rich_wire = @import("text/rich_wire.zig");
+pub const caret = @import("text/caret.zig");
 
 pub const Error = error{ OutOfMemory, UnknownStyle, FontLoad, InvalidAttributes };
 
@@ -203,6 +204,7 @@ pub const Engine = struct {
         richGlyphs: ?*const fn (ptr: *anyopaque, id: LayoutId) []const RichGlyph = null,
         lines: ?*const fn (ptr: *anyopaque, id: LayoutId) []const Line = null,
         linkCells: ?*const fn (ptr: *anyopaque, id: LayoutId) []const LinkCell = null,
+        caretStops: ?*const fn (ptr: *anyopaque, req: *const Request, out: []caret.Stop) Error![]const caret.Stop = null,
         release: *const fn (ptr: *anyopaque, id: LayoutId) void,
         atlasInfo: *const fn (ptr: *anyopaque, atlas: u16) AtlasInfo,
         /// Uploads produced since the last call, in order. The host applies them before drawing.
@@ -233,6 +235,14 @@ pub const Engine = struct {
     pub fn linkCells(e: Engine, id: LayoutId) []const LinkCell {
         const get = e.vtable.linkCells orelse return &.{};
         return get(e.ptr, id);
+    }
+    /// Caret stops of a plain-text request, laid out exactly as `layout` would, written to `out` without a retained layout.
+    /// Ordered by byte offset with at most one stop per offset; `out` needs `req.text.len + 1` entries or this returns
+    /// `error.OutOfMemory`. Rich text, `shrink` and `max_lines` give `error.InvalidAttributes`, as does an engine
+    /// without caret support. Resolve points and rectangles with the functions in `caret`.
+    pub fn caretStops(e: Engine, req: *const Request, out: []caret.Stop) Error![]const caret.Stop {
+        const get = e.vtable.caretStops orelse return error.InvalidAttributes;
+        return get(e.ptr, req, out);
     }
     pub fn release(e: Engine, id: LayoutId) void {
         e.vtable.release(e.ptr, id);

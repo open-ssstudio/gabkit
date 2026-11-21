@@ -86,6 +86,8 @@ vendor or fork GabKit code into a game.
   text symbols render through the bundled font or OS fallback.
 - **Rich text** (U3b, see `ui-stack.md`): strict TMP-style tags, `\<` and `\{` escape a literal `<` or `{`;
   translated strings are validated against the source string's tags at bake and localization import.
+- **Text input** is `gk_ui_controls.TextInput` (editing model, IME preedit, caret blink, password mask) bound to authored
+  text, caret and highlight nodes; the host forwards key, text and editing events and places the IME with `caretRect`.
 - Motion: state transitions come from GabKit UI states; game motion drives the paint transform from `ui_policy.tween`.
   Never build on Gum's `InterpolateBetween`, Tweener or `.ganx`.
 
