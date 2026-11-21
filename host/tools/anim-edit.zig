@@ -179,7 +179,7 @@ fn windowLoop(device: gpu.Device, window: *sdl.SDL_Window, ed: *Editor) !void {
         ed.ui();
         ed.endFrame();
         try ed.renderPreview();
-        try ed.renderThumbs();
+        ed.renderThumbs();
 
         const cmd = sdl.SDL_AcquireGPUCommandBuffer(device.handle) orelse return error.GpuCommand;
         var swapchain: ?*sdl.SDL_GPUTexture = null;
@@ -244,7 +244,7 @@ fn runShot(init: std.process.Init, args: Args, path: [:0]const u8) !void {
         ed.ui();
         ed.endFrame();
         try ed.renderPreview();
-        try ed.renderThumbs();
+        ed.renderThumbs();
         const cmd = sdl.SDL_AcquireGPUCommandBuffer(device.handle) orelse return error.GpuCommand;
         try im.render(cmd, target.texture, im.v4(0.07, 0.07, 0.08, 1));
         if (!sdl.SDL_SubmitGPUCommandBuffer(cmd)) return error.GpuSubmit;
@@ -303,7 +303,7 @@ fn runCheck(init: std.process.Init, args: Args) !void {
     const first_bake_ms = ed.bake_ms;
     const regions = ed.baked.?.set.regions.len;
     const bakes = ed.bakes;
-    try ed.renderThumbs();
+    ed.renderThumbs();
     try require(ed.thumbs != null and ed.thumb_renders == 1 and !ed.thumbs_dirty, "the thumbnail atlas renders after the initial bake");
 
     // Playback uses the real player: the playhead moves and stays inside the clip.
@@ -337,8 +337,8 @@ fn runCheck(init: std.process.Init, args: Args) !void {
     try require(@abs(region.pivot_x - expect[0]) < 1e-3 and @abs(region.pivot_y - expect[1]) < 1e-3, "pivot edit rebakes");
     // The thumbnails follow every bake, and only a bake.
     const renders = ed.thumb_renders;
-    try ed.renderThumbs();
-    try ed.renderThumbs();
+    ed.renderThumbs();
+    ed.renderThumbs();
     try require(ed.thumbs != null and ed.thumb_renders == renders + 1, "a rebake re-renders the thumbnails once");
 
     // An event edit fires when the player enters its frame.
@@ -406,14 +406,14 @@ fn runCheck(init: std.process.Init, args: Args) !void {
 
     // A failing bake keeps the last good set on screen and reports the reason.
     const good = ed.bakes;
-    try ed.renderThumbs();
+    ed.renderThumbs();
     const kept = ed.thumb_renders;
     expect_errors = true;
     _ = try ed.model.setClipFrames(ed.clip, &.{"no_such_frame_*"}, null);
     ed.endFrame();
     expect_errors = false;
     try require(ed.bakes == good and ed.baked != null and ed.status_error, "a failed bake keeps the last good set");
-    try ed.renderThumbs();
+    ed.renderThumbs();
     try require(ed.thumbs != null and ed.thumb_renders == kept, "a failed bake keeps the old thumbnails");
     // An orphan pivot override blocks the bake until removed.
     ed.reloadFromDisk();

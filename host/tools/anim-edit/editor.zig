@@ -49,6 +49,8 @@ const Thumbs = struct {
     cell: u32,
     cols: u32,
     count: usize,
+    /// `Editor.bakes` when drawn: a Save that rebakes mid-UI must not pair new region indices with old cells.
+    bake: u64,
 };
 const ThumbCell = struct { ref: c.ImTextureRef_c, uv0: im.Vec2, uv1: im.Vec2 };
 
@@ -598,7 +600,12 @@ pub const Editor = struct {
     /// After a bake, draws every region once into a fresh thumbnail atlas, like `renderPreview` draws a frame:
     /// one instanced sprite layer per filter (point at integer zoom from 2x, linear exact fit below), each region fitted into its cell
     /// with its untrimmed source rectangle centred. Too many regions for 24 px cells in 4096 x 4096: no atlas.
-    pub fn renderThumbs(e: *Editor) !void {
+    pub fn renderThumbs(e: *Editor) void {
+        // Thumbnails are optional: a failure (say, no memory for the atlas) is a status message, not a crash.
+        e.drawThumbs() catch |err| e.setFailure("thumbnails", err);
+    }
+
+    fn drawThumbs(e: *Editor) !void {
         if (!e.thumbs_dirty) return;
         e.thumbs_dirty = false;
         e.releaseOldThumbs();
@@ -655,13 +662,13 @@ pub const Editor = struct {
             n += 1;
         }
         _ = try e.drawer.render(atlas, .{ .layers = layers[0..n], .clear = .{ .r = 0, .g = 0, .b = 0, .a = 0 } });
-        e.thumbs = .{ .atlas = atlas, .cell = cell, .cols = cols, .count = regions.len };
+        e.thumbs = .{ .atlas = atlas, .cell = cell, .cols = cols, .count = regions.len, .bake = e.bakes };
         e.thumb_renders += 1;
     }
 
     fn thumbCell(e: *const Editor, region: usize) ?ThumbCell {
         const t = e.thumbs orelse return null;
-        if (region >= t.count) return null;
+        if (region >= t.count or t.bake != e.bakes) return null;
         const rows = (t.count + t.cols - 1) / t.cols;
         const w: f32 = @floatFromInt(t.cols);
         const h: f32 = @floatFromInt(rows);
@@ -686,12 +693,15 @@ pub const Editor = struct {
         return true;
     }
 
-    /// The baked region of PNG `name`; regions and sources share the index.
+    /// The baked region of PNG `name`; regions and sources share the index. Sources are sorted by name
+    /// (`import.loadPngs`, the same order as `scan`), so this is a binary search, run per file per frame.
     fn regionOfFile(b: model.Baked, name: []const u8) ?usize {
-        for (b.result.sources[0..@min(b.result.sources.len, b.set.regions.len)], 0..) |s, i| {
-            if (std.mem.eql(u8, s.name, name)) return i;
-        }
-        return null;
+        const sources = b.result.sources[0..@min(b.result.sources.len, b.set.regions.len)];
+        return std.sort.binarySearch(std.meta.Elem(@TypeOf(sources)), sources, name, struct {
+            fn order(target: []const u8, source: std.meta.Elem(@TypeOf(sources))) std.math.Order {
+                return std.mem.order(u8, target, source.name);
+            }
+        }.order);
     }
 
     // Save
@@ -1113,7 +1123,7 @@ pub const Editor = struct {
                 }
                 c.igEndGroup();
                 if (region) |r| if (c.igIsItemHovered(0) and e.thumbCell(r) != null and c.igBeginTooltip()) {
-                    _ = e.thumbItem(r, @floatFromInt(thumb_cell));
+                    _ = e.thumbItem(r, @floatFromInt(e.thumbs.?.cell));
                     im.text("{d} x {d}", .{ b.?.result.sources[r].source_w, b.?.result.sources[r].source_h });
                     c.igEndTooltip();
                 };
