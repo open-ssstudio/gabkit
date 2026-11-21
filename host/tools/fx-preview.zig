@@ -1,10 +1,13 @@
 //! Particle effect preview: plays a `.zon` effect at the centre of a dark window (click to play it at the cursor),
 //! with optional hot reload, a screenshot mode and a headless check.
 //!
-//!   zig build fx-preview -- <effect.zon> [--sprites <baked set prefix>] [--watch] [--shot out.png] [--seconds S] [--check]
+//!   zig build fx-preview -- <effect.zon> [--sprites <baked set prefix>] [--watch] [--shot out.png] [--seconds S] [--check] [--world]
 //!
 //! Without `--sprites` the effect draws with the built-in `fx` set (see tools/fx-gen.zig). A baked set prefix names
 //! `<prefix>.gkss` and `<prefix>-0.png`, `<prefix>-1.png`, ... as `zig build sprite-bake` writes them.
+//!
+//! Particles draw through the instanced particle layer (one draw per blend); `--world` draws them as per-particle
+//! `gpu.World` quads instead, for comparison.
 const std = @import("std");
 const host = @import("gk_host");
 const gpu = host.gpu;
@@ -29,7 +32,7 @@ const bg: ui.draw.Color = .{ .r = 10, .g = 14, .b = 24, .a = 255 };
 const centre: [2]f32 = .{ @as(f32, width) / 2, @as(f32, height) / 2 };
 const max_particles = 4096;
 const max_emitters = 256;
-const usage = "usage: zig build fx-preview -- <effect.zon> [--sprites <baked set prefix>] [--watch] [--shot out.png] [--seconds S] [--check]\n";
+const usage = "usage: zig build fx-preview -- <effect.zon> [--sprites <baked set prefix>] [--watch] [--shot out.png] [--seconds S] [--check] [--world]\n";
 
 const Options = struct {
     path: []const u8,
@@ -38,6 +41,7 @@ const Options = struct {
     shot: ?[]const u8 = null,
     seconds: f32 = 0.4,
     check: bool = false,
+    world: bool = false,
 
     fn parse(args: []const [:0]const u8) !Options {
         var o: Options = .{ .path = "" };
@@ -48,6 +52,8 @@ const Options = struct {
                 o.watch = true;
             } else if (std.mem.eql(u8, arg, "--check")) {
                 o.check = true;
+            } else if (std.mem.eql(u8, arg, "--world")) {
+                o.world = true;
             } else if (std.mem.eql(u8, arg, "--sprites") or std.mem.eql(u8, arg, "--shot") or std.mem.eql(u8, arg, "--seconds")) {
                 i += 1;
                 if (i >= args.len) return error.InvalidArguments;
@@ -162,51 +168,73 @@ const Sim = struct {
 const Gfx = struct {
     a: std.mem.Allocator,
     drawer: gpu.Drawer,
-    texture: gpu.Texture,
+    sheet: gpu.SpriteSheet,
     instances: []particles.Instance,
     world: []gpu.World,
+    particle_records: []gpu.ParticleInstance,
+    layers: [host.particles.layer_blends.len]gpu.Layer = undefined,
+    use_world: bool,
+    /// CPU time of the last `frameLayers` call: draining the system and filling the draw records.
+    fill_ns: u64 = 0,
     profile: gpu.Profile = .{ .clock = common.cpuTime },
     diag: host.particles.Diag = .{},
     warned: bool = false,
 
-    fn init(a: std.mem.Allocator, device: gpu.Device, sprites: Sprites) !Gfx {
-        var g: Gfx = .{ .a = a, .drawer = try gpu.Drawer.init(a, device, .{ .linear = true }), .texture = undefined, .instances = &.{}, .world = &.{} };
+    fn init(a: std.mem.Allocator, device: gpu.Device, sprites: Sprites, use_world: bool) !Gfx {
+        var g: Gfx = .{
+            .a = a,
+            .drawer = try gpu.Drawer.init(a, device, .{ .linear = true }),
+            .sheet = undefined,
+            .instances = &.{},
+            .world = &.{},
+            .particle_records = &.{},
+            .use_world = use_world,
+        };
         errdefer g.drawer.deinit();
-        g.texture = try g.drawer.loadSpriteSet(sprites.set, sprites.pages, .{});
-        errdefer g.drawer.releaseTexture(g.texture);
+        g.sheet = try g.drawer.loadSpriteSheet(sprites.set, sprites.pages, .{});
+        errdefer g.drawer.releaseSpriteSheet(g.sheet);
         g.instances = try a.alloc(particles.Instance, max_particles);
         errdefer a.free(g.instances);
-        g.world = try a.alloc(gpu.World, max_particles);
+        g.world = try a.alloc(gpu.World, if (use_world) max_particles else 0);
+        errdefer a.free(g.world);
+        g.particle_records = try a.alloc(gpu.ParticleInstance, if (use_world) 0 else max_particles);
         return g;
     }
 
     fn deinit(g: *Gfx) void {
+        g.a.free(g.particle_records);
         g.a.free(g.world);
         g.a.free(g.instances);
-        g.drawer.releaseTexture(g.texture);
+        g.drawer.releaseSpriteSheet(g.sheet);
         g.drawer.deinit();
     }
 
-    fn layer(g: *Gfx, sim: *Sim) gpu.Layer {
+    /// The layers for this frame: one world layer, or one particle layer per blend that has particles.
+    fn frameLayers(g: *Gfx, sim: *Sim) []const gpu.Layer {
+        const t0 = common.cpuTime();
         const n = sim.sys.emit(g.instances);
-        const w = host.particles.world(g.world, g.instances[0..n], sim.sprites.set, g.texture, .{ .diag = &g.diag });
+        const view: host.particles.View = .{ .diag = &g.diag };
+        const used: []const gpu.Layer = if (g.use_world) used: {
+            const w = host.particles.world(g.world, g.instances[0..n], sim.sprites.set, g.sheet.texture, view);
+            g.layers[0] = .{ .world = g.world[0..w] };
+            break :used g.layers[0..1];
+        } else host.particles.particleLayers(&g.layers, g.particle_records, g.instances[0..n], sim.sprites.set, g.sheet, view);
+        g.fill_ns = common.cpuTime() - t0;
         if (g.diag.unknown_regions != 0 and !g.warned) {
             g.warned = true;
-            std.debug.print("warning: the effect names a sprite region the set does not have; drawing solid squares\n", .{});
+            std.debug.print("warning: the effect names a sprite region the set does not have; {s}\n", .{if (g.use_world) "drawing solid squares" else "skipping those particles"});
         }
-        return .{ .world = g.world[0..w] };
+        return used;
     }
 
     fn renderOffscreen(g: *Gfx, sim: *Sim, target: gpu.Offscreen) !gpu.Stats {
-        const layers = [_]gpu.Layer{g.layer(sim)};
-        const stats = try g.drawer.render(target, .{ .layers = &layers, .clear = bg, .profile = &g.profile });
+        const stats = try g.drawer.render(target, .{ .layers = g.frameLayers(sim), .clear = bg, .profile = &g.profile });
         try g.drawer.wait();
         return stats;
     }
 
     fn renderWindow(g: *Gfx, sim: *Sim, ctx: *host.app.Context) !gpu.Stats {
-        const layers = [_]gpu.Layer{g.layer(sim)};
-        return g.drawer.present(ctx.window, .{ .layers = &layers, .clear = bg });
+        return g.drawer.present(ctx.window, .{ .layers = g.frameLayers(sim), .clear = bg });
     }
 };
 
@@ -224,7 +252,7 @@ fn runShot(init: std.process.Init, o: Options, path: []const u8) !void {
     defer target.deinit();
     var sim = try Sim.init(init.gpa, init.io, o);
     defer sim.deinit();
-    var gfx = try Gfx.init(init.gpa, device, sim.sprites);
+    var gfx = try Gfx.init(init.gpa, device, sim.sprites, o.world);
     defer gfx.deinit();
     sim.centre_handle = sim.playAt(centre);
     const steps: usize = @intFromFloat(@round(o.seconds / dt));
@@ -237,9 +265,13 @@ fn runShot(init: std.process.Init, o: Options, path: []const u8) !void {
     std.debug.print("{s}: {d} particles alive after {d:.2} s, wrote {s}\n", .{ o.path, sim.sys.count(), o.seconds, path });
 }
 
-fn median(samples: []u64) f64 {
+fn medianRaw(samples: []u64) u64 {
     std.mem.sort(u64, samples, {}, std.sort.asc(u64));
-    return @as(f64, @floatFromInt(samples[(samples.len - 1) / 2])) / 1e6;
+    return samples[(samples.len - 1) / 2];
+}
+
+fn median(samples: []u64) f64 {
+    return @as(f64, @floatFromInt(medianRaw(samples))) / 1e6;
 }
 
 fn runCheck(init: std.process.Init, o: Options) !void {
@@ -253,7 +285,7 @@ fn runCheck(init: std.process.Init, o: Options) !void {
     defer if (target) |*t| t.deinit();
     var sim = try Sim.init(a, init.io, o);
     defer sim.deinit();
-    var gfx: ?Gfx = if (device) |dev| try Gfx.init(a, dev, sim.sprites) else null;
+    var gfx: ?Gfx = if (device) |dev| try Gfx.init(a, dev, sim.sprites, o.world) else null;
     defer if (gfx) |*g| g.deinit();
     var scratch: [max_particles]particles.Instance = undefined;
 
@@ -268,10 +300,13 @@ fn runCheck(init: std.process.Init, o: Options) !void {
     const baseline = counter.allocated_bytes;
     const calls = counter.alloc_index;
     var step_ns: [300]u64 = undefined;
+    var fill_ns: [300]u64 = undefined;
+    var prepare_ns: [300]u64 = undefined;
+    var upload: [300]u64 = undefined;
     var peak: usize = 0;
     var instances_peak: usize = 0;
     var draws: usize = 0;
-    for (&step_ns) |*ns| {
+    for (&step_ns, &fill_ns, &prepare_ns, &upload) |*ns, *fill, *prepare, *bytes| {
         const t0 = common.cpuTime();
         sim.sys.step(dt);
         ns.* = common.cpuTime() - t0;
@@ -281,16 +316,37 @@ fn runCheck(init: std.process.Init, o: Options) !void {
             const stats = try g.renderOffscreen(&sim, target.?);
             draws = @max(draws, stats.draws);
             instances_peak = @max(instances_peak, stats.quads);
+            fill.* = g.fill_ns;
+            prepare.* = g.profile.times.prepare + g.profile.times.staging;
+            bytes.* = stats.vertex_upload_bytes + stats.paint_upload_bytes + stats.instance_upload_bytes + stats.particle_upload_bytes;
         } else {
             instances_peak = @max(instances_peak, sim.sys.emit(&scratch));
+            fill.* = 0;
+            prepare.* = 0;
+            bytes.* = 0;
         }
     }
     const allocated = counter.allocated_bytes - baseline;
     const alloc_calls = counter.alloc_index - calls;
     const s = sim.sys.stats;
     std.debug.print(
-        "fx-preview check {s}: 300 warm frames, {d} particles peak, {d} emitted, {d} dropped, {d} drawn peak, {d} draws max, {d:.4} ms step median, {d} allocation bytes in {d} calls{s}\n",
-        .{ std.fs.path.basename(o.path), peak, s.spawned, s.dropped, instances_peak, draws, median(&step_ns), allocated, alloc_calls, if (gfx != null) "" else " (no GPU: simulation only)" },
+        "fx-preview check {s} ({s}): 300 warm frames, {d} particles peak, {d} emitted, {d} dropped, {d} drawn peak, {d} draws max, {d:.4} ms step median, {d:.4} ms fill median, {d:.4} ms prepare median, {d} upload bytes/frame median, {d} allocation bytes in {d} calls{s}\n",
+        .{
+            std.fs.path.basename(o.path),
+            if (o.world) "world" else "particle layer",
+            peak,
+            s.spawned,
+            s.dropped,
+            instances_peak,
+            draws,
+            median(&step_ns),
+            median(&fill_ns),
+            median(&prepare_ns),
+            medianRaw(&upload),
+            allocated,
+            alloc_calls,
+            if (gfx != null) "" else " (no GPU: simulation only)",
+        },
     );
     if (allocated != 0 or alloc_calls != 0) return error.FrameAllocated;
     if (s.spawned == 0) return error.NothingEmitted;
@@ -308,7 +364,7 @@ const Window = struct {
     pub fn init(w: *Window, ctx: *host.app.Context, _: [][*c]u8) !void {
         w.sim = try Sim.init(window_init.gpa, window_init.io, window_opts);
         errdefer w.sim.deinit();
-        w.gfx = try Gfx.init(window_init.gpa, ctx.device, w.sim.sprites);
+        w.gfx = try Gfx.init(window_init.gpa, ctx.device, w.sim.sprites, window_opts.world);
     }
 
     pub fn event(w: *Window, ctx: *host.app.Context, e: host.app.Event) !void {

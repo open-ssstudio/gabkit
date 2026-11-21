@@ -232,7 +232,7 @@ pub fn build(b: *std.Build) void {
     fx_run.addPassthruArgs();
     fx_run.stdio = .inherit;
     fx_run.setCwd(b.path(".."));
-    b.step("fx-preview", "Preview a particle effect: fx-preview -- <effect.zon> [--sprites P] [--watch] [--shot out.png] [--seconds S] [--check]").dependOn(&fx_run.step);
+    b.step("fx-preview", "Preview a particle effect: fx-preview -- <effect.zon> [--sprites P] [--watch] [--shot out.png] [--seconds S] [--check] [--world]").dependOn(&fx_run.step);
     const debug_gabkit = b.dependency("gabkit", .{ .target = target, .optimize = .debug });
     for ([_][]const u8{ "hit_spark", "coin_burst", "dust_puff", "heal_glow", "level_up", "stress" }) |name| {
         const fx_check = b.addRunArtifact(addFxPreview(b, debug, debug_gabkit, fx_set));
