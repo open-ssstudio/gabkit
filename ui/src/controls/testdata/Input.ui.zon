@@ -38,6 +38,31 @@
                     },
                 },
             },
+            .{
+                .name = "Centered",
+                .size = .{ .w = 200, .h = 30 },
+                .offset = .{ 10, 80 },
+                .padding = .{ 6, 2 },
+                .text = .{ .style = "body", .wrap = .none, .halign = .center, .valign = .center },
+            },
+            .{
+                .name = "Wrapped",
+                .size = .{ .w = 200, .h = 30 },
+                .visible = false,
+                .text = .{ .style = "body" },
+            },
+            .{
+                .name = "Shrunk",
+                .size = .{ .w = 200, .h = 30 },
+                .visible = false,
+                .text = .{ .style = "body", .wrap = .none, .shrink = .{} },
+            },
+            .{
+                .name = "Limited",
+                .size = .{ .w = 200, .h = 30 },
+                .visible = false,
+                .text = .{ .style = "body", .wrap = .none, .max_lines = 1 },
+            },
         },
     },
 }

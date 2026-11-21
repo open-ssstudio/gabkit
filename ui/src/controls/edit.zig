@@ -1,5 +1,5 @@
 //! Single-line text editing model: a fixed UTF-8 buffer with a caret, a selection and an IME preedit.
-//! No allocation, no SDL and no UI tree. Offsets are bytes on grapheme boundaries (unicode.zig).
+//! Line breaks never enter the text. No allocation, no SDL and no UI tree. Offsets are bytes on grapheme boundaries (unicode.zig).
 
 const std = @import("std");
 const uni = @import("unicode.zig");
@@ -73,7 +73,8 @@ pub const Editor = struct {
         return e.count;
     }
 
-    /// Replace everything with `bytes`, cut at the capacity and the codepoint limit. The filter is not applied.
+    /// Replace everything with `bytes`, cut at the capacity and the codepoint limit. The filter is not applied, but
+    /// line breaks are dropped (the editor is single-line). `bytes` may be the editor's own text.
     /// The caret moves to the end and the selection and preedit clear. Returns whether the text changed.
     pub fn setText(e: *Editor, bytes: []const u8) bool {
         if (!std.unicode.utf8ValidateSlice(bytes)) return false;
@@ -82,13 +83,30 @@ pub const Editor = struct {
         var i: usize = 0;
         while (i < bytes.len and cps < e.max_codepoints) {
             const len = std.unicode.utf8ByteSequenceLength(bytes[i]) catch unreachable;
+            const cp = std.unicode.utf8Decode(bytes[i..][0..len]) catch unreachable;
+            if (isLineBreak(cp)) {
+                i += len;
+                continue;
+            }
             if (n + len > e.buf.len) break;
             n += len;
             i += len;
             cps += 1;
         }
-        const changed = !std.mem.eql(u8, e.text(), bytes[0..n]);
-        @memmove(e.buf[0..n], bytes[0..n]);
+        const scanned = i;
+        var changed = n != e.len;
+        n = 0;
+        i = 0;
+        while (i < scanned) {
+            const len = std.unicode.utf8ByteSequenceLength(bytes[i]) catch unreachable;
+            const cp = std.unicode.utf8Decode(bytes[i..][0..len]) catch unreachable;
+            if (!isLineBreak(cp)) {
+                if (n < e.len and !std.mem.eql(u8, e.buf[n..][0..len], bytes[i..][0..len])) changed = true;
+                @memmove(e.buf[n..][0..len], bytes[i..][0..len]);
+                n += len;
+            }
+            i += len;
+        }
         e.len = n;
         e.count = cps;
         e.caret = n;
@@ -114,7 +132,7 @@ pub const Editor = struct {
         _ = e.accept(bytes, room_bytes, room_cps, e.buf[sel.start..][0..taken.bytes]);
         e.count = e.count - sel_cps + taken.cps;
         e.len = e.len - (sel.end - sel.start) + taken.bytes;
-        e.caret = sel.start + taken.bytes;
+        e.caret = uni.floor(e.text(), sel.start + taken.bytes);
         e.anchor = e.caret;
         return true;
     }
@@ -128,7 +146,9 @@ pub const Editor = struct {
             const len = std.unicode.utf8ByteSequenceLength(bytes[i]) catch unreachable;
             const cp = std.unicode.utf8Decode(bytes[i..][0..len]) catch unreachable;
             i += len;
+            if (isLineBreak(cp)) continue;
             const mapped = if (e.filter) |f| f.map(f.ctx, cp) orelse continue else cp;
+            if (isLineBreak(mapped) or !std.unicode.utf8ValidCodepoint(mapped)) continue;
             const size = std.unicode.utf8CodepointSequenceLength(mapped) catch continue;
             if (n + size > room_bytes) break;
             if (dest) |out| _ = std.unicode.utf8Encode(mapped, out[n..][0..size]) catch unreachable;
@@ -280,6 +300,14 @@ pub const Editor = struct {
         }
     };
 };
+
+/// The editor is single-line: CR, LF, VT, FF, NEL, LS and PS never enter the text.
+fn isLineBreak(cp: u21) bool {
+    return switch (cp) {
+        '\n', '\r', 0x0b, 0x0c, 0x85, 0x2028, 0x2029 => true,
+        else => false,
+    };
+}
 
 fn countCodepoints(bytes: []const u8) usize {
     var n: usize = 0;
@@ -450,4 +478,46 @@ test "password view masks each grapheme and maps selection and caret" {
     try testing.expectEqual(@as(usize, 12), v.caret);
     var tiny: [4]u8 = undefined;
     try testing.expectError(error.NoSpace, e.view(&tiny, 0x2022));
+}
+
+fn surrogates(_: ?*anyopaque, cp: u21) ?u21 {
+    return switch (cp) {
+        'S' => 0xd800,
+        'H' => 0x110000,
+        'L' => '\n',
+        else => cp,
+    };
+}
+
+test "a single-line editor drops line breaks and filter results that are not codepoints" {
+    var buf: [32]u8 = undefined;
+    var pre: [8]u8 = undefined;
+    var e: Editor = .init(&buf, &pre, .{});
+    try testing.expect(e.insert("a\nb\r\nc\u{b}\u{c}\u{85}\u{2028}\u{2029}d"));
+    try testing.expectEqualStrings("abcd", e.text());
+    try testing.expectEqual(@as(usize, 4), e.codepoints());
+    try testing.expect(!e.insert("\n\r"));
+    try testing.expect(e.setText("x\ny\u{2028}z"));
+    try testing.expectEqualStrings("xyz", e.text());
+    try testing.expect(!e.setText("xy\nz"));
+    try testing.expectEqual(@as(usize, 3), e.caret);
+    try testing.expect(!e.setText(e.text()));
+    try testing.expect(e.setText("\n"));
+    try testing.expectEqualStrings("", e.text());
+
+    var bad: Editor = .init(&buf, &pre, .{ .filter = .{ .map = surrogates } });
+    try testing.expect(bad.insert("aSbHcL"));
+    try testing.expectEqualStrings("abc", bad.text());
+    try testing.expect(!bad.insert("SH"));
+}
+
+test "an insert before a combining mark keeps the caret on a grapheme boundary" {
+    var buf: [16]u8 = undefined;
+    var pre: [8]u8 = undefined;
+    var e: Editor = .init(&buf, &pre, .{});
+    try testing.expect(e.setText("\u{301}x"));
+    e.home(false);
+    try testing.expect(e.insert("e"));
+    try testing.expectEqualStrings("e\u{301}x", e.text());
+    try testing.expectEqual(@as(usize, 0), e.caret);
 }

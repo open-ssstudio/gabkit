@@ -1210,3 +1210,17 @@ test "caret right-to-left stops report ascending bytes with falling x" {
     try t.expectEqual(text.api.Rect{ .x = 8, .y = 0, .w = 8, .h = 10 }, out[0]);
     try t.expectEqual(@as(usize, 1), text.api.caret.indexAt(&stops, 15, 1));
 }
+
+test "caret stops at the reserved bound allocate nothing on first use" {
+    var counting = t.FailingAllocator.init(t.allocator, .{});
+    var engine = try text.Engine.init(counting.allocator(), t.io, .{ .font_root = test_font_root, .default_fonts = raw_fonts });
+    defer engine.deinit();
+    const style = try engine.addStyle(.{ .name = "body", .size = 24, .fonts = raw_fonts });
+    try engine.reserveText(.{ .max_text_bytes = 64, .max_glyphs = 64, .layouts = 1, .atlas_entries = 64 });
+    try t.expectEqual(0, try engine.prewarmAt(style, &.{"ab"}, .{}));
+    var buffer: [65]text.api.caret.Stop = undefined;
+    const before = counting.allocated_bytes;
+    const stops = try stopsOf(&engine, &buffer, .{ .style = style, .text = "Tiếng Việt office 日本語 ab  ", .max_width = null });
+    try t.expect(stops.len > 20);
+    try t.expectEqual(before, counting.allocated_bytes);
+}

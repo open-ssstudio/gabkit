@@ -425,12 +425,19 @@ One engine for all text, every script, English included. The U3 [text implementa
   grapheme boundaries, grapheme backspace and delete, word, home and end motion, select-all, programmatic `setText`
   and an IME preedit that is shown inline without being committed. Its grapheme and word rules are a compact
   approximation of UAX #29 (common combining blocks, joiners, flags, Hangul); the engine's caret stops decide where
-  the caret draws. `TextInput` binds one text node plus optional caret, selection, preedit-underline and placeholder
-  nodes. The host maps keys to `key(Key, Mods)` and SDL text and editing events to `insertText` and `editing`, tells
-  it about focus with `setFocus` and `tap(x, y)`, calls `step(dt)` every frame, polls `changed`, `submitted` and
-  `canceled`, and passes `caretRect()` (device pixels) to `Context.startText`. Caret blink is deterministic in
-  `step`; a mask codepoint turns it into a password field. It allocates only in `init`. The value node must be one
-  line (`wrap = .none`, no `shrink`) and the nodes share its parent; multi-line editing is not built.
+  the caret draws. `TextInput` binds one text node plus optional caret, selection, preedit-underline and placeholder nodes.
+  The host maps keys to `key(Key, Mods)` and SDL text and editing events to `insertText` and `editing` (SDL's
+  editing start is read as codepoints, as on the desktop backends; Android is unverified), tells it about focus
+  with `setFocus` and `tap(x, y)`, calls `step(dt)` every frame, polls `changed`, `submitted` and `canceled`, and
+  passes `caretRect()` to the IME. `tap` takes drawable pixels like `Screen.hitTest` and inverts the paint
+  transform, so mirrored or rotated fields work. `caretRect` returns drawable pixels including the letterbox
+  margin; SDL's text input area is in window coordinates, so scale by `metrics.window / metrics.pixels` before
+  `startText`. The caret, bars and placeholder may sit anywhere in the tree: the control moves them by the
+  canvas-pixel delta from their laid-out rect, so RTL mirroring works. It notices outside changes (locale, resize,
+  other writes) by tree revision and view. Caret blink is deterministic in `step`; a mask codepoint turns it into
+  a password field. It allocates only in `init`. `init` rejects a value node that wraps, shrinks or limits lines.
+  The editor is single-line: line breaks never enter the text, and Enter submits. The field does not scroll to
+  the caret yet, so text wider than the field overflows it; multi-line editing is not built.
   GabKit.Mono and the `gum/` runtime remain solely for snkrx until its Zig port, then both are removed.
 - **Link taps:** call `Screen.linkAt` with device-pixel coordinates on a tap. It lays out pending
   changes and checks link advance cells, including linked whitespace, on the frontmost node selected

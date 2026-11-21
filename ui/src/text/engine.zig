@@ -362,6 +362,7 @@ pub const Engine = struct {
             try @field(engine, field).ensureTotalCapacityPrecise(engine.a, max_bytes);
         }
         try engine.lines.ensureTotalCapacityPrecise(engine.a, max_bytes + 1);
+        try engine.cp_bytes.ensureTotalCapacityPrecise(engine.a, max_bytes + 1);
         try engine.shaped.ensureTotalCapacityPrecise(engine.a, scratch_glyphs);
         try engine.fonts.reserve(max_styles != null);
         try engine.words.reserve(max_bytes, glyphs_with_ellipsis);

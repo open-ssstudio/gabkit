@@ -40,9 +40,13 @@ const Rig = struct {
     }
 
     fn config(rig: *Rig) controls.text_input.Config {
+        return rig.configFor("Field/Value");
+    }
+
+    fn configFor(rig: *Rig, value: []const u8) controls.text_input.Config {
         return .{
             .screen = &rig.screen,
-            .value = rig.id("Field/Value"),
+            .value = rig.id(value),
             .field = rig.id("Field"),
             .caret = rig.id("Field/Caret"),
             .selection = rig.id("Field/Selection"),
@@ -59,6 +63,17 @@ const Rig = struct {
 
     fn shown(rig: *Rig) []const u8 {
         return rig.screen.runtime.readNode(rig.id("Field/Value")).?.p.text.?.str.literal;
+    }
+
+    fn canvasRect(rig: *Rig, path: []const u8) !ui.draw.Rect {
+        return (try rig.screen.read(rig.id(path))).rect;
+    }
+
+    fn lineHeight(rig: *Rig) !f32 {
+        const api = rig.engine.apiEngine();
+        const layout = try api.layout(&.{ .style = try api.style("body"), .text = "x", .max_width = null });
+        defer api.release(layout.id);
+        return layout.metrics.h;
     }
 
     fn width(rig: *Rig, bytes: []const u8) !f32 {
@@ -227,6 +242,7 @@ test "selection and preedit highlights follow the text and the IME composes inli
     try t.expect(!input.key(.backspace, .{}));
     try input.step(0);
     try t.expectEqualStrings("helloにほ", rig.shown());
+    try t.expectEqual(@as(usize, 8), input.view.caret);
     try t.expectEqualStrings("hello", input.value());
     try t.expect(rig.visible("Field/Underline"));
     try t.expect(input.wantsText());
@@ -288,4 +304,150 @@ test "warm frames of typing allocate nothing" {
         _ = try rig.screen.frame();
     }
     try t.expectEqual(before, counting.allocated_bytes);
+}
+
+test "init rejects value nodes that wrap, shrink or limit lines and a bad blink period" {
+    var rig: Rig = undefined;
+    try rig.init(t.allocator);
+    defer rig.deinit();
+    try t.expectError(error.ValueNodeWraps, TextInput.init(t.allocator, rig.configFor("Wrapped")));
+    try t.expectError(error.ValueNodeShrinks, TextInput.init(t.allocator, rig.configFor("Shrunk")));
+    try t.expectError(error.ValueNodeLimitsLines, TextInput.init(t.allocator, rig.configFor("Limited")));
+    var cfg = rig.config();
+    cfg.blink_half_period = 0;
+    try t.expectError(error.InvalidBlinkPeriod, TextInput.init(t.allocator, cfg));
+    cfg.blink_half_period = std.math.nan(f32);
+    try t.expectError(error.InvalidBlinkPeriod, TextInput.init(t.allocator, cfg));
+}
+
+test "right-to-left layouts mirror the nodes and the caret and bars still land on the text" {
+    var rig: Rig = undefined;
+    try rig.init(t.allocator);
+    defer rig.deinit();
+    rig.screen.setLocale("ar", true, null);
+    var input = try TextInput.init(t.allocator, rig.config());
+    defer input.deinit();
+    input.setFocus(true);
+    // Empty: the start edge of an RTL field is its right edge.
+    try input.step(0);
+    const empty = try input.caretRect();
+    try t.expectApproxEqAbs(@as(f32, 230), empty.x, 0.01);
+    try t.expectApproxEqAbs(empty.x, (try rig.canvasRect("Field/Caret")).x, 0.5);
+    input.insertText("42");
+    try input.step(0);
+    _ = input.key(.home, .{});
+    try input.step(0);
+    const home = try input.caretRect();
+    try t.expectApproxEqAbs(home.x, (try rig.canvasRect("Field/Caret")).x, 0.5);
+    const frame = try rig.screen.frame();
+    const quad = frame.list.commands[rig.screen.commands(rig.id("Field/Value")).?.begin].glyph;
+    try t.expect(@abs(quad.dst.x - home.x) < 4);
+    try t.expect(home.x > 100);
+    _ = input.key(.end, .{});
+    try input.step(0);
+    const end = try input.caretRect();
+    try t.expectApproxEqAbs(try rig.width("42"), end.x - home.x, 0.01);
+    try t.expectApproxEqAbs(end.x, (try rig.canvasRect("Field/Caret")).x, 0.5);
+    _ = input.key(.select_all, .{});
+    try input.step(0);
+    const bar = try rig.canvasRect("Field/Selection");
+    try t.expectApproxEqAbs(home.x, bar.x, 0.5);
+    try t.expectApproxEqAbs(end.x - home.x, bar.w, 0.01);
+    input.editing("に", 0);
+    try input.step(0);
+    const underline = try rig.canvasRect("Field/Underline");
+    try t.expect(underline.w > 5);
+    try t.expectApproxEqAbs(try rig.lineHeight(), underline.y + underline.h - 10, 0.01);
+}
+
+test "empty centered and mirrored fields place the caret where the text will start" {
+    var rig: Rig = undefined;
+    try rig.init(t.allocator);
+    defer rig.deinit();
+    var input = try TextInput.init(t.allocator, rig.configFor("Centered"));
+    defer input.deinit();
+    input.setFocus(true);
+    const line = try rig.lineHeight();
+    const empty = try input.caretRect();
+    try t.expectApproxEqAbs(@as(f32, 10 + 6 + 94), empty.x, 0.01);
+    try t.expectApproxEqAbs(80 + 2 + (26 - line) / 2, empty.y, 0.01);
+    try t.expectApproxEqAbs(line, empty.h, 0.01);
+    try input.step(0);
+    try t.expectApproxEqAbs(empty.x, (try rig.canvasRect("Field/Caret")).x, 0.5);
+    input.insertText("ab");
+    const w = try rig.width("ab");
+    const typed = try input.caretRect();
+    try t.expectApproxEqAbs(16 + (188 + w) / 2, typed.x, 0.01);
+    try t.expectApproxEqAbs(empty.y, typed.y, 0.01);
+}
+
+test "a drawable-pixel rectangle includes the letterbox and tap takes drawable pixels" {
+    var rig: Rig = undefined;
+    try rig.init(t.allocator);
+    defer rig.deinit();
+    // 240x120 canvas on 480x360 pixels: scale 2, vertical margin 60.
+    rig.screen.setCanvas(.{ 480, 360 }, null);
+    var input = try TextInput.init(t.allocator, rig.config());
+    defer input.deinit();
+    input.setFocus(true);
+    const line = try rig.lineHeight();
+    const empty = try input.caretRect();
+    try t.expectApproxEqAbs(@as(f32, 20), empty.x, 0.01);
+    try t.expectApproxEqAbs(@as(f32, 80), empty.y, 0.01);
+    try t.expectApproxEqAbs(line * 2, empty.h, 0.01);
+    try t.expectApproxEqAbs(@as(f32, 2), empty.w, 0.01);
+    input.insertText("hello");
+    const typed = try input.caretRect();
+    try t.expectApproxEqAbs((10 + try rig.width("hello")) * 2, typed.x, 0.01);
+    input.setFocus(false);
+    try t.expect(!try input.tap(5, 5));
+    // Inside the canvas rectangle but not the field, and the letterbox margin.
+    try t.expect(!try input.tap(20, 300));
+    try t.expect(!try input.tap(100, 20));
+    try t.expect(try input.tap((10 + try rig.width("he") + 0.5) * 2, 100));
+    try t.expect(input.key(.backspace, .{}));
+    try t.expectEqualStrings("hllo", input.value());
+}
+
+test "tap inverts the paint transform of mirrored and rotated fields" {
+    const transforms = [_]ui.tree.PaintTransform{ .{ .sx = -1 }, .{ .rotation = 90 }, .{ .sx = 1.5, .sy = 1.5, .dx = 7 } };
+    for (transforms) |transform| {
+        var rig: Rig = undefined;
+        try rig.init(t.allocator);
+        defer rig.deinit();
+        var input = try TextInput.init(t.allocator, rig.config());
+        defer input.deinit();
+        input.setFocus(true);
+        input.insertText("hello");
+        try rig.screen.node(rig.id("Field")).setPaintTransform(transform);
+        _ = input.key(.home, .{});
+        _ = input.key(.right, .{});
+        _ = input.key(.right, .{});
+        const caret_rect = try input.caretRect();
+        input.setFocus(false);
+        try t.expect(try input.tap(caret_rect.x + caret_rect.w / 2, caret_rect.y + caret_rect.h / 2));
+        try t.expect(input.isFocused());
+        try t.expect(input.key(.backspace, .{}));
+        try t.expectEqualStrings("hllo", input.value());
+    }
+}
+
+test "changes made outside the input are noticed on the next step" {
+    var rig: Rig = undefined;
+    try rig.init(t.allocator);
+    defer rig.deinit();
+    var input = try TextInput.init(t.allocator, rig.config());
+    defer input.deinit();
+    input.setFocus(true);
+    input.insertText("ab");
+    try input.step(0);
+    const caret_id = rig.id("Field/Caret");
+    const placed = rig.screen.runtime.readNode(caret_id).?.position_offset;
+    try rig.screen.node(caret_id).setPositionOffset(.{ 99, 99 });
+    try input.step(0);
+    try t.expectEqual(placed, rig.screen.runtime.readNode(caret_id).?.position_offset);
+    // A resize changes the view, not the tree revision.
+    rig.screen.setCanvas(.{ 480, 360 }, null);
+    const rect = try input.caretRect();
+    try t.expectApproxEqAbs((10 + try rig.width("ab")) * 2, rect.x, 0.01);
 }

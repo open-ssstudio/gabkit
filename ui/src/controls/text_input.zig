@@ -1,10 +1,13 @@
 //! Single-line text input bound to authored nodes of a `Screen`.
 //!
-//! The value node shows the text (one line, `wrap = .none`, `halign` and `valign` as authored, no `shrink`, a style the
-//! engine knows). Optional nodes that share the value node's parent, authored at the text origin, follow it: the caret,
-//! a selection highlight and a preedit underline are positioned with `setPositionOffset` and sized with `w`; a
-//! placeholder node is shown while the field is empty and unfocused. The host maps its events onto `key`, `text`,
-//! `editing` and `setFocus`, calls `step` every frame, and reads `caretRect` to place the IME window.
+//! The value node shows the text: one line (`wrap = .none`, no `shrink`, no `max_lines`; `init` checks), `halign` and
+//! `valign` as authored, a style the engine knows. Optional nodes may sit anywhere in the tree: the caret, a
+//! selection highlight and a preedit underline are moved with `setPositionOffset` so their left edge lands on the
+//! text (the offset is the canvas-pixel delta from the node's laid-out rect, so mirrored RTL layouts work) and are
+//! sized with `w`; a placeholder node is shown while the field is empty and unfocused. The host maps its events onto
+//! `key`, `insertText`, `editing` and `setFocus`, calls `step` every frame, and reads `caretRect` to place the IME.
+//!
+//! Not built yet: the field does not scroll to the caret, so text wider than the field overflows it.
 
 const std = @import("std");
 const ui = @import("gk_ui");
@@ -15,7 +18,18 @@ const caret = text.caret;
 const Allocator = std.mem.Allocator;
 const Id = ui.host.Id;
 
-pub const Error = ui.tree.Error || ui.layout.Error || error{ NoEngine, NotText };
+pub const Error = ui.tree.Error || ui.layout.Error || error{
+    NoEngine,
+    NotText,
+    /// The value node must not wrap: author `wrap = .none`.
+    ValueNodeWraps,
+    /// The value node must not shrink: caret positions assume the authored size.
+    ValueNodeShrinks,
+    /// The value node must not limit lines.
+    ValueNodeLimitsLines,
+    /// `blink_half_period` must be a positive, finite number of seconds.
+    InvalidBlinkPeriod,
+};
 
 pub const Key = enum { left, right, home, end, backspace, delete, enter, escape, select_all };
 /// `ctrl` stands for the platform's word-motion modifier (Command on macOS).
@@ -41,7 +55,7 @@ pub const Config = struct {
     mask: ?u21 = null,
     /// Added to the caret and bar positions, in canvas pixels.
     caret_offset: [2]f32 = .{ 0, 0 },
-    /// Seconds the caret stays on, and off.
+    /// Seconds the caret stays on, and off. Must be positive.
     blink_half_period: f32 = 0.5,
 };
 
@@ -60,6 +74,9 @@ pub const TextInput = struct {
     masked: bool,
     focused: bool = false,
     dirty: bool = true,
+    /// The tree revision and view after this input's own writes; a difference means something else changed.
+    seen_revision: u64 = 0,
+    seen_view: ?ui.tree.Tree.View = null,
     blink: f32 = 0,
     caret_visible: ?bool = null,
     changed: bool = false,
@@ -71,7 +88,12 @@ pub const TextInput = struct {
         const rt = &config.screen.runtime;
         const engine = rt.engine orelse return error.NoEngine;
         const node = rt.readNode(config.value) orelse return error.UnknownNode;
-        const style = try engine.style((node.p.text orelse return error.NotText).style);
+        const authored = node.p.text orelse return error.NotText;
+        if (authored.wrap != .none) return error.ValueNodeWraps;
+        if (authored.shrink != null) return error.ValueNodeShrinks;
+        if (authored.max_lines != 0) return error.ValueNodeLimitsLines;
+        if (!(config.blink_half_period > 0) or !std.math.isFinite(config.blink_half_period)) return error.InvalidBlinkPeriod;
+        const style = try engine.style(authored.style);
         const view_len = edit.viewCapacity(config.capacity, config.preedit_capacity, true);
         const storage = try a.alloc(u8, config.capacity + config.preedit_capacity + view_len);
         errdefer a.free(storage);
@@ -105,7 +127,7 @@ pub const TextInput = struct {
         return i.editor.text();
     }
 
-    /// Replace the text (no filter, no `changed` event); the caret moves to the end.
+    /// Replace the text (no filter, no `changed` event, no line breaks); the caret moves to the end.
     pub fn setValue(i: *TextInput, bytes: []const u8) void {
         _ = i.editor.setText(bytes);
         i.touch();
@@ -172,6 +194,7 @@ pub const TextInput = struct {
     }
 
     /// An IME composition update. `start` is the cursor in codepoints, negative when unset; an empty string cancels.
+    /// SDL's TEXT_EDITING start is taken as codepoints, as on the desktop backends; Android is unverified.
     pub fn editing(i: *TextInput, bytes: []const u8, start: i32) void {
         if (!i.focused) return;
         var cursor: usize = bytes.len;
@@ -194,43 +217,52 @@ pub const TextInput = struct {
         return null;
     }
 
-    /// A tap at a canvas point inside the field focuses the input and puts the caret under the point.
-    /// A plain rectangle test: overlapping nodes do not hide the field.
+    /// A tap at a drawable-pixel point (the coordinates `Screen.hitTest` takes) inside the field focuses the input
+    /// and puts the caret under the point. A rectangle test through the field's paint transform, not an occlusion
+    /// test: overlapping nodes do not hide the field.
     pub fn tap(i: *TextInput, x: f32, y: f32) Error!bool {
         const screen = i.cfg.screen;
-        const info = try screen.read(i.cfg.field orelse i.cfg.value);
-        if (!info.visible or x < info.rect.x or y < info.rect.y or x >= info.rect.x + info.rect.w or y >= info.rect.y + info.rect.h)
-            return false;
+        const rt = &screen.runtime;
+        try i.refreshIfStale();
+        const field = rt.slot(i.cfg.field orelse i.cfg.value) orelse return error.UnknownNode;
+        const hit = ui.emit.paintGeometry(rt, field);
+        if (!hit.visible) return false;
+        const local = hit.map.inverse(rt, x, y);
+        const r = rt.nodes[field].rect;
+        if (local[0] < r.x or local[1] < r.y or local[0] >= r.x + r.w or local[1] >= r.y + r.h) return false;
         i.setFocus(true);
         if (i.editor.composing()) return true;
-        try i.refreshIfDirty();
-        const geo = try i.geometry();
-        const index = caret.indexAt(i.stops[0..i.stop_count], (x - geo.origin[0]) / geo.scale[0] - i.lineShift(0), (y - geo.origin[1]) / geo.scale[1]);
-        i.editor.moveTo(i.textOffset(i.stops[index].byte), false);
+        try i.refreshIfStale();
+        const origin = i.textOrigin();
+        const point = ui.emit.paintGeometry(rt, rt.slot(i.cfg.value).?).map.inverse(rt, x, y);
+        const stops = i.stops[0..i.stop_count];
+        const index = caret.indexAt(stops, @as(f32, @floatCast(point[0])) - origin[0] - i.lineShift(0), @as(f32, @floatCast(point[1])) - origin[1]);
+        i.editor.moveTo(i.textOffset(stops[index].byte), false);
         i.touch();
         return true;
     }
 
     /// Advance the blink clock and bring the nodes up to date with the model.
     pub fn step(i: *TextInput, dt: f32) Error!void {
-        try i.refreshIfDirty();
-        const period = 2 * i.cfg.blink_half_period;
-        i.blink = @mod(i.blink + dt, period);
+        try i.refreshIfStale();
+        i.blink = @mod(i.blink + dt, 2 * i.cfg.blink_half_period);
         try i.showCaret();
     }
 
-    /// The insertion point in device pixels, one canvas pixel wide, for `Context.startText(area, 0)`.
+    /// The insertion point as a drawable-pixel rectangle, one canvas pixel wide: the space of `Screen.hitTest`,
+    /// including the letterbox margin. SDL's text input area is in window coordinates, so convert before
+    /// `Context.startText`: multiply by `metrics.window / metrics.pixels` per axis.
     pub fn caretRect(i: *TextInput) Error!text.Rect {
-        try i.refreshIfDirty();
-        const geo = try i.geometry();
-        const local = caret.rectAt(i.stops[0..i.stop_count], caret.indexOfByte(i.stops[0..i.stop_count], i.view.caret));
-        const scale = i.cfg.screen.runtime.scale;
-        return .{
-            .x = (geo.origin[0] + (local.x + i.lineShift(0)) * geo.scale[0]) * scale,
-            .y = (geo.origin[1] + local.y * geo.scale[1]) * scale,
-            .w = scale,
-            .h = local.h * geo.scale[1] * scale,
-        };
+        try i.refreshIfStale();
+        const rt = &i.cfg.screen.runtime;
+        const stops = i.stops[0..i.stop_count];
+        const at = stops[caret.indexOfByte(stops, i.view.caret)];
+        const origin = i.textOrigin();
+        const map = ui.emit.paintGeometry(rt, rt.slot(i.cfg.value).?).map;
+        const c = map.canvasRect(.{ .x = origin[0] + i.lineShift(at.line) + at.x, .y = origin[1] + at.top, .w = 1, .h = at.bottom - at.top });
+        const a = ui.layout.canvasToDevice(rt, .{ c.x, c.y });
+        const b = ui.layout.canvasToDevice(rt, .{ c.x + c.w, c.y + c.h });
+        return .{ .x = a[0], .y = a[1], .w = b[0] - a[0], .h = b[1] - a[1] };
     }
 
     fn touch(i: *TextInput) void {
@@ -253,8 +285,18 @@ pub const TextInput = struct {
         return at;
     }
 
-    fn refreshIfDirty(i: *TextInput) Error!void {
-        if (i.dirty) try i.refresh();
+    fn stale(i: *const TextInput) bool {
+        const screen = i.cfg.screen;
+        return i.dirty or screen.runtime.revision != i.seen_revision or !std.meta.eql(@as(?ui.tree.Tree.View, screen.view), i.seen_view);
+    }
+
+    fn markSeen(i: *TextInput) void {
+        i.seen_revision = i.cfg.screen.runtime.revision;
+        i.seen_view = i.cfg.screen.view;
+    }
+
+    fn refreshIfStale(i: *TextInput) Error!void {
+        if (i.stale()) try i.refresh();
     }
 
     fn request(i: *const TextInput, bytes: []const u8) text.Request {
@@ -273,21 +315,26 @@ pub const TextInput = struct {
         };
     }
 
-    const Geometry = struct {
-        /// Canvas position of the layout origin and canvas pixels per layout pixel.
-        origin: [2]f32,
-        scale: [2]f32,
-    };
-
-    fn geometry(i: *const TextInput) Error!Geometry {
-        const screen = i.cfg.screen;
-        const info = try screen.read(i.cfg.value);
-        const n = screen.runtime.readNode(i.cfg.value).?;
-        const sx = if (n.rect.w > 0) info.rect.w / n.rect.w else 1;
-        const sy = if (n.rect.h > 0) info.rect.h / n.rect.h else 1;
-        const block_x = if (n.text_block) |block| block.x - n.rect.x else 0;
-        const block_y = if (n.text_block) |block| block.y - n.rect.y else 0;
-        return .{ .origin = .{ info.rect.x + block_x * sx, info.rect.y + block_y * sy }, .scale = .{ sx, sy } };
+    /// Layout-space origin of the text block. Without text the runtime places no block, so this repeats its rules.
+    fn textOrigin(i: *const TextInput) [2]f32 {
+        const rt = &i.cfg.screen.runtime;
+        const n = rt.readNode(i.cfg.value).?;
+        if (n.text_block) |block| return .{ block.x, block.y };
+        const authored = n.p.text.?;
+        const pad = n.p.padding;
+        const width = @max(0, n.rect.w - 2 * pad[0]);
+        const height = @max(0, n.rect.h - 2 * pad[1]);
+        const line = if (i.stop_count != 0) i.stops[0].bottom - i.stops[0].top else 0;
+        const direction = rt.view.?.textDirection() orelse .ltr;
+        const spare = height - line;
+        return .{
+            n.rect.x + pad[0] + text.lineInset(width, direction, authored.halign),
+            n.rect.y + pad[1] + switch (authored.valign) {
+                .start => 0,
+                .center => spare / 2,
+                .end => spare,
+            },
+        };
     }
 
     // The runtime shifts a line by its alignment after layout; stops are before that shift.
@@ -299,39 +346,50 @@ pub const TextInput = struct {
         return block.line_alignment.offset(lines[@min(line, lines.len - 1)]);
     }
 
+    // Move `node` so its left edge lands at layout-space x, top at y. Needs current layout.
+    fn place(i: *TextInput, node: Id, x: f32, y: f32) Error!void {
+        const rect = i.cfg.screen.runtime.readNode(node).?.rect;
+        try i.cfg.screen.node(node).setPositionOffset(.{ x - rect.x, y - rect.y });
+    }
+
     fn refresh(i: *TextInput) Error!void {
         i.dirty = false;
         const screen = i.cfg.screen;
+        const authored = screen.runtime.readNode(i.cfg.value).?.p.text.?;
+        i.style = try i.engine.style(authored.style);
         i.view = i.editor.view(i.view_buf, i.mask()) catch unreachable;
         try screen.node(i.cfg.value).set(.text, .{ .literal = i.view.text });
         i.stop_count = (try i.engine.caretStops(&i.request(i.view.text), i.stops)).len;
-        // Layout the value node first so its alignment shift is known.
+        // Layout first: node rects and the text block are needed below.
         _ = try screen.read(i.cfg.value);
         const stops = i.stops[0..i.stop_count];
         const at = stops[caret.indexOfByte(stops, i.view.caret)];
+        const origin = i.textOrigin();
         if (i.cfg.caret) |node| {
-            try screen.node(node).setPositionOffset(.{
-                @round(at.x + i.lineShift(at.line) + i.cfg.caret_offset[0]),
-                at.top + i.cfg.caret_offset[1],
-            });
+            try i.place(
+                node,
+                @round(origin[0] + i.lineShift(at.line) + at.x + i.cfg.caret_offset[0]),
+                origin[1] + at.top + i.cfg.caret_offset[1],
+            );
         }
-        if (i.cfg.selection) |node| try i.bar(node, stops, i.view.selection);
-        if (i.cfg.preedit) |node| try i.bar(node, stops, i.view.preedit);
+        if (i.cfg.selection) |node| try i.bar(node, stops, i.view.selection, origin, false);
+        if (i.cfg.preedit) |node| try i.bar(node, stops, i.view.preedit, origin, true);
         if (i.cfg.placeholder) |node| try screen.node(node).set(.visible, i.view.text.len == 0 and !i.focused);
+        i.markSeen();
     }
 
-    // A highlight over the first line of `range`, hidden when empty.
-    fn bar(i: *TextInput, node: Id, stops: []const caret.Stop, range: edit.Range) Error!void {
+    // A bar under (`at_bottom`) or over the first line of `range`, hidden when empty.
+    fn bar(i: *TextInput, node: Id, stops: []const caret.Stop, range: edit.Range, origin: [2]f32, at_bottom: bool) Error!void {
         var rects: [1]text.Rect = undefined;
         const shown = range.start != range.end and caret.selectionRects(stops, range.start, range.end, &rects) == 1;
         const handle = i.cfg.screen.node(node);
         try handle.set(.visible, shown);
         if (!shown) return;
+        // The width changes the node's rect, which in a mirrored layout moves its left edge.
         try handle.set(.w, .{ .px = rects[0].w });
-        try handle.setPositionOffset(.{
-            @round(rects[0].x + i.lineShift(0) + i.cfg.caret_offset[0]),
-            rects[0].y + i.cfg.caret_offset[1],
-        });
+        _ = try i.cfg.screen.read(node);
+        const y = if (at_bottom) rects[0].y + rects[0].h - i.cfg.screen.runtime.readNode(node).?.rect.h else rects[0].y;
+        try i.place(node, @round(origin[0] + i.lineShift(0) + rects[0].x + i.cfg.caret_offset[0]), origin[1] + y + i.cfg.caret_offset[1]);
     }
 
     fn showCaret(i: *TextInput) Error!void {
@@ -340,5 +398,6 @@ pub const TextInput = struct {
         if (i.caret_visible == on) return;
         i.caret_visible = on;
         try i.cfg.screen.node(node).set(.visible, on);
+        i.markSeen();
     }
 };
