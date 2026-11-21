@@ -347,6 +347,14 @@ pub fn closePopup(c: *Controls, node: Id) Error!void {
     if (popupIndex(c, node)) |i| try closeFrom(c, i);
 }
 
+/// Closes a popup whose opener is going away (`forget`): the focus is dropped, not given back to the dying control.
+pub fn closePopupBlurring(c: *Controls, node: Id) Error!void {
+    if (popupIndex(c, node)) |i| {
+        c.popups[i].prev_focus = null;
+        try closeFrom(c, i);
+    }
+}
+
 /// Closes popup `i` and the ones above it, raising `popup_closed` for each, and gives the focus back when it was in
 /// them (or they had taken it): a control focused meanwhile elsewhere keeps it.
 fn closeFrom(c: *Controls, i: usize) Error!void {
@@ -396,13 +404,26 @@ pub fn openPopup(c: *Controls, node: Id, o: PopupOptions) Error!void {
     }
 }
 
-/// Popup and tooltip nodes are direct children of the screen root, after everything else. The root is the one node a
-/// host hit policy lets search outside its own rectangle, and no container sits between a popup and the screen to
-/// swallow input.
+/// Popup and tooltip nodes are direct children of the screen root, after every visible sibling that is not itself a
+/// popup (later siblings would paint above and hit before them). The root is the one node a host hit policy lets
+/// search outside its own rectangle, and no container sits between a popup and the screen to swallow input. A popup
+/// must not take part in the root's layout: the root is a free container, or the popup is `ignore_layout` in a
+/// row or column that does not use `gum_positions` (there ignored children still advance the stack).
 fn checkRootChild(c: *const Controls, node: Id) Error!void {
     const rt = &c.screen.runtime;
     const index = rt.slot(node) orelse return error.UnknownNode;
     if (rt.nodes[index].parent != 0) return error.InvalidValue;
+    switch (rt.nodes[0].p.layout) {
+        .free => {},
+        .row, .column => |stack| if (stack.gum_positions or !rt.nodes[index].p.ignore_layout) return error.InvalidValue,
+    }
+    var sibling = rt.nodes[index].next;
+    while (sibling) |s| : (sibling = rt.nodes[s].next) {
+        if (!rt.nodes[s].p.visible) continue;
+        const id = rt.publicId(s);
+        if (isOpen(c, id) or (c.tip.node != null and c.tip.node.? == id)) continue;
+        return error.InvalidValue;
+    }
 }
 
 fn firstFocusable(c: *Controls, root: Index) ?Id {
@@ -621,6 +642,7 @@ pub fn reveal(c: *Controls, ci: u32) Error!void {
         if (r.y < v.y or r.h > v.h) y += r.y - v.y else if (r.y + r.h > v.y + v.h) y += r.y + r.h - (v.y + v.h);
         if (r.x < v.x or r.w > v.w) x += r.x - v.x else if (r.x + r.w > v.x + v.w) x += r.x + r.w - (v.x + v.w);
         if (x == view.scroll.x and y == view.scroll.y) continue;
+        view.list.pin = null;
         view.scroll.scrollTo(x, y);
         try c.finish();
     }

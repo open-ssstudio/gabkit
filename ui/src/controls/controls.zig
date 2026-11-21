@@ -56,7 +56,10 @@
 //!   change, so content never jumps; `setRowHeight` gives an exact height for an item the game can measure cheaper. The
 //!   pool is sized for rows as short as `RowsOptions.min_row_height` (default the estimate): if more rows are visible
 //!   the rest stay blank and `poolShort` counts them; the pool never grows while scrolling. `setCount` reallocates the
-//!   store (keeping measured heights); scrolling and measuring never allocate once the text engine is warm (it caches
+//!   store (keeping measured heights) and only grows or cuts at the end; `insertItems` and `removeItems` change the
+//!   middle or the front (prepending older chat entries) and move the heights, selection and anchor with the items, so
+//!   the screen stays put. A change of the list's width (resize, rotation) measures every height again, anchored.
+//!   Scrolling and measuring never allocate once the text engine is warm (it caches
 //!   the layouts of the first few hundred distinct rows). After changing items call `invalidateRows` (or `setCount`):
 //!   the rows are filled and measured again, anchored. PageUp and PageDown move by the viewport's height.
 //!   Fill rows by polling `pollRow` (after input, `step`, `setCount`; its null means the filled rows were measured) or
@@ -1236,7 +1239,7 @@ pub const Controls = struct {
         }
         // A dropped dropdown takes its open popup with it, and its list falls back to plain clicks.
         for (c.list.items) |*ctl| {
-            if (ctl.kind == .dropdown and ctl.drop) if (ctl.dropdown.popup) |popup| try widgets.closePopup(c, popup);
+            if (ctl.kind == .dropdown and ctl.drop) if (ctl.dropdown.popup) |popup| try widgets.closePopupBlurring(c, popup);
         }
         for (c.list.items) |*ctl| if (ctl.kind == .list_view) if (ctl.list.owner) |owner| {
             if (c.by_id.get(owner)) |oi| {
@@ -1353,7 +1356,16 @@ pub const Controls = struct {
             n.scroll.y = o.scroll.y;
             n.tooltip = o.tooltip;
             if (n.kind == .dropdown) n.dropdown.selected = o.dropdown.selected;
-            if (n.kind == .list_view) n.list.cursor = o.list.cursor;
+            if (n.kind == .list_view) {
+                n.list.cursor = o.list.cursor;
+                if (o.list.multi) {
+                    // The selection bits move to the new list; `setCount` resizes them.
+                    n.list.multi = true;
+                    n.list.bits = o.list.bits;
+                    o.list.bits = &.{};
+                    n.list.anchor = o.list.anchor;
+                }
+            }
             if (n.kind == .slider or n.kind == .number_field) {
                 const ids = n.value;
                 n.value = o.value;
@@ -1537,6 +1549,27 @@ pub const Controls = struct {
     /// A dynamic list measures the filled rows when nothing is left, so the null means it is laid out.
     pub fn pollRow(c: *Controls, list: Id) Error!?lists.RowRef {
         return lists.pollRow(c, list);
+    }
+
+    /// Items were added before item `at` (prepending older entries, inserting in the middle): the measured heights, the
+    /// selection and the scroll anchor move with their items. See `lists.insertItems`.
+    pub fn insertItems(c: *Controls, list: Id, at: u32, n: u32, items: ?[]const []const u8) Error!void {
+        try lists.insertItems(c, list, at, n, items);
+    }
+
+    /// Items were removed: the counterpart of `insertItems`.
+    pub fn removeItems(c: *Controls, list: Id, at: u32, n: u32, items: ?[]const []const u8) Error!void {
+        try lists.removeItems(c, list, at, n, items);
+    }
+
+    /// Dynamic list: forgets every measured height; the rows are measured again, anchored.
+    pub fn resetHeights(c: *Controls, list: Id) Error!void {
+        try lists.resetHeights(c, list);
+    }
+
+    /// How many times a list row was bound to a new item.
+    pub fn rebindCount(c: *const Controls, list: Id) u64 {
+        return lists.rebindCount(c, list);
     }
 
     /// Dynamic list: the height assumed for items that are not measured yet.

@@ -8,6 +8,7 @@
 //! allocate; `setCount` and `setRows` do.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const ui = @import("gk_ui");
 const controls = @import("controls.zig");
 const widgets = @import("widgets.zig");
@@ -17,6 +18,7 @@ const Error = controls.Error;
 const Key = controls.Key;
 const Mods = controls.Mods;
 const Index = ui.tree.Index;
+const log = std.log.scoped(.gk_list);
 
 pub const none: u32 = std.math.maxInt(u32);
 
@@ -31,6 +33,8 @@ pub const Row = struct {
     measure: bool = false,
     /// 0 unknown, 1 normal, 2 selected, 3 highlighted: the `list_row` state applied.
     look: u8 = 0,
+    /// The row node is visible.
+    shown: bool = false,
 };
 
 /// Per-item heights of a dynamic list.
@@ -58,6 +62,13 @@ pub const List = struct {
     pin: ?Anchor = null,
     /// Items visible beyond the pool (rows shorter than `RowsOptions.min_row_height`).
     short: u32 = 0,
+    /// The short pool was reported in the Debug log.
+    warned: bool = false,
+    /// The inner panel's width the heights were measured at: a different width wraps the text differently, so every
+    /// height is measured again.
+    measured_w: f32 = 0,
+    /// Rows bound to a new item, for benchmarks.
+    rebinds: u64 = 0,
     /// Rows kept above and below the viewport.
     margin: u32 = 2,
     /// Bytes reserved for each row's `Label`.
@@ -153,16 +164,36 @@ fn rebuild(l: *List, n: u32) void {
     }
 }
 
-fn resizeHeights(c: *Controls, l: *List, n: u32) Error!void {
+/// How items move when some are inserted or removed: the items from `at` on shift by `ins` up and `rem` down; the
+/// removed ones have no place. The identity map is `.{}`.
+pub const Map = struct {
+    at: u32 = 0,
+    ins: u32 = 0,
+    rem: u32 = 0,
+
+    fn of(m: Map, i: u32) ?u32 {
+        if (i < m.at) return i;
+        if (i < m.at + m.rem) return null;
+        return i - m.rem + m.ins;
+    }
+};
+
+/// Allocates the height store for `n` items, carrying the known heights over through `m`. Does not touch `l`.
+fn allocHeights(c: *Controls, l: *const List, n: u32, m: Map) Error!Heights {
     const known = try c.gpa.alloc(f32, n);
     errdefer c.gpa.free(known);
     const tree = try c.gpa.alloc(f64, @as(usize, n) + 1);
     @memset(known, 0);
-    const keep = @min(known.len, l.heights.known.len);
-    @memcpy(known[0..keep], l.heights.known[0..keep]);
-    if (l.heights.known.len != 0) c.gpa.free(l.heights.known);
-    if (l.heights.tree.len != 0) c.gpa.free(l.heights.tree);
-    l.heights = .{ .known = known, .tree = tree };
+    for (l.heights.known, 0..) |h, i| if (m.of(@intCast(i))) |j| if (j < n) {
+        known[j] = h;
+    };
+    return .{ .known = known, .tree = tree };
+}
+
+/// Takes over `h` (from `allocHeights`) and builds the tree for `n` items at the current estimate.
+fn commitHeights(c: *Controls, l: *List, h: Heights, n: u32) void {
+    freeHeights(c, l);
+    l.heights = h;
     rebuild(l, n);
 }
 
@@ -190,7 +221,8 @@ fn captureAnchor(ctl: *const controls.Control) Anchor {
 
 fn restoreAnchor(c: *Controls, ci: u32, a: Anchor) void {
     const ctl = &c.list.items[ci];
-    ctl.scroll.y = offsetOf(&ctl.list, a.index) - a.pos;
+    std.debug.assert(a.index < ctl.list.count or ctl.list.count == 0);
+    ctl.scroll.y = offsetOf(&ctl.list, @min(a.index, ctl.list.count -| 1)) - a.pos;
     updateMax(c, ci);
 }
 
@@ -240,15 +272,17 @@ pub const RowsOptions = struct {
     /// Dynamic rows (row component sized `.fit` in height): the height of items not measured yet. Null uses the
     /// height of the empty row.
     estimate: ?f32 = null,
-    /// Dynamic rows: the pool holds enough rows for a viewport of rows this short (default the estimate). More
-    /// short rows than that stay blank (`poolShort` counts them): the pool never grows while scrolling.
+    /// Dynamic rows: the pool holds enough rows for a viewport of rows this short (default the height of the empty
+    /// row). More short rows than that stay blank (`poolShort` counts them, and Debug builds log it once): the pool
+    /// never grows while scrolling.
     min_row_height: ?f32 = null,
 };
 
 /// Creates the pool of row items of `component` under the list's `Inner`: enough for the viewport plus a margin. A
 /// row component with a fixed height makes a fixed-height list, one sized `.fit` on the height axis a dynamic one (see
 /// the header). Allocates; call it again after the viewport grew. Rows are positioned with `setPositionOffset`, so
-/// the `Inner` of a list is a free container (not a column).
+/// the `Inner` of a list is a free container (not a column). A hidden `.fit` row without `RowsOptions.estimate` has no
+/// height yet: `NotLaidOut`. On any error the list is left without rows.
 pub fn setRows(c: *Controls, id: Id, component: []const u8, o: RowsOptions) Error!void {
     const ci = listControl(c, id) orelse return error.UnknownNode;
     const rt = &c.screen.runtime;
@@ -256,21 +290,45 @@ pub fn setRows(c: *Controls, id: Id, component: []const u8, o: RowsOptions) Erro
     const view = o.viewport orelse clipHeight(c, ci);
     if (!(view > 0 and std.math.isFinite(view))) return error.NotLaidOut;
     clearRows(c, ci);
+    const b = try buildRows(c, ci, component, o, view);
+    // Everything is allocated: commit. Nothing before this line has touched the list's state.
+    const l = &c.list.items[ci].list;
+    l.row_h = b.row_h;
+    if (b.heights) |h| commitHeights(c, l, h, l.count) else freeHeights(c, l);
+    l.dynamic = b.dynamic;
+    l.rows = b.rows;
+    l.margin = o.margin;
+    l.label_bytes = b.label_len;
+    l.pin = null;
+    l.measured_w = 0;
+    l.warned = false;
+    try applyHeight(c, ci);
+    try c.finish();
+}
+
+const Built = struct { rows: []Row, dynamic: bool, row_h: f32, label_len: usize, heights: ?Heights };
+
+fn buildRows(c: *Controls, ci: u32, component: []const u8, o: RowsOptions, view: f32) Error!Built {
+    const rt = &c.screen.runtime;
     const inner = c.list.items[ci].inner;
     const probe = try c.screen.addItem(inner, component);
     errdefer c.screen.removeItem(probe) catch {};
     _ = try ui.layout.ensure(rt, c.screen.view);
-    const dynamic = switch (rt.nodes[rt.slot(probe).?].p.size.h) {
+    const at = rt.slot(probe).?;
+    const dynamic = switch (rt.nodes[at].p.size.h) {
         .fit => true,
         else => false,
     };
-    const row_h = if (dynamic) (o.estimate orelse heightOf(rt, rt.slot(probe).?)) else heightOf(rt, rt.slot(probe).?);
-    if (!(row_h > 0 and std.math.isFinite(row_h))) return error.InvalidValue;
-    const min_h = if (dynamic) (o.min_row_height orelse row_h) else row_h;
-    if (!(min_h > 0)) return error.InvalidValue;
+    const probe_h = heightOf(rt, at);
+    const row_h = if (dynamic) (o.estimate orelse probe_h) else probe_h;
+    if (!(row_h > 0 and std.math.isFinite(row_h))) return if (dynamic and o.estimate == null) error.NotLaidOut else error.InvalidValue;
+    // The shortest dynamic row is the empty one, unless the caller knows better.
+    const min_h = if (!dynamic) row_h else o.min_row_height orelse (if (probe_h > 0) @min(probe_h, row_h) else row_h);
+    if (!(min_h > 0 and std.math.isFinite(min_h))) return error.InvalidValue;
     const n: usize = @as(usize, @intFromFloat(@ceil(view / min_h))) + 1 + 2 * @as(usize, o.margin);
+    const l = &c.list.items[ci].list;
     var label_len = o.label_bytes;
-    if (c.list.items[ci].list.items) |items| for (items) |item| {
+    if (l.items) |items| for (items) |item| {
         label_len = @max(label_len, item.len);
     };
     try rt.reserve(component, n);
@@ -283,27 +341,16 @@ pub fn setRows(c: *Controls, id: Id, component: []const u8, o: RowsOptions) Erro
     for (rows) |*r| {
         try c.screen.node(r.id).set(.visible, false);
         const label = Controls.findNamed(rt, rt.slot(r.id).?, "Label", "Label");
-        r.label = if (label) |l| rt.publicId(l) else null;
-        if (label) |l| if (rt.nodes[l].p.text != null) try c.screen.node(rt.publicId(l)).reserveText(label_len, null);
+        r.label = if (label) |lab| rt.publicId(lab) else null;
+        if (label) |lab| if (rt.nodes[lab].p.text != null) try c.screen.node(rt.publicId(lab)).reserveText(label_len, null);
     }
     // Grow the state scratch buffers now: selecting a row state later must not allocate.
     for ([_][]const u8{ "normal", "selected", "highlighted" }) |name| rt.checkState(probe, "list_row", name) catch |err| switch (err) {
         error.UnknownState, error.UnknownNode => {},
         else => return err,
     };
-    const l = &c.list.items[ci].list;
-    if (dynamic != l.dynamic) {
-        freeHeights(c, l);
-        l.dynamic = dynamic;
-    }
-    l.row_h = row_h;
-    if (dynamic) try resizeHeights(c, l, l.count);
-    l.rows = rows;
-    l.margin = o.margin;
-    l.label_bytes = label_len;
-    l.pin = null;
-    try applyHeight(c, ci);
-    try c.finish();
+    const heights: ?Heights = if (dynamic) try allocHeights(c, l, l.count, .{}) else null;
+    return .{ .rows = rows, .dynamic = dynamic, .row_h = row_h, .label_len = label_len, .heights = heights };
 }
 
 /// Writes the inner panel's height: the content height.
@@ -314,29 +361,115 @@ fn applyHeight(c: *Controls, ci: u32) Error!void {
     try c.screen.node(c.list.items[ci].inner).set(.h, .{ .px = l.applied_h });
 }
 
-/// Sets the number of items, keeping the measured heights of those that stay. A dynamic list reallocates its height
-/// store and a multi selection its bit set here.
-pub fn setCount(c: *Controls, id: Id, n: u32) Error!void {
-    const ci = listControl(c, id) orelse return error.UnknownNode;
+const Staged = struct { bits: ?[]u64, heights: ?Heights };
+
+/// Allocates what a new item count needs (the multi-selection bits and the height store, carried over through `m`)
+/// without touching the list: on an error nothing has changed.
+fn stage(c: *Controls, ci: u32, n: u32, m: Map) Error!Staged {
     const l = &c.list.items[ci].list;
-    if (l.multi) try resizeBits(c, l, n);
-    if (l.dynamic) {
-        const a = captureAnchor(&c.list.items[ci]);
-        try resizeHeights(c, l, n);
-        l.count = n;
-        restoreAnchor(c, ci, .{ .index = @min(a.index, n -| 1), .pos = a.pos });
+    const bits: ?[]u64 = if (l.multi) try allocBits(c, l, n, m) else null;
+    errdefer if (bits) |b| c.gpa.free(b);
+    const heights: ?Heights = if (l.dynamic) try allocHeights(c, l, n, m) else null;
+    return .{ .bits = bits, .heights = heights };
+}
+
+/// Installs the staged arrays and moves everything that is an item index (the scroll anchor, the pin, the cursor and
+/// the selection anchor) through `m`. Cannot fail. With `reset_rows` every row is rebound from scratch (items moved).
+fn commit(c: *Controls, ci: u32, n: u32, m: Map, st: Staged, reset_rows: bool) void {
+    const ctl = &c.list.items[ci];
+    const l = &ctl.list;
+    var a = captureAnchor(ctl);
+    a.index = m.of(a.index) orelse @min(m.at, n -| 1);
+    a.index = @min(a.index, n -| 1);
+    if (l.pin) |p| l.pin = if (m.of(p.index)) |j| (if (j < n) Anchor{ .index = j, .pos = p.pos } else null) else null;
+    if (st.bits) |b| {
+        if (l.bits.len != 0) c.gpa.free(l.bits);
+        l.bits = b;
+    }
+    if (st.heights) |h| {
+        // The estimate may have been the only thing in the tree: rebuild at the new count.
+        commitHeights(c, l, h, n);
     }
     l.count = n;
-    l.anchor = @min(l.anchor, n -| 1);
-    if (l.cursor) |cur| if (cur >= n) {
-        l.cursor = null;
-    };
+    if (l.cursor) |cur| l.cursor = if (m.of(cur)) |j| (if (j < n) j else null) else null;
+    l.anchor = @min(m.of(l.anchor) orelse m.at, n -| 1);
+    l.hot = null;
     for (l.rows) |*r| {
-        r.dirty = true;
         r.look = 0;
+        if (reset_rows) {
+            r.index = none;
+            r.dirty = false;
+            r.measure = false;
+        } else r.dirty = true;
     }
+    restoreAnchor(c, ci, a);
+}
+
+/// Sets the number of items: items are added or dropped at the END (a chat that grows, a list that is cut short). The
+/// heights already measured stay with their items; for changes anywhere else use `insertItems` and `removeItems`.
+/// A dynamic list reallocates its height store and a multi selection its bit set here; on an error nothing changed.
+pub fn setCount(c: *Controls, id: Id, n: u32) Error!void {
+    const ci = listControl(c, id) orelse return error.UnknownNode;
+    const st = try stage(c, ci, n, .{});
+    commit(c, ci, n, .{}, st, false);
     try applyHeight(c, ci);
     try c.finish();
+}
+
+/// `n` items were added before item `at` (`at == count` appends; `at == 0` prepends older entries). The measured
+/// heights, the selection, the cursor and the scroll anchor move with their items, so what is on screen stays put
+/// while the new rows are measured. A list that owns its strings (`setItems`) passes the new slice (`count + n` long).
+/// Allocates; on an error nothing changed.
+pub fn insertItems(c: *Controls, id: Id, at: u32, n: u32, items: ?[]const []const u8) Error!void {
+    try reshape(c, id, .{ .at = at, .ins = n }, items);
+}
+
+/// `n` items starting at `at` were removed: the counterpart of `insertItems`. A selected item that is removed is
+/// deselected; an anchor row that is removed is replaced by the item that took its place.
+pub fn removeItems(c: *Controls, id: Id, at: u32, n: u32, items: ?[]const []const u8) Error!void {
+    try reshape(c, id, .{ .at = at, .rem = n }, items);
+}
+
+fn reshape(c: *Controls, id: Id, m: Map, items: ?[]const []const u8) Error!void {
+    const ci = listControl(c, id) orelse return error.UnknownNode;
+    const l = &c.list.items[ci].list;
+    if (m.at > l.count or @as(u64, m.at) + m.rem > l.count or @as(u64, l.count) + m.ins - m.rem > std.math.maxInt(u32)) return error.InvalidValue;
+    const n = l.count - m.rem + m.ins;
+    if (l.items != null) {
+        const it = items orelse return error.InvalidValue;
+        if (it.len != n) return error.InvalidValue;
+    }
+    const st = try stage(c, ci, n, m);
+    if (l.items != null) l.items = items;
+    commit(c, ci, n, m, st, true);
+    try applyHeight(c, ci);
+    try c.finish();
+}
+
+/// Forgets every measured height (the rows are measured again as they are bound, the anchor holds): for when the
+/// content changed in a way the list cannot see, such as a different font size.
+pub fn resetHeights(c: *Controls, id: Id) Error!void {
+    const ci = listControl(c, id) orelse return error.UnknownNode;
+    if (!c.list.items[ci].list.dynamic) return;
+    dropHeights(c, ci);
+    try applyHeight(c, ci);
+    try c.finish();
+}
+
+/// Zeroes the known heights and marks the filled rows to be measured, keeping the anchor (pinned).
+fn dropHeights(c: *Controls, ci: u32) void {
+    const ctl = &c.list.items[ci];
+    const l = &ctl.list;
+    const a = captureAnchor(ctl);
+    // With every height an estimate again, the item at the top edge is a different one: hold the old anchor until the
+    // user scrolls.
+    if (l.count > 0) l.pin = a;
+    @memset(l.heights.known, 0);
+    rebuild(l, l.count);
+    for (l.rows) |*r| if (r.index != none and !r.dirty) {
+        r.measure = true;
+    };
+    restoreAnchor(c, ci, a);
 }
 
 /// Dynamic lists: the height assumed for items that are not measured yet.
@@ -382,21 +515,29 @@ pub fn itemHeight(c: *const Controls, id: Id, index: u32) ?f32 {
     return if (index < l.count) itemHeightOf(l, index) else null;
 }
 
-/// Items visible beyond what the pool holds: raise `RowsOptions.min_row_height`'s precision (lower it) and call
-/// `setRows` again.
+/// How many times a row was bound to a new item (a benchmark counter).
+pub fn rebindCount(c: *const Controls, id: Id) u64 {
+    return c.list.items[listControl(c, id) orelse return 0].list.rebinds;
+}
+
+/// Items visible beyond what the pool holds (see `RowsOptions.min_row_height`).
 pub fn poolShort(c: *const Controls, id: Id) u32 {
     return c.list.items[listControl(c, id) orelse return 0].list.short;
 }
 
-fn resizeBits(c: *Controls, l: *List, n: u32) Error!void {
-    const words = (@as(usize, n) + 63) / 64;
-    const bits = try c.gpa.alloc(u64, words);
+/// A bit set for `n` items with the selection carried over through `m`.
+fn allocBits(c: *Controls, l: *const List, n: u32, m: Map) Error![]u64 {
+    const bits = try c.gpa.alloc(u64, (@as(usize, n) + 63) / 64);
     @memset(bits, 0);
-    const keep = @min(words, l.bits.len);
-    @memcpy(bits[0..keep], l.bits[0..keep]);
-    if (n % 64 != 0 and words > 0) bits[words - 1] &= (@as(u64, 1) << @intCast(n % 64)) - 1;
-    if (l.bits.len != 0) c.gpa.free(l.bits);
-    l.bits = bits;
+    // Bits carried over a `rebind` outlive the (still zero) count: walk the whole set.
+    var i: u32 = 0;
+    while (i < l.bits.len * 64) : (i += 1) {
+        if (l.bits[i / 64] >> @intCast(i % 64) & 1 == 0) continue;
+        if (m.of(i)) |j| if (j < n) {
+            bits[j / 64] |= @as(u64, 1) << @intCast(j % 64);
+        };
+    }
+    return bits;
 }
 
 /// A list of plain strings: sets the count and fills each row's `Label` itself. The slice must outlive the list.
@@ -419,7 +560,9 @@ pub fn setMultiSelect(c: *Controls, id: Id, on: bool) Error!void {
     const l = &c.list.items[ci].list;
     if (l.multi == on) return;
     if (on) {
-        try resizeBits(c, l, l.count);
+        const bits = try allocBits(c, l, l.count, .{});
+        if (l.bits.len != 0) c.gpa.free(l.bits);
+        l.bits = bits;
         l.multi = true;
         if (l.cursor) |cur| l.bits[cur / 64] |= @as(u64, 1) << @intCast(cur % 64);
     } else {
@@ -519,8 +662,9 @@ pub const RowRef = struct { index: u32, node: Id };
 pub fn pollRow(c: *Controls, id: Id) Error!?RowRef {
     const ci = listControl(c, id) orelse return null;
     const l = &c.list.items[ci].list;
-    var pass: u8 = 0;
-    while (pass < 4) : (pass += 1) {
+    // Each pass either returns a row or measures and (at most) rebinds the pool once more.
+    var pass: usize = 0;
+    while (pass < l.rows.len + 2) : (pass += 1) {
         for (l.rows) |*r| if (r.dirty and r.index != none) {
             r.dirty = false;
             r.measure = l.dynamic;
@@ -571,6 +715,7 @@ fn windowFirst(ctl: *const controls.Control) u32 {
 pub fn syncRows(c: *Controls, ci: u32) Error!void {
     const l = &c.list.items[ci].list;
     if (l.rows.len == 0) return;
+    if (l.dynamic) checkWidth(c, ci);
     var pass: u8 = 0;
     while (true) : (pass += 1) {
         try bindWindow(c, ci);
@@ -588,6 +733,22 @@ pub fn syncRows(c: *Controls, ci: u32) Error!void {
     }
 }
 
+/// Text wraps at the inner panel's width: when it changed (resize, rotation, safe area) every height is stale.
+fn checkWidth(c: *Controls, ci: u32) void {
+    const ctl = &c.list.items[ci];
+    const l = &ctl.list;
+    const rt = &c.screen.runtime;
+    const w = rt.nodes[rt.slot(ctl.inner) orelse return].rect.w;
+    if (!(w > 0) or !c.visible(ctl.id)) return;
+    if (l.measured_w == 0) {
+        l.measured_w = w;
+        return;
+    }
+    if (@abs(w - l.measured_w) < 0.5) return;
+    l.measured_w = w;
+    dropHeights(c, ci);
+}
+
 fn bindWindow(c: *Controls, ci: u32) Error!void {
     const ctl = &c.list.items[ci];
     const l = &ctl.list;
@@ -598,18 +759,25 @@ fn bindWindow(c: *Controls, ci: u32) Error!void {
         const k = first + @as(u32, @intCast((s + p - first % p) % p));
         const want: u32 = if (k < l.count) k else none;
         if (r.index != want) {
-            const node = c.screen.node(r.id);
-            if (want == none) {
-                try node.set(.visible, false);
-            } else {
-                if (r.index == none) try node.set(.visible, true);
+            if (want != none) {
                 r.dirty = true;
+                l.rebinds += 1;
             }
             r.index = want;
             r.look = 0;
             r.measure = false;
         }
-        if (r.index == none) continue;
+        if (want == none) {
+            if (r.shown) {
+                try c.screen.node(r.id).set(.visible, false);
+                r.shown = false;
+            }
+            continue;
+        }
+        if (!r.shown) {
+            try c.screen.node(r.id).set(.visible, true);
+            r.shown = true;
+        }
         if (r.dirty) if (l.items) |items| {
             if (r.label) |label| try setLabel(c, label, items[r.index]);
             r.dirty = false;
@@ -620,6 +788,10 @@ fn bindWindow(c: *Controls, ci: u32) Error!void {
     if (l.dynamic and l.count > first + p) {
         const last = indexAt(l, ctl.scroll.y + clipHeight(c, ci));
         l.short = (last + 1) -| (first + p);
+        if (l.short > 0 and !l.warned) {
+            l.warned = true;
+            if (builtin.mode == .debug) log.warn("list shows {d} more rows than its pool holds: lower RowsOptions.min_row_height and call setRows again", .{l.short});
+        }
     }
 }
 
@@ -689,7 +861,8 @@ pub fn scrollIndex(c: *Controls, ci: u32, index: u32) Error!void {
         const bottom = top + itemHeightOf(l, index);
         const view = clipHeight(c, ci);
         var y = ctl.scroll.y;
-        if (top < y) y = top else if (bottom > y + view) y = bottom - view;
+        // A row taller than the viewport shows its top, like `reveal`.
+        if (top < y or bottom - top > view) y = top else if (bottom > y + view) y = bottom - view;
         if (y == ctl.scroll.y) break;
         // Measuring the rows that come into view can move the target: go again until it holds.
         l.pin = null;

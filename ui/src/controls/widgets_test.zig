@@ -1189,3 +1189,228 @@ test "dynamic list: very short rows beyond the pool are counted, not allocated" 
     try c.setItems(list, &items);
     try t.expect(c.poolShort(list) > 0);
 }
+
+// ── second review ────────────────────────────────────────────────────────────────────────────
+
+test "dynamic list: cutting the list short after scrollToIndex drops the pin" {
+    var items: [dyn_count][]const u8 = undefined;
+    fillTexts(&items);
+    var rig: Rig = undefined;
+    const list = try dynRig(&rig, t.allocator, &items);
+    defer rig.deinit();
+    const c = &rig.c;
+    try c.scrollToIndex(list, 5000);
+    try c.setItems(list, items[0..100]);
+    try t.expect(c.visibleRange(list).?.first < 100);
+    try t.expect(c.scrollOffset(list).?[1] <= c.contentHeight(list).?);
+    try c.scrollToIndex(list, 99);
+    try c.setCount(list, 0);
+    try c.setCount(list, 50);
+    try t.expectEqual(@as(f32, 0), c.itemOffset(list, 0).?);
+}
+
+test "dynamic list: a width change measures every height again" {
+    var items: [dyn_count][]const u8 = undefined;
+    for (&items) |*item| item.* = "aa bb cc dd ee ff gg hh";
+    var rig: Rig = undefined;
+    const list = try dynRig(&rig, t.allocator, &items);
+    defer rig.deinit();
+    const c = &rig.c;
+    const narrow = c.itemHeight(list, 0).?;
+    try c.scrollToIndex(list, 40);
+    try c.wheel(180, 450, 0, 1); // the user scrolls: the first visible row is the anchor now
+    const first = c.visibleRange(list).?.first;
+    const at = screenY(c, list, first);
+    try rig.screen.node(rig.id("Dyn/Clip/Inner")).set(.w, .{ .px = 400 });
+    try c.step(1.0 / 60.0);
+    const wide = c.itemHeight(list, first).?;
+    try t.expect(wide < narrow);
+    try t.expectApproxEqAbs(at, screenY(c, list, first), 0.05);
+    // Every bound row is as tall as the store says: no gaps, no overlaps.
+    for (first..first + 3) |i| {
+        const row = c.rowNode(list, @intCast(i)).?;
+        try t.expectApproxEqAbs(c.itemHeight(list, @intCast(i)).?, (try rig.screen.read(row)).rect.h, 0.05);
+    }
+    try rig.screen.node(rig.id("Dyn/Clip/Inner")).set(.w, .{ .px = 100 });
+    try c.step(1.0 / 60.0);
+    try t.expectApproxEqAbs(narrow, c.itemHeight(list, first).?, 0.05);
+}
+
+test "dynamic list: inserting and removing items keeps the content, the selection and the anchor" {
+    var items: [dyn_count][]const u8 = undefined;
+    fillTexts(&items);
+    var rig: Rig = undefined;
+    const list = try dynRig(&rig, t.allocator, &items);
+    defer rig.deinit();
+    const c = &rig.c;
+    try c.scrollToIndex(list, 5000);
+    try c.wheel(180, 450, 0, 30);
+    const k = c.visibleRange(list).?.first;
+    const start = screenY(c, list, k);
+    const height = c.itemHeight(list, k).?;
+    try c.select(list, 5000);
+    // Older entries arrive at the front.
+    var more: [dyn_count + 100][]const u8 = undefined;
+    for (more[0..100], 0..) |*m, i| m.* = text_variants[(i * 5) % 6];
+    @memcpy(more[100..], &items);
+    try c.insertItems(list, 0, 100, &more);
+    try t.expectEqual(@as(?u32, 5100), c.selectedIndex(list));
+    try t.expectEqual(height, c.itemHeight(list, k + 100).?);
+    try t.expectApproxEqAbs(start, screenY(c, list, k + 100), 0.05);
+    for (0..3) |_| try c.step(1.0 / 60.0);
+    try t.expectApproxEqAbs(start, screenY(c, list, k + 100), 0.05);
+    try t.expect(c.rowNode(list, k + 100) != null);
+    // And back.
+    try c.removeItems(list, 0, 100, &items);
+    try t.expectEqual(@as(?u32, 5000), c.selectedIndex(list));
+    try t.expectApproxEqAbs(start, screenY(c, list, k), 0.05);
+    // Removing the anchor row itself: the item that takes its place keeps the position.
+    var less: [dyn_count - 3][]const u8 = undefined;
+    @memcpy(less[0..k], items[0..k]);
+    @memcpy(less[k..], items[k + 3 ..]);
+    try c.removeItems(list, k, 3, &less);
+    try t.expectApproxEqAbs(start, screenY(c, list, k), 0.05);
+    try t.expectEqual(@as(?u32, if (5000 < k + 3) null else 4997), c.selectedIndex(list));
+    try t.expectError(error.InvalidValue, c.insertItems(list, 0, 5, null)); // a list that owns its strings needs the new ones
+    try t.expectError(error.InvalidValue, c.removeItems(list, dyn_count, 1, &less));
+    try t.expectError(error.InvalidValue, c.removeItems(list, 0, dyn_count, &less));
+    try c.resetHeights(list);
+    try t.expectApproxEqAbs(start, screenY(c, list, k), 0.05);
+}
+
+test "fixed list: inserting items moves the selection and the view with them" {
+    var rig: Rig = undefined;
+    try widgetsRig(&rig, t.allocator, .{});
+    defer rig.deinit();
+    const c = &rig.c;
+    const list = rig.id("Items");
+    try c.setRows(list, "LRow", .{});
+    try c.setCount(list, 100);
+    try c.scrollToIndex(list, 50);
+    const k = c.visibleRange(list).?.first;
+    try c.select(list, 50);
+    const at = c.itemOffset(list, k).? - c.scrollOffset(list).?[1];
+    try c.insertItems(list, 10, 25, null);
+    try t.expectEqual(@as(?u32, 75), c.selectedIndex(list));
+    try t.expectApproxEqAbs(at, c.itemOffset(list, k + 25).? - c.scrollOffset(list).?[1], 0.05);
+    try c.removeItems(list, 10, 25, null);
+    try t.expectEqual(@as(?u32, 50), c.selectedIndex(list));
+}
+
+test "list view: a failed allocation changes nothing and frees nothing twice" {
+    var counter = std.testing.FailingAllocator.init(t.allocator, .{});
+    var rig: Rig = undefined;
+    try widgetsRig(&rig, counter.allocator(), .{});
+    defer rig.deinit();
+    const c = &rig.c;
+    const list = rig.id("Dyn");
+    try c.setRows(list, "DRow", .{ .estimate = 40, .min_row_height = 20 });
+    try c.setMultiSelect(list, true);
+    try c.setCount(list, 100);
+    try c.select(list, 7);
+    const content = c.contentHeight(list).?;
+    for (0..5) |after| {
+        counter.fail_index = counter.alloc_index + after;
+        const grown = c.setCount(list, 200);
+        counter.fail_index = std.math.maxInt(usize);
+        if (grown) |_| {
+            try c.setCount(list, 100);
+        } else |err| {
+            try t.expectEqual(error.OutOfMemory, err);
+            try t.expectEqual(content, c.contentHeight(list).?);
+            try t.expect(c.isSelected(list, 7));
+        }
+        counter.fail_index = std.math.maxInt(usize);
+    }
+    for (0..5) |after| {
+        counter.fail_index = counter.alloc_index + after;
+        const added = c.insertItems(list, 0, 10, null);
+        counter.fail_index = std.math.maxInt(usize);
+        if (added) |_| {
+            try c.removeItems(list, 0, 10, null);
+        } else |err| {
+            try t.expectEqual(error.OutOfMemory, err);
+            try t.expectEqual(content, c.contentHeight(list).?);
+        }
+        counter.fail_index = std.math.maxInt(usize);
+    }
+    for (0..40) |after| {
+        counter.fail_index = counter.alloc_index + after;
+        if (c.setRows(list, "DRow", .{ .estimate = 40, .min_row_height = 20 })) |_| {} else |_| {
+            try t.expect(c.rowNode(list, 0) == null); // no rows, but a list that is still sound
+            counter.fail_index = std.math.maxInt(usize);
+            try c.setCount(list, 100);
+        }
+        counter.fail_index = std.math.maxInt(usize);
+    }
+    try c.setRows(list, "DRow", .{ .estimate = 40, .min_row_height = 20 });
+    try c.setCount(list, 100);
+}
+
+test "popups cannot take part in the root's layout or sit below visible siblings" {
+    var flow: Rig = undefined;
+    try flow.initScreen(t.allocator, .{}, .{ 240, 600 }, "Flow");
+    defer flow.deinit();
+    try t.expectError(error.InvalidValue, flow.c.openPopup(flow.id("InFlow"), .{ .at = .{ 0, 0 } }));
+    try flow.c.openPopup(flow.id("Out"), .{ .at = .{ 0, 0 } }); // ignore_layout: out of the column's flow
+    try t.expect(flow.c.isPopupOpen(flow.id("Out")));
+
+    var rig: Rig = undefined;
+    try widgetsRig(&rig, t.allocator, .{});
+    defer rig.deinit();
+    const c = &rig.c;
+    try rig.screen.node(rig.id("Drop2")).set(.visible, true); // a visible later sibling that is no popup
+    try t.expectError(error.InvalidValue, c.openPopup(rig.id("Drop"), .{ .at = .{ 0, 0 } }));
+    try rig.screen.node(rig.id("Drop2")).set(.visible, false);
+    try c.openPopup(rig.id("Drop"), .{ .at = .{ 0, 0 } });
+}
+
+test "dynamic list: the pool follows the empty row, hidden rows need an estimate, a tall row shows its top" {
+    var items: [dyn_count][]const u8 = undefined;
+    fillTexts(&items);
+    var rig: Rig = undefined;
+    try widgetsRig(&rig, t.allocator, .{});
+    defer rig.deinit();
+    const c = &rig.c;
+    const hidden = rig.id("HDyn");
+    try t.expectError(error.NotLaidOut, c.setRows(hidden, "DRow", .{}));
+    try c.setRows(hidden, "DRow", .{ .estimate = 40, .viewport = 120 });
+    const list = rig.id("Dyn");
+    try c.setRows(list, "DRow", .{ .estimate = 40 }); // no minimum given: the empty row's height
+    try c.setItems(list, &items);
+    const inner = rig.screen.runtime.slot(rig.id("Dyn/Clip/Inner")).?;
+    var rows: usize = 0;
+    var child = rig.screen.runtime.nodes[inner].first;
+    while (child) |i| : (child = rig.screen.runtime.nodes[i].next) rows += 1;
+    try t.expect(rows >= 8);
+    // A six-line row is taller than the viewport: scrolling to it shows its top, and stays there.
+    var tall: u32 = 0;
+    while (variantOf(tall) != 5) tall += 1;
+    try c.scrollToIndex(list, tall);
+    try t.expect(c.itemHeight(list, tall).? > 120);
+    try t.expectApproxEqAbs(@as(f32, 0), screenY(c, list, tall), 0.05);
+}
+
+test "forget of a dropdown does not give the focus back to it; rebind carries a multi selection" {
+    var rig: Rig = undefined;
+    try widgetsRig(&rig, t.allocator, .{});
+    defer rig.deinit();
+    const c = &rig.c;
+    const dd = rig.id("DD");
+    try c.setRows(rig.id("Drop/List"), "LRow", .{});
+    try c.setDropdown(dd, rig.id("Drop"), &items10);
+    try rig.click(60, 145);
+    _ = drain(c);
+    try c.forget(dd);
+    try t.expect(c.focused() == null);
+
+    const list = rig.id("Items");
+    try c.setRows(list, "LRow", .{});
+    try c.setMultiSelect(list, true);
+    try c.setCount(list, 100);
+    try c.select(list, 5);
+    try c.rebind();
+    try c.setCount(list, 100);
+    try t.expect(c.isSelected(list, 5));
+    try t.expectEqual(@as(u32, 1), c.selectedCount(list));
+}

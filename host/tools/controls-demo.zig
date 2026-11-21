@@ -30,12 +30,14 @@ const bg: ui.draw.Color = .{ .r = 20, .g = 22, .b = 28, .a = 255 };
 const big_rows = 10_000;
 const chat_words = [_][]const u8{ "lorem", "ipsum", "dolor", "sit", "amet", "consectetur", "adipiscing", "elit" };
 
-/// The text of chat row `index`: one to thirty words, so the rows wrap to one to five lines.
-fn chatText(buf: []u8, index: u32) []const u8 {
-    var len = (std.fmt.bufPrint(buf, "Item {d}:", .{index + 1}) catch return buf[0..0]).len;
-    const words = 1 + (index * 13 + index / 7) % 30;
+/// The text of chat message number `number` (it can be zero or negative for older messages that arrived at the front):
+/// one to thirty words, so the rows wrap to one to five lines.
+fn chatText(buf: []u8, number: i32) []const u8 {
+    var len = (std.fmt.bufPrint(buf, "Item {d}:", .{number}) catch return buf[0..0]).len;
+    const words: usize = @intCast(1 + @mod(number * 13 + @divFloor(number, 7), 30));
     for (0..words) |k| {
-        const piece = std.fmt.bufPrint(buf[len..], " {s}", .{chat_words[(index + k * 3) % chat_words.len]}) catch break;
+        const at: usize = @intCast(@mod(number + @as(i32, @intCast(k)) * 3, @as(i32, chat_words.len)));
+        const piece = std.fmt.bufPrint(buf[len..], " {s}", .{chat_words[at]}) catch break;
         len += piece.len;
     }
     return buf[0..len];
@@ -92,6 +94,8 @@ const Demo = struct {
     drop: Id,
     drop_list: Id,
     page: u32 = 0,
+    /// The number of the message before the first row: older messages that arrive at the front lower it.
+    chat_base: i32 = 0,
     long_id: Id,
     notes_id: Id,
     /// The draggable's offset from its authored place, canvas pixels.
@@ -110,6 +114,7 @@ const Demo = struct {
         d.events = 0;
         d.hovered = null;
         d.page = 0;
+        d.chat_base = 0;
         d.engine = try a.create(host.text.Engine);
         errdefer a.destroy(d.engine);
         d.engine.* = try host.text.Engine.init(a, io, .{ .atlas = .{}, .assets = host.text.bundled_assets, .fallback = .none });
@@ -282,7 +287,7 @@ const Demo = struct {
         var buf: [320]u8 = undefined;
         while (try d.controls.pollRow(d.big)) |row| {
             const label = d.screen.runtime.findFrom(row.node, "Label").?;
-            try d.screen.node(label).set(.text, .{ .literal = chatText(&buf, row.index) });
+            try d.screen.node(label).set(.text, .{ .literal = chatText(&buf, @as(i32, @intCast(row.index)) + 1 + d.chat_base) });
         }
     }
 
@@ -945,6 +950,25 @@ const Check = struct {
         c.expectStatus("row 0 selected");
         try d.key(.page_down, .{});
         const paged = ctl.selectedIndex(d.big).?;
+        // older messages arrive at the front: what is on screen stays where it is
+        try ctl.scrollToIndex(d.big, 3000);
+        try d.wheel(mid[0], mid[1], 0, 0.25);
+        const k = ctl.visibleRange(d.big).?.first;
+        const place = ctl.itemOffset(d.big, k).? - ctl.scrollOffset(d.big).?[1];
+        var before: [48]u8 = undefined;
+        const kept = try std.fmt.bufPrint(&before, "Item {d}:", .{k + 1});
+        d.chat_base -= 20;
+        try ctl.insertItems(d.big, 0, 20, null);
+        try d.handleEvents();
+        const moved = ctl.itemOffset(d.big, k + 20).? - ctl.scrollOffset(d.big).?[1];
+        c.expect(@abs(moved - place) < 1, "prepending 20 rows moved the visible row from {d} to {d}", .{ place, moved });
+        c.expect(std.mem.startsWith(u8, c.textOf(ctl.rowNode(d.big, k + 20).?), kept), "the visible row is still {s}", .{kept});
+        c.expect(ctl.selectedIndex(d.big) != null, "the selection moved with its row", .{});
+        d.chat_base += 20;
+        try ctl.removeItems(d.big, 0, 20, null);
+        try d.handleEvents();
+        const back = ctl.itemOffset(d.big, k).? - ctl.scrollOffset(d.big).?[1];
+        c.expect(@abs(back - place) < 1, "removing them moved the visible row from {d} to {d}", .{ place, back });
         c.expect(paged > 0 and ctl.itemOffset(d.big, paged).? <= 300 or paged == 1, "a page down reached row {d}", .{paged});
         try d.clickNode("Tabs/tab1");
     }
@@ -960,7 +984,8 @@ const Check = struct {
     }
 
     /// Per-frame cost of scrolling the dynamic list: a wheel notch, the step and the row binding and measuring, then the
-    /// same with the display list collected. Median over 600 frames after a warm-up.
+    /// same with the display list collected. 600 frames after a warm-up; most frames move rows by a few pixels and bind
+    /// nothing, so the mean and the cost per rebound row are reported besides the median.
     fn bench(c: *Check, counter: *std.testing.FailingAllocator) !void {
         const d = c.demo;
         try d.clickNode("Tabs/tab3");
@@ -969,19 +994,36 @@ const Check = struct {
         const clock = std.Io.Clock.awake;
         var input: [600]u64 = undefined;
         var painted: [600]u64 = undefined;
+        var binds: [600]u64 = undefined;
+        // The display list grows with the busiest rows it ever holds: reserve it instead of waiting to meet them.
+        try d.screen.reserveCommands(16384, 2048);
         for (0..2000) |_| {
             try d.wheel(mid[0], mid[1], 0, -1);
             try d.step(1.0 / 60.0);
             _ = try d.screen.collectPaint(true);
         }
         const before = counter.allocated_bytes;
-        for (&input) |*ns| {
+        for (&input, &binds) |*ns, *bound| {
+            const r0 = d.controls.rebindCount(d.big);
             const t0 = clock.now(d.io);
             try d.wheel(mid[0], mid[1], 0, -1);
             try d.step(1.0 / 60.0);
             ns.* = @intCast(t0.durationTo(clock.now(d.io)).toNanoseconds());
+            bound.* = d.controls.rebindCount(d.big) - r0;
         }
         const input_bytes = counter.allocated_bytes - before;
+        var total: u64 = 0;
+        var busy_total: u64 = 0;
+        var busy_frames: u64 = 0;
+        var rebinds: u64 = 0;
+        for (input, binds) |ns, bound| {
+            total += ns;
+            if (bound > 0) {
+                busy_total += ns;
+                busy_frames += 1;
+                rebinds += bound;
+            }
+        }
         const before_paint = counter.allocated_bytes;
         for (&painted) |*ns| {
             const t0 = clock.now(d.io);
@@ -991,10 +1033,14 @@ const Check = struct {
             ns.* = @intCast(t0.durationTo(clock.now(d.io)).toNanoseconds());
         }
         const paint_bytes = counter.allocated_bytes - before_paint;
+        var paint_total: u64 = 0;
+        for (painted) |ns| paint_total += ns;
         std.mem.sort(u64, &input, {}, std.sort.asc(u64));
         std.mem.sort(u64, &painted, {}, std.sort.asc(u64));
         c.expect(input_bytes == 0, "scrolling the dynamic list allocated {d} bytes", .{input_bytes});
-        std.debug.print("controls-demo bench: dynamic list ({d} rows, 1 to 5 lines), 600 frames: median {d} us per frame scrolling (input, bind, measure, layout), p95 {d} us, {d} bytes allocated; with the display list collected median {d} us, p95 {d} us, {d} bytes\n", .{ big_rows, input[300] / 1000, input[570] / 1000, input_bytes, painted[300] / 1000, painted[570] / 1000, paint_bytes });
+        const per_bind = if (rebinds == 0) 0 else busy_total / rebinds / 1000;
+        const busy_mean = if (busy_frames == 0) 0 else busy_total / busy_frames / 1000;
+        std.debug.print("controls-demo bench: dynamic list ({d} rows, 1 to 5 lines), 600 frames scrolling (input, bind, measure, layout): median {d} us (a frame that binds nothing), mean {d} us, p95 {d} us; {d} frames rebound {d} rows: mean {d} us per such frame, {d} us per rebound row; {d} bytes allocated. With the display list collected: median {d} us, mean {d} us, p95 {d} us, {d} bytes\n", .{ big_rows, input[300] / 1000, total / 600 / 1000, input[570] / 1000, busy_frames, rebinds, busy_mean, per_bind, input_bytes, painted[300] / 1000, paint_total / 600 / 1000, painted[570] / 1000, paint_bytes });
         try d.clickNode("Tabs/tab1");
     }
 
