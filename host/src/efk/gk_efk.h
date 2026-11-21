@@ -71,6 +71,9 @@ typedef struct gk_efk_gpu {
     // Optional: one-time diagnostics (unsupported effect features). `log_user` must outlive the manager.
     void (*log)(void* user, const char* message);
     void* log_user;
+    // GPU particles: the host supports the compute shaders (gk_efk_compute_frame) and sized the pool in particles.
+    bool gpu_particles;
+    uint32_t particle_capacity;
 } gk_efk_gpu;
 
 typedef struct gk_efk_options {
@@ -160,6 +163,7 @@ typedef enum gk_efk_shader {
     GK_EFK_SHADER_AD_MODEL_UNLIT,
     GK_EFK_SHADER_AD_MODEL_LIT,
     GK_EFK_SHADER_AD_MODEL_DISTORTION,
+    GK_EFK_SHADER_GPU_PARTICLES, // instanced model draw, vertex shader reads particle storage buffers
     GK_EFK_SHADER_COUNT,
 } gk_efk_shader;
 
@@ -167,7 +171,29 @@ typedef enum gk_efk_texture_kind {
     GK_EFK_TEXTURE_WHITE = 0, // 1x1 white, also where an effect has no texture
     GK_EFK_TEXTURE_NORMAL = 1, // 1x1 flat normal
     GK_EFK_TEXTURE_IMAGE = 2, // `texture` is the host handle
+    GK_EFK_TEXTURE_DATA = 3, // compute only: pixels the renderer made (noise, gradient), see gk_efk_texref
 } gk_efk_texture_kind;
+
+// A storage buffer used by GPU particles, keyed by a never reused id. The host creates it the first time it sees the id.
+// `data` holds the initial contents; NULL means zeroes. Read-write buffers are the particle and trail pools.
+typedef struct gk_efk_buffer {
+    uint64_t id;
+    uint32_t bytes; // 0: slot unused
+    uint32_t read_write;
+    const void* data;
+} gk_efk_buffer;
+
+// A texture in a compute dispatch.
+typedef struct gk_efk_texref {
+    uint8_t kind; // gk_efk_texture_kind; WHITE when the slot is unused
+    uint8_t filter; // 0 nearest, 1 linear
+    uint8_t wrap; // 0 clamp, 1 repeat, 2 mirror
+    uint8_t dimension; // DATA: 2 or 3
+    void* texture; // IMAGE
+    uint64_t id; // DATA: never reused
+    const void* data; // DATA: RGBA8, width * height * depth texels
+    uint32_t width, height, depth;
+} gk_efk_texref;
 
 #define GK_EFK_TEXTURE_SLOTS 8
 // Sprites per batch. A batch draws with a shared 16-bit index buffer of this many quads, so 4 * this < 65536.
@@ -192,6 +218,10 @@ typedef struct gk_efk_draw {
     const void* vertex_data;
     const void* index_data;
     uint32_t vertex_bytes, index_bytes;
+    // GK_EFK_SHADER_GPU_PARTICLES: vertex uniform slots 0..2 and fragment slots 0..1 (offsets into gk_efk_frame.uniforms,
+    // replacing vs/ps above), the particle and trail pools for vertex storage slots 0 and 1, and textures at bindings 2 and 3.
+    uint32_t gpu_offset[5], gpu_size[5];
+    gk_efk_buffer storage[2];
     uint32_t texture_count;
     uint8_t texture_kind[GK_EFK_TEXTURE_SLOTS]; // gk_efk_texture_kind
     uint8_t filter[GK_EFK_TEXTURE_SLOTS]; // 0 nearest, 1 linear
@@ -215,6 +245,41 @@ typedef struct gk_efk_frame {
 // `only` limits it to one handle (every layer bit then applies to it, draws are tagged layer 0), or
 // GK_EFK_INVALID_HANDLE for all. Uses the camera from gk_efk_set_camera.
 gk_efk_status gk_efk_record(gk_efk_manager* manager, uint32_t layer_mask, gk_efk_handle only, gk_efk_frame* out) GK_EFK_NOEXCEPT;
+typedef enum gk_efk_compute_shader {
+    GK_EFK_COMPUTE_CLEAR, // 256 threads per group; read-write storage: particles
+    GK_EFK_COMPUTE_SPAWN, // 1 thread per group; read-write storage slot 0: particles; read-only slot 1: emit points
+    GK_EFK_COMPUTE_UPDATE, // 256 threads per group; read-write storage: particles, trails; samplers 2 (noise, 3D), 4 (gradient)
+    GK_EFK_COMPUTE_SHADER_COUNT,
+} gk_efk_compute_shader;
+
+// One recorded GPU particle dispatch: uniform slots 0..2 (compute uniform slots), storage buffers and textures by
+// Effekseer's resource slot (storage slot n is storage slot n of the shader, texture slot n is sampler binding n).
+typedef struct gk_efk_dispatch {
+    uint32_t shader; // gk_efk_compute_shader
+    uint32_t groups[3];
+    uint32_t uniform_offset[3], uniform_size[3];
+    gk_efk_buffer storage[2];
+    gk_efk_texref textures[5];
+} gk_efk_dispatch;
+
+typedef struct gk_efk_compute_frame {
+    const gk_efk_dispatch* ops;
+    uint32_t count;
+    const uint8_t* uniforms;
+    uint32_t uniform_bytes;
+    uint32_t growths; // like gk_efk_frame.growths
+} gk_efk_compute_frame;
+
+// Runs Effekseer's GPU particle compute step for every update since the last call and records its dispatches: emitters
+// are cleared, spawned and updated in that order. GK_EFK_OK with no ops when nothing is pending. Call it before
+// gk_efk_record and execute the ops before the frame's render passes. Needs options.gpu->gpu_particles.
+gk_efk_status gk_efk_record_compute(gk_efk_manager* manager, gk_efk_compute_frame* out) GK_EFK_NOEXCEPT;
+// Alive GPU particle emitters and the particles they hold (an estimate Effekseer computes from time, not a readback).
+uint32_t gk_efk_gpu_emitters(gk_efk_manager* manager) GK_EFK_NOEXCEPT;
+int32_t gk_efk_gpu_particles(gk_efk_manager* manager) GK_EFK_NOEXCEPT;
+// Blend types (bit n: AlphaBlendType n) the effect's GPU particle nodes draw with, so a host can create pipelines early.
+uint32_t gk_efk_effect_gpu_blends(const gk_efk_effect* effect) GK_EFK_NOEXCEPT;
+
 // Advances one effect by `frames` Effekseer frames (1/60 s) without touching the others.
 void gk_efk_update_handle(gk_efk_manager* manager, gk_efk_handle handle, float frames) GK_EFK_NOEXCEPT;
 // Ids of model buffers (gk_efk_draw.vertex_id/index_id) freed since the last call; the host releases its copies.

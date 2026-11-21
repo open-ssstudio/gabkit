@@ -1541,7 +1541,9 @@ pub const Drawer = struct {
                 if (j < i) seen = true;
                 mask |= @as(u32, 1) << other.layer;
             }
-            if (!seen) try layer.manager.prepare(cmd, mask);
+            if (seen) continue;
+            try layer.manager.compute(cmd);
+            try layer.manager.prepare(cmd, mask);
         }
     }
 

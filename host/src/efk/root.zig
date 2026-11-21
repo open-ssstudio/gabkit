@@ -88,6 +88,12 @@ pub const Options = struct {
     /// state. It must not move and must outlive the manager and every effect loaded from it (their textures are
     /// GPU resources). Effects are released with `Effect.release` before the drawer goes away.
     drawer: ?*host.gpu.Drawer = null,
+    /// Run GPU particle nodes. They need compute shaders with 256 threads per workgroup; a device that cannot (see
+    /// `Manager.gpuParticlesSupported`) skips those nodes, and setting this to false does the same.
+    gpu_particles: bool = true,
+    /// Particles the GPU particle pool holds, shared by every playing effect (trails get four times as many slots). A
+    /// pool of this size costs about 100 bytes of GPU memory per particle.
+    gpu_particle_capacity: u32 = 64 * 1024,
 };
 
 pub const LoadOptions = struct {
@@ -182,7 +188,7 @@ pub const Manager = struct {
         else
             options.allocator == null;
         if (allocator_refs > 0 and !same) return error.ManagerUnavailable;
-        const state: ?*render.State = if (options.drawer) |drawer| render.State.create(drawer) catch return error.ManagerUnavailable else null;
+        const state: ?*render.State = if (options.drawer) |drawer| render.State.create(drawer, options.gpu_particles) catch return error.ManagerUnavailable else null;
         errdefer if (state) |s| s.destroy();
         const first = allocator_refs == 0;
         if (first) hook_allocator = options.allocator;
@@ -194,6 +200,8 @@ pub const Manager = struct {
             .destroy_user = s.device,
             .log = logMessage,
             .log_user = null,
+            .gpu_particles = s.gpu_particles,
+            .particle_capacity = options.gpu_particle_capacity,
         };
         const c_options: c.gk_efk_options = .{
             .max_instances = options.max_instances,
@@ -333,9 +341,26 @@ pub const Manager = struct {
         self.setCamera(&view, &projection);
     }
 
-    /// GPU particles are not implemented.
-    pub fn compute(self: Manager) Error!void {
-        try check(c.gk_efk_compute(self.ptr));
+    /// Whether GPU particle nodes run: the manager has a drawer, `Options.gpu_particles` is set and the device allows
+    /// compute workgroups of 256 threads. Otherwise those nodes are skipped and `Effect.unsupported` reports them.
+    pub fn gpuParticlesSupported(self: Manager) bool {
+        return if (self.state) |s| s.gpu_particles else false;
+    }
+
+    /// Alive GPU particle emitters, and the particles they hold (Effekseer's estimate from emitter time, not a readback).
+    pub fn gpuParticles(self: Manager) struct { emitters: u32, particles: u32 } {
+        return .{ .emitters = c.gk_efk_gpu_emitters(self.ptr), .particles = @intCast(@max(0, c.gk_efk_gpu_particles(self.ptr))) };
+    }
+
+    /// Runs the compute step of GPU particle emitters for every `update` since the last call, in compute passes on `cmd`:
+    /// clear new emitters, spawn, update. Call it outside any render pass, before `prepare`; the drawer does for a frame's
+    /// effects layers. Does nothing when GPU particles are unsupported or nothing was updated.
+    pub fn compute(self: Manager, cmd: *sdl.SDL_GPUCommandBuffer) !void {
+        const state = self.state orelse return error.NoRenderer;
+        if (!state.gpu_particles) return;
+        var frame: c.gk_efk_compute_frame = undefined;
+        try check(c.gk_efk_record_compute(self.ptr, &frame));
+        try state.runCompute(self.ptr, cmd, &frame);
     }
 
     /// Colour format of the render pass `draw` records into; the drawer sets it for its own passes. The default is the
@@ -378,6 +403,7 @@ pub const Manager = struct {
         const cmd = sdl.SDL_AcquireGPUCommandBuffer(state.device) orelse return error.GpuCommand;
         errdefer _ = sdl.SDL_CancelGPUCommandBuffer(cmd);
         for (effects) |effect| {
+            try self.warmGpuParticles(state, effect);
             const handle = self.play(effect, 0, 0, 0);
             defer {
                 self.setShown(handle, false);
@@ -391,6 +417,21 @@ pub const Manager = struct {
             }
         }
         if (!sdl.SDL_SubmitGPUCommandBuffer(cmd)) return error.GpuSubmit;
+    }
+
+    /// GPU particle render pipelines the effects will need (their blend types), made by `warm` too.
+    fn warmGpuParticles(self: Manager, state: *render.State, effect: Effect) !void {
+        if (!state.gpu_particles) return;
+        const blends = c.gk_efk_effect_gpu_blends(effect.ptr);
+        for (0..8) |blend| {
+            if (blends & (@as(u32, 1) << @intCast(blend)) == 0) continue;
+            var probe = std.mem.zeroes(c.gk_efk_draw);
+            probe.shader = c.GK_EFK_SHADER_GPU_PARTICLES;
+            probe.blend = @intCast(blend);
+            probe.cull = 2;
+            _ = try state.pipeline(&probe);
+        }
+        _ = self;
     }
 
     pub fn stats(self: Manager) RenderStats {

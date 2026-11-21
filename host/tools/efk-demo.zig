@@ -37,6 +37,9 @@ const specs = [_]Spec{
     .{ .file = "Simple_Ribbon_Parent.efk", .x = 280, .y = 270, .layer = 0, .magnification = 40 },
     .{ .file = "block_simple.efk", .x = 420, .y = 250, .layer = 0, .magnification = 6 },
     .{ .file = "block.efk", .x = 540, .y = 250, .layer = 0, .magnification = 6 },
+    // GPU particles: compute shaders move them, a vertex shader reads the pool.
+    .{ .file = "GpuParticles_sprite_simple.efkefc", .x = 470, .y = 170, .layer = 0, .magnification = 20 },
+    .{ .file = "GpuParticles_trails_simple.efkefc", .x = 170, .y = 180, .layer = 0, .magnification = 20 },
     // Straddles the pillar and draws above it.
     .{ .file = "square_r.efkefc", .x = 320, .y = 180, .layer = 1, .magnification = 4 },
     // Straddles the pillar and draws below it.
@@ -271,6 +274,9 @@ fn runCheck(init: std.process.Init) !void {
     var upload_total: u64 = 0;
     var upload_max: u32 = 0;
     var instances_max: u32 = 0;
+    var dispatch_total: u64 = 0;
+    var emitters_max: u32 = 0;
+    var particles_max: u32 = 0;
     const frames = 600;
     for (0..frames) |_| {
         demo.update(dt);
@@ -281,6 +287,10 @@ fn runCheck(init: std.process.Init) !void {
         upload_total += s.upload_bytes;
         upload_max = @max(upload_max, s.upload_bytes);
         instances_max = @max(instances_max, demo.manager.totalInstanceCount());
+        dispatch_total += s.dispatches;
+        const live = demo.manager.gpuParticles();
+        emitters_max = @max(emitters_max, live.emitters);
+        particles_max = @max(particles_max, live.particles);
     }
     const stats = demo.manager.stats();
     const gabkit_bytes = gabkit.allocated_bytes - gabkit_before;
@@ -290,6 +300,10 @@ fn runCheck(init: std.process.Init) !void {
         .{ frames, demo.loaded, instances_max, draws_total / frames, draws_max, stats.pipelines, stats.pipelines - warm_pipelines, upload_total / frames, upload_max, stats.model_buffers },
     );
     std.debug.print(
+        "efk-demo GPU particles {s}: {d:.1} compute dispatches/frame, {d} emitters active (max), {d} particles (max)\n",
+        .{ if (demo.manager.gpuParticlesSupported()) "supported" else "unsupported on this device", @as(f64, @floatFromInt(dispatch_total)) / frames, emitters_max, particles_max },
+    );
+    std.debug.print(
         "efk-demo allocation over {d} warm frames: GabKit {d} bytes, Effekseer hooks {d} bytes ({d:.1} per frame), renderer buffer growths {d}\n",
         .{ frames, gabkit_bytes, hooks_bytes, @as(f64, @floatFromInt(hooks_bytes)) / frames, stats.growths - warm_growths },
     );
@@ -297,6 +311,7 @@ fn runCheck(init: std.process.Init) !void {
     if (stats.pipelines != warm_pipelines) return error.PipelineAfterWarmup;
     if (stats.growths != warm_growths) return error.BufferGrowth;
     if (draws_max == 0) return error.NothingDrawn;
+    if (demo.manager.gpuParticlesSupported() and (dispatch_total == 0 or emitters_max == 0)) return error.GpuParticlesIdle;
 }
 
 fn runShot(init: std.process.Init, opts: Options, path: []const u8) !void {

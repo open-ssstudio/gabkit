@@ -12,6 +12,9 @@ const square_r = @embedFile("data/efk/square_r.efkefc");
 const laser = @embedFile("data/efk/Laser01.efkefc");
 const block = @embedFile("data/efk/block_simple.efk");
 const block_lit = @embedFile("data/efk/block.efk");
+const gpu_sprites = @embedFile("data/efk/GpuParticles_sprite_simple.efkefc");
+const gpu_trails = @embedFile("data/efk/GpuParticles_trails_simple.efkefc");
+const gpu_mesh = @embedFile("data/efk/GpuParticles_mesh_simple.efkefc");
 
 const Files = struct {
     const entries = [_]struct { []const u8, []const u8 }{
@@ -20,6 +23,8 @@ const Files = struct {
         .{ "Texture/Particle02.png", @embedFile("data/efk/Texture/Particle02.png") },
         .{ "Texture/stonewallnormal_mini.png", @embedFile("data/efk/Texture/stonewallnormal_mini.png") },
         .{ "Model/block.efkmodel", @embedFile("data/efk/Model/block.efkmodel") },
+        .{ "Model/Cube.efkmodel", @embedFile("data/efk/Model/Cube.efkmodel") },
+        .{ "Texture/Cloud01.png", @embedFile("data/efk/Texture/Cloud01.png") },
     };
 
     fn read(_: ?*anyopaque, path: [:0]const u8) ?[]const u8 {
@@ -43,6 +48,10 @@ const Rig = struct {
 
     /// In place: the manager keeps a pointer to the drawer.
     fn start(rig: *Rig) !void {
+        try rig.startWith(true);
+    }
+
+    fn startWith(rig: *Rig, gpu_particles: bool) !void {
         sdl.SDL_SetMainReady();
         try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen", sdl.SDL_HINT_OVERRIDE));
         try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
@@ -57,7 +66,7 @@ const Rig = struct {
         errdefer rig.drawer.deinit();
         rig.target = try gpu.Offscreen.init(rig.device, size, size);
         errdefer rig.target.deinit();
-        rig.manager = try efk.Manager.init(.{ .max_instances = 500, .allocator = std.testing.allocator, .drawer = &rig.drawer });
+        rig.manager = try efk.Manager.init(.{ .max_instances = 500, .allocator = std.testing.allocator, .drawer = &rig.drawer, .gpu_particles = gpu_particles, .gpu_particle_capacity = 16 * 1024 });
         rig.manager.setPixelCamera(size, size, 0, 0);
     }
 
@@ -317,4 +326,123 @@ test "reloading an effect redraws its playing instances with the new data" {
     const textured = try rig.load(laser, 10);
     defer textured.release();
     try rig.manager.reloadEffect(textured, laser, Files.loader);
+}
+
+/// Plays a GPU particle effect at the centre and renders it after `frames` updates.
+fn playGpu(rig: *Rig, bytes: []const u8, magnification: f32, frames: usize) !efk.Effect {
+    const effect = try rig.load(bytes, magnification);
+    errdefer effect.release();
+    _ = rig.manager.play(effect, 64, 64, 0);
+    for (0..frames) |_| {
+        rig.manager.update(1.0 / 60.0);
+        try rig.render(&.{.{ .effects = .{ .manager = rig.manager } }}, background);
+    }
+    return effect;
+}
+
+test "GPU particles run in compute passes and draw sprites, trails and meshes from storage buffers" {
+    var rig: Rig = .{};
+    try rig.start();
+    defer rig.stop();
+    if (!rig.manager.gpuParticlesSupported()) {
+        std.debug.print("GPU particle test skipped: device allows {d} compute threads\n", .{rig.device.max_compute_threads});
+        return error.SkipZigTest;
+    }
+    const cases = [_]struct { name: []const u8, bytes: []const u8, magnification: f32 }{
+        .{ .name = "sprites", .bytes = gpu_sprites, .magnification = 20 },
+        .{ .name = "trails", .bytes = gpu_trails, .magnification = 20 },
+        .{ .name = "meshes", .bytes = gpu_mesh, .magnification = 8 },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("GPU particle case {s}\n", .{case.name});
+        const effect = try playGpu(&rig, case.bytes, case.magnification, 45);
+        defer effect.release();
+        try std.testing.expect(!effect.unsupported().gpu_particles);
+        const live = rig.manager.gpuParticles();
+        try std.testing.expect(live.emitters >= 1 and live.particles > 0);
+        try std.testing.expect(rig.manager.stats().dispatches > 0);
+        // The draw is one instanced call per emitter, and its pools are resident.
+        var draws: usize = 0;
+        for (rig.drawn()) |d| {
+            if (d.shader != c.GK_EFK_SHADER_GPU_PARTICLES) continue;
+            draws += 1;
+            try std.testing.expect(d.instance_count >= 256 and d.index_count > 0);
+        }
+        try std.testing.expect(draws >= 1);
+        const box = rig.changed(background);
+        try std.testing.expect(box.count > 40);
+        // Particles spread around the spawn point and stay in the frame's neighbourhood.
+        try std.testing.expect(box.x0 < 100 and box.x1 > 28 and box.y0 < 100 and box.y1 > 28);
+        rig.manager.stopAll();
+        rig.manager.update(1.0 / 60.0);
+        for (0..3) |_| try rig.render(&.{.{ .effects = .{ .manager = rig.manager } }}, background);
+    }
+}
+
+test "GPU particle runs are reproducible" {
+    var results: [2][size * size * 4]u8 = undefined;
+    var counts: [2]u32 = undefined;
+    for (&results, &counts) |*pixels, *count| {
+        var rig: Rig = .{};
+        try rig.start();
+        defer rig.stop();
+        if (!rig.manager.gpuParticlesSupported()) return error.SkipZigTest;
+        const effect = try playGpu(&rig, gpu_sprites, 20, 40);
+        defer effect.release();
+        count.* = rig.manager.gpuParticles().particles;
+        @memcpy(pixels, &rig.pixels);
+    }
+    // Effekseer seeds each emitter from the manager's generator, which is seeded the same way: same counts, same pixels.
+    try std.testing.expectEqual(counts[0], counts[1]);
+    try std.testing.expect(counts[0] > 0);
+    try std.testing.expectEqualSlices(u8, &results[0], &results[1]);
+}
+
+test "a device without GPU particles skips those nodes cleanly" {
+    var rig: Rig = .{};
+    try rig.startWith(false);
+    defer rig.stop();
+    try std.testing.expect(!rig.manager.gpuParticlesSupported());
+    const effect = try playGpu(&rig, gpu_sprites, 20, 30);
+    defer effect.release();
+    try std.testing.expect(effect.unsupported().gpu_particles);
+    try std.testing.expectEqual(@as(u32, 0), rig.manager.gpuParticles().emitters);
+    try std.testing.expectEqual(@as(u32, 0), rig.manager.stats().dispatches);
+    try std.testing.expectEqual(@as(usize, 0), rig.changed(background).count);
+    // Other effects keep drawing next to it.
+    const square = try rig.load(square_r, 4);
+    defer square.release();
+    _ = rig.manager.play(square, 64, 64, 0);
+    for (0..3) |_| rig.manager.update(1.0 / 60.0);
+    try rig.render(&.{.{ .effects = .{ .manager = rig.manager } }}, background);
+    try std.testing.expectEqual([3]u8{ 255, 0, 0 }, rig.at(64, 64));
+}
+
+test "warm GPU particles allocate nothing and create no pipelines" {
+    var rig: Rig = .{};
+    try rig.start();
+    defer rig.stop();
+    if (!rig.manager.gpuParticlesSupported()) return error.SkipZigTest;
+    const effects = [_]efk.Effect{ try rig.load(gpu_sprites, 12), try rig.load(gpu_trails, 12) };
+    defer for (effects) |e| e.release();
+    try rig.manager.warm(&effects, .{});
+    for (effects, 0..) |e, i| _ = rig.manager.play(e, 44 + @as(f32, @floatFromInt(i)) * 40, 64, 0);
+    const fx: gpu.Layer = .{ .effects = .{ .manager = rig.manager } };
+    for (0..90) |_| {
+        rig.manager.update(1.0 / 60.0);
+        try rig.render(&.{fx}, background);
+    }
+    const before = rig.counter.allocated_bytes;
+    const pipelines = rig.manager.stats().pipelines;
+    const growths = rig.manager.stats().growths;
+    var dispatches: u32 = 0;
+    for (0..120) |_| {
+        rig.manager.update(1.0 / 60.0);
+        try rig.render(&.{fx}, background);
+        dispatches += rig.manager.stats().dispatches;
+    }
+    try std.testing.expect(dispatches >= 120);
+    try std.testing.expectEqual(before, rig.counter.allocated_bytes);
+    try std.testing.expectEqual(pipelines, rig.manager.stats().pipelines);
+    try std.testing.expectEqual(growths, rig.manager.stats().growths);
 }

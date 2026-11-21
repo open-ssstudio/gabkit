@@ -5,6 +5,7 @@ const sdl = @import("../../root.zig").sdl;
 const VulkanDevices = opaque {};
 extern fn gk_probe_vulkan() ?*VulkanDevices;
 extern fn gk_vulkan_atlas_limit(probe: *const VulkanDevices, selected: [*:0]const u8, max_layers: *u32) bool;
+extern fn gk_vulkan_compute_limit(probe: *const VulkanDevices, selected: [*:0]const u8) u32;
 pub const rgba = sdl.SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
 pub const coverage = sdl.SDL_GPU_TEXTUREFORMAT_R8_UNORM;
 
@@ -12,6 +13,8 @@ pub const Device = struct {
     handle: *sdl.SDL_GPUDevice,
     metal: bool,
     max_array_layers: u32,
+    /// Most threads in one compute workgroup (Vulkan guarantees only 128), 0 when unknown. Metal allows 1024.
+    max_compute_threads: u32,
 
     /// SDL_GetError carries a diagnostic usable by the game's startup UI.
     pub fn init() !Device {
@@ -52,9 +55,10 @@ pub const Device = struct {
             _ = sdl.SDL_SetError("GPU requires sampled R8 array textures and RGBA8 color targets");
             return error.GpuUnavailable;
         }
-        var device: Device = .{ .handle = handle, .metal = metal, .max_array_layers = 2048 }; // Metal array texture limit.
+        var device: Device = .{ .handle = handle, .metal = metal, .max_array_layers = 2048, .max_compute_threads = if (metal) 1024 else 0 }; // Metal array texture limit.
         if (probe) |devices| {
             if (!gk_vulkan_atlas_limit(devices, device.name(), &device.max_array_layers)) return error.GpuUnavailable;
+            device.max_compute_threads = gk_vulkan_compute_limit(devices, device.name());
         }
         return device;
     }
@@ -99,6 +103,7 @@ const VulkanCandidate = extern struct {
     conformant: bool = true,
     modern: bool = false,
     max_layers: u32 = 0,
+    max_compute_threads: u32 = 0,
     name: [256]u8 = @splat(0),
 };
 

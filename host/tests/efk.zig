@@ -148,7 +148,8 @@ test "bad input and the allocator contract" {
 test "a manager without a drawer cannot draw and the camera helpers follow Effekseer's layout" {
     const m = try efk.Manager.init(.{ .max_instances = 10 });
     defer m.deinit();
-    try std.testing.expectError(error.NotImplemented, m.compute());
+    try std.testing.expectError(error.NoRenderer, m.compute(@ptrFromInt(16)));
+    try std.testing.expect(!m.gpuParticlesSupported());
     try std.testing.expectError(error.NoRenderer, m.prepare(@ptrFromInt(16), 1));
     try std.testing.expectError(error.NoRenderer, m.draw(@ptrFromInt(16), 0));
 

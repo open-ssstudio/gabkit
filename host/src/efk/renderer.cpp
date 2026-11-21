@@ -1,5 +1,7 @@
 #include "renderer.h"
 
+#include <Effekseer/Effekseer.InstanceGlobal.h>
+#include <EffekseerRendererCommon/EffekseerRenderer.GpuParticles.h>
 #include <EffekseerRendererCommon/EffekseerRenderer.ModelRendererBase.h>
 #include <EffekseerRendererCommon/GraphicsDeviceCPU.h>
 #include <EffekseerRendererCommon/EffekseerRenderer.RenderStateBase.h>
@@ -24,6 +26,11 @@ static_assert(sizeof(Effekseer::Model::Vertex) == 68);
 
 namespace gk_efk {
 
+uint64_t next_resource_id() {
+    static uint64_t counter = 0;
+    return ++counter;
+}
+
 void log_once(const gk_efk_gpu& gpu, bool& flag, const char* message) {
     if (flag) return;
     flag = true;
@@ -37,14 +44,7 @@ namespace efk = Effekseer;
 constexpr int32_t kSquareMax = GK_EFK_SQUARE_MAX;
 constexpr int kModelInstances = 40; // the model shaders index mModel_Inst[40]
 
-struct ReleaseQueue {
-    std::vector<uint64_t> ids;
-};
-
-uint64_t next_id() {
-    static uint64_t counter = 0;
-    return ++counter;
-}
+uint64_t next_id() { return next_resource_id(); }
 
 class VertexBuffer final : public EffekseerRendererCPU::Backend::VertexBuffer {
 public:
@@ -77,9 +77,81 @@ private:
     std::shared_ptr<ReleaseQueue> queue_;
 };
 
+class UniformBuffer final : public efk::Backend::UniformBuffer {
+public:
+    std::vector<uint8_t> bytes;
+};
+
+class StorageBuffer final : public efk::Backend::StorageBuffer {
+public:
+    StorageBuffer(uint32_t size, bool read_write, const void* initial, std::shared_ptr<ReleaseQueue> queue)
+        : id(next_id()), bytes(size), rw(read_write), queue_(std::move(queue)) {
+        if (initial != nullptr) data.assign(static_cast<const uint8_t*>(initial), static_cast<const uint8_t*>(initial) + size);
+    }
+    ~StorageBuffer() override { queue_->ids.push_back(id); }
+    const uint64_t id;
+    const uint32_t bytes;
+    const bool rw;
+    std::vector<uint8_t> data;
+
+private:
+    std::shared_ptr<ReleaseQueue> queue_;
+};
+
+// Which GPU particle shader a pipeline runs: a compute shader (gk_efk_compute_shader) or, as kRenderShader, the draw.
+constexpr int kRenderShader = GK_EFK_COMPUTE_SHADER_COUNT;
+
+class GpuShader final : public efk::Backend::Shader {
+public:
+    explicit GpuShader(int shader_kind) : kind(shader_kind) {}
+    const int kind;
+};
+
+class Pipeline final : public efk::Backend::PipelineState {
+public:
+    efk::Backend::PipelineStateParameter params;
+};
+
+class VertexLayout final : public efk::Backend::VertexLayout {};
+
+class Recorder;
+
 class Device final : public efk::Backend::GraphicsDevice {
 public:
     std::shared_ptr<ReleaseQueue> queue = std::make_shared<ReleaseQueue>();
+    gk_efk_gpu gpu{};
+    Recorder* recorder = nullptr;
+
+    efk::Backend::UniformBufferRef CreateUniformBuffer(int32_t size, const void* data) override {
+        auto buffer = efk::MakeRefPtr<UniformBuffer>();
+        buffer->bytes.resize(static_cast<size_t>(size));
+        if (data != nullptr) std::memcpy(buffer->bytes.data(), data, buffer->bytes.size());
+        return buffer;
+    }
+    bool UpdateUniformBuffer(efk::Backend::UniformBufferRef& buffer, int32_t size, int32_t offset, const void* data) override {
+        auto* uniform = static_cast<UniformBuffer*>(buffer.Get());
+        if (uniform->bytes.size() < static_cast<size_t>(offset + size)) uniform->bytes.resize(static_cast<size_t>(offset + size));
+        std::memcpy(uniform->bytes.data() + offset, data, static_cast<size_t>(size));
+        return true;
+    }
+    efk::Backend::StorageBufferRef CreateStorageBuffer(int32_t count, int32_t element, const void* data,
+                                                       efk::Backend::StorageBufferUsage usage) override {
+        return efk::MakeRefPtr<StorageBuffer>(static_cast<uint32_t>(count) * static_cast<uint32_t>(element),
+                                              usage == efk::Backend::StorageBufferUsage::ReadWrite, data, queue);
+    }
+    efk::Backend::TextureRef CreateTexture(const efk::Backend::TextureParameter& parameter, const efk::CustomVector<uint8_t>& data) override {
+        return efk::MakeRefPtr<Texture>(gpu, parameter, data.data(), data.size(), queue);
+    }
+    efk::Backend::VertexLayoutRef CreateVertexLayout(const efk::Backend::VertexLayoutElement*, int32_t) override {
+        return efk::MakeRefPtr<VertexLayout>();
+    }
+    efk::Backend::PipelineStateRef CreatePipelineState(const efk::Backend::PipelineStateParameter& parameter) override {
+        auto pipeline = efk::MakeRefPtr<Pipeline>();
+        pipeline->params = parameter;
+        return pipeline;
+    }
+    void Dispatch(const efk::Backend::DispatchParameter& parameter) override;
+    void Draw(const efk::Backend::DrawParameter& parameter) override;
 
     efk::Backend::VertexBufferRef CreateVertexBuffer(int32_t size, const void* data, bool dynamic) override {
         return efk::MakeRefPtr<VertexBuffer>(size, data, dynamic, queue);
@@ -144,6 +216,66 @@ private:
 
 class Recorder;
 
+// Effekseer's own GPU particle system on the recording device: its compute and draw calls land in the recorder. Draws
+// belong to the layer of their emitter's effect, which the stock RenderFrame ignores, so it is called once per layer
+// with the other layers' emitters hidden.
+class GpuSystem final : public EffekseerRenderer::GpuParticleSystem {
+public:
+    explicit GpuSystem(EffekseerRenderer::Renderer* renderer) : EffekseerRenderer::GpuParticleSystem(renderer) {
+        hidden_.reserve(64);
+    }
+
+    bool InitSystem(const Settings& settings) override {
+        if (!EffekseerRenderer::GpuParticleSystem::InitSystem(settings)) return false;
+        Shaders shaders;
+        shaders.CsParticleClear = efk::MakeRefPtr<GpuShader>(GK_EFK_COMPUTE_CLEAR);
+        shaders.CsParticleSpawn = efk::MakeRefPtr<GpuShader>(GK_EFK_COMPUTE_SPAWN);
+        shaders.CsParticleUpdate = efk::MakeRefPtr<GpuShader>(GK_EFK_COMPUTE_UPDATE);
+        shaders.RsParticleRender = efk::MakeRefPtr<GpuShader>(kRenderShader);
+        return SetShaders(shaders);
+    }
+
+    void RenderFrame(const Context& context) override {
+        hidden_.clear();
+        for (auto& emitter : emitters_) {
+            if (emitter.IsAlive() && emitter.InstanceGlobal != nullptr &&
+                (static_cast<uint32_t>(emitter.InstanceGlobal->GetLayerBits()) & layer_mask) == 0) {
+                hidden_.push_back({&emitter, emitter.Data.FlagBits});
+                emitter.Data.FlagBits = 0;
+            }
+        }
+        EffekseerRenderer::GpuParticleSystem::RenderFrame(context);
+        for (const auto& hidden : hidden_) hidden.emitter->Data.FlagBits = hidden.flags;
+    }
+
+    uint32_t emitter_count() const {
+        uint32_t count = 0;
+        for (const auto& emitter : emitters_) count += emitter.IsAlive() ? 1 : 0;
+        return count;
+    }
+
+    int32_t particle_count() {
+        int32_t count = 0;
+        for (size_t i = 0; i < emitters_.size(); ++i) {
+            const auto& emitter = emitters_[i];
+            if (!emitter.IsAlive()) continue;
+            bool first = true; // count each effect instance once
+            for (size_t j = 0; j < i; ++j) first &= !(emitters_[j].IsAlive() && emitters_[j].InstanceGlobal == emitter.InstanceGlobal);
+            if (first) count += GetParticleCount(emitter.InstanceGlobal);
+        }
+        return count;
+    }
+
+    uint32_t layer_mask = 0xffffffffu;
+
+private:
+    struct Hidden {
+        Emitter* emitter;
+        uint32_t flags;
+    };
+    std::vector<Hidden> hidden_;
+};
+
 class ModelRenderer final : public EffekseerRenderer::ModelRendererBase {
 public:
     explicit ModelRenderer(Recorder* renderer);
@@ -167,6 +299,8 @@ public:
 
     bool Initialize() {
         device_ = efk::MakeRefPtr<Device>();
+        device_->gpu = gpu_;
+        device_->recorder = this;
         render_state_ = new RenderState();
         GetImpl()->InternalVertexBuffer = std::make_shared<EffekseerRenderer::VertexBufferRing>(
             device_, EffekseerRenderer::GetMaximumVertexSizeInAllTypes() * kSquareMax * 4, 1);
@@ -194,6 +328,8 @@ public:
         impl->CreateProxyTextures(this);
         impl->isSoftParticleEnabled = false;
         draws_.reserve(512);
+        dispatches_.reserve(256);
+        compute_uniforms_.reserve(1 << 16);
         vertices_.reserve(1 << 20);
         uniforms_.reserve(1 << 18);
         return true;
@@ -201,7 +337,7 @@ public:
 
     gk_efk_status record(efk::Manager* manager, const efk::Matrix44& view, const efk::Matrix44& projection, uint32_t layer_mask,
                          efk::Handle only, gk_efk_frame* out) {
-        const size_t capacity_before = draws_.capacity() + vertices_.capacity() + uniforms_.capacity();
+        const size_t capacity_before = capacity();
         draws_.clear();
         vertices_.clear();
         uniforms_.clear();
@@ -216,6 +352,7 @@ public:
         for (uint32_t layer = 0; layer < 32; ++layer) {
             if ((layer_mask & (1u << layer)) == 0) continue;
             layer_ = only >= 0 ? 0 : layer;
+            if (gpu_system_ != nullptr) gpu_system_->layer_mask = 1u << layer;
             parameter.CameraCullingMask = only >= 0 ? -1 : static_cast<int32_t>(1u << layer);
             BeginRendering();
             if (only >= 0) {
@@ -226,7 +363,7 @@ public:
             EndRendering();
             if (only >= 0) break;
         }
-        if (draws_.capacity() + vertices_.capacity() + uniforms_.capacity() != capacity_before) ++growths_;
+        if (capacity() != capacity_before) ++growths_;
         out->draws = draws_.data();
         out->draw_count = static_cast<uint32_t>(draws_.size());
         out->vertices = vertices_.data();
@@ -235,6 +372,109 @@ public:
         out->uniform_bytes = static_cast<uint32_t>(uniforms_.size());
         out->growths = growths_;
         return GK_EFK_OK;
+    }
+
+    // Installs Effekseer's GPU particle system and factory on `manager`. False leaves the stub factory in place.
+    bool install_gpu_particles(efk::Manager* manager) {
+        Effekseer::GpuParticleSystem::Settings settings;
+        settings.EmitterMaxCount = 64;
+        settings.ParticleMaxCount = gpu_.particle_capacity != 0 ? gpu_.particle_capacity : 64 * 1024;
+        settings.TrailMaxCount = settings.ParticleMaxCount * 4;
+        auto system = efk::MakeRefPtr<GpuSystem>(this);
+        if (!system->InitSystem(settings)) return false;
+        gpu_system_ = system.Get();
+        manager->SetGpuParticleSystem(system);
+        manager->GetSetting()->SetGpuParticleFactory(efk::MakeRefPtr<EffekseerRenderer::GpuParticleFactory>(device_));
+        return true;
+    }
+
+    gk_efk_status record_compute(efk::Manager* manager, int passes, gk_efk_compute_frame* out) {
+        const size_t capacity_before = capacity();
+        dispatches_.clear();
+        compute_uniforms_.clear();
+        for (int i = 0; i < passes; ++i) manager->Compute();
+        if (capacity() != capacity_before) ++growths_;
+        out->ops = dispatches_.data();
+        out->count = static_cast<uint32_t>(dispatches_.size());
+        out->uniforms = compute_uniforms_.data();
+        out->uniform_bytes = static_cast<uint32_t>(compute_uniforms_.size());
+        out->growths = growths_;
+        return GK_EFK_OK;
+    }
+
+    bool has_gpu_particles() const { return gpu_system_ != nullptr; }
+    uint32_t gpu_emitters() const { return gpu_system_ != nullptr ? gpu_system_->emitter_count() : 0; }
+    int32_t gpu_particles() { return gpu_system_ != nullptr ? gpu_system_->particle_count() : 0; }
+
+    void record_dispatch(const efk::Backend::DispatchParameter& parameter) {
+        const auto* pipeline = static_cast<const Pipeline*>(parameter.PipelineStatePtr.Get());
+        const auto* shader = static_cast<const GpuShader*>(pipeline->params.ShaderPtr.Get());
+        if (shader->kind >= GK_EFK_COMPUTE_SHADER_COUNT) return;
+        gk_efk_dispatch op{};
+        op.shader = static_cast<uint32_t>(shader->kind);
+        for (int i = 0; i < 3; ++i) op.groups[i] = static_cast<uint32_t>(parameter.GroupCount[i]);
+        for (int slot = 0; slot < 3; ++slot) {
+            const auto* uniform = static_cast<const UniformBuffer*>(parameter.UniformBufferPtrs[slot].Get());
+            if (uniform == nullptr) continue;
+            op.uniform_size[slot] = static_cast<uint32_t>(uniform->bytes.size());
+            op.uniform_offset[slot] = append(compute_uniforms_, uniform->bytes.data(), uniform->bytes.size());
+        }
+        for (int slot = 0; slot < 2; ++slot) op.storage[slot] = storage_ref(parameter.ResourceBinders[slot]);
+        for (int slot = 0; slot < 5; ++slot) op.textures[slot] = texture_ref(parameter.ResourceBinders[slot]);
+        dispatches_.push_back(op);
+    }
+
+    void record_gpu_draw(const efk::Backend::DrawParameter& parameter) {
+        const auto* pipeline = static_cast<const Pipeline*>(parameter.PipelineStatePtr.Get());
+        const auto* shader = static_cast<const GpuShader*>(pipeline->params.ShaderPtr.Get());
+        if (shader->kind != kRenderShader || parameter.InstanceCount <= 0) return;
+        const auto& p = pipeline->params;
+        gk_efk_draw draw{};
+        draw.layer = layer_;
+        draw.shader = GK_EFK_SHADER_GPU_PARTICLES;
+        // The system builds its blend from AlphaBlendType; read the type back.
+        draw.blend = !p.IsBlendEnabled ? 0
+                     : p.BlendEquationRGB == efk::Backend::BlendEquationType::ReverseSub ? 3
+                     : p.BlendDstFunc == efk::Backend::BlendFuncType::SrcColor ? 4
+                     : p.BlendDstFunc == efk::Backend::BlendFuncType::One ? 2
+                                                                           : 1;
+        draw.cull = 2;
+        const auto* vertices = parameter.VertexBufferPtr.DownCast<VertexBuffer>().Get();
+        const auto* indices = parameter.IndexBufferPtr.DownCast<IndexBuffer>().Get();
+        draw.model = 1;
+        draw.vertex_stride = static_cast<uint32_t>(parameter.VertexStride);
+        draw.vertex_id = vertices->id;
+        draw.vertex_data = vertices->GetBuffer().data();
+        draw.vertex_bytes = static_cast<uint32_t>(vertices->GetBuffer().size());
+        draw.index_id = indices->id;
+        draw.index_data = indices->bytes.data();
+        draw.index_bytes = static_cast<uint32_t>(indices->bytes.size());
+        draw.index_count = static_cast<uint32_t>(parameter.PrimitiveCount) * 3;
+        draw.instance_count = static_cast<uint32_t>(parameter.InstanceCount);
+        const efk::Backend::UniformBufferRef* uniforms[5] = {&parameter.VertexUniformBufferPtrs[0], &parameter.VertexUniformBufferPtrs[1],
+                                                              &parameter.VertexUniformBufferPtrs[2], &parameter.PixelUniformBufferPtrs[0],
+                                                              &parameter.PixelUniformBufferPtrs[1]};
+        for (int i = 0; i < 5; ++i) {
+            const auto* uniform = static_cast<const UniformBuffer*>(uniforms[i]->Get());
+            if (uniform == nullptr) continue;
+            draw.gpu_size[i] = static_cast<uint32_t>(uniform->bytes.size());
+            draw.gpu_offset[i] = append(uniforms_, uniform->bytes.data(), uniform->bytes.size());
+        }
+        for (int slot = 0; slot < 2; ++slot) draw.storage[slot] = storage_ref(parameter.ResourceBinders[slot]);
+        draw.texture_count = 4;
+        for (int slot = 2; slot < 4; ++slot) {
+            const auto ref = texture_ref(parameter.ResourceBinders[slot]);
+            draw.texture_kind[slot] = ref.kind;
+            draw.filter[slot] = ref.filter;
+            draw.wrap[slot] = ref.wrap;
+            draw.texture[slot] = ref.texture;
+            // The system's 1x1 dummies are plain white and flat normal.
+            if (ref.kind == GK_EFK_TEXTURE_DATA) {
+                const auto* bytes = static_cast<const uint8_t*>(ref.data);
+                draw.texture_kind[slot] = ref.width == 1 && ref.height == 1 && bytes != nullptr && bytes[0] == 127 ? GK_EFK_TEXTURE_NORMAL : GK_EFK_TEXTURE_WHITE;
+            }
+        }
+        draws_.push_back(draw);
     }
 
     uint32_t take_released(uint64_t* out, uint32_t capacity) {
@@ -381,6 +621,43 @@ private:
         draws_.push_back(draw);
     }
 
+    static gk_efk_buffer storage_ref(const efk::Backend::ResourceBinder& binder) {
+        gk_efk_buffer ref{};
+        const auto* storage = std::get_if<efk::Backend::StorageBufferBinder>(&binder);
+        if (storage == nullptr || storage->StorageBuffer == nullptr) return ref;
+        const auto* buffer = static_cast<const StorageBuffer*>(storage->StorageBuffer.Get());
+        ref.id = buffer->id;
+        ref.bytes = buffer->bytes;
+        ref.read_write = buffer->rw ? 1 : 0;
+        ref.data = buffer->data.empty() ? nullptr : buffer->data.data();
+        return ref;
+    }
+
+    static gk_efk_texref texture_ref(const efk::Backend::ResourceBinder& binder) {
+        gk_efk_texref ref{};
+        const auto* texture = std::get_if<efk::Backend::TextureBinder>(&binder);
+        if (texture == nullptr || texture->Texture == nullptr) return ref;
+        const auto* source = static_cast<const Texture*>(texture->Texture.Get());
+        ref.kind = source->kind();
+        ref.filter = texture->SamplingType == efk::Backend::TextureSamplingType::Linear ? 1 : 0;
+        ref.wrap = texture->WrapType == efk::Backend::TextureWrapType::Clamp ? 0 : texture->WrapType == efk::Backend::TextureWrapType::Repeat ? 1 : 2;
+        ref.texture = source->handle();
+        if (source->kind() == GK_EFK_TEXTURE_DATA) {
+            const auto size = source->GetParameter().Size;
+            ref.id = source->id();
+            ref.data = source->pixels().empty() ? nullptr : source->pixels().data();
+            ref.dimension = static_cast<uint8_t>(source->GetParameter().Dimension);
+            ref.width = static_cast<uint32_t>(size[0]);
+            ref.height = static_cast<uint32_t>(size[1]);
+            ref.depth = static_cast<uint32_t>(size[2]);
+        }
+        return ref;
+    }
+
+    size_t capacity() const {
+        return draws_.capacity() + vertices_.capacity() + uniforms_.capacity() + dispatches_.capacity() + compute_uniforms_.capacity();
+    }
+
     // Appends 16-byte aligned and returns the offset.
     static uint32_t append(std::vector<uint8_t>& stream, const void* data, size_t bytes) {
         const size_t offset = (stream.size() + 15) & ~static_cast<size_t>(15);
@@ -402,9 +679,18 @@ private:
     int32_t texture_count_ = 0;
     uint32_t layer_ = 0;
     uint32_t growths_ = 0;
+public:
+    bool gpu_log_flag = false;
+private:
+    GpuSystem* gpu_system_ = nullptr;
     std::vector<gk_efk_draw> draws_;
     std::vector<uint8_t> vertices_, uniforms_;
+    std::vector<gk_efk_dispatch> dispatches_;
+    std::vector<uint8_t> compute_uniforms_;
 };
+
+void Device::Dispatch(const efk::Backend::DispatchParameter& parameter) { recorder->record_dispatch(parameter); }
+void Device::Draw(const efk::Backend::DrawParameter& parameter) { recorder->record_gpu_draw(parameter); }
 
 ModelRenderer::ModelRenderer(Recorder* renderer) : renderer_(renderer) {
     using Model = EffekseerRenderer::ModelRendererVertexConstantBuffer<kModelInstances>;
@@ -466,6 +752,7 @@ Renderer* renderer_create(efk::Manager* manager, const gk_efk_gpu& gpu) {
     manager->SetModelRenderer(recorder->CreateModelRenderer());
     manager->SetTrackRenderer(recorder->CreateTrackRenderer());
     manager->SetMaterialLoader(recorder->CreateMaterialLoader());
+    if (gpu.gpu_particles && !recorder->install_gpu_particles(manager)) log_once(gpu, recorder->gpu_log_flag, "Effekseer: GPU particles could not start");
     return new Renderer{std::move(recorder)};
 }
 
@@ -481,6 +768,15 @@ gk_efk_status renderer_record(Renderer* renderer, efk::Manager* manager, const e
                               uint32_t layer_mask, efk::Handle only, gk_efk_frame* out) {
     return renderer->recorder->record(manager, view, projection, layer_mask, only, out);
 }
+
+bool renderer_has_gpu_particles(const Renderer* renderer) { return renderer->recorder->has_gpu_particles(); }
+
+gk_efk_status renderer_record_compute(Renderer* renderer, efk::Manager* manager, int passes, gk_efk_compute_frame* out) {
+    return renderer->recorder->record_compute(manager, passes, out);
+}
+
+uint32_t renderer_gpu_emitters(Renderer* renderer) { return renderer->recorder->gpu_emitters(); }
+int32_t renderer_gpu_particles(Renderer* renderer) { return renderer->recorder->gpu_particles(); }
 
 uint32_t renderer_take_released(Renderer* renderer, uint64_t* out, uint32_t capacity) {
     return renderer->recorder->take_released(out, capacity);

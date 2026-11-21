@@ -16,8 +16,10 @@ pub const Stats = struct {
     pipelines: u32 = 0,
     /// Times the recorder's CPU buffers or this side's GPU buffers grew so far.
     growths: u32 = 0,
-    /// Resident model vertex and index buffers.
+    /// Resident model vertex and index buffers, and GPU particle pools.
     model_buffers: u32 = 0,
+    /// Compute dispatches of the last `compute`.
+    dispatches: u32 = 0,
 };
 
 const Attr = struct { format: sdl.SDL_GPUVertexElementFormat, size: u32 };
@@ -47,6 +49,7 @@ fn spec(shader: u32) ?Spec {
         c.GK_EFK_SHADER_MODEL_LIT => .{ .vs = "model_lit_vs", .ps = "model_lit_ps", .layout = &model },
         c.GK_EFK_SHADER_AD_MODEL_UNLIT => .{ .vs = "ad_model_unlit_vs", .ps = "ad_model_unlit_ps", .layout = &model },
         c.GK_EFK_SHADER_AD_MODEL_LIT => .{ .vs = "ad_model_lit_vs", .ps = "ad_model_lit_ps", .layout = &model },
+        c.GK_EFK_SHADER_GPU_PARTICLES => .{ .vs = "gpu_particles_render_vs", .ps = "gpu_particles_render_ps", .layout = &model },
         else => null,
     };
 }
@@ -96,14 +99,19 @@ pub const State = struct {
     normal: ?*sdl.SDL_GPUTexture = null,
     quad_indices: ?*sdl.SDL_GPUBuffer = null,
     stream: Stream = .{},
-    /// Model vertex and index buffers by the recorder's ids (one counter, so they never collide).
+    /// Model vertex and index buffers and GPU particle pools by the recorder's ids (one counter, so they never collide).
     models: std.AutoHashMapUnmanaged(u64, *sdl.SDL_GPUBuffer) = .empty,
+    /// Textures the renderer made from its own pixels (GPU particle noise and gradients), by id.
+    data_textures: std.AutoHashMapUnmanaged(u64, *sdl.SDL_GPUTexture) = .empty,
+    /// Clear, spawn and update, null when the device cannot run them.
+    compute_pipelines: [c.GK_EFK_COMPUTE_SHADER_COUNT]?*sdl.SDL_GPUComputePipeline = @splat(null),
+    gpu_particles: bool = false,
     frame: c.gk_efk_frame = std.mem.zeroes(c.gk_efk_frame),
     cmd: ?*sdl.SDL_GPUCommandBuffer = null,
     stats: Stats = .{},
     gpu_growths: u32 = 0,
 
-    pub fn create(drawer: *host.gpu.Drawer) !*State {
+    pub fn create(drawer: *host.gpu.Drawer, want_gpu_particles: bool) !*State {
         const a = drawer.allocator;
         const st = try a.create(State);
         st.* = .{ .drawer = drawer, .device = drawer.device.handle, .metal = drawer.device.metal, .allocator = a };
@@ -131,7 +139,27 @@ pub const State = struct {
         st.white = (try drawer.loadRgba(&.{ 255, 255, 255, 255 }, 1, 1, 4)).handle;
         st.normal = (try drawer.loadRgba(&.{ 127, 127, 255, 255 }, 1, 1, 4)).handle;
         try st.makeQuadIndices();
+        st.gpu_particles = want_gpu_particles and st.createCompute();
         return st;
+    }
+
+    /// Effekseer's update and clear shaders use 256 threads per workgroup but Vulkan guarantees 128, so check the limit
+    /// the probe read and that the driver accepts the pipelines. Either failing turns GPU particles off.
+    fn createCompute(st: *State) bool {
+        if (st.drawer.device.max_compute_threads < 256) {
+            sdl.SDL_Log("Effekseer: GPU particles off: the device allows %u threads per compute workgroup, 256 are needed", st.drawer.device.max_compute_threads);
+            return false;
+        }
+        const names = [c.GK_EFK_COMPUTE_SHADER_COUNT][]const u8{ "gpu_particles_clear_cs", "gpu_particles_spawn_cs", "gpu_particles_update_cs" };
+        for (names, &st.compute_pipelines) |name, *out| {
+            const info = shaders.all[shaderIndex(name)].computeInfo(st.metal);
+            out.* = sdl.SDL_CreateGPUComputePipeline(st.device, &info);
+            if (out.* == null) {
+                sdl.SDL_Log("Effekseer: GPU particles off: compute pipeline %s failed: %s", name.ptr, sdl.SDL_GetError());
+                return false;
+            }
+        }
+        return true;
     }
 
     pub fn destroy(st: *State) void {
@@ -139,6 +167,10 @@ pub const State = struct {
         var models = st.models.valueIterator();
         while (models.next()) |buffer| sdl.SDL_ReleaseGPUBuffer(device, buffer.*);
         st.models.deinit(st.allocator);
+        var data_textures = st.data_textures.valueIterator();
+        while (data_textures.next()) |texture| sdl.SDL_ReleaseGPUTexture(device, texture.*);
+        st.data_textures.deinit(st.allocator);
+        for (st.compute_pipelines) |p| if (p) |pipe| sdl.SDL_ReleaseGPUComputePipeline(device, pipe);
         var pipelines = st.pipelines.valueIterator();
         while (pipelines.next()) |p| sdl.SDL_ReleaseGPUGraphicsPipeline(device, p.*);
         st.pipelines.deinit(st.allocator);
@@ -183,7 +215,7 @@ pub const State = struct {
     }
 
     /// The pipeline for a draw's shader, blend and culling on the current target format, created on first use.
-    fn pipeline(st: *State, d: *const c.gk_efk_draw) !*sdl.SDL_GPUGraphicsPipeline {
+    pub fn pipeline(st: *State, d: *const c.gk_efk_draw) !*sdl.SDL_GPUGraphicsPipeline {
         const key: u64 = @as(u64, d.shader) | @as(u64, d.blend) << 8 | @as(u64, d.cull) << 16 | @as(u64, st.format) << 32;
         if (st.pipelines.get(key)) |p| return p;
         const s = spec(d.shader) orelse return error.UnsupportedShader;
@@ -243,7 +275,10 @@ pub const State = struct {
         while (true) {
             const n = c.gk_efk_take_released(manager, &ids, ids.len);
             if (n == 0) break;
-            for (ids[0..n]) |id| if (st.models.fetchRemove(id)) |kv| sdl.SDL_ReleaseGPUBuffer(st.device, kv.value);
+            for (ids[0..n]) |id| {
+                if (st.models.fetchRemove(id)) |kv| sdl.SDL_ReleaseGPUBuffer(st.device, kv.value);
+                if (st.data_textures.fetchRemove(id)) |kv| sdl.SDL_ReleaseGPUTexture(st.device, kv.value);
+            }
         }
         for (frame.draws[0..frame.draw_count]) |*d| _ = try st.pipeline(d);
     }
@@ -264,6 +299,9 @@ pub const State = struct {
         }
         for (frame.draws[0..frame.draw_count]) |*d| {
             if (d.model == 0) continue;
+            if (d.shader == c.GK_EFK_SHADER_GPU_PARTICLES) {
+                for (d.storage) |buffer| try st.ensureBuffer(&copy, cmd, buffer);
+            }
             for ([_]struct { id: u64, data: ?*const anyopaque, bytes: u32, usage: u32 }{
                 .{ .id = d.vertex_id, .data = d.vertex_data, .bytes = d.vertex_bytes, .usage = sdl.SDL_GPU_BUFFERUSAGE_VERTEX },
                 .{ .id = d.index_id, .data = d.index_data, .bytes = d.index_bytes, .usage = sdl.SDL_GPU_BUFFERUSAGE_INDEX },
@@ -295,6 +333,123 @@ pub const State = struct {
         st.stats.upload_bytes += bytes;
     }
 
+    /// Makes the storage buffer resident: GPU buffers for compute and vertex reads, zeroed or filled with its initial data.
+    fn ensureBuffer(st: *State, copy: *?*sdl.SDL_GPUCopyPass, cmd: *sdl.SDL_GPUCommandBuffer, ref: c.gk_efk_buffer) !void {
+        if (ref.bytes == 0 or st.models.contains(ref.id)) return;
+        try st.models.ensureUnusedCapacity(st.allocator, 1);
+        const usage = sdl.SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ | sdl.SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE | sdl.SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ;
+        const buffer = sdl.SDL_CreateGPUBuffer(st.device, &.{ .usage = usage, .size = ref.bytes }) orelse return error.BufferCreation;
+        errdefer sdl.SDL_ReleaseGPUBuffer(st.device, buffer);
+        const transfer = sdl.SDL_CreateGPUTransferBuffer(st.device, &.{ .usage = sdl.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = ref.bytes }) orelse return error.TransferCreation;
+        defer sdl.SDL_ReleaseGPUTransferBuffer(st.device, transfer);
+        const raw = sdl.SDL_MapGPUTransferBuffer(st.device, transfer, false) orelse return error.TransferMap;
+        const bytes = @as([*]u8, @ptrCast(raw))[0..ref.bytes];
+        if (ref.data) |data| @memcpy(bytes, @as([*]const u8, @ptrCast(data))[0..ref.bytes]) else @memset(bytes, 0);
+        sdl.SDL_UnmapGPUTransferBuffer(st.device, transfer);
+        if (copy.* == null) copy.* = sdl.SDL_BeginGPUCopyPass(cmd);
+        sdl.SDL_UploadToGPUBuffer(copy.*, &.{ .transfer_buffer = transfer }, &.{ .buffer = buffer, .size = ref.bytes }, false);
+        st.models.putAssumeCapacity(ref.id, buffer);
+        st.stats.upload_bytes += ref.bytes;
+    }
+
+    fn ensureDataTexture(st: *State, copy: *?*sdl.SDL_GPUCopyPass, cmd: *sdl.SDL_GPUCommandBuffer, ref: c.gk_efk_texref) !void {
+        if (ref.kind != c.GK_EFK_TEXTURE_DATA or st.data_textures.contains(ref.id)) return;
+        const bytes: u32 = ref.width * ref.height * ref.depth * 4;
+        const data = ref.data orelse return;
+        try st.data_textures.ensureUnusedCapacity(st.allocator, 1);
+        const texture = sdl.SDL_CreateGPUTexture(st.device, &.{
+            .type = if (ref.dimension == 3) sdl.SDL_GPU_TEXTURETYPE_3D else sdl.SDL_GPU_TEXTURETYPE_2D,
+            .format = rgba,
+            .usage = sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER,
+            .width = ref.width,
+            .height = ref.height,
+            .layer_count_or_depth = ref.depth,
+            .num_levels = 1,
+        }) orelse return error.TextureCreation;
+        errdefer sdl.SDL_ReleaseGPUTexture(st.device, texture);
+        const transfer = sdl.SDL_CreateGPUTransferBuffer(st.device, &.{ .usage = sdl.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = bytes }) orelse return error.TransferCreation;
+        defer sdl.SDL_ReleaseGPUTransferBuffer(st.device, transfer);
+        const raw = sdl.SDL_MapGPUTransferBuffer(st.device, transfer, false) orelse return error.TransferMap;
+        @memcpy(@as([*]u8, @ptrCast(raw))[0..bytes], @as([*]const u8, @ptrCast(data))[0..bytes]);
+        sdl.SDL_UnmapGPUTransferBuffer(st.device, transfer);
+        if (copy.* == null) copy.* = sdl.SDL_BeginGPUCopyPass(cmd);
+        sdl.SDL_UploadToGPUTexture(copy.*, &.{ .transfer_buffer = transfer }, &.{ .texture = texture, .w = ref.width, .h = ref.height, .d = ref.depth }, false);
+        st.data_textures.putAssumeCapacity(ref.id, texture);
+    }
+
+    fn computeTexture(st: *const State, ref: c.gk_efk_texref) *sdl.SDL_GPUTexture {
+        return switch (ref.kind) {
+            c.GK_EFK_TEXTURE_IMAGE => if (ref.texture) |t| @ptrCast(t) else st.white.?,
+            c.GK_EFK_TEXTURE_DATA => st.data_textures.get(ref.id) orelse st.white.?,
+            c.GK_EFK_TEXTURE_NORMAL => st.normal.?,
+            else => st.white.?,
+        };
+    }
+
+    /// Runs the recorded GPU particle dispatches in compute passes on `cmd`: one pass for each run of the same shader
+    /// (clear, spawn, update), outside any render pass. SDL orders the passes' buffer accesses.
+    pub fn runCompute(st: *State, manager: *c.gk_efk_manager, cmd: *sdl.SDL_GPUCommandBuffer, frame: *const c.gk_efk_compute_frame) !void {
+        st.stats.dispatches = frame.count;
+        if (frame.count == 0) return;
+        const ops = frame.ops[0..frame.count];
+        var copy: ?*sdl.SDL_GPUCopyPass = null;
+        _ = manager;
+        for (ops) |*op| {
+            for (op.storage) |buffer| try st.ensureBuffer(&copy, cmd, buffer);
+            for (op.textures) |texture| try st.ensureDataTexture(&copy, cmd, texture);
+        }
+        if (copy) |pass| sdl.SDL_EndGPUCopyPass(pass);
+
+        var first: usize = 0;
+        while (first < ops.len) {
+            var end = first + 1;
+            while (end < ops.len and ops[end].shader == ops[first].shader) end += 1;
+            try st.runGroup(cmd, frame, ops[first..end]);
+            first = end;
+        }
+    }
+
+    fn runGroup(st: *State, cmd: *sdl.SDL_GPUCommandBuffer, frame: *const c.gk_efk_compute_frame, ops: []const c.gk_efk_dispatch) !void {
+        const shader = ops[0].shader;
+        const pipeline_handle = st.compute_pipelines[shader] orelse return error.ComputeUnavailable;
+        const sampler_count = shaders.all[shaderIndex(compute_names[shader])].num_samplers;
+        var rw: [2]sdl.SDL_GPUStorageBufferReadWriteBinding = undefined;
+        var rw_count: u32 = 0;
+        for (ops[0].storage) |ref| {
+            if (ref.bytes == 0 or ref.read_write == 0) continue;
+            rw[rw_count] = .{ .buffer = st.models.get(ref.id) orelse return error.MissingBuffer, .cycle = false };
+            rw_count += 1;
+        }
+        const pass = sdl.SDL_BeginGPUComputePass(cmd, null, 0, &rw, rw_count) orelse return error.GpuComputePass;
+        defer sdl.SDL_EndGPUComputePass(pass);
+        sdl.SDL_BindGPUComputePipeline(pass, pipeline_handle);
+        for (ops) |*op| {
+            var samplers: [5]sdl.SDL_GPUTextureSamplerBinding = undefined;
+            for (samplers[0..sampler_count], 0..) |*binding, i| {
+                const ref = op.textures[i];
+                binding.* = .{
+                    .texture = st.computeTexture(ref),
+                    .sampler = st.samplers[@as(usize, ref.filter) * 3 + @min(ref.wrap, 2)].?,
+                };
+            }
+            if (sampler_count != 0) sdl.SDL_BindGPUComputeSamplers(pass, 0, &samplers, sampler_count);
+            var ro: [2]?*sdl.SDL_GPUBuffer = undefined;
+            var ro_count: u32 = 0;
+            for (op.storage) |ref| {
+                if (ref.bytes == 0 or ref.read_write != 0) continue;
+                ro[ro_count] = st.models.get(ref.id) orelse return error.MissingBuffer;
+                ro_count += 1;
+            }
+            if (ro_count != 0) sdl.SDL_BindGPUComputeStorageBuffers(pass, 0, &ro, ro_count);
+            for (0..3) |slot| {
+                if (op.uniform_size[slot] != 0) sdl.SDL_PushGPUComputeUniformData(cmd, @intCast(slot), frame.uniforms + op.uniform_offset[slot], op.uniform_size[slot]);
+            }
+            sdl.SDL_DispatchGPUCompute(pass, op.groups[0], op.groups[1], op.groups[2]);
+        }
+    }
+
+    const compute_names = [c.GK_EFK_COMPUTE_SHADER_COUNT][]const u8{ "gpu_particles_clear_cs", "gpu_particles_spawn_cs", "gpu_particles_update_cs" };
+
     /// Replays one layer of the last prepared frame. Returns the number of draws.
     pub fn draw(st: *State, pass: *sdl.SDL_GPURenderPass, layer: u5) !u32 {
         const cmd = st.cmd orelse return 0;
@@ -309,8 +464,21 @@ pub const State = struct {
                 sdl.SDL_BindGPUGraphicsPipeline(pass, pipe);
                 bound_pipeline = pipe;
             }
-            if (d.vs_size != 0) sdl.SDL_PushGPUVertexUniformData(cmd, 0, frame.uniforms + d.vs_offset, d.vs_size);
-            if (d.ps_size != 0) sdl.SDL_PushGPUFragmentUniformData(cmd, 1, frame.uniforms + d.ps_offset, d.ps_size);
+            if (d.shader == c.GK_EFK_SHADER_GPU_PARTICLES) {
+                const particles = st.models.get(d.storage[0].id) orelse continue;
+                const trails = st.models.get(d.storage[1].id) orelse continue;
+                for (0..3) |slot| {
+                    if (d.gpu_size[slot] != 0) sdl.SDL_PushGPUVertexUniformData(cmd, @intCast(slot), frame.uniforms + d.gpu_offset[slot], d.gpu_size[slot]);
+                }
+                for (0..2) |slot| {
+                    if (d.gpu_size[3 + slot] != 0) sdl.SDL_PushGPUFragmentUniformData(cmd, @intCast(slot), frame.uniforms + d.gpu_offset[3 + slot], d.gpu_size[3 + slot]);
+                }
+                const pools = [2]?*sdl.SDL_GPUBuffer{ particles, trails };
+                sdl.SDL_BindGPUVertexStorageBuffers(pass, 0, &pools, pools.len);
+            } else {
+                if (d.vs_size != 0) sdl.SDL_PushGPUVertexUniformData(cmd, 0, frame.uniforms + d.vs_offset, d.vs_size);
+                if (d.ps_size != 0) sdl.SDL_PushGPUFragmentUniformData(cmd, 1, frame.uniforms + d.ps_offset, d.ps_size);
+            }
             var samplers: [c.GK_EFK_TEXTURE_SLOTS + 1]sdl.SDL_GPUTextureSamplerBinding = undefined;
             const sampler_count = shaders.all[shaderIndex(s.ps)].num_samplers;
             for (samplers[0..sampler_count], 0..) |*binding, i| {
