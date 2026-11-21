@@ -367,7 +367,7 @@ try reload.createScreen(ctx, gpa, null, &screen, "Main", options, rebind, game);
 registered, or a swap leaves it borrowing the freed project). A reload swaps the `Screen` in place, so the agent keeps
 the same pointer and no re-registration is needed. The callback gets `report.structure_changed` when node paths
 shifted (rebuild cached ids and bound controls), `textures_changed`, `texture_table_changed` and `fonts_changed`; the
-latter two asset flags also arrive without a swap (`Outcome.assets_changed`). `diagnostic()` is the text of the last failed
+`textures_changed` and `fonts_changed` also arrive without a swap (`Outcome.assets_changed`). `diagnostic()` is the text of the last failed
 reload for an overlay (the example tints the background). The reference is `example/reload.zig`, a screen loaded from
 `example/ui/Reload.ui.zon`; `zig build test-reload` copies the sources to a scratch directory, runs the example
 headless with `example/scripts/reload.zon`, edits the copy once the first shot exists, and checks the script saw the new

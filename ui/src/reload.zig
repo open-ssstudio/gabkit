@@ -466,18 +466,21 @@ pub const HotReload = struct {
                 try msg.print("screen \"{s}\" cannot be created from the new sources: {s}\n", .{ e.name, @errorName(err) });
                 return error.Failed;
             };
-            errdefer s.deinit();
+            s.runtime.remember = true;
+            news[made] = s;
+            made += 1;
+        }
+        // Every new screen exists: only now touch the old ones, so a failed reload leaves them as they were.
+        for (h.entries.items, news) |*e, *s| {
+            const old = e.screen;
             s.view = old.view;
             // A reference equal to the old document default follows the new document canvas.
             const old_default = old.runtime.document.canvas orelse old.view.pixels;
             if (std.meta.eql(old.view.reference, old_default)) s.view.reference = s.runtime.document.canvas orelse old.view.pixels;
-            s.runtime.remember = true;
             // Written values are read from the old tree: settle tweens so a mid-flight value is not carried.
             _ = old.runtime.finishTransitions(null);
             try carry(&old.runtime, &s.runtime, gpa, &scratch, report);
             e.structure_changed = structureSignature(&old.runtime) != structureSignature(&s.runtime);
-            news[made] = s;
-            made += 1;
         }
         for (h.entries.items, news) |e, s| {
             e.screen.deinit();
@@ -648,6 +651,7 @@ const Fixture = struct {
     path: [:0]u8,
     canvas: [2]u32 = .{ 200, 100 },
     top: []const u8 = "",
+    transitions: []const u8 = "",
 
     fn init() !Fixture {
         var tmp = testing.tmpDir(.{});
@@ -685,9 +689,10 @@ const Fixture = struct {
             \\            .lit = .{{.{{ "Panel", .alpha, 255 }}}},
             \\        }},
             \\    }},
+            \\    {s}
             \\}}
             \\
-        , .{ f.canvas[0], f.canvas[1], f.top, title, w, extra });
+        , .{ f.canvas[0], f.canvas[1], f.top, title, w, extra, f.transitions });
         defer testing.allocator.free(source);
         try f.write("Main.ui.zon", source);
     }
@@ -1144,4 +1149,33 @@ test "a canvas edit moves the view reference, an explicit reference stays" {
     try f.main("Hello", 100, "");
     try testing.expectEqual(Outcome.reloaded, h.check());
     try testing.expectEqual([2]f32{ 640, 480 }, screen.view.reference);
+}
+
+test "a failed reload leaves a running transition on the first screen running" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.transitions = ".transitions = .{ .mode = .{ .default = .{ .duration_ms = 500, .ease = .out_quad } } },";
+    try f.main("Hello", 100, "");
+    try f.write("Second.ui.zon", ".{ .kind = .screen, .name = \"Second\", .root = .{ .name = \"Root\" } }");
+    var h = try f.open(testing.allocator, .{ .dir = "" });
+    defer h.deinit();
+    var fake: FakeEngine = .{ .known = &.{"ui"} };
+    var first: host.Screen = undefined;
+    var second: host.Screen = undefined;
+    try h.create(testing.allocator, &first, "Main", fake.options(), null, null);
+    defer first.deinit();
+    try h.create(testing.allocator, &second, "Second", fake.options(), null, null);
+    defer second.deinit();
+    try first.runtime.setState(0, "mode", "dim");
+    try testing.expect(first.runtime.transitioning(null));
+    const identity = first.runtime.identity;
+
+    // The first document still builds; the second is gone, so the swap fails after the first screen was recreated.
+    try f.tmp.dir.deleteFile(testing.io, "Second.ui.zon");
+    try f.main("Changed", 120, "");
+    try testing.expectEqual(Outcome.failed, h.check());
+    try testing.expect(std.mem.indexOf(u8, h.diagnostic().?, "\"Second\"") != null);
+    try testing.expectEqual(identity, first.runtime.identity);
+    try testing.expect(first.runtime.transitioning(null));
+    try testing.expectEqualStrings("Hello", titleText(&first));
 }
