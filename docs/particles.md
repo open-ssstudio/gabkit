@@ -19,6 +19,8 @@ Both can share a frame; neither depends on the other. Effekseer is **opt-in and 
 behind `.effekseer = true` (`zig build -Deffekseer=true`), see `docs/host.md` "Effects (Effekseer)" (and `docs/effects.md`
 once it lands). Particles need no option.
 
+The measured cost of the two on one workload is in [Benchmark vs Effekseer](#benchmark-vs-effekseer).
+
 ## An effect
 
 `particles.Effect` is one Zig struct whose fields mirror Unity's modules. Every field has a default, so a minimal
@@ -310,6 +312,124 @@ prefix names `<prefix>.gkss` and `<prefix>-0.png`, ... from `zig build sprite-ba
   allocation bytes and calls through a counting allocator over the 300 measured frames. It fails on any warm allocation.
 
 `cd host && zig build test` runs `--check` for each example and the adapter's unit tests.
+
+## Benchmark vs Effekseer
+
+`zig build fx-bench -Deffekseer=true` (`host/tools/fx-bench.zig`) plays the same effect shape in both systems in one offscreen frame loop and prints
+the tables below. Run it from `host/`:
+
+```sh
+cd host
+VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json taskset -c 6-11 \
+  zig build fx-bench -Deffekseer=true -- --counts 500,2000,10000 [--frames 600] [--shot-dir artifacts/fx-bench] [--shot-count 2000]
+```
+
+**Machine and date:** homefed (Core i5-13600KF, 6 P-cores + 8 E-cores; the run is pinned to P-core threads 6-11 so a thread never lands on an
+E-core), lavapipe (llvmpipe, LLVM 22.1.8) at 800x600, Zig 0.17.1, ReleaseFast, 2026-11-21. 600 warm and 600 measured frames at 60 Hz; each cell is
+the median of three full runs (medians and 95th percentiles per run). CPU time is the thread CPU clock, so lavapipe's own worker threads do not
+count. **GPU time is not measured**: lavapipe is a CPU rasterizer and says nothing about a phone's GPU.
+
+**Workload.** K staggered plays of one finite sprite effect, each replayed every 3 s so the live count is steady, spread over the screen at the
+same positions in both systems; K comes from a one-play calibration so both reach about the same live count (the tables show the real counts).
+Effekseer plays its own MIT sample `Simple_Sprite_FixedYAxis.efk` (`host/tests/data/efk/`, the closest plain sprite emitter among the samples:
+60 sprites per second for 1.2 s from a horizontal line, 1.6 s lifetime, textured with the soft dot `Particle01.png`, random pastel colour, almost
+static). Our effect is `host/tools/fx/bench_stream.zon`, matched to it: the same rate, emission time, lifetime, line spawn, additive soft-dot
+sprite (the fx set's `dot`), random colour between two pastels, alpha fading over life. Differences: Effekseer's sprites are about six times
+taller than wide (our sprites are square, so ours look like round dots, theirs like vertical streaks), its colour is a random hue and ours a
+random mix of two pastels, its blend and motion were matched by eye (the blend is not readable from the file, and the sample is binary), and its
+nodes are 3D (one root instance per play is subtracted from the live count). The shots (`artifacts/fx-bench/fx-bench-<system>-2000.png`, written
+by the run) show dense additive blobs saturating to white on horizontal lines; Effekseer's and ours are comparable in density, colour family and
+blend, not pixel-alike, and the `gabkit-particle-layer` shot is indistinguishable from the `gabkit` (`world`) one.
+
+**Columns.** `gabkit`: `System.step`, `System.emit` and `host.particles.world` (one `gpu.World` sprite per particle, rotation, colour and
+blend per particle). `gabkit-particle-layer`: the same simulation drawn through `host.particles.particleLayers` and the instanced particle layer
+(`Layer.particles`, one 32-byte record and one draw per blend); it draws the same picture as `world` (colour, fade, rotation).
+`effekseer`: `Manager.update`, then `Layer.external` (record and upload inside the drawer's prepare, replay in its render pass).
+
+
+#### 500 live particles
+
+| per frame | gabkit | gabkit-particle-layer | effekseer |
+|---|---:|---:|---:|
+| live particles, mean (peak) | 499 (500) | 499 (500) | 513 (528) |
+| plays of the effect (K) | 13 | 13 | 13 |
+| simulation, ns median / p95 | 3219 / 3584 | 3216 / 3543 | 34969 / 37492 |
+| draw build (emit + adapter \| camera), ns median / p95 | 10073 / 10990 | 10039 / 10970 | 258 / 341 |
+| drawer prepare (setup, geometry, staging, Effekseer record + upload), ns median / p95 | 15471 / 16683 | 1409 / 1784 | 40598 / 44654 |
+| drawer encode + submit, ns median / p95 | 2131 / 3181 | 2172 / 3037 | 4419 / 7288 |
+| total effect CPU, ns median / p95 | 31065 / 33561 | 16948 / 19420 | 80234 / 89073 |
+| total effect CPU per particle, ns median | 62.2 | 34.0 | 156.5 |
+| empty-frame floor inside the total, ns median | 2030 | 2006 | 1997 |
+| total minus floor per particle, ns median | 58.2 | 29.9 | 152.6 |
+| draw calls (Effekseer: recorded | drawer) | 1.0 | 1.0 | 12.3 \| 12.3 |
+| upload bytes, mean (Effekseer: recorded | drawer) | 159745 | 15975 | 49226 \| 0 |
+| GabKit allocation, bytes (calls) over warm frames | 0 (0) | 0 (0) | 0 (0) |
+| Effekseer hook allocation, bytes (calls) over warm frames | n/a | n/a | 2927312 (7582) |
+| memory after warm-up: counted live | C heap delta, bytes | 167150 \| 1434416 | 112222 \| 791216 | 7253702 \| 18418928 |
+
+#### 2000 live particles
+
+| per frame | gabkit | gabkit-particle-layer | effekseer |
+|---|---:|---:|---:|
+| live particles, mean (peak) | 1997 (1998) | 1997 (1998) | 2012 (2062) |
+| plays of the effect (K) | 52 | 52 | 51 |
+| simulation, ns median / p95 | 12101 / 12665 | 12060 / 13029 | 150091 / 176152 |
+| draw build (emit + adapter \| camera), ns median / p95 | 41735 / 43440 | 41857 / 45412 | 651 / 790 |
+| drawer prepare (setup, geometry, staging, Effekseer record + upload), ns median / p95 | 58359 / 61321 | 3031 / 3681 | 165331 / 186443 |
+| drawer encode + submit, ns median / p95 | 2958 / 5193 | 2763 / 4863 | 13250 / 15332 |
+| total effect CPU, ns median / p95 | 115409 / 121494 | 59613 / 65519 | 329950 / 374350 |
+| total effect CPU per particle, ns median | 57.8 | 29.9 | 164.0 |
+| empty-frame floor inside the total, ns median | 2024 | 2007 | 2205 |
+| total minus floor per particle, ns median | 56.8 | 28.8 | 162.9 |
+| draw calls (Effekseer: recorded | drawer) | 1.0 | 1.0 | 48.2 \| 48.2 |
+| upload bytes, mean (Effekseer: recorded | drawer) | 638979 | 63898 | 193120 \| 0 |
+| GabKit allocation, bytes (calls) over warm frames | 0 (0) | 0 (0) | 0 (0) |
+| Effekseer hook allocation, bytes (calls) over warm frames | n/a | n/a | 11486560 (29750) |
+| memory after warm-up: counted live | C heap delta, bytes | 614152 \| 1502800 | 409224 \| 226864 | 11451598 \| 22458432 |
+
+#### 10000 live particles
+
+| per frame | gabkit | gabkit-particle-layer | effekseer |
+|---|---:|---:|---:|
+| live particles, mean (peak) | 9984 (9984) | 9984 (9984) | 10019 (10262) |
+| plays of the effect (K) | 260 | 260 | 254 |
+| simulation, ns median / p95 | 65385 / 73327 | 62208 / 69045 | 2061158 / 2409102 |
+| draw build (emit + adapter \| camera), ns median / p95 | 254978 / 290030 | 227165 / 255597 | 1091 / 1639 |
+| drawer prepare (setup, geometry, staging, Effekseer record + upload), ns median / p95 | 506928 / 609979 | 23212 / 30327 | 1597293 / 1757881 |
+| drawer encode + submit, ns median / p95 | 17969 / 20841 | 10855 / 16323 | 42346 / 47471 |
+| total effect CPU, ns median / p95 | 839160 / 987910 | 323020 / 363878 | 3707015 / 4192382 |
+| total effect CPU per particle, ns median | 84.1 | 32.4 | 370.0 |
+| empty-frame floor inside the total, ns median | 1982 | 2010 | 2019 |
+| total minus floor per particle, ns median | 83.9 | 32.2 | 369.8 |
+| draw calls (Effekseer: recorded | drawer) | 1.0 | 1.0 | 170.1 \| 170.1 |
+| upload bytes, mean (Effekseer: recorded | drawer) | 3194880 | 319488 | 961814 \| 0 |
+| GabKit allocation, bytes (calls) over warm frames | 0 (0) | 0 (0) | 0 (0) |
+| Effekseer hook allocation, bytes (calls) over warm frames | n/a | n/a | 57208208 (148168) |
+| memory after warm-up: counted live | C heap delta, bytes | 2997832 \| 7426832 | 1992904 \| 1877328 | 33827298 \| 47712960 |
+
+Rows: `simulation` is the play calls and `step` or `update`. `draw build` is our `emit` and adapter (Effekseer: camera update). `drawer prepare` is the
+drawer's setup, geometry, staging and acquire stages (for Effekseer this is where it records its draws and uploads, `Layer.external`'s prepare);
+`drawer encode + submit` follows. `total` is the sum of the four, including an empty frame's own cost (`floor`, shown separately and subtracted in
+the next row). Draw calls and upload bytes are per frame; Effekseer shows its own recorded count and bytes, then the drawer's. Allocation is over the
+600 measured frames: GabKit's counting allocator, and Effekseer's custom-allocator hooks (its other C++ `new` is not counted). Memory is the live bytes
+the counting allocators hold after warm-up (Effekseer's instance pool is preallocated from `max_instances`, so it is a ceiling-based figure),
+then the glibc heap growth, which also includes driver allocations and is only a rough pointer.
+
+**Reading.** On this desktop CPU, for this workload: our simulation costs about 6 to 7 ns per particle against 70 to 210 ns for Effekseer
+(`Manager.update`); our whole per-frame effect cost (simulation, draw build, drawer) is 2.6 to 4.4 times lower with `world` sprites and 4.7 to 11.5
+times lower with the particle layer, which is itself 1.8 to 2.6 times cheaper than `world` for the same picture; after warm-up we allocate nothing
+while Effekseer still allocates through its hooks every frame (about 19 KB per frame at 2,000 particles). Effekseer does more per particle (3D
+transforms, per-node parameters, a general renderer interface) and records about one draw call per play (170 at 10,000 particles) where ours issues
+one. What the particle layer removes from `world` is the drawer's per-sprite geometry (the drawer prepare row drops by 11 to 22 times) and nine
+tenths of the upload bytes; what it keeps is our simulation and `emit` plus the record fill, so the remaining cost is mostly `emit` and the adapter
+(draw build), then the simulation.
+
+**Caveats.** Desktop CPU only: no phone numbers yet, and a phone's ratios will differ (memory bandwidth, in-order cores, a real GPU driver). One
+effect shape and one Effekseer sample: Effekseer's cost is far more sensitive to what an artist authors (ribbons, models, distortion) than ours is
+to a `.zon`, and this workload is the cheap end of both. The equivalence limits above (aspect, colour, motion matched by eye) mean the two columns
+draw similar, not identical, pictures. Per-particle figures of `gabkit` and `effekseer` grow with count (10,000 particles do not stay in cache the way 500 do), so read
+the 2,000 table as the typical case. The machine was otherwise quiet for these runs; the three runs agreed within about 10 percent except for occasional single-run outliers (one
+Effekseer run at 2,000 particles was 1.7 times slower), which the three-run median rejects. Read differences below about 10 percent as noise.
 
 ## For agents: writing an effect from a description
 

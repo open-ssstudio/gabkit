@@ -233,6 +233,22 @@ pub fn build(b: *std.Build) void {
     fx_run.stdio = .inherit;
     fx_run.setCwd(b.path(".."));
     b.step("fx-preview", "Preview a particle effect: fx-preview -- <effect.zon> [--sprites P] [--watch] [--shot out.png] [--seconds S] [--check] [--world]").dependOn(&fx_run.step);
+    const fx_bench_step = b.step("fx-bench", "Benchmark GabKit particles against Effekseer (needs -Deffekseer=true): fx-bench -- [--counts 500,2000,10000] [--frames N] [--shot-dir DIR] [--shot-count N]");
+    if (effekseer) {
+        const bench = executable(b, native, "fx-bench", "tools/fx-bench.zig");
+        bench.root_module.addImport("gk_anim", gabkit_dep.module("gk_anim"));
+        bench.root_module.addImport("gk_particles", gabkit_dep.module("gk_particles"));
+        bench.root_module.addAnonymousImport("fx_blob", .{ .root_source_file = fx_set.blob });
+        bench.root_module.addAnonymousImport("fx_page_0", .{ .root_source_file = fx_set.pages[0] });
+        b.installArtifact(bench);
+        const bench_run = b.addRunArtifact(bench);
+        bench_run.addPassthruArgs();
+        bench_run.stdio = .inherit;
+        bench_run.setCwd(b.path(".."));
+        fx_bench_step.dependOn(&bench_run.step);
+    } else {
+        fx_bench_step.dependOn(&b.addFail("Effekseer is disabled; run zig build fx-bench -Deffekseer=true").step);
+    }
     const debug_gabkit = b.dependency("gabkit", .{ .target = target, .optimize = .debug });
     for ([_][]const u8{ "hit_spark", "coin_burst", "dust_puff", "heal_glow", "level_up", "stress" }) |name| {
         const fx_check = b.addRunArtifact(addFxPreview(b, debug, debug_gabkit, fx_set));
@@ -737,7 +753,7 @@ fn addAnimEdit(
     // Dear ImGui is written for the default build flags; undefined-behavior traps in it are not ours to chase.
     const flags: []const []const u8 = &.{ "-std=c++17", "-fno-sanitize=undefined" };
     mod.addCSourceFiles(.{ .root = imgui_root, .files = &.{
-        "imgui.cpp",                       "imgui_demo.cpp",                "imgui_draw.cpp", "imgui_tables.cpp", "imgui_widgets.cpp",
+        "imgui.cpp",                    "imgui_demo.cpp", "imgui_draw.cpp", "imgui_tables.cpp", "imgui_widgets.cpp",
         "backends/imgui_impl_sdl3.cpp",
     }, .flags = flags });
     mod.addCSourceFile(.{ .file = patched.gpu_backend, .flags = flags });

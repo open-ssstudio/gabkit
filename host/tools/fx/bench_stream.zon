@@ -1,0 +1,15 @@
+// Benchmark workload (tools/fx-bench.zig): a finite stream of soft additive dots, the common gameplay sprite effect,
+// matched to Effekseer's Simple_Sprite_FixedYAxis sample: 60 sprites per second for 1.2 s from a horizontal line,
+// each living 1.6 s, with random pastel colours.
+.{
+    .duration = 1.2,
+    .lifetime = .{ .constant = 1.6 },
+    .speed = .{ .range = .{ 0, 10 } },
+    .size = .{ .range = .{ 30, 40 } },
+    .color = .{ .range = .{ .{ 1, 0.7, 0.8, 1 }, .{ 0.7, 0.9, 1, 1 } } },
+    .shape = .{ .kind = .line, .length = 120, .random_direction = true },
+    .emission = .{ .rate = 60 },
+    .over_lifetime = .{ .alpha = .{ .curve = .{ .{ 0, 1 }, .{ 1, 0 } } } },
+    .texture = .{ .clip = "dot" },
+    .renderer = .{ .blend = .additive },
+}
