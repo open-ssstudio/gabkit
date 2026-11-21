@@ -199,17 +199,52 @@ pub fn package(b: *Build, dep: *Build.Dependency, sdl: *Build.Dependency, sdk: S
         \\package {s};
         \\
         \\import android.content.Intent;
+        \\import android.graphics.Rect;
+        \\import android.os.Build;
+        \\import android.os.Bundle;
         \\import android.os.Handler;
         \\import android.os.Looper;
         \\import android.util.Log;
+        \\import android.view.View;
+        \\import android.view.WindowInsets;
+        \\import android.view.WindowManager;
         \\
         \\public final class MainActivity extends org.libsdl.app.SDLActivity {{
         \\    private final Handler shareHandler = new Handler(Looper.getMainLooper());
         \\    private boolean resumed;
         \\
+        \\    /** On-screen keyboard height in pixels from the window bottom. Native code polls it (host/src/keyboard.zig). */
+        \\    public static volatile int gkKeyboardBottom;
+        \\
         \\    @Override
         \\    protected String[] getLibraries() {{
         \\        return new String[] {{ "main" }};
+        \\    }}
+        \\
+        \\    @Override
+        \\    protected void onCreate(Bundle savedInstanceState) {{
+        \\        super.onCreate(savedInstanceState);
+        \\        if (mLayout == null) return; // SDL could not load; it shows its own error
+        \\        if (Build.VERSION.SDK_INT >= 30) {{
+        \\            // The game moves its own content, so the system must neither pan nor resize the window.
+        \\            getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING);
+        \\            mLayout.setOnApplyWindowInsetsListener((view, insets) -> {{
+        \\                gkKeyboardBottom = insets.isVisible(WindowInsets.Type.ime())
+        \\                    ? insets.getInsets(WindowInsets.Type.ime()).bottom : 0;
+        \\                return view.onApplyWindowInsets(insets);
+        \\            }});
+        \\        }} else {{
+        \\            // API 29 has no typed insets. The visible frame shrinks under the keyboard; a gap under a
+        \\            // fifth of the window is a navigation bar. It fires only when the window lays out again.
+        \\            final View decor = getWindow().getDecorView();
+        \\            final Rect frame = new Rect();
+        \\            decor.getViewTreeObserver().addOnGlobalLayoutListener(() -> {{
+        \\                decor.getWindowVisibleDisplayFrame(frame);
+        \\                int height = decor.getRootView().getHeight();
+        \\                int gap = height - frame.bottom;
+        \\                gkKeyboardBottom = gap > height / 5 ? gap : 0;
+        \\            }});
+        \\        }}
         \\    }}
         \\
         \\    @Override

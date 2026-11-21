@@ -60,6 +60,8 @@ A game can hit-test a press and set
 SDL back-key presses become `.back`. Call `ctx.startText(area, cursor)` and `ctx.stopText()`
 for a field. The optional IME area uses SDL window coordinates. Committed text and preedit ranges arrive as
 `.text` and `.editing`. Event slices and raw SDL events are valid only during the callback.
+See [Text input and the soft keyboard](#text-input-and-the-soft-keyboard) for keyboard types, editing keys and
+the keyboard inset.
 
 For physical sizing, `Metrics.screen_dpi` accepts a calibrated drawable DPI supplied by the platform
 integration. Set it on a copy of the current metrics before calling `apply`, or supply
@@ -70,6 +72,46 @@ pixel density and display content scale, so multiplying by `pixel_density` again
 These estimates follow platform UI scaling and can differ from panel DPI, for example on iPads or
 desktops with a custom scaling preference. A missing SDL scale leaves DPI unset so that the document's
 `fallback_screen_dpi` applies.
+
+## Text input and the soft keyboard
+
+`ctx.startTextWith(.{ .type, .capitalization, .autocorrect, .multiline, .area, .cursor })` starts text input
+with a keyboard flavour. `type` is `text`, `name`, `email`, `username`, `password_hidden`,
+`password_visible`, `number`, `number_password_hidden` or `number_password_visible`; they map to
+`SDL_TEXTINPUT_TYPE_*`. A null `capitalization` keeps SDL's default for the type. `multiline` lets Enter
+insert a newline instead of hiding the keyboard. The area is set before the start because Android places its
+input view from it. `ctx.setTextArea(rect, cursor)` moves the area while input runs. The plain
+`startText(area, cursor)` keeps SDL's defaults.
+
+While text input is active, KEY_DOWN for an editing key arrives as `.key = .{ .key, .shift, .ctrl }`
+instead of `.sdl`, including key repeats. Keys are `left`, `right`, `home`, `end`, `backspace`, `delete`,
+`enter`, `escape`, and `select_all`, `copy`, `paste`, `cut` (Ctrl or Cmd with A, C, V, X). `ctrl` is true for
+Ctrl or Cmd; a game treats it as the word or line jump modifier on navigation keys. Every other key, and every
+key while no text input is active, stays a raw `.sdl` event, and `.back` is unchanged.
+`ctx.clipboardText(out)` copies the clipboard text into a caller buffer, cut at a UTF-8 boundary, and frees SDL's
+string; `ctx.setClipboardText(text)` writes it.
+
+`.keyboard_shown` and `.keyboard_hidden` mirror `SDL_EVENT_SCREEN_KEYBOARD_SHOWN` and `_HIDDEN`.
+`.keyboard_inset` carries the keyboard height in drawable pixels measured from the window bottom (the
+navigation bar is inside it), and `ctx.keyboard_inset` holds the latest value. It is 0 on desktop. Metrics and
+`apply` do not include it: a game moves its focused field itself, for example
+`@min(y, window_height - ctx.keyboard_inset - field_height)`, or raises a layout's bottom safe inset to
+`@max(safe[3], keyboard_inset)`. The shell compares the value once per iteration, only while text input is
+active or an inset is showing, and sends the event on change.
+
+SDL does not report the keyboard height, so on Android the generated `MainActivity` measures it. On API 30
+and newer it listens for `WindowInsets.Type.ime()` on the SDL layout and stores the bottom inset in
+`MainActivity.gkKeyboardBottom`; `host/src/keyboard.zig` reads that static field through JNI, so no native
+method has to be registered before the library loads. The activity sets `SOFT_INPUT_ADJUST_NOTHING` on API 30
+and newer: the fullscreen, edge-to-edge window makes `adjustResize` unreliable, and the default would let the
+system pan the window on top of the game's own move. On API 29 there are no typed insets; a global layout
+listener compares the visible display frame with the window and reports gaps over a fifth of the height. That
+path is best effort and only fires when the window lays out again. iOS is not built yet; its keyboard height
+will come from UIKit's keyboard frame notifications into the same event and field.
+
+`zig build consumer` builds `example/mobile.zig`, which has a bar near the bottom: tap it to open a name
+keyboard, type to widen the highlight (committed text and keys go to the log), and watch the bar lift clear of
+the keyboard.
 
 ## Crash reports
 

@@ -6,6 +6,7 @@ pub const safe_area = @import("gk_ui_policy").safe_area;
 pub const assets = @import("src/assets.zig");
 pub const crash = @import("src/crash.zig");
 pub const share = @import("src/share.zig");
+pub const keyboard = @import("src/keyboard.zig");
 pub const app = @import("src/app.zig");
 pub const audio = @import("src/audio.zig");
 pub const image = @import("src/gpu/image.zig");
