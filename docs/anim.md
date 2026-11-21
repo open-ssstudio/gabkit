@@ -192,7 +192,7 @@ Aseprite and Caelus sheets are rejected with a message: bake those with `zig bui
   and pick the clip's loop mode. The first per-frame edit turns the clip's durations into `.durations_ms`.
 - **Thumbnails:** after every successful bake the editor renders each baked region once into a thumbnail atlas (96 px
   cells, shrunk to at most 24 px so it fits 4096 x 4096; more regions than that show none), with the real drawer and the
-  untrimmed source centred in its cell. They show in the PNG list (18 px before each name; hover for the full cell and the
+  untrimmed source centred and scaled to fill it (integer zoom from 2x, an exact fit below). They show in the PNG list (18 px before each name; hover for the full cell and the
   source size; files baked after the last bake get a blank slot), in the clips list (the clip's first frame, 18 px) and
   in the timeline (a 34 px thumbnail at the left of each frame block that is at least 80 px wide).
 - **Pivots:** the yellow cross is the pivot and the blue box the untrimmed source. Click in the preview to put the playhead

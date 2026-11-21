@@ -596,7 +596,7 @@ pub const Editor = struct {
     }
 
     /// After a bake, draws every region once into a fresh thumbnail atlas, like `renderPreview` draws a frame:
-    /// one instanced sprite layer per filter (point at zoom >= 1, linear below), each region fitted into its cell
+    /// one instanced sprite layer per filter (point at integer zoom from 2x, linear exact fit below), each region fitted into its cell
     /// with its untrimmed source rectangle centred. Too many regions for 24 px cells in 4096 x 4096: no atlas.
     pub fn renderThumbs(e: *Editor) !void {
         if (!e.thumbs_dirty) return;
@@ -624,7 +624,9 @@ pub const Editor = struct {
             const sw: f32 = @floatFromInt(r.source_w);
             const sh: f32 = @floatFromInt(r.source_h);
             const fit = cell_f / @max(@max(sw, sh), 1);
-            const zoom = if (fit >= 1) @floor(fit) else fit;
+            // Integer zoom (point) only from 2x; below that the sprite is fitted exactly (linear) so it fills the cell.
+            const integer = @floor(fit) >= 2;
+            const zoom = if (integer) @floor(fit) else fit;
             const col: f32 = @floatFromInt(i % cols);
             const row: f32 = @floatFromInt(i / cols);
             // The anchor is the pivot's pixel; the source rectangle sits pivot * zoom to its upper left.
@@ -634,7 +636,7 @@ pub const Editor = struct {
                 .scale = zoom,
                 .region = @intCast(i),
             };
-            if (fit >= 1) {
+            if (integer) {
                 instances[front] = instance;
                 front += 1;
             } else {
