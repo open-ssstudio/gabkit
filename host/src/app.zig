@@ -95,12 +95,15 @@ fn asFloat(n: c_int) f32 {
 /// Editing keys delivered as `Event.key` while text input is active.
 pub const Key = enum { left, right, home, end, backspace, delete, enter, escape, select_all, copy, paste, cut };
 
-/// `ctrl` is true for Ctrl or Cmd (GUI), the word and line jump modifier on every platform.
-pub const KeyEvent = struct { key: Key, shift: bool, ctrl: bool };
+/// `ctrl` is true for Ctrl or Cmd (GUI), the line jump modifier; `alt` is Alt or Option, the word jump
+/// modifier on macOS. `repeat` marks auto-repeat presses.
+pub const KeyEvent = struct { key: Key, shift: bool, ctrl: bool, alt: bool, repeat: bool };
 
-/// Maps an SDL key press to an editing key. Ctrl or Cmd plus A, C, V or X give the clipboard keys.
-pub fn mapKey(keycode: sdl.SDL_Keycode, mod: sdl.SDL_Keymod) ?KeyEvent {
+/// Maps an SDL key press to an editing key. Ctrl or Cmd plus A, C, V or X give the clipboard keys; Alt
+/// disqualifies them so AltGr typing is not taken for a shortcut.
+pub fn mapKey(keycode: sdl.SDL_Keycode, mod: sdl.SDL_Keymod, repeat: bool) ?KeyEvent {
     const ctrl = mod & (sdl.SDL_KMOD_CTRL | sdl.SDL_KMOD_GUI) != 0;
+    const alt = mod & sdl.SDL_KMOD_ALT != 0;
     const key: Key = switch (keycode) {
         sdl.SDLK_LEFT => .left,
         sdl.SDLK_RIGHT => .right,
@@ -110,7 +113,7 @@ pub fn mapKey(keycode: sdl.SDL_Keycode, mod: sdl.SDL_Keymod) ?KeyEvent {
         sdl.SDLK_DELETE => .delete,
         sdl.SDLK_RETURN, sdl.SDLK_KP_ENTER => .enter,
         sdl.SDLK_ESCAPE => .escape,
-        sdl.SDLK_A, sdl.SDLK_C, sdl.SDLK_V, sdl.SDLK_X => if (!ctrl) return null else switch (keycode) {
+        sdl.SDLK_A, sdl.SDLK_C, sdl.SDLK_V, sdl.SDLK_X => if (!ctrl or alt) return null else switch (keycode) {
             sdl.SDLK_A => .select_all,
             sdl.SDLK_C => .copy,
             sdl.SDLK_V => .paste,
@@ -118,7 +121,7 @@ pub fn mapKey(keycode: sdl.SDL_Keycode, mod: sdl.SDL_Keymod) ?KeyEvent {
         },
         else => return null,
     };
-    return .{ .key = key, .shift = mod & sdl.SDL_KMOD_SHIFT != 0, .ctrl = ctrl };
+    return .{ .key = key, .shift = mod & sdl.SDL_KMOD_SHIFT != 0, .ctrl = ctrl, .alt = alt, .repeat = repeat };
 }
 
 pub const TextType = enum { text, name, email, username, password_hidden, password_visible, number, number_password_hidden, number_password_visible };
@@ -130,7 +133,8 @@ pub const TextOptions = struct {
     /// Null keeps SDL's default for the type.
     capitalization: ?Capitalization = null,
     autocorrect: bool = true,
-    /// Enter inserts a newline instead of hiding the keyboard.
+    /// Chooses the IME's Enter key (newline versus done). Enter always arrives as `.key.enter`, never as
+    /// a newline in `.text`; whether it hides the keyboard follows `SDL_HINT_RETURN_KEY_HIDES_IME`.
     multiline: bool = false,
     /// IME area in SDL window coordinates; the keyboard and candidate list avoid it.
     area: ?sdl.SDL_Rect = null,
@@ -208,28 +212,36 @@ pub const Context = struct {
     stop: bool = false,
     /// On-screen keyboard height in drawable pixels from the window bottom; 0 when hidden and on desktop.
     keyboard_inset: f32 = 0,
+    /// Set by `startTextWith`: editing keys arrive as `.key`. Plain `startText` leaves them raw.
+    edit_keys: bool = false,
 
-    /// Starts text input with SDL's defaults for the platform keyboard.
+    /// Starts text input with SDL's defaults for the platform keyboard. Keys stay raw `.sdl` events.
     pub fn startText(ctx: *Context, area: ?sdl.SDL_Rect, cursor: c_int) !void {
+        ctx.edit_keys = false;
         if (area) |rect| if (!sdl.SDL_SetTextInputArea(ctx.window, &rect, cursor)) return error.TextInputArea;
         if (!sdl.SDL_StartTextInput(ctx.window)) return error.TextInput;
     }
 
-    /// Starts text input with an explicit keyboard type. Set the area first: Android positions its
+    /// Starts text input with an explicit keyboard type and turns on `.key` events. Restarts input that
+    /// is already active so a changed type takes effect. The area is set first: Android positions its
     /// input view from it when the keyboard opens.
     pub fn startTextWith(ctx: *Context, options: TextOptions) !void {
+        if (sdl.SDL_TextInputActive(ctx.window) and !sdl.SDL_StopTextInput(ctx.window)) return error.TextInput;
+        ctx.edit_keys = true;
         if (options.area) |rect| try ctx.setTextArea(rect, options.cursor);
         const props = try textProperties(options);
         defer sdl.SDL_DestroyProperties(props);
         if (!sdl.SDL_StartTextInputWithProperties(ctx.window, props)) return error.TextInput;
     }
 
-    /// Moves the IME area while text input runs, without restarting it.
+    /// Moves the IME area without restarting input. Android applies the rect at the next keyboard show;
+    /// only desktop IMEs follow it live.
     pub fn setTextArea(ctx: *Context, area: sdl.SDL_Rect, cursor: c_int) !void {
         if (!sdl.SDL_SetTextInputArea(ctx.window, &area, cursor)) return error.TextInputArea;
     }
 
     pub fn stopText(ctx: *Context) !void {
+        ctx.edit_keys = false;
         if (!sdl.SDL_StopTextInput(ctx.window)) return error.TextInput;
     }
 
@@ -619,7 +631,7 @@ pub fn Callbacks(comptime Game: type) type {
                 },
                 sdl.SDL_EVENT_WINDOW_FOCUS_LOST => try cancelPointer(state),
                 sdl.SDL_EVENT_KEY_DOWN => {
-                    const editing = if (sdl.SDL_TextInputActive(ctx.window)) mapKey(e.key.key, e.key.mod) else null;
+                    const editing = if (ctx.edit_keys and sdl.SDL_TextInputActive(ctx.window)) mapKey(e.key.key, e.key.mod, e.key.repeat) else null;
                     if (e.key.key == sdl.SDLK_AC_BACK and !e.key.repeat)
                         try state.game.event(ctx, .back)
                     else if (editing) |key|
@@ -859,19 +871,39 @@ test "SDL callbacks deliver lifecycle events before returning and route only the
 }
 
 test "editing keys map from SDL keycodes and modifiers" {
-    try std.testing.expectEqual(KeyEvent{ .key = .left, .shift = true, .ctrl = false }, mapKey(sdl.SDLK_LEFT, sdl.SDL_KMOD_LSHIFT));
-    try std.testing.expectEqual(KeyEvent{ .key = .home, .shift = false, .ctrl = true }, mapKey(sdl.SDLK_HOME, sdl.SDL_KMOD_RCTRL));
-    try std.testing.expectEqual(KeyEvent{ .key = .enter, .shift = false, .ctrl = false }, mapKey(sdl.SDLK_KP_ENTER, 0));
-    try std.testing.expectEqual(KeyEvent{ .key = .backspace, .shift = false, .ctrl = false }, mapKey(sdl.SDLK_BACKSPACE, 0));
-    try std.testing.expectEqual(KeyEvent{ .key = .select_all, .shift = false, .ctrl = true }, mapKey(sdl.SDLK_A, sdl.SDL_KMOD_LCTRL));
-    try std.testing.expectEqual(KeyEvent{ .key = .paste, .shift = true, .ctrl = true }, mapKey(sdl.SDLK_V, sdl.SDL_KMOD_LGUI | sdl.SDL_KMOD_LSHIFT));
-    try std.testing.expectEqual(Key.copy, mapKey(sdl.SDLK_C, sdl.SDL_KMOD_LGUI).?.key);
-    try std.testing.expectEqual(Key.cut, mapKey(sdl.SDLK_X, sdl.SDL_KMOD_LCTRL).?.key);
-    try std.testing.expectEqual(Key.escape, mapKey(sdl.SDLK_ESCAPE, 0).?.key);
-    // A bare letter is typing, not a shortcut, and other keys stay raw.
-    try std.testing.expectEqual(@as(?KeyEvent, null), mapKey(sdl.SDLK_A, 0));
-    try std.testing.expectEqual(@as(?KeyEvent, null), mapKey(sdl.SDLK_Z, sdl.SDL_KMOD_LCTRL));
-    try std.testing.expectEqual(@as(?KeyEvent, null), mapKey(sdl.SDLK_F1, 0));
+    const none: KeyEvent = .{ .key = undefined, .shift = false, .ctrl = false, .alt = false, .repeat = false };
+    var want = none;
+    want.key = .left;
+    want.shift = true;
+    try std.testing.expectEqual(want, mapKey(sdl.SDLK_LEFT, sdl.SDL_KMOD_LSHIFT, false));
+    want = none;
+    want.key = .home;
+    want.ctrl = true;
+    try std.testing.expectEqual(want, mapKey(sdl.SDLK_HOME, sdl.SDL_KMOD_RCTRL, false));
+    want = none;
+    want.key = .right;
+    want.alt = true;
+    want.repeat = true;
+    try std.testing.expectEqual(want, mapKey(sdl.SDLK_RIGHT, sdl.SDL_KMOD_LALT, true));
+    want = none;
+    want.key = .enter;
+    try std.testing.expectEqual(want, mapKey(sdl.SDLK_KP_ENTER, 0, false));
+    want.key = .backspace;
+    try std.testing.expectEqual(want, mapKey(sdl.SDLK_BACKSPACE, 0, false));
+    want = none;
+    want.key = .paste;
+    want.shift = true;
+    want.ctrl = true;
+    try std.testing.expectEqual(want, mapKey(sdl.SDLK_V, sdl.SDL_KMOD_LGUI | sdl.SDL_KMOD_LSHIFT, false));
+    try std.testing.expectEqual(Key.select_all, mapKey(sdl.SDLK_A, sdl.SDL_KMOD_LCTRL, false).?.key);
+    try std.testing.expectEqual(Key.copy, mapKey(sdl.SDLK_C, sdl.SDL_KMOD_LGUI, false).?.key);
+    try std.testing.expectEqual(Key.cut, mapKey(sdl.SDLK_X, sdl.SDL_KMOD_LCTRL, false).?.key);
+    try std.testing.expectEqual(Key.escape, mapKey(sdl.SDLK_ESCAPE, 0, false).?.key);
+    // A bare letter is typing, not a shortcut; AltGr reports Ctrl+Alt and must not paste. Other keys stay raw.
+    try std.testing.expectEqual(@as(?KeyEvent, null), mapKey(sdl.SDLK_A, 0, false));
+    try std.testing.expectEqual(@as(?KeyEvent, null), mapKey(sdl.SDLK_V, sdl.SDL_KMOD_LCTRL | sdl.SDL_KMOD_RALT, false));
+    try std.testing.expectEqual(@as(?KeyEvent, null), mapKey(sdl.SDLK_Z, sdl.SDL_KMOD_LCTRL, false));
+    try std.testing.expectEqual(@as(?KeyEvent, null), mapKey(sdl.SDLK_F1, 0, false));
 }
 
 test "text options become SDL text input properties" {
@@ -929,27 +961,41 @@ test "keyboard events, editing keys, the keyboard inset and the clipboard reach 
         },
         .clock = .{ .hz = 60, .max_catch_up = 4 },
     };
+    const ok: sdl.SDL_AppResult = sdl.SDL_APP_CONTINUE;
     var e: sdl.SDL_Event = .{ .type = sdl.SDL_EVENT_SCREEN_KEYBOARD_SHOWN };
-    _ = C.event(&state, &e);
+    try std.testing.expectEqual(ok, C.event(&state, &e));
     try std.testing.expectEqual(Fake.Tag.keyboard_shown, Fake.last.?);
     e.type = sdl.SDL_EVENT_SCREEN_KEYBOARD_HIDDEN;
-    _ = C.event(&state, &e);
+    try std.testing.expectEqual(ok, C.event(&state, &e));
     try std.testing.expectEqual(Fake.Tag.keyboard_hidden, Fake.last.?);
 
-    // Without text input the same key stays a raw SDL event.
-    e = .{ .key = .{ .type = sdl.SDL_EVENT_KEY_DOWN, .key = sdl.SDLK_LEFT, .mod = sdl.SDL_KMOD_LSHIFT } };
-    _ = C.event(&state, &e);
+    // Only startTextWith turns on .key; plain startText and stopText keep keys raw.
+    e = .{ .key = .{ .type = sdl.SDL_EVENT_KEY_DOWN, .key = sdl.SDLK_LEFT, .mod = sdl.SDL_KMOD_LSHIFT, .repeat = true } };
+    try std.testing.expectEqual(ok, C.event(&state, &e));
     try std.testing.expectEqual(Fake.Tag.sdl, Fake.last.?);
-    try std.testing.expect(sdl.SDL_StartTextInput(window));
-    _ = C.event(&state, &e);
+    try state.ctx.startText(null, 0);
+    try std.testing.expectEqual(ok, C.event(&state, &e));
+    try std.testing.expectEqual(Fake.Tag.sdl, Fake.last.?);
+    try state.ctx.startTextWith(.{ .type = .name });
+    try std.testing.expectEqual(ok, C.event(&state, &e));
     try std.testing.expectEqual(Fake.Tag.key, Fake.last.?);
-    try std.testing.expectEqual(KeyEvent{ .key = .left, .shift = true, .ctrl = false }, Fake.key);
+    try std.testing.expectEqual(KeyEvent{ .key = .left, .shift = true, .ctrl = false, .alt = false, .repeat = true }, Fake.key);
+    // A second start restarts the active input and keeps .key on.
+    try state.ctx.startTextWith(.{ .type = .number });
+    try std.testing.expect(sdl.SDL_TextInputActive(window));
+    try std.testing.expectEqual(ok, C.event(&state, &e));
+    try std.testing.expectEqual(Fake.Tag.key, Fake.last.?);
     e.key.key = sdl.SDLK_Z;
-    _ = C.event(&state, &e);
+    try std.testing.expectEqual(ok, C.event(&state, &e));
     try std.testing.expectEqual(Fake.Tag.sdl, Fake.last.?);
     e.key.key = sdl.SDLK_AC_BACK;
-    _ = C.event(&state, &e);
+    e.key.repeat = false;
+    try std.testing.expectEqual(ok, C.event(&state, &e));
     try std.testing.expectEqual(Fake.Tag.back, Fake.last.?);
+    try state.ctx.stopText();
+    e.key.key = sdl.SDLK_LEFT;
+    try std.testing.expectEqual(ok, C.event(&state, &e));
+    try std.testing.expectEqual(Fake.Tag.sdl, Fake.last.?);
 
     try C.setKeyboardInset(&state, 320);
     try std.testing.expectEqual(@as(f32, 320), Fake.inset);

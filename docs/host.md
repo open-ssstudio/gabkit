@@ -78,16 +78,21 @@ desktops with a custom scaling preference. A missing SDL scale leaves DPI unset 
 `ctx.startTextWith(.{ .type, .capitalization, .autocorrect, .multiline, .area, .cursor })` starts text input
 with a keyboard flavour. `type` is `text`, `name`, `email`, `username`, `password_hidden`,
 `password_visible`, `number`, `number_password_hidden` or `number_password_visible`; they map to
-`SDL_TEXTINPUT_TYPE_*`. A null `capitalization` keeps SDL's default for the type. `multiline` lets Enter
-insert a newline instead of hiding the keyboard. The area is set before the start because Android places its
-input view from it. `ctx.setTextArea(rect, cursor)` moves the area while input runs. The plain
-`startText(area, cursor)` keeps SDL's defaults.
+`SDL_TEXTINPUT_TYPE_*`. A null `capitalization` keeps SDL's default for the type. `multiline` chooses the
+IME's Enter key (newline versus done); Enter always arrives as `.key.enter`, never as a newline in `.text`, and
+whether it hides the keyboard follows `SDL_HINT_RETURN_KEY_HIDES_IME`. Calling it while input is active
+restarts input, so a changed type takes effect. The area is set before the start because Android places its
+input view from it. `ctx.setTextArea(rect, cursor)` changes the area without restarting input, but Android
+applies the rect only at the next keyboard show; a live move works on desktop IMEs. The plain
+`startText(area, cursor)` keeps SDL's defaults and raw keys.
 
-While text input is active, KEY_DOWN for an editing key arrives as `.key = .{ .key, .shift, .ctrl }`
-instead of `.sdl`, including key repeats. Keys are `left`, `right`, `home`, `end`, `backspace`, `delete`,
-`enter`, `escape`, and `select_all`, `copy`, `paste`, `cut` (Ctrl or Cmd with A, C, V, X). `ctrl` is true for
-Ctrl or Cmd; a game treats it as the word or line jump modifier on navigation keys. Every other key, and every
-key while no text input is active, stays a raw `.sdl` event, and `.back` is unchanged.
+After `startTextWith`, and until `stopText` or a plain `startText`, KEY_DOWN for an editing key arrives as
+`.key = .{ .key, .shift, .ctrl, .alt, .repeat }` instead of `.sdl`; key repeats are delivered with `repeat`
+set. Keys are `left`, `right`, `home`, `end`, `backspace`, `delete`, `enter`, `escape`, and `select_all`,
+`copy`, `paste`, `cut` (Ctrl or Cmd with A, C, V, X, and no Alt so AltGr typing is not a shortcut).
+`ctrl` is true for Ctrl or Cmd, the line jump modifier; `alt` is Alt or Option, the word jump modifier on
+macOS. Every other key, and every key after a plain `startText` or while no text input is active, stays a
+raw `.sdl` event, so games that use plain `startText` and raw KEY_DOWN keep working. `.back` is unchanged.
 `ctx.clipboardText(out)` copies the clipboard text into a caller buffer, cut at a UTF-8 boundary, and frees SDL's
 string; `ctx.setClipboardText(text)` writes it.
 
@@ -95,7 +100,7 @@ string; `ctx.setClipboardText(text)` writes it.
 `.keyboard_inset` carries the keyboard height in drawable pixels measured from the window bottom (the
 navigation bar is inside it), and `ctx.keyboard_inset` holds the latest value. It is 0 on desktop. Metrics and
 `apply` do not include it: a game moves its focused field itself, for example
-`@min(y, window_height - ctx.keyboard_inset - field_height)`, or raises a layout's bottom safe inset to
+`@min(y, ctx.metrics.pixels[1] - ctx.keyboard_inset - field_height)`, or raises a layout's bottom safe inset to
 `@max(safe[3], keyboard_inset)`. The shell compares the value once per iteration, only while text input is
 active or an inset is showing, and sends the event on change.
 
@@ -104,10 +109,10 @@ and newer it listens for `WindowInsets.Type.ime()` on the SDL layout and stores 
 `MainActivity.gkKeyboardBottom`; `host/src/keyboard.zig` reads that static field through JNI, so no native
 method has to be registered before the library loads. The activity sets `SOFT_INPUT_ADJUST_NOTHING` on API 30
 and newer: the fullscreen, edge-to-edge window makes `adjustResize` unreliable, and the default would let the
-system pan the window on top of the game's own move. On API 29 there are no typed insets; a global layout
-listener compares the visible display frame with the window and reports gaps over a fifth of the height. That
-path is best effort and only fires when the window lays out again. iOS is not built yet; its keyboard height
-will come from UIKit's keyboard frame notifications into the same event and field.
+system pan the window on top of the game's own move. On Android 10 (API 29) there are no typed insets: the
+system pans the window, the inset stays 0 and no `.keyboard_inset` event fires, so games must not lift
+their content there. iOS is not built yet; its keyboard height will come from UIKit's keyboard frame
+notifications into the same event and field.
 
 `zig build consumer` builds `example/mobile.zig`, which has a bar near the bottom: tap it to open a name
 keyboard, type to widen the highlight (committed text and keys go to the log), and watch the bar lift clear of

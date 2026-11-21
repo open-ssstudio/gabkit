@@ -1,8 +1,8 @@
 const builtin = @import("builtin");
 
-/// Bottom inset of the on-screen keyboard in drawable pixels, 0 when hidden or off Android.
-/// SDL reports only shown or hidden, so the generated `MainActivity` publishes the height in a static
-/// field. Call from the SDL callback thread.
+/// Bottom inset of the on-screen keyboard in drawable pixels, 0 when hidden, off Android, or on Android 10
+/// and older, where the system pans the window instead. SDL reports only shown or hidden, so the generated
+/// `MainActivity` publishes the height in a static field. Call from the SDL callback thread.
 pub fn bottom() i32 {
     if (!builtin.abi.isAndroid()) return 0;
     return Android.bottom();
@@ -21,22 +21,28 @@ const Android = struct {
         if (unavailable) return 0;
         const env: *ndk.JNIEnv = @ptrCast(@alignCast(sdl.SDL_GetAndroidJNIEnv() orelse return 0));
         const jni: *const ndk.struct_JNINativeInterface = env.*;
+        // Another caller's pending exception is not ours to call into JNI over or clear.
+        if (jni.ExceptionCheck.?(env) != 0) return 0;
         defer if (jni.ExceptionCheck.?(env) != 0) jni.ExceptionClear.?(env);
-        if (field == null and !lookup(env, jni)) {
-            unavailable = true;
-            return 0;
+        if (field == null) {
+            // No activity yet is transient; a missing field is permanent.
+            const activity: ndk.jobject = @ptrCast(sdl.SDL_GetAndroidActivity() orelse return 0);
+            defer jni.DeleteLocalRef.?(env, activity);
+            if (!lookup(env, jni, activity)) {
+                unavailable = true;
+                return 0;
+            }
         }
         return jni.GetStaticIntField.?(env, class, field);
     }
 
-    fn lookup(env: *ndk.JNIEnv, jni: *const ndk.struct_JNINativeInterface) bool {
-        const activity: ndk.jobject = @ptrCast(sdl.SDL_GetAndroidActivity() orelse return false);
-        defer jni.DeleteLocalRef.?(env, activity);
+    fn lookup(env: *ndk.JNIEnv, jni: *const ndk.struct_JNINativeInterface, activity: ndk.jobject) bool {
         const local = jni.GetObjectClass.?(env, activity) orelse return false;
         defer jni.DeleteLocalRef.?(env, local);
-        field = jni.GetStaticFieldID.?(env, local, "gkKeyboardBottom", "I");
-        if (field == null) return false;
-        class = jni.NewGlobalRef.?(env, local);
-        return class != null;
+        const id = jni.GetStaticFieldID.?(env, local, "gkKeyboardBottom", "I") orelse return false;
+        const global = jni.NewGlobalRef.?(env, local) orelse return false;
+        class = global;
+        field = id;
+        return true;
     }
 };
