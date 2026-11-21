@@ -4,6 +4,7 @@ const pack = @import("pack.zig");
 const baker = @import("bake.zig");
 const diagnostics = @import("diagnostics.zig");
 const Scale = @import("scale.zig").Scale;
+const astc = @import("astc.zig");
 
 const usage =
     \\Usage: gk-sprite-bake NAME SOURCE_DIR OUTPUT_DIR [options]
@@ -12,6 +13,7 @@ const usage =
     \\  --page-size PIXELS                  --page-count COUNT
     \\  --padding PIXELS                   --straight
     \\  --scale DECIMAL|N/D                (0 < scale <= 1)
+    \\  --astc 4x4|5x5|6x6|8x8             also write NAME-N.astc pages
     \\
 ;
 
@@ -70,6 +72,11 @@ fn run(a: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !void {
                 diagnostics.err("--scale '{s}': {s}", .{ value, Scale.diagnostic });
                 return err;
             };
+        } else if (std.mem.eql(u8, arg, "--astc")) {
+            pack_options.astc = std.meta.stringToEnum(astc.Block, value) orelse {
+                diagnostics.err("--astc '{s}': {s}", .{ value, astc.Block.diagnostic });
+                return error.Usage;
+            };
         } else return error.Usage;
     }
 
@@ -89,5 +96,8 @@ fn run(a: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !void {
     try out.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}.zig", .{name}), .data = files.enums });
     for (files.pages, 0..) |page, index| {
         try out.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}-{d}.png", .{ name, index }), .data = page });
+    }
+    for (files.astc_pages, 0..) |page, index| {
+        try out.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}-{d}.astc", .{ name, index }), .data = page });
     }
 }

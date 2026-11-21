@@ -130,10 +130,11 @@ pub fn build(b: *std.Build) void {
     b.step("dmath-vectors", "Regenerate the committed deterministic math vectors").dependOn(&update_dmath_vectors.step);
 
     const stb = b.dependency("stb", .{});
+    const astcenc = astcEncoder(b);
     const host_anim = host_gabkit.import_table.get("gk_anim").?;
     const sprite_baker = b.addExecutable(.{
         .name = "gk-sprite-bake",
-        .root_module = spriteBakeModule(b, stb, host_anim, "main.zig", .ReleaseSafe),
+        .root_module = spriteBakeModule(b, stb, astcenc, host_anim, "main.zig", .ReleaseSafe),
     }).getEmittedBin();
     b.addNamedLazyPath("gk-sprite-bake", sprite_baker);
     if (b.isRoot()) {
@@ -141,7 +142,7 @@ pub fn build(b: *std.Build) void {
         sprite_run.addPassthruArgs();
         sprite_run.has_side_effects = true;
         b.step("sprite-bake", "Run the sprite set baker").dependOn(&sprite_run.step);
-        addSpriteBakeTests(b, stb, sprite_baker, host_anim, test_all);
+        addSpriteBakeTests(b, stb, astcenc, sprite_baker, host_anim, test_all);
     }
 
     // Config baker: JSON/CSV sources -> GabKit config blobs.
@@ -309,6 +310,9 @@ fn gumModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
     return gum;
 }
 
+/// ASTC block footprints the baker can encode; all square.
+pub const AstcBlock = enum { @"4x4", @"5x5", @"6x6", @"8x8" };
+
 pub const SpriteSetOptions = struct {
     name: []const u8,
     /// Directory containing the sidecar, PNG frames or sheet, and JSON descriptor.
@@ -327,11 +331,16 @@ pub const SpriteSetOptions = struct {
     /// Declares the exact number of individually addressable output paths. Null
     /// allows any count and leaves the pages accessed via the output directory.
     page_count: ?usize = 1,
+    /// Also bake GPU-compressed `<name>-<i>.astc` pages (same dimensions as the PNGs, tiles aligned to whole
+    /// blocks). Null bakes PNG pages only.
+    astc: ?AstcBlock = null,
 };
 
 pub const BakedSpriteSet = struct {
     blob: std.Build.LazyPath,
     pages: []std.Build.LazyPath,
+    /// The `.astc` pages: empty unless `astc` is set, then like `pages`.
+    astc_pages: []std.Build.LazyPath,
     zig_module: *std.Build.Module,
     directory: std.Build.LazyPath,
 };
@@ -362,13 +371,17 @@ fn runSpriteBake(b: *std.Build, baker: std.Build.LazyPath, anim: *std.Build.Modu
     }
     if (!options.premultiply) run.addArg("--straight");
     if (options.image) |image| run.addArgs(&.{ "--image", image });
+    if (options.astc) |block| run.addArgs(&.{ "--astc", @tagName(block) });
     if (options.page_count) |count| run.addArgs(&.{ "--page-count", b.fmt("{d}", .{count}) });
 
     const pages = b.allocator.alloc(std.Build.LazyPath, options.page_count orelse 0) catch @panic("OOM");
     for (pages, 0..) |*page, i| page.* = output.path(b, b.fmt("{s}-{d}.png", .{ options.name, i }));
+    const astc_pages = b.allocator.alloc(std.Build.LazyPath, if (options.astc != null) pages.len else 0) catch @panic("OOM");
+    for (astc_pages, 0..) |*page, i| page.* = output.path(b, b.fmt("{s}-{d}.astc", .{ options.name, i }));
     return .{
         .blob = output.path(b, b.fmt("{s}.gkss", .{options.name})),
         .pages = pages,
+        .astc_pages = astc_pages,
         .zig_module = b.createModule(.{
             .root_source_file = output.path(b, b.fmt("{s}.zig", .{options.name})),
             .imports = &.{.{ .name = "gk_anim", .module = anim }},
@@ -377,7 +390,51 @@ fn runSpriteBake(b: *std.Build, baker: std.Build.LazyPath, anim: *std.Build.Modu
     };
 }
 
-fn spriteBakeModule(b: *std.Build, stb: *std.Build.Dependency, anim: *std.Build.Module, file: []const u8, optimize: std.builtin.OptimizeMode) *std.Build.Module {
+/// astc-encoder 5.7.1's core library (Apache-2.0, vendored in tools/sprite-bake/astcenc; no CLI) with its C header translated as module `astcenc`. Always ReleaseSafe: even
+/// the Debug test build would crawl through a Debug encoder.
+const AstcEncoder = struct { lib: *std.Build.Step.Compile, header: *std.Build.Module };
+
+fn astcEncoder(b: *std.Build) AstcEncoder {
+    const target = b.graph.host;
+    const cpu = target.result.cpu;
+    // Define sets from Source/cmake_core.cmake. Zig passes the target's CPU features to the compiler, so each set
+    // matches what the compiler may emit.
+    const none = [_][]const u8{ "-DASTCENC_NEON=0", "-DASTCENC_SVE=0", "-DASTCENC_SSE=0", "-DASTCENC_AVX=0", "-DASTCENC_POPCNT=0", "-DASTCENC_F16C=0" };
+    const sse41 = [_][]const u8{ "-DASTCENC_NEON=0", "-DASTCENC_SVE=0", "-DASTCENC_SSE=41", "-DASTCENC_AVX=0", "-DASTCENC_POPCNT=1", "-DASTCENC_F16C=0", "-DASTCENC_X86_GATHERS=0" };
+    const avx2 = [_][]const u8{ "-DASTCENC_NEON=0", "-DASTCENC_SVE=0", "-DASTCENC_SSE=41", "-DASTCENC_AVX=2", "-DASTCENC_POPCNT=1", "-DASTCENC_F16C=1", "-DASTCENC_X86_GATHERS=0" };
+    const neon = [_][]const u8{ "-DASTCENC_NEON=1", "-DASTCENC_SVE=0", "-DASTCENC_SSE=0", "-DASTCENC_AVX=0", "-DASTCENC_POPCNT=0", "-DASTCENC_F16C=0" };
+    const simd: []const []const u8 = switch (cpu.arch) {
+        .x86_64 => if (!cpu.has(.x86, .sse4_1) or !cpu.has(.x86, .popcnt)) &none else if (cpu.has(.x86, .avx2) and cpu.has(.x86, .f16c)) &avx2 else &sse41,
+        .aarch64 => &neon,
+        else => &none,
+    };
+    // Invariance is astcenc's default (ASTCENC_NO_INVARIANCE is never defined), and the contract setting keeps FMA
+    // fusion from varying the output between machines.
+    const common = [_][]const u8{ "-std=c++14", "-ffp-contract=off", "-fno-math-errno" };
+    const mod = b.createModule(.{ .target = target, .optimize = .ReleaseSafe, .link_libcpp = true });
+    mod.addCSourceFiles(.{
+        .root = b.path("tools/sprite-bake/astcenc"),
+        .files = &.{
+            "astcenc_averages_and_directions.cpp",     "astcenc_block_sizes.cpp",
+            "astcenc_color_quantize.cpp",              "astcenc_color_unquantize.cpp",
+            "astcenc_compress_symbolic.cpp",           "astcenc_compute_variance.cpp",
+            "astcenc_decompress_symbolic.cpp",         "astcenc_diagnostic_trace.cpp",
+            "astcenc_entry.cpp",                       "astcenc_find_best_partitioning.cpp",
+            "astcenc_ideal_endpoints_and_weights.cpp", "astcenc_image.cpp",
+            "astcenc_integer_sequence.cpp",            "astcenc_mathlib.cpp",
+            "astcenc_mathlib_softfloat.cpp",           "astcenc_partition_tables.cpp",
+            "astcenc_percentile_tables.cpp",           "astcenc_pick_best_endpoint_format.cpp",
+            "astcenc_quantization.cpp",                "astcenc_symbolic_physical.cpp",
+            "astcenc_weight_align.cpp",                "astcenc_weight_quant_xfer_tables.cpp",
+        },
+        .flags = std.mem.concat(b.allocator, []const u8, &.{ &common, simd }) catch @panic("OOM"),
+    });
+    const lib = b.addLibrary(.{ .linkage = .static, .name = "astcenc", .root_module = mod });
+    const header = b.addTranslateC(.{ .root_source_file = b.path("tools/sprite-bake/astcenc/astcenc.h"), .target = target, .optimize = .ReleaseSafe });
+    return .{ .lib = lib, .header = header.createModule() };
+}
+
+fn spriteBakeModule(b: *std.Build, stb: *std.Build.Dependency, astcenc: ?AstcEncoder, anim: *std.Build.Module, file: []const u8, optimize: std.builtin.OptimizeMode) *std.Build.Module {
     const mod = b.createModule(.{
         .root_source_file = b.path(b.fmt("tools/sprite-bake/{s}", .{file})),
         .target = b.graph.host,
@@ -387,13 +444,18 @@ fn spriteBakeModule(b: *std.Build, stb: *std.Build.Dependency, anim: *std.Build.
     });
     mod.addIncludePath(stb.path("."));
     mod.addCSourceFile(.{ .file = b.path("tools/sprite-bake/png.c"), .flags = &.{} });
+    if (astcenc) |astc| {
+        mod.link_libcpp = true;
+        mod.linkLibrary(astc.lib);
+        mod.addImport("astcenc", astc.header);
+    }
     return mod;
 }
 
-fn addSpriteBakeTests(b: *std.Build, stb: *std.Build.Dependency, baker: std.Build.LazyPath, anim: *std.Build.Module, test_all: *std.Build.Step) void {
+fn addSpriteBakeTests(b: *std.Build, stb: *std.Build.Dependency, astcenc: AstcEncoder, baker: std.Build.LazyPath, anim: *std.Build.Module, test_all: *std.Build.Step) void {
     const generate = b.addRunArtifact(b.addExecutable(.{
         .name = "sprite-fixtures",
-        .root_module = spriteBakeModule(b, stb, anim, "generate-fixtures.zig", .Debug),
+        .root_module = spriteBakeModule(b, stb, null, anim, "generate-fixtures.zig", .Debug),
     }));
     const inputs = generate.addOutputDirectoryArg2("fixtures", .{});
     const example = SpriteSetOptions{ .name = "example", .source = inputs.path(b, "png") };
@@ -420,7 +482,16 @@ fn addSpriteBakeTests(b: *std.Build, stb: *std.Build.Dependency, baker: std.Buil
     const aseprite = runSpriteBake(b, baker, anim, aseprite_options);
     aseprite_options.scale_ratio = "1/2";
     const aseprite_scaled = runSpriteBake(b, baker, anim, aseprite_options);
-    const test_mod = spriteBakeModule(b, stb, anim, "tests.zig", .Debug);
+    const test_mod = spriteBakeModule(b, stb, astcenc, anim, "tests.zig", .Debug);
+    for ([_]AstcBlock{ .@"4x4", .@"6x6" }) |block| {
+        var astc_options = example;
+        astc_options.astc = block;
+        const set = runSpriteBake(b, baker, anim, astc_options);
+        test_mod.addAnonymousImport(b.fmt("example_astc{c}_blob", .{@tagName(block)[0]}), .{ .root_source_file = set.blob });
+        test_mod.addAnonymousImport(b.fmt("example_astc{c}_png", .{@tagName(block)[0]}), .{ .root_source_file = set.pages[0] });
+        test_mod.addAnonymousImport(b.fmt("example_astc{c}_astc", .{@tagName(block)[0]}), .{ .root_source_file = set.astc_pages[0] });
+        test_mod.addImport(b.fmt("example_astc{c}", .{@tagName(block)[0]}), set.zig_module);
+    }
     for ([_]struct { name: []const u8, set: BakedSpriteSet }{
         .{ .name = "example", .set = baked },
         .{ .name = "caelus", .set = caelus },
@@ -437,8 +508,15 @@ fn addSpriteBakeTests(b: *std.Build, stb: *std.Build.Dependency, baker: std.Buil
         test_mod.addAnonymousImport(b.fmt("multipage_page_{d}", .{i}), .{ .root_source_file = page });
     }
     const run = b.addRunArtifact(b.addTest(.{ .root_module = test_mod }));
-    b.step("test-sprite-bake", "Run sprite baker and importer tests").dependOn(&run.step);
-    test_all.dependOn(&run.step);
+    const bad_astc = b.addRunFile(baker);
+    bad_astc.addArgs(&.{ "bad", "in", "out", "--astc", "7x7" });
+    bad_astc.expectExitCode(1);
+    bad_astc.expectStdErrMatch("4x4, 5x5, 6x6, 8x8");
+    const sprite_test = b.step("test-sprite-bake", "Run sprite baker and importer tests");
+    for ([_]*std.Build.Step{ &run.step, &bad_astc.step }) |dep_step| {
+        sprite_test.dependOn(dep_step);
+        test_all.dependOn(dep_step);
+    }
 
     const step = b.step("sprite-example", "Install the generated example sprite set and its source frames");
     for ([_]struct { source: std.Build.LazyPath, subdir: []const u8 }{

@@ -260,9 +260,10 @@ CMYK and 12-bit JPEGs return `UnsupportedImage`, as do unknown signatures. Recog
 fail to decode return `ImageDecode` through `loadImage`. Register the uploaded texture's dimensions
 and handle with the runtime UI texture registry and renderer to use it in a sprite.
 
-Use `Drawer.loadImageArray(pages, options)` for encoded PNG or JPEG pages, or
+Use `Drawer.loadImageArray(pages, options)` for encoded PNG, JPEG or ASTC pages, or
 `Drawer.loadRgbaArray(pages, options)` for raw RGBA8 pages with their row pitches.
-`loadImageArray` and `loadSpriteSet` use only the CPU decoder and return its decode errors directly.
+`loadImageArray` and `loadSpriteSet` use only the CPU decoder for PNG and JPEG and return its decode errors
+directly. All pages of one array must be the same kind, else `error.MixedTextureFormats`.
 Pages become zero-based layers in input order. Layers take the largest width and height
 in the array, with transparent black padding to the right and below smaller pages. Keep source
 rectangles in page pixels. Set `Sprite.layer` to select a page. Regular 2D textures and UI texture
@@ -273,7 +274,30 @@ with `Drawer.releaseTexture`. For baked animation sets, see
 [`Drawer.loadSpriteSet`](anim.md#load-step-and-draw).
 
 JPEG reduces packaged size. A decoded 1080 × 2340 RGBA8 texture still uses about 10 MB of GPU
-memory before mipmaps. ASTC or ETC2 compressed textures could reduce GPU memory in a later change.
+memory before mipmaps. ASTC pages stay compressed in GPU memory (8 bits per texel at 4x4) and are
+sampled as they are. ETC2 is not supported: SDL GPU has no ETC2 format.
+
+ASTC pages are `.astc` files in the standard ARM layout: a 16-byte header (magic `13 AB A1 5C`, block
+x, y, z, then x, y, z size as 24-bit little-endian), followed by one 16-byte block per footprint. The
+loaders recognise them by the magic. The header must describe a 2D image (z of 1 for block and size),
+one of the LDR footprints SDL has a format for (4x4, 5x4, 5x5, 6x5, 6x6, 8x5, 8x6, 8x8, 10x5, 10x6, 10x8,
+10x10, 12x10, 12x12; linear `ASTC_*_UNORM`), a size within the PNG limits, and the file must be exactly the
+header plus every block. A bad header returns `ImageDecode` or `UnsupportedImage`; nothing is read
+past the file. Every page's width and height must be multiples of its block size
+(`error.InvalidTextureSize`), which the baker guarantees. Pages of different sizes share
+one layer size, the largest, and a smaller page fills the top left of its layer; unlike PNG, the rest of
+that layer is not cleared. `TextureOptions.mips` with ASTC returns `error.AstcMips`: SDL cannot generate
+mips for compressed formats. The blocks are uploaded without CPU decoding, one transfer-buffer slice per
+layer.
+
+`Drawer.supportsAstc(block)` reports whether the GPU can sample a 2D array in that footprint. Most
+desktop GPUs cannot, lavapipe included, so there it is false and loading ASTC pages returns
+`error.UnsupportedTextureFormat` (checked before any GPU allocation, so nothing leaks). A game picks the
+files first and keeps the PNG pages as the fallback:
+
+```zig
+const pages = if (Set.astc_block) |b| (if (drawer.supportsAstc(b)) astc_pages else png_pages) else png_pages;
+```
 
 World textures can opt into mipmaps with
 `Drawer.loadRgbaWithOptions(pixels, width, height, pitch, .{ .mips = true })`. The drawer uploads

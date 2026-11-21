@@ -10,7 +10,7 @@ const StbAllocator = extern struct {
 
 extern "c" fn gk_host_decode_image(bytes: [*]const u8, len: c_int, width: *c_int, height: *c_int, allocator: *const StbAllocator) ?[*]u8;
 
-pub const Format = enum { png, jpeg };
+pub const Format = enum { png, jpeg, astc };
 pub const Error = error{ ImageDecode, UnsupportedImage };
 pub const Dimensions = struct { width: u32, height: u32 };
 
@@ -24,16 +24,84 @@ pub const max_jpeg_pixels = max_pixels;
 pub fn format(bytes: []const u8) Error!Format {
     if (std.mem.startsWith(u8, bytes, "\x89PNG\r\n\x1a\n")) return .png;
     if (std.mem.startsWith(u8, bytes, "\xff\xd8")) return .jpeg;
+    if (std.mem.startsWith(u8, bytes, astc_magic)) return .astc;
     return error.UnsupportedImage;
 }
 
-/// Bounds the frame dimensions and validates PNG chunks without allocating or decoding pixels.
+/// Bounds the frame dimensions and validates PNG chunks or the ASTC header without allocating or
+/// decoding pixels.
 pub fn dimensions(bytes: []const u8) Error!Dimensions {
     if (bytes.len > std.math.maxInt(c_int)) return error.ImageDecode;
     return switch (try format(bytes)) {
         .png => pngDimensions(bytes),
         .jpeg => jpegDimensions(bytes),
+        .astc => {
+            const info = try astcInfo(bytes);
+            return .{ .width = info.width, .height = info.height };
+        },
     };
+}
+
+const astc_magic = "\x13\xab\xa1\x5c";
+pub const astc_header_len = 16;
+pub const astc_block_bytes = 16;
+
+pub const Astc = struct {
+    width: u32,
+    height: u32,
+    block: [2]u8,
+    format: sdl.SDL_GPUTextureFormat,
+
+    /// The 16-byte blocks that follow the header, row-major.
+    pub fn payload(info: Astc, bytes: []const u8) []const u8 {
+        return bytes[astc_header_len..][0..info.payloadLen()];
+    }
+
+    pub fn payloadLen(info: Astc) usize {
+        return astcBlocks(info.width, info.block[0]) * astcBlocks(info.height, info.block[1]) * astc_block_bytes;
+    }
+};
+
+fn astcBlocks(texels: u32, block: u8) usize {
+    return (texels + block - 1) / block;
+}
+
+/// The SDL format for an LDR 2D ASTC block footprint, or null if SDL cannot express it.
+pub fn astcFormat(block: [2]u8) ?sdl.SDL_GPUTextureFormat {
+    const x, const y = block;
+    return switch (@as(u16, x) << 8 | y) {
+        0x0404 => sdl.SDL_GPU_TEXTUREFORMAT_ASTC_4x4_UNORM,
+        0x0504 => sdl.SDL_GPU_TEXTUREFORMAT_ASTC_5x4_UNORM,
+        0x0505 => sdl.SDL_GPU_TEXTUREFORMAT_ASTC_5x5_UNORM,
+        0x0605 => sdl.SDL_GPU_TEXTUREFORMAT_ASTC_6x5_UNORM,
+        0x0606 => sdl.SDL_GPU_TEXTUREFORMAT_ASTC_6x6_UNORM,
+        0x0805 => sdl.SDL_GPU_TEXTUREFORMAT_ASTC_8x5_UNORM,
+        0x0806 => sdl.SDL_GPU_TEXTUREFORMAT_ASTC_8x6_UNORM,
+        0x0808 => sdl.SDL_GPU_TEXTUREFORMAT_ASTC_8x8_UNORM,
+        0x0a05 => sdl.SDL_GPU_TEXTUREFORMAT_ASTC_10x5_UNORM,
+        0x0a06 => sdl.SDL_GPU_TEXTUREFORMAT_ASTC_10x6_UNORM,
+        0x0a08 => sdl.SDL_GPU_TEXTUREFORMAT_ASTC_10x8_UNORM,
+        0x0a0a => sdl.SDL_GPU_TEXTUREFORMAT_ASTC_10x10_UNORM,
+        0x0c0a => sdl.SDL_GPU_TEXTUREFORMAT_ASTC_12x10_UNORM,
+        0x0c0c => sdl.SDL_GPU_TEXTUREFORMAT_ASTC_12x12_UNORM,
+        else => null,
+    };
+}
+
+/// Validates the ARM `.astc` header (2D, a block size SDL can express, bounded dimensions) and that
+/// the data is exactly the header plus every block.
+pub fn astcInfo(bytes: []const u8) Error!Astc {
+    if (!std.mem.startsWith(u8, bytes, astc_magic)) return error.UnsupportedImage;
+    if (bytes.len < astc_header_len) return error.ImageDecode;
+    const block: [2]u8 = .{ bytes[4], bytes[5] };
+    const format_id = astcFormat(block) orelse return error.UnsupportedImage;
+    if (bytes[6] != 1 or std.mem.readInt(u24, bytes[13..16], .little) != 1) return error.UnsupportedImage;
+    const width = std.mem.readInt(u24, bytes[7..10], .little);
+    const height = std.mem.readInt(u24, bytes[10..13], .little);
+    try checkSize(width, height);
+    const info: Astc = .{ .width = width, .height = height, .block = block, .format = format_id };
+    if (bytes.len - astc_header_len != info.payloadLen()) return error.ImageDecode;
+    return info;
 }
 
 pub const Decoded = struct {
@@ -51,6 +119,7 @@ pub const Decoded = struct {
 /// Release the result with Decoded.deinit and the same allocator.
 pub fn decodeCpu(allocator: std.mem.Allocator, bytes: []const u8) (Error || std.mem.Allocator.Error)!Decoded {
     const size = try dimensions(bytes);
+    if (try format(bytes) == .astc) return error.UnsupportedImage; // Compressed blocks are uploaded as they are.
     var state: CpuAllocator = .{ .allocator = allocator };
     const callbacks: StbAllocator = .{
         .context = &state,
@@ -451,4 +520,65 @@ test "CPU JPEG rejects incomplete scans and missing image components" {
         "00000000ffda0008010100003f0027ffd9";
     var missing_components: [hex.len / 2]u8 = undefined;
     try std.testing.expectError(error.ImageDecode, decodeCpu(std.testing.allocator, try std.fmt.hexToBytes(&missing_components, hex)));
+}
+
+fn astcFile(block: [3]u8, size: [3]u24, payload_len: usize) ![]u8 {
+    const file = try std.testing.allocator.alloc(u8, astc_header_len + payload_len);
+    @memset(file, 0x5a);
+    file[0..4].* = astc_magic.*;
+    file[4..7].* = block;
+    for (size, 0..) |side, i| std.mem.writeInt(u24, file[7 + i * 3 ..][0..3], side, .little);
+    return file;
+}
+
+test "ASTC header accepts valid files and rejects every malformed case" {
+    const valid = try astcFile(.{ 6, 5, 1 }, .{ 13, 11, 1 }, 3 * 3 * 16);
+    defer std.testing.allocator.free(valid);
+    try std.testing.expectEqual(.astc, try format(valid));
+    const info = try astcInfo(valid);
+    try std.testing.expectEqual(@as(u32, 13), info.width);
+    try std.testing.expectEqual(@as(u32, 11), info.height);
+    try std.testing.expectEqual(@as(sdl.SDL_GPUTextureFormat, sdl.SDL_GPU_TEXTUREFORMAT_ASTC_6x5_UNORM), info.format);
+    try std.testing.expectEqual(valid[16..].ptr, info.payload(valid).ptr);
+    try std.testing.expectEqual(@as(usize, 9 * 16), info.payload(valid).len);
+    try std.testing.expectEqual(Dimensions{ .width = 13, .height = 11 }, try dimensions(valid));
+    try std.testing.expectError(error.UnsupportedImage, decodeCpu(std.testing.allocator, valid));
+
+    // Truncated at every length, and one byte too many.
+    for (0..valid.len) |len| {
+        const err = if (len < 4) error.UnsupportedImage else error.ImageDecode;
+        try std.testing.expectError(err, astcInfo(valid[0..len]));
+    }
+    const long = try std.testing.allocator.alloc(u8, valid.len + 1);
+    defer std.testing.allocator.free(long);
+    @memcpy(long[0..valid.len], valid);
+    try std.testing.expectError(error.ImageDecode, astcInfo(long));
+
+    const Case = struct { block: [3]u8, size: [3]u24, payload: usize };
+    for ([_]Case{
+        .{ .block = .{ 4, 4, 2 }, .size = .{ 4, 4, 1 }, .payload = 16 }, // 3D block
+        .{ .block = .{ 4, 4, 1 }, .size = .{ 4, 4, 2 }, .payload = 32 }, // 3D image
+        .{ .block = .{ 4, 4, 1 }, .size = .{ 4, 4, 0 }, .payload = 16 },
+        .{ .block = .{ 7, 7, 1 }, .size = .{ 7, 7, 1 }, .payload = 16 }, // not an ASTC footprint
+        .{ .block = .{ 4, 5, 1 }, .size = .{ 4, 5, 1 }, .payload = 16 }, // legal ASTC, no SDL format
+        .{ .block = .{ 0, 0, 1 }, .size = .{ 4, 4, 1 }, .payload = 16 },
+        .{ .block = .{ 4, 4, 1 }, .size = .{ 0, 4, 1 }, .payload = 0 },
+        .{ .block = .{ 4, 4, 1 }, .size = .{ 4, 0, 1 }, .payload = 0 },
+        .{ .block = .{ 4, 4, 1 }, .size = .{ 16385, 4, 1 }, .payload = 0 },
+        .{ .block = .{ 4, 4, 1 }, .size = .{ 0xffffff, 0xffffff, 1 }, .payload = 0 },
+    }) |case| {
+        const file = try astcFile(case.block, case.size, case.payload);
+        defer std.testing.allocator.free(file);
+        try std.testing.expectError(error.UnsupportedImage, astcInfo(file));
+    }
+
+    // A payload one block short or long for the declared size.
+    for ([_]usize{ 8 * 16, 10 * 16, 0 }) |payload| {
+        const file = try astcFile(.{ 6, 5, 1 }, .{ 13, 11, 1 }, payload);
+        defer std.testing.allocator.free(file);
+        try std.testing.expectError(error.ImageDecode, astcInfo(file));
+    }
+    var bad_magic = valid[0..16].*;
+    bad_magic[0] ^= 1;
+    try std.testing.expectError(error.UnsupportedImage, astcInfo(&bad_magic));
 }
