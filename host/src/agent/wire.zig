@@ -44,6 +44,17 @@ pub fn newToken(io: std.Io, out: *[token_len]u8) std.Io.RandomSecureError!void {
     out.* = std.fmt.bytesToHex(bytes, .lower);
 }
 
+/// `s` without a UTF-8 sequence that its end cuts in the middle: the result of a truncation that may have split one.
+pub fn trimUtf8(s: []const u8) []const u8 {
+    var i = s.len;
+    var back: usize = 0;
+    while (i > 0 and back < 3 and s[i - 1] & 0xC0 == 0x80) : (back += 1) i -= 1;
+    if (i == 0) return s;
+    const lead = s[i - 1];
+    const want: usize = if (lead >= 0xF0) 4 else if (lead >= 0xE0) 3 else if (lead >= 0xC0) 2 else 1;
+    return if (want > s.len - (i - 1)) s[0 .. i - 1] else s;
+}
+
 /// The name with every byte outside `[A-Za-z0-9_-]` replaced by `_`, cut to `buf`.
 pub fn fileSafe(buf: []u8, name: []const u8) []const u8 {
     const n = @min(buf.len, name.len);
@@ -80,6 +91,18 @@ test "tokens compare by content and length only" {
     var other: [token_len]u8 = undefined;
     try newToken(std.Io.Threaded.global_single_threaded.io(), &other);
     try std.testing.expect(!tokenEql(&token, &other));
+}
+
+test "a truncated UTF-8 sequence is trimmed and whole ones are kept" {
+    const e = "\xc3\xa9";
+    try std.testing.expectEqualStrings("ab", trimUtf8("ab"));
+    try std.testing.expectEqualStrings("ab", trimUtf8("ab\xc3"));
+    try std.testing.expectEqualStrings("ab" ++ e, trimUtf8("ab" ++ e));
+    try std.testing.expectEqualStrings("ab", trimUtf8("ab\xe2\x82"));
+    try std.testing.expectEqualStrings("ab", trimUtf8("ab\xf0\x9f\x98"));
+    try std.testing.expectEqualStrings("\xe2\x82\xac", trimUtf8("\xe2\x82\xac"));
+    try std.testing.expectEqualStrings("", trimUtf8("\xc3"));
+    try std.testing.expectEqualStrings("", trimUtf8(""));
 }
 
 test "a game name becomes a file-safe name" {

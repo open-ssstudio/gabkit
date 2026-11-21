@@ -5,7 +5,7 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.option(std.builtin.OptimizeMode, "optimize", "Host tool optimization") orelse .fast;
     const effekseer = b.option(bool, "effekseer", "Build the parked Effekseer runtime and expose host.efk (see docs/host.md)") orelse false;
-    const agent_control = b.option(bool, "agent-control", "Compile live agent control (--gk-listen, gk-ctl); default on for debug and safe builds, off for fast and small (see docs/host.md)");
+    const agent_control = b.option(bool, "agent-control", "Compile live agent control (--gk-listen, gk-ctl); default on for debug builds only, off for safe, fast and small (see docs/host.md)");
     const test_step = b.step("test", "Test host timing, batching, uploads and shader artifacts");
     const shaders = b.step("shaders", "Regenerate the committed SPIR-V and MSL");
     const cross = b.step("cross", "Build Android libraries and compile-check the iOS host");
@@ -55,6 +55,8 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.step("gk-ctl", "Build the live-control client gk-ctl into zig-out/bin").dependOn(&b.addInstallArtifact(gk_ctl, .{}).step);
+    // The test host is a debug build: live control is on unless the option turns it off.
+    const live_tests_on = agent_control orelse true;
     if (target.result.os.tag == .linux and !target.result.abi.isAndroid() and
         target.result.cpu.arch == b.graph.host.result.cpu.arch and
         (target.result.cpu.arch == .x86_64 or target.result.cpu.arch == .aarch64))
@@ -131,24 +133,26 @@ pub fn build(b: *std.Build) void {
         b.step("test-agent", "Run the agent example as a child process: exit codes, messages, shot determinism").dependOn(&agent_tests.step);
         test_step.dependOn(&agent_tests.step);
 
-        const live_runner = b.addExecutable(.{
-            .name = "agent-live-test",
-            .root_module = b.createModule(.{
-                .root_source_file = b.path("tests/agent_live.zig"),
-                .target = debug.host.resolved_target.?,
-                .optimize = .debug,
-                .imports = &.{.{ .name = "wire", .module = wire }},
-            }),
-        });
-        const live_tests = b.addRunArtifact(live_runner);
-        live_tests.addArtifactArg(agent_exe);
-        live_tests.addArtifactArg(gk_ctl);
-        live_tests.addArgs(&.{ ".", "artifacts/agent-live-test" });
-        live_tests.setCwd(b.path("."));
-        live_tests.has_side_effects = true;
-        live_tests.stdio = .inherit;
-        b.step("test-agent-live", "Drive the agent example over its live-control socket with gk-ctl").dependOn(&live_tests.step);
-        test_step.dependOn(&live_tests.step);
+        if (live_tests_on) {
+            const live_runner = b.addExecutable(.{
+                .name = "agent-live-test",
+                .root_module = b.createModule(.{
+                    .root_source_file = b.path("tests/agent_live.zig"),
+                    .target = debug.host.resolved_target.?,
+                    .optimize = .debug,
+                    .imports = &.{.{ .name = "wire", .module = wire }},
+                }),
+            });
+            const live_tests = b.addRunArtifact(live_runner);
+            live_tests.addArtifactArg(agent_exe);
+            live_tests.addArtifactArg(gk_ctl);
+            live_tests.addArgs(&.{ ".", "artifacts/agent-live-test" });
+            live_tests.setCwd(b.path("."));
+            live_tests.has_side_effects = true;
+            live_tests.stdio = .inherit;
+            b.step("test-agent-live", "Drive the agent example over its live-control socket with gk-ctl").dependOn(&live_tests.step);
+            test_step.dependOn(&live_tests.step);
+        }
     }
 
     const audio_tests = b.allocator.create(std.Build.Module) catch @panic("out of memory");
@@ -595,7 +599,7 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     }
     const options = b.addOptions();
     options.addOption(bool, "effekseer", effekseer);
-    const live_control = agent_control orelse (optimize == .debug or optimize == .safe);
+    const live_control = agent_control orelse (optimize == .debug);
     options.addOption(bool, "agent_control", live_control);
     host.addOptions("host_options", options);
     if (live_control) {
@@ -776,7 +780,7 @@ fn addAnimEdit(
     // Dear ImGui is written for the default build flags; undefined-behavior traps in it are not ours to chase.
     const flags: []const []const u8 = &.{ "-std=c++17", "-fno-sanitize=undefined" };
     mod.addCSourceFiles(.{ .root = imgui_root, .files = &.{
-        "imgui.cpp",                       "imgui_demo.cpp",                "imgui_draw.cpp", "imgui_tables.cpp", "imgui_widgets.cpp",
+        "imgui.cpp",                    "imgui_demo.cpp", "imgui_draw.cpp", "imgui_tables.cpp", "imgui_widgets.cpp",
         "backends/imgui_impl_sdl3.cpp",
     }, .flags = flags });
     mod.addCSourceFile(.{ .file = patched.gpu_backend, .flags = flags });

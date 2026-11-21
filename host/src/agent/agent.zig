@@ -12,6 +12,11 @@ pub const record = @import("record.zig");
 pub const control = @import("control.zig");
 pub const wire = @import("wire.zig");
 pub const protocol = @import("protocol.zig");
+/// Entries for `host.agent.logLine` and `host.agent.logFn`, which feed live control's `logs`.
+pub const logLine = control.logLine;
+pub const logFn = control.logFn;
+/// False in builds without the `agent-control` option: every live-control path below is then dead code.
+const live_on = control.enabled;
 pub const Script = format.Script;
 pub const Step = format.Step;
 pub const Target = format.Target;
@@ -59,7 +64,8 @@ pub const Agent = struct {
     name: []const u8 = "",
     headless: bool = false,
     /// Live control (control.zig); null unless `--gk-listen`, and then the only cost of it per frame is this check.
-    control: ?*control.Control = null,
+    /// Without the build option it is `void` and nothing that uses it is compiled.
+    control: if (live_on) ?*control.Control else void = if (live_on) null else {},
     /// The current step is a live command: its failure is a reply, not the end of the run.
     live_step: bool = false,
     step_failed: bool = false,
@@ -136,12 +142,13 @@ pub const Agent = struct {
 
     /// Starts live control on 127.0.0.1:`port` (0 picks a port) when the host was built with it. Call once SDL is up.
     pub fn listen(a: *Agent, port: u16, name: []const u8) !void {
+        if (!live_on) return error.AgentControlDisabled;
         a.name = name;
         try control.Control.start(a, port, name, true);
     }
 
     pub fn deinit(a: *Agent) void {
-        if (a.control) |c| c.deinit(a);
+        if (live_on) if (a.control) |c| c.deinit(a);
         if (a.arena) |*arena| arena.deinit();
         if (a.recorder) |*r| r.deinit();
         a.* = .{};
@@ -256,7 +263,30 @@ pub const Agent = struct {
     /// The host should stop: the script is over (passed, failed or quit), or live control said `quit`. Live control keeps
     /// the game running after a script ends.
     pub fn finished(a: *const Agent) bool {
-        return a.stop_requested or (a.has_script and a.status != .running and a.control == null);
+        return a.stop_requested or (a.has_script and a.status != .running and !a.listening());
+    }
+
+    /// Live control is on.
+    pub fn listening(a: *const Agent) bool {
+        if (!live_on) return false;
+        return a.control != null;
+    }
+
+    /// The clock the shell's `Clock` sees: real time, or live control's scaled time.
+    pub fn clockNs(a: *const Agent, now: u64) u64 {
+        if (live_on) if (a.control) |c| return c.scaledNow(now);
+        return now;
+    }
+
+    /// Ticks to run this frame: the clock's `planned`, or what live control's pause, step and speed make of it.
+    pub fn tickPlan(a: *const Agent, fixed: bool, planned: u8, max: u8) u8 {
+        if (live_on) if (a.control) |c| return c.tickPlan(fixed, planned, max);
+        return planned;
+    }
+
+    /// Nothing paces a headless frame: sleep a little while listening, so an idle game does not spin a core.
+    pub fn pace(a: *const Agent) void {
+        if (live_on) if (a.control != null and a.headless) sdl.SDL_Delay(1);
     }
 
     /// Why the run failed; empty otherwise.
@@ -280,23 +310,22 @@ pub const Agent = struct {
     /// the game has laid out its screens; steps start on frame 1.
     pub fn pump(a: *Agent) []const Input {
         a.input_len = 0;
+        if (a.frame < 1) return &.{};
+        if (live_on) if (a.control) |c| c.poll(a);
         const scripted = a.has_script and a.status == .running;
-        if ((!scripted and a.control == null) or a.frame < 1) return &.{};
-        if (a.control) |c| c.poll();
+        if (!scripted and !a.listening()) return &.{};
         if (a.release) |key| {
             a.emit(.{ .key_up = key });
             a.release = null;
         }
         if (!scripted) {
-            if (a.control) |c| c.drive(a);
+            if (live_on) if (a.control) |c| c.drive(a);
             return a.inputs[0..a.input_len];
         }
         if (a.frame -| a.script_start > a.max_frames) {
             a.fail("not finished after {d} frames (max_frames)", .{a.max_frames});
-            if (a.script_live) a.control.?.scriptDone(a);
             return &.{};
         }
-        defer if (a.script_live and a.status != .running) a.control.?.scriptDone(a);
         while (a.status == .running) {
             if (a.current == null) {
                 if (a.next >= a.steps.len) {
@@ -322,7 +351,13 @@ pub const Agent = struct {
             a.fail("the game did not capture the frame; call host.agent.captureFrame from frame()", .{});
         }
         a.frame +%= 1;
-        if (a.control) |c| c.endFrame(a);
+        if (live_on) {
+            if (a.control) |c| {
+                // A live script is over once its frame is: input it injected last may still fail on delivery.
+                if (a.script_live and a.status != .running) c.scriptDone(a);
+                c.endFrame(a);
+            }
+        }
     }
 
     fn emit(a: *Agent, input: Input) void {
@@ -371,6 +406,17 @@ pub const Agent = struct {
     pub fn endLive(a: *Agent) void {
         a.live_step = false;
         a.step_failed = false;
+    }
+
+    /// Drops the current step (live control's `cancel`, or its client left). A press in progress is released where it
+    /// was heading, so the game's pointer is not left down.
+    pub fn cancelStep(a: *Agent) void {
+        if (a.current) |step| switch (step) {
+            .tap, .long_press, .drag => if (a.phase == 1) a.emit(.{ .pointer_up = a.press.to }),
+            else => {},
+        };
+        a.current = null;
+        a.endLive();
     }
 
     /// For the host: input that cannot be delivered fails the step that sent it.
@@ -450,7 +496,7 @@ pub const Agent = struct {
             },
             .log => |m| {
                 std.debug.print("{s}: {s}\n", .{ if (a.live_step) "agent" else a.script_name, m });
-                control.logLine(m);
+                if (live_on) control.logLine(m);
                 return a.done();
             },
             .quit => a.status = .passed,

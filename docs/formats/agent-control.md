@@ -17,20 +17,25 @@ changing what an existing command or field means, or removing one, bumps the ver
 - TCP on `127.0.0.1` only, one connection at a time. The host listens when started with `--gk-listen[=port]` (port 0
   or no port picks a free one) and is built with live control (below). Without the flag nothing listens.
 - A second connection receives `{"ok":false,"error":"busy: another client is connected"}` and is closed. The slot
-  frees when the first client disconnects.
+  frees when the first client disconnects; a command still running for it is cancelled. (Any local process can take
+  the slot first: loopback TCP has no way to prevent it. Without the token it can do nothing else.)
 - One JSON object per line: UTF-8, ended by `\n` (`\r\n` is accepted; blank lines are ignored). A line longer than
   65536 bytes (`wire.max_line`) is refused with `{"ok":false,"error":"line too long ..."}`; the rest of that line is
   dropped and the connection stays usable.
 - Requests are answered in order, one reply line per request line. A client may send several requests without waiting;
   the host runs them one at a time.
-- A connection that has not sent a valid token within 5 seconds is closed.
+- The host closes a connection after a missing or wrong token, after any failure before the first valid token (a line
+  that is not JSON, one that is too long) and when no valid token arrived within 5 seconds.
+- While a `--gk-script` runs, requests wait unanswered in the socket and run after it ends.
 
 ## Discovery file
 
 `<out>/gk-ctl/<name>-<pid>.zon`, where `<out>` is `--gk-out` (`artifacts` when it is not given or is `.`), `<name>` is
 the game's `Config.app_name` or `Config.title` with every byte outside `[A-Za-z0-9_-]` replaced by `_`, and `<pid>` is the
 process id. Written when listening starts, removed on a clean exit (a crash leaves it behind; clients try the newest
-file first and move on when the port refuses). On POSIX it is created with mode 0600: it holds the token.
+file first and move on when the port refuses, the token is refused or the process is gone). On POSIX any older file or
+link of that name is removed and the file is created exclusively with mode 0600: it holds the token. On Windows it has
+the access list the folder gives it.
 
 ```zon
 .{
@@ -70,7 +75,9 @@ Every reply has `ok` and `frame` (the host's frame counter when the reply was ma
 connection except for a bad token. Malformed JSON, a wrong field type, an unknown field value (a key name that does
 not exist), an unknown command and an oversized line are all error replies.
 
-Strings in requests are JSON strings and may contain any escape. Numbers are plain JSON numbers.
+Strings in requests are JSON strings and may contain any escape. Numbers are plain JSON numbers. Strings in replies
+are valid UTF-8: bytes that are not (a node's text, a log line) are replaced by U+FFFD, and a message cut to fit is cut
+on a character boundary.
 
 ## Commands
 
@@ -100,7 +107,7 @@ A `target` is `{"path":"A/B"}` or `{"x":10,"y":20}` (drawable pixels). The same 
 (`frames` of 0, a target with both forms, `text` over 1023 bytes ...): a reply of `ok:false` with the validator's message.
 A step that fails does not end the run; it is the reply to that command only.
 
-`shot` without `path` returns the PNG in the reply: `{"ok":true,"frame":N,"format":"png","bytes":N,"png_base64":"..."}`,
+`shot` without `path` renders to a temporary `<out>/gk-ctl/shot-<pid>.png` (removed again) and returns the PNG in the reply: `{"ok":true,"frame":N,"format":"png","bytes":N,"png_base64":"..."}`,
 for PNGs up to 1 MiB (an error beyond that: give a path). With `path` the host writes the file (relative paths land in
 `--gk-out`, parent directories are created) and replies `{"ok":true,"path":"<resolved path>"}`.
 
@@ -119,7 +126,8 @@ for PNGs up to 1 MiB (an error beyond that: give a path). With `path` the host w
 | `get` | `name` | `value`: the JSON the game's query wrote; an error if the query fails or writes nothing |
 | `record` | `action` `"start"` with `path`, or `"stop"` | `start`: `path`, `fixed_step`; `stop`: `steps`, `path` |
 | `run` | `source` (the script text) or `path` (a file the host reads); `name` | `steps`, when the script passed; its failure, as `step N (kind): reason`, is an error |
-| `quit` | none | the host stops after the reply is sent; exit code 0 |
+| `cancel` | none | `cancelled`: true when a command was running (it gets the error `cancelled`); false otherwise. Honoured as soon as it is the next line the host has read; a client that disconnects cancels its command too |
+| `quit` | none | the host stops after the reply is sent; exit code 0, or 2 when a `--gk-script` of this run had failed |
 
 `query` and `tree` use the screens the game registered with `ctx.agent.addScreen`; paths are the scripts' paths, and
 the rect is where a `tap` would press. Current UI states are not readable from the runtime and are not reported.
@@ -137,6 +145,6 @@ the rect is where a `tap` would press. Current UI states are not readable from t
 | Registered commands and queries | 32 each |
 | Log ring | 256 lines of 192 bytes |
 
-Memory is fixed at startup (about 380 KiB, one allocation) plus the log ring; a returned shot allocates its 1.4 MiB reply
+Memory is fixed at startup (336 KiB, one allocation) plus the 48 KiB static log ring; a returned shot allocates its 1.4 MiB reply
 buffer once, on first use. Parsing a request, running a step and answering use no heap after that. The exceptions are
 the ones scripts already have: `run` parses a script, `record` appends to a list, shots render and encode a PNG.

@@ -134,6 +134,14 @@ pub fn main(init: std.process.Init) !void {
     // gk-ctl without a game running: no discovery file, exit 3.
     try h.expect(&.{"hello"}, 3, &.{});
 
+    // A game that accepts and never answers: the timeout ends it with exit 3, not a hang.
+    {
+        var silent = try (Io.net.IpAddress{ .ip4 = .loopback(0) }).listen(io, .{});
+        defer silent.deinit(io);
+        const silent_port = try std.fmt.allocPrint(a, "{d}", .{silent.socket.address.getPort()});
+        try h.expect(&.{ "--port", silent_port, "--token", "00000000000000000000000000000000", "--timeout", "1", "hello" }, 3, &.{});
+    }
+
     var game = try std.process.spawn(io, .{
         .argv = &.{ h.example, "--gk-listen=0", "--gk-headless", "--gk-fixed-step", "60", "--gk-out", out },
         .environ_map = h.env,
@@ -144,6 +152,25 @@ pub fn main(init: std.process.Init) !void {
 
     try h.expect(&.{ "wait-ready", "--timeout", "60" }, 0, &.{ "\"ok\":true", "\"version\":1", "\"fixed_hz\":60" });
     try h.expect(&.{"hello"}, 0, &.{ "\"name\":\"GabKit agent example\"", "\"paused\":false" });
+
+    // A discovery file whose token the game refuses (newest, so tried first) is skipped for the one that works.
+    {
+        const real = try h.discovery();
+        const fake = try std.fmt.allocPrint(a, "{s}/gk-ctl/Fake-{d}.zon", .{ out, real.pid });
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = fake, .data = try std.fmt.allocPrint(a, ".{{ .version = 1, .port = {d}, .token = \"00000000000000000000000000000000\", .pid = {d}, .name = \"Fake\" }}", .{ real.port, real.pid }) });
+        defer Io.Dir.cwd().deleteFile(io, fake) catch {};
+        try h.expect(&.{"hello"}, 0, &.{"\"ok\":true"});
+        try h.expect(&.{ "--game", "Fake", "hello" }, 3, &.{});
+    }
+
+    // A client that leaves in the middle of a long command does not block the next one.
+    {
+        const info = try h.discovery();
+        const c = try Client.connect(h, info.port);
+        try c.send(try std.fmt.allocPrint(a, "{{\"token\":\"{s}\",\"cmd\":\"wait_frames\",\"frames\":100000}}\n", .{info.token}));
+        c.close();
+        try h.expect(&.{"hello"}, 0, &.{"\"ok\":true"});
+    }
 
     // Looking.
     try h.expect(&.{ "tree", "--depth", "2" }, 0, &.{ "\"path\":\"Counter\"", "\"path\":\"Button\"", "\"truncated\":false", "\"text\":\"Tap me\"" });
@@ -163,7 +190,7 @@ pub fn main(init: std.process.Init) !void {
     try h.expect(&.{ "wait-until", "visible", "Gone", "--timeout-frames", "3" }, 2, &.{"timed out after 3 frames"});
     try h.expect(&.{ "text", "hi" }, 2, &.{"text input is not active"});
     try h.expect(&.{ "key", "left" }, 0, &.{});
-    try h.expect(&.{ "nope" }, 1, &.{});
+    try h.expect(&.{"nope"}, 1, &.{});
 
     // Time: pause, step exactly N ticks, speed, resume.
     try h.expect(&.{"pause"}, 0, &.{"\"paused\":true"});

@@ -374,14 +374,19 @@ gk-ctl quit
 | | |
 |---|---|
 | `--gk-listen` / `--gk-listen=PORT` | Listen on `127.0.0.1` (port 0, the default, picks a free one). Off unless given. Works with or without `--gk-fixed-step`, `--gk-headless` and `--gk-script`; after a script ends the game stays up and `quit` ends it. |
-| `-Dagent-control=true/false` | Build option of `host/build.zig`. Default: on for Debug and ReleaseSafe, off for ReleaseFast and ReleaseSmall, so shipping builds carry none of it; `--gk-listen` then exits 2 with a message. A game that depends on the host passes it like any option. The Android and iOS cross builds are ReleaseSafe and include it, inert without the flag. |
+| `-Dagent-control=true/false` | Build option of `host/build.zig`. Default: **on for Debug only**; off for ReleaseSafe, ReleaseFast and ReleaseSmall, because games ship ReleaseSafe (Android included) and shipping builds must carry none of it. When off, `--gk-listen` exits 2 with a message and no live-control code or socket shim is compiled in. A ReleaseSafe development build, or an Android or iOS development build, passes `-Dagent-control=true` (a game that depends on the host passes it like any option). |
 
 When listening starts the host writes `<out>/gk-ctl/<name>-<pid>.zon` (port, token, pid, name; `<out>` is `--gk-out`,
 `artifacts` by default) with mode 0600 and removes it on a clean exit. Only `127.0.0.1` is bound; a client needs the
 128-bit token from that file (first message of each connection; wrong or missing: error reply and disconnect). Anyone
 who can read the file, or run as you, can drive the game, and `run`, `record` and `shot` make it read and write the paths
-they are given: this is a development facility, not a remote interface.
-One client at a time; a second connection is told so and closed.
+they are given: this is a development facility, not a remote interface. The file is created fresh (an older file or a
+link at that name is replaced, not written through) with mode 0600 on POSIX; on Windows it inherits the folder's access
+list. A missing or wrong token, any failure before the first valid token (a line that is not JSON, one that is too
+long) and 5 seconds without a token get an error reply where there is one and close the connection.
+One client at a time; a second connection is told so and closed. That is inherent to loopback TCP: another local user
+can connect first and hold the slot (they cannot drive the game without the token, but they can keep you out until
+they disconnect; the 5 second token limit bounds it).
 
 ### `gk-ctl`
 
@@ -393,12 +398,16 @@ gk-ctl [--dir DIR] [--game NAME] [--pid PID] [--port PORT --token TOKEN] [--time
 
 It reads `DIR/gk-ctl/*.zon` (`DIR` is the game's `--gk-out`, default `artifacts`), tries the newest file first
 (`--game` matches the name, `--pid` the process) and moves to the next when a port refuses; `--port`/`--token` skip
-discovery. It prints the reply line and exits 0 for `"ok":true`, 2 for an error reply, 3 when no game can be reached
-and 1 for a usage error.
+discovery. A file whose token the game refuses, or whose process no longer exists (POSIX), is skipped for the next one.
+`--timeout S` (default 30) bounds the connection and every wait for a reply, so a game that stops answering ends in
+exit 3 instead of a hang; for `wait-ready` it is the total time to wait. Numbers are checked and sent as parsed
+(`+5` is 5, `inf` and `nan` are usage errors). It prints the reply line and exits 0 for `"ok":true`, 2 for an error
+reply, 3 when no game can be reached or answers in time, and 1 for a usage error.
 
 | Command | Sends |
 |---|---|
-| `hello`, `commands`, `pause`, `resume`, `quit` | the command |
+| `hello`, `commands`, `pause`, `resume`, `quit` | the command (`quit` ends the game with exit code 0, or 2 when a `--gk-script` it ran had failed) |
+| `cancel` | stops the running command (it gets the error `cancelled`); a long command is also cancelled when its client disconnects |
 | `tap PATH` / `tap X Y` | `tap` at a node path or drawable pixels (`long-press` likewise, `--frames N`) |
 | `drag FROM TO [--frames N]` | each end a path or `X,Y` |
 | `key NAME [--shift] [--ctrl] [--alt]`, `key-raw CODE [--mod M]`, `text WORDS...` | input |
@@ -437,18 +446,19 @@ Nothing to be inspected and driven by paths. Optionally, next to `ctx.agent.regi
 // init: `get gems` answers with the JSON this writes. fn (userdata: ?*anyopaque, w: *std.Io.Writer) anyerror!void
 try ctx.agent.registerQuery("gems", game, gemsJson);   // a value, not text: w.print("{d}", .{game.gems})
 // `logs`: SDL_Log is captured while listening; a game with its own logger passes lines in, or routes std.log:
-host.agent.control.logLine(line);
-pub const std_options: std.Options = .{ .logFn = host.agent.control.logFn };
+host.agent.logLine(line);
+pub const std_options: std.Options = .{ .logFn = host.agent.logFn };
 ```
 
-`ctx.agent_active` is also true while listening. The game cannot tell live input from scripted input.
+`ctx.agent_active` is also true while listening. The game cannot tell live input from scripted input. While a
+`--gk-script` runs, live commands wait in the socket and run after it ends.
 
 ### Costs
 
 Not listening: a null check per frame. Listening: the loop polls the socket once per frame and allocates nothing
 after startup, idle or while running commands (a counting-allocator test runs every step kind and the live-only
-commands over a real socket). Startup allocates about 380 KiB once (line, command, JSON scratch and output buffers;
-no threads). Exceptions, as for scripts: `run` parses a script, `record` appends to a list, and a shot renders and
+commands over a real socket). Startup allocates 336 KiB once (line, command, JSON scratch and output buffers;
+no threads), plus a 48 KiB static log ring. Exceptions, as for scripts: `run` parses a script, `record` appends to a list, and a shot renders and
 writes a PNG; a shot returned in the reply allocates its 1.4 MiB reply buffer once, on first use, and removes the
 temporary `gk-ctl/shot-<pid>.png`. `logs` reads a 48 KiB static ring.
 

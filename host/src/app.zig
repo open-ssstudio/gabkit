@@ -576,7 +576,7 @@ pub fn Callbacks(comptime Game: type) type {
             var alpha: f32 = 0;
             if (fixed == null) {
                 // Live control may run the clock fast or slow; it is the real time otherwise.
-                const step = state.clock.advance(if (ctx.agent.control) |c| c.scaledNow(now) else now);
+                const step = state.clock.advance(ctx.agent.clockNs(now));
                 ticks = step.ticks;
                 alpha = step.alpha;
             }
@@ -590,7 +590,7 @@ pub fn Callbacks(comptime Game: type) type {
                 if (ctx.agent.finished()) ctx.stop = true;
                 if (ctx.stop) return;
                 // Paused, or running at another speed, under live control.
-                if (ctx.agent.control) |c| ticks = c.tickPlan(fixed != null, ticks, state.clock.max_catch_up);
+                ticks = ctx.agent.tickPlan(fixed != null, ticks, state.clock.max_catch_up);
             }
             try pollLongPress(state, time);
             if (ctx.stop) return;
@@ -602,8 +602,7 @@ pub fn Callbacks(comptime Game: type) type {
             if (ctx.agent.on) {
                 ctx.agent.endFrame();
                 if (ctx.agent.finished()) ctx.stop = true;
-                // Nothing paces a headless frame; do not spin a core while a client is attached.
-                if (ctx.agent.control != null and ctx.agent.headless) sdl.SDL_Delay(1);
+                ctx.agent.pace();
             }
         }
 
@@ -635,7 +634,7 @@ pub fn Callbacks(comptime Game: type) type {
             const pointer: Pointer = .{ .touch = .{ .device = std.math.maxInt(sdl.SDL_TouchID), .finger = std.math.maxInt(sdl.SDL_FingerID) } };
             // Under a fixed step pointerEvent stamps the simulated time itself and ignores `time`; without one, only live
             // control injects input, and the stamp is the real clock like a real pointer's.
-            std.debug.assert(ctx.agent.fixed_hz != null or ctx.agent.control != null);
+            std.debug.assert(ctx.agent.fixed_hz != null or ctx.agent.listening());
             const time = if (ctx.agent.fixed_hz != null) ctx.origin else sdl.SDL_GetTicksNS();
             var e: sdl.SDL_Event = undefined;
             switch (scripted) {

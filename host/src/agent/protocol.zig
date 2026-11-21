@@ -32,6 +32,7 @@ pub const Cmd = enum {
     get,
     record,
     run,
+    cancel,
     quit,
 };
 
@@ -130,12 +131,29 @@ fn bad(message: []const u8) Mapped {
     return .{ .bad = message };
 }
 
-/// A string as a JSON string literal, for `{f}`.
+/// A string as a JSON string literal, for `{f}`. Bytes that are not valid UTF-8 (a node's text, a log line, a cut name)
+/// become U+FFFD, so a reply is always valid UTF-8.
 pub const Json = struct {
     s: []const u8,
 
     pub fn format(j: Json, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        try std.json.Stringify.encodeJsonString(j.s, .{}, w);
+        if (std.unicode.utf8ValidateSlice(j.s)) return std.json.Stringify.encodeJsonString(j.s, .{}, w);
+        try w.writeByte('"');
+        var run_start: usize = 0;
+        var i: usize = 0;
+        while (i < j.s.len) {
+            const n = std.unicode.utf8ByteSequenceLength(j.s[i]) catch 0;
+            if (n != 0 and i + n <= j.s.len and std.unicode.utf8ValidateSlice(j.s[i..][0..n])) {
+                i += n;
+                continue;
+            }
+            try std.json.Stringify.encodeJsonStringChars(j.s[run_start..i], .{}, w);
+            try w.writeAll("\u{fffd}");
+            i += 1;
+            run_start = i;
+        }
+        try std.json.Stringify.encodeJsonStringChars(j.s[run_start..], .{}, w);
+        try w.writeByte('"');
     }
 };
 
@@ -202,7 +220,7 @@ test "every scripted command maps onto its step and is validated" {
 test "malformed, mistyped and oversized requests are errors, never crashes" {
     var scratch: [8192]u8 = undefined;
     for ([_][]const u8{
-        "", "{", "}", "[]", "null", "42", "\"cmd\"", "{\"cmd\":5}", "{\"cmd\":\"tap\",\"target\":5}", "{\"id\":\"x\",\"cmd\":\"tap\"}",
+        "",                                   "{",               "}",                        "[]",               "null",                "42",               "\"cmd\"", "{\"cmd\":5}", "{\"cmd\":\"tap\",\"target\":5}", "{\"id\":\"x\",\"cmd\":\"tap\"}",
         "{\"cmd\":\"key\",\"key\":\"nope\"}", "{\"frames\":-1}", "{\"frames\":99999999999}", "{\"cmd\":\"tap\"", "{\"cmd\":\"tap\"}}}", "\xff\xfe{\"cmd\"",
     }) |line| {
         var fba: std.heap.FixedBufferAllocator = .init(&scratch);
@@ -228,6 +246,14 @@ test "generated garbage lines never crash the parser" {
         _ = parseEnvelope(fba.allocator(), line[0..len]) catch {};
         _ = parseRequest(fba.allocator(), line[0..len]) catch {};
     }
+}
+
+test "invalid UTF-8 in a json string becomes U+FFFD" {
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try w.print("{f}", .{Json{ .s = "a\xffb\xc3" ++ "\xc3\xa9\xe2\x82" }});
+    try std.testing.expectEqualStrings("\"a\u{fffd}b\u{fffd}\xc3\xa9\u{fffd}\u{fffd}\"", w.buffered());
+    try std.testing.expect(std.unicode.utf8ValidateSlice(w.buffered()));
 }
 
 test "json strings are escaped" {

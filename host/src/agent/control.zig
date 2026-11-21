@@ -77,7 +77,7 @@ pub const Control = struct {
     out_sent: usize = 0,
     big_len: usize = 0,
     big_sent: usize = 0,
-    /// Replies committed so far; tests wait on it.
+    /// Replies committed to the client so far (not the busy refusal); tests wait on it.
     replied: u32 = 0,
 
     fba: std.heap.FixedBufferAllocator = undefined,
@@ -163,6 +163,7 @@ pub const Control = struct {
         }
         c.dropClient();
         net.close(c.listener);
+        net.shutdown();
         _ = sdl.SDL_RemovePath(&c.discovery);
         if (c.hooked_log) sdl.SDL_SetLogOutputFunction(previous_log, previous_log_data);
         const gpa = c.gpa;
@@ -174,30 +175,81 @@ pub const Control = struct {
 
     // Sockets
 
-    /// Once per frame: accepts a client, sends what is queued, reads what has arrived.
-    pub fn poll(c: *Control) void {
+    /// Once per frame: accepts a client, sends what is queued, reads what has arrived. A command whose client left is
+    /// cancelled; a `cancel` queued behind a running command is answered at once.
+    pub fn poll(c: *Control, a: *Agent) void {
         // The client first, so one that just left makes room for the next.
         if (c.client != net.invalid) {
             c.flush();
-            if (c.client != net.invalid and c.in_len < c.in.len) {
-                c.in_len += net.recv(c.client, c.in[c.in_len..]) catch {
+            // Until nothing is waiting, so a client that sent a line and left is seen leaving in this very frame.
+            while (c.client != net.invalid and c.in_len < c.in.len) {
+                const n = net.recv(c.client, c.in[c.in_len..]) catch {
                     c.dropClient();
-                    return c.acceptNew();
+                    break;
                 };
+                if (n == 0) break;
+                c.in_len += n;
             }
             if (c.client != net.invalid and !c.authed and sdl.SDL_GetTicksNS() -| c.connected_ns > c.auth_timeout_ns) c.dropClient();
         }
+        if (c.client == net.invalid and c.state != .idle) c.cancel(a);
         c.acceptNew();
+        if (c.client != net.invalid and c.state != .idle) c.peekCancel(a);
+    }
+
+    /// Drops the running command, whoever it was for. A press in progress is released.
+    fn cancel(c: *Control, a: *Agent) void {
+        switch (c.state) {
+            .idle => return,
+            .step, .settle => a.cancelStep(),
+            .step_n => c.step_left = 0,
+            .script => {
+                a.cancelStep();
+                a.endScript();
+            },
+        }
+        c.state = .idle;
+    }
+
+    /// When the next request waiting is `cancel`, answers the running command with an error and cancels it.
+    fn peekCancel(c: *Control, a: *Agent) void {
+        if (!c.authed or !c.ready()) return;
+        const nl = std.mem.indexOfScalar(u8, c.in[0..c.in_len], '\n') orelse return;
+        if (nl > 1024) return;
+        var buf: [2048]u8 = undefined;
+        var fba: std.heap.FixedBufferAllocator = .init(&buf);
+        const env = protocol.parseEnvelope(fba.allocator(), c.in[0..nl]) catch return;
+        if (!std.mem.eql(u8, env.cmd, "cancel")) return;
+        if (env.token) |t| if (!wire.tokenEql(t, &c.token)) return;
+        c.fail("cancelled", .{});
+        c.cancel(a);
+        c.consume(nl + 1);
+        c.id = env.id;
+        c.cmd_gen = c.conn_gen;
+        var r = c.reply(true);
+        r.raw(",\"cancelled\":true");
+        r.end();
+    }
+
+    /// A connection that has not proved it knows the token gets one reply and no more.
+    fn dropUnauthed(c: *Control) void {
+        if (c.authed) return;
+        c.flush();
+        c.dropClient();
     }
 
     fn acceptNew(c: *Control) void {
+        // With no client, take one and leave the rest pending: they may be from a client that came and went, and the
+        // next frame's read will show that before the next is taken. With one, refuse what is waiting.
+        if (c.client == net.invalid) {
+            if (net.accept(c.listener)) |h| c.adopt(h);
+            return;
+        }
         var accepted: u8 = 0;
         while (accepted < 4) : (accepted += 1) {
             const h = net.accept(c.listener) orelse break;
-            if (c.client == net.invalid) c.adopt(h) else {
-                _ = net.send(h, busy_reply) catch 0;
-                net.close(h);
-            }
+            _ = net.send(h, busy_reply) catch 0;
+            net.close(h);
         }
     }
 
@@ -310,6 +362,7 @@ pub const Control = struct {
                 if (room.len >= fallback.len) {
                     @memcpy(room[0..fallback.len], fallback);
                     c.out_len += fallback.len;
+                    c.replied +%= 1;
                 }
                 return;
             }
@@ -331,7 +384,7 @@ pub const Control = struct {
 
     fn fail(c: *Control, comptime fmt: []const u8, args: anytype) void {
         var buf: [512]u8 = undefined;
-        const text = std.fmt.bufPrint(&buf, fmt, args) catch buf[0..];
+        const text = wire.trimUtf8(std.fmt.bufPrint(&buf, fmt, args) catch buf[0..]);
         var r = c.reply(false);
         r.print(",\"error\":{f}", .{Json{ .s = text }});
         r.end();
@@ -374,7 +427,10 @@ pub const Control = struct {
             if (!c.ready()) break;
             switch (c.takeLine() orelse break) {
                 .text => |line| c.begin(a, line),
-                .oversize => c.fail("line too long (the limit is {d} bytes)", .{wire.max_line}),
+                .oversize => {
+                    c.fail("line too long (the limit is {d} bytes)", .{wire.max_line});
+                    c.dropUnauthed();
+                },
             }
         }
         c.flush();
@@ -413,7 +469,10 @@ pub const Control = struct {
         c.cmd_gen = c.conn_gen;
         c.fba = .init(c.scratch);
         const scratch = c.fba.allocator();
-        const env = protocol.parseEnvelope(scratch, line) catch |failure| return c.fail("invalid request: {s}", .{@errorName(failure)});
+        const env = protocol.parseEnvelope(scratch, line) catch |failure| {
+            c.fail("invalid request: {s}", .{@errorName(failure)});
+            return c.dropUnauthed();
+        };
         c.id = env.id;
         if (!c.authed or env.token != null) {
             const good = if (env.token) |t| wire.tokenEql(t, &c.token) else false;
@@ -471,6 +530,12 @@ pub const Control = struct {
             .get => c.get(a, r),
             .record => c.record(a, r),
             .run => c.runScript(a, r),
+            // Nothing is running when a request is read.
+            .cancel => {
+                var rep = c.reply(true);
+                rep.raw(",\"cancelled\":false");
+                rep.end();
+            },
             .quit => {
                 a.stop_requested = true;
                 c.ok();
@@ -677,7 +742,11 @@ pub const Control = struct {
 
     fn startShot(c: *Control, a: *Agent, req: *const protocol.Request) void {
         c.shot_png = req.path == null;
-        const path = req.path orelse std.fmt.bufPrint(&c.tmp_path, "gk-ctl/shot-{d}.png", .{net.pid()}) catch unreachable;
+        // Beside the discovery file: `shot` joins a relative path to the out dir, and `.` means `artifacts` here.
+        const path = req.path orelse (if (std.mem.eql(u8, a.out_dir, "."))
+            std.fmt.bufPrint(&c.tmp_path, "artifacts/gk-ctl/shot-{d}.png", .{net.pid()})
+        else
+            std.fmt.bufPrint(&c.tmp_path, "gk-ctl/shot-{d}.png", .{net.pid()})) catch unreachable;
         switch (protocol.toStep(.shot, &.{ .path = path })) {
             .bad => |message| c.fail("{s}", .{message}),
             .step => |step| {
@@ -718,6 +787,7 @@ pub const Control = struct {
         @memcpy(c.big[total..][0..3], "\"}\n");
         c.big_len = total + 3;
         c.big_sent = 0;
+        c.replied +%= 1;
     }
 
     // Time
@@ -772,12 +842,9 @@ const ring = struct {
         if (lock.swap(true, .acquire)) return;
         defer lock.store(false, .release);
         // A cut inside a UTF-8 sequence would make the reply invalid.
-        var n = @min(line.len, line_len);
-        if (n < line.len) while (n > 0 and line[n] & 0xC0 == 0x80) {
-            n -= 1;
-        };
-        @memcpy(lines[next][0..n], line[0..n]);
-        lens[next] = @intCast(n);
+        const kept = wire.trimUtf8(line[0..@min(line.len, line_len)]);
+        @memcpy(lines[next][0..kept.len], kept);
+        lens[next] = @intCast(kept.len);
         next = (next + 1) % max_logs;
         count = @min(count + 1, max_logs);
     }
@@ -870,6 +937,7 @@ const Rig = struct {
     const dir = "artifacts/agent-control-test";
 
     fn create() !*Rig {
+        if (!enabled) return error.SkipZigTest;
         const r = try std.testing.allocator.create(Rig);
         errdefer std.testing.allocator.destroy(r);
         try r.ts.init(.{ 200, 400 });
@@ -885,12 +953,17 @@ const Rig = struct {
         try r.agent.registerQuery("answer", r, answerJson);
         try Control.start(&r.agent, 0, "Control test", false);
         errdefer r.agent.deinit();
-        r.client = try TestClient.connect(r.agent.control.?.port);
+        r.client = try TestClient.connect(r.ctl().port);
         errdefer r.client.close();
-        const hello = try std.fmt.allocPrint(std.testing.allocator, "{{\"id\":1,\"token\":\"{s}\",\"cmd\":\"hello\"}}", .{r.agent.control.?.token});
+        const hello = try std.fmt.allocPrint(std.testing.allocator, "{{\"id\":1,\"token\":\"{s}\",\"cmd\":\"hello\"}}", .{r.ctl().token});
         defer std.testing.allocator.free(hello);
         try std.testing.expect(std.mem.indexOf(u8, try r.ask(hello), "\"ok\":true") != null);
         return r;
+    }
+
+    fn ctl(r: *Rig) *Control {
+        if (comptime !enabled) unreachable;
+        return r.agent.control.?;
     }
 
     fn destroy(r: *Rig) void {
@@ -914,8 +987,12 @@ const Rig = struct {
 
     /// What the host does each frame around the agent.
     fn frame(r: *Rig) !void {
-        for (r.agent.pump()) |input| try r.seen.append(std.testing.allocator, .{ r.agent.frame, input });
-        if (r.agent.control) |c| r.ticks += c.tickPlan(true, 1, 5);
+        for (r.agent.pump()) |input| {
+            try r.seen.append(std.testing.allocator, .{ r.agent.frame, input });
+            // No text input is active in this rig, as in a game that never called startText.
+            if (input == .text) r.agent.failInput("text input is not active", .{});
+        }
+        r.ticks += r.agent.tickPlan(true, 1, 5);
         r.agent.endFrame();
     }
 
@@ -925,7 +1002,7 @@ const Rig = struct {
 
     /// Sends a request and runs frames until the reply is out, then reads it.
     fn ask(r: *Rig, request: []const u8) ![]u8 {
-        const before = r.agent.control.?.replied;
+        const before = r.ctl().replied;
         try r.client.sendLine(request);
         try r.waitReplies(before, 1);
         return (try r.client.line()) orelse error.ConnectionClosed;
@@ -934,7 +1011,7 @@ const Rig = struct {
     /// Runs frames until `count` replies beyond `before` are out. A request that left in several segments waits for the
     /// peer's delayed ACK (Nagle) before the rest goes, so after a while the frames are paced in real time.
     fn waitReplies(r: *Rig, before: u32, count: u32) !void {
-        const c = r.agent.control.?;
+        const c = r.ctl();
         var n: u32 = 0;
         while (c.replied -% before < count) : (n += 1) {
             if (n > 400) return error.NoReply;
@@ -993,7 +1070,7 @@ test "live control answers over a real socket, in order, with the scripted steps
     try std.testing.expectEqual(@as(u32, 1), r.marks);
     try r.expectReply("{\"cmd\":\"call\",\"name\":\"mark\",\"args\":\"boom\"}", &.{"command \\\"mark\\\" failed: Boom"});
     try r.expectReply("{\"cmd\":\"call\",\"name\":\"zzz\"}", &.{"no command \\\"zzz\\\" is registered"});
-    try r.expectReply("{\"cmd\":\"text\",\"text\":\"hi\"}", &.{"\"ok\":true"});
+    try r.expectReply("{\"cmd\":\"text\",\"text\":\"hi\"}", &.{"text input is not active"});
     try r.expectReply("{\"cmd\":\"key\",\"key\":\"backspace\",\"shift\":true}", &.{"\"ok\":true"});
     try r.expectReply("{\"cmd\":\"log\",\"text\":\"from a client\"}", &.{"\"ok\":true"});
     try r.expectReply("{\"cmd\":\"logs\",\"n\":3}", &.{"from a client"});
@@ -1035,7 +1112,7 @@ test "pause, step and speed decide how many ticks run" {
     for ([_][]const u8{ "{\"cmd\":\"speed\",\"speed\":0}", "{\"cmd\":\"speed\",\"speed\":9}", "{\"cmd\":\"speed\"}" }) |request|
         try r.expectReply(request, &.{"\"ok\":false"});
     // Without a fixed step the clock is scaled instead.
-    const c = r.agent.control.?;
+    const c = r.ctl();
     c.speed = 1;
     const t0 = c.scaledNow(1_000_000);
     try std.testing.expectEqual(t0 + 1_000_000, c.scaledNow(2_000_000));
@@ -1046,7 +1123,7 @@ test "pause, step and speed decide how many ticks run" {
 test "one client at a time, a token on the first message, and bad input is an error reply" {
     const r = try Rig.create();
     defer r.destroy();
-    const c = r.agent.control.?;
+    const c = r.ctl();
     {
         // A second connection is told so and closed, whatever the first is doing.
         const second = try TestClient.connect(c.port);
@@ -1119,7 +1196,7 @@ test "one client at a time, a token on the first message, and bad input is an er
 test "a client that leaves mid-command gets no stale reply for the next one" {
     const r = try Rig.create();
     defer r.destroy();
-    const c = r.agent.control.?;
+    const c = r.ctl();
     try r.client.send("{\"id\":1,\"cmd\":\"wait_frames\",\"frames\":30}\n");
     try r.frames(5);
     try std.testing.expect(c.state == .step);
@@ -1137,7 +1214,7 @@ test "a client that leaves mid-command gets no stale reply for the next one" {
 test "an unauthenticated connection is dropped after a while" {
     const r = try Rig.create();
     defer r.destroy();
-    const c = r.agent.control.?;
+    const c = r.ctl();
     c.dropClient();
     const idle = try TestClient.connect(c.port);
     defer idle.close();
@@ -1182,7 +1259,7 @@ test "scripts, recording and quit through live control" {
 
 test "the discovery file names the game and goes with it" {
     const r = try Rig.create();
-    const c = r.agent.control.?;
+    const c = r.ctl();
     const path = try std.testing.allocator.dupeSentinel(u8, c.discovery[0..c.discovery_len], 0);
     defer std.testing.allocator.free(path);
     try std.testing.expect(std.mem.startsWith(u8, path, Rig.dir ++ "/gk-ctl/Control_test-"));
@@ -1245,7 +1322,7 @@ test "live control allocates nothing per frame, idle or executing commands" {
 test "garbage lines are answered or dropped and never take the game down" {
     const r = try Rig.create();
     defer r.destroy();
-    const c = r.agent.control.?;
+    const c = r.ctl();
     var prng: std.Random.DefaultPrng = .init(0x51de);
     const random = prng.random();
     const alphabet = "{}[]\":,\\ 0123456789.-eE+truefalsnl\xc3\xa9\xff cmdtapidtokenpathxy";
@@ -1273,10 +1350,140 @@ test "garbage lines are answered or dropped and never take the game down" {
     try std.testing.expect(std.mem.indexOf(u8, try r.ask(hello), "\"ok\":true") != null);
 }
 
+test "a run script that fails after its last step ran replies with the error and frees the executor" {
+    const r = try Rig.create();
+    defer r.destroy();
+    // The failure arrives while delivering the input, after the script's loop already finished.
+    try r.expectReply("{\"cmd\":\"run\",\"source\":\".{ .steps = .{ .{ .tap = .{ .path = \\\"Box\\\" } }, .{ .text = \\\"hi\\\" } } }\"}", &.{ "\"ok\":false", "step 2 (text): text input is not active" });
+    try std.testing.expect(!r.agent.exit_failed and r.agent.status == .running and !r.agent.script_live);
+    try std.testing.expectEqual(@as(u8, 0), r.agent.exitCode());
+    try std.testing.expect(r.ctl().state == .idle);
+    try r.expectReply("{\"cmd\":\"hello\"}", &.{"\"ok\":true"});
+    try r.expectReply("{\"cmd\":\"quit\"}", &.{"\"ok\":true"});
+    try std.testing.expect(r.agent.finished() and r.agent.exitCode() == 0);
+}
+
+test "a command whose client left is cancelled, a held press is released, and the next client is served" {
+    const r = try Rig.create();
+    defer r.destroy();
+    const c = r.ctl();
+    const hello = try std.fmt.allocPrint(std.testing.allocator, "{{\"id\":2,\"token\":\"{s}\",\"cmd\":\"hello\"}}", .{c.token});
+    defer std.testing.allocator.free(hello);
+
+    // A long wait.
+    try r.client.sendLine("{\"cmd\":\"wait_frames\",\"frames\":100000}");
+    try r.frames(5);
+    try std.testing.expect(c.state == .step);
+    r.client.close();
+    r.client = try TestClient.connect(c.port);
+    try std.testing.expect(std.mem.indexOf(u8, try r.ask(hello), "\"id\":2,\"ok\":true") != null);
+    try std.testing.expect(r.agent.current == null and !r.agent.live_step);
+
+    // A press held down is let go where it was heading.
+    r.seen.clearRetainingCapacity();
+    try r.client.sendLine("{\"cmd\":\"long_press\",\"target\":{\"path\":\"Box\"},\"frames\":100000}");
+    try r.frames(5);
+    try std.testing.expect(r.seen.items[0][1] == .pointer_down);
+    r.client.close();
+    r.client = try TestClient.connect(c.port);
+    try std.testing.expect(std.mem.indexOf(u8, try r.ask(hello), "\"ok\":true") != null);
+    try std.testing.expect(r.seen.items[r.seen.items.len - 1][1] == .pointer_up);
+
+    // A long step count.
+    try r.expectReply("{\"cmd\":\"pause\"}", &.{"\"paused\":true"});
+    try r.client.sendLine("{\"cmd\":\"step\",\"n\":1000000}");
+    try r.frames(5);
+    try std.testing.expect(c.state == .step_n);
+    r.client.close();
+    r.client = try TestClient.connect(c.port);
+    try std.testing.expect(std.mem.indexOf(u8, try r.ask(hello), "\"ok\":true") != null);
+    try std.testing.expectEqual(@as(u32, 0), c.step_left);
+
+    // A script.
+    try r.client.sendLine("{\"cmd\":\"run\",\"source\":\".{ .steps = .{ .{ .wait_frames = 100000 } } }\"}");
+    try r.frames(5);
+    try std.testing.expect(c.state == .script);
+    r.client.close();
+    r.client = try TestClient.connect(c.port);
+    try std.testing.expect(std.mem.indexOf(u8, try r.ask(hello), "\"ok\":true") != null);
+    try std.testing.expect(!r.agent.has_script and !r.agent.exit_failed);
+}
+
+test "cancel answers the running command with an error and stops it" {
+    const r = try Rig.create();
+    defer r.destroy();
+    const c = r.ctl();
+    try r.expectReply("{\"id\":3,\"cmd\":\"cancel\"}", &.{ "\"id\":3,\"ok\":true", "\"cancelled\":false" });
+    const before = c.replied;
+    try r.client.sendLine("{\"id\":4,\"cmd\":\"wait_frames\",\"frames\":100000}");
+    try r.frames(5);
+    try r.client.sendLine("{\"id\":5,\"cmd\":\"cancel\"}");
+    try r.waitReplies(before, 2);
+    const first = (try r.client.line()).?;
+    try std.testing.expect(std.mem.indexOf(u8, first, "\"id\":4,\"ok\":false") != null and std.mem.indexOf(u8, first, "\"error\":\"cancelled\"") != null);
+    const second = (try r.client.line()).?;
+    try std.testing.expect(std.mem.indexOf(u8, second, "\"id\":5,\"ok\":true") != null and std.mem.indexOf(u8, second, "\"cancelled\":true") != null);
+    try std.testing.expect(c.state == .idle);
+    try r.expectReply("{\"cmd\":\"hello\"}", &.{"\"ok\":true"});
+}
+
+test "replies stay valid UTF-8 when text is cut or is not UTF-8" {
+    const r = try Rig.create();
+    defer r.destroy();
+    // 600 bytes of path overflow the 512-byte error text: the cut must not split a character.
+    const path = try std.testing.allocator.alloc(u8, 600);
+    defer std.testing.allocator.free(path);
+    for (0..300) |i| @memcpy(path[2 * i ..][0..2], "\xc3\xa9");
+    const request = try std.fmt.allocPrint(std.testing.allocator, "{{\"cmd\":\"query\",\"path\":\"{s}\"}}", .{path});
+    defer std.testing.allocator.free(request);
+    const reply = try r.ask(request);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(reply));
+    try std.testing.expect(std.mem.indexOf(u8, reply, "\"ok\":false") != null);
+    // One byte more in front shifts where the 512-byte cut falls into the middle of a character.
+    const odd_request = try std.fmt.allocPrint(std.testing.allocator, "{{\"cmd\":\"query\",\"path\":\"a{s}\"}}", .{path});
+    defer std.testing.allocator.free(odd_request);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(try r.ask(odd_request)));
+
+    // A log line that is not UTF-8, and one longer than the ring keeps.
+    logLine("bad \xff\xfe log");
+    const long = try std.testing.allocator.alloc(u8, 400);
+    defer std.testing.allocator.free(long);
+    for (0..200) |i| @memcpy(long[2 * i ..][0..2], "\xc3\xa9");
+    logLine(long);
+    const logs = try r.ask("{\"cmd\":\"logs\",\"n\":2}");
+    try std.testing.expect(std.unicode.utf8ValidateSlice(logs));
+    try std.testing.expect(std.mem.indexOf(u8, logs, "bad \xef\xbf\xbd\xef\xbf\xbd log") != null);
+}
+
+test "a connection that fails before authenticating gets one reply and is closed" {
+    const r = try Rig.create();
+    defer r.destroy();
+    const c = r.ctl();
+    for ([_][]const u8{ "garbage", "{\"cmd\":5}", "[1]" }) |line| {
+        r.client.close();
+        r.client = try TestClient.connect(c.port);
+        try r.client.sendLine(line);
+        try r.frames(4);
+        try std.testing.expect(std.mem.indexOf(u8, (try r.client.line()).?, "\"ok\":false") != null);
+        try std.testing.expect(try r.client.line() == null);
+    }
+    // An oversized first line too.
+    r.client.close();
+    r.client = try TestClient.connect(c.port);
+    const big = try std.testing.allocator.alloc(u8, wire.max_line + 100);
+    defer std.testing.allocator.free(big);
+    @memset(big, 'x');
+    try r.client.send(big);
+    try r.frames(4);
+    // Closing with request bytes unread can reset the connection and lose the reply; either way it ends.
+    if (try r.client.line()) |reply| try std.testing.expect(std.mem.indexOf(u8, reply, "line too long") != null);
+    try std.testing.expect(c.client == net.invalid);
+}
+
 test "without listening there is no control and no per-frame work" {
     var a: Agent = .{};
     defer a.deinit();
-    try std.testing.expect(a.control == null);
+    try std.testing.expect(!a.listening());
     try std.testing.expect(!a.on);
     try std.testing.expectEqual(@as(usize, 0), a.pump().len);
 }

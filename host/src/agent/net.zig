@@ -10,6 +10,7 @@ extern fn gk_net_accept(listener: Handle) Handle;
 extern fn gk_net_recv(sock: Handle, buf: [*]u8, len: usize) i64;
 extern fn gk_net_send(sock: Handle, buf: [*]const u8, len: usize) i64;
 extern fn gk_net_close(sock: Handle) void;
+extern fn gk_net_shutdown() void;
 extern fn gk_net_pid() u32;
 extern fn gk_net_write_private(path: [*:0]const u8, data: [*]const u8, len: usize) c_int;
 
@@ -45,6 +46,12 @@ pub fn send(sock: Handle, bytes: []const u8) error{Closed}!usize {
 pub fn close(sock: Handle) void {
     if (!enabled) return;
     gk_net_close(sock);
+}
+
+/// After the last socket is closed; undoes what `listen` set up on Windows.
+pub fn shutdown() void {
+    if (!enabled) return;
+    gk_net_shutdown();
 }
 
 pub fn pid() u32 {
