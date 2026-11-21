@@ -1,0 +1,312 @@
+#include "gk_efk.h"
+
+#include <Effekseer.h>
+
+#include <algorithm>
+#include <cassert>
+#include <cstring>
+#include <new>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace Effekseer;
+
+constexpr uint32_t kDefaultAlignment = 16;
+constexpr uint32_t kAlignedAlignment = 32;
+
+// Effekseer keeps one process-wide allocator: the first manager installs ours, the last one restores what was there.
+struct AllocatorState {
+    gk_efk_allocator hooks{};
+    MallocFunc malloc_saved;
+    FreeFunc free_saved;
+    AlignedMallocFunc aligned_malloc_saved;
+    AlignedFreeFunc aligned_free_saved;
+    int managers = 0;
+} g_allocator;
+
+// A later manager must agree with the allocator in force (or the absence of one).
+bool acquire_allocator(const gk_efk_allocator* a) {
+    auto& g = g_allocator;
+    if (g.managers > 0) {
+        const bool same = a == nullptr ? g.hooks.alloc == nullptr
+                                       : a->user == g.hooks.user && a->alloc == g.hooks.alloc && a->free == g.hooks.free;
+        if (!same) return false;
+    } else if (a != nullptr) {
+        g.hooks = *a;
+        g.malloc_saved = GetMallocFunc();
+        g.free_saved = GetFreeFunc();
+        g.aligned_malloc_saved = GetAlignedMallocFunc();
+        g.aligned_free_saved = GetAlignedFreeFunc();
+        const gk_efk_allocator hooks = *a;
+        SetMallocFunc([hooks](uint32_t n) { return hooks.alloc(hooks.user, n, kDefaultAlignment); });
+        SetFreeFunc([hooks](void* p, uint32_t n) { hooks.free(hooks.user, p, n, kDefaultAlignment); });
+        // Effekseer asks for 16 or 32 byte alignment and does not pass it back to the free hook, so aligned
+        // blocks are always 32-aligned: the host sees the same alignment in alloc and free.
+        SetAlignedMallocFunc([hooks](uint32_t n, uint32_t align) {
+            assert(align <= kAlignedAlignment);
+            return hooks.alloc(hooks.user, n, kAlignedAlignment);
+        });
+        SetAlignedFreeFunc([hooks](void* p, uint32_t n) { hooks.free(hooks.user, p, n, kAlignedAlignment); });
+    }
+    ++g.managers;
+    return true;
+}
+
+void release_allocator() {
+    auto& g = g_allocator;
+    if (--g.managers > 0 || g.hooks.alloc == nullptr) return;
+    SetMallocFunc(g.malloc_saved);
+    SetFreeFunc(g.free_saved);
+    SetAlignedMallocFunc(g.aligned_malloc_saved);
+    SetAlignedFreeFunc(g.aligned_free_saved);
+    g.hooks = {};
+}
+
+std::string to_utf8(const char16_t* s) {
+    std::string out;
+    for (; *s; ++s) {
+        uint32_t c = *s;
+        if (c >= 0xD800 && c < 0xDC00 && s[1] >= 0xDC00 && s[1] < 0xE000) {
+            c = 0x10000 + ((c - 0xD800) << 10) + (*++s - 0xDC00);
+        }
+        if (c < 0x80) {
+            out += static_cast<char>(c);
+        } else if (c < 0x800) {
+            out += static_cast<char>(0xC0 | (c >> 6));
+            out += static_cast<char>(0x80 | (c & 0x3F));
+        } else if (c < 0x10000) {
+            out += static_cast<char>(0xE0 | (c >> 12));
+            out += static_cast<char>(0x80 | ((c >> 6) & 0x3F));
+            out += static_cast<char>(0x80 | (c & 0x3F));
+        } else {
+            out += static_cast<char>(0xF0 | (c >> 18));
+            out += static_cast<char>(0x80 | ((c >> 12) & 0x3F));
+            out += static_cast<char>(0x80 | ((c >> 6) & 0x3F));
+            out += static_cast<char>(0x80 | (c & 0x3F));
+        }
+    }
+    return out;
+}
+
+// Malformed UTF-8 becomes U+FFFD; the result is only used as a base path prefix.
+std::u16string to_utf16(const char* s) {
+    std::u16string out;
+    while (*s) {
+        auto b = static_cast<uint8_t>(*s);
+        int extra = b < 0x80 ? 0 : (b >> 5) == 6 ? 1 : (b >> 4) == 14 ? 2 : (b >> 3) == 30 ? 3 : -1;
+        uint32_t c = extra == 0 ? b : extra == 1 ? b & 0x1F : extra == 2 ? b & 0x0F : b & 0x07;
+        ++s;
+        for (int i = 0; i < extra; ++i, ++s) {
+            if ((static_cast<uint8_t>(*s) & 0xC0) != 0x80) {
+                extra = -1;
+                break;
+            }
+            c = (c << 6) | (static_cast<uint8_t>(*s) & 0x3F);
+        }
+        if (extra < 0 || c > 0x10FFFF || (c >= 0xD800 && c < 0xE000)) c = 0xFFFD;
+        if (c >= 0x10000) {
+            c -= 0x10000;
+            out += static_cast<char16_t>(0xD800 + (c >> 10));
+            out += static_cast<char16_t>(0xDC00 + (c & 0x3FF));
+        } else {
+            out += static_cast<char16_t>(c);
+        }
+    }
+    return out;
+}
+
+class MemoryReader final : public FileReader {
+public:
+    explicit MemoryReader(std::vector<uint8_t> bytes) : bytes_(std::move(bytes)) {}
+    size_t Read(void* buffer, size_t size) override {
+        size = std::min(size, bytes_.size() - pos_);
+        std::memcpy(buffer, bytes_.data() + pos_, size);
+        pos_ += size;
+        return size;
+    }
+    void Seek(int position) override { pos_ = std::min(static_cast<size_t>(std::max(position, 0)), bytes_.size()); }
+    int GetPosition() const override { return static_cast<int>(pos_); }
+    size_t GetLength() const override { return bytes_.size(); }
+
+private:
+    std::vector<uint8_t> bytes_;
+    size_t pos_ = 0;
+};
+
+// Serves Effekseer's dependent-file requests from the loader passed to the current gk_efk_effect_load.
+class CallbackFile final : public FileInterface {
+public:
+    const gk_efk_file_loader* current = nullptr;
+
+    bool read(const char16_t* path, std::vector<uint8_t>& out) const {
+        if (current == nullptr || current->read == nullptr) return false;
+        const void* data = nullptr;
+        size_t size = 0;
+        if (!current->read(current->user, to_utf8(path).c_str(), &data, &size)) return false;
+        out.assign(static_cast<const uint8_t*>(data), static_cast<const uint8_t*>(data) + size);
+        return true;
+    }
+    FileReaderRef OpenRead(const char16_t* path) override {
+        std::vector<uint8_t> bytes;
+        if (!read(path, bytes)) return nullptr;
+        return MakeRefPtr<MemoryReader>(std::move(bytes));
+    }
+    FileWriterRef OpenWrite(const char16_t*) override { return nullptr; }
+};
+
+// Parses the model on the CPU only; GPU buffers are the renderer's job (step 2).
+class CallbackModelLoader final : public ModelLoader {
+public:
+    explicit CallbackModelLoader(RefPtr<CallbackFile> file) : file_(std::move(file)) {}
+    ModelRef Load(const char16_t* path) override {
+        std::vector<uint8_t> bytes;
+        if (!file_->read(path, bytes)) return nullptr;
+        return Load(bytes.data(), static_cast<int32_t>(bytes.size()));
+    }
+    ModelRef Load(const void* data, int32_t size) override { return MakeRefPtr<Model>(data, size); }
+
+private:
+    RefPtr<CallbackFile> file_;
+};
+
+} // namespace
+
+struct gk_efk_manager {
+    ManagerRef manager;
+    RefPtr<CallbackFile> file;
+    Matrix44 view;
+    Matrix44 projection;
+    int live_effects = 0;
+};
+
+struct gk_efk_effect {
+    EffectRef effect;
+    gk_efk_manager* owner;
+};
+
+extern "C" {
+
+gk_efk_manager* gk_efk_manager_create(const gk_efk_options* options) {
+    if (options == nullptr || options->max_instances <= 0) return nullptr;
+    const gk_efk_allocator* a = options->allocator;
+    if (a != nullptr && (a->alloc == nullptr || a->free == nullptr)) return nullptr;
+    if (!acquire_allocator(a)) return nullptr;
+
+    gk_efk_manager* m = nullptr;
+    try {
+        m = new gk_efk_manager();
+        m->manager = Manager::Create(options->max_instances);
+        m->file = MakeRefPtr<CallbackFile>();
+        m->manager->SetModelLoader(MakeRefPtr<CallbackModelLoader>(m->file));
+        m->manager->SetCurveLoader(MakeRefPtr<CurveLoader>(m->file));
+        // A per-manager generator keeps effect playback reproducible and independent of the C library's rand().
+        m->manager->SetRandFunc([state = uint32_t{0x9E3779B9u}]() mutable {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            return static_cast<int>(state >> 1);
+        });
+        m->view.Indentity();
+        m->projection.Indentity();
+    } catch (const std::bad_alloc&) {
+        delete m;
+        m = nullptr;
+    }
+    if (m == nullptr || m->manager == nullptr) {
+        delete m;
+        release_allocator();
+        return nullptr;
+    }
+    return m;
+}
+
+void gk_efk_manager_destroy(gk_efk_manager* m) {
+    if (m == nullptr) return;
+    assert(m->live_effects == 0 && "release every effect before destroying its manager");
+    m->manager->StopAllEffects();
+    delete m;
+    release_allocator();
+}
+
+gk_efk_status gk_efk_effect_load(gk_efk_manager* m, const void* data, size_t size, float magnification,
+                                 const char* base_path, const gk_efk_file_loader* loader, gk_efk_effect** out) {
+    if (out != nullptr) *out = nullptr;
+    if (m == nullptr || data == nullptr || out == nullptr || size == 0 || size > INT32_MAX) return GK_EFK_INVALID_ARGUMENT;
+    std::u16string base;
+    if (base_path != nullptr) base = to_utf16(base_path);
+    gk_efk_effect* e = nullptr;
+    m->file->current = loader;
+    try {
+        EffectRef effect = Effect::Create(m->manager, data, static_cast<int32_t>(size), magnification,
+                                          base_path != nullptr ? base.c_str() : nullptr);
+        m->file->current = nullptr;
+        if (effect == nullptr) return GK_EFK_BAD_EFFECT;
+        e = new gk_efk_effect{std::move(effect), m};
+    } catch (const std::bad_alloc&) {
+        m->file->current = nullptr;
+        return GK_EFK_OUT_OF_MEMORY;
+    }
+    ++m->live_effects;
+    *out = e;
+    return GK_EFK_OK;
+}
+
+void gk_efk_effect_release(gk_efk_effect* e) {
+    if (e == nullptr) return;
+    --e->owner->live_effects;
+    delete e;
+}
+
+gk_efk_handle gk_efk_play(gk_efk_manager* m, gk_efk_effect* e, float x, float y, float z) {
+    if (m == nullptr || e == nullptr) return GK_EFK_INVALID_HANDLE;
+    return m->manager->Play(e->effect, x, y, z);
+}
+
+void gk_efk_stop(gk_efk_manager* m, gk_efk_handle h) { m->manager->StopEffect(h); }
+void gk_efk_stop_all(gk_efk_manager* m) { m->manager->StopAllEffects(); }
+bool gk_efk_exists(gk_efk_manager* m, gk_efk_handle h) { return m->manager->Exists(h); }
+
+void gk_efk_set_location(gk_efk_manager* m, gk_efk_handle h, float x, float y, float z) {
+    m->manager->SetLocation(h, x, y, z);
+}
+void gk_efk_set_rotation(gk_efk_manager* m, gk_efk_handle h, float x, float y, float z) {
+    m->manager->SetRotation(h, x, y, z);
+}
+void gk_efk_set_scale(gk_efk_manager* m, gk_efk_handle h, float x, float y, float z) {
+    m->manager->SetScale(h, x, y, z);
+}
+void gk_efk_set_speed(gk_efk_manager* m, gk_efk_handle h, float speed) { m->manager->SetSpeed(h, speed); }
+void gk_efk_set_paused(gk_efk_manager* m, gk_efk_handle h, bool paused) { m->manager->SetPaused(h, paused); }
+void gk_efk_set_layer(gk_efk_manager* m, gk_efk_handle h, int32_t layer) { m->manager->SetLayer(h, layer); }
+
+void gk_efk_set_camera(gk_efk_manager* m, const float view[16], const float projection[16]) {
+    std::memcpy(m->view.Values, view, sizeof(m->view.Values));
+    std::memcpy(m->projection.Values, projection, sizeof(m->projection.Values));
+}
+
+void gk_efk_matrix_orthographic_rh(float width, float height, float near_z, float far_z, float out[16]) {
+    Matrix44 m;
+    m.OrthographicRH(width, height, near_z, far_z);
+    std::memcpy(out, m.Values, sizeof(m.Values));
+}
+
+void gk_efk_matrix_look_at_rh(const float eye[3], const float at[3], const float up[3], float out[16]) {
+    Matrix44 m;
+    m.LookAtRH(Vector3D(eye[0], eye[1], eye[2]), Vector3D(at[0], at[1], at[2]), Vector3D(up[0], up[1], up[2]));
+    std::memcpy(out, m.Values, sizeof(m.Values));
+}
+
+void gk_efk_update(gk_efk_manager* m, float delta_seconds) {
+    m->manager->Update(static_cast<float>(static_cast<double>(delta_seconds) * 60.0));
+}
+
+int32_t gk_efk_instance_count(gk_efk_manager* m, gk_efk_handle h) { return m->manager->GetInstanceCount(h); }
+int32_t gk_efk_total_instance_count(gk_efk_manager* m) { return m->manager->GetTotalInstanceCount(); }
+
+gk_efk_status gk_efk_compute(gk_efk_manager*) { return GK_EFK_NOT_IMPLEMENTED; }
+gk_efk_status gk_efk_prepare(gk_efk_manager*) { return GK_EFK_NOT_IMPLEMENTED; }
+gk_efk_status gk_efk_draw(gk_efk_manager*, int32_t) { return GK_EFK_NOT_IMPLEMENTED; }
+
+} // extern "C"

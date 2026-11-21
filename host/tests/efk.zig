@@ -1,0 +1,148 @@
+const std = @import("std");
+const efk = @import("../root.zig").efk;
+
+// Effekseer's own samples (MIT, see third_party/effekseer/LICENSE): a plain square, and a mesh effect that names
+// Model/Cube.efkmodel. Neither needs a texture.
+const square = @embedFile("data/efk/square_r.efkefc");
+const mesh = @embedFile("data/efk/GpuParticles_mesh_simple.efkefc");
+const cube = @embedFile("data/efk/Model/Cube.efkmodel");
+
+// Half a second is exactly 30 Effekseer frames, so these steps are exact.
+const step_seconds = 0.5;
+
+const Requests = struct {
+    count: u32 = 0,
+    path: [64]u8 = undefined,
+    path_len: usize = 0,
+    serve: bool = true,
+
+    fn read(context: ?*anyopaque, path: [:0]const u8) ?[]const u8 {
+        const self: *Requests = @ptrCast(@alignCast(context.?));
+        self.count += 1;
+        self.path_len = @min(path.len, self.path.len);
+        @memcpy(self.path[0..self.path_len], path[0..self.path_len]);
+        return if (self.serve) cube else null;
+    }
+
+    fn lastPath(self: *const Requests) []const u8 {
+        return self.path[0..self.path_len];
+    }
+};
+
+/// Plays `bytes` until it ends and returns how many steps it took; fills `counts` with the per-step totals.
+fn playToEnd(m: efk.Manager, bytes: []const u8, counts: []u32) !usize {
+    const effect = try m.loadEffect(bytes, .{});
+    defer effect.release();
+    const handle = m.play(effect, 0, 0, 0);
+    try std.testing.expect(handle != .invalid);
+    try std.testing.expect(m.exists(handle));
+    for (counts, 0..) |*count, step| {
+        m.update(step_seconds);
+        count.* = m.instanceCount(handle);
+        try std.testing.expectEqual(count.*, m.totalInstanceCount());
+        if (!m.exists(handle)) return step + 1;
+    }
+    return error.DidNotEnd;
+}
+
+test "an effect plays, counts its instances deterministically and ends" {
+    // The leak-checking allocator also proves every Effekseer allocation goes through the hooks and comes back.
+    var first: [16]u32 = undefined;
+    var second: [16]u32 = undefined;
+    for ([_]*[16]u32{ &first, &second }) |counts| {
+        const m = try efk.Manager.init(.{ .max_instances = 100, .allocator = std.testing.allocator });
+        defer m.deinit();
+        const steps = try playToEnd(m, square, counts);
+        try std.testing.expectEqualSlices(u32, &.{ 2, 2, 2, 2, 1, 0 }, counts[0..steps]);
+    }
+    try std.testing.expectEqualSlices(u32, &first, &second);
+}
+
+test "transforms, pause and stop on a playing effect" {
+    const m = try efk.Manager.init(.{ .max_instances = 100, .allocator = std.testing.allocator });
+    defer m.deinit();
+    const effect = try m.loadEffect(square, .{ .magnification = 2 });
+    defer effect.release();
+
+    const h = m.play(effect, 1, 2, 3);
+    m.setLocation(h, 4, 5, 6);
+    m.setRotation(h, 0, 0.5, 0);
+    m.setScale(h, 2, 2, 2);
+    m.setSpeed(h, 1);
+    m.setLayer(h, 3);
+    m.setPaused(h, true);
+    for (0..20) |_| m.update(step_seconds);
+    try std.testing.expect(m.exists(h));
+    try std.testing.expectEqual(2, m.instanceCount(h));
+    m.setPaused(h, false);
+    for (0..20) |_| m.update(step_seconds);
+    try std.testing.expect(!m.exists(h));
+
+    const a = m.play(effect, 0, 0, 0);
+    const b = m.play(effect, 0, 0, 0);
+    try std.testing.expect(a != b);
+    m.stop(a);
+    m.update(step_seconds);
+    try std.testing.expect(!m.exists(a) and m.exists(b));
+    m.stopAll();
+    m.update(step_seconds);
+    try std.testing.expect(!m.exists(b));
+    try std.testing.expectEqual(0, m.totalInstanceCount());
+
+    // A stale handle is harmless.
+    m.setLocation(a, 0, 0, 0);
+    m.stop(a);
+    try std.testing.expectEqual(0, m.instanceCount(.invalid));
+}
+
+test "dependent files are requested through the loader" {
+    const m = try efk.Manager.init(.{ .max_instances = 100, .allocator = std.testing.allocator });
+    defer m.deinit();
+    var requests: Requests = .{};
+    const loader: efk.FileLoader = .{ .context = &requests, .read = Requests.read };
+
+    const effect = try m.loadEffect(mesh, .{ .base_path = "fx/", .loader = loader });
+    try std.testing.expectEqual(1, requests.count);
+    try std.testing.expectEqualStrings("fx/Model/Cube.efkmodel", requests.lastPath());
+    effect.release();
+
+    // A missing file leaves the model empty; the effect still loads and plays.
+    requests.serve = false;
+    const missing = try m.loadEffect(mesh, .{ .loader = loader });
+    defer missing.release();
+    try std.testing.expectEqualStrings("Model/Cube.efkmodel", requests.lastPath());
+    try std.testing.expect(m.exists(m.play(missing, 0, 0, 0)));
+
+    const without_loader = try m.loadEffect(mesh, .{});
+    defer without_loader.release();
+    try std.testing.expectEqual(2, requests.count);
+}
+
+test "bad input and the allocator contract" {
+    const m = try efk.Manager.init(.{ .max_instances = 10, .allocator = std.testing.allocator });
+    defer m.deinit();
+    try std.testing.expectError(error.BadEffect, m.loadEffect("not an effect at all", .{}));
+    try std.testing.expectError(error.BadEffect, m.loadEffect(square[0 .. square.len / 2], .{}));
+    try std.testing.expectError(error.InvalidArgument, m.loadEffect("", .{}));
+    try std.testing.expectError(error.InvalidArgument, efk.Manager.init(.{ .max_instances = 0 }));
+    // Effekseer's allocator is process-wide: a second manager must use the same one.
+    try std.testing.expectError(error.ManagerUnavailable, efk.Manager.init(.{}));
+    try std.testing.expectError(error.ManagerUnavailable, efk.Manager.init(.{ .allocator = std.heap.page_allocator }));
+    const twin = try efk.Manager.init(.{ .max_instances = 10, .allocator = std.testing.allocator });
+    twin.deinit();
+}
+
+test "render entry points are step 2 stubs and the camera helpers follow Effekseer's layout" {
+    const m = try efk.Manager.init(.{ .max_instances = 10 });
+    defer m.deinit();
+    try std.testing.expectError(error.NotImplemented, m.compute());
+    try std.testing.expectError(error.NotImplemented, m.prepare());
+    try std.testing.expectError(error.NotImplemented, m.draw(0));
+
+    const projection = efk.orthographic(4, 2, 0, 10);
+    try std.testing.expectEqual(0.5, projection[0]);
+    try std.testing.expectEqual(1, projection[5]);
+    try std.testing.expectEqual(-0.1, projection[10]);
+    const view = efk.lookAt(.{ 0, 0, 5 }, .{ 0, 0, 0 }, .{ 0, 1, 0 });
+    m.setCamera(&view, &projection);
+}
