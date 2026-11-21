@@ -462,9 +462,12 @@ One engine for all text, every script, English included. The U3 [text implementa
     `.px`; `.fill`, or a change of kind, is not), size bounds that are set before and after, `pivot`, `padding`, `gap`,
     `border`, `border_scale`, `line_height`, `rotation`, `alpha` (rounded to a byte) and `tint` (per RGB channel,
     rounded). Everything else applies when the state is selected, except `visible` turning off, which applies when the
-    transition ends.
+    transition ends. A `line_height` tween reshapes the text on every tick, so prefer tweening alpha, tint or offsets
+    for text. When the properties tweened beside the ones applied at once would violate a cross-property rule (min above
+    max, a border wider than a smaller texture region), the whole state applies at once.
   - **Timing:** `duration_ms` and `delay_ms` are milliseconds in the source; the host steps in seconds, like
-    `ui_policy.tween`. `Screen.step(dt)` returns `.running` (tweens left) and `.finished` (tweens that ended in this
+    `ui_policy.tween`. A zero, negative or NaN `dt` does nothing and `+inf` finishes every transition.
+    `Screen.step(dt)` returns `.running` (tweens left) and `.finished` (tweens that ended in this
     call). It writes values through the same property path as `node.set`, so alpha, tint and rotation changes patch the
     display list without a relayout, and offsets and sizes relayout the affected boundary. The same `dt` sequence
     always produces the same values. When a state selects states on other nodes, the transition of the state selected
@@ -473,11 +476,15 @@ One engine for all text, every script, English included. The U3 [text implementa
     subtree; `Screen.finishTransitions(root)` and `NodeHandle.finishTransitions()` jump a subtree (or everything, with
     `null`) to its targets. Removing an item drops its tweens.
   - **Storage:** a tree whose project declares any transition preallocates four slots per node, at least 16 and at most
-    512, when it is created. `step` and the property writes it makes never allocate. A tween that finds the table full
-    is applied at once, and the properties that already hold a slot keep tweening. Runtime items share the table.
+    512, when it is created (about 64 bytes each). `step` and the property writes it makes never allocate. A tween that
+    finds the table full is applied at once, and the properties that already hold a slot keep tweening. Runtime items
+    share the table: `reserve` grows it to the same sizing for the nodes it adds, and
+    `Screen.reserveTransitions(count)` raises it during setup for big screens or lists. A node and property never hold
+    two slots; a new tween or an instant write replaces the old one.
   - **View navigation:** a view's hide and show are ordinary states with a transition. The host selects the state for
-    `hide` or `show`, calls `Screen.step` each tick, and reports `transitionDoneFor(animation_id)` when
-    `finished != 0` and `transitioning(view_root)` is false. It then deactivates a hidden view, whose `visible = false`
+    `hide` or `show`, calls `Screen.step` each tick, and reports `transitionDoneFor(animation_id)` as soon as
+    `transitioning(view_root)` is false, checked right after `setState` (an instant or unchanged state starts no tween)
+    and after each step. It then deactivates a hidden view, whose `visible = false`
     patch has applied by then. A reversal or retarget selects the opposite state mid-tween and the tween continues from
     its current values; `ViewNavigator` itself is unchanged.
 - **Effects:** drive paint transforms, including runtime rotation, with the P7 pooled spring bank and

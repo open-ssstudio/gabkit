@@ -43,6 +43,12 @@ const look = [_]schema.Category{.{ .name = "look", .transition = .{ .duration_ms
     } },
 } }};
 
+const sizing = [_]schema.Category{.{ .name = "size", .transition = .{ .duration_ms = 1000 }, .states = &.{
+    .{ .name = "fill", .set = &.{box("Box", .w, .{ .size = .fill })} },
+    .{ .name = "percent", .set = &.{box("Box", .w, .{ .size = .{ .percent = 50 } })} },
+    .{ .name = "px", .set = &.{box("Box", .w, .{ .size = .{ .px = 20 } })} },
+} }};
+
 /// Each model keeps its document in its own slot, because a model borrows its documents.
 var documents: [16]uib.Document = undefined;
 var documents_used: usize = 0;
@@ -134,7 +140,7 @@ test "a transition blends from the on-screen value, retargets, delays, holds vis
     // finish snaps every tween to its target.
     try t.setState(0, "look", "away");
     _ = t.stepTransitions(0.25);
-    t.finishTransitions(null);
+    _ = t.finishTransitions(null);
     try testing.expect(!t.transitioning(null));
     try testing.expectEqual(@as(f32, 100), p.offset[0]);
     try testing.expectEqual(@as(u8, 100), p.alpha);
@@ -430,6 +436,9 @@ test "the baker reports bad transition declarations" {
     }
     for ([_][]const u8{
         head ++ " .{ .look = .{ .default = .{ .duration_ms = 1, .ease = .bouncy } } } }",
+        head ++ " .{ .look = .{ .states = .{ .on = .{ .duration_ms = 1, .ease = .bouncy } } } } }",
+        head ++ " .{ .look = .{ .states = .{ .on = .{ .speed = 1 } } } } }",
+        head ++ " .{ .look = .{ .states = .{ .on = .{ .duration_ms = true } } } } }",
         head ++ " .{ .look = .{ .default = .{ .speed = 1 } } } }",
         head ++ " .{ .look = .{ .states = .{ .on = .{ .duration_ms = 1 }, .on = .{} } } } }",
         head ++ " .{ .look = .{}, .look = .{} } }",
@@ -442,4 +451,188 @@ test "the baker reports bad transition declarations" {
         try testing.expectError(error.ParseZon, zon.parse(a, "T.ui.zon", zero, &diag));
         try testing.expect(diag.messages.items.len == 1);
     }
+}
+
+test "a state that starts no tween leaves nothing running" {
+    var t = try tree.Tree.init(a, boxModel(&look), "Screen", null);
+    defer t.deinit();
+    // Already at the target values.
+    try t.setState(0, "look", "home");
+    try testing.expect(!t.transitioning(0) and !t.transitioning(null));
+    // An instant override, and a hold that was cancelled before it began.
+    try t.setState(0, "look", "snap");
+    try testing.expect(!t.transitioning(0));
+    try t.setState(0, "look", "hide");
+    try testing.expect(t.transitioning(0));
+    try t.setState(0, "look", "show");
+    try testing.expect(!t.transitioning(0));
+}
+
+test "a layout write retargets the gap tween instead of adding a second slot" {
+    const states = [_]schema.Category{.{ .name = "g", .transition = .{ .duration_ms = 1000 }, .states = &.{
+        .{ .name = "wide", .set = &.{box("Box", .gap, .{ .number = 20 })} },
+        .{ .name = "tight", .set = &.{box("Box", .layout, .{ .layout = .{ .row = .{ .gap = 5, .align_cross = .center } } })} },
+    } }};
+    var model = boxModel(&states);
+    model.nodes = &.{
+        .{ .end = 2, .component = null, .local = .{ .name = "Root" } },
+        .{ .end = 2, .component = null, .local = .{ .name = "Box", .layout = .{ .row = .{ .gap = 10 } } } },
+    };
+    var t = try tree.Tree.init(a, model, "Screen", null);
+    defer t.deinit();
+    const stack = &t.nodes[1].p.layout.row;
+    try t.setState(0, "g", "wide");
+    _ = t.stepTransitions(0.5);
+    try testing.expectEqual(@as(f32, 15), stack.gap);
+    try t.setState(0, "g", "tight");
+    try testing.expectEqual(@as(usize, 1), t.tween_len);
+    try testing.expectEqual(schema.Align.center, stack.align_cross);
+    _ = t.stepTransitions(0.5);
+    try testing.expectEqual(@as(f32, 10), stack.gap);
+    _ = t.stepTransitions(0.5);
+    try testing.expectEqual(@as(f32, 5), stack.gap);
+    try testing.expectEqual(@as(usize, 0), t.tween_len);
+}
+
+test "a state whose tweened and snapped values would conflict applies instantly" {
+    const states = [_]schema.Category{.{ .name = "m", .transition = .{ .duration_ms = 1000 }, .states = &.{
+        .{ .name = "bounds", .set = &.{
+            box("A", .min_w, .{ .limit = 150 }),
+            box("A", .max_w, .{ .limit = 200 }),
+        } },
+        .{ .name = "texture", .set = &.{
+            box("B", .region, .{ .region = .{ 0, 0, 10, 10 } }),
+            box("B", .border, .{ .number = 2 }),
+        } },
+    } }};
+    var model = boxModel(&states);
+    model.nodes = &.{
+        .{ .end = 3, .component = null, .local = .{ .name = "Root" } },
+        .{ .end = 2, .component = null, .local = .{ .name = "A", .max = .{ .w = 100 } } },
+        .{ .end = 3, .component = null, .local = .{ .name = "B", .nine = .{ .tex = "art.png", .border = 8 } } },
+    };
+    var t = try tree.Tree.init(a, model, "Screen", null);
+    defer t.deinit();
+    // The max bound alone would tween from 100 beside a min of 150.
+    try t.setState(0, "m", "bounds");
+    try testing.expectEqual(@as(?f32, 150), t.nodes[1].p.min.w);
+    try testing.expectEqual(@as(?f32, 200), t.nodes[1].p.max.w);
+    try testing.expectEqual(@as(usize, 0), t.tween_len);
+    // A border of 8 would sit beside the new 10 by 10 region.
+    try t.setState(0, "m", "texture");
+    try testing.expectEqual(@as(f32, 2), t.nodes[2].p.nine.?.border);
+    try testing.expectEqual(@as(?[4]u32, .{ 0, 0, 10, 10 }), t.nodes[2].p.nine.?.region);
+    try testing.expectEqual(@as(usize, 0), t.tween_len);
+}
+
+test "size kinds that differ snap, dt edge cases, and re-showing a held hide" {
+    const states = look ++ sizing;
+    var t = try tree.Tree.init(a, boxModel(&states), "Screen", null);
+    defer t.deinit();
+    const p = &t.nodes[1].p;
+    try t.setState(0, "size", "fill");
+    try testing.expect(p.size.w == .fill and !t.transitioning(null));
+    try t.setState(0, "size", "px");
+    try testing.expectEqual(@as(f32, 20), p.size.w.px);
+    try testing.expect(!t.transitioning(null));
+    try t.setState(0, "size", "percent");
+    try testing.expectEqual(@as(f32, 50), p.size.w.percent);
+    try testing.expect(!t.transitioning(null));
+
+    // Zero, negative and NaN steps do nothing; infinity finishes everything.
+    try t.setState(0, "look", "away");
+    for ([_]f32{ 0, -1, std.math.nan(f32) }) |dt| {
+        const step = t.stepTransitions(dt);
+        try testing.expectEqual(@as(usize, 3), step.running);
+        try testing.expectEqual(@as(usize, 0), step.finished);
+        try testing.expectEqual(@as(f32, 0), p.offset[0]);
+    }
+    const done = t.stepTransitions(std.math.inf(f32));
+    try testing.expectEqual(@as(usize, 3), done.finished);
+    try testing.expectEqual(@as(usize, 0), done.running);
+    try testing.expectEqual(@as(f32, 100), p.offset[0]);
+
+    // Showing again halfway through a held hide cancels it.
+    try t.setState(0, "look", "hide");
+    _ = t.stepTransitions(0.5);
+    try t.setState(0, "look", "show");
+    try testing.expect(!t.transitioning(null));
+    _ = t.stepTransitions(10);
+    try testing.expect(p.visible);
+}
+
+test "a step drops tweens whose node generation moved on without removeItem" {
+    const chip_states = [_]schema.Category{.{ .name = "look", .transition = .{ .duration_ms = 100 }, .states = &.{
+        .{ .name = "away", .set = &.{box("Box", .x, .{ .number = 10 })} },
+    } }};
+    const model: uib.Model = .{
+        .documents = &.{ document("Chip", .component, 0, &chip_states), document("Screen", .screen, 2, &.{}) },
+        .textures = &.{},
+        .nodes = &.{
+            .{ .end = 2, .component = null, .local = .{ .name = "Root" } },
+            .{ .end = 2, .component = null, .local = .{ .name = "Box", .size = .{ .w = .{ .px = 4 }, .h = .{ .px = 4 } } } },
+            .{ .end = 3, .component = null, .local = .{ .name = "Root" } },
+        },
+    };
+    var t = try tree.Tree.init(a, model, "Screen", null);
+    defer t.deinit();
+    const item = try t.addItem(0, "Chip");
+    try t.setState(item, "look", "away");
+    t.nodes[t.slot(try t.itemNode(item, 1)).?].generation +%= 1;
+    try testing.expect(!t.transitioning(null));
+    const step = t.stepTransitions(0.05);
+    try testing.expectEqual(@as(usize, 0), step.running + step.finished);
+    try testing.expectEqual(@as(usize, 0), t.tween_len);
+}
+
+test "baked resets tween back to the base value" {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var diag: zon.Diagnostics = .{ .arena = arena.allocator() };
+    errdefer for (diag.messages.items) |message| std.debug.print("{s}\n", .{message});
+    const model = try bakeSource(&diag,
+        \\.{
+        \\    .kind = .screen, .name = "T",
+        \\    .root = .{ .name = "Root", .children = .{ .{ .name = "Box", .size = .{ .w = 10, .h = 10 } } } },
+        \\    .states = .{ .look = .{ .A = .{ .{ "Box", .alpha, 10 } }, .B = .{ .{ "Box", .x, 5 } } } },
+        \\    .transitions = .{ .look = .{ .default = .{ .duration_ms = 1000 } } },
+        \\}
+    );
+    var t = try tree.Tree.init(a, model, "T", null);
+    defer t.deinit();
+    const p = &t.nodes[t.find("Box").?].p;
+    try t.setState(0, "look", "A");
+    _ = t.stepTransitions(10);
+    try testing.expectEqual(@as(u8, 10), p.alpha);
+    try t.setState(0, "look", "B");
+    _ = t.stepTransitions(0.5);
+    try testing.expectEqual(@as(u8, 133), p.alpha);
+    try testing.expectEqual(@as(f32, 2.5), p.offset[0]);
+    _ = t.stepTransitions(0.5);
+    try testing.expectEqual(@as(u8, 255), p.alpha);
+    try testing.expectEqual(@as(f32, 5), p.offset[0]);
+}
+
+test "line height tweens step without allocating and reserveTransitions grows the table" {
+    const states = [_]schema.Category{.{ .name = "text", .transition = .{ .duration_ms = 1000 }, .states = &.{
+        .{ .name = "tall", .set = &.{box("Label", .line_height, .{ .number = 2 })} },
+    } }};
+    var model = boxModel(&states);
+    model.nodes = &.{
+        .{ .end = 2, .component = null, .local = .{ .name = "Root" } },
+        .{ .end = 2, .component = null, .local = .{ .name = "Label", .text = .{ .style = "body" } } },
+    };
+    var counter = testing.FailingAllocator.init(a, .{});
+    var t = try tree.Tree.init(counter.allocator(), model, "Screen", null);
+    defer t.deinit();
+    try t.setState(0, "text", "tall");
+    const before = counter.allocations;
+    for (0..4) |_| _ = t.stepTransitions(0.25);
+    try testing.expectEqual(before, counter.allocations);
+    try testing.expectEqual(@as(f32, 2), t.nodes[1].p.text.?.line_height);
+
+    try testing.expectEqual(@as(usize, 16), t.tweens.len);
+    try t.reserveTransitions(40);
+    try testing.expectEqual(@as(usize, 40), t.tweens.len);
+    try t.setState(0, "text", "tall");
 }

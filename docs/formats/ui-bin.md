@@ -166,6 +166,7 @@ str      := u32(pool_relative_offset) u32(byte_length)
   than `unset` and `custom_curve`. The baker stores a category transition only when it is not instant, and a state
   transition whenever one is declared, so an instant state override survives. The writer emits v7 when any category
   or state has a transition, and the lowest fitting version otherwise.
+  The schema ID hashes the ease as a plain `u8`, so adding eases to `ui_policy.motion` does not change it.
 - The text string union keeps v1 tags 0 (literal) and 1 (localization key) with a string payload.
   Tag 4 holds an optional localization key followed by a u32 length, the raw
   [GKRT record](rich-text.md), and zero padding to a multiple of four bytes. Tags 2 and 3 are source-only.

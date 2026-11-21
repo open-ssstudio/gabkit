@@ -4,8 +4,8 @@ const schema = @import("schema.zig");
 const draw = @import("draw.zig");
 const motion = @import("gk_motion");
 
-/// Slots preallocated per tree that declares a transition: four per node, at least 16 and at most 512.
-/// A tween that finds the table full is applied instantly.
+/// Default slots for a tree that declares a transition: four per node, at least 16 and at most 512.
+/// `Tree.reserveTransitions` raises it. A tween that finds the table full is applied instantly.
 pub fn capacity(nodes: usize) usize {
     return std.math.clamp(nodes *| 4, 16, 512);
 }

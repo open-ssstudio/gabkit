@@ -7,11 +7,13 @@ const Allocator = std.mem.Allocator;
 pub const magic = "GKUI";
 const scaler_version: u16 = 5;
 const dynamic_version: u16 = 6;
+const transition_version: u16 = 7;
 /// Latest supported version. wireVersion chooses the lowest version that can represent the model.
-pub const version: u16 = 7;
+pub const version: u16 = transition_version;
 const letterbox_version: u16 = 4;
 const letterbox_schema_id: u64 = 0xfd3b53c3ff3fc2ff;
 const text = @import("gk_ui_text_api");
+const motion = @import("gk_motion");
 const rich_wire = text.rich_wire;
 const header_size = 32;
 
@@ -196,7 +198,7 @@ const DecodedSize = struct {
 };
 
 fn fieldVersion(comptime T: type, comptime name: []const u8) u16 {
-    if ((T == schema.State or T == schema.Category) and std.mem.eql(u8, name, "transition")) return version;
+    if ((T == schema.State or T == schema.Category) and std.mem.eql(u8, name, "transition")) return transition_version;
     if (T == schema.Node and std.mem.eql(u8, name, "dynamic")) return dynamic_version;
     if ((T == Document and std.mem.eql(u8, name, "scaler")) or
         (T == schema.Node and std.mem.eql(u8, name, "ignore_safe_area"))) return scaler_version;
@@ -212,6 +214,8 @@ fn signature(comptime T: type, comptime wire_version: u16) []const u8 {
     if (T == schema.String.BakedRich) return "{key:?string;wire:blob;}";
 
     if (T == []const u8) return "string;";
+    // The ease tag list grows with gk_motion. A blob stores the numeric value and the reader checks it is named.
+    if (T == motion.Ease) return "u8;";
     return switch (@typeInfo(T)) {
         .void => "void;",
         .int => @typeName(T) ++ ";",
@@ -254,6 +258,11 @@ fn schemaId(comptime wire_version: u16) u64 {
 
 const schema_id = schemaId(version);
 const dynamic_schema_id: u64 = 0xa918da2db9bfb51a;
+const transition_schema_id: u64 = 0xcf3a0152aa676314;
+comptime {
+    if (schemaId(transition_version) != transition_schema_id)
+        @compileError("GKUI v7 schema changed");
+}
 const scaler_schema_id: u64 = 0xf786e9c9109ba708;
 comptime {
     if (schemaId(dynamic_version) != dynamic_schema_id)

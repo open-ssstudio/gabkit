@@ -466,6 +466,7 @@ pub const Tree = struct {
         const total = t.nodes.len + additional * width;
         try t.layout_dirty.ensureTotalCapacity(t.a, total);
         try t.paint_dirty.ensureTotalCapacity(t.a, total);
+        if (t.tweens.len != 0) try t.reserveTransitions(transition.capacity(total));
         if (total > t.pending_capacity) {
             const pending = try t.a.realloc(t.pending_index.ptr[0..t.pending_capacity], total);
             t.pending_index = pending[0..t.nodes.len];
@@ -952,7 +953,11 @@ pub const Tree = struct {
             try validateProperties(p, textureBounds(t.model, t.runtime_textures.items, id_texture));
         }
         if (!publish) return;
-        for (t.state_writes.items) |write| t.cancelTween(t.publicId(write.id), write.prop);
+        for (t.state_writes.items) |write| {
+            const written = t.publicId(write.id);
+            t.cancelTween(written, write.prop);
+            if (write.prop == .layout) t.cancelTween(written, .gap);
+        }
         const tween = for (selections) |selection| {
             if (findTransition(t.model, t.nodes[id].state_doc, selection)) |declared| break if (declared.instant()) null else declared;
         } else null;
@@ -967,11 +972,15 @@ pub const Tree = struct {
         const old = t.nodes[target].p;
         const id = t.publicId(target);
         var now = new;
+        var started: [schema.property_count]schema.Property = undefined;
+        var started_len: usize = 0;
         for (std.enums.values(schema.Property)) |prop| {
             if (prop == .state) continue;
             const to = schema.property(new, prop) orelse continue;
             const from = schema.property(old, prop) orelse continue;
             if (schema.equal(from, to)) continue;
+            // At most one slot per node and property, whether or not a new one starts.
+            t.cancelTween(id, prop);
             const tween: ?transition.Slot = if (prop == .visible)
                 (if (from.boolean and !to.boolean) .{
                     .node = id,
@@ -994,9 +1003,30 @@ pub const Tree = struct {
             if (tw.shape == .color) t.nodes[target].owned_strings[2].ensureTotalCapacity(t.a, 7) catch continue;
             t.tweens[t.tween_len] = tw;
             t.tween_len += 1;
+            started[started_len] = prop;
+            started_len += 1;
             _ = assign(&now, prop, from);
         }
+        if (started_len != 0) {
+            // Old values for the tweened properties beside new ones for the rest can break a cross-property bound,
+            // such as min above max or a border wider than a smaller texture. Then the whole state applies now.
+            const texture = textureId(t.model, t.runtime_textures.items, now);
+            validateProperties(now, textureBounds(t.model, t.runtime_textures.items, texture)) catch {
+                for (started[0..started_len]) |prop| t.cancelTween(id, prop);
+                now = new;
+            };
+        }
         t.commit(target, old, now);
+    }
+
+    /// Grow the tween table to at least `count` slots. Call it during setup for many runtime items or a big screen;
+    /// `reserve` already does so for the items it reserves.
+    pub fn reserveTransitions(t: *Tree, count: usize) Error!void {
+        if (count <= t.tweens.len) return;
+        const grown = try t.a.alloc(transition.Slot, count);
+        @memcpy(grown[0..t.tween_len], t.tweens[0..t.tween_len]);
+        if (t.tweens.len != 0) t.a.free(t.tweens);
+        t.tweens = grown;
     }
 
     fn cancelTween(t: *Tree, node: Id, prop: schema.Property) void {
@@ -1030,6 +1060,8 @@ pub const Tree = struct {
     /// Allocation-free. A blend a property rejects, such as a negative size from an overshooting ease, is skipped
     /// until the next step; the target itself was validated when the state was selected.
     pub fn stepTransitions(t: *Tree, dt: f32) TransitionStep {
+        // Infinity runs everything to its end; zero, negative and NaN steps do nothing.
+        if (dt == std.math.inf(f32)) return .{ .running = 0, .finished = t.finishTransitions(null) };
         if (!(dt > 0) or !std.math.isFinite(dt)) return .{ .running = t.tween_len, .finished = 0 };
         var keep: usize = 0;
         var finished: usize = 0;
@@ -1068,8 +1100,10 @@ pub const Tree = struct {
     }
 
     /// Jump the tweens on `root` and its descendants, or all of them when `root` is null, to their targets.
-    pub fn finishTransitions(t: *Tree, root: ?Id) void {
-        const top = if (root) |id| (t.slot(id) orelse return) else null;
+    /// Returns how many tweens finished.
+    pub fn finishTransitions(t: *Tree, root: ?Id) usize {
+        const top = if (root) |id| (t.slot(id) orelse return 0) else null;
+        const before = t.tween_len;
         var keep: usize = 0;
         for (0..t.tween_len) |i| {
             const tw = t.tweens[i];
@@ -1084,6 +1118,7 @@ pub const Tree = struct {
             }
         }
         t.tween_len = keep;
+        return before - keep;
     }
 
     fn within(t: *const Tree, index: Index, root: Index) bool {
