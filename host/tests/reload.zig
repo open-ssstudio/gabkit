@@ -42,7 +42,7 @@ pub fn main(init: std.process.Init) !void {
     });
     errdefer child.kill(io);
 
-    // The first shot exists once the game started, loaded the sources, and tapped twice: edit now.
+    // The first shot exists once the game started, loaded the sources, and tapped twice (it is the ready marker): edit now.
     const before = try std.fmt.allocPrint(a, "{s}/before.png", .{out});
     var waited: u32 = 0;
     while (true) : (waited += 1) {
@@ -55,6 +55,15 @@ pub fn main(init: std.process.Init) !void {
     const edited = try std.mem.concat(a, u8, &.{ original[0..at], "\"Reloaded\"", original[at + marker.len ..] });
     try cwd.writeFile(io, .{ .sub_path = source_path, .data = edited });
 
+    // The script waits on the new text for far longer than this deadline, so the wall clock decides, not the frame
+    // count: no reload within 60 s kills the child and fails the test.
+    const after = try std.fmt.allocPrint(a, "{s}/after.png", .{out});
+    waited = 0;
+    while (true) : (waited += 1) {
+        if (cwd.statFile(io, after, .{})) |_| break else |_| {}
+        if (waited > 1200) return error.NoReload;
+        try io.sleep(.fromMilliseconds(50), .awake);
+    }
     const term = try child.wait(io);
     if (!std.meta.eql(term, std.process.Child.Term{ .exited = 0 })) {
         std.debug.print("reload example ended with {any}\n", .{term});

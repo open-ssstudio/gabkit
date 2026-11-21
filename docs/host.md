@@ -351,20 +351,23 @@ the recorder round trip.
 ## UI hot reload
 
 `host.ui_reload` is the SDL glue for `ui.HotReload` ([ui-stack.md](ui-stack.md#hot-reload) has the contract). It exists
-for desktop development: the host option `-Dui_hot_reload` defaults to on for Debug and off otherwise, and naming
+for desktop development: the host option `-Dui-hot-reload` defaults to on for Debug and off otherwise, and naming
 `host.ui_reload.Reload` in a build without it is a compile error, so guard a game's use with
 `if (comptime host.ui_reload.enabled)` and load the embedded `.uib` otherwise.
 
 ```zig
 var reload = try host.ui_reload.Reload.init(gpa, io, .{ .dir = "ui" });          // bakes the sources now
-var screen = try reload.project().create(gpa, "Main", options);
-try reload.addScreen(ctx, null, &screen, "Main", options, rebind, game);         // reloader and agent control
+try reload.createScreen(ctx, gpa, null, &screen, "Main", options, rebind, game); // create + reloader + agent control
 // in tick(dt):  _ = reload.tick(dt);   // looks at the files about once a second
 // rebind(userdata, screen, report): reserve capacities, re-add runtime items, re-register textures, push dynamic data
 ```
 
-`addScreen` registers the screen with the reloader and with `ctx.agent.addScreen`; a reload swaps the `Screen` in place,
-so the agent keeps the same pointer and no re-registration is needed. `diagnostic()` is the text of the last failed
+`createScreen` creates the screen from the current project and registers it with the reloader and with
+`ctx.agent.addScreen` (`addScreen` registers one made by hand; every screen created from `project()` must be
+registered, or a swap leaves it borrowing the freed project). A reload swaps the `Screen` in place, so the agent keeps
+the same pointer and no re-registration is needed. The callback gets `report.structure_changed` when node paths
+shifted (rebuild cached ids and bound controls), `textures_changed`, `texture_table_changed` and `fonts_changed`; the
+latter two asset flags also arrive without a swap (`Outcome.assets_changed`). `diagnostic()` is the text of the last failed
 reload for an overlay (the example tints the background). The reference is `example/reload.zig`, a screen loaded from
 `example/ui/Reload.ui.zon`; `zig build test-reload` copies the sources to a scratch directory, runs the example
 headless with `example/scripts/reload.zon`, edits the copy once the first shot exists, and checks the script saw the new

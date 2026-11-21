@@ -126,53 +126,76 @@ In desktop development builds, editing a `.ui.zon` source, the palette, the font
 the running game's screens within about a second and keeps UI state where it can. `ui.HotReload`
 (`ui/src/reload.zig`) does it; hosts reach it through `host.ui_reload` ([host.md](host.md#ui-hot-reload)). Nothing in
 the runtime references it, so a build that never names it does not contain it; the host gates it behind
-`-Dui_hot_reload` (default on for Debug only).
+`-Dui-hot-reload` (default on for Debug only).
 
 - **Load from the sources.** `HotReload.init(gpa, io, .{ .dir = "ui" }, &diagnostics)` bakes the directory in-process
-  with the same code as `ui-bake` (no verify pass), so the running project always matches the disk. Create screens from
-  `reload.project()` instead of the embedded blob and register each with
-  `reload.add(&screen, "DocName", create_options, callback, userdata)` right after creating it: only registered
-  screens remember their state selections (an opt-in flag, `Tree.remember`, so other screens never allocate for
-  it). The screen's address must stay stable.
+  with the same code as `ui-bake` (no verify pass), so the running project always matches the disk. Create screens with
+  `reload.create(allocator, &screen, "DocName", create_options, callback, userdata)`, which creates one from the
+  current project and registers it. A screen made by hand with `reload.project().create` must be registered with
+  `reload.add(&screen, ...)` right after: **every screen created from `project()` must be registered**, because a
+  swap frees the old project and an unregistered screen would be left borrowing freed memory (Debug builds assert that
+  a registered screen belongs to the current project; they cannot see an unregistered one). Only registered screens
+  remember their state selections (an opt-in flag, `Tree.remember`, so other screens never allocate for it). The
+  screen's address must stay stable.
   `Options` also takes `.palette`, `.font_map`, `.rich_names` (as `ui-bake --palette/--fonts/--rich-names`),
   `.bindings` (below) and `.poll_interval` (seconds, default 1).
 - **Watch.** `update(dt)` once per frame adds `dt` and, once per `poll_interval`, stats every input of the last bake:
   each `.ui.zon`, the directory of each (so a new or removed file is noticed), the palette, the font map and each
   texture file the model references, comparing mtime and size. No threads; the poll allocates nothing while nothing
   changed. `check()` looks now. The result is `Outcome`: `.idle`, `.unchanged` (a file was touched but the baked blob
-  is byte-identical, nothing is swapped), `.reloaded` or `.failed`.
+  is byte-identical and no texture or font map moved: nothing happens), `.assets_changed` (the blob is identical but a
+  texture file or the font map changed: nothing is swapped, but the report is published and the callbacks run, so a
+  same-size texture repaint reaches the game), `.reloaded` or `.failed`. The stamps of known files are taken before
+  the bake. A file first referenced by the bake is stamped after it, and left unknown (so the next poll looks again)
+  if its time is newer than the bake start; an edit within a few milliseconds of that boundary can still go unseen
+  until the next save.
 - **Errors keep the old UI.** A bake or swap error (a parse error, an unresolved reference, a text style the engine
   does not have, a screen whose document disappeared) leaves the running project and screens untouched, logs the
   diagnostic once under `ui_reload`, and keeps it in `reload.diagnostic()` (null again after the next good reload) so
   a game can draw an overlay. The next retry is the next change to any input. A text style missing from the engine is
   an error because the engine's styles are fixed at start-up: rebuild the game and its font catalog.
-- **Swap.** Every registered screen is recreated from the new project; if any cannot be, none is swapped. Then each
-  old screen is deinitialised and `screen.*` is replaced in place, so the agent control's `addScreen` pointer stays
-  valid. The old project is freed after the swap: never keep `reload.project().model` slices across a reload.
+- **Swap.** Every registered screen is recreated from the new project; if any cannot be, none is swapped. Running
+  transitions of the old screens are finished first, so a mid-flight value is not carried. Then each old screen is
+  deinitialised and `screen.*` is replaced in place, so the agent control's `addScreen` pointer stays valid. The old
+  project is freed after the swap: never keep `reload.project().model` slices across a reload. The view carries over,
+  except that a reference equal to the old document's canvas follows the new document's canvas (an explicit
+  `setCanvas` reference stays).
 - **What survives** (matched by node path from the document root; a node that no longer exists is counted in
   `Report.dropped`): the state selected per node and category through `setState` (replayed in last-write order),
-  every property written through `set` or `setRich` (text, visibility, alpha, offsets, tint and so on;
-  the source value no longer applies to that property on that node), `setTextArgs` arguments, `setPaintTransform`,
+  every property written through `set` or `setRich` (text, visibility, alpha, offsets, tint and so on; the source value
+  no longer applies to that property on that node), `setTextArgs` arguments, `setPaintTransform`,
   `setPositionOffset`, and the screen's view (canvas, zoom, scaler, safe area, DPI) and locale. Transitions started
-  by the replay finish at once.
+  by the replay finish at once. The carried value is the node's current one, so a property a later state selection
+  overwrote carries that state's value (the replayed selection gives the same result); a `text` the sources or a state
+  put there, such as a localized template with its key, is not carried and stays the new source's. A node that showed a
+  texture set at runtime (`setTexture` with a `registerTexture` name, or any name absent from the new model) keeps
+  the source's texture and counts in `dropped`: call `setTexture` again in the callback.
 - **What does not, so re-do it in the callback:** runtime items (`addItem`, counted in `Report.items_dropped`), the
   `reserve*` capacities and `reserveTransitions`, runtime textures (`registerTexture`) and nodes pointing at them,
-  `setDynamicPaint`, tweens in flight, and any node id the game cached (ids are the same for authored nodes, but look
-  them up again by path when the structure may have changed). The callback is
-  `fn (userdata, screen: *Screen, report: *const Report) anyerror!void`, run per screen after the swap.
+  `setDynamicPaint`, tweens in flight, and any node id the game cached. When `report.structure_changed` is set (a node
+  was added, removed, renamed or moved in this screen: computed per screen from the node paths, with or without
+  `Options.bindings`) the ordinals shifted: ids from `find`, generated `Nodes`/`TypedNode` values and
+  `gk_ui_controls.TextInput` bound to the old tree address the wrong nodes, so rebuild them by path in the callback.
+  The callback is `fn (userdata, screen: *Screen, report: *const Report) anyerror!void`, run per screen after the
+  swap and after an `.assets_changed` outcome.
 - **Report.** `generation`, `bake_ns` and `swap_ns` (measurement only), `carried`, `dropped`, `items_dropped`,
-  `structure_changed`, `bindings_stale`, `fonts_changed` (the font map changed: restart, the text engine keeps its
-  styles) and `textures_changed` (a texture file changed: reload it on the GPU; sizes read by the bake are already new).
+  `structure_changed` (above; per screen in the callback's copy), `bindings_stale`, `fonts_changed` (the font map
+  changed: restart, the text engine keeps its styles), `textures_changed` (a texture file changed: reload it on the GPU;
+  sizes read by the bake are already new) and `texture_table_changed` (a texture was added, removed or reordered, so
+  baked `TextureId`s shifted: remap `Frame.ui_textures` and any renderer or GPU cache keyed by them, and runtime texture
+  ids, which are the table length plus a slot).
 - **Typed bindings.** `ui-bake --emit-zig` also emits `structure_hash`, a hash of exactly what the typed code depends
   on (document and node ordinals, per-node setters, state enums). Pass the generated
   `.bindings = .{ .content_hash = b.content_hash, .structure_hash = b.structure_hash }`. While the structure hash
   matches, the project and every reloaded screen carry the compiled `content_hash`, so `nodes(&screen)` keeps working
-  through text, size and colour edits. When a node is added, removed or renamed, a setter appears or disappears, or a
-  state enum changes, the reload still shows the new layout (use path-based handles), `Report.bindings_stale` and
-  `reload.bindings_stale` are set, and the log says "structure changed: rebuild needed for typed bindings".
+  through text, size and colour edits (the hash is taken from the decoded model, as the runtime sees it). When a node is
+  added, removed or renamed, a setter appears or disappears, or a state enum changes, the reload still shows the new
+  layout (use path-based handles), `Report.bindings_stale` and `reload.bindings_stale` are set, and the log says
+  "structure changed: rebuild needed for typed bindings".
 - **Cost.** `ui-reload-check <dir> [--palette p.json] [--runs N] [--bindings]` bakes the directory as a reload does
   and prints the median and worst time. resss02's kit (30 documents, 245 nodes, 65 KB blob) takes about 28 ms in a
-  Debug build, about 50 ms with the structure hash for typed bindings. Recreating and carrying one small screen
+  Debug build, about 50 ms with the structure hash for typed bindings (`--bindings` measures with the project's real
+  structure hash). Recreating and carrying one small screen
   (`host/example`, one document) took about 30 us after a 0.4 ms bake, also in Debug.
 - **For agents.** Edit the `.ui.zon`, wait about two seconds (the poll interval plus the bake), then check: a
   `--gk-script` step that `expect`s the new text or node, or `gk-ctl shot` and compare. If a screen did not change,

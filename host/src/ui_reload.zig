@@ -1,7 +1,7 @@
 //! UI hot reload glue for SDL hosts (docs/host.md "UI hot reload"). A thin layer over `ui.HotReload`: it registers a
 //! screen with both the reloader and the agent control, and ticks the reloader once per frame.
 //!
-//! Compiled in only when the host is built with `-Dui_hot_reload` (default on for Debug, off otherwise). Guard the use
+//! Compiled in only when the host is built with `-Dui-hot-reload` (default on for Debug, off otherwise). Guard the use
 //! with `if (comptime host.ui_reload.enabled)`; naming `Reload` in a build without the option is a compile error.
 const std = @import("std");
 const host = @import("../root.zig");
@@ -14,7 +14,7 @@ pub const Report = ui.reload.Report;
 pub const Callback = ui.reload.Callback;
 pub const Outcome = ui.reload.Outcome;
 
-pub const Reload = if (enabled) Impl else @compileError("UI hot reload is disabled; build the host with -Dui_hot_reload=true (the default for Debug)");
+pub const Reload = if (enabled) Impl else @compileError("UI hot reload is disabled; build the host with -Dui-hot-reload=true (the default for Debug)");
 
 const Impl = struct {
     inner: ui.HotReload,
@@ -41,11 +41,22 @@ const Impl = struct {
         return r.inner.diagnostic();
     }
 
-    /// Registers `screen` (document `doc`, created with `options`) with the reloader, and with the agent control as
+    /// Registers a screen made by hand from `project()` (document `doc`, created with `options`) with the reloader, and with the agent control as
     /// `agent_name`. A reload swaps `screen.*` in place, so the agent keeps addressing the same pointer.
     pub fn addScreen(r: *Impl, ctx: *host.app.Context, agent_name: ?[]const u8, screen: *ui.Screen, doc: []const u8, options: ui.host.Options, callback: ?Callback, userdata: ?*anyopaque) !void {
         try r.inner.add(screen, doc, options, callback, userdata);
         errdefer r.inner.remove(screen);
+        try ctx.agent.addScreen(agent_name, screen);
+    }
+
+    /// Creates `screen` from the current project and registers it with the reloader and the agent control in one step, so
+    /// no screen can outlive a swap unregistered. Prefer it to `project().create` plus `addScreen`.
+    pub fn createScreen(r: *Impl, ctx: *host.app.Context, a: std.mem.Allocator, agent_name: ?[]const u8, screen: *ui.Screen, doc: []const u8, options: ui.host.Options, callback: ?Callback, userdata: ?*anyopaque) !void {
+        try r.inner.create(a, screen, doc, options, callback, userdata);
+        errdefer {
+            r.inner.remove(screen);
+            screen.deinit();
+        }
         try ctx.agent.addScreen(agent_name, screen);
     }
 

@@ -40,11 +40,13 @@ const Game = struct {
         game.reload = try .init(a, process_io, .{ .dir = dir });
         errdefer game.reload.deinit();
         const options: ui.host.Options = .{ .pixels = ctx.metrics.pixels, .engine = game.engine.apiEngine() };
-        game.screen = try game.reload.project().create(a, "Reload", options);
-        errdefer game.screen.deinit();
+        try game.reload.createScreen(ctx, a, null, &game.screen, "Reload", options, rebind, game);
+        errdefer {
+            game.reload.removeScreen(ctx, &game.screen);
+            game.screen.deinit();
+        }
         game.counter = 0;
         try game.bind(&game.screen);
-        try game.reload.addScreen(ctx, null, &game.screen, "Reload", options, rebind, game);
     }
 
     /// Setup that does not survive a swap: capacities. Called at start and after every reload.

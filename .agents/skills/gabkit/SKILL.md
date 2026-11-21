@@ -103,7 +103,7 @@ vendor or fork GabKit code into a game.
   translated strings are validated against the source string's tags at bake and localization import.
 - **Text input** is `gk_ui_controls.TextInput` (editing model, IME preedit, caret blink, password mask) bound to authored
   text, caret and highlight nodes; the host forwards key, text and editing events and places the IME with `caretRect`.
-- **Hot reload** (Debug only, `-Dui_hot_reload`): load screens from the `.ui.zon` sources with `host.ui_reload.Reload`, edit,
+- **Hot reload** (Debug only, `-Dui-hot-reload`): load screens from the `.ui.zon` sources with `host.ui_reload.Reload`, edit,
   wait ~2 s, then `expect` or shoot the result; a failed bake keeps the old screen and logs `ui_reload:`. Re-do `reserve*`,
   runtime items and textures in the reload callback. Recipe: `docs/host.md` "UI hot reload"; contract: `docs/ui-stack.md`.
 - Motion: declare `.transitions` per state category in `.ui.zon` and call `Screen.step(dt_seconds)` each tick; game motion

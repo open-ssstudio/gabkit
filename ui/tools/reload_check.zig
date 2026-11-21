@@ -40,9 +40,15 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
     var nodes: usize = 0;
     var documents: usize = 0;
     var bytes: usize = 0;
+    // The structure hash the compiled bindings would carry, so a run with --bindings measures a matching project.
+    const structure: u64 = if (typed) blk: {
+        var probe = ui.HotReload.init(init.gpa, init.io, .{ .dir = args[0], .palette = palette }, err) catch return 1;
+        defer probe.deinit();
+        break :blk try ui.bindings.structureHash(init.gpa, probe.project().model);
+    } else 0;
     for (times) |*time| {
         const start = Io.Timestamp.now(init.io, .awake);
-        var hot = ui.HotReload.init(init.gpa, init.io, .{ .dir = args[0], .palette = palette, .bindings = if (typed) .{ .content_hash = 0, .structure_hash = 0 } else null }, err) catch return 1;
+        var hot = ui.HotReload.init(init.gpa, init.io, .{ .dir = args[0], .palette = palette, .bindings = if (typed) .{ .content_hash = 0, .structure_hash = structure } else null }, err) catch return 1;
         time.* = @intCast(start.durationTo(Io.Timestamp.now(init.io, .awake)).toNanoseconds());
         nodes = hot.project().model.nodes.len;
         documents = hot.project().model.documents.len;

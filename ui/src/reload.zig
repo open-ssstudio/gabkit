@@ -4,7 +4,7 @@
 //! directories, palette, font map, referenced textures) by mtime and size, and on a change rebakes and swaps every
 //! registered `Screen` in place, carrying over what can be matched by node path. A failed bake keeps the running
 //! project and reports once. Nothing here is referenced by the runtime: a build that never names `HotReload` does not
-//! compile it, and the host gates the helper behind its `ui_hot_reload` option.
+//! compile it, and the host gates the helper behind its `-Dui-hot-reload` option.
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -36,7 +36,7 @@ pub const Options = struct {
 };
 
 pub const Report = struct {
-    /// Counts up from 1 with each swap.
+    /// Counts up from 1 with each published report (a swap or an asset change).
     generation: u32 = 0,
     bake_ns: u64 = 0,
     swap_ns: u64 = 0,
@@ -46,25 +46,38 @@ pub const Report = struct {
     dropped: u32 = 0,
     /// Runtime items (`addItem`) are not carried: re-add them in the callback.
     items_dropped: u32 = 0,
-    /// The generated bindings would differ: node ordinals, setters or state enums changed.
+    /// This screen's node paths changed (a node was added, removed, renamed or moved), so node ordinals shifted: cached
+    /// `find` ids, generated `Nodes`/`TypedNode` values and `gk_ui_controls.TextInput` bound to this screen are stale and
+    /// must be rebuilt in the callback. Set per screen in the callback's copy; the `HotReload.report` field is true when
+    /// any screen changed. Computed with or without `Options.bindings`.
     structure_changed: bool = false,
     /// Typed bindings compiled into the game no longer match: rebuild. Path-based handles keep working.
     bindings_stale: bool = false,
     /// The font map changed: styles the text engine already has are not rebuilt, restart to apply it.
     fonts_changed: bool = false,
-    /// A referenced texture file changed: reload it on the GPU. Sizes read by the bake are already new.
+    /// A referenced texture file changed: reload it on the GPU. Sizes read by the bake are already new. Reported even when
+    /// the baked blob is identical (`Outcome.assets_changed`).
     textures_changed: bool = false,
+    /// The baked texture table changed (a texture was added, removed or reordered), so draw `TextureId`s shifted: remap
+    /// `Frame.ui_textures` and any renderer or GPU cache keyed by them, and runtime texture ids (`len + slot`).
+    texture_table_changed: bool = false,
 };
 
-/// Called after the screen was swapped and its state carried over. Re-bind node ids, re-apply `reserve*` capacities,
-/// runtime items, runtime textures and `setDynamicPaint`, and push dynamic data. The old tree is gone.
+/// Called after the screen was swapped and its state carried over, and after an asset-only change (then the screen is
+/// untouched and `report.carried` is 0). Re-bind node ids when `report.structure_changed`, re-apply `reserve*`
+/// capacities, runtime items, runtime textures (and `setTexture` of nodes that showed one) and `setDynamicPaint`, and
+/// push dynamic data. The old tree is gone.
 pub const Callback = *const fn (userdata: ?*anyopaque, screen: *host.Screen, report: *const Report) anyerror!void;
 
 pub const Outcome = enum {
     /// Nothing to do this call.
     idle,
-    /// Inputs were touched but the baked blob is identical.
+    /// Inputs were touched but nothing observable changed: the baked blob is identical and no texture or font map moved.
     unchanged,
+    /// The baked blob is identical but a texture file or the font map changed. No screen is swapped; the report is
+    /// published and the callbacks run so the game can reload GPU textures (`textures_changed`) or learn the engine is
+    /// stale (`fonts_changed`).
+    assets_changed,
     reloaded,
     /// The bake or the swap failed; the old project keeps running. `diagnostic` has the text.
     failed,
@@ -90,12 +103,16 @@ const Entry = struct {
     options: host.Options,
     callback: ?Callback,
     userdata: ?*anyopaque,
+    /// Set by the last swap, read by the callback.
+    structure_changed: bool = false,
 };
 
 const Baked = struct {
     gen: Generation,
     watch: []Watched,
     structure: u64,
+    /// Wall clock at the start of the bake, to tell a file edited during it from one that was not.
+    started: i96,
     /// `gen` and `watch` moved to the HotReload.
     taken: bool = false,
 
@@ -171,9 +188,18 @@ pub const HotReload = struct {
         h.* = undefined;
     }
 
-    /// The current project. Create screens from it; do not keep its model past the next swap.
+    /// The current project. Every screen created from it must be registered with `add` (or made with `create`): a swap
+    /// frees the old project, so an unregistered screen is left borrowing freed memory. Do not keep its model past the
+    /// next swap.
     pub fn project(h: *const HotReload) *const host.Project {
         return &h.gen.project;
+    }
+
+    /// Creates `screen` from the current project and registers it, so it cannot be forgotten.
+    pub fn create(h: *HotReload, a: Allocator, screen: *host.Screen, name: []const u8, options: host.Options, callback: ?Callback, userdata: ?*anyopaque) !void {
+        screen.* = try h.gen.project.create(a, name, options);
+        errdefer screen.deinit();
+        try h.add(screen, name, options, callback, userdata);
     }
 
     /// Text of the last failed attempt, or null when the running project is the latest successful bake. Shown once in the
@@ -183,7 +209,8 @@ pub const HotReload = struct {
     }
 
     /// Registers a screen created from `project()` as document `name` with `options`. The address must stay stable.
-    /// Register right after creating it: state selections made before are not remembered.
+    /// Register right after creating it: state selections made before are not remembered. Registering a screen from
+    /// another project is a bug (asserted in Debug builds at the next swap).
     /// A swap replaces `screen.*` in place, so pointers held elsewhere (the agent's screen list) stay valid.
     pub fn add(h: *HotReload, screen: *host.Screen, name: []const u8, options: host.Options, callback: ?Callback, userdata: ?*anyopaque) Allocator.Error!void {
         const owned = try h.gpa.dupe(u8, name);
@@ -247,32 +274,46 @@ pub const HotReload = struct {
         defer baked.deinit(h.gpa);
         try h.checkStyles(baked.gen.project.model, msg);
         const baked_at = Io.Timestamp.now(h.io, clock);
-        if (std.mem.eql(u8, baked.gen.bytes, h.gen.bytes)) {
-            h.replaceWatch(&baked);
-            h.clearError();
-            return .unchanged;
-        }
-        const structure_changed = h.compiled != null and baked.structure != h.structure;
         var report: Report = .{
             .generation = h.report.generation +% 1,
             .bake_ns = @intCast(start.durationTo(baked_at).toNanoseconds()),
-            .structure_changed = structure_changed,
             .fonts_changed = fonts_changed,
             .textures_changed = textures_changed,
         };
+        if (std.mem.eql(u8, baked.gen.bytes, h.gen.bytes)) {
+            h.replaceWatch(&baked);
+            h.clearError();
+            if (!fonts_changed and !textures_changed) return .unchanged;
+            for (h.entries.items) |*e| e.structure_changed = false;
+            h.publish(report);
+            return .assets_changed;
+        }
         report.bindings_stale = if (h.compiled) |c| baked.structure != c.structure_hash else false;
+        report.texture_table_changed = !sameTextures(h.gen.project.model.textures, baked.gen.project.model.textures);
         try h.swap(&baked, &report, msg);
         report.swap_ns = @intCast(baked_at.durationTo(Io.Timestamp.now(h.io, clock)).toNanoseconds());
         h.adopt(&baked);
         h.clearError();
-        h.report = report;
         h.bindings_stale = report.bindings_stale;
         if (report.bindings_stale) log.warn("{s}: structure changed: rebuild needed for typed bindings", .{h.dir});
-        if (fonts_changed) log.warn("{s}: font map changed: restart to apply it to the text engine", .{h.dir});
-        for (h.entries.items) |e| if (e.callback) |callback| callback(e.userdata, e.screen, &h.report) catch |err| {
-            log.warn("{s}: reload callback for '{s}' failed: {s}", .{ h.dir, e.name, @errorName(err) });
-        };
+        h.publish(report);
         return .reloaded;
+    }
+
+    /// Stores the report and runs the callbacks, each with its own screen's `structure_changed`.
+    fn publish(h: *HotReload, report: Report) void {
+        h.report = report;
+        h.report.structure_changed = false;
+        for (h.entries.items) |e| h.report.structure_changed = h.report.structure_changed or e.structure_changed;
+        if (report.fonts_changed) log.warn("{s}: font map changed: restart to apply it to the text engine", .{h.dir});
+        if (report.texture_table_changed) log.warn("{s}: texture table changed: remap texture ids and GPU caches", .{h.dir});
+        for (h.entries.items) |e| if (e.callback) |callback| {
+            var mine = h.report;
+            mine.structure_changed = e.structure_changed;
+            callback(e.userdata, e.screen, &mine) catch |err| {
+                log.warn("{s}: reload callback for '{s}' failed: {s}", .{ h.dir, e.name, @errorName(err) });
+            };
+        };
     }
 
     fn clearError(h: *HotReload) void {
@@ -296,13 +337,22 @@ pub const HotReload = struct {
         b.taken = true;
     }
 
-    /// Stamps of paths watched before carry over (`check` already refreshed them); new paths are stamped now.
+    /// Stamps of paths watched before carry over: `check` took them before the bake. A new path can only be stamped after
+    /// it, so a stamp newer than the bake start is left unknown and the next poll looks again. This narrows the window
+    /// in which an edit goes unseen; it does not close it, because file times lag the clock by a few milliseconds.
     fn replaceWatch(h: *HotReload, b: *Baked) void {
         for (b.watch) |*w| {
             const known = for (h.watch) |old| {
-                if (std.mem.eql(u8, old.path, w.path)) break old.stamp;
+                if (std.mem.eql(u8, old.path, w.path)) break old;
             } else null;
-            w.stamp = if (known) |stamp| stamp else stat(h.io, w.path);
+            if (known) |old| {
+                w.stamp = old.stamp;
+            } else {
+                w.stamp = stat(h.io, w.path);
+                if (w.stamp) |stamp| if (stamp.mtime > b.started) {
+                    w.stamp = null;
+                };
+            }
         }
         freeWatch(h.gpa, h.watch);
         h.watch = b.watch;
@@ -313,6 +363,7 @@ pub const HotReload = struct {
     fn bakeSource(h: *HotReload, msg: *Io.Writer) !Baked {
         const gpa = h.gpa;
         const cwd = Io.Dir.cwd();
+        const started = Io.Timestamp.now(h.io, .real).nanoseconds;
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
         var diag: zon.Diagnostics = .{ .arena = arena.allocator() };
@@ -354,12 +405,12 @@ pub const HotReload = struct {
             return error.Failed;
         };
         errdefer loaded.deinit();
-        const structure: u64 = if (h.compiled != null) try bindings.structureHash(gpa, model) else 0;
+        const structure: u64 = if (h.compiled != null) try bindings.structureHash(gpa, loaded.model) else 0;
         if (h.compiled) |c| if (structure == c.structure_hash) {
             loaded.content_hash = c.content_hash;
         };
         const watch = try h.watchList(inputs, model);
-        return .{ .gen = .{ .bytes = bytes, .project = loaded }, .watch = watch, .structure = structure };
+        return .{ .gen = .{ .bytes = bytes, .project = loaded }, .watch = watch, .structure = structure, .started = started };
     }
 
     fn watchList(h: *HotReload, inputs: []const bake.Input, model: uib.Model) ![]Watched {
@@ -407,8 +458,9 @@ pub const HotReload = struct {
         errdefer for (news[0..made]) |*s| s.deinit();
         var scratch: std.ArrayList(u8) = .empty;
         defer scratch.deinit(gpa);
-        for (h.entries.items) |e| {
+        for (h.entries.items) |*e| {
             const old = e.screen;
+            std.debug.assert(old.runtime.model.documents.ptr == h.gen.project.model.documents.ptr);
             var s = baked.gen.project.create(old.runtime.a, e.name, e.options) catch |err| {
                 if (err == error.OutOfMemory) return err;
                 try msg.print("screen \"{s}\" cannot be created from the new sources: {s}\n", .{ e.name, @errorName(err) });
@@ -416,8 +468,14 @@ pub const HotReload = struct {
             };
             errdefer s.deinit();
             s.view = old.view;
+            // A reference equal to the old document default follows the new document canvas.
+            const old_default = old.runtime.document.canvas orelse old.view.pixels;
+            if (std.meta.eql(old.view.reference, old_default)) s.view.reference = s.runtime.document.canvas orelse old.view.pixels;
             s.runtime.remember = true;
+            // Written values are read from the old tree: settle tweens so a mid-flight value is not carried.
+            _ = old.runtime.finishTransitions(null);
             try carry(&old.runtime, &s.runtime, gpa, &scratch, report);
+            e.structure_changed = structureSignature(&old.runtime) != structureSignature(&s.runtime);
             news[made] = s;
             made += 1;
         }
@@ -455,12 +513,27 @@ fn carry(old: *const tree.Tree, new: *tree.Tree, gpa: Allocator, scratch: *std.A
             report.dropped += @popCount(n.written) + @intFromBool(paint) + @intFromBool(moved) + @intFromBool(args);
             continue;
         };
+        var skip_region = false;
         for (std.enums.values(schema.Property)) |prop| {
             if (n.written & (@as(u64, 1) << @intFromEnum(prop)) == 0) continue;
+            if (prop == .region and skip_region) {
+                report.dropped += 1;
+                continue;
+            }
             const value = schema.property(n.p, prop) orelse {
                 report.dropped += 1;
                 continue;
             };
+            // A runtime texture (or one the sources dropped) is not in the new model: writing its name would blank the
+            // node. The game re-calls `setTexture` in the callback.
+            if (prop == .tex and !modelHasTexture(new.model, value.string)) {
+                skip_region = true;
+                report.dropped += 1;
+                continue;
+            }
+            // A text the game wrote is a literal, a key or rich text from `setRich` (no key). Anything else was put there
+            // by the sources or a state, which the new tree already has.
+            if (prop == .text and !gameText(value.text)) continue;
             new.setCarried(id, prop, value) catch |err| {
                 if (err == error.OutOfMemory) return err;
                 report.dropped += 1;
@@ -492,6 +565,37 @@ fn carry(old: *const tree.Tree, new: *tree.Tree, gpa: Allocator, scratch: *std.A
     }
     _ = new.finishTransitions(null);
     if (old.language.len != 0 or old.localize != null) new.setLocale(old.language, old.localize);
+}
+
+fn modelHasTexture(model: uib.Model, name: []const u8) bool {
+    for (model.textures) |t| if (std.mem.eql(u8, t.path, name)) return true;
+    return false;
+}
+
+fn gameText(str: schema.String) bool {
+    return switch (str) {
+        .literal, .key => true,
+        .baked_rich => |b| b.key == null,
+        else => false,
+    };
+}
+
+fn sameTextures(a: []const uib.Texture, b: []const uib.Texture) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| if (!std.mem.eql(u8, x.path, y.path)) return false;
+    return true;
+}
+
+/// Parent and name of every authored node in order: equal signatures mean equal node ordinals and paths.
+fn structureSignature(t: *const tree.Tree) u64 {
+    var hasher = std.hash.Wyhash.init(0);
+    for (t.nodes[0..t.static_count]) |n| {
+        const parent: u32 = n.parent orelse std.math.maxInt(u32);
+        hasher.update(std.mem.asBytes(&parent));
+        hasher.update(n.p.name);
+        hasher.update("\x00");
+    }
+    return hasher.final();
 }
 
 /// Slash-joined names from below the root, the form `Tree.find` takes. Valid until the next call.
@@ -542,6 +646,8 @@ const text_api = @import("gk_ui_text_api");
 const Fixture = struct {
     tmp: testing.TmpDir,
     path: [:0]u8,
+    canvas: [2]u32 = .{ 200, 100 },
+    top: []const u8 = "",
 
     fn init() !Fixture {
         var tmp = testing.tmpDir(.{});
@@ -563,10 +669,11 @@ const Fixture = struct {
             \\.{{
             \\    .kind = .screen,
             \\    .name = "Main",
-            \\    .canvas = .{{ 200, 100 }},
+            \\    .canvas = .{{ {d}, {d} }},
             \\    .root = .{{
             \\        .name = "Root",
             \\        .children = .{{
+            \\            {s}
             \\            .{{ .name = "Title", .size = .{{ .w = 100, .h = 20 }}, .text = .{{ .style = "ui", .str = "{s}" }} }},
             \\            .{{ .name = "Panel", .offset = .{{ 0, 30 }}, .size = .{{ .w = {d}, .h = 50 }} }},
             \\            {s}
@@ -580,7 +687,7 @@ const Fixture = struct {
             \\    }},
             \\}}
             \\
-        , .{ title, w, extra });
+        , .{ f.canvas[0], f.canvas[1], f.top, title, w, extra });
         defer testing.allocator.free(source);
         try f.write("Main.ui.zon", source);
     }
@@ -812,7 +919,8 @@ test "adding a source file, editing a texture and the font map are all noticed" 
     try testing.expect(h.report.textures_changed and !h.report.fonts_changed);
 
     try f.write("fonts.zon", ".{ .families = .{}, .fallbacks = .{} }");
-    try testing.expectEqual(Outcome.unchanged, h.check());
+    try testing.expectEqual(Outcome.assets_changed, h.check());
+    try testing.expect(h.report.fonts_changed and !h.report.textures_changed);
 
     try f.write("Pop.ui.zon", ".{ .kind = .screen, .name = \"Pop\", .root = .{ .name = \"Root\" } }");
     try testing.expectEqual(Outcome.reloaded, h.check());
@@ -892,4 +1000,148 @@ test "the callback runs after the swap with the report" {
     try f.main("Later", 100, "");
     try testing.expectEqual(Outcome.reloaded, h.check());
     try testing.expectEqualStrings("Later", seen);
+}
+
+const Seen = struct {
+    calls: u32 = 0,
+    report: Report = .{},
+
+    fn run(userdata: ?*anyopaque, _: *host.Screen, report: *const Report) anyerror!void {
+        const self: *Seen = @ptrCast(@alignCast(userdata));
+        self.calls += 1;
+        self.report = report.*;
+    }
+};
+
+test "a texture or font map edit that bakes identically still reaches the callback" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.main("Hello", 100, ".{ .name = \"Pic\", .size = .{ .w = 8, .h = 8 }, .sprite = .{ .tex = \"pic.png\" } },");
+    const header = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x20\x00\x00\x00\x18";
+    try f.write("pic.png", header);
+    try f.write("fonts.zon", ".{ .families = .{} }");
+    const fonts_path = try std.fs.path.join(testing.allocator, &.{ f.path, "fonts.zon" });
+    defer testing.allocator.free(fonts_path);
+    var h = try f.open(testing.allocator, .{ .dir = "", .font_map = fonts_path });
+    defer h.deinit();
+    var fake: FakeEngine = .{ .known = &.{"ui"} };
+    const opts = fake.options();
+    var screen: host.Screen = undefined;
+    var seen: Seen = .{};
+    try h.create(testing.allocator, &screen, "Main", opts, Seen.run, &seen);
+    defer screen.deinit();
+    const identity = screen.runtime.identity;
+
+    // Same dimensions, different pixels: the header the bake reads is unchanged.
+    try f.write("pic.png", header ++ "pixels");
+    try testing.expectEqual(Outcome.assets_changed, h.check());
+    try testing.expectEqual(@as(u32, 1), seen.calls);
+    try testing.expect(seen.report.textures_changed and !seen.report.fonts_changed and !seen.report.texture_table_changed);
+    try testing.expectEqual(@as(u32, 1), seen.report.generation);
+    try testing.expectEqual(identity, screen.runtime.identity);
+
+    try f.write("fonts.zon", ".{ .families = .{}, .fallbacks = .{} }");
+    try testing.expectEqual(Outcome.assets_changed, h.check());
+    try testing.expectEqual(@as(u32, 2), seen.calls);
+    try testing.expect(seen.report.fonts_changed and !seen.report.textures_changed);
+    try testing.expectEqual(Outcome.idle, h.check());
+}
+
+test "a shifted texture table is reported, a text edit is not" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const header = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x20\x00\x00\x00\x18";
+    try f.write("a.png", header);
+    try f.write("b.png", header);
+    try f.main("Hello", 100, ".{ .name = \"A\", .size = .{ .w = 8, .h = 8 }, .sprite = .{ .tex = \"a.png\" } },");
+    var h = try f.open(testing.allocator, .{ .dir = "" });
+    defer h.deinit();
+    var fake: FakeEngine = .{ .known = &.{"ui"} };
+    var screen: host.Screen = undefined;
+    var seen: Seen = .{};
+    try h.create(testing.allocator, &screen, "Main", fake.options(), Seen.run, &seen);
+    defer screen.deinit();
+
+    try f.main("Hello again", 100, ".{ .name = \"A\", .size = .{ .w = 8, .h = 8 }, .sprite = .{ .tex = \"a.png\" } },");
+    try testing.expectEqual(Outcome.reloaded, h.check());
+    try testing.expect(!seen.report.texture_table_changed);
+
+    f.top = ".{ .name = \"B\", .size = .{ .w = 8, .h = 8 }, .sprite = .{ .tex = \"b.png\" } },";
+    try f.main("Hello again", 100, ".{ .name = \"A\", .size = .{ .w = 8, .h = 8 }, .sprite = .{ .tex = \"a.png\" } },");
+    try testing.expectEqual(Outcome.reloaded, h.check());
+    try testing.expect(seen.report.texture_table_changed);
+}
+
+test "a runtime texture is not carried as a name the new model lacks" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.write("pic.png", "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x20\x00\x00\x00\x18");
+    const pic = ".{ .name = \"Pic\", .size = .{ .w = 8, .h = 8 }, .sprite = .{ .tex = \"pic.png\" } },";
+    try f.main("Hello", 100, pic);
+    var h = try f.open(testing.allocator, .{ .dir = "" });
+    defer h.deinit();
+    var fake: FakeEngine = .{ .known = &.{"ui"} };
+    var screen: host.Screen = undefined;
+    try h.create(testing.allocator, &screen, "Main", fake.options(), null, null);
+    defer screen.deinit();
+    const rt = &screen.runtime;
+    const dynamic = try rt.registerTexture("dynamic", 8, 8, null);
+    try rt.setTexture(rt.find("Pic").?, dynamic);
+    try testing.expect(rt.readNode(rt.find("Pic").?).?.texture != null);
+
+    try f.main("Changed", 100, pic);
+    try testing.expectEqual(Outcome.reloaded, h.check());
+    const now = &screen.runtime;
+    const node = now.readNode(now.find("Pic").?).?;
+    try testing.expectEqualStrings("pic.png", node.p.sprite.?.tex);
+    try testing.expect(node.texture != null);
+    try testing.expectEqual(@as(u32, 1), h.report.dropped);
+}
+
+test "structure_changed is computed without bindings, per screen" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.main("Hello", 100, "");
+    var h = try f.open(testing.allocator, .{ .dir = "" });
+    defer h.deinit();
+    var fake: FakeEngine = .{ .known = &.{"ui"} };
+    var screen: host.Screen = undefined;
+    var seen: Seen = .{};
+    try h.create(testing.allocator, &screen, "Main", fake.options(), Seen.run, &seen);
+    defer screen.deinit();
+
+    try f.main("Edited", 120, "");
+    try testing.expectEqual(Outcome.reloaded, h.check());
+    try testing.expect(!seen.report.structure_changed and !h.report.structure_changed);
+
+    // A node above the others shifts every ordinal after it.
+    f.top = ".{ .name = \"Above\", .size = .{ .w = 5, .h = 5 } },";
+    try f.main("Edited", 120, "");
+    try testing.expectEqual(Outcome.reloaded, h.check());
+    try testing.expect(seen.report.structure_changed and h.report.structure_changed);
+    try testing.expect(!seen.report.bindings_stale);
+}
+
+test "a canvas edit moves the view reference, an explicit reference stays" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.main("Hello", 100, "");
+    var h = try f.open(testing.allocator, .{ .dir = "" });
+    defer h.deinit();
+    var fake: FakeEngine = .{ .known = &.{"ui"} };
+    var screen: host.Screen = undefined;
+    try h.create(testing.allocator, &screen, "Main", fake.options(), null, null);
+    defer screen.deinit();
+    try testing.expectEqual([2]f32{ 200, 100 }, screen.view.reference);
+
+    f.canvas = .{ 300, 150 };
+    try f.main("Hello", 100, "");
+    try testing.expectEqual(Outcome.reloaded, h.check());
+    try testing.expectEqual([2]f32{ 300, 150 }, screen.view.reference);
+
+    screen.setCanvas(.{ 200, 100 }, .{ 640, 480 });
+    f.canvas = .{ 320, 160 };
+    try f.main("Hello", 100, "");
+    try testing.expectEqual(Outcome.reloaded, h.check());
+    try testing.expectEqual([2]f32{ 640, 480 }, screen.view.reference);
 }

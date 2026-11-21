@@ -18,7 +18,7 @@ pub const efk = if (@import("host_options").effekseer)
 else
     @compileError("Effekseer is disabled; build the host with .effekseer = true (zig build -Deffekseer=true)");
 pub const particles = @import("src/particles.zig");
-/// Hot reload of `.ui.zon` sources while a game runs (docs/host.md "UI hot reload"); needs `-Dui_hot_reload`, on for Debug.
+/// Hot reload of `.ui.zon` sources while a game runs (docs/host.md "UI hot reload"); needs `-Dui-hot-reload`, on for Debug.
 pub const ui_reload = @import("src/ui_reload.zig");
 pub const image = @import("src/gpu/image.zig");
 pub const gpu = @import("src/gpu/drawer.zig");
