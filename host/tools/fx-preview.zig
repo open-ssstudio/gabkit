@@ -14,6 +14,10 @@ const anim = @import("gk_anim");
 const particles = @import("gk_particles");
 const common = @import("demo-common.zig");
 
+comptime {
+    if (host.particles.alpha_premultiplied != @backingInt(anim.Alpha.premultiplied)) @compileError("host.particles.alpha_premultiplied drifted from anim.Alpha");
+}
+
 const builtin_blob_file = @embedFile("fx-preview_blob");
 const builtin_blob: [builtin_blob_file.len:0]u8 align(4) = builtin_blob_file.*;
 const builtin_pages = [_][]const u8{@embedFile("fx-preview_page_0")};

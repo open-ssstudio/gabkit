@@ -10,14 +10,19 @@ pub const Scalar = value.Scalar;
 pub const ColorValue = value.ColorValue;
 
 pub const Space = enum { world, local };
-/// `alpha` and `additive` follow the sprite page's alpha mode in the host adapter; `premultiplied` forces
-/// premultiplied-over.
+/// `alpha` and `additive` follow the sprite page's alpha mode in the host adapter. `premultiplied` forces
+/// premultiplied-over regardless of the page: use it only with premultiplied art (the default sprite bake).
 pub const Blend = enum { alpha, premultiplied, additive };
 /// Draw order of one effect's particles: `oldest_first` draws the oldest first (youngest on top).
 pub const Sort = enum { none, oldest_first, youngest_first };
 
+/// Upper bounds `validate` enforces, so one step does bounded work: particles per second of `emission.rate`, and a
+/// burst's `count` and `count_max`.
+pub const max_rate = 100_000;
+pub const max_burst_count = 65_536;
+
 pub const Burst = struct {
-    /// Seconds after the effect's start delay.
+    /// Seconds after the effect's start delay. Must be below `duration`.
     time: f32 = 0,
     count: u32 = 1,
     /// When above `count`, the burst emits a random number in `count..count_max`.

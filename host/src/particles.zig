@@ -12,8 +12,18 @@ const host = @import("../root.zig");
 const gpu = host.gpu;
 const draw = host.ui.draw;
 
-/// `anim.Alpha.premultiplied` in a sprite set's page records.
-const alpha_premultiplied: u32 = 0;
+/// `anim.Alpha.premultiplied` in a sprite set's page records. The host does not import `gk_anim`, so tools that do
+/// (the preview) assert at compile time that this still equals the enum.
+pub const alpha_premultiplied: u32 = 0;
+
+var warned_region = false;
+
+/// An instance naming a region the set does not have is a bug in the effect or the wrong set; say so once.
+fn badRegion(region: u16, count: usize) void {
+    if (warned_region) return;
+    warned_region = true;
+    std.log.scoped(.particles).warn("particle instance names region {d} but the sprite set has {d}; drawing a solid square", .{ region, count });
+}
 
 /// Layer units to target pixels: pixel = origin + p * scale (the same contract as `gpu.SpriteLayer`).
 pub const View = struct {
@@ -22,7 +32,7 @@ pub const View = struct {
 };
 
 /// The host blend for an effect blend on a page of the given alpha mode. `alpha` and `additive` follow the page;
-/// `premultiplied` always means premultiplied-over.
+/// `premultiplied` always means premultiplied-over, so use it only with premultiplied art.
 pub fn hostBlend(blend: anytype, premultiplied_page: bool) gpu.Blend {
     return switch (blend) {
         .alpha => if (premultiplied_page) .premultiplied_alpha else .straight_alpha,
@@ -61,7 +71,9 @@ pub fn world(out: []gpu.World, instances: anytype, set: anytype, texture: gpu.Te
         const size = i.size * view.scale;
         const cx = view.origin[0] + i.x * view.scale;
         const cy = view.origin[1] + i.y * view.scale;
-        if (i.region == @TypeOf(i).no_region or i.region >= set.regions.len) {
+        const unknown = i.region != @TypeOf(i).no_region and i.region >= set.regions.len;
+        if (unknown) badRegion(i.region, set.regions.len);
+        if (i.region == @TypeOf(i).no_region or unknown) {
             const blend = hostBlend(i.blend, false);
             o.* = .{ .solid = .{
                 .dst = .{ .x = cx - size / 2, .y = cy - size / 2, .w = size, .h = size },
@@ -104,6 +116,7 @@ pub fn spriteInstances(out: []gpu.SpriteInstance, instances: anytype, set: anyty
     var n: usize = 0;
     for (list) |i| {
         if (n == out.len) break;
+        if (i.region != @TypeOf(i).no_region and i.region >= set.regions.len) badRegion(i.region, set.regions.len);
         if (i.region == @TypeOf(i).no_region or i.region >= set.regions.len or i.size <= 0) continue;
         const r = set.regions[i.region];
         const k = i.size / @as(f32, @floatFromInt(@max(r.source_w, r.source_h)));

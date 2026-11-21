@@ -3,7 +3,7 @@
 const std = @import("std");
 const particles = @import("gk_particles");
 
-const names = [_][]const u8{ "hit_spark", "coin_burst", "dust_puff", "heal_glow", "level_up" };
+const names = [_][]const u8{ "hit_spark", "coin_burst", "dust_puff", "heal_glow", "level_up", "stress" };
 
 test "examples import with the result type, validate, and parse identically at run time" {
     const compiled = [names.len]particles.Effect{
@@ -12,6 +12,7 @@ test "examples import with the result type, validate, and parse identically at r
         @import("dust_puff.zon"),
         @import("heal_glow.zon"),
         @import("level_up.zon"),
+        @import("stress.zon"),
     };
     comptime for (compiled, names) |fx, name| particles.validate(&fx, .{}) catch |e| @compileError(name ++ ": " ++ @errorName(e));
 

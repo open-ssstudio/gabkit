@@ -23,6 +23,8 @@ pub const Space = effect.Space;
 pub const Blend = effect.Blend;
 pub const Sort = effect.Sort;
 pub const max_sub_depth = effect.max_sub_depth;
+pub const max_rate = effect.max_rate;
+pub const max_burst_count = effect.max_burst_count;
 
 pub const Scalar = value.Scalar;
 pub const ColorValue = value.ColorValue;
@@ -47,6 +49,7 @@ pub const Loaded = loader.Loaded;
 pub const load = loader.load;
 pub const LoadError = loader.LoadError;
 pub const Watcher = loader.Watcher;
+pub const max_nesting = loader.max_nesting;
 
 test {
     _ = @import("tests.zig");

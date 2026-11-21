@@ -14,6 +14,10 @@ const Allocator = std.mem.Allocator;
 
 pub const LoadError = error{ OutOfMemory, ParseZon, InvalidEffect };
 
+/// std's ZON parser recurses per level and overflows its stack on deeply nested input, so the source is refused
+/// beyond this many `{` levels before it is parsed. Real effects nest to about a dozen (sub-emitters included).
+pub const max_nesting = 64;
+
 pub const Loaded = struct {
     arena: std.heap.ArenaAllocator,
     effect: Effect,
@@ -31,6 +35,10 @@ pub const LoadOptions = struct {
 /// Parses and validates `source`. On failure `report` gets one diagnostic: `label:line:col: error: ...` for a ZON
 /// syntax or type error, or `label: error: field: reason` for a value that fails `validate`.
 pub fn load(gpa: Allocator, label: []const u8, source: [:0]const u8, report: *std.Io.Writer, o: LoadOptions) LoadError!*Loaded {
+    if (tooDeep(source)) |at| {
+        report.print("{s}:{d}:{d}: error: nesting is deeper than {d} levels\n", .{ label, at[0], at[1], max_nesting }) catch {};
+        return error.ParseZon;
+    }
     const l = try gpa.create(Loaded);
     errdefer gpa.destroy(l);
     l.arena = .init(gpa);
@@ -56,12 +64,47 @@ pub fn load(gpa: Allocator, label: []const u8, source: [:0]const u8, report: *st
     return l;
 }
 
+/// Line and column (1-based) of the first `{` that nests deeper than `max_nesting`, skipping comments and strings.
+fn tooDeep(source: []const u8) ?[2]usize {
+    var depth: usize = 0;
+    var line: usize = 1;
+    var col: usize = 0;
+    var i: usize = 0;
+    while (i < source.len) : (i += 1) {
+        const c = source[i];
+        col += 1;
+        switch (c) {
+            '\n' => {
+                line += 1;
+                col = 0;
+            },
+            '/' => if (i + 1 < source.len and source[i + 1] == '/') {
+                while (i + 1 < source.len and source[i + 1] != '\n') i += 1;
+            },
+            '"' => {
+                while (i + 1 < source.len and source[i + 1] != '"' and source[i + 1] != '\n') {
+                    i += 1;
+                    if (source[i] == '\\' and i + 1 < source.len) i += 1;
+                }
+                if (i + 1 < source.len and source[i + 1] == '"') i += 1;
+            },
+            '{' => {
+                depth += 1;
+                if (depth > max_nesting) return .{ line, col };
+            },
+            '}' => depth -|= 1,
+            else => {},
+        }
+    }
+    return null;
+}
+
 /// Polls one effect file and swaps in its new definition.
 ///
 /// Policy: a swap affects only later plays. Emitters already running keep the old definition until they finish; the
-/// watcher keeps that generation alive until `collect` sees no emitter tagged with its owner. Play through `play` so
-/// emitters carry the tag. A file that fails to parse or validate keeps the current definition and reports once per
-/// change.
+/// watcher keeps that generation alive until `collect` sees no emitter tagged with its owner. Play through `play`
+/// so emitters carry the tag (it takes no `owner`: the tag is the watcher's). A file that cannot be read, parsed or
+/// validated keeps the current definition and is reported once per change.
 pub const Watcher = struct {
     gpa: Allocator,
     io: std.Io,
@@ -69,24 +112,48 @@ pub const Watcher = struct {
     path: []u8,
     options: LoadOptions,
     current: *Loaded,
-    /// Owner tag of `current`; counts up from 1 with each successful load.
-    generation: u32 = 1,
+    /// Per-watcher id in the high 16 bits of every owner tag, so watchers sharing a system never collide.
+    id: u16,
+    /// Counts up from 1 with each successful load; the low 16 bits of the owner tag.
+    generation: u16 = 1,
     retired: std.ArrayList(Retired) = .empty,
     stamp: Stamp,
     since_poll: f32 = 0,
+    /// The file could not be read at the last poll (already reported).
+    unreadable: bool = false,
 
     const Retired = struct { loaded: *Loaded, owner: u32 };
     const Stamp = struct { mtime: i96, size: u64 };
     pub const poll_interval: f32 = 1.0;
 
-    /// Loads `path` once. A failure is returned after it was reported.
+    /// `System.PlayOptions` without `owner`.
+    pub const PlayOptions = struct {
+        seed: ?u64 = null,
+        scale: f32 = 1,
+        tint: @import("value.zig").Color = .{ 1, 1, 1, 1 },
+    };
+
+    var next_id = std.atomic.Value(u32).init(1);
+
+    /// Loads `path` once. A failure is reported to `report` and returned.
     pub fn init(gpa: Allocator, io: std.Io, path: []const u8, report: *std.Io.Writer, o: LoadOptions) !Watcher {
         const owned = try gpa.dupe(u8, path);
         errdefer gpa.free(owned);
-        const read = try readFile(gpa, io, owned);
+        const read = readFile(gpa, io, owned) catch |err| {
+            report.print("{s}: error: cannot read the file: {s}\n", .{ path, @errorName(err) }) catch {};
+            return err;
+        };
         defer gpa.free(read.source);
         const loaded = try load(gpa, owned, read.source, report, o);
-        return .{ .gpa = gpa, .io = io, .path = owned, .options = o, .current = loaded, .stamp = read.stamp };
+        return .{
+            .gpa = gpa,
+            .io = io,
+            .path = owned,
+            .options = o,
+            .current = loaded,
+            .id = @intCast(next_id.fetchAdd(1, .monotonic) % 65535 + 1),
+            .stamp = read.stamp,
+        };
     }
 
     pub fn deinit(w: *Watcher) void {
@@ -96,15 +163,19 @@ pub const Watcher = struct {
         w.gpa.free(w.path);
     }
 
+    /// The current definition. The pointer is valid only until the next `update` that returns true and while
+    /// emitters using it are tagged: prefer `play`, which tags them.
     pub fn effect(w: *const Watcher) *const Effect {
         return &w.current.effect;
     }
 
-    /// `System.play` with the current definition, tagged with its generation.
-    pub fn play(w: *const Watcher, sys: *system.System, at: [2]f32, o: system.PlayOptions) system.Handle {
-        var tagged = o;
-        tagged.owner = w.generation;
-        return sys.play(&w.current.effect, at, tagged);
+    fn tag(w: *const Watcher) u32 {
+        return @as(u32, w.id) << 16 | w.generation;
+    }
+
+    /// Plays the current definition on `sys`, tagged with this watcher and generation.
+    pub fn play(w: *const Watcher, sys: *system.System, at: [2]f32, o: PlayOptions) system.Handle {
+        return sys.play(&w.current.effect, at, .{ .seed = o.seed, .scale = o.scale, .tint = o.tint, .owner = w.tag() });
     }
 
     /// Call every frame with the frame time. Looks at the file at most once per `poll_interval`. Returns true when
@@ -113,19 +184,23 @@ pub const Watcher = struct {
         w.since_poll += dt;
         if (w.since_poll < poll_interval) return false;
         w.since_poll = 0;
-        const stat = std.Io.Dir.cwd().statFile(w.io, w.path, .{}) catch return false;
-        const stamp: Stamp = .{ .mtime = stat.mtime.nanoseconds, .size = stat.size };
-        if (std.meta.eql(stamp, w.stamp)) return false;
-        const read = readFile(w.gpa, w.io, w.path) catch return false;
+        const read = readFile(w.gpa, w.io, w.path) catch |err| {
+            if (!w.unreadable) report.print("{s}: error: cannot read the file: {s}\n", .{ w.path, @errorName(err) }) catch {};
+            w.unreadable = true;
+            return false;
+        };
         defer w.gpa.free(read.source);
+        w.unreadable = false;
+        if (std.meta.eql(read.stamp, w.stamp)) return false;
         w.stamp = read.stamp;
         const loaded = load(w.gpa, w.path, read.source, report, w.options) catch return false;
-        w.retired.append(w.gpa, .{ .loaded = w.current, .owner = w.generation }) catch {
+        w.retired.append(w.gpa, .{ .loaded = w.current, .owner = w.tag() }) catch {
             loaded.deinit(w.gpa);
             return false;
         };
         w.current = loaded;
-        w.generation += 1;
+        w.generation +%= 1;
+        if (w.generation == 0) w.generation = 1;
         return true;
     }
 
@@ -148,10 +223,7 @@ pub const Watcher = struct {
     fn readFile(gpa: Allocator, io: std.Io, path: []const u8) !Read {
         const dir = std.Io.Dir.cwd();
         const stat = try dir.statFile(io, path, .{});
-        const bytes = try dir.readFileAlloc(io, path, gpa, .limited(1 << 20));
-        defer gpa.free(bytes);
-        const source = try gpa.allocSentinel(u8, bytes.len, 0);
-        @memcpy(source, bytes);
+        const source = try dir.readFileAllocOptions(io, path, gpa, .limited(1 << 20), .of(u8), 0);
         return .{ .source = source, .stamp = .{ .mtime = stat.mtime.nanoseconds, .size = stat.size } };
     }
 };

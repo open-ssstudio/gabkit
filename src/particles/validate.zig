@@ -108,6 +108,8 @@ pub fn validate(effect: *const Effect, opts: Options) Error!void {
 fn validateAt(effect: *const Effect, c: Ctx, depth: usize) Error!void {
     const f = effect.*;
     if (!(f.duration > 0) or !std.math.isFinite(f.duration)) return c.fail("duration", "must be positive");
+    // A looping child would run forever: nothing stops a sub-emitter's emitter.
+    if (depth > 0 and f.looping) return c.fail("looping", "a sub-emitter effect must not loop");
     try c.min("start_delay", f.start_delay, 0);
     try c.scalar("lifetime", f.lifetime, 0);
     switch (f.lifetime) {
@@ -125,10 +127,13 @@ fn validateAt(effect: *const Effect, c: Ctx, depth: usize) Error!void {
     if (f.max_particles == 0) return c.fail("max_particles", "must be positive");
 
     try c.min("emission.rate", f.emission.rate, 0);
+    if (f.emission.rate > fx.max_rate) return c.fail("emission.rate", "is above max_rate");
     for (f.emission.bursts, 0..) |b, i| {
         var buf: [48]u8 = undefined;
         const name = std.fmt.bufPrint(&buf, "emission.bursts[{d}]", .{i}) catch "emission.bursts";
         try c.min(name, b.time, 0);
+        if (b.time >= f.duration) return c.fail(name, "time must be below duration");
+        if (b.count > fx.max_burst_count or b.count_max > fx.max_burst_count) return c.fail(name, "count is above max_burst_count");
         if (b.count_max != 0 and b.count_max < b.count) return c.fail(name, "count_max is below count");
         if (b.cycles != 1 and !(b.interval > 0)) return c.fail(name, "interval must be positive for repeating bursts");
         try c.finite(name, b.interval);

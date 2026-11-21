@@ -134,8 +134,11 @@ pub const System = struct {
     gpa: Allocator,
     emitters: collections.HandlePool(Emitter) = .empty,
     particles: std.MultiArrayList(Particle) = .empty,
-    /// Scratch for `emit`'s sort.
-    order: []u32 = &.{},
+    /// Scratch for `emit`: one packed key per particle, and three tables of `max_emitters` entries (live emitters
+    /// in draw order, each slot's rank in it, and the next write position of each rank's group).
+    keys: []u64 = &.{},
+    keys_aux: []u64 = &.{},
+    scratch: []u32 = &.{},
     rng: Rng,
     sprites: ?anim.SpriteSet,
     max_emitters: u32,
@@ -149,14 +152,18 @@ pub const System = struct {
         errdefer s.deinit();
         try s.emitters.ensureCapacity(gpa, o.max_emitters);
         try s.particles.setCapacity(gpa, o.max_particles);
-        s.order = try gpa.alloc(u32, o.max_particles);
+        s.keys = try gpa.alloc(u64, o.max_particles);
+        s.keys_aux = try gpa.alloc(u64, o.max_particles);
+        s.scratch = try gpa.alloc(u32, 3 * @as(usize, o.max_emitters));
         return s;
     }
 
     pub fn deinit(s: *System) void {
         s.emitters.deinit(s.gpa);
         s.particles.deinit(s.gpa);
-        s.gpa.free(s.order);
+        s.gpa.free(s.keys);
+        s.gpa.free(s.keys_aux);
+        s.gpa.free(s.scratch);
         s.* = undefined;
     }
 
@@ -305,9 +312,9 @@ pub const System = struct {
         const tn: f32 = @floatCast((w0 + w1) * 0.5 / d);
         if (f.emission.rate > 0) {
             em.acc += @as(f64, f.emission.rate) * (w1 - w0);
-            const n: u32 = @intFromFloat(@min(@floor(em.acc + 1e-9), 65536));
+            const n: u64 = @intFromFloat(@min(@floor(em.acc + 1e-9), 1e9));
             em.acc -= @floatFromInt(n);
-            for (0..n) |_| s.spawn(ei, tn);
+            s.spawnMany(ei, n, tn);
         }
         for (f.emission.bursts) |b| {
             const t0: f64 = b.time;
@@ -326,11 +333,33 @@ pub const System = struct {
             }
             var j = first;
             while (j <= last) : (j += 1) {
-                var n = b.count;
-                if (b.count_max > b.count) n += em.rng.below(b.count_max - b.count + 1);
-                for (0..n) |_| s.spawn(ei, tn);
+                var n: u64 = b.count;
+                if (b.count_max > b.count) {
+                    const span: u64 = @as(u64, b.count_max) - b.count + 1;
+                    n += em.rng.below(@intCast(@min(span, std.math.maxInt(u32))));
+                }
+                if (s.room(em) == 0) {
+                    // Nothing can spawn: count this fire and every remaining one at its minimum, and stop.
+                    s.stats.dropped += n + @as(u64, @intFromFloat(last - j)) * b.count;
+                    break;
+                }
+                s.spawnMany(ei, n, tn);
             }
         }
+    }
+
+    /// How many particles this emitter can still add: its effect's cap and the pool's free room.
+    fn room(s: *const System, em: *const Emitter) u32 {
+        const effect_room = em.effect.max_particles -| em.live;
+        const pool_room: usize = s.particles.capacity - s.particles.len;
+        return @intCast(@min(effect_room, pool_room));
+    }
+
+    /// Spawns up to `n` particles, bounded by the room; the rest are counted as dropped at once.
+    fn spawnMany(s: *System, ei: u32, n: u64, tn: f32) void {
+        const k: u32 = @intCast(@min(n, s.room(s.emitterAt(ei))));
+        for (0..k) |_| s.spawn(ei, tn);
+        s.stats.dropped += n - k;
     }
 
     fn spawn(s: *System, ei: u32, tn: f32) void {
@@ -503,43 +532,100 @@ pub const System = struct {
 
     /// Writes one instance per live particle, sorted by renderer layer, then emitter (oldest play first), then the
     /// effect's `sort`. Returns the number written; instances that do not fit are counted in `stats.truncated`.
+    ///
+    /// Cost: the live emitters are sorted (few), the particles are grouped by emitter with a counting pass, and only
+    /// a group whose effect sorts is ordered, as plain integers (age rank in the high half, particle index low).
     pub fn emit(s: *System, out: []Instance) usize {
         const n = s.particles.len;
-        if (n == 0 or out.len == 0) return 0;
-        const order = s.order[0..n];
-        for (order, 0..) |*o, i| o.* = @intCast(i);
-        std.sort.pdq(u32, order, SortContext{
-            .slots = s.emitters.slots.items,
-            .emitter = s.particles.items(.emitter),
-            .seq = s.particles.items(.seq),
-        }, SortContext.less);
+        if (n == 0) return 0;
+        if (out.len == 0) {
+            s.stats.truncated += n;
+            return 0;
+        }
+        const slots = s.emitters.slots.items;
+        const me: usize = s.max_emitters;
+        const eorder = s.scratch[0..me];
+        const rank = s.scratch[me .. 2 * me];
+        const offs = s.scratch[2 * me .. 3 * me];
+        var ne: usize = 0;
+        for (slots, 0..) |slot, i| {
+            if (!slot.alive) continue;
+            eorder[ne] = @intCast(i);
+            ne += 1;
+        }
+        std.sort.pdq(u32, eorder[0..ne], EmitterOrder{ .slots = slots, .next = s.next_emitter_seq }, EmitterOrder.less);
+        for (eorder[0..ne], 0..) |ei, r| rank[ei] = @intCast(r);
+
+        const emitter = s.particles.items(.emitter);
+        const seq = s.particles.items(.seq);
+        @memset(offs[0..ne], 0);
+        for (emitter) |ei| offs[rank[ei]] += 1;
+        var run: u32 = 0;
+        for (offs[0..ne]) |*o| {
+            const c = o.*;
+            o.* = run;
+            run += c;
+        }
+        for (emitter, seq, 0..) |ei, q, i| {
+            const r = rank[ei];
+            // Age rank: the newest particle is 0xffffffff, older ones count down (wrap-safe).
+            const age_rank = q -% s.next_particle_seq;
+            const k32 = if (slots[ei].value.effect.renderer.sort == .youngest_first) ~age_rank else age_rank;
+            s.keys[offs[r]] = (@as(u64, k32) << 32) | i;
+            offs[r] += 1;
+        }
+        // Each offs[r] is now the end of group r.
+        var start: usize = 0;
+        for (eorder[0..ne], offs[0..ne]) |ei, end| {
+            if (slots[ei].value.effect.renderer.sort != .none and end - start > 1) {
+                sortByAge(s.keys[start..end], s.keys_aux[start..end]);
+            }
+            start = end;
+        }
         const m = @min(n, out.len);
         s.stats.truncated += n - m;
-        for (order[0..m], out[0..m]) |pi, *o| o.* = s.instance(pi);
+        for (s.keys[0..m], out[0..m]) |key, *o| o.* = s.instance(@as(u32, @truncate(key)));
         return m;
     }
 
-    const SortContext = struct {
-        slots: @FieldType(collections.HandlePool(Emitter), "slots").Slice,
-        emitter: []const u32,
-        seq: []const u32,
-
-        fn before(a: u32, b: u32) bool {
-            return @as(i32, @bitCast(a -% b)) < 0;
+    /// Orders keys by their high 32 bits (the age rank). Large groups use a byte-wise radix sort, skipping the
+    /// passes where every key shares a digit (age ranks of live particles differ only in their low bytes).
+    fn sortByAge(keys: []u64, aux: []u64) void {
+        if (keys.len < 64) return std.sort.insertion(u64, keys, {}, std.sort.asc(u64));
+        var from = keys;
+        var to = aux;
+        inline for (.{ 32, 40, 48, 56 }) |shift| {
+            var hist: [256]u32 = @splat(0);
+            for (from) |k| hist[@as(u8, @truncate(k >> shift))] += 1;
+            if (hist[@as(u8, @truncate(from[0] >> shift))] != from.len) {
+                var run: u32 = 0;
+                for (&hist) |*h| {
+                    const c = h.*;
+                    h.* = run;
+                    run += c;
+                }
+                for (from) |k| {
+                    const d = @as(u8, @truncate(k >> shift));
+                    to[hist[d]] = k;
+                    hist[d] += 1;
+                }
+                std.mem.swap([]u64, &from, &to);
+            }
         }
+        if (from.ptr != keys.ptr) @memcpy(keys, from);
+    }
 
-        fn less(c: SortContext, a: u32, b: u32) bool {
-            const ea = &c.slots[c.emitter[a]].value;
-            const eb = &c.slots[c.emitter[b]].value;
+    const EmitterOrder = struct {
+        slots: @FieldType(collections.HandlePool(Emitter), "slots").Slice,
+        next: u32,
+
+        fn less(c: EmitterOrder, a: u32, b: u32) bool {
+            const ea = &c.slots[a].value;
+            const eb = &c.slots[b].value;
             const la = ea.effect.renderer.layer;
             const lb = eb.effect.renderer.layer;
             if (la != lb) return la < lb;
-            if (ea.seq != eb.seq) return before(ea.seq, eb.seq);
-            return switch (ea.effect.renderer.sort) {
-                .none => false,
-                .oldest_first => before(c.seq[a], c.seq[b]),
-                .youngest_first => before(c.seq[b], c.seq[a]),
-            };
+            return (ea.seq -% c.next) < (eb.seq -% c.next);
         }
     };
 

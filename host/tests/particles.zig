@@ -103,6 +103,14 @@ test "rotation turns the off-centre tile about the frame centre" {
     try near(std.math.pi / 2.0, s.rotation);
 }
 
+test "a region the set does not have draws a solid square instead of reading past the table" {
+    var out: [1]gpu.World = undefined;
+    try std.testing.expectEqual(@as(usize, 1), adapter.world(&out, &[_]Instance{instance(7, 10, 10, 8, 0)}, fakeSet(0), texture, .{}));
+    try std.testing.expect(out[0] == .solid);
+    var inst: [1]gpu.SpriteInstance = undefined;
+    try std.testing.expectEqual(@as(usize, 0), adapter.spriteInstances(&inst, &[_]Instance{instance(7, 10, 10, 8, 0)}, fakeSet(0)));
+}
+
 test "instances without a region become solid squares; a short buffer truncates" {
     var out: [2]gpu.World = undefined;
     var i = instance(Instance.no_region, 10, 20, 6, 0);

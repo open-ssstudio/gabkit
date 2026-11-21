@@ -901,3 +901,310 @@ test "the watcher swaps definitions, keeps running emitters on the old one, and 
     w.collect(&s);
     try testing.expectEqual(@as(usize, 0), w.retired.items.len);
 }
+
+// Review fixes ------------------------------------------------------------------------------------------------
+
+test "validate rejects looping sub-emitters, runaway rates, huge bursts and bursts that never fire" {
+    const looping_child: Effect = .{ .looping = true };
+    try expectInvalid(.{ .sub_emitters = .{ .on_death = &.{.{ .effect = looping_child }} } }, .{}, "sub_emitters.on_death[0].effect.looping:");
+    const mid: Effect = .{ .sub_emitters = .{ .on_birth = &.{.{ .effect = looping_child }} } };
+    try expectInvalid(.{ .sub_emitters = .{ .on_birth = &.{.{ .effect = mid }} } }, .{}, "sub_emitters.on_birth[0].effect.sub_emitters.on_birth[0].effect.looping:");
+    try p.validate(&.{ .looping = true }, .{}); // only a sub-emitter's effect is barred from looping
+
+    try expectInvalid(.{ .duration = 0.001, .looping = true, .emission = .{ .rate = 1e9 } }, .{}, "emission.rate:");
+    try expectInvalid(.{ .emission = .{ .bursts = &.{.{ .count = std.math.maxInt(u32) }} } }, .{}, "emission.bursts[0]:");
+    try expectInvalid(.{ .emission = .{ .bursts = &.{.{ .count = 1, .count_max = std.math.maxInt(u32) }} } }, .{}, "emission.bursts[0]:");
+    try expectInvalid(.{ .duration = 1, .emission = .{ .bursts = &.{.{ .time = 1 }} } }, .{}, "emission.bursts[0]: time must be below duration");
+    try p.validate(&.{ .emission = .{ .rate = 100000, .bursts = &.{.{ .count = 65536, .count_max = 65536 }} } }, .{});
+}
+
+test "stopping a parent leaves no orphan emitters" {
+    const grandchild: Effect = .{ .lifetime = .{ .constant = 0.2 }, .emission = .{ .bursts = &.{.{ .count = 2 }} } };
+    const child: Effect = .{
+        .lifetime = .{ .constant = 0.3 },
+        .emission = .{ .bursts = &.{.{}} },
+        .sub_emitters = .{ .on_birth = &.{.{ .effect = grandchild }}, .on_death = &.{.{ .effect = grandchild }} },
+    };
+    const parent: Effect = .{
+        .looping = true,
+        .lifetime = .{ .constant = 0.5 },
+        .emission = .{ .rate = 20 },
+        .sub_emitters = .{ .on_birth = &.{.{ .effect = child }}, .on_death = &.{.{ .effect = child }} },
+    };
+    try p.validate(&parent, .{});
+    for ([_]bool{ true, false }) |clear| {
+        var s = try newSystem(512, 1024);
+        defer s.deinit();
+        const h = s.play(&parent, .{ 0, 0 }, .{});
+        run(&s, 90, 1.0 / 60.0);
+        try testing.expect(s.emitterCount() > 3);
+        s.stop(h, .{ .clear = clear });
+        run(&s, 240, 1.0 / 60.0);
+        try testing.expectEqual(@as(u32, 0), s.emitterCount());
+        try testing.expectEqual(@as(usize, 0), s.count());
+    }
+}
+
+test "a burst count range at the u32 limit does not overflow" {
+    // Bypasses validate on purpose: the runtime must hold even for an unvalidated effect.
+    const fx: Effect = .{ .max_particles = 10, .lifetime = .{ .constant = 10 }, .emission = .{ .bursts = &.{.{ .count = 1, .count_max = std.math.maxInt(u32) }} } };
+    var s = try newSystem(16, 2);
+    defer s.deinit();
+    _ = s.play(&fx, .{ 0, 0 }, .{ .seed = 1 });
+    s.step(dt64);
+    try testing.expectEqual(@as(usize, 10), s.count());
+    try testing.expectEqual(@as(u64, 10), s.stats.spawned);
+}
+
+test "a heavy valid effect at its caps does bounded work and accounts for every drop" {
+    const heavy: Effect = .{
+        .duration = 0.001,
+        .looping = true,
+        .lifetime = .{ .constant = 100 },
+        .max_particles = 1000,
+        .emission = .{ .rate = 100000, .bursts = &.{.{ .count = 65536, .count_max = 65536, .cycles = 0, .interval = 0.000001 }} },
+    };
+    try p.validate(&heavy, .{});
+    var s = try newSystem(1000, 4);
+    defer s.deinit();
+    _ = s.play(&heavy, .{ 0, 0 }, .{});
+    s.step(10); // spans far more cycles than a step walks
+    try testing.expectEqual(@as(usize, 1000), s.count());
+    try testing.expectEqual(@as(u64, 1000), s.stats.spawned);
+    try testing.expect(s.stats.dropped > 255 * 65536);
+}
+
+test "emit with an empty buffer counts what it left out" {
+    const fx: Effect = .{ .lifetime = .{ .constant = 10 }, .emission = .{ .bursts = &.{.{ .count = 7 }} } };
+    var s = try newSystem(16, 2);
+    defer s.deinit();
+    _ = s.play(&fx, .{ 0, 0 }, .{});
+    s.step(dt64);
+    var none: [0]Instance = .{};
+    try testing.expectEqual(@as(usize, 0), s.emit(&none));
+    try testing.expectEqual(@as(u64, 7), s.stats.truncated);
+}
+
+test "emit groups particles by emitter even when the array interleaves them" {
+    const a: Effect = .{ .looping = true, .lifetime = .{ .range = .{ 0.3, 0.9 } }, .size = .{ .constant = 10 }, .emission = .{ .rate = 64 } };
+    var b = a;
+    b.size = .{ .constant = 20 };
+    var s = try newSystem(256, 4);
+    defer s.deinit();
+    _ = s.play(&a, .{ 0, 0 }, .{ .seed = 1 });
+    _ = s.play(&b, .{ 0, 0 }, .{ .seed = 2 });
+    run(&s, 120, dt64); // deaths swap-remove, so the two emitters' particles interleave in the arrays
+    var out: [256]Instance = undefined;
+    const n = s.emit(&out);
+    try testing.expect(n > 40);
+    var switches: usize = 0;
+    for (out[1..n], out[0 .. n - 1]) |x, y| {
+        if (x.size != y.size) switches += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), switches);
+    try testing.expectEqual(@as(f32, 10), out[0].size); // the older play draws first
+}
+
+test "inherit_color gives the child the particle's colour" {
+    const child: Effect = .{ .lifetime = .{ .constant = 10 }, .emission = .{ .bursts = &.{.{}} } };
+    const inherit: Effect = .{
+        .lifetime = .{ .constant = 10 },
+        .color = .{ .constant = .{ 1, 0.25, 0, 1 } },
+        .emission = .{ .bursts = &.{.{}} },
+        .sub_emitters = .{ .on_birth = &.{.{ .effect = child, .inherit_color = true }} },
+    };
+    var plain = inherit;
+    plain.sub_emitters = .{ .on_birth = &.{.{ .effect = child }} };
+    var out: [2]Instance = undefined;
+    // The parent's particle is always green 0.25; the child's green is 0.25 when it inherits and 1 (white) otherwise.
+    for ([_]*const Effect{ &inherit, &plain }, [_]f32{ 0.25, 1 }) |fx, want| {
+        var s = try newSystem(8, 4);
+        defer s.deinit();
+        _ = s.play(fx, .{ 0, 0 }, .{});
+        run(&s, 2, dt64);
+        try testing.expectEqual(@as(usize, 2), s.emit(&out));
+        try near(want, @max(out[0].color[1], out[1].color[1]), 1e-6);
+    }
+}
+
+test "on_death spawns the child where a local-space particle died" {
+    const child: Effect = .{ .lifetime = .{ .constant = 10 }, .emission = .{ .bursts = &.{.{}} } };
+    const fx: Effect = .{
+        .space = .local,
+        .lifetime = .{ .constant = 0.25 },
+        .emission = .{ .bursts = &.{.{}} },
+        .over_lifetime = .{ .velocity_x = .{ .constant = 64 } },
+        .sub_emitters = .{ .on_death = &.{.{ .effect = child }} },
+    };
+    var s = try newSystem(8, 4);
+    defer s.deinit();
+    const h = s.play(&fx, .{ 100, 50 }, .{});
+    s.step(1.0 / 16.0);
+    s.setPosition(h, .{ 200, 80 }); // the emitter moves while the particle is alive
+    run(&s, 3, 1.0 / 16.0); // dies on the 4th step at local x = 64 * 4/16 = 16
+    try testing.expectEqual(@as(usize, 0), s.count());
+    s.step(1.0 / 16.0); // the child's burst
+    var out: [1]Instance = undefined;
+    try testing.expectEqual(@as(usize, 1), s.emit(&out));
+    try near(216, out[0].x, 1e-3);
+    try near(80, out[0].y, 1e-3);
+}
+
+test "circle spawns uniformly over its area" {
+    const fx = burstOf(.{ .kind = .circle, .radius = 100 }, 0);
+    var s = try newSystem(2000, 2);
+    defer s.deinit();
+    _ = s.play(&fx, .{ 0, 0 }, .{ .seed = 12345 });
+    s.step(dt64);
+    const out = try testing.allocator.alloc(Instance, 2000);
+    defer testing.allocator.free(out);
+    const n = s.emit(out);
+    var inside: usize = 0;
+    for (out[0..n]) |i| {
+        if (@sqrt(i.x * i.x + i.y * i.y) < @as(f32, 100) / @sqrt(@as(f32, 2))) inside += 1;
+    }
+    // Half the area lies within r / sqrt(2): about 750 of 1500.
+    try testing.expect(inside > 690 and inside < 810);
+}
+
+test "a burst range with cycles totals between the extremes and varies" {
+    const fx: Effect = .{ .lifetime = .{ .constant = 10 }, .emission = .{ .bursts = &.{.{ .time = 0.5, .count = 2, .count_max = 4, .cycles = 3, .interval = 0.125 }} } };
+    var seen: [13]bool = @splat(false);
+    for (0..40) |seed| {
+        var s = try newSystem(64, 2);
+        defer s.deinit();
+        _ = s.play(&fx, .{ 0, 0 }, .{ .seed = seed });
+        run(&s, 64, dt64);
+        try testing.expect(s.count() >= 6 and s.count() <= 12);
+        seen[s.count()] = true;
+    }
+    var distinct: usize = 0;
+    for (seen) |v| distinct += @intFromBool(v);
+    try testing.expect(distinct >= 4);
+}
+
+// Hot reload: ownership, errors and nesting -------------------------------------------------------------------
+
+test "two watchers on one system do not keep each other's generations alive" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    const body = ".{ .duration = 1, .looping = true, .lifetime = .{ .constant = 0.25 }, .emission = .{ .rate = 32 } }";
+    const body2 = ".{ .duration = 2, .looping = true, .lifetime = .{ .constant = 0.25 }, .emission = .{ .rate = 32 } }";
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.zon", .data = body });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.zon", .data = body });
+    var buf_a: [128]u8 = undefined;
+    var buf_b: [128]u8 = undefined;
+    const path_a = try std.fmt.bufPrint(&buf_a, ".zig-cache/tmp/{s}/a.zon", .{tmp.sub_path[0..]});
+    const path_b = try std.fmt.bufPrint(&buf_b, ".zig-cache/tmp/{s}/b.zon", .{tmp.sub_path[0..]});
+    var report: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer report.deinit();
+    var wa = try p.Watcher.init(testing.allocator, io, path_a, &report.writer, .{});
+    defer wa.deinit();
+    var wb = try p.Watcher.init(testing.allocator, io, path_b, &report.writer, .{});
+    defer wb.deinit();
+    try testing.expect(wa.id != wb.id);
+    var s = try newSystem(256, 8);
+    defer s.deinit();
+    const ha = wa.play(&s, .{ 0, 0 }, .{});
+    _ = wb.play(&s, .{ 0, 0 }, .{});
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.zon", .data = body2 });
+    try testing.expect(wa.update(1.1, &report.writer));
+    wa.collect(&s);
+    try testing.expectEqual(@as(usize, 1), wa.retired.items.len); // A's own emitter still runs on it
+    s.stop(ha, .{});
+    run(&s, 32, dt64);
+    wa.collect(&s);
+    // B's emitter is still alive and carries generation 1 like A's old one did, but another watcher id.
+    try testing.expectEqual(@as(usize, 0), wa.retired.items.len);
+}
+
+test "an unreadable file is reported once and recovered from" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = "fx.zon", .data = ".{ .duration = 1 }" });
+    var buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}/fx.zon", .{tmp.sub_path[0..]});
+    var report: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer report.deinit();
+    var w = try p.Watcher.init(testing.allocator, io, path, &report.writer, .{});
+    defer w.deinit();
+    try tmp.dir.deleteFile(io, "fx.zon");
+    try testing.expect(!w.update(1.1, &report.writer));
+    try testing.expect(std.mem.indexOf(u8, report.written(), "cannot read the file") != null);
+    const reported = report.written().len;
+    try testing.expect(!w.update(1.1, &report.writer));
+    try testing.expectEqual(reported, report.written().len);
+    try tmp.dir.writeFile(io, .{ .sub_path = "fx.zon", .data = ".{ .duration = 3 }" });
+    try testing.expect(w.update(1.1, &report.writer));
+    try testing.expectEqual(@as(f32, 3), w.effect().duration);
+
+    report.writer.end = 0;
+    try testing.expectError(error.FileNotFound, p.Watcher.init(testing.allocator, io, ".zig-cache/tmp/nope/none.zon", &report.writer, .{}));
+    try testing.expect(std.mem.indexOf(u8, report.written(), "cannot read the file") != null);
+}
+
+fn deepSource(comptime depth: usize) *const [depth * 4:0]u8 {
+    const out = comptime blk: {
+        var b: [depth * 4:0]u8 = undefined;
+        for (0..depth) |i| {
+            @memcpy(b[i * 3 ..][0..3], ".{ ");
+            b[depth * 3 + i] = '}';
+        }
+        b[depth * 4] = 0;
+        break :blk b;
+    };
+    return &out;
+}
+
+fn repeat(comptime s: []const u8, comptime n: usize) *const [s.len * n]u8 {
+    const out = comptime blk: {
+        var b: [s.len * n]u8 = undefined;
+        for (0..n) |i| @memcpy(b[i * s.len ..][0..s.len], s);
+        break :blk b;
+    };
+    return &out;
+}
+
+test "load refuses nesting deeper than the parser can take, but ignores braces in comments and strings" {
+    var report: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer report.deinit();
+    const deep = deepSource(100);
+    try testing.expectError(error.ParseZon, p.load(testing.allocator, "deep.zon", deep, &report.writer, .{}));
+    try testing.expect(std.mem.indexOf(u8, report.written(), "deep.zon:1:") != null);
+    try testing.expect(std.mem.indexOf(u8, report.written(), "deeper than 64") != null);
+
+    const braces = repeat("{", 100);
+    const quiet = "// " ++ braces ++ "\n.{ .duration = 2, .texture = .{ .clip = \"" ++ braces ++ "\" } }";
+    const loaded = try p.load(testing.allocator, "quiet.zon", quiet, &report.writer, .{});
+    defer loaded.deinit(testing.allocator);
+    try testing.expectEqual(@as(f32, 2), loaded.effect.duration);
+}
+
+test "a large sorted group (radix path) orders by age even after deaths scramble the arrays" {
+    // x = 100 * age, so age order is x order; lifetimes vary, so swap-removes scramble the particle arrays.
+    var fx: Effect = .{
+        .looping = true,
+        .lifetime = .{ .range = .{ 0.5, 1.5 } },
+        .emission = .{ .rate = 800 },
+        .over_lifetime = .{ .velocity_x = .{ .constant = 100 } },
+        .renderer = .{ .sort = .oldest_first },
+        .max_particles = 2000,
+    };
+    const out = try testing.allocator.alloc(Instance, 2000);
+    defer testing.allocator.free(out);
+    for ([_]p.Sort{ .oldest_first, .youngest_first }) |mode| {
+        fx.renderer.sort = mode;
+        var s = try newSystem(2000, 2);
+        defer s.deinit();
+        _ = s.play(&fx, .{ 0, 0 }, .{ .seed = 5 });
+        run(&s, 200, 1.0 / 120.0);
+        const n = s.emit(out);
+        try testing.expect(n > 500);
+        for (out[1..n], out[0 .. n - 1]) |b, a| {
+            if (mode == .oldest_first) try testing.expect(b.x <= a.x) else try testing.expect(b.x >= a.x);
+        }
+    }
+}

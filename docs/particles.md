@@ -51,8 +51,8 @@ effect is a few lines. The same type is used two ways:
 }
 ```
 
-The five shipped examples are in `host/tools/fx/`: `hit_spark`, `coin_burst`, `dust_puff`, `heal_glow` (looping, local
-space) and `level_up` (bursts and sub-emitters). `zig build test` proves each imports with the `Effect` type at compile
+The shipped examples are in `host/tools/fx/`: `hit_spark`, `coin_burst`, `dust_puff`, `heal_glow` (looping, local
+space), `level_up` (bursts and sub-emitters) and `stress` (about 2,000 live particles, for the checks). `zig build test` proves each imports with the `Effect` type at compile
 time, passes `validate`, and equals what the run-time parser makes of the same file.
 
 ### Conventions
@@ -108,13 +108,14 @@ Where a value is read:
 
 | Field | Default | Meaning |
 |---|---|---|
-| `rate` | `0` | Particles per second during the cycle. Fractions carry between steps, so the count over a cycle is exact |
+| `rate` | `0` | Particles per second during the cycle, at most `particles.max_rate` (100,000). Fractions carry between steps, so the count over a cycle is exact |
 | `bursts` | `.{}` | A list of bursts |
 
 A burst `.{ .time, .count, .count_max, .cycles, .interval }`: `time = 0` seconds after the delay; `count = 1`, and a
 random count in `count..count_max` when `count_max` exceeds it; `cycles = 1` fires, `interval = 0.1` seconds apart
 (`cycles = 0` repeats until the cycle ends). A burst fires in the step whose time window `[t, t + dt)` contains its time.
-A burst at or after `duration` never fires in a one-shot effect; in a looping one it fires every cycle it fits.
+A burst's `time` must be below `duration` (`validate` rejects the rest: it would never fire), and `count` and `count_max`
+are at most `particles.max_burst_count` (65,536). In a looping effect a burst fires every cycle.
 
 ### `shape`
 
@@ -162,7 +163,7 @@ Every field is optional (`null` skips it). Scalars are read at the particle's li
 
 | Field | Default | Meaning |
 |---|---|---|
-| `blend` | `.alpha` | `.alpha`, `.additive`, `.premultiplied`. The host adapter maps `.alpha` and `.additive` to the premultiplied or straight host blend that matches the sprite page's alpha mode; `.premultiplied` always means premultiplied-over |
+| `blend` | `.alpha` | `.alpha`, `.additive`, `.premultiplied`. The host adapter maps `.alpha` and `.additive` to the premultiplied or straight host blend that matches the sprite page's alpha mode; `.premultiplied` always means premultiplied-over, so use it only with premultiplied art |
 | `sort` | `.none` | Draw order of this instance's particles: `.oldest_first` draws the oldest first (youngest on top), `.youngest_first` the reverse |
 | `layer` | `0` | Draw-order hint (`i8`). `emit` sorts by it, lowest first |
 
@@ -172,7 +173,9 @@ Every field is optional (`null` skips it). Scalars are read at the particle's li
 inline, plays at the particle's position when it is born or dies, takes the parent's scale and owner tag, and takes the
 parent's tint (or the particle's colour with `inherit_color`). A child runs on its own emitter slot from the system's
 pools and starts at the next step. Nesting is bounded by `particles.max_sub_depth` (3) and, at run time, by the pools:
-a full pool drops the child. Both `on_birth` and `on_death` are supported.
+a full pool drops the child. Both `on_birth` and `on_death` are supported. **A sub-emitter's effect must not loop**
+(`validate` rejects it, at any depth): nothing stops a child's emitter, so a looping child would run forever. A one-shot
+child ends by itself, so stopping a parent never leaves orphans.
 
 ## Runtime
 
@@ -196,7 +199,7 @@ const n = system.emit(&buf);            // draw instances, sorted
 | `setPosition(h, at)` | New particles spawn there; in local space the live ones move with it |
 | `alive(h)` | The handle's emitter still runs (emitting or with live particles) |
 | `step(dt)` | One simulation step, seconds |
-| `emit(out: []Instance) usize` | Fills `out`, sorted by `renderer.layer`, then by emitter (older plays first), then the effect's `sort`. Returns the count; what does not fit is counted in `stats.truncated` |
+| `emit(out: []Instance) usize` | Fills `out`, sorted by `renderer.layer`, then by emitter (older plays first), then the effect's `sort`. Returns the count; what does not fit (all of it for an empty `out`) is counted in `stats.truncated`. Cost is linear: emitters are sorted, particles are grouped by a counting pass, and only a group whose effect sorts is ordered (radix sort on the age rank) |
 | `count()`, `emitterCount()`, `stats` | Live particles and emitters; `spawned`, `died`, `dropped`, `emitters_dropped`, `peak_alive`, `truncated` |
 | `clear()` | Remove everything |
 | `ownerAlive(tag)` | Whether any emitter carries `tag` |
@@ -207,7 +210,8 @@ set's region id (`Instance.no_region` for a solid square), and the renderer's bl
 
 - **Handles** are generation-checked (`collections.Handle`): a reused slot never answers to an old handle.
 - **Pools:** a full emitter pool refuses a `play`; a full particle pool, or an effect at its `max_particles`, drops the
-  new particle. Both are counted in `stats`. Nothing allocates after `init`.
+  new particle. Both are counted in `stats`, and a step computes each emitter's room first, so a flood (a heavy burst, a
+  long step) costs one subtraction, not one attempt per particle. Nothing allocates after `init`.
 - **A step** advances every emitter that existed before it (clock, emission), integrates every particle by the full `dt`
   (a particle spawned in a step has already moved once), removes the dead (running `on_death` sub-emitters) and releases
   finished emitters. Integration per particle: `v += gravity * dt; v *= exp(-drag * dt); position += (v + over-lifetime
@@ -248,9 +252,13 @@ watcher.collect(&system);
 
 - The watcher looks at the file's modification time and size at most once per second (`update` takes the frame time, it
   reads no clock), re-parses, validates and swaps the definition used by **new** plays.
-- **Running instances keep the old definition until they finish.** The watcher tags emitters through `play` and keeps a
-  replaced generation alive until `collect` sees no emitter carrying its tag.
-- A file that fails to parse or validate keeps the current definition. The diagnostic goes to `report` once per change.
+- **Running instances keep the old definition until they finish.** `Watcher.play` tags emitters (its options have no
+  `owner`; the tag is a per-watcher id in the high 16 bits and the generation in the low 16, so several watchers can share
+  one system) and `collect` keeps a replaced generation alive until no emitter carries its tag. `watcher.effect()` is
+  valid only until the next `update` that returns true; play through `watcher.play`.
+- A file that cannot be read, parsed or validated keeps the current definition. The diagnostic goes to `report` once per
+  change. Source nested deeper than `particles.max_nesting` (64 braces) is refused before parsing: std's parser recurses per
+  level.
 - Allocation happens only when a file loads. This is a desktop development tool; shipped games import the `.zon` at
   compile time.
 
@@ -268,7 +276,7 @@ the log. `--watch` reloads the file when it changes. Without `--sprites` it draw
 prefix names `<prefix>.gkss` and `<prefix>-0.png`, ... from `zig build sprite-bake`.
 
 - `--shot out.png --seconds S` simulates S seconds (default 0.4) of a fresh play offscreen and writes one frame.
-- `--check` is headless. It plays the effect for 480 fixed steps, with offscreen rendering when a GPU device exists, and
+- `--check` is headless (`host/tools/fx/stress.zon` is its high-volume case). It plays the effect for 480 fixed steps, with offscreen rendering when a GPU device exists, and
   prints particles peak, emitted, dropped, instances drawn, draws, the median step time, and the allocation bytes and
   calls through a counting allocator over the 300 measured frames. It fails on any warm allocation.
 
