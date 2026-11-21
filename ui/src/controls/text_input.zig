@@ -73,7 +73,7 @@ pub const max_selection_bars = 32;
 
 /// `tab` and `space` are for `Controls` (focus and activation), and so are `up` and `down` unless the input is
 /// multi-line. `page_up` and `page_down` are used by multi-line inputs only.
-pub const Key = enum { left, right, home, end, backspace, delete, enter, escape, select_all, tab, space, up, down, page_up, page_down };
+pub const Key = enum { left, right, home, end, backspace, delete, enter, escape, select_all, tab, space, up, down, page_up, page_down, f2 };
 /// `ctrl` stands for the platform's word-motion modifier (Command on macOS).
 pub const Mods = packed struct { shift: bool = false, ctrl: bool = false };
 pub const Event = enum { changed, submitted, canceled };
@@ -295,7 +295,7 @@ pub const TextInput = struct {
             .up, .down, .page_up, .page_down => if (multi) {
                 want = i.moveVertical(k, mods.shift);
             } else return false,
-            .tab, .space => return false,
+            .tab, .space, .f2 => return false,
         }
         i.touch();
         i.want_x = want;

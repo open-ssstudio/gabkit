@@ -1,0 +1,608 @@
+//! The property grid of `Controls` (U4e): a recycled list (`list.zig`) of rows generated from a caller-owned array of
+//! `Prop`s, a section header or a property with a name and a value kind. See the `controls.zig` header.
+//!
+//! The caller owns the data and the undo. The grid shows `Prop.value`; an edit raises `prop_changed` (live) and
+//! `prop_committed` (the end of the edit) with the property's index and the new value as a `Value`, and the caller
+//! applies it and calls `setPropValue(index, value)`, which writes it into the array and shows it.
+//!
+//! The row component (`setRows(grid, "PropRow", .{})`, a FIXED height: a vec2 or a rect fits in one row, a section header
+//! is a row of its own) is bound with `bindTree`, so its controls work like any others. It holds nodes named `Name` (the
+//! name text, its width is the shared name column), `Expander` (section rows; states `collapsed` and `expanded` of
+//! category `expander`, selected on the node, else on the row), `Check` (a `check_box`), `Num1` to `Num4` (`number_field`s,
+//! one for an int or a float, two for a vec2, four for a rect), `Drop` (a `dropdown` with a `Label`; the dropdown's
+//! popup is the one `setProps` is given, shared by every enum row), `Swatch` (a `button` with a `Color` node whose tint
+//! shows the color), `Text` (string, asset and read-only values, plain text), `Pick` (a `button`) and `Reset` (a
+//! `button`). Each row shows only the nodes its kind needs. The grid node may hold a `Divider` (a `draggable`) that
+//! drags the name column. The row takes the `list_row` states and the `row_kind` states `section` and `prop`.
+//!
+//! ponytail: rows have one fixed height (a vec2 or rect is one row of two or four number fields), so a section collapse
+//! reshapes the list in place without allocating; per-kind row heights would need the dynamic list and its allocating
+//! reshape. Int values travel as `f32` through the number field, exact up to 2^24. A string is edited by the caller
+//! (`edit_request`), not by an inline `TextInput` pool: it is one `TextInput` the caller already owns. A read-only row
+//! shows its value as plain text.
+
+const std = @import("std");
+const ui = @import("gk_ui");
+const controls = @import("controls.zig");
+const lists = @import("list.zig");
+const widgets = @import("widgets.zig");
+const Controls = controls.Controls;
+const Event = controls.Event;
+const Id = controls.Id;
+const Error = controls.Error;
+const Index = ui.tree.Index;
+
+pub const Kind = enum { section, bool, int, float, choice, string, color, vec2, rect, asset };
+
+pub const Value = union(enum) {
+    none,
+    bool: bool,
+    int: i64,
+    float: f64,
+    /// An index into `Prop.items`.
+    choice: u32,
+    /// Borrowed from the caller; shown by string and asset properties.
+    string: []const u8,
+    /// RGBA.
+    color: [4]u8,
+    vec2: [2]f32,
+    rect: [4]f32,
+};
+
+pub fn eql(a: Value, b: Value) bool {
+    if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+    return switch (a) {
+        .none => true,
+        .bool => |x| x == b.bool,
+        .int => |x| x == b.int,
+        .float => |x| x == b.float,
+        .choice => |x| x == b.choice,
+        .string => |x| std.mem.eql(u8, x, b.string),
+        .color => |x| std.mem.eql(u8, &x, &b.color),
+        .vec2 => |x| std.mem.eql(f32, &x, &b.vec2),
+        .rect => |x| std.mem.eql(f32, &x, &b.rect),
+    };
+}
+
+/// A section header or a property. The array is the caller's; the grid reads it and writes `value`, `mixed` and
+/// `collapsed` back.
+pub const Prop = struct {
+    name: []const u8,
+    kind: Kind,
+    value: Value = .none,
+    /// The reset affordance shows while the value differs from it.
+    default: ?Value = null,
+    /// Number fields (int, float, vec2, rect).
+    min: f32 = -100_000,
+    max: f32 = 100_000,
+    /// The scrub and key step; 0 is 1 for an int and 0.1 for a float.
+    step: f32 = 0,
+    /// Digits after the point of a float, vec2 or rect.
+    decimals: u8 = 2,
+    /// The names of a choice.
+    items: []const []const u8 = &.{},
+    /// The tooltip.
+    desc: []const u8 = "",
+    /// Shown as plain text, no editor.
+    read_only: bool = false,
+    /// A multi selection with different values: shown as `—` until the caller sets a value.
+    mixed: bool = false,
+    /// Section headers.
+    collapsed: bool = false,
+};
+
+pub const Field = enum { check, num0, num1, num2, num3, drop, swatch, pick, reset, divider };
+
+/// What a control inside a grid row is, for the events it raises.
+pub const Part = struct { grid: Id, slot: u16, field: Field };
+
+/// The nodes of one pool row.
+const Parts = struct {
+    name: ?Id = null,
+    expander: ?Id = null,
+    check: ?Id = null,
+    num: [4]?Id = @splat(null),
+    drop: ?Id = null,
+    drop_label: ?Id = null,
+    swatch: ?Id = null,
+    color: ?Id = null,
+    text: ?Id = null,
+    pick: ?Id = null,
+    reset: ?Id = null,
+};
+
+pub const State = struct {
+    props: []Prop = &.{},
+    /// Visible row to property; the first `list.count` entries are valid.
+    vis: []u32 = &.{},
+    parts: []Parts = &.{},
+    /// The shared name column, canvas pixels.
+    name_w: f32 = 150,
+    popup: ?Id = null,
+    divider: ?Id = null,
+    /// A row is being filled: the events of its controls are the grid's own writes.
+    filling: bool = false,
+};
+
+const min_name_w: f32 = 40;
+const reset_tip = "Reset to default";
+
+pub fn release(c: *Controls, ctl: *controls.Control) void {
+    const st = ctl.grid orelse return;
+    if (st.vis.len != 0) c.gpa.free(st.vis);
+    if (st.parts.len != 0) c.gpa.free(st.parts);
+    c.gpa.destroy(st);
+    ctl.grid = null;
+}
+
+fn gridIndex(c: *const Controls, id: Id) ?u32 {
+    const ci = c.controlOf(id) orelse return null;
+    return if (c.list.items[ci].kind == .property_grid) ci else null;
+}
+
+fn ensureState(c: *Controls, ci: u32) Error!*State {
+    const ctl = &c.list.items[ci];
+    if (ctl.grid) |st| return st;
+    const st = try c.gpa.create(State);
+    st.* = .{};
+    ctl.grid = st;
+    return st;
+}
+
+// ── rows ─────────────────────────────────────────────────────────────────────────────────────
+
+fn named(rt: *const ui.tree.Tree, at: Index, name: []const u8) ?Id {
+    const i = Controls.findNamed(rt, at, name, name) orelse return null;
+    return rt.publicId(i);
+}
+
+fn mark(c: *Controls, id: ?Id, grid: Id, slot: usize, field: Field) void {
+    const ci = c.controlOf(id orelse return) orelse return;
+    c.list.items[ci].part = .{ .grid = grid, .slot = @intCast(slot), .field = field };
+}
+
+fn reserve(c: *Controls, id: ?Id, bytes: usize) Error!void {
+    const node = id orelse return;
+    if (c.screen.runtime.readNode(node)) |n| if (n.p.text != null) try c.screen.node(node).reserveText(bytes, null);
+}
+
+/// Called by `setRows` of a property grid: binds the controls of every row, finds the row nodes and marks the controls
+/// as parts of the grid. Allocates.
+pub fn attachRows(c: *Controls, ci: u32) Error!void {
+    const st = try ensureState(c, ci);
+    c.has_grid = true;
+    if (st.parts.len != 0) c.gpa.free(st.parts);
+    st.parts = &.{};
+    const rows = c.list.items[ci].list.rows;
+    const parts = try c.gpa.alloc(Parts, rows.len);
+    st.parts = parts;
+    const rt = &c.screen.runtime;
+    const grid = c.list.items[ci].id;
+    for (rows, parts, 0..) |r, *p, s| {
+        // Binding grows the control table: nothing may point into it across the call.
+        try c.bindTree(r.id);
+        const at = rt.slot(r.id).?;
+        p.* = .{
+            .name = named(rt, at, "Name"),
+            .expander = named(rt, at, "Expander"),
+            .check = named(rt, at, "Check"),
+            .num = .{ named(rt, at, "Num1"), named(rt, at, "Num2"), named(rt, at, "Num3"), named(rt, at, "Num4") },
+            .drop = named(rt, at, "Drop"),
+            .swatch = named(rt, at, "Swatch"),
+            .text = named(rt, at, "Text"),
+            .pick = named(rt, at, "Pick"),
+            .reset = named(rt, at, "Reset"),
+        };
+        if (p.drop) |d| p.drop_label = named(rt, rt.slot(d).?, "Label");
+        if (p.swatch) |sw| p.color = named(rt, rt.slot(sw).?, "Color") orelse sw;
+        mark(c, p.check, grid, s, .check);
+        for (p.num, [_]Field{ .num0, .num1, .num2, .num3 }) |n, f| mark(c, n, grid, s, f);
+        mark(c, p.drop, grid, s, .drop);
+        mark(c, p.swatch, grid, s, .swatch);
+        mark(c, p.pick, grid, s, .pick);
+        mark(c, p.reset, grid, s, .reset);
+        for ([_]?Id{ p.name, p.text, p.drop_label }) |label| try reserve(c, label, 128);
+        // The first write of a tint and of each state grows a buffer: do it now.
+        if (p.color) |node| try c.screen.node(node).set(.tint, "#000000");
+        for ([_]?Id{ p.expander, r.id }) |node| if (node) |n| for ([_][]const u8{ "collapsed", "expanded" }) |name| {
+            c.screen.runtime.checkState(n, "expander", name) catch |err| switch (err) {
+                error.UnknownState, error.UnknownNode => {},
+                else => return err,
+            };
+        };
+        for ([_][]const u8{ "section", "prop" }) |name| c.screen.runtime.checkState(r.id, "row_kind", name) catch |err| switch (err) {
+            error.UnknownState, error.UnknownNode => {},
+            else => return err,
+        };
+    }
+    if (rt.slot(c.list.items[ci].id)) |at| {
+        st.divider = named(rt, at, "Divider");
+        mark(c, st.divider, grid, 0, .divider);
+    }
+}
+
+/// The rows are gone (`setRows` again): their parts go with them.
+pub fn detachRows(c: *Controls, ci: u32) void {
+    const st = c.list.items[ci].grid orelse return;
+    if (st.parts.len != 0) c.gpa.free(st.parts);
+    st.parts = &.{};
+}
+
+fn setVisible(c: *Controls, id: ?Id, on: bool) Error!void {
+    if (id) |node| try c.screen.node(node).set(.visible, on);
+}
+
+fn setText(c: *Controls, id: ?Id, text: []const u8) Error!void {
+    if (id) |node| try c.screen.node(node).set(.text, .{ .literal = text });
+}
+
+fn tip(c: *Controls, id: ?Id, text: []const u8) void {
+    if (id) |node| c.setTooltip(node, text);
+}
+
+fn setStateAny(c: *Controls, node: ?Id, fallback: Id, category: []const u8, name: []const u8) Error!void {
+    if (node) |n| if (try c.setState(n, category, name)) return;
+    _ = try c.setState(fallback, category, name);
+}
+
+fn compatible(kind: Kind, v: Value) bool {
+    return switch (kind) {
+        .section => v == .none,
+        .bool => v == .bool,
+        .int => v == .int,
+        .float => v == .float,
+        .choice => v == .choice,
+        .string, .asset => v == .string,
+        .color => v == .color,
+        .vec2 => v == .vec2,
+        .rect => v == .rect,
+    };
+}
+
+fn formatValue(buf: []u8, p: *const Prop) []const u8 {
+    if (p.mixed) return "\u{2014}";
+    const d: usize = p.decimals;
+    const out: ?[]const u8 = switch (p.value) {
+        .none => "",
+        .bool => |b| if (b) "true" else "false",
+        .int => |i| std.fmt.bufPrint(buf, "{d}", .{i}) catch null,
+        .float => |f| std.fmt.bufPrint(buf, "{d:.[1]}", .{ f, d }) catch null,
+        .choice => |i| if (i < p.items.len) p.items[i] else "",
+        .string => |s| s,
+        .color => |k| std.fmt.bufPrint(buf, "#{x:0>2}{x:0>2}{x:0>2}{x:0>2}", .{ k[0], k[1], k[2], k[3] }) catch null,
+        .vec2 => |v| std.fmt.bufPrint(buf, "{d:.[2]}, {d:.[2]}", .{ v[0], v[1], d }) catch null,
+        .rect => |v| std.fmt.bufPrint(buf, "{d:.[4]}, {d:.[4]}, {d:.[4]}, {d:.[4]}", .{ v[0], v[1], v[2], v[3], d }) catch null,
+    };
+    return out orelse "\u{2026}";
+}
+
+fn numbers(p: *const Prop) [4]f32 {
+    return switch (p.value) {
+        .int => |i| .{ @floatFromInt(i), 0, 0, 0 },
+        .float => |f| .{ @floatCast(f), 0, 0, 0 },
+        .vec2 => |v| .{ v[0], v[1], 0, 0 },
+        .rect => |v| v,
+        else => @splat(0),
+    };
+}
+
+/// Called by the list when a row shows a new property (or after a refresh): shows the nodes its kind needs and its value.
+/// Nothing here may finish the list or raise an event: the row is being filled from the list's own sync.
+pub fn fillRow(c: *Controls, ci: u32, slot: usize) Error!void {
+    const ctl = &c.list.items[ci];
+    const st = ctl.grid orelse return;
+    if (slot >= st.parts.len) return;
+    const row = ctl.list.rows[slot];
+    const p = &st.props[st.vis[row.index]];
+    const parts = st.parts[slot];
+    st.filling = true;
+    defer st.filling = false;
+    const section = p.kind == .section;
+    const editable = !p.read_only and !section;
+    const mixed = p.mixed and !section;
+    const nums: usize = if (!editable) 0 else switch (p.kind) {
+        .int, .float => 1,
+        .vec2 => 2,
+        .rect => 4,
+        else => 0,
+    };
+    const text_shown = !section and (p.kind == .string or p.kind == .asset or p.read_only or (mixed and p.kind == .color));
+
+    _ = try c.setState(row.id, "row_kind", if (section) "section" else "prop");
+    try setText(c, parts.name, p.name);
+    if (parts.name) |n| try c.screen.node(n).set(.w, if (section) .fill else .{ .px = st.name_w });
+    try setVisible(c, parts.expander, section);
+    if (section) try setStateAny(c, parts.expander, row.id, "expander", if (p.collapsed) "collapsed" else "expanded");
+    try setVisible(c, parts.check, editable and p.kind == .bool);
+    try setVisible(c, parts.drop, editable and p.kind == .choice);
+    try setVisible(c, parts.swatch, !section and p.kind == .color and !mixed);
+    try setVisible(c, parts.pick, editable and p.kind == .asset);
+    try setVisible(c, parts.text, text_shown);
+    const reset = editable and !mixed and (if (p.default) |d| !eql(p.value, d) else false);
+    try setVisible(c, parts.reset, reset);
+    for (parts.num, 0..) |n, k| try setVisible(c, n, k < nums);
+
+    var buf: [256]u8 = undefined;
+    if (text_shown) try setText(c, parts.text, formatValue(&buf, p));
+    if (editable and p.kind == .bool and parts.check != null) {
+        try c.setChecked(parts.check.?, if (mixed) null else p.value == .bool and p.value.bool);
+    }
+    if (editable and p.kind == .choice) {
+        try setText(c, parts.drop_label, if (mixed) "\u{2014}" else formatValue(&buf, p));
+        if (parts.drop) |d| if (c.controlOf(d)) |di| {
+            c.list.items[di].dropdown.selected = if (!mixed and p.value == .choice) p.value.choice else null;
+        };
+    }
+    if (p.kind == .color and !mixed) if (parts.color) |node| if (p.value == .color) {
+        const k = p.value.color;
+        var hex: [7]u8 = undefined;
+        _ = std.fmt.bufPrint(&hex, "#{x:0>2}{x:0>2}{x:0>2}", .{ k[0], k[1], k[2] }) catch unreachable;
+        try c.screen.node(node).set(.tint, &hex);
+        try c.screen.node(node).set(.alpha, k[3]);
+    };
+    if (nums > 0) {
+        const values = numbers(p);
+        const whole = p.kind == .int;
+        const range_ok = p.min < p.max;
+        const step: f32 = if (p.step > 0) p.step else if (whole) 1 else 0.1;
+        for (parts.num[0..nums], 0..) |maybe, k| {
+            const n = maybe orelse continue;
+            const ni = c.controlOf(n) orelse continue;
+            try widgets.setFields(c, ni, if (range_ok) p.min else -100_000, if (range_ok) p.max else 100_000, step, if (whole) 0 else p.decimals, values[k]);
+            if (mixed) try setText(c, c.list.items[ni].value.text, "\u{2014}");
+            tip(c, n, p.desc);
+        }
+    }
+    tip(c, parts.check, p.desc);
+    tip(c, parts.drop, p.desc);
+    tip(c, parts.swatch, p.desc);
+    tip(c, parts.pick, p.desc);
+    tip(c, parts.reset, reset_tip);
+}
+
+// ── data ─────────────────────────────────────────────────────────────────────────────────────
+
+fn rebuildVis(st: *State) u32 {
+    var n: u32 = 0;
+    var hidden = false;
+    for (st.props, 0..) |p, i| {
+        if (p.kind == .section) {
+            hidden = p.collapsed;
+        } else if (hidden) continue;
+        st.vis[n] = @intCast(i);
+        n += 1;
+    }
+    return n;
+}
+
+fn lowerBound(vis: []const u32, prop: u32) u32 {
+    var lo: usize = 0;
+    var hi = vis.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (vis[mid] < prop) lo = mid + 1 else hi = mid;
+    }
+    return @intCast(lo);
+}
+
+fn visIndex(st: *const State, count: u32, prop: u32) ?u32 {
+    const i = lowerBound(st.vis[0..count], prop);
+    return if (i < count and st.vis[i] == prop) i else null;
+}
+
+/// See `Controls.setProps`.
+pub fn setProps(c: *Controls, id: Id, list: []Prop, popup: ?Id) Error!void {
+    const ci = gridIndex(c, id) orelse return error.UnknownNode;
+    if (c.list.items[ci].list.dynamic or list.len > std.math.maxInt(u32)) return error.InvalidValue;
+    const st = try ensureState(c, ci);
+    if (st.vis.len < list.len) {
+        const vis = try c.gpa.alloc(u32, list.len);
+        if (st.vis.len != 0) c.gpa.free(st.vis);
+        st.vis = vis;
+    }
+    for (list) |p| if (p.kind != .section and !p.mixed and !(p.value == .none or compatible(p.kind, p.value))) return error.InvalidValue;
+    st.props = list;
+    st.popup = popup;
+    try lists.resizeInPlace(c, ci, rebuildVis(st), .{});
+    try placeDivider(c, ci);
+}
+
+pub fn setValue(c: *Controls, id: Id, index: u32, value: Value, mixed: bool) Error!void {
+    const ci = gridIndex(c, id) orelse return error.UnknownNode;
+    const st = c.list.items[ci].grid orelse return error.UnknownNode;
+    if (index >= st.props.len) return error.InvalidValue;
+    const p = &st.props[index];
+    if (!mixed) {
+        if (!compatible(p.kind, value)) return error.InvalidValue;
+        p.value = value;
+    }
+    p.mixed = mixed;
+    try showProp(c, ci, index);
+}
+
+/// Fills the row that shows property `index`, if any.
+fn showProp(c: *Controls, ci: u32, index: u32) Error!void {
+    const ctl = &c.list.items[ci];
+    const st = ctl.grid.?;
+    const v = visIndex(st, ctl.list.count, index) orelse return;
+    for (ctl.list.rows, 0..) |r, slot| if (r.index == v) try fillRow(c, ci, slot);
+    try c.finish();
+}
+
+pub fn rowNode(c: *const Controls, id: Id, index: u32) ?Id {
+    const ci = gridIndex(c, id) orelse return null;
+    const st = c.list.items[ci].grid orelse return null;
+    const v = visIndex(st, c.list.items[ci].list.count, index) orelse return null;
+    return lists.rowNode(c, id, v);
+}
+
+pub fn refresh(c: *Controls, id: Id) Error!void {
+    const ci = gridIndex(c, id) orelse return error.UnknownNode;
+    const st = c.list.items[ci].grid orelse return error.UnknownNode;
+    // The count may have changed with the data.
+    try lists.resizeInPlace(c, ci, rebuildVis(st), .{});
+    try placeDivider(c, ci);
+}
+
+pub fn setCollapsed(c: *Controls, id: Id, index: u32, collapsed: bool) Error!void {
+    const ci = gridIndex(c, id) orelse return error.UnknownNode;
+    const st = c.list.items[ci].grid orelse return error.UnknownNode;
+    if (index >= st.props.len or st.props[index].kind != .section) return error.InvalidValue;
+    try collapse(c, ci, index, collapsed);
+}
+
+fn collapse(c: *Controls, ci: u32, index: u32, collapsed: bool) Error!void {
+    const ctl = &c.list.items[ci];
+    const st = ctl.grid.?;
+    const p = &st.props[index];
+    if (p.collapsed == collapsed) return;
+    p.collapsed = collapsed;
+    try lists.resizeInPlace(c, ci, rebuildVis(st), .{});
+    c.emit(.{ .kind = .toggled, .node = ctl.id, .index = index, .checked = !collapsed });
+}
+
+pub fn nameWidth(c: *const Controls, id: Id) ?f32 {
+    const ci = gridIndex(c, id) orelse return null;
+    return (c.list.items[ci].grid orelse return null).name_w;
+}
+
+pub fn setNameWidth(c: *Controls, id: Id, w: f32) Error!void {
+    const ci = gridIndex(c, id) orelse return error.UnknownNode;
+    const st = c.list.items[ci].grid orelse return error.UnknownNode;
+    if (!std.math.isFinite(w)) return error.InvalidValue;
+    const rt = &c.screen.runtime;
+    const room = if (rt.slot(c.list.items[ci].clip)) |clip| rt.nodes[clip].rect.w else 0;
+    st.name_w = std.math.clamp(w, min_name_w, @max(min_name_w, room - min_name_w));
+    lists.invalidateRows(c, id);
+    try placeDivider(c, ci);
+    try c.finish();
+}
+
+/// The divider sits on the right edge of the name column (its `x` offset from the grid).
+fn placeDivider(c: *Controls, ci: u32) Error!void {
+    const st = c.list.items[ci].grid.?;
+    const d = st.divider orelse return;
+    const rt = &c.screen.runtime;
+    const w = if (rt.readNode(d)) |n| switch (n.p.size.w) {
+        .px => |px| px,
+        else => 0,
+    } else 0;
+    try c.screen.node(d).set(.x, st.name_w - w / 2);
+}
+
+// ── input ────────────────────────────────────────────────────────────────────────────────────
+
+/// The property and row slot a part belongs to.
+const Where = struct { ci: u32, st: *State, slot: usize, index: u32 };
+
+fn whereIs(c: *Controls, part: Part) ?Where {
+    const gi = c.controlOf(part.grid) orelse return null;
+    const st = c.list.items[gi].grid orelse return null;
+    const slot: usize = part.slot;
+    const rows = c.list.items[gi].list.rows;
+    if (slot >= rows.len or rows[slot].index == lists.none) return null;
+    return .{ .ci = gi, .st = st, .slot = slot, .index = st.vis[rows[slot].index] };
+}
+
+fn emitProp(c: *Controls, grid: Id, index: u32, value: Value, committed: bool) void {
+    c.push(.{ .kind = .prop_changed, .node = grid, .index = index, .prop = value });
+    if (committed) c.push(.{ .kind = .prop_committed, .node = grid, .index = index, .prop = value });
+}
+
+/// The value the number fields of a row hold now.
+fn composed(c: *Controls, w: Where) Value {
+    const p = &w.st.props[w.index];
+    const parts = w.st.parts[w.slot];
+    var v: [4]f32 = @splat(0);
+    for (parts.num, 0..) |n, k| {
+        const ni = c.controlOf(n orelse continue) orelse continue;
+        v[k] = c.list.items[ni].value.value;
+    }
+    return switch (p.kind) {
+        .int => .{ .int = @intFromFloat(@round(v[0])) },
+        .float => .{ .float = v[0] },
+        .vec2 => .{ .vec2 = .{ v[0], v[1] } },
+        else => .{ .rect = v },
+    };
+}
+
+/// Called by `Controls.emit` for every event: the events of the controls inside grid rows become property events (or,
+/// while a row is filled, nothing). Returns whether the event was consumed.
+pub fn intercept(c: *Controls, e: Event) bool {
+    const ci = c.controlOf(e.node) orelse return false;
+    const part = c.list.items[ci].part orelse return false;
+    const gi = c.controlOf(part.grid) orelse return true;
+    const st = c.list.items[gi].grid orelse return true;
+    if (st.filling) return true;
+    if (part.field == .divider) {
+        if (e.kind == .drag) {
+            const w = st.name_w + e.dx / c.screen.runtime.scale;
+            setNameWidth(c, part.grid, w) catch {};
+        }
+        return true;
+    }
+    const w = whereIs(c, part) orelse return true;
+    const grid = c.list.items[gi].id;
+    const p = &st.props[w.index];
+    switch (part.field) {
+        .check => if (e.kind == .toggled) emitProp(c, grid, w.index, .{ .bool = e.checked == true }, true),
+        .num0, .num1, .num2, .num3 => switch (e.kind) {
+            .value_changed => emitProp(c, grid, w.index, composed(c, w), false),
+            .value_committed => c.push(.{ .kind = .prop_committed, .node = grid, .index = w.index, .prop = composed(c, w) }),
+            .edit_request => c.push(.{ .kind = .edit_request, .node = grid, .index = w.index, .aux = @intFromEnum(part.field) - @intFromEnum(Field.num0), .x = e.x, .y = e.y }),
+            else => {},
+        },
+        .drop => if (e.kind == .selected) emitProp(c, grid, w.index, .{ .choice = e.index }, true),
+        .swatch => if (e.kind == .clicked and !p.read_only) c.push(.{ .kind = .color_request, .node = grid, .index = w.index }),
+        .pick => if (e.kind == .clicked) c.push(.{ .kind = .pick_request, .node = grid, .index = w.index }),
+        .reset => if (e.kind == .clicked) c.push(.{ .kind = .reset, .node = grid, .index = w.index }),
+        .divider => unreachable,
+    }
+    return true;
+}
+
+/// A dropdown of a grid row is about to open: link it to the shared popup with the property's items.
+pub fn beforeDropdown(c: *Controls, di: u32) Error!void {
+    const part = c.list.items[di].part orelse return;
+    if (part.field != .drop) return;
+    const w = whereIs(c, part) orelse return;
+    const popup = w.st.popup orelse return;
+    const p = &w.st.props[w.index];
+    const id = c.list.items[di].id;
+    try widgets.setDropdown(c, id, popup, p.items);
+    c.list.items[di].dropdown.selected = if (!p.mixed and p.value == .choice and p.value.choice < p.items.len) p.value.choice else null;
+}
+
+/// A click on the grid itself (not on a control of a row): a section header toggles, the text of a string or asset
+/// property asks the caller to edit it.
+pub fn click(c: *Controls, ci: u32, x: f32, y: f32) Error!void {
+    const ctl = &c.list.items[ci];
+    const st = ctl.grid orelse return;
+    const h = try c.hitAt(x, y) orelse return;
+    const v = lists.rowAt(c, ci, h) orelse return;
+    const index = st.vis[v];
+    const p = &st.props[index];
+    if (p.kind == .section) return collapse(c, ci, index, !p.collapsed);
+    if (p.read_only or (p.kind != .string and p.kind != .asset)) return;
+    for (ctl.list.rows, 0..) |r, slot| if (r.index == v and slot < st.parts.len) {
+        const text = st.parts[slot].text orelse return;
+        if (Controls.isWithin(&c.screen.runtime, h, text)) c.emit(.{ .kind = .edit_request, .node = ctl.id, .index = index, .x = x, .y = y });
+        return;
+    };
+}
+
+/// The mouse is over control `ci`: a grid shows the description of the row under it as its tooltip, and starts the
+/// tooltip over when the row changes.
+pub fn hoverSync(c: *Controls, ci: ?u32) Error!void {
+    const n = ci orelse return;
+    const ctl = &c.list.items[n];
+    if (ctl.kind != .property_grid) return;
+    const st = ctl.grid orelse return;
+    const desc: []const u8 = if (ctl.list.hot) |v| (if (v < ctl.list.count) st.props[st.vis[v]].desc else "") else "";
+    if (desc.ptr == ctl.tooltip.ptr and desc.len == ctl.tooltip.len) return;
+    ctl.tooltip = desc;
+    if (c.tip.ctl == n) {
+        try widgets.hideTip(c);
+        c.tip.ctl = null;
+    }
+}

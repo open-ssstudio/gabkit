@@ -1,0 +1,18 @@
+.{
+    .kind = .component,
+    .name = "PBtn",
+    .root = .{
+        .name = "PBtn",
+        .size = .{ .w = 30, .h = 24 },
+    },
+    .behaviors = .{"button"},
+    .states = .{
+        .button = .{
+            .enabled = .{.{ "", .alpha, 20 }},
+            .highlighted = .{.{ "", .alpha, 30 }},
+            .pushed = .{.{ "", .alpha, 40 }},
+            .disabled = .{.{ "", .alpha, 50 }},
+            .focused = .{.{ "", .alpha, 60 }},
+        },
+    },
+}

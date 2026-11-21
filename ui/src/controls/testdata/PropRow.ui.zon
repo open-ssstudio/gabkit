@@ -1,0 +1,37 @@
+.{
+    .kind = .component,
+    .name = "PropRow",
+    .root = .{
+        .name = "PropRow",
+        .size = .{ .w = .{ .percent = 100 }, .h = 24 },
+        .layout = .{ .row = .{} },
+        .children = .{
+            .{ .name = "Expander", .instance = "TExp" },
+            .{
+                .name = "Name",
+                .size = .{ .w = 100, .h = 24 },
+                .text = .{ .style = "body", .wrap = .none },
+            },
+            .{ .name = "Check", .instance = "PChk" },
+            .{ .name = "Num1", .instance = "PNum" },
+            .{ .name = "Num2", .instance = "PNum" },
+            .{ .name = "Num3", .instance = "PNum" },
+            .{ .name = "Num4", .instance = "PNum" },
+            .{ .name = "Drop", .instance = "PDd" },
+            .{ .name = "Swatch", .instance = "PSw" },
+            .{
+                .name = "Text",
+                .size = .{ .w = .fill, .h = 24 },
+                .text = .{ .style = "body", .wrap = .none },
+            },
+            .{ .name = "Pick", .instance = "PBtn" },
+            .{ .name = "Reset", .instance = "PBtn" },
+        },
+    },
+    .states = .{
+        .list_row = .{
+            .normal = .{.{ "", .alpha, 100 }},
+            .highlighted = .{.{ "", .alpha, 120 }},
+        },
+    },
+}

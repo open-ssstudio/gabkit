@@ -1089,4 +1089,6 @@ test "forget ends a drag that dies with its control" {
 
 test {
     _ = @import("widgets_test.zig");
+    _ = @import("tree_test.zig");
+    _ = @import("props_test.zig");
 }

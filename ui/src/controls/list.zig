@@ -12,6 +12,8 @@ const builtin = @import("builtin");
 const ui = @import("gk_ui");
 const controls = @import("controls.zig");
 const widgets = @import("widgets.zig");
+const treeview = @import("tree.zig");
+const propgrid = @import("props.zig");
 const Controls = controls.Controls;
 const Id = controls.Id;
 const Error = controls.Error;
@@ -92,7 +94,15 @@ pub const List = struct {
 pub const Range = struct { first: u32, count: u32 };
 pub const How = enum { replace, toggle, range };
 
+/// The control of a recycled list: a list view, or the tree view and property grid built on the same recycler.
 pub fn listControl(c: *const Controls, id: Id) ?u32 {
+    const ci = c.controlOf(id) orelse return null;
+    return if (Controls.isList(c.list.items[ci].kind)) ci else null;
+}
+
+/// Like `listControl` for the plain list view only: `setCount`, `setItems`, `insertItems` and the selection calls
+/// do not apply to a tree view or a property grid, whose item count and selection follow their data.
+fn plainList(c: *const Controls, id: Id) ?u32 {
     const ci = c.controlOf(id) orelse return null;
     return if (c.list.items[ci].kind == .list_view) ci else null;
 }
@@ -261,9 +271,16 @@ fn clipHeight(c: *const Controls, ci: u32) f32 {
 
 fn clearRows(c: *Controls, ci: u32) void {
     const l = &c.list.items[ci].list;
-    for (l.rows) |r| c.screen.removeItem(r.id) catch {};
-    if (l.rows.len != 0) c.gpa.free(l.rows);
+    // Emptied first: `forget` finishes the controls, which must not touch rows that are going away.
+    const old = l.rows;
     l.rows = &.{};
+    const grid = c.list.items[ci].kind == .property_grid;
+    for (old) |r| {
+        if (grid) c.forget(r.id) catch {};
+        c.screen.removeItem(r.id) catch {};
+    }
+    if (old.len != 0) c.gpa.free(old);
+    if (grid) propgrid.detachRows(c, ci);
 }
 
 pub const RowsOptions = struct {
@@ -315,6 +332,7 @@ pub fn setRows(c: *Controls, id: Id, component: []const u8, o: RowsOptions) Erro
     l.component = hash;
     l.warned = false;
     try applyHeight(c, ci);
+    if (c.list.items[ci].kind == .property_grid) try propgrid.attachRows(c, ci);
     try c.finish();
 }
 
@@ -423,9 +441,20 @@ fn commit(c: *Controls, ci: u32, n: u32, m: Map, st: Staged, reset_rows: bool) v
 /// heights already measured stay with their items; for changes anywhere else use `insertItems` and `removeItems`.
 /// A dynamic list reallocates its height store and a multi selection its bit set here; on an error nothing changed.
 pub fn setCount(c: *Controls, id: Id, n: u32) Error!void {
-    const ci = listControl(c, id) orelse return error.UnknownNode;
+    const ci = plainList(c, id) orelse return error.UnknownNode;
     const st = try stage(c, ci, n, .{});
     commit(c, ci, n, .{}, st, false);
+    try applyHeight(c, ci);
+    try c.finish();
+}
+
+/// Changes the item count to `n` for a fixed-height list without allocating, for lists whose items are a view of other
+/// data (the tree view and the property grid): the items from `m.at` on shift by `m.ins` up and `m.rem` down (the identity
+/// map for a rebuilt view), the scroll anchor moves with them and every row is bound again. The selection bits (a tree's) are the caller's to rewrite.
+pub fn resizeInPlace(c: *Controls, ci: u32, n: u32, m: Map) Error!void {
+    const l = &c.list.items[ci].list;
+    std.debug.assert(!l.dynamic and m.at <= l.count and m.rem <= l.count - m.at);
+    commit(c, ci, n, m, .{ .bits = null, .heights = null }, true);
     try applyHeight(c, ci);
     try c.finish();
 }
@@ -445,7 +474,7 @@ pub fn removeItems(c: *Controls, id: Id, at: u32, n: u32, items: ?[]const []cons
 }
 
 fn reshape(c: *Controls, id: Id, m: Map, items: ?[]const []const u8) Error!void {
-    const ci = listControl(c, id) orelse return error.UnknownNode;
+    const ci = plainList(c, id) orelse return error.UnknownNode;
     const l = &c.list.items[ci].list;
     if (m.at > l.count or @as(u64, m.at) + m.rem > l.count or @as(u64, l.count) + m.ins - m.rem > std.math.maxInt(u32)) return error.InvalidValue;
     const n = l.count - m.rem + m.ins;
@@ -560,6 +589,11 @@ fn allocBits(c: *Controls, l: *const List, n: u32, m: Map) Error![]u64 {
 fn growLabels(c: *Controls, l: *List, items: []const []const u8) Error!void {
     var longest: usize = 0;
     for (items) |item| longest = @max(longest, item.len);
+    try growLabelBytes(c, l, longest);
+}
+
+/// Reserves every row's `Label` for `longest` bytes.
+pub fn growLabelBytes(c: *Controls, l: *List, longest: usize) Error!void {
     if (longest <= l.label_bytes) return;
     for (l.rows) |r| if (r.label) |label| try c.screen.node(label).reserveText(longest, null);
     l.label_bytes = longest;
@@ -567,7 +601,7 @@ fn growLabels(c: *Controls, l: *List, items: []const []const u8) Error!void {
 
 /// A list of plain strings: sets the count and fills each row's `Label` itself. The slice must outlive the list.
 pub fn setItems(c: *Controls, id: Id, items: []const []const u8) Error!void {
-    const ci = listControl(c, id) orelse return error.UnknownNode;
+    const ci = plainList(c, id) orelse return error.UnknownNode;
     const l = &c.list.items[ci].list;
     try growLabels(c, l, items);
     l.items = items;
@@ -576,7 +610,7 @@ pub fn setItems(c: *Controls, id: Id, items: []const []const u8) Error!void {
 
 /// Multi selection: Ctrl+click toggles, Shift+click and Shift+arrows select a range. Allocates.
 pub fn setMultiSelect(c: *Controls, id: Id, on: bool) Error!void {
-    const ci = listControl(c, id) orelse return error.UnknownNode;
+    const ci = plainList(c, id) orelse return error.UnknownNode;
     const l = &c.list.items[ci].list;
     if (l.multi == on) return;
     if (on) {
@@ -645,7 +679,7 @@ fn setBit(l: *List, index: u32) void {
 }
 
 pub fn select(c: *Controls, id: Id, index: ?u32) Error!void {
-    const ci = listControl(c, id) orelse return error.UnknownNode;
+    const ci = plainList(c, id) orelse return error.UnknownNode;
     const l = &c.list.items[ci].list;
     if (index) |i| {
         selectRow(c, ci, i, .replace);
@@ -719,7 +753,7 @@ pub fn rowAt(c: *Controls, ci: u32, handler: Id) ?u32 {
     return null;
 }
 
-fn setLabel(c: *Controls, label: Id, text: []const u8) Error!void {
+pub fn setLabel(c: *Controls, label: Id, text: []const u8) Error!void {
     try c.screen.node(label).set(.text, .{ .literal = text });
 }
 
@@ -798,10 +832,20 @@ fn bindWindow(c: *Controls, ci: u32) Error!void {
             try c.screen.node(r.id).set(.visible, true);
             r.shown = true;
         }
-        if (r.dirty) if (l.items) |items| {
-            if (r.label) |label| try setLabel(c, label, items[r.index]);
-            r.dirty = false;
-            r.measure = l.dynamic;
+        if (r.dirty) switch (ctl.kind) {
+            .tree_view => {
+                try treeview.fillRow(c, ci, r);
+                r.dirty = false;
+            },
+            .property_grid => {
+                try propgrid.fillRow(c, ci, s);
+                r.dirty = false;
+            },
+            else => if (l.items) |items| {
+                if (r.label) |label| try setLabel(c, label, items[r.index]);
+                r.dirty = false;
+                r.measure = l.dynamic;
+            },
         };
     }
     l.short = 0;
@@ -894,7 +938,9 @@ pub fn scrollIndex(c: *Controls, ci: u32, index: u32) Error!void {
 }
 
 fn moveCursor(c: *Controls, ci: u32, to: u32, mods: Mods) Error!void {
-    selectRow(c, ci, to, if (mods.shift) .range else .replace);
+    if (c.list.items[ci].kind == .tree_view) {
+        treeview.selectRow(c, ci, to, if (mods.shift) .range else .replace);
+    } else selectRow(c, ci, to, if (mods.shift) .range else .replace);
     try scrollIndex(c, ci, to);
 }
 
@@ -944,8 +990,9 @@ pub fn clickRow(c: *Controls, ci: u32, x: f32, y: f32) Error!void {
     try pick(c, ci, index);
 }
 
-fn pick(c: *Controls, ci: u32, index: u32) Error!void {
+pub fn pick(c: *Controls, ci: u32, index: u32) Error!void {
     const ctl = &c.list.items[ci];
+    if (ctl.kind == .tree_view) return treeview.activate(c, ci, index);
     if (ctl.list.owner) |dropdown| if (widgets.dropdownControl(c, dropdown) != null) return widgets.pickDropdown(c, dropdown, index);
     c.emit(.{ .kind = .clicked, .node = ctl.id, .index = index });
 }

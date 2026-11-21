@@ -21,6 +21,8 @@
 //! | number field  | `number_field`             | none                                         |
 //! | list view     | `list_view`                | none                                         |
 //! | dropdown      | `dropdown`                 | none                                         |
+//! | tree view     | `tree_view`                | none                                         |
+//! | property grid | `property_grid`            | none                                         |
 //!
 //! States: native `enabled`, `highlighted`, `pushed`, `disabled`, `focused`; Gum `Enabled`, `Highlighted`, `Pushed`,
 //! `Disabled`, `Focused`. Checked kinds append `_on`, `_off` or `_indeterminate` (`pushed_on`) or `On`, `Off`,
@@ -81,6 +83,48 @@
 //! * A press focuses a slider, number field, list view or dropdown (as a text input), and focusing any control scrolls
 //!   the scroll views around it the minimum that shows it.
 //!
+//! The U4e editor widgets (`tree.zig` and `props.zig` hold the logic; both are recycled lists, so `setRows`, `scrollTo`,
+//! `visibleRange`, `rowNode` and the scroll rules above apply; `setCount`, `setItems` and `select` do not, the data
+//! gives the count and the selection):
+//! * Tree view: `setRows(tree, "TreeRow", .{})` (a FIXED row height) then `setNodes(tree, nodes)` with a flat pre-order
+//!   array of `tree.Node` the caller owns (depth, `has_children`, `expanded`, `selected`, label, icon): the tree writes
+//!   `expanded` and `selected` into it, so the flags travel with the nodes when the caller moves them, and the node index
+//!   is the id in every event (`Event.index`; it changes with a move, so call `setNodes` again). A row component holds
+//!   `Indent` (width `depth * Options.indent`), `Expander` (category `expander`, states `collapsed`, `expanded`, `leaf`;
+//!   on the node, else on the row), an optional `Icon` (category `icon`, state `i<n>`, hidden for icon 0) and `Label`, and
+//!   takes the `list_row` and `drop_target` (`none`, `drop_into`) states. Click the expander, or Left and Right, to fold
+//!   (`toggled`, `checked` = expanded, `index` = node); `expandNode`, `revealNode` (expands ancestors, scrolls),
+//!   `scrollToNode`; folding allocates nothing, whatever the subtree size. Selection: click, Ctrl click (toggle), Shift
+//!   click (range from the anchor), Up, Down, Home, End, PageUp, PageDown with Shift ranges; `selected` (`index` = node,
+//!   `checked`), `selectNode`, `activeNode`, `nextSelectedNode`, `selectedNodeCount`. A double click or Enter raises
+//!   `activated`; F2, or a second click on the only selected row between 0.4 and 1.5 s after the first, raises
+//!   `rename_request` (the host maps F2 to `Key.f2`; `step` advances the clocks). A drag of a row (`Options.reorder`,
+//!   default on: the mouse's gesture, it replaces drag scrolling) selects it on press (a press on a selected row keeps
+//!   the selection so all of it moves), shows a node `DropLine` (a hidden child of `Inner` or of the tree) between rows
+//!   or the `drop_into` state on a row, scrolls the list near its top and bottom edges and raises `drop` on release:
+//!   `index` = target node, `aux` = `tree.DropPos` (`before` and `after` are siblings, `into` a child), the sources are
+//!   the selected nodes. A target in the subtree of a selected node shows nothing and raises nothing; `Node.no_drop_into`
+//!   turns `into` into before or after. The caller applies the move to its array and calls `setNodes`. `treeRowNode`
+//!   places a rename `TextInput`; `refreshNodes` shows changed labels.
+//! * Property grid: `setRows(grid, "PropRow", .{})` (a FIXED row height) then `setProps(grid, props, popup)` with an
+//!   array of `props.Prop` the caller owns (the grid writes `value`, `mixed` and `collapsed` back) and the hidden overlay
+//!   node holding a `list_view` (with rows) that every enum row shares for its dropdown. `setRows` binds the controls of
+//!   each pool row (`bindTree`), so the row component names its nodes: `Name`, `Expander` (sections), `Check`
+//!   (`check_box`), `Num1` to `Num4` (`number_field`; one for int and float, two for vec2, four for rect), `Drop`
+//!   (`dropdown` with a `Label`), `Swatch` (`button` with a `Color` node whose tint shows the color), `Text`, `Pick` and
+//!   `Reset` (`button`s); a row shows the nodes its kind needs and takes the states `list_row` (`normal`,
+//!   `highlighted`) and `row_kind` (`section`, `prop`). The grid raises `prop_changed` (live) and `prop_committed` with
+//!   `Event.index` = the property and `Event.prop` = the new `props.Value`; the controls inside rows raise no events of
+//!   their own. The caller applies the value and calls `setPropValue(index, value)` (which writes it into the array,
+//!   shows it and raises nothing); `setPropMixed` shows `—`. A click on a string or number raises `edit_request`
+//!   (`aux` = the field of a vec2 or rect; the caller swaps in a `TextInput` over `propRowNode`), a swatch
+//!   `color_request`, a pick button `pick_request`, the reset button `reset` (shown while the value differs from
+//!   `Prop.default`), a section header toggles (`toggled`). The tooltip of a property is its description. A node
+//!   `Divider` bound as a `draggable` resizes the shared name column (`setNameWidth`, `nameWidth`).
+//! * Both allocate in `setRows`, `setNodes` and `setProps` (and then only when the data outgrew the capacity of an earlier
+//!   call); folding, selection, dragging, editing, scrolling, `poll` and `step` allocate nothing once the text engine
+//!   has cached the visible text. A hot reload drops them: call `setRows` and `setNodes` or `setProps` again.
+//!
 //! Rules carried over from Gum (`FrameworkElement.GetDesiredState`, `InteractiveGue`, `ButtonBase`):
 //! * Desired state: disabled; pushed while a pointer pressed it and is still over it; focused; highlighted while a mouse
 //!   hovers it and nothing is pressed (never for touch); else enabled.
@@ -138,6 +182,8 @@ const scroll = @import("scroll.zig");
 const text_input = @import("text_input.zig");
 const widgets = @import("widgets.zig");
 const lists = @import("list.zig");
+const tree = @import("tree.zig");
+const props = @import("props.zig");
 const Allocator = std.mem.Allocator;
 const Tree = ui.tree.Tree;
 const Index = ui.tree.Index;
@@ -152,7 +198,7 @@ pub const Error = ui.tree.Error || ui.layout.Error || error{
     NotLaidOut,
 };
 
-pub const Kind = enum { button, toggle, check_box, radio_button, tab_group, scroll_view, text_input, draggable, slider, number_field, list_view, dropdown };
+pub const Kind = enum { button, toggle, check_box, radio_button, tab_group, scroll_view, text_input, draggable, slider, number_field, list_view, dropdown, tree_view, property_grid };
 
 pub const EventKind = enum {
     /// Push on an enabled control.
@@ -182,6 +228,24 @@ pub const EventKind = enum {
     edit_request,
     /// A popup closed (an outside press, Escape, a pick or `closePopup`); `Event.node` is the popup node.
     popup_closed,
+    /// Tree view: a row was activated by a double click or Enter; `Event.index` is its node.
+    activated,
+    /// Tree view: F2 or a slow second click on the selected row asks the caller to rename node `Event.index`: swap in a
+    /// `TextInput` over `treeRowNode`.
+    rename_request,
+    /// Tree view: the dragged rows (the selected nodes) were dropped on node `Event.index`; `Event.aux` is a
+    /// `tree.DropPos`. The caller applies the move and calls `setNodes` again.
+    drop,
+    /// Property grid: property `Event.index` changed (live, also while scrubbing); `Event.prop` is the new value.
+    prop_changed,
+    /// Property grid: the edit of property `Event.index` ended (release, Enter, a pick); `Event.prop` is the value.
+    prop_committed,
+    /// Property grid: the reset affordance of property `Event.index` was clicked.
+    reset,
+    /// Property grid: the swatch of color property `Event.index` was clicked: open a color picker.
+    color_request,
+    /// Property grid: the pick button of asset property `Event.index` was clicked: open an asset picker.
+    pick_request,
 };
 
 pub const Event = struct {
@@ -199,6 +263,10 @@ pub const Event = struct {
     focused: bool = false,
     canceled: bool = false,
     value: f32 = 0,
+    /// `drop`: the `tree.DropPos`. `edit_request` of a property grid: the field of a vec2 or rect (0 for the rest).
+    aux: u32 = 0,
+    /// `prop_changed` and `prop_committed`: the new value of property `index`.
+    prop: props.Value = .none,
 };
 
 pub const Device = enum {
@@ -249,6 +317,11 @@ pub const Control = struct {
     /// List view.
     list: lists.List = .{},
     dropdown: widgets.Dropdown = .{},
+    /// Tree view and property grid: the model state (allocated by `setNodes` and `setProps`).
+    tree: ?*tree.State = null,
+    grid: ?*props.State = null,
+    /// A control inside a property grid row: its events become the grid property events.
+    part: ?props.Part = null,
     /// Borrowed; shown by the tooltip node while the mouse rests on the control.
     tooltip: []const u8 = "",
     applied: ?Visual = null,
@@ -310,6 +383,8 @@ pub const Controls = struct {
     popups: [widgets.max_popups]widgets.Popup = undefined,
     popup_len: usize = 0,
     tip: widgets.Tip = .{},
+    /// A property grid has rows: events of their controls pass through `props.intercept`.
+    has_grid: bool = false,
 
     /// Binds every control the document's behaviors name, applies the initial visual states and allocates the event
     /// queue. `screen` must outlive the controls and not move.
@@ -344,6 +419,8 @@ pub const Controls = struct {
         if (ctl.tabs.len != 0) c.gpa.free(ctl.tabs);
         if (ctl.group.len != 0) c.gpa.free(@constCast(ctl.group));
         lists.release(c, &ctl.list);
+        tree.release(c, ctl);
+        props.release(c, ctl);
         ctl.* = undefined;
     }
 
@@ -386,8 +463,15 @@ pub const Controls = struct {
         c.len = 0;
     }
 
-    /// Internal: shared with `widgets.zig`, not part of the API.
+    /// Internal: shared with `widgets.zig`, not part of the API. The events of controls inside a property grid are
+    /// translated (or swallowed while a row is being filled) by `props.intercept`.
     pub fn emit(c: *Controls, e: Event) void {
+        if (c.has_grid and props.intercept(c, e)) return;
+        c.push(e);
+    }
+
+    /// Internal: the queue itself, without the property grid filter.
+    pub fn push(c: *Controls, e: Event) void {
         if (c.len == c.events.len) {
             c.dropped += 1;
             return;
@@ -412,6 +496,8 @@ pub const Controls = struct {
         .{ "number_field", .number_field, .native },
         .{ "list_view", .list_view, .native },
         .{ "dropdown", .dropdown, .native },
+        .{ "tree_view", .tree_view, .native },
+        .{ "property_grid", .property_grid, .native },
         .{ "SliderBehavior", .slider, .gum },
         .{ "ButtonBehavior", .button, .gum },
         .{ "ToggleBehavior", .toggle, .gum },
@@ -484,7 +570,7 @@ pub const Controls = struct {
                 try c.screen.node(rt.publicId(text)).reserveText(64, null);
                 try widgets.writeText(c, @intCast(mark));
             },
-            .scroll_view, .list_view => {
+            .scroll_view, .list_view, .tree_view, .property_grid => {
                 const clip = findNamed(rt, index, "Clip", "ClipContainerInstance") orelse return error.MissingParts;
                 const inner = findNamed(rt, clip, "Inner", "InnerPanelInstance") orelse
                     findNamed(rt, index, "Inner", "InnerPanelInstance") orelse return error.MissingParts;
@@ -581,14 +667,14 @@ pub const Controls = struct {
 
     fn isPressable(k: Kind) bool {
         return switch (k) {
-            .button, .toggle, .check_box, .radio_button, .text_input, .draggable, .slider, .number_field, .list_view, .dropdown => true,
+            .button, .toggle, .check_box, .radio_button, .text_input, .draggable, .slider, .number_field, .list_view, .dropdown, .tree_view, .property_grid => true,
             .tab_group, .scroll_view => false,
         };
     }
 
     fn isFocusKind(k: Kind) bool {
         return switch (k) {
-            .button, .toggle, .check_box, .radio_button, .text_input, .slider, .number_field, .list_view, .dropdown => true,
+            .button, .toggle, .check_box, .radio_button, .text_input, .slider, .number_field, .list_view, .dropdown, .tree_view => true,
             else => false,
         };
     }
@@ -596,14 +682,19 @@ pub const Controls = struct {
     /// Controls that keep key input after a press, like a text input: a press elsewhere drops their focus.
     fn takesPressFocus(k: Kind) bool {
         return switch (k) {
-            .text_input, .slider, .number_field, .list_view, .dropdown => true,
+            .text_input, .slider, .number_field, .list_view, .dropdown, .tree_view => true,
             else => false,
         };
     }
 
     /// Kinds with a `Clip` and an `Inner` panel and scroll physics. Internal, shared with `widgets.zig`.
     pub fn scrolls(k: Kind) bool {
-        return k == .scroll_view or k == .list_view;
+        return k == .scroll_view or isList(k);
+    }
+
+    /// Kinds that recycle rows with `list.zig`. Internal, shared with `list.zig`.
+    pub fn isList(k: Kind) bool {
+        return k == .list_view or k == .tree_view or k == .property_grid;
     }
 
     /// Kinds that show the five button states.
@@ -670,11 +761,11 @@ pub const Controls = struct {
 
     /// Sets the hovered control; a list under the mouse also tracks its hot row.
     fn setHover(c: *Controls, under: Under) void {
-        if (c.hover_ctl) |old| if (old != under.ctl and c.list.items[old].kind == .list_view) {
+        if (c.hover_ctl) |old| if (old != under.ctl and isList(c.list.items[old].kind)) {
             c.list.items[old].list.hot = null;
         };
         c.hover_ctl = under.ctl;
-        if (under.ctl) |n| if (c.list.items[n].kind == .list_view) {
+        if (under.ctl) |n| if (isList(c.list.items[n].kind)) {
             c.list.items[n].list.hot = lists.rowAt(c, n, under.handler.?);
         };
     }
@@ -740,6 +831,11 @@ pub const Controls = struct {
                         s.drag = p;
                         widgets.beginScrub(c, p);
                     },
+                    .tree_view => {
+                        // A drag of a row reorders (a mouse gesture; `tree.Options.reorder` off leaves it to scrolling).
+                        s.press = p;
+                        if (tree.reorders(c, p)) s.drag = p;
+                    },
                     else => s.press = p,
                 }
             };
@@ -758,6 +854,7 @@ pub const Controls = struct {
         }
         if (c.focus_ctl) |f| if (takesPressFocus(c.list.items[f].kind) and target != f) try c.setFocus(null);
         if (target) |p| if (!s.deferred) c.emit(.{ .kind = .pressed, .node = c.list.items[p].id, .pointer = id, .x = x, .y = y });
+        if (target) |p| if (c.list.items[p].kind == .tree_view) try tree.press(c, p, handler.?);
         if (s.slide) |p| s.grab = try widgets.sliderPress(c, p, handler.?, x, y);
         try c.refreshAll();
         try c.finish();
@@ -785,12 +882,18 @@ pub const Controls = struct {
                 s.over = false;
                 const node = c.list.items[p].id;
                 c.emit(.{ .kind = .canceled, .node = node, .pointer = id, .x = x, .y = y });
-                if (c.list.items[p].kind == .draggable) c.emit(.{ .kind = .drag_start, .node = node, .pointer = id, .x = s.last_x, .y = s.last_y });
+                switch (c.list.items[p].kind) {
+                    .draggable => c.emit(.{ .kind = .drag_start, .node = node, .pointer = id, .x = s.last_x, .y = s.last_y }),
+                    .tree_view => tree.dragBegin(c, p),
+                    else => {},
+                }
             }
             if (s.dragging) {
                 const p = s.drag.?;
                 if (c.list.items[p].kind == .number_field) {
                     try widgets.scrub(c, p, x - s.last_x);
+                } else if (c.list.items[p].kind == .tree_view) {
+                    try tree.dragMove(c, p, x, y);
                 } else c.emit(.{ .kind = .drag, .node = c.list.items[p].id, .pointer = id, .x = x, .y = y, .dx = x - s.last_x, .dy = y - s.last_y });
                 s.last_x = x;
                 s.last_y = y;
@@ -830,6 +933,8 @@ pub const Controls = struct {
                 const p = s.drag.?;
                 if (c.list.items[p].kind == .number_field) {
                     widgets.commit(c, p);
+                } else if (c.list.items[p].kind == .tree_view) {
+                    try tree.dragEnd(c, p, x, y);
                 } else c.emit(.{ .kind = .drag_end, .node = c.list.items[p].id, .pointer = id, .x = x, .y = y });
             } else if (s.scrolling) {
                 c.list.items[s.scroll.?].scroll.release(c.cfg.scroll);
@@ -864,6 +969,8 @@ pub const Controls = struct {
                 const p = s.drag.?;
                 if (c.list.items[p].kind == .number_field) {
                     widgets.commit(c, p);
+                } else if (c.list.items[p].kind == .tree_view) {
+                    tree.dragCancel(c, p);
                 } else c.emit(.{ .kind = .drag_end, .node = c.list.items[p].id, .pointer = id, .x = s.last_x, .y = s.last_y, .canceled = true });
             }
             if (s.press) |p| if (!s.deferred) c.emit(.{ .kind = .canceled, .node = c.list.items[p].id, .pointer = id });
@@ -878,6 +985,7 @@ pub const Controls = struct {
         if (c.cfg.device != .mouse) return;
         const at = try c.underAt(x, y);
         c.setHover(at);
+        try props.hoverSync(c, at.ctl);
         try widgets.tipHover(c, at.ctl, x, y);
         try c.refreshAll();
         try c.finish();
@@ -935,6 +1043,8 @@ pub const Controls = struct {
             .tab_group, .scroll_view, .slider => {},
             .number_field => c.emit(.{ .kind = .edit_request, .node = ctl.id, .pointer = pointer, .x = x, .y = y }),
             .list_view => try lists.clickRow(c, ci, x, y),
+            .tree_view => try tree.click(c, ci, x, y),
+            .property_grid => try props.click(c, ci, x, y),
             .dropdown => {
                 c.emit(.{ .kind = .clicked, .node = ctl.id, .pointer = pointer, .x = x, .y = y });
                 try widgets.openDropdown(c, ci);
@@ -1054,6 +1164,7 @@ pub const Controls = struct {
         switch (ctl.kind) {
             .slider, .number_field => if (try widgets.valueKey(c, f, k)) return true,
             .list_view => return lists.listKey(c, f, k, mods),
+            .tree_view => return tree.key(c, f, k, mods),
             .dropdown => if (k == .down) {
                 try widgets.openDropdown(c, f);
                 return true;
@@ -1665,12 +1776,116 @@ pub const Controls = struct {
         try widgets.setTooltipNode(c, node);
     }
 
+    // ── editor widgets: tree view and property grid ──────────────────────────────────────────
+
+    /// Tree view: gives it its nodes, a flat pre-order array the caller owns (see `tree.Node`); the array is borrowed and
+    /// its `expanded` and `selected` flags are written by the tree. Allocates only when the node count outgrows the
+    /// earlier capacity. Call it again after the caller changed the array (a move, a rename, new nodes).
+    pub fn setNodes(c: *Controls, id: Id, nodes: []tree.Node) Error!void {
+        try tree.setNodes(c, id, nodes);
+    }
+
+    pub fn setTreeOptions(c: *Controls, id: Id, o: tree.Options) Error!void {
+        try tree.setOptions(c, id, o);
+    }
+
+    /// Expands or collapses a node (raises `toggled` with `checked` = expanded). Allocates nothing.
+    pub fn expandNode(c: *Controls, id: Id, node: u32, on: bool) Error!void {
+        try tree.expand(c, id, node, on);
+    }
+
+    pub fn isNodeExpanded(c: *const Controls, id: Id, node: u32) bool {
+        return tree.isExpanded(c, id, node);
+    }
+
+    /// Expands every ancestor of `node` and scrolls it into view.
+    pub fn revealNode(c: *Controls, id: Id, node: u32) Error!void {
+        try tree.reveal(c, id, node);
+    }
+
+    /// Scrolls the minimum to show a visible node.
+    pub fn scrollToNode(c: *Controls, id: Id, node: u32) Error!void {
+        try tree.scrollTo(c, id, node);
+    }
+
+    /// Selects one node (null clears); raises `selected`. The node must be visible: `revealNode` first.
+    pub fn selectNode(c: *Controls, id: Id, node: ?u32) Error!void {
+        try tree.selectNode(c, id, node);
+    }
+
+    /// The active node (the last one selected or moved to).
+    pub fn activeNode(c: *const Controls, id: Id) ?u32 {
+        return tree.active(c, id);
+    }
+
+    /// The next selected node after `after` (the first for null): iterate the selection, for the sources of a `drop`.
+    pub fn nextSelectedNode(c: *const Controls, id: Id, after: ?u32) ?u32 {
+        return tree.nextSelected(c, id, after);
+    }
+
+    pub fn selectedNodeCount(c: *const Controls, id: Id) u32 {
+        return tree.selectedCount(c, id);
+    }
+
+    /// The row node that shows `node` now, for placing a rename `TextInput` over it.
+    pub fn treeRowNode(c: *const Controls, id: Id, node: u32) ?Id {
+        return tree.rowNode(c, id, node);
+    }
+
+    /// Labels or icons of the nodes changed in place: show them again.
+    pub fn refreshNodes(c: *Controls, id: Id) Error!void {
+        try tree.refresh(c, id);
+    }
+
+    /// Property grid: gives it its properties, a caller-owned array (see `props.Prop`) that is borrowed; `setPropValue`
+    /// writes the values back into it. `popup` is the hidden overlay node (holding a `list_view` with rows) that enum
+    /// properties share for their dropdown. Call `setRows` first. Allocates only when the count outgrows the capacity.
+    pub fn setProps(c: *Controls, id: Id, list: []props.Prop, popup: ?Id) Error!void {
+        try props.setProps(c, id, list, popup);
+    }
+
+    /// The caller applied an edit (or the data changed elsewhere): shows `value` in property `index` and clears its mixed
+    /// display. Raises no event.
+    pub fn setPropValue(c: *Controls, id: Id, index: u32, v: props.Value) Error!void {
+        try props.setValue(c, id, index, v, false);
+    }
+
+    /// Shows property `index` as mixed (`—`): the multi-selection holds different values.
+    pub fn setPropMixed(c: *Controls, id: Id, index: u32) Error!void {
+        try props.setValue(c, id, index, .none, true);
+    }
+
+    /// The row node that shows property `index` now (for placing a `TextInput` after `edit_request`).
+    pub fn propRowNode(c: *const Controls, id: Id, index: u32) ?Id {
+        return props.rowNode(c, id, index);
+    }
+
+    /// Shows properties again after their descriptions changed in place (a new selection).
+    pub fn refreshProps(c: *Controls, id: Id) Error!void {
+        try props.refresh(c, id);
+    }
+
+    /// Collapses or expands a section header; raises `toggled`.
+    pub fn setSectionCollapsed(c: *Controls, id: Id, index: u32, collapsed: bool) Error!void {
+        try props.setCollapsed(c, id, index, collapsed);
+    }
+
+    /// The width of the shared name column in canvas pixels; the `Divider` node drags it.
+    pub fn setNameWidth(c: *Controls, id: Id, w: f32) Error!void {
+        try props.setNameWidth(c, id, w);
+    }
+
+    pub fn nameWidth(c: *const Controls, id: Id) ?f32 {
+        return props.nameWidth(c, id);
+    }
+
     /// Advances time: drag-speed sampling, scroll inertia and the tooltip delay.
     pub fn step(c: *Controls, dt: f32) Error!void {
         c.time += dt;
         for (c.list.items) |*ctl| {
             if (scrolls(ctl.kind)) _ = ctl.scroll.step(dt, c.cfg.scroll);
         }
+        for (c.list.items, 0..) |*ctl, i| if (ctl.kind == .tree_view and ctl.tree != null) try tree.dragStep(c, @intCast(i), dt);
         try widgets.tipStep(c, dt);
         try c.finish();
     }
@@ -1793,7 +2008,7 @@ pub const Controls = struct {
             if (!scrolls(ctl.kind)) continue;
             const clip = rt.slot(ctl.clip) orelse continue;
             const inner = rt.slot(ctl.inner) orelse continue;
-            const rows = ctl.kind == .list_view and ctl.list.row_h > 0;
+            const rows = isList(ctl.kind) and ctl.list.row_h > 0;
             // A list's content height is its height store's, not its inner panel's.
             ctl.scroll.setMax(rt.nodes[inner].rect.w - rt.nodes[clip].rect.w, if (rows) lists.maxY(c, @intCast(i)) else rt.nodes[inner].rect.h - rt.nodes[clip].rect.h);
             if (rows) try lists.syncRows(c, @intCast(i));

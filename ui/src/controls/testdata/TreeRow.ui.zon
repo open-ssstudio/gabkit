@@ -1,0 +1,35 @@
+.{
+    .kind = .component,
+    .name = "TreeRow",
+    .root = .{
+        .name = "TreeRow",
+        .size = .{ .w = .{ .percent = 100 }, .h = 20 },
+        .layout = .{ .row = .{} },
+        .children = .{
+            .{ .name = "Indent", .size = .{ .w = 0, .h = 20 } },
+            .{ .name = "Expander", .instance = "TExp" },
+            .{ .name = "Icon", .size = .{ .w = 16, .h = 20 }, .visible = false },
+            .{
+                .name = "Label",
+                .size = .{ .w = .fill, .h = 20 },
+                .text = .{ .style = "body", .wrap = .none },
+            },
+            .{ .name = "Mark", .size = .{ .w = 4, .h = 20 }, .visible = false, .ignore_layout = true },
+        },
+    },
+    .states = .{
+        .list_row = .{
+            .normal = .{.{ "", .alpha, 100 }},
+            .selected = .{.{ "", .alpha, 110 }},
+            .highlighted = .{.{ "", .alpha, 120 }},
+        },
+        .drop_target = .{
+            .none = .{.{ "Mark", .visible, false }},
+            .drop_into = .{.{ "Mark", .visible, true }},
+        },
+        .icon = .{
+            .i1 = .{.{ "Icon", .alpha, 201 }},
+            .i2 = .{.{ "Icon", .alpha, 202 }},
+        },
+    },
+}

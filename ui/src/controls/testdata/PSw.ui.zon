@@ -1,0 +1,21 @@
+.{
+    .kind = .component,
+    .name = "PSw",
+    .root = .{
+        .name = "PSw",
+        .size = .{ .w = .fill, .h = 24 },
+        .children = .{
+            .{ .name = "Color", .size = .{ .w = .{ .percent = 100 }, .h = 24 }, .sprite = .{ .tex = "", .tint = "#FF00FF" } },
+        },
+    },
+    .behaviors = .{"button"},
+    .states = .{
+        .button = .{
+            .enabled = .{.{ "", .alpha, 20 }},
+            .highlighted = .{.{ "", .alpha, 30 }},
+            .pushed = .{.{ "", .alpha, 40 }},
+            .disabled = .{.{ "", .alpha, 50 }},
+            .focused = .{.{ "", .alpha, 60 }},
+        },
+    },
+}

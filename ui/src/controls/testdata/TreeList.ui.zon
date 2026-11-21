@@ -1,0 +1,25 @@
+.{
+    .kind = .component,
+    .name = "TreeList",
+    .root = .{
+        .name = "TreeList",
+        .size = .{ .w = 200, .h = 200 },
+        .children = .{
+            .{
+                .name = "Clip",
+                .size = .{ .w = 200, .h = 200 },
+                .clip = true,
+                .children = .{
+                    .{
+                        .name = "Inner",
+                        .size = .{ .w = 200, .h = 200 },
+                        .children = .{
+                            .{ .name = "DropLine", .size = .{ .w = 100, .h = 2 }, .visible = false },
+                        },
+                    },
+                },
+            },
+        },
+    },
+    .behaviors = .{"tree_view"},
+}

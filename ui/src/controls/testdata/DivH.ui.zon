@@ -1,0 +1,9 @@
+.{
+    .kind = .component,
+    .name = "DivH",
+    .root = .{
+        .name = "DivH",
+        .size = .{ .w = 6, .h = 200 },
+    },
+    .behaviors = .{"draggable"},
+}
