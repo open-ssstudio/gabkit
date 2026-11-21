@@ -27,6 +27,9 @@ const Game = struct {
     elapsed: f32 = 0,
     logged_first_frame: bool = false,
     log_resumed_frame: bool = false,
+    // Text field smoke: tap the bar near the bottom, type, watch it lift clear of the keyboard.
+    focused: bool = false,
+    typed: u32 = 0,
 
     pub fn init(game: *Game, ctx: *host.app.Context, _: [][*c]u8) !void {
         if (builtin.abi.isAndroid()) debugSmoke();
@@ -55,10 +58,34 @@ const Game = struct {
         game.elapsed = 0;
         game.logged_first_frame = false;
         game.log_resumed_frame = false;
+        game.focused = false;
+        game.typed = 0;
     }
 
     pub fn event(game: *Game, ctx: *host.app.Context, e: host.app.Event) !void {
         if (e == .back) ctx.stop = true;
+        switch (e) {
+            .pointer_up => |p| if (p.type == .tap) try game.tap(ctx, p.position),
+            .keyboard_inset => |px| {
+                host.sdl.SDL_Log("GabKit keyboard inset %d px", @as(c_int, @intFromFloat(px)));
+                if (game.focused) try game.placeArea(ctx);
+            },
+            .keyboard_shown => host.sdl.SDL_Log("GabKit keyboard shown"),
+            .keyboard_hidden => host.sdl.SDL_Log("GabKit keyboard hidden"),
+            .text => |text| {
+                game.typed += @intCast(text.len);
+                host.sdl.SDL_Log("GabKit text: %.*s", @as(c_int, @intCast(text.len)), text.ptr);
+            },
+            .key => |k| {
+                host.sdl.SDL_Log("GabKit key: %s", @tagName(k.key).ptr);
+                switch (k.key) {
+                    .backspace => game.typed -|= 1,
+                    .enter, .escape => try game.unfocus(ctx),
+                    else => {},
+                }
+            },
+            else => {},
+        }
         if (builtin.abi.isAndroid()) switch (e) {
             .background => host.sdl.SDL_Log("GabKit lifecycle .background"),
             .foreground => {
@@ -67,6 +94,41 @@ const Game = struct {
             },
             else => {},
         };
+    }
+
+    /// The field in drawable pixels, lifted so its bottom edge clears the keyboard.
+    fn field(ctx: *host.app.Context) struct { x: f32, y: f32, w: f32, h: f32 } {
+        const w = ctx.metrics.pixels[0];
+        const h = ctx.metrics.pixels[1];
+        const height = h * 0.08;
+        return .{ .x = w * 0.1, .y = @min(h * 0.85, h - ctx.keyboard_inset - height - h * 0.02), .w = w * 0.8, .h = height };
+    }
+
+    fn placeArea(_: *Game, ctx: *host.app.Context) !void {
+        const f = field(ctx);
+        const sx = ctx.metrics.window[0] / ctx.metrics.pixels[0];
+        const sy = ctx.metrics.window[1] / ctx.metrics.pixels[1];
+        try ctx.setTextArea(.{ .x = @intFromFloat(f.x * sx), .y = @intFromFloat(f.y * sy), .w = @intFromFloat(f.w * sx), .h = @intFromFloat(f.h * sy) }, 0);
+    }
+
+    fn unfocus(game: *Game, ctx: *host.app.Context) !void {
+        if (!game.focused) return;
+        game.focused = false;
+        try ctx.stopText();
+    }
+
+    fn tap(game: *Game, ctx: *host.app.Context, p: host.input.Vec2) !void {
+        const f = field(ctx);
+        if (p.x < f.x or p.x > f.x + f.w or p.y < f.y or p.y > f.y + f.h) return game.unfocus(ctx);
+        if (game.focused) return;
+        game.focused = true;
+        const sx = ctx.metrics.window[0] / ctx.metrics.pixels[0];
+        const sy = ctx.metrics.window[1] / ctx.metrics.pixels[1];
+        try ctx.startTextWith(.{
+            .type = .name,
+            .capitalization = .words,
+            .area = .{ .x = @intFromFloat(f.x * sx), .y = @intFromFloat(f.y * sy), .w = @intFromFloat(f.w * sx), .h = @intFromFloat(f.h * sy) },
+        });
     }
 
     pub fn tick(game: *Game, _: *host.app.Context, dt: f32) !void {
@@ -83,8 +145,15 @@ const Game = struct {
         } };
         _ = try ui.layout.ensure(&game.tree, ctx.metrics.apply(&game.tree));
         const display = try game.cache.get(&game.tree);
+        const f = field(ctx);
+        const fill: u8 = if (game.focused) 110 else 60;
+        const bar: gpu.World = .{ .solid = .{ .dst = .{ .x = f.x, .y = f.y, .w = f.w, .h = f.h }, .tint = .{ .r = fill, .g = fill, .b = 120, .a = 255 } } };
+        const typed: gpu.World = .{ .solid = .{
+            .dst = .{ .x = f.x, .y = f.y, .w = @min(f.w, 8 * @as(f32, @floatFromInt(game.typed))), .h = f.h },
+            .tint = .{ .r = 240, .g = 200, .b = 90, .a = 255 },
+        } };
         _ = game.drawer.present(ctx.window, .{
-            .below_ui = &.{rect},
+            .below_ui = &.{ rect, bar, typed },
             .ui_commands = display.list.commands,
             .text = .{ .engine = game.text.apiEngine(), .uploads = game.text.takeUploads() },
         }) catch |failure| switch (failure) {

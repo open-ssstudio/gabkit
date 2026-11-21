@@ -199,17 +199,40 @@ pub fn package(b: *Build, dep: *Build.Dependency, sdl: *Build.Dependency, sdk: S
         \\package {s};
         \\
         \\import android.content.Intent;
+        \\import android.os.Build;
+        \\import android.os.Bundle;
         \\import android.os.Handler;
         \\import android.os.Looper;
         \\import android.util.Log;
+        \\import android.view.WindowInsets;
+        \\import android.view.WindowManager;
         \\
         \\public final class MainActivity extends org.libsdl.app.SDLActivity {{
         \\    private final Handler shareHandler = new Handler(Looper.getMainLooper());
         \\    private boolean resumed;
         \\
+        \\    /** On-screen keyboard height in pixels from the window bottom. Native code polls it (host/src/keyboard.zig). */
+        \\    public static volatile int gkKeyboardBottom;
+        \\
         \\    @Override
         \\    protected String[] getLibraries() {{
         \\        return new String[] {{ "main" }};
+        \\    }}
+        \\
+        \\    @Override
+        \\    protected void onCreate(Bundle savedInstanceState) {{
+        \\        super.onCreate(savedInstanceState);
+        \\        if (mLayout == null) return; // SDL could not load; it shows its own error
+        \\        // Android 10 has no typed insets: the system pans the window there and the inset stays 0.
+        \\        if (Build.VERSION.SDK_INT >= 30) {{
+        \\            // The game moves its own content, so the system must neither pan nor resize the window.
+        \\            getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING);
+        \\            mLayout.setOnApplyWindowInsetsListener((view, insets) -> {{
+        \\                gkKeyboardBottom = insets.isVisible(WindowInsets.Type.ime())
+        \\                    ? insets.getInsets(WindowInsets.Type.ime()).bottom : 0;
+        \\                return view.onApplyWindowInsets(insets);
+        \\            }});
+        \\        }}
         \\    }}
         \\
         \\    @Override

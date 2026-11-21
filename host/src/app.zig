@@ -92,6 +92,86 @@ fn asFloat(n: c_int) f32 {
     return @floatFromInt(n);
 }
 
+/// Editing keys delivered as `Event.key` while text input is active.
+pub const Key = enum { left, right, home, end, backspace, delete, enter, escape, select_all, copy, paste, cut };
+
+/// `ctrl` is true for Ctrl or Cmd (GUI), the line jump modifier; `alt` is Alt or Option, the word jump
+/// modifier on macOS. `repeat` marks auto-repeat presses.
+pub const KeyEvent = struct { key: Key, shift: bool, ctrl: bool, alt: bool, repeat: bool };
+
+/// Maps an SDL key press to an editing key. Ctrl or Cmd plus A, C, V or X give the clipboard keys; Alt
+/// disqualifies them so AltGr typing is not taken for a shortcut.
+pub fn mapKey(keycode: sdl.SDL_Keycode, mod: sdl.SDL_Keymod, repeat: bool) ?KeyEvent {
+    const ctrl = mod & (sdl.SDL_KMOD_CTRL | sdl.SDL_KMOD_GUI) != 0;
+    const alt = mod & sdl.SDL_KMOD_ALT != 0;
+    const key: Key = switch (keycode) {
+        sdl.SDLK_LEFT => .left,
+        sdl.SDLK_RIGHT => .right,
+        sdl.SDLK_HOME => .home,
+        sdl.SDLK_END => .end,
+        sdl.SDLK_BACKSPACE => .backspace,
+        sdl.SDLK_DELETE => .delete,
+        sdl.SDLK_RETURN, sdl.SDLK_KP_ENTER => .enter,
+        sdl.SDLK_ESCAPE => .escape,
+        sdl.SDLK_A, sdl.SDLK_C, sdl.SDLK_V, sdl.SDLK_X => if (!ctrl or alt) return null else switch (keycode) {
+            sdl.SDLK_A => .select_all,
+            sdl.SDLK_C => .copy,
+            sdl.SDLK_V => .paste,
+            else => .cut,
+        },
+        else => return null,
+    };
+    return .{ .key = key, .shift = mod & sdl.SDL_KMOD_SHIFT != 0, .ctrl = ctrl, .alt = alt, .repeat = repeat };
+}
+
+pub const TextType = enum { text, name, email, username, password_hidden, password_visible, number, number_password_hidden, number_password_visible };
+pub const Capitalization = enum { none, sentences, words, letters };
+
+/// Soft keyboard flavour for `Context.startTextWith`.
+pub const TextOptions = struct {
+    type: TextType = .text,
+    /// Null keeps SDL's default for the type.
+    capitalization: ?Capitalization = null,
+    autocorrect: bool = true,
+    /// Chooses the IME's Enter key (newline versus done). Enter always arrives as `.key.enter`, never as
+    /// a newline in `.text`; whether it hides the keyboard follows `SDL_HINT_RETURN_KEY_HIDES_IME`.
+    multiline: bool = false,
+    /// IME area in SDL window coordinates; the keyboard and candidate list avoid it.
+    area: ?sdl.SDL_Rect = null,
+    cursor: c_int = 0,
+};
+
+/// Caller destroys the result with `SDL_DestroyProperties`.
+fn textProperties(options: TextOptions) !sdl.SDL_PropertiesID {
+    const props = sdl.SDL_CreateProperties();
+    if (props == 0) return error.TextInput;
+    errdefer sdl.SDL_DestroyProperties(props);
+    const kind: sdl.SDL_TextInputType = switch (options.type) {
+        .text => sdl.SDL_TEXTINPUT_TYPE_TEXT,
+        .name => sdl.SDL_TEXTINPUT_TYPE_TEXT_NAME,
+        .email => sdl.SDL_TEXTINPUT_TYPE_TEXT_EMAIL,
+        .username => sdl.SDL_TEXTINPUT_TYPE_TEXT_USERNAME,
+        .password_hidden => sdl.SDL_TEXTINPUT_TYPE_TEXT_PASSWORD_HIDDEN,
+        .password_visible => sdl.SDL_TEXTINPUT_TYPE_TEXT_PASSWORD_VISIBLE,
+        .number => sdl.SDL_TEXTINPUT_TYPE_NUMBER,
+        .number_password_hidden => sdl.SDL_TEXTINPUT_TYPE_NUMBER_PASSWORD_HIDDEN,
+        .number_password_visible => sdl.SDL_TEXTINPUT_TYPE_NUMBER_PASSWORD_VISIBLE,
+    };
+    if (!sdl.SDL_SetNumberProperty(props, sdl.SDL_PROP_TEXTINPUT_TYPE_NUMBER, kind) or
+        !sdl.SDL_SetBooleanProperty(props, sdl.SDL_PROP_TEXTINPUT_AUTOCORRECT_BOOLEAN, options.autocorrect) or
+        !sdl.SDL_SetBooleanProperty(props, sdl.SDL_PROP_TEXTINPUT_MULTILINE_BOOLEAN, options.multiline)) return error.TextInput;
+    if (options.capitalization) |capitalization| {
+        const mode: sdl.SDL_Capitalization = switch (capitalization) {
+            .none => sdl.SDL_CAPITALIZE_NONE,
+            .sentences => sdl.SDL_CAPITALIZE_SENTENCES,
+            .words => sdl.SDL_CAPITALIZE_WORDS,
+            .letters => sdl.SDL_CAPITALIZE_LETTERS,
+        };
+        if (!sdl.SDL_SetNumberProperty(props, sdl.SDL_PROP_TEXTINPUT_CAPITALIZATION_NUMBER, mode)) return error.TextInput;
+    }
+    return props;
+}
+
 pub const Event = union(enum) {
     resized: Metrics,
     background,
@@ -99,6 +179,14 @@ pub const Event = union(enum) {
     low_memory,
     terminating,
     back,
+    /// The on-screen keyboard appeared or went away.
+    keyboard_shown,
+    keyboard_hidden,
+    /// Height of the on-screen keyboard in drawable pixels, measured from the window bottom; 0 when hidden.
+    /// Also in `Context.keyboard_inset`.
+    keyboard_inset: f32,
+    /// Editing keys, only while text input is active.
+    key: KeyEvent,
     text: []const u8,
     editing: struct { text: []const u8, start: i32, length: i32 },
     pointer_down: input.Vec2,
@@ -122,14 +210,56 @@ pub const Context = struct {
     origin: u64,
     active_pointer: ?Pointer = null,
     stop: bool = false,
+    /// On-screen keyboard height in drawable pixels from the window bottom; 0 when hidden and on desktop.
+    keyboard_inset: f32 = 0,
+    /// Set by `startTextWith`: editing keys arrive as `.key`. Plain `startText` leaves them raw.
+    edit_keys: bool = false,
 
+    /// Starts text input with SDL's defaults for the platform keyboard. Keys stay raw `.sdl` events.
     pub fn startText(ctx: *Context, area: ?sdl.SDL_Rect, cursor: c_int) !void {
+        ctx.edit_keys = false;
         if (area) |rect| if (!sdl.SDL_SetTextInputArea(ctx.window, &rect, cursor)) return error.TextInputArea;
         if (!sdl.SDL_StartTextInput(ctx.window)) return error.TextInput;
     }
 
+    /// Starts text input with an explicit keyboard type and turns on `.key` events. Restarts input that
+    /// is already active so a changed type takes effect. The area is set first: Android positions its
+    /// input view from it when the keyboard opens.
+    pub fn startTextWith(ctx: *Context, options: TextOptions) !void {
+        if (sdl.SDL_TextInputActive(ctx.window) and !sdl.SDL_StopTextInput(ctx.window)) return error.TextInput;
+        ctx.edit_keys = true;
+        if (options.area) |rect| try ctx.setTextArea(rect, options.cursor);
+        const props = try textProperties(options);
+        defer sdl.SDL_DestroyProperties(props);
+        if (!sdl.SDL_StartTextInputWithProperties(ctx.window, props)) return error.TextInput;
+    }
+
+    /// Moves the IME area without restarting input. Android applies the rect at the next keyboard show;
+    /// only desktop IMEs follow it live.
+    pub fn setTextArea(ctx: *Context, area: sdl.SDL_Rect, cursor: c_int) !void {
+        if (!sdl.SDL_SetTextInputArea(ctx.window, &area, cursor)) return error.TextInputArea;
+    }
+
     pub fn stopText(ctx: *Context) !void {
+        ctx.edit_keys = false;
         if (!sdl.SDL_StopTextInput(ctx.window)) return error.TextInput;
+    }
+
+    /// Copies the clipboard text into `out`, cut at a UTF-8 boundary. Empty when the clipboard holds no text.
+    pub fn clipboardText(_: *Context, out: []u8) []const u8 {
+        const raw = sdl.SDL_GetClipboardText() orelse return out[0..0];
+        defer sdl.SDL_free(raw);
+        const text = std.mem.span(raw);
+        var n = @min(text.len, out.len);
+        if (n < text.len) {
+            while (n > 0 and text[n] & 0xC0 == 0x80) n -= 1;
+        }
+        @memcpy(out[0..n], text[0..n]);
+        return out[0..n];
+    }
+
+    pub fn setClipboardText(_: *Context, text: [:0]const u8) !void {
+        if (!sdl.SDL_SetClipboardText(text.ptr)) return error.Clipboard;
     }
 };
 
@@ -385,6 +515,10 @@ pub fn Callbacks(comptime Game: type) type {
                 return;
             }
             if (ctx.stop) return;
+            // Poll only while a keyboard can be up: the Java side has no event channel into SDL.
+            if (ctx.keyboard_inset != 0 or sdl.SDL_TextInputActive(ctx.window))
+                try setKeyboardInset(state, @floatFromInt(host.keyboard.bottom()));
+            if (ctx.stop) return;
             const now = sdl.SDL_GetTicksNS();
             const step = state.clock.advance(now);
             const dt = 1 / @as(f32, @floatFromInt(state.clock.hz));
@@ -497,11 +631,16 @@ pub fn Callbacks(comptime Game: type) type {
                 },
                 sdl.SDL_EVENT_WINDOW_FOCUS_LOST => try cancelPointer(state),
                 sdl.SDL_EVENT_KEY_DOWN => {
+                    const editing = if (ctx.edit_keys and sdl.SDL_TextInputActive(ctx.window)) mapKey(e.key.key, e.key.mod, e.key.repeat) else null;
                     if (e.key.key == sdl.SDLK_AC_BACK and !e.key.repeat)
                         try state.game.event(ctx, .back)
+                    else if (editing) |key|
+                        try state.game.event(ctx, .{ .key = key })
                     else
                         try state.game.event(ctx, .{ .sdl = e });
                 },
+                sdl.SDL_EVENT_SCREEN_KEYBOARD_SHOWN => try state.game.event(ctx, .keyboard_shown),
+                sdl.SDL_EVENT_SCREEN_KEYBOARD_HIDDEN => try state.game.event(ctx, .keyboard_hidden),
                 sdl.SDL_EVENT_TEXT_INPUT => try state.game.event(ctx, .{ .text = std.mem.span(e.text.text) }),
                 sdl.SDL_EVENT_TEXT_EDITING => try state.game.event(ctx, .{ .editing = .{
                     .text = std.mem.span(e.edit.text),
@@ -527,6 +666,12 @@ pub fn Callbacks(comptime Game: type) type {
                 },
                 else => try state.game.event(ctx, .{ .sdl = e }),
             }
+        }
+
+        fn setKeyboardInset(state: *State, px: f32) !void {
+            if (px == state.ctx.keyboard_inset) return;
+            state.ctx.keyboard_inset = px;
+            try state.game.event(&state.ctx, .{ .keyboard_inset = px });
         }
 
         fn pointerEvent(state: *State, id: Pointer, action: enum { down, move, up, cancel }, pos: input.Vec2, time: u64) !void {
@@ -723,4 +868,158 @@ test "SDL callbacks deliver lifecycle events before returning and route only the
     e.type = sdl.SDL_EVENT_TERMINATING;
     try std.testing.expectEqual(@as(sdl.SDL_AppResult, sdl.SDL_APP_SUCCESS), C.event(&state, &e));
     try std.testing.expectEqualSlices(Fake.Tag, &.{ .resized, .foreground, .back, .pointer_down, .long_press, .pointer_up, .text, .background, .low_memory, .terminating }, Fake.log[5..Fake.len]);
+}
+
+test "editing keys map from SDL keycodes and modifiers" {
+    const none: KeyEvent = .{ .key = undefined, .shift = false, .ctrl = false, .alt = false, .repeat = false };
+    var want = none;
+    want.key = .left;
+    want.shift = true;
+    try std.testing.expectEqual(want, mapKey(sdl.SDLK_LEFT, sdl.SDL_KMOD_LSHIFT, false));
+    want = none;
+    want.key = .home;
+    want.ctrl = true;
+    try std.testing.expectEqual(want, mapKey(sdl.SDLK_HOME, sdl.SDL_KMOD_RCTRL, false));
+    want = none;
+    want.key = .right;
+    want.alt = true;
+    want.repeat = true;
+    try std.testing.expectEqual(want, mapKey(sdl.SDLK_RIGHT, sdl.SDL_KMOD_LALT, true));
+    want = none;
+    want.key = .enter;
+    try std.testing.expectEqual(want, mapKey(sdl.SDLK_KP_ENTER, 0, false));
+    want.key = .backspace;
+    try std.testing.expectEqual(want, mapKey(sdl.SDLK_BACKSPACE, 0, false));
+    want = none;
+    want.key = .paste;
+    want.shift = true;
+    want.ctrl = true;
+    try std.testing.expectEqual(want, mapKey(sdl.SDLK_V, sdl.SDL_KMOD_LGUI | sdl.SDL_KMOD_LSHIFT, false));
+    try std.testing.expectEqual(Key.select_all, mapKey(sdl.SDLK_A, sdl.SDL_KMOD_LCTRL, false).?.key);
+    try std.testing.expectEqual(Key.copy, mapKey(sdl.SDLK_C, sdl.SDL_KMOD_LGUI, false).?.key);
+    try std.testing.expectEqual(Key.cut, mapKey(sdl.SDLK_X, sdl.SDL_KMOD_LCTRL, false).?.key);
+    try std.testing.expectEqual(Key.escape, mapKey(sdl.SDLK_ESCAPE, 0, false).?.key);
+    // A bare letter is typing, not a shortcut; AltGr reports Ctrl+Alt and must not paste. Other keys stay raw.
+    try std.testing.expectEqual(@as(?KeyEvent, null), mapKey(sdl.SDLK_A, 0, false));
+    try std.testing.expectEqual(@as(?KeyEvent, null), mapKey(sdl.SDLK_V, sdl.SDL_KMOD_LCTRL | sdl.SDL_KMOD_RALT, false));
+    try std.testing.expectEqual(@as(?KeyEvent, null), mapKey(sdl.SDLK_Z, sdl.SDL_KMOD_LCTRL, false));
+    try std.testing.expectEqual(@as(?KeyEvent, null), mapKey(sdl.SDLK_F1, 0, false));
+}
+
+test "text options become SDL text input properties" {
+    const props = try textProperties(.{ .type = .email, .capitalization = .words, .autocorrect = false, .multiline = true });
+    defer sdl.SDL_DestroyProperties(props);
+    try std.testing.expectEqual(@as(i64, sdl.SDL_TEXTINPUT_TYPE_TEXT_EMAIL), sdl.SDL_GetNumberProperty(props, sdl.SDL_PROP_TEXTINPUT_TYPE_NUMBER, -1));
+    try std.testing.expectEqual(@as(i64, sdl.SDL_CAPITALIZE_WORDS), sdl.SDL_GetNumberProperty(props, sdl.SDL_PROP_TEXTINPUT_CAPITALIZATION_NUMBER, -1));
+    try std.testing.expect(!sdl.SDL_GetBooleanProperty(props, sdl.SDL_PROP_TEXTINPUT_AUTOCORRECT_BOOLEAN, true));
+    try std.testing.expect(sdl.SDL_GetBooleanProperty(props, sdl.SDL_PROP_TEXTINPUT_MULTILINE_BOOLEAN, false));
+
+    const plain = try textProperties(.{ .type = .number_password_hidden });
+    defer sdl.SDL_DestroyProperties(plain);
+    try std.testing.expectEqual(@as(i64, sdl.SDL_TEXTINPUT_TYPE_NUMBER_PASSWORD_HIDDEN), sdl.SDL_GetNumberProperty(plain, sdl.SDL_PROP_TEXTINPUT_TYPE_NUMBER, -1));
+    // Unset capitalization leaves SDL's per-type default in force.
+    try std.testing.expectEqual(@as(i64, -1), sdl.SDL_GetNumberProperty(plain, sdl.SDL_PROP_TEXTINPUT_CAPITALIZATION_NUMBER, -1));
+    try std.testing.expect(sdl.SDL_GetBooleanProperty(plain, sdl.SDL_PROP_TEXTINPUT_AUTOCORRECT_BOOLEAN, false));
+    try std.testing.expect(!sdl.SDL_GetBooleanProperty(plain, sdl.SDL_PROP_TEXTINPUT_MULTILINE_BOOLEAN, true));
+}
+
+test "keyboard events, editing keys, the keyboard inset and the clipboard reach the game" {
+    const Fake = struct {
+        const Tag = std.meta.Tag(Event);
+        var last: ?Tag = null;
+        var count: usize = 0;
+        var key: KeyEvent = undefined;
+        var inset: f32 = -1;
+
+        pub fn event(_: *@This(), _: *Context, payload: Event) !void {
+            last = payload;
+            count += 1;
+            if (payload == .key) key = payload.key;
+            if (payload == .keyboard_inset) inset = payload.keyboard_inset;
+        }
+        pub fn tick(_: *@This(), _: *Context, _: f32) !void {}
+        pub fn frame(_: *@This(), _: *Context, _: f32) !void {}
+    };
+    const C = Callbacks(Fake);
+    sdl.SDL_SetMainReady();
+    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen", sdl.SDL_HINT_OVERRIDE));
+    try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
+    defer sdl.SDL_Quit();
+    const window = sdl.SDL_CreateWindow("Keyboard test", 128, 64, sdl.SDL_WINDOW_HIDDEN) orelse return error.WindowInit;
+    defer sdl.SDL_DestroyWindow(window);
+    const mutex = sdl.SDL_CreateMutex() orelse return error.EventQueueInit;
+    defer sdl.SDL_DestroyMutex(mutex);
+    var state: C.State = .{
+        .deferred = .{ .mutex = mutex },
+        .game = .{},
+        .ctx = .{
+            .window = window,
+            .device = undefined,
+            .metrics = try Metrics.fetch(window),
+            .pointer = .init(.{ .max_tap_distance = 12, .max_tap_time = 0.35, .min_swipe_distance = 24, .max_swipe_time = 0.5, .move_threshold = 64 }),
+            .origin = 0,
+        },
+        .clock = .{ .hz = 60, .max_catch_up = 4 },
+    };
+    const ok: sdl.SDL_AppResult = sdl.SDL_APP_CONTINUE;
+    var e: sdl.SDL_Event = .{ .type = sdl.SDL_EVENT_SCREEN_KEYBOARD_SHOWN };
+    try std.testing.expectEqual(ok, C.event(&state, &e));
+    try std.testing.expectEqual(Fake.Tag.keyboard_shown, Fake.last.?);
+    e.type = sdl.SDL_EVENT_SCREEN_KEYBOARD_HIDDEN;
+    try std.testing.expectEqual(ok, C.event(&state, &e));
+    try std.testing.expectEqual(Fake.Tag.keyboard_hidden, Fake.last.?);
+
+    // Only startTextWith turns on .key; plain startText and stopText keep keys raw.
+    e = .{ .key = .{ .type = sdl.SDL_EVENT_KEY_DOWN, .key = sdl.SDLK_LEFT, .mod = sdl.SDL_KMOD_LSHIFT, .repeat = true } };
+    try std.testing.expectEqual(ok, C.event(&state, &e));
+    try std.testing.expectEqual(Fake.Tag.sdl, Fake.last.?);
+    try state.ctx.startText(null, 0);
+    try std.testing.expectEqual(ok, C.event(&state, &e));
+    try std.testing.expectEqual(Fake.Tag.sdl, Fake.last.?);
+    try state.ctx.startTextWith(.{ .type = .name });
+    try std.testing.expectEqual(ok, C.event(&state, &e));
+    try std.testing.expectEqual(Fake.Tag.key, Fake.last.?);
+    try std.testing.expectEqual(KeyEvent{ .key = .left, .shift = true, .ctrl = false, .alt = false, .repeat = true }, Fake.key);
+    // A second start restarts the active input and keeps .key on.
+    try state.ctx.startTextWith(.{ .type = .number });
+    try std.testing.expect(sdl.SDL_TextInputActive(window));
+    try std.testing.expectEqual(ok, C.event(&state, &e));
+    try std.testing.expectEqual(Fake.Tag.key, Fake.last.?);
+    e.key.key = sdl.SDLK_Z;
+    try std.testing.expectEqual(ok, C.event(&state, &e));
+    try std.testing.expectEqual(Fake.Tag.sdl, Fake.last.?);
+    e.key.key = sdl.SDLK_AC_BACK;
+    e.key.repeat = false;
+    try std.testing.expectEqual(ok, C.event(&state, &e));
+    try std.testing.expectEqual(Fake.Tag.back, Fake.last.?);
+    try state.ctx.stopText();
+    e.key.key = sdl.SDLK_LEFT;
+    try std.testing.expectEqual(ok, C.event(&state, &e));
+    try std.testing.expectEqual(Fake.Tag.sdl, Fake.last.?);
+
+    try C.setKeyboardInset(&state, 320);
+    try std.testing.expectEqual(@as(f32, 320), Fake.inset);
+    try std.testing.expectEqual(@as(f32, 320), state.ctx.keyboard_inset);
+    const seen = Fake.count;
+    try C.setKeyboardInset(&state, 320);
+    try std.testing.expectEqual(seen, Fake.count);
+    try C.setKeyboardInset(&state, 0);
+    try std.testing.expectEqual(@as(f32, 0), Fake.inset);
+
+    try state.ctx.startTextWith(.{ .type = .name, .area = .{ .x = 1, .y = 2, .w = 30, .h = 10 }, .cursor = 4 });
+    var rect: sdl.SDL_Rect = undefined;
+    var cursor: c_int = 0;
+    try std.testing.expect(sdl.SDL_GetTextInputArea(window, &rect, &cursor));
+    try std.testing.expectEqual(@as(c_int, 30), rect.w);
+    try std.testing.expectEqual(@as(c_int, 4), cursor);
+    try state.ctx.setTextArea(.{ .x = 0, .y = 0, .w = 50, .h = 10 }, 1);
+    try std.testing.expect(sdl.SDL_GetTextInputArea(window, &rect, &cursor));
+    try std.testing.expectEqual(@as(c_int, 50), rect.w);
+    try state.ctx.stopText();
+
+    try state.ctx.setClipboardText("h\xc3\xa9llo");
+    var small: [2]u8 = undefined;
+    try std.testing.expectEqualStrings("h", state.ctx.clipboardText(&small));
+    var big: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("h\xc3\xa9llo", state.ctx.clipboardText(&big));
 }
