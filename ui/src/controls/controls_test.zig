@@ -803,6 +803,7 @@ test "forget drops an item's controls, focus, pointers and flags and keeps the o
     try c.forget(item);
     const lost = c.poll().?;
     try t.expectEqual(EventKind.focus_changed, lost.kind);
+    try t.expectEqual(EventKind.canceled, c.poll().?.kind); // the press that died with its control
     try t.expect(!lost.focused);
     try t.expectEqual(item, lost.node);
     try t.expectEqual(@as(?ui.host.Id, null), c.focused());
@@ -814,13 +815,15 @@ test "forget drops an item's controls, focus, pointers and flags and keeps the o
     try rig.next(.pressed, "Button");
     try rig.next(.clicked, "Button");
 
-    // A removed control no longer counts as focused, and Tab does not jump to the first control.
+    // A removed control no longer counts as focused; without `forget` the next Tab starts from the first control.
     const again = try rig.screen.addItem(root, "Btn");
     try c.bindTree(again);
     try t.expect(try c.focus(rig.id("Check")));
     try t.expect(try c.focus(again));
     try rig.screen.removeItem(again);
     try t.expectEqual(@as(?ui.host.Id, null), c.focused());
+    try t.expect(try c.key(.tab, .{}));
+    try t.expectEqual(@as(?ui.host.Id, rig.id("Button")), c.focused());
     try c.forget(again);
     try t.expectEqual(base, c.list.items.len);
     try t.expectEqual(@as(?kit.controls.Kind, null), c.kindOf(again));
@@ -965,6 +968,7 @@ fn mainSource(a: std.mem.Allocator, extra: bool, check: bool) ![]u8 {
         \\    .{{ .name = "Tabs", .instance = "Tabs", .overrides = .{{ .x = 10, .y = 50 }} }},
         \\    .{{ .name = "List", .instance = "Scroll", .overrides = .{{ .x = 10, .y = 100 }} }},
         \\    .{{ .name = "B", .instance = "Btn", .overrides = .{{ .x = 130, .y = 10 }} }},
+        \\    .{{ .name = "Raw", .size = .{{ .w = 40, .h = 30 }}, .offset = .{{ 180, 100 }} }},
         \\}} }} }}
         \\
     , .{
@@ -1000,6 +1004,7 @@ test "rebind carries checked, tab, scroll, enabled and focus over a hot reload b
     try c.selectTab(rt.find("Tabs").?, 1);
     try c.scrollTo(rt.find("List").?, 0, 50);
     try c.setEnabled(rt.find("B").?, false);
+    try c.bind(rt.find("Raw").?, .button); // no behavior name: only rebind from the stored path brings it back
     try t.expect(try c.focus(check_before));
 
     // A node inserted first shifts every ordinal after it, and the new button is bound.
@@ -1017,6 +1022,11 @@ test "rebind carries checked, tab, scroll, enabled and focus over a hot reload b
     try t.expectEqual(@as(?ui.host.Id, check), c.focused());
     try t.expectEqual(@as(?kit.controls.Kind, .button), c.kindOf(rt.find("Extra").?));
     try t.expectEqual(code(focused, on), rt.readNode(check).?.p.alpha);
+    try t.expectEqual(@as(?kit.controls.Kind, .button), c.kindOf(rt.find("Raw").?));
+    const refocus = c.poll().?; // the game rebuilds its inputs unfocused and hears who is focused
+    try t.expectEqual(EventKind.focus_changed, refocus.kind);
+    try t.expect(refocus.focused);
+    try t.expectEqual(check, refocus.node);
     try t.expect(c.poll() == null);
     try c.pointerDown(1, 135, 165); // the new button works
     try t.expectEqual(EventKind.pressed, c.poll().?.kind);
@@ -1032,4 +1042,42 @@ test "rebind carries checked, tab, scroll, enabled and focus over a hot reload b
     try t.expectEqual(@as(?ui.host.Id, null), c.focused());
     try t.expect(!c.isEnabled(rt.find("B").?));
     try t.expectEqual(@as(?u32, 1), c.selectedTab(rt.find("Tabs").?));
+}
+
+test "a missing focused state is decided per checked value" {
+    var rig: Rig = undefined;
+    try rig.init(t.allocator, .{ .device = .mouse });
+    defer rig.deinit();
+    const c = &rig.c;
+    try t.expect(try c.focus(rig.id("PartChk")));
+    try rig.expectAlpha("PartChk", code(focused, off)); // this variant exists
+    try c.setChecked(rig.id("PartChk"), true); // focused_on does not
+    try rig.expectAlpha("PartChk", code(enabled, on));
+    try c.hover(125, 515);
+    try rig.expectAlpha("PartChk", code(highlighted, on));
+    try c.hoverLeave();
+    try c.setChecked(rig.id("PartChk"), false); // and the focused look is back
+    try rig.expectAlpha("PartChk", code(focused, off));
+}
+
+test "forget ends a drag that dies with its control" {
+    var rig: Rig = undefined;
+    try rig.init(t.allocator, .{});
+    defer rig.deinit();
+    const c = &rig.c;
+    try rig.screen.reserve("Drag", 1);
+    const item = try rig.screen.addItem(rig.screen.runtime.publicId(0), "Drag"); // at (0, 0), 40 x 40
+    try c.bindTree(item);
+    try c.pointerDown(1, 5, 5);
+    try c.pointerMove(1, 25, 5);
+    c.clearEvents();
+    try c.forget(item);
+    const end = c.poll().?;
+    try t.expectEqual(EventKind.drag_end, end.kind);
+    try t.expect(end.canceled);
+    try t.expectEqual(item, end.node);
+    try t.expect(c.poll() == null);
+    try rig.screen.removeItem(item);
+    try c.pointerUp(1, 25, 5);
+    try rig.none();
 }

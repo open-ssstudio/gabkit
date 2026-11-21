@@ -1,0 +1,19 @@
+.{
+    .kind = .component,
+    .name = "PartChk",
+    .root = .{ .name = "PartChk", .size = .{ .w = 50, .h = 30 } },
+    .behaviors = .{"check_box"},
+    .states = .{
+        .check_box = .{
+            .enabled_off = .{.{ "", .alpha, 20 }},
+            .enabled_on = .{.{ "", .alpha, 23 }},
+            .highlighted_off = .{.{ "", .alpha, 30 }},
+            .highlighted_on = .{.{ "", .alpha, 33 }},
+            .pushed_off = .{.{ "", .alpha, 40 }},
+            .pushed_on = .{.{ "", .alpha, 43 }},
+            .disabled_off = .{.{ "", .alpha, 50 }},
+            .disabled_on = .{.{ "", .alpha, 53 }},
+            .focused_off = .{.{ "", .alpha, 60 }},
+        },
+    },
+}

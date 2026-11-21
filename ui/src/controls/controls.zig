@@ -172,8 +172,13 @@ const Control = struct {
     inner: Id = 0,
     scroll: scroll.Model = .{},
     applied: ?Visual = null,
-    /// The document has no `focused` state: focus shows as hover or enabled.
-    no_focused: bool = false,
+    /// The document lacks the `focused` state for this `checked` value (false, true, null): focus shows as hover or
+    /// enabled instead.
+    no_focused: [3]bool = .{ false, false, false },
+    /// Bound with `bind`, not by a behavior name: `rebind` binds it again.
+    explicit: bool = false,
+    /// Set while `rebind` carries values over, so one new node takes values from one old control only.
+    carried: bool = false,
     /// The node's path from the root for `rebind`; null for runtime items. Owned when non-empty.
     path: ?[]const u8 = null,
     /// Set while `forget` compacts the list.
@@ -345,7 +350,7 @@ pub const Controls = struct {
         var i: ?Index = start;
         while (i) |index| : (i = nextInSubtree(rt, start, index)) {
             const found = behaviorFor(rt, index) orelse continue;
-            c.bindWith(rt.publicId(index), found[0], found[1]) catch |err| switch (err) {
+            c.bindWith(rt.publicId(index), found[0], found[1], false) catch |err| switch (err) {
                 error.MissingParts => {},
                 else => return err,
             };
@@ -355,16 +360,16 @@ pub const Controls = struct {
     /// Binds `id` as control `kind` (a node bound twice is kept as it was). Fails with `MissingParts` when a scroll
     /// view or tab group lacks the nodes it needs.
     pub fn bind(c: *Controls, id: Id, kind: Kind) Error!void {
-        try c.bindWith(id, kind, .auto);
+        try c.bindWith(id, kind, .auto, true);
     }
 
-    fn bindWith(c: *Controls, id: Id, kind: Kind, dialect: Dialect) Error!void {
+    fn bindWith(c: *Controls, id: Id, kind: Kind, dialect: Dialect, explicit: bool) Error!void {
         const rt = &c.screen.runtime;
         const index = rt.slot(id) orelse return error.UnknownNode;
         if (c.by_id.contains(id)) return;
         const mark = c.list.items.len;
         const path = try c.pathOf(index);
-        c.list.append(c.gpa, .{ .id = id, .kind = kind, .dialect = dialect, .path = path }) catch |err| {
+        c.list.append(c.gpa, .{ .id = id, .kind = kind, .dialect = dialect, .path = path, .explicit = explicit }) catch |err| {
             c.freePath(path);
             return err;
         };
@@ -397,7 +402,7 @@ pub const Controls = struct {
             else => {},
         }
         try c.warm(&c.list.items[mark]);
-        for (c.list.items[mark].tabs) |tab| try c.bindWith(tab, .button, .auto);
+        for (c.list.items[mark].tabs) |tab| try c.bindWith(tab, .button, .auto, false);
     }
 
     /// Drops the controls from index `n` on, as a failed bind does.
@@ -974,6 +979,10 @@ pub const Controls = struct {
         c.hover_ctl = c.survivor(c.hover_ctl);
         for (&c.slots) |*s| {
             if (!s.active) continue;
+            // What a pointer cancel would have said about a press or drag that dies with its control.
+            if (s.dragging and c.survivor(s.drag) == null)
+                c.emit(.{ .kind = .drag_end, .node = c.list.items[s.drag.?].id, .pointer = s.id, .x = s.last_x, .y = s.last_y, .canceled = true });
+            if (s.press) |p| if (c.list.items[p].drop and !s.deferred) c.emit(.{ .kind = .canceled, .node = c.list.items[p].id, .pointer = s.id });
             if (c.survivor(s.press) == null) {
                 s.press = null;
                 s.over = false;
@@ -1035,13 +1044,23 @@ pub const Controls = struct {
         for (&c.slots) |*s| s.active = false;
         try c.bindTree(rt.publicId(0));
         for (old.items) |*o| {
+            if (!o.explicit) continue;
+            const id = rt.find(o.path orelse continue) orelse continue;
+            c.bindWith(id, o.kind, o.dialect, true) catch |err| switch (err) {
+                error.MissingParts => {},
+                else => return err,
+            };
+        }
+        for (old.items) |*o| {
             const path = o.path orelse continue;
             const id = rt.find(path) orelse continue;
             const ci = c.by_id.get(id) orelse continue;
             const n = &c.list.items[ci];
-            if (n.kind != o.kind) continue;
+            if (n.kind != o.kind or n.carried) continue;
+            n.carried = true;
             n.checked = o.checked;
             n.three_state = o.three_state;
+            if (n.group.len != 0) c.gpa.free(@constCast(n.group));
             n.group = o.group;
             o.group = "";
             n.scroll.x = o.scroll.x;
@@ -1058,6 +1077,8 @@ pub const Controls = struct {
             c.focus_ctl = ci;
         };
         c.clearEvents();
+        // The game rebuilds its text inputs unfocused: tell it which control still has the focus.
+        if (c.focus_ctl) |f| c.emit(.{ .kind = .focus_changed, .node = c.list.items[f].id, .focused = true });
         try c.refreshAll();
         try c.finish();
     }
@@ -1238,9 +1259,13 @@ pub const Controls = struct {
         return false;
     }
 
+    fn checkedIndex(v: ?bool) usize {
+        return if (v) |b| @intFromBool(b) else 2;
+    }
+
     fn desired(c: *const Controls, ci: u32) Visual {
         const ctl = c.list.items[ci];
-        const base: Base = if (!c.enabled(ctl.id)) .disabled else if (c.pushedOn(ci)) .pushed else if (c.focus_ctl == ci and !ctl.no_focused) .focused else if (c.hover_ctl == ci and !c.anyPress()) .highlighted else .enabled;
+        const base: Base = if (!c.enabled(ctl.id)) .disabled else if (c.pushedOn(ci)) .pushed else if (c.focus_ctl == ci and !ctl.no_focused[checkedIndex(ctl.checked)]) .focused else if (c.hover_ctl == ci and !c.anyPress()) .highlighted else .enabled;
         return .{ .base = base, .checked = ctl.checked };
     }
 
@@ -1254,8 +1279,9 @@ pub const Controls = struct {
             if (ctl.applied) |a| if (a.base == v.base and a.checked == v.checked) continue;
             ctl.applied = v;
             if (try c.applyVisual(ctl, v) or v.base != .focused) continue;
-            // No `focused` state in the document: show what the control would without focus, now and from then on.
-            ctl.no_focused = true;
+            // No `focused` state for this value in the document: show what the control would without focus, now and
+            // whenever it has this value.
+            ctl.no_focused[checkedIndex(v.checked)] = true;
             v = c.desired(@intCast(i));
             ctl.applied = v;
             _ = try c.applyVisual(ctl, v);
