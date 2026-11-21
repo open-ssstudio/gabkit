@@ -170,9 +170,10 @@ Aseprite and Caelus sheets are rejected with a message: bake those with `zig bui
 - **Preview:** play and pause (Space), step a frame (Left, Right), speed 0.25x to 4x, integer zoom or fit, a checkerboard,
   dark or light background, and a preview-only loop mode that never touches the manifest. Events flash their name in the
   preview when the player enters their frame.
-- **Timeline:** one cell per frame of the selected clip with its file name and duration. Click a cell to jump. The playhead
-  frame is the frame being edited: set its duration, or a clip-wide `.ms`, and pick the clip's loop mode. The first
-  per-frame edit turns the clip's durations into `.durations_ms`.
+- **Timeline:** a millisecond ruler over the selected clip, each frame as wide as its duration, with its file name and
+  events. Click or drag the ruler to scrub, click a frame to jump, and drag a frame's right edge to change its duration
+  (10 ms steps, 1 ms with Shift). The playhead frame is the frame being edited: set its duration, or a clip-wide `.ms`,
+  and pick the clip's loop mode. The first per-frame edit turns the clip's durations into `.durations_ms`.
 - **Pivots:** the yellow cross is the pivot and the blue box the untrimmed source. Click in the preview to put the playhead
   frame's pivot there (written to `.pivots`, normalized in the untrimmed source, so trimming and `.scale` do not matter),
   clear the override, or edit `.default_pivot`.
