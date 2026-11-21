@@ -504,9 +504,29 @@ One engine for all text, every script, English included. The U3 [text implementa
   at instantiation: a state selected at runtime in another category does not change them, so when two categories
   write the same property, a restore returns the instantiation-time value, not the one on screen. Runtime state
   writes validate the batch before publishing any changes.
-- **Controls:** button, toggle, radio, tabs and scroll view carry over from `gum/src/controls`, bound to state
-  categories by name, and stay game-side until ported. Text input exists now as `gk_ui_controls` (`ui/src/controls/`,
-  built on `gk_ui` and the text API; core does not import it). `Editor` is a pure single-line model: a fixed UTF-8
+- **Controls** are the module `gk_ui_controls` (`ui/src/controls/`, built on `gk_ui`, `gk_ui_policy` and the text
+  API; core does not import it). `Controls` is a port of `gum/src/controls` onto a `Screen` and node IDs, with the same
+  rules and tests: button, toggle, check box, radio button (group = same parent and group name), tab group, scroll
+  view, text input and a generic `draggable`. It binds by the behavior names baked on a document (`.behaviors = .{
+  "button" }`) or by `bind(id, kind)`. The native spellings are `button`, `toggle`, `check_box`, `radio_button`,
+  `tab_group`, `scroll_view`, `text_input` and `draggable`, with state categories of the same names and the states
+  `enabled`, `highlighted`, `pushed`, `disabled`, `focused` (checked kinds append `_on`, `_off`, `_indeterminate`, as
+  `pushed_on`; a tab group has `tab1`..`tabN`). The names gumkit emits (`ButtonBehavior`, `ButtonCategory`, `Pushed`,
+  `EnabledOn`, `TabCategory`, `Tab1`..) work as aliases, so resss02's imported kit binds unchanged. A missing category
+  or state is ignored, as in Gum; a missing `focused` state shows `enabled` (or `highlighted` under the mouse).
+  The caller feeds `pointerDown`, `pointerMove`, `pointerUp`, `pointerCancel` (drawable pixels, as `Screen.hitTest`),
+  `hover` and `hoverLeave` (mouse, no button), `wheel`, `key(Key, Mods)` and `step(dt)`, and drains `poll()` events:
+  `pressed`, `canceled`, `clicked`, `toggled`, `selected`, `focus_changed`, `drag_start`, `drag`, `drag_end`. A press
+  owns its pointer until it ends, a press that travels past the slop over a scroll view or a draggable becomes a drag
+  and cancels the click, and scrolling writes `setPositionOffset` on the inner panel, so it never relayouts. Keyboard
+  focus is a chain over the enabled, visible buttons, toggles, check boxes, radios, tabs and text inputs in tree
+  pre-order: Tab and Shift+Tab move it, Enter and Space activate, arrow keys move within a radio group or tab group,
+  Escape clears it. A text input joins the chain; the caller forwards `focus_changed` and `pressed` to the `TextInput`
+  (`setFocus`, `tap`) and offers keys to it first (the wiring is in the `controls.zig` header and
+  `host/tools/controls-demo.zig`). `init`, `bind` and `bindTree` allocate; input, `step` and `poll` do not. The host
+  delivers hover, wheel and cursor shapes behind `Config.hover_and_wheel` ([host](host.md#mouse-hover-wheel-and-cursors)).
+  `zig build controls-demo` in `host/` shows a gallery with `--shot` and a scripted `--check`. Text input exists as
+  `TextInput` and `Editor`. `Editor` is a pure single-line model: a fixed UTF-8
   buffer with a byte and a codepoint limit, a per-codepoint filter that can drop or transform, caret and selection on
   grapheme boundaries, grapheme backspace and delete, word, home and end motion, select-all, programmatic `setText`
   and an IME preedit that is shown inline without being committed. Its grapheme and word rules are a compact
@@ -688,12 +708,14 @@ allocation-free input and animation.
 
 ## 7. Editor
 
-A full visual editor: a desktop app on Linux first. **Stack (decided): a native Zig app using Dear ImGui (docking
-branch, through cimgui) for the editor's own panels, with the runtime in the same process drawing the canvas.** It
-renders exactly what the game renders, and ImGui supplies trees, property grids, docking and text fields, so the
-work goes into editing, not widgets. Alternatives considered: the editor built in GabKit UI itself (it proves the
-toolkit, but needs a toolkit's worth of desktop widgets first), or a web editor around a WASM runtime (a second
-language and a second graphics backend).
+A full visual editor: a desktop app on Linux first. **Stack (decided; owner decision 2026-11-22): the editor is built
+on GabKit UI itself.** Its panels are `.ui.zon` documents, and the runtime draws both the editor and the canvas, so
+the editor renders exactly what the game renders and proves the toolkit. The widgets it needs are the controls
+milestones U4c (foundation), U4d (game widgets) and U4e (editor widgets). Alternatives considered: a native Zig app
+using Dear ImGui (docking branch, through cimgui) for the editor's own panels with the runtime drawing the canvas
+(ImGui supplies trees, property grids, docking and text fields, but keeps a second UI stack; it stays as the shell
+of the `host/tools/imgui` tools), or a web editor around a WASM runtime (a second language and a second graphics
+backend).
 
 Features, in the order they ship:
 1. **Viewer:** open a file or project, show any screen or component at several canvas sizes and zooms, reload
@@ -749,11 +771,15 @@ edits.
 | U3b | Rich text | The §5 tag set parsed at bake and localization import with errors; icons and links in the draw list and hit test; translated strings validated against their source; zero allocations per frame once warm |
 | U4a | Zig host API, states, hit testing, runtime item factory, rect and size read-back, paint-only scrolling and transforms, shaped text and baked font catalogs, generated typed Zig bindings | Zig hosts can drive imported screens with real text, typed access and runtime items. snkrx’s Name input follows in U4b |
 | U4b | Paint rotation (P9 done), state transitions (done), text input and soft keyboard, resss02's gumkit emits ZON (done) | snkrx's Name popup moves; resss02's Gum project and .NET tooling are removed (done: resss02 gumkit writes ZON only) |
+| U4c | Controls foundation: `gk_ui_controls.Controls` (button, toggle, check box, radio, tabs, scroll view, draggable, text input focus), hover, wheel and cursor shapes in the host, keyboard focus | The gum controls and their tests run on `Screen`; `zig build controls-demo -- --check` and `--shot` pass in `host/` |
+| U4d | Game widgets: slider and number field, a long recycled list, a popup layer with dropdown and tooltip, text input scroll-to-caret and multi-line | Each widget has tests, a gallery entry and a headless check |
+| U4e | Editor widgets: tree view, property grid, colour picker, menu bar and context menus, splitter panels, an editor skin | The editor's panels are `.ui.zon` built from them |
 | U5 | Editor: viewer and inspector | Open, preview, select, edit, drag, undo, save back |
 | U6 | Editor: structure, states, assets | A new screen built only in the editor |
 | U7 | Text: right-to-left and complex scripts | Arabic and Hebrew with mirrored layouts, Thai and Devanagari, against the corpora |
 
-U3 and U5 can run alongside U2 once the format (U1) is fixed. U4a, U4b and U3b run in parallel after U2 and U3.
+U3 and U5 can run alongside U2 once the format (U1) is fixed. U4a, U4b and U3b run in parallel after U2 and U3. U5 and
+U6 depend on U4c to U4e, because the editor is built on GabKit UI.
 The SDL3 host and SDL GPU drawer are a separate GabKit milestone beside U4 (resss02 technical doc, T18).
 
 ## 11. Open questions

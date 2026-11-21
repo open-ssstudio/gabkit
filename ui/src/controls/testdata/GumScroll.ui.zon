@@ -1,0 +1,19 @@
+.{
+    .kind = .component,
+    .name = "GumScroll",
+    .root = .{
+        .name = "GumScroll",
+        .size = .{ .w = 50, .h = 100 },
+        .children = .{
+            .{
+                .name = "ClipContainerInstance",
+                .size = .{ .w = 50, .h = 100 },
+                .clip = true,
+                .children = .{
+                    .{ .name = "InnerPanelInstance", .size = .{ .w = 50, .h = 250 } },
+                },
+            },
+        },
+    },
+    .behaviors = .{"ScrollViewerBehavior"},
+}

@@ -1,0 +1,20 @@
+.{
+    .kind = .component,
+    .name = "GumTabs",
+    .root = .{
+        .name = "GumTabs",
+        .size = .{ .w = 220, .h = 30 },
+        .children = .{
+            .{ .name = "Tab1", .instance = "GumBtn", .overrides = .{ .x = 0 } },
+            .{ .name = "Tab2", .instance = "GumBtn", .overrides = .{ .x = 80 } },
+            .{ .name = "Tab3", .instance = "GumBtn", .overrides = .{ .x = 160 } },
+        },
+    },
+    .states = .{
+        .TabCategory = .{
+            .Tab1 = .{.{ "", .alpha, 40 }},
+            .Tab2 = .{.{ "", .alpha, 41 }},
+            .Tab3 = .{.{ "", .alpha, 42 }},
+        },
+    },
+}

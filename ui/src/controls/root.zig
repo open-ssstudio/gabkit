@@ -1,14 +1,21 @@
-//! Controls for GabKit UI that are built on the runtime and the text API. Only text input exists here; other
-//! controls stay in the games.
+//! Controls for GabKit UI that are built on the runtime and the text API: `Controls` (button, toggle, check box, radio
+//! button, tab group, scroll view, draggable, keyboard focus) and the single-line `TextInput` with its `Editor`.
 
 pub const edit = @import("edit.zig");
 pub const unicode = @import("unicode.zig");
 pub const text_input = @import("text_input.zig");
+pub const scroll = @import("scroll.zig");
+pub const controls = @import("controls.zig");
 pub const Editor = edit.Editor;
 pub const TextInput = text_input.TextInput;
+pub const Controls = controls.Controls;
+pub const Key = text_input.Key;
+pub const Mods = text_input.Mods;
 
 test {
     _ = @import("edit.zig");
     _ = @import("unicode.zig");
     _ = @import("text_input.zig");
+    _ = @import("scroll.zig");
+    _ = @import("controls.zig");
 }

@@ -20,6 +20,9 @@ pub const Config = struct {
     height: c_int = 1080,
     hz: u16 = 60,
     max_catch_up: u8 = 5,
+    /// Deliver `Event.hover`, `Event.hover_leave` and `Event.wheel`. Off by default: a game that does not ask sees
+    /// no mouse motion without a button, and mouse wheel and window-leave stay raw `Event.sdl`.
+    hover_and_wheel: bool = false,
     input_policy: input.Config = .{
         .max_tap_distance = 12,
         .max_tap_time = 0.35,
@@ -196,6 +199,12 @@ fn textProperties(options: TextOptions) !sdl.SDL_PropertiesID {
     return props;
 }
 
+/// A mouse wheel or trackpad scroll under the pointer. `dx` and `dy` are SDL's notches with the system's "natural
+/// scrolling" undone: positive `dy` is wheel up, away from the user, and positive `dx` is right.
+pub const Wheel = struct { position: input.Vec2, dx: f32, dy: f32 };
+
+pub const Cursor = enum { arrow, hand, text, resize_ew, resize_ns, move };
+
 pub const Event = union(enum) {
     resized: Metrics,
     background,
@@ -218,6 +227,12 @@ pub const Event = union(enum) {
     pointer_up: input.Snapshot,
     pointer_cancel,
     long_press: input.Snapshot,
+    /// The mouse moved with no button down, in drawable pixels. Only with `Config.hover_and_wheel`.
+    hover: input.Vec2,
+    /// The mouse left the window. Only with `Config.hover_and_wheel`.
+    hover_leave,
+    /// Only with `Config.hover_and_wheel`.
+    wheel: Wheel,
     sdl: *const sdl.SDL_Event,
 };
 
@@ -245,6 +260,31 @@ pub const Context = struct {
     /// Per-frame agent work is on: a script, a recording or a fixed step. Time is then simulated frame time, and with a
     /// script some input is synthetic.
     agent_active: bool = false,
+    /// `Config.hover_and_wheel`.
+    hover_and_wheel: bool = false,
+    /// System cursors made by `setCursor`, freed at shutdown.
+    cursors: [std.enums.values(Cursor).len]?*sdl.SDL_Cursor = @splat(null),
+
+    /// Shows an SDL system cursor over the window. Cosmetic: a platform without that cursor keeps the current one.
+    pub fn setCursor(ctx: *Context, cursor: Cursor) void {
+        const slot = &ctx.cursors[@backingInt(cursor)];
+        if (slot.* == null) slot.* = sdl.SDL_CreateSystemCursor(switch (cursor) {
+            .arrow => sdl.SDL_SYSTEM_CURSOR_DEFAULT,
+            .hand => sdl.SDL_SYSTEM_CURSOR_POINTER,
+            .text => sdl.SDL_SYSTEM_CURSOR_TEXT,
+            .resize_ew => sdl.SDL_SYSTEM_CURSOR_EW_RESIZE,
+            .resize_ns => sdl.SDL_SYSTEM_CURSOR_NS_RESIZE,
+            .move => sdl.SDL_SYSTEM_CURSOR_MOVE,
+        });
+        if (slot.*) |made| _ = sdl.SDL_SetCursor(made);
+    }
+
+    fn destroyCursors(ctx: *Context) void {
+        for (&ctx.cursors) |*slot| {
+            if (slot.*) |made| sdl.SDL_DestroyCursor(made);
+            slot.* = null;
+        }
+    }
 
     /// Starts text input with SDL's defaults for the platform keyboard. Keys stay raw `.sdl` events.
     pub fn startText(ctx: *Context, area: ?sdl.SDL_Rect, cursor: c_int) !void {
@@ -509,6 +549,7 @@ pub fn Callbacks(comptime Game: type) type {
                     .agent = control,
                     .agent_seed = control.seed,
                     .agent_active = control.on,
+                    .hover_and_wheel = config.hover_and_wheel,
                 },
                 .clock = .{ .hz = config.hz, .max_catch_up = config.max_catch_up },
                 .deferred = .{ .mutex = mutex },
@@ -784,8 +825,23 @@ pub fn Callbacks(comptime Game: type) type {
                 },
                 sdl.SDL_EVENT_MOUSE_MOTION => {
                     if (e.motion.which == sdl.SDL_TOUCH_MOUSEID) return;
-                    try pointerEvent(state, .{ .mouse = e.motion.which }, .move, mousePosition(ctx.metrics, e.motion.x, e.motion.y), e.motion.timestamp);
+                    const position = mousePosition(ctx.metrics, e.motion.x, e.motion.y);
+                    if (ctx.hover_and_wheel and ctx.active_pointer == null) try state.game.event(ctx, .{ .hover = position });
+                    try pointerEvent(state, .{ .mouse = e.motion.which }, .move, position, e.motion.timestamp);
                 },
+                sdl.SDL_EVENT_WINDOW_MOUSE_LEAVE => if (ctx.hover_and_wheel and e.window.windowID == sdl.SDL_GetWindowID(ctx.window))
+                    try state.game.event(ctx, .hover_leave)
+                else
+                    try state.game.event(ctx, .{ .sdl = e }),
+                sdl.SDL_EVENT_MOUSE_WHEEL => if (ctx.hover_and_wheel) {
+                    if (e.wheel.which == sdl.SDL_TOUCH_MOUSEID) return;
+                    const sign: f32 = if (e.wheel.direction == sdl.SDL_MOUSEWHEEL_FLIPPED) -1 else 1;
+                    try state.game.event(ctx, .{ .wheel = .{
+                        .position = mousePosition(ctx.metrics, e.wheel.mouse_x, e.wheel.mouse_y),
+                        .dx = e.wheel.x * sign,
+                        .dy = e.wheel.y * sign,
+                    } });
+                } else try state.game.event(ctx, .{ .sdl = e }),
                 sdl.SDL_EVENT_FINGER_DOWN, sdl.SDL_EVENT_FINGER_UP, sdl.SDL_EVENT_FINGER_MOTION, sdl.SDL_EVENT_FINGER_CANCELED => {
                     if (e.tfinger.touchID == sdl.SDL_MOUSE_TOUCHID) return;
                     try pointerEvent(state, .{ .touch = .{ .device = e.tfinger.touchID, .finger = e.tfinger.fingerID } }, switch (e.type) {
@@ -857,6 +913,7 @@ pub fn Callbacks(comptime Game: type) type {
                 ctx.agent.finishRecording();
                 script_exit = ctx.agent.exitCode();
                 ctx.agent.deinit();
+                ctx.destroyCursors();
                 sdl.SDL_ReleaseWindowFromGPUDevice(ctx.device.handle, ctx.window);
                 ctx.device.deinit();
                 sdl.SDL_DestroyWindow(ctx.window);
@@ -1233,6 +1290,88 @@ fn AgentRig(comptime Game: type) type {
             _ = C.event(&rig.state, &e);
         }
     };
+}
+
+test "hover, leave and wheel are delivered only when asked for, and the wheel direction is undone" {
+    const Fake = struct {
+        const Tag = std.meta.Tag(Event);
+        var log: [16]Tag = undefined;
+        var len: usize = 0;
+        var wheel: Wheel = undefined;
+        var hover: input.Vec2 = undefined;
+        pub fn event(_: *@This(), _: *Context, payload: Event) !void {
+            log[len] = payload;
+            len += 1;
+            if (payload == .wheel) wheel = payload.wheel;
+            if (payload == .hover) hover = payload.hover;
+        }
+        pub fn tick(_: *@This(), _: *Context, _: f32) !void {}
+        pub fn frame(_: *@This(), _: *Context, _: f32) !void {}
+    };
+    var rig: AgentRig(Fake) = undefined;
+    try rig.init(agent_test_policy);
+    defer rig.deinit();
+    const C = AgentRig(Fake).C;
+    const window_id = sdl.SDL_GetWindowID(rig.window);
+    var motion: sdl.SDL_Event = .{ .motion = .{ .type = sdl.SDL_EVENT_MOUSE_MOTION, .which = 1, .x = 10, .y = 20 } };
+    var wheel: sdl.SDL_Event = .{ .wheel = .{ .type = sdl.SDL_EVENT_MOUSE_WHEEL, .which = 1, .x = 0.5, .y = 2, .mouse_x = 12, .mouse_y = 8 } };
+    var leave: sdl.SDL_Event = .{ .window = .{ .type = sdl.SDL_EVENT_WINDOW_MOUSE_LEAVE, .windowID = window_id } };
+    // off (the default): motion with no button is dropped, wheel and leave stay raw
+    _ = C.event(&rig.state, &motion);
+    _ = C.event(&rig.state, &wheel);
+    _ = C.event(&rig.state, &leave);
+    try std.testing.expectEqualSlices(Fake.Tag, &.{ .sdl, .sdl }, Fake.log[0..Fake.len]);
+
+    Fake.len = 0;
+    rig.state.ctx.hover_and_wheel = true;
+    _ = C.event(&rig.state, &motion);
+    try std.testing.expectEqualSlices(Fake.Tag, &.{.hover}, Fake.log[0..Fake.len]);
+    try std.testing.expectEqual(mousePosition(rig.state.ctx.metrics, 10, 20), Fake.hover);
+    _ = C.event(&rig.state, &wheel);
+    try std.testing.expectEqual(@as(f32, 2), Fake.wheel.dy);
+    try std.testing.expectEqual(@as(f32, 0.5), Fake.wheel.dx);
+    try std.testing.expectEqual(mousePosition(rig.state.ctx.metrics, 12, 8), Fake.wheel.position);
+    wheel.wheel.direction = sdl.SDL_MOUSEWHEEL_FLIPPED;
+    _ = C.event(&rig.state, &wheel);
+    try std.testing.expectEqual(@as(f32, -2), Fake.wheel.dy);
+    try std.testing.expectEqual(@as(f32, -0.5), Fake.wheel.dx);
+    _ = C.event(&rig.state, &leave);
+    var other_leave = leave;
+    other_leave.window.windowID = window_id + 100; // another window: raw
+    _ = C.event(&rig.state, &other_leave);
+    try std.testing.expectEqualSlices(Fake.Tag, &.{ .hover, .wheel, .wheel, .hover_leave, .sdl }, Fake.log[0..Fake.len]);
+
+    // with the left button down the motion is a drag: pointer_move, not hover
+    Fake.len = 0;
+    var down: sdl.SDL_Event = .{ .button = .{ .type = sdl.SDL_EVENT_MOUSE_BUTTON_DOWN, .which = 1, .button = sdl.SDL_BUTTON_LEFT, .x = 10, .y = 20 } };
+    _ = C.event(&rig.state, &down);
+    _ = C.event(&rig.state, &motion);
+    var up = down;
+    up.button.type = sdl.SDL_EVENT_MOUSE_BUTTON_UP;
+    _ = C.event(&rig.state, &up);
+    _ = C.event(&rig.state, &motion);
+    try std.testing.expectEqualSlices(Fake.Tag, &.{ .pointer_down, .pointer_move, .pointer_up, .hover }, Fake.log[0..Fake.len]);
+}
+
+test "system cursors are made lazily, reused and freed" {
+    const Idle = struct {
+        pub fn event(_: *@This(), _: *Context, _: Event) !void {}
+        pub fn tick(_: *@This(), _: *Context, _: f32) !void {}
+        pub fn frame(_: *@This(), _: *Context, _: f32) !void {}
+    };
+    var rig: AgentRig(Idle) = undefined;
+    try rig.init(agent_test_policy);
+    defer rig.deinit();
+    const ctx = &rig.state.ctx;
+    for (ctx.cursors) |slot| try std.testing.expect(slot == null);
+    ctx.setCursor(.hand);
+    const made = ctx.cursors[@backingInt(Cursor.hand)];
+    ctx.setCursor(.hand);
+    try std.testing.expectEqual(made, ctx.cursors[@backingInt(Cursor.hand)]);
+    for (std.enums.values(Cursor)) |cursor| ctx.setCursor(cursor);
+    ctx.setCursor(.arrow);
+    ctx.destroyCursors();
+    for (ctx.cursors) |slot| try std.testing.expect(slot == null);
 }
 
 test "a scripted long press fires the hold before it releases" {

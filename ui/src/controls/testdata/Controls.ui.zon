@@ -1,0 +1,44 @@
+.{
+    .kind = .screen,
+    .name = "Controls",
+    .canvas = .{ 240, 500 },
+    .root = .{
+        .name = "Root",
+        .children = .{
+            .{ .name = "Button", .instance = "Btn", .overrides = .{ .x = 10, .y = 10 } },
+            .{ .name = "Plain", .instance = "Plain", .overrides = .{ .x = 100, .y = 10 } },
+            .{ .name = "Toggle", .instance = "Tgl", .overrides = .{ .x = 170, .y = 10 } },
+            .{ .name = "Check", .instance = "Chk", .overrides = .{ .x = 10, .y = 50 } },
+            .{ .name = "Hidden", .instance = "Btn", .overrides = .{ .x = 100, .y = 50, .visible = false } },
+            .{
+                .name = "Radios",
+                .offset = .{ 10, 90 },
+                .size = .{ .w = 220, .h = 30 },
+                .children = .{
+                    .{ .name = "R1", .instance = "Rad", .overrides = .{ .x = 0 } },
+                    .{ .name = "R2", .instance = "Rad", .overrides = .{ .x = 60 } },
+                    .{ .name = "R3", .instance = "Rad", .overrides = .{ .x = 120 } },
+                },
+            },
+            .{
+                .name = "Others",
+                .offset = .{ 10, 130 },
+                .size = .{ .w = 220, .h = 30 },
+                .children = .{
+                    .{ .name = "S1", .instance = "Rad", .overrides = .{ .x = 0 } },
+                    .{ .name = "S2", .instance = "Rad", .overrides = .{ .x = 60 } },
+                },
+            },
+            .{ .name = "Tabs", .instance = "Tabs", .overrides = .{ .x = 10, .y = 170 } },
+            .{ .name = "List", .instance = "Scroll", .overrides = .{ .x = 10, .y = 210 } },
+            .{ .name = "Handle", .instance = "Drag", .overrides = .{ .x = 130, .y = 210 } },
+            .{ .name = "GumList", .instance = "GumScroll", .overrides = .{ .x = 180, .y = 210 } },
+            .{ .name = "Field", .instance = "Fld", .overrides = .{ .x = 10, .y = 330 } },
+            .{ .name = "Field2", .instance = "Fld", .overrides = .{ .x = 10, .y = 370 } },
+            .{ .name = "Gum", .instance = "GumBtn", .overrides = .{ .x = 10, .y = 410 } },
+            .{ .name = "Bare", .instance = "Bare", .overrides = .{ .x = 100, .y = 410 } },
+            .{ .name = "GumTabs", .instance = "GumTabs", .overrides = .{ .x = 10, .y = 450 } },
+            .{ .name = "GumCheck", .instance = "GumChk", .overrides = .{ .x = 170, .y = 410 } },
+        },
+    },
+}

@@ -1,0 +1,17 @@
+.{
+    .kind = .component,
+    .name = "Fld",
+    .root = .{
+        .name = "Fld",
+        .size = .{ .w = 200, .h = 30 },
+        .children = .{
+            .{
+                .name = "Value",
+                .size = .{ .w = 200, .h = 30 },
+                .text = .{ .style = "body", .wrap = .none },
+            },
+            .{ .name = "Caret", .size = .{ .w = 2, .h = 24 } },
+        },
+    },
+    .behaviors = .{"text_input"},
+}

@@ -1,0 +1,27 @@
+.{
+    .kind = .component,
+    .name = "Btn",
+    .root = .{
+        .name = "Btn",
+        .size = .{ .w = 140, .h = 36 },
+        .children = .{
+            .{ .name = "Ring", .size = .{ .w = .{ .parent = 6 }, .h = .{ .parent = 6 } }, .offset = .{ -3, -3 }, .visible = false, .sprite = .{ .tex = "white.png", .tint = "#FFD34D" } },
+            .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "#3B5BA5" } },
+            .{
+                .name = "Label",
+                .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } },
+                .text = .{ .style = "ui", .str = "Button", .halign = .center, .valign = .center, .wrap = .none, .tint = "#FFFFFF" },
+            },
+        },
+    },
+    .behaviors = .{"button"},
+    .states = .{
+        .button = .{
+            .enabled = .{ .{ "Bg", .tint, "#3B5BA5" }, .{ "Ring", .visible, false } },
+            .highlighted = .{ .{ "Bg", .tint, "#5A7BD0" }, .{ "Ring", .visible, false } },
+            .pushed = .{ .{ "Bg", .tint, "#27407C" }, .{ "Ring", .visible, false } },
+            .disabled = .{ .{ "Bg", .tint, "#4A4F5A" }, .{ "Ring", .visible, false } },
+            .focused = .{ .{ "Bg", .tint, "#3B5BA5" }, .{ "Ring", .visible, true } },
+        },
+    },
+}

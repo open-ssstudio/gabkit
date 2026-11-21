@@ -561,3 +561,7 @@ test "a tint-only transform on the value node is allowed and an unfocused caret 
     try input.step(0);
     try t.expectEqual(@as(?ui.host.Id, rig.id("Field/Value")), try rig.screen.hitTest(caret_x + 1, 20, null));
 }
+
+test {
+    _ = @import("controls_test.zig");
+}

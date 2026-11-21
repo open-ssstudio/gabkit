@@ -1,0 +1,15 @@
+.{
+    .kind = .component,
+    .name = "Plain",
+    .root = .{
+        .name = "Plain",
+        .size = .{ .w = 60, .h = 30 },
+    },
+    .behaviors = .{"button"},
+    .states = .{
+        .button = .{
+            .enabled = .{.{ "", .alpha, 20 }},
+            .pushed = .{.{ "", .alpha, 40 }},
+        },
+    },
+}

@@ -1,0 +1,28 @@
+.{
+    .kind = .component,
+    .name = "GumChk",
+    .root = .{
+        .name = "GumChk",
+        .size = .{ .w = 50, .h = 30 },
+    },
+    .behaviors = .{"CheckBoxBehavior"},
+    .states = .{
+        .CheckBoxCategory = .{
+            .EnabledOff = .{.{ "", .alpha, 20 }},
+            .EnabledOn = .{.{ "", .alpha, 23 }},
+            .EnabledIndeterminate = .{.{ "", .alpha, 26 }},
+            .HighlightedOff = .{.{ "", .alpha, 30 }},
+            .HighlightedOn = .{.{ "", .alpha, 33 }},
+            .HighlightedIndeterminate = .{.{ "", .alpha, 36 }},
+            .PushedOff = .{.{ "", .alpha, 40 }},
+            .PushedOn = .{.{ "", .alpha, 43 }},
+            .PushedIndeterminate = .{.{ "", .alpha, 46 }},
+            .DisabledOff = .{.{ "", .alpha, 50 }},
+            .DisabledOn = .{.{ "", .alpha, 53 }},
+            .DisabledIndeterminate = .{.{ "", .alpha, 56 }},
+            .FocusedOff = .{.{ "", .alpha, 60 }},
+            .FocusedOn = .{.{ "", .alpha, 63 }},
+            .FocusedIndeterminate = .{.{ "", .alpha, 66 }},
+        },
+    },
+}

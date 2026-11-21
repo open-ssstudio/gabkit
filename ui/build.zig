@@ -26,7 +26,10 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/controls/root.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{.{ .name = "gk_ui", .module = ui }},
+        .imports = &.{
+            .{ .name = "gk_ui", .module = ui },
+            .{ .name = "gk_ui_policy", .module = gabkit.module("gk_ui_policy") },
+        },
     });
     if (!b.isRoot()) return;
 

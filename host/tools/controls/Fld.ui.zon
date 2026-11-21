@@ -1,0 +1,26 @@
+.{
+    .kind = .component,
+    .name = "Fld",
+    .root = .{
+        .name = "Fld",
+        .size = .{ .w = 460, .h = 36 },
+        .children = .{
+            .{ .name = "Frame", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "#1B1E26" } },
+            .{
+                .name = "Placeholder",
+                .size = .{ .w = 440, .h = 36 },
+                .offset = .{ 10, 0 },
+                .text = .{ .style = "ui", .str = "Type here", .halign = .start, .valign = .center, .wrap = .none, .tint = "#6C7385" },
+            },
+            .{ .name = "Selection", .size = .{ .w = 0, .h = 24 }, .offset = .{ 10, 6 }, .visible = false, .sprite = .{ .tex = "white.png", .tint = "#3B5BA5" } },
+            .{
+                .name = "Value",
+                .size = .{ .w = 440, .h = 36 },
+                .offset = .{ 10, 0 },
+                .text = .{ .style = "ui", .str = "", .halign = .start, .valign = .center, .wrap = .none, .tint = "#FFFFFF" },
+            },
+            .{ .name = "Caret", .size = .{ .w = 2, .h = 24 }, .offset = .{ 10, 6 }, .sprite = .{ .tex = "white.png", .tint = "#FFFFFF" } },
+        },
+    },
+    .behaviors = .{"text_input"},
+}

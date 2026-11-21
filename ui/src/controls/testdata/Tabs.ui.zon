@@ -1,0 +1,21 @@
+.{
+    .kind = .component,
+    .name = "Tabs",
+    .root = .{
+        .name = "Tabs",
+        .size = .{ .w = 220, .h = 30 },
+        .children = .{
+            .{ .name = "tab1", .instance = "Btn", .overrides = .{ .x = 0 } },
+            .{ .name = "tab2", .instance = "Btn", .overrides = .{ .x = 80 } },
+            .{ .name = "tab3", .instance = "Btn", .overrides = .{ .x = 160 } },
+        },
+    },
+    .behaviors = .{"tab_group"},
+    .states = .{
+        .tab_group = .{
+            .tab1 = .{.{ "", .alpha, 40 }},
+            .tab2 = .{.{ "", .alpha, 41 }},
+            .tab3 = .{.{ "", .alpha, 42 }},
+        },
+    },
+}

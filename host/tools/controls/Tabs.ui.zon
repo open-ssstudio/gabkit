@@ -1,0 +1,22 @@
+.{
+    .kind = .component,
+    .name = "Tabs",
+    .root = .{
+        .name = "Tabs",
+        .size = .{ .w = 440, .h = 44 },
+        .children = .{
+            .{ .name = "tab1", .instance = "Btn", .overrides = .{ .x = 0, .y = 0, .@"Label.text" = "One" } },
+            .{ .name = "tab2", .instance = "Btn", .overrides = .{ .x = 150, .y = 0, .@"Label.text" = "Two" } },
+            .{ .name = "tab3", .instance = "Btn", .overrides = .{ .x = 300, .y = 0, .@"Label.text" = "Three" } },
+            .{ .name = "Marker", .size = .{ .w = 140, .h = 4 }, .offset = .{ 0, 40 }, .visible = false, .sprite = .{ .tex = "white.png", .tint = "#FFD34D" } },
+        },
+    },
+    .behaviors = .{"tab_group"},
+    .states = .{
+        .tab_group = .{
+            .tab1 = .{ .{ "Marker", .visible, true }, .{ "Marker", .x, 0 } },
+            .tab2 = .{ .{ "Marker", .visible, true }, .{ "Marker", .x, 150 } },
+            .tab3 = .{ .{ "Marker", .visible, true }, .{ "Marker", .x, 300 } },
+        },
+    },
+}

@@ -39,7 +39,8 @@ pub const Error = ui.tree.Error || ui.layout.Error || error{
     InvalidBlinkPeriod,
 };
 
-pub const Key = enum { left, right, home, end, backspace, delete, enter, escape, select_all };
+/// `tab`, `space`, `up` and `down` are for `Controls` (focus and activation); a text input does not use them.
+pub const Key = enum { left, right, home, end, backspace, delete, enter, escape, select_all, tab, space, up, down };
 /// `ctrl` stands for the platform's word-motion modifier (Command on macOS).
 pub const Mods = packed struct { shift: bool = false, ctrl: bool = false };
 pub const Event = enum { changed, submitted, canceled };
@@ -215,6 +216,7 @@ pub const TextInput = struct {
             },
             .enter => i.submitted = true,
             .escape => i.canceled = true,
+            .tab, .space, .up, .down => return false,
         }
         i.touch();
         return true;

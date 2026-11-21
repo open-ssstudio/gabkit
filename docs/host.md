@@ -63,6 +63,18 @@ for a field. The optional IME area uses SDL window coordinates. Committed text a
 See [Text input and the soft keyboard](#text-input-and-the-soft-keyboard) for keyboard types, editing keys and
 the keyboard inset.
 
+### Mouse hover, wheel and cursors
+
+Set `Config.hover_and_wheel = true` to receive three more events; it is off by default and games that leave it off see
+exactly the old events (mouse motion without a button is dropped, and wheel and window-leave stay raw `.sdl`).
+`.hover` is mouse motion with no button down, in drawable pixels. `.hover_leave` is the mouse leaving the window.
+`.wheel` has the pointer position (drawable pixels) and `dx`, `dy` in SDL notches with the system's natural-scrolling
+flip undone: positive `dy` is wheel up, positive `dx` is right. `ctx.setCursor(.arrow | .hand | .text | .resize_ew |
+.resize_ns | .move)` shows an SDL system cursor; each is created on first use and freed at shutdown, and a platform
+without one keeps the current cursor. Scripted and live agent input has no hover or wheel commands yet.
+`gk_ui_controls.Controls.hover`, `hoverLeave` and `wheel` take these events; the controls gallery
+(`tools/controls-demo.zig`) is the example.
+
 For physical sizing, `Metrics.screen_dpi` accepts a calibrated drawable DPI supplied by the platform
 integration. Set it on a copy of the current metrics before calling `apply`, or supply
 `View.screen_dpi` directly each time the view is rebuilt. SDL's portable window metrics give a scale
@@ -1043,6 +1055,7 @@ zig build cross
 zig build agent-smoke        # drive the example headless with a script (see Agent control)
 zig build test-agent         # the same example as a child process: exit codes, messages, shot determinism
 zig build test-reload        # UI hot reload: the reload example edits its own sources while a script runs (see UI hot reload)
+zig build controls-demo      # the UI controls gallery: -- --check (headless, asserts) or -- --shot FILE.png (offscreen)
 zig build gk-ctl             # the live-control client into zig-out/bin (see Agent control: live)
 zig build test-agent-live    # the example driven over its socket by gk-ctl
 ```

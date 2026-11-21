@@ -1,0 +1,35 @@
+.{
+    .kind = .component,
+    .name = "Scroll",
+    .root = .{
+        .name = "Scroll",
+        .size = .{ .w = 100, .h = 100 },
+        .children = .{
+            .{
+                .name = "Clip",
+                .size = .{ .w = 100, .h = 100 },
+                .clip = true,
+                .children = .{
+                    .{
+                        .name = "Inner",
+                        .size = .{ .w = 100, .h = .fit },
+                        .layout = .{ .column = .{} },
+                        .children = .{
+                            .{ .name = "B0", .instance = "Btn" },
+                            .{ .name = "B1", .instance = "Btn" },
+                            .{ .name = "B2", .instance = "Btn" },
+                            .{ .name = "B3", .instance = "Btn" },
+                            .{ .name = "B4", .instance = "Btn" },
+                            .{ .name = "B5", .instance = "Btn" },
+                            .{ .name = "B6", .instance = "Btn" },
+                            .{ .name = "B7", .instance = "Btn" },
+                            .{ .name = "B8", .instance = "Btn" },
+                            .{ .name = "B9", .instance = "Btn" },
+                        },
+                    },
+                },
+            },
+        },
+    },
+    .behaviors = .{"scroll_view"},
+}
