@@ -154,3 +154,5 @@ the rect is where a `tap` would press. Current UI states are not readable from t
 Memory is fixed at startup (336 KiB, one allocation) plus the 48 KiB static log ring; a returned shot allocates its 1.4 MiB reply
 buffer once, on first use. Parsing a request, running a step and answering use no heap after that. The exceptions are
 the ones scripts already have: `run` parses a script, `record` appends to a list, shots render and encode a PNG.
+
+Known limit: a client that half-closes its sending side (for example `nc -N`) can be replaced by any new local connection, which cancels the half-closed client's running command before the newcomer authenticates. `gk-ctl` never half-closes.
