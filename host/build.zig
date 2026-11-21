@@ -160,6 +160,26 @@ pub fn build(b: *std.Build) void {
     army_check.setCwd(b.path(".."));
     test_step.dependOn(&army_check.step);
 
+    // The preview tool takes gk_anim and gk_particles from the gabkit dependency of its own build mode, so the check
+    // build (debug) never mixes them with the native ones.
+    const fx_art = addArt(b, stb, "fx-gen", "tools/fx-gen.zig", "fx-art");
+    const fx_set = gabkit_build.addSpriteSet(b, gabkit_dep, .{ .name = "fx", .source = fx_art, .page_size = 256, .page_count = 1 });
+    const fx_preview = addFxPreview(b, native, gabkit_dep, fx_set);
+    b.installArtifact(fx_preview);
+    const fx_run = b.addRunArtifact(fx_preview);
+    fx_run.addPassthruArgs();
+    fx_run.stdio = .inherit;
+    fx_run.setCwd(b.path(".."));
+    b.step("fx-preview", "Preview a particle effect: fx-preview -- <effect.zon> [--sprites P] [--watch] [--shot out.png] [--seconds S] [--check]").dependOn(&fx_run.step);
+    const debug_gabkit = b.dependency("gabkit", .{ .target = target, .optimize = .debug });
+    for ([_][]const u8{ "hit_spark", "coin_burst", "dust_puff", "heal_glow", "level_up" }) |name| {
+        const fx_check = b.addRunArtifact(addFxPreview(b, debug, debug_gabkit, fx_set));
+        fx_check.addArgs(&.{ b.fmt("host/tools/fx/{s}.zon", .{name}), "--check" });
+        fx_check.stdio = .inherit;
+        fx_check.setCwd(b.path(".."));
+        test_step.dependOn(&fx_check.step);
+    }
+
     const cross_optimize = b.option(std.builtin.OptimizeMode, "cross-optimize", "Mobile optimization") orelse .safe;
     const cross_strip = b.option(bool, "cross-strip", "Strip mobile binaries") orelse true;
     const consumer = b.step("consumer", "Build the host consumer natively and for both Android ABIs");
@@ -543,6 +563,16 @@ fn addDemo(
     options.addOption(usize, "page_count", set.pages.len);
     demo.root_module.addOptions(b.fmt("{s}_options", .{name}), options);
     return demo;
+}
+
+/// The particle preview tool, with the baked `fx` set embedded. `gabkit` must be the dependency built like `m`.
+fn addFxPreview(b: *std.Build, m: Modules, gabkit: *std.Build.Dependency, set: gabkit_build.BakedSpriteSet) *std.Build.Step.Compile {
+    const exe = executable(b, m, "fx-preview", "tools/fx-preview.zig");
+    exe.root_module.addImport("gk_anim", gabkit.module("gk_anim"));
+    exe.root_module.addImport("gk_particles", gabkit.module("gk_particles"));
+    exe.root_module.addAnonymousImport("fx-preview_blob", .{ .root_source_file = set.blob });
+    exe.root_module.addAnonymousImport("fx-preview_page_0", .{ .root_source_file = set.pages[0] });
+    return exe;
 }
 
 fn executable(b: *std.Build, m: Modules, name: []const u8, path: []const u8) *std.Build.Step.Compile {

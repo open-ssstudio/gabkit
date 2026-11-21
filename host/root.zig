@@ -10,6 +10,7 @@ pub const keyboard = @import("src/keyboard.zig");
 pub const app = @import("src/app.zig");
 pub const audio = @import("src/audio.zig");
 pub const efk = @import("src/efk/root.zig");
+pub const particles = @import("src/particles.zig");
 pub const image = @import("src/gpu/image.zig");
 pub const gpu = @import("src/gpu/drawer.zig");
 
@@ -32,6 +33,7 @@ test {
     _ = @import("tests/drawer.zig");
     _ = @import("tests/assets.zig");
     _ = @import("tests/efk.zig");
+    _ = @import("tests/particles.zig");
     _ = @import("tests/efk_shaders.zig");
 }
 
