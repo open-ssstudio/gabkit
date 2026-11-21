@@ -1,0 +1,399 @@
+//! `gk-ctl`: the command-line client of a game's live control. Finds a running game through its discovery file, sends one
+//! command and prints the reply. Exit codes: 0 ok, 1 usage, 2 an error reply, 3 no connection.
+//! See docs/host.md "Agent control: live" and docs/formats/agent-control.md.
+const std = @import("std");
+const wire = @import("wire");
+
+const Io = std.Io;
+const usage =
+    \\usage: gk-ctl [--dir DIR] [--game NAME] [--pid PID] [--port PORT --token TOKEN] [--timeout SECONDS] COMMAND [ARGS]
+    \\
+    \\  hello | commands | pause | resume | quit
+    \\  tap PATH|X Y        long-press PATH|X Y [--frames N]       drag FROM TO [--frames N]   (a point is X,Y)
+    \\  key NAME [--shift] [--ctrl] [--alt]    key-raw CODE [--mod M]    text WORDS...
+    \\  wait-frames N | wait-seconds S | wait-until visible|hidden|exists PATH [--timeout-frames N]
+    \\  wait-until text PATH EQUALS | expect visible|not-visible|exists PATH | expect text PATH EQUALS
+    \\  query PATH | tree [PATH] [--depth N] | get NAME | call NAME [ARGS...] | log WORDS... | logs [N]
+    \\  step N | speed X | record start PATH | record stop | run FLOW.zon
+    \\  shot [FILE]         saves the PNG to FILE (here); --remote PATH has the game write it instead
+    \\  raw '{JSON}'        wait-ready [--timeout SECONDS]
+    \\
+    \\The game's discovery file is DIR/gk-ctl/*.zon; DIR is the game's --gk-out (default: artifacts).
+    \\
+;
+
+const Target = struct { addr: Io.net.IpAddress, token: []const u8 };
+
+var out_buf: [4096]u8 = undefined;
+
+pub fn main(init: std.process.Init) !void {
+    const arena = init.arena.allocator();
+    const io = init.io;
+    const argv = try init.minimal.args.toSlice(arena);
+    const code = run(arena, io, argv[1..]) catch |failure| switch (failure) {
+        error.Usage => blk: {
+            std.debug.print("{s}", .{usage});
+            break :blk 1;
+        },
+        else => blk: {
+            std.debug.print("gk-ctl: {s}\n", .{@errorName(failure)});
+            break :blk 1;
+        },
+    };
+    std.process.exit(code);
+}
+
+fn run(arena: std.mem.Allocator, io: Io, argv: []const []const u8) !u8 {
+    var dir: []const u8 = "artifacts";
+    var game: ?[]const u8 = null;
+    var pid: ?u32 = null;
+    var port: ?u16 = null;
+    var token: ?[]const u8 = null;
+    var timeout_s: u32 = 30;
+    var i: usize = 0;
+    while (i < argv.len and std.mem.startsWith(u8, argv[i], "--")) : (i += 2) {
+        if (i + 1 >= argv.len) return error.Usage;
+        const value = argv[i + 1];
+        if (std.mem.eql(u8, argv[i], "--dir")) dir = value else if (std.mem.eql(u8, argv[i], "--game")) game = value else if (std.mem.eql(u8, argv[i], "--pid")) pid = std.fmt.parseInt(u32, value, 10) catch return error.Usage else if (std.mem.eql(u8, argv[i], "--port")) port = std.fmt.parseInt(u16, value, 10) catch return error.Usage else if (std.mem.eql(u8, argv[i], "--token")) token = value else if (std.mem.eql(u8, argv[i], "--timeout")) timeout_s = std.fmt.parseInt(u32, value, 10) catch return error.Usage else return error.Usage;
+    }
+    if (i >= argv.len) return error.Usage;
+    const name = try normalize(arena, argv[i]);
+    const args = argv[i + 1 ..];
+
+    if (std.mem.eql(u8, name, "wait-ready")) {
+        var wait_s = timeout_s;
+        if (args.len == 2 and std.mem.eql(u8, args[0], "--timeout")) wait_s = std.fmt.parseInt(u32, args[1], 10) catch return error.Usage else if (args.len != 0) return error.Usage;
+        return waitReady(arena, io, dir, game, pid, port, token, wait_s);
+    }
+
+    var req: std.Io.Writer.Allocating = .init(arena);
+    var save_to: ?[]const u8 = null;
+    try buildRequest(arena, io, name, args, &req.writer, &save_to);
+
+    if (port != null and token != null) {
+        const target: Target = .{ .addr = .{ .ip4 = .loopback(port.?) }, .token = token.? };
+        return exchange(arena, io, target, req.written(), save_to) catch |failure| return connectionFailed(failure);
+    }
+    const found = try candidates(arena, io, dir, game, pid);
+    for (found) |target| {
+        return exchange(arena, io, target, req.written(), save_to) catch |failure| switch (failure) {
+            error.ConnectionRefused, error.Timeout, error.HostUnreachable, error.NetworkUnreachable, error.ConnectionResetByPeer, error.EndOfStream => continue,
+            else => return connectionFailed(failure),
+        };
+    }
+    std.debug.print("gk-ctl: no running game found in {s}/gk-ctl (start it with --gk-listen; --dir is its --gk-out)\n", .{dir});
+    return 3;
+}
+
+fn connectionFailed(failure: anyerror) u8 {
+    std.debug.print("gk-ctl: cannot talk to the game: {s}\n", .{@errorName(failure)});
+    return 3;
+}
+
+fn normalize(arena: std.mem.Allocator, name: []const u8) ![]const u8 {
+    const copy = try arena.dupe(u8, name);
+    std.mem.replaceScalar(u8, copy, '_', '-');
+    return copy;
+}
+
+// Requests
+
+const Args = struct {
+    items: std.ArrayList([]const u8),
+
+    fn init(arena: std.mem.Allocator, args: []const []const u8) !Args {
+        var list: std.ArrayList([]const u8) = .empty;
+        try list.appendSlice(arena, args);
+        return .{ .items = list };
+    }
+
+    fn flag(a: *Args, name: []const u8) bool {
+        for (a.items.items, 0..) |item, i| if (std.mem.eql(u8, item, name)) {
+            _ = a.items.orderedRemove(i);
+            return true;
+        };
+        return false;
+    }
+
+    fn option(a: *Args, name: []const u8) !?[]const u8 {
+        for (a.items.items, 0..) |item, i| if (std.mem.eql(u8, item, name)) {
+            if (i + 1 >= a.items.items.len) return error.Usage;
+            const value = a.items.items[i + 1];
+            _ = a.items.orderedRemove(i);
+            _ = a.items.orderedRemove(i);
+            return value;
+        };
+        return null;
+    }
+
+    fn rest(a: *const Args) []const []const u8 {
+        return a.items.items;
+    }
+};
+
+fn jsonString(w: *Io.Writer, s: []const u8) !void {
+    try std.json.Stringify.encodeJsonString(s, .{}, w);
+}
+
+fn number(s: []const u8) ![]const u8 {
+    _ = std.fmt.parseFloat(f64, s) catch return error.Usage;
+    return s;
+}
+
+fn count(s: []const u8) ![]const u8 {
+    _ = std.fmt.parseInt(u32, s, 10) catch return error.Usage;
+    return s;
+}
+
+/// A node path, or two numbers as `X,Y`.
+fn writeTarget(w: *Io.Writer, a: []const u8, b: ?[]const u8) !void {
+    if (b) |y| {
+        try w.print("{{\"x\":{s},\"y\":{s}}}", .{ try number(a), try number(y) });
+    } else if (std.mem.indexOfScalar(u8, a, ',')) |comma| {
+        const x = a[0..comma];
+        const y = a[comma + 1 ..];
+        if (std.fmt.parseFloat(f64, x) catch null != null and std.fmt.parseFloat(f64, y) catch null != null)
+            try w.print("{{\"x\":{s},\"y\":{s}}}", .{ x, y })
+        else {
+            try w.writeAll("{\"path\":");
+            try jsonString(w, a);
+            try w.writeByte('}');
+        }
+    } else {
+        try w.writeAll("{\"path\":");
+        try jsonString(w, a);
+        try w.writeByte('}');
+    }
+}
+
+fn joinWords(arena: std.mem.Allocator, words: []const []const u8) ![]const u8 {
+    return std.mem.join(arena, " ", words);
+}
+
+/// Writes the request without its id and token, which `exchange` adds: `{"cmd":...}`.
+fn buildRequest(arena: std.mem.Allocator, io: Io, name: []const u8, argv: []const []const u8, w: *Io.Writer, save_to: *?[]const u8) !void {
+    var a = try Args.init(arena, argv);
+    const eql = std.mem.eql;
+    if (eql(u8, name, "raw")) {
+        if (argv.len != 1) return error.Usage;
+        try w.writeAll(argv[0]);
+        return;
+    }
+    const cmd: []const u8 = if (eql(u8, name, "long-press")) "long_press" else if (eql(u8, name, "key-raw")) "key_raw" else if (eql(u8, name, "wait-frames")) "wait_frames" else if (eql(u8, name, "wait-seconds")) "wait_seconds" else if (eql(u8, name, "wait-until")) "wait_until" else name;
+    try w.print("{{\"cmd\":\"{s}\"", .{cmd});
+    if (eql(u8, name, "tap") or eql(u8, name, "long-press")) {
+        const frames = try a.option("--frames");
+        const r = a.rest();
+        if (r.len < 1 or r.len > 2) return error.Usage;
+        try w.writeAll(",\"target\":");
+        try writeTarget(w, r[0], if (r.len == 2) r[1] else null);
+        if (frames) |f| try w.print(",\"frames\":{s}", .{try count(f)});
+    } else if (eql(u8, name, "drag")) {
+        const frames = try a.option("--frames");
+        const r = a.rest();
+        if (r.len != 2) return error.Usage;
+        try w.writeAll(",\"from\":");
+        try writeTarget(w, r[0], null);
+        try w.writeAll(",\"to\":");
+        try writeTarget(w, r[1], null);
+        if (frames) |f| try w.print(",\"frames\":{s}", .{try count(f)});
+    } else if (eql(u8, name, "key")) {
+        const shift = a.flag("--shift");
+        const ctrl = a.flag("--ctrl");
+        const alt = a.flag("--alt");
+        const r = a.rest();
+        if (r.len != 1) return error.Usage;
+        try w.writeAll(",\"key\":");
+        try jsonString(w, r[0]);
+        if (shift) try w.writeAll(",\"shift\":true");
+        if (ctrl) try w.writeAll(",\"ctrl\":true");
+        if (alt) try w.writeAll(",\"alt\":true");
+    } else if (eql(u8, name, "key-raw")) {
+        const mod = try a.option("--mod");
+        const r = a.rest();
+        if (r.len != 1) return error.Usage;
+        try w.print(",\"code\":{s}", .{try count(r[0])});
+        if (mod) |m| try w.print(",\"mod\":{s}", .{try count(m)});
+    } else if (eql(u8, name, "text") or eql(u8, name, "log")) {
+        if (argv.len == 0) return error.Usage;
+        try w.writeAll(",\"text\":");
+        try jsonString(w, try joinWords(arena, argv));
+    } else if (eql(u8, name, "wait-frames")) {
+        if (argv.len != 1) return error.Usage;
+        try w.print(",\"frames\":{s}", .{try count(argv[0])});
+    } else if (eql(u8, name, "wait-seconds")) {
+        if (argv.len != 1) return error.Usage;
+        try w.print(",\"seconds\":{s}", .{try number(argv[0])});
+    } else if (eql(u8, name, "wait-until") or eql(u8, name, "expect")) {
+        const timeout = try a.option("--timeout-frames");
+        const r = a.rest();
+        if (r.len < 2) return error.Usage;
+        const kind = if (eql(u8, r[0], "not-visible")) "not_visible" else if (eql(u8, r[0], "text")) "text_equals" else r[0];
+        if (!eql(u8, kind, "visible") and !eql(u8, kind, "hidden") and !eql(u8, kind, "exists") and !eql(u8, kind, "not_visible") and !eql(u8, kind, "text_equals")) return error.Usage;
+        try w.print(",\"{s}\":", .{kind});
+        if (eql(u8, kind, "text_equals")) {
+            if (r.len != 3) return error.Usage;
+            try w.writeAll("{\"path\":");
+            try jsonString(w, r[1]);
+            try w.writeAll(",\"equals\":");
+            try jsonString(w, r[2]);
+            try w.writeByte('}');
+        } else {
+            if (r.len != 2) return error.Usage;
+            try jsonString(w, r[1]);
+        }
+        if (timeout) |t| try w.print(",\"timeout_frames\":{s}", .{try count(t)});
+    } else if (eql(u8, name, "shot")) {
+        const remote = try a.option("--remote");
+        const r = a.rest();
+        if (remote != null and r.len != 0 or r.len > 1) return error.Usage;
+        if (remote) |p| {
+            try w.writeAll(",\"path\":");
+            try jsonString(w, p);
+        } else if (r.len == 1) save_to.* = r[0];
+    } else if (eql(u8, name, "call")) {
+        if (argv.len < 1) return error.Usage;
+        try w.writeAll(",\"name\":");
+        try jsonString(w, argv[0]);
+        if (argv.len > 1) {
+            try w.writeAll(",\"args\":");
+            try jsonString(w, try joinWords(arena, argv[1..]));
+        }
+    } else if (eql(u8, name, "query")) {
+        if (argv.len != 1) return error.Usage;
+        try w.writeAll(",\"path\":");
+        try jsonString(w, argv[0]);
+    } else if (eql(u8, name, "tree")) {
+        const depth = try a.option("--depth");
+        const r = a.rest();
+        if (r.len > 1) return error.Usage;
+        if (r.len == 1) {
+            try w.writeAll(",\"path\":");
+            try jsonString(w, r[0]);
+        }
+        if (depth) |d| try w.print(",\"depth\":{s}", .{try count(d)});
+    } else if (eql(u8, name, "get")) {
+        if (argv.len != 1) return error.Usage;
+        try w.writeAll(",\"name\":");
+        try jsonString(w, argv[0]);
+    } else if (eql(u8, name, "step")) {
+        if (argv.len != 1) return error.Usage;
+        try w.print(",\"n\":{s}", .{try count(argv[0])});
+    } else if (eql(u8, name, "speed")) {
+        if (argv.len != 1) return error.Usage;
+        try w.print(",\"speed\":{s}", .{try number(argv[0])});
+    } else if (eql(u8, name, "logs")) {
+        if (argv.len > 1) return error.Usage;
+        if (argv.len == 1) try w.print(",\"n\":{s}", .{try count(argv[0])});
+    } else if (eql(u8, name, "record")) {
+        if (argv.len < 1 or argv.len > 2 or (eql(u8, argv[0], "start") != (argv.len == 2))) return error.Usage;
+        try w.print(",\"action\":\"{s}\"", .{argv[0]});
+        if (argv.len == 2) {
+            try w.writeAll(",\"path\":");
+            try jsonString(w, argv[1]);
+        }
+    } else if (eql(u8, name, "run")) {
+        if (argv.len != 1) return error.Usage;
+        const source = Io.Dir.cwd().readFileAlloc(io, argv[0], arena, .limited(wire.max_line)) catch |failure| {
+            std.debug.print("gk-ctl: cannot read {s}: {s} (a script travels in one request of at most {d} bytes)\n", .{ argv[0], @errorName(failure), wire.max_line });
+            return error.Usage;
+        };
+        try w.writeAll(",\"name\":");
+        try jsonString(w, argv[0]);
+        try w.writeAll(",\"source\":");
+        try jsonString(w, source);
+    } else if (!(eql(u8, name, "hello") or eql(u8, name, "commands") or eql(u8, name, "pause") or eql(u8, name, "resume") or eql(u8, name, "quit"))) {
+        return error.Usage;
+    } else if (argv.len != 0) return error.Usage;
+    try w.writeByte('}');
+}
+
+// Talking to the game
+
+/// Sends `request` (`{"cmd":...}`) with an id and the token, prints the reply and returns the exit code. A `shot`
+/// reply is decoded into `save_to` instead of printed.
+fn exchange(arena: std.mem.Allocator, io: Io, target: Target, request: []const u8, save_to: ?[]const u8) !u8 {
+    const stream = try target.addr.connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+    var wbuf: [1024]u8 = undefined;
+    var writer = stream.writer(io, &wbuf);
+    // The first message of a connection carries the token; the line is `{"id":1,"token":"...",` plus the request body.
+    try writer.interface.print("{{\"id\":1,\"token\":\"{s}\",", .{target.token});
+    if (request.len < 2 or request[0] != '{') {
+        std.debug.print("gk-ctl: a raw request is a JSON object\n", .{});
+        return 1;
+    }
+    try writer.interface.writeAll(request[1..]);
+    try writer.interface.writeByte('\n');
+    try writer.interface.flush();
+
+    const rbuf = try arena.alloc(u8, 4 * 1024 * 1024);
+    var reader = stream.reader(io, rbuf);
+    const line = try reader.interface.takeDelimiter('\n') orelse return error.EndOfStream;
+    const Reply = struct { ok: bool = false, png_base64: ?[]const u8 = null, bytes: ?u64 = null };
+    const parsed = std.json.parseFromSliceLeaky(Reply, arena, line, .{ .ignore_unknown_fields = true }) catch {
+        std.debug.print("gk-ctl: the game sent something that is not a reply\n", .{});
+        return 2;
+    };
+    if (save_to) |file| if (parsed.ok) {
+        const decoder = std.base64.standard.Decoder;
+        const encoded = parsed.png_base64 orelse return error.NoShot;
+        const bytes = try arena.alloc(u8, try decoder.calcSizeForSlice(encoded));
+        try decoder.decode(bytes, encoded);
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = bytes });
+        try print(io, "{{\"ok\":true,\"path\":{f},\"bytes\":{d}}}\n", .{ std.json.fmt(file, .{}), bytes.len });
+        return 0;
+    };
+    try print(io, "{s}\n", .{line});
+    return if (parsed.ok) 0 else 2;
+}
+
+fn print(io: Io, comptime fmt: []const u8, args: anytype) !void {
+    var stdout = Io.File.stdout().writer(io, &out_buf);
+    try stdout.interface.print(fmt, args);
+    try stdout.interface.flush();
+}
+
+/// Games whose discovery file reads, newest first, filtered by name or pid.
+fn candidates(arena: std.mem.Allocator, io: Io, dir: []const u8, game: ?[]const u8, pid: ?u32) ![]const Target {
+    const Found = struct { time: i96, target: Target };
+    var found: std.ArrayList(Found) = .empty;
+    const path = try std.fmt.allocPrint(arena, "{s}/gk-ctl", .{dir});
+    var d = Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch return &.{};
+    defer d.close(io);
+    var it = d.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".zon")) continue;
+        const text = d.readFileAllocOptions(io, entry.name, arena, .limited(8192), .of(u8), 0) catch continue;
+        const info = wire.parseDiscovery(arena, arena, text) catch continue;
+        if (pid) |p| if (info.pid != p) continue;
+        if (game) |g| if (!std.mem.eql(u8, g, info.name) and !std.mem.startsWith(u8, entry.name, g)) continue;
+        const stat = d.statFile(io, entry.name, .{}) catch continue;
+        try found.append(arena, .{ .time = stat.mtime.nanoseconds, .target = .{ .addr = .{ .ip4 = .loopback(info.port) }, .token = info.token } });
+    }
+    std.mem.sort(Found, found.items, {}, struct {
+        fn newer(_: void, a: Found, b: Found) bool {
+            return a.time > b.time;
+        }
+    }.newer);
+    const targets = try arena.alloc(Target, found.items.len);
+    for (targets, found.items) |*t, f| t.* = f.target;
+    return targets;
+}
+
+fn waitReady(arena: std.mem.Allocator, io: Io, dir: []const u8, game: ?[]const u8, pid: ?u32, port: ?u16, token: ?[]const u8, seconds: u32) !u8 {
+    const hello = "{\"cmd\":\"hello\"}";
+    var attempt: u32 = 0;
+    while (attempt <= seconds * 10) : (attempt += 1) {
+        if (attempt != 0) try io.sleep(.fromMilliseconds(100), .awake);
+        if (port != null and token != null) {
+            const target: Target = .{ .addr = .{ .ip4 = .loopback(port.?) }, .token = token.? };
+            if (exchange(arena, io, target, hello, null)) |code| return code else |_| continue;
+        }
+        for (try candidates(arena, io, dir, game, pid)) |target| {
+            if (exchange(arena, io, target, hello, null)) |code| return code else |_| {}
+        }
+    }
+    std.debug.print("gk-ctl: no game answered within {d} s (is it running with --gk-listen? --dir is its --gk-out)\n", .{seconds});
+    return 3;
+}

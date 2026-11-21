@@ -461,6 +461,10 @@ pub fn Callbacks(comptime Game: type) type {
                 std.process.exit(agent.exit_script_failed);
             };
             const args = parsed.rest;
+            if (parsed.flags.listen != null and !agent.control.enabled) {
+                std.debug.print("gk: this build has no live control; rebuild with -Dagent-control (see docs/host.md \"Agent control: live\")\n", .{});
+                std.process.exit(agent.exit_script_failed);
+            }
             const control = agent.Agent.init(parsed.flags, config.hz) catch std.process.exit(agent.exit_script_failed);
             const pre_init_result: anyerror!void = if (config.pre_init) |pre_init| pre_init(&.{ .config = &config, .argv = args }) else {};
             host.crash.init(config.org, config.app_name orelse config.title, config.app_version) catch |failure| {
@@ -510,6 +514,10 @@ pub fn Callbacks(comptime Game: type) type {
                 .deferred = .{ .mutex = mutex },
             };
             errdefer state.ctx.agent.deinit();
+            if (parsed.flags.listen) |port| {
+                try state.ctx.agent.listen(port, config.app_name orelse config.title);
+                state.ctx.agent_active = true;
+            }
             try state.game.init(&state.ctx, args);
             return state;
         }
@@ -567,7 +575,8 @@ pub fn Callbacks(comptime Game: type) type {
             var ticks: u8 = 1;
             var alpha: f32 = 0;
             if (fixed == null) {
-                const step = state.clock.advance(now);
+                // Live control may run the clock fast or slow; it is the real time otherwise.
+                const step = state.clock.advance(if (ctx.agent.control) |c| c.scaledNow(now) else now);
                 ticks = step.ticks;
                 alpha = step.alpha;
             }
@@ -580,6 +589,8 @@ pub fn Callbacks(comptime Game: type) type {
                 for (ctx.agent.pump()) |scripted| try deliverAgent(state, scripted);
                 if (ctx.agent.finished()) ctx.stop = true;
                 if (ctx.stop) return;
+                // Paused, or running at another speed, under live control.
+                if (ctx.agent.control) |c| ticks = c.tickPlan(fixed != null, ticks, state.clock.max_catch_up);
             }
             try pollLongPress(state, time);
             if (ctx.stop) return;
@@ -591,6 +602,8 @@ pub fn Callbacks(comptime Game: type) type {
             if (ctx.agent.on) {
                 ctx.agent.endFrame();
                 if (ctx.agent.finished()) ctx.stop = true;
+                // Nothing paces a headless frame; do not spin a core while a client is attached.
+                if (ctx.agent.control != null and ctx.agent.headless) sdl.SDL_Delay(1);
             }
         }
 
@@ -614,14 +627,16 @@ pub fn Callbacks(comptime Game: type) type {
         }
 
         /// Scripted input enters the same paths as SDL's: pointer positions are drawable pixels, keys and text become
-        /// SDL events, and the pointer clock is the simulated frame time. The pointer has a reserved id, so a real
-        /// mouse or finger cannot interleave with a scripted gesture.
+        /// SDL events, and the pointer clock is the simulated frame time under a fixed step and the real clock under
+        /// live control without one. The pointer has a reserved id, so a real mouse or finger cannot interleave with a
+        /// scripted gesture.
         fn deliverAgent(state: *State, scripted: agent.Input) !void {
             const ctx = &state.ctx;
             const pointer: Pointer = .{ .touch = .{ .device = std.math.maxInt(sdl.SDL_TouchID), .finger = std.math.maxInt(sdl.SDL_FingerID) } };
-            // Under a fixed step pointerEvent stamps the simulated time itself; without one the stamp would be wrong.
-            std.debug.assert(ctx.agent.fixed_hz != null);
-            const time = ctx.origin;
+            // Under a fixed step pointerEvent stamps the simulated time itself and ignores `time`; without one, only live
+            // control injects input, and the stamp is the real clock like a real pointer's.
+            std.debug.assert(ctx.agent.fixed_hz != null or ctx.agent.control != null);
+            const time = if (ctx.agent.fixed_hz != null) ctx.origin else sdl.SDL_GetTicksNS();
             var e: sdl.SDL_Event = undefined;
             switch (scripted) {
                 .pointer_down => |p| return pointerEvent(state, pointer, .down, p, time),

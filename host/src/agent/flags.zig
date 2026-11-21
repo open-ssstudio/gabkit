@@ -9,6 +9,8 @@ pub const Flags = struct {
     /// One tick per frame at this rate, whatever the wall clock says.
     fixed_hz: ?u16 = null,
     seed: ?u64 = null,
+    /// Live control listens on 127.0.0.1 at this port; 0 picks one (`--gk-listen`, `--gk-listen=PORT`).
+    listen: ?u16 = null,
     /// Shots with a relative path land here.
     out: []const u8 = ".",
 };
@@ -37,6 +39,15 @@ pub fn parse(args: [][*c]u8, bad: *[]const u8) error{InvalidFlag}!Parsed {
             flags.headless = true;
             continue;
         }
+        if (std.mem.startsWith(u8, name, "listen")) {
+            const rest = name["listen".len..];
+            if (rest.len == 0) {
+                flags.listen = 0;
+            } else if (rest[0] == '=') {
+                flags.listen = std.fmt.parseInt(u16, rest[1..], 10) catch return error.InvalidFlag;
+            } else return error.InvalidFlag;
+            continue;
+        }
         i += 1;
         if (i == args.len) return error.InvalidFlag;
         const value = std.mem.span(args[i]);
@@ -58,7 +69,7 @@ pub fn parse(args: [][*c]u8, bad: *[]const u8) error{InvalidFlag}!Parsed {
 }
 
 test "agent flags are consumed and the rest keeps its order" {
-    const storage = [_][:0]const u8{ "game", "--gk-script", "a.zon", "level", "--gk-headless", "--gk-fixed-step", "30", "--gk-seed", "0x10", "--gk-out", "o", "-v" };
+    const storage = [_][:0]const u8{ "game", "--gk-script", "a.zon", "level", "--gk-headless", "--gk-fixed-step", "30", "--gk-seed", "0x10", "--gk-out", "o", "-v", "--gk-listen=4021" };
     var argv: [storage.len][*c]u8 = undefined;
     for (&argv, storage) |*p, s| p.* = @constCast(s.ptr);
     var bad: []const u8 = "";
@@ -68,6 +79,7 @@ test "agent flags are consumed and the rest keeps its order" {
     try std.testing.expectEqual(@as(?u16, 30), parsed.flags.fixed_hz);
     try std.testing.expectEqual(@as(?u64, 16), parsed.flags.seed);
     try std.testing.expectEqualStrings("o", parsed.flags.out);
+    try std.testing.expectEqual(@as(?u16, 4021), parsed.flags.listen);
     try std.testing.expectEqual(@as(usize, 3), parsed.rest.len);
     try std.testing.expectEqualStrings("level", std.mem.span(parsed.rest[1]));
     try std.testing.expectEqualStrings("-v", std.mem.span(parsed.rest[2]));

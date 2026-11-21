@@ -194,9 +194,9 @@ free those blocks through the installed callbacks. Wrap SDL's original allocatio
 
 Every game on the host is drivable from the command line: a `.zon` script injects taps (by UI node path), keys
 and text, waits for conditions, asserts on UI state and takes screenshots, deterministically and headless, and
-the process exits non-zero when a step fails. Part 1 (this section) runs a script to completion. Part 2 will add
-live control over a socket (`gk-ctl`) with commands the game registers; it reuses the step vocabulary below, one
-step at a time through the same state machine (`host.agent.Agent`).
+the process exits non-zero when a step fails. Part 1 (this section) runs a script to completion. Part 2,
+[live control](#agent-control-live-gk-ctl), attaches to a running game over a socket (`gk-ctl`) and reuses the step
+vocabulary below, one step at a time through the same state machine (`host.agent.Agent`).
 
 ### Flags
 
@@ -210,7 +210,8 @@ An unknown `--gk-*` flag exits with code 2.
 | `--gk-fixed-step <hz>` | One tick per frame of exactly `1/hz` seconds, whatever the wall clock says; simulated time is `frame / hz`. |
 | `--gk-seed <u64>` | Exposed as `ctx.agent_seed`; overrides the script's `.seed`. Decimal or `0x` hex. |
 | `--gk-record <out.zon>` | Record real input as a script, written at shutdown. Implies a fixed step (see Recorder). |
-| `--gk-out <dir>` | Where relative `shot` paths land (default `.`). |
+| `--gk-out <dir>` | Where relative `shot` paths land (default `.`), and where the live-control discovery file goes (`artifacts` by default). |
+| `--gk-listen[=port]` | Listen for `gk-ctl` on `127.0.0.1` (see [live control](#agent-control-live-gk-ctl)). |
 
 ```sh
 cd host && zig build agent-smoke     # headless smoke run of example/agent.zig; exit 2 on a failed step
@@ -292,7 +293,7 @@ host.agent.captureFrame(ctx, &drawer, display);   // the same gpu.Frame that was
 ```
 
 Also on the context: `ctx.agent_seed: ?u64` (seed the game's RNG with it when set) and `ctx.agent_active: bool`
-(a script, recording or fixed step is on). The game cannot otherwise tell scripted input from real input: the host
+(a script, recording, fixed step or live control is on). The game cannot otherwise tell scripted input from real input: the host
 synthesises the same `Event` values through the same paths. Pointer input is delivered in drawable pixels through the
 shell's pointer tracker (gestures and `ctx.pointer` work) under a reserved pointer id that no real mouse or finger
 has; keys and text enter as SDL key and text events. Under a fixed step every pointer event, scripted or real, is
@@ -346,6 +347,133 @@ non-deterministic sources (wall clock, threads, network) out of what a script ch
 The reference is `example/agent.zig` with `example/scripts/smoke.zon`; `tests/agent.zig` runs it as a child process
 (exit codes, failure messages, shot determinism) and unit tests cover parsing, target resolution, step timing and
 the recorder round trip.
+
+## Agent control: live (gk-ctl)
+
+Part 2 of agent control: an agent attaches to a **running** game and inspects and drives it, with the same
+step vocabulary as scripts. The game listens on a loopback socket when started with `--gk-listen`; the `gk-ctl`
+command-line client sends one command per call (`gk-ctl tap Shop/Claim`) and prints the reply as JSON. A live
+command runs through the same executor as the scripted step of that name (`Agent.beginLive` / `runLive` call the
+code `pump` uses), so it injects through the real input path, honours `edit_keys` and the text-input check, resolves
+paths and refuses covered or clipped targets exactly as a script does. The wire contract is
+[formats/agent-control.md](formats/agent-control.md).
+
+```sh
+game --gk-listen --gk-headless --gk-fixed-step 60 --gk-out artifacts &   # prints: gk: live control on 127.0.0.1:41207, discovery ...
+gk-ctl wait-ready                  # polls for the discovery file and a hello
+gk-ctl tree --depth 2              # what is on screen
+gk-ctl query Shop/Gems             # {"ok":true,...,"visible":true,"rect":{"x":..},"text":"120"}
+gk-ctl tap Shop/Claim
+gk-ctl get gems                    # a value the game registered
+gk-ctl shot out.png                # a PNG, saved next to you
+gk-ctl quit
+```
+
+### Starting and building
+
+| | |
+|---|---|
+| `--gk-listen` / `--gk-listen=PORT` | Listen on `127.0.0.1` (port 0, the default, picks a free one). Off unless given. Works with or without `--gk-fixed-step`, `--gk-headless` and `--gk-script`; after a script ends the game stays up and `quit` ends it. |
+| `-Dagent-control=true/false` | Build option of `host/build.zig`. Default: on for Debug and ReleaseSafe, off for ReleaseFast and ReleaseSmall, so shipping builds carry none of it; `--gk-listen` then exits 2 with a message. A game that depends on the host passes it like any option. The Android and iOS cross builds are ReleaseSafe and include it, inert without the flag. |
+
+When listening starts the host writes `<out>/gk-ctl/<name>-<pid>.zon` (port, token, pid, name; `<out>` is `--gk-out`,
+`artifacts` by default) with mode 0600 and removes it on a clean exit. Only `127.0.0.1` is bound; a client needs the
+128-bit token from that file (first message of each connection; wrong or missing: error reply and disconnect). Anyone
+who can read the file, or run as you, can drive the game, and `run`, `record` and `shot` make it read and write the paths
+they are given: this is a development facility, not a remote interface.
+One client at a time; a second connection is told so and closed.
+
+### `gk-ctl`
+
+`zig build gk-ctl` (in `host/`) installs `zig-out/bin/gk-ctl`, a std-only client that shares only `wire.zig` with the host.
+
+```
+gk-ctl [--dir DIR] [--game NAME] [--pid PID] [--port PORT --token TOKEN] [--timeout S] COMMAND [ARGS]
+```
+
+It reads `DIR/gk-ctl/*.zon` (`DIR` is the game's `--gk-out`, default `artifacts`), tries the newest file first
+(`--game` matches the name, `--pid` the process) and moves to the next when a port refuses; `--port`/`--token` skip
+discovery. It prints the reply line and exits 0 for `"ok":true`, 2 for an error reply, 3 when no game can be reached
+and 1 for a usage error.
+
+| Command | Sends |
+|---|---|
+| `hello`, `commands`, `pause`, `resume`, `quit` | the command |
+| `tap PATH` / `tap X Y` | `tap` at a node path or drawable pixels (`long-press` likewise, `--frames N`) |
+| `drag FROM TO [--frames N]` | each end a path or `X,Y` |
+| `key NAME [--shift] [--ctrl] [--alt]`, `key-raw CODE [--mod M]`, `text WORDS...` | input |
+| `wait-frames N`, `wait-seconds S`, `wait-until visible\|hidden\|exists PATH`, `wait-until text PATH EQUALS` | waits (`--timeout-frames N`) |
+| `expect visible\|not-visible\|exists PATH`, `expect text PATH EQUALS` | assertions |
+| `query PATH`, `tree [PATH] [--depth N]`, `get NAME`, `logs [N]` | looking |
+| `call NAME [ARGS...]`, `log WORDS...` | the game's command, a log line |
+| `step N`, `speed X` | time (below) |
+| `shot [FILE]` | the PNG, decoded into `FILE` on your side; no `FILE` prints the base64 reply. `--remote PATH` has the game write `PATH` instead |
+| `record start PATH`, `record stop` | `--gk-record` without a restart |
+| `run FLOW.zon` | reads the script here and runs it in the game; replies when it ends |
+| `raw '{JSON}'` | any request object; the token is added |
+| `wait-ready [--timeout S]` | polls until a discovery file answers `hello` (default 30 s); exit 3 on timeout |
+
+### Time: pause, step, speed
+
+Frames always advance (commands run on frame boundaries, `query` and `tap` work while paused); the game's ticks are
+what `pause` stops. `step N` runs exactly `N` ticks of `1/hz` while paused, one per frame, and replies after the last;
+it needs `pause` first and leaves the game paused. `speed X` (0.1 to 8) scales the clock: without a fixed step it
+multiplies real time, with one it is ticks per frame (the fraction carries over); the shell never runs more than
+`Config.max_catch_up` ticks in a frame, which caps both.
+
+With `--gk-fixed-step` the run is deterministic as in scripted runs: injected and real pointer events carry simulated
+frame time. Without it frames advance at the wall-clock pace of the host, the game runs on real time, and injected
+pointer events are stamped with the real clock (like a real finger; the part 1 assertion that injected input needs a fixed
+step now also accepts live control). Counts of frames are then not counts of ticks, and a `long_press` of `frames`
+frames only reaches the game's `long_press_time` if the frames take that long: use a fixed step for gesture timing and
+for recordings (`record start` reports `"fixed_step"`). Headless hosts sleep 1 ms per frame while listening, so an
+idle game does not spin a core.
+
+### What a game does
+
+Nothing to be inspected and driven by paths. Optionally, next to `ctx.agent.register`:
+
+```zig
+// init: `get gems` answers with the JSON this writes. fn (userdata: ?*anyopaque, w: *std.Io.Writer) anyerror!void
+try ctx.agent.registerQuery("gems", game, gemsJson);   // a value, not text: w.print("{d}", .{game.gems})
+// `logs`: SDL_Log is captured while listening; a game with its own logger passes lines in, or routes std.log:
+host.agent.control.logLine(line);
+pub const std_options: std.Options = .{ .logFn = host.agent.control.logFn };
+```
+
+`ctx.agent_active` is also true while listening. The game cannot tell live input from scripted input.
+
+### Costs
+
+Not listening: a null check per frame. Listening: the loop polls the socket once per frame and allocates nothing
+after startup, idle or while running commands (a counting-allocator test runs every step kind and the live-only
+commands over a real socket). Startup allocates about 380 KiB once (line, command, JSON scratch and output buffers;
+no threads). Exceptions, as for scripts: `run` parses a script, `record` appends to a list, and a shot renders and
+writes a PNG; a shot returned in the reply allocates its 1.4 MiB reply buffer once, on first use, and removes the
+temporary `gk-ctl/shot-<pid>.png`. `logs` reads a 48 KiB static ring.
+
+### For agents: explore and drive a running game
+
+1. Start it: `game --gk-listen --gk-headless --gk-fixed-step 60 --gk-out artifacts &` (without `--gk-headless` a
+   window opens; either works).
+2. `gk-ctl wait-ready` (exit 3 means it never came up; read the game's stderr).
+3. Explore: `gk-ctl tree --depth 3`, then `gk-ctl query <path>` for rects and text, `gk-ctl commands` for what the
+   game registered and `gk-ctl get <name>` for its values.
+4. Drive: `tap`, `text`, `key`, `call`, and check with `expect` or `query` / `get`. An error reply names why
+   (`covered at its centre`, `not visible`, `text input is not active`). To hold the game still while you look,
+   `pause`, then `step N`.
+5. Look: `gk-ctl shot look.png` and open the PNG. A passing `expect` is not a visual check.
+6. Keep a flow: `gk-ctl record start flows/draft.zon`, do it, `gk-ctl record stop`, then add `expect` steps and
+   run it with `gk-ctl run flows/draft.zon` (or headless with `--gk-script`).
+7. `gk-ctl quit`.
+
+The reference is `example/agent.zig` (registers `counter`, `reset`); `tests/agent_live.zig` drives it over the socket
+(`zig build test-agent-live`), and unit tests in `control.zig` and `protocol.zig` cover parsing, the garbage-input
+robustness, the one-client and token rules and the allocation measurement.
+
+Not verified here: Windows (Winsock) and macOS builds of the socket shim, and Android. On a device the game's
+discovery file is in its own storage, so forward the port yourself (`adb forward tcp:P tcp:P`) and pass
+`--port P --token T` to `gk-ctl`.
 
 ## Assets
 
@@ -811,6 +939,8 @@ zig build shaders -Dregenerate-shaders=true
 zig build cross
 zig build agent-smoke        # drive the example headless with a script (see Agent control)
 zig build test-agent         # the same example as a child process: exit codes, messages, shot determinism
+zig build gk-ctl             # the live-control client into zig-out/bin (see Agent control: live)
+zig build test-agent-live    # the example driven over its socket by gk-ctl
 ```
 
 `scripts/shaders.sh` covers `quad.vert`, `sprite-instanced.vert`, the fragment shaders and the Effekseer shaders

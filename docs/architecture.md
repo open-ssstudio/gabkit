@@ -251,7 +251,9 @@ GabKit is built so that coding agents can make games with it end to end, and lat
 - **Every game is drivable from the command line.** The host runs a `.zon` script (`--gk-script`, with
   `--gk-headless`) that injects taps by UI node path, keys and text, waits, asserts on UI state and takes shots, and
   exits non-zero on a failed step, so an agent verifies a flow without a person
-  ([Agent control](host.md#agent-control-scripted-runs)).
+  ([Agent control](host.md#agent-control-scripted-runs)); a running development build can also be inspected and driven
+  live over a loopback socket with `gk-ctl` ([live control](host.md#agent-control-live-gk-ctl)), compiled out of
+  shipping builds.
 - **Iteration is live.** Where it is cheap, edits apply without a rebuild (hot reload of effects and, later, UI)
   in desktop development builds.
 - **Docs are instructions.** Each module has a doc an agent can act on: its contract, a minimal template and

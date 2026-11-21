@@ -1,5 +1,6 @@
 //! A GabKit UI screen an agent can drive: a button that counts, a text field, and a `reset` command.
-//! `zig build agent-smoke` runs `scripts/smoke.zon` against it headless; see docs/host.md "Agent control".
+//! `zig build agent-smoke` runs `scripts/smoke.zon` against it headless; `zig build test-agent-live` drives it over
+//! live control (`--gk-listen`, `gk-ctl`). See docs/host.md "Agent control".
 const std = @import("std");
 const host = @import("gk_host");
 const gpu = host.gpu;
@@ -82,6 +83,7 @@ const Game = struct {
         try game.node("Field").reserveText(field_cap, null);
         try ctx.agent.addScreen(null, &game.screen);
         try ctx.agent.register("reset", game, reset);
+        try ctx.agent.registerQuery("counter", game, counterJson);
     }
 
     fn node(game: *Game, path: []const u8) ui.NodeHandle {
@@ -92,6 +94,12 @@ const Game = struct {
         const game: *Game = @ptrCast(@alignCast(userdata));
         game.counter = 0;
         try game.showCounter();
+    }
+
+    /// What `gk-ctl get counter` answers: the game's number, not the text on screen.
+    fn counterJson(userdata: ?*anyopaque, w: *std.Io.Writer) !void {
+        const game: *Game = @ptrCast(@alignCast(userdata));
+        try w.print("{d}", .{game.counter});
     }
 
     fn showCounter(game: *Game) !void {
