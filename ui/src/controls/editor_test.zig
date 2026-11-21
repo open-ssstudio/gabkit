@@ -1024,3 +1024,22 @@ test "no allocation in menu, splitter and colour picker paths once warm" {
     try t.expectEqual(bytes, counter.allocated_bytes);
     try t.expectEqual(@as(usize, 0), c.dropped);
 }
+
+test "scroll indicator: sized to the visible share, moved with the scroll offset" {
+    var rig: Rig = undefined;
+    try editorRig(&rig, t.allocator, .{});
+    defer rig.deinit();
+    const c = &rig.c;
+    const scroll = rig.id("IScroll");
+    try t.expect(shown(&rig, "IScroll/VThumb"));
+    // 50 pixels of a 300 pixel content: the indicator is at its smallest size, 16, on a 46 pixel track.
+    var thumb = try rectOf(&rig, "IScroll/VThumb");
+    try expectNear(16, thumb.h);
+    const top = (try rectOf(&rig, "IScroll")).y + 2;
+    try expectNear(top, thumb.y);
+    try c.scrollTo(scroll, 0, 125);
+    thumb = try rectOf(&rig, "IScroll/VThumb");
+    try expectNear(top + 15, thumb.y);
+    try c.scrollTo(scroll, 0, 250);
+    try expectNear(top + 30, (try rectOf(&rig, "IScroll/VThumb")).y);
+}

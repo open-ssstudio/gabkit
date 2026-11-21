@@ -293,6 +293,8 @@ pub const Control = struct {
     /// A divider's splitter or a colour area's picker (node id), and the area's `color.Part`.
     owner: Id = 0,
     part: u8 = 0,
+    /// Scroll view and list view: the optional `VThumb` indicator node.
+    thumb: Id = 0,
     /// Borrowed; shown by the tooltip node while the mouse rests on the control.
     tooltip: []const u8 = "",
     applied: ?Visual = null,
@@ -543,6 +545,7 @@ pub const Controls = struct {
                     findNamed(rt, index, "Inner", "InnerPanelInstance") orelse return error.MissingParts;
                 c.list.items[mark].clip = rt.publicId(clip);
                 c.list.items[mark].inner = rt.publicId(inner);
+                if (findNamed(rt, index, "VThumb", "VThumb")) |thumb| c.list.items[mark].thumb = rt.publicId(thumb);
             },
             .tab_group => {
                 var tabs: std.ArrayList(Id) = .empty;
@@ -2086,6 +2089,22 @@ pub const Controls = struct {
             ctl.scroll.setMax(rt.nodes[inner].rect.w - rt.nodes[clip].rect.w, if (rows) lists.maxY(c, @intCast(i)) else rt.nodes[inner].rect.h - rt.nodes[clip].rect.h);
             if (rows) try lists.syncRows(c, @intCast(i));
             try c.screen.node(ctl.inner).setPositionOffset(.{ 0 - ctl.scroll.x, 0 - ctl.scroll.y });
+            if (ctl.thumb != 0) try c.placeIndicator(ctl, clip);
         }
+    }
+
+    /// The scroll indicator: a node named `VThumb` (anchored at the top end of the clip, 2 pixels in) is hidden while
+    /// everything fits, else sized to the visible share of the content (at least 16 pixels) and moved along the clip.
+    /// It only shows the position; it is not a control.
+    fn placeIndicator(c: *Controls, ctl: *Control, clip: Index) Error!void {
+        const clip_h = c.screen.runtime.nodes[clip].rect.h;
+        const range = ctl.scroll.max_y;
+        const handle = c.screen.node(ctl.thumb);
+        try handle.set(.visible, range > 0.5);
+        if (range <= 0.5) return;
+        const track = @max(clip_h - 4, 0);
+        const size = std.math.clamp(track * clip_h / (clip_h + range), @min(16, track), track);
+        try handle.set(.h, .{ .px = size });
+        try handle.setPositionOffset(.{ 0, (track - size) * ctl.scroll.y / range });
     }
 };

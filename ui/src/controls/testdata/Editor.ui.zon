@@ -10,6 +10,7 @@
             .{ .name = "Outer", .instance = "HSplit", .overrides = .{ .x = 0, .y = 30, .w = 240, .h = 200 } },
             .{ .name = "Pick", .instance = "Picker", .overrides = .{ .x = 0, .y = 240 } },
             .{ .name = "Button", .instance = "Btn", .overrides = .{ .x = 150, .y = 240 } },
+            .{ .name = "IScroll", .instance = "IScroll", .overrides = .{ .x = 120, .y = 545 } },
             // Popups are the last children of the root.
             .{ .name = "PickPop", .instance = "Picker", .overrides = .{ .x = 0, .y = 0, .visible = false } },
             .{ .name = "Menu0", .instance = "MPopup", .overrides = .{ .x = 0, .y = 0, .visible = false } },
