@@ -625,6 +625,38 @@ One engine for all text, every script, English included. The U3 [text implementa
   mostly vertical drag to the scroll view. A pointer press focuses a control without scrolling; Tab, arrows and
   `focus()` scroll it into view. Tooltip text longer than `Config.tooltip_bytes` is cut, number fields allow at most 9
   decimals. PageUp and PageDown are `Key`s: they page a list by the viewport's height and step a slider or number field ten times.
+- **Editor widgets (U4e: tree view and property grid)** are two more kinds of recycled list (`tree.zig`, `props.zig`
+  on `list.zig`; header of `controls.zig` has the node names, states and events). They show data the caller owns and
+  never keep a second copy: the caller applies every edit and calls back (`setNodes`, `setPropValue`), so undo and redo
+  stay in the editor. **Tree view** (`tree_view`): the data is a flat pre-order array of `tree.Node` (depth,
+  `has_children`, `expanded`, `selected`, label, icon). Pre-order makes a subtree one contiguous range, so expanding or
+  collapsing a node with 10,000 descendants is one pass over that range and one `memmove` of the visible-row array (about
+  60 us per fold of a 4,800-node scene), nothing allocates, node to row is a binary search, and a move or reparent is a
+  rotation of the caller's array whose flags travel with the nodes. Rows are a fixed-height component with `Indent`,
+  `Expander` (states `collapsed`, `expanded`, `leaf`), `Icon` and `Label`. Click and Left or Right fold; Up, Down, Home,
+  End and the page keys move; Ctrl and Shift click and Shift arrows multi select; a double click or Enter raises
+  `activated`; F2 or a slow second click on the only selected row raises `rename_request` (the caller swaps in a
+  `TextInput` over `treeRowNode`); `revealNode`, `scrollToNode`. Dragging a row (the mouse's gesture; a touch tree turns
+  `Options.reorder` off and scrolls) shows a `DropLine` between rows or the `drop_into` state on a row and raises `drop`
+  with the target node, a `DropPos` (`before`, `after`, `into`) and the selection as the sources
+  (`nextSelectedNode`); a target inside a dragged subtree shows nothing and raises nothing, and the list scrolls near its
+  edges. **Property grid** (`property_grid`): rows are generated from a caller array of `props.Prop` (section headers and
+  properties with a name, a kind, a value, a default, a range, items, a description, `read_only` and `mixed`). Kinds:
+  bool (check box), int and float (number fields with range, step and decimals, so scrubbing and typing),
+  enum (one dropdown popup shared by all rows), string and asset (text; a click raises `edit_request` and the caller
+  swaps in a `TextInput`; an asset also has a pick button, `pick_request`), color (a swatch, `color_request` for the
+  picker), vec2 and rect (two or four number fields in one row), read-only text and a mixed display (`—`, an
+  indeterminate check box) for a multi selection. Edits raise `prop_changed` (live) and `prop_committed` (the end of the
+  edit) with the property index and the new value as a `props.Value`; a row shows a reset button while its value differs
+  from its default (`reset`); the description is the tooltip; a section header collapses its rows (`toggled`); the
+  name column is shared by all rows and a `Divider` draggable resizes it. Rows have one fixed height (a vec2 or rect is one
+  row), so a section collapse reshapes the list without allocating. Both widgets allocate only in `setRows`,
+  `setNodes` and `setProps` (and then only when the data outgrew the earlier capacity); input, scrolling, folding,
+  selection, dragging and editing never allocate once the text engine has cached the visible text (counting-allocator
+  tests, `host/tools/dataviews-demo.zig --check`). `zig build editor-widgets-demo` shows a 4,800-node scene beside a
+  grid (`--check`, `--shot`, bench line). After a hot reload re-run `setRows`, `setNodes` and `setProps`. Not built:
+  the tree has no per-row editors (rename is the caller's overlay), no type-ahead search and no drag between two trees;
+  int values travel as `f32` (exact to 2^24).
 - **Link taps:** call `Screen.linkAt` with device-pixel coordinates on a tap. It lays out pending
   changes and checks link advance cells, including linked whitespace, on the frontmost node selected
   by the normal hit test. Use `Screen.linkAtWithPolicy` if the host supplies a policy to `Screen.hitTest`.
@@ -849,7 +881,7 @@ edits.
 | U4b | Paint rotation (P9 done), state transitions (done), text input and soft keyboard, resss02's gumkit emits ZON (done) | snkrx's Name popup moves; resss02's Gum project and .NET tooling are removed (done: resss02 gumkit writes ZON only) |
 | U4c | Controls foundation: `gk_ui_controls.Controls` (button, toggle, check box, radio, tabs, scroll view, draggable, text input focus), hover, wheel and cursor shapes in the host, keyboard focus | The gum controls and their tests run on `Screen`; `zig build controls-demo -- --check` and `--shot` pass in `host/` |
 | U4d | Game widgets: slider and number field, a long recycled list (fixed and dynamic row heights), a popup layer with dropdown and tooltip, text input scroll-to-caret and multi-line (done: widget tests in `widgets_test.zig`, gallery tabs two and three and the long field and notes box, `--check`) | Each widget has tests, a gallery entry and a headless check |
-| U4e | Editor widgets: tree view, property grid, colour picker, menu bar and context menus, splitter panels, an editor skin | The editor's panels are `.ui.zon` built from them |
+| U4e | Editor widgets: tree view and property grid (done: `tree.zig`, `props.zig`, `tree_test.zig`, `props_test.zig`, `zig build editor-widgets-demo`), colour picker, menu bar and context menus, splitter panels, an editor skin | The editor's panels are `.ui.zon` built from them |
 | U5 | Editor: viewer and inspector | Open, preview, select, edit, drag, undo, save back |
 | U6 | Editor: structure, states, assets | A new screen built only in the editor |
 | U7 | Text: right-to-left and complex scripts | Arabic and Hebrew with mirrored layouts, Thai and Devanagari, against the corpora |

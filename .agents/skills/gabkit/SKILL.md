@@ -111,6 +111,9 @@ vendor or fork GabKit code into a game.
   `host/tools/controls-demo.zig` (`cd host && zig build controls-demo -- --check | --shot out.png`). Also a slider, number
   field, recycled `list_view` (10,000 rows, `setRows`/`setCount`/`pollRow`), popups with dropdown and tooltip (hidden
   direct children of the root, last); `setPointerMods` carries the pointer modifiers; PageUp/PageDown are `Key`s.
+  Editor widgets: `tree_view` (`setRows` + `setNodes` over your pre-order `tree.Node` array; folding, selection, rename and
+  drag-reparent events, you apply the move) and `property_grid` (`setRows` + `setProps` over your `props.Prop` array;
+  `prop_changed`/`prop_committed`/`reset`, you apply the edit and call `setPropValue`); recipe `host/tools/dataviews-demo.zig`.
 - **Hot reload** (Debug only, `-Dui-hot-reload`): load screens from the `.ui.zon` sources with `host.ui_reload.Reload`, edit,
   wait ~2 s, then `expect` or shoot the result; a failed bake keeps the old screen and logs `ui_reload:`. Re-do `reserve*`,
   runtime items and textures in the reload callback. Recipe: `docs/host.md` "UI hot reload"; contract: `docs/ui-stack.md`.

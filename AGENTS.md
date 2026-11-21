@@ -42,7 +42,7 @@ the same change. A module the catalog has not built is "to port"; never describe
 | `mono/` | GabKit.Mono (C# for MonoGame hosts) and its pixel-conformance app |
 | `gum/` | Gum-format UI runtime, a separate package (baker, layout, raylib backend, bench, shot) |
 | `ui/` | GabKit UI, a separate package: `src/` format, bake and runtime; `src/text/` the shaped text engine (`gk_ui_text`); `src/controls/` the controls (`gk_ui_controls`: `Controls`, `TextInput`); `render/` raylib backend and shaders; `tools/` importer, shot, bench, font pack, text demo |
-| `host/` | SDL3 host package: callbacks, input, SDL GPU drawer, offscreen tools, example, the horde and army sprite demos, the shared Dear ImGui tool shell (`tools/imgui/`), the `anim-edit` sprite animation editor on it, the particle preview (`tools/fx-preview.zig`, example effects in `tools/fx/`) and the UI controls gallery (`tools/controls-demo.zig`, sources in `tools/controls/`) |
+| `host/` | SDL3 host package: callbacks, input, SDL GPU drawer, offscreen tools, example, the horde and army sprite demos, the shared Dear ImGui tool shell (`tools/imgui/`), the `anim-edit` sprite animation editor on it, the particle preview (`tools/fx-preview.zig`, example effects in `tools/fx/`) the UI controls gallery (`tools/controls-demo.zig`, sources in `tools/controls/`) and the editor widgets demo (`tools/dataviews-demo.zig`, sources in `tools/dataviews/`) |
 | `tests/csharp/`, `scripts/` | C# smoke test; `csharp-smoke.sh`, `mono-conformance.sh` |
 
 `gk_ui` core imports only std, `gk_hash` and `gk_motion` (easing). raylib appears only in `render/` directories and tools,
