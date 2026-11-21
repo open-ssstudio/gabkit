@@ -38,6 +38,7 @@ const bg: ui.draw.Color = .{ .r = 10, .g = 14, .b = 24, .a = 255 };
 /// One play every `period_frames`; the sample lasts about 3.5 s, so the previous play of a slot is over by then.
 const period_frames = 180;
 const warm_frames = 600;
+const max_layers = host.particles.layer_blends.len;
 const floor_frames = 120;
 const margin: f32 = 90;
 
@@ -125,9 +126,9 @@ const Gfx = struct {
     }
 };
 
-const Mode = enum { world, instanced };
+const Mode = enum { world, particle_layer };
 
-/// GabKit particles: a `System` drawn through the adapter, as `world` sprites or as instanced sprites.
+/// GabKit particles: a `System` drawn through the adapter, as `world` sprites or through the instanced particle layer.
 const Ours = struct {
     mode: Mode,
     sys: particles.System,
@@ -138,8 +139,7 @@ const Ours = struct {
     sheet: gpu.SpriteSheet = undefined,
     instances: []particles.Instance,
     world: []gpu.World = &.{},
-    sprite_instances: []gpu.SpriteInstance = &.{},
-    blend: gpu.Blend = .additive,
+    records: []gpu.ParticleInstance = &.{},
     a: std.mem.Allocator,
 
     fn init(a: std.mem.Allocator, gfx: *Gfx, mode: Mode, k: u32, pool: u32) !*Ours {
@@ -168,10 +168,9 @@ const Ours = struct {
                 o.texture = try gfx.drawer.loadSpriteSet(sprites.set, &builtin_pages, .{});
                 o.world = try a.alloc(gpu.World, pool);
             },
-            .instanced => {
+            .particle_layer => {
                 o.sheet = try gfx.drawer.loadSpriteSheet(sprites.set, &builtin_pages, .{});
-                o.sprite_instances = try a.alloc(gpu.SpriteInstance, pool);
-                o.blend = host.particles.hostBlend(stream.renderer.blend, sprites.set.pages[0].alpha == host.particles.alpha_premultiplied);
+                o.records = try a.alloc(gpu.ParticleInstance, pool);
             },
         }
         return o;
@@ -184,8 +183,8 @@ const Ours = struct {
                 a.free(o.world);
                 o.gfx.drawer.releaseTexture(o.texture);
             },
-            .instanced => {
-                a.free(o.sprite_instances);
+            .particle_layer => {
+                a.free(o.records);
                 o.gfx.drawer.releaseSpriteSheet(o.sheet);
             },
         }
@@ -203,17 +202,15 @@ const Ours = struct {
     }
 
     /// Emits instances and fills the draw commands: the effect's own CPU cost before the drawer sees it.
-    fn build(o: *Ours, out: *[1]gpu.Layer) void {
+    fn build(o: *Ours, out: *[max_layers]gpu.Layer) []const gpu.Layer {
         const n = o.sys.emit(o.instances);
         switch (o.mode) {
             .world => {
                 const w = host.particles.world(o.world, o.instances[0..n], o.sprites.set, o.texture, .{});
                 out[0] = .{ .world = o.world[0..w] };
+                return out[0..1];
             },
-            .instanced => {
-                const c = host.particles.spriteInstances(o.sprite_instances, o.instances[0..n], o.sprites.set, null);
-                out[0] = .{ .sprites = .{ .sheet = o.sheet, .instances = o.sprite_instances[0..c], .blend = o.blend } };
-            },
+            .particle_layer => return host.particles.particleLayers(out[0..host.particles.layer_blends.len], o.records, o.instances[0..n], o.sprites.set, o.sheet, .{}),
         }
     }
 
@@ -274,9 +271,10 @@ const Efk = struct {
         e.manager.update(dt);
     }
 
-    fn build(e: *Efk, out: *[1]gpu.Layer) void {
+    fn build(e: *Efk, out: *[max_layers]gpu.Layer) []const gpu.Layer {
         e.manager.setPixelCamera(width, height, 0, 0);
         out[0] = .{ .external = e.manager.externalLayer(0) catch unreachable };
+        return out[0..1];
     }
 
     fn live(e: *const Efk) u32 {
@@ -371,11 +369,10 @@ fn live(c: *const std.testing.FailingAllocator) u64 {
 /// Runs `warm_frames` then `frames` measured frames of one rig. `Rig` provides `step`, `build`, `live`.
 fn measure(comptime Rig: type, rig: *Rig, a: std.mem.Allocator, gfx: *Gfx, target_in: gpu.Offscreen, o: Options, label: []const u8, gabkit: *const std.testing.FailingAllocator, hooks: *const std.testing.FailingAllocator, floor: Stat, shot: ?[:0]const u8, heap_before: u64, mem_before: u64, hook_before: u64) !Result {
     var target = target_in;
-    var layers: [1]gpu.Layer = undefined;
+    var layer_buf: [max_layers]gpu.Layer = undefined;
     for (0..warm_frames) |f| {
         rig.step(f);
-        rig.build(&layers);
-        _ = try gfx.render(target, &layers);
+        _ = try gfx.render(target, rig.build(&layer_buf));
     }
     const mem_after = live(gabkit);
     const hook_after = live(hooks);
@@ -403,9 +400,9 @@ fn measure(comptime Rig: type, rig: *Rig, a: std.mem.Allocator, gfx: *Gfx, targe
         const t0 = common.cpuTime();
         rig.step(f);
         const t1 = common.cpuTime();
-        rig.build(&layers);
+        const layers = rig.build(&layer_buf);
         const t2 = common.cpuTime();
-        const stats = try gfx.render(target, &layers);
+        const stats = try gfx.render(target, layers);
         const t = gfx.profile.times;
         sim[i] = t1 - t0;
         build[i] = t2 - t1;
@@ -416,7 +413,7 @@ fn measure(comptime Rig: type, rig: *Rig, a: std.mem.Allocator, gfx: *Gfx, targe
         live_counts[i] = l;
         peak = @max(peak, l);
         gpu_draws[i] = stats.draws;
-        uploads[i] = stats.vertex_upload_bytes + stats.paint_upload_bytes + stats.instance_upload_bytes;
+        uploads[i] = stats.vertex_upload_bytes + stats.paint_upload_bytes + stats.instance_upload_bytes + stats.particle_upload_bytes;
         if (Rig == Efk) {
             efk_draws[i] = rig.manager.stats().draws;
             efk_upload[i] = rig.manager.stats().upload_bytes;
@@ -546,7 +543,7 @@ fn runOurs(init: std.process.Init, device: gpu.Device, target: gpu.Offscreen, o:
     const mem0 = live(&gabkit);
     const rig = try Ours.init(ga, gfx, mode, k, pool);
     defer rig.deinit();
-    const name = if (mode == .world) "gabkit" else "gabkit-instanced";
+    const name = if (mode == .world) "gabkit" else "gabkit-particle-layer";
     if (try shotPath(a, o, name, count)) |p| try common.ensureParent(init.io, p);
     return measure(Ours, rig, a, gfx, target, o, name, &gabkit, &hooks, floor, try shotPath(a, o, name, count), heap0, mem0, 0);
 }
@@ -649,7 +646,7 @@ pub fn main(init: std.process.Init) !void {
     for (o.counts) |count| {
         const results = [3]Result{
             try runOurs(init, device, target, o, count, .world, cal_ours),
-            try runOurs(init, device, target, o, count, .instanced, cal_ours),
+            try runOurs(init, device, target, o, count, .particle_layer, cal_ours),
             try runEfk(init, device, target, o, count, cal_efk),
         };
         printTable(count, &results);
