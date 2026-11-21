@@ -1,7 +1,7 @@
 //! `--gk-record`: real input becomes a script. A gesture becomes `tap`, `long_press` or `drag` as the shell's pointer
 //! tracker classified it when the finger lifted (a drag keeps its end points and duration, not its path); idle frames
 //! become `wait_frames`. Replay serialises input, one step per frame at least, so two events in the same frame replay
-//! a frame apart.
+//! a frame apart. Steps do not nest, so a key typed while a press is held is written before that press.
 const std = @import("std");
 const script = @import("script.zig");
 const app = @import("../app.zig");
@@ -16,7 +16,7 @@ pub const Recorder = struct {
     cursor: u32 = 1,
     press: ?Press = null,
 
-    const Press = struct { frame: u32, from: script.Target };
+    const Press = struct { frame: u32, at: Vec2, from: script.Target };
 
     pub fn init(gpa: std.mem.Allocator) Recorder {
         return .{ .arena = .init(gpa) };
@@ -38,17 +38,18 @@ pub const Recorder = struct {
     }
 
     pub fn down(r: *Recorder, frame: u32, pos: Vec2, name: ?[]const u8) !void {
-        r.press = .{ .frame = frame, .from = try r.target(pos, name) };
+        r.press = .{ .frame = frame, .at = pos, .from = try r.target(pos, name) };
     }
 
     /// `kind` is the tracker's classification of the finished press.
-    pub fn up(r: *Recorder, frame: u32, pos: Vec2, name: ?[]const u8, kind: input.InputType) !void {
+    pub fn up(r: *Recorder, frame: u32, pos: Vec2, kind: input.InputType) !void {
         const p = r.press orelse return;
         r.press = null;
         const frames = @max(1, frame -| p.frame);
         const start = try r.place(p.frame);
         const step: script.Step = switch (kind) {
-            .swipe, .drag => .{ .drag = .{ .from = p.from, .to = try r.target(pos, name), .frames = frames } },
+            // A swipe is a distance and a direction: coordinates keep them where node centres would not.
+            .swipe, .drag => .{ .drag = .{ .from = .{ .x = p.at.x, .y = p.at.y }, .to = .{ .x = pos.x, .y = pos.y }, .frames = frames } },
             .long_press => .{ .long_press = .{ .target = p.from, .frames = frames } },
             // A tap replays as one frame down; its real duration only moves the next step's wait.
             .tap, .none => .{ .tap = p.from },

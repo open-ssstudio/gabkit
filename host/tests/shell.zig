@@ -95,11 +95,14 @@ const Game = struct {
     pub fn quit(_: *Game, _: *host.app.Context) void {}
 };
 
-pub fn main() !void {
+/// Extra arguments go to the shell, so a second run can drive the same measurement with `--gk-script`.
+pub fn main(init: std.process.Init) !void {
     sdl.SDL_SetMainReady();
-    var name = "shell-test".*;
-    var argv = [_][*c]u8{&name};
-    const result = host.app.Callbacks(Game).run(1, &argv);
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    var argv: [8][*c]u8 = undefined;
+    if (args.len > argv.len) return error.TooManyArguments;
+    for (args, 0..) |arg, i| argv[i] = @constCast(arg.ptr);
+    const result = host.app.Callbacks(Game).run(@intCast(args.len), &argv);
     if (Game.pre_init_ran and !Game.game_initialized and result != 0) {
         // The failed run wrote last.txt; a second init rotates it to previous.txt, where pending() reads.
         const config = Game.config;

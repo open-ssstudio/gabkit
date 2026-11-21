@@ -594,12 +594,20 @@ pub fn Callbacks(comptime Game: type) type {
             }
         }
 
-        /// A fixed step tells time by frame count, and a hold is noticed once per press.
+        /// A hold is noticed once per press. Under a fixed step it is counted in whole frames, which f32 seconds
+        /// cannot do exactly once the run is long.
         fn pollLongPress(state: *State, time: f32) !void {
             const ctx = &state.ctx;
-            // Frame times at 1/hz do not subtract to exact f32 seconds; a hold of exactly long_press_time must fire.
-            const slack: f32 = if (ctx.agent.fixed_hz != null) 1e-4 else 0;
-            if (!ctx.pointer.pollLongPress(time + slack)) return;
+            const fired = if (ctx.agent.fixed_hz) |hz| held: {
+                const p = &ctx.pointer;
+                if (!p.pressed or p.long_press_fired or p.moved or !(p.cfg.long_press_time > 0)) break :held false;
+                // The 1e-3 frame forgives long_press_time * hz landing just above a whole number.
+                const needed: u32 = @intFromFloat(@min(@ceil(p.cfg.long_press_time * @as(f32, @floatFromInt(hz)) - 1e-3), 1e9));
+                if (ctx.agent.frame -% ctx.agent.press_frame < needed) break :held false;
+                p.long_press_fired = true;
+                break :held true;
+            } else ctx.pointer.pollLongPress(time);
+            if (!fired) return;
             var snapshot = ctx.pointer.peek(ctx.pointer.last, time);
             snapshot.type = .long_press;
             try state.game.event(ctx, .{ .long_press = snapshot });
@@ -611,7 +619,8 @@ pub fn Callbacks(comptime Game: type) type {
         fn deliverAgent(state: *State, scripted: agent.Input) !void {
             const ctx = &state.ctx;
             const pointer: Pointer = .{ .touch = .{ .device = std.math.maxInt(sdl.SDL_TouchID), .finger = std.math.maxInt(sdl.SDL_FingerID) } };
-            // Under a fixed step pointerEvent stamps the simulated time itself.
+            // Under a fixed step pointerEvent stamps the simulated time itself; without one the stamp would be wrong.
+            std.debug.assert(ctx.agent.fixed_hz != null);
             const time = ctx.origin;
             var e: sdl.SDL_Event = undefined;
             switch (scripted) {
@@ -789,6 +798,7 @@ pub fn Callbacks(comptime Game: type) type {
             if (action == .down) {
                 if (ctx.active_pointer != null) return;
                 ctx.agent.recordDown(pos);
+                ctx.agent.press_frame = ctx.agent.frame;
                 ctx.active_pointer = id;
                 ctx.pointer.down(pos, t, false);
                 try state.game.event(ctx, .{ .pointer_down = pos });

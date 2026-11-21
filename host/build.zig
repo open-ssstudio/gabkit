@@ -81,11 +81,24 @@ pub fn build(b: *std.Build) void {
         b.step("test-crash", "Check crash reports from child processes").dependOn(&crashes.step);
         test_step.dependOn(&crashes.step);
 
-        const shell = b.addRunArtifact(executable(b, debug, "shell-test", "tests/shell.zig"));
+        const shell_exe = executable(b, debug, "shell-test", "tests/shell.zig");
+        const shell = b.addRunArtifact(shell_exe);
         shell.setEnvironmentVariable("XDG_DATA_HOME", "artifacts/shell-prefs");
         shell.stdio = .inherit;
-        b.step("test-shell", "Measure allocations in the SDL callback shell").dependOn(&shell.step);
+        const test_shell = b.step("test-shell", "Measure allocations in the SDL callback shell");
+        test_shell.dependOn(&shell.step);
         test_step.dependOn(&shell.step);
+
+        // The same measurement while a script injects pointer gestures and keys through the real event paths.
+        const shell_script = b.addRunArtifact(shell_exe);
+        shell_script.addArg("--gk-script");
+        shell_script.addFileArg(b.path("tests/data/agent/shell_load.zon"));
+        shell_script.addArg("--gk-headless");
+        shell_script.setEnvironmentVariable("XDG_DATA_HOME", "artifacts/shell-script-prefs");
+        shell_script.setCwd(b.path("."));
+        shell_script.stdio = .inherit;
+        test_shell.dependOn(&shell_script.step);
+        test_step.dependOn(&shell_script.step);
 
         const agent_runner = b.addExecutable(.{
             .name = "agent-test",

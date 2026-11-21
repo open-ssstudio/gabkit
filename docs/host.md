@@ -250,7 +250,8 @@ A **target** is `.{ .path = "A/B" }` (the centre of that node's rect) or `.{ .x 
 coordinates recorded at 2x pixel density do not replay at 1x; prefer paths).
 A path resolves in the registered screens (below) through `Tree.find`, relative to the screen root, reads the
 node's rect, maps canvas to drawable pixels with the screen's layout (`ui.layout.canvasToDevice`: scale and
-letterbox margins included) and fails if the node is missing, invisible, has no area, or another unrelated node
+letterbox margins included) and fails if the node is missing, invisible, has no area, is clipped away at its centre
+(`not hittable at its centre (clipped)`), or another unrelated node
 is drawn over its centre (`"A" is covered at its centre by "B"`). With several screens, register them front to back:
 the first registered screen is hit-tested first, a node of a screen in front covers the target (that screen's bare
 root does not), and the recorder names the frontmost screen's node. The mapping uses the `screen.view` the game last
@@ -303,8 +304,9 @@ stamped with the simulated frame time, so long presses and gesture classes are d
 a PNG (the host-shot path: `Offscreen`, `Drawer.render`, `writePng`). A `shot` step fails the run when the game did
 not call it that frame. Parent directories of the path are created. Two exceptions to the zero-allocation-per-frame
 rule: shots allocate (only on frames that shoot), and a recording appends to its list per event. Everything else a
-running script does allocates nothing once loaded (a test runs every step kind with a failing allocator in the
-agent), and an inactive agent costs a branch per frame. Layout a `Screen` does for `read` or `hitTest` is the
+running script allocates nothing once loaded (a test runs every step kind on a counting allocator that also backs
+the script arena, and `zig build test-shell` repeats the shell's zero-SDL-allocation measurement while a script injects
+gestures and keys), and an inactive agent costs a branch per frame. Layout a `Screen` does for `read` or `hitTest` is the
 game's own cost, the same as drawing it.
 
 ### Recorder
@@ -312,11 +314,11 @@ game's own cost, the same as drawing it.
 `--gk-record out.zon` writes what the user did as a script, with `.version = 1`. A press and release becomes the
 step for the class the shell's pointer tracker gave the finished press, the one the game saw: `tap` (an 80 ms
 press that stayed put is a tap), `long_press`, or `drag` for a swipe or drag (end points and duration are kept, not
-the path). Targets are node paths when the frontmost node under the point is unique and registered, else coordinates.
+the path; the end points are coordinates, so replay keeps the distance and direction). Tap and long-press targets are node paths when the frontmost node under the point is unique and registered, else coordinates.
 Keys become `key` (editing keys) or `key_raw`, committed text becomes `text`, idle frames become `wait_frames`; key
 repeats and bare modifier presses are not recorded. Replay runs one input step per frame at least, so two inputs
 recorded in the same frame replay a frame apart; otherwise a recording replays the same input at the same frames.
-Edit the result by hand to add `expect` and `shot` steps.
+Steps do not nest: a key typed while a press is held is written before that press. Edit the result by hand to add `expect` and `shot` steps.
 
 Recording runs on frame time (it implies `--gk-fixed-step` at `Config.hz`), so a replay sees the same game time. The
 game then advances one tick per presented frame: record on a display that refreshes at `Config.hz`, or the game runs

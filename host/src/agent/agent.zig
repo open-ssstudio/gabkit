@@ -78,6 +78,8 @@ pub const Agent = struct {
     press: Press = undefined,
     inputs: [max_inputs]Input = undefined,
     input_len: u8 = 0,
+    /// The frame the current pointer press began, for hold timing under a fixed step.
+    press_frame: u32 = 0,
     /// The key whose release is due on the next frame.
     release: ?format.RawKey = null,
     shot_pending: bool = false,
@@ -409,22 +411,31 @@ pub const Agent = struct {
         const centre = ui.layout.canvasToDevice(rt, .{ info.rect.x + info.rect.w / 2, info.rect.y + info.rect.h / 2 });
         if (press) {
             // Screens are registered front to back: a front screen's node over the target covers it, though its
-            // root is only the canvas. Within the target's own screen, only unrelated nodes cover it.
+            // root is only the canvas. In the target's own screen the hit must be the target or inside it; an
+            // ancestor or nothing means a clip hides the centre, and the search stops there, not behind it.
             for (a.screens[0..a.screen_count]) |entry| {
                 const entry_rt = &entry.screen.runtime;
-                const hit = (entry.screen.hitTest(centre[0], centre[1], null) catch null) orelse continue;
+                const hit = entry.screen.hitTest(centre[0], centre[1], null) catch null;
                 if (entry.screen == found.screen) {
-                    if (related(entry_rt, hit, found.id)) break;
-                } else if (entry_rt.slot(hit).? == 0) continue;
-                a.fail("\"{s}\" is covered at its centre by \"{s}\"", .{ path, entry_rt.readNode(hit).?.p.name });
+                    const id = hit orelse {
+                        a.fail("node \"{s}\" is not hittable at its centre (clipped)", .{path});
+                        return null;
+                    };
+                    if (contains(entry_rt, found.id, id)) break;
+                    if (contains(entry_rt, id, found.id)) {
+                        a.fail("node \"{s}\" is not hittable at its centre (clipped)", .{path});
+                    } else {
+                        a.fail("\"{s}\" is covered at its centre by \"{s}\"", .{ path, entry_rt.readNode(id).?.p.name });
+                    }
+                    return null;
+                }
+                const id = hit orelse continue;
+                if (entry_rt.slot(id).? == 0) continue;
+                a.fail("\"{s}\" is covered at its centre by \"{s}\"", .{ path, entry_rt.readNode(id).?.p.name });
                 return null;
             }
         }
         return .{ .x = centre[0], .y = centre[1] };
-    }
-
-    fn related(rt: *const ui.tree.Tree, x: ui.tree.Id, y: ui.tree.Id) bool {
-        return contains(rt, x, y) or contains(rt, y, x);
     }
 
     /// Whether `inner` is `outer` or one of its descendants.
@@ -483,7 +494,7 @@ pub const Agent = struct {
     /// `kind` is the pointer tracker's classification of the press, from `Tracker.up`.
     pub fn recordUp(a: *Agent, pos: Vec2, kind: host.input.InputType) void {
         const r = &(a.recorder orelse return);
-        r.up(a.frame, pos, a.nameAt(pos), kind) catch recordFailed();
+        r.up(a.frame, pos, kind) catch recordFailed();
     }
 
     /// Key repeats and bare modifier presses are not recorded: a script's `key` has no repeat, and modifiers travel
@@ -939,25 +950,52 @@ test "a running script allocates nothing per frame" {
     var ts: TestUi = undefined;
     try ts.init(.{ 200, 400 });
     defer ts.deinit();
-    var a = try testAgent(&ts,
+    // The script arena and every other allocation of the agent go through the counting allocator from the start.
+    var counting: std.testing.FailingAllocator = .init(std.heap.c_allocator, .{});
+    var a: Agent = .{ .hz = 60, .gpa = counting.allocator() };
+    defer a.deinit();
+    try a.addScreen(null, &ts.screen);
+    try a.setScript("test.zon",
         \\.{ .steps = .{
         \\    .{ .wait_frames = 2 }, .{ .tap = .{ .path = "Box" } }, .{ .long_press = .{ .target = .{ .x = 5, .y = 5 }, .frames = 4 } },
         \\    .{ .drag = .{ .from = .{ .x = 5, .y = 5 }, .to = .{ .path = "Box" }, .frames = 3 } },
         \\    .{ .key = .{ .key = .left } }, .{ .text = "x" }, .{ .call = .{ .name = "mark" } },
         \\    .{ .wait_until = .{ .visible = "Box" } }, .{ .expect = .{ .text = .{ .path = "Label", .equals = "3" } } },
-        \\    .{ .log = "done" }, .quit,
+        \\.{ .log = "done" }, .quit,
         \\} }
     );
-    defer a.deinit();
     var marks: Marks = .{ .agent = &a };
     try a.register("mark", &marks, Marks.mark);
-    // Everything the agent allocates is at load; from here any use of its allocator is a failure.
-    var counting: std.testing.FailingAllocator = .init(std.heap.c_allocator, .{});
-    a.gpa = counting.allocator();
+    // Loading allocated; from here the allocator must not be touched.
+    const loaded = .{ counting.alloc_index, counting.resize_index, counting.allocated_bytes, counting.freed_bytes };
+    try std.testing.expect(loaded[0] > 0);
     var seen: std.ArrayList(Seen) = .empty;
     defer seen.deinit(std.testing.allocator);
     try drive(&a, 200, &seen);
     try std.testing.expectEqual(Agent.Status.passed, a.status);
     try std.testing.expect(seen.items.len > 10);
-    try std.testing.expectEqual(@as(usize, 0), counting.alloc_index);
+    try std.testing.expectEqual(loaded, .{ counting.alloc_index, counting.resize_index, counting.allocated_bytes, counting.freed_bytes });
+}
+
+const clip_nodes = [_]ui.uib.Node{
+    .{ .end = 3, .component = null, .local = .{ .name = "Root" } },
+    .{ .end = 3, .component = null, .local = .{ .name = "Clip", .clip = true, .size = .{ .w = .{ .px = 20 }, .h = .{ .px = 20 } } } },
+    .{ .end = 3, .component = null, .local = .{ .name = "Far", .offset = .{ 50, 50 }, .size = .{ .w = .{ .px = 10 }, .h = .{ .px = 10 } } } },
+};
+
+test "a node clipped away at its centre is not hittable, and the search does not fall through to screens behind" {
+    var front: TestUi = undefined;
+    try front.initNodes(.{ 200, 400 }, &clip_nodes);
+    defer front.deinit();
+    var back: TestUi = undefined;
+    try back.init(.{ 200, 400 });
+    defer back.deinit();
+    var a: Agent = .{};
+    defer a.deinit();
+    try a.addScreen("Clipped", &front.screen);
+    try a.addScreen(null, &back.screen);
+    try std.testing.expect(a.resolve(.{ .path = "Clipped/Clip/Far" }, true) == null);
+    try std.testing.expectEqualStrings("node \"Clipped/Clip/Far\" is not hittable at its centre (clipped)", a.message());
+    a.status = .running;
+    try std.testing.expect(a.resolve(.{ .path = "Clipped/Clip" }, true) != null);
 }
