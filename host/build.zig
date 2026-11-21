@@ -4,6 +4,7 @@ const gabkit_build = @import("gabkit");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.option(std.builtin.OptimizeMode, "optimize", "Host tool optimization") orelse .fast;
+    const effekseer = b.option(bool, "effekseer", "Build the parked Effekseer runtime and expose host.efk (see docs/host.md)") orelse false;
     const test_step = b.step("test", "Test host timing, batching, uploads and shader artifacts");
     const shaders = b.step("shaders", "Regenerate the committed SPIR-V and MSL");
     const cross = b.step("cross", "Build Android libraries and compile-check the iOS host");
@@ -21,11 +22,11 @@ pub fn build(b: *std.Build) void {
     } else {
         shaders.dependOn(&b.addFail("Run zig build shaders -Dregenerate-shaders=true to enable shader dependencies").step);
     }
-    const native = addHost(b, target, optimize) orelse return;
+    const native = addHost(b, target, optimize, effekseer) orelse return;
     b.modules.put(b.allocator, "gk_host", native.host) catch @panic("out of memory");
     if (!b.isRoot()) return;
 
-    const debug = addHost(b, target, .debug) orelse return;
+    const debug = addHost(b, target, .debug, effekseer) orelse return;
     const tests = b.addTest(.{ .root_module = debug.host });
     test_step.dependOn(&b.addRunArtifact(tests).step);
     if (target.result.os.tag == .linux and !target.result.abi.isAndroid() and
@@ -176,7 +177,7 @@ pub fn build(b: *std.Build) void {
         consumer.dependOn(&b.addInstallFile(mobile_consumer.path(b, "lib/libmain.so"), b.fmt("cross/{s}/libmain.so", .{abi})).step);
 
         const android = androidTarget(b, arch);
-        const audio_host = addHost(b, android, cross_optimize) orelse return;
+        const audio_host = addHost(b, android, cross_optimize, effekseer) orelse return;
         const audio_fixture = b.createModule(.{
             .root_source_file = b.path("tests/audio_android.zig"),
             .target = android,
@@ -187,7 +188,7 @@ pub fn build(b: *std.Build) void {
     cross.dependOn(consumer);
     if (b.graph.environ_map.get("IOS_SDKROOT")) |_| {
         const ios_target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .ios });
-        const ios = addHost(b, ios_target, cross_optimize) orelse return;
+        const ios = addHost(b, ios_target, cross_optimize, effekseer) orelse return;
         const ios_lib = b.addLibrary(.{
             .name = "main",
             .linkage = .static,
@@ -369,7 +370,7 @@ fn patchStbRepeated(a: std.mem.Allocator, header: []const u8, count: usize, old:
     return std.mem.replaceOwned(u8, a, header, old, new) catch @panic("out of memory");
 }
 
-fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) ?Modules {
+fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, effekseer: bool) ?Modules {
     const stb = b.lazyDependency("stb", .{}) orelse return null;
     const android = target.result.abi.isAndroid();
     const ios = target.result.os.tag == .ios;
@@ -429,15 +430,20 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         ndk.addTranslateHeaders(bindings);
         host.addImport("asset_ndk", bindings.createModule());
     }
-    const efk_c = b.addTranslateC(.{
-        .root_source_file = b.path("src/efk/gk_efk.h"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    if (android) Android.init(b, target).addTranslateHeaders(efk_c);
-    host.addImport("efk_c", efk_c.createModule());
-    host.linkLibrary(addEffekseer(b, target, optimize));
+    const options = b.addOptions();
+    options.addOption(bool, "effekseer", effekseer);
+    host.addOptions("host_options", options);
+    if (effekseer) {
+        const efk_c = b.addTranslateC(.{
+            .root_source_file = b.path("src/efk/gk_efk.h"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        if (android) Android.init(b, target).addTranslateHeaders(efk_c);
+        host.addImport("efk_c", efk_c.createModule());
+        host.linkLibrary(addEffekseer(b, target, optimize));
+    }
     if (!ios) {
         const sdl_lib = if (android) Android.init(b, target).addSdl(b, source, target, optimize) else source.artifact("SDL3");
         sdl_lib.root_module.addCSourceFile(.{ .file = b.path("src/sdl_allocator_check.c") });
