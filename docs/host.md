@@ -63,6 +63,26 @@ for a field. The optional IME area uses SDL window coordinates. Committed text a
 See [Text input and the soft keyboard](#text-input-and-the-soft-keyboard) for keyboard types, editing keys and
 the keyboard inset.
 
+### Mouse hover, wheel and cursors
+
+Set `Config.hover_and_wheel = true` to receive three more events; it is off by default and games that leave it off see
+exactly the old events (mouse motion without a button is dropped, and wheel and window-leave stay raw `.sdl`).
+`.hover` is mouse motion with no button down, in drawable pixels. `.hover_leave` is the mouse leaving the window.
+`.wheel` has the pointer position (drawable pixels), `dx` and `dy` in SDL notches exactly as SDL reports them
+(positive `dy` is away from the user, positive `dx` right; when the user chose natural scrolling SDL has already negated
+both, so moving content by them follows the user's setting) and `flipped`, which says SDL did so. Read `flipped` only when
+the physical direction matters, such as a zoom. `ctx.setCursor(.arrow | .hand | .text | .resize_ew |
+.resize_ns | .move)` shows an SDL system cursor; each is created on first use and freed at shutdown, and a platform
+without one keeps the current cursor. Scripts and live control inject them with the `hover` and `wheel` steps, only into a game that set the flag; for any
+other game the step fails with "did not opt in".
+`gk_ui_controls.Controls.hover`, `hoverLeave` and `wheel` take these events; the controls gallery
+(`tools/controls-demo.zig`) is the example.
+
+Source-breaking changes of this release: `gk_ui_controls.Key` gained `tab`, `space`, `up` and `down`, and
+`host.app.Event` gained `hover`, `hover_leave` and `wheel` (and `agent.Input`, `agent.Step` and the live `Cmd`
+gained `hover` and `wheel`). A `switch` over any of them without an `else` prong needs the new cases; games that
+do not set `hover_and_wheel` never receive the new events.
+
 For physical sizing, `Metrics.screen_dpi` accepts a calibrated drawable DPI supplied by the platform
 integration. Set it on a copy of the current metrics before calling `apply`, or supply
 `View.screen_dpi` directly each time the view is rebuilt. SDL's portable window metrics give a scale
@@ -265,6 +285,8 @@ set, so keep it current every frame as the examples do.
 | `.{ .tap = target }` | Pointer down, then up one frame later at the same point. |
 | `.{ .long_press = .{ .target = t, .frames = 30 } }` | Down, hold, up `frames` frames after the down (default 30). The shell reports `.long_press` only if the game set `Config.input_policy.long_press_time` (the default 0 disables it) and `frames / hz` reaches it; the hold is noticed before the release in the same frame. |
 | `.{ .drag = .{ .from = a, .to = b, .frames = 10 } }` | Down at `a`, a move per frame along the line, up at `b` after `frames` frames. The game sees what the tracker classifies: a 10-frame drag at 60 Hz is a swipe (`.swipe`, under 0.5 s), not a `.drag`; use more frames for a slow drag. |
+| `.{ .hover = target }` | The mouse at the target with no button down: delivers `Event.hover`. Only for a game with `Config.hover_and_wheel`; otherwise the step fails with "did not opt in". |
+| `.{ .wheel = .{ .target = t, .dx = 0, .dy = -3 } }` | Delivers `Event.wheel` at the target with exactly these `dx`, `dy` (SDL's sign) and `flipped = false`. Same opt-in rule. |
 | `.{ .key = .{ .key = .backspace, .shift = false, .ctrl = false, .alt = false } }` | An editing key: the host's `app.Key` (`left right home end backspace delete enter escape select_all copy paste cut`). Injected as the SDL key-down (with its scancode) that `mapKey` maps back, so it is a `.key` event after `startTextWith` and a raw `.sdl` event otherwise; the key-up arrives on the next frame. `SDL_GetKeyboardState` is not updated by injection. |
 | `.{ .key_raw = .{ .code = 0x61, .mod = 0 } }` | An SDL keycode and `SDL_Keymod` bits, as a raw `.sdl` key-down event (or `.key` when `mapKey` claims it), released on the next frame. |
 | `.{ .text = "hello" }` | One committed-text event (`.text`), at most 1023 bytes. Like SDL, only while text input is active: without a prior `startText` or `startTextWith` the step fails. |
@@ -366,7 +388,8 @@ try reload.createScreen(ctx, gpa, null, &screen, "Main", options, rebind, game);
 `ctx.agent.addScreen` (`addScreen` registers one made by hand; every screen created from `project()` must be
 registered, or a swap leaves it borrowing the freed project). A reload swaps the `Screen` in place, so the agent keeps
 the same pointer and no re-registration is needed. The callback gets `report.structure_changed` when node paths
-shifted (rebuild cached ids and bound controls), `textures_changed`, `texture_table_changed` and `fonts_changed`; the
+shifted (rebuild cached ids, `TextInput`s and bound controls; call `Controls.rebind()` for the controls, which carries
+checked, selected tab, scroll offset, enabled flags and focus over by node path), `textures_changed`, `texture_table_changed` and `fonts_changed`; the
 `textures_changed` and `fonts_changed` also arrive without a swap (`Outcome.assets_changed`). `diagnostic()` is the text of the last failed
 reload for an overlay (the example tints the background). The reference is `example/reload.zig`, a screen loaded from
 `example/ui/Reload.ui.zon`; `zig build test-reload` copies the sources to a scratch directory, runs the example
@@ -455,6 +478,7 @@ reply, 3 when no game can be reached or answers in time, and 1 for a usage error
 | `cancel` | stops the running command (it gets the error `cancelled`; a press it holds is cancelled, never released, so it completes no tap, drop or long press). A command is also cancelled when its client is replaced, see below |
 | `tap PATH` / `tap X Y` | `tap` at a node path or drawable pixels (`long-press` likewise, `--frames N`) |
 | `drag FROM TO [--frames N]` | each end a path or `X,Y` |
+| `hover PATH` / `hover X Y`, `wheel PATH\|X,Y DX DY` | `hover` and `wheel` (`DX DY` are `Event.wheel`'s values); an error reply when the game did not set `hover_and_wheel` |
 | `key NAME [--shift] [--ctrl] [--alt]`, `key-raw CODE [--mod M]`, `text WORDS...` | input |
 | `wait-frames N`, `wait-seconds S`, `wait-until visible\|hidden\|exists PATH`, `wait-until text PATH EQUALS` | waits (`--timeout-frames N`) |
 | `expect visible\|not-visible\|exists PATH`, `expect text PATH EQUALS` | assertions |
@@ -1043,6 +1067,8 @@ zig build cross
 zig build agent-smoke        # drive the example headless with a script (see Agent control)
 zig build test-agent         # the same example as a child process: exit codes, messages, shot determinism
 zig build test-reload        # UI hot reload: the reload example edits its own sources while a script runs (see UI hot reload)
+zig build controls-demo      # the UI controls gallery: -- --check (headless, asserts) or -- --shot FILE.png (offscreen)
+zig build test-controls-agent  # the controls gallery under a script that injects hover and wheel (see Mouse hover, wheel and cursors)
 zig build gk-ctl             # the live-control client into zig-out/bin (see Agent control: live)
 zig build test-agent-live    # the example driven over its socket by gk-ctl
 ```

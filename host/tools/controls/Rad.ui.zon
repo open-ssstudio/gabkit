@@ -1,0 +1,34 @@
+.{
+    .kind = .component,
+    .name = "Rad",
+    .root = .{
+        .name = "Rad",
+        .size = .{ .w = 140, .h = 36 },
+        .children = .{
+            .{ .name = "Ring", .size = .{ .w = 30, .h = 30 }, .offset = .{ -3, 3 }, .visible = false, .sprite = .{ .tex = "white.png", .tint = "#FFD34D" } },
+            .{ .name = "Box", .size = .{ .w = 24, .h = 24 }, .offset = .{ 0, 6 }, .sprite = .{ .tex = "white.png", .tint = "#2B2F3A" } },
+            .{ .name = "Mark", .size = .{ .w = 14, .h = 14 }, .offset = .{ 5, 11 }, .visible = false, .sprite = .{ .tex = "white.png", .tint = "#7CE0A3" } },
+            .{
+                .name = "Label",
+                .size = .{ .w = 106, .h = 36 },
+                .offset = .{ 34, 0 },
+                .text = .{ .style = "ui", .str = "Radio", .halign = .start, .valign = .center, .wrap = .none, .tint = "#FFFFFF" },
+            },
+        },
+    },
+    .behaviors = .{"radio_button"},
+    .states = .{
+        .radio_button = .{
+            .enabled_off = .{ .{ "Ring", .visible, false }, .{ "Box", .tint, "#2B2F3A" }, .{ "Mark", .visible, false } },
+            .enabled_on = .{ .{ "Ring", .visible, false }, .{ "Box", .tint, "#2B2F3A" }, .{ "Mark", .visible, true } },
+            .highlighted_off = .{ .{ "Ring", .visible, false }, .{ "Box", .tint, "#3C4252" }, .{ "Mark", .visible, false } },
+            .highlighted_on = .{ .{ "Ring", .visible, false }, .{ "Box", .tint, "#3C4252" }, .{ "Mark", .visible, true } },
+            .pushed_off = .{ .{ "Ring", .visible, false }, .{ "Box", .tint, "#1B1E26" }, .{ "Mark", .visible, false } },
+            .pushed_on = .{ .{ "Ring", .visible, false }, .{ "Box", .tint, "#1B1E26" }, .{ "Mark", .visible, true } },
+            .disabled_off = .{ .{ "Ring", .visible, false }, .{ "Box", .tint, "#22252C" }, .{ "Mark", .visible, false } },
+            .disabled_on = .{ .{ "Ring", .visible, false }, .{ "Box", .tint, "#22252C" }, .{ "Mark", .visible, true } },
+            .focused_off = .{ .{ "Ring", .visible, true }, .{ "Box", .tint, "#2B2F3A" }, .{ "Mark", .visible, false } },
+            .focused_on = .{ .{ "Ring", .visible, true }, .{ "Box", .tint, "#2B2F3A" }, .{ "Mark", .visible, true } },
+        },
+    },
+}

@@ -1,0 +1,32 @@
+.{
+    .kind = .component,
+    .name = "Tgl",
+    .root = .{
+        .name = "Tgl",
+        .size = .{ .w = 140, .h = 36 },
+        .children = .{
+            .{ .name = "Ring", .size = .{ .w = .{ .parent = 6 }, .h = .{ .parent = 6 } }, .offset = .{ -3, -3 }, .visible = false, .sprite = .{ .tex = "white.png", .tint = "#FFD34D" } },
+            .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "#3B5BA5" } },
+            .{
+                .name = "Label",
+                .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } },
+                .text = .{ .style = "ui", .str = "Toggle", .halign = .center, .valign = .center, .wrap = .none, .tint = "#FFFFFF" },
+            },
+        },
+    },
+    .behaviors = .{"toggle"},
+    .states = .{
+        .toggle = .{
+            .enabled_off = .{ .{ "Bg", .tint, "#3B5BA5" }, .{ "Ring", .visible, false } },
+            .enabled_on = .{ .{ "Bg", .tint, "#2E8B57" }, .{ "Ring", .visible, false } },
+            .highlighted_off = .{ .{ "Bg", .tint, "#5A7BD0" }, .{ "Ring", .visible, false } },
+            .highlighted_on = .{ .{ "Bg", .tint, "#3FB06F" }, .{ "Ring", .visible, false } },
+            .pushed_off = .{ .{ "Bg", .tint, "#27407C" }, .{ "Ring", .visible, false } },
+            .pushed_on = .{ .{ "Bg", .tint, "#1F6B42" }, .{ "Ring", .visible, false } },
+            .disabled_off = .{ .{ "Bg", .tint, "#4A4F5A" }, .{ "Ring", .visible, false } },
+            .disabled_on = .{ .{ "Bg", .tint, "#3F5A4A" }, .{ "Ring", .visible, false } },
+            .focused_off = .{ .{ "Bg", .tint, "#3B5BA5" }, .{ "Ring", .visible, true } },
+            .focused_on = .{ .{ "Bg", .tint, "#2E8B57" }, .{ "Ring", .visible, true } },
+        },
+    },
+}

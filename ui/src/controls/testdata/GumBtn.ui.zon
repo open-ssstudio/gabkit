@@ -1,0 +1,18 @@
+.{
+    .kind = .component,
+    .name = "GumBtn",
+    .root = .{
+        .name = "GumBtn",
+        .size = .{ .w = 80, .h = 30 },
+    },
+    .behaviors = .{"ButtonBehavior"},
+    .states = .{
+        .ButtonCategory = .{
+            .Enabled = .{.{ "", .alpha, 20 }},
+            .Highlighted = .{.{ "", .alpha, 30 }},
+            .Pushed = .{.{ "", .alpha, 40 }},
+            .Disabled = .{.{ "", .alpha, 50 }},
+            .Focused = .{.{ "", .alpha, 60 }},
+        },
+    },
+}

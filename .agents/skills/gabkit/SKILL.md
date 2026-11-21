@@ -103,6 +103,12 @@ vendor or fork GabKit code into a game.
   translated strings are validated against the source string's tags at bake and localization import.
 - **Text input** is `gk_ui_controls.TextInput` (editing model, IME preedit, caret blink, password mask) bound to authored
   text, caret and highlight nodes; the host forwards key, text and editing events and places the IME with `caretRect`.
+- **Controls** are `gk_ui_controls.Controls` over a `Screen`: button, toggle, check box, radio, tabs, scroll view,
+  draggable and text-input focus, bound by behavior names in the `.ui.zon` (`.behaviors = .{ "button" }` with a `button`
+  state category: `enabled`, `highlighted`, `pushed`, `disabled`, `focused`; gumkit's `ButtonBehavior` names also work).
+  Feed it `pointerDown/Move/Up/Cancel`, `hover` (mouse), `wheel`, `key` and `step`, drain `poll()`. Hover, wheel and
+  cursor shapes need `.hover_and_wheel = true` in the host config. Recipe: `ui/src/controls/controls.zig` header and
+  `host/tools/controls-demo.zig` (`cd host && zig build controls-demo -- --check | --shot out.png`).
 - **Hot reload** (Debug only, `-Dui-hot-reload`): load screens from the `.ui.zon` sources with `host.ui_reload.Reload`, edit,
   wait ~2 s, then `expect` or shoot the result; a failed bake keeps the old screen and logs `ui_reload:`. Re-do `reserve*`,
   runtime items and textures in the reload callback. Recipe: `docs/host.md` "UI hot reload"; contract: `docs/ui-stack.md`.

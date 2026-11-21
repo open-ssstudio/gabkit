@@ -1,0 +1,9 @@
+.{
+    .kind = .component,
+    .name = "Bare",
+    .root = .{
+        .name = "Bare",
+        .size = .{ .w = 60, .h = 30 },
+    },
+    .behaviors = .{"button"},
+}

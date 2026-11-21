@@ -1,0 +1,41 @@
+.{
+    .kind = .screen,
+    .name = "Gallery",
+    .canvas = .{ 480, 640 },
+    .root = .{
+        .name = "Gallery",
+        .children = .{
+            .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "#14161C" } },
+            .{
+                .name = "Title",
+                .size = .{ .w = 460, .h = 30 },
+                .offset = .{ 10, 10 },
+                .text = .{ .style = "ui", .str = "GabKit controls", .halign = .start, .valign = .center, .wrap = .none, .tint = "#9AA3B8" },
+            },
+            .{ .name = "Button", .instance = "Btn", .overrides = .{ .x = 10, .y = 50 } },
+            .{ .name = "Toggle", .instance = "Tgl", .overrides = .{ .x = 170, .y = 50 } },
+            .{ .name = "Check", .instance = "Chk", .overrides = .{ .x = 330, .y = 50 } },
+            .{
+                .name = "Radios",
+                .size = .{ .w = 480, .h = 36 },
+                .offset = .{ 0, 100 },
+                .children = .{
+                    .{ .name = "R1", .instance = "Rad", .overrides = .{ .x = 10, .y = 0, .@"Label.text" = "Small" } },
+                    .{ .name = "R2", .instance = "Rad", .overrides = .{ .x = 170, .y = 0, .@"Label.text" = "Medium" } },
+                    .{ .name = "R3", .instance = "Rad", .overrides = .{ .x = 330, .y = 0, .@"Label.text" = "Large" } },
+                },
+            },
+            .{ .name = "Tabs", .instance = "Tabs", .overrides = .{ .x = 10, .y = 150 } },
+            .{ .name = "Field", .instance = "Fld", .overrides = .{ .x = 10, .y = 205 } },
+            .{ .name = "List", .instance = "List", .overrides = .{ .x = 10, .y = 255 } },
+            .{ .name = "Track", .size = .{ .w = 220, .h = 300 }, .offset = .{ 250, 255 }, .sprite = .{ .tex = "white.png", .tint = "#1B1E26" }, .children = .{.{ .name = "Handle", .instance = "Handle", .overrides = .{ .x = 10, .y = 10 } }} },
+            .{
+                .name = "Status",
+                .size = .{ .w = 460, .h = 30 },
+                .offset = .{ 10, 562 },
+                .text = .{ .style = "ui", .str = "ready", .halign = .start, .valign = .center, .wrap = .none, .tint = "#9AA3B8" },
+            },
+            .{ .name = "Off", .instance = "Btn", .overrides = .{ .x = 10, .y = 598, .@"Label.text" = "Disabled" } },
+        },
+    },
+}

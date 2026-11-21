@@ -1,0 +1,28 @@
+.{
+    .kind = .component,
+    .name = "Rad",
+    .root = .{
+        .name = "Rad",
+        .size = .{ .w = 50, .h = 30 },
+    },
+    .behaviors = .{"radio_button"},
+    .states = .{
+        .radio_button = .{
+            .enabled_off = .{.{ "", .alpha, 20 }},
+            .enabled_on = .{.{ "", .alpha, 23 }},
+            .enabled_indeterminate = .{.{ "", .alpha, 26 }},
+            .highlighted_off = .{.{ "", .alpha, 30 }},
+            .highlighted_on = .{.{ "", .alpha, 33 }},
+            .highlighted_indeterminate = .{.{ "", .alpha, 36 }},
+            .pushed_off = .{.{ "", .alpha, 40 }},
+            .pushed_on = .{.{ "", .alpha, 43 }},
+            .pushed_indeterminate = .{.{ "", .alpha, 46 }},
+            .disabled_off = .{.{ "", .alpha, 50 }},
+            .disabled_on = .{.{ "", .alpha, 53 }},
+            .disabled_indeterminate = .{.{ "", .alpha, 56 }},
+            .focused_off = .{.{ "", .alpha, 60 }},
+            .focused_on = .{.{ "", .alpha, 63 }},
+            .focused_indeterminate = .{.{ "", .alpha, 66 }},
+        },
+    },
+}

@@ -13,6 +13,8 @@ pub const Target = struct {
 pub const LongPress = struct { target: Target, frames: u32 = 30 };
 /// Press at `from`, move in a straight line over `frames` frames, release at `to`.
 pub const Drag = struct { from: Target, to: Target, frames: u32 = 10 };
+/// Scroll the mouse wheel at `target`: `dx` and `dy` are the values `Event.wheel` carries (SDL's sign), with `flipped` false.
+pub const Wheel = struct { target: Target, dx: f32 = 0, dy: f32 = 0 };
 pub const KeyPress = struct { key: app.Key, shift: bool = false, ctrl: bool = false, alt: bool = false };
 /// An SDL keycode (`SDLK_*`) and `SDL_Keymod` bits, delivered as a raw `.sdl` key event unless `mapKey` claims it.
 pub const RawKey = struct { code: u32, mod: u16 = 0 };
@@ -43,6 +45,10 @@ pub const Step = union(enum) {
     tap: Target,
     long_press: LongPress,
     drag: Drag,
+    /// Mouse at the target with no button down (`Event.hover`); needs `Config.hover_and_wheel`.
+    hover: Target,
+    /// `Event.wheel` at the target; needs `Config.hover_and_wheel`.
+    wheel: Wheel,
     key: KeyPress,
     key_raw: RawKey,
     text: []const u8,
@@ -89,6 +95,9 @@ pub fn validate(script: Script) ?Problem {
             .tap => |t| targetProblem(t),
             .long_press => |p| targetProblem(p.target) orelse if (p.frames == 0) "frames must be at least 1" else null,
             .drag => |d| targetProblem(d.from) orelse targetProblem(d.to) orelse if (d.frames == 0) "frames must be at least 1" else null,
+            .hover => |t| targetProblem(t),
+            .wheel => |w| targetProblem(w.target) orelse
+                if (!std.math.isFinite(w.dx) or !std.math.isFinite(w.dy)) "dx and dy must be finite" else if (w.dx == 0 and w.dy == 0) "dx or dy must be non-zero" else null,
             .text => |t| if (t.len > max_text) "text is longer than 1023 bytes" else null,
             .wait_seconds => |s| if (!std.math.isFinite(s) or s < 0 or s > max_wait_seconds) "seconds must be between 0 and 65535" else null,
             .key => |k| switch (k.key) {
@@ -153,6 +162,28 @@ test "a script with every step kind parses" {
     try std.testing.expectEqual(@as(u32, 30), script.steps[9].wait_until.timeout_frames);
     try std.testing.expect(script.steps[15] == .quit);
     try std.testing.expectEqual(@as(?Problem, null), validate(script));
+}
+
+test "hover and wheel steps parse and validate" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var diagnostics: std.zon.parse.Diagnostics = undefined;
+    const script = try parseText(
+        \\.{ .steps = .{
+        \\    .{ .hover = .{ .path = "Button" } },
+        \\    .{ .wheel = .{ .target = .{ .x = 10, .y = 20 }, .dy = -3 } },
+        \\} }
+    , &diagnostics, arena.allocator());
+    try std.testing.expectEqualStrings("Button", script.steps[0].hover.path.?);
+    try std.testing.expectEqual(@as(f32, -3), script.steps[1].wheel.dy);
+    try std.testing.expectEqual(@as(f32, 0), script.steps[1].wheel.dx);
+    try std.testing.expectEqual(@as(?Problem, null), validate(script));
+    const empty = [_]Step{.{ .wheel = .{ .target = .{ .path = "A" } } }};
+    try std.testing.expectEqual(@as(usize, 1), validate(.{ .steps = &empty }).?.step);
+    const nan = [_]Step{.{ .wheel = .{ .target = .{ .path = "A" }, .dy = std.math.nan(f32) } }};
+    try std.testing.expect(validate(.{ .steps = &nan }) != null);
+    const both = [_]Step{.{ .hover = .{ .path = "A", .x = 1 } }};
+    try std.testing.expect(validate(.{ .steps = &both }) != null);
 }
 
 test "a syntax or type error reports the line and column" {

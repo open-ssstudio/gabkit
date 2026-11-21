@@ -26,7 +26,10 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/controls/root.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{.{ .name = "gk_ui", .module = ui }},
+        .imports = &.{
+            .{ .name = "gk_ui", .module = ui },
+            .{ .name = "gk_ui_policy", .module = gabkit.module("gk_ui_policy") },
+        },
     });
     if (!b.isRoot()) return;
 
@@ -76,7 +79,19 @@ pub fn build(b: *std.Build) void {
 fn addControlsTest(b: *std.Build, bake: *std.Build.Step.Compile, ui: *std.Build.Module, controls: *std.Build.Module, shaped: *std.Build.Module) *std.Build.Step {
     const fixture = b.addRunArtifact(bake);
     fixture.addDirectoryArg(b.path("src/controls/testdata"));
-    fixture.addFileInput(b.path("src/controls/testdata/Input.ui.zon"));
+    // The directory argument is not hashed by content: every source in it is a file input, so an edit or a new file rebakes.
+    const data = "src/controls/testdata";
+    const io = b.graph.io;
+    const root = b.root.join(b.allocator, data) catch @panic("out of memory");
+    const dir = root.openDir(io, ".", .{ .iterate = true }) catch @panic("cannot read src/controls/testdata");
+    defer dir.close(io);
+    b.dependOnDirectoryMetadata(b.path(data));
+    var walker = dir.walkSelectively(b.allocator) catch @panic("out of memory");
+    defer walker.deinit();
+    while (walker.next(io) catch @panic("cannot read src/controls/testdata")) |entry| {
+        if (entry.kind == .file and std.mem.endsWith(u8, entry.basename, ".ui.zon"))
+            fixture.addFileInput(b.path(b.fmt("{s}/{s}", .{ data, entry.path })));
+    }
     fixture.addArg("-o");
     const blob = fixture.addOutputFileArg("input.uib");
     fixture.addArg("--fonts");

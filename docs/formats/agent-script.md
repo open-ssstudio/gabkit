@@ -37,6 +37,8 @@ A tagged union, written `.{ .kind = payload }` (`.quit` has no payload).
 | `tap` | `Target` |
 | `long_press` | `{ target: Target, frames: u32 = 30 }` |
 | `drag` | `{ from: Target, to: Target, frames: u32 = 10 }` |
+| `hover` | `Target`: the mouse at the target with no button down (`Event.hover`); fails the step unless the game set `Config.hover_and_wheel` |
+| `wheel` | `{ target: Target, dx: f32 = 0, dy: f32 = 0 }`: `Event.wheel` at the target with exactly these `dx`, `dy` (SDL's sign: positive `dy` is away from the user, already after the user's natural-scrolling setting) and `flipped = false`, not both zero; fails the step unless the game set `Config.hover_and_wheel` |
 | `key` | `{ key: Key, shift: bool = false, ctrl: bool = false, alt: bool = false }`; `Key` is `left right home end backspace delete enter escape select_all copy paste cut` |
 | `key_raw` | `{ code: u32, mod: u16 = 0 }`: an SDL keycode and `SDL_Keymod` bits |
 | `text` | string, at most 1023 bytes |
@@ -56,7 +58,7 @@ recording made at 2x pixel density does not replay at 1x; prefer path targets. S
 
 `--gk-record` writes `.version = 1`, `.seed` when set, and only the fields that differ from their defaults:
 `tap`, `long_press`, `drag` (as the pointer tracker classified the press), `key`, `key_raw`, `text` and
-`wait_frames`. The recorder allocates one list entry per event; that is the one place a running agent allocates per
+`wait_frames`. Real hover and wheel input is not recorded. The recorder allocates one list entry per event; that is the one place a running agent allocates per
 event, and only while recording. A run that does not record allocates nothing per frame (a test replaces the
 agent's allocator with a failing one and runs a script through every step kind).
 

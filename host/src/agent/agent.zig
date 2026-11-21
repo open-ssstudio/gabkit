@@ -30,6 +30,9 @@ pub const Input = union(enum) {
     /// A gesture abandoned (live control's `cancel`, or its client left): the pointer is cancelled, never released, so
     /// nothing is dropped, tapped or fired by it.
     pointer_cancel,
+    /// Delivered as `Event.hover` and `Event.wheel`, only when the game set `Config.hover_and_wheel`.
+    hover: Vec2,
+    wheel: host.app.Wheel,
     key: format.KeyPress,
     key_raw: format.RawKey,
     /// The release of a `key` or `key_raw`, sent on the frame after it.
@@ -439,6 +442,8 @@ pub const Agent = struct {
             .tap => |t| return a.pressStep(t, t, 1, false),
             .long_press => |p| return a.pressStep(p.target, p.target, p.frames, false),
             .drag => |d| return a.pressStep(d.from, d.to, d.frames, true),
+            .hover => |t| a.emit(.{ .hover = a.resolve(t, false) orelse return false }),
+            .wheel => |w| a.emit(.{ .wheel = .{ .position = a.resolve(w.target, false) orelse return false, .dx = w.dx, .dy = w.dy } }),
             .key => |k| {
                 a.emit(.{ .key = k });
                 const sdl_key = host.app.keyToSdl(k.key, k.shift, k.ctrl, k.alt);
@@ -962,6 +967,39 @@ test "steps run at fixed-step frame boundaries and each input step takes its fra
     try std.testing.expectEqualDeep(Input{ .pointer_up = .{ .x = 50, .y = 80 } }, seen.items[1][1]);
     // The driver advanced the counter after the last frame.
     try std.testing.expectEqual(@as(u64, 36 * std.time.ns_per_s / 60), a.timeNs());
+}
+
+test "hover and wheel resolve their target and inject one input each" {
+    var ts: TestUi = undefined;
+    try ts.init(.{ 200, 400 });
+    defer ts.deinit();
+    var a = try testAgent(&ts,
+        \\.{ .steps = .{
+        \\    .{ .hover = .{ .path = "Box" } },
+        \\    .{ .wheel = .{ .target = .{ .path = "Box" }, .dy = -2 } },
+        \\    .{ .hover = .{ .x = 3, .y = 4 } },
+        \\    .quit,
+        \\} }
+    );
+    defer a.deinit();
+    var seen: std.ArrayList(Seen) = .empty;
+    defer seen.deinit(std.testing.allocator);
+    try drive(&a, 100, &seen);
+    try std.testing.expectEqual(Agent.Status.passed, a.status);
+    try std.testing.expectEqual(@as(usize, 3), seen.items.len);
+    try std.testing.expectEqualDeep(Input{ .hover = .{ .x = 50, .y = 80 } }, seen.items[0][1]);
+    try std.testing.expectEqualDeep(Input{ .wheel = .{ .position = .{ .x = 50, .y = 80 }, .dx = 0, .dy = -2 } }, seen.items[1][1]);
+    try std.testing.expectEqualDeep(Input{ .hover = .{ .x = 3, .y = 4 } }, seen.items[2][1]);
+    // each takes a frame of its own
+    try std.testing.expect(seen.items[0][0] < seen.items[1][0] and seen.items[1][0] < seen.items[2][0]);
+
+    var missing = try testAgent(&ts, ".{ .steps = .{ .{ .hover = .{ .path = \"Nope\" } } } }");
+    defer missing.deinit();
+    seen.clearRetainingCapacity();
+    try drive(&missing, 10, &seen);
+    try std.testing.expectEqual(Agent.Status.failed, missing.status);
+    try std.testing.expectEqualStrings("node \"Nope\" does not exist", missing.message());
+    try std.testing.expectEqualStrings("hover", missing.kind);
 }
 
 test "a wait_until that never holds fails with exit code 2" {

@@ -957,6 +957,12 @@ pub const Tree = struct {
         try t.set(id, .state, &.{.{ .category = category, .name = state }});
     }
 
+    /// Checks that `state` of `category` exists for the node and resolves its writes without applying them. It grows
+    /// the scratch buffers a real selection uses, so a caller can warm them during setup.
+    pub fn checkState(t: *Tree, id: Id, category: []const u8, state: []const u8) Error!void {
+        try t.select(t.slot(id) orelse return error.UnknownNode, &.{.{ .category = category, .name = state }}, false);
+    }
+
     pub fn validateRootState(t: *Tree, category: []const u8, state: []const u8) Error!void {
         try t.select(0, &.{.{ .category = category, .name = state }}, false);
     }
