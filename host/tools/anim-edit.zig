@@ -1,6 +1,6 @@
-//! Sprite animation editor: opens a PNG-folder sprite set (one PNG per frame plus `sprites.anim.zon`),
-//! previews its clips with the real GabKit drawer, edits timing, loops, pivots, events and clips, and saves
-//! the manifest. Dev tool, not shipped in games. See docs/anim.md "Editing animations".
+//! Sprite animation editor: opens a PNG-folder sprite set (one PNG per frame plus `sprites.anim.zon`) or a
+//! project of many, previews its clips with the real GabKit drawer, edits timing, loops, pivots, events and
+//! clips, and saves the manifest. Dev tool, not shipped in games. See docs/anim.md "Editing animations".
 const std = @import("std");
 const host = @import("gk_host");
 const gpu = host.gpu;
@@ -9,6 +9,7 @@ const im = @import("anim-edit/imgui.zig");
 const Editor = @import("anim-edit/editor.zig").Editor;
 const editor = @import("anim-edit/editor.zig");
 const model = @import("anim-edit/model.zig");
+const project = @import("anim-edit/project.zig");
 const import = @import("gk_sprite_bake").import;
 const Loop = @import("gk_anim").Loop;
 
@@ -23,9 +24,11 @@ fn log(comptime level: std.log.Level, comptime scope: @EnumLiteral(), comptime f
 }
 
 const usage =
-    \\usage: zig build anim-edit -- <png-folder> [--manifest NAME.anim.zon]
+    \\usage: zig build anim-edit -- <png-folder | project-root> [--manifest NAME.anim.zon] [--set REL_PATH]
     \\                              [--shot OUT.png [--frames N] [--clip NAME] [--frame N]] [--check] [--no-gpu-ok]
     \\  Edits a folder of PNG frames and its sprites.anim.zon (or the manifest named). Ctrl+S saves.
+    \\  A folder with no sprites.anim.zon of its own is a project root: every *.anim.zon below it is a set, listed
+    \\  in the Sets panel (--set REL_PATH opens one first; it also forces project mode on a folder that has a manifest).
     \\  --shot renders the UI headless on the offscreen video driver and writes it to OUT.png.
     \\  --check runs a scripted editing session headless on a scratch copy under artifacts/ and asserts the results.
     \\  Aseprite and Caelus sheets are not supported; use `zig build sprite-bake` for those.
@@ -34,7 +37,10 @@ const usage =
 
 const Args = struct {
     folder: []const u8,
-    manifest: []const u8 = "sprites.anim.zon",
+    /// Null: the default name, and a folder without that file is a project root.
+    manifest: ?[]const u8 = null,
+    /// A set's label in project mode (its folder, or folder/NAME.anim.zon for a non-default manifest).
+    set: ?[]const u8 = null,
     shot: ?[:0]const u8 = null,
     check: bool = false,
     /// For --shot: select this clip, and park the playhead on `frame` (paused).
@@ -59,6 +65,8 @@ fn parseArgs(args: []const [:0]const u8) !Args {
             const value = args[i];
             if (std.mem.eql(u8, arg, "--manifest")) {
                 out.manifest = value;
+            } else if (std.mem.eql(u8, arg, "--set")) {
+                out.set = value;
             } else if (std.mem.eql(u8, arg, "--shot")) {
                 out.shot = value;
             } else if (std.mem.eql(u8, arg, "--clip")) {
@@ -77,8 +85,23 @@ fn parseArgs(args: []const [:0]const u8) !Args {
             out.folder = arg;
         } else return error.Usage;
     }
-    if (out.folder.len == 0) return error.Usage;
+    if (out.folder.len == 0 or (out.set != null and out.manifest != null)) return error.Usage;
     return out;
+}
+
+/// The editor's options for `folder`: one set when the folder holds sprites.anim.zon or `--manifest` names a
+/// file (as before project mode), otherwise a project rooted there.
+fn editorOptions(io: std.Io, args: Args, folder: []const u8) editor.Options {
+    var single = args.manifest != null;
+    if (args.set == null and !single) {
+        single = true;
+        if (std.Io.Dir.cwd().openDir(io, folder, .{})) |opened| {
+            var dir = opened;
+            defer dir.close(io);
+            if (dir.statFile(io, project.default_manifest, .{})) |_| {} else |_| single = false;
+        } else |_| {}
+    }
+    return .{ .dir_path = folder, .manifest = args.manifest orelse project.default_manifest, .project = !single, .set = args.set };
 }
 
 const window_w = 1500;
@@ -113,7 +136,7 @@ fn runWindow(init: std.process.Init, args: Args) !void {
     defer drawer.deinit();
     try im.init(window, device.handle, sdl.SDL_GetGPUSwapchainTextureFormat(device.handle, window));
     defer im.deinit(true);
-    var ed: Editor = try .init(init.gpa, init.io, device, &drawer, .{ .dir_path = args.folder, .manifest = args.manifest });
+    var ed: Editor = try .init(init.gpa, init.io, device, &drawer, editorOptions(init.io, args, args.folder));
     defer ed.deinit();
     defer _ = sdl.SDL_WaitForGPUIdle(device.handle);
 
@@ -128,6 +151,11 @@ fn windowLoop(device: gpu.Device, window: *sdl.SDL_Window, ed: *Editor) !void {
     var last = sdl.SDL_GetTicksNS();
     var title_dirty: ?bool = null;
     while (!ed.quit_now) {
+        // A confirmed set switch: a fresh editor on the new set, same device, drawer and ImGui context.
+        if (ed.switch_to != null) {
+            ed.applySwitch();
+            title_dirty = null;
+        }
         var event: sdl.SDL_Event = undefined;
         while (sdl.SDL_PollEvent(&event)) {
             im.processEvent(&event);
@@ -191,7 +219,7 @@ fn runShot(init: std.process.Init, args: Args, path: [:0]const u8) !void {
     defer target.deinit();
     try im.init(null, device.handle, sdl.SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM);
     defer im.deinit(false);
-    var ed: Editor = try .init(init.gpa, init.io, device, &drawer, .{ .dir_path = args.folder, .manifest = args.manifest });
+    var ed: Editor = try .init(init.gpa, init.io, device, &drawer, editorOptions(init.io, args, args.folder));
     defer ed.deinit();
     defer _ = sdl.SDL_WaitForGPUIdle(device.handle);
 
@@ -245,21 +273,9 @@ fn appendLine(init: std.process.Init, name: []const u8, line: []const u8) !void 
 fn runCheck(init: std.process.Init, args: Args) !void {
     const io = init.io;
     const cwd = std.Io.Dir.cwd();
+    const manifest = args.manifest orelse project.default_manifest;
     cwd.deleteTree(io, check_dir) catch {};
-    try cwd.createDirPath(io, check_dir);
-    {
-        var src = try cwd.openDir(io, args.folder, .{ .iterate = true });
-        defer src.close(io);
-        var dst = try cwd.openDir(io, check_dir, .{});
-        defer dst.close(io);
-        var it = src.iterate();
-        while (try it.next(io)) |entry| {
-            if (entry.kind != .file) continue;
-            const bytes = try src.readFileAlloc(io, entry.name, init.gpa, .limited(64 << 20));
-            defer init.gpa.free(bytes);
-            try dst.writeFile(io, .{ .sub_path = entry.name, .data = bytes });
-        }
-    }
+    try copyFolder(init, args.folder, check_dir, null);
     _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen");
     if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) return error.SdlInit;
     defer sdl.SDL_Quit();
@@ -273,7 +289,7 @@ fn runCheck(init: std.process.Init, args: Args) !void {
     defer drawer.deinit();
     try im.init(null, device.handle, sdl.SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM);
     defer im.deinit(false);
-    var ed: Editor = try .init(init.gpa, io, device, &drawer, .{ .dir_path = check_dir, .manifest = args.manifest });
+    var ed: Editor = try .init(init.gpa, io, device, &drawer, .{ .dir_path = check_dir, .manifest = manifest });
     defer ed.deinit();
     defer _ = sdl.SDL_WaitForGPUIdle(device.handle);
 
@@ -338,7 +354,7 @@ fn runCheck(init: std.process.Init, args: Args) !void {
         defer arena.deinit();
         var dir = try cwd.openDir(io, check_dir, .{});
         defer dir.close(io);
-        const saved = try import.readManifestFile(arena.allocator(), io, dir, args.manifest);
+        const saved = try import.readManifestFile(arena.allocator(), io, dir, manifest);
         try require(saved.clips[ed.clip].durations_ms.?[0] == 777, "saved durations");
         try require(saved.pivots.len >= 1 and saved.clips[ed.clip].events.len >= 1, "saved pivot and event");
     }
@@ -360,7 +376,7 @@ fn runCheck(init: std.process.Init, args: Args) !void {
     // Conflict: unsaved edits plus a manifest rewritten elsewhere are never resolved silently.
     try ed.model.addEvent(ed.clip, 0, "mine");
     ed.endFrame();
-    try appendLine(init, args.manifest, "// edited elsewhere\n");
+    try appendLine(init, manifest, "// edited elsewhere\n");
     ed.poll_ms = 500;
     ed.beginFrame(0);
     try require(ed.conflict and ed.status_error, "unsaved edits plus a changed manifest raise a conflict");
@@ -370,7 +386,7 @@ fn runCheck(init: std.process.Init, args: Args) !void {
     try require(!ed.conflict and !ed.model.dirty(), "reload resolves the conflict");
 
     // With no unsaved edits, an external change reloads silently.
-    try appendLine(init, args.manifest, "// again\n");
+    try appendLine(init, manifest, "// again\n");
     ed.poll_ms = 500;
     ed.beginFrame(0);
     try require(!ed.conflict and !ed.model.dirty() and !ed.status_error, "a clean model reloads an external change");
@@ -404,7 +420,7 @@ fn runCheck(init: std.process.Init, args: Args) !void {
 
     // Save refuses a manifest that changed since the last poll, and Keep mine lets it through.
     try ed.model.addEvent(ed.clip, 0, "raced");
-    try appendLine(init, args.manifest, "// raced\n");
+    try appendLine(init, manifest, "// raced\n");
     ed.save();
     try require(ed.conflict and ed.model.dirty(), "save notices a change made since the last poll");
     ed.keepMine();
@@ -420,6 +436,113 @@ fn runCheck(init: std.process.Init, args: Args) !void {
     uiFrame(&ed);
     try require(ed.status_error and ed.baked != null, "an empty manifest reports an error and keeps the last set");
     std.debug.print("anim-edit check: ok ({d} PNG files, first bake {d:.1} ms, device {s})\n", .{ ed.files.items.len, first_bake_ms, device.name() });
+    try runProjectCheck(init, args, device, &drawer);
+}
+
+/// Copies the files of `src` (not subfolders) into a new folder `dst`; `limit` caps how many PNGs are taken
+/// (null: all), and `rename` gives the PNGs `<rename>_<n>.png` names.
+fn copyFolder(init: std.process.Init, src_path: []const u8, dst_path: []const u8, only_png: ?struct { limit: usize, prefix: []const u8 }) !void {
+    const io = init.io;
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(io, dst_path);
+    var src = try cwd.openDir(io, src_path, .{ .iterate = true });
+    defer src.close(io);
+    var dst = try cwd.openDir(io, dst_path, .{});
+    defer dst.close(io);
+    var taken: usize = 0;
+    var it = src.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        var name_buf: [64]u8 = undefined;
+        var name: []const u8 = entry.name;
+        if (only_png) |only| {
+            if (!std.mem.endsWith(u8, entry.name, ".png") or taken >= only.limit) continue;
+            name = try std.fmt.bufPrint(&name_buf, "{s}_{d}.png", .{ only.prefix, taken + 1 });
+            taken += 1;
+        }
+        const bytes = try src.readFileAlloc(io, entry.name, init.gpa, .limited(64 << 20));
+        defer init.gpa.free(bytes);
+        try dst.writeFile(io, .{ .sub_path = name, .data = bytes });
+    }
+}
+
+const project_dir = "artifacts/anim-edit-check-project";
+
+fn fileContains(init: std.process.Init, path: []const u8, needle: []const u8) !bool {
+    const text = try std.Io.Dir.cwd().readFileAlloc(init.io, path, init.gpa, .limited(8 << 20));
+    defer init.gpa.free(text);
+    return std.mem.find(u8, text, needle) != null;
+}
+
+/// Project mode on a scratch tree: two sets (a copy of the folder each), a PNG-only folder, a broken manifest.
+/// A dirty switch prompts and loses nothing; Discard and Save switch; Create set bakes; a bad set is not fatal.
+fn runProjectCheck(init: std.process.Init, args: Args, device: gpu.Device, drawer: *gpu.Drawer) !void {
+    const cwd = std.Io.Dir.cwd();
+    cwd.deleteTree(init.io, project_dir) catch {};
+    try copyFolder(init, args.folder, project_dir ++ "/units/a", null);
+    try copyFolder(init, args.folder, project_dir ++ "/units/b", null);
+    try copyFolder(init, args.folder, project_dir ++ "/raw", .{ .limit = 3, .prefix = "blink" });
+    {
+        const logo = try cwd.readFileAlloc(init.io, project_dir ++ "/raw/blink_1.png", init.gpa, .limited(64 << 20));
+        defer init.gpa.free(logo);
+        try cwd.writeFile(init.io, .{ .sub_path = project_dir ++ "/raw/logo.png", .data = logo });
+    }
+
+    var ed: Editor = try .init(init.gpa, init.io, device, drawer, .{ .dir_path = project_dir, .project = true });
+    defer ed.deinit();
+    defer _ = sdl.SDL_WaitForGPUIdle(device.handle);
+    const sets = ed.project.?.sets;
+    try require(sets.len == 2 and ed.project.?.folders.len == 1, "discovery finds two sets and one PNG folder");
+    try require(std.mem.eql(u8, sets[0].label, "units/a") and sets[0].clips != null and ed.open_set == 0, "the first set opens");
+    try require(ed.baked != null and !ed.status_error and std.mem.endsWith(u8, ed.dir_path, "units/a"), "the first set bakes");
+    uiFrame(&ed);
+
+    // A dirty switch only prompts: nothing is applied, nothing lost, and Cancel leaves it all alone.
+    try ed.model.addEvent(ed.clip, 0, "projcheck");
+    ed.requestSwitch(1, "");
+    try require(ed.switch_prompt == 1 and ed.switch_to == null and ed.model.dirty(), "a dirty switch asks first");
+    uiFrame(&ed);
+    ed.applySwitch();
+    try require(ed.open_set == 0 and ed.model.dirty(), "nothing switches before the prompt is answered");
+    ed.cancelSwitch();
+    try require(ed.switch_prompt == null and ed.switch_to == null and ed.model.dirty(), "Cancel keeps the edits");
+
+    // Discard and switch: the other set loads, the edited one is untouched on disk.
+    ed.requestSwitch(1, "");
+    ed.confirmSwitch(false);
+    try require(ed.switch_to == 1, "Discard confirms the switch");
+    ed.applySwitch();
+    try require(ed.open_set == 1 and !ed.model.dirty() and ed.baked != null and std.mem.endsWith(u8, ed.dir_path, "units/b"), "the second set opens clean");
+    try require(!try fileContains(init, project_dir ++ "/units/a/sprites.anim.zon", "projcheck"), "Discard leaves the first set's file alone");
+
+    // Save and switch: the edit lands in the file of the set being left.
+    try ed.model.addEvent(ed.clip, 0, "projsave");
+    ed.requestSwitch(0, "");
+    ed.confirmSwitch(true);
+    try require(ed.switch_to == 0 and !ed.model.dirty(), "Save confirms the switch");
+    ed.applySwitch();
+    try require(ed.open_set == 0 and try fileContains(init, project_dir ++ "/units/b/sprites.anim.zon", "projsave"), "Save and switch writes the left set");
+
+    // Create set from the PNG-only folder: one clip (blink), logo.png left out, the new set bakes.
+    ed.createSet(0);
+    try require(ed.switch_to != null and ed.project.?.sets.len == 3 and ed.project.?.folders.len == 0, "Create set writes the manifest and rescans");
+    ed.applySwitch();
+    try require(std.mem.eql(u8, ed.set_dir, "raw") and ed.baked != null and !ed.status_error, "the created set opens and bakes");
+    try require(ed.model.manifest.clips.len == 1 and std.mem.eql(u8, ed.model.manifest.clips[0].name, "blink"), "one clip per prefix");
+    try require(std.mem.find(u8, ed.status[0..ed.status_len], "left out") != null, "the status names the PNGs left out");
+
+    // A set whose manifest does not parse stays closed and the current set stays open.
+    try cwd.createDirPath(init.io, project_dir ++ "/zz");
+    try cwd.writeFile(init.io, .{ .sub_path = project_dir ++ "/zz/sprites.anim.zon", .data = "not zon" });
+    expect_errors = true;
+    ed.rediscover();
+    const bad = ed.project.?.find("zz", project.default_manifest).?;
+    try require(ed.project.?.sets[bad].clips == null, "a manifest that does not parse is marked");
+    ed.requestSwitch(bad, "");
+    ed.applySwitch();
+    expect_errors = false;
+    try require(ed.status_error and std.mem.eql(u8, ed.set_dir, "raw") and ed.baked != null, "a set that cannot open leaves the editor on the current one");
+    std.debug.print("anim-edit project check: ok ({d} sets)\n", .{ed.project.?.sets.len});
 }
 
 /// One UI frame without a window: what a click would have run, minus the GPU pass.

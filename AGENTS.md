@@ -57,7 +57,7 @@ from the release steps listed below, which every agent runs identically.
 zig build test --summary all                 # root: every module (headless)
 zig build test-<module>                      # one module
 zig build test-sprite-bake                   # sprite baker: import, pack, scale
-cd host && zig build test-anim-edit            # animation editor: manifest model, pivots, headless UI shot and session
+cd host && zig build test-anim-edit            # animation editor: manifest model, project discovery, pivots, headless UI shot and sessions
 zig build cross                              # libgabkit for Android (arm64, x86_64, armv7; API 29) and iOS
 cd gum && zig build test --summary all       # Gum runtime (test-core: no GL window)
 cd ui && zig build test --summary all        # GabKit UI: format, bake, runtime, importer

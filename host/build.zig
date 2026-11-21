@@ -266,7 +266,7 @@ pub fn build(b: *std.Build) void {
     anim_edit_run.addPassthruArgs();
     anim_edit_run.stdio = .inherit;
     anim_edit_run.setCwd(b.path(".."));
-    const anim_edit_step = b.step("anim-edit", "Edit a PNG-folder sprite set's animations (Dear ImGui dev tool)");
+    const anim_edit_step = b.step("anim-edit", "Edit PNG-folder sprite sets (a set folder or a project root; Dear ImGui dev tool)");
     // A cross build (-Dtarget=x86_64-windows from Linux) is built and installed, not run.
     if (target.result.os.tag == b.graph.host.result.os.tag and target.result.cpu.arch == b.graph.host.result.cpu.arch) {
         anim_edit_step.dependOn(&anim_edit_run.step);

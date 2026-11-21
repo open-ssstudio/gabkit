@@ -363,12 +363,24 @@ pub fn bakeManifest(gpa: Allocator, io: Io, dir: Io.Dir, manifest: Manifest, ove
     return .{ .arena = arena, .result = result, .files = files, .set = try anim.SpriteSet.load(files.blob) };
 }
 
+/// Temp file in the same directory, renamed over `name`: a crash never leaves a half-written manifest.
+pub fn writeAtomic(io: Io, dir: Io.Dir, name: []const u8, data: []const u8) !void {
+    var file = try dir.createFileAtomic(io, name, .{ .replace = true });
+    defer file.deinit(io);
+    try file.file.writeStreamingAll(io, data);
+    try file.replace(io);
+}
+
 // Tests
+
+test {
+    _ = @import("project.zig");
+}
 
 const testing = std.testing;
 const fixture = @embedFile("png_fixture");
 
-fn putPng(dir: Io.Dir, name: []const u8, w: u16, h: u16, lit: []const [2]u16) !void {
+pub fn putPng(dir: Io.Dir, name: []const u8, w: u16, h: u16, lit: []const [2]u16) !void {
     const pixels = try testing.allocator.alloc(sb.png.Pixel, @as(usize, w) * h);
     defer testing.allocator.free(pixels);
     @memset(pixels, @splat(0));
