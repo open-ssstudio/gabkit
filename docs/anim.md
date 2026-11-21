@@ -190,6 +190,11 @@ Aseprite and Caelus sheets are rejected with a message: bake those with `zig bui
   events. Click or drag the ruler to scrub, click a frame to jump, and drag a frame's right edge to change its duration
   (10 ms steps, 1 ms with Shift). The playhead frame is the frame being edited: set its duration, or a clip-wide `.ms`,
   and pick the clip's loop mode. The first per-frame edit turns the clip's durations into `.durations_ms`.
+- **Thumbnails:** after every successful bake the editor renders each baked region once into a thumbnail atlas (96 px
+  cells, shrunk to at most 24 px so it fits 4096 x 4096; more regions than that show none), with the real drawer and the
+  untrimmed source centred and scaled to fill it (integer zoom from 2x, an exact fit below). They show in the PNG list (18 px before each name; hover for the full cell and the
+  source size; files baked after the last bake get a blank slot), in the clips list (the clip's first frame, 18 px) and
+  in the timeline (a 34 px thumbnail at the left of each frame block that is at least 80 px wide).
 - **Pivots:** the yellow cross is the pivot and the blue box the untrimmed source. Click in the preview to put the playhead
   frame's pivot there (written to `.pivots`, normalized in the untrimmed source, so trimming and `.scale` do not matter),
   clear the override, or edit `.default_pivot`.

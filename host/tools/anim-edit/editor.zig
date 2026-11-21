@@ -40,6 +40,20 @@ const FileInfo = struct { name: []u8, size: u64 };
 const Stat = struct { size: u64, mtime: i96 };
 const Flash = struct { text: [64]u8 = undefined, len: usize = 0, ttl_ms: f32 = 0 };
 
+const thumb_cell: u32 = 96;
+const thumb_cell_min: u32 = 24;
+const thumb_atlas_max: u32 = 4096;
+/// Every baked region, rendered once per bake into a grid of square cells (region i is cell i, row-major).
+const Thumbs = struct {
+    atlas: gpu.Offscreen,
+    cell: u32,
+    cols: u32,
+    count: usize,
+    /// `Editor.bakes` when drawn: a Save that rebakes mid-UI must not pair new region indices with old cells.
+    bake: u64,
+};
+const ThumbCell = struct { ref: c.ImTextureRef_c, uv0: im.Vec2, uv1: im.Vec2 };
+
 pub const Options = struct {
     /// The set's folder; in project mode the project root.
     dir_path: []const u8,
@@ -79,6 +93,12 @@ pub const Editor = struct {
     needs_bake: bool = true,
     bake_ms: f64 = 0,
     bakes: u64 = 0,
+    thumbs: ?Thumbs = null,
+    /// The replaced atlas: this frame's ImGui draw data may still sample it, so `beginFrame` releases it.
+    thumbs_old: ?gpu.Offscreen = null,
+    /// Set by a successful bake; `renderThumbs` redraws the atlas and clears it.
+    thumbs_dirty: bool = false,
+    thumb_renders: u64 = 0,
 
     status: [768]u8 = undefined,
     status_len: usize = 0,
@@ -189,8 +209,10 @@ pub const Editor = struct {
     }
 
     pub fn deinit(e: *Editor) void {
-        if (e.sheet != null or e.preview != null) _ = sdl.SDL_WaitForGPUIdle(e.device.handle);
+        if (e.sheet != null or e.preview != null or e.thumbs != null or e.thumbs_old != null) _ = sdl.SDL_WaitForGPUIdle(e.device.handle);
         if (e.preview) |p| p.deinit();
+        if (e.thumbs) |t| t.atlas.deinit();
+        if (e.thumbs_old) |old| old.deinit();
         if (e.sheet) |s| e.drawer.releaseSpriteSheet(s);
         if (e.baked) |*b| b.deinit();
         for (e.files.items) |f| e.gpa.free(f.name);
@@ -350,6 +372,7 @@ pub const Editor = struct {
         e.baked = next;
         e.sheet = sheet;
         e.bakes += 1;
+        e.thumbs_dirty = true;
         e.bake_failed = false;
         e.bake_ms = @as(f64, @floatFromInt(sdl.SDL_GetTicksNS() - start)) / 1e6;
         e.setStatus(false, "baked {d} frames in {d} clips ({d:.1} ms)", .{ next.set.regions.len, next.set.clips.len, e.bake_ms });
@@ -443,6 +466,7 @@ pub const Editor = struct {
 
     /// Before the UI: resize the preview target, poll the folder, advance the player.
     pub fn beginFrame(e: *Editor, dt_ms: f64) void {
+        e.releaseOldThumbs();
         if (e.preview == null or e.preview.?.width != e.want_w or e.preview.?.height != e.want_h) {
             _ = sdl.SDL_WaitForGPUIdle(e.device.handle);
             if (e.preview) |old| old.deinit();
@@ -564,6 +588,120 @@ pub const Editor = struct {
             count = 2;
         };
         _ = try e.drawer.render(target, .{ .layers = layers[0..count], .clear = clear });
+    }
+
+    fn releaseOldThumbs(e: *Editor) void {
+        const old = e.thumbs_old orelse return;
+        _ = sdl.SDL_WaitForGPUIdle(e.device.handle);
+        old.deinit();
+        e.thumbs_old = null;
+    }
+
+    /// After a bake, draws every region once into a fresh thumbnail atlas, like `renderPreview` draws a frame:
+    /// one instanced sprite layer per filter (point at integer zoom from 2x, linear exact fit below), each region fitted into its cell
+    /// with its untrimmed source rectangle centred. Too many regions for 24 px cells in 4096 x 4096: no atlas.
+    pub fn renderThumbs(e: *Editor) void {
+        // Thumbnails are optional: a failure (say, no memory for the atlas) is a status message, not a crash.
+        e.drawThumbs() catch |err| e.setFailure("thumbnails", err);
+    }
+
+    fn drawThumbs(e: *Editor) !void {
+        if (!e.thumbs_dirty) return;
+        e.thumbs_dirty = false;
+        e.releaseOldThumbs();
+        if (e.thumbs) |old| e.thumbs_old = old.atlas;
+        e.thumbs = null;
+        const b = e.baked orelse return;
+        const sheet = e.sheet orelse return;
+        const regions = b.set.regions;
+        var cell: u32 = thumb_cell;
+        while (cell >= thumb_cell_min and (thumb_atlas_max / cell) * (thumb_atlas_max / cell) < regions.len) cell -= 1;
+        if (cell < thumb_cell_min or regions.len == 0) return;
+        const cols: u32 = @intCast(@min(regions.len, thumb_atlas_max / cell));
+        const rows: u32 = @intCast((regions.len + cols - 1) / cols);
+        const atlas = try gpu.Offscreen.init(e.device, cols * cell, rows * cell);
+        errdefer atlas.deinit();
+        // Point instances fill the buffer from the front, linear ones from the back.
+        const instances = try e.gpa.alloc(gpu.SpriteInstance, regions.len);
+        defer e.gpa.free(instances);
+        var front: usize = 0;
+        var back: usize = 0;
+        const cell_f: f32 = @floatFromInt(cell);
+        for (regions, 0..) |r, i| {
+            const sw: f32 = @floatFromInt(r.source_w);
+            const sh: f32 = @floatFromInt(r.source_h);
+            const fit = cell_f / @max(@max(sw, sh), 1);
+            // Integer zoom (point) only from 2x; below that the sprite is fitted exactly (linear) so it fills the cell.
+            const integer = @floor(fit) >= 2;
+            const zoom = if (integer) @floor(fit) else fit;
+            const col: f32 = @floatFromInt(i % cols);
+            const row: f32 = @floatFromInt(i / cols);
+            // The anchor is the pivot's pixel; the source rectangle sits pivot * zoom to its upper left.
+            const instance: gpu.SpriteInstance = .{
+                .x = col * cell_f + (cell_f - sw * zoom) / 2 + r.pivot_x * zoom,
+                .y = row * cell_f + (cell_f - sh * zoom) / 2 + r.pivot_y * zoom,
+                .scale = zoom,
+                .region = @intCast(i),
+            };
+            if (integer) {
+                instances[front] = instance;
+                front += 1;
+            } else {
+                back += 1;
+                instances[regions.len - back] = instance;
+            }
+        }
+        var layers: [2]gpu.Layer = undefined;
+        var n: usize = 0;
+        if (front > 0) {
+            layers[n] = .{ .sprites = .{ .sheet = sheet, .instances = instances[0..front], .filter = .point, .snap = true } };
+            n += 1;
+        }
+        if (back > 0) {
+            layers[n] = .{ .sprites = .{ .sheet = sheet, .instances = instances[regions.len - back ..], .filter = .linear } };
+            n += 1;
+        }
+        _ = try e.drawer.render(atlas, .{ .layers = layers[0..n], .clear = .{ .r = 0, .g = 0, .b = 0, .a = 0 } });
+        e.thumbs = .{ .atlas = atlas, .cell = cell, .cols = cols, .count = regions.len, .bake = e.bakes };
+        e.thumb_renders += 1;
+    }
+
+    fn thumbCell(e: *const Editor, region: usize) ?ThumbCell {
+        const t = e.thumbs orelse return null;
+        if (region >= t.count or t.bake != e.bakes) return null;
+        const rows = (t.count + t.cols - 1) / t.cols;
+        const w: f32 = @floatFromInt(t.cols);
+        const h: f32 = @floatFromInt(rows);
+        const col: f32 = @floatFromInt(region % t.cols);
+        const row: f32 = @floatFromInt(region / t.cols);
+        return .{
+            .ref = im.textureRef(t.atlas.texture),
+            .uv0 = im.v2(col / w, row / h),
+            .uv1 = im.v2((col + 1) / w, (row + 1) / h),
+        };
+    }
+
+    /// A `px` square item with the region's thumbnail, or an empty one for a missing region so names stay
+    /// aligned. Returns false (nothing drawn) without an atlas; the caller then skips its `SameLine`.
+    fn thumbItem(e: *const Editor, region: ?usize, px: f32) bool {
+        if (e.thumbs == null) return false;
+        if (region) |r| if (e.thumbCell(r)) |t| {
+            c.igImage(t.ref, im.v2(px, px), t.uv0, t.uv1);
+            return true;
+        };
+        c.igDummy(im.v2(px, px));
+        return true;
+    }
+
+    /// The baked region of PNG `name`; regions and sources share the index. Sources are sorted by name
+    /// (`import.loadPngs`, the same order as `scan`), so this is a binary search, run per file per frame.
+    fn regionOfFile(b: model.Baked, name: []const u8) ?usize {
+        const sources = b.result.sources[0..@min(b.result.sources.len, b.set.regions.len)];
+        return std.sort.binarySearch(std.meta.Elem(@TypeOf(sources)), sources, name, struct {
+            fn order(target: []const u8, source: std.meta.Elem(@TypeOf(sources))) std.math.Order {
+                return std.mem.order(u8, target, source.name);
+            }
+        }.order);
     }
 
     // Save
@@ -947,7 +1085,9 @@ pub const Editor = struct {
                 std.mem.printSentinel(&buf, "{s}  ({d} frames, {d} ms)###clip{d}", .{ clip.name, b.?.set.clips[i].frame_count, b.?.set.clips[i].total_ms, i }, 0) catch continue
             else
                 std.mem.printSentinel(&buf, "{s}###clip{d}", .{ clip.name, i }, 0) catch continue;
-            if (c.igSelectable_Bool(label.ptr, i == e.clip, 0, im.zero) and i != e.clip) e.selectClip(i);
+            const first: ?usize = if (b != null and i < b.?.set.clips.len and b.?.set.clips[i].frame_count > 0) b.?.regionOf(i, 0) else null;
+            if (e.thumbItem(first, 18)) c.igSameLine(0, 4);
+            if (c.igSelectable_Bool(label.ptr, i == e.clip, 0, im.v2(0, 18)) and i != e.clip) e.selectClip(i);
         }
         if (e.clipCount() == 0) im.text("No clips yet. Use New clip in the inspector.", .{});
         c.igSeparatorText("PNG files");
@@ -970,6 +1110,10 @@ pub const Editor = struct {
                     by_new = p;
                     break;
                 };
+                const region = if (b) |baked| regionOfFile(baked, f.name) else null;
+                c.igBeginGroup();
+                if (e.thumbItem(region, 18)) c.igSameLine(0, 4);
+                c.igAlignTextToFramePadding();
                 if (by) |p| {
                     im.textColored(im.v4(0.55, 0.9, 0.55, 1), "{s}  <- {s}", .{ f.name, p });
                 } else if (by_new) |p| {
@@ -977,6 +1121,12 @@ pub const Editor = struct {
                 } else {
                     im.text("{s}", .{f.name});
                 }
+                c.igEndGroup();
+                if (region) |r| if (c.igIsItemHovered(0) and e.thumbCell(r) != null and c.igBeginTooltip()) {
+                    _ = e.thumbItem(r, @floatFromInt(e.thumbs.?.cell));
+                    im.text("{d} x {d}", .{ b.?.result.sources[r].source_w, b.?.result.sources[r].source_h });
+                    c.igEndTooltip();
+                };
             }
         }
         c.igEndChild();
@@ -1167,13 +1317,20 @@ pub const Editor = struct {
             c.ImDrawList_AddRectFilled(list, im.v2(x0 + 1, top + 2), im.v2(x1 - 1, top + track_h), if (current) im.col32(60, 90, 140, 255) else im.col32(44, 47, 54, 255), 3, 0);
             c.ImDrawList_AddRect(list, im.v2(x0 + 1, top + 2), im.v2(x1 - 1, top + track_h), if (current) im.col32(120, 160, 230, 255) else im.col32(80, 84, 94, 255), 3, 1, 0);
             c.ImDrawList_PushClipRect(list, im.v2(x0 + 1, top), im.v2(x1 - 5, top + track_h), true);
+            // The thumbnail takes the left of a block that is wide enough to keep some text beside it.
+            var text_x = x0 + 6;
+            if (x1 - x0 >= 80) if (e.thumbCell(b.regionOf(e.clip, i))) |th| {
+                const p0 = im.v2(x0 + 4, top + 3);
+                c.ImDrawList_AddImage(list, th.ref, p0, im.v2(p0.x + 34, p0.y + 34), th.uv0, th.uv1, im.col32(255, 255, 255, 255));
+                text_x = x0 + 42;
+            };
             var buf: [48:0]u8 = undefined;
             const head = std.mem.printSentinel(&buf, "{d}  {d} ms", .{ i, f.duration_ms }, 0) catch "";
-            c.ImDrawList_AddText_Vec2(list, im.v2(x0 + 6, top + 4), im.col32(235, 235, 240, 255), head.ptr, null);
+            c.ImDrawList_AddText_Vec2(list, im.v2(text_x, top + 4), im.col32(235, 235, 240, 255), head.ptr, null);
             const name = b.frameName(e.clip, i);
-            c.ImDrawList_AddText_Vec2(list, im.v2(x0 + 6, top + 19), muted, name.ptr, name.ptr + name.len);
+            c.ImDrawList_AddText_Vec2(list, im.v2(text_x, top + 19), muted, name.ptr, name.ptr + name.len);
             // Events follow the duration on the first row; the clip rect cuts them at the frame's edge.
-            var ev_x: f32 = x0 + 12 + c.igCalcTextSize(head.ptr, null, false, -1).x;
+            var ev_x: f32 = text_x + 6 + c.igCalcTextSize(head.ptr, null, false, -1).x;
             for (b.set.events[f.first_event..][0..f.event_count]) |event| {
                 const ev_name = b.set.nameText(b.set.event_names[event.id]);
                 const orange = im.col32(255, 140, 60, 255);
