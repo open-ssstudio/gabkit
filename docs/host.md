@@ -785,75 +785,21 @@ together in a burst, subject to the clip and voice caps. SDL failures have diagn
 
 ## Effects (Effekseer)
 
-Status: **parked; off by default.** GabKit's own particle module (`docs/particles.md`, in progress) is the default
-for effects. The SDL GPU renderer, GPU particles, hot reload and feature check exist unreviewed on branch
-`efk-render`. What is merged is step 1, the runtime only: `host.efk` loads, plays, transforms and updates effects
-headless; it draws nothing. `compute`, `prepare` and `draw` return `error.NotImplemented`, and effect textures stay
-empty.
+**Opt-in: off by default.** GabKit's own particle module (`docs/particles.md`, in progress) is the default for 2D
+effects. Effekseer, natively 3D, is the ready-made effects path for 3D games. The host build option `effekseer`
+(default `false`) builds the vendored runtime and exposes `host.efk`; pass it as a dependency argument,
+`b.dependency("gabkit_host", .{ .target = target, .optimize = optimize, .effekseer = true })`. With the option on,
+`host.efk` plays Effekseer effects (sprites, ribbons, rings, tracks, meshes and GPU particles) and draws them as a
+`gpu.Layer.external` between a frame's other layers, with a load-time unsupported-feature check and hot reload. The
+build, the API, how a frame works, conventions, what is not supported, the Unity concept map and the licence notice
+are all in [effects.md](effects.md).
 
-**Enabling it.** The host build option `effekseer` (default `false`) builds the vendored runtime and exposes
-`host.efk`. A consumer passes it as a dependency argument,
-`b.dependency("gabkit_host", .{ .target = target, .optimize = optimize, .effekseer = true })`. `addAndroidApk` builds
-its own default-off host dependency and does not forward the option, so an APK has no `host.efk` until that is wired.
-In this package, `zig build test -Deffekseer=true` is the one command that also
-runs `tests/efk.zig` (also `-Deffekseer=true` for `cross`). With the option off, no Effekseer C++ is compiled and
-libc++ is not linked, and `host.efk` is a `@compileError` ("Effekseer is disabled; build the host with
-`.effekseer = true`") that only fires where it is referenced. `src/efk/shaders.zig`, the Effekseer shader artifacts and
-`tests/efk_shaders.zig` need no C++ and stay in the default build and test. Cold `zig build test` with a fresh
-package cache dir and a warm global cache (libc++ already cached): 43 s off (48 tests) and 50 s on (54 tests).
-
-Effekseer (https://github.com/effekseer/Effekseer) is MIT-licensed. An app that ships binaries using `host.efk`, or
-Effekseer's shaders, must include [Effekseer's MIT notice](../host/third_party/effekseer/LICENSE), the way the
-[text engine notices](text.md#licences-and-notices) are included. Tag `1808`, commit `b5700082b49b`, is vendored
-under `host/third_party/effekseer/` with its `LICENSE`; the README there lists the vendored directories, what was
-left out and how to update. Only the core runtime and `EffekseerRendererCommon` are compiled (73 C++17 files, no
-renderer backends, sockets, libpng or third-party code). With the option on, `host/build.zig` builds them with the C wrapper
-`host/src/efk/gk_efk.cpp` as one static library `effekseer` for every target the host builds, with `-fPIC` and
-Zig's bundled libc++ (also on Android, against the NDK libc): about 16 s cold on the desktop debug build and 32 to
-35 s per Android ABI (ReleaseSafe), plus about 7 s once per target for libc++ in Zig's global cache, and cached
-afterwards.
-The archive links into a binary only through the objects `host.efk` references, so unreferenced code is dropped.
-
-`gk_efk.h` is a host-internal C wrapper (not GabKit's C ABI) with 24 `extern "C"` functions; `host.efk`
-(`host/src/efk/root.zig`) is the hand-written Zig binding over it:
-
-```zig
-const efk = host.efk;
-const mgr = try efk.Manager.init(.{ .max_instances = 4000, .allocator = gpa });
-defer mgr.deinit();
-const fx = try mgr.loadEffect(efkefc_bytes, .{ .base_path = "fx/", .loader = .{ .read = readFile } });
-defer fx.release(); // before or after mgr.deinit
-const h = mgr.play(fx, x, y, 0); // efk.Handle; stale handles are harmless
-mgr.setLocation(h, x, y, 0); // also setRotation, setScale, setSpeed, setPaused, setLayer, stop, stopAll
-mgr.setCamera(&efk.lookAt(eye, at, up), &efk.orthographic(w, h, near, far));
-mgr.update(dt_seconds); // converted to Effekseer's 60 fps frame units
-if (!mgr.exists(h)) {} // ended; instanceCount(h) and totalInstanceCount() count live particles
-```
-
-- **Errors:** `loadEffect` returns `BadEffect` for a blob the runtime cannot read, `InvalidArgument` for an empty
-  one and `OutOfMemory`. `Manager.init` returns `ManagerUnavailable` when the pool cannot be created or the
-  allocator differs from the one a live manager or effect holds.
-- **Dependent files:** models and curves come through `FileLoader.read(context, path)` with the effect's relative
-  path joined to `base_path`; the wrapper copies the bytes, and the loader is only used during `loadEffect`.
-  Effekseer caches them by path. Textures will use the same loader in step 2.
-- **Allocation:** Effekseer allocates internally; this is a documented exception to the zero-allocation rule, scoped
-  to `host.efk`. Only Effekseer's custom-allocator containers and its instance globals use its allocation hooks;
-  reference-counted objects, many `std::vector` and `std::string` uses and SIMD-aligned types still use global
-  `new`, `malloc` and `posix_memalign`. `Options.allocator` routes the hooked part (alignment 16 for plain blocks,
-  32 for aligned ones) through a GabKit allocator. The hooks are process-wide: every live manager and loaded
-  effect must agree on one allocator, and an effect keeps it in force until released, so managers and effects can
-  be destroyed in any order. Effekseer does not check for failure, so the binding panics when the allocator
-  returns null. The tests run on the leak-checking test allocator, which covers only the hooked part. Warm
-  per-frame cost is unmeasured until step 2.
-- **Exceptions:** no C++ exception crosses `gk_efk.h`; the functions are `noexcept`.
-- **Determinism:** each manager has its own random generator, so replays of the same calls match. Effects are
-  presentation: do not feed them into the simulation.
-- **Threads:** one driving thread. The wrapper never starts Effekseer worker threads.
-
-`tests/efk.zig` is the headless smoke test (`zig build test -Deffekseer=true`): it loads Effekseer's own MIT sample effects from
-`tests/data/efk/` (a square and a mesh effect with `Model/Cube.efkmodel`), plays and steps them in exact 30-frame
-increments, checks instance counts and that they end, replays for identical counts, exercises the transform and
-stop calls, the file loader and the allocator contract.
+With the option off, no Effekseer C++ is compiled, libc++ is not linked, `host.efk` is a `@compileError` that fires
+only where it is referenced, `tests/efk.zig`, `tests/efk_render.zig` and `zig build efk-demo` are absent (the step
+fails with a message; use `-Deffekseer=true`), and the drawer holds no Effekseer type: `gpu.Layer.external` is a
+generic callback layer, and a frame without one costs nothing. `src/efk/shaders.zig`, the Effekseer shader artifacts
+and `tests/efk_shaders.zig` need no C++ and stay in the default build and test; the shaders are described under
+[Effekseer shaders](#effekseer-shaders) below.
 
 ## Build and tools
 
@@ -1016,7 +962,10 @@ zig build shot -- <resss02.uib> Forge 1080 2160 forge.png <font-asset-root> --as
 SPIR-V and MSL, and Effekseer's MIT `LICENSE`. They derive from Effekseer 1808 (commit
 `b5700082b49bc5f919610880dafddc90211a9a4e`): its Vulkan GLSL in `Dev/Cpp/EffekseerRendererVulkan/.../Shader`,
 itself generated from the HLSL. `scripts/efk-shaders.py` rewrites only the `set`/`binding` qualifiers to SDL's
-layout and keeps binding indices:
+layout and keeps binding indices, with one change to the sources: the six model vertex shaders declare their instance
+arrays as `[18]`, not Effekseer's `[40]`. SDL's Vulkan backend binds every uniform block with a 4096 byte range, and the
+advanced model block (160 bytes plus 208 per instance) is 8480 bytes at 40 instances but 3904 at 18. The recorder batches
+model draws by the same 18 (`kModelInstances` in `src/efk/renderer.cpp`, asserted to fit at compile time):
 
 | Stage | Uniforms | Samplers | Storage buffers |
 |---|---|---|---|
@@ -1024,14 +973,15 @@ layout and keeps binding indices:
 | fragment | set 3 | set 2 | none |
 | compute | set 2 | set 0 | read-only: set 0 after the samplers; read-write: set 1 |
 
-Effekseer's pixel uniforms sit at binding 1, so `num_uniform_buffers` is 2 and slot 0 stays unpushed. A sampler
+Effekseer's pixel uniforms sit at binding 1, so `num_uniform_buffers` is 2 and slot 0 stays unpushed (the drawing code
+pushes only slot 1; SDL binds an empty block for slot 0). A sampler
 count is the highest binding plus one: bind a dummy texture in every gap. `src/efk/shaders.zig` is generated with
 the sources and lists, per shader, the embedded SPIR-V and MSL, entry points (`main`, MSL `main0`) and the
 `SDL_CreateGPUShader` / `SDL_CreateGPUComputePipeline` counts and thread counts. For MSL, `shaders.sh`
 compiles a variant whose storage buffers move behind the uniform buffers (`[[buffer(U + n)]]`, read-only before
 read-write); the variant is not committed.
 
-`tests/efk_shaders.zig` proves three things. It parses each SPIR-V module's descriptor sets and bindings and each
+`tests/efk_shaders.zig` proves four things. Every vertex shader's uniform blocks, summed from the GLSL declarations, fit 4096 bytes. It parses each SPIR-V module's descriptor sets and bindings and each
 MSL's `[[buffer]]`, `[[texture]]` and `[[sampler]]` indices, and compares them with the table and SDL's rules (MSL
 storage buffers follow the uniforms, read-only before read-write). On the host's Vulkan device it creates all 20
 graphics shader modules and 3 compute pipelines, plus 13 graphics pipelines, one per vertex and fragment pair as

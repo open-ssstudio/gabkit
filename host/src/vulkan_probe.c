@@ -8,6 +8,7 @@ typedef struct GkVulkanCandidate {
     bool conformant;
     bool modern;
     uint32_t max_layers;
+    uint32_t max_compute_threads;
     char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
 } GkVulkanCandidate;
 
@@ -183,6 +184,7 @@ static GkVulkanDevices *probe(PFN_vkGetInstanceProcAddr get_proc)
                     .conformant = true, // SDL assumes conformance when driver properties are unavailable.
                     .modern = p.apiVersion >= VK_API_VERSION_1_1,
                     .max_layers = p.limits.maxImageArrayLayers,
+                    .max_compute_threads = SDL_min(p.limits.maxComputeWorkGroupInvocations, p.limits.maxComputeWorkGroupSize[0]),
                 };
                 SDL_strlcpy(candidate->name, p.deviceName, sizeof(candidate->name));
                 if (candidate->feature_capable) {
@@ -225,6 +227,20 @@ GkVulkanDevices *gk_probe_vulkan(void)
         SDL_SetError("Vulkan instance procedure loader unavailable");
     }
     return result;
+}
+
+// The most threads one compute workgroup may have on the named device (lowest across duplicates). 0 when unknown.
+uint32_t gk_vulkan_compute_limit(const GkVulkanDevices *probe, const char *selected)
+{
+    uint32_t threads = 0;
+    for (size_t i = 0; i < probe->count; ++i) {
+        const GkVulkanCandidate *candidate = &probe->devices[i];
+        if (!candidate->feature_capable || !candidate->conformant || SDL_strcmp(selected, candidate->name) != 0) {
+            continue;
+        }
+        threads = threads == 0 ? candidate->max_compute_threads : SDL_min(threads, candidate->max_compute_threads);
+    }
+    return threads;
 }
 
 bool gk_vulkan_atlas_limit(const GkVulkanDevices *probe, const char *selected, uint32_t *max_layers)

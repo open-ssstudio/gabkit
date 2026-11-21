@@ -106,6 +106,11 @@ def remap(root):
         found = resources(text)
         new, c = sdl_layout(stage, found)
         out = rewrite(text, new)
+        if base in ("model_distortion_vs", "model_lit_vs", "model_unlit_vs", "ad_model_distortion_vs", "ad_model_lit_vs", "ad_model_unlit_vs"):
+            # SDL's Vulkan backend binds uniform blocks with a 4096 byte range; the advanced block needs 160 + 208 bytes per
+            # instance, so 18 instances (Effekseer uses 40). Keep in step with kModelInstances in src/efk/renderer.cpp.
+            assert "[40]" in out
+            out = out.replace("[40]", "[18]")
         out = out.replace("\n", f"\n// Effekseer {SRC}/{path.name} @ {rev}\n// Descriptor sets remapped for SDL GPU by host/scripts/efk-shaders.py\n", 1)
         (OUT / f"{base}.{ext}").write_text(out)
         threads = [int(x) for x in LOCAL.search(text).groups()] if stage == "compute" else [0, 0, 0]

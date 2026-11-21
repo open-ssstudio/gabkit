@@ -259,3 +259,48 @@ test "Effekseer shaders create on the host GPU device" {
         try expectPipeline(device, modules[comptime indexOf(pair[0])].?, modules[comptime indexOf(pair[1])].?, @embedFile("../shaders/effekseer/" ++ pair[0] ++ ".vert"));
     }
 }
+
+/// Upper bound of the bytes in each std140 uniform block of a GLSL source, from its declarations: a mat4 is 64 bytes and
+/// every other member is counted as a whole 16 byte slot, times its array length.
+fn largestUniformBlock(glsl: []const u8) !usize {
+    var largest: usize = 0;
+    var rest = glsl;
+    while (std.mem.indexOf(u8, rest, "std140) uniform ")) |at| {
+        const open = std.mem.indexOfScalarPos(u8, rest, at, '{') orelse return error.BadBlock;
+        const close = std.mem.indexOfScalarPos(u8, rest, open, '}') orelse return error.BadBlock;
+        var bytes: usize = 0;
+        var lines = std.mem.tokenizeScalar(u8, rest[open + 1 .. close], '\n');
+        while (lines.next()) |raw| {
+            var line = std.mem.trim(u8, raw, " \t;");
+            if (std.mem.startsWith(u8, line, "layout(row_major) ")) line = line["layout(row_major) ".len..];
+            if (line.len == 0) continue;
+            var words = std.mem.tokenizeScalar(u8, line, ' ');
+            const kind = words.next().?;
+            const name = words.next() orelse return error.BadBlock;
+            var count: usize = 1;
+            if (std.mem.indexOfScalar(u8, name, '[')) |bracket| {
+                count = try std.fmt.parseInt(usize, name[bracket + 1 .. std.mem.indexOfScalar(u8, name, ']').?], 10);
+            }
+            bytes += count * (if (std.mem.eql(u8, kind, "mat4")) @as(usize, 64) else 16);
+        }
+        largest = @max(largest, bytes);
+        rest = rest[close..];
+    }
+    return largest;
+}
+
+test "every Effekseer uniform block fits the 4096 byte range SDL's Vulkan backend binds" {
+    // Effekseer's own model shaders index 40 instances, which makes the advanced block 8480 bytes. The sources here use 18.
+    var checked: usize = 0;
+    inline for (efk.all) |shader| {
+        if (comptime std.mem.endsWith(u8, shader.name, "_vs")) {
+            const bytes = try largestUniformBlock(@embedFile("../shaders/effekseer/" ++ shader.name ++ ".vert"));
+            errdefer std.debug.print("{s}: a {d} byte uniform block\n", .{ shader.name, bytes });
+            try std.testing.expect(bytes <= 4096);
+            checked += 1;
+        }
+    }
+    try std.testing.expect(checked >= 12);
+    // The advanced model block is the tight one: its instance arrays must be the length the recorder batches by.
+    try std.testing.expect(try largestUniformBlock(@embedFile("../shaders/effekseer/ad_model_lit_vs.vert")) > 3500);
+}

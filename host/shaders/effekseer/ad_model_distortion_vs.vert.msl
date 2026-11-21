@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 03a930c063782a62b00ef60dd74cf76e7318e9bf788c2b2ccf1a97c1cab2812c
+// GabKit source SHA-256: 1d8d9550b2c8026b733aba5c3b0ac198106fec6396432617eca8acbe4123fd4c
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -49,18 +49,18 @@ struct VS_Input
 struct VS_ConstantBuffer
 {
     float4x4 mCameraProj;
-    float4x4 mModel_Inst[40];
-    float4 fUV[40];
-    float4 fAlphaUV[40];
-    float4 fUVDistortionUV[40];
-    float4 fBlendUV[40];
-    float4 fBlendAlphaUV[40];
-    float4 fBlendUVDistortionUV[40];
+    float4x4 mModel_Inst[18];
+    float4 fUV[18];
+    float4 fAlphaUV[18];
+    float4 fUVDistortionUV[18];
+    float4 fBlendUV[18];
+    float4 fBlendAlphaUV[18];
+    float4 fBlendUVDistortionUV[18];
     float4 flipbookParameter1;
     float4 flipbookParameter2;
-    float4 fFlipbookIndexAndNextRate[40];
-    float4 fModelAlphaThreshold[40];
-    float4 fModelColor[40];
+    float4 fFlipbookIndexAndNextRate[18];
+    float4 fModelAlphaThreshold[18];
+    float4 fModelColor[18];
     float4 fLightDirection;
     float4 fLightColor;
     float4 fLightAmbient;

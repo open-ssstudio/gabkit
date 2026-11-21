@@ -1,8 +1,58 @@
 //! Effects (particles, VFX) on the vendored Effekseer runtime, through the C wrapper in `gk_efk.h`.
-//! Step 1: manager only (load, play, transform, update, counts). Drawing is step 2.
+//! The manager (load, play, transform, update, counts) works headless. With `Options.drawer` it also draws:
+//! `prepare` records and uploads, `draw` replays one layer inside a render pass.
 //! See docs/host.md "Effects (Effekseer)".
 const std = @import("std");
+const builtin = @import("builtin");
+const host = @import("../../root.zig");
+const sdl = host.sdl;
 const c = @import("efk_c");
+/// The SDL GPU half; public for the tests.
+pub const render = @import("render.zig");
+
+pub const RenderStats = render.Stats;
+/// The key of a draw's pipeline on a target format; exposed so tests can check that no two pipelines share one.
+pub const pipelineKey = render.pipelineKey;
+
+/// Dev hot reload helper (desktop only): see `Watch.poll` and `Manager.reloadEffect`.
+pub const Watch = if (builtin.abi.isAndroid() or builtin.os.tag == .ios) void else @import("watch.zig").Watch;
+
+/// Features of an effect's rendered nodes that are not drawn. See `Effect.unsupported`.
+pub const Unsupported = packed struct(u32) {
+    /// Back distortion and refraction need a copy of the target behind the effect.
+    distortion: bool = false,
+    /// Custom node materials (.efkmat files).
+    material: bool = false,
+    /// Depth fade: there is no depth buffer, so the particles do not fade.
+    soft_particles: bool = false,
+    /// GPU particle nodes, in a manager that does not run them (no drawer, `Options.gpu_particles` off or a device without
+    /// compute workgroups of 256 threads).
+    gpu_particles: bool = false,
+    /// The effect has sounds; the host plays none.
+    sound: bool = false,
+    _: u27 = 0,
+
+    pub fn any(self: Unsupported) bool {
+        return @as(u32, @bitCast(self)) != 0;
+    }
+
+    /// Writes the names of the set features, comma separated.
+    pub fn format(self: Unsupported, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        var first = true;
+        for ([_]struct { bool, []const u8 }{
+            .{ self.distortion, "distortion" },
+            .{ self.material, "material" },
+            .{ self.soft_particles, "soft_particles" },
+            .{ self.gpu_particles, "gpu_particles" },
+            .{ self.sound, "sound" },
+        }) |feature| {
+            if (!feature[0]) continue;
+            if (!first) try w.writeAll(", ");
+            try w.writeAll(feature[1]);
+            first = false;
+        }
+    }
+};
 
 pub const Error = error{
     InvalidArgument,
@@ -11,7 +61,10 @@ pub const Error = error{
     BadEffect,
     /// The instance pool could not be created, or another manager already installed a different allocator.
     ManagerUnavailable,
-    NotImplemented,
+    /// An unexpected exception inside Effekseer or the recorder.
+    Internal,
+    /// `prepare`, `draw` and `warm` need `Options.drawer`.
+    NoRenderer,
 };
 
 /// A playing effect. Stale handles are harmless: `Manager.exists` is false and the setters do nothing.
@@ -35,6 +88,16 @@ pub const Options = struct {
     /// on one (or none). Effekseer does not check for failure, so running out of memory panics. Only called from
     /// the thread that drives the manager.
     allocator: ?std.mem.Allocator = null,
+    /// Enables drawing and effect textures. The drawer provides the device and the allocator for the renderer's own
+    /// state. It must not move and must outlive the manager and every effect loaded from it (their textures are
+    /// GPU resources). Effects are released with `Effect.release` before the drawer goes away.
+    drawer: ?*host.gpu.Drawer = null,
+    /// Run GPU particle nodes. They need compute shaders with 256 threads per workgroup; a device that cannot (see
+    /// `Manager.gpuParticlesSupported`) skips those nodes, and setting this to false does the same.
+    gpu_particles: bool = true,
+    /// Particles the GPU particle pool holds, shared by every playing effect (trails get four times as many slots). A
+    /// pool of this size costs about 100 bytes of GPU memory per particle.
+    gpu_particle_capacity: u32 = 64 * 1024,
 };
 
 pub const LoadOptions = struct {
@@ -47,6 +110,24 @@ pub const LoadOptions = struct {
 
 pub const Effect = struct {
     ptr: *c.gk_efk_effect,
+
+    /// What this effect uses that is not drawn, found when it loaded (or last reloaded). Distortion, custom materials,
+    /// GPU particles and soft particles are skipped or approximated at draw time; this tells you before you play it.
+    pub fn unsupported(self: Effect) Unsupported {
+        return @bitCast(c.gk_efk_effect_unsupported(self.ptr));
+    }
+
+    /// The effect file's format version. Effekseer applies `LoadOptions.magnification` to a node's parameters only from
+    /// version 8 (a few, like a model's size, follow it earlier); for older files scale the playing instance with
+    /// `Manager.setScale` or re-export the effect from a current editor.
+    pub fn version(self: Effect) i32 {
+        return c.gk_efk_effect_version(self.ptr);
+    }
+
+    /// The name stored in the effect file, possibly empty. Valid until the effect is reloaded or released.
+    pub fn name(self: Effect) []const u8 {
+        return std.mem.span(c.gk_efk_effect_name(self.ptr));
+    }
 
     /// Valid before or after `Manager.deinit`; an unreleased effect keeps the allocator in force.
     pub fn release(self: Effect) void {
@@ -86,8 +167,30 @@ fn readTrampoline(user: ?*anyopaque, path: [*c]const u8, data: [*c]?*const anyop
     return true;
 }
 
+fn textureCreate(user: ?*anyopaque, data: ?*const anyopaque, size: usize, mipmaps: bool, width: [*c]i32, height: [*c]i32) callconv(.c) ?*anyopaque {
+    const state: *render.State = @ptrCast(@alignCast(user.?));
+    const bytes = @as([*]const u8, @ptrCast(data.?))[0..size];
+    const texture = state.drawer.loadImage(bytes, .{ .mips = mipmaps }) catch |err| {
+        sdl.SDL_Log("Effekseer: texture not loaded: %s", @errorName(err).ptr);
+        return null;
+    };
+    width.* = @intCast(texture.width);
+    height.* = @intCast(texture.height);
+    return texture.handle;
+}
+
+fn textureDestroy(user: ?*anyopaque, texture: ?*anyopaque) callconv(.c) void {
+    sdl.SDL_ReleaseGPUTexture(@ptrCast(user.?), @ptrCast(texture.?));
+}
+
+fn logMessage(_: ?*anyopaque, message: [*c]const u8) callconv(.c) void {
+    sdl.SDL_Log("%s", message);
+}
+
 pub const Manager = struct {
     ptr: *c.gk_efk_manager,
+    /// Null without `Options.drawer`.
+    state: ?*render.State = null,
 
     pub fn init(options: Options) Error!Manager {
         if (options.max_instances == 0) return error.InvalidArgument;
@@ -96,23 +199,40 @@ pub const Manager = struct {
         else
             options.allocator == null;
         if (allocator_refs > 0 and !same) return error.ManagerUnavailable;
+        const state: ?*render.State = if (options.drawer) |drawer| render.State.create(drawer, options.gpu_particles) catch return error.ManagerUnavailable else null;
+        errdefer if (state) |s| s.destroy();
         const first = allocator_refs == 0;
         if (first) hook_allocator = options.allocator;
+        var gpu: c.gk_efk_gpu = undefined;
+        if (state) |s| gpu = .{
+            .texture_create = textureCreate,
+            .create_user = s,
+            .texture_destroy = textureDestroy,
+            .destroy_user = s.device,
+            .log = logMessage,
+            .log_user = null,
+            .gpu_particles = s.gpu_particles,
+            .particle_capacity = options.gpu_particle_capacity,
+        };
         const c_options: c.gk_efk_options = .{
             .max_instances = options.max_instances,
             .allocator = if (options.allocator != null) &c_allocator else null,
+            .gpu = if (state != null) &gpu else null,
         };
         const ptr = c.gk_efk_manager_create(&c_options) orelse {
             if (first) hook_allocator = null;
             return error.ManagerUnavailable;
         };
         allocator_refs += 1;
-        return .{ .ptr = ptr };
+        if (state) |s| s.manager = ptr;
+        return .{ .ptr = ptr, .state = state };
     }
 
-    /// Effects loaded from this manager may be released before or after it.
+    /// Without `Options.drawer`, effects loaded from this manager may be released before or after it. With one, release
+    /// them first.
     pub fn deinit(self: Manager) void {
         c.gk_efk_manager_destroy(self.ptr);
+        if (self.state) |s| s.destroy();
         dropAllocatorRef();
     }
 
@@ -131,7 +251,23 @@ pub const Manager = struct {
         );
         try check(status);
         allocator_refs += 1;
-        return .{ .ptr = out.? };
+        const effect: Effect = .{ .ptr = out.? };
+        if (options.magnification != 1 and effect.version() < 8)
+            sdl.SDL_Log("Effekseer: effect '%s' is format version %d, where the load magnification only scales some parameters; use Manager.setScale or re-export it", @as([*:0]const u8, c.gk_efk_effect_name(effect.ptr)), effect.version());
+        if (builtin.mode == .debug and effect.unsupported().any())
+            sdl.SDL_Log("Effekseer: effect '%s' uses features that are not drawn: %s", @as([*:0]const u8, c.gk_efk_effect_name(effect.ptr)), unsupportedText(effect).ptr);
+        return effect;
+    }
+
+    /// Hot reload for development: replaces the effect's data in place. Playing instances are rebuilt from the new data
+    /// and fast-forwarded to the frame they had reached, so handles stay valid and the effect keeps running from where
+    /// it was (it does not restart). Textures, models and curves are read again through `loader`; the old ones are
+    /// released. Bad data returns `BadEffect` and leaves the old effect as it was. Call it between `update` and
+    /// `prepare`, from the thread that drives the manager. Not for shipping builds: it allocates.
+    pub fn reloadEffect(self: Manager, effect: Effect, bytes: []const u8, loader: ?FileLoader) Error!void {
+        var c_loader: c.gk_efk_file_loader = undefined;
+        if (loader) |*l| c_loader = .{ .user = @constCast(l), .read = readTrampoline };
+        try check(c.gk_efk_effect_reload(self.ptr, effect.ptr, bytes.ptr, bytes.len, if (loader != null) &c_loader else null));
     }
 
     /// Starts an effect. A full instance pool still returns a valid handle that spawns nothing.
@@ -178,7 +314,8 @@ pub const Manager = struct {
         c.gk_efk_set_layer(self.ptr, @intFromEnum(handle), layer);
     }
 
-    /// Matrices in Effekseer's layout; build them with `orthographic` and `lookAt`.
+    /// Matrices in Effekseer's layout; build them with `orthographic` and `lookAt`. Culling treats the view as right-handed
+    /// (as `lookAt` makes it) and takes the winding from the sign of view times projection; see docs/effects.md.
     pub fn setCamera(self: Manager, view: *const [16]f32, projection: *const [16]f32) void {
         c.gk_efk_set_camera(self.ptr, view, projection);
     }
@@ -197,19 +334,174 @@ pub const Manager = struct {
         return @intCast(@max(0, c.gk_efk_total_instance_count(self.ptr)));
     }
 
-    /// Step 2.
-    pub fn compute(self: Manager) Error!void {
-        try check(c.gk_efk_compute(self.ptr));
+    /// Hidden effects keep playing but are not drawn.
+    pub fn setShown(self: Manager, handle: Handle, shown: bool) void {
+        c.gk_efk_set_shown(self.ptr, @intFromEnum(handle), shown);
     }
 
-    /// Step 2.
-    pub fn prepare(self: Manager) Error!void {
-        try check(c.gk_efk_prepare(self.ptr));
+    /// Light for the lit shaders: `direction` points toward the light, colours are 0xRRGGBBAA.
+    pub fn setLight(self: Manager, direction: [3]f32, color: u32, ambient: u32) void {
+        c.gk_efk_set_light(self.ptr, &direction, color, ambient);
     }
 
-    /// Step 2.
-    pub fn draw(self: Manager, layer: i32) Error!void {
-        try check(c.gk_efk_draw(self.ptr, layer));
+    /// An orthographic camera in the pixel space of the target: world x and y are pixels, y down, with `x`, `y` at the
+    /// top left corner of a `width` by `height` target like the drawer's sprite layers. An effect played at a sprite's
+    /// position therefore draws there. Effekseer's +y points down the screen with it: flip an effect with
+    /// `setScale(handle, 1, -1, 1)` if it was authored y-up and must look upright. Depth runs over z in -499 to 500.
+    pub fn setPixelCamera(self: Manager, width: f32, height: f32, x: f32, y: f32) void {
+        const center = [3]f32{ x + width / 2, y + height / 2, 0 };
+        const view = lookAt(.{ center[0], center[1], -500 }, center, .{ 0, -1, 0 });
+        // Effekseer's Vulkan shaders negate clip y, so the height is negative to land upright.
+        const projection = orthographic(width, -height, 1, 1000);
+        self.setCamera(&view, &projection);
+    }
+
+    /// Whether GPU particle nodes run: the manager has a drawer, `Options.gpu_particles` is set and the device allows
+    /// compute workgroups of 256 threads. Otherwise those nodes are skipped and `Effect.unsupported` reports them.
+    pub fn gpuParticlesSupported(self: Manager) bool {
+        return if (self.state) |s| s.gpu_particles else false;
+    }
+
+    /// Alive GPU particle emitters, and the particles they hold (Effekseer's estimate from emitter time, not a readback).
+    pub fn gpuParticles(self: Manager) struct { emitters: u32, particles: u32 } {
+        return .{ .emitters = c.gk_efk_gpu_emitters(self.ptr), .particles = @intCast(@max(0, c.gk_efk_gpu_particles(self.ptr))) };
+    }
+
+    /// Runs the compute step of GPU particle emitters for every `update` since the last call, in compute passes on `cmd`:
+    /// clear new emitters, spawn, update. Call it outside any render pass, before `prepare`; the drawer does for a frame's
+    /// effects layers. Does nothing when GPU particles are unsupported or nothing was updated. It runs at most the last
+    /// four updates' steps: a host that skips frames drops older ones and its particles lag, rather than simulating an
+    /// unbounded burst. The steps are consumed when recorded, so if this or the submit then fails they are not retried.
+    pub fn compute(self: Manager, cmd: *sdl.SDL_GPUCommandBuffer) !void {
+        const state = self.state orelse return error.NoRenderer;
+        if (!state.gpu_particles) return;
+        var frame: c.gk_efk_compute_frame = undefined;
+        try check(c.gk_efk_record_compute(self.ptr, &frame));
+        try state.runCompute(self.ptr, cmd, &frame);
+    }
+
+    /// Colour format of the render pass `draw` records into; the drawer sets it for its own passes. The default is the
+    /// RGBA8 offscreen format.
+    pub fn setTargetFormat(self: Manager, format: sdl.SDL_GPUTextureFormat) void {
+        if (self.state) |s| s.format = format;
+    }
+
+    /// Runs Effekseer's draw once per layer in `layer_mask` (bit n selects effects set to layer n) with the current
+    /// camera and records the result, then uploads the vertices in a copy pass on `cmd`. Call it outside any render
+    /// pass of `cmd`, after `update` and `setCamera`. The drawer calls it for a frame's effects layers.
+    pub fn prepare(self: Manager, cmd: *sdl.SDL_GPUCommandBuffer, layer_mask: u32) !void {
+        const state = self.state orelse return error.NoRenderer;
+        var frame: c.gk_efk_frame = undefined;
+        try check(c.gk_efk_record(self.ptr, layer_mask, c.GK_EFK_INVALID_HANDLE, &frame));
+        try state.upload(self.ptr, cmd, &frame, true);
+    }
+
+    /// Replays one layer of the last `prepare` inside `pass` (a render pass of `cmd`) and returns the number
+    /// of draws. The pass must target `setTargetFormat`'s format. It binds its own pipelines, buffers, uniforms and
+    /// samplers and leaves them bound: rebind what you need afterwards.
+    pub fn draw(self: Manager, cmd: *sdl.SDL_GPUCommandBuffer, pass: *sdl.SDL_GPURenderPass, layer: u5) !u32 {
+        const state = self.state orelse return error.NoRenderer;
+        return state.draw(cmd, pass, layer);
+    }
+
+    /// The `gpu.Layer.external` payload that draws this manager's effects set to Effekseer layer `layer` (0..31, see
+    /// `setLayer`) where it sits in a drawer frame: the drawer runs `compute` and `prepare` once per manager before the
+    /// frame's first pass, with every layer the manager has in the frame, and `draw` in place. Set the manager's camera
+    /// for the target first, for example with `setPixelCamera`. Fails with `NoRenderer` when the manager has no drawer.
+    pub fn externalLayer(self: Manager, layer: u5) error{NoRenderer}!host.gpu.ExternalLayer {
+        const state = self.state orelse return error.NoRenderer;
+        return .{ .owner = state, .layer = layer, .vtable = &external_vtable };
+    }
+
+    const external_vtable: host.gpu.ExternalLayer.VTable = .{ .prepare = externalPrepare, .finish = externalFinish, .draw = externalDraw };
+
+    fn externalPrepare(owner: *anyopaque, cmd: *sdl.SDL_GPUCommandBuffer, layer_mask: u32) anyerror!void {
+        const state: *render.State = @ptrCast(@alignCast(owner));
+        const manager: Manager = .{ .ptr = state.manager.?, .state = state };
+        try manager.compute(cmd);
+        try manager.prepare(cmd, layer_mask);
+    }
+
+    fn externalFinish(owner: *anyopaque, submitted: bool) void {
+        const state: *render.State = @ptrCast(@alignCast(owner));
+        if (submitted) state.fresh.clearRetainingCapacity() else state.discardUploads();
+    }
+
+    /// For code that calls `compute` and `prepare` itself instead of using `gpu.Layer.external` (which the drawer does for
+    /// you): tell the manager whether the command buffer they recorded into was submitted. When it was cancelled instead,
+    /// the buffers and textures they created hold no data, and passing false makes the next `prepare` upload them again.
+    /// Call it once per command buffer, after the submit or cancel; skipping it only grows a list of ids.
+    pub fn finish(self: Manager, submitted: bool) void {
+        if (self.state) |state| externalFinish(state, submitted);
+    }
+
+    fn externalDraw(owner: *anyopaque, cmd: *sdl.SDL_GPUCommandBuffer, pass: *sdl.SDL_GPURenderPass, layer: u5, target_format: sdl.SDL_GPUTextureFormat) anyerror!u32 {
+        const state: *render.State = @ptrCast(@alignCast(owner));
+        state.format = target_format;
+        return state.draw(cmd, pass, layer);
+    }
+
+    pub const WarmOptions = struct {
+        /// Effekseer frames (1/60 s) to step through each effect.
+        frames: u32 = 90,
+        /// Target format to create pipelines for. Null keeps `setTargetFormat`'s.
+        format: ?sdl.SDL_GPUTextureFormat = null,
+    };
+
+    /// Creates the pipelines and model buffers `effects` need by playing each one aside and stepping it through its
+    /// first `frames`, so the first real draw does not hitch. Other playing effects are not advanced or drawn.
+    /// Effects that start drawing something new after `frames` still create a pipeline on first use. Set the camera
+    /// (`setPixelCamera`, `setCamera`) and the target format first: a pipeline's front-face winding follows the camera, so
+    /// warming under another camera leaves the real draws to create theirs.
+    pub fn warm(self: Manager, effects: []const Effect, options: WarmOptions) !void {
+        const state = self.state orelse return error.NoRenderer;
+        if (options.format) |format| state.format = format;
+        state.fresh.clearRetainingCapacity();
+        const cmd = sdl.SDL_AcquireGPUCommandBuffer(state.device) orelse return error.GpuCommand;
+        var submitted = false;
+        errdefer if (!submitted) {
+            state.discardUploads();
+            _ = sdl.SDL_CancelGPUCommandBuffer(cmd);
+        };
+        for (effects) |effect| {
+            try self.warmGpuParticles(state, effect);
+            const handle = self.play(effect, 0, 0, 0);
+            defer {
+                self.setShown(handle, false);
+                self.stop(handle);
+            }
+            for (0..options.frames) |_| {
+                c.gk_efk_update_handle(self.ptr, @intFromEnum(handle), 1);
+                var frame: c.gk_efk_frame = undefined;
+                try check(c.gk_efk_record(self.ptr, 0xffff_ffff, @intFromEnum(handle), &frame));
+                try state.upload(self.ptr, cmd, &frame, false);
+            }
+        }
+        submitted = true;
+        if (!sdl.SDL_SubmitGPUCommandBuffer(cmd)) {
+            state.discardUploads();
+            return error.GpuSubmit;
+        }
+        state.fresh.clearRetainingCapacity();
+    }
+
+    /// GPU particle render pipelines the effects will need (their blend types), made by `warm` too.
+    fn warmGpuParticles(self: Manager, state: *render.State, effect: Effect) !void {
+        if (!state.gpu_particles) return;
+        const blends = c.gk_efk_effect_gpu_blends(effect.ptr);
+        for (0..8) |blend| {
+            if (blends & (@as(u32, 1) << @intCast(blend)) == 0) continue;
+            var probe = std.mem.zeroes(c.gk_efk_draw);
+            probe.shader = c.GK_EFK_SHADER_GPU_PARTICLES;
+            probe.blend = @intCast(blend);
+            probe.cull = 2;
+            _ = try state.pipeline(&probe);
+        }
+        _ = self;
+    }
+
+    pub fn stats(self: Manager) RenderStats {
+        return if (self.state) |s| s.stats else .{};
     }
 };
 
@@ -225,13 +517,22 @@ pub fn lookAt(eye: [3]f32, at: [3]f32, up: [3]f32) [16]f32 {
     return out;
 }
 
+var unsupported_text: [96:0]u8 = undefined;
+
+fn unsupportedText(effect: Effect) [:0]const u8 {
+    const text = std.fmt.bufPrint(unsupported_text[0 .. unsupported_text.len - 1], "{f}", .{effect.unsupported()}) catch return "many";
+    unsupported_text[text.len] = 0;
+    return unsupported_text[0..text.len :0];
+}
+
 fn check(status: c.gk_efk_status) Error!void {
     return switch (status) {
         c.GK_EFK_OK => {},
         c.GK_EFK_INVALID_ARGUMENT => error.InvalidArgument,
         c.GK_EFK_OUT_OF_MEMORY => error.OutOfMemory,
         c.GK_EFK_BAD_EFFECT => error.BadEffect,
-        c.GK_EFK_NOT_IMPLEMENTED => error.NotImplemented,
+        c.GK_EFK_NO_RENDERER => error.NoRenderer,
+        c.GK_EFK_INTERNAL => error.Internal,
         else => unreachable,
     };
 }

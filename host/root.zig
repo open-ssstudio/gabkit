@@ -41,7 +41,10 @@ test {
     _ = @import("src/gpu/batch.zig");
     _ = @import("tests/drawer.zig");
     _ = @import("tests/assets.zig");
-    if (@import("host_options").effekseer) _ = @import("tests/efk.zig");
+    if (@import("host_options").effekseer) {
+        _ = @import("tests/efk.zig");
+        _ = @import("tests/efk_render.zig");
+    }
     _ = @import("tests/particles.zig");
     _ = @import("tests/efk_shaders.zig");
 }

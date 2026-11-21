@@ -1,6 +1,8 @@
 #include "gk_efk.h"
+#include "renderer.h"
 
 #include <Effekseer.h>
+#include <Effekseer/Effekseer.EffectNode.h>
 
 #include <algorithm>
 #include <cassert>
@@ -160,7 +162,7 @@ public:
     FileWriterRef OpenWrite(const char16_t*) override { return nullptr; }
 };
 
-// Parses the model on the CPU only; GPU buffers are the renderer's job (step 2).
+// Parses the model on the CPU only; GPU buffers are the renderer's job.
 class CallbackModelLoader final : public ModelLoader {
 public:
     explicit CallbackModelLoader(RefPtr<CallbackFile> file) : file_(std::move(file)) {}
@@ -175,17 +177,90 @@ private:
     RefPtr<CallbackFile> file_;
 };
 
+// Reads the image through the effect's file loader and hands it to the host to decode and upload.
+class CallbackTextureLoader final : public TextureLoader {
+public:
+    CallbackTextureLoader(RefPtr<CallbackFile> file, const gk_efk_gpu& gpu) : file_(std::move(file)), gpu_(gpu) {}
+    TextureRef Load(const char16_t* path, TextureType) override {
+        std::vector<uint8_t> bytes;
+        if (gpu_.texture_create == nullptr || !file_->read(path, bytes)) return nullptr;
+        const bool mipmaps = TextureLoaderHelper::GetIsMipmapEnabled(path);
+        int32_t width = 0, height = 0;
+        void* handle = gpu_.texture_create(gpu_.create_user, bytes.data(), bytes.size(), mipmaps, &width, &height);
+        if (handle == nullptr) return nullptr;
+        auto backend = MakeRefPtr<gk_efk::Texture>(GK_EFK_TEXTURE_IMAGE, gpu_, handle, width, height, mipmaps);
+        auto texture = MakeRefPtr<Texture>();
+        texture->SetBackend(backend);
+        return texture;
+    }
+    void Unload(TextureRef) override {} // the host texture goes with the last reference
+
+private:
+    RefPtr<CallbackFile> file_;
+    gk_efk_gpu gpu_;
+};
+
+// GPU particle nodes only keep their parameters when a factory exists. This one lets the feature check see them; the
+// emitters never run because no GPU particle system is installed.
+class StubGpuResource final : public GpuParticles::Resource {
+public:
+    explicit StubGpuResource(const GpuParticles::ParamSet& params) : params_(params) {}
+    const GpuParticles::ParamSet& GetParamSet() const override { return params_; }
+
+private:
+    GpuParticles::ParamSet params_;
+};
+
+class StubGpuFactory final : public GpuParticleFactory {
+public:
+    GpuParticles::ResourceRef CreateResource(const GpuParticles::ParamSet& params, const Effect*) override {
+        return MakeRefPtr<StubGpuResource>(params);
+    }
+};
+
+// `gpu_particles`: the manager can run GPU particle nodes, so they are not reported.
+uint32_t find_unsupported(Effect* effect, bool gpu_particles) {
+    uint32_t flags = 0;
+    auto* root = static_cast<EffectNodeImplemented*>(effect->GetRoot());
+    if (root != nullptr) {
+        root->Traverse([&](EffectNodeImplemented* node) {
+            if (!node->IsRendered) return true;
+            const auto type = node->GetType();
+            if (type == EffectNodeType::Sprite || type == EffectNodeType::Ribbon || type == EffectNodeType::Ring ||
+                type == EffectNodeType::Model || type == EffectNodeType::Track) {
+                const auto basic = node->GetBasicRenderParameter();
+                if (basic.MaterialType == RendererMaterialType::BackDistortion || basic.Distortion) flags |= GK_EFK_UNSUPPORTED_DISTORTION;
+                if (basic.MaterialType == RendererMaterialType::File) flags |= GK_EFK_UNSUPPORTED_MATERIAL;
+                if (basic.SoftParticleDistanceFar != 0.0f || basic.SoftParticleDistanceNear != 0.0f || basic.SoftParticleDistanceNearOffset != 0.0f)
+                    flags |= GK_EFK_UNSUPPORTED_SOFT_PARTICLES;
+            }
+            if (node->GpuParticlesResource != nullptr && !gpu_particles) flags |= GK_EFK_UNSUPPORTED_GPU_PARTICLES;
+            return true;
+        });
+    }
+    if (effect->GetWaveCount() > 0) flags |= GK_EFK_UNSUPPORTED_SOUND;
+    return flags;
+}
+
 } // namespace
 
 struct gk_efk_manager {
     ManagerRef manager;
     RefPtr<CallbackFile> file;
+    gk_efk::Renderer* renderer = nullptr;
+    bool gpu_particles = false;
+    // Updates since the last gk_efk_record_compute, each one a compute step to run. Capped at 4: a host that does not
+    // call compute every frame (a stalled or skipped frame) drops the older steps and its particles lag, rather than
+    // simulating an unbounded burst in one frame.
+    int compute_pending = 0;
     Matrix44 view;
     Matrix44 projection;
 };
 
 struct gk_efk_effect {
     EffectRef effect;
+    uint32_t unsupported = 0;
+    std::string name;
     // Identity only, for the play assert: the manager may be gone, so never dereference it.
     const gk_efk_manager* owner;
 };
@@ -205,6 +280,13 @@ gk_efk_manager* gk_efk_manager_create(const gk_efk_options* options) GK_EFK_NOEX
         m->file = MakeRefPtr<CallbackFile>();
         m->manager->SetModelLoader(MakeRefPtr<CallbackModelLoader>(m->file));
         m->manager->SetCurveLoader(MakeRefPtr<CurveLoader>(m->file));
+        m->manager->GetSetting()->SetGpuParticleFactory(MakeRefPtr<StubGpuFactory>());
+        if (options->gpu != nullptr) {
+            m->renderer = gk_efk::renderer_create(m->manager.Get(), *options->gpu);
+            if (m->renderer == nullptr) throw std::bad_alloc();
+            m->manager->SetTextureLoader(MakeRefPtr<CallbackTextureLoader>(m->file, *options->gpu));
+            m->gpu_particles = gk_efk::renderer_has_gpu_particles(m->renderer);
+        }
         // A per-manager generator keeps effect playback reproducible and independent of the C library's rand().
         m->manager->SetRandFunc([state = uint32_t{0x9E3779B9u}]() mutable {
             state ^= state << 13;
@@ -215,6 +297,7 @@ gk_efk_manager* gk_efk_manager_create(const gk_efk_options* options) GK_EFK_NOEX
         m->view.Indentity();
         m->projection.Indentity();
     } catch (...) { // nothing may cross extern "C"
+        if (m != nullptr) gk_efk::renderer_destroy(m->renderer);
         delete m;
         m = nullptr;
     }
@@ -229,6 +312,9 @@ gk_efk_manager* gk_efk_manager_create(const gk_efk_options* options) GK_EFK_NOEX
 void gk_efk_manager_destroy(gk_efk_manager* m) GK_EFK_NOEXCEPT {
     if (m == nullptr) return;
     m->manager->StopAllEffects();
+    // The sub-renderers hold raw pointers to the renderer: drop the manager first.
+    m->manager.Reset();
+    gk_efk::renderer_destroy(m->renderer);
     delete m;
     release_allocator();
 }
@@ -246,7 +332,9 @@ gk_efk_status gk_efk_effect_load(gk_efk_manager* m, const void* data, size_t siz
                                           base_path != nullptr ? base.c_str() : nullptr);
         m->file->current = nullptr;
         if (effect == nullptr) return GK_EFK_BAD_EFFECT;
-        e = new gk_efk_effect{std::move(effect), m};
+        e = new gk_efk_effect{std::move(effect), 0, {}, m};
+        e->unsupported = find_unsupported(e->effect.Get(), m->gpu_particles);
+        e->name = to_utf8(e->effect->GetName());
     } catch (const std::bad_alloc&) {
         m->file->current = nullptr;
         return GK_EFK_OUT_OF_MEMORY;
@@ -258,6 +346,33 @@ gk_efk_status gk_efk_effect_load(gk_efk_manager* m, const void* data, size_t siz
     *out = e;
     return GK_EFK_OK;
 }
+
+gk_efk_status gk_efk_effect_reload(gk_efk_manager* m, gk_efk_effect* e, const void* data, size_t size,
+                                   const gk_efk_file_loader* loader) GK_EFK_NOEXCEPT {
+    if (m == nullptr || e == nullptr || data == nullptr || size == 0 || size > INT32_MAX) return GK_EFK_INVALID_ARGUMENT;
+    try {
+        // Parse once without dependent files so a half-written or broken blob cannot wipe the live effect.
+        m->file->current = nullptr;
+        if (Effect::Create(m->manager, data, static_cast<int32_t>(size)) == nullptr) return GK_EFK_BAD_EFFECT;
+        m->file->current = loader;
+        ManagerRef managers[1] = {m->manager};
+        const bool ok = e->effect->Reload(managers, 1, data, static_cast<int32_t>(size));
+        m->file->current = nullptr;
+        if (!ok) return GK_EFK_BAD_EFFECT;
+        e->unsupported = find_unsupported(e->effect.Get(), m->gpu_particles);
+        e->name = to_utf8(e->effect->GetName());
+        return GK_EFK_OK;
+    } catch (const std::bad_alloc&) {
+        m->file->current = nullptr;
+        return GK_EFK_OUT_OF_MEMORY;
+    } catch (...) {
+        m->file->current = nullptr;
+        return GK_EFK_BAD_EFFECT;
+    }
+}
+
+uint32_t gk_efk_effect_unsupported(const gk_efk_effect* e) GK_EFK_NOEXCEPT { return e->unsupported; }
+const char* gk_efk_effect_name(const gk_efk_effect* e) GK_EFK_NOEXCEPT { return e->name.c_str(); }
 
 void gk_efk_effect_release(gk_efk_effect* e) GK_EFK_NOEXCEPT {
     if (e == nullptr) return;
@@ -291,6 +406,7 @@ void gk_efk_set_scale(gk_efk_manager* m, gk_efk_handle h, float x, float y, floa
 void gk_efk_set_speed(gk_efk_manager* m, gk_efk_handle h, float speed) GK_EFK_NOEXCEPT { m->manager->SetSpeed(h, speed); }
 void gk_efk_set_paused(gk_efk_manager* m, gk_efk_handle h, bool paused) GK_EFK_NOEXCEPT { m->manager->SetPaused(h, paused); }
 void gk_efk_set_layer(gk_efk_manager* m, gk_efk_handle h, int32_t layer) GK_EFK_NOEXCEPT { m->manager->SetLayer(h, layer); }
+void gk_efk_set_shown(gk_efk_manager* m, gk_efk_handle h, bool shown) GK_EFK_NOEXCEPT { m->manager->SetShown(h, shown); }
 
 void gk_efk_set_camera(gk_efk_manager* m, const float view[16], const float projection[16]) GK_EFK_NOEXCEPT {
     std::memcpy(m->view.Values, view, sizeof(m->view.Values));
@@ -311,13 +427,73 @@ void gk_efk_matrix_look_at_rh(const float eye[3], const float at[3], const float
 
 void gk_efk_update(gk_efk_manager* m, float delta_seconds) GK_EFK_NOEXCEPT {
     m->manager->Update(static_cast<float>(static_cast<double>(delta_seconds) * 60.0));
+    if (m->gpu_particles && m->compute_pending < 4) ++m->compute_pending;
 }
 
 int32_t gk_efk_instance_count(gk_efk_manager* m, gk_efk_handle h) GK_EFK_NOEXCEPT { return m->manager->GetInstanceCount(h); }
 int32_t gk_efk_total_instance_count(gk_efk_manager* m) GK_EFK_NOEXCEPT { return m->manager->GetTotalInstanceCount(); }
 
-gk_efk_status gk_efk_compute(gk_efk_manager*) GK_EFK_NOEXCEPT { return GK_EFK_NOT_IMPLEMENTED; }
-gk_efk_status gk_efk_prepare(gk_efk_manager*) GK_EFK_NOEXCEPT { return GK_EFK_NOT_IMPLEMENTED; }
-gk_efk_status gk_efk_draw(gk_efk_manager*, int32_t) GK_EFK_NOEXCEPT { return GK_EFK_NOT_IMPLEMENTED; }
+void gk_efk_set_light(gk_efk_manager* m, const float direction[3], uint32_t color_rgba, uint32_t ambient_rgba) GK_EFK_NOEXCEPT {
+    if (m->renderer == nullptr) return;
+    auto color = [](uint32_t rgba) {
+        return Color(static_cast<uint8_t>(rgba >> 24), static_cast<uint8_t>(rgba >> 16), static_cast<uint8_t>(rgba >> 8), static_cast<uint8_t>(rgba));
+    };
+    gk_efk::renderer_set_light(m->renderer, Vector3D(direction[0], direction[1], direction[2]), color(color_rgba), color(ambient_rgba));
+}
+
+gk_efk_status gk_efk_record(gk_efk_manager* m, uint32_t layer_mask, gk_efk_handle only, gk_efk_frame* out) GK_EFK_NOEXCEPT {
+    if (out == nullptr) return GK_EFK_INVALID_ARGUMENT;
+    if (m->renderer == nullptr) return GK_EFK_NO_RENDERER;
+    try {
+        return gk_efk::renderer_record(m->renderer, m->manager.Get(), m->view, m->projection, layer_mask, only, out);
+    } catch (const std::bad_alloc&) {
+        return GK_EFK_OUT_OF_MEMORY;
+    } catch (...) { // nothing may cross extern "C"
+        return GK_EFK_INTERNAL;
+    }
+}
+
+gk_efk_status gk_efk_record_compute(gk_efk_manager* m, gk_efk_compute_frame* out) GK_EFK_NOEXCEPT {
+    if (out == nullptr) return GK_EFK_INVALID_ARGUMENT;
+    if (m->renderer == nullptr) return GK_EFK_NO_RENDERER;
+    *out = {};
+    if (!m->gpu_particles) return GK_EFK_OK;
+    const int passes = m->compute_pending;
+    m->compute_pending = 0;
+    try {
+        return gk_efk::renderer_record_compute(m->renderer, m->manager.Get(), passes, out);
+    } catch (const std::bad_alloc&) {
+        return GK_EFK_OUT_OF_MEMORY;
+    } catch (...) { // nothing may cross extern "C"
+        return GK_EFK_INTERNAL;
+    }
+}
+
+uint32_t gk_efk_gpu_emitters(gk_efk_manager* m) GK_EFK_NOEXCEPT { return m->gpu_particles ? gk_efk::renderer_gpu_emitters(m->renderer) : 0; }
+int32_t gk_efk_gpu_particles(gk_efk_manager* m) GK_EFK_NOEXCEPT { return m->gpu_particles ? gk_efk::renderer_gpu_particles(m->renderer) : 0; }
+
+int32_t gk_efk_effect_version(const gk_efk_effect* e) GK_EFK_NOEXCEPT { return e->effect->GetVersion(); }
+
+uint32_t gk_efk_effect_gpu_blends(const gk_efk_effect* e) GK_EFK_NOEXCEPT {
+    uint32_t blends = 0;
+    auto* root = static_cast<EffectNodeImplemented*>(e->effect->GetRoot());
+    if (root != nullptr) {
+        root->Traverse([&](EffectNodeImplemented* node) {
+            if (node->IsRendered && node->GpuParticlesResource != nullptr)
+                blends |= 1u << static_cast<uint32_t>(node->GpuParticlesResource->GetParamSet().RenderBasic.BlendType);
+            return true;
+        });
+    }
+    return blends;
+}
+
+void gk_efk_update_handle(gk_efk_manager* m, gk_efk_handle h, float frames) GK_EFK_NOEXCEPT {
+    m->manager->UpdateHandle(h, frames);
+    m->manager->Flip(); // DrawHandle reads the rendering copy, which only Update or Flip refreshes
+}
+
+uint32_t gk_efk_take_released(gk_efk_manager* m, uint64_t* out, uint32_t capacity) GK_EFK_NOEXCEPT {
+    return m->renderer == nullptr ? 0 : gk_efk::renderer_take_released(m->renderer, out, capacity);
+}
 
 } // extern "C"

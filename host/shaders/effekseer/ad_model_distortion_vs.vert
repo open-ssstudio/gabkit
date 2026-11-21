@@ -30,18 +30,18 @@ struct VS_Input
 layout(set = 1, binding = 0, std140) uniform VS_ConstantBuffer
 {
     layout(row_major) mat4 mCameraProj;
-    layout(row_major) mat4 mModel_Inst[40];
-    vec4 fUV[40];
-    vec4 fAlphaUV[40];
-    vec4 fUVDistortionUV[40];
-    vec4 fBlendUV[40];
-    vec4 fBlendAlphaUV[40];
-    vec4 fBlendUVDistortionUV[40];
+    layout(row_major) mat4 mModel_Inst[18];
+    vec4 fUV[18];
+    vec4 fAlphaUV[18];
+    vec4 fUVDistortionUV[18];
+    vec4 fBlendUV[18];
+    vec4 fBlendAlphaUV[18];
+    vec4 fBlendUVDistortionUV[18];
     vec4 flipbookParameter1;
     vec4 flipbookParameter2;
-    vec4 fFlipbookIndexAndNextRate[40];
-    vec4 fModelAlphaThreshold[40];
-    vec4 fModelColor[40];
+    vec4 fFlipbookIndexAndNextRate[18];
+    vec4 fModelAlphaThreshold[18];
+    vec4 fModelColor[18];
     vec4 fLightDirection;
     vec4 fLightColor;
     vec4 fLightAmbient;

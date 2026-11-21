@@ -28,9 +28,9 @@ struct VS_Output
 layout(set = 1, binding = 0, std140) uniform VS_ConstantBuffer
 {
     layout(row_major) mat4 mCameraProj;
-    layout(row_major) mat4 mModel_Inst[40];
-    vec4 fUV[40];
-    vec4 fModelColor[40];
+    layout(row_major) mat4 mModel_Inst[18];
+    vec4 fUV[18];
+    vec4 fModelColor[18];
     vec4 fLightDirection;
     vec4 fLightColor;
     vec4 fLightAmbient;
