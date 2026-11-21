@@ -1,0 +1,19 @@
+.{
+    .kind = .component,
+    .name = "LList",
+    .root = .{
+        .name = "LList",
+        .size = .{ .w = 100, .h = 90 },
+        .children = .{
+            .{
+                .name = "Clip",
+                .size = .{ .w = 100, .h = 90 },
+                .clip = true,
+                .children = .{
+                    .{ .name = "Inner", .size = .{ .w = 100, .h = 90 } },
+                },
+            },
+        },
+    },
+    .behaviors = .{"list_view"},
+}

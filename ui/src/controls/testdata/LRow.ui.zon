@@ -1,0 +1,22 @@
+.{
+    .kind = .component,
+    .name = "LRow",
+    .root = .{
+        .name = "LRow",
+        .size = .{ .w = 100, .h = 30 },
+        .children = .{
+            .{
+                .name = "Label",
+                .size = .{ .w = 100, .h = 30 },
+                .text = .{ .style = "body", .wrap = .none },
+            },
+        },
+    },
+    .states = .{
+        .list_row = .{
+            .normal = .{.{ "", .alpha, 100 }},
+            .selected = .{.{ "", .alpha, 110 }},
+            .highlighted = .{.{ "", .alpha, 120 }},
+        },
+    },
+}

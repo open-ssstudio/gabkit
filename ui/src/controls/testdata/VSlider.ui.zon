@@ -1,0 +1,18 @@
+.{
+    .kind = .component,
+    .name = "VSlider",
+    .root = .{
+        .name = "VSlider",
+        .size = .{ .w = 20, .h = 200 },
+        .children = .{
+            .{
+                .name = "Track",
+                .size = .{ .w = 20, .h = 200 },
+                .children = .{
+                    .{ .name = "Thumb", .size = .{ .w = 20, .h = 20 } },
+                },
+            },
+        },
+    },
+    .behaviors = .{"slider"},
+}

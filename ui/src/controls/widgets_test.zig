@@ -1,0 +1,668 @@
+//! Tests of the game widgets of `Controls` (slider, number field, recycled list, popups, dropdown, tooltip) over the
+//! `Widgets` screen of `testdata/` (240 x 600). State alphas are the `code(base, checked)` ones of `controls_test.zig`;
+//! the list rows use 100 (normal), 110 (selected) and 120 (highlighted).
+const std = @import("std");
+const ui = @import("gk_ui");
+const kit = @import("gk_ui_controls");
+const base = @import("controls_test.zig");
+const Rig = base.Rig;
+const code = base.code;
+const t = std.testing;
+
+const normal_row: u8 = 100;
+const selected_row: u8 = 110;
+const hot_row: u8 = 120;
+
+fn widgetsRig(rig: *Rig, a: std.mem.Allocator, cfg: kit.controls.Config) !void {
+    try rig.initScreen(a, cfg, .{ 240, 600 }, "Widgets");
+}
+
+fn text(rig: *Rig, id: ui.host.Id) []const u8 {
+    return rig.screen.runtime.readNode(id).?.p.text.?.str.literal;
+}
+
+fn rect(rig: *Rig, path: []const u8) !ui.draw.Rect {
+    return (try rig.screen.read(rig.id(path))).rect;
+}
+
+fn rowAlpha(rig: *Rig, list: ui.host.Id, index: u32) u8 {
+    return rig.screen.runtime.readNode(rig.c.rowNode(list, index).?).?.p.alpha;
+}
+
+/// Fills every row that shows a new item with "row N".
+fn fill(rig: *Rig, list: ui.host.Id) !void {
+    var buf: [32]u8 = undefined;
+    while (rig.c.pollRow(list)) |r| {
+        const label = rig.screen.runtime.findFrom(r.node, "Label").?;
+        try rig.screen.node(label).set(.text, .{ .literal = try std.fmt.bufPrint(&buf, "row {d}", .{r.index}) });
+    }
+}
+
+const Seen = struct { pressed: u32 = 0, clicked: u32 = 0, closed: u32 = 0, selected: ?u32 = null, changed: u32 = 0, committed: u32 = 0 };
+
+fn drain(c: *kit.Controls) Seen {
+    var s: Seen = .{};
+    while (c.poll()) |e| switch (e.kind) {
+        .pressed => s.pressed += 1,
+        .clicked => s.clicked += 1,
+        .popup_closed => s.closed += 1,
+        .selected => s.selected = e.index,
+        .value_changed => s.changed += 1,
+        .value_committed => s.committed += 1,
+        else => {},
+    };
+    return s;
+}
+
+test "slider: setValue moves the thumb, a press on the track jumps, a drag on the thumb follows, release commits" {
+    var rig: Rig = undefined;
+    try widgetsRig(&rig, t.allocator, .{});
+    defer rig.deinit();
+    const c = &rig.c;
+    const s = rig.id("Slider");
+    try t.expectEqual(@as(?kit.controls.Kind, .slider), c.kindOf(s));
+    try rig.expectAlpha("Slider", code(base.enabled, base.off));
+    try c.setRange(s, 0, 100, 1);
+    try t.expectEqual(@as(f32, 10), (try rect(&rig, "Slider/Track/Thumb")).x);
+    try c.setValue(s, 50);
+    try t.expectEqual(@as(f32, 50), (try rig.nextEvent(.value_changed, "Slider")).value);
+    try t.expectEqual(@as(f32, 100), (try rect(&rig, "Slider/Track/Thumb")).x);
+    try c.setValue(s, 500);
+    try t.expectEqual(@as(f32, 100), (try rig.nextEvent(.value_changed, "Slider")).value);
+    try t.expectEqual(@as(f32, 190), (try rect(&rig, "Slider/Track/Thumb")).x);
+    try c.setValue(s, 100);
+    try rig.none();
+    try c.setValue(s, 0);
+    try rig.next(.value_changed, "Slider");
+    try t.expectError(error.InvalidValue, c.setValue(s, std.math.nan(f32)));
+    try t.expectError(error.InvalidValue, c.setRange(s, 5, 5, 0));
+
+    // A press on the track puts the thumb's centre under the pointer: (100 - 10 - 10) / 180 of the range.
+    try c.pointerDown(1, 100, 20);
+    try rig.next(.focus_changed, "Slider");
+    try rig.next(.pressed, "Slider");
+    try t.expectEqual(@as(f32, 44), (try rig.nextEvent(.value_changed, "Slider")).value);
+    try rig.expectAlpha("Slider", code(base.pushed, base.off));
+    try c.pointerMove(1, 150, 20);
+    try t.expectEqual(@as(f32, 72), (try rig.nextEvent(.value_changed, "Slider")).value);
+    try c.pointerMove(1, 150, 300); // the pointer may leave the control: the slider still follows it
+    try rig.none();
+    try c.pointerUp(1, 150, 300);
+    try t.expectEqual(@as(f32, 72), (try rig.nextEvent(.value_committed, "Slider")).value);
+    try rig.none();
+    try rig.expectAlpha("Slider", code(base.focused, base.off));
+
+    // A press on the thumb grabs it where it was hit: no jump.
+    try c.pointerDown(1, 150, 20);
+    try rig.next(.pressed, "Slider");
+    try rig.none();
+    try c.pointerMove(1, 170, 20);
+    try t.expectEqual(@as(f32, 83), (try rig.nextEvent(.value_changed, "Slider")).value);
+    try c.pointerMove(1, 500, 20);
+    try t.expectEqual(@as(f32, 100), (try rig.nextEvent(.value_changed, "Slider")).value);
+    try c.pointerMove(1, -100, 20);
+    try t.expectEqual(@as(f32, 0), (try rig.nextEvent(.value_changed, "Slider")).value);
+    try c.pointerUp(1, -100, 20);
+    try t.expectEqual(@as(f32, 0), (try rig.nextEvent(.value_committed, "Slider")).value);
+
+    // A press that changes nothing commits nothing.
+    try c.pointerDown(1, 20, 20);
+    try c.pointerUp(1, 20, 20);
+    try rig.next(.pressed, "Slider");
+    try rig.none();
+
+    // Keys step by the step, Home and End jump, page keys take ten steps; each is changed and committed.
+    try c.setRange(s, 0, 100, 5);
+    try t.expect(try c.key(.right, .{}));
+    try t.expectEqual(@as(f32, 5), (try rig.nextEvent(.value_changed, "Slider")).value);
+    try t.expectEqual(@as(f32, 5), (try rig.nextEvent(.value_committed, "Slider")).value);
+    try t.expect(try c.key(.up, .{}));
+    try t.expect(try c.key(.left, .{}));
+    try t.expect(try c.key(.down, .{}));
+    try t.expectEqual(@as(f32, 0), c.value(s).?);
+    _ = drain(c);
+    try t.expect(try c.key(.end, .{}));
+    try t.expectEqual(@as(f32, 100), c.value(s).?);
+    try t.expect(try c.key(.right, .{})); // at the end: consumed, nothing to report
+    try t.expectEqual(@as(u32, 1), drain(c).committed);
+    try t.expect(try c.pageKey(true, .{}));
+    try t.expectEqual(@as(f32, 50), c.value(s).?);
+    try t.expect(try c.key(.home, .{}));
+    _ = drain(c);
+
+    // The wheel steps a focused slider and passes by an unfocused one.
+    try c.setValue(s, 50);
+    _ = drain(c);
+    try c.wheel(100, 20, 0, -48);
+    try t.expectEqual(@as(f32, 55), c.value(s).?);
+    try c.wheel(100, 20, 0, 48);
+    try t.expectEqual(@as(f32, 50), c.value(s).?);
+    _ = drain(c);
+    try c.blur();
+    _ = drain(c);
+    try c.wheel(100, 20, 0, -48);
+    try rig.none();
+    try t.expectEqual(@as(f32, 50), c.value(s).?);
+
+    try c.setEnabled(s, false);
+    try c.pointerDown(1, 100, 20);
+    try c.pointerUp(1, 100, 20);
+    try rig.none();
+    try t.expectEqual(@as(f32, 50), c.value(s).?);
+    try rig.expectAlpha("Slider", code(base.disabled, base.off));
+}
+
+test "slider: a tall track is vertical and grows upwards" {
+    var rig: Rig = undefined;
+    try widgetsRig(&rig, t.allocator, .{});
+    defer rig.deinit();
+    const c = &rig.c;
+    const v = rig.id("VSlider");
+    try c.setRange(v, 0, 100, 0);
+    try t.expectEqual(@as(f32, 220), (try rect(&rig, "VSlider/Track/Thumb")).y); // value 0 is at the bottom
+    try c.pointerDown(1, 220, 45);
+    try rig.next(.focus_changed, "VSlider");
+    try rig.next(.pressed, "VSlider");
+    try t.expectEqual(@as(f32, 100), (try rig.nextEvent(.value_changed, "VSlider")).value);
+    try t.expectEqual(@as(f32, 40), (try rect(&rig, "VSlider/Track/Thumb")).y);
+    try c.pointerMove(1, 220, 140);
+    try t.expectApproxEqAbs(@as(f32, 50), c.value(v).?, 0.01);
+    try c.pointerUp(1, 220, 140);
+    _ = drain(c);
+    try c.setOrientation(v, .horizontal); // forced: the thumb moves along x now
+    try c.setValue(v, 100);
+    try t.expectEqual(@as(f32, 210), (try rect(&rig, "VSlider/Track/Thumb")).x); // a 20 px track has no travel
+}
+
+test "slider: a Gum slider's thumb button hands its press to the slider" {
+    var rig: Rig = undefined;
+    try widgetsRig(&rig, t.allocator, .{});
+    defer rig.deinit();
+    const c = &rig.c;
+    const g = rig.id("GumSlider");
+    try t.expectEqual(@as(?kit.controls.Kind, .slider), c.kindOf(g));
+    try t.expectEqual(@as(?kit.controls.Kind, .button), c.kindOf(rig.id("GumSlider/TrackInstance/ThumbInstance")));
+    try c.setRange(g, 0, 100, 0);
+    try c.pointerDown(1, 20, 60);
+    try rig.next(.focus_changed, "GumSlider");
+    try rig.next(.pressed, "GumSlider");
+    try c.pointerMove(1, 110, 60);
+    try t.expectApproxEqAbs(@as(f32, 50), (try rig.nextEvent(.value_changed, "GumSlider")).value, 0.01);
+    try c.pointerUp(1, 110, 60);
+    try rig.next(.value_committed, "GumSlider");
+    try rig.none(); // the thumb button never saw a press: no clicked
+    try rig.expectAlpha("GumSlider", 60);
+}
+
+test "number field: scrub by dragging, Shift scrubs finely, a click asks for editing, keys and wheel step" {
+    var rig: Rig = undefined;
+    try widgetsRig(&rig, t.allocator, .{});
+    defer rig.deinit();
+    const c = &rig.c;
+    const n = rig.id("Num");
+    const value = rig.id("Num/Value");
+    try t.expectEqual(@as(?kit.controls.Kind, .number_field), c.kindOf(n));
+    try t.expectEqualStrings("0", text(&rig, value));
+    try c.setRange(n, 0, 10, 1);
+    try c.setDecimals(n, 1);
+    try t.expectEqualStrings("0.0", text(&rig, value));
+    try c.setValue(n, 2.4);
+    try t.expectEqualStrings("2.0", text(&rig, value));
+    try c.setValue(n, 0);
+    _ = drain(c);
+
+    // 8 canvas pixels per step: 40 px is five steps, and the scrub clamps at the range.
+    try c.pointerDown(1, 50, 105);
+    try rig.next(.focus_changed, "Num");
+    try rig.next(.pressed, "Num");
+    try c.pointerMove(1, 90, 105);
+    try rig.next(.canceled, "Num");
+    try t.expectEqual(@as(f32, 5), (try rig.nextEvent(.value_changed, "Num")).value);
+    try t.expectEqualStrings("5.0", text(&rig, value));
+    try c.pointerMove(1, 130, 105);
+    try t.expectEqual(@as(f32, 10), (try rig.nextEvent(.value_changed, "Num")).value);
+    try c.pointerUp(1, 130, 105);
+    try t.expectEqual(@as(f32, 10), (try rig.nextEvent(.value_committed, "Num")).value);
+    try rig.none(); // a scrub is neither a click nor an edit request
+    try t.expectEqualStrings("10.0", text(&rig, value));
+
+    // Shift: ten times the travel per step.
+    try c.setValue(n, 0);
+    _ = drain(c);
+    c.setPointerMods(.{ .shift = true });
+    try c.pointerDown(1, 50, 105);
+    try c.pointerMove(1, 130, 105);
+    try c.pointerUp(1, 130, 105);
+    c.setPointerMods(.{});
+    try t.expectEqual(@as(f32, 1), c.value(n).?);
+    _ = drain(c);
+
+    // A click without a drag asks the game to edit.
+    try c.pointerDown(1, 50, 105);
+    try c.pointerUp(1, 50, 105);
+    try rig.next(.pressed, "Num");
+    const edit = try rig.nextEvent(.edit_request, "Num");
+    try t.expectEqual(@as(f32, 50), edit.x);
+    try rig.none();
+
+    // Up and Down step, Left and Right are not the field's; the wheel steps one notch (up raises).
+    try t.expect(try c.key(.up, .{}));
+    try t.expectEqual(@as(f32, 2), c.value(n).?);
+    try t.expect(try c.key(.down, .{}));
+    try t.expect(!try c.key(.left, .{}));
+    try t.expectEqual(@as(f32, 1), c.value(n).?);
+    try c.wheel(50, 105, 0, -48);
+    try t.expectEqual(@as(f32, 2), c.value(n).?);
+    try t.expect(try c.key(.end, .{}));
+    _ = drain(c);
+    try t.expect(try c.key(.up, .{}));
+    try rig.none(); // at the maximum: consumed, nothing reported
+    try t.expectEqualStrings("10.0", text(&rig, value));
+}
+
+test "list view: 10,000 rows keep a small pool, scrolling recycles it and the selection survives" {
+    var rig: Rig = undefined;
+    try widgetsRig(&rig, t.allocator, .{ .device = .mouse });
+    defer rig.deinit();
+    const c = &rig.c;
+    const list = rig.id("Items");
+    const rt = &rig.screen.runtime;
+    try t.expectEqual(@as(?kit.controls.Kind, .list_view), c.kindOf(list));
+    try c.setRows(list, "LRow");
+    try c.setCount(list, 10_000);
+    try fill(&rig, list);
+    var rows: usize = 0;
+    var child = rt.nodes[rt.slot(rig.id("Items/Clip/Inner")).?].first;
+    while (child) |i| : (child = rt.nodes[i].next) rows += 1;
+    try t.expectEqual(@as(usize, 8), rows); // three visible, one more for a partial row, two of margin on each side
+    try t.expectEqual(@as(f32, 300_000), (try rect(&rig, "Items/Clip/Inner")).h);
+    try t.expectEqual(kit.widgets.Range{ .first = 0, .count = 3 }, c.visibleRange(list).?);
+    try t.expectEqualStrings("row 1", text(&rig, rt.findFrom(c.rowNode(list, 1).?, "Label").?));
+    try t.expectEqual(@as(f32, 330), (try rig.screen.read(c.rowNode(list, 1).?)).rect.y);
+    try t.expectEqual(normal_row, rowAlpha(&rig, list, 1));
+    try t.expect(c.rowNode(list, 8) == null);
+
+    try c.hover(60, 315);
+    try t.expectEqual(hot_row, rowAlpha(&rig, list, 0));
+    try c.hoverLeave();
+    try t.expectEqual(normal_row, rowAlpha(&rig, list, 0));
+
+    // A click selects the row under it and activates it.
+    try rig.click(60, 345);
+    try rig.next(.focus_changed, "Items");
+    try rig.next(.pressed, "Items");
+    try t.expectEqual(@as(u32, 1), (try rig.nextEvent(.selected, "Items")).index);
+    try t.expectEqual(@as(u32, 1), (try rig.nextEvent(.clicked, "Items")).index);
+    try rig.none();
+    try t.expectEqual(selected_row, rowAlpha(&rig, list, 1));
+    try t.expectEqual(@as(?u32, 1), c.selectedIndex(list));
+
+    // A drag scrolls, selects nothing.
+    try c.pointerDown(1, 60, 375);
+    try c.pointerMove(1, 60, 330);
+    try c.pointerUp(1, 60, 330);
+    try t.expectEqual(@as(?u32, 1), c.selectedIndex(list));
+    try t.expectApproxEqAbs(@as(f32, 45), c.scrollOffset(list).?[1], 0.01);
+    _ = drain(c);
+    try c.hoverLeave();
+    try c.scrollToIndex(list, 0);
+    try c.wheel(60, 345, 0, 90);
+    try t.expectEqual(kit.widgets.Range{ .first = 3, .count = 3 }, c.visibleRange(list).?);
+
+    // Far away: the pool followed, no row shows the selection; coming back shows it again.
+    try c.scrollToIndex(list, 5000);
+    try fill(&rig, list);
+    try t.expectEqual(kit.widgets.Range{ .first = 4998, .count = 3 }, c.visibleRange(list).?);
+    try t.expect(c.rowNode(list, 0) == null and c.rowNode(list, 4996) != null and c.rowNode(list, 5003) != null and c.rowNode(list, 5004) == null);
+    try t.expectEqualStrings("row 5000", text(&rig, rt.findFrom(c.rowNode(list, 5000).?, "Label").?));
+    for (4996..5004) |k| try t.expectEqual(normal_row, rowAlpha(&rig, list, @intCast(k)));
+    try c.select(list, 5000);
+    try t.expectEqual(selected_row, rowAlpha(&rig, list, 5000));
+    try c.scrollToIndex(list, 0);
+    try t.expectEqual(@as(?u32, 5000), c.selectedIndex(list));
+    for (0..8) |k| try t.expectEqual(normal_row, rowAlpha(&rig, list, @intCast(k)));
+    try c.scrollToIndex(list, 5000);
+    try t.expectEqual(selected_row, rowAlpha(&rig, list, 5000));
+    _ = drain(c);
+
+    // Keys: Home, Down, End, PageUp, Up move the selection and keep it in view.
+    try t.expect(try c.focus(list));
+    _ = drain(c);
+    try t.expect(try c.key(.home, .{}));
+    try t.expectEqual(@as(u32, 0), (try rig.nextEvent(.selected, "Items")).index);
+    try t.expectEqual(@as(f32, 0), c.scrollOffset(list).?[1]);
+    try t.expect(try c.key(.down, .{}));
+    try t.expectEqual(@as(?u32, 1), c.selectedIndex(list));
+    try t.expect(try c.key(.end, .{}));
+    try t.expectEqual(@as(?u32, 9999), c.selectedIndex(list));
+    const view = c.visibleRange(list).?;
+    try t.expectEqual(@as(u32, 10_000), view.first + view.count);
+    try t.expect(try c.pageKey(false, .{}));
+    try t.expectEqual(@as(?u32, 9996), c.selectedIndex(list));
+    try t.expect(try c.key(.up, .{}));
+    try t.expectEqual(@as(?u32, 9995), c.selectedIndex(list));
+    try t.expect(c.visibleRange(list).?.first <= 9995);
+    _ = drain(c);
+    try t.expect(try c.key(.enter, .{}));
+    try t.expectEqual(@as(u32, 9995), (try rig.nextEvent(.clicked, "Items")).index);
+    try t.expect(!try c.key(.left, .{}));
+}
+
+test "list view: multi selection with Ctrl, Shift and Shift+arrows" {
+    var rig: Rig = undefined;
+    try widgetsRig(&rig, t.allocator, .{});
+    defer rig.deinit();
+    const c = &rig.c;
+    const list = rig.id("Items");
+    try c.setRows(list, "LRow");
+    try c.setMultiSelect(list, true);
+    try c.setCount(list, 100);
+    try fill(&rig, list);
+    try rig.click(60, 315);
+    try t.expectEqual(@as(u32, 1), c.selectedCount(list));
+    c.setPointerMods(.{ .ctrl = true });
+    try rig.click(60, 375);
+    c.setPointerMods(.{});
+    try t.expectEqual(@as(u32, 2), c.selectedCount(list));
+    try t.expect(c.isSelected(list, 0) and c.isSelected(list, 2) and !c.isSelected(list, 1));
+    try t.expectEqual(selected_row, rowAlpha(&rig, list, 2));
+    try t.expectEqual(normal_row, rowAlpha(&rig, list, 1));
+    try rig.click(60, 315); // plain click: only this one
+    try t.expectEqual(@as(u32, 1), c.selectedCount(list));
+    try t.expect(try c.key(.down, .{ .shift = true }));
+    try t.expect(try c.key(.down, .{ .shift = true }));
+    try t.expectEqual(@as(u32, 3), c.selectedCount(list));
+    c.setPointerMods(.{ .ctrl = true });
+    try rig.click(60, 345); // Ctrl toggles it off again
+    c.setPointerMods(.{});
+    try t.expect(c.isSelected(list, 0) and !c.isSelected(list, 1) and c.isSelected(list, 2));
+    try t.expectEqual(@as(u32, 2), c.selectedCount(list));
+    try c.select(list, null);
+    try t.expectEqual(@as(u32, 0), c.selectedCount(list));
+}
+
+test "dropdown: opens next to its button, picks by click or keys, closes on Escape and outside presses, flips above" {
+    var rig: Rig = undefined;
+    try widgetsRig(&rig, t.allocator, .{ .device = .mouse });
+    defer rig.deinit();
+    const c = &rig.c;
+    const rt = &rig.screen.runtime;
+    const dd = rig.id("DD");
+    const drop = rig.id("Overlay/Drop");
+    const list = rig.id("Overlay/Drop/List");
+    const items = [_][]const u8{ "Alpha", "Beta", "Gamma", "Delta", "Epsilon", "Zeta", "Eta", "Theta", "Iota", "Kappa" };
+    try c.setRows(list, "LRow");
+    try c.setDropdown(dd, drop, &items);
+    try t.expectEqual(@as(?u32, null), c.dropdownSelected(dd));
+    try t.expect(!rt.readNode(drop).?.p.visible);
+
+    try rig.click(60, 145);
+    const opened = drain(c);
+    try t.expectEqual(@as(u32, 1), opened.clicked);
+    try t.expect(c.isPopupOpen(drop) and rt.readNode(drop).?.p.visible);
+    const place = try rect(&rig, "Overlay/Drop");
+    try t.expectEqual(@as(f32, 10), place.x);
+    try t.expectEqual(@as(f32, 160), place.y);
+    try t.expectEqual(list, c.focused().?);
+    try t.expectEqualStrings("Alpha", text(&rig, rt.findFrom(c.rowNode(list, 0).?, "Label").?));
+
+    // Clicking the third row picks it; the focus returns to the button.
+    try rig.click(60, 235);
+    const picked = drain(c);
+    try t.expectEqual(@as(?u32, 2), picked.selected);
+    try t.expectEqual(@as(u32, 1), picked.closed);
+    try t.expect(!c.isPopupOpen(drop) and !rt.readNode(drop).?.p.visible);
+    try t.expectEqual(@as(?u32, 2), c.dropdownSelected(dd));
+    try t.expectEqualStrings("Gamma", text(&rig, rig.id("DD/Label")));
+    try t.expectEqual(dd, c.focused().?);
+
+    // Keys: Down opens on the current item, Down moves, Enter picks.
+    try t.expect(try c.key(.down, .{}));
+    try t.expect(c.isPopupOpen(drop));
+    try t.expect(try c.key(.tab, .{})); // the popup traps the chain
+    try t.expectEqual(list, c.focused().?);
+    _ = drain(c);
+    try t.expect(try c.key(.down, .{}));
+    try t.expect(try c.key(.enter, .{}));
+    const keyed = drain(c);
+    try t.expectEqual(@as(?u32, 3), keyed.selected);
+    try t.expectEqualStrings("Delta", text(&rig, rig.id("DD/Label")));
+    try t.expect(!c.isPopupOpen(drop));
+
+    // Escape closes without picking.
+    try t.expect(try c.key(.enter, .{}));
+    try t.expect(c.isPopupOpen(drop));
+    _ = drain(c);
+    try t.expect(try c.key(.escape, .{}));
+    const esc = drain(c);
+    try t.expectEqual(@as(u32, 1), esc.closed);
+    try t.expectEqual(@as(?u32, null), esc.selected);
+    try t.expectEqual(dd, c.focused().?);
+
+    // A press outside closes it and does not also click the button underneath.
+    try rig.click(60, 145);
+    _ = drain(c);
+    try rig.click(160, 105);
+    const outside = drain(c);
+    try t.expectEqual(@as(u32, 1), outside.closed);
+    try t.expectEqual(@as(u32, 0), outside.pressed + outside.clicked);
+    try t.expect(!c.isPopupOpen(drop));
+    try rig.expectAlpha("Hint", code(base.highlighted, base.off)); // the mouse is over it, nothing pressed it
+    try rig.click(160, 105); // and the next press works as usual
+    try t.expectEqual(@as(u32, 1), drain(c).clicked);
+
+    // No room below the second dropdown: the popup opens above it, and stays on screen.
+    const dd2 = rig.id("DD2");
+    try c.setRows(rig.id("Overlay/Drop2/List"), "LRow");
+    try c.setDropdown(dd2, rig.id("Overlay/Drop2"), &items);
+    try rig.click(60, 575);
+    const flipped = try rect(&rig, "Overlay/Drop2");
+    try t.expectEqual(@as(f32, 470), flipped.y);
+    try t.expectEqual(@as(f32, 10), flipped.x);
+    try c.setDropdownSelected(dd2, 9);
+    try t.expectEqual(@as(?u32, 9), drain(c).selected);
+    try t.expectEqualStrings("Kappa", text(&rig, rig.id("DD2/Label")));
+    try c.closePopup(rig.id("Overlay/Drop2"));
+    try t.expectEqual(@as(u32, 1), drain(c).closed);
+}
+
+test "tooltip: shows after the hover delay near the pointer, hides on press and leave, flips above at the edge" {
+    var rig: Rig = undefined;
+    try widgetsRig(&rig, t.allocator, .{ .device = .mouse, .tooltip_delay = 0.5 });
+    defer rig.deinit();
+    const c = &rig.c;
+    const rt = &rig.screen.runtime;
+    const tip = rig.id("Overlay/Tip");
+    try c.setTooltipNode(tip);
+    c.setTooltip(rig.id("Hint"), "Hint text");
+    c.setTooltip(rig.id("DD2"), "Below");
+    try c.hover(160, 105);
+    try c.step(0.3);
+    try t.expect(!rt.readNode(tip).?.p.visible);
+    try c.step(0.3);
+    try t.expect(rt.readNode(tip).?.p.visible);
+    try t.expectEqualStrings("Hint text", text(&rig, rig.id("Overlay/Tip/Label")));
+    const at = try rect(&rig, "Overlay/Tip");
+    try t.expectEqual(@as(f32, 160), at.x);
+    try t.expectEqual(@as(f32, 125), at.y);
+
+    try c.pointerDown(1, 160, 105); // a press hides it for good while the mouse stays on the control
+    try t.expect(!rt.readNode(tip).?.p.visible);
+    try c.pointerUp(1, 160, 105);
+    try c.step(2);
+    try c.hover(162, 106);
+    try c.step(2);
+    try t.expect(!rt.readNode(tip).?.p.visible);
+    try c.hover(160, 400); // elsewhere, and back
+    try c.hover(160, 105);
+    try c.step(0.6);
+    try t.expect(rt.readNode(tip).?.p.visible);
+    try c.hoverLeave();
+    try t.expect(!rt.readNode(tip).?.p.visible);
+
+    try c.hover(60, 575);
+    try c.step(0.6);
+    const edge = try rect(&rig, "Overlay/Tip");
+    try t.expectEqual(@as(f32, 555), edge.y); // no room below the pointer
+    try t.expectEqualStrings("Below", text(&rig, rig.id("Overlay/Tip/Label")));
+    try c.hover(130, 185); // a control without tooltip text
+    try t.expect(!rt.readNode(tip).?.p.visible);
+
+    try c.setDevice(.touch);
+    try c.hover(160, 105);
+    try c.step(2);
+    try t.expect(!rt.readNode(tip).?.p.visible);
+}
+
+test "focusing a control inside a scroll view scrolls it into view" {
+    var rig: Rig = undefined;
+    try rig.init(t.allocator, .{});
+    defer rig.deinit();
+    const c = &rig.c;
+    const list = rig.id("List");
+    try t.expect(try c.focus(rig.id("List/Clip/Inner/B4")));
+    try t.expectEqual(@as(f32, 50), c.scrollOffset(list).?[1]);
+    try t.expect(try c.focus(rig.id("List/Clip/Inner/B9")));
+    try t.expectEqual(@as(f32, 200), c.scrollOffset(list).?[1]);
+    try t.expect(try c.focus(rig.id("List/Clip/Inner/B0")));
+    try t.expectEqual(@as(f32, 0), c.scrollOffset(list).?[1]);
+    try t.expect(try c.focus(rig.id("List/Clip/Inner/B3")));
+    try t.expectEqual(@as(f32, 20), c.scrollOffset(list).?[1]);
+    _ = try c.key(.tab, .{});
+    try t.expect(c.scrollOffset(list).?[1] >= 20); // Tab moves on and follows the focus
+}
+
+/// One round of every widget path that runs on input, for the allocation count.
+fn churn(rig: *Rig) !void {
+    const c = &rig.c;
+    const list = rig.id("Items");
+    try c.pointerDown(1, 100, 20);
+    try c.pointerMove(1, 150, 20);
+    try c.pointerUp(1, 150, 20);
+    _ = try c.key(.right, .{});
+    _ = try c.key(.home, .{});
+    try c.wheel(100, 20, 0, -48);
+    try c.pointerDown(1, 50, 105);
+    try c.pointerMove(1, 90, 105);
+    try c.pointerUp(1, 90, 105);
+    try c.pointerDown(1, 50, 105);
+    try c.pointerUp(1, 50, 105);
+    _ = try c.key(.up, .{});
+    try c.wheel(50, 105, 0, 48);
+    try c.pointerDown(1, 220, 45);
+    try c.pointerMove(1, 220, 140);
+    try c.pointerCancel(1);
+    try rig.click(60, 145);
+    _ = try c.key(.down, .{});
+    _ = try c.key(.enter, .{});
+    try rig.click(60, 145);
+    try rig.click(160, 105);
+    try rig.click(60, 145);
+    _ = try c.key(.escape, .{});
+    try c.hover(160, 105);
+    try c.step(0.6);
+    try c.pointerDown(1, 160, 105);
+    try c.pointerUp(1, 160, 105);
+    try c.hoverLeave();
+    try c.hover(60, 575);
+    try c.step(0.6);
+    try c.hoverLeave();
+    try rig.click(60, 345);
+    try c.wheel(60, 345, 0, 90);
+    try c.pointerDown(1, 60, 375);
+    try c.pointerMove(1, 60, 330);
+    for (0..20) |_| try c.step(1.0 / 60.0);
+    try c.pointerUp(1, 60, 330);
+    for (0..20) |_| try c.step(1.0 / 60.0);
+    _ = try c.key(.end, .{});
+    _ = try c.key(.home, .{});
+    _ = try c.pageKey(true, .{});
+    try c.scrollToIndex(list, 7000);
+    try fill(rig, list);
+    while (c.poll()) |_| {}
+}
+
+test "no allocation in slider, number field, list, popup and tooltip paths once warm" {
+    var counter = std.testing.FailingAllocator.init(t.allocator, .{});
+    var rig: Rig = undefined;
+    try widgetsRig(&rig, counter.allocator(), .{ .device = .mouse, .tooltip_delay = 0.5 });
+    defer rig.deinit();
+    const c = &rig.c;
+    const list = rig.id("Items");
+    const items = [_][]const u8{ "Alpha", "Beta", "Gamma", "Delta", "Epsilon", "Zeta", "Eta", "Theta", "Iota", "Kappa" };
+    try c.setRange(rig.id("Slider"), 0, 100, 1);
+    try c.setRange(rig.id("Num"), 0, 10, 1);
+    try c.setRange(rig.id("VSlider"), 0, 100, 0);
+    try c.setRows(list, "LRow");
+    try c.setCount(list, 10_000);
+    try c.setRows(rig.id("Overlay/Drop/List"), "LRow");
+    try c.setDropdown(rig.id("DD"), rig.id("Overlay/Drop"), &items);
+    try c.setTooltipNode(rig.id("Overlay/Tip"));
+    c.setTooltip(rig.id("Hint"), "Hint text");
+    c.setTooltip(rig.id("DD2"), "Below");
+    try c.setEnabled(rig.id("Under"), false);
+    try c.setEnabled(rig.id("Under"), true);
+    try churn(&rig);
+    try churn(&rig);
+    const before = counter.alloc_index;
+    const bytes = counter.allocated_bytes;
+    try churn(&rig);
+    try t.expectEqual(before, counter.alloc_index);
+    try t.expectEqual(bytes, counter.allocated_bytes);
+}
+
+test "list view: scrolling the whole list of 10,000 rows allocates nothing once warm" {
+    var counter = std.testing.FailingAllocator.init(t.allocator, .{});
+    var rig: Rig = undefined;
+    try widgetsRig(&rig, counter.allocator(), .{});
+    defer rig.deinit();
+    const c = &rig.c;
+    const list = rig.id("Items");
+    try c.setRows(list, "LRow");
+    try c.setCount(list, 10_000);
+    var pass: usize = 0;
+    var before: usize = 0;
+    var bytes: usize = 0;
+    while (pass < 2) : (pass += 1) {
+        if (pass == 1) {
+            before = counter.alloc_index;
+            bytes = counter.allocated_bytes;
+        }
+        try c.scrollToIndex(list, 0);
+        try fill(&rig, list);
+        var i: usize = 0;
+        while (i < 3400) : (i += 1) {
+            try c.wheel(60, 345, 0, 90);
+            try c.step(1.0 / 60.0);
+            try fill(&rig, list);
+        }
+        try t.expectEqual(@as(u32, 10_000), c.visibleRange(list).?.first + c.visibleRange(list).?.count);
+        try c.select(list, 9999);
+        try c.scrollToIndex(list, 5);
+        try fill(&rig, list);
+    }
+    try t.expectEqual(before, counter.alloc_index);
+    try t.expectEqual(bytes, counter.allocated_bytes);
+}
+
+test "rebind carries values and tooltips, and closes popups" {
+    var rig: Rig = undefined;
+    try widgetsRig(&rig, t.allocator, .{});
+    defer rig.deinit();
+    const c = &rig.c;
+    const items = [_][]const u8{ "Alpha", "Beta" };
+    try c.setRows(rig.id("Overlay/Drop/List"), "LRow");
+    try c.setDropdown(rig.id("DD"), rig.id("Overlay/Drop"), &items);
+    try c.setRange(rig.id("Slider"), 0, 10, 0.5);
+    try c.setValue(rig.id("Slider"), 4);
+    try c.setRange(rig.id("Num"), 0, 10, 1);
+    try c.setValue(rig.id("Num"), 7);
+    c.setTooltip(rig.id("Hint"), "kept");
+    try c.openPopup(rig.id("Overlay/Drop"), .{ .anchor = rig.id("DD") });
+    try c.rebind();
+    try t.expect(!c.isPopupOpen(rig.id("Overlay/Drop")));
+    try t.expectEqual(@as(?f32, 4), c.value(rig.id("Slider")));
+    try t.expectEqual(@as(?f32, 7), c.value(rig.id("Num")));
+    try t.expectEqualStrings("7", text(&rig, rig.id("Num/Value")));
+    try t.expectEqual(@as(f32, 10 + 0.4 * 180), (try rect(&rig, "Slider/Track/Thumb")).x);
+}

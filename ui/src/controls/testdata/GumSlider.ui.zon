@@ -1,0 +1,26 @@
+.{
+    .kind = .component,
+    .name = "GumSlider",
+    .root = .{
+        .name = "GumSlider",
+        .size = .{ .w = 200, .h = 20 },
+        .children = .{
+            .{
+                .name = "TrackInstance",
+                .size = .{ .w = 200, .h = 20 },
+                .children = .{
+                    .{ .name = "ThumbInstance", .instance = "GumThumb" },
+                },
+            },
+        },
+    },
+    .behaviors = .{"SliderBehavior"},
+    .states = .{
+        .SliderCategory = .{
+            .Enabled = .{.{ "", .alpha, 20 }},
+            .Highlighted = .{.{ "", .alpha, 30 }},
+            .Focused = .{.{ "", .alpha, 60 }},
+            .HighlightedFocused = .{.{ "", .alpha, 65 }},
+        },
+    },
+}

@@ -17,6 +17,10 @@
 //! | scroll view   | `scroll_view`              | `ScrollViewerBehavior`                       |
 //! | text input    | `text_input`               | `TextBoxBehavior`, `PasswordBoxBehavior`     |
 //! | draggable     | `draggable`                | none                                         |
+//! | slider        | `slider`                   | `SliderBehavior` / `SliderCategory`          |
+//! | number field  | `number_field`             | none                                         |
+//! | list view     | `list_view`                | none                                         |
+//! | dropdown      | `dropdown`                 | none                                         |
 //!
 //! States: native `enabled`, `highlighted`, `pushed`, `disabled`, `focused`; Gum `Enabled`, `Highlighted`, `Pushed`,
 //! `Disabled`, `Focused`. Checked kinds append `_on`, `_off` or `_indeterminate` (`pushed_on`) or `On`, `Off`,
@@ -25,6 +29,40 @@
 //! holds `tab1`..`tabN` (Gum `Tab1`..`TabN`) and its tab buttons are nodes named `tab1`.. or `Tab1`.. below it; they
 //! are bound as buttons. A scroll view needs a node named `Clip` (Gum `ClipContainerInstance`) holding one named
 //! `Inner` (`InnerPanelInstance`); the inner panel is moved with `setPositionOffset`, so scrolling never relayouts.
+//!
+//! The U4d widgets (`widgets.zig` holds the logic):
+//! * Slider: nodes `Track` and `Thumb` (Gum `TrackInstance`, `ThumbInstance`, whose thumb button hands its press to the
+//!   slider) anywhere below it; the thumb's layout place is the track's start edge and `setPositionOffset` moves it, so
+//!   a drag never relayouts. A press on the track jumps, a press on the thumb grabs it, a drag follows the pointer (no
+//!   slop), a tall track is vertical (or `setOrientation`) and grows upwards. `setRange`, `setValue`, `value`. Events
+//!   `value_changed` (live) and `value_committed` (release when the value changed, or one key or wheel step). Arrow
+//!   keys, Home, End (`pageKey`: ten steps) step it when focused, and so does the wheel over it. States as a button
+//!   (category `slider`, Gum `SliderCategory` with `Enabled`, `Focused`, `Highlighted`, `HighlightedFocused`).
+//! * Number field: a text node `Value` (or the field itself); a horizontal drag scrubs (`setScrub` px per step, Shift ten
+//!   times slower through `setPointerMods`), Up and Down step, the wheel over a focused field too, the text is the value
+//!   with `setDecimals` digits. A click without a drag (or Enter) raises `edit_request`: the game swaps in a `TextInput`.
+//!   Same events and states (category `number_field`).
+//! * List view: a scroll view (`Clip`, free-layout `Inner`) that recycles a pool of row items. `setRows(list,
+//!   "Row")` (allocates; call it while the list is laid out) creates rows for the viewport plus two of margin each side,
+//!   `setCount` or `setItems` give the data. Row k lives in pool slot k mod pool size and is placed with a position
+//!   offset, so scrolling moves only the rows that left the window and allocates nothing. Rows have one fixed height (the
+//!   row component's). Fill rows by polling `pollRow` (after input, `step`, `setCount`) or `visibleRange` + `rowNode`;
+//!   `setItems` fills a row's `Label` itself. Selection: single, or `setMultiSelect` (Ctrl and Shift clicks with
+//!   `setPointerMods`, Shift+arrows); rows take the `list_row` states `normal`, `selected`, `highlighted` (hot row under
+//!   the mouse). A press on a row selects it (`selected`, `index`) and activates it (`clicked`, `index`); Up, Down, Home,
+//!   End, `pageKey` and Enter work when focused and scroll the selection into view (`scrollToIndex`).
+//! * Popups: any node (a hidden child of an `Overlay` node last in the screen root, `.size` zero so it never takes input)
+//!   opened with `openPopup`. The overlay is the last root child, so it paints and hits before everything: no second
+//!   screen and no change to hit order. A popup with `dismiss_outside` is modal: input outside it is ignored, a press
+//!   outside closes it and is swallowed (no click underneath), Tab stays inside, the focus moves in on open and back on
+//!   close, Escape closes the top popup. `popup_closed` fires for each. Popups sit below their anchor (above it when
+//!   there is no room) and stay on screen.
+//! * Dropdown: a button node with a `Label`; `setDropdown(dd, popup, items)` links a popup holding a list view.
+//!   Click, Enter, Space or Down opens it, a pick (click or Enter) closes it and raises `selected` with the index.
+//! * Tooltip: `setTooltipNode` names the (hidden, overlay) node, `setTooltip(control, text)` gives a control its text
+//!   (borrowed); after `Config.tooltip_delay` of mouse hover near the pointer, hidden by a press or leaving. Mouse only.
+//! * A press focuses a slider, number field, list view or dropdown (as a text input), and focusing any control scrolls
+//!   the scroll views around it the minimum that shows it.
 //!
 //! Rules carried over from Gum (`FrameworkElement.GetDesiredState`, `InteractiveGue`, `ButtonBase`):
 //! * Desired state: disabled; pushed while a pointer pressed it and is still over it; focused; highlighted while a mouse
@@ -68,7 +106,8 @@
 //! node path; what no longer exists is dropped. Pointers in flight are cancelled silently and queued events dropped. Re-do
 //! `TextInput.init` yourself (see `Report.structure_changed`).
 //!
-//! Allocation: `init`, `bind`, `bindTree`, `forget`, `rebind`, `setRadioGroup` and the first `setEnabled(id, false)` of
+//! Allocation: `init`, `bind`, `bindTree`, `forget`, `rebind`, `setRadioGroup`, `setRows`, `setMultiSelect`, `setCount`
+//! of a multi list, `setDropdown`, `setTooltipNode` and the first `setEnabled(id, false)` of
 //! a node allocate (a node's path is kept for `rebind`). Pointer, hover, wheel, key, `step`, `poll` and the setters
 //! allocate nothing once the tree and its layout are warm; the event queue is a fixed ring (`Config.event_capacity`,
 //! `dropped` counts overflow). The one exception is state recording for hot reload (`Tree.remember`), which may
@@ -80,6 +119,7 @@ const policy = @import("gk_ui_policy");
 const input = policy.input;
 const scroll = @import("scroll.zig");
 const text_input = @import("text_input.zig");
+const widgets = @import("widgets.zig");
 const Allocator = std.mem.Allocator;
 const Tree = ui.tree.Tree;
 const Index = ui.tree.Index;
@@ -92,7 +132,7 @@ pub const Error = ui.tree.Error || ui.layout.Error || error{
     MissingParts,
 };
 
-pub const Kind = enum { button, toggle, check_box, radio_button, tab_group, scroll_view, text_input, draggable };
+pub const Kind = enum { button, toggle, check_box, radio_button, tab_group, scroll_view, text_input, draggable, slider, number_field, list_view, dropdown };
 
 pub const EventKind = enum {
     /// Push on an enabled control.
@@ -114,6 +154,14 @@ pub const EventKind = enum {
     drag,
     /// The drag ended at `x`, `y`; `canceled` is set when the pointer was taken away.
     drag_end,
+    /// A slider or number field value changed (live, also while dragging): `Event.value`.
+    value_changed,
+    /// A slider or number field interaction ended with a different value: pointer release, or one key or wheel step.
+    value_committed,
+    /// A number field was clicked without a drag (or got Enter): the game can swap in a `TextInput`.
+    edit_request,
+    /// A popup closed (an outside press, Escape, a pick or `closePopup`); `Event.node` is the popup node.
+    popup_closed,
 };
 
 pub const Event = struct {
@@ -130,6 +178,7 @@ pub const Event = struct {
     index: u32 = 0,
     focused: bool = false,
     canceled: bool = false,
+    value: f32 = 0,
 };
 
 pub const Device = enum {
@@ -149,6 +198,8 @@ pub const Config = struct {
     device: Device = .touch,
     /// Events held between `poll` calls; further events are dropped and counted in `Controls.dropped`.
     event_capacity: usize = 64,
+    /// Seconds a mouse rests on a control with tooltip text before the tooltip shows.
+    tooltip_delay: f32 = 0.5,
 };
 
 const max_pointers = 4;
@@ -171,6 +222,13 @@ const Control = struct {
     clip: Id = 0,
     inner: Id = 0,
     scroll: scroll.Model = .{},
+    /// Slider and number field.
+    value: widgets.Value = .{},
+    /// List view.
+    list: widgets.List = .{},
+    dropdown: widgets.Dropdown = .{},
+    /// Borrowed; shown by the tooltip node while the mouse rests on the control.
+    tooltip: []const u8 = "",
     applied: ?Visual = null,
     /// The document lacks the `focused` state for this `checked` value (false, true, null): focus shows as hover or
     /// enabled instead.
@@ -198,6 +256,9 @@ const Slot = struct {
     scrolling: bool = false,
     drag: ?u32 = null,
     dragging: bool = false,
+    /// A slider this pointer moves, and where on the thumb it was grabbed (canvas pixels).
+    slide: ?u32 = null,
+    grab: f32 = 0,
     /// The press is on a text input inside a scroll view: focus and `pressed` wait for the release.
     deferred: bool = false,
     last_x: f32 = 0,
@@ -222,6 +283,11 @@ pub const Controls = struct {
     len: usize = 0,
     /// Events lost because the queue was full.
     dropped: usize = 0,
+    /// Modifiers held with the pointer (`setPointerMods`): Ctrl and Shift select in a multi list, Shift scrubs finely.
+    mods: Mods = .{},
+    popups: [widgets.max_popups]widgets.Popup = undefined,
+    popup_len: usize = 0,
+    tip: widgets.Tip = .{},
 
     /// Binds every control the document's behaviors name, applies the initial visual states and allocates the event
     /// queue. `screen` must outlive the controls and not move.
@@ -255,6 +321,8 @@ pub const Controls = struct {
         c.freePath(ctl.path);
         if (ctl.tabs.len != 0) c.gpa.free(ctl.tabs);
         if (ctl.group.len != 0) c.gpa.free(@constCast(ctl.group));
+        if (ctl.list.bits.len != 0) c.gpa.free(ctl.list.bits);
+        if (ctl.list.rows.len != 0) c.gpa.free(ctl.list.rows);
         ctl.* = undefined;
     }
 
@@ -297,7 +365,7 @@ pub const Controls = struct {
         c.len = 0;
     }
 
-    fn emit(c: *Controls, e: Event) void {
+    pub fn emit(c: *Controls, e: Event) void {
         if (c.len == c.events.len) {
             c.dropped += 1;
             return;
@@ -318,6 +386,11 @@ pub const Controls = struct {
         .{ "scroll_view", .scroll_view, .native },
         .{ "text_input", .text_input, .native },
         .{ "draggable", .draggable, .native },
+        .{ "slider", .slider, .native },
+        .{ "number_field", .number_field, .native },
+        .{ "list_view", .list_view, .native },
+        .{ "dropdown", .dropdown, .native },
+        .{ "SliderBehavior", .slider, .gum },
         .{ "ButtonBehavior", .button, .gum },
         .{ "ToggleBehavior", .toggle, .gum },
         .{ "CheckBoxBehavior", .check_box, .gum },
@@ -377,7 +450,19 @@ pub const Controls = struct {
         errdefer c.truncateTo(mark);
         try c.by_id.put(c.gpa, id, @intCast(mark));
         switch (kind) {
-            .scroll_view => {
+            .slider => {
+                const track = findNamed(rt, index, "Track", "TrackInstance") orelse return error.MissingParts;
+                const thumb = findNamed(rt, index, "Thumb", "ThumbInstance") orelse return error.MissingParts;
+                c.list.items[mark].value = .{ .track = rt.publicId(track), .thumb = rt.publicId(thumb) };
+            },
+            .number_field => {
+                const text = findNamed(rt, index, "Value", "Value") orelse index;
+                if (rt.nodes[text].p.text == null) return error.MissingParts;
+                c.list.items[mark].value = .{ .step = 1, .text = rt.publicId(text) };
+                try c.screen.node(rt.publicId(text)).reserveText(48, null);
+                try widgets.writeText(c, @intCast(mark));
+            },
+            .scroll_view, .list_view => {
                 const clip = findNamed(rt, index, "Clip", "ClipContainerInstance") orelse return error.MissingParts;
                 const inner = findNamed(rt, clip, "Inner", "InnerPanelInstance") orelse
                     findNamed(rt, index, "Inner", "InnerPanelInstance") orelse return error.MissingParts;
@@ -420,8 +505,8 @@ pub const Controls = struct {
         const rt = &c.screen.runtime;
         var buf: [64]u8 = undefined;
         for ([_]Dialect{ .native, .gum }) |dialect| {
-            for (std.enums.values(Base)) |base| for ([_]?bool{ false, true, null }) |value| {
-                const named = names(ctl.kind, dialect, .{ .base = base, .checked = value }, &buf) orelse continue;
+            for (std.enums.values(Base)) |base| for ([_]?bool{ false, true, null }) |checked_value| {
+                const named = names(ctl.kind, dialect, .{ .base = base, .checked = checked_value }, &buf) orelse continue;
                 rt.checkState(ctl.id, named[0], named[1]) catch |err| switch (err) {
                     error.UnknownState, error.UnknownNode => {},
                     else => return err,
@@ -440,7 +525,7 @@ pub const Controls = struct {
     }
 
     /// Pre-order successor inside the subtree of `root`.
-    fn nextInSubtree(rt: *const Tree, root: Index, index: Index) ?Index {
+    pub fn nextInSubtree(rt: *const Tree, root: Index, index: Index) ?Index {
         if (rt.nodes[index].first) |child| return child;
         var cur = index;
         while (cur != root) {
@@ -451,7 +536,7 @@ pub const Controls = struct {
     }
 
     /// First descendant of `root` (not `root`) named `a` or `b`, in pre-order.
-    fn findNamed(rt: *const Tree, root: Index, a: []const u8, b: []const u8) ?Index {
+    pub fn findNamed(rt: *const Tree, root: Index, a: []const u8, b: []const u8) ?Index {
         var i = nextInSubtree(rt, root, root);
         while (i) |index| : (i = nextInSubtree(rt, root, index)) {
             const name = rt.nodes[index].p.name;
@@ -460,7 +545,7 @@ pub const Controls = struct {
         return null;
     }
 
-    fn controlOf(c: *const Controls, id: Id) ?u32 {
+    pub fn controlOf(c: *const Controls, id: Id) ?u32 {
         return c.by_id.get(id);
     }
 
@@ -471,45 +556,101 @@ pub const Controls = struct {
 
     fn isPressable(k: Kind) bool {
         return switch (k) {
-            .button, .toggle, .check_box, .radio_button, .text_input, .draggable => true,
+            .button, .toggle, .check_box, .radio_button, .text_input, .draggable, .slider, .number_field, .list_view, .dropdown => true,
             .tab_group, .scroll_view => false,
         };
     }
 
     fn isFocusKind(k: Kind) bool {
         return switch (k) {
-            .button, .toggle, .check_box, .radio_button, .text_input => true,
+            .button, .toggle, .check_box, .radio_button, .text_input, .slider, .number_field, .list_view, .dropdown => true,
+            else => false,
+        };
+    }
+
+    /// Controls that keep key input after a press, like a text input: a press elsewhere drops their focus.
+    fn takesPressFocus(k: Kind) bool {
+        return switch (k) {
+            .text_input, .slider, .number_field, .list_view, .dropdown => true,
+            else => false,
+        };
+    }
+
+    /// Kinds with a `Clip` and an `Inner` panel and scroll physics.
+    pub fn scrolls(k: Kind) bool {
+        return k == .scroll_view or k == .list_view;
+    }
+
+    /// Kinds that show the five button states.
+    fn hasVisual(k: Kind) bool {
+        return switch (k) {
+            .button, .toggle, .check_box, .radio_button, .slider, .number_field, .dropdown => true,
             else => false,
         };
     }
 
     /// Nearest control of a pressable kind at or above the handler node.
     fn findPress(c: *const Controls, handler: Id) ?u32 {
-        return c.findUp(handler, null);
+        return c.findUp(handler, false);
     }
 
     fn findScroll(c: *const Controls, handler: Id) ?u32 {
-        return c.findUp(handler, .scroll_view);
+        return c.findUp(handler, true);
     }
 
-    fn findUp(c: *const Controls, handler: Id, only: ?Kind) ?u32 {
+    fn findUp(c: *const Controls, handler: Id, want_scroll: bool) ?u32 {
         const rt = &c.screen.runtime;
         var cur: ?Index = rt.slot(handler);
         while (cur) |index| : (cur = rt.nodes[index].parent) {
             const ci = c.by_id.get(rt.publicId(index)) orelse continue;
             const k = c.list.items[ci].kind;
-            if (if (only) |want| k == want else isPressable(k)) return ci;
+            if (if (want_scroll) scrolls(k) else isPressable(k)) {
+                // A Gum slider's thumb is a button inside the slider: the slider takes the press.
+                if (!want_scroll and k == .button) if (c.sliderOwning(ci)) |slider| return slider;
+                return ci;
+            }
         }
         return null;
     }
 
-    fn hitAt(c: *Controls, x: f32, y: f32) Error!?Id {
+    fn sliderOwning(c: *const Controls, button: u32) ?u32 {
+        const rt = &c.screen.runtime;
+        const node = c.list.items[button].id;
+        var cur: ?Index = rt.nodes[rt.slot(node) orelse return null].parent;
+        while (cur) |index| : (cur = rt.nodes[index].parent) {
+            const ci = c.by_id.get(rt.publicId(index)) orelse continue;
+            const ctl = c.list.items[ci];
+            if (ctl.kind == .slider and isWithin(rt, node, ctl.value.thumb)) return ci;
+        }
+        return null;
+    }
+
+    pub fn hitAt(c: *Controls, x: f32, y: f32) Error!?Id {
         return c.screen.hitTest(x, y, c.cfg.hit_policy);
     }
 
+    const Under = struct { ctl: ?u32, handler: ?Id };
+
+    /// The control under the point, none outside the scope of a modal popup.
+    fn underAt(c: *Controls, x: f32, y: f32) Error!Under {
+        const h = try c.hitAt(x, y);
+        if (!widgets.insideScope(c, h)) return .{ .ctl = null, .handler = null };
+        return .{ .ctl = if (h) |handler| c.findPress(handler) else null, .handler = h };
+    }
+
     fn pressUnder(c: *Controls, x: f32, y: f32) Error!?u32 {
-        const h = try c.hitAt(x, y) orelse return null;
-        return c.findPress(h);
+        return (try c.underAt(x, y)).ctl;
+    }
+
+    /// Sets the hovered control; a list under the mouse also tracks its hot row.
+    fn setHover(c: *Controls, under: Under) void {
+        if (c.hover_ctl) |old| if (old != under.ctl and c.list.items[old].kind == .list_view) {
+            c.list.items[old].list.hot = null;
+        };
+        c.hover_ctl = under.ctl;
+        if (under.ctl) |n| if (c.list.items[n].kind == .list_view) {
+            c.list.items[n].list.hot = widgets.rowAt(c, n, under.handler.?);
+        };
     }
 
     /// The control a press at (`x`, `y`) would go to, for cursor shapes and tooltips.
@@ -536,6 +677,14 @@ pub const Controls = struct {
         } else return;
         // The hit test lays the tree out first, so the scale is current for the slop.
         const handler = try c.hitAt(x, y);
+        try widgets.tipPress(c);
+        if (!widgets.insideScope(c, handler)) {
+            // A press outside a modal popup closes it and does not also click what is underneath.
+            try widgets.dismissModal(c);
+            try c.refreshAll();
+            try c.finish();
+            return;
+        }
         const slop = c.cfg.slop * c.screen.runtime.scale;
         s.* = .{ .id = id, .active = true, .last_x = x, .last_y = y };
         s.tracker = input.Tracker.init(.{
@@ -552,32 +701,50 @@ pub const Controls = struct {
             // until the first releases or cancels, so one press is at most one click and a drag has one driver.
             if (c.findPress(h)) |p| if (c.enabled(c.list.items[p].id) and !c.isCaptured(p, null)) {
                 target = p;
-                s.press = p;
                 s.over = true;
-                if (c.list.items[p].kind == .draggable) s.drag = p;
+                switch (c.list.items[p].kind) {
+                    .slider => s.slide = p,
+                    .draggable => {
+                        s.press = p;
+                        s.drag = p;
+                    },
+                    .number_field => {
+                        // A scrub is a drag of the field: `drag` carries it, a click that never drags edits.
+                        s.press = p;
+                        s.drag = p;
+                        widgets.beginScrub(c, p);
+                    },
+                    else => s.press = p,
+                }
             };
-            if (s.drag == null) if (c.findScroll(h)) |sc| if (c.enabled(c.list.items[sc].id) and !c.isCaptured(null, sc)) {
+            if (s.drag == null and s.slide == null) if (c.findScroll(h)) |sc| if (c.enabled(c.list.items[sc].id) and !c.isCaptured(null, sc)) {
                 s.scroll = sc;
                 c.list.items[sc].scroll.stop();
             };
-            if (target) |p| if (c.list.items[p].kind == .text_input) {
-                // Inside a scroll view the press may become a scroll: focus and `pressed` wait for the release.
-                if (s.scroll != null) s.deferred = true else try c.setFocus(p);
-            };
+            if (target) |p| {
+                const kind = c.list.items[p].kind;
+                if (kind == .text_input) {
+                    // Inside a scroll view the press may become a scroll: focus and `pressed` wait for the release.
+                    if (s.scroll != null) s.deferred = true else try c.setFocus(p);
+                } else if (takesPressFocus(kind)) try c.setFocus(p);
+            }
         }
-        if (c.focus_ctl) |f| if (c.list.items[f].kind == .text_input and target != f) try c.setFocus(null);
+        if (c.focus_ctl) |f| if (takesPressFocus(c.list.items[f].kind) and target != f) try c.setFocus(null);
         if (target) |p| if (!s.deferred) c.emit(.{ .kind = .pressed, .node = c.list.items[p].id, .pointer = id, .x = x, .y = y });
+        if (s.slide) |p| s.grab = try widgets.sliderPress(c, p, handler.?, x, y);
         try c.refreshAll();
         try c.finish();
     }
 
     /// A pressed pointer moved. A pointer that is not down is ignored: use `hover` for the mouse.
     pub fn pointerMove(c: *Controls, id: u32, x: f32, y: f32) Error!void {
-        const under = try c.pressUnder(x, y);
-        if (c.cfg.device == .mouse) c.hover_ctl = under;
+        const at = try c.underAt(x, y);
+        const under = at.ctl;
+        if (c.cfg.device == .mouse) c.setHover(at);
         if (c.slotFor(id)) |s| {
             s.tracker.move(pos(x, y), c.time);
             s.over = if (s.press) |p| under == p else false;
+            if (s.slide) |p| try widgets.sliderMove(c, p, x, y, s.grab);
             if (s.drag != null and !s.dragging and s.tracker.isMoved()) {
                 s.dragging = true;
                 s.last_x = s.tracker.start.x;
@@ -587,10 +754,13 @@ pub const Controls = struct {
                 s.over = false;
                 const node = c.list.items[p].id;
                 c.emit(.{ .kind = .canceled, .node = node, .pointer = id, .x = x, .y = y });
-                c.emit(.{ .kind = .drag_start, .node = node, .pointer = id, .x = s.last_x, .y = s.last_y });
+                if (c.list.items[p].kind == .draggable) c.emit(.{ .kind = .drag_start, .node = node, .pointer = id, .x = s.last_x, .y = s.last_y });
             }
             if (s.dragging) {
-                c.emit(.{ .kind = .drag, .node = c.list.items[s.drag.?].id, .pointer = id, .x = x, .y = y, .dx = x - s.last_x, .dy = y - s.last_y });
+                const p = s.drag.?;
+                if (c.list.items[p].kind == .number_field) {
+                    try widgets.scrub(c, p, x - s.last_x);
+                } else c.emit(.{ .kind = .drag, .node = c.list.items[p].id, .pointer = id, .x = x, .y = y, .dx = x - s.last_x, .dy = y - s.last_y });
                 s.last_x = x;
                 s.last_y = y;
             }
@@ -617,12 +787,18 @@ pub const Controls = struct {
     }
 
     pub fn pointerUp(c: *Controls, id: u32, x: f32, y: f32) Error!void {
-        const under = try c.pressUnder(x, y);
+        const at = try c.underAt(x, y);
+        const under = at.ctl;
         if (c.slotFor(id)) |s| {
             _ = s.tracker.up(pos(x, y), c.time);
             s.active = false;
-            if (s.dragging) {
-                c.emit(.{ .kind = .drag_end, .node = c.list.items[s.drag.?].id, .pointer = id, .x = x, .y = y });
+            if (s.slide) |p| {
+                widgets.commit(c, p);
+            } else if (s.dragging) {
+                const p = s.drag.?;
+                if (c.list.items[p].kind == .number_field) {
+                    widgets.commit(c, p);
+                } else c.emit(.{ .kind = .drag_end, .node = c.list.items[p].id, .pointer = id, .x = x, .y = y });
             } else if (s.scrolling) {
                 c.list.items[s.scroll.?].scroll.release(c.cfg.scroll);
             } else if (s.press) |p| {
@@ -636,7 +812,7 @@ pub const Controls = struct {
                 } else if (!s.deferred) c.emit(.{ .kind = .canceled, .node = ctl.id, .pointer = id, .x = x, .y = y });
             }
         }
-        if (c.cfg.device == .mouse) c.hover_ctl = under;
+        if (c.cfg.device == .mouse) c.setHover(at);
         try c.refreshAll();
         try c.finish();
     }
@@ -651,36 +827,66 @@ pub const Controls = struct {
                 m.dragging = false;
                 m.stop();
             }
-            if (s.dragging) c.emit(.{ .kind = .drag_end, .node = c.list.items[s.drag.?].id, .pointer = id, .x = s.last_x, .y = s.last_y, .canceled = true });
+            if (s.slide) |p| widgets.commit(c, p);
+            if (s.dragging) {
+                const p = s.drag.?;
+                if (c.list.items[p].kind == .number_field) {
+                    widgets.commit(c, p);
+                } else c.emit(.{ .kind = .drag_end, .node = c.list.items[p].id, .pointer = id, .x = s.last_x, .y = s.last_y, .canceled = true });
+            }
             if (s.press) |p| if (!s.deferred) c.emit(.{ .kind = .canceled, .node = c.list.items[p].id, .pointer = id });
         }
         try c.refreshAll();
         try c.finish();
     }
 
-    /// A mouse with no button down is at (`x`, `y`): highlights the control under it. Ignored for touch.
+    /// A mouse with no button down is at (`x`, `y`): highlights the control under it and, after `tooltip_delay`, shows
+    /// its tooltip. Ignored for touch.
     pub fn hover(c: *Controls, x: f32, y: f32) Error!void {
         if (c.cfg.device != .mouse) return;
-        c.hover_ctl = try c.pressUnder(x, y);
+        const at = try c.underAt(x, y);
+        c.setHover(at);
+        try widgets.tipHover(c, at.ctl, x, y);
         try c.refreshAll();
+        try c.finish();
     }
 
     /// The mouse left the window.
     pub fn hoverLeave(c: *Controls) Error!void {
-        c.hover_ctl = null;
+        c.setHover(.{ .ctl = null, .handler = null });
+        try widgets.tipHover(c, null, 0, 0);
         try c.refreshAll();
+        try c.finish();
     }
 
     pub fn setDevice(c: *Controls, device: Device) Error!void {
         c.cfg.device = device;
-        if (device == .touch) c.hover_ctl = null;
+        if (device == .touch) {
+            c.setHover(.{ .ctl = null, .handler = null });
+            try widgets.hideTip(c);
+        }
         try c.refreshAll();
     }
 
+    /// The modifier keys held with the pointer, for Ctrl and Shift clicks in a multi-select list and Shift scrubbing
+    /// a number field. The host sets it before the pointer events it applies to.
+    pub fn setPointerMods(c: *Controls, mods: Mods) void {
+        c.mods = mods;
+    }
+
     /// Scrolls the scroll view under (`x`, `y`) by (`dx`, `dy`) canvas pixels, positive towards the end of the
-    /// content (a mouse wheel notch is typically `-notches * 48`).
+    /// content (a mouse wheel notch is typically `-notches * 48`). A focused slider or number field under the point
+    /// steps one notch instead (up raises the value).
     pub fn wheel(c: *Controls, x: f32, y: f32, dx: f32, dy: f32) Error!void {
         const h = try c.hitAt(x, y) orelse return;
+        if (!widgets.insideScope(c, h)) return;
+        if (c.focus_ctl) |f| {
+            const ctl = c.list.items[f];
+            if ((ctl.kind == .slider or ctl.kind == .number_field) and c.enabled(ctl.id) and isWithin(&c.screen.runtime, h, ctl.id)) {
+                try widgets.wheelValue(c, f, dy);
+                return;
+            }
+        }
         const sc = c.findScroll(h) orelse return;
         if (!c.enabled(c.list.items[sc].id)) return;
         const m = &c.list.items[sc].scroll;
@@ -693,7 +899,13 @@ pub const Controls = struct {
     fn activate(c: *Controls, ci: u32, pointer: u32, x: f32, y: f32) Error!void {
         const ctl = &c.list.items[ci];
         switch (ctl.kind) {
-            .tab_group, .scroll_view => {},
+            .tab_group, .scroll_view, .slider => {},
+            .number_field => c.emit(.{ .kind = .edit_request, .node = ctl.id, .pointer = pointer, .x = x, .y = y }),
+            .list_view => try widgets.clickRow(c, ci, x, y),
+            .dropdown => {
+                c.emit(.{ .kind = .clicked, .node = ctl.id, .pointer = pointer, .x = x, .y = y });
+                try widgets.openDropdown(c, ci);
+            },
             .text_input, .draggable => c.emit(.{ .kind = .clicked, .node = ctl.id, .pointer = pointer, .x = x, .y = y }),
             .button => {
                 c.emit(.{ .kind = .clicked, .node = ctl.id, .pointer = pointer, .x = x, .y = y });
@@ -714,7 +926,7 @@ pub const Controls = struct {
         }
     }
 
-    fn isWithin(rt: *const Tree, node: Id, ancestor: Id) bool {
+    pub fn isWithin(rt: *const Tree, node: Id, ancestor: Id) bool {
         const top = rt.slot(ancestor) orelse return false;
         var cur: ?Index = rt.slot(node);
         while (cur) |index| : (cur = rt.nodes[index].parent) if (index == top) return true;
@@ -793,6 +1005,10 @@ pub const Controls = struct {
     /// Handles a key press; returns whether it was consumed. See the module comment for the keys.
     pub fn key(c: *Controls, k: Key, mods: Mods) Error!bool {
         try c.validateFocus();
+        if (k == .escape and c.popup_len > 0) {
+            try widgets.closeTop(c);
+            return true;
+        }
         if (k == .tab) return c.moveFocus(mods.shift);
         const f = c.focus_ctl orelse return false;
         const ctl = &c.list.items[f];
@@ -801,6 +1017,15 @@ pub const Controls = struct {
             return true;
         }
         if (ctl.kind == .text_input) return false;
+        switch (ctl.kind) {
+            .slider, .number_field => if (try widgets.valueKey(c, f, k)) return true,
+            .list_view => return widgets.listKey(c, f, k, mods),
+            .dropdown => if (k == .down) {
+                try widgets.openDropdown(c, f);
+                return true;
+            },
+            else => {},
+        }
         switch (k) {
             .enter, .space => {
                 try c.activate(f, 0, 0, 0);
@@ -839,6 +1064,7 @@ pub const Controls = struct {
         c.focus_ctl = ci;
         if (ci) |now| c.emit(.{ .kind = .focus_changed, .node = c.list.items[now].id, .focused = true });
         try c.refreshAll();
+        if (ci) |now| try widgets.reveal(c, now);
     }
 
     fn visible(c: *const Controls, id: Id) bool {
@@ -849,17 +1075,13 @@ pub const Controls = struct {
         return true;
     }
 
-    fn focusable(c: *const Controls, ci: u32) bool {
+    pub fn focusable(c: *const Controls, ci: u32) bool {
         const ctl = &c.list.items[ci];
         return isFocusKind(ctl.kind) and c.enabled(ctl.id) and c.visible(ctl.id);
     }
 
     fn validateFocus(c: *Controls) Error!void {
         if (c.focus_ctl) |f| if (!c.focusable(f)) try c.setFocus(null);
-    }
-
-    fn preorderNext(rt: *const Tree, index: Index) ?Index {
-        return nextInSubtree(rt, 0, index);
     }
 
     fn moveFocus(c: *Controls, back: bool) Error!bool {
@@ -869,8 +1091,10 @@ pub const Controls = struct {
         var before: ?u32 = null;
         var after: ?u32 = null;
         var seen = false;
-        var i: ?Index = 0;
-        while (i) |index| : (i = preorderNext(rt, index)) {
+        // A modal popup traps the chain.
+        const scope: Index = if (widgets.modalNode(c)) |m| rt.slot(m) orelse 0 else 0;
+        var i: ?Index = scope;
+        while (i) |index| : (i = nextInSubtree(rt, scope, index)) {
             const ci = c.by_id.get(rt.publicId(index)) orelse continue;
             if (!c.focusable(ci)) continue;
             if (first == null) first = ci;
@@ -973,10 +1197,21 @@ pub const Controls = struct {
                 break;
             }
         }
+        var kept: usize = 0;
+        for (c.popups[0..c.popup_len]) |popup| {
+            if (rt.slot(popup.node) == null or (live_root and isWithin(rt, popup.node, root))) continue;
+            c.popups[kept] = popup;
+            kept += 1;
+        }
+        c.popup_len = kept;
+        if (c.tip.node) |n| if (rt.slot(n) == null or (live_root and isWithin(rt, n, root))) {
+            c.tip = .{};
+        };
         if (!any) return;
         if (c.focus_ctl) |f| if (c.list.items[f].drop) c.emit(.{ .kind = .focus_changed, .node = c.list.items[f].id });
         c.focus_ctl = c.survivor(c.focus_ctl);
         c.hover_ctl = c.survivor(c.hover_ctl);
+        c.tip.ctl = c.survivor(c.tip.ctl);
         for (&c.slots) |*s| {
             if (!s.active) continue;
             // What a pointer cancel would have said about a press or drag that dies with its control.
@@ -996,12 +1231,14 @@ pub const Controls = struct {
                 s.drag = null;
                 s.dragging = false;
             }
+            if (s.slide != null and c.survivor(s.slide) == null) s.slide = null;
         }
         for (&c.slots) |*s| {
             if (!s.active) continue;
             s.press = c.survivor(s.press);
             s.scroll = c.survivor(s.scroll);
             s.drag = c.survivor(s.drag);
+            s.slide = c.survivor(s.slide);
         }
         var w: usize = 0;
         for (c.list.items) |*ctl| {
@@ -1041,6 +1278,8 @@ pub const Controls = struct {
         c.by_id.clearRetainingCapacity();
         c.hover_ctl = null;
         c.focus_ctl = null;
+        c.popup_len = 0;
+        c.tip = .{};
         for (&c.slots) |*s| s.active = false;
         try c.bindTree(rt.publicId(0));
         for (old.items) |*o| {
@@ -1065,6 +1304,15 @@ pub const Controls = struct {
             o.group = "";
             n.scroll.x = o.scroll.x;
             n.scroll.y = o.scroll.y;
+            n.tooltip = o.tooltip;
+            if (n.kind == .slider or n.kind == .number_field) {
+                const ids = n.value;
+                n.value = o.value;
+                n.value.track = ids.track;
+                n.value.thumb = ids.thumb;
+                n.value.text = ids.text;
+                if (n.kind == .number_field) try widgets.writeText(c, ci);
+            }
             if (n.kind == .tab_group) if (o.selected) |sel| if (sel < n.tabs.len) try c.selectTabAt(ci, sel);
         }
         var flags = old_flags.iterator();
@@ -1161,7 +1409,7 @@ pub const Controls = struct {
 
     pub fn scrollTo(c: *Controls, id: Id, x: f32, y: f32) Error!void {
         const ci = c.controlOf(id) orelse return;
-        if (c.list.items[ci].kind != .scroll_view) return;
+        if (!scrolls(c.list.items[ci].kind)) return;
         c.list.items[ci].scroll.scrollTo(x, y);
         try c.finish();
     }
@@ -1169,16 +1417,157 @@ pub const Controls = struct {
     /// The scroll offset in canvas pixels, after the last range update.
     pub fn scrollOffset(c: *const Controls, id: Id) ?[2]f32 {
         const ctl = c.list.items[c.controlOf(id) orelse return null];
-        if (ctl.kind != .scroll_view) return null;
+        if (!scrolls(ctl.kind)) return null;
         return .{ ctl.scroll.x, ctl.scroll.y };
     }
 
-    /// Advances time: drag-speed sampling and scroll inertia.
+    // ── widgets ──────────────────────────────────────────────────────────────────────────────
+
+    /// Slider and number field: the range and the step (0 is continuous). Raises `value_changed` when the value had to
+    /// move into the range.
+    pub fn setRange(c: *Controls, id: Id, min: f32, max: f32, increment: f32) Error!void {
+        try widgets.setRange(c, id, min, max, increment);
+    }
+
+    /// Sets the value (clamped, snapped to the step); raises `value_changed` when it changes.
+    pub fn setValue(c: *Controls, id: Id, v: f32) Error!void {
+        try widgets.setValue(c, id, v);
+    }
+
+    pub fn value(c: *const Controls, id: Id) ?f32 {
+        return widgets.valueOf(c, id);
+    }
+
+    /// Number field: digits after the point.
+    pub fn setDecimals(c: *Controls, id: Id, decimals: u8) Error!void {
+        try widgets.setDecimals(c, id, decimals);
+    }
+
+    /// Slider: horizontal, vertical, or by the track's aspect (the default). A vertical slider grows upwards.
+    pub fn setOrientation(c: *Controls, id: Id, o: widgets.Orientation) Error!void {
+        try widgets.setOrientation(c, id, o);
+    }
+
+    /// Number field: canvas pixels of horizontal drag per step (default 8; ten times that with Shift).
+    pub fn setScrub(c: *Controls, id: Id, px: f32) Error!void {
+        try widgets.setScrub(c, id, px);
+    }
+
+    /// List view: creates the rows (see `widgets.setRows`). Allocates.
+    pub fn setRows(c: *Controls, list: Id, component: []const u8) Error!void {
+        try widgets.setRows(c, list, component);
+    }
+
+    /// List view: the number of items.
+    pub fn setCount(c: *Controls, list: Id, n: u32) Error!void {
+        try widgets.setCount(c, list, n);
+    }
+
+    /// List view of plain strings: the list fills each row's `Label`; the slice must outlive the list.
+    pub fn setItems(c: *Controls, list: Id, items: []const []const u8) Error!void {
+        try widgets.setItems(c, list, items);
+    }
+
+    pub fn setMultiSelect(c: *Controls, list: Id, on: bool) Error!void {
+        try widgets.setMultiSelect(c, list, on);
+    }
+
+    /// The items that are on screen: `first` and how many.
+    pub fn visibleRange(c: *Controls, list: Id) ?widgets.Range {
+        return widgets.visibleRange(c, list);
+    }
+
+    /// The row node that shows item `index` now, if any.
+    pub fn rowNode(c: *const Controls, list: Id, index: u32) ?Id {
+        return widgets.rowNode(c, list, index);
+    }
+
+    /// The next row that shows a new item and has not been filled; loop until null after input, `step`, `setCount`.
+    pub fn pollRow(c: *Controls, list: Id) ?widgets.RowRef {
+        return widgets.pollRow(c, list);
+    }
+
+    pub fn invalidateRows(c: *Controls, list: Id) void {
+        widgets.invalidateRows(c, list);
+    }
+
+    /// Selects one row (null clears). Raises `selected` when it changes.
+    pub fn select(c: *Controls, list: Id, index: ?u32) Error!void {
+        try widgets.select(c, list, index);
+    }
+
+    /// The selected row, or the active row of a multi selection.
+    pub fn selectedIndex(c: *const Controls, list: Id) ?u32 {
+        return c.list.items[widgets.listControl(c, list) orelse return null].list.cursor;
+    }
+
+    pub fn isSelected(c: *const Controls, list: Id, index: u32) bool {
+        return widgets.isSelected(&c.list.items[widgets.listControl(c, list) orelse return false].list, index);
+    }
+
+    pub fn selectedCount(c: *const Controls, list: Id) u32 {
+        return widgets.selectedCount(&c.list.items[widgets.listControl(c, list) orelse return 0].list);
+    }
+
+    /// Scrolls the minimum to show the row completely.
+    pub fn scrollToIndex(c: *Controls, list: Id, index: u32) Error!void {
+        try widgets.scrollToIndex(c, list, index);
+    }
+
+    /// PageUp and PageDown for the focused list view, slider or number field (`Key` has no page keys).
+    pub fn pageKey(c: *Controls, down: bool, mods: Mods) Error!bool {
+        try c.validateFocus();
+        const f = c.focus_ctl orelse return false;
+        return switch (c.list.items[f].kind) {
+            .list_view => widgets.listPage(c, f, down, mods),
+            .slider, .number_field => widgets.valuePage(c, f, down),
+            else => false,
+        };
+    }
+
+    /// Opens `node` as a popup (see `widgets.PopupOptions`). The node is a hidden child of the overlay root.
+    pub fn openPopup(c: *Controls, node: Id, options: widgets.PopupOptions) Error!void {
+        try widgets.openPopup(c, node, options);
+    }
+
+    pub fn closePopup(c: *Controls, node: Id) Error!void {
+        try widgets.closePopup(c, node);
+    }
+
+    pub fn isPopupOpen(c: *const Controls, node: Id) bool {
+        return widgets.isOpen(c, node);
+    }
+
+    pub fn setDropdown(c: *Controls, dropdown: Id, popup: Id, items: []const []const u8) Error!void {
+        try widgets.setDropdown(c, dropdown, popup, items);
+    }
+
+    /// Sets the dropdown's current item; raises `selected` when it changes.
+    pub fn setDropdownSelected(c: *Controls, dropdown: Id, index: ?u32) Error!void {
+        try widgets.setDropdownSelected(c, dropdown, index);
+    }
+
+    pub fn dropdownSelected(c: *const Controls, dropdown: Id) ?u32 {
+        return widgets.dropdownSelected(c, dropdown);
+    }
+
+    /// Tooltip text for a bound control (borrowed); empty removes it.
+    pub fn setTooltip(c: *Controls, id: Id, text: []const u8) void {
+        if (c.controlOf(id)) |ci| c.list.items[ci].tooltip = text;
+    }
+
+    /// The node that shows tooltips (hidden, in the overlay, text on it or on a `Label` below it).
+    pub fn setTooltipNode(c: *Controls, node: Id) Error!void {
+        try widgets.setTooltipNode(c, node);
+    }
+
+    /// Advances time: drag-speed sampling, scroll inertia and the tooltip delay.
     pub fn step(c: *Controls, dt: f32) Error!void {
         c.time += dt;
         for (c.list.items) |*ctl| {
-            if (ctl.kind == .scroll_view) _ = ctl.scroll.step(dt, c.cfg.scroll);
+            if (scrolls(ctl.kind)) _ = ctl.scroll.step(dt, c.cfg.scroll);
         }
+        try widgets.tipStep(c, dt);
         try c.finish();
     }
 
@@ -1193,7 +1582,7 @@ pub const Controls = struct {
     }
 
     /// Selects a state; false when the node has no such category or state.
-    fn setState(c: *Controls, id: Id, category: []const u8, state: []const u8) Error!bool {
+    pub fn setState(c: *Controls, id: Id, category: []const u8, state: []const u8) Error!bool {
         c.screen.runtime.setState(id, category, state) catch |err| switch (err) {
             error.UnknownState, error.UnknownNode => return false,
             else => return err,
@@ -1208,6 +1597,9 @@ pub const Controls = struct {
             .toggle => if (gum) "ToggleCategory" else "toggle",
             .check_box => if (gum) "CheckBoxCategory" else "check_box",
             .radio_button => if (gum) "RadioButtonCategory" else "radio_button",
+            .slider => if (gum) "SliderCategory" else "slider",
+            .number_field => "number_field",
+            .dropdown => "dropdown",
             else => return null,
         };
         const base: []const u8 = switch (v.base) {
@@ -1218,7 +1610,7 @@ pub const Controls = struct {
             .focused => if (gum) "Focused" else "focused",
         };
         const suffix: []const u8 = switch (k) {
-            .button => "",
+            .button, .slider, .number_field, .dropdown => "",
             .toggle => if (v.checked == true) (if (gum) "On" else "_on") else (if (gum) "Off" else "_off"),
             else => if (v.checked) |on|
                 (if (on) (if (gum) "On" else "_on") else (if (gum) "Off" else "_off"))
@@ -1240,12 +1632,12 @@ pub const Controls = struct {
     }
 
     fn pushedOn(c: *const Controls, ci: u32) bool {
-        for (c.slots) |s| if (s.active and s.press == ci and s.over) return true;
+        for (c.slots) |s| if (s.active and ((s.press == ci and s.over) or s.slide == ci or (s.dragging and s.drag == ci))) return true;
         return false;
     }
 
     fn anyPress(c: *const Controls) bool {
-        for (c.slots) |s| if (s.active and (s.press != null or s.dragging)) return true;
+        for (c.slots) |s| if (s.active and (s.press != null or s.dragging or s.slide != null)) return true;
         return false;
     }
 
@@ -1253,7 +1645,7 @@ pub const Controls = struct {
     fn isCaptured(c: *const Controls, press: ?u32, scroll_view: ?u32) bool {
         for (c.slots) |s| {
             if (!s.active) continue;
-            if (press != null and (s.press == press or s.drag == press)) return true;
+            if (press != null and (s.press == press or s.drag == press or s.slide == press)) return true;
             if (scroll_view != null and s.scroll == scroll_view) return true;
         }
         return false;
@@ -1271,10 +1663,7 @@ pub const Controls = struct {
 
     fn refreshAll(c: *Controls) Error!void {
         for (c.list.items, 0..) |*ctl, i| {
-            switch (ctl.kind) {
-                .button, .toggle, .check_box, .radio_button => {},
-                else => continue,
-            }
+            if (!hasVisual(ctl.kind)) continue;
             var v = c.desired(@intCast(i));
             if (ctl.applied) |a| if (a.base == v.base and a.checked == v.checked) continue;
             ctl.applied = v;
@@ -1288,16 +1677,19 @@ pub const Controls = struct {
         }
     }
 
-    /// Keeps every scroll view inside its range and writes its offset into the inner panel.
-    fn finish(c: *Controls) Error!void {
+    /// Keeps every scroll view inside its range and writes its offset into the inner panel; a list view then binds
+    /// its rows to the window, and a slider moves its thumb.
+    pub fn finish(c: *Controls) Error!void {
         const rt = &c.screen.runtime;
         _ = try ui.layout.ensure(rt, c.screen.view);
-        for (c.list.items) |*ctl| {
-            if (ctl.kind != .scroll_view) continue;
+        for (c.list.items, 0..) |*ctl, i| {
+            if (ctl.kind == .slider) try widgets.placeThumb(c, @intCast(i));
+            if (!scrolls(ctl.kind)) continue;
             const clip = rt.slot(ctl.clip) orelse continue;
             const inner = rt.slot(ctl.inner) orelse continue;
             ctl.scroll.setMax(rt.nodes[inner].rect.w - rt.nodes[clip].rect.w, rt.nodes[inner].rect.h - rt.nodes[clip].rect.h);
             try c.screen.node(ctl.inner).setPositionOffset(.{ 0 - ctl.scroll.x, 0 - ctl.scroll.y });
+            if (ctl.kind == .list_view) try widgets.syncRows(c, @intCast(i));
         }
     }
 };
