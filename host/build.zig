@@ -273,10 +273,8 @@ pub fn build(b: *std.Build) void {
     edit_test.dependOn(&model_run.step);
     test_step.dependOn(&model_run.step);
 
-    const imgui = b.lazyDependency("imgui", .{}) orelse return;
-    const cimgui = b.lazyDependency("cimgui", .{}) orelse return;
-    const patched = animEditPatched(b, imgui, cimgui);
-    const anim_edit = addAnimEdit(b, native, gabkit_dep, imgui, cimgui, patched);
+    const imgui_sources = imguiSources(b) orelse return;
+    const anim_edit = addAnimEdit(b, native, gabkit_dep, addImgui(b, native, imgui_sources));
     b.installArtifact(anim_edit);
     const anim_edit_run = b.addRunArtifact(anim_edit);
     anim_edit_run.addPassthruArgs();
@@ -291,7 +289,7 @@ pub fn build(b: *std.Build) void {
     }
 
     // Headless UI shot of the generated army set, like the army check; skips without a Vulkan device.
-    const anim_edit_debug = addAnimEdit(b, debug, gabkit_dep, imgui, cimgui, patched);
+    const anim_edit_debug = addAnimEdit(b, debug, gabkit_dep, addImgui(b, debug, imgui_sources));
     const anim_edit_shot = b.addRunArtifact(anim_edit_debug);
     anim_edit_shot.addArgs(&.{ "--shot", "artifacts/anim-edit-shot.png", "--frames", "4", "--no-gpu-ok" });
     anim_edit_shot.addDirectoryArg(army_art);
@@ -697,15 +695,20 @@ fn addDemo(
     return demo;
 }
 
-/// Source patches the editor needs, read and applied once however many executables use them.
-const AnimEditPatched = struct {
+/// The Dear ImGui dependencies and the source patches they need, resolved and applied once however many
+/// executables use them. Only the root build gets here: the dependencies are lazy, so downstream packages never fetch them.
+const ImguiSources = struct {
+    imgui: *std.Build.Dependency,
+    cimgui: *std.Build.Dependency,
     /// imgui_impl_sdlgpu3.cpp with depth clip on.
     gpu_backend: std.Build.LazyPath,
     /// A header that includes the patched cimgui.h beside it.
     cimgui_wrapper: std.Build.LazyPath,
 };
 
-fn animEditPatched(b: *std.Build, imgui: *std.Build.Dependency, cimgui: *std.Build.Dependency) AnimEditPatched {
+fn imguiSources(b: *std.Build) ?ImguiSources {
+    const imgui = b.lazyDependency("imgui", .{}) orelse return null;
+    const cimgui = b.lazyDependency("cimgui", .{}) orelse return null;
     const files = b.addWriteFiles();
     const io = b.graph.io;
     // The host's GPU device runs without FEATURE_DEPTH_CLAMPING, so SDL requires depth clip on in every pipeline.
@@ -723,23 +726,24 @@ fn animEditPatched(b: *std.Build, imgui: *std.Build.Dependency, cimgui: *std.Bui
     const header = cimgui_dir.readFileAlloc(io, "cimgui.h", b.allocator, .limited(1 << 20)) catch @panic("Cannot read cimgui.h");
     _ = files.add("cimgui.h", patchStb(b.allocator, header, "struct ImGuiContext\n{", "struct ImGuiContext_gk_full\n{"));
     const wrapper = files.add("gk_cimgui.h", "#define CIMGUI_DEFINE_ENUMS_AND_STRUCTS 1\nstruct ImGuiContext { int gk_unused; };\n#include \"cimgui.h\"\n");
-    return .{ .gpu_backend = gpu_backend, .cimgui_wrapper = wrapper };
+    return .{ .imgui = imgui, .cimgui = cimgui, .gpu_backend = gpu_backend, .cimgui_wrapper = wrapper };
 }
 
-/// The animation editor: Dear ImGui (cimgui's C API over the imgui dependency's sources) with the SDL3 and
-/// SDL GPU backends behind a small C++ shim, plus the in-process sprite baker.
-fn addAnimEdit(
-    b: *std.Build,
-    m: Modules,
-    gabkit: *std.Build.Dependency,
-    imgui: *std.Build.Dependency,
-    cimgui: *std.Build.Dependency,
-    patched: AnimEditPatched,
-) *std.Build.Step.Compile {
+/// Dear ImGui built for the target and optimize mode of one `Modules`.
+const Imgui = struct {
+    /// Static library: imgui, the SDL3 and patched SDL GPU backends, cimgui and the C++ shim.
+    lib: *std.Build.Step.Compile,
+    /// The shell (`tools/imgui/imgui.zig`) that tools import as `gk_imgui`; it re-exports cimgui as `c`.
+    shell: *std.Build.Module,
+};
+
+/// Dear ImGui (cimgui's C API over the imgui dependency's sources) with the SDL3 and SDL GPU backends behind a
+/// small C++ shim, and the Zig shell over them.
+fn addImgui(b: *std.Build, m: Modules, src: ImguiSources) Imgui {
     const target = m.host.resolved_target.?;
     const optimize = m.host.optimize.?;
-    const imgui_root = imgui.path(".");
-    const cimgui_root = cimgui.path(".");
+    const imgui_root = src.imgui.path(".");
+    const cimgui_root = src.cimgui.path(".");
     // cimgui.cpp includes "./imgui/imgui.h" and "./imgui/imgui_internal.h": forward them to the real headers.
     const headers = b.addWriteFiles();
     _ = headers.add("imgui/imgui.h", "#include <imgui.h>\n");
@@ -756,23 +760,42 @@ fn addAnimEdit(
         "imgui.cpp",                    "imgui_demo.cpp", "imgui_draw.cpp", "imgui_tables.cpp", "imgui_widgets.cpp",
         "backends/imgui_impl_sdl3.cpp",
     }, .flags = flags });
-    mod.addCSourceFile(.{ .file = patched.gpu_backend, .flags = flags });
+    mod.addCSourceFile(.{ .file = src.gpu_backend, .flags = flags });
     mod.addCSourceFile(.{ .file = cimgui_root.path(b, "cimgui.cpp"), .flags = flags });
-    mod.addCSourceFile(.{ .file = b.path("tools/anim-edit/gk_imgui_backend.cpp"), .flags = flags });
+    mod.addCSourceFile(.{ .file = b.path("tools/imgui/gk_imgui_backend.cpp"), .flags = flags });
     const lib = b.addLibrary(.{ .name = "imgui", .root_module = mod, .linkage = .static });
 
     const translate = b.addTranslateC(.{
-        .root_source_file = patched.cimgui_wrapper,
+        .root_source_file = src.cimgui_wrapper,
         .target = target,
         .optimize = optimize,
         .link_libc = true,
     });
+    const shell = b.createModule(.{
+        .root_source_file = b.path("tools/imgui/imgui.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "gk_host", .module = m.host },
+            .{ .name = "cimgui", .module = translate.createModule() },
+        },
+    });
+    return .{ .lib = lib, .shell = shell };
+}
 
-    const exe = executable(b, m, "anim-edit", "tools/anim-edit.zig");
-    exe.root_module.addImport("cimgui", translate.createModule());
+/// An executable with the host module, the ImGui shell (`@import("gk_imgui")`) and the ImGui library linked.
+fn addImguiTool(b: *std.Build, m: Modules, imgui: Imgui, name: []const u8, root_source: []const u8) *std.Build.Step.Compile {
+    const exe = executable(b, m, name, root_source);
+    exe.root_module.addImport("gk_imgui", imgui.shell);
+    exe.root_module.linkLibrary(imgui.lib);
+    return exe;
+}
+
+/// The animation editor: the ImGui shell plus the in-process sprite baker.
+fn addAnimEdit(b: *std.Build, m: Modules, gabkit: *std.Build.Dependency, imgui: Imgui) *std.Build.Step.Compile {
+    const exe = addImguiTool(b, m, imgui, "anim-edit", "tools/anim-edit.zig");
     exe.root_module.addImport("gk_anim", gabkit.module("gk_anim"));
     exe.root_module.addImport("gk_sprite_bake", gabkit.module("gk_sprite_bake"));
-    exe.root_module.linkLibrary(lib);
     return exe;
 }
 
