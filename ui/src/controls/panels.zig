@@ -20,6 +20,7 @@ const Error = controls.Error;
 const Key = controls.Key;
 const Mods = controls.Mods;
 
+// ponytail: a mirrored (RTL) row would swap the panes' sides; the divider maths here assumes the layout is not mirrored.
 /// Canvas pixels an arrow key moves the divider (four times that with Shift).
 pub const key_step: f32 = 16;
 /// Seconds between the two clicks of a collapsing double click.

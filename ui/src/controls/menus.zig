@@ -19,6 +19,8 @@ const Key = controls.Key;
 const Mods = controls.Mods;
 
 /// Menu levels: a menu and two nested submenus.
+/// ponytail: three levels and a popup's row count (the pool is the popup's children, no scrolling menu); raise `max_depth`
+/// (and `widgets.max_popups`) and give the skin more popups and rows when a menu needs them.
 pub const max_depth = 3;
 const shortcut_bytes = 48;
 
@@ -637,6 +639,8 @@ fn openKey(c: *Controls, n: usize, k: Key) Error!bool {
     return true;
 }
 
+// ponytail: a mnemonic is the first letter of a label (no `&` marker, no underline, no Alt+letter); a marker would need a
+// rich label per row.
 fn labelStarts(label: []const u8, ch: u8) bool {
     for (label) |b| {
         if (b == ' ' or b == '&') continue;

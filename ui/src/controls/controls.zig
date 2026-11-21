@@ -21,6 +21,9 @@
 //! | number field  | `number_field`             | none                                         |
 //! | list view     | `list_view`                | none                                         |
 //! | dropdown      | `dropdown`                 | none                                         |
+//! | menu bar      | `menu_bar`                 | none                                         |
+//! | splitter      | `splitter`                 | none                                         |
+//! | colour picker | `color_picker`             | none                                         |
 //!
 //! States: native `enabled`, `highlighted`, `pushed`, `disabled`, `focused`; Gum `Enabled`, `Highlighted`, `Pushed`,
 //! `Disabled`, `Focused`. Checked kinds append `_on`, `_off` or `_indeterminate` (`pushed_on`) or `On`, `Off`,
@@ -81,6 +84,26 @@
 //! * A press focuses a slider, number field, list view or dropdown (as a text input), and focusing any control scrolls
 //!   the scroll views around it the minimum that shows it.
 //!
+//! The U4e editor widgets (`menus.zig`, `panels.zig` and `color.zig` hold the logic):
+//! * Menu bar: a `menu_bar` node whose items `item1`..`itemN` (buttons with a `Label`) show the labels of `setMenuBar`;
+//!   the menu popups are given by `setMenuPopups(&.{menu, submenu, subsubmenu}, label_bytes)`: hidden children of the
+//!   screen root whose children are the row pool, each row with `Label`, optional `Shortcut`, `Check`, `Dot`, `Arrow`
+//!   and the `menu_row` states `normal`, `highlighted`, `disabled`, `separator`. Items are a caller-owned `[]menus.Item`
+//!   (kind item, check, radio, separator or submenu; id, label, shortcut text, `checked`, `disabled`, `sub`).
+//!   `openContextMenu(items, x, y)` opens one at a pointer position. Events: `menu_activated` (`index` is the item id).
+//!   Alt (a `Key.alt` the host sends for a lone Alt) or F10 focuses the bar; `shortcut(press, mods)` runs a bound item
+//!   and `menuChar(letter)` is a mnemonic; arrows, Enter and Escape navigate. See the editkit demo for the wiring.
+//! * Splitter: a `splitter` node, a row or a column, with children `First`, `Divider` and `Second` (a pane may hold
+//!   another splitter). `setSplitter` gives the mode (ratio, fixed first or fixed second pane), the size and the minimum
+//!   sizes; the divider (category `divider`) drags without slop, takes arrow keys, Home, End and Enter when focused, and a
+//!   double click collapses the first pane. `cursorHint()` says which resize cursor to show. Event `split_changed`.
+//! * Colour picker: a `color_picker` node with `Sv`, `SvMarker`, `Hue`, `HueMarker` (and optionally `Alpha`,
+//!   `AlphaMarker`, `SvBase`, `SvWhite`, `SvBlack`, `HueBar`, `AlphaBar`, `New`, `Old`, number fields `R`, `G`, `B`, `A`, a
+//!   `Palette` row `p1`..`pN` and the caller's `Hex` text field); call `color.registerRamps(screen)` before `init`.
+//!   `setColor`, `colorOf`, `setOldColor`, `setPalette`, `colorHex`, `setColorHex`; events `color_changed` and
+//!   `color_committed` (`index` is 0xRRGGBBAA).
+//! * A node named `VThumb` inside a scroll view or list view is sized and moved as a scroll indicator.
+//!
 //! Rules carried over from Gum (`FrameworkElement.GetDesiredState`, `InteractiveGue`, `ButtonBase`):
 //! * Desired state: disabled; pushed while a pointer pressed it and is still over it; focused; highlighted while a mouse
 //!   hovers it and nothing is pressed (never for touch); else enabled.
@@ -125,7 +148,8 @@
 //!
 //! Allocation: `init`, `bind`, `bindTree`, `forget`, `rebind`, `setRadioGroup`, `setRows`, `setMultiSelect`, `setCount`
 //! of a multi list, `setDropdown`, `setTooltipNode` and the first `setEnabled(id, false)` of
-//! a node allocate (a node's path is kept for `rebind`). Pointer, hover, wheel, key, `step`, `poll` and the setters
+//! a node allocate (a node's path is kept for `rebind`), as do `setMenuPopups`, `setMenuBar`, `setPalette` and binding a menu
+//! bar, splitter or colour picker (their part lists). Pointer, hover, wheel, key, `step`, `poll` and the setters
 //! allocate nothing once the tree and its layout are warm; the event queue is a fixed ring (`Config.event_capacity`,
 //! `dropped` counts overflow). The one exception is state recording for hot reload (`Tree.remember`), which may
 //! allocate.
@@ -2093,6 +2117,7 @@ pub const Controls = struct {
         }
     }
 
+    // ponytail: the indicator is not a control (no drag, no track click); a scrollbar control would bind `VThumb` as a slider.
     /// The scroll indicator: a node named `VThumb` (anchored at the top end of the clip, 2 pixels in) is hidden while
     /// everything fits, else sized to the visible share of the content (at least 16 pixels) and moved along the clip.
     /// It only shows the position; it is not a control.

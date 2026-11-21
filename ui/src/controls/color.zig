@@ -155,6 +155,8 @@ pub fn parseHex(text: []const u8) ?[4]u8 {
 
 // ── the picker ───────────────────────────────────────────────────────────────────────────────
 
+// ponytail: the strips are horizontal (the marker only moves along x) and the areas have no keyboard control; the number
+// fields and the hex field are the keyboard path. A vertical hue strip would read the area's aspect like the slider does.
 /// Which part of the picker a colour area is.
 pub const Part = enum(u8) { sv, hue, alpha };
 
