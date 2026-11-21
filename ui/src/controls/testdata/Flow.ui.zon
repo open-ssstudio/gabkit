@@ -1,0 +1,14 @@
+.{
+    .kind = .screen,
+    .name = "Flow",
+    .canvas = .{ 240, 600 },
+    .root = .{
+        .name = "Root",
+        .layout = .{ .column = .{} },
+        .children = .{
+            .{ .name = "Hint", .instance = "Btn" },
+            .{ .name = "InFlow", .instance = "Pop", .overrides = .{ .visible = false } },
+            .{ .name = "Out", .instance = "Pop", .overrides = .{ .visible = false, .ignore_layout = true } },
+        },
+    },
+}

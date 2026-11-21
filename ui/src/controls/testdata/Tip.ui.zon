@@ -1,0 +1,15 @@
+.{
+    .kind = .component,
+    .name = "Tip",
+    .root = .{
+        .name = "Tip",
+        .size = .{ .w = 80, .h = 20 },
+        .children = .{
+            .{
+                .name = "Label",
+                .size = .{ .w = 80, .h = 20 },
+                .text = .{ .style = "body", .wrap = .none },
+            },
+        },
+    },
+}

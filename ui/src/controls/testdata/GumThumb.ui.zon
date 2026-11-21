@@ -1,0 +1,18 @@
+.{
+    .kind = .component,
+    .name = "GumThumb",
+    .root = .{
+        .name = "GumThumb",
+        .size = .{ .w = 20, .h = 20 },
+    },
+    .behaviors = .{"ButtonBehavior"},
+    .states = .{
+        .ButtonCategory = .{
+            .Enabled = .{.{ "", .alpha, 20 }},
+            .Highlighted = .{.{ "", .alpha, 30 }},
+            .Pushed = .{.{ "", .alpha, 40 }},
+            .Disabled = .{.{ "", .alpha, 50 }},
+            .Focused = .{.{ "", .alpha, 60 }},
+        },
+    },
+}

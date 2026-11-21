@@ -1,0 +1,11 @@
+.{
+    .kind = .component,
+    .name = "Pop",
+    .root = .{
+        .name = "Pop",
+        .size = .{ .w = 100, .h = 90 },
+        .children = .{
+            .{ .name = "List", .instance = "LList" },
+        },
+    },
+}

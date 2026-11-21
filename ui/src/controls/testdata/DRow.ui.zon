@@ -1,0 +1,22 @@
+.{
+    .kind = .component,
+    .name = "DRow",
+    .root = .{
+        .name = "DRow",
+        .size = .{ .w = .{ .percent = 100 }, .h = .fit },
+        .children = .{
+            .{
+                .name = "Label",
+                .size = .{ .w = .{ .percent = 100 }, .h = .fit },
+                .text = .{ .style = "body", .wrap = .word },
+            },
+        },
+    },
+    .states = .{
+        .list_row = .{
+            .normal = .{.{ "", .alpha, 100 }},
+            .selected = .{.{ "", .alpha, 110 }},
+            .highlighted = .{.{ "", .alpha, 120 }},
+        },
+    },
+}

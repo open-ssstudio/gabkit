@@ -586,6 +586,45 @@ One engine for all text, every script, English included. The U3 [text implementa
     drawn under the first line of the composition. Mouse selection and wheel scrolling of the text are not built.
     A multi-line input still enforces the byte and codepoint limits; `\n` counts as one codepoint and one byte.
   GabKit.Mono and the `gum/` runtime remain solely for snkrx until its Zig port, then both are removed.
+- **Game widgets (U4d)** live in `gk_ui_controls.widgets` behind `Controls` (header of `controls.zig` has the
+  node names and states). **Slider** (`slider`, Gum `SliderBehavior`; nodes `Track` and `Thumb`, Gum `TrackInstance`
+  and `ThumbInstance`): press on the track jumps, the thumb drags with no slop, keys and the wheel step it,
+  `value_changed` is live and `value_committed` fires on release or one key step; the thumb moves with
+  `setPositionOffset`, so no relayout per frame; vertical by the track's aspect. **Number field** (`number_field`): a
+  horizontal drag scrubs the value (Shift slower), Up, Down and the wheel step it, a click raises `edit_request` so the
+  game swaps in a `TextInput`. **List view** (`list_view`, `list_row` states, `list.zig`): a scroll
+  view whose rows are a pool of runtime items sized for the viewport plus a margin; item k is shown by pool slot k mod
+  pool size and placed with a position offset, so scrolling rebinds only rows that left the window (`pollRow` tells the
+  caller which to fill, or `setItems` fills `Label`s) and allocates nothing. It reuses the scroll physics and
+  paint-table scrolling of the scroll view. Single or Ctrl and Shift multi selection, keyboard navigation (page keys by
+  the viewport's height) and `scrollToIndex`. *Recycling contract:* a fixed-height row component gives offsets
+  `index * height`; a row component sized `.fit` in height (text wrapped at the list width) gives a dynamic list whose
+  per-item heights live in a Fenwick tree (allocated by `setCount`/`setRows` only), so item at offset and offset of
+  item are O(log n). Unmeasured items use `RowsOptions.estimate` (`setEstimatedRowHeight`, `setRowHeight` for exact
+  heights the game knows); a row is measured when filled (laid out, its height read), and the first visible row, or
+  the `scrollToIndex` target until the user scrolls, keeps its on-screen place while heights change, so content never
+  jumps in either direction. The pool is sized from `RowsOptions.min_row_height` (default the height of the empty row; a hidden list has none, so pass it; at most 256 rows); items
+  visible beyond the pool stay blank and are counted by `poolShort` (the pool never grows while scrolling). Dynamic
+  scrolling allocates nothing once the text engine has cached its first rows. `setCount` adds or drops items at the end only; `insertItems` and
+  `removeItems` change the front or the middle (prepending older chat entries) and move the measured heights, the
+  selection, the cursor and the scroll anchor with their items, so what is on screen stays put. A different width of the
+  list (resize, rotation) wraps the text differently: every height is measured again, anchored. `resetHeights` does the
+  same on demand. A failed allocation in `setCount`, `insertItems` or `removeItems` changes nothing; one in `setRows` leaves the list without rows (call it again). `setRows` after a resize measures again too. **Popup layer:** popup and tooltip nodes are hidden
+  direct children of the screen root, placed after everything else (`openPopup` and `setTooltipNode` reject any other
+  parent). They paint last and hit first without a second screen or any hit-order code, and a host `hit_policy` still
+  reaches them (only the root may search children outside its own rectangle). `Controls` adds the modal rules (outside press closes and is swallowed, Tab trapped, Escape, focus in and
+  back, `popup_closed`) and places popups next to an anchor, flipping above when there is no room. **Dropdown**
+  (`dropdown`) opens a popup list view and raises `selected`; **tooltip** shows a node after a mouse hover delay.
+  Focusing a control scrolls the scroll views around it into view. The gallery's second and third tabs show them
+  (`--check` scripts them and counts input allocation; `--shot FILE.png` also writes `FILE-widgets.png`,
+  `FILE-list.png`, `FILE-dropdown.png`). Notes: `setRows` reads the
+  list's laid-out viewport; a hidden list without a pixel height fails with `NotLaidOut` unless `RowsOptions.viewport`
+  is given. After a hot reload re-run `setRows`, `setDropdown` and `setTooltipNode` (slider and number values, tooltip
+  text, scroll offsets and the dropdown selection carry over). The wheel steps a slider or number field only while it
+  is focused. A mirrored (RTL) horizontal slider has its minimum on the right. A number field in a scroll view hands a
+  mostly vertical drag to the scroll view. A pointer press focuses a control without scrolling; Tab, arrows and
+  `focus()` scroll it into view. Tooltip text longer than `Config.tooltip_bytes` is cut, number fields allow at most 9
+  decimals. PageUp and PageDown are `Key`s: they page a list by the viewport's height and step a slider or number field ten times.
 - **Link taps:** call `Screen.linkAt` with device-pixel coordinates on a tap. It lays out pending
   changes and checks link advance cells, including linked whitespace, on the frontmost node selected
   by the normal hit test. Use `Screen.linkAtWithPolicy` if the host supplies a policy to `Screen.hitTest`.
@@ -809,7 +848,7 @@ edits.
 | U4a | Zig host API, states, hit testing, runtime item factory, rect and size read-back, paint-only scrolling and transforms, shaped text and baked font catalogs, generated typed Zig bindings | Zig hosts can drive imported screens with real text, typed access and runtime items. snkrx’s Name input follows in U4b |
 | U4b | Paint rotation (P9 done), state transitions (done), text input and soft keyboard, resss02's gumkit emits ZON (done) | snkrx's Name popup moves; resss02's Gum project and .NET tooling are removed (done: resss02 gumkit writes ZON only) |
 | U4c | Controls foundation: `gk_ui_controls.Controls` (button, toggle, check box, radio, tabs, scroll view, draggable, text input focus), hover, wheel and cursor shapes in the host, keyboard focus | The gum controls and their tests run on `Screen`; `zig build controls-demo -- --check` and `--shot` pass in `host/` |
-| U4d | Game widgets: slider and number field, a long recycled list, a popup layer with dropdown and tooltip, text input scroll-to-caret and multi-line (text input part done: scroll-to-caret, multi-line, gallery long field and notes box) | Each widget has tests, a gallery entry and a headless check |
+| U4d | Game widgets: slider and number field, a long recycled list (fixed and dynamic row heights), a popup layer with dropdown and tooltip, text input scroll-to-caret and multi-line (done: widget tests in `widgets_test.zig`, gallery tabs two and three and the long field and notes box, `--check`) | Each widget has tests, a gallery entry and a headless check |
 | U4e | Editor widgets: tree view, property grid, colour picker, menu bar and context menus, splitter panels, an editor skin | The editor's panels are `.ui.zon` built from them |
 | U5 | Editor: viewer and inspector | Open, preview, select, edit, drag, undo, save back |
 | U6 | Editor: structure, states, assets | A new screen built only in the editor |

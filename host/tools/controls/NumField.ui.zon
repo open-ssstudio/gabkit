@@ -1,0 +1,26 @@
+.{
+    .kind = .component,
+    .name = "NumField",
+    .root = .{
+        .name = "NumField",
+        .size = .{ .w = 140, .h = 34 },
+        .children = .{
+            .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "#1B1E26" } },
+            .{
+                .name = "Value",
+                .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } },
+                .text = .{ .style = "ui", .str = "0", .halign = .center, .valign = .center, .wrap = .none, .tint = "#FFFFFF" },
+            },
+        },
+    },
+    .behaviors = .{"number_field"},
+    .states = .{
+        .number_field = .{
+            .enabled = .{.{ "Bg", .tint, "#1B1E26" }},
+            .highlighted = .{.{ "Bg", .tint, "#2A3042" }},
+            .pushed = .{.{ "Bg", .tint, "#3B5BA5" }},
+            .disabled = .{.{ "Bg", .tint, "#22252C" }},
+            .focused = .{.{ "Bg", .tint, "#27407C" }},
+        },
+    },
+}

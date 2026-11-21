@@ -1,0 +1,25 @@
+.{
+    .kind = .component,
+    .name = "Dd",
+    .root = .{
+        .name = "Dd",
+        .size = .{ .w = 100, .h = 30 },
+        .children = .{
+            .{
+                .name = "Label",
+                .size = .{ .w = 100, .h = 30 },
+                .text = .{ .style = "body", .wrap = .none },
+            },
+        },
+    },
+    .behaviors = .{"dropdown"},
+    .states = .{
+        .dropdown = .{
+            .enabled = .{.{ "", .alpha, 20 }},
+            .highlighted = .{.{ "", .alpha, 30 }},
+            .pushed = .{.{ "", .alpha, 40 }},
+            .disabled = .{.{ "", .alpha, 50 }},
+            .focused = .{.{ "", .alpha, 60 }},
+        },
+    },
+}

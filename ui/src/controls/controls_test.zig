@@ -9,32 +9,37 @@ const EventKind = kit.controls.EventKind;
 const Key = kit.Key;
 const t = std.testing;
 
-const enabled: u8 = 0;
-const highlighted: u8 = 1;
-const pushed: u8 = 2;
-const disabled: u8 = 3;
-const focused: u8 = 4;
-const off: u8 = 0;
-const on: u8 = 1;
-const indeterminate: u8 = 2;
+pub const enabled: u8 = 0;
+pub const highlighted: u8 = 1;
+pub const pushed: u8 = 2;
+pub const disabled: u8 = 3;
+pub const focused: u8 = 4;
+pub const off: u8 = 0;
+pub const on: u8 = 1;
+pub const indeterminate: u8 = 2;
 
-fn code(base: u8, checked: u8) u8 {
+pub fn code(base: u8, checked: u8) u8 {
     return 20 + 10 * base + 3 * checked;
 }
 
-const Rig = struct {
+pub const Rig = struct {
     arena: std.heap.ArenaAllocator,
     project: ui.Project,
     engine: shaped.Engine,
     screen: ui.Screen,
     c: Controls,
 
-    fn init(rig: *Rig, a: std.mem.Allocator, cfg: kit.controls.Config) !void {
+    pub fn init(rig: *Rig, a: std.mem.Allocator, cfg: kit.controls.Config) !void {
         try rig.initPixels(a, cfg, .{ 240, 600 });
     }
 
     /// `pixels` larger than the 240 x 600 canvas scale the view: 480 x 1200 is a 2x screen.
-    fn initPixels(rig: *Rig, a: std.mem.Allocator, cfg: kit.controls.Config, pixels: [2]f32) !void {
+    pub fn initPixels(rig: *Rig, a: std.mem.Allocator, cfg: kit.controls.Config, pixels: [2]f32) !void {
+        try rig.initScreen(a, cfg, pixels, "Controls");
+    }
+
+    /// The same, for another screen of the test project.
+    pub fn initScreen(rig: *Rig, a: std.mem.Allocator, cfg: kit.controls.Config, pixels: [2]f32, name: []const u8) !void {
         rig.arena = .init(a);
         errdefer rig.arena.deinit();
         var diag: std.zon.parse.Diagnostics = undefined;
@@ -48,12 +53,12 @@ const Rig = struct {
         errdefer rig.project.deinit();
         rig.engine = try catalog.createEngine(shaped, a, rig.project, shaped.bundled_assets, .{});
         errdefer rig.engine.deinit();
-        rig.screen = try rig.project.create(a, "Controls", .{ .pixels = pixels, .engine = rig.engine.apiEngine() });
+        rig.screen = try rig.project.create(a, name, .{ .pixels = pixels, .engine = rig.engine.apiEngine() });
         errdefer rig.screen.deinit();
         rig.c = try Controls.init(a, &rig.screen, cfg);
     }
 
-    fn deinit(rig: *Rig) void {
+    pub fn deinit(rig: *Rig) void {
         rig.c.deinit();
         rig.screen.deinit();
         rig.engine.deinit();
@@ -61,48 +66,48 @@ const Rig = struct {
         rig.arena.deinit();
     }
 
-    fn id(rig: *Rig, path: []const u8) ui.host.Id {
+    pub fn id(rig: *Rig, path: []const u8) ui.host.Id {
         return rig.screen.runtime.find(path).?;
     }
 
-    fn alpha(rig: *Rig, path: []const u8) u8 {
+    pub fn alpha(rig: *Rig, path: []const u8) u8 {
         return rig.screen.runtime.readNode(rig.id(path)).?.p.alpha;
     }
 
-    fn expectAlpha(rig: *Rig, path: []const u8, want: u8) !void {
+    pub fn expectAlpha(rig: *Rig, path: []const u8, want: u8) !void {
         try t.expectEqual(want, rig.alpha(path));
     }
 
-    fn next(rig: *Rig, kind: EventKind, path: []const u8) !void {
+    pub fn next(rig: *Rig, kind: EventKind, path: []const u8) !void {
         const e = rig.c.poll() orelse return error.NoEvent;
         try t.expectEqual(kind, e.kind);
         try t.expectEqual(rig.id(path), e.node);
     }
 
-    fn nextEvent(rig: *Rig, kind: EventKind, path: []const u8) !kit.controls.Event {
+    pub fn nextEvent(rig: *Rig, kind: EventKind, path: []const u8) !kit.controls.Event {
         const e = rig.c.poll() orelse return error.NoEvent;
         try t.expectEqual(kind, e.kind);
         try t.expectEqual(rig.id(path), e.node);
         return e;
     }
 
-    fn none(rig: *Rig) !void {
+    pub fn none(rig: *Rig) !void {
         try t.expect(rig.c.poll() == null);
     }
 
-    fn click(rig: *Rig, x: f32, y: f32) !void {
+    pub fn click(rig: *Rig, x: f32, y: f32) !void {
         try rig.c.pointerDown(1, x, y);
         try rig.c.pointerUp(1, x, y);
     }
 
     /// Whether anything wrote the tree since the last call: a state, an offset, a text.
-    fn wrote(rig: *Rig, seen: *u64) bool {
+    pub fn wrote(rig: *Rig, seen: *u64) bool {
         const now = rig.screen.runtime.revision;
         defer seen.* = now;
         return now != seen.*;
     }
 
-    fn top(rig: *Rig, path: []const u8) !f32 {
+    pub fn top(rig: *Rig, path: []const u8) !f32 {
         return (try rig.screen.read(rig.id(path))).rect.y;
     }
 };
@@ -1080,4 +1085,8 @@ test "forget ends a drag that dies with its control" {
     try rig.screen.removeItem(item);
     try c.pointerUp(1, 25, 5);
     try rig.none();
+}
+
+test {
+    _ = @import("widgets_test.zig");
 }
