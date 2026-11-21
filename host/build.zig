@@ -5,6 +5,7 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.option(std.builtin.OptimizeMode, "optimize", "Host tool optimization") orelse .fast;
     const effekseer = b.option(bool, "effekseer", "Build the parked Effekseer runtime and expose host.efk (see docs/host.md)") orelse false;
+    const agent_control = b.option(bool, "agent-control", "Compile live agent control (--gk-listen, gk-ctl); default on for debug builds only, off for safe, fast and small (see docs/host.md)");
     const test_step = b.step("test", "Test host timing, batching, uploads and shader artifacts");
     const shaders = b.step("shaders", "Regenerate the committed SPIR-V and MSL");
     const cross = b.step("cross", "Build Android libraries and compile-check the iOS host");
@@ -22,11 +23,11 @@ pub fn build(b: *std.Build) void {
     } else {
         shaders.dependOn(&b.addFail("Run zig build shaders -Dregenerate-shaders=true to enable shader dependencies").step);
     }
-    const native = addHost(b, target, optimize, effekseer) orelse return;
+    const native = addHost(b, target, optimize, effekseer, agent_control) orelse return;
     b.modules.put(b.allocator, "gk_host", native.host) catch @panic("out of memory");
     if (!b.isRoot()) return;
 
-    const debug = addHost(b, target, .debug, effekseer) orelse return;
+    const debug = addHost(b, target, .debug, effekseer, agent_control) orelse return;
     const tests = b.addTest(.{ .root_module = debug.host });
     test_step.dependOn(&b.addRunArtifact(tests).step);
 
@@ -41,6 +42,44 @@ pub fn build(b: *std.Build) void {
     agent_smoke.has_side_effects = true;
     agent_smoke.stdio = .inherit;
     b.step("agent-smoke", "Drive the example headless with its smoke script; a failed step exits with code 2").dependOn(&agent_smoke.step);
+
+    // The command-line client of live control; it shares only the wire definitions with the host.
+    const wire = b.createModule(.{ .root_source_file = b.path("src/agent/wire.zig"), .target = target, .optimize = optimize });
+    const gk_ctl = b.addExecutable(.{
+        .name = "gk-ctl",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/gk-ctl.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "wire", .module = wire }},
+        }),
+    });
+    b.step("gk-ctl", "Build the live-control client gk-ctl into zig-out/bin").dependOn(&b.addInstallArtifact(gk_ctl, .{}).step);
+
+    // Compile-only checks that the client and the socket shim keep building where they cannot run here.
+    for ([_][]const u8{ "x86_64-windows-gnu", "aarch64-macos" }) |triple| {
+        const other = b.resolveTargetQuery(std.Target.Query.parse(.{ .arch_os_abi = triple }) catch unreachable);
+        const other_wire = b.createModule(.{ .root_source_file = b.path("src/agent/wire.zig"), .target = other, .optimize = .safe });
+        const client = b.addExecutable(.{
+            .name = b.fmt("gk-ctl-{s}", .{triple}),
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tools/gk-ctl.zig"),
+                .target = other,
+                .optimize = .safe,
+                .imports = &.{.{ .name = "wire", .module = other_wire }},
+            }),
+        });
+        cross.dependOn(&client.step);
+        const shim = b.addLibrary(.{
+            .name = b.fmt("gk-net-{s}", .{triple}),
+            .linkage = .static,
+            .root_module = b.createModule(.{ .target = other, .optimize = .safe, .link_libc = true }),
+        });
+        shim.root_module.addCSourceFile(.{ .file = b.path("src/agent/net.c") });
+        cross.dependOn(&shim.step);
+    }
+    // The test host is a debug build: live control is on unless the option turns it off.
+    const live_tests_on = agent_control orelse true;
     if (target.result.os.tag == .linux and !target.result.abi.isAndroid() and
         target.result.cpu.arch == b.graph.host.result.cpu.arch and
         (target.result.cpu.arch == .x86_64 or target.result.cpu.arch == .aarch64))
@@ -116,6 +155,27 @@ pub fn build(b: *std.Build) void {
         agent_tests.stdio = .inherit;
         b.step("test-agent", "Run the agent example as a child process: exit codes, messages, shot determinism").dependOn(&agent_tests.step);
         test_step.dependOn(&agent_tests.step);
+
+        if (live_tests_on) {
+            const live_runner = b.addExecutable(.{
+                .name = "agent-live-test",
+                .root_module = b.createModule(.{
+                    .root_source_file = b.path("tests/agent_live.zig"),
+                    .target = debug.host.resolved_target.?,
+                    .optimize = .debug,
+                    .imports = &.{.{ .name = "wire", .module = wire }},
+                }),
+            });
+            const live_tests = b.addRunArtifact(live_runner);
+            live_tests.addArtifactArg(agent_exe);
+            live_tests.addArtifactArg(gk_ctl);
+            live_tests.addArgs(&.{ ".", "artifacts/agent-live-test" });
+            live_tests.setCwd(b.path("."));
+            live_tests.has_side_effects = true;
+            live_tests.stdio = .inherit;
+            b.step("test-agent-live", "Drive the agent example over its live-control socket with gk-ctl").dependOn(&live_tests.step);
+            test_step.dependOn(&live_tests.step);
+        }
     }
 
     const audio_tests = b.allocator.create(std.Build.Module) catch @panic("out of memory");
@@ -323,7 +383,7 @@ pub fn build(b: *std.Build) void {
         consumer.dependOn(&b.addInstallFile(mobile_consumer.path(b, "lib/libmain.so"), b.fmt("cross/{s}/libmain.so", .{abi})).step);
 
         const android = androidTarget(b, arch);
-        const audio_host = addHost(b, android, cross_optimize, effekseer) orelse return;
+        const audio_host = addHost(b, android, cross_optimize, effekseer, agent_control) orelse return;
         const audio_fixture = b.createModule(.{
             .root_source_file = b.path("tests/audio_android.zig"),
             .target = android,
@@ -334,7 +394,7 @@ pub fn build(b: *std.Build) void {
     cross.dependOn(consumer);
     if (b.graph.environ_map.get("IOS_SDKROOT")) |_| {
         const ios_target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .ios });
-        const ios = addHost(b, ios_target, cross_optimize, effekseer) orelse return;
+        const ios = addHost(b, ios_target, cross_optimize, effekseer, agent_control) orelse return;
         const ios_lib = b.addLibrary(.{
             .name = "main",
             .linkage = .static,
@@ -516,7 +576,7 @@ fn patchStbRepeated(a: std.mem.Allocator, header: []const u8, count: usize, old:
     return std.mem.replaceOwned(u8, a, header, old, new) catch @panic("out of memory");
 }
 
-fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, effekseer: bool) ?Modules {
+fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, effekseer: bool, agent_control: ?bool) ?Modules {
     const stb = b.lazyDependency("stb", .{}) orelse return null;
     const android = target.result.abi.isAndroid();
     const ios = target.result.os.tag == .ios;
@@ -578,7 +638,13 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     }
     const options = b.addOptions();
     options.addOption(bool, "effekseer", effekseer);
+    const live_control = agent_control orelse (optimize == .debug);
+    options.addOption(bool, "agent_control", live_control);
     host.addOptions("host_options", options);
+    if (live_control) {
+        host.addCSourceFile(.{ .file = b.path("src/agent/net.c") });
+        if (target.result.os.tag == .windows) host.linkSystemLibrary("ws2_32", .{});
+    }
     if (effekseer) {
         const efk_c = b.addTranslateC(.{
             .root_source_file = b.path("src/efk/gk_efk.h"),

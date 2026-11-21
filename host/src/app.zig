@@ -461,6 +461,10 @@ pub fn Callbacks(comptime Game: type) type {
                 std.process.exit(agent.exit_script_failed);
             };
             const args = parsed.rest;
+            if (parsed.flags.listen != null and !agent.control.enabled) {
+                std.debug.print("gk: this build has no live control; rebuild with -Dagent-control (see docs/host.md \"Agent control: live\")\n", .{});
+                std.process.exit(agent.exit_script_failed);
+            }
             const control = agent.Agent.init(parsed.flags, config.hz) catch std.process.exit(agent.exit_script_failed);
             const pre_init_result: anyerror!void = if (config.pre_init) |pre_init| pre_init(&.{ .config = &config, .argv = args }) else {};
             host.crash.init(config.org, config.app_name orelse config.title, config.app_version) catch |failure| {
@@ -510,6 +514,10 @@ pub fn Callbacks(comptime Game: type) type {
                 .deferred = .{ .mutex = mutex },
             };
             errdefer state.ctx.agent.deinit();
+            if (parsed.flags.listen) |port| {
+                try state.ctx.agent.listen(port, config.app_name orelse config.title);
+                state.ctx.agent_active = true;
+            }
             try state.game.init(&state.ctx, args);
             return state;
         }
@@ -567,7 +575,8 @@ pub fn Callbacks(comptime Game: type) type {
             var ticks: u8 = 1;
             var alpha: f32 = 0;
             if (fixed == null) {
-                const step = state.clock.advance(now);
+                // Live control may run the clock fast or slow; it is the real time otherwise.
+                const step = state.clock.advance(ctx.agent.clockNs(now));
                 ticks = step.ticks;
                 alpha = step.alpha;
             }
@@ -580,6 +589,8 @@ pub fn Callbacks(comptime Game: type) type {
                 for (ctx.agent.pump()) |scripted| try deliverAgent(state, scripted);
                 if (ctx.agent.finished()) ctx.stop = true;
                 if (ctx.stop) return;
+                // Paused, or running at another speed, under live control.
+                ticks = ctx.agent.tickPlan(fixed != null, ticks, state.clock.max_catch_up);
             }
             try pollLongPress(state, time);
             if (ctx.stop) return;
@@ -591,6 +602,7 @@ pub fn Callbacks(comptime Game: type) type {
             if (ctx.agent.on) {
                 ctx.agent.endFrame();
                 if (ctx.agent.finished()) ctx.stop = true;
+                ctx.agent.pace();
             }
         }
 
@@ -614,19 +626,22 @@ pub fn Callbacks(comptime Game: type) type {
         }
 
         /// Scripted input enters the same paths as SDL's: pointer positions are drawable pixels, keys and text become
-        /// SDL events, and the pointer clock is the simulated frame time. The pointer has a reserved id, so a real
-        /// mouse or finger cannot interleave with a scripted gesture.
+        /// SDL events, and the pointer clock is the simulated frame time under a fixed step and the real clock under
+        /// live control without one. The pointer has a reserved id, so a real mouse or finger cannot interleave with a
+        /// scripted gesture.
         fn deliverAgent(state: *State, scripted: agent.Input) !void {
             const ctx = &state.ctx;
             const pointer: Pointer = .{ .touch = .{ .device = std.math.maxInt(sdl.SDL_TouchID), .finger = std.math.maxInt(sdl.SDL_FingerID) } };
-            // Under a fixed step pointerEvent stamps the simulated time itself; without one the stamp would be wrong.
-            std.debug.assert(ctx.agent.fixed_hz != null);
-            const time = ctx.origin;
+            // Under a fixed step pointerEvent stamps the simulated time itself and ignores `time`; without one, only live
+            // control injects input, and the stamp is the real clock like a real pointer's.
+            std.debug.assert(ctx.agent.fixed_hz != null or ctx.agent.listening());
+            const time = if (ctx.agent.fixed_hz != null) ctx.origin else sdl.SDL_GetTicksNS();
             var e: sdl.SDL_Event = undefined;
             switch (scripted) {
                 .pointer_down => |p| return pointerEvent(state, pointer, .down, p, time),
                 .pointer_move => |p| return pointerEvent(state, pointer, .move, p, time),
                 .pointer_up => |p| return pointerEvent(state, pointer, .up, p, time),
+                .pointer_cancel => return pointerEvent(state, pointer, .cancel, .{ .x = 0, .y = 0 }, time),
                 .key => |k| {
                     const sdl_key = keyToSdl(k.key, k.shift, k.ctrl, k.alt);
                     e = .{ .key = .{ .type = sdl.SDL_EVENT_KEY_DOWN, .scancode = sdl.SDL_GetScancodeFromKey(sdl_key.code, null), .key = sdl_key.code, .mod = sdl_key.mod, .down = true } };
@@ -1245,6 +1260,33 @@ test "a scripted long press fires the hold before it releases" {
     try std.testing.expectEqual(agent.Agent.Status.passed, rig.state.ctx.agent.status);
     try std.testing.expectEqualSlices(Fake.Tag, &.{ .pointer_down, .long_press, .pointer_up }, Fake.log[0..Fake.len]);
     try std.testing.expectEqual(input.InputType.long_press, Fake.up_type);
+}
+
+test "a scripted gesture that is cancelled completes nothing" {
+    const Fake = struct {
+        const Tag = std.meta.Tag(Event);
+        var log: [16]Tag = undefined;
+        var len: usize = 0;
+        pub fn event(_: *@This(), _: *Context, payload: Event) !void {
+            log[len] = payload;
+            len += 1;
+        }
+        pub fn tick(_: *@This(), _: *Context, _: f32) !void {}
+        pub fn frame(_: *@This(), _: *Context, _: f32) !void {}
+    };
+    var policy = agent_test_policy;
+    policy.long_press_time = 0.5;
+    var rig: AgentRig(Fake) = undefined;
+    try rig.init(policy);
+    defer rig.deinit();
+    rig.fixedStep(60);
+    try AgentRig(Fake).C.deliverAgent(&rig.state, .{ .pointer_down = .{ .x = 10, .y = 10 } });
+    rig.frames(5);
+    try AgentRig(Fake).C.deliverAgent(&rig.state, .pointer_cancel);
+    // Well past the hold time: no long press, no release, and the pointer is free for the next gesture.
+    rig.frames(60);
+    try std.testing.expectEqualSlices(Fake.Tag, &.{ .pointer_down, .pointer_cancel }, Fake.log[0..Fake.len]);
+    try std.testing.expect(rig.state.ctx.active_pointer == null);
 }
 
 test "real pointer events carry simulated time under a fixed step" {

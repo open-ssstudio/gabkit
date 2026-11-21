@@ -1,0 +1,264 @@
+//! Live control requests: one JSON object per line, parsed without touching the heap and mapped onto the scripted
+//! steps, so a live command runs exactly like the same step in a script. See docs/formats/agent-control.md.
+const std = @import("std");
+const app = @import("../app.zig");
+const script = @import("script.zig");
+
+pub const Cmd = enum {
+    // The scripted steps
+    tap,
+    long_press,
+    drag,
+    key,
+    key_raw,
+    text,
+    wait_frames,
+    wait_seconds,
+    wait_until,
+    expect,
+    shot,
+    call,
+    log,
+    // Live only
+    hello,
+    query,
+    tree,
+    pause,
+    @"resume",
+    step,
+    speed,
+    logs,
+    commands,
+    get,
+    record,
+    run,
+    cancel,
+    quit,
+};
+
+/// The part every request has. Parsed first so even a request whose arguments are wrong gets a reply with its `id`.
+pub const Envelope = struct {
+    id: ?i64 = null,
+    token: ?[]const u8 = null,
+    cmd: []const u8 = "",
+};
+
+/// Every argument any command takes; each command reads the fields it documents and ignores the rest.
+pub const Request = struct {
+    target: ?script.Target = null,
+    from: ?script.Target = null,
+    to: ?script.Target = null,
+    frames: ?u32 = null,
+    seconds: ?f32 = null,
+    key: ?app.Key = null,
+    shift: bool = false,
+    ctrl: bool = false,
+    alt: bool = false,
+    code: ?u32 = null,
+    mod: u16 = 0,
+    text: ?[]const u8 = null,
+    visible: ?[]const u8 = null,
+    hidden: ?[]const u8 = null,
+    not_visible: ?[]const u8 = null,
+    exists: ?[]const u8 = null,
+    text_equals: ?script.TextCheck = null,
+    timeout_frames: ?u32 = null,
+    name: ?[]const u8 = null,
+    args: []const u8 = "",
+    path: ?[]const u8 = null,
+    source: ?[]const u8 = null,
+    action: ?[]const u8 = null,
+    n: ?u32 = null,
+    depth: ?u32 = null,
+    speed: ?f32 = null,
+};
+
+const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_if_needed };
+
+/// Strings without escapes alias `line`; others, and the parser's own state, come from `scratch`.
+pub fn parseEnvelope(scratch: std.mem.Allocator, line: []const u8) !Envelope {
+    return std.json.parseFromSliceLeaky(Envelope, scratch, line, options);
+}
+
+pub fn parseRequest(scratch: std.mem.Allocator, line: []const u8) !Request {
+    return std.json.parseFromSliceLeaky(Request, scratch, line, options);
+}
+
+pub const Mapped = union(enum) { step: script.Step, bad: []const u8 };
+
+/// The scripted step for `cmd`, checked with the script validator. Strings alias `r`.
+pub fn toStep(cmd: Cmd, r: *const Request) Mapped {
+    const step: script.Step = switch (cmd) {
+        .tap => .{ .tap = r.target orelse return bad("tap needs a target") },
+        .long_press => blk: {
+            var p: script.LongPress = .{ .target = r.target orelse return bad("long_press needs a target") };
+            if (r.frames) |f| p.frames = f;
+            break :blk .{ .long_press = p };
+        },
+        .drag => blk: {
+            var d: script.Drag = .{ .from = r.from orelse return bad("drag needs from and to"), .to = r.to orelse return bad("drag needs from and to") };
+            if (r.frames) |f| d.frames = f;
+            break :blk .{ .drag = d };
+        },
+        .key => .{ .key = .{ .key = r.key orelse return bad("key needs a key"), .shift = r.shift, .ctrl = r.ctrl, .alt = r.alt } },
+        .key_raw => .{ .key_raw = .{ .code = r.code orelse return bad("key_raw needs a code"), .mod = r.mod } },
+        .text => .{ .text = r.text orelse return bad("text needs text") },
+        .wait_frames => .{ .wait_frames = r.frames orelse return bad("wait_frames needs frames") },
+        .wait_seconds => .{ .wait_seconds = r.seconds orelse return bad("wait_seconds needs seconds") },
+        .wait_until => blk: {
+            var w: script.WaitUntil = .{ .visible = r.visible, .hidden = r.hidden, .exists = r.exists, .text_equals = r.text_equals };
+            if (r.timeout_frames) |t| w.timeout_frames = t;
+            break :blk .{ .wait_until = w };
+        },
+        .expect => .{ .expect = blk: {
+            if (@as(u8, @intFromBool(r.visible != null)) + @intFromBool(r.not_visible != null) + @intFromBool(r.exists != null) + @intFromBool(r.text_equals != null) != 1)
+                return bad("set exactly one of visible, not_visible, exists, text_equals");
+            if (r.visible) |p| break :blk .{ .visible = p };
+            if (r.not_visible) |p| break :blk .{ .not_visible = p };
+            if (r.exists) |p| break :blk .{ .exists = p };
+            break :blk .{ .text = r.text_equals.? };
+        } },
+        .shot => .{ .shot = r.path orelse return bad("shot needs a path") },
+        .call => .{ .call = .{ .name = r.name orelse return bad("call needs a name"), .args = r.args } },
+        .log => .{ .log = r.text orelse return bad("log needs text") },
+        else => unreachable,
+    };
+    if (script.validate(.{ .steps = &.{step} })) |problem| return bad(problem.message);
+    return .{ .step = step };
+}
+
+fn bad(message: []const u8) Mapped {
+    return .{ .bad = message };
+}
+
+/// A string as a JSON string literal, for `{f}`. Bytes that are not valid UTF-8 (a node's text, a log line, a cut name)
+/// become U+FFFD, so a reply is always valid UTF-8.
+pub const Json = struct {
+    s: []const u8,
+
+    pub fn format(j: Json, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (std.unicode.utf8ValidateSlice(j.s)) return std.json.Stringify.encodeJsonString(j.s, .{}, w);
+        try w.writeByte('"');
+        var run_start: usize = 0;
+        var i: usize = 0;
+        while (i < j.s.len) {
+            const n = std.unicode.utf8ByteSequenceLength(j.s[i]) catch 0;
+            if (n != 0 and i + n <= j.s.len and std.unicode.utf8ValidateSlice(j.s[i..][0..n])) {
+                i += n;
+                continue;
+            }
+            try std.json.Stringify.encodeJsonStringChars(j.s[run_start..i], .{}, w);
+            try w.writeAll("\u{fffd}");
+            i += 1;
+            run_start = i;
+        }
+        try std.json.Stringify.encodeJsonStringChars(j.s[run_start..], .{}, w);
+        try w.writeByte('"');
+    }
+};
+
+// Tests
+
+fn parse(arena: *std.heap.ArenaAllocator, line: []const u8) !struct { Envelope, Request } {
+    return .{ try parseEnvelope(arena.allocator(), line), try parseRequest(arena.allocator(), line) };
+}
+
+test "a request parses without allocating from the heap and aliases its line" {
+    var scratch: [4096]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&scratch);
+    const line = "{\"id\":7,\"token\":\"t\",\"cmd\":\"tap\",\"target\":{\"path\":\"Shop/Claim\"},\"unknown\":[1,2]}";
+    const env = try parseEnvelope(fba.allocator(), line);
+    const req = try parseRequest(fba.allocator(), line);
+    try std.testing.expectEqual(@as(?i64, 7), env.id);
+    try std.testing.expectEqualStrings("tap", env.cmd);
+    try std.testing.expectEqualStrings("Shop/Claim", req.target.?.path.?);
+    try std.testing.expect(@intFromPtr(req.target.?.path.?.ptr) >= @intFromPtr(line.ptr) and @intFromPtr(req.target.?.path.?.ptr) < @intFromPtr(line.ptr) + line.len);
+}
+
+test "every scripted command maps onto its step and is validated" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const Case = struct { []const u8, std.meta.Tag(script.Step) };
+    const cases = [_]Case{
+        .{ "{\"cmd\":\"tap\",\"target\":{\"x\":1,\"y\":2}}", .tap },
+        .{ "{\"cmd\":\"long_press\",\"target\":{\"path\":\"A\"},\"frames\":9}", .long_press },
+        .{ "{\"cmd\":\"drag\",\"from\":{\"x\":0,\"y\":0},\"to\":{\"path\":\"B\"}}", .drag },
+        .{ "{\"cmd\":\"key\",\"key\":\"backspace\",\"shift\":true}", .key },
+        .{ "{\"cmd\":\"key_raw\",\"code\":97}", .key_raw },
+        .{ "{\"cmd\":\"text\",\"text\":\"hi\\n\"}", .text },
+        .{ "{\"cmd\":\"wait_frames\",\"frames\":3}", .wait_frames },
+        .{ "{\"cmd\":\"wait_seconds\",\"seconds\":0.5}", .wait_seconds },
+        .{ "{\"cmd\":\"wait_until\",\"hidden\":\"Popup\",\"timeout_frames\":30}", .wait_until },
+        .{ "{\"cmd\":\"expect\",\"text_equals\":{\"path\":\"C\",\"equals\":\"3\"}}", .expect },
+        .{ "{\"cmd\":\"shot\",\"path\":\"a.png\"}", .shot },
+        .{ "{\"cmd\":\"call\",\"name\":\"reset\",\"args\":\"x\"}", .call },
+        .{ "{\"cmd\":\"log\",\"text\":\"hello\"}", .log },
+    };
+    for (cases) |case| {
+        const env, const req = try parse(&arena, case[0]);
+        const cmd = std.meta.stringToEnum(Cmd, env.cmd).?;
+        const mapped = toStep(cmd, &req);
+        try std.testing.expectEqual(case[1], std.meta.activeTag(mapped.step));
+    }
+    const env, const req = try parse(&arena, cases[1][0]);
+    try std.testing.expectEqual(@as(u32, 9), toStep(std.meta.stringToEnum(Cmd, env.cmd).?, &req).step.long_press.frames);
+    _ = try parse(&arena, "{\"cmd\":\"drag\",\"from\":{\"x\":0,\"y\":0},\"to\":{\"x\":1,\"y\":1}}");
+
+    for ([_][]const u8{
+        "{\"cmd\":\"tap\"}",
+        "{\"cmd\":\"tap\",\"target\":{\"path\":\"A\",\"x\":1}}",
+        "{\"cmd\":\"wait_until\"}",
+        "{\"cmd\":\"expect\",\"visible\":\"A\",\"exists\":\"B\"}",
+        "{\"cmd\":\"long_press\",\"target\":{\"x\":1,\"y\":1},\"frames\":0}",
+        "{\"cmd\":\"wait_seconds\",\"seconds\":-1}",
+    }) |line| {
+        const e, const r = try parse(&arena, line);
+        try std.testing.expect(toStep(std.meta.stringToEnum(Cmd, e.cmd).?, &r) == .bad);
+    }
+}
+
+test "malformed, mistyped and oversized requests are errors, never crashes" {
+    var scratch: [8192]u8 = undefined;
+    for ([_][]const u8{
+        "",                                   "{",               "}",                        "[]",               "null",                "42",               "\"cmd\"", "{\"cmd\":5}", "{\"cmd\":\"tap\",\"target\":5}", "{\"id\":\"x\",\"cmd\":\"tap\"}",
+        "{\"cmd\":\"key\",\"key\":\"nope\"}", "{\"frames\":-1}", "{\"frames\":99999999999}", "{\"cmd\":\"tap\"", "{\"cmd\":\"tap\"}}}", "\xff\xfe{\"cmd\"",
+    }) |line| {
+        var fba: std.heap.FixedBufferAllocator = .init(&scratch);
+        _ = parseEnvelope(fba.allocator(), line) catch continue;
+        _ = parseRequest(fba.allocator(), line) catch continue;
+    }
+    // A line that does not fit the scratch space fails with OutOfMemory, not a crash.
+    var small: [64]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&small);
+    try std.testing.expectError(error.OutOfMemory, parseRequest(fba.allocator(), "{\"text\":\"a\\nbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}"));
+}
+
+test "generated garbage lines never crash the parser" {
+    var prng: std.Random.DefaultPrng = .init(0x9a7);
+    const random = prng.random();
+    const alphabet = "{}[]\":,\\ \n\t0123456789.-eE+truefalsnl\x00\xc3\xa9\xff cmdtapid";
+    var scratch: [16384]u8 = undefined;
+    var line: [512]u8 = undefined;
+    for (0..4000) |_| {
+        const len = random.uintLessThan(usize, line.len);
+        for (line[0..len]) |*c| c.* = alphabet[random.uintLessThan(usize, alphabet.len)];
+        var fba: std.heap.FixedBufferAllocator = .init(&scratch);
+        _ = parseEnvelope(fba.allocator(), line[0..len]) catch {};
+        _ = parseRequest(fba.allocator(), line[0..len]) catch {};
+    }
+}
+
+test "invalid UTF-8 in a json string becomes U+FFFD" {
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try w.print("{f}", .{Json{ .s = "a\xffb\xc3" ++ "\xc3\xa9\xe2\x82" }});
+    try std.testing.expectEqualStrings("\"a\u{fffd}b\u{fffd}\xc3\xa9\u{fffd}\u{fffd}\"", w.buffered());
+    try std.testing.expect(std.unicode.utf8ValidateSlice(w.buffered()));
+}
+
+test "json strings are escaped" {
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try w.print("{f}", .{Json{ .s = "a\"b\\c\n" }});
+    try std.testing.expectEqualStrings("\"a\\\"b\\\\c\\n\"", w.buffered());
+}
