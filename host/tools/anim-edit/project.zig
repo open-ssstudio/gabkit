@@ -43,11 +43,23 @@ pub const Project = struct {
         return null;
     }
 
-    /// By label, or by folder alone when that folder holds one manifest.
-    pub fn findLabel(p: Project, label: []const u8) ?usize {
+    /// By label, or by folder alone when that folder holds one manifest. Accepts `\`, a leading `./` and a
+    /// trailing `/`, as typed on a command line.
+    pub fn findLabel(p: Project, raw: []const u8) ?usize {
+        var buf: [1024]u8 = undefined;
+        if (raw.len > buf.len) return null;
+        for (raw, buf[0..raw.len]) |ch, *o| o.* = if (ch == '\\') '/' else ch;
+        var label: []const u8 = buf[0..raw.len];
+        while (std.mem.startsWith(u8, label, "./")) label = label[2..];
+        while (label.len > 1 and label[label.len - 1] == '/') label = label[0 .. label.len - 1];
+        if (label.len == 0) label = ".";
         for (p.sets, 0..) |s, i| if (std.mem.eql(u8, s.label, label)) return i;
-        for (p.sets, 0..) |s, i| if (std.mem.eql(u8, s.dir, label)) return i;
-        return null;
+        var found: ?usize = null;
+        for (p.sets, 0..) |s, i| if (std.mem.eql(u8, s.dir, label)) {
+            if (found != null) return null; // several manifests there: the label must name one
+            found = i;
+        };
+        return found;
     }
 };
 
@@ -212,11 +224,11 @@ pub fn createStarter(gpa: Allocator, io: Io, dir: Io.Dir) !struct { clips: usize
     defer starter.model.deinit();
     const clips = starter.model.manifest.clips.len;
     if (clips == 0) return error.NoNumberedFrames;
-    if (dir.statFile(io, default_manifest, .{})) |_| return error.PathAlreadyExists else |_| {}
     var out: Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     try starter.model.write(gpa, &out.writer);
-    try model.writeAtomic(io, dir, default_manifest, out.written());
+    // The link itself refuses an existing file, so there is no check-then-write race.
+    try model.writeAtomic(io, dir, default_manifest, out.written(), false);
     return .{ .clips = clips, .skipped = starter.skipped };
 }
 
@@ -279,6 +291,11 @@ test "discovery finds nested sets and several manifests per folder, and skips bu
     try testing.expectEqual(@as(?usize, 4), p.find("units/knight", "boss.anim.zon"));
     try testing.expectEqual(@as(?usize, 3), p.findLabel("units/knight"));
     try testing.expectEqual(@as(?usize, 4), p.findLabel("units/knight/boss.anim.zon"));
+    // Command-line spellings: backslashes, ./ and a trailing slash; "./" and "" are the root.
+    try testing.expectEqual(@as(?usize, 1), p.findLabel(".\\units\\archer\\"));
+    try testing.expectEqual(@as(?usize, 4), p.findLabel("./units/knight/boss.anim.zon"));
+    try testing.expectEqual(@as(?usize, 0), p.findLabel("./"));
+    try testing.expectEqual(@as(?usize, null), p.findLabel("units/nope"));
 
     // PNG folders without any manifest: ui/icons and gen/ignored (the skipped trees never show up).
     try testing.expectEqual(@as(usize, 2), p.folders.len);

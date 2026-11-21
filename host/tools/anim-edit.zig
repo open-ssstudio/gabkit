@@ -160,7 +160,11 @@ fn windowLoop(device: gpu.Device, window: *sdl.SDL_Window, ed: *Editor) !void {
         while (sdl.SDL_PollEvent(&event)) {
             im.processEvent(&event);
             if (event.type == sdl.SDL_EVENT_QUIT or event.type == sdl.SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
-                if (ed.model.dirty()) ed.quit_requested = true else ed.quit_now = true;
+                if (ed.model.dirty()) {
+                    // Two modals at popup level 0 replace each other every frame; the quit prompt wins.
+                    ed.cancelSwitch();
+                    ed.quit_requested = true;
+                } else ed.quit_now = true;
             }
         }
         if (sdl.SDL_GetWindowFlags(window) & sdl.SDL_WINDOW_MINIMIZED != 0) {
@@ -439,8 +443,8 @@ fn runCheck(init: std.process.Init, args: Args) !void {
     try runProjectCheck(init, args, device, &drawer);
 }
 
-/// Copies the files of `src` (not subfolders) into a new folder `dst`; `limit` caps how many PNGs are taken
-/// (null: all), and `rename` gives the PNGs `<rename>_<n>.png` names.
+/// Copies the files of `src` (not subfolders) into a new folder `dst`. With `only_png`, it copies only the
+/// first `limit` PNGs, named `<prefix>_<n>.png` from 1.
 fn copyFolder(init: std.process.Init, src_path: []const u8, dst_path: []const u8, only_png: ?struct { limit: usize, prefix: []const u8 }) !void {
     const io = init.io;
     const cwd = std.Io.Dir.cwd();

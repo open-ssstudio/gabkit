@@ -591,7 +591,7 @@ pub const Editor = struct {
     }
 
     fn writeAtomic(e: *Editor, name: []const u8, data: []const u8) !void {
-        try model.writeAtomic(e.io, e.dir, name, data);
+        try model.writeAtomic(e.io, e.dir, name, data, true);
     }
 
     /// Best effort after a fatal error: unsaved edits go to `<manifest>.recovered` beside the manifest.
@@ -672,6 +672,7 @@ pub const Editor = struct {
     pub fn applySwitch(e: *Editor) void {
         const index = e.switch_to orelse return;
         e.switch_to = null;
+        log_len = 0; // a failure here must not quote a parse error discovery logged for another set
         const next = init(e.gpa, e.io, e.device, e.drawer, .{
             .dir_path = e.project_root.?,
             .project = true,
@@ -871,7 +872,8 @@ pub const Editor = struct {
     fn setsHeight(e: *const Editor, body_h: f32) f32 {
         const p = e.project orelse return 0;
         const rows: f32 = @floatFromInt(p.sets.len + p.folders.len + 3);
-        return @floor(std.math.clamp(rows * (c.igGetFrameHeight() + 4) + 20, 90, body_h * 0.4));
+        // Not std.math.clamp: a short window makes the upper bound smaller than 90.
+        return @floor(@min(@max(rows * (c.igGetFrameHeight() + 4) + 20, 90), @max(body_h * 0.4, 0)));
     }
 
     fn setsWindow(e: *Editor, top: f32, w: f32, h: f32) void {
@@ -901,9 +903,13 @@ pub const Editor = struct {
             im.text("No *.anim.zon under the project root.", .{});
             c.igPopTextWrapPos();
         }
-        if (p.folders.len == 0) return;
+        // A manifest at the root would turn the next launch into single-set mode, so the root gets no Create set.
+        var creatable: usize = 0;
+        for (p.folders) |f| creatable += @intFromBool(f.dir.len != 0);
+        if (creatable == 0) return;
         c.igSeparatorText("PNG folders without a set");
         for (p.folders, 0..) |f, i| {
+            if (f.dir.len == 0) continue;
             c.igPushID_Int(@intCast(i));
             defer c.igPopID();
             if (im.button("Create set")) {
@@ -912,7 +918,7 @@ pub const Editor = struct {
             }
             c.igSetItemTooltip("Write a starter sprites.anim.zon (one clip per name_<digits>.png prefix) and open it");
             c.igSameLine(0, -1);
-            im.text("{s}", .{if (f.dir.len == 0) "." else f.dir});
+            im.text("{s}", .{f.dir});
         }
     }
 

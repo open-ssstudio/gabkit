@@ -364,11 +364,12 @@ pub fn bakeManifest(gpa: Allocator, io: Io, dir: Io.Dir, manifest: Manifest, ove
 }
 
 /// Temp file in the same directory, renamed over `name`: a crash never leaves a half-written manifest.
-pub fn writeAtomic(io: Io, dir: Io.Dir, name: []const u8, data: []const u8) !void {
-    var file = try dir.createFileAtomic(io, name, .{ .replace = true });
+/// With `replace` false the final link fails with `error.PathAlreadyExists` instead of overwriting.
+pub fn writeAtomic(io: Io, dir: Io.Dir, name: []const u8, data: []const u8, replace: bool) !void {
+    var file = try dir.createFileAtomic(io, name, .{ .replace = replace });
     defer file.deinit(io);
     try file.file.writeStreamingAll(io, data);
-    try file.replace(io);
+    if (replace) try file.replace(io) else try file.link(io);
 }
 
 // Tests
