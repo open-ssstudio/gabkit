@@ -77,6 +77,11 @@ pub const Editor = struct {
     acc_ms: f64 = 0,
     loop_override: ?anim.Loop = null,
     flashes: [6]Flash = @splat(.{}),
+    /// Timeline edge drag: frame index, frozen px-per-ms, duration and mouse x at drag start.
+    tl_drag: ?usize = null,
+    tl_drag_scale: f32 = 1,
+    tl_drag_ms: u32 = 0,
+    tl_drag_x: f32 = 0,
     zoom_index: usize = 0,
     background: Background = .checker,
 
@@ -850,40 +855,143 @@ pub const Editor = struct {
         const b = e.baked orelse return;
         const clip = e.bakedClip() orelse return;
         if (e.clip >= e.clipCount()) return;
+        const frames = b.durations(e.clip);
         im.text("{s}: {d} frames, {d} ms per cycle", .{ e.model.manifest.clips[e.clip].name, clip.frame_count, clip.total_ms });
-        if (!c.igBeginChild_Str("cells", im.zero, 0, c.ImGuiWindowFlags_HorizontalScrollbar)) return c.igEndChild();
+        c.igSameLine(0, 24);
+        im.textColored(im.v4(0.55, 0.58, 0.65, 1), "ruler: scrub   right edge: retime (Shift: 1 ms)", .{});
+        if (!c.igBeginChild_Str("track", im.zero, 0, c.ImGuiWindowFlags_HorizontalScrollbar)) return c.igEndChild();
         defer c.igEndChild();
+
+        // Width is proportional to time. The scale fits the clip to the panel, keeps every frame at least
+        // min_px wide, and freezes while an edge is dragged so the edge stays under the cursor.
+        const avail = c.igGetContentRegionAvail();
+        const min_px: f32 = 28;
+        var shortest: u32 = std.math.maxInt(u32);
+        for (frames) |f| shortest = @min(shortest, @max(f.duration_ms, 1));
+        const total: f32 = @floatFromInt(@max(clip.total_ms, 1));
+        const fit = @max((avail.x - 12) / total, min_px / @as(f32, @floatFromInt(shortest)));
+        const scale = if (e.tl_drag != null) e.tl_drag_scale else fit;
+
         const list = c.igGetWindowDrawList();
-        const cell_w: f32 = 118;
-        const cell_h: f32 = 74;
-        for (0..clip.frame_count) |i| {
+        const origin = c.igGetCursorScreenPos();
+        const ruler_h: f32 = 22;
+        const track_h = std.math.clamp(avail.y - ruler_h - 18, 40, 96);
+        const width = total * scale;
+        const top = origin.y + ruler_h;
+        const muted = im.col32(150, 155, 170, 255);
+        const yellow = im.col32(255, 220, 60, 255);
+
+        // Ruler: the smallest step that leaves room for a label, with half-step minor ticks.
+        const steps = [_]u32{ 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000 };
+        var step: u32 = steps[steps.len - 1];
+        for (steps) |s| if (@as(f32, @floatFromInt(s)) * scale >= 64) {
+            step = s;
+            break;
+        };
+        c.ImDrawList_AddRectFilled(list, origin, im.v2(origin.x + width, top), im.col32(30, 32, 37, 255), 0, 0);
+        var t: u32 = 0;
+        while (@as(f32, @floatFromInt(t)) <= total) : (t += step / 2) {
+            const tx = origin.x + @as(f32, @floatFromInt(t)) * scale;
+            const major = t % step == 0;
+            c.ImDrawList_AddLine(list, im.v2(tx, top - (if (major) @as(f32, 9) else 5)), im.v2(tx, top), muted, 1);
+            if (major) {
+                var buf: [24:0]u8 = undefined;
+                const label = std.mem.printSentinel(&buf, "{d}", .{t}, 0) catch "";
+                c.ImDrawList_AddText_Vec2(list, im.v2(tx + 3, origin.y + 1), muted, label.ptr, null);
+            }
+        }
+        c.igSetCursorScreenPos(origin);
+        _ = c.igInvisibleButton("##ruler", im.v2(@max(width, 1), ruler_h), 0);
+        if (c.igIsItemActive()) {
+            const ms = (c.igGetMousePos().x - origin.x) / scale;
+            var at: f32 = 0;
+            var index: usize = frames.len - 1;
+            for (frames, 0..) |f, i| {
+                at += @floatFromInt(f.duration_ms);
+                if (ms < at) {
+                    index = i;
+                    break;
+                }
+            }
+            e.playing = false;
+            if (index != e.player.frame_index or e.player.elapsed_ms != 0) e.setFrame(@intCast(index));
+        }
+
+        // Frames.
+        var start: f32 = 0;
+        var playhead: f32 = 0;
+        for (frames, 0..) |f, i| {
             c.igPushID_Int(@intCast(i));
             defer c.igPopID();
-            const p = c.igGetCursorScreenPos();
-            if (c.igInvisibleButton("##cell", im.v2(cell_w, cell_h), 0)) e.setFrame(@intCast(i));
+            const dur: f32 = @floatFromInt(f.duration_ms);
+            const x0 = origin.x + start * scale;
+            const x1 = x0 + dur * scale;
             const current = i == e.player.frame_index;
-            const frame = b.set.frames[clip.first_frame + i];
-            c.ImDrawList_AddRectFilled(list, p, im.v2(p.x + cell_w, p.y + cell_h), if (current) im.col32(60, 90, 140, 255) else im.col32(40, 42, 48, 255), 3, 0);
-            if (current) {
-                const into = @as(f32, @floatFromInt(e.player.elapsed_ms)) / @as(f32, @floatFromInt(@max(frame.duration_ms, 1)));
-                c.ImDrawList_AddRectFilled(list, im.v2(p.x, p.y + cell_h - 4), im.v2(p.x + cell_w * into, p.y + cell_h), im.col32(255, 220, 60, 255), 0, 0);
-            }
-            c.ImDrawList_AddRect(list, p, im.v2(p.x + cell_w, p.y + cell_h), if (current) im.col32(255, 220, 60, 255) else im.col32(90, 94, 104, 255), 3, 1, 0);
-            var buf: [96:0]u8 = undefined;
-            const head = std.mem.printSentinel(&buf, "{d}   {d} ms", .{ i, frame.duration_ms }, 0) catch "";
-            c.ImDrawList_AddText_Vec2(list, im.v2(p.x + 6, p.y + 5), im.col32(235, 235, 240, 255), head.ptr, null);
-            c.ImDrawList_PushClipRect(list, p, im.v2(p.x + cell_w - 4, p.y + cell_h), true);
+            if (current) playhead = start + @min(@as(f32, @floatFromInt(e.player.elapsed_ms)), dur);
+            c.ImDrawList_AddRectFilled(list, im.v2(x0 + 1, top + 2), im.v2(x1 - 1, top + track_h), if (current) im.col32(60, 90, 140, 255) else im.col32(44, 47, 54, 255), 3, 0);
+            c.ImDrawList_AddRect(list, im.v2(x0 + 1, top + 2), im.v2(x1 - 1, top + track_h), if (current) im.col32(120, 160, 230, 255) else im.col32(80, 84, 94, 255), 3, 1, 0);
+            c.ImDrawList_PushClipRect(list, im.v2(x0 + 1, top), im.v2(x1 - 5, top + track_h), true);
+            var buf: [48:0]u8 = undefined;
+            const head = std.mem.printSentinel(&buf, "{d}  {d} ms", .{ i, f.duration_ms }, 0) catch "";
+            c.ImDrawList_AddText_Vec2(list, im.v2(x0 + 6, top + 6), im.col32(235, 235, 240, 255), head.ptr, null);
             const name = b.frameName(e.clip, i);
-            c.ImDrawList_AddText_Vec2(list, im.v2(p.x + 6, p.y + 24), im.col32(170, 175, 190, 255), name.ptr, name.ptr + name.len);
-            var ev_y: f32 = 42;
-            for (b.set.events[frame.first_event..][0..frame.event_count]) |event| {
+            c.ImDrawList_AddText_Vec2(list, im.v2(x0 + 6, top + 22), muted, name.ptr, name.ptr + name.len);
+            var ev_y: f32 = top + 40;
+            for (b.set.events[f.first_event..][0..f.event_count]) |event| {
                 const ev_name = b.set.nameText(b.set.event_names[event.id]);
-                c.ImDrawList_AddText_Vec2(list, im.v2(p.x + 6, p.y + ev_y), im.col32(255, 140, 60, 255), ev_name.ptr, ev_name.ptr + ev_name.len);
-                ev_y += 14;
+                const orange = im.col32(255, 140, 60, 255);
+                c.ImDrawList_AddTriangleFilled(list, im.v2(x0 + 6, ev_y + 2), im.v2(x0 + 14, ev_y + 2), im.v2(x0 + 10, ev_y + 9), orange);
+                c.ImDrawList_AddText_Vec2(list, im.v2(x0 + 18, ev_y - 2), orange, ev_name.ptr, ev_name.ptr + ev_name.len);
+                ev_y += 15;
             }
             c.ImDrawList_PopClipRect(list);
-            c.igSameLine(0, 4);
+
+            // The body selects; a thin handle on the right edge retimes.
+            c.igSetCursorScreenPos(im.v2(x0 + 4, top));
+            if (c.igInvisibleButton("##body", im.v2(@max(x1 - x0 - 8, 1), track_h), 0)) e.setFrame(@intCast(i));
+            c.igSetCursorScreenPos(im.v2(x1 - 4, top));
+            _ = c.igInvisibleButton("##edge", im.v2(8, track_h), 0);
+            if (c.igIsItemHovered(0) or c.igIsItemActive()) {
+                c.igSetMouseCursor(c.ImGuiMouseCursor_ResizeEW);
+                c.ImDrawList_AddLine(list, im.v2(x1 - 1, top + 2), im.v2(x1 - 1, top + track_h), yellow, 2);
+            }
+            if (c.igIsItemActivated()) {
+                e.tl_drag = i;
+                e.tl_drag_scale = scale;
+                e.tl_drag_ms = f.duration_ms;
+                e.tl_drag_x = c.igGetMousePos().x;
+            }
+            if (c.igIsItemActive() and e.tl_drag == i) {
+                const io = c.igGetIO_Nil();
+                const raw = @as(f32, @floatFromInt(e.tl_drag_ms)) + (c.igGetMousePos().x - e.tl_drag_x) / e.tl_drag_scale;
+                const snap: f32 = if (io.*.KeyShift) 1 else 10;
+                const ms: u32 = @intFromFloat(@max(1, @round(raw / snap) * snap));
+                if (ms != f.duration_ms) e.setDuration(i, ms);
+                c.igSetTooltip("frame %d: %d ms", @as(c_int, @intCast(i)), @as(c_int, @intCast(ms)));
+            }
+            if (c.igIsItemDeactivated() and e.tl_drag == i) e.tl_drag = null;
+            start += dur;
         }
+
+        // Playhead over the ruler and the track.
+        const px = origin.x + playhead * scale;
+        c.ImDrawList_AddLine(list, im.v2(px, origin.y), im.v2(px, top + track_h), yellow, 2);
+        c.ImDrawList_AddTriangleFilled(list, im.v2(px - 6, origin.y), im.v2(px + 6, origin.y), im.v2(px, origin.y + 8), yellow);
+
+        // Reserve the full extent so the child scrolls horizontally when the frames don't fit.
+        c.igSetCursorScreenPos(origin);
+        c.igDummy(im.v2(width + 12, ruler_h + track_h + 4));
+    }
+
+    /// Sets one frame's duration, materializing `.durations_ms` from the baked timings when needed.
+    fn setDuration(e: *Editor, index: usize, ms: u32) void {
+        const b = e.baked orelse return;
+        const durations = b.durations(e.clip);
+        if (index >= durations.len) return;
+        var effective: [4096]u32 = undefined;
+        if (durations.len > effective.len) return;
+        for (durations, effective[0..durations.len]) |f, *d| d.* = f.duration_ms;
+        e.model.setFrameDuration(e.clip, index, @max(ms, 1), effective[0..durations.len]) catch |err| e.oom(err);
     }
 
     fn inspectorWindow(e: *Editor, x: f32, y: f32, w: f32, h: f32) void {
@@ -960,13 +1068,7 @@ pub const Editor = struct {
         const durations = b.durations(e.clip);
         var v: c_int = @intCast(durations[index].duration_ms);
         c.igSetNextItemWidth(140);
-        if (c.igDragInt("Duration##frame", &v, 1, 1, 100000, "%d ms", 0)) {
-            var effective: [4096]u32 = undefined;
-            if (durations.len <= effective.len) {
-                for (durations, effective[0..durations.len]) |f, *d| d.* = f.duration_ms;
-                e.model.setFrameDuration(e.clip, index, @intCast(@max(v, 1)), effective[0..durations.len]) catch |err| e.oom(err);
-            }
-        }
+        if (c.igDragInt("Duration##frame", &v, 1, 1, 100000, "%d ms", 0)) e.setDuration(index, @intCast(@max(v, 1)));
     }
 
     fn pivotSection(e: *Editor) void {
