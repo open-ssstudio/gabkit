@@ -1,0 +1,19 @@
+.{
+    .kind = .component,
+    .name = "Swatch",
+    .root = .{
+        .name = "Swatch",
+        .size = .{ .w = 20, .h = 20 },
+        .sprite = .{ .tex = "px.png" },
+    },
+    .behaviors = .{"button"},
+    .states = .{
+        .button = .{
+            .enabled = .{.{ "", .alpha, 20 }},
+            .highlighted = .{.{ "", .alpha, 30 }},
+            .pushed = .{.{ "", .alpha, 40 }},
+            .disabled = .{.{ "", .alpha, 50 }},
+            .focused = .{.{ "", .alpha, 60 }},
+        },
+    },
+}

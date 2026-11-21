@@ -681,6 +681,11 @@ pub const Tree = struct {
         try t.replaceTexture(findTexture(t.model, t.runtime_textures.items, name) orelse return error.UnknownTexture, width, height, region);
     }
 
+    /// The id of the baked or runtime texture called `name`.
+    pub fn textureNamed(t: *const Tree, name: []const u8) ?draw.TextureId {
+        return findTexture(t.model, t.runtime_textures.items, name);
+    }
+
     /// Number of slots required for a host texture table, including vacant runtime IDs.
     pub fn textureTableLen(t: *const Tree) usize {
         return t.model.textures.len + t.runtime_textures.items.len;

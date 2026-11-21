@@ -1,0 +1,18 @@
+// A scroll view: `Clip` holds `Inner`; `VThumb` is moved and sized by Controls as a scroll indicator.
+.{
+    .kind = .component,
+    .name = "EkScroll",
+    .root = .{
+        .name = "EkScroll",
+        .size = .{ .w = 200, .h = 150 },
+        .children = .{
+            .{ .name = "Frame", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .offset = .{ 0, 0 }, .sprite = .{ .tex = "white.png", .tint = "#0E0F12" } },
+            .{ .name = "Bg", .size = .{ .w = .{ .parent = -2 }, .h = .{ .parent = -2 } }, .offset = .{ 1, 1 }, .sprite = .{ .tex = "white.png", .tint = "#16171B" } },
+            .{ .name = "Clip", .size = .{ .w = .{ .parent = -2 }, .h = .{ .parent = -2 } }, .offset = .{ 1, 1 }, .clip = true, .children = .{
+                .{ .name = "Inner", .size = .{ .w = .{ .percent = 100 }, .h = .fit }, .layout = .{ .column = .{} } },
+            } },
+            .{ .name = "VThumb", .size = .{ .w = 4, .h = 30 }, .anchor = .top_end, .pivot = .{ 1, 0 }, .offset = .{ -3, 2 }, .sprite = .{ .tex = "white.png", .tint = "#3B3F4B" } },
+        },
+    },
+    .behaviors = .{"scroll_view"},
+}

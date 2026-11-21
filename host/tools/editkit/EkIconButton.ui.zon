@@ -1,0 +1,22 @@
+.{
+    .kind = .component,
+    .name = "EkIconButton",
+    .root = .{
+        .name = "EkIconButton",
+        .size = .{ .w = 22, .h = 22 },
+        .children = .{
+            .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .offset = .{ 0, 0 }, .sprite = .{ .tex = "white.png", .tint = "#2D3039" } },
+            .{ .name = "Icon", .size = .{ .w = 16, .h = 16 }, .offset = .{ 3, 3 }, .sprite = .{ .tex = "icons.png", .region = .{ 64, 0, 16, 16 }, .tint = "#D6D9E0" } },
+        },
+    },
+    .behaviors = .{"button"},
+    .states = .{
+        .button = .{
+            .enabled = .{ .{ "Bg", .tint, "#23252C" } },
+            .highlighted = .{ .{ "Bg", .tint, "#3A3E4A" } },
+            .pushed = .{ .{ "Bg", .tint, "#22242B" } },
+            .disabled = .{ .{ "Bg", .tint, "#23252C" }, .{ "Icon", .tint, "#5A5F6D" } },
+            .focused = .{ .{ "Bg", .tint, "#2B5EA6" } },
+        },
+    },
+}

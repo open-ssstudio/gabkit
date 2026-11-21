@@ -21,6 +21,9 @@
 //! | number field  | `number_field`             | none                                         |
 //! | list view     | `list_view`                | none                                         |
 //! | dropdown      | `dropdown`                 | none                                         |
+//! | menu bar      | `menu_bar`                 | none                                         |
+//! | splitter      | `splitter`                 | none                                         |
+//! | colour picker | `color_picker`             | none                                         |
 //!
 //! States: native `enabled`, `highlighted`, `pushed`, `disabled`, `focused`; Gum `Enabled`, `Highlighted`, `Pushed`,
 //! `Disabled`, `Focused`. Checked kinds append `_on`, `_off` or `_indeterminate` (`pushed_on`) or `On`, `Off`,
@@ -81,6 +84,26 @@
 //! * A press focuses a slider, number field, list view or dropdown (as a text input), and focusing any control scrolls
 //!   the scroll views around it the minimum that shows it.
 //!
+//! The U4e editor widgets (`menus.zig`, `panels.zig` and `color.zig` hold the logic):
+//! * Menu bar: a `menu_bar` node whose items `item1`..`itemN` (buttons with a `Label`) show the labels of `setMenuBar`;
+//!   the menu popups are given by `setMenuPopups(&.{menu, submenu, subsubmenu}, label_bytes)`: hidden children of the
+//!   screen root whose children are the row pool, each row with `Label`, optional `Shortcut`, `Check`, `Dot`, `Arrow`
+//!   and the `menu_row` states `normal`, `highlighted`, `disabled`, `separator`. Items are a caller-owned `[]menus.Item`
+//!   (kind item, check, radio, separator or submenu; id, label, shortcut text, `checked`, `disabled`, `sub`).
+//!   `openContextMenu(items, x, y)` opens one at a pointer position. Events: `menu_activated` (`index` is the item id).
+//!   Alt (the host's `Event.alt_tap`, mapped to `Key.alt`) or F10 focuses the bar; `shortcut(press, mods)` runs a bound item
+//!   and `menuChar(letter)` is a mnemonic; arrows, Enter and Escape navigate. See the editkit demo for the wiring.
+//! * Splitter: a `splitter` node, a row or a column, with children `First`, `Divider` and `Second` (a pane may hold
+//!   another splitter). `setSplitter` gives the mode (ratio, fixed first or fixed second pane), the size and the minimum
+//!   sizes; the divider (category `divider`) drags without slop, takes arrow keys, Home, End and Enter when focused, and a
+//!   double click collapses the first pane. `cursorHint()` says which resize cursor to show. Event `split_changed`.
+//! * Colour picker: a `color_picker` node with `Sv`, `SvMarker`, `Hue`, `HueMarker` (and optionally `Alpha`,
+//!   `AlphaMarker`, `SvBase`, `SvWhite`, `SvBlack`, `HueBar`, `AlphaBar`, `New`, `Old`, number fields `R`, `G`, `B`, `A`, a
+//!   `Palette` row `p1`..`pN` and the caller's `Hex` text field); call `color.registerRamps(screen)` before `init`.
+//!   `setColor`, `colorOf`, `setOldColor`, `setPalette`, `colorHex`, `setColorHex`; events `color_changed` and
+//!   `color_committed` (`index` is 0xRRGGBBAA).
+//! * A node named `VThumb` inside a scroll view or list view is sized and moved as a scroll indicator.
+//!
 //! Rules carried over from Gum (`FrameworkElement.GetDesiredState`, `InteractiveGue`, `ButtonBase`):
 //! * Desired state: disabled; pushed while a pointer pressed it and is still over it; focused; highlighted while a mouse
 //!   hovers it and nothing is pressed (never for touch); else enabled.
@@ -125,7 +148,8 @@
 //!
 //! Allocation: `init`, `bind`, `bindTree`, `forget`, `rebind`, `setRadioGroup`, `setRows`, `setMultiSelect`, `setCount`
 //! of a multi list, `setDropdown`, `setTooltipNode` and the first `setEnabled(id, false)` of
-//! a node allocate (a node's path is kept for `rebind`). Pointer, hover, wheel, key, `step`, `poll` and the setters
+//! a node allocate (a node's path is kept for `rebind`), as do `setMenuPopups`, `setMenuBar`, `setPalette` and binding a menu
+//! bar, splitter or colour picker (their part lists). Pointer, hover, wheel, key, `step`, `poll` and the setters
 //! allocate nothing once the tree and its layout are warm; the event queue is a fixed ring (`Config.event_capacity`,
 //! `dropped` counts overflow). The one exception is state recording for hot reload (`Tree.remember`), which may
 //! allocate.
@@ -138,6 +162,9 @@ const scroll = @import("scroll.zig");
 const text_input = @import("text_input.zig");
 const widgets = @import("widgets.zig");
 const lists = @import("list.zig");
+const menus = @import("menus.zig");
+const panels = @import("panels.zig");
+const color = @import("color.zig");
 const Allocator = std.mem.Allocator;
 const Tree = ui.tree.Tree;
 const Index = ui.tree.Index;
@@ -152,7 +179,27 @@ pub const Error = ui.tree.Error || ui.layout.Error || error{
     NotLaidOut,
 };
 
-pub const Kind = enum { button, toggle, check_box, radio_button, tab_group, scroll_view, text_input, draggable, slider, number_field, list_view, dropdown };
+pub const Kind = enum {
+    button,
+    toggle,
+    check_box,
+    radio_button,
+    tab_group,
+    scroll_view,
+    text_input,
+    draggable,
+    slider,
+    number_field,
+    list_view,
+    dropdown,
+    /// U4e: the bar of menus (`menus.zig`), the splitter container and its divider (`panels.zig`), the colour picker and
+    /// its areas (`color.zig`). The divider and the areas are bound by their splitter and picker.
+    menu_bar,
+    splitter,
+    divider,
+    color_picker,
+    color_area,
+};
 
 pub const EventKind = enum {
     /// Push on an enabled control.
@@ -182,6 +229,16 @@ pub const EventKind = enum {
     edit_request,
     /// A popup closed (an outside press, Escape, a pick or `closePopup`); `Event.node` is the popup node.
     popup_closed,
+    /// A menu item was chosen (or its shortcut pressed): `Event.index` is the item's id, `Event.checked` the new mark of
+    /// a check or radio item, `Event.node` the first menu popup.
+    menu_activated,
+    /// A splitter's divider moved, a key moved it, or its first pane collapsed or came back: `Event.value` is the first
+    /// pane's size in canvas pixels. `Event.node` is the splitter.
+    split_changed,
+    /// A colour picker's colour changed (live) or an interaction ended with another colour: `Event.index` is the colour
+    /// packed 0xRRGGBBAA (`color.unpack`).
+    color_changed,
+    color_committed,
 };
 
 pub const Event = struct {
@@ -222,7 +279,12 @@ pub const Config = struct {
     tooltip_delay: f32 = 0.5,
     /// Bytes reserved for the tooltip text by `setTooltipNode`; longer text is cut.
     tooltip_bytes: usize = 128,
+    /// Seconds a mouse rests on a menu item with a submenu before the submenu opens.
+    submenu_delay: f32 = 0.3,
 };
+
+/// The cursor shape a pointer over a splitter's divider asks for (`Controls.cursorHint`).
+pub const Cursor = enum { resize_ew, resize_ns };
 
 const max_pointers = 4;
 
@@ -249,6 +311,14 @@ pub const Control = struct {
     /// List view.
     list: lists.List = .{},
     dropdown: widgets.Dropdown = .{},
+    /// Splitter container; colour picker.
+    split: panels.Split = .{},
+    picker: color.Picker = .{},
+    /// A divider's splitter or a colour area's picker (node id), and the area's `color.Part`.
+    owner: Id = 0,
+    part: u8 = 0,
+    /// Scroll view and list view: the optional `VThumb` indicator node.
+    thumb: Id = 0,
     /// Borrowed; shown by the tooltip node while the mouse rests on the control.
     tooltip: []const u8 = "",
     applied: ?Visual = null,
@@ -310,6 +380,7 @@ pub const Controls = struct {
     popups: [widgets.max_popups]widgets.Popup = undefined,
     popup_len: usize = 0,
     tip: widgets.Tip = .{},
+    menus: menus.State = .{},
 
     /// Binds every control the document's behaviors name, applies the initial visual states and allocates the event
     /// queue. `screen` must outlive the controls and not move.
@@ -324,6 +395,7 @@ pub const Controls = struct {
     }
 
     pub fn deinit(c: *Controls) void {
+        menus.deinit(c);
         for (c.list.items) |*ctl| c.release(ctl);
         c.list.deinit(c.gpa);
         c.by_id.deinit(c.gpa);
@@ -412,6 +484,9 @@ pub const Controls = struct {
         .{ "number_field", .number_field, .native },
         .{ "list_view", .list_view, .native },
         .{ "dropdown", .dropdown, .native },
+        .{ "menu_bar", .menu_bar, .native },
+        .{ "splitter", .splitter, .native },
+        .{ "color_picker", .color_picker, .native },
         .{ "SliderBehavior", .slider, .gum },
         .{ "ButtonBehavior", .button, .gum },
         .{ "ToggleBehavior", .toggle, .gum },
@@ -449,6 +524,10 @@ pub const Controls = struct {
                 error.MissingParts => {},
                 else => return err,
             };
+        }
+        // Pickers need their number fields bound, so they are attached once the whole subtree is.
+        for (0..c.list.items.len) |k| {
+            if (c.list.items[k].kind == .color_picker and !c.list.items[k].picker.attached) try color.attach(c, @intCast(k));
         }
     }
 
@@ -490,6 +569,8 @@ pub const Controls = struct {
                     findNamed(rt, index, "Inner", "InnerPanelInstance") orelse return error.MissingParts;
                 c.list.items[mark].clip = rt.publicId(clip);
                 c.list.items[mark].inner = rt.publicId(inner);
+                // Only a direct child: a view nested inside this one has its own indicator.
+                if (panels.childNamed(c, index, "VThumb")) |thumb| c.list.items[mark].thumb = thumb;
             },
             .tab_group => {
                 var tabs: std.ArrayList(Id) = .empty;
@@ -506,10 +587,52 @@ pub const Controls = struct {
                 if (tabs.items.len == 0) return error.MissingParts;
                 c.list.items[mark].tabs = try tabs.toOwnedSlice(c.gpa);
             },
+            .menu_bar => c.list.items[mark].tabs = try c.collectNamed(index, "item{d}", "Item{d}") orelse return error.MissingParts,
+            .splitter => c.list.items[mark].split = try panels.parts(c, index),
+            .color_picker => {
+                c.list.items[mark].picker = try color.parts(c, index);
+                if (try c.collectNamed(index, "p{d}", "P{d}")) |swatches| c.list.items[mark].tabs = swatches;
+            },
             else => {},
         }
         try c.warm(&c.list.items[mark]);
         for (c.list.items[mark].tabs) |tab| try c.bindWith(tab, .button, .auto, false);
+        switch (kind) {
+            .splitter => try c.bindPart(mark, c.list.items[mark].split.divider, .divider, 0),
+            .color_picker => {
+                const p = c.list.items[mark].picker;
+                try c.bindPart(mark, p.sv, .color_area, @intFromEnum(color.Part.sv));
+                try c.bindPart(mark, p.hue, .color_area, @intFromEnum(color.Part.hue));
+                if (p.alpha) |a| try c.bindPart(mark, a, .color_area, @intFromEnum(color.Part.alpha));
+            },
+            else => {},
+        }
+    }
+
+    /// Binds a part of control `owner` (a divider, a colour area) and remembers whose it is.
+    fn bindPart(c: *Controls, owner: usize, id: Id, kind: Kind, part: u8) Error!void {
+        try c.bindWith(id, kind, .auto, false);
+        const pi = c.by_id.get(id) orelse return;
+        c.list.items[pi].owner = c.list.items[owner].id;
+        c.list.items[pi].part = part;
+    }
+
+    /// The nodes named by `native` or `gum` for 1, 2, ... below `index` (an owned slice), or null when there is none.
+    fn collectNamed(c: *Controls, index: Index, comptime native: []const u8, comptime gum: []const u8) Error!?[]Id {
+        const rt = &c.screen.runtime;
+        var found: std.ArrayList(Id) = .empty;
+        errdefer found.deinit(c.gpa);
+        var n: usize = 1;
+        while (true) : (n += 1) {
+            var a: [24]u8 = undefined;
+            var b: [24]u8 = undefined;
+            const an = std.fmt.bufPrint(&a, native, .{n}) catch break;
+            const bn = std.fmt.bufPrint(&b, gum, .{n}) catch break;
+            const node = findNamed(rt, index, an, bn) orelse break;
+            try found.append(c.gpa, rt.publicId(node));
+        }
+        if (found.items.len == 0) return null;
+        return try found.toOwnedSlice(c.gpa);
     }
 
     /// Drops the controls from index `n` on, as a failed bind does.
@@ -581,14 +704,14 @@ pub const Controls = struct {
 
     fn isPressable(k: Kind) bool {
         return switch (k) {
-            .button, .toggle, .check_box, .radio_button, .text_input, .draggable, .slider, .number_field, .list_view, .dropdown => true,
-            .tab_group, .scroll_view => false,
+            .button, .toggle, .check_box, .radio_button, .text_input, .draggable, .slider, .number_field, .list_view, .dropdown, .divider, .color_area => true,
+            .tab_group, .scroll_view, .menu_bar, .splitter, .color_picker => false,
         };
     }
 
     fn isFocusKind(k: Kind) bool {
         return switch (k) {
-            .button, .toggle, .check_box, .radio_button, .text_input, .slider, .number_field, .list_view, .dropdown => true,
+            .button, .toggle, .check_box, .radio_button, .text_input, .slider, .number_field, .list_view, .dropdown, .divider => true,
             else => false,
         };
     }
@@ -596,7 +719,7 @@ pub const Controls = struct {
     /// Controls that keep key input after a press, like a text input: a press elsewhere drops their focus.
     fn takesPressFocus(k: Kind) bool {
         return switch (k) {
-            .text_input, .slider, .number_field, .list_view, .dropdown => true,
+            .text_input, .slider, .number_field, .list_view, .dropdown, .divider => true,
             else => false,
         };
     }
@@ -609,7 +732,7 @@ pub const Controls = struct {
     /// Kinds that show the five button states.
     fn hasVisual(k: Kind) bool {
         return switch (k) {
-            .button, .toggle, .check_box, .radio_button, .slider, .number_field, .dropdown => true,
+            .button, .toggle, .check_box, .radio_button, .slider, .number_field, .dropdown, .divider => true,
             else => false,
         };
     }
@@ -703,10 +826,19 @@ pub const Controls = struct {
         } else return;
         // The hit test lays the tree out first, so the scale is current for the slop.
         const handler = try c.hitAt(x, y);
+        // A press ends a keyboard session on the menu bar (one that is inside an open menu does not).
+        if (!menus.isOpen(c)) c.menus.bar_focus = null;
         try widgets.tipPress(c);
         if (!widgets.insideScope(c, handler)) {
             // A press outside a modal popup closes it and does not also click what is underneath.
+            c.menus.bar_focus = null;
             try widgets.dismissModal(c);
+            try c.refreshAll();
+            try c.finish();
+            return;
+        }
+        // A press inside a menu waits for its release.
+        if (try menus.press(c, handler)) {
             try c.refreshAll();
             try c.finish();
             return;
@@ -729,7 +861,7 @@ pub const Controls = struct {
                 target = p;
                 s.over = true;
                 switch (c.list.items[p].kind) {
-                    .slider => s.slide = p,
+                    .slider, .color_area, .divider => s.slide = p,
                     .draggable => {
                         s.press = p;
                         s.drag = p;
@@ -758,20 +890,21 @@ pub const Controls = struct {
         }
         if (c.focus_ctl) |f| if (takesPressFocus(c.list.items[f].kind) and target != f) try c.setFocus(null);
         if (target) |p| if (!s.deferred) c.emit(.{ .kind = .pressed, .node = c.list.items[p].id, .pointer = id, .x = x, .y = y });
-        if (s.slide) |p| s.grab = try widgets.sliderPress(c, p, handler.?, x, y);
+        if (s.slide) |p| s.grab = try c.slidePress(p, handler.?, x, y);
         try c.refreshAll();
         try c.finish();
     }
 
     /// A pressed pointer moved. A pointer that is not down is ignored: use `hover` for the mouse.
     pub fn pointerMove(c: *Controls, id: u32, x: f32, y: f32) Error!void {
+        if (c.cfg.device == .mouse or c.menus.down) try menus.hover(c, x, y);
         const at = try c.underAt(x, y);
         const under = at.ctl;
         if (c.cfg.device == .mouse) c.setHover(at);
         if (c.slotFor(id)) |s| {
             s.tracker.move(pos(x, y), c.time);
             s.over = if (s.press) |p| under == p else false;
-            if (s.slide) |p| try widgets.sliderMove(c, p, x, y, s.grab);
+            if (s.slide) |p| try c.slideMove(p, x, y, s.grab);
             if (s.drag) |dp| if (!s.dragging and s.scroll != null and c.list.items[dp].kind == .number_field and s.tracker.isMoved()) {
                 const start = s.tracker.start;
                 if (@abs(y - start.y) > @abs(x - start.x)) s.drag = null;
@@ -819,13 +952,18 @@ pub const Controls = struct {
     }
 
     pub fn pointerUp(c: *Controls, id: u32, x: f32, y: f32) Error!void {
+        if (try menus.release(c, x, y)) {
+            try c.refreshAll();
+            try c.finish();
+            return;
+        }
         const at = try c.underAt(x, y);
         const under = at.ctl;
         if (c.slotFor(id)) |s| {
             _ = s.tracker.up(pos(x, y), c.time);
             s.active = false;
             if (s.slide) |p| {
-                widgets.commit(c, p);
+                try c.slideEnd(p);
             } else if (s.dragging) {
                 const p = s.drag.?;
                 if (c.list.items[p].kind == .number_field) {
@@ -851,6 +989,7 @@ pub const Controls = struct {
 
     /// The pointer was taken away (window focus lost, gesture stolen): no click, no fling.
     pub fn pointerCancel(c: *Controls, id: u32) Error!void {
+        menus.cancel(c);
         if (c.slotFor(id)) |s| {
             s.tracker.cancel();
             s.active = false;
@@ -859,7 +998,7 @@ pub const Controls = struct {
                 m.dragging = false;
                 m.stop();
             }
-            if (s.slide) |p| widgets.commit(c, p);
+            if (s.slide) |p| try c.slideEnd(p);
             if (s.dragging) {
                 const p = s.drag.?;
                 if (c.list.items[p].kind == .number_field) {
@@ -872,10 +1011,37 @@ pub const Controls = struct {
         try c.finish();
     }
 
+    /// A press on a control that follows the pointer at once (slider thumb, colour area, splitter divider): returns the
+    /// grab offset for `slideMove`.
+    fn slidePress(c: *Controls, ci: u32, handler: Id, x: f32, y: f32) Error!f32 {
+        return switch (c.list.items[ci].kind) {
+            .color_area => color.press(c, ci, x, y),
+            .divider => panels.press(c, ci, x, y),
+            else => widgets.sliderPress(c, ci, handler, x, y),
+        };
+    }
+
+    fn slideMove(c: *Controls, ci: u32, x: f32, y: f32, grab: f32) Error!void {
+        switch (c.list.items[ci].kind) {
+            .color_area => try color.move(c, ci, x, y),
+            .divider => try panels.move(c, ci, x, y, grab),
+            else => try widgets.sliderMove(c, ci, x, y, grab),
+        }
+    }
+
+    fn slideEnd(c: *Controls, ci: u32) Error!void {
+        switch (c.list.items[ci].kind) {
+            .color_area => color.release(c, ci),
+            .divider => try panels.release(c, ci),
+            else => widgets.commit(c, ci),
+        }
+    }
+
     /// A mouse with no button down is at (`x`, `y`): highlights the control under it and, after `tooltip_delay`, shows
     /// its tooltip. Ignored for touch.
     pub fn hover(c: *Controls, x: f32, y: f32) Error!void {
         if (c.cfg.device != .mouse) return;
+        try menus.hover(c, x, y);
         const at = try c.underAt(x, y);
         c.setHover(at);
         try widgets.tipHover(c, at.ctl, x, y);
@@ -932,7 +1098,8 @@ pub const Controls = struct {
     fn activate(c: *Controls, ci: u32, pointer: u32, x: f32, y: f32) Error!void {
         const ctl = &c.list.items[ci];
         switch (ctl.kind) {
-            .tab_group, .scroll_view, .slider => {},
+            .tab_group, .scroll_view, .slider, .menu_bar, .splitter, .color_picker, .color_area => {},
+            .divider => if (c.controlOf(ctl.owner)) |sp| try panels.toggleCollapse(c, sp),
             .number_field => c.emit(.{ .kind = .edit_request, .node = ctl.id, .pointer = pointer, .x = x, .y = y }),
             .list_view => try lists.clickRow(c, ci, x, y),
             .dropdown => {
@@ -943,6 +1110,8 @@ pub const Controls = struct {
             .button => {
                 c.emit(.{ .kind = .clicked, .node = ctl.id, .pointer = pointer, .x = x, .y = y });
                 try c.selectTabFor(ctl.id);
+                try menus.barClicked(c, ctl.id);
+                try color.swatchClicked(c, ctl.id);
             },
             .toggle, .check_box => {
                 c.emit(.{ .kind = .clicked, .node = ctl.id, .pointer = pointer, .x = x, .y = y });
@@ -1039,6 +1208,11 @@ pub const Controls = struct {
     /// Handles a key press; returns whether it was consumed. See the module comment for the keys.
     pub fn key(c: *Controls, k: Key, mods: Mods) Error!bool {
         try c.validateFocus();
+        if (try menus.key(c, k, mods)) {
+            try c.refreshAll();
+            try c.finish();
+            return true;
+        }
         if (k == .escape and c.popup_len > 0) {
             try widgets.closeTop(c);
             return true;
@@ -1054,6 +1228,7 @@ pub const Controls = struct {
         switch (ctl.kind) {
             .slider, .number_field => if (try widgets.valueKey(c, f, k)) return true,
             .list_view => return lists.listKey(c, f, k, mods),
+            .divider => if (try panels.key(c, f, k, mods)) return true,
             .dropdown => if (k == .down) {
                 try widgets.openDropdown(c, f);
                 return true;
@@ -1098,7 +1273,11 @@ pub const Controls = struct {
         if (c.focus_ctl == ci) return;
         if (c.focus_ctl) |old| c.emit(.{ .kind = .focus_changed, .node = c.list.items[old].id });
         c.focus_ctl = ci;
-        if (ci) |now| c.emit(.{ .kind = .focus_changed, .node = c.list.items[now].id, .focused = true });
+        if (ci) |now| {
+            // A control with the focus takes the keyboard from the menu bar.
+            c.menus.bar_focus = null;
+            c.emit(.{ .kind = .focus_changed, .node = c.list.items[now].id, .focused = true });
+        }
         try c.refreshAll();
     }
 
@@ -1257,6 +1436,20 @@ pub const Controls = struct {
         if (c.tip.node) |n| if (rt.slot(n) == null or (live_root and isWithin(rt, n, root))) {
             c.tip = .{};
         };
+        // The menus lose their bar or popups: set them up again.
+        {
+            var gone = false;
+            const st = &c.menus;
+            if (st.bar) |b| gone = rt.slot(b) == null or (live_root and isWithin(rt, b, root));
+            for (st.levels[0..st.level_len]) |l| {
+                if (rt.slot(l.popup) == null or (live_root and isWithin(rt, l.popup, root))) gone = true;
+            }
+            if (gone) {
+                // A menu left open would be an orphan modal popup.
+                if (menus.isOpen(c)) try menus.close(c);
+                menus.reset(c);
+            }
+        }
         if (!any) return;
         if (c.focus_ctl) |f| if (c.list.items[f].drop) c.emit(.{ .kind = .focus_changed, .node = c.list.items[f].id });
         c.focus_ctl = c.survivor(c.focus_ctl);
@@ -1329,6 +1522,7 @@ pub const Controls = struct {
         c.hover_ctl = null;
         c.focus_ctl = null;
         c.popup_len = 0;
+        menus.reset(c);
         c.tip = .{};
         for (&c.slots) |*s| s.active = false;
         try c.bindTree(rt.publicId(0));
@@ -1373,6 +1567,23 @@ pub const Controls = struct {
                 n.value.thumb = ids.thumb;
                 n.value.text = ids.text;
                 if (n.kind == .number_field) try widgets.writeText(c, ci);
+            }
+            if (n.kind == .splitter) {
+                const ids = n.split;
+                n.split = o.split;
+                n.split.first = ids.first;
+                n.split.second = ids.second;
+                n.split.divider = ids.divider;
+                n.split.horizontal = ids.horizontal;
+                if (n.split.configured) try panels.apply(c, ci);
+            }
+            if (n.kind == .color_picker) {
+                n.picker.h = o.picker.h;
+                n.picker.s = o.picker.s;
+                n.picker.v = o.picker.v;
+                n.picker.alpha_value = o.picker.alpha_value;
+                n.picker.palette = o.picker.palette;
+                try color.sync(c, ci);
             }
             if (n.kind == .tab_group) if (o.selected) |sel| if (sel < n.tabs.len) try c.selectTabAt(ci, sel);
         }
@@ -1632,6 +1843,8 @@ pub const Controls = struct {
     /// Opens `node` as a popup (see `widgets.PopupOptions`). The node is a hidden child of the overlay root.
     pub fn openPopup(c: *Controls, node: Id, options: widgets.PopupOptions) Error!void {
         try widgets.openPopup(c, node, options);
+        // Controls inside (a colour picker's markers) follow the size the popup has now.
+        try c.finish();
     }
 
     pub fn closePopup(c: *Controls, node: Id) Error!void {
@@ -1665,6 +1878,115 @@ pub const Controls = struct {
         try widgets.setTooltipNode(c, node);
     }
 
+    // ── U4e: menus, splitters, colour picker ─────────────────────────────────────────────────
+
+    /// Menus: gives them their popup nodes, one per level (see `menus.setPopups`). Allocates.
+    pub fn setMenuPopups(c: *Controls, popups: []const Id, label_bytes: usize) Error!void {
+        try menus.setPopups(c, popups, label_bytes);
+    }
+
+    /// Menus: the `menu_bar` node's items show the labels of `bar_menus` and open their menus. Borrowed.
+    pub fn setMenuBar(c: *Controls, bar: Id, bar_menus: []const menus.Menu) Error!void {
+        try menus.setBar(c, bar, bar_menus);
+    }
+
+    /// The table of key presses the menu items' shortcut texts are written from and `shortcut` runs. Borrowed.
+    pub fn setShortcuts(c: *Controls, table: []const menus.Shortcut) void {
+        menus.setShortcuts(c, table);
+    }
+
+    /// A key press that may be a menu shortcut: the caller offers it before `key`. Raises `menu_activated` for the bound
+    /// item and returns true; false when the press has no binding.
+    pub fn shortcut(c: *Controls, press: menus.Press, mods: Mods) Error!bool {
+        return menus.shortcut(c, press, mods);
+    }
+
+    /// Opens a context menu at (`x`, `y`) in drawable pixels, like a pointer event (the right button). `items` is
+    /// borrowed and must outlive the menu; `Controls` toggles the `checked` mark of its check and radio items.
+    pub fn openContextMenu(c: *Controls, items: []menus.Item, x: f32, y: f32) Error!void {
+        try menus.openContext(c, items, x, y);
+    }
+
+    pub fn closeMenu(c: *Controls) Error!void {
+        try menus.close(c);
+    }
+
+    pub fn isMenuOpen(c: *const Controls) bool {
+        return menus.isOpen(c);
+    }
+
+    /// A typed ASCII letter: a mnemonic in an open menu or on the focused bar. Returns whether the menus took it.
+    pub fn menuChar(c: *Controls, ch: u8) Error!bool {
+        const taken = try menus.char(c, ch);
+        if (taken) {
+            try c.refreshAll();
+            try c.finish();
+        }
+        return taken;
+    }
+
+    /// Splitter: the sizing mode, the share or pixel size of the first pane and the minimum sizes. Without it the
+    /// panes keep the sizes the document gives them until the divider moves.
+    pub fn setSplitter(c: *Controls, id: Id, o: panels.Options) Error!void {
+        try panels.configure(c, id, o);
+    }
+
+    /// Splitter: the first pane's size along the split after layout, canvas pixels.
+    pub fn splitterSize(c: *Controls, id: Id) Error!?f32 {
+        return panels.firstSize(c, id);
+    }
+
+    pub fn splitterRatio(c: *Controls, id: Id) Error!?f32 {
+        return panels.ratio(c, id);
+    }
+
+    pub fn splitterCollapsed(c: *const Controls, id: Id) ?panels.Collapsed {
+        return panels.collapsed(c, id);
+    }
+
+    /// The resize cursor to show while the pointer is over a splitter's divider or is dragging one; null otherwise.
+    pub fn cursorHint(c: *const Controls) ?Cursor {
+        var divider: ?u32 = null;
+        for (c.slots) |s| if (s.active) if (s.slide) |p| if (c.list.items[p].kind == .divider) {
+            divider = p;
+        };
+        if (divider == null) if (c.hover_ctl) |h| if (c.list.items[h].kind == .divider) {
+            divider = h;
+        };
+        const d = divider orelse return null;
+        return if (panels.horizontalSplit(c, d)) .resize_ew else .resize_ns;
+    }
+
+    /// Colour picker: sets the colour (straight RGBA8); raises `color_changed` when it moved.
+    pub fn setColor(c: *Controls, picker: Id, rgba: [4]u8) Error!void {
+        try color.setColor(c, picker, rgba);
+    }
+
+    pub fn colorOf(c: *const Controls, picker: Id) ?[4]u8 {
+        return color.colorOf(c, picker);
+    }
+
+    /// Colour picker: the old colour next to the new one.
+    pub fn setOldColor(c: *Controls, picker: Id, rgba: [4]u8) Error!void {
+        try color.setOldColor(c, picker, rgba);
+    }
+
+    /// Colour picker: the swatches of the palette row (`Palette/p1`..); the slice is borrowed.
+    pub fn setPalette(c: *Controls, picker: Id, colors: []const [4]u8) Error!void {
+        try color.setPalette(c, picker, colors);
+    }
+
+    /// "#RRGGBB", or "#RRGGBBAA" when not opaque, for the picker's hex field; `buf` needs 9 bytes.
+    pub fn colorHex(c: *const Controls, picker: Id, buf: []u8) ?[]const u8 {
+        return color.hex(c, picker, buf);
+    }
+
+    /// A hex entry (`#RGB`, `#RRGGBB`, `#RRGGBBAA`): sets the colour and raises `color_changed` and
+    /// `color_committed`. False when the text is no colour.
+    pub fn setColorHex(c: *Controls, picker: Id, text: []const u8) Error!bool {
+        return color.setHex(c, picker, text);
+    }
+
     /// Advances time: drag-speed sampling, scroll inertia and the tooltip delay.
     pub fn step(c: *Controls, dt: f32) Error!void {
         c.time += dt;
@@ -1672,6 +1994,7 @@ pub const Controls = struct {
             if (scrolls(ctl.kind)) _ = ctl.scroll.step(dt, c.cfg.scroll);
         }
         try widgets.tipStep(c, dt);
+        try menus.step(c, dt);
         try c.finish();
     }
 
@@ -1705,6 +2028,7 @@ pub const Controls = struct {
             .slider => if (gum) "SliderCategory" else "slider",
             .number_field => "number_field",
             .dropdown => "dropdown",
+            .divider => "divider",
             else => return null,
         };
         const base: []const u8 = switch (v.base) {
@@ -1715,7 +2039,7 @@ pub const Controls = struct {
             .focused => if (gum) "Focused" else "focused",
         };
         const suffix: []const u8 = switch (k) {
-            .button, .slider, .number_field, .dropdown => "",
+            .button, .slider, .number_field, .dropdown, .divider => "",
             .toggle => if (v.checked == true) (if (gum) "On" else "_on") else (if (gum) "Off" else "_off"),
             else => if (v.checked) |on|
                 (if (on) (if (gum) "On" else "_on") else (if (gum) "Off" else "_off"))
@@ -1762,7 +2086,9 @@ pub const Controls = struct {
 
     fn desired(c: *const Controls, ci: u32) Visual {
         const ctl = c.list.items[ci];
-        const base: Base = if (!c.enabled(ctl.id)) .disabled else if (c.pushedOn(ci)) .pushed else if (c.focus_ctl == ci and !ctl.no_focused[checkedIndex(ctl.checked)]) .focused else if (c.hover_ctl == ci and !c.anyPress()) .highlighted else .enabled;
+        // A menu bar item shows pushed while its menu is open and highlighted while the keyboard is on it.
+        const bar: menus.BarVisual = if (ctl.kind == .button) menus.barVisual(c, ctl.id) else .plain;
+        const base: Base = if (!c.enabled(ctl.id)) .disabled else if (c.pushedOn(ci) or bar == .open) .pushed else if (c.focus_ctl == ci and !ctl.no_focused[checkedIndex(ctl.checked)]) .focused else if ((c.hover_ctl == ci and !c.anyPress()) or bar == .focus) .highlighted else .enabled;
         return .{ .base = base, .checked = ctl.checked };
     }
 
@@ -1790,6 +2116,8 @@ pub const Controls = struct {
         _ = try ui.layout.ensure(rt, c.screen.view);
         for (c.list.items, 0..) |*ctl, i| {
             if (ctl.kind == .slider) try widgets.placeThumb(c, @intCast(i));
+            if (ctl.kind == .color_picker) try color.place(c, @intCast(i));
+            if (ctl.kind == .splitter and try panels.fit(c, @intCast(i))) _ = try ui.layout.ensure(rt, c.screen.view);
             if (!scrolls(ctl.kind)) continue;
             const clip = rt.slot(ctl.clip) orelse continue;
             const inner = rt.slot(ctl.inner) orelse continue;
@@ -1798,6 +2126,23 @@ pub const Controls = struct {
             ctl.scroll.setMax(rt.nodes[inner].rect.w - rt.nodes[clip].rect.w, if (rows) lists.maxY(c, @intCast(i)) else rt.nodes[inner].rect.h - rt.nodes[clip].rect.h);
             if (rows) try lists.syncRows(c, @intCast(i));
             try c.screen.node(ctl.inner).setPositionOffset(.{ 0 - ctl.scroll.x, 0 - ctl.scroll.y });
+            if (ctl.thumb != 0) try c.placeIndicator(ctl, clip);
         }
+    }
+
+    // ponytail: the indicator is not a control (no drag, no track click); a scrollbar control would bind `VThumb` as a slider.
+    /// The scroll indicator: a node named `VThumb` (anchored at the top end of the clip, 2 pixels in) is hidden while
+    /// everything fits, else sized to the visible share of the content (at least 16 pixels) and moved along the clip.
+    /// It only shows the position; it is not a control.
+    fn placeIndicator(c: *Controls, ctl: *Control, clip: Index) Error!void {
+        const clip_h = c.screen.runtime.nodes[clip].rect.h;
+        const range = ctl.scroll.max_y;
+        const handle = c.screen.node(ctl.thumb);
+        try handle.set(.visible, range > 0.5);
+        if (range <= 0.5) return;
+        const track = @max(clip_h - 4, 0);
+        const size = std.math.clamp(track * clip_h / (clip_h + range), @min(16, track), track);
+        try handle.set(.h, .{ .px = size });
+        try handle.setPositionOffset(.{ 0, (track - size) * ctl.scroll.y / range });
     }
 };

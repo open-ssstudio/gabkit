@@ -1,0 +1,15 @@
+.{
+    .kind = .component,
+    .name = "EkSplitH",
+    .root = .{
+        .name = "EkSplitH",
+        .size = .{ .w = .fill, .h = .fill },
+        .layout = .{ .row = .{} },
+        .children = .{
+            .{ .name = "First", .size = .{ .w = .fill, .h = .fill }, .clip = true },
+            .{ .name = "Divider", .instance = "EkDivV" },
+            .{ .name = "Second", .size = .{ .w = .fill, .h = .fill }, .clip = true },
+        },
+    },
+    .behaviors = .{"splitter"},
+}

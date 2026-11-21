@@ -1,0 +1,18 @@
+.{
+    .kind = .component,
+    .name = "EkMenuBar",
+    .root = .{
+        .name = "EkMenuBar",
+        .size = .{ .w = .{ .percent = 100 }, .h = 24 },
+        .layout = .{ .row = .{} },
+        .children = .{
+            .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .ignore_layout = true, .sprite = .{ .tex = "white.png", .tint = "#23252C" } },
+            .{ .name = "Line", .size = .{ .w = .{ .percent = 100 }, .h = 1 }, .ignore_layout = true, .anchor = .bottom_start, .sprite = .{ .tex = "white.png", .tint = "#0E0F12" } },
+            .{ .name = "item1", .instance = "EkMenuBarItem", .overrides = .{ .@"Label.text" = "File" } },
+            .{ .name = "item2", .instance = "EkMenuBarItem", .overrides = .{ .@"Label.text" = "Edit" } },
+            .{ .name = "item3", .instance = "EkMenuBarItem", .overrides = .{ .@"Label.text" = "View" } },
+            .{ .name = "item4", .instance = "EkMenuBarItem", .overrides = .{ .@"Label.text" = "Help" } },
+        },
+    },
+    .behaviors = .{"menu_bar"},
+}

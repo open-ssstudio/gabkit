@@ -1,0 +1,23 @@
+.{
+    .kind = .component,
+    .name = "EkNumField",
+    .root = .{
+        .name = "EkNumField",
+        .size = .{ .w = 72, .h = 22 },
+        .children = .{
+            .{ .name = "Frame", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .offset = .{ 0, 0 }, .sprite = .{ .tex = "white.png", .tint = "#0E0F12" } },
+            .{ .name = "Bg", .size = .{ .w = .{ .parent = -2 }, .h = .{ .parent = -2 } }, .offset = .{ 1, 1 }, .sprite = .{ .tex = "white.png", .tint = "#16171B" } },
+            .{ .name = "Value", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .offset = .{ 0, 0 }, .text = .{ .style = "ui", .str = "0", .halign = .center, .valign = .center, .wrap = .none, .tint = "#D6D9E0" } },
+        },
+    },
+    .behaviors = .{"number_field"},
+    .states = .{
+        .number_field = .{
+            .enabled = .{ .{ "Frame", .tint, "#0E0F12" }, .{ "Bg", .tint, "#16171B" }, .{ "Value", .tint, "#D6D9E0" } },
+            .highlighted = .{ .{ "Frame", .tint, "#0E0F12" }, .{ "Bg", .tint, "#3A3E4A" }, .{ "Value", .tint, "#D6D9E0" } },
+            .pushed = .{ .{ "Frame", .tint, "#0E0F12" }, .{ "Bg", .tint, "#2B5EA6" }, .{ "Value", .tint, "#D6D9E0" } },
+            .disabled = .{ .{ "Frame", .tint, "#0E0F12" }, .{ "Bg", .tint, "#25272D" }, .{ "Value", .tint, "#5A5F6D" } },
+            .focused = .{ .{ "Frame", .tint, "#3F88EA" }, .{ "Bg", .tint, "#16171B" }, .{ "Value", .tint, "#D6D9E0" } },
+        },
+    },
+}
