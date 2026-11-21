@@ -1,0 +1,28 @@
+.{
+    .kind = .component,
+    .name = "EkToggle",
+    .root = .{
+        .name = "EkToggle",
+        .size = .{ .w = 34, .h = 18 },
+        .children = .{
+            .{ .name = "Frame", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .offset = .{ 0, 0 }, .sprite = .{ .tex = "white.png", .tint = "#0E0F12" } },
+            .{ .name = "Track", .size = .{ .w = .{ .parent = -2 }, .h = .{ .parent = -2 } }, .offset = .{ 1, 1 }, .sprite = .{ .tex = "white.png", .tint = "#3B3F4B" } },
+            .{ .name = "Knob", .size = .{ .w = 12, .h = 12 }, .offset = .{ 3, 3 }, .sprite = .{ .tex = "white.png", .tint = "#9AA0AF" } },
+        },
+    },
+    .behaviors = .{"toggle"},
+    .states = .{
+        .toggle = .{
+            .enabled_off = .{ .{ "Frame", .tint, "#0E0F12" }, .{ "Track", .tint, "#3B3F4B" }, .{ "Knob", .x, 3 }, .{ "Knob", .tint, "#9AA0AF" } },
+            .enabled_on = .{ .{ "Frame", .tint, "#0E0F12" }, .{ "Track", .tint, "#3F88EA" }, .{ "Knob", .x, 19 }, .{ "Knob", .tint, "#FFFFFF" } },
+            .highlighted_off = .{ .{ "Frame", .tint, "#0E0F12" }, .{ "Track", .tint, "#3A3E4A" }, .{ "Knob", .x, 3 }, .{ "Knob", .tint, "#9AA0AF" } },
+            .highlighted_on = .{ .{ "Frame", .tint, "#0E0F12" }, .{ "Track", .tint, "#6AA5F2" }, .{ "Knob", .x, 19 }, .{ "Knob", .tint, "#FFFFFF" } },
+            .pushed_off = .{ .{ "Frame", .tint, "#0E0F12" }, .{ "Track", .tint, "#22242B" }, .{ "Knob", .x, 3 }, .{ "Knob", .tint, "#9AA0AF" } },
+            .pushed_on = .{ .{ "Frame", .tint, "#0E0F12" }, .{ "Track", .tint, "#2B5EA6" }, .{ "Knob", .x, 19 }, .{ "Knob", .tint, "#FFFFFF" } },
+            .disabled_off = .{ .{ "Frame", .tint, "#0E0F12" }, .{ "Track", .tint, "#25272D" }, .{ "Knob", .x, 3 }, .{ "Knob", .tint, "#5A5F6D" } },
+            .disabled_on = .{ .{ "Frame", .tint, "#0E0F12" }, .{ "Track", .tint, "#2B5EA6" }, .{ "Knob", .x, 19 }, .{ "Knob", .tint, "#5A5F6D" } },
+            .focused_off = .{ .{ "Frame", .tint, "#6AA5F2" }, .{ "Track", .tint, "#3B3F4B" }, .{ "Knob", .x, 3 }, .{ "Knob", .tint, "#9AA0AF" } },
+            .focused_on = .{ .{ "Frame", .tint, "#6AA5F2" }, .{ "Track", .tint, "#3F88EA" }, .{ "Knob", .x, 19 }, .{ "Knob", .tint, "#FFFFFF" } },
+        },
+    },
+}

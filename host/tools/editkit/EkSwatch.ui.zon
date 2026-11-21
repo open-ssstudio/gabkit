@@ -1,0 +1,19 @@
+.{
+    .kind = .component,
+    .name = "EkSwatch",
+    .root = .{
+        .name = "EkSwatch",
+        .size = .{ .w = 22, .h = 22 },
+        .sprite = .{ .tex = "white.png", .tint = "#FFFFFF" },
+    },
+    .behaviors = .{"button"},
+    .states = .{
+        .button = .{
+            .enabled = .{ .{ "", .alpha, 230 } },
+            .highlighted = .{ .{ "", .alpha, 255 } },
+            .pushed = .{ .{ "", .alpha, 180 } },
+            .disabled = .{ .{ "", .alpha, 90 } },
+            .focused = .{ .{ "", .alpha, 255 } },
+        },
+    },
+}

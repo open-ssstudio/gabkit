@@ -1,0 +1,15 @@
+// Left | (canvas over bottom): a row splitter whose second pane is a column splitter.
+.{
+    .kind = .component,
+    .name = "HSplit",
+    .root = .{
+        .name = "HSplit",
+        .layout = .{ .row = .{} },
+        .children = .{
+            .{ .name = "First", .size = .{ .w = .fill, .h = .fill } },
+            .{ .name = "Divider", .instance = "DivV" },
+            .{ .name = "Second", .instance = "VSplit" },
+        },
+    },
+    .behaviors = .{"splitter"},
+}

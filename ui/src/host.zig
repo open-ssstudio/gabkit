@@ -92,6 +92,10 @@ pub const Screen = struct {
         return s.runtime.registerTexture(name, width, height, region);
     }
 
+    pub fn textureNamed(s: *const Screen, name: []const u8) ?draw.TextureId {
+        return s.runtime.textureNamed(name);
+    }
+
     pub fn replaceTexture(s: *Screen, id: draw.TextureId, width: u32, height: u32, region: ?[4]u32) tree.TextureRegistryError!void {
         try s.runtime.replaceTexture(id, width, height, region);
     }

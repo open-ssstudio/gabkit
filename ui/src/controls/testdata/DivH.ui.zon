@@ -1,9 +1,14 @@
 .{
     .kind = .component,
     .name = "DivH",
-    .root = .{
-        .name = "DivH",
-        .size = .{ .w = 6, .h = 200 },
+    .root = .{ .name = "DivH", .size = .{ .w = .fill, .h = 6 } },
+    .states = .{
+        .divider = .{
+            .enabled = .{.{ "", .alpha, 20 }},
+            .highlighted = .{.{ "", .alpha, 30 }},
+            .pushed = .{.{ "", .alpha, 40 }},
+            .disabled = .{.{ "", .alpha, 50 }},
+            .focused = .{.{ "", .alpha, 60 }},
+        },
     },
-    .behaviors = .{"draggable"},
 }

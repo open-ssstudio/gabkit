@@ -1,0 +1,28 @@
+.{
+    .kind = .component,
+    .name = "EkRadio",
+    .root = .{
+        .name = "EkRadio",
+        .size = .{ .w = 120, .h = 18 },
+        .children = .{
+            .{ .name = "Ring", .size = .{ .w = 16, .h = 16 }, .offset = .{ -1, 1 }, .sprite = .{ .tex = "icons.png", .region = .{ 64, 16, 16, 16 }, .tint = "#9AA0AF" } },
+            .{ .name = "Dot", .size = .{ .w = 16, .h = 16 }, .offset = .{ -1, 1 }, .visible = false, .sprite = .{ .tex = "icons.png", .region = .{ 80, 16, 16, 16 }, .tint = "#6AA5F2" } },
+            .{ .name = "Label", .size = .{ .w = .{ .parent = -22 }, .h = .{ .percent = 100 } }, .offset = .{ 22, 0 }, .text = .{ .style = "ui", .str = "Radio", .halign = .start, .valign = .center, .wrap = .none, .tint = "#D6D9E0" } },
+        },
+    },
+    .behaviors = .{"radio_button"},
+    .states = .{
+        .radio_button = .{
+            .enabled_off = .{ .{ "Ring", .tint, "#9AA0AF" }, .{ "Dot", .visible, false }, .{ "Label", .tint, "#D6D9E0" } },
+            .enabled_on = .{ .{ "Ring", .tint, "#9AA0AF" }, .{ "Dot", .visible, true }, .{ "Label", .tint, "#D6D9E0" } },
+            .highlighted_off = .{ .{ "Ring", .tint, "#FFFFFF" }, .{ "Dot", .visible, false }, .{ "Label", .tint, "#D6D9E0" } },
+            .highlighted_on = .{ .{ "Ring", .tint, "#FFFFFF" }, .{ "Dot", .visible, true }, .{ "Label", .tint, "#D6D9E0" } },
+            .pushed_off = .{ .{ "Ring", .tint, "#3F88EA" }, .{ "Dot", .visible, false }, .{ "Label", .tint, "#D6D9E0" } },
+            .pushed_on = .{ .{ "Ring", .tint, "#3F88EA" }, .{ "Dot", .visible, true }, .{ "Label", .tint, "#D6D9E0" } },
+            .disabled_off = .{ .{ "Ring", .tint, "#5A5F6D" }, .{ "Dot", .visible, false }, .{ "Label", .tint, "#5A5F6D" } },
+            .disabled_on = .{ .{ "Ring", .tint, "#5A5F6D" }, .{ "Dot", .visible, true }, .{ "Label", .tint, "#5A5F6D" } },
+            .focused_off = .{ .{ "Ring", .tint, "#6AA5F2" }, .{ "Dot", .visible, false }, .{ "Label", .tint, "#D6D9E0" } },
+            .focused_on = .{ .{ "Ring", .tint, "#6AA5F2" }, .{ "Dot", .visible, true }, .{ "Label", .tint, "#D6D9E0" } },
+        },
+    },
+}

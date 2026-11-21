@@ -13,7 +13,7 @@
                     .{ .name = "Inner", .size = .{ .w = 300, .h = 200 } },
                 },
             },
-            .{ .name = "Divider", .instance = "DivH" },
+            .{ .name = "Divider", .instance = "PDivH" },
         },
     },
     .behaviors = .{"property_grid"},

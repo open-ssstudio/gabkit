@@ -85,7 +85,21 @@ pointer events (Ctrl and Shift clicks in a multi-select list, Shift scrubbing a 
 also takes `Key.f2` (rename) and a mouse drag of a row: map `SDLK_F2` as `tools/dataviews-demo.zig` does (`zig build
 editor-widgets-demo`; `test-dataviews-agent` drives it headless).
 
-Source-breaking changes of this release: `gk_ui_controls.Key` gained `tab`, `space`, `up`, `down`, `page_up` and `page_down`, and
+Set `Config.secondary_button = true` to receive `Event.secondary_down` (the right mouse button went down, drawable
+pixels, `Controls.openContextMenu(items, x, y)` takes it); it is off by default and the right button is dropped
+otherwise. Touch never raises it, and the agent script has no right-button step. Cursor shapes for splitter dividers
+come from `Controls.cursorHint()` (`resize_ew`, `resize_ns` or null): call it after each pointer and hover event and
+map it to `ctx.setCursor`. Set `Config.alt_tap = true` to receive `Event.alt_tap`: Alt went down and came up with no
+other key, pointer press or window focus loss in between (the raw key events still arrive as `.sdl`); the app maps it
+to `gk_ui_controls.Key.alt` for the menu bar. The menu bar also takes `Key.f10` and `Mods.alt`; Ctrl combinations go through `Controls.shortcut` before `key` and typed letters through `menuChar` while
+a menu is open. `tools/editkit-demo.zig` is the example: the editor skin, nested splitters, menus, a context menu and a
+colour picker.
+
+Source-breaking changes of the editor widgets (U4e): `gk_ui_controls.Key` gained `f10` and `alt`, `Mods` gained `alt` (a
+third bit, so code that packs it as two bits changes), and `host.app.Event` gained `secondary_down` and `alt_tap` (both
+opt-in: `Config.secondary_button`, `Config.alt_tap`; a `switch` without an `else` prong needs the new cases).
+
+Source-breaking changes of an earlier release: `gk_ui_controls.Key` gained `tab`, `space`, `up`, `down`, `page_up` and `page_down`, and
 `host.app.Event` gained `hover`, `hover_leave` and `wheel` (and `agent.Input`, `agent.Step` and the live `Cmd`
 gained `hover` and `wheel`). A `switch` over any of them without an `else` prong needs the new cases; games that
 do not set `hover_and_wheel` never receive the new events.
@@ -1074,6 +1088,7 @@ zig build cross
 zig build agent-smoke        # drive the example headless with a script (see Agent control)
 zig build test-agent         # the same example as a child process: exit codes, messages, shot determinism
 zig build test-reload        # UI hot reload: the reload example edits its own sources while a script runs (see UI hot reload)
+zig build editkit-demo      # the editor skin demo: -- --check, -- --shot FILE.png [--bitmap]; zig build test-editkit-agent drives it through the agent path
 zig build controls-demo      # the UI controls gallery: -- --check (headless, asserts) or -- --shot FILE.png (offscreen)
 zig build test-controls-agent  # the controls gallery under a script that injects hover and wheel (see Mouse hover, wheel and cursors)
 zig build gk-ctl             # the live-control client into zig-out/bin (see Agent control: live)

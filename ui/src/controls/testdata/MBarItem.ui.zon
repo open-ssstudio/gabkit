@@ -1,0 +1,20 @@
+.{
+    .kind = .component,
+    .name = "MBarItem",
+    .root = .{
+        .name = "MBarItem",
+        .size = .{ .w = 60, .h = 24 },
+        .children = .{
+            .{ .name = "Label", .size = .{ .w = 60, .h = 24 }, .text = .{ .style = "body", .wrap = .none } },
+        },
+    },
+    .states = .{
+        .button = .{
+            .enabled = .{.{ "", .alpha, 20 }},
+            .highlighted = .{.{ "", .alpha, 30 }},
+            .pushed = .{.{ "", .alpha, 40 }},
+            .disabled = .{.{ "", .alpha, 50 }},
+            .focused = .{.{ "", .alpha, 60 }},
+        },
+    },
+}

@@ -1,0 +1,56 @@
+.{
+    .kind = .component,
+    .name = "Picker",
+    .root = .{
+        .name = "Picker",
+        .size = .{ .w = 200, .h = 300 },
+        .children = .{
+            .{
+                .name = "Sv",
+                .size = .{ .w = 160, .h = 100 },
+                .children = .{
+                    .{ .name = "SvBase", .sprite = .{ .tex = "px.png" } },
+                    .{ .name = "SvWhite", .sprite = .{ .tex = "px.png" } },
+                    .{ .name = "SvBlack", .sprite = .{ .tex = "px.png" } },
+                    .{ .name = "SvMarker", .size = .{ .w = 8, .h = 8 }, .sprite = .{ .tex = "px.png" } },
+                },
+            },
+            .{
+                .name = "Hue",
+                .offset = .{ 0, 110 },
+                .size = .{ .w = 160, .h = 16 },
+                .children = .{
+                    .{ .name = "HueBar", .sprite = .{ .tex = "px.png" } },
+                    .{ .name = "HueMarker", .size = .{ .w = 4, .h = 16 }, .sprite = .{ .tex = "px.png" } },
+                },
+            },
+            .{
+                .name = "Alpha",
+                .offset = .{ 0, 130 },
+                .size = .{ .w = 160, .h = 16 },
+                .children = .{
+                    .{ .name = "AlphaBar", .sprite = .{ .tex = "px.png" } },
+                    .{ .name = "AlphaMarker", .size = .{ .w = 4, .h = 16 }, .sprite = .{ .tex = "px.png" } },
+                },
+            },
+            .{ .name = "New", .offset = .{ 0, 155 }, .size = .{ .w = 30, .h = 20 }, .sprite = .{ .tex = "px.png" } },
+            .{ .name = "Old", .offset = .{ 30, 155 }, .size = .{ .w = 30, .h = 20 }, .sprite = .{ .tex = "px.png" } },
+            .{
+                .name = "Palette",
+                .offset = .{ 70, 155 },
+                .size = .{ .w = 120, .h = 20 },
+                .layout = .{ .row = .{} },
+                .children = .{
+                    .{ .name = "p1", .instance = "Swatch" },
+                    .{ .name = "p2", .instance = "Swatch" },
+                    .{ .name = "p3", .instance = "Swatch" },
+                },
+            },
+            .{ .name = "R", .instance = "Num", .overrides = .{ .y = 180 } },
+            .{ .name = "G", .instance = "Num", .overrides = .{ .y = 210 } },
+            .{ .name = "B", .instance = "Num", .overrides = .{ .y = 240 } },
+            .{ .name = "A", .instance = "Num", .overrides = .{ .y = 270 } },
+        },
+    },
+    .behaviors = .{"color_picker"},
+}

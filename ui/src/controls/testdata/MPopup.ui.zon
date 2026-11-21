@@ -1,0 +1,19 @@
+.{
+    .kind = .component,
+    .name = "MPopup",
+    .root = .{
+        .name = "MPopup",
+        .size = .{ .w = 120, .h = .fit },
+        .layout = .{ .column = .{} },
+        .children = .{
+            .{ .name = "r1", .instance = "MRow" },
+            .{ .name = "r2", .instance = "MRow" },
+            .{ .name = "r3", .instance = "MRow" },
+            .{ .name = "r4", .instance = "MRow" },
+            .{ .name = "r5", .instance = "MRow" },
+            .{ .name = "r6", .instance = "MRow" },
+            .{ .name = "r7", .instance = "MRow" },
+            .{ .name = "r8", .instance = "MRow" },
+        },
+    },
+}

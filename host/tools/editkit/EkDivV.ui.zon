@@ -1,0 +1,18 @@
+.{
+    .kind = .component,
+    .name = "EkDivV",
+    .root = .{
+        .name = "EkDivV",
+        .size = .{ .w = 5, .h = .fill },
+        .sprite = .{ .tex = "white.png", .tint = "#16171B" },
+    },
+    .states = .{
+        .divider = .{
+            .enabled = .{ .{ "", .tint, "#16171B" } },
+            .highlighted = .{ .{ "", .tint, "#2B5EA6" } },
+            .pushed = .{ .{ "", .tint, "#3F88EA" } },
+            .disabled = .{ .{ "", .tint, "#16171B" } },
+            .focused = .{ .{ "", .tint, "#2B5EA6" } },
+        },
+    },
+}

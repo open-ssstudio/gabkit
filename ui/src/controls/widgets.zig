@@ -11,6 +11,7 @@ const ui = @import("gk_ui");
 const controls = @import("controls.zig");
 const lists = @import("list.zig");
 const props = @import("props.zig");
+const color = @import("color.zig");
 const Controls = controls.Controls;
 const Id = controls.Id;
 const Error = controls.Error;
@@ -63,6 +64,8 @@ fn put(c: *Controls, ci: u32, x: f32) Error!bool {
     if (q == ctl.value.value) return false;
     ctl.value.value = q;
     if (ctl.kind == .number_field) try writeText(c, ci);
+    // The fields of a colour picker raise `color_changed` through the picker instead.
+    if (ctl.kind == .number_field and try color.fieldChanged(c, ctl.id)) return true;
     c.emit(.{ .kind = .value_changed, .node = ctl.id, .value = q });
     return true;
 }
@@ -213,6 +216,10 @@ fn sliderTo(c: *Controls, ci: u32, p: f32, grab: f32, a: Axis) Error!bool {
 pub fn commit(c: *Controls, ci: u32) void {
     const ctl = &c.list.items[ci];
     if (ctl.value.value != ctl.value.origin) {
+        if (ctl.kind == .number_field and color.fieldCommitted(c, ctl.id)) {
+            ctl.value.origin = ctl.value.value;
+            return;
+        }
         c.emit(.{ .kind = .value_committed, .node = ctl.id, .value = ctl.value.value });
         ctl.value.origin = ctl.value.value;
     }
@@ -289,7 +296,8 @@ fn nudge(c: *Controls, ci: u32, target: f32) Error!void {
 
 // ── popups ───────────────────────────────────────────────────────────────────────────────────
 
-pub const max_popups = 4;
+/// Three menu levels plus a dropdown and a picker popup.
+pub const max_popups = 6;
 
 pub const Popup = struct {
     node: Id,
@@ -451,7 +459,7 @@ fn firstFocusable(c: *Controls, root: Index) ?Id {
 
 /// The part of the canvas the player sees (the view's pixels less the safe-area insets), in canvas pixels: it follows
 /// zoom and letterboxing.
-fn visibleCanvas(c: *const Controls) [4]f32 {
+pub fn visibleCanvas(c: *const Controls) [4]f32 {
     const rt = &c.screen.runtime;
     const v = c.screen.view;
     const lo = ui.layout.deviceToCanvas(rt, .{ v.safe[0], v.safe[1] });
@@ -461,7 +469,7 @@ fn visibleCanvas(c: *const Controls) [4]f32 {
 
 /// Puts `node` below the rectangle (x, y, h), above it when it does not fit below, and keeps it on screen. The node
 /// is placed by `x` and `y` offsets from its parent, the screen root.
-fn place(c: *Controls, node: Id, ax: f32, ay: f32, ah: f32) Error!void {
+pub fn place(c: *Controls, node: Id, ax: f32, ay: f32, ah: f32) Error!void {
     const rt = &c.screen.runtime;
     const size = (try c.screen.read(node)).rect;
     const parent = rt.nodes[rt.slot(node).?].parent orelse return;

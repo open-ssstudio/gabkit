@@ -206,7 +206,7 @@ fn named(rt: *const ui.tree.Tree, at: Index, name: []const u8) ?Id {
 
 fn mark(c: *Controls, id: ?Id, grid: Id, slot: usize, field: Field) void {
     const ci = c.controlOf(id orelse return) orelse return;
-    c.list.items[ci].part = .{ .grid = grid, .slot = @intCast(slot), .field = field };
+    c.list.items[ci].cell = .{ .grid = grid, .slot = @intCast(slot), .field = field };
 }
 
 fn reserve(c: *Controls, id: ?Id, bytes: usize) Error!void {
@@ -596,7 +596,7 @@ fn fieldOf(f: Field) u32 {
 
 /// A scrub began on number field `ci`: it belongs to the property its row shows now.
 pub fn beginScrub(c: *Controls, ci: u32) void {
-    const part = &(c.list.items[ci].part orelse return);
+    const part = &(c.list.items[ci].cell orelse return);
     part.dirty = false;
     part.pin = if (whereIs(c, part.*)) |w| w.index else lists.none;
 }
@@ -604,7 +604,7 @@ pub fn beginScrub(c: *Controls, ci: u32) void {
 /// A pointer interaction on number field `ci` ended: a scrub that returned to where it began still changed the value on the
 /// way, so the edit is committed even when `value_committed` was not raised.
 pub fn endScrub(c: *Controls, ci: u32) Error!void {
-    const part = &(c.list.items[ci].part orelse return);
+    const part = &(c.list.items[ci].cell orelse return);
     defer part.pin = lists.none;
     if (!part.dirty) return;
     part.dirty = false;
@@ -617,7 +617,7 @@ pub fn endScrub(c: *Controls, ci: u32) Error!void {
 /// while a row is filled, nothing). Returns whether the event was consumed.
 pub fn intercept(c: *Controls, e: Event) bool {
     const ci = c.controlOf(e.node) orelse return false;
-    const part = c.list.items[ci].part orelse return false;
+    const part = c.list.items[ci].cell orelse return false;
     const gi = c.controlOf(part.grid) orelse return true;
     const st = c.list.items[gi].grid orelse return true;
     if (st.filling) return true;
@@ -637,11 +637,11 @@ pub fn intercept(c: *Controls, e: Event) bool {
         .check => if (e.kind == .toggled) emitProp(c, grid, w.index, .{ .bool = e.checked == true }, 0, true),
         .num0, .num1, .num2, .num3 => switch (e.kind) {
             .value_changed => {
-                if (c.list.items[ci].part) |*pt| pt.dirty = true;
+                if (c.list.items[ci].cell) |*pt| pt.dirty = true;
                 emitProp(c, grid, w.index, composed(c, w), fieldOf(part.field), false);
             },
             .value_committed => {
-                if (c.list.items[ci].part) |*pt| pt.dirty = false;
+                if (c.list.items[ci].cell) |*pt| pt.dirty = false;
                 c.push(.{ .kind = .prop_committed, .node = grid, .index = w.index, .prop = composed(c, w), .aux = fieldOf(part.field) });
             },
             .edit_request => c.push(.{ .kind = .edit_request, .node = grid, .index = w.index, .aux = fieldOf(part.field), .x = e.x, .y = e.y }),
@@ -658,7 +658,7 @@ pub fn intercept(c: *Controls, e: Event) bool {
 
 /// A dropdown of a grid row is about to open: link it to the shared popup with the property's items.
 pub fn beforeDropdown(c: *Controls, di: u32) Error!void {
-    const part = c.list.items[di].part orelse return;
+    const part = c.list.items[di].cell orelse return;
     if (part.field != .drop) return;
     const w = whereIs(c, part) orelse return;
     const popup = w.st.popup orelse return;

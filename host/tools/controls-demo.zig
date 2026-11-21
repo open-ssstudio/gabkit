@@ -263,7 +263,7 @@ const Demo = struct {
                     .value_changed => try d.say("{s} = {d:.0}", .{ name, e.value }),
                     .value_committed => try d.say("committed {s} {d:.0}", .{ name, e.value }),
                     .edit_request => try d.say("edit {s}", .{name}),
-                    .canceled, .drag_start, .drag_end, .popup_closed => {},
+                    .canceled, .drag_start, .drag_end, .popup_closed, .menu_activated, .split_changed, .color_changed, .color_committed => {},
                     // Editor widgets (U4e) are shown by tools/dataviews-demo.zig.
                     .activated, .rename_request, .drop, .prop_changed, .prop_committed, .reset, .color_request, .pick_request => {},
                 }

@@ -1,0 +1,24 @@
+// A menu row: the states write alphas (normal 100, highlighted 110, disabled 120, separator 130).
+.{
+    .kind = .component,
+    .name = "MRow",
+    .root = .{
+        .name = "MRow",
+        .size = .{ .w = .fill, .h = 20 },
+        .children = .{
+            .{ .name = "Label", .size = .{ .w = 80, .h = 20 }, .offset = .{ 16, 0 }, .text = .{ .style = "body", .wrap = .none } },
+            .{ .name = "Shortcut", .size = .{ .w = 40, .h = 20 }, .offset = .{ 76, 0 }, .text = .{ .style = "body", .wrap = .none } },
+            .{ .name = "Check", .size = .{ .w = 10, .h = 10 }, .visible = false },
+            .{ .name = "Dot", .size = .{ .w = 10, .h = 10 }, .visible = false },
+            .{ .name = "Arrow", .size = .{ .w = 10, .h = 10 }, .visible = false },
+        },
+    },
+    .states = .{
+        .menu_row = .{
+            .normal = .{.{ "", .alpha, 100 }},
+            .highlighted = .{.{ "", .alpha, 110 }},
+            .disabled = .{.{ "", .alpha, 120 }},
+            .separator = .{.{ "", .alpha, 130 }},
+        },
+    },
+}
