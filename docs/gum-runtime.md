@@ -23,7 +23,7 @@ it, and the Gum Forms controls (Button, ScrollViewer, TextBox, …) are C# behav
 
 ## Shape: keep the editor and the files, replace the runtime
 
-The Gum editor and `.gumx/.gucx/.gusx` stay the authoring format for snkrx. resss02's kit generator wrote them until U4b and now writes GabKit UI ZON.
+snkrx's Zig game authors in GabKit UI ZON since 2026-11-19; `.gumx/.gucx/.gusx` remain only for its C# parity build. resss02's kit generator wrote them until U4b and now writes GabKit UI ZON.
 Only loading and drawing move to Zig.
 
 | Part | Where | What |

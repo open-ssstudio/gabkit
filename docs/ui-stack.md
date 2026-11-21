@@ -23,7 +23,7 @@ Gum.MonoGame) and owns the whole UI stack. resss02 and snkrx both move to it. Th
 - **Parity cost.** Every Gum feature we use has to be reverse-engineered and kept pixel-identical to a moving
   upstream. Once nobody authors in the Gum editor, that cost buys nothing.
 - **We already own most of it.** The runtime, the bake, the draw list, the controls, GabKit.Mono and resss02's
-  generator (`gumkit`, ZON-only since U4b) are ours. Gum still supplies the editor, gumcli and the reference renders for snkrx.
+  generator (`gumkit`, ZON-only since U4b) are ours. Gum still supplies gumcli and the reference renders for snkrx's C# parity build.
 
 ## 2. Pieces
 
@@ -74,8 +74,8 @@ once code holds pointers to them.
   and `setState("category", .state_name)` on a handle for a stateful instance. Generated components also
   expose `reserve(&screen, count)` and `add(&screen, parent_id)`. The latter returns handles for that item.
 
-GabKit.Mono and the `gum/` runtime are legacy. They stay for snkrx's C# Home until snkrx ports to Zig,
-then both are removed. See [Gum-format runtime](gum-runtime.md).
+GabKit.Mono and the `gum/` runtime are legacy. snkrx's Zig game is on GabKit UI (since 2026-11-19); they stay only
+for snkrx's C# parity reference and are removed when snkrx deletes its C# game. See [Gum-format runtime](gum-runtime.md).
 
 ### Bake from a dependent build
 
@@ -585,7 +585,7 @@ One engine for all text, every script, English included. The U3 [text implementa
     with the drawn text. The preedit underline is
     drawn under the first line of the composition. Mouse selection and wheel scrolling of the text are not built.
     A multi-line input still enforces the byte and codepoint limits; `\n` counts as one codepoint and one byte.
-  GabKit.Mono and the `gum/` runtime remain solely for snkrx until its Zig port, then both are removed.
+  GabKit.Mono and the `gum/` runtime remain solely for snkrx's C# parity reference, then both are removed.
 - **Game widgets (U4d)** live in `gk_ui_controls.widgets` behind `Controls` (header of `controls.zig` has the
   node names and states). **Slider** (`slider`, Gum `SliderBehavior`; nodes `Track` and `Thumb`, Gum `TrackInstance`
   and `ThumbInstance`): press on the track jumps, the thumb drags with no slop, keys and the wheel step it,
@@ -831,11 +831,11 @@ edits.
 2. **resss02: done (U4b).** `gumkit` writes ZON instead of `.gucx`; the Kit galleries, Forge and Shop are baked with
    `ui-bake --verify` and rendered with `ui-shot`, then checked against their mockup boards. resss02's Gum project
    and .NET tooling are removed.
-3. **snkrx:** the Zig port uses the same host API as resss02. Import `Snapback.gumx` and use
-   `ui-bake --emit-zig` to bind screens and components. Its C# Home, GabKit.Mono renderer, and Gum.MonoGame
-   comparisons are legacy migration paths. U4a provides the Zig runtime for the port, and U4b covers text input.
+3. **snkrx: Zig game done (2026-11-19).** `Snapback.gumx` was imported once (45 screens, 249 components); its
+   `.ui.zon` files are now the source, baked with `addUiBake`, and the Zig game uses no Gum, GabKit.Mono or `.fnt`
+   bakes. Its C# game (Gum.MonoGame, GabKit.Mono, gumcli) stays as the parity reference until snkrx deletes it.
 4. **Retire:** gumcli, the `.fnt` FontCache bakes, `snkrx-bake.sh`'s text-scale pages, and the Gum runtime under
-   `gum/` and GabKit.Mono when snkrx ports to Zig.
+   `gum/` and GabKit.Mono once snkrx deletes its C# game.
 
 ## 10. Milestones
 

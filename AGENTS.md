@@ -9,8 +9,8 @@ and opencode read it directly. A game that **uses** GabKit reads the consumer sk
 
 GabKit is the Zig rewrite of Hexpion's C# framework GabCore, with no engine dependency. Games put all their rules in
 Zig on GabKit; a host only renders, plays audio, samples input and binds platform SDKs. Consumers: **resss02**
-(`~/ws/idle-001`, Zig logic, SDL3 host) and **snkrx** (`~/ws/snkrx-inspr`, C# logic on GabKit through the C ABI and
-GabKit.Mono). New games use an SDL3 host drawing through SDL's GPU API only (`docs/architecture.md` §2).
+(`~/ws/idle-001`, Zig logic, SDL3 host) and **snkrx** (`~/ws/snkrx-inspr`; its Zig game is on GabKit UI and the SDL3 host since 2026-11-19, and its C#
+game stays as the parity reference on the C ABI and GabKit.Mono until snkrx deletes it). New games use an SDL3 host drawing through SDL's GPU API only (`docs/architecture.md` §2).
 
 ## Sources of truth
 
@@ -22,7 +22,7 @@ GabKit.Mono). New games use an SDL3 host drawing through SDL's GPU API only (`do
 | SDL3 shell, SDL GPU drawer, shader artifacts and mobile host | `docs/host.md` |
 | Effects, opt-in (`.effekseer = true`; GabKit particles are the default): Effekseer renderer, external layer, GPU particles, unsupported-feature check, hot reload, Unity concept map | `docs/effects.md` |
 | Text engine internals: atlas, caches, fonts, fallback, licences, how bundled fonts are regenerated | `docs/text.md` |
-| Gum-format runtime (`gum/`, used by snkrx Home until it moves to GabKit UI) | `docs/gum-runtime.md` |
+| Gum-format runtime (`gum/`, used only by snkrx's C# parity reference) | `docs/gum-runtime.md` |
 | Frame-by-frame sprites: sprite-bake, scale, `anim` players, host sprite loading | `docs/anim.md` |
 | Particle effects: `.zon` format, modules, `particles.System`, hot reload, `fx-preview`, particles vs Effekseer | `docs/particles.md` |
 | On-disk formats (config blob, save, recording, `.uib`, sprite set) | `docs/formats/*.md` |
