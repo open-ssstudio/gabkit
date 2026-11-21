@@ -637,3 +637,72 @@ test "a frame that fails after the effects were prepared does not leave empty bu
     try litModelFrame(true, &recovered);
     try std.testing.expectEqualSlices(u8, &clean, &recovered);
 }
+
+/// Counts SDL's own allocations, like the drawer tests do.
+const Memory = struct {
+    var calls: std.atomic.Value(usize) = .init(0);
+    var original_malloc: sdl.SDL_malloc_func = null;
+    var original_calloc: sdl.SDL_calloc_func = null;
+    var original_realloc: sdl.SDL_realloc_func = null;
+    var original_free: sdl.SDL_free_func = null;
+
+    fn malloc(bytes: usize) callconv(.c) ?*anyopaque {
+        _ = calls.fetchAdd(1, .monotonic);
+        return original_malloc.?(bytes);
+    }
+
+    fn calloc(n: usize, each: usize) callconv(.c) ?*anyopaque {
+        _ = calls.fetchAdd(1, .monotonic);
+        return original_calloc.?(n, each);
+    }
+
+    fn realloc(ptr: ?*anyopaque, bytes: usize) callconv(.c) ?*anyopaque {
+        _ = calls.fetchAdd(1, .monotonic);
+        return original_realloc.?(ptr, bytes);
+    }
+};
+
+test "an effects layer adds no SDL allocation to warm frames, which are not waited on one by one" {
+    sdl.SDL_GetMemoryFunctions(&Memory.original_malloc, &Memory.original_calloc, &Memory.original_realloc, &Memory.original_free);
+    try std.testing.expect(sdl.SDL_SetMemoryFunctions(Memory.malloc, Memory.calloc, Memory.realloc, Memory.original_free));
+    defer _ = sdl.SDL_SetMemoryFunctions(Memory.original_malloc, Memory.original_calloc, Memory.original_realloc, Memory.original_free);
+    var rig: Rig = .{};
+    try rig.start();
+    defer rig.stop();
+    const effects = [_]efk.Effect{
+        try rig.load(square_r, 2),
+        try rig.load(laser, 6),
+        try rig.load(block, 3),
+    };
+    defer for (effects) |e| e.release();
+    try rig.manager.warm(&effects, .{});
+    const ground = [_]gpu.World{solid(0, size, .{ .r = 40, .g = 40, .b = 40, .a = 255 })};
+    const layers = [_]gpu.Layer{ .{ .world = &ground }, .{ .external = try rig.manager.externalLayer(0) } };
+    const frame: gpu.Frame = .{ .layers = &layers, .clear = background };
+    try rig.drawer.warm(.{ .target = rig.target, .frame = frame });
+    var handles: [effects.len]efk.Handle = undefined;
+    for (&handles, effects, 0..) |*h, e, i| h.* = rig.manager.play(e, 30 + @as(f32, @floatFromInt(i)) * 30, 64, 0);
+
+    // Frames go out back to back: the drawer only waits for the fence of the slot it reuses, so up to its slot count of
+    // frames are in flight. (lavapipe finishes work quickly, so this does not prove behaviour under a slow GPU; it proves
+    // the effects layer takes one command buffer and one submit per frame and creates nothing once warm.)
+    const frames = 64;
+    for (0..2) |phase| {
+        const before = Memory.calls.load(.monotonic);
+        const bytes = rig.counter.allocated_bytes;
+        for (0..frames) |_| {
+            rig.manager.update(1.0 / 60.0);
+            for (effects, &handles, 0..) |e, *h, i| {
+                if (!rig.manager.exists(h.*)) h.* = rig.manager.play(e, 30 + @as(f32, @floatFromInt(i)) * 30, 64, 0);
+            }
+            _ = try rig.drawer.render(rig.target, frame);
+        }
+        try rig.drawer.wait();
+        if (phase == 1) {
+            const allocs = Memory.calls.load(.monotonic) - before;
+            std.debug.print("effects layer, {d} warm frames: SDL {d} allocation calls\n", .{ frames, allocs });
+            try std.testing.expectEqual(@as(usize, 0), allocs);
+            try std.testing.expectEqual(bytes, rig.counter.allocated_bytes);
+        }
+    }
+}

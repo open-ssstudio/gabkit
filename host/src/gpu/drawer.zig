@@ -131,13 +131,13 @@ pub const UiLayer = struct {
 /// A layer that code outside the drawer records and draws, so the drawer depends on none of it. The only user is
 /// `host.efk` (Effekseer, built with `.effekseer = true`; see `docs/effects.md`), which makes one with
 /// `Manager.externalLayer`; a frame with no external layer pays nothing for it. For each distinct `owner` the frame
-/// calls `vtable.prepare` once on a command buffer of its own that is submitted before the frame's, outside any render
-/// pass, with the bit of every `layer` that owner has in the frame set in `layer_mask`; a frame that then cannot present
-/// (swapchain lost or minimised) still leaves the owner consistent. `vtable.finish` follows with whether that command
-/// buffer was submitted: when it was not (an error, or a cancelled warm-up), the owner must forget what it recorded as
-/// resident. `vtable.draw` runs where the layer sits, inside a pass of command buffer `cmd` whose colour format is
-/// `target_format`, and returns its draw count. It leaves its own pipelines and buffers bound; the drawer rebinds what
-/// it needs.
+/// calls `vtable.prepare` once on the frame's command buffer, outside any render pass and before the first pass, with
+/// the bit of every `layer` that owner has in the frame set in `layer_mask`. A window frame acquires its swapchain
+/// texture first and, if it then cannot draw (the texture is unavailable, or `prepare` fails), still submits the command
+/// buffer, so what was recorded runs. `vtable.finish` follows with whether the command buffer was submitted: when it was
+/// not (an error before submit, or a cancelled warm-up), the owner must forget what it recorded as resident.
+/// `vtable.draw` runs where the layer sits, inside a pass of command buffer `cmd` whose colour format is `target_format`,
+/// and returns its draw count. It leaves its own pipelines and buffers bound; the drawer rebinds what it needs.
 pub const ExternalLayer = struct {
     /// Identity of the owner: layers with the same `owner` are prepared together.
     owner: *anyopaque,
@@ -991,6 +991,8 @@ pub const Drawer = struct {
             out.* = null;
             if (!sdl.SDL_CancelGPUCommandBuffer(cmd)) return error.GpuCancel;
         }
+        // Their prepares never ran: forget what they recorded.
+        drawer.finishExternal(false);
         tracking.deinit(drawer);
         // Vulkan can allocate while reclaiming the temporary resources' memory regions.
         if (!device.metal) try WarmTracking.waitIdle(device);
@@ -1556,20 +1558,17 @@ pub const Drawer = struct {
         }
     }
 
-    /// Prepares the frame's external layers on a command buffer of their own, submitted before the frame's is acquired.
-    fn submitExternal(drawer: *Drawer, device: dev.Device) !void {
-        if (drawer.external_draws.items.len == 0) return;
-        const prep = try device.command();
-        drawer.prepareExternal(prep) catch |err| {
-            _ = sdl.SDL_CancelGPUCommandBuffer(prep);
-            drawer.finishExternal(false);
-            return err;
-        };
-        if (!sdl.SDL_SubmitGPUCommandBuffer(prep)) {
-            drawer.finishExternal(false);
-            return error.GpuSubmit;
+    /// Submits a command buffer that cannot draw the frame: either its swapchain texture is acquired (SDL cannot cancel
+    /// that) or it only exists for the external layers' uploads and compute. Without external layers there is nothing
+    /// to run and it is cancelled.
+    fn submitWithoutFrame(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer) void {
+        if (drawer.external_draws.items.len == 0) {
+            _ = sdl.SDL_CancelGPUCommandBuffer(cmd);
+            return;
         }
-        drawer.finishExternal(true);
+        // SDL may present the acquired texture or recycle the buffer without a fence.
+        drawer.unfenced_submit = true;
+        drawer.finishExternal(sdl.SDL_SubmitGPUCommandBuffer(cmd));
     }
 
     /// Prepares every owner of the frame's external layers once, with all its layers, outside any render pass.
@@ -2089,7 +2088,6 @@ pub const Drawer = struct {
         drawer.batch.resolveClips(drawer.paint_entries.items);
         const visible_prefix = drawer.visiblePrefix();
         const staged = Profile.mark(profile, .staging, .acquire, prepared);
-        try drawer.submitExternal(device);
         const cmd = try device.command();
         var output = target;
         if (target.window) |window| {
@@ -2099,8 +2097,10 @@ pub const Drawer = struct {
                 return error.SwapchainAcquire;
             }
             if (output.texture == null) {
-                _ = sdl.SDL_CancelGPUCommandBuffer(cmd);
+                // Nothing to draw into, but the external layers' uploads and compute steps still run.
                 drawer.swapchain.reset();
+                drawer.prepareExternal(cmd) catch {};
+                drawer.submitWithoutFrame(cmd);
                 return error.SwapchainUnavailable;
             }
             drawer.swapchain.acquired(@intFromPtr(output.texture), output.width, output.height);
@@ -2111,6 +2111,16 @@ pub const Drawer = struct {
                 _ = drawer.drawable.?.pixels.cmpxchgStrong(@bitCast(before), @bitCast(actual), .monotonic, .monotonic);
             }
         }
+        // After the acquire: a window frame cannot cancel its command buffer any more, so a failure here submits it.
+        drawer.prepareExternal(cmd) catch |err| {
+            if (target.window != null) {
+                drawer.submitWithoutFrame(cmd);
+            } else {
+                _ = sdl.SDL_CancelGPUCommandBuffer(cmd);
+                drawer.finishExternal(false);
+            }
+            return err;
+        };
         const acquired = Profile.mark(profile, .acquire, .encode, staged);
         const atlas_uploads: ?StagedAtlas = if (uploads.len == 0) null else .{
             .staging = drawer.atlas_staging.?,
@@ -2121,8 +2131,10 @@ pub const Drawer = struct {
         slot.fence = sdl.SDL_SubmitGPUCommandBufferAndAcquireFence(cmd) orelse {
             // SDL may have submitted the copy before the swapchain presentation failed.
             drawer.unfenced_submit = true;
+            drawer.finishExternal(false);
             return error.GpuSubmit;
         };
+        drawer.finishExternal(true);
         _ = Profile.mark(profile, .submit, .outside, encoded);
         slot.prefix_uploaded = drawer.prefix != null;
         slot.dirty_vertices.len = 0;

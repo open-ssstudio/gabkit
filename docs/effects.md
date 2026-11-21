@@ -73,11 +73,14 @@ _ = try drawer.present(window, .{ .layers = &.{
   counts and updates but `prepare`, `draw`, `compute` and `externalLayer` return `error.NoRenderer`.
 - **`Layer.external`** (`gpu.ExternalLayer`, made by `Manager.externalLayer(n)`) draws the effects of one Effekseer layer
   (0..31, `Manager.setLayer`) at its place in the frame. The drawer calls `Manager.compute` and `Manager.prepare` once per
-  manager on a command buffer of its own, submitted before it acquires the frame's (so a frame that cannot present, with
-  the swapchain lost or the window minimised, still leaves every upload and compute step done and nothing marked resident
-  that never ran), and `Manager.draw` where the layer sits, then restores its own pipeline, scissor, buffers and uniforms.
-  A frame that fails while preparing forgets the buffers it had just created, so the next frame uploads them again. Games
-  using other passes can call the three directly (`draw` takes the command buffer of the pass); see their doc comments.
+  manager on the frame's own command buffer (one submit per frame, so the drawer's pre-sized command buffer pool still
+  covers it), and `Manager.draw` where the layer sits, then restores its own pipeline, scissor, buffers and uniforms. A
+  window frame acquires its swapchain texture first; if the texture is unavailable (minimised, surface lost) or the
+  prepare fails, the command buffer is submitted anyway (SDL cannot cancel one with an acquired texture), so every upload
+  and compute step that was recorded still runs. A frame that fails before anything is submitted forgets the buffers it
+  had just created, so the next frame uploads them again. Games using other passes call `compute`, `prepare` and `draw`
+  themselves (`draw` takes the command buffer of the pass) and tell the manager whether the command buffer was submitted
+  with `Manager.finish(submitted)`; see their doc comments.
 - **Dependent files:** textures, models and curves come through `FileLoader.read(context, path)` with the effect's relative
   path joined to `base_path`, only during `loadEffect` and `reloadEffect`. Textures are PNG (or JPEG, whatever
   `Drawer.loadImage` decodes) and get a mip chain unless the file name contains `_NoMip`, as in Effekseer.
@@ -151,7 +154,9 @@ frame, 2.9 compute dispatches per frame, GabKit allocation 0 bytes over 600 warm
   counter-clockwise ones when it is positive. `setPixelCamera`'s negative projection height (it cancels the shaders' clip
   y negation) is the positive case. The tests render a lit cube under both cameras with a light on the camera side and
   one behind the cube, and the front faces must be the lit ones. Warm and play under the same camera, or the real draws
-  create the other winding's pipelines.
+  create the other winding's pipelines. The rule assumes right-handed view matrices as `lookAt` builds them and a
+  projection from `orthographic` (or an equivalent right-handed one, possibly with a negated height); a left-handed view
+  would need its determinant sign reversed.
 - **Lighting:** lit shaders use one directional light: `Manager.setLight(direction_to_light, colour, ambient)`, colours
   0xRRGGBBAA. Defaults are Effekseer's.
 - **Texture sampling:** wrap (clamp, repeat, mirror) and filter (nearest, linear) per texture slot come from the effect; mips

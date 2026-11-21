@@ -143,7 +143,7 @@ pub const State = struct {
     compute_pipelines: [c.GK_EFK_COMPUTE_SHADER_COUNT]?*sdl.SDL_GPUComputePipeline = @splat(null),
     gpu_particles: bool = false,
     frame: c.gk_efk_frame = std.mem.zeroes(c.gk_efk_frame),
-    /// Ids of the buffers and textures made since `beginUploads`, whose upload is recorded on a command buffer that
+    /// Ids of the buffers and textures made since the last `finish`, whose upload is recorded on a command buffer that
     /// has not been submitted yet. They are marked resident when they are created, so if that command buffer is
     /// cancelled `discardUploads` forgets them and the next frame uploads them again.
     fresh: std.ArrayList(u64) = .empty,
@@ -254,12 +254,7 @@ pub const State = struct {
         return m;
     }
 
-    /// Starts a batch of uploads whose command buffer may still be cancelled.
-    pub fn beginUploads(st: *State) void {
-        st.fresh.clearRetainingCapacity();
-    }
-
-    /// Forgets what the batch since `beginUploads` made, because its command buffer was cancelled and never ran.
+    /// Forgets what was recorded since the last `finish`, because its command buffer was cancelled and never ran.
     pub fn discardUploads(st: *State) void {
         for (st.fresh.items) |id| {
             if (st.models.fetchRemove(id)) |kv| sdl.SDL_ReleaseGPUBuffer(st.device, kv.value);

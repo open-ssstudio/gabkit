@@ -314,7 +314,8 @@ pub const Manager = struct {
         c.gk_efk_set_layer(self.ptr, @intFromEnum(handle), layer);
     }
 
-    /// Matrices in Effekseer's layout; build them with `orthographic` and `lookAt`.
+    /// Matrices in Effekseer's layout; build them with `orthographic` and `lookAt`. Culling treats the view as right-handed
+    /// (as `lookAt` makes it) and takes the winding from the sign of view times projection; see docs/effects.md.
     pub fn setCamera(self: Manager, view: *const [16]f32, projection: *const [16]f32) void {
         c.gk_efk_set_camera(self.ptr, view, projection);
     }
@@ -424,6 +425,14 @@ pub const Manager = struct {
     fn externalFinish(owner: *anyopaque, submitted: bool) void {
         const state: *render.State = @ptrCast(@alignCast(owner));
         if (submitted) state.fresh.clearRetainingCapacity() else state.discardUploads();
+    }
+
+    /// For code that calls `compute` and `prepare` itself instead of using `gpu.Layer.external` (which the drawer does for
+    /// you): tell the manager whether the command buffer they recorded into was submitted. When it was cancelled instead,
+    /// the buffers and textures they created hold no data, and passing false makes the next `prepare` upload them again.
+    /// Call it once per command buffer, after the submit or cancel; skipping it only grows a list of ids.
+    pub fn finish(self: Manager, submitted: bool) void {
+        if (self.state) |state| externalFinish(state, submitted);
     }
 
     fn externalDraw(owner: *anyopaque, cmd: *sdl.SDL_GPUCommandBuffer, pass: *sdl.SDL_GPURenderPass, layer: u5, target_format: sdl.SDL_GPUTextureFormat) anyerror!u32 {
