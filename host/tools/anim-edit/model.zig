@@ -170,12 +170,28 @@ pub const Model = struct {
         m.revision += 1;
     }
 
-    /// Replacing the frame list drops per-frame durations, whose count would no longer match.
-    pub fn setClipFrames(m: *Model, index: usize, patterns: []const []const u8) Allocator.Error!void {
+    /// Replacing the frame list drops per-frame durations, whose count would no longer match, and events on
+    /// frames past the new end (the baker rejects them). `frame_count` is the expanded length when known, null
+    /// to keep every event. Returns how many events were dropped.
+    pub fn setClipFrames(m: *Model, index: usize, patterns: []const []const u8, frame_count: ?usize) Allocator.Error!usize {
         const c = m.clip(index);
         c.frames = try dupeStrings(m.a(), patterns);
         c.durations_ms = null;
         m.revision += 1;
+        const limit = frame_count orelse return 0;
+        var kept: usize = 0;
+        for (c.events) |event| kept += @intFromBool(event.frame < limit);
+        const dropped = c.events.len - kept;
+        if (dropped == 0) return 0;
+        const next = try m.a().alloc(Event, kept);
+        var i: usize = 0;
+        for (c.events) |event| {
+            if (event.frame >= limit) continue;
+            next[i] = event;
+            i += 1;
+        }
+        c.events = next;
+        return dropped;
     }
 
     /// Cheap checks that do not need the PNGs; the bake reports the rest.
@@ -522,7 +538,7 @@ test "clip and pivot edits" {
     try testing.expect(model.validate() != null);
     try model.deleteClip(added);
     try testing.expectEqual(@as(usize, 2), model.manifest.clips.len);
-    try model.setClipFrames(1, &.{ "attack_1.png", "walk_2.png" });
+    try testing.expectEqual(@as(usize, 0), try model.setClipFrames(1, &.{ "attack_1.png", "walk_2.png" }, null));
     try testing.expectEqual(@as(?[]const u32, null), model.manifest.clips[1].durations_ms);
 }
 
@@ -578,4 +594,54 @@ test "pivot clicks convert to normalized manifest pivots" {
         try testing.expectApproxEqAbs(bakedPivot(moved, source, scale)[0], again.set.regions[0].pivot_x, 1e-4);
         try model.setFramePivot("a.png", null);
     }
+}
+
+test "shrinking a clip drops events past the new end, which would block the bake" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try fixtureDir(&tmp);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const parsed = try import.readManifestFile(arena.allocator(), testing.io, tmp.dir, "sprites.anim.zon");
+    var model: Model = try .init(testing.allocator, parsed);
+    defer model.deinit();
+
+    // walk has 2 frames; an event on frame 1 is fine until the clip shrinks to one frame.
+    try model.addEvent(0, 1, "late");
+    try model.addEvent(0, 0, "early");
+    var baked = try bakeManifest(testing.allocator, testing.io, tmp.dir, model.manifest, null);
+    baked.deinit();
+    try testing.expectEqual(@as(usize, 1), try model.setClipFrames(0, &.{"walk_2.png"}, 1));
+    try testing.expectEqual(@as(usize, 1), model.manifest.clips[0].events.len);
+    try testing.expectEqualStrings("early", model.manifest.clips[0].events[0].name);
+    var shrunk = try bakeManifest(testing.allocator, testing.io, tmp.dir, model.manifest, null);
+    shrunk.deinit();
+
+    // Without the drop the bake fails, which is what the editor avoids.
+    try model.addEvent(0, 1, "late");
+    sb.diagnostics.expected_test_error = true; // the baker logs the reason; the test runner would count it
+    defer sb.diagnostics.expected_test_error = false;
+    try testing.expectError(error.InvalidEventFrame, bakeManifest(testing.allocator, testing.io, tmp.dir, model.manifest, null));
+    // An unknown frame count keeps every event.
+    try testing.expectEqual(@as(usize, 0), try model.setClipFrames(0, &.{"walk_2.png"}, null));
+    try testing.expectEqual(@as(usize, 2), model.manifest.clips[0].events.len);
+}
+
+test "an orphan pivot override blocks the bake until it is removed" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try fixtureDir(&tmp);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const parsed = try import.readManifestFile(arena.allocator(), testing.io, tmp.dir, "sprites.anim.zon");
+    var model: Model = try .init(testing.allocator, parsed);
+    defer model.deinit();
+
+    try model.setFramePivot("ghost.png", .{ 0.5, 0.5 });
+    sb.diagnostics.expected_test_error = true;
+    defer sb.diagnostics.expected_test_error = false;
+    try testing.expectError(error.UnknownFrame, bakeManifest(testing.allocator, testing.io, tmp.dir, model.manifest, null));
+    try model.setFramePivot("ghost.png", null);
+    var baked = try bakeManifest(testing.allocator, testing.io, tmp.dir, model.manifest, null);
+    baked.deinit();
 }

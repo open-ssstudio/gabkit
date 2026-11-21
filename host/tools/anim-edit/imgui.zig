@@ -35,7 +35,7 @@ pub fn init(window: ?*sdl.SDL_Window, device: *sdl.SDL_GPUDevice, format: sdl.SD
     if (c.igCreateContext(null) == null) return error.ImGui;
     const io = c.igGetIO_Nil();
     io.*.IniFilename = null; // The editor lays its panels out itself; nothing to persist.
-    io.*.ConfigFlags |= c.ImGuiConfigFlags_NavEnableKeyboard;
+    // No keyboard navigation: it would also drive buttons from the editor's own Space and arrow shortcuts.
     c.igStyleColorsDark(null);
     if (window) |w| if (!gk_imgui_sdl3_init(w)) return error.ImGuiPlatform;
     if (!gk_imgui_gpu_init(device, format)) return error.ImGuiRenderer;

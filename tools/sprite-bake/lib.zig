@@ -4,3 +4,4 @@ pub const bake = @import("bake.zig");
 pub const pack = @import("pack.zig");
 pub const png = @import("png.zig");
 pub const Scale = @import("scale.zig").Scale;
+pub const diagnostics = @import("diagnostics.zig");

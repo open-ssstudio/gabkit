@@ -177,7 +177,8 @@ pub fn build(b: *std.Build) void {
 
     const imgui = b.lazyDependency("imgui", .{}) orelse return;
     const cimgui = b.lazyDependency("cimgui", .{}) orelse return;
-    const anim_edit = addAnimEdit(b, native, gabkit_dep, imgui, cimgui);
+    const patched = animEditPatched(b, imgui, cimgui);
+    const anim_edit = addAnimEdit(b, native, gabkit_dep, imgui, cimgui, patched);
     b.installArtifact(anim_edit);
     const anim_edit_run = b.addRunArtifact(anim_edit);
     anim_edit_run.addPassthruArgs();
@@ -192,14 +193,15 @@ pub fn build(b: *std.Build) void {
     }
 
     // Headless UI shot of the generated army set, like the army check; skips without a Vulkan device.
-    const anim_edit_shot = b.addRunArtifact(addAnimEdit(b, debug, gabkit_dep, imgui, cimgui));
+    const anim_edit_debug = addAnimEdit(b, debug, gabkit_dep, imgui, cimgui, patched);
+    const anim_edit_shot = b.addRunArtifact(anim_edit_debug);
     anim_edit_shot.addArgs(&.{ "--shot", "artifacts/anim-edit-shot.png", "--frames", "4", "--no-gpu-ok" });
     anim_edit_shot.addDirectoryArg(army_art);
     anim_edit_shot.stdio = .inherit;
     anim_edit_shot.setCwd(b.path(".."));
     test_step.dependOn(&anim_edit_shot.step);
     edit_test.dependOn(&anim_edit_shot.step);
-    const anim_edit_check = b.addRunArtifact(addAnimEdit(b, debug, gabkit_dep, imgui, cimgui));
+    const anim_edit_check = b.addRunArtifact(anim_edit_debug);
     anim_edit_check.addArgs(&.{ "--check", "--no-gpu-ok" });
     anim_edit_check.addDirectoryArg(army_art);
     anim_edit_check.stdio = .inherit;
@@ -412,7 +414,7 @@ fn patchStb(a: std.mem.Allocator, header: []const u8, old: []const u8, new: []co
 }
 
 fn patchStbRepeated(a: std.mem.Allocator, header: []const u8, count: usize, old: []const u8, new: []const u8) []const u8 {
-    if (std.mem.count(u8, header, old) != count) @panic("Unexpected pinned stb implementation");
+    if (std.mem.count(u8, header, old) != count) std.debug.panic("Pinned source text changed (patch target not found {d} times): {s}", .{ count, old });
     return std.mem.replaceOwned(u8, a, header, old, new) catch @panic("out of memory");
 }
 
@@ -592,6 +594,35 @@ fn addDemo(
     return demo;
 }
 
+/// Source patches the editor needs, read and applied once however many executables use them.
+const AnimEditPatched = struct {
+    /// imgui_impl_sdlgpu3.cpp with depth clip on.
+    gpu_backend: std.Build.LazyPath,
+    /// A header that includes the patched cimgui.h beside it.
+    cimgui_wrapper: std.Build.LazyPath,
+};
+
+fn animEditPatched(b: *std.Build, imgui: *std.Build.Dependency, cimgui: *std.Build.Dependency) AnimEditPatched {
+    const files = b.addWriteFiles();
+    const io = b.graph.io;
+    // The host's GPU device runs without FEATURE_DEPTH_CLAMPING, so SDL requires depth clip on in every pipeline.
+    const backends = imgui.builder.root.openDir(io, "imgui-1.92.9b/backends", .{}) catch @panic("Cannot open the pinned imgui backends");
+    defer backends.close(io);
+    b.dependOnFileMetadata(imgui.path("imgui-1.92.9b/backends/imgui_impl_sdlgpu3.cpp"));
+    const backend = backends.readFileAlloc(io, "imgui_impl_sdlgpu3.cpp", b.allocator, .limited(1 << 20)) catch @panic("Cannot read the SDL GPU backend");
+    const gpu_backend = files.add("imgui_impl_sdlgpu3.cpp", patchStb(b.allocator, backend, "rasterizer_state.enable_depth_clip = false;", "rasterizer_state.enable_depth_clip = true;"));
+    // translate-c turns structs with bitfields into opaque types and rejects C pointers to opaque types, and
+    // imgui structs hold an ImGuiContext*. Define a small ImGuiContext first and rename cimgui's full definition,
+    // which Zig code never reads, so the pointers translate as single-item pointers.
+    const cimgui_dir = cimgui.builder.root.openDir(io, "cimgui-1.92.9b", .{}) catch @panic("Cannot open the pinned cimgui directory");
+    defer cimgui_dir.close(io);
+    b.dependOnFileMetadata(cimgui.path("cimgui-1.92.9b/cimgui.h"));
+    const header = cimgui_dir.readFileAlloc(io, "cimgui.h", b.allocator, .limited(1 << 20)) catch @panic("Cannot read cimgui.h");
+    _ = files.add("cimgui.h", patchStb(b.allocator, header, "struct ImGuiContext\n{", "struct ImGuiContext_gk_full\n{"));
+    const wrapper = files.add("gk_cimgui.h", "#define CIMGUI_DEFINE_ENUMS_AND_STRUCTS 1\nstruct ImGuiContext { int gk_unused; };\n#include \"cimgui.h\"\n");
+    return .{ .gpu_backend = gpu_backend, .cimgui_wrapper = wrapper };
+}
+
 /// The animation editor: Dear ImGui (cimgui's C API over the imgui dependency's sources) with the SDL3 and
 /// SDL GPU backends behind a small C++ shim, plus the in-process sprite baker.
 fn addAnimEdit(
@@ -600,6 +631,7 @@ fn addAnimEdit(
     gabkit: *std.Build.Dependency,
     imgui: *std.Build.Dependency,
     cimgui: *std.Build.Dependency,
+    patched: AnimEditPatched,
 ) *std.Build.Step.Compile {
     const target = m.host.resolved_target.?;
     const optimize = m.host.optimize.?;
@@ -622,30 +654,13 @@ fn addAnimEdit(
         "imgui.cpp",                       "imgui_demo.cpp",                "imgui_draw.cpp", "imgui_tables.cpp", "imgui_widgets.cpp",
         "backends/imgui_impl_sdl3.cpp",
     }, .flags = flags });
-    // The host's GPU device runs without FEATURE_DEPTH_CLAMPING, so SDL requires depth clip on in every pipeline.
-    const backends_dir = imgui.builder.root.openDir(b.graph.io, "imgui-1.92.9b/backends", .{}) catch @panic("Cannot open the pinned imgui backends");
-    defer backends_dir.close(b.graph.io);
-    b.dependOnFileMetadata(imgui_root.path(b, "backends/imgui_impl_sdlgpu3.cpp"));
-    const gpu_backend = backends_dir.readFileAlloc(b.graph.io, "imgui_impl_sdlgpu3.cpp", b.allocator, .limited(1 << 20)) catch @panic("Cannot read the SDL GPU backend");
-    mod.addCSourceFile(.{
-        .file = b.addWriteFiles().add("imgui_impl_sdlgpu3.cpp", patchStb(b.allocator, gpu_backend, "rasterizer_state.enable_depth_clip = false;", "rasterizer_state.enable_depth_clip = true;")),
-        .flags = flags,
-    });
+    mod.addCSourceFile(.{ .file = patched.gpu_backend, .flags = flags });
     mod.addCSourceFile(.{ .file = cimgui_root.path(b, "cimgui.cpp"), .flags = flags });
     mod.addCSourceFile(.{ .file = b.path("tools/anim-edit/gk_imgui_backend.cpp"), .flags = flags });
     const lib = b.addLibrary(.{ .name = "imgui", .root_module = mod, .linkage = .static });
 
-    // translate-c turns structs with bitfields into opaque types and rejects C pointers to opaque types, and
-    // imgui structs hold an ImGuiContext*. Define a small ImGuiContext first and rename cimgui's full definition,
-    // which Zig code never reads, so the pointers translate as single-item pointers.
-    const cimgui_dir = cimgui.builder.root.openDir(b.graph.io, "cimgui-1.92.9b", .{}) catch @panic("Cannot open the pinned cimgui directory");
-    defer cimgui_dir.close(b.graph.io);
-    b.dependOnFileMetadata(cimgui_root.path(b, "cimgui.h"));
-    const original = cimgui_dir.readFileAlloc(b.graph.io, "cimgui.h", b.allocator, .limited(1 << 20)) catch @panic("Cannot read cimgui.h");
-    const cimgui_files = b.addWriteFiles();
-    _ = cimgui_files.add("cimgui.h", patchStb(b.allocator, original, "struct ImGuiContext\n{", "struct ImGuiContext_gk_full\n{"));
     const translate = b.addTranslateC(.{
-        .root_source_file = cimgui_files.add("gk_cimgui.h", "#define CIMGUI_DEFINE_ENUMS_AND_STRUCTS 1\nstruct ImGuiContext { int gk_unused; };\n#include \"cimgui.h\"\n"),
+        .root_source_file = patched.cimgui_wrapper,
         .target = target,
         .optimize = optimize,
         .link_libc = true,

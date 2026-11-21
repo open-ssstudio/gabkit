@@ -31,7 +31,7 @@ const loop_labels = [_][:0]const u8{ "(default: loop)", "loop", "once", "ping_po
 const override_labels = [_][:0]const u8{ "none", "loop", "once", "ping_pong" };
 const bg_labels = [_][:0]const u8{ "Checkerboard", "Dark", "Light" };
 const Background = enum { checker, dark, light };
-const max_patterns = 32;
+const max_patterns = 256;
 const max_world = 4096;
 const checker_tile: f32 = 16;
 
@@ -86,10 +86,12 @@ pub const Editor = struct {
     world: []gpu.World,
 
     rename_buf: [64:0]u8 = @splat(0),
-    patterns_buf: [1024:0]u8 = @splat(0),
+    patterns_buf: [8192:0]u8 = @splat(0),
+    /// False when the clip's patterns did not fit `patterns_buf`: Apply frames would drop some.
+    patterns_fit: bool = true,
     event_buf: [64:0]u8 = @splat(0),
     new_name: [64:0]u8 = @splat(0),
-    new_patterns: [512:0]u8 = @splat(0),
+    new_patterns: [4096:0]u8 = @splat(0),
 
     quit_requested: bool = false,
     quit_now: bool = false,
@@ -120,6 +122,7 @@ pub const Editor = struct {
         };
         errdefer e.deinit();
         _ = try e.loadManifest(true);
+        e.manifest_seen = e.manifestStat();
         _ = try e.scan();
         e.refreshBuffers();
         e.bake();
@@ -349,6 +352,7 @@ pub const Editor = struct {
 
     fn refreshBuffers(e: *Editor) void {
         const clips = e.model.manifest.clips;
+        e.patterns_fit = true;
         if (e.clip >= clips.len) {
             im.setCstr(&e.rename_buf, "");
             im.setCstr(&e.patterns_buf, "");
@@ -358,10 +362,18 @@ pub const Editor = struct {
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(e.gpa);
         for (clips[e.clip].frames orelse &.{}) |p| {
-            out.appendSlice(e.gpa, p) catch break;
-            out.append(e.gpa, '\n') catch break;
+            out.appendSlice(e.gpa, p) catch {
+                e.patterns_fit = false;
+                break;
+            };
+            out.append(e.gpa, '\n') catch {
+                e.patterns_fit = false;
+                break;
+            };
         }
+        if (out.items.len >= e.patterns_buf.len) e.patterns_fit = false;
         im.setCstr(&e.patterns_buf, out.items);
+        if (!e.patterns_fit) e.setStatus(true, "this clip's frame list is too long for the editor box; Apply frames is disabled", .{});
     }
 
     // Frame flow
@@ -489,6 +501,11 @@ pub const Editor = struct {
 
     pub fn save(e: *Editor) void {
         if (e.conflict) return e.setStatus(true, "resolve the on-disk conflict before saving", .{});
+        // A change made since the last poll is a conflict too.
+        if (!std.meta.eql(e.manifestStat(), e.manifest_seen)) {
+            e.conflict = true;
+            return e.setStatus(true, "not saved: {s} changed on disk; choose Reload from disk or Keep mine", .{e.manifest_name});
+        }
         if (e.model.validate()) |message| return e.setStatus(true, "not saved: {s}", .{message});
         // Validate by baking exactly what will be written.
         if (!e.bakeManifest(e.model.manifest)) {
@@ -500,7 +517,7 @@ pub const Editor = struct {
         var out: Io.Writer.Allocating = .init(e.gpa);
         defer out.deinit();
         e.model.write(e.gpa, &out.writer) catch |err| return e.setFailure("save", err);
-        e.dir.writeFile(e.io, .{ .sub_path = e.manifest_name, .data = out.written() }) catch |err| return e.setFailure("save", err);
+        e.writeAtomic(e.manifest_name, out.written()) catch |err| return e.setFailure("save", err);
         e.model.markSaved();
         e.manifest_seen = e.manifestStat();
         // Rebake from the file the baker will read, so the preview is what the game gets.
@@ -510,6 +527,26 @@ pub const Editor = struct {
         const written = import.readManifestFile(arena.allocator(), e.io, e.dir, e.manifest_name) catch |err|
             return e.setFailure("the written manifest does not parse", err);
         if (e.bakeManifest(written)) e.setStatus(false, "saved {s} ({d:.1} ms bake)", .{ e.manifest_name, e.bake_ms });
+    }
+
+    /// Temp file in the same directory, renamed over `name`: a crash never leaves a half-written manifest.
+    fn writeAtomic(e: *Editor, name: []const u8, data: []const u8) !void {
+        var file = try e.dir.createFileAtomic(e.io, name, .{ .replace = true });
+        defer file.deinit(e.io);
+        try file.file.writeStreamingAll(e.io, data);
+        try file.replace(e.io);
+    }
+
+    /// Best effort after a fatal error: unsaved edits go to `<manifest>.recovered` beside the manifest.
+    pub fn recover(e: *Editor) void {
+        if (!e.model.dirty()) return;
+        var out: Io.Writer.Allocating = .init(e.gpa);
+        defer out.deinit();
+        e.model.write(e.gpa, &out.writer) catch return;
+        var buf: [256]u8 = undefined;
+        const name = std.fmt.bufPrint(&buf, "{s}.recovered", .{e.manifest_name}) catch return;
+        e.writeAtomic(name, out.written()) catch return;
+        std.debug.print("anim-edit: unsaved edits written to {s}/{s}\n", .{ e.dir_path, name });
     }
 
     fn revert(e: *Editor) void {
@@ -572,7 +609,7 @@ pub const Editor = struct {
         c.igBeginDisabled(e.conflict);
         if (im.button("Save")) e.save();
         c.igEndDisabled();
-        c.igSetItemTooltip("Ctrl+S: validate, write %s, rebake", e.manifest_name.ptr);
+        c.igSetItemTooltip("Ctrl+S: validate, write %.*s, rebake", @as(c_int, @intCast(e.manifest_name.len)), e.manifest_name.ptr);
         if (im.button("Revert")) e.revert();
         c.igSetItemTooltip("Discard edits and reload the saved manifest");
         if (im.button("Rescan")) {
@@ -628,16 +665,33 @@ pub const Editor = struct {
         e.setFailure("edit", err);
     }
 
+    /// Every pattern in `text`; only the first `out.len` are stored, so a result above `out.len` means the
+    /// rest were not (callers that write the list refuse instead of dropping them).
     fn splitPatterns(text: []const u8, out: *[max_patterns][]const u8) usize {
         var n: usize = 0;
         var it = std.mem.tokenizeAny(u8, text, "\n,");
         while (it.next()) |raw| {
             const p = std.mem.trim(u8, raw, " \t\r");
-            if (p.len == 0 or n == out.len) continue;
-            out[n] = p;
+            if (p.len == 0) continue;
+            if (n < out.len) out[n] = p;
             n += 1;
         }
         return n;
+    }
+
+    /// Frames the patterns select among the folder's PNGs, or null when some pattern selects none (the bake
+    /// will report it; nothing may be dropped on a guess).
+    fn expandCount(e: *const Editor, patterns: []const []const u8) ?usize {
+        var total: usize = 0;
+        for (patterns) |p| {
+            var n: usize = 0;
+            for (e.files.items) |f| {
+                if (import.patternMatches(p, f.name)) n += 1;
+            }
+            if (n == 0) return null;
+            total += n;
+        }
+        return total;
     }
 
     fn clipsWindow(e: *Editor, top: f32, w: f32, h: f32) void {
@@ -665,9 +719,9 @@ pub const Editor = struct {
         im.text("{d} in the folder. Green: matched by this clip's patterns; blue: by the new clip's.", .{e.files.items.len});
         c.igPopTextWrapPos();
         var patterns: [max_patterns][]const u8 = undefined;
-        const np = splitPatterns(im.cstr(&e.patterns_buf), &patterns);
+        const np = @min(splitPatterns(im.cstr(&e.patterns_buf), &patterns), max_patterns);
         var fresh: [max_patterns][]const u8 = undefined;
-        const nf = splitPatterns(im.cstr(&e.new_patterns), &fresh);
+        const nf = @min(splitPatterns(im.cstr(&e.new_patterns), &fresh), max_patterns);
         if (c.igBeginChild_Str("files", im.zero, c.ImGuiChildFlags_Borders, 0)) {
             for (e.files.items) |f| {
                 var by: ?[]const u8 = null;
@@ -835,16 +889,17 @@ pub const Editor = struct {
     fn inspectorWindow(e: *Editor, x: f32, y: f32, w: f32, h: f32) void {
         defer c.igEnd();
         if (!panel("Inspector", x, y, w, h, 0)) return;
-        if (e.clipCount() != 0 and e.clip < e.clipCount()) {
-            e.clipSection();
-            e.frameSection();
-            e.pivotSection();
-            e.eventSection();
-        }
+        // Each section re-checks the selection: Delete clip empties the list mid-frame.
+        e.clipSection();
+        e.frameSection();
+        e.pivotSection();
+        e.eventSection();
+        e.orphanSection();
         e.newClipSection();
     }
 
     fn clipSection(e: *Editor) void {
+        if (e.clip >= e.clipCount()) return;
         if (!c.igCollapsingHeader_TreeNodeFlags("Clip", c.ImGuiTreeNodeFlags_DefaultOpen)) return;
         const m = &e.model;
         const clip = m.manifest.clips[e.clip];
@@ -873,11 +928,17 @@ pub const Editor = struct {
         c.igSetItemTooltip("Fallback duration for frames with no other source; 0 removes it");
         c.igText("Frames (one pattern per line: walk_* or walk_2.png)");
         _ = c.igInputTextMultiline("##patterns", &e.patterns_buf, e.patterns_buf.len, im.v2(-1, 70), 0, null, null);
+        c.igBeginDisabled(!e.patterns_fit);
         if (im.button("Apply frames")) {
             var patterns: [max_patterns][]const u8 = undefined;
-            const n = splitPatterns(im.cstr(&e.patterns_buf), &patterns);
-            m.setClipFrames(e.clip, patterns[0..n]) catch |err| e.oom(err);
+            const total = splitPatterns(im.cstr(&e.patterns_buf), &patterns);
+            if (total > max_patterns) {
+                e.setStatus(true, "not applied: {d} patterns, at most {d} fit", .{ total, max_patterns });
+            } else if (m.setClipFrames(e.clip, patterns[0..total], e.expandCount(patterns[0..total]))) |dropped| {
+                if (dropped != 0) e.setStatus(true, "frames applied; dropped {d} event(s) past the new last frame", .{dropped});
+            } else |err| e.oom(err);
         }
+        c.igEndDisabled();
         c.igSetItemTooltip("Replaces the frame list. Per-frame durations are dropped: their count would not match.");
         c.igSameLine(0, -1);
         if (im.button("Delete clip")) {
@@ -887,6 +948,7 @@ pub const Editor = struct {
     }
 
     fn frameSection(e: *Editor) void {
+        if (e.clip >= e.clipCount()) return;
         if (!c.igCollapsingHeader_TreeNodeFlags("Frame", c.ImGuiTreeNodeFlags_DefaultOpen)) return;
         const b = e.baked orelse return;
         const clip = e.bakedClip() orelse return;
@@ -908,6 +970,7 @@ pub const Editor = struct {
     }
 
     fn pivotSection(e: *Editor) void {
+        if (e.clip >= e.clipCount()) return;
         if (!c.igCollapsingHeader_TreeNodeFlags("Pivot", c.ImGuiTreeNodeFlags_DefaultOpen)) return;
         const b = e.baked orelse return;
         const region_index = anim.Player.frame(e.player, b.set) orelse return;
@@ -932,6 +995,7 @@ pub const Editor = struct {
     }
 
     fn eventSection(e: *Editor) void {
+        if (e.clip >= e.clipCount()) return;
         if (!c.igCollapsingHeader_TreeNodeFlags("Events on this frame", c.ImGuiTreeNodeFlags_DefaultOpen)) return;
         const frame: u16 = e.player.frame_index;
         const events = e.model.manifest.clips[e.clip].events;
@@ -961,6 +1025,33 @@ pub const Editor = struct {
         }
     }
 
+    /// `.pivots` entries naming a PNG that is gone fail every bake (UnknownFrame); list them to remove.
+    fn orphanSection(e: *Editor) void {
+        var count: usize = 0;
+        for (e.model.manifest.pivots) |p| {
+            if (!e.hasFile(p.frame)) count += 1;
+        }
+        if (count == 0) return;
+        if (!c.igCollapsingHeader_TreeNodeFlags("Orphan pivot overrides", c.ImGuiTreeNodeFlags_DefaultOpen)) return;
+        im.textColored(im.v4(1, 0.7, 0.3, 1), "These name PNG files that are not in the folder, which blocks every bake.", .{});
+        for (e.model.manifest.pivots, 0..) |p, i| {
+            if (e.hasFile(p.frame)) continue;
+            c.igPushID_Int(@intCast(i));
+            defer c.igPopID();
+            im.text("{s}", .{p.frame});
+            c.igSameLine(0, -1);
+            if (im.button("Remove")) {
+                e.model.setFramePivot(p.frame, null) catch |err| e.oom(err);
+                return;
+            }
+        }
+    }
+
+    fn hasFile(e: *const Editor, name: []const u8) bool {
+        for (e.files.items) |f| if (std.mem.eql(u8, f.name, name)) return true;
+        return false;
+    }
+
     fn newClipSection(e: *Editor) void {
         if (!c.igCollapsingHeader_TreeNodeFlags("New clip", if (e.clipCount() == 0) c.ImGuiTreeNodeFlags_DefaultOpen else 0)) return;
         c.igSetNextItemWidth(220);
@@ -968,7 +1059,8 @@ pub const Editor = struct {
         c.igText("Frames (walk_* or explicit files, one per line)");
         _ = c.igInputTextMultiline("##newpatterns", &e.new_patterns, e.new_patterns.len, im.v2(-1, 70), 0, null, null);
         var patterns: [max_patterns][]const u8 = undefined;
-        const np = splitPatterns(im.cstr(&e.new_patterns), &patterns);
+        const total = splitPatterns(im.cstr(&e.new_patterns), &patterns);
+        const np = @min(total, max_patterns);
         var matched: usize = 0;
         for (e.files.items) |f| {
             for (patterns[0..np]) |p| if (import.patternMatches(p, f.name)) {
@@ -981,7 +1073,9 @@ pub const Editor = struct {
             const name = im.cstr(&e.new_name);
             var dup = false;
             for (e.model.manifest.clips) |clip| dup = dup or std.mem.eql(u8, clip.name, name);
-            if (name.len == 0 or dup or matched == 0) {
+            if (total > max_patterns) {
+                e.setStatus(true, "new clip has {d} patterns, at most {d} fit", .{ total, max_patterns });
+            } else if (name.len == 0 or dup or matched == 0) {
                 e.setStatus(true, "new clip needs a unique name and at least one matching PNG", .{});
             } else if (e.model.addClip(name, patterns[0..np])) |index| {
                 im.setCstr(&e.new_name, "");

@@ -117,6 +117,14 @@ fn runWindow(init: std.process.Init, args: Args) !void {
     defer ed.deinit();
     defer _ = sdl.SDL_WaitForGPUIdle(device.handle);
 
+    // A fatal error with unsaved edits leaves them in <manifest>.recovered.
+    windowLoop(device, window, &ed) catch |err| {
+        ed.recover();
+        return err;
+    };
+}
+
+fn windowLoop(device: gpu.Device, window: *sdl.SDL_Window, ed: *Editor) !void {
     var last = sdl.SDL_GetTicksNS();
     var title_dirty: ?bool = null;
     while (!ed.quit_now) {
@@ -142,12 +150,20 @@ fn runWindow(init: std.process.Init, args: Args) !void {
 
         const cmd = sdl.SDL_AcquireGPUCommandBuffer(device.handle) orelse return error.GpuCommand;
         var swapchain: ?*sdl.SDL_GPUTexture = null;
-        if (!sdl.SDL_WaitAndAcquireGPUSwapchainTexture(cmd, window, &swapchain, null, null)) return error.Swapchain;
+        if (!sdl.SDL_WaitAndAcquireGPUSwapchainTexture(cmd, window, &swapchain, null, null)) {
+            // Skip the frame (resize, display change): hand the command buffer back and end the ImGui frame.
+            _ = sdl.SDL_CancelGPUCommandBuffer(cmd);
+            im.c.igRender();
+            continue;
+        }
         if (swapchain) |texture| {
-            try im.render(cmd, texture, im.v4(0.07, 0.07, 0.08, 1));
+            im.render(cmd, texture, im.v4(0.07, 0.07, 0.08, 1)) catch |err| {
+                _ = sdl.SDL_CancelGPUCommandBuffer(cmd);
+                return err;
+            };
         } else {
             // Nothing to draw into (occluded); the ImGui frame still has to end.
-            _ = im.c.igRender();
+            im.c.igRender();
         }
         if (!sdl.SDL_SubmitGPUCommandBuffer(cmd)) return error.GpuSubmit;
         if (title_dirty != ed.model.dirty()) {
@@ -255,6 +271,8 @@ fn runCheck(init: std.process.Init, args: Args) !void {
     defer device.deinit();
     var drawer = try gpu.Drawer.init(init.gpa, device, .{});
     defer drawer.deinit();
+    try im.init(null, device.handle, sdl.SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM);
+    defer im.deinit(false);
     var ed: Editor = try .init(init.gpa, io, device, &drawer, .{ .dir_path = check_dir, .manifest = args.manifest });
     defer ed.deinit();
     defer _ = sdl.SDL_WaitForGPUIdle(device.handle);
@@ -360,9 +378,58 @@ fn runCheck(init: std.process.Init, args: Args) !void {
     // A failing bake keeps the last good set on screen and reports the reason.
     const good = ed.bakes;
     expect_errors = true;
-    try ed.model.setClipFrames(ed.clip, &.{"no_such_frame_*"});
+    _ = try ed.model.setClipFrames(ed.clip, &.{"no_such_frame_*"}, null);
     ed.endFrame();
     expect_errors = false;
     try require(ed.bakes == good and ed.baked != null and ed.status_error, "a failed bake keeps the last good set");
+    // An orphan pivot override blocks the bake until removed.
+    ed.reloadFromDisk();
+    expect_errors = true;
+    try ed.model.setFramePivot("ghost.png", .{ 0.5, 0.5 });
+    ed.endFrame();
+    expect_errors = false;
+    try require(ed.status_error, "an orphan pivot override fails the bake");
+    try ed.model.setFramePivot("ghost.png", null);
+    ed.endFrame();
+    try require(!ed.status_error and ed.baked != null, "removing the orphan pivot bakes again");
+
+    // Shrinking a clip's frames drops the events past the end, so the bake still succeeds.
+    try ed.model.addEvent(ed.clip, 1, "tail");
+    ed.endFrame();
+    try require(!ed.status_error, "an event on frame 1 bakes");
+    const dropped = try ed.model.setClipFrames(ed.clip, &.{ed.baked.?.frameName(ed.clip, 0)}, 1);
+    ed.endFrame();
+    try require(dropped >= 1 and !ed.status_error, "shrinking a clip drops its stranded events");
+    ed.reloadFromDisk();
+
+    // Save refuses a manifest that changed since the last poll, and Keep mine lets it through.
+    try ed.model.addEvent(ed.clip, 0, "raced");
+    try appendLine(init, args.manifest, "// raced\n");
+    ed.save();
+    try require(ed.conflict and ed.model.dirty(), "save notices a change made since the last poll");
+    ed.keepMine();
+    ed.save();
+    try require(!ed.model.dirty() and !ed.status_error, "save after Keep mine succeeds");
+
+    // Deleting every clip must not crash a UI frame (the selection points past the end).
+    ed.reloadFromDisk();
+    while (ed.model.manifest.clips.len > 1) try ed.model.deleteClip(ed.model.manifest.clips.len - 1);
+    ed.selectClip(0);
+    uiFrame(&ed);
+    try ed.model.deleteClip(0);
+    uiFrame(&ed);
+    try require(ed.status_error and ed.baked != null, "an empty manifest reports an error and keeps the last set");
     std.debug.print("anim-edit check: ok ({d} PNG files, first bake {d:.1} ms, device {s})\n", .{ ed.files.items.len, first_bake_ms, device.name() });
+}
+
+/// One UI frame without a window: what a click would have run, minus the GPU pass.
+fn uiFrame(ed: *Editor) void {
+    const io = im.c.igGetIO_Nil();
+    io.*.DisplaySize = im.v2(window_w, window_h);
+    io.*.DeltaTime = 1.0 / 60.0;
+    ed.beginFrame(1000.0 / 60.0);
+    im.newFrame(false);
+    ed.ui();
+    ed.endFrame();
+    im.c.igRender();
 }
