@@ -2,6 +2,7 @@
 #include "renderer.h"
 
 #include <Effekseer.h>
+#include <Effekseer/Effekseer.EffectNode.h>
 
 #include <algorithm>
 #include <cassert>
@@ -199,6 +200,47 @@ private:
     gk_efk_gpu gpu_;
 };
 
+// GPU particle nodes only keep their parameters when a factory exists. This one lets the feature check see them; the
+// emitters never run because no GPU particle system is installed.
+class StubGpuResource final : public GpuParticles::Resource {
+public:
+    explicit StubGpuResource(const GpuParticles::ParamSet& params) : params_(params) {}
+    const GpuParticles::ParamSet& GetParamSet() const override { return params_; }
+
+private:
+    GpuParticles::ParamSet params_;
+};
+
+class StubGpuFactory final : public GpuParticleFactory {
+public:
+    GpuParticles::ResourceRef CreateResource(const GpuParticles::ParamSet& params, const Effect*) override {
+        return MakeRefPtr<StubGpuResource>(params);
+    }
+};
+
+uint32_t find_unsupported(Effect* effect) {
+    uint32_t flags = 0;
+    auto* root = static_cast<EffectNodeImplemented*>(effect->GetRoot());
+    if (root != nullptr) {
+        root->Traverse([&](EffectNodeImplemented* node) {
+            if (!node->IsRendered) return true;
+            const auto type = node->GetType();
+            if (type == EffectNodeType::Sprite || type == EffectNodeType::Ribbon || type == EffectNodeType::Ring ||
+                type == EffectNodeType::Model || type == EffectNodeType::Track) {
+                const auto basic = node->GetBasicRenderParameter();
+                if (basic.MaterialType == RendererMaterialType::BackDistortion || basic.Distortion) flags |= GK_EFK_UNSUPPORTED_DISTORTION;
+                if (basic.MaterialType == RendererMaterialType::File) flags |= GK_EFK_UNSUPPORTED_MATERIAL;
+                if (basic.SoftParticleDistanceFar != 0.0f || basic.SoftParticleDistanceNear != 0.0f || basic.SoftParticleDistanceNearOffset != 0.0f)
+                    flags |= GK_EFK_UNSUPPORTED_SOFT_PARTICLES;
+            }
+            if (node->GpuParticlesResource != nullptr) flags |= GK_EFK_UNSUPPORTED_GPU_PARTICLES;
+            return true;
+        });
+    }
+    if (effect->GetWaveCount() > 0) flags |= GK_EFK_UNSUPPORTED_SOUND;
+    return flags;
+}
+
 } // namespace
 
 struct gk_efk_manager {
@@ -211,6 +253,8 @@ struct gk_efk_manager {
 
 struct gk_efk_effect {
     EffectRef effect;
+    uint32_t unsupported = 0;
+    std::string name;
     // Identity only, for the play assert: the manager may be gone, so never dereference it.
     const gk_efk_manager* owner;
 };
@@ -230,6 +274,7 @@ gk_efk_manager* gk_efk_manager_create(const gk_efk_options* options) GK_EFK_NOEX
         m->file = MakeRefPtr<CallbackFile>();
         m->manager->SetModelLoader(MakeRefPtr<CallbackModelLoader>(m->file));
         m->manager->SetCurveLoader(MakeRefPtr<CurveLoader>(m->file));
+        m->manager->GetSetting()->SetGpuParticleFactory(MakeRefPtr<StubGpuFactory>());
         if (options->gpu != nullptr) {
             m->renderer = gk_efk::renderer_create(m->manager.Get(), *options->gpu);
             if (m->renderer == nullptr) throw std::bad_alloc();
@@ -280,7 +325,9 @@ gk_efk_status gk_efk_effect_load(gk_efk_manager* m, const void* data, size_t siz
                                           base_path != nullptr ? base.c_str() : nullptr);
         m->file->current = nullptr;
         if (effect == nullptr) return GK_EFK_BAD_EFFECT;
-        e = new gk_efk_effect{std::move(effect), m};
+        e = new gk_efk_effect{std::move(effect), 0, {}, m};
+        e->unsupported = find_unsupported(e->effect.Get());
+        e->name = to_utf8(e->effect->GetName());
     } catch (const std::bad_alloc&) {
         m->file->current = nullptr;
         return GK_EFK_OUT_OF_MEMORY;
@@ -292,6 +339,33 @@ gk_efk_status gk_efk_effect_load(gk_efk_manager* m, const void* data, size_t siz
     *out = e;
     return GK_EFK_OK;
 }
+
+gk_efk_status gk_efk_effect_reload(gk_efk_manager* m, gk_efk_effect* e, const void* data, size_t size,
+                                   const gk_efk_file_loader* loader) GK_EFK_NOEXCEPT {
+    if (m == nullptr || e == nullptr || data == nullptr || size == 0 || size > INT32_MAX) return GK_EFK_INVALID_ARGUMENT;
+    try {
+        // Parse once without dependent files so a half-written or broken blob cannot wipe the live effect.
+        m->file->current = nullptr;
+        if (Effect::Create(m->manager, data, static_cast<int32_t>(size)) == nullptr) return GK_EFK_BAD_EFFECT;
+        m->file->current = loader;
+        ManagerRef managers[1] = {m->manager};
+        const bool ok = e->effect->Reload(managers, 1, data, static_cast<int32_t>(size));
+        m->file->current = nullptr;
+        if (!ok) return GK_EFK_BAD_EFFECT;
+        e->unsupported = find_unsupported(e->effect.Get());
+        e->name = to_utf8(e->effect->GetName());
+        return GK_EFK_OK;
+    } catch (const std::bad_alloc&) {
+        m->file->current = nullptr;
+        return GK_EFK_OUT_OF_MEMORY;
+    } catch (...) {
+        m->file->current = nullptr;
+        return GK_EFK_BAD_EFFECT;
+    }
+}
+
+uint32_t gk_efk_effect_unsupported(const gk_efk_effect* e) GK_EFK_NOEXCEPT { return e->unsupported; }
+const char* gk_efk_effect_name(const gk_efk_effect* e) GK_EFK_NOEXCEPT { return e->name.c_str(); }
 
 void gk_efk_effect_release(gk_efk_effect* e) GK_EFK_NOEXCEPT {
     if (e == nullptr) return;

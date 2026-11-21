@@ -159,3 +159,72 @@ test "a manager without a drawer cannot draw and the camera helpers follow Effek
     const view = efk.lookAt(.{ 0, 0, 5 }, .{ 0, 0, 0 }, .{ 0, 1, 0 });
     m.setCamera(&view, &projection);
 }
+
+const square_b = @embedFile("data/efk/square_b.efkefc");
+const distortion = @embedFile("data/efk/Simple_Distortion.efk");
+const laser = @embedFile("data/efk/Laser01.efkefc");
+
+test "loading reports which features an effect uses that are not drawn" {
+    const m = try efk.Manager.init(.{ .max_instances = 100, .allocator = std.testing.allocator });
+    defer m.deinit();
+    const plain = try m.loadEffect(square, .{});
+    defer plain.release();
+    try std.testing.expect(!plain.unsupported().any());
+    const textured = try m.loadEffect(laser, .{});
+    defer textured.release();
+    try std.testing.expect(!textured.unsupported().any());
+    const refracting = try m.loadEffect(distortion, .{});
+    defer refracting.release();
+    try std.testing.expect(refracting.unsupported().distortion);
+    try std.testing.expect(!refracting.unsupported().gpu_particles);
+    const particles = try m.loadEffect(mesh, .{});
+    defer particles.release();
+    try std.testing.expect(particles.unsupported().gpu_particles);
+    var buffer: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("distortion", try std.fmt.bufPrint(&buffer, "{f}", .{refracting.unsupported()}));
+}
+
+test "reloading swaps an effect's data under its playing handles" {
+    const m = try efk.Manager.init(.{ .max_instances = 100, .allocator = std.testing.allocator });
+    defer m.deinit();
+    const effect = try m.loadEffect(square, .{});
+    defer effect.release();
+    const handle = m.play(effect, 0, 0, 0);
+    m.update(step_seconds / 15.0);
+    const before = m.instanceCount(handle);
+    try std.testing.expect(before > 0);
+
+    // The laser spawns far more instances than the square: the handle now plays the new data.
+    try m.reloadEffect(effect, laser, null);
+    try std.testing.expect(m.exists(handle));
+    for (0..20) |_| m.update(step_seconds / 15.0);
+    try std.testing.expect(m.exists(handle));
+    try std.testing.expect(m.instanceCount(handle) > before);
+
+    // A broken blob leaves the effect as it is.
+    try std.testing.expectError(error.BadEffect, m.reloadEffect(effect, "not an effect", null));
+    try std.testing.expect(m.exists(handle));
+    try m.reloadEffect(effect, square_b, null);
+    try std.testing.expect(m.exists(handle));
+    try std.testing.expectError(error.InvalidArgument, m.reloadEffect(effect, "", null));
+}
+
+test "the file watch reports a change once and checks at most once per interval" {
+    if (@TypeOf(efk.Watch) == type and efk.Watch == void) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "fx.efkefc", .data = square });
+    var watch = efk.Watch.initIn(io, tmp.dir, "fx.efkefc");
+    const second = std.time.ns_per_s;
+    try std.testing.expect(!watch.poll(io, 0));
+    try tmp.dir.writeFile(io, .{ .sub_path = "fx.efkefc", .data = square_b ++ "x" });
+    try std.testing.expect(!watch.poll(io, second / 2)); // too soon: the file is not even looked at
+    try std.testing.expect(watch.poll(io, second + 1));
+    try std.testing.expect(!watch.poll(io, 3 * second)); // unchanged
+    try tmp.dir.deleteFile(io, "fx.efkefc");
+    try std.testing.expect(!watch.poll(io, 5 * second)); // missing: nothing to reload
+    try tmp.dir.writeFile(io, .{ .sub_path = "fx.efkefc", .data = square });
+    try std.testing.expect(watch.poll(io, 7 * second)); // back: reload
+    try std.testing.expect(!watch.poll(io, 9 * second));
+}

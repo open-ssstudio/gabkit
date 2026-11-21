@@ -295,3 +295,26 @@ test "warm effects keep drawing without allocating, creating pipelines or growin
     try std.testing.expectEqual(warm_pipelines, rig.manager.stats().pipelines);
     try std.testing.expectEqual(warm_growths, rig.manager.stats().growths);
 }
+
+test "reloading an effect redraws its playing instances with the new data" {
+    var rig: Rig = .{};
+    try rig.start();
+    defer rig.stop();
+    const effect = try rig.load(square_r, 4);
+    defer effect.release();
+    const handle = rig.manager.play(effect, 64, 64, 0);
+    for (0..3) |_| rig.manager.update(1.0 / 60.0);
+    const fx: gpu.Layer = .{ .effects = .{ .manager = rig.manager } };
+    try rig.render(&.{fx}, background);
+    try std.testing.expectEqual([3]u8{ 255, 0, 0 }, rig.at(64, 64));
+
+    try rig.manager.reloadEffect(effect, @embedFile("data/efk/square_b.efkefc"), Files.loader);
+    rig.manager.update(1.0 / 60.0);
+    try std.testing.expect(rig.manager.exists(handle));
+    try rig.render(&.{fx}, background);
+    try std.testing.expectEqual([3]u8{ 0, 0, 255 }, rig.at(64, 64));
+    // Textured effects reload their images too.
+    const textured = try rig.load(laser, 10);
+    defer textured.release();
+    try rig.manager.reloadEffect(textured, laser, Files.loader);
+}

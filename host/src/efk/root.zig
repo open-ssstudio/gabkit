@@ -3,12 +3,52 @@
 //! `prepare` records and uploads, `draw` replays one layer inside a render pass.
 //! See docs/host.md "Effects (Effekseer)".
 const std = @import("std");
+const builtin = @import("builtin");
 const host = @import("../../root.zig");
 const sdl = host.sdl;
 const c = @import("efk_c");
 const render = @import("render.zig");
 
 pub const RenderStats = render.Stats;
+
+/// Dev hot reload helper (desktop only): see `Watch.poll` and `Manager.reloadEffect`.
+pub const Watch = if (builtin.abi.isAndroid() or builtin.os.tag == .ios) void else @import("watch.zig").Watch;
+
+/// Features of an effect's rendered nodes that are not drawn. See `Effect.unsupported`.
+pub const Unsupported = packed struct(u32) {
+    /// Back distortion and refraction need a copy of the target behind the effect.
+    distortion: bool = false,
+    /// Custom node materials (.efkmat files).
+    material: bool = false,
+    /// Depth fade: there is no depth buffer, so the particles do not fade.
+    soft_particles: bool = false,
+    /// GPU particles: `Manager.compute` is not implemented.
+    gpu_particles: bool = false,
+    /// The effect has sounds; the host plays none.
+    sound: bool = false,
+    _: u27 = 0,
+
+    pub fn any(self: Unsupported) bool {
+        return @as(u32, @bitCast(self)) != 0;
+    }
+
+    /// Writes the names of the set features, comma separated.
+    pub fn format(self: Unsupported, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        var first = true;
+        for ([_]struct { bool, []const u8 }{
+            .{ self.distortion, "distortion" },
+            .{ self.material, "material" },
+            .{ self.soft_particles, "soft_particles" },
+            .{ self.gpu_particles, "gpu_particles" },
+            .{ self.sound, "sound" },
+        }) |feature| {
+            if (!feature[0]) continue;
+            if (!first) try w.writeAll(", ");
+            try w.writeAll(feature[1]);
+            first = false;
+        }
+    }
+};
 
 pub const Error = error{
     InvalidArgument,
@@ -60,6 +100,17 @@ pub const LoadOptions = struct {
 
 pub const Effect = struct {
     ptr: *c.gk_efk_effect,
+
+    /// What this effect uses that is not drawn, found when it loaded (or last reloaded). Distortion, custom materials,
+    /// GPU particles and soft particles are skipped or approximated at draw time; this tells you before you play it.
+    pub fn unsupported(self: Effect) Unsupported {
+        return @bitCast(c.gk_efk_effect_unsupported(self.ptr));
+    }
+
+    /// The name stored in the effect file, possibly empty. Valid until the effect is reloaded or released.
+    pub fn name(self: Effect) []const u8 {
+        return std.mem.span(c.gk_efk_effect_name(self.ptr));
+    }
 
     /// Valid before or after `Manager.deinit`; an unreleased effect keeps the allocator in force.
     pub fn release(self: Effect) void {
@@ -180,7 +231,21 @@ pub const Manager = struct {
         );
         try check(status);
         allocator_refs += 1;
-        return .{ .ptr = out.? };
+        const effect: Effect = .{ .ptr = out.? };
+        if (builtin.mode == .debug and effect.unsupported().any())
+            sdl.SDL_Log("Effekseer: effect '%s' uses features that are not drawn: %s", @as([*:0]const u8, c.gk_efk_effect_name(effect.ptr)), unsupportedText(effect).ptr);
+        return effect;
+    }
+
+    /// Hot reload for development: replaces the effect's data in place. Playing instances are rebuilt from the new data
+    /// and fast-forwarded to the frame they had reached, so handles stay valid and the effect keeps running from where
+    /// it was (it does not restart). Textures, models and curves are read again through `loader`; the old ones are
+    /// released. Bad data returns `BadEffect` and leaves the old effect as it was. Call it between `update` and
+    /// `prepare`, from the thread that drives the manager. Not for shipping builds: it allocates.
+    pub fn reloadEffect(self: Manager, effect: Effect, bytes: []const u8, loader: ?FileLoader) Error!void {
+        var c_loader: c.gk_efk_file_loader = undefined;
+        if (loader) |*l| c_loader = .{ .user = @constCast(l), .read = readTrampoline };
+        try check(c.gk_efk_effect_reload(self.ptr, effect.ptr, bytes.ptr, bytes.len, if (loader != null) &c_loader else null));
     }
 
     /// Starts an effect. A full instance pool still returns a valid handle that spawns nothing.
@@ -343,6 +408,14 @@ pub fn lookAt(eye: [3]f32, at: [3]f32, up: [3]f32) [16]f32 {
     var out: [16]f32 = undefined;
     c.gk_efk_matrix_look_at_rh(&eye, &at, &up, &out);
     return out;
+}
+
+var unsupported_text: [96:0]u8 = undefined;
+
+fn unsupportedText(effect: Effect) [:0]const u8 {
+    const text = std.fmt.bufPrint(unsupported_text[0 .. unsupported_text.len - 1], "{f}", .{effect.unsupported()}) catch return "many";
+    unsupported_text[text.len] = 0;
+    return unsupported_text[0..text.len :0];
 }
 
 fn check(status: c.gk_efk_status) Error!void {

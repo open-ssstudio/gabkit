@@ -91,6 +91,24 @@ gk_efk_status gk_efk_effect_load(gk_efk_manager* manager, const void* data, size
                                  const char* base_path, const gk_efk_file_loader* loader, gk_efk_effect** out) GK_EFK_NOEXCEPT;
 void gk_efk_effect_release(gk_efk_effect* effect) GK_EFK_NOEXCEPT;
 
+// Replaces the effect's data in place (hot reload). Playing instances are rebuilt from the new data and fast-forwarded to the
+// frame they had reached, so handles stay valid and the effect keeps running. Dependent files (textures, models, curves)
+// are read again through `loader`. The new data is parsed first: on GK_EFK_BAD_EFFECT the old effect is untouched.
+gk_efk_status gk_efk_effect_reload(gk_efk_manager* manager, gk_efk_effect* effect, const void* data, size_t size,
+                                   const gk_efk_file_loader* loader) GK_EFK_NOEXCEPT;
+
+// Features of the effect's rendered nodes this renderer does not draw, as GK_EFK_UNSUPPORTED_* bits, found when it loaded.
+typedef enum gk_efk_unsupported {
+    GK_EFK_UNSUPPORTED_DISTORTION = 1u << 0, // back distortion and refraction: needs a copy of the target
+    GK_EFK_UNSUPPORTED_MATERIAL = 1u << 1, // custom node material files (.efkmat)
+    GK_EFK_UNSUPPORTED_SOFT_PARTICLES = 1u << 2, // depth fade: there is no depth buffer, the fade is off
+    GK_EFK_UNSUPPORTED_GPU_PARTICLES = 1u << 3, // gk_efk_compute is not implemented
+    GK_EFK_UNSUPPORTED_SOUND = 1u << 4, // the effect has sounds: the host plays none
+} gk_efk_unsupported;
+uint32_t gk_efk_effect_unsupported(const gk_efk_effect* effect) GK_EFK_NOEXCEPT;
+// The effect's name from its file, UTF-8, possibly empty. Valid until the effect is reloaded or released.
+const char* gk_efk_effect_name(const gk_efk_effect* effect) GK_EFK_NOEXCEPT;
+
 // Starts an effect at a position. GK_EFK_INVALID_HANDLE only for a NULL effect: when the instance pool is full the
 // handle is valid but spawns nothing.
 gk_efk_handle gk_efk_play(gk_efk_manager* manager, gk_efk_effect* effect, float x, float y, float z) GK_EFK_NOEXCEPT;

@@ -45,11 +45,14 @@ const specs = [_]Spec{
 
 /// `--only FILE` keeps one effect, for debugging.
 var only: ?[]const u8 = null;
+/// `--watch DIR` reads the effects and their textures from DIR and reloads a file when it changes.
+var watch_dir: ?[]const u8 = null;
 
 const Files = struct {
     io: std.Io,
     gpa: std.mem.Allocator,
     root: []const u8,
+    owns_root: bool = false,
     last: ?[]u8 = null,
 
     fn read(context: ?*anyopaque, path: [:0]const u8) ?[]const u8 {
@@ -68,6 +71,7 @@ const Files = struct {
 
     fn deinit(self: *Files) void {
         if (self.last) |bytes| self.gpa.free(bytes);
+        if (self.owns_root) self.gpa.free(self.root);
     }
 };
 
@@ -75,6 +79,8 @@ const Emitter = struct {
     spec: Spec,
     effect: efk.Effect,
     handle: efk.Handle = .invalid,
+    watch: ?efk.Watch = null,
+    path: []u8 = &.{},
 };
 
 const Demo = struct {
@@ -89,7 +95,8 @@ const Demo = struct {
 
     /// In place: the manager keeps a pointer to the drawer.
     fn init(d: *Demo, gabkit: std.mem.Allocator, hooks: std.mem.Allocator, io: std.Io, device: gpu.Device) !void {
-        d.* = .{ .gpa = gabkit, .io = io, .drawer = undefined, .files = .{ .io = io, .gpa = gabkit, .root = data_dir } };
+        const root = if (watch_dir) |dir| try std.fmt.allocPrint(gabkit, "{s}/", .{dir}) else data_dir;
+        d.* = .{ .gpa = gabkit, .io = io, .drawer = undefined, .files = .{ .io = io, .gpa = gabkit, .root = root, .owns_root = watch_dir != null } };
         d.drawer = try gpu.Drawer.init(gabkit, device, .{});
         errdefer d.drawer.deinit();
         d.manager = try efk.Manager.init(.{ .max_instances = 4000, .allocator = hooks, .drawer = &d.drawer });
@@ -104,6 +111,11 @@ const Demo = struct {
             });
             d.emitters[d.loaded] = .{ .spec = spec, .effect = effect };
             d.loaded += 1;
+            if (watch_dir != null) {
+                const e = &d.emitters[d.loaded - 1];
+                e.path = try std.fmt.allocPrint(d.gpa, "{s}{s}", .{ d.files.root, spec.file });
+                e.watch = efk.Watch.init(io, e.path);
+            }
         }
         var effects: [specs.len]efk.Effect = undefined;
         for (d.emitters[0..d.loaded], &effects) |e, *out| out.* = e.effect;
@@ -112,13 +124,31 @@ const Demo = struct {
     }
 
     fn deinit(d: *Demo) void {
-        for (d.emitters[0..d.loaded]) |e| e.effect.release();
+        for (d.emitters[0..d.loaded]) |e| {
+            e.effect.release();
+            d.gpa.free(e.path);
+        }
         d.manager.deinit();
         d.drawer.deinit();
         d.files.deinit();
     }
 
+    fn reloadChanged(d: *Demo) void {
+        const now = sdl.SDL_GetTicksNS();
+        for (d.emitters[0..d.loaded]) |*e| {
+            var watch = &(e.watch orelse continue);
+            if (!watch.poll(d.io, now)) continue;
+            const bytes = d.files.load(e.spec.file) catch continue;
+            d.manager.reloadEffect(e.effect, bytes, .{ .context = &d.files, .read = Files.read }) catch |err| {
+                std.debug.print("reload {s}: {s}\n", .{ e.spec.file, @errorName(err) });
+                continue;
+            };
+            std.debug.print("reloaded {s}\n", .{e.spec.file});
+        }
+    }
+
     fn update(d: *Demo, seconds: f32) void {
+        if (watch_dir != null) d.reloadChanged();
         for (d.emitters[0..d.loaded]) |*e| {
             if (!d.manager.exists(e.handle)) {
                 e.handle = d.manager.play(e.effect, e.spec.x, e.spec.y, 0);
@@ -224,6 +254,9 @@ fn runCheck(init: std.process.Init) !void {
     try demo.init(gabkit.allocator(), hooks.allocator(), init.io, device);
     defer demo.deinit();
 
+    for (demo.emitters[0..demo.loaded]) |e| {
+        if (e.effect.unsupported().any()) std.debug.print("efk-demo: {s} not drawn: {f}\n", .{ e.spec.file, e.effect.unsupported() });
+    }
     // Two seconds warm everything, including effects that start drawing later.
     for (0..120) |_| {
         demo.update(dt);
@@ -365,6 +398,7 @@ pub fn main(init: std.process.Init) !void {
         return err;
     };
     only = opts.only;
+    watch_dir = opts.watch;
     switch (opts.action) {
         .check => runCheck(init) catch |err| {
             std.debug.print("efk-demo check: {s}\n", .{@errorName(err)});
