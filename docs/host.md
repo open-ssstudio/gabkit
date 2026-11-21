@@ -626,6 +626,65 @@ Pausing the SDL playback device preserves mixed data and freezes voices at their
 The first callback after resume drains queued commands in order. Plays accumulated while paused can start
 together in a burst, subject to the clip and voice caps. SDL failures have diagnostic text in `SDL_GetError()`.
 
+## Effects (Effekseer)
+
+Status: step 1 of the Effekseer integration, the runtime only. `host.efk` loads, plays, transforms and updates
+effects headless; it draws nothing yet. The SDL GPU renderer backend (step 2) will add `compute`, `prepare` and
+`draw`, which return `error.NotImplemented` until then, and the texture loader: effect textures stay empty.
+
+Effekseer (https://github.com/effekseer/Effekseer) is MIT-licensed. An app that ships binaries using `host.efk`, or
+Effekseer's shaders, must include [Effekseer's MIT notice](../host/third_party/effekseer/LICENSE), the way the
+[text engine notices](text.md#licences-and-notices) are included. Tag `1808`, commit `b5700082b49b`, is vendored
+under `host/third_party/effekseer/` with its `LICENSE`; the README there lists the vendored directories, what was
+left out and how to update. Only the core runtime and `EffekseerRendererCommon` are compiled (73 C++17 files, no
+renderer backends, sockets, libpng or third-party code). `host/build.zig` builds them with the C wrapper
+`host/src/efk/gk_efk.cpp` as one static library `effekseer` for every target the host builds, with `-fPIC` and
+Zig's bundled libc++ (also on Android, against the NDK libc). Every host build compiles the vendored Effekseer
+and links libc++ whether or not it uses effects: about 16 s cold on the desktop debug build and 32 to 35 s per
+Android ABI (ReleaseSafe), plus about 7 s once per target for libc++ in Zig's global cache, and cached afterwards.
+The archive links into a binary only through the objects `host.efk` references, so unreferenced code is dropped.
+
+`gk_efk.h` is a host-internal C wrapper (not GabKit's C ABI) with 24 `extern "C"` functions; `host.efk`
+(`host/src/efk/root.zig`) is the hand-written Zig binding over it:
+
+```zig
+const efk = host.efk;
+const mgr = try efk.Manager.init(.{ .max_instances = 4000, .allocator = gpa });
+defer mgr.deinit();
+const fx = try mgr.loadEffect(efkefc_bytes, .{ .base_path = "fx/", .loader = .{ .read = readFile } });
+defer fx.release(); // before or after mgr.deinit
+const h = mgr.play(fx, x, y, 0); // efk.Handle; stale handles are harmless
+mgr.setLocation(h, x, y, 0); // also setRotation, setScale, setSpeed, setPaused, setLayer, stop, stopAll
+mgr.setCamera(&efk.lookAt(eye, at, up), &efk.orthographic(w, h, near, far));
+mgr.update(dt_seconds); // converted to Effekseer's 60 fps frame units
+if (!mgr.exists(h)) {} // ended; instanceCount(h) and totalInstanceCount() count live particles
+```
+
+- **Errors:** `loadEffect` returns `BadEffect` for a blob the runtime cannot read, `InvalidArgument` for an empty
+  one and `OutOfMemory`. `Manager.init` returns `ManagerUnavailable` when the pool cannot be created or the
+  allocator differs from the one a live manager or effect holds.
+- **Dependent files:** models and curves come through `FileLoader.read(context, path)` with the effect's relative
+  path joined to `base_path`; the wrapper copies the bytes, and the loader is only used during `loadEffect`.
+  Effekseer caches them by path. Textures will use the same loader in step 2.
+- **Allocation:** Effekseer allocates internally; this is a documented exception to the zero-allocation rule, scoped
+  to `host.efk`. Only Effekseer's custom-allocator containers and its instance globals use its allocation hooks;
+  reference-counted objects, many `std::vector` and `std::string` uses and SIMD-aligned types still use global
+  `new`, `malloc` and `posix_memalign`. `Options.allocator` routes the hooked part (alignment 16 for plain blocks,
+  32 for aligned ones) through a GabKit allocator. The hooks are process-wide: every live manager and loaded
+  effect must agree on one allocator, and an effect keeps it in force until released, so managers and effects can
+  be destroyed in any order. Effekseer does not check for failure, so the binding panics when the allocator
+  returns null. The tests run on the leak-checking test allocator, which covers only the hooked part. Warm
+  per-frame cost is unmeasured until step 2.
+- **Exceptions:** no C++ exception crosses `gk_efk.h`; the functions are `noexcept`.
+- **Determinism:** each manager has its own random generator, so replays of the same calls match. Effects are
+  presentation: do not feed them into the simulation.
+- **Threads:** one driving thread. The wrapper never starts Effekseer worker threads.
+
+`tests/efk.zig` is the headless smoke test (`zig build test`): it loads Effekseer's own MIT sample effects from
+`tests/data/efk/` (a square and a mesh effect with `Model/Cube.efkmodel`), plays and steps them in exact 30-frame
+increments, checks instance counts and that they end, replays for identical counts, exercises the transform and
+stop calls, the file loader and the allocator contract.
+
 ## Build and tools
 
 ```sh

@@ -216,6 +216,7 @@ const Modules = struct { host: *std.Build.Module, ui: *std.Build.Dependency, rng
 
 const Android = @import("sdl_android.zig");
 const android_apk = @import("android_apk.zig");
+const effekseer_sources = @import("third_party/effekseer/sources.zig").sources;
 
 pub const AndroidApkOptions = android_apk.Options;
 pub const AndroidApkModules = android_apk.Modules;
@@ -428,12 +429,42 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         ndk.addTranslateHeaders(bindings);
         host.addImport("asset_ndk", bindings.createModule());
     }
+    const efk_c = b.addTranslateC(.{
+        .root_source_file = b.path("src/efk/gk_efk.h"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    if (android) Android.init(b, target).addTranslateHeaders(efk_c);
+    host.addImport("efk_c", efk_c.createModule());
+    host.linkLibrary(addEffekseer(b, target, optimize));
     if (!ios) {
         const sdl_lib = if (android) Android.init(b, target).addSdl(b, source, target, optimize) else source.artifact("SDL3");
         sdl_lib.root_module.addCSourceFile(.{ .file = b.path("src/sdl_allocator_check.c") });
         host.linkLibrary(sdl_lib);
     }
     return .{ .host = host, .ui = ui, .rng = gabkit.module("gk_rng") };
+}
+
+/// The vendored Effekseer core and renderer-common sources plus the C wrapper, as one static library with libc++
+/// (Zig's bundled one) linked into whatever consumes it.
+fn addEffekseer(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Step.Compile {
+    const root = b.path("third_party/effekseer");
+    const mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true, .link_libcpp = true, .pic = true });
+    mod.addIncludePath(root.path(b, "Effekseer"));
+    mod.addIncludePath(root);
+    mod.addIncludePath(root.path(b, "EffekseerRendererCommon"));
+    // Effekseer's default PNG/DDS/TGA texture loaders need libpng; the host decodes images itself (step 2).
+    const flags: []const []const u8 = &.{ "-std=c++17", "-D__DISABLED_DEFAULT_TEXTURE_LOADER__" };
+    mod.addCSourceFiles(.{ .root = root, .files = effekseer_sources, .flags = flags });
+    mod.addCSourceFile(.{ .file = b.path("src/efk/gk_efk.cpp"), .flags = flags });
+    const lib = b.addLibrary(.{ .name = "effekseer", .root_module = mod, .linkage = .static });
+    if (target.result.abi.isAndroid()) {
+        const ndk = Android.init(b, target);
+        ndk.addHeaders(mod);
+        lib.setLibCFile(ndk.libcFile(b));
+    }
+    return lib;
 }
 
 pub fn androidTarget(b: *std.Build, arch: std.Target.Cpu.Arch) std.Build.ResolvedTarget {

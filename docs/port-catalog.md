@@ -579,7 +579,7 @@ have golden traces from GabCore's Wave 5 extraction.
 | D5 | Motion (619) | Ease functions and CatmullRom (in D1); a small GabKit tween core is new design (M) | Host: LitMotion bindings |
 | | Spring and shake (snkrx P7, resss02 T19) | `ui_policy.spring.Bank` is a fixed-capacity SoA of springs with generational handles, displacement via `pull`, velocity via `impulse` and a single `step(dt)`. Stiffness and damping use Feel’s unit-mass coefficients (100 and 10 by default). Springs snap to the target at offsets within 5e−4 and speeds within 5e−3. Check `moving()` for the bank and `settled(handle)` for one spring. Use one bank per clock. Step UI springs with real dt and world springs with world dt, corresponding to Feel’s per-spring `Ui` flag. `ui_policy.shake.Shake` holds a GabKit RNG direction between noise samples at the requested frequency, with linear amplitude decay. Both step without allocation. | Zig presentation API |
 | D6 | ResourceManager (1,964) | Keyed refcounts, label sets, allocator stack, TTL eviction with release events | Host: actual loading (ContentManager, `LoadTexture`) |
-| D7 | GParticle (1,861) | Generational lease pool with owner groups and stale-return guards. **Useful beyond particles**: it is the general entity/handle pool for the sim, so it belongs in `collections` | Host: GameObjects, visuals |
+| D7 | GParticle (1,861) | Generational lease pool with owner groups and stale-return guards. **Useful beyond particles**: it is the general entity/handle pool for the sim, so it belongs in `collections` | Host: GameObjects, visuals. Particles and VFX use Effekseer, vendored in the host ([host.md](host.md#effects-effekseer), runtime only so far) |
 
 ---
 
