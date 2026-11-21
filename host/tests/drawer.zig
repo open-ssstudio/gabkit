@@ -343,6 +343,7 @@ fn checkSpriteArray(device: gpu.Device) !void {
 
     try checkSquareArrayMips(&drawer, &target);
     try checkEncodedArray(&drawer);
+    try checkAstcArray(&drawer, &counter);
 }
 
 fn checkSquareArrayMips(drawer: *gpu.Drawer, target: *gpu.Offscreen) !void {
@@ -396,6 +397,77 @@ fn checkEncodedArray(drawer: *gpu.Drawer) !void {
     try std.testing.expectEqual(@as(u32, 2), texture.layers);
     try std.testing.expectEqual(@as(u32, 48), texture.width);
     try std.testing.expectEqual(@as(u32, 64), texture.height);
+}
+
+/// A synthetic ARM `.astc` file: 16-byte header, then one 16-byte block per footprint.
+fn astcFile(allocator: std.mem.Allocator, block: [2]u8, width: u24, height: u24) ![]u8 {
+    const blocks = (width + block[0] - 1) / block[0] * ((height + block[1] - 1) / block[1]);
+    const file = try allocator.alloc(u8, 16 + @as(usize, blocks) * 16);
+    @memset(file, 0x5a);
+    file[0..7].* = .{ 0x13, 0xab, 0xa1, 0x5c, block[0], block[1], 1 };
+    std.mem.writeInt(u24, file[7..10], width, .little);
+    std.mem.writeInt(u24, file[10..13], height, .little);
+    std.mem.writeInt(u24, file[13..16], 1, .little);
+    return file;
+}
+
+fn checkAstcArray(drawer: *gpu.Drawer, counter: *const std.testing.FailingAllocator) !void {
+    const allocator = std.testing.allocator;
+    try std.testing.expect(!drawer.supportsAstc(.{ 7, 7 }));
+    try std.testing.expect(!drawer.supportsAstc(.{ 4, 5 }));
+    try std.testing.expect(!drawer.supportsAstc(.{ 0, 0 }));
+
+    const big = try astcFile(allocator, .{ 4, 4 }, 16, 8);
+    defer allocator.free(big);
+    const small = try astcFile(allocator, .{ 4, 4 }, 8, 8);
+    defer allocator.free(small);
+    const eight = try astcFile(allocator, .{ 8, 8 }, 8, 8);
+    defer allocator.free(eight);
+    const ragged = try astcFile(allocator, .{ 4, 4 }, 6, 8);
+    defer allocator.free(ragged);
+    const png = @embedFile("../src/gpu/testdata/rgba16.png");
+
+    try std.testing.expectError(error.UnsupportedImage, drawer.loadImage(big, .{}));
+    try std.testing.expectError(error.ImageDecode, drawer.loadImageArray(&.{big[0 .. big.len - 1]}, .{}));
+    try std.testing.expectError(error.ImageDecode, drawer.loadImageArray(&.{big[0..15]}, .{}));
+    const long = try allocator.alloc(u8, small.len + 1);
+    defer allocator.free(long);
+    @memcpy(long[0..small.len], small);
+    try std.testing.expectError(error.ImageDecode, drawer.loadImageArray(&.{long}, .{}));
+    // Header byte index and value: block z, image z, width 0, block 7x4.
+    for ([_][2]u8{ .{ 6, 2 }, .{ 13, 2 }, .{ 7, 0 }, .{ 4, 7 } }) |edit| {
+        const broken = try allocator.dupe(u8, small);
+        defer allocator.free(broken);
+        broken[edit[0]] = edit[1];
+        try std.testing.expectError(error.UnsupportedImage, drawer.loadImageArray(&.{broken}, .{}));
+    }
+
+    try std.testing.expectError(error.MixedTextureFormats, drawer.loadImageArray(&.{ big, png }, .{}));
+    try std.testing.expectError(error.MixedTextureFormats, drawer.loadImageArray(&.{ png, big }, .{}));
+    try std.testing.expectError(error.MixedTextureFormats, drawer.loadImageArray(&.{ small, eight }, .{}));
+    try std.testing.expectError(error.InvalidTextureSize, drawer.loadImageArray(&.{ragged}, .{}));
+    try std.testing.expectError(error.AstcMips, drawer.loadImageArray(&.{big}, .{ .mips = true }));
+
+    const Page = struct { width: u32, height: u32 };
+    const set = .{ .pages = [_]Page{ .{ .width = 16, .height = 8 }, .{ .width = 8, .height = 8 } } };
+    try std.testing.expectError(error.SpritePageMismatch, drawer.loadSpriteSet(set, &.{ small, big }, .{}));
+    try std.testing.expectError(error.SpritePageMismatch, drawer.loadSpriteSet(set, &.{big}, .{}));
+    if (!drawer.supportsAstc(.{ 4, 4 })) {
+        const bytes = counter.allocated_bytes;
+        const allocs = counter.alloc_index;
+        const sdl_calls = Memory.calls.load(.monotonic);
+        try std.testing.expectError(error.UnsupportedTextureFormat, drawer.loadImageArray(&.{ big, small }, .{}));
+        try std.testing.expectError(error.UnsupportedTextureFormat, drawer.loadSpriteSet(set, &.{ big, small }, .{}));
+        try std.testing.expectEqual(bytes, counter.allocated_bytes);
+        try std.testing.expectEqual(allocs, counter.alloc_index);
+        try std.testing.expectEqual(sdl_calls, Memory.calls.load(.monotonic));
+    } else {
+        const texture = try drawer.loadSpriteSet(set, &.{ big, small }, .{});
+        defer drawer.releaseTexture(texture);
+        try std.testing.expectEqual(@as(u32, 2), texture.layers);
+        try std.testing.expectEqual(@as(u32, 16), texture.width);
+        try std.testing.expectEqual(@as(u32, 8), texture.height);
+    }
 }
 
 fn checkManyWorldSprites(device: gpu.Device, small_target: *gpu.Offscreen) !void {

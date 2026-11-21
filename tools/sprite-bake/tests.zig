@@ -2,6 +2,7 @@ const std = @import("std");
 const anim = @import("gk_anim");
 const pack = @import("pack.zig");
 const png = @import("png.zig");
+const astc = @import("astc.zig");
 const input = @import("import.zig");
 const bake = @import("bake.zig");
 const diagnostics = @import("diagnostics.zig");
@@ -202,6 +203,29 @@ test "bake rejects oversized frames and identifiers that collide after sanitizin
     try testing.expectError(error.IdentifierCollision, bake.bake(a, set, .{}));
 }
 
+test "bake rejects a frame that only overflows the page once rounded to ASTC blocks" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    diagnostics.expected_test_error = true;
+    defer diagnostics.expected_test_error = false;
+    const set: input.Result = .{
+        .sources = &.{.{
+            .name = "wide",
+            .image = .{ .width = 8, .height = 1, .pixels = &@as([8]png.Pixel, @splat(.{ 255, 0, 0, 255 })) },
+            .source_w = 8,
+            .source_h = 1,
+            .pivot_x = 0,
+            .pivot_y = 0,
+        }},
+        .clips = &.{.{ .name = "all", .frames = &.{0} }},
+        .default_ms = 50,
+    };
+    // 8px plus 1px extrusion each side fills a 10px page, but rounds to 12px in 6x6 blocks.
+    _ = try bake.bake(a, set, .{ .page_size = 10 });
+    try testing.expectError(error.OversizedFrame, bake.bake(a, set, .{ .page_size = 10, .astc = .@"6x6", .astc_threads = 1 }));
+}
+
 test "import rejects malformed manifests and malformed, rotated, or overlapping descriptors" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -384,4 +408,131 @@ test "scaled Caelus and Aseprite sheets preserve crop geometry and authored pivo
 test "Apple CgBI PNG is rejected before decoding as straight RGBA" {
     const cgbi = "\x89PNG\r\n\x1a\n\x00\x00\x00\x00CgBI\x00\x00\x00\x00";
     try testing.expectError(error.UnsupportedPng, png.decode(testing.allocator, cgbi));
+}
+
+/// PSNR over the pixels whose `mask` entry is set.
+fn psnr(lhs: []const png.Pixel, rhs: []const png.Pixel, mask: []const bool) f64 {
+    var squares: f64 = 0;
+    var count: usize = 0;
+    for (lhs, rhs, mask) |l, r, covered| {
+        if (!covered) continue;
+        count += 1;
+        for (l, r) |a, b| {
+            const d = @as(f64, @floatFromInt(a)) - @as(f64, @floatFromInt(b));
+            squares += d * d;
+        }
+    }
+    if (squares == 0) return std.math.inf(f64);
+    return 10 * std.math.log10(255.0 * 255.0 / (squares / @as(f64, @floatFromInt(count * 4))));
+}
+
+/// Asserts a region's padded footprint is whole blocks inside its page, starts on the block grid, and marks it in `mask`.
+fn expectFootprint(r: anim.Region, options: pack.Options, page: anim.Page, mask: ?[]bool) !void {
+    const b = options.astc.?.size();
+    const x = r.x - options.padding;
+    const y = r.y - options.padding;
+    const w = pack.footprint(r.w, options);
+    const h = pack.footprint(r.h, options);
+    try testing.expectEqual(@as(u32, 0), x % b);
+    try testing.expectEqual(@as(u32, 0), y % b);
+    try testing.expectEqual(@as(u32, 0), w % b);
+    try testing.expectEqual(@as(u32, 0), h % b);
+    try testing.expect(x + w <= page.width);
+    try testing.expect(y + h <= page.height);
+    if (mask) |m| for (y..y + h) |row| @memset(m[row * page.width + x ..][0..w], true);
+}
+
+fn expectAstcHeader(file: []const u8, block: astc.Block, width: u16, height: u16) !void {
+    const b: u8 = @intCast(block.size());
+    try testing.expectEqualSlices(u8, &.{ 0x13, 0xAB, 0xA1, 0x5C, b, b, 1 }, file[0..7]);
+    try testing.expectEqual(@as(u32, width), std.mem.readInt(u24, file[7..10], .little));
+    try testing.expectEqual(@as(u32, height), std.mem.readInt(u24, file[10..13], .little));
+    try testing.expectEqual(@as(u32, 1), std.mem.readInt(u24, file[13..16], .little));
+    const count = std.math.divCeil(usize, width, b) catch unreachable;
+    try testing.expectEqual(16 + count * (std.math.divCeil(usize, height, b) catch unreachable) * 16, file.len);
+}
+
+test "ASTC bakes of the example set match the PNG page and blob, and start tiles on the block grid" {
+    inline for (.{
+        .{ "example_astc4", astc.Block.@"4x4", @import("example_astc4") },
+        .{ "example_astc6", astc.Block.@"6x6", @import("example_astc6") },
+    }) |case| {
+        const block = case[1];
+        const b = block.size();
+        const ids = case[2];
+        try testing.expectEqual(@as(?[2]u8, .{ @intCast(b), @intCast(b) }), ids.astc_block);
+        const set = try load(case[0] ++ "_blob");
+        const file = @embedFile(case[0] ++ "_astc");
+        const image = try png.decode(testing.allocator, @embedFile(case[0] ++ "_png"));
+        defer testing.allocator.free(image.pixels);
+        try testing.expectEqual(set.pages[0].width, image.width);
+        try testing.expectEqual(set.pages[0].height, image.height);
+        try testing.expectEqual(@as(u16, 0), image.width % b);
+        try testing.expectEqual(@as(u16, 0), image.height % b);
+        try expectAstcHeader(file, block, image.width, image.height);
+        for (set.regions) |r| try expectFootprint(r, .{ .astc = block }, set.pages[r.page], null);
+    }
+}
+
+fn syntheticSprites(a: std.mem.Allocator, sources: []pack.Source, clip_frames: []u16) !void {
+    for (sources, clip_frames, 0..) |*source, *frame, i| {
+        frame.* = @intCast(i);
+        const w: u16 = @intCast(14 + i * 3);
+        const h: u16 = @intCast(18 + i * 2);
+        const pixels = try a.alloc(png.Pixel, @as(usize, w) * h);
+        for (pixels, 0..) |*pixel, j| {
+            const x: f32 = @floatFromInt(j % w);
+            const y: f32 = @floatFromInt(j / w);
+            const nx = (x + 0.5) / @as(f32, @floatFromInt(w)) * 2 - 1;
+            const ny = (y + 0.5) / @as(f32, @floatFromInt(h)) * 2 - 1;
+            const edge = std.math.clamp((1 - @sqrt(nx * nx + ny * ny)) * 3, 0, 1);
+            const alpha: u8 = @intFromFloat(edge * 255);
+            const r: u8 = @intFromFloat((nx * 0.25 + 0.5) * 255);
+            const g: u8 = @intFromFloat((ny * 0.25 + 0.5) * 255);
+            pixel.* = .{ @intCast(@as(u16, r) * alpha / 255), @intCast(@as(u16, g) * alpha / 255), @intCast(@as(u16, @intCast(90 + i * 10)) * alpha / 255), alpha };
+        }
+        source.* = .{ .name = "synthetic", .image = .{ .width = w, .height = h, .pixels = pixels }, .source_w = w, .source_h = h, .pivot_x = 0, .pivot_y = 0 };
+    }
+}
+
+test "ASTC bakes are independent of thread count, align every tile and stay above 35 dB" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var sources: [12]pack.Source = undefined;
+    const frames = try a.alloc(u16, sources.len);
+    try syntheticSprites(a, &sources, frames);
+    const set: input.Result = .{
+        .sources = &sources,
+        .clips = &.{.{ .name = "all", .frames = frames }},
+        .default_ms = 50,
+    };
+    for ([_]astc.Block{ .@"4x4", .@"6x6" }) |block| {
+        const b = block.size();
+        const options: pack.Options = .{ .page_size = 128, .padding = 2, .astc = block, .astc_threads = 1 };
+        const one = try bake.bake(a, set, options);
+        var many_options = options;
+        many_options.astc_threads = 5;
+        const many = try bake.bake(a, set, many_options);
+        try testing.expectEqualDeep(one, many);
+        const view = try anim.SpriteSet.load(one.blob);
+        try testing.expect(view.pages.len > 1);
+        try testing.expectEqual(view.pages.len, one.pages.len);
+        try testing.expectEqual(view.pages.len, one.astc_pages.len);
+        const encoder: astc.Encoder = try .init(block, 0);
+        defer encoder.deinit();
+        for (view.pages, one.pages, one.astc_pages, 0..) |page, png_bytes, file, page_index| {
+            try testing.expectEqual(@as(u16, 0), page.width % b);
+            try testing.expectEqual(@as(u16, 0), page.height % b);
+            try expectAstcHeader(file, block, page.width, page.height);
+            const image = try png.decode(a, png_bytes);
+            try testing.expectEqual(page.width, image.width);
+            try testing.expectEqual(page.height, image.height);
+            const decoded = try encoder.decode(a, file, page.width, page.height);
+            const mask = try a.alloc(bool, image.pixels.len);
+            @memset(mask, false);
+            for (view.regions) |r| if (r.page == page_index) try expectFootprint(r, options, page, mask);
+            try testing.expect(psnr(image.pixels, decoded, mask) >= 35);
+        }
+    }
 }
