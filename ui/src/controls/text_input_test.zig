@@ -541,3 +541,23 @@ test "an unrelated node animating every frame does not shape the text again" {
     try input.step(0);
     try t.expectEqual(computed + 1, input.stops_computed);
 }
+
+test "a tint-only transform on the value node is allowed and an unfocused caret never wins a hit test" {
+    var rig: Rig = undefined;
+    try rig.init(t.allocator);
+    defer rig.deinit();
+    try rig.screen.node(rig.id("Field/Value")).setPaintTransform(.{ .tint = .{ .r = 255, .g = 0, .b = 0, .a = 255 } });
+    var input = try TextInput.init(t.allocator, rig.config());
+    defer input.deinit();
+    try input.step(0);
+    try t.expectEqual(@as(?ui.host.Id, rig.id("Field/Value")), try rig.screen.hitTest(11, 20, null));
+    input.setFocus(true);
+    input.insertText("ab");
+    try input.step(0);
+    try t.expectApproxEqAbs((try input.caretRect()).x, (try rig.canvasRect("Field/Caret")).x, 0.5);
+    const caret_x = (try rig.canvasRect("Field/Caret")).x;
+    try t.expectEqual(@as(?ui.host.Id, rig.id("Field/Caret")), try rig.screen.hitTest(caret_x + 1, 20, null));
+    input.setFocus(false);
+    try input.step(0);
+    try t.expectEqual(@as(?ui.host.Id, rig.id("Field/Value")), try rig.screen.hitTest(caret_x + 1, 20, null));
+}

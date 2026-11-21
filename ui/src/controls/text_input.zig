@@ -9,7 +9,11 @@
 //!
 //! Decorations are moved by a layout-space delta that the runtime applies in their parent's paint space, so they must
 //! share the value node's paint ancestry and the value node must have no paint transform of its own (checked in
-//! debug builds). The input owns the caret node's visibility and blinks it with `alpha`, so it is always laid out.
+//! debug builds, ignoring `tint`). The input owns the caret node's visibility: hidden while unfocused, and while
+//! focused it blinks with `alpha`, so it stays laid out. A focused caret node can be the `Screen.hitTest` result;
+//! `tap` does its own rectangle test, so hosts should route taps through it.
+//!
+//! The caret-stop cache key has no font-catalog epoch: after a runtime catalog load call `setValue` or refocus.
 //!
 //! Not built yet: the field does not scroll to the caret, so text wider than the field overflows it.
 
@@ -45,6 +49,7 @@ pub const Config = struct {
     value: Id,
     /// Tapping inside this node focuses the input; defaults to the value node.
     field: ?Id = null,
+    /// The input owns this node's visibility and alpha. An authored alpha of 0 is treated as 255.
     caret: ?Id = null,
     selection: ?Id = null,
     /// Underline under the IME composition.
@@ -409,12 +414,15 @@ pub const TextInput = struct {
         i.dirty = false;
         const screen = i.cfg.screen;
         const value_node = screen.runtime.readNode(i.cfg.value).?;
-        std.debug.assert(ui.schema.equal(value_node.paint, ui.tree.PaintTransform{}));
+        var geometry = value_node.paint;
+        geometry.tint = .white;
+        std.debug.assert(ui.schema.equal(geometry, ui.tree.PaintTransform{}));
         i.style = try i.engine.style(value_node.p.text.?.style);
         i.view = i.editor.view(i.view_buf, i.mask()) catch unreachable;
         try screen.node(i.cfg.value).set(.text, .{ .literal = i.view.text });
-        // Layout skips hidden nodes and would leave the caret's rect stale: it is only ever dimmed, never hidden.
-        if (i.cfg.caret) |node| try screen.node(node).set(.visible, true);
+        // Layout skips hidden nodes, so the caret is shown (and laid out) before its rect is read. An unfocused caret is
+        // hidden so it never wins a hit test; focusing refreshes before it is drawn.
+        if (i.cfg.caret) |node| try screen.node(node).set(.visible, i.focused);
         // Layout first: node rects, the text block and the view's direction are needed below.
         _ = try screen.read(i.cfg.value);
         const req = i.request(i.view.text);
