@@ -1,0 +1,33 @@
+// The right panel of the editkit demo: a few of the skinned controls and the colour picker.
+.{
+    .kind = .component,
+    .name = "EkRight",
+    .root = .{
+        .name = "EkRight",
+        .size = .{ .w = .fill, .h = .fill },
+        .children = .{
+            .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .offset = .{ 0, 0 }, .sprite = .{ .tex = "white.png", .tint = "#23252C" } },
+            .{ .name = "Header", .instance = "EkPanelHeader", .overrides = .{ .@"Title.text" = "Inspector" } },
+            .{ .name = "NameLabel", .size = .{ .w = 70, .h = 22 }, .offset = .{ 10, 34 }, .text = .{ .style = "ui", .str = "Name", .halign = .start, .valign = .center, .wrap = .none, .tint = "#8C92A1" } },
+            .{ .name = "NameField", .instance = "EkField", .overrides = .{ .x = 84, .y = 34, .w = 166, .@"Placeholder.text" = "Name" } },
+            .{ .name = "PosLabel", .size = .{ .w = 70, .h = 22 }, .offset = .{ 10, 62 }, .text = .{ .style = "ui", .str = "Position", .halign = .start, .valign = .center, .wrap = .none, .tint = "#8C92A1" } },
+            .{ .name = "PosX", .instance = "EkNumField", .overrides = .{ .x = 84, .y = 62, .w = 52 } },
+            .{ .name = "PosY", .instance = "EkNumField", .overrides = .{ .x = 140, .y = 62, .w = 52 } },
+            .{ .name = "PosZ", .instance = "EkNumField", .overrides = .{ .x = 196, .y = 62, .w = 52 } },
+            .{ .name = "ScaleLabel", .size = .{ .w = 70, .h = 22 }, .offset = .{ 10, 90 }, .text = .{ .style = "ui", .str = "Scale", .halign = .start, .valign = .center, .wrap = .none, .tint = "#8C92A1" } },
+            .{ .name = "Scale", .instance = "EkSlider", .overrides = .{ .x = 84, .y = 92 } },
+            .{ .name = "Visible", .instance = "EkCheck", .overrides = .{ .x = 10, .y = 120, .w = 80, .@"Label.text" = "Visible" } },
+            .{ .name = "Locked", .instance = "EkToggle", .overrides = .{ .x = 100, .y = 120 } },
+            .{ .name = "LockedLabel", .size = .{ .w = 60, .h = 22 }, .offset = .{ 140, 118 }, .text = .{ .style = "ui", .str = "Locked", .halign = .start, .valign = .center, .wrap = .none, .tint = "#D6D9E0" } },
+            .{ .name = "LayerLabel", .size = .{ .w = 70, .h = 22 }, .offset = .{ 10, 146 }, .text = .{ .style = "ui", .str = "Layer", .halign = .start, .valign = .center, .wrap = .none, .tint = "#8C92A1" } },
+            .{ .name = "Layer", .instance = "EkDropdown", .overrides = .{ .x = 84, .y = 146 } },
+            .{ .name = "ModeA", .instance = "EkRadio", .overrides = .{ .x = 10, .y = 176, .w = 76, .@"Label.text" = "Move" } },
+            .{ .name = "ModeB", .instance = "EkRadio", .overrides = .{ .x = 90, .y = 176, .w = 76, .@"Label.text" = "Rotate" } },
+            .{ .name = "ModeC", .instance = "EkRadio", .overrides = .{ .x = 170, .y = 176, .w = 76, .@"Label.text" = "Scale" } },
+            .{ .name = "Apply", .instance = "EkButton", .overrides = .{ .x = 10, .y = 204, .@"Label.text" = "Apply" } },
+            .{ .name = "Reset", .instance = "EkButton", .overrides = .{ .x = 96, .y = 204, .@"Label.text" = "Reset" } },
+            .{ .name = "Rule", .size = .{ .w = .{ .parent = -20 }, .h = 1 }, .offset = .{ 10, 238 }, .sprite = .{ .tex = "white.png", .tint = "#32353E" } },
+            .{ .name = "Colour", .instance = "EkColorPicker", .overrides = .{ .x = 20, .y = 250 } },
+        },
+    },
+}

@@ -1,0 +1,25 @@
+.{
+    .kind = .component,
+    .name = "EkMenuRow",
+    .root = .{
+        .name = "EkMenuRow",
+        .size = .{ .w = .{ .percent = 100 }, .h = 22 },
+        .children = .{
+            .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .offset = .{ 0, 0 }, .sprite = .{ .tex = "white.png", .tint = "#2D3039" } },
+            .{ .name = "Sep", .size = .{ .w = .{ .parent = -12 }, .h = 1 }, .offset = .{ 6, 3 }, .visible = false, .sprite = .{ .tex = "white.png", .tint = "#32353E" } },
+            .{ .name = "Check", .size = .{ .w = 16, .h = 16 }, .offset = .{ 4, 3 }, .visible = false, .sprite = .{ .tex = "icons.png", .region = .{ 48, 16, 16, 16 }, .tint = "#D6D9E0" } },
+            .{ .name = "Dot", .size = .{ .w = 16, .h = 16 }, .offset = .{ 4, 3 }, .visible = false, .sprite = .{ .tex = "icons.png", .region = .{ 80, 16, 16, 16 }, .tint = "#D6D9E0" } },
+            .{ .name = "Label", .size = .{ .w = .{ .parent = -34 }, .h = .{ .percent = 100 } }, .offset = .{ 26, 0 }, .text = .{ .style = "ui", .str = "", .halign = .start, .valign = .center, .wrap = .none, .tint = "#D6D9E0" } },
+            .{ .name = "Shortcut", .size = .{ .w = .{ .parent = -30 }, .h = .{ .percent = 100 } }, .offset = .{ 0, 0 }, .text = .{ .style = "ui", .str = "", .halign = .end, .valign = .center, .wrap = .none, .tint = "#8C92A1" } },
+            .{ .name = "Arrow", .size = .{ .w = 16, .h = 16 }, .anchor = .top_end, .offset = .{ -4, 3 }, .visible = false, .sprite = .{ .tex = "icons.png", .region = .{ 96, 16, 16, 16 }, .tint = "#8C92A1" } },
+        },
+    },
+    .states = .{
+        .menu_row = .{
+            .normal = .{ .{ "Bg", .tint, "#2D3039" }, .{ "Label", .tint, "#D6D9E0" }, .{ "Shortcut", .tint, "#8C92A1" }, .{ "Sep", .visible, false }, .{ "Label", .visible, true }, .{ "Shortcut", .visible, true }, .{ "", .h, 22 } },
+            .highlighted = .{ .{ "Bg", .tint, "#2B5EA6" }, .{ "Label", .tint, "#FFFFFF" }, .{ "Shortcut", .tint, "#D6D9E0" }, .{ "Sep", .visible, false }, .{ "Label", .visible, true }, .{ "Shortcut", .visible, true }, .{ "", .h, 22 } },
+            .disabled = .{ .{ "Bg", .tint, "#2D3039" }, .{ "Label", .tint, "#5A5F6D" }, .{ "Shortcut", .tint, "#5A5F6D" }, .{ "Sep", .visible, false }, .{ "Label", .visible, true }, .{ "Shortcut", .visible, true }, .{ "", .h, 22 } },
+            .separator = .{ .{ "Bg", .tint, "#2D3039" }, .{ "Sep", .visible, true }, .{ "Label", .visible, false }, .{ "Shortcut", .visible, false }, .{ "", .h, 7 } },
+        },
+    },
+}

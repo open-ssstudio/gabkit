@@ -1,0 +1,23 @@
+.{
+    .kind = .component,
+    .name = "EkTabs",
+    .root = .{
+        .name = "EkTabs",
+        .size = .{ .w = 264, .h = 24 },
+        .children = .{
+            .{ .name = "tab1", .instance = "EkTab", .overrides = .{ .x = 0, .@"Label.text" = "Console" } },
+            .{ .name = "tab2", .instance = "EkTab", .overrides = .{ .x = 88, .@"Label.text" = "Assets" } },
+            .{ .name = "tab3", .instance = "EkTab", .overrides = .{ .x = 176, .@"Label.text" = "Profiler" } },
+            .{ .name = "Line", .size = .{ .w = 264, .h = 1 }, .offset = .{ 0, 23 }, .sprite = .{ .tex = "white.png", .tint = "#32353E" } },
+            .{ .name = "Marker", .size = .{ .w = 88, .h = 2 }, .offset = .{ 0, 22 }, .sprite = .{ .tex = "white.png", .tint = "#3F88EA" } },
+        },
+    },
+    .behaviors = .{"tab_group"},
+    .states = .{
+        .tab_group = .{
+            .tab1 = .{ .{ "Marker", .x, 0 }, .{ "tab1/Label", .tint, "#D6D9E0" }, .{ "tab2/Label", .tint, "#8C92A1" }, .{ "tab3/Label", .tint, "#8C92A1" } },
+            .tab2 = .{ .{ "Marker", .x, 88 }, .{ "tab1/Label", .tint, "#8C92A1" }, .{ "tab2/Label", .tint, "#D6D9E0" }, .{ "tab3/Label", .tint, "#8C92A1" } },
+            .tab3 = .{ .{ "Marker", .x, 176 }, .{ "tab1/Label", .tint, "#8C92A1" }, .{ "tab2/Label", .tint, "#8C92A1" }, .{ "tab3/Label", .tint, "#D6D9E0" } },
+        },
+    },
+}

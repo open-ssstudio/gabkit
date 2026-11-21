@@ -1,0 +1,50 @@
+// The colour picker: `Sv`, `Hue`, `Alpha` areas with markers, new/old swatches, a `Hex` text field, R G B A number fields and a palette row.
+.{
+    .kind = .component,
+    .name = "EkColorPicker",
+    .root = .{
+        .name = "EkColorPicker",
+        .size = .{ .w = 220, .h = 288 },
+        .children = .{
+            .{ .name = "Sv", .size = .{ .w = 220, .h = 150 }, .offset = .{ 0, 0 }, .children = .{
+                .{ .name = "SvBase", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "#FF0000" } },
+                .{ .name = "SvWhite", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "#FFFFFF" } },
+                .{ .name = "SvBlack", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "#FFFFFF" } },
+                .{ .name = "SvMarker", .size = .{ .w = 12, .h = 12 }, .sprite = .{ .tex = "icons.png", .region = .{ 64, 16, 16, 16 }, .tint = "#FFFFFF" } },
+            } },
+            .{ .name = "Hue", .size = .{ .w = 220, .h = 14 }, .offset = .{ 0, 158 }, .children = .{
+                .{ .name = "HueBar", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "#FFFFFF" } },
+                .{ .name = "HueMarker", .size = .{ .w = 4, .h = 18 }, .offset = .{ 0, -2 }, .sprite = .{ .tex = "white.png", .tint = "#FFFFFF" } },
+            } },
+            .{ .name = "Alpha", .size = .{ .w = 220, .h = 14 }, .offset = .{ 0, 178 }, .children = .{
+                .{ .name = "AlphaBack", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "#5A5F6D" } },
+                .{ .name = "AlphaBar", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "#FFFFFF" } },
+                .{ .name = "AlphaMarker", .size = .{ .w = 4, .h = 18 }, .offset = .{ 0, -2 }, .sprite = .{ .tex = "white.png", .tint = "#FFFFFF" } },
+            } },
+            .{ .name = "OldFrame", .size = .{ .w = 52, .h = 26 }, .offset = .{ 0, 200 }, .sprite = .{ .tex = "white.png", .tint = "#0E0F12" } },
+            .{ .name = "Old", .size = .{ .w = 50, .h = 24 }, .offset = .{ 1, 201 }, .sprite = .{ .tex = "white.png", .tint = "#FFFFFF" } },
+            .{ .name = "NewFrame", .size = .{ .w = 52, .h = 26 }, .offset = .{ 52, 200 }, .sprite = .{ .tex = "white.png", .tint = "#0E0F12" } },
+            .{ .name = "New", .size = .{ .w = 50, .h = 24 }, .offset = .{ 53, 201 }, .sprite = .{ .tex = "white.png", .tint = "#FFFFFF" } },
+            .{ .name = "Hex", .instance = "EkField", .overrides = .{ .x = 116, .y = 201, .w = 104, .@"Placeholder.text" = "#RRGGBB" } },
+            .{ .name = "RLabel", .size = .{ .w = 10, .h = 22 }, .offset = .{ 0, 232 }, .text = .{ .style = "ui", .str = "R", .halign = .start, .valign = .center, .wrap = .none, .tint = "#8C92A1" } },
+            .{ .name = "R", .instance = "EkNumField", .overrides = .{ .x = 11, .y = 232, .w = 42 } },
+            .{ .name = "GLabel", .size = .{ .w = 10, .h = 22 }, .offset = .{ 55, 232 }, .text = .{ .style = "ui", .str = "G", .halign = .start, .valign = .center, .wrap = .none, .tint = "#8C92A1" } },
+            .{ .name = "G", .instance = "EkNumField", .overrides = .{ .x = 66, .y = 232, .w = 42 } },
+            .{ .name = "BLabel", .size = .{ .w = 10, .h = 22 }, .offset = .{ 110, 232 }, .text = .{ .style = "ui", .str = "B", .halign = .start, .valign = .center, .wrap = .none, .tint = "#8C92A1" } },
+            .{ .name = "B", .instance = "EkNumField", .overrides = .{ .x = 121, .y = 232, .w = 42 } },
+            .{ .name = "ALabel", .size = .{ .w = 10, .h = 22 }, .offset = .{ 165, 232 }, .text = .{ .style = "ui", .str = "A", .halign = .start, .valign = .center, .wrap = .none, .tint = "#8C92A1" } },
+            .{ .name = "A", .instance = "EkNumField", .overrides = .{ .x = 176, .y = 232, .w = 42 } },
+            .{ .name = "Palette", .size = .{ .w = 220, .h = 20 }, .offset = .{ 0, 264 }, .layout = .{ .row = .{ .gap = 5 } }, .children = .{
+                .{ .name = "p1", .instance = "EkSwatch" },
+                .{ .name = "p2", .instance = "EkSwatch" },
+                .{ .name = "p3", .instance = "EkSwatch" },
+                .{ .name = "p4", .instance = "EkSwatch" },
+                .{ .name = "p5", .instance = "EkSwatch" },
+                .{ .name = "p6", .instance = "EkSwatch" },
+                .{ .name = "p7", .instance = "EkSwatch" },
+                .{ .name = "p8", .instance = "EkSwatch" },
+            } },
+        },
+    },
+    .behaviors = .{"color_picker"},
+}

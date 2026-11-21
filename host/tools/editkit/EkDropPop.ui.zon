@@ -1,0 +1,11 @@
+.{
+    .kind = .component,
+    .name = "EkDropPop",
+    .root = .{
+        .name = "EkDropPop",
+        .size = .{ .w = 140, .h = 104 },
+        .children = .{
+            .{ .name = "List", .instance = "EkListBox", .overrides = .{ .w = 140, .h = 104 } },
+        },
+    },
+}

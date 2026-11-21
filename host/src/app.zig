@@ -23,6 +23,9 @@ pub const Config = struct {
     /// Deliver `Event.hover`, `Event.hover_leave` and `Event.wheel`. Off by default: a game that does not ask sees
     /// no mouse motion without a button, and mouse wheel and window-leave stay raw `Event.sdl`.
     hover_and_wheel: bool = false,
+    /// Deliver `Event.secondary_down` for the right mouse button (a context menu). Off by default: the right button is
+    /// dropped, as before.
+    secondary_button: bool = false,
     input_policy: input.Config = .{
         .max_tap_distance = 12,
         .max_tap_time = 0.35,
@@ -235,6 +238,9 @@ pub const Event = union(enum) {
     hover_leave,
     /// Only with `Config.hover_and_wheel`.
     wheel: Wheel,
+    /// The right mouse button went down at this point, in drawable pixels (touch and the other buttons never raise it).
+    /// Only with `Config.secondary_button`.
+    secondary_down: input.Vec2,
     sdl: *const sdl.SDL_Event,
 };
 
@@ -264,6 +270,8 @@ pub const Context = struct {
     agent_active: bool = false,
     /// `Config.hover_and_wheel`.
     hover_and_wheel: bool = false,
+    /// `Config.secondary_button`.
+    secondary_button: bool = false,
     /// System cursors made by `setCursor`, freed at shutdown.
     cursors: [std.enums.values(Cursor).len]?*sdl.SDL_Cursor = @splat(null),
 
@@ -552,6 +560,7 @@ pub fn Callbacks(comptime Game: type) type {
                     .agent_seed = control.seed,
                     .agent_active = control.on,
                     .hover_and_wheel = config.hover_and_wheel,
+                    .secondary_button = config.secondary_button,
                 },
                 .clock = .{ .hz = config.hz, .max_catch_up = config.max_catch_up },
                 .deferred = .{ .mutex = mutex },
@@ -830,7 +839,13 @@ pub fn Callbacks(comptime Game: type) type {
                     .length = e.edit.length,
                 } }),
                 sdl.SDL_EVENT_MOUSE_BUTTON_DOWN, sdl.SDL_EVENT_MOUSE_BUTTON_UP => {
-                    if (e.button.button != sdl.SDL_BUTTON_LEFT or e.button.which == sdl.SDL_TOUCH_MOUSEID) return;
+                    if (e.button.which == sdl.SDL_TOUCH_MOUSEID) return;
+                    if (e.button.button == sdl.SDL_BUTTON_RIGHT) {
+                        if (ctx.secondary_button and e.type == sdl.SDL_EVENT_MOUSE_BUTTON_DOWN)
+                            try state.game.event(ctx, .{ .secondary_down = mousePosition(ctx.metrics, e.button.x, e.button.y) });
+                        return;
+                    }
+                    if (e.button.button != sdl.SDL_BUTTON_LEFT) return;
                     try pointerEvent(state, .{ .mouse = e.button.which }, if (e.type == sdl.SDL_EVENT_MOUSE_BUTTON_DOWN) .down else .up, mousePosition(ctx.metrics, e.button.x, e.button.y), e.button.timestamp);
                 },
                 sdl.SDL_EVENT_MOUSE_MOTION => {
@@ -1366,6 +1381,47 @@ test "hover, leave and wheel are delivered only when asked for, and the wheel pa
     _ = C.event(&rig.state, &up);
     _ = C.event(&rig.state, &motion);
     try std.testing.expectEqualSlices(Fake.Tag, &.{ .pointer_down, .pointer_move, .pointer_up, .hover }, Fake.log[0..Fake.len]);
+}
+
+test "the right button is delivered only when asked for, and never as a pointer" {
+    const Fake = struct {
+        const Tag = std.meta.Tag(Event);
+        var log: [8]Tag = undefined;
+        var len: usize = 0;
+        var at: input.Vec2 = undefined;
+        pub fn event(_: *@This(), _: *Context, payload: Event) !void {
+            log[len] = payload;
+            len += 1;
+            if (payload == .secondary_down) at = payload.secondary_down;
+        }
+        pub fn tick(_: *@This(), _: *Context, _: f32) !void {}
+        pub fn frame(_: *@This(), _: *Context, _: f32) !void {}
+    };
+    var rig: AgentRig(Fake) = undefined;
+    try rig.init(agent_test_policy);
+    defer rig.deinit();
+    const C = AgentRig(Fake).C;
+    var down: sdl.SDL_Event = .{ .button = .{ .type = sdl.SDL_EVENT_MOUSE_BUTTON_DOWN, .which = 1, .button = sdl.SDL_BUTTON_RIGHT, .x = 10, .y = 20 } };
+    var up = down;
+    up.button.type = sdl.SDL_EVENT_MOUSE_BUTTON_UP;
+    Fake.len = 0;
+    _ = C.event(&rig.state, &down);
+    _ = C.event(&rig.state, &up);
+    try std.testing.expectEqual(0, Fake.len);
+    rig.state.ctx.secondary_button = true;
+    _ = C.event(&rig.state, &down);
+    _ = C.event(&rig.state, &up);
+    try std.testing.expectEqualSlices(Fake.Tag, &.{.secondary_down}, Fake.log[0..Fake.len]);
+    try std.testing.expectEqual(mousePosition(rig.state.ctx.metrics, 10, 20), Fake.at);
+    // the touch pseudo mouse and the middle button stay dropped
+    Fake.len = 0;
+    var touch = down;
+    touch.button.which = sdl.SDL_TOUCH_MOUSEID;
+    var middle = down;
+    middle.button.button = sdl.SDL_BUTTON_MIDDLE;
+    _ = C.event(&rig.state, &touch);
+    _ = C.event(&rig.state, &middle);
+    try std.testing.expectEqual(0, Fake.len);
 }
 
 test "system cursors are made lazily, reused and freed" {

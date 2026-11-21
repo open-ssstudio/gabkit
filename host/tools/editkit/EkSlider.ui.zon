@@ -1,0 +1,24 @@
+.{
+    .kind = .component,
+    .name = "EkSlider",
+    .root = .{
+        .name = "EkSlider",
+        .size = .{ .w = 160, .h = 18 },
+        .children = .{
+            .{ .name = "Track", .size = .{ .w = 160, .h = 18 }, .offset = .{ 0, 0 }, .children = .{
+                .{ .name = "Bar", .size = .{ .w = 160, .h = 4 }, .offset = .{ 0, 7 }, .sprite = .{ .tex = "white.png", .tint = "#16171B" } },
+                .{ .name = "Thumb", .size = .{ .w = 10, .h = 16 }, .offset = .{ 0, 1 }, .sprite = .{ .tex = "white.png", .tint = "#9AA0AF" } },
+            } },
+        },
+    },
+    .behaviors = .{"slider"},
+    .states = .{
+        .slider = .{
+            .enabled = .{ .{ "Track/Thumb", .tint, "#9AA0AF" } },
+            .highlighted = .{ .{ "Track/Thumb", .tint, "#FFFFFF" } },
+            .pushed = .{ .{ "Track/Thumb", .tint, "#6AA5F2" } },
+            .disabled = .{ .{ "Track/Thumb", .tint, "#5A5F6D" } },
+            .focused = .{ .{ "Track/Thumb", .tint, "#6AA5F2" } },
+        },
+    },
+}

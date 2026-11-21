@@ -1,0 +1,18 @@
+// The left panel of the editkit demo: a header, a toolbar of icon buttons and a recycled list standing in for the tree view.
+.{
+    .kind = .component,
+    .name = "EkLeft",
+    .root = .{
+        .name = "EkLeft",
+        .size = .{ .w = .fill, .h = .fill },
+        .children = .{
+            .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .offset = .{ 0, 0 }, .sprite = .{ .tex = "white.png", .tint = "#23252C" } },
+            .{ .name = "Header", .instance = "EkPanelHeader", .overrides = .{ .@"Title.text" = "Hierarchy" } },
+            .{ .name = "Add", .instance = "EkIconButton", .overrides = .{ .x = 6, .y = 29, .@"Icon.region" = .{ 64, 0, 16, 16 } } },
+            .{ .name = "Remove", .instance = "EkIconButton", .overrides = .{ .x = 32, .y = 29, .@"Icon.region" = .{ 80, 0, 16, 16 } } },
+            .{ .name = "Show", .instance = "EkIconButton", .overrides = .{ .x = 58, .y = 29, .@"Icon.region" = .{ 32, 0, 16, 16 } } },
+            .{ .name = "Lock", .instance = "EkIconButton", .overrides = .{ .x = 84, .y = 29, .@"Icon.region" = .{ 48, 0, 16, 16 } } },
+            .{ .name = "Tree", .instance = "EkListBox", .overrides = .{ .x = 6, .y = 56, .w = .{ .parent = -12 }, .h = .{ .parent = -62 } } },
+        },
+    },
+}

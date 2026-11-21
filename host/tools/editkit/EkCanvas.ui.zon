@@ -1,0 +1,17 @@
+// The centre of the editkit demo: a placeholder for the editor canvas.
+.{
+    .kind = .component,
+    .name = "EkCanvas",
+    .root = .{
+        .name = "EkCanvas",
+        .size = .{ .w = .fill, .h = .fill },
+        .children = .{
+            .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .offset = .{ 0, 0 }, .sprite = .{ .tex = "white.png", .tint = "#16171B" } },
+            .{ .name = "Stage", .size = .{ .w = 480, .h = 270 }, .offset = .{ 0, 0 }, .anchor = .center, .pivot = .{ 0.5, 0.5 }, .sprite = .{ .tex = "white.png", .tint = "#2B2F38" } },
+            .{ .name = "StageEdge", .size = .{ .w = 480, .h = 1 }, .offset = .{ 0, 60 }, .anchor = .center, .pivot = .{ 0.5, 0.5 }, .sprite = .{ .tex = "white.png", .tint = "#32353E" } },
+            .{ .name = "Hero", .size = .{ .w = 56, .h = 56 }, .offset = .{ -120, 20 }, .anchor = .center, .pivot = .{ 0.5, 0.5 }, .sprite = .{ .tex = "white.png", .tint = "#3F88EA" } },
+            .{ .name = "Rock", .size = .{ .w = 90, .h = 36 }, .offset = .{ 80, 60 }, .anchor = .center, .pivot = .{ 0.5, 0.5 }, .sprite = .{ .tex = "white.png", .tint = "#6B5B45" } },
+            .{ .name = "Title", .size = .{ .w = 300, .h = 22 }, .anchor = .top_start, .offset = .{ 10, 6 }, .text = .{ .style = "ui", .str = "Scene  (canvas placeholder)", .halign = .start, .valign = .center, .wrap = .none, .tint = "#8C92A1" } },
+        },
+    },
+}

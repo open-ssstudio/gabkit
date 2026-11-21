@@ -1,0 +1,26 @@
+// Drives host/tools/editkit-demo.zig through the agent path: a menu opened and chosen by taps, the keyboard (F10, Down, Enter), a
+// divider dragged and a palette swatch tapped. The right button (context menu) has no script step; --check covers it.
+// Run: cd host && zig build test-editkit-agent
+.{
+    .steps = .{
+        .{ .tap = .{ .path = "MenuBar/item1" } },
+        .{ .expect = .{ .visible = "Menu0" } },
+        .{ .tap = .{ .path = "Menu0/r1" } },
+        .{ .expect = .{ .text = .{ .path = "Status", .equals = "menu: new" } } },
+        .{ .tap = .{ .path = "MenuBar/item3" } },
+        .{ .tap = .{ .path = "Menu0/r2" } },
+        .{ .expect = .{ .text = .{ .path = "Status", .equals = "menu: rulers (off)" } } },
+        // F10, Down opens the focused menu, Down again moves to Open, Enter chooses it.
+        .{ .key_raw = .{ .code = 1073741891 } },
+        .{ .key_raw = .{ .code = 1073741905 } },
+        .{ .key_raw = .{ .code = 1073741905 } },
+        .{ .key_raw = .{ .code = 13 } },
+        .{ .expect = .{ .text = .{ .path = "Status", .equals = "menu: open" } } },
+        .{ .drag = .{ .from = .{ .path = "Main/Divider" }, .to = .{ .x = 342.5, .y = 300 }, .frames = 6 } },
+        .{ .expect = .{ .text = .{ .path = "Status", .equals = "Main: first pane 340 px" } } },
+        .{ .tap = .{ .path = "Main/Second/Rest/Second/Right/Colour/Palette/p2" } },
+        .{ .expect = .{ .text = .{ .path = "Status", .equals = "colour #D9534F" } } },
+        .{ .shot = "editkit-agent.png" },
+        .quit,
+    },
+}

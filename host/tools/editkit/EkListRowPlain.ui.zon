@@ -1,0 +1,19 @@
+.{
+    .kind = .component,
+    .name = "EkListRowPlain",
+    .root = .{
+        .name = "EkListRowPlain",
+        .size = .{ .w = .{ .percent = 100 }, .h = 20 },
+        .children = .{
+            .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .offset = .{ 0, 0 }, .sprite = .{ .tex = "white.png", .tint = "#16171B" } },
+            .{ .name = "Label", .size = .{ .w = .{ .parent = -12 }, .h = .{ .percent = 100 } }, .offset = .{ 8, 0 }, .text = .{ .style = "ui", .str = "", .halign = .start, .valign = .center, .wrap = .none, .tint = "#D6D9E0" } },
+        },
+    },
+    .states = .{
+        .list_row = .{
+            .normal = .{ .{ "Bg", .tint, "#16171B" }, .{ "Label", .tint, "#D6D9E0" } },
+            .highlighted = .{ .{ "Bg", .tint, "#2D3039" }, .{ "Label", .tint, "#D6D9E0" } },
+            .selected = .{ .{ "Bg", .tint, "#2D5A9C" }, .{ "Label", .tint, "#FFFFFF" } },
+        },
+    },
+}

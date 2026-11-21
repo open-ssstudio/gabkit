@@ -1,0 +1,14 @@
+.{
+    .kind = .component,
+    .name = "EkPanelHeader",
+    .root = .{
+        .name = "EkPanelHeader",
+        .size = .{ .w = .{ .percent = 100 }, .h = 24 },
+        .children = .{
+            .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .offset = .{ 0, 0 }, .sprite = .{ .tex = "white.png", .tint = "#2A2D35" } },
+            .{ .name = "Line", .size = .{ .w = .{ .percent = 100 }, .h = 1 }, .offset = .{ 0, 23 }, .sprite = .{ .tex = "white.png", .tint = "#0E0F12" } },
+            .{ .name = "Title", .size = .{ .w = .{ .parent = -40 }, .h = .{ .percent = 100 } }, .offset = .{ 8, 0 }, .text = .{ .style = "ui", .str = "Panel", .halign = .start, .valign = .center, .wrap = .none, .tint = "#D6D9E0" } },
+            .{ .name = "More", .size = .{ .w = 16, .h = 16 }, .anchor = .top_end, .offset = .{ -6, 4 }, .sprite = .{ .tex = "icons.png", .region = .{ 112, 16, 16, 16 }, .tint = "#8C92A1" } },
+        },
+    },
+}
