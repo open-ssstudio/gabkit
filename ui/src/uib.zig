@@ -1,4 +1,4 @@
-//! Little-endian GKUI v4 and v5. See docs/formats/ui-bin.md.
+//! Little-endian GKUI v4 to v7. See docs/formats/ui-bin.md.
 const std = @import("std");
 const schema = @import("schema.zig");
 const Hash = @import("gk_hash").XxHash3;
@@ -6,11 +6,14 @@ const Allocator = std.mem.Allocator;
 
 pub const magic = "GKUI";
 const scaler_version: u16 = 5;
+const dynamic_version: u16 = 6;
+const transition_version: u16 = 7;
 /// Latest supported version. wireVersion chooses the lowest version that can represent the model.
-pub const version: u16 = 6;
+pub const version: u16 = transition_version;
 const letterbox_version: u16 = 4;
 const letterbox_schema_id: u64 = 0xfd3b53c3ff3fc2ff;
 const text = @import("gk_ui_text_api");
+const motion = @import("gk_motion");
 const rich_wire = text.rich_wire;
 const header_size = 32;
 
@@ -195,7 +198,8 @@ const DecodedSize = struct {
 };
 
 fn fieldVersion(comptime T: type, comptime name: []const u8) u16 {
-    if (T == schema.Node and std.mem.eql(u8, name, "dynamic")) return 6;
+    if ((T == schema.State or T == schema.Category) and std.mem.eql(u8, name, "transition")) return transition_version;
+    if (T == schema.Node and std.mem.eql(u8, name, "dynamic")) return dynamic_version;
     if ((T == Document and std.mem.eql(u8, name, "scaler")) or
         (T == schema.Node and std.mem.eql(u8, name, "ignore_safe_area"))) return scaler_version;
     return 1;
@@ -210,6 +214,8 @@ fn signature(comptime T: type, comptime wire_version: u16) []const u8 {
     if (T == schema.String.BakedRich) return "{key:?string;wire:blob;}";
 
     if (T == []const u8) return "string;";
+    // The ease tag list grows with gk_motion. A blob stores the numeric value and the reader checks it is named.
+    if (T == motion.Ease) return "u8;";
     return switch (@typeInfo(T)) {
         .void => "void;",
         .int => @typeName(T) ++ ";",
@@ -251,7 +257,17 @@ fn schemaId(comptime wire_version: u16) u64 {
 }
 
 const schema_id = schemaId(version);
+const dynamic_schema_id: u64 = 0xa918da2db9bfb51a;
+const transition_schema_id: u64 = 0xcf3a0152aa676314;
+comptime {
+    if (schemaId(transition_version) != transition_schema_id)
+        @compileError("GKUI v7 schema changed");
+}
 const scaler_schema_id: u64 = 0xf786e9c9109ba708;
+comptime {
+    if (schemaId(dynamic_version) != dynamic_schema_id)
+        @compileError("GKUI v6 schema changed");
+}
 comptime {
     if (schemaId(scaler_version) != scaler_schema_id)
         @compileError("GKUI v5 schema changed");
@@ -290,7 +306,11 @@ fn minimumSize(comptime T: type, comptime wire_version: u16) comptime_int {
 }
 
 fn wireVersion(model: Model) u16 {
-    for (model.nodes) |node| if (node.local.dynamic.enabled()) return version;
+    for (model.documents) |doc| for (doc.states) |category| {
+        if (category.transition != null) return version;
+        for (category.states) |state| if (state.transition != null) return version;
+    };
+    for (model.nodes) |node| if (node.local.dynamic.enabled()) return dynamic_version;
     for (model.documents) |doc| {
         if (doc.scaler != .letterbox) return scaler_version;
         for (doc.exposes) |exposure| if (exposure.prop == .ignore_safe_area) return scaler_version;
@@ -332,6 +352,7 @@ pub fn write(gpa: Allocator, model: Model) Encoder.Error![]align(8) u8 {
     put(u64, bytes, 24, switch (wire_version) {
         letterbox_version => letterbox_schema_id,
         scaler_version => scaler_schema_id,
+        dynamic_version => dynamic_schema_id,
         else => schema_id,
     });
     @memcpy(bytes[header_size..pool_off], w.bytes.items);
@@ -489,6 +510,7 @@ const Decoder = struct {
                     3 => comptime minimumSize(info.child, 3),
                     4 => comptime minimumSize(info.child, 4),
                     5 => comptime minimumSize(info.child, scaler_version),
+                    6 => comptime minimumSize(info.child, dynamic_version),
                     else => comptime minimumSize(info.child, version),
                 };
                 if (n > (r.records.len - r.pos) / minimum) return error.BadUiBinary;
@@ -578,6 +600,7 @@ fn decode(gpa: Allocator, arena: Allocator, bytes: []const u8, owned: ?*WireOwne
         3 => 0xe220aee60a552ff2,
         letterbox_version => letterbox_schema_id,
         scaler_version => scaler_schema_id,
+        dynamic_version => dynamic_schema_id,
         version => schema_id,
         else => return error.BadUiBinary,
     };
@@ -682,9 +705,11 @@ fn validateDocument(arena: Allocator, d: Document, textures: StringMap(Texture),
         if (schema.eql(category.name, "none") or
             (try names.getOrPut(arena, category.name.ptr)).found_existing) return error.BadUiBinary;
         states.clearRetainingCapacity();
+        if (category.transition) |t| if (!t.valid()) return error.BadUiBinary;
         for (category.states) |state| {
             if (state.name.len == 0 or (try states.getOrPut(arena, state.name.ptr)).found_existing)
                 return error.BadUiBinary;
+            if (state.transition) |t| if (!t.valid()) return error.BadUiBinary;
             try validatePatches(state.set, textures, strings);
             for (state.reset) |reset| {
                 if (reset.prop == .state or !validAddress(reset.node, reset.prop, "", strings)) return error.BadUiBinary;

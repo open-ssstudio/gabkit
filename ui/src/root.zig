@@ -17,6 +17,8 @@ test {
     _ = zon;
     _ = uib;
     _ = bake;
+    _ = @import("transition.zig");
+    _ = @import("transition_test.zig");
     _ = @import("runtime_test.zig");
 }
 

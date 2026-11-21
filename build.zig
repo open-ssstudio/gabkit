@@ -21,7 +21,8 @@ const mods = [_]Mod{
     .{ .name = "gk_save", .path = "src/save/root.zig", .deps = &.{ "gk_foundation", "gk_hash", "gk_collections", "gk_io" } },
     .{ .name = "gk_flow", .path = "src/flow/root.zig", .deps = &.{ "gk_foundation", "gk_hash", "gk_collections", "gk_rng" } },
     .{ .name = "gk_sequencing", .path = "src/sequencing/root.zig", .deps = &.{ "gk_foundation", "gk_hash", "gk_collections" } },
-    .{ .name = "gk_ui_policy", .path = "src/ui_policy/root.zig", .deps = &.{ "gk_foundation", "gk_collections", "gk_rng" } },
+    .{ .name = "gk_motion", .path = "src/motion/root.zig", .deps = &.{} },
+    .{ .name = "gk_ui_policy", .path = "src/ui_policy/root.zig", .deps = &.{ "gk_foundation", "gk_collections", "gk_rng", "gk_motion" } },
 };
 
 fn indexOf(name: []const u8) usize {

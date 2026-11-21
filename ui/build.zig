@@ -8,7 +8,10 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{.{ .name = "gk_hash", .module = gabkit.module("gk_hash") }},
+        .imports = &.{
+            .{ .name = "gk_hash", .module = gabkit.module("gk_hash") },
+            .{ .name = "gk_motion", .module = gabkit.module("gk_motion") },
+        },
     });
     const renderer_enabled = b.option(bool, "renderer", "Build the raylib backend, ui-shot and the text demo") orelse b.isRoot();
     const text_engine = addText(b, target, optimize, ui, renderer_enabled);
@@ -55,7 +58,10 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = .ReleaseFast,
-        .imports = &.{.{ .name = "gk_hash", .module = fast_gabkit.module("gk_hash") }},
+        .imports = &.{
+            .{ .name = "gk_hash", .module = fast_gabkit.module("gk_hash") },
+            .{ .name = "gk_motion", .module = fast_gabkit.module("gk_motion") },
+        },
     });
     fast_ui.addImport("gk_ui_text_api", b.modules.get("gk_ui_text_api").?);
     if (b.modules.get("gk_ui_text")) |shaped| {
@@ -134,6 +140,7 @@ pub fn addUiBake(b: *std.Build, dep: *std.Build.Dependency, options: UiBakeOptio
         .optimize = .debug,
         .imports = &.{
             .{ .name = "gk_hash", .module = gabkit.module("gk_hash") },
+            .{ .name = "gk_motion", .module = gabkit.module("gk_motion") },
             .{ .name = "gk_ui_text_api", .module = dep.module("gk_ui_text_api") },
         },
     });

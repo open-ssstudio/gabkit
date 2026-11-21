@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const text_api = @import("gk_ui_text_api");
+const motion = @import("gk_motion");
 
 pub const Kind = enum {
     /// A named reusable template.
@@ -342,6 +343,23 @@ pub const StateReset = struct {
     prop: Property,
 };
 
+/// Tween between the on-screen values and a selected state's values. Zero duration and delay mean instant.
+pub const Transition = struct {
+    duration_ms: f32 = 0,
+    /// Any named easing except `unset` and `custom_curve`.
+    ease: motion.Ease = .linear,
+    delay_ms: f32 = 0,
+
+    pub fn valid(t: Transition) bool {
+        return nonnegative(t.duration_ms) and nonnegative(t.delay_ms) and
+            t.ease != .unset and t.ease != .custom_curve and std.enums.tagName(motion.Ease, t.ease) != null;
+    }
+
+    pub fn instant(t: Transition) bool {
+        return t.duration_ms == 0 and t.delay_ms == 0;
+    }
+};
+
 pub const State = struct {
     /// State name within its category.
     name: []const u8,
@@ -349,6 +367,8 @@ pub const State = struct {
     set: []const Patch = &.{},
     /// Baked assignments that restore the instantiated base value. Omitted from ZON.
     reset: []const StateReset = &.{},
+    /// Replaces the category's transition when this state is entered. Baked from `Document.transitions`.
+    transition: ?Transition = null,
 };
 
 pub const Category = struct {
@@ -356,6 +376,21 @@ pub const Category = struct {
     name: []const u8,
     /// Selectable states ordered as authored.
     states: []const State = &.{},
+    /// Default transition for entering any state of this category. Baked from `Document.transitions`.
+    transition: ?Transition = null,
+};
+
+/// Source form of a category's transitions, keyed by category name in `.transitions`.
+pub const CategoryTransition = struct {
+    /// Empty names the uncategorized group. Taken from the map key, not a field.
+    category: []const u8 = "",
+    default: Transition = .{},
+    states: []const StateTransition = &.{},
+};
+
+pub const StateTransition = struct {
+    name: []const u8,
+    transition: Transition,
 };
 
 pub const DynamicPaint = struct {
@@ -493,6 +528,8 @@ pub const Document = struct {
     exposes: []const Exposure = &.{},
     /// Grouped named assignments.
     states: []const Category = &.{},
+    /// Source-only transitions per category. The baker moves them onto `states`.
+    transitions: []const CategoryTransition = &.{},
     /// Behavior names to bind on instantiation.
     behaviors: []const []const u8 = &.{},
 };

@@ -324,7 +324,9 @@ const Reader = struct {
             const name = try r.key(token, path);
             const field = try r.fieldPath(path, name);
             inline for (info.field_names, info.field_types, 0..) |key_name, Field, i| {
-                if ((T != schema.Node or comptime !eql(key_name, "authored_defaults")) and eql(name, key_name)) {
+                if ((T != schema.Node or comptime !eql(key_name, "authored_defaults")) and
+                    (T != schema.CategoryTransition or comptime !eql(key_name, "category")) and eql(name, key_name))
+                {
                     if (seen[i]) return r.fail(token, field, "duplicate field");
                     seen[i] = true;
                     try r.mark(token, field);
@@ -332,6 +334,10 @@ const Reader = struct {
                         try r.exposures(child, field)
                     else if (T == schema.Document and comptime eql(key_name, "states"))
                         try r.categories(child, field)
+                    else if (T == schema.Document and comptime eql(key_name, "transitions"))
+                        try r.transitions(child, field)
+                    else if (T == schema.CategoryTransition and comptime eql(key_name, "states"))
+                        try r.stateTransitions(child, field)
                     else if (T == schema.Node and comptime eql(key_name, "state"))
                         try r.selections(child, field)
                     else if (T == schema.Node and comptime eql(key_name, "overrides"))
@@ -492,6 +498,42 @@ const Reader = struct {
         return out;
     }
 
+    fn transitions(r: Reader, node: NodeIndex, path: []const u8) ParseError![]const schema.CategoryTransition {
+        var buffer: [2]NodeIndex = undefined;
+        const entries = try r.fields(node, path, &buffer);
+        const out = try r.diag.arena.alloc(schema.CategoryTransition, entries.len);
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        defer seen.deinit(r.gpa);
+        for (entries, out) |child, *entry| {
+            const token = r.ast.firstToken(child) - 2;
+            const name = try r.key(token, path);
+            const field = try mapField(r.diag.arena, path, name);
+            if (name.len == 0) return r.fail(token, field, "use .none for uncategorized states");
+            try r.unique(&seen, token, name, field);
+            try r.mark(token, field);
+            entry.* = try r.record(schema.CategoryTransition, child, field);
+            entry.category = if (eql(name, "none")) "" else name;
+        }
+        return out;
+    }
+
+    fn stateTransitions(r: Reader, node: NodeIndex, path: []const u8) ParseError![]const schema.StateTransition {
+        var buffer: [2]NodeIndex = undefined;
+        const entries = try r.fields(node, path, &buffer);
+        const out = try r.diag.arena.alloc(schema.StateTransition, entries.len);
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        defer seen.deinit(r.gpa);
+        for (entries, out) |child, *entry| {
+            const token = r.ast.firstToken(child) - 2;
+            const name = try r.key(token, path);
+            const field = try mapField(r.diag.arena, path, name);
+            try r.unique(&seen, token, name, field);
+            try r.mark(token, field);
+            entry.* = .{ .name = name, .transition = try r.record(schema.Transition, child, field) };
+        }
+        return out;
+    }
+
     fn states(r: Reader, node: NodeIndex, path: []const u8) ParseError![]const schema.State {
         var buffer: [2]NodeIndex = undefined;
         const entries = try r.fields(node, path, &buffer);
@@ -596,6 +638,8 @@ const SourceWriter = struct {
                             try w.exposures(payload);
                         } else if (T == schema.Document and comptime eql(name, "states")) {
                             try w.categories(payload);
+                        } else if (T == schema.Document and comptime eql(name, "transitions")) {
+                            try w.transitions(payload);
                         } else if (T == schema.Node and comptime eql(name, "overrides")) {
                             try w.overrides(payload);
                         } else try w.valueWithFields(payload, authored.paths);
@@ -628,6 +672,10 @@ const SourceWriter = struct {
                     try object.end();
                 },
             },
+            .@"enum" => |info| if (info.mode == .exhaustive)
+                try w.zon.value(v, .{})
+            else
+                try w.zon.ident(std.enums.tagName(T, v) orelse return error.InvalidSourceModel),
             .float => try w.zon.value(if (v == 0) @as(T, 0) else v, .{}),
             else => try w.zon.value(v, .{}),
         }
@@ -700,6 +748,36 @@ const SourceWriter = struct {
             try states_out.end();
         }
         try categories_out.end();
+    }
+
+    fn transitions(w: *SourceWriter, entries: []const schema.CategoryTransition) WriteError!void {
+        var object = try w.zon.beginStruct(.{});
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        defer seen.deinit(w.gpa);
+        for (entries) |entry| {
+            try w.unique(&seen, entry.category);
+            if (eql(entry.category, "none")) return error.InvalidSourceModel;
+            try object.fieldPrefix(if (entry.category.len == 0) "none" else entry.category);
+            var category = try w.zon.beginStruct(.{});
+            if (!schema.equal(entry.default, schema.Transition{})) {
+                try category.fieldPrefix("default");
+                try w.value(entry.default);
+            }
+            if (entry.states.len != 0) {
+                try category.fieldPrefix("states");
+                var states_out = try w.zon.beginStruct(.{});
+                var names: std.StringHashMapUnmanaged(void) = .empty;
+                defer names.deinit(w.gpa);
+                for (entry.states) |state| {
+                    try w.unique(&names, state.name);
+                    try states_out.fieldPrefix(state.name);
+                    try w.value(state.transition);
+                }
+                try states_out.end();
+            }
+            try category.end();
+        }
+        try object.end();
     }
 
     fn statePatch(w: *SourceWriter, list: *Serializer.Tuple, entry: schema.Patch) WriteError!void {

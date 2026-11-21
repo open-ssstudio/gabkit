@@ -92,8 +92,8 @@ vendor or fork GabKit code into a game.
   translated strings are validated against the source string's tags at bake and localization import.
 - **Text input** is `gk_ui_controls.TextInput` (editing model, IME preedit, caret blink, password mask) bound to authored
   text, caret and highlight nodes; the host forwards key, text and editing events and places the IME with `caretRect`.
-- Motion: state transitions come from GabKit UI states; game motion drives the paint transform from `ui_policy.tween`.
-  Never build on Gum's `InterpolateBetween`, Tweener or `.ganx`.
+- Motion: declare `.transitions` per state category in `.ui.zon` and call `Screen.step(dt_seconds)` each tick; game motion
+  drives the paint transform from `ui_policy.tween`. Never build on Gum's `InterpolateBetween`, Tweener or `.ganx`.
 
 ## Verify in the game
 

@@ -143,6 +143,7 @@ pub fn buildWithRichNames(gpa: Allocator, diag: *zon.Diagnostics, io: Io, projec
             }
             category.states = states;
         }
+        try b.transitions(loc, doc.transitions, categories);
         out.* = .{
             .name = doc.name,
             .kind = doc.kind,
@@ -283,6 +284,52 @@ const Baker = struct {
                 break;
             };
         }
+    }
+
+    /// Moves the source transitions onto the matching categories and states.
+    fn transitions(b: *Baker, loc: Location, entries: []const schema.CategoryTransition, categories: []schema.Category) !void {
+        for (entries, 0..) |entry, i| {
+            const group = try zon.mapField(b.a, ".transitions", categoryKey(entry.category));
+            if (!validString(entry.category, true) or eql(entry.category, "none")) {
+                try b.problem(loc, group, "invalid category name", .{});
+                continue;
+            }
+            for (entries[0..i]) |prev| if (eql(prev.category, entry.category)) {
+                try b.problem(loc, group, "duplicate category '{s}'", .{categoryKey(entry.category)});
+                break;
+            };
+            const category = for (categories) |*c| {
+                if (eql(c.name, entry.category)) break c;
+            } else {
+                try b.problem(loc, group, "no state category '{s}'", .{categoryKey(entry.category)});
+                continue;
+            };
+            const default_field = try zon.mapField(b.a, group, "default");
+            if (try b.transition(loc, default_field, entry.default) and !entry.default.instant()) category.transition = entry.default;
+            const group_states = try zon.mapField(b.a, group, "states");
+            const states = try b.a.dupe(schema.State, category.states);
+            category.states = states;
+            for (entry.states, 0..) |declared, j| {
+                const field = try zon.mapField(b.a, group_states, declared.name);
+                for (entry.states[0..j]) |prev| if (eql(prev.name, declared.name)) {
+                    try b.problem(loc, field, "duplicate state '{s}'", .{declared.name});
+                    break;
+                };
+                const state = for (states) |*s| {
+                    if (eql(s.name, declared.name)) break s;
+                } else {
+                    try b.problem(loc, field, "no state '{s}' in category '{s}'", .{ declared.name, categoryKey(entry.category) });
+                    continue;
+                };
+                if (try b.transition(loc, field, declared.transition)) state.transition = declared.transition;
+            }
+        }
+    }
+
+    fn transition(b: *Baker, loc: Location, field: []const u8, t: schema.Transition) !bool {
+        if (t.valid()) return true;
+        try b.problem(loc, field, "expected finite non-negative duration_ms and delay_ms and a named ease other than unset and custom_curve", .{});
+        return false;
     }
 
     fn reference(b: *Baker, loc: Location, field: []const u8, name: ?[]const u8) !?u32 {
