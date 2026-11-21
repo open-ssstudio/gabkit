@@ -54,7 +54,12 @@ pub const Step = union(enum) {
     quit,
 };
 
+/// The only script version this host reads; see docs/formats/agent-script.md.
+pub const version = 1;
+
 pub const Script = struct {
+    /// Format version; absent means 1. A higher one is rejected.
+    version: ?u32 = null,
     /// Exposed as `ctx.agent_seed`; `--gk-seed` overrides it.
     seed: ?u64 = null,
     /// The run fails when it has not finished after this many frames, a hang guard.
@@ -65,7 +70,11 @@ pub const Script = struct {
 /// Longest `text` step: it travels as one SDL text event.
 pub const max_text = 1023;
 
+/// `step` is one-based; 0 means the script as a whole.
 pub const Problem = struct { step: usize, message: []const u8 };
+
+/// Seconds above this cannot be a frame count at any `Config.hz` (a u16).
+const max_wait_seconds = 65535;
 
 /// Parses `source`; results live in `arena`. On `error.ParseZon`, `diagnostics` formats with line and column.
 pub fn parse(gpa: std.mem.Allocator, arena: std.mem.Allocator, source: [:0]const u8, diagnostics: *std.zon.parse.Diagnostics) error{ OutOfMemory, ParseZon }!Script {
@@ -74,13 +83,19 @@ pub fn parse(gpa: std.mem.Allocator, arena: std.mem.Allocator, source: [:0]const
 
 /// The first step that cannot run, one-based; `null` when the script is well formed.
 pub fn validate(script: Script) ?Problem {
+    if ((script.version orelse version) != version) return .{ .step = 0, .message = "unsupported script version (this host reads version 1)" };
     for (script.steps, 1..) |step, n| {
         const message: ?[]const u8 = switch (step) {
             .tap => |t| targetProblem(t),
             .long_press => |p| targetProblem(p.target) orelse if (p.frames == 0) "frames must be at least 1" else null,
             .drag => |d| targetProblem(d.from) orelse targetProblem(d.to) orelse if (d.frames == 0) "frames must be at least 1" else null,
             .text => |t| if (t.len > max_text) "text is longer than 1023 bytes" else null,
-            .wait_seconds => |s| if (!std.math.isFinite(s) or s < 0) "seconds must be finite and not negative" else null,
+            .wait_seconds => |s| if (!std.math.isFinite(s) or s < 0 or s > max_wait_seconds) "seconds must be between 0 and 65535" else null,
+            .key => |k| switch (k.key) {
+                // mapKey does not take Alt+letter for a shortcut (AltGr typing), so it would arrive as a raw key.
+                .select_all, .copy, .paste, .cut => if (k.alt) "alt with select_all, copy, paste or cut is not a shortcut" else null,
+                else => null,
+            },
             .wait_until => |w| blk: {
                 const set = @as(u8, @intFromBool(w.visible != null)) + @intFromBool(w.hidden != null) +
                     @intFromBool(w.exists != null) + @intFromBool(w.text_equals != null);
@@ -167,4 +182,29 @@ test "validation names the offending step" {
     try std.testing.expectEqual(@as(usize, 1), validate(.{ .steps = &both }).?.step);
     const none = [_]Step{.{ .tap = .{ .x = 1 } }};
     try std.testing.expect(validate(.{ .steps = &none }) != null);
+}
+
+test "versions, absurd waits and alt shortcuts are rejected" {
+    const parsed_steps = [_]Step{.{ .quit = {} }};
+    try std.testing.expectEqual(@as(?Problem, null), validate(.{ .version = 1, .steps = &parsed_steps }));
+    try std.testing.expectEqual(@as(usize, 0), validate(.{ .version = 2, .steps = &parsed_steps }).?.step);
+    for ([_]f32{ 70000, std.math.inf(f32), std.math.nan(f32), -1 }) |seconds| {
+        const waits = [_]Step{.{ .wait_seconds = seconds }};
+        try std.testing.expectEqual(@as(usize, 1), validate(.{ .steps = &waits }).?.step);
+    }
+    const shortcut = [_]Step{.{ .key = .{ .key = .paste, .alt = true } }};
+    try std.testing.expect(validate(.{ .steps = &shortcut }) != null);
+    const word = [_]Step{.{ .key = .{ .key = .left, .alt = true } }};
+    try std.testing.expectEqual(@as(?Problem, null), validate(.{ .steps = &word }));
+}
+
+test "a script without a version is version 1 and a higher one is rejected" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var diagnostics: std.zon.parse.Diagnostics = undefined;
+    const plain = try parseText(".{ .steps = .{} }", &diagnostics, arena.allocator());
+    try std.testing.expectEqual(@as(?u32, null), plain.version);
+    try std.testing.expectEqual(@as(?Problem, null), validate(plain));
+    const future = try parseText(".{ .version = 2, .steps = .{} }", &diagnostics, arena.allocator());
+    try std.testing.expect(validate(future) != null);
 }

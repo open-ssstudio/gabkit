@@ -37,6 +37,7 @@ pub fn build(b: *std.Build) void {
     agent_smoke.addFileArg(b.path("example/scripts/smoke.zon"));
     agent_smoke.addArgs(&.{ "--gk-headless", "--gk-out", "artifacts/agent-smoke" });
     agent_smoke.setEnvironmentVariable("XDG_DATA_HOME", "artifacts/agent-prefs");
+    agent_smoke.setCwd(b.path("."));
     agent_smoke.has_side_effects = true;
     agent_smoke.stdio = .inherit;
     b.step("agent-smoke", "Drive the example headless with its smoke script; a failed step exits with code 2").dependOn(&agent_smoke.step);
@@ -97,6 +98,7 @@ pub fn build(b: *std.Build) void {
         const agent_tests = b.addRunArtifact(agent_runner);
         agent_tests.addArtifactArg(agent_exe);
         agent_tests.addArgs(&.{ ".", "artifacts/agent-test" });
+        agent_tests.setCwd(b.path("."));
         agent_tests.has_side_effects = true;
         agent_tests.stdio = .inherit;
         b.step("test-agent", "Run the agent example as a child process: exit codes, messages, shot determinism").dependOn(&agent_tests.step);

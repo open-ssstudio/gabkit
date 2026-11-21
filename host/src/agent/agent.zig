@@ -21,6 +21,8 @@ pub const Input = union(enum) {
     pointer_up: Vec2,
     key: format.KeyPress,
     key_raw: format.RawKey,
+    /// The release of a `key` or `key_raw`, sent on the frame after it.
+    key_up: format.RawKey,
     /// Borrowed from the script.
     text: []const u8,
 };
@@ -41,6 +43,8 @@ pub const Agent = struct {
     const Found = struct { screen: *ui.Screen, id: ui.tree.Id };
     const Cond = enum { visible, hidden, exists, text };
 
+    /// Allocates the script, the recording and nothing else; replaced in tests to prove the frame path allocates nothing.
+    gpa: std.mem.Allocator = std.heap.c_allocator,
     /// Per-frame work is needed: a script, a recording or a fixed step.
     on: bool = false,
     seed: ?u64 = null,
@@ -74,6 +78,8 @@ pub const Agent = struct {
     press: Press = undefined,
     inputs: [max_inputs]Input = undefined,
     input_len: u8 = 0,
+    /// The key whose release is due on the next frame.
+    release: ?format.RawKey = null,
     shot_pending: bool = false,
     shot_buf: [1024:0]u8 = undefined,
     shot_len: usize = 0,
@@ -88,10 +94,11 @@ pub const Agent = struct {
         var a: Agent = .{ .hz = hz, .seed = f.seed, .out_dir = f.out, .fixed_hz = f.fixed_hz };
         errdefer a.deinit();
         if (f.script) |path| try a.loadScript(path);
-        if (a.has_script and a.fixed_hz == null) a.fixed_hz = hz;
+        // A recording is in frames, so the game must run on frame time for it to replay the same.
+        if ((a.has_script or f.record != null) and a.fixed_hz == null) a.fixed_hz = hz;
         if (a.fixed_hz) |fixed| a.hz = fixed;
         if (f.record) |path| {
-            a.recorder = record.Recorder.init(std.heap.c_allocator);
+            a.recorder = record.Recorder.init(a.gpa);
             a.record_path = path;
         }
         a.on = a.has_script or a.recorder != null or a.fixed_hz != null;
@@ -105,7 +112,7 @@ pub const Agent = struct {
     }
 
     fn loadScript(a: *Agent, path: []const u8) error{InvalidScript}!void {
-        const gpa = std.heap.c_allocator;
+        const gpa = a.gpa;
         const pathz = gpa.dupeSentinel(u8, path, 0) catch return error.InvalidScript;
         defer gpa.free(pathz);
         var size: usize = 0;
@@ -119,16 +126,19 @@ pub const Agent = struct {
 
     /// Parses and validates `bytes`; on failure prints the line and column (or the step) and returns `error.InvalidScript`.
     pub fn setScript(a: *Agent, name: []const u8, bytes: []const u8) error{InvalidScript}!void {
-        if (a.arena == null) a.arena = .init(std.heap.c_allocator);
+        if (a.arena == null) a.arena = .init(a.gpa);
         const arena = a.arena.?.allocator();
         const source = arena.dupeSentinel(u8, bytes, 0) catch return error.InvalidScript;
         var diagnostics: std.zon.parse.Diagnostics = undefined;
-        const parsed = format.parse(std.heap.c_allocator, arena, source, &diagnostics) catch |failure| {
+        const parsed = format.parse(a.gpa, arena, source, &diagnostics) catch |failure| {
             if (failure == error.ParseZon) std.debug.print("{f}", .{diagnostics.fmt(name)}) else std.debug.print("script {s}: out of memory\n", .{name});
             return error.InvalidScript;
         };
         if (format.validate(parsed)) |problem| {
-            std.debug.print("script {s} step {d}: {s}\n", .{ name, problem.step, problem.message });
+            if (problem.step == 0)
+                std.debug.print("script {s}: {s}\n", .{ name, problem.message })
+            else
+                std.debug.print("script {s} step {d}: {s}\n", .{ name, problem.step, problem.message });
             return error.InvalidScript;
         }
         a.has_script = true;
@@ -139,7 +149,8 @@ pub const Agent = struct {
     }
 
     /// Lets scripts address `screen`'s nodes by path. With a `name`, paths start with `name/`; without one the path is
-    /// relative to the screen root. The screen must stay alive until `removeScreen`.
+    /// relative to the screen root. The screen must stay alive until `removeScreen`. Register screens front to back:
+    /// the first is hit-tested first when checking for cover and naming recorded taps.
     pub fn addScreen(a: *Agent, name: ?[]const u8, screen: *ui.Screen) error{TooManyScreens}!void {
         if (a.screen_count == max_screens) return error.TooManyScreens;
         a.screens[a.screen_count] = .{ .name = name, .screen = screen };
@@ -189,6 +200,10 @@ pub const Agent = struct {
     pub fn pump(a: *Agent) []const Input {
         a.input_len = 0;
         if (!a.has_script or a.status != .running or a.frame < 1) return &.{};
+        if (a.release) |key| {
+            a.emit(.{ .key_up = key });
+            a.release = null;
+        }
         if (a.frame > a.max_frames) {
             a.fail("not finished after {d} frames (max_frames)", .{a.max_frames});
             return &.{};
@@ -231,6 +246,11 @@ pub const Agent = struct {
         std.debug.print("script {s} step {d} ({s}): {s}\n", .{ a.script_name, a.current_index + 1, a.kind, text });
     }
 
+    /// For the host: input that cannot be delivered fails the step that sent it.
+    pub fn failInput(a: *Agent, comptime fmt: []const u8, args: anytype) void {
+        a.fail(fmt, args);
+    }
+
     fn note(a: *Agent, comptime fmt: []const u8, args: anytype) []const u8 {
         return std.fmt.bufPrint(&a.scratch, fmt, args) catch a.scratch[0..];
     }
@@ -239,12 +259,19 @@ pub const Agent = struct {
     fn run(a: *Agent, step: Step) bool {
         switch (step) {
             .wait_frames => |n| return a.wait(n),
-            .wait_seconds => |s| return a.wait(@intFromFloat(@round(s * @as(f32, @floatFromInt(a.hz))))),
+            .wait_seconds => |s| return a.wait(std.math.lossyCast(u32, @round(s * @as(f32, @floatFromInt(a.hz))))),
             .tap => |t| return a.pressStep(t, t, 1, false),
             .long_press => |p| return a.pressStep(p.target, p.target, p.frames, false),
             .drag => |d| return a.pressStep(d.from, d.to, d.frames, true),
-            .key => |k| a.emit(.{ .key = k }),
-            .key_raw => |k| a.emit(.{ .key_raw = k }),
+            .key => |k| {
+                a.emit(.{ .key = k });
+                const sdl_key = host.app.keyToSdl(k.key, k.shift, k.ctrl, k.alt);
+                a.release = .{ .code = sdl_key.code, .mod = sdl_key.mod };
+            },
+            .key_raw => |k| {
+                a.emit(.{ .key_raw = k });
+                a.release = k;
+            },
             .text => |t| a.emit(.{ .text = t }),
             .wait_until => |w| {
                 const unmet = a.checkWait(w) orelse return a.done();
@@ -381,11 +408,17 @@ pub const Agent = struct {
         const rt = &found.screen.runtime;
         const centre = ui.layout.canvasToDevice(rt, .{ info.rect.x + info.rect.w / 2, info.rect.y + info.rect.h / 2 });
         if (press) {
-            const hit = found.screen.hitTest(centre[0], centre[1], null) catch null;
-            if (hit) |id| if (!related(rt, id, found.id)) {
-                a.fail("\"{s}\" is covered at its centre by \"{s}\"", .{ path, rt.readNode(id).?.p.name });
+            // Screens are registered front to back: a front screen's node over the target covers it, though its
+            // root is only the canvas. Within the target's own screen, only unrelated nodes cover it.
+            for (a.screens[0..a.screen_count]) |entry| {
+                const entry_rt = &entry.screen.runtime;
+                const hit = (entry.screen.hitTest(centre[0], centre[1], null) catch null) orelse continue;
+                if (entry.screen == found.screen) {
+                    if (related(entry_rt, hit, found.id)) break;
+                } else if (entry_rt.slot(hit).? == 0) continue;
+                a.fail("\"{s}\" is covered at its centre by \"{s}\"", .{ path, entry_rt.readNode(hit).?.p.name });
                 return null;
-            };
+            }
         }
         return .{ .x = centre[0], .y = centre[1] };
     }
@@ -442,18 +475,26 @@ pub const Agent = struct {
     // Recording
 
     /// Call for every pointer event the host accepts. A no-op unless recording.
-    pub fn recordPointer(a: *Agent, action: enum { down, move, up }, pos: Vec2) void {
+    pub fn recordDown(a: *Agent, pos: Vec2) void {
         const r = &(a.recorder orelse return);
-        const named = if (action == .move) null else a.nameAt(pos);
-        switch (action) {
-            .down => r.down(a.frame, pos, named) catch return recordFailed(),
-            .move => r.move(pos),
-            .up => r.up(a.frame, pos, named) catch return recordFailed(),
-        }
+        r.down(a.frame, pos, a.nameAt(pos)) catch recordFailed();
     }
 
-    pub fn recordKey(a: *Agent, code: u32, mod: u16) void {
+    /// `kind` is the pointer tracker's classification of the press, from `Tracker.up`.
+    pub fn recordUp(a: *Agent, pos: Vec2, kind: host.input.InputType) void {
         const r = &(a.recorder orelse return);
+        r.up(a.frame, pos, a.nameAt(pos), kind) catch recordFailed();
+    }
+
+    /// Key repeats and bare modifier presses are not recorded: a script's `key` has no repeat, and modifiers travel
+    /// in the `mod` of the key they modify.
+    pub fn recordKey(a: *Agent, code: u32, mod: u16, repeat: bool) void {
+        const r = &(a.recorder orelse return);
+        if (repeat) return;
+        switch (code) {
+            sdl.SDLK_LCTRL, sdl.SDLK_RCTRL, sdl.SDLK_LSHIFT, sdl.SDLK_RSHIFT, sdl.SDLK_LALT, sdl.SDLK_RALT, sdl.SDLK_LGUI, sdl.SDLK_RGUI => return,
+            else => {},
+        }
         r.key(a.frame, code, mod) catch recordFailed();
     }
 
@@ -500,11 +541,11 @@ pub const Agent = struct {
     /// Writes the recording, if any, to `--gk-record`'s path. Call once at shutdown.
     pub fn finishRecording(a: *Agent) void {
         const r = &(a.recorder orelse return);
-        var out: std.Io.Writer.Allocating = .init(std.heap.c_allocator);
+        var out: std.Io.Writer.Allocating = .init(a.gpa);
         defer out.deinit();
         r.write(&out.writer, a.seed) catch return recordFailed();
-        const pathz = std.heap.c_allocator.dupeSentinel(u8, a.record_path, 0) catch return recordFailed();
-        defer std.heap.c_allocator.free(pathz);
+        const pathz = a.gpa.dupeSentinel(u8, a.record_path, 0) catch return recordFailed();
+        defer a.gpa.free(pathz);
         if (!sdl.SDL_SaveFile(pathz.ptr, out.written().ptr, out.written().len))
             std.debug.print("gk: cannot write {s}: {s}\n", .{ a.record_path, sdl.SDL_GetError() })
         else
@@ -581,6 +622,10 @@ const TestUi = struct {
     };
 
     fn init(t: *TestUi, pixels: [2]f32) !void {
+        try t.initNodes(pixels, &nodes);
+    }
+
+    fn initNodes(t: *TestUi, pixels: [2]f32, tree_nodes: []const ui.uib.Node) !void {
         const a = std.testing.allocator;
         t.engine = try host.text.Engine.init(a, .failing, .{});
         errdefer t.engine.deinit();
@@ -589,7 +634,7 @@ const TestUi = struct {
             .arena = .init(a),
             .model = .{
                 .documents = &.{.{ .name = "Test", .kind = .screen, .canvas = .{ 100, 200 }, .base = null, .root = 0, .exposes = &.{}, .states = &.{}, .behaviors = &.{} }},
-                .nodes = &nodes,
+                .nodes = tree_nodes,
                 .textures = &.{},
             },
             .content_hash = 0,
@@ -791,23 +836,26 @@ test "a recorded event stream replays as the same input at the same frames" {
     const box: Vec2 = .{ .x = 50, .y = 80 };
     const corner: Vec2 = .{ .x = 5, .y = 5 };
     rec.frame = 3;
-    rec.recordPointer(.down, box);
+    rec.recordDown(box);
     rec.frame = 4;
-    rec.recordPointer(.up, box);
+    rec.recordUp(box, .tap);
     rec.frame = 6;
-    rec.recordKey(sdl.SDLK_BACKSPACE, 0);
+    rec.recordKey(sdl.SDLK_BACKSPACE, 0, false);
+    rec.recordKey(sdl.SDLK_LSHIFT, 0, false);
+    rec.recordKey(sdl.SDLK_BACKSPACE, 0, true);
     rec.frame = 8;
     rec.recordText("ab");
     rec.frame = 10;
-    rec.recordPointer(.down, corner);
+    rec.recordDown(corner);
     rec.frame = 13;
-    rec.recordPointer(.up, corner);
+    rec.recordUp(corner, .long_press);
 
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
     try rec.recorder.?.write(&out.writer, 9);
     const text = out.written();
     try std.testing.expect(std.mem.indexOf(u8, text, ".tap = .{ .path = \"Box\" }") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, ".version = 1") != null);
 
     var play = try testAgent(&ts, text);
     defer play.deinit();
@@ -820,6 +868,7 @@ test "a recorded event stream replays as the same input at the same frames" {
         .{ 3, .{ .pointer_down = box } },
         .{ 4, .{ .pointer_up = box } },
         .{ 6, .{ .key = .{ .key = .backspace } } },
+        .{ 7, .{ .key_up = .{ .code = sdl.SDLK_BACKSPACE, .mod = 0 } } },
         .{ 8, .{ .text = "ab" } },
         .{ 10, .{ .pointer_down = corner } },
         .{ 13, .{ .pointer_up = corner } },
@@ -835,15 +884,80 @@ test "a recorded event stream replays as the same input at the same frames" {
     }
 }
 
-test "a drag records its end points and duration" {
+test "a press records as the tracker classified it, whatever its length" {
     var rec: Agent = .{ .recorder = record.Recorder.init(std.heap.c_allocator) };
     defer rec.deinit();
+    // An 80 ms tap (5 frames) is still a tap; a swipe keeps its end points and duration.
     rec.frame = 1;
-    rec.recordPointer(.down, .{ .x = 10, .y = 10 });
-    rec.recordPointer(.move, .{ .x = 60, .y = 10 });
-    rec.frame = 9;
-    rec.recordPointer(.up, .{ .x = 110, .y = 10 });
-    const step = rec.recorder.?.steps.items[0].drag;
-    try std.testing.expectEqual(@as(u32, 8), step.frames);
-    try std.testing.expectEqual(@as(?f32, 110), step.to.x);
+    rec.recordDown(.{ .x = 10, .y = 10 });
+    rec.frame = 6;
+    rec.recordUp(.{ .x = 10, .y = 10 }, .tap);
+    rec.frame = 8;
+    rec.recordDown(.{ .x = 10, .y = 10 });
+    rec.frame = 16;
+    rec.recordUp(.{ .x = 110, .y = 10 }, .swipe);
+    const steps = rec.recorder.?.steps.items;
+    try std.testing.expect(steps[0] == .tap);
+    // The tap replays in two frames (1, 2), so the next press at 8 waits 5.
+    try std.testing.expectEqual(@as(u32, 5), steps[1].wait_frames);
+    try std.testing.expectEqual(@as(u32, 8), steps[2].drag.frames);
+    try std.testing.expectEqual(@as(?f32, 110), steps[2].drag.to.x);
+}
+
+const overlay_nodes = [_]ui.uib.Node{
+    .{ .end = 2, .component = null, .local = .{ .name = "Root" } },
+    .{ .end = 2, .component = null, .local = .{ .name = "Panel", .size = .{ .w = .{ .px = 100 }, .h = .{ .px = 50 } } } },
+};
+
+test "a screen registered in front covers the screens behind it, in checks and in recordings" {
+    var front: TestUi = undefined;
+    try front.initNodes(.{ 200, 400 }, &overlay_nodes);
+    defer front.deinit();
+    var back: TestUi = undefined;
+    try back.init(.{ 200, 400 });
+    defer back.deinit();
+    var a: Agent = .{ .recorder = record.Recorder.init(std.heap.c_allocator) };
+    defer a.deinit();
+    try a.addScreen("Overlay", &front.screen);
+    try a.addScreen(null, &back.screen);
+    const panel = a.resolve(.{ .path = "Overlay/Panel" }, true).?;
+    try std.testing.expectEqual(Vec2{ .x = 100, .y = 50 }, panel);
+    try std.testing.expect(a.resolve(.{ .path = "Box" }, true) == null);
+    try std.testing.expectEqualStrings("\"Box\" is covered at its centre by \"Panel\"", a.message());
+    // Below the panel nothing covers the back screen, and the overlay's bare root does not count as cover.
+    try std.testing.expectEqual(Vec2{ .x = 80, .y = 160 }, a.resolve(.{ .path = "Label" }, true).?);
+    a.status = .running;
+    a.recordDown(.{ .x = 50, .y = 80 });
+    a.recordUp(.{ .x = 50, .y = 80 }, .tap);
+    try std.testing.expectEqualStrings("Overlay/Panel", a.recorder.?.steps.items[0].tap.path.?);
+    a.recordDown(.{ .x = 80, .y = 160 });
+    a.recordUp(.{ .x = 80, .y = 160 }, .tap);
+    try std.testing.expectEqualStrings("Label", a.recorder.?.steps.items[1].tap.path orelse "?");
+}
+
+test "a running script allocates nothing per frame" {
+    var ts: TestUi = undefined;
+    try ts.init(.{ 200, 400 });
+    defer ts.deinit();
+    var a = try testAgent(&ts,
+        \\.{ .steps = .{
+        \\    .{ .wait_frames = 2 }, .{ .tap = .{ .path = "Box" } }, .{ .long_press = .{ .target = .{ .x = 5, .y = 5 }, .frames = 4 } },
+        \\    .{ .drag = .{ .from = .{ .x = 5, .y = 5 }, .to = .{ .path = "Box" }, .frames = 3 } },
+        \\    .{ .key = .{ .key = .left } }, .{ .text = "x" }, .{ .call = .{ .name = "mark" } },
+        \\    .{ .wait_until = .{ .visible = "Box" } }, .{ .expect = .{ .text = .{ .path = "Label", .equals = "3" } } },
+        \\    .{ .log = "done" }, .quit,
+        \\} }
+    );
+    defer a.deinit();
+    var marks: Marks = .{ .agent = &a };
+    try a.register("mark", &marks, Marks.mark);
+    // Everything the agent allocates is at load; from here any use of its allocator is a failure.
+    var counting: std.testing.FailingAllocator = .init(std.heap.c_allocator, .{});
+    a.gpa = counting.allocator();
+    var seen: std.ArrayList(Seen) = .empty;
+    defer seen.deinit(std.testing.allocator);
+    try drive(&a, 200, &seen);
+    try std.testing.expectEqual(Agent.Status.passed, a.status);
+    try std.testing.expect(seen.items.len > 10);
+    try std.testing.expectEqual(@as(usize, 0), counting.alloc_index);
 }

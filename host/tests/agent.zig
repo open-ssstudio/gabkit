@@ -45,6 +45,7 @@ pub fn main(init: std.process.Init) !void {
     // These stop before SDL starts, so they never need a GPU.
     try h.expectExit("bad flag", try h.run(&.{"--gk-nope"}), 2, "bad agent flag --gk-nope");
     try h.expectExit("missing script", try h.run(&.{ "--gk-script", "does-not-exist.zon" }), 2, "does-not-exist.zon: cannot read");
+    try h.expectExit("future version", try h.run(&.{ "--gk-script", try h.data("bad_version.zon") }), 2, "unsupported script version");
     try h.expectExit("type error", try h.run(&.{ "--gk-script", try h.data("bad_type.zon") }), 2, "bad_type.zon:2:");
 
     const smoke = try std.fmt.allocPrint(a, "{s}/example/scripts/smoke.zon", .{h.root});
@@ -80,7 +81,8 @@ pub fn main(init: std.process.Init) !void {
             return error.RecordingIncomplete;
         }
     }
-    try h.expectExit("replay recording", try h.run(&.{ "--gk-script", recording, "--gk-headless" }), 0, "");
+    // The replay must reproduce the play: three taps counted and the typed text, minus the backspace.
+    try h.expectExit("replay recording", try h.run(&.{ "--gk-script", recording, "--gk-headless" }), 0, "counter 3, field \"hell\"");
 
     try h.expectExit("expect failure", try h.run(&.{ "--gk-script", try h.data("fail_expect.zon"), "--gk-headless" }), 2, "step 2 (expect): text of \"Counter\" is \"0\", expected \"9\"");
     try h.expectExit("timeout", try h.run(&.{ "--gk-script", try h.data("fail_timeout.zon"), "--gk-headless" }), 2, "step 1 (wait_until): timed out after 5 frames");

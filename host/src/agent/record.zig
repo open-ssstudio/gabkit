@@ -1,10 +1,12 @@
-//! `--gk-record`: real input becomes a script. Gestures turn into `tap`, `long_press` and `drag` steps (a drag keeps its
-//! end points and duration, not its path); idle frames become `wait_frames`. Replay serialises input, one step per
-//! frame at least, so two events in the same frame replay a frame apart.
+//! `--gk-record`: real input becomes a script. A gesture becomes `tap`, `long_press` or `drag` as the shell's pointer
+//! tracker classified it when the finger lifted (a drag keeps its end points and duration, not its path); idle frames
+//! become `wait_frames`. Replay serialises input, one step per frame at least, so two events in the same frame replay
+//! a frame apart.
 const std = @import("std");
 const script = @import("script.zig");
 const app = @import("../app.zig");
-const Vec2 = @import("../../root.zig").input.Vec2;
+const input = @import("../../root.zig").input;
+const Vec2 = input.Vec2;
 
 pub const Recorder = struct {
     /// Owns the step list and every string in it.
@@ -14,9 +16,7 @@ pub const Recorder = struct {
     cursor: u32 = 1,
     press: ?Press = null,
 
-    const Press = struct { frame: u32, at: Vec2, from: script.Target, moved: bool = false };
-    /// A press that strays further than this (drawable pixels) is a drag.
-    const slop = 12;
+    const Press = struct { frame: u32, from: script.Target };
 
     pub fn init(gpa: std.mem.Allocator) Recorder {
         return .{ .arena = .init(gpa) };
@@ -38,26 +38,23 @@ pub const Recorder = struct {
     }
 
     pub fn down(r: *Recorder, frame: u32, pos: Vec2, name: ?[]const u8) !void {
-        r.press = .{ .frame = frame, .at = pos, .from = try r.target(pos, name) };
+        r.press = .{ .frame = frame, .from = try r.target(pos, name) };
     }
 
-    pub fn move(r: *Recorder, pos: Vec2) void {
-        const p = &(r.press orelse return);
-        if (@abs(pos.x - p.at.x) > slop or @abs(pos.y - p.at.y) > slop) p.moved = true;
-    }
-
-    pub fn up(r: *Recorder, frame: u32, pos: Vec2, name: ?[]const u8) !void {
+    /// `kind` is the tracker's classification of the finished press.
+    pub fn up(r: *Recorder, frame: u32, pos: Vec2, name: ?[]const u8, kind: input.InputType) !void {
         const p = r.press orelse return;
         r.press = null;
         const frames = @max(1, frame -| p.frame);
         const start = try r.place(p.frame);
-        try r.steps.append(r.arena.allocator(), if (p.moved)
-            .{ .drag = .{ .from = p.from, .to = try r.target(pos, name), .frames = frames } }
-        else if (frames == 1)
-            .{ .tap = p.from }
-        else
-            .{ .long_press = .{ .target = p.from, .frames = frames } });
-        r.cursor = start + frames + 1;
+        const step: script.Step = switch (kind) {
+            .swipe, .drag => .{ .drag = .{ .from = p.from, .to = try r.target(pos, name), .frames = frames } },
+            .long_press => .{ .long_press = .{ .target = p.from, .frames = frames } },
+            // A tap replays as one frame down; its real duration only moves the next step's wait.
+            .tap, .none => .{ .tap = p.from },
+        };
+        try r.steps.append(r.arena.allocator(), step);
+        r.cursor = start + (if (step == .tap) 2 else frames + 1);
     }
 
     pub fn key(r: *Recorder, frame: u32, code: u32, mod: u16) !void {
@@ -78,7 +75,7 @@ pub const Recorder = struct {
 
     /// Writes the recording as a `.zon` script.
     pub fn write(r: *const Recorder, w: *std.Io.Writer, seed: ?u64) !void {
-        try std.zon.stringify.serialize(script.Script{ .seed = seed, .steps = r.steps.items }, .{ .emit_default_optional_fields = false }, w);
+        try std.zon.stringify.serialize(script.Script{ .version = script.version, .seed = seed, .steps = r.steps.items }, .{ .emit_default_optional_fields = false }, w);
         try w.writeByte('\n');
     }
 };

@@ -1,0 +1,2 @@
+// A script from a future format version: rejected at load with exit 2.
+.{ .version = 2, .steps = .{} }

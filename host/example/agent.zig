@@ -172,7 +172,10 @@ const Game = struct {
         host.agent.captureFrame(ctx, &game.drawer, display);
     }
 
-    pub fn quit(game: *Game, _: *host.app.Context) void {
+    pub fn quit(game: *Game, ctx: *host.app.Context) void {
+        // What a script left behind, for tests that replay a recording and cannot see the screen.
+        std.debug.print("agent example: counter {d}, field \"{s}\"\n", .{ game.counter, game.typed[0..game.typed_len] });
+        ctx.agent.removeScreen(&game.screen);
         game.screen.deinit();
         game.project.deinit();
         game.engine.deinit();
