@@ -1,0 +1,25 @@
+.{
+    .kind = .component,
+    .name = "PNum",
+    .root = .{
+        .name = "PNum",
+        .size = .{ .w = .fill, .h = 24 },
+        .children = .{
+            .{
+                .name = "Value",
+                .size = .{ .w = .{ .percent = 100 }, .h = 24 },
+                .text = .{ .style = "body", .wrap = .none },
+            },
+        },
+    },
+    .behaviors = .{"number_field"},
+    .states = .{
+        .number_field = .{
+            .enabled = .{.{ "", .alpha, 20 }},
+            .highlighted = .{.{ "", .alpha, 30 }},
+            .pushed = .{.{ "", .alpha, 40 }},
+            .disabled = .{.{ "", .alpha, 50 }},
+            .focused = .{.{ "", .alpha, 60 }},
+        },
+    },
+}

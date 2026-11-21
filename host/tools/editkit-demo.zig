@@ -380,6 +380,8 @@ const Demo = struct {
                     } else if (e.node == d.layer) try d.say("layer: {s}", .{layers[e.index]}),
                     .value_committed => try d.say("{s} = {d:.1}", .{ rt.readNode(e.node).?.p.name, e.value }),
                     .value_changed, .edit_request, .canceled, .drag_start, .drag, .drag_end, .popup_closed => {},
+                    // Tree view and property grid events (U4e) belong to tools/dataviews-demo.zig.
+                    .activated, .rename_request, .drop, .prop_changed, .prop_committed, .reset, .color_request, .pick_request => {},
                 }
                 continue;
             }

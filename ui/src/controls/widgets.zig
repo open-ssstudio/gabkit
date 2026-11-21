@@ -10,6 +10,7 @@ const std = @import("std");
 const ui = @import("gk_ui");
 const controls = @import("controls.zig");
 const lists = @import("list.zig");
+const props = @import("props.zig");
 const color = @import("color.zig");
 const Controls = controls.Controls;
 const Id = controls.Id;
@@ -99,6 +100,18 @@ pub fn setValue(c: *Controls, id: Id, x: f32) Error!void {
 pub fn valueOf(c: *const Controls, id: Id) ?f32 {
     const ci = valueControl(c, id) orelse return null;
     return c.list.items[ci].value.value;
+}
+
+/// Gives a number field its range, decimals and value in one go with no event and no layout pass: a property grid
+/// fills its recycled rows with it (from inside the list's own sync, where `setRange` and `setValue` must not run).
+pub fn setFields(c: *Controls, ci: u32, min: f32, max: f32, step: f32, decimals: u8, x: f32) Error!void {
+    const v = &c.list.items[ci].value;
+    v.min = min;
+    v.max = max;
+    v.step = step;
+    v.decimals = decimals;
+    v.value = std.math.clamp(x, min, max);
+    try writeText(c, ci);
 }
 
 pub fn setDecimals(c: *Controls, id: Id, decimals: u8) Error!void {
@@ -548,6 +561,7 @@ pub fn pickDropdown(c: *Controls, dropdown: Id, index: u32) Error!void {
 }
 
 pub fn openDropdown(c: *Controls, di: u32) Error!void {
+    try props.beforeDropdown(c, di);
     const ctl = &c.list.items[di];
     const popup = ctl.dropdown.popup orelse return;
     const list_id = ctl.dropdown.list orelse return;

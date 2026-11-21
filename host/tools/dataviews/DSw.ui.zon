@@ -1,0 +1,22 @@
+.{
+    .kind = .component,
+    .name = "DSw",
+    .root = .{
+        .name = "DSw",
+        .size = .{ .w = .fill, .h = 24 },
+        .children = .{
+            .{ .name = "Frame", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "#5A6580" } },
+            .{ .name = "Color", .size = .{ .w = .{ .parent = -4 }, .h = .{ .parent = -4 } }, .offset = .{ 2, 2 }, .sprite = .{ .tex = "white.png", .tint = "#FFFFFF" } },
+        },
+    },
+    .behaviors = .{"button"},
+    .states = .{
+        .button = .{
+            .enabled = .{.{ "Frame", .tint, "#5A6580" }},
+            .highlighted = .{.{ "Frame", .tint, "#9AA3B8" }},
+            .pushed = .{.{ "Frame", .tint, "#FFFFFF" }},
+            .disabled = .{.{ "Frame", .tint, "#4A4F5A" }},
+            .focused = .{.{ "Frame", .tint, "#FFD34D" }},
+        },
+    },
+}

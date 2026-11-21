@@ -1,0 +1,15 @@
+.{
+    .kind = .component,
+    .name = "TExp",
+    .root = .{
+        .name = "TExp",
+        .size = .{ .w = 16, .h = 20 },
+    },
+    .states = .{
+        .expander = .{
+            .collapsed = .{.{ "", .alpha, 10 }},
+            .expanded = .{.{ "", .alpha, 20 }},
+            .leaf = .{.{ "", .alpha, 30 }},
+        },
+    },
+}

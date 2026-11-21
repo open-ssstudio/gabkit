@@ -81,7 +81,9 @@ field and a multi-line notes box: it routes SDL text, editing and key events to 
 focused, maps Page Up and Page Down to `Key.page_up` and `page_down`, and passes the Ctrl modifier so Ctrl+Enter
 submits the notes (`docs/ui-stack.md` section 6, text input). The U4d widgets need one more input from the host: call `Controls.setPointerMods` with the held Shift and Ctrl before
 pointer events (Ctrl and Shift clicks in a multi-select list, Shift scrubbing a number field); the demo reads
-`SDL_GetModState`. Page Up and Page Down are ordinary `Key`s and also drive lists, sliders and number fields.
+`SDL_GetModState`. Page Up and Page Down are ordinary `Key`s and also drive lists, sliders and number fields. The U4e tree view
+also takes `Key.f2` (rename) and a mouse drag of a row: map `SDLK_F2` as `tools/dataviews-demo.zig` does (`zig build
+editor-widgets-demo`; `test-dataviews-agent` drives it headless).
 
 Set `Config.secondary_button = true` to receive `Event.secondary_down` (the right mouse button went down, drawable
 pixels, `Controls.openContextMenu(items, x, y)` takes it); it is off by default and the right button is dropped

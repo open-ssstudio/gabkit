@@ -1,0 +1,20 @@
+.{
+    .kind = .component,
+    .name = "PropGrid",
+    .root = .{
+        .name = "PropGrid",
+        .size = .{ .w = 300, .h = 200 },
+        .children = .{
+            .{
+                .name = "Clip",
+                .size = .{ .w = 300, .h = 200 },
+                .clip = true,
+                .children = .{
+                    .{ .name = "Inner", .size = .{ .w = 300, .h = 200 } },
+                },
+            },
+            .{ .name = "Divider", .instance = "PDivH" },
+        },
+    },
+    .behaviors = .{"property_grid"},
+}

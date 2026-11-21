@@ -1,0 +1,21 @@
+.{
+    .kind = .component,
+    .name = "PropBox",
+    .root = .{
+        .name = "PropBox",
+        .size = .{ .w = 610, .h = 520 },
+        .children = .{
+            .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "#1B1E26" } },
+            .{
+                .name = "Clip",
+                .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } },
+                .clip = true,
+                .children = .{
+                    .{ .name = "Inner", .size = .{ .w = .{ .percent = 100 }, .h = 100 } },
+                },
+            },
+            .{ .name = "Divider", .instance = "Div" },
+        },
+    },
+    .behaviors = .{"property_grid"},
+}

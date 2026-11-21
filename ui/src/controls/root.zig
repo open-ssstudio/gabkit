@@ -9,6 +9,8 @@ pub const scroll = @import("scroll.zig");
 pub const controls = @import("controls.zig");
 pub const widgets = @import("widgets.zig");
 pub const lists = @import("list.zig");
+pub const tree = @import("tree.zig");
+pub const props = @import("props.zig");
 pub const menus = @import("menus.zig");
 pub const panels = @import("panels.zig");
 pub const color = @import("color.zig");
@@ -26,6 +28,8 @@ test {
     _ = @import("controls.zig");
     _ = @import("widgets.zig");
     _ = @import("list.zig");
+    _ = @import("tree.zig");
+    _ = @import("props.zig");
     _ = @import("menus.zig");
     _ = @import("panels.zig");
     _ = @import("color.zig");

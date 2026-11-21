@@ -1,0 +1,16 @@
+.{
+    .kind = .screen,
+    .name = "Editors",
+    .canvas = .{ 520, 400 },
+    .root = .{
+        .name = "Root",
+        .children = .{
+            .{ .name = "Tree", .instance = "TreeList", .overrides = .{ .x = 10, .y = 10 } },
+            .{ .name = "Grid", .instance = "PropGrid", .overrides = .{ .x = 220, .y = 10 } },
+            .{ .name = "Other", .instance = "Btn", .overrides = .{ .x = 10, .y = 300 } },
+            // Popups and the tooltip are the last children of the root.
+            .{ .name = "Drop", .instance = "Pop", .overrides = .{ .x = 0, .y = 0, .visible = false } },
+            .{ .name = "Tip", .instance = "Tip", .overrides = .{ .x = 0, .y = 0, .visible = false } },
+        },
+    },
+}

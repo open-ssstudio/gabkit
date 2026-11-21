@@ -1,0 +1,23 @@
+.{
+    .kind = .component,
+    .name = "Edit",
+    .root = .{
+        .name = "Edit",
+        .size = .{ .w = 200, .h = 28 },
+        .children = .{
+            .{ .name = "Frame", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "#000000" } },
+            .{
+                .name = "Clip",
+                .size = .{ .w = .{ .parent = -12 }, .h = 28 },
+                .offset = .{ 6, 0 },
+                .clip = true,
+                .children = .{
+                    .{ .name = "Selection", .size = .{ .w = 0, .h = 20 }, .offset = .{ 0, 4 }, .visible = false, .sprite = .{ .tex = "white.png", .tint = "#3B5BA5" } },
+                    .{ .name = "Value", .size = .{ .w = .{ .percent = 100 }, .h = 28 }, .text = .{ .style = "ui", .str = "", .halign = .start, .valign = .center, .wrap = .none, .tint = "#FFFFFF" } },
+                    .{ .name = "Caret", .size = .{ .w = 2, .h = 20 }, .offset = .{ 0, 4 }, .sprite = .{ .tex = "white.png", .tint = "#FFFFFF" } },
+                },
+            },
+        },
+    },
+    .behaviors = .{"text_input"},
+}

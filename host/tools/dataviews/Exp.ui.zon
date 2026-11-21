@@ -1,0 +1,19 @@
+.{
+    .kind = .component,
+    .name = "Exp",
+    .root = .{
+        .name = "Exp",
+        .size = .{ .w = 20, .h = 28 },
+        .children = .{
+            .{ .name = "Right", .size = .{ .w = 20, .h = 28 }, .text = .{ .style = "ui", .str = ">", .halign = .center, .valign = .center, .wrap = .none, .tint = "#9AA3B8" } },
+            .{ .name = "Down", .size = .{ .w = 20, .h = 28 }, .visible = false, .text = .{ .style = "ui", .str = "v", .halign = .center, .valign = .center, .wrap = .none, .tint = "#9AA3B8" } },
+        },
+    },
+    .states = .{
+        .expander = .{
+            .collapsed = .{ .{ "Right", .visible, true }, .{ "Down", .visible, false } },
+            .expanded = .{ .{ "Right", .visible, false }, .{ "Down", .visible, true } },
+            .leaf = .{ .{ "Right", .visible, false }, .{ "Down", .visible, false } },
+        },
+    },
+}

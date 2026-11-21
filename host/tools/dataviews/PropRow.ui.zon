@@ -1,0 +1,36 @@
+.{
+    .kind = .component,
+    .name = "PropRow",
+    .root = .{
+        .name = "PropRow",
+        .size = .{ .w = .{ .percent = 100 }, .h = 28 },
+        .layout = .{ .row = .{ .gap = 4, .align_cross = .center } },
+        .children = .{
+            .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .ignore_layout = true, .sprite = .{ .tex = "white.png", .tint = "#20232B" } },
+            .{ .name = "Head", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .ignore_layout = true, .visible = false, .sprite = .{ .tex = "white.png", .tint = "#313A55" } },
+            .{ .name = "Expander", .instance = "Exp" },
+            .{ .name = "Name", .size = .{ .w = 150, .h = 28 }, .text = .{ .style = "ui", .str = "", .halign = .start, .valign = .center, .wrap = .none, .tint = "#C8D2F0" } },
+            .{ .name = "Check", .instance = "DChk" },
+            .{ .name = "Num1", .instance = "DNum" },
+            .{ .name = "Num2", .instance = "DNum" },
+            .{ .name = "Num3", .instance = "DNum" },
+            .{ .name = "Num4", .instance = "DNum" },
+            .{ .name = "Drop", .instance = "DDd" },
+            .{ .name = "Swatch", .instance = "DSw" },
+            .{ .name = "Text", .size = .{ .w = .fill, .h = 28 }, .text = .{ .style = "ui", .str = "", .halign = .start, .valign = .center, .wrap = .none, .tint = "#E8ECF8" } },
+            .{ .name = "Pick", .instance = "DBtn", .overrides = .{ .@"Label.text" = "..." } },
+            .{ .name = "Reset", .instance = "DBtn", .overrides = .{ .@"Label.text" = "R" } },
+            .{ .name = "Pad2", .size = .{ .w = 4, .h = 28 } },
+        },
+    },
+    .states = .{
+        .list_row = .{
+            .normal = .{.{ "Bg", .tint, "#20232B" }},
+            .highlighted = .{.{ "Bg", .tint, "#2B303C" }},
+        },
+        .row_kind = .{
+            .section = .{.{ "Head", .visible, true }},
+            .prop = .{.{ "Head", .visible, false }},
+        },
+    },
+}
