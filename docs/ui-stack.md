@@ -603,13 +603,13 @@ One engine for all text, every script, English included. The U3 [text implementa
   item are O(log n). Unmeasured items use `RowsOptions.estimate` (`setEstimatedRowHeight`, `setRowHeight` for exact
   heights the game knows); a row is measured when filled (laid out, its height read), and the first visible row, or
   the `scrollToIndex` target until the user scrolls, keeps its on-screen place while heights change, so content never
-  jumps in either direction. The pool is sized from `RowsOptions.min_row_height` (default the estimate); items
+  jumps in either direction. The pool is sized from `RowsOptions.min_row_height` (default the height of the empty row; a hidden list has none, so pass it; at most 256 rows); items
   visible beyond the pool stay blank and are counted by `poolShort` (the pool never grows while scrolling). Dynamic
   scrolling allocates nothing once the text engine has cached its first rows. `setCount` adds or drops items at the end only; `insertItems` and
   `removeItems` change the front or the middle (prepending older chat entries) and move the measured heights, the
   selection, the cursor and the scroll anchor with their items, so what is on screen stays put. A different width of the
   list (resize, rotation) wraps the text differently: every height is measured again, anchored. `resetHeights` does the
-  same on demand. A failed allocation in `setRows`, `setCount`, `insertItems` or `removeItems` changes nothing. **Popup layer:** popup and tooltip nodes are hidden
+  same on demand. A failed allocation in `setCount`, `insertItems` or `removeItems` changes nothing; one in `setRows` leaves the list without rows (call it again). `setRows` after a resize measures again too. **Popup layer:** popup and tooltip nodes are hidden
   direct children of the screen root, placed after everything else (`openPopup` and `setTooltipNode` reject any other
   parent). They paint last and hit first without a second screen or any hit-order code, and a host `hit_policy` still
   reaches them (only the root may search children outside its own rectangle). `Controls` adds the modal rules (outside press closes and is swallowed, Tab trapped, Escape, focus in and

@@ -54,7 +54,7 @@
 //!   O(log n). A row is measured when it is filled (its layout height is read, the store updated) and the first
 //!   visible row, or the target of `scrollToIndex` until the user scrolls, keeps its place on screen while heights
 //!   change, so content never jumps; `setRowHeight` gives an exact height for an item the game can measure cheaper. The
-//!   pool is sized for rows as short as `RowsOptions.min_row_height` (default the estimate): if more rows are visible
+//!   pool is sized for rows as short as `RowsOptions.min_row_height` (default the height of the empty row; a hidden list has none, pass it): if more rows are visible
 //!   the rest stay blank and `poolShort` counts them; the pool never grows while scrolling. `setCount` reallocates the
 //!   store (keeping measured heights) and only grows or cuts at the end; `insertItems` and `removeItems` change the
 //!   middle or the front (prepending older chat entries) and move the heights, selection and anchor with the items, so

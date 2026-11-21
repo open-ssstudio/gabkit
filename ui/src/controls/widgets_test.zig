@@ -1234,6 +1234,46 @@ test "dynamic list: a width change measures every height again" {
     try rig.screen.node(rig.id("Dyn/Clip/Inner")).set(.w, .{ .px = 100 });
     try c.step(1.0 / 60.0);
     try t.expectApproxEqAbs(narrow, c.itemHeight(list, first).?, 0.05);
+    // `setRows` right after a resize (nothing ran in between) must not keep the old heights of items outside the pool.
+    try c.scrollToIndex(list, 0);
+    const far = c.itemHeight(list, 40).?;
+    try rig.screen.node(rig.id("Dyn/Clip/Inner")).set(.w, .{ .px = 400 });
+    try c.setRows(list, "DRow", .{ .estimate = 40, .min_row_height = 20 });
+    try t.expect(c.itemHeight(list, 40).? < far);
+}
+
+test "dynamic list: inserting a long string reserves the labels, a polled list refuses strings" {
+    var counter = std.testing.FailingAllocator.init(t.allocator, .{});
+    var items: [dyn_count + 3][]const u8 = undefined;
+    fillTexts(items[3..]);
+    var long: [200]u8 = undefined;
+    @memset(&long, 'x');
+    items[0] = &long;
+    items[1] = "short";
+    items[2] = &long;
+    var rig: Rig = undefined;
+    try widgetsRig(&rig, counter.allocator(), .{});
+    defer rig.deinit();
+    const c = &rig.c;
+    const list = rig.id("Dyn");
+    try c.setRows(list, "DRow", .{ .estimate = 40, .min_row_height = 20 });
+    try c.setItems(list, items[3..]);
+    try c.insertItems(list, 0, 3, &items);
+    // Warm the text engine with the strings, then count binding them to rows again.
+    try c.scrollToIndex(list, 40);
+    try c.scrollToIndex(list, 0);
+    try c.scrollToIndex(list, 40);
+    const before = counter.alloc_index;
+    try c.scrollToIndex(list, 0);
+    try c.scrollToIndex(list, 40);
+    try t.expectEqual(before, counter.alloc_index);
+    try c.scrollToIndex(list, 0);
+    try t.expectEqualStrings(&long, text(&rig, rig.screen.runtime.findFrom(c.rowNode(list, 0).?, "Label").?));
+
+    const polled = rig.id("Items");
+    try c.setRows(polled, "LRow", .{});
+    try c.setCount(polled, 10);
+    try t.expectError(error.InvalidValue, c.insertItems(polled, 0, 1, &items));
 }
 
 test "dynamic list: inserting and removing items keeps the content, the selection and the anchor" {

@@ -22,6 +22,9 @@ const log = std.log.scoped(.gk_list);
 
 pub const none: u32 = std.math.maxInt(u32);
 
+/// The most rows a pool holds; a smaller `RowsOptions.min_row_height` is cut to it (see `poolShort`).
+pub const max_pool = 256;
+
 pub const Row = struct {
     id: Id,
     label: ?Id = null,
@@ -67,6 +70,8 @@ pub const List = struct {
     /// The inner panel's width the heights were measured at: a different width wraps the text differently, so every
     /// height is measured again.
     measured_w: f32 = 0,
+    /// A hash of the row component's name: another component has other heights.
+    component: u64 = 0,
     /// Rows bound to a new item, for benchmarks.
     rebinds: u64 = 0,
     /// Rows kept above and below the viewport.
@@ -273,7 +278,8 @@ pub const RowsOptions = struct {
     /// height of the empty row.
     estimate: ?f32 = null,
     /// Dynamic rows: the pool holds enough rows for a viewport of rows this short (default the height of the empty
-    /// row). More short rows than that stay blank (`poolShort` counts them, and Debug builds log it once): the pool
+    /// row, which a hidden list does not have: it falls back to the estimate, so pass this for hidden lists). At most
+    /// `max_pool` rows are made. More short rows than that stay blank (`poolShort` counts them, and Debug builds log it once): the pool
     /// never grows while scrolling.
     min_row_height: ?f32 = null,
 };
@@ -300,7 +306,13 @@ pub fn setRows(c: *Controls, id: Id, component: []const u8, o: RowsOptions) Erro
     l.margin = o.margin;
     l.label_bytes = b.label_len;
     l.pin = null;
-    l.measured_w = 0;
+    // `measured_w` stays: a `setRows` after a resize must find the heights stale. Another row component, other heights.
+    const hash = std.hash.Wyhash.hash(0, component);
+    if (l.dynamic and l.component != hash) {
+        @memset(l.heights.known, 0);
+        rebuild(l, l.count);
+    }
+    l.component = hash;
     l.warned = false;
     try applyHeight(c, ci);
     try c.finish();
@@ -325,7 +337,9 @@ fn buildRows(c: *Controls, ci: u32, component: []const u8, o: RowsOptions, view:
     // The shortest dynamic row is the empty one, unless the caller knows better.
     const min_h = if (!dynamic) row_h else o.min_row_height orelse (if (probe_h > 0) @min(probe_h, row_h) else row_h);
     if (!(min_h > 0 and std.math.isFinite(min_h))) return error.InvalidValue;
-    const n: usize = @as(usize, @intFromFloat(@ceil(view / min_h))) + 1 + 2 * @as(usize, o.margin);
+    const wanted: usize = @as(usize, @intFromFloat(@min(@ceil(view / min_h), 1e6))) + 1 + 2 * @as(usize, o.margin);
+    const n = @min(wanted, max_pool);
+    if (wanted > n and builtin.mode == .debug) log.warn("list wants {d} rows for a {d} px viewport of {d} px rows: the pool is cut to {d} (raise RowsOptions.min_row_height)", .{ wanted, view, min_h, n });
     const l = &c.list.items[ci].list;
     var label_len = o.label_bytes;
     if (l.items) |items| for (items) |item| {
@@ -435,9 +449,11 @@ fn reshape(c: *Controls, id: Id, m: Map, items: ?[]const []const u8) Error!void 
     const l = &c.list.items[ci].list;
     if (m.at > l.count or @as(u64, m.at) + m.rem > l.count or @as(u64, l.count) + m.ins - m.rem > std.math.maxInt(u32)) return error.InvalidValue;
     const n = l.count - m.rem + m.ins;
-    if (l.items != null) {
-        const it = items orelse return error.InvalidValue;
+    // A list that owns its strings needs the new slice; a polled list has none to give.
+    if ((l.items != null) != (items != null)) return error.InvalidValue;
+    if (items) |it| {
         if (it.len != n) return error.InvalidValue;
+        try growLabels(c, l, it);
     }
     const st = try stage(c, ci, n, m);
     if (l.items != null) l.items = items;
@@ -540,16 +556,20 @@ fn allocBits(c: *Controls, l: *const List, n: u32, m: Map) Error![]u64 {
     return bits;
 }
 
+/// Reserves the row labels for the longest of `items`, so binding a row to any of them never allocates.
+fn growLabels(c: *Controls, l: *List, items: []const []const u8) Error!void {
+    var longest: usize = 0;
+    for (items) |item| longest = @max(longest, item.len);
+    if (longest <= l.label_bytes) return;
+    for (l.rows) |r| if (r.label) |label| try c.screen.node(label).reserveText(longest, null);
+    l.label_bytes = longest;
+}
+
 /// A list of plain strings: sets the count and fills each row's `Label` itself. The slice must outlive the list.
 pub fn setItems(c: *Controls, id: Id, items: []const []const u8) Error!void {
     const ci = listControl(c, id) orelse return error.UnknownNode;
-    var longest: usize = 0;
-    for (items) |item| longest = @max(longest, item.len);
     const l = &c.list.items[ci].list;
-    if (longest > l.label_bytes) {
-        for (l.rows) |r| if (r.label) |label| try c.screen.node(label).reserveText(longest, null);
-        l.label_bytes = longest;
-    }
+    try growLabels(c, l, items);
     l.items = items;
     try setCount(c, id, @intCast(items.len));
 }
@@ -785,7 +805,7 @@ fn bindWindow(c: *Controls, ci: u32) Error!void {
         };
     }
     l.short = 0;
-    if (l.dynamic and l.count > first + p) {
+    if (l.count > first + p) {
         const last = indexAt(l, ctl.scroll.y + clipHeight(c, ci));
         l.short = (last + 1) -| (first + p);
         if (l.short > 0 and !l.warned) {
