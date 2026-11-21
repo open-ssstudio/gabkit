@@ -164,6 +164,9 @@ and field path.
   addresses the root. Use `.none` as the category key for uncategorized states. A variant
   cannot redeclare a base category. Matching Gum, each assignment list applies state selections in
   authored order, followed by ordinary writes in authored order. The last write to a property wins.
+- **Transitions** declare a tween per state category: `.transitions = .{ .button = .{ .default = .{ .duration_ms = 120,
+  .ease = .out_quad }, .states = .{ .pressed = .{ .duration_ms = 60 } } } }`. A state's record replaces the default when
+  it is entered. See [states](#6-states-controls-animation).
 - **Bake** resolves component and asset references, validates PNG regions, resolves tints using
   the palette, and writes interned strings, a texture table, and pre-order nodes to the `.uib`.
   Text styles and localization keys remain host catalog names.
@@ -450,8 +453,33 @@ One engine for all text, every script, English included. The U3 [text implementa
   axis-aligned ink bounds lie outside the active ancestor clip. The bounds include the node rectangle, glyphs and their effects,
   and descendant ink within any child clips. Paint reuses composed ancestor scopes across a patch pass.
   The draw list patches in place while the culled subtrees and per-node command counts stay the same.
-- **Transitions:** tweens between states (duration, easing), stepped by the host's `step(dt)`, deterministic for
-  tests.
+- **Transitions:** a state category can declare a default tween, and each state can override it, in `.ui.zon`
+  (`.transitions`, see [the format](formats/ui-bin.md#source)). Entering a state with a non-zero transition starts a
+  tween for every numeric property the selection changes, from the value on screen, so retargeting a tween halfway
+  continues from where it was. Selecting a state restarts the tweens of the properties it writes and leaves the others
+  running. A direct `node.set` of a tweened property cancels that tween.
+  - **Interpolated:** offsets (`x`, `y`, `x_percent`, `y_percent`), size modes of the same kind (for example `.px` to
+    `.px`; `.fill`, or a change of kind, is not), size bounds that are set before and after, `pivot`, `padding`, `gap`,
+    `border`, `border_scale`, `line_height`, `rotation`, `alpha` (rounded to a byte) and `tint` (per RGB channel,
+    rounded). Everything else applies when the state is selected, except `visible` turning off, which applies when the
+    transition ends.
+  - **Timing:** `duration_ms` and `delay_ms` are milliseconds in the source; the host steps in seconds, like
+    `ui_policy.tween`. `Screen.step(dt)` returns `.running` (tweens left) and `.finished` (tweens that ended in this
+    call). It writes values through the same property path as `node.set`, so alpha, tint and rotation changes patch the
+    display list without a relayout, and offsets and sizes relayout the affected boundary. The same `dt` sequence
+    always produces the same values. When a state selects states on other nodes, the transition of the state selected
+    on the call's node applies to all of them. With several selections, the first one that declares a transition wins.
+  - **Query and finish:** `Screen.transitioning(root)` and `NodeHandle.transitioning()` report a running tween on a
+    subtree; `Screen.finishTransitions(root)` and `NodeHandle.finishTransitions()` jump a subtree (or everything, with
+    `null`) to its targets. Removing an item drops its tweens.
+  - **Storage:** a tree whose project declares any transition preallocates four slots per node, at least 16 and at most
+    512, when it is created. `step` and the property writes it makes never allocate. A tween that finds the table full
+    is applied at once, and the properties that already hold a slot keep tweening. Runtime items share the table.
+  - **View navigation:** a view's hide and show are ordinary states with a transition. The host selects the state for
+    `hide` or `show`, calls `Screen.step` each tick, and reports `transitionDoneFor(animation_id)` when
+    `finished != 0` and `transitioning(view_root)` is false. It then deactivates a hidden view, whose `visible = false`
+    patch has applied by then. A reversal or retarget selects the opposite state mid-tween and the tween continues from
+    its current values; `ViewNavigator` itself is unchanged.
 - **Effects:** drive paint transforms, including runtime rotation, with the P7 pooled spring bank and
   screen offsets with shake.
   See [presentation policy](port-catalog.md#d2d7-core-runtime-services-policy-cores-only).
@@ -607,7 +635,7 @@ edits.
 | U3 | Text, Latin and CJK | English, Vietnamese and Japanese strings shaped, wrapped and drawn from the atlas in raylib and GabKit.Mono; pre-warming; zero allocations per frame once warm |
 | U3b | Rich text | The §5 tag set parsed at bake and localization import with errors; icons and links in the draw list and hit test; translated strings validated against their source; zero allocations per frame once warm |
 | U4a | Zig host API, states, hit testing, runtime item factory, rect and size read-back, paint-only scrolling and transforms, shaped text and baked font catalogs, generated typed Zig bindings | Zig hosts can drive imported screens with real text, typed access and runtime items. snkrx’s Name input follows in U4b |
-| U4b | Paint rotation (P9 done), text input and soft keyboard, transitions, resss02's gumkit emits ZON | snkrx's Name popup moves; resss02's Gum project and .NET tooling are removed |
+| U4b | Paint rotation (P9 done), state transitions (done), text input and soft keyboard, resss02's gumkit emits ZON | snkrx's Name popup moves; resss02's Gum project and .NET tooling are removed |
 | U5 | Editor: viewer and inspector | Open, preview, select, edit, drag, undo, save back |
 | U6 | Editor: structure, states, assets | A new screen built only in the editor |
 | U7 | Text: right-to-left and complex scripts | Arabic and Hebrew with mirrored layouts, Thai and Devanagari, against the corpora |

@@ -1,4 +1,4 @@
-# UI blob v4–v6 (`GKUI`)
+# UI blob v4–v7 (`GKUI`)
 
 GabKit UI uses one `*.ui.zon` per screen or component. `ui-bake` validates a project and writes one
 `*.uib`. Source of truth: `ui/src/schema.zig`, `zon.zig`, `bake.zig`, and `uib.zig`.
@@ -68,6 +68,14 @@ it can parse. See [UI stack §3](../ui-stack.md#3-source-format-uizon) for a com
   `max_lines = 0` allows unlimited lines, and `line_height = 1` preserves the style's natural line height.
   `outline` carries a width in canvas pixels and an RGB byte triplet that defaults to black.
   `shrink = .{}` enables [shrink to fit](../ui-stack.md#5-text), with optional `min_scale` in (0, 1].
+- `.transitions` maps a state category (`.none` for the uncategorized group) to a record with an optional
+  `default = .{ .duration_ms, .ease, .delay_ms }` and an optional `states` map of state name to the same record. A
+  state's record replaces the category default when that state is entered. `duration_ms` and `delay_ms` default to
+  zero and must be finite and non-negative; `ease` defaults to `.linear` and names any `ui_policy.motion.Ease` except
+  `.unset` and `.custom_curve`. A zero duration and delay is instant, so a state can opt out of its category's
+  default. The baker rejects unknown categories and states, duplicate keys and invalid values with the file, line and
+  field path, then stores each record on the matching category or state. The runtime contract is in
+  [UI stack §6](../ui-stack.md#6-states-controls-animation).
 - `ui-bake --rich-names names.zon` accepts `.icons` entries with a `.name` and a PNG path as `.value`,
   relative to the bake directory. See [rich-text icons](rich-text.md#baked-inline-icons) for tint behavior.
   Icons occupy one em and align to the baseline. The entries are
@@ -85,7 +93,7 @@ it can parse. See [UI stack §3](../ui-stack.md#3-source-format-uizon) for a com
 
 ## Binary
 
-Version history — v1 (`392ca7a`), v2 (rich text with a baked style and FX catalog), v3 (shrink-to-fit text), v4 (node paint rotation), v5 (document canvas scaler), v6 (dynamic paint hints).
+Version history — v1 (`392ca7a`), v2 (rich text with a baked style and FX catalog), v3 (shrink-to-fit text), v4 (node paint rotation), v5 (document canvas scaler), v6 (dynamic paint hints), v7 (state transitions).
 
 Little-endian. All offsets are bytes from the start of the blob unless stated otherwise. The writer returns an
 8-byte-aligned buffer. Records start at 8-byte alignment and each encoded word starts at a multiple of 4; the
@@ -96,7 +104,7 @@ before graph validation. Both calls release the temporary validation allocations
 
 ```text
 0      [4]u8  magic "GKUI"
-4      u16    format_version = 4, 5, or 6
+4      u16    format_version = 4, 5, 6, or 7
 6      u16    header_size = 32
 8      u64    content_hash     XxHash3-64 (seed 0) over bytes [16 .. total_size)
 16     u32    total_size       must equal byte length
@@ -114,8 +122,9 @@ document := str(name) enum(kind) optional(canvas[2]) optional(base_doc_index)
             u32(root_node_index) slice(exposure) slice(category) slice(str(behavior))
             tagged(canvas_scaler)  // v5 and later
 node     := u32(subtree_end) optional(component_doc_index) node_fields
-category := str(name) slice(state)
-state    := str(name) slice(patch) slice(state_reset)
+category := str(name) slice(state) optional(transition)   // transition: v7 and later
+state    := str(name) slice(patch) slice(state_reset) optional(transition)   // transition: v7 and later
+transition := f32(duration_ms) enum(ease) f32(delay_ms)
 state_reset := str(node_path) enum(property)
 patch    := str(node_path) enum(property) tagged(value)
 selection := str(category) str(state_name)
@@ -151,6 +160,12 @@ str      := u32(pool_relative_offset) u32(byte_length)
   or reference to the bleed property, provided no node enables a dynamic hint.
 - v6 appends `Node.dynamic` as two boolean words in order, `transform` then `color`. Both default to
   false in earlier blobs. The writer emits v6 when any node enables either hint.
+- v7 appends an optional transition to each category and to each state, after the fields above. Both are absent in
+  earlier blobs, which therefore have no transitions. The duration and delay are milliseconds, finite and
+  non-negative, and the ease is the numeric `ui_policy.motion.Ease` value, which must be a named ease other
+  than `unset` and `custom_curve`. The baker stores a category transition only when it is not instant, and a state
+  transition whenever one is declared, so an instant state override survives. The writer emits v7 when any category
+  or state has a transition, and the lowest fitting version otherwise.
 - The text string union keeps v1 tags 0 (literal) and 1 (localization key) with a string payload.
   Tag 4 holds an optional localization key followed by a u32 length, the raw
   [GKRT record](rich-text.md), and zero padding to a multiple of four bytes. Tags 2 and 3 are source-only.

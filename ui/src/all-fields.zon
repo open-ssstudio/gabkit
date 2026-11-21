@@ -88,5 +88,12 @@
         },
         .none = .{ .ready = .{} },
     },
+    .transitions = .{
+        .button = .{
+            .default = .{ .duration_ms = 120, .ease = .out_quad, .delay_ms = 10 },
+            .states = .{ .pressed = .{ .duration_ms = 60, .ease = .in_out_sine } },
+        },
+        .none = .{ .default = .{ .duration_ms = 200 } },
+    },
     .behaviors = .{"ButtonBehavior"},
 }

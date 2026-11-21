@@ -5,6 +5,7 @@ const schema = @import("schema.zig");
 const uib = @import("uib.zig");
 const text = @import("gk_ui_text_api");
 const draw = @import("draw.zig");
+const transition = @import("transition.zig");
 const Allocator = std.mem.Allocator;
 /// The high 32 bits store a generation. Authored nodes use generation zero.
 pub const Id = u64;
@@ -229,6 +230,9 @@ pub const Tree = struct {
     letterboxed: bool = true,
     has_safe_area_bleed: bool = false,
     state_writes: std.ArrayList(Write) = .empty,
+    /// Running state-change tweens, oldest first. Allocated once when the model declares a transition.
+    tweens: []transition.Slot = &.{},
+    tween_len: usize = 0,
     base_values: BaseValues,
     pending: std.ArrayList(schema.Node) = .empty,
     pending_ids: std.ArrayList(Index) = .empty,
@@ -281,6 +285,10 @@ pub const Tree = struct {
     }
 
     pub fn initDocument(a: Allocator, model: uib.Model, doc: u32, engine: ?text.Engine, maximum: ?u32) Error!Tree {
+        return initWith(a, model, doc, engine, maximum, true);
+    }
+
+    fn initWith(a: Allocator, model: uib.Model, doc: u32, engine: ?text.Engine, maximum: ?u32, with_tweens: bool) Error!Tree {
         if (doc >= model.documents.len) return error.UnknownElement;
         const count = uib.countInstancesWithLimit(a, model, doc, null, maximum) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -319,6 +327,12 @@ pub const Tree = struct {
         }
         const pending_index = try a.alloc(?usize, nodes.len);
         @memset(pending_index, null);
+        errdefer a.free(pending_index);
+        const tweens: []transition.Slot = if (with_tweens and transition.declared(model))
+            try a.alloc(transition.Slot, transition.capacity(nodes.len))
+        else
+            &.{};
+        errdefer if (tweens.len != 0) a.free(tweens);
         var t: Tree = .{
             .a = a,
             .model = model,
@@ -328,13 +342,13 @@ pub const Tree = struct {
             .engine = engine,
             .identity = next_identity.fetchAdd(1, .monotonic),
             .pending_index = pending_index,
+            .tweens = tweens,
             .base_values = base_values,
             .node_capacity = nodes.len,
             .pending_capacity = nodes.len,
             .static_count = @intCast(nodes.len),
             .max_nodes = uib.instanceLimit(model, maximum),
         };
-        errdefer a.free(pending_index);
         try t.layout_dirty.ensureTotalCapacity(a, nodes.len);
         errdefer t.layout_dirty.deinit(a);
         try t.paint_dirty.ensureTotalCapacity(a, nodes.len);
@@ -366,6 +380,7 @@ pub const Tree = struct {
         t.pending.deinit(t.a);
         t.pending_ids.deinit(t.a);
         t.state_writes.deinit(t.a);
+        if (t.tweens.len != 0) t.a.free(t.tweens);
         t.base_values.deinit(t.a);
         t.layout_dirty.deinit(t.a);
         t.paint_dirty.deinit(t.a);
@@ -420,7 +435,7 @@ pub const Tree = struct {
         if (t.components.getPtr(doc)) |pool| return pool;
         const template = try t.a.create(Tree);
         errdefer t.a.destroy(template);
-        template.* = try initDocument(t.a, t.model, doc, null, @intCast(t.max_nodes));
+        template.* = try initWith(t.a, t.model, doc, null, @intCast(t.max_nodes), false);
         errdefer template.deinit();
         var height: usize = 0;
         for (template.nodes) |node| {
@@ -526,6 +541,7 @@ pub const Tree = struct {
         if (t.nodes[root].component == null) return error.UnknownNode;
         const parent = t.nodes[root].parent.?;
         t.recycle(root);
+        t.dropStaleTweens();
         t.dropRemoved(&t.layout_dirty);
         t.dropRemoved(&t.paint_dirty);
         t.structureChanged(parent);
@@ -699,7 +715,8 @@ pub const Tree = struct {
     pub fn setValue(t: *Tree, node_id: Id, prop: schema.Property, value: schema.Value) Error!void {
         const id = t.slot(node_id) orelse return error.UnknownNode;
         if (!schema.validValue(prop, value) or (prop == .text and (value.text == .rich or value.text == .rich_key or value.text == .baked_rich))) return error.InvalidValue;
-        return t.setResolvedValue(id, prop, value);
+        try t.setResolvedValue(id, prop, value);
+        t.cancelTween(node_id, prop);
     }
 
     fn setResolvedValue(t: *Tree, id: Index, prop: schema.Property, value: schema.Value) Error!void {
@@ -935,7 +952,144 @@ pub const Tree = struct {
             try validateProperties(p, textureBounds(t.model, t.runtime_textures.items, id_texture));
         }
         if (!publish) return;
-        for (t.pending_ids.items, t.pending.items) |target, p| t.commit(target, t.nodes[target].p, p);
+        for (t.state_writes.items) |write| t.cancelTween(t.publicId(write.id), write.prop);
+        const tween = for (selections) |selection| {
+            if (findTransition(t.model, t.nodes[id].state_doc, selection)) |declared| break if (declared.instant()) null else declared;
+        } else null;
+        for (t.pending_ids.items, t.pending.items) |target, p| {
+            if (tween) |spec| t.commitTween(target, spec, p) else t.commit(target, t.nodes[target].p, p);
+        }
+    }
+
+    /// Commit a state's values, starting a tween for each property that interpolates and applying the rest now.
+    /// Visibility turning off is held until the tween ends. A property whose tween cannot start is applied now.
+    fn commitTween(t: *Tree, target: Index, spec: schema.Transition, new: schema.Node) void {
+        const old = t.nodes[target].p;
+        const id = t.publicId(target);
+        var now = new;
+        for (std.enums.values(schema.Property)) |prop| {
+            if (prop == .state) continue;
+            const to = schema.property(new, prop) orelse continue;
+            const from = schema.property(old, prop) orelse continue;
+            if (schema.equal(from, to)) continue;
+            const tween: ?transition.Slot = if (prop == .visible)
+                (if (from.boolean and !to.boolean) .{
+                    .node = id,
+                    .prop = prop,
+                    .shape = .hold,
+                    .from = @splat(0),
+                    .to = @splat(0),
+                    .delay = spec.delay_ms / 1000,
+                    .duration = spec.duration_ms / 1000,
+                    .ease = spec.ease,
+                } else null)
+            else if (transition.lane(prop, from)) |a| blk: {
+                const b = transition.lane(prop, to) orelse break :blk null;
+                if (a.shape != b.shape or a.size != b.size) break :blk null;
+                break :blk transition.Slot.start(id, prop, a, b, spec);
+            } else null;
+            const tw = tween orelse continue;
+            if (t.tween_len == t.tweens.len) continue;
+            // Reserve the tint storage now so that a step never allocates.
+            if (tw.shape == .color) t.nodes[target].owned_strings[2].ensureTotalCapacity(t.a, 7) catch continue;
+            t.tweens[t.tween_len] = tw;
+            t.tween_len += 1;
+            _ = assign(&now, prop, from);
+        }
+        t.commit(target, old, now);
+    }
+
+    fn cancelTween(t: *Tree, node: Id, prop: schema.Property) void {
+        for (t.tweens[0..t.tween_len], 0..) |tw, i| {
+            if (tw.node != node or tw.prop != prop) continue;
+            std.mem.copyForwards(transition.Slot, t.tweens[i..], t.tweens[i + 1 .. t.tween_len]);
+            t.tween_len -= 1;
+            return;
+        }
+    }
+
+    fn dropStaleTweens(t: *Tree) void {
+        var keep: usize = 0;
+        for (0..t.tween_len) |i| {
+            const tw = t.tweens[i];
+            if (t.slot(tw.node) == null) continue;
+            t.tweens[keep] = tw;
+            keep += 1;
+        }
+        t.tween_len = keep;
+    }
+
+    pub const TransitionStep = struct {
+        /// Tweens still running after the step.
+        running: usize,
+        /// Tweens that reached their target during the step.
+        finished: usize,
+    };
+
+    /// Advance every tween by `dt` seconds and write the blended values through the ordinary property path.
+    /// Allocation-free. A blend a property rejects, such as a negative size from an overshooting ease, is skipped
+    /// until the next step; the target itself was validated when the state was selected.
+    pub fn stepTransitions(t: *Tree, dt: f32) TransitionStep {
+        if (!(dt > 0) or !std.math.isFinite(dt)) return .{ .running = t.tween_len, .finished = 0 };
+        var keep: usize = 0;
+        var finished: usize = 0;
+        for (0..t.tween_len) |i| {
+            var tw = t.tweens[i];
+            const index = t.slot(tw.node) orelse continue;
+            tw.elapsed += dt;
+            const complete = tw.done();
+            if (complete or tw.active()) t.applyTween(index, tw);
+            if (complete) {
+                finished += 1;
+            } else {
+                t.tweens[keep] = tw;
+                keep += 1;
+            }
+        }
+        t.tween_len = keep;
+        return .{ .running = keep, .finished = finished };
+    }
+
+    fn applyTween(t: *Tree, index: Index, tw: transition.Slot) void {
+        var buf: [7]u8 = undefined;
+        const value = tw.value(&buf);
+        if (!schema.validValue(tw.prop, value)) return;
+        t.setResolvedValue(index, tw.prop, value) catch {};
+    }
+
+    /// Whether a tween is running on `root` or a descendant, or anywhere when `root` is null.
+    pub fn transitioning(t: *const Tree, root: ?Id) bool {
+        const top = if (root) |id| (t.slot(id) orelse return false) else null;
+        for (t.tweens[0..t.tween_len]) |tw| {
+            const index = t.slot(tw.node) orelse continue;
+            if (top == null or t.within(index, top.?)) return true;
+        }
+        return false;
+    }
+
+    /// Jump the tweens on `root` and its descendants, or all of them when `root` is null, to their targets.
+    pub fn finishTransitions(t: *Tree, root: ?Id) void {
+        const top = if (root) |id| (t.slot(id) orelse return) else null;
+        var keep: usize = 0;
+        for (0..t.tween_len) |i| {
+            const tw = t.tweens[i];
+            const index = t.slot(tw.node) orelse continue;
+            if (top == null or t.within(index, top.?)) {
+                var last = tw;
+                last.elapsed = last.delay + last.duration;
+                t.applyTween(index, last);
+            } else {
+                t.tweens[keep] = tw;
+                keep += 1;
+            }
+        }
+        t.tween_len = keep;
+    }
+
+    fn within(t: *const Tree, index: Index, root: Index) bool {
+        var at: ?Index = index;
+        while (at) |i| : (at = t.nodes[i].parent) if (i == root) return true;
+        return false;
     }
 
     fn commit(t: *Tree, id: Index, old: schema.Node, new: schema.Node) void {
@@ -1416,6 +1570,22 @@ fn findState(model: uib.Model, origin: ?u32, selection: schema.Selection) ?schem
             if (!schema.eql(group.name, selection.category)) continue;
             for (group.states) |state| {
                 if (schema.eql(state.name, selection.name)) return state;
+            }
+        }
+        current = d.base orelse model.nodes[d.root].component;
+    }
+    return null;
+}
+
+/// The transition for entering a selection's state: the state's own, else its category's.
+fn findTransition(model: uib.Model, origin: ?u32, selection: schema.Selection) ?schema.Transition {
+    var current = origin;
+    while (current) |doc| {
+        const d = model.documents[doc];
+        for (d.states) |group| {
+            if (!schema.eql(group.name, selection.category)) continue;
+            for (group.states) |state| {
+                if (schema.eql(state.name, selection.name)) return state.transition orelse group.transition;
             }
         }
         current = d.base orelse model.nodes[d.root].component;

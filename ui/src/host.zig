@@ -179,6 +179,24 @@ pub const Screen = struct {
         };
     }
 
+    pub const TransitionStep = tree.Tree.TransitionStep;
+
+    /// Advance state-change transitions by `dt` seconds, the unit of the host tick. Allocation-free.
+    /// A view's show or hide is complete when `finished != 0` and `transitioning(root)` is false.
+    pub fn step(s: *Screen, dt: f32) TransitionStep {
+        return s.runtime.stepTransitions(dt);
+    }
+
+    /// Whether a transition is running on the subtree of `root`, or anywhere when null.
+    pub fn transitioning(s: *const Screen, root: ?Id) bool {
+        return s.runtime.transitioning(root);
+    }
+
+    /// Jump the transitions on the subtree of `root`, or all of them when null, to their targets.
+    pub fn finishTransitions(s: *Screen, root: ?Id) void {
+        s.runtime.finishTransitions(root);
+    }
+
     pub fn node(s: *Screen, id: Id) NodeHandle {
         return .{ .screen = s, .id = id };
     }
@@ -293,6 +311,15 @@ pub const NodeHandle = struct {
 
     pub fn setState(n: NodeHandle, category: []const u8, name: []const u8) tree.Error!void {
         try n.screen.runtime.setState(n.id, category, name);
+    }
+
+    /// Whether a transition is running on this node or a descendant.
+    pub fn transitioning(n: NodeHandle) bool {
+        return n.screen.runtime.transitioning(n.id);
+    }
+
+    pub fn finishTransitions(n: NodeHandle) void {
+        n.screen.runtime.finishTransitions(n.id);
     }
 
     pub fn setPaintTransform(n: NodeHandle, transform: tree.PaintTransform) tree.Error!void {
