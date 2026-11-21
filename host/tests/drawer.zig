@@ -2122,16 +2122,20 @@ fn particleWorldSprite(sheet: gpu.SpriteSheet, layer: gpu.ParticleLayer, inst: g
         tint.b = mul255(tint.b, tint.a);
     }
     tint = .{ .r = mul255(tint.r, layer.tint.r), .g = mul255(tint.g, layer.tint.g), .b = mul255(tint.b, layer.tint.b), .a = mul255(tint.a, layer.tint.a) };
-    return .{ .sprite = .{
-        .texture = sheet.texture,
-        .layer = r.page,
-        .src = .{ .x = if (flip) sx + w else sx, .y = @floatFromInt(r.y), .w = if (flip) -w else w, .h = h },
-        .dst = .{ .x = cx - w * kx / 2, .y = cy - h * ky / 2, .w = w * kx, .h = h * ky },
-        .tint = tint,
-        .blend = layer.blend,
-        .filter = layer.filter,
-        .rotation = inst.rotation,
-    } };
+    return .{
+        .sprite = .{
+            .texture = sheet.texture,
+            .layer = r.page,
+            .src = .{ .x = if (flip) sx + w else sx, .y = @floatFromInt(r.y), .w = if (flip) -w else w, .h = h },
+            .dst = .{ .x = cx - w * kx / 2, .y = cy - h * ky / 2, .w = w * kx, .h = h * ky },
+            .tint = tint,
+            .blend = layer.blend,
+            .filter = layer.filter,
+            .rotation = inst.rotation,
+            // Only unrotated quads snap their edges like the shader; a rotated one snaps its anchor, tested separately.
+            .snap = layer.snap and inst.rotation == 0,
+        },
+    };
 }
 
 fn renderPixels(drawer: *gpu.Drawer, target: *gpu.Offscreen, layers: []const gpu.Layer, out: *[target_pixels]u8) !gpu.Stats {
@@ -2212,6 +2216,25 @@ fn expectQuarterTurn(a: *const [target_pixels]u8, b: *const [target_pixels]u8, a
     };
     try std.testing.expect(compared > 3000);
     try std.testing.expect(coveredPixels(a) > 60 and coveredPixels(b) > 60);
+}
+
+/// `b` is `a` mirrored vertically about the row boundary `ay` (an integer): pixel row y maps to 2 * ay - 1 - y.
+fn expectMirrorY(a: *const [target_pixels]u8, b: *const [target_pixels]u8, ay: i32, label: []const u8) !void {
+    var compared: usize = 0;
+    for (0..96) |py| for (0..96) |px| {
+        const y: i32 = @intCast(py);
+        const by = 2 * ay - 1 - y;
+        if (by < 0 or by >= 96) continue;
+        const from = a[(py * 96 + px) * 4 ..][0..4];
+        const to = b[(@as(usize, @intCast(by)) * 96 + px) * 4 ..][0..4];
+        if (!std.mem.eql(u8, from, to)) {
+            std.debug.print("vertical mirror ({s}): pixel ({d}, {d}) is {any}, its mirror is {any}\n", .{ label, px, py, from.*, to.* });
+            return error.PixelMismatch;
+        }
+        compared += 1;
+    };
+    try std.testing.expect(compared > 3000);
+    try std.testing.expect(coveredPixels(a) > 60 and !std.mem.eql(u8, a, b));
 }
 
 fn tintOf(r: u8, g: u8, b: u8, a: u8) u32 {
@@ -2310,6 +2333,48 @@ test "particle layer: rotation, tint, flip, scale_y, blends, order and bad input
     stretch[0].scale_y = 0;
     _ = try renderPixels(&drawer, &target, &.{.{ .particles = layer }}, &a);
     stretch[0].scale_y = 2;
+    _ = try renderPixels(&drawer, &target, &.{.{ .particles = layer }}, &b);
+    try std.testing.expectEqualSlices(u8, &a, &b);
+
+    // Negative scale_y mirrors vertically about the anchor row, before any rotation.
+    var mirrored = [1]gpu.ParticleInstance{.{ .x = 40, .y = 50, .scale = 1, .scale_y = 3, .region = 3 }};
+    layer = base;
+    layer.instances = &mirrored;
+    _ = try renderPixels(&drawer, &target, &.{.{ .particles = layer }}, &a);
+    mirrored[0].scale_y = -3;
+    _ = try renderPixels(&drawer, &target, &.{.{ .particles = layer }}, &b);
+    try expectMirrorY(&a, &b, 50, "scale_y -3");
+    mirrored[0].rotation = std.math.pi / 2.0;
+    _ = try renderPixels(&drawer, &target, &.{.{ .particles = layer }}, &a);
+    try expectQuarterTurn(&b, &a, 40, 50, "scale_y -3 turned");
+
+    // Snap: unrotated quads round their edges like the CPU's snap. A rotated quad rounds only its anchor, so the
+    // snapped render is the unsnapped render at the anchor rounded to the nearest pixel (within half a pixel of it).
+    var snapped = tinted;
+    for (&snapped, 0..) |*p, i| {
+        p.x += 0.37 * @as(f32, @floatFromInt(i + 1));
+        p.y += 0.62 - 0.21 * @as(f32, @floatFromInt(i));
+    }
+    layer = base;
+    layer.instances = &snapped;
+    layer.snap = true;
+    layer.scale = 1.5;
+    layer.origin = .{ 5.25, 0.5 };
+    try expectParticlesMatchWorld(&drawer, &target, &other, sheet, &.{layer}, "snap", 3, 0);
+    layer.blend = .straight_alpha;
+    layer.scale = 2;
+    layer.origin = .{ -7, 11.5 };
+    try expectParticlesMatchWorld(&drawer, &target, &other, sheet, &.{layer}, "snap, scale 2, straight", 3, 0);
+    var turned_one = [1]gpu.ParticleInstance{.{ .x = 30.3, .y = 70.6, .scale = 1, .rotation = 0.5, .region = 4 }};
+    layer = base;
+    layer.instances = &turned_one;
+    layer.snap = true;
+    _ = try renderPixels(&drawer, &target, &.{.{ .particles = layer }}, &a);
+    layer.snap = false;
+    _ = try renderPixels(&drawer, &target, &.{.{ .particles = layer }}, &b);
+    try std.testing.expect(!std.mem.eql(u8, &a, &b));
+    turned_one[0].x = 30;
+    turned_one[0].y = 71;
     _ = try renderPixels(&drawer, &target, &.{.{ .particles = layer }}, &b);
     try std.testing.expectEqualSlices(u8, &a, &b);
 

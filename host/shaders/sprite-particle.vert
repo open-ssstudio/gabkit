@@ -51,7 +51,8 @@ void main() {
 
     // Corner offsets from the pivot anchor: flip, then scale, then rotate about the anchor (radians, clockwise
     // positive in y-down target pixels). With no rotation this is SpriteSet.quad followed by Batch.quad, including
-    // edge snapping; a rotated quad snaps its anchor to whole pixels instead, as Batch.quad snaps a rotated origin.
+    // edge snapping. With a rotation, snap rounds the pivot anchor to a whole pixel (the quad then turns about it
+    // unsnapped); that is not Batch.quad's rounding of a rotated sprite's top-left corner.
     vec2 offset = trim - pivot;
     offset.x = flip ? -offset.x - size.x : offset.x;
     vec2 k = vec2(scale, scaleY) * sheet.x;
