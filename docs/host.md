@@ -768,15 +768,19 @@ zero). The instance tint is straight: the shader premultiplies it when the layer
 premultiplies as for sprites. The region lookup, clamp and snap code is textually identical to
 `sprite-instanced.vert` (the shader build has no include step that would leave the army shader's artifacts untouched),
 so keep the two in step. With rotation 0 the quad matches `sprite-instanced.vert` exactly, including edge snapping;
-with a rotation, `snap` rounds the anchor to a whole pixel (as `Batch.quad` rounds a rotated origin). It adds two
-pipelines, premultiplied-over and straight-over, beside the instanced pair, created in `Set.init` so warm covers them.
+with a rotation, `snap` rounds the pivot anchor to a whole pixel and the quad then turns about it unsnapped (within half
+a pixel of the unsnapped position; this is not `Batch.quad`'s rounding of a rotated sprite's top-left corner). It adds
+two pipelines, premultiplied-over and straight-over, beside the instanced pair, created in `Set.init` so warm covers them.
 
 Particles change every frame, so there is no residency: each slot owns a second storage buffer (`particles`) with its
 staging buffer, grown to a power of two at frame boundaries, and every frame stages all particle layers back to back,
 each draw getting a base in 32-byte records. Sprite layers keep their own 16-byte buffer, their leading resident layers
 and `max_resident`/`revision`/Debug fingerprint checks exactly as before; a frame with both uploads both buffers.
 `Stats.quads` counts particles too, `Stats.draws` counts one draw per layer, and `Stats.particle_upload_bytes` reports
-`32 * n` (separate from `instance_upload_bytes`). Zero allocation per frame holds once warm.
+`32 * n` (separate from `instance_upload_bytes`). Zero allocation per frame holds once warm, with this contract: warm
+with a particle layer at the peak particle count (pass it in `WarmOptions.frame`). The particle buffer grows to a power of
+two at a frame boundary, and the growth allocates through SDL, so a frame with more particles than warm saw allocates
+once per slot. Warm reserves all three slots, creates the particle pipelines and tracks the sheet's texture.
 
 ## Audio
 

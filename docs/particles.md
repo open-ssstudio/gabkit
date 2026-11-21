@@ -248,8 +248,12 @@ const used = host.particles.particleLayers(&layers, &records, instances[0..n], s
   straight colour and alpha (the shader premultiplies for premultiplied blends).
 - Draw order is blend by blend (the order of `layer_blends`), not the emit order, so particles of different blends do
   not interleave by `renderer.layer` or emitter. Within a blend the emit order holds. When exact interleaving matters,
-  or an instance has no region (a solid square, which the particle layer skips), use `world`, which draws one command per
-  instance in emit order.
+  use `world`, which draws one command per instance in emit order.
+- An instance without a region is a solid square, which the particle layer cannot draw: `particleInstances` skips it and
+  counts it in `diag.solids`. `host.particles.solids(&squares, instances[0..n], view)` writes those as `gpu.World` solid
+  squares (the same ones `world` draws, without rotation) to submit as a `.world` layer after the particle layers, so
+  they sit on top rather than in emit order. `fx-preview` does this, so an effect without a `.texture` draws fully in
+  both modes.
 - `world` writes one `gpu.World` per instance: a sprite with the region's page, rotation, a per-particle tint
   (premultiplied for the premultiplied blends) and the blend mapped from the effect and the page's alpha mode. An
   instance without a region becomes a solid square (which does not rotate); so does one naming a region the set lacks,
