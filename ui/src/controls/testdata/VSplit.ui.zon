@@ -1,0 +1,14 @@
+.{
+    .kind = .component,
+    .name = "VSplit",
+    .root = .{
+        .name = "VSplit",
+        .layout = .{ .column = .{} },
+        .children = .{
+            .{ .name = "First", .size = .{ .w = .fill, .h = .fill } },
+            .{ .name = "Divider", .instance = "DivH" },
+            .{ .name = "Second", .size = .{ .w = .fill, .h = .fill } },
+        },
+    },
+    .behaviors = .{"splitter"},
+}

@@ -1,0 +1,14 @@
+.{
+    .kind = .component,
+    .name = "DivV",
+    .root = .{ .name = "DivV", .size = .{ .w = 6, .h = .fill } },
+    .states = .{
+        .divider = .{
+            .enabled = .{.{ "", .alpha, 20 }},
+            .highlighted = .{.{ "", .alpha, 30 }},
+            .pushed = .{.{ "", .alpha, 40 }},
+            .disabled = .{.{ "", .alpha, 50 }},
+            .focused = .{.{ "", .alpha, 60 }},
+        },
+    },
+}

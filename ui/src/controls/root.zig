@@ -9,6 +9,9 @@ pub const scroll = @import("scroll.zig");
 pub const controls = @import("controls.zig");
 pub const widgets = @import("widgets.zig");
 pub const lists = @import("list.zig");
+pub const menus = @import("menus.zig");
+pub const panels = @import("panels.zig");
+pub const color = @import("color.zig");
 pub const Editor = edit.Editor;
 pub const TextInput = text_input.TextInput;
 pub const Controls = controls.Controls;
@@ -23,4 +26,7 @@ test {
     _ = @import("controls.zig");
     _ = @import("widgets.zig");
     _ = @import("list.zig");
+    _ = @import("menus.zig");
+    _ = @import("panels.zig");
+    _ = @import("color.zig");
 }

@@ -1,0 +1,20 @@
+// U4e: a menu bar, nested splitters (left | (canvas over bottom)), two colour pickers (one in a popup) and the menu popups.
+.{
+    .kind = .screen,
+    .name = "Editor",
+    .canvas = .{ 240, 600 },
+    .root = .{
+        .name = "Root",
+        .children = .{
+            .{ .name = "Bar", .instance = "MBar", .overrides = .{ .x = 0, .y = 0 } },
+            .{ .name = "Outer", .instance = "HSplit", .overrides = .{ .x = 0, .y = 30, .w = 240, .h = 200 } },
+            .{ .name = "Pick", .instance = "Picker", .overrides = .{ .x = 0, .y = 240 } },
+            .{ .name = "Button", .instance = "Btn", .overrides = .{ .x = 150, .y = 240 } },
+            // Popups are the last children of the root.
+            .{ .name = "PickPop", .instance = "Picker", .overrides = .{ .x = 0, .y = 0, .visible = false } },
+            .{ .name = "Menu0", .instance = "MPopup", .overrides = .{ .x = 0, .y = 0, .visible = false } },
+            .{ .name = "Menu1", .instance = "MPopup", .overrides = .{ .x = 0, .y = 0, .visible = false } },
+            .{ .name = "Menu2", .instance = "MPopup", .overrides = .{ .x = 0, .y = 0, .visible = false } },
+        },
+    },
+}

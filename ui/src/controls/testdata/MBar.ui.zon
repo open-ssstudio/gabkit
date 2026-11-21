@@ -1,0 +1,15 @@
+.{
+    .kind = .component,
+    .name = "MBar",
+    .root = .{
+        .name = "MBar",
+        .size = .{ .w = 240, .h = 24 },
+        .layout = .{ .row = .{} },
+        .children = .{
+            .{ .name = "item1", .instance = "MBarItem", .overrides = .{ .@"Label.text" = "File" } },
+            .{ .name = "item2", .instance = "MBarItem", .overrides = .{ .@"Label.text" = "Edit" } },
+            .{ .name = "item3", .instance = "MBarItem", .overrides = .{ .@"Label.text" = "View" } },
+        },
+    },
+    .behaviors = .{"menu_bar"},
+}
