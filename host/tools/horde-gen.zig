@@ -3,22 +3,22 @@
 const std = @import("std");
 
 const tau: f32 = std.math.tau;
-const ss = 2; // supersampling factor
+pub const ss = 2; // supersampling factor
 const max_w = 192;
 const max_h = 192;
 const frame_w = 128;
 const frame_h = 128;
 const hi_w = max_w * ss;
 
-const Color = struct {
+pub const Color = struct {
     r: f32,
     g: f32,
     b: f32,
     a: f32 = 1,
 };
 
-const ink = Color{ .r = 0.055, .g = 0.06, .b = 0.10 };
-const white = Color{ .r = 1, .g = 1, .b = 1 };
+pub const ink = Color{ .r = 0.055, .g = 0.06, .b = 0.10 };
+pub const white = Color{ .r = 1, .g = 1, .b = 1 };
 const shadow_c = Color{ .r = 0.01, .g = 0.02, .b = 0.05, .a = 0.32 };
 
 const blob_body = Color{ .r = 0.25, .g = 0.85, .b = 0.45 };
@@ -56,7 +56,7 @@ const png = struct {
     }
 };
 
-fn clear(w: i32, h: i32) void {
+pub fn clear(w: i32, h: i32) void {
     canvas_w = w;
     canvas_h = h;
     const transparent = Color{ .r = 0, .g = 0, .b = 0, .a = 0 };
@@ -65,7 +65,7 @@ fn clear(w: i32, h: i32) void {
     }
 }
 
-fn put(ix: i32, iy: i32, c: Color) void {
+pub fn put(ix: i32, iy: i32, c: Color) void {
     if (ix < 0 or iy < 0 or ix >= canvas_w * ss or iy >= canvas_h * ss) return;
     const i: usize = @intCast(iy * hi_w + ix);
     const d = &hi[i];
@@ -77,7 +77,7 @@ fn put(ix: i32, iy: i32, c: Color) void {
     d.a = a + d.a * (1 - a);
 }
 
-fn ellipse(cx: f32, cy: f32, rx: f32, ry: f32, c: Color) void {
+pub fn ellipse(cx: f32, cy: f32, rx: f32, ry: f32, c: Color) void {
     if (rx <= 0 or ry <= 0) return;
     const s: f32 = ss;
     var iy: i32 = @intFromFloat(@floor((cy - ry) * s));
@@ -95,7 +95,7 @@ fn ellipse(cx: f32, cy: f32, rx: f32, ry: f32, c: Color) void {
     }
 }
 
-fn rotEllipse(cx: f32, cy: f32, rx: f32, ry: f32, angle: f32, c: Color) void {
+pub fn rotEllipse(cx: f32, cy: f32, rx: f32, ry: f32, angle: f32, c: Color) void {
     const ca = @cos(angle);
     const sa = @sin(angle);
     const r = @max(rx, ry);
@@ -117,7 +117,7 @@ fn rotEllipse(cx: f32, cy: f32, rx: f32, ry: f32, angle: f32, c: Color) void {
     }
 }
 
-fn ring(cx: f32, cy: f32, radius: f32, thickness: f32, c: Color) void {
+pub fn ring(cx: f32, cy: f32, radius: f32, thickness: f32, c: Color) void {
     const s: f32 = ss;
     const outer = radius + thickness * 0.5;
     var iy: i32 = @intFromFloat(@floor((cy - outer) * s));
@@ -134,7 +134,7 @@ fn ring(cx: f32, cy: f32, radius: f32, thickness: f32, c: Color) void {
     }
 }
 
-fn capsule(x0: f32, y0: f32, x1: f32, y1: f32, r: f32, c: Color) void {
+pub fn capsule(x0: f32, y0: f32, x1: f32, y1: f32, r: f32, c: Color) void {
     const s: f32 = ss;
     var iy: i32 = @intFromFloat(@floor((@min(y0, y1) - r) * s));
     const iy_end: i32 = @intFromFloat(@ceil((@max(y0, y1) + r) * s));
@@ -156,7 +156,7 @@ fn capsule(x0: f32, y0: f32, x1: f32, y1: f32, r: f32, c: Color) void {
     }
 }
 
-fn eye(x: f32, y: f32, r: f32, look_x: f32) void {
+pub fn eye(x: f32, y: f32, r: f32, look_x: f32) void {
     ellipse(x, y, r, r, white);
     ellipse(x + look_x, y, r * 0.55, r * 0.55, ink);
     ellipse(x + look_x - r * 0.22, y - r * 0.25, r * 0.18, r * 0.18, white);
@@ -388,7 +388,7 @@ fn kindName(kind: Kind) []const u8 {
     return @tagName(kind);
 }
 
-fn emit(io: std.Io, out: std.Io.Dir, a: std.mem.Allocator, name: []const u8) !void {
+pub fn emit(io: std.Io, out: std.Io.Dir, a: std.mem.Allocator, name: []const u8) !void {
     const w: usize = @intCast(canvas_w);
     const h: usize = @intCast(canvas_h);
     const inv: f32 = 1.0 / @as(f32, ss * ss);
