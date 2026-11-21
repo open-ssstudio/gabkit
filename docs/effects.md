@@ -257,6 +257,8 @@ All of these need `-Deffekseer=true`.
   models, culling under both camera handedness, every blend mode's pixels (opacity, normal, add, subtract, multiply),
   pipeline keys, the frame-failure recovery, reload keeping its magnification, GPU particle sprites, trails and meshes, reproducible runs, the capability-off path and zero allocation
   and pipeline growth in warm frames.
+- `zig build fx-bench -Deffekseer=true` plays one of the samples next to GabKit's particle module and prints the CPU, draw, upload and
+  allocation comparison (see `docs/particles.md`, "Benchmark vs Effekseer").
 - `zig build efk-demo -Deffekseer=true` (`--check`, `--shot FILE.png [--at S]`, `--video FILE.mp4 --seconds S`, `--only EFFECT`,
   `--watch DIR`) draws a ground, effects layer 0, a translucent pillar and effects layer 1. The effects are Effekseer's
   samples (MIT) in `tests/data/efk/`.
