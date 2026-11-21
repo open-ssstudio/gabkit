@@ -1,0 +1,23 @@
+// A one-shot burst of sparks flying out of a hit. Additive, so overlaps glow.
+.{
+    .duration = 0.3,
+    .lifetime = .{ .range = .{ 0.25, 0.5 } },
+    .speed = .{ .range = .{ 320, 720 } },
+    .size = .{ .range = .{ 36, 64 } },
+    .rotation = .{ .range = .{ 0, 360 } },
+    // Each spark picks a random point on this warm gradient.
+    .color = .{ .gradient = .{
+        .{ 0, 1, 0.95, 0.7, 1 },
+        .{ 1, 1, 0.55, 0.15, 1 },
+    } },
+    .gravity = .{ 0, 260 },
+    .drag = 5,
+    .emission = .{ .bursts = .{.{ .count = 12, .count_max = 18 }} },
+    .shape = .{ .random_direction = true },
+    .over_lifetime = .{
+        .size = .{ .curve = .{ .{ 0, 1 }, .{ 0.5, 0.75 }, .{ 1, 0 } } },
+        .alpha = .{ .curve = .{ .{ 0, 1 }, .{ 0.6, 1 }, .{ 1, 0 } } },
+    },
+    .texture = .{ .clip = "star" },
+    .renderer = .{ .blend = .additive },
+}

@@ -14,6 +14,7 @@ pub const flow = @import("gk_flow");
 pub const sequencing = @import("gk_sequencing");
 pub const motion = @import("gk_motion");
 pub const ui_policy = @import("gk_ui_policy");
+pub const particles = @import("gk_particles");
 
 pub const Status = foundation.Status;
 pub const Rng = rng.Rng;

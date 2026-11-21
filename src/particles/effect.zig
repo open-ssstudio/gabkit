@@ -1,0 +1,152 @@
+//! The effect definition: one struct whose fields mirror Unity's Shuriken modules. Every field has a default, so a
+//! minimal effect is a few lines of ZON. The same type is imported at compile time (`@as(Effect, @import("x.zon"))`)
+//! and parsed at run time (`load.zig`). Reference: docs/particles.md.
+//!
+//! Coordinates are screen pixels with y down. Angles are degrees, 0 = +x, 90 = down, -90 = up, positive clockwise.
+
+const value = @import("value.zig");
+
+pub const Scalar = value.Scalar;
+pub const ColorValue = value.ColorValue;
+
+pub const Space = enum { world, local };
+/// `alpha` and `additive` follow the sprite page's alpha mode in the host adapter; `premultiplied` forces
+/// premultiplied-over.
+pub const Blend = enum { alpha, premultiplied, additive };
+/// Draw order of one effect's particles: `oldest_first` draws the oldest first (youngest on top).
+pub const Sort = enum { none, oldest_first, youngest_first };
+
+pub const Burst = struct {
+    /// Seconds after the effect's start delay.
+    time: f32 = 0,
+    count: u32 = 1,
+    /// When above `count`, the burst emits a random number in `count..count_max`.
+    count_max: u32 = 0,
+    /// How many times it fires, `interval` seconds apart. 0 repeats until the effect stops.
+    cycles: u32 = 1,
+    interval: f32 = 0.1,
+};
+
+pub const Emission = struct {
+    /// Particles per second while the effect emits.
+    rate: f32 = 0,
+    bursts: []const Burst = &.{},
+};
+
+pub const ShapeKind = enum { point, circle, rectangle, line };
+
+/// Where particles spawn and which way they initially fly. Fields a kind does not use are ignored.
+pub const Shape = struct {
+    kind: ShapeKind = .point,
+    /// circle: radius in pixels.
+    radius: f32 = 0,
+    /// circle: the sector in degrees, centred on `angle`.
+    arc: f32 = 360,
+    /// circle: spawn on the rim only.
+    edge: bool = false,
+    /// rectangle: width and height in pixels.
+    size: [2]f32 = .{ 0, 0 },
+    /// line: length in pixels along x.
+    length: f32 = 0,
+    /// Direction of travel (point, rectangle, line) or centre of the arc (circle; particles fly outward).
+    angle: f32 = -90,
+    /// Cone width in degrees around the direction: each particle deviates by up to half of it either way.
+    spread: f32 = 0,
+    /// Ignore `angle` and `spread`: any direction.
+    random_direction: bool = false,
+};
+
+/// Added on top of the particle's own motion. Scalars are read at the particle's life, 0..1.
+pub const OverLifetime = struct {
+    /// Pixels per second.
+    velocity_x: ?Scalar = null,
+    velocity_y: ?Scalar = null,
+    /// Pixels per second away from the spawn centre.
+    radial: ?Scalar = null,
+    /// Multiplies the start size.
+    size: ?Scalar = null,
+    /// Multiplies the start colour.
+    color: ?ColorValue = null,
+    /// Multiplies the colour's alpha.
+    alpha: ?Scalar = null,
+    /// Degrees per second.
+    angular_velocity: ?Scalar = null,
+};
+
+pub const Play = enum {
+    /// The frame list spreads evenly over the particle's life.
+    over_lifetime,
+    /// `fps` frames per second from the particle's birth.
+    fps,
+    /// One frame for the particle's whole life (with `random_start`, a random variant).
+    still,
+};
+
+pub const Texture = struct {
+    /// Region ids of the sprite set. Empty with no `clip`: the host draws a solid square.
+    frames: []const u16 = &.{},
+    /// A clip of the sprite set by name; its frames replace `frames`.
+    clip: ?[]const u8 = null,
+    play: Play = .over_lifetime,
+    fps: f32 = 12,
+    /// fps: wrap around at the end; otherwise hold the last frame.
+    loop: bool = true,
+    /// Start on a random frame.
+    random_start: bool = false,
+};
+
+pub const Renderer = struct {
+    blend: Blend = .alpha,
+    sort: Sort = .none,
+    /// Draw-order hint for the caller; instances come out sorted by it, lowest first.
+    layer: i8 = 0,
+};
+
+/// Plays another effect where a particle is born or dies. It runs on its own emitter slot and its own particle
+/// budget share (the system's pools), starting at the next step.
+pub const SubEmitter = struct {
+    effect: Effect,
+    /// The child's tint is the particle's colour at that moment instead of the parent's tint.
+    inherit_color: bool = false,
+};
+
+pub const SubEmitters = struct {
+    on_birth: []const SubEmitter = &.{},
+    on_death: []const SubEmitter = &.{},
+};
+
+/// How deep sub-emitter effects may nest.
+pub const max_sub_depth = 3;
+
+pub const Effect = struct {
+    // Main module.
+    /// Length of one emission cycle in seconds.
+    duration: f32 = 1,
+    /// Repeat the cycle until stopped.
+    looping: bool = false,
+    start_delay: f32 = 0,
+    /// Seconds. As a curve, the key time is the cycle's normalized time. Applies to every start value below.
+    lifetime: Scalar = .{ .constant = 1 },
+    /// Initial speed in pixels per second.
+    speed: Scalar = .{ .constant = 0 },
+    /// Start size in pixels: the longer edge of the sprite.
+    size: Scalar = .{ .constant = 16 },
+    /// Start rotation in degrees.
+    rotation: Scalar = .{ .constant = 0 },
+    color: ColorValue = .{ .constant = .{ 1, 1, 1, 1 } },
+    /// Pixels per second squared.
+    gravity: [2]f32 = .{ 0, 0 },
+    /// Exponential velocity decay per second: `v *= exp(-drag * dt)`.
+    drag: f32 = 0,
+    /// `local` moves particles with the emitter.
+    space: Space = .world,
+    /// Cap on this effect instance's live particles.
+    max_particles: u32 = 256,
+
+    emission: Emission = .{},
+    shape: Shape = .{},
+    over_lifetime: OverLifetime = .{},
+    texture: Texture = .{},
+    renderer: Renderer = .{},
+    sub_emitters: SubEmitters = .{},
+};
