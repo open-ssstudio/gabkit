@@ -420,10 +420,12 @@ reports the instance transfer.
 
 Each fenced frame slot owns one instance storage buffer and its staging buffer, grown to a power of two at
 frame boundaries like the paint table. All sprites layers of a frame append to that buffer in order, and each
-draw gets its base. `SpriteLayer.revision` works like `UiLayer.revision`: when every sprites layer in the
-frame has a revision, and a slot already holds the same revision, slice pointer and length for each of them in
-order (at most `max_resident` = 8 layers), the slot stages and copies nothing. A slot catches up the first time
-it meets a new revision, so a changed revision uploads once on each of the three slots over three frames.
+draw gets its base. `SpriteLayer.revision` works like `UiLayer.revision`: a slot keeps the leading sprites
+layers it already holds with the same revision, slice pointer and length (at most `max_resident` = 8), and
+stages and copies only the layers after the first mismatch, null revision or growth. Put static layers, such as
+decor, before a per-frame crowd layer with a null revision, so the crowd alone uploads each frame. A slot
+catches up the first time it meets a new revision, so a changed revision uploads once on each of the three
+slots over three frames.
 Mutating instances in place without a new revision can alternate old and new contents between frames, because
 slots that already hold the revision keep their copy; Debug fingerprints resident instances and panics. Leave the revision null for data that
 changes every frame, which stages `16 * n` bytes. Warm accepts a boot frame with sprites layers. Zero
@@ -705,6 +707,18 @@ draws (the background and the sprites) and at most three draws overall, all thre
 clip played and an impact event. It also prints the median update, build (sort included, and shown
 separately), prepare, staging and encode times from `Frame.profile`, and the mean upload bytes per frame. `zig build test` runs
 `--check` from the debug modules; without a Vulkan device it prints `horde check skipped:` and passes.
+
+`zig build army` is the large-crowd companion (`tools/army.zig`, art from `tools/army-gen.zig`, which imports horde-gen's raster
+helpers; both demos share `tools/demo-common.zig` for the HUD, CPU clock and ffmpeg pipe). Tents spawn soldiers, a free soldier
+takes a slot in the nearest open squad of its team within 1200 units of its tent (else a squad forms beside the tent), and a full
+10 x 10 squad marches along waypoints, halting to strike in a front-to-back wave. The field grows with `--count` (default 20,000,
+max 200,000; `--prefill` seats everyone at the start). Three layers: a `.world` background, a static decor `.sprites` layer with a
+constant `revision`, and one `.sprites` layer for shadows then Y-sorted soldiers and tents. The persistent order is resorted with
+`resortByY` each frame and only the y range in view is walked, so the camera (`origin`, `scale`) is the only thing that changes
+when it pans or zooms. `--check` runs 600 frames offscreen at 1920 x 1080 and asserts zero allocation after warm-up, one draw for the
+crowd and at most four overall, instance uploads equal to the crowd layer alone after warm-up (the decor stays resident),
+full population with nobody free,
+a sorted order and culling. `--video FILE.mp4` records 20 s at 60 fps (plus a 960 x 540 Discord copy), `--shot FILE.png` one frame.
 
 ```sh
 zig build example -- <resss02.uib> <asset-base> <font-asset-root> [screenshot.png]

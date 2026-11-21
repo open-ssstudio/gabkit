@@ -1986,6 +1986,25 @@ test "sprite layer matches world sprites, skips resident instances and survives 
     try other.readRgba(&b);
     try std.testing.expectEqualSlices(u8, &b, &a);
 
+    // Once every slot holds a first layer, a changed second layer is copied to its own base and the
+    // first layer's bytes stay put.
+    var kept = base;
+    kept.revision = 7;
+    var staged = base;
+    for (0..3) |_| _ = try drawer.render(target, .{ .layers = &.{ .{ .sprites = kept }, .{ .sprites = staged } } });
+    var moved = sheet_instances;
+    for (&moved) |*inst| inst.x += 9;
+    staged.instances = &moved;
+    const partial = try drawer.render(target, .{ .layers = &.{ .{ .sprites = kept }, .{ .sprites = staged } } });
+    try std.testing.expectEqual(sheet_instances.len * @sizeOf(gpu.SpriteInstance), partial.instance_upload_bytes);
+    var both: [2 * sheet_instances.len]gpu.World = undefined;
+    for (both[0..sheet_instances.len], &sheet_instances) |*command, inst| command.* = sheetWorldSprite(sheet, base, inst);
+    for (both[sheet_instances.len..], &moved) |*command, inst| command.* = sheetWorldSprite(sheet, base, inst);
+    _ = try drawer.render(other, .{ .layers = &.{.{ .world = &both }} });
+    try target.readRgba(&a);
+    try other.readRgba(&b);
+    try std.testing.expectEqualSlices(u8, &b, &a);
+
     // An empty layer draws nothing.
     const empty = try drawer.render(target, .{ .layers = &.{.{ .sprites = .{ .sheet = sheet, .instances = &.{} } }} });
     try std.testing.expectEqual(@as(usize, 0), empty.draws);
@@ -2050,16 +2069,17 @@ fn checkResidentInstances(drawer: *gpu.Drawer, target: gpu.Offscreen, sheet: gpu
     try std.testing.expectEqual(sdl_calls, Memory.calls.load(.monotonic));
 
     // Fifteen instances outgrow the buffers, which grow at a frame boundary like the paint table.
-    // A second layer without a revision keeps the whole frame staging.
+    // Once each slot holds the first layer, only the second layer, which has no revision, stages.
     layer.revision = 3;
     var second = layer;
     second.revision = null;
     second.instances = &sheet_instances;
     frame.layers = &.{ .{ .sprites = layer }, .{ .sprites = second } };
-    for (0..4) |_| try std.testing.expectEqual(2 * bytes - stride, (try drawer.render(target, frame)).instance_upload_bytes);
+    for (0..3) |_| try std.testing.expectEqual(2 * bytes - stride, (try drawer.render(target, frame)).instance_upload_bytes);
+    for (0..3) |_| try std.testing.expectEqual(bytes, (try drawer.render(target, frame)).instance_upload_bytes);
     second.revision = 4;
     frame.layers = &.{ .{ .sprites = layer }, .{ .sprites = second } };
-    for (0..3) |_| try std.testing.expectEqual(2 * bytes - stride, (try drawer.render(target, frame)).instance_upload_bytes);
+    for (0..3) |_| try std.testing.expectEqual(bytes, (try drawer.render(target, frame)).instance_upload_bytes);
     for (0..4) |_| try std.testing.expectEqual(@as(usize, 0), (try drawer.render(target, frame)).instance_upload_bytes);
     try drawer.wait();
 

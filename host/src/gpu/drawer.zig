@@ -72,8 +72,8 @@ pub const SpriteLayer = struct {
     /// Advance it whenever instance contents change, including in place. Each of the three frame
     /// slots skips staging and copying while revision and slice identity match what it holds, so a
     /// missed bump can alternate old and new contents between frames; Debug fingerprints the
-    /// instances and panics instead. Every sprite layer of the frame needs one, and a frame may
-    /// hold at most `max_resident` of them, for this to apply.
+    /// instances and panics instead. The skip covers the leading sprite layers that carry one,
+    /// up to `max_resident`, so put static layers before a per-frame layer with a null revision.
     revision: ?u64 = null,
 };
 
@@ -1931,31 +1931,36 @@ pub const Drawer = struct {
         if (draws.len == 0) return 0;
         const device = drawer.device;
         if (try slot.instances.reserve(device, drawer.instance_count, @sizeOf(SpriteInstance))) slot.resident_len = 0;
-        resident: {
-            if (slot.resident_len != draws.len) break :resident;
-            for (draws, slot.resident[0..draws.len]) |d, r| {
-                const revision = d.layer.revision orelse break :resident;
-                if (revision != r.revision or d.layer.instances.ptr != r.instances.ptr or d.layer.instances.len != r.instances.len) break :resident;
-                if (check_revision and r.fingerprint != instanceFingerprint(d.layer.instances))
-                    @panic("SpriteLayer instances changed without advancing revision");
-            }
-            return 0;
+        // Leading layers the slot still holds keep their bytes: their bases depend only on earlier layers.
+        var keep: usize = 0;
+        while (keep < @min(draws.len, slot.resident_len)) : (keep += 1) {
+            const d = draws[keep];
+            const r = slot.resident[keep];
+            const revision = d.layer.revision orelse break;
+            if (revision != r.revision or d.layer.instances.ptr != r.instances.ptr or d.layer.instances.len != r.instances.len) break;
+            if (check_revision and r.fingerprint != instanceFingerprint(d.layer.instances))
+                @panic("SpriteLayer instances changed without advancing revision");
         }
-        // Resident again only after the copy is submitted.
-        slot.resident_len = 0;
-        for (draws) |d| try slot.instances.stage(device, d.base * @sizeOf(SpriteInstance), std.mem.sliceAsBytes(d.layer.instances));
-        return @as(usize, drawer.instance_count) * @sizeOf(SpriteInstance);
+        // The rest is resident again only after the copy is submitted.
+        slot.resident_len = keep;
+        if (keep == draws.len) return 0;
+        for (draws[keep..]) |d| try slot.instances.stage(device, d.base * @sizeOf(SpriteInstance), std.mem.sliceAsBytes(d.layer.instances));
+        return (@as(usize, drawer.instance_count) - draws[keep].base) * @sizeOf(SpriteInstance);
     }
 
+    /// Extend the slot's resident prefix through the leading layers that carry a revision.
     fn markResident(drawer: *const Drawer, slot: *Slot) void {
         const draws = drawer.sprite_draws.items;
-        if (draws.len > max_resident) return;
-        for (draws, 0..) |d, i| slot.resident[i] = .{
-            .revision = d.layer.revision orelse return,
-            .instances = d.layer.instances,
-            .fingerprint = if (check_revision) instanceFingerprint(d.layer.instances) else {},
-        };
-        slot.resident_len = draws.len;
+        var i = slot.resident_len;
+        while (i < @min(draws.len, max_resident)) : (i += 1) {
+            const d = draws[i];
+            slot.resident[i] = .{
+                .revision = d.layer.revision orelse break,
+                .instances = d.layer.instances,
+                .fingerprint = if (check_revision) instanceFingerprint(d.layer.instances) else {},
+            };
+        }
+        slot.resident_len = i;
     }
 
     fn renderTarget(drawer: *Drawer, target: Target, frame: Frame, pipelines: pipeline.Set, start: u64) !Stats {
@@ -2055,8 +2060,11 @@ pub const Drawer = struct {
                 .buffer = slot.paint.buffer,
                 .size = @intCast(paint_bytes),
             }, false);
-            if (instance_bytes != 0) sdl.SDL_UploadToGPUBuffer(copy, &.{ .transfer_buffer = slot.instances.staging }, &.{
+            // Staged instances are always the suffix after the resident layers.
+            const instance_offset: u32 = @intCast(@as(usize, drawer.instance_count) * @sizeOf(SpriteInstance) - instance_bytes);
+            if (instance_bytes != 0) sdl.SDL_UploadToGPUBuffer(copy, &.{ .transfer_buffer = slot.instances.staging, .offset = instance_offset }, &.{
                 .buffer = slot.instances.buffer,
+                .offset = instance_offset,
                 .size = @intCast(instance_bytes),
             }, false);
             for (ranges) |range| {
