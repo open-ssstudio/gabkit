@@ -30,8 +30,10 @@ pub const FileLoader = struct {
 pub const Options = struct {
     /// Capacity of the instance pool (particles and nodes across all playing effects).
     max_instances: u31 = 4000,
-    /// Backs everything Effekseer allocates. Effekseer keeps its allocator process-wide, so every live manager
-    /// must pass the same one (or none). Only called from the thread that drives the manager.
+    /// Backs Effekseer's custom-allocator containers and instance globals; the rest of Effekseer uses global
+    /// new/malloc. Effekseer keeps its allocator process-wide, so every live manager and loaded effect must agree
+    /// on one (or none). Effekseer does not check for failure, so running out of memory panics. Only called from
+    /// the thread that drives the manager.
     allocator: ?std.mem.Allocator = null,
 };
 
@@ -46,18 +48,27 @@ pub const LoadOptions = struct {
 pub const Effect = struct {
     ptr: *c.gk_efk_effect,
 
-    /// Release every effect before `Manager.deinit`.
+    /// Valid before or after `Manager.deinit`; an unreleased effect keeps the allocator in force.
     pub fn release(self: Effect) void {
         c.gk_efk_effect_release(self.ptr);
+        dropAllocatorRef();
     }
 };
 
-// Effekseer's allocator is a process-wide pair of hooks, so the Zig allocator behind it is too.
+// Effekseer's allocator is a process-wide pair of hooks, so the Zig allocator behind it is too. Every live manager
+// and effect holds a reference, mirroring the wrapper, so memory is never freed after the allocator is dropped.
 var hook_allocator: ?std.mem.Allocator = null;
-var live_managers: usize = 0;
+var allocator_refs: usize = 0;
+
+fn dropAllocatorRef() void {
+    allocator_refs -= 1;
+    if (allocator_refs == 0) hook_allocator = null;
+}
 
 fn hookAlloc(_: ?*anyopaque, size: usize, alignment: usize) callconv(.c) ?*anyopaque {
-    return hook_allocator.?.rawAlloc(size, .fromByteUnits(alignment), @returnAddress());
+    // Effekseer dereferences the result unchecked, so failure cannot be reported.
+    return hook_allocator.?.rawAlloc(size, .fromByteUnits(alignment), @returnAddress()) orelse
+        @panic("Effekseer allocation failed: OutOfMemory");
 }
 
 fn hookFree(_: ?*anyopaque, ptr: ?*anyopaque, size: usize, alignment: usize) callconv(.c) void {
@@ -84,8 +95,8 @@ pub const Manager = struct {
             if (options.allocator) |wanted| held.ptr == wanted.ptr and held.vtable == wanted.vtable else false
         else
             options.allocator == null;
-        if (live_managers > 0 and !same) return error.ManagerUnavailable;
-        const first = live_managers == 0;
+        if (allocator_refs > 0 and !same) return error.ManagerUnavailable;
+        const first = allocator_refs == 0;
         if (first) hook_allocator = options.allocator;
         const c_options: c.gk_efk_options = .{
             .max_instances = options.max_instances,
@@ -95,19 +106,19 @@ pub const Manager = struct {
             if (first) hook_allocator = null;
             return error.ManagerUnavailable;
         };
-        live_managers += 1;
+        allocator_refs += 1;
         return .{ .ptr = ptr };
     }
 
-    /// Every `Effect` loaded from this manager must be released first.
+    /// Effects loaded from this manager may be released before or after it.
     pub fn deinit(self: Manager) void {
         c.gk_efk_manager_destroy(self.ptr);
-        live_managers -= 1;
-        if (live_managers == 0) hook_allocator = null;
+        dropAllocatorRef();
     }
 
     pub fn loadEffect(self: Manager, bytes: []const u8, options: LoadOptions) Error!Effect {
-        const c_loader: c.gk_efk_file_loader = .{ .user = @constCast(@ptrCast(&options.loader)), .read = readTrampoline };
+        var c_loader: c.gk_efk_file_loader = undefined;
+        if (options.loader) |*loader| c_loader = .{ .user = @constCast(loader), .read = readTrampoline };
         var out: ?*c.gk_efk_effect = null;
         const status = c.gk_efk_effect_load(
             self.ptr,
@@ -119,6 +130,7 @@ pub const Manager = struct {
             &out,
         );
         try check(status);
+        allocator_refs += 1;
         return .{ .ptr = out.? };
     }
 

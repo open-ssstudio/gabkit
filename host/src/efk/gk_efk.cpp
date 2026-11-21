@@ -16,20 +16,21 @@ using namespace Effekseer;
 constexpr uint32_t kDefaultAlignment = 16;
 constexpr uint32_t kAlignedAlignment = 32;
 
-// Effekseer keeps one process-wide allocator: the first manager installs ours, the last one restores what was there.
+// Effekseer keeps one process-wide allocator: the first holder (a manager or a loaded effect) installs ours and the
+// last one restores what was there, so hook-allocated memory is never freed after the hooks are reset.
 struct AllocatorState {
     gk_efk_allocator hooks{};
     MallocFunc malloc_saved;
     FreeFunc free_saved;
     AlignedMallocFunc aligned_malloc_saved;
     AlignedFreeFunc aligned_free_saved;
-    int managers = 0;
+    int holders = 0;
 } g_allocator;
 
 // A later manager must agree with the allocator in force (or the absence of one).
 bool acquire_allocator(const gk_efk_allocator* a) {
     auto& g = g_allocator;
-    if (g.managers > 0) {
+    if (g.holders > 0) {
         const bool same = a == nullptr ? g.hooks.alloc == nullptr
                                        : a->user == g.hooks.user && a->alloc == g.hooks.alloc && a->free == g.hooks.free;
         if (!same) return false;
@@ -50,13 +51,16 @@ bool acquire_allocator(const gk_efk_allocator* a) {
         });
         SetAlignedFreeFunc([hooks](void* p, uint32_t n) { hooks.free(hooks.user, p, n, kAlignedAlignment); });
     }
-    ++g.managers;
+    ++g.holders;
     return true;
 }
 
+// An effect keeps the hooks in force until it is released, whatever order its manager and it are destroyed in.
+void retain_allocator() { ++g_allocator.holders; }
+
 void release_allocator() {
     auto& g = g_allocator;
-    if (--g.managers > 0 || g.hooks.alloc == nullptr) return;
+    if (--g.holders > 0 || g.hooks.alloc == nullptr) return;
     SetMallocFunc(g.malloc_saved);
     SetFreeFunc(g.free_saved);
     SetAlignedMallocFunc(g.aligned_malloc_saved);
@@ -178,17 +182,17 @@ struct gk_efk_manager {
     RefPtr<CallbackFile> file;
     Matrix44 view;
     Matrix44 projection;
-    int live_effects = 0;
 };
 
 struct gk_efk_effect {
     EffectRef effect;
-    gk_efk_manager* owner;
+    // Identity only, for the play assert: the manager may be gone, so never dereference it.
+    const gk_efk_manager* owner;
 };
 
 extern "C" {
 
-gk_efk_manager* gk_efk_manager_create(const gk_efk_options* options) {
+gk_efk_manager* gk_efk_manager_create(const gk_efk_options* options) GK_EFK_NOEXCEPT {
     if (options == nullptr || options->max_instances <= 0) return nullptr;
     const gk_efk_allocator* a = options->allocator;
     if (a != nullptr && (a->alloc == nullptr || a->free == nullptr)) return nullptr;
@@ -210,7 +214,7 @@ gk_efk_manager* gk_efk_manager_create(const gk_efk_options* options) {
         });
         m->view.Indentity();
         m->projection.Indentity();
-    } catch (const std::bad_alloc&) {
+    } catch (...) { // nothing may cross extern "C"
         delete m;
         m = nullptr;
     }
@@ -222,16 +226,15 @@ gk_efk_manager* gk_efk_manager_create(const gk_efk_options* options) {
     return m;
 }
 
-void gk_efk_manager_destroy(gk_efk_manager* m) {
+void gk_efk_manager_destroy(gk_efk_manager* m) GK_EFK_NOEXCEPT {
     if (m == nullptr) return;
-    assert(m->live_effects == 0 && "release every effect before destroying its manager");
     m->manager->StopAllEffects();
     delete m;
     release_allocator();
 }
 
 gk_efk_status gk_efk_effect_load(gk_efk_manager* m, const void* data, size_t size, float magnification,
-                                 const char* base_path, const gk_efk_file_loader* loader, gk_efk_effect** out) {
+                                 const char* base_path, const gk_efk_file_loader* loader, gk_efk_effect** out) GK_EFK_NOEXCEPT {
     if (out != nullptr) *out = nullptr;
     if (m == nullptr || data == nullptr || out == nullptr || size == 0 || size > INT32_MAX) return GK_EFK_INVALID_ARGUMENT;
     std::u16string base;
@@ -247,66 +250,74 @@ gk_efk_status gk_efk_effect_load(gk_efk_manager* m, const void* data, size_t siz
     } catch (const std::bad_alloc&) {
         m->file->current = nullptr;
         return GK_EFK_OUT_OF_MEMORY;
+    } catch (...) {
+        m->file->current = nullptr;
+        return GK_EFK_BAD_EFFECT;
     }
-    ++m->live_effects;
+    retain_allocator();
     *out = e;
     return GK_EFK_OK;
 }
 
-void gk_efk_effect_release(gk_efk_effect* e) {
+void gk_efk_effect_release(gk_efk_effect* e) GK_EFK_NOEXCEPT {
     if (e == nullptr) return;
-    --e->owner->live_effects;
     delete e;
+    release_allocator();
 }
 
-gk_efk_handle gk_efk_play(gk_efk_manager* m, gk_efk_effect* e, float x, float y, float z) {
+gk_efk_handle gk_efk_play(gk_efk_manager* m, gk_efk_effect* e, float x, float y, float z) GK_EFK_NOEXCEPT {
     if (m == nullptr || e == nullptr) return GK_EFK_INVALID_HANDLE;
-    return m->manager->Play(e->effect, x, y, z);
+    assert(e->owner == m && "effect played on a manager it was not loaded from");
+    try {
+        return m->manager->Play(e->effect, x, y, z);
+    } catch (const std::bad_alloc&) {
+        return GK_EFK_INVALID_HANDLE;
+    }
 }
 
-void gk_efk_stop(gk_efk_manager* m, gk_efk_handle h) { m->manager->StopEffect(h); }
-void gk_efk_stop_all(gk_efk_manager* m) { m->manager->StopAllEffects(); }
-bool gk_efk_exists(gk_efk_manager* m, gk_efk_handle h) { return m->manager->Exists(h); }
+void gk_efk_stop(gk_efk_manager* m, gk_efk_handle h) GK_EFK_NOEXCEPT { m->manager->StopEffect(h); }
+void gk_efk_stop_all(gk_efk_manager* m) GK_EFK_NOEXCEPT { m->manager->StopAllEffects(); }
+bool gk_efk_exists(gk_efk_manager* m, gk_efk_handle h) GK_EFK_NOEXCEPT { return m->manager->Exists(h); }
 
-void gk_efk_set_location(gk_efk_manager* m, gk_efk_handle h, float x, float y, float z) {
+void gk_efk_set_location(gk_efk_manager* m, gk_efk_handle h, float x, float y, float z) GK_EFK_NOEXCEPT {
     m->manager->SetLocation(h, x, y, z);
 }
-void gk_efk_set_rotation(gk_efk_manager* m, gk_efk_handle h, float x, float y, float z) {
+void gk_efk_set_rotation(gk_efk_manager* m, gk_efk_handle h, float x, float y, float z) GK_EFK_NOEXCEPT {
     m->manager->SetRotation(h, x, y, z);
 }
-void gk_efk_set_scale(gk_efk_manager* m, gk_efk_handle h, float x, float y, float z) {
+void gk_efk_set_scale(gk_efk_manager* m, gk_efk_handle h, float x, float y, float z) GK_EFK_NOEXCEPT {
     m->manager->SetScale(h, x, y, z);
 }
-void gk_efk_set_speed(gk_efk_manager* m, gk_efk_handle h, float speed) { m->manager->SetSpeed(h, speed); }
-void gk_efk_set_paused(gk_efk_manager* m, gk_efk_handle h, bool paused) { m->manager->SetPaused(h, paused); }
-void gk_efk_set_layer(gk_efk_manager* m, gk_efk_handle h, int32_t layer) { m->manager->SetLayer(h, layer); }
+void gk_efk_set_speed(gk_efk_manager* m, gk_efk_handle h, float speed) GK_EFK_NOEXCEPT { m->manager->SetSpeed(h, speed); }
+void gk_efk_set_paused(gk_efk_manager* m, gk_efk_handle h, bool paused) GK_EFK_NOEXCEPT { m->manager->SetPaused(h, paused); }
+void gk_efk_set_layer(gk_efk_manager* m, gk_efk_handle h, int32_t layer) GK_EFK_NOEXCEPT { m->manager->SetLayer(h, layer); }
 
-void gk_efk_set_camera(gk_efk_manager* m, const float view[16], const float projection[16]) {
+void gk_efk_set_camera(gk_efk_manager* m, const float view[16], const float projection[16]) GK_EFK_NOEXCEPT {
     std::memcpy(m->view.Values, view, sizeof(m->view.Values));
     std::memcpy(m->projection.Values, projection, sizeof(m->projection.Values));
 }
 
-void gk_efk_matrix_orthographic_rh(float width, float height, float near_z, float far_z, float out[16]) {
+void gk_efk_matrix_orthographic_rh(float width, float height, float near_z, float far_z, float out[16]) GK_EFK_NOEXCEPT {
     Matrix44 m;
     m.OrthographicRH(width, height, near_z, far_z);
     std::memcpy(out, m.Values, sizeof(m.Values));
 }
 
-void gk_efk_matrix_look_at_rh(const float eye[3], const float at[3], const float up[3], float out[16]) {
+void gk_efk_matrix_look_at_rh(const float eye[3], const float at[3], const float up[3], float out[16]) GK_EFK_NOEXCEPT {
     Matrix44 m;
     m.LookAtRH(Vector3D(eye[0], eye[1], eye[2]), Vector3D(at[0], at[1], at[2]), Vector3D(up[0], up[1], up[2]));
     std::memcpy(out, m.Values, sizeof(m.Values));
 }
 
-void gk_efk_update(gk_efk_manager* m, float delta_seconds) {
+void gk_efk_update(gk_efk_manager* m, float delta_seconds) GK_EFK_NOEXCEPT {
     m->manager->Update(static_cast<float>(static_cast<double>(delta_seconds) * 60.0));
 }
 
-int32_t gk_efk_instance_count(gk_efk_manager* m, gk_efk_handle h) { return m->manager->GetInstanceCount(h); }
-int32_t gk_efk_total_instance_count(gk_efk_manager* m) { return m->manager->GetTotalInstanceCount(); }
+int32_t gk_efk_instance_count(gk_efk_manager* m, gk_efk_handle h) GK_EFK_NOEXCEPT { return m->manager->GetInstanceCount(h); }
+int32_t gk_efk_total_instance_count(gk_efk_manager* m) GK_EFK_NOEXCEPT { return m->manager->GetTotalInstanceCount(); }
 
-gk_efk_status gk_efk_compute(gk_efk_manager*) { return GK_EFK_NOT_IMPLEMENTED; }
-gk_efk_status gk_efk_prepare(gk_efk_manager*) { return GK_EFK_NOT_IMPLEMENTED; }
-gk_efk_status gk_efk_draw(gk_efk_manager*, int32_t) { return GK_EFK_NOT_IMPLEMENTED; }
+gk_efk_status gk_efk_compute(gk_efk_manager*) GK_EFK_NOEXCEPT { return GK_EFK_NOT_IMPLEMENTED; }
+gk_efk_status gk_efk_prepare(gk_efk_manager*) GK_EFK_NOEXCEPT { return GK_EFK_NOT_IMPLEMENTED; }
+gk_efk_status gk_efk_draw(gk_efk_manager*, int32_t) GK_EFK_NOEXCEPT { return GK_EFK_NOT_IMPLEMENTED; }
 
 } // extern "C"

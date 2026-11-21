@@ -46,7 +46,8 @@ fn playToEnd(m: efk.Manager, bytes: []const u8, counts: []u32) !usize {
 }
 
 test "an effect plays, counts its instances deterministically and ends" {
-    // The leak-checking allocator also proves every Effekseer allocation goes through the hooks and comes back.
+    // The leak-checking allocator covers what Effekseer routes through its hooks (custom-allocator containers and
+    // instance globals); the rest of Effekseer allocates with global new/malloc.
     var first: [16]u32 = undefined;
     var second: [16]u32 = undefined;
     for ([_]*[16]u32{ &first, &second }) |counts| {
@@ -116,6 +117,18 @@ test "dependent files are requested through the loader" {
     const without_loader = try m.loadEffect(mesh, .{});
     defer without_loader.release();
     try std.testing.expectEqual(2, requests.count);
+}
+
+test "an effect may outlive its manager" {
+    const m = try efk.Manager.init(.{ .max_instances = 100, .allocator = std.testing.allocator });
+    const effect = try m.loadEffect(square, .{});
+    _ = m.play(effect, 0, 0, 0);
+    m.deinit();
+    // The effect still holds the allocator in force: a different one is refused until it is released.
+    try std.testing.expectError(error.ManagerUnavailable, efk.Manager.init(.{ .allocator = std.heap.page_allocator }));
+    effect.release();
+    const other = try efk.Manager.init(.{ .max_instances = 10, .allocator = std.heap.page_allocator });
+    other.deinit();
 }
 
 test "bad input and the allocator contract" {
