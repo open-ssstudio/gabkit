@@ -1128,6 +1128,32 @@ pub const Tree = struct {
         return .{ .running = keep, .finished = finished };
     }
 
+    /// Puts every running tween at `seconds` since it started (clamped to its delay and duration) with the tween's own
+    /// interpolation, and keeps it running with that elapsed time, so a later `stepTransitions` continues from the seek
+    /// point: a scrub can go back and forth, and `finishTransitions` ends it. Before a tween's delay a property shows its starting value; a visibility turning off shows visible
+    /// until the end. Allocation-free.
+    pub fn seekTransitions(t: *Tree, seconds: f32) void {
+        const at = if (std.math.isNan(seconds)) 0 else @max(seconds, 0);
+        for (t.tweens[0..t.tween_len]) |*slot_| {
+            const index = t.slot(slot_.node) orelse continue;
+            var tw = slot_.*;
+            const total = tw.delay + tw.duration;
+            slot_.elapsed = @min(at, total);
+            if (tw.shape == .hold) {
+                if (at >= total) {
+                    tw.elapsed = total;
+                    t.applyTween(index, tw);
+                } else t.setResolvedValue(index, tw.prop, .{ .boolean = true }) catch {};
+                continue;
+            }
+            if (at <= tw.delay) {
+                tw.to = tw.from;
+                tw.elapsed = total;
+            } else tw.elapsed = @min(at, total);
+            t.applyTween(index, tw);
+        }
+    }
+
     fn applyTween(t: *Tree, index: Index, tw: transition.Slot) void {
         var buf: [7]u8 = undefined;
         const value = tw.value(&buf);

@@ -1,0 +1,25 @@
+// The scrub slider of the States panel (`slider`): a track that follows the width the instance is given, and a thumb.
+.{
+    .kind = .component,
+    .name = "EdSlider",
+    .root = .{
+        .name = "EdSlider",
+        .size = .{ .w = 160, .h = 18 },
+        .children = .{
+            .{ .name = "Track", .size = .{ .w = .{ .percent = 100 }, .h = 18 }, .offset = .{ 0, 0 }, .children = .{
+                .{ .name = "Bar", .size = .{ .w = .{ .percent = 100 }, .h = 4 }, .offset = .{ 0, 7 }, .sprite = .{ .tex = "white.png", .tint = "#0E0F12" } },
+                .{ .name = "Thumb", .size = .{ .w = 10, .h = 16 }, .offset = .{ 0, 1 }, .sprite = .{ .tex = "white.png", .tint = "#9AA0AF" } },
+            } },
+        },
+    },
+    .behaviors = .{"slider"},
+    .states = .{
+        .slider = .{
+            .enabled = .{ .{ "Track/Thumb", .tint, "#9AA0AF" } },
+            .highlighted = .{ .{ "Track/Thumb", .tint, "#FFFFFF" } },
+            .pushed = .{ .{ "Track/Thumb", .tint, "#6AA5F2" } },
+            .disabled = .{ .{ "Track/Thumb", .tint, "#3B3F4B" } },
+            .focused = .{ .{ "Track/Thumb", .tint, "#6AA5F2" } },
+        },
+    },
+}

@@ -636,3 +636,47 @@ test "line height tweens step without allocating and reserveTransitions grows th
     try testing.expectEqual(@as(usize, 40), t.tweens.len);
     try t.setState(0, "text", "tall");
 }
+
+test "seeking a transition shows the runtime's own blend at any time, back and forth, and keeps it running" {
+    var t = try tree.Tree.init(a, boxModel(&look), "Screen", null);
+    defer t.deinit();
+    var stepped = try tree.Tree.init(a, boxModel(&look), "Screen", null);
+    defer stepped.deinit();
+    const id = t.find("Box").?;
+    const p = &t.nodes[id].p;
+
+    // `pop` has a 500 ms delay, then 1000 ms with out_quad.
+    try t.setState(0, "look", "pop");
+    try stepped.setState(0, "look", "pop");
+    for ([_]f32{ 0, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 3 }) |at| {
+        t.seekTransitions(at);
+        _ = stepped.stepTransitions(@max(at, 0) - stepped.tweens[0].elapsed);
+        try testing.expectEqual(stepped.nodes[id].p.offset[0], p.offset[0]);
+    }
+    // Back to the start: the property shows its starting value, and the tween is still running.
+    t.seekTransitions(0);
+    try testing.expectEqual(@as(f32, 0), p.offset[0]);
+    try testing.expect(t.transitioning(null));
+    t.seekTransitions(1.0);
+    try testing.expectApproxEqAbs(@as(f32, 75), p.offset[0], 1e-3);
+    // A step after a seek continues from the seek point.
+    t.seekTransitions(0.75);
+    _ = t.stepTransitions(0.5);
+    var fresh = try tree.Tree.init(a, boxModel(&look), "Screen", null);
+    defer fresh.deinit();
+    try fresh.setState(0, "look", "pop");
+    fresh.seekTransitions(1.25);
+    try testing.expectEqual(fresh.nodes[id].p.offset[0], p.offset[0]);
+    _ = t.finishTransitions(null);
+    try testing.expectEqual(@as(f32, 100), p.offset[0]);
+    try testing.expect(!t.transitioning(null));
+
+    // A visibility turning off shows visible until the end, whichever way the scrub goes.
+    try t.setState(0, "look", "hide");
+    t.seekTransitions(1.0);
+    try testing.expect(!p.visible);
+    t.seekTransitions(0.5);
+    try testing.expect(p.visible);
+    t.seekTransitions(0);
+    try testing.expect(p.visible);
+}

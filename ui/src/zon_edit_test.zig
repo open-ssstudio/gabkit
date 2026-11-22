@@ -1469,3 +1469,296 @@ fn treeSteps(a: Allocator) !void {
     try src.renameNode(try refOf(&src, &.{ "Root", "B" }), "BB");
     try src.removeNode(try refOf(&src, &.{ "Root", "A", "L" }));
 }
+
+// ---- state and transition edits ----
+
+const states_doc =
+    ".{ .kind = .screen, .name = \"S\", .root = .{ .name = \"Root\", .children = .{\n" ++
+    "    .{ .name = \"A\", .children = .{ .{ .name = \"K\" } } },\n" ++
+    "    .{ .name = \"B\" },\n" ++
+    "} },\n" ++
+    ".states = .{\n" ++
+    "    // looks\n" ++
+    "    .look = .{\n" ++
+    "        .on = .{ .{ \"A/K\", .alpha, 5 } }, // lit\n" ++
+    "        .off = .{},\n" ++
+    "    },\n" ++
+    "},\n" ++
+    ".transitions = .{ .look = .{ .default = .{ .duration_ms = 100 } } },\n" ++
+    "}\n";
+
+fn expectStates(text: []const u8, want: []const u8) !void {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const doc = try parseDoc(arena.allocator(), text);
+    var out: std.ArrayList(u8) = .empty;
+    const a = arena.allocator();
+    for (doc.states, 0..) |c, ci| {
+        try out.print(a, "{s}{s}:", .{ if (ci == 0) "" else " ", if (c.name.len == 0) "none" else c.name });
+        for (c.states) |st| {
+            try out.print(a, " {s}[", .{st.name});
+            for (st.set, 0..) |p, i| try out.print(a, "{s}{s}.{s}", .{ if (i == 0) "" else ",", p.node, @tagName(p.prop) });
+            try out.appendSlice(a, "]");
+        }
+        try out.appendSlice(a, ";");
+    }
+    try testing.expectEqualStrings(want, out.items);
+}
+
+fn expectTransition(text: []const u8, category: []const u8, state: ?[]const u8, want: ?schema.Transition) !void {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const doc = try parseDoc(arena.allocator(), text);
+    for (doc.transitions) |c| if (std.mem.eql(u8, c.category, if (std.mem.eql(u8, category, "none")) "" else category)) {
+        if (state) |name| {
+            for (c.states) |st| if (std.mem.eql(u8, st.name, name)) {
+                try testing.expect(want != null);
+                try testing.expectEqual(want.?, st.transition);
+                return;
+            };
+        } else {
+            try testing.expect(want != null);
+            try testing.expectEqual(want.?, c.default);
+            return;
+        }
+    };
+    try testing.expect(want == null);
+}
+
+test "state operations edit .states in place, comments kept, every result parsed" {
+    var src = try Source.init(gpa, states_doc);
+    defer src.deinit();
+    try src.addCategory("tab");
+    try src.addState("tab", "one");
+    try src.addState("tab", "two");
+    try expectStates(src.text(), "look: on[A/K.alpha] off[]; tab: one[] two[];");
+    try testing.expectError(error.DuplicateName, src.addState("tab", "one"));
+    try testing.expectError(error.DuplicateName, src.addCategory("look"));
+    try testing.expectError(error.CategoryNotFound, src.addState("nope", "x"));
+    try testing.expectError(error.InvalidName, src.addState("tab", ""));
+    // Patches: add, replace in place, remove.
+    try src.setPatch("look", "off", "B", .alpha, .{ .byte = 9 });
+    try src.setPatch("look", "off", "", .visible, .{ .boolean = false });
+    try src.setPatch("look", "on", "A/K", .alpha, .{ .byte = 77 });
+    try expectStates(src.text(), "look: on[A/K.alpha] off[B.alpha,.visible]; tab: one[] two[];");
+    try testing.expect(std.mem.indexOf(u8, src.text(), "// looks") != null);
+    try testing.expect(std.mem.indexOf(u8, src.text(), "// lit") != null);
+    try testing.expect(std.mem.indexOf(u8, src.text(), ".{ \"A/K\", .alpha, 77 }") != null);
+    try src.removePatch("look", "off", "B", .alpha);
+    try src.removePatch("look", "off", "B", .alpha);
+    try expectStates(src.text(), "look: on[A/K.alpha] off[.visible]; tab: one[] two[];");
+    try testing.expectError(error.NodeNotFound, src.setPatch("look", "on", "Nope", .alpha, .{ .byte = 1 }));
+    try testing.expectError(error.InvalidValue, src.setPatch("look", "on", "B", .alpha, .{ .boolean = true }));
+    try testing.expectError(error.StateNotFound, src.setPatch("look", "nope", "B", .alpha, .{ .byte = 1 }));
+    try testing.expectError(error.Unmappable, src.setPatch("look", "on", "B", .state, .{ .state = &.{} }));
+    // Rename and delete.
+    try src.renameState("tab", "two", "second");
+    try src.renameCategory("tab", "pages");
+    try src.deleteState("pages", "one");
+    try expectStates(src.text(), "look: on[A/K.alpha] off[.visible]; pages: second[];");
+    try src.deleteCategory("pages");
+    try expectStates(src.text(), "look: on[A/K.alpha] off[.visible];");
+    try testing.expectError(error.DuplicateName, src.renameState("look", "on", "off"));
+    try testing.expectError(error.InvalidName, src.renameCategory("look", "none"));
+    // A duplicate carries the patches, and the comment inside the copied text.
+    const copy = try src.duplicateState("look", "on");
+    defer gpa.free(copy);
+    try testing.expectEqualStrings("on2", copy);
+    try expectStates(src.text(), "look: on[A/K.alpha] off[.visible] on2[A/K.alpha];");
+    try src.deleteCategory("look");
+    // The comment above the category stays in the emptied record, which therefore stays too.
+    try expectStates(src.text(), "");
+    try testing.expect(std.mem.indexOf(u8, src.text(), "// looks") != null);
+    try testing.expect(std.mem.indexOf(u8, src.text(), ".transitions") == null);
+    // The uncategorized group is a category named none.
+    try src.addCategory("none");
+    try src.addState("none", "ready");
+    try expectStates(src.text(), "none: ready[];");
+}
+
+test "transitions: set, replace, clear and prune, in category and state records" {
+    var src = try Source.init(gpa, states_doc);
+    defer src.deinit();
+    const slow: schema.Transition = .{ .duration_ms = 250, .ease = .out_quad, .delay_ms = 20 };
+    try src.setCategoryTransition("look", slow);
+    try expectTransition(src.text(), "look", null, slow);
+    try src.setStateTransition("look", "off", .{ .duration_ms = 0 });
+    try expectTransition(src.text(), "look", "off", .{ .duration_ms = 0 });
+    try src.setStateTransition("look", "on", .{ .duration_ms = 40, .ease = .in_out_sine });
+    try expectTransition(src.text(), "look", "on", .{ .duration_ms = 40, .ease = .in_out_sine });
+    try src.setStateTransition("look", "on", .{ .duration_ms = 50 });
+    try expectTransition(src.text(), "look", "on", .{ .duration_ms = 50 });
+    try testing.expectError(error.InvalidValue, src.setStateTransition("look", "on", .{ .duration_ms = -1 }));
+    try testing.expectError(error.InvalidValue, src.setCategoryTransition("look", .{ .duration_ms = 5, .ease = .custom_curve }));
+    try testing.expectError(error.StateNotFound, src.setStateTransition("look", "nope", slow));
+    try testing.expectError(error.CategoryNotFound, src.setCategoryTransition("nope", slow));
+    // The transitions follow a rename and a duplicate, and leave with a delete.
+    try src.renameState("look", "on", "lit");
+    try expectTransition(src.text(), "look", "lit", .{ .duration_ms = 50 });
+    const copy = try src.duplicateState("look", "lit");
+    defer gpa.free(copy);
+    try expectTransition(src.text(), "look", copy, .{ .duration_ms = 50 });
+    try src.renameCategory("look", "glow");
+    try expectTransition(src.text(), "glow", null, slow);
+    try src.deleteState("glow", "lit");
+    try expectTransition(src.text(), "glow", "lit", null);
+    // Clearing everything removes the entries.
+    try src.setStateTransition("glow", "off", null);
+    try src.setStateTransition("glow", copy, null);
+    try src.setCategoryTransition("glow", null);
+    try testing.expect(std.mem.indexOf(u8, src.text(), ".transitions") == null);
+    try src.setCategoryTransition("glow", .{ .duration_ms = 5 });
+    try src.setCategoryTransition("glow", .{});
+    try testing.expect(std.mem.indexOf(u8, src.text(), ".transitions") == null);
+}
+
+test "a state a selection or an exposure names is refused, not rewritten" {
+    const text =
+        ".{ .kind = .screen, .name = \"S\", .root = .{ .name = \"Root\", .state = .{ .look = \"on\" }, .children = .{\n" ++
+        "    .{ .name = \"A\", .state = .{ .none = \"idle\" } },\n" ++
+        "} },\n" ++
+        ".exposes = .{ .look = .{ \"A.state\", \"look\" } },\n" ++
+        ".states = .{\n" ++
+        "    .look = .{ .on = .{}, .off = .{} },\n" ++
+        "    .none = .{ .idle = .{} },\n" ++
+        "    .free = .{ .a = .{ .{ \"A\", .state, .{ .look = \"off\" } } } },\n" ++
+        "},\n" ++
+        "}\n";
+    var src = try Source.init(gpa, text);
+    defer src.deinit();
+    try testing.expectError(error.Referenced, src.renameState("look", "on", "lit"));
+    try testing.expectError(error.Referenced, src.deleteState("look", "on"));
+    try testing.expectError(error.Referenced, src.renameState("look", "off", "x"));
+    try testing.expectError(error.Referenced, src.deleteState("none", "idle"));
+    try testing.expectError(error.Referenced, src.renameCategory("look", "glow"));
+    try testing.expectError(error.Referenced, src.deleteCategory("look"));
+    try testing.expectError(error.Referenced, src.deleteCategory("none"));
+    try testing.expectEqualStrings(text, src.text());
+    // Nothing selects the category free, or its state.
+    try src.renameState("free", "a", "b");
+    try src.renameCategory("free", "open");
+    try src.deleteCategory("open");
+}
+
+test "generated content refuses state edits" {
+    const text =
+        ".{ .kind = .screen, .name = \"S\", .root = .{ .name = \"Root\", .children = .{\n" ++
+        "    .{ .name = \"G\", .generated = true },\n" ++
+        "    .{ .name = \"H\" },\n" ++
+        "} },\n" ++
+        ".states = .{ .look = .{ .on = .{ .{ \"G\", .alpha, 1 }, .{ \"H\", .alpha, 2 } }, .off = .{ .{ \"H\", .alpha, 3 } } } },\n" ++
+        ".transitions = .{ .look = .{ .default = .{ .duration_ms = 100 } } },\n" ++
+        "}\n";
+    var src = try Source.init(gpa, text);
+    defer src.deinit();
+    try testing.expectError(error.Generated, src.setPatch("look", "off", "G", .alpha, .{ .byte = 1 }));
+    try testing.expectError(error.Generated, src.removePatch("look", "on", "G", .alpha));
+    try testing.expectError(error.Generated, src.renameState("look", "on", "lit"));
+    try testing.expectError(error.Generated, src.deleteState("look", "on"));
+    try testing.expectError(error.Generated, src.duplicateState("look", "on"));
+    try testing.expectError(error.Generated, src.renameCategory("look", "glow"));
+    try testing.expectError(error.Generated, src.deleteCategory("look"));
+    try testing.expectEqualStrings(text, src.text());
+    // The rest stays editable: a state with no generated target, and a patch on a plain node of the mixed state.
+    try src.renameState("look", "off", "dark");
+    try src.setPatch("look", "on", "H", .alpha, .{ .byte = 4 });
+    try src.setStateTransition("look", "on", .{ .duration_ms = 10 });
+    // A generated root refuses everything.
+    var gen = try Source.init(gpa, ".{ .kind = .screen, .name = \"S\", .root = .{ .name = \"Root\", .generated = true }, .states = .{ .look = .{ .on = .{} } } }\n");
+    defer gen.deinit();
+    try testing.expectError(error.Generated, gen.addCategory("x"));
+    try testing.expectError(error.Generated, gen.addState("look", "x"));
+    try testing.expectError(error.Generated, gen.setCategoryTransition("look", .{ .duration_ms = 5 }));
+}
+
+test "state edits keep a CRLF file pure CRLF" {
+    const crlf = try std.mem.replaceOwned(u8, gpa, states_doc, "\n", "\r\n");
+    defer gpa.free(crlf);
+    var src = try Source.init(gpa, crlf);
+    defer src.deinit();
+    try src.addCategory("tab");
+    try src.addState("tab", "one");
+    try src.setPatch("tab", "one", "B", .alpha, .{ .byte = 1 });
+    try src.setPatch("look", "off", "B", .alpha, .{ .byte = 2 });
+    try src.setPatch("look", "off", "A", .alpha, .{ .byte = 3 });
+    try src.setStateTransition("tab", "one", .{ .duration_ms = 30 });
+    try src.setCategoryTransition("tab", .{ .duration_ms = 90, .ease = .in_quad });
+    const copy = try src.duplicateState("look", "on");
+    defer gpa.free(copy);
+    try src.removePatch("look", "off", "B", .alpha);
+    try src.renameState("look", "off", "dark");
+    try src.deleteState("look", "on");
+    try expectPureCrlf(src.text());
+}
+
+test "state edits are atomic under allocation failure" {
+    try testing.checkAllAllocationFailures(gpa, stateSteps, .{});
+}
+
+fn stateSteps(a: Allocator) !void {
+    var src = try Source.init(a, states_doc);
+    defer src.deinit();
+    try src.addCategory("tab");
+    try src.addState("tab", "one");
+    try src.setPatch("tab", "one", "B", .alpha, .{ .byte = 1 });
+    try src.setPatch("look", "off", "B", .alpha, .{ .byte = 2 });
+    try src.setStateTransition("tab", "one", .{ .duration_ms = 30, .ease = .in_quad });
+    try src.setCategoryTransition("look", .{ .duration_ms = 90, .delay_ms = 5 });
+    const copy = try src.duplicateState("look", "on");
+    defer a.free(copy);
+    try src.removePatch("look", "on", "A/K", .alpha);
+    try src.renameState("look", "off", "dark");
+    try src.renameCategory("tab", "pages");
+    try src.deleteState("look", "on2");
+    try src.deleteCategory("pages");
+}
+
+test "a patch addresses a mounted child by its mount/name key, and an escaped property key is one patch" {
+    const text = ".{ .kind = .screen, .name = \"S\", .root = .{ .name = \"Root\", .children = .{\n" ++
+        "    .{ .name = \"I\", .instance = \"C\", .children = .{\n" ++
+        "        .{ .name = \"Icon\", .mount = \"Left\" },\n" ++
+        "        .{ .name = \"Icon\", .mount = \"Right\" },\n" ++
+        "        .{ .name = \"Deep\", .mount = \"Slot/Inner\" },\n" ++
+        "    } },\n} }, .states = .{ .none = .{ .on = .{ .{ \"I/Left/Icon\", .@\"alpha\", 5 } } } } }\n";
+    var src = try Source.init(gpa, text);
+    defer src.deinit();
+    // The mount is part of the key: no split at its slash.
+    try src.setPatch("none", "on", "I/Right/Icon", .alpha, .{ .byte = 9 });
+    try src.setPatch("none", "on", "I/Slot/Inner/Deep", .alpha, .{ .byte = 8 });
+    try src.setPatch("none", "on", "I/Left/Icon", .alpha, .{ .byte = 7 });
+    // A mounted child is reached only through its mount path, as the baker resolves it: never by its plain name.
+    try testing.expectError(error.NodeNotFound, src.setPatch("none", "on", "I/Deep", .visible, .{ .boolean = false }));
+    try testing.expectError(error.NodeNotFound, src.setPatch("none", "on", "I/Icon", .alpha, .{ .byte = 1 }));
+    try testing.expectError(error.NodeNotFound, src.setPatch("none", "on", "I/Nope/Icon", .alpha, .{ .byte = 1 }));
+    // The escaped `.@"alpha"` is found: replaced in place, not duplicated, and removed.
+    try testing.expect(std.mem.indexOf(u8, src.text(), "\"I/Left/Icon\", .@\"alpha\", 7 }") != null);
+    try testing.expect(std.mem.indexOf(u8, src.text(), "\"I/Left/Icon\", .@\"alpha\", 5") == null);
+    try src.removePatch("none", "on", "I/Left/Icon", .alpha);
+    try testing.expect(std.mem.indexOf(u8, src.text(), "\"I/Left/Icon\"") == null);
+}
+
+test "an instance's own state selection does not name this document's states" {
+    const text = ".{ .kind = .screen, .name = \"S\", .root = .{ .name = \"Root\", .children = .{\n" ++
+        "    .{ .name = \"I\", .instance = \"C\", .state = .{ .look = \"on\" }, .overrides = .{ .state = .{ .look = \"on\" } } },\n" ++
+        "} }, .states = .{ .look = .{ .on = .{}, .off = .{} } } }\n";
+    var src = try Source.init(gpa, text);
+    defer src.deinit();
+    // `look` of the instance is the component's category, not this one.
+    try src.renameState("look", "on", "lit");
+    try src.deleteState("look", "off");
+    try src.renameCategory("look", "view");
+    try testing.expect(std.mem.indexOf(u8, src.text(), ".view = .{") != null);
+    try testing.expect(std.mem.indexOf(u8, src.text(), ".state = .{ .look = \"on\" }") != null);
+}
+
+test "a root instance's own state selection names this document's states" {
+    const text = ".{ .kind = .screen, .name = \"S\", .root = .{ .name = \"Root\", .instance = \"C\", .state = .{ .own = \"a\" } },\n" ++
+        ".states = .{ .own = .{ .a = .{}, .b = .{} } } }\n";
+    var src = try Source.init(gpa, text);
+    defer src.deinit();
+    try testing.expectError(error.Referenced, src.renameState("own", "a", "c"));
+    try testing.expectError(error.Referenced, src.deleteState("own", "a"));
+    try testing.expectError(error.Referenced, src.renameCategory("own", "mine"));
+    // The state nothing selects stays editable.
+    try src.renameState("own", "b", "c");
+}

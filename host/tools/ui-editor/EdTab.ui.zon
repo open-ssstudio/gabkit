@@ -1,0 +1,21 @@
+.{
+    .kind = .component,
+    .name = "EdTab",
+    .root = .{
+        .name = "EdTab",
+        .size = .{ .w = 88, .h = 24 },
+        .children = .{
+            .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .offset = .{ 0, 0 }, .sprite = .{ .tex = "white.png", .tint = "#23252C" } },
+            .{ .name = "Label", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .offset = .{ 0, 0 }, .text = .{ .style = "ui", .str = "Tab", .halign = .center, .valign = .center, .wrap = .none, .tint = "#8C92A1" } },
+        },
+    },
+    .states = .{
+        .button = .{
+            .enabled = .{ .{ "Bg", .tint, "#23252C" } },
+            .highlighted = .{ .{ "Bg", .tint, "#3A3E4A" } },
+            .pushed = .{ .{ "Bg", .tint, "#22242B" } },
+            .disabled = .{ .{ "Bg", .tint, "#23252C" } },
+            .focused = .{ .{ "Bg", .tint, "#2D3039" } },
+        },
+    },
+}
