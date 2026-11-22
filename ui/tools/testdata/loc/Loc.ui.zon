@@ -1,0 +1,41 @@
+.{
+    .kind = .screen,
+    .name = "Loc",
+    .canvas = .{ 320, 160 },
+    .root = .{
+        .name = "Root",
+        .clip = true,
+        .children = .{
+            .{
+                .name = "Play",
+                .size = .{ .w = 288, .h = 24 },
+                .offset = .{ 16, 8 },
+                .text = .{ .str = .{ .key = "UI.play" }, .style = "title" },
+            },
+            .{
+                .name = "Hint",
+                .size = .{ .w = 288, .h = 48 },
+                .offset = .{ 16, 40 },
+                .text = .{
+                    .str = .{ .rich_key = .{ .key = "UI.bold_hint", .source = "Tap <b>Play</b> to start" } },
+                    .style = "title",
+                },
+            },
+            .{
+                .name = "Settings",
+                .size = .{ .w = 288, .h = 24 },
+                .offset = .{ 16, 96 },
+                .text = .{ .str = .{ .key = "UI.settings" }, .style = "title" },
+            },
+            .{
+                .name = "Help",
+                .size = .{ .w = 288, .h = 24 },
+                .offset = .{ 16, 124 },
+                .text = .{
+                    .str = .{ .rich_key = .{ .key = "UI.help_link", .source = "Tap <link=help>here</link> for help" } },
+                    .style = "title",
+                },
+            },
+        },
+    },
+}

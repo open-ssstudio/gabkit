@@ -23,6 +23,7 @@ const mods = [_]Mod{
     .{ .name = "gk_sequencing", .path = "src/sequencing/root.zig", .deps = &.{ "gk_foundation", "gk_hash", "gk_collections" } },
     .{ .name = "gk_motion", .path = "src/motion/root.zig", .deps = &.{} },
     .{ .name = "gk_ui_policy", .path = "src/ui_policy/root.zig", .deps = &.{ "gk_foundation", "gk_collections", "gk_rng", "gk_motion" } },
+    .{ .name = "gk_loc", .path = "src/loc/root.zig", .deps = &.{"gk_hash"} },
     .{ .name = "gk_particles", .path = "src/particles/root.zig", .deps = &.{ "gk_anim", "gk_collections", "gk_rng", "gk_motion" } },
 };
 
@@ -161,6 +162,32 @@ pub fn build(b: *std.Build) void {
         sprite_run.has_side_effects = true;
         b.step("sprite-bake", "Run the sprite set baker").dependOn(&sprite_run.step);
         addSpriteBakeTests(b, stb, astcenc, sprite_baker, host_anim, test_all);
+    }
+
+    // Localization baker: Lokate GabKit-mode output -> a blob per locale, a Zig key module and a missing-cell report.
+    // Its rich-text checks come from the UI package's std-only validation core, so it exists only in a full checkout.
+    if (b.root.access(b.graph.io, "ui/src/text_api.zig", .{})) |_| {
+        const text_api = b.createModule(.{ .root_source_file = b.path("ui/src/text_api.zig"), .target = host, .optimize = .Debug });
+        const loc_baker_module = b.createModule(.{
+            .root_source_file = b.path("tools/loc-bake/main.zig"),
+            .target = host,
+            .optimize = .ReleaseSafe,
+            .imports = &.{
+                .{ .name = "gk_loc", .module = host_gabkit.import_table.get("gk_loc").? },
+                .{ .name = "gk_ui_text_api", .module = text_api },
+            },
+        });
+        const loc_baker = b.addExecutable(.{ .name = "gk-loc-bake", .root_module = loc_baker_module }).getEmittedBin();
+        b.addNamedLazyPath("gk-loc-bake", loc_baker);
+        if (b.isRoot()) {
+            const loc_run = b.addRunFile(loc_baker);
+            loc_run.addPassthruArgs();
+            loc_run.has_side_effects = true;
+            b.step("loc-bake", "Run the localization baker: loc-bake -- SOURCE OUT [--fallback source|key] [--missing warn|error] [--pseudo]").dependOn(&loc_run.step);
+            addLocBakeTests(b, loc_baker, text_api, host_gabkit.import_table.get("gk_loc").?, test_all);
+        }
+    } else |err| {
+        if (err != error.FileNotFound) std.debug.panic("could not check ui/src/text_api.zig: {s}", .{@errorName(err)});
     }
 
     // Config baker: JSON/CSV sources -> GabKit config blobs.
@@ -406,6 +433,111 @@ fn runSpriteBake(b: *std.Build, baker: std.Build.LazyPath, anim: *std.Build.Modu
         }),
         .directory = output,
     };
+}
+
+pub const LocCatalogOptions = struct {
+    /// Lokate's GabKit-mode output: languages.json, <Table>.csv, dynamic.json, styles.json, <Table>.links.json.
+    source: std.Build.LazyPath,
+    /// What a missing translation shows: the source-language text or `#Table.key`.
+    fallback: enum { source, key } = .source,
+    /// Whether missing translation cells fail the build.
+    missing: enum { warn, err } = .warn,
+    /// Also bake a `pseudo` locale (accented Latin, +35% length) for layout checks.
+    pseudo: bool = false,
+    /// Print nothing on success: warnings (missing cells) go only to `missing.txt`, so a good bake does not show up
+    /// as a noisy build step. Errors always print.
+    quiet: bool = true,
+};
+
+pub const BakedLocCatalog = struct {
+    /// Holds `<locale>.gkloc`, `loc.zig` and `missing.txt`.
+    directory: std.Build.LazyPath,
+    /// The generated key enums and locale list; imports `gk_loc`.
+    zig_module: *std.Build.Module,
+    /// One line per missing cell: table, key, locale.
+    report: std.Build.LazyPath,
+
+    /// The blob of one locale code, as listed in languages.json (or `pseudo`).
+    pub fn blob(self: BakedLocCatalog, b: *std.Build, code: []const u8) std.Build.LazyPath {
+        return self.directory.path(b, b.fmt("{s}.gkloc", .{code}));
+    }
+};
+
+pub fn addLocCatalog(b: *std.Build, dep: *std.Build.Dependency, options: LocCatalogOptions) BakedLocCatalog {
+    return runLocBake(b, dep.namedLazyPath("gk-loc-bake"), dep.module("gk_loc"), options);
+}
+
+fn runLocBake(b: *std.Build, baker: std.Build.LazyPath, loc: *std.Build.Module, options: LocCatalogOptions) BakedLocCatalog {
+    const run = b.addRunFile(baker);
+    // Snapshot the sources: Run hashes directory arguments by path, and edits must change it.
+    const snapshot = b.addWriteFiles().addCopyDirectory(options.source, "sources", .{});
+    run.addDirectoryArg2(snapshot, .{ .make_absolute = true });
+    const output = run.addOutputDirectoryArg2("loc", .{});
+    run.addArgs(&.{ "--fallback", @tagName(options.fallback), "--missing", if (options.missing == .err) "error" else "warn" });
+    if (options.pseudo) run.addArg("--pseudo");
+    if (options.quiet) run.addArg("--quiet");
+    return .{
+        .directory = output,
+        .zig_module = b.createModule(.{
+            .root_source_file = output.path(b, "loc.zig"),
+            .imports = &.{.{ .name = "gk_loc", .module = loc }},
+        }),
+        .report = output.path(b, "missing.txt"),
+    };
+}
+
+fn addLocBakeTests(b: *std.Build, baker: std.Build.LazyPath, text_api: *std.Build.Module, loc: *std.Build.Module, test_all: *std.Build.Step) void {
+    const fixture = b.path("tests/fixtures/loc/src");
+    const test_mod = b.createModule(.{
+        .root_source_file = b.path("tools/loc-bake/tests.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+        .imports = &.{ .{ .name = "gk_loc", .module = loc }, .{ .name = "gk_ui_text_api", .module = text_api } },
+    });
+    const sources = [_][]const u8{ "languages.json", "styles.json", "dynamic.json", "UI.csv", "Combat.csv", "UI.links.json" };
+    for (sources) |name| test_mod.addAnonymousImport(b.fmt("fixture/{s}", .{name}), .{ .root_source_file = fixture.path(b, name) });
+    const goldens = [_][]const u8{ "en.gkloc", "vi-VN.gkloc", "ja.gkloc", "pseudo.gkloc", "loc.zig", "missing.txt" };
+    for (goldens) |name| test_mod.addAnonymousImport(b.fmt("golden/{s}", .{name}), .{ .root_source_file = b.path(b.fmt("tests/fixtures/loc/golden/{s}", .{name})) });
+    const unit = b.addRunArtifact(b.addTest(.{ .root_module = test_mod }));
+
+    // End to end through the CLI, with every option.
+    const baked = runLocBake(b, baker, loc, .{ .source = fixture, .fallback = .source, .pseudo = true });
+    const baked_key = runLocBake(b, baker, loc, .{ .source = fixture, .fallback = .key });
+    const strict = b.addRunFile(baker);
+    strict.addDirectoryArg2(fixture, .{ .make_absolute = true });
+    _ = strict.addOutputDirectoryArg2("strict", .{});
+    strict.addArgs(&.{ "--missing", "error" });
+    strict.expectExitCode(1);
+    strict.expectStdErrMatch("missing translation cell");
+
+    // The generated module must compile with the runtime.
+    const gen_test = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("tools/loc-bake/generated_test.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+        .imports = &.{ .{ .name = "gk_loc", .module = loc }, .{ .name = "baked", .module = baked.zig_module }, .{ .name = "baked_key", .module = baked_key.zig_module } },
+    }) });
+    gen_test.root_module.addAnonymousImport("blob_en", .{ .root_source_file = baked.blob(b, "en") });
+    gen_test.root_module.addAnonymousImport("blob_vi", .{ .root_source_file = baked.blob(b, "vi-VN") });
+    gen_test.root_module.addAnonymousImport("blob_ja", .{ .root_source_file = baked.blob(b, "ja") });
+    gen_test.root_module.addAnonymousImport("blob_pseudo", .{ .root_source_file = baked.blob(b, "pseudo") });
+    gen_test.root_module.addAnonymousImport("blob_key_vi", .{ .root_source_file = baked_key.blob(b, "vi-VN") });
+    // Table and key names that look like the generated module's own locals must still compile.
+    const clash = runLocBake(b, baker, loc, .{ .source = b.path("tests/fixtures/loc/clash") });
+    gen_test.root_module.addImport("clash", clash.zig_module);
+    gen_test.root_module.addAnonymousImport("blob_clash_vi", .{ .root_source_file = clash.blob(b, "vi") });
+    const gen_run = b.addRunArtifact(gen_test);
+
+    // Regenerate the committed goldens after an intentional format or fixture change.
+    const update = b.addUpdateSourceFiles();
+    for (goldens) |name| update.addCopyFileToSource(baked.directory.path(b, name), b.fmt("tests/fixtures/loc/golden/{s}", .{name}));
+    b.step("loc-golden", "Regenerate tests/fixtures/loc/golden from the fixture").dependOn(&update.step);
+
+    const loc_step = b.top_level_steps.get("test-loc").?;
+    for ([_]*std.Build.Step{ &unit.step, &gen_run.step, &strict.step }) |dep_step| {
+        loc_step.step.dependOn(dep_step);
+        test_all.dependOn(dep_step);
+    }
 }
 
 /// astc-encoder 5.7.1's core library (Apache-2.0, vendored in tools/sprite-bake/astcenc; no CLI) with its C header translated as module `astcenc`. Always ReleaseSafe: even

@@ -1,0 +1,157 @@
+# Localization (`gk_loc`)
+
+`gabkit.loc` (also `gk_loc`) is a string catalog over Lokate's **GabKit output mode**. Lokate writes one directory of
+CSV and JSON files; `gk-loc-bake` validates it and writes one blob per language plus a Zig module of typed keys; the
+runtime reads a blob with no allocation per lookup. The module is headless: it imports only `std` and `gk_hash`.
+
+Game rules emit string ids, never text. The UI shows the text.
+
+## The source directory
+
+Lokate's GabKit mode writes, in one directory:
+
+| File | Content |
+|---|---|
+| `languages.json` | `{ "version": 1, "source": "en", "tables": ["UI", ...], "locales": [{ "code", "name" }, ...] }`; the first locale is the source. When `tables` is present, exactly those tables are baked and other CSVs are ignored; without it every `<Table>.csv` is baked |
+| `<Table>.csv` | Header `Key,<code>,...` in `languages.json` order; one row per key; cells are GabKit rich text |
+| `dynamic.json` | `schemaVersion` 1: tables with entries and typed params (`int`, `float`, `bool`, `string`); the language of the templates is `sourceCode` (`"en"`) or `sourceLanguage` (`"en"` or `"English(en)"`) and must equal the `languages.json` source |
+| `<Table>.links.json` | Tooltip link targets, `{ "version": 1, "entries": [{ "source": {type, id}, "targets": [...] }] }` |
+| `styles.json` | `{ "version": 1, "styles": { "<name>": { "color": "#RRGGBB" or "#RRGGBBAA", "bold", "italic", "size": "N%" or "Nem" } } }` |
+
+Cells are GKRT ([rich text](formats/rich-text.md)): `<b> <i> <style=> <color=> <size=> <icon=/> <link=> <fx=> <nobr>`,
+`{0}` to `{9}`, and `\<`, `\{`, `\\`. Game directives such as `[[prediction:slot]]` are plain text.
+
+An **empty cell is a missing translation**. An intentionally empty string is `\e`; Lokate writes it only when the
+source cell itself is empty, so a translation that is empty next to a non-empty source is missing. `\e` is recognised
+only as the whole cell; inside text it is a bad escape (the only escapes are `\<`, `\{` and `\\`).
+
+## Build
+
+```zig
+const gabkit = @import("gabkit");
+const dep = b.dependency("gabkit", .{ .target = target, .optimize = optimize });
+const strings = gabkit.addLocCatalog(b, dep, .{
+    .source = b.path("assets/loc"), // Lokate's GabKit output directory
+    .fallback = .source, // or .key: a missing cell shows "#Table.key"
+    .missing = .warn, // or .err: missing cells fail the build
+    .pseudo = optimize == .Debug, // also bake a `pseudo` locale
+    .quiet = true, // default: a good bake prints nothing; warnings are only in missing.txt
+});
+exe.root_module.addImport("strings", strings.zig_module); // imports gk_loc itself
+exe.root_module.addAnonymousImport("strings.en", .{ .root_source_file = strings.blob(b, "en") });
+```
+
+`strings.directory` holds everything; `strings.report` is the missing-cell report. By hand:
+
+```sh
+zig build loc-bake -- SOURCE_DIR OUT_DIR [--fallback source|key] [--missing warn|error] [--pseudo] [--quiet]
+```
+
+It writes `<code>.gkloc` per locale, `loc.zig` and `missing.txt` (one `table<TAB>key<TAB>locale` line per missing cell,
+written even when the bake fails). Exit code 1 means errors, 2 bad usage. `--quiet` prints nothing on success (errors
+always print). Every run first deletes the previous run's outputs in OUT_DIR, so a failed bake never leaves stale blobs next to a
+new report. A successful run writes `loc-bake.outputs` (one blob name per line); the next run deletes only the names
+listed there (plain `*.gkloc` names, never a path, and a link is unlinked, not followed) plus `loc.zig` and
+`missing.txt`. With no manifest only `loc.zig` and `missing.txt` go, so OUT_DIR may hold other catalogs' blobs and files. CSV and JSON files in SOURCE_DIR may be symlinks.
+
+### What the baker validates
+
+Every error names the file, table, key, locale and CSV column, and one run lists all of them:
+
+- GKRT parse errors in any cell (bad escape, unterminated tag, bad `{n}`, mismatched close). A cell that is exactly `\e`
+  is the empty string, accepted only when the source cell is `\e` too; `\e` next to a non-empty source is an error
+  (leave the cell empty to mark the translation missing);
+- a translation against its source cell: arguments, icons and links must match (reordering is fine);
+- a `<style=name>` that `styles.json` does not define. Unknown **icon, color and fx names are not checked here**: the
+  baker does not know the UI's icon and effect catalogs; the UI bake checks those when it loads;
+- names that would clash with the generated module: a table or key starting with `gk_`, or a table named like a
+  top-level name the module defines (`load`, `fmt`, `text_args`, `locales`, `Locale`, `localeIndex`, `schema_hash`,
+  `fallback`, `source_locale`, `entry_count`, `loc`). The generated accessor parameters are `gk_catalog`, `gk_buf`,
+  `gk_out`, `gk_w` and `gk_argN`, so any other key name is safe;
+- a link source (`type` and `id`) listed twice in one `<Table>.links.json`;
+- duplicate keys, a header that is not `Key` plus the `languages.json` codes in order, a row of the wrong width, an empty
+  source cell;
+- `dynamic.json`: its params must be indices `0..n-1` and equal the `{n}` the source text uses; an entry without a row.
+
+Missing cells are warnings, or errors with `--missing error`. The report lists them either way.
+
+## Runtime
+
+```zig
+const strings = @import("strings");
+const gk = @import("gabkit");
+
+var catalog = try strings.load(@embedFile("strings.vi-VN")); // schema-checked; or gk.loc.Catalog.load(blob)
+const text = catalog.text(strings.UI.play); // []const u8, no allocation
+var buf: [128]u8 = undefined;
+const line = try strings.fmt.Combat.damage(&catalog, &buf, 10.5, 3); // typed arguments, template order
+```
+
+- `Catalog.load(blob)` is a zero-copy view; keep the blob alive. `Catalog.verify()` rehashes the whole blob, header
+  included (the content hash covers every byte with its own field read as zero).
+- A catalog and a bridge are used by one thread at a time: lookups update the log state in place and are not
+  synchronized. Give each thread its own catalog over the same blob, or serialize access.
+- `text(key)`, `plain(id)`, `markupOf(id)`, `format(key, args, buf)`, `textByName("UI.play")` (for names that exist only
+  at runtime; an unknown name comes back unchanged), `find(name)`. A key is a generated enum, an `Id`, or via `textByName` a string.
+- `format` substitutes `{n}` into the plain text. Arguments are inserted literally and never parsed as markup. The template
+  decides the order, so a translation may say `{1}` before `{0}`.
+- A missing translation shows the baked fallback (source text or `#Table.key`); `isMissing(id)` and `nextMissing` list
+  them. In dev builds (`runtime_safety`) the log goes through `std.log.scoped(.gk_loc)`; `setLogging(false/true)`
+  overrides:
+  - a missing translation is logged once per entry, tracked by one bit per entry id. Catalogs of up to 4096 entries use
+    storage inside the `Catalog`; for a larger one call `setLogBuffer` with `logWords()` words. An id beyond the
+    storage is not logged, and one "further missing translations ... are not reported" line says so, once;
+  - an unknown `textByName` name is logged once while it is among the last 16 distinct unknown names.
+- `format` prints floats as the shortest string that round-trips, with `.` as the decimal separator, in every locale.
+  Locale-aware number formatting (`1,5` in Vietnamese) is a known limit, not done here: format the number in the game
+  and pass it as a string argument.
+- `linkTargets(table, type, id)` returns the tooltip link targets of a source row.
+- Switching language is loading another blob. The catalogs of one bake share ids and the schema hash, which also folds in
+  each entry's source-language `{n}` set, so a template that gains an argument changes the generated accessors.
+
+## Showing text in GabKit UI
+
+A `.ui.zon` text node bound to `.str = .{ .key = "UI.play" }` shows plain text; `.rich_key = .{ .key = ..., .source = ... }`
+shows rich text. Connect a catalog with `gk_ui.LocBridge`, which `loc` and `ui` do not import into each other:
+
+```zig
+const Bridge = gk_ui.LocBridge(gk.loc.Catalog);
+var bridge = try Bridge.init(gpa, &catalog, "vi-VN", false, names); // names: the game's rich.Names
+defer bridge.deinit(); // before the screens are deinit'd
+try bridge.attach(&screen); // localizes the screen and remembers it
+
+// Later, another language, for every attached screen at once:
+try bridge.switchTo(&other_catalog, "ja", false);
+bridge.detach(&screen); // before screen.deinit() if the screen dies before the bridge
+```
+
+`init` and `switchTo` parse every entry's markup once with `names` and keep the encoded wire; a frame never parses or
+allocates. An entry whose markup the names reject (`bridge.rejected()` counts them) uses the source baked into the
+screen. The bridge owns the set of screens it localizes: a screen is localized only through `attach`, and `switchTo`
+builds the whole new language first, re-localizes every attached screen (which drops the wires they cached), and only
+then frees the old one, so a tapped link or a cached wire never reads freed memory. If `switchTo` runs out of memory it
+returns `error.OutOfMemory` with the old language fully working. `attach` allocates (it grows the screen list); `detach` allocates nothing; `switchTo` allocates only the new language. The bridge value may move (screens point at a heap state, not at the bridge), and like a catalog
+it is used by one thread at a time. `attach` is the only way to localize a screen with a bridge: do not call
+`Screen.setLocale` with the bridge's lookup or copy `runtime.localize` to another tree, because a switch would not reach it
+and would free what it uses. Detach a screen (or `bridge.deinit()`) before `screen.deinit()`: write `defer screen.deinit()`
+first and `defer bridge.deinit()` after it. `Screen.deinit` asserts, in safe builds, that the screen is no longer attached
+(`Screen.localizer`); an owner hook that auto-detaches would need a back-pointer and a callback in every screen, so
+the assert is the chosen guard. In dev builds the bridge logs each rejected entry once with its first issue, and each
+`rich_key` name that is not in the catalog once. Test: `cd ui && zig build test-loc`.
+
+## Pseudo-locale
+
+`--pseudo` adds a `pseudo` locale: letters become accented Latin look-alikes, text grows by 35% (padding with `~`) and
+is wrapped in `«»`. Tags, `{n}` arguments, escapes and `[[...]]` directives are untouched. Load it in a debug build to find
+clipped text, hard-coded strings (they stay unaccented) and layouts that cannot grow.
+
+## Plurals and gender
+
+Not supported yet. The blob reserves a variants section and a per-entry variants field ([format](formats/loc.md)), so
+adding them does not change how a game loads a catalog.
+
+## Tests
+
+`zig build test-loc` runs the runtime tests, the baker tests, a golden bake of `tests/fixtures/loc/` (English, Vietnamese
+and Japanese, with a missing cell, `\e`, reordered arguments and links), a determinism check, and compiles the generated
+module. After an intentional format or fixture change, `zig build loc-golden` rewrites `tests/fixtures/loc/golden/`.

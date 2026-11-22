@@ -324,6 +324,40 @@ fn addHostTools(b: *std.Build, tests: *std.Build.Step, bake: *std.Build.Step.Com
     rich_fixture.addArg("--fonts");
     rich_fixture.addFileArg(b.path("tools/testdata/rich/fonts.zon"));
     example.addAnonymousImport("rich.uib", .{ .root_source_file = rich_blob });
+
+    // A loc key in a .ui.zon text node renders the translation: catalogs baked by gk-loc-bake from the GabKit fixture.
+    {
+        const gabkit = b.dependency("gabkit", .{ .target = ui.resolved_target.?, .optimize = ui.optimize.? });
+        const loc_baker = gabkit.namedLazyPath("gk-loc-bake");
+        const loc_fixture = b.addRunArtifact(bake);
+        loc_fixture.addDirectoryArg(b.path("tools/testdata/loc"));
+        loc_fixture.addFileInput(b.path("tools/testdata/loc/Loc.ui.zon"));
+        loc_fixture.addArg("-o");
+        const loc_blob = loc_fixture.addOutputFileArg("loc.uib");
+        loc_fixture.addArg("--fonts");
+        loc_fixture.addFileArg(b.path("tools/testdata/loc/fonts.zon"));
+        const loc_bake = b.addRunFile(loc_baker);
+        loc_bake.addDirectoryArg2(gabkit.path("tests/fixtures/loc/src"), .{ .make_absolute = true });
+        const loc_out = loc_bake.addOutputDirectoryArg2("loc", .{});
+        const loc_test = b.createModule(.{
+            .root_source_file = b.path("tools/loc_test.zig"),
+            .target = ui.resolved_target.?,
+            .optimize = ui.optimize.?,
+            .imports = &.{
+                .{ .name = "gk_ui", .module = ui },
+                .{ .name = "gk_ui_text", .module = shaped },
+                .{ .name = "gk_loc", .module = gabkit.module("gk_loc") },
+            },
+        });
+        loc_test.addAnonymousImport("loc.uib", .{ .root_source_file = loc_blob });
+        loc_test.addAnonymousImport("loc.fonts.zon", .{ .root_source_file = loc_blob.dirname().path(b, "loc.uib.fonts.zon") });
+        loc_test.addAnonymousImport("loc_en.gkloc", .{ .root_source_file = loc_out.path(b, "en.gkloc") });
+        loc_test.addAnonymousImport("loc_vi.gkloc", .{ .root_source_file = loc_out.path(b, "vi-VN.gkloc") });
+        loc_test.addAnonymousImport("loc_ja.gkloc", .{ .root_source_file = loc_out.path(b, "ja.gkloc") });
+        const loc_run = b.addRunArtifact(b.addTest(.{ .root_module = loc_test }));
+        b.step("test-loc", "Run the loc bridge integration test").dependOn(&loc_run.step);
+        tests.dependOn(&loc_run.step);
+    }
     if (renderer) |render| {
         const shot = tool(b, ui, "ui-shot", "tools/shot.zig");
         shot.root_module.addImport("gk_ui_raylib", render);

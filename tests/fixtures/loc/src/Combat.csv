@@ -1,0 +1,4 @@
+Key,en,vi-VN,ja
+damage,Deal {0} damage in {1} times.,Gây {0} sát thương trong {1} lần.,{1}回で{0}のダメージを与える。
+summary,<b>{0}</b> hit {1} times for {2} (crit: {3}),{0} đã đánh {1} lần gây {2} (chí mạng: {3}),<b>{0}</b>が{1}回攻撃し、{2}のダメージ（会心：{3}）。
+note,Shown after the fight,Hiển thị sau trận đánh,

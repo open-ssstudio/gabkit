@@ -1,0 +1,112 @@
+# Locale blob v1 (`GKLC`)
+
+A locale blob holds every string of one language: the entries of all tables, a name index, tooltip link
+targets and a deduplicated string pool. `gk-loc-bake` writes one per locale from Lokate's GabKit-mode output.
+Its reader is [`src/loc/root.zig`](../../src/loc/root.zig); the layout constants and the writer are
+[`layout.zig`](../../src/loc/layout.zig) and [`builder.zig`](../../src/loc/builder.zig). Usage is in
+[`docs/loc.md`](../loc.md).
+
+The blob is little-endian and never cast to a struct, so it needs no alignment. The reader borrows it:
+keep it immutable and alive while a `Catalog` is in use. All integers are unsigned. Every string is UTF-8, addressed
+as an `(offset, length)` pair into the string pool (offset 0, length 0 is the empty string).
+
+The baker is deterministic: the same sources and options produce the same bytes.
+
+## Header (96 bytes)
+
+| Offset | Type | Field |
+|---:|---|---|
+| 0 | byte[4] | Magic `GKLC` |
+| 4 | u16 | Version, 1 |
+| 6 | u16 | Flags: bit 0 fallback is the key (`#Table.key`), bit 1 pseudo locale; other bits must be zero |
+| 8 | u32 x2 | Locale code: pool offset, length |
+| 16 | u32 x2 | Source locale code: pool offset, length |
+| 24 | u32 | Entry count |
+| 28 | u32 | Table count |
+| 32 | u32 | Tables section offset (96) |
+| 36 | u32 | Entries section offset |
+| 40 | u32 | Index section offset |
+| 44 | u32 | Index slot count, a power of two |
+| 48 | u32 | Links section offset |
+| 52 | u32 | Links section byte length, 0 when no table has links |
+| 56 | u32 | Variants section offset, 0 in v1 |
+| 60 | u32 | Variants count, 0 in v1 |
+| 64 | u32 | String pool offset (the last section) |
+| 68 | u32 | String pool byte length |
+| 72 | u64 | Schema hash: FNV-1a 64 over the ordered table names, key counts, keys and each entry's source-language `{n}` argument mask |
+| 80 | u64 | Content hash: FNV-1a 64 over the whole blob, with these eight bytes read as zero |
+| 88 | u8[8] | Reserved, zero |
+
+Sections follow the header in the order tables, entries, index, links, pool, each starting on an 8-byte boundary.
+`load` checks the magic, version, flags, that every section lies inside the blob and that no `(offset, length)`
+points outside the pool. It does not hash the content; `Catalog.verify` does (O(size)).
+
+## Tables (16 bytes each, sorted by name)
+
+| Offset | Type | Field |
+|---:|---|---|
+| 0 | u32 x2 | Table name: pool offset, length |
+| 8 | u32 | First entry id |
+| 12 | u32 | Entry count |
+
+Entry ids are dense. Tables are in name order and keys keep the source CSV's order, so every locale of one bake
+has the same ids. The generated key enums carry each table's first id.
+
+## Entries (32 bytes each)
+
+| Offset | Type | Field |
+|---:|---|---|
+| 0 | u32 x2 | Full name `Table.key`: pool offset, length |
+| 8 | u32 x2 | Markup, the GKRT source text: pool offset, length |
+| 16 | u32 x2 | Plain text: pool offset, length |
+| 24 | u16 | Flags (below) |
+| 26 | u16 | Argument mask: bit n set when the markup uses `{n}` |
+| 28 | u32 | Variants: 0 in v1 |
+
+Entry flags: bit 0 **missing** (the locale had no translation; the markup is the configured fallback), bit 1 has
+arguments, bit 2 the plain text differs from the markup, bit 3 an intentionally empty string (`\e`).
+
+The **markup** is the validated GKRT text: tags, `{n}` arguments and the `\<`, `\{`, `\\` escapes. The **plain
+text** has tags removed and escapes resolved; `{n}` stays as written, and a text with no tags or escapes shares
+the markup's pool bytes. A missing cell is stored as its fallback (the source-language markup, or `#Table.key`)
+with the missing flag, so a lookup never branches on the locale.
+
+The blob stores source markup, not a parsed form. A GKRT wire embeds style ids, icon texture ids and effect ids
+that belong to one UI bake, and binding the blob to that would force a rebake of every locale on a UI change.
+`gk_ui.LocBridge` parses each locale once when it becomes current. See [`docs/loc.md`](../loc.md).
+
+## Index
+
+`index_slots` u32 slots, at most half full. A slot holds an entry id plus one; 0 is empty. A name hashes with FNV-1a
+64 (`gk_hash.fnv64`) to slot `hash & (slots - 1)` and probes linearly. A lookup compares the full name, never the hash alone.
+
+## Links
+
+Present only when a table has a `<Table>.links.json`. An 8-byte prefix (u32 source count, u32 target count), then the
+sources, then the targets.
+
+Source (28 bytes), sorted by table index, type, id (byte order):
+
+| Offset | Type | Field |
+|---:|---|---|
+| 0 | u32 | Table index |
+| 4 | u32 x2 | Source type: pool offset, length |
+| 12 | u32 x2 | Source id: pool offset, length |
+| 20 | u32 | First target index |
+| 24 | u32 | Target count |
+
+Target (16 bytes): type (offset, length) and id (offset, length), both pool strings. Ids are strings because Lokate
+writes them as strings (`"1001"`) and integers are converted to decimal.
+
+## Variants (reserved)
+
+Plurals and gender are not supported. A later version can attach a variants section: the header gives its
+offset and count, and a non-zero entry `variants` field points into it. A v1 reader rejects a blob whose variants
+offset or count is non-zero (`UnsupportedVariants`) rather than showing the wrong text. Other new fields bump the version.
+
+## Generated module
+
+`gk-loc-bake` also writes `loc.zig` beside the blobs: one `enum(u32)` per table (key names as identifiers, the
+source-language text as a doc comment, `gk_loc_base` the table's first id), the locale list, `schema_hash`,
+`load` (a checked `Catalog.load`), and typed accessors `fmt.<Table>.<key>` and `text_args.<Table>.<key>` for every entry
+in `dynamic.json`. A blob loaded through `load` must carry the same schema hash as the module, so keys and blobs cannot drift apart.

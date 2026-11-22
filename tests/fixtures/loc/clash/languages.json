@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "source": "en",
+  "tables": ["UI", "blob", "catalog", "code", "i", "l"],
+  "locales": [
+    { "code": "en", "name": "English" },
+    { "code": "vi", "name": "Vietnamese" }
+  ]
+}

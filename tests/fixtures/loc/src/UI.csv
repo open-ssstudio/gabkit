@@ -1,0 +1,15 @@
+Key,en,vi-VN,ja
+play,Play,Chơi,プレイ
+title,Idle <style=info>Guild</style> Hall,Đại sảnh <style=info>Hội</style> nhàn rỗi,放置<style=info>ギルド</style>ホール
+gold_label,<icon=gold/> Gold,<icon=gold/> Vàng,<icon=gold/> ゴールド
+help_link,Tap <link=help>here</link> for help,Nhấn <link=help>vào đây</link> để xem trợ giúp,<link=help>ここ</link>をタップするとヘルプが開きます
+settings,Settings,,設定
+quiet,\e,\e,\e
+multi,"Line one
+Line two, with ""quotes""","Dòng một
+Dòng hai, có ""dấu ngoặc""","1行目
+2行目、""引用""付き"
+directive,Aim [[prediction:slot]] now,Nhắm [[prediction:slot]] ngay,[[prediction:slot]]を今すぐ狙え
+literal,Use \< and \{ and \\ as text,Dùng \< và \{ và \\ làm văn bản,\<と\{と\\をそのまま使う
+color,Pick <color=#ff8800>amber</color> or <size=150%>large</size>,Chọn <color=#ff8800>hổ phách</color> hoặc <size=150%>lớn</size>,<color=#ff8800>琥珀</color>または<size=150%>大</size>を選ぶ
+bold_hint,Tap <b>Play</b> to start,Chạm <b>Chơi</b> để bắt đầu,<b>プレイ</b>をタップして開始

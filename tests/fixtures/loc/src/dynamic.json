@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "sourceLanguage": "English(en)",
+  "tables": [
+    {
+      "key": "combat",
+      "source": "translator/CombatTranslator.csv",
+      "output": "gabkit/Combat.csv",
+      "entries": [
+        {
+          "key": "damage",
+          "value": "Deal {0} damage in {1} times.",
+          "params": [
+            { "index": 0, "sourceToken": "10.0", "dataType": "float" },
+            { "index": 1, "sourceToken": "3", "dataType": "int" }
+          ]
+        },
+        {
+          "key": "summary",
+          "value": "{0} hit {1} times for {2} (crit: {3})",
+          "params": [
+            { "index": 0, "sourceToken": "Mai", "dataType": "string" },
+            { "index": 1, "sourceToken": "3", "dataType": "int" },
+            { "index": 2, "sourceToken": "10.5", "dataType": "float" },
+            { "index": 3, "sourceToken": "true", "dataType": "bool" }
+          ]
+        }
+      ]
+    }
+  ]
+}

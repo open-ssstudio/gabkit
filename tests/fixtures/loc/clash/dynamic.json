@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "sourceLanguage": "en",
+  "tables": [
+    {
+      "key": "UI",
+      "output": "UI.csv",
+      "entries": [
+        { "key": "loc", "params": [ { "index": 0, "dataType": "int" } ] },
+        { "key": "buf", "params": [ { "index": 0, "dataType": "string" } ] },
+        { "key": "catalog", "params": [ { "index": 0, "dataType": "float" } ] }
+      ]
+    }
+  ]
+}

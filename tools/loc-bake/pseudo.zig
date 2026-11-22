@@ -1,0 +1,103 @@
+//! Pseudo-localization: accented Latin, +35% length, tags and arguments kept. It makes truncation and hard-coded
+//! text visible without a translation. Characters in `[[directive]]` spans stay as they are, because the game
+//! reads those; so do tags, escapes, `{n}` arguments and anything that is not an ASCII letter.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+pub const code = "pseudo";
+pub const name = "Pseudo (accented, +35%)";
+
+const lower = [26][]const u8{
+    "\u{e5}", "\u{180}", "\u{e7}",   "\u{10f}", "\u{e9}",  "\u{192}", "\u{11f}", "\u{125}", "\u{ed}",   "\u{135}", "\u{137}",  "\u{13a}", "\u{1e41}",
+    "\u{f1}", "\u{f6}",  "\u{1e57}", "q",       "\u{155}", "\u{161}", "\u{163}", "\u{fc}",  "\u{1e7d}", "\u{175}", "\u{1e8b}", "\u{fd}",  "\u{17e}",
+};
+const upper = [26][]const u8{
+    "\u{c5}", "\u{181}", "\u{c7}",   "\u{10e}", "\u{c9}",  "\u{191}", "\u{11e}", "\u{124}", "\u{cd}",   "\u{134}", "\u{136}",  "\u{139}", "\u{1e40}",
+    "\u{d1}", "\u{d6}",  "\u{1e56}", "Q",       "\u{154}", "\u{160}", "\u{162}", "\u{dc}",  "\u{1e7c}", "\u{174}", "\u{1e8a}", "\u{dd}",  "\u{17d}",
+};
+
+pub const open = "\u{ab}";
+pub const close = "\u{bb}";
+pub const filler = '~';
+
+/// Transform GKRT markup. Empty input (an intentionally empty string) stays empty.
+pub fn transform(a: Allocator, markup: []const u8) Allocator.Error![]u8 {
+    if (markup.len == 0) return a.alloc(u8, 0);
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, open);
+    var letters: usize = 0;
+    var i: usize = 0;
+    var directive = false;
+    while (i < markup.len) {
+        const c = markup[i];
+        if (!directive and std.mem.startsWith(u8, markup[i..], "[[")) directive = true;
+        if (directive) {
+            try out.append(a, c);
+            if (std.mem.startsWith(u8, markup[i..], "]]")) {
+                try out.append(a, ']');
+                i += 1;
+                directive = false;
+            }
+            i += 1;
+            continue;
+        }
+        switch (c) {
+            '<' => {
+                const end = std.mem.indexOfScalarPos(u8, markup, i + 1, '>') orelse markup.len - 1;
+                try out.appendSlice(a, markup[i .. end + 1]);
+                i = end + 1;
+            },
+            '\\' => {
+                const n = @min(2, markup.len - i);
+                try out.appendSlice(a, markup[i..][0..n]);
+                letters += 1;
+                i += n;
+            },
+            '{' => {
+                const n = @min(3, markup.len - i);
+                try out.appendSlice(a, markup[i..][0..n]);
+                letters += 1;
+                i += n;
+            },
+            'a'...'z' => {
+                try out.appendSlice(a, lower[c - 'a']);
+                letters += 1;
+                i += 1;
+            },
+            'A'...'Z' => {
+                try out.appendSlice(a, upper[c - 'A']);
+                letters += 1;
+                i += 1;
+            },
+            else => {
+                const len = std.unicode.utf8ByteSequenceLength(c) catch 1;
+                const n = @min(len, markup.len - i);
+                try out.appendSlice(a, markup[i..][0..n]);
+                letters += 1;
+                i += n;
+            },
+        }
+    }
+    const pad = (letters * 35 + 99) / 100;
+    try out.appendNTimes(a, filler, pad);
+    try out.appendSlice(a, close);
+    return out.items;
+}
+
+test "accents, padding, tags, arguments and directives" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("", try transform(a, ""));
+    const one = try transform(a, "Play");
+    try std.testing.expectEqualStrings("\u{ab}\u{1e56}\u{13a}\u{e5}\u{fd}~~\u{bb}", one);
+    try std.testing.expect(std.mem.startsWith(u8, one, "\u{ab}"));
+    try std.testing.expect(std.mem.endsWith(u8, one, "~~\u{bb}"));
+    const tagged = try transform(a, "<b>Hi</b> {0} \\<x [[prediction:slot]]");
+    try std.testing.expect(std.mem.indexOf(u8, tagged, "<b>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tagged, "</b>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tagged, "{0}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tagged, "\\<") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tagged, "[[prediction:slot]]") != null);
+}

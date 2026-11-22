@@ -5,41 +5,16 @@ const rich = api.rich;
 const api = @import("gk_ui_text_api");
 const font = @import("fonts.zig");
 
-pub const Side = enum { source, translation };
-pub const Problem = union(enum) {
-    markup: rich.Reason,
-    missing_token: rich.Token,
-    extra_token: rich.Token,
-    grapheme_boundary,
-    ligature_boundary,
-    font_unavailable,
-    unrepresentable_size,
-    shaping_failed,
-};
-
-pub const Issue = struct {
-    side: Side,
-    offset: usize,
-    problem: Problem,
-
-    pub fn isWarning(issue: Issue) bool {
-        return switch (issue.problem) {
-            .grapheme_boundary, .ligature_boundary => true,
-            else => false,
-        };
-    }
-};
+const compare_core = api.rich_compare;
+pub const Side = compare_core.Side;
+pub const Problem = compare_core.Problem;
+pub const Issue = compare_core.Issue;
 
 pub const Shaping = struct {
     engine: *text.Engine,
     style: api.StyleId,
     source_lang: []const u8 = "",
     translation_lang: []const u8 = "",
-};
-
-const Checked = struct {
-    tokens: []const rich.Token,
-    parsed: ?rich.Attributed,
 };
 
 /// Result and token names borrow the arena and input strings, respectively.
@@ -58,21 +33,7 @@ pub fn importWire(arena: std.mem.Allocator, source: []const u8, translation: []c
     for (result.issues) |issue| {
         if (!issue.isWarning()) return .{ .issues = result.issues, .wire = null };
     }
-    const wire = api.rich_wire;
-    var template = result.translation.?;
-    const source_links = result.source.?.links;
-    if (source_links.len != 0) {
-        var ids: std.StringHashMapUnmanaged(u16) = .empty;
-        try ids.ensureTotalCapacity(arena, @intCast(source_links.len));
-        for (source_links, 1..) |name, id| ids.putAssumeCapacity(name, @intCast(id));
-        const styles = try arena.dupe(api.RichStyle, template.attrs.styles);
-        for (styles) |*style| {
-            if (style.link != 0) style.link = ids.get(template.links[style.link - 1]).?;
-        }
-        template.links = source_links;
-        template.attrs.styles = styles;
-    }
-    return .{ .issues = result.issues, .wire = try wire.encode(template, try arena.alloc(u8, try wire.encodedSize(template))) };
+    return .{ .issues = result.issues, .wire = try compare_core.encodeTranslation(arena, result.source.?, result.translation.?) };
 }
 
 fn checkPair(arena: std.mem.Allocator, source: []const u8, translation: []const u8, names: rich.Names, shaping: ?Shaping) !struct {
@@ -83,34 +44,15 @@ fn checkPair(arena: std.mem.Allocator, source: []const u8, translation: []const 
     var issues: std.ArrayList(Issue) = .empty;
     const base = try check(arena, source, names, .source, shaping, &issues);
     const target = try check(arena, translation, names, .translation, shaping, &issues);
-    if (base.parsed != null and target.parsed != null) try compare(arena, base.tokens, target.tokens, &issues);
-    std.mem.sort(Issue, issues.items, {}, struct {
-        fn less(_: void, a: Issue, b: Issue) bool {
-            if (a.side != b.side) return a.side == .source;
-            return a.offset < b.offset;
-        }
-    }.less);
+    if (base.parsed != null and target.parsed != null) try compare_core.compare(arena, base.tokens, target.tokens, &issues);
+    compare_core.sortIssues(issues.items);
     return .{ .issues = issues.items, .source = base.parsed, .translation = target.parsed };
 }
 
-fn check(arena: std.mem.Allocator, input: []const u8, names: rich.Names, side: Side, shaping: ?Shaping, issues: *std.ArrayList(Issue)) !Checked {
-    const args: rich.Arguments = @splat(null);
-    const capacity = try rich.Capacity.markup(input, args);
-    const buffs = try capacity.alloc(arena);
-    var track: rich.Tracking = .{};
-    try track.tokens.ensureTotalCapacity(arena, try std.math.add(usize, capacity.depth, capacity.slots));
-    try track.missing.ensureTotalCapacity(arena, capacity.depth);
-    var diag: rich.Diagnostic = undefined;
-    const parsed = rich.parseTracked(input, names, args, buffs, &diag, &track) catch |err| switch (err) {
-        error.InvalidMarkup => blk: {
-            try issues.append(arena, .{ .side = side, .offset = diag.offset, .problem = .{ .markup = diag.reason } });
-            break :blk null;
-        },
-        error.NoSpace => return err,
-    };
-    for (track.missing.items) |missing| {
-        try issues.append(arena, .{ .side = side, .offset = missing.offset, .problem = .{ .markup = missing.reason } });
-    }
+fn check(arena: std.mem.Allocator, input: []const u8, names: rich.Names, side: Side, shaping: ?Shaping, issues: *std.ArrayList(Issue)) !compare_core.Checked {
+    const checked = try compare_core.checkMarkup(arena, input, names, side, issues);
+    const parsed = checked.parsed;
+    const buffs = checked.buffers;
     if (parsed) |data| {
         const can_shape = if (shaping) |config| try checkStyles(arena, config, data, buffs.offsets.?, side, issues) else false;
         if (data.attrs.runs.len > 1) {
@@ -155,7 +97,7 @@ fn check(arena: std.mem.Allocator, input: []const u8, names: rich.Names, side: S
             }
         }
     }
-    return .{ .tokens = track.tokens.items, .parsed = parsed };
+    return checked;
 }
 
 fn checkStyles(arena: std.mem.Allocator, cfg: Shaping, data: rich.Attributed, offsets: []const usize, side: Side, issues: *std.ArrayList(Issue)) !bool {
@@ -194,31 +136,4 @@ fn paintEqual(a: api.RichStyle, b: api.RichStyle) bool {
     return std.mem.eql(u8, &a.tint, &b.tint) and a.size == b.size and a.link == b.link and a.fx == b.fx and
         a.bold == b.bold and a.italic == b.italic and a.underline == b.underline and a.strike == b.strike and
         a.font_style == b.font_style;
-}
-
-fn compare(arena: std.mem.Allocator, source: []const rich.Token, target: []const rich.Token, issues: *std.ArrayList(Issue)) !void {
-    var counts: [3]std.StringHashMapUnmanaged(usize) = @splat(.empty);
-    for (source) |token| {
-        const count = try counts[@backingInt(token.kind)].getOrPut(arena, token.name);
-        if (!count.found_existing) count.value_ptr.* = 0;
-        count.value_ptr.* += 1;
-    }
-    for (target) |token| {
-        const count = counts[@backingInt(token.kind)].getPtr(token.name);
-        if (count != null and count.?.* > 0) {
-            count.?.* -= 1;
-        } else {
-            try issues.append(arena, .{ .side = .translation, .offset = token.offset, .problem = .{ .extra_token = token } });
-        }
-    }
-    // Consume the unmatched source occurrences from the end, leaving earlier copies paired.
-    var i = source.len;
-    while (i > 0) {
-        i -= 1;
-        const token = source[i];
-        const count = counts[@backingInt(token.kind)].getPtr(token.name).?;
-        if (count.* == 0) continue;
-        count.* -= 1;
-        try issues.append(arena, .{ .side = .source, .offset = token.offset, .problem = .{ .missing_token = token } });
-    }
 }
