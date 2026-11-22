@@ -47,6 +47,10 @@ pub const Error = error{
     Mounted,
     /// The index is past the end of the children.
     BadIndex,
+    /// The document has no such category.
+    CategoryNotFound,
+    /// The category has no such state.
+    StateNotFound,
 };
 
 /// What a new node is: a plain node with at most one renderable, or an instance of a component.
@@ -701,6 +705,420 @@ pub const Source = struct {
         var b: [2]Index = undefined;
         const items = s.elements(kids, &b).?;
         try s.removeEntry(kids, items, loc.index, s.nodeStart(loc.node), true);
+    }
+
+    // ---- state and transition edits ----
+    //
+    // The operations below edit the document's own `.states` and `.transitions` (category maps; `none_group` names the
+    // uncategorized group, as the key `.none` does). Names are the keys as written. A document whose root is generated
+    // refuses all of them; a patch whose target node is generated, and any rename, delete or copy of a category or state
+    // that holds one, is refused too. A rename or delete of a category or state that a `.state` selection of this document
+    // (a node's `.state`, an `.overrides` entry or a state patch of the property `.state`) or an exposure names is
+    // refused with `error.Referenced`; the `.transitions` entries of a renamed or deleted state follow it. References from
+    // other documents are the baker's to reject.
+
+    /// The key of the uncategorized group in `.states` and `.transitions`.
+    pub const none_group = "none";
+
+    fn docNode(s: *const Source) Index {
+        return s.ast.rootDecls()[0];
+    }
+
+    fn requireDoc(s: *const Source) Error!void {
+        _ = s.rootNode() orelse return error.NodeNotFound;
+        if (s.isGenerated(.{ .ordinal = 0 })) return error.Generated;
+    }
+
+    fn validKey(name: []const u8) bool {
+        return name.len <= 200 and schema.validString(name, false);
+    }
+
+    fn categoryNode(s: *const Source, category: []const u8) Error!Index {
+        return s.getPath(s.docNode(), &.{ "states", category }) orelse error.CategoryNotFound;
+    }
+
+    fn stateTuple(s: *const Source, category: []const u8, state: []const u8) Error!Index {
+        const c = try s.categoryNode(category);
+        return s.get(c, state) orelse error.StateNotFound;
+    }
+
+    /// The node a patch path addresses in this file (the root for ""), if the file declares it.
+    fn patchTarget(s: *const Source, path: []const u8) Error!?NodeRef {
+        const root = s.rootNode() orelse return null;
+        var names: std.ArrayList([]const u8) = .empty;
+        defer names.deinit(s.gpa);
+        try names.append(s.gpa, "");
+        if (path.len != 0) {
+            var it = std.mem.splitScalar(u8, path, '/');
+            while (it.next()) |part| try names.append(s.gpa, part);
+        }
+        var ordinal: u32 = 0;
+        return if (s.descend(root, names.items, &ordinal)) |o| .{ .ordinal = o } else null;
+    }
+
+    /// Whether a patch of the state addresses a node a spec generated.
+    fn stateGenerated(s: *const Source, tuple: Index) Error!bool {
+        var b: [2]Index = undefined;
+        for (s.elements(tuple, &b) orelse return false) |item| {
+            var ib: [2]Index = undefined;
+            const parts = s.elements(item, &ib) orelse continue;
+            if (parts.len != 3) continue;
+            var path: std.ArrayList(u8) = .empty;
+            defer path.deinit(s.gpa);
+            try s.nameInto(&path, parts[0]);
+            if (try s.patchTarget(path.items)) |t| if (s.isGenerated(t)) return true;
+        }
+        return false;
+    }
+
+    fn categoryGenerated(s: *const Source, category: Index) Error!bool {
+        var b: [2]Index = undefined;
+        for (s.fields(category, &b) orelse return false) |tuple| if (try s.stateGenerated(tuple)) return true;
+        return false;
+    }
+
+    const PatchHit = struct { index: usize, value: Index };
+
+    fn findPatch(s: *const Source, tuple: Index, path: []const u8, prop: schema.Property) ?PatchHit {
+        var b: [2]Index = undefined;
+        for (s.elements(tuple, &b) orelse return null, 0..) |item, index| {
+            var ib: [2]Index = undefined;
+            const parts = s.elements(item, &ib) orelse continue;
+            if (parts.len != 3 or !s.literalIs(parts[0], path)) continue;
+            if (s.ast.nodeTag(parts[1]) != .enum_literal or !std.mem.eql(u8, s.ast.tokenSlice(s.ast.nodeMainToken(parts[1])), @tagName(prop))) continue;
+            return .{ .index = index, .value = parts[2] };
+        }
+        return null;
+    }
+
+    fn hitsSelection(selections: []const schema.Selection, key: []const u8, state: ?[]const u8) bool {
+        for (selections) |sel| {
+            if (!std.mem.eql(u8, sel.category, key)) continue;
+            if (state == null or std.mem.eql(u8, sel.name, state.?)) return true;
+        }
+        return false;
+    }
+
+    fn nodeSelects(n: *const schema.Node, key: []const u8, state: ?[]const u8) bool {
+        if (hitsSelection(n.state, key, state)) return true;
+        for (n.overrides) |p| if (p.prop == .state and hitsSelection(p.value.state, key, state)) return true;
+        for (n.children) |*c| if (nodeSelects(c, key, state)) return true;
+        return false;
+    }
+
+    /// Whether this document selects the state (or any state of the category when `state` is null), or, for a category,
+    /// exposes its selector.
+    fn selected(s: *const Source, category: []const u8, state: ?[]const u8) Error!bool {
+        var arena: std.heap.ArenaAllocator = .init(s.gpa);
+        defer arena.deinit();
+        var diag: zon.Diagnostics = .{ .arena = arena.allocator() };
+        const doc = zon.parse(s.gpa, "edit.ui.zon", s.buf, &diag) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ParseZon => return error.ParseZon,
+        };
+        const key = if (std.mem.eql(u8, category, none_group)) "" else category;
+        if (state == null) for (doc.exposes) |e| if (e.prop == .state and std.mem.eql(u8, e.category, key)) return true;
+        for (doc.states) |c| for (c.states) |st| for (st.set) |p| {
+            if (p.prop == .state and hitsSelection(p.value.state, key, state)) return true;
+        };
+        return nodeSelects(&doc.root, key, state);
+    }
+
+    /// The key token of a field, given its value, replaced by `name`.
+    fn renameKey(s: *Source, value: Index, name: []const u8) Error!void {
+        const token = s.ast.firstToken(value) - 2;
+        const text_ = try std.fmt.allocPrint(s.gpa, "{f}", .{std.zig.fmtIdPU(name)});
+        defer s.gpa.free(text_);
+        try s.splice(s.ast.tokenStart(token), s.tokenEnd(token), text_);
+    }
+
+    /// Creates the empty records on `path` (names below the document) that are missing.
+    fn ensurePath(s: *Source, path: []const []const u8) Error!void {
+        for (path, 0..) |name, i| {
+            if (s.getPath(s.docNode(), path[0 .. i + 1]) != null) continue;
+            const parent = s.getPath(s.docNode(), path[0..i]).?;
+            try s.insertField(parent, name, ".{}", false);
+        }
+    }
+
+    /// Removes the record at the end of `path`, and then each parent, while it is empty and holds no comment.
+    fn pruneRecords(s: *Source, path: []const []const u8) Error!void {
+        var len = path.len;
+        while (len > 0) : (len -= 1) {
+            const rec = s.getPath(s.docNode(), path[0..len]) orelse continue;
+            var b: [2]Index = undefined;
+            const list = s.fields(rec, &b) orelse return;
+            if (list.len != 0) return;
+            if (std.mem.indexOf(u8, s.buf[s.nodeStart(rec)..s.nodeEnd(rec)], "//") != null) return;
+            const parent = s.getPath(s.docNode(), path[0 .. len - 1]).?;
+            const leaf = (try s.findField(parent, path[len - 1])) orelse return;
+            try s.removeFieldValue(parent, leaf);
+        }
+    }
+
+    /// Removes the field at the end of `path` if there is one.
+    fn removeAtDoc(s: *Source, path: []const []const u8) Error!void {
+        const parent = s.getPath(s.docNode(), path[0 .. path.len - 1]) orelse return;
+        const leaf = (try s.findField(parent, path[path.len - 1])) orelse return;
+        try s.removeFieldValue(parent, leaf);
+    }
+
+    /// Appends a single-line item to a tuple.
+    fn appendElement(s: *Source, list: Index, entry: []const u8) Error!void {
+        const gpa = s.gpa;
+        var b: [2]Index = undefined;
+        const items = s.elements(list, &b) orelse return error.NotARecord;
+        const lbrace = s.ast.tokenStart(s.ast.firstToken(list) + 1);
+        const rbrace = s.ast.tokenStart(s.ast.lastToken(list));
+        const multiline = std.mem.indexOfScalar(u8, s.buf[lbrace..rbrace], '\n') != null;
+        if (items.len == 0) {
+            if (!multiline) {
+                const one_line = try std.fmt.allocPrint(gpa, "{{ {s} }}", .{entry});
+                defer gpa.free(one_line);
+                return s.splice(lbrace, rbrace + 1, one_line);
+            }
+            const ls = s.lineStart(rbrace);
+            const line = try std.mem.concat(gpa, u8, &.{ s.indentAt(rbrace), s.indentUnit(), entry, ",", s.eol() });
+            defer gpa.free(line);
+            return s.splice(ls, ls, line);
+        }
+        const last = items[items.len - 1];
+        const value_end = s.nodeEnd(last);
+        const comma_end = s.commaEnd(last);
+        const after = comma_end orelse value_end;
+        if (std.mem.indexOfScalar(u8, s.buf[after..rbrace], '\n') != null) {
+            const eol_at = s.lineEnd(after);
+            const indent = s.indentAt(s.nodeStart(last));
+            if (comma_end != null) {
+                const line = try std.mem.concat(gpa, u8, &.{ s.eol(), indent, entry, "," });
+                defer gpa.free(line);
+                return s.splice(eol_at, eol_at, line);
+            }
+            const line = try std.mem.concat(gpa, u8, &.{ ",", s.buf[value_end..eol_at], s.eol(), indent, entry });
+            defer gpa.free(line);
+            return s.splice(value_end, eol_at, line);
+        }
+        if (comma_end != null) {
+            const tail = try std.mem.concat(gpa, u8, &.{ " ", entry, "," });
+            defer gpa.free(tail);
+            return s.splice(after, after, tail);
+        }
+        const tail = try std.mem.concat(gpa, u8, &.{ ", ", entry });
+        defer gpa.free(tail);
+        return s.splice(value_end, value_end, tail);
+    }
+
+    /// Adds an empty category (`none_group` for the uncategorized one).
+    pub fn addCategory(s: *Source, name: []const u8) Error!void {
+        defer s.commit();
+        errdefer s.rollback();
+        try s.requireDoc();
+        if (!validKey(name)) return error.InvalidName;
+        if (s.getPath(s.docNode(), &.{ "states", name }) != null) return error.DuplicateName;
+        try s.ensurePath(&.{"states"});
+        try s.insertField(s.getPath(s.docNode(), &.{"states"}).?, name, ".{}", false);
+    }
+
+    /// Renames a category, with its `.transitions` entry. The uncategorized group has no name to change.
+    pub fn renameCategory(s: *Source, old: []const u8, new: []const u8) Error!void {
+        defer s.commit();
+        errdefer s.rollback();
+        try s.requireDoc();
+        if (std.mem.eql(u8, old, none_group) or std.mem.eql(u8, new, none_group) or !validKey(new)) return error.InvalidName;
+        const c = try s.categoryNode(old);
+        if (std.mem.eql(u8, old, new)) return;
+        if (s.getPath(s.docNode(), &.{ "states", new }) != null) return error.DuplicateName;
+        if (try s.categoryGenerated(c)) return error.Generated;
+        if (try s.selected(old, null)) return error.Referenced;
+        try s.renameKey(c, new);
+        if (s.getPath(s.docNode(), &.{ "transitions", old })) |t| try s.renameKey(t, new);
+    }
+
+    /// Deletes a category with its states and its `.transitions` entry.
+    pub fn deleteCategory(s: *Source, name: []const u8) Error!void {
+        defer s.commit();
+        errdefer s.rollback();
+        try s.requireDoc();
+        const c = try s.categoryNode(name);
+        if (try s.categoryGenerated(c)) return error.Generated;
+        if (try s.selected(name, null)) return error.Referenced;
+        try s.removeAtDoc(&.{ "transitions", name });
+        try s.pruneRecords(&.{"transitions"});
+        try s.removeAtDoc(&.{ "states", name });
+        try s.pruneRecords(&.{"states"});
+    }
+
+    /// Adds an empty state to a category.
+    pub fn addState(s: *Source, category: []const u8, name: []const u8) Error!void {
+        defer s.commit();
+        errdefer s.rollback();
+        try s.requireDoc();
+        const c = try s.categoryNode(category);
+        if (!validKey(name)) return error.InvalidName;
+        if (s.get(c, name) != null) return error.DuplicateName;
+        try s.insertField(c, name, ".{}", false);
+    }
+
+    /// Renames a state, with its `.transitions` entry.
+    pub fn renameState(s: *Source, category: []const u8, old: []const u8, new: []const u8) Error!void {
+        defer s.commit();
+        errdefer s.rollback();
+        try s.requireDoc();
+        const tuple = try s.stateTuple(category, old);
+        if (!validKey(new)) return error.InvalidName;
+        if (std.mem.eql(u8, old, new)) return;
+        if (s.get(try s.categoryNode(category), new) != null) return error.DuplicateName;
+        if (try s.stateGenerated(tuple)) return error.Generated;
+        if (try s.selected(category, old)) return error.Referenced;
+        try s.renameKey(tuple, new);
+        if (s.getPath(s.docNode(), &.{ "transitions", category, "states", old })) |t| try s.renameKey(t, new);
+    }
+
+    /// Deletes a state with its `.transitions` entry.
+    pub fn deleteState(s: *Source, category: []const u8, name: []const u8) Error!void {
+        defer s.commit();
+        errdefer s.rollback();
+        try s.requireDoc();
+        const tuple = try s.stateTuple(category, name);
+        if (try s.stateGenerated(tuple)) return error.Generated;
+        if (try s.selected(category, name)) return error.Referenced;
+        try s.removeAtDoc(&.{ "transitions", category, "states", name });
+        try s.pruneRecords(&.{ "transitions", category, "states" });
+        try s.removeAtDoc(&.{ "states", category, name });
+    }
+
+    /// Copies a state (its patches and its transition) under a fresh name: `name` with a number from 2. The caller frees
+    /// the new name.
+    pub fn duplicateState(s: *Source, category: []const u8, name: []const u8) Error![]u8 {
+        defer s.commit();
+        errdefer s.rollback();
+        try s.requireDoc();
+        const tuple = try s.stateTuple(category, name);
+        if (try s.stateGenerated(tuple)) return error.Generated;
+        const Taken = struct {
+            src: *const Source,
+            cat: Index,
+            fn call(t: @This(), n: []const u8) bool {
+                return t.src.get(t.cat, n) != null;
+            }
+        };
+        const fresh = try uniqueName(s.gpa, name, true, Taken{ .src = s, .cat = try s.categoryNode(category) }, Taken.call);
+        errdefer s.gpa.free(fresh);
+        const copy = try s.gpa.dupe(u8, s.buf[s.nodeStart(tuple)..s.nodeEnd(tuple)]);
+        defer s.gpa.free(copy);
+        try s.insertField(try s.categoryNode(category), fresh, copy, false);
+        if (try s.transitionOf(category, name)) |t| try s.setStateTransitionInner(category, fresh, t);
+        return fresh;
+    }
+
+    /// Sets, or when a patch of the same node and property exists replaces, a patch of a state. `node_path` is the
+    /// node's path below the root (`""` for the root, `mount/name` segments as the baker keys them); the node must be
+    /// declared in this file.
+    pub fn setPatch(s: *Source, category: []const u8, state: []const u8, node_path: []const u8, prop: schema.Property, value: schema.Value) Error!void {
+        defer s.commit();
+        errdefer s.rollback();
+        try s.requireDoc();
+        if (prop == .state) return error.Unmappable;
+        if (!schema.validValue(prop, value)) return error.InvalidValue;
+        if (!schema.nodePath(node_path)) return error.InvalidName;
+        const tuple = try s.stateTuple(category, state);
+        const addressed = (try s.patchTarget(node_path)) orelse return error.NodeNotFound;
+        if (s.isGenerated(addressed)) return error.Generated;
+        const rendered = try render(s.gpa, value);
+        defer s.gpa.free(rendered);
+        if (s.findPatch(tuple, node_path, prop)) |hit| {
+            return s.splice(s.nodeStart(hit.value), s.nodeEnd(hit.value), rendered);
+        }
+        const quoted = try quote(s.gpa, node_path);
+        defer s.gpa.free(quoted);
+        const item = try std.fmt.allocPrint(s.gpa, ".{{ {s}, .{f}, {s} }}", .{ quoted, std.zig.fmtIdPU(@tagName(prop)), rendered });
+        defer s.gpa.free(item);
+        try s.appendElement(tuple, item);
+    }
+
+    /// Removes the patch of a node and property from a state; one that is not there is left alone.
+    pub fn removePatch(s: *Source, category: []const u8, state: []const u8, node_path: []const u8, prop: schema.Property) Error!void {
+        defer s.commit();
+        errdefer s.rollback();
+        try s.requireDoc();
+        const tuple = try s.stateTuple(category, state);
+        if (try s.patchTarget(node_path)) |t| if (s.isGenerated(t)) return error.Generated;
+        const hit = s.findPatch(tuple, node_path, prop) orelse return;
+        var b: [2]Index = undefined;
+        const items = s.elements(tuple, &b).?;
+        try s.removeEntry(tuple, items, hit.index, s.nodeStart(items[hit.index]), true);
+    }
+
+    fn renderTransition(gpa: Allocator, t: schema.Transition) Allocator.Error![]u8 {
+        var w: std.Io.Writer.Allocating = .init(gpa);
+        errdefer w.deinit();
+        w.writer.print(".{{ .duration_ms = {d}", .{t.duration_ms}) catch return error.OutOfMemory;
+        if (t.ease != .linear) w.writer.print(", .ease = .{f}", .{std.zig.fmtIdPU(@tagName(t.ease))}) catch return error.OutOfMemory;
+        if (t.delay_ms != 0) w.writer.print(", .delay_ms = {d}", .{t.delay_ms}) catch return error.OutOfMemory;
+        w.writer.writeAll(" }") catch return error.OutOfMemory;
+        return w.toOwnedSlice();
+    }
+
+    /// The transition a state authors in `.transitions`, if any.
+    fn transitionOf(s: *const Source, category: []const u8, state: []const u8) Error!?schema.Transition {
+        var arena: std.heap.ArenaAllocator = .init(s.gpa);
+        defer arena.deinit();
+        var diag: zon.Diagnostics = .{ .arena = arena.allocator() };
+        const doc = zon.parse(s.gpa, "edit.ui.zon", s.buf, &diag) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ParseZon => return error.ParseZon,
+        };
+        const key = if (std.mem.eql(u8, category, none_group)) "" else category;
+        for (doc.transitions) |c| if (std.mem.eql(u8, c.category, key)) {
+            for (c.states) |st| if (std.mem.eql(u8, st.name, state)) return st.transition;
+        };
+        return null;
+    }
+
+    /// Sets the default transition of entering any state of a category, or clears it (null, or an instant one). A
+    /// category with no default and no state transitions has no `.transitions` entry.
+    pub fn setCategoryTransition(s: *Source, category: []const u8, t: ?schema.Transition) Error!void {
+        defer s.commit();
+        errdefer s.rollback();
+        try s.requireDoc();
+        _ = try s.categoryNode(category);
+        if (t) |v| if (!v.valid()) return error.InvalidValue;
+        if (t == null or t.?.instant()) {
+            try s.removeAtDoc(&.{ "transitions", category, "default" });
+            return s.pruneRecords(&.{ "transitions", category });
+        }
+        try s.ensurePath(&.{ "transitions", category });
+        const rendered = try renderTransition(s.gpa, t.?);
+        defer s.gpa.free(rendered);
+        if (s.getPath(s.docNode(), &.{ "transitions", category, "default" })) |old| {
+            return s.splice(s.nodeStart(old), s.nodeEnd(old), rendered);
+        }
+        try s.insertField(s.getPath(s.docNode(), &.{ "transitions", category }).?, "default", rendered, false);
+    }
+
+    /// Sets the transition of entering one state, or clears it (null). An instant transition is kept: it overrides the
+    /// category's default.
+    pub fn setStateTransition(s: *Source, category: []const u8, state: []const u8, t: ?schema.Transition) Error!void {
+        defer s.commit();
+        errdefer s.rollback();
+        try s.requireDoc();
+        _ = try s.stateTuple(category, state);
+        try s.setStateTransitionInner(category, state, t);
+    }
+
+    fn setStateTransitionInner(s: *Source, category: []const u8, state: []const u8, t: ?schema.Transition) Error!void {
+        if (t) |v| if (!v.valid()) return error.InvalidValue;
+        const v = t orelse {
+            try s.removeAtDoc(&.{ "transitions", category, "states", state });
+            return s.pruneRecords(&.{ "transitions", category, "states" });
+        };
+        try s.ensurePath(&.{ "transitions", category, "states" });
+        const rendered = try renderTransition(s.gpa, v);
+        defer s.gpa.free(rendered);
+        if (s.getPath(s.docNode(), &.{ "transitions", category, "states", state })) |old| {
+            return s.splice(s.nodeStart(old), s.nodeEnd(old), rendered);
+        }
+        try s.insertField(s.getPath(s.docNode(), &.{ "transitions", category, "states" }).?, state, rendered, false);
     }
 
     // ---- atomic calls ----
