@@ -885,14 +885,23 @@ of the `host/tools/imgui` tools), or a web editor around a WASM runtime (a secon
 backend).
 
 Features, in the order they ship:
-1. **Viewer:** open a file or project, show any screen or component at several canvas sizes and zooms, reload
-   when files change, outline nodes, show a node's box and values.
-2. **Inspector:** select on the canvas or in the tree; edit properties in a panel; drag to move and resize;
-   undo and redo; save writes the ZON back, keeping comments and field order where the node did not change.
+1. **Viewer (done, U5b):** open a file or project, show any screen or component at several canvas sizes and zooms,
+   reload when files change, outline nodes, show a node's box and values.
+2. **Inspector (done, U5c):** select on the canvas or in the tree; edit properties in a panel; drag to move and
+   resize; undo and redo. **Write on commit** (owner decision 2026-11-22): there is no unsaved buffer and no Ctrl+S.
+   A committed edit (Enter or focus leaving a field, a released drag) is written to the `.ui.zon` at once and undo
+   (200 steps) is the safety net. `ui/src/zon_edit.zig` patches the source in place, keeping comments and field
+   order where the node did not change, and re-parses the result before it is written atomically; then hot reload
+   rebakes. An edit the bake rejects is written back to the previous text. A file changed outside the editor is
+   never overwritten: its undo history is dropped and later edits apply on top of the outside text. Properties that
+   the active state patches on the node, and offsets coupled to a state-patched axis, are refused until U6.
 3. **Structure:** create, delete, duplicate, reparent; instance a component; edit overrides.
 4. **States:** edit state categories, preview a state, scrub a transition.
 5. **Assets:** the texture and nine-slice picker, palette tints, text styles, the localization keys and a
    language preview (pseudo-localization and +35% length).
+
+Run it with `cd host && zig build ui-editor -- [PROJECT_DIR | FILE.ui.zon]`; options and agent commands are in
+[host.md, UI editor](host.md#ui-editor).
 
 **Specs and editor both edit the files.** A node that a spec generates is marked `generated`; the editor shows it
 read-only and points to the spec. Hand-made screens are edited freely. That keeps regeneration from wiping visual
@@ -941,7 +950,7 @@ edits.
 | U4c | Controls foundation: `gk_ui_controls.Controls` (button, toggle, check box, radio, tabs, scroll view, draggable, text input focus), hover, wheel and cursor shapes in the host, keyboard focus | The gum controls and their tests run on `Screen`; `zig build controls-demo -- --check` and `--shot` pass in `host/` |
 | U4d | Game widgets: slider and number field, a long recycled list (fixed and dynamic row heights), a popup layer with dropdown and tooltip, text input scroll-to-caret and multi-line (done: widget tests in `widgets_test.zig`, gallery tabs two and three and the long field and notes box, `--check`) | Each widget has tests, a gallery entry and a headless check |
 | U4e | Editor widgets: tree view and property grid (done: `tree.zig`, `props.zig`, `tree_test.zig`, `props_test.zig`, `zig build editor-widgets-demo`), colour picker, menu bar and context menus, splitter panels, an editor skin (done: menus, splitters, colour picker, the skin and `zig build editkit-demo` with `--check` and `--shot`) | The editor's panels are `.ui.zon` built from them |
-| U5 | Editor: viewer and inspector | Open, preview, select, edit, drag, undo, save back |
+| U5 | Editor: viewer and inspector (done: U5a `zon_edit` in-place patcher, U5b viewer, U5c inspector with write on commit; `zig build ui-editor -- --check`) | Open, preview, select, edit, drag, undo, save back |
 | U6 | Editor: structure, states, assets | A new screen built only in the editor |
 | U7 | Text: right-to-left and complex scripts | Arabic and Hebrew with mirrored layouts, Thai and Devanagari, against the corpora |
 

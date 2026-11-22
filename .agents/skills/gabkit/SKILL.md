@@ -94,6 +94,9 @@ vendor or fork GabKit code into a game.
   the soft keyboard).
 - **From Gum:** `ui/tools/import.zig` converts a `.gumx` project and writes a report of what did not map; read the
   report and give each imported screen one visual check.
+- **Edit visually** with `cd host && zig build ui-editor -- <project dir | file.ui.zon>`: every committed edit is written
+  to the `.ui.zon` at once (undo is the safety net), so use `--copy-to DIR` to experiment on a copy. See `docs/host.md`
+  "UI editor".
 - **Check a screen** by rendering it (`cd ui && zig build shot -- …`, from milestone U2) and looking at the PNG next to the reference.
   A clean bake or a passing test is not a visual check.
 - **Text** goes through text styles (font chain, size, mode SDF or bitmap, effects). Frame order: layout → glyphs →

@@ -95,6 +95,31 @@ to `gk_ui_controls.Key.alt` for the menu bar. The menu bar also takes `Key.f10` 
 a menu is open. `tools/editkit-demo.zig` is the example: the editor skin, nested splitters, menus, a context menu and a
 colour picker.
 
+## UI editor
+
+`zig build ui-editor -- [PROJECT_DIR | FILE.ui.zon] [--doc NAME] [--palette FILE.json] [--copy-to DIR] [--scratch DIR]`
+opens a GabKit UI project (`tools/ui-editor.zig`, panels in `tools/ui-editor/*.ui.zon`, design in
+[ui-stack.md section 7](ui-stack.md#7-editor)). A file argument opens its directory as the project with that document
+selected.
+
+- **Edits go straight to disk** (write on commit, no Ctrl+S). Undo and redo: the Edit menu, Ctrl+Z, Ctrl+Shift+Z or
+  Ctrl+Y, 200 steps. Writes keep the file's mode and write through a symlink to its target.
+- **`--copy-to DIR`** edits a copy. Every copy holds a `.ui-editor-copy` marker; an existing DIR is replaced only when it
+  holds that marker, an empty directory is reused, and anything else is refused (`CopyDestinationNotEmpty`), as are a
+  file, a symlink, a DIR equal to, inside or containing the project, and a DIR equal to or containing the working
+  directory or `$HOME`. Copies made before the marker existed must be deleted once by hand. With no project the editor copies `tools/dataviews` to
+  `<scratch>/ui-editor-default` (scratch defaults to `artifacts/scratch-editor`) once and reuses that copy on later runs,
+  so a plain run never edits tracked files and keeps its edits; delete the copy to start from the sample again. The status
+  bar says when the open project is a copy. A `..` through a directory that does not exist is refused.
+- **`--check`** runs the headless checks (inspector edits, atomic writes, copies, undo, 0 bytes per warm frame for drags
+  and previews); **`--shot FILE.png`** renders the editor on a copy.
+- **Agent commands** (agent control, below): `snapshot` stores the open document's file text and `expect_snapshot`
+  fails unless the file still equals it; `zig build test-ui-editor-agent` drives `tools/ui-editor/smoke.zon` on a copy in
+  `artifacts/ui-editor-agent-project`.
+- Known gaps: zoom scales the 1x render (text blurs above 100%); the previewed document runs without Controls; no colour
+  picker in the grid (type hex); texture and style are plain strings; `tools/editkit` opens only through `--editkit=DIR`
+  because its icon atlas is generated.
+
 Source-breaking changes of the editor widgets (U4e): `gk_ui_controls.Key` gained `f10` and `alt`, `Mods` gained `alt` (a
 third bit, so code that packs it as two bits changes), and `host.app.Event` gained `secondary_down` and `alt_tap` (both
 opt-in: `Config.secondary_button`, `Config.alt_tap`; a `switch` without an `else` prong needs the new cases).
@@ -1088,6 +1113,7 @@ zig build cross
 zig build agent-smoke        # drive the example headless with a script (see Agent control)
 zig build test-agent         # the same example as a child process: exit codes, messages, shot determinism
 zig build test-reload        # UI hot reload: the reload example edits its own sources while a script runs (see UI hot reload)
+zig build ui-editor          # the GabKit UI editor: -- [PROJECT_DIR | FILE.ui.zon], --check, --shot FILE.png (see UI editor)
 zig build editkit-demo      # the editor skin demo: -- --check, -- --shot FILE.png [--bitmap]; zig build test-editkit-agent drives it through the agent path
 zig build controls-demo      # the UI controls gallery: -- --check (headless, asserts) or -- --shot FILE.png (offscreen)
 zig build test-controls-agent  # the controls gallery under a script that injects hover and wheel (see Mouse hover, wheel and cursors)

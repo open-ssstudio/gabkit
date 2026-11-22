@@ -415,6 +415,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&ui_editor_check.step);
     const ui_editor_agent = b.addRunArtifact(ui_editor_debug);
     ui_editor_agent.addDirectoryArg(editkit_project.getDirectory());
+    // The run edits a copy: the staged project (and the sources) are never written.
+    ui_editor_agent.addArgs(&.{ "--copy-to", "artifacts/ui-editor-agent-project" });
     ui_editor_agent.addArg("--gk-script");
     ui_editor_agent.addFileArg(b.path("tools/ui-editor/smoke.zon"));
     ui_editor_agent.addArgs(&.{ "--gk-headless", "--gk-out", "artifacts/ui-editor-agent" });

@@ -1,0 +1,24 @@
+// An inspector number field (`number_field`): drag to scrub, click to type.
+.{
+    .kind = .component,
+    .name = "EdNum",
+    .root = .{
+        .name = "EdNum",
+        .size = .{ .w = .fill, .h = 18 },
+        .children = .{
+            .{ .name = "Frame", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "#0E0F12" } },
+            .{ .name = "Bg", .size = .{ .w = .{ .parent = -2 }, .h = .{ .parent = -2 } }, .offset = .{ 1, 1 }, .sprite = .{ .tex = "white.png", .tint = "#1B1D23" } },
+            .{ .name = "Value", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .text = .{ .style = "ui", .str = "", .halign = .center, .valign = .center, .wrap = .none, .tint = "#D6D9E0" } },
+        },
+    },
+    .behaviors = .{"number_field"},
+    .states = .{
+        .number_field = .{
+            .enabled = .{.{ "Bg", .tint, "#1B1D23" }},
+            .highlighted = .{.{ "Bg", .tint, "#262932" }},
+            .pushed = .{.{ "Bg", .tint, "#2D5A9C" }},
+            .disabled = .{.{ "Bg", .tint, "#16171B" }},
+            .focused = .{.{ "Bg", .tint, "#1D3A66" }},
+        },
+    },
+}
