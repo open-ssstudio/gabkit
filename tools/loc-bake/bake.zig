@@ -53,7 +53,7 @@ pub const Diag = struct {
             try w.print("{s}column {d}", .{ sep, d.column });
             sep = ", ";
         }
-        try w.print("{s}{s}\n", .{ if (std.mem.eql(u8, sep, ": ")) ": " else ": ", d.message });
+        try w.print(": {s}\n", .{d.message});
     }
 };
 
@@ -70,6 +70,10 @@ pub const TableSource = struct {
     name: []const u8,
     csv: []const u8,
     links_json: ?[]const u8 = null,
+
+    pub fn less(_: void, a: TableSource, b: TableSource) bool {
+        return std.mem.lessThan(u8, a.name, b.name);
+    }
 };
 
 pub const Source = struct {
@@ -143,10 +147,6 @@ const Table = struct {
     links: []const loc.Builder.LinkSpec,
 };
 
-fn lessText(_: void, a: TableSource, b: TableSource) bool {
-    return std.mem.lessThan(u8, a.name, b.name);
-}
-
 pub fn bake(a: Allocator, source: Source, options: Options) Allocator.Error!Result {
     var ctx: Ctx = .{ .a = a };
 
@@ -166,7 +166,7 @@ pub fn bake(a: Allocator, source: Source, options: Options) Allocator.Error!Resu
     } else try chosen.appendSlice(a, source.tables);
     if (languages == null) try chosen.appendSlice(a, source.tables);
     const sorted = chosen.items;
-    std.mem.sort(TableSource, sorted, {}, lessText);
+    std.mem.sort(TableSource, sorted, {}, TableSource.less);
     var dyn_input = try parseDynamic(&ctx, source.dynamic_json, sorted, if (languages) |l| l.locales[0].code else "");
 
     for (source.orphan_links) |name| {
@@ -229,7 +229,7 @@ pub fn bake(a: Allocator, source: Source, options: Options) Allocator.Error!Resu
             const entries = try a.alloc(loc.Builder.EntrySpec, t.rows.len);
             for (entries, t.rows) |*entry, row| {
                 const src = row.cells[0];
-                entry.* = .{ .key = row.key, .markup = "" };
+                entry.* = .{ .key = row.key, .markup = "", .source_arg_mask = loc.markup.argMask(src.markup) };
                 if (l.pseudo) {
                     entry.markup = try pseudo.transform(a, src.markup);
                     continue;
@@ -302,6 +302,20 @@ pub fn bake(a: Allocator, source: Source, options: Options) Allocator.Error!Resu
         .tables = gen_tables,
     });
     return result;
+}
+
+/// Names the generated module defines at its top level; a table of that name would collide with them.
+const generated_names = [_][]const u8{ "load", "fmt", "text_args", "locales", "Locale", "localeIndex", "schema_hash", "fallback", "source_locale", "entry_count", "loc" };
+
+fn reservedName(name: []const u8) ?[]const u8 {
+    if (std.mem.startsWith(u8, name, "gk_")) return "starts with 'gk_', which is reserved for generated names";
+    for (generated_names) |g| if (std.mem.eql(u8, name, g)) return "is a top-level name of the generated module";
+    return null;
+}
+
+fn reservedKey(key: []const u8) ?[]const u8 {
+    if (std.mem.startsWith(u8, key, "gk_")) return "starts with 'gk_', which is reserved for generated names";
+    return null;
 }
 
 fn keyMarkup(a: Allocator, table: []const u8, key: []const u8) Allocator.Error![]u8 {
@@ -634,6 +648,10 @@ fn bakeTable(ctx: *Ctx, ts: TableSource, langs: Languages, names: rich.Names, dy
         try ctx.err(base, "table names must be non-empty and contain no '.'", .{});
         return null;
     }
+    if (reservedName(ts.name)) |why| {
+        try ctx.err(base, "the table name '{s}' {s}", .{ ts.name, why });
+        return null;
+    }
     var failure: csv.Failure = .{};
     const rows = csv.parse(a, ts.csv, &failure) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -674,6 +692,10 @@ fn bakeTable(ctx: *Ctx, ts: TableSource, langs: Languages, names: rich.Names, dy
             try ctx.err(d, "empty or invalid key (no control characters)", .{});
             continue;
         }
+        if (reservedKey(key)) |why| {
+            try ctx.err(d, "the key '{s}' {s}", .{ key, why });
+            continue;
+        }
         if (row.cells.len != header.cells.len) {
             try ctx.err(d, "the row has {d} cells, the header has {d}", .{ row.cells.len, header.cells.len });
             continue;
@@ -712,7 +734,9 @@ fn bakeTable(ctx: *Ctx, ts: TableSource, langs: Languages, names: rich.Names, dy
             d.column = @intCast(li + 2);
             switch (cell.kind) {
                 .missing => try missing.append(a, .{ .table = ts.name, .key = key, .locale = @intCast(li) }),
-                .empty => {},
+                .empty => if (source_ok and cells[0].kind == .text) {
+                    try ctx.err(d, "the translation is \\e (an intentionally empty string) but the source is not; leave the cell empty to mark it missing", .{});
+                },
                 .text => {
                     const src_markup: ?[]const u8 = if (source_ok and cells[0].kind == .text) cells[0].markup else null;
                     _ = try checkCell(ctx, d, cell.markup, src_markup, names);
@@ -907,6 +931,13 @@ fn parseLinks(ctx: *Ctx, table: []const u8, text: []const u8, out: *std.ArrayLis
             }
             try list.append(ctx.a, .{ .type = ty.?, .id = id.? });
         }
+        if (ok) for (out.items) |prev| {
+            if (std.mem.eql(u8, prev.table, table) and std.mem.eql(u8, prev.source_type, src_type.?) and std.mem.eql(u8, prev.source_id, src_id.?)) {
+                try ctx.err(d, "entry {d}: the link source {s}/{s} is listed twice", .{ i + 1, src_type.?, src_id.? });
+                ok = false;
+                break;
+            }
+        };
         if (ok) try out.append(ctx.a, .{ .table = table, .source_type = src_type.?, .source_id = src_id.?, .targets = list.items });
     }
 }

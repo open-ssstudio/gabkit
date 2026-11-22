@@ -444,6 +444,9 @@ pub const LocCatalogOptions = struct {
     missing: enum { warn, err } = .warn,
     /// Also bake a `pseudo` locale (accented Latin, +35% length) for layout checks.
     pseudo: bool = false,
+    /// Print nothing on success: warnings (missing cells) go only to `missing.txt`, so a good bake does not show up
+    /// as a noisy build step. Errors always print.
+    quiet: bool = true,
 };
 
 pub const BakedLocCatalog = struct {
@@ -472,6 +475,7 @@ fn runLocBake(b: *std.Build, baker: std.Build.LazyPath, loc: *std.Build.Module, 
     const output = run.addOutputDirectoryArg2("loc", .{});
     run.addArgs(&.{ "--fallback", @tagName(options.fallback), "--missing", if (options.missing == .err) "error" else "warn" });
     if (options.pseudo) run.addArg("--pseudo");
+    if (options.quiet) run.addArg("--quiet");
     return .{
         .directory = output,
         .zig_module = b.createModule(.{

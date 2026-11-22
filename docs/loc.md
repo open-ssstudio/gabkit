@@ -35,6 +35,7 @@ const strings = gabkit.addLocCatalog(b, dep, .{
     .fallback = .source, // or .key: a missing cell shows "#Table.key"
     .missing = .warn, // or .err: missing cells fail the build
     .pseudo = optimize == .Debug, // also bake a `pseudo` locale
+    .quiet = true, // default: a good bake prints nothing; warnings are only in missing.txt
 });
 exe.root_module.addImport("strings", strings.zig_module); // imports gk_loc itself
 exe.root_module.addAnonymousImport("strings.en", .{ .root_source_file = strings.blob(b, "en") });
@@ -43,20 +44,29 @@ exe.root_module.addAnonymousImport("strings.en", .{ .root_source_file = strings.
 `strings.directory` holds everything; `strings.report` is the missing-cell report. By hand:
 
 ```sh
-zig build loc-bake -- SOURCE_DIR OUT_DIR [--fallback source|key] [--missing warn|error] [--pseudo]
+zig build loc-bake -- SOURCE_DIR OUT_DIR [--fallback source|key] [--missing warn|error] [--pseudo] [--quiet]
 ```
 
 It writes `<code>.gkloc` per locale, `loc.zig` and `missing.txt` (one `table<TAB>key<TAB>locale` line per missing cell,
-written even when the bake fails). Exit code 1 means errors, 2 bad usage.
+written even when the bake fails). Exit code 1 means errors, 2 bad usage. `--quiet` prints nothing on success (errors
+always print). Every run first deletes the previous `*.gkloc`, `loc.zig` and `missing.txt` in OUT_DIR, so a failed bake
+never leaves stale blobs next to a new report. CSV and JSON files in SOURCE_DIR may be symlinks.
 
 ### What the baker validates
 
 Every error names the file, table, key, locale and CSV column, and one run lists all of them:
 
-- GKRT parse errors in any cell (bad escape, unterminated tag, bad `{n}`, mismatched close);
+- GKRT parse errors in any cell (bad escape, unterminated tag, bad `{n}`, mismatched close). A cell that is exactly `\e`
+  is the empty string, accepted only when the source cell is `\e` too; `\e` next to a non-empty source is an error
+  (leave the cell empty to mark the translation missing);
 - a translation against its source cell: arguments, icons and links must match (reordering is fine);
 - a `<style=name>` that `styles.json` does not define. Unknown **icon, color and fx names are not checked here**: the
   baker does not know the UI's icon and effect catalogs; the UI bake checks those when it loads;
+- names that would clash with the generated module: a table or key starting with `gk_`, or a table named like a
+  top-level name the module defines (`load`, `fmt`, `text_args`, `locales`, `Locale`, `localeIndex`, `schema_hash`,
+  `fallback`, `source_locale`, `entry_count`, `loc`). The generated accessor parameters are `gk_catalog`, `gk_buf`,
+  `gk_out`, `gk_w` and `gk_argN`, so any other key name is safe;
+- a link source (`type` and `id`) listed twice in one `<Table>.links.json`;
 - duplicate keys, a header that is not `Key` plus the `languages.json` codes in order, a row of the wrong width, an empty
   source cell;
 - `dynamic.json`: its params must be indices `0..n-1` and equal the `{n}` the source text uses; an entry without a row.
@@ -75,16 +85,27 @@ var buf: [128]u8 = undefined;
 const line = try strings.fmt.Combat.damage(&catalog, &buf, 10.5, 3); // typed arguments, template order
 ```
 
-- `Catalog.load(blob)` is a zero-copy view; keep the blob alive. `loc.Catalog.verify()` rehashes the content.
+- `Catalog.load(blob)` is a zero-copy view; keep the blob alive. `Catalog.verify()` rehashes the whole blob, header
+  included (the content hash covers every byte with its own field read as zero).
+- A catalog and a bridge are used by one thread at a time: lookups update the log state in place and are not
+  synchronized. Give each thread its own catalog over the same blob, or serialize access.
 - `text(key)`, `plain(id)`, `markupOf(id)`, `format(key, args, buf)`, `textByName("UI.play")` (for names that exist only
   at runtime; an unknown name comes back unchanged), `find(name)`. A key is a generated enum, an `Id`, or via `textByName` a string.
 - `format` substitutes `{n}` into the plain text. Arguments are inserted literally and never parsed as markup. The template
   decides the order, so a translation may say `{1}` before `{0}`.
 - A missing translation shows the baked fallback (source text or `#Table.key`); `isMissing(id)` and `nextMissing` list
-  them. In dev builds (`runtime_safety`) each missing key is logged once through `std.log.scoped(.gk_loc)`;
-  `setLogging(false/true)` overrides.
+  them. In dev builds (`runtime_safety`) the log goes through `std.log.scoped(.gk_loc)`; `setLogging(false/true)`
+  overrides:
+  - a missing translation is logged once per entry, tracked by one bit per entry id. Catalogs of up to 4096 entries use
+    storage inside the `Catalog`; for a larger one call `setLogBuffer` with `logWords()` words. An id beyond the
+    storage is not logged, and one "further missing translations ... are not reported" line says so, once;
+  - an unknown `textByName` name is logged once while it is among the last 16 distinct unknown names.
+- `format` prints floats as the shortest string that round-trips, with `.` as the decimal separator, in every locale.
+  Locale-aware number formatting (`1,5` in Vietnamese) is a known limit, not done here: format the number in the game
+  and pass it as a string argument.
 - `linkTargets(table, type, id)` returns the tooltip link targets of a source row.
-- Switching language is loading another blob. The catalogs of one bake share ids and the schema hash.
+- Switching language is loading another blob. The catalogs of one bake share ids and the schema hash, which also folds in
+  each entry's source-language `{n}` set, so a template that gains an argument changes the generated accessors.
 
 ## Showing text in GabKit UI
 
@@ -93,18 +114,24 @@ shows rich text. Connect a catalog with `gk_ui.LocBridge`, which `loc` and `ui` 
 
 ```zig
 const Bridge = gk_ui.LocBridge(gk.loc.Catalog);
-var bridge = try Bridge.init(gpa, &catalog, names); // names: the game's rich.Names (styles, palette, icons, fx)
-screen.setLocale("vi-VN", false, bridge.localize());
+var bridge = try Bridge.init(gpa, &catalog, "vi-VN", false, names); // names: the game's rich.Names
+defer bridge.deinit(); // before the screens are deinit'd
+try bridge.attach(&screen); // localizes the screen and remembers it
 
-// Later, another language:
-try bridge.retarget(&other_catalog);
-screen.setLocale("ja", false, bridge.localize()); // before the next frame
+// Later, another language, for every attached screen at once:
+try bridge.switchTo(&other_catalog, "ja", false);
+bridge.detach(&screen); // before screen.deinit() if the screen dies before the bridge
 ```
 
-`init` and `retarget` parse every entry's markup once with `names` and keep the encoded wire; a frame never parses
-or allocates. An entry whose markup the names reject (`bridge.rejected` counts them) uses the source baked into the
-screen. The bridge must stay at one address while screens use it, and `retarget` invalidates the wires of the previous
-language, so call `setLocale` straight after it. Test: `cd ui && zig build test-loc`.
+`init` and `switchTo` parse every entry's markup once with `names` and keep the encoded wire; a frame never parses or
+allocates. An entry whose markup the names reject (`bridge.rejected()` counts them) uses the source baked into the
+screen. The bridge owns the set of screens it localizes: a screen is localized only through `attach`, and `switchTo`
+builds the whole new language first, re-localizes every attached screen (which drops the wires they cached), and only
+then frees the old one, so a tapped link or a cached wire never reads freed memory. If `switchTo` runs out of memory it
+returns `error.OutOfMemory` with the old language fully working. `attach` and `detach` allocate; `switchTo` allocates
+only the new language. The bridge value may move (screens point at a heap state, not at the bridge), and like a catalog
+it is used by one thread at a time. In dev builds the bridge logs each rejected entry once with its first issue, and each
+`rich_key` name that is not in the catalog once. Test: `cd ui && zig build test-loc`.
 
 ## Pseudo-locale
 

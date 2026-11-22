@@ -4,7 +4,7 @@
 const loc = @import("gk_loc");
 
 /// Ties the key enums to the blobs baked with them; `load` checks it.
-pub const schema_hash: u64 = 0x0356a96fe78267b4;
+pub const schema_hash: u64 = 0x2bc2699ec4429282;
 /// What a missing translation shows, as baked.
 pub const fallback: loc.Fallback = .source_language;
 pub const source_locale = "en";
@@ -82,12 +82,12 @@ pub const UI = enum(u32) {
 pub const fmt = struct {
     pub const Combat = struct {
         /// Deal {0} damage in {1} times.
-        pub fn damage(catalog: *loc.Catalog, buf: []u8, arg0: f64, arg1: i64) loc.FormatError![]u8 {
-            return catalog.format(@as(loc.Id, 0), &.{ .{ .float = arg0 }, .{ .int = arg1 } }, buf);
+        pub fn damage(gk_catalog: *loc.Catalog, gk_buf: []u8, gk_arg0: f64, gk_arg1: i64) loc.FormatError![]u8 {
+            return gk_catalog.format(@as(loc.Id, 0), &.{ .{ .float = gk_arg0 }, .{ .int = gk_arg1 } }, gk_buf);
         }
         /// <b>{0}</b> hit {1} times for {2} (crit: {3})
-        pub fn summary(catalog: *loc.Catalog, buf: []u8, arg0: []const u8, arg1: i64, arg2: f64, arg3: bool) loc.FormatError![]u8 {
-            return catalog.format(@as(loc.Id, 1), &.{ .{ .string = arg0 }, .{ .int = arg1 }, .{ .float = arg2 }, .{ .bool = arg3 } }, buf);
+        pub fn summary(gk_catalog: *loc.Catalog, gk_buf: []u8, gk_arg0: []const u8, gk_arg1: i64, gk_arg2: f64, gk_arg3: bool) loc.FormatError![]u8 {
+            return gk_catalog.format(@as(loc.Id, 1), &.{ .{ .string = gk_arg0 }, .{ .int = gk_arg1 }, .{ .float = gk_arg2 }, .{ .bool = gk_arg3 } }, gk_buf);
         }
     };
 };
@@ -97,18 +97,18 @@ pub const fmt = struct {
 pub const text_args = struct {
     pub const Combat = struct {
         /// Deal {0} damage in {1} times.
-        pub fn damage(out: *loc.TextArgs, buf: []u8, arg0: f64, arg1: i64) loc.FormatError!void {
-            var w = loc.ArgWriter.init(out, buf);
-            try w.set(0, .{ .float = arg0 });
-            try w.set(1, .{ .int = arg1 });
+        pub fn damage(gk_out: *loc.TextArgs, gk_buf: []u8, gk_arg0: f64, gk_arg1: i64) loc.FormatError!void {
+            var gk_w = loc.ArgWriter.init(gk_out, gk_buf);
+            try gk_w.set(0, .{ .float = gk_arg0 });
+            try gk_w.set(1, .{ .int = gk_arg1 });
         }
         /// <b>{0}</b> hit {1} times for {2} (crit: {3})
-        pub fn summary(out: *loc.TextArgs, buf: []u8, arg0: []const u8, arg1: i64, arg2: f64, arg3: bool) loc.FormatError!void {
-            var w = loc.ArgWriter.init(out, buf);
-            try w.set(0, .{ .string = arg0 });
-            try w.set(1, .{ .int = arg1 });
-            try w.set(2, .{ .float = arg2 });
-            try w.set(3, .{ .bool = arg3 });
+        pub fn summary(gk_out: *loc.TextArgs, gk_buf: []u8, gk_arg0: []const u8, gk_arg1: i64, gk_arg2: f64, gk_arg3: bool) loc.FormatError!void {
+            var gk_w = loc.ArgWriter.init(gk_out, gk_buf);
+            try gk_w.set(0, .{ .string = gk_arg0 });
+            try gk_w.set(1, .{ .int = gk_arg1 });
+            try gk_w.set(2, .{ .float = gk_arg2 });
+            try gk_w.set(3, .{ .bool = gk_arg3 });
         }
     };
 };

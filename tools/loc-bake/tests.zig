@@ -387,3 +387,78 @@ test "dynamic.json names its source language as a code, sourceCode or a Lokate l
     }, .{});
     try t.expect(wrong.errors == 1);
 }
+
+test "\\e next to a non-empty source is an error; an empty source accepts it" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const r = try bakeUi(arena.allocator(), "k,Hello {0},\\e,Xin {0}\nblank,\\e,\\e,\\e\n");
+    try t.expectEqual(@as(u32, 1), r.errors);
+    try expectDiag(r, "UI", "k", "vi-VN", 3, "intentionally empty");
+}
+
+test "names that clash with the generated module are bake errors" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r = try bakeUi(a, "gk_loc_base,A,B,C\nbuf,A,B,C\nok,A,B,C\n");
+    try t.expectEqual(@as(u32, 1), r.errors);
+    try expectDiag(r, "UI", "gk_loc_base", "", 0, "reserved");
+    // Ordinary keys such as `buf` or `catalog` are fine now that the generated parameters are gk_-prefixed.
+    for ([_][]const u8{ "load", "fmt", "text_args", "locales", "Locale", "localeIndex", "schema_hash", "fallback", "source_locale", "entry_count", "loc", "gk_x" }) |name| {
+        const csv = "Key,en,vi-VN,ja\nk,A,B,C\n";
+        const bad = try bake.bake(a, .{ .languages_json = plain_languages, .tables = &.{.{ .name = name, .csv = csv }} }, .{});
+        try t.expectEqual(@as(u32, 1), bad.errors);
+        try expectDiag(bad, name, "", "", 0, "generated");
+    }
+}
+
+test "generated accessors do not clash with keys named like their parameters" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const csv = "Key,en,vi-VN,ja\nbuf,Hi {0},Chào {0},こんにちは {0}\ncatalog,A {0},B {0},C {0}\n";
+    const dynamic =
+        \\{ "schemaVersion": 1, "sourceLanguage": "en", "tables": [ { "key": "UI", "output": "UI.csv", "entries": [
+        \\  { "key": "buf", "params": [ { "index": 0, "dataType": "int" } ] },
+        \\  { "key": "catalog", "params": [ { "index": 0, "dataType": "string" } ] }
+        \\] } ] }
+    ;
+    const r = try bake.bake(a, .{ .languages_json = plain_languages, .dynamic_json = dynamic, .tables = &.{.{ .name = "UI", .csv = csv }} }, .{});
+    try t.expectEqual(@as(u32, 0), r.errors);
+    try t.expect(std.mem.indexOf(u8, r.zig_source, "gk_buf: []u8") != null);
+    try t.expect(std.mem.indexOf(u8, r.zig_source, "(catalog: *") == null);
+}
+
+test "a link source listed twice is an error" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const links =
+        \\{ "version": 1, "entries": [
+        \\  { "source": { "type": "item", "id": "1" }, "targets": [] },
+        \\  { "source": { "type": "item", "id": 1 }, "targets": [] }
+        \\] }
+    ;
+    const r = try bake.bake(a, .{ .languages_json = plain_languages, .tables = &.{.{ .name = "UI", .csv = "Key,en,vi-VN,ja\nk,A,B,C\n", .links_json = links }} }, .{});
+    try t.expectEqual(@as(u32, 1), r.errors);
+    var found = false;
+    for (r.diags) |d| if (std.mem.indexOf(u8, d.message, "listed twice") != null) {
+        found = true;
+    };
+    try t.expect(found);
+}
+
+test "the schema hash does not depend on the fallback text of a missing cell" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const csv = "Key,en,vi-VN,ja\nk,Hello {0},,Xin {0}\n";
+    const src: bake.Source = .{ .languages_json = plain_languages, .tables = &.{.{ .name = "UI", .csv = csv }} };
+    const by_source = try bake.bake(a, src, .{});
+    const by_key = try bake.bake(a, src, .{ .fallback = .key });
+    for (by_source.blobs, by_key.blobs) |x, y| {
+        const cx = try loc.Catalog.load(x.bytes);
+        const cy = try loc.Catalog.load(y.bytes);
+        try t.expectEqual(cx.schemaHash(), cy.schemaHash());
+    }
+}

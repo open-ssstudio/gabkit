@@ -125,10 +125,10 @@ fn writeDynamic(w: *std.Io.Writer, t: Table, comptime kind: enum { text, args })
         try doc(w, "        ", text);
         try w.print("        pub fn {f}(", .{std.zig.fmtId(key)});
         switch (kind) {
-            .text => try w.writeAll("catalog: *loc.Catalog, buf: []u8"),
-            .args => try w.writeAll("out: *loc.TextArgs, buf: []u8"),
+            .text => try w.writeAll("gk_catalog: *loc.Catalog, gk_buf: []u8"),
+            .args => try w.writeAll("gk_out: *loc.TextArgs, gk_buf: []u8"),
         }
-        for (params) |p| try w.print(", arg{d}: {s}", .{ p.index, zigType(p.type) });
+        for (params) |p| try w.print(", gk_arg{d}: {s}", .{ p.index, zigType(p.type) });
         switch (kind) {
             .text => try w.writeAll(") loc.FormatError![]u8 {\n"),
             .args => try w.writeAll(") loc.FormatError!void {\n"),
@@ -136,13 +136,13 @@ fn writeDynamic(w: *std.Io.Writer, t: Table, comptime kind: enum { text, args })
         const id = t.first + @as(u32, @intCast(i));
         switch (kind) {
             .text => {
-                try w.print("            return catalog.format(@as(loc.Id, {d}), &.{{ ", .{id});
-                for (params, 0..) |p, n| try w.print("{s}.{{ .{s} = arg{d} }}", .{ if (n == 0) "" else ", ", p.type, p.index });
-                try w.writeAll(" }, buf);\n");
+                try w.print("            return gk_catalog.format(@as(loc.Id, {d}), &.{{ ", .{id});
+                for (params, 0..) |p, n| try w.print("{s}.{{ .{s} = gk_arg{d} }}", .{ if (n == 0) "" else ", ", p.type, p.index });
+                try w.writeAll(" }, gk_buf);\n");
             },
             .args => {
-                try w.writeAll("            var w = loc.ArgWriter.init(out, buf);\n");
-                for (params) |p| try w.print("            try w.set({d}, .{{ .{s} = arg{d} }});\n", .{ p.index, p.type, p.index });
+                try w.writeAll("            var gk_w = loc.ArgWriter.init(gk_out, gk_buf);\n");
+                for (params) |p| try w.print("            try gk_w.set({d}, .{{ .{s} = gk_arg{d} }});\n", .{ p.index, p.type, p.index });
             },
         }
         try w.writeAll("        }\n");

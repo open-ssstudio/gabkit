@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const hash = @import("gk_hash");
+const markup = @import("markup.zig");
 
 pub const magic = "GKLC".*;
 pub const version: u16 = 1;
@@ -96,14 +97,27 @@ pub fn nameHash(name: []const u8) u64 {
     return hash.fnv64(name);
 }
 
-/// Fingerprint of the ordered table and key lists. Stored in the blob and exported by the generated module.
+/// FNV-1a 64 over the whole blob with the content-hash field itself read as zero.
+pub fn contentHash(blob: []const u8) u64 {
+    var hasher: hash.Fnv64 = .{};
+    hasher.bytes(blob[0..h.content_hash]);
+    hasher.bytes(&.{ 0, 0, 0, 0, 0, 0, 0, 0 });
+    hasher.bytes(blob[h.content_hash + 8 ..]);
+    return hasher.final();
+}
+
+/// Fingerprint of the ordered table and key lists and each entry's source-language argument mask. Stored in the blob and exported by the generated module.
 pub fn schemaHash(tables: anytype) u64 {
     var hasher: hash.Fnv64 = .{};
     hasher.int(@as(u32, @intCast(tables.len)));
     for (tables) |table| {
         hasher.bytesFramed(table.name);
         hasher.int(@as(u32, @intCast(table.entries.len)));
-        for (table.entries) |entry| hasher.bytesFramed(entry.key);
+        for (table.entries) |entry| {
+            hasher.bytesFramed(entry.key);
+            // The accessors generated from dynamic.json depend on which `{n}` an entry takes.
+            hasher.int(entry.source_arg_mask orelse markup.argMask(entry.markup));
+        }
     }
     return hasher.final();
 }

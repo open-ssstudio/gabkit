@@ -4,7 +4,6 @@
 const std = @import("std");
 const format = @import("layout.zig");
 const markup_mod = @import("markup.zig");
-const hash = @import("gk_hash");
 const Allocator = std.mem.Allocator;
 
 pub const EntrySpec = struct {
@@ -13,6 +12,9 @@ pub const EntrySpec = struct {
     markup: []const u8,
     /// The locale had no translation and `markup` is the fallback text.
     missing: bool = false,
+    /// The source-language `{n}` mask for the schema hash. Null takes it from `markup`, which is right for the
+    /// source locale; the baker sets it for every locale so a `#Table.key` fallback does not change the schema.
+    source_arg_mask: ?u16 = null,
 };
 
 pub const TableSpec = struct {
@@ -229,7 +231,7 @@ pub fn build(a: Allocator, spec: Spec) Error![]u8 {
     @memcpy(out[index_off..][0..index.len], index);
     @memcpy(out[links_off..][0..links.items.len], links.items);
     @memcpy(out[pool_off..][0..pool.bytes.items.len], pool.bytes.items);
-    format.wr64(out, format.h.content_hash, hash.fnv64(out[format.header_size..]));
+    format.wr64(out, format.h.content_hash, format.contentHash(out));
     return out;
 }
 

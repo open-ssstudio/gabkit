@@ -33,8 +33,8 @@ The baker is deterministic: the same sources and options produce the same bytes.
 | 60 | u32 | Variants count, 0 in v1 |
 | 64 | u32 | String pool offset (the last section) |
 | 68 | u32 | String pool byte length |
-| 72 | u64 | Schema hash: FNV-1a 64 over the ordered table names, key counts and keys |
-| 80 | u64 | Content hash: FNV-1a 64 over every byte after the header |
+| 72 | u64 | Schema hash: FNV-1a 64 over the ordered table names, key counts, keys and each entry's source-language `{n}` argument mask |
+| 80 | u64 | Content hash: FNV-1a 64 over the whole blob, with these eight bytes read as zero |
 | 88 | u8[8] | Reserved, zero |
 
 Sections follow the header in the order tables, entries, index, links, pool, each starting on an 8-byte boundary.
@@ -102,7 +102,7 @@ writes them as strings (`"1001"`) and integers are converted to decimal.
 
 Plurals and gender are not supported. A later version can attach a variants section: the header gives its
 offset and count, and a non-zero entry `variants` field points into it. A v1 reader rejects a blob whose variants
-fields are non-zero (`UnsupportedVariants`) rather than showing the wrong text. Other new fields bump the version.
+offset or count is non-zero (`UnsupportedVariants`) rather than showing the wrong text. Other new fields bump the version.
 
 ## Generated module
 

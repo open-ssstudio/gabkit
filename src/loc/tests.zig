@@ -173,6 +173,55 @@ test "builder is deterministic and the schema hash tracks the keys" {
     try t.expectEqual(c1.schemaHash(), c2.schemaHash());
     const changed = try Builder.build(a, .{ .locale = "en", .source_locale = "en", .tables = &.{.{ .name = "UI", .entries = &.{.{ .key = "other", .markup = "x" }} }} });
     try t.expect((try loc.Catalog.load(changed)).schemaHash() != c1.schemaHash());
+    // The source-language argument mask is part of the schema: a template that gains an argument changes the accessors.
+    const wider = try Builder.build(a, .{ .locale = "en", .source_locale = "en", .tables = &.{.{ .name = "UI", .entries = &.{.{ .key = "k", .markup = "a {0}" }} }} });
+    const narrower = try Builder.build(a, .{ .locale = "en", .source_locale = "en", .tables = &.{.{ .name = "UI", .entries = &.{.{ .key = "k", .markup = "a" }} }} });
+    try t.expect((try loc.Catalog.load(wider)).schemaHash() != (try loc.Catalog.load(narrower)).schemaHash());
+    // A fallback text does not change it when the baker passes the source mask.
+    const fallback = try Builder.build(a, .{ .locale = "vi", .source_locale = "en", .tables = &.{.{ .name = "UI", .entries = &.{.{ .key = "k", .markup = "#UI.k", .missing = true, .source_arg_mask = 1 }} }} });
+    try t.expectEqual((try loc.Catalog.load(wider)).schemaHash(), (try loc.Catalog.load(fallback)).schemaHash());
+}
+
+test "verify covers the header too" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const good = try sample(a, "en", false);
+    try t.expect((try loc.Catalog.load(good)).verify());
+    // Flags, the schema hash and the locale pointer are in the header, not after it.
+    for ([_]usize{ loc.layout.h.flags, loc.layout.h.schema_hash, loc.layout.h.locale_len }) |at| {
+        const copy = try a.dupe(u8, good);
+        copy[at] ^= 1;
+        if (loc.Catalog.load(copy)) |c| try t.expect(!c.verify()) else |_| {}
+    }
+    const body = try a.dupe(u8, good);
+    body[body.len - 1] ^= 1;
+    try t.expect(!(try loc.Catalog.load(body)).verify());
+}
+
+test "missing-translation logging: a bit per id, overflow reported once, caller buffer for big catalogs" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const count = loc.Catalog.inline_log_ids + 10;
+    const entries = try a.alloc(Builder.EntrySpec, count);
+    for (entries, 0..) |*e, i| e.* = .{ .key = try std.fmt.allocPrint(a, "k{d}", .{i}), .markup = "x", .missing = true };
+    const blob = try Builder.build(a, .{ .locale = "vi", .source_locale = "en", .tables = &.{.{ .name = "T", .entries = entries }} });
+
+    var c = try loc.Catalog.load(blob);
+    c.setLogging(true);
+    for (0..count) |i| _ = c.text(@as(loc.Id, @intCast(i)));
+    // Every id below the inline capacity once, plus the one overflow line.
+    try t.expectEqual(@as(u32, loc.Catalog.inline_log_ids + 1), c.log_state.emitted);
+    for (0..count) |i| _ = c.text(@as(loc.Id, @intCast(i)));
+    try t.expectEqual(@as(u32, loc.Catalog.inline_log_ids + 1), c.log_state.emitted);
+
+    var d = try loc.Catalog.load(blob);
+    d.setLogging(true);
+    const words = try a.alloc(u64, d.logWords());
+    d.setLogBuffer(words);
+    for (0..count) |i| _ = d.text(@as(loc.Id, @intCast(i)));
+    try t.expectEqual(@as(u32, count), d.log_state.emitted);
 }
 
 test "load rejects damaged blobs without reading out of bounds" {
@@ -191,6 +240,9 @@ test "load rejects damaged blobs without reading out of bounds" {
     const variants = try a.dupe(u8, good);
     loc.layout.wr32(variants, loc.layout.h.variants_count, 1);
     try t.expectError(error.UnsupportedVariants, loc.Catalog.load(variants));
+    const variants_off = try a.dupe(u8, good);
+    loc.layout.wr32(variants_off, loc.layout.h.variants_off, 8);
+    try t.expectError(error.UnsupportedVariants, loc.Catalog.load(variants_off));
     // Flip every byte in turn: load either succeeds or reports an error, never traps.
     const probe = try a.dupe(u8, good);
     for (0..probe.len) |i| {

@@ -47,6 +47,11 @@ pub fn parse(a: Allocator, bytes_in: []const u8, failure: *Failure) Error![]cons
                         i += 1;
                         break;
                     }
+                    // A CRLF line break inside a quoted cell is one '\n', as it is between rows.
+                    if (c == '\r' and i + 1 < bytes.len and bytes[i + 1] == '\n') {
+                        i += 1;
+                        continue;
+                    }
                     if (c == '\n') line += 1;
                     try cell.append(a, c);
                     i += 1;
@@ -105,4 +110,12 @@ test "malformed quotes" {
     try std.testing.expectError(error.StrayQuote, parse(arena.allocator(), "a\nb\"c,d\n", &failure));
     try std.testing.expectEqual(@as(u32, 2), failure.line);
     try std.testing.expectError(error.StrayQuote, parse(arena.allocator(), "\"a\"b,c\n", &failure));
+}
+
+test "CRLF inside a quoted cell becomes LF" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var failure: Failure = .{};
+    const rows = try parse(arena.allocator(), "Key,en\r\na,\"one\r\ntwo\"\r\n", &failure);
+    try std.testing.expectEqualStrings("one\ntwo", rows[1].cells[1]);
 }

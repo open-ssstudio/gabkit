@@ -45,24 +45,59 @@ pub const Catalog = struct {
     flags: u16,
     log_state: LogState = .{},
 
-    /// Dev-build diagnostics: each missing entry is logged once while it stays among the last 64 distinct
-    /// ones. Release builds without runtime safety log nothing; `setLogging` overrides either way.
+    /// Dev-build diagnostics (on when `std.debug.runtime_safety`; `setLogging` overrides either way).
+    ///
+    /// - A missing translation is logged once per entry. One bit per entry id records it: ids below
+    ///   `inline_log_ids` (4096) use storage inside the catalog; a larger catalog gives `setLogBuffer` a caller buffer
+    ///   of `logWords()` words. An id that does not fit is not logged, and a single "further missing translations are
+    ///   not reported" line says so, once.
+    /// - A `textByName` name that is not in the catalog is logged once per name while it is among the last 16 distinct
+    ///   unknown names; an older name that comes back after 16 others is logged again.
+    /// - `emitted` counts the lines logged since load; tests and tools read it.
     pub const LogState = struct {
         enabled: bool = std.debug.runtime_safety,
-        seen: [64]u64 = @splat(0),
-        next: u8 = 0,
-        /// Messages emitted since load; tests and tools read it.
+        inline_seen: [inline_log_words]u64 = @splat(0),
+        /// Caller storage from `setLogBuffer`; used instead of `inline_seen` when set.
+        external: []u64 = &.{},
+        unknown: [16]u64 = @splat(0),
+        unknown_next: u8 = 0,
+        overflow_reported: bool = false,
         emitted: u32 = 0,
 
-        fn once(s: *LogState, key: u64) bool {
+        const Mark = enum { fresh, seen, overflow_first, overflow };
+
+        fn words(s: *LogState) []u64 {
+            return if (s.external.len != 0) s.external else &s.inline_seen;
+        }
+
+        fn markMissing(s: *LogState, id: u32) Mark {
+            if (!s.enabled) return .seen;
+            const w = s.words();
+            const word = id / 64;
+            if (word >= w.len) {
+                if (s.overflow_reported) return .overflow;
+                s.overflow_reported = true;
+                s.emitted += 1;
+                return .overflow_first;
+            }
+            const bit = @as(u64, 1) << @intCast(id % 64);
+            if (w[word] & bit != 0) return .seen;
+            w[word] |= bit;
+            s.emitted += 1;
+            return .fresh;
+        }
+
+        fn markUnknown(s: *LogState, key: u64) bool {
             if (!s.enabled) return false;
-            for (s.seen) |k| if (k == key) return false;
-            s.seen[s.next] = key;
-            s.next = (s.next + 1) % @as(u8, s.seen.len);
+            for (s.unknown) |k| if (k == key) return false;
+            s.unknown[s.unknown_next] = key;
+            s.unknown_next = (s.unknown_next + 1) % @as(u8, s.unknown.len);
             s.emitted += 1;
             return true;
         }
     };
+    pub const inline_log_words = 64;
+    pub const inline_log_ids = inline_log_words * 64;
 
     pub fn load(blob: []const u8) LoadError!Catalog {
         const f = layout;
@@ -71,7 +106,7 @@ pub const Catalog = struct {
         if (f.rd16(blob, f.h.version) != f.version) return error.UnsupportedVersion;
         const flags = f.rd16(blob, f.h.flags);
         if (flags & ~f.HeaderFlags.known != 0) return error.Corrupt;
-        if (f.rd32(blob, f.h.variants_count) != 0) return error.UnsupportedVariants;
+        if (f.rd32(blob, f.h.variants_count) != 0 or f.rd32(blob, f.h.variants_off) != 0) return error.UnsupportedVariants;
         if (!std.mem.allEqual(u8, blob[f.h.reserved..f.header_size], 0)) return error.Corrupt;
 
         const entry_count = f.rd32(blob, f.h.entry_count);
@@ -180,9 +215,9 @@ pub const Catalog = struct {
         return layout.rd64(c.blob, layout.h.schema_hash);
     }
 
-    /// Recompute the content hash over the whole blob (O(size)); load only checks structure.
+    /// Recompute the content hash over the whole blob, header included (O(size)); load only checks structure.
     pub fn verify(c: *const Catalog) bool {
-        return layout.rd64(c.blob, layout.h.content_hash) == hash.fnv64(c.blob[layout.header_size..]);
+        return layout.rd64(c.blob, layout.h.content_hash) == layout.contentHash(c.blob);
     }
 
     pub fn setLogging(c: *Catalog, on: bool) void {
@@ -272,15 +307,32 @@ pub const Catalog = struct {
         return id;
     }
 
-    /// Note a use of the entry: in dev builds a missing translation is logged once.
+    /// Note a use of the entry: in dev builds a missing translation is logged once (see `LogState`).
     pub fn noteUse(c: *Catalog, id: Id) void {
         if (!c.isMissing(id)) return;
-        if (c.log_state.once(@as(u64, id) + 1))
-            log.warn("missing translation for '{s}' in {s}; showing the {s}", .{
+        switch (c.log_state.markMissing(id)) {
+            .seen, .overflow => {},
+            .fresh => log.warn("missing translation for '{s}' in {s}; showing the {s}", .{
                 c.name(id),
                 c.locale(),
                 if (c.fallback() == .key) "key" else "source-language text",
-            });
+            }),
+            .overflow_first => log.warn("further missing translations in {s} are not reported: the catalog has more than {d} entries; give it a larger buffer with setLogBuffer", .{ c.locale(), c.log_state.words().len * 64 }),
+        }
+    }
+
+    /// Words a `setLogBuffer` buffer needs for this catalog.
+    pub fn logWords(c: *const Catalog) usize {
+        return (c.entry_count + 63) / 64;
+    }
+
+    /// Track missing-translation logging in caller storage instead of the catalog's own (4096 ids). The buffer must
+    /// hold `logWords()` words and outlive the catalog; it is cleared here.
+    pub fn setLogBuffer(c: *Catalog, buf: []u64) void {
+        std.debug.assert(buf.len >= c.logWords());
+        @memset(buf, 0);
+        c.log_state.external = buf;
+        c.log_state.overflow_reported = false;
     }
 
     /// The plain text of an entry. Never allocates. A missing translation shows the baked fallback.
@@ -293,7 +345,7 @@ pub const Catalog = struct {
     /// Like `text` for a runtime name. A name that is not in the catalog comes back unchanged and is logged once.
     pub fn textByName(c: *Catalog, entry_name: []const u8) []const u8 {
         const id = c.find(entry_name) orelse {
-            if (c.log_state.once(layout.nameHash(entry_name) | (1 << 63)))
+            if (c.log_state.markUnknown(layout.nameHash(entry_name)))
                 log.warn("unknown key '{s}' (not in the {s} catalog)", .{ entry_name, c.locale() });
             return entry_name;
         };

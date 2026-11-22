@@ -27,6 +27,15 @@
                 .offset = .{ 16, 96 },
                 .text = .{ .str = .{ .key = "UI.settings" }, .style = "title" },
             },
+            .{
+                .name = "Help",
+                .size = .{ .w = 288, .h = 24 },
+                .offset = .{ 16, 124 },
+                .text = .{
+                    .str = .{ .rich_key = .{ .key = "UI.help_link", .source = "Tap <link=help>here</link> for help" } },
+                    .style = "title",
+                },
+            },
         },
     },
 }

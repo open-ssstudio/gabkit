@@ -59,7 +59,7 @@ vendor or fork GabKit code into a game.
   - `sprite-bake --astc 4x4|5x5|6x6|8x8` / `addSpriteSet(.astc = ...)` writes block-aligned `.astc` pages beside the PNGs;
     pick with `drawer.supportsAstc(Set.astc_block)` and fall back to PNG. ASTC only (no ETC2).
 - **Localization:** bake Lokate's GabKit output with `gabkit.addLocCatalog` (`gk_loc` catalog, typed key enums, `Catalog.text/format`,
-  `--pseudo`); connect to UI through `gk_ui.LocBridge(...).localize()` and `Screen.setLocale`. Rules emit string ids, never text. See `docs/loc.md`.
+  `--pseudo`); connect to UI through `gk_ui.LocBridge(...)` (`attach` screens, `switchTo` another catalog). Rules emit string ids, never text. See `docs/loc.md`.
 - A Zig game calls GabKit directly; the C ABI is only for hosts in other languages.
 - **Layering:** the game's rules modules import only GabKit and std, never SDL or a platform SDK, so `zig build test`
   runs them headless.
