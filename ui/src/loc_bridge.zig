@@ -10,7 +10,13 @@
 //! through `attach`, and every language switch (`switchTo`) first builds the complete new state, then re-localizes
 //! every attached screen (which drops the screen's cached wires), and only then frees the old state. A switch that
 //! runs out of memory leaves the old language fully working. The bridge value can move; the state screens point at
-//! lives behind one heap pointer. Like the catalog, a bridge is used by one thread at a time.
+//! lives behind one heap pointer (`Core`). Like the catalog, a bridge is used by one thread at a time.
+//!
+//! Rules for callers: `attach` is the only way to localize a screen with this bridge; never call `Screen.setLocale`
+//! with a bridge's lookup or copy `runtime.localize` to another tree, because a switch would not reach it and would
+//! free what it uses. A screen must be detached (or the bridge deinit'd) before `Screen.deinit`; in Zig that means
+//! `defer screen.deinit()` first and `defer bridge.deinit()` after it. `Screen.localizer` records the attachment and
+//! `Screen.deinit` asserts it is null in safe builds.
 
 const std = @import("std");
 const text_api = @import("gk_ui_text_api");
@@ -68,42 +74,62 @@ pub fn LocBridge(comptime Catalog: type) type {
             }
         };
 
-        gpa: Allocator,
-        state: *State,
-        /// The screens this bridge localizes. Grows at `attach`, never during a frame or a switch.
-        screens: std.ArrayList(*host.Screen) = .empty,
+        /// Everything the bridge owns, behind one heap pointer: the bridge value may move, and screens record this
+        /// pointer as their `localizer`.
+        const Core = struct {
+            gpa: Allocator,
+            state: *State,
+            /// The screens this bridge localizes. Grows at `attach`, never during a frame or a switch.
+            screens: std.ArrayList(*host.Screen) = .empty,
+        };
+
+        core: *Core,
 
         /// Parse `catalog` against `names` and make it the current language. `names` and the catalog must outlive the
         /// bridge (or the next `switchTo`). No screen is localized until `attach`.
         pub fn init(gpa: Allocator, catalog: *Catalog, tag: []const u8, rtl: bool, names: text_api.rich.Names) Allocator.Error!Self {
-            return .{ .gpa = gpa, .state = try build(gpa, catalog, tag, rtl, names) };
+            const core = try gpa.create(Core);
+            errdefer gpa.destroy(core);
+            core.* = .{ .gpa = gpa, .state = try build(gpa, catalog, tag, rtl, names) };
+            return .{ .core = core };
         }
 
-        /// Resets every attached screen to no locale, then frees everything. Do this before the screens are deinit'd.
+        /// Resets every attached screen to no locale, then frees everything. Do this before the screens are deinit'd:
+        /// `defer` the screens first and the bridge after them, so the bridge goes first.
         pub fn deinit(self: *Self) void {
-            for (self.screens.items) |screen| screen.setLocale("", false, null);
-            self.screens.deinit(self.gpa);
-            freeState(self.state);
+            const core = self.core;
+            for (core.screens.items) |screen| {
+                screen.setLocale("", false, null);
+                screen.localizer = null;
+            }
+            core.screens.deinit(core.gpa);
+            freeState(core.state);
+            core.gpa.destroy(core);
             self.* = undefined;
         }
 
-        /// Localize `screen` with the current language and remember it, so later switches reach it.
-        /// Attaching an attached screen applies the language again. The screen must stay alive until `detach`.
+        /// Localize `screen` with the current language and remember it, so later switches reach it. This is the only
+        /// way to localize a screen with this bridge; do not copy `runtime.localize` to another tree. Attaching an
+        /// attached screen applies the language again. The screen must stay alive and in place until `detach`, and
+        /// `attach` fails an assertion for a screen attached to a different bridge.
         pub fn attach(self: *Self, screen: *host.Screen) Allocator.Error!void {
-            for (self.screens.items) |s| if (s == screen) {
-                self.apply(screen);
-                return;
-            };
-            try self.screens.append(self.gpa, screen);
+            const core = self.core;
+            std.debug.assert(screen.localizer == null or screen.localizer == @as(?*anyopaque, core));
+            if (screen.localizer == null) {
+                try core.screens.append(core.gpa, screen);
+                screen.localizer = core;
+            }
             self.apply(screen);
         }
 
         /// Stop localizing `screen` and reset it to no locale (its text shows keys and baked sources). Call before
-        /// `screen.deinit()`. Detaching a screen that is not attached does nothing.
+        /// `screen.deinit()`. Detaching a screen that is not attached to this bridge does nothing. Allocates nothing.
         pub fn detach(self: *Self, screen: *host.Screen) void {
-            for (self.screens.items, 0..) |s, i| if (s == screen) {
-                _ = self.screens.swapRemove(i);
+            const core = self.core;
+            for (core.screens.items, 0..) |s, i| if (s == screen) {
+                _ = core.screens.swapRemove(i);
                 screen.setLocale("", false, null);
+                screen.localizer = null;
                 return;
             };
         }
@@ -112,25 +138,27 @@ pub fn LocBridge(comptime Catalog: type) type {
         /// The new language is parsed first into its own storage; on `error.OutOfMemory` nothing has changed and the
         /// current language keeps working. Afterwards the old storage is freed: no screen still refers to it.
         pub fn switchTo(self: *Self, catalog: *Catalog, tag: []const u8, rtl: bool) Allocator.Error!void {
-            const next = try build(self.gpa, catalog, tag, rtl, self.state.names);
-            const old = self.state;
-            self.state = next;
-            for (self.screens.items) |screen| self.apply(screen);
+            const core = self.core;
+            const next = try build(core.gpa, catalog, tag, rtl, core.state.names);
+            const old = core.state;
+            core.state = next;
+            for (core.screens.items) |screen| self.apply(screen);
             freeState(old);
         }
 
         /// Entries of the current language whose markup the names rejected (they use the screen's baked source).
         pub fn rejected(self: *const Self) u32 {
-            return self.state.rejected;
+            return self.core.state.rejected;
         }
 
         pub fn language(self: *const Self) []const u8 {
-            return self.state.language;
+            return self.core.state.language;
         }
 
         fn apply(self: *Self, screen: *host.Screen) void {
             // The lookup pointer differs per state, so `Screen.setLocale` always refreshes the screen's text.
-            screen.setLocale(self.state.language, self.state.rtl, self.state.localize());
+            const state = self.core.state;
+            screen.setLocale(state.language, state.rtl, state.localize());
         }
 
         fn freeState(state: *State) void {

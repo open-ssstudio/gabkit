@@ -305,7 +305,7 @@ pub fn bake(a: Allocator, source: Source, options: Options) Allocator.Error!Resu
 }
 
 /// Names the generated module defines at its top level; a table of that name would collide with them.
-const generated_names = [_][]const u8{ "load", "fmt", "text_args", "locales", "Locale", "localeIndex", "schema_hash", "fallback", "source_locale", "entry_count", "loc" };
+const generated_names = [_][]const u8{ "load", "fmt", "text_args", "locales", "Locale", "localeIndex", "schema_hash", "fallback", "source_locale", "entry_count" };
 
 fn reservedName(name: []const u8) ?[]const u8 {
     if (std.mem.startsWith(u8, name, "gk_")) return "starts with 'gk_', which is reserved for generated names";

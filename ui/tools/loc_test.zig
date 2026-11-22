@@ -201,7 +201,9 @@ test "a detached screen shows keys and baked sources, and later switches leave i
     try bridge.attach(&kept);
     try bridge.attach(&dropped);
     _ = try dropped.frame();
+    try std.testing.expect(dropped.localizer != null);
     bridge.detach(&dropped);
+    try std.testing.expect(dropped.localizer == null);
     bridge.detach(&dropped); // detaching twice is harmless
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();

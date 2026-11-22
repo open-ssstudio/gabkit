@@ -522,6 +522,10 @@ fn addLocBakeTests(b: *std.Build, baker: std.Build.LazyPath, text_api: *std.Buil
     gen_test.root_module.addAnonymousImport("blob_ja", .{ .root_source_file = baked.blob(b, "ja") });
     gen_test.root_module.addAnonymousImport("blob_pseudo", .{ .root_source_file = baked.blob(b, "pseudo") });
     gen_test.root_module.addAnonymousImport("blob_key_vi", .{ .root_source_file = baked_key.blob(b, "vi-VN") });
+    // Table and key names that look like the generated module's own locals must still compile.
+    const clash = runLocBake(b, baker, loc, .{ .source = b.path("tests/fixtures/loc/clash") });
+    gen_test.root_module.addImport("clash", clash.zig_module);
+    gen_test.root_module.addAnonymousImport("blob_clash_vi", .{ .root_source_file = clash.blob(b, "vi") });
     const gen_run = b.addRunArtifact(gen_test);
 
     // Regenerate the committed goldens after an intentional format or fixture change.

@@ -1,5 +1,6 @@
 const std = @import("std");
 const bake = @import("bake.zig");
+const outputs = @import("outputs.zig");
 const Io = std.Io;
 
 const usage =
@@ -92,11 +93,11 @@ fn run(a: std.mem.Allocator, io: Io, args: []const [:0]const u8) !u8 {
         }
     }.less);
 
-    try cwd.createDirPath(io, args[1]);
-    const out_dir = try cwd.openDir(io, args[1], .{ .iterate = true });
+    const out_dir = try cwd.createDirPathOpen(io, args[1], .{});
     defer out_dir.close(io);
-    // A failed bake must not leave the previous run's blobs or module next to a fresh missing.txt.
-    try removeOutputs(a, io, out_dir);
+    // A failed bake must not leave the previous run's blobs or module next to a fresh missing.txt. Only files the last
+    // run's manifest lists are removed, so OUT may hold other files.
+    try outputs.removePrevious(a, io, out_dir);
     const stderr = Io.File.stderr();
     var buffer: [4096]u8 = undefined;
     var err_writer = stderr.writer(io, &buffer);
@@ -124,26 +125,14 @@ fn run(a: std.mem.Allocator, io: Io, args: []const [:0]const u8) !u8 {
     }
     for (result.blobs) |b| try out_dir.writeFile(io, .{ .sub_path = b.file, .data = b.bytes });
     try out_dir.writeFile(io, .{ .sub_path = "loc.zig", .data = result.zig_source });
+    const blob_names = try a.alloc([]const u8, result.blobs.len);
+    for (blob_names, result.blobs) |*n, b| n.* = b.file;
+    try outputs.writeManifest(a, io, out_dir, blob_names);
     if (!quiet) {
         try w.print("loc-bake: {d} locale(s), {d} warning(s), {d} missing cell(s)\n", .{ result.blobs.len, result.warnings, result.missing_cells });
         try w.flush();
     }
     return 0;
-}
-
-/// Delete every file a bake writes (`*.gkloc`, `loc.zig`, `missing.txt`) so no failure leaves stale ones behind.
-fn removeOutputs(a: std.mem.Allocator, io: Io, dir: Io.Dir) !void {
-    var stale: std.ArrayList([]const u8) = .empty;
-    var it = dir.iterate();
-    while (try it.next(io)) |entry| {
-        if (entry.kind != .file and entry.kind != .sym_link) continue;
-        if (std.mem.endsWith(u8, entry.name, ".gkloc") or std.mem.eql(u8, entry.name, "loc.zig") or std.mem.eql(u8, entry.name, "missing.txt"))
-            try stale.append(a, try a.dupe(u8, entry.name));
-    }
-    for (stale.items) |name| dir.deleteFile(io, name) catch |e| switch (e) {
-        error.FileNotFound => {},
-        else => return e,
-    };
 }
 
 fn read(a: std.mem.Allocator, io: Io, dir: Io.Dir, name: []const u8) ![]const u8 {

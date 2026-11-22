@@ -7,6 +7,7 @@ test {
     _ = @import("csv.zig");
     _ = @import("pseudo.zig");
     _ = @import("gen.zig");
+    _ = @import("outputs.zig");
 }
 
 const fx = struct {
@@ -404,7 +405,7 @@ test "names that clash with the generated module are bake errors" {
     try t.expectEqual(@as(u32, 1), r.errors);
     try expectDiag(r, "UI", "gk_loc_base", "", 0, "reserved");
     // Ordinary keys such as `buf` or `catalog` are fine now that the generated parameters are gk_-prefixed.
-    for ([_][]const u8{ "load", "fmt", "text_args", "locales", "Locale", "localeIndex", "schema_hash", "fallback", "source_locale", "entry_count", "loc", "gk_x" }) |name| {
+    for ([_][]const u8{ "load", "fmt", "text_args", "locales", "Locale", "localeIndex", "schema_hash", "fallback", "source_locale", "entry_count", "gk_x" }) |name| {
         const csv = "Key,en,vi-VN,ja\nk,A,B,C\n";
         const bad = try bake.bake(a, .{ .languages_json = plain_languages, .tables = &.{.{ .name = name, .csv = csv }} }, .{});
         try t.expectEqual(@as(u32, 1), bad.errors);

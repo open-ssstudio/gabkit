@@ -49,8 +49,10 @@ zig build loc-bake -- SOURCE_DIR OUT_DIR [--fallback source|key] [--missing warn
 
 It writes `<code>.gkloc` per locale, `loc.zig` and `missing.txt` (one `table<TAB>key<TAB>locale` line per missing cell,
 written even when the bake fails). Exit code 1 means errors, 2 bad usage. `--quiet` prints nothing on success (errors
-always print). Every run first deletes the previous `*.gkloc`, `loc.zig` and `missing.txt` in OUT_DIR, so a failed bake
-never leaves stale blobs next to a new report. CSV and JSON files in SOURCE_DIR may be symlinks.
+always print). Every run first deletes the previous run's outputs in OUT_DIR, so a failed bake never leaves stale blobs next to a
+new report. A successful run writes `loc-bake.outputs` (one blob name per line); the next run deletes only the names
+listed there (plain `*.gkloc` names, never a path, and a link is unlinked, not followed) plus `loc.zig` and
+`missing.txt`. With no manifest only `loc.zig` and `missing.txt` go, so OUT_DIR may hold other catalogs' blobs and files. CSV and JSON files in SOURCE_DIR may be symlinks.
 
 ### What the baker validates
 
@@ -128,9 +130,13 @@ allocates. An entry whose markup the names reject (`bridge.rejected()` counts th
 screen. The bridge owns the set of screens it localizes: a screen is localized only through `attach`, and `switchTo`
 builds the whole new language first, re-localizes every attached screen (which drops the wires they cached), and only
 then frees the old one, so a tapped link or a cached wire never reads freed memory. If `switchTo` runs out of memory it
-returns `error.OutOfMemory` with the old language fully working. `attach` and `detach` allocate; `switchTo` allocates
-only the new language. The bridge value may move (screens point at a heap state, not at the bridge), and like a catalog
-it is used by one thread at a time. In dev builds the bridge logs each rejected entry once with its first issue, and each
+returns `error.OutOfMemory` with the old language fully working. `attach` allocates (it grows the screen list); `detach` allocates nothing; `switchTo` allocates only the new language. The bridge value may move (screens point at a heap state, not at the bridge), and like a catalog
+it is used by one thread at a time. `attach` is the only way to localize a screen with a bridge: do not call
+`Screen.setLocale` with the bridge's lookup or copy `runtime.localize` to another tree, because a switch would not reach it
+and would free what it uses. Detach a screen (or `bridge.deinit()`) before `screen.deinit()`: write `defer screen.deinit()`
+first and `defer bridge.deinit()` after it. `Screen.deinit` asserts, in safe builds, that the screen is no longer attached
+(`Screen.localizer`); an owner hook that auto-detaches would need a back-pointer and a callback in every screen, so
+the assert is the chosen guard. In dev builds the bridge logs each rejected entry once with its first issue, and each
 `rich_key` name that is not in the catalog once. Test: `cd ui && zig build test-loc`.
 
 ## Pseudo-locale

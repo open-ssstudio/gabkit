@@ -78,12 +78,18 @@ pub const Screen = struct {
     view: tree.Tree.View,
     cache: emit.Cache,
     content_hash: u64,
+    /// The `LocBridge` this screen is attached to, or null. Set only by `LocBridge.attach` and cleared by `detach` and
+    /// the bridge's `deinit`; `deinit` asserts it is null, so a screen freed while a bridge still holds it is caught in
+    /// safe builds. The screen must not move while attached.
+    localizer: ?*anyopaque = null,
 
     fn init(runtime: tree.Tree, pixels: [2]f32, hash: u64) Screen {
         return .{ .runtime = runtime, .view = layout.defaultView(&runtime, pixels), .cache = .init(runtime.a), .content_hash = hash };
     }
 
+    /// Detach the screen from its `LocBridge` first (or deinit the bridge): the bridge keeps a pointer to it.
     pub fn deinit(s: *Screen) void {
+        std.debug.assert(s.localizer == null);
         s.cache.deinit();
         s.runtime.deinit();
     }

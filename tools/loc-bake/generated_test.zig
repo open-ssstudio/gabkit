@@ -63,3 +63,22 @@ test "locale list and schema" {
     });
     try t.expectError(error.SchemaMismatch, baked.load(other));
 }
+
+const clash = @import("clash");
+const clash_vi_blob = @embedFile("blob_clash_vi");
+
+test "tables and keys named like generated locals compile and resolve" {
+    var vi = try clash.load(clash_vi_blob);
+    try t.expectEqualStrings("code vi", vi.text(clash.code.x));
+    try t.expectEqualStrings("blob vi", vi.text(clash.blob.x));
+    try t.expectEqualStrings("catalog vi", vi.text(clash.catalog.x));
+    try t.expectEqualStrings("i vi", vi.text(clash.i.x));
+    try t.expectEqualStrings("l vi", vi.text(clash.l.x));
+    try t.expectEqualStrings("Don gian", vi.text(clash.UI.plain));
+    var buf: [64]u8 = undefined;
+    try t.expectEqualStrings("Cap 7", try clash.fmt.UI.loc(&vi, &buf, 7));
+    try t.expectEqualStrings("Chao you", try clash.fmt.UI.buf(&vi, &buf, "you"));
+    var args: loc.TextArgs = @splat(null);
+    try clash.text_args.UI.catalog(&args, &buf, 0.5);
+    try t.expectEqual(@as(?usize, 0), clash.localeIndex("en"));
+}
