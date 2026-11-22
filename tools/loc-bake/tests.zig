@@ -78,7 +78,7 @@ test "blobs verify and carry the same schema" {
     for (result.blobs) |b| {
         const c = try loc.Catalog.load(b.bytes);
         try t.expect(c.verify());
-        try t.expectEqual(@as(u32, 14), c.entryCount());
+        try t.expectEqual(@as(u32, 15), c.entryCount());
         if (schema) |s| try t.expectEqual(s, c.schemaHash()) else schema = c.schemaHash();
     }
 }
@@ -462,4 +462,159 @@ test "the schema hash does not depend on the fallback text of a missing cell" {
         const cy = try loc.Catalog.load(y.bytes);
         try t.expectEqual(cx.schemaHash(), cy.schemaHash());
     }
+}
+
+// ---- number specifiers --------------------------------------------------------------------------------------
+
+const number_languages =
+    \\{ "version": 1, "source": "en", "locales": [
+    \\  { "code": "en", "name": "English" },
+    \\  { "code": "de-DE", "name": "German", "number": { "decimal": ",", "group": ".", "percent": "{} %" } },
+    \\  { "code": "fr-FR", "name": "French", "number": { "decimal": ",", "group": "\u202f", "percent": "{}\u202f%" } },
+    \\  { "code": "tr-TR", "name": "Turkish", "number": { "decimal": ",", "group": ".", "percent": "%{}" } },
+    \\  { "code": "xx", "name": "Only a decimal", "number": { "decimal": ";" } }
+    \\] }
+;
+const number_header = "Key,en,de-DE,fr-FR,tr-TR,xx\n";
+
+fn bakeNumbers(a: std.mem.Allocator, rows: []const u8, dynamic: ?[]const u8) !bake.Result {
+    const csv = try std.fmt.allocPrint(a, "{s}{s}", .{ number_header, rows });
+    return bake.bake(a, .{ .languages_json = number_languages, .dynamic_json = dynamic, .tables = &.{.{ .name = "UI", .csv = csv }} }, .{ .pseudo = true });
+}
+
+test "languages.json number symbols reach each blob; missing fields keep the defaults" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const r = try bakeNumbers(arena.allocator(), "gain,Gain {0:P1} on {1:N1},Gain {0:P1} on {1:N1},Gain {0:P1} on {1:N1},Gain {0:P1} on {1:N1},Gain {0:P1} on {1:N1}\n", null);
+    try t.expectEqual(@as(u32, 0), r.errors);
+    var buf: [64]u8 = undefined;
+    const args = [_]loc.Arg{ .{ .float = 0.255 }, .{ .float = 12345.6 } };
+    const expected = [_]struct { code: []const u8, text: []const u8 }{
+        .{ .code = "en", .text = "Gain 25.5% on 12,345.6" },
+        .{ .code = "de-DE", .text = "Gain 25,5 % on 12.345,6" },
+        .{ .code = "fr-FR", .text = "Gain 25,5\u{202f}% on 12\u{202f}345,6" },
+        .{ .code = "tr-TR", .text = "Gain %25,5 on 12.345,6" },
+        .{ .code = "xx", .text = "Gain 25;5% on 12,345;6" },
+        // The pseudo locale's symbols differ from every real one, and the specifiers survive its transform.
+        .{ .code = "pseudo", .text = "\u{ab}\u{1e20}\u{e5}\u{ed}\u{f1} 25\u{66b}5\u{66a} \u{f6}\u{f1} 12\u{2d9}345\u{66b}6~~~~\u{bb}" },
+    };
+    for (expected) |e| {
+        var c = try loc.Catalog.load(blobOf(r, e.code));
+        const text = try c.format(c.find("UI.gain").?, &args, &buf);
+        if (std.mem.eql(u8, e.code, "pseudo")) {
+            try t.expect(std.mem.indexOf(u8, text, "25\u{66b}5\u{66a}") != null);
+            try t.expect(std.mem.indexOf(u8, text, "12\u{2d9}345\u{66b}6") != null);
+            try t.expect(c.isPseudo());
+            try t.expect(std.mem.indexOf(u8, c.markupOf(c.find("UI.gain").?), "{0:P1}") != null);
+            try t.expect(std.mem.indexOf(u8, c.markupOf(c.find("UI.gain").?), "{1:N1}") != null);
+        } else try t.expectEqualStrings(e.text, text);
+    }
+}
+
+test "number symbols in languages.json are validated" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cases = [_]struct { number: []const u8, needle: []const u8 }{
+        .{ .number = "\"x\"", .needle = "must be an object" },
+        .{ .number = "{ \"thousands\": \".\" }", .needle = "unknown field 'thousands'" },
+        .{ .number = "{ \"decimal\": 1 }", .needle = "number.decimal must be a string" },
+        .{ .number = "{ \"decimal\": \"\" }", .needle = "decimal must not be empty" },
+        .{ .number = "{ \"percent\": \"%\" }", .needle = "needs one {}" },
+        .{ .number = "{ \"percent\": \"{}{}\" }", .needle = "more than one {}" },
+        .{ .number = "{ \"group\": \"123456789\" }", .needle = "longer than 8 bytes" },
+        .{ .number = "{ \"group\": \"\\u001f\" }", .needle = "control character" },
+    };
+    for (cases) |c| {
+        const json = try std.fmt.allocPrint(a,
+            \\{{ "version": 1, "source": "en", "locales": [ {{ "code": "en", "name": "E", "number": {s} }} ] }}
+        , .{c.number});
+        const r = try bake.bake(a, .{ .languages_json = json, .tables = &.{} }, .{});
+        try t.expect(r.errors >= 1);
+        try t.expectEqualStrings("languages.json", r.diags[0].file);
+        try t.expectEqualStrings("en", r.diags[0].locale);
+        try t.expect(std.mem.indexOf(u8, r.diags[0].message, c.needle) != null);
+    }
+}
+
+test "a bad specifier is a parse error and a translation must keep the source's specifier" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const r = try bakeNumbers(arena.allocator(),
+        \\bad,Gain {0:Q},Gain {0:P},Gain {0:P},Gain {0:P},Gain {0:P}
+        \\range,Gain {0:F9},Gain {0:F2},Gain {0:F2},Gain {0:F2},Gain {0:F2}
+        \\open,Gain {0:P,Gain {0:P},Gain {0:P},Gain {0:P},Gain {0:P}
+        \\lost,Gain {0:P},Gain {0},Gain {0:P},Gain {0:P},Gain {0:P}
+        \\other,Gain {0:P},Gain {0:P},Gain {0:P1},Gain {0:P},Gain {0:P}
+        \\added,Gain {0},Gain {0:P},Gain {0},Gain {0},Gain {0}
+        \\twice,{0:P} and {0:N},{0:P} and {0:N},{0:P} and {0:N},{0:P} and {0:N},{0:P} and {0:N}
+        \\same,{0:P} and {0:P},{0:P} and {0:P},{0:P} and {0:P},{0:P} and {0:P},{0:P} and {0:P}
+        \\esc,Use \{0:P},Nutze \{0:Q},Utilise \{0:P},\{0:P},\{0:P}
+        \\
+    , null);
+    try expectDiag(r, "UI", "bad", "en", 2, "bad number specifier");
+    try expectDiag(r, "UI", "range", "en", 2, "bad number specifier");
+    try expectDiag(r, "UI", "open", "en", 2, "bad number specifier");
+    // A specifier that differs reads as a missing argument and an extra one, spelled as written.
+    try expectDiag(r, "UI", "lost", "de-DE", 3, "{0}");
+    try expectDiag(r, "UI", "lost", "de-DE", 3, "missing argument '{0:P}'");
+    try expectDiag(r, "UI", "other", "fr-FR", 4, "argument '{0:P1}'");
+    try expectDiag(r, "UI", "added", "de-DE", 3, "argument '{0:P}'");
+    try expectDiag(r, "UI", "twice", "en", 2, "two different specifiers");
+    for (r.diags) |d| {
+        try t.expect(!std.mem.eql(u8, d.key, "same"));
+        try t.expect(!std.mem.eql(u8, d.key, "esc"));
+    }
+}
+
+test "number specifiers need an int or float param, and D and O an int" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dyn =
+        \\{ "schemaVersion": 1, "tables": [ { "key": "ui", "output": "UI.csv", "entries": [
+        \\  { "key": "ok", "params": [ { "index": 0, "dataType": "float" }, { "index": 1, "dataType": "int" }, { "index": 2, "dataType": "int" } ] },
+        \\  { "key": "str", "params": [ { "index": 0, "dataType": "string" } ] },
+        \\  { "key": "flag", "params": [ { "index": 0, "dataType": "bool" } ] },
+        \\  { "key": "pad", "params": [ { "index": 0, "dataType": "float" } ] },
+        \\  { "key": "off", "params": [ { "index": 0, "dataType": "float" } ] },
+        \\  { "key": "free", "params": [ { "index": 0, "dataType": "string" }, { "index": 1, "dataType": "bool" } ] }
+        \\] } ] }
+    ;
+    const row = "{0:P} {1:D3} {2:O2}";
+    const rows =
+        "ok," ++ row ++ "," ++ row ++ "," ++ row ++ "," ++ row ++ "," ++ row ++ "\n" ++
+        "str,{0:N},{0:N},{0:N},{0:N},{0:N}\n" ++
+        "flag,{0:F1},{0:F1},{0:F1},{0:F1},{0:F1}\n" ++
+        "pad,{0:D3},{0:D3},{0:D3},{0:D3},{0:D3}\n" ++
+        "off,{0:O1},{0:O1},{0:O1},{0:O1},{0:O1}\n" ++
+        "free,{0} {1},{0} {1},{0} {1},{0} {1},{0} {1}\n";
+    const r = try bakeNumbers(a, rows, dyn);
+    try expectDiag(r, "UI", "str", "en", 2, "{0:N} needs an int or float param, but dynamic.json declares a string");
+    try expectDiag(r, "UI", "flag", "en", 2, "{0:F1} needs an int or float param, but dynamic.json declares a bool");
+    try expectDiag(r, "UI", "pad", "en", 2, "{0:D3} needs an int param, but dynamic.json declares a float");
+    try expectDiag(r, "UI", "off", "en", 2, "{0:O1} needs an int param, but dynamic.json declares a float");
+    try t.expectEqual(@as(u32, 4), r.errors);
+    // With the typed params right, it bakes and the typed accessors source is generated.
+    const good = try bakeNumbers(a, "ok," ++ row ++ "," ++ row ++ "," ++ row ++ "," ++ row ++ "," ++ row ++ "\n",
+        \\{ "schemaVersion": 1, "tables": [ { "key": "ui", "output": "UI.csv", "entries": [
+        \\  { "key": "ok", "params": [ { "index": 0, "dataType": "float" }, { "index": 1, "dataType": "int" }, { "index": 2, "dataType": "int" } ] }
+        \\] } ] }
+    );
+    try t.expectEqual(@as(u32, 0), good.errors);
+    try t.expect(std.mem.indexOf(u8, good.zig_source, "gk_catalog.textArgs(@as(gk_loc.Id, 0)") != null);
+}
+
+test "the fixture's vi-VN number symbols and its {0:P} entry" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const result = try bake.bake(arena.allocator(), fixtureSource(), .{});
+    var buf: [128]u8 = undefined;
+    const args = [_]loc.Arg{ .{ .float = 0.255 }, .{ .float = 12345.6 }, .{ .int = 7 } };
+    var en = try loc.Catalog.load(blobOf(result, "en"));
+    try t.expectEqualStrings("Bonus 25.5% on 12,345.6 gold (rank 007)", try en.format(en.find("Combat.bonus").?, &args, &buf));
+    var vi = try loc.Catalog.load(blobOf(result, "vi-VN"));
+    try t.expectEqualStrings("Th\u{1b0}\u{1edf}ng 25,5% cho 12.345,6 v\u{e0}ng (h\u{1ea1}ng 007)", try vi.format(vi.find("Combat.bonus").?, &args, &buf));
+    var ja = try loc.Catalog.load(blobOf(result, "ja"));
+    try t.expect(ja.numberSymbols().isDefault());
 }

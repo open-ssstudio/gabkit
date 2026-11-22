@@ -1,5 +1,6 @@
 const std = @import("std");
 const api = @import("../text_api.zig");
+const numfmt = @import("gk_numfmt");
 const Allocator = std.mem.Allocator;
 
 pub const object_character = "\u{fffc}";
@@ -144,11 +145,26 @@ pub const Builder = struct {
 
     /// Insert the supplied UTF-8 literally. Null preserves a template slot as its three ASCII characters.
     pub fn argument(b: *Builder, index: u8, value: ?[]const u8) BuilderError!void {
-        if (index > 9) return error.InvalidValue;
+        return b.argumentSpec(index, "", value);
+    }
+
+    /// Like `argument` for a slot written `{n:SPEC}` (`spec` is the text after the colon, empty for `{n}`). Null
+    /// preserves the template slot as that literal text, so the formatter can read the specifier back from it.
+    pub fn argumentSpec(b: *Builder, index: u8, spec: []const u8, value: ?[]const u8) BuilderError!void {
+        if (index > 9 or spec.len > numfmt.Spec.max_len) return error.InvalidValue;
         if (b.slots == b.buffers.slots.len) return error.NoSpace;
         const start = b.cp;
-        const placeholder = [3]u8{ '{', '0' + index, '}' };
-        try b.text(value orelse &placeholder);
+        var placeholder: [4 + numfmt.Spec.max_len]u8 = undefined;
+        placeholder[0] = '{';
+        placeholder[1] = '0' + index;
+        var n: usize = 2;
+        if (spec.len != 0) {
+            placeholder[n] = ':';
+            @memcpy(placeholder[n + 1 ..][0..spec.len], spec);
+            n += 1 + spec.len;
+        }
+        placeholder[n] = '}';
+        try b.text(value orelse placeholder[0 .. n + 1]);
         b.buffers.slots[b.slots] = .{ .index = index, .cp_start = start, .cp_end = b.cp };
         b.slots += 1;
     }
@@ -244,9 +260,9 @@ pub const Capacity = struct {
         const slots = std.mem.countScalar(u8, input, '{');
         var bytes = input.len;
         if (input.len >= 3) for (0..input.len - 2) |i| {
-            if (slotIndex(input[i..])) |index| {
-                bytes = std.math.add(usize, bytes, if (args[index]) |value| value.len else 0) catch return error.OutOfMemory;
-            }
+            if (input[i] == '{') if (slotAt(input[i..])) |found| {
+                bytes = std.math.add(usize, bytes, if (args[found.index]) |value| value.len else 0) catch return error.OutOfMemory;
+            };
         };
         const runs = std.math.add(usize, tags, 1) catch return error.OutOfMemory;
         return .{
@@ -279,6 +295,10 @@ pub const Reason = enum {
     invalid_utf8,
     bad_escape,
     bad_argument,
+    /// `{n:SPEC}` with a SPEC outside the number-specifier grammar.
+    bad_specifier,
+    /// One argument index written with two different specifiers in the same string.
+    conflicting_specifier,
     unterminated_tag,
     unknown_tag,
     bad_tag,
@@ -299,10 +319,8 @@ fn fail(diag: *Diagnostic, offset: usize, reason: Reason) ParseError {
     return error.InvalidMarkup;
 }
 
-fn slotIndex(s: []const u8) ?u8 {
-    if (s.len < 3 or s[0] != '{' or !std.ascii.isDigit(s[1]) or s[2] != '}') return null;
-    return s[1] - '0';
-}
+pub const SlotText = numfmt.SlotText;
+pub const slotAt = numfmt.slotAt;
 
 fn color(value: []const u8) ?api.Tint {
     if (value.len != 7 and value.len != 9) return null;
@@ -393,6 +411,7 @@ pub fn parse(input: []const u8, names: Names, args: Arguments, buffers: Buffers,
     return parseTracked(input, names, args, buffers, diag, null);
 }
 
+/// For an argument, `name` is the text between the braces: `0` for `{0}`, `0:P` for `{0:P}`.
 pub const Token = struct { offset: usize, end: usize, kind: enum { icon, link, argument }, name: []const u8 };
 
 pub const Tracking = struct {
@@ -405,6 +424,8 @@ pub fn parseTracked(input: []const u8, names: Names, args: Arguments, buffers: B
     var b = Builder.init(buffers);
     var offset: usize = 0;
     var style_offset: usize = 0;
+    // The specifier first seen for each argument index; every other use of the index must match.
+    var specs: [10]?[]const u8 = @splat(null);
     while (offset < input.len) {
         b.offset = style_offset;
         switch (input[offset]) {
@@ -431,14 +452,21 @@ pub fn parseTracked(input: []const u8, names: Names, args: Arguments, buffers: B
                 offset += 2;
             },
             '{' => {
-                const index = slotIndex(input[offset..]) orelse return fail(diag, offset, .bad_argument);
-                b.argument(index, args[index]) catch |err| switch (err) {
+                const found = slotAt(input[offset..]) orelse {
+                    const colon = offset + 2 < input.len and std.ascii.isDigit(input[offset + 1]) and input[offset + 2] == ':';
+                    return fail(diag, offset, if (colon) .bad_specifier else .bad_argument);
+                };
+                const index = found.index;
+                if (specs[index]) |previous| {
+                    if (!std.mem.eql(u8, previous, found.spec)) return fail(diag, offset, .conflicting_specifier);
+                } else specs[index] = found.spec;
+                b.argumentSpec(index, found.spec, args[index]) catch |err| switch (err) {
                     error.NoSpace => return error.NoSpace,
                     error.InvalidUtf8 => return fail(diag, offset, .invalid_utf8),
                     else => unreachable,
                 };
-                if (tracking) |t| t.tokens.appendAssumeCapacity(.{ .offset = offset, .end = offset + 3, .kind = .argument, .name = input[offset + 1 ..][0..1] });
-                offset += 3;
+                if (tracking) |t| t.tokens.appendAssumeCapacity(.{ .offset = offset, .end = offset + found.len, .kind = .argument, .name = input[offset + 1 ..][0 .. found.len - 2] });
+                offset += found.len;
             },
             else => {
                 const len = std.unicode.utf8ByteSequenceLength(input[offset]) catch return fail(diag, offset, .invalid_utf8);
@@ -477,12 +505,18 @@ pub fn substitute(template: Attributed, args: Arguments, buffers: Buffers) Build
         }
         if (slot < template.slots.len and template.slots[slot].cp_start == cp) {
             const entry = template.slots[slot];
-            if (entry.index > 9 or entry.cp_end -| cp != 3) return error.InvalidValue;
-            const left = it.nextCodepoint();
-            const digit = it.nextCodepoint();
-            const right = it.nextCodepoint();
-            if (left != '{' or digit != '0' + entry.index or right != '}') return error.InvalidValue;
-            try b.argument(entry.index, args[entry.index]);
+            // The slot's text is the template's literal `{n}` or `{n:SPEC}`.
+            const width = entry.cp_end -| cp;
+            if (entry.index > 9 or width < 3 or width > 4 + numfmt.Spec.max_len) return error.InvalidValue;
+            var literal: [4 + numfmt.Spec.max_len]u8 = undefined;
+            for (literal[0..width]) |*byte| {
+                const ch = it.nextCodepoint() orelse return error.InvalidValue;
+                if (ch > 0x7f) return error.InvalidValue;
+                byte.* = @intCast(ch);
+            }
+            const found = slotAt(literal[0..width]) orelse return error.InvalidValue;
+            if (found.index != entry.index or found.len != width) return error.InvalidValue;
+            try b.argumentSpec(entry.index, found.spec, args[entry.index]);
             cp = entry.cp_end;
             slot += 1;
             continue;

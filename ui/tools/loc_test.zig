@@ -30,6 +30,18 @@ fn richText(arena: std.mem.Allocator, screen: *ui.Screen, name: []const u8) ![]c
     return parsed.text;
 }
 
+/// The text a node shows once its template's slots take the arguments set with `setTextArgs`.
+fn shown(arena: std.mem.Allocator, screen: *ui.Screen, name: []const u8) ![]const u8 {
+    const node = screen.runtime.readNode(screen.runtime.find(name).?).?;
+    const wire = node.text_block.?.rich_wire orelse return error.NoRichWire;
+    var capacity = try ui.rich_wire.capacity(wire);
+    const parsed = try ui.rich_wire.decode(wire, try capacity.alloc(arena));
+    const table = &node.text_args.?.table;
+    capacity.text = parsed.text.len;
+    for (parsed.slots) |slot| capacity.text += if (table[slot.index]) |arg| arg.len else 0;
+    return (try ui.rich.substitute(parsed, table.*, try capacity.alloc(arena))).text;
+}
+
 const names: ui.rich.Names = .{
     // The game's names for the fixture's `<style=info>` and `<icon=gold/>`; without them those two entries are rejected.
     .styles = &.{.{ .name = "info", .value = 0 }},
@@ -216,4 +228,55 @@ test "a detached screen shows keys and baked sources, and later switches leave i
     try std.testing.expectEqual(@as(usize, "UI.play".len), glyphCount(&dropped, after, "Play"));
     _ = try kept.frame();
     try std.testing.expectEqualStrings("Ch\u{1ea1}m Ch\u{1a1}i \u{111}\u{1ec3} b\u{1eaf}t \u{111}\u{1ea7}u", try richText(scratch.allocator(), &kept, "Hint"));
+}
+
+test "a {0:P} value is formatted for the active locale and shown through setTextArgs" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    var screen = try env.screen();
+    defer screen.deinit();
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const bonus = screen.runtime.find("Bonus").?;
+
+    // A template written in the .ui.zon with specifiers, filled with plain strings, inserts them as they are.
+    var plain: [10]?[]const u8 = @splat(null);
+    plain[0] = "25%";
+    plain[1] = "1";
+    plain[2] = "2";
+    try screen.runtime.setTextArgs(bonus, &plain);
+    _ = try screen.frame();
+    try std.testing.expectEqualStrings("Bonus 25% on 1 gold (rank 2)", try shown(scratch.allocator(), &screen, "Bonus"));
+
+    // German: a catalog built here with the fixture's schema for this one key, and German symbols.
+    const de_blob = try loc.Builder.build(scratch.allocator(), .{
+        .locale = "de-DE",
+        .source_locale = "en",
+        .numbers = .{ .decimal = ",", .group = ".", .percent = "{} %" },
+        .tables = &.{.{ .name = "Combat", .entries = &.{.{ .key = "bonus", .markup = "Bonus {0:P} bei {1:N1} Gold (Rang {2:D3})" }} }},
+    });
+    var en = try loc.Catalog.load(en_blob);
+    var vi = try loc.Catalog.load(vi_blob);
+    var de = try loc.Catalog.load(de_blob);
+    var bridge = try Bridge.init(a, &en, "en", false, names);
+    defer bridge.deinit();
+    try bridge.attach(&screen);
+
+    // The game formats typed values with the active catalog (what the generated text_args does) and hands over strings.
+    var out: loc.TextArgs = undefined;
+    var buf: [64]u8 = undefined;
+    const expected = [_]struct { catalog: *loc.Catalog, tag: []const u8, text: []const u8 }{
+        .{ .catalog = &en, .tag = "en", .text = "Bonus 25.5% on 12,345.6 gold (rank 007)" },
+        .{ .catalog = &vi, .tag = "vi-VN", .text = "Th\u{1b0}\u{1edf}ng 25,5% cho 12.345,6 v\u{e0}ng (h\u{1ea1}ng 007)" },
+        .{ .catalog = &de, .tag = "de-DE", .text = "Bonus 25,5 % bei 12.345,6 Gold (Rang 007)" },
+    };
+    for (expected) |e| {
+        try bridge.switchTo(e.catalog, e.tag, false);
+        const id = e.catalog.find("Combat.bonus").?;
+        try e.catalog.textArgs(id, &.{ .{ .float = 0.255 }, .{ .float = 12345.6 }, .{ .int = 7 } }, &out, &buf);
+        try screen.runtime.setTextArgs(bonus, &out);
+        _ = try screen.frame();
+        try std.testing.expectEqualStrings(e.text, try shown(scratch.allocator(), &screen, "Bonus"));
+    }
 }

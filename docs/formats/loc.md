@@ -35,7 +35,15 @@ The baker is deterministic: the same sources and options produce the same bytes.
 | 68 | u32 | String pool byte length |
 | 72 | u64 | Schema hash: FNV-1a 64 over the ordered table names, key counts, keys and each entry's source-language `{n}` argument mask |
 | 80 | u64 | Content hash: FNV-1a 64 over the whole blob, with these eight bytes read as zero |
-| 88 | u8[8] | Reserved, zero |
+| 88 | u32 | Number symbols: pool offset of the string below, 0 when the locale uses the defaults |
+| 92 | u32 | Number symbols: byte length, 0 for the defaults |
+
+The number symbols string is `decimal`, `group` and the percent pattern joined by `0x1f`, kept in the string pool. A locale
+with the default symbols (`.`, `,`, `{}%`) stores 0 and 0 and takes no pool space. A blob written before these fields has the
+same bytes as zero, so the layout stays v1: no version bump. `Catalog.load` returns `Corrupt` when the string is out of the pool
+or does not decode into valid symbols (separators of 1 to 8 bytes, a pattern of at most 16 bytes with exactly one `{}`, no
+control characters). Argument specifiers (`{n:SPEC}`) are part of the entry's markup and plain text, so the content hash
+covers them; the schema hash still folds only the argument index mask.
 
 Sections follow the header in the order tables, entries, index, links, pool, each starting on an 8-byte boundary.
 `load` checks the magic, version, flags, that every section lies inside the blob and that no `(offset, length)`

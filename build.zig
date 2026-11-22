@@ -23,7 +23,8 @@ const mods = [_]Mod{
     .{ .name = "gk_sequencing", .path = "src/sequencing/root.zig", .deps = &.{ "gk_foundation", "gk_hash", "gk_collections" } },
     .{ .name = "gk_motion", .path = "src/motion/root.zig", .deps = &.{} },
     .{ .name = "gk_ui_policy", .path = "src/ui_policy/root.zig", .deps = &.{ "gk_foundation", "gk_collections", "gk_rng", "gk_motion" } },
-    .{ .name = "gk_loc", .path = "src/loc/root.zig", .deps = &.{"gk_hash"} },
+    .{ .name = "gk_numfmt", .path = "src/numfmt/root.zig", .deps = &.{} },
+    .{ .name = "gk_loc", .path = "src/loc/root.zig", .deps = &.{ "gk_hash", "gk_numfmt" } },
     .{ .name = "gk_particles", .path = "src/particles/root.zig", .deps = &.{ "gk_anim", "gk_collections", "gk_rng", "gk_motion" } },
 };
 
@@ -167,7 +168,12 @@ pub fn build(b: *std.Build) void {
     // Localization baker: Lokate GabKit-mode output -> a blob per locale, a Zig key module and a missing-cell report.
     // Its rich-text checks come from the UI package's std-only validation core, so it exists only in a full checkout.
     if (b.root.access(b.graph.io, "ui/src/text_api.zig", .{})) |_| {
-        const text_api = b.createModule(.{ .root_source_file = b.path("ui/src/text_api.zig"), .target = host, .optimize = .Debug });
+        const text_api = b.createModule(.{
+            .root_source_file = b.path("ui/src/text_api.zig"),
+            .target = host,
+            .optimize = .Debug,
+            .imports = &.{.{ .name = "gk_numfmt", .module = host_gabkit.import_table.get("gk_numfmt").? }},
+        });
         const loc_baker_module = b.createModule(.{
             .root_source_file = b.path("tools/loc-bake/main.zig"),
             .target = host,

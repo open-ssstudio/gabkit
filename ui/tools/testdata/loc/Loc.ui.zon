@@ -36,6 +36,15 @@
                     .style = "title",
                 },
             },
+            .{
+                .name = "Bonus",
+                .size = .{ .w = 288, .h = 12 },
+                .offset = .{ 16, 148 },
+                .text = .{
+                    .str = .{ .rich_key = .{ .key = "Combat.bonus", .source = "Bonus {0:P} on {1:N1} gold (rank {2:D3})" } },
+                    .style = "title",
+                },
+            },
         },
     },
 }

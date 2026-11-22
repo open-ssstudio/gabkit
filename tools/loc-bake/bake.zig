@@ -85,7 +85,7 @@ pub const Source = struct {
     orphan_links: []const []const u8 = &.{},
 };
 
-pub const Locale = struct { code: []const u8, name: []const u8, pseudo: bool = false };
+pub const Locale = struct { code: []const u8, name: []const u8, pseudo: bool = false, numbers: loc.numfmt.Symbols = .{} };
 
 pub const LocaleBlob = struct {
     locale: Locale,
@@ -221,7 +221,7 @@ pub fn bake(a: Allocator, source: Source, options: Options) Allocator.Error!Resu
     var blobs: std.ArrayList(LocaleBlob) = .empty;
     var all_locales: std.ArrayList(Locale) = .empty;
     try all_locales.appendSlice(a, langs.locales);
-    if (options.pseudo) try all_locales.append(a, .{ .code = pseudo.code, .name = pseudo.name, .pseudo = true });
+    if (options.pseudo) try all_locales.append(a, .{ .code = pseudo.code, .name = pseudo.name, .pseudo = true, .numbers = pseudo.numbers });
     var schema_hash: u64 = 0;
     for (all_locales.items, 0..) |l, li| {
         const specs = try a.alloc(loc.Builder.TableSpec, tables.items.len);
@@ -257,11 +257,12 @@ pub fn bake(a: Allocator, source: Source, options: Options) Allocator.Error!Resu
             .source_locale = langs.locales[0].code,
             .fallback_key = options.fallback == .key,
             .pseudo = l.pseudo,
+            .numbers = l.numbers,
             .tables = specs,
             .links = links.items,
         }) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.TooLarge, error.UnknownLinkTable => {
+            error.TooLarge, error.UnknownLinkTable, error.BadNumberSymbols => {
                 try ctx.err(.{ .locale = l.code }, "the catalog is too large for the blob format", .{});
                 result.diags = ctx.diags.items;
                 result.errors = ctx.errors;
@@ -406,7 +407,11 @@ fn parseLanguages(ctx: *Ctx, bytes: []const u8, with_pseudo: bool) Allocator.Err
             try ctx.err(.{ .file = file }, "locale code '{s}' appears twice", .{other.code});
             ok = false;
         };
-        try locales.append(ctx.a, .{ .code = code.?.string, .name = name.?.string });
+        const numbers = (try parseNumbers(ctx, code.?.string, item.object.get("number"))) orelse {
+            ok = false;
+            continue;
+        };
+        try locales.append(ctx.a, .{ .code = code.?.string, .name = name.?.string, .numbers = numbers });
     }
     if (!ok) return null;
     if (!std.mem.eql(u8, locales.items[0].code, src.?.string)) {
@@ -434,6 +439,37 @@ fn parseLanguages(ctx: *Ctx, bytes: []const u8, with_pseudo: bool) Allocator.Err
         listed = names.items;
     }
     return .{ .locales = locales.items, .tables = listed };
+}
+
+/// The optional `"number": { "decimal", "group", "percent" }` of a locale; missing fields keep the defaults.
+fn parseNumbers(ctx: *Ctx, code: []const u8, value: ?Value) Allocator.Error!?loc.numfmt.Symbols {
+    const v = value orelse return .{};
+    const d: Diag = .{ .file = "languages.json", .locale = code };
+    if (v != .object) {
+        try ctx.err(d, "\"number\" must be an object with decimal, group and percent", .{});
+        return null;
+    }
+    var out: loc.numfmt.Symbols = .{};
+    var ok = true;
+    for (v.object.keys(), v.object.values()) |field, item| {
+        const target: *[]const u8 = if (std.mem.eql(u8, field, "decimal")) &out.decimal else if (std.mem.eql(u8, field, "group")) &out.group else if (std.mem.eql(u8, field, "percent")) &out.percent else {
+            try ctx.err(d, "number: unknown field '{s}' (use decimal, group and percent)", .{field});
+            ok = false;
+            continue;
+        };
+        if (item != .string) {
+            try ctx.err(d, "number.{s} must be a string", .{field});
+            ok = false;
+            continue;
+        }
+        target.* = item.string;
+    }
+    if (!ok) return null;
+    if (out.problem()) |why| {
+        try ctx.err(d, "number symbols: {s}", .{why});
+        return null;
+    }
+    return out;
 }
 
 // ---- styles.json -------------------------------------------------------------------------------------------
@@ -784,12 +820,40 @@ fn checkDynamic(ctx: *Ctx, d: Diag, entry: *DynEntry, source_cell: Cell, source_
     var expect: u16 = 0;
     for (entry.params) |p| expect |= @as(u16, 1) << @intCast(p.index);
     const markup = if (source_cell.kind == .text) source_cell.markup else "";
+    try checkSpecifiers(ctx, diag, entry, markup);
     const have = loc.markup.argMask(markup);
     if (have == expect) return;
     const missing_bits = expect & ~have;
     const extra_bits = have & ~expect;
     if (missing_bits != 0) try ctx.err(diag, "params {s} are declared but the source text has no matching {{n}}", .{try bitList(ctx.a, missing_bits)});
     if (extra_bits != 0) try ctx.err(diag, "the source text uses {{n}} for {s}, which dynamic.json does not declare", .{try bitList(ctx.a, extra_bits)});
+}
+
+/// A number specifier needs an int or float param, and `D` and `O` an int. Every translation has the source's
+/// specifiers (the pair check), so the source text is enough.
+fn checkSpecifiers(ctx: *Ctx, diag: Diag, entry: *DynEntry, markup: []const u8) Allocator.Error!void {
+    var scan: loc.markup.Scanner = .{ .markup = markup };
+    var reported: u16 = 0;
+    while (scan.next()) |piece| switch (piece) {
+        .text => {},
+        .arg => |arg| {
+            if (arg.spec.len == 0 or reported & (@as(u16, 1) << @intCast(arg.index)) != 0) continue;
+            const param = for (entry.params) |p| {
+                if (p.index == arg.index) break p;
+            } else continue;
+            const spec = loc.numfmt.Spec.parse(arg.spec) orelse continue;
+            const why: ?[]const u8 = switch (param.data_type) {
+                .int => null,
+                .float => if (spec.integerOnly()) "needs an int param, but dynamic.json declares a float" else null,
+                .bool => "needs an int or float param, but dynamic.json declares a bool",
+                .string => "needs an int or float param, but dynamic.json declares a string",
+            };
+            if (why) |w| {
+                reported |= @as(u16, 1) << @intCast(arg.index);
+                try ctx.err(diag, "{{{d}:{s}}} {s}", .{ arg.index, arg.spec, w });
+            }
+        },
+    };
 }
 
 fn bitList(a: Allocator, bits: u16) Allocator.Error![]u8 {
@@ -813,6 +877,8 @@ fn reasonText(reason: rich.Reason) []const u8 {
         .invalid_utf8 => "invalid UTF-8",
         .bad_escape => "bad escape (only \\<, \\{ and \\\\ are allowed)",
         .bad_argument => "bad argument (arguments are {0} to {9}; write \\{ for a literal brace)",
+        .bad_specifier => "bad number specifier (use F0-F6, P, P0-P6, N, N0-N6, D1-D9 or O<k>, for example {0:P1})",
+        .conflicting_specifier => "an argument is used with two different specifiers",
         .unterminated_tag => "unterminated tag (no closing >; write \\< for a literal angle bracket)",
         .unknown_tag => "unknown tag (allowed: b, i, style, color, size, icon, link, fx, nobr)",
         .bad_tag => "malformed tag",
@@ -870,11 +936,11 @@ fn checkCell(ctx: *Ctx, d: Diag, markup: []const u8, source: ?[]const u8, names:
                 ok = false;
             },
             .missing_token => |token| {
-                try ctx.err(d, "the translation is missing {s} '{s}' that the source has", .{ tokenKind(token.kind), tokenName(token) });
+                try ctx.err(d, "the translation is missing {s} '{s}' that the source has", .{ tokenKind(token.kind), try tokenName(arena, token) });
                 ok = false;
             },
             .extra_token => |token| {
-                try ctx.err(d, "the translation has {s} '{s}' at byte {d} that the source does not have", .{ tokenKind(token.kind), tokenName(token), offset });
+                try ctx.err(d, "the translation has {s} '{s}' at byte {d} that the source does not have", .{ tokenKind(token.kind), try tokenName(arena, token), offset });
                 ok = false;
             },
             else => {},
@@ -896,8 +962,9 @@ fn tokenKind(kind: anytype) []const u8 {
     };
 }
 
-fn tokenName(token: rich.Token) []const u8 {
-    return token.name;
+/// An argument shows as it is written, `{0:P}`: a specifier that differs from the source's reads as a missing and an extra one.
+fn tokenName(arena: Allocator, token: rich.Token) Allocator.Error![]const u8 {
+    return if (token.kind == .argument) try std.fmt.allocPrint(arena, "{{{s}}}", .{token.name}) else token.name;
 }
 
 fn parseLinks(ctx: *Ctx, table: []const u8, text: []const u8, out: *std.ArrayList(loc.Builder.LinkSpec)) Allocator.Error!void {

@@ -75,6 +75,15 @@ test "parser errors report byte offsets and reasons" {
         .{ .input = "<icon=unknown/>", .offset = 0, .reason = .unknown_icon },
         .{ .input = "<fx=unknown>", .offset = 0, .reason = .unknown_fx },
         .{ .input = "x{10}", .offset = 1, .reason = .bad_argument },
+        .{ .input = "x{0:Q}", .offset = 1, .reason = .bad_specifier },
+        .{ .input = "{0:F7}", .offset = 0, .reason = .bad_specifier },
+        .{ .input = "{0:}", .offset = 0, .reason = .bad_specifier },
+        .{ .input = "{0:P", .offset = 0, .reason = .bad_specifier },
+        .{ .input = "{0:p}", .offset = 0, .reason = .bad_specifier },
+        .{ .input = "{0:O1000000000}", .offset = 0, .reason = .bad_specifier },
+        .{ .input = "{0 :P}", .offset = 0, .reason = .bad_argument },
+        .{ .input = "{0} and {0:P}", .offset = 8, .reason = .conflicting_specifier },
+        .{ .input = "{1:N} {0:P} {1:N2}", .offset = 12, .reason = .conflicting_specifier },
         .{ .input = "x\\r", .offset = 1, .reason = .bad_escape },
         .{ .input = "x\xff", .offset = 1, .reason = .invalid_utf8 },
         .{ .input = "x\xed\xa0\x80", .offset = 1, .reason = .invalid_utf8 },
@@ -135,6 +144,76 @@ test "builder uses exact caller buffers and does not interpret argument markup" 
     try t.expectEqualDeep(parsed, resolved);
     try t.expectEqualStrings("A" ++ hostile ++ "\u{fffc}B" ++ hostile, resolved.text);
     try t.expectEqual(@as(usize, 1), resolved.attrs.objects.len);
+}
+
+test "number specifiers parse into slots that span the literal text and substitute plain strings" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const markup = "<b>{0:P}</b> of {1:N2}, {2:D3}{3:O-2}{4:F0} {0:P} \\{0:P}";
+    const data = try parse(a, markup, no_args);
+    try t.expectEqualStrings("{0:P} of {1:N2}, {2:D3}{3:O-2}{4:F0} {0:P} {0:P}", data.text);
+    try t.expectEqual(@as(usize, 6), data.slots.len);
+    try t.expectEqual(rich.Slot{ .index = 0, .cp_start = 0, .cp_end = 5 }, data.slots[0]);
+    try t.expectEqual(rich.Slot{ .index = 1, .cp_start = 9, .cp_end = 15 }, data.slots[1]);
+    try t.expectEqual(rich.Slot{ .index = 3, .cp_start = 23, .cp_end = 30 }, data.slots[3]);
+    // The wire is unchanged: the same slot records, now longer than three codepoints. It round trips and substitutes.
+    const wire = try text.rich_wire.encode(data, try a.alloc(u8, try text.rich_wire.encodedSize(data)));
+    const decoded = try text.rich_wire.decode(wire, try (try text.rich_wire.capacity(wire)).alloc(a));
+    try t.expectEqualDeep(data, decoded);
+    var args = no_args;
+    args[0] = "25,5 %";
+    args[1] = "12.345,67";
+    args[2] = "007";
+    args[3] = "5";
+    args[4] = "3";
+    var capacity = try text.rich_wire.capacity(wire);
+    capacity.text = decoded.text.len + 40;
+    const done = try rich.substitute(decoded, args, try capacity.alloc(a));
+    try t.expectEqualStrings("25,5 % of 12.345,67, 00753 25,5 % {0:P}", done.text);
+    // Arguments given at parse time replace the whole slot, specifier included; unset ones keep their literal text.
+    var some = no_args;
+    some[1] = "x";
+    const partly = try parse(a, "{0:P}/{1:N}", some);
+    try t.expectEqualStrings("{0:P}/x", partly.text);
+    // A malformed slot in a template is refused by substitute.
+    var bad = decoded;
+    bad.text = "{0:Q} of {1:N2}, {2:D3}{3:O-2}{4:F0} {0:P} {0:P}";
+    try t.expectError(error.InvalidValue, rich.substitute(bad, args, try capacity.alloc(a)));
+    // Capacity counts the argument bytes of a specifier slot.
+    var sized = no_args;
+    sized[0] = "123456789";
+    try t.expect((try rich.Capacity.markup("{0:P}", sized)).text >= 9);
+}
+
+test "a translation must keep each argument's specifier" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const validate = text.rich_validate.validate;
+    try t.expectEqual(@as(usize, 0), (try validate(a, "Gain {0:P1} and {1}", "{1} und {0:P1}", names, null)).len);
+    const issues = try validate(a, "Gain {0:P1} and {1}", "Gain {0:P} and {1:N}", names, null);
+    var names_seen: [4][]const u8 = undefined;
+    var n: usize = 0;
+    for (issues) |issue| switch (issue.problem) {
+        .missing_token, .extra_token => |token| {
+            names_seen[n] = token.name;
+            n += 1;
+        },
+        else => return error.TestUnexpectedResult,
+    };
+    try t.expectEqual(@as(usize, 4), n);
+    var have: [5][]const u8 = .{ "0:P1", "1", "0:P", "1:N", "" };
+    var count: usize = 0;
+    for (names_seen) |seen| for (have[0..4]) |h| {
+        if (std.mem.eql(u8, seen, h)) count += 1;
+    };
+    try t.expectEqual(@as(usize, 4), count);
+    have[4] = "";
+    // A conflicting or malformed specifier is a markup issue on its side.
+    const bad = try validate(a, "{0:P}", "{0:P} {0}", names, null);
+    try t.expectEqual(rich.Reason.conflicting_specifier, bad[0].problem.markup);
+    try t.expectEqual(text.rich_validate.Side.translation, bad[0].side);
 }
 
 test "substitution preserves gaps at exact run and style capacity" {

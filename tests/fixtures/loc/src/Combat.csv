@@ -1,4 +1,5 @@
 Key,en,vi-VN,ja
 damage,Deal {0} damage in {1} times.,Gây {0} sát thương trong {1} lần.,{1}回で{0}のダメージを与える。
 summary,<b>{0}</b> hit {1} times for {2} (crit: {3}),{0} đã đánh {1} lần gây {2} (chí mạng: {3}),<b>{0}</b>が{1}回攻撃し、{2}のダメージ（会心：{3}）。
+bonus,Bonus {0:P} on {1:N1} gold (rank {2:D3}),Thưởng {0:P} cho {1:N1} vàng (hạng {2:D3}),{1:N1}ゴールドに{0:P}ボーナス（ランク{2:D3}）
 note,Shown after the fight,Hiển thị sau trận đánh,

@@ -270,3 +270,90 @@ test "empty catalog" {
     try t.expectEqual(@as(u32, 0), c.entryCount());
     try t.expectEqual(@as(?loc.Id, null), c.find("A.b"));
 }
+
+const de_numbers: loc.numfmt.Symbols = .{ .decimal = ",", .group = ".", .percent = "{} %" };
+
+fn numbered(a: std.mem.Allocator, locale: []const u8, numbers: loc.numfmt.Symbols) ![]u8 {
+    return Builder.build(a, .{
+        .locale = locale,
+        .source_locale = "en",
+        .numbers = numbers,
+        .tables = &.{.{ .name = "N", .entries = &.{
+            .{ .key = "gain", .markup = "Gain {0:P1} on {1:N1} gold, rank {2:D3}, next {3:O2}" },
+            .{ .key = "fix", .markup = "<b>{0:F2}</b> / {0:F2}" },
+            .{ .key = "plain", .markup = "{0}" },
+            .{ .key = "esc", .markup = "\\{0:P} and {0:Q}" },
+        } }},
+    });
+}
+
+test "format applies the specifier with the catalog's number symbols" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var buf: [128]u8 = undefined;
+    const args = [_]loc.Arg{ .{ .float = 0.255 }, .{ .float = 12345.6 }, .{ .int = 7 }, .{ .int = 7 } };
+    var en = try loc.Catalog.load(try numbered(arena.allocator(), "en", .{}));
+    try t.expectEqualStrings("Gain 25.5% on 12,345.6 gold, rank 007, next 9", try en.format(@as(loc.Id, 0), &args, &buf));
+    var de = try loc.Catalog.load(try numbered(arena.allocator(), "de-DE", de_numbers));
+    try t.expectEqualStrings("Gain 25,5 % on 12.345,6 gold, rank 007, next 9", try de.format(@as(loc.Id, 0), &args, &buf));
+    try t.expectEqualStrings("de-DE", de.locale());
+    try t.expectEqualStrings(",", de.numberSymbols().decimal);
+    var tr = try loc.Catalog.load(try numbered(arena.allocator(), "tr-TR", .{ .decimal = ",", .group = ".", .percent = "%{}" }));
+    try t.expectEqualStrings("Gain %25,5 on 12.345,6 gold, rank 007, next 9", try tr.format(@as(loc.Id, 0), &args, &buf));
+    // The same index twice, tags dropped; an int goes through F exactly.
+    try t.expectEqualStrings("2,25 / 2,25", try de.format(@as(loc.Id, 1), &.{.{ .float = 2.25 }}, &buf));
+    try t.expectEqualStrings("5,00 / 5,00", try de.format(@as(loc.Id, 1), &.{.{ .int = 5 }}, &buf));
+    // No specifier: floats stay shortest round-trip with `.` in every locale; ints as is.
+    try t.expectEqualStrings("10.5", try de.format(@as(loc.Id, 2), &.{.{ .float = 10.5 }}, &buf));
+    try t.expectEqualStrings("-3", try de.format(@as(loc.Id, 2), &.{.{ .int = -3 }}, &buf));
+    // A specifier on a string or bool leaves it as is.
+    try t.expectEqualStrings("x / x", try de.format(@as(loc.Id, 1), &.{.{ .string = "x" }}, &buf));
+    try t.expectEqualStrings("true / true", try de.format(@as(loc.Id, 1), &.{.{ .bool = true }}, &buf));
+    // An escaped brace is text, and a bad specifier is not an argument.
+    try t.expectEqualStrings("{0:P} and {0:Q}", try de.format(@as(loc.Id, 3), &.{.{ .float = 1 }}, &buf));
+    var tiny: [6]u8 = undefined;
+    try t.expectError(error.NoSpaceLeft, de.format(@as(loc.Id, 0), &args, &tiny));
+}
+
+test "textArgs gives finished strings per index" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var de = try loc.Catalog.load(try numbered(arena.allocator(), "de-DE", de_numbers));
+    var out: loc.TextArgs = undefined;
+    var buf: [64]u8 = undefined;
+    try de.textArgs(@as(loc.Id, 0), &.{ .{ .float = 0.255 }, .{ .float = 12345.6 }, .{ .int = 7 }, .{ .int = 7 } }, &out, &buf);
+    try t.expectEqualStrings("25,5 %", out[0].?);
+    try t.expectEqualStrings("12.345,6", out[1].?);
+    try t.expectEqualStrings("007", out[2].?);
+    try t.expectEqualStrings("9", out[3].?);
+    try t.expect(out[4] == null);
+    try de.textArgs(@as(loc.Id, 2), &.{.{ .float = 0.5 }}, &out, &buf);
+    try t.expectEqualStrings("0.5", out[0].?);
+    try t.expect(out[1] == null);
+    var tiny: [4]u8 = undefined;
+    try t.expectError(error.NoSpaceLeft, de.textArgs(@as(loc.Id, 0), &.{ .{ .float = 0.255 }, .{ .float = 1 } }, &out, &tiny));
+}
+
+test "the number symbols are stored in the blob; the defaults take no space" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const plain = try numbered(a, "en", .{});
+    try t.expectEqual(@as(u32, 0), loc.layout.rd32(plain, loc.layout.h.numbers_off));
+    try t.expectEqual(@as(u32, 0), loc.layout.rd32(plain, loc.layout.h.numbers_len));
+    const c = try loc.Catalog.load(plain);
+    try t.expect(c.numberSymbols().isDefault());
+    const blob = try numbered(a, "de-DE", de_numbers);
+    try t.expect(loc.layout.rd32(blob, loc.layout.h.numbers_len) != 0);
+    var loaded = try loc.Catalog.load(blob);
+    try t.expect(loaded.verify());
+    try t.expectEqualStrings("{} %", loaded.numberSymbols().percent);
+    // Equal symbols bake to equal bytes.
+    try t.expectEqualSlices(u8, blob, try numbered(a, "de-DE", de_numbers));
+    // Invalid symbols are refused by the writer, and a damaged blob by the reader.
+    try t.expectError(error.BadNumberSymbols, numbered(a, "x", .{ .percent = "%" }));
+    const damaged = try a.dupe(u8, blob);
+    const at = loc.layout.rd32(damaged, loc.layout.h.pool_off) + loc.layout.rd32(damaged, loc.layout.h.numbers_off);
+    damaged[at + 1] = 'x'; // the field separator after the decimal
+    try t.expectError(error.Corrupt, loc.Catalog.load(damaged));
+}

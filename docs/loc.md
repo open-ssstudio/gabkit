@@ -12,14 +12,14 @@ Lokate's GabKit mode writes, in one directory:
 
 | File | Content |
 |---|---|
-| `languages.json` | `{ "version": 1, "source": "en", "tables": ["UI", ...], "locales": [{ "code", "name" }, ...] }`; the first locale is the source. When `tables` is present, exactly those tables are baked and other CSVs are ignored; without it every `<Table>.csv` is baked |
+| `languages.json` | `{ "version": 1, "source": "en", "tables": ["UI", ...], "locales": [{ "code", "name", "number"? }, ...] }`; `number` is `{ "decimal", "group", "percent" }`, each optional, defaulting to `.`, `,` and `{}%` (see Number formats); the first locale is the source. When `tables` is present, exactly those tables are baked and other CSVs are ignored; without it every `<Table>.csv` is baked |
 | `<Table>.csv` | Header `Key,<code>,...` in `languages.json` order; one row per key; cells are GabKit rich text |
 | `dynamic.json` | `schemaVersion` 1: tables with entries and typed params (`int`, `float`, `bool`, `string`); the language of the templates is `sourceCode` (`"en"`) or `sourceLanguage` (`"en"` or `"English(en)"`) and must equal the `languages.json` source |
 | `<Table>.links.json` | Tooltip link targets, `{ "version": 1, "entries": [{ "source": {type, id}, "targets": [...] }] }` |
 | `styles.json` | `{ "version": 1, "styles": { "<name>": { "color": "#RRGGBB" or "#RRGGBBAA", "bold", "italic", "size": "N%" or "Nem" } } }` |
 
 Cells are GKRT ([rich text](formats/rich-text.md)): `<b> <i> <style=> <color=> <size=> <icon=/> <link=> <fx=> <nobr>`,
-`{0}` to `{9}`, and `\<`, `\{`, `\\`. Game directives such as `[[prediction:slot]]` are plain text.
+`{0}` to `{9}` (each optionally `{n:SPEC}`, see Number formats), and `\<`, `\{`, `\\`. Game directives such as `[[prediction:slot]]` are plain text.
 
 An **empty cell is a missing translation**. An intentionally empty string is `\e`; Lokate writes it only when the
 source cell itself is empty, so a translation that is empty next to a non-empty source is missing. `\e` is recognised
@@ -102,9 +102,9 @@ const line = try strings.fmt.Combat.damage(&catalog, &buf, 10.5, 3); // typed ar
     storage inside the `Catalog`; for a larger one call `setLogBuffer` with `logWords()` words. An id beyond the
     storage is not logged, and one "further missing translations ... are not reported" line says so, once;
   - an unknown `textByName` name is logged once while it is among the last 16 distinct unknown names.
-- `format` prints floats as the shortest string that round-trips, with `.` as the decimal separator, in every locale.
-  Locale-aware number formatting (`1,5` in Vietnamese) is a known limit, not done here: format the number in the game
-  and pass it as a string argument.
+- A plain `{n}` prints a float as the shortest string that round-trips, with `.` as the decimal separator, in every locale.
+  For locale-aware numbers write a specifier (`{0:F1}`, `{0:P}`, `{0:N1}`; see Number formats): `format` then uses the
+  locale's decimal and group separators and percent pattern.
 - `linkTargets(table, type, id)` returns the tooltip link targets of a source row.
 - Switching language is loading another blob. The catalogs of one bake share ids and the schema hash, which also folds in
   each entry's source-language `{n}` set, so a template that gains an argument changes the generated accessors.
@@ -139,10 +139,28 @@ first and `defer bridge.deinit()` after it. `Screen.deinit` asserts, in safe bui
 the assert is the chosen guard. In dev builds the bridge logs each rejected entry once with its first issue, and each
 `rich_key` name that is not in the catalog once. Test: `cd ui && zig build test-loc`.
 
+## Number formats
+
+An argument can carry a specifier, `{n:SPEC}`: `F<d>` fixed decimals, `P`/`P<d>` percent, `N`/`N<d>` grouped thousands,
+`D<w>` zero padding, `O<k>` offset (grammar, rounding and the rules in [rich text](formats/rich-text.md)). Examples with
+`"decimal": ",", "group": ".", "percent": "{} %"` (German): `{0:P}` on 0.255 gives `25,5 %`, `{0:N1}` on 12345.6 gives
+`12.345,6`; with the defaults `25.5%` and `12,345.6`.
+
+- `languages.json` `number` sets the locale's symbols; a missing field keeps its default; the baker reports an unknown
+  field, a non-string, an empty separator, a separator over 8 bytes, a pattern without exactly one `{}` or any control
+  character. The symbols are stored in the locale blob ([format](formats/loc.md)). Formatting is deterministic: no libc
+  locale, no platform call, no allocation.
+- The baker checks each specifier against `dynamic.json`: `F`, `P`, `N` need an `int` or `float` param, `D` and `O` an `int`
+  param; a bad or conflicting specifier, or a translation whose specifier differs from the source's, is an error.
+- `text_args.<Table>.<key>(&catalog, &args, &buf, ...)` takes the catalog and fills `args` with finished strings, one per
+  index, each formatted with its specifier and the catalog's symbols; `NodeHandle.setTextArgs` inserts them as they are.
+  (Before this it took no catalog and formatted without specifiers, so call sites add the catalog.) The pseudo locale
+  uses symbols that no real locale uses (`\u066b`, `\u02d9`, `{}\u066a`), so an unlocalized number stands out.
+
 ## Pseudo-locale
 
 `--pseudo` adds a `pseudo` locale: letters become accented Latin look-alikes, text grows by 35% (padding with `~`) and
-is wrapped in `«»`. Tags, `{n}` arguments, escapes and `[[...]]` directives are untouched. Load it in a debug build to find
+is wrapped in `«»`. Tags, `{n}` and `{n:SPEC}` arguments, escapes and `[[...]]` directives are untouched. Load it in a debug build to find
 clipped text, hard-coded strings (they stay unaccented) and layouts that cannot grow.
 
 ## Plurals and gender

@@ -3,10 +3,15 @@
 //! reads those; so do tags, escapes, `{n}` arguments and anything that is not an ASCII letter.
 
 const std = @import("std");
+const loc = @import("gk_loc");
 const Allocator = std.mem.Allocator;
 
 pub const code = "pseudo";
 pub const name = "Pseudo (accented, +35%)";
+
+/// Distinct number symbols, so a number that the game formatted by hand or a specifier that no locale handled stands
+/// out: Arabic decimal separator, a dot above for the group separator and the Arabic percent sign.
+pub const numbers: loc.numfmt.Symbols = .{ .decimal = "\u{66b}", .group = "\u{2d9}", .percent = "{}\u{66a}" };
 
 const lower = [26][]const u8{
     "\u{e5}", "\u{180}", "\u{e7}",   "\u{10f}", "\u{e9}",  "\u{192}", "\u{11f}", "\u{125}", "\u{ed}",   "\u{135}", "\u{137}",  "\u{13a}", "\u{1e41}",
@@ -55,7 +60,7 @@ pub fn transform(a: Allocator, markup: []const u8) Allocator.Error![]u8 {
                 i += n;
             },
             '{' => {
-                const n = @min(3, markup.len - i);
+                const n = if (loc.numfmt.slotAt(markup[i..])) |slot| slot.len else @min(3, markup.len - i);
                 try out.appendSlice(a, markup[i..][0..n]);
                 letters += 1;
                 i += n;
@@ -98,6 +103,10 @@ test "accents, padding, tags, arguments and directives" {
     try std.testing.expect(std.mem.indexOf(u8, tagged, "<b>") != null);
     try std.testing.expect(std.mem.indexOf(u8, tagged, "</b>") != null);
     try std.testing.expect(std.mem.indexOf(u8, tagged, "{0}") != null);
+    const spec = try transform(a, "Gain {0:P1} of {1:N2} and {2:D3}.");
+    try std.testing.expect(std.mem.indexOf(u8, spec, "{0:P1}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, spec, "{1:N2}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, spec, "{2:D3}") != null);
     try std.testing.expect(std.mem.indexOf(u8, tagged, "\\<") != null);
     try std.testing.expect(std.mem.indexOf(u8, tagged, "[[prediction:slot]]") != null);
 }

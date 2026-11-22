@@ -1,13 +1,17 @@
-//! A scanner over GKRT source text that needs no rich-text engine: tags are skipped, escapes resolved and `{n}`
-//! arguments reported. The strings were validated at bake time, so this reader is lenient and never fails.
+//! A scanner over GKRT source text that needs no rich-text engine: tags are skipped, escapes resolved and `{n}` and
+//! `{n:SPEC}` arguments reported. The strings were validated at bake time, so this reader is lenient and never fails.
 
 const std = @import("std");
+const numfmt = @import("gk_numfmt");
 
 pub const Piece = union(enum) {
     /// A run of literal bytes, borrowed from the markup.
     text: []const u8,
-    arg: u8,
+    arg: Arg,
 };
+
+/// An argument slot: its index and the specifier text after the colon (empty for `{n}`).
+pub const Arg = struct { index: u8, spec: []const u8 };
 
 pub const Scanner = struct {
     markup: []const u8,
@@ -36,10 +40,9 @@ pub const Scanner = struct {
                     return .{ .text = m[s.pos - 1 ..][0..1] };
                 },
                 '{' => {
-                    if (s.pos + 2 < m.len and std.ascii.isDigit(m[s.pos + 1]) and m[s.pos + 2] == '}') {
-                        const index = m[s.pos + 1] - '0';
-                        s.pos += 3;
-                        return .{ .arg = index };
+                    if (numfmt.slotAt(m[s.pos..])) |slot| {
+                        s.pos += slot.len;
+                        return .{ .arg = .{ .index = slot.index, .spec = slot.spec } };
                     }
                     s.pos += 1;
                     return .{ .text = m[s.pos - 1 ..][0..1] };
@@ -60,13 +63,24 @@ pub fn argMask(markup: []const u8) u16 {
     var mask: u16 = 0;
     var s: Scanner = .{ .markup = markup };
     while (s.next()) |piece| switch (piece) {
-        .arg => |index| mask |= @as(u16, 1) << @intCast(index),
+        .arg => |arg| mask |= @as(u16, 1) << @intCast(arg.index),
         .text => {},
     };
     return mask;
 }
 
-/// Markup with its tags and escapes removed; arguments stay as their `{n}` spelling. `out` needs `markup.len` bytes.
+/// The specifier text of argument `index` in the markup (empty for a plain `{n}`), or null when it is not used. A valid
+/// string has one specifier per index, so the first use answers.
+pub fn specOf(markup: []const u8, index: u8) ?[]const u8 {
+    var s: Scanner = .{ .markup = markup };
+    while (s.next()) |piece| switch (piece) {
+        .arg => |arg| if (arg.index == index) return arg.spec,
+        .text => {},
+    };
+    return null;
+}
+
+/// Markup with its tags and escapes removed; arguments stay as written (`{n}` or `{n:SPEC}`). `out` needs `markup.len` bytes.
 pub fn plain(markup: []const u8, out: []u8) []u8 {
     var n: usize = 0;
     var s: Scanner = .{ .markup = markup };
@@ -75,9 +89,16 @@ pub fn plain(markup: []const u8, out: []u8) []u8 {
             @memcpy(out[n..][0..t.len], t);
             n += t.len;
         },
-        .arg => |index| {
-            out[n..][0..3].* = .{ '{', '0' + index, '}' };
-            n += 3;
+        .arg => |arg| {
+            out[n..][0..2].* = .{ '{', '0' + arg.index };
+            n += 2;
+            if (arg.spec.len != 0) {
+                out[n] = ':';
+                @memcpy(out[n + 1 ..][0..arg.spec.len], arg.spec);
+                n += 1 + arg.spec.len;
+            }
+            out[n] = '}';
+            n += 1;
         },
     };
     return out[0..n];
@@ -91,6 +112,15 @@ test "scanner skips tags, resolves escapes and finds arguments" {
     try std.testing.expectEqualStrings("{0}", plain("\\{0}", &out));
     try std.testing.expectEqualStrings("x", plain("<icon=gem/>x", &out));
     try std.testing.expectEqualStrings("", plain("", &out));
+    try std.testing.expectEqualStrings("{0:P} and {1:O-2}, {2}", plain("<b>{0:P}</b> and {1:O-2}, {2}", &out));
+    try std.testing.expectEqual(@as(u16, 0b111), argMask("{0:P} {1:O-2} {2:D3}"));
+    try std.testing.expectEqualStrings("P", specOf("{0} {1:N2} {1:N2} {2:P}", 2).?);
+    try std.testing.expectEqualStrings("N2", specOf("{0} {1:N2}", 1).?);
+    try std.testing.expectEqualStrings("", specOf("a {0}", 0).?);
+    try std.testing.expect(specOf("\\{0:P}", 0) == null and specOf("x", 3) == null);
+    // A bad specifier is not an argument for the lenient reader: its text stays literal.
+    try std.testing.expectEqualStrings("{0:Q}", plain("{0:Q}", &out));
+    try std.testing.expectEqual(@as(u16, 0), argMask("{0:Q}"));
     // Lenient on text the baker would have rejected.
     try std.testing.expectEqualStrings("a<b", plain("a<b", &out));
 }

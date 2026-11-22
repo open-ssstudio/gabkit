@@ -18,7 +18,7 @@ test "keys are comptime enums that resolve through the catalog" {
     var en = try baked.load(en_blob);
     try t.expectEqualStrings("Play", en.text(baked.UI.play));
     try t.expectEqualStrings("Deal {0} damage in {1} times.", en.plain(en.idOf(baked.Combat.damage)));
-    try t.expectEqual(@as(u32, 14), baked.entry_count);
+    try t.expectEqual(@as(u32, 15), baked.entry_count);
     try t.expectEqualStrings("en", baked.source_locale);
 }
 
@@ -33,14 +33,39 @@ test "typed accessors format arguments" {
 }
 
 test "text args fill setTextArgs slots" {
+    var vi = try baked.load(vi_blob);
     var args: loc.TextArgs = @splat(null);
     var buf: [64]u8 = undefined;
-    try baked.text_args.Combat.summary(&args, &buf, "Mai", 3, 10.5, true);
+    try baked.text_args.Combat.summary(&vi, &args, &buf, "Mai", 3, 10.5, true);
     try t.expectEqualStrings("Mai", args[0].?);
     try t.expectEqualStrings("3", args[1].?);
     try t.expectEqualStrings("10.5", args[2].?);
     try t.expectEqualStrings("true", args[3].?);
     try t.expect(args[4] == null);
+}
+
+test "specifiers format through the typed accessors with the catalog's symbols" {
+    var buf: [128]u8 = undefined;
+    var en = try baked.load(en_blob);
+    try t.expectEqualStrings("Bonus 25.5% on 12,345.6 gold (rank 007)", try baked.fmt.Combat.bonus(&en, &buf, 0.255, 12345.6, 7));
+    var vi = try baked.load(vi_blob);
+    try t.expectEqualStrings("Th\u{1b0}\u{1edf}ng 25,5% cho 12.345,6 v\u{e0}ng (h\u{1ea1}ng 007)", try baked.fmt.Combat.bonus(&vi, &buf, 0.255, 12345.6, 7));
+    // `text_args` hands `setTextArgs` finished strings, one per index, each with its own specifier.
+    var args: loc.TextArgs = @splat(null);
+    try baked.text_args.Combat.bonus(&vi, &args, &buf, 0.255, 12345.6, 7);
+    try t.expectEqualStrings("25,5%", args[0].?);
+    try t.expectEqualStrings("12.345,6", args[1].?);
+    try t.expectEqualStrings("007", args[2].?);
+    try t.expect(args[3] == null);
+    try baked.text_args.Combat.bonus(&en, &args, &buf, -0.5, 0, -7);
+    try t.expectEqualStrings("-50%", args[0].?);
+    try t.expectEqualStrings("0.0", args[1].?);
+    try t.expectEqualStrings("-007", args[2].?);
+    // The pseudo locale's distinct symbols make a number nobody localized stand out.
+    var pseudo = try baked.load(pseudo_blob);
+    try baked.text_args.Combat.bonus(&pseudo, &args, &buf, 0.255, 12345.6, 7);
+    try t.expectEqualStrings("25\u{66b}5\u{66a}", args[0].?);
+    try t.expectEqualStrings("12\u{2d9}345\u{66b}6", args[1].?);
 }
 
 test "locale list and schema" {
@@ -79,6 +104,6 @@ test "tables and keys named like generated locals compile and resolve" {
     try t.expectEqualStrings("Cap 7", try clash.fmt.UI.loc(&vi, &buf, 7));
     try t.expectEqualStrings("Chao you", try clash.fmt.UI.buf(&vi, &buf, "you"));
     var args: loc.TextArgs = @splat(null);
-    try clash.text_args.UI.catalog(&args, &buf, 0.5);
+    try clash.text_args.UI.catalog(&vi, &args, &buf, 0.5);
     try t.expectEqual(@as(?usize, 0), clash.localeIndex("en"));
 }

@@ -548,7 +548,11 @@ fn textOptions(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
 }
 
 fn addText(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.Optimize, ui: *std.Build.Module, renderer: bool) ?*std.Build.Step {
-    const contract = b.addModule("gk_ui_text_api", .{ .root_source_file = b.path("src/text_api.zig") });
+    const gabkit = b.dependency("gabkit", .{ .target = target, .optimize = optimize });
+    const contract = b.addModule("gk_ui_text_api", .{
+        .root_source_file = b.path("src/text_api.zig"),
+        .imports = &.{.{ .name = "gk_numfmt", .module = gabkit.module("gk_numfmt") }},
+    });
     ui.addImport("gk_ui_text_api", contract);
     if (!(b.option(bool, "text", "Expose the shaped text engine") orelse b.isRoot())) return null;
     const sources = TextSources.get(b) orelse return null;

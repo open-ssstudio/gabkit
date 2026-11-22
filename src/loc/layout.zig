@@ -38,7 +38,9 @@ pub const h = struct {
     pub const pool_len = 68;
     pub const schema_hash = 72;
     pub const content_hash = 80;
-    pub const reserved = 88;
+    /// The number symbols: one pool string (`numfmt.Symbols.encode`), or 0, 0 for the defaults.
+    pub const numbers_off = 88;
+    pub const numbers_len = 92;
 };
 
 /// Entry field offsets.
