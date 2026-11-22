@@ -206,7 +206,7 @@ fn fieldVersion(comptime T: type, comptime name: []const u8) u16 {
 }
 
 fn skipNodeField(comptime name: []const u8) bool {
-    return std.mem.eql(u8, name, "instance") or std.mem.eql(u8, name, "children");
+    return std.mem.eql(u8, name, "instance") or std.mem.eql(u8, name, "children") or std.mem.eql(u8, name, "generated");
 }
 
 /// Includes only fields written by Encoder, in wire order.

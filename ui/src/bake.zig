@@ -405,6 +405,8 @@ const Baker = struct {
         var local = node.*;
         local.children = &.{};
         local.instance = null;
+        // Source only: the editor reads it from the file, the binary does not carry it.
+        local.generated = false;
         for ([_]schema.Property{ .tex, .tint, .font_file, .text }) |prop| {
             if (schema.property(node.*, prop)) |v| {
                 const normalized = try b.value(loc, asset_root, schema.nodeField(node.*, prop), prop, v);
