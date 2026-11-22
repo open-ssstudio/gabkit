@@ -59,6 +59,8 @@ const Options = struct {
     /// Edit a copy of the project in this directory (its previous contents are deleted first), so a run never touches the
     /// original. Without a project the copy is implied.
     copy_to: ?[]const u8 = null,
+    /// `project` is a copy the editor made (`main` sets it): the status bar says so at startup.
+    is_copy: bool = false,
 
     fn parse(args: []const [:0]const u8) !Options {
         var o: Options = .{};
@@ -442,6 +444,7 @@ const Editor = struct {
         e.openProject(o.startProject(), o.doc, o.palette) catch |err| {
             e.logf("cannot open {s}: {s}", .{ o.startProject(), @errorName(err) });
         };
+        if (o.is_copy) e.say("editing a copy in {s}", .{o.startProject()});
         return e;
     }
 
@@ -2746,8 +2749,8 @@ fn realDupe(a: Allocator, io: std.Io, path: []const u8) ![]u8 {
 }
 
 /// The canonical absolute path `path` names, also when it does not exist yet: it is walked component by component, the
-/// existing part resolved (symlinks, `..`) and the missing part kept as text, where a `..` takes the last missing component
-/// back off. Nothing is created.
+/// existing part resolved (symlinks, `..`) and the missing part kept as text. A `..` after a missing component is an error
+/// (`PathThroughMissingDir`), as it is for the kernel. Nothing is created.
 fn canonicalPath(a: Allocator, io: std.Io, path: []const u8) ![]u8 {
     var real: []u8 = if (std.fs.path.isAbsolute(path)) try a.dupe(u8, "/") else try realDupe(a, io, ".");
     errdefer a.free(real);
@@ -2757,12 +2760,12 @@ fn canonicalPath(a: Allocator, io: std.Io, path: []const u8) ![]u8 {
     while (parts.next()) |part| {
         if (std.mem.eql(u8, part, ".")) continue;
         if (std.mem.eql(u8, part, "..")) {
-            if (missing.pop() == null) {
-                const parent = std.fs.path.dirname(real) orelse "/";
-                const kept = try a.dupe(u8, parent);
-                a.free(real);
-                real = kept;
-            }
+            // The kernel cannot walk back out of a directory that does not exist (ENOENT), but a later `createDirPath` would
+            // make it first and then walk: the two would name different places. Refuse the path instead.
+            if (missing.items.len != 0) return error.PathThroughMissingDir;
+            const kept = try a.dupe(u8, std.fs.path.dirname(real) orelse "/");
+            a.free(real);
+            real = kept;
             continue;
         }
         if (missing.items.len == 0) {
@@ -2798,6 +2801,7 @@ fn copyExplain(err: anyerror) []const u8 {
         error.CopyDestinationNotEmpty => "the destination exists, is not empty and is not a copy made by the editor (nothing was deleted)",
         error.CopyDestinationNotDirectory => "the destination is an existing file",
         error.CopyDestinationIsLink => "the destination is a symlink",
+        error.PathThroughMissingDir => "the destination goes back out (..) of a directory that does not exist",
         error.CopyDestinationProtected => "the destination is, or contains, the working directory or the home directory",
         else => @errorName(err),
     };
@@ -2806,7 +2810,9 @@ fn copyExplain(err: anyerror) []const u8 {
 /// Copies the files of directory `from` into `to`, which then holds a marker file. A destination that does not exist is
 /// made, an empty one is reused, one holding the marker (a copy of an earlier run) is deleted and made again; anything else
 /// is refused untouched (`CopyDestinationNotEmpty`), as is the source itself, a directory inside or around it, a regular
-/// file, a symlink, and the working or home directory or any directory containing them.
+/// file, a symlink, a path through a missing directory, and the working or home directory or any directory containing them.
+/// Every file-system operation after the checks goes through the destination's canonical path and, for the delete, through
+/// a handle on its parent, so what was checked is what is changed.
 fn copyTree(a: Allocator, io: std.Io, from: []const u8, to: []const u8) !void {
     const cwd = std.Io.Dir.cwd();
     const src_real = try cwd.realPathFileAlloc(io, from, a);
@@ -2822,28 +2828,39 @@ fn copyTree(a: Allocator, io: std.Io, from: []const u8, to: []const u8) !void {
         defer if (home_real) |h| a.free(h);
         if (home_real) |h| if (withinPath(dst_real, h)) return error.CopyDestinationProtected;
     }
-    if (cwd.statFile(io, to, .{ .follow_symlinks = false })) |st| switch (st.kind) {
+    // `dst_real` is not the filesystem root here (that contains the working directory), so it has a parent and a name.
+    const parent_path = std.fs.path.dirname(dst_real) orelse return error.CopyDestinationProtected;
+    const base = std.fs.path.basename(dst_real);
+    try cwd.createDirPath(io, parent_path);
+    var parent = try cwd.openDir(io, parent_path, .{});
+    defer parent.close(io);
+    // Whether the destination is made (again): not for an empty directory, which is reused.
+    var make = false;
+    if (parent.statFile(io, base, .{ .follow_symlinks = false })) |st| switch (st.kind) {
         .sym_link => return error.CopyDestinationIsLink,
         .directory => {
-            var dir = try cwd.openDir(io, to, .{ .iterate = true });
+            var dir = try parent.openDir(io, base, .{ .iterate = true, .follow_symlinks = false });
             defer dir.close(io);
-            const ours = if (dir.access(io, copy_marker, .{})) |_| true else |_| false;
-            if (ours) {
-                try cwd.deleteTree(io, to);
-            } else {
+            if (dir.access(io, copy_marker, .{})) |_| {
+                make = true;
+            } else |_| {
                 var it = dir.iterate();
                 if (try it.next(io) != null) return error.CopyDestinationNotEmpty;
             }
         },
         else => return error.CopyDestinationNotDirectory,
     } else |err| switch (err) {
-        error.FileNotFound => {},
+        error.FileNotFound => make = true,
         else => |e| return e,
     }
-    try cwd.createDirPath(io, to);
-    const marker = try std.fs.path.join(a, &.{ to, copy_marker });
-    defer a.free(marker);
-    try cwd.writeFile(io, .{ .sub_path = marker, .data = "A copy made by the UI editor: the next copy to this directory replaces it.\n" });
+    // A copy of an earlier run goes (the handle on its parent names it).
+    if (make) {
+        try parent.deleteTree(io, base);
+        try parent.createDir(io, base, .default_dir);
+    }
+    var dst = try parent.openDir(io, base, .{ .follow_symlinks = false });
+    defer dst.close(io);
+    try dst.writeFile(io, .{ .sub_path = copy_marker, .data = "A copy made by the UI editor: the next copy to this directory replaces it.\n" });
     var src = try cwd.openDir(io, from, .{ .iterate = true });
     defer src.close(io);
     var walk = try src.walk(a);
@@ -2852,11 +2869,23 @@ fn copyTree(a: Allocator, io: std.Io, from: []const u8, to: []const u8) !void {
         if (entry.kind != .file or std.mem.eql(u8, entry.path, copy_marker)) continue;
         const bytes = try src.readFileAlloc(io, entry.path, a, .limited(16 << 20));
         defer a.free(bytes);
-        const dest = try std.fs.path.join(a, &.{ to, entry.path });
-        defer a.free(dest);
-        if (std.fs.path.dirname(dest)) |dir| try cwd.createDirPath(io, dir);
-        try cwd.writeFile(io, .{ .sub_path = dest, .data = bytes });
+        if (std.fs.path.dirname(entry.path)) |dir| try dst.createDirPath(io, dir);
+        try dst.writeFile(io, .{ .sub_path = entry.path, .data = bytes });
     }
+}
+
+/// The copy a run edits. With `keep` (the implied copy of the default project) a copy that is already there (it holds the
+/// marker) is reused, so the last session's edits survive a restart, and one is made only when missing; without it (an
+/// explicit `--copy-to`) the copy is made again. `reused` tells which.
+fn prepareCopy(a: Allocator, io: std.Io, from: []const u8, dst: []const u8, keep: bool) !struct { project: []u8, reused: bool } {
+    if (keep) {
+        const marker = try std.fs.path.join(a, &.{ dst, copy_marker });
+        defer a.free(marker);
+        if (std.Io.Dir.cwd().access(io, marker, .{})) |_| {
+            return .{ .project = try a.dupe(u8, dst), .reused = true };
+        } else |_| {}
+    }
+    return .{ .project = try copyProject(a, io, from, dst), .reused = false };
 }
 
 /// Copies the project `from` (a directory, or a `.ui.zon` file: its directory) to `to`, and returns what to open there: `to`,
@@ -3787,6 +3816,35 @@ const Check = struct {
         try cwd.createDirPath(c.io, home);
         const home_abs = try cwd.realPathFileAlloc(c.io, home, a);
         defer a.free(home_abs);
+        // A victim next to the working directory, reached through `..` after a missing component.
+        const work_victim = try std.fs.path.join(a, &.{ base, "work", "victim", "data" });
+        defer a.free(work_victim);
+        try cwd.createDirPath(c.io, work_victim);
+        const work_victim_file = try std.fs.path.join(a, &.{ work_victim, "p.txt" });
+        defer a.free(work_victim_file);
+        try cwd.writeFile(c.io, .{ .sub_path = work_victim_file, .data = "precious" });
+        const victim_abs = try cwd.realPathFileAlloc(c.io, work_victim_file, a);
+        defer a.free(victim_abs);
+        // The default copy is kept between sessions; an explicit copy is made again.
+        const dcopy = try std.fs.path.join(a, &.{ base, "dcopy" });
+        defer a.free(dcopy);
+        {
+            const first = try prepareCopy(a, c.io, proj, dcopy, true);
+            defer a.free(first.project);
+            const edited = try std.fs.path.join(a, &.{ dcopy, "P.ui.zon" });
+            defer a.free(edited);
+            try cwd.writeFile(c.io, .{ .sub_path = edited, .data = "edited" });
+            const second = try prepareCopy(a, c.io, proj, dcopy, true);
+            defer a.free(second.project);
+            const kept = try c.fileNow(edited);
+            defer a.free(kept);
+            c.expect(!first.reused and second.reused and std.mem.eql(u8, kept, "edited"), "the default copy is made once and reused: the edit survives the next open", .{});
+            const third = try prepareCopy(a, c.io, proj, dcopy, false);
+            defer a.free(third.project);
+            const fresh = try c.fileNow(edited);
+            defer a.free(fresh);
+            c.expect(!third.reused and std.mem.eql(u8, fresh, "p"), "an explicit copy replaces the marked copy", .{});
+        }
         const back = try cwd.openDir(c.io, ".", .{});
         defer back.close(c.io);
         try std.process.setCurrentPath(c.io, inner_abs);
@@ -3794,19 +3852,29 @@ const Check = struct {
         const from_inner = [_]struct { []const u8, anyerror, []const u8 }{
             .{ ".", error.CopyDestinationProtected, "the working directory" },
             .{ "..", error.CopyDestinationProtected, "its parent" },
-            .{ "nonexist/../..", error.CopyDestinationProtected, "a parent reached after a missing component" },
-            .{ "nonexist/../../..", error.CopyOverlapsSource, "a grandparent that holds the project, after a missing component" },
+            .{ "nonexist/../..", error.PathThroughMissingDir, "a parent reached after a missing component" },
+            .{ "nonexist/../../..", error.PathThroughMissingDir, "a grandparent, after a missing component" },
+            .{ "nonexist/../../victim", error.PathThroughMissingDir, "a victim reached after a missing component" },
+            .{ "a/b/../../../victim", error.PathThroughMissingDir, "a victim reached after two missing components" },
+            .{ "nonexist/../../victim/data", error.PathThroughMissingDir, "a directory inside a victim, after a missing component" },
+            .{ "../victim", error.CopyDestinationNotEmpty, "the victim by its plain path" },
             .{ "../../proj", error.CopyOverlapsSource, "the project itself" },
         };
         for (from_inner) |r| {
             const got: ?anyerror = if (copyTree(a, c.io, proj_abs, r[0])) |_| null else |err| err;
             c.expect(got != null and got.? == r[1], "a copy to {s} ({s}) is refused with {s} (got {s})", .{ r[0], r[2], @errorName(r[1]), if (got) |g| @errorName(g) else "no error" });
         }
-        const canon = try canonicalPath(a, c.io, "nonexist/../..");
-        defer a.free(canon);
-        const parent_real = try cwd.realPathFileAlloc(c.io, "..", a);
-        defer a.free(parent_real);
-        c.expect(std.mem.eql(u8, canon, parent_real), "a .. after a missing component is resolved ({s} vs {s})", .{ canon, parent_real });
+        c.expect(if (canonicalPath(a, c.io, "nonexist/../..")) |p| blk: {
+            a.free(p);
+            break :blk false;
+        } else |err| err == error.PathThroughMissingDir, "a .. after a missing component is an error, not a resolved path", .{});
+        const plain = try canonicalPath(a, c.io, "../victim/./data/../data");
+        defer a.free(plain);
+        c.expect(std.mem.eql(u8, plain, std.fs.path.dirname(victim_abs).?), "an existing path with .. resolves ({s})", .{plain});
+        c.expect(!(try c.existsIn(".", "nonexist")) and !(try c.existsIn(".", "a")), "no directory was made on the way", .{});
+        const wv_text = try c.fileNow(victim_abs);
+        defer a.free(wv_text);
+        c.expect(std.mem.eql(u8, wv_text, "precious") and !(try c.existsIn(std.fs.path.dirname(victim_abs).?, copy_marker)), "the victim is intact and carries no marker", .{});
         const keep_text = try c.fileNow(keep_abs);
         defer a.free(keep_text);
         c.expect(std.mem.eql(u8, keep_text, "mine") and try c.existsIn(".", "keep.txt"), "the working directory's files are intact", .{});
@@ -4314,11 +4382,14 @@ pub fn main(init: std.process.Init) !void {
     if (sample_missing) std.debug.print("ui-editor: no project given and {s} is not here (run from the host directory): opening nothing\n", .{default_project});
     const implied = if (opts.project == null and opts.copy_to == null and !sample_missing) try std.fs.path.join(arena, &.{ opts.scratch, default_copy }) else null;
     if (opts.copy_to orelse implied) |dst| {
-        window_opts.project = copyProject(arena, init.io, opts.startProject(), dst) catch |err| {
+        // An explicit `--copy-to` replaces a marked copy; the implied default copy is kept between sessions.
+        const made = prepareCopy(arena, init.io, opts.startProject(), dst, implied != null) catch |err| {
             std.debug.print("ui-editor: cannot copy {s} to {s}: {s}\n", .{ opts.startProject(), dst, copyExplain(err) });
             return err;
         };
-        std.debug.print("ui-editor: editing a copy of {s} in {s}\n", .{ opts.startProject(), dst });
+        window_opts.project = made.project;
+        window_opts.is_copy = true;
+        std.debug.print("ui-editor: editing {s} copy of {s} in {s}\n", .{ if (made.reused) "the earlier" else "a", opts.startProject(), dst });
     }
     const argv = try arena.allocSentinel([*c]u8, args.len, null);
     for (args, argv) |arg, *ptr| ptr.* = @constCast(arg.ptr);
