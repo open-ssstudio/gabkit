@@ -1494,19 +1494,18 @@ const Editor = struct {
         if (depth > 8) return false;
         const rt = &e.doc.runtime;
         const state = findState(rt.model, doc, sel) orelse return false;
+        // A path that does not fit the buffer cannot be compared: it counts as patched, so the edit is refused. A mounted child
+        // is reached only through its mount path at runtime, so the keyed path is the only spelling that names it.
         var kb: [512]u8 = undefined;
-        var nb: [512]u8 = undefined;
-        const keyed = e.relPath(&kb, a, s, true) orelse return false;
-        const named = e.relPath(&nb, a, s, false) orelse return false;
+        const keyed = e.relPath(&kb, a, s, true) orelse return true;
         for (state.set) |patch| {
             if (patch.prop == .state) {
                 // A selection made on a node on the way from `a` to `s`: that node's state patches `s` in turn.
                 var k = s;
                 while (true) {
                     var tb: [512]u8 = undefined;
-                    var tn: [512]u8 = undefined;
-                    const hit = if (e.relPath(&tb, a, k, true)) |kk| (if (e.relPath(&tn, a, k, false)) |nn| std.mem.eql(u8, patch.node, kk) or std.mem.eql(u8, patch.node, nn) else false) else false;
-                    if (hit and e.src.items[k].rt != none) {
+                    const at = e.relPath(&tb, a, k, true) orelse return true;
+                    if (std.mem.eql(u8, patch.node, at) and e.src.items[k].rt != none) {
                         const rk = e.src.items[k].rt;
                         for (patch.value.state) |inner| {
                             if (e.selectionPatches(k, s, rt.nodes[rk].state_doc, inner, prop, depth + 1)) return true;
@@ -1515,7 +1514,7 @@ const Editor = struct {
                     if (k == a) break;
                     k = e.src.items[k].parent;
                 }
-            } else if (patch.prop == prop and (std.mem.eql(u8, patch.node, keyed) or std.mem.eql(u8, patch.node, named))) return true;
+            } else if (patch.prop == prop and std.mem.eql(u8, patch.node, keyed)) return true;
         }
         return false;
     }
@@ -1609,9 +1608,12 @@ const Editor = struct {
         if (outcome == .failed) {
             if (e.race_hook) |hook| hook(e, path);
             // Only the text this edit wrote is taken back: a file somebody else replaced meanwhile stays as it is.
-            if (!e.fileHolds(path, src.text())) return error.ChangedOnDisk;
-            edit.writeAtomic(e.a, e.io, path, disk, &e.mtime_floor) catch |err| {
-                // The rejected text stays in the file; Undo puts the old text back.
+            const held = e.fileHolds(path, src.text());
+            if (held == .differs) return error.ChangedOnDisk;
+            // A file that cannot be read is treated like a write-back that fails: it may still hold the rejected text.
+            const back: anyerror!void = if (held == .unreadable) error.Unreadable else edit.writeAtomic(e.a, e.io, path, disk, &e.mtime_floor);
+            back catch |err| {
+                // The rejected text may stay in the file; Undo puts the old text back (it checks the file first).
                 e.logf("cannot take back the rejected edit of {s}: {s}", .{ std.fs.path.basename(path), @errorName(err) });
                 try e.history.push(path, e.doc_name, node_path, label, disk, src.text());
                 e.syncEditMenu();
@@ -1628,11 +1630,13 @@ const Editor = struct {
         return true;
     }
 
+    const Held = enum { holds, differs, unreadable };
+
     /// Whether file `path` reads as exactly `text` now.
-    fn fileHolds(e: *Editor, path: []const u8, text: []const u8) bool {
-        const now = edit.readFile(e.a, e.io, path) catch return false;
+    fn fileHolds(e: *Editor, path: []const u8, text: []const u8) Held {
+        const now = edit.readFile(e.a, e.io, path) catch return .unreadable;
         defer e.a.free(now);
-        return std.mem.eql(u8, now, text);
+        return if (std.mem.eql(u8, now, text)) .holds else .differs;
     }
 
     fn syncEditMenu(e: *Editor) void {
@@ -1677,16 +1681,18 @@ const Editor = struct {
         if (outcome == .failed) {
             const verb = if (undo) "undo" else "redo";
             if (e.race_hook) |hook| hook(e, path);
-            if (!e.fileHolds(path, to)) {
+            const held = e.fileHolds(path, to);
+            if (held == .differs) {
                 e.say("cannot {s} {s}: the bake rejects the file, and {s} changed on disk meanwhile (left as found)", .{ verb, label, std.fs.path.basename(path) });
                 return;
             }
-            edit.writeAtomic(a, e.io, path, from, &e.mtime_floor) catch |err| {
-                // The file holds the rejected text: the step counts as taken, so the opposite step restores the other one.
+            const back: anyerror!void = if (held == .unreadable) error.Unreadable else edit.writeAtomic(a, e.io, path, from, &e.mtime_floor);
+            back catch |err| {
+                // The file may hold the rejected text: the step counts as taken, so the opposite step restores the other one.
                 if (undo) e.history.applied -= 1 else e.history.applied += 1;
                 e.syncEditMenu();
                 e.logf("cannot take back the rejected {s} of {s}: {s}", .{ verb, label, @errorName(err) });
-                e.say("cannot {s} {s}: the bake rejects the file, which still holds the rejected text ({s} puts it back)", .{ verb, label, if (undo) "redo" else "undo" });
+                e.say("cannot {s} {s}: the bake rejects the file, which may still hold the rejected text ({s} puts it back)", .{ verb, label, if (undo) "redo" else "undo" });
                 return;
             };
             try e.remember(path, from);
@@ -2006,6 +2012,8 @@ const Editor = struct {
 
     /// Whether the active state of the node patches a property this grab would write.
     fn dragPatched(e: *Editor, s: u32, g: Grab) bool {
+        // A patched pivot or anchor moves the box the drag measures from.
+        if (e.statePatched(s, .pivot) or e.statePatched(s, .anchor)) return true;
         if (!g.resize) return e.statePatched(s, .x) or e.statePatched(s, .y);
         const free = e.caps.move;
         if (g.dir[0] != 0 and (e.statePatched(s, .w) or (free and e.statePatched(s, .x)))) return true;
@@ -2730,35 +2738,75 @@ fn withinPath(outer: []const u8, inner: []const u8) bool {
     return std.mem.endsWith(u8, outer, "/") or inner[outer.len] == '/';
 }
 
-/// The canonical absolute path `path` names, also when it does not exist yet: its deepest existing ancestor is resolved and
-/// the rest appended. Nothing is created.
-fn canonicalPath(a: Allocator, io: std.Io, path: []const u8) ![]u8 {
-    const cwd = std.Io.Dir.cwd();
-    var prefix: []const u8 = path;
-    // `prefix` is a leading part of `path`, or (`whole`) the working directory standing for an empty one.
-    var whole = false;
-    while (true) {
-        if (cwd.realPathFileAlloc(io, prefix, a)) |real| {
-            defer a.free(real);
-            const rest = if (whole) path else path[prefix.len..];
-            return std.fs.path.join(a, &.{ real, std.mem.trimStart(u8, rest, "/") });
-        } else |err| switch (err) {
-            error.FileNotFound => {
-                if (whole) return err;
-                if (std.fs.path.dirname(prefix)) |parent| {
-                    prefix = parent;
-                } else {
-                    prefix = ".";
-                    whole = true;
-                }
-            },
-            else => |e| return e,
-        }
-    }
+/// `realPathFileAlloc` as a plain slice (its result carries a sentinel, which a later free of a plain slice would not match).
+fn realDupe(a: Allocator, io: std.Io, path: []const u8) ![]u8 {
+    const real = try std.Io.Dir.cwd().realPathFileAlloc(io, path, a);
+    defer a.free(real);
+    return a.dupe(u8, real);
 }
 
-/// Copies the files of directory `from` into `to`. The destination is deleted first, so it ends up equal to the source; it
-/// is refused when it is the source, lies inside it, contains it (compared by real path), or is a symlink.
+/// The canonical absolute path `path` names, also when it does not exist yet: it is walked component by component, the
+/// existing part resolved (symlinks, `..`) and the missing part kept as text, where a `..` takes the last missing component
+/// back off. Nothing is created.
+fn canonicalPath(a: Allocator, io: std.Io, path: []const u8) ![]u8 {
+    var real: []u8 = if (std.fs.path.isAbsolute(path)) try a.dupe(u8, "/") else try realDupe(a, io, ".");
+    errdefer a.free(real);
+    var missing: std.ArrayList([]const u8) = .empty;
+    defer missing.deinit(a);
+    var parts = std.mem.tokenizeScalar(u8, path, '/');
+    while (parts.next()) |part| {
+        if (std.mem.eql(u8, part, ".")) continue;
+        if (std.mem.eql(u8, part, "..")) {
+            if (missing.pop() == null) {
+                const parent = std.fs.path.dirname(real) orelse "/";
+                const kept = try a.dupe(u8, parent);
+                a.free(real);
+                real = kept;
+            }
+            continue;
+        }
+        if (missing.items.len == 0) {
+            const next = try std.fs.path.join(a, &.{ real, part });
+            defer a.free(next);
+            if (realDupe(a, io, next)) |found| {
+                a.free(real);
+                real = found;
+                continue;
+            } else |err| switch (err) {
+                error.FileNotFound, error.NotDir => {},
+                else => |e| return e,
+            }
+        }
+        try missing.append(a, part);
+    }
+    const tail = try std.mem.join(a, "/", missing.items);
+    defer a.free(tail);
+    const out = try std.fs.path.join(a, &.{ real, tail });
+    a.free(real);
+    return out;
+}
+
+/// The user's home directory (set by `main`): a copy is never made over it or over a directory that holds it.
+var protected_home: ?[]const u8 = null;
+/// Marks a directory the editor made as a copy: only such a directory is ever deleted to be replaced. Not a `.ui.zon`, not an
+/// asset: the scan and the bake never see it.
+const copy_marker = ".ui-editor-copy";
+
+fn copyExplain(err: anyerror) []const u8 {
+    return switch (err) {
+        error.CopyOverlapsSource => "the destination is the project, lies inside it or contains it",
+        error.CopyDestinationNotEmpty => "the destination exists, is not empty and is not a copy made by the editor (nothing was deleted)",
+        error.CopyDestinationNotDirectory => "the destination is an existing file",
+        error.CopyDestinationIsLink => "the destination is a symlink",
+        error.CopyDestinationProtected => "the destination is, or contains, the working directory or the home directory",
+        else => @errorName(err),
+    };
+}
+
+/// Copies the files of directory `from` into `to`, which then holds a marker file. A destination that does not exist is
+/// made, an empty one is reused, one holding the marker (a copy of an earlier run) is deleted and made again; anything else
+/// is refused untouched (`CopyDestinationNotEmpty`), as is the source itself, a directory inside or around it, a regular
+/// file, a symlink, and the working or home directory or any directory containing them.
 fn copyTree(a: Allocator, io: std.Io, from: []const u8, to: []const u8) !void {
     const cwd = std.Io.Dir.cwd();
     const src_real = try cwd.realPathFileAlloc(io, from, a);
@@ -2766,20 +2814,42 @@ fn copyTree(a: Allocator, io: std.Io, from: []const u8, to: []const u8) !void {
     const dst_real = try canonicalPath(a, io, to);
     defer a.free(dst_real);
     if (withinPath(src_real, dst_real) or withinPath(dst_real, src_real)) return error.CopyOverlapsSource;
-    if (cwd.statFile(io, to, .{ .follow_symlinks = false })) |st| {
-        if (st.kind == .sym_link) return error.CopyDestinationIsLink;
+    const here = try cwd.realPathFileAlloc(io, ".", a);
+    defer a.free(here);
+    if (withinPath(dst_real, here)) return error.CopyDestinationProtected;
+    if (protected_home) |home| {
+        const home_real = cwd.realPathFileAlloc(io, home, a) catch null;
+        defer if (home_real) |h| a.free(h);
+        if (home_real) |h| if (withinPath(dst_real, h)) return error.CopyDestinationProtected;
+    }
+    if (cwd.statFile(io, to, .{ .follow_symlinks = false })) |st| switch (st.kind) {
+        .sym_link => return error.CopyDestinationIsLink,
+        .directory => {
+            var dir = try cwd.openDir(io, to, .{ .iterate = true });
+            defer dir.close(io);
+            const ours = if (dir.access(io, copy_marker, .{})) |_| true else |_| false;
+            if (ours) {
+                try cwd.deleteTree(io, to);
+            } else {
+                var it = dir.iterate();
+                if (try it.next(io) != null) return error.CopyDestinationNotEmpty;
+            }
+        },
+        else => return error.CopyDestinationNotDirectory,
     } else |err| switch (err) {
         error.FileNotFound => {},
         else => |e| return e,
     }
-    try cwd.deleteTree(io, to);
     try cwd.createDirPath(io, to);
+    const marker = try std.fs.path.join(a, &.{ to, copy_marker });
+    defer a.free(marker);
+    try cwd.writeFile(io, .{ .sub_path = marker, .data = "A copy made by the UI editor: the next copy to this directory replaces it.\n" });
     var src = try cwd.openDir(io, from, .{ .iterate = true });
     defer src.close(io);
     var walk = try src.walk(a);
     defer walk.deinit();
     while (try walk.next(io)) |entry| {
-        if (entry.kind != .file) continue;
+        if (entry.kind != .file or std.mem.eql(u8, entry.path, copy_marker)) continue;
         const bytes = try src.readFileAlloc(io, entry.path, a, .limited(16 << 20));
         defer a.free(bytes);
         const dest = try std.fs.path.join(a, &.{ to, entry.path });
@@ -3510,6 +3580,19 @@ const Check = struct {
         try c.gridType("Y", "Num1", "12");
         c.expect(ed.history.list.items.len == steps + 1, "a value the state does not patch is still edited", .{});
 
+        // A patched pivot (or anchor) changes what the drag measures from: the drag is refused too.
+        _ = try ed.selectPath("Anch");
+        try c.frame(0.1);
+        {
+            const before = try c.fileNow(stated_file);
+            defer a.free(before);
+            try c.dragBy(try c.centreEditor("Anch"), 10, 10, false);
+            const now = try c.fileNow(stated_file);
+            defer a.free(now);
+            c.expect(std.mem.eql(u8, now, before), "a drag of a node whose state patches its pivot writes nothing", .{});
+            c.expect(c.logHas("cannot move Anch: its active state patches it"), "the console says why", .{});
+        }
+
         // One axis of a resize leaves the other alone: Frac's y keeps its fraction.
         _ = try ed.selectPath("Frac");
         try c.frame(0.1);
@@ -3603,7 +3686,8 @@ const Check = struct {
         c.expect(if (edit.writeAtomic(a, c.io, gone, "x", &floor)) |_| false else |_| true, "a write that cannot land fails", .{});
     }
 
-    /// `copyTree` and `copyProject`: the destination is replaced, a `.ui.zon` file means its directory, overlaps are refused.
+    /// `copyTree` and `copyProject`: a directory the editor made is replaced, an empty one reused, anything else refused with
+    /// its contents intact; a `.ui.zon` file means its directory; overlaps, the working and home directories are refused.
     fn copyChecks(c: *Check) !void {
         const cwd = std.Io.Dir.cwd();
         const a = c.a;
@@ -3621,17 +3705,24 @@ const Check = struct {
         defer a.free(deep);
         try cwd.writeFile(c.io, .{ .sub_path = doc, .data = "a" });
         try cwd.writeFile(c.io, .{ .sub_path = deep, .data = "b" });
-        // A stale destination is replaced, not merged.
+
+        // A new destination gets the copy and the marker; copying again over that replaces it (stale files go).
         const dst = try std.fs.path.join(a, &.{ base, "dst" });
         defer a.free(dst);
-        const stale = try std.fs.path.join(a, &.{ dst, "stale.txt" });
-        defer a.free(stale);
-        try cwd.createDirPath(c.io, dst);
-        try cwd.writeFile(c.io, .{ .sub_path = stale, .data = "old" });
         const opened = try copyProject(a, c.io, src, dst);
         defer a.free(opened);
-        c.expect(std.mem.eql(u8, opened, dst) and (try c.existsIn(dst, "sub/B.ui.zon")), "a directory project is copied whole", .{});
-        c.expect(!(try c.exists(stale)), "the destination's old files are deleted", .{});
+        c.expect(std.mem.eql(u8, opened, dst) and try c.existsIn(dst, "sub/B.ui.zon") and try c.existsIn(dst, copy_marker), "a directory project is copied whole, with the marker", .{});
+        const stale = try std.fs.path.join(a, &.{ dst, "stale.txt" });
+        defer a.free(stale);
+        try cwd.writeFile(c.io, .{ .sub_path = stale, .data = "old" });
+        try copyTree(a, c.io, src, dst);
+        c.expect(!(try c.exists(stale)) and try c.existsIn(dst, "A.ui.zon") and try c.existsIn(dst, copy_marker), "a copy of an earlier run is replaced: its stale files are deleted", .{});
+        // An empty directory is reused.
+        const empty = try std.fs.path.join(a, &.{ base, "empty" });
+        defer a.free(empty);
+        try cwd.createDirPath(c.io, empty);
+        try copyTree(a, c.io, src, empty);
+        c.expect(try c.existsIn(empty, "sub/B.ui.zon"), "an empty directory is reused", .{});
         // A file project copies its directory and opens that document.
         const dst2 = try std.fs.path.join(a, &.{ base, "dst2" });
         defer a.free(dst2);
@@ -3639,16 +3730,91 @@ const Check = struct {
         defer a.free(opened2);
         const want2 = try std.fs.path.join(a, &.{ dst2, "A.ui.zon" });
         defer a.free(want2);
-        c.expect(std.mem.eql(u8, opened2, want2) and (try c.exists(opened2)) and (try c.existsIn(dst2, "sub/B.ui.zon")), "a .ui.zon project copies its directory and picks the document ({s})", .{opened2});
-        // Overlaps are refused and change nothing.
+        c.expect(std.mem.eql(u8, opened2, want2) and try c.exists(opened2) and try c.existsIn(dst2, "sub/B.ui.zon"), "a .ui.zon project copies its directory and picks the document ({s})", .{opened2});
+
+        // Refused, and nothing is deleted: the victims are byte-intact.
+        const victim = try std.fs.path.join(a, &.{ base, "victim" });
+        defer a.free(victim);
+        const victim_file = try std.fs.path.join(a, &.{ victim, "keep", "precious.txt" });
+        defer a.free(victim_file);
+        try cwd.createDirPath(c.io, std.fs.path.dirname(victim_file).?);
+        try cwd.writeFile(c.io, .{ .sub_path = victim_file, .data = "precious" });
+        const regular = try std.fs.path.join(a, &.{ base, "regular.txt" });
+        defer a.free(regular);
+        try cwd.writeFile(c.io, .{ .sub_path = regular, .data = "plain file" });
         const inner = try std.fs.path.join(a, &.{ src, "inner" });
         defer a.free(inner);
-        const refused = [_]struct { []const u8, []const u8, []const u8 }{ .{ src, src, "onto itself" }, .{ src, inner, "into itself" }, .{ src, base, "over a directory that holds it" } };
+        const refused = [_]struct { []const u8, []const u8, anyerror, []const u8 }{
+            .{ src, src, error.CopyOverlapsSource, "onto itself" },
+            .{ src, inner, error.CopyOverlapsSource, "into itself" },
+            .{ src, base, error.CopyOverlapsSource, "over a directory that holds it" },
+            .{ src, victim, error.CopyDestinationNotEmpty, "into an unrelated non-empty directory" },
+            .{ src, regular, error.CopyDestinationNotDirectory, "over a regular file" },
+        };
         for (refused) |r| {
-            const failed = if (copyTree(a, c.io, r[0], r[1])) |_| false else |err| err == error.CopyOverlapsSource;
-            c.expect(failed, "a copy {s} is refused", .{r[2]});
+            const got: ?anyerror = if (copyTree(a, c.io, r[0], r[1])) |_| null else |err| err;
+            c.expect(got != null and got.? == r[2], "a copy {s} is refused with {s} (got {s})", .{ r[3], @errorName(r[2]), if (got) |g| @errorName(g) else "no error" });
         }
-        c.expect((try c.exists(doc)) and (try c.exists(deep)) and !(try c.exists(inner)), "a refused copy leaves everything as it was", .{});
+        const victim_text = try c.fileNow(victim_file);
+        defer a.free(victim_text);
+        const regular_text = try c.fileNow(regular);
+        defer a.free(regular_text);
+        c.expect(std.mem.eql(u8, victim_text, "precious") and std.mem.eql(u8, regular_text, "plain file"), "the victims are intact", .{});
+        c.expect((try c.exists(doc)) and (try c.exists(deep)) and !(try c.exists(inner)), "a refused copy leaves the source as it was", .{});
+        c.expect(try c.existsIn(".", "build.zig"), "the working directory is intact", .{});
+
+        // From a working directory next to the project: `.`, `..` and a `..` after a missing component.
+        const proj = try std.fs.path.join(a, &.{ base, "proj" });
+        defer a.free(proj);
+        const work_inner = try std.fs.path.join(a, &.{ base, "work", "inner" });
+        defer a.free(work_inner);
+        try cwd.createDirPath(c.io, proj);
+        try cwd.createDirPath(c.io, work_inner);
+        const proj_doc = try std.fs.path.join(a, &.{ proj, "P.ui.zon" });
+        defer a.free(proj_doc);
+        const keep = try std.fs.path.join(a, &.{ work_inner, "keep.txt" });
+        defer a.free(keep);
+        try cwd.writeFile(c.io, .{ .sub_path = proj_doc, .data = "p" });
+        try cwd.writeFile(c.io, .{ .sub_path = keep, .data = "mine" });
+        const proj_abs = try cwd.realPathFileAlloc(c.io, proj, a);
+        defer a.free(proj_abs);
+        const inner_abs = try cwd.realPathFileAlloc(c.io, work_inner, a);
+        defer a.free(inner_abs);
+        const keep_abs = try std.fs.path.join(a, &.{ inner_abs, "keep.txt" });
+        defer a.free(keep_abs);
+        const home = try std.fs.path.join(a, &.{ base, "home" });
+        defer a.free(home);
+        try cwd.createDirPath(c.io, home);
+        const home_abs = try cwd.realPathFileAlloc(c.io, home, a);
+        defer a.free(home_abs);
+        const back = try cwd.openDir(c.io, ".", .{});
+        defer back.close(c.io);
+        try std.process.setCurrentPath(c.io, inner_abs);
+        defer std.process.setCurrentDir(c.io, back) catch {};
+        const from_inner = [_]struct { []const u8, anyerror, []const u8 }{
+            .{ ".", error.CopyDestinationProtected, "the working directory" },
+            .{ "..", error.CopyDestinationProtected, "its parent" },
+            .{ "nonexist/../..", error.CopyDestinationProtected, "a parent reached after a missing component" },
+            .{ "nonexist/../../..", error.CopyOverlapsSource, "a grandparent that holds the project, after a missing component" },
+            .{ "../../proj", error.CopyOverlapsSource, "the project itself" },
+        };
+        for (from_inner) |r| {
+            const got: ?anyerror = if (copyTree(a, c.io, proj_abs, r[0])) |_| null else |err| err;
+            c.expect(got != null and got.? == r[1], "a copy to {s} ({s}) is refused with {s} (got {s})", .{ r[0], r[2], @errorName(r[1]), if (got) |g| @errorName(g) else "no error" });
+        }
+        const canon = try canonicalPath(a, c.io, "nonexist/../..");
+        defer a.free(canon);
+        const parent_real = try cwd.realPathFileAlloc(c.io, "..", a);
+        defer a.free(parent_real);
+        c.expect(std.mem.eql(u8, canon, parent_real), "a .. after a missing component is resolved ({s} vs {s})", .{ canon, parent_real });
+        const keep_text = try c.fileNow(keep_abs);
+        defer a.free(keep_text);
+        c.expect(std.mem.eql(u8, keep_text, "mine") and try c.existsIn(".", "keep.txt"), "the working directory's files are intact", .{});
+        // The home directory, and a directory that holds it, are never a destination.
+        protected_home = home_abs;
+        defer protected_home = null;
+        const home_refused = if (copyTree(a, c.io, proj_abs, home_abs)) |_| false else |err| err == error.CopyDestinationProtected;
+        c.expect(home_refused, "the home directory is refused (even when it is empty)", .{});
     }
 
     fn exists(c: *Check, path: []const u8) !bool {
@@ -3807,8 +3973,9 @@ const sample_stated =
     \\    .{ .name = "Wide", .anchor = .stretch, .size = .{ .w = 20, .h = 20 } },
     \\    .{ .name = "Pad", .size = .{ .w = 40, .h = 40 }, .offset = .{ 10, 10 }, .sprite = .{ .tex = "white.png", .tint = "#7CE0A3" } },
     \\    .{ .name = "Frac", .size = .{ .w = 40, .h = 40 }, .offset = .{ 300, 20.25 }, .sprite = .{ .tex = "white.png", .tint = "#E8A33D" } },
+    \\    .{ .name = "Anch", .size = .{ .w = 30, .h = 30 }, .offset = .{ 400, 200 }, .sprite = .{ .tex = "white.png", .tint = "#D9534F" } },
     \\} },
-    \\  .states = .{ .none = .{ .on = .{ .{ "Pad", .x, 150 } } } } }
+    \\  .states = .{ .none = .{ .on = .{ .{ "Pad", .x, 150 }, .{ "Anch", .pivot, .{ 0.5, 0.5 } } } } } }
     ;
 
 var race_payload: []const u8 = "";
@@ -4140,10 +4307,17 @@ pub fn main(init: std.process.Init) !void {
     if (opts.shot) |path| return runShot(init, opts, path);
     window_io = init.io;
     window_opts = opts;
-    // Without a project the tracked sample is edited through a copy, so a stray drag never rewrites repository files.
-    const implied = if (opts.project == null and opts.copy_to == null) try std.fs.path.join(arena, &.{ opts.scratch, default_copy }) else null;
+    protected_home = init.environ_map.get("HOME");
+    // Without a project the tracked sample is edited through a copy, so a stray drag never rewrites repository files. Started
+    // from another directory it is not there: nothing is opened (the editor logs it).
+    const sample_missing = opts.project == null and (if (std.Io.Dir.cwd().access(init.io, default_project, .{})) |_| false else |err| err == error.FileNotFound);
+    if (sample_missing) std.debug.print("ui-editor: no project given and {s} is not here (run from the host directory): opening nothing\n", .{default_project});
+    const implied = if (opts.project == null and opts.copy_to == null and !sample_missing) try std.fs.path.join(arena, &.{ opts.scratch, default_copy }) else null;
     if (opts.copy_to orelse implied) |dst| {
-        window_opts.project = try copyProject(arena, init.io, opts.startProject(), dst);
+        window_opts.project = copyProject(arena, init.io, opts.startProject(), dst) catch |err| {
+            std.debug.print("ui-editor: cannot copy {s} to {s}: {s}\n", .{ opts.startProject(), dst, copyExplain(err) });
+            return err;
+        };
         std.debug.print("ui-editor: editing a copy of {s} in {s}\n", .{ opts.startProject(), dst });
     }
     const argv = try arena.allocSentinel([*c]u8, args.len, null);

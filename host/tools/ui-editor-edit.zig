@@ -178,7 +178,7 @@ pub fn explain(err: anyerror) []const u8 {
         error.BakeRejected => "the bake rejects the new value",
         error.NoDocumentFile => "no file holds this document",
         error.ChangedOnDisk => "the bake rejects the value, and the file changed on disk meanwhile: left as found",
-        error.WriteBackFailed => "the bake rejects the value and the old text could not be written back: the file still holds the rejected text (Undo puts it back)",
+        error.WriteBackFailed => "the bake rejects the value and the old text could not be written back: the file may still hold the rejected text (Undo puts it back)",
         else => @errorName(err),
     };
 }
