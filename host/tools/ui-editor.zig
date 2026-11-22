@@ -297,6 +297,7 @@ const Preview = struct {
 /// One property change of an edit: set it, or clear it (null).
 const Op = struct { prop: schema.Property, value: ?schema.Value };
 
+const scrub_lock_why = "The runtime shows an in-between pose while a scrub is active, so nothing is written from it. Press Stop to edit.";
 const generated_why = "a spec generated it: change the spec and generate again";
 
 // ── states (U6b) ─────────────────────────────────────────────────────────────────────────────
@@ -1368,8 +1369,8 @@ const Editor = struct {
 
     /// An editable row bound to the schema property `prop`: its edits are written to the source.
     fn addBound(e: *Editor, p: kit.props.Prop, prop: schema.Property) !void {
-        // A node a spec generated is read-only.
-        if (e.props_ro) return e.addProp(p);
+        // A node a spec generated is read-only; so is every row while a scrub is parked (see `scrubLocked`).
+        if (e.props_ro or e.scrub.active) return e.addProp(p);
         var q = p;
         if (e.recPatched(prop)) {
             q.overridden = true;
@@ -1499,6 +1500,10 @@ const Editor = struct {
         defer {
             e.props_ro = false;
             e.props_inherits = false;
+        }
+        if (e.scrub.active) {
+            try e.section("Scrubbing");
+            try e.addProp(.{ .name = "Read-only", .kind = .string, .value = .{ .string = "Stop the scrub to edit" }, .desc = scrub_lock_why });
         }
         if (e.props_ro) {
             try e.section("Generated");
@@ -1764,6 +1769,7 @@ const Editor = struct {
     /// `statePatched`, leaving out the selections of category `skip` (the one being recorded into).
     fn statePatchedExcept(e: *Editor, s: u32, prop: schema.Property, skip: ?[]const u8) bool {
         const rt = &e.doc.runtime;
+        const edited: ?u32 = e.docIndex(e.doc_name);
         // A previewed state (U6b) is selected on the root: it patches like an authored selection there.
         for (e.pv.items) |p| {
             if (skip) |k| if (std.mem.eql(u8, k, p.cat)) continue;
@@ -1773,7 +1779,9 @@ const Editor = struct {
         while (true) {
             const ra = e.src.items[a].rt;
             if (ra != none) for (rt.nodes[ra].p.state) |sel| {
-                if (skip) |k| if (std.mem.eql(u8, k, sel.category)) continue;
+                // Only the edited document's own category is the one being recorded into: a nested component's category
+                // of the same name belongs to that component and still patches.
+                if (skip) |k| if (std.mem.eql(u8, k, sel.category) and rt.nodes[ra].state_doc == edited) continue;
                 if (e.selectionPatches(a, s, rt.nodes[ra].state_doc, sel, prop, 0)) return true;
             };
             if (a == 0) return false;
@@ -2180,6 +2188,7 @@ const Editor = struct {
         e.scrub = .{ .active = true, .t = 0, .span = span };
         e.doc.seekTransitions(0);
         try e.putScrubTime();
+        try e.rebuildProps();
         return true;
     }
 
@@ -2197,7 +2206,7 @@ const Editor = struct {
         try e.rebuildProps();
     }
 
-    /// `scrubEnd` without the inspector rebuild: an edit starts from the end pose, never from a parked one.
+    /// `scrubEnd` without the inspector rebuild.
     fn scrubFinish(e: *Editor) !void {
         if (!e.scrub.active) return;
         e.doc.finishTransitions(null);
@@ -2893,8 +2902,9 @@ const Editor = struct {
     fn commitChange(e: *Editor, s: u32, change: Change, label: []const u8) !bool {
         errdefer e.endPreview(true);
         if (!e.doc_live or e.reload == null) return error.NoDocumentFile;
-        // An edit of properties starts from the end pose, never from a parked scrub's in-between one.
-        if (change == .props) try e.scrubFinish();
+        // An edit of properties starts from the end pose, never from a parked scrub's in-between one (the inspector refuses
+        // its own edits while a scrub is active, so the rebuild cannot cut one short).
+        if (change == .props) try e.scrubEnd();
         if (change == .props) if (e.recTarget()) |t| if (t.stale) {
             var qb: [256]u8 = undefined;
             e.say("cannot record: {s} no longer exists (an undo, a redo or a reload removed it); pick a state again or turn recording off", .{qual(&qb, t.cat, t.name)});
@@ -3152,7 +3162,20 @@ const Editor = struct {
     // ── the grid's events ──
 
     /// A live value (a scrub, a check, a choice): shown on the canvas only.
+    /// While a scrub is active the runtime shows an in-between pose, which no row or drag may write: a number field scrubs from
+    /// the value its row held when pressed, so the rows are read-only for the whole session (also a paused Play). A write that
+    /// still arrives (a stale row) is refused and the rows are rebuilt from the data.
+    fn scrubLocked(e: *Editor, say_it: bool) !bool {
+        if (!e.scrub.active) return false;
+        if (say_it) {
+            e.say("{s}", .{scrub_lock_why});
+            try e.rebuildProps();
+        }
+        return true;
+    }
+
     fn onPropValue(e: *Editor, ev: kit.controls.Event, commit_it: bool) !void {
+        if (try e.scrubLocked(commit_it)) return;
         if (ev.index >= e.binds.items.len) return;
         const bind = e.binds.items[ev.index] orelse return;
         const s = e.sel orelse return;
@@ -3180,6 +3203,7 @@ const Editor = struct {
 
     /// The reset button of row `index`: the property is removed from the source.
     fn onReset(e: *Editor, index: u32) !void {
+        if (try e.scrubLocked(true)) return;
         const s = e.sel orelse return;
         if (index >= e.binds.items.len) return;
         const bind = e.binds.items[index] orelse return;
@@ -3198,6 +3222,7 @@ const Editor = struct {
 
     /// Opens the text editor over the value of row `index` (a string, a colour, one field of a number row).
     fn beginPropEdit(e: *Editor, grid: Id, index: u32, field: u32) !void {
+        if (grid == e.ids.grid and try e.scrubLocked(true)) return;
         const list = if (grid == e.ids.tgrid) e.t_props.items else e.props.items;
         if (index >= list.len or e.editing != null or e.renaming != null or e.st_renaming != null) return;
         const p = &list[index];
@@ -3357,11 +3382,15 @@ const Editor = struct {
         if (e.drag != null or !e.doc_live or e.editing != null or e.modalOpen()) return false;
         const over = (try e.screen.hitTest(x, y, null)) orelse return false;
         if (over != e.ids.hit) return false;
-        const g = (try e.grabAt(x, y)) orelse return false;
         const rt_i = e.src.items[s].rt;
         if (rt_i == none) return false;
-        // A parked scrub shows an in-between pose: the drag starts from the end of the transition.
-        try e.scrubEnd();
+        // A parked scrub shows an in-between pose: a press on the stage with a selection ends it first, so the handle or body
+        // hit is judged on the final rectangle and the drag starts from the end of the transition.
+        if (e.scrub.active and e.sel_box.shown) {
+            try e.scrubEnd();
+            try e.syncOverlay(false);
+        }
+        const g = (try e.grabAt(x, y)) orelse return false;
         const np = e.doc.runtime.nodes[rt_i].p;
         const w0: f32 = switch (np.size.w) {
             .px => |v| v,
@@ -3600,6 +3629,8 @@ const Editor = struct {
 
     /// Drains `Controls` and the path field. Run it after every input.
     fn handleEvents(e: *Editor) !void {
+        // An error in onEvent must not leave the next tree selection silent.
+        defer e.st_quiet = false;
         while (true) {
             if (e.controls.poll()) |ev| {
                 e.events += 1;
@@ -3609,7 +3640,6 @@ const Editor = struct {
             if (try e.pollInput()) continue;
             break;
         }
-        e.st_quiet = false;
         try e.fillRows();
     }
 
@@ -4400,6 +4430,12 @@ const Check = struct {
 
     fn rect(c: *Check, id: Id) !ui.draw.Rect {
         return (try c.ed.screen.read(id)).rect;
+    }
+
+    /// The editor pixel at the middle of X's number field in the inspector grid, scrolled into view.
+    fn xFieldAt(c: *Check) ![2]f32 {
+        const r = try c.rect(try c.rowPart(try c.propRow("X"), "Num1"));
+        return ui.layout.canvasToDevice(&c.ed.screen.runtime, .{ r.x + r.w / 2, r.y + r.h / 2 });
     }
 
     fn logHas(c: *Check, needle: []const u8) bool {
@@ -6277,12 +6313,14 @@ const Check = struct {
                 try c.clickId(ed.ids.st_rec);
                 try c.frame(0.05);
             }
+            // A press is judged on the final rectangle (the press ends the scrub first): the centre of Box as it ends up.
+            const press = try c.centreEditor("Box");
             try ed.controls.setValue(ed.ids.st_slider, 0.5);
             try ed.handleEvents();
             try c.frame(0.016);
             const parked = c.boxX("Box");
             c.expect(ed.scrub.active and parked > 10.5 and parked < 49.5, "the scrub is parked between the poses (x {d})", .{parked});
-            try c.dragBy(try c.centreEditor("Box"), 12, 0, false);
+            try c.dragBy(press, 12, 0, false);
             const written = try c.fileNow(file);
             defer a.free(written);
             if (recording) {
@@ -6294,16 +6332,66 @@ const Check = struct {
             try c.frame(0.05);
             c.expectFile(file, t0, "undo of the drag in a parked scrub");
         }
-        // An inspector edit in a parked scrub is written whole too (the preview keeps no stale tween).
+        // The inspector is read-only while a scrub is active: a number field scrubs from the value its row held at the press,
+        // which would be the parked pose. A drag of X on the grid writes nothing; Stop makes the rows editable, and the same
+        // drag then lands where one on a scrub-free grid does.
+        try c.tab(0);
+        // Without a scrub: the reference value of the same drag.
+        try c.dragBy(try c.xFieldAt(), 40, 0, false);
+        const t_ref = try c.fileNow(file);
+        defer a.free(t_ref);
+        const ref_x = offsetX(t_ref) orelse return c.expect(false, "the grid drag of X wrote an offset", .{});
+        c.expect(ref_x > 10, "a drag of X on the grid moves it (x {d})", .{ref_x});
+        try ed.stepHistory(true);
+        try c.frame(0.05);
+        c.expectFile(file, t0, "undo of the grid drag");
+        // The same drag in a parked scrub (the slider moved, as the repro does): refused, nothing written.
         try ed.controls.setValue(ed.ids.st_slider, 0.5);
         try ed.handleEvents();
         try c.frame(0.016);
+        // The slider's release, as a real one raises it: the inspector is rebuilt from the parked pose.
+        try ed.onEvent(.{ .kind = .value_committed, .node = ed.ids.st_slider, .value = 0.5 });
+        try c.frame(0.016);
+        c.expect(ed.scrub.active and c.boxX("Box") > 10.5 and c.boxX("Box") < 49.5, "the scrub is parked (x {d})", .{c.boxX("Box")});
+        const xi2 = try c.propRow("X");
+        c.expect(ed.props.items[xi2].read_only and ed.binds.items[xi2] == null, "the X row is read-only in a scrub", .{});
+        c.expect(c.hasSection("Scrubbing") and (try c.propRow("Read-only")) < ed.props.items.len, "the grid says to stop the scrub", .{});
+        const hist_s = c.historyCount();
+        try c.dragBy(try c.xFieldAt(), 40, 0, false);
+        c.expectFile(file, t0, "a grid drag in a parked scrub writes nothing");
+        try c.clickId(try c.rowPart(try c.propRow("Y"), "Num1"));
+        c.expect(ed.editing == null, "a click on a number field opens no editor in a scrub", .{});
+        // A write that still arrives (a stale row) is refused, and the scrub stays.
+        const ghost: kit.controls.Event = .{ .kind = .prop_committed, .node = ed.ids.grid, .index = xi2, .prop = .{ .float = 99 } };
+        try ed.onEvent(ghost);
+        try ed.onEvent(.{ .kind = .reset, .node = ed.ids.grid, .index = xi2 });
+        c.expectFile(file, t0, "a committed value in a scrub writes nothing");
+        c.expect(ed.scrub.active and c.historyCount() == hist_s and c.logHas("Press Stop to edit"), "and says to press Stop", .{});
+        // Stop: editable again, and the drag lands exactly where the scrub-free one did.
+        try c.tab(1);
+        try c.clickId(ed.ids.st_stop);
         try c.tab(0);
+        try c.frame(0.05);
+        c.expect(!ed.scrub.active and !ed.props.items[try c.propRow("X")].read_only and !c.hasSection("Scrubbing"), "Stop makes the rows editable", .{});
+        try c.dragBy(try c.xFieldAt(), 40, 0, false);
+        const t_stop = try c.fileNow(file);
+        defer a.free(t_stop);
+        c.expect(offsetX(t_stop) == ref_x, "after Stop the drag writes {d} like the scrub-free one (got {?d})", .{ ref_x, offsetX(t_stop) });
+        try ed.stepHistory(true);
+        try c.frame(0.05);
+        c.expectFile(file, t0, "undo of the drag after Stop");
+        // A typed value after a scrub, through Stop, is written whole.
+        try ed.controls.setValue(ed.ids.st_slider, 0.5);
+        try ed.handleEvents();
+        try c.frame(0.016);
+        try c.tab(1);
+        try c.clickId(ed.ids.st_stop);
+        try c.tab(0);
+        try c.frame(0.05);
         try c.gridType("Y", "Num1", "40");
-        c.expect(!ed.scrub.active, "an edit ends the parked scrub", .{});
         const t_y = try c.fileNow(file);
         defer a.free(t_y);
-        c.expect(has(t_y, ".offset = .{ 10, 40 }"), "and writes only what was typed", .{});
+        c.expect(has(t_y, ".offset = .{ 10, 40 }"), "a typed Y after Stop writes only what was typed", .{});
         try ed.stepHistory(true);
         try c.frame(0.05);
         c.expectFile(file, t0, "undo of the inspector edit");
@@ -6504,6 +6592,16 @@ const sample_struct_loop =
 
 /// The states check's project: a screen with two categories, patches and transitions, a selection that names a state, and a
 /// generated node.
+/// The x of Box's `.offset` in the sample's text.
+fn offsetX(text: []const u8) ?f32 {
+    const at = std.mem.indexOf(u8, text, ".name = \"Box\"") orelse return null;
+    const key = ".offset = .{ ";
+    const from = std.mem.indexOfPos(u8, text, at, key) orelse return null;
+    const rest = text[from + key.len ..];
+    const end = std.mem.indexOfScalar(u8, rest, ',') orelse return null;
+    return std.fmt.parseFloat(f32, rest[0..end]) catch null;
+}
+
 const sample_states =
     \\// A sample for the states check.
     \\.{

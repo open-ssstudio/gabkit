@@ -122,7 +122,7 @@ selected.
   on, inspector edits, drags and resizes write that state's patch, and the status bar says `recording into cat.state`; with
   it off they edit the base. A state that an undo or reload removed stays the target, marked gone, and refuses edits until
   another state is picked. The slider scrubs the transition from the previous state to the previewed one; Play and Stop
-  drive it. The selection and the scrub are editor-only. Refusals (a state a selection names, a generated node) are
+  drive it; while a scrub is active the inspector is read-only (Stop makes it editable) and a canvas press ends it. The selection and the scrub are editor-only. Refusals (a state a selection names, a generated node) are
   console messages. No new agent commands: `smoke.zon` drives the tab with taps.
 - **`--copy-to DIR`** edits a copy. Every copy holds a `.ui-editor-copy` marker; an existing DIR is replaced only when it
   holds that marker, an empty directory is reused, and anything else is refused (`CopyDestinationNotEmpty`), as are a

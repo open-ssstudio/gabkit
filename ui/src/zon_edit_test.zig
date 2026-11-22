@@ -1726,8 +1726,8 @@ test "a patch addresses a mounted child by its mount/name key, and an escaped pr
     try src.setPatch("none", "on", "I/Right/Icon", .alpha, .{ .byte = 9 });
     try src.setPatch("none", "on", "I/Slot/Inner/Deep", .alpha, .{ .byte = 8 });
     try src.setPatch("none", "on", "I/Left/Icon", .alpha, .{ .byte = 7 });
-    // The plain name of a mounted child that is not shared works; a shared one does not.
-    try src.setPatch("none", "on", "I/Deep", .visible, .{ .boolean = false });
+    // A mounted child is reached only through its mount path, as the baker resolves it: never by its plain name.
+    try testing.expectError(error.NodeNotFound, src.setPatch("none", "on", "I/Deep", .visible, .{ .boolean = false }));
     try testing.expectError(error.NodeNotFound, src.setPatch("none", "on", "I/Icon", .alpha, .{ .byte = 1 }));
     try testing.expectError(error.NodeNotFound, src.setPatch("none", "on", "I/Nope/Icon", .alpha, .{ .byte = 1 }));
     // The escaped `.@"alpha"` is found: replaced in place, not duplicated, and removed.
@@ -1749,4 +1749,16 @@ test "an instance's own state selection does not name this document's states" {
     try src.renameCategory("look", "view");
     try testing.expect(std.mem.indexOf(u8, src.text(), ".view = .{") != null);
     try testing.expect(std.mem.indexOf(u8, src.text(), ".state = .{ .look = \"on\" }") != null);
+}
+
+test "a root instance's own state selection names this document's states" {
+    const text = ".{ .kind = .screen, .name = \"S\", .root = .{ .name = \"Root\", .instance = \"C\", .state = .{ .own = \"a\" } },\n" ++
+        ".states = .{ .own = .{ .a = .{}, .b = .{} } } }\n";
+    var src = try Source.init(gpa, text);
+    defer src.deinit();
+    try testing.expectError(error.Referenced, src.renameState("own", "a", "c"));
+    try testing.expectError(error.Referenced, src.deleteState("own", "a"));
+    try testing.expectError(error.Referenced, src.renameCategory("own", "mine"));
+    // The state nothing selects stays editable.
+    try src.renameState("own", "b", "c");
 }

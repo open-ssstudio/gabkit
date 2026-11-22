@@ -923,8 +923,11 @@ Features, in the order they ship:
      state is picked, and a redo that restores the state revives the preview. Renaming a previewed state keeps its place
      among the previewed ones. A drag also respects the other categories: an active state of a category other than the
      recorded one that patches the grabbed axis refuses it. Reset while recording removes only the state's patch and says
-     so on a property it does not patch. A parked scrub is ended (the transitions finished) before any property edit or
-     drag, so an edit never starts from an in-between pose.
+     so on a property it does not patch. While a scrub is active (also a paused Play) the
+     inspector is read-only and says "Stop the scrub to edit", because a number field scrubs from the value its row held at the
+     press, which would be the parked pose; a stale write is refused. A press on the canvas ends the scrub first, so the handle
+     or body hit is judged on the final rectangle, and Stop makes the rows editable. An edit never starts from an in-between pose.
+     A drag also skips only the recorded document's own category of that name, not a nested component's.
      The inspector marks patched properties and Reset removes the patch. With the switch off, base edits behave as before
      and a property the previewed or active state patches is still refused with a message naming the state.
    - *Scrub:* a slider from the category's previously previewed state (else the authored default) to the previewed one,

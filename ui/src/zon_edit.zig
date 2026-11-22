@@ -742,9 +742,10 @@ pub const Source = struct {
         return s.get(c, state) orelse error.StateNotFound;
     }
 
-    /// The node a patch path addresses in this file (the root for ""), if the file declares it. Each segment is a child's
-    /// baked key, `mount/name` for a mounted child: the longest key that matches wins (as the baker resolves them), then a
-    /// plain name nobody else shares.
+    /// The node a patch path addresses in this file (the root for ""), if the file declares it. Each step follows the baker's
+    /// `childAt`: the prefixes of the rest, shortest first, that are some child's baked key (`mount/name` for a mounted child,
+    /// else its name); the child with the lowest index wins, and the walk continues below it without backtracking. A mounted
+    /// child is reached only through its mount path, never by its plain name.
     fn patchTarget(s: *const Source, path: []const u8) Error!?NodeRef {
         const root = s.rootNode() orelse return null;
         var ordinal: u32 = 0;
@@ -757,26 +758,19 @@ pub const Source = struct {
         ordinal.* += 1;
         var b: [2]Index = undefined;
         const kids = s.children(node, &b);
-        var end = rest.len;
+        var best: ?struct { kid: usize, end: usize } = null;
+        var end = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
         while (true) {
             const prefix = rest[0..end];
-            var hit: ?usize = null;
             for (kids, 0..) |c, i| if (s.keyMatches(c, prefix)) {
-                if (hit != null) return null;
-                hit = i;
+                if (best == null or i < best.?.kid) best = .{ .kid = i, .end = end };
+                break;
             };
-            if (hit) |h| return s.descendKid(kids, h, if (end == rest.len) "" else rest[end + 1 ..], ordinal);
-            end = std.mem.lastIndexOfScalar(u8, rest[0..end], '/') orelse break;
+            if (end == rest.len) break;
+            end = std.mem.indexOfScalarPos(u8, rest, end + 1, '/') orelse rest.len;
         }
-        // A mounted child by its plain name, while no other child has it.
-        const first = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
-        var hit: ?usize = null;
-        for (kids, 0..) |c, i| if (s.nameIs(c, rest[0..first])) {
-            if (hit != null) return null;
-            hit = i;
-        };
-        const h = hit orelse return null;
-        return s.descendKid(kids, h, if (first == rest.len) "" else rest[first + 1 ..], ordinal);
+        const hit = best orelse return null;
+        return s.descendKid(kids, hit.kid, if (hit.end == rest.len) "" else rest[hit.end + 1 ..], ordinal);
     }
 
     fn descendKid(s: *const Source, kids: []const Index, h: usize, rest: []const u8, ordinal: *u32) ?u32 {
@@ -830,13 +824,14 @@ pub const Source = struct {
         return false;
     }
 
-    fn nodeSelects(n: *const schema.Node, key: []const u8, state: ?[]const u8) bool {
-        // An instance's own `.state` and `.state` overrides name the component's categories, not this document's.
-        if (n.instance == null) {
+    /// `root`: the document's own root. A non-root instance's `.state` and `.state` overrides name the component's categories,
+    /// not this document's; the root's own selection is this document's even when the root is an instance.
+    fn nodeSelects(n: *const schema.Node, key: []const u8, state: ?[]const u8, root: bool) bool {
+        if (n.instance == null or root) {
             if (hitsSelection(n.state, key, state)) return true;
             for (n.overrides) |p| if (p.prop == .state and hitsSelection(p.value.state, key, state)) return true;
         }
-        for (n.children) |*c| if (nodeSelects(c, key, state)) return true;
+        for (n.children) |*c| if (nodeSelects(c, key, state, false)) return true;
         return false;
     }
 
@@ -855,7 +850,7 @@ pub const Source = struct {
         for (doc.states) |c| for (c.states) |st| for (st.set) |p| {
             if (p.prop == .state and hitsSelection(p.value.state, key, state)) return true;
         };
-        return nodeSelects(&doc.root, key, state);
+        return nodeSelects(&doc.root, key, state, true);
     }
 
     /// The key token of a field, given its value, replaced by `name`.
