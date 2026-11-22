@@ -137,7 +137,7 @@ and would free what it uses. Detach a screen (or `bridge.deinit()`) before `scre
 first and `defer bridge.deinit()` after it. `Screen.deinit` asserts, in safe builds, that the screen is no longer attached
 (`Screen.localizer`); an owner hook that auto-detaches would need a back-pointer and a callback in every screen, so
 the assert is the chosen guard. In dev builds the bridge logs each rejected entry once with its first issue, and each
-`rich_key` name that is not in the catalog once. Test: `cd ui && zig build test-loc`.
+`rich_key` name that is not in the catalog once. Text set with `setTextArgs` is not re-formatted by `switchTo`: see Number formats. Test: `cd ui && zig build test-loc`.
 
 ## Number formats
 
@@ -156,6 +156,15 @@ An argument can carry a specifier, `{n:SPEC}`: `F<d>` fixed decimals, `P`/`P<d>`
   index, each formatted with its specifier and the catalog's symbols; `NodeHandle.setTextArgs` inserts them as they are.
   (Before this it took no catalog and formatted without specifiers, so call sites add the catalog.) The pseudo locale
   uses symbols that no real locale uses (`\u066b`, `\u02d9`, `{}\u066a`), so an unlocalized number stands out.
+- The number symbols reject digits, control characters (C0, DEL and C1, U+0080..U+009F) and a `decimal` equal to `group`,
+  so a partial `"number": { "decimal": "," }` fails because the default group is also `,`; give both fields.
+- A specifier makes the blob need a reader from this version on (header flag, [format](formats/loc.md)); an older reader
+  refuses it rather than showing a raw `{0:P}`.
+- The finished strings stay on the node. After `bridge.switchTo` (or any language change) call the generated `text_args`
+  again, with the new catalog, for every node that has arguments, then `setTextArgs`; until then those nodes show the old
+  language's numbers. There is no hook for it.
+- `textArgs` takes at most ten arguments and returns `error.MissingArgument` for more.
+- `dynamic.json` `params[].source` (the data an argument comes from) is metadata for the editor and the game; the baker ignores it.
 
 ## Pseudo-locale
 

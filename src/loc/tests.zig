@@ -357,3 +357,45 @@ test "the number symbols are stored in the blob; the defaults take no space" {
     damaged[at + 1] = 'x'; // the field separator after the decimal
     try t.expectError(error.Corrupt, loc.Catalog.load(damaged));
 }
+
+test "the numbers header flag marks blobs an older reader cannot show correctly" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const flag = loc.layout.HeaderFlags.numbers;
+    const flags = struct {
+        fn of(blob: []const u8) u16 {
+            return loc.layout.rd16(blob, loc.layout.h.flags);
+        }
+    }.of;
+    const plain_entries: []const loc.Builder.EntrySpec = &.{.{ .key = "a", .markup = "Gain {0} <b>{1}</b>" }};
+    const no_specs = try Builder.build(a, .{ .locale = "en", .source_locale = "en", .tables = &.{.{ .name = "N", .entries = plain_entries }} });
+    try t.expectEqual(@as(u16, 0), flags(no_specs) & flag);
+    // Non-default symbols alone set it, and so does a specifier alone, and a missing entry's fallback text counts.
+    const symbols_only = try Builder.build(a, .{ .locale = "de", .source_locale = "en", .numbers = de_numbers, .tables = &.{.{ .name = "N", .entries = plain_entries }} });
+    try t.expectEqual(flag, flags(symbols_only) & flag);
+    const spec_only = try numbered(a, "en", .{});
+    try t.expectEqual(flag, flags(spec_only) & flag);
+    const missing_spec = try Builder.build(a, .{ .locale = "de", .source_locale = "en", .tables = &.{.{ .name = "N", .entries = &.{.{ .key = "a", .markup = "{0:P}", .missing = true }} }} });
+    try t.expectEqual(flag, flags(missing_spec) & flag);
+    // An escaped brace is not a slot.
+    const escaped = try Builder.build(a, .{ .locale = "en", .source_locale = "en", .tables = &.{.{ .name = "N", .entries = &.{.{ .key = "a", .markup = "\\{0:P}" }} }} });
+    try t.expectEqual(@as(u16, 0), flags(escaped) & flag);
+    // A reader that knows the flag loads them all.
+    _ = try loc.Catalog.load(spec_only);
+    _ = try loc.Catalog.load(symbols_only);
+    // A bad number-symbol offset with no length is corrupt.
+    const damaged = try a.dupe(u8, no_specs);
+    loc.layout.wr32(damaged, loc.layout.h.numbers_off, 8);
+    try t.expectError(error.Corrupt, loc.Catalog.load(damaged));
+}
+
+test "textArgs refuses more than ten arguments" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var c = try loc.Catalog.load(try numbered(arena.allocator(), "en", .{}));
+    var out: loc.TextArgs = undefined;
+    var buf: [64]u8 = undefined;
+    const many: [11]loc.Arg = @splat(.{ .int = 1 });
+    try t.expectError(error.MissingArgument, c.textArgs(c.find("N.plain").?, &many, &out, &buf));
+}

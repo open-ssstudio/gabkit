@@ -47,7 +47,7 @@ Rules:
   the token: `{0:P1}` against `{0:P}` is one missing and one extra token, spelled with the specifier.
 - Rounding is half away from zero on the exact decimal expansion of the binary value, so `{0:F2}` on 1.005 gives `1.00`
   (the double is 1.00499...). A result that rounds to zero has no sign (`-0.001` `F1` gives `0.0`). NaN, infinity and
-  values past 800 decimal digits print `nan`, `inf`, `-inf` or saturate; `D` and `O` on a float round it first.
+  NaN and the infinities print `nan`/`inf`/`-inf`; `D` and `O` saturate at the i64 limits (on a float they round it first).
 - Locale symbols are a decimal separator, a group separator and a percent pattern with exactly one `{}` (default `.`, `,`,
   `{}%`). Separators are at most 8 bytes, the pattern at most 16, none with control characters.
 

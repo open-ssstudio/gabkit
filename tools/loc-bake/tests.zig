@@ -522,7 +522,10 @@ test "number symbols in languages.json are validated" {
         .{ .number = "{ \"decimal\": \"\" }", .needle = "decimal must not be empty" },
         .{ .number = "{ \"percent\": \"%\" }", .needle = "needs one {}" },
         .{ .number = "{ \"percent\": \"{}{}\" }", .needle = "more than one {}" },
-        .{ .number = "{ \"group\": \"123456789\" }", .needle = "longer than 8 bytes" },
+        .{ .number = "{ \"group\": \"abcdefghi\" }", .needle = "longer than 8 bytes" },
+        .{ .number = "{ \"group\": \"1\" }", .needle = "contains a digit" },
+        .{ .number = "{ \"group\": \"\\u0085\" }", .needle = "control character" },
+        .{ .number = "{ \"decimal\": \",\" }", .needle = "must differ" },
         .{ .number = "{ \"group\": \"\\u001f\" }", .needle = "control character" },
     };
     for (cases) |c| {

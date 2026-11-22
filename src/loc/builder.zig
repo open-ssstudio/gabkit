@@ -91,7 +91,13 @@ pub fn build(a: Allocator, spec: Spec) Error![]u8 {
     const numbers = if (spec.numbers.isDefault()) try pool.add(a, "") else try pool.add(a, spec.numbers.encode(&number_bytes));
 
     var entry_count: usize = 0;
-    for (spec.tables) |t| entry_count += t.entries.len;
+    var uses_numbers = !spec.numbers.isDefault();
+    for (spec.tables) |t| {
+        entry_count += t.entries.len;
+        for (t.entries) |en| {
+            if (markup_mod.hasSpec(en.markup)) uses_numbers = true;
+        }
+    }
     if (entry_count > std.math.maxInt(u32) / 2 or spec.tables.len > std.math.maxInt(u32)) return error.TooLarge;
 
     const tables = try a.alloc(u8, spec.tables.len * format.table_size);
@@ -214,6 +220,7 @@ pub fn build(a: Allocator, spec: Spec) Error![]u8 {
     var flags: u16 = 0;
     if (spec.fallback_key) flags |= format.HeaderFlags.fallback_key;
     if (spec.pseudo) flags |= format.HeaderFlags.pseudo;
+    if (uses_numbers) flags |= format.HeaderFlags.numbers;
     format.wr16(out, format.h.flags, flags);
     format.wr32(out, format.h.locale_off, locale.off);
     format.wr32(out, format.h.locale_len, locale.len);

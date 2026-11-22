@@ -141,7 +141,10 @@ pub const Catalog = struct {
         if (c.pool(f.rd32(blob, f.h.locale_off), f.rd32(blob, f.h.locale_len)) == null or
             c.pool(f.rd32(blob, f.h.source_off), f.rd32(blob, f.h.source_len)) == null) return error.Corrupt;
 
-        const number_bytes = c.pool(f.rd32(blob, f.h.numbers_off), f.rd32(blob, f.h.numbers_len)) orelse return error.Corrupt;
+        const numbers_off = f.rd32(blob, f.h.numbers_off);
+        const numbers_len = f.rd32(blob, f.h.numbers_len);
+        if (numbers_len == 0 and numbers_off != 0) return error.Corrupt;
+        const number_bytes = c.pool(numbers_off, numbers_len) orelse return error.Corrupt;
         c.numbers = numfmt.Symbols.decode(number_bytes) orelse return error.Corrupt;
 
         var covered: u32 = 0;
@@ -377,6 +380,7 @@ pub const Catalog = struct {
     /// formatted with the specifier this entry gives index `i` and this catalog's number symbols. The strings live
     /// in `buf` (string arguments stay in the caller's own bytes); `setTextArgs` copies them.
     pub fn textArgs(c: *Catalog, key: anytype, args: []const Arg, out: *TextArgs, buf: []u8) FormatError!void {
+        if (args.len > out.len) return error.MissingArgument; // arguments are indexed 0..9
         const id = c.idOf(key);
         c.noteUse(id);
         const template = c.markupOf(id);

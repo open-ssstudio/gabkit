@@ -69,6 +69,16 @@ pub fn argMask(markup: []const u8) u16 {
     return mask;
 }
 
+/// Whether any argument slot carries a specifier (`{n:SPEC}`).
+pub fn hasSpec(markup: []const u8) bool {
+    var s: Scanner = .{ .markup = markup };
+    while (s.next()) |piece| switch (piece) {
+        .arg => |arg| if (arg.spec.len != 0) return true,
+        .text => {},
+    };
+    return false;
+}
+
 /// The specifier text of argument `index` in the markup (empty for a plain `{n}`), or null when it is not used. A valid
 /// string has one specifier per index, so the first use answers.
 pub fn specOf(markup: []const u8, index: u8) ?[]const u8 {

@@ -262,7 +262,13 @@ pub fn bake(a: Allocator, source: Source, options: Options) Allocator.Error!Resu
             .links = links.items,
         }) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.TooLarge, error.UnknownLinkTable, error.BadNumberSymbols => {
+            error.BadNumberSymbols => {
+                try ctx.err(.{ .locale = l.code }, "the number symbols are not valid", .{});
+                result.diags = ctx.diags.items;
+                result.errors = ctx.errors;
+                return result;
+            },
+            error.TooLarge, error.UnknownLinkTable => {
                 try ctx.err(.{ .locale = l.code }, "the catalog is too large for the blob format", .{});
                 result.diags = ctx.diags.items;
                 result.errors = ctx.errors;

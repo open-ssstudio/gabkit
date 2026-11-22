@@ -152,6 +152,7 @@ pub const Builder = struct {
     /// preserves the template slot as that literal text, so the formatter can read the specifier back from it.
     pub fn argumentSpec(b: *Builder, index: u8, spec: []const u8, value: ?[]const u8) BuilderError!void {
         if (index > 9 or spec.len > numfmt.Spec.max_len) return error.InvalidValue;
+        std.debug.assert(spec.len == 0 or numfmt.Spec.parse(spec) != null);
         if (b.slots == b.buffers.slots.len) return error.NoSpace;
         const start = b.cp;
         var placeholder: [4 + numfmt.Spec.max_len]u8 = undefined;

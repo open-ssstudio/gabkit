@@ -18,7 +18,7 @@ The baker is deterministic: the same sources and options produce the same bytes.
 |---:|---|---|
 | 0 | byte[4] | Magic `GKLC` |
 | 4 | u16 | Version, 1 |
-| 6 | u16 | Flags: bit 0 fallback is the key (`#Table.key`), bit 1 pseudo locale; other bits must be zero |
+| 6 | u16 | Flags: bit 0 fallback is the key (`#Table.key`), bit 1 pseudo locale, bit 2 numbers (below); other bits must be zero |
 | 8 | u32 x2 | Locale code: pool offset, length |
 | 16 | u32 x2 | Source locale code: pool offset, length |
 | 24 | u32 | Entry count |
@@ -44,6 +44,13 @@ same bytes as zero, so the layout stays v1: no version bump. `Catalog.load` retu
 or does not decode into valid symbols (separators of 1 to 8 bytes, a pattern of at most 16 bytes with exactly one `{}`, no
 control characters). Argument specifiers (`{n:SPEC}`) are part of the entry's markup and plain text, so the content hash
 covers them; the schema hash still folds only the argument index mask.
+
+**Header flag bit 2, numbers.** The baker sets it exactly when the locale has non-default number symbols or any entry's
+markup (a missing entry's fallback text included) has an `{n:SPEC}` slot; a blob with neither never has it, so it is
+byte-identical to what the previous format version wrote. Readers from before number formats (main at 0c7dac7) reject
+unknown flags, so they refuse every such blob with `Corrupt`, the same way, instead of loading some of them and showing a raw
+`{0:P}`. Reading these blobs needs this version or later, which accepts the flag. Older blobs, flag clear and the old
+reserved bytes zero, still load unchanged with the default symbols. The version stays 1: the flag is the compatibility gate.
 
 Sections follow the header in the order tables, entries, index, links, pool, each starting on an 8-byte boundary.
 `load` checks the magic, version, flags, that every section lies inside the blob and that no `(offset, length)`

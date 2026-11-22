@@ -32,7 +32,12 @@ pub const Symbols = struct {
         for ([_][]const u8{ s.decimal, s.group, s.percent }) |field| {
             if (!std.unicode.utf8ValidateSlice(field)) return "is not valid UTF-8";
             for (field) |c| if (c < 0x20 or c == 0x7f) return "contains a control character";
+            for (field) |c| if (c >= '0' and c <= '9') return "contains a digit";
+            // C1 controls are U+0080..U+009F, encoded C2 80..C2 9F.
+            for (field, 0..) |c, i| if (c == 0xc2 and i + 1 < field.len and field[i + 1] >= 0x80 and field[i + 1] <= 0x9f)
+                return "contains a control character";
         }
+        if (std.mem.eql(u8, s.decimal, s.group)) return "decimal and group must differ";
         if (s.decimal.len == 0) return "decimal must not be empty";
         if (s.decimal.len > separator_max or s.group.len > separator_max) return "a separator is longer than 8 bytes";
         if (s.percent.len > percent_max) return "the percent pattern is longer than 16 bytes";
@@ -535,6 +540,12 @@ test "symbols validate, encode and decode" {
     try t.expect((Symbols{ .percent = "{ {}" }).problem() != null);
     try t.expect((Symbols{ .percent = "{}%}" }).problem() != null);
     try t.expect((Symbols{ .group = "\x1f" }).problem() != null);
+    try t.expect((Symbols{ .group = "\u{85}" }).problem() != null);
+    try t.expect((Symbols{ .decimal = "\u{a0}" }).problem() == null);
+    try t.expect((Symbols{ .decimal = "," }).problem() != null); // equals the default group
+    try t.expect((Symbols{ .decimal = ",", .group = "," }).problem() != null);
+    try t.expect((Symbols{ .group = "1" }).problem() != null);
+    try t.expect((Symbols{ .percent = "{}0%" }).problem() != null);
     try t.expect((Symbols{ .decimal = "123456789" }).problem() != null);
     try t.expect((Symbols{ .percent = "\xff{}" }).problem() != null);
     try t.expect((Symbols{}).isDefault() and !de.isDefault());
