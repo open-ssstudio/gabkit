@@ -185,7 +185,9 @@ pub fn explain(err: anyerror) []const u8 {
     return switch (err) {
         error.Unmappable => "this node has no source field for it",
         error.CoupledAxis => "a state of this document patches the other offset axis",
-        error.StatePatched => "the node's active state patches it",
+        error.StatePatched => "the node's active state patches it (turn recording on to change the state's value, or pick the default)",
+        error.CategoryNotFound => "the document's own states have no such category",
+        error.StateNotFound => "the document's own states have no such state",
         error.InvalidValue => "the value is not valid for it",
         error.Required => "the source requires it",
         error.NodeNotFound => "the node was not found in the file (changed on disk?)",

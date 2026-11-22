@@ -115,6 +115,14 @@ selected.
   component (`Kit/ItemCell` gives `ItemCell`, a `.` becomes `_`), made unique among its siblings.
   File > New document writes `NewScreenN.ui.zon` (1280 x 720, a root only) and opens it. Selecting an instance lists its
   overrides; editing a property writes an override and Reset removes it.
+- **States** (U6b): the right dock's States tab lists the document's own categories, states and patches. +Cat, +State, Rename
+  (F2), Dup and Del (Delete) act on the selected row while that tab is showing; a click on a state row previews it (the
+  `(default)` row clears the preview), and the transition grid below edits the selected category's or state's duration, delay
+  and ease (Reset removes the authored transition). While a state is previewed and "Record edits into the previewed state" is
+  on, inspector edits, drags and resizes write that state's patch, and the status bar says `recording into cat.state`; with
+  it off they edit the base. The slider scrubs the transition from the previous state to the previewed one; Play and Stop
+  drive it. The selection and the scrub are editor-only. Refusals (a state a selection names, a generated node) are
+  console messages. No new agent commands: `smoke.zon` drives the tab with taps.
 - **`--copy-to DIR`** edits a copy. Every copy holds a `.ui-editor-copy` marker; an existing DIR is replaced only when it
   holds that marker, an empty directory is reused, and anything else is refused (`CopyDestinationNotEmpty`), as are a
   file, a symlink, a DIR equal to, inside or containing the project, and a DIR equal to or containing the working
@@ -122,8 +130,8 @@ selected.
   `<scratch>/ui-editor-default` (scratch defaults to `artifacts/scratch-editor`) once and reuses that copy on later runs,
   so a plain run never edits tracked files and keeps its edits; delete the copy to start from the sample again. The status
   bar says when the open project is a copy. A `..` through a directory that does not exist is refused.
-- **`--check`** runs the headless checks (inspector edits, structure operations with undo, refusals and a document built
-  from File > New document, atomic writes, copies, 0 bytes per warm frame for drags, previews and menus); **`--shot FILE.png`** renders the editor on a copy.
+- **`--check`** runs the headless checks (inspector edits, structure and state operations with undo, previews, recording, scrub against the runtime's own blend, refusals and a document built
+  from File > New document, atomic writes, copies, 0 bytes per warm frame for drags, previews, scrubs and menus); **`--shot FILE.png`** renders the editor on a copy.
 - **Agent commands** (agent control, below): `snapshot` stores the open document's file text and `expect_snapshot`
   fails unless the file still equals it; `zig build test-ui-editor-agent` drives `tools/ui-editor/smoke.zon` on a copy in
   `artifacts/ui-editor-agent-project`.

@@ -1,0 +1,51 @@
+// The States panel (U6b): the document's categories, states and patches as a tree (a click on a state previews it), the
+// transition of the selected category or state, the recording switch with its indicator, and the scrub slider.
+.{
+    .kind = .component,
+    .name = "EdStates",
+    .root = .{
+        .name = "EdStates",
+        .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } },
+        .children = .{
+            .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .offset = .{ 0, 0 }, .sprite = .{ .tex = "white.png", .tint = "#23252C" } },
+            .{
+                .name = "Bar",
+                .size = .{ .w = .{ .parent = -8 }, .h = 22 },
+                .offset = .{ 4, 2 },
+                .layout = .{ .row = .{ .gap = 3 } },
+                .children = .{
+                    .{ .name = "AddCat", .instance = "EdTextBtn", .overrides = .{ .w = 54, .@"Label.text" = "+Cat" } },
+                    .{ .name = "AddState", .instance = "EdTextBtn", .overrides = .{ .w = 54, .@"Label.text" = "+State" } },
+                    .{ .name = "Rename", .instance = "EdTextBtn", .overrides = .{ .w = 54, .@"Label.text" = "Rename" } },
+                    .{ .name = "Dup", .instance = "EdTextBtn", .overrides = .{ .w = 54, .@"Label.text" = "Dup" } },
+                    .{ .name = "Del", .instance = "EdTextBtn", .overrides = .{ .w = 54, .@"Label.text" = "Del" } },
+                },
+            },
+            .{ .name = "Tree", .instance = "EdTreeBox", .overrides = .{ .x = 4, .y = 28, .w = .{ .parent = -8 }, .h = .{ .parent = -210 } } },
+            .{
+                .name = "Foot",
+                .size = .{ .w = .{ .percent = 100 }, .h = 176 },
+                .anchor = .bottom_start,
+                .pivot = .{ 0, 1 },
+                .children = .{
+                    .{ .name = "TGrid", .instance = "EdPropBox", .overrides = .{ .x = 4, .y = 0, .w = .{ .parent = -8 }, .h = 94 } },
+                    .{ .name = "Ind", .size = .{ .w = .{ .parent = -8 }, .h = 20 }, .offset = .{ 4, 98 }, .text = .{ .style = "ui", .str = "", .halign = .start, .valign = .center, .wrap = .none, .tint = "#FFB84D" } },
+                    .{ .name = "Rec", .instance = "EdChk", .overrides = .{ .x = 6, .y = 122 } },
+                    .{ .name = "RecLabel", .size = .{ .w = .{ .parent = -30 }, .h = 20 }, .offset = .{ 26, 120 }, .text = .{ .style = "ui", .str = "Record edits into the previewed state", .halign = .start, .valign = .center, .wrap = .none, .tint = "#D6D9E0" } },
+                    .{
+                        .name = "Scrub",
+                        .size = .{ .w = .{ .parent = -8 }, .h = 22 },
+                        .offset = .{ 4, 148 },
+                        .layout = .{ .row = .{ .gap = 4, .align_cross = .center } },
+                        .children = .{
+                            .{ .name = "Play", .instance = "EdTextBtn", .overrides = .{ .w = 40, .@"Label.text" = "Play" } },
+                            .{ .name = "Stop", .instance = "EdTextBtn", .overrides = .{ .w = 40, .@"Label.text" = "Stop" } },
+                            .{ .name = "Slider", .instance = "EdSlider", .overrides = .{ .w = .fill } },
+                            .{ .name = "T", .size = .{ .w = 34, .h = 22 }, .text = .{ .style = "ui", .str = "", .halign = .end, .valign = .center, .wrap = .none, .tint = "#8C92A1" } },
+                        },
+                    },
+                },
+            },
+        },
+    },
+}

@@ -894,7 +894,8 @@ Features, in the order they ship:
    order where the node did not change, and re-parses the result before it is written atomically; then hot reload
    rebakes. An edit the bake rejects is written back to the previous text. A file changed outside the editor is
    never overwritten: its undo history is dropped and later edits apply on top of the outside text. Properties that
-   the active state patches on the node, and offsets coupled to a state-patched axis, are refused until U6.
+   the active state patches on the node, and offsets coupled to a state-patched axis, are refused for a base edit; item 4
+   records them into the state instead.
 3. **Structure (done, U6a):** add (container, sprite, text, component instance), duplicate, delete, move (up, down, drag
    into, before or after in the tree) and rename, from the Edit menu, the hierarchy's context menu, Ctrl+D, Delete and
    F2; instances show their overrides in the inspector with set and reset. Each operation is one undo step with a
@@ -905,7 +906,27 @@ Features, in the order they ship:
    it) is read-only: the editor and `zon_edit` refuse every edit and point to the spec. A node that merely holds one
    cannot be deleted, duplicated, renamed or re-parented, but can be reordered among its siblings. File > New document creates
    `NewScreenN.ui.zon`.
-4. **States:** edit state categories, preview a state, scrub a transition.
+4. **States (done, U6b):** the right dock has a States tab beside the Inspector. It lists the open document's own
+   categories (plus the uncategorized group, `none` in the source), their states and each state's patches; add, rename,
+   duplicate and delete a category or state, delete one patch, and set the transition (`duration_ms`, `delay_ms`, `ease`)
+   of a category (its default) or of a state, with reset to remove it. Names are generated (`state`, `state2`) and
+   changed with Rename or F2. `zon_edit` carries the operations (`addCategory` ... `setStateTransition`) and each is one
+   labelled undo step through `commitChange`, so the write path is unchanged.
+   - *Preview:* a click on a state row selects it through the runtime's own `setState`; the canvas and inspector show it.
+     The selection is editor-only (never written; a hot reload carries it); the `(default)` row clears it (the document
+     is opened again, because the runtime cannot select the authored default).
+   - *Recording:* with a state previewed and the panel's switch on (the default), an inspector edit, a drag or a
+     resize writes or updates that state's patch (`setPatch`, `removePatch` for Reset) instead of the base; the newest
+     previewed state is the target, named in the panel and the status bar, and undo labels end in ` in cat.state`.
+     The inspector marks patched properties and Reset removes the patch. With the switch off, base edits behave as before
+     and a property the previewed or active state patches is still refused with a message naming the state.
+   - *Scrub:* a slider from the category's previously previewed state (else the authored default) to the previewed one,
+     t = 0 to 1 over delay plus duration with the authored ease, driven by the runtime's own transition at that time
+     (`Screen.seekTransitions`); Play and Stop. The pose stays after release; Stop, a new pick or a reload end the
+     session on the end state. Scrubbing and playing allocate nothing on a warm frame.
+   - *Refused:* a rename or delete of a category or state that a `.state` selection, override or exposure of the same
+     document names (`Referenced`; references in other documents are left to the bake and its write-back), a generated
+     target, and a state or category that comes from a component rather than the document's own `.states`.
 5. **Assets:** the texture and nine-slice picker, palette tints, text styles, the localization keys and a
    language preview (pseudo-localization and +35% length).
 

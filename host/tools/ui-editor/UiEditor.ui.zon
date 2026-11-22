@@ -70,6 +70,7 @@
             .{ .name = "OpenPop", .instance = "EdOpenPop", .overrides = .{ .x = 0, .y = 0, .visible = false } },
             .{ .name = "DropPop", .instance = "EdDropPop", .overrides = .{ .x = 0, .y = 0, .visible = false } },
             .{ .name = "PickPop", .instance = "EdPickPop", .overrides = .{ .x = 0, .y = 0, .visible = false } },
+            .{ .name = "EasePop", .instance = "EdDropPop", .overrides = .{ .x = 0, .y = 0, .visible = false } },
             .{ .name = "Tip", .instance = "EkTip", .overrides = .{ .x = 0, .y = 0, .visible = false } },
         },
     },
