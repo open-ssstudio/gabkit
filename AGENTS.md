@@ -25,7 +25,8 @@ game stays as the parity reference on the C ABI and GabKit.Mono until snkrx dele
 | Gum-format runtime (`gum/`, used only by snkrx's C# parity reference) | `docs/gum-runtime.md` |
 | Frame-by-frame sprites: sprite-bake, scale, `anim` players, host sprite loading | `docs/anim.md` |
 | Particle effects: `.zon` format, modules, `particles.System`, hot reload, `fx-preview`, particles vs Effekseer | `docs/particles.md` |
-| On-disk formats (config blob, save, recording, `.uib`, sprite set) | `docs/formats/*.md` |
+| Localization: Lokate GabKit output, `gk-loc-bake`, `Catalog`, generated key enums, `gk_ui.LocBridge`, pseudo-locale | `docs/loc.md` |
+| On-disk formats (config blob, save, recording, `.uib`, sprite set, locale blob) | `docs/formats/*.md` |
 
 One home per fact: change the owning doc and link to it. If a doc disagrees with the code, the code wins; fix the doc in
 the same change. A module the catalog has not built is "to port"; never describe an API that does not exist.
@@ -34,9 +35,10 @@ the same change. A module the catalog has not built is "to port"; never describe
 
 | Path | What |
 |---|---|
-| `src/<module>/` | One named module per directory (`foundation`, `hash`, `rng`, `collections`, `numeric`, `io`, `config`, `save`, `flow`, `sequencing`, `motion`, `ui_policy`, `anim`, `particles`); `src/root.zig` is the umbrella `gabkit` |
+| `src/<module>/` | One named module per directory (`foundation`, `hash`, `rng`, `collections`, `numeric`, `io`, `config`, `save`, `flow`, `sequencing`, `motion`, `ui_policy`, `loc`, `anim`, `particles`); `src/root.zig` is the umbrella `gabkit` |
 | `src/abi/` | The C ABI: the only place `export fn` appears |
 | `tools/bake`, `tools/bindgen` | Config baker CLI (`gk-bake`); generator of `gabkit.h` and `GabKit.g.cs` |
+| `tools/loc-bake` | Localization baker (`zig build loc-bake`, `gabkit.addLocCatalog`): Lokate GabKit output to `.gkloc` blobs per locale, a typed key module and a missing-cell report |
 | `tools/sprite-bake` | Sprite set baker (`zig build sprite-bake`, `gabkit.addSpriteSet`): frames or sheets to `.gkss`, atlas pages, typed Zig ids |
 | `tools/render-bench` | Device GPU benchmark (separate package) |
 | `mono/` | GabKit.Mono (C# for MonoGame hosts) and its pixel-conformance app |

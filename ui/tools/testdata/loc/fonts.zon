@@ -1,0 +1,6 @@
+.{
+    .families = .{
+        .{ .name = "title", .size = 16, .file = "NotoSans.ttf.zst" },
+        .{ .name = "body", .size = 16, .file = "NotoSans.ttf.zst", .mode = .bitmap },
+    },
+}

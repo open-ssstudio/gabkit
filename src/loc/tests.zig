@@ -1,0 +1,220 @@
+const std = @import("std");
+const loc = @import("root.zig");
+const Builder = loc.Builder;
+const t = std.testing;
+
+const UiKey = enum(u32) {
+    play = 0,
+    title = 1,
+    bold = 2,
+    empty = 3,
+    greet = 4,
+    reorder = 5,
+    pub const gk_loc_base: u32 = 0;
+};
+const CombatKey = enum(u32) {
+    hit = 0,
+    pub const gk_loc_base: u32 = 6;
+};
+
+fn sample(a: std.mem.Allocator, locale: []const u8, fallback_key: bool) ![]u8 {
+    const ui = [_]Builder.EntrySpec{
+        .{ .key = "play", .markup = "Play" },
+        .{ .key = "title", .markup = "Ti\u{1ebf}ng Vi\u{1ec7}t", .missing = true },
+        .{ .key = "bold", .markup = "<b>Hi</b> \\<tag> a\\\\b" },
+        .{ .key = "empty", .markup = "" },
+        .{ .key = "greet", .markup = "Hello {0}, you have {1} <b>coins</b>" },
+        .{ .key = "reorder", .markup = "{1} of {0} {1}" },
+    };
+    const combat = [_]Builder.EntrySpec{.{ .key = "hit", .markup = "Deal {0} damage in {1} times; crit {2}: {3}" }};
+    const links = [_]Builder.LinkSpec{
+        .{ .table = "UI", .source_type = "item", .source_id = "1002", .targets = &.{} },
+        .{ .table = "UI", .source_type = "item", .source_id = "1001", .targets = &.{.{ .type = "keyword", .id = "106" }} },
+        .{ .table = "Combat", .source_type = "item", .source_id = "7", .targets = &.{ .{ .type = "keyword", .id = "1" }, .{ .type = "item", .id = "2" } } },
+    };
+    return Builder.build(a, .{
+        .locale = locale,
+        .source_locale = "en",
+        .fallback_key = fallback_key,
+        .tables = &.{ .{ .name = "UI", .entries = &ui }, .{ .name = "Combat", .entries = &combat } },
+        .links = &links,
+    });
+}
+
+test "load, lookup by enum, id and name" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const blob = try sample(arena.allocator(), "vi-VN", false);
+    var c = try loc.Catalog.load(blob);
+    try t.expect(c.verify());
+    try t.expectEqualStrings("vi-VN", c.locale());
+    try t.expectEqualStrings("en", c.sourceLocale());
+    try t.expectEqual(@as(u32, 7), c.entryCount());
+    try t.expectEqual(@as(u32, 2), c.tableCount());
+    try t.expectEqualStrings("Play", c.text(UiKey.play));
+    try t.expectEqualStrings("Ti\u{1ebf}ng Vi\u{1ec7}t", c.text(UiKey.title));
+    try t.expectEqualStrings("Hi <tag> a\\b", c.text(UiKey.bold));
+    try t.expectEqualStrings("<b>Hi</b> \\<tag> a\\\\b", c.markupOf(c.idOf(UiKey.bold)));
+    try t.expectEqualStrings("", c.text(UiKey.empty));
+    try t.expect(!c.isMissing(c.idOf(UiKey.empty)));
+    try t.expectEqualStrings("Hello {0}, you have {1} coins", c.text(UiKey.greet));
+    try t.expectEqual(@as(?loc.Id, 6), c.find("Combat.hit"));
+    try t.expectEqual(@as(?loc.Id, null), c.find("Combat.nope"));
+    try t.expectEqual(@as(?loc.Id, null), c.find("combat.hit"));
+    try t.expectEqualStrings("Combat.hit", c.name(c.idOf(CombatKey.hit)));
+    try t.expectEqualStrings("Play", c.textByName("UI.play"));
+    try t.expectEqualStrings("Nope.key", c.textByName("Nope.key"));
+    try t.expectEqual(@as(u16, 0b11), c.argMask(c.idOf(UiKey.greet)));
+    try t.expectEqual(loc.Fallback.source_language, c.fallback());
+    try t.expect(!c.isPseudo());
+}
+
+test "every name resolves through the index" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const blob = try sample(arena.allocator(), "en", false);
+    const c = try loc.Catalog.load(blob);
+    var id: loc.Id = 0;
+    while (id < c.entryCount()) : (id += 1) try t.expectEqual(@as(?loc.Id, id), c.find(c.name(id)));
+}
+
+test "format substitutes by template order and is allocation free" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const blob = try sample(arena.allocator(), "en", false);
+    var c = try loc.Catalog.load(blob);
+    var buf: [64]u8 = undefined;
+    try t.expectEqualStrings("Hello Mai, you have 12 coins", try c.format(UiKey.greet, &.{ .{ .string = "Mai" }, .{ .int = 12 } }, &buf));
+    // A translation that reorders arguments: the template decides.
+    try t.expectEqualStrings("B of A B", try c.format(UiKey.reorder, &.{ .{ .string = "A" }, .{ .string = "B" } }, &buf));
+    try t.expectEqualStrings(
+        "Deal 2.5 damage in -3 times; crit true: x",
+        try c.format(CombatKey.hit, &.{ .{ .float = 2.5 }, .{ .int = -3 }, .{ .bool = true }, .{ .string = "x" } }, &buf),
+    );
+    try t.expectError(error.MissingArgument, c.format(UiKey.greet, &.{.{ .int = 1 }}, &buf));
+    var tiny: [4]u8 = undefined;
+    try t.expectError(error.NoSpaceLeft, c.format(UiKey.greet, &.{ .{ .string = "Mai" }, .{ .int = 12 } }, &tiny));
+    // Arguments are inserted literally, never parsed.
+    try t.expectEqualStrings("Hello <b>{1}</b>, you have 3 coins", try c.format(UiKey.greet, &.{ .{ .string = "<b>{1}</b>" }, .{ .int = 3 } }, &buf));
+}
+
+test "ArgWriter fills TextArgs" {
+    var args: loc.TextArgs = undefined;
+    var buf: [32]u8 = undefined;
+    var w = loc.ArgWriter.init(&args, &buf);
+    try w.set(0, .{ .float = 10.0 });
+    try w.set(1, .{ .int = 3 });
+    try w.set(2, .{ .string = "str" });
+    try w.set(3, .{ .bool = false });
+    try t.expectEqualStrings("10", args[0].?);
+    try t.expectEqualStrings("3", args[1].?);
+    try t.expectEqualStrings("str", args[2].?);
+    try t.expectEqualStrings("false", args[3].?);
+    try t.expect(args[4] == null);
+    var small: [2]u8 = undefined;
+    var w2 = loc.ArgWriter.init(&args, &small);
+    try t.expectError(error.NoSpaceLeft, w2.set(0, .{ .int = 12345 }));
+}
+
+test "missing entries are flagged, logged once and counted" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const blob = try sample(arena.allocator(), "vi-VN", true);
+    var c = try loc.Catalog.load(blob);
+    try t.expectEqual(loc.Fallback.key, c.fallback());
+    try t.expectEqual(@as(u32, 1), c.missingCount());
+    var cursor: loc.Id = 0;
+    try t.expectEqual(@as(?loc.Id, 1), c.nextMissing(&cursor));
+    try t.expectEqual(@as(?loc.Id, null), c.nextMissing(&cursor));
+    c.setLogging(true);
+    _ = c.text(UiKey.title);
+    _ = c.text(UiKey.title);
+    _ = c.textByName("UI.title");
+    try t.expectEqual(@as(u32, 1), c.log_state.emitted);
+    _ = c.textByName("Nope.a");
+    _ = c.textByName("Nope.a");
+    try t.expectEqual(@as(u32, 2), c.log_state.emitted);
+    _ = c.text(UiKey.play);
+    try t.expectEqual(@as(u32, 2), c.log_state.emitted);
+    c.setLogging(false);
+    var d = try loc.Catalog.load(blob);
+    d.setLogging(false);
+    _ = d.text(UiKey.title);
+    try t.expectEqual(@as(u32, 0), d.log_state.emitted);
+}
+
+test "link targets" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const blob = try sample(arena.allocator(), "en", false);
+    const c = try loc.Catalog.load(blob);
+    const one = c.linkTargets("UI", "item", "1001").?;
+    try t.expectEqual(@as(u32, 1), one.len);
+    try t.expectEqualStrings("keyword", one.at(0).type);
+    try t.expectEqualStrings("106", one.at(0).id);
+    try t.expectEqual(@as(u32, 0), c.linkTargets("UI", "item", "1002").?.len);
+    const two = c.linkTargets("Combat", "item", "7").?;
+    try t.expectEqual(@as(u32, 2), two.len);
+    try t.expectEqualStrings("2", two.at(1).id);
+    try t.expectEqual(@as(?loc.Catalog.LinkTargets, null), c.linkTargets("UI", "item", "1003"));
+    try t.expectEqual(@as(?loc.Catalog.LinkTargets, null), c.linkTargets("Nope", "item", "1001"));
+}
+
+test "builder is deterministic and the schema hash tracks the keys" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const one = try sample(a, "vi-VN", false);
+    const two = try sample(a, "vi-VN", false);
+    try t.expectEqualSlices(u8, one, two);
+    const other = try sample(a, "ja", false);
+    const c1 = try loc.Catalog.load(one);
+    const c2 = try loc.Catalog.load(other);
+    try t.expectEqual(c1.schemaHash(), c2.schemaHash());
+    const changed = try Builder.build(a, .{ .locale = "en", .source_locale = "en", .tables = &.{.{ .name = "UI", .entries = &.{.{ .key = "other", .markup = "x" }} }} });
+    try t.expect((try loc.Catalog.load(changed)).schemaHash() != c1.schemaHash());
+}
+
+test "load rejects damaged blobs without reading out of bounds" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const good = try sample(a, "en", false);
+    try t.expectError(error.Truncated, loc.Catalog.load(good[0..10]));
+    try t.expectError(error.Truncated, loc.Catalog.load(good[0 .. good.len - 1]));
+    const bad = try a.dupe(u8, good);
+    bad[0] = 'X';
+    try t.expectError(error.BadMagic, loc.Catalog.load(bad));
+    const future = try a.dupe(u8, good);
+    loc.layout.wr16(future, loc.layout.h.version, 2);
+    try t.expectError(error.UnsupportedVersion, loc.Catalog.load(future));
+    const variants = try a.dupe(u8, good);
+    loc.layout.wr32(variants, loc.layout.h.variants_count, 1);
+    try t.expectError(error.UnsupportedVariants, loc.Catalog.load(variants));
+    // Flip every byte in turn: load either succeeds or reports an error, never traps.
+    const probe = try a.dupe(u8, good);
+    for (0..probe.len) |i| {
+        const old = probe[i];
+        probe[i] = old ^ 0xff;
+        if (loc.Catalog.load(probe)) |cat| {
+            var id: loc.Id = 0;
+            while (id < cat.entryCount()) : (id += 1) {
+                _ = cat.name(id);
+                _ = cat.plain(id);
+                _ = cat.markupOf(id);
+            }
+            _ = cat.find("UI.play");
+            _ = cat.linkTargets("UI", "item", "1001");
+        } else |_| {}
+        probe[i] = old;
+    }
+}
+
+test "empty catalog" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const blob = try Builder.build(arena.allocator(), .{ .locale = "en", .source_locale = "en", .tables = &.{} });
+    const c = try loc.Catalog.load(blob);
+    try t.expectEqual(@as(u32, 0), c.entryCount());
+    try t.expectEqual(@as(?loc.Id, null), c.find("A.b"));
+}

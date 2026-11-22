@@ -9,6 +9,7 @@ const std = @import("std");
 pub const gum_style = @import("gum_style.zig");
 pub const rich = @import("text/rich.zig");
 pub const rich_wire = @import("text/rich_wire.zig");
+pub const rich_compare = @import("text/rich_compare.zig");
 pub const caret = @import("text/caret.zig");
 
 pub const Error = error{ OutOfMemory, UnknownStyle, FontLoad, InvalidAttributes };

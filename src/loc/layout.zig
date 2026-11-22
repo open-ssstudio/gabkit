@@ -1,0 +1,109 @@
+//! Locale blob v1 (`GKLC`) layout constants and little-endian field access. The format is documented in
+//! docs/formats/loc.md. Readers never cast the blob to a struct, so it needs no particular alignment.
+
+const std = @import("std");
+const hash = @import("gk_hash");
+
+pub const magic = "GKLC".*;
+pub const version: u16 = 1;
+
+pub const header_size = 96;
+pub const table_size = 16;
+pub const entry_size = 32;
+pub const link_source_size = 28;
+pub const link_target_size = 16;
+pub const links_prefix_size = 8;
+
+/// Header field offsets.
+pub const h = struct {
+    pub const magic = 0;
+    pub const version = 4;
+    pub const flags = 6;
+    pub const locale_off = 8;
+    pub const locale_len = 12;
+    pub const source_off = 16;
+    pub const source_len = 20;
+    pub const entry_count = 24;
+    pub const table_count = 28;
+    pub const tables_off = 32;
+    pub const entries_off = 36;
+    pub const index_off = 40;
+    pub const index_slots = 44;
+    pub const links_off = 48;
+    pub const links_len = 52;
+    pub const variants_off = 56;
+    pub const variants_count = 60;
+    pub const pool_off = 64;
+    pub const pool_len = 68;
+    pub const schema_hash = 72;
+    pub const content_hash = 80;
+    pub const reserved = 88;
+};
+
+/// Entry field offsets.
+pub const e = struct {
+    pub const name_off = 0;
+    pub const name_len = 4;
+    pub const markup_off = 8;
+    pub const markup_len = 12;
+    pub const plain_off = 16;
+    pub const plain_len = 20;
+    pub const flags = 24;
+    pub const arg_mask = 26;
+    pub const variants = 28;
+};
+
+pub const HeaderFlags = struct {
+    /// Missing entries show `#Table.key` instead of the source-language text.
+    pub const fallback_key: u16 = 1;
+    pub const pseudo: u16 = 2;
+    pub const known: u16 = 3;
+};
+
+pub const EntryFlags = struct {
+    /// The locale had no translation; the text comes from the configured fallback.
+    pub const missing: u16 = 1;
+    /// The markup contains at least one `{n}` argument.
+    pub const args: u16 = 2;
+    /// The plain text differs from the markup (tags or escapes were removed).
+    pub const markup: u16 = 4;
+    /// An intentionally empty string (`\e` in the source table).
+    pub const empty: u16 = 8;
+    pub const known: u16 = 15;
+};
+
+pub fn rd16(blob: []const u8, off: usize) u16 {
+    return std.mem.readInt(u16, blob[off..][0..2], .little);
+}
+pub fn rd32(blob: []const u8, off: usize) u32 {
+    return std.mem.readInt(u32, blob[off..][0..4], .little);
+}
+pub fn rd64(blob: []const u8, off: usize) u64 {
+    return std.mem.readInt(u64, blob[off..][0..8], .little);
+}
+pub fn wr16(blob: []u8, off: usize, v: u16) void {
+    std.mem.writeInt(u16, blob[off..][0..2], v, .little);
+}
+pub fn wr32(blob: []u8, off: usize, v: u32) void {
+    std.mem.writeInt(u32, blob[off..][0..4], v, .little);
+}
+pub fn wr64(blob: []u8, off: usize, v: u64) void {
+    std.mem.writeInt(u64, blob[off..][0..8], v, .little);
+}
+
+/// Hash of an entry's full name (`Table.key`) for the open-addressing index.
+pub fn nameHash(name: []const u8) u64 {
+    return hash.fnv64(name);
+}
+
+/// Fingerprint of the ordered table and key lists. Stored in the blob and exported by the generated module.
+pub fn schemaHash(tables: anytype) u64 {
+    var hasher: hash.Fnv64 = .{};
+    hasher.int(@as(u32, @intCast(tables.len)));
+    for (tables) |table| {
+        hasher.bytesFramed(table.name);
+        hasher.int(@as(u32, @intCast(table.entries.len)));
+        for (table.entries) |entry| hasher.bytesFramed(entry.key);
+    }
+    return hasher.final();
+}

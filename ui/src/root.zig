@@ -15,6 +15,8 @@ pub const layout = @import("layout.zig");
 pub const draw = @import("draw.zig");
 pub const emit = @import("emit.zig");
 pub const hit = @import("hit.zig");
+/// Bridge from a GabKit `loc` catalog to `Screen.setLocale`; see docs/loc.md.
+pub const LocBridge = @import("loc_bridge.zig").LocBridge;
 pub const twin = @import("twin.zig");
 
 test {

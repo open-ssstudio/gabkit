@@ -30,7 +30,7 @@ vendor or fork GabKit code into a game.
 
 - **Package:** depend on GabKit in `build.zig.zon` (`.gabkit = .{ .path = "../gabkit" }` locally, or a pinned URL and
   hash), then import the umbrella module `gabkit` (`gabkit.rng`, `.config`, `.save`, `.flow`, `.sequencing`,
-  `.anim`, `.particles`, `.numeric`, `.collections`, `.ui_policy`, `.io`, `.hash`, `.foundation`). GabKit UI is the separate package in
+  `.anim`, `.particles`, `.loc`, `.numeric`, `.collections`, `.ui_policy`, `.io`, `.hash`, `.foundation`). GabKit UI is the separate package in
   `ui/` with modules `gk_ui` (format, bake, runtime) and `gk_ui_text` (text engine).
 - **Sprite animation:** bake sprite sets with `gabkit.addSpriteSet` (PNG frames, Caelus or Aseprite JSON sheets) and
   play them through the generated set module (typed `Clip`, 16-byte `Player`, `set.quad`, `sortByY`). The sim decides,
@@ -58,6 +58,8 @@ vendor or fork GabKit code into a game.
     (switch between them, create a starter manifest for a PNG folder).
   - `sprite-bake --astc 4x4|5x5|6x6|8x8` / `addSpriteSet(.astc = ...)` writes block-aligned `.astc` pages beside the PNGs;
     pick with `drawer.supportsAstc(Set.astc_block)` and fall back to PNG. ASTC only (no ETC2).
+- **Localization:** bake Lokate's GabKit output with `gabkit.addLocCatalog` (`gk_loc` catalog, typed key enums, `Catalog.text/format`,
+  `--pseudo`); connect to UI through `gk_ui.LocBridge(...).localize()` and `Screen.setLocale`. Rules emit string ids, never text. See `docs/loc.md`.
 - A Zig game calls GabKit directly; the C ABI is only for hosts in other languages.
 - **Layering:** the game's rules modules import only GabKit and std, never SDL or a platform SDK, so `zig build test`
   runs them headless.

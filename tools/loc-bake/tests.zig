@@ -1,0 +1,389 @@
+const std = @import("std");
+const loc = @import("gk_loc");
+const bake = @import("bake.zig");
+const t = std.testing;
+
+test {
+    _ = @import("csv.zig");
+    _ = @import("pseudo.zig");
+    _ = @import("gen.zig");
+}
+
+const fx = struct {
+    const languages = @embedFile("fixture/languages.json");
+    const styles = @embedFile("fixture/styles.json");
+    const dynamic = @embedFile("fixture/dynamic.json");
+    const ui = @embedFile("fixture/UI.csv");
+    const combat = @embedFile("fixture/Combat.csv");
+    const ui_links = @embedFile("fixture/UI.links.json");
+};
+
+fn fixtureSource() bake.Source {
+    return .{
+        .languages_json = fx.languages,
+        .styles_json = fx.styles,
+        .dynamic_json = fx.dynamic,
+        // Deliberately unsorted: the baker orders tables by name.
+        .tables = &.{
+            .{ .name = "UI", .csv = fx.ui, .links_json = fx.ui_links },
+            .{ .name = "Combat", .csv = fx.combat },
+        },
+    };
+}
+
+fn blobOf(result: bake.Result, code: []const u8) []const u8 {
+    for (result.blobs) |b| if (std.mem.eql(u8, b.locale.code, code)) return b.bytes;
+    std.debug.panic("no blob for {s}", .{code});
+}
+
+test "golden: blobs, generated module and report match the committed fixture bake" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const result = try bake.bake(arena.allocator(), fixtureSource(), .{ .pseudo = true });
+    try t.expectEqual(@as(u32, 0), result.errors);
+    try t.expectEqual(@as(usize, 4), result.blobs.len);
+    try t.expect(std.mem.eql(u8, @embedFile("golden/en.gkloc"), blobOf(result, "en")));
+    try t.expect(std.mem.eql(u8, @embedFile("golden/vi-VN.gkloc"), blobOf(result, "vi-VN")));
+    try t.expect(std.mem.eql(u8, @embedFile("golden/ja.gkloc"), blobOf(result, "ja")));
+    try t.expect(std.mem.eql(u8, @embedFile("golden/pseudo.gkloc"), blobOf(result, "pseudo")));
+    try t.expectEqualStrings(@embedFile("golden/loc.zig"), result.zig_source);
+    try t.expectEqualStrings(@embedFile("golden/missing.txt"), result.report);
+}
+
+test "determinism: the same sources bake to the same bytes, and table order does not matter" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const first = try bake.bake(a, fixtureSource(), .{ .pseudo = true });
+    const second = try bake.bake(a, fixtureSource(), .{ .pseudo = true });
+    var swapped = fixtureSource();
+    swapped.tables = &.{
+        .{ .name = "Combat", .csv = fx.combat },
+        .{ .name = "UI", .csv = fx.ui, .links_json = fx.ui_links },
+    };
+    const third = try bake.bake(a, swapped, .{ .pseudo = true });
+    for (first.blobs, second.blobs, third.blobs) |x, y, z| {
+        try t.expectEqualSlices(u8, x.bytes, y.bytes);
+        try t.expectEqualSlices(u8, x.bytes, z.bytes);
+    }
+    try t.expectEqualStrings(first.zig_source, third.zig_source);
+}
+
+test "blobs verify and carry the same schema" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const result = try bake.bake(arena.allocator(), fixtureSource(), .{ .pseudo = true });
+    var schema: ?u64 = null;
+    for (result.blobs) |b| {
+        const c = try loc.Catalog.load(b.bytes);
+        try t.expect(c.verify());
+        try t.expectEqual(@as(u32, 14), c.entryCount());
+        if (schema) |s| try t.expectEqual(s, c.schemaHash()) else schema = c.schemaHash();
+    }
+}
+
+test "fallback to the source language marks the cell missing and shows the source text" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const result = try bake.bake(arena.allocator(), fixtureSource(), .{});
+    var vi = try loc.Catalog.load(blobOf(result, "vi-VN"));
+    const id = vi.find("UI.settings").?;
+    try t.expect(vi.isMissing(id));
+    try t.expectEqualStrings("Settings", vi.plain(id));
+    try t.expectEqualStrings("Ch\u{1a1}i", vi.plain(vi.find("UI.play").?));
+    try t.expectEqual(@as(u32, 1), vi.missingCount());
+    var ja = try loc.Catalog.load(blobOf(result, "ja"));
+    try t.expectEqualStrings("Shown after the fight", ja.plain(ja.find("Combat.note").?));
+    // `\e` is a real empty string, not a missing cell.
+    const quiet = vi.find("UI.quiet").?;
+    try t.expect(!vi.isMissing(quiet));
+    try t.expectEqualStrings("", vi.plain(quiet));
+}
+
+test "fallback to the key shows #Table.key" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const result = try bake.bake(arena.allocator(), fixtureSource(), .{ .fallback = .key });
+    var vi = try loc.Catalog.load(blobOf(result, "vi-VN"));
+    try t.expectEqual(loc.Fallback.key, vi.fallback());
+    try t.expectEqualStrings("#UI.settings", vi.plain(vi.find("UI.settings").?));
+    // The source locale never falls back.
+    var en = try loc.Catalog.load(blobOf(result, "en"));
+    try t.expectEqualStrings("Settings", en.plain(en.find("UI.settings").?));
+}
+
+test "missing report lists table, key and locale; the error policy fails the bake" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const warn = try bake.bake(arena.allocator(), fixtureSource(), .{});
+    try t.expectEqual(@as(u32, 0), warn.errors);
+    try t.expectEqual(@as(u32, 2), warn.warnings);
+    try t.expectEqual(@as(u32, 2), warn.missing_cells);
+    try t.expect(std.mem.indexOf(u8, warn.report, "Combat\tnote\tja\n") != null);
+    try t.expect(std.mem.indexOf(u8, warn.report, "UI\tsettings\tvi-VN\n") != null);
+
+    const strict = try bake.bake(arena.allocator(), fixtureSource(), .{ .missing = .err });
+    try t.expectEqual(@as(u32, 2), strict.errors);
+    try t.expectEqual(@as(usize, 0), strict.blobs.len);
+    // The report is still produced so the failure can be fixed.
+    try t.expect(std.mem.indexOf(u8, strict.report, "UI\tsettings\tvi-VN\n") != null);
+}
+
+test "pseudo locale: longer text, tags, arguments and escapes intact" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const result = try bake.bake(arena.allocator(), fixtureSource(), .{ .pseudo = true });
+    var en = try loc.Catalog.load(blobOf(result, "en"));
+    var ps = try loc.Catalog.load(blobOf(result, "pseudo"));
+    try t.expect(ps.isPseudo());
+    try t.expect(!en.isPseudo());
+    for (0..en.entryCount()) |i| {
+        const id: loc.Id = @intCast(i);
+        try t.expectEqualStrings(en.name(id), ps.name(id));
+        try t.expectEqual(en.argMask(id), ps.argMask(id));
+        if (en.plain(id).len != 0) try t.expect(ps.plain(id).len > en.plain(id).len);
+    }
+    const title = ps.markupOf(ps.find("UI.title").?);
+    try t.expect(std.mem.indexOf(u8, title, "<style=info>") != null);
+    try t.expect(std.mem.indexOf(u8, title, "</style>") != null);
+    try t.expect(std.mem.indexOf(u8, ps.markupOf(ps.find("UI.gold_label").?), "<icon=gold/>") != null);
+    try t.expect(std.mem.indexOf(u8, ps.markupOf(ps.find("UI.directive").?), "[[prediction:slot]]") != null);
+    try t.expect(std.mem.indexOf(u8, ps.markupOf(ps.find("UI.literal").?), "\\<") != null);
+    var buf: [256]u8 = undefined;
+    const damage = try ps.format(ps.find("Combat.damage").?, &.{ .{ .float = 10 }, .{ .int = 3 } }, &buf);
+    try t.expect(std.mem.indexOf(u8, damage, "10") != null);
+    try t.expect(std.mem.indexOf(u8, damage, "{") == null);
+}
+
+test "translations reorder arguments and links survive" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const result = try bake.bake(arena.allocator(), fixtureSource(), .{});
+    var ja = try loc.Catalog.load(blobOf(result, "ja"));
+    var buf: [128]u8 = undefined;
+    const text = try ja.format(ja.find("Combat.damage").?, &.{ .{ .float = 10 }, .{ .int = 3 } }, &buf);
+    try t.expectEqualStrings("3\u{56de}\u{3067}10\u{306e}\u{30c0}\u{30e1}\u{30fc}\u{30b8}\u{3092}\u{4e0e}\u{3048}\u{308b}\u{3002}", text);
+    const targets = ja.linkTargets("UI", "item", "1001").?;
+    try t.expectEqual(@as(u32, 1), targets.len);
+    try t.expectEqualStrings("keyword", targets.at(0).type);
+    try t.expectEqualStrings("106", targets.at(0).id);
+    try t.expectEqual(@as(u32, 0), ja.linkTargets("UI", "item", "1002").?.len);
+    try t.expect(ja.linkTargets("UI", "item", "9") == null);
+}
+
+// ---- validation ---------------------------------------------------------------------------------------------
+
+const header = "Key,en,vi-VN,ja\n";
+/// The fixture's languages without the `tables` list, so single-table in-memory sources bake.
+const plain_languages =
+    \\{ "version": 1, "source": "en", "locales": [ { "code": "en", "name": "E" }, { "code": "vi-VN", "name": "V" }, { "code": "ja", "name": "J" } ] }
+;
+
+fn bakeUi(a: std.mem.Allocator, ui_rows: []const u8) !bake.Result {
+    const csv = try std.fmt.allocPrint(a, "{s}{s}", .{ header, ui_rows });
+    return bake.bake(a, .{
+        .languages_json = plain_languages,
+        .styles_json = fx.styles,
+        .tables = &.{.{ .name = "UI", .csv = csv }},
+    }, .{});
+}
+
+fn expectDiag(result: bake.Result, table: []const u8, key: []const u8, locale: []const u8, column: u32, needle: []const u8) !void {
+    for (result.diags) |d| {
+        if (d.severity != .err) continue;
+        if (!std.mem.eql(u8, d.table, table) or !std.mem.eql(u8, d.key, key) or !std.mem.eql(u8, d.locale, locale)) continue;
+        if (d.column != column) continue;
+        if (std.mem.indexOf(u8, d.message, needle) != null) return;
+    }
+    var w: std.Io.Writer.Allocating = .init(t.allocator);
+    defer w.deinit();
+    for (result.diags) |d| try d.write(&w.writer);
+    std.debug.print("no diagnostic [{s}.{s} {s} col {d}] containing '{s}'; got:\n{s}", .{ table, key, locale, column, needle, w.written() });
+    return error.TestExpectedDiagnostic;
+}
+
+test "GKRT parse errors name table, key, locale and column" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const r = try bakeUi(arena.allocator(),
+        \\ok,Fine,Tốt,良い
+        \\bad_tag,Hello,Chào <b>bạn,こんにちは
+        \\bad_arg,Hi {0},Chào {x},こんにちは {0}
+        \\bad_escape,A,B,\n
+        \\
+    );
+    try t.expect(r.errors >= 3);
+    try t.expectEqual(@as(usize, 0), r.blobs.len);
+    try expectDiag(r, "UI", "bad_tag", "vi-VN", 3, "unclosed");
+    try expectDiag(r, "UI", "bad_arg", "vi-VN", 3, "bad argument");
+    try expectDiag(r, "UI", "bad_escape", "ja", 4, "bad escape");
+}
+
+test "translations must keep the source's arguments, icons and links" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const r = try bakeUi(arena.allocator(),
+        \\arg_lost,Deal {0} and {1},Gây {0},Deal {0} and {1}
+        \\arg_added,Deal {0},Gây {0} và {1},Deal {0}
+        \\icon_lost,<icon=gold/> Gold,Vàng,<icon=gold/> Gold
+        \\link_lost,<link=a>x</link>,x,<link=a>x</link>
+        \\
+    );
+    try expectDiag(r, "UI", "arg_lost", "vi-VN", 3, "missing argument");
+    try expectDiag(r, "UI", "arg_added", "vi-VN", 3, "argument");
+    try expectDiag(r, "UI", "icon_lost", "vi-VN", 3, "icon");
+    try expectDiag(r, "UI", "link_lost", "vi-VN", 3, "link");
+}
+
+test "styles must exist in styles.json" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const r = try bakeUi(arena.allocator(),
+        \\ok,<style=info>A</style>,<style=info>B</style>,<style=info>C</style>
+        \\nope,<style=info>A</style>,<style=ghost>B</style>,<style=info>C</style>
+        \\nope_src,<style=ghost>A</style>,A,A
+        \\
+    );
+    try expectDiag(r, "UI", "nope", "vi-VN", 3, "unknown style");
+    try expectDiag(r, "UI", "nope_src", "en", 2, "unknown style");
+}
+
+test "duplicate keys, bad rows, a bad header and an empty source cell are errors" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r = try bakeUi(a,
+        \\same,A,B,C
+        \\same,D,E,F
+        \\short,A,B
+        \\nosrc,,B,C
+        \\
+    );
+    try expectDiag(r, "UI", "same", "", 0, "duplicate key");
+    try expectDiag(r, "UI", "short", "", 0, "cells");
+    try expectDiag(r, "UI", "nosrc", "en", 2, "source-language cell is empty");
+
+    const bad_header = try bake.bake(a, .{ .languages_json = plain_languages, .tables = &.{.{ .name = "UI", .csv = "Key,en,ja,vi-VN\nk,a,b,c\n" }} }, .{});
+    try expectDiag(bad_header, "UI", "", "", 0, "header must be Key");
+}
+
+test "dynamic.json params must match the source template" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dyn =
+        \\{ "schemaVersion": 1, "tables": [ { "key": "ui", "output": "UI.csv", "entries": [
+        \\  { "key": "two", "params": [ { "index": 0, "dataType": "int" }, { "index": 1, "dataType": "float" } ] },
+        \\  { "key": "one", "params": [ { "index": 0, "dataType": "string" } ] },
+        \\  { "key": "odd", "params": [ { "index": 0, "dataType": "decimal" } ] }
+        \\] } ] }
+    ;
+    const csv = header ++ "two,Deal {0},Gây {0},{0}\none,Hi {0} {1},Chào {0} {1},{0} {1}\nodd,{0},{0},{0}\n";
+    const r = try bake.bake(a, .{ .languages_json = plain_languages, .dynamic_json = dyn, .tables = &.{.{ .name = "UI", .csv = csv }} }, .{});
+    try expectDiag(r, "UI", "two", "en", 2, "{1}");
+    try expectDiag(r, "UI", "one", "en", 2, "{1}");
+
+    // An entry without a row is reported once the table itself is valid.
+    const ghost =
+        \\{ "schemaVersion": 1, "tables": [ { "key": "ui", "output": "UI.csv", "entries": [
+        \\  { "key": "ghost", "params": [ { "index": 0, "dataType": "int" } ] }
+        \\] } ] }
+    ;
+    const g = try bake.bake(a, .{ .languages_json = plain_languages, .dynamic_json = ghost, .tables = &.{.{ .name = "UI", .csv = header ++ "k,a,b,c\n" }} }, .{});
+    try expectDiag(g, "UI", "ghost", "", 0, "no matching row");
+    try expectDiag(r, "UI", "odd", "", 0, "no Zig type");
+}
+
+test "an empty translation next to a non-empty source is missing, not an error" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const r = try bakeUi(arena.allocator(), "k,Hello,,\n");
+    try t.expectEqual(@as(u32, 0), r.errors);
+    try t.expectEqual(@as(u32, 2), r.missing_cells);
+}
+
+test "languages.json errors" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r = try bake.bake(a, .{ .languages_json = "{\"version\":1,\"source\":\"fr\",\"locales\":[{\"code\":\"en\",\"name\":\"E\"}]}", .tables = &.{} }, .{});
+    try t.expect(r.errors == 1);
+    try t.expectEqualStrings("languages.json", r.diags[0].file);
+}
+
+test "diagnostics print the file, table, key, locale and column" {
+    var w: std.Io.Writer.Allocating = .init(t.allocator);
+    defer w.deinit();
+    try (bake.Diag{ .file = "UI.csv", .line = 7, .table = "UI", .key = "k", .locale = "vi-VN", .column = 3, .message = "boom" }).write(&w.writer);
+    try t.expectEqualStrings("error: UI.csv:7, table UI, key k, locale vi-VN, column 3: boom\n", w.written());
+}
+
+test "languages.json lists the tables to bake; other CSVs are ignored" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const languages =
+        \\{ "version": 1, "source": "en", "tables": ["UI"], "locales": [ { "code": "en", "name": "E" }, { "code": "vi-VN", "name": "V" } ] }
+    ;
+    const ok = try bake.bake(a, .{
+        .languages_json = languages,
+        .tables = &.{
+            .{ .name = "UI", .csv = "Key,en,vi-VN\nk,a,b\n" },
+            // Not listed: it would fail (bad header) if it were baked.
+            .{ .name = "Stray", .csv = "garbage" },
+        },
+    }, .{});
+    try t.expectEqual(@as(u32, 0), ok.errors);
+    try t.expectEqual(@as(u32, 2), ok.blobs[0].locale.code.len);
+    var en = try loc.Catalog.load(blobOf(ok, "en"));
+    try t.expectEqual(@as(u32, 1), en.tableCount());
+    try t.expectEqualStrings("UI", en.tableName(0));
+
+    const missing = try bake.bake(a, .{ .languages_json = languages, .tables = &.{.{ .name = "Other", .csv = "Key,en,vi-VN\n" }} }, .{});
+    try expectDiag(missing, "UI", "", "", 0, "UI.csv is missing");
+}
+
+test "a cell that is exactly \\e is an empty string; \\e inside text is a bad escape" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const r = try bakeUi(arena.allocator(), "blank,\\e,\\e,\\e\nbad,a,a\\eb,a\n");
+    try expectDiag(r, "UI", "bad", "vi-VN", 3, "bad escape");
+    try t.expect(r.errors == 1);
+}
+
+test "styles.json accepts #RRGGBBAA colors and em sizes and rejects bad ones" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const good = try bake.bake(a, .{
+        .languages_json = plain_languages,
+        .styles_json = "{\"version\":1,\"styles\":{\"a\":{\"color\":\"#11223344\",\"size\":\"1.5em\"},\"b\":{\"size\":\"90%\"}}}",
+        .tables = &.{.{ .name = "UI", .csv = header ++ "k,<style=a>x</style>,<style=b>x</style>,x\n" }},
+    }, .{});
+    try t.expectEqual(@as(u32, 0), good.errors);
+    const bad = try bake.bake(a, .{
+        .languages_json = plain_languages,
+        .styles_json = "{\"version\":1,\"styles\":{\"a\":{\"color\":\"#12345\"},\"b\":{\"size\":\"em\"},\"c\":{\"size\":\"-1em\"}}}",
+        .tables = &.{},
+    }, .{});
+    try t.expectEqual(@as(u32, 3), bad.errors);
+}
+
+test "dynamic.json names its source language as a code, sourceCode or a Lokate label" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const csv = header ++ "k,Hi {0},Chao {0},{0}\n";
+    const forms = [_][]const u8{ "\"sourceLanguage\": \"en\"", "\"sourceCode\": \"en\"", "\"sourceLanguage\": \"English(en)\"", "\"x\": 1" };
+    for (forms) |form| {
+        const dyn = try std.fmt.allocPrint(a, "{{ \"schemaVersion\": 1, {s}, \"tables\": [ {{ \"output\": \"UI.csv\", \"entries\": [ {{ \"key\": \"k\", \"params\": [ {{ \"index\": 0, \"dataType\": \"int\" }} ] }} ] }} ] }}", .{form});
+        const r = try bake.bake(a, .{ .languages_json = plain_languages, .dynamic_json = dyn, .tables = &.{.{ .name = "UI", .csv = csv }} }, .{});
+        try t.expectEqual(@as(u32, 0), r.errors);
+    }
+    const wrong = try bake.bake(a, .{
+        .languages_json = plain_languages,
+        .dynamic_json = "{ \"schemaVersion\": 1, \"sourceCode\": \"fr\", \"tables\": [] }",
+        .tables = &.{.{ .name = "UI", .csv = csv }},
+    }, .{});
+    try t.expect(wrong.errors == 1);
+}

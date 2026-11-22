@@ -63,7 +63,7 @@ Source: GabCore (`Hexpion/GabCore`) at `d1935e7e` on `feat/hex-collections`, rea
 | C9 | Database / Rune (legacy saves) | 2.6k | Drop | – / M (reader) | | |
 | C10 | QueuedCallbackGenerator | 0.8k | Drop | – | | |
 | C11 | UiContract | 2.1k | Host | – | | |
-| C12 | Localization (GLocalizer + generator) | 1.5k | Host / Optional | – / M | | ● |
+| C12 | [Localization](loc.md) (GLocalizer + generator) | 1.5k | Built in GabKit (new design) | M | ● | ● |
 | C13 | CodeGeneration emitters | small | Drop | – | | |
 | D1 | HostPolicies | 1.4k | Optional | S–M | | ● |
 | D2 | Navigation | 1.5k | Optional (core only) | M | | ● |
@@ -532,13 +532,16 @@ Source: GabCore (`Hexpion/GabCore`) at `d1935e7e` on `feat/hex-collections`, rea
 - **Why it's host-side:** comptime cannot inspect function bodies, and UI belongs to the host. A host that wants
   this declares its screens and events explicitly.
 
-### C12. Localization (GLocalizer + LocalizationGenerator) — Host / Optional (M)
+### C12. Localization (GLocalizer + LocalizationGenerator) — Built in GabKit (`gk_loc`, new design)
 
-- **Source:** `Core/GLocalizer` (175) and the Lokate dynamic-string generator (1,276).
-- **Why it's host-side:** text is presentation, and the MonoGame host already plans its own Lokate string-table
-  runtime (resss02 T5).
-- **Optional:** a GabKit string catalog (load Lokate exports, pick a locale, fall back, substitute `{0}`) would
-  serve Zig hosts. It is new design, not a port. Game rules emit string IDs, never text.
+- **Source:** `Core/GLocalizer` (175) and the Lokate dynamic-string generator (1,276). Not a port: Lokate gained a
+  GabKit output mode (GKRT rich text, `languages.json`, `dynamic.json`, `styles.json`, links) and `gk_loc` is the catalog
+  over it.
+- **Built:** `src/loc/` (zero-copy `GKLC` locale blobs, `Catalog.text/format`, fallback baked per locale, missing keys
+  logged once in dev builds), `tools/loc-bake` (`gabkit.addLocCatalog`, `zig build loc-bake`: validation, generated key
+  enums and typed accessors, missing-cell report, pseudo-locale), `gk_ui.LocBridge` (the `Localize` hook). Guide:
+  [`docs/loc.md`](loc.md), format: [`docs/formats/loc.md`](formats/loc.md). Plurals and gender are reserved, not built.
+- **Game rules** emit string ids, never text.
 
 ### C13. CodeGeneration emitters — Drop
 
@@ -675,7 +678,7 @@ test (wave 1) still passing.
    wave a game can write its battle sim and content behaviours in Zig.
 3. **Flow and persistence.** B6, B9, C8 (envelope, versions, declarative migrations, `std.Io` store), B7
    (columnar, recording, governor). B5 if a roguelike mode needs it.
-4. **Optional.** D1–D6 presentation policy, C4 LiveApply, C12 string catalog, C5 workbench, compat converters.
+4. **Optional.** D1–D6 presentation policy, C4 LiveApply, C5 workbench, compat converters.
 5. **Gated.** E1 and E2, after the security review.
 
 ## Decisions (2026-11-18)

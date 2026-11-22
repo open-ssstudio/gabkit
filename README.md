@@ -32,7 +32,8 @@ cd gum && zig build test-gum -Dgum-project=<path>.gumx   # pixel conformance aga
 | [docs/host.md](docs/host.md) | SDL3 host and SDL GPU drawer, offscreen tools, examples and mobile builds in `host/` |
 | [docs/particles.md](docs/particles.md) | Particle effects: `.zon` format, modules, `particles.System`, hot reload, the `fx-preview` tool, particles vs Effekseer |
 | [docs/anim.md](docs/anim.md) | Frame-by-frame sprites: sprite-bake (scale, Caelus and Aseprite import), `anim` players, texture-array loading, the horde demo |
+| [docs/loc.md](docs/loc.md) | Localization: Lokate GabKit output, `gk-loc-bake`, `Catalog` and generated keys, the UI `LocBridge`, pseudo-locale |
 | [docs/text.md](docs/text.md) | The shaped text engine: HarfBuzz, FreeType SDF, line breaking, atlas, caches, fonts and fallback |
 | [docs/numeric-dmath.md](docs/numeric-dmath.md) | Deterministic simulation math and bit vectors |
-| [docs/formats/](docs/formats/) | On-disk formats: config blob, save, recording, `.uib`, sprite set |
+| [docs/formats/](docs/formats/) | On-disk formats: config blob, save, recording, `.uib`, sprite set, locale blob |
 | [AGENTS.md](AGENTS.md) | Rules for agents changing GabKit; games use the skill in [.agents/skills/gabkit](.agents/skills/gabkit/SKILL.md) |

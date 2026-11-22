@@ -1,0 +1,5 @@
+# gabkit loc missing cells: 2
+# source locale: en; fallback: source-language; policy: warn
+# table	key	locale
+Combat	note	ja
+UI	settings	vi-VN
