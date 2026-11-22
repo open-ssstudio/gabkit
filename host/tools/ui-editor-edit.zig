@@ -45,12 +45,25 @@ pub fn writeAtomic(a: Allocator, io: Io, path: []const u8, bytes: []const u8, fl
     try af.replace(io);
 }
 
+/// Creates a new file `base` in directory `dir_path` with `bytes`, never over an existing one (`error.PathAlreadyExists`): the
+/// text goes to a temporary file that is then linked to its name.
+pub fn writeNew(io: Io, dir_path: []const u8, base: []const u8, bytes: []const u8) !void {
+    var dir = try Io.Dir.cwd().openDir(io, dir_path, .{});
+    defer dir.close(io);
+    var af = try dir.createFileAtomic(io, base, .{ .replace = false });
+    defer af.deinit(io);
+    try af.file.writeStreamingAll(io, bytes);
+    try af.link(io);
+}
+
 /// One undoable edit: the file's text before and after, and where it was made.
 pub const Entry = struct {
     path: []u8,
     doc: []u8,
-    /// The edited node's source path.
+    /// The node selected after the edit (redo), as a source path.
     node: []u8,
+    /// The node selected after undoing it.
+    undo_node: []u8,
     label: []u8,
     before: []u8,
     after: []u8,
@@ -59,6 +72,7 @@ pub const Entry = struct {
         a.free(en.path);
         a.free(en.doc);
         a.free(en.node);
+        a.free(en.undo_node);
         a.free(en.label);
         a.free(en.before);
         a.free(en.after);
@@ -83,20 +97,22 @@ pub const History = struct {
     }
 
     /// Records a new edit; a redo branch is cut off, the oldest step goes past `max_history`.
-    pub fn push(h: *History, path: []const u8, doc: []const u8, node: []const u8, label: []const u8, before: []const u8, after: []const u8) !void {
+    pub fn push(h: *History, path: []const u8, doc: []const u8, node: []const u8, undo_node: []const u8, label: []const u8, before: []const u8, after: []const u8) !void {
         const path_d = try h.a.dupe(u8, path);
         errdefer h.a.free(path_d);
         const doc_d = try h.a.dupe(u8, doc);
         errdefer h.a.free(doc_d);
         const node_d = try h.a.dupe(u8, node);
         errdefer h.a.free(node_d);
+        const undo_d = try h.a.dupe(u8, undo_node);
+        errdefer h.a.free(undo_d);
         const label_d = try h.a.dupe(u8, label);
         errdefer h.a.free(label_d);
         const before_d = try h.a.dupe(u8, before);
         errdefer h.a.free(before_d);
         const after_d = try h.a.dupe(u8, after);
         errdefer h.a.free(after_d);
-        const en: Entry = .{ .path = path_d, .doc = doc_d, .node = node_d, .label = label_d, .before = before_d, .after = after_d };
+        const en: Entry = .{ .path = path_d, .doc = doc_d, .node = node_d, .undo_node = undo_d, .label = label_d, .before = before_d, .after = after_d };
         while (h.list.items.len > h.applied) h.list.pop().?.deinit(h.a);
         try h.list.append(h.a, en);
         if (h.list.items.len > max_history) h.list.orderedRemove(0).deinit(h.a);
@@ -176,6 +192,14 @@ pub fn explain(err: anyerror) []const u8 {
         error.NotARecord => "a field on the way is not a record",
         error.ParseZon => "the edit would leave a file that does not parse",
         error.BakeRejected => "the bake rejects the new value",
+        error.Generated => "a spec generated this node (.generated): change the spec and generate again, not the file",
+        error.RootNode => "the root cannot be deleted, moved or duplicated",
+        error.OwnSubtree => "a node cannot move into its own subtree",
+        error.DuplicateName => "a sibling already has that name",
+        error.InvalidName => "a node name is not empty and has no '/' or '.'",
+        error.Referenced => "a state or exposure of this document addresses the node by path (edit the states first)",
+        error.Mounted => "a mounted child is placed by its mount path and cannot change parent",
+        error.BadIndex => "no such position among the children",
         error.NoDocumentFile => "no file holds this document",
         error.ChangedOnDisk => "the bake rejects the value, and the file changed on disk meanwhile: left as found",
         error.WriteBackFailed => "the bake rejects the value and the old text could not be written back: the file may still hold the rejected text (Undo puts it back)",

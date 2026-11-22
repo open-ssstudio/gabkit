@@ -100,6 +100,9 @@ pub const Prop = struct {
     value: Value = .none,
     /// The reset affordance shows while the value differs from it.
     default: ?Value = null,
+    /// The caller overrides the value (an instance's override of its component): the reset affordance shows whatever
+    /// the value, and says it removes the override.
+    overridden: bool = false,
     /// Number fields (int, float, vec2, rect).
     min: f32 = -100_000,
     max: f32 = 100_000,
@@ -165,6 +168,7 @@ pub const State = struct {
 
 const min_name_w: f32 = 40;
 const reset_tip = "Reset to default";
+const override_tip = "Remove the override";
 
 pub fn release(c: *Controls, ctl: *controls.Control) void {
     const st = ctl.grid orelse return;
@@ -357,7 +361,7 @@ pub fn fillRow(c: *Controls, ci: u32, slot: usize) Error!void {
     try setVisible(c, parts.swatch, !section and p.kind == .color and !mixed);
     try setVisible(c, parts.pick, editable and p.kind == .asset);
     try setVisible(c, parts.text, text_shown);
-    const reset = editable and !mixed and (if (p.default) |d| !same(p, p.value, d) else false);
+    const reset = editable and !mixed and (p.overridden or (if (p.default) |d| !same(p, p.value, d) else false));
     try setVisible(c, parts.reset, reset);
     for (parts.num, 0..) |n, k| try setVisible(c, n, k < nums);
 
@@ -398,7 +402,7 @@ pub fn fillRow(c: *Controls, ci: u32, slot: usize) Error!void {
     tip(c, parts.drop, p.desc);
     tip(c, parts.swatch, p.desc);
     tip(c, parts.pick, p.desc);
-    tip(c, parts.reset, reset_tip);
+    tip(c, parts.reset, if (p.overridden) override_tip else reset_tip);
 }
 
 // ── data ─────────────────────────────────────────────────────────────────────────────────────

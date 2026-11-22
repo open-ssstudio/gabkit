@@ -1,12 +1,13 @@
 // Drives host/tools/ui-editor.zig through the agent path on a copy of the editkit project (--copy-to): the File menu (Reload), the
 // View menu (zoom to fit), a click on the canvas (which selects a source node and shows it in the status bar), a drag of that node
-// (one saved edit), Ctrl+Z (the file is back byte for byte) and a shot.
+// (one saved edit), Ctrl+Z (the file is back byte for byte), one structural edit (Edit > Add Child > Container) with its Ctrl+Z, and
+// a shot.
 // Run: cd host && zig build test-ui-editor-agent
 .{
     .steps = .{
         .{ .tap = .{ .path = "MenuBar/item1" } },
         .{ .expect = .{ .visible = "Menu0" } },
-        .{ .tap = .{ .path = "Menu0/r2" } },
+        .{ .tap = .{ .path = "Menu0/r3" } },
         .{ .expect = .{ .not_visible = "Menu0" } },
         .{ .tap = .{ .path = "MenuBar/item3" } },
         .{ .tap = .{ .path = "Menu0/r4" } },
@@ -23,6 +24,17 @@
         .{ .expect = .{ .text = .{ .path = "Status/Hover", .equals = "undid Move Main" } } },
         .{ .call = .{ .name = "expect_snapshot", .args = "" } },
         .{ .shot = "ui-editor-agent.png" },
+        // A structural edit: Edit > Add Child > Container under the selected node (File > Reload is the third File item).
+        .{ .call = .{ .name = "snapshot", .args = "" } },
+        .{ .tap = .{ .path = "MenuBar/item2" } },
+        .{ .tap = .{ .path = "Menu0/r4" } },
+        .{ .tap = .{ .path = "Menu1/r1" } },
+        .{ .expect = .{ .text = .{ .path = "Status/Hover", .equals = "saved EditKit.ui.zon" } } },
+        .{ .expect = .{ .text = .{ .path = "Status/Sel", .equals = "selected: Main/Container" } } },
+        .{ .shot = "ui-editor-agent-added.png" },
+        .{ .key_raw = .{ .code = 122, .mod = 64 } },
+        .{ .expect = .{ .text = .{ .path = "Status/Hover", .equals = "undid Add Container to Main" } } },
+        .{ .call = .{ .name = "expect_snapshot", .args = "" } },
         .quit,
     },
 }

@@ -1,0 +1,12 @@
+// The list "Add component instance" shows: the project's components to pick one from.
+.{
+    .kind = .component,
+    .name = "EdPickPop",
+    .root = .{
+        .name = "EdPickPop",
+        .size = .{ .w = 220, .h = 220 },
+        .children = .{
+            .{ .name = "List", .instance = "EkListBox", .overrides = .{ .w = 220, .h = 220 } },
+        },
+    },
+}

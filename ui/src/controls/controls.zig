@@ -127,7 +127,7 @@
 //!   shows it and raises nothing); `setPropMixed` shows `—`. A click on a string or number raises `edit_request`
 //!   (`aux` = the field of a vec2 or rect; the caller swaps in a `TextInput` over `propRowNode`), a swatch
 //!   `color_request`, a pick button `pick_request`, the reset button `reset` (shown while the value differs from
-//!   `Prop.default`), a section header toggles (`toggled`). The tooltip of a property is its description. A node
+//!   `Prop.default`, or while `Prop.overridden`), a section header toggles (`toggled`). The tooltip of a property is its description. A node
 //!   `Divider` bound as a `draggable` resizes the shared name column (`setNameWidth`, `nameWidth`).
 //! * Both allocate in `setRows`, `setNodes` and `setProps` (and then only when the data outgrew the capacity of an earlier
 //!   call); folding, selection, dragging, editing, scrolling, `poll` and `step` allocate nothing once the text engine

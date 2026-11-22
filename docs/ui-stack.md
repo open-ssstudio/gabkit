@@ -895,7 +895,15 @@ Features, in the order they ship:
    rebakes. An edit the bake rejects is written back to the previous text. A file changed outside the editor is
    never overwritten: its undo history is dropped and later edits apply on top of the outside text. Properties that
    the active state patches on the node, and offsets coupled to a state-patched axis, are refused until U6.
-3. **Structure:** create, delete, duplicate, reparent; instance a component; edit overrides.
+3. **Structure (done, U6a):** add (container, sprite, text, component instance), duplicate, delete, move (up, down, drag
+   into, before or after in the tree) and rename, from the Edit menu, the hierarchy's context menu, Ctrl+D, Delete and
+   F2; instances show their overrides in the inspector with set and reset. Each operation is one undo step with a
+   label and goes through the same write path as property edits (`zon_edit` re-parses, the bake rejection is written
+   back, an outside change is never overwritten). A delete, rename or reparent of a node that the document's own
+   `.states` or `.exposes` address by path is refused, not rewritten (cross-document references are left to the bake).
+   A node marked `.generated = true` (source-only marker, inherited by its subtree; a generator sets
+   it) is read-only: the editor and `zon_edit` refuse every edit and point to the spec. File > New document creates
+   `NewScreenN.ui.zon`.
 4. **States:** edit state categories, preview a state, scrub a transition.
 5. **Assets:** the texture and nine-slice picker, palette tints, text styles, the localization keys and a
    language preview (pseudo-localization and +35% length).
