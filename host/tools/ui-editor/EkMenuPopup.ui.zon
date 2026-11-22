@@ -1,4 +1,4 @@
-// A menu popup: its children are the row pool of `menus.zig` (16 rows); the root's sprite is the 1 px border.
+// A menu popup: its children are the row pool of `menus.zig` (32 rows: the Language menu of a big catalog needs them); the root's sprite is the 1 px border.
 .{
     .kind = .component,
     .name = "EkMenuPopup",
@@ -25,6 +25,22 @@
             .{ .name = "r14", .instance = "EkMenuRow" },
             .{ .name = "r15", .instance = "EkMenuRow" },
             .{ .name = "r16", .instance = "EkMenuRow" },
+            .{ .name = "r17", .instance = "EkMenuRow" },
+            .{ .name = "r18", .instance = "EkMenuRow" },
+            .{ .name = "r19", .instance = "EkMenuRow" },
+            .{ .name = "r20", .instance = "EkMenuRow" },
+            .{ .name = "r21", .instance = "EkMenuRow" },
+            .{ .name = "r22", .instance = "EkMenuRow" },
+            .{ .name = "r23", .instance = "EkMenuRow" },
+            .{ .name = "r24", .instance = "EkMenuRow" },
+            .{ .name = "r25", .instance = "EkMenuRow" },
+            .{ .name = "r26", .instance = "EkMenuRow" },
+            .{ .name = "r27", .instance = "EkMenuRow" },
+            .{ .name = "r28", .instance = "EkMenuRow" },
+            .{ .name = "r29", .instance = "EkMenuRow" },
+            .{ .name = "r30", .instance = "EkMenuRow" },
+            .{ .name = "r31", .instance = "EkMenuRow" },
+            .{ .name = "r32", .instance = "EkMenuRow" },
         },
     },
 }

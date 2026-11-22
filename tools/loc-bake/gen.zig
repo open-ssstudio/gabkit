@@ -58,7 +58,7 @@ fn write(w: *std.Io.Writer, in: Input) std.Io.Writer.Error!void {
     for (in.tables) |t| total += @intCast(t.keys.len);
     try w.print("/// Entries per locale blob.\npub const entry_count: u32 = {d};\n\n", .{total});
     try w.writeAll("/// `file` is the blob's name next to this module.\npub const Locale = struct { code: []const u8, name: []const u8, file: []const u8, pseudo: bool };\n");
-    try w.writeAll("/// The source language first, then the other languages in languages.json order, then `pseudo` when baked.\npub const locales = [_]Locale{\n");
+    try w.writeAll("/// The source language first, then the other languages in languages.json order, then `pseudo` and `length` when baked; `.pseudo` marks both as preview locales.\npub const locales = [_]Locale{\n");
     for (in.locales) |l| try w.print("    .{{ .code = \"{f}\", .name = \"{f}\", .file = \"{f}\", .pseudo = {} }},\n", .{
         std.zig.fmtString(l.code), std.zig.fmtString(l.name), std.zig.fmtString(l.file), l.pseudo,
     });

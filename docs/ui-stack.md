@@ -937,8 +937,35 @@ Features, in the order they ship:
    - *Refused:* a rename or delete of a category or state that a `.state` selection, override or exposure of the same
      document names (`Referenced`; references in other documents are left to the bake and its write-back), a generated
      target, and a state or category that comes from a component rather than the document's own `.states`.
-5. **Assets:** the texture and nine-slice picker, palette tints, text styles, the localization keys and a
-   language preview (pseudo-localization and +35% length).
+5. **Assets (done, U6c):** pickers for the project's assets; every pick is a normal edit (`commitChange`, one labelled
+   undo step, recorded into a previewed state, refused on a generated node).
+   - *Pick button* (`Prop.pick`, event `pick_request`) on a texture, a tint and a text row opens one popup with a list, a
+     search field and a preview (`EdAssetPop.ui.zon`). Arrow keys, Page Up and Down move the highlight and a hover preview
+     touches only the popup; **Enter or a click writes, Escape writes nothing**.
+   - *Texture:* every `.png` under the project (depth 5), listed by project-relative path with its size; the thumbnail shows
+     it. The value is written relative to the document's `.asset_root` (`zon_edit.assetRoot`). A nine-slice adds a Border field
+     whose Enter writes `border` (the format has one shared border), and four slice lines over the thumbnail follow the field.
+   - *Palette tint:* the project palette (`palette.json`, or `--palette`; a reload, New and a style reopen look for `palette.json` again unless `--palette` was given) as a list with swatches; the written value is the
+     palette NAME (`.tint = "sky"`), never its hex, and the row shows the name beside the swatch (the baked model only has the
+     colour, so the editor reads the authored text with `zon_edit.authoredString`). Hex stays possible: a click on the swatch
+     edits it. A list replaces the full HSV picker for palette picks (the grid still has no colour picker).
+   - *Text style:* a dropdown of the font map's families (`fonts.zon`, or `--font-map`); a style the map lacks shows as
+     `Style (unknown)`. Without a font map the documents' own styles are listed. The editor registers every listed style
+     in its text engine (16 px) so a pick bakes.
+   - *Localization:* a searchable list of the loc catalog's keys with their source text; Pick on a literal text row turns it
+     into a key (`.str = .{ .key = ... }`). A key the catalog lacks shows as `Key (missing)` and is said once in the console.
+     The catalog comes from `--loc DIR`, else `<project>/loc/`: a loc-bake source directory (`languages.json` + CSV) is baked
+     in process with the pseudo and length locales, a directory of `.gkloc` blobs is loaded as is. The canvas shows localized
+     text through `ui.LocBridge` (an empty rich-tag name table; `HotReload` keeps the localizer across a reload).
+   - *Language preview:* View > Language lists the source, each translation, `pseudo` (accents, +35%), `length` (+35% only)
+     and "Keys (no catalog)" (the menu holds 32 items: with more locales the translations past the room are left out and the console
+     says so, while `pseudo`, `length` and Keys stay listed; a real locale named `pseudo` or `length` is kept and its preview skipped, with a
+     console note). It switches the bridge, is editor-only, is never written and resets to the source when the
+     project reopens. Outlining overflowing text is deferred (the editor sets no text arguments).
+   - *Checks:* `zig build ui-editor -- --check` has an assets suite on `host/tools/ui-editor-testdata/assets` (byte-exact
+     writes with undo and redo, search and hover not written, refusals, recording, the language switch, 0 bytes on a warm
+     frame with the picker and pseudo on) and builds a screen from File > New with every value from a picker, compared
+     with `ui-editor-testdata/assets-expected/NewScreen.ui.zon`.
 
 Run it with `cd host && zig build ui-editor -- [PROJECT_DIR | FILE.ui.zon]`; options and agent commands are in
 [host.md, UI editor](host.md#ui-editor).
@@ -991,7 +1018,7 @@ edits.
 | U4d | Game widgets: slider and number field, a long recycled list (fixed and dynamic row heights), a popup layer with dropdown and tooltip, text input scroll-to-caret and multi-line (done: widget tests in `widgets_test.zig`, gallery tabs two and three and the long field and notes box, `--check`) | Each widget has tests, a gallery entry and a headless check |
 | U4e | Editor widgets: tree view and property grid (done: `tree.zig`, `props.zig`, `tree_test.zig`, `props_test.zig`, `zig build editor-widgets-demo`), colour picker, menu bar and context menus, splitter panels, an editor skin (done: menus, splitters, colour picker, the skin and `zig build editkit-demo` with `--check` and `--shot`) | The editor's panels are `.ui.zon` built from them |
 | U5 | Editor: viewer and inspector (done: U5a `zon_edit` in-place patcher, U5b viewer, U5c inspector with write on commit; `zig build ui-editor -- --check`) | Open, preview, select, edit, drag, undo, save back |
-| U6 | Editor: structure, states, assets | A new screen built only in the editor |
+| U6 | Editor: structure (done, U6a), states (done, U6b), assets (done, U6c) | A new screen built only in the editor (`--check` builds one from File > New with pickers and compares the file) |
 | U7 | Text: right-to-left and complex scripts | Arabic and Hebrew with mirrored layouts, Thai and Devanagari, against the corpora |
 
 U3 and U5 can run alongside U2 once the format (U1) is fixed. U4a, U4b and U3b run in parallel after U2 and U3. U5 and

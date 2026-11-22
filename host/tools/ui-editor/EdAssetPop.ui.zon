@@ -1,0 +1,32 @@
+// The asset picker: textures, palette colours and loc keys share it. A search field over a list on the left, a preview on
+// the right: `Thumb` shows the texture (a runtime texture the drawer fills; `L0`..`L3` are the nine-slice lines over it),
+// `Chip` the palette colour, `Info` the facts of the highlighted row. `Border` edits the nine-slice border. Nothing here is
+// written to the document until a row is chosen (a click, or Enter) or the border is committed with Enter.
+.{
+    .kind = .component,
+    .name = "EdAssetPop",
+    .root = .{
+        .name = "EdAssetPop",
+        .size = .{ .w = 460, .h = 292 },
+        .children = .{
+            .{ .name = "Frame", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "#2B5EA6" } },
+            .{ .name = "Bg", .size = .{ .w = .{ .parent = -2 }, .h = .{ .parent = -2 } }, .offset = .{ 1, 1 }, .sprite = .{ .tex = "white.png", .tint = "#2D3039" } },
+            .{ .name = "Title", .size = .{ .w = .{ .parent = -16 }, .h = 22 }, .offset = .{ 8, 4 }, .text = .{ .style = "ui", .str = "Pick", .halign = .start, .valign = .center, .wrap = .none, .tint = "#D6D9E0" } },
+            .{ .name = "Search", .instance = "EkField", .overrides = .{ .x = 8, .y = 28, .w = 250, .@"Placeholder.text" = "Search" } },
+            .{ .name = "List", .instance = "EkListBox", .overrides = .{ .x = 8, .y = 56, .w = 250, .h = 200 } },
+            .{ .name = "Hint", .size = .{ .w = 250, .h = 18 }, .offset = .{ 8, 262 }, .text = .{ .style = "ui", .str = "Enter or a click chooses, Escape cancels", .halign = .start, .valign = .center, .wrap = .none, .tint = "#8C92A1" } },
+            .{ .name = "PrevBox", .size = .{ .w = 186, .h = 150 }, .offset = .{ 266, 28 }, .children = .{
+                .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "#16171B" } },
+                .{ .name = "Thumb", .size = .{ .w = 100, .h = 100 }, .visible = false, .sprite = .{ .tex = "white.png", .tint = "#FFFFFF" } },
+                .{ .name = "Chip", .size = .{ .w = .{ .parent = -20 }, .h = .{ .parent = -20 } }, .offset = .{ 10, 10 }, .visible = false, .sprite = .{ .tex = "white.png", .tint = "#FFFFFF" } },
+                .{ .name = "L0", .size = .{ .w = 1, .h = 10 }, .visible = false, .sprite = .{ .tex = "white.png", .tint = "#FFB84D" } },
+                .{ .name = "L1", .size = .{ .w = 1, .h = 10 }, .visible = false, .sprite = .{ .tex = "white.png", .tint = "#FFB84D" } },
+                .{ .name = "L2", .size = .{ .w = 10, .h = 1 }, .visible = false, .sprite = .{ .tex = "white.png", .tint = "#FFB84D" } },
+                .{ .name = "L3", .size = .{ .w = 10, .h = 1 }, .visible = false, .sprite = .{ .tex = "white.png", .tint = "#FFB84D" } },
+            } },
+            .{ .name = "Info", .size = .{ .w = 186, .h = 56 }, .offset = .{ 266, 184 }, .text = .{ .style = "ui", .str = "", .halign = .start, .valign = .start, .wrap = .word, .tint = "#8C92A1" } },
+            .{ .name = "BorderLabel", .size = .{ .w = 50, .h = 22 }, .offset = .{ 266, 258 }, .visible = false, .text = .{ .style = "ui", .str = "Border", .halign = .start, .valign = .center, .wrap = .none, .tint = "#8C92A1" } },
+            .{ .name = "Border", .instance = "EkField", .overrides = .{ .x = 320, .y = 258, .w = 70, .visible = false } },
+        },
+    },
+}

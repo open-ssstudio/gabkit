@@ -1762,3 +1762,32 @@ test "a root instance's own state selection names this document's states" {
     // The state nothing selects stays editable.
     try src.renameState("own", "b", "c");
 }
+
+test "authoredString reads the text a string property is written as, assetRoot the document's root" {
+    const text =
+        \\.{
+        \\    .kind = .screen,
+        \\    .name = "S",
+        \\    .asset_root = "../Kit",
+        \\    .root = .{ .name = "S", .size = .{ .w = 100, .h = 100 }, .children = .{
+        \\        .{ .name = "Tinted", .size = .{ .w = 10, .h = 10 }, .sprite = .{ .tex = "a.png", .tint = "gold" } },
+        \\        .{ .name = "Plain", .size = .{ .w = 10, .h = 10 }, .sprite = .{ .tex = "a.png" } },
+        \\        .{ .name = "Bare", .size = .{ .w = 10, .h = 10 } },
+        \\    } },
+        \\}
+    ;
+    var src = try Source.init(gpa, text);
+    defer src.deinit();
+    const asset_root = (try src.assetRoot()).?;
+    defer gpa.free(asset_root);
+    try testing.expectEqualStrings("../Kit", asset_root);
+    const ref = src.findNode(&.{ "S", "Tinted" }).?;
+    const tint = (try src.authoredString(ref, .tint)).?;
+    defer gpa.free(tint);
+    try testing.expectEqualStrings("gold", tint);
+    const tex = (try src.authoredString(ref, .tex)).?;
+    defer gpa.free(tex);
+    try testing.expectEqualStrings("a.png", tex);
+    try testing.expect((try src.authoredString(src.findNode(&.{ "S", "Plain" }).?, .tint)) == null);
+    try testing.expectError(error.Unmappable, src.authoredString(src.findNode(&.{ "S", "Bare" }).?, .tint));
+}

@@ -97,7 +97,7 @@ colour picker.
 
 ## UI editor
 
-`zig build ui-editor -- [PROJECT_DIR | FILE.ui.zon] [--doc NAME] [--palette FILE.json] [--copy-to DIR] [--scratch DIR]`
+`zig build ui-editor -- [PROJECT_DIR | FILE.ui.zon] [--doc NAME] [--palette FILE.json] [--loc DIR] [--font-map FILE.zon] [--copy-to DIR] [--scratch DIR]`
 opens a GabKit UI project (`tools/ui-editor.zig`, panels in `tools/ui-editor/*.ui.zon`, design in
 [ui-stack.md section 7](ui-stack.md#7-editor)). A file argument opens its directory as the project with that document
 selected.
@@ -124,6 +124,19 @@ selected.
   another state is picked. The slider scrubs the transition from the previous state to the previewed one; Play and Stop
   drive it; while a scrub is active the inspector is read-only (Stop makes it editable) and a canvas press ends it. The selection and the scrub are editor-only. Refusals (a state a selection names, a generated node) are
   console messages. No new agent commands: `smoke.zon` drives the tab with taps.
+- **Assets** (U6c): the Pick button (the "⋮" beside a texture, a tint or a text value) opens a popup with a search field, a list
+  and a preview; Up, Down, Page Up and Page Down move the highlight, **Enter or a click writes**, Escape closes without writing.
+  Texture: the project's `.png` files, written relative to the document's `.asset_root`; a nine-slice also shows its slice lines
+  and a Border field (Enter writes the shared `border`). Tint: the palette's names (written as the name, not hex; the row shows
+  it; a click on the swatch still takes hex). Text: a loc key (the source text is searched too); Style is a dropdown of the font
+  map. A key the catalog lacks and a style the font map lacks are flagged in the inspector and the console. View > Language
+  previews the source, each translation, `pseudo`, `length` (+35%) and the bare keys on the canvas (32 menu items at most:
+  past that translations are left out, said in the console); it is never written and resets on reopen. Where the editor looks: the palette is `--palette` or `<project>/palette.json` (`{ "name": "#RRGGBB" }`),
+  the font map `--font-map` or `<project>/fonts.zon`, the loc source `--loc DIR` or `<project>/loc/` (a loc-bake source with
+  `languages.json` and CSVs, baked in process, or a directory of `.gkloc` files); File > Reload reads them again. A missing
+  one leaves its picker off with a console line. `--shot` takes `--shot-node PATH`, `--shot-pick texture|palette|key` and
+  `--shot-lang CODE|pseudo|length|keys` to show a node, a picker and a language. `tools/ui-editor-testdata/assets` is a small
+  sample project (textures, palette, font map, loc source) that the checks and the shots use.
 - **`--copy-to DIR`** edits a copy. Every copy holds a `.ui-editor-copy` marker; an existing DIR is replaced only when it
   holds that marker, an empty directory is reused, and anything else is refused (`CopyDestinationNotEmpty`), as are a
   file, a symlink, a DIR equal to, inside or containing the project, and a DIR equal to or containing the working
@@ -132,13 +145,14 @@ selected.
   so a plain run never edits tracked files and keeps its edits; delete the copy to start from the sample again. The status
   bar says when the open project is a copy. A `..` through a directory that does not exist is refused.
 - **`--check`** runs the headless checks (inspector edits, structure and state operations with undo, previews, recording, scrub against the runtime's own blend, refusals and a document built
-  from File > New document, atomic writes, copies, 0 bytes per warm frame for drags, previews, scrubs and menus); **`--shot FILE.png`** renders the editor on a copy.
+  from File > New document, the asset pickers with a screen built from them, atomic writes, copies, 0 bytes per warm frame for drags, previews, scrubs, menus and the picker); **`--shot FILE.png`** renders the editor on a copy.
 - **Agent commands** (agent control, below): `snapshot` stores the open document's file text and `expect_snapshot`
-  fails unless the file still equals it; `zig build test-ui-editor-agent` drives `tools/ui-editor/smoke.zon` on a copy in
+  fails unless the file still equals it; `pick_texture` (args: a node path) selects it and opens its texture picker; `zig build test-ui-editor-agent` drives `tools/ui-editor/smoke.zon` on a copy in
   `artifacts/ui-editor-agent-project`.
-- Known gaps: zoom scales the 1x render (text blurs above 100%); the previewed document runs without Controls; no colour
-  picker in the grid (type hex); texture and style are plain strings; `tools/editkit` opens only through `--editkit=DIR`
-  because its icon atlas is generated.
+- Known gaps: zoom scales the 1x render (text blurs above 100%); the previewed document runs without Controls; no HSV colour
+  picker in the grid (palette names from a list, or type hex); text overflow is not outlined in the language preview; the loc
+  rich-tag name table is empty (a key that uses `<icon=...>` or custom tags falls back to its baked source);
+  `tools/editkit` opens only through `--editkit=DIR` because its icon atlas is generated.
 
 Source-breaking changes of the editor widgets (U4e): `gk_ui_controls.Key` gained `f10` and `alt`, `Mods` gained `alt` (a
 third bit, so code that packs it as two bits changes), and `host.app.Event` gained `secondary_down` and `alt_tap` (both

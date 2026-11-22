@@ -1,0 +1,1 @@
+{ "version": 1, "source": "en", "tables": ["UI"], "locales": [{ "code": "en", "name": "English" }, { "code": "fr", "name": "French" }] }

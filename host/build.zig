@@ -1062,6 +1062,20 @@ fn addEditkitDemo(b: *std.Build, m: Modules, skin: gabkit_ui_build.UiBake, icons
 fn addUiEditor(b: *std.Build, m: Modules, skin: gabkit_ui_build.UiBake, icons: std.Build.LazyPath) *std.Build.Step.Compile {
     const exe = executable(b, m, "ui-editor", "tools/ui-editor.zig");
     exe.root_module.addImport("gk_ui_controls", m.ui.module("gk_ui_controls"));
+    // The loc catalog and the in-process loc baker (language preview). The baker's rich-text checks come from the UI
+    // package's own `gk_ui_text_api`, the module the UI already imports.
+    const gabkit = b.dependency("gabkit", .{ .target = m.host.resolved_target.?, .optimize = m.host.optimize.? });
+    const gk_loc = gabkit.module("gk_loc");
+    exe.root_module.addImport("gk_loc", gk_loc);
+    exe.root_module.addImport("gk_loc_bake", b.createModule(.{
+        .root_source_file = gabkit.path("tools/loc-bake/root.zig"),
+        .target = m.host.resolved_target.?,
+        .optimize = m.host.optimize.?,
+        .imports = &.{
+            .{ .name = "gk_loc", .module = gk_loc },
+            .{ .name = "gk_ui_text_api", .module = m.ui.module("gk_ui_text_api") },
+        },
+    }));
     exe.root_module.addAnonymousImport("ui-editor.uib", .{ .root_source_file = skin.uib });
     exe.root_module.addAnonymousImport("white.png", .{ .root_source_file = b.path("tools/ui-editor/white.png") });
     exe.root_module.addAnonymousImport("icons.png", .{ .root_source_file = icons.path(b, "icons.png") });

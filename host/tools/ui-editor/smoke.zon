@@ -1,7 +1,7 @@
 // Drives host/tools/ui-editor.zig through the agent path on a copy of the editkit project (--copy-to): the File menu (Reload), the
 // View menu (zoom to fit), a click on the canvas (which selects a source node and shows it in the status bar), a drag of that node
 // (one saved edit), Ctrl+Z (the file is back byte for byte), one structural edit (Edit > Add Child > Container) with its Ctrl+Z,
-// one state edit (States tab, +State) with its Ctrl+Z, and a shot.
+// one state edit (States tab, +State) with its Ctrl+Z, one asset pick (the texture picker, searched, chosen with Enter) with its Ctrl+Z, and shots.
 // Run: cd host && zig build test-ui-editor-agent
 .{
     .steps = .{
@@ -34,6 +34,17 @@
         .{ .shot = "ui-editor-agent-added.png" },
         .{ .key_raw = .{ .code = 122, .mod = 64 } },
         .{ .expect = .{ .text = .{ .path = "Status/Hover", .equals = "undid Add Container to Main" } } },
+        .{ .call = .{ .name = "expect_snapshot", .args = "" } },
+        // An asset pick: the texture picker of Bg opens, a search narrows it, Enter writes; Ctrl+Z restores the file.
+        .{ .call = .{ .name = "snapshot", .args = "" } },
+        .{ .call = .{ .name = "pick_texture", .args = "Bg" } },
+        .{ .wait_frames = 3 },
+        .{ .text = "icons" },
+        .{ .shot = "ui-editor-agent-picker.png" },
+        .{ .key_raw = .{ .code = 13 } },
+        .{ .expect = .{ .text = .{ .path = "Status/Hover", .equals = "saved EditKit.ui.zon" } } },
+        .{ .key_raw = .{ .code = 122, .mod = 64 } },
+        .{ .expect = .{ .text = .{ .path = "Status/Hover", .equals = "undid Set Texture on Bg" } } },
         .{ .call = .{ .name = "expect_snapshot", .args = "" } },
         // A state edit: the States tab, +State adds and previews a state; Ctrl+Z restores the file.
         .{ .call = .{ .name = "snapshot", .args = "" } },

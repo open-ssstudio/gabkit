@@ -8,6 +8,12 @@ const Allocator = std.mem.Allocator;
 
 pub const code = "pseudo";
 pub const name = "Pseudo (accented, +35%)";
+/// The length-only preview locale: the source text with the +35% padding and nothing else changed, so a layout
+/// can be checked against longer translations without the accents hiding the real words.
+pub const length_code = "length";
+pub const length_name = "Length (+35%)";
+
+pub const Mode = enum { pseudo, length };
 
 /// Distinct number symbols, so a number that the game formatted by hand or a specifier that no locale handled stands
 /// out: Arabic decimal separator, a dot above for the group separator and the Arabic percent sign.
@@ -28,9 +34,16 @@ pub const filler = '~';
 
 /// Transform GKRT markup. Empty input (an intentionally empty string) stays empty.
 pub fn transform(a: Allocator, markup: []const u8) Allocator.Error![]u8 {
+    return transformMode(a, markup, .pseudo);
+}
+
+/// `transform` in one of two modes: `.pseudo` accents the letters, wraps the text in guillemets and pads it by 35%;
+/// `.length` only pads it (the same count of `~` fillers after the unchanged text).
+pub fn transformMode(a: Allocator, markup: []const u8, mode: Mode) Allocator.Error![]u8 {
     if (markup.len == 0) return a.alloc(u8, 0);
+    const accent = mode == .pseudo;
     var out: std.ArrayList(u8) = .empty;
-    try out.appendSlice(a, open);
+    if (accent) try out.appendSlice(a, open);
     var letters: usize = 0;
     var i: usize = 0;
     var directive = false;
@@ -66,12 +79,12 @@ pub fn transform(a: Allocator, markup: []const u8) Allocator.Error![]u8 {
                 i += n;
             },
             'a'...'z' => {
-                try out.appendSlice(a, lower[c - 'a']);
+                if (accent) try out.appendSlice(a, lower[c - 'a']) else try out.append(a, c);
                 letters += 1;
                 i += 1;
             },
             'A'...'Z' => {
-                try out.appendSlice(a, upper[c - 'A']);
+                if (accent) try out.appendSlice(a, upper[c - 'A']) else try out.append(a, c);
                 letters += 1;
                 i += 1;
             },
@@ -86,7 +99,7 @@ pub fn transform(a: Allocator, markup: []const u8) Allocator.Error![]u8 {
     }
     const pad = (letters * 35 + 99) / 100;
     try out.appendNTimes(a, filler, pad);
-    try out.appendSlice(a, close);
+    if (accent) try out.appendSlice(a, close);
     return out.items;
 }
 
@@ -109,4 +122,14 @@ test "accents, padding, tags, arguments and directives" {
     try std.testing.expect(std.mem.indexOf(u8, spec, "{2:D3}") != null);
     try std.testing.expect(std.mem.indexOf(u8, tagged, "\\<") != null);
     try std.testing.expect(std.mem.indexOf(u8, tagged, "[[prediction:slot]]") != null);
+}
+
+test "length mode keeps the text and only pads it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("", try transformMode(a, "", .length));
+    try std.testing.expectEqualStrings("Play~~", try transformMode(a, "Play", .length));
+    const tagged = try transformMode(a, "<b>Hi</b> {0}", .length);
+    try std.testing.expect(std.mem.startsWith(u8, tagged, "<b>Hi</b> {0}~"));
 }

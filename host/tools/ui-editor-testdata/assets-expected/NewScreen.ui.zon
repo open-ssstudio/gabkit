@@ -1,0 +1,6 @@
+.{
+    .kind = .screen,
+    .name = "NewScreen",
+    .canvas = .{ 1280, 720 },
+    .root = .{ .name = "Root", .children = .{ .{ .name = "Nine", .size = .{ .w = 64, .h = 64 }, .nine = .{ .tex = "tex/frame.png", .border = 6 } }, .{ .name = "Sprite", .size = .{ .w = 64, .h = 64 }, .sprite = .{ .tex = "tex/gem.png", .tint = "gold" } }, .{ .name = "Text", .size = .{ .w = 160, .h = 24 }, .text = .{ .style = "title", .str = .{ .key = "UI.quests" }, .tint = "ink" } } } },
+}
