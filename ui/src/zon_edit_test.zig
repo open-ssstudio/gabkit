@@ -1332,6 +1332,119 @@ test "a generated node and its subtree refuse every edit" {
     _ = try src.insertChild(h, 0, .{ .plain = .{ .name = "N" } });
 }
 
+/// A text whose every line end is CRLF: no stray `\r`, no bare `\n`.
+fn expectPureCrlf(text: []const u8) !void {
+    try testing.expect(std.mem.indexOf(u8, text, "\r\r") == null);
+    var i: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, text, i, '\n')) |at| : (i = at + 1) {
+        try testing.expect(at > 0 and text[at - 1] == '\r');
+    }
+    var j: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, text, j, '\r')) |at| : (j = at + 1) {
+        try testing.expect(at + 1 < text.len and text[at + 1] == '\n');
+    }
+}
+
+test "duplicate and move keep a CRLF file pure CRLF, however often they run" {
+    const crlf = try std.mem.replaceOwned(u8, gpa, head ++ tree_body ++ tail, "\n", "\r\n");
+    defer gpa.free(crlf);
+    var src = try Source.init(gpa, crlf);
+    defer src.deinit();
+    _ = try src.duplicateNode(try refOf(&src, &.{ "Root", "A" }));
+    try expectPureCrlf(src.text());
+    try expectShape(src.text(), "Root(A(K,L),A2(K,L),B,C)");
+    // Moves to the front, into a node with children, into a leaf and back out, repeatedly.
+    for (0..3) |_| {
+        _ = try src.moveNode(try refOf(&src, &.{ "Root", "C" }), .{ .ordinal = 0 }, 0);
+        try expectPureCrlf(src.text());
+        _ = try src.moveNode(try refOf(&src, &.{ "Root", "B" }), try refOf(&src, &.{ "Root", "A" }), 1);
+        try expectPureCrlf(src.text());
+        _ = try src.moveNode(try refOf(&src, &.{ "Root", "A", "L" }), try refOf(&src, &.{ "Root", "C" }), 0);
+        try expectPureCrlf(src.text());
+        _ = try src.moveNode(try refOf(&src, &.{ "Root", "C", "L" }), try refOf(&src, &.{ "Root", "A" }), 0);
+        _ = try src.moveNode(try refOf(&src, &.{ "Root", "A", "B" }), .{ .ordinal = 0 }, 3);
+        try expectPureCrlf(src.text());
+    }
+    // An insert into an empty list and a delete too.
+    const n = try src.insertChild(try refOf(&src, &.{ "Root", "B" }), 0, .{ .plain = .{ .name = "N" } });
+    try expectPureCrlf(src.text());
+    _ = n;
+    try src.removeNode(try refOf(&src, &.{ "Root", "B", "N" }));
+    try expectPureCrlf(src.text());
+}
+
+test "a move carries the trailing comment of its line, and takes a comment above only when it stands alone" {
+    var src = try Source.init(gpa, head ++ tree_body ++ tail);
+    defer src.deinit();
+    // B has `// trailing` on its line: it moves with B, to the front and into another node.
+    _ = try src.moveNode(try refOf(&src, &.{ "Root", "B" }), .{ .ordinal = 0 }, 0);
+    try testing.expect(std.mem.indexOf(u8, src.text(), "    .{ .name = \"B\" }, // trailing\n    // the first\n") != null);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, src.text(), "// trailing"));
+    _ = try src.moveNode(try refOf(&src, &.{ "Root", "B" }), try refOf(&src, &.{ "Root", "C" }), 0);
+    try expectShape(src.text(), "Root(A(K,L),C(B))");
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, src.text(), "// trailing"));
+    // K's `// kid` goes with it to the end of the root's list (an own-line entry with a comma).
+    _ = try src.moveNode(try refOf(&src, &.{ "Root", "A", "K" }), .{ .ordinal = 0 }, 2);
+    try testing.expect(std.mem.indexOf(u8, src.text(), ".{ .name = \"K\" }, // kid\n") != null);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, src.text(), "// kid"));
+    // A node that shares its line takes no comment above it and leaves none duplicated.
+    const shared = head ++ "    // about A\n    .{ .name = \"A\" }, .{ .name = \"B\" },\n" ++ tail;
+    var two = try Source.init(gpa, shared);
+    defer two.deinit();
+    _ = try two.moveNode(try refOf(&two, &.{ "Root", "A" }), .{ .ordinal = 0 }, 1);
+    try expectShape(two.text(), "Root(B,A)");
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, two.text(), "// about A"));
+    try testing.expect(std.mem.indexOf(u8, two.text(), "// about A\n    .{ .name = \"B\" }") != null);
+    // A one-line list with a trailing comment is made multi-line, not commented out.
+    var one = try Source.init(gpa, ".{ .kind = .screen, .name = \"S\", .root = .{ .name = \"Root\", .children = .{\n    .{ .name = \"A\" }, // note\n    .{ .name = \"B\", .children = .{ .{ .name = \"K\" } } },\n} } }\n");
+    defer one.deinit();
+    _ = try one.moveNode(try refOf(&one, &.{ "Root", "A" }), try refOf(&one, &.{ "Root", "B" }), 1);
+    try expectShape(one.text(), "Root(B(K,A))");
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, one.text(), "// note"));
+}
+
+const wrapped_doc =
+    ".{ .kind = .screen, .name = \"S\", .root = .{ .name = \"Root\", .children = .{\n" ++
+    "    .{ .name = \"Wrap\", .children = .{ .{ .name = \"G\", .generated = true } } },\n" ++
+    "    .{ .name = \"H\" },\n" ++
+    "} } }\n";
+
+test "generated content is not deleted, copied, renamed or re-parented through an ancestor" {
+    var src = try Source.init(gpa, wrapped_doc);
+    defer src.deinit();
+    const wrap = try refOf(&src, &.{ "Root", "Wrap" });
+    const h = try refOf(&src, &.{ "Root", "H" });
+    try testing.expect(!src.isGenerated(wrap));
+    try testing.expectError(error.Generated, src.removeNode(wrap));
+    try testing.expectError(error.Generated, src.duplicateNode(wrap));
+    try testing.expectError(error.Generated, src.renameNode(wrap, "Other"));
+    try testing.expectError(error.Generated, src.moveNode(wrap, h, 0));
+    try testing.expectEqualStrings(wrapped_doc, src.text());
+    // Reordering within the parent moves the text unchanged and keeps every path below it; adding beside the
+    // generated node, and editing the ancestor itself, are fine.
+    _ = try src.moveNode(wrap, .{ .ordinal = 0 }, 1);
+    try expectShape(src.text(), "Root(H,Wrap(G))");
+    _ = try src.insertChild(try refOf(&src, &.{ "Root", "Wrap" }), 1, .{ .plain = .{ .name = "N" } });
+    try src.setProperty(try refOf(&src, &.{ "Root", "Wrap" }), .alpha, .{ .byte = 9 });
+    // The marked node itself still refuses.
+    try testing.expectError(error.Generated, src.removeNode(try refOf(&src, &.{ "Root", "Wrap", "G" })));
+}
+
+test "node names from component names" {
+    const a = try Source.nameFromComponent(gpa, "Kit/ItemCell");
+    defer gpa.free(a);
+    try testing.expectEqualStrings("ItemCell", a);
+    const b = try Source.nameFromComponent(gpa, "Kit/Sub/Item.Cell");
+    defer gpa.free(b);
+    try testing.expectEqualStrings("Item_Cell", b);
+    const c = try Source.nameFromComponent(gpa, "Plain");
+    defer gpa.free(c);
+    try testing.expectEqualStrings("Plain", c);
+    const d = try Source.nameFromComponent(gpa, "Kit/");
+    defer gpa.free(d);
+    try testing.expectEqualStrings("Instance", d);
+}
+
 test "tree edits are atomic under allocation failure" {
     try testing.checkAllAllocationFailures(gpa, treeSteps, .{});
 }

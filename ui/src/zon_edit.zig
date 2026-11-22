@@ -210,15 +210,37 @@ pub const Source = struct {
     /// replaced by the first number from 2 up that is free (`Item`, `Item2`, `Item3`). The caller frees it.
     pub fn uniqueChildName(s: *const Source, gpa: Allocator, parent: NodeRef, base: []const u8, force_suffix: bool) Error![]u8 {
         const p = try s.resolve(parent);
-        if (!force_suffix and !s.hasChildNamed(p, base)) return gpa.dupe(u8, base);
+        const Taken = struct {
+            src: *const Source,
+            parent: Index,
+            fn call(t: @This(), name: []const u8) bool {
+                return t.src.hasChildNamed(t.parent, name);
+            }
+        };
+        return uniqueName(gpa, base, force_suffix, Taken{ .src = s, .parent = p }, Taken.call);
+    }
+
+    /// The naming rule of `uniqueChildName` for any set of taken names: `taken(ctx, name)` says whether a name is in use.
+    pub fn uniqueName(gpa: Allocator, base: []const u8, force_suffix: bool, ctx: anytype, comptime taken: fn (@TypeOf(ctx), []const u8) bool) Allocator.Error![]u8 {
+        if (!force_suffix and !taken(ctx, base)) return gpa.dupe(u8, base);
         var stem = base;
         while (stem.len > 1 and std.ascii.isDigit(stem[stem.len - 1])) stem = stem[0 .. stem.len - 1];
         var n: u32 = 2;
         while (true) : (n += 1) {
             const candidate = try std.fmt.allocPrint(gpa, "{s}{d}", .{ stem, n });
-            if (!s.hasChildNamed(p, candidate)) return candidate;
+            if (!taken(ctx, candidate)) return candidate;
             gpa.free(candidate);
         }
+    }
+
+    /// A node name from a component name: its last `/` segment with `.` replaced by `_` (`Kit/Item.Cell` gives `Item_Cell`).
+    /// The caller frees it. An empty result falls back to `Instance`.
+    pub fn nameFromComponent(gpa: Allocator, component: []const u8) Allocator.Error![]u8 {
+        const last = if (std.mem.lastIndexOfScalar(u8, component, '/')) |i| component[i + 1 ..] else component;
+        if (last.len == 0) return gpa.dupe(u8, "Instance");
+        const out = try gpa.dupe(u8, last);
+        std.mem.replaceScalar(u8, out, '.', '_');
+        return out;
     }
 
     /// Inserts a new node as child number `index` of `parent` (`index` may equal the child count: last). Returns the
@@ -254,7 +276,7 @@ pub const Source = struct {
             },
         };
         defer s.gpa.free(node_text);
-        try s.insertAt(parent.ordinal, index, node_text);
+        try s.insertAt(parent.ordinal, index, node_text, "");
         return s.childRef(parent.ordinal, index);
     }
 
@@ -262,8 +284,8 @@ pub const Source = struct {
     pub fn duplicateNode(s: *Source, ref: NodeRef) Error!NodeRef {
         defer s.commit();
         errdefer s.rollback();
-        try s.requireEditable(ref);
         const loc = try s.locate(ref);
+        try s.requireWhole(ref);
         const parent: NodeRef = .{ .ordinal = loc.parent_ordinal };
         const name_node = s.get(loc.node, "name") orelse return error.NodeNotFound;
         const start = s.nodeStart(loc.node);
@@ -278,7 +300,7 @@ pub const Source = struct {
         defer s.gpa.free(raw);
         const entry = try s.dedent(raw, s.indentAt(start));
         defer s.gpa.free(entry);
-        try s.insertAt(loc.parent_ordinal, loc.index + 1, entry);
+        try s.insertAt(loc.parent_ordinal, loc.index + 1, entry, "");
         return s.childRef(loc.parent_ordinal, loc.index + 1);
     }
 
@@ -286,8 +308,8 @@ pub const Source = struct {
     pub fn removeNode(s: *Source, ref: NodeRef) Error!void {
         defer s.commit();
         errdefer s.rollback();
-        try s.requireEditable(ref);
         const loc = try s.locate(ref);
+        try s.requireWhole(ref);
         if (try s.pathReferenced(ref)) return error.Referenced;
         try s.removeChild(loc);
         try s.pruneEmpty(.{ .ordinal = loc.parent_ordinal }, &.{"children"});
@@ -303,9 +325,10 @@ pub const Source = struct {
         const size = s.subtreeSize(loc.node);
         _ = try s.resolve(new_parent);
         if (new_parent.ordinal >= ref.ordinal and new_parent.ordinal < ref.ordinal + size) return error.OwnSubtree;
-        try s.requireEditable(ref);
-        try s.requireEditable(new_parent);
         const same = new_parent.ordinal == loc.parent_ordinal;
+        // Reordering within a parent moves the text of the node, generated content below it included, and changes no path.
+        if (same) try s.requireEditable(ref) else try s.requireWhole(ref);
+        try s.requireEditable(new_parent);
         const dest = try s.resolve(new_parent);
         var kept: usize = s.childCountOf(dest);
         if (same) kept -= 1;
@@ -319,25 +342,24 @@ pub const Source = struct {
             if (s.hasChildNamed(dest, current.items)) return error.DuplicateName;
             if (try s.pathReferenced(ref)) return error.Referenced;
         }
-        const entry = try s.takeEntry(loc);
-        defer s.gpa.free(entry);
+        const taken = try s.takeEntry(loc);
+        defer s.gpa.free(taken.text);
+        defer s.gpa.free(taken.trailing);
         try s.removeChild(loc);
+        // An empty `.children = .{}` left behind goes, unless it holds a comment. The old parent precedes the node, so
+        // neither this nor the removal changes the ordinal of the new parent below it except by the subtree size.
+        if (!same) try s.pruneEmpty(.{ .ordinal = loc.parent_ordinal }, &.{"children"});
         // Nodes after the removed subtree moved up by its size; the parent, being outside it, only if it came after.
         const dest_ordinal = if (new_parent.ordinal >= ref.ordinal + size) new_parent.ordinal - size else new_parent.ordinal;
-        try s.insertAt(dest_ordinal, index, entry);
-        // An empty `.children = .{}` left behind goes, unless it holds a comment.
-        if (!same) try s.pruneEmpty(.{ .ordinal = loc.parent_ordinal }, &.{"children"});
-        const moved_parent = if (loc.parent_ordinal >= ref.ordinal + size) loc.parent_ordinal - size else loc.parent_ordinal;
-        _ = moved_parent;
-        const final_parent = try s.refAfterPrune(dest_ordinal, loc.parent_ordinal, same);
-        return s.childRef(final_parent, index);
+        try s.insertAt(dest_ordinal, index, taken.text, taken.trailing);
+        return s.childRef(dest_ordinal, index);
     }
 
     /// Renames the node. The root can be renamed; a name that a state patch or exposure addresses cannot.
     pub fn renameNode(s: *Source, ref: NodeRef, name: []const u8) Error!void {
         defer s.commit();
         errdefer s.rollback();
-        try s.requireEditable(ref);
+        try s.requireWhole(ref);
         if (!validName(name)) return error.InvalidName;
         const n = try s.resolve(ref);
         const name_node = s.get(n, "name") orelse return error.NodeNotFound;
@@ -355,6 +377,20 @@ pub const Source = struct {
     fn requireEditable(s: *const Source, ref: NodeRef) Error!void {
         _ = try s.resolve(ref);
         if (s.isGenerated(ref)) return error.Generated;
+    }
+
+    /// `requireEditable`, and no generated node anywhere below: removing, copying, renaming or re-parenting such a node
+    /// would delete, copy or re-path generated content through its ancestor.
+    fn requireWhole(s: *const Source, ref: NodeRef) Error!void {
+        try s.requireEditable(ref);
+        if (s.containsGenerated(try s.resolve(ref))) return error.Generated;
+    }
+
+    fn containsGenerated(s: *const Source, node: Index) bool {
+        if (s.isTrue(node, "generated")) return true;
+        var b: [2]Index = undefined;
+        for (s.children(node, &b)) |c| if (s.containsGenerated(c)) return true;
+        return false;
     }
 
     fn isTrue(s: *const Source, node: Index, name: []const u8) bool {
@@ -413,14 +449,6 @@ pub const Source = struct {
         return .{ .ordinal = ordinal };
     }
 
-    /// The parent's ordinal after the node left it: unchanged by a removal below it.
-    fn refAfterPrune(s: *const Source, dest_ordinal: u32, old_parent_ordinal: u32, same: bool) Error!u32 {
-        _ = s;
-        _ = old_parent_ordinal;
-        _ = same;
-        return dest_ordinal;
-    }
-
     /// The decoded value of a node's name literal appended to `out`.
     fn nameInto(s: *const Source, out: *std.ArrayList(u8), name_node: Index) Error!void {
         const raw = s.ast.tokenSlice(s.ast.firstToken(name_node));
@@ -434,9 +462,7 @@ pub const Source = struct {
     }
 
     fn validName(name: []const u8) bool {
-        if (name.len == 0 or name.len > 200) return false;
-        for (name) |c| if (c == '/' or c == '.' or c < ' ') return false;
-        return true;
+        return name.len <= 200 and schema.nodeName(name);
     }
 
     fn quote(gpa: Allocator, literal: []const u8) Allocator.Error![]u8 {
@@ -477,12 +503,22 @@ pub const Source = struct {
         return path.len > node.len and path[node.len] == '/' and std.mem.startsWith(u8, path, node);
     }
 
-    /// The node's own text with the comment lines directly above it, the indentation of its first line removed from each
-    /// line, ready for `insertAt`.
-    fn takeEntry(s: *Source, loc: Loc) Error![]u8 {
+    const Cut = struct { text: []u8, trailing: []u8 };
+
+    /// The node's own text, the indentation of its first line removed from each line, ready for `insertAt`; and its
+    /// trailing `//` comment. A node alone on its lines (the rule of `removeEntry`) also takes the comment lines directly
+    /// above it and carries its trailing comment; one that shares a line with other entries takes neither.
+    fn takeEntry(s: *Source, loc: Loc) Error!Cut {
         const start = s.nodeStart(loc.node);
-        const from = if (s.firstOnLine(start)) s.commentBlockStart(s.lineStart(start)) else start;
-        return s.dedent(s.buf[from..s.nodeEnd(loc.node)], s.indentAt(start));
+        const end = s.commaEnd(loc.node) orelse s.nodeEnd(loc.node);
+        const rest = std.mem.trim(u8, s.buf[end..s.lineEnd(end)], " \t");
+        const own_comment = std.mem.startsWith(u8, rest, "//");
+        const alone = s.firstOnLine(start) and (rest.len == 0 or own_comment);
+        const from = if (alone) s.commentBlockStart(s.lineStart(start)) else start;
+        const body = try s.dedent(s.buf[from..s.nodeEnd(loc.node)], s.indentAt(start));
+        errdefer s.gpa.free(body);
+        const trailing = try s.gpa.dupe(u8, if (own_comment) rest else "");
+        return .{ .text = body, .trailing = trailing };
     }
 
     /// `text` with `indent` removed from the start of each line, and the blanks before its first token.
@@ -521,20 +557,26 @@ pub const Source = struct {
 
     /// The text for a new line of the file: the file's line end between the lines of `entry`.
     fn withEol(s: *const Source, entry: []const u8) Allocator.Error![]u8 {
+        // The entry may already hold the file's own CRLFs (cut from it): normalise to LF first.
+        const lf = try std.mem.replaceOwned(u8, s.gpa, entry, "\r\n", "\n");
+        defer s.gpa.free(lf);
         const e = s.eol();
-        if (e.len == 1) return s.gpa.dupe(u8, entry);
-        return std.mem.replaceOwned(u8, s.gpa, entry, "\n", e);
+        if (e.len == 1) return s.gpa.dupe(u8, lf);
+        return std.mem.replaceOwned(u8, s.gpa, lf, "\n", e);
     }
 
     /// Puts `entry` (node text, lines after the first indented relative to column 0, any comment lines first) in the
-    /// children of the node at `parent_ordinal` as child number `index`.
-    fn insertAt(s: *Source, parent_ordinal: u32, index: usize, entry_raw: []const u8) Error!void {
+    /// children of the node at `parent_ordinal` as child number `index`. `trailing_comment` ("" or a `//` comment) goes
+    /// after the entry's comma on its line; a comment forces the entry onto lines of its own.
+    fn insertAt(s: *Source, parent_ordinal: u32, index: usize, entry_raw: []const u8, trailing_comment: []const u8) Error!void {
         const gpa = s.gpa;
         const parent = try s.resolve(.{ .ordinal = parent_ordinal });
+        const tc = if (trailing_comment.len == 0) try gpa.dupe(u8, "") else try std.mem.concat(gpa, u8, &.{ " ", trailing_comment });
+        defer gpa.free(tc);
         const entry_eol = try s.withEol(entry_raw);
         defer gpa.free(entry_eol);
         const entry = entry_eol;
-        const multiline_entry = std.mem.indexOfScalar(u8, entry, '\n') != null;
+        const multiline_entry = std.mem.indexOfScalar(u8, entry, '\n') != null or tc.len != 0;
         const eol_text = s.eol();
         const kids = s.get(parent, "children") orelse {
             const inline_parent = std.mem.indexOfScalar(u8, s.buf[s.nodeStart(parent)..s.nodeEnd(parent)], '\n') == null;
@@ -552,7 +594,7 @@ pub const Source = struct {
             defer gpa.free(inner);
             const body = try s.indented(entry, inner);
             defer gpa.free(body);
-            const value = try std.mem.concat(gpa, u8, &.{ ".{", eol_text, inner, body, ",", eol_text, field_indent_owned, "}" });
+            const value = try std.mem.concat(gpa, u8, &.{ ".{", eol_text, inner, body, ",", tc, eol_text, field_indent_owned, "}" });
             defer gpa.free(value);
             return s.insertField(parent, "children", value, false);
         };
@@ -584,11 +626,11 @@ pub const Source = struct {
                 defer gpa.free(inner2);
                 const body2 = try s.indented(entry, inner2);
                 defer gpa.free(body2);
-                const line = try std.mem.concat(gpa, u8, &.{ inner2, body2, ",", eol_text });
+                const line = try std.mem.concat(gpa, u8, &.{ inner2, body2, ",", tc, eol_text });
                 defer gpa.free(line);
                 return s.splice(ls, ls, line);
             }
-            const value = try std.mem.concat(gpa, u8, &.{ "{", eol_text, inner, body, ",", eol_text, base, "}" });
+            const value = try std.mem.concat(gpa, u8, &.{ "{", eol_text, inner, body, ",", tc, eol_text, base, "}" });
             defer gpa.free(value);
             return s.splice(lbrace, rbrace + 1, value);
         }
@@ -601,11 +643,11 @@ pub const Source = struct {
             defer gpa.free(body);
             if (s.firstOnLine(at)) {
                 const block = s.commentBlockStart(s.lineStart(at));
-                const line = try std.mem.concat(gpa, u8, &.{ indent, body, ",", eol_text });
+                const line = try std.mem.concat(gpa, u8, &.{ indent, body, ",", tc, eol_text });
                 defer gpa.free(line);
                 return s.splice(block, block, line);
             }
-            const inline_entry = try std.mem.concat(gpa, u8, &.{ body, ", " });
+            const inline_entry = if (tc.len == 0) try std.mem.concat(gpa, u8, &.{ body, ", " }) else try std.mem.concat(gpa, u8, &.{ body, ",", tc, eol_text, indent });
             defer gpa.free(inline_entry);
             return s.splice(at, at, inline_entry);
         }
@@ -622,20 +664,22 @@ pub const Source = struct {
         if (std.mem.indexOfScalar(u8, s.buf[after..rbrace], '\n') != null) {
             const eol_at = s.lineEnd(after);
             if (comma_end != null) {
-                const line = try std.mem.concat(gpa, u8, &.{ eol_text, indent, body, "," });
+                const line = try std.mem.concat(gpa, u8, &.{ eol_text, indent, body, ",", tc });
                 defer gpa.free(line);
                 return s.splice(eol_at, eol_at, line);
             }
-            const line = try std.mem.concat(gpa, u8, &.{ ",", s.buf[value_end..eol_at], eol_text, indent, body });
+            const line = try std.mem.concat(gpa, u8, &.{ ",", s.buf[value_end..eol_at], eol_text, indent, body, tc });
             defer gpa.free(line);
             return s.splice(value_end, eol_at, line);
         }
+        // The closing brace is on this line: a comment needs the brace moved to its own line.
+        const eol_tail: []const u8 = if (tc.len != 0) eol_text else "";
         if (comma_end != null) {
-            const tail = try std.mem.concat(gpa, u8, &.{ " ", body, "," });
+            const tail = try std.mem.concat(gpa, u8, &.{ " ", body, ",", tc, eol_tail });
             defer gpa.free(tail);
             return s.splice(after, after, tail);
         }
-        const tail = try std.mem.concat(gpa, u8, &.{ ", ", body });
+        const tail = try std.mem.concat(gpa, u8, &.{ ", ", body, tc, eol_tail });
         defer gpa.free(tail);
         return s.splice(value_end, value_end, tail);
     }

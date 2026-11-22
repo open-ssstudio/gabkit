@@ -829,6 +829,8 @@ const Editor = struct {
         e.drag = null;
         // An open value editor is bound to a row of the grid that is about to be rebuilt: close it (the rows come with the selection).
         e.closePropEditor() catch {};
+        // The picker's target node is a source index of the tree that is about to be rebuilt.
+        if (e.controls.isPopupOpen(e.ids.pick_pop)) e.controls.closePopup(e.ids.pick_pop) catch {};
         try e.applyCanvas();
         try e.rebuildOutline();
         if (e.sel_path.items.len != 0) if (e.findPath(e.sel_path.items)) |s| {
@@ -1727,14 +1729,16 @@ const Editor = struct {
         return false;
     }
 
-    /// `base`, or `base2`, `base3` ... the first no child of `parent` has. Allocated in `a`.
+    /// `base`, or `base2`, `base3` ... the first no child of `parent` has (the rule of `zon_edit`). Allocated in `a`.
     fn freshName(e: *Editor, a: Allocator, parent: u32, base: []const u8) ![]const u8 {
-        if (!e.hasChild(parent, base)) return a.dupe(u8, base);
-        var n: u32 = 2;
-        while (true) : (n += 1) {
-            const name = try std.fmt.allocPrint(a, "{s}{d}", .{ base, n });
-            if (!e.hasChild(parent, name)) return name;
-        }
+        const Taken = struct {
+            ed: *Editor,
+            parent: u32,
+            fn call(t: @This(), name: []const u8) bool {
+                return t.ed.hasChild(t.parent, name);
+            }
+        };
+        return zon_edit.Source.uniqueName(a, base, false, Taken{ .ed = e, .parent = parent }, Taken.call);
     }
 
     /// Enables the structure items of the Edit and context menus for the selection.
@@ -1745,25 +1749,32 @@ const Editor = struct {
         const target_ok = target != null and !e.src.items[target.?].generated;
         const sel_ok = live and e.sel != null and !e.src.items[e.sel.?].generated;
         const non_root = sel_ok and e.sel.? != 0;
+        // Deleting, copying or renaming a node with generated content below it would do that to the content too.
+        const whole = sel_ok and !e.subtreeGenerated(e.sel.?);
         const pos = if (sel_ok) e.siblingPos(e.sel.?) else null;
         for (&m.add_sub) |*it| it.disabled = !target_ok;
         m.edit[3].disabled = !target_ok;
         m.edit[4].disabled = !target_ok or !e.hasComponents();
-        m.edit[6].disabled = !non_root;
-        m.edit[7].disabled = !sel_ok;
-        m.edit[8].disabled = !non_root;
+        m.edit[6].disabled = !non_root or !whole;
+        m.edit[7].disabled = !whole;
+        m.edit[8].disabled = !non_root or !whole;
         m.edit[10].disabled = pos == null or pos.?.index == 0;
         m.edit[11].disabled = pos == null or pos.?.index + 1 >= pos.?.count;
+    }
+
+    /// Whether a generated node is the node or below it (the source order is pre-order, so the subtree is the run of
+    /// following nodes whose parent is `s` or later).
+    fn subtreeGenerated(e: *Editor, s: u32) bool {
+        if (e.src.items[s].generated) return true;
+        var i = s + 1;
+        while (i < e.src.items.len and e.src.items[i].parent >= s) : (i += 1) if (e.src.items[i].generated) return true;
+        return false;
     }
 
     fn hasComponents(e: *Editor) bool {
         if (e.reload == null) return false;
         for (e.docs.items) |d| if (!d.screen and !std.mem.eql(u8, d.name, e.doc_name)) return true;
         return false;
-    }
-
-    fn structError(e: *Editor, label: []const u8, err: anyerror) void {
-        e.refuse(label, err);
     }
 
     fn pathText(e: *Editor, s: u32) []const u8 {
@@ -1795,14 +1806,14 @@ const Editor = struct {
         const label = std.fmt.bufPrint(&buf, "Add {s} to {s}", .{ name, e.pathText(parent) }) catch buf[0..];
         const style = try e.firstStyle(scratch.allocator());
         const new: zon_edit.NewNode = .{ .plain = .{ .name = name, .kind = kind, .style = style } };
-        _ = e.commitChange(parent, .{ .add = .{ .new = new, .index = e.childCount(parent) } }, label) catch |err| return e.structError(label, err);
+        _ = e.commitChange(parent, .{ .add = .{ .new = new, .index = e.childCount(parent) } }, label) catch |err| return e.refuse(label, err);
     }
 
     /// Opens the list of project components for "Add component instance".
     fn openPicker(e: *Editor) !void {
         if (!e.doc_live) return;
         const parent = e.sel orelse 0;
-        if (e.src.items[parent].generated) return e.structError("Add component instance", error.Generated);
+        if (e.src.items[parent].generated) return e.refuse("Add component instance", error.Generated);
         _ = e.pick_arena.reset(.retain_capacity);
         e.pick_names.clearRetainingCapacity();
         for (e.docs.items) |d| {
@@ -1823,24 +1834,26 @@ const Editor = struct {
         var buf: [256]u8 = undefined;
         var scratch = std.heap.ArenaAllocator.init(e.a);
         defer scratch.deinit();
-        const name = try e.freshName(scratch.allocator(), parent, component);
+        // A component named `Kit/ItemCell` makes a node `ItemCell`: node names have no `/` or `.`.
+        const base = try zon_edit.Source.nameFromComponent(scratch.allocator(), component);
+        const name = try e.freshName(scratch.allocator(), parent, base);
         const label = std.fmt.bufPrint(&buf, "Add {s} to {s}", .{ name, e.pathText(parent) }) catch buf[0..];
         const new: zon_edit.NewNode = .{ .instance = .{ .name = name, .component = component } };
-        _ = e.commitChange(parent, .{ .add = .{ .new = new, .index = e.childCount(parent) } }, label) catch |err| return e.structError(label, err);
+        _ = e.commitChange(parent, .{ .add = .{ .new = new, .index = e.childCount(parent) } }, label) catch |err| return e.refuse(label, err);
     }
 
     fn duplicateSelected(e: *Editor) !void {
         const s = e.sel orelse return;
         var buf: [256]u8 = undefined;
         const label = std.fmt.bufPrint(&buf, "Duplicate {s}", .{e.pathText(s)}) catch buf[0..];
-        _ = e.commitChange(s, .duplicate, label) catch |err| return e.structError(label, err);
+        _ = e.commitChange(s, .duplicate, label) catch |err| return e.refuse(label, err);
     }
 
     fn deleteSelected(e: *Editor) !void {
         const s = e.sel orelse return;
         var buf: [256]u8 = undefined;
         const label = std.fmt.bufPrint(&buf, "Delete {s}", .{e.pathText(s)}) catch buf[0..];
-        _ = e.commitChange(s, .delete, label) catch |err| return e.structError(label, err);
+        _ = e.commitChange(s, .delete, label) catch |err| return e.refuse(label, err);
     }
 
     /// One step among the siblings: `dir` -1 moves the selection up, 1 down.
@@ -1848,10 +1861,10 @@ const Editor = struct {
         const s = e.sel orelse return;
         var buf: [256]u8 = undefined;
         const label = std.fmt.bufPrint(&buf, "Move {s} {s}", .{ e.pathText(s), if (dir < 0) "up" else "down" }) catch buf[0..];
-        const pos = e.siblingPos(s) orelse return e.structError(label, error.RootNode);
+        const pos = e.siblingPos(s) orelse return e.refuse(label, error.RootNode);
         const to: i64 = @as(i64, pos.index) + dir;
         if (to < 0 or to >= pos.count) return;
-        _ = e.commitChange(s, .{ .move = .{ .parent = e.src.items[s].parent, .index = @intCast(to) } }, label) catch |err| return e.structError(label, err);
+        _ = e.commitChange(s, .{ .move = .{ .parent = e.src.items[s].parent, .index = @intCast(to) } }, label) catch |err| return e.refuse(label, err);
     }
 
     /// The tree's drag ended on node `target` at `pos`: the dragged node moves there.
@@ -1867,12 +1880,13 @@ const Editor = struct {
         var index: u32 = undefined;
         const label_into = std.fmt.bufPrint(&buf, "Move {s} into {s}", .{ e.pathText(s), e.pathText(target) }) catch buf[0..];
         switch (pos) {
+            // The kit's drop "into" is the first child (a drop just under an expanded node maps to it).
             .into => {
                 parent = target;
-                index = e.childCount(target);
+                index = 0;
             },
             .before, .after => {
-                const at = e.siblingPos(target) orelse return e.structError(label_into, error.RootNode);
+                const at = e.siblingPos(target) orelse return e.refuse(label_into, error.RootNode);
                 parent = e.src.items[target].parent;
                 index = at.index + @as(u32, if (pos == .after) 1 else 0);
             },
@@ -1883,13 +1897,13 @@ const Editor = struct {
         };
         var label_buf: [256]u8 = undefined;
         const label = if (pos == .into) label_into else (std.fmt.bufPrint(&label_buf, "Move {s} {s} {s}", .{ e.pathText(s), if (pos == .before) "before" else "after", e.pathText(target) }) catch label_buf[0..]);
-        _ = e.commitChange(s, .{ .move = .{ .parent = parent, .index = index } }, label) catch |err| return e.structError(label, err);
+        _ = e.commitChange(s, .{ .move = .{ .parent = parent, .index = index } }, label) catch |err| return e.refuse(label, err);
     }
 
     /// The name editor over the tree row of node `s` (it shares the inspector's text editor).
     fn beginRename(e: *Editor, s: u32) !void {
         if (!e.doc_live or e.editing != null or e.renaming != null or s >= e.src.items.len) return;
-        if (e.src.items[s].generated) return e.structError("Rename", error.Generated);
+        if (e.subtreeGenerated(s)) return e.refuse("Rename", error.Generated);
         var row = e.controls.treeRowNode(e.ids.tree, s);
         if (row == null) {
             e.controls.revealNode(e.ids.tree, s) catch {};
@@ -1919,7 +1933,7 @@ const Editor = struct {
         if (s >= e.src.items.len or std.mem.eql(u8, name, e.nodeName(s))) return;
         var buf: [256]u8 = undefined;
         const label = std.fmt.bufPrint(&buf, "Rename {s} to {s}", .{ e.pathText(s), name }) catch buf[0..];
-        _ = e.commitChange(s, .{ .rename = name }, label) catch |err| return e.structError(label, err);
+        _ = e.commitChange(s, .{ .rename = name }, label) catch |err| return e.refuse(label, err);
     }
 
     /// File > New document: a screen with a root, in the project directory, which opens.
@@ -4593,7 +4607,7 @@ const Check = struct {
         }
         try ed.up(to[0], to[1]);
         try c.frame(0.05);
-        c.expectPaths("A,A/Sprite,A/Kid,B,B/Container,B2,B2/Child,Gen,Gen/Inner", "a tree drag into a node");
+        c.expectPaths("A,A/Kid,A/Sprite,B,B/Container,B2,B2/Child,Gen,Gen/Inner", "a tree drag into a node (the first child)");
         c.expectSel("A/Kid", "the dragged node stays selected");
         const t7 = try c.fileNow(file);
         defer a.free(t7);
@@ -4656,6 +4670,9 @@ const Check = struct {
         c.expect(if (ed.commitChange(ed.findPath("Gen").?, .{ .add = .{ .new = .{ .plain = .{ .name = "N" } }, .index = 0 } }, "x")) |_| false else |err| err == error.Generated, "adding to a generated node is refused", .{});
         c.expectFile(file, t5, "generated nodes stay as the spec wrote them");
 
+        // A node that holds generated content below it.
+        try c.wrapped(project);
+
         // An outside writer during a structural edit: Add instance of Part to Loop makes a cycle the bake rejects.
         try c.structureRace(project);
 
@@ -4707,16 +4724,21 @@ const Check = struct {
         // Edit > Add Component Instance...: the picker lists the other components.
         try c.menuPick("MenuBar/item2", &.{"Menu0/r5"});
         c.expect(ed.controls.isPopupOpen(ed.ids.pick_pop), "the picker opens", .{});
-        c.expect(ed.pick_names.items.len == 2 and std.mem.eql(u8, ed.pick_names.items[0], "Loop") and std.mem.eql(u8, ed.pick_names.items[1], "Part"), "it lists the components, not screens or this document", .{});
-        try c.clickId(ed.controls.rowNode(ed.ids.pick_list, 0) orelse return error.NoRow);
+        c.expect(ed.pick_names.items.len == 3, "it lists the components, not screens or this document ({d})", .{ed.pick_names.items.len});
+        var kit_row: u32 = 0;
+        for (ed.pick_names.items, 0..) |n, i| if (std.mem.eql(u8, n, "Kit/Cell.Big")) {
+            kit_row = @intCast(i);
+        };
+        c.expect(std.mem.eql(u8, ed.pick_names.items[kit_row], "Kit/Cell.Big"), "the component with a slash and a dot is listed", .{});
+        try c.clickId(ed.controls.rowNode(ed.ids.pick_list, kit_row) orelse return error.NoRow);
         try c.frame(0.05);
         c.expect(!ed.controls.isPopupOpen(ed.ids.pick_pop), "a pick closes it", .{});
-        c.expectPaths("A,A/Sprite,B,B/Kid,B/Container,B2,B2/Child,Gen,Gen/Inner,Loop", "the instance is added");
-        c.expect(ed.history.list.items[ed.history.applied - 1].label.len != 0 and std.mem.indexOf(u8, ed.history.list.items[ed.history.applied - 1].label, "Add Loop to") != null, "the step is labelled", .{});
-        c.expectSel("Loop", "the instance is selected");
+        c.expectPaths("A,A/Sprite,B,B/Kid,B/Container,B2,B2/Child,Gen,Gen/Inner,Cell_Big", "the instance of Kit/Cell.Big is named Cell_Big");
+        c.expect(ed.history.list.items[ed.history.applied - 1].label.len != 0 and std.mem.indexOf(u8, ed.history.list.items[ed.history.applied - 1].label, "Add Cell_Big to") != null, "the step is labelled", .{});
+        c.expectSel("Cell_Big", "the instance is selected");
         const t1 = try c.fileNow(file);
         defer a.free(t1);
-        c.expect(std.mem.indexOf(u8, t1, ".{ .name = \"Loop\", .instance = \"Loop\" }") != null, "the source holds the instance", .{});
+        c.expect(std.mem.indexOf(u8, t1, ".{ .name = \"Cell_Big\", .instance = \"Kit/Cell.Big\" }") != null, "the source holds the instance", .{});
         c.expectLocal(t0, t1, &.{"Root"}, "Add instance");
         // An override: set from the grid, marked, reset.
         const xi = try c.propRow("X");
@@ -4733,8 +4755,62 @@ const Check = struct {
         c.expectFile(file, t1, "reset removes the override");
         const xi3 = try c.propRow("X");
         c.expect(!ed.props.items[xi3].overridden, "the mark goes with the override", .{});
-        for (0..3) |_| try ed.runCmd(.undo);
-        c.expectFile(file, t0, "undo takes the instance out again");
+        // A second instance of it gets a unique name.
+        _ = try ed.selectPath("");
+        ed.pick_parent = 0;
+        try ed.addInstance("Kit/Cell.Big");
+        c.expectPaths("A,A/Sprite,B,B/Kid,B/Container,B2,B2/Child,Gen,Gen/Inner,Cell_Big,Cell_Big2", "a second instance is Cell_Big2");
+        for (0..4) |_| try ed.runCmd(.undo);
+        c.expectFile(file, t0, "undo takes the instances out again");
+        // The picker's target is a node of the tree that is rebuilt on a document change: the picker closes then.
+        _ = try ed.selectPath("B");
+        try ed.openPicker();
+        try c.frame(0.05);
+        c.expect(ed.controls.isPopupOpen(ed.ids.pick_pop), "the picker opens again", .{});
+        try ed.openDoc("Wrapped");
+        try c.frame(0.05);
+        c.expect(!ed.controls.isPopupOpen(ed.ids.pick_pop), "a document change closes the picker", .{});
+        try ed.openDoc("Main");
+        try c.frame(0.05);
+    }
+
+    /// A node that is not generated itself, with a generated node below it: delete, duplicate, rename and moving it to
+    /// another parent are refused (through the menu, the keys and the tree), reordering it among its siblings is not.
+    fn wrapped(c: *Check, project: []const u8) !void {
+        const ed = c.ed;
+        const a = c.a;
+        const file = try std.fs.path.join(a, &.{ project, "Wrapped.ui.zon" });
+        defer a.free(file);
+        try ed.openDoc("Wrapped");
+        try c.frame(0.1);
+        const t0 = try c.fileNow(file);
+        defer a.free(t0);
+        c.expectPaths("Wrap,Wrap/G,H", "the wrapped sample");
+        const steps = ed.history.applied;
+        _ = try ed.selectPath("Wrap");
+        try c.frame(0.1);
+        c.expect(!ed.src.items[1].generated and ed.src.items[2].generated, "only G is generated", .{});
+        c.expect(ed.menu.edit[6].disabled and ed.menu.edit[7].disabled and ed.menu.edit[8].disabled, "duplicate, rename and delete are disabled for it", .{});
+        c.expect(!ed.menu.edit[3].disabled and !ed.menu.edit[11].disabled, "adding a child and moving it among its siblings are not", .{});
+        try ed.key(.delete, .{});
+        c.expect(c.logHas("a spec generated this node"), "the Delete key says why it refuses", .{});
+        c.expect(try ed.shortcut(.{ .char = 'd' }, .{ .ctrl = true }), "Ctrl+D is bound", .{});
+        try ed.key(.f2, .{});
+        c.expect(ed.renaming == null, "F2 does not open the name editor", .{});
+        try ed.onDrop(ed.findPath("H").?, @intFromEnum(kit.tree.DropPos.into));
+        c.expectFile(file, t0, "nothing was written");
+        c.expect(ed.history.applied == steps, "no step was recorded", .{});
+        c.expectPaths("Wrap,Wrap/G,H", "the tree is as it was");
+        // Reordering is allowed; undo puts it back.
+        try ed.runCmd(.move_down);
+        c.expectPaths("H,Wrap,Wrap/G", "Wrap moves below H");
+        try ed.runCmd(.undo);
+        c.expectFile(file, t0, "undo of the reorder");
+        _ = try ed.selectPath("Wrap/G");
+        try c.frame(0.1);
+        c.expect(ed.menu.edit[3].disabled and ed.menu.edit[6].disabled and ed.menu.edit[8].disabled, "the generated node itself stays read-only", .{});
+        try ed.openDoc("Main");
+        try c.frame(0.1);
     }
 
     fn hasSection(c: *Check, name: []const u8) bool {
@@ -4950,6 +5026,21 @@ const sample_struct_part =
     \\} } }
     ;
 
+/// A component whose name has a `/` and a `.`, as the kit's do (`Kit/ItemCell`): its instance node is named without them.
+const sample_struct_kit =
+    \\.{ .kind = .component, .name = "Kit/Cell.Big", .root = .{ .name = "Root", .size = .{ .w = 30, .h = 30 }, .sprite = .{ .tex = "white.png" } } }
+    ;
+
+/// A node that is not generated itself holds a generated one.
+const sample_struct_wrapped =
+    \\.{ .kind = .screen, .name = "Wrapped", .canvas = .{ 480, 270 }, .root = .{ .name = "Root", .children = .{
+    \\    .{ .name = "Wrap", .size = .{ .w = 50, .h = 50 }, .children = .{
+    \\        .{ .name = "G", .generated = true, .size = .{ .w = 10, .h = 10 }, .sprite = .{ .tex = "white.png" } },
+    \\    } },
+    \\    .{ .name = "H", .size = .{ .w = 20, .h = 20 }, .offset = .{ 100, 0 } },
+    \\} } }
+    ;
+
 const sample_struct_loop =
     \\.{ .kind = .component, .name = "Loop", .root = .{ .name = "Root", .size = .{ .w = 20, .h = 20 }, .sprite = .{ .tex = "white.png", .tint = "#E8A33D" } } }
     ;
@@ -5020,6 +5111,8 @@ fn structureCheck(init: std.process.Init, root: []const u8, check: *Check) !void
         .{ .name = "Main.ui.zon", .data = sample_struct_main },
         .{ .name = "Part.ui.zon", .data = sample_struct_part },
         .{ .name = "Loop.ui.zon", .data = sample_struct_loop },
+        .{ .name = "KitCell.ui.zon", .data = sample_struct_kit },
+        .{ .name = "Wrapped.ui.zon", .data = sample_struct_wrapped },
         .{ .name = "white.png", .data = white_png },
     };
     for (files) |f| {

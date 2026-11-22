@@ -902,7 +902,8 @@ Features, in the order they ship:
    back, an outside change is never overwritten). A delete, rename or reparent of a node that the document's own
    `.states` or `.exposes` address by path is refused, not rewritten (cross-document references are left to the bake).
    A node marked `.generated = true` (source-only marker, inherited by its subtree; a generator sets
-   it) is read-only: the editor and `zon_edit` refuse every edit and point to the spec. File > New document creates
+   it) is read-only: the editor and `zon_edit` refuse every edit and point to the spec. A node that merely holds one
+   cannot be deleted, duplicated, renamed or re-parented, but can be reordered among its siblings. File > New document creates
    `NewScreenN.ui.zon`.
 4. **States:** edit state categories, preview a state, scrub a transition.
 5. **Assets:** the texture and nine-slice picker, palette tints, text styles, the localization keys and a
