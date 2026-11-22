@@ -189,7 +189,7 @@ pub fn build(b: *std.Build) void {
             const loc_run = b.addRunFile(loc_baker);
             loc_run.addPassthruArgs();
             loc_run.has_side_effects = true;
-            b.step("loc-bake", "Run the localization baker: loc-bake -- SOURCE OUT [--fallback source|key] [--missing warn|error] [--pseudo]").dependOn(&loc_run.step);
+            b.step("loc-bake", "Run the localization baker: loc-bake -- SOURCE OUT [--fallback source|key] [--missing warn|error] [--pseudo] [--length] [--quiet]").dependOn(&loc_run.step);
             addLocBakeTests(b, loc_baker, text_api, host_gabkit.import_table.get("gk_loc").?, test_all);
         }
     } else |err| {
@@ -450,6 +450,8 @@ pub const LocCatalogOptions = struct {
     missing: enum { warn, err } = .warn,
     /// Also bake a `pseudo` locale (accented Latin, +35% length) for layout checks.
     pseudo: bool = false,
+    /// Also bake a `length` locale (the source text padded by 35%, no accents) to check a layout against longer translations.
+    length: bool = false,
     /// Print nothing on success: warnings (missing cells) go only to `missing.txt`, so a good bake does not show up
     /// as a noisy build step. Errors always print.
     quiet: bool = true,
@@ -463,7 +465,7 @@ pub const BakedLocCatalog = struct {
     /// One line per missing cell: table, key, locale.
     report: std.Build.LazyPath,
 
-    /// The blob of one locale code, as listed in languages.json (or `pseudo`).
+    /// The blob of one locale code, as listed in languages.json (or `pseudo`, `length`).
     pub fn blob(self: BakedLocCatalog, b: *std.Build, code: []const u8) std.Build.LazyPath {
         return self.directory.path(b, b.fmt("{s}.gkloc", .{code}));
     }
@@ -481,6 +483,7 @@ fn runLocBake(b: *std.Build, baker: std.Build.LazyPath, loc: *std.Build.Module, 
     const output = run.addOutputDirectoryArg2("loc", .{});
     run.addArgs(&.{ "--fallback", @tagName(options.fallback), "--missing", if (options.missing == .err) "error" else "warn" });
     if (options.pseudo) run.addArg("--pseudo");
+    if (options.length) run.addArg("--length");
     if (options.quiet) run.addArg("--quiet");
     return .{
         .directory = output,

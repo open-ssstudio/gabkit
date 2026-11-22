@@ -13,7 +13,7 @@ pub const entry_count: u32 = 15;
 
 /// `file` is the blob's name next to this module.
 pub const Locale = struct { code: []const u8, name: []const u8, file: []const u8, pseudo: bool };
-/// The source language first, then the other languages in languages.json order, then `pseudo` when baked.
+/// The source language first, then the other languages in languages.json order, then `pseudo` and `length` when baked; `.pseudo` marks both as preview locales.
 pub const locales = [_]Locale{
     .{ .code = "en", .name = "English", .file = "en.gkloc", .pseudo = false },
     .{ .code = "vi-VN", .name = "Vietnamese (Vietnam)", .file = "vi-VN.gkloc", .pseudo = false },

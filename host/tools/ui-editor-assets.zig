@@ -326,7 +326,23 @@ fn loadLoc(a: Allocator, io: Io, project: Io.Dir, s: Sources, notes: *std.ArrayL
         },
     };
     if (source) |src| {
-        const result = try loc_bake.bake.bake(a, src, .{ .pseudo = true, .length = true });
+        var result = try loc_bake.bake.bake(a, src, .{ .pseudo = true, .length = true });
+        if (result.errors != 0) {
+            // A real locale named `pseudo` or `length` makes the baker refuse the preview locale of that name: keep the real
+            // one, preview only what does not collide.
+            const plain = try loc_bake.bake.bake(a, src, .{});
+            if (plain.errors == 0) {
+                var want_pseudo = true;
+                var want_length = true;
+                for (plain.blobs) |b| {
+                    if (std.mem.eql(u8, b.locale.code, "pseudo")) want_pseudo = false;
+                    if (std.mem.eql(u8, b.locale.code, "length")) want_length = false;
+                }
+                if (!want_pseudo) try notes.append(a, "loc: the catalog has a locale named `pseudo`: no pseudo-localization preview");
+                if (!want_length) try notes.append(a, "loc: the catalog has a locale named `length`: no +35% length preview");
+                result = if (want_pseudo or want_length) try loc_bake.bake.bake(a, src, .{ .pseudo = want_pseudo, .length = want_length }) else plain;
+            }
+        }
         for (result.diags) |d| {
             var w: Io.Writer.Allocating = .init(a);
             d.write(&w.writer) catch return error.OutOfMemory;

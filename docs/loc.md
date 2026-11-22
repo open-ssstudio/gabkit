@@ -35,6 +35,7 @@ const strings = gabkit.addLocCatalog(b, dep, .{
     .fallback = .source, // or .key: a missing cell shows "#Table.key"
     .missing = .warn, // or .err: missing cells fail the build
     .pseudo = optimize == .Debug, // also bake a `pseudo` locale
+    .length = optimize == .Debug, // and a `length` locale (+35% padding only)
     .quiet = true, // default: a good bake prints nothing; warnings are only in missing.txt
 });
 exe.root_module.addImport("strings", strings.zig_module); // imports gk_loc itself
@@ -174,6 +175,7 @@ clipped text, hard-coded strings (they stay unaccented) and layouts that cannot 
 
 `--length` adds a `length` locale: the source text with only the +35% `~` padding (no accents, no `«»`), so a layout can be checked
 against longer translations while the words stay readable. Both options use the same markup rules and work on any source language.
+Both appear in the generated `loc.zig` with `.pseudo = true`, which marks a preview locale (the blob's own pseudo flag is set for `pseudo` only).
 The UI editor bakes its project's catalog in process with both and offers them in View > Language
 ([host.md, UI editor](host.md#ui-editor)); `tools/loc-bake/source.zig` reads a source directory for the CLI and the editor.
 

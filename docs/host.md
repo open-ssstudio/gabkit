@@ -130,8 +130,8 @@ selected.
   and a Border field (Enter writes the shared `border`). Tint: the palette's names (written as the name, not hex; the row shows
   it; a click on the swatch still takes hex). Text: a loc key (the source text is searched too); Style is a dropdown of the font
   map. A key the catalog lacks and a style the font map lacks are flagged in the inspector and the console. View > Language
-  previews the source, each translation, `pseudo`, `length` (+35%) and the bare keys on the canvas; it is never written and
-  resets on reopen. Where the editor looks: the palette is `--palette` or `<project>/palette.json` (`{ "name": "#RRGGBB" }`),
+  previews the source, each translation, `pseudo`, `length` (+35%) and the bare keys on the canvas (32 menu items at most:
+  past that translations are left out, said in the console); it is never written and resets on reopen. Where the editor looks: the palette is `--palette` or `<project>/palette.json` (`{ "name": "#RRGGBB" }`),
   the font map `--font-map` or `<project>/fonts.zon`, the loc source `--loc DIR` or `<project>/loc/` (a loc-bake source with
   `languages.json` and CSVs, baked in process, or a directory of `.gkloc` files); File > Reload reads them again. A missing
   one leaves its picker off with a console line. `--shot` takes `--shot-node PATH`, `--shot-pick texture|palette|key` and

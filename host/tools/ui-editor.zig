@@ -139,7 +139,10 @@ const Options = struct {
 
 /// Menu ids from here up are the language items (`Cmd` ids are below).
 const lang_base: u32 = 100;
-const max_langs = 16;
+/// The id of "Keys (no catalog)": locale `i` is `lang_base + i`, below this.
+const lang_keys: u32 = lang_base + 1000;
+/// Items of the Language menu, "Keys" and the preview locales included: past it the translations are left out (and said).
+const max_langs = 32;
 
 const Cmd = enum(u32) {
     open = 1,
@@ -615,6 +618,8 @@ const Editor = struct {
     font_opt: ?[]const u8 = null,
     /// The palette path the editor found by convention (`<project>/palette.json`); `palette` points at it then.
     palette_own: ?[]u8 = null,
+    /// The palette came from `--palette` (a reload passes it again) and not from `<project>/palette.json` (a reload looks again).
+    palette_given: bool = false,
     /// The style names behind the Style row's items (`prop_arena`).
     style_pick: []const []const u8 = &.{},
     /// The selected node's text row is a loc key.
@@ -998,6 +1003,11 @@ const Editor = struct {
     /// Opens a project directory, or the directory of a `.ui.zon` file with that file's document. A failed bake leaves
     /// the open project as it was and fills the console. Reopening the same directory keeps the document and the selection
     /// unless `doc` names another. `palette` belongs to this project only.
+    /// The palette to hand to `openProject` when the same project is opened again: only one the user gave.
+    fn paletteArg(e: *const Editor) ?[]const u8 {
+        return if (e.palette_given) e.palette else null;
+    }
+
     fn openProject(e: *Editor, path: []const u8, doc: ?[]const u8, palette: ?[]const u8) !void {
         var dir: []const u8 = path;
         var stem: ?[]const u8 = doc;
@@ -1042,6 +1052,7 @@ const Editor = struct {
         if (e.palette_own) |old| e.a.free(old);
         e.palette_own = eff_palette;
         e.palette = eff_palette;
+        e.palette_given = palette != null;
         e.last_err = null;
         adopted = true;
         e.logf("opened {s}", .{dir});
@@ -1707,7 +1718,7 @@ const Editor = struct {
         }
         e.text_key = false;
         // The authored text of the tint (a palette name stays a name): only when the node's own field is what the rows show.
-        const authored_tint: ?[]const u8 = if (e.hasPalette() and !e.props_ro and e.recTarget() == null and (np.sprite != null or np.nine != null or np.text != null)) e.authoredOf(a, s, .tint) else null;
+        const authored_tint: ?[]const u8 = if (e.hasPalette() and !e.props_ro and e.recTarget() == null and !e.statePatched(s, .tint) and (np.sprite != null or np.nine != null or np.text != null)) e.authoredOf(a, s, .tint) else null;
         try e.section("Node");
         try e.rowStr("Name", "{s}", .{n.name});
         try e.rowStr("Path", "{s}", .{pathLabel(e.src.items[s].path)});
@@ -3080,7 +3091,7 @@ const Editor = struct {
         defer e.a.free(dir);
         const keep = try e.a.dupe(u8, name);
         defer e.a.free(keep);
-        e.openProject(dir, keep, e.palette) catch |err| return e.say("New document: cannot open it: {s}", .{@errorName(err)});
+        e.openProject(dir, keep, e.paletteArg()) catch |err| return e.say("New document: cannot open it: {s}", .{@errorName(err)});
         e.say("created {s}.ui.zon", .{keep});
     }
 
@@ -3830,13 +3841,15 @@ const Editor = struct {
         for (loaded.notes) |n| e.logf("{s}", .{n});
         // A style of the font map is pickable: the engine must know it, or the bake rejects the pick.
         for (loaded.styles) |name| _ = try e.addStyleNamed(name);
+        // Everything that can fail comes before `e.assets` takes the value: the errdefer above is then the only owner. The
+        // catalog's slice lives in the assets' arena, so the pointer the bridge keeps survives the move.
+        var bridge: ?Bridge = null;
+        if (loaded.loc) |*l| bridge = try Bridge.init(e.a, &l.locales[0].catalog, l.locales[0].code, false, .{});
         e.assets = loaded;
+        e.bridge = bridge;
+        e.lang = 0;
         const a = &e.assets.?;
         e.logf("assets: {d} textures, {d} palette colors, {d} text styles{s}", .{ a.textures.len, a.palette.len, a.styles.len, if (a.loc != null) ", a loc catalog" else "" });
-        if (a.loc) |*l| {
-            e.bridge = try Bridge.init(e.a, &l.locales[0].catalog, l.locales[0].code, false, .{});
-            e.lang = 0;
-        }
     }
 
     /// Frees the assets and the bridge; the open document is detached first (a bridge outlives no screen it localizes).
@@ -3848,6 +3861,7 @@ const Editor = struct {
         e.assets = null;
         e.lang = 0;
         e.missing_len = 0;
+        e.syncLangMenu();
     }
 
     fn detachDoc(e: *Editor) void {
@@ -3861,7 +3875,8 @@ const Editor = struct {
         if (e.doc_live and e.lang < loc.locales.len) try b.attach(&e.doc);
     }
 
-    /// View > Language: one item per locale of the catalog, then "Keys (no catalog)".
+    /// View > Language: one item per locale of the catalog, then "Keys (no catalog)". The menu holds `max_langs` items: when a
+    /// catalog has more, the translations past the room are left out (the console says so) and the preview locales stay listed.
     fn syncLangMenu(e: *Editor) void {
         const m = &e.menu;
         const sub = &m.view[m.view.len - 1];
@@ -3871,28 +3886,45 @@ const Editor = struct {
             return;
         };
         const ar = e.assets.?.arena.allocator();
+        var previews: usize = 0;
+        for (l.locales) |x| previews += @intFromBool(x.kind == .pseudo or x.kind == .length);
+        const room = max_langs - 1 - previews;
         var n: usize = 0;
-        for (l.locales) |x| {
-            if (n >= max_langs - 1) break;
+        var left_out: usize = 0;
+        for (l.locales, 0..) |x, i| {
+            const preview = x.kind == .pseudo or x.kind == .length;
+            if (!preview and n >= room) {
+                left_out += 1;
+                continue;
+            }
             const label = switch (x.kind) {
                 .source => std.fmt.allocPrint(ar, "Source: {s}", .{x.code}) catch x.code,
                 .translation => std.fmt.allocPrint(ar, "{s} ({s})", .{ x.name, x.code }) catch x.code,
                 .pseudo => "Pseudo-localization",
                 .length => "+35% length",
             };
-            m.lang[n] = .{ .kind = .radio, .id = lang_base + @as(u32, @intCast(n)), .label = label };
+            m.lang[n] = .{ .kind = .radio, .id = lang_base + @as(u32, @intCast(i)), .label = label };
             n += 1;
         }
-        m.lang[n] = .{ .kind = .radio, .id = lang_base + @as(u32, @intCast(n)), .label = "Keys (no catalog)" };
+        m.lang[n] = .{ .kind = .radio, .id = lang_keys, .label = "Keys (no catalog)" };
         n += 1;
         sub.sub = m.lang[0..n];
         sub.disabled = false;
+        if (left_out != 0) e.logf("loc: the Language menu lists {d} of {d} locales ({d} translations left out; --shot-lang still reaches them)", .{ l.locales.len - left_out, l.locales.len, left_out });
         e.markLang();
     }
 
     fn markLang(e: *Editor) void {
         const sub = e.menu.view[e.menu.view.len - 1].sub;
-        for (sub, 0..) |*it, i| it.checked = i == e.lang;
+        const keys = if (e.locOf()) |l| e.lang == l.locales.len else false;
+        for (sub) |*it| it.checked = if (it.id == lang_keys) keys else (it.id - lang_base == e.lang and !keys);
+    }
+
+    /// A Language menu item: a locale, or the keys.
+    fn onLangItem(e: *Editor, id: u32) !void {
+        const loc = e.locOf() orelse return;
+        if (id == lang_keys) return e.setLanguage(@intCast(loc.locales.len));
+        if (id >= lang_base and id - lang_base < loc.locales.len) try e.setLanguage(id - lang_base);
     }
 
     /// Switches the language the canvas shows. Editor-only: nothing is written to a file.
@@ -3983,7 +4015,6 @@ const Editor = struct {
     }
 
     fn onPickRequest(e: *Editor, index: u32) !void {
-        if (try e.scrubLocked(true)) return;
         const s = e.sel orelse return;
         if (index >= e.binds.items.len) return;
         const bind = e.binds.items[index] orelse return;
@@ -3997,6 +4028,7 @@ const Editor = struct {
     }
 
     fn openAssetPop(e: *Editor, kind: PickKind, s: u32) !void {
+        if (try e.scrubLocked(true)) return;
         if (!e.doc_live or s >= e.src.items.len) return;
         if (e.src.items[s].generated) return e.refuse("Pick", error.Generated);
         const assets = &(e.assets orelse return e.say("no assets loaded", .{}));
@@ -4007,6 +4039,12 @@ const Editor = struct {
         }
         const rt_i = e.src.items[s].rt;
         const np: schema.Node = if (rt_i != none) e.doc.runtime.nodes[rt_i].p else e.doc.runtime.model.nodes[e.src.items[s].rec].local;
+        const tinted = np.sprite != null or np.nine != null or np.text != null;
+        switch (kind) {
+            .texture => if (np.sprite == null and np.nine == null) return e.say("{s} has no sprite or nine-slice to pick a texture for", .{pathLabel(e.src.items[s].path)}),
+            .palette => if (!tinted) return e.say("{s} has nothing to tint", .{pathLabel(e.src.items[s].path)}),
+            .key => if (np.text == null) return e.say("{s} has no text to pick a key for", .{pathLabel(e.src.items[s].path)}),
+        }
         const ap = &e.ap;
         ap.kind = kind;
         ap.node = s;
@@ -4195,19 +4233,42 @@ const Editor = struct {
         try e.controls.scrollToIndex(e.pn.list, next);
     }
 
-    /// The text a string property of source node `s` is authored as (a palette name, not its colour). Null when not found.
-    fn authoredOf(e: *Editor, a: Allocator, s: u32, prop: schema.Property) ?[]const u8 {
+    /// The open document's file, read and parsed (one read for everything an action needs from the authored text).
+    const DocSrc = struct {
+        a: Allocator,
+        text: []u8,
+        src: zon_edit.Source,
+
+        fn deinit(d: *DocSrc) void {
+            d.src.deinit();
+            d.a.free(d.text);
+        }
+    };
+
+    fn readDocSrc(e: *Editor) ?DocSrc {
         const path = e.a.dupe(u8, e.docFile() catch return null) catch return null;
         defer e.a.free(path);
-        const disk = edit.readFile(e.a, e.io, path) catch return null;
-        defer e.a.free(disk);
-        var src = zon_edit.Source.init(e.a, disk) catch return null;
-        defer src.deinit();
+        const text = edit.readFile(e.a, e.io, path) catch return null;
+        const src = zon_edit.Source.init(e.a, text) catch {
+            e.a.free(text);
+            return null;
+        };
+        return .{ .a = e.a, .text = text, .src = src };
+    }
+
+    /// The text a string property of source node `s` is authored as (a palette name, not its colour), from `d`. Null when not found.
+    fn authoredIn(e: *Editor, d: *DocSrc, a: Allocator, s: u32, prop: schema.Property) ?[]const u8 {
         const segs = e.segments(a, s) catch return null;
-        const ref = src.findNode(segs) orelse return null;
-        const owned = (src.authoredString(ref, prop) catch return null) orelse return null;
+        const ref = d.src.findNode(segs) orelse return null;
+        const owned = (d.src.authoredString(ref, prop) catch return null) orelse return null;
         defer e.a.free(owned);
         return a.dupe(u8, owned) catch null;
+    }
+
+    fn authoredOf(e: *Editor, a: Allocator, s: u32, prop: schema.Property) ?[]const u8 {
+        var d = e.readDocSrc() orelse return null;
+        defer d.deinit();
+        return e.authoredIn(&d, a, s, prop);
     }
 
     /// The row `row` of the picker was chosen (a click, or Enter): the one write of the picker.
@@ -4251,13 +4312,9 @@ const Editor = struct {
 
     /// The document's `.asset_root` (the directory its texture paths are written from), project-relative; `.` when it has none.
     fn docAssetRoot(e: *Editor, a: Allocator) []const u8 {
-        const path = e.a.dupe(u8, e.docFile() catch return ".") catch return ".";
-        defer e.a.free(path);
-        const disk = edit.readFile(e.a, e.io, path) catch return ".";
-        defer e.a.free(disk);
-        var src = zon_edit.Source.init(e.a, disk) catch return ".";
-        defer src.deinit();
-        const owned = (src.assetRoot() catch return ".") orelse return ".";
+        var d = e.readDocSrc() orelse return ".";
+        defer d.deinit();
+        const owned = (d.src.assetRoot() catch return ".") orelse return ".";
         defer e.a.free(owned);
         return a.dupe(u8, owned) catch ".";
     }
@@ -4284,7 +4341,7 @@ const Editor = struct {
             .reload => {
                 const dir = try e.a.dupe(u8, e.dir);
                 defer e.a.free(dir);
-                e.openProject(dir, null, e.palette) catch |err| e.logf("reload failed: {s}", .{@errorName(err)});
+                e.openProject(dir, null, e.paletteArg()) catch |err| e.logf("reload failed: {s}", .{@errorName(err)});
             },
             .quit => e.quit = true,
             .zoom_in => try e.zoomStep(1),
@@ -4382,7 +4439,7 @@ const Editor = struct {
             } else if (ev.node == e.ids.st_dup) try e.stateDuplicate() else if (ev.node == e.ids.st_del) try e.stateDelete() else if (ev.node == e.ids.st_play) try e.scrubPlay() else if (ev.node == e.ids.st_stop) try e.scrubEnd() else if (ev.node == e.ids.hit and e.doc_live) {
                 if (try e.docPoint(ev.x, ev.y)) |p| try e.select(try e.pickAt(p), false);
             },
-            .menu_activated => if (ev.index >= lang_base and ev.index < lang_base + max_langs) try e.setLanguage(ev.index - lang_base) else if (std.enums.fromInt(Cmd, ev.index)) |c| try e.runCmd(c),
+            .menu_activated => if (ev.index >= lang_base and ev.index <= lang_keys) try e.onLangItem(ev.index) else if (std.enums.fromInt(Cmd, ev.index)) |c| try e.runCmd(c),
             .selected => if (ev.node == e.ids.st_tree) {
                 if (ev.checked != false) {
                     // The editor's own selection (after a rename or an add) only moves the highlight: it previews nothing.
@@ -4693,7 +4750,7 @@ const Editor = struct {
         const doc = e.a.dupe(u8, e.doc_name) catch return false;
         defer e.a.free(doc);
         e.logf("the sources use a new text style: opening the project again", .{});
-        e.openProject(dir, if (doc.len != 0) doc else null, e.palette) catch |err| {
+        e.openProject(dir, if (doc.len != 0) doc else null, e.paletteArg()) catch |err| {
             e.logf("reopen failed: {s}", .{@errorName(err)});
             return false;
         };
@@ -6752,7 +6809,6 @@ const Check = struct {
         c.expect(ed.menu.view[ed.menu.view.len - 1].sub[1].checked and !ed.menu.view[ed.menu.view.len - 1].sub[0].checked, "the menu marks it", .{});
         c.expectFile(file, t0, "a language switch writes nothing");
         c.expect(c.historyCount() == hist, "and records nothing", .{});
-        // A file change reloads with the language kept.
         try ed.setLanguage(2);
         try c.frame(0.1);
 
@@ -6881,6 +6937,78 @@ const Check = struct {
         c.expectFile(file, t0, "undone again");
         try c.tab(0);
         try c.frame(0.1);
+
+        // The palette came from the project's palette.json, not from --palette: a reload looks again.
+        c.expect(ed.palette != null and !ed.palette_given and ed.paletteArg() == null, "a palette found by convention is not passed again", .{});
+
+        // A previewed state that is not recorded into patches the tint: the row must not name the base's palette color.
+        const t_sky = try c.replaceOnce(t0, ".sprite = .{ .tex = \"tex/frame.png\" } },", ".sprite = .{ .tex = \"tex/frame.png\", .tint = \"sky\" } },");
+        defer a.free(t_sky);
+        const t_pv = try c.replaceOnce(t_sky, ".alt = .{.{ \"Box\", .alpha, 100 }}", ".alt = .{.{ \"Box\", .alpha, 100 }, .{ \"Box\", .tint, \"gold\" }}");
+        defer a.free(t_pv);
+        try std.Io.Dir.cwd().writeFile(c.io, .{ .sub_path = file, .data = t_pv });
+        try ed.checkReload();
+        try c.frame(0.2);
+        try c.frame(1.1);
+        _ = try ed.selectPath("Box");
+        ed.pvClear();
+        try ed.rebuildProps();
+        try c.frame(0.1);
+        const base_tint = ed.props.items[try c.propRow("Tint")].label;
+        c.expect(ed.pv.items.len == 0 and std.mem.eql(u8, base_tint, "sky"), "no state: the tint row names its palette color (\"{s}\")", .{base_tint});
+        try ed.pvSet("mode", "alt", null);
+        ed.recording = false;
+        try ed.rebuildProps();
+        c.expect(ed.props.items[try c.propRow("Tint")].label.len == 0, "a previewed state that patches the tint hides the base's palette name", .{});
+        ed.pvClear();
+        ed.recording = true;
+        try ed.rebuildProps();
+        try std.Io.Dir.cwd().writeFile(c.io, .{ .sub_path = file, .data = t0 });
+        try ed.checkReload();
+        try c.frame(0.2);
+        try c.frame(1.1);
+
+        // A texture is picked for a sprite or a nine-slice only.
+        const title = ed.findPath("Title") orelse return error.NoSuchPath;
+        const lines_pick = ed.log.items.len;
+        try ed.openAssetPop(.texture, title);
+        c.expect(!ed.controls.isPopupOpen(ed.pn.pop) and ed.log.items.len > lines_pick and c.logHas("no sprite or nine-slice"), "the texture picker does not open on a text node", .{});
+
+        // A scrub locks the inspector: the agent's pick_texture (openAssetPop) is refused as the Pick button is.
+        const box = ed.findPath("Box") orelse return error.NoSuchPath;
+        ed.scrub.active = true;
+        const lines_scrub = ed.log.items.len;
+        try ed.openAssetPop(.texture, box);
+        c.expect(!ed.controls.isPopupOpen(ed.pn.pop) and ed.log.items.len > lines_scrub, "a picker does not open during a scrub", .{});
+        ed.scrub.active = false;
+        try ed.rebuildProps();
+        c.expectFile(file, t0, "the refusals write nothing");
+
+        // Loading the assets with an allocation failing at every point: no crash, and a clean load works after.
+        {
+            const counter = c.counter orelse return error.NoCounter;
+            var k: usize = 0;
+            var survived: usize = 0;
+            var quiet: usize = 0;
+            // Until the load makes fewer allocations than the failing index, a few indices running (allocations
+            // that are not made on every load, such as the text engine's, move the count).
+            while (k < 4000 and quiet < 16) : (k += 1) {
+                counter.fail_index = counter.alloc_index + k;
+                ed.loadAssets();
+                const failed = counter.has_induced_failure;
+                counter.has_induced_failure = false;
+                counter.fail_index = std.math.maxInt(usize);
+                if (failed) {
+                    survived += 1;
+                    quiet = 0;
+                } else quiet += 1;
+            }
+            c.expect(survived > 10 and k < 4000, "asset loading survived {d} allocation failures", .{survived});
+            ed.loadAssets();
+            try c.frame(0.1);
+            c.expect(ed.assets != null and ed.bridge != null and ed.lang == 0 and ed.locOf() != null, "and loads cleanly after them", .{});
+            c.expect(ed.menu.view[ed.menu.view.len - 1].sub.len == 5, "with the Language menu back", .{});
+        }
 
         // A key the catalog lacks, and a style nobody knows, are flagged.
         const odd = try c.replaceOnce(t0, "\"UI.play\"", "\"UI.nope\"");
@@ -7878,6 +8006,102 @@ fn assetsCheck(init: std.process.Init, root: []const u8, check: *Check) !void {
 
 const assets_testdata = "tools/ui-editor-testdata/assets";
 
+/// A copy of the assets project whose catalog has the locales `codes` (the first is the source): every cell is the source text and the code.
+fn writeLocProject(init: std.process.Init, root: []const u8, name: []const u8, codes: []const []const u8) ![]const u8 {
+    const io = init.io;
+    const cwd = std.Io.Dir.cwd();
+    const dir = try std.fs.path.join(init.gpa, &.{ root, name });
+    errdefer init.gpa.free(dir);
+    try cwd.deleteTree(io, dir);
+    var probe = Check{ .a = init.gpa, .io = io, .ed = undefined, .root = root };
+    try probe.copyDir(assets_testdata, dir);
+    var langs: std.Io.Writer.Allocating = .init(init.gpa);
+    defer langs.deinit();
+    var csv: std.Io.Writer.Allocating = .init(init.gpa);
+    defer csv.deinit();
+    try langs.writer.print("{{ \"version\": 1, \"source\": \"{s}\", \"tables\": [\"UI\"], \"locales\": [", .{codes[0]});
+    try csv.writer.writeAll("Key");
+    for (codes, 0..) |code, i| {
+        try langs.writer.print("{s}{{ \"code\": \"{s}\", \"name\": \"{s}\" }}", .{ if (i == 0) "" else ", ", code, code });
+        try csv.writer.print(",{s}", .{code});
+    }
+    try langs.writer.writeAll("] }\n");
+    for ([_][2][]const u8{ .{ "play", "Play now" }, .{ "quests", "Daily quests" }, .{ "shop", "Visit the shop" } }) |row| {
+        try csv.writer.print("\n{s}", .{row[0]});
+        for (codes, 0..) |code, i| {
+            if (i == 0) try csv.writer.print(",{s}", .{row[1]}) else try csv.writer.print(",{s} {s}", .{ row[1], code });
+        }
+    }
+    try csv.writer.writeAll("\n");
+    const lj = try std.fs.path.join(init.gpa, &.{ dir, "loc", "languages.json" });
+    defer init.gpa.free(lj);
+    const uc = try std.fs.path.join(init.gpa, &.{ dir, "loc", "UI.csv" });
+    defer init.gpa.free(uc);
+    try cwd.writeFile(io, .{ .sub_path = lj, .data = langs.written() });
+    try cwd.writeFile(io, .{ .sub_path = uc, .data = csv.written() });
+    return dir;
+}
+
+/// A catalog with more locales than the Language menu holds, and one with real locales named like the preview ones.
+fn assetsLocalesCheck(init: std.process.Init, root: []const u8, check: *Check) !void {
+    const io = init.io;
+    var buf: [48][8]u8 = undefined;
+    var codes: [41][]const u8 = undefined;
+    codes[0] = "en";
+    for (codes[1..], 0..) |*c, i| c.* = std.fmt.bufPrint(&buf[i], "l{d:0>2}", .{i + 1}) catch unreachable;
+    {
+        const dir = try writeLocProject(init, root, "assets-many", &codes);
+        defer init.gpa.free(dir);
+        const ed = try Editor.create(init.gpa, io, .mouse, .{ .project = dir });
+        defer ed.destroy();
+        ed.setView(.{ 1280, 720 }, 1);
+        var sc: Check = .{ .a = init.gpa, .io = io, .ed = ed, .root = root };
+        try ed.step(0.1);
+        try sc.frame(0.1);
+        const loc = ed.locOf() orelse return error.NoLoc;
+        sc.expect(loc.locales.len == 43, "41 locales and the two previews are loaded ({d})", .{loc.locales.len});
+        const sub = ed.menu.view[ed.menu.view.len - 1].sub;
+        sc.expect(sub.len == max_langs, "the Language menu holds {d} items", .{sub.len});
+        sc.expect(std.mem.eql(u8, sub[sub.len - 3].label, "Pseudo-localization") and std.mem.eql(u8, sub[sub.len - 2].label, "+35% length") and sub[sub.len - 1].id == lang_keys, "pseudo, length and keys stay listed", .{});
+        sc.expect(sc.logHas("the Language menu lists"), "the console says translations were left out", .{});
+        // The pseudo item switches to the pseudo locale, and only it is marked.
+        try ed.onEvent(.{ .kind = .menu_activated, .node = ed.ids.stage, .index = sub[sub.len - 3].id });
+        try sc.frame(0.1);
+        sc.expect(ed.lang < loc.locales.len and loc.locales[ed.lang].kind == .pseudo, "the pseudo item selects the pseudo locale", .{});
+        var marked: usize = 0;
+        for (ed.menu.view[ed.menu.view.len - 1].sub) |it| marked += @intFromBool(it.checked);
+        sc.expect(marked == 1 and ed.menu.view[ed.menu.view.len - 1].sub[sub.len - 3].checked, "and only it is marked", .{});
+        // Keys mode: marked on the Keys item, whatever the position.
+        try ed.onEvent(.{ .kind = .menu_activated, .node = ed.ids.stage, .index = lang_keys });
+        try sc.frame(0.1);
+        const after = ed.menu.view[ed.menu.view.len - 1].sub;
+        marked = 0;
+        for (after) |it| marked += @intFromBool(it.checked);
+        sc.expect(ed.lang == loc.locales.len and marked == 1 and after[after.len - 1].checked, "the Keys item switches to keys mode and is the one marked", .{});
+        std.debug.print("ui-editor locales check (many): {d} checks passed, {d} failed\n", .{ sc.passed, sc.failed });
+        check.passed += sc.passed;
+        check.failed += sc.failed;
+    }
+    {
+        const real = [_][]const u8{ "en", "pseudo", "length" };
+        const dir = try writeLocProject(init, root, "assets-clash", &real);
+        defer init.gpa.free(dir);
+        const ed = try Editor.create(init.gpa, io, .mouse, .{ .project = dir });
+        defer ed.destroy();
+        ed.setView(.{ 1280, 720 }, 1);
+        var sc: Check = .{ .a = init.gpa, .io = io, .ed = ed, .root = root };
+        try ed.step(0.1);
+        try sc.frame(0.1);
+        const loc = ed.locOf() orelse return error.NoLoc;
+        sc.expect(loc.locales.len == 3 and loc.locales[1].kind == .translation and loc.locales[2].kind == .translation, "real locales named pseudo and length are kept, with no preview ({d})", .{loc.locales.len});
+        sc.expect(sc.logHas("a locale named `pseudo`") and sc.logHas("a locale named `length`"), "the console says the previews are skipped", .{});
+        std.debug.print("ui-editor locales check (clash): {d} checks passed, {d} failed\n", .{ sc.passed, sc.failed });
+        check.passed += sc.passed;
+        check.failed += sc.failed;
+    }
+}
+
+
 /// The file the editor builds from nothing in `assetsScratch`.
 const scratch_expected = @embedFile("ui-editor-testdata/assets-expected/NewScreen.ui.zon");
 
@@ -7960,6 +8184,7 @@ fn runCheck(init: std.process.Init, o: Options) !void {
     try statesCheck(init, root, &check);
     try assetsCheck(init, root, &check);
     try assetsScratchCheck(init, root, &check);
+    try assetsLocalesCheck(init, root, &check);
     try check.atomicChecks();
     try check.copyChecks();
     check.historyOomCheck();

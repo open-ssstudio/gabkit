@@ -945,7 +945,7 @@ Features, in the order they ship:
    - *Texture:* every `.png` under the project (depth 5), listed by project-relative path with its size; the thumbnail shows
      it. The value is written relative to the document's `.asset_root` (`zon_edit.assetRoot`). A nine-slice adds a Border field
      whose Enter writes `border` (the format has one shared border), and four slice lines over the thumbnail follow the field.
-   - *Palette tint:* the project palette (`palette.json`, or `--palette`) as a list with swatches; the written value is the
+   - *Palette tint:* the project palette (`palette.json`, or `--palette`; a reload, New and a style reopen look for `palette.json` again unless `--palette` was given) as a list with swatches; the written value is the
      palette NAME (`.tint = "sky"`), never its hex, and the row shows the name beside the swatch (the baked model only has the
      colour, so the editor reads the authored text with `zon_edit.authoredString`). Hex stays possible: a click on the swatch
      edits it. A list replaces the full HSV picker for palette picks (the grid still has no colour picker).
@@ -958,7 +958,9 @@ Features, in the order they ship:
      in process with the pseudo and length locales, a directory of `.gkloc` blobs is loaded as is. The canvas shows localized
      text through `ui.LocBridge` (an empty rich-tag name table; `HotReload` keeps the localizer across a reload).
    - *Language preview:* View > Language lists the source, each translation, `pseudo` (accents, +35%), `length` (+35% only)
-     and "Keys (no catalog)". It switches the bridge, is editor-only, is never written and resets to the source when the
+     and "Keys (no catalog)" (the menu holds 32 items: with more locales the translations past the room are left out and the console
+     says so, while `pseudo`, `length` and Keys stay listed; a real locale named `pseudo` or `length` is kept and its preview skipped, with a
+     console note). It switches the bridge, is editor-only, is never written and resets to the source when the
      project reopens. Outlining overflowing text is deferred (the editor sets no text arguments).
    - *Checks:* `zig build ui-editor -- --check` has an assets suite on `host/tools/ui-editor-testdata/assets` (byte-exact
      writes with undo and redo, search and hover not written, refusals, recording, the language switch, 0 bytes on a warm

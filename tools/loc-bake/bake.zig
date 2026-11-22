@@ -303,7 +303,7 @@ pub fn bake(a: Allocator, source: Source, options: Options) Allocator.Error!Resu
         first += @intCast(t.rows.len);
     }
     const gen_locales = try a.alloc(gen.Locale, all_locales.items.len);
-    for (gen_locales, all_locales.items, blobs.items) |*g, l, b| g.* = .{ .code = l.code, .name = l.name, .file = b.file, .pseudo = l.pseudo };
+    for (gen_locales, all_locales.items, blobs.items) |*g, l, b| g.* = .{ .code = l.code, .name = l.name, .file = b.file, .pseudo = l.pseudo or l.length };
     result.zig_source = try gen.generate(a, .{
         .schema_hash = schema_hash,
         .fallback_key = options.fallback == .key,
