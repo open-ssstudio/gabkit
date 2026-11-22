@@ -405,6 +405,9 @@ pub const DynamicPaint = struct {
 pub const Node = struct {
     /// Unique name among siblings.
     name: []const u8,
+    /// A spec wrote this node and its subtree: the editor shows them read-only and refuses to edit them. Source only: the
+    /// binary format does not carry it.
+    generated: bool = false,
     /// Width and height specifications.
     size: Size = .{},
     /// Minimum measured dimensions.
