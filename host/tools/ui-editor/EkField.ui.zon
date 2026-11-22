@@ -1,0 +1,19 @@
+.{
+    .kind = .component,
+    .name = "EkField",
+    .root = .{
+        .name = "EkField",
+        .size = .{ .w = 180, .h = 22 },
+        .children = .{
+            .{ .name = "Frame", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .offset = .{ 0, 0 }, .sprite = .{ .tex = "white.png", .tint = "#0E0F12" } },
+            .{ .name = "Bg", .size = .{ .w = .{ .parent = -2 }, .h = .{ .parent = -2 } }, .offset = .{ 1, 1 }, .sprite = .{ .tex = "white.png", .tint = "#16171B" } },
+            .{ .name = "Placeholder", .size = .{ .w = .{ .parent = -12 }, .h = .{ .percent = 100 } }, .offset = .{ 6, 0 }, .text = .{ .style = "ui", .str = "", .halign = .start, .valign = .center, .wrap = .none, .tint = "#5A5F6D" } },
+            .{ .name = "Clip", .size = .{ .w = .{ .parent = -12 }, .h = .{ .percent = 100 } }, .offset = .{ 6, 0 }, .clip = true, .children = .{
+                .{ .name = "Selection", .size = .{ .w = 0, .h = 16 }, .offset = .{ 0, 3 }, .visible = false, .sprite = .{ .tex = "white.png", .tint = "#2D5A9C" } },
+                .{ .name = "Value", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .offset = .{ 0, 0 }, .text = .{ .style = "ui", .str = "", .halign = .start, .valign = .center, .wrap = .none, .tint = "#D6D9E0" } },
+                .{ .name = "Caret", .size = .{ .w = 1, .h = 16 }, .offset = .{ 0, 3 }, .sprite = .{ .tex = "white.png", .tint = "#6AA5F2" } },
+            } },
+        },
+    },
+    .behaviors = .{"text_input"},
+}

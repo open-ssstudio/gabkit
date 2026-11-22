@@ -1,0 +1,16 @@
+// The hover outline over the canvas image: four edges of 1 px.
+.{
+    .kind = .component,
+    .name = "EdBoxHover",
+    .root = .{
+        .name = "EdBoxHover",
+        .size = .{ .w = 10, .h = 10 },
+        .visible = false,
+        .children = .{
+            .{ .name = "Top", .size = .{ .w = .{ .percent = 100 }, .h = 1 }, .sprite = .{ .tex = "white.png", .tint = "#5AA2FF" } },
+            .{ .name = "Bottom", .size = .{ .w = .{ .percent = 100 }, .h = 1 }, .anchor = .bottom_start, .pivot = .{ 0, 1 }, .sprite = .{ .tex = "white.png", .tint = "#5AA2FF" } },
+            .{ .name = "Left", .size = .{ .w = 1, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "#5AA2FF" } },
+            .{ .name = "Right", .size = .{ .w = 1, .h = .{ .percent = 100 } }, .anchor = .top_end, .pivot = .{ 1, 0 }, .sprite = .{ .tex = "white.png", .tint = "#5AA2FF" } },
+        },
+    },
+}

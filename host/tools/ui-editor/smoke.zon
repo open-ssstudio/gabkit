@@ -1,0 +1,18 @@
+// Drives host/tools/ui-editor.zig through the agent path: the File menu, a click on the canvas (which selects a source node and
+// shows it in the status bar), a click in the hierarchy, a zoom from the View menu and a shot.
+// Run: cd host && zig build test-ui-editor-agent
+.{
+    .steps = .{
+        .{ .tap = .{ .path = "MenuBar/item1" } },
+        .{ .expect = .{ .visible = "Menu0" } },
+        .{ .tap = .{ .path = "Menu0/r2" } },
+        .{ .expect = .{ .not_visible = "Menu0" } },
+        .{ .tap = .{ .path = "MenuBar/item2" } },
+        .{ .tap = .{ .path = "Menu0/r4" } },
+        .{ .expect = .{ .text = .{ .path = "Status/Zoom", .equals = "54%" } } },
+        .{ .tap = .{ .path = "Main/Second/Rest/First/Mid/First/Canvas/View/Clip/Inner/Stage/Hit" } },
+        .{ .expect = .{ .text = .{ .path = "Status/Sel", .equals = "selected: Main" } } },
+        .{ .shot = "ui-editor-agent.png" },
+        .quit,
+    },
+}

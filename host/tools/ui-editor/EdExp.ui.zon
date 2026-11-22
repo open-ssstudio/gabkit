@@ -1,0 +1,20 @@
+// The tree and grid expander: chevron icons for the `expander` states.
+.{
+    .kind = .component,
+    .name = "EdExp",
+    .root = .{
+        .name = "EdExp",
+        .size = .{ .w = 16, .h = 20 },
+        .children = .{
+            .{ .name = "Right", .size = .{ .w = 16, .h = 16 }, .offset = .{ 0, 2 }, .sprite = .{ .tex = "icons.png", .region = .{ 96, 0, 16, 16 }, .tint = "#8C92A1" } },
+            .{ .name = "Down", .size = .{ .w = 16, .h = 16 }, .offset = .{ 0, 2 }, .visible = false, .sprite = .{ .tex = "icons.png", .region = .{ 112, 0, 16, 16 }, .tint = "#8C92A1" } },
+        },
+    },
+    .states = .{
+        .expander = .{
+            .collapsed = .{ .{ "Right", .visible, true }, .{ "Down", .visible, false } },
+            .expanded = .{ .{ "Right", .visible, false }, .{ "Down", .visible, true } },
+            .leaf = .{ .{ "Right", .visible, false }, .{ "Down", .visible, false } },
+        },
+    },
+}

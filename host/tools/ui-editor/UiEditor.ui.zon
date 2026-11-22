@@ -1,0 +1,71 @@
+// The UI editor shell (U5b): menu bar, documents and hierarchy on the left, the canvas in the centre over the console, the
+// inspector on the right and a status bar, in nested splitters like the editkit demo. Built from `tools/ui-editor/*.ui.zon` only;
+// the viewed project is baked in-process (`ui.HotReload`).
+.{
+    .kind = .screen,
+    .name = "UiEditor",
+    .canvas = .{ 1280, 720 },
+    .root = .{
+        .name = "Root",
+        .children = .{
+            .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .offset = .{ 0, 0 }, .sprite = .{ .tex = "white.png", .tint = "#16171B" } },
+            .{ .name = "MenuBar", .instance = "EdMenuBar" },
+            .{
+                .name = "Main",
+                .instance = "EkSplitH",
+                .overrides = .{ .x = 0, .y = 24, .w = .{ .percent = 100 }, .h = .{ .parent = -46 } },
+                .children = .{
+                    .{
+                        .name = "Left",
+                        .instance = "EkSplitV",
+                        .mount = "First",
+                        .children = .{
+                            .{ .name = "Docs", .instance = "EdDocs", .mount = "First" },
+                            .{ .name = "Outline", .instance = "EdOutline", .mount = "Second" },
+                        },
+                    },
+                    .{
+                        .name = "Rest",
+                        .instance = "EkSplitH",
+                        .mount = "Second",
+                        .children = .{
+                            .{
+                                .name = "Mid",
+                                .instance = "EkSplitV",
+                                .mount = "First",
+                                .children = .{
+                                    .{ .name = "Canvas", .instance = "EdCanvas", .mount = "First" },
+                                    .{ .name = "Bottom", .instance = "EdConsole", .mount = "Second" },
+                                },
+                            },
+                            .{ .name = "Right", .instance = "EdInspector", .mount = "Second" },
+                        },
+                    },
+                },
+            },
+            .{ .name = "StatusBg", .size = .{ .w = .{ .percent = 100 }, .h = 22 }, .anchor = .bottom_start, .pivot = .{ 0, 1 }, .sprite = .{ .tex = "white.png", .tint = "#2A2D35" } },
+            .{ .name = "StatusLine", .size = .{ .w = .{ .percent = 100 }, .h = 1 }, .anchor = .bottom_start, .pivot = .{ 0, 1 }, .offset = .{ 0, -21 }, .sprite = .{ .tex = "white.png", .tint = "#0E0F12" } },
+            .{
+                .name = "Status",
+                .size = .{ .w = .{ .percent = 100 }, .h = 22 },
+                .anchor = .bottom_start,
+                .pivot = .{ 0, 1 },
+                .padding = .{ 8, 0 },
+                .layout = .{ .row = .{ .gap = 10 } },
+                .children = .{
+                    .{ .name = "Doc", .size = .{ .w = 200, .h = 22 }, .text = .{ .style = "ui", .str = "", .halign = .start, .valign = .center, .wrap = .none, .tint = "#D6D9E0" } },
+                    .{ .name = "Size", .size = .{ .w = 150, .h = 22 }, .text = .{ .style = "ui", .str = "", .halign = .start, .valign = .center, .wrap = .none, .tint = "#8C92A1" } },
+                    .{ .name = "Zoom", .size = .{ .w = 50, .h = 22 }, .text = .{ .style = "ui", .str = "", .halign = .start, .valign = .center, .wrap = .none, .tint = "#8C92A1" } },
+                    .{ .name = "Sel", .size = .{ .w = 280, .h = 22 }, .text = .{ .style = "ui", .str = "", .halign = .start, .valign = .center, .wrap = .none, .tint = "#FFB84D" } },
+                    .{ .name = "Hover", .size = .{ .w = .fill, .h = 22 }, .text = .{ .style = "ui", .str = "", .halign = .start, .valign = .center, .wrap = .none, .tint = "#5AA2FF" } },
+                    .{ .name = "Cursor", .size = .{ .w = 110, .h = 22 }, .text = .{ .style = "ui", .str = "", .halign = .end, .valign = .center, .wrap = .none, .tint = "#8C92A1" } },
+                },
+            },
+            // Popups are the last children of the root: they draw and hit before everything.
+            .{ .name = "Menu0", .instance = "EkMenuPopup", .overrides = .{ .x = 0, .y = 0, .visible = false } },
+            .{ .name = "Menu1", .instance = "EkMenuPopup", .overrides = .{ .x = 0, .y = 0, .visible = false } },
+            .{ .name = "Menu2", .instance = "EkMenuPopup", .overrides = .{ .x = 0, .y = 0, .visible = false } },
+            .{ .name = "OpenPop", .instance = "EdOpenPop", .overrides = .{ .x = 0, .y = 0, .visible = false } },
+        },
+    },
+}

@@ -1,0 +1,16 @@
+// The selection outline over the canvas image: four edges of 2 px.
+.{
+    .kind = .component,
+    .name = "EdBoxSel",
+    .root = .{
+        .name = "EdBoxSel",
+        .size = .{ .w = 10, .h = 10 },
+        .visible = false,
+        .children = .{
+            .{ .name = "Top", .size = .{ .w = .{ .percent = 100 }, .h = 2 }, .sprite = .{ .tex = "white.png", .tint = "#FFB84D" } },
+            .{ .name = "Bottom", .size = .{ .w = .{ .percent = 100 }, .h = 2 }, .anchor = .bottom_start, .pivot = .{ 0, 1 }, .sprite = .{ .tex = "white.png", .tint = "#FFB84D" } },
+            .{ .name = "Left", .size = .{ .w = 2, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "#FFB84D" } },
+            .{ .name = "Right", .size = .{ .w = 2, .h = .{ .percent = 100 } }, .anchor = .top_end, .pivot = .{ 1, 0 }, .sprite = .{ .tex = "white.png", .tint = "#FFB84D" } },
+        },
+    },
+}

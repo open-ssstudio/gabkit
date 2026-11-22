@@ -1,0 +1,16 @@
+// File > Open...: a path field in a popup. Enter opens, Escape cancels.
+.{
+    .kind = .component,
+    .name = "EdOpenPop",
+    .root = .{
+        .name = "EdOpenPop",
+        .size = .{ .w = 460, .h = 76 },
+        .children = .{
+            .{ .name = "Frame", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "#2B5EA6" } },
+            .{ .name = "Bg", .size = .{ .w = .{ .parent = -2 }, .h = .{ .parent = -2 } }, .offset = .{ 1, 1 }, .sprite = .{ .tex = "white.png", .tint = "#2D3039" } },
+            .{ .name = "Title", .size = .{ .w = .{ .parent = -16 }, .h = 22 }, .offset = .{ 8, 4 }, .text = .{ .style = "ui", .str = "Open a project directory or a .ui.zon file", .halign = .start, .valign = .center, .wrap = .none, .tint = "#D6D9E0" } },
+            .{ .name = "Path", .instance = "EkField", .overrides = .{ .x = 8, .y = 28, .w = .{ .parent = -16 }, .@"Placeholder.text" = "tools/dataviews" } },
+            .{ .name = "Hint", .size = .{ .w = .{ .parent = -16 }, .h = 18 }, .offset = .{ 8, 54 }, .text = .{ .style = "ui", .str = "Enter opens, Escape cancels", .halign = .start, .valign = .center, .wrap = .none, .tint = "#8C92A1" } },
+        },
+    },
+}

@@ -1,0 +1,13 @@
+.{
+    .kind = .component,
+    .name = "EdSw",
+    .root = .{
+        .name = "EdSw",
+        .size = .{ .w = 14, .h = 14 },
+        .children = .{
+            .{ .name = "Frame", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "#5A5F6D" } },
+            .{ .name = "Color", .size = .{ .w = .{ .parent = -2 }, .h = .{ .parent = -2 } }, .offset = .{ 1, 1 }, .sprite = .{ .tex = "white.png", .tint = "#FFFFFF" } },
+        },
+    },
+    .behaviors = .{"button"},
+}
