@@ -63,6 +63,8 @@ pub const Options = struct {
     fallback: loc.Fallback = .source_language,
     missing: MissingPolicy = .warn,
     pseudo: bool = false,
+    /// Also bake a `length` locale: the source text padded by 35%, nothing else changed (editor language preview).
+    length: bool = false,
 };
 
 pub const TableSource = struct {
@@ -85,7 +87,7 @@ pub const Source = struct {
     orphan_links: []const []const u8 = &.{},
 };
 
-pub const Locale = struct { code: []const u8, name: []const u8, pseudo: bool = false, numbers: loc.numfmt.Symbols = .{} };
+pub const Locale = struct { code: []const u8, name: []const u8, pseudo: bool = false, length: bool = false, numbers: loc.numfmt.Symbols = .{} };
 
 pub const LocaleBlob = struct {
     locale: Locale,
@@ -150,7 +152,7 @@ const Table = struct {
 pub fn bake(a: Allocator, source: Source, options: Options) Allocator.Error!Result {
     var ctx: Ctx = .{ .a = a };
 
-    const languages = try parseLanguages(&ctx, source.languages_json, options.pseudo);
+    const languages = try parseLanguages(&ctx, source.languages_json, options);
     const styles = try parseStyles(&ctx, source.styles_json);
     const names: rich.Names = .{ .styles = styles };
 
@@ -222,6 +224,7 @@ pub fn bake(a: Allocator, source: Source, options: Options) Allocator.Error!Resu
     var all_locales: std.ArrayList(Locale) = .empty;
     try all_locales.appendSlice(a, langs.locales);
     if (options.pseudo) try all_locales.append(a, .{ .code = pseudo.code, .name = pseudo.name, .pseudo = true, .numbers = pseudo.numbers });
+    if (options.length) try all_locales.append(a, .{ .code = pseudo.length_code, .name = pseudo.length_name, .length = true });
     var schema_hash: u64 = 0;
     for (all_locales.items, 0..) |l, li| {
         const specs = try a.alloc(loc.Builder.TableSpec, tables.items.len);
@@ -230,8 +233,8 @@ pub fn bake(a: Allocator, source: Source, options: Options) Allocator.Error!Resu
             for (entries, t.rows) |*entry, row| {
                 const src = row.cells[0];
                 entry.* = .{ .key = row.key, .markup = "", .source_arg_mask = loc.markup.argMask(src.markup) };
-                if (l.pseudo) {
-                    entry.markup = try pseudo.transform(a, src.markup);
+                if (l.pseudo or l.length) {
+                    entry.markup = try pseudo.transformMode(a, src.markup, if (l.pseudo) .pseudo else .length);
                     continue;
                 }
                 const cell = row.cells[li];
@@ -371,7 +374,7 @@ fn parseJson(ctx: *Ctx, file: []const u8, bytes: []const u8) Allocator.Error!?Va
     };
 }
 
-fn parseLanguages(ctx: *Ctx, bytes: []const u8, with_pseudo: bool) Allocator.Error!?Languages {
+fn parseLanguages(ctx: *Ctx, bytes: []const u8, options: Options) Allocator.Error!?Languages {
     const file = "languages.json";
     const root = (try parseJson(ctx, file, bytes)) orelse return null;
     if (root != .object) {
@@ -404,8 +407,13 @@ fn parseLanguages(ctx: *Ctx, bytes: []const u8, with_pseudo: bool) Allocator.Err
             ok = false;
             continue;
         }
-        if (with_pseudo and std.mem.eql(u8, code.?.string, pseudo.code)) {
+        if (options.pseudo and std.mem.eql(u8, code.?.string, pseudo.code)) {
             try ctx.err(.{ .file = file }, "locale code '{s}' is reserved for --pseudo", .{pseudo.code});
+            ok = false;
+            continue;
+        }
+        if (options.length and std.mem.eql(u8, code.?.string, pseudo.length_code)) {
+            try ctx.err(.{ .file = file }, "locale code '{s}' is reserved for --length", .{pseudo.length_code});
             ok = false;
             continue;
         }

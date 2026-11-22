@@ -156,6 +156,28 @@ test "pseudo locale: longer text, tags, arguments and escapes intact" {
     try t.expect(std.mem.indexOf(u8, damage, "{") == null);
 }
 
+test "length locale: source text plus filler, not flagged pseudo, default bake unchanged" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const plain = try bake.bake(a, fixtureSource(), .{});
+    const both = try bake.bake(a, fixtureSource(), .{ .pseudo = true, .length = true });
+    try t.expectEqual(plain.blobs.len + 2, both.blobs.len);
+    // Existing locales are byte for byte the same with or without the preview locales.
+    try t.expectEqualStrings(blobOf(plain, "en"), blobOf(both, "en"));
+    var en = try loc.Catalog.load(blobOf(both, "en"));
+    var ln = try loc.Catalog.load(blobOf(both, "length"));
+    try t.expect(!ln.isPseudo());
+    for (0..en.entryCount()) |i| {
+        const id: loc.Id = @intCast(i);
+        try t.expectEqualStrings(en.name(id), ln.name(id));
+        try t.expectEqual(en.argMask(id), ln.argMask(id));
+        const src = en.markupOf(id);
+        try t.expect(std.mem.startsWith(u8, ln.markupOf(id), src));
+        if (src.len != 0) try t.expect(ln.markupOf(id).len > src.len);
+    }
+}
+
 test "translations reorder arguments and links survive" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();

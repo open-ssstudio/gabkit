@@ -44,7 +44,7 @@ exe.root_module.addAnonymousImport("strings.en", .{ .root_source_file = strings.
 `strings.directory` holds everything; `strings.report` is the missing-cell report. By hand:
 
 ```sh
-zig build loc-bake -- SOURCE_DIR OUT_DIR [--fallback source|key] [--missing warn|error] [--pseudo] [--quiet]
+zig build loc-bake -- SOURCE_DIR OUT_DIR [--fallback source|key] [--missing warn|error] [--pseudo] [--length] [--quiet]
 ```
 
 It writes `<code>.gkloc` per locale, `loc.zig` and `missing.txt` (one `table<TAB>key<TAB>locale` line per missing cell,
@@ -171,6 +171,11 @@ An argument can carry a specifier, `{n:SPEC}`: `F<d>` fixed decimals, `P`/`P<d>`
 `--pseudo` adds a `pseudo` locale: letters become accented Latin look-alikes, text grows by 35% (padding with `~`) and
 is wrapped in `«»`. Tags, `{n}` and `{n:SPEC}` arguments, escapes and `[[...]]` directives are untouched. Load it in a debug build to find
 clipped text, hard-coded strings (they stay unaccented) and layouts that cannot grow.
+
+`--length` adds a `length` locale: the source text with only the +35% `~` padding (no accents, no `«»`), so a layout can be checked
+against longer translations while the words stay readable. Both options use the same markup rules and work on any source language.
+The UI editor bakes its project's catalog in process with both and offers them in View > Language
+([host.md, UI editor](host.md#ui-editor)); `tools/loc-bake/source.zig` reads a source directory for the CLI and the editor.
 
 ## Plurals and gender
 
