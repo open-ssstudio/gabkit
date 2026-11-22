@@ -391,7 +391,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&editkit_agent.step);
     // The UI editor (U5b): a viewer for a `.ui.zon` project, built from `tools/ui-editor/*.ui.zon` and the same icon atlas. It
     // bakes the viewed project in-process with `ui.HotReload` (named directly, so it needs no `-Dui-hot-reload`). With no
-    // project argument it opens the editkit project, passed as the staged directory that holds its generated `icons.png`.
+    // project argument it opens `tools/dataviews`, which bakes from its source dir and so hot reloads. `--check` and the agent
+    // run use the staged editkit project (its `icons.png` is generated): `--check` takes it as `--editkit=`, the agent run as its project.
     const ui_editor_project = b.addWriteFiles();
     _ = ui_editor_project.addCopyDirectory(b.path("tools/ui-editor"), ".", .{});
     _ = ui_editor_project.addCopyFile(editkit_icons.path(b, "icons.png"), "icons.png");
@@ -399,7 +400,7 @@ pub fn build(b: *std.Build) void {
     const ui_editor = addUiEditor(b, native, ui_editor_ui, editkit_icons);
     b.installArtifact(ui_editor);
     const ui_editor_run = b.addRunArtifact(ui_editor);
-    ui_editor_run.addPrefixedDirectoryArg("--default-project=", editkit_project.getDirectory());
+    ui_editor_run.addPrefixedDirectoryArg("--editkit=", editkit_project.getDirectory());
     ui_editor_run.addPassthruArgs();
     ui_editor_run.stdio = .inherit;
     ui_editor_run.setCwd(b.path("."));
@@ -407,13 +408,13 @@ pub fn build(b: *std.Build) void {
     const ui_editor_debug = addUiEditor(b, debug, ui_editor_ui, editkit_icons);
     const ui_editor_check = b.addRunArtifact(ui_editor_debug);
     ui_editor_check.addArg("--check");
-    ui_editor_check.addPrefixedDirectoryArg("--default-project=", editkit_project.getDirectory());
+    ui_editor_check.addPrefixedDirectoryArg("--editkit=", editkit_project.getDirectory());
     ui_editor_check.has_side_effects = true;
     ui_editor_check.stdio = .inherit;
     ui_editor_check.setCwd(b.path("."));
     test_step.dependOn(&ui_editor_check.step);
     const ui_editor_agent = b.addRunArtifact(ui_editor_debug);
-    ui_editor_agent.addPrefixedDirectoryArg("--default-project=", editkit_project.getDirectory());
+    ui_editor_agent.addDirectoryArg(editkit_project.getDirectory());
     ui_editor_agent.addArg("--gk-script");
     ui_editor_agent.addFileArg(b.path("tools/ui-editor/smoke.zon"));
     ui_editor_agent.addArgs(&.{ "--gk-headless", "--gk-out", "artifacts/ui-editor-agent" });

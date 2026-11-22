@@ -4,7 +4,7 @@
 //! (zoomed, scrollable), with the selection and hover boxes over it. The outline lists the document's source nodes, the
 //! inspector their authored values and resolved box (read-only), the console the bake diagnostics.
 //!
-//!   zig build ui-editor -- [PROJECT_DIR | FILE.ui.zon] [--doc NAME]   a window (default project: tools/editkit)
+//!   zig build ui-editor -- [PROJECT_DIR | FILE.ui.zon] [--doc NAME]   a window (default project: tools/dataviews, which bakes from its source dir)
 //!   zig build ui-editor -- --shot FILE.png                            the whole editor offscreen at 1x and 2x (FILE-2x.png)
 //!   zig build ui-editor -- --check                                    scripted input with asserts and a counted-allocation run
 const std = @import("std");
@@ -20,7 +20,7 @@ const Allocator = std.mem.Allocator;
 const blob = @embedFile("ui-editor.uib");
 const white_png = @embedFile("white.png");
 const icons_png = @embedFile("icons.png");
-const usage = "usage: zig build ui-editor -- [PROJECT_DIR | FILE.ui.zon] [--doc NAME] [--palette FILE.json] [--shot FILE.png] [--check] [--default-project=DIR] [--scratch DIR]\n";
+const usage = "usage: zig build ui-editor -- [PROJECT_DIR | FILE.ui.zon] [--doc NAME] [--palette FILE.json] [--shot FILE.png] [--check] [--editkit=DIR] [--scratch DIR]\n";
 const text_size: f32 = 13;
 const wheel_step: f32 = 48;
 const bg: ui.draw.Color = .{ .r = 22, .g = 23, .b = 27, .a = 255 };
@@ -35,7 +35,9 @@ const zoom_steps = [_]f32{ 0.25, 0.33, 0.5, 0.67, 0.75, 1, 1.25, 1.5, 2, 3, 4 };
 /// Pixels around the zoomed canvas in the scroll view.
 const margin: f32 = 24;
 const max_log = 300;
-const default_project = "tools/editkit";
+const default_project = "tools/dataviews";
+/// Largest canvas side, in pixels: the offscreen target must fit every GPU's texture limit.
+const max_canvas: f32 = 4096;
 
 // ── command line ─────────────────────────────────────────────────────────────────────────────
 
@@ -46,8 +48,9 @@ const Options = struct {
     palette: ?[]const u8 = null,
     shot: ?[]const u8 = null,
     check: bool = false,
-    /// What opens when no project is given; the build passes the editkit project with its generated icon atlas.
-    default_project: ?[]const u8 = null,
+    /// The editkit project with its generated icon atlas (the build passes its staged copy; `tools/editkit` alone does not
+    /// bake): `--check` works on a copy of it.
+    editkit: ?[]const u8 = null,
     scratch: []const u8 = "artifacts/scratch-editor",
 
     fn parse(args: []const [:0]const u8) !Options {
@@ -74,8 +77,8 @@ const Options = struct {
                 i += 1;
                 if (i >= args.len) return error.InvalidArguments;
                 o.scratch = args[i];
-            } else if (std.mem.startsWith(u8, arg, "--default-project=")) {
-                o.default_project = arg["--default-project=".len..];
+            } else if (std.mem.startsWith(u8, arg, "--editkit=")) {
+                o.editkit = arg["--editkit=".len..];
             } else if (!std.mem.startsWith(u8, arg, "--") and o.project == null) {
                 o.project = arg;
             } else return error.InvalidArguments;
@@ -84,7 +87,7 @@ const Options = struct {
     }
 
     fn startProject(o: Options) []const u8 {
-        return o.project orelse o.default_project orelse default_project;
+        return o.project orelse default_project;
     }
 };
 
@@ -249,6 +252,7 @@ const Editor = struct {
     doc_live: bool = false,
     doc_name: []u8 = &.{},
     docs: std.ArrayList(DocInfo) = .empty,
+    docs_arena: std.heap.ArenaAllocator,
     /// Bumped when the doc's baked textures may have changed (the drawer reloads them).
     tex_gen: u32 = 0,
     last_report: ui.reload.Report = .{},
@@ -259,8 +263,8 @@ const Editor = struct {
     nodes: std.ArrayList(kit.tree.Node) = .empty,
     rt_to_src: []u32 = &.{},
     sel: ?u32 = null,
-    sel_path: [512]u8 = undefined,
-    sel_len: usize = 0,
+    /// The selected node's path; kept when the selection is cleared by a failed rebuild, so a reload can restore it.
+    sel_path: std.ArrayList(u8) = .empty,
     hover: ?u32 = null,
     cursor: ?[2]f32 = null,
 
@@ -282,6 +286,12 @@ const Editor = struct {
 
     events: usize = 0,
     quit: bool = false,
+    /// The last error `report` logged, so a failure that repeats every frame prints once.
+    last_err: ?anyerror = null,
+    last_where: []const u8 = "",
+    /// `selected` events of the document list that `selectDoc` raised and `onEvent` must skip.
+    doc_events: u32 = 0,
+    stage_shown: bool = true,
 
     fn create(a: Allocator, io: std.Io, device: kit.controls.Device, o: Options) !*Editor {
         const e = try a.create(Editor);
@@ -298,10 +308,11 @@ const Editor = struct {
             .ids = undefined,
             .outline = .init(a),
             .prop_arena = .init(a),
+            .docs_arena = .init(a),
         };
         e.menu.init();
-        e.palette = o.palette;
         errdefer e.styles.deinit();
+        errdefer e.docs_arena.deinit();
         errdefer e.outline.deinit();
         errdefer e.prop_arena.deinit();
         e.engine = try a.create(host.text.Engine);
@@ -317,7 +328,7 @@ const Editor = struct {
         errdefer e.controls.deinit();
         errdefer e.open_field.deinit();
         e.logf("GabKit UI editor", .{});
-        e.openProject(o.startProject(), o.doc) catch |err| {
+        e.openProject(o.startProject(), o.doc, o.palette) catch |err| {
             e.logf("cannot open {s}: {s}", .{ o.startProject(), @errorName(err) });
         };
         return e;
@@ -332,14 +343,17 @@ const Editor = struct {
         e.props.deinit(a);
         e.prop_arena.deinit();
         e.docs.deinit(a);
+        e.docs_arena.deinit();
+        e.sel_path.deinit(a);
         e.nodes.deinit(a);
         e.outline.deinit();
         e.open_field.deinit();
         e.controls.deinit();
         e.screen.deinit();
         e.project.deinit();
-        e.styles.deinit();
+        // The engine keeps the style names the arena holds.
         e.engine.deinit();
+        e.styles.deinit();
         a.destroy(e.engine);
         a.destroy(e);
     }
@@ -449,7 +463,37 @@ const Editor = struct {
 
     // ── projects and documents ───────────────────────────────────────────────────────────────
 
+    /// Logs an error at an editor boundary (an input, an update or a frame) and carries on; a repeat prints once.
+    fn report(e: *Editor, comptime where: []const u8, err: anyerror) void {
+        if (e.last_err) |last| if (last == err and std.mem.eql(u8, e.last_where, where)) return;
+        e.last_err = err;
+        e.last_where = where;
+        e.logf("{s} failed: {s}", .{ where, @errorName(err) });
+    }
+
+    /// Empties the outline, the document list and the inspector: nothing may keep pointing into a model that goes away.
+    fn clearOutline(e: *Editor) void {
+        _ = e.outline.reset(.free_all);
+        e.src = .empty;
+        e.nodes.clearRetainingCapacity();
+        e.rt_to_src = &.{};
+        e.sel = null;
+        e.hover = null;
+        e.controls.setNodes(e.ids.tree, e.nodes.items) catch {};
+        e.props.clearRetainingCapacity();
+        _ = e.prop_arena.reset(.retain_capacity);
+        e.controls.setProps(e.ids.grid, e.props.items, null) catch {};
+    }
+
+    fn clearDocs(e: *Editor) void {
+        e.docs.clearRetainingCapacity();
+        _ = e.docs_arena.reset(.free_all);
+        e.controls.setCount(e.ids.docs, 0) catch {};
+    }
+
     fn closeProject(e: *Editor) void {
+        e.clearOutline();
+        e.clearDocs();
         if (e.reload) |*r| {
             if (e.doc_live) {
                 r.remove(&e.doc);
@@ -466,8 +510,9 @@ const Editor = struct {
     }
 
     /// Opens a project directory, or the directory of a `.ui.zon` file with that file's document. A failed bake leaves
-    /// the open project as it was and fills the console.
-    fn openProject(e: *Editor, path: []const u8, doc: ?[]const u8) !void {
+    /// the open project as it was and fills the console. Reopening the same directory keeps the document and the selection
+    /// unless `doc` names another. `palette` belongs to this project only.
+    fn openProject(e: *Editor, path: []const u8, doc: ?[]const u8, palette: ?[]const u8) !void {
         var dir: []const u8 = path;
         var stem: ?[]const u8 = doc;
         if (std.mem.endsWith(u8, path, ".ui.zon")) {
@@ -476,7 +521,7 @@ const Editor = struct {
         }
         var diag: std.Io.Writer.Allocating = .init(e.a);
         defer diag.deinit();
-        var next = ui.HotReload.init(e.a, e.io, .{ .dir = dir, .palette = e.palette }, &diag.writer) catch |err| {
+        var next = ui.HotReload.init(e.a, e.io, .{ .dir = dir, .palette = palette }, &diag.writer) catch |err| {
             e.logf("open {s} failed: {s}", .{ dir, @errorName(err) });
             e.logText(diag.written());
             return err;
@@ -486,24 +531,27 @@ const Editor = struct {
         const owned_dir = try e.a.dupe(u8, dir);
         errdefer if (!adopted) e.a.free(owned_dir);
         // The new bake is good: from here the old project goes.
-        const keep_path = e.sel_len != 0 and std.mem.eql(u8, e.dir, dir);
-        var saved: [512]u8 = undefined;
-        @memcpy(saved[0..e.sel_len], e.sel_path[0..e.sel_len]);
-        const saved_len = e.sel_len;
-        const saved_doc: ?[]u8 = if (e.doc_name.len != 0) try e.a.dupe(u8, e.doc_name) else null;
+        const same_dir = std.mem.eql(u8, e.dir, dir);
+        const saved_sel: ?[]u8 = if (same_dir and e.sel_path.items.len != 0) try e.a.dupe(u8, e.sel_path.items) else null;
+        defer if (saved_sel) |p| e.a.free(p);
+        const saved_doc: ?[]u8 = if (same_dir and e.doc_name.len != 0) try e.a.dupe(u8, e.doc_name) else null;
         defer if (saved_doc) |d| e.a.free(d);
         e.closeProject();
         e.reload = next;
         e.dir = owned_dir;
+        e.palette = palette;
+        e.last_err = null;
         adopted = true;
         e.logf("opened {s}", .{dir});
         try e.ensureStyles();
         try e.rebuildDocs();
-        const want = stem orelse (if (keep_path) saved_doc else null);
+        const want = stem orelse saved_doc;
         const name = if (want) |w| (if (e.docIndex(w) != null) w else null) else null;
         const pick = name orelse e.firstDoc() orelse return error.NoDocuments;
         try e.openDoc(pick);
-        if (keep_path and saved_doc != null and std.mem.eql(u8, saved_doc.?, e.doc_name)) _ = try e.selectPath(saved[0..saved_len]);
+        if (saved_sel) |p| if (saved_doc != null and std.mem.eql(u8, saved_doc.?, e.doc_name)) {
+            if (e.findPath(p)) |s| try e.selectEx(s, false, false);
+        };
     }
 
     /// The text engine's styles are fixed once a reload checks them: add every style the project names that it lacks, at a
@@ -520,13 +568,23 @@ const Editor = struct {
         }
     }
 
+    /// The document list, with names copied out of the model (a reload frees it). On failure the list is empty.
     fn rebuildDocs(e: *Editor) !void {
+        errdefer e.clearDocs();
         const model = e.reload.?.project().model;
         e.docs.clearRetainingCapacity();
-        for (model.documents) |d| try e.docs.append(e.a, .{ .name = d.name, .screen = d.kind == .screen });
+        _ = e.docs_arena.reset(.free_all);
+        for (model.documents) |d| try e.docs.append(e.a, .{ .name = try e.docs_arena.allocator().dupe(u8, d.name), .screen = d.kind == .screen });
         try e.controls.setCount(e.ids.docs, @intCast(e.docs.items.len));
         try e.fillRows();
-        if (e.doc_live) if (e.docIndex(e.doc_name)) |i| try e.controls.select(e.ids.docs, i);
+        if (e.doc_live) if (e.docIndex(e.doc_name)) |i| try e.selectDoc(i);
+    }
+
+    /// Marks row `i` of the document list: the `selected` event that raises is ours, not a click, and is dropped.
+    fn selectDoc(e: *Editor, i: u32) !void {
+        if (e.controls.selectedIndex(e.ids.docs) == i) return;
+        e.doc_events += 1;
+        try e.controls.select(e.ids.docs, i);
     }
 
     fn docIndex(e: *Editor, name: []const u8) ?u32 {
@@ -547,45 +605,46 @@ const Editor = struct {
             e.doc.deinit();
             e.doc_live = false;
         }
+        // The old runtime tree is gone: the outline, mapping and hover that point into it go with it.
+        e.clearOutline();
         const owned = try e.a.dupe(u8, name);
         e.a.free(e.doc_name);
         e.doc_name = owned;
+        if (!same) e.sel_path.clearRetainingCapacity();
         rl.create(e.a, &e.doc, owned, .{ .pixels = default_canvas, .engine = e.engine.apiEngine() }, null, null) catch |err| {
             e.logf("cannot create {s}: {s}", .{ name, @errorName(err) });
-            e.sel = null;
-            e.sel_len = 0;
+            e.sel_path.clearRetainingCapacity();
             try e.afterDocChange();
             return err;
         };
         e.doc_live = true;
         e.tex_gen +%= 1;
-        if (!same) {
-            e.sel = null;
-            e.sel_len = 0;
-            e.hover = null;
-        }
         try e.afterDocChange();
-        if (e.docIndex(name)) |i| try e.controls.select(e.ids.docs, i);
+        if (e.docIndex(name)) |i| try e.selectDoc(i);
         e.logf("document {s} ({d} nodes)", .{ name, e.src.items.len });
     }
 
-    /// The canvas, the outline, the selection and the inspector follow the document that is now open.
+    /// The canvas, the outline, the selection and the inspector follow the document that is now open. A selection that
+    /// still exists (by path) comes back without scrolling the hierarchy.
     fn afterDocChange(e: *Editor) !void {
         try e.applyCanvas();
         try e.rebuildOutline();
-        var kept = false;
-        if (e.sel_len != 0) {
-            var path: [512]u8 = undefined;
-            @memcpy(path[0..e.sel_len], e.sel_path[0..e.sel_len]);
-            kept = try e.selectPath(path[0..e.sel_len]);
-        }
-        if (!kept) try e.select(null, false);
+        if (e.sel_path.items.len != 0) if (e.findPath(e.sel_path.items)) |s| {
+            try e.selectEx(s, false, false);
+            return e.syncOverlay(true);
+        };
+        try e.select(null, false);
         try e.syncOverlay(true);
     }
 
+    /// Whole pixels from 1 to `max_canvas`; zero, NaN and absurd sizes are not drawables.
+    fn clampSide(v: f32) f32 {
+        return if (!(v >= 1)) 1 else @min(@floor(v), max_canvas);
+    }
+
     fn canvasSize(e: *Editor) [2]f32 {
-        if (e.preset.size()) |s| return s;
-        return e.doc.runtime.document.canvas orelse default_canvas;
+        const s = e.preset.size() orelse e.doc.runtime.document.canvas orelse default_canvas;
+        return .{ clampSide(s[0]), clampSide(s[1]) };
     }
 
     /// Sizes the document's view, the canvas texture and the stage for the preset and zoom.
@@ -664,16 +723,22 @@ const Editor = struct {
     /// became: the parent's runtime node, below the mount path when there is one, then the first unclaimed child of that
     /// name. Everything below an instance in the runtime tree belongs to that instance's source node.
     fn rebuildOutline(e: *Editor) !void {
-        _ = e.outline.reset(.free_all);
-        e.src = .empty;
-        e.nodes.clearRetainingCapacity();
-        e.rt_to_src = &.{};
-        e.hover = null;
-        const arena = e.outline.allocator();
-        if (!e.doc_live) {
-            try e.controls.setNodes(e.ids.tree, e.nodes.items);
-            return;
-        }
+        if (!e.doc_live) return e.clearOutline();
+        e.buildOutline() catch |err| {
+            e.clearOutline();
+            return err;
+        };
+    }
+
+    /// Builds into fresh storage and swaps it in only when it is whole. Names are copied out of the model, so the lists
+    /// stay valid when a reload frees it. Folding carries over by path.
+    fn buildOutline(e: *Editor) !void {
+        var next = std.heap.ArenaAllocator.init(e.a);
+        errdefer next.deinit();
+        const arena = next.allocator();
+        var src: std.ArrayList(Src) = .empty;
+        var nodes: std.ArrayList(kit.tree.Node) = .empty;
+        errdefer nodes.deinit(e.a);
         const rt = &e.doc.runtime;
         const model = rt.model;
         const di = for (model.documents, 0..) |d, i| {
@@ -687,36 +752,37 @@ const Editor = struct {
             while (stack.items.len != 0 and stack.items[stack.items.len - 1].end <= i) _ = stack.pop();
             const parent: u32 = if (stack.items.len != 0) stack.items[stack.items.len - 1].idx else none;
             const local = model.nodes[i].local;
-            const path: []const u8 = if (parent == none) "" else if (e.src.items[parent].path.len == 0)
-                local.name
+            const path: []const u8 = if (parent == none) "" else if (src.items[parent].path.len == 0)
+                try arena.dupe(u8, local.name)
             else
-                try std.fmt.allocPrint(arena, "{s}/{s}", .{ e.src.items[parent].path, local.name });
-            const idx: u32 = @intCast(e.src.items.len);
-            try e.src.append(arena, .{ .rec = i, .parent = parent, .depth = @intCast(stack.items.len), .path = path });
+                try std.fmt.allocPrint(arena, "{s}/{s}", .{ src.items[parent].path, local.name });
+            const idx: u32 = @intCast(src.items.len);
+            try src.append(arena, .{ .rec = i, .parent = parent, .depth = @intCast(stack.items.len), .path = path });
             try stack.append(arena, .{ .end = model.nodes[i].end, .idx = idx });
             const label = if (model.nodes[i].component) |c|
                 try std.fmt.allocPrint(arena, "{s}  [{s}]", .{ local.name, model.documents[c].name })
             else
-                local.name;
-            try e.nodes.append(e.a, .{
+                try arena.dupe(u8, local.name);
+            // The old outline (when it is this document's) says what was folded.
+            const was = if (e.findPath(path)) |old| (if (old < e.nodes.items.len) e.nodes.items[old].expanded else true) else true;
+            try nodes.append(e.a, .{
                 .depth = @intCast(stack.items.len - 1),
                 .label = label,
-                .expanded = true,
+                .expanded = was,
                 .icon = if (model.nodes[i].component != null) 2 else if (local.text != null) 4 else if (local.sprite != null or local.nine != null) 3 else 1,
             });
         }
-        kit.tree.fixChildren(e.nodes.items);
+        kit.tree.fixChildren(nodes.items);
         // Runtime side.
         const map = try arena.alloc(u32, rt.static_count);
         @memset(map, none);
-        e.rt_to_src = map;
-        for (e.src.items, 0..) |*s, k| {
+        for (src.items, 0..) |*s, k| {
             if (k == 0) {
                 s.rt = 0;
                 map[0] = 0;
                 continue;
             }
-            const parent_rt = e.src.items[s.parent].rt;
+            const parent_rt = src.items[s.parent].rt;
             if (parent_rt == none) continue;
             const mount = model.nodes[s.rec].local.mount;
             const target: u32 = if (mount.len == 0) parent_rt else blk: {
@@ -733,6 +799,15 @@ const Editor = struct {
                 }
             }
         }
+        // Whole: swap it in.
+        e.nodes.deinit(e.a);
+        e.nodes = nodes;
+        e.outline.deinit();
+        e.outline = next;
+        e.src = src;
+        e.rt_to_src = map;
+        e.sel = null;
+        e.hover = null;
         try e.controls.setNodes(e.ids.tree, e.nodes.items);
     }
 
@@ -764,19 +839,24 @@ const Editor = struct {
 
     /// The selection moves to source node `s` (or none); `from_tree` when the tree view already shows it.
     fn select(e: *Editor, s: ?u32, from_tree: bool) !void {
+        try e.selectEx(s, from_tree, true);
+    }
+
+    fn selectEx(e: *Editor, s: ?u32, from_tree: bool, reveal: bool) !void {
         e.sel = s;
+        e.sel_path.clearRetainingCapacity();
         if (s) |i| {
-            const path = e.src.items[i].path;
-            @memcpy(e.sel_path[0..path.len], path);
-            e.sel_len = path.len;
+            try e.sel_path.appendSlice(e.a, e.src.items[i].path);
             if (!from_tree) {
-                try e.controls.selectNode(e.ids.tree, i);
-                try e.controls.revealNode(e.ids.tree, i);
+                // A node under a folded ancestor can only be selected once that is opened.
+                e.controls.selectNode(e.ids.tree, i) catch |err| {
+                    if (err != error.InvalidValue) return err;
+                    try e.controls.revealNode(e.ids.tree, i);
+                    try e.controls.selectNode(e.ids.tree, i);
+                };
+                if (reveal) try e.controls.revealNode(e.ids.tree, i);
             }
-        } else {
-            e.sel_len = 0;
-            if (!from_tree) try e.controls.selectNode(e.ids.tree, null);
-        }
+        } else if (!from_tree) try e.controls.selectNode(e.ids.tree, null);
         try e.rebuildProps();
         try e.syncOverlay(false);
     }
@@ -889,13 +969,20 @@ const Editor = struct {
         } else try e.rowStr(name, "{s}", .{tint});
     }
 
+    /// A failure while listing leaves the grid empty, never half a list.
     fn rebuildProps(e: *Editor) !void {
-        _ = e.prop_arena.reset(.free_all);
+        _ = e.prop_arena.reset(.retain_capacity);
         e.props.clearRetainingCapacity();
+        var failed: ?anyerror = null;
         if (e.doc_live) {
-            if (e.sel) |s| try e.propsOfNode(s) else try e.propsOfDocument();
+            const built = if (e.sel) |s| e.propsOfNode(s) else e.propsOfDocument();
+            built catch |err| {
+                e.props.clearRetainingCapacity();
+                failed = err;
+            };
         }
         try e.controls.setProps(e.ids.grid, e.props.items, null);
+        if (failed) |err| return err;
     }
 
     fn propsOfDocument(e: *Editor) !void {
@@ -981,7 +1068,7 @@ const Editor = struct {
         }
         if (n.state.len != 0) {
             try e.section("State");
-            for (n.state) |sel| try e.rowStr(if (sel.category.len == 0) "(none)" else sel.category, "{s}", .{sel.name});
+            for (n.state) |sel| try e.rowStr(if (sel.category.len == 0) "(none)" else try a.dupe(u8, sel.category), "{s}", .{sel.name});
         }
         if (n.overrides.len != 0) {
             try e.section("Overrides");
@@ -1000,7 +1087,7 @@ const Editor = struct {
             .reload => {
                 const dir = try e.a.dupe(u8, e.dir);
                 defer e.a.free(dir);
-                e.openProject(dir, null) catch |err| e.logf("reload failed: {s}", .{@errorName(err)});
+                e.openProject(dir, null, e.palette) catch |err| e.logf("reload failed: {s}", .{@errorName(err)});
             },
             .quit => e.quit = true,
             .zoom_in => try e.zoomStep(1),
@@ -1047,7 +1134,9 @@ const Editor = struct {
                 const next: ?u32 = if (ev.checked != false) ev.index else e.controls.activeNode(e.ids.tree);
                 if (next == null or next.? < e.src.items.len) try e.select(next, true);
             } else if (ev.node == e.ids.docs) {
-                if (ev.index < e.docs.items.len and !std.mem.eql(u8, e.docs.items[ev.index].name, e.doc_name)) {
+                if (e.doc_events > 0) {
+                    e.doc_events -= 1;
+                } else if (ev.index < e.docs.items.len and !std.mem.eql(u8, e.docs.items[ev.index].name, e.doc_name)) {
                     const name = try e.a.dupe(u8, e.docs.items[ev.index].name);
                     defer e.a.free(name);
                     try e.openDoc(name);
@@ -1070,7 +1159,7 @@ const Editor = struct {
                 defer e.a.free(path);
                 try e.controls.closePopup(e.ids.open_pop);
                 try e.controls.blur();
-                e.openProject(path, null) catch |err| e.logf("open failed: {s}", .{@errorName(err)});
+                e.openProject(path, null, null) catch |err| e.logf("open failed: {s}", .{@errorName(err)});
             },
             .canceled => {
                 try e.controls.closePopup(e.ids.open_pop);
@@ -1179,6 +1268,10 @@ const Editor = struct {
         try e.controls.step(dt);
         try e.open_field.step(dt);
         if (e.reload) |*r| try e.afterReload(r.update(dt));
+        if (e.stage_shown != e.doc_live) {
+            e.stage_shown = e.doc_live;
+            try e.screen.node(e.ids.stage).set(.visible, e.doc_live);
+        }
         if (e.doc_live) {
             try e.layoutStage(false);
             try e.syncOverlay(false);
@@ -1192,6 +1285,8 @@ const Editor = struct {
         if (e.reload) |*r| try e.afterReload(r.check());
     }
 
+    const missing_style = "is not in the text engine";
+
     fn afterReload(e: *Editor, outcome: ui.reload.Outcome) !void {
         const r = &e.reload.?;
         switch (outcome) {
@@ -1201,16 +1296,26 @@ const Editor = struct {
                 e.logf("assets changed", .{});
             },
             .failed => {
+                const diag = r.diagnostic() orelse "";
+                // The engine's styles are fixed for a running reload: a new style means opening the project again, which adds it.
+                if (std.mem.indexOf(u8, diag, missing_style) != null) return e.reopenForStyles();
                 e.logf("reload failed, the last good version stays:", .{});
-                if (r.diagnostic()) |d| e.logText(d);
+                e.logText(diag);
             },
             .reloaded => {
                 e.last_report = r.report;
                 e.tex_gen +%= 1;
-                // The project was swapped: everything that borrows its model is rebuilt before anything reads it.
-                try e.rebuildDocs();
-                try e.afterDocChange();
                 const rep = r.report;
+                // The project was swapped: everything that borrows its model is rebuilt before anything reads it.
+                e.rebuildDocs() catch |err| e.report("document list", err);
+                if (e.doc_live) {
+                    e.afterDocChange() catch |err| e.report("document", err);
+                } else if (e.doc_name.len != 0) {
+                    // The document failed to open earlier: the sources changed, so try again.
+                    const name = try e.a.dupe(u8, e.doc_name);
+                    defer e.a.free(name);
+                    e.openDoc(name) catch |err| e.report("open document", err);
+                }
                 e.logf("reloaded (#{d}): bake {d:.1} ms, swap {d:.2} ms, carried {d}, dropped {d}{s}", .{
                     rep.generation,
                     @as(f64, @floatFromInt(rep.bake_ns)) / 1e6,
@@ -1221,6 +1326,15 @@ const Editor = struct {
                 });
             },
         }
+    }
+
+    fn reopenForStyles(e: *Editor) !void {
+        const dir = try e.a.dupe(u8, e.dir);
+        defer e.a.free(dir);
+        const doc = try e.a.dupe(u8, e.doc_name);
+        defer e.a.free(doc);
+        e.logf("the sources use a new text style: opening the project again", .{});
+        e.openProject(dir, if (doc.len != 0) doc else null, e.palette) catch |err| e.logf("reopen failed: {s}", .{@errorName(err)});
     }
 };
 
@@ -1287,16 +1401,22 @@ const Gfx = struct {
     io: std.Io,
     device: gpu.Device,
     ui_tex: []?gpu.Texture = &.{},
+    /// A transparent texel the canvas image shows while no document draws (its slot is the target's otherwise).
+    blank: ?gpu.Texture = null,
+    canvas_slot: usize = 0,
     doc_tex: []?gpu.Texture = &.{},
     doc_gen: u32 = 0,
     target: ?gpu.Offscreen = null,
     layers: [4]gpu.Layer = undefined,
 
     fn init(a: Allocator, io: std.Io, device: gpu.Device, drawer: *gpu.Drawer, ed: *Editor) !Gfx {
-        var g: Gfx = .{ .a = a, .io = io, .device = device };
+        var g: Gfx = .{ .a = a, .io = io, .device = device, .canvas_slot = ed.canvas_tex };
         errdefer g.deinit(drawer);
         g.ui_tex = try a.alloc(?gpu.Texture, ed.screen.runtime.textureTableLen());
         @memset(g.ui_tex, null);
+        const clear: [4]u8 = .{ 0, 0, 0, 0 };
+        g.blank = try drawer.loadRgba(&clear, 1, 1, 4);
+        g.ui_tex[g.canvas_slot] = g.blank;
         for (ed.screen.runtime.model.textures, 0..) |t, i| {
             g.ui_tex[i] = try drawer.loadImage(if (std.mem.eql(u8, t.path, "icons.png")) icons_png else white_png, .{});
         }
@@ -1304,10 +1424,11 @@ const Gfx = struct {
     }
 
     fn deinit(g: *Gfx, drawer: *gpu.Drawer) void {
-        // The canvas image's slot borrows the target: only the others are ours.
-        for (g.ui_tex) |maybe| if (maybe) |texture| {
-            if (g.target == null or texture.handle != g.target.?.texture) drawer.releaseTexture(texture);
+        // The canvas image's slot borrows the target or the blank texel: only the others are ours.
+        for (g.ui_tex, 0..) |maybe, i| if (maybe) |texture| {
+            if (i != g.canvas_slot) drawer.releaseTexture(texture);
         };
+        if (g.blank) |texture| drawer.releaseTexture(texture);
         g.a.free(g.ui_tex);
         g.releaseDoc(drawer);
         if (g.target) |t| t.deinit();
@@ -1334,12 +1455,18 @@ const Gfx = struct {
         }
     }
 
+    /// A failure of the document's textures or target (a GPU out of memory) drops the document's layer for the frame and is
+    /// logged once; the editor still draws.
     fn frame(g: *Gfx, drawer: *gpu.Drawer, ed: *Editor) !gpu.Frame {
         var n: usize = 0;
         var doc_frame: ?ui.Frame = null;
-        if (ed.doc_live) {
+        g.ui_tex[g.canvas_slot] = g.blank.?;
+        if (ed.doc_live) blk: {
             if (g.doc_gen != ed.tex_gen or g.doc_tex.len != ed.doc.runtime.textureTableLen()) {
-                try g.loadDoc(drawer, ed);
+                g.loadDoc(drawer, ed) catch |err| {
+                    ed.report("loading the document's textures", err);
+                    break :blk;
+                };
                 g.doc_gen = ed.tex_gen;
             }
             const w: u32 = @intFromFloat(ed.canvas[0]);
@@ -1350,9 +1477,12 @@ const Gfx = struct {
                     old.deinit();
                     g.target = null;
                 }
-                g.target = try gpu.Offscreen.init(g.device, w, h);
+                g.target = gpu.Offscreen.init(g.device, w, h) catch |err| {
+                    ed.report("creating the canvas target", err);
+                    break :blk;
+                };
             }
-            g.ui_tex[ed.canvas_tex] = g.target.?.asTexture();
+            g.ui_tex[g.canvas_slot] = g.target.?.asTexture();
             doc_frame = try ed.doc.collect();
         }
         const editor_frame = try ed.screen.collect();
@@ -1398,9 +1528,9 @@ fn runShot(init: std.process.Init, o: Options, path: []const u8) !void {
         try ed.step(0.1);
         try ed.zoomFit();
         // The shot shows a selected node and one under the pointer.
-        if (!try ed.selectPath("Main/Rest/Mid/Canvas")) {
-            if (ed.src.items.len > 1) try ed.select(1, false);
-        }
+        for ([_][]const u8{ "Main/Rest/Mid/Canvas", "Tree" }) |path_try| {
+            if (try ed.selectPath(path_try)) break;
+        } else if (ed.src.items.len > 1) try ed.select(1, false);
         if (ed.doc_live) {
             const p = try ed.docToEditor(ed.canvas[0] * 0.2, ed.canvas[1] * 0.4);
             try ed.hoverAt(p[0], p[1]);
@@ -1421,10 +1551,14 @@ fn runShot(init: std.process.Init, o: Options, path: []const u8) !void {
 
 // ── --check ──────────────────────────────────────────────────────────────────────────────────
 
+const editkit_source = "tools/editkit";
+
 const Check = struct {
     a: Allocator,
     io: std.Io,
     ed: *Editor,
+    /// The scratch directory of the run.
+    root: []const u8 = "",
     passed: usize = 0,
     failed: usize = 0,
 
@@ -1654,6 +1788,16 @@ const Check = struct {
         c.expect(ed.sel_box.shown, "the selection box shows after the reload", .{});
         c.expect(c.logHas("reloaded"), "the console reports the reload", .{});
         c.expect(!ed.last_report.structure_changed, "a text edit does not change the structure", .{});
+        // Folding carries over a reload, and the selection comes back without the tree scrolling to it.
+        try ed.select(ed.findPath("Bg"), false);
+        const mid = ed.findPath("Main/Rest/Mid").?;
+        try ed.controls.expandNode(ed.ids.tree, mid, false);
+        try c.frame(0.1);
+        try c.rewrite(kit_file, "\"GabKit editor skin  -  13 px\"", "\"Hint edited\"");
+        try c.checkReloadNow();
+        c.expect(!ed.nodes.items[ed.findPath("Main/Rest/Mid").?].expanded, "a folded node stays folded after a reload", .{});
+        c.expectSel("Bg", "the selection stays after folding");
+        try ed.select(ed.findPath(canvas_path), false);
         // A structural edit: a new node.
         const before = ed.src.items.len;
         try c.rewrite(kit_file, ".{ .name = \"StatusBg\"", ".{ .name = \"Extra\", .size = .{ .w = 10, .h = 10 }, .offset = .{ 4, 4 } },\n            .{ .name = \"StatusBg\"");
@@ -1689,15 +1833,57 @@ const Check = struct {
         c.expect(std.mem.eql(u8, ed.dir, other) and ed.docIndex("Editor") != null, "another project opens (\"{s}\")", .{ed.dir});
         c.expect(ed.doc_live and ed.sel == null, "its first screen shows", .{});
         // A path that does not exist leaves the project as it is and says why.
-        ed.openProject("artifacts/scratch-editor/does-not-exist", null) catch {};
+        const missing = try std.fs.path.join(c.a, &.{ c.root, "does-not-exist" });
+        defer c.a.free(missing);
+        ed.openProject(missing, null, null) catch {};
         c.expect(std.mem.eql(u8, ed.dir, other) and c.logHas("failed"), "a bad path keeps the open project", .{});
         try ed.runCmd(.reload);
         c.expect(ed.doc_live and std.mem.eql(u8, ed.dir, other), "Reload re-bakes the project", .{});
         // The hierarchy of the dataviews screen, a tree click on a nested node.
         const tree_nodes = ed.src.items.len;
         c.expect(tree_nodes > 5, "dataviews outline: {d} nodes", .{tree_nodes});
-        try ed.openProject(project, "EditKit");
+        try ed.openProject(project, "EditKit", null);
         c.expect(std.mem.eql(u8, ed.doc_name, "EditKit"), "back to the first project", .{});
+
+        // Reload with nothing selected keeps the document; a selection comes back.
+        try ed.openProject(project, "EkListRow", null);
+        try ed.select(null, false);
+        try ed.runCmd(.reload);
+        c.expect(ed.doc_live and std.mem.eql(u8, ed.doc_name, "EkListRow"), "Reload keeps the document with no selection (\"{s}\")", .{ed.doc_name});
+        try ed.select(ed.findPath("Label"), false);
+        try ed.runCmd(.reload);
+        c.expectSel("Label", "Reload keeps the selection");
+        try ed.openProject(project, "EditKit", null);
+
+        // A document that fails to open leaves the editor running with nothing shown; a source change that fixes it recovers it.
+        try ed.select(ed.findPath(canvas_path), false);
+        const added = try std.fs.path.join(c.a, &.{ project, "NoSuchDoc.ui.zon" });
+        defer c.a.free(added);
+        // A leftover of an earlier run would make the document exist.
+        std.Io.Dir.cwd().deleteFile(c.io, added) catch {};
+        try c.checkReloadNow();
+        _ = ed.openDoc("NoSuchDoc") catch {};
+        c.expect(!ed.doc_live and ed.src.items.len == 0 and ed.nodes.items.len == 0 and ed.sel == null and ed.props.items.len == 0, "a failed open leaves no document", .{});
+        c.expect(c.logHas("cannot create NoSuchDoc"), "the console says why", .{});
+        try c.frame(0.1);
+        defer std.Io.Dir.cwd().deleteFile(c.io, added) catch {};
+        try std.Io.Dir.cwd().writeFile(c.io, .{ .sub_path = added, .data = ".{ .kind = .component, .name = \"NoSuchDoc\", .root = .{ .name = \"NoSuchDoc\", .size = .{ .w = 10, .h = 10 } } }\n" });
+        try c.checkReloadNow();
+        c.expect(ed.doc_live and std.mem.eql(u8, ed.doc_name, "NoSuchDoc"), "a reload recreates the document that failed", .{});
+        try ed.openDoc("EditKit");
+        std.Io.Dir.cwd().deleteFile(c.io, added) catch {};
+        try c.checkReloadNow();
+        c.expect(ed.docIndex("NoSuchDoc") == null, "the document list follows a removed file", .{});
+
+        // A reload that adds a text style opens the project again and keeps the document and the selection.
+        try ed.select(ed.findPath(canvas_path), false);
+        try c.rewrite(kit_file, ".{ .name = \"StatusBg\"", ".{ .name = \"Styled\", .size = .{ .w = 10, .h = 10 }, .text = .{ .style = \"check-big\", .str = \"x\", .halign = .start, .valign = .center, .wrap = .none, .tint = \"#FFFFFF\" } },\n            .{ .name = \"StatusBg\"");
+        try c.checkReloadNow();
+        c.expect(ed.doc_live and ed.findPath("Styled") != null, "a new text style does not stop the reload", .{});
+        c.expect(if (ed.engine.apiEngine().style("check-big")) |_| true else |_| false, "the engine has the new style", .{});
+        c.expect(std.mem.eql(u8, ed.doc_name, "EditKit") and ed.reload != null, "the document stays", .{});
+        c.expectSel(canvas_path, "the selection survives a new style");
+        c.expect(!c.logHas("rebuild the game"), "the editor never tells to rebuild the game", .{});
     }
 
     fn checkReloadNow(c: *Check) !void {
@@ -1730,6 +1916,16 @@ const Check = struct {
         try c.frame(0.1);
         try ed.zoomStep(-1);
         try c.frame(0.1);
+        // Selection on the canvas and in the tree, between two nodes.
+        try ed.zoomFit();
+        for (0..2) |_| {
+            try c.clickDoc(w[0] * 0.1, w[1] * 0.4);
+            try c.clickDoc(w[0] * 0.03, w[1] * 0.01);
+            try c.frame(0.1);
+            try c.clickRow(ed.ids.tree, ed.findPath("Main/Left").?);
+            try c.clickRow(ed.ids.tree, ed.findPath("MenuBar").?);
+            try c.frame(0.1);
+        }
         for (0..3) |_| try c.frame(1.1);
     }
 };
@@ -1746,7 +1942,8 @@ fn runCheck(init: std.process.Init, o: Options) !void {
     const other = try std.fs.path.join(init.gpa, &.{ root, "dataviews" });
     defer init.gpa.free(other);
     try cwd.createDirPath(io, root);
-    try probe.copyDir(o.default_project orelse default_project, project);
+    probe.root = root;
+    try probe.copyDir(o.editkit orelse editkit_source, project);
     try probe.copyDir("tools/dataviews", other);
     // The copy gets a fresh mtime and size on every run.
 
@@ -1754,15 +1951,39 @@ fn runCheck(init: std.process.Init, o: Options) !void {
     const ed = try Editor.create(counter.allocator(), io, .mouse, .{ .project = project });
     defer ed.destroy();
     ed.setView(.{ 1280, 720 }, 1);
-    var check: Check = .{ .a = init.gpa, .io = io, .ed = ed };
+    var check: Check = .{ .a = init.gpa, .io = io, .ed = ed, .root = root };
     try ed.step(0.1);
     check.script(project, other) catch |err| {
         std.debug.print("ui-editor check: script error {s}\n", .{@errorName(err)});
         return err;
     };
+    // A project that does not bake: the editor opens empty, says why, and keeps running.
+    {
+        const broken = try std.fs.path.join(init.gpa, &.{ root, "broken" });
+        defer init.gpa.free(broken);
+        try probe.copyDir(o.editkit orelse editkit_source, broken);
+        const file = try std.fs.path.join(init.gpa, &.{ broken, "EditKit.ui.zon" });
+        defer init.gpa.free(file);
+        try probe.rewrite(file, ".kind = .screen,", ".kind = .screen, .bogus_field = 1,");
+        const be = try Editor.create(init.gpa, io, .mouse, .{ .project = broken });
+        defer be.destroy();
+        var bc: Check = .{ .a = init.gpa, .io = io, .ed = be, .root = root };
+        try bc.frame(0.1);
+        try bc.frame(1.1);
+        bc.expect(!be.doc_live and be.reload == null and be.src.items.len == 0, "a project that does not bake opens with no document", .{});
+        bc.expect(bc.logHas("bogus_field") and bc.logHas("failed"), "its bake errors are in the console", .{});
+        const p = try be.screen.read(be.ids.stage);
+        bc.expect(p.rect.w > 0, "the empty editor still lays out", .{});
+        // Opening a good project from there works.
+        try be.openProject(project, null, null);
+        bc.expect(be.doc_live, "a good project opens afterwards", .{});
+        check.passed += bc.passed;
+        check.failed += bc.failed;
+    }
     // Warm-up rounds, then one counted: pointer moves, wheel, zoom, reload polls and frames allocate nothing.
     for (0..4) |_| try check.churn();
     ed.controls.clearEvents();
+    ed.doc_events = 0;
     const bytes = counter.allocated_bytes;
     const calls = counter.alloc_index;
     try check.churn();
@@ -1812,7 +2033,12 @@ const Window = struct {
         ctx.setCursor(.arrow);
     }
 
+    /// An error in the editor's own work is logged to its console and the window carries on.
     pub fn event(w: *Window, ctx: *host.app.Context, e: host.app.Event) !void {
+        w.eventInner(ctx, e) catch |err| w.ed.report("input", err);
+    }
+
+    fn eventInner(w: *Window, ctx: *host.app.Context, e: host.app.Event) !void {
         const ed = w.ed;
         w.view(ctx);
         const held = sdl.SDL_GetModState();
@@ -1917,13 +2143,13 @@ const Window = struct {
 
     pub fn tick(w: *Window, ctx: *host.app.Context, dt: f32) !void {
         w.view(ctx);
-        try w.ed.step(dt);
-        try w.syncText(ctx);
+        w.ed.step(dt) catch |err| w.ed.report("update", err);
+        w.syncText(ctx) catch |err| w.ed.report("text input", err);
     }
 
     pub fn frame(w: *Window, ctx: *host.app.Context, _: f32) !void {
         w.view(ctx);
-        const display = try w.gfx.frame(&w.drawer, w.ed);
+        const display = w.gfx.frame(&w.drawer, w.ed) catch |err| return w.ed.report("frame", err);
         _ = w.drawer.present(ctx.window, display) catch |failure| switch (failure) {
             error.SwapchainUnavailable => return,
             else => return failure,
