@@ -289,8 +289,8 @@ const Editor = struct {
     /// The last error `report` logged, so a failure that repeats every frame prints once.
     last_err: ?anyerror = null,
     last_where: []const u8 = "",
-    /// `selected` events of the document list that `selectDoc` raised and `onEvent` must skip.
-    doc_events: u32 = 0,
+    /// The row `selectDoc` just selected: the `selected` event it raises is ours, and `onEvent` skips that one.
+    pending_doc: ?u32 = null,
     stage_shown: bool = true,
 
     fn create(a: Allocator, io: std.Io, device: kit.controls.Device, o: Options) !*Editor {
@@ -471,6 +471,11 @@ const Editor = struct {
         e.logf("{s} failed: {s}", .{ where, @errorName(err) });
     }
 
+    /// A step of the kind `where` (a prefix of what `report` was given) succeeded: the next failure logs again.
+    fn ok(e: *Editor, prefix: []const u8) void {
+        if (std.mem.startsWith(u8, e.last_where, prefix)) e.last_err = null;
+    }
+
     /// Empties the outline, the document list and the inspector: nothing may keep pointing into a model that goes away.
     fn clearOutline(e: *Editor) void {
         _ = e.outline.reset(.free_all);
@@ -583,7 +588,7 @@ const Editor = struct {
     /// Marks row `i` of the document list: the `selected` event that raises is ours, not a click, and is dropped.
     fn selectDoc(e: *Editor, i: u32) !void {
         if (e.controls.selectedIndex(e.ids.docs) == i) return;
-        e.doc_events += 1;
+        e.pending_doc = i;
         try e.controls.select(e.ids.docs, i);
     }
 
@@ -724,14 +729,20 @@ const Editor = struct {
     /// name. Everything below an instance in the runtime tree belongs to that instance's source node.
     fn rebuildOutline(e: *Editor) !void {
         if (!e.doc_live) return e.clearOutline();
+        // `buildOutline` fails before it swaps; `setNodes` fails after, and then the new state is simply emptied.
         e.buildOutline() catch |err| {
+            e.clearOutline();
+            return err;
+        };
+        e.controls.setNodes(e.ids.tree, e.nodes.items) catch |err| {
             e.clearOutline();
             return err;
         };
     }
 
-    /// Builds into fresh storage and swaps it in only when it is whole. Names are copied out of the model, so the lists
-    /// stay valid when a reload frees it. Folding carries over by path.
+    /// Builds into fresh storage and swaps it in, as its last step, only when it is whole (the errdefers never see storage the
+    /// editor owns). Names are copied out of the model, so the lists stay valid when a reload frees it. Folding carries over by
+    /// path.
     fn buildOutline(e: *Editor) !void {
         var next = std.heap.ArenaAllocator.init(e.a);
         errdefer next.deinit();
@@ -747,6 +758,12 @@ const Editor = struct {
         const first = model.documents[di].root;
         const end = model.nodes[first].end;
         var stack: std.ArrayList(struct { end: u32, idx: u32 }) = .empty;
+        // What the old outline had folded, by path.
+        var folded: std.StringHashMapUnmanaged(bool) = .empty;
+        if (e.src.items.len == e.nodes.items.len) {
+            try folded.ensureTotalCapacity(arena, @intCast(e.src.items.len));
+            for (e.src.items, e.nodes.items) |old, node| folded.putAssumeCapacity(old.path, node.expanded);
+        }
         var i = first;
         while (i < end) : (i += 1) {
             while (stack.items.len != 0 and stack.items[stack.items.len - 1].end <= i) _ = stack.pop();
@@ -764,7 +781,7 @@ const Editor = struct {
             else
                 try arena.dupe(u8, local.name);
             // The old outline (when it is this document's) says what was folded.
-            const was = if (e.findPath(path)) |old| (if (old < e.nodes.items.len) e.nodes.items[old].expanded else true) else true;
+            const was = folded.get(path) orelse true;
             try nodes.append(e.a, .{
                 .depth = @intCast(stack.items.len - 1),
                 .label = label,
@@ -808,7 +825,6 @@ const Editor = struct {
         e.rt_to_src = map;
         e.sel = null;
         e.hover = null;
-        try e.controls.setNodes(e.ids.tree, e.nodes.items);
     }
 
     /// The source node a runtime node belongs to: itself, else the nearest ancestor that is one.
@@ -848,11 +864,14 @@ const Editor = struct {
         if (s) |i| {
             try e.sel_path.appendSlice(e.a, e.src.items[i].path);
             if (!from_tree) {
-                // A node under a folded ancestor can only be selected once that is opened.
+                // A node under a folded ancestor shows in the tree only once that is opened: a click opens it, a restored
+                // selection (reveal false) leaves the folding alone and is selected on the canvas only.
                 e.controls.selectNode(e.ids.tree, i) catch |err| {
                     if (err != error.InvalidValue) return err;
-                    try e.controls.revealNode(e.ids.tree, i);
-                    try e.controls.selectNode(e.ids.tree, i);
+                    if (reveal) {
+                        try e.controls.revealNode(e.ids.tree, i);
+                        try e.controls.selectNode(e.ids.tree, i);
+                    }
                 };
                 if (reveal) try e.controls.revealNode(e.ids.tree, i);
             }
@@ -1134,8 +1153,10 @@ const Editor = struct {
                 const next: ?u32 = if (ev.checked != false) ev.index else e.controls.activeNode(e.ids.tree);
                 if (next == null or next.? < e.src.items.len) try e.select(next, true);
             } else if (ev.node == e.ids.docs) {
-                if (e.doc_events > 0) {
-                    e.doc_events -= 1;
+                if (e.pending_doc == ev.index) {
+                    e.pending_doc = null;
+                } else if (e.controls.selectedIndex(e.ids.docs) != ev.index) {
+                    // Stale: the selection moved on since the event was raised (several of ours can be queued).
                 } else if (ev.index < e.docs.items.len and !std.mem.eql(u8, e.docs.items[ev.index].name, e.doc_name)) {
                     const name = try e.a.dupe(u8, e.docs.items[ev.index].name);
                     defer e.a.free(name);
@@ -1309,7 +1330,11 @@ const Editor = struct {
                 // The project was swapped: everything that borrows its model is rebuilt before anything reads it.
                 e.rebuildDocs() catch |err| e.report("document list", err);
                 if (e.doc_live) {
-                    e.afterDocChange() catch |err| e.report("document", err);
+                    e.afterDocChange() catch |err| {
+                        // Nothing may index the model that was replaced; the selection path stays for the next try.
+                        e.clearOutline();
+                        e.report("document", err);
+                    };
                 } else if (e.doc_name.len != 0) {
                     // The document failed to open earlier: the sources changed, so try again.
                     const name = try e.a.dupe(u8, e.doc_name);
@@ -1406,6 +1431,8 @@ const Gfx = struct {
     canvas_slot: usize = 0,
     doc_tex: []?gpu.Texture = &.{},
     doc_gen: u32 = 0,
+    /// The generation `loadDoc` last tried: a failure is not retried every frame, only after the next reload.
+    doc_tried: u32 = 0,
     target: ?gpu.Offscreen = null,
     layers: [4]gpu.Layer = undefined,
 
@@ -1462,9 +1489,11 @@ const Gfx = struct {
         var doc_frame: ?ui.Frame = null;
         g.ui_tex[g.canvas_slot] = g.blank.?;
         if (ed.doc_live) blk: {
-            if (g.doc_gen != ed.tex_gen or g.doc_tex.len != ed.doc.runtime.textureTableLen()) {
+            if (g.doc_gen != ed.tex_gen) {
+                if (g.doc_tried == ed.tex_gen) break :blk;
+                g.doc_tried = ed.tex_gen;
                 g.loadDoc(drawer, ed) catch |err| {
-                    ed.report("loading the document's textures", err);
+                    ed.report("frame: loading the document's textures", err);
                     break :blk;
                 };
                 g.doc_gen = ed.tex_gen;
@@ -1478,12 +1507,16 @@ const Gfx = struct {
                     g.target = null;
                 }
                 g.target = gpu.Offscreen.init(g.device, w, h) catch |err| {
-                    ed.report("creating the canvas target", err);
+                    ed.report("frame: creating the canvas target", err);
                     break :blk;
                 };
             }
+            // The document's layer only: a failure here leaves the editor drawing.
+            doc_frame = ed.doc.collect() catch |err| {
+                ed.report("frame: drawing the document", err);
+                break :blk;
+            };
             g.ui_tex[g.canvas_slot] = g.target.?.asTexture();
-            doc_frame = try ed.doc.collect();
         }
         const editor_frame = try ed.screen.collect();
         if (doc_frame) |f| {
@@ -1494,6 +1527,7 @@ const Gfx = struct {
         }
         g.layers[n] = .{ .ui = .{ .commands = editor_frame.list.commands, .textures = g.ui_tex, .canvas_scale = editor_frame.canvas_scale } };
         n += 1;
+        if (!ed.doc_live or doc_frame != null) ed.ok("frame");
         return .{ .layers = g.layers[0..n], .text = .capture(ed.engine.apiEngine()), .clear = bg };
     }
 };
@@ -1797,6 +1831,16 @@ const Check = struct {
         try c.checkReloadNow();
         c.expect(!ed.nodes.items[ed.findPath("Main/Rest/Mid").?].expanded, "a folded node stays folded after a reload", .{});
         c.expectSel("Bg", "the selection stays after folding");
+        // A selection under a folded ancestor that is not at the top: the folding stays across a reload.
+        const rest = ed.findPath("Main/Rest").?;
+        try ed.controls.expandNode(ed.ids.tree, rest, false);
+        try ed.handleEvents();
+        try ed.selectEx(ed.findPath(canvas_path), false, false);
+        c.expectSel(canvas_path, "a selection under a folded node");
+        try c.rewrite(kit_file, "\"Hint edited\"", "\"Hint edited again\"");
+        try c.checkReloadNow();
+        c.expect(!ed.nodes.items[ed.findPath("Main/Rest").?].expanded, "a folded ancestor of the selection stays folded", .{});
+        c.expectSel(canvas_path, "the selection under a folded node survives a reload");
         try ed.select(ed.findPath(canvas_path), false);
         // A structural edit: a new node.
         const before = ed.src.items.len;
@@ -1983,7 +2027,7 @@ fn runCheck(init: std.process.Init, o: Options) !void {
     // Warm-up rounds, then one counted: pointer moves, wheel, zoom, reload polls and frames allocate nothing.
     for (0..4) |_| try check.churn();
     ed.controls.clearEvents();
-    ed.doc_events = 0;
+    ed.pending_doc = null;
     const bytes = counter.allocated_bytes;
     const calls = counter.alloc_index;
     try check.churn();
@@ -2035,7 +2079,7 @@ const Window = struct {
 
     /// An error in the editor's own work is logged to its console and the window carries on.
     pub fn event(w: *Window, ctx: *host.app.Context, e: host.app.Event) !void {
-        w.eventInner(ctx, e) catch |err| w.ed.report("input", err);
+        if (w.eventInner(ctx, e)) |_| w.ed.ok("input") else |err| w.ed.report("input", err);
     }
 
     fn eventInner(w: *Window, ctx: *host.app.Context, e: host.app.Event) !void {
@@ -2143,13 +2187,13 @@ const Window = struct {
 
     pub fn tick(w: *Window, ctx: *host.app.Context, dt: f32) !void {
         w.view(ctx);
-        w.ed.step(dt) catch |err| w.ed.report("update", err);
+        if (w.ed.step(dt)) |_| w.ed.ok("update") else |err| w.ed.report("update", err);
         w.syncText(ctx) catch |err| w.ed.report("text input", err);
     }
 
     pub fn frame(w: *Window, ctx: *host.app.Context, _: f32) !void {
         w.view(ctx);
-        const display = w.gfx.frame(&w.drawer, w.ed) catch |err| return w.ed.report("frame", err);
+        const display = w.gfx.frame(&w.drawer, w.ed) catch |err| return w.ed.report("frame: editor", err);
         _ = w.drawer.present(ctx.window, display) catch |failure| switch (failure) {
             error.SwapchainUnavailable => return,
             else => return failure,
