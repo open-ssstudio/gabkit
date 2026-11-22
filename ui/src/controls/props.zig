@@ -120,6 +120,11 @@ pub const Prop = struct {
     mixed: bool = false,
     /// Section headers.
     collapsed: bool = false,
+    /// Shows the pick button (`pick_request`) on a row of any editable kind, not only an asset: a colour that is picked
+    /// from a palette, for one.
+    pick: bool = false,
+    /// A colour row shows this text beside its swatch (a palette name; empty: the swatch alone). Borrowed.
+    label: []const u8 = "",
 };
 
 pub const Field = enum { check, num0, num1, num2, num3, drop, swatch, pick, reset, divider };
@@ -312,7 +317,7 @@ fn formatValue(buf: []u8, p: *const Prop) []const u8 {
         .float => |f| std.fmt.bufPrint(buf, "{d:.[1]}", .{ f, d }) catch null,
         .choice => |i| if (i < p.items.len) p.items[i] else "",
         .string => |s| s,
-        .color => |k| std.fmt.bufPrint(buf, "#{x:0>2}{x:0>2}{x:0>2}{x:0>2}", .{ k[0], k[1], k[2], k[3] }) catch null,
+        .color => |k| if (p.label.len != 0) p.label else std.fmt.bufPrint(buf, "#{x:0>2}{x:0>2}{x:0>2}{x:0>2}", .{ k[0], k[1], k[2], k[3] }) catch null,
         .vec2 => |v| std.fmt.bufPrint(buf, "{d:.[2]}, {d:.[2]}", .{ v[0], v[1], d }) catch null,
         .rect => |v| std.fmt.bufPrint(buf, "{d:.[4]}, {d:.[4]}, {d:.[4]}, {d:.[4]}", .{ v[0], v[1], v[2], v[3], d }) catch null,
     };
@@ -349,7 +354,7 @@ pub fn fillRow(c: *Controls, ci: u32, slot: usize) Error!void {
         .rect => 4,
         else => 0,
     };
-    const text_shown = !section and (p.kind == .string or p.kind == .asset or p.read_only or (mixed and p.kind == .color));
+    const text_shown = !section and (p.kind == .string or p.kind == .asset or p.read_only or (mixed and p.kind == .color) or (p.kind == .color and p.label.len != 0));
 
     _ = try c.setState(row.id, "row_kind", if (section) "section" else "prop");
     try setText(c, parts.name, p.name);
@@ -359,7 +364,7 @@ pub fn fillRow(c: *Controls, ci: u32, slot: usize) Error!void {
     try setVisible(c, parts.check, editable and p.kind == .bool);
     try setVisible(c, parts.drop, editable and p.kind == .choice);
     try setVisible(c, parts.swatch, !section and p.kind == .color and !mixed);
-    try setVisible(c, parts.pick, editable and p.kind == .asset);
+    try setVisible(c, parts.pick, editable and (p.kind == .asset or p.pick));
     try setVisible(c, parts.text, text_shown);
     const reset = editable and !mixed and (p.overridden or (if (p.default) |d| !same(p, p.value, d) else false));
     try setVisible(c, parts.reset, reset);

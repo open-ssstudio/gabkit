@@ -482,9 +482,13 @@ pub const HotReload = struct {
             try carry(&old.runtime, &s.runtime, gpa, &scratch, report);
             e.structure_changed = structureSignature(&old.runtime) != structureSignature(&s.runtime);
         }
-        for (h.entries.items, news) |e, s| {
+        for (h.entries.items, news) |e, *s| {
+            // A screen attached to a `LocBridge` stays attached: the bridge points at the screen's address, which is kept, and the
+            // language itself was carried to the new tree above.
+            s.localizer = e.screen.localizer;
+            e.screen.localizer = null;
             e.screen.deinit();
-            e.screen.* = s;
+            e.screen.* = s.*;
         }
     }
 };
@@ -829,6 +833,60 @@ test "selected states, runtime text and scroll offsets survive when the path sti
     try f.main("Again", 131, "");
     try testing.expectEqual(Outcome.reloaded, h.check());
     try testing.expectEqual(@as(u8, 100), screen.runtime.readNode(screen.runtime.find("Panel").?).?.p.alpha);
+}
+
+const FakeCatalog = struct {
+    markup: []const u8,
+
+    pub fn find(_: *const FakeCatalog, key: []const u8) ?u32 {
+        return if (std.mem.eql(u8, key, "greeting")) 0 else null;
+    }
+    pub fn entryCount(_: *const FakeCatalog) u32 {
+        return 1;
+    }
+    pub fn name(_: *const FakeCatalog, _: u32) []const u8 {
+        return "greeting";
+    }
+    pub fn markupOf(c: *const FakeCatalog, _: u32) []const u8 {
+        return c.markup;
+    }
+    pub fn noteUse(_: *FakeCatalog, _: u32) void {}
+    pub fn textByName(c: *FakeCatalog, key: []const u8) []const u8 {
+        return if (std.mem.eql(u8, key, "greeting")) c.markup else key;
+    }
+};
+
+test "a screen attached to a loc bridge stays attached, in its language, across a reload" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    f.top = ".{ .name = \"Greet\", .size = .{ .w = 100, .h = 20 }, .text = .{ .style = \"ui\", .str = .{ .key = \"greeting\" } } },";
+    try f.main("Hello", 100, "");
+    var h = try f.open(testing.allocator, .{ .dir = "" });
+    defer h.deinit();
+    var fake: FakeEngine = .{ .known = &.{"ui"} };
+    const opts = fake.options();
+    var screen = try h.project().create(testing.allocator, "Main", opts);
+    defer screen.deinit();
+    try h.add(&screen, "Main", opts, null, null);
+    var en: FakeCatalog = .{ .markup = "Hi" };
+    var fr: FakeCatalog = .{ .markup = "Salut" };
+    var bridge = try @import("loc_bridge.zig").LocBridge(FakeCatalog).init(testing.allocator, &en, "en", false, .{});
+    defer bridge.deinit();
+    defer bridge.detach(&screen);
+    try bridge.attach(&screen);
+    try testing.expect(screen.localizer != null);
+
+    try f.main("Edited", 130, "");
+    try testing.expectEqual(Outcome.reloaded, h.check());
+    try testing.expect(screen.localizer != null);
+    try testing.expectEqualStrings("en", screen.runtime.language);
+    try testing.expectEqualStrings("Edited", titleText(&screen));
+    // The bridge still reaches the swapped screen.
+    try bridge.switchTo(&fr, "fr", false);
+    try testing.expectEqualStrings("fr", screen.runtime.language);
+    try f.main("Edited again", 131, "");
+    try testing.expectEqual(Outcome.reloaded, h.check());
+    try testing.expectEqualStrings("fr", screen.runtime.language);
 }
 
 test "a removed node is dropped from the carry-over and counted" {

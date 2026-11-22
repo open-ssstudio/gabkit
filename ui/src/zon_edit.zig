@@ -101,6 +101,32 @@ pub const Source = struct {
         return if (s.descend(root, path, &ordinal)) |o| .{ .ordinal = o } else null;
     }
 
+    /// The text a string property is authored as (a palette name stays a name; the baked model only has its colour), read from
+    /// the node's override or own field. Null when the source does not hold a string literal for it. Caller frees.
+    pub fn authoredString(s: *const Source, ref: NodeRef, prop: schema.Property) Error!?[]u8 {
+        const n = try s.resolve(ref);
+        const at = switch (try s.target(ref, n, prop)) {
+            .override => s.getPath(n, &.{ "overrides", @tagName(prop) }),
+            .field => |m| s.getPath(n, m.slice()),
+        } orelse return null;
+        return s.stringOf(at);
+    }
+
+    /// The document's `.asset_root` (null when not written: the default is `.`). Caller frees.
+    pub fn assetRoot(s: *const Source) Allocator.Error!?[]u8 {
+        const decl = s.ast.rootDecls();
+        if (decl.len == 0) return null;
+        return s.stringOf(s.get(decl[0], "asset_root") orelse return null);
+    }
+
+    fn stringOf(s: *const Source, node: Index) Allocator.Error!?[]u8 {
+        if (s.ast.nodeTag(node) != .string_literal) return null;
+        return std.zig.string_literal.parseAlloc(s.gpa, s.ast.tokenSlice(s.ast.firstToken(node))) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.InvalidLiteral => null,
+        };
+    }
+
     /// The node's source extent, from its `.{` to its `}`.
     pub fn nodeSpan(s: *const Source, ref: NodeRef) ?[2]usize {
         const n = s.resolve(ref) catch return null;

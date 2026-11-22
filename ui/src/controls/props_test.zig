@@ -275,6 +275,30 @@ test "property grid: an enum opens the shared popup with its items and a pick is
     try t.expectEqualStrings("World", textOf(&rig, part(&rig, 8, "Text")));
 }
 
+test "property grid: a colour row can show a label and a pick button; the flags are per row" {
+    const list = try makeProps(t.allocator, 0);
+    defer t.allocator.free(list);
+    var rig: Rig = undefined;
+    const grid = try gridRig(&rig, t.allocator, .{}, list);
+    defer rig.deinit();
+    const c = &rig.c;
+    // A plain colour row: a swatch, no text, no pick button.
+    try t.expect(shown(&rig, 7, "Swatch") and !shown(&rig, 7, "Text") and !shown(&rig, 7, "Pick"));
+    list[7].label = "iron_dark";
+    list[7].pick = true;
+    try c.setProps(grid, list, rig.id("Drop"));
+    try t.expect(shown(&rig, 7, "Swatch") and shown(&rig, 7, "Text") and shown(&rig, 7, "Pick"));
+    try t.expectEqualStrings("iron_dark", textOf(&rig, part(&rig, 7, "Text")));
+    // The swatch still raises `color_request`; the pick button raises `pick_request` for the row.
+    c.clearEvents();
+    try clickPart(&rig, 7, "Pick");
+    try t.expectEqual(@as(u32, 7), (try find(c, .pick_request)).index);
+    // A string row with the flag also gets the button.
+    list[8].pick = true;
+    try c.setProps(grid, list, rig.id("Drop"));
+    try t.expect(shown(&rig, 8, "Pick"));
+}
+
 test "property grid: a mixed property shows a dash until the caller sets a value; sections collapse" {
     const list = try makeProps(t.allocator, 0);
     defer t.allocator.free(list);
