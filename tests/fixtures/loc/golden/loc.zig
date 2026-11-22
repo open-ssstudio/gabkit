@@ -4,12 +4,12 @@
 const gk_loc = @import("gk_loc");
 
 /// Ties the key enums to the blobs baked with them; `load` checks it.
-pub const schema_hash: u64 = 0x2bc2699ec4429282;
+pub const schema_hash: u64 = 0x481f63d1c80fa462;
 /// What a missing translation shows, as baked.
 pub const fallback: gk_loc.Fallback = .source_language;
 pub const source_locale = "en";
 /// Entries per locale blob.
-pub const entry_count: u32 = 14;
+pub const entry_count: u32 = 15;
 
 /// `file` is the blob's name next to this module.
 pub const Locale = struct { code: []const u8, name: []const u8, file: []const u8, pseudo: bool };
@@ -34,12 +34,14 @@ pub fn load(gk_blob: []const u8) gk_loc.LoadError!gk_loc.Catalog {
     return gk_catalog;
 }
 
-/// Table `Combat`: 3 keys.
+/// Table `Combat`: 4 keys.
 pub const Combat = enum(u32) {
     /// Deal {0} damage in {1} times.
     damage,
     /// <b>{0}</b> hit {1} times for {2} (crit: {3})
     summary,
+    /// Bonus {0:P} on {1:N1} gold (rank {2:D3})
+    bonus,
     /// Shown after the fight
     note,
 
@@ -74,7 +76,7 @@ pub const UI = enum(u32) {
     bold_hint,
 
     /// The id of the first key; `Catalog.text` adds the key's ordinal.
-    pub const gk_loc_base: u32 = 3;
+    pub const gk_loc_base: u32 = 4;
 };
 
 /// Typed accessors for dynamic entries. Each formats the entry's plain text into `buf` and returns the
@@ -89,26 +91,29 @@ pub const fmt = struct {
         pub fn summary(gk_catalog: *gk_loc.Catalog, gk_buf: []u8, gk_arg0: []const u8, gk_arg1: i64, gk_arg2: f64, gk_arg3: bool) gk_loc.FormatError![]u8 {
             return gk_catalog.format(@as(gk_loc.Id, 1), &.{ .{ .string = gk_arg0 }, .{ .int = gk_arg1 }, .{ .float = gk_arg2 }, .{ .bool = gk_arg3 } }, gk_buf);
         }
+        /// Bonus {0:P} on {1:N1} gold (rank {2:D3})
+        pub fn bonus(gk_catalog: *gk_loc.Catalog, gk_buf: []u8, gk_arg0: f64, gk_arg1: f64, gk_arg2: i64) gk_loc.FormatError![]u8 {
+            return gk_catalog.format(@as(gk_loc.Id, 2), &.{ .{ .float = gk_arg0 }, .{ .float = gk_arg1 }, .{ .int = gk_arg2 } }, gk_buf);
+        }
     };
 };
 
-/// The same arguments for `NodeHandle.setTextArgs`: fills `out` (cleared first) with strings that live in
-/// `buf` or, for string arguments, in the caller's own bytes. `setTextArgs` copies them.
+/// The same arguments for `NodeHandle.setTextArgs`: fills `out` (cleared first) with finished strings, each
+/// number formatted with its `{n:SPEC}` specifier and the catalog's number symbols. They live in `buf` or, for
+/// string arguments, in the caller's own bytes. `setTextArgs` copies them.
 pub const text_args = struct {
     pub const Combat = struct {
         /// Deal {0} damage in {1} times.
-        pub fn damage(gk_out: *gk_loc.TextArgs, gk_buf: []u8, gk_arg0: f64, gk_arg1: i64) gk_loc.FormatError!void {
-            var gk_w = gk_loc.ArgWriter.init(gk_out, gk_buf);
-            try gk_w.set(0, .{ .float = gk_arg0 });
-            try gk_w.set(1, .{ .int = gk_arg1 });
+        pub fn damage(gk_catalog: *gk_loc.Catalog, gk_out: *gk_loc.TextArgs, gk_buf: []u8, gk_arg0: f64, gk_arg1: i64) gk_loc.FormatError!void {
+            return gk_catalog.textArgs(@as(gk_loc.Id, 0), &.{ .{ .float = gk_arg0 }, .{ .int = gk_arg1 } }, gk_out, gk_buf);
         }
         /// <b>{0}</b> hit {1} times for {2} (crit: {3})
-        pub fn summary(gk_out: *gk_loc.TextArgs, gk_buf: []u8, gk_arg0: []const u8, gk_arg1: i64, gk_arg2: f64, gk_arg3: bool) gk_loc.FormatError!void {
-            var gk_w = gk_loc.ArgWriter.init(gk_out, gk_buf);
-            try gk_w.set(0, .{ .string = gk_arg0 });
-            try gk_w.set(1, .{ .int = gk_arg1 });
-            try gk_w.set(2, .{ .float = gk_arg2 });
-            try gk_w.set(3, .{ .bool = gk_arg3 });
+        pub fn summary(gk_catalog: *gk_loc.Catalog, gk_out: *gk_loc.TextArgs, gk_buf: []u8, gk_arg0: []const u8, gk_arg1: i64, gk_arg2: f64, gk_arg3: bool) gk_loc.FormatError!void {
+            return gk_catalog.textArgs(@as(gk_loc.Id, 1), &.{ .{ .string = gk_arg0 }, .{ .int = gk_arg1 }, .{ .float = gk_arg2 }, .{ .bool = gk_arg3 } }, gk_out, gk_buf);
+        }
+        /// Bonus {0:P} on {1:N1} gold (rank {2:D3})
+        pub fn bonus(gk_catalog: *gk_loc.Catalog, gk_out: *gk_loc.TextArgs, gk_buf: []u8, gk_arg0: f64, gk_arg1: f64, gk_arg2: i64) gk_loc.FormatError!void {
+            return gk_catalog.textArgs(@as(gk_loc.Id, 2), &.{ .{ .float = gk_arg0 }, .{ .float = gk_arg1 }, .{ .int = gk_arg2 } }, gk_out, gk_buf);
         }
     };
 };

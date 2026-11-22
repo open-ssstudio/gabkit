@@ -104,8 +104,9 @@ fn write(w: *std.Io.Writer, in: Input) std.Io.Writer.Error!void {
     try w.writeAll(
         \\};
         \\
-        \\/// The same arguments for `NodeHandle.setTextArgs`: fills `out` (cleared first) with strings that live in
-        \\/// `buf` or, for string arguments, in the caller's own bytes. `setTextArgs` copies them.
+        \\/// The same arguments for `NodeHandle.setTextArgs`: fills `out` (cleared first) with finished strings, each
+        \\/// number formatted with its `{n:SPEC}` specifier and the catalog's number symbols. They live in `buf` or, for
+        \\/// string arguments, in the caller's own bytes. `setTextArgs` copies them.
         \\pub const text_args = struct {
         \\
     );
@@ -126,7 +127,7 @@ fn writeDynamic(w: *std.Io.Writer, t: Table, comptime kind: enum { text, args })
         try w.print("        pub fn {f}(", .{std.zig.fmtId(key)});
         switch (kind) {
             .text => try w.writeAll("gk_catalog: *gk_loc.Catalog, gk_buf: []u8"),
-            .args => try w.writeAll("gk_out: *gk_loc.TextArgs, gk_buf: []u8"),
+            .args => try w.writeAll("gk_catalog: *gk_loc.Catalog, gk_out: *gk_loc.TextArgs, gk_buf: []u8"),
         }
         for (params) |p| try w.print(", gk_arg{d}: {s}", .{ p.index, zigType(p.type) });
         switch (kind) {
@@ -141,8 +142,9 @@ fn writeDynamic(w: *std.Io.Writer, t: Table, comptime kind: enum { text, args })
                 try w.writeAll(" }, gk_buf);\n");
             },
             .args => {
-                try w.writeAll("            var gk_w = gk_loc.ArgWriter.init(gk_out, gk_buf);\n");
-                for (params) |p| try w.print("            try gk_w.set({d}, .{{ .{s} = gk_arg{d} }});\n", .{ p.index, p.type, p.index });
+                try w.print("            return gk_catalog.textArgs(@as(gk_loc.Id, {d}), &.{{ ", .{id});
+                for (params, 0..) |p, n| try w.print("{s}.{{ .{s} = gk_arg{d} }}", .{ if (n == 0) "" else ", ", p.type, p.index });
+                try w.writeAll(" }, gk_out, gk_buf);\n");
             },
         }
         try w.writeAll("        }\n");

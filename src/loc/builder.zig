@@ -4,6 +4,7 @@
 const std = @import("std");
 const format = @import("layout.zig");
 const markup_mod = @import("markup.zig");
+const numfmt = @import("gk_numfmt");
 const Allocator = std.mem.Allocator;
 
 pub const EntrySpec = struct {
@@ -36,11 +37,13 @@ pub const Spec = struct {
     source_locale: []const u8,
     fallback_key: bool = false,
     pseudo: bool = false,
+    /// The locale's number symbols for `{n:SPEC}`; the defaults are stored as nothing.
+    numbers: numfmt.Symbols = .{},
     tables: []const TableSpec,
     links: []const LinkSpec = &.{},
 };
 
-pub const Error = error{ OutOfMemory, TooLarge, UnknownLinkTable };
+pub const Error = error{ OutOfMemory, TooLarge, UnknownLinkTable, BadNumberSymbols };
 
 const Pool = struct {
     bytes: std.ArrayList(u8) = .empty,
@@ -83,9 +86,18 @@ pub fn build(a: Allocator, spec: Spec) Error![]u8 {
     var pool: Pool = .{};
     const locale = try pool.add(a, spec.locale);
     const source = try pool.add(a, spec.source_locale);
+    if (spec.numbers.problem() != null) return error.BadNumberSymbols;
+    var number_bytes: [3 * numfmt.Symbols.percent_max]u8 = undefined;
+    const numbers = if (spec.numbers.isDefault()) try pool.add(a, "") else try pool.add(a, spec.numbers.encode(&number_bytes));
 
     var entry_count: usize = 0;
-    for (spec.tables) |t| entry_count += t.entries.len;
+    var uses_numbers = !spec.numbers.isDefault();
+    for (spec.tables) |t| {
+        entry_count += t.entries.len;
+        for (t.entries) |en| {
+            if (markup_mod.hasSpec(en.markup)) uses_numbers = true;
+        }
+    }
     if (entry_count > std.math.maxInt(u32) / 2 or spec.tables.len > std.math.maxInt(u32)) return error.TooLarge;
 
     const tables = try a.alloc(u8, spec.tables.len * format.table_size);
@@ -208,11 +220,14 @@ pub fn build(a: Allocator, spec: Spec) Error![]u8 {
     var flags: u16 = 0;
     if (spec.fallback_key) flags |= format.HeaderFlags.fallback_key;
     if (spec.pseudo) flags |= format.HeaderFlags.pseudo;
+    if (uses_numbers) flags |= format.HeaderFlags.numbers;
     format.wr16(out, format.h.flags, flags);
     format.wr32(out, format.h.locale_off, locale.off);
     format.wr32(out, format.h.locale_len, locale.len);
     format.wr32(out, format.h.source_off, source.off);
     format.wr32(out, format.h.source_len, source.len);
+    format.wr32(out, format.h.numbers_off, numbers.off);
+    format.wr32(out, format.h.numbers_len, numbers.len);
     format.wr32(out, format.h.entry_count, @intCast(entry_count));
     format.wr32(out, format.h.table_count, @intCast(spec.tables.len));
     format.wr32(out, format.h.tables_off, @intCast(tables_off));

@@ -12,12 +12,14 @@ pub const layout = @import("layout.zig");
 pub const markup = @import("markup.zig");
 pub const builder = @import("builder.zig");
 pub const Builder = builder;
+/// Number formatting (`{n:SPEC}`), re-exported so a game needs no second import.
+pub const numfmt = @import("gk_numfmt");
 
 /// A dense entry id: tables in name order, keys in source order.
 pub const Id = u32;
 pub const Fallback = enum { source_language, key };
 
-/// One `{n}` argument. The type is chosen by the generated accessor from `dynamic.json`.
+/// One `{n}` or `{n:SPEC}` argument. The type is chosen by the generated accessor from `dynamic.json`.
 pub const Arg = union(enum) { int: i64, float: f64, bool: bool, string: []const u8 };
 
 /// Argument strings for `NodeHandle.setTextArgs`. The same type as `rich.Arguments`.
@@ -43,6 +45,8 @@ pub const Catalog = struct {
     links_len: u32,
     pool_off: u32,
     flags: u16,
+    /// The locale's number symbols for `{n:SPEC}`; borrows the blob.
+    numbers: numfmt.Symbols = .{},
     log_state: LogState = .{},
 
     /// Dev-build diagnostics (on when `std.debug.runtime_safety`; `setLogging` overrides either way).
@@ -107,7 +111,6 @@ pub const Catalog = struct {
         const flags = f.rd16(blob, f.h.flags);
         if (flags & ~f.HeaderFlags.known != 0) return error.Corrupt;
         if (f.rd32(blob, f.h.variants_count) != 0 or f.rd32(blob, f.h.variants_off) != 0) return error.UnsupportedVariants;
-        if (!std.mem.allEqual(u8, blob[f.h.reserved..f.header_size], 0)) return error.Corrupt;
 
         const entry_count = f.rd32(blob, f.h.entry_count);
         const table_count = f.rd32(blob, f.h.table_count);
@@ -116,7 +119,7 @@ pub const Catalog = struct {
         const pool_len = f.rd32(blob, f.h.pool_len);
         const links_off = f.rd32(blob, f.h.links_off);
         const links_len = f.rd32(blob, f.h.links_len);
-        const c: Catalog = .{
+        var c: Catalog = .{
             .blob = blob,
             .entry_count = entry_count,
             .table_count = table_count,
@@ -137,6 +140,12 @@ pub const Catalog = struct {
         if (slots < 2 or !std.math.isPowerOfTwo(slots) or slots / 2 < entry_count) return error.Corrupt;
         if (c.pool(f.rd32(blob, f.h.locale_off), f.rd32(blob, f.h.locale_len)) == null or
             c.pool(f.rd32(blob, f.h.source_off), f.rd32(blob, f.h.source_len)) == null) return error.Corrupt;
+
+        const numbers_off = f.rd32(blob, f.h.numbers_off);
+        const numbers_len = f.rd32(blob, f.h.numbers_len);
+        if (numbers_len == 0 and numbers_off != 0) return error.Corrupt;
+        const number_bytes = c.pool(numbers_off, numbers_len) orelse return error.Corrupt;
+        c.numbers = numfmt.Symbols.decode(number_bytes) orelse return error.Corrupt;
 
         var covered: u32 = 0;
         for (0..table_count) |t| {
@@ -200,6 +209,11 @@ pub const Catalog = struct {
 
     pub fn sourceLocale(c: *const Catalog) []const u8 {
         return c.pool(layout.rd32(c.blob, layout.h.source_off), layout.rd32(c.blob, layout.h.source_len)).?;
+    }
+
+    /// The locale's decimal and group separators and percent pattern (defaults when the language gave none).
+    pub fn numberSymbols(c: *const Catalog) numfmt.Symbols {
+        return c.numbers;
     }
 
     pub fn isPseudo(c: *const Catalog) bool {
@@ -353,12 +367,26 @@ pub const Catalog = struct {
         return c.plain(id);
     }
 
-    /// Substitute `{n}` arguments into the entry's plain text. Arguments are inserted literally, never parsed,
-    /// and the template decides their order, so a translation may reorder them.
+    /// Substitute `{n}` and `{n:SPEC}` arguments into the entry's plain text. Numbers follow the specifier and this
+    /// catalog's number symbols; arguments are inserted literally, never parsed, and the template decides their order,
+    /// so a translation may reorder them.
     pub fn format(c: *Catalog, key: anytype, args: []const Arg, buf: []u8) FormatError![]u8 {
         const id = c.idOf(key);
         c.noteUse(id);
-        return renderArgs(c.markupOf(id), args, buf);
+        return renderArgs(c.markupOf(id), args, c.numbers, buf);
+    }
+
+    /// The same arguments as finished strings for `NodeHandle.setTextArgs`: clears `out`, then writes argument `i`
+    /// formatted with the specifier this entry gives index `i` and this catalog's number symbols. The strings live
+    /// in `buf` (string arguments stay in the caller's own bytes); `setTextArgs` copies them.
+    pub fn textArgs(c: *Catalog, key: anytype, args: []const Arg, out: *TextArgs, buf: []u8) FormatError!void {
+        if (args.len > out.len) return error.MissingArgument; // arguments are indexed 0..9
+        const id = c.idOf(key);
+        c.noteUse(id);
+        const template = c.markupOf(id);
+        var w = ArgWriter.init(out, buf);
+        w.symbols = c.numbers;
+        for (args, 0..) |arg, i| try w.setFormatted(@intCast(i), arg, markup.specOf(template, @intCast(i)) orelse "");
     }
 
     /// Entries whose translation is missing, from `cursor` on; advance the cursor past the result.
@@ -423,7 +451,7 @@ pub const Catalog = struct {
 };
 
 /// Substitute arguments into markup, resolving escapes and dropping tags. Result is a slice of `buf`.
-pub fn renderArgs(src: []const u8, args: []const Arg, buf: []u8) FormatError![]u8 {
+pub fn renderArgs(src: []const u8, args: []const Arg, symbols: numfmt.Symbols, buf: []u8) FormatError![]u8 {
     var n: usize = 0;
     var s: markup.Scanner = .{ .markup = src };
     while (s.next()) |piece| switch (piece) {
@@ -432,9 +460,9 @@ pub fn renderArgs(src: []const u8, args: []const Arg, buf: []u8) FormatError![]u
             @memcpy(buf[n..][0..t.len], t);
             n += t.len;
         },
-        .arg => |index| {
-            if (index >= args.len) return error.MissingArgument;
-            n += (try writeArg(args[index], buf[n..])).len;
+        .arg => |a| {
+            if (a.index >= args.len) return error.MissingArgument;
+            n += (try writeArgSpec(args[a.index], a.spec, symbols, buf[n..])).len;
         },
     };
     return buf[0..n];
@@ -455,12 +483,27 @@ pub fn writeArg(arg: Arg, out: []u8) FormatError![]u8 {
     };
 }
 
+/// Like `writeArg`, but a number follows the specifier text (`F1`, `P`, `N2`, `D3`, `O2`; see docs/formats/rich-text.md)
+/// and `symbols`. An empty specifier, or one on a bool or string, leaves the plain form: the baker only lets numbers
+/// carry a specifier, and a blob it wrote never holds a bad one.
+pub fn writeArgSpec(arg: Arg, spec_text: []const u8, symbols: numfmt.Symbols, out: []u8) FormatError![]u8 {
+    const spec = numfmt.Spec.parse(spec_text) orelse return writeArg(arg, out);
+    const value: numfmt.Value = switch (arg) {
+        .int => |v| .{ .int = v },
+        .float => |v| .{ .float = v },
+        .bool, .string => return writeArg(arg, out),
+    };
+    return numfmt.format(out, spec, value, symbols) catch return error.NoSpaceLeft;
+}
+
 /// Fills a `TextArgs` for `NodeHandle.setTextArgs`. Numbers and booleans are formatted into `buf`; strings are
 /// referenced, not copied. `setTextArgs` copies everything, so both may be reused right after.
 pub const ArgWriter = struct {
     out: *TextArgs,
     buf: []u8,
     used: usize = 0,
+    /// Used by `setFormatted`.
+    symbols: numfmt.Symbols = .{},
 
     pub fn init(out: *TextArgs, buf: []u8) ArgWriter {
         out.* = @splat(null);
@@ -468,11 +511,16 @@ pub const ArgWriter = struct {
     }
 
     pub fn set(w: *ArgWriter, index: u8, arg: Arg) FormatError!void {
+        return w.setFormatted(index, arg, "");
+    }
+
+    /// Like `set`, with the specifier text of the slot (empty for a plain `{n}`).
+    pub fn setFormatted(w: *ArgWriter, index: u8, arg: Arg, spec: []const u8) FormatError!void {
         std.debug.assert(index < 10);
         switch (arg) {
             .string => |s| w.out[index] = s,
             else => {
-                const text_out = try writeArg(arg, w.buf[w.used..]);
+                const text_out = try writeArgSpec(arg, spec, w.symbols, w.buf[w.used..]);
                 w.out[index] = text_out;
                 w.used += text_out.len;
             },

@@ -24,6 +24,15 @@
             { "index": 2, "sourceToken": "10.5", "dataType": "float" },
             { "index": 3, "sourceToken": "true", "dataType": "bool" }
           ]
+        },
+        {
+          "key": "bonus",
+          "value": "Bonus {0:P} on {1:N1} gold (rank {2:D3})",
+          "params": [
+            { "index": 0, "sourceToken": "0.25", "dataType": "float", "source": "balance.bonus.rate" },
+            { "index": 1, "sourceToken": "12345.6", "dataType": "float" },
+            { "index": 2, "sourceToken": "7", "dataType": "int" }
+          ]
         }
       ]
     }

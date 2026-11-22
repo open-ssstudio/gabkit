@@ -38,7 +38,9 @@ pub const h = struct {
     pub const pool_len = 68;
     pub const schema_hash = 72;
     pub const content_hash = 80;
-    pub const reserved = 88;
+    /// The number symbols: one pool string (`numfmt.Symbols.encode`), or 0, 0 for the defaults.
+    pub const numbers_off = 88;
+    pub const numbers_len = 92;
 };
 
 /// Entry field offsets.
@@ -58,7 +60,10 @@ pub const HeaderFlags = struct {
     /// Missing entries show `#Table.key` instead of the source-language text.
     pub const fallback_key: u16 = 1;
     pub const pseudo: u16 = 2;
-    pub const known: u16 = 3;
+    /// The blob needs a reader that knows number formats: the locale has non-default number symbols, or some entry has
+    /// an `{n:SPEC}` slot. A reader without them rejects the unknown flag instead of showing a raw `{0:P}`.
+    pub const numbers: u16 = 4;
+    pub const known: u16 = 7;
 };
 
 pub const EntryFlags = struct {
