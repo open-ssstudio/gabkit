@@ -158,36 +158,27 @@ fn withOverride(a: Allocator, n: schema.Node, prop: schema.Property, v: ?schema.
 
 /// Overrides apply in order and a layout write replaces the whole stack, gap included: the editor keeps the
 /// last write effective.
-fn overrideSet(a: Allocator, n: schema.Node, prop: schema.Property, v: schema.Value) !schema.Node {
+fn overrideSet(a: Allocator, n: schema.Node, prop: schema.Property, v: schema.Value) !?schema.Node {
     switch (prop) {
         .gap => if (patchIndex(n, .layout)) |i| {
             var layout = n.overrides[i].value.layout;
             switch (layout) {
-                .free => {},
+                .free => return null,
                 .row, .column => |*stack| {
                     stack.gap = v.number;
-                    return withOverride(a, try withOverride(a, n, .layout, .{ .layout = layout }), .gap, null);
+                    return try withOverride(a, try withOverride(a, n, .layout, .{ .layout = layout }), .gap, null);
                 },
             }
         },
-        .layout => if (patchIndex(n, .gap)) |i| {
-            var layout = v.layout;
-            switch (layout) {
-                .free => {},
-                .row, .column => |*stack| if (stack.gap == 0) {
-                    stack.gap = n.overrides[i].value.number;
-                },
-            }
-            return withOverride(a, try withOverride(a, n, .layout, .{ .layout = layout }), .gap, null);
-        },
+        .layout => return try withOverride(a, try withOverride(a, n, .layout, v), .gap, null),
         else => {},
     }
-    return withOverride(a, n, prop, v);
+    return try withOverride(a, n, prop, v);
 }
 
 /// The node after a successful set, or null if the property has no field on a plain node.
 fn expectedSet(a: Allocator, doc: schema.Document, ordinal: usize, node: schema.Node, prop: schema.Property, v: schema.Value) !?schema.Node {
-    if (isInheriting(doc, ordinal, node)) return try overrideSet(a, node, prop, v);
+    if (isInheriting(doc, ordinal, node)) return overrideSet(a, node, prop, v);
     const c = withValue(node, prop, v) orelse return null;
     return withAuthored(node, c, prop, true);
 }
@@ -654,11 +645,20 @@ test "gap and layout overrides keep the last write effective" {
     const both = "    .{ .name = \"A\", .instance = \"C\", .overrides = .{ .gap = 4, .layout = .{ .row = .{ .gap = 8 } } } },\n";
     try expectSet(both, A, .gap, .{ .number = 6 }, "    .{ .name = \"A\", .instance = \"C\", .overrides = .{ .layout = .{ .row = .{ .gap = 6 } } } },\n");
     const gap = "    .{ .name = \"A\", .instance = \"C\", .overrides = .{ .gap = 4 } },\n";
-    try expectSet(gap, A, .layout, .{ .layout = .{ .column = .{} } }, "    .{ .name = \"A\", .instance = \"C\", .overrides = .{ .layout = .{ .column = .{ .gap = 4 } } } },\n");
+    try expectSet(gap, A, .layout, .{ .layout = .{ .column = .{} } }, "    .{ .name = \"A\", .instance = \"C\", .overrides = .{ .layout = .{ .column = .{} } } },\n");
     try expectSet(gap, A, .layout, .{ .layout = .{ .row = .{ .gap = 2 } } }, "    .{ .name = \"A\", .instance = \"C\", .overrides = .{ .layout = .{ .row = .{ .gap = 2 } } } },\n");
     try expectSet(gap, A, .layout, .{ .layout = .free }, "    .{ .name = \"A\", .instance = \"C\", .overrides = .{ .layout = .free } },\n");
-    try expectSet("    .{ .name = \"A\", .instance = \"C\", .overrides = .{ .layout = .free } },\n", A, .gap, .{ .number = 6 }, "    .{ .name = \"A\", .instance = \"C\", .overrides = .{ .layout = .free, .gap = 6 } },\n");
-    // A sequence: the layout folds the earlier gap; a later gap lands inside the layout.
+    // A free layout has no gap to set, whether it is overridden or authored on the node.
+    inline for ([_][]const u8{
+        "    .{ .name = \"A\", .instance = \"C\", .overrides = .{ .layout = .free } },\n",
+        "    .{ .name = \"A\", .instance = \"C\", .layout = .free },\n",
+    }) |body| {
+        var src = try Source.init(gpa, head ++ body ++ tail);
+        defer src.deinit();
+        try testing.expectError(error.Unmappable, src.setProperty(src.findNode(A).?, .gap, .{ .number = 6 }));
+        try testing.expectEqualStrings(head ++ body ++ tail, src.text());
+    }
+    // A sequence: the layout replaces the earlier gap; a later gap lands inside the layout.
     var text: []u8 = try gpa.dupe(u8, head ++ "    .{ .name = \"A\", .instance = \"C\" },\n" ++ tail);
     defer gpa.free(text);
     const steps = [_]struct { prop: schema.Property, v: schema.Value }{
@@ -777,6 +777,56 @@ fn atomicSteps(a: Allocator) !void {
 
 test "every call is atomic under allocation failure" {
     try testing.checkAllAllocationFailures(gpa, atomicSteps, .{});
+}
+
+test "keys and names of any length are found" {
+    const long: *const [140]u8 = &@splat('P');
+    const text = ".{ .kind = .screen, .name = \"S\", .root = .{ .name = \"Root\", .instance = \"C\", .overrides = .{ .@\"" ++ long ++ ".visible\" = false, .alpha = 1 } } }\n";
+    var src = try Source.init(gpa, text);
+    defer src.deinit();
+    const ref = src.findNode(root).?;
+    try src.setField(ref, &.{ "overrides", long ++ ".visible" }, "true");
+    try testing.expect(std.mem.indexOf(u8, src.text(), long ++ ".visible\" = true") != null);
+    try src.removeField(ref, &.{ "overrides", long ++ ".visible" });
+    try testing.expectEqualStrings(".{ .kind = .screen, .name = \"S\", .root = .{ .name = \"Root\", .instance = \"C\", .overrides = .{ .alpha = 1 } } }\n", src.text());
+    // The same key spelled with an escape, past any buffer.
+    const escaped = ".{ .kind = .screen, .name = \"S\", .root = .{ .name = \"Root\", .instance = \"C\", .overrides = .{ .@\"" ++ long ++ "\\x2evisible\" = false } } }\n";
+    var other = try Source.init(gpa, escaped);
+    defer other.deinit();
+    try other.removeField(.{ .ordinal = 0 }, &.{ "overrides", long ++ ".visible" });
+    try testing.expectEqualStrings(".{ .kind = .screen, .name = \"S\", .root = .{ .name = \"Root\", .instance = \"C\", .overrides = .{} } }\n", other.text());
+    // A long node name, plain and escaped.
+    const name: *const [300]u8 = &@splat('N');
+    var tree = try Source.init(gpa, ".{ .kind = .screen, .name = \"S\", .root = .{ .name = \"Root\", .children = .{ .{ .name = \"" ++ name ++ "\" }, .{ .name = \"" ++ name ++ "\\x41\" } } } }\n");
+    defer tree.deinit();
+    try testing.expectEqual(@as(u32, 1), tree.findNode(&.{ "Root", name }).?.ordinal);
+    try testing.expectEqual(@as(u32, 2), tree.findNode(&.{ "Root", name ++ "A" }).?.ordinal);
+}
+
+test "an unmounted sibling keeps its plain name" {
+    const text = ".{ .kind = .screen, .name = \"S\", .root = .{ .name = \"Root\", .children = .{ .{ .name = \"I\", .instance = \"C\", .children = .{\n" ++
+        "    .{ .name = \"Icon\" },\n    .{ .name = \"Icon\", .mount = \"Left\" },\n    .{ .name = \"Free\", .mount = \"\" },\n} } } } }\n";
+    var src = try Source.init(gpa, text);
+    defer src.deinit();
+    try testing.expectEqual(@as(u32, 2), src.findNode(&.{ "Root", "I", "Icon" }).?.ordinal);
+    try testing.expectEqual(@as(u32, 3), src.findNode(&.{ "Root", "I", "Left/Icon" }).?.ordinal);
+    try testing.expectEqual(@as(u32, 4), src.findNode(&.{ "Root", "I", "Free" }).?.ordinal);
+}
+
+test "a state on another node does not couple the offset" {
+    const text = ".{ .kind = .component, .name = \"St\", .root = .{ .name = \"Root\", .children = .{\n" ++
+        "    .{ .name = \"L\", .state = .{ .none = \"a\" } },\n" ++
+        "    .{ .name = \"K\", .mount = \"M\", .state = .{ .none = \"a\" } },\n" ++
+        "} }, .states = .{ .none = .{ .a = .{ .{ \"K\", .y, 30 }, .{ \"M/K\", .x, 4 } } } } }\n";
+    var src = try Source.init(gpa, text);
+    defer src.deinit();
+    // L is patched by nobody, so both axes are free.
+    try src.setProperty(src.findNode(&.{ "Root", "L" }).?, .x, .{ .number = 5 });
+    try src.setProperty(src.findNode(&.{ "Root", "L" }).?, .y, .{ .number = 5 });
+    // K is patched on both axes, by plain name and by baked key.
+    const k = src.findNode(&.{ "Root", "M/K" }).?;
+    try testing.expectError(error.CoupledAxis, src.setProperty(k, .x, .{ .number = 5 }));
+    try testing.expectError(error.CoupledAxis, src.setProperty(k, .y, .{ .number = 5 }));
 }
 
 // ---- value round trip over arbitrary floats and strings ----

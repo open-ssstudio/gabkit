@@ -97,7 +97,7 @@ pub const Source = struct {
                 else => try s.setAt(ref, &.{ "overrides", @tagName(prop) }, rendered, false),
             },
             .field => |m| if (m.item) |i| {
-                try s.checkCoupled(n, i);
+                try s.checkCoupled(ref, n, i);
                 try s.setOffset(ref, i, rendered);
             } else {
                 const null_value = switch (value) {
@@ -124,7 +124,7 @@ pub const Source = struct {
         const m = try s.mapping(n, prop);
         const in_field = if (m) |mm| s.fieldExists(n, mm) else false;
         if (prop == .style and in_field) return error.Required;
-        if (in_field) if (m.?.item) |i| try s.checkCoupled(n, i);
+        if (in_field) if (m.?.item) |i| try s.checkCoupled(ref, n, i);
         if (s.getPath(n, &.{ "overrides", key }) != null) {
             try s.removeAt(ref, &.{ "overrides", key });
             try s.pruneEmpty(ref, &.{"overrides"});
@@ -232,31 +232,70 @@ pub const Source = struct {
         return s.elements(list, b) orelse &.{};
     }
 
-    /// The decoded string literal at a node, in `buf`. Null for anything else, or past 256 bytes.
-    fn decode(s: *const Source, node: Index, buf: *[256]u8) ?[]const u8 {
-        switch (s.ast.nodeTag(node)) {
-            .string_literal, .multiline_string_literal => {},
-            else => return null,
+    /// Compares the decoded value of a string literal with `want`, without a buffer.
+    const Matcher = struct {
+        want: []const u8,
+        pos: usize = 0,
+        ok: bool = true,
+        writer: std.Io.Writer,
+
+        fn init(want: []const u8) Matcher {
+            return .{ .want = want, .writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} } };
         }
-        var w: std.Io.Writer = .fixed(buf);
-        const result = std.zig.ZonGen.parseStrLit(&s.ast, node, &w) catch return null;
-        return if (result == .success) w.buffered() else null;
+
+        fn push(m: *Matcher, bytes: []const u8) void {
+            if (!m.ok) return;
+            if (bytes.len > m.want.len - m.pos or !std.mem.eql(u8, bytes, m.want[m.pos..][0..bytes.len])) {
+                m.ok = false;
+                return;
+            }
+            m.pos += bytes.len;
+        }
+
+        fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+            const m: *Matcher = @alignCast(@fieldParentPtr("writer", w));
+            var total: usize = 0;
+            for (data[0 .. data.len - 1]) |bytes| {
+                m.push(bytes);
+                total += bytes.len;
+            }
+            const pattern = data[data.len - 1];
+            for (0..splat) |_| m.push(pattern);
+            return total + pattern.len * splat;
+        }
+    };
+
+    /// Whether a quoted string literal token decodes to `want`. Escape-free literals compare in place.
+    fn quotedIs(raw: []const u8, want: []const u8) bool {
+        if (std.mem.indexOfScalar(u8, raw, '\\') == null) return raw.len >= 2 and std.mem.eql(u8, raw[1 .. raw.len - 1], want);
+        var m: Matcher = .init(want);
+        const result = std.zig.string_literal.parseWrite(&m.writer, raw) catch return false;
+        return result == .success and m.ok and m.pos == want.len;
+    }
+
+    /// Whether a node is a string literal with the value `want`.
+    fn literalIs(s: *const Source, node: Index, want: []const u8) bool {
+        switch (s.ast.nodeTag(node)) {
+            .string_literal => return Source.quotedIs(s.ast.tokenSlice(s.ast.firstToken(node)), want),
+            .multiline_string_literal => {
+                var m: Matcher = .init(want);
+                const result = std.zig.ZonGen.parseStrLit(&s.ast, node, &m.writer) catch return false;
+                return result == .success and m.ok and m.pos == want.len;
+            },
+            else => return false,
+        }
     }
 
     fn nameIs(s: *const Source, node: Index, want: []const u8) bool {
-        var buf: [256]u8 = undefined;
-        const name = s.decode(s.get(node, "name") orelse return false, &buf) orelse return false;
-        return std.mem.eql(u8, name, want);
+        return s.literalIs(s.get(node, "name") orelse return false, want);
     }
 
+    /// Whether `want` is the node's baked child key: `mount/name`, or just the name without a mount.
     fn keyMatches(s: *const Source, node: Index, want: []const u8) bool {
-        var mount_buf: [256]u8 = undefined;
-        var name_buf: [256]u8 = undefined;
-        const mount = s.decode(s.get(node, "mount") orelse return false, &mount_buf) orelse return false;
-        if (mount.len == 0) return false;
-        const name = s.decode(s.get(node, "name") orelse return false, &name_buf) orelse return false;
-        return want.len == mount.len + 1 + name.len and std.mem.startsWith(u8, want, mount) and
-            want[mount.len] == '/' and std.mem.eql(u8, want[mount.len + 1 ..], name);
+        const mount_node = s.get(node, "mount") orelse return s.nameIs(node, want);
+        if (s.literalIs(mount_node, "")) return s.nameIs(node, want);
+        const slash = std.mem.lastIndexOfScalar(u8, want, '/') orelse return false;
+        return s.literalIs(mount_node, want[0..slash]) and s.nameIs(node, want[slash + 1 ..]);
     }
 
     /// The fields of a named record, or null if the node is not one.
@@ -277,12 +316,7 @@ pub const Source = struct {
     fn keyIs(s: *const Source, value: Index, name: []const u8) bool {
         const raw = s.ast.tokenSlice(s.ast.firstToken(value) - 2);
         if (raw.len == 0 or raw[0] != '@') return std.mem.eql(u8, raw, name);
-        var buf: [128]u8 = undefined;
-        var w: std.Io.Writer = .fixed(&buf);
-        return switch (std.zig.string_literal.parseWrite(&w, raw[1..]) catch return false) {
-            .success => std.mem.eql(u8, w.buffered(), name),
-            .failure => false,
-        };
+        return Source.quotedIs(raw[1..], name);
     }
 
     fn findField(s: *const Source, node: Index, name: []const u8) error{NotARecord}!?Index {
@@ -409,51 +443,70 @@ pub const Source = struct {
 
     // ---- edits ----
 
-    /// A stateful node's `.offset` is authored whole, so one axis cannot be edited while a state patches the
-    /// other.
-    fn checkCoupled(s: *const Source, node: Index, item: u1) Error!void {
+    /// A stateful node's `.offset` is authored whole, so one axis cannot be edited while a state of this node
+    /// patches the other. States are matched by the node's path from the root, by baked key or by plain names.
+    fn checkCoupled(s: *const Source, ref: NodeRef, node: Index, item: u1) Error!void {
         if (s.get(node, "state") == null) return;
         var arena: std.heap.ArenaAllocator = .init(s.gpa);
         defer arena.deinit();
-        var diag: zon.Diagnostics = .{ .arena = arena.allocator() };
+        const a = arena.allocator();
+        var diag: zon.Diagnostics = .{ .arena = a };
         const doc = zon.parse(s.gpa, "edit.ui.zon", s.buf, &diag) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.ParseZon => return error.ParseZon,
         };
+        var chain: std.ArrayList(*const schema.Node) = .empty;
+        var counter: u32 = 0;
+        if (!try ancestors(a, &doc.root, ref.ordinal, &counter, &chain)) return error.NodeNotFound;
+        var names: std.ArrayList([]const u8) = .empty;
+        var keys: std.ArrayList([]const u8) = .empty;
+        for (chain.items[1..]) |n| {
+            try names.append(a, n.name);
+            try keys.append(a, if (n.mount.len == 0) n.name else try std.fmt.allocPrint(a, "{s}/{s}", .{ n.mount, n.name }));
+        }
+        const by_name = try std.mem.join(a, "/", names.items);
+        const by_key = try std.mem.join(a, "/", keys.items);
         const other: schema.Property = if (item == 0) .y else .x;
         for (doc.states) |category| for (category.states) |state| for (state.set) |patch| {
-            if (patch.prop == other) return error.CoupledAxis;
+            if (patch.prop == other and (std.mem.eql(u8, patch.node, by_key) or std.mem.eql(u8, patch.node, by_name)))
+                return error.CoupledAxis;
         };
     }
 
+    /// Fills `chain` with the nodes from the root down to the one at pre-order position `want`.
+    fn ancestors(a: Allocator, node: *const schema.Node, want: u32, counter: *u32, chain: *std.ArrayList(*const schema.Node)) Allocator.Error!bool {
+        try chain.append(a, node);
+        if (counter.* == want) return true;
+        counter.* += 1;
+        for (node.children) |*c| if (try ancestors(a, c, want, counter, chain)) return true;
+        _ = chain.pop();
+        return false;
+    }
+
+    /// Whether the layout this node ends up with is known to be free: an authored layout override, else an
+    /// authored layout field, that is not a stack.
+    fn layoutKnownFree(s: *const Source, node: Index) bool {
+        const layout = s.getPath(node, &.{ "overrides", "layout" }) orelse s.getSet(node, "layout") orelse return false;
+        return s.stackKind(layout) == null;
+    }
+
     /// Overrides apply in order and a `layout` write replaces the whole stack, gap included. So a gap goes into
-    /// an authored layout override, and a bare gap entry behind it would only go stale.
+    /// an authored layout override, and a bare gap entry behind it would only go stale. A free layout has no gap.
     fn setGapOverride(s: *Source, ref: NodeRef, rendered: []const u8) Error!void {
         const n = try s.resolve(ref);
+        if (s.layoutKnownFree(n)) return error.Unmappable;
         const kind = s.overrideStack(n) orelse return s.setAt(ref, &.{ "overrides", "gap" }, rendered, false);
         try s.setAt(ref, &.{ "overrides", "layout", kind, "gap" }, rendered, false);
         try s.removeAt(ref, &.{ "overrides", "gap" });
     }
 
-    /// A bare gap override would be replaced by the new layout, so it is folded into the new stack unless that
-    /// stack has a gap of its own.
+    /// The caller passes the whole stack, so its gap wins; a bare gap override would only be replaced by the
+    /// new layout and is dropped.
     fn setLayoutOverride(s: *Source, ref: NodeRef, layout: schema.Layout) Error!void {
-        var folded = layout;
-        const n = try s.resolve(ref);
-        const bare_gap = s.getPath(n, &.{ "overrides", "gap" });
-        if (bare_gap) |g| {
-            const old = std.fmt.parseFloat(f32, s.buf[s.nodeStart(g)..s.nodeEnd(g)]) catch null;
-            switch (folded) {
-                .free => {},
-                .row, .column => |*stack| if (stack.gap == 0) if (old) |v| {
-                    stack.gap = v;
-                },
-            }
-        }
-        const rendered = try render(s.gpa, .{ .layout = folded });
+        const rendered = try render(s.gpa, .{ .layout = layout });
         defer s.gpa.free(rendered);
         try s.setAt(ref, &.{ "overrides", "layout" }, rendered, false);
-        if (bare_gap != null) try s.removeAt(ref, &.{ "overrides", "gap" });
+        try s.removeAt(ref, &.{ "overrides", "gap" });
     }
 
     fn setOffset(s: *Source, ref: NodeRef, item: u1, rendered: []const u8) Error!void {
