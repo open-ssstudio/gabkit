@@ -1,0 +1,15 @@
+.{
+    .kind = .component,
+    .name = "EkTip",
+    .root = .{
+        .name = "EkTip",
+        .size = .{ .w = .{ .fit = 0 }, .h = 22 },
+        .padding = .{ 8, 0 },
+        .layout = .{ .row = .{} },
+        .children = .{
+            .{ .name = "Frame", .size = .{ .w = .{ .parent = 16 }, .h = .{ .percent = 100 } }, .offset = .{ -8, 0 }, .ignore_layout = true, .sprite = .{ .tex = "white.png", .tint = "#2B5EA6" } },
+            .{ .name = "Bg", .size = .{ .w = .{ .parent = 14 }, .h = .{ .parent = -2 } }, .offset = .{ -7, 1 }, .ignore_layout = true, .sprite = .{ .tex = "white.png", .tint = "#2D3039" } },
+            .{ .name = "Label", .size = .{ .w = .{ .fit = 0 }, .h = .{ .percent = 100 } }, .text = .{ .style = "ui", .str = "", .halign = .start, .valign = .center, .wrap = .none, .tint = "#D6D9E0" } },
+        },
+    },
+}

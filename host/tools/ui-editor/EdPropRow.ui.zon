@@ -1,19 +1,25 @@
-// A read-only inspector row: the grid fills `Name`, `Expander`, `Swatch` and `Text`.
+// An inspector row: the grid fills the nodes its kind needs (`Name`, `Expander`, `Check`, `Num1`, `Num2`, `Drop`, `Swatch`,
+// `Text`, `Reset`) and hides the rest.
 .{
     .kind = .component,
     .name = "EdPropRow",
     .root = .{
         .name = "EdPropRow",
-        .size = .{ .w = .{ .percent = 100 }, .h = 20 },
+        .size = .{ .w = .{ .percent = 100 }, .h = 22 },
         .layout = .{ .row = .{ .gap = 4, .align_cross = .center } },
         .children = .{
             .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .ignore_layout = true, .sprite = .{ .tex = "white.png", .tint = "#16171B" } },
             .{ .name = "Head", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .ignore_layout = true, .visible = false, .sprite = .{ .tex = "white.png", .tint = "#2A2D35" } },
             .{ .name = "Expander", .instance = "EdExp" },
-            .{ .name = "Name", .size = .{ .w = 96, .h = 20 }, .text = .{ .style = "ui", .str = "", .halign = .start, .valign = .center, .wrap = .none, .tint = "#8C92A1" } },
+            .{ .name = "Name", .size = .{ .w = 96, .h = 22 }, .text = .{ .style = "ui", .str = "", .halign = .start, .valign = .center, .wrap = .none, .tint = "#8C92A1" } },
+            .{ .name = "Check", .instance = "EdChk" },
+            .{ .name = "Num1", .instance = "EdNum" },
+            .{ .name = "Num2", .instance = "EdNum" },
+            .{ .name = "Drop", .instance = "EdDd" },
             .{ .name = "Swatch", .instance = "EdSw" },
-            .{ .name = "Text", .size = .{ .w = .fill, .h = 20 }, .text = .{ .style = "ui", .str = "", .halign = .start, .valign = .center, .wrap = .none, .tint = "#D6D9E0" } },
-            .{ .name = "Pad2", .size = .{ .w = 4, .h = 20 } },
+            .{ .name = "Text", .size = .{ .w = .fill, .h = 22 }, .text = .{ .style = "ui", .str = "", .halign = .start, .valign = .center, .wrap = .none, .tint = "#D6D9E0" } },
+            .{ .name = "Reset", .instance = "EdBtn" },
+            .{ .name = "Pad2", .size = .{ .w = 2, .h = 22 } },
         },
     },
     .states = .{

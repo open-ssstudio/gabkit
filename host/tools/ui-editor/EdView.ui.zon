@@ -1,6 +1,6 @@
 // The canvas panel: a scroll view whose `Inner` is as large as the zoomed canvas plus a margin (or the viewport). `Stage` is the
 // zoomed canvas: `Shot` shows the document rendered offscreen (a runtime texture), `Sel` and `Hover` outline nodes in
-// editor pixels, `Hit` receives the clicks.
+// editor pixels, `H0` to `H7` are the resize handles of the selection, `Hit` receives the clicks and drags.
 .{
     .kind = .component,
     .name = "EdView",
@@ -16,6 +16,14 @@
                         .{ .name = "Shot", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "#FFFFFF" } },
                         .{ .name = "Hover", .instance = "EdBoxHover" },
                         .{ .name = "Sel", .instance = "EdBoxSel" },
+                        .{ .name = "H0", .instance = "EdHandle" },
+                        .{ .name = "H1", .instance = "EdHandle" },
+                        .{ .name = "H2", .instance = "EdHandle" },
+                        .{ .name = "H3", .instance = "EdHandle" },
+                        .{ .name = "H4", .instance = "EdHandle" },
+                        .{ .name = "H5", .instance = "EdHandle" },
+                        .{ .name = "H6", .instance = "EdHandle" },
+                        .{ .name = "H7", .instance = "EdHandle" },
                         .{ .name = "Hit", .instance = "EdHit" },
                     } },
                 } },

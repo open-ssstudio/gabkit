@@ -62,10 +62,14 @@
                 },
             },
             // Popups are the last children of the root: they draw and hit before everything.
+            // The inspector's text editor: shown over the row value being typed.
+            .{ .name = "PropEdit", .instance = "EkField", .overrides = .{ .x = 0, .y = 0, .visible = false } },
             .{ .name = "Menu0", .instance = "EkMenuPopup", .overrides = .{ .x = 0, .y = 0, .visible = false } },
             .{ .name = "Menu1", .instance = "EkMenuPopup", .overrides = .{ .x = 0, .y = 0, .visible = false } },
             .{ .name = "Menu2", .instance = "EkMenuPopup", .overrides = .{ .x = 0, .y = 0, .visible = false } },
             .{ .name = "OpenPop", .instance = "EdOpenPop", .overrides = .{ .x = 0, .y = 0, .visible = false } },
+            .{ .name = "DropPop", .instance = "EdDropPop", .overrides = .{ .x = 0, .y = 0, .visible = false } },
+            .{ .name = "Tip", .instance = "EkTip", .overrides = .{ .x = 0, .y = 0, .visible = false } },
         },
     },
 }

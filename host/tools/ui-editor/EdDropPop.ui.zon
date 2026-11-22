@@ -1,0 +1,12 @@
+// The list every choice row of the inspector shares for its dropdown.
+.{
+    .kind = .component,
+    .name = "EdDropPop",
+    .root = .{
+        .name = "EdDropPop",
+        .size = .{ .w = 150, .h = 168 },
+        .children = .{
+            .{ .name = "List", .instance = "EkListBox", .overrides = .{ .w = 150, .h = 168 } },
+        },
+    },
+}

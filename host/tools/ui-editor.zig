@@ -14,13 +14,15 @@ const gpu = host.gpu;
 const sdl = host.sdl;
 const ui = host.ui;
 const schema = ui.schema;
+const zon_edit = ui.zon_edit;
+const edit = @import("ui-editor-edit.zig");
 
 const Id = ui.host.Id;
 const Allocator = std.mem.Allocator;
 const blob = @embedFile("ui-editor.uib");
 const white_png = @embedFile("white.png");
 const icons_png = @embedFile("icons.png");
-const usage = "usage: zig build ui-editor -- [PROJECT_DIR | FILE.ui.zon] [--doc NAME] [--palette FILE.json] [--shot FILE.png] [--check] [--editkit=DIR] [--scratch DIR]\n";
+const usage = "usage: zig build ui-editor -- [PROJECT_DIR | FILE.ui.zon] [--doc NAME] [--palette FILE.json] [--shot FILE.png] [--check] [--editkit=DIR] [--copy-to DIR] [--scratch DIR]\n";
 const text_size: f32 = 13;
 const wheel_step: f32 = 48;
 const bg: ui.draw.Color = .{ .r = 22, .g = 23, .b = 27, .a = 255 };
@@ -52,6 +54,8 @@ const Options = struct {
     /// bake): `--check` works on a copy of it.
     editkit: ?[]const u8 = null,
     scratch: []const u8 = "artifacts/scratch-editor",
+    /// Edit a copy of the project in this directory (it is overwritten), so a run never touches the original.
+    copy_to: ?[]const u8 = null,
 
     fn parse(args: []const [:0]const u8) !Options {
         var o: Options = .{};
@@ -73,6 +77,10 @@ const Options = struct {
                 i += 1;
                 if (i >= args.len) return error.InvalidArguments;
                 o.palette = args[i];
+            } else if (std.mem.eql(u8, arg, "--copy-to")) {
+                i += 1;
+                if (i >= args.len) return error.InvalidArguments;
+                o.copy_to = args[i];
             } else if (std.mem.eql(u8, arg, "--scratch")) {
                 i += 1;
                 if (i >= args.len) return error.InvalidArguments;
@@ -106,6 +114,8 @@ const Cmd = enum(u32) {
     preset_1080,
     preset_portrait,
     preset_landscape,
+    undo,
+    redo,
 };
 
 const Preset = enum {
@@ -143,13 +153,15 @@ fn item(c: Cmd, label: []const u8) kit.menus.Item {
 /// The caller owns the menu content; `Controls` toggles the marks of check and radio items in it.
 const MenuData = struct {
     file: [4]kit.menus.Item = undefined,
+    edit: [2]kit.menus.Item = undefined,
     view: [10]kit.menus.Item = undefined,
-    menus: [2]kit.menus.Menu = undefined,
-    shortcuts: [6]kit.menus.Shortcut = undefined,
+    menus: [3]kit.menus.Menu = undefined,
+    shortcuts: [9]kit.menus.Shortcut = undefined,
 
     fn init(m: *MenuData) void {
         const sep: kit.menus.Item = .{ .kind = .separator };
         m.file = .{ item(.open, "Open..."), item(.reload, "Reload"), sep, item(.quit, "Quit") };
+        m.edit = .{ .{ .id = @intFromEnum(Cmd.undo), .label = "Undo", .disabled = true }, .{ .id = @intFromEnum(Cmd.redo), .label = "Redo", .disabled = true } };
         m.view = .{
             item(.zoom_in, "Zoom In"),
             item(.zoom_out, "Zoom Out"),
@@ -162,7 +174,7 @@ const MenuData = struct {
             .{ .kind = .radio, .id = @intFromEnum(Cmd.preset_portrait), .label = "Canvas: Phone 750 x 1334" },
             .{ .kind = .radio, .id = @intFromEnum(Cmd.preset_landscape), .label = "Canvas: Phone 2340 x 1080" },
         };
-        m.menus = .{ .{ .label = "File", .items = &m.file }, .{ .label = "View", .items = &m.view } };
+        m.menus = .{ .{ .label = "File", .items = &m.file }, .{ .label = "Edit", .items = &m.edit }, .{ .label = "View", .items = &m.view } };
         const ctrl: kit.Mods = .{ .ctrl = true };
         m.shortcuts = .{
             .{ .press = .{ .char = 'o' }, .mods = ctrl, .id = @intFromEnum(Cmd.open) },
@@ -171,6 +183,9 @@ const MenuData = struct {
             .{ .press = .{ .char = '=' }, .mods = ctrl, .id = @intFromEnum(Cmd.zoom_in) },
             .{ .press = .{ .char = '-' }, .mods = ctrl, .id = @intFromEnum(Cmd.zoom_out) },
             .{ .press = .{ .char = '0' }, .mods = ctrl, .id = @intFromEnum(Cmd.zoom_100) },
+            .{ .press = .{ .char = 'z' }, .mods = ctrl, .id = @intFromEnum(Cmd.undo) },
+            .{ .press = .{ .char = 'z' }, .mods = .{ .ctrl = true, .shift = true }, .id = @intFromEnum(Cmd.redo) },
+            .{ .press = .{ .char = 'y' }, .mods = ctrl, .id = @intFromEnum(Cmd.redo) },
         };
     }
 
@@ -228,6 +243,58 @@ const Box = struct {
     rect: [4]f32 = @splat(0),
 };
 
+/// A runtime value the editor wrote to preview an edit, and what it was.
+const Orig = struct { prop: schema.Property, value: schema.Value };
+
+/// The runtime writes of a live edit (a scrub, typing, a canvas drag) on one node. They are undone, or dropped when the
+/// file takes over; `HotReload` would otherwise carry them across the next reload.
+const Preview = struct {
+    rt: u32 = none,
+    origs: std.ArrayList(Orig) = .empty,
+    arena: std.heap.ArenaAllocator,
+};
+
+/// One property change of an edit: set it, or clear it (null).
+const Op = struct { prop: schema.Property, value: ?schema.Value };
+
+/// What the canvas may do to the selected node.
+const Caps = struct {
+    move: bool = false,
+    why: []const u8 = "",
+    w: bool = false,
+    h: bool = false,
+};
+
+const CursorKind = enum { arrow, move, resize_ew, resize_ns };
+
+/// The handles of the selection box: north-west, north, north-east, west, east, south-west, south, south-east.
+const handle_dirs = [8][2]i8{ .{ -1, -1 }, .{ 0, -1 }, .{ 1, -1 }, .{ -1, 0 }, .{ 1, 0 }, .{ -1, 1 }, .{ 0, 1 }, .{ 1, 1 } };
+const handle_reach: f32 = 6;
+const drag_slop: f32 = 3;
+
+fn handleEnabled(c: Caps, d: [2]i8) bool {
+    if (d[0] != 0 and !(c.w and (d[0] > 0 or c.move))) return false;
+    if (d[1] != 0 and !(c.h and (d[1] > 0 or c.move))) return false;
+    return true;
+}
+
+/// What a press on the selection grabbed: a handle, or the body.
+const Grab = struct { resize: bool, dir: [2]i8 = .{ 0, 0 } };
+
+/// A canvas drag in progress: the numbers are the node's x, y, width and height (canvas pixels) at the press and now.
+const Drag = struct {
+    grab: Grab,
+    /// The press, in editor pixels.
+    start: [2]f32,
+    moved: bool = false,
+    blocked: bool = false,
+    src: u32,
+    rt: u32,
+    orig: [4]f32,
+    cur: [4]f32,
+    pivot: [2]f32,
+};
+
 const Editor = struct {
     a: Allocator,
     io: std.Io,
@@ -239,7 +306,9 @@ const Editor = struct {
     controls: kit.Controls,
     menu: MenuData = undefined,
     open_field: kit.TextInput,
-    ids: struct { tree: Id, docs: Id, grid: Id, log: Id, view: Id, clip: Id, inner: Id, stage: Id, shot: Id, hit: Id, open_pop: Id, open_path: Id, main: Id, left: Id, rest: Id, mid: Id },
+    /// The text editor shown over an inspector value (`PropEdit`).
+    prop_input: kit.TextInput,
+    ids: struct { tree: Id, docs: Id, grid: Id, log: Id, view: Id, clip: Id, inner: Id, stage: Id, shot: Id, hit: Id, open_pop: Id, open_path: Id, main: Id, left: Id, rest: Id, mid: Id, prop_edit: Id, drop_pop: Id, drop_list: Id },
     labels: struct { doc: Label, size: Label, zoom: Label, sel: Label, hover: Label, cursor: Label } = undefined,
     sel_box: Box = .{},
     hover_box: Box = .{},
@@ -293,6 +362,34 @@ const Editor = struct {
     pending_doc: ?u32 = null,
     stage_shown: bool = true,
 
+    // Editing (U5c): the grid's bindings, the undo history, the live preview and the canvas drag.
+    /// The schema property each row of `props` edits (null: read-only).
+    binds: std.ArrayList(?schema.Property) = .empty,
+    editing: ?struct { index: u32, field: u32 } = null,
+    history: edit.History,
+    /// Each file's text as the editor last wrote or read it: another text on disk is a change from outside.
+    known: std.StringHashMapUnmanaged([]u8) = .empty,
+    /// Document name to the file that holds it.
+    doc_files: std.StringHashMapUnmanaged([]u8) = .empty,
+    mtime_floor: i96 = 0,
+    preview: Preview,
+    drag: ?Drag = null,
+    handles: [8]Id = undefined,
+    handle_on: [8]bool = @splat(false),
+    handle_rect: [4]f32 = @splat(0),
+    caps: Caps = .{},
+    cursor_kind: CursorKind = .arrow,
+    flash: [200]u8 = undefined,
+    flash_len: usize = 0,
+    flash_ttl: f32 = 0,
+    /// Set while the editor reloads after its own write: the console does not log it again.
+    quiet_reload: bool = false,
+    undo_label: [160]u8 = undefined,
+    redo_label: [160]u8 = undefined,
+    hex_buf: [16]u8 = undefined,
+    /// Agent commands: the text of the document's file at `snapshot`.
+    snapshot: ?[]u8 = null,
+
     fn create(a: Allocator, io: std.Io, device: kit.controls.Device, o: Options) !*Editor {
         const e = try a.create(Editor);
         errdefer a.destroy(e);
@@ -305,6 +402,9 @@ const Editor = struct {
             .screen = undefined,
             .controls = undefined,
             .open_field = undefined,
+            .prop_input = undefined,
+            .history = .{ .a = a },
+            .preview = .{ .arena = .init(a) },
             .ids = undefined,
             .outline = .init(a),
             .prop_arena = .init(a),
@@ -315,6 +415,8 @@ const Editor = struct {
         errdefer e.docs_arena.deinit();
         errdefer e.outline.deinit();
         errdefer e.prop_arena.deinit();
+        errdefer e.preview.arena.deinit();
+        errdefer e.history.deinit();
         e.engine = try a.create(host.text.Engine);
         errdefer a.destroy(e.engine);
         e.engine.* = try host.text.Engine.init(a, io, .{ .atlas = .{}, .assets = host.text.bundled_assets, .fallback = .none });
@@ -327,6 +429,8 @@ const Editor = struct {
         try e.bindUi(device);
         errdefer e.controls.deinit();
         errdefer e.open_field.deinit();
+        errdefer e.prop_input.deinit();
+        e.syncEditMenu();
         e.logf("GabKit UI editor", .{});
         e.openProject(o.startProject(), o.doc, o.palette) catch |err| {
             e.logf("cannot open {s}: {s}", .{ o.startProject(), @errorName(err) });
@@ -347,6 +451,16 @@ const Editor = struct {
         e.sel_path.deinit(a);
         e.nodes.deinit(a);
         e.outline.deinit();
+        e.binds.deinit(a);
+        e.history.deinit();
+        e.clearKnown();
+        e.known.deinit(a);
+        e.clearDocFiles();
+        e.doc_files.deinit(a);
+        e.preview.origs.deinit(a);
+        e.preview.arena.deinit();
+        if (e.snapshot) |t| a.free(t);
+        e.prop_input.deinit();
         e.open_field.deinit();
         e.controls.deinit();
         e.screen.deinit();
@@ -381,7 +495,14 @@ const Editor = struct {
             .left = e.find(p_left),
             .rest = e.find(p_rest),
             .mid = e.find(p_mid),
+            .prop_edit = e.find("PropEdit"),
+            .drop_pop = e.find("DropPop"),
+            .drop_list = e.find("DropPop/List"),
         };
+        for (&e.handles, 0..) |*h, i| {
+            var nb: [128]u8 = undefined;
+            h.* = e.find(std.fmt.bufPrint(&nb, p_view ++ "/Clip/Inner/Stage/H{d}", .{i}) catch unreachable);
+        }
         e.sel_box.id = e.find(p_view ++ "/Clip/Inner/Stage/Sel");
         e.hover_box.id = e.find(p_view ++ "/Clip/Inner/Stage/Hover");
         const names = [_][]const u8{ "Doc", "Size", "Zoom", "Sel", "Hover", "Cursor" };
@@ -408,6 +529,9 @@ const Editor = struct {
         try c.setNameWidth(e.ids.grid, 96);
         try c.setRows(e.ids.log, "EkListRowPlain", .{ .viewport = 1400, .label_bytes = 128 });
         e.open_field = try kit.TextInput.init(e.a, textConfig(&e.screen, e.ids.open_path, 512));
+        e.prop_input = try kit.TextInput.init(e.a, textConfig(&e.screen, e.ids.prop_edit, 512));
+        try c.setRows(e.ids.drop_list, "EkListRowPlain", .{ .viewport = 168 });
+        try c.setTooltipNode(e.find("Tip"));
         // The canvas image: a runtime texture the drawer fills with the offscreen target.
         e.canvas_tex = try e.screen.registerTexture("doc-canvas", @intFromFloat(default_canvas[0]), @intFromFloat(default_canvas[1]), null);
         e.tex_size = .{ @intFromFloat(default_canvas[0]), @intFromFloat(default_canvas[1]) };
@@ -512,6 +636,7 @@ const Editor = struct {
         e.dir = &.{};
         e.a.free(e.doc_name);
         e.doc_name = &.{};
+        e.clearDocFiles();
     }
 
     /// Opens a project directory, or the directory of a `.ui.zon` file with that file's document. A failed bake leaves
@@ -542,6 +667,12 @@ const Editor = struct {
         const saved_doc: ?[]u8 = if (same_dir and e.doc_name.len != 0) try e.a.dupe(u8, e.doc_name) else null;
         defer if (saved_doc) |d| e.a.free(d);
         e.closeProject();
+        // Another project: its undo steps and file texts do not apply.
+        if (!same_dir) {
+            e.history.clear();
+            e.clearKnown();
+            e.syncEditMenu();
+        }
         e.reload = next;
         e.dir = owned_dir;
         e.palette = palette;
@@ -632,6 +763,9 @@ const Editor = struct {
     /// The canvas, the outline, the selection and the inspector follow the document that is now open. A selection that
     /// still exists (by path) comes back without scrolling the hierarchy.
     fn afterDocChange(e: *Editor) !void {
+        // A swapped runtime tree has none of the preview's writes: forget them.
+        e.dropPreview();
+        e.drag = null;
         try e.applyCanvas();
         try e.rebuildOutline();
         if (e.sel_path.items.len != 0) if (e.findPath(e.sel_path.items)) |s| {
@@ -932,6 +1066,7 @@ const Editor = struct {
 
     fn syncOverlay(e: *Editor, force: bool) !void {
         try e.placeBox(&e.sel_box, e.sel, force);
+        try e.placeHandles(force);
         try e.placeBox(&e.hover_box, if (e.hover == e.sel) null else e.hover, force);
     }
 
@@ -948,7 +1083,9 @@ const Editor = struct {
         }
         try l.zoom.put(e, std.fmt.bufPrint(&buf, "{d:.0}%", .{e.zoom * 100}) catch "");
         try l.sel.put(e, if (e.sel) |s| std.fmt.bufPrint(&buf, "selected: {s}", .{pathLabel(e.src.items[s].path)}) catch "" else "");
-        try l.hover.put(e, if (e.hover) |s| std.fmt.bufPrint(&buf, "hover: {s}", .{pathLabel(e.src.items[s].path)}) catch "" else "");
+        if (e.flash_ttl > 0) {
+            try l.hover.put(e, e.flash[0..e.flash_len]);
+        } else try l.hover.put(e, if (e.hover) |s| std.fmt.bufPrint(&buf, "hover: {s}", .{pathLabel(e.src.items[s].path)}) catch "" else "");
         try l.cursor.put(e, if (e.cursor) |p| std.fmt.bufPrint(&buf, "{d:.0}, {d:.0}", .{ p[0], p[1] }) catch "" else "");
     }
 
@@ -958,20 +1095,31 @@ const Editor = struct {
 
     // ── inspector ────────────────────────────────────────────────────────────────────────────
 
+    /// A read-only row.
     fn addProp(e: *Editor, p: kit.props.Prop) !void {
         var q = p;
         q.read_only = true;
         q.decimals = 1;
         try e.props.append(e.a, q);
+        try e.binds.append(e.a, null);
+    }
+
+    /// An editable row bound to the schema property `prop`: its edits are written to the source.
+    fn addBound(e: *Editor, p: kit.props.Prop, prop: schema.Property) !void {
+        try e.props.append(e.a, p);
+        try e.binds.append(e.a, prop);
     }
 
     fn section(e: *Editor, name: []const u8) !void {
         try e.addProp(.{ .name = name, .kind = .section });
     }
 
+    fn arenaStr(e: *Editor, comptime fmt: []const u8, args: anytype) ![]const u8 {
+        return std.fmt.allocPrint(e.prop_arena.allocator(), fmt, args);
+    }
+
     fn rowStr(e: *Editor, name: []const u8, comptime fmt: []const u8, args: anytype) !void {
-        const text = try std.fmt.allocPrint(e.prop_arena.allocator(), fmt, args);
-        try e.addProp(.{ .name = name, .kind = .string, .value = .{ .string = text } });
+        try e.addProp(.{ .name = name, .kind = .string, .value = .{ .string = try e.arenaStr(fmt, args) } });
     }
 
     fn rowVec2(e: *Editor, name: []const u8, v: [2]f32) !void {
@@ -988,19 +1136,54 @@ const Editor = struct {
         } else try e.rowStr(name, "{s}", .{tint});
     }
 
+    fn rowNum(e: *Editor, name: []const u8, prop: schema.Property, v: f32, min: f32, max: f32, def: ?f32) !void {
+        try e.addBound(.{
+            .name = name,
+            .kind = .float,
+            .value = .{ .float = v },
+            .default = if (def) |d| .{ .float = d } else null,
+            .min = min,
+            .max = max,
+            .step = 1,
+            .decimals = 1,
+        }, prop);
+    }
+
+    fn rowFlag(e: *Editor, name: []const u8, prop: schema.Property, v: bool, def: bool) !void {
+        try e.addBound(.{ .name = name, .kind = .bool, .value = .{ .bool = v }, .default = .{ .bool = def } }, prop);
+    }
+
+    fn rowChoice(e: *Editor, name: []const u8, prop: schema.Property, comptime E: type, v: E, def: E) !void {
+        const names = comptime edit.enumNames(E);
+        try e.addBound(.{ .name = name, .kind = .choice, .value = .{ .choice = edit.enumIndex(E, v) }, .default = .{ .choice = edit.enumIndex(E, def) }, .items = names }, prop);
+    }
+
+    fn rowText(e: *Editor, name: []const u8, prop: schema.Property, s: []const u8) !void {
+        try e.addBound(.{ .name = name, .kind = .string, .value = .{ .string = try e.arenaStr("{s}", .{s}) } }, prop);
+    }
+
+    /// A tint: a colour row when it is a hex value, else (a palette name) a string row.
+    fn rowColor(e: *Editor, name: []const u8, tint: []const u8) !void {
+        if (parseColor(tint)) |c| {
+            try e.addBound(.{ .name = name, .kind = .color, .value = .{ .color = c }, .default = .{ .color = .{ 255, 255, 255, 255 } } }, .tint);
+        } else try e.rowText(name, .tint, tint);
+    }
+
     /// A failure while listing leaves the grid empty, never half a list.
     fn rebuildProps(e: *Editor) !void {
         _ = e.prop_arena.reset(.retain_capacity);
         e.props.clearRetainingCapacity();
+        e.binds.clearRetainingCapacity();
         var failed: ?anyerror = null;
         if (e.doc_live) {
             const built = if (e.sel) |s| e.propsOfNode(s) else e.propsOfDocument();
             built catch |err| {
                 e.props.clearRetainingCapacity();
+                e.binds.clearRetainingCapacity();
                 failed = err;
             };
         }
-        try e.controls.setProps(e.ids.grid, e.props.items, null);
+        try e.controls.setProps(e.ids.grid, e.props.items, e.ids.drop_pop);
         if (failed) |err| return err;
     }
 
@@ -1020,70 +1203,88 @@ const Editor = struct {
         try e.rowStr("Zoom", "{d:.0}%", .{e.zoom * 100});
     }
 
+    /// The selected node: its facts, its resolved box, and the editable values. The values come from the runtime node, so a
+    /// node that overrides a component's value (an instance) shows what the screen shows; an edit is written where the source
+    /// keeps it.
     fn propsOfNode(e: *Editor, s: u32) !void {
         const rt = &e.doc.runtime;
         const model = rt.model;
         const rec = e.src.items[s].rec;
         const n = model.nodes[rec].local;
         const a = e.prop_arena.allocator();
+        const np: schema.Node = if (e.src.items[s].rt != none) rt.nodes[e.src.items[s].rt].p else n;
         try e.section("Node");
         try e.rowStr("Name", "{s}", .{n.name});
         try e.rowStr("Path", "{s}", .{pathLabel(e.src.items[s].path)});
         if (model.nodes[rec].component) |c| try e.rowStr("Instance of", "{s}", .{model.documents[c].name});
         if (n.mount.len != 0) try e.rowStr("Mount", "{s}", .{n.mount});
-        const kind: []const u8 = if (n.text != null) "text" else if (n.sprite != null) "sprite" else if (n.nine != null) "nine-slice" else "container";
+        const kind: []const u8 = if (np.text != null) "text" else if (np.sprite != null) "sprite" else if (np.nine != null) "nine-slice" else "container";
         try e.rowStr("Renderable", "{s}", .{kind});
         if (e.src.items[s].rt != none) {
             const info = try e.doc.read(rt.publicId(e.src.items[s].rt));
             try e.section("Box (resolved)");
             try e.rowVec2("Position", .{ info.rect.x, info.rect.y });
             try e.rowVec2("Size", .{ info.rect.w, info.rect.h });
-            try e.rowBool("Visible", info.visible);
+            try e.rowBool("Shown", info.visible);
         }
         try e.section("Layout");
         var buf: [64]u8 = undefined;
-        try e.rowStr("Width", "{s}", .{fmtAxis(&buf, n.size.w)});
-        try e.rowStr("Height", "{s}", .{fmtAxis(&buf, n.size.h)});
-        if (n.offset[0] != 0 or n.offset[1] != 0) try e.rowVec2("Offset", n.offset);
-        if (n.anchor != .top_start) try e.rowStr("Anchor", "{s}", .{@tagName(n.anchor)});
-        if (n.pivot[0] != 0 or n.pivot[1] != 0) try e.rowVec2("Pivot", n.pivot);
-        if (n.padding[0] != 0 or n.padding[1] != 0) try e.rowVec2("Padding", n.padding);
-        switch (n.layout) {
+        inline for (.{ .{ "Width", .w, np.size.w }, .{ "Height", .h, np.size.h } }) |t| {
+            switch (t[2]) {
+                .px => |v| try e.rowNum(t[0], t[1], v, 0, 100000, null),
+                else => {
+                    const mode = fmtAxis(&buf, t[2]);
+                    try e.addProp(.{
+                        .name = t[0],
+                        .kind = .string,
+                        .value = .{ .string = try e.arenaStr("{s}", .{mode}) },
+                        .desc = try e.arenaStr("size mode: {s}. Only a px size is edited here.", .{mode}),
+                    });
+                },
+            }
+        }
+        try e.rowNum("X", .x, np.offset[0], -100000, 100000, 0);
+        try e.rowNum("Y", .y, np.offset[1], -100000, 100000, 0);
+        try e.rowChoice("Anchor", .anchor, schema.Anchor, np.anchor, .top_start);
+        if (np.pivot[0] != 0 or np.pivot[1] != 0) try e.rowVec2("Pivot", np.pivot);
+        try e.addBound(.{ .name = "Padding", .kind = .vec2, .value = .{ .vec2 = np.padding }, .default = .{ .vec2 = .{ 0, 0 } }, .min = -10000, .max = 10000, .step = 1, .decimals = 1 }, .padding);
+        switch (np.layout) {
             .free => {},
-            .row, .column => |st| try e.rowStr("Layout", "{s}, gap {d}", .{ @tagName(n.layout), st.gap }),
+            .row, .column => |st| try e.rowStr("Layout", "{s}, gap {d}", .{ @tagName(np.layout), st.gap }),
         }
-        if (n.min.w != null or n.min.h != null) try e.rowStr("Min", "{d}, {d}", .{ n.min.w orelse 0, n.min.h orelse 0 });
-        if (n.max.w != null or n.max.h != null) try e.rowStr("Max", "{d}, {d}", .{ n.max.w orelse 0, n.max.h orelse 0 });
-        if (!n.visible) try e.rowBool("Visible (authored)", false);
-        if (n.clip) try e.rowBool("Clip", true);
-        if (n.ignore_layout) try e.rowBool("Ignore layout", true);
-        if (n.alpha != 255) try e.rowStr("Alpha", "{d}", .{n.alpha});
-        if (n.rotation != 0) try e.rowStr("Rotation", "{d}", .{n.rotation});
-        if (n.sprite) |sp| {
+        if (np.min.w != null or np.min.h != null) try e.rowStr("Min", "{d}, {d}", .{ np.min.w orelse 0, np.min.h orelse 0 });
+        if (np.max.w != null or np.max.h != null) try e.rowStr("Max", "{d}, {d}", .{ np.max.w orelse 0, np.max.h orelse 0 });
+        try e.rowFlag("Visible", .visible, np.visible, true);
+        try e.rowFlag("Clip", .clip, np.clip, false);
+        if (np.ignore_layout) try e.rowBool("Ignore layout", true);
+        try e.addBound(.{ .name = "Alpha", .kind = .int, .value = .{ .int = np.alpha }, .default = .{ .int = 255 }, .min = 0, .max = 255, .step = 1 }, .alpha);
+        try e.rowNum("Rotation", .rotation, np.rotation, -360, 360, 0);
+        if (np.sprite) |sp| {
             try e.section("Sprite");
-            try e.rowStr("Texture", "{s}", .{sp.tex});
+            try e.rowText("Texture", .tex, sp.tex);
             if (sp.region) |r| try e.addProp(.{ .name = "Region", .kind = .rect, .value = .{ .rect = .{ @floatFromInt(r[0]), @floatFromInt(r[1]), @floatFromInt(r[2]), @floatFromInt(r[3]) } }, .decimals = 0 });
-            try e.rowTint("Tint", sp.tint);
+            try e.rowColor("Tint", sp.tint);
         }
-        if (n.nine) |ns| {
+        if (np.nine) |ns| {
             try e.section("Nine-slice");
-            try e.rowStr("Texture", "{s}", .{ns.tex});
-            try e.rowStr("Border", "{d}", .{ns.border});
-            try e.rowTint("Tint", ns.tint);
+            try e.rowText("Texture", .tex, ns.tex);
+            try e.rowNum("Border", .border, ns.border, 0, 1000, null);
+            try e.rowColor("Tint", ns.tint);
         }
-        if (n.text) |t| {
+        if (np.text) |t| {
             try e.section("Text");
             switch (t.str) {
-                .literal => |str| try e.rowStr("Text", "{s}", .{str}),
+                .literal => |str| try e.rowText("Text", .text, str),
                 .key => |k| try e.rowStr("Key", "{s}", .{k}),
                 .rich => |str| try e.rowStr("Rich", "{s}", .{str}),
                 .rich_key => |k| try e.rowStr("Rich key", "{s}", .{k.key}),
                 .baked_rich => |b| try e.rowStr("Rich", "{s}", .{b.key orelse "(baked)"}),
             }
-            try e.rowStr("Style", "{s}", .{t.style});
-            try e.rowStr("Align", "{s}, {s}", .{ @tagName(t.halign), @tagName(t.valign) });
-            try e.rowStr("Wrap", "{s}", .{@tagName(t.wrap)});
-            try e.rowTint("Tint", t.tint);
+            try e.rowText("Style", .style, t.style);
+            try e.rowChoice("Align", .halign, ui.text_api.HAlign, t.halign, .start);
+            try e.rowChoice("V align", .valign, schema.VAlign, t.valign, .start);
+            try e.rowChoice("Wrap", .wrap, ui.text_api.Wrap, t.wrap, .word);
+            try e.rowColor("Tint", t.tint);
         }
         if (n.state.len != 0) {
             try e.section("State");
@@ -1096,6 +1297,702 @@ const Editor = struct {
                 try e.rowStr(name, "{s}", .{fmtValue(&buf, p.value)});
             }
         }
+    }
+
+    // ── editing: files, preview, commit, undo ────────────────────────────────────────────────
+
+    /// A message for the status bar (a few seconds) and the console.
+    fn say(e: *Editor, comptime fmt: []const u8, args: anytype) void {
+        const text = std.fmt.bufPrint(&e.flash, fmt, args) catch e.flash[0..];
+        e.flash_len = text.len;
+        e.flash_ttl = 4;
+        e.logText(text);
+    }
+
+    /// A refused edit: the console and status bar say why, the rows show the data again, the file is as it was.
+    fn refuse(e: *Editor, what: []const u8, err: anyerror) void {
+        e.say("{s}: refused, {s}", .{ what, edit.explain(err) });
+        e.rebuildProps() catch {};
+        e.syncOverlay(true) catch {};
+    }
+
+    fn clearDocFiles(e: *Editor) void {
+        var it = e.doc_files.iterator();
+        while (it.next()) |kv| {
+            e.a.free(kv.key_ptr.*);
+            e.a.free(kv.value_ptr.*);
+        }
+        e.doc_files.clearRetainingCapacity();
+    }
+
+    fn clearKnown(e: *Editor) void {
+        var it = e.known.iterator();
+        while (it.next()) |kv| {
+            e.a.free(kv.key_ptr.*);
+            e.a.free(kv.value_ptr.*);
+        }
+        e.known.clearRetainingCapacity();
+    }
+
+    /// The file of the open document: the project's `.ui.zon` files are read and the one whose document has this name wins.
+    fn docFile(e: *Editor) ![]const u8 {
+        if (e.doc_files.get(e.doc_name)) |p| return p;
+        try e.scanDocFiles();
+        return e.doc_files.get(e.doc_name) orelse error.NoDocumentFile;
+    }
+
+    fn scanDocFiles(e: *Editor) !void {
+        e.clearDocFiles();
+        var dir = try std.Io.Dir.cwd().openDir(e.io, e.dir, .{ .iterate = true });
+        defer dir.close(e.io);
+        var walk = try dir.walk(e.a);
+        defer walk.deinit();
+        while (try walk.next(e.io)) |entry| {
+            if (entry.kind != .file or !std.mem.endsWith(u8, entry.basename, ".ui.zon")) continue;
+            const source = dir.readFileAllocOptions(e.io, entry.path, e.a, .limited(16 << 20), .of(u8), 0) catch continue;
+            defer e.a.free(source);
+            var arena = std.heap.ArenaAllocator.init(e.a);
+            defer arena.deinit();
+            var diag: ui.zon.Diagnostics = .{ .arena = arena.allocator() };
+            const doc = ui.zon.parse(e.a, entry.path, source, &diag) catch continue;
+            const name = try e.a.dupe(u8, doc.name);
+            errdefer e.a.free(name);
+            const path = try std.fs.path.join(e.a, &.{ e.dir, entry.path });
+            errdefer e.a.free(path);
+            try e.doc_files.put(e.a, name, path);
+        }
+    }
+
+    /// Notes `text` as what the file holds now (what the editor wrote or read).
+    fn remember(e: *Editor, path: []const u8, text: []const u8) !void {
+        const copy = try e.a.dupe(u8, text);
+        errdefer e.a.free(copy);
+        if (e.known.getPtr(path)) |slot| {
+            e.a.free(slot.*);
+            slot.* = copy;
+            return;
+        }
+        const owned = try e.a.dupe(u8, path);
+        errdefer e.a.free(owned);
+        try e.known.put(e.a, owned, copy);
+    }
+
+    /// A file that is not what the editor last wrote changed on disk: its undo steps no longer apply.
+    fn checkOutside(e: *Editor, path: []const u8, disk: []const u8) !void {
+        if (e.known.get(path)) |k| if (!std.mem.eql(u8, k, disk)) {
+            const n = e.history.dropPath(path);
+            e.syncEditMenu();
+            e.say("{s} changed on disk: {d} undo steps dropped", .{ std.fs.path.basename(path), n });
+        };
+        try e.remember(path, disk);
+    }
+
+    /// Names from the root to source node `s`, for `zon_edit.Source.findNode`: a mounted child is `mount/name`.
+    fn segments(e: *Editor, a: Allocator, s: u32) ![]const []const u8 {
+        const model = e.doc.runtime.model;
+        var chain: std.ArrayList(u32) = .empty;
+        var at: u32 = s;
+        while (true) {
+            try chain.append(a, at);
+            if (at == 0) break;
+            at = e.src.items[at].parent;
+        }
+        const out = try a.alloc([]const u8, chain.items.len);
+        var i: usize = 0;
+        while (chain.pop()) |k| : (i += 1) {
+            const local = model.nodes[e.src.items[k].rec].local;
+            out[i] = if (k != 0 and local.mount.len != 0) try std.fmt.allocPrint(a, "{s}/{s}", .{ local.mount, local.name }) else local.name;
+        }
+        return out;
+    }
+
+    /// Looks at the project's files now and takes the outcome; the console does not log it as a reload of its own.
+    fn reloadNow(e: *Editor) !ui.reload.Outcome {
+        const r = &e.reload.?;
+        e.quiet_reload = true;
+        defer e.quiet_reload = false;
+        const outcome = r.check();
+        return e.afterReload(outcome);
+    }
+
+    // ── preview: runtime writes while an edit is live ──
+
+    fn dupeValue(a: Allocator, v: schema.Value) !schema.Value {
+        return switch (v) {
+            .string => |s| .{ .string = try a.dupe(u8, s) },
+            .text => |t| switch (t) {
+                .literal => |s| .{ .text = .{ .literal = try a.dupe(u8, s) } },
+                else => v,
+            },
+            else => v,
+        };
+    }
+
+    /// Writes `value` to the runtime node (no file yet). The first write of a property keeps what it was.
+    fn previewSet(e: *Editor, rt_idx: u32, prop: schema.Property, value: schema.Value) !void {
+        const rt = &e.doc.runtime;
+        if (e.preview.rt != none and e.preview.rt != rt_idx) e.endPreview(true);
+        e.preview.rt = rt_idx;
+        var recorded = false;
+        for (e.preview.origs.items) |o| {
+            if (o.prop == prop) recorded = true;
+        }
+        if (!recorded) if (schema.property(rt.nodes[rt_idx].p, prop)) |cur| {
+            try e.preview.origs.append(e.a, .{ .prop = prop, .value = try dupeValue(e.preview.arena.allocator(), cur) });
+        };
+        try rt.setValue(rt.publicId(rt_idx), prop, value);
+    }
+
+    /// The tree remembers every written property to carry it across a reload: forget them before the file takes over.
+    fn releaseWritten(e: *Editor) void {
+        if (e.preview.rt == none or !e.doc_live or e.preview.rt >= e.doc.runtime.static_count) return;
+        const n = &e.doc.runtime.nodes[e.preview.rt];
+        for (e.preview.origs.items) |o| n.written &= ~(@as(u64, 1) << @intFromEnum(o.prop));
+    }
+
+    fn dropPreview(e: *Editor) void {
+        e.preview.rt = none;
+        e.preview.origs.clearRetainingCapacity();
+        _ = e.preview.arena.reset(.retain_capacity);
+    }
+
+    /// Ends a preview; `restore` puts the runtime values back.
+    fn endPreview(e: *Editor, restore: bool) void {
+        if (e.preview.rt == none) return;
+        const rt = &e.doc.runtime;
+        if (e.doc_live and e.preview.rt < rt.static_count) {
+            if (restore) for (e.preview.origs.items) |o| {
+                rt.setValue(rt.publicId(e.preview.rt), o.prop, o.value) catch {};
+            };
+            e.releaseWritten();
+        }
+        e.dropPreview();
+    }
+
+    // ── commit ──
+
+    /// Applies `ops` to source node `s`, writes the file atomically, reloads, and records one undo step. False when the
+    /// text did not change. An error leaves the file as it was (a write the bake rejects is written back) and the runtime
+    /// values restored.
+    fn commit(e: *Editor, s: u32, ops: []const Op, label: []const u8) !bool {
+        errdefer e.endPreview(true);
+        if (!e.doc_live or e.reload == null) return error.NoDocumentFile;
+        const path = try e.a.dupe(u8, try e.docFile());
+        defer e.a.free(path);
+        const disk = try edit.readFile(e.a, e.io, path);
+        defer e.a.free(disk);
+        try e.checkOutside(path, disk);
+        var scratch = std.heap.ArenaAllocator.init(e.a);
+        defer scratch.deinit();
+        const node_path = try scratch.allocator().dupe(u8, e.src.items[s].path);
+        const segs = try e.segments(scratch.allocator(), s);
+        var src = try zon_edit.Source.init(e.a, disk);
+        defer src.deinit();
+        const ref = src.findNode(segs) orelse return error.NodeNotFound;
+        for (ops) |op| {
+            if (op.value) |v| try src.setProperty(ref, op.prop, v) else try src.clearProperty(ref, op.prop);
+        }
+        if (std.mem.eql(u8, src.text(), disk)) {
+            e.endPreview(true);
+            return false;
+        }
+        try edit.writeAtomic(e.a, e.io, path, src.text(), &e.mtime_floor);
+        try e.remember(path, src.text());
+        e.releaseWritten();
+        const outcome = try e.reloadNow();
+        if (outcome == .failed) {
+            try edit.writeAtomic(e.a, e.io, path, disk, &e.mtime_floor);
+            try e.remember(path, disk);
+            _ = try e.reloadNow();
+            return error.BakeRejected;
+        }
+        e.dropPreview();
+        try e.history.push(path, e.doc_name, node_path, label, disk, src.text());
+        e.syncEditMenu();
+        e.say("saved {s}", .{std.fs.path.basename(path)});
+        return true;
+    }
+
+    fn syncEditMenu(e: *Editor) void {
+        const u = e.history.undoEntry();
+        e.menu.edit[0].disabled = u == null;
+        e.menu.edit[0].label = if (u) |en| (std.fmt.bufPrint(&e.undo_label, "Undo {s}", .{en.label}) catch "Undo") else "Undo";
+        const r = e.history.redoEntry();
+        e.menu.edit[1].disabled = r == null;
+        e.menu.edit[1].label = if (r) |en| (std.fmt.bufPrint(&e.redo_label, "Redo {s}", .{en.label}) catch "Redo") else "Redo";
+    }
+
+    /// Undoes the last step, or redoes the next one: the file gets the text before or after, the view reloads, the edited node
+    /// is selected again.
+    fn stepHistory(e: *Editor, undo: bool) !void {
+        const en = (if (undo) e.history.undoEntry() else e.history.redoEntry()) orelse return;
+        const a = e.a;
+        const path = try a.dupe(u8, en.path);
+        defer a.free(path);
+        const doc = try a.dupe(u8, en.doc);
+        defer a.free(doc);
+        const node = try a.dupe(u8, en.node);
+        defer a.free(node);
+        const label = try a.dupe(u8, en.label);
+        defer a.free(label);
+        const from = try a.dupe(u8, if (undo) en.after else en.before);
+        defer a.free(from);
+        const to = try a.dupe(u8, if (undo) en.before else en.after);
+        defer a.free(to);
+        const disk = try edit.readFile(a, e.io, path);
+        defer a.free(disk);
+        if (!std.mem.eql(u8, disk, from)) {
+            const n = e.history.dropPath(path);
+            e.syncEditMenu();
+            try e.remember(path, disk);
+            e.say("{s} changed on disk: {d} undo steps dropped", .{ std.fs.path.basename(path), n });
+            return;
+        }
+        e.endPreview(true);
+        try edit.writeAtomic(a, e.io, path, to, &e.mtime_floor);
+        try e.remember(path, to);
+        const outcome = try e.reloadNow();
+        if (outcome == .failed) {
+            try edit.writeAtomic(a, e.io, path, from, &e.mtime_floor);
+            try e.remember(path, from);
+            _ = try e.reloadNow();
+            e.say("cannot {s} {s}: the bake rejects the file", .{ if (undo) "undo" else "redo", label });
+            return;
+        }
+        if (undo) e.history.applied -= 1 else e.history.applied += 1;
+        e.syncEditMenu();
+        if (!std.mem.eql(u8, e.doc_name, doc)) {
+            e.sel_path.clearRetainingCapacity();
+            try e.sel_path.appendSlice(a, node);
+            try e.openDoc(doc);
+        }
+        if (!try e.selectPath(node)) try e.select(null, false);
+        e.say("{s} {s}", .{ if (undo) "undid" else "redid", label });
+    }
+
+    // ── values ──
+
+    fn toValue(e: *Editor, prop: schema.Property, v: kit.props.Value) ?schema.Value {
+        return switch (prop) {
+            .w, .h => switch (v) {
+                .float => |f| .{ .size = .{ .px = @floatCast(f) } },
+                else => null,
+            },
+            .x, .y, .rotation, .border => switch (v) {
+                .float => |f| .{ .number = @floatCast(f) },
+                else => null,
+            },
+            .alpha => switch (v) {
+                .int => |i| .{ .byte = @intCast(std.math.clamp(i, 0, 255)) },
+                else => null,
+            },
+            .visible, .clip => switch (v) {
+                .bool => |b| .{ .boolean = b },
+                else => null,
+            },
+            .text => switch (v) {
+                .string => |s| .{ .text = .{ .literal = s } },
+                else => null,
+            },
+            .tex, .style => switch (v) {
+                .string => |s| .{ .string = s },
+                else => null,
+            },
+            .tint => switch (v) {
+                .color => |c| .{ .string = edit.formatColor(&e.hex_buf, c) },
+                .string => |s| .{ .string = s },
+                else => null,
+            },
+            .anchor => switch (v) {
+                .choice => |i| if (edit.enumAt(schema.Anchor, i)) |x| .{ .anchor = x } else null,
+                else => null,
+            },
+            .halign => switch (v) {
+                .choice => |i| if (edit.enumAt(ui.text_api.HAlign, i)) |x| .{ .halign = x } else null,
+                else => null,
+            },
+            .valign => switch (v) {
+                .choice => |i| if (edit.enumAt(schema.VAlign, i)) |x| .{ .valign = x } else null,
+                else => null,
+            },
+            .wrap => switch (v) {
+                .choice => |i| if (edit.enumAt(ui.text_api.Wrap, i)) |x| .{ .wrap = x } else null,
+                else => null,
+            },
+            .padding => switch (v) {
+                .vec2 => |p| .{ .pair = p },
+                else => null,
+            },
+            else => null,
+        };
+    }
+
+    /// The row's value from the text typed over it, or null when it does not read.
+    fn editedValue(text: []const u8, p: *const kit.props.Prop, field: u32) ?kit.props.Value {
+        switch (p.kind) {
+            .string, .asset => return .{ .string = text },
+            .color => return if (edit.parseHex(text)) |c| .{ .color = c } else null,
+            .int, .float, .vec2 => {
+                const n = std.fmt.parseFloat(f32, std.mem.trim(u8, text, " ")) catch return null;
+                const clamped = std.math.clamp(n, p.min, p.max);
+                return switch (p.value) {
+                    .int => .{ .int = @intFromFloat(@round(clamped)) },
+                    .float => .{ .float = clamped },
+                    .vec2 => |old| blk: {
+                        var x = old;
+                        x[@min(field, 1)] = clamped;
+                        break :blk .{ .vec2 = x };
+                    },
+                    else => null,
+                };
+            },
+            else => return null,
+        }
+    }
+
+    // ── the grid's events ──
+
+    /// A live value (a scrub, a check, a choice): shown on the canvas only.
+    fn onPropValue(e: *Editor, ev: kit.controls.Event, commit_it: bool) !void {
+        if (ev.index >= e.binds.items.len) return;
+        const bind = e.binds.items[ev.index] orelse return;
+        const s = e.sel orelse return;
+        if (commit_it) return e.commitProp(ev.index, ev.prop);
+        const val = e.toValue(bind, ev.prop) orelse return;
+        const rt_i = e.src.items[s].rt;
+        if (rt_i == none) return;
+        // The runtime refusing a preview (an unknown style, say) just means it is not shown.
+        e.previewSet(rt_i, bind, val) catch return;
+        try e.syncOverlay(false);
+    }
+
+    /// The end of an edit of row `index`: one write to the file.
+    fn commitProp(e: *Editor, index: u32, v: kit.props.Value) !void {
+        const s = e.sel orelse return;
+        if (index >= e.binds.items.len) return;
+        const bind = e.binds.items[index] orelse return;
+        const val = e.toValue(bind, v) orelse return;
+        var buf: [200]u8 = undefined;
+        const label = std.fmt.bufPrint(&buf, "Set {s} on {s}", .{ e.props.items[index].name, pathLabel(e.src.items[s].path) }) catch buf[0..];
+        const ops = [_]Op{.{ .prop = bind, .value = val }};
+        _ = e.commit(s, &ops, label) catch |err| return e.refuse(label, err);
+    }
+
+    /// The reset button of row `index`: the property is removed from the source.
+    fn onReset(e: *Editor, index: u32) !void {
+        const s = e.sel orelse return;
+        if (index >= e.binds.items.len) return;
+        const bind = e.binds.items[index] orelse return;
+        var buf: [200]u8 = undefined;
+        const label = std.fmt.bufPrint(&buf, "Reset {s} on {s}", .{ e.props.items[index].name, pathLabel(e.src.items[s].path) }) catch buf[0..];
+        const ops = [_]Op{.{ .prop = bind, .value = null }};
+        _ = e.commit(s, &ops, label) catch |err| return e.refuse(label, err);
+    }
+
+    /// Opens the text editor over the value of row `index` (a string, a colour, one field of a number row).
+    fn beginPropEdit(e: *Editor, index: u32, field: u32) !void {
+        if (index >= e.props.items.len or e.editing != null) return;
+        const p = &e.props.items[index];
+        const row = e.controls.propRowNode(e.ids.grid, index) orelse return;
+        var name_buf: [8]u8 = undefined;
+        const part: []const u8 = switch (p.kind) {
+            .string, .asset => "Text",
+            .color => "Swatch",
+            else => std.fmt.bufPrint(&name_buf, "Num{d}", .{field + 1}) catch return,
+        };
+        const target = e.screen.runtime.findFrom(row, part) orelse return;
+        const r = (try e.screen.read(target)).rect;
+        var buf: [64]u8 = undefined;
+        const initial: []const u8 = switch (p.value) {
+            .string => |s| s,
+            .int => |v| std.fmt.bufPrint(&buf, "{d}", .{v}) catch "",
+            .float => |v| std.fmt.bufPrint(&buf, "{d}", .{v}) catch "",
+            .vec2 => |v| std.fmt.bufPrint(&buf, "{d}", .{v[@min(field, 1)]}) catch "",
+            .color => |c| edit.formatColor(&buf, c),
+            else => return,
+        };
+        const box = e.screen.node(e.ids.prop_edit);
+        try box.set(.x, r.x);
+        try box.set(.y, r.y + (r.h - 22) / 2);
+        try box.set(.w, .{ .px = @max(r.w, 100) });
+        try box.set(.visible, true);
+        e.prop_input.setValue(initial);
+        e.editing = .{ .index = index, .field = field };
+        _ = try e.controls.focus(e.ids.prop_edit);
+        e.prop_input.setFocus(true);
+        _ = e.prop_input.key(.select_all, .{});
+    }
+
+    fn endPropEdit(e: *Editor, commit_it: bool) !void {
+        const ed = e.editing orelse return;
+        e.editing = null;
+        try e.screen.node(e.ids.prop_edit).set(.visible, false);
+        try e.controls.blur();
+        if (!commit_it) {
+            e.endPreview(true);
+            return e.rebuildProps();
+        }
+        if (ed.index >= e.props.items.len) return;
+        const text = e.prop_input.value();
+        const v = editedValue(text, &e.props.items[ed.index], ed.field) orelse {
+            e.say("not a valid value: {s}", .{text});
+            e.endPreview(true);
+            return e.rebuildProps();
+        };
+        try e.commitProp(ed.index, v);
+    }
+
+    /// Typing shows on the canvas as it is typed.
+    fn previewEdit(e: *Editor) !void {
+        const ed = e.editing orelse return;
+        if (ed.index >= e.props.items.len or ed.index >= e.binds.items.len) return;
+        const bind = e.binds.items[ed.index] orelse return;
+        const s = e.sel orelse return;
+        const v = editedValue(e.prop_input.value(), &e.props.items[ed.index], ed.field) orelse return;
+        const val = e.toValue(bind, v) orelse return;
+        const rt_i = e.src.items[s].rt;
+        if (rt_i == none) return;
+        e.previewSet(rt_i, bind, val) catch return;
+        try e.syncOverlay(false);
+    }
+
+    // ── canvas drags ──
+
+    /// What the canvas may do to the selected node: move it (a free parent, not the root), resize the axes that are px.
+    fn capsOf(e: *Editor, s: u32) Caps {
+        var c: Caps = .{};
+        if (!e.doc_live) return c;
+        const si = e.src.items[s];
+        if (si.rt == none) return c;
+        const rt = &e.doc.runtime;
+        const n = &rt.nodes[si.rt];
+        c.w = n.p.size.w == .px;
+        c.h = n.p.size.h == .px;
+        const parent = n.parent orelse {
+            c.why = "the root fills the canvas";
+            return c;
+        };
+        c.move = true;
+        if (!n.p.ignore_layout) switch (rt.nodes[parent].p.layout) {
+            .free => {},
+            .row => {
+                c.move = false;
+                c.why = "it is placed by a row layout";
+            },
+            .column => {
+                c.move = false;
+                c.why = "it is placed by a column layout";
+            },
+        };
+        return c;
+    }
+
+    /// The point in the canvas image (editor pixels from the stage's corner) under editor pixel (x, y).
+    fn stageLocal(e: *Editor, x: f32, y: f32) ![2]f32 {
+        const p = ui.layout.deviceToCanvas(&e.screen.runtime, .{ x, y });
+        const stage = (try e.screen.read(e.ids.stage)).rect;
+        return .{ p[0] - stage.x, p[1] - stage.y };
+    }
+
+    fn grabAt(e: *Editor, x: f32, y: f32) !?Grab {
+        if (!e.sel_box.shown) return null;
+        const l = try e.stageLocal(x, y);
+        const r = e.sel_box.rect;
+        for (handle_dirs, 0..) |d, i| {
+            if (!e.handle_on[i]) continue;
+            const cx = r[0] + @as(f32, @floatFromInt(d[0] + 1)) * r[2] / 2;
+            const cy = r[1] + @as(f32, @floatFromInt(d[1] + 1)) * r[3] / 2;
+            if (@abs(l[0] - cx) <= handle_reach and @abs(l[1] - cy) <= handle_reach) return .{ .resize = true, .dir = d };
+        }
+        if (l[0] >= r[0] and l[0] <= r[0] + r[2] and l[1] >= r[1] and l[1] <= r[1] + r[3]) return .{ .resize = false };
+        return null;
+    }
+
+    fn cursorFor(e: *Editor, g: Grab) CursorKind {
+        if (!g.resize) return if (e.caps.move) .move else .arrow;
+        if (g.dir[1] == 0) return .resize_ew;
+        if (g.dir[0] == 0) return .resize_ns;
+        return .move;
+    }
+
+    fn modalOpen(e: *Editor) bool {
+        return e.controls.isMenuOpen() or e.controls.isPopupOpen(e.ids.open_pop) or e.controls.isPopupOpen(e.ids.drop_pop);
+    }
+
+    /// A press on the selection's body or a handle starts a drag (and is the drag's, not a click's); false for any other press.
+    fn dragStart(e: *Editor, x: f32, y: f32) !bool {
+        const s = e.sel orelse return false;
+        if (e.drag != null or !e.doc_live or e.editing != null or e.modalOpen()) return false;
+        const over = (try e.screen.hitTest(x, y, null)) orelse return false;
+        if (over != e.ids.hit) return false;
+        const g = (try e.grabAt(x, y)) orelse return false;
+        const rt_i = e.src.items[s].rt;
+        if (rt_i == none) return false;
+        const np = e.doc.runtime.nodes[rt_i].p;
+        const w0: f32 = switch (np.size.w) {
+            .px => |v| v,
+            else => 0,
+        };
+        const h0: f32 = switch (np.size.h) {
+            .px => |v| v,
+            else => 0,
+        };
+        const orig: [4]f32 = .{ np.offset[0], np.offset[1], w0, h0 };
+        e.drag = .{
+            .grab = g,
+            .start = ui.layout.deviceToCanvas(&e.screen.runtime, .{ x, y }),
+            .src = s,
+            .rt = rt_i,
+            .orig = orig,
+            .cur = orig,
+            .pivot = np.pivot,
+            .blocked = !g.resize and !e.caps.move,
+        };
+        e.cursor_kind = e.cursorFor(g);
+        return true;
+    }
+
+    fn dragMove(e: *Editor, x: f32, y: f32) !void {
+        const d = &e.drag.?;
+        const p = ui.layout.deviceToCanvas(&e.screen.runtime, .{ x, y });
+        const ex = p[0] - d.start[0];
+        const ey = p[1] - d.start[1];
+        if (!d.moved) {
+            if (@abs(ex) < drag_slop and @abs(ey) < drag_slop) return;
+            d.moved = true;
+            if (d.blocked) {
+                e.say("cannot move {s}: {s}", .{ pathLabel(e.src.items[d.src].path), e.caps.why });
+                return;
+            }
+        }
+        if (d.blocked) return;
+        // Editor pixels to document pixels (the zoom), then to canvas pixels (the document's scale), whole pixels.
+        const k = 1 / (e.zoom * e.doc.runtime.scale);
+        const dx = @round(ex * k);
+        const dy = @round(ey * k);
+        var cur = d.orig;
+        if (!d.grab.resize) {
+            cur[0] += dx;
+            cur[1] += dy;
+        } else {
+            const dir = d.grab.dir;
+            if (dir[0] > 0) {
+                cur[2] = @max(1, d.orig[2] + dx);
+                cur[0] = d.orig[0] + d.pivot[0] * (cur[2] - d.orig[2]);
+            } else if (dir[0] < 0) {
+                cur[2] = @max(1, d.orig[2] - dx);
+                cur[0] = d.orig[0] + (1 - d.pivot[0]) * (d.orig[2] - cur[2]);
+            }
+            if (dir[1] > 0) {
+                cur[3] = @max(1, d.orig[3] + dy);
+                cur[1] = d.orig[1] + d.pivot[1] * (cur[3] - d.orig[3]);
+            } else if (dir[1] < 0) {
+                cur[3] = @max(1, d.orig[3] - dy);
+                cur[1] = d.orig[1] + (1 - d.pivot[1]) * (d.orig[3] - cur[3]);
+            }
+            cur[0] = @round(cur[0]);
+            cur[1] = @round(cur[1]);
+            // A node a row or column places keeps its offsets.
+            if (!e.caps.move) {
+                cur[0] = d.orig[0];
+                cur[1] = d.orig[1];
+            }
+        }
+        d.cur = cur;
+        if (!d.grab.resize or e.caps.move) {
+            try e.previewSet(d.rt, .x, .{ .number = cur[0] });
+            try e.previewSet(d.rt, .y, .{ .number = cur[1] });
+        }
+        if (d.grab.dir[0] != 0) try e.previewSet(d.rt, .w, .{ .size = .{ .px = cur[2] } });
+        if (d.grab.dir[1] != 0) try e.previewSet(d.rt, .h, .{ .size = .{ .px = cur[3] } });
+        try e.syncOverlay(false);
+    }
+
+    fn dragUp(e: *Editor, x: f32, y: f32) !void {
+        const d = e.drag.?;
+        e.drag = null;
+        e.cursor_kind = .arrow;
+        if (!d.moved or d.blocked) {
+            e.endPreview(true);
+            try e.syncOverlay(true);
+            // A press that did not drag is a click: it selects what is under it.
+            if (!d.moved) if (try e.docPoint(x, y)) |p| try e.select(try e.pickAt(p), false);
+            return;
+        }
+        var ops: [4]Op = undefined;
+        var n: usize = 0;
+        if (d.cur[0] != d.orig[0]) {
+            ops[n] = .{ .prop = .x, .value = .{ .number = d.cur[0] } };
+            n += 1;
+        }
+        if (d.cur[1] != d.orig[1]) {
+            ops[n] = .{ .prop = .y, .value = .{ .number = d.cur[1] } };
+            n += 1;
+        }
+        if (d.cur[2] != d.orig[2]) {
+            ops[n] = .{ .prop = .w, .value = .{ .size = .{ .px = d.cur[2] } } };
+            n += 1;
+        }
+        if (d.cur[3] != d.orig[3]) {
+            ops[n] = .{ .prop = .h, .value = .{ .size = .{ .px = d.cur[3] } } };
+            n += 1;
+        }
+        if (n == 0) {
+            e.endPreview(true);
+            return e.syncOverlay(true);
+        }
+        var buf: [200]u8 = undefined;
+        const label = std.fmt.bufPrint(&buf, "{s} {s}", .{ if (d.grab.resize) "Resize" else "Move", pathLabel(e.src.items[d.src].path) }) catch buf[0..];
+        _ = e.commit(d.src, ops[0..n], label) catch |err| return e.refuse(label, err);
+    }
+
+    /// Escape (or a cancelled pointer) ends a drag with the node as it was.
+    fn dragCancel(e: *Editor) !void {
+        if (e.drag == null) return;
+        e.drag = null;
+        e.cursor_kind = .arrow;
+        e.endPreview(true);
+        try e.syncOverlay(true);
+        e.say("drag cancelled", .{});
+    }
+
+    /// The handles of the selection box: where they are, and which the node's axes allow.
+    fn placeHandles(e: *Editor, force: bool) !void {
+        const c: Caps = if (e.sel_box.shown and e.sel != null) e.capsOf(e.sel.?) else .{};
+        e.caps = c;
+        const r = e.sel_box.rect;
+        var want: [8]bool = undefined;
+        for (handle_dirs, 0..) |d, i| want[i] = e.sel_box.shown and handleEnabled(c, d);
+        if (!force and std.mem.eql(f32, &r, &e.handle_rect) and std.mem.eql(bool, &want, &e.handle_on)) return;
+        e.handle_rect = r;
+        e.handle_on = want;
+        for (handle_dirs, 0..) |d, i| {
+            const node = e.screen.node(e.handles[i]);
+            if (want[i]) {
+                try node.set(.x, @round(r[0] + @as(f32, @floatFromInt(d[0] + 1)) * r[2] / 2) - 4);
+                try node.set(.y, @round(r[1] + @as(f32, @floatFromInt(d[1] + 1)) * r[3] / 2) - 4);
+            }
+            try node.set(.visible, want[i]);
+        }
+    }
+
+    // ── agent commands: the document's file as text ──
+
+    fn takeSnapshot(e: *Editor) !void {
+        const path = try e.a.dupe(u8, try e.docFile());
+        defer e.a.free(path);
+        const text = try edit.readFile(e.a, e.io, path);
+        if (e.snapshot) |old| e.a.free(old);
+        e.snapshot = text;
+    }
+
+    fn expectSnapshot(e: *Editor) !void {
+        const want = e.snapshot orelse return error.NoSnapshot;
+        const path = try e.a.dupe(u8, try e.docFile());
+        defer e.a.free(path);
+        const text = try edit.readFile(e.a, e.io, path);
+        defer e.a.free(text);
+        if (!std.mem.eql(u8, text, want)) return error.FileDiffers;
     }
 
     // ── events ───────────────────────────────────────────────────────────────────────────────
@@ -1118,6 +2015,8 @@ const Editor = struct {
             .preset_1080 => try e.setPreset(.p1920x1080),
             .preset_portrait => try e.setPreset(.phone_portrait),
             .preset_landscape => try e.setPreset(.phone_landscape),
+            .undo => try e.stepHistory(true),
+            .redo => try e.stepHistory(false),
         }
     }
 
@@ -1141,12 +2040,33 @@ const Editor = struct {
         try e.fillRows();
     }
 
+    fn inputFor(e: *Editor, node: Id) ?*kit.TextInput {
+        if (node == e.ids.open_path) return &e.open_field;
+        if (node == e.ids.prop_edit) return &e.prop_input;
+        return null;
+    }
+
+    fn focusedInput(e: *Editor) ?*kit.TextInput {
+        if (e.open_field.isFocused()) return &e.open_field;
+        if (e.prop_input.isFocused()) return &e.prop_input;
+        return null;
+    }
+
     fn onEvent(e: *Editor, ev: kit.controls.Event) !void {
         switch (ev.kind) {
-            .focus_changed => if (ev.node == e.ids.open_path) e.open_field.setFocus(ev.focused),
-            .pressed => if (ev.node == e.ids.open_path) {
-                _ = try e.open_field.tap(ev.x, ev.y);
+            .focus_changed => if (e.inputFor(ev.node)) |input| {
+                input.setFocus(ev.focused);
+                // Leaving the value editor without Enter cancels it.
+                if (!ev.focused and ev.node == e.ids.prop_edit and e.editing != null) try e.endPropEdit(false);
             },
+            .pressed => if (e.inputFor(ev.node)) |input| {
+                _ = try input.tap(ev.x, ev.y);
+            },
+            .prop_changed => if (ev.node == e.ids.grid) try e.onPropValue(ev, false),
+            .prop_committed => if (ev.node == e.ids.grid) try e.onPropValue(ev, true),
+            .reset => if (ev.node == e.ids.grid) try e.onReset(ev.index),
+            .edit_request => if (ev.node == e.ids.grid) try e.beginPropEdit(ev.index, ev.aux),
+            .color_request => if (ev.node == e.ids.grid) try e.beginPropEdit(ev.index, 0),
             .menu_activated => if (std.enums.fromInt(Cmd, ev.index)) |c| try e.runCmd(c),
             .selected => if (ev.node == e.ids.tree) {
                 // A Ctrl click that deselects leaves the first selected node as the selection.
@@ -1173,22 +2093,32 @@ const Editor = struct {
     }
 
     fn pollInput(e: *Editor) !bool {
-        const ev = e.open_field.poll() orelse return false;
-        switch (ev) {
-            .submitted => {
-                const path = try e.a.dupe(u8, e.open_field.value());
-                defer e.a.free(path);
-                try e.controls.closePopup(e.ids.open_pop);
-                try e.controls.blur();
-                e.openProject(path, null, null) catch |err| e.logf("open failed: {s}", .{@errorName(err)});
-            },
-            .canceled => {
-                try e.controls.closePopup(e.ids.open_pop);
-                try e.controls.blur();
-            },
-            .changed => {},
+        if (e.open_field.poll()) |ev| {
+            switch (ev) {
+                .submitted => {
+                    const path = try e.a.dupe(u8, e.open_field.value());
+                    defer e.a.free(path);
+                    try e.controls.closePopup(e.ids.open_pop);
+                    try e.controls.blur();
+                    e.openProject(path, null, null) catch |err| e.logf("open failed: {s}", .{@errorName(err)});
+                },
+                .canceled => {
+                    try e.controls.closePopup(e.ids.open_pop);
+                    try e.controls.blur();
+                },
+                .changed => {},
+            }
+            return true;
         }
-        return true;
+        if (e.prop_input.poll()) |ev| {
+            switch (ev) {
+                .submitted => try e.endPropEdit(true),
+                .canceled => try e.endPropEdit(false),
+                .changed => try e.previewEdit(),
+            }
+            return true;
+        }
+        return false;
     }
 
     /// Fills the recycled rows the lists ask for.
@@ -1205,21 +2135,28 @@ const Editor = struct {
     // ── input ────────────────────────────────────────────────────────────────────────────────
 
     fn down(e: *Editor, x: f32, y: f32) !void {
+        if (try e.dragStart(x, y)) return;
         try e.controls.pointerDown(1, x, y);
         try e.handleEvents();
     }
 
     fn move(e: *Editor, x: f32, y: f32) !void {
+        if (e.drag != null) return e.dragMove(x, y);
         try e.controls.pointerMove(1, x, y);
         try e.handleEvents();
     }
 
     fn up(e: *Editor, x: f32, y: f32) !void {
+        if (e.drag != null) {
+            try e.dragUp(x, y);
+            return e.handleEvents();
+        }
         try e.controls.pointerUp(1, x, y);
         try e.handleEvents();
     }
 
     fn cancel(e: *Editor) !void {
+        if (e.drag != null) return e.dragCancel();
         try e.controls.pointerCancel(1);
         try e.handleEvents();
     }
@@ -1241,6 +2178,10 @@ const Editor = struct {
         };
         e.hover = next;
         e.cursor = at;
+        e.cursor_kind = .arrow;
+        if (over != null and over.? == e.ids.hit and e.sel != null and e.drag == null) {
+            if (try e.grabAt(x, y)) |g| e.cursor_kind = e.cursorFor(g);
+        }
         try e.syncOverlay(false);
         try e.handleEvents();
     }
@@ -1267,12 +2208,18 @@ const Editor = struct {
 
     /// A key goes to the shortcut table first, then to the path field when it is focused; Controls gets what it leaves.
     fn key(e: *Editor, k: kit.Key, mods: kit.Mods) !void {
-        const used = if (e.open_field.isFocused()) e.open_field.key(k, mods) else false;
+        if (k == .escape and e.drag != null) {
+            try e.dragCancel();
+            return e.handleEvents();
+        }
+        const used = if (e.focusedInput()) |input| input.key(k, mods) else false;
         if (!used) _ = try e.controls.key(k, mods);
         try e.handleEvents();
     }
 
     fn shortcut(e: *Editor, press: kit.menus.Press, mods: kit.Mods) !bool {
+        // Undo and redo belong to the text being typed while a value editor is open.
+        if (e.focusedInput() != null and (press.char == 'z' or press.char == 'y')) return false;
         const hit = try e.controls.shortcut(press, mods);
         try e.handleEvents();
         return hit;
@@ -1280,7 +2227,7 @@ const Editor = struct {
 
     fn typed(e: *Editor, bytes: []const u8) !void {
         if (bytes.len == 1 and std.ascii.isAscii(bytes[0]) and try e.controls.menuChar(bytes[0])) return e.handleEvents();
-        if (e.open_field.isFocused()) e.open_field.insertText(bytes);
+        if (e.focusedInput()) |input| input.insertText(bytes);
         try e.handleEvents();
     }
 
@@ -1288,7 +2235,9 @@ const Editor = struct {
     fn step(e: *Editor, dt: f32) !void {
         try e.controls.step(dt);
         try e.open_field.step(dt);
-        if (e.reload) |*r| try e.afterReload(r.update(dt));
+        try e.prop_input.step(dt);
+        if (e.flash_ttl > 0) e.flash_ttl -= dt;
+        if (e.reload) |*r| _ = try e.afterReload(r.update(dt));
         if (e.stage_shown != e.doc_live) {
             e.stage_shown = e.doc_live;
             try e.screen.node(e.ids.stage).set(.visible, e.doc_live);
@@ -1303,12 +2252,14 @@ const Editor = struct {
 
     /// Looks at the project's files now.
     fn checkReload(e: *Editor) !void {
-        if (e.reload) |*r| try e.afterReload(r.check());
+        if (e.reload) |*r| _ = try e.afterReload(r.check());
     }
 
     const missing_style = "is not in the text engine";
 
-    fn afterReload(e: *Editor, outcome: ui.reload.Outcome) !void {
+    /// Takes the outcome of a look at the project's files; returns what it came to (a new text style re-opens the project and
+    /// counts as reloaded).
+    fn afterReload(e: *Editor, outcome: ui.reload.Outcome) !ui.reload.Outcome {
         const r = &e.reload.?;
         switch (outcome) {
             .idle, .unchanged => {},
@@ -1319,13 +2270,14 @@ const Editor = struct {
             .failed => {
                 const diag = r.diagnostic() orelse "";
                 // The engine's styles are fixed for a running reload: a new style means opening the project again, which adds it.
-                if (std.mem.indexOf(u8, diag, missing_style) != null) return e.reopenForStyles();
+                if (std.mem.indexOf(u8, diag, missing_style) != null) return if (e.reopenForStyles()) .reloaded else .failed;
                 e.logf("reload failed, the last good version stays:", .{});
                 e.logText(diag);
             },
             .reloaded => {
                 e.last_report = r.report;
                 e.tex_gen +%= 1;
+                e.clearDocFiles();
                 const rep = r.report;
                 // The project was swapped: everything that borrows its model is rebuilt before anything reads it.
                 e.rebuildDocs() catch |err| e.report("document list", err);
@@ -1341,7 +2293,7 @@ const Editor = struct {
                     defer e.a.free(name);
                     e.openDoc(name) catch |err| e.report("open document", err);
                 }
-                e.logf("reloaded (#{d}): bake {d:.1} ms, swap {d:.2} ms, carried {d}, dropped {d}{s}", .{
+                if (!e.quiet_reload) e.logf("reloaded (#{d}): bake {d:.1} ms, swap {d:.2} ms, carried {d}, dropped {d}{s}", .{
                     rep.generation,
                     @as(f64, @floatFromInt(rep.bake_ns)) / 1e6,
                     @as(f64, @floatFromInt(rep.swap_ns)) / 1e6,
@@ -1351,15 +2303,20 @@ const Editor = struct {
                 });
             },
         }
+        return outcome;
     }
 
-    fn reopenForStyles(e: *Editor) !void {
-        const dir = try e.a.dupe(u8, e.dir);
+    fn reopenForStyles(e: *Editor) bool {
+        const dir = e.a.dupe(u8, e.dir) catch return false;
         defer e.a.free(dir);
-        const doc = try e.a.dupe(u8, e.doc_name);
+        const doc = e.a.dupe(u8, e.doc_name) catch return false;
         defer e.a.free(doc);
         e.logf("the sources use a new text style: opening the project again", .{});
-        e.openProject(dir, if (doc.len != 0) doc else null, e.palette) catch |err| e.logf("reopen failed: {s}", .{@errorName(err)});
+        e.openProject(dir, if (doc.len != 0) doc else null, e.palette) catch |err| {
+            e.logf("reopen failed: {s}", .{@errorName(err)});
+            return false;
+        };
+        return true;
     }
 };
 
@@ -1554,7 +2511,13 @@ fn runShot(init: std.process.Init, o: Options, path: []const u8) !void {
         const pixels: [2]f32 = .{ 1280 * scale[0], 720 * scale[0] };
         var target = try gpu.Offscreen.init(device, @intFromFloat(pixels[0]), @intFromFloat(pixels[1]));
         defer target.deinit();
-        const ed = try Editor.create(init.gpa, init.io, .mouse, o);
+        // The shot edits a copy of the project: it shows a value just saved.
+        const copy = try std.fs.path.join(init.gpa, &.{ o.scratch, "ui-editor-shot" });
+        defer init.gpa.free(copy);
+        try copyTree(init.gpa, init.io, o.startProject(), copy);
+        var so = o;
+        so.project = copy;
+        const ed = try Editor.create(init.gpa, init.io, .mouse, so);
         defer ed.destroy();
         ed.setView(pixels, scale[0]);
         var gfx = try Gfx.init(init.gpa, init.io, device, &drawer, ed);
@@ -1565,6 +2528,13 @@ fn runShot(init: std.process.Init, o: Options, path: []const u8) !void {
         for ([_][]const u8{ "Main/Rest/Mid/Canvas", "Tree" }) |path_try| {
             if (try ed.selectPath(path_try)) break;
         } else if (ed.src.items.len > 1) try ed.select(1, false);
+        // An edit shows in the inspector and the status bar; a px-sized selection shows its handles.
+        try ed.step(0.1);
+        if (ed.sel) |sel| if (ed.src.items[sel].rt != none) {
+            const x = ed.doc.runtime.nodes[ed.src.items[sel].rt].p.offset[0];
+            const ops = [_]Op{.{ .prop = .x, .value = .{ .number = x + 6 } }};
+            _ = ed.commit(sel, &ops, "Set X") catch |err| ed.refuse("Set X", err);
+        };
         if (ed.doc_live) {
             const p = try ed.docToEditor(ed.canvas[0] * 0.2, ed.canvas[1] * 0.4);
             try ed.hoverAt(p[0], p[1]);
@@ -1587,12 +2557,37 @@ fn runShot(init: std.process.Init, o: Options, path: []const u8) !void {
 
 const editkit_source = "tools/editkit";
 
+/// Copies the files of directory `from` into `to` (created; files are overwritten).
+fn copyTree(a: Allocator, io: std.Io, from: []const u8, to: []const u8) !void {
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(io, to);
+    var src = try cwd.openDir(io, from, .{ .iterate = true });
+    defer src.close(io);
+    var walk = try src.walk(a);
+    defer walk.deinit();
+    while (try walk.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        const bytes = try src.readFileAlloc(io, entry.path, a, .limited(16 << 20));
+        defer a.free(bytes);
+        const dest = try std.fs.path.join(a, &.{ to, entry.path });
+        defer a.free(dest);
+        if (std.fs.path.dirname(dest)) |dir| try cwd.createDirPath(io, dir);
+        try cwd.writeFile(io, .{ .sub_path = dest, .data = bytes });
+    }
+}
+
 const Check = struct {
     a: Allocator,
     io: std.Io,
     ed: *Editor,
     /// The scratch directory of the run.
     root: []const u8 = "",
+    /// The counting allocator behind `ed`, to measure previews with.
+    counter: ?*std.testing.FailingAllocator = null,
+    mark: [2]usize = .{ 0, 0 },
+    phase: []const u8 = "",
+    measured_bytes: usize = 0,
+    measured_calls: usize = 0,
     passed: usize = 0,
     failed: usize = 0,
 
@@ -1649,20 +2644,7 @@ const Check = struct {
     }
 
     fn copyDir(c: *Check, from: []const u8, to: []const u8) !void {
-        const cwd = std.Io.Dir.cwd();
-        try cwd.createDirPath(c.io, to);
-        var src = try cwd.openDir(c.io, from, .{ .iterate = true });
-        defer src.close(c.io);
-        var walk = try src.walk(c.a);
-        defer walk.deinit();
-        while (try walk.next(c.io)) |entry| {
-            if (entry.kind != .file) continue;
-            const bytes = try src.readFileAlloc(c.io, entry.path, c.a, .limited(16 << 20));
-            defer c.a.free(bytes);
-            const dest = try std.fs.path.join(c.a, &.{ to, entry.path });
-            defer c.a.free(dest);
-            try cwd.writeFile(c.io, .{ .sub_path = dest, .data = bytes });
-        }
+        try copyTree(c.a, c.io, from, to);
     }
 
     fn rewrite(c: *Check, path: []const u8, from: []const u8, to: []const u8) !void {
@@ -1935,6 +2917,363 @@ const Check = struct {
         try c.frame(0.1);
     }
 
+    // ── the inspector's editing, on a sample project ──
+
+    fn propRow(c: *Check, name: []const u8) !u32 {
+        for (c.ed.props.items, 0..) |p, i| {
+            if (p.kind != .section and std.mem.eql(u8, p.name, name)) return @intCast(i);
+        }
+        std.debug.print("ui-editor check: no row \"{s}\"\n", .{name});
+        return error.NoRow;
+    }
+
+    /// A node of grid row `index` (`Num1`, `Check`, `Text`, `Drop`, `Swatch`, `Reset`), scrolled into view.
+    fn rowPart(c: *Check, index: u32, part: []const u8) !Id {
+        const ed = c.ed;
+        try ed.controls.scrollToIndex(ed.ids.grid, index);
+        try c.frame(0.05);
+        const row = ed.controls.propRowNode(ed.ids.grid, index) orelse return error.NoRow;
+        return ed.screen.runtime.findFrom(row, part) orelse error.NoRowPart;
+    }
+
+    fn clickId(c: *Check, id: Id) !void {
+        const r = try c.rect(id);
+        const p = ui.layout.canvasToDevice(&c.ed.screen.runtime, .{ r.x + r.w / 2, r.y + r.h / 2 });
+        try c.ed.click(p[0], p[1]);
+    }
+
+    /// Clicks field `part` of row `name`, types `text` into the editor that opens and presses Enter.
+    fn gridType(c: *Check, name: []const u8, part: []const u8, text: []const u8) !void {
+        const ed = c.ed;
+        const i = try c.propRow(name);
+        try c.clickId(try c.rowPart(i, part));
+        c.expect(ed.editing != null, "a click on {s} opens the value editor", .{name});
+        try ed.typed(text);
+        try ed.key(.enter, .{});
+        try c.frame(0.05);
+    }
+
+    fn nodeRect(c: *Check, path: []const u8) !ui.draw.Rect {
+        const rt = &c.ed.doc.runtime;
+        return (try c.ed.doc.read(rt.find(path) orelse return error.NoSuchNode)).rect;
+    }
+
+    fn nodeShown(c: *Check, path: []const u8) !bool {
+        const rt = &c.ed.doc.runtime;
+        return (try c.ed.doc.read(rt.find(path) orelse return error.NoSuchNode)).visible;
+    }
+
+    fn fileNow(c: *Check, path: []const u8) ![]u8 {
+        return edit.readFile(c.a, c.io, path);
+    }
+
+    /// Everything outside the span of node `segs` is the same in both texts, and the texts differ.
+    fn expectLocal(c: *Check, before: []const u8, after: []const u8, segs: []const []const u8, what: []const u8) void {
+        var b = zon_edit.Source.init(c.a, before) catch return c.expect(false, "{s}: the old text does not parse", .{what});
+        defer b.deinit();
+        var a = zon_edit.Source.init(c.a, after) catch return c.expect(false, "{s}: the new text does not parse", .{what});
+        defer a.deinit();
+        const sb = b.nodeSpan(b.findNode(segs) orelse return c.expect(false, "{s}: node not in the old text", .{what})) orelse return;
+        const sa = a.nodeSpan(a.findNode(segs) orelse return c.expect(false, "{s}: node not in the new text", .{what})) orelse return;
+        const same_outside = std.mem.eql(u8, before[0..sb[0]], after[0..sa[0]]) and std.mem.eql(u8, before[sb[1]..], after[sa[1]..]);
+        c.expect(same_outside and !std.mem.eql(u8, before, after), "{s}: only the node's own text changes", .{what});
+    }
+
+    /// Presses at editor pixel `from`, moves by (dx, dy) in four steps, and releases (or presses Escape first).
+    fn dragBy(c: *Check, from: [2]f32, dx: f32, dy: f32, escape: bool) !void {
+        const ed = c.ed;
+        try ed.hoverAt(from[0], from[1]);
+        try ed.down(from[0], from[1]);
+        for (1..5) |k| {
+            const f: f32 = @as(f32, @floatFromInt(k)) / 4;
+            try ed.move(from[0] + dx * f, from[1] + dy * f);
+            try c.frame(0.016);
+        }
+        if (escape) try ed.key(.escape, .{});
+        try ed.up(from[0] + dx, from[1] + dy);
+        try c.frame(0.05);
+    }
+
+    fn centreEditor(c: *Check, path: []const u8) ![2]f32 {
+        const r = try c.nodeRect(path);
+        return c.ed.docToEditor(r.x + r.w / 2, r.y + r.h / 2);
+    }
+
+    fn historyCount(c: *Check) usize {
+        return c.ed.history.applied;
+    }
+
+    fn inspect(c: *Check, project: []const u8) !void {
+        const ed = c.ed;
+        const a = c.a;
+        const file = try std.fs.path.join(a, &.{ project, "Panel.ui.zon" });
+        defer a.free(file);
+        try ed.setZoom(1);
+        // The texts after each step, to undo and redo through.
+        var texts: std.ArrayList([]u8) = .empty;
+        defer {
+            for (texts.items) |t| a.free(t);
+            texts.deinit(a);
+        }
+        try texts.append(a, try c.fileNow(file));
+        const box = [_][]const u8{ "Root", "Box" };
+        const label = [_][]const u8{ "Root", "Label" };
+
+        // x by typing.
+        _ = try ed.selectPath("Box");
+        try c.frame(0.1);
+        c.expect(ed.binds.items.len == ed.props.items.len and ed.props.items.len > 10, "the inspector rows are bound ({d})", .{ed.props.items.len});
+        try c.gridType("X", "Num1", "55");
+        try texts.append(a, try c.fileNow(file));
+        c.expectLocal(texts.items[0], texts.items[1], &box, "x typed in the grid");
+        c.near(55, (try c.nodeRect("Box")).x, "Box x after the edit");
+        c.expectSel("Box", "the selection survives an inspector edit");
+        c.expect(c.historyCount() == 1 and std.mem.indexOf(u8, ed.history.list.items[0].label, "Set X on Box") != null, "one undo step is recorded", .{});
+        c.expect(c.logHas("saved Panel.ui.zon"), "the console says saved", .{});
+
+        // text.
+        _ = try ed.selectPath("Label");
+        try c.frame(0.1);
+        try c.gridType("Text", "Text", "Hi there");
+        try texts.append(a, try c.fileNow(file));
+        c.expectLocal(texts.items[1], texts.items[2], &label, "text typed in the grid");
+        c.expect(std.mem.eql(u8, c.docText("Label"), "Hi there"), "the label shows the new text (\"{s}\")", .{c.docText("Label")});
+
+        // tint by hex.
+        _ = try ed.selectPath("Box");
+        try c.frame(0.1);
+        try c.gridType("Tint", "Swatch", "#FF0000");
+        try texts.append(a, try c.fileNow(file));
+        c.expectLocal(texts.items[2], texts.items[3], &box, "tint typed as hex");
+        const rt = &ed.doc.runtime;
+        const tint = rt.nodes[rt.slot(rt.find("Box").?).?].p.sprite.?.tint;
+        c.expect(std.ascii.eqlIgnoreCase(tint, "#FF0000"), "the sprite is tinted ({s})", .{tint});
+
+        // visible by the check box, then reset.
+        const vis = try c.propRow("Visible");
+        try c.clickId(try c.rowPart(vis, "Check"));
+        try c.frame(0.05);
+        try texts.append(a, try c.fileNow(file));
+        c.expectLocal(texts.items[3], texts.items[4], &box, "visible unchecked");
+        c.expect(!try c.nodeShown("Box"), "the box is hidden", .{});
+        c.expectSel("Box", "the selection survives hiding");
+        const vis2 = try c.propRow("Visible");
+        try c.clickId(try c.rowPart(vis2, "Reset"));
+        try c.frame(0.05);
+        try texts.append(a, try c.fileNow(file));
+        c.expect(std.mem.eql(u8, texts.items[5], texts.items[3]), "reset takes the field back out: the text is as before", .{});
+        c.expect(try c.nodeShown("Box"), "the box shows again", .{});
+
+        // a choice.
+        _ = try ed.selectPath("Label");
+        try c.frame(0.1);
+        const al = try c.propRow("Align");
+        try c.clickId(try c.rowPart(al, "Drop"));
+        c.expect(ed.controls.isPopupOpen(ed.ids.drop_pop), "the dropdown opens its list", .{});
+        const pick = ed.controls.rowNode(ed.ids.drop_list, 1) orelse return error.NoRow;
+        try c.clickId(pick);
+        try c.frame(0.05);
+        try texts.append(a, try c.fileNow(file));
+        c.expectLocal(texts.items[5], texts.items[6], &label, "align chosen");
+        c.expect(rt.nodes[rt.slot(rt.find("Label").?).?].p.text.?.halign == .center, "the label is centred", .{});
+
+        // a canvas drag moves the node.
+        _ = try ed.selectPath("Box");
+        try c.frame(0.1);
+        const r0 = try c.nodeRect("Box");
+        try c.dragBy(try c.centreEditor("Box"), 30, 20, false);
+        try texts.append(a, try c.fileNow(file));
+        c.expectLocal(texts.items[6], texts.items[7], &box, "drag move");
+        const r1 = try c.nodeRect("Box");
+        c.near(r0.x + 30, r1.x, "Box x after the drag");
+        c.near(r0.y + 20, r1.y, "Box y after the drag");
+        c.expectSel("Box", "the selection survives a drag");
+        c.expect(c.historyCount() == 7, "a drag is one undo step ({d})", .{c.historyCount()});
+
+        // the left handle resizes: the width grows, x follows.
+        try c.frame(0.1);
+        const left = try ed.docToEditor(r1.x, r1.y + r1.h / 2);
+        c.expect(ed.handle_on[3] and ed.handle_on[4], "the east and west handles show on a px-sized node", .{});
+        try c.dragBy(left, -20, 0, false);
+        try texts.append(a, try c.fileNow(file));
+        c.expectLocal(texts.items[7], texts.items[8], &box, "resize from the left handle");
+        const r2 = try c.nodeRect("Box");
+        c.near(r1.w + 20, r2.w, "Box width after the resize");
+        c.near(r1.x - 20, r2.x, "Box x after the resize");
+        c.near(r1.h, r2.h, "Box height is untouched");
+
+        // undo all the way, then redo, byte for byte.
+        var k: usize = texts.items.len - 1;
+        while (k > 0) : (k -= 1) {
+            c.expect(try ed.shortcut(.{ .char = 'z' }, .{ .ctrl = true }), "Ctrl+Z is bound", .{});
+            try c.frame(0.05);
+            const now = try c.fileNow(file);
+            defer a.free(now);
+            c.expect(std.mem.eql(u8, now, texts.items[k - 1]), "undo step {d} restores the text", .{k});
+        }
+        c.expect(c.historyCount() == 0 and ed.history.redoEntry() != null, "everything is undone", .{});
+        c.expect(std.mem.indexOf(u8, ed.menu.edit[1].label, "Redo") != null and !ed.menu.edit[1].disabled and ed.menu.edit[0].disabled, "the Edit menu follows the history", .{});
+        c.near(40, (try c.nodeRect("Box")).x, "Box is back where it was");
+        c.expectSel("Box", "undo selects the edited node");
+        for (1..texts.items.len) |j| {
+            const as_redo = if (j % 2 == 0) try ed.shortcut(.{ .char = 'z' }, .{ .ctrl = true, .shift = true }) else try ed.shortcut(.{ .char = 'y' }, .{ .ctrl = true });
+            c.expect(as_redo, "Ctrl+Shift+Z and Ctrl+Y are bound", .{});
+            try c.frame(0.05);
+            const now = try c.fileNow(file);
+            defer a.free(now);
+            c.expect(std.mem.eql(u8, now, texts.items[j]), "redo step {d} restores the text", .{j});
+        }
+        // A new edit after an undo drops the redo branch.
+        try ed.runCmd(.undo);
+        try ed.runCmd(.undo);
+        c.expect(ed.history.redoEntry() != null, "two steps can be redone", .{});
+        _ = try ed.selectPath("Box");
+        try c.frame(0.1);
+        try c.gridType("Y", "Num1", "99");
+        c.expect(ed.history.redoEntry() == null and ed.history.list.items.len == texts.items.len - 2, "a new edit cuts the redo branch ({d} steps)", .{ed.history.list.items.len});
+
+        // Refusals leave the file alone and the row showing the data.
+        const settled = try c.fileNow(file);
+        defer a.free(settled);
+        const steps = ed.history.list.items.len;
+        _ = try ed.selectPath("Group");
+        try c.frame(0.1);
+        const ops = [_]Op{.{ .prop = .tint, .value = .{ .string = "#FF0000" } }};
+        if (ed.commit(ed.sel.?, &ops, "tint a container")) |_| {
+            c.expect(false, "a tint on a node with no renderable is refused", .{});
+        } else |err| c.expect(err == error.Unmappable, "tint on a container is Unmappable (got {s})", .{@errorName(err)});
+        {
+            const now = try c.fileNow(file);
+            defer a.free(now);
+            c.expect(std.mem.eql(u8, now, settled) and ed.history.list.items.len == steps, "a refused edit writes nothing", .{});
+        }
+        try ed.openDoc("Mover");
+        _ = try ed.selectPath("");
+        try c.frame(0.1);
+        const mover_file = try std.fs.path.join(a, &.{ project, "Mover.ui.zon" });
+        defer a.free(mover_file);
+        const mover_text = try c.fileNow(mover_file);
+        defer a.free(mover_text);
+        const sx = (try c.nodeRect("")).x;
+        try c.gridType("X", "Num1", "77");
+        {
+            const now = try c.fileNow(mover_file);
+            defer a.free(now);
+            c.expect(std.mem.eql(u8, now, mover_text), "a stateful offset edit is refused: the file is as it was", .{});
+        }
+        c.expect(c.logHas("patches the other offset axis"), "the console explains the refusal", .{});
+        c.near(sx, (try c.nodeRect("")).x, "the refused edit is undone on the canvas");
+        c.expect(ed.flash_ttl > 0 and std.mem.indexOf(u8, ed.flash[0..ed.flash_len], "refused") != null, "the status bar says refused", .{});
+        try ed.openDoc("Panel");
+        // The bake refuses a texture that does not exist: the write is taken back.
+        _ = try ed.selectPath("Box");
+        try c.frame(0.1);
+        try c.gridType("Texture", "Text", "nope.png");
+        {
+            const now = try c.fileNow(file);
+            defer a.free(now);
+            c.expect(std.mem.eql(u8, now, settled) and ed.history.list.items.len == steps and ed.doc_live, "an edit the bake rejects is taken back", .{});
+        }
+        c.expect(c.logHas("the bake rejects"), "the console says the bake rejects it", .{});
+
+        // A node a row places cannot be moved: the editor says why.
+        _ = try ed.selectPath("Group/Item");
+        try c.frame(0.1);
+        c.expect(!ed.caps.move and ed.caps.w, "a row child cannot move but can resize ({s})", .{ed.caps.why});
+        try c.dragBy(try c.centreEditor("Group/Item"), 20, 0, false);
+        {
+            const now = try c.fileNow(file);
+            defer a.free(now);
+            c.expect(std.mem.eql(u8, now, settled), "a blocked drag writes nothing", .{});
+        }
+        c.expect(c.logHas("cannot move Group/Item"), "the console says why it cannot move", .{});
+
+        // Escape cancels a drag.
+        _ = try ed.selectPath("Box");
+        try c.frame(0.1);
+        const before_esc = try c.nodeRect("Box");
+        try c.dragBy(try c.centreEditor("Box"), 25, 25, true);
+        {
+            const now = try c.fileNow(file);
+            defer a.free(now);
+            c.expect(std.mem.eql(u8, now, settled) and ed.history.list.items.len == steps, "Escape cancels the drag: the file is untouched", .{});
+        }
+        const after_esc = try c.nodeRect("Box");
+        c.near(before_esc.x, after_esc.x, "the box is back after Escape (x)");
+        c.near(before_esc.y, after_esc.y, "the box is back after Escape (y)");
+        c.expect(ed.drag == null, "no drag is left", .{});
+
+        // A change from outside drops the undo steps of that file.
+        const external = try std.mem.concat(a, u8, &.{ settled, "// edited elsewhere\n" });
+        defer a.free(external);
+        try std.Io.Dir.cwd().writeFile(c.io, .{ .sub_path = file, .data = external });
+        try c.checkReloadNow();
+        try c.gridType("X", "Num1", "61");
+        c.expect(ed.history.list.items.len == 1, "an outside change drops the undo history ({d} steps)", .{ed.history.list.items.len});
+        c.expect(c.logHas("changed on disk"), "the console says so", .{});
+        {
+            const now = try c.fileNow(file);
+            defer a.free(now);
+            c.expect(std.mem.indexOf(u8, now, "// edited elsewhere") != null, "the outside change is kept by the next edit", .{});
+        }
+    }
+
+    /// Drag-move previews and scrub previews: counted in `measured_*`, the commits around them are not.
+    fn measure(c: *Check, part: enum { begin, end }) void {
+        const counter = c.counter orelse return;
+        switch (part) {
+            .begin => {
+                c.mark = .{ counter.allocated_bytes, counter.alloc_index };
+            },
+            .end => {
+                if (counter.alloc_index != c.mark[1]) std.debug.print("  preview allocation in {s}: {d} bytes\n", .{ c.phase, counter.allocated_bytes - c.mark[0] });
+                c.measured_bytes += counter.allocated_bytes - c.mark[0];
+                c.measured_calls += counter.alloc_index - c.mark[1];
+            },
+        }
+    }
+
+    fn dragScrub(c: *Check) !void {
+        const ed = c.ed;
+        _ = try ed.selectPath("Box");
+        try c.frame(0.1);
+        // A canvas drag, cancelled: once to warm this document tree (every reload makes a new one), once counted.
+        const from = try c.centreEditor("Box");
+        for (0..2) |round| {
+            try ed.hoverAt(from[0], from[1]);
+            try ed.down(from[0], from[1]);
+            c.phase = "drag";
+            if (round == 1) c.measure(.begin);
+            for (1..9) |k| {
+                const f: f32 = @floatFromInt(k);
+                try ed.move(from[0] + 4 * f, from[1] + 3 * f);
+                try c.frame(0.016);
+            }
+            if (round == 1) c.measure(.end);
+            try ed.key(.escape, .{});
+            try ed.up(from[0], from[1]);
+            try c.frame(0.016);
+        }
+        // A scrub of the X field.
+        const i = try c.propRow("X");
+        const num = try c.rowPart(i, "Num1");
+        const r = try c.rect(num);
+        const at = ui.layout.canvasToDevice(&ed.screen.runtime, .{ r.x + r.w / 2, r.y + r.h / 2 });
+        try ed.down(at[0], at[1]);
+        c.phase = "scrub";
+        c.measure(.begin);
+        for (1..7) |k| {
+            const f: f32 = @floatFromInt(k);
+            try ed.move(at[0] + 6 * f, at[1]);
+            try c.frame(0.016);
+        }
+        c.measure(.end);
+        try ed.up(at[0] + 36, at[1]);
+        try c.frame(0.05);
+        try ed.runCmd(.undo);
+        try c.frame(0.05);
+    }
+
     /// Input that exercises every steady-state path, for the allocation count.
     fn churn(c: *Check) !void {
         const ed = c.ed;
@@ -1973,6 +3312,73 @@ const Check = struct {
         for (0..3) |_| try c.frame(1.1);
     }
 };
+
+/// A sample document for the inspector's editing: a px-sized sprite, a text, a row with two children, and a node whose state
+/// patches its y.
+const sample_panel =
+    \\// A sample for the inspector check.
+    \\.{
+    \\    .kind = .screen,
+    \\    .name = "Panel",
+    \\    .canvas = .{ 480, 270 },
+    \\    .root = .{
+    \\        .name = "Root",
+    \\        .children = .{
+    \\            .{ .name = "Box", .size = .{ .w = 120, .h = 60 }, .offset = .{ 40, 30 }, .sprite = .{ .tex = "white.png", .tint = "#3F88EA" } },
+    \\            // The label.
+    \\            .{ .name = "Label", .size = .{ .w = 200, .h = 24 }, .offset = .{ 40, 120 }, .text = .{ .style = "ui", .str = "Hello", .halign = .start, .valign = .center, .wrap = .none, .tint = "#FFFFFF" } },
+    \\            .{ .name = "Group", .size = .{ .w = 200, .h = 80 }, .offset = .{ 240, 30 }, .layout = .{ .row = .{ .gap = 4 } }, .children = .{
+    \\                .{ .name = "Item", .size = .{ .w = 40, .h = 40 }, .sprite = .{ .tex = "white.png", .tint = "#E8A33D" } },
+    \\                .{ .name = "Other", .size = .{ .w = 40, .h = 40 }, .sprite = .{ .tex = "white.png", .tint = "#D9534F" } },
+    \\            } },
+    \\        },
+    \\    },
+    \\}
+    ;
+
+/// A component whose root has a state that patches its y: its x cannot be edited.
+const sample_mover =
+    \\.{ .kind = .component, .name = "Mover", .root = .{ .name = "Root", .size = .{ .w = 50, .h = 50 }, .state = .{ .none = "a" }, .offset = .{ 1, 2 }, .sprite = .{ .tex = "white.png", .tint = "#7CE0A3" } },
+    \\  .states = .{ .none = .{ .a = .{ .{ "", .y, 5 } } } } }
+    ;
+
+/// The inspector's editing on the sample project: grid edits, drags, undo, refusals, and the allocation count of the previews.
+fn inspectCheck(init: std.process.Init, root: []const u8, check: *Check) !void {
+    const io = init.io;
+    const cwd = std.Io.Dir.cwd();
+    const dir = try std.fs.path.join(init.gpa, &.{ root, "insp" });
+    defer init.gpa.free(dir);
+    try cwd.createDirPath(io, dir);
+    const panel = try std.fs.path.join(init.gpa, &.{ dir, "Panel.ui.zon" });
+    defer init.gpa.free(panel);
+    try cwd.writeFile(io, .{ .sub_path = panel, .data = sample_panel });
+    const mover = try std.fs.path.join(init.gpa, &.{ dir, "Mover.ui.zon" });
+    defer init.gpa.free(mover);
+    try cwd.writeFile(io, .{ .sub_path = mover, .data = sample_mover });
+    const white_to = try std.fs.path.join(init.gpa, &.{ dir, "white.png" });
+    defer init.gpa.free(white_to);
+    try cwd.writeFile(io, .{ .sub_path = white_to, .data = white_png });
+    var counter = std.testing.FailingAllocator.init(init.gpa, .{});
+    const ed = try Editor.create(counter.allocator(), io, .mouse, .{ .project = dir });
+    defer ed.destroy();
+    ed.setView(.{ 1280, 720 }, 1);
+    var ic: Check = .{ .a = init.gpa, .io = io, .ed = ed, .root = root, .counter = &counter };
+    try ed.step(0.1);
+    ic.inspect(dir) catch |err| {
+        std.debug.print("ui-editor check: inspector script error {s}\n", .{@errorName(err)});
+        for (ed.log.items) |l| std.debug.print("  console: {s}\n", .{l});
+        return err;
+    };
+    // Warm-up, then one counted round: drag-move and scrub previews allocate nothing.
+    for (0..3) |_| try ic.dragScrub();
+    ic.measured_bytes = 0;
+    ic.measured_calls = 0;
+    try ic.dragScrub();
+    ic.expect(ic.measured_bytes == 0 and ic.measured_calls == 0, "drag and scrub previews allocated {d} bytes in {d} calls", .{ ic.measured_bytes, ic.measured_calls });
+    std.debug.print("ui-editor inspector check: {d} checks passed, {d} failed, preview allocation {d} bytes in {d} calls\n", .{ ic.passed, ic.failed, ic.measured_bytes, ic.measured_calls });
+    check.passed += ic.passed;
+    check.failed += ic.failed;
+}
 
 fn runCheck(init: std.process.Init, o: Options) !void {
     const io = init.io;
@@ -2024,6 +3430,7 @@ fn runCheck(init: std.process.Init, o: Options) !void {
         check.passed += bc.passed;
         check.failed += bc.failed;
     }
+    try inspectCheck(init, root, &check);
     // Warm-up rounds, then one counted: pointer moves, wheel, zoom, reload polls and frames allocate nothing.
     for (0..4) |_| try check.churn();
     ed.controls.clearEvents();
@@ -2063,6 +3470,18 @@ const Window = struct {
         w.gfx = try Gfx.init(a, window_io, ctx.device, &w.drawer, w.ed);
         errdefer w.gfx.deinit(&w.drawer);
         try ctx.agent.addScreen(null, &w.ed.screen);
+        try ctx.agent.register("snapshot", w, cmdSnapshot);
+        try ctx.agent.register("expect_snapshot", w, cmdExpectSnapshot);
+    }
+
+    fn cmdSnapshot(ud: ?*anyopaque, _: []const u8) anyerror!void {
+        const w: *Window = @ptrCast(@alignCast(ud.?));
+        try w.ed.takeSnapshot();
+    }
+
+    fn cmdExpectSnapshot(ud: ?*anyopaque, _: []const u8) anyerror!void {
+        const w: *Window = @ptrCast(@alignCast(ud.?));
+        try w.ed.expectSnapshot();
     }
 
     fn view(w: *Window, ctx: *host.app.Context) void {
@@ -2070,6 +3489,12 @@ const Window = struct {
     }
 
     fn cursorAt(w: *Window, ctx: *host.app.Context) void {
+        switch (w.ed.cursor_kind) {
+            .move => return ctx.setCursor(.move),
+            .resize_ew => return ctx.setCursor(.resize_ew),
+            .resize_ns => return ctx.setCursor(.resize_ns),
+            .arrow => {},
+        }
         if (w.ed.controls.cursorHint()) |hint| return ctx.setCursor(switch (hint) {
             .resize_ew => .resize_ew,
             .resize_ns => .resize_ns,
@@ -2111,7 +3536,7 @@ const Window = struct {
             },
             .wheel => |m| try ed.wheel(m.position.x, m.position.y, m.dx, m.dy, ctrl),
             .text => |bytes| try ed.typed(bytes),
-            .editing => |edit| if (ed.open_field.isFocused()) ed.open_field.editing(edit.text, edit.start),
+            .editing => |ime| if (ed.focusedInput()) |input| input.editing(ime.text, ime.start),
             .key => |k| {
                 const mapped: kit.Key = switch (k.key) {
                     .left => .left,
@@ -2167,14 +3592,15 @@ const Window = struct {
 
     /// The soft keyboard and IME follow the path field's focus.
     fn syncText(w: *Window, ctx: *host.app.Context) !void {
-        const focused = w.ed.open_field.isFocused();
+        const input = w.ed.focusedInput();
+        const focused = input != null;
         if (focused != w.text_target) {
             w.text_target = focused;
             w.text_area = null;
             if (!focused) return ctx.stopText();
         }
         if (!focused) return;
-        const caret = try w.ed.open_field.caretRect();
+        const caret = try input.?.caretRect();
         const now: [4]f32 = .{ caret.x, caret.y, caret.w, caret.h };
         const old = w.text_area;
         if (old) |last| if (std.mem.eql(f32, &last, &now)) return;
@@ -2227,6 +3653,10 @@ pub fn main(init: std.process.Init) !void {
     if (opts.shot) |path| return runShot(init, opts, path);
     window_io = init.io;
     window_opts = opts;
+    if (opts.copy_to) |dst| {
+        try copyTree(init.gpa, init.io, opts.startProject(), dst);
+        window_opts.project = dst;
+    }
     const argv = try arena.allocSentinel([*c]u8, args.len, null);
     for (args, argv) |arg, *ptr| ptr.* = @constCast(arg.ptr);
     const rc = host.app.Callbacks(Window).run(@intCast(argv.len), argv.ptr);

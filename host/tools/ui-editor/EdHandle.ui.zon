@@ -1,0 +1,14 @@
+// A resize handle on the selection box (8 px).
+.{
+    .kind = .component,
+    .name = "EdHandle",
+    .root = .{
+        .name = "EdHandle",
+        .size = .{ .w = 8, .h = 8 },
+        .visible = false,
+        .children = .{
+            .{ .name = "Frame", .size = .{ .w = 8, .h = 8 }, .sprite = .{ .tex = "white.png", .tint = "#0E0F12" } },
+            .{ .name = "Fill", .size = .{ .w = 6, .h = 6 }, .offset = .{ 1, 1 }, .sprite = .{ .tex = "white.png", .tint = "#FFB84D" } },
+        },
+    },
+}
