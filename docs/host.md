@@ -104,8 +104,10 @@ selected.
 
 - **Edits go straight to disk** (write on commit, no Ctrl+S). Undo and redo: the Edit menu, Ctrl+Z, Ctrl+Shift+Z or
   Ctrl+Y, 200 steps. Writes keep the file's mode and write through a symlink to its target.
-- **`--copy-to DIR`** edits a copy: DIR is deleted and refilled from the project first, and a DIR equal to, inside or
-  containing the project, or a symlink, is refused. With no project the editor copies `tools/dataviews` to
+- **`--copy-to DIR`** edits a copy. Every copy holds a `.ui-editor-copy` marker; an existing DIR is replaced only when it
+  holds that marker, an empty directory is reused, and anything else is refused (`CopyDestinationNotEmpty`), as are a
+  file, a symlink, a DIR equal to, inside or containing the project, and a DIR equal to or containing the working
+  directory or `$HOME`. Copies made before the marker existed must be deleted once by hand. With no project the editor copies `tools/dataviews` to
   `<scratch>/ui-editor-default` (scratch defaults to `artifacts/scratch-editor`), so a plain run never edits tracked files.
 - **`--check`** runs the headless checks (inspector edits, atomic writes, copies, undo, 0 bytes per warm frame for drags
   and previews); **`--shot FILE.png`** renders the editor on a copy.
