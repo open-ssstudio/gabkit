@@ -1,8 +1,9 @@
 //! Comment- and layout-preserving edits of one `.ui.zon` source buffer.
 //!
-//! The editor never re-serializes a document. Each edit is one splice of the text: a value replaced in place, a
-//! field inserted in the style of its siblings, or a field removed with its comma. Every result is parsed again
-//! with `zon.parse`; an edit that would not parse is rolled back and reported as `error.ParseZon`.
+//! The editor never re-serializes a document. Each edit is a splice of the text: a value replaced in place, a
+//! field inserted in the style of its siblings, or a field removed with its comma. Every splice is parsed again
+//! with `zon.parse`; one that would not parse is rejected as `error.ParseZon`. Each public call is atomic: on
+//! any error the text is what it was before the call.
 
 const std = @import("std");
 const schema = @import("schema.zig");
@@ -26,6 +27,9 @@ pub const Error = error{
     NotARecord,
     /// The schema requires this field, so it cannot be cleared.
     Required,
+    /// The node has `.state` and a state of the document patches the other offset axis. `.offset` writes both
+    /// axes, so editing one would pin the other against that state.
+    CoupledAxis,
 };
 
 /// A node's position in pre-order (the root is 0). Property edits keep it valid; structure edits do not.
@@ -37,6 +41,8 @@ pub const Source = struct {
     ast: Ast,
     /// Why the last rolled-back edit did not parse. Owned.
     message: ?[]u8 = null,
+    /// The state at the start of the running call, kept to roll back to.
+    held: ?struct { buf: [:0]u8, ast: Ast } = null,
 
     pub fn init(gpa: Allocator, source: []const u8) Error!Source {
         const buf = try gpa.dupeSentinel(u8, source, 0);
@@ -55,7 +61,9 @@ pub const Source = struct {
         return s.buf;
     }
 
-    /// Finds a node by name path from the document root, the root's own name first.
+    /// Finds a node by name path from the document root, the root's own name first. A mounted child is
+    /// addressed as `mount/name`; its plain name works while no sibling shares it. Null if nothing matches or
+    /// the match is ambiguous.
     pub fn findNode(s: *const Source, path: []const []const u8) ?NodeRef {
         if (path.len == 0) return null;
         const root = s.rootNode() orelse return null;
@@ -71,49 +79,66 @@ pub const Source = struct {
     }
 
     /// Sets a schema property, writing it where the source already does or, failing that, where it belongs:
-    /// the node's own field, or the bare `.overrides` key on an instance node.
+    /// the node's own field, or the bare `.overrides` key on an inheriting node (an instance, or the root of a
+    /// document with `.extends`). Setting an optional property to null leaves a plain node alone when the field
+    /// is absent, but writes the null where it matters: on inheriting nodes and on nodes with `.state`.
     pub fn setProperty(s: *Source, ref: NodeRef, prop: schema.Property, value: schema.Value) Error!void {
+        defer s.commit();
+        errdefer s.rollback();
         if (prop == .state) return error.Unmappable;
         if (!schema.validValue(prop, value)) return error.InvalidValue;
         const rendered = try render(s.gpa, value);
         defer s.gpa.free(rendered);
-        // Optional properties set to null are already their default when absent.
-        const only_if_present = switch (value) {
-            .limit => |v| v == null,
-            .region => |v| v == null,
-            .font_file => |v| v == null,
-            .outline => |v| v == null,
-            .shrink => |v| v == null,
-            else => false,
-        };
-        switch (try s.target(try s.resolve(ref), prop)) {
-            .override => try s.setAt(ref, &.{ "overrides", @tagName(prop) }, rendered, only_if_present),
-            .field => |m| if (m.item) |i|
-                try s.setOffset(ref, i, rendered)
-            else
-                try s.setAt(ref, m.slice(), rendered, only_if_present),
+        const n = try s.resolve(ref);
+        switch (try s.target(ref, n, prop)) {
+            .override => switch (value) {
+                .number => if (prop == .gap) try s.setGapOverride(ref, rendered) else try s.setAt(ref, &.{ "overrides", @tagName(prop) }, rendered, false),
+                .layout => |layout| try s.setLayoutOverride(ref, layout),
+                else => try s.setAt(ref, &.{ "overrides", @tagName(prop) }, rendered, false),
+            },
+            .field => |m| if (m.item) |i| {
+                try s.checkCoupled(n, i);
+                try s.setOffset(ref, i, rendered);
+            } else {
+                const null_value = switch (value) {
+                    .limit => |v| v == null,
+                    .region => |v| v == null,
+                    .font_file => |v| v == null,
+                    .outline => |v| v == null,
+                    .shrink => |v| v == null,
+                    else => false,
+                };
+                // An authored default beats a state patch, so a stateful node keeps its explicit null.
+                try s.setAt(ref, m.slice(), rendered, null_value and s.get(n, "state") == null);
+            },
         }
     }
 
     /// Removes an authored property, wherever the source writes it. Absent properties are left alone.
     pub fn clearProperty(s: *Source, ref: NodeRef, prop: schema.Property) Error!void {
+        defer s.commit();
+        errdefer s.rollback();
         if (prop == .state) return error.Unmappable;
         const key = @tagName(prop);
-        const m = try s.mapping(try s.resolve(ref), prop);
-        const in_field = if (m) |mm| s.fieldExists(try s.resolve(ref), mm) else false;
+        const n = try s.resolve(ref);
+        const m = try s.mapping(n, prop);
+        const in_field = if (m) |mm| s.fieldExists(n, mm) else false;
         if (prop == .style and in_field) return error.Required;
-        if (s.getPath(try s.resolve(ref), &.{ "overrides", key }) != null) {
+        if (in_field) if (m.?.item) |i| try s.checkCoupled(n, i);
+        if (s.getPath(n, &.{ "overrides", key }) != null) {
             try s.removeAt(ref, &.{ "overrides", key });
             try s.pruneEmpty(ref, &.{"overrides"});
         }
+        if (prop == .gap) if (s.overrideStack(try s.resolve(ref))) |kind| {
+            try s.removeAt(ref, &.{ "overrides", "layout", kind, "gap" });
+        };
         if (!in_field) return;
         const mm = m.?;
         if (mm.item) |i| {
             try s.setOffset(ref, i, "0");
             // Both items back at zero: the field itself is the default.
-            const n = try s.resolve(ref);
             var b: [2]Index = undefined;
-            const items = s.elements(s.get(n, "offset").?, &b).?;
+            const items = s.elements(s.get(try s.resolve(ref), "offset").?, &b).?;
             if (s.isZero(items[1 - i])) try s.removeAt(ref, &.{"offset"});
         } else {
             try s.removeAt(ref, mm.slice());
@@ -124,19 +149,41 @@ pub const Source = struct {
     /// Replaces or inserts the field at `path` below a node. `value` is ZON text. Missing records on the path
     /// are created.
     pub fn setField(s: *Source, ref: NodeRef, path: []const []const u8, value: []const u8) Error!void {
+        defer s.commit();
+        errdefer s.rollback();
         try s.setAt(ref, path, value, false);
     }
 
     /// Removes the field at `path` below a node, and its comma. A missing field is not an error.
     pub fn removeField(s: *Source, ref: NodeRef, path: []const []const u8) Error!void {
+        defer s.commit();
+        errdefer s.rollback();
         try s.removeAt(ref, path);
+    }
+
+    // ---- atomic calls ----
+
+    fn commit(s: *Source) void {
+        const h = s.held orelse return;
+        var ast = h.ast;
+        ast.deinit(s.gpa);
+        s.gpa.free(h.buf);
+        s.held = null;
+    }
+
+    fn rollback(s: *Source) void {
+        const h = s.held orelse return;
+        s.ast.deinit(s.gpa);
+        s.gpa.free(s.buf);
+        s.buf = h.buf;
+        s.ast = h.ast;
+        s.held = null;
     }
 
     // ---- structure access ----
 
     fn rootNode(s: *const Source) ?Index {
-        const doc = s.ast.rootDecls()[0];
-        return s.get(doc, "root");
+        return s.get(s.ast.rootDecls()[0], "root");
     }
 
     fn resolve(s: *const Source, ref: NodeRef) Error!Index {
@@ -164,11 +211,20 @@ pub const Source = struct {
         if (path.len == 1) return ordinal.*;
         ordinal.* += 1;
         var b: [2]Index = undefined;
-        for (s.children(node, &b)) |c| {
-            if (s.nameIs(c, path[1])) return s.descend(c, path[1..], ordinal);
-            ordinal.* += s.subtreeSize(c);
-        }
-        return null;
+        const kids = s.children(node, &b);
+        // The baked child key is `mount/name`; fall back to a plain name nobody else shares.
+        var hit: ?usize = null;
+        for (kids, 0..) |c, i| if (s.keyMatches(c, path[1])) {
+            if (hit != null) return null;
+            hit = i;
+        };
+        if (hit == null) for (kids, 0..) |c, i| if (s.nameIs(c, path[1])) {
+            if (hit != null) return null;
+            hit = i;
+        };
+        const h = hit orelse return null;
+        for (kids[0..h]) |c| ordinal.* += s.subtreeSize(c);
+        return s.descend(kids[h], path[1..], ordinal);
     }
 
     fn children(s: *const Source, node: Index, b: *[2]Index) []const Index {
@@ -176,14 +232,31 @@ pub const Source = struct {
         return s.elements(list, b) orelse &.{};
     }
 
+    /// The decoded string literal at a node, in `buf`. Null for anything else, or past 256 bytes.
+    fn decode(s: *const Source, node: Index, buf: *[256]u8) ?[]const u8 {
+        switch (s.ast.nodeTag(node)) {
+            .string_literal, .multiline_string_literal => {},
+            else => return null,
+        }
+        var w: std.Io.Writer = .fixed(buf);
+        const result = std.zig.ZonGen.parseStrLit(&s.ast, node, &w) catch return null;
+        return if (result == .success) w.buffered() else null;
+    }
+
     fn nameIs(s: *const Source, node: Index, want: []const u8) bool {
-        const v = s.get(node, "name") orelse return false;
-        if (s.ast.nodeTag(v) != .string_literal) return false;
-        const raw = s.ast.tokenSlice(s.ast.firstToken(v));
-        if (std.mem.indexOfScalar(u8, raw, '\\') == null) return std.mem.eql(u8, raw[1 .. raw.len - 1], want);
-        const decoded = std.zig.string_literal.parseAlloc(s.gpa, raw) catch return false;
-        defer s.gpa.free(decoded);
-        return std.mem.eql(u8, decoded, want);
+        var buf: [256]u8 = undefined;
+        const name = s.decode(s.get(node, "name") orelse return false, &buf) orelse return false;
+        return std.mem.eql(u8, name, want);
+    }
+
+    fn keyMatches(s: *const Source, node: Index, want: []const u8) bool {
+        var mount_buf: [256]u8 = undefined;
+        var name_buf: [256]u8 = undefined;
+        const mount = s.decode(s.get(node, "mount") orelse return false, &mount_buf) orelse return false;
+        if (mount.len == 0) return false;
+        const name = s.decode(s.get(node, "name") orelse return false, &name_buf) orelse return false;
+        return want.len == mount.len + 1 + name.len and std.mem.startsWith(u8, want, mount) and
+            want[mount.len] == '/' and std.mem.eql(u8, want[mount.len + 1 ..], name);
     }
 
     /// The fields of a named record, or null if the node is not one.
@@ -200,10 +273,16 @@ pub const Source = struct {
         return null;
     }
 
+    /// Whether a field's key is `name`, decoding `@"..."` keys.
     fn keyIs(s: *const Source, value: Index, name: []const u8) bool {
         const raw = s.ast.tokenSlice(s.ast.firstToken(value) - 2);
-        if (std.mem.eql(u8, raw, name)) return true;
-        return raw.len >= 3 and raw[0] == '@' and raw[1] == '"' and std.mem.eql(u8, raw[2 .. raw.len - 1], name);
+        if (raw.len == 0 or raw[0] != '@') return std.mem.eql(u8, raw, name);
+        var buf: [128]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        return switch (std.zig.string_literal.parseWrite(&w, raw[1..]) catch return false) {
+            .success => std.mem.eql(u8, w.buffered(), name),
+            .failure => false,
+        };
     }
 
     fn findField(s: *const Source, node: Index, name: []const u8) error{NotARecord}!?Index {
@@ -218,6 +297,13 @@ pub const Source = struct {
         return s.findField(node, name) catch null;
     }
 
+    /// Like `get`, but an authored `null` counts as absent.
+    fn getSet(s: *const Source, node: Index, name: []const u8) ?Index {
+        const v = s.get(node, name) orelse return null;
+        if (s.ast.nodeTag(v) == .identifier and std.mem.eql(u8, s.ast.tokenSlice(s.ast.nodeMainToken(v)), "null")) return null;
+        return v;
+    }
+
     fn getPath(s: *const Source, node: Index, path: []const []const u8) ?Index {
         var cur = node;
         for (path) |name| cur = s.get(cur, name) orelse return null;
@@ -227,6 +313,28 @@ pub const Source = struct {
     fn isZero(s: *const Source, node: Index) bool {
         const t = s.buf[s.nodeStart(node)..s.nodeEnd(node)];
         return (std.fmt.parseFloat(f64, t) catch return false) == 0;
+    }
+
+    /// `row` or `column` if the record holds a stack layout as its single field.
+    fn stackKind(s: *const Source, layout: Index) ?[]const u8 {
+        var b: [2]Index = undefined;
+        const kinds = s.fields(layout, &b) orelse return null;
+        if (kinds.len != 1) return null;
+        if (s.keyIs(kinds[0], "row")) return "row";
+        if (s.keyIs(kinds[0], "column")) return "column";
+        return null;
+    }
+
+    /// The stack kind of an authored `.overrides.layout`.
+    fn overrideStack(s: *const Source, node: Index) ?[]const u8 {
+        return s.stackKind(s.getPath(node, &.{ "overrides", "layout" }) orelse return null);
+    }
+
+    /// Whether a node takes its properties through overrides: an instance, or the root of an extending
+    /// document. The baker rejects node fields there.
+    fn inherits(s: *const Source, ref: NodeRef, node: Index) bool {
+        if (s.getSet(node, "instance") != null) return true;
+        return ref.ordinal == 0 and s.getSet(s.ast.rootDecls()[0], "extends") != null;
     }
 
     // ---- property mapping ----
@@ -256,9 +364,9 @@ pub const Source = struct {
 
     /// The node field a property lives in, or null if this node has none for it.
     fn mapping(s: *const Source, node: Index, prop: schema.Property) Error!?Mapping {
-        const sprite = s.get(node, "sprite") != null;
-        const nine = s.get(node, "nine") != null;
-        const has_text = s.get(node, "text") != null;
+        const sprite = s.getSet(node, "sprite") != null;
+        const nine = s.getSet(node, "nine") != null;
+        const has_text = s.getSet(node, "text") != null;
         return switch (prop) {
             .state => error.Unmappable,
             .w => two("size", "w"),
@@ -270,14 +378,8 @@ pub const Source = struct {
             .x => .{ .path = .{ "offset", "", "" }, .len = 1, .item = 0 },
             .y => .{ .path = .{ "offset", "", "" }, .len = 1, .item = 1 },
             .gap => blk: {
-                const layout = s.get(node, "layout") orelse break :blk null;
-                var b: [2]Index = undefined;
-                const kinds = s.fields(layout, &b) orelse break :blk null;
-                if (kinds.len != 1) break :blk null;
-                const raw = s.ast.tokenSlice(s.ast.firstToken(kinds[0]) - 2);
-                if (std.mem.eql(u8, raw, "row")) break :blk .{ .path = .{ "layout", "row", "gap" }, .len = 3 };
-                if (std.mem.eql(u8, raw, "column")) break :blk .{ .path = .{ "layout", "column", "gap" }, .len = 3 };
-                break :blk null;
+                const kind = s.stackKind(s.get(node, "layout") orelse break :blk null) orelse break :blk null;
+                break :blk .{ .path = .{ "layout", kind, "gap" }, .len = 3 };
             },
             .tex, .region => if (sprite) two("sprite", @tagName(prop)) else if (nine) two("nine", @tagName(prop)) else null,
             .border, .border_scale => if (nine) two("nine", @tagName(prop)) else null,
@@ -294,18 +396,65 @@ pub const Source = struct {
 
     const Target = union(enum) { field: Mapping, override };
 
-    /// Where an edit of `prop` goes: an authored bare override first, then the node's own field. An instance
+    /// Where an edit of `prop` goes: an authored bare override first, then the node's own field. An inheriting
     /// node with neither takes a new bare override.
-    fn target(s: *const Source, node: Index, prop: schema.Property) Error!Target {
+    fn target(s: *const Source, ref: NodeRef, node: Index, prop: schema.Property) Error!Target {
         if (s.getPath(node, &.{ "overrides", @tagName(prop) }) != null) return .override;
-        const instance = s.get(node, "instance") != null;
+        const inheriting = s.inherits(ref, node);
         if (try s.mapping(node, prop)) |m| {
-            if (!instance or s.fieldExists(node, m)) return .{ .field = m };
+            if (!inheriting or s.fieldExists(node, m)) return .{ .field = m };
         }
-        return if (instance) .override else error.Unmappable;
+        return if (inheriting) .override else error.Unmappable;
     }
 
     // ---- edits ----
+
+    /// A stateful node's `.offset` is authored whole, so one axis cannot be edited while a state patches the
+    /// other.
+    fn checkCoupled(s: *const Source, node: Index, item: u1) Error!void {
+        if (s.get(node, "state") == null) return;
+        var arena: std.heap.ArenaAllocator = .init(s.gpa);
+        defer arena.deinit();
+        var diag: zon.Diagnostics = .{ .arena = arena.allocator() };
+        const doc = zon.parse(s.gpa, "edit.ui.zon", s.buf, &diag) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ParseZon => return error.ParseZon,
+        };
+        const other: schema.Property = if (item == 0) .y else .x;
+        for (doc.states) |category| for (category.states) |state| for (state.set) |patch| {
+            if (patch.prop == other) return error.CoupledAxis;
+        };
+    }
+
+    /// Overrides apply in order and a `layout` write replaces the whole stack, gap included. So a gap goes into
+    /// an authored layout override, and a bare gap entry behind it would only go stale.
+    fn setGapOverride(s: *Source, ref: NodeRef, rendered: []const u8) Error!void {
+        const n = try s.resolve(ref);
+        const kind = s.overrideStack(n) orelse return s.setAt(ref, &.{ "overrides", "gap" }, rendered, false);
+        try s.setAt(ref, &.{ "overrides", "layout", kind, "gap" }, rendered, false);
+        try s.removeAt(ref, &.{ "overrides", "gap" });
+    }
+
+    /// A bare gap override would be replaced by the new layout, so it is folded into the new stack unless that
+    /// stack has a gap of its own.
+    fn setLayoutOverride(s: *Source, ref: NodeRef, layout: schema.Layout) Error!void {
+        var folded = layout;
+        const n = try s.resolve(ref);
+        const bare_gap = s.getPath(n, &.{ "overrides", "gap" });
+        if (bare_gap) |g| {
+            const old = std.fmt.parseFloat(f32, s.buf[s.nodeStart(g)..s.nodeEnd(g)]) catch null;
+            switch (folded) {
+                .free => {},
+                .row, .column => |*stack| if (stack.gap == 0) if (old) |v| {
+                    stack.gap = v;
+                },
+            }
+        }
+        const rendered = try render(s.gpa, .{ .layout = folded });
+        defer s.gpa.free(rendered);
+        try s.setAt(ref, &.{ "overrides", "layout" }, rendered, false);
+        if (bare_gap != null) try s.removeAt(ref, &.{ "overrides", "gap" });
+    }
 
     fn setOffset(s: *Source, ref: NodeRef, item: u1, rendered: []const u8) Error!void {
         const n = try s.resolve(ref);
@@ -347,7 +496,10 @@ pub const Source = struct {
     fn pruneEmpty(s: *Source, ref: NodeRef, path: []const []const u8) Error!void {
         const record = s.getPath(try s.resolve(ref), path) orelse return;
         var b: [2]Index = undefined;
-        if ((s.fields(record, &b) orelse return).len == 0) try s.removeAt(ref, path);
+        if ((s.fields(record, &b) orelse return).len != 0) return;
+        // A comment inside the empty record is not ours to drop.
+        if (std.mem.indexOf(u8, s.buf[s.nodeStart(record)..s.nodeEnd(record)], "//") != null) return;
+        try s.removeAt(ref, path);
     }
 
     /// `.{ .a = .{ .b = value } }` for a path of `a`, `b`; the value itself for an empty path.
@@ -375,7 +527,7 @@ pub const Source = struct {
                 return s.splice(lbrace, rbrace + 1, one_line);
             }
             const ls = s.lineStart(rbrace);
-            const line = try std.mem.concat(gpa, u8, &.{ s.indentAt(rbrace), "    ", entry, ",", s.eol() });
+            const line = try std.mem.concat(gpa, u8, &.{ s.indentAt(rbrace), s.indentUnit(), entry, ",", s.eol() });
             defer gpa.free(line);
             return s.splice(ls, ls, line);
         }
@@ -420,6 +572,8 @@ pub const Source = struct {
         return s.splice(value_end, value_end, tail);
     }
 
+    /// Removes a field and its comma. Only the field's own text and its trailing `//` comment go; comment lines
+    /// around it, and anything on other lines, stay.
     fn removeFieldValue(s: *Source, record: Index, value: Index) Error!void {
         var b: [2]Index = undefined;
         const list = s.fields(record, &b).?;
@@ -428,31 +582,36 @@ pub const Source = struct {
         const value_end = s.nodeEnd(value);
         const comma_end = s.commaEnd(value);
         const end = comma_end orelse value_end;
-        const rest_end = s.lineEnd(end);
-        const rest = std.mem.trim(u8, s.buf[end..rest_end], " \t");
-        if (s.firstOnLine(start) and (rest.len == 0 or std.mem.startsWith(u8, rest, "//"))) {
-            // Alone on its lines: take them whole, with a trailing comment. Comments above stay.
-            var stop = rest_end;
+        const line_end = s.lineEnd(end);
+        const rest = std.mem.trim(u8, s.buf[end..line_end], " \t");
+        const own_comment = std.mem.startsWith(u8, rest, "//");
+        const own_end = if (own_comment) line_end else end;
+        if (s.firstOnLine(start) and (rest.len == 0 or own_comment)) {
+            // Alone on its lines: take them whole, with the trailing comment.
+            var stop = line_end;
             if (s.buf.len > stop and s.buf[stop] == '\r') stop += 1;
             if (s.buf.len > stop and s.buf[stop] == '\n') stop += 1;
             return s.splice(s.lineStart(start), stop, "");
         }
+        const blank_start = s.blankStart(start);
         if (at + 1 < list.len) {
             const next = s.fieldStart(list[at + 1]);
-            // The next field starts a new line: keep the line break and take the field with its leading space.
-            if (at > 0 and s.firstOnLine(next)) if (s.commaEnd(list[at - 1])) |prev_comma| return s.splice(prev_comma, end, "");
-            return s.splice(start, next, "");
+            if (std.mem.indexOfScalar(u8, s.buf[end..next], '\n') == null) return s.splice(start, next, "");
+            return s.splice(blank_start, own_end, "");
         }
         if (at > 0) {
-            const prev = list[at - 1];
-            const prev_end = s.nodeEnd(prev);
-            if (comma_end != null) return s.splice(s.commaEnd(prev) orelse prev_end, end, "");
-            return s.splice(prev_end, value_end, "");
+            if (comma_end != null) return s.splice(blank_start, own_end, "");
+            // The last field has no comma of its own, so the previous field's comma goes with it. Whatever lies
+            // between the two stays.
+            const prev_comma = s.commaEnd(list[at - 1]).?;
+            const between = s.buf[prev_comma..start];
+            const keep = if (std.mem.trim(u8, between, " \t").len == 0) "" else std.mem.trimEnd(u8, between, " \t");
+            return s.splice(prev_comma - 1, own_end, keep);
         }
         const lbrace = s.ast.tokenStart(s.ast.firstToken(record) + 1);
         const rbrace = s.ast.tokenStart(s.ast.lastToken(record));
         if (std.mem.indexOfScalar(u8, s.buf[lbrace..rbrace], '\n') == null) return s.splice(lbrace, rbrace + 1, "{}");
-        return s.splice(start, end, "");
+        return s.splice(blank_start, own_end, "");
     }
 
     // ---- text geometry ----
@@ -489,11 +648,29 @@ pub const Source = struct {
         return if (i > pos and s.buf[i - 1] == '\r') i - 1 else i;
     }
 
+    /// `pos` moved back over blanks on its own line.
+    fn blankStart(s: *const Source, pos: usize) usize {
+        var p = pos;
+        while (p > 0 and (s.buf[p - 1] == ' ' or s.buf[p - 1] == '\t')) p -= 1;
+        return p;
+    }
+
     fn indentAt(s: *const Source, pos: usize) []const u8 {
         const start = s.lineStart(pos);
         var end = start;
         while (end < s.buf.len and (s.buf[end] == ' ' or s.buf[end] == '\t')) end += 1;
         return s.buf[start..end];
+    }
+
+    /// One level of the file's indentation, from its first indented line.
+    fn indentUnit(s: *const Source) []const u8 {
+        var pos: usize = 0;
+        while (pos < s.buf.len) {
+            const indent = s.indentAt(pos);
+            if (indent.len != 0) return if (indent[0] == '\t') "\t" else "        "[0..@min(indent.len, 8)];
+            pos = (std.mem.indexOfScalarPos(u8, s.buf, pos, '\n') orelse break) + 1;
+        }
+        return "    ";
     }
 
     fn firstOnLine(s: *const Source, pos: usize) bool {
@@ -516,7 +693,8 @@ pub const Source = struct {
         return if (i > 0 and s.buf[i - 1] == '\r') "\r\n" else "\n";
     }
 
-    /// Replaces `start..end` and keeps the result only if it parses as a document.
+    /// Replaces `start..end` and keeps the result only if it parses as a document. The state before the first
+    /// splice of a call is held for `rollback`.
     fn splice(s: *Source, start: usize, end: usize, replacement: []const u8) Error!void {
         const gpa = s.gpa;
         const out = try gpa.allocSentinel(u8, s.buf.len - (end - start) + replacement.len, 0);
@@ -525,8 +703,12 @@ pub const Source = struct {
         @memcpy(out[start..][0..replacement.len], replacement);
         @memcpy(out[start + replacement.len ..], s.buf[end..]);
         const ast = try parseChecked(gpa, out, s);
-        s.ast.deinit(gpa);
-        gpa.free(s.buf);
+        if (s.held == null) {
+            s.held = .{ .buf = s.buf, .ast = s.ast };
+        } else {
+            s.ast.deinit(gpa);
+            gpa.free(s.buf);
+        }
         s.ast = ast;
         s.buf = out;
     }
@@ -540,8 +722,9 @@ fn parseChecked(gpa: Allocator, buf: [:0]const u8, owner: ?*Source) Error!Ast {
         error.OutOfMemory => return error.OutOfMemory,
         error.ParseZon => {
             if (owner) |s| {
+                const message = if (diag.messages.items.len > 0) try gpa.dupe(u8, diag.messages.items[0]) else null;
                 if (s.message) |m| gpa.free(m);
-                s.message = if (diag.messages.items.len > 0) try gpa.dupe(u8, diag.messages.items[0]) else null;
+                s.message = message;
             }
             return error.ParseZon;
         },

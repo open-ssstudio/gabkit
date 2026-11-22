@@ -1,5 +1,6 @@
 const std = @import("std");
 const schema = @import("schema.zig");
+const uib = @import("uib.zig");
 const zon = @import("zon.zig");
 const zon_edit = @import("zon_edit.zig");
 const Allocator = std.mem.Allocator;
@@ -26,8 +27,26 @@ fn flatten(a: Allocator, n: *const schema.Node, out: *std.ArrayList(*const schem
 fn strip(n: schema.Node) schema.Node {
     var m = n;
     m.children = &.{};
-    m.authored_defaults = 0;
     return m;
+}
+
+/// The baker rejects node fields on an instance and on the root of an extending document.
+fn isInheriting(doc: schema.Document, ordinal: usize, node: schema.Node) bool {
+    return node.instance != null or (ordinal == 0 and doc.extends != null);
+}
+
+/// A node with `.state` records which default-valued properties its source writes.
+fn withAuthored(before: schema.Node, after: schema.Node, prop: schema.Property, present: bool) schema.Node {
+    if (after.state.len == 0) return after;
+    var affected = schema.propertyBit(prop);
+    if (prop == .x) affected |= schema.propertyBit(.y);
+    if (prop == .y) affected |= schema.propertyBit(.x);
+    const defaults = schema.defaultPropertyBits(after);
+    var bits = before.authored_defaults & ~affected;
+    if (present) bits |= defaults & affected;
+    var o = after;
+    o.authored_defaults = bits & defaults;
+    return o;
 }
 
 /// The node with `prop` assigned in its own fields, or null if the node has no such field.
@@ -116,6 +135,11 @@ fn withValue(n: schema.Node, prop: schema.Property, v: schema.Value) ?schema.Nod
     return o;
 }
 
+fn patchIndex(n: schema.Node, prop: schema.Property) ?usize {
+    for (n.overrides, 0..) |p, i| if (p.node.len == 0 and p.prop == prop) return i;
+    return null;
+}
+
 /// The node with its bare override of `prop` set to `v`, or removed when `v` is null.
 fn withOverride(a: Allocator, n: schema.Node, prop: schema.Property, v: ?schema.Value) !schema.Node {
     var list: std.ArrayList(schema.Patch) = .empty;
@@ -132,8 +156,64 @@ fn withOverride(a: Allocator, n: schema.Node, prop: schema.Property, v: ?schema.
     return o;
 }
 
-/// True if `after` is `before` with only node `ordinal` replaced by one of `candidates`.
-fn onlyNodeChanged(a: Allocator, before: schema.Document, after: schema.Document, ordinal: usize, candidates: []const schema.Node) !bool {
+/// Overrides apply in order and a layout write replaces the whole stack, gap included: the editor keeps the
+/// last write effective.
+fn overrideSet(a: Allocator, n: schema.Node, prop: schema.Property, v: schema.Value) !schema.Node {
+    switch (prop) {
+        .gap => if (patchIndex(n, .layout)) |i| {
+            var layout = n.overrides[i].value.layout;
+            switch (layout) {
+                .free => {},
+                .row, .column => |*stack| {
+                    stack.gap = v.number;
+                    return withOverride(a, try withOverride(a, n, .layout, .{ .layout = layout }), .gap, null);
+                },
+            }
+        },
+        .layout => if (patchIndex(n, .gap)) |i| {
+            var layout = v.layout;
+            switch (layout) {
+                .free => {},
+                .row, .column => |*stack| if (stack.gap == 0) {
+                    stack.gap = n.overrides[i].value.number;
+                },
+            }
+            return withOverride(a, try withOverride(a, n, .layout, .{ .layout = layout }), .gap, null);
+        },
+        else => {},
+    }
+    return withOverride(a, n, prop, v);
+}
+
+/// The node after a successful set, or null if the property has no field on a plain node.
+fn expectedSet(a: Allocator, doc: schema.Document, ordinal: usize, node: schema.Node, prop: schema.Property, v: schema.Value) !?schema.Node {
+    if (isInheriting(doc, ordinal, node)) return try overrideSet(a, node, prop, v);
+    const c = withValue(node, prop, v) orelse return null;
+    return withAuthored(node, c, prop, true);
+}
+
+/// The node after a clear: back to the default, in its field or in its bare override.
+fn expectedClear(a: Allocator, doc: schema.Document, ordinal: usize, node: schema.Node, prop: schema.Property) !schema.Node {
+    if (isInheriting(doc, ordinal, node)) {
+        var n = try withOverride(a, node, prop, null);
+        if (prop == .gap) if (patchIndex(n, .layout)) |i| {
+            var layout = n.overrides[i].value.layout;
+            switch (layout) {
+                .free => {},
+                .row, .column => |*stack| stack.gap = 0,
+            }
+            n = try withOverride(a, n, .layout, .{ .layout = layout });
+        };
+        return n;
+    }
+    const base = defaultNode(node, prop);
+    const default = schema.property(base, prop) orelse return node;
+    const c = withValue(node, prop, default) orelse return node;
+    return withAuthored(node, c, prop, false);
+}
+
+/// True if `after` is `before` with only node `ordinal` replaced by `expected`.
+fn onlyNodeChanged(a: Allocator, before: schema.Document, after: schema.Document, ordinal: usize, expected: schema.Node) !bool {
     var bl: std.ArrayList(*const schema.Node) = .empty;
     var al: std.ArrayList(*const schema.Node) = .empty;
     try flatten(a, &before.root, &bl);
@@ -141,11 +221,8 @@ fn onlyNodeChanged(a: Allocator, before: schema.Document, after: schema.Document
     if (bl.items.len != al.items.len) return false;
     for (bl.items, al.items, 0..) |x, y, i| {
         if (x.children.len != y.children.len) return false;
-        if (i == ordinal) {
-            var any = false;
-            for (candidates) |c| any = any or schema.equal(strip(c), strip(y.*));
-            if (!any) return false;
-        } else if (!schema.equal(strip(x.*), strip(y.*))) return false;
+        const want = if (i == ordinal) expected else x.*;
+        if (!schema.equal(strip(want), strip(y.*))) return false;
     }
     var da = before;
     da.root = .{ .name = "" };
@@ -168,8 +245,20 @@ fn defaultNode(n: schema.Node, prop: schema.Property) schema.Node {
     };
 }
 
-/// The edited span lies inside the node, and no comment left the text.
-fn expectLocal(before: []const u8, after: []const u8, span: [2]usize, comments_stay: bool) !void {
+fn commentLines(text: []const u8) usize {
+    var n: usize = 0;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, std.mem.trim(u8, line, " \t\r"), "//")) n += 1;
+    }
+    return n;
+}
+
+const Edit = enum { set, clear };
+
+/// The edited span lies inside the node, and no comment was lost: a set keeps every `//`; a clear keeps every
+/// comment line and loses at most the trailing comments of the fields it removed.
+fn expectLocal(before: []const u8, after: []const u8, span: [2]usize, edit: Edit) !void {
     if (std.mem.eql(u8, before, after)) return;
     var p: usize = 0;
     while (p < before.len and p < after.len and before[p] == after[p]) p += 1;
@@ -177,7 +266,61 @@ fn expectLocal(before: []const u8, after: []const u8, span: [2]usize, comments_s
     while (q < before.len - p and q < after.len - p and before[before.len - 1 - q] == after[after.len - 1 - q]) q += 1;
     try testing.expect(p >= span[0]);
     try testing.expect(before.len - q <= span[1]);
-    if (comments_stay) try testing.expectEqual(std.mem.count(u8, before, "//"), std.mem.count(u8, after, "//"));
+    const lost = std.mem.count(u8, before, "//") -| std.mem.count(u8, after, "//");
+    switch (edit) {
+        .set => try testing.expectEqual(@as(usize, 0), lost),
+        .clear => {
+            try testing.expectEqual(commentLines(before), commentLines(after));
+            try testing.expect(lost <= 2);
+        },
+    }
+}
+
+const Shape = struct {
+    bad: bool = false,
+
+    fn report(context: *anyopaque, issue: uib.Issue) Allocator.Error!void {
+        const shape: *Shape = @ptrCast(@alignCast(context));
+        if (std.mem.indexOf(u8, issue.message, "through overrides") != null or
+            std.mem.indexOf(u8, issue.message, "requires an instance") != null) shape.bad = true;
+    }
+};
+
+/// The baker's rule for where an inheriting node may hold properties.
+fn expectBakeShape(doc: schema.Document, ordinal: usize, node: schema.Node) !void {
+    var shape: Shape = .{};
+    var local = node;
+    local.children = &.{};
+    local.instance = null;
+    uib.validateNode(local, isInheriting(doc, ordinal, node), null, null, 0, .{ .context = &shape, .report = Shape.report }) catch {};
+    try testing.expect(!shape.bad);
+}
+
+/// Everything a successful set must satisfy. `src` holds the edited text.
+fn verifySet(a: Allocator, text: []const u8, src: *const Source, before: schema.Document, nodes: []const *const schema.Node, ordinal: usize, prop: schema.Property, v: schema.Value, span: [2]usize) !void {
+    const after = try parseDoc(a, src.text());
+    const want = (try expectedSet(a, before, ordinal, nodes[ordinal].*, prop, v)).?;
+    if (!try onlyNodeChanged(a, before, after, ordinal, want)) {
+        std.debug.print("set {s} on {s}:\n{s}\n", .{ @tagName(prop), nodes[ordinal].name, src.text() });
+        return error.TestUnexpectedResult;
+    }
+    var list: std.ArrayList(*const schema.Node) = .empty;
+    try flatten(a, &after.root, &list);
+    try expectBakeShape(after, ordinal, list.items[ordinal].*);
+    try expectLocal(text, src.text(), span, .set);
+}
+
+fn verifyClear(a: Allocator, text: []const u8, src: *const Source, before: schema.Document, nodes: []const *const schema.Node, ordinal: usize, prop: schema.Property, span: [2]usize) !void {
+    const after = try parseDoc(a, src.text());
+    const want = try expectedClear(a, before, ordinal, nodes[ordinal].*, prop);
+    if (!try onlyNodeChanged(a, before, after, ordinal, want)) {
+        std.debug.print("clear {s} on {s}:\n{s}\n", .{ @tagName(prop), nodes[ordinal].name, src.text() });
+        return error.TestUnexpectedResult;
+    }
+    var list: std.ArrayList(*const schema.Node) = .empty;
+    try flatten(a, &after.root, &list);
+    try expectBakeShape(after, ordinal, list.items[ordinal].*);
+    try expectLocal(text, src.text(), span, .clear);
 }
 
 // ---- hand-written cases ----
@@ -196,27 +339,30 @@ fn applySet(text: []const u8, path: []const []const u8, prop: schema.Property, v
     const before = try parseDoc(a, text);
     var nodes: std.ArrayList(*const schema.Node) = .empty;
     try flatten(a, &before.root, &nodes);
-    const node = nodes.items[ref.ordinal].*;
     src.setProperty(ref, prop, v) catch |err| {
         if (src.message) |m| std.debug.print("{s}\n", .{m});
         return err;
     };
-    const after = try parseDoc(a, src.text());
-    var cands: std.ArrayList(schema.Node) = .empty;
-    if (withValue(node, prop, v)) |c| try cands.append(a, c);
-    try cands.append(a, try withOverride(a, node, prop, v));
-    try testing.expect(try onlyNodeChanged(a, before, after, ref.ordinal, cands.items));
-    try expectLocal(text, src.text(), span, true);
+    try verifySet(a, text, &src, before, nodes.items, ref.ordinal, prop, v, span);
     return gpa.dupe(u8, src.text());
 }
 
 fn applyClear(text: []const u8, path: []const []const u8, prop: schema.Property) ![]u8 {
-    var src = try Source.init(gpa, text);
-    defer src.deinit();
-    try src.clearProperty(src.findNode(path).?, prop);
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    _ = try parseDoc(arena.allocator(), src.text());
+    const a = arena.allocator();
+    var src = try Source.init(gpa, text);
+    defer src.deinit();
+    const ref = src.findNode(path).?;
+    const span = src.nodeSpan(ref).?;
+    const before = try parseDoc(a, text);
+    var nodes: std.ArrayList(*const schema.Node) = .empty;
+    try flatten(a, &before.root, &nodes);
+    src.clearProperty(ref, prop) catch |err| {
+        if (src.message) |m| std.debug.print("{s}\n", .{m});
+        return err;
+    };
+    try verifyClear(a, text, &src, before, nodes.items, ref.ordinal, prop, span);
     return gpa.dupe(u8, src.text());
 }
 
@@ -232,7 +378,21 @@ fn expectClear(comptime body: []const u8, path: []const []const u8, prop: schema
     try testing.expectEqualStrings(head ++ want ++ tail, got);
 }
 
+/// Whole-document variants, for tests that need `.extends`, `.states` or an unusual layout.
+fn expectSetDoc(text: []const u8, path: []const []const u8, prop: schema.Property, v: schema.Value, want: []const u8) !void {
+    const got = try applySet(text, path, prop, v);
+    defer gpa.free(got);
+    try testing.expectEqualStrings(want, got);
+}
+
+fn expectClearDoc(text: []const u8, path: []const []const u8, prop: schema.Property, want: []const u8) !void {
+    const got = try applyClear(text, path, prop);
+    defer gpa.free(got);
+    try testing.expectEqualStrings(want, got);
+}
+
 const A: []const []const u8 = &.{ "Root", "A" };
+const root: []const []const u8 = &.{"Root"};
 
 test "replace a value in a one-line node" {
     const body = "    .{ .name = \"A\", .size = .{ .w = 10, .h = 20 }, .offset = .{ 1, 2 } }, // keep me\n    .{ .name = \"B\" },\n";
@@ -322,7 +482,8 @@ test "clear a field that shares a line with its neighbours" {
     try expectClear(body, A, .alpha, "    .{\n        .name = \"A\",\n        .clip = true,\n    },\n");
     try expectClear(body, A, .clip, "    .{\n        .name = \"A\", .alpha = 1,\n    },\n");
     const mixed = "    .{ .name = \"A\", .alpha = 1, .clip = true, // note\n    },\n";
-    try expectClear(mixed, A, .clip, "    .{ .name = \"A\", .alpha = 1, // note\n    },\n");
+    // The removed field's own trailing comment goes with it.
+    try expectClear(mixed, A, .clip, "    .{ .name = \"A\", .alpha = 1,\n    },\n");
 }
 
 test "clear in one-line nodes" {
@@ -344,8 +505,6 @@ test "overrides on instance nodes" {
     try expectSet(inst, A, .visible, .{ .boolean = false }, "    .{ .name = \"A\", .instance = \"C\", .overrides = .{ .x = 0, .y = 24, .visible = false } },\n");
     try expectSet("    .{ .name = \"A\", .instance = \"C\" },\n", A, .x, .{ .number = 7 }, "    .{ .name = \"A\", .instance = \"C\", .overrides = .{ .x = 7 } },\n");
     try expectSet("    .{ .name = \"A\", .instance = \"C\", .children = .{} },\n", A, .y, .{ .number = 7 }, "    .{ .name = \"A\", .instance = \"C\", .overrides = .{ .y = 7 }, .children = .{} },\n");
-    // An authored node field wins over a new override.
-    try expectSet("    .{ .name = \"A\", .instance = \"C\", .offset = .{ 1, 2 } },\n", A, .x, .{ .number = 7 }, "    .{ .name = \"A\", .instance = \"C\", .offset = .{ 7, 2 } },\n");
     try expectSet("    .{ .name = \"A\", .instance = \"C\", .overrides = .{ .@\"Label.text\" = \"x\" } },\n", A, .text, .{ .text = .{ .literal = "y" } }, "    .{ .name = \"A\", .instance = \"C\", .overrides = .{ .@\"Label.text\" = \"x\", .text = \"y\" } },\n");
     try expectClear(inst, A, .x, "    .{ .name = \"A\", .instance = \"C\", .overrides = .{ .y = 24 } },\n");
     try expectClear("    .{ .name = \"A\", .instance = \"C\", .overrides = .{ .y = 24 } },\n", A, .y, "    .{ .name = \"A\", .instance = \"C\" },\n");
@@ -464,6 +623,259 @@ test "generic field edits and rollback" {
     try testing.expectError(error.ParseZon, Source.init(gpa, ".{ .kind = .screen }"));
 }
 
+const ext_doc = ".{ .kind = .component, .name = \"V\", .extends = \"Base\", .root = .{ .name = \"Root\", .children = .{ .{ .name = \"K\" } } } }\n";
+
+test "an extending root takes its properties through overrides" {
+    try expectSetDoc(ext_doc, root, .w, .{ .size = .{ .px = 10 } }, ".{ .kind = .component, .name = \"V\", .extends = \"Base\", .root = .{ .name = \"Root\", .overrides = .{ .w = 10 }, .children = .{ .{ .name = \"K\" } } } }\n");
+    try expectSetDoc(ext_doc, &.{ "Root", "K" }, .w, .{ .size = .{ .px = 10 } }, ".{ .kind = .component, .name = \"V\", .extends = \"Base\", .root = .{ .name = \"Root\", .children = .{ .{ .name = \"K\", .size = .{ .w = 10 } } } } }\n");
+    try expectSetDoc(ext_doc, root, .x, .{ .number = 3 }, ".{ .kind = .component, .name = \"V\", .extends = \"Base\", .root = .{ .name = \"Root\", .overrides = .{ .x = 3 }, .children = .{ .{ .name = \"K\" } } } }\n");
+    // `.extends = null` extends nothing.
+    try expectSetDoc(".{ .kind = .component, .name = \"V\", .extends = null, .root = .{ .name = \"Root\" } }\n", root, .w, .{ .size = .{ .px = 10 } }, ".{ .kind = .component, .name = \"V\", .extends = null, .root = .{ .name = \"Root\", .size = .{ .w = 10 } } }\n");
+    try expectClearDoc(".{ .kind = .component, .name = \"V\", .extends = \"Base\", .root = .{ .name = \"Root\", .overrides = .{ .w = 10 } } }\n", root, .w, ".{ .kind = .component, .name = \"V\", .extends = \"Base\", .root = .{ .name = \"Root\" } }\n");
+}
+
+const stateful = ".{ .kind = .component, .name = \"St\", .root = .{ .name = \"Root\", .state = .{ .none = \"a\" }, .children = .{\n" ++
+    "    .{ .name = \"A\", .state = .{ .none = \"a\" } },\n" ++
+    "} }, .states = .{ .none = .{ .a = .{ .{ \"A\", .alpha, 5 } } } } }\n";
+
+test "null on an optional property is written where it matters" {
+    try expectSet("    .{ .name = \"A\", .instance = \"C\" },\n", A, .max_w, .{ .limit = null }, "    .{ .name = \"A\", .instance = \"C\", .overrides = .{ .max_w = null } },\n");
+    try expectSet("    .{ .name = \"A\", .instance = null },\n", A, .max_w, .{ .limit = null }, "    .{ .name = \"A\", .instance = null },\n");
+    try expectSetDoc(ext_doc, root, .region, .{ .region = null }, ".{ .kind = .component, .name = \"V\", .extends = \"Base\", .root = .{ .name = \"Root\", .overrides = .{ .region = null }, .children = .{ .{ .name = \"K\" } } } }\n");
+    // An authored default beats a state patch, so the stateful node keeps an explicit null.
+    try expectSetDoc(stateful, A, .max_w, .{ .limit = null }, ".{ .kind = .component, .name = \"St\", .root = .{ .name = \"Root\", .state = .{ .none = \"a\" }, .children = .{\n" ++
+        "    .{ .name = \"A\", .state = .{ .none = \"a\" }, .max = .{ .w = null } },\n" ++
+        "} }, .states = .{ .none = .{ .a = .{ .{ \"A\", .alpha, 5 } } } } }\n");
+    // A plain node needs nothing written.
+    try expectSet("    .{ .name = \"A\", .text = .{ .style = \"ui\" } },\n", A, .outline, .{ .outline = null }, "    .{ .name = \"A\", .text = .{ .style = \"ui\" } },\n");
+}
+
+test "gap and layout overrides keep the last write effective" {
+    const both = "    .{ .name = \"A\", .instance = \"C\", .overrides = .{ .gap = 4, .layout = .{ .row = .{ .gap = 8 } } } },\n";
+    try expectSet(both, A, .gap, .{ .number = 6 }, "    .{ .name = \"A\", .instance = \"C\", .overrides = .{ .layout = .{ .row = .{ .gap = 6 } } } },\n");
+    const gap = "    .{ .name = \"A\", .instance = \"C\", .overrides = .{ .gap = 4 } },\n";
+    try expectSet(gap, A, .layout, .{ .layout = .{ .column = .{} } }, "    .{ .name = \"A\", .instance = \"C\", .overrides = .{ .layout = .{ .column = .{ .gap = 4 } } } },\n");
+    try expectSet(gap, A, .layout, .{ .layout = .{ .row = .{ .gap = 2 } } }, "    .{ .name = \"A\", .instance = \"C\", .overrides = .{ .layout = .{ .row = .{ .gap = 2 } } } },\n");
+    try expectSet(gap, A, .layout, .{ .layout = .free }, "    .{ .name = \"A\", .instance = \"C\", .overrides = .{ .layout = .free } },\n");
+    try expectSet("    .{ .name = \"A\", .instance = \"C\", .overrides = .{ .layout = .free } },\n", A, .gap, .{ .number = 6 }, "    .{ .name = \"A\", .instance = \"C\", .overrides = .{ .layout = .free, .gap = 6 } },\n");
+    // A sequence: the layout folds the earlier gap; a later gap lands inside the layout.
+    var text: []u8 = try gpa.dupe(u8, head ++ "    .{ .name = \"A\", .instance = \"C\" },\n" ++ tail);
+    defer gpa.free(text);
+    const steps = [_]struct { prop: schema.Property, v: schema.Value }{
+        .{ .prop = .gap, .v = .{ .number = 6 } },
+        .{ .prop = .layout, .v = .{ .layout = .{ .column = .{} } } },
+        .{ .prop = .gap, .v = .{ .number = 2 } },
+    };
+    for (steps) |step| {
+        const next = try applySet(text, A, step.prop, step.v);
+        gpa.free(text);
+        text = next;
+    }
+    try testing.expectEqualStrings(head ++ "    .{ .name = \"A\", .instance = \"C\", .overrides = .{ .layout = .{ .column = .{ .gap = 2 } } } },\n" ++ tail, text);
+    try expectClear("    .{ .name = \"A\", .instance = \"C\", .overrides = .{ .layout = .{ .row = .{ .gap = 2 } } } },\n", A, .gap, "    .{ .name = \"A\", .instance = \"C\", .overrides = .{ .layout = .{ .row = .{} } } },\n");
+}
+
+const coupled = ".{ .kind = .component, .name = \"St\", .root = .{ .name = \"Root\", .state = .{ .none = \"a\" }, .offset = .{ 1, 2 } },\n" ++
+    "  .states = .{ .none = .{ .a = .{ .{ \"\", .y, 5 } } } } }\n";
+
+test "a stateful offset refuses to pin the axis a state patches" {
+    var src = try Source.init(gpa, coupled);
+    defer src.deinit();
+    const ref = src.findNode(root).?;
+    try testing.expectError(error.CoupledAxis, src.setProperty(ref, .x, .{ .number = 5 }));
+    try testing.expectError(error.CoupledAxis, src.clearProperty(ref, .x));
+    try testing.expectEqualStrings(coupled, src.text());
+    // No state patches x, so y is free to change.
+    try src.setProperty(ref, .y, .{ .number = 9 });
+    try testing.expect(std.mem.indexOf(u8, src.text(), ".offset = .{ 1, 9 }") != null);
+}
+
+test "mounted children are addressed by mount and name" {
+    const text = ".{ .kind = .screen, .name = \"S\", .root = .{ .name = \"Root\", .children = .{ .{ .name = \"I\", .instance = \"C\", .children = .{\n" ++
+        "    .{ .name = \"Icon\", .mount = \"Left\" },\n    .{ .name = \"Icon\", .mount = \"Right\" },\n    .{ .name = \"Solo\", .mount = \"Left\" },\n} } } } }\n";
+    var src = try Source.init(gpa, text);
+    defer src.deinit();
+    try testing.expect(src.findNode(&.{ "Root", "I", "Icon" }) == null);
+    try testing.expectEqual(@as(u32, 2), src.findNode(&.{ "Root", "I", "Left/Icon" }).?.ordinal);
+    try testing.expectEqual(@as(u32, 3), src.findNode(&.{ "Root", "I", "Right/Icon" }).?.ordinal);
+    try testing.expectEqual(@as(u32, 4), src.findNode(&.{ "Root", "I", "Solo" }).?.ordinal);
+    try testing.expectEqual(@as(u32, 4), src.findNode(&.{ "Root", "I", "Left/Solo" }).?.ordinal);
+    const got = try applySet(text, &.{ "Root", "I", "Right/Icon" }, .visible, .{ .boolean = false });
+    defer gpa.free(got);
+    try testing.expect(std.mem.indexOf(u8, got, ".{ .name = \"Icon\", .mount = \"Right\", .visible = false },") != null);
+}
+
+test "clearing never reaches across a newline or into comments" {
+    // The comment line between two fields stays when the first goes.
+    try expectClearDoc(".{ .kind = .screen, .name = \"S\", .root = .{ .name = \"Root\", .size = .{ .w = 1,\n    // about h\n    .h = 2 } } }\n", root, .w, ".{ .kind = .screen, .name = \"S\", .root = .{ .name = \"Root\", .size = .{\n    // about h\n    .h = 2 } } }\n");
+    // A last field without a comma takes the previous comma, not the comment between.
+    try expectClearDoc(".{ .kind = .screen, .name = \"S\", .root = .{ .name = \"Root\", .alpha = 1, // keep\n    .clip = true } }\n", root, .clip, ".{ .kind = .screen, .name = \"S\", .root = .{ .name = \"Root\", .alpha = 1 // keep\n } }\n");
+    try expectClearDoc(".{ .kind = .screen, .name = \"S\", .root = .{\n    .name = \"Root\",\n    .alpha = 1, // keep\n    .clip = true, } }\n", root, .clip, ".{ .kind = .screen, .name = \"S\", .root = .{\n    .name = \"Root\",\n    .alpha = 1, // keep\n } }\n");
+    try expectClearDoc(".{ .kind = .screen, .name = \"S\", .root = .{\n    .name = \"Root\",\n    .alpha = 1,\n    // about clip\n    .clip = true }\n}\n", root, .clip, ".{ .kind = .screen, .name = \"S\", .root = .{\n    .name = \"Root\",\n    .alpha = 1\n    // about clip\n }\n}\n");
+    // The only field of a multi-line record leaves the comment after the brace.
+    try expectClearDoc(".{ .kind = .screen, .name = \"S\", .root = .{ .name = \"Root\", .size = .{ // sizes\n    .w = 1 } } }\n", root, .w, ".{ .kind = .screen, .name = \"S\", .root = .{ .name = \"Root\", .size = .{ // sizes\n } } }\n");
+    // A field sharing a line with its successor on the next line keeps the line break.
+    try expectClearDoc(".{ .kind = .screen, .name = \"S\", .root = .{\n    .name = \"Root\", .alpha = 1, // own\n    // about clip\n    .clip = true,\n} }\n", root, .alpha, ".{ .kind = .screen, .name = \"S\", .root = .{\n    .name = \"Root\",\n    // about clip\n    .clip = true,\n} }\n");
+}
+
+test "an authored null renderable counts as absent" {
+    try expectSetDoc(".{ .kind = .screen, .name = \"S\", .root = .{ .name = \"Root\", .sprite = null, .text = .{ .style = \"ui\" } } }\n", root, .tint, .{ .string = "#FF0000" }, ".{ .kind = .screen, .name = \"S\", .root = .{ .name = \"Root\", .sprite = null, .text = .{ .style = \"ui\", .tint = \"#FF0000\" } } }\n");
+}
+
+test "quoted keys are decoded" {
+    try expectSet("    .{ .name = \"A\", .@\"\\x61lpha\" = 3 },\n", A, .alpha, .{ .byte = 9 }, "    .{ .name = \"A\", .@\"\\x61lpha\" = 9 },\n");
+    try expectSet("    .{ .name = \"A\", .layout = .{ .@\"row\" = .{} } },\n", A, .gap, .{ .number = 2 }, "    .{ .name = \"A\", .layout = .{ .@\"row\" = .{ .gap = 2 } } },\n");
+}
+
+test "an empty multi-line record takes the file's indent unit" {
+    const tabs = ".{ .kind = .screen, .name = \"S\", .root = .{\n\t.name = \"Root\",\n\t.overrides = .{\n\t},\n\t.instance = \"C\",\n} }\n";
+    try expectSetDoc(tabs, root, .alpha, .{ .byte = 9 }, ".{ .kind = .screen, .name = \"S\", .root = .{\n\t.name = \"Root\",\n\t.overrides = .{\n\t\t.alpha = 9,\n\t},\n\t.instance = \"C\",\n} }\n");
+    const two = ".{ .kind = .screen, .name = \"S\", .root = .{\n  .name = \"Root\",\n  .overrides = .{\n  },\n  .instance = \"C\",\n} }\n";
+    try expectSetDoc(two, root, .alpha, .{ .byte = 9 }, ".{ .kind = .screen, .name = \"S\", .root = .{\n  .name = \"Root\",\n  .overrides = .{\n    .alpha = 9,\n  },\n  .instance = \"C\",\n} }\n");
+}
+
+const atomic_doc = ".{ .kind = .screen, .name = \"S\", .root = .{ .name = \"Root\", .instance = \"C\", .offset = .{ 3, 0 },\n" ++
+    "    .overrides = .{ .gap = 4, .layout = .{ .row = .{ .gap = 8 } }, .x = 1 } } }\n";
+
+const Step = union(enum) {
+    set: struct { prop: schema.Property, v: schema.Value },
+    clear: schema.Property,
+    set_field: struct { path: []const []const u8, text: []const u8 },
+    remove_field: []const []const u8,
+};
+
+fn atomicSteps(a: Allocator) !void {
+    var src = try Source.init(a, atomic_doc);
+    defer src.deinit();
+    const ref = src.findNode(root).?;
+    const steps = [_]Step{
+        .{ .clear = .x },
+        .{ .set = .{ .prop = .gap, .v = .{ .number = 6 } } },
+        .{ .set = .{ .prop = .layout, .v = .{ .layout = .{ .column = .{} } } } },
+        .{ .set_field = .{ .path = &.{"alpha"}, .text = "\"not a byte\"" } },
+        .{ .set_field = .{ .path = &.{"alpha"}, .text = "\"still not\"" } },
+        .{ .set_field = .{ .path = &.{ "size", "w" }, .text = "5" } },
+        .{ .remove_field = &.{ "size", "w" } },
+        .{ .clear = .gap },
+        .{ .set = .{ .prop = .visible, .v = .{ .boolean = false } } },
+    };
+    for (steps) |step| {
+        const before = try gpa.dupe(u8, src.text());
+        defer gpa.free(before);
+        const result = switch (step) {
+            .set => |x| src.setProperty(ref, x.prop, x.v),
+            .clear => |prop| src.clearProperty(ref, prop),
+            .set_field => |x| src.setField(ref, x.path, x.text),
+            .remove_field => |path| src.removeField(ref, path),
+        };
+        result catch |err| {
+            try testing.expectEqualStrings(before, src.text());
+            if (err != error.ParseZon) return err;
+        };
+    }
+}
+
+test "every call is atomic under allocation failure" {
+    try testing.checkAllAllocationFailures(gpa, atomicSteps, .{});
+}
+
+// ---- value round trip over arbitrary floats and strings ----
+
+fn randomFloat(r: std.Random) f32 {
+    return switch (r.uintLessThan(u8, 6)) {
+        0 => @bitCast(r.int(u32)),
+        1 => @as(f32, @floatFromInt(r.int(i32))) / 7.0,
+        2 => r.float(f32),
+        3 => ([_]f32{ -0.0, 0, 1e-45, -1e-45, 3.4028235e38, -3.4028235e38, 1.1754944e-38, 16777216, 0.1, 1e10, 1e-10 })[r.uintLessThan(usize, 11)],
+        else => @as(f32, @floatFromInt(r.int(u16))),
+    };
+}
+
+fn randomString(r: std.Random, buf: []u8) []const u8 {
+    const alphabet = [_][]const u8{ "a", "\"", "\\", "\n", "\r", "\t", "//", "\\\\", "\xc3\xa9", "\xe2\x9c\x93", "}", "{", ".", " ", "\x7f", "\x01", "#FF00AA", "@\"" };
+    var n: usize = 0;
+    for (0..r.uintLessThan(usize, 8)) |_| {
+        const piece = alphabet[r.uintLessThan(usize, alphabet.len)];
+        @memcpy(buf[n..][0..piece.len], piece);
+        n += piece.len;
+    }
+    return buf[0..n];
+}
+
+test "written values read back equal" {
+    var prng = std.Random.DefaultPrng.init(12345);
+    const r = prng.random();
+    const base = ".{ .kind = .screen, .name = \"S\", .root = .{ .name = \"Root\", .layout = .{ .row = .{} }, .text = .{ .style = \"ui\" }, .children = .{ .{ .name = \"N\", .nine = .{} } } } }\n";
+    var tried: usize = 0;
+    var bufs: [3][256]u8 = undefined;
+    for (0..3000) |_| {
+        const prop = std.enums.values(schema.Property)[r.uintLessThan(usize, schema.property_count)];
+        if (prop == .state) continue;
+        const v: schema.Value = switch (schema.propertyType(prop)) {
+            .size => .{ .size = switch (r.uintLessThan(u8, 9)) {
+                0 => .{ .px = randomFloat(r) },
+                1 => .{ .percent = randomFloat(r) },
+                2 => .fill,
+                3 => .{ .fill_weight = randomFloat(r) },
+                4 => .{ .parent = randomFloat(r) },
+                5 => .{ .fit = randomFloat(r) },
+                6 => .{ .texture = randomFloat(r) },
+                7 => .{ .aspect = randomFloat(r) },
+                else => .{ .texture_aspect = randomFloat(r) },
+            } },
+            .number => .{ .number = randomFloat(r) },
+            .limit => .{ .limit = if (r.boolean()) null else randomFloat(r) },
+            .boolean => .{ .boolean = r.boolean() },
+            .byte => .{ .byte = r.int(u8) },
+            .string => .{ .string = if (prop == .tex) "a/b c.png" else randomString(r, &bufs[0]) },
+            .text => .{ .text = switch (r.uintLessThan(u8, 4)) {
+                0 => .{ .literal = randomString(r, &bufs[0]) },
+                1 => .{ .key = randomString(r, &bufs[0]) },
+                2 => .{ .rich = randomString(r, &bufs[0]) },
+                else => .{ .rich_key = .{ .key = randomString(r, &bufs[1]), .source = randomString(r, &bufs[2]) } },
+            } },
+            .anchor => .{ .anchor = r.enumValue(schema.Anchor) },
+            .pair => .{ .pair = .{ randomFloat(r), randomFloat(r) } },
+            .layout => .{ .layout = switch (r.uintLessThan(u8, 3)) {
+                0 => .free,
+                1 => .{ .row = .{ .gap = randomFloat(r), .align_main = r.enumValue(schema.Align), .align_cross = r.enumValue(schema.Align), .gum_positions = r.boolean() } },
+                else => .{ .column = .{ .gap = randomFloat(r), .align_main = r.enumValue(schema.Align) } },
+            } },
+            .region => .{ .region = if (r.boolean()) null else .{ r.int(u32), r.int(u32), r.int(u32), std.math.maxInt(u32) } },
+            .font_file => .{ .font_file = if (r.boolean()) null else "f/g.ttf" },
+            .halign => .{ .halign = r.enumValue(@FieldType(schema.Value, "halign")) },
+            .valign => .{ .valign = r.enumValue(schema.VAlign) },
+            .wrap => .{ .wrap = r.enumValue(@FieldType(schema.Value, "wrap")) },
+            .count => .{ .count = r.int(u32) },
+            .outline => .{ .outline = if (r.boolean()) null else .{ .width = randomFloat(r), .color = .{ r.int(u8), r.int(u8), r.int(u8) } } },
+            .shrink => .{ .shrink = if (r.boolean()) null else .{ .min_scale = randomFloat(r) } },
+            .state => unreachable,
+        };
+        if (!schema.validValue(prop, v)) continue;
+        const path: []const []const u8 = switch (prop) {
+            .tex, .region, .border, .border_scale => &.{ "Root", "N" },
+            else => root,
+        };
+        var src = try Source.init(gpa, base);
+        defer src.deinit();
+        src.setProperty(src.findNode(path).?, prop, v) catch |err| {
+            std.debug.print("set {s} {any}: {s} {?s}\n", .{ @tagName(prop), v, @errorName(err), src.message });
+            return err;
+        };
+        tried += 1;
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const doc = try parseDoc(arena.allocator(), src.text());
+        const node = if (path.len == 2) doc.root.children[0] else doc.root;
+        const got = schema.property(node, prop).?;
+        if (!schema.equal(got, v)) {
+            std.debug.print("{s}: wrote {any}, read {any}\n{s}\n", .{ @tagName(prop), v, got, src.text() });
+            return error.TestExpectedEqual;
+        }
+    }
+    try testing.expect(tried > 1000);
+}
+
 // ---- the sweep: every node of every sample, every property ----
 
 fn samples(prop: schema.Property) []const schema.Value {
@@ -497,10 +909,24 @@ fn samples(prop: schema.Property) []const schema.Value {
 }
 
 const sweep_stride = 8;
+const Stats = struct { files: usize = 0, nodes: usize = 0, sets: usize = 0, unmappable: usize = 0, coupled: usize = 0, clears: usize = 0 };
 
-const Stats = struct { files: usize = 0, nodes: usize = 0, sets: usize = 0, unmappable: usize = 0, clears: usize = 0 };
+// Samples written for the sweep: an extending root, mounted children that share a name, and stateful nodes
+// whose states patch an offset axis.
+const extra_samples = [_][]const u8{
+    ".{ .kind = .component, .name = \"V\", .extends = \"Base\", .root = .{ .name = \"Root\", .overrides = .{ .w = 5, .gap = 2 }, .children = .{\n" ++
+        "    .{ .name = \"Icon\", .mount = \"Left\", .sprite = .{ .tex = \"a.png\" } },\n" ++
+        "    .{ .name = \"Icon\", .mount = \"Right\", .text = .{ .style = \"ui\" } },\n" ++
+        "    .{ .name = \"Slot\", .instance = \"C\", .overrides = .{ .layout = .{ .row = .{ .gap = 3 } }, .gap = 1 } },\n" ++
+        "} } }\n",
+    ".{ .kind = .component, .name = \"St\", .root = .{ .name = \"Root\", .state = .{ .none = \"a\" }, .children = .{\n" ++
+        "    .{ .name = \"K\", .state = .{ .none = \"a\" }, .offset = .{ 1, 2 }, // pinned\n" ++
+        "      .text = .{ .style = \"ui\" } },\n" ++
+        "    .{ .name = \"L\", .state = .{ .none = \"a\" }, .layout = .{ .row = .{} }, .sprite = .{} },\n" ++
+        "} }, .states = .{ .none = .{ .a = .{ .{ \"K\", .y, 30 }, .{ \"L\", .alpha, 5 } } } } }\n",
+};
 
-fn sweepFile(text: []const u8, stats: *Stats) !void {
+fn sweepFile(text: []const u8, stats: *Stats, stride: usize) !void {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -510,68 +936,60 @@ fn sweepFile(text: []const u8, stats: *Stats) !void {
     stats.files += 1;
     for (nodes.items, 0..) |node, ordinal| {
         stats.nodes += 1;
+        const ref: zon_edit.NodeRef = .{ .ordinal = @intCast(ordinal) };
         for (std.enums.values(schema.Property)) |prop| {
             // Debug builds make the full product take minutes: every property meets every kind of node over the
             // files, with the second sample value on a sparser stride.
             const slot = ordinal + @backingInt(prop);
-            if (slot % sweep_stride != 0) continue;
+            if (slot % stride != 0) continue;
             for (samples(prop), 0..) |v, which| {
-                if (which == 1 and slot % (2 * sweep_stride) != 0) continue;
+                if (which == 1 and slot % (2 * stride) != 0) continue;
                 var src = try Source.init(gpa, text);
                 defer src.deinit();
-                const ref: zon_edit.NodeRef = .{ .ordinal = @intCast(ordinal) };
                 const span = src.nodeSpan(ref).?;
-                src.setProperty(ref, prop, v) catch |err| {
-                    if (err != error.Unmappable) {
+                src.setProperty(ref, prop, v) catch |err| switch (err) {
+                    error.Unmappable => {
+                        try testing.expect(try expectedSet(a, before, ordinal, node.*, prop, v) == null);
+                        try testing.expectEqualStrings(text, src.text());
+                        stats.unmappable += 1;
+                        continue;
+                    },
+                    error.CoupledAxis => {
+                        try testing.expect(node.state.len != 0 and (prop == .x or prop == .y));
+                        try testing.expectEqualStrings(text, src.text());
+                        stats.coupled += 1;
+                        continue;
+                    },
+                    else => {
                         if (src.message) |m| std.debug.print("{s}: set {s} on {s}: {s}\n", .{ m, @tagName(prop), node.name, @errorName(err) });
                         return err;
-                    }
-                    try testing.expect(node.instance == null and schema.property(node.*, prop) == null);
-                    try testing.expectEqualStrings(text, src.text());
-                    stats.unmappable += 1;
-                    continue;
+                    },
                 };
                 stats.sets += 1;
-                const after = try parseDoc(a, src.text());
-                var cands: std.ArrayList(schema.Node) = .empty;
-                if (withValue(node.*, prop, v)) |c| try cands.append(a, c);
-                try cands.append(a, try withOverride(a, node.*, prop, v));
-                if (std.mem.eql(u8, text, src.text())) try cands.append(a, node.*); // a null that was already the default
-                if (!try onlyNodeChanged(a, before, after, ordinal, cands.items)) {
-                    std.debug.print("set {s} on {s}:\n{s}\n", .{ @tagName(prop), node.name, src.text() });
-                    return error.TestUnexpectedResult;
-                }
-                try expectLocal(text, src.text(), span, true);
+                try verifySet(a, text, &src, before, nodes.items, ordinal, prop, v, span);
             }
             if (prop == .state) continue;
             var src = try Source.init(gpa, text);
             defer src.deinit();
-            const ref: zon_edit.NodeRef = .{ .ordinal = @intCast(ordinal) };
             const span = src.nodeSpan(ref).?;
-            src.clearProperty(ref, prop) catch |err| {
-                if (err != error.Required) {
+            src.clearProperty(ref, prop) catch |err| switch (err) {
+                error.Required => {
+                    try testing.expect(prop == .style);
+                    continue;
+                },
+                error.CoupledAxis => {
+                    try testing.expect(node.state.len != 0 and (prop == .x or prop == .y));
+                    try testing.expectEqualStrings(text, src.text());
+                    stats.coupled += 1;
+                    continue;
+                },
+                else => {
                     if (src.message) |m| std.debug.print("{s}: clear {s} on {s}\n", .{ m, @tagName(prop), node.name });
                     return err;
-                }
-                try testing.expect(prop == .style);
-                continue;
+                },
             };
             stats.clears += 1;
-            const after = try parseDoc(a, src.text());
-            // Cleared properties return to the default, in the node's own field, its bare override, or both.
-            const default = schema.property(defaultNode(node.*, prop), prop);
-            var cands: std.ArrayList(schema.Node) = .empty;
-            const base = if (default) |d| withValue(node.*, prop, d) else null;
-            const dropped = try withOverride(a, node.*, prop, null);
-            if (base) |b| try cands.append(a, b);
-            if (base) |b| try cands.append(a, try withOverride(a, b, prop, null));
-            try cands.append(a, dropped);
-            try cands.append(a, node.*);
-            if (!try onlyNodeChanged(a, before, after, ordinal, cands.items)) {
-                std.debug.print("clear {s} on {s}:\n{s}\n", .{ @tagName(prop), node.name, src.text() });
-                return error.TestUnexpectedResult;
-            }
-            try expectLocal(text, src.text(), span, false);
+            try verifyClear(a, text, &src, before, nodes.items, ordinal, prop, span);
         }
     }
 }
@@ -592,12 +1010,15 @@ test "sweep every node and property of the repository samples" {
             if (entry.kind != .file or !std.mem.endsWith(u8, entry.basename, ".ui.zon")) continue;
             const text = try dir.readFileAllocOptions(testing.io, entry.path, gpa, .limited(1 << 20), .of(u8), 0);
             defer gpa.free(text);
-            sweepFile(text, &stats) catch |err| {
+            sweepFile(text, &stats, sweep_stride) catch |err| {
                 std.debug.print("sweep failed in {s}/{s}\n", .{ name, entry.path });
                 return err;
             };
         }
     }
-    std.debug.print("zon_edit sweep: {d} files, {d} nodes, {d} sets, {d} unmappable, {d} clears\n", .{ stats.files, stats.nodes, stats.sets, stats.unmappable, stats.clears });
     try testing.expect(stats.files >= 60);
+    // The written samples are small enough to sweep in full.
+    for (extra_samples) |text| try sweepFile(text, &stats, 1);
+    std.debug.print("zon_edit sweep: {d} files, {d} nodes, {d} sets, {d} unmappable, {d} coupled, {d} clears\n", .{ stats.files, stats.nodes, stats.sets, stats.unmappable, stats.coupled, stats.clears });
+    try testing.expect(stats.coupled > 0);
 }
