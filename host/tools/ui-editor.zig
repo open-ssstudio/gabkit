@@ -4,7 +4,7 @@
 //! (zoomed, scrollable), with the selection and hover boxes over it. The outline lists the document's source nodes, the
 //! inspector their authored values and resolved box (read-only), the console the bake diagnostics.
 //!
-//!   zig build ui-editor -- [PROJECT_DIR | FILE.ui.zon] [--doc NAME]   a window (default project: tools/dataviews, which bakes from its source dir)
+//!   zig build ui-editor -- [PROJECT_DIR | FILE.ui.zon] [--doc NAME]   a window (no project: a copy of tools/dataviews in the scratch directory)
 //!   zig build ui-editor -- --shot FILE.png                            the whole editor offscreen at 1x and 2x (FILE-2x.png)
 //!   zig build ui-editor -- --check                                    scripted input with asserts and a counted-allocation run
 const std = @import("std");
@@ -38,6 +38,8 @@ const zoom_steps = [_]f32{ 0.25, 0.33, 0.5, 0.67, 0.75, 1, 1.25, 1.5, 2, 3, 4 };
 const margin: f32 = 24;
 const max_log = 300;
 const default_project = "tools/dataviews";
+/// Where the default project is copied to (under the scratch directory), so a run never edits the tracked files.
+const default_copy = "ui-editor-default";
 /// Largest canvas side, in pixels: the offscreen target must fit every GPU's texture limit.
 const max_canvas: f32 = 4096;
 
@@ -54,7 +56,8 @@ const Options = struct {
     /// bake): `--check` works on a copy of it.
     editkit: ?[]const u8 = null,
     scratch: []const u8 = "artifacts/scratch-editor",
-    /// Edit a copy of the project in this directory (it is overwritten), so a run never touches the original.
+    /// Edit a copy of the project in this directory (its previous contents are deleted first), so a run never touches the
+    /// original. Without a project the copy is implied.
     copy_to: ?[]const u8 = null,
 
     fn parse(args: []const [:0]const u8) !Options {
@@ -288,6 +291,8 @@ const Drag = struct {
     start: [2]f32,
     moved: bool = false,
     blocked: bool = false,
+    /// Why a blocked drag is blocked.
+    why: []const u8 = "",
     src: u32,
     rt: u32,
     orig: [4]f32,
@@ -384,6 +389,8 @@ const Editor = struct {
     flash_ttl: f32 = 0,
     /// Set while the editor reloads after its own write: the console does not log it again.
     quiet_reload: bool = false,
+    /// `--check` only: called between a bake that rejects a write and the write-back, to play an outside writer.
+    race_hook: ?*const fn (*Editor, []const u8) void = null,
     undo_label: [160]u8 = undefined,
     redo_label: [160]u8 = undefined,
     hex_buf: [16]u8 = undefined,
@@ -766,6 +773,8 @@ const Editor = struct {
         // A swapped runtime tree has none of the preview's writes: forget them.
         e.dropPreview();
         e.drag = null;
+        // An open value editor is bound to a row of the grid that is about to be rebuilt: close it (the rows come with the selection).
+        e.closePropEditor() catch {};
         try e.applyCanvas();
         try e.rebuildOutline();
         if (e.sel_path.items.len != 0) if (e.findPath(e.sel_path.items)) |s| {
@@ -1359,7 +1368,12 @@ const Editor = struct {
             errdefer e.a.free(name);
             const path = try std.fs.path.join(e.a, &.{ e.dir, entry.path });
             errdefer e.a.free(path);
-            try e.doc_files.put(e.a, name, path);
+            const slot = try e.doc_files.getOrPut(e.a, name);
+            if (slot.found_existing) {
+                // Two files name one document: the first walked keeps it; the key and value of this one go.
+                e.a.free(name);
+                e.a.free(path);
+            } else slot.value_ptr.* = path;
         }
     }
 
@@ -1413,6 +1427,97 @@ const Editor = struct {
         defer e.quiet_reload = false;
         const outcome = r.check();
         return e.afterReload(outcome);
+    }
+
+    // ── states ──
+
+    /// The state `sel` of the document `doc` (or the documents it extends), as the runtime resolves it.
+    fn findState(model: ui.uib.Model, doc: ?u32, sel: schema.Selection) ?schema.State {
+        var current = doc;
+        while (current) |di| {
+            const d = model.documents[di];
+            for (d.states) |group| {
+                if (!std.mem.eql(u8, group.name, sel.category)) continue;
+                for (group.states) |state| if (std.mem.eql(u8, state.name, sel.name)) return state;
+            }
+            current = d.base orelse model.nodes[d.root].component;
+        }
+        return null;
+    }
+
+    /// The path of source node `s` below its ancestor `a`, as a state patch names it: by plain names, or (`keyed`) with the
+    /// mount of a mounted child. "" when `s` is `a`. Null when it does not fit `buf`.
+    fn relPath(e: *Editor, buf: []u8, a: u32, s: u32, keyed: bool) ?[]const u8 {
+        const model = e.doc.runtime.model;
+        var end: usize = buf.len;
+        var k = s;
+        while (k != a) : (k = e.src.items[k].parent) {
+            const local = model.nodes[e.src.items[k].rec].local;
+            const mount: []const u8 = if (keyed) local.mount else "";
+            const need = local.name.len + (if (mount.len != 0) mount.len + 1 else 0) + @intFromBool(end != buf.len);
+            if (need > end) return null;
+            if (end != buf.len) {
+                end -= 1;
+                buf[end] = '/';
+            }
+            end -= local.name.len;
+            @memcpy(buf[end..][0..local.name.len], local.name);
+            if (mount.len != 0) {
+                end -= 1;
+                buf[end] = '/';
+                end -= mount.len;
+                @memcpy(buf[end..][0..mount.len], mount);
+            }
+            if (k == 0) return null;
+        }
+        return buf[end..];
+    }
+
+    /// Whether the active state of source node `s` or of an ancestor patches `prop` of `s`: the runtime shows the state's
+    /// value, so an edit written to the source would be overridden (and a drag would write the state's value over it).
+    fn statePatched(e: *Editor, s: u32, prop: schema.Property) bool {
+        const rt = &e.doc.runtime;
+        var a = s;
+        while (true) {
+            const ra = e.src.items[a].rt;
+            if (ra != none) for (rt.nodes[ra].p.state) |sel| {
+                if (e.selectionPatches(a, s, rt.nodes[ra].state_doc, sel, prop, 0)) return true;
+            };
+            if (a == 0) return false;
+            a = e.src.items[a].parent;
+        }
+    }
+
+    /// Whether state `sel` selected on source node `a` (a state of document `doc`) patches `prop` of its descendant-or-self `s`,
+    /// through its own patches or through the selections it makes on nodes between them.
+    fn selectionPatches(e: *Editor, a: u32, s: u32, doc: ?u32, sel: schema.Selection, prop: schema.Property, depth: u32) bool {
+        if (depth > 8) return false;
+        const rt = &e.doc.runtime;
+        const state = findState(rt.model, doc, sel) orelse return false;
+        var kb: [512]u8 = undefined;
+        var nb: [512]u8 = undefined;
+        const keyed = e.relPath(&kb, a, s, true) orelse return false;
+        const named = e.relPath(&nb, a, s, false) orelse return false;
+        for (state.set) |patch| {
+            if (patch.prop == .state) {
+                // A selection made on a node on the way from `a` to `s`: that node's state patches `s` in turn.
+                var k = s;
+                while (true) {
+                    var tb: [512]u8 = undefined;
+                    var tn: [512]u8 = undefined;
+                    const hit = if (e.relPath(&tb, a, k, true)) |kk| (if (e.relPath(&tn, a, k, false)) |nn| std.mem.eql(u8, patch.node, kk) or std.mem.eql(u8, patch.node, nn) else false) else false;
+                    if (hit and e.src.items[k].rt != none) {
+                        const rk = e.src.items[k].rt;
+                        for (patch.value.state) |inner| {
+                            if (e.selectionPatches(k, s, rt.nodes[rk].state_doc, inner, prop, depth + 1)) return true;
+                        }
+                    }
+                    if (k == a) break;
+                    k = e.src.items[k].parent;
+                }
+            } else if (patch.prop == prop and (std.mem.eql(u8, patch.node, keyed) or std.mem.eql(u8, patch.node, named))) return true;
+        }
+        return false;
     }
 
     // ── preview: runtime writes while an edit is live ──
@@ -1489,6 +1594,7 @@ const Editor = struct {
         var src = try zon_edit.Source.init(e.a, disk);
         defer src.deinit();
         const ref = src.findNode(segs) orelse return error.NodeNotFound;
+        for (ops) |op| if (e.statePatched(s, op.prop)) return error.StatePatched;
         for (ops) |op| {
             if (op.value) |v| try src.setProperty(ref, op.prop, v) else try src.clearProperty(ref, op.prop);
         }
@@ -1501,7 +1607,16 @@ const Editor = struct {
         e.releaseWritten();
         const outcome = try e.reloadNow();
         if (outcome == .failed) {
-            try edit.writeAtomic(e.a, e.io, path, disk, &e.mtime_floor);
+            if (e.race_hook) |hook| hook(e, path);
+            // Only the text this edit wrote is taken back: a file somebody else replaced meanwhile stays as it is.
+            if (!e.fileHolds(path, src.text())) return error.ChangedOnDisk;
+            edit.writeAtomic(e.a, e.io, path, disk, &e.mtime_floor) catch |err| {
+                // The rejected text stays in the file; Undo puts the old text back.
+                e.logf("cannot take back the rejected edit of {s}: {s}", .{ std.fs.path.basename(path), @errorName(err) });
+                try e.history.push(path, e.doc_name, node_path, label, disk, src.text());
+                e.syncEditMenu();
+                return error.WriteBackFailed;
+            };
             try e.remember(path, disk);
             _ = try e.reloadNow();
             return error.BakeRejected;
@@ -1511,6 +1626,13 @@ const Editor = struct {
         e.syncEditMenu();
         e.say("saved {s}", .{std.fs.path.basename(path)});
         return true;
+    }
+
+    /// Whether file `path` reads as exactly `text` now.
+    fn fileHolds(e: *Editor, path: []const u8, text: []const u8) bool {
+        const now = edit.readFile(e.a, e.io, path) catch return false;
+        defer e.a.free(now);
+        return std.mem.eql(u8, now, text);
     }
 
     fn syncEditMenu(e: *Editor) void {
@@ -1553,10 +1675,23 @@ const Editor = struct {
         try e.remember(path, to);
         const outcome = try e.reloadNow();
         if (outcome == .failed) {
-            try edit.writeAtomic(a, e.io, path, from, &e.mtime_floor);
+            const verb = if (undo) "undo" else "redo";
+            if (e.race_hook) |hook| hook(e, path);
+            if (!e.fileHolds(path, to)) {
+                e.say("cannot {s} {s}: the bake rejects the file, and {s} changed on disk meanwhile (left as found)", .{ verb, label, std.fs.path.basename(path) });
+                return;
+            }
+            edit.writeAtomic(a, e.io, path, from, &e.mtime_floor) catch |err| {
+                // The file holds the rejected text: the step counts as taken, so the opposite step restores the other one.
+                if (undo) e.history.applied -= 1 else e.history.applied += 1;
+                e.syncEditMenu();
+                e.logf("cannot take back the rejected {s} of {s}: {s}", .{ verb, label, @errorName(err) });
+                e.say("cannot {s} {s}: the bake rejects the file, which still holds the rejected text ({s} puts it back)", .{ verb, label, if (undo) "redo" else "undo" });
+                return;
+            };
             try e.remember(path, from);
             _ = try e.reloadNow();
-            e.say("cannot {s} {s}: the bake rejects the file", .{ if (undo) "undo" else "redo", label });
+            e.say("cannot {s} {s}: the bake rejects the file", .{ verb, label });
             return;
         }
         if (undo) e.history.applied -= 1 else e.history.applied += 1;
@@ -1634,6 +1769,7 @@ const Editor = struct {
             .color => return if (edit.parseHex(text)) |c| .{ .color = c } else null,
             .int, .float, .vec2 => {
                 const n = std.fmt.parseFloat(f32, std.mem.trim(u8, text, " ")) catch return null;
+                if (!std.math.isFinite(n)) return null;
                 const clamped = std.math.clamp(n, p.min, p.max);
                 return switch (p.value) {
                     .int => .{ .int = @intFromFloat(@round(clamped)) },
@@ -1723,11 +1859,17 @@ const Editor = struct {
         _ = e.prop_input.key(.select_all, .{});
     }
 
-    fn endPropEdit(e: *Editor, commit_it: bool) !void {
-        const ed = e.editing orelse return;
+    /// Hides the value editor; its row binding goes.
+    fn closePropEditor(e: *Editor) !void {
+        if (e.editing == null) return;
         e.editing = null;
         try e.screen.node(e.ids.prop_edit).set(.visible, false);
         try e.controls.blur();
+    }
+
+    fn endPropEdit(e: *Editor, commit_it: bool) !void {
+        const ed = e.editing orelse return;
+        try e.closePropEditor();
         if (!commit_it) {
             e.endPreview(true);
             return e.rebuildProps();
@@ -1766,8 +1908,10 @@ const Editor = struct {
         if (si.rt == none) return c;
         const rt = &e.doc.runtime;
         const n = &rt.nodes[si.rt];
-        c.w = n.p.size.w == .px;
-        c.h = n.p.size.h == .px;
+        // A stretched node is sized by its parent's edges, not by its px size.
+        const stretched = n.p.anchor == .stretch;
+        c.w = !stretched and n.p.size.w == .px;
+        c.h = !stretched and n.p.size.h == .px;
         const parent = n.parent orelse {
             c.why = "the root fills the canvas";
             return c;
@@ -1846,10 +1990,27 @@ const Editor = struct {
             .orig = orig,
             .cur = orig,
             .pivot = np.pivot,
-            .blocked = !g.resize and !e.caps.move,
+            .blocked = false,
         };
+        const d = &e.drag.?;
+        if (!g.resize and !e.caps.move) {
+            d.blocked = true;
+            d.why = e.caps.why;
+        } else if (e.dragPatched(s, g)) {
+            d.blocked = true;
+            d.why = "its active state patches it";
+        }
         e.cursor_kind = e.cursorFor(g);
         return true;
+    }
+
+    /// Whether the active state of the node patches a property this grab would write.
+    fn dragPatched(e: *Editor, s: u32, g: Grab) bool {
+        if (!g.resize) return e.statePatched(s, .x) or e.statePatched(s, .y);
+        const free = e.caps.move;
+        if (g.dir[0] != 0 and (e.statePatched(s, .w) or (free and e.statePatched(s, .x)))) return true;
+        if (g.dir[1] != 0 and (e.statePatched(s, .h) or (free and e.statePatched(s, .y)))) return true;
+        return false;
     }
 
     fn dragMove(e: *Editor, x: f32, y: f32) !void {
@@ -1861,7 +2022,7 @@ const Editor = struct {
             if (@abs(ex) < drag_slop and @abs(ey) < drag_slop) return;
             d.moved = true;
             if (d.blocked) {
-                e.say("cannot move {s}: {s}", .{ pathLabel(e.src.items[d.src].path), e.caps.why });
+                e.say("cannot {s} {s}: {s}", .{ if (d.grab.resize) "resize" else "move", pathLabel(e.src.items[d.src].path), d.why });
                 return;
             }
         }
@@ -1890,8 +2051,9 @@ const Editor = struct {
                 cur[3] = @max(1, d.orig[3] - dy);
                 cur[1] = d.orig[1] + (1 - d.pivot[1]) * (d.orig[3] - cur[3]);
             }
-            cur[0] = @round(cur[0]);
-            cur[1] = @round(cur[1]);
+            // Only the axes being resized are rounded: the other keeps its authored value.
+            if (dir[0] != 0) cur[0] = @round(cur[0]);
+            if (dir[1] != 0) cur[1] = @round(cur[1]);
             // A node a row or column places keeps its offsets.
             if (!e.caps.move) {
                 cur[0] = d.orig[0];
@@ -2237,6 +2399,8 @@ const Editor = struct {
         try e.open_field.step(dt);
         try e.prop_input.step(dt);
         if (e.flash_ttl > 0) e.flash_ttl -= dt;
+        // The tree carries every property written through its public path across a reload: an uncommitted preview must not.
+        e.releaseWritten();
         if (e.reload) |*r| _ = try e.afterReload(r.update(dt));
         if (e.stage_shown != e.doc_live) {
             e.stage_shown = e.doc_live;
@@ -2252,6 +2416,7 @@ const Editor = struct {
 
     /// Looks at the project's files now.
     fn checkReload(e: *Editor) !void {
+        e.releaseWritten();
         if (e.reload) |*r| _ = try e.afterReload(r.check());
     }
 
@@ -2514,9 +2679,10 @@ fn runShot(init: std.process.Init, o: Options, path: []const u8) !void {
         // The shot edits a copy of the project: it shows a value just saved.
         const copy = try std.fs.path.join(init.gpa, &.{ o.scratch, "ui-editor-shot" });
         defer init.gpa.free(copy);
-        try copyTree(init.gpa, init.io, o.startProject(), copy);
+        const project = try copyProject(init.gpa, init.io, o.startProject(), copy);
+        defer init.gpa.free(project);
         var so = o;
-        so.project = copy;
+        so.project = project;
         const ed = try Editor.create(init.gpa, init.io, .mouse, so);
         defer ed.destroy();
         ed.setView(pixels, scale[0]);
@@ -2557,9 +2723,56 @@ fn runShot(init: std.process.Init, o: Options, path: []const u8) !void {
 
 const editkit_source = "tools/editkit";
 
-/// Copies the files of directory `from` into `to` (created; files are overwritten).
+/// Whether `inner` is `outer` or lies below it (canonical absolute paths).
+fn withinPath(outer: []const u8, inner: []const u8) bool {
+    if (std.mem.eql(u8, outer, inner)) return true;
+    if (!std.mem.startsWith(u8, inner, outer)) return false;
+    return std.mem.endsWith(u8, outer, "/") or inner[outer.len] == '/';
+}
+
+/// The canonical absolute path `path` names, also when it does not exist yet: its deepest existing ancestor is resolved and
+/// the rest appended. Nothing is created.
+fn canonicalPath(a: Allocator, io: std.Io, path: []const u8) ![]u8 {
+    const cwd = std.Io.Dir.cwd();
+    var prefix: []const u8 = path;
+    // `prefix` is a leading part of `path`, or (`whole`) the working directory standing for an empty one.
+    var whole = false;
+    while (true) {
+        if (cwd.realPathFileAlloc(io, prefix, a)) |real| {
+            defer a.free(real);
+            const rest = if (whole) path else path[prefix.len..];
+            return std.fs.path.join(a, &.{ real, std.mem.trimStart(u8, rest, "/") });
+        } else |err| switch (err) {
+            error.FileNotFound => {
+                if (whole) return err;
+                if (std.fs.path.dirname(prefix)) |parent| {
+                    prefix = parent;
+                } else {
+                    prefix = ".";
+                    whole = true;
+                }
+            },
+            else => |e| return e,
+        }
+    }
+}
+
+/// Copies the files of directory `from` into `to`. The destination is deleted first, so it ends up equal to the source; it
+/// is refused when it is the source, lies inside it, contains it (compared by real path), or is a symlink.
 fn copyTree(a: Allocator, io: std.Io, from: []const u8, to: []const u8) !void {
     const cwd = std.Io.Dir.cwd();
+    const src_real = try cwd.realPathFileAlloc(io, from, a);
+    defer a.free(src_real);
+    const dst_real = try canonicalPath(a, io, to);
+    defer a.free(dst_real);
+    if (withinPath(src_real, dst_real) or withinPath(dst_real, src_real)) return error.CopyOverlapsSource;
+    if (cwd.statFile(io, to, .{ .follow_symlinks = false })) |st| {
+        if (st.kind == .sym_link) return error.CopyDestinationIsLink;
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => |e| return e,
+    }
+    try cwd.deleteTree(io, to);
     try cwd.createDirPath(io, to);
     var src = try cwd.openDir(io, from, .{ .iterate = true });
     defer src.close(io);
@@ -2574,6 +2787,17 @@ fn copyTree(a: Allocator, io: std.Io, from: []const u8, to: []const u8) !void {
         if (std.fs.path.dirname(dest)) |dir| try cwd.createDirPath(io, dir);
         try cwd.writeFile(io, .{ .sub_path = dest, .data = bytes });
     }
+}
+
+/// Copies the project `from` (a directory, or a `.ui.zon` file: its directory) to `to`, and returns what to open there: `to`,
+/// or the same-named document inside it for a file. The caller frees it.
+fn copyProject(a: Allocator, io: std.Io, from: []const u8, to: []const u8) ![]u8 {
+    if (!std.mem.endsWith(u8, from, ".ui.zon")) {
+        try copyTree(a, io, from, to);
+        return a.dupe(u8, to);
+    }
+    try copyTree(a, io, std.fs.path.dirname(from) orelse ".", to);
+    return std.fs.path.join(a, &.{ to, std.fs.path.basename(from) });
 }
 
 const Check = struct {
@@ -3218,6 +3442,240 @@ const Check = struct {
         }
     }
 
+    /// Review fixes on the inspector: a preview is never carried across a reload, state-patched values are refused, a
+    /// non-finite number is not a value, one-axis resizes leave the other axis alone, stretched nodes have no handles, and a
+    /// file replaced during a rejected write is left alone.
+    fn inspectMore(c: *Check, project: []const u8) !void {
+        const ed = c.ed;
+        const a = c.a;
+        const file = try std.fs.path.join(a, &.{ project, "Panel.ui.zon" });
+        defer a.free(file);
+        try ed.openDoc("Panel");
+        try ed.setZoom(1);
+
+        // A preview that is live when the file changes from outside is not carried into the new tree, nor written later.
+        _ = try ed.selectPath("Box");
+        try c.frame(0.1);
+        const x0 = (try c.nodeRect("Box")).x;
+        try ed.previewSet(ed.src.items[ed.sel.?].rt, .x, .{ .number = 4321 });
+        // (A change the bake sees: a comment alone leaves the tree, and the preview, in place.)
+        try c.rewrite(file, ".w = 200, .h = 24", ".w = 201, .h = 24");
+        try c.checkReloadNow();
+        c.near(x0, (try c.nodeRect("Box")).x, "an uncommitted preview is not carried across a reload");
+        try c.gridType("Y", "Num1", "77");
+        {
+            const now = try c.fileNow(file);
+            defer a.free(now);
+            c.expect(std.mem.indexOf(u8, now, "4321") == null, "the previewed value is not written by the next commit", .{});
+            c.near(x0, (try c.nodeRect("Box")).x, "Box x is what the file says after the next commit");
+        }
+
+        // A non-finite number is not a value: nothing is written.
+        const before_nan = try c.fileNow(file);
+        defer a.free(before_nan);
+        for ([_][]const u8{ "nan", "inf", "-inf" }) |bad| {
+            try c.gridType("X", "Num1", bad);
+            const now = try c.fileNow(file);
+            defer a.free(now);
+            c.expect(std.mem.eql(u8, now, before_nan) and ed.editing == null, "\"{s}\" is not written", .{bad});
+        }
+        c.expect(ed.flash_ttl > 0 and std.mem.indexOf(u8, ed.flash[0..ed.flash_len], "not a valid value") != null, "the status bar says the value is not valid", .{});
+
+        // A value the active state patches is refused (the grid and the canvas), the rest of the node is not.
+        const stated_file = try std.fs.path.join(a, &.{ project, "Stated.ui.zon" });
+        defer a.free(stated_file);
+        try ed.openDoc("Stated");
+        _ = try ed.selectPath("Pad");
+        try c.frame(0.1);
+        const stated_text = try c.fileNow(stated_file);
+        defer a.free(stated_text);
+        const steps = ed.history.list.items.len;
+        c.near(150, (try c.nodeRect("Pad")).x, "the state patches Pad x");
+        try c.gridType("X", "Num1", "55");
+        {
+            const now = try c.fileNow(stated_file);
+            defer a.free(now);
+            c.expect(std.mem.eql(u8, now, stated_text) and ed.history.list.items.len == steps, "an edit of a state-patched value writes nothing", .{});
+        }
+        c.expect(c.logHas("active state patches it"), "the console explains the refusal", .{});
+        c.near(150, (try c.nodeRect("Pad")).x, "the refused edit is undone on the canvas");
+        try c.dragBy(try c.centreEditor("Pad"), 20, 10, false);
+        {
+            const now = try c.fileNow(stated_file);
+            defer a.free(now);
+            c.expect(std.mem.eql(u8, now, stated_text) and ed.history.list.items.len == steps, "a drag of a state-patched node writes nothing", .{});
+        }
+        c.expect(c.logHas("cannot move Pad: its active state patches it"), "the console says why the drag is refused", .{});
+        c.near(150, (try c.nodeRect("Pad")).x, "the node stays where the state puts it");
+        try c.gridType("Y", "Num1", "12");
+        c.expect(ed.history.list.items.len == steps + 1, "a value the state does not patch is still edited", .{});
+
+        // One axis of a resize leaves the other alone: Frac's y keeps its fraction.
+        _ = try ed.selectPath("Frac");
+        try c.frame(0.1);
+        const fr = try c.nodeRect("Frac");
+        c.expect(ed.handle_on[3] and ed.handle_on[4], "a px-sized node has side handles", .{});
+        try c.dragBy(try ed.docToEditor(fr.x + fr.w, fr.y + fr.h / 2), 20, 0, false);
+        {
+            const rt = &ed.doc.runtime;
+            const p = rt.nodes[rt.slot(rt.find("Frac").?).?].p;
+            c.nearf(60, p.size.w.px, "Frac width after the east resize");
+            c.nearf(20.25, p.offset[1], "Frac y keeps its fraction");
+        }
+        // A stretched node is sized by its parent: no handles.
+        _ = try ed.selectPath("Wide");
+        try c.frame(0.1);
+        c.expect(!ed.caps.w and !ed.caps.h, "a stretched node has no resize handles", .{});
+        for (ed.handle_on) |on| c.expect(!on, "no handle shows on a stretched node", .{});
+        try ed.openDoc("Panel");
+
+        // A file somebody else replaced while the bake rejected a write is not overwritten by the write-back.
+        _ = try ed.selectPath("Box");
+        try c.frame(0.1);
+        const settled = try c.fileNow(file);
+        defer a.free(settled);
+        const raced = try std.mem.concat(a, u8, &.{ settled, "// raced\n" });
+        defer a.free(raced);
+        race_payload = raced;
+        ed.race_hook = raceWrite;
+        defer ed.race_hook = null;
+        const steps_now = ed.history.list.items.len;
+        try c.gridType("Texture", "Text", "nope.png");
+        {
+            const now = try c.fileNow(file);
+            defer a.free(now);
+            c.expect(std.mem.eql(u8, now, raced) and ed.history.list.items.len == steps_now, "the outside text stays in the file", .{});
+        }
+        c.expect(c.logHas("changed on disk meanwhile"), "the console reports the outside change", .{});
+        ed.race_hook = null;
+        try c.checkReloadNow();
+        c.expect(ed.doc_live, "the editor takes the outside text up", .{});
+    }
+
+    /// `writeAtomic`: a random temporary name (a file with the old fixed name is never touched), the mode stays, a symlinked
+    /// document is written through, nothing is left behind.
+    fn atomicChecks(c: *Check) !void {
+        const cwd = std.Io.Dir.cwd();
+        const a = c.a;
+        const dir = try std.fs.path.join(a, &.{ c.root, "atomic" });
+        defer a.free(dir);
+        try cwd.deleteTree(c.io, dir);
+        try cwd.createDirPath(c.io, dir);
+        const doc = try std.fs.path.join(a, &.{ dir, "X.ui.zon" });
+        defer a.free(doc);
+        const tmp = try std.fs.path.join(a, &.{ dir, "X.ui.zon.tmp" });
+        defer a.free(tmp);
+        const target = try std.fs.path.join(a, &.{ dir, "T.ui.zon" });
+        defer a.free(target);
+        const link = try std.fs.path.join(a, &.{ dir, "L.ui.zon" });
+        defer a.free(link);
+        const fresh = try std.fs.path.join(a, &.{ dir, "N.ui.zon" });
+        defer a.free(fresh);
+        try cwd.writeFile(c.io, .{ .sub_path = doc, .data = "old" });
+        try cwd.setFilePermissions(c.io, doc, std.Io.File.Permissions.fromMode(0o640), .{});
+        try cwd.writeFile(c.io, .{ .sub_path = tmp, .data = "keep" });
+        try cwd.writeFile(c.io, .{ .sub_path = target, .data = "t-old" });
+        try cwd.symLink(c.io, "T.ui.zon", link, .{});
+        var floor: i96 = 0;
+        try edit.writeAtomic(a, c.io, doc, "new", &floor);
+        try edit.writeAtomic(a, c.io, link, "linked", &floor);
+        try edit.writeAtomic(a, c.io, fresh, "made", &floor);
+        const doc_text = try c.fileNow(doc);
+        defer a.free(doc_text);
+        const tmp_text = try c.fileNow(tmp);
+        defer a.free(tmp_text);
+        const target_text = try c.fileNow(target);
+        defer a.free(target_text);
+        c.expect(std.mem.eql(u8, doc_text, "new"), "the atomic write lands (\"{s}\")", .{doc_text});
+        c.expect(std.mem.eql(u8, tmp_text, "keep"), "a file named X.ui.zon.tmp is never touched", .{});
+        const st = try cwd.statFile(c.io, doc, .{});
+        c.expect(st.permissions.toMode() & 0o777 == 0o640, "the mode stays ({o})", .{st.permissions.toMode() & 0o777});
+        const lst = try cwd.statFile(c.io, link, .{ .follow_symlinks = false });
+        c.expect(lst.kind == .sym_link and std.mem.eql(u8, target_text, "linked"), "a symlinked document is written through and stays a link", .{});
+        var names: usize = 0;
+        var d = try cwd.openDir(c.io, dir, .{ .iterate = true });
+        defer d.close(c.io);
+        var it = d.iterate();
+        while (try it.next(c.io)) |_| names += 1;
+        c.expect(names == 5, "no temporary file is left behind ({d} entries)", .{names});
+        const gone = try std.fs.path.join(a, &.{ dir, "none", "Z.ui.zon" });
+        defer a.free(gone);
+        c.expect(if (edit.writeAtomic(a, c.io, gone, "x", &floor)) |_| false else |_| true, "a write that cannot land fails", .{});
+    }
+
+    /// `copyTree` and `copyProject`: the destination is replaced, a `.ui.zon` file means its directory, overlaps are refused.
+    fn copyChecks(c: *Check) !void {
+        const cwd = std.Io.Dir.cwd();
+        const a = c.a;
+        const base = try std.fs.path.join(a, &.{ c.root, "copy" });
+        defer a.free(base);
+        try cwd.deleteTree(c.io, base);
+        const src = try std.fs.path.join(a, &.{ base, "src" });
+        defer a.free(src);
+        const sub = try std.fs.path.join(a, &.{ src, "sub" });
+        defer a.free(sub);
+        try cwd.createDirPath(c.io, sub);
+        const doc = try std.fs.path.join(a, &.{ src, "A.ui.zon" });
+        defer a.free(doc);
+        const deep = try std.fs.path.join(a, &.{ sub, "B.ui.zon" });
+        defer a.free(deep);
+        try cwd.writeFile(c.io, .{ .sub_path = doc, .data = "a" });
+        try cwd.writeFile(c.io, .{ .sub_path = deep, .data = "b" });
+        // A stale destination is replaced, not merged.
+        const dst = try std.fs.path.join(a, &.{ base, "dst" });
+        defer a.free(dst);
+        const stale = try std.fs.path.join(a, &.{ dst, "stale.txt" });
+        defer a.free(stale);
+        try cwd.createDirPath(c.io, dst);
+        try cwd.writeFile(c.io, .{ .sub_path = stale, .data = "old" });
+        const opened = try copyProject(a, c.io, src, dst);
+        defer a.free(opened);
+        c.expect(std.mem.eql(u8, opened, dst) and (try c.existsIn(dst, "sub/B.ui.zon")), "a directory project is copied whole", .{});
+        c.expect(!(try c.exists(stale)), "the destination's old files are deleted", .{});
+        // A file project copies its directory and opens that document.
+        const dst2 = try std.fs.path.join(a, &.{ base, "dst2" });
+        defer a.free(dst2);
+        const opened2 = try copyProject(a, c.io, doc, dst2);
+        defer a.free(opened2);
+        const want2 = try std.fs.path.join(a, &.{ dst2, "A.ui.zon" });
+        defer a.free(want2);
+        c.expect(std.mem.eql(u8, opened2, want2) and (try c.exists(opened2)) and (try c.existsIn(dst2, "sub/B.ui.zon")), "a .ui.zon project copies its directory and picks the document ({s})", .{opened2});
+        // Overlaps are refused and change nothing.
+        const inner = try std.fs.path.join(a, &.{ src, "inner" });
+        defer a.free(inner);
+        const refused = [_]struct { []const u8, []const u8, []const u8 }{ .{ src, src, "onto itself" }, .{ src, inner, "into itself" }, .{ src, base, "over a directory that holds it" } };
+        for (refused) |r| {
+            const failed = if (copyTree(a, c.io, r[0], r[1])) |_| false else |err| err == error.CopyOverlapsSource;
+            c.expect(failed, "a copy {s} is refused", .{r[2]});
+        }
+        c.expect((try c.exists(doc)) and (try c.exists(deep)) and !(try c.exists(inner)), "a refused copy leaves everything as it was", .{});
+    }
+
+    fn exists(c: *Check, path: []const u8) !bool {
+        std.Io.Dir.cwd().access(c.io, path, .{}) catch return false;
+        return true;
+    }
+
+    fn existsIn(c: *Check, dir: []const u8, rel: []const u8) !bool {
+        const path = try std.fs.path.join(c.a, &.{ dir, rel });
+        defer c.a.free(path);
+        return c.exists(path);
+    }
+
+    /// `History.push` frees what it duplicated when a later allocation fails.
+    fn historyOomCheck(c: *Check) void {
+        var leaks: usize = 0;
+        for (0..10) |fail| {
+            var dbg: std.heap.DebugAllocator(.{}) = .init;
+            var failing = std.testing.FailingAllocator.init(dbg.allocator(), .{ .fail_index = fail });
+            var h: edit.History = .{ .a = failing.allocator() };
+            h.push("path", "doc", "node", "label", "before", "after") catch {};
+            h.deinit();
+            if (dbg.deinit() != .ok) leaks += 1;
+        }
+        c.expect(leaks == 0, "History.push leaks on {d} of 10 allocation failures", .{leaks});
+    }
+
     /// Drag-move previews and scrub previews: counted in `measured_*`, the commits around them are not.
     fn measure(c: *Check, part: enum { begin, end }) void {
         const counter = c.counter orelse return;
@@ -3342,6 +3800,24 @@ const sample_mover =
     \\  .states = .{ .none = .{ .a = .{ .{ "", .y, 5 } } } } }
     ;
 
+/// A component with a stateful root: its active state patches the x of Pad, and a fractional offset and a stretched node
+/// stand for the canvas drag's rounding and handles.
+const sample_stated =
+    \\.{ .kind = .component, .name = "Stated", .root = .{ .name = "Root", .state = .{ .none = "on" }, .children = .{
+    \\    .{ .name = "Wide", .anchor = .stretch, .size = .{ .w = 20, .h = 20 } },
+    \\    .{ .name = "Pad", .size = .{ .w = 40, .h = 40 }, .offset = .{ 10, 10 }, .sprite = .{ .tex = "white.png", .tint = "#7CE0A3" } },
+    \\    .{ .name = "Frac", .size = .{ .w = 40, .h = 40 }, .offset = .{ 300, 20.25 }, .sprite = .{ .tex = "white.png", .tint = "#E8A33D" } },
+    \\} },
+    \\  .states = .{ .none = .{ .on = .{ .{ "Pad", .x, 150 } } } } }
+    ;
+
+var race_payload: []const u8 = "";
+
+/// Plays an outside writer: replaces the file with `race_payload`.
+fn raceWrite(e: *Editor, path: []const u8) void {
+    std.Io.Dir.cwd().writeFile(e.io, .{ .sub_path = path, .data = race_payload }) catch {};
+}
+
 /// The inspector's editing on the sample project: grid edits, drags, undo, refusals, and the allocation count of the previews.
 fn inspectCheck(init: std.process.Init, root: []const u8, check: *Check) !void {
     const io = init.io;
@@ -3355,6 +3831,9 @@ fn inspectCheck(init: std.process.Init, root: []const u8, check: *Check) !void {
     const mover = try std.fs.path.join(init.gpa, &.{ dir, "Mover.ui.zon" });
     defer init.gpa.free(mover);
     try cwd.writeFile(io, .{ .sub_path = mover, .data = sample_mover });
+    const stated = try std.fs.path.join(init.gpa, &.{ dir, "Stated.ui.zon" });
+    defer init.gpa.free(stated);
+    try cwd.writeFile(io, .{ .sub_path = stated, .data = sample_stated });
     const white_to = try std.fs.path.join(init.gpa, &.{ dir, "white.png" });
     defer init.gpa.free(white_to);
     try cwd.writeFile(io, .{ .sub_path = white_to, .data = white_png });
@@ -3365,6 +3844,11 @@ fn inspectCheck(init: std.process.Init, root: []const u8, check: *Check) !void {
     var ic: Check = .{ .a = init.gpa, .io = io, .ed = ed, .root = root, .counter = &counter };
     try ed.step(0.1);
     ic.inspect(dir) catch |err| {
+        std.debug.print("ui-editor check: inspector script error {s}\n", .{@errorName(err)});
+        for (ed.log.items) |l| std.debug.print("  console: {s}\n", .{l});
+        return err;
+    };
+    ic.inspectMore(dir) catch |err| {
         std.debug.print("ui-editor check: inspector script error {s}\n", .{@errorName(err)});
         for (ed.log.items) |l| std.debug.print("  console: {s}\n", .{l});
         return err;
@@ -3431,6 +3915,9 @@ fn runCheck(init: std.process.Init, o: Options) !void {
         check.failed += bc.failed;
     }
     try inspectCheck(init, root, &check);
+    try check.atomicChecks();
+    try check.copyChecks();
+    check.historyOomCheck();
     // Warm-up rounds, then one counted: pointer moves, wheel, zoom, reload polls and frames allocate nothing.
     for (0..4) |_| try check.churn();
     ed.controls.clearEvents();
@@ -3653,9 +4140,11 @@ pub fn main(init: std.process.Init) !void {
     if (opts.shot) |path| return runShot(init, opts, path);
     window_io = init.io;
     window_opts = opts;
-    if (opts.copy_to) |dst| {
-        try copyTree(init.gpa, init.io, opts.startProject(), dst);
-        window_opts.project = dst;
+    // Without a project the tracked sample is edited through a copy, so a stray drag never rewrites repository files.
+    const implied = if (opts.project == null and opts.copy_to == null) try std.fs.path.join(arena, &.{ opts.scratch, default_copy }) else null;
+    if (opts.copy_to orelse implied) |dst| {
+        window_opts.project = try copyProject(arena, init.io, opts.startProject(), dst);
+        std.debug.print("ui-editor: editing a copy of {s} in {s}\n", .{ opts.startProject(), dst });
     }
     const argv = try arena.allocSentinel([*c]u8, args.len, null);
     for (args, argv) |arg, *ptr| ptr.* = @constCast(arg.ptr);

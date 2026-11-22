@@ -13,22 +13,36 @@ pub fn readFile(a: Allocator, io: Io, path: []const u8) ![]u8 {
     return Io.Dir.cwd().readFileAlloc(io, path, a, .limited(16 << 20));
 }
 
-/// Writes `bytes` to a temporary file in the directory of `path`, then renames it over `path`. The modification time is
-/// set past `floor` (and `floor` moves up to it), so two writes within one file-system clock tick still differ for a poller
-/// that compares times.
+/// Writes `bytes` to a uniquely named temporary file next to the document, then renames it over the document (std's atomic
+/// file: a random name, removed again on every error path, so a file the user keeps beside the document is never touched). The
+/// original's permissions are kept. A symlinked document is written through: the link stays and its target gets the text. The
+/// modification time is set past `floor` (and `floor` moves up to it), so two writes within one file-system clock tick still
+/// differ for a poller that compares times.
 pub fn writeAtomic(a: Allocator, io: Io, path: []const u8, bytes: []const u8, floor: *i96) !void {
     const cwd = Io.Dir.cwd();
-    const tmp = try std.fmt.allocPrint(a, "{s}.tmp", .{path});
-    defer a.free(tmp);
-    try cwd.writeFile(io, .{ .sub_path = tmp, .data = bytes });
-    errdefer cwd.deleteFile(io, tmp) catch {};
-    const file = try cwd.openFile(io, tmp, .{ .mode = .write_only });
-    defer file.close(io);
+    const real: ?[:0]u8 = cwd.realPathFileAlloc(io, path, a) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => |e| return e,
+    };
+    defer if (real) |r| a.free(r);
+    const target: []const u8 = real orelse path;
+    var dir = try cwd.openDir(io, std.fs.path.dirname(target) orelse ".", .{});
+    defer dir.close(io);
+    const base = std.fs.path.basename(target);
+    const kept: ?Io.File.Permissions = if (dir.statFile(io, base, .{})) |st| st.permissions else |err| switch (err) {
+        error.FileNotFound => null,
+        else => |e| return e,
+    };
+    var af = try dir.createFileAtomic(io, base, .{ .permissions = kept orelse .default_file, .replace = true });
+    defer af.deinit(io);
+    try af.file.writeStreamingAll(io, bytes);
+    // The creation mode is cut by the umask; an existing document keeps exactly its own mode (a new one gets the umask's).
+    if (kept) |perms| try af.file.setPermissions(io, perms);
     const now = Io.Timestamp.now(io, .real).nanoseconds;
     const at = @max(now, floor.* + 2_000_000);
     floor.* = at;
-    try file.setTimestamps(io, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = at } } });
-    try cwd.rename(tmp, cwd, path, io);
+    try af.file.setTimestamps(io, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = at } } });
+    try af.replace(io);
 }
 
 /// One undoable edit: the file's text before and after, and where it was made.
@@ -70,15 +84,19 @@ pub const History = struct {
 
     /// Records a new edit; a redo branch is cut off, the oldest step goes past `max_history`.
     pub fn push(h: *History, path: []const u8, doc: []const u8, node: []const u8, label: []const u8, before: []const u8, after: []const u8) !void {
-        const en: Entry = .{
-            .path = try h.a.dupe(u8, path),
-            .doc = try h.a.dupe(u8, doc),
-            .node = try h.a.dupe(u8, node),
-            .label = try h.a.dupe(u8, label),
-            .before = try h.a.dupe(u8, before),
-            .after = try h.a.dupe(u8, after),
-        };
-        errdefer en.deinit(h.a);
+        const path_d = try h.a.dupe(u8, path);
+        errdefer h.a.free(path_d);
+        const doc_d = try h.a.dupe(u8, doc);
+        errdefer h.a.free(doc_d);
+        const node_d = try h.a.dupe(u8, node);
+        errdefer h.a.free(node_d);
+        const label_d = try h.a.dupe(u8, label);
+        errdefer h.a.free(label_d);
+        const before_d = try h.a.dupe(u8, before);
+        errdefer h.a.free(before_d);
+        const after_d = try h.a.dupe(u8, after);
+        errdefer h.a.free(after_d);
+        const en: Entry = .{ .path = path_d, .doc = doc_d, .node = node_d, .label = label_d, .before = before_d, .after = after_d };
         while (h.list.items.len > h.applied) h.list.pop().?.deinit(h.a);
         try h.list.append(h.a, en);
         if (h.list.items.len > max_history) h.list.orderedRemove(0).deinit(h.a);
@@ -151,6 +169,7 @@ pub fn explain(err: anyerror) []const u8 {
     return switch (err) {
         error.Unmappable => "this node has no source field for it",
         error.CoupledAxis => "a state of this document patches the other offset axis",
+        error.StatePatched => "the node's active state patches it",
         error.InvalidValue => "the value is not valid for it",
         error.Required => "the source requires it",
         error.NodeNotFound => "the node was not found in the file (changed on disk?)",
@@ -158,6 +177,8 @@ pub fn explain(err: anyerror) []const u8 {
         error.ParseZon => "the edit would leave a file that does not parse",
         error.BakeRejected => "the bake rejects the new value",
         error.NoDocumentFile => "no file holds this document",
+        error.ChangedOnDisk => "the bake rejects the value, and the file changed on disk meanwhile: left as found",
+        error.WriteBackFailed => "the bake rejects the value and the old text could not be written back: the file still holds the rejected text (Undo puts it back)",
         else => @errorName(err),
     };
 }
