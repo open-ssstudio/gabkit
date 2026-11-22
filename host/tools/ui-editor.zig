@@ -16,13 +16,16 @@ const ui = host.ui;
 const schema = ui.schema;
 const zon_edit = ui.zon_edit;
 const edit = @import("ui-editor-edit.zig");
+const ea = @import("ui-editor-assets.zig");
+const gk_loc = @import("gk_loc");
 
+const Bridge = ui.LocBridge(gk_loc.Catalog);
 const Id = ui.host.Id;
 const Allocator = std.mem.Allocator;
 const blob = @embedFile("ui-editor.uib");
 const white_png = @embedFile("white.png");
 const icons_png = @embedFile("icons.png");
-const usage = "usage: zig build ui-editor -- [PROJECT_DIR | FILE.ui.zon] [--doc NAME] [--palette FILE.json] [--shot FILE.png] [--check] [--editkit=DIR] [--copy-to DIR] [--scratch DIR]\n";
+const usage = "usage: zig build ui-editor -- [PROJECT_DIR | FILE.ui.zon] [--doc NAME] [--palette FILE.json] [--loc DIR] [--font-map FILE.zon] [--shot FILE.png [--shot-node PATH] [--shot-pick texture|palette|key] [--shot-lang CODE|pseudo|length|keys]] [--check] [--editkit=DIR] [--copy-to DIR] [--scratch DIR]\n";
 const text_size: f32 = 13;
 const wheel_step: f32 = 48;
 const bg: ui.draw.Color = .{ .r = 22, .g = 23, .b = 27, .a = 255 };
@@ -50,7 +53,15 @@ const Options = struct {
     doc: ?[]const u8 = null,
     /// A palette JSON for projects whose tints are tokens (`ui-bake --palette`).
     palette: ?[]const u8 = null,
+    /// The loc source or baked catalog directory (default `<project>/loc`) and the font map (default `<project>/fonts.zon`).
+    loc: ?[]const u8 = null,
+    font_map: ?[]const u8 = null,
     shot: ?[]const u8 = null,
+    /// For `--shot`: the node to select, the picker to open on it (texture, palette, key) and the language to show (a locale code,
+    /// pseudo, length or keys).
+    shot_node: ?[]const u8 = null,
+    shot_pick: ?PickKind = null,
+    shot_lang: ?[]const u8 = null,
     check: bool = false,
     /// The editkit project with its generated icon atlas (the build passes its staged copy; `tools/editkit` alone does not
     /// bake): `--check` works on a copy of it.
@@ -74,6 +85,18 @@ const Options = struct {
                 i += 1;
                 if (i >= args.len) return error.InvalidArguments;
                 o.shot = args[i];
+            } else if (std.mem.eql(u8, arg, "--shot-node")) {
+                i += 1;
+                if (i >= args.len) return error.InvalidArguments;
+                o.shot_node = args[i];
+            } else if (std.mem.eql(u8, arg, "--shot-pick")) {
+                i += 1;
+                if (i >= args.len) return error.InvalidArguments;
+                o.shot_pick = std.meta.stringToEnum(PickKind, args[i]) orelse return error.InvalidArguments;
+            } else if (std.mem.eql(u8, arg, "--shot-lang")) {
+                i += 1;
+                if (i >= args.len) return error.InvalidArguments;
+                o.shot_lang = args[i];
             } else if (std.mem.eql(u8, arg, "--doc")) {
                 i += 1;
                 if (i >= args.len) return error.InvalidArguments;
@@ -82,6 +105,14 @@ const Options = struct {
                 i += 1;
                 if (i >= args.len) return error.InvalidArguments;
                 o.palette = args[i];
+            } else if (std.mem.eql(u8, arg, "--loc")) {
+                i += 1;
+                if (i >= args.len) return error.InvalidArguments;
+                o.loc = args[i];
+            } else if (std.mem.eql(u8, arg, "--font-map")) {
+                i += 1;
+                if (i >= args.len) return error.InvalidArguments;
+                o.font_map = args[i];
             } else if (std.mem.eql(u8, arg, "--copy-to")) {
                 i += 1;
                 if (i >= args.len) return error.InvalidArguments;
@@ -105,6 +136,10 @@ const Options = struct {
 };
 
 // ── menus ────────────────────────────────────────────────────────────────────────────────────
+
+/// Menu ids from here up are the language items (`Cmd` ids are below).
+const lang_base: u32 = 100;
+const max_langs = 16;
 
 const Cmd = enum(u32) {
     open = 1,
@@ -173,7 +208,9 @@ const MenuData = struct {
     edit: [12]kit.menus.Item = undefined,
     add_sub: [4]kit.menus.Item = undefined,
     context: []kit.menus.Item = &.{},
-    view: [10]kit.menus.Item = undefined,
+    view: [12]kit.menus.Item = undefined,
+    /// The View > Language items: one per catalog locale, then "Keys" (no catalog); `view[11].sub` is the used part.
+    lang: [max_langs]kit.menus.Item = undefined,
     menus: [3]kit.menus.Menu = undefined,
     shortcuts: [10]kit.menus.Shortcut = undefined,
 
@@ -207,6 +244,8 @@ const MenuData = struct {
             .{ .kind = .radio, .id = @intFromEnum(Cmd.preset_1080), .label = "Canvas: 1920 x 1080" },
             .{ .kind = .radio, .id = @intFromEnum(Cmd.preset_portrait), .label = "Canvas: Phone 750 x 1334" },
             .{ .kind = .radio, .id = @intFromEnum(Cmd.preset_landscape), .label = "Canvas: Phone 2340 x 1080" },
+            sep,
+            .{ .kind = .submenu, .label = "Language", .sub = m.lang[0..0], .disabled = true },
         };
         m.menus = .{ .{ .label = "File", .items = &m.file }, .{ .label = "Edit", .items = &m.edit }, .{ .label = "View", .items = &m.view } };
         const ctrl: kit.Mods = .{ .ctrl = true };
@@ -225,7 +264,7 @@ const MenuData = struct {
     }
 
     fn markPreset(m: *MenuData, p: Preset) void {
-        for (m.view[5..], 0..) |*it, i| it.checked = i == @intFromEnum(p);
+        for (m.view[5..10], 0..) |*it, i| it.checked = i == @intFromEnum(p);
     }
 };
 
@@ -335,6 +374,27 @@ fn easeIndex(v: Ease) u32 {
 /// A previewed state. `stale`: it no longer exists in the document (an undo, a redo or a reload removed it); the entry is
 /// kept so that a redo brings the preview back, and recorded edits are refused until another state is picked.
 const Pv = struct { cat: []u8, name: []u8, from: ?[]u8 = null, stale: bool = false };
+
+/// What the asset picker chooses.
+const PickKind = enum { texture, palette, key };
+
+/// The asset picker's state (U6c): what it picks for which node, the rows the search leaves, and the preview geometry.
+const AssetPick = struct {
+    kind: PickKind = .texture,
+    /// The source node a choice is written to.
+    node: u32 = 0,
+    /// The nine-slice border is edited too (the node is a nine-slice).
+    nine: bool = false,
+    /// The rows shown: their text and the index into the asset list each stands for.
+    labels: std.ArrayList([]const u8) = .empty,
+    rows: std.ArrayList(u32) = .empty,
+    /// The texture previewed: its size, and the thumb's rectangle in the preview box.
+    tex_wh: [2]u32 = .{ 0, 0 },
+    thumb: [4]f32 = @splat(0),
+};
+
+/// The nodes of the asset picker.
+const PickNodes = struct { pop: Id, title: Id, search: Id, list: Id, thumb: Id, chip: Id, lines: [4]Id, info: Id, border_label: Id, border: Id };
 
 const StKind = enum { category, default, state, patch };
 
@@ -544,6 +604,37 @@ const Editor = struct {
     /// Agent commands: the text of the document's file at `snapshot`.
     snapshot: ?[]u8 = null,
 
+    // Assets (U6c): the project's textures, palette, text styles and loc catalog, the language preview and the picker.
+    assets: ?ea.Assets = null,
+    /// Localizes the open document with the previewed language; null without a loc catalog.
+    bridge: ?Bridge = null,
+    /// The previewed language: an index into the loc's locales, or `locales.len` for "keys" (the document shows its keys). Editor-only.
+    lang: u32 = 0,
+    /// The `--loc` and `--font-map` options.
+    loc_opt: ?[]const u8 = null,
+    font_opt: ?[]const u8 = null,
+    /// The palette path the editor found by convention (`<project>/palette.json`); `palette` points at it then.
+    palette_own: ?[]u8 = null,
+    /// The style names behind the Style row's items (`prop_arena`).
+    style_pick: []const []const u8 = &.{},
+    /// The selected node's text row is a loc key.
+    text_key: bool = false,
+    pn: PickNodes = undefined,
+    ap: AssetPick = .{},
+    ap_arena: std.heap.ArenaAllocator,
+    ap_input: kit.TextInput,
+    border_input: kit.TextInput,
+    ap_info: Label = undefined,
+    ap_title: Label = undefined,
+    chip_hex: [16]u8 = undefined,
+    /// The preview texture slot and the project-relative path the drawer shows in it (`prev_gen` changes with the path).
+    prev_tex: ui.draw.TextureId = 0,
+    prev_gen: u32 = 0,
+    prev_path: ?[]u8 = null,
+    /// The text keys last said missing from the catalog (so a reload does not repeat it).
+    missing_note: [240]u8 = undefined,
+    missing_len: usize = 0,
+
     // The States panel (U6b).
     /// The previewed states, one per category, the most recently picked last (it is where edits are recorded).
     pv: std.ArrayList(Pv) = .empty,
@@ -587,6 +678,11 @@ const Editor = struct {
             .prop_arena = .init(a),
             .docs_arena = .init(a),
             .pick_arena = .init(a),
+            .ap_arena = .init(a),
+            .ap_input = undefined,
+            .border_input = undefined,
+            .loc_opt = o.loc,
+            .font_opt = o.font_map,
             .st = .{ .{ .arena = .init(a) }, .{ .arena = .init(a) } },
             .t_arena = .init(a),
         };
@@ -596,6 +692,7 @@ const Editor = struct {
         errdefer for (&e.st) |*m| m.arena.deinit();
         errdefer e.docs_arena.deinit();
         errdefer e.pick_arena.deinit();
+        errdefer e.ap_arena.deinit();
         errdefer e.outline.deinit();
         errdefer e.prop_arena.deinit();
         errdefer e.preview.arena.deinit();
@@ -613,6 +710,8 @@ const Editor = struct {
         errdefer e.controls.deinit();
         errdefer e.open_field.deinit();
         errdefer e.prop_input.deinit();
+        errdefer e.ap_input.deinit();
+        errdefer e.border_input.deinit();
         e.syncEditMenu();
         e.logf("GabKit UI editor", .{});
         e.openProject(o.startProject(), o.doc, o.palette) catch |err| {
@@ -634,6 +733,11 @@ const Editor = struct {
         e.docs_arena.deinit();
         e.pick_names.deinit(a);
         e.pick_arena.deinit();
+        e.ap.labels.deinit(a);
+        e.ap.rows.deinit(a);
+        e.ap_arena.deinit();
+        if (e.prev_path) |p| a.free(p);
+        if (e.palette_own) |p| a.free(p);
         e.sel_path.deinit(a);
         e.nodes.deinit(a);
         e.outline.deinit();
@@ -658,6 +762,8 @@ const Editor = struct {
         if (e.snapshot) |t| a.free(t);
         e.prop_input.deinit();
         e.open_field.deinit();
+        e.ap_input.deinit();
+        e.border_input.deinit();
         e.controls.deinit();
         e.screen.deinit();
         e.project.deinit();
@@ -711,6 +817,23 @@ const Editor = struct {
             .st_dup = e.find(p_states ++ "/Bar/Dup"),
             .st_del = e.find(p_states ++ "/Bar/Del"),
         };
+        const ap = "AssetPop/";
+        e.pn = .{
+            .pop = e.find("AssetPop"),
+            .title = e.find(ap ++ "Title"),
+            .search = e.find(ap ++ "Search"),
+            .list = e.find(ap ++ "List"),
+            .thumb = e.find(ap ++ "PrevBox/Thumb"),
+            .chip = e.find(ap ++ "PrevBox/Chip"),
+            .lines = .{ e.find(ap ++ "PrevBox/L0"), e.find(ap ++ "PrevBox/L1"), e.find(ap ++ "PrevBox/L2"), e.find(ap ++ "PrevBox/L3") },
+            .info = e.find(ap ++ "Info"),
+            .border_label = e.find(ap ++ "BorderLabel"),
+            .border = e.find(ap ++ "Border"),
+        };
+        e.ap_info = .{ .id = e.pn.info };
+        e.ap_title = .{ .id = e.pn.title };
+        try e.screen.node(e.pn.info).reserveText(300, null);
+        try e.screen.node(e.pn.title).reserveText(64, null);
         e.st_ind = .{ .id = e.find(p_states ++ "/Foot/Ind") };
         e.st_t = .{ .id = e.find(p_states ++ "/Foot/Scrub/T") };
         try e.screen.node(e.st_ind.id).reserveText(300, null);
@@ -755,11 +878,18 @@ const Editor = struct {
         try c.setRange(e.ids.st_slider, 0, 1, 0);
         try c.setChecked(e.ids.st_rec, true);
         try c.setRows(e.ids.pick_list, "EkListRowPlain", .{ .viewport = 220, .label_bytes = 96 });
+        try c.setRows(e.pn.list, "EkListRowPlain", .{ .viewport = 200, .label_bytes = 160 });
+        e.ap_input = try kit.TextInput.init(e.a, textConfig(&e.screen, e.pn.search, 128));
+        errdefer e.ap_input.deinit();
+        e.border_input = try kit.TextInput.init(e.a, textConfig(&e.screen, e.pn.border, 16));
+        errdefer e.border_input.deinit();
         try c.setTooltipNode(e.find("Tip"));
         // The canvas image: a runtime texture the drawer fills with the offscreen target.
         e.canvas_tex = try e.screen.registerTexture("doc-canvas", @intFromFloat(default_canvas[0]), @intFromFloat(default_canvas[1]), null);
         e.tex_size = .{ @intFromFloat(default_canvas[0]), @intFromFloat(default_canvas[1]) };
         try e.screen.node(e.ids.shot).setTexture(e.canvas_tex);
+        e.prev_tex = try e.screen.registerTexture("asset-preview", 16, 16, null);
+        try e.screen.node(e.pn.thumb).setTexture(e.prev_tex);
         c.clearEvents();
     }
 
@@ -846,6 +976,7 @@ const Editor = struct {
     }
 
     fn closeProject(e: *Editor) void {
+        e.dropAssets();
         e.clearOutline();
         e.clearDocs();
         if (e.reload) |*r| {
@@ -874,14 +1005,22 @@ const Editor = struct {
             dir = std.fs.path.dirname(path) orelse ".";
             if (stem == null) stem = std.fs.path.basename(path)[0 .. std.fs.path.basename(path).len - ".ui.zon".len];
         }
+        var adopted = false;
+        // The palette: the one given, else `<project>/palette.json` when there is one. Copied: it outlives the argument.
+        const eff_palette: ?[]u8 = blk: {
+            if (palette) |p| break :blk try e.a.dupe(u8, p);
+            const conv = try std.fs.path.join(e.a, &.{ dir, "palette.json" });
+            if (std.Io.Dir.cwd().access(e.io, conv, .{})) |_| break :blk conv else |_| e.a.free(conv);
+            break :blk null;
+        };
+        errdefer if (!adopted) if (eff_palette) |p| e.a.free(p);
         var diag: std.Io.Writer.Allocating = .init(e.a);
         defer diag.deinit();
-        var next = ui.HotReload.init(e.a, e.io, .{ .dir = dir, .palette = palette }, &diag.writer) catch |err| {
+        var next = ui.HotReload.init(e.a, e.io, .{ .dir = dir, .palette = eff_palette }, &diag.writer) catch |err| {
             e.logf("open {s} failed: {s}", .{ dir, @errorName(err) });
             e.logText(diag.written());
             return err;
         };
-        var adopted = false;
         errdefer if (!adopted) next.deinit();
         const owned_dir = try e.a.dupe(u8, dir);
         errdefer if (!adopted) e.a.free(owned_dir);
@@ -900,11 +1039,14 @@ const Editor = struct {
         }
         e.reload = next;
         e.dir = owned_dir;
-        e.palette = palette;
+        if (e.palette_own) |old| e.a.free(old);
+        e.palette_own = eff_palette;
+        e.palette = eff_palette;
         e.last_err = null;
         adopted = true;
         e.logf("opened {s}", .{dir});
         try e.ensureStyles();
+        e.loadAssets();
         try e.rebuildDocs();
         const want = stem orelse saved_doc;
         const name = if (want) |w| (if (e.docIndex(w) != null) w else null) else null;
@@ -921,12 +1063,15 @@ const Editor = struct {
         const model = e.reload.?.project().model;
         var names = try ui.fonts.collectStyleNames(e.a, model);
         defer names.deinit(e.a);
-        for (names.keys()) |name| {
-            if (e.engine.apiEngine().style(name)) |_| continue else |_| {}
-            const owned = try e.styles.allocator().dupe(u8, name);
-            _ = try e.engine.addStyle(.{ .name = owned, .fonts = host.text.bundled_fonts, .size = 16, .mode = .sdf });
-            e.logf("text style \"{s}\" is not in the editor: shown at 16 px", .{name});
-        }
+        for (names.keys()) |name| if (try e.addStyleNamed(name)) e.logf("text style \"{s}\" is not in the editor: shown at 16 px", .{name});
+    }
+
+    /// Registers text style `name` (16 px) when the engine lacks it, so a document may name it. True when it was added.
+    fn addStyleNamed(e: *Editor, name: []const u8) !bool {
+        if (e.engine.apiEngine().style(name)) |_| return false else |_| {}
+        const owned = try e.styles.allocator().dupe(u8, name);
+        _ = try e.engine.addStyle(.{ .name = owned, .fonts = host.text.bundled_fonts, .size = 16, .mode = .sdf });
+        return true;
     }
 
     /// The document list, with names copied out of the model (a reload frees it). On failure the list is empty.
@@ -962,6 +1107,7 @@ const Editor = struct {
         var rl = &e.reload.?;
         const same = std.mem.eql(u8, e.doc_name, name);
         if (e.doc_live) {
+            e.detachDoc();
             rl.remove(&e.doc);
             e.doc.deinit();
             e.doc_live = false;
@@ -983,6 +1129,7 @@ const Editor = struct {
         };
         e.doc_live = true;
         e.tex_gen +%= 1;
+        try e.attachDoc();
         try e.afterDocChange();
         if (e.docIndex(name)) |i| try e.selectDoc(i);
         e.logf("document {s} ({d} nodes)", .{ name, e.src.items.len });
@@ -1000,8 +1147,10 @@ const Editor = struct {
         e.closePropEditor() catch {};
         // The picker's target node is a source index of the tree that is about to be rebuilt.
         if (e.controls.isPopupOpen(e.ids.pick_pop)) e.controls.closePopup(e.ids.pick_pop) catch {};
+        e.closeAssetPop() catch {};
         try e.applyCanvas();
         try e.rebuildOutline();
+        e.scanKeys();
         try e.rebuildStates();
         try e.syncStatesUi();
         if (e.sel_path.items.len != 0) if (e.findPath(e.sel_path.items)) |s| {
@@ -1443,11 +1592,58 @@ const Editor = struct {
         try e.addBound(.{ .name = name, .kind = .string, .value = .{ .string = try e.arenaStr("{s}", .{s}) } }, prop);
     }
 
-    /// A tint: a colour row when it is a hex value, else (a palette name) a string row.
-    fn rowColor(e: *Editor, name: []const u8, tint: []const u8) !void {
+    /// A tint: a colour row when it is a hex value, else (a palette name) a string row. `authored` is the text the source writes
+    /// (the baked model only has the colour a palette name stands for): a name shows beside the swatch. A project palette adds
+    /// the pick button.
+    fn rowColor(e: *Editor, name: []const u8, tint: []const u8, authored: ?[]const u8) !void {
         if (parseColor(tint)) |c| {
-            try e.addBound(.{ .name = name, .kind = .color, .value = .{ .color = c }, .default = .{ .color = .{ 255, 255, 255, 255 } } }, .tint);
+            const named = if (authored) |t| parseColor(t) == null else false;
+            try e.addBound(.{
+                .name = name,
+                .kind = .color,
+                .value = .{ .color = c },
+                .default = .{ .color = .{ 255, 255, 255, 255 } },
+                .pick = e.hasPalette(),
+                .label = if (named) authored.? else "",
+                .desc = if (named) "a palette color: Pick chooses another, a click on the swatch types a hex value" else "",
+            }, .tint);
         } else try e.rowText(name, .tint, tint);
+    }
+
+    /// A texture path: the text, and the pick button for the project's textures.
+    fn rowTexture(e: *Editor, tex: []const u8) !void {
+        try e.addBound(.{ .name = "Texture", .kind = .asset, .value = .{ .string = try e.arenaStr("{s}", .{tex}) } }, .tex);
+    }
+
+    /// The text style: a dropdown of the project's styles (the font map's and the documents'); a name outside them is flagged.
+    fn rowStyle(e: *Editor, current: []const u8) !void {
+        const styles = if (e.assets) |a| a.styles else &[_][]const u8{};
+        if (styles.len == 0) return e.rowText("Style", .style, current);
+        const a = e.prop_arena.allocator();
+        const names = try a.alloc([]const u8, styles.len + 1);
+        const items = try a.alloc([]const u8, styles.len + 1);
+        var at: ?usize = null;
+        for (styles, 0..) |st, i| {
+            names[i] = st;
+            items[i] = st;
+            if (std.mem.eql(u8, st, current)) at = i;
+        }
+        var n = styles.len;
+        const unknown = at == null;
+        if (unknown) {
+            names[n] = try a.dupe(u8, current);
+            items[n] = try std.fmt.allocPrint(a, "{s} (unknown)", .{current});
+            at = n;
+            n += 1;
+        }
+        e.style_pick = names[0..n];
+        try e.addBound(.{
+            .name = if (unknown) "Style (unknown)" else "Style",
+            .kind = .choice,
+            .value = .{ .choice = @intCast(at.?) },
+            .items = items[0..n],
+            .desc = if (unknown) "this style is not in the font map or in any document of the project" else "",
+        }, .style);
     }
 
     /// A failure while listing leaves the grid empty, never half a list.
@@ -1509,6 +1705,9 @@ const Editor = struct {
             try e.section("Generated");
             try e.addProp(.{ .name = "Read-only", .kind = .string, .value = .{ .string = "a spec generated this node" }, .desc = generated_why });
         }
+        e.text_key = false;
+        // The authored text of the tint (a palette name stays a name): only when the node's own field is what the rows show.
+        const authored_tint: ?[]const u8 = if (e.hasPalette() and !e.props_ro and e.recTarget() == null and (np.sprite != null or np.nine != null or np.text != null)) e.authoredOf(a, s, .tint) else null;
         try e.section("Node");
         try e.rowStr("Name", "{s}", .{n.name});
         try e.rowStr("Path", "{s}", .{pathLabel(e.src.items[s].path)});
@@ -1557,30 +1756,40 @@ const Editor = struct {
         try e.rowNum("Rotation", .rotation, np.rotation, -360, 360, 0);
         if (np.sprite) |sp| {
             try e.section("Sprite");
-            try e.rowText("Texture", .tex, sp.tex);
+            try e.rowTexture(sp.tex);
             if (sp.region) |r| try e.addProp(.{ .name = "Region", .kind = .rect, .value = .{ .rect = .{ @floatFromInt(r[0]), @floatFromInt(r[1]), @floatFromInt(r[2]), @floatFromInt(r[3]) } }, .decimals = 0 });
-            try e.rowColor("Tint", sp.tint);
+            try e.rowColor("Tint", sp.tint, authored_tint);
         }
         if (np.nine) |ns| {
             try e.section("Nine-slice");
-            try e.rowText("Texture", .tex, ns.tex);
+            try e.rowTexture(ns.tex);
             try e.rowNum("Border", .border, ns.border, 0, 1000, null);
-            try e.rowColor("Tint", ns.tint);
+            try e.rowColor("Tint", ns.tint, authored_tint);
         }
         if (np.text) |t| {
             try e.section("Text");
+            e.text_key = t.str == .key;
             switch (t.str) {
-                .literal => |str| try e.rowText("Text", .text, str),
-                .key => |k| try e.rowStr("Key", "{s}", .{k}),
+                .literal => |str| try e.addBound(.{ .name = "Text", .kind = .string, .value = .{ .string = try e.arenaStr("{s}", .{str}) }, .pick = e.hasLoc(), .desc = if (e.hasLoc()) "Pick chooses a loc key instead of this literal text" else "" }, .text),
+                .key => |k| {
+                    const missing = if (e.assets) |*as| (if (as.loc) |*l| !l.has(k) else false) else false;
+                    try e.addBound(.{
+                        .name = if (missing) "Key (missing)" else "Key",
+                        .kind = .string,
+                        .value = .{ .string = try e.arenaStr("{s}", .{k}) },
+                        .pick = e.hasLoc(),
+                        .desc = if (missing) "this key is not in the loc catalog: the text shows the key" else "",
+                    }, .text);
+                },
                 .rich => |str| try e.rowStr("Rich", "{s}", .{str}),
                 .rich_key => |k| try e.rowStr("Rich key", "{s}", .{k.key}),
                 .baked_rich => |b| try e.rowStr("Rich", "{s}", .{b.key orelse "(baked)"}),
             }
-            try e.rowText("Style", .style, t.style);
+            try e.rowStyle(t.style);
             try e.rowChoice("Align", .halign, ui.text_api.HAlign, t.halign, .start);
             try e.rowChoice("V align", .valign, schema.VAlign, t.valign, .start);
             try e.rowChoice("Wrap", .wrap, ui.text_api.Wrap, t.wrap, .word);
-            try e.rowColor("Tint", t.tint);
+            try e.rowColor("Tint", t.tint, authored_tint);
         }
         if (n.state.len != 0) {
             try e.section("State");
@@ -3099,11 +3308,16 @@ const Editor = struct {
                 else => null,
             },
             .text => switch (v) {
-                .string => |s| .{ .text = .{ .literal = s } },
+                .string => |s| if (e.text_key) .{ .text = .{ .key = s } } else .{ .text = .{ .literal = s } },
                 else => null,
             },
-            .tex, .style => switch (v) {
+            .tex => switch (v) {
                 .string => |s| .{ .string = s },
+                else => null,
+            },
+            .style => switch (v) {
+                .string => |s| .{ .string = s },
+                .choice => |i| if (i < e.style_pick.len) .{ .string = e.style_pick[i] } else null,
                 else => null,
             },
             .tint => switch (v) {
@@ -3373,7 +3587,7 @@ const Editor = struct {
     }
 
     fn modalOpen(e: *Editor) bool {
-        return e.controls.isMenuOpen() or e.controls.isPopupOpen(e.ids.open_pop) or e.controls.isPopupOpen(e.ids.drop_pop) or e.controls.isPopupOpen(e.ids.pick_pop) or e.controls.isPopupOpen(e.ids.ease_pop);
+        return e.controls.isMenuOpen() or e.controls.isPopupOpen(e.ids.open_pop) or e.controls.isPopupOpen(e.ids.drop_pop) or e.controls.isPopupOpen(e.ids.pick_pop) or e.controls.isPopupOpen(e.ids.ease_pop) or e.controls.isPopupOpen(e.pn.pop);
     }
 
     /// A press on the selection's body or a handle starts a drag (and is the drag's, not a click's); false for any other press.
@@ -3585,6 +3799,483 @@ const Editor = struct {
         if (!std.mem.eql(u8, text, want)) return error.FileDiffers;
     }
 
+    // ── assets: textures, palette, styles, loc, language preview (U6c) ───────────────────────
+
+    /// Loads the project's assets (after a project opened) and the language preview with them. A failure is logged and leaves the
+    /// pickers without that asset.
+    fn loadAssets(e: *Editor) void {
+        e.dropAssets();
+        e.loadAssetsInner() catch |err| e.logf("assets: {s}", .{@errorName(err)});
+        e.syncLangMenu();
+    }
+
+    fn loadAssetsInner(e: *Editor) !void {
+        var tmp = std.heap.ArenaAllocator.init(e.a);
+        defer tmp.deinit();
+        const t = tmp.allocator();
+        const model = e.reload.?.project().model;
+        var used_tex: std.ArrayList([]const u8) = .empty;
+        for (model.textures) |tex| try used_tex.append(t, tex.path);
+        var names = try ui.fonts.collectStyleNames(e.a, model);
+        defer names.deinit(e.a);
+        var loaded = try ea.load(e.a, e.io, .{
+            .project = e.dir,
+            .palette = e.palette,
+            .font_map = e.font_opt,
+            .loc = e.loc_opt,
+            .used_textures = used_tex.items,
+            .used_styles = names.keys(),
+        });
+        errdefer loaded.deinit();
+        for (loaded.notes) |n| e.logf("{s}", .{n});
+        // A style of the font map is pickable: the engine must know it, or the bake rejects the pick.
+        for (loaded.styles) |name| _ = try e.addStyleNamed(name);
+        e.assets = loaded;
+        const a = &e.assets.?;
+        e.logf("assets: {d} textures, {d} palette colors, {d} text styles{s}", .{ a.textures.len, a.palette.len, a.styles.len, if (a.loc != null) ", a loc catalog" else "" });
+        if (a.loc) |*l| {
+            e.bridge = try Bridge.init(e.a, &l.locales[0].catalog, l.locales[0].code, false, .{});
+            e.lang = 0;
+        }
+    }
+
+    /// Frees the assets and the bridge; the open document is detached first (a bridge outlives no screen it localizes).
+    fn dropAssets(e: *Editor) void {
+        e.detachDoc();
+        if (e.bridge) |*b| b.deinit();
+        e.bridge = null;
+        if (e.assets) |*a| a.deinit();
+        e.assets = null;
+        e.lang = 0;
+        e.missing_len = 0;
+    }
+
+    fn detachDoc(e: *Editor) void {
+        if (e.bridge) |*b| if (e.doc_live) b.detach(&e.doc);
+    }
+
+    /// Localizes the open document with the previewed language (not in "keys" mode).
+    fn attachDoc(e: *Editor) !void {
+        const b = &(e.bridge orelse return);
+        const loc = e.locOf() orelse return;
+        if (e.doc_live and e.lang < loc.locales.len) try b.attach(&e.doc);
+    }
+
+    /// View > Language: one item per locale of the catalog, then "Keys (no catalog)".
+    fn syncLangMenu(e: *Editor) void {
+        const m = &e.menu;
+        const sub = &m.view[m.view.len - 1];
+        const l = e.locOf() orelse {
+            sub.sub = m.lang[0..0];
+            sub.disabled = true;
+            return;
+        };
+        const ar = e.assets.?.arena.allocator();
+        var n: usize = 0;
+        for (l.locales) |x| {
+            if (n >= max_langs - 1) break;
+            const label = switch (x.kind) {
+                .source => std.fmt.allocPrint(ar, "Source: {s}", .{x.code}) catch x.code,
+                .translation => std.fmt.allocPrint(ar, "{s} ({s})", .{ x.name, x.code }) catch x.code,
+                .pseudo => "Pseudo-localization",
+                .length => "+35% length",
+            };
+            m.lang[n] = .{ .kind = .radio, .id = lang_base + @as(u32, @intCast(n)), .label = label };
+            n += 1;
+        }
+        m.lang[n] = .{ .kind = .radio, .id = lang_base + @as(u32, @intCast(n)), .label = "Keys (no catalog)" };
+        n += 1;
+        sub.sub = m.lang[0..n];
+        sub.disabled = false;
+        e.markLang();
+    }
+
+    fn markLang(e: *Editor) void {
+        const sub = e.menu.view[e.menu.view.len - 1].sub;
+        for (sub, 0..) |*it, i| it.checked = i == e.lang;
+    }
+
+    /// Switches the language the canvas shows. Editor-only: nothing is written to a file.
+    fn setLanguage(e: *Editor, i: u32) !void {
+        const loc = e.locOf() orelse return e.say("no loc catalog: pass --loc DIR or add loc/ to the project", .{});
+        const b = &(e.bridge orelse return);
+        if (i > loc.locales.len) return;
+        if (i == loc.locales.len) {
+            e.detachDoc();
+        } else {
+            const l = &loc.locales[i];
+            try b.switchTo(&l.catalog, l.code, false);
+            if (e.doc_live) try b.attach(&e.doc);
+        }
+        e.lang = i;
+        e.markLang();
+        if (i == loc.locales.len) return e.say("language: keys (no catalog)", .{});
+        e.say("language: {s}", .{loc.locales[i].code});
+    }
+
+    /// `--shot-lang`: a locale code, or pseudo, length or keys.
+    fn shotLanguage(e: *Editor, name: []const u8) !void {
+        const loc = e.locOf() orelse return std.debug.print("ui-editor: --shot-lang: no loc catalog\n", .{});
+        if (std.mem.eql(u8, name, "keys")) return e.setLanguage(@intCast(loc.locales.len));
+        for (loc.locales, 0..) |l, i| {
+            const kind_name = @tagName(l.kind);
+            if (std.mem.eql(u8, l.code, name) or (l.kind != .translation and l.kind != .source and std.mem.eql(u8, kind_name, name))) return e.setLanguage(@intCast(i));
+        }
+        std.debug.print("ui-editor: --shot-lang {s}: no such language\n", .{name});
+    }
+
+    /// The loc catalog of the project, if it has one.
+    fn locOf(e: *Editor) ?*ea.Loc {
+        const a = &(e.assets orelse return null);
+        return if (a.loc) |*l| l else null;
+    }
+
+    fn hasPalette(e: *Editor) bool {
+        return if (e.assets) |a| a.palette.len != 0 else false;
+    }
+
+    fn hasLoc(e: *Editor) bool {
+        return if (e.assets) |a| a.loc != null else false;
+    }
+
+    /// The text keys of the open document that the catalog lacks, said once per change.
+    fn scanKeys(e: *Editor) void {
+        const loc = e.locOf() orelse return;
+        const model = e.doc.runtime.model;
+        var buf: [240]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        var count: u32 = 0;
+        for (e.src.items) |it| {
+            const t = model.nodes[it.rec].local.text orelse continue;
+            const name = switch (t.str) {
+                .key => |k| k,
+                .rich_key => |r| r.key,
+                else => continue,
+            };
+            if (loc.has(name)) continue;
+            count += 1;
+            if (count <= 4) w.print("{s}{s}", .{ if (count == 1) "" else ", ", name }) catch {};
+        }
+        const line = w.buffered();
+        if (count == 0) {
+            e.missing_len = 0;
+            return;
+        }
+        var out: [260]u8 = undefined;
+        const text = std.fmt.bufPrint(&out, "{d} text key(s) not in the loc catalog: {s}{s}", .{ count, line, if (count > 4) ", ..." else "" }) catch return;
+        if (std.mem.eql(u8, text, e.missing_note[0..e.missing_len])) return;
+        const n = @min(text.len, e.missing_note.len);
+        @memcpy(e.missing_note[0..n], text[0..n]);
+        e.missing_len = n;
+        e.logf("{s}", .{text});
+    }
+
+    // ── the asset picker ──
+
+    fn setPreviewPath(e: *Editor, path: ?[]const u8) !void {
+        if (e.prev_path) |old| {
+            if (path) |p| if (std.mem.eql(u8, old, p)) return;
+            e.a.free(old);
+            e.prev_path = null;
+        } else if (path == null) return;
+        if (path) |p| e.prev_path = try e.a.dupe(u8, p);
+        e.prev_gen +%= 1;
+    }
+
+    fn onPickRequest(e: *Editor, index: u32) !void {
+        if (try e.scrubLocked(true)) return;
+        const s = e.sel orelse return;
+        if (index >= e.binds.items.len) return;
+        const bind = e.binds.items[index] orelse return;
+        const kind: PickKind = switch (bind) {
+            .tex => .texture,
+            .tint => .palette,
+            .text => .key,
+            else => return,
+        };
+        try e.openAssetPop(kind, s);
+    }
+
+    fn openAssetPop(e: *Editor, kind: PickKind, s: u32) !void {
+        if (!e.doc_live or s >= e.src.items.len) return;
+        if (e.src.items[s].generated) return e.refuse("Pick", error.Generated);
+        const assets = &(e.assets orelse return e.say("no assets loaded", .{}));
+        switch (kind) {
+            .texture => if (assets.textures.len == 0) return e.say("the project has no textures (.png files)", .{}),
+            .palette => if (assets.palette.len == 0) return e.say("no palette: pass --palette FILE.json or add palette.json to the project", .{}),
+            .key => if (assets.loc == null) return e.say("no loc catalog: pass --loc DIR or add loc/ to the project", .{}),
+        }
+        const rt_i = e.src.items[s].rt;
+        const np: schema.Node = if (rt_i != none) e.doc.runtime.nodes[rt_i].p else e.doc.runtime.model.nodes[e.src.items[s].rec].local;
+        const ap = &e.ap;
+        ap.kind = kind;
+        ap.node = s;
+        ap.nine = kind == .texture and np.nine != null;
+        const title: []const u8 = switch (kind) {
+            .texture => "Pick a texture",
+            .palette => "Pick a palette color",
+            .key => "Pick a loc key",
+        };
+        try e.ap_title.put(e, title);
+        e.ap_input.setValue("");
+        try e.screen.node(e.pn.border_label).set(.visible, ap.nine);
+        try e.screen.node(e.pn.border).set(.visible, ap.nine);
+        if (ap.nine) {
+            var b: [32]u8 = undefined;
+            e.border_input.setValue(std.fmt.bufPrint(&b, "{d}", .{np.nine.?.border}) catch "");
+        }
+        // The value the row holds now is highlighted.
+        var current: ?[]const u8 = null;
+        var scratch = std.heap.ArenaAllocator.init(e.a);
+        defer scratch.deinit();
+        switch (kind) {
+            .texture => current = if (np.sprite) |sp| sp.tex else if (np.nine) |nn| nn.tex else null,
+            .palette => current = e.authoredOf(scratch.allocator(), s, .tint),
+            .key => if (np.text) |t| switch (t.str) {
+                .key => |k| current = k,
+                else => {},
+            },
+        }
+        try e.filterAssets(current);
+        const w = e.screen.view.reference[0];
+        try e.controls.openPopup(e.pn.pop, .{ .at = .{ @max(8, (w - 460) / 2), 60 }, .focus = e.pn.search });
+    }
+
+    /// Fills the list with the assets that match the search field; `current` (an asset's name or path) is highlighted, else the first.
+    fn filterAssets(e: *Editor, current: ?[]const u8) !void {
+        const assets = &(e.assets orelse return);
+        const ap = &e.ap;
+        _ = e.ap_arena.reset(.retain_capacity);
+        const ar = e.ap_arena.allocator();
+        ap.labels.clearRetainingCapacity();
+        ap.rows.clearRetainingCapacity();
+        const q = e.ap_input.value();
+        var want: ?u32 = null;
+        switch (ap.kind) {
+            .texture => for (assets.textures, 0..) |t, i| if (ea.matches(t.path, q)) {
+                if (current) |c| if (std.mem.eql(u8, c, t.path)) {
+                    want = @intCast(ap.rows.items.len);
+                };
+                try ap.labels.append(e.a, t.path);
+                try ap.rows.append(e.a, @intCast(i));
+            },
+            .palette => for (assets.palette, 0..) |p, i| {
+                const label = try std.fmt.allocPrint(ar, "{s}  #{X:0>2}{X:0>2}{X:0>2}", .{ p.name, p.rgba[0], p.rgba[1], p.rgba[2] });
+                if (!ea.matches(label, q)) continue;
+                if (current) |c| if (std.mem.eql(u8, c, p.name)) {
+                    want = @intCast(ap.rows.items.len);
+                };
+                try ap.labels.append(e.a, label);
+                try ap.rows.append(e.a, @intCast(i));
+            },
+            .key => {
+                const loc = assets.loc orelse return;
+                for (loc.rows, 0..) |row, i| if (ea.matches(row, q)) {
+                    if (current) |c| if (std.mem.eql(u8, c, loc.locales[0].catalog.name(@intCast(i)))) {
+                        want = @intCast(ap.rows.items.len);
+                    };
+                    try ap.labels.append(e.a, row);
+                    try ap.rows.append(e.a, @intCast(i));
+                };
+            },
+        }
+        try e.controls.setItems(e.pn.list, ap.labels.items);
+        if (ap.labels.items.len == 0) return e.refreshPreview(null);
+        const pick = want orelse 0;
+        try e.controls.select(e.pn.list, pick);
+        try e.controls.scrollToIndex(e.pn.list, pick);
+        try e.refreshPreview(pick);
+    }
+
+    const prev_box: [2]f32 = .{ 186, 150 };
+
+    /// What the preview shows for the highlighted row. Only the picker's own nodes change: nothing reaches the document.
+    fn refreshPreview(e: *Editor, row: ?u32) !void {
+        const ap = &e.ap;
+        const pn = e.pn;
+        try e.screen.node(pn.thumb).set(.visible, false);
+        try e.screen.node(pn.chip).set(.visible, false);
+        for (pn.lines) |l| try e.screen.node(l).set(.visible, false);
+        const assets = &(e.assets orelse return);
+        const i = row orelse {
+            try e.setPreviewPath(null);
+            return e.ap_info.put(e, "no match");
+        };
+        if (i >= ap.rows.items.len) return;
+        const which = ap.rows.items[i];
+        var buf: [320]u8 = undefined;
+        switch (ap.kind) {
+            .texture => {
+                const t = assets.textures[which];
+                try e.setPreviewPath(t.path);
+                ap.tex_wh = .{ t.w, t.h };
+                const fw: f32 = @floatFromInt(t.w);
+                const fh: f32 = @floatFromInt(t.h);
+                const k = @min(4, @min((prev_box[0] - 16) / fw, (prev_box[1] - 16) / fh));
+                const tw = @max(1, @round(fw * k));
+                const th = @max(1, @round(fh * k));
+                ap.thumb = .{ @round((prev_box[0] - tw) / 2), @round((prev_box[1] - th) / 2), tw, th };
+                const node = e.screen.node(pn.thumb);
+                try node.set(.x, ap.thumb[0]);
+                try node.set(.y, ap.thumb[1]);
+                try node.set(.w, .{ .px = tw });
+                try node.set(.h, .{ .px = th });
+                try node.set(.visible, true);
+                try e.placeLines();
+                try e.ap_info.put(e, std.fmt.bufPrint(&buf, "{s}\n{d} x {d} px", .{ t.path, t.w, t.h }) catch t.path);
+            },
+            .palette => {
+                const p = assets.palette[which];
+                try e.setPreviewPath(null);
+                const hex = edit.formatColor(&e.chip_hex, p.rgba);
+                try e.screen.node(pn.chip).set(.tint, hex);
+                try e.screen.node(pn.chip).set(.visible, true);
+                try e.ap_info.put(e, std.fmt.bufPrint(&buf, "{s}\n{s}", .{ p.name, hex }) catch p.name);
+            },
+            .key => {
+                try e.setPreviewPath(null);
+                const loc = assets.loc.?;
+                const cat = &loc.locales[0].catalog;
+                const id: u32 = @intCast(which);
+                try e.ap_info.put(e, std.fmt.bufPrint(&buf, "{s}\n{s}", .{ cat.name(id), cat.plain(id) }) catch cat.name(id));
+            },
+        }
+    }
+
+    /// The nine-slice lines over the thumb: the border (the Border field's value, live) from each edge.
+    fn placeLines(e: *Editor) !void {
+        const ap = &e.ap;
+        const lines = e.pn.lines;
+        const show = ap.kind == .texture and ap.nine and ap.tex_wh[0] != 0;
+        for (lines) |l| try e.screen.node(l).set(.visible, show);
+        if (!show) return;
+        const raw = std.fmt.parseFloat(f32, std.mem.trim(u8, e.border_input.value(), " ")) catch 0;
+        const fw: f32 = @floatFromInt(ap.tex_wh[0]);
+        const fh: f32 = @floatFromInt(ap.tex_wh[1]);
+        const b = if (std.math.isFinite(raw)) std.math.clamp(raw, 0, @min(fw, fh) / 2) else 0;
+        const k = ap.thumb[2] / fw;
+        const d = @round(b * k);
+        const x0 = ap.thumb[0];
+        const y0 = ap.thumb[1];
+        const w = ap.thumb[2];
+        const h = ap.thumb[3];
+        const rects = [4][4]f32{
+            .{ x0 + d, y0, 1, h },
+            .{ x0 + w - d - 1, y0, 1, h },
+            .{ x0, y0 + d, w, 1 },
+            .{ x0, y0 + h - d - 1, w, 1 },
+        };
+        for (lines, rects) |l, r| {
+            const node = e.screen.node(l);
+            try node.set(.x, r[0]);
+            try node.set(.y, r[1]);
+            try node.set(.w, .{ .px = r[2] });
+            try node.set(.h, .{ .px = r[3] });
+        }
+    }
+
+    fn closeAssetPop(e: *Editor) !void {
+        if (e.controls.isPopupOpen(e.pn.pop)) try e.controls.closePopup(e.pn.pop);
+    }
+
+    /// Moves the highlighted row from the search field (the list does not have the focus there).
+    fn apMove(e: *Editor, k: kit.Key) !void {
+        const n: u32 = @intCast(e.ap.rows.items.len);
+        if (n == 0) return;
+        const cur = e.controls.selectedIndex(e.pn.list) orelse 0;
+        const next: u32 = switch (k) {
+            .up => cur -| 1,
+            .down => @min(n - 1, cur + 1),
+            .page_up => cur -| 8,
+            .page_down => @min(n - 1, cur + 8),
+            else => return,
+        };
+        if (next == cur) return;
+        try e.controls.select(e.pn.list, next);
+        try e.controls.scrollToIndex(e.pn.list, next);
+    }
+
+    /// The text a string property of source node `s` is authored as (a palette name, not its colour). Null when not found.
+    fn authoredOf(e: *Editor, a: Allocator, s: u32, prop: schema.Property) ?[]const u8 {
+        const path = e.a.dupe(u8, e.docFile() catch return null) catch return null;
+        defer e.a.free(path);
+        const disk = edit.readFile(e.a, e.io, path) catch return null;
+        defer e.a.free(disk);
+        var src = zon_edit.Source.init(e.a, disk) catch return null;
+        defer src.deinit();
+        const segs = e.segments(a, s) catch return null;
+        const ref = src.findNode(segs) orelse return null;
+        const owned = (src.authoredString(ref, prop) catch return null) orelse return null;
+        defer e.a.free(owned);
+        return a.dupe(u8, owned) catch null;
+    }
+
+    /// The row `row` of the picker was chosen (a click, or Enter): the one write of the picker.
+    fn chooseAsset(e: *Editor, row: u32) !void {
+        if (row >= e.ap.rows.items.len) return;
+        const s = e.ap.node;
+        const which = e.ap.rows.items[row];
+        const kind = e.ap.kind;
+        const assets = &(e.assets orelse return);
+        try e.closeAssetPop();
+        if (!e.doc_live or s >= e.src.items.len) return;
+        var scratch = std.heap.ArenaAllocator.init(e.a);
+        defer scratch.deinit();
+        const sa = scratch.allocator();
+        var buf: [200]u8 = undefined;
+        var sb: [512]u8 = undefined;
+        const what: []const u8 = switch (kind) {
+            .texture => "Texture",
+            .palette => "Tint",
+            .key => "Text key",
+        };
+        const label = fitLabel(&buf, "Set {s} on {s}{s}", .{ what, pathLabel(e.src.items[s].path), e.recSuffix(&sb) });
+        const value: schema.Value = switch (kind) {
+            .texture => blk: {
+                const root = e.docAssetRoot(sa);
+                const rel = (try ea.relativeTo(sa, root, assets.textures[which].path)) orelse
+                    return e.say("cannot write {s} from the asset root {s}", .{ assets.textures[which].path, root });
+                break :blk .{ .string = rel };
+            },
+            .palette => .{ .string = assets.palette[which].name },
+            .key => .{ .text = .{ .key = assets.loc.?.locales[0].catalog.name(@intCast(which)) } },
+        };
+        const prop: schema.Property = switch (kind) {
+            .texture => .tex,
+            .palette => .tint,
+            .key => .text,
+        };
+        const ops = [_]Op{.{ .prop = prop, .value = value }};
+        _ = e.commit(s, &ops, label) catch |err| return e.refuse(label, err);
+    }
+
+    /// The document's `.asset_root` (the directory its texture paths are written from), project-relative; `.` when it has none.
+    fn docAssetRoot(e: *Editor, a: Allocator) []const u8 {
+        const path = e.a.dupe(u8, e.docFile() catch return ".") catch return ".";
+        defer e.a.free(path);
+        const disk = edit.readFile(e.a, e.io, path) catch return ".";
+        defer e.a.free(disk);
+        var src = zon_edit.Source.init(e.a, disk) catch return ".";
+        defer src.deinit();
+        const owned = (src.assetRoot() catch return ".") orelse return ".";
+        defer e.a.free(owned);
+        return a.dupe(u8, owned) catch ".";
+    }
+
+    /// Enter in the picker's Border field: the nine-slice border is written.
+    fn commitBorder(e: *Editor) !void {
+        const s = e.ap.node;
+        if (!e.ap.nine or s >= e.src.items.len) return;
+        const text = std.mem.trim(u8, e.border_input.value(), " ");
+        const v = std.fmt.parseFloat(f32, text) catch return e.say("not a valid border: {s}", .{text});
+        if (!std.math.isFinite(v) or v < 0 or v > 1000) return e.say("not a valid border: {s}", .{text});
+        var buf: [200]u8 = undefined;
+        var sb: [512]u8 = undefined;
+        const label = fitLabel(&buf, "Set Border on {s}{s}", .{ pathLabel(e.src.items[s].path), e.recSuffix(&sb) });
+        const ops = [_]Op{.{ .prop = .border, .value = .{ .number = v } }};
+        _ = e.commit(s, &ops, label) catch |err| return e.refuse(label, err);
+    }
+
     // ── events ───────────────────────────────────────────────────────────────────────────────
 
     fn runCmd(e: *Editor, c: Cmd) !void {
@@ -3646,12 +4337,16 @@ const Editor = struct {
     fn inputFor(e: *Editor, node: Id) ?*kit.TextInput {
         if (node == e.ids.open_path) return &e.open_field;
         if (node == e.ids.prop_edit) return &e.prop_input;
+        if (node == e.pn.search) return &e.ap_input;
+        if (node == e.pn.border) return &e.border_input;
         return null;
     }
 
     fn focusedInput(e: *Editor) ?*kit.TextInput {
         if (e.open_field.isFocused()) return &e.open_field;
         if (e.prop_input.isFocused()) return &e.prop_input;
+        if (e.ap_input.isFocused()) return &e.ap_input;
+        if (e.border_input.isFocused()) return &e.border_input;
         return null;
     }
 
@@ -3672,6 +4367,7 @@ const Editor = struct {
             .reset => if (ev.node == e.ids.grid) try e.onReset(ev.index) else if (ev.node == e.ids.tgrid) try e.resetTransition(),
             .edit_request => if (ev.node == e.ids.grid or ev.node == e.ids.tgrid) try e.beginPropEdit(ev.node, ev.index, ev.aux),
             .color_request => if (ev.node == e.ids.grid) try e.beginPropEdit(ev.node, ev.index, 0),
+            .pick_request => if (ev.node == e.ids.grid) try e.onPickRequest(ev.index),
             .value_changed => if (ev.node == e.ids.st_slider) try e.onSlider(ev.value),
             .value_committed => if (ev.node == e.ids.st_slider and e.scrub.active) try e.rebuildProps(),
             .toggled => if (ev.node == e.ids.st_rec) {
@@ -3681,12 +4377,12 @@ const Editor = struct {
                     try e.afterPreviewChange();
                 }
             },
-            .clicked => if (ev.node == e.ids.st_add_cat) try e.stateAddCategory() else if (ev.node == e.ids.st_add) try e.stateAdd() else if (ev.node == e.ids.st_rename) {
+            .clicked => if (ev.node == e.pn.list) try e.chooseAsset(ev.index) else if (ev.node == e.ids.st_add_cat) try e.stateAddCategory() else if (ev.node == e.ids.st_add) try e.stateAdd() else if (ev.node == e.ids.st_rename) {
                 if (e.st_sel) |i| try e.beginStateRename(i) else e.say("select a category or a state to rename", .{});
             } else if (ev.node == e.ids.st_dup) try e.stateDuplicate() else if (ev.node == e.ids.st_del) try e.stateDelete() else if (ev.node == e.ids.st_play) try e.scrubPlay() else if (ev.node == e.ids.st_stop) try e.scrubEnd() else if (ev.node == e.ids.hit and e.doc_live) {
                 if (try e.docPoint(ev.x, ev.y)) |p| try e.select(try e.pickAt(p), false);
             },
-            .menu_activated => if (std.enums.fromInt(Cmd, ev.index)) |c| try e.runCmd(c),
+            .menu_activated => if (ev.index >= lang_base and ev.index < lang_base + max_langs) try e.setLanguage(ev.index - lang_base) else if (std.enums.fromInt(Cmd, ev.index)) |c| try e.runCmd(c),
             .selected => if (ev.node == e.ids.st_tree) {
                 if (ev.checked != false) {
                     // The editor's own selection (after a rename or an add) only moves the highlight: it previews nothing.
@@ -3700,6 +4396,8 @@ const Editor = struct {
                 // A Ctrl click that deselects leaves the first selected node as the selection.
                 const next: ?u32 = if (ev.checked != false) ev.index else e.controls.activeNode(e.ids.tree);
                 if (next == null or next.? < e.src.items.len) try e.select(next, true);
+            } else if (ev.node == e.pn.list) {
+                if (ev.checked != false) try e.refreshPreview(ev.index);
             } else if (ev.node == e.ids.pick_list) {
                 try e.controls.closePopup(e.ids.pick_pop);
                 if (ev.index < e.pick_names.items.len) {
@@ -3718,7 +4416,10 @@ const Editor = struct {
                     try e.openDoc(name);
                 }
             },
-            .popup_closed => if (ev.node == e.ids.open_pop) try e.controls.blur(),
+            .popup_closed => if (ev.node == e.ids.open_pop) try e.controls.blur() else if (ev.node == e.pn.pop) {
+                try e.controls.blur();
+                try e.setPreviewPath(null);
+            },
             .rename_request => if (ev.node == e.ids.tree) try e.beginRename(ev.index) else if (ev.node == e.ids.st_tree) try e.beginStateRename(ev.index),
             .drop => if (ev.node == e.ids.tree) try e.onDrop(ev.index, ev.aux),
             else => {},
@@ -3740,6 +4441,22 @@ const Editor = struct {
                     try e.controls.blur();
                 },
                 .changed => {},
+            }
+            return true;
+        }
+        if (e.ap_input.poll()) |ev| {
+            switch (ev) {
+                .submitted => try e.chooseAsset(e.controls.selectedIndex(e.pn.list) orelse 0),
+                .canceled => try e.closeAssetPop(),
+                .changed => try e.filterAssets(null),
+            }
+            return true;
+        }
+        if (e.border_input.poll()) |ev| {
+            switch (ev) {
+                .submitted => try e.commitBorder(),
+                .canceled => try e.closeAssetPop(),
+                .changed => try e.placeLines(),
             }
             return true;
         }
@@ -3862,6 +4579,14 @@ const Editor = struct {
             },
             else => {},
         };
+        // In the picker's search field the arrows move the highlighted row.
+        if (e.ap_input.isFocused() and e.controls.isPopupOpen(e.pn.pop)) switch (k) {
+            .up, .down, .page_up, .page_down => {
+                try e.apMove(k);
+                return e.handleEvents();
+            },
+            else => {},
+        };
         const used = if (e.focusedInput()) |input| input.key(k, mods) else false;
         if (!used) _ = try e.controls.key(k, mods);
         try e.handleEvents();
@@ -3886,6 +4611,8 @@ const Editor = struct {
         try e.controls.step(dt);
         try e.open_field.step(dt);
         try e.prop_input.step(dt);
+        try e.ap_input.step(dt);
+        try e.border_input.step(dt);
         if (e.flash_ttl > 0) e.flash_ttl -= dt;
         if (e.doc_live) try e.scrubStep(dt);
         // The tree carries every property written through its public path across a reload: an uncommitted preview must not.
@@ -4040,6 +4767,10 @@ const Gfx = struct {
     /// A transparent texel the canvas image shows while no document draws (its slot is the target's otherwise).
     blank: ?gpu.Texture = null,
     canvas_slot: usize = 0,
+    /// The asset picker's preview: its slot in `ui_tex`, the texture loaded for it (null: the blank texel) and the editor's `prev_gen` it was loaded for.
+    prev_slot: usize = 0,
+    prev: ?gpu.Texture = null,
+    prev_gen: u32 = 0,
     doc_tex: []?gpu.Texture = &.{},
     doc_gen: u32 = 0,
     /// The generation `loadDoc` last tried: a failure is not retried every frame, only after the next reload.
@@ -4048,13 +4779,14 @@ const Gfx = struct {
     layers: [4]gpu.Layer = undefined,
 
     fn init(a: Allocator, io: std.Io, device: gpu.Device, drawer: *gpu.Drawer, ed: *Editor) !Gfx {
-        var g: Gfx = .{ .a = a, .io = io, .device = device, .canvas_slot = ed.canvas_tex };
+        var g: Gfx = .{ .a = a, .io = io, .device = device, .canvas_slot = ed.canvas_tex, .prev_slot = ed.prev_tex };
         errdefer g.deinit(drawer);
         g.ui_tex = try a.alloc(?gpu.Texture, ed.screen.runtime.textureTableLen());
         @memset(g.ui_tex, null);
         const clear: [4]u8 = .{ 0, 0, 0, 0 };
         g.blank = try drawer.loadRgba(&clear, 1, 1, 4);
         g.ui_tex[g.canvas_slot] = g.blank;
+        g.ui_tex[g.prev_slot] = g.blank;
         for (ed.screen.runtime.model.textures, 0..) |t, i| {
             g.ui_tex[i] = try drawer.loadImage(if (std.mem.eql(u8, t.path, "icons.png")) icons_png else white_png, .{});
         }
@@ -4064,8 +4796,9 @@ const Gfx = struct {
     fn deinit(g: *Gfx, drawer: *gpu.Drawer) void {
         // The canvas image's slot borrows the target or the blank texel: only the others are ours.
         for (g.ui_tex, 0..) |maybe, i| if (maybe) |texture| {
-            if (i != g.canvas_slot) drawer.releaseTexture(texture);
+            if (i != g.canvas_slot and i != g.prev_slot) drawer.releaseTexture(texture);
         };
+        if (g.prev) |texture| drawer.releaseTexture(texture);
         if (g.blank) |texture| drawer.releaseTexture(texture);
         g.a.free(g.ui_tex);
         g.releaseDoc(drawer);
@@ -4093,12 +4826,29 @@ const Gfx = struct {
         }
     }
 
+    /// The picker's preview image, read from the project directory; a missing or bad file shows nothing.
+    fn loadPreview(g: *Gfx, drawer: *gpu.Drawer, ed: *Editor) void {
+        if (g.prev) |texture| drawer.releaseTexture(texture);
+        g.prev = null;
+        const rel = ed.prev_path orelse return;
+        const path = std.fs.path.join(g.a, &.{ ed.dir, rel }) catch return;
+        defer g.a.free(path);
+        const bytes = std.Io.Dir.cwd().readFileAlloc(g.io, path, g.a, .limited(64 << 20)) catch return;
+        defer g.a.free(bytes);
+        g.prev = drawer.loadImage(bytes, .{}) catch null;
+    }
+
     /// A failure of the document's textures or target (a GPU out of memory) drops the document's layer for the frame and is
     /// logged once; the editor still draws.
     fn frame(g: *Gfx, drawer: *gpu.Drawer, ed: *Editor) !gpu.Frame {
         var n: usize = 0;
         var doc_frame: ?ui.Frame = null;
         g.ui_tex[g.canvas_slot] = g.blank.?;
+        if (g.prev_gen != ed.prev_gen) {
+            g.loadPreview(drawer, ed);
+            g.prev_gen = ed.prev_gen;
+        }
+        g.ui_tex[g.prev_slot] = g.prev orelse g.blank.?;
         if (ed.doc_live) blk: {
             if (g.doc_gen != ed.tex_gen) {
                 if (g.doc_tried == ed.tex_gen) break :blk;
@@ -4183,11 +4933,14 @@ fn runShot(init: std.process.Init, o: Options, path: []const u8) !void {
         for ([_][]const u8{ "Main/Rest/Mid/Canvas", "Tree" }) |path_try| {
             if (try ed.selectPath(path_try)) break;
         } else if (ed.src.items.len > 1) try ed.select(1, false);
+        if (o.shot_node) |p| if (!try ed.selectPath(p)) std.debug.print("ui-editor: --shot-node {s}: no such node\n", .{p});
         // An edit shows in the inspector and the status bar; a px-sized selection shows its handles. A previewed state records it.
         try ed.step(0.1);
-        try ed.stateAdd();
-        try ed.controls.selectTab(ed.ids.tabs, 1);
-        if (ed.sel) |sel| if (ed.src.items[sel].rt != none) {
+        // An asset shot (--shot-node) shows the inspector as it is: no state, no edit.
+        const plain = o.shot_node != null;
+        if (!plain) try ed.stateAdd();
+        if (!plain) try ed.controls.selectTab(ed.ids.tabs, 1);
+        if (!plain) if (ed.sel) |sel| if (ed.src.items[sel].rt != none) {
             const x = ed.doc.runtime.nodes[ed.src.items[sel].rt].p.offset[0];
             const ops = [_]Op{.{ .prop = .x, .value = .{ .number = x + 6 } }};
             _ = ed.commit(sel, &ops, "Set X") catch |err| ed.refuse("Set X", err);
@@ -4196,6 +4949,10 @@ fn runShot(init: std.process.Init, o: Options, path: []const u8) !void {
             const p = try ed.docToEditor(ed.canvas[0] * 0.2, ed.canvas[1] * 0.4);
             try ed.hoverAt(p[0], p[1]);
         }
+        try ed.step(0.1);
+        try ed.step(0.1);
+        if (o.shot_lang) |name| try ed.shotLanguage(name);
+        if (o.shot_pick) |kind| if (ed.sel) |sel| try ed.openAssetPop(kind, sel);
         try ed.step(0.1);
         try ed.step(0.1);
         const display = try gfx.frame(&drawer, ed);
@@ -5883,6 +6640,341 @@ const Check = struct {
         c.expectPaths("Panel,Panel/Sprite,Container,Container/Sprite,Container/Text,Loop", "all redone");
     }
 
+
+    // ── assets (U6c): pickers, language preview, a screen built from nothing ──
+
+    /// The glyphs a text node draws: a plain localized key is shaped, not stored, so its length is what shows.
+    fn glyphs(c: *Check, path: []const u8) !usize {
+        const ed = c.ed;
+        const f = try ed.doc.collect();
+        const span = ed.doc.commands(ed.doc.runtime.find(path) orelse return error.NoSuchNode) orelse return 0;
+        var n: usize = 0;
+        for (f.list.commands[span.begin..span.end]) |command| {
+            if (command == .glyph) n += 1;
+        }
+        return n;
+    }
+
+    fn replaceOnce(c: *Check, text: []const u8, from: []const u8, to: []const u8) ![]u8 {
+        const at = std.mem.indexOf(u8, text, from) orelse {
+            std.debug.print("ui-editor check: pattern missing: {s}\n", .{from});
+            return error.PatternMissing;
+        };
+        return std.mem.concat(c.a, u8, &.{ text[0..at], to, text[at + from.len ..] });
+    }
+
+    /// Writes check output when a byte-exact comparison fails, so the expected text can be read.
+    fn expectText(c: *Check, file: []const u8, want: []const u8, what: []const u8) void {
+        const now = c.fileNow(file) catch return c.expect(false, "{s}: cannot read the file", .{what});
+        defer c.a.free(now);
+        const ok = std.mem.eql(u8, now, want);
+        if (!ok) std.debug.print("---- {s}: wanted\n{s}\n---- got\n{s}\n----\n", .{ what, want, now });
+        c.expect(ok, "{s}: the file is not as expected", .{what});
+    }
+
+    /// Opens the picker of row `row` of the selected node (a click on its Pick button).
+    fn openPick(c: *Check, row: []const u8) !void {
+        try c.clickId(try c.rowPart(try c.propRow(row), "Pick"));
+        try c.frame(0.05);
+        const open = c.ed.controls.isPopupOpen(c.ed.pn.pop);
+        if (!open) for (c.ed.log.items[c.ed.log.items.len -| 3 ..]) |l| std.debug.print("  console: {s}\n", .{l});
+        c.expect(open, "the Pick button of {s} opens the picker", .{row});
+    }
+
+    /// Types `q` into the search field of the open picker and presses Enter: the highlighted row is chosen.
+    fn searchChoose(c: *Check, q: []const u8) !void {
+        try c.ed.typed(q);
+        try c.frame(0.05);
+        try c.ed.key(.enter, .{});
+        try c.frame(0.1);
+        c.expect(!c.ed.controls.isPopupOpen(c.ed.pn.pop), "choosing closes the picker", .{});
+    }
+
+    /// Warm frames, then counted ones: none allocates.
+    fn idleFrames(c: *Check, what: []const u8) !void {
+        const counter = c.counter orelse return error.NoCounter;
+        // The poll of the sources runs once a second: warm past it.
+        for (0..24) |_| try c.frame(0.1);
+        const b0 = counter.allocated_bytes;
+        const n0 = counter.alloc_index;
+        for (0..14) |i| {
+            const before = counter.alloc_index;
+            try c.frame(0.1);
+            if (counter.alloc_index != before) std.debug.print("  idle frame {d} allocated\n", .{i});
+        }
+        c.expect(counter.allocated_bytes == b0 and counter.alloc_index == n0, "idle frames with {s} allocate {d} bytes in {d} calls", .{ what, counter.allocated_bytes - b0, counter.alloc_index - n0 });
+        c.measured_bytes += counter.allocated_bytes - b0;
+        c.measured_calls += counter.alloc_index - n0;
+    }
+
+    fn assets(c: *Check, dir: []const u8) !void {
+        const ed = c.ed;
+        const a = c.a;
+        const file = try std.fs.path.join(a, &.{ dir, "Start.ui.zon" });
+        defer a.free(file);
+        const t0 = try c.fileNow(file);
+        defer a.free(t0);
+        try c.frame(0.1);
+
+        // What loaded.
+        const as = &(ed.assets orelse return error.NoAssets);
+        c.expect(as.textures.len == 3 and as.palette.len == 3, "assets: {d} textures, {d} palette colors", .{ as.textures.len, as.palette.len });
+        c.expect(as.hasStyle("title") and as.hasStyle("body") and as.hasStyle("small"), "the font map's styles are known", .{});
+        const loc = ed.locOf() orelse return error.NoLoc;
+        c.expect(loc.locales.len == 4 and loc.locales[0].kind == .source and loc.locales[1].kind == .translation and loc.locales[2].kind == .pseudo and loc.locales[3].kind == .length, "the catalog has source, fr, pseudo and +35%", .{});
+        c.expect(loc.has("UI.play") and loc.has("UI.shop") and !loc.has("UI.nope"), "keys are found by name", .{});
+        c.expect(ed.menu.view[ed.menu.view.len - 1].sub.len == 5 and !ed.menu.view[ed.menu.view.len - 1].disabled, "the Language menu lists the locales and keys mode", .{});
+        c.expect(!c.logHas("not in the loc catalog"), "no key is missing", .{});
+
+        // Language preview: editor-only, never written.
+        const hist = c.historyCount();
+        const en = try c.glyphs("Title");
+        c.expect(en == "Play now".len - 1 or en == "Play now".len, "the source language shows ({d} glyphs)", .{en});
+        try ed.setLanguage(1);
+        try c.frame(0.1);
+        const fr = try c.glyphs("Title");
+        c.expect(fr == "Jouer maintenant".len - 1 or fr == "Jouer maintenant".len, "French shows ({d} glyphs)", .{fr});
+        try ed.setLanguage(2);
+        try c.frame(0.1);
+        const pseudo = try c.glyphs("Title");
+        c.expect(pseudo > en, "pseudo-localization shows ({d} glyphs)", .{pseudo});
+        try ed.setLanguage(3);
+        try c.frame(0.1);
+        const longer = try c.glyphs("Title");
+        c.expect(longer * 100 >= en * 135, "+35% length shows ({d} glyphs)", .{longer});
+        try ed.setLanguage(4);
+        try c.frame(0.1);
+        const keys = try c.glyphs("Title");
+        c.expect(keys == "UI.play".len, "keys mode shows the key ({d} glyphs)", .{keys});
+        try ed.onEvent(.{ .kind = .menu_activated, .node = ed.ids.stage, .index = lang_base + 1 });
+        try c.frame(0.1);
+        c.expect(ed.lang == 1 and (try c.glyphs("Title")) == fr, "the View menu switches the language", .{});
+        c.expect(ed.menu.view[ed.menu.view.len - 1].sub[1].checked and !ed.menu.view[ed.menu.view.len - 1].sub[0].checked, "the menu marks it", .{});
+        c.expectFile(file, t0, "a language switch writes nothing");
+        c.expect(c.historyCount() == hist, "and records nothing", .{});
+        // A file change reloads with the language kept.
+        try ed.setLanguage(2);
+        try c.frame(0.1);
+
+        // A write while a language shows: the text is the key, in the file.
+        try ed.setLanguage(0);
+        try c.frame(0.1);
+
+        // Texture: a hover (arrow keys) writes nothing, Enter writes.
+        _ = try ed.selectPath("Box");
+        try c.frame(0.1);
+        try c.openPick("Texture");
+        c.expect(ed.controls.selectedIndex(ed.pn.list) == 1, "the picker highlights the current texture", .{});
+        try ed.key(.down, .{});
+        try ed.key(.up, .{});
+        try ed.key(.down, .{});
+        try c.frame(0.05);
+        c.expectFile(file, t0, "a highlighted row is not written");
+        c.expect(c.historyCount() == hist, "and is no history step", .{});
+        try ed.key(.escape, .{});
+        try c.frame(0.05);
+        c.expect(!ed.controls.isPopupOpen(ed.pn.pop), "Escape closes the picker", .{});
+        c.expectFile(file, t0, "Escape writes nothing");
+        try c.openPick("Texture");
+        try ed.typed("gem");
+        try c.frame(0.05);
+        c.expect(ed.ap.rows.items.len == 1, "the search narrows the list ({d})", .{ed.ap.rows.items.len});
+        try ed.key(.enter, .{});
+        try c.frame(0.1);
+        const t1 = try c.replaceOnce(t0, ".sprite = .{ .tex = \"tex/frame.png\" }", ".sprite = .{ .tex = \"tex/gem.png\" }");
+        defer a.free(t1);
+        c.expectText(file, t1, "the texture pick");
+        try c.undoRedo(file, t0, t1, "Box", "Box", "texture pick");
+
+        // Nine-slice: a click on a row, then the border.
+        _ = try ed.selectPath("Panel");
+        try c.frame(0.1);
+        try c.openPick("Texture");
+        c.expect((try ed.screen.read(ed.pn.border)).visible and (try ed.screen.read(ed.pn.lines[0])).visible, "a nine-slice shows the border field and the slice lines", .{});
+        try c.clickRow(ed.pn.list, 2);
+        try c.frame(0.1);
+        const t2 = try c.replaceOnce(t1, ".nine = .{ .tex = \"tex/frame.png\", .border = 6 }", ".nine = .{ .tex = \"tex/gem.png\", .border = 6 }");
+        defer a.free(t2);
+        c.expectText(file, t2, "the nine-slice texture pick");
+        try c.undoRedo(file, t1, t2, "Panel", "Panel", "nine texture pick");
+        try c.openPick("Texture");
+        const line_before = (try c.rect(ed.pn.lines[0])).x;
+        try c.clickId(ed.pn.border);
+        ed.border_input.setValue("");
+        try ed.typed("12");
+        try c.frame(0.05);
+        c.expect((try c.rect(ed.pn.lines[0])).x > line_before, "the slice line follows the Border field", .{});
+        c.expectFile(file, t2, "typing a border writes nothing");
+        try ed.key(.enter, .{});
+        try c.frame(0.1);
+        const t3 = try c.replaceOnce(t2, ".border = 6", ".border = 12");
+        defer a.free(t3);
+        c.expectText(file, t3, "the border edit");
+        try c.undoRedo(file, t2, t3, "Panel", "Panel", "border edit");
+        try ed.key(.escape, .{});
+        try c.frame(0.05);
+
+        // Palette: a name is written, not hex; hex stays possible.
+        _ = try ed.selectPath("Title");
+        try c.frame(0.1);
+        try c.openPick("Tint");
+        c.expect(ed.ap.rows.items.len == 3, "the palette lists its colors", .{});
+        try c.searchChoose("sky");
+        const t4 = try c.replaceOnce(t3, ".str = .{ .key = \"UI.play\" } }", ".str = .{ .key = \"UI.play\" }, .tint = \"sky\" }");
+        defer a.free(t4);
+        c.expectText(file, t4, "the palette pick");
+        try c.undoRedo(file, t3, t4, "Title", "Title", "palette pick");
+        const tint_row = try c.propRow("Tint");
+        c.expect(std.mem.eql(u8, ed.props.items[tint_row].label, "sky"), "the row names the palette color (\"{s}\")", .{ed.props.items[tint_row].label});
+        try c.gridType("Tint", "Swatch", "#FF0000");
+        const t5 = try c.replaceOnce(t4, ".tint = \"sky\"", ".tint = \"#FF0000\"");
+        defer a.free(t5);
+        c.expectText(file, t5, "a hex tint stays possible");
+        try c.undoRedo(file, t4, t5, "Title", "Title", "hex tint");
+
+        // Text style: the dropdown lists the font map.
+        const st = try c.propRow("Style");
+        try c.clickId(try c.rowPart(st, "Drop"));
+        c.expect(ed.controls.isPopupOpen(ed.ids.drop_pop), "the style dropdown opens", .{});
+        try c.clickId(ed.controls.rowNode(ed.ids.drop_list, 0) orelse return error.NoRow);
+        try c.frame(0.1);
+        const t6 = try c.replaceOnce(t5, ".style = \"title\"", ".style = \"body\"");
+        defer a.free(t6);
+        c.expectText(file, t6, "the style pick");
+        try c.undoRedo(file, t5, t6, "Title", "Title", "style pick");
+
+        // Loc key.
+        try c.openPick("Key");
+        c.expect(ed.ap.rows.items.len == 3 and std.mem.indexOf(u8, ed.ap.labels.items[0], "Play now") != null, "the key list shows keys with their source text (\"{s}\")", .{ed.ap.labels.items[0]});
+        try c.searchChoose("shop");
+        const t7 = try c.replaceOnce(t6, "\"UI.play\"", "\"UI.shop\"");
+        defer a.free(t7);
+        c.expectText(file, t7, "the key pick");
+        try c.undoRedo(file, t6, t7, "Title", "Title", "key pick");
+        while (ed.history.undoEntry() != null) try ed.stepHistory(true);
+        try c.frame(0.1);
+        c.expectFile(file, t0, "everything undone");
+        c.expect(!c.logHas("failed"), "no write was rejected", .{});
+
+        // A refusal: a generated node.
+        const lines_before = ed.log.items.len;
+        const gen = ed.findPath("Gen") orelse return error.NoSuchPath;
+        try ed.openAssetPop(.texture, gen);
+        c.expect(!ed.controls.isPopupOpen(ed.pn.pop) and ed.log.items.len > lines_before and c.logHas("a spec generated"), "the picker does not open on a generated node", .{});
+        c.expectFile(file, t0, "and nothing is written");
+
+        // Recording into a state: the pick becomes a patch of the state, the base is untouched.
+        _ = try ed.selectPath("Box");
+        try c.pickRow(.{ .kind = .state, .cat = "mode", .name = "alt" });
+        c.expect(ed.recTarget() != null, "a state is the recording target", .{});
+        _ = try ed.selectPath("Box");
+        try c.tab(0);
+        try c.frame(0.1);
+        try c.openPick("Tint");
+        try c.searchChoose("gold");
+        const t8 = try c.replaceOnce(t0, ".alt = .{.{ \"Box\", .alpha, 100 }}", ".alt = .{.{ \"Box\", .alpha, 100 }, .{ \"Box\", .tint, \"gold\" }}");
+        defer a.free(t8);
+        c.expectText(file, t8, "a palette pick while recording writes a patch");
+        try c.undoRedo(file, t0, t8, "Box", "Box", "recorded tint");
+        while (ed.history.undoEntry() != null) try ed.stepHistory(true);
+        try c.frame(0.1);
+        c.expectFile(file, t0, "undone again");
+        try c.tab(0);
+        try c.frame(0.1);
+
+        // A key the catalog lacks, and a style nobody knows, are flagged.
+        const odd = try c.replaceOnce(t0, "\"UI.play\"", "\"UI.nope\"");
+        defer a.free(odd);
+        const odd2 = try c.replaceOnce(odd, ".style = \"title\"", ".style = \"weird\"");
+        defer a.free(odd2);
+        try std.Io.Dir.cwd().writeFile(c.io, .{ .sub_path = file, .data = odd2 });
+        try ed.checkReload();
+        try c.frame(0.2);
+        try c.frame(1.1);
+        _ = try ed.selectPath("Title");
+        try c.frame(0.1);
+        c.expect(c.logHas("not in the loc catalog: UI.nope"), "a missing key is said in the console", .{});
+        _ = try c.propRow("Key (missing)");
+        _ = try c.propRow("Style (unknown)");
+        try std.Io.Dir.cwd().writeFile(c.io, .{ .sub_path = file, .data = t0 });
+        try ed.checkReload();
+        try c.frame(0.2);
+        try c.frame(1.1);
+
+        // Idle frames allocate nothing: with a language on the canvas, and with a picker open on top of it.
+        try ed.setLanguage(2);
+        _ = try ed.selectPath("Panel");
+        try c.frame(0.1);
+        try c.idleFrames("pseudo-localization");
+        try c.openPick("Texture");
+        try c.idleFrames("the picker and pseudo-localization");
+        try ed.key(.escape, .{});
+        try c.frame(0.1);
+        try ed.setLanguage(0);
+        c.expectFile(file, t0, "the whole script leaves the file as it was");
+    }
+
+
+    /// A screen built from nothing: File > New, a nine-slice panel, a tinted sprite and a styled, localized, tinted text, every value
+    /// from a picker; it bakes, and the file is exactly `scratch_expected`.
+    fn assetsScratch(c: *Check, dir: []const u8) !void {
+        const ed = c.ed;
+        const a = c.a;
+        try c.menuPick("MenuBar/item1", &.{"Menu0/r2"});
+        c.expect(std.mem.eql(u8, ed.doc_name, "NewScreen") and ed.doc_live, "File > New opens NewScreen (\"{s}\")", .{ed.doc_name});
+        const file = try std.fs.path.join(a, &.{ dir, "NewScreen.ui.zon" });
+        defer a.free(file);
+        // The panel.
+        _ = try ed.selectPath("");
+        try ed.runCmd(.add_nine);
+        c.expectSel("Nine", "a nine-slice");
+        try c.frame(0.1);
+        try c.openPick("Texture");
+        try c.searchChoose("frame");
+        try c.openPick("Texture");
+        try c.clickId(ed.pn.border);
+        ed.border_input.setValue("");
+        try ed.typed("6");
+        try ed.key(.enter, .{});
+        try c.frame(0.1);
+        try ed.key(.escape, .{});
+        try c.frame(0.1);
+        // The sprite.
+        _ = try ed.selectPath("");
+        try ed.runCmd(.add_sprite);
+        c.expectSel("Sprite", "a sprite");
+        try c.frame(0.1);
+        try c.openPick("Texture");
+        try c.searchChoose("gem");
+        try c.openPick("Tint");
+        try c.searchChoose("gold");
+        // The text.
+        _ = try ed.selectPath("");
+        try ed.runCmd(.add_text);
+        c.expectSel("Text", "a text");
+        try c.frame(0.1);
+        try c.openPick("Text");
+        try c.searchChoose("quests");
+        const st = try c.propRow("Style");
+        try c.clickId(try c.rowPart(st, "Drop"));
+        try c.clickId(ed.controls.rowNode(ed.ids.drop_list, 2) orelse return error.NoRow);
+        try c.frame(0.1);
+        try c.openPick("Tint");
+        try c.searchChoose("ink");
+        try c.checkReloadNow();
+        c.expect(ed.doc_live and ed.reload.?.diagnostic() == null, "the screen bakes", .{});
+        c.expectText(file, scratch_expected, "the screen built from pickers");
+        c.expect(ed.doc.runtime.find("Nine") != null and ed.doc.runtime.find("Sprite") != null and ed.doc.runtime.find("Text") != null, "the runtime has its nodes", .{});
+        try ed.setLanguage(1);
+        try c.frame(0.1);
+        const fr = try c.glyphs("Text");
+        try ed.setLanguage(0);
+        try c.frame(0.1);
+        const en = try c.glyphs("Text");
+        c.expect(en > 0 and fr > en, "the localized text draws ({d} glyphs, {d} in French)", .{ en, fr });
+        c.expectText(file, scratch_expected, "and the previewed language wrote nothing");
+    }
+
     /// Menus, pickers and the name editor, opened and closed: counted by the caller.
     fn structureFrames(c: *Check) !void {
         const ed = c.ed;
@@ -6760,6 +7852,59 @@ fn statesCheck(init: std.process.Init, root: []const u8, check: *Check) !void {
     check.failed += sc.failed;
 }
 
+fn assetsCheck(init: std.process.Init, root: []const u8, check: *Check) !void {
+    const io = init.io;
+    const cwd = std.Io.Dir.cwd();
+    const dir = try std.fs.path.join(init.gpa, &.{ root, "assets" });
+    defer init.gpa.free(dir);
+    try cwd.deleteTree(io, dir);
+    var probe = Check{ .a = init.gpa, .io = io, .ed = undefined, .root = root };
+    try probe.copyDir(assets_testdata, dir);
+    var counter = std.testing.FailingAllocator.init(init.gpa, .{});
+    const ed = try Editor.create(counter.allocator(), io, .mouse, .{ .project = dir });
+    defer ed.destroy();
+    ed.setView(.{ 1280, 720 }, 1);
+    var sc: Check = .{ .a = init.gpa, .io = io, .ed = ed, .root = root, .counter = &counter };
+    try ed.step(0.1);
+    sc.assets(dir) catch |err| {
+        std.debug.print("ui-editor check: assets script error {s}\n", .{@errorName(err)});
+        for (ed.log.items) |l| std.debug.print("  console: {s}\n", .{l});
+        return err;
+    };
+    std.debug.print("ui-editor assets check: {d} checks passed, {d} failed\n", .{ sc.passed, sc.failed });
+    check.passed += sc.passed;
+    check.failed += sc.failed;
+}
+
+const assets_testdata = "tools/ui-editor-testdata/assets";
+
+/// The file the editor builds from nothing in `assetsScratch`.
+const scratch_expected = @embedFile("ui-editor-testdata/assets-expected/NewScreen.ui.zon");
+
+fn assetsScratchCheck(init: std.process.Init, root: []const u8, check: *Check) !void {
+    const io = init.io;
+    const cwd = std.Io.Dir.cwd();
+    const dir = try std.fs.path.join(init.gpa, &.{ root, "assets-new" });
+    defer init.gpa.free(dir);
+    try cwd.deleteTree(io, dir);
+    var probe = Check{ .a = init.gpa, .io = io, .ed = undefined, .root = root };
+    try probe.copyDir(assets_testdata, dir);
+    var counter = std.testing.FailingAllocator.init(init.gpa, .{});
+    const ed = try Editor.create(counter.allocator(), io, .mouse, .{ .project = dir });
+    defer ed.destroy();
+    ed.setView(.{ 1280, 720 }, 1);
+    var sc: Check = .{ .a = init.gpa, .io = io, .ed = ed, .root = root, .counter = &counter };
+    try ed.step(0.1);
+    sc.assetsScratch(dir) catch |err| {
+        std.debug.print("ui-editor check: from-scratch script error {s}\n", .{@errorName(err)});
+        for (ed.log.items) |l| std.debug.print("  console: {s}\n", .{l});
+        return err;
+    };
+    std.debug.print("ui-editor from-scratch check: {d} checks passed, {d} failed\n", .{ sc.passed, sc.failed });
+    check.passed += sc.passed;
+    check.failed += sc.failed;
+}
+
 fn runCheck(init: std.process.Init, o: Options) !void {
     const io = init.io;
     const cwd = std.Io.Dir.cwd();
@@ -6813,6 +7958,8 @@ fn runCheck(init: std.process.Init, o: Options) !void {
     try inspectCheck(init, root, &check);
     try structureCheck(init, root, &check);
     try statesCheck(init, root, &check);
+    try assetsCheck(init, root, &check);
+    try assetsScratchCheck(init, root, &check);
     try check.atomicChecks();
     try check.copyChecks();
     check.historyOomCheck();
@@ -6857,6 +8004,17 @@ const Window = struct {
         try ctx.agent.addScreen(null, &w.ed.screen);
         try ctx.agent.register("snapshot", w, cmdSnapshot);
         try ctx.agent.register("expect_snapshot", w, cmdExpectSnapshot);
+        try ctx.agent.register("pick_texture", w, cmdPickTexture);
+    }
+
+    /// Selects the source node at the path in `args` and opens its texture picker (what a click on its Pick button does).
+    fn cmdPickTexture(ud: ?*anyopaque, args: []const u8) anyerror!void {
+        const w: *Window = @ptrCast(@alignCast(ud.?));
+        const s = w.ed.findPath(args) orelse return error.NoSuchPath;
+        try w.ed.select(s, false);
+        try w.ed.openAssetPop(.texture, s);
+        try w.ed.handleEvents();
+        if (!w.ed.controls.isPopupOpen(w.ed.pn.pop)) return error.PickerDidNotOpen;
     }
 
     fn cmdSnapshot(ud: ?*anyopaque, _: []const u8) anyerror!void {

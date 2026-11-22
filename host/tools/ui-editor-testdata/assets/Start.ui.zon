@@ -1,0 +1,16 @@
+// A small screen for the editor's assets check.
+.{
+    .kind = .screen,
+    .name = "Start",
+    .canvas = .{ 320, 240 },
+    .root = .{
+        .name = "Root",
+        .children = .{
+            .{ .name = "Title", .size = .{ .w = 200, .h = 40 }, .offset = .{ 20, 20 }, .text = .{ .style = "title", .str = .{ .key = "UI.play" } } },
+            .{ .name = "Box", .size = .{ .w = 48, .h = 48 }, .offset = .{ 20, 80 }, .sprite = .{ .tex = "tex/frame.png" } },
+            .{ .name = "Panel", .size = .{ .w = 120, .h = 60 }, .offset = .{ 100, 80 }, .nine = .{ .tex = "tex/frame.png", .border = 6 } },
+            .{ .name = "Gen", .generated = true, .size = .{ .w = 20, .h = 20 }, .offset = .{ 250, 80 }, .sprite = .{ .tex = "tex/gem.png" } },
+        },
+    },
+    .states = .{ .mode = .{ .alt = .{.{ "Box", .alpha, 100 }} } },
+}

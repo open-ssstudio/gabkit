@@ -1,0 +1,7 @@
+.{
+    .families = .{
+        .{ .name = "title", .size = 28, .file = "NotoSans.ttf.zst" },
+        .{ .name = "body", .size = 16, .file = "NotoSans.ttf.zst" },
+        .{ .name = "small", .size = 12, .file = "NotoSans.ttf.zst" },
+    },
+}
