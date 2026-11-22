@@ -1,5 +1,6 @@
 pub const schema = @import("schema.zig");
 pub const zon = @import("zon.zig");
+pub const zon_edit = @import("zon_edit.zig");
 pub const uib = @import("uib.zig");
 pub const bake = @import("bake.zig");
 pub const bindings = @import("bindings.zig");
@@ -18,6 +19,8 @@ pub const twin = @import("twin.zig");
 
 test {
     _ = zon;
+    _ = zon_edit;
+    _ = @import("zon_edit_test.zig");
     _ = uib;
     _ = bake;
     _ = reload;
