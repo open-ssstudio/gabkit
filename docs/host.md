@@ -108,7 +108,9 @@ selected.
   holds that marker, an empty directory is reused, and anything else is refused (`CopyDestinationNotEmpty`), as are a
   file, a symlink, a DIR equal to, inside or containing the project, and a DIR equal to or containing the working
   directory or `$HOME`. Copies made before the marker existed must be deleted once by hand. With no project the editor copies `tools/dataviews` to
-  `<scratch>/ui-editor-default` (scratch defaults to `artifacts/scratch-editor`), so a plain run never edits tracked files.
+  `<scratch>/ui-editor-default` (scratch defaults to `artifacts/scratch-editor`) once and reuses that copy on later runs,
+  so a plain run never edits tracked files and keeps its edits; delete the copy to start from the sample again. The status
+  bar says when the open project is a copy. A `..` through a directory that does not exist is refused.
 - **`--check`** runs the headless checks (inspector edits, atomic writes, copies, undo, 0 bytes per warm frame for drags
   and previews); **`--shot FILE.png`** renders the editor on a copy.
 - **Agent commands** (agent control, below): `snapshot` stores the open document's file text and `expect_snapshot`
