@@ -742,18 +742,46 @@ pub const Source = struct {
         return s.get(c, state) orelse error.StateNotFound;
     }
 
-    /// The node a patch path addresses in this file (the root for ""), if the file declares it.
+    /// The node a patch path addresses in this file (the root for ""), if the file declares it. Each segment is a child's
+    /// baked key, `mount/name` for a mounted child: the longest key that matches wins (as the baker resolves them), then a
+    /// plain name nobody else shares.
     fn patchTarget(s: *const Source, path: []const u8) Error!?NodeRef {
         const root = s.rootNode() orelse return null;
-        var names: std.ArrayList([]const u8) = .empty;
-        defer names.deinit(s.gpa);
-        try names.append(s.gpa, "");
-        if (path.len != 0) {
-            var it = std.mem.splitScalar(u8, path, '/');
-            while (it.next()) |part| try names.append(s.gpa, part);
-        }
         var ordinal: u32 = 0;
-        return if (s.descend(root, names.items, &ordinal)) |o| .{ .ordinal = o } else null;
+        return if (s.descendKeys(root, path, &ordinal)) |o| .{ .ordinal = o } else null;
+    }
+
+    /// `ordinal` is the ordinal of `node`; `rest` is the path below it.
+    fn descendKeys(s: *const Source, node: Index, rest: []const u8, ordinal: *u32) ?u32 {
+        if (rest.len == 0) return ordinal.*;
+        ordinal.* += 1;
+        var b: [2]Index = undefined;
+        const kids = s.children(node, &b);
+        var end = rest.len;
+        while (true) {
+            const prefix = rest[0..end];
+            var hit: ?usize = null;
+            for (kids, 0..) |c, i| if (s.keyMatches(c, prefix)) {
+                if (hit != null) return null;
+                hit = i;
+            };
+            if (hit) |h| return s.descendKid(kids, h, if (end == rest.len) "" else rest[end + 1 ..], ordinal);
+            end = std.mem.lastIndexOfScalar(u8, rest[0..end], '/') orelse break;
+        }
+        // A mounted child by its plain name, while no other child has it.
+        const first = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
+        var hit: ?usize = null;
+        for (kids, 0..) |c, i| if (s.nameIs(c, rest[0..first])) {
+            if (hit != null) return null;
+            hit = i;
+        };
+        const h = hit orelse return null;
+        return s.descendKid(kids, h, if (first == rest.len) "" else rest[first + 1 ..], ordinal);
+    }
+
+    fn descendKid(s: *const Source, kids: []const Index, h: usize, rest: []const u8, ordinal: *u32) ?u32 {
+        for (kids[0..h]) |c| ordinal.* += s.subtreeSize(c);
+        return s.descendKeys(kids[h], rest, ordinal);
     }
 
     /// Whether a patch of the state addresses a node a spec generated.
@@ -785,7 +813,10 @@ pub const Source = struct {
             var ib: [2]Index = undefined;
             const parts = s.elements(item, &ib) orelse continue;
             if (parts.len != 3 or !s.literalIs(parts[0], path)) continue;
-            if (s.ast.nodeTag(parts[1]) != .enum_literal or !std.mem.eql(u8, s.ast.tokenSlice(s.ast.nodeMainToken(parts[1])), @tagName(prop))) continue;
+            if (s.ast.nodeTag(parts[1]) != .enum_literal) continue;
+            const raw = s.ast.tokenSlice(s.ast.nodeMainToken(parts[1]));
+            const same = if (raw.len != 0 and raw[0] == '@') Source.quotedIs(raw[1..], @tagName(prop)) else std.mem.eql(u8, raw, @tagName(prop));
+            if (!same) continue;
             return .{ .index = index, .value = parts[2] };
         }
         return null;
@@ -800,8 +831,11 @@ pub const Source = struct {
     }
 
     fn nodeSelects(n: *const schema.Node, key: []const u8, state: ?[]const u8) bool {
-        if (hitsSelection(n.state, key, state)) return true;
-        for (n.overrides) |p| if (p.prop == .state and hitsSelection(p.value.state, key, state)) return true;
+        // An instance's own `.state` and `.state` overrides name the component's categories, not this document's.
+        if (n.instance == null) {
+            if (hitsSelection(n.state, key, state)) return true;
+            for (n.overrides) |p| if (p.prop == .state and hitsSelection(p.value.state, key, state)) return true;
+        }
         for (n.children) |*c| if (nodeSelects(c, key, state)) return true;
         return false;
     }
@@ -1012,8 +1046,8 @@ pub const Source = struct {
     }
 
     /// Sets, or when a patch of the same node and property exists replaces, a patch of a state. `node_path` is the
-    /// node's path below the root (`""` for the root, `mount/name` segments as the baker keys them); the node must be
-    /// declared in this file.
+    /// node's path below the root (`""` for the root; a mounted child's segment is its key `mount/name`, as the baker keys
+    /// it); the node must be declared in this file.
     pub fn setPatch(s: *Source, category: []const u8, state: []const u8, node_path: []const u8, prop: schema.Property, value: schema.Value) Error!void {
         defer s.commit();
         errdefer s.rollback();

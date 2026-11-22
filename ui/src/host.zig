@@ -209,11 +209,6 @@ pub const Screen = struct {
         _ = s.runtime.finishTransitions(root);
     }
 
-    /// The longest delay plus duration among the running transitions, in seconds.
-    pub fn transitionSpan(s: *const Screen) f32 {
-        return s.runtime.transitionSpan();
-    }
-
     /// Editor scrubbing: show every running transition at `seconds` since it started, with its own easing, and keep it
     /// running (`finishTransitions` ends it). Allocation-free.
     pub fn seekTransitions(s: *Screen, seconds: f32) void {

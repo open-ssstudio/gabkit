@@ -120,7 +120,8 @@ selected.
   `(default)` row clears the preview), and the transition grid below edits the selected category's or state's duration, delay
   and ease (Reset removes the authored transition). While a state is previewed and "Record edits into the previewed state" is
   on, inspector edits, drags and resizes write that state's patch, and the status bar says `recording into cat.state`; with
-  it off they edit the base. The slider scrubs the transition from the previous state to the previewed one; Play and Stop
+  it off they edit the base. A state that an undo or reload removed stays the target, marked gone, and refuses edits until
+  another state is picked. The slider scrubs the transition from the previous state to the previewed one; Play and Stop
   drive it. The selection and the scrub are editor-only. Refusals (a state a selection names, a generated node) are
   console messages. No new agent commands: `smoke.zon` drives the tab with taps.
 - **`--copy-to DIR`** edits a copy. Every copy holds a `.ui-editor-copy` marker; an existing DIR is replaced only when it

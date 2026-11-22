@@ -648,7 +648,6 @@ test "seeking a transition shows the runtime's own blend at any time, back and f
     // `pop` has a 500 ms delay, then 1000 ms with out_quad.
     try t.setState(0, "look", "pop");
     try stepped.setState(0, "look", "pop");
-    try testing.expectEqual(@as(f32, 1.5), t.transitionSpan());
     for ([_]f32{ 0, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 3 }) |at| {
         t.seekTransitions(at);
         _ = stepped.stepTransitions(@max(at, 0) - stepped.tweens[0].elapsed);
@@ -660,9 +659,17 @@ test "seeking a transition shows the runtime's own blend at any time, back and f
     try testing.expect(t.transitioning(null));
     t.seekTransitions(1.0);
     try testing.expectApproxEqAbs(@as(f32, 75), p.offset[0], 1e-3);
+    // A step after a seek continues from the seek point.
+    t.seekTransitions(0.75);
+    _ = t.stepTransitions(0.5);
+    var fresh = try tree.Tree.init(a, boxModel(&look), "Screen", null);
+    defer fresh.deinit();
+    try fresh.setState(0, "look", "pop");
+    fresh.seekTransitions(1.25);
+    try testing.expectEqual(fresh.nodes[id].p.offset[0], p.offset[0]);
     _ = t.finishTransitions(null);
     try testing.expectEqual(@as(f32, 100), p.offset[0]);
-    try testing.expectEqual(@as(f32, 0), t.transitionSpan());
+    try testing.expect(!t.transitioning(null));
 
     // A visibility turning off shows visible until the end, whichever way the scrub goes.
     try t.setState(0, "look", "hide");

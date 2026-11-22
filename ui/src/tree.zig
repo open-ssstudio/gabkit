@@ -1128,23 +1128,17 @@ pub const Tree = struct {
         return .{ .running = keep, .finished = finished };
     }
 
-    /// The longest delay plus duration of the running tweens, in seconds (0 with none).
-    pub fn transitionSpan(t: *const Tree) f32 {
-        var span: f32 = 0;
-        for (t.tweens[0..t.tween_len]) |tw| span = @max(span, tw.delay + tw.duration);
-        return span;
-    }
-
     /// Puts every running tween at `seconds` since it started (clamped to its delay and duration) with the tween's own
-    /// interpolation, and keeps it running: a scrub can go back and forth, and `finishTransitions` or `stepTransitions`
-    /// ends it. Before a tween's delay a property shows its starting value; a visibility turning off shows visible
+    /// interpolation, and keeps it running with that elapsed time, so a later `stepTransitions` continues from the seek
+    /// point: a scrub can go back and forth, and `finishTransitions` ends it. Before a tween's delay a property shows its starting value; a visibility turning off shows visible
     /// until the end. Allocation-free.
     pub fn seekTransitions(t: *Tree, seconds: f32) void {
         const at = if (std.math.isNan(seconds)) 0 else @max(seconds, 0);
-        for (t.tweens[0..t.tween_len]) |slot_| {
+        for (t.tweens[0..t.tween_len]) |*slot_| {
             const index = t.slot(slot_.node) orelse continue;
-            var tw = slot_;
+            var tw = slot_.*;
             const total = tw.delay + tw.duration;
+            slot_.elapsed = @min(at, total);
             if (tw.shape == .hold) {
                 if (at >= total) {
                     tw.elapsed = total;

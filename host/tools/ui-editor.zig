@@ -331,7 +331,9 @@ fn easeIndex(v: Ease) u32 {
 
 /// The state previewed in one category: editor-only, never written to a file. `from` is the state the category showed before
 /// (null: its authored default), where a scrub starts. The strings are owned.
-const Pv = struct { cat: []u8, name: []u8, from: ?[]u8 = null };
+/// A previewed state. `stale`: it no longer exists in the document (an undo, a redo or a reload removed it); the entry is
+/// kept so that a redo brings the preview back, and recorded edits are refused until another state is picked.
+const Pv = struct { cat: []u8, name: []u8, from: ?[]u8 = null, stale: bool = false };
 
 const StKind = enum { category, default, state, patch };
 
@@ -367,6 +369,29 @@ const StateEdit = union(enum) {
 /// The uncategorized group is "" in the model and `none` in `zon_edit`.
 fn zcat(cat: []const u8) []const u8 {
     return if (cat.len == 0) zon_edit.Source.none_group else cat;
+}
+
+/// The uncategorized group reads "(uncategorized)", and a state of it is shown by its name alone.
+fn catLabel(cat: []const u8) []const u8 {
+    return if (cat.len == 0) "(uncategorized)" else cat;
+}
+
+/// A label that does not fit `buf` ends in an ellipsis.
+fn fitLabel(buf: []u8, comptime fmt: []const u8, args: anytype) []const u8 {
+    return std.fmt.bufPrint(buf, fmt, args) catch blk: {
+        if (buf.len >= 3) @memcpy(buf[buf.len - 3 ..], "...");
+        break :blk buf;
+    };
+}
+
+/// `cat.name`, or `name` for the uncategorized group.
+fn qual(buf: []u8, cat: []const u8, name: []const u8) []const u8 {
+    return if (cat.len == 0) name else fitLabel(buf, "{s}.{s}", .{ cat, name });
+}
+
+/// The transition entering a state: its own, else its category's default (null: instant by default).
+fn stateTransition(g: schema.Category, st: schema.State) ?schema.Transition {
+    return st.transition orelse g.transition;
 }
 
 /// What the canvas may do to the selected node.
@@ -531,6 +556,11 @@ const Editor = struct {
     st_renaming: ?u32 = null,
     /// The name `duplicate_state` made, for the caller to select (owned).
     st_fresh: ?[]u8 = null,
+    /// The next States tree selection event is the editor's own (selectStateRow): it does not preview.
+    st_quiet: bool = false,
+    /// The recording target last said in the console (empty: not recording).
+    rec_note: [200]u8 = undefined,
+    rec_note_len: usize = 0,
     /// The transition grid: the rows of the selected category or state.
     t_props: std.ArrayList(kit.props.Prop) = .empty,
     t_arena: std.heap.ArenaAllocator,
@@ -1312,7 +1342,8 @@ const Editor = struct {
         }
         try l.zoom.put(e, std.fmt.bufPrint(&buf, "{d:.0}%", .{e.zoom * 100}) catch "");
         var rb: [160]u8 = undefined;
-        const rec = if (e.recTarget()) |t| (std.fmt.bufPrint(&rb, "   recording into {s}.{s}", .{ zcat(t.cat), t.name }) catch "") else "";
+        var qb: [128]u8 = undefined;
+        const rec = if (e.recTarget()) |t| fitLabel(&rb, "   recording into {s}{s}", .{ qual(&qb, t.cat, t.name), if (t.stale) " (gone)" else "" }) else "";
         try l.sel.put(e, if (e.sel) |s| std.fmt.bufPrint(&buf, "selected: {s}{s}", .{ pathLabel(e.src.items[s].path), rec }) catch "" else rec);
         if (e.flash_ttl > 0) {
             try l.hover.put(e, e.flash[0..e.flash_len]);
@@ -1343,7 +1374,7 @@ const Editor = struct {
         if (e.recPatched(prop)) {
             q.overridden = true;
             q.desc = "patched by the state being recorded; reset removes the patch";
-        } else if (e.props_inherits) if (e.overridesHere(prop)) {
+        } else if (e.props_inherits and e.recTarget() == null) if (e.overridesHere(prop)) {
             // An instance's own override of the property: the reset affordance removes it.
             q.overridden = true;
             q.desc = "overridden on this instance; reset removes the override and the component's value shows again";
@@ -1727,15 +1758,22 @@ const Editor = struct {
     /// Whether the active state of source node `s` or of an ancestor patches `prop` of `s`: the runtime shows the state's
     /// value, so an edit written to the source would be overridden (and a drag would write the state's value over it).
     fn statePatched(e: *Editor, s: u32, prop: schema.Property) bool {
+        return e.statePatchedExcept(s, prop, null);
+    }
+
+    /// `statePatched`, leaving out the selections of category `skip` (the one being recorded into).
+    fn statePatchedExcept(e: *Editor, s: u32, prop: schema.Property, skip: ?[]const u8) bool {
         const rt = &e.doc.runtime;
         // A previewed state (U6b) is selected on the root: it patches like an authored selection there.
         for (e.pv.items) |p| {
+            if (skip) |k| if (std.mem.eql(u8, k, p.cat)) continue;
             if (e.selectionPatches(0, s, rt.nodes[0].state_doc, .{ .category = p.cat, .name = p.name }, prop, 0)) return true;
         }
         var a = s;
         while (true) {
             const ra = e.src.items[a].rt;
             if (ra != none) for (rt.nodes[ra].p.state) |sel| {
+                if (skip) |k| if (std.mem.eql(u8, k, sel.category)) continue;
                 if (e.selectionPatches(a, s, rt.nodes[ra].state_doc, sel, prop, 0)) return true;
             };
             if (a == 0) return false;
@@ -1781,6 +1819,19 @@ const Editor = struct {
         return null;
     }
 
+    /// The preview of `cat` when its state still exists.
+    fn pvLive(e: *Editor, cat: []const u8) ?usize {
+        const i = e.pvFind(cat) orelse return null;
+        return if (e.pv.items[i].stale) null else i;
+    }
+
+    /// Moves the entry of `cat` to position `index` (the end when it is past it).
+    fn pvPlace(e: *Editor, cat: []const u8, index: usize) void {
+        const i = e.pvFind(cat) orelse return;
+        const entry = e.pv.orderedRemove(i);
+        e.pv.insertAssumeCapacity(@min(index, e.pv.items.len), entry);
+    }
+
     fn pvFree(e: *Editor, p: Pv) void {
         e.a.free(p.cat);
         e.a.free(p.name);
@@ -1820,7 +1871,8 @@ const Editor = struct {
     /// " in cat.state" while recording, for the label of an undo step.
     fn recSuffix(e: *Editor, buf: []u8) []const u8 {
         const t = e.recTarget() orelse return "";
-        return std.fmt.bufPrint(buf, " in {s}.{s}", .{ zcat(t.cat), t.name }) catch "";
+        var qb: [256]u8 = undefined;
+        return fitLabel(buf, " in {s}", .{qual(&qb, t.cat, t.name)});
     }
 
     /// Whether the recorded state patches `prop` of the selected node itself.
@@ -1844,7 +1896,7 @@ const Editor = struct {
             for (d.states) |g| {
                 if (!std.mem.eql(u8, g.name, cat)) continue;
                 for (g.states) |st| if (std.mem.eql(u8, st.name, name)) {
-                    const tr = st.transition orelse g.transition orelse return null;
+                    const tr = stateTransition(g, st) orelse return null;
                     return if (tr.instant()) null else tr;
                 };
             }
@@ -1862,7 +1914,7 @@ const Editor = struct {
     }
 
     /// After the runtime tree is new or reloaded: the previewed states that still exist are selected again (a reload carries
-    /// them too; selecting twice is the same), the others are forgotten, and every transition is finished.
+    /// them too; selecting twice is the same), the others are marked stale, and every transition is finished.
     fn reapplyPreview(e: *Editor) void {
         e.scrub = .{};
         if (!e.doc_live) return e.pvClear();
@@ -1872,11 +1924,15 @@ const Editor = struct {
             const p = e.pv.items[i];
             if (findState(rt.model, rt.nodes[0].state_doc, .{ .category = p.cat, .name = p.name }) != null) {
                 if (rt.setState(rt.publicId(0), p.cat, p.name)) |_| {
+                    e.pv.items[i].stale = false;
                     i += 1;
                     continue;
                 } else |_| {}
             }
-            e.pvFree(e.pv.orderedRemove(i));
+            // Gone (an undo, a redo or a reload removed it): kept, so a redo brings it back and the editor can say why
+            // recording stopped.
+            e.pv.items[i].stale = true;
+            i += 1;
         }
         e.doc.finishTransitions(null);
     }
@@ -1886,10 +1942,15 @@ const Editor = struct {
         if (!e.doc_live) return;
         e.endPreview(true);
         const rt = &e.doc.runtime;
-        const from: ?[]const u8 = if (e.pvFind(cat)) |i| (if (std.mem.eql(u8, e.pv.items[i].name, name)) e.pv.items[i].from else e.pv.items[i].name) else null;
+        const from: ?[]const u8 = if (e.pvLive(cat)) |i| (if (std.mem.eql(u8, e.pv.items[i].name, name)) e.pv.items[i].from else e.pv.items[i].name) else null;
         rt.setState(rt.publicId(0), cat, name) catch |err| return e.refuse("Preview", err);
         e.doc.finishTransitions(null);
         try e.pvSet(cat, name, from);
+        // Gone states of other categories were only kept to explain a refused edit: the new pick is the target now.
+        var k: usize = 0;
+        while (k + 1 < e.pv.items.len) {
+            if (e.pv.items[k].stale) e.pvFree(e.pv.orderedRemove(k)) else k += 1;
+        }
         e.scrub = .{};
         try e.afterPreviewChange();
     }
@@ -1952,13 +2013,13 @@ const Editor = struct {
                 try nm.nodes.append(e.a, .{ .depth = 0, .has_children = true, .expanded = oldExpanded(old, crow) orelse true, .no_drop_into = true, .label = if (cat.len == 0) "(uncategorized)" else cat });
                 const drow: StRow = .{ .kind = .default, .cat = cat };
                 try nm.rows.append(e.a, drow);
-                try nm.nodes.append(e.a, .{ .depth = 1, .no_drop_into = true, .label = if (e.pvFind(g.name) == null) "> (default)" else "(default)" });
+                try nm.nodes.append(e.a, .{ .depth = 1, .no_drop_into = true, .label = if (e.pvLive(g.name) == null) "(default)  \u{b7} previewed" else "(default)" });
                 for (g.states) |st| {
                     const name = try a.dupe(u8, st.name);
                     const srow: StRow = .{ .kind = .state, .cat = cat, .name = name };
-                    const on = if (e.pvFind(g.name)) |i| std.mem.eql(u8, e.pv.items[i].name, st.name) else false;
+                    const on = if (e.pvLive(g.name)) |i| std.mem.eql(u8, e.pv.items[i].name, st.name) else false;
                     try nm.rows.append(e.a, srow);
-                    try nm.nodes.append(e.a, .{ .depth = 1, .has_children = st.set.len != 0, .expanded = oldExpanded(old, srow) orelse false, .no_drop_into = true, .label = if (on) try std.fmt.allocPrint(a, "> {s}", .{name}) else name });
+                    try nm.nodes.append(e.a, .{ .depth = 1, .has_children = st.set.len != 0, .expanded = oldExpanded(old, srow) orelse false, .no_drop_into = true, .label = if (on) try std.fmt.allocPrint(a, "{s}  \u{b7} previewed", .{name}) else name });
                     for (st.set) |patch| {
                         const node = try a.dupe(u8, patch.node);
                         try nm.rows.append(e.a, .{ .kind = .patch, .cat = cat, .name = name, .node = node, .prop = patch.prop });
@@ -2009,7 +2070,7 @@ const Editor = struct {
         switch (row.kind) {
             .category => return .{ .t = g.transition orelse .{}, .own = g.transition != null },
             .state => for (g.states) |st| if (std.mem.eql(u8, st.name, row.name)) {
-                return .{ .t = st.transition orelse g.transition orelse .{}, .own = st.transition != null };
+                return .{ .t = stateTransition(g, st) orelse .{}, .own = st.transition != null };
             },
             else => {},
         }
@@ -2022,7 +2083,8 @@ const Editor = struct {
         e.t_props.clearRetainingCapacity();
         if (e.doc_live) if (e.st_sel) |i| if (e.stRow(i)) |row| if (e.rowTransition(row)) |rt| {
             const a = e.t_arena.allocator();
-            const title = if (row.kind == .category) try std.fmt.allocPrint(a, "Transition of {s} (ms)", .{zcat(row.cat)}) else try std.fmt.allocPrint(a, "Transition into {s}.{s} (ms)", .{ zcat(row.cat), row.name });
+            var qb: [256]u8 = undefined;
+            const title = if (row.kind == .category) try std.fmt.allocPrint(a, "Transition of {s} (ms)", .{catLabel(row.cat)}) else try std.fmt.allocPrint(a, "Transition into {s} (ms)", .{qual(&qb, row.cat, row.name)});
             const why: []const u8 = if (rt.own) "authored on this row; reset removes it" else "inherited from the category default";
             try e.t_props.append(e.a, .{ .name = title, .kind = .section });
             inline for (.{ .{ "Time", rt.t.duration_ms }, .{ "Delay", rt.t.delay_ms } }) |f| {
@@ -2036,16 +2098,34 @@ const Editor = struct {
     /// Indicator, record switch, scrub controls and time.
     fn syncStatesUi(e: *Editor) !void {
         var buf: [200]u8 = undefined;
+        var qb: [160]u8 = undefined;
         const line: []const u8 = if (e.pv.items.len == 0)
             "no state previewed: edits go to the base"
         else blk: {
             const p = e.pv.items[e.pv.items.len - 1];
-            break :blk (if (e.recording)
-                std.fmt.bufPrint(&buf, "recording into {s}.{s}", .{ zcat(p.cat), p.name })
+            const who = qual(&qb, p.cat, p.name);
+            break :blk if (p.stale)
+                fitLabel(&buf, "{s} no longer exists: pick a state (recording is off until then)", .{who})
+            else if (e.recording)
+                fitLabel(&buf, "recording into {s}", .{who})
             else
-                std.fmt.bufPrint(&buf, "previewing {s}.{s}: edits go to the base", .{ zcat(p.cat), p.name })) catch "";
+                fitLabel(&buf, "previewing {s}: edits go to the base", .{who});
         };
         try e.st_ind.put(e, line);
+        // Every change of the recording target is said in the console.
+        {
+            var tb: [200]u8 = undefined;
+            var tq: [160]u8 = undefined;
+            const now: []const u8 = if (e.pv.items.len == 0 or !e.recording) "" else blk: {
+                const last = e.pv.items[e.pv.items.len - 1];
+                break :blk fitLabel(&tb, "{s}{s}", .{ qual(&tq, last.cat, last.name), if (last.stale) " (gone)" else "" });
+            };
+            if (!std.mem.eql(u8, now, e.rec_note[0..e.rec_note_len])) {
+                if (now.len != 0) e.logf("recording into {s}", .{now}) else e.logf("not recording: edits go to the base", .{});
+                e.rec_note_len = @min(now.len, e.rec_note.len);
+                @memcpy(e.rec_note[0..e.rec_note_len], now[0..e.rec_note_len]);
+            }
+        }
         try e.syncStatus();
         const can = e.scrubSpan() > 0;
         try e.controls.setEnabled(e.ids.st_slider, can);
@@ -2113,11 +2193,17 @@ const Editor = struct {
     /// Ends the session with the previewed state in place (the end of its transition).
     fn scrubEnd(e: *Editor) !void {
         if (!e.scrub.active) return;
+        try e.scrubFinish();
+        try e.rebuildProps();
+    }
+
+    /// `scrubEnd` without the inspector rebuild: an edit starts from the end pose, never from a parked one.
+    fn scrubFinish(e: *Editor) !void {
+        if (!e.scrub.active) return;
         e.doc.finishTransitions(null);
         e.scrub = .{};
         try e.controls.setValue(e.ids.st_slider, 1);
         try e.putScrubTime();
-        try e.rebuildProps();
     }
 
     fn scrubPlay(e: *Editor) !void {
@@ -2153,23 +2239,24 @@ const Editor = struct {
 
     // ── editing the states ──
 
-    /// A name for a new category (`cat` null) or state of `cat`: `base`, `base2`, ... not taken yet.
-    fn freshStateName(e: *Editor, buf: []u8, base: []const u8, cat: ?[]const u8) ![]const u8 {
-        var n: u32 = 1;
-        while (true) : (n += 1) {
-            const candidate = (if (n == 1) std.fmt.bufPrint(buf, "{s}", .{base}) else std.fmt.bufPrint(buf, "{s}{d}", .{ base, n })) catch return error.InvalidName;
-            const di = e.docIndex(e.doc_name) orelse return candidate;
-            var taken = false;
-            for (e.doc.runtime.model.documents[di].states) |g| {
-                if (cat) |c| {
-                    if (!std.mem.eql(u8, g.name, c)) continue;
-                    for (g.states) |st| if (std.mem.eql(u8, st.name, candidate)) {
-                        taken = true;
-                    };
-                } else if (std.mem.eql(u8, g.name, candidate)) taken = true;
+    /// A name for a new category (`cat` null) or state of `cat`: `base`, `base2`, ... not taken yet. The caller frees it.
+    fn freshStateName(e: *Editor, base: []const u8, cat: ?[]const u8) ![]u8 {
+        const Taken = struct {
+            e: *Editor,
+            cat: ?[]const u8,
+
+            fn call(t: @This(), name: []const u8) bool {
+                const di = t.e.docIndex(t.e.doc_name) orelse return false;
+                for (t.e.doc.runtime.model.documents[di].states) |g| {
+                    if (t.cat) |c| {
+                        if (!std.mem.eql(u8, g.name, c)) continue;
+                        for (g.states) |st| if (std.mem.eql(u8, st.name, name)) return true;
+                    } else if (std.mem.eql(u8, g.name, name)) return true;
+                }
+                return false;
             }
-            if (!taken) return candidate;
-        }
+        };
+        return zon_edit.Source.uniqueName(e.a, base, false, Taken{ .e = e, .cat = cat }, Taken.call);
     }
 
     /// Applies a state edit to the file text being edited; `duplicate_state` leaves the fresh name in `st_fresh`.
@@ -2225,10 +2312,10 @@ const Editor = struct {
     }
 
     fn stateAddCategory(e: *Editor) !void {
-        var nb: [64]u8 = undefined;
-        const name = try e.freshStateName(&nb, "category", null);
+        const name = try e.freshStateName("category", null);
+        defer e.a.free(name);
         var lb: [128]u8 = undefined;
-        const label = std.fmt.bufPrint(&lb, "Add category {s}", .{name}) catch lb[0..];
+        const label = fitLabel(&lb, "Add category {s}", .{name});
         if (e.commitState(.{ .add_category = name }, label)) {
             try e.selectStateRow(.{ .kind = .category, .cat = name });
         }
@@ -2237,10 +2324,11 @@ const Editor = struct {
     fn stateAdd(e: *Editor) !void {
         const cat = try e.a.dupe(u8, e.targetCategory());
         defer e.a.free(cat);
-        var nb: [64]u8 = undefined;
-        const name = try e.freshStateName(&nb, "state", cat);
+        const name = try e.freshStateName("state", cat);
+        defer e.a.free(name);
         var lb: [160]u8 = undefined;
-        const label = std.fmt.bufPrint(&lb, "Add state {s}.{s}", .{ zcat(cat), name }) catch lb[0..];
+        var qb: [256]u8 = undefined;
+        const label = fitLabel(&lb, "Add state {s}", .{qual(&qb, cat, name)});
         if (e.commitState(.{ .add_state = .{ .cat = cat, .name = name } }, label)) {
             try e.pickState(cat, name);
             try e.selectStateRow(.{ .kind = .state, .cat = cat, .name = name });
@@ -2255,7 +2343,8 @@ const Editor = struct {
         const name = try e.a.dupe(u8, row.name);
         defer e.a.free(name);
         var lb: [160]u8 = undefined;
-        const label = std.fmt.bufPrint(&lb, "Duplicate state {s}.{s}", .{ zcat(cat), name }) catch lb[0..];
+        var qb: [256]u8 = undefined;
+        const label = fitLabel(&lb, "Duplicate state {s}", .{qual(&qb, cat, name)});
         if (e.commitState(.{ .duplicate_state = .{ .cat = cat, .name = name } }, label)) if (e.st_fresh) |fresh| {
             const f = try e.a.dupe(u8, fresh);
             defer e.a.free(f);
@@ -2274,28 +2363,30 @@ const Editor = struct {
         const node = try e.a.dupe(u8, row.node);
         defer e.a.free(node);
         var lb: [200]u8 = undefined;
+        var qb: [256]u8 = undefined;
         switch (row.kind) {
             .category => {
-                const label = std.fmt.bufPrint(&lb, "Delete category {s}", .{zcat(cat)}) catch lb[0..];
+                const label = fitLabel(&lb, "Delete category {s}", .{catLabel(cat)});
                 _ = e.commitState(.{ .delete_category = cat }, label);
             },
             .state => {
-                const label = std.fmt.bufPrint(&lb, "Delete state {s}.{s}", .{ zcat(cat), name }) catch lb[0..];
+                const label = fitLabel(&lb, "Delete state {s}", .{qual(&qb, cat, name)});
                 _ = e.commitState(.{ .delete_state = .{ .cat = cat, .name = name } }, label);
             },
             .patch => {
-                const label = std.fmt.bufPrint(&lb, "Delete patch {s}.{s} of {s}.{s}", .{ if (node.len == 0) "(root)" else node, @tagName(row.prop), zcat(cat), name }) catch lb[0..];
+                const label = fitLabel(&lb, "Delete patch {s}.{s} of {s}", .{ if (node.len == 0) "(root)" else node, @tagName(row.prop), qual(&qb, cat, name) });
                 _ = e.commitState(.{ .remove_patch = .{ .cat = cat, .name = name, .node = node, .prop = row.prop } }, label);
             },
             .default => unreachable,
         }
     }
 
-    /// Selects the row `want` names in the States tree (after a rebuild), without acting on the click.
+    /// Selects the row `want` names in the States tree (after a rebuild), without acting on it (no preview).
     fn selectStateRow(e: *Editor, want: StRow) !void {
         for (e.stRows(), 0..) |r, i| if (sameRow(r, want)) {
             e.st_sel = @intCast(i);
             try e.controls.revealNode(e.ids.st_tree, @intCast(i));
+            e.st_quiet = true;
             try e.controls.selectNode(e.ids.st_tree, @intCast(i));
             try e.rebuildTGrid();
             return;
@@ -2363,22 +2454,31 @@ const Editor = struct {
         const old = try e.a.dupe(u8, row.name);
         defer e.a.free(old);
         var lb: [200]u8 = undefined;
+        var qb: [256]u8 = undefined;
         if (row.kind == .category) {
             if (name.len == 0 or std.mem.eql(u8, name, cat)) return;
-            const label = std.fmt.bufPrint(&lb, "Rename category {s} to {s}", .{ cat, name }) catch lb[0..];
-            const was = e.pvFind(cat) != null;
-            const prev_name: ?[]u8 = if (e.pvFind(cat)) |k| try e.a.dupe(u8, e.pv.items[k].name) else null;
+            const label = fitLabel(&lb, "Rename category {s} to {s}", .{ catLabel(cat), name });
+            // The renamed preview keeps its place among the previewed states: the newest is the recording target.
+            const at = e.pvFind(cat);
+            const prev_name: ?[]u8 = if (at) |k| try e.a.dupe(u8, e.pv.items[k].name) else null;
             defer if (prev_name) |p| e.a.free(p);
             if (e.commitState(.{ .rename_category = .{ .old = cat, .new = name } }, label)) {
-                if (was) try e.pickState(name, prev_name.?);
+                if (at) |k| {
+                    e.pvRemove(cat);
+                    try e.pickState(name, prev_name.?);
+                    e.pvPlace(name, k);
+                }
                 try e.selectStateRow(.{ .kind = .category, .cat = name });
             }
         } else {
             if (name.len == 0 or std.mem.eql(u8, name, old)) return;
-            const label = std.fmt.bufPrint(&lb, "Rename state {s}.{s} to {s}", .{ zcat(cat), old, name }) catch lb[0..];
-            const was = if (e.pvFind(cat)) |k| std.mem.eql(u8, e.pv.items[k].name, old) else false;
+            const label = fitLabel(&lb, "Rename state {s} to {s}", .{ qual(&qb, cat, old), name });
+            const at: ?usize = if (e.pvFind(cat)) |k| (if (std.mem.eql(u8, e.pv.items[k].name, old)) k else null) else null;
             if (e.commitState(.{ .rename_state = .{ .cat = cat, .old = old, .new = name } }, label)) {
-                if (was) try e.pickState(cat, name);
+                if (at) |k| {
+                    try e.pickState(cat, name);
+                    e.pvPlace(cat, k);
+                }
                 try e.selectStateRow(.{ .kind = .state, .cat = cat, .name = name });
             }
         }
@@ -2418,9 +2518,10 @@ const Editor = struct {
         const name = try e.a.dupe(u8, row.name);
         defer e.a.free(name);
         var lb: [200]u8 = undefined;
+        var qb: [256]u8 = undefined;
         const what: []const u8 = if (tr == null) "Reset transition of" else "Set transition of";
         const change: StateEdit = if (row.kind == .category) .{ .category_transition = .{ .cat = cat, .t = tr } } else .{ .state_transition = .{ .cat = cat, .name = name, .t = tr } };
-        const label = if (row.kind == .category) (std.fmt.bufPrint(&lb, "{s} category {s}", .{ what, zcat(cat) }) catch lb[0..]) else (std.fmt.bufPrint(&lb, "{s} {s}.{s}", .{ what, zcat(cat), name }) catch lb[0..]);
+        const label = if (row.kind == .category) fitLabel(&lb, "{s} category {s}", .{ what, catLabel(cat) }) else fitLabel(&lb, "{s} {s}", .{ what, qual(&qb, cat, name) });
         _ = e.commitState(change, label);
         try e.rebuildTGrid();
     }
@@ -2792,6 +2893,13 @@ const Editor = struct {
     fn commitChange(e: *Editor, s: u32, change: Change, label: []const u8) !bool {
         errdefer e.endPreview(true);
         if (!e.doc_live or e.reload == null) return error.NoDocumentFile;
+        // An edit of properties starts from the end pose, never from a parked scrub's in-between one.
+        if (change == .props) try e.scrubFinish();
+        if (change == .props) if (e.recTarget()) |t| if (t.stale) {
+            var qb: [256]u8 = undefined;
+            e.say("cannot record: {s} no longer exists (an undo, a redo or a reload removed it); pick a state again or turn recording off", .{qual(&qb, t.cat, t.name)});
+            return false;
+        };
         const path = try e.a.dupe(u8, try e.docFile());
         defer e.a.free(path);
         const disk = try edit.readFile(e.a, e.io, path);
@@ -3064,8 +3172,8 @@ const Editor = struct {
         const bind = e.binds.items[index] orelse return;
         const val = e.toValue(bind, v) orelse return;
         var buf: [200]u8 = undefined;
-        var sb: [96]u8 = undefined;
-        const label = std.fmt.bufPrint(&buf, "Set {s} on {s}{s}", .{ e.props.items[index].name, pathLabel(e.src.items[s].path), e.recSuffix(&sb) }) catch buf[0..];
+        var sb: [512]u8 = undefined;
+        const label = fitLabel(&buf, "Set {s} on {s}{s}", .{ e.props.items[index].name, pathLabel(e.src.items[s].path), e.recSuffix(&sb) });
         const ops = [_]Op{.{ .prop = bind, .value = val }};
         _ = e.commit(s, &ops, label) catch |err| return e.refuse(label, err);
     }
@@ -3075,9 +3183,15 @@ const Editor = struct {
         const s = e.sel orelse return;
         if (index >= e.binds.items.len) return;
         const bind = e.binds.items[index] orelse return;
+        // While recording, Reset removes the state's patch: a property it does not patch has nothing to reset (the base and
+        // an instance's overrides are reset with recording off).
+        if (e.recTarget()) |t| if (!t.stale and !e.recPatched(bind)) {
+            var qb: [256]u8 = undefined;
+            return e.say("nothing to reset: {s} does not patch {s} (turn recording off to reset the base value)", .{ qual(&qb, t.cat, t.name), e.props.items[index].name });
+        };
         var buf: [200]u8 = undefined;
-        var sb: [96]u8 = undefined;
-        const label = std.fmt.bufPrint(&buf, "Reset {s} on {s}{s}", .{ e.props.items[index].name, pathLabel(e.src.items[s].path), e.recSuffix(&sb) }) catch buf[0..];
+        var sb: [512]u8 = undefined;
+        const label = fitLabel(&buf, "Reset {s} on {s}{s}", .{ e.props.items[index].name, pathLabel(e.src.items[s].path), e.recSuffix(&sb) });
         const ops = [_]Op{.{ .prop = bind, .value = null }};
         _ = e.commit(s, &ops, label) catch |err| return e.refuse(label, err);
     }
@@ -3246,6 +3360,8 @@ const Editor = struct {
         const g = (try e.grabAt(x, y)) orelse return false;
         const rt_i = e.src.items[s].rt;
         if (rt_i == none) return false;
+        // A parked scrub shows an in-between pose: the drag starts from the end of the transition.
+        try e.scrubEnd();
         const np = e.doc.runtime.nodes[rt_i].p;
         const w0: f32 = switch (np.size.w) {
             .px => |v| v,
@@ -3270,7 +3386,11 @@ const Editor = struct {
         if (!g.resize and !e.caps.move) {
             d.blocked = true;
             d.why = e.caps.why;
-        } else if (e.dragPatched(s, g)) {
+        } else if (e.recTarget()) |t| if (t.stale) {
+            d.blocked = true;
+            d.why = "the state being recorded no longer exists (pick a state again)";
+        };
+        if (!d.blocked and e.dragPatched(s, g)) {
             d.blocked = true;
             d.why = "its active state patches it";
         }
@@ -3278,16 +3398,16 @@ const Editor = struct {
         return true;
     }
 
-    /// Whether the active state of the node patches a property this grab would write.
+    /// Whether the active state of the node patches a property this grab would write. While recording, the recorded
+    /// category's own patches are the drag's to write; those of any other category still win over it.
     fn dragPatched(e: *Editor, s: u32, g: Grab) bool {
-        // Recording writes the drag into the state's patches: nothing to protect.
-        if (e.recTarget() != null) return false;
+        const skip: ?[]const u8 = if (e.recTarget()) |t| t.cat else null;
         // A patched pivot or anchor moves the box the drag measures from.
-        if (e.statePatched(s, .pivot) or e.statePatched(s, .anchor)) return true;
-        if (!g.resize) return e.statePatched(s, .x) or e.statePatched(s, .y);
+        if (e.statePatchedExcept(s, .pivot, skip) or e.statePatchedExcept(s, .anchor, skip)) return true;
+        if (!g.resize) return e.statePatchedExcept(s, .x, skip) or e.statePatchedExcept(s, .y, skip);
         const free = e.caps.move;
-        if (g.dir[0] != 0 and (e.statePatched(s, .w) or (free and e.statePatched(s, .x)))) return true;
-        if (g.dir[1] != 0 and (e.statePatched(s, .h) or (free and e.statePatched(s, .y)))) return true;
+        if (g.dir[0] != 0 and (e.statePatchedExcept(s, .w, skip) or (free and e.statePatchedExcept(s, .x, skip)))) return true;
+        if (g.dir[1] != 0 and (e.statePatchedExcept(s, .h, skip) or (free and e.statePatchedExcept(s, .y, skip)))) return true;
         return false;
     }
 
@@ -3382,8 +3502,8 @@ const Editor = struct {
             return e.syncOverlay(true);
         }
         var buf: [200]u8 = undefined;
-        var sb: [96]u8 = undefined;
-        const label = std.fmt.bufPrint(&buf, "{s} {s}{s}", .{ if (d.grab.resize) "Resize" else "Move", pathLabel(e.src.items[d.src].path), e.recSuffix(&sb) }) catch buf[0..];
+        var sb: [512]u8 = undefined;
+        const label = fitLabel(&buf, "{s} {s}{s}", .{ if (d.grab.resize) "Resize" else "Move", pathLabel(e.src.items[d.src].path), e.recSuffix(&sb) });
         _ = e.commit(d.src, ops[0..n], label) catch |err| return e.refuse(label, err);
     }
 
@@ -3489,6 +3609,7 @@ const Editor = struct {
             if (try e.pollInput()) continue;
             break;
         }
+        e.st_quiet = false;
         try e.fillRows();
     }
 
@@ -3537,7 +3658,14 @@ const Editor = struct {
             },
             .menu_activated => if (std.enums.fromInt(Cmd, ev.index)) |c| try e.runCmd(c),
             .selected => if (ev.node == e.ids.st_tree) {
-                if (ev.checked != false) try e.onStateRow(ev.index);
+                if (ev.checked != false) {
+                    // The editor's own selection (after a rename or an add) only moves the highlight: it previews nothing.
+                    if (e.st_quiet) {
+                        e.st_quiet = false;
+                        e.st_sel = ev.index;
+                        try e.rebuildTGrid();
+                    } else try e.onStateRow(ev.index);
+                }
             } else if (ev.node == e.ids.tree) {
                 // A Ctrl click that deselects leaves the first selected node as the selection.
                 const next: ?u32 = if (ev.checked != false) ev.index else e.controls.activeNode(e.ids.tree);
@@ -5799,10 +5927,18 @@ const Check = struct {
         return ed.screen.runtime.findFrom(row, part) orelse error.NoRowPart;
     }
 
-    /// Selects a States tree row (revealing it) the way a click does, and lets the editor act on it.
+    fn rowIndex(c: *Check, want: StRow) ?u32 {
+        for (c.ed.stRows(), 0..) |r, i| if (Editor.sameRow(r, want)) return @intCast(i);
+        return null;
+    }
+
+    /// A click on a States tree row (revealed first): the editor acts on it.
     fn pickRow(c: *Check, want: StRow) !void {
-        try c.ed.selectStateRow(want);
-        try c.ed.handleEvents();
+        const i = c.rowIndex(want) orelse return error.NoRow;
+        if (!c.ed.statesTabActive()) try c.tab(1);
+        try c.ed.controls.revealNode(c.ed.ids.st_tree, i);
+        try c.frame(0.05);
+        try c.clickId(c.ed.controls.treeRowNode(c.ed.ids.st_tree, i) orelse return error.NoRow);
         try c.frame(0.05);
     }
 
@@ -5855,9 +5991,9 @@ const Check = struct {
         c.expect(ed.statesTabActive() and (try c.rect(ed.find(p_states))).w > 0, "the States tab shows its pane", .{});
         c.expect(!(try ed.screen.read(ed.ids.grid)).visible, "and hides the inspector's grid", .{});
         const rows = ed.stRows();
-        c.expect(rows.len == 12, "the tree lists {d} rows, wanted 12", .{rows.len});
-        c.expect(rows.len == 12 and rows[0].kind == .category and std.mem.eql(u8, rows[0].cat, "mode") and rows[1].kind == .default and rows[2].kind == .state and std.mem.eql(u8, rows[2].name, "big") and rows[3].kind == .patch and rows[3].prop == .w and rows[6].kind == .patch, "category, default, state and patch rows in order", .{});
-        c.expect(rows.len == 12 and rows[7].kind == .category and rows[7].cat.len != 0 and rows[11].kind == .state, "both categories are listed", .{});
+        c.expect(rows.len == 13, "the tree lists {d} rows, wanted 13", .{rows.len});
+        c.expect(rows.len == 13 and rows[0].kind == .category and std.mem.eql(u8, rows[0].cat, "mode") and rows[1].kind == .default and rows[2].kind == .state and std.mem.eql(u8, rows[2].name, "big") and rows[3].kind == .patch and rows[3].prop == .w and rows[6].kind == .patch, "category, default, state and patch rows in order", .{});
+        c.expect(rows.len == 13 and rows[7].kind == .category and rows[7].cat.len != 0 and rows[11].kind == .state, "both categories are listed", .{});
         _ = try ed.selectPath("Box");
         try c.frame(0.05);
 
@@ -5869,7 +6005,7 @@ const Check = struct {
         c.expectFile(file, t0, "previewing writes nothing");
         c.expect(c.historyCount() == 0, "and records no undo step", .{});
         c.expect(has(ed.st_ind.buf[0..ed.st_ind.len], "recording into mode.big"), "the indicator names the state being recorded", .{});
-        c.expect(std.mem.eql(u8, ed.st[ed.st_cur].nodes.items[2].label, "> big"), "the previewed row is marked", .{});
+        c.expect(std.mem.eql(u8, ed.st[ed.st_cur].nodes.items[2].label, "big  \u{b7} previewed"), "the previewed row is marked", .{});
         const w_row = try c.propRow("Width");
         c.expect(ed.props.items[w_row].value.float == 80, "the inspector shows the state's value", .{});
 
@@ -6126,6 +6262,108 @@ const Check = struct {
         // A reload ends the session and keeps the preview.
         try c.clickId(ed.ids.st_stop);
         c.expect(ed.pv.items.len >= 1, "the preview is kept", .{});
+
+        try c.pickRow(.{ .kind = .default, .cat = "other" });
+        // A drag in a parked scrub starts from the end pose, not from the in-between one. big -> small tweens x from 50 back
+        // to the base 10, so a stale pose would show up in the written value.
+        try c.pickRow(.{ .kind = .default, .cat = "mode" });
+        try c.pickRow(.{ .kind = .state, .cat = "mode", .name = "big" });
+        try c.pickRow(.{ .kind = .state, .cat = "mode", .name = "small" });
+        _ = try ed.selectPath("Box");
+        try c.frame(0.05);
+        for ([_]bool{ true, false }) |recording| {
+            if (ed.recording != recording) {
+                try c.tab(1);
+                try c.clickId(ed.ids.st_rec);
+                try c.frame(0.05);
+            }
+            try ed.controls.setValue(ed.ids.st_slider, 0.5);
+            try ed.handleEvents();
+            try c.frame(0.016);
+            const parked = c.boxX("Box");
+            c.expect(ed.scrub.active and parked > 10.5 and parked < 49.5, "the scrub is parked between the poses (x {d})", .{parked});
+            try c.dragBy(try c.centreEditor("Box"), 12, 0, false);
+            const written = try c.fileNow(file);
+            defer a.free(written);
+            if (recording) {
+                c.expect(has(written, ".{ \"Box\", .x, 22 }") and has(written, ".offset = .{ 10, 10 }"), "recording: the patch is the end pose plus the drag (x 22)", .{});
+            } else {
+                c.expect(has(written, ".offset = .{ 22, 10 }") and !has(written, ".{ \"Box\", .x, 22 }"), "base: the offset is the end pose plus the drag (22)", .{});
+            }
+            try ed.stepHistory(true);
+            try c.frame(0.05);
+            c.expectFile(file, t0, "undo of the drag in a parked scrub");
+        }
+        // An inspector edit in a parked scrub is written whole too (the preview keeps no stale tween).
+        try ed.controls.setValue(ed.ids.st_slider, 0.5);
+        try ed.handleEvents();
+        try c.frame(0.016);
+        try c.tab(0);
+        try c.gridType("Y", "Num1", "40");
+        c.expect(!ed.scrub.active, "an edit ends the parked scrub", .{});
+        const t_y = try c.fileNow(file);
+        defer a.free(t_y);
+        c.expect(has(t_y, ".offset = .{ 10, 40 }"), "and writes only what was typed", .{});
+        try ed.stepHistory(true);
+        try c.frame(0.05);
+        c.expectFile(file, t0, "undo of the inspector edit");
+        try c.tab(1);
+        try c.clickId(ed.ids.st_rec);
+        try c.frame(0.05);
+        c.expect(ed.recording, "recording is on again", .{});
+
+        // Reset of a property the recorded state does not patch: refused with a message, nothing written.
+        try c.tab(0);
+        const hist_before = c.historyCount();
+        try ed.onReset(try c.propRow("Height"));
+        c.expect(c.logHas("nothing to reset") and c.historyCount() == hist_before, "Reset on an unpatched property says so", .{});
+        c.expectFile(file, t0, "and writes nothing");
+
+        // Another category's state that patches the grabbed axis still wins over a recorded drag.
+        try c.pickRow(.{ .kind = .state, .cat = "other", .name = "y" });
+        try c.pickRow(.{ .kind = .state, .cat = "mode", .name = "big" });
+        try c.dragBy(try c.centreEditor("Box"), 12, 0, false);
+        c.expectFile(file, t0, "a recorded drag of x is refused while other.y patches x");
+        c.expect(c.logHas("cannot move Box: its active state patches it"), "and says why", .{});
+        // Its own axis it may write: the height handle is free.
+        try c.pickRow(.{ .kind = .default, .cat = "other" });
+        try c.pickRow(.{ .kind = .state, .cat = "mode", .name = "big" });
+
+        // A renamed preview keeps its place among the previewed states (the newest is the recording target).
+        try c.pickRow(.{ .kind = .state, .cat = "mode", .name = "small" });
+        try c.pickRow(.{ .kind = .state, .cat = "other", .name = "y" });
+        c.expect(ed.pv.items.len == 2 and std.mem.eql(u8, ed.pv.items[1].cat, "other"), "other.y is the recording target", .{});
+        try ed.beginStateRename(c.rowIndex(.{ .kind = .state, .cat = "mode", .name = "small" }).?);
+        try ed.typed("tiny");
+        try ed.key(.enter, .{});
+        try c.frame(0.05);
+        c.expect(ed.pv.items.len == 2 and std.mem.eql(u8, ed.pv.items[0].name, "tiny") and std.mem.eql(u8, ed.pv.items[1].cat, "other"), "the renamed preview keeps its place and other.y stays the target", .{});
+        try ed.stepHistory(true);
+        try c.frame(0.05);
+        c.expectFile(file, t0, "undo of the rename");
+
+        // A preview that an undo removes stays, marked gone: recorded edits are refused until a state is picked again.
+        try c.pickRow(.{ .kind = .default, .cat = "other" });
+        try c.pickRow(.{ .kind = .state, .cat = "mode", .name = "small" });
+        try c.clickId(ed.ids.st_add);
+        try c.frame(0.05);
+        c.expect(ed.pv.items.len == 1 and !ed.pv.items[0].stale and std.mem.eql(u8, ed.pv.items[0].name, "state"), "+State previews the new state", .{});
+        try ed.stepHistory(true);
+        try c.frame(0.05);
+        c.expect(ed.pv.items.len == 1 and ed.pv.items[0].stale, "an undo that removes the state marks its preview gone", .{});
+        c.expect(has(ed.st_ind.buf[0..ed.st_ind.len], "no longer exists"), "the indicator says so", .{});
+        try c.tab(0);
+        try c.gridType("Width", "Num1", "33");
+        c.expectFile(file, t0, "a recorded edit into a vanished state writes nothing");
+        c.expect(c.logHas("cannot record"), "and the console says why", .{});
+        try c.dragBy(try c.centreEditor("Box"), 12, 0, false);
+        c.expectFile(file, t0, "nor does a drag");
+        try ed.stepHistory(false);
+        try c.frame(0.05);
+        c.expect(ed.pv.items.len == 1 and !ed.pv.items[0].stale, "a redo brings the preview back", .{});
+        try ed.stepHistory(true);
+        try c.frame(0.05);
+        c.expectFile(file, t0, "undo again");
     }
 
     fn churn(c: *Check) !void {
@@ -6286,7 +6524,7 @@ const sample_states =
     \\            .big = .{ .{ "Box", .w, 80 }, .{ "Box", .x, 50 } },
     \\            .small = .{.{ "Box", .w, 20 }},
     \\        },
-    \\        .other = .{ .x = .{.{ "Other", .alpha, 100 }}, .y = .{} },
+    \\        .other = .{ .x = .{.{ "Other", .alpha, 100 }}, .y = .{.{ "Box", .x, 77 }} },
     \\    },
     \\    .transitions = .{ .mode = .{ .default = .{ .duration_ms = 1000, .ease = .out_quad }, .states = .{ .big = .{ .duration_ms = 800, .delay_ms = 200, .ease = .out_quad } } } },
     \\}

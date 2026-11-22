@@ -1712,3 +1712,41 @@ fn stateSteps(a: Allocator) !void {
     try src.deleteState("look", "on2");
     try src.deleteCategory("pages");
 }
+
+test "a patch addresses a mounted child by its mount/name key, and an escaped property key is one patch" {
+    const text = ".{ .kind = .screen, .name = \"S\", .root = .{ .name = \"Root\", .children = .{\n" ++
+        "    .{ .name = \"I\", .instance = \"C\", .children = .{\n" ++
+        "        .{ .name = \"Icon\", .mount = \"Left\" },\n" ++
+        "        .{ .name = \"Icon\", .mount = \"Right\" },\n" ++
+        "        .{ .name = \"Deep\", .mount = \"Slot/Inner\" },\n" ++
+        "    } },\n} }, .states = .{ .none = .{ .on = .{ .{ \"I/Left/Icon\", .@\"alpha\", 5 } } } } }\n";
+    var src = try Source.init(gpa, text);
+    defer src.deinit();
+    // The mount is part of the key: no split at its slash.
+    try src.setPatch("none", "on", "I/Right/Icon", .alpha, .{ .byte = 9 });
+    try src.setPatch("none", "on", "I/Slot/Inner/Deep", .alpha, .{ .byte = 8 });
+    try src.setPatch("none", "on", "I/Left/Icon", .alpha, .{ .byte = 7 });
+    // The plain name of a mounted child that is not shared works; a shared one does not.
+    try src.setPatch("none", "on", "I/Deep", .visible, .{ .boolean = false });
+    try testing.expectError(error.NodeNotFound, src.setPatch("none", "on", "I/Icon", .alpha, .{ .byte = 1 }));
+    try testing.expectError(error.NodeNotFound, src.setPatch("none", "on", "I/Nope/Icon", .alpha, .{ .byte = 1 }));
+    // The escaped `.@"alpha"` is found: replaced in place, not duplicated, and removed.
+    try testing.expect(std.mem.indexOf(u8, src.text(), "\"I/Left/Icon\", .@\"alpha\", 7 }") != null);
+    try testing.expect(std.mem.indexOf(u8, src.text(), "\"I/Left/Icon\", .@\"alpha\", 5") == null);
+    try src.removePatch("none", "on", "I/Left/Icon", .alpha);
+    try testing.expect(std.mem.indexOf(u8, src.text(), "\"I/Left/Icon\"") == null);
+}
+
+test "an instance's own state selection does not name this document's states" {
+    const text = ".{ .kind = .screen, .name = \"S\", .root = .{ .name = \"Root\", .children = .{\n" ++
+        "    .{ .name = \"I\", .instance = \"C\", .state = .{ .look = \"on\" }, .overrides = .{ .state = .{ .look = \"on\" } } },\n" ++
+        "} }, .states = .{ .look = .{ .on = .{}, .off = .{} } } }\n";
+    var src = try Source.init(gpa, text);
+    defer src.deinit();
+    // `look` of the instance is the component's category, not this one.
+    try src.renameState("look", "on", "lit");
+    try src.deleteState("look", "off");
+    try src.renameCategory("look", "view");
+    try testing.expect(std.mem.indexOf(u8, src.text(), ".view = .{") != null);
+    try testing.expect(std.mem.indexOf(u8, src.text(), ".state = .{ .look = \"on\" }") != null);
+}

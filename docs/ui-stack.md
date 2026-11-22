@@ -917,7 +917,14 @@ Features, in the order they ship:
      is opened again, because the runtime cannot select the authored default).
    - *Recording:* with a state previewed and the panel's switch on (the default), an inspector edit, a drag or a
      resize writes or updates that state's patch (`setPatch`, `removePatch` for Reset) instead of the base; the newest
-     previewed state is the target, named in the panel and the status bar, and undo labels end in ` in cat.state`.
+     previewed state is the target, named in the panel, the status bar and (when it changes) the console, and undo labels
+     end in ` in cat.state` (a state of the uncategorized group is just its name). An undo, redo or reload that removes
+     the recorded state keeps its entry marked gone: recorded edits and drags are refused with a message until another
+     state is picked, and a redo that restores the state revives the preview. Renaming a previewed state keeps its place
+     among the previewed ones. A drag also respects the other categories: an active state of a category other than the
+     recorded one that patches the grabbed axis refuses it. Reset while recording removes only the state's patch and says
+     so on a property it does not patch. A parked scrub is ended (the transitions finished) before any property edit or
+     drag, so an edit never starts from an in-between pose.
      The inspector marks patched properties and Reset removes the patch. With the switch off, base edits behave as before
      and a property the previewed or active state patches is still refused with a message naming the state.
    - *Scrub:* a slider from the category's previously previewed state (else the authored default) to the previewed one,
