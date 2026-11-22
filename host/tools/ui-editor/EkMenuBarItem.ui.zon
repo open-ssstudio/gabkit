@@ -1,0 +1,23 @@
+.{
+    .kind = .component,
+    .name = "EkMenuBarItem",
+    .root = .{
+        .name = "EkMenuBarItem",
+        .size = .{ .w = .{ .fit = 0 }, .h = 24 },
+        .padding = .{ 10, 0 },
+        .layout = .{ .row = .{} },
+        .children = .{
+            .{ .name = "Bg", .size = .{ .w = .{ .parent = 20 }, .h = .{ .percent = 100 } }, .offset = .{ -10, 0 }, .ignore_layout = true, .sprite = .{ .tex = "white.png", .tint = "#3A3E4A" } },
+            .{ .name = "Label", .size = .{ .w = .{ .fit = 0 }, .h = .{ .percent = 100 } }, .text = .{ .style = "ui", .str = "Menu", .halign = .center, .valign = .center, .wrap = .none, .tint = "#D6D9E0" } },
+        },
+    },
+    .states = .{
+        .button = .{
+            .enabled = .{ .{ "Bg", .alpha, 0 }, .{ "Label", .tint, "#D6D9E0" } },
+            .highlighted = .{ .{ "Bg", .alpha, 255 }, .{ "Bg", .tint, "#3A3E4A" }, .{ "Label", .tint, "#FFFFFF" } },
+            .pushed = .{ .{ "Bg", .alpha, 255 }, .{ "Bg", .tint, "#2B5EA6" }, .{ "Label", .tint, "#FFFFFF" } },
+            .disabled = .{ .{ "Bg", .alpha, 0 }, .{ "Label", .tint, "#5A5F6D" } },
+            .focused = .{ .{ "Bg", .alpha, 255 }, .{ "Bg", .tint, "#3A3E4A" }, .{ "Label", .tint, "#FFFFFF" } },
+        },
+    },
+}

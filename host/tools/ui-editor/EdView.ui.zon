@@ -1,0 +1,27 @@
+// The canvas panel: a scroll view whose `Inner` is as large as the zoomed canvas plus a margin (or the viewport). `Stage` is the
+// zoomed canvas: `Shot` shows the document rendered offscreen (a runtime texture), `Sel` and `Hover` outline nodes in
+// editor pixels, `Hit` receives the clicks.
+.{
+    .kind = .component,
+    .name = "EdView",
+    .root = .{
+        .name = "EdView",
+        .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } },
+        .children = .{
+            .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "#101114" } },
+            .{ .name = "Clip", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .clip = true, .children = .{
+                .{ .name = "Inner", .size = .{ .w = 400, .h = 300 }, .children = .{
+                    .{ .name = "Stage", .size = .{ .w = 320, .h = 180 }, .anchor = .center, .pivot = .{ 0.5, 0.5 }, .children = .{
+                        .{ .name = "Edge", .size = .{ .w = .{ .parent = 2 }, .h = .{ .parent = 2 } }, .offset = .{ -1, -1 }, .sprite = .{ .tex = "white.png", .tint = "#3A3E4A" } },
+                        .{ .name = "Shot", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "#FFFFFF" } },
+                        .{ .name = "Hover", .instance = "EdBoxHover" },
+                        .{ .name = "Sel", .instance = "EdBoxSel" },
+                        .{ .name = "Hit", .instance = "EdHit" },
+                    } },
+                } },
+            } },
+            .{ .name = "VThumb", .size = .{ .w = 4, .h = 30 }, .anchor = .top_end, .pivot = .{ 1, 0 }, .offset = .{ -3, 2 }, .sprite = .{ .tex = "white.png", .tint = "#3B3F4B" } },
+        },
+    },
+    .behaviors = .{"scroll_view"},
+}

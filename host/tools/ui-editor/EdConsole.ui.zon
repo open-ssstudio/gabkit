@@ -1,0 +1,14 @@
+// The bottom panel: bake errors and reload diagnostics.
+.{
+    .kind = .component,
+    .name = "EdConsole",
+    .root = .{
+        .name = "EdConsole",
+        .size = .{ .w = .fill, .h = .fill },
+        .children = .{
+            .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .offset = .{ 0, 0 }, .sprite = .{ .tex = "white.png", .tint = "#23252C" } },
+            .{ .name = "Header", .instance = "EkPanelHeader", .overrides = .{ .@"Title.text" = "Console" } },
+            .{ .name = "Log", .instance = "EkListBox", .overrides = .{ .x = 4, .y = 28, .w = .{ .parent = -8 }, .h = .{ .parent = -32 } } },
+        },
+    },
+}

@@ -1,0 +1,12 @@
+// The centre panel: the scrollable canvas view.
+.{
+    .kind = .component,
+    .name = "EdCanvas",
+    .root = .{
+        .name = "EdCanvas",
+        .size = .{ .w = .fill, .h = .fill },
+        .children = .{
+            .{ .name = "View", .instance = "EdView" },
+        },
+    },
+}

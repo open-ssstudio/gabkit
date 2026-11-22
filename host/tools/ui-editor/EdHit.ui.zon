@@ -1,0 +1,10 @@
+// The click target over the canvas image: a button without a look; its clicks select nodes of the viewed document.
+.{
+    .kind = .component,
+    .name = "EdHit",
+    .root = .{
+        .name = "EdHit",
+        .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } },
+    },
+    .behaviors = .{"button"},
+}

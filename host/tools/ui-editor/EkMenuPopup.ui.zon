@@ -1,0 +1,30 @@
+// A menu popup: its children are the row pool of `menus.zig` (16 rows); the root's sprite is the 1 px border.
+.{
+    .kind = .component,
+    .name = "EkMenuPopup",
+    .root = .{
+        .name = "EkMenuPopup",
+        .size = .{ .w = 220, .h = .fit },
+        .padding = .{ 1, 1 },
+        .layout = .{ .column = .{} },
+        .sprite = .{ .tex = "white.png", .tint = "#0E0F12" },
+        .children = .{
+            .{ .name = "r1", .instance = "EkMenuRow" },
+            .{ .name = "r2", .instance = "EkMenuRow" },
+            .{ .name = "r3", .instance = "EkMenuRow" },
+            .{ .name = "r4", .instance = "EkMenuRow" },
+            .{ .name = "r5", .instance = "EkMenuRow" },
+            .{ .name = "r6", .instance = "EkMenuRow" },
+            .{ .name = "r7", .instance = "EkMenuRow" },
+            .{ .name = "r8", .instance = "EkMenuRow" },
+            .{ .name = "r9", .instance = "EkMenuRow" },
+            .{ .name = "r10", .instance = "EkMenuRow" },
+            .{ .name = "r11", .instance = "EkMenuRow" },
+            .{ .name = "r12", .instance = "EkMenuRow" },
+            .{ .name = "r13", .instance = "EkMenuRow" },
+            .{ .name = "r14", .instance = "EkMenuRow" },
+            .{ .name = "r15", .instance = "EkMenuRow" },
+            .{ .name = "r16", .instance = "EkMenuRow" },
+        },
+    },
+}
