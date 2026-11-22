@@ -1419,6 +1419,15 @@ test "generated content is not deleted, copied, renamed or re-parented through a
     try testing.expectError(error.Generated, src.duplicateNode(wrap));
     try testing.expectError(error.Generated, src.renameNode(wrap, "Other"));
     try testing.expectError(error.Generated, src.moveNode(wrap, h, 0));
+    // Raw field edits cannot replace or drop the children holding it, nor mark or unmark a node.
+    try testing.expectError(error.Generated, src.removeField(wrap, &.{"children"}));
+    try testing.expectError(error.Generated, src.setField(wrap, &.{"children"}, ".{}"));
+    try testing.expectError(error.Generated, src.setField(h, &.{"generated"}, "false"));
+    try testing.expectError(error.Generated, src.removeField(h, &.{"generated"}));
+    try testing.expectEqualStrings(wrapped_doc, src.text());
+    // Paths start below the root, so the root may be renamed (and back).
+    try src.renameNode(.{ .ordinal = 0 }, "Top");
+    try src.renameNode(.{ .ordinal = 0 }, "Root");
     try testing.expectEqualStrings(wrapped_doc, src.text());
     // Reordering within the parent moves the text unchanged and keeps every path below it; adding beside the
     // generated node, and editing the ancestor itself, are fine.

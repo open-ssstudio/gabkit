@@ -46,7 +46,8 @@ it can parse. See [UI stack §3](../ui-stack.md#3-source-format-uizon) for a com
   subtree). The baker accepts and ignores it, and it is not carried in the binary, so schema ids and signatures are
   unchanged. The UI editor refuses every edit of a marked node and its subtree, and also deleting, duplicating, renaming or
   re-parenting a node that holds one (that would delete, copy or re-path generated content through its ancestor);
-  reordering such a node among its siblings, and adding children to it, stay allowed.
+  replacing or removing its `children` field, or setting or removing `generated` by hand, is refused too. Reordering
+  such a node among its siblings, adding children to it, and renaming the root (paths start below it) stay allowed.
 - Percentages use 100 for a full extent. In free placement and imported Gum stacks, the optional
   `x_percent` and `y_percent` fields set the axis origin relative to the parent content extent and can
   be cleared with `null`. The pixel offset still applies. The pivot uses fractions from start/top, padding is symmetric

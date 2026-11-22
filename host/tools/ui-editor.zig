@@ -1756,7 +1756,7 @@ const Editor = struct {
         m.edit[3].disabled = !target_ok;
         m.edit[4].disabled = !target_ok or !e.hasComponents();
         m.edit[6].disabled = !non_root or !whole;
-        m.edit[7].disabled = !whole;
+        m.edit[7].disabled = !(whole or (sel_ok and e.sel.? == 0));
         m.edit[8].disabled = !non_root or !whole;
         m.edit[10].disabled = pos == null or pos.?.index == 0;
         m.edit[11].disabled = pos == null or pos.?.index + 1 >= pos.?.count;
@@ -1903,7 +1903,7 @@ const Editor = struct {
     /// The name editor over the tree row of node `s` (it shares the inspector's text editor).
     fn beginRename(e: *Editor, s: u32) !void {
         if (!e.doc_live or e.editing != null or e.renaming != null or s >= e.src.items.len) return;
-        if (e.subtreeGenerated(s)) return e.refuse("Rename", error.Generated);
+        if (if (s == 0) e.src.items[0].generated else e.subtreeGenerated(s)) return e.refuse("Rename", error.Generated);
         var row = e.controls.treeRowNode(e.ids.tree, s);
         if (row == null) {
             e.controls.revealNode(e.ids.tree, s) catch {};

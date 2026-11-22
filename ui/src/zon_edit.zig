@@ -178,7 +178,7 @@ pub const Source = struct {
     pub fn setField(s: *Source, ref: NodeRef, path: []const []const u8, value: []const u8) Error!void {
         defer s.commit();
         errdefer s.rollback();
-        try s.requireEditable(ref);
+        try s.requireFieldEdit(ref, path);
         try s.setAt(ref, path, value, false);
     }
 
@@ -186,7 +186,7 @@ pub const Source = struct {
     pub fn removeField(s: *Source, ref: NodeRef, path: []const []const u8) Error!void {
         defer s.commit();
         errdefer s.rollback();
-        try s.requireEditable(ref);
+        try s.requireFieldEdit(ref, path);
         try s.removeAt(ref, path);
     }
 
@@ -359,7 +359,8 @@ pub const Source = struct {
     pub fn renameNode(s: *Source, ref: NodeRef, name: []const u8) Error!void {
         defer s.commit();
         errdefer s.rollback();
-        try s.requireWhole(ref);
+        // Paths start below the root, so renaming the root re-paths nothing.
+        if (ref.ordinal == 0) try s.requireEditable(ref) else try s.requireWhole(ref);
         if (!validName(name)) return error.InvalidName;
         const n = try s.resolve(ref);
         const name_node = s.get(n, "name") orelse return error.NodeNotFound;
@@ -377,6 +378,16 @@ pub const Source = struct {
     fn requireEditable(s: *const Source, ref: NodeRef) Error!void {
         _ = try s.resolve(ref);
         if (s.isGenerated(ref)) return error.Generated;
+    }
+
+    /// A field edit: the `generated` marker is the generator's, and `children` of a node holds whatever is below it.
+    fn requireFieldEdit(s: *const Source, ref: NodeRef, path: []const []const u8) Error!void {
+        if (path.len != 0 and std.mem.eql(u8, path[0], "generated")) {
+            _ = try s.resolve(ref);
+            return error.Generated;
+        }
+        if (path.len != 0 and std.mem.eql(u8, path[0], "children")) return s.requireWhole(ref);
+        return s.requireEditable(ref);
     }
 
     /// `requireEditable`, and no generated node anywhere below: removing, copying, renaming or re-parenting such a node
