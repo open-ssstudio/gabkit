@@ -579,6 +579,12 @@ pub fn write(gpa: Allocator, doc: schema.Document, writer: *std.Io.Writer) Write
     try writer.writeByte('\n');
 }
 
+/// Writes one property value in its source spelling, as `write` does inside a patch.
+pub fn writeValue(gpa: Allocator, v: schema.Value, writer: *std.Io.Writer) WriteError!void {
+    var encoder: SourceWriter = .{ .gpa = gpa, .zon = .{ .writer = writer } };
+    try encoder.patchValue(v);
+}
+
 pub fn writeAlloc(gpa: Allocator, doc: schema.Document) WriteError![]u8 {
     var w: std.Io.Writer.Allocating = .init(gpa);
     defer w.deinit();
