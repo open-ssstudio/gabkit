@@ -42,7 +42,7 @@ try c.beginPurchase("gems_100", session.store_account_token, now);   // from gk_
 while (c.nextCommand()) |cmd| switch (cmd) {     // host store glue
     .launch_purchase => |p| host.launch(p.product_id.slice(), p.account_token.slice()),
     .finish => |f| host.finish(f.transaction_id.slice(), f.mode),   // then c.onFinishResult(txn, ok, now)
-    .query_unfinished => host.queryUnfinished(),                    // results via onStoreResult, then onUnfinishedDone
+    .query_unfinished => host.queryUnfinished(),                    // results via onStoreResult, then onUnfinishedDone(ok)
     .restore_purchases => host.restore(),                           // results via onStoreResult(.restore), then onRestoreDone
 };
 var body: [20 * 1024]u8 = undefined;             // payload (at most Options.payload_bytes, 16 KiB) + ~400 bytes
@@ -80,7 +80,7 @@ blob, so it is known before the first refresh answers). Rules:
 | `startup(now)` | game, after `load` | Ask the host for unfinished transactions. |
 | `beginPurchase(product, account_token, now)` | UI | Opens an order; `ProductBusy` if the product already has a live one (double tap), `UnknownProduct` if not in the catalog, `MissingAccountToken` / `InvalidAccountToken` (above). A deferred order the player abandoned is **replaced**, so an Ask to Buy that was never answered cannot lock the product. |
 | `onStoreResult(StoreResult, now)` | host | `purchased` (needs `transaction_id` and `payload`), `pending`, `cancelled`, `failed` (with `StoreErrorKind` and the store's code). `origin` says where it came from. `acknowledged` (restore, unfinished and update results) says the store already shows it acknowledged: a non-consumable is then not acknowledged again, a consumable is still consumed. Only the result for the player's own `purchase` can free the order they started, whatever the error. An error (`InvalidResult`, `PayloadTooLarge`, `OrderTableFull`) means the result was refused: the matching order the player started is freed with a `failed{ invalid_result }` event (code 1, 2, 3), so the product is never stuck; a refused restore result makes `restore_finished.ok` false. The store keeps the transaction unfinished and it returns at the next query. |
-| `onUnfinishedDone(now)` | host | The unfinished query is complete. |
+| `onUnfinishedDone(ok, now)` | host | The unfinished query is complete (`ok`), or the store query itself failed (`!ok`: billing client disconnected, StoreKit error). On `!ok` nothing is swept (no `lost`, no deferred expiry: an incomplete answer proves nothing) and the next `startup` or `kick` sends a new query. No answer within `Config.store_query_timeout_ms` (60 s) counts as `!ok`; a late answer is ignored. `onRestoreDone` has the same timeout and reports `restore_finished{ ok = false }`. |
 | `restore(now)`, `onRestoreDone(ok, now)` | UI, host | Restore purchases (iOS requires a button). |
 | `onValidationResponse(id, http_status, body, now)` | network | Status 0 is a transport failure. |
 | `onFinishResult(txn, ok, now)` | host | Report `ok` also when the transaction was already finished or is gone. |
@@ -353,7 +353,7 @@ try d.step(&c, now);                       // launch, purchase, validate, finish
 `Options` (compile time): `max_orders` 8, `max_commands` 16, `max_events` 16, `payload_bytes` 16 KiB, `max_rejected` 8,
 `scratch_bytes` 16 KiB. About 172 KiB for the defaults (the receipt payloads dominate: 8 x 16 KiB), all inside the
 `Coordinator` value; lower `max_orders` or raise `payload_bytes` to fit your game. **Do not put it on the stack**: allocate it once
-(`gpa.create`) or keep it in a global, and call `initInPlace(&config, products)`; `init` returns the value and copies it. Only
+(`gpa.create`) or keep it in a global, and call `initInPlace(config, products)`; `init` returns the value and copies it. Only
 the tests do that. Responses parse into the internal scratch with
 a fixed-buffer allocator: no heap, and a response that does not fit simply retries. Nothing allocates per event once
 initialised; the module takes no allocator at all.

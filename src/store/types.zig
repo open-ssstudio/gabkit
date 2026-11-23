@@ -197,9 +197,10 @@ pub const HostCommand = union(enum) {
     launch_purchase: struct { product_id: ProductId, account_token: Str(64) },
     /// Finish (consume or acknowledge) one transaction, then call `onFinishResult`.
     finish: struct { transaction_id: TransactionId, product_id: ProductId, mode: FinishMode },
-    /// Return every unfinished transaction as `StoreResult{ .origin = .unfinished }`, then call `onUnfinishedDone`.
+    /// Return every unfinished transaction as `StoreResult{ .origin = .unfinished }`, then call
+    /// `onUnfinishedDone(true)`; if the store query itself failed, call `onUnfinishedDone(false)`.
     query_unfinished,
-    /// Return the player's owned entitlements as `StoreResult{ .origin = .restore }`, then call `onRestoreDone`.
+    /// Return the player's owned entitlements as `StoreResult{ .origin = .restore }`, then call `onRestoreDone(ok)`.
     restore_purchases,
 };
 
@@ -376,6 +377,9 @@ pub const Config = struct {
     backoff: Backoff = .{},
     /// A validation request with no answer after this long counts as a transport failure.
     request_timeout_ms: u64 = 60_000,
+    /// `query_unfinished` and `restore_purchases` with no `onUnfinishedDone` / `onRestoreDone` after this long count as
+    /// failed (`ok = false`), so a store call that never answers cannot block later queries or the restore button.
+    store_query_timeout_ms: u64 = 60_000,
     /// `beginPurchase` refuses an empty account token unless this is set. Without the token the server cannot bind the
     /// receipt to the account, so only dev builds and games with their own binding should set it.
     allow_empty_account_token: bool = false,

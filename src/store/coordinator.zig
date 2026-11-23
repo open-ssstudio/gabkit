@@ -38,6 +38,8 @@ pub const Stats = struct {
     stale: u32 = 0,
     /// Non-critical events dropped because the event queue was full.
     dropped_events: u32 = 0,
+    /// Unfinished queries that failed or timed out (nothing was swept).
+    query_failures: u32 = 0,
 };
 
 pub const save_magic = "GKSO";
@@ -142,6 +144,11 @@ pub fn Coordinator(comptime opts: types.Options) type {
         next_request_id: u32 = 1,
         dirty: bool = false,
         unfinished_pending: bool = false,
+        query_sent_at: u64 = 0,
+        /// The last query failed; the next `startup` or `kick` sends a new one.
+        query_failed: bool = false,
+        restore_sent: bool = false,
+        restore_sent_at: u64 = 0,
         /// Commands that could not be queued yet; `pump` emits them when there is room.
         want_query: bool = false,
         want_restore: bool = false,
@@ -172,6 +179,7 @@ pub fn Coordinator(comptime opts: types.Options) type {
 
         /// Call once after `load` (or on a fresh install): asks the host for the store's unfinished transactions.
         pub fn startup(self: *Self, now: u64) void {
+            self.query_failed = false;
             self.want_query = true;
             self.pump(now);
         }
@@ -297,7 +305,8 @@ pub fn Coordinator(comptime opts: types.Options) type {
             o.attempts = attempts;
             o.rejected = false;
             o.owed = .none;
-            o.acknowledged = res.acknowledged;
+            // Only Play has an acknowledgement to read; StoreKit results never carry one.
+            o.acknowledged = res.acknowledged and self.config.platform == .google_play;
             // The redelivery says what the transaction is now. Only the restore distinction matters (restored
             // transactions are not saved), so a purchase keeps its own origin.
             if ((res.origin == .restore or o.origin == .restore) and o.origin != res.origin) {
@@ -348,6 +357,9 @@ pub fn Coordinator(comptime opts: types.Options) type {
         fn onCancelOrFail(self: *Self, res: types.StoreResult) void {
             const o = (if (res.transaction_id.len != 0) self.findTxn(res.transaction_id) else null) orelse
                 self.findOpenProduct(res.product_id) orelse return;
+            // Only the player's own result can end the purchase they started; a restore, unfinished or update result
+            // can only end an order the store was already holding back (deferred).
+            if (res.origin != .purchase and !isDeferredLike(o)) return;
             switch (o.state) {
                 .launch_ready, .launching, .deferred => {},
                 .recovered => if (!o.was_deferred) return,
@@ -363,12 +375,21 @@ pub fn Coordinator(comptime opts: types.Options) type {
             }
         }
 
-        /// The host finished answering `query_unfinished`. Recovered orders the store did not redeliver are gone,
-        /// except deferred ones, which may still be approved later. With `Config.query_lists_pending`, a deferred
-        /// order the query did not list is expired.
-        pub fn onUnfinishedDone(self: *Self, now: u64) void {
+        /// The host finished answering `query_unfinished`; `ok` is false when the store query itself failed (billing
+        /// client disconnected, StoreKit error). With `ok`, recovered orders the store did not redeliver are gone,
+        /// except deferred ones, which may still be approved later; with `Config.query_lists_pending`, a deferred
+        /// order the query did not list is expired. With `!ok` nothing is swept, because an incomplete answer proves
+        /// nothing about what the store lacks: no `lost`, no deferred expiry. The query is sent again by the next
+        /// `startup` or `kick`. A call with no query open (a late answer after the timeout) is ignored.
+        pub fn onUnfinishedDone(self: *Self, ok: bool, now: u64) void {
+            if (!self.unfinished_pending) return;
             self.unfinished_pending = false;
-            self.sweep = true;
+            if (ok) {
+                self.sweep = true;
+            } else {
+                self.stats.query_failures +|= 1;
+                self.query_failed = true;
+            }
             self.pump(now);
         }
 
@@ -379,6 +400,7 @@ pub fn Coordinator(comptime opts: types.Options) type {
             self.restore_active = true;
             self.restore_refused = false;
             self.restore_count = 0;
+            self.restore_sent = false;
             self.want_restore = true;
             self.pump(now);
         }
@@ -518,6 +540,10 @@ pub fn Coordinator(comptime opts: types.Options) type {
         /// Retry now: call when the app returns to the foreground or the player signs in. Restarts stalled orders
         /// and skips pending backoff.
         pub fn kick(self: *Self, now: u64) void {
+            if (self.query_failed) {
+                self.query_failed = false;
+                self.want_query = true;
+            }
             for (&self.orders) |*o| {
                 switch (o.state) {
                     .stalled => {
@@ -545,6 +571,10 @@ pub fn Coordinator(comptime opts: types.Options) type {
                     else => {},
                 }
             }
+            // A store call that never answers must not block later queries or the restore button.
+            if (self.unfinished_pending and now -| self.query_sent_at >= self.config.store_query_timeout_ms) self.onUnfinishedDone(false, now);
+            if (self.restore_active and self.restore_sent and self.restore_done == null and
+                now -| self.restore_sent_at >= self.config.store_query_timeout_ms) self.onRestoreDone(false, now);
             self.pump(now);
         }
 
@@ -888,9 +918,14 @@ pub fn Coordinator(comptime opts: types.Options) type {
             if (self.want_query and !self.unfinished_pending and !self.sweep and self.commands.push(.query_unfinished)) {
                 self.want_query = false;
                 self.unfinished_pending = true;
+                self.query_sent_at = now;
                 for (&self.orders) |*o| o.seen = false;
             }
-            if (self.want_restore and self.commands.push(.restore_purchases)) self.want_restore = false;
+            if (self.want_restore and self.commands.push(.restore_purchases)) {
+                self.want_restore = false;
+                self.restore_sent = true;
+                self.restore_sent_at = now;
+            }
             for (&self.orders) |*o| {
                 switch (o.state) {
                     .launch_ready => {

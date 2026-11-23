@@ -299,7 +299,7 @@ pub fn Driver(comptime Coord: type) type {
                     switch (o) {
                         .result => |*r| try c.onStoreResult(r.view(), now),
                         .finish_done => |f| c.onFinishResult(f.txn.slice(), f.ok, now),
-                        .unfinished_done => c.onUnfinishedDone(now),
+                        .unfinished_done => c.onUnfinishedDone(true, now),
                         .restore_done => c.onRestoreDone(true, now),
                     }
                 }

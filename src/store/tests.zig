@@ -28,6 +28,10 @@ fn newCoord() Coord {
     }, &products);
 }
 
+fn newPlayCoord() Coord {
+    return Coord.init(.{ .platform = .google_play, .package_name = "com.example.game", .allow_empty_account_token = true }, &products);
+}
+
 fn newDriver() Drv {
     return .{ .server = .{ .grants = &grants } };
 }
@@ -950,7 +954,7 @@ test "a valid verdict needs the version, both ids and a grant id" {
 }
 
 test "restored purchases are finished unless the store shows them acknowledged" {
-    var c = newCoord();
+    var c = newPlayCoord();
     var buf: [8192]u8 = undefined;
     c.restore(0);
     _ = c.nextCommand();
@@ -1076,7 +1080,7 @@ test "a full event queue never swallows a revocation, a lost order, a stall or a
     try c4.onStoreResult(.{ .kind = .purchased, .product_id = "mystery", .transaction_id = "x", .payload = "p" }, 0);
     c4.startup(0);
     _ = c4.nextCommand();
-    c4.onUnfinishedDone(0);
+    c4.onUnfinishedDone(true, 0);
     try testing.expectEqual(types.OrderState.recovered, c4.orderFor("gems_100").?.state);
     _ = c4.nextEvent();
     c4.tick(1);
@@ -1134,7 +1138,7 @@ test "a second unfinished query waits for the first and its sweep, so listed def
     try c.onStoreResult(.{ .kind = .pending, .origin = .unfinished, .product_id = "growth_fund" }, 3);
     c.startup(4); // a second query while the first is open: latched, not sent
     try testing.expect(c.nextCommand() == null);
-    c.onUnfinishedDone(5);
+    c.onUnfinishedDone(true, 5);
     try testing.expectEqual(types.OrderState.deferred, c.orderFor("growth_fund").?.state);
     _ = try expectEvent(&c, .started);
     _ = try expectEvent(&c, .deferred);
@@ -1143,7 +1147,7 @@ test "a second unfinished query waits for the first and its sweep, so listed def
 }
 
 test "an acknowledged unfinished or update result is not acknowledged again, but a consumable is still consumed" {
-    var c = newCoord();
+    var c = newPlayCoord();
     var buf: [8192]u8 = undefined;
     try c.onStoreResult(.{ .kind = .purchased, .origin = .unfinished, .product_id = "growth_fund", .transaction_id = "t1", .payload = "p", .acknowledged = true }, 0);
     var req = (try c.nextRequest(&buf, 0)).?;
@@ -1187,4 +1191,96 @@ test "initInPlace sets the coordinator up where it lives" {
     p.initInPlace(.{ .platform = .fake, .allow_empty_account_token = true }, &products);
     try p.beginPurchase("gems_100", "", 0);
     try testing.expect(p.nextCommand().? == .launch_purchase);
+}
+
+test "an acknowledged flag means nothing off Play" {
+    var c = newCoord(); // fake platform
+    var buf: [8192]u8 = undefined;
+    try c.onStoreResult(.{ .kind = .purchased, .origin = .unfinished, .product_id = "growth_fund", .transaction_id = "t1", .payload = "p", .acknowledged = true }, 0);
+    const req = (try c.nextRequest(&buf, 0)).?;
+    const body = validBody("t1", "growth_fund", ",\"entitlements\":[{\"id\":\"growth_fund\"}]");
+    c.onValidationResponse(req.id, 200, cstr(&body), 0);
+    try testing.expectEqual(types.FinishMode.acknowledge, c.nextCommand().?.finish.mode);
+}
+
+test "a failed unfinished query sweeps nothing, and the next startup or kick asks again" {
+    const cfg: types.Config = .{ .platform = .fake, .allow_empty_account_token = true, .query_lists_pending = true };
+    var c = Coord.init(cfg, &products);
+    // A recovered order and a recovered deferred order from the saved table.
+    var d = newDriver();
+    d.store.behavior = .pending_then_approve;
+    var c0 = Coord.init(cfg, &products);
+    try c0.beginPurchase("growth_fund", "", 0);
+    try d.step(&c0, 0);
+    try c0.onStoreResult(storePurchased("gems_100", "t9", .purchase), 0);
+    var save_buf: [Coord.max_save_bytes]u8 = undefined;
+    const blob = try c0.save(&save_buf);
+    try c.load(blob);
+    try testing.expectEqual(@as(usize, 2), c.orderCount());
+
+    c.startup(1);
+    try testing.expect(c.nextCommand().? == .query_unfinished);
+    c.onUnfinishedDone(false, 2); // the billing client was disconnected
+    try testing.expectEqual(@as(usize, 2), c.orderCount()); // no lost, no deferred_expired
+    try testing.expect(c.nextEvent() == null);
+    try testing.expect(c.nextCommand() == null);
+    c.onUnfinishedDone(true, 3); // a late or duplicate answer with no query open is ignored
+    try testing.expectEqual(@as(usize, 2), c.orderCount());
+    c.kick(4);
+    try testing.expect(c.nextCommand().? == .query_unfinished); // asks again
+    c.onUnfinishedDone(true, 5);
+    // The complete answer sweeps as before: one lost, one deferred_expired.
+    var lost: u8 = 0;
+    var expired: u8 = 0;
+    while (c.nextEvent()) |ev| switch (ev) {
+        .lost => lost += 1,
+        .deferred_expired => expired += 1,
+        else => {},
+    };
+    try testing.expectEqual(@as(u8, 1), lost);
+    try testing.expectEqual(@as(u8, 1), expired);
+}
+
+test "a query or restore the store never answers times out like a failure" {
+    const cfg: types.Config = .{ .platform = .fake, .allow_empty_account_token = true, .store_query_timeout_ms = 1000 };
+    var c = Coord.init(cfg, &products);
+    c.startup(0);
+    try testing.expect(c.nextCommand().? == .query_unfinished);
+    c.tick(999);
+    c.startup(999); // still open: latched, not sent
+    try testing.expect(c.nextCommand() == null);
+    c.tick(1000); // timed out: closed as failed, nothing swept, and the latched query goes out
+    try testing.expectEqual(@as(u32, 1), c.stats.query_failures);
+    try testing.expect(c.nextCommand().? == .query_unfinished);
+    c.onUnfinishedDone(true, 1100);
+
+    c.restore(2000);
+    try testing.expect(c.nextCommand().? == .restore_purchases);
+    c.tick(2999);
+    try testing.expect(c.nextEvent() == null);
+    c.tick(3000);
+    const rf = try expectEvent(&c, .restore_finished);
+    try testing.expect(!rf.ok);
+    c.restore(3100); // the button works again
+    try testing.expect(c.nextCommand().? == .restore_purchases);
+}
+
+test "a cancelled or failed result from another origin only ends a deferred order" {
+    var c = newCoord();
+    try c.beginPurchase("gems_100", "", 0);
+    _ = c.nextCommand();
+    _ = try expectEvent(&c, .started);
+    try c.onStoreResult(.{ .kind = .failed, .origin = .unfinished, .product_id = "gems_100", .transaction_id = "other" }, 1);
+    try c.onStoreResult(.{ .kind = .cancelled, .origin = .store_update, .product_id = "gems_100", .transaction_id = "other2" }, 1);
+    try testing.expectEqual(types.OrderState.launching, c.orderFor("gems_100").?.state);
+    try testing.expect(c.nextEvent() == null);
+    // The player's own cancel still frees it.
+    try c.onStoreResult(.{ .kind = .cancelled, .product_id = "gems_100" }, 2);
+    _ = try expectEvent(&c, .cancelled);
+    // A deferred order is ended by an update's decline.
+    try c.beginPurchase("growth_fund", "", 3);
+    _ = c.nextCommand();
+    try c.onStoreResult(.{ .kind = .pending, .product_id = "growth_fund", .transaction_id = "d1" }, 4);
+    try c.onStoreResult(.{ .kind = .cancelled, .origin = .store_update, .product_id = "growth_fund", .transaction_id = "d1" }, 5);
+    try testing.expectEqual(@as(usize, 0), c.orderCount());
 }
