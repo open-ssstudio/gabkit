@@ -59,6 +59,27 @@ variable alive while you use them. `NetRequest.body` and `idempotency_key` are v
 `Secret`, so `{any}` and `{f}` of a request print no receipt bytes. Do not format a whole `Coordinator` or log request
 bodies, response bodies or payloads anywhere; log the transaction id and the verdict.
 
+### Host wiring per platform
+
+`store.Host` (`host/src/store.zig`, [host.md](host.md) "Store host") runs the commands above on the platform store and
+feeds the answers back; the game calls `pump(coord, now)` once a frame after `tick`.
+
+| Platform | Backend | Notes |
+|---|---|---|
+| Android | Play Billing 8.x through `GkBilling` (opt-in `.glue.billing`) | `launch_purchase` passes the account token as `obfuscatedAccountId`; `acknowledged` comes from `Purchase.isAcknowledged`; `query_unfinished` queries INAPP and SUBS and ends with `onUnfinishedDone(ok)`; a failed query is `ok = false`. Set `query_lists_pending` for Google Play. |
+| iOS | StoreKit 2 through `host/ios/GkStore.swift` | `appAccountToken` is the account token; the request carries `jwsRepresentation`. **unverified: iOS compile.** |
+| Desktop, tests | `store.Fake` | Success, cancel, pending then approve or decline, failure, refund; chosen at run time. Never a production backend. |
+
+The host re-queries unfinished transactions when the billing connection returns after a loss, and
+`Host.onForeground(coord, now)` (call it on the foreground event) kicks stalled orders, re-queries and reloads prices.
+The product spec the glue gets names the kind (`consumable`, `inapp` for a non-consumable, `subs`) because an
+acknowledged consumable still has to be consumed. On iOS a transaction StoreKit marks unverified is sent with its JWS:
+the server's verification of Apple's chain is the one that counts.
+
+The glue answers the coordinator when the store is unreachable (a failed launch, `onUnfinishedDone(false)`) so no order
+waits for a callback that will never come. Prices come from the store (`Host.catalog`: localized string, ISO currency,
+micros); the coordinator never sees them.
+
 ### The account token
 
 `beginPurchase`'s `account_token` is what the store signs into the receipt (Play `obfuscatedAccountId`, StoreKit

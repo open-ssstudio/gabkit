@@ -206,6 +206,9 @@ pub const FakeServer = struct {
     grants: []const ProductGrant,
     /// The authenticated account of the next requests.
     account: u32 = 1,
+    /// Demo only: grant receipts from any platform without verifying them, so a real store (Play license tester, App
+    /// Store sandbox) can be tried with no game server. A real server verifies every receipt.
+    accept_any_platform: bool = false,
     ledger: [32]Ledger = @splat(.{}),
     /// Requests answered, for assertions.
     served: u32 = 0,
@@ -228,7 +231,7 @@ pub const FakeServer = struct {
         var fba = std.heap.FixedBufferAllocator.init(&sbuf);
         const req = std.json.parseFromSliceLeaky(Req, fba.allocator(), request_body, .{ .ignore_unknown_fields = true }) catch
             return .{ .status = 400, .body = print(out, "{{\"v\":1,\"status\":\"invalid\",\"reason\":\"malformed\"}}", .{}) };
-        if (!std.mem.eql(u8, req.platform, "fake")) return .{ .status = 400, .body = print(out, "{{\"v\":1,\"status\":\"invalid\",\"reason\":\"unsupported_platform\"}}", .{}) };
+        if (!self.accept_any_platform and !std.mem.eql(u8, req.platform, "fake")) return .{ .status = 400, .body = print(out, "{{\"v\":1,\"status\":\"invalid\",\"reason\":\"unsupported_platform\"}}", .{}) };
         var already = false;
         var slot: ?*Ledger = null;
         for (&self.ledger) |*l| {

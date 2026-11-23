@@ -998,3 +998,43 @@ test "the header value never prints under {any}" {
     try testing.expect(std.mem.indexOf(u8, text, "66, 101, 97, 114, 101, 114") == null); // "Bearer"
     try testing.expect(std.mem.indexOf(u8, text, "Bearer") == null);
 }
+
+test "no sign-in before the stored credential was answered" {
+    var s = S.init(cfg());
+    var entropy: [48]u8 = @splat(7);
+    s.start();
+    try testing.expect(s.credentialPending());
+    try testing.expectError(error.WrongState, s.signInGuest("device-1", 0));
+    try testing.expectError(error.WrongState, s.resumeGuest(0));
+    try testing.expectError(error.WrongState, s.signInWithIdentity(.{ .play_games = .{ .server_auth_code = "c" } }, 0));
+    try testing.expectError(error.WrongState, s.beginBrowserFlow(.apple, &entropy, 0));
+    try testing.expectEqual(types.SessionState.signed_out, s.view().state);
+    try testing.expect(s.nextCommand().? == .load_credential);
+
+    // Answered with nothing: sign-in works.
+    s.onCredential(null, 1);
+    try testing.expect(!s.credentialPending());
+    try testing.expect(!(try expectEvent(&s, .loaded)).has_session);
+    try s.signInGuest("device-1", 2);
+    try testing.expectEqual(types.SessionState.signing_in, s.view().state);
+}
+
+test "loaded with a stored session, then sign-in is refused as before" {
+    var s = S.init(cfg());
+    s.start();
+    _ = s.nextCommand();
+    s.onCredential("{\"v\":1,\"account_id\":\"acc-1\",\"refresh_token\":\"ref9\",\"guest_secret\":\"gs1\",\"guest\":true}", 5);
+    try testing.expect((try expectEvent(&s, .loaded)).has_session);
+    try testing.expectError(error.WrongState, s.signInGuest("device-1", 6));
+}
+
+test "a late credential answer does not replace a running session" {
+    var s = S.init(cfg()); // never called start: a host that signs in on its own
+    try guestIn(&s, 0);
+    try testing.expectEqual(types.SessionState.signed_in, s.view().state);
+    while (s.nextEvent()) |_| {}
+    s.onCredential("{\"v\":1,\"account_id\":\"other\",\"refresh_token\":\"x\",\"guest_secret\":\"y\",\"guest\":true}", 100);
+    try testing.expect((try expectEvent(&s, .loaded)).has_session);
+    try testing.expectEqualStrings("acc-1", s.view().account_id);
+    try testing.expectEqual(types.SessionState.signed_in, s.view().state);
+}

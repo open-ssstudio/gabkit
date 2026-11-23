@@ -75,7 +75,7 @@ Source: GabCore (`Hexpion/GabCore`) at `d1935e7e` on `feat/hex-collections`, rea
 | D9 | [Unified asset bake](assets.md) (Addressables / asset pipeline) | – | Built in GabKit (new design); hot reload (A3 of the engine roadmap: [watcher, per-kind reload, `gk-ctl push`](assets.md#hot-reload-a3)) built behind `-Dasset-hot-reload` | – |  |  |
 | E1 | [Server / CAS auth](auth.md) | 6.5k | Built in GabKit (new design) | L | | ● |
 | E2 | [IAP (Purchasing)](store.md) | 1.1k | Built in GabKit (new design) | M | | ● |
-| E3 | Ads | 0.5k | Host | – | | |
+| E3 | [Ads](ads.md) | 0.5k | Host (Android MAX glue built; iOS to port) | – | | |
 | – | GAudio, Core/UI, AddressableExtensions, Core/FSM, Core/Physic, CrystalFramework, Core/Editor, Core/TypeBinder, Doozy, Plugins | ~8k | Host / Drop | – | | |
 
 ● direct use, ○ build-time or one small piece only.
@@ -620,6 +620,9 @@ The frozen code is never ported; each finding is designed out or stated as a req
   the authorization URL and token exchange where the provider can bind it. Play Games auth codes and Game Center
   signatures have no nonce field, so those links rest on server checks: single-use auth codes, Game Center timestamp
   freshness and a salt/signature replay cache), F6 does not apply.
+- **Host wiring (S4, opt-in):** Play Games v2 `requestServerSideAccess` and Game Center signature (Swift, **unverified: iOS
+  compile**) feed `Session.signInWithIdentity`; credential storage in the Android Keystore (AES-GCM) and the iOS Keychain.
+  See [host.md](host.md) "Store, ads and identity glue".
 - **Not built:** password and email flows, unlink, the AccountCenter UI (the game's), HTTP.
 
 ### E2. IAP (Purchasing) — Built in GabKit (`gk_store`, new design) (M)
@@ -635,14 +638,21 @@ The frozen code is never ported; each finding is designed out or stated as a req
 - **Findings addressed:** F6 (receipts are not logged, accounts are bound by the receipt's account token, not first come;
   the token is the session's server-issued `store_account_token`). Rejections other than final store facts never finish a
   paid transaction.
-- **Not built:** the server-side verification, the Play Billing and StoreKit bindings (host), price and title queries.
+- **Host wiring (S4):** `host/src/store.zig` with Play Billing 8.x (`GkBilling`, opt-in), StoreKit 2 (Swift, **unverified:
+  iOS compile**) and a runtime-selectable fake; localized prices from the store. See [host.md](host.md) "Store, ads and
+  identity glue".
+- **Not built:** the server-side verification.
 
 ### E3. Ads — Host
 
 - **Source:** `Core/ADs` (522). SDK glue with almost no policy. Reward trust belongs on the server (F4).
 - **Built (S1):** Android packaging for third-party SDKs: Maven AARs and JARs, glue sources, manifest fragments, R8 rules,
   APK and AAB through an opt-in Gradle path; the consumer builds with Play Billing and the AppLovin MAX core SDK.
-  Guide: [`docs/host.md`](host.md) "Android third-party SDKs". The SDK bindings themselves are not built.
+  Guide: [`docs/host.md`](host.md) "Android third-party SDKs".
+- **Built (S4):** `host/src/ads.zig`: AppLovin MAX (Android glue) behind one controller with consent (Terms/Privacy flow and
+  Google UMP) before any request, rewarded and interstitial ads, load retry with exponential backoff, audio pause during
+  full-screen ads, and a scripted desktop fake. Reward verification contract: [`docs/ads.md`](ads.md) (S2S callback, with
+  to-confirm items). iOS MAX glue: to port.
 
 ---
 

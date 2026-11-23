@@ -43,11 +43,37 @@ pub const Maven = struct {
     lock_dir: ?[]const u8 = null,
     /// Run R8 minification and resource shrinking on the release build (default on; `false` alone also selects Gradle).
     shrink: bool = true,
+    /// GabKit's own store, ads and identity glue (docs/host.md "Store, ads and identity"). Each flag adds the glue's Java
+    /// sources, its Maven dependencies, its manifest permissions and its R8 keep rules, and selects the Gradle path.
+    glue: Glue = .{},
 
     pub fn isEmpty(m: Maven) bool {
         return m.dependencies.len == 0 and m.repositories.len == 0 and m.java_sources.len == 0 and
             m.manifests.len == 0 and m.resources.len == 0 and m.proguard_rules.len == 0 and
-            m.lock_dir == null and m.shrink;
+            m.lock_dir == null and m.shrink and !m.glue.any();
+    }
+};
+
+/// Opt-in host glue. Default off: a game without store, ads or identity builds exactly as before.
+pub const Glue = struct {
+    /// Google Play Billing (billing 8.x) behind `gk_host.store`.
+    billing: bool = false,
+    /// AppLovin MAX core SDK and Google UMP behind `gk_host.ads`. Mediation adapters are the game's own dependencies.
+    ads: bool = false,
+    /// Play Games Services v2 sign-in behind `gk_host.identity`. Needs `play_games_app_id`.
+    identity: bool = false,
+    /// Keystore-backed credential storage behind `gk_host.credentials` (no dependencies).
+    credentials: bool = false,
+    /// The Play Games project id from the Play Console (digits). From the game's build config, never a literal in
+    /// source; written to the manifest as `com.google.android.gms.games.APP_ID` through a string resource.
+    play_games_app_id: ?[]const u8 = null,
+    /// The AdMob app id (`ca-app-pub-<16 digits>~<10 digits>`) whose published GDPR message Google UMP shows through
+    /// MAX. Needed with `ads`; written as `com.google.android.gms.ads.APPLICATION_ID` meta-data through a string
+    /// resource. From the game's build config, never a literal in source (docs/ads.md "Consent").
+    admob_app_id: ?[]const u8 = null,
+
+    pub fn any(g: Glue) bool {
+        return g.billing or g.ads or g.identity or g.credentials;
     }
 };
 

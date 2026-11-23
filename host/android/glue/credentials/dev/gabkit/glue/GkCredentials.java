@@ -1,0 +1,154 @@
+package dev.gabkit.glue;
+
+import android.content.Context;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyPermanentlyInvalidatedException;
+import android.security.keystore.KeyProperties;
+import android.util.Log;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.security.GeneralSecurityException;
+import java.security.KeyStore;
+
+import javax.crypto.AEADBadTagException;
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
+
+/**
+ * Credential blob storage for gk_auth's store_credential commands (docs/auth.md). The blob is encrypted with an
+ * AES-256-GCM key that lives in the Android Keystore (never extractable) and written to an app-private file in the
+ * no-backup directory, so a restored backup cannot carry a blob whose key is gone. File format: version byte 1, 12-byte
+ * IV, ciphertext with the GCM tag. EncryptedSharedPreferences is deprecated, hence this.
+ *
+ * Calls are synchronous on the game thread (a Keystore operation takes a few milliseconds): gk_auth wants the blob
+ * persisted before it acts on the session.
+ */
+public final class GkCredentials {
+    private static final String TAG = "GabKit";
+    private static final String KEY_ALIAS = "gabkit.credential.v1";
+    private static final String FILE = "gabkit-credential.bin";
+    private static final String KEYSTORE = "AndroidKeyStore";
+    private static final int VERSION = 1;
+    private static final int IV_BYTES = 12;
+    private static final Object LOCK = new Object();
+
+    private GkCredentials() {}
+
+    private static File file() {
+        return new File(GkContext.context().getNoBackupFilesDir(), FILE);
+    }
+
+    private static SecretKey key(boolean create) throws GeneralSecurityException, IOException {
+        KeyStore store = KeyStore.getInstance(KEYSTORE);
+        store.load(null);
+        if (store.containsAlias(KEY_ALIAS)) return (SecretKey) store.getKey(KEY_ALIAS, null);
+        if (!create) return null;
+        KeyGenerator generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE);
+        generator.init(new KeyGenParameterSpec.Builder(KEY_ALIAS, KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .build());
+        return generator.generateKey();
+    }
+
+    private static final byte[] NONE = new byte[0];
+
+    /**
+     * The stored blob; an empty array when there is none; null when storage cannot be read right now (the game retries
+     * later and never treats null as "no credential"). A file is deleted only on proof that it can never be read
+     * again: a bad header, a GCM tag mismatch, an invalidated or missing key. Any other failure (Keystore provider
+     * errors, I/O errors, a locked store) is transient and leaves the file alone.
+     */
+    public static byte[] load() {
+        synchronized (LOCK) {
+            File file = file();
+            if (!file.isFile()) return NONE;
+            byte[] data;
+            try {
+                data = new byte[(int) file.length()];
+                try (FileInputStream in = new FileInputStream(file)) {
+                    int read = 0;
+                    while (read < data.length) {
+                        int n = in.read(data, read, data.length - read);
+                        if (n < 0) break;
+                        read += n;
+                    }
+                    if (read != data.length) return unavailable("short read");
+                }
+            } catch (IOException | RuntimeException failure) {
+                return unavailable(failure.getClass().getSimpleName());
+            }
+            if (data.length < 1 + IV_BYTES + 16 || data[0] != VERSION) return dead(file, "bad header");
+            try {
+                SecretKey key = key(false);
+                if (key == null) return dead(file, "key missing");
+                Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+                cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(128, data, 1, IV_BYTES));
+                return cipher.doFinal(data, 1 + IV_BYTES, data.length - 1 - IV_BYTES);
+            } catch (KeyPermanentlyInvalidatedException failure) {
+                return dead(file, "key invalidated");
+            } catch (AEADBadTagException failure) {
+                return dead(file, "authentication failed");
+            } catch (GeneralSecurityException | IOException | RuntimeException failure) {
+                return unavailable(failure.getClass().getSimpleName());
+            }
+        }
+    }
+
+    private static byte[] unavailable(String reason) {
+        Log.w(TAG, "Stored credential is unavailable, will retry: " + reason);
+        return null;
+    }
+
+    private static byte[] dead(File file, String reason) {
+        Log.w(TAG, "Stored credential can never be read and was dropped: " + reason);
+        file.delete();
+        return NONE;
+    }
+
+    /** Replaces the stored blob atomically. False when it could not be written. */
+    public static boolean store(byte[] blob) {
+        synchronized (LOCK) {
+            File file = file();
+            File temp = new File(file.getPath() + ".tmp");
+            try {
+                Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+                cipher.init(Cipher.ENCRYPT_MODE, key(true)); // the Keystore picks a fresh IV for every encryption
+                byte[] iv = cipher.getIV();
+                byte[] encrypted = cipher.doFinal(blob);
+                try (FileOutputStream out = new FileOutputStream(temp)) {
+                    out.write(VERSION);
+                    out.write(iv);
+                    out.write(encrypted);
+                    out.getFD().sync();
+                }
+                if (!temp.renameTo(file)) throw new IOException("rename failed");
+                return true;
+            } catch (GeneralSecurityException | IOException | RuntimeException failure) {
+                Log.w(TAG, "Could not store the credential: " + failure.getClass().getSimpleName());
+                temp.delete();
+                return false;
+            }
+        }
+    }
+
+    /** Deletes the stored blob and its key. */
+    public static void clear() {
+        synchronized (LOCK) {
+            file().delete();
+            try {
+                KeyStore store = KeyStore.getInstance(KEYSTORE);
+                store.load(null);
+                if (store.containsAlias(KEY_ALIAS)) store.deleteEntry(KEY_ALIAS);
+            } catch (GeneralSecurityException | IOException failure) {
+                Log.w(TAG, "Could not delete the credential key: " + failure.getClass().getSimpleName());
+            }
+        }
+    }
+}
