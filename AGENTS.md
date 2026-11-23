@@ -41,6 +41,7 @@ the same change. A module the catalog has not built is "to port"; never describe
 | `tools/loc-bake` | Localization baker (`zig build loc-bake`, `gabkit.addLocCatalog`): Lokate GabKit output to `.gkloc` blobs per locale, a typed key module and a missing-cell report |
 | `tools/sprite-bake` | Sprite set baker (`zig build sprite-bake`, `gabkit.addSpriteSet`): frames or sheets to `.gkss`, atlas pages, typed Zig ids |
 | `tools/render-bench` | Device GPU benchmark (separate package) |
+| `tools/combat-bench` | Combat performance gate (separate package): a portrait battle and a 480-enemy siege through the real UI and host drawer; `zig build check` (headless: goldens, zero allocation, caps) and `zig build bench` (RTX 3060 timing against `baselines/`) |
 | `mono/` | GabKit.Mono (C# for MonoGame hosts) and its pixel-conformance app |
 | `gum/` | Gum-format UI runtime, a separate package (baker, layout, raylib backend, bench, shot) |
 | `ui/` | GabKit UI, a separate package: `src/` format, bake and runtime; `src/text/` the shaped text engine (`gk_ui_text`); `src/controls/` the controls (`gk_ui_controls`: `Controls`, `TextInput`); `render/` raylib backend and shaders; `tools/` importer, shot, bench, font pack, text demo |
@@ -65,6 +66,8 @@ cd gum && zig build test --summary all       # Gum runtime (test-core: no GL win
 cd ui && zig build test --summary all        # GabKit UI: format, bake, runtime, importer
 cd ui && zig build test-text --summary all   # text engine and Unicode conformance
 cd ui && zig build cross                     # text engine for Android and iOS
+cd tools/combat-bench && zig build check     # per-frame code only: headless replays, goldens, zero allocation, caps (no GPU)
+cd tools/combat-bench && zig build bench     # per-frame code only: GPU timing on the RTX 3060 against baselines/ (VK_DRIVER_FILES unset)
 scripts/csharp-smoke.sh                      # C# against the real library
 scripts/mono-conformance.sh [--bench]        # GabKit.Mono vs Gum.MonoGame pixels or per-frame cost (needs a GL desktop)
 ```
@@ -75,6 +78,11 @@ scripts/mono-conformance.sh [--bench]        # GabKit.Mono vs Gum.MonoGame pixel
 - Visual changes end with renders (`zig build shot`, the text demo, or conformance) that a person looks at. A passing
   test is not a visual check.
 - Performance claims cite `zig build bench` / `text-bench` medians (ReleaseFast) and bytes per frame.
+- **Combat bench.** Run `cd tools/combat-bench && zig build check` and `zig build bench` (RTX 3060; cite the numbers
+  against `baselines/`) only for changes to per-frame code (host rendering, UI layout, draw and text, anim, sequencing
+  and similar hot paths) or when asked. Other changes skip it; it is in no default or root test step. A change that
+  slows a frame on purpose re-records the baseline (`zig build bench -- --record`) in the same commit, with the reason in
+  the message; a legitimate change to the replay outcome edits `src/golden.zig` the same way.
 
 ## Rules
 
