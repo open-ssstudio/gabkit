@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const gk_auth = @import("gk_auth");
 const wire = @import("glue_wire.zig");
 
 const is_android = builtin.abi.isAndroid();
@@ -36,7 +37,11 @@ pub const Backend = union(enum) {
 pub fn nativeBackend(fake: *Fake) Backend {
     if (is_android) return .{ .android = .{} };
     if (is_ios) return .{ .ios = .{} };
-    return .{ .fake = fake };
+    // The fake is for desktop builds only; any other target gets no backend, never a scripted one.
+    return switch (builtin.os.tag) {
+        .linux, .macos, .windows => .{ .fake = fake },
+        else => .none,
+    };
 }
 
 const ios = struct {
@@ -48,6 +53,8 @@ pub const Identity = struct {
     backend: Backend,
     purpose: Purpose = .sign_in,
     record: [4096]u8 = undefined,
+    /// The failure `pump` returns: a copy, because `record` is overwritten by the next poll.
+    failure_buf: [128]u8 = undefined,
     dropped_records: u32 = 0,
 
     pub fn init(backend: Backend) Identity {
@@ -120,6 +127,7 @@ pub const Identity = struct {
     pub fn pump(self: *Identity, session: anytype, now: u64) ?[]const u8 {
         var failure: ?[]const u8 = null;
         while (self.poll()) |ev| {
+            // Anything borrowed from `record` is copied before the next poll replaces it.
             const result = switch (ev) {
                 .play_games_code => |code| self.submit(session, .{ .play_games = .{ .server_auth_code = code } }, now),
                 .game_center => |g| self.submit(session, .{ .game_center = .{
@@ -131,19 +139,25 @@ pub const Identity = struct {
                     .timestamp_ms = g.timestamp,
                 } }, now),
                 .play_games_error, .game_center_error => |why| blk: {
-                    failure = why;
+                    failure = self.keep(why);
                     break :blk {};
                 },
             };
             result catch |e| {
                 log.warn("session refused the identity: {s}", .{@errorName(e)});
-                failure = @errorName(e);
+                failure = self.keep(@errorName(e));
             };
         }
         return failure;
     }
 
-    fn submit(self: *Identity, session: anytype, identity: anytype, now: u64) !void {
+    fn keep(self: *Identity, text: []const u8) []const u8 {
+        const n = @min(text.len, self.failure_buf.len);
+        @memcpy(self.failure_buf[0..n], text[0..n]);
+        return self.failure_buf[0..n];
+    }
+
+    fn submit(self: *Identity, session: anytype, identity: gk_auth.PlatformIdentity, now: u64) !void {
         switch (self.purpose) {
             .sign_in => try session.signInWithIdentity(identity, now),
             .link => try session.link(identity, now),

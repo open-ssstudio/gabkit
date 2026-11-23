@@ -67,6 +67,10 @@ pub const Glue = struct {
     /// The Play Games project id from the Play Console (digits). From the game's build config, never a literal in
     /// source; written to the manifest as `com.google.android.gms.games.APP_ID` through a string resource.
     play_games_app_id: ?[]const u8 = null,
+    /// The AdMob app id (`ca-app-pub-<16 digits>~<10 digits>`) whose published GDPR message Google UMP shows through
+    /// MAX. Needed with `ads`; written as `com.google.android.gms.ads.APPLICATION_ID` meta-data through a string
+    /// resource. From the game's build config, never a literal in source (docs/ads.md "Consent").
+    admob_app_id: ?[]const u8 = null,
 
     pub fn any(g: Glue) bool {
         return g.billing or g.ads or g.identity or g.credentials;

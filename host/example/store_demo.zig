@@ -58,7 +58,7 @@ const rows = [_]Row{
     .{ .name = "Event", .y = 36, .button = false, .text = "store: idle" },
     .{ .name = "AdState", .y = 64, .button = false, .text = "ads: starting" },
     .{ .name = "AdEvent", .y = 92, .button = false, .text = "ad: none" },
-    .{ .name = "Coins", .y = 120, .button = false, .text = "coins: 0" },
+    .{ .name = "Coins", .y = 120, .button = false, .text = "coins (UI only): 0" },
     .{ .name = "Cred", .y = 148, .button = false, .text = "cred: none" },
     .{ .name = "Identity", .y = 176, .button = false, .text = "pg: none" },
     .{ .name = "BuyGems", .y = 216, .button = true, .text = "Buy gems" },
@@ -125,7 +125,8 @@ const Game = struct {
             .screen = undefined,
             .coord = try a.create(Coord),
         };
-        game.server.accept_any_platform = options.accept_any_platform or builtin.abi.isAndroid() or builtin.os.tag == .ios;
+        // Real store receipts are only granted with -Dstore-accept-any-platform: the demo has no verifying server.
+        game.server.accept_any_platform = options.accept_any_platform;
         game.drawer = try gpu.Drawer.init(a, ctx.device, .{});
         errdefer game.drawer.deinit();
         game.engine = try host.text.Engine.init(a, .failing, .{});
@@ -315,9 +316,11 @@ const Game = struct {
     // ---- state ---------------------------------------------------------------------------------------------
 
     fn checkCredential(game: *Game) !void {
-        if (game.creds.load()) |blob| {
-            game.say("Cred", "cred: loaded {d} bytes", .{blob.len});
-            return;
+        switch (game.creds.load()) {
+            .blob => |blob| return game.say("Cred", "cred: loaded {d} bytes", .{blob.len}),
+            // Unreadable right now: never overwrite what may still be there.
+            .unavailable => return game.say("Cred", "cred: unavailable", .{}),
+            .none => {},
         }
         if (game.creds.store("gabkit-demo-credential")) game.say("Cred", "cred: stored", .{}) else game.say("Cred", "cred: store failed", .{});
     }
@@ -375,8 +378,10 @@ const Game = struct {
             .shown => |f| game.say("AdEvent", "ad: {s} shown", .{@tagName(f)}),
             .show_failed => |f| game.say("AdEvent", "ad: show failed {d}", .{f.code}),
             .rewarded => |r| {
+                // The client reward is for the animation only. A real game credits on the server-to-server callback
+                // (docs/ads.md "Reward verification"); this demo has no server, so the counter says so.
                 game.coins += r.amount;
-                game.say("Coins", "coins: {d}", .{game.coins});
+                game.say("Coins", "coins (UI only): {d}", .{game.coins});
             },
             .clicked => {},
             .closed => |c| game.say("AdEvent", "ad: closed {s}", .{if (c.rewarded) "rewarded" else "skipped"}),
@@ -398,7 +403,7 @@ const Game = struct {
     pub fn event(game: *Game, ctx: *host.app.Context, e: host.app.Event) !void {
         switch (e) {
             .back => ctx.stop = true,
-            .foreground => game.coord.kick(game.now_ms), // a purchase finished while we were away
+            .foreground => game.host_store.onForeground(game.coord, game.now_ms), // retry, re-query, reload prices
             .pointer_up => |p| if (p.type == .tap) {
                 game.screen.view = ctx.metrics.apply(&game.screen.runtime);
                 const hit = try game.screen.hitTest(p.position.x, p.position.y, null) orelse return;

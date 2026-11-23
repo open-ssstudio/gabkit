@@ -119,11 +119,22 @@ What GabKit does, in order (`GkAds.initNow`, `ads.Controller`):
    controller does not issue a load before `ready`: `want` before that only records the wish, and `load` calls from
    outside answer `load_failed` "not initialized". No ad request leaves the device before consent.
 5. After `ready`, `want(format)` loads, and the controller keeps one ad per wanted format loaded.
-6. **Privacy options.** `Controller.showPrivacyOptions` calls `showCmpForExistingUser`; it is meant for a settings
-   button, shown when `ready.privacy_options_available` is true (GDPR players must be able to change the choice).
-   `privacy_options_done` reports the result. MAX's mediation debugger (`showDebugger`) is for dev builds.
+6. **Privacy options.** `Controller.showPrivacyOptions` calls `showCmpForExistingUser`. AppLovin's page says to offer it
+   to existing users in GDPR regions (a settings entry such as "Manage Existing Privacy Settings"), checked with
+   `getConsentFlowUserGeography()` returning `GDPR`, and that calling it resets the user's existing consent. So
+   `ready.privacy_options_available` is true only when a CMP is supported **and** the geography is GDPR, and the glue
+   refuses the call otherwise. `privacy_options_done` reports the result. MAX's mediation debugger (`showDebugger`) is for dev builds.
 7. **Test mode.** Put the advertising id of a test device in `ads-test-device-ids` (comma separated; MAX logs the device's advertising id in logcat on the first request
    with verbose logging on, **to-confirm**) to get test ads there. S2S callbacks are not sent for test ads (above).
+
+**Google UMP needs the AdMob app.** The UMP SDK shows the message created for your AdMob application, so the manifest
+needs the AdMob app id as `com.google.android.gms.ads.APPLICATION_ID` meta-data (format
+`ca-app-pub-xxxxxxxxxxxxxxxx~yyyyyyyyyy`, per <https://developers.google.com/admob/android/privacy>) and the GDPR
+message must be created and published on the AdMob dashboard for MAX to display it (per AppLovin's Terms and Privacy
+Policy flow page: target "Everywhere", add your ad partners, publish). `.glue.admob_app_id` writes the meta-data
+(through a string resource); `Glue.ads` without it fails the build. AppLovin's page does not mention the meta-data
+and Google's page does not say whether it is mandatory or what a wrong one does (**to-confirm**); GabKit requires it
+because UMP reads the message from that app id. Owner steps: [host.md](host.md) "Owner steps".
 
 **to-confirm** (checked against AppLovin at integration time, not by this repository):
 
@@ -136,7 +147,15 @@ What GabKit does, in order (`GkAds.initNow`, `ads.Controller`):
 
 A failed load schedules the next one after `2^min(6, attempt)` seconds (1, 2, 4 ... 64 s), AppLovin's documented
 formula; a success resets the attempt count. The delay runs on the controller's clock (`update(now_ms)`), so a paused
-game does not hammer the network. A load that fails because no ad unit exists for the format is final.
+game does not hammer the network. A load that fails because the build has no ad unit for the format (code -3) is final: the controller reports
+`load_failed` with `retry_in_ms = 0` once and never loads that format again.
+
+## Event order: closed and rewarded
+
+`closed.rewarded` says whether a reward event arrived before the ad closed. The SDK can deliver the reward callback
+after the hidden callback in rare cases; the controller then emits `rewarded` after `closed`, with `closed.rewarded`
+false. A game that shows "no reward" on `closed` must tolerate a late `rewarded` (or ignore the client event, which is
+UI only: grant on the S2S callback).
 
 ## Audio
 

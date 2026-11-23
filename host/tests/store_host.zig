@@ -177,6 +177,59 @@ test "unfinished query failure (ok = false) sweeps nothing and kick retries it" 
     _ = try again.event(.granted);
 }
 
+test "the billing service coming back re-queries unfinished transactions without a kick" {
+    var rig: Rig = .{};
+    rig.init();
+    rig.server.mode = .unreachable_net;
+    try rig.coord.beginPurchase("gems_100", "a", 0);
+    try rig.run(1);
+
+    var again: Rig = .{};
+    again.fake = rig.fake;
+    again.fake.products = &listing;
+    again.fake.query_failures = 1; // the startup query hits a dead service
+    again.init();
+    again.host.start(&products);
+    again.coord.startup(10);
+    try again.run(10);
+    try testing.expectEqual(@as(u32, 1), again.coord.stats.query_failures);
+    try testing.expect(again.coord.nextEvent() == null);
+
+    // The connection drops and returns: the host asks again on its own.
+    again.fake.dropConnection();
+    again.fake.restoreConnection();
+    try again.run(11);
+    _ = try again.event(.granted);
+    try testing.expect(again.host.connected);
+}
+
+test "a ready connection that was never lost does not re-query" {
+    var rig: Rig = .{};
+    rig.init();
+    rig.host.start(&products);
+    try rig.run(1);
+    const before = rig.fake.queries;
+    rig.fake.restoreConnection();
+    try rig.run(2);
+    try testing.expectEqual(before, rig.fake.queries);
+}
+
+test "returning to the foreground retries, re-queries and reloads a failed catalogue" {
+    var rig: Rig = .{};
+    rig.init();
+    rig.fake.products_fail = true;
+    rig.fake.query_failures = 1;
+    rig.host.start(&products);
+    rig.coord.startup(0);
+    try rig.run(1);
+    try testing.expectEqual(@as(?bool, false), rig.host.products_ok);
+    try testing.expectEqual(@as(u32, 1), rig.coord.stats.query_failures);
+    rig.host.onForeground(&rig.coord, 5);
+    try rig.run(5);
+    try testing.expectEqual(@as(?bool, true), rig.host.products_ok);
+    try testing.expect(rig.host.catalog.find("gems_100") != null);
+}
+
 test "restore returns owned non-consumables, and a failed restore reports not ok" {
     var rig: Rig = .{};
     rig.init();
@@ -255,7 +308,7 @@ test "the catalogue carries the store's localized prices; a failed query reports
 
 test "product spec lists id and type for the glue" {
     var buf: [128]u8 = undefined;
-    try testing.expectEqualStrings("gems_100=inapp,growth_fund=inapp,comfort_club=subs", try store.productSpec(&buf, &products));
+    try testing.expectEqualStrings("gems_100=consumable,growth_fund=inapp,comfort_club=subs", try store.productSpec(&buf, &products));
 }
 
 test "records from the platform glue drive the coordinator exactly like the fake" {

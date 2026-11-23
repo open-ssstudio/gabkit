@@ -55,6 +55,9 @@ test {
     _ = share;
     _ = glue_wire;
     _ = credentials;
+    _ = store;
+    _ = ads;
+    _ = identity;
     _ = @import("tests/store_host.zig");
     _ = @import("tests/ads.zig");
     _ = @import("tests/identity.zig");

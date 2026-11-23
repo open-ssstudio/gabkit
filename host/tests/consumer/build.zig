@@ -67,6 +67,8 @@ pub fn build(b: *std.Build) void {
             .identity = true,
             .credentials = true,
             // A placeholder: the real Play Games project id goes in with -Dplay-games-app-id (docs/host.md owner steps).
+            // Placeholder too: the AdMob app id whose GDPR message UMP shows (-Dadmob-app-id, docs/ads.md "Consent").
+            .admob_app_id = b.option([]const u8, "admob-app-id", "AdMob app id (ca-app-pub-...~...) for Google UMP in the SDK variant") orelse "ca-app-pub-0000000000000000~0000000000",
             .play_games_app_id = b.option([]const u8, "play-games-app-id", "Play Games project id (digits) for the SDK variant") orelse "000000000000",
         },
         .manifests = &.{ b.path("sdk/AndroidManifest.xml"), b.path("sdk/AndroidManifest2.xml") },

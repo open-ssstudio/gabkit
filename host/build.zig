@@ -34,6 +34,10 @@ pub fn build(b: *std.Build) void {
     const tests = b.addTest(.{ .root_module = debug.host });
     test_step.dependOn(&b.addRunArtifact(tests).step);
 
+    // Pure checks of the build-time glue helpers (android_gradle.zig).
+    const gradle_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("android_gradle.zig"), .target = b.graph.host }) });
+    test_step.dependOn(&b.addRunArtifact(gradle_tests).step);
+
     // The Android Gradle packaging tool's manifest merge needs only a JDK. The signing check runs Gradle, so it is
     // the separate `android-gradle-signing` step.
     if (b.findProgram(.{ .names = &.{"java"} })) |_| {

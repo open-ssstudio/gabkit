@@ -2,6 +2,7 @@ package dev.gabkit.glue;
 
 import android.content.Context;
 import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyPermanentlyInvalidatedException;
 import android.security.keystore.KeyProperties;
 import android.util.Log;
 
@@ -12,6 +13,7 @@ import java.io.IOException;
 import java.security.GeneralSecurityException;
 import java.security.KeyStore;
 
+import javax.crypto.AEADBadTagException;
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
@@ -55,13 +57,21 @@ public final class GkCredentials {
         return generator.generateKey();
     }
 
-    /** The stored blob, or null when there is none or it cannot be read (a corrupt file is deleted). */
+    private static final byte[] NONE = new byte[0];
+
+    /**
+     * The stored blob; an empty array when there is none; null when storage cannot be read right now (the game retries
+     * later and never treats null as "no credential"). A file is deleted only on proof that it can never be read
+     * again: a bad header, a GCM tag mismatch, an invalidated or missing key. Any other failure (Keystore provider
+     * errors, I/O errors, a locked store) is transient and leaves the file alone.
+     */
     public static byte[] load() {
         synchronized (LOCK) {
             File file = file();
-            if (!file.isFile()) return null;
+            if (!file.isFile()) return NONE;
+            byte[] data;
             try {
-                byte[] data = new byte[(int) file.length()];
+                data = new byte[(int) file.length()];
                 try (FileInputStream in = new FileInputStream(file)) {
                     int read = 0;
                     while (read < data.length) {
@@ -69,21 +79,37 @@ public final class GkCredentials {
                         if (n < 0) break;
                         read += n;
                     }
-                    if (read != data.length) throw new IOException("short read");
+                    if (read != data.length) return unavailable("short read");
                 }
-                if (data.length < 1 + IV_BYTES + 16 || data[0] != VERSION) throw new IOException("bad header");
+            } catch (IOException | RuntimeException failure) {
+                return unavailable(failure.getClass().getSimpleName());
+            }
+            if (data.length < 1 + IV_BYTES + 16 || data[0] != VERSION) return dead(file, "bad header");
+            try {
                 SecretKey key = key(false);
-                if (key == null) throw new GeneralSecurityException("key missing");
+                if (key == null) return dead(file, "key missing");
                 Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
                 cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(128, data, 1, IV_BYTES));
                 return cipher.doFinal(data, 1 + IV_BYTES, data.length - 1 - IV_BYTES);
-            } catch (GeneralSecurityException | IOException failure) {
-                // Key lost (reinstall, lock screen reset) or file damaged: the credential cannot come back.
-                Log.w(TAG, "Stored credential is unreadable and was dropped: " + failure.getClass().getSimpleName());
-                file.delete();
-                return null;
+            } catch (KeyPermanentlyInvalidatedException failure) {
+                return dead(file, "key invalidated");
+            } catch (AEADBadTagException failure) {
+                return dead(file, "authentication failed");
+            } catch (GeneralSecurityException | IOException | RuntimeException failure) {
+                return unavailable(failure.getClass().getSimpleName());
             }
         }
+    }
+
+    private static byte[] unavailable(String reason) {
+        Log.w(TAG, "Stored credential is unavailable, will retry: " + reason);
+        return null;
+    }
+
+    private static byte[] dead(File file, String reason) {
+        Log.w(TAG, "Stored credential can never be read and was dropped: " + reason);
+        file.delete();
+        return NONE;
     }
 
     /** Replaces the stored blob atomically. False when it could not be written. */
@@ -104,7 +130,7 @@ public final class GkCredentials {
                 }
                 if (!temp.renameTo(file)) throw new IOException("rename failed");
                 return true;
-            } catch (GeneralSecurityException | IOException failure) {
+            } catch (GeneralSecurityException | IOException | RuntimeException failure) {
                 Log.w(TAG, "Could not store the credential: " + failure.getClass().getSimpleName());
                 temp.delete();
                 return false;

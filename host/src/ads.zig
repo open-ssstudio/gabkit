@@ -102,7 +102,8 @@ pub const Event = union(enum) {
     ready: struct { geography: Geography, consent: ConsentState, test_mode: bool, privacy_options_available: bool },
     init_failed,
     loaded: Format,
-    /// A load failed; the controller retries in `retry_in_ms` while the format is wanted.
+    /// A load failed; the controller retries in `retry_in_ms` while the format is wanted. 0 means final (no ad unit for
+    /// the format).
     load_failed: struct { format: Format, code: i32, retry_in_ms: u64 },
     shown: Format,
     show_failed: struct { format: Format, code: i32 },
@@ -116,7 +117,12 @@ pub const Event = union(enum) {
 
 pub const AdStatus = enum { none, loading, loaded, showing };
 
+/// Load failure code the glue answers when the build has no ad unit for the format: final, never retried.
+pub const code_no_ad_unit: i32 = -3;
+
 const FormatState = struct {
+    /// A load failed in a way retrying cannot fix (no ad unit for this format).
+    dead: bool = false,
     /// The game wants this format kept loaded.
     wanted: bool = false,
     status: AdStatus = .none,
@@ -129,7 +135,7 @@ const FormatState = struct {
 
 // ---- fake backend -------------------------------------------------------------------------------------------
 
-pub const LoadOutcome = enum { fill, no_fill };
+pub const LoadOutcome = enum { fill, no_fill, no_ad_unit };
 pub const ShowOutcome = enum {
     /// Displayed, the reward fires, the player closes it.
     reward,
@@ -148,6 +154,8 @@ pub const Fake = struct {
     init_ok: bool = true,
     geography: Geography = .other,
     consent: ConsentState = .does_not_apply,
+    /// Whether the SDK reports a supported CMP; null follows the geography (GDPR has one).
+    has_cmp: ?bool = null,
     reward_amount: i32 = 1,
     /// Ad requests the fake saw before the SDK reported ready. Must stay 0: consent comes first.
     requests_before_ready: u32 = 0,
@@ -187,7 +195,7 @@ pub const Fake = struct {
     fn init(self: *Fake) void {
         self.inited = true;
         if (self.init_ok) {
-            self.push(.{ .ready = .{ .geography = self.geography, .consent = self.consent, .test_mode = true, .has_cmp = self.geography == .gdpr } });
+            self.push(.{ .ready = .{ .geography = self.geography, .consent = self.consent, .test_mode = true, .has_cmp = self.has_cmp orelse (self.geography == .gdpr) } });
         } else self.push(.{ .init_failed = "scripted" });
         self.ready_sent = self.init_ok;
     }
@@ -198,6 +206,7 @@ pub const Fake = struct {
         switch (pick(LoadOutcome, self.load_script, &self.load_cursor)) {
             .fill => self.push(.{ .loaded = format }),
             .no_fill => self.push(.{ .load_failed = .{ .format = format, .code = 204, .message = "no fill" } }),
+            .no_ad_unit => self.push(.{ .load_failed = .{ .format = format, .code = code_no_ad_unit, .message = "no ad unit for this format" } }),
         }
     }
 
@@ -230,9 +239,18 @@ pub const Backend = union(enum) {
     android: if (is_android) @import("ads_android.zig").Backend else void,
 };
 
+/// The scripted fake is for desktop builds only: on iOS (no MAX glue yet) or any other target it must not exist, or a
+/// production build would grant scripted rewards. `.none` makes `init` fail with `init_failed`.
 pub fn nativeBackend(fake: *Fake) Backend {
-    if (is_android) return .{ .android = .{} };
-    return .{ .fake = fake };
+    return backendFor(builtin.os.tag, is_android, fake);
+}
+
+pub fn backendFor(comptime os: std.Target.Os.Tag, comptime android: bool, fake: *Fake) Backend {
+    if (android) return if (is_android) .{ .android = .{} } else .none;
+    return switch (os) {
+        .linux, .macos, .windows => .{ .fake = fake },
+        else => .none,
+    };
 }
 
 pub const AudioHook = struct {
@@ -411,8 +429,9 @@ pub const Controller = struct {
                 self.geography = r.geography;
                 self.consent = r.consent;
                 self.test_mode = r.test_mode;
-                self.privacy_options_available = r.has_cmp;
-                self.emit(.{ .ready = .{ .geography = r.geography, .consent = r.consent, .test_mode = r.test_mode, .privacy_options_available = r.has_cmp } });
+                // AppLovin: the privacy options entry is for GDPR users only (reopening the form resets consent).
+                self.privacy_options_available = r.has_cmp and r.geography == .gdpr;
+                self.emit(.{ .ready = .{ .geography = r.geography, .consent = r.consent, .test_mode = r.test_mode, .privacy_options_available = self.privacy_options_available } });
             },
             .init_failed => |why| self.fail(why),
             .loaded => |f| {
@@ -424,6 +443,11 @@ pub const Controller = struct {
             .load_failed => |l| {
                 const st = self.fmt(l.format);
                 st.status = .none;
+                if (l.code == code_no_ad_unit) {
+                    st.dead = true;
+                    self.emit(.{ .load_failed = .{ .format = l.format, .code = l.code, .retry_in_ms = 0 } });
+                    return;
+                }
                 st.attempt +|= 1;
                 const delay = self.retryDelayMs(st.attempt);
                 st.retry_at = self.now_ms + delay;
@@ -502,7 +526,7 @@ pub const Controller = struct {
         if (self.state != .ready) return;
         inline for (.{ Format.rewarded, Format.interstitial }) |f| {
             const st = self.fmt(f);
-            if (st.wanted and st.status == .none and now_ms >= st.retry_at and self.showing == null) self.startLoad(f);
+            if (st.wanted and !st.dead and st.status == .none and now_ms >= st.retry_at and self.showing == null) self.startLoad(f);
         }
         // A fake answers within the same step.
         while (self.poll()) |ev| self.apply(ev);

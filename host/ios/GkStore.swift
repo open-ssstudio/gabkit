@@ -5,6 +5,8 @@
 //  * Transaction.updates runs from `gk_store_start` on, so Ask to Buy approvals, renewals and purchases made outside the
 //    app arrive as `store_update` results. Transaction.unfinished answers `gk_store_query_unfinished`.
 //  * The payload is the transaction's JWS (jwsRepresentation); the game server verifies it with Apple's chain.
+//  * Commands: every C function enqueues onto one AsyncStream drained by a single task (Dispatcher), so commands run in
+//    the order the game issued them; only the purchase sheet itself runs on its own task.
 //  * finish(): every finish mode ends in Transaction.finish(); StoreKit has no separate acknowledge.
 //  * restore: AppStore.sync(), then Transaction.currentEntitlements as `restore` results.
 //
@@ -127,8 +129,12 @@ private actor Host {
     private func deliver(_ result: VerificationResult<Transaction>, origin: String, acknowledged: Bool) async {
         switch result {
         case .verified(let transaction):
-            // A revoked transaction is the server's business (App Store Server Notifications), not a purchase.
-            if transaction.revocationDate != nil { return }
+            // A revoked transaction is the server's business (App Store Server Notifications), not a purchase. Finish
+            // it so it does not come back from Transaction.unfinished on every launch.
+            if transaction.revocationDate != nil {
+                await transaction.finish()
+                return
+            }
             let id = String(transaction.id)
             open[id] = transaction
             queue.push([
@@ -136,8 +142,14 @@ private actor Host {
                 "unknown", "0", acknowledged ? "1" : "0",
             ])
         case .unverified(let transaction, _):
-            // Failed on-device verification: never offered to the server, never finished.
-            queue.push(["result", "failed", origin, transaction.productID, "", "", "developer_error", "-3", "0"])
+            // On-device verification is advisory: the game server verifies the JWS against Apple's certificate chain and
+            // decides (docs/store.md). A transaction the server rejects is never finished, so StoreKit offers it again.
+            let id = String(transaction.id)
+            open[id] = transaction
+            queue.push([
+                "result", "purchased", origin, transaction.productID, id, result.jwsRepresentation,
+                "unknown", "0", acknowledged ? "1" : "0",
+            ])
         }
     }
 
@@ -146,7 +158,7 @@ private actor Host {
             switch store {
             case .networkError: return "network"
             case .notAvailableInStorefront: return "item_unavailable"
-            case .notEntitled, .unknown: return "unknown"
+            // Everything else (including .notEntitled, whose iOS 15 availability could not be checked here) is unknown.
             default: return "unknown"
             }
         }
@@ -161,42 +173,82 @@ private actor Host {
     }
 }
 
-private func run(_ work: @escaping @Sendable () async -> Void) {
-    Task.detached { await work() }
+private enum Command {
+    case start(String)
+    case queryProducts
+    case launch(productId: String, accountToken: String)
+    case finish(String)
+    case queryUnfinished
+    case restore
+}
+
+/// Every C entry point enqueues one `Command`; one task drains them in order, so the commands the game issued in a
+/// sequence (start, query products, launch) run in that sequence. A purchase sheet can stay open for minutes, so
+/// `launch` hands the interaction to its own task and the queue keeps moving.
+@available(iOS 15.0, *)
+private final class Dispatcher: @unchecked Sendable {
+    static let shared = Dispatcher()
+    private let continuation: AsyncStream<Command>.Continuation
+
+    private init() {
+        var captured: AsyncStream<Command>.Continuation!
+        let stream = AsyncStream<Command> { captured = $0 }
+        continuation = captured
+        Task.detached {
+            for await command in stream { await Dispatcher.execute(command) }
+        }
+    }
+
+    func send(_ command: Command) {
+        continuation.yield(command)
+    }
+
+    private static func execute(_ command: Command) async {
+        switch command {
+        case .start(let spec): await Host.shared.start(spec: spec)
+        case .queryProducts: await Host.shared.queryProducts()
+        case .launch(let productId, let accountToken):
+            Task.detached { await Host.shared.launch(productId: productId, accountToken: accountToken) }
+        case .finish(let id): await Host.shared.finish(transactionId: id)
+        case .queryUnfinished: await Host.shared.queryUnfinished()
+        case .restore: await Host.shared.restore()
+        }
+    }
+}
+
+private func send(_ command: Command) {
+    if #available(iOS 15.0, *) { Dispatcher.shared.send(command) }
 }
 
 @_cdecl("gk_store_start")
 public func gk_store_start(_ spec: UnsafePointer<CChar>) {
-    let text = String(cString: spec)
-    if #available(iOS 15.0, *) { run { await Host.shared.start(spec: text) } }
+    send(.start(String(cString: spec)))
 }
 
 @_cdecl("gk_store_query_products")
 public func gk_store_query_products() {
-    if #available(iOS 15.0, *) { run { await Host.shared.queryProducts() } }
+    send(.queryProducts)
 }
 
 @_cdecl("gk_store_launch")
 public func gk_store_launch(_ productId: UnsafePointer<CChar>, _ accountToken: UnsafePointer<CChar>) {
-    let id = String(cString: productId), token = String(cString: accountToken)
-    if #available(iOS 15.0, *) { run { await Host.shared.launch(productId: id, accountToken: token) } }
+    send(.launch(productId: String(cString: productId), accountToken: String(cString: accountToken)))
 }
 
 /// `mode` is the coordinator's FinishMode (0 consume, 1 acknowledge, 2 discard_rejected): all end in finish().
 @_cdecl("gk_store_finish")
 public func gk_store_finish(_ transactionId: UnsafePointer<CChar>, _ mode: Int32) {
-    let id = String(cString: transactionId)
-    if #available(iOS 15.0, *) { run { await Host.shared.finish(transactionId: id) } }
+    send(.finish(String(cString: transactionId)))
 }
 
 @_cdecl("gk_store_query_unfinished")
 public func gk_store_query_unfinished() {
-    if #available(iOS 15.0, *) { run { await Host.shared.queryUnfinished() } }
+    send(.queryUnfinished)
 }
 
 @_cdecl("gk_store_restore")
 public func gk_store_restore() {
-    if #available(iOS 15.0, *) { run { await Host.shared.restore() } }
+    send(.restore)
 }
 
 @_cdecl("gk_store_poll")

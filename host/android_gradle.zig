@@ -30,7 +30,30 @@ pub fn validateGlue(b: *Build, glue: apk.Glue) ?[]const u8 {
         if (id.len == 0) return "Glue.play_games_app_id is empty";
         for (id) |c| if (c < '0' or c > '9') return b.fmt("Glue.play_games_app_id must be digits: {s}", .{id});
     }
+    if (glue.ads) {
+        const id = glue.admob_app_id orelse return "Glue.ads needs admob_app_id (ca-app-pub-<16 digits>~<10 digits>): Google UMP shows the GDPR message of that AdMob app (docs/ads.md)";
+        if (!validAdmobAppId(id)) return b.fmt("Glue.admob_app_id must look like ca-app-pub-1234567890123456~1234567890: {s}", .{id});
+    }
     return null;
+}
+
+/// `ca-app-pub-` + 16 digits + `~` + 10 digits (Google's documented format).
+pub fn validAdmobAppId(id: []const u8) bool {
+    const prefix = "ca-app-pub-";
+    if (id.len != prefix.len + 16 + 1 + 10 or !std.mem.startsWith(u8, id, prefix)) return false;
+    const rest = id[prefix.len..];
+    for (rest[0..16]) |c| if (c < '0' or c > '9') return false;
+    if (rest[16] != '~') return false;
+    for (rest[17..]) |c| if (c < '0' or c > '9') return false;
+    return true;
+}
+
+test "admob app id format" {
+    try std.testing.expect(validAdmobAppId("ca-app-pub-1234567890123456~1234567890"));
+    try std.testing.expect(!validAdmobAppId("ca-app-pub-1234567890123456/1234567890"));
+    try std.testing.expect(!validAdmobAppId("ca-app-pub-123~123"));
+    try std.testing.expect(!validAdmobAppId(""));
+    try std.testing.expect(!validAdmobAppId("ca-app-pub-123456789012345a~1234567890"));
 }
 
 fn addUnique(b: *Build, list: *std.ArrayList([]const u8), coordinate: []const u8) void {
@@ -68,6 +91,26 @@ pub fn withGlue(b: *Build, dep: *Build.Dependency, maven: apk.Maven) apk.Maven {
             rules.append(b.allocator, dep.path("android/glue/rules/" ++ entry[0] ++ ".pro")) catch @panic("out of memory");
             if (entry[2]) fragments.append(b.allocator, dep.path("android/glue/manifests/" ++ entry[0] ++ ".xml")) catch @panic("out of memory");
         }
+    }
+    if (glue.ads) {
+        const generated = b.addWriteFiles();
+        fragments.append(b.allocator, generated.add("admob.xml",
+            \\<?xml version="1.0" encoding="utf-8"?>
+            \\<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            \\    <application>
+            \\        <meta-data android:name="com.google.android.gms.ads.APPLICATION_ID" android:value="@string/gabkit_admob_app_id" />
+            \\    </application>
+            \\</manifest>
+            \\
+        )) catch @panic("out of memory");
+        _ = generated.add("res/values/gabkit_admob.xml", b.fmt(
+            \\<?xml version="1.0" encoding="utf-8"?>
+            \\<resources>
+            \\    <string name="gabkit_admob_app_id" translatable="false">{s}</string>
+            \\</resources>
+            \\
+        , .{glue.admob_app_id.?}));
+        resources.append(b.allocator, generated.getDirectory().path(b, "res")) catch @panic("out of memory");
     }
     if (glue.identity) {
         const generated = b.addWriteFiles();

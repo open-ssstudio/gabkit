@@ -35,6 +35,7 @@ public final class GkAds {
     // UI thread only from here.
     private static AppLovinSdk sdk;
     private static boolean initialized;
+    private static boolean privacyOptionsAllowed;
     private static MaxRewardedAd rewarded;
     private static MaxInterstitialAd interstitial;
     private static String rewardedUnit = "";
@@ -123,6 +124,9 @@ public final class GkAds {
             interstitial = new MaxInterstitialAd(interstitialUnit, context);
             interstitial.setListener(new Listener("interstitial"));
         }
+        // AppLovin: the privacy options entry is for GDPR users only (reopening the form resets consent).
+        privacyOptionsAllowed = sdk.getCmpService().hasSupportedCmp()
+            && configuration.getConsentFlowUserGeography() == AppLovinSdkConfiguration.ConsentFlowUserGeography.GDPR;
         // geography: unknown, gdpr or other. consent: the dialog state (unknown, applies, does_not_apply).
         QUEUE.push("ready",
             configuration.getConsentFlowUserGeography().name().toLowerCase(java.util.Locale.ROOT),
@@ -178,8 +182,8 @@ public final class GkAds {
     public static void showPrivacyOptions() {
         GkContext.ui(() -> {
             Activity activity = GkContext.activity();
-            if (!initialized || activity == null) {
-                QUEUE.push("cmp_done", "0", "-1", "not initialized");
+            if (!initialized || activity == null || !privacyOptionsAllowed) {
+                QUEUE.push("cmp_done", "0", "-1", "not available");
                 return;
             }
             sdk.getCmpService().showCmpForExistingUser(activity, error -> {

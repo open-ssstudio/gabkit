@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Checks that every Java method the host looks up over JNI exists in a built APK or AAB with the exact descriptor.
 
-Usage: android-glue-check.py <apk-or-aab> <src/glue_methods.zig> [--expect-classes C1,C2] [--debug]
+Usage: android-glue-check.py <apk-or-aab> <src/glue_methods.zig>
 
 The expected methods are the `.class`, `.name` and `.sig` literals of host/src/glue_methods.zig (one Method per
 line). The check reads the dex files with dexdump (Android SDK build-tools) and requires each method to be public

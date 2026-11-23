@@ -44,6 +44,7 @@ public final class GkBilling {
     private static boolean launching;
     private static String launchProduct = "";
     private static final Map<String, String> productTypes = new HashMap<>(); // product id -> INAPP or SUBS
+    private static final java.util.Set<String> consumables = new java.util.HashSet<>(); // product ids sold as consumables
     private static final Map<String, ProductDetails> details = new HashMap<>();
     private static final Map<String, String> offerTokens = new HashMap<>(); // subscription product id -> offer token
     private static final Map<String, Purchase> purchases = new HashMap<>(); // store transaction id -> purchase
@@ -65,16 +66,18 @@ public final class GkBilling {
     }
 
     /**
-     * Starts Billing once. {@code spec} is {@code product_id=inapp|subs} entries separated by commas: the catalogue
-     * the game sells. Calling it again only adds unseen products.
+     * Starts Billing once. {@code spec} is {@code product_id=consumable|inapp|subs} entries separated by commas: the
+     * catalogue the game sells ({@code inapp} is a non-consumable). Calling it again only adds unseen products.
      */
     public static void start(String spec) {
         GkContext.ui(() -> {
             for (String entry : spec.split(",")) {
                 int eq = entry.indexOf('=');
                 if (eq <= 0) continue;
-                String type = entry.substring(eq + 1).trim().equals("subs") ? BillingClient.ProductType.SUBS : BillingClient.ProductType.INAPP;
-                productTypes.put(entry.substring(0, eq).trim(), type);
+                String kind = entry.substring(eq + 1).trim();
+                String id = entry.substring(0, eq).trim();
+                productTypes.put(id, kind.equals("subs") ? BillingClient.ProductType.SUBS : BillingClient.ProductType.INAPP);
+                if (kind.equals("consumable")) consumables.add(id);
             }
             if (client != null) return;
             client = BillingClient.newBuilder(GkContext.context().getApplicationContext())
@@ -257,6 +260,12 @@ public final class GkBilling {
             pushFailed(productId, d == null ? BillingResponseCode.ITEM_UNAVAILABLE : BillingResponseCode.ERROR);
             return;
         }
+        if (launching) {
+            // One purchase sheet at a time: a second launch would overwrite the first one's bookkeeping and strand its
+            // order. Answer the new one at once; the coordinator frees its order.
+            pushFailed(productId, BillingResponseCode.ERROR);
+            return;
+        }
         BillingFlowParams.ProductDetailsParams.Builder product = BillingFlowParams.ProductDetailsParams.newBuilder().setProductDetails(d);
         String offer = offerTokens.get(productId);
         if (offer != null) product.setOfferToken(offer);
@@ -276,11 +285,15 @@ public final class GkBilling {
         GkContext.ui(() -> {
             int code = result.getResponseCode();
             if (code == BillingResponseCode.OK && list != null) {
+                boolean answered = false;
                 for (Purchase p : list) {
                     boolean own = launching && !p.getProducts().isEmpty() && p.getProducts().get(0).equals(launchProduct);
                     emitPurchase(p, own ? "purchase" : "store_update", false);
+                    answered |= own;
                 }
-                launching = false;
+                // Unrelated purchases (an approved pending one, another device) do not answer the sheet in flight:
+                // only its own product, or an error, ends it.
+                if (answered) launching = false;
                 return;
             }
             if (!launching) return; // an error with no purchase of ours in flight has nothing to answer
@@ -302,7 +315,9 @@ public final class GkBilling {
         } else if (p.getPurchaseState() == Purchase.PurchaseState.PURCHASED) {
             String txn = transactionId(p);
             purchases.put(txn, p);
-            if (unfinishedOnly && p.isAcknowledged()) return; // finished already: not an unfinished transaction
+            // An acknowledged non-consumable or subscription is finished. An acknowledged consumable is not: it must still
+            // be consumed (the coordinator consumes it) before the player can buy that pack again.
+            if (unfinishedOnly && p.isAcknowledged() && !consumables.contains(product)) return;
             pushResult("purchased", origin, product, txn, p.getPurchaseToken(), 0, 0, p.isAcknowledged());
         }
     }
@@ -398,8 +413,8 @@ public final class GkBilling {
     // ---- unfinished and restore ----------------------------------------------------------------------------
 
     /**
-     * Reports every purchase the store still holds unfinished (INAPP and SUBS, pending ones included, acknowledged
-     * ones left out) as "result" records with origin unfinished, then "unfinished_done".
+     * Reports every purchase the store still holds unfinished (INAPP and SUBS, pending ones included; acknowledged
+     * non-consumables and subscriptions are finished and left out, acknowledged consumables are not) as "result" records with origin unfinished, then "unfinished_done".
      */
     public static void queryUnfinished() {
         GkContext.ui(() -> whenReady(new Op() {

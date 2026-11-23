@@ -17,12 +17,15 @@ private func base(_ extra: [String: Any] = [:]) -> [String: Any] {
     return query
 }
 
-/// Copies the blob into `out`. Returns its length, -1 when there is none or it does not fit.
+/// Copies the blob into `out`. Returns its length, -1 when there is none (errSecItemNotFound only), -2 when the
+/// Keychain cannot be read now (errSecInteractionNotAllowed before the first unlock, any other status) or the blob does
+/// not fit. The caller retries on -2 and never starts a new guest over it.
 @_cdecl("gk_credential_load")
 public func gk_credential_load(_ out: UnsafeMutablePointer<UInt8>, _ capacity: Int) -> Int64 {
     var item: CFTypeRef?
     let status = SecItemCopyMatching(base([kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitOne]) as CFDictionary, &item)
-    guard status == errSecSuccess, let data = item as? Data, data.count <= capacity else { return -1 }
+    if status == errSecItemNotFound { return -1 }
+    guard status == errSecSuccess, let data = item as? Data, data.count <= capacity else { return -2 }
     data.copyBytes(to: out, count: data.count)
     return Int64(data.count)
 }
@@ -30,7 +33,10 @@ public func gk_credential_load(_ out: UnsafeMutablePointer<UInt8>, _ capacity: I
 @_cdecl("gk_credential_store")
 public func gk_credential_store(_ bytes: UnsafePointer<UInt8>, _ length: Int) -> Bool {
     let data = Data(bytes: bytes, count: length)
-    SecItemDelete(base() as CFDictionary)
+    // Update in place so a failure never leaves the player without the old blob; add when there is none yet.
+    let update = SecItemUpdate(base() as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+    if update == errSecSuccess { return true }
+    if update != errSecItemNotFound { return false }
     let add = base([
         kSecValueData as String: data,
         kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,

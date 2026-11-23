@@ -70,6 +70,12 @@ feeds the answers back; the game calls `pump(coord, now)` once a frame after `ti
 | iOS | StoreKit 2 through `host/ios/GkStore.swift` | `appAccountToken` is the account token; the request carries `jwsRepresentation`. **unverified: iOS compile.** |
 | Desktop, tests | `store.Fake` | Success, cancel, pending then approve or decline, failure, refund; chosen at run time. Never a production backend. |
 
+The host re-queries unfinished transactions when the billing connection returns after a loss, and
+`Host.onForeground(coord, now)` (call it on the foreground event) kicks stalled orders, re-queries and reloads prices.
+The product spec the glue gets names the kind (`consumable`, `inapp` for a non-consumable, `subs`) because an
+acknowledged consumable still has to be consumed. On iOS a transaction StoreKit marks unverified is sent with its JWS:
+the server's verification of Apple's chain is the one that counts.
+
 The glue answers the coordinator when the store is unreachable (a failed launch, `onUnfinishedDone(false)`) so no order
 waits for a callback that will never come. Prices come from the store (`Host.catalog`: localized string, ISO currency,
 micros); the coordinator never sees them.

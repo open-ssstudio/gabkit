@@ -39,6 +39,9 @@ fn Cache(comptime m: Method) type {
     return struct {
         var class: ndk.jclass = null;
         var id: ndk.jmethodID = null;
+        /// A class or method that is not in the dex stays missing: remembered so a frame loop does not repeat the
+        /// lookup, the exception describe and the log spam every frame.
+        var failure: ?Error = null;
         comptime {
             _ = m;
         }
@@ -118,11 +121,16 @@ const Context = struct {
     /// The class (global ref, cached) and static method id of `m`.
     fn resolve(self: Context, comptime m: Method) Error!struct { class: ndk.jclass, id: ndk.jmethodID } {
         const cache = Cache(m);
+        if (cache.failure) |e| return e;
         if (cache.id == null) {
-            const local = try self.findClass(zstr(m.class));
+            const local = self.findClass(zstr(m.class)) catch |e| {
+                if (e == error.ClassNotFound) cache.failure = e;
+                return e;
+            };
             defer self.deleteLocal(local);
             const id = self.jni.GetStaticMethodID.?(self.env, local, zstr(m.name).ptr, zstr(m.sig).ptr) orelse {
                 _ = self.clearException();
+                cache.failure = error.MethodNotFound;
                 return error.MethodNotFound;
             };
             cache.class = self.jni.NewGlobalRef.?(self.env, local) orelse return error.OutOfMemory;

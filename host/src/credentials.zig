@@ -7,6 +7,12 @@
 //!     unverified: iOS compile.
 //!   * Memory: tests and desktop demos. Not persistent, not encrypted.
 //!
+//! Loading answers three ways. `none` (nothing stored, or a blob that is provably dead) is the only answer that lets
+//! the session start a new guest. `unavailable` (the Keystore or Keychain cannot be read right now: a locked device
+//! before the first unlock, a provider error, an I/O error) is never turned into `none`: `pump` keeps the session's
+//! `load_credential` pending and retries with backoff, so a transient failure cannot orphan a guest account. While a
+//! load is pending `pump` refuses `store_credential` (it would overwrite the blob the load could not read).
+//!
 //! The blob is opaque to the host and never logged. Storing is synchronous: the session wants the blob persisted before
 //! it acts on it, so a failed store is logged and the game continues with the session in memory (the player signs in
 //! again next launch).
@@ -26,6 +32,8 @@ pub const Memory = struct {
     len: ?usize = null,
     /// The next N stores fail (storage full, keystore locked).
     fail_stores: u8 = 0,
+    /// The next N loads are unavailable (keystore locked before the first unlock).
+    fail_loads: u8 = 0,
 
     fn store(self: *Memory, blob: []const u8) bool {
         if (self.fail_stores > 0) {
@@ -38,11 +46,23 @@ pub const Memory = struct {
         return true;
     }
 
-    fn load(self: *Memory, out: []u8) ?[]u8 {
-        const n = self.len orelse return null;
+    fn load(self: *Memory, out: []u8) Loaded {
+        if (self.fail_loads > 0) {
+            self.fail_loads -= 1;
+            return .unavailable;
+        }
+        const n = self.len orelse return .none;
         @memcpy(out[0..n], self.data[0..n]);
-        return out[0..n];
+        return .{ .blob = out[0..n] };
     }
+};
+
+pub const Loaded = union(enum) {
+    /// Nothing is stored, or what was stored can never be read again.
+    none,
+    /// Storage cannot be read now; ask again later.
+    unavailable,
+    blob: []u8,
 };
 
 pub const Backend = union(enum) {
@@ -68,28 +88,37 @@ pub const Credentials = struct {
     /// `open_browser` commands (a Custom Tab or ASWebAuthenticationSession is the game's UI): called with the URL.
     open_browser: ?*const fn (url: []const u8) void = null,
     scratch: [max_blob]u8 = undefined,
+    /// A `load_credential` command is waiting for storage to become readable.
+    load_pending: bool = false,
+    load_attempt: u8 = 0,
+    load_retry_at: u64 = 0,
 
     pub fn init(backend: Backend) Credentials {
         return .{ .backend = backend };
     }
 
-    pub fn load(self: *Credentials) ?[]u8 {
+    pub fn load(self: *Credentials) Loaded {
         switch (self.backend) {
             .memory => |m| return m.load(&self.scratch),
             .android => if (comptime is_android) {
                 const jni = @import("jni.zig");
-                return jni.callBytes(@import("glue_methods.zig").credentials.load, .{}, &self.scratch) catch |e| {
-                    log.warn("credential load failed: {s}", .{@errorName(e)});
-                    return null;
+                // Java: byte[0] is "none", null is "unavailable".
+                const got = jni.callBytes(@import("glue_methods.zig").credentials.load, .{}, &self.scratch) catch |e| {
+                    log.warn("credential load unavailable: {s}", .{@errorName(e)});
+                    return .unavailable;
                 };
+                const blob = got orelse return .unavailable;
+                return if (blob.len == 0) .none else .{ .blob = blob };
             },
             .ios => if (comptime is_ios) {
+                // -1: errSecItemNotFound. -2: any other status, or a blob that does not fit.
                 const n = ios.gk_credential_load(&self.scratch, self.scratch.len);
-                if (n < 0) return null;
-                return self.scratch[0..@intCast(n)];
+                if (n == -1) return .none;
+                if (n < 0) return .unavailable;
+                return .{ .blob = self.scratch[0..@intCast(n)] };
             },
         }
-        return null;
+        return .none;
     }
 
     pub fn store(self: *Credentials, blob: []const u8) bool {
@@ -110,19 +139,46 @@ pub const Credentials = struct {
         }
     }
 
+    /// Retry delay after `attempt` unavailable loads: 1 s doubling to 32 s.
+    pub fn loadRetryMs(attempt: u8) u64 {
+        return @as(u64, 1000) << @intCast(@min(attempt, 5));
+    }
+
     /// Runs the session's pending host commands. Call each frame after the session's own steps. `session` is a
-    /// `gk_auth.Session(...)` pointer.
+    /// `gk_auth.Session(...)` pointer. `now` is the session's monotonic millisecond clock.
     pub fn pump(self: *Credentials, session: anytype, now: u64) void {
         while (session.nextCommand()) |cmd| {
             switch (cmd) {
                 .load_credential => {
-                    const blob = self.load();
+                    self.load_pending = true;
+                    self.load_attempt = 0;
+                    self.load_retry_at = 0;
+                },
+                .store_credential => |s| {
+                    if (self.load_pending) log.warn("credential not stored: the stored one is still unreadable", .{}) else _ = self.store(s.reveal());
+                },
+                .clear_credential => {
+                    self.load_pending = false;
+                    self.clear();
+                },
+                .open_browser => |url| if (self.open_browser) |open| open(url.slice()) else log.warn("open_browser: no handler set", .{}),
+            }
+        }
+        if (self.load_pending and now >= self.load_retry_at) {
+            switch (self.load()) {
+                .unavailable => {
+                    self.load_retry_at = now + loadRetryMs(self.load_attempt);
+                    self.load_attempt +|= 1;
+                },
+                .none => {
+                    self.load_pending = false;
+                    session.onCredential(null, now);
+                },
+                .blob => |blob| {
+                    self.load_pending = false;
                     session.onCredential(blob, now);
                     std.crypto.secureZero(u8, &self.scratch);
                 },
-                .store_credential => |s| _ = self.store(s.reveal()),
-                .clear_credential => self.clear(),
-                .open_browser => |url| if (self.open_browser) |open| open(url.slice()) else log.warn("open_browser: no handler set", .{}),
             }
         }
     }
@@ -131,14 +187,16 @@ pub const Credentials = struct {
 test "memory credentials round-trip and clear" {
     var m: Memory = .{};
     var c = Credentials.init(.{ .memory = &m });
-    try std.testing.expect(c.load() == null);
+    try std.testing.expect(c.load() == .none);
     try std.testing.expect(c.store("blob-1"));
-    try std.testing.expectEqualStrings("blob-1", c.load().?);
+    try std.testing.expectEqualStrings("blob-1", c.load().blob);
     try std.testing.expect(c.store("blob-2-longer"));
-    try std.testing.expectEqualStrings("blob-2-longer", c.load().?);
+    try std.testing.expectEqualStrings("blob-2-longer", c.load().blob);
     m.fail_stores = 1;
     try std.testing.expect(!c.store("lost"));
-    try std.testing.expectEqualStrings("blob-2-longer", c.load().?);
+    try std.testing.expectEqualStrings("blob-2-longer", c.load().blob);
+    m.fail_loads = 1;
+    try std.testing.expect(c.load() == .unavailable);
     c.clear();
-    try std.testing.expect(c.load() == null);
+    try std.testing.expect(c.load() == .none);
 }

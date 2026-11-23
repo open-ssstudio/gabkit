@@ -38,6 +38,25 @@ pub const ProductInfo = struct {
     price_micros: i64 = 0,
 };
 
+/// The longest prefix of `s` that is at most `max` bytes and does not end inside a UTF-8 sequence.
+pub fn utf8Prefix(s: []const u8, max: usize) []const u8 {
+    if (s.len <= max) return s;
+    var end = max;
+    // A continuation byte (10xxxxxx) at `end` means the cut falls inside a code point: back up to its lead byte.
+    while (end > 0 and s[end] & 0xC0 == 0x80) end -= 1;
+    return s[0..end];
+}
+
+test "utf8Prefix never splits a code point" {
+    try std.testing.expectEqualStrings("abc", utf8Prefix("abc", 5));
+    try std.testing.expectEqualStrings("ab", utf8Prefix("abcd", 2));
+    // "é" is two bytes: a cut after the first byte drops the whole character.
+    try std.testing.expectEqualStrings("a", utf8Prefix("a\xc3\xa9b", 2));
+    try std.testing.expectEqualStrings("a\xc3\xa9", utf8Prefix("a\xc3\xa9b", 3));
+    // A 3-byte character cut after two bytes.
+    try std.testing.expectEqualStrings("", utf8Prefix("\xe2\x82\xac", 2));
+}
+
 pub const Catalog = struct {
     items: [max_products]ProductInfo = @splat(.{}),
     len: usize = 0,
@@ -54,7 +73,7 @@ pub const Catalog = struct {
     fn update(self: *Catalog, view: wire.ProductView, kind: gk_store.ProductKind) void {
         var info: ProductInfo = .{ .kind = kind, .price_micros = view.micros };
         info.id.set(view.id) catch return;
-        info.title.set(view.title) catch info.title.set(view.title[0..@min(view.title.len, 96)]) catch {};
+        info.title.set(view.title) catch info.title.set(utf8Prefix(view.title, 96)) catch {};
         info.price.set(view.price) catch return;
         info.currency.set(view.currency) catch {};
         for (self.items[0..self.len]) |*p| if (p.id.eql(view.id)) {
@@ -84,18 +103,38 @@ pub const Fake = struct {
     restore_failures: u8 = 0,
     /// The next catalogue query fails.
     products_fail: bool = false,
+    /// `query_unfinished` commands seen.
+    queries: u32 = 0,
     owe_products: bool = false,
     product_cursor: usize = 0,
     owe_unfinished_fail: bool = false,
     owe_restore_fail: bool = false,
+    /// Connection records the next polls report, in order (`dropConnection`, `restoreConnection`).
+    owe_lost: bool = false,
+    owe_ready: bool = false,
+
+    /// The billing service went away (the glue reports `lost`).
+    pub fn dropConnection(self: *Fake) void {
+        self.owe_lost = true;
+    }
+
+    /// The billing service came back (the glue reports `ready`).
+    pub fn restoreConnection(self: *Fake) void {
+        self.owe_ready = true;
+    }
 
     pub fn setBehavior(self: *Fake, behavior: gk_store.fake.FakeStore.Behavior) void {
         self.store.behavior = behavior;
     }
 
+    fn bump(self: *Fake) bool {
+        self.queries += 1;
+        return true;
+    }
+
     fn submit(self: *Fake, cmd: gk_store.HostCommand) void {
         switch (cmd) {
-            .query_unfinished => if (self.query_failures > 0) {
+            .query_unfinished => if (self.bump() and self.query_failures > 0) {
                 self.query_failures -= 1;
                 self.owe_unfinished_fail = true;
             } else self.store.handle(cmd),
@@ -116,6 +155,14 @@ pub const Fake = struct {
                 .unfinished_done => .{ .unfinished_done = true },
                 .restore_done => .{ .restore_done = true },
             };
+        }
+        if (self.owe_lost) {
+            self.owe_lost = false;
+            return .{ .connection = .{ .ready = false, .code = -1 } };
+        }
+        if (self.owe_ready) {
+            self.owe_ready = false;
+            return .{ .connection = .{ .ready = true, .code = 0 } };
         }
         if (self.owe_unfinished_fail) {
             self.owe_unfinished_fail = false;
@@ -162,7 +209,11 @@ pub const Backend = union(enum) {
 pub fn nativeBackend(fake: *Fake) Backend {
     if (is_android) return .{ .android = .{} };
     if (is_ios) return .{ .ios = .{} };
-    return .{ .fake = fake };
+    // The fake is for desktop builds only; any other target gets no backend, never a scripted one.
+    return switch (builtin.os.tag) {
+        .linux, .macos, .windows => .{ .fake = fake },
+        else => .none,
+    };
 }
 
 pub const Host = struct {
@@ -174,6 +225,8 @@ pub const Host = struct {
     products_ok: ?bool = null,
     /// Records the glue sent that did not parse (dropped).
     dropped_records: u32 = 0,
+    /// The connection was lost since it was last ready: its return re-queries unfinished transactions.
+    lost_seen: bool = false,
     products: []const gk_store.Product = &.{},
     slot: Slot = .{},
 
@@ -303,10 +356,30 @@ pub const Host = struct {
                         self.products_ok = d.ok;
                         if (!d.ok) log.warn("product query failed (code {d})", .{d.code});
                     },
-                    .connection => |c| self.connected = c.ready,
+                    .connection => |c| {
+                        self.connected = c.ready;
+                        if (!c.ready) self.lost_seen = true //
+                        else if (self.lost_seen) {
+                            // The billing service came back: purchases made or approved while it was away (a pending
+                            // purchase approved, a purchase finished in another app) are found by a fresh query, and a
+                            // catalogue that failed to load is asked for again.
+                            self.lost_seen = false;
+                            coord.startup(now);
+                            if (self.products_ok != true) self.refreshProducts();
+                        }
+                    },
                 }
             }
         }
+    }
+
+    /// Call when the app returns to the foreground (`app.Event.foreground`): retries stalled orders now, asks the store
+    /// for unfinished transactions again (a pending purchase may have been approved, or a purchase made outside the
+    /// app) and reloads a catalogue that never loaded.
+    pub fn onForeground(self: *Host, coord: anytype, now: u64) void {
+        coord.kick(now);
+        coord.startup(now);
+        if (self.products_ok != true) self.refreshProducts();
     }
 };
 
@@ -324,11 +397,16 @@ pub fn serveLocal(coord: anytype, server: *FakeServer, now: u64) !void {
     }
 }
 
-/// Builds the `id=inapp|subs` list the Android and iOS glue take.
+/// Builds the `id=consumable|inapp|subs` list the Android and iOS glue take (`inapp` is a non-consumable). The glue needs
+/// the kind: an acknowledged consumable is still unfinished (it must be consumed before it can be bought again).
 pub fn productSpec(buf: []u8, products: []const gk_store.Product) error{NoSpaceLeft}![]const u8 {
     var w = std.Io.Writer.fixed(buf);
     for (products, 0..) |p, i| {
-        w.print("{s}{s}={s}", .{ if (i == 0) "" else ",", p.id, if (p.kind == .subscription) "subs" else "inapp" }) catch return error.NoSpaceLeft;
+        w.print("{s}{s}={s}", .{ if (i == 0) "" else ",", p.id, switch (p.kind) {
+            .consumable => "consumable",
+            .non_consumable => "inapp",
+            .subscription => "subs",
+        } }) catch return error.NoSpaceLeft;
     }
     return w.buffered();
 }

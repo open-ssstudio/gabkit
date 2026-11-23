@@ -129,6 +129,18 @@ test "no fill retries with exponential backoff and stops growing at the cap" {
     try testing.expectEqual(@as(u8, 0), rig.ctl.formats[0].attempt);
 }
 
+test "a format with no ad unit fails once and is never retried" {
+    var rig: Rig = .{ .fake = .{ .load_script = &.{.no_ad_unit} } };
+    rig.start();
+    rig.ctl.init(.{});
+    rig.ctl.want(.rewarded);
+    rig.ctl.update(0);
+    _ = try rig.event(.ready);
+    try testing.expectEqual(@as(u64, 0), (try rig.event(.load_failed)).retry_in_ms);
+    for (1..20) |i| rig.ctl.update(i * 100_000);
+    try testing.expectEqual(@as(u32, 1), rig.fake.loads);
+}
+
 test "default backoff follows 2^min(6, attempt) seconds" {
     var rig: Rig = .{};
     rig.start();
@@ -186,6 +198,15 @@ test "privacy options need a CMP and answer when done" {
     other.ctl.init(.{});
     other.ctl.update(0);
     try testing.expect(!other.ctl.showPrivacyOptions());
+
+    // A CMP outside GDPR still gets no privacy options entry: AppLovin shows it to GDPR users only.
+    var us: Rig = .{ .fake = .{ .geography = .other, .has_cmp = true } };
+    us.start();
+    us.ctl.init(.{});
+    us.ctl.update(0);
+    try testing.expect(!us.ctl.privacy_options_available);
+    try testing.expect(!us.ctl.showPrivacyOptions());
+    try testing.expect(!(try us.event(.ready)).privacy_options_available);
 }
 
 test "config validation and glue string" {
@@ -201,4 +222,21 @@ test "config validation and glue string" {
     try testing.expectError(error.BadField, ads.configString(&buf, .{ .sdk_key = "a\x1fb" }));
     var tiny: [8]u8 = undefined;
     try testing.expectError(error.NoSpaceLeft, ads.configString(&tiny, .{ .sdk_key = "KEY" }));
+}
+
+test "the scripted fake backend exists on desktop only" {
+    var fake: ads.Fake = .{};
+    try testing.expect(ads.backendFor(.linux, false, &fake) == .fake);
+    try testing.expect(ads.backendFor(.macos, false, &fake) == .fake);
+    try testing.expect(ads.backendFor(.windows, false, &fake) == .fake);
+    // iOS has no MAX glue: no backend, so no scripted rewards in a production build.
+    try testing.expect(ads.backendFor(.ios, false, &fake) == .none);
+    try testing.expect(ads.backendFor(.freestanding, false, &fake) == .none);
+    // The android ABI on a non-android build of this test cannot reach the glue either.
+    try testing.expect(ads.backendFor(.linux, true, &fake) == .none);
+
+    var ctl = ads.Controller.create(ads.backendFor(.ios, false, &fake));
+    ctl.init(.{ .sdk_key = "k", .rewarded_unit = "r", .privacy_policy_url = "https://example.com/p" });
+    try testing.expectEqual(ads.State.failed, ctl.state);
+    try testing.expect(ctl.nextEvent().? == .init_failed);
 }
