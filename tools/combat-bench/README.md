@@ -18,6 +18,7 @@ cd tools/combat-bench
 zig build check                         # headless, no GPU, hermetic, ReleaseSafe
 zig build bench                         # real GPU, offscreen, ReleaseFast; compares with baselines/<adapter>.zon
 zig build bench -- --record             # rewrite the baseline for this adapter
+zig build bench -- --no-gate            # run an adapter that has no baseline, with no timing gate
 zig build bench -- --shot-dir DIR       # also write the four relay and four siege PNGs
 zig build test --summary all            # unit tests: rules, HUD hit testing, world recorder, baseline helpers
 ```
@@ -25,17 +26,21 @@ zig build test --summary all            # unit tests: rules, HUD hit testing, wo
 ### check
 
 Both replays (the relay and the 480-enemy siege, fixed seeds) run through simulation, HUD update, layout, draw-list
-emission and the host drawer's CPU-side batching, on a headless drawer (`Drawer.initHeadless`, `prepareHeadless`). It needs
+emission and the host drawer's CPU-side batching, on a headless drawer (`gpu.HeadlessDrawer`, which runs the same
+`prepareCpu` that `Drawer.render` runs before it touches the GPU). It needs
 no GPU, no window and no network after the Zig global cache is filled. It fails on:
 
-- **Determinism.** Golden outcome numbers (the relay result, the siege totals and peaks) and two FNV-1a hashes per replay:
-  the simulation state after every tick, and the quad and draw counts the host batched for every frame (the draw-list
-  shape). The warm-up pass must hash the same as the measured pass. `src/golden.zig` holds the goldens; a legitimate
+- **Determinism.** Golden outcome numbers (the relay result, the siege totals and peaks) and two hashes per replay:
+  the simulation state after every tick, and what the host batched for every frame: its quad and draw counts plus
+  `Drawer.frameDigest` (every vertex, positions quantized to 1/64 px, and each run's texture order, clip and counts).
+  The warm-up pass must hash the same as the measured pass. `src/golden.zig` holds the goldens; a legitimate
   change (rules, art, draw-list shape) edits that file in the same commit and says why.
 - **Allocation.** Each replay runs twice: the first pass is the warm-up (it rasterizes every glyph the HUD shows and grows
   every scratch list), the second is the gate. A counting allocator wraps everything the frame touches (the world recorder,
   the HUD screen and its text engine, and the host drawer) and counts every call around each measured frame, and FreeType's
-  own allocator is counted too. Both must be zero. There are no third-party exceptions today.
+  own allocator (which also carries HarfBuzz) and SDL's allocator (hooked) are counted too. All must be zero. There are no
+  third-party exceptions today. The warm-up pass is capped as well: its allocator calls, bytes and FreeType calls stay
+  under committed ceilings, so growth that never settles cannot hide in it.
 - **Caps.** Peak vertices and draw calls per replay stay within the ceilings in `src/golden.zig`.
 
 It prints CPU time per frame (median, p95) and does not gate on it.
@@ -43,14 +48,18 @@ It prints CPU time per frame (median, p95) and does not gate on it.
 ### bench
 
 Both replays on the default adapter, offscreen through the GabKit host drawer at 600x960. Each frame is timed from the
-simulation step to the GPU fence, so it is CPU plus GPU; warm-up and screenshot I/O are excluded. One unmeasured pass
-primes the driver and glyph atlas, then three timed passes run and the best by median is compared with
-`baselines/<adapter-slug>.zon`. It exits non-zero when the median or p95 is above `baseline * 1.10 + 0.02 ms`. The 0.02 ms
+simulation step to the GPU fence, so it is CPU plus GPU; warm-up and screenshot I/O are excluded. Two unmeasured passes
+prime the driver and glyph atlas (SDL's Vulkan backend grows each pooled command buffer's resource-tracking arrays the first
+time it records the busiest frame, and which pooled buffer a frame gets is not fixed). They hash every batched frame, which must
+equal the golden hashes `check` holds, so the real path is proven to batch what the headless path does. Then three timed
+passes run under the same zero-allocation probes (Zig, SDL, FreeType and HarfBuzz) and the best of them, per metric, is
+compared with `baselines/<adapter-slug>.zon`, which must have been recorded on the same adapter name. It exits non-zero when the median or p95 is above `baseline * 1.10 + 0.02 ms`. The 0.02 ms
 slack keeps a frame of 0.1 to 0.3 ms from failing on timer and scheduler noise that a ratio alone would call a regression.
 The outcome numbers and caps are checked too.
 
-A software adapter (llvmpipe, lavapipe) or an adapter with no baseline runs for correctness only, prints "no timing gate"
-and exits 0. The host drawer has no MSAA, so the bench prints 1 sample. A deliberate slowdown re-records the baseline with
+A software adapter (llvmpipe, lavapipe) runs for correctness only, prints "no timing gate" and exits 0. A hardware
+adapter with no baseline (or one whose baseline names another adapter) exits non-zero: record it with `--record`, or run
+`--no-gate` for a look with no timing gate. The host drawer has no MSAA, so the bench prints 1 sample. A deliberate slowdown re-records the baseline with
 `--record` in the same commit, with the reason in the message.
 
 Select the adapter with Vulkan's usual environment (`VK_DRIVER_FILES`, `VK_ICD_FILENAMES`); leave them unset for the GPU.

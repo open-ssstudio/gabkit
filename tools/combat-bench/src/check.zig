@@ -7,6 +7,8 @@ const replay = @import("replay.zig");
 const golden = @import("golden.zig");
 const render = @import("render.zig");
 const counting = @import("counting.zig");
+const sdl_memory = @import("sdl_memory.zig");
+const host = @import("gk_host");
 
 var failures: usize = 0;
 
@@ -31,10 +33,33 @@ fn caps(name: []const u8, report: *const replay.Report, max_vertices: usize, max
 
 fn allocations(name: []const u8, probe: *const replay.Probe) void {
     expect(probe.zig_calls == 0, "{s}: {d} allocator calls inside measured frames (first in frame {?d})", .{ name, probe.zig_calls, probe.first_frame });
-    expect(probe.native_calls == 0, "{s}: {d} FreeType allocator calls inside measured frames", .{ name, probe.native_calls });
+    expect(probe.sdl_calls == 0, "{s}: {d} SDL allocator calls inside measured frames (first in frame {?d})", .{ name, probe.sdl_calls, probe.first_frame });
+    expect(probe.native_calls == 0, "{s}: {d} FreeType or HarfBuzz allocator calls inside measured frames", .{ name, probe.native_calls });
+}
+
+/// What the warm-up pass allocated: the Zig allocator, and FreeType and HarfBuzz.
+const Warm = struct { calls: usize, bytes: usize, native: usize };
+
+/// The warm-up pass is the same replay as the gate pass, so growth that never stops would hide there. Its allocation is
+/// capped by the committed ceilings instead.
+fn warmUp(counter: *const counting.Counting, driver: anytype, rig: *replay.Rig, report: *replay.Report) !Warm {
+    const calls = counter.calls;
+    const bytes = counter.bytes;
+    host.text.native_alloc.start();
+    errdefer _ = host.text.native_alloc.stop();
+    try driver(rig, report, .{ .hash = true });
+    const native = host.text.native_alloc.stop();
+    return .{ .calls = counter.calls - calls, .bytes = counter.bytes - bytes, .native = native.calls };
+}
+
+fn warmCaps(name: []const u8, warm: Warm, max_calls: usize, max_bytes: usize, max_native: usize) void {
+    expect(warm.calls <= max_calls, "{s}: warm-up made {d} allocator calls, ceiling {d}", .{ name, warm.calls, max_calls });
+    expect(warm.bytes <= max_bytes, "{s}: warm-up allocated {d} bytes, ceiling {d}", .{ name, warm.bytes, max_bytes });
+    expect(warm.native <= max_native, "{s}: warm-up made {d} FreeType or HarfBuzz allocator calls, ceiling {d}", .{ name, warm.native, max_native });
 }
 
 pub fn main(init: std.process.Init) !void {
+    try sdl_memory.install();
     var counter: counting.Counting = .{ .child = init.gpa };
     const a = counter.allocator();
     const relay_renderer = try render.Renderer.headless(a, init.io);
@@ -52,7 +77,7 @@ pub fn main(init: std.process.Init) !void {
     // Each replay runs twice. The first pass is the warm-up: it rasterizes every glyph the HUD will show, fills the
     // word cache and grows every scratch list to its working size. The second pass is the gate: the same frames in
     // steady state, with allocation counted around each one, and the same hashes as the first.
-    try replay.relay(relay_rig, &report, .{ .hash = true });
+    const relay_warm = try warmUp(&counter, replay.relay, relay_rig, &report);
     const warm_relay = report;
     var probe: replay.Probe = .{ .zig = &counter };
     try replay.relay(relay_rig, &report, .{ .probe = &probe, .hash = true });
@@ -68,13 +93,15 @@ pub fn main(init: std.process.Init) !void {
     sameHash("relay draw hash", report.draw_hash, g.draw_hash);
     caps("relay", &report, g.max_vertices, g.max_draws);
     allocations("relay", &probe);
+    warmCaps("relay", relay_warm, g.max_warm_calls, g.max_warm_bytes, g.max_warm_native);
     const relay_time = report.summary();
-    std.debug.print("relay: {d} frames, victory, {d} HP left; CPU median {d:.3} ms, p95 {d:.3} ms; peak {d} vertices / {d} draws; state 0x{x:0>16}, draws 0x{x:0>16}; allocator calls {d}, FreeType {d}\n", .{
-        report.frames,     relay_outcome.hp,  relay_time.median, relay_time.p95,  report.peak_vertices,
-        report.peak_draws, report.state_hash, report.draw_hash,  probe.zig_calls, probe.native_calls,
+    std.debug.print("relay: {d} frames, victory, {d} HP left; CPU median {d:.3} ms, p95 {d:.3} ms; peak {d} vertices / {d} draws; state 0x{x:0>16}, draws 0x{x:0>16}; allocator calls {d}, SDL {d}, FreeType/HarfBuzz {d}; warm-up {d} calls / {d} bytes / {d} FreeType\n", .{
+        report.frames,     relay_outcome.hp,  relay_time.median, relay_time.p95,   report.peak_vertices,
+        report.peak_draws, report.state_hash, report.draw_hash,  probe.zig_calls,  probe.sdl_calls,
+        probe.native_calls, relay_warm.calls, relay_warm.bytes,  relay_warm.native,
     });
 
-    try replay.siege(siege_rig, &report, .{ .hash = true });
+    const siege_warm = try warmUp(&counter, replay.siege, siege_rig, &report);
     const warm_siege = report;
     probe = .{ .zig = &counter };
     try replay.siege(siege_rig, &report, .{ .probe = &probe, .hash = true });
@@ -101,14 +128,16 @@ pub fn main(init: std.process.Init) !void {
     sameHash("siege draw hash", report.draw_hash, w.draw_hash);
     caps("siege", &report, w.max_vertices, w.max_draws);
     allocations("siege", &probe);
+    warmCaps("siege", siege_warm, w.max_warm_calls, w.max_warm_bytes, w.max_warm_native);
     const siege_time = report.summary();
     std.debug.print("siege: {d} frames, CPU median {d:.3} ms, p95 {d:.3} ms, p99 {d:.3} ms; peak {d} enemies / {d} projectiles / {d} effects / {d} vertices / {d} draws; crossfire tick {d}, reaction tick {d}\n", .{
         report.frames,  siege_time.median,    siege_time.p95,    siege_time.p99,   s.stats.peak_enemies, s.peak_shots,
         s.peak_effects, report.peak_vertices, report.peak_draws, s.crossfire_tick, s.reaction_tick,
     });
-    std.debug.print("siege: {d} launched, {d} kills, {d} chains, {d} shatters, {d} reflections, {d} dropped, {d} shard hits, {d} core hits; core {d} HP; state 0x{x:0>16}, draws 0x{x:0>16}; allocator calls {d}, FreeType {d}\n", .{
-        s.stats.launched,  s.stats.kills, s.stats.chains,    s.stats.shatters, s.stats.reflects, s.stats.dropped,    s.stats.shard_hits,
-        s.stats.core_hits, s.hp,          report.state_hash, report.draw_hash, probe.zig_calls,  probe.native_calls,
+    std.debug.print("siege: {d} launched, {d} kills, {d} chains, {d} shatters, {d} reflections, {d} dropped, {d} shard hits, {d} core hits; core {d} HP; state 0x{x:0>16}, draws 0x{x:0>16}; allocator calls {d}, SDL {d}, FreeType/HarfBuzz {d}; warm-up {d} calls / {d} bytes / {d} FreeType\n", .{
+        s.stats.launched,  s.stats.kills,      s.stats.chains,    s.stats.shatters, s.stats.reflects, s.stats.dropped,   s.stats.shard_hits,
+        s.stats.core_hits, s.hp,               report.state_hash, report.draw_hash, probe.zig_calls,  probe.sdl_calls,   probe.native_calls,
+        siege_warm.calls,  siege_warm.bytes,   siege_warm.native,
     });
 
     if (failures != 0) {

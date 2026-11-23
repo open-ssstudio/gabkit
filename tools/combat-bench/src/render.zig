@@ -7,7 +7,9 @@ const sdl = host.sdl;
 const graphics = @import("draw.zig");
 const Allocator = std.mem.Allocator;
 
-pub const Stats = struct { quads: usize, draws: usize, vertices: usize };
+/// `quads`, `draws` and `vertices` mean the same on both paths: quads and vertices the batch holds plus instances,
+/// and the draw calls issued (or, headless, the ones the host would issue).
+pub const Stats = gpu.Stats;
 
 pub const Adapter = struct {
     name: [:0]const u8,
@@ -18,17 +20,18 @@ pub const Adapter = struct {
 pub const Renderer = struct {
     a: Allocator,
     io: std.Io,
-    drawer: gpu.Drawer,
+    /// Exactly one of `fake` (headless) and `live` is set.
+    fake: ?gpu.HeadlessDrawer = null,
     live: ?Live = null,
     owned: std.ArrayList(gpu.Texture) = .empty,
 
-    const Live = struct { device: gpu.Device, target: gpu.Offscreen, owns_device: bool = true };
+    const Live = struct { device: gpu.Device, drawer: gpu.Drawer, target: gpu.Offscreen, owns_device: bool = true };
 
     /// Heap allocated: the loaders handed out below point back at it.
     pub fn headless(a: Allocator, io: std.Io) !*Renderer {
         const self = try a.create(Renderer);
         errdefer a.destroy(self);
-        self.* = .{ .a = a, .io = io, .drawer = try gpu.Drawer.initHeadless(a, options) };
+        self.* = .{ .a = a, .io = io, .fake = try gpu.HeadlessDrawer.init(a, options) };
         return self;
     }
 
@@ -51,20 +54,23 @@ pub const Renderer = struct {
         var drawer = try gpu.Drawer.init(a, device, options);
         errdefer drawer.deinit();
         const target = try gpu.Offscreen.init(device, graphics.width, graphics.height);
-        self.* = .{ .a = a, .io = io, .drawer = drawer, .live = .{ .device = device, .target = target, .owns_device = false } };
+        self.* = .{ .a = a, .io = io, .live = .{ .device = device, .drawer = drawer, .target = target, .owns_device = false } };
         return self;
     }
 
     pub fn deinit(self: *Renderer) void {
         const a = self.a;
         if (self.live) |*live| {
-            self.drawer.wait() catch {};
-            for (self.owned.items) |texture| self.drawer.releaseTexture(texture);
+            live.drawer.wait() catch {};
+            for (self.owned.items) |texture| live.drawer.releaseTexture(texture);
             live.target.deinit();
         }
         self.owned.deinit(a);
-        self.drawer.deinit();
-        if (self.live) |*live| if (live.owns_device) live.device.deinit();
+        if (self.fake) |*fake| fake.deinit();
+        if (self.live) |*live| {
+            live.drawer.deinit();
+            if (live.owns_device) live.device.deinit();
+        }
         a.destroy(self);
     }
 
@@ -80,10 +86,10 @@ pub const Renderer = struct {
     pub fn load(self: *Renderer, path: []const u8) !gpu.Texture {
         const bytes = try std.Io.Dir.cwd().readFileAlloc(self.io, path, self.a, .limited(64 * 1024 * 1024));
         defer self.a.free(bytes);
-        const texture = if (self.live == null) blk: {
+        const texture = if (self.live) |*live| try live.drawer.loadImage(bytes, .{}) else blk: {
             const size = try pngSize(bytes);
-            break :blk self.drawer.headlessTexture(size[0], size[1]);
-        } else try self.drawer.loadImage(bytes, .{});
+            break :blk self.fake.?.texture(size[0], size[1]);
+        };
         try self.owned.append(self.a, texture);
         return texture;
     }
@@ -104,19 +110,24 @@ pub const Renderer = struct {
 
     /// One frame. Offscreen it returns after the GPU has finished it, so the caller's clock covers CPU and GPU.
     pub fn render(self: *Renderer, frame: gpu.Frame) !Stats {
-        if (self.live) |live| {
-            const stats = try self.drawer.render(live.target, frame);
-            try self.drawer.wait();
-            return .{ .quads = stats.quads, .draws = stats.draws, .vertices = stats.quads * 4 };
+        if (self.live) |*live| {
+            const stats = try live.drawer.render(live.target, frame);
+            try live.drawer.wait();
+            return stats;
         }
-        const stats = try self.drawer.prepareHeadless(graphics.width, graphics.height, frame);
-        return .{ .quads = stats.quads, .draws = stats.draws, .vertices = stats.vertices };
+        return self.fake.?.prepare(graphics.width, graphics.height, frame);
+    }
+
+    /// Digest of the frame `render` last prepared, the same function on both paths (`Drawer.frameDigest`).
+    pub fn frameDigest(self: *const Renderer) u64 {
+        if (self.live) |*live| return live.drawer.frameDigest();
+        return self.fake.?.digest();
     }
 
     /// Draws the canvas into the window, letterboxed and scaled to fit.
     pub fn present(self: *Renderer, win: *sdl.SDL_Window, size: [2]f32, frame: gpu.Frame) !void {
-        const live = self.live orelse return error.NoGpu;
-        _ = try self.drawer.render(live.target, frame);
+        const live = &(self.live orelse return error.NoGpu);
+        _ = try live.drawer.render(live.target, frame);
         const fit = Fit.of(size);
         const full = graphics.rect(0, 0, graphics.width, graphics.height);
         const canvas = [_]gpu.World{.{ .sprite = .{
@@ -128,7 +139,7 @@ pub const Renderer = struct {
             .filter = .linear,
         } }};
         const layers = [_]gpu.Layer{.{ .world = &canvas }};
-        _ = try self.drawer.present(win, .{ .layers = &layers });
+        _ = try live.drawer.present(win, .{ .layers = &layers });
     }
 
     /// Writes the last rendered frame. Offscreen only.

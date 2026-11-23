@@ -176,7 +176,9 @@ pub const View = struct {
         paintField(&session.battle, draw);
         if (draw.failure) |failure| return failure;
         try self.update(session);
-        self.layers = .{ .{ .world = draw.belowLayer() }, try self.panel.layer() };
+        // The HUD goes first so the drawer can reuse and patch its geometry (the field it leaves clear draws over it,
+        // pixel for pixel as before); a layer is cached only as the first of a frame.
+        self.layers = .{ try self.panel.layer(), .{ .world = draw.belowLayer() } };
         return .{ .layers = &self.layers, .text = self.panel.text(), .clear = clear_color };
     }
 };

@@ -8,6 +8,7 @@ const model = @import("siege.zig");
 const graphics = @import("draw.zig");
 const render = @import("render.zig");
 const counting = @import("counting.zig");
+const sdl_memory = @import("sdl_memory.zig");
 const Scene = @import("scene.zig").Scene;
 const Hud = @import("hud.zig").Hud;
 const siege_view = @import("siege_view.zig");
@@ -60,26 +61,33 @@ pub const Rig = struct {
 /// What a measured frame is checked for. Allocation is counted around each frame, never around the replay.
 pub const Probe = struct {
     zig: *counting.Counting,
-    /// Zig allocator calls and FreeType allocator calls made inside measured frames.
+    /// Calls made inside measured frames: the Zig allocator, SDL's allocator (hooked by `sdl_memory`) and FreeType and
+    /// HarfBuzz (counted around the whole measured loop, so they carry no frame number).
     zig_calls: usize = 0,
+    sdl_calls: usize = 0,
     native_calls: usize = 0,
     first_frame: ?usize = null,
     mark_zig: usize = 0,
+    mark_sdl: usize = 0,
 
     fn begin(self: *Probe) void {
         self.mark_zig = self.zig.calls;
+        self.mark_sdl = sdl_memory.calls();
     }
 
     fn end(self: *Probe, frame: usize) void {
-        const delta = self.zig.calls - self.mark_zig;
-        self.zig_calls += delta;
-        if (delta != 0 and self.first_frame == null) self.first_frame = frame;
+        const zig_delta = self.zig.calls - self.mark_zig;
+        const sdl_delta = sdl_memory.calls() - self.mark_sdl;
+        self.zig_calls += zig_delta;
+        self.sdl_calls += sdl_delta;
+        if ((zig_delta != 0 or sdl_delta != 0) and self.first_frame == null) self.first_frame = frame;
     }
 };
 
 pub const Options = struct {
     probe: ?*Probe = null,
-    /// Fold the simulation and the emitted geometry into the replay hashes (the check's determinism gate).
+    /// Fold the simulation and the host's batched frame (`Drawer.frameDigest`, draw and quad counts) into the replay
+    /// hashes: the determinism gate, and the proof that the GPU path batches what the headless path does.
     hash: bool = false,
     /// Write the PNG screenshots here (GPU only; the files are written outside the timed region).
     shot_dir: ?[]const u8 = null,
@@ -148,7 +156,8 @@ const Run = struct {
     state: Hasher = .{},
     drawn: Hasher = .{},
 
-    fn frame(self: *Run, stats: render.Stats, elapsed: u64) void {
+    /// Called after the frame's clock stopped: the digest walks the batch and is not part of the measured time.
+    fn frame(self: *Run, rig: *const Rig, stats: render.Stats, elapsed: u64) void {
         const r = self.report;
         r.times[r.frames] = elapsed;
         r.frames += 1;
@@ -157,6 +166,7 @@ const Run = struct {
         if (self.options.hash) {
             self.drawn.add(stats.quads);
             self.drawn.add(stats.draws);
+            self.drawn.add(rig.renderer.frameDigest());
         }
     }
 
@@ -210,7 +220,7 @@ pub fn relay(rig: *Rig, report: *Report, options: Options) !void {
         const stats = try drawRelay(rig, &scene);
         const elapsed = now() - start;
         if (options.probe) |probe| probe.end(report.frames);
-        run.frame(stats, elapsed);
+        run.frame(rig, stats, elapsed);
         if (options.hash) hashRelay(&run.state, &scene.battle);
 
         if (!impact and scene.last_hit != null and scene.clock - scene.last_hit.? == 5) {
@@ -275,7 +285,7 @@ pub fn siege(rig: *Rig, report: *Report, options: Options) !void {
         const stats = try drawSiege(rig, &session);
         const elapsed = now() - start;
         if (options.probe) |probe| probe.end(report.frames);
-        run.frame(stats, elapsed);
+        run.frame(rig, stats, elapsed);
 
         const battle = &session.battle;
         const shot_count = battle.liveShots().len;

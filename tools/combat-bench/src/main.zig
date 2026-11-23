@@ -110,7 +110,7 @@ fn Window(comptime kind: Kind) type {
         }
 
         pub fn quit(w: *Self, _: *host.app.Context) void {
-            w.renderer.drawer.wait() catch {};
+            if (w.renderer.live) |*live| live.drawer.wait() catch {};
             w.rig.destroy();
             w.renderer.deinit();
         }

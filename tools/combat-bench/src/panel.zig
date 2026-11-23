@@ -18,6 +18,8 @@ pub const Panel = struct {
     project: ui.Project,
     screen: ui.Screen,
     textures: []?gpu.Texture,
+    /// The drawer's geometry revision of this screen's layer: it advances when `collectPaint` reports changed commands.
+    revision: u64 = 1,
 
     /// `Document` is a `screens.X` namespace of the baked bindings. `loader.load` returns one texture per path.
     pub fn create(a: Allocator, io: std.Io, bytes: []const u8, styles: []const Style, comptime Document: type, loader: anytype, pixels: [2]f32) !*Panel {
@@ -59,14 +61,18 @@ pub const Panel = struct {
         a.destroy(self);
     }
 
-    /// The screen's commands for this frame. Pair it with `text()` once every screen sharing the engine is collected.
+    /// The screen's commands for this frame, with the revision and patch span the drawer's prefix cache needs. Pair it with `text()` once every screen sharing the engine is collected.
     pub fn layer(self: *Panel) !gpu.Layer {
         const frame = try self.screen.collectPaint(true);
+        if (frame.changed) self.revision +%= 1;
         return .{ .ui = .{
             .commands = frame.list.commands,
             .paint_table = frame.list.paint_table,
             .textures = self.textures,
             .canvas_scale = frame.canvas_scale,
+            // The drawer reuses and patches the geometry only when this layer comes first in the frame.
+            .revision = self.revision,
+            .patched = frame.patched,
         } };
     }
 

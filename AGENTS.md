@@ -82,7 +82,8 @@ scripts/mono-conformance.sh [--bench]        # GabKit.Mono vs Gum.MonoGame pixel
   against `baselines/`) only for changes to per-frame code (host rendering, UI layout, draw and text, anim, sequencing
   and similar hot paths) or when asked. Other changes skip it; it is in no default or root test step. A change that
   slows a frame on purpose re-records the baseline (`zig build bench -- --record`) in the same commit, with the reason in
-  the message; a legitimate change to the replay outcome edits `src/golden.zig` the same way.
+  the message; a legitimate change to the replay outcome edits `src/golden.zig` the same way. A hardware adapter with no
+  baseline fails (`--record` it, or `--no-gate`); software adapters run for correctness only.
 
 ## Rules
 

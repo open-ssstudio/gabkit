@@ -6,11 +6,17 @@ pub const Relay = struct {
     wave: u8,
     /// Hash of the battle state after every tick.
     state_hash: u64,
-    /// Hash of the quad and draw counts the host batched for every frame: the draw-list shape.
+    /// Hash of what the host batched for every frame: its quad and draw counts and `Drawer.frameDigest` (every vertex,
+    /// positions to 1/64 px, and each run's texture order, clip and counts).
     draw_hash: u64,
     /// Committed ceilings for the peak over the replay (a little above today's peak).
     max_vertices: usize,
     max_draws: usize,
+    /// Ceilings for what the warm-up pass allocates: Zig allocator calls and bytes, and FreeType/HarfBuzz calls. The
+    /// gate pass allocates nothing, so a leak or growth that never settles shows here.
+    max_warm_calls: usize,
+    max_warm_bytes: usize,
+    max_warm_native: usize,
 };
 
 pub const Siege = struct {
@@ -33,6 +39,11 @@ pub const Siege = struct {
     draw_hash: u64,
     max_vertices: usize,
     max_draws: usize,
+    /// Ceilings for what the warm-up pass allocates: Zig allocator calls and bytes, and FreeType/HarfBuzz calls. The
+    /// gate pass allocates nothing, so a leak or growth that never settles shows here.
+    max_warm_calls: usize,
+    max_warm_bytes: usize,
+    max_warm_native: usize,
 };
 
 pub const relay: Relay = .{
@@ -40,9 +51,12 @@ pub const relay: Relay = .{
     .hp = 38,
     .wave = 2,
     .state_hash = 0x8880af8ab4317e3b,
-    .draw_hash = 0x50bea5e8814fb705,
+    .draw_hash = 0x6d033b763af6247e,
     .max_vertices = 2700,
     .max_draws = 64,
+    .max_warm_calls = 120,
+    .max_warm_bytes = 6_500_000,
+    .max_warm_native = 900,
 };
 
 pub const siege: Siege = .{
@@ -62,7 +76,10 @@ pub const siege: Siege = .{
     .crossfire_tick = 1149,
     .reaction_tick = 406,
     .state_hash = 0xaec48163c60a5726,
-    .draw_hash = 0x74e3e0bbaf600574,
+    .draw_hash = 0x148bed3f5bb89b56,
     .max_vertices = 8700,
     .max_draws = 100,
+    .max_warm_calls = 220,
+    .max_warm_bytes = 9_000_000,
+    .max_warm_native = 1500,
 };

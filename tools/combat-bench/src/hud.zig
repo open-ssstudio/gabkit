@@ -213,7 +213,9 @@ pub const Hud = struct {
         }
     }
 
-    /// Everything one frame draws: world art, damage numbers, the HUD, then the HUD's own line art.
+    /// Everything one frame draws: world art, damage numbers, the HUD, then the HUD's own line art. The world's arena
+    /// image covers the header the HUD sits over, so the HUD cannot be the first layer, the only place the drawer
+    /// reuses and patches a UI layer's geometry; the Siege screen (whose field leaves the HUD clear) does that.
     pub fn frame(self: *Hud, scene: *const Scene, draw: *graphics.Draw) !gpu.Frame {
         scene.drawWorld(draw);
         try self.update(scene);
