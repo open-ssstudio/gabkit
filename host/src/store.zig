@@ -403,11 +403,6 @@ pub const Host = struct {
         self.requery_owed = true;
         _ = self.flushRequery(coord, now);
         if (self.products_ok != true) self.refreshProducts();
-        switch (self.backend) {
-            // Play: a sheet that closed without an answer is ended after a grace period.
-            .android => |*a| if (comptime is_android) a.onForeground() catch {},
-            else => {},
-        }
     }
 };
 

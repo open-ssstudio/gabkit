@@ -28,10 +28,6 @@ pub const Backend = struct {
         }
     }
 
-    pub fn onForeground(_: *Backend) !void {
-        try jni.callVoid(methods.billing.on_foreground, .{});
-    }
-
     pub fn poll(_: *Backend, out: []u8) !?[]u8 {
         return jni.callBytes(methods.billing.poll, .{}, out);
     }

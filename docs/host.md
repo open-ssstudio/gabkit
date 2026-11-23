@@ -1765,7 +1765,11 @@ const info = shost.catalog.find("gems_100");          // store-localized price s
   sheet in flight. The product spec carries the kind (`id=consumable|inapp|subs`) because an acknowledged consumable is
   still unfinished: `query_unfinished` leaves out only acknowledged non-consumables and subscriptions. Acknowledge,
   consume and the `isAcknowledged` flag (`StoreResult.acknowledged`) follow store.md; pending purchases arrive as `.pending` and later as
-  a store update. `restore` queries INAPP and SUBS.
+  a store update. `restore` queries INAPP and SUBS. The re-query on foreground waits while an order is `launch_ready` or
+  `launching` (it could beat the purchase listener to the same purchase) and runs once the sheet closed. An OK update
+  that does not contain the launched product, or no answer at all, is not a documented Play Billing path; the order
+  stays `launching` with no timeout (a timer would fire while the player is still in the sheet after a bank or 3DS app
+  round trip and allow a second sheet), and a purchase that does complete arrives as a store update.
 - StoreKit 2: `host/ios/GkStore.swift` (`@_cdecl` functions declared in `host/ios/gabkit_glue.h`, bound by
   `host/src/store_ios.zig`): `Product.products`, `purchase(options: [.appAccountToken])`, `Transaction.updates`,
   unfinished transactions, `finish()`, `AppStore.sync` and `jwsRepresentation`. Every C entry enqueues onto one
@@ -1830,9 +1834,10 @@ host to keep (`store_credential`/`load_credential`).
   and refuses `store_credential` while a load is pending (gk_auth never emits one then). A storage that stays
   unavailable is reported: `Credentials.loadStatus()` is `none`, `pending` or `unavailable` with the attempt count, and
   `nextEvent()` yields `.unavailable` once after `unavailable_after` (5) failed attempts, retries continuing. The game
-  then asks the player and, only on consent (offer Play Games or Game Center sign-in first), calls
+  then asks the player and, only on consent, calls
   `abandonStoredCredential(session, now)`: it deletes the stored blob and key, answers `onCredential(null)` and allows
-  stores again, so the player gets a new guest. A blob is deleted only on proof it can never be
+  stores again, so the player gets a new guest. Then the game offers Play Games or Game Center sign-in to restore a linked
+  account (`signInWithIdentity` is `WrongState` while the load is pending, so this cannot come first). A blob is deleted only on proof it can never be
   read (a bad header, a GCM tag mismatch, an invalidated or missing key); on iOS only `errSecItemNotFound` is `none` and
   the write is `SecItemUpdate` with a fallback to `SecItemAdd`.
 - Credentials, Android: AES-256-GCM with a key in the Android Keystore (alias `gabkit.credential.v1`), the blob in

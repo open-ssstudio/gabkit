@@ -179,7 +179,7 @@ pub const Credentials = struct {
     }
 
     /// The escape hatch for a credential that stays unreadable. Call it only after the player agreed to lose the stored
-    /// account (offer sign-in with Play Games or Game Center first, which can restore it from the server). Deletes the
+    /// account (afterwards offer Play Games or Game Center sign-in, which can restore a linked account from the server; sign-in is refused while the load is pending, so it cannot come first). Deletes the
     /// stored blob and its key, answers the session with "nothing stored" and allows stores again. Returns false when no
     /// load is pending.
     pub fn abandonStoredCredential(self: *Credentials, session: anytype, now: u64) bool {
