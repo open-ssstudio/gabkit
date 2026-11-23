@@ -1,1 +1,4 @@
 src/numeric/dmath_vectors.txt text eol=lf
+host/android/gradle/gradlew text eol=lf
+host/android/gradle/gradlew.bat text eol=crlf
+host/android/gradle/gradle/wrapper/gradle-wrapper.jar binary

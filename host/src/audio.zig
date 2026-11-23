@@ -1,11 +1,12 @@
-//! Preloaded audio mixed on SDL’s playback thread.
+//! Preloaded and streamed audio mixed on SDL’s playback thread.
 const std = @import("std");
 const sdl = @import("sdl");
+const ogg = @import("audio/ogg.zig");
 const dbToGain = @import("gk_ui_policy").audio.dbToVolume01;
 const Allocator = std.mem.Allocator;
 
 pub const sample_rate = 48_000;
-const Frame = [2]f32;
+pub const Frame = [2]f32;
 const spec: sdl.SDL_AudioSpec = .{ .format = sdl.SDL_AUDIO_F32, .channels = 2, .freq = sample_rate };
 const chunk_frames = 1024;
 const warm_chunks = 4;
@@ -14,12 +15,22 @@ const fade_frames = sample_rate * 3 / 1000;
 const command_capacity = 256;
 const control_reserve = 16;
 
+/// The longest Ogg clip `loadOgg` decodes, in seconds at the file's own rate. Longer music belongs in a stream.
+pub const max_clip_seconds = 30;
+/// The most memory one Ogg decoder may use (a stream's arena or the transient one of `loadOgg`).
+pub const max_ogg_decoder_bytes = ogg.max_decoder_bytes;
+
 pub const ClipId = enum(usize) { _ };
 pub const VoiceHandle = enum(u64) { _ };
+/// Names a stream slot and the open that filled it. Once the stream has finished or stopped, its id goes stale and
+/// control calls on it return `error.UnknownStream` after the slot is reused, or have no effect before.
+pub const StreamId = enum(u64) { _ };
 pub const Options = struct {
     clips: usize,
     voices: usize,
     buses: usize = 1,
+    /// Stream slots; each holds one open Ogg stream (playing, paused or waiting to play).
+    streams: usize = 0,
 };
 pub const ClipOptions = struct {
     bus: usize = 0,
@@ -41,6 +52,25 @@ pub const PlayOptions = struct {
     volume: f32 = 1,
     pitch: f32 = 1,
     loop: bool = false,
+};
+
+pub const StreamOptions = struct {
+    bus: usize = 0,
+    volume: f32 = 1,
+    /// Repeat from `loop_start` when the file ends.
+    loop: bool = false,
+    /// Source frame, at the file's own rate, where a loop resumes.
+    loop_start: u32 = 0,
+    /// Copy the Ogg bytes into mixer memory. Otherwise the caller keeps them alive and unchanged until the stream has
+    /// finished and been reclaimed (`reclaimStreams`, the next `openStream`, or `deinit`).
+    copy: bool = false,
+};
+
+pub const StreamState = enum(u8) { ready, playing, paused, finished };
+pub const StreamStatus = struct {
+    state: StreamState,
+    /// Output frames (48 kHz) mixed from the stream so far, loops included.
+    played_frames: u64,
 };
 
 const Clip = struct {
@@ -122,11 +152,23 @@ const Voice = struct {
     }
 };
 
+fn streamVolume(volume: f32) error{InvalidStream}!f32 {
+    if (!std.math.isFinite(volume)) return error.InvalidStream;
+    return std.math.clamp(volume, 0, 1);
+}
+
+const StreamRef = struct { slot: u32, generation: u32 };
+
 const Command = union(enum) {
     play: Voice,
     stop: VoiceHandle,
     stop_all,
     set_voice: struct { handle: VoiceHandle, params: VoiceParams },
+    stream_start: struct { ref: StreamRef, frames: u32 },
+    stream_stop: struct { ref: StreamRef, frames: u32 },
+    stream_pause: StreamRef,
+    stream_resume: StreamRef,
+    stream_crossfade: struct { from: StreamRef, to: StreamRef, frames: u32 },
 };
 
 const Commands = struct {
@@ -159,10 +201,195 @@ const Commands = struct {
     }
 };
 
+const FadeCurve = enum {
+    linear,
+    /// Rises as the square root of progress; with `fall` it keeps the summed power of a crossfade constant.
+    rise,
+    fall,
+};
+
+/// A gain ramp of any length from the gain it is in now.
+const Fade = struct {
+    from: f32 = 1,
+    to: f32 = 1,
+    frames: u32 = 0,
+    done: u32 = 0,
+    curve: FadeCurve = .linear,
+
+    fn start(self: *Fade, to: f32, frames: u32, curve: FadeCurve) void {
+        self.* = .{ .from = self.at(0), .to = to, .frames = frames, .done = 0, .curve = curve };
+    }
+
+    fn active(self: Fade) bool {
+        return self.done < self.frames;
+    }
+
+    fn at(self: Fade, offset: usize) f32 {
+        const k = self.done + offset;
+        if (k >= self.frames) return self.to;
+        const t = @as(f32, @floatFromInt(k)) / @as(f32, @floatFromInt(self.frames));
+        return switch (self.curve) {
+            .linear => self.from + (self.to - self.from) * t,
+            .rise => self.from + (self.to - self.from) * @sqrt(t),
+            .fall => self.to + (self.from - self.to) * @sqrt(1 - t),
+        };
+    }
+
+    fn advance(self: *Fade, frames: usize) void {
+        self.done = @intCast(@min(@as(usize, self.done) + frames, self.frames));
+    }
+};
+
+const StreamPhase = enum(u8) {
+    free,
+    /// Filled by the game thread. The audio thread owns the playback fields until it retires the slot.
+    open,
+    /// Finished or stopped. The game thread may release the slot's memory.
+    retired,
+};
+
+const FadeEnd = enum { none, pause, retire };
+
+/// One stream slot. The game thread fills it while `free` and publishes it by storing `open` (the command that follows
+/// carries the release); the audio thread retires it with a release store and never touches it afterwards.
+const Stream = struct {
+    phase: std.atomic.Value(StreamPhase) = .init(.free),
+    generation: std.atomic.Value(u32) = .init(0),
+    state: std.atomic.Value(StreamState) = .init(.ready),
+    played: std.atomic.Value(u64) = .init(0),
+    /// The requested volume (an `f32` bit pattern), written by the game thread at any time and ramped to by the audio
+    /// thread; it takes no command slot, so volume changes every frame cannot crowd out stop commands.
+    volume_request: std.atomic.Value(u32) = .init(@bitCast(@as(f32, 1))),
+
+    // Written by the game thread at open, then read only.
+    opened: ogg.Opened = undefined,
+    owned_bytes: ?[]u8 = null,
+    buffer: []Frame = &.{},
+    bus: usize = 0,
+    loop: bool = false,
+    loop_start: u32 = 0,
+    /// Source frames per output frame.
+    ratio: f64 = 1,
+
+    // Audio thread.
+    mode: StreamState = .ready,
+    volume: Gain = .{},
+    fade: Fade = .{},
+    fade_end: FadeEnd = .none,
+    /// Decoded source frames in `buffer`; frame 0 is one frame of history for the interpolator.
+    have: usize = 0,
+    /// Read position in `buffer`, in source frames.
+    position: f64 = 1,
+    eof: bool = false,
+    after_seek: bool = false,
+
+    // A volume requested before the stream plays takes effect at once; later requests ramp over 3 ms.
+    fn syncVolume(self: *Stream) void {
+        const target: f32 = @bitCast(self.volume_request.load(.monotonic));
+        if (self.mode == .ready) {
+            self.volume = Gain.init(target);
+        } else {
+            self.volume.retarget(target);
+        }
+    }
+
+    fn live(self: *const Stream, generation: u32) bool {
+        return self.phase.load(.acquire) == .open and self.generation.load(.monotonic) == generation;
+    }
+
+    // Decodes into `buffer` until it holds the frames the next `out.len` outputs interpolate between, looping at the
+    // end of the file, then resamples with a Catmull-Rom spline. Returns how many output frames are valid; fewer than
+    // `out.len` means the stream has ended.
+    fn pull(self: *Stream, out: []Frame) usize {
+        const buffer = self.buffer;
+        const passed = @min(@as(usize, @intFromFloat(self.position)) -| 1, self.have);
+        if (passed != 0) {
+            std.mem.copyForwards(Frame, buffer[0 .. self.have - passed], buffer[passed..self.have]);
+            self.have -= passed;
+            self.position -= @floatFromInt(passed);
+        }
+        const last: usize = @intFromFloat(self.position + @as(f64, @floatFromInt(out.len - 1)) * self.ratio);
+        const need = last + 3;
+        std.debug.assert(need <= buffer.len);
+        const decoder = &self.opened.decoder;
+        while (self.have < need and !self.eof) {
+            const got = decoder.read(buffer[self.have..need]);
+            if (got != 0) {
+                self.have += got;
+                self.after_seek = false;
+            } else if (!self.loop or self.after_seek or !decoder.rewind(self.loop_start)) {
+                // No loop, an empty loop, or a loop point that no longer reads: the stream ends and retires.
+                self.eof = true;
+            } else {
+                self.after_seek = true;
+            }
+        }
+
+        const have = self.have;
+        var position = self.position;
+        var produced: usize = 0;
+        while (produced < out.len) : (produced += 1) {
+            const i: usize = @intFromFloat(position);
+            if (i >= have) break;
+            const t: f32 = @floatCast(position - @as(f64, @floatFromInt(i)));
+            const b = buffer[i];
+            if (t == 0) {
+                out[produced] = b;
+            } else {
+                const a = buffer[i - 1];
+                const c: Frame = if (i + 1 < have) buffer[i + 1] else .{ 0, 0 };
+                const d: Frame = if (i + 2 < have) buffer[i + 2] else .{ 0, 0 };
+                inline for (0..2) |ch| {
+                    out[produced][ch] = b[ch] + 0.5 * t * (c[ch] - a[ch] +
+                        t * (2 * a[ch] - 5 * b[ch] + 4 * c[ch] - d[ch] + t * (3 * (b[ch] - c[ch]) + d[ch] - a[ch])));
+                }
+            }
+            position += self.ratio;
+        }
+        self.position = position;
+        return produced;
+    }
+
+    fn release(self: *Stream, allocator: Allocator) void {
+        allocator.free(self.buffer);
+        self.opened.close(allocator);
+        if (self.owned_bytes) |bytes| allocator.free(bytes);
+        self.buffer = &.{};
+        self.owned_bytes = null;
+    }
+
+    fn retire(self: *Stream) void {
+        self.mode = .finished;
+        self.state.store(.finished, .monotonic);
+        self.phase.store(.retired, .release);
+    }
+
+    fn startFade(self: *Stream, to: f32, frames: u32, curve: FadeCurve, end: FadeEnd) void {
+        self.fade.start(to, frames, curve);
+        self.fade_end = end;
+    }
+
+    fn begin(self: *Stream, frames: u32, curve: FadeCurve) void {
+        // Take the latest volume request while the stream is still `ready`, so a volume set just before the start
+        // is the level of the first frame, not a ramp from the open's volume.
+        self.syncVolume();
+        self.mode = .playing;
+        self.state.store(.playing, .monotonic);
+        self.fade = .{};
+        self.fade_end = .none;
+        if (frames != 0) {
+            self.fade = .{ .from = 0, .to = 0 };
+            self.startFade(1, frames, curve, .none);
+        }
+    }
+};
+
 const Core = struct {
     voices: std.ArrayList(Voice),
     clips: []Clip,
     clip_count: std.atomic.Value(usize) = .init(0),
+    streams: []Stream,
+    stream_scratch: [chunk_frames]Frame = undefined,
     buses: []SharedGain,
     master: SharedGain = .{},
     started: bool = false,
@@ -177,13 +404,20 @@ const Core = struct {
         errdefer voices.deinit(allocator);
         const clips = try allocator.alloc(Clip, options.clips);
         errdefer allocator.free(clips);
+        const streams = try allocator.alloc(Stream, options.streams);
+        errdefer allocator.free(streams);
+        @memset(streams, .{});
         const buses = try allocator.alloc(SharedGain, options.buses);
         @memset(buses, .{});
-        return .{ .voices = voices, .clips = clips, .buses = buses };
+        return .{ .voices = voices, .clips = clips, .streams = streams, .buses = buses };
     }
 
     fn deinit(self: *Core, allocator: Allocator) void {
         for (self.clips[0..self.clip_count.load(.monotonic)]) |clip| allocator.free(clip.frames);
+        for (self.streams) |*slot| {
+            if (slot.phase.load(.monotonic) != .free) slot.release(allocator);
+        }
+        allocator.free(self.streams);
         allocator.free(self.clips);
         allocator.free(self.buses);
         self.voices.deinit(allocator);
@@ -227,8 +461,151 @@ const Core = struct {
                     break;
                 }
             },
+            .stream_start => |start| if (self.streamAt(start.ref)) |s| {
+                if (s.mode == .ready) s.begin(start.frames, .linear);
+            },
+            .stream_stop => |stop| if (self.streamAt(stop.ref)) |s| {
+                if (s.mode != .playing) {
+                    s.retire();
+                } else if (s.fade_end != .retire) {
+                    s.startFade(0, stop.frames, .linear, .retire);
+                }
+            },
+            .stream_pause => |ref| if (self.streamAt(ref)) |s| {
+                if (s.mode == .playing and s.fade_end == .none) s.startFade(0, fade_frames, .linear, .pause);
+            },
+            .stream_resume => |ref| if (self.streamAt(ref)) |s| {
+                if (s.mode == .paused) {
+                    s.mode = .playing;
+                    s.state.store(.playing, .monotonic);
+                    s.startFade(1, fade_frames, .linear, .none);
+                } else if (s.mode == .playing and s.fade_end == .pause) {
+                    s.startFade(1, fade_frames, .linear, .none);
+                }
+            },
+            .stream_crossfade => |cross| {
+                if (self.streamAt(cross.from)) |s| {
+                    if (s.mode != .playing) {
+                        s.retire();
+                    } else if (s.fade_end != .retire) {
+                        s.startFade(0, cross.frames, .fall, .retire);
+                    }
+                }
+                if (self.streamAt(cross.to)) |s| switch (s.mode) {
+                    .ready => s.begin(cross.frames, .rise),
+                    .paused => {
+                        s.mode = .playing;
+                        s.state.store(.playing, .monotonic);
+                        s.startFade(1, cross.frames, .rise, .none);
+                    },
+                    .playing => if (s.fade_end != .retire) s.startFade(1, cross.frames, .rise, .none),
+                    .finished => {},
+                };
+            },
         }
         return true;
+    }
+
+    fn streamAt(self: *Core, ref: StreamRef) ?*Stream {
+        if (ref.slot >= self.streams.len) return null;
+        const s = &self.streams[ref.slot];
+        return if (s.live(ref.generation)) s else null;
+    }
+
+    /// Releases the memory of finished streams. Game thread only.
+    fn reclaimStreams(self: *Core, allocator: Allocator) usize {
+        var count: usize = 0;
+        for (self.streams) |*s| {
+            if (s.phase.load(.acquire) != .retired) continue;
+            s.release(allocator);
+            s.phase.store(.free, .monotonic);
+            count += 1;
+        }
+        return count;
+    }
+
+    /// Opens an Ogg stream into a free slot, ready to play. Game thread only.
+    fn openStream(self: *Core, allocator: Allocator, bytes: []const u8, options: StreamOptions) !StreamId {
+        if (options.bus >= self.buses.len) return error.InvalidStream;
+        const volume = try streamVolume(options.volume);
+        _ = self.reclaimStreams(allocator);
+        const slot: u32 = for (self.streams, 0..) |*s, i| {
+            if (s.phase.load(.monotonic) == .free) break @intCast(i);
+        } else return error.StreamCapacity;
+        const s = &self.streams[slot];
+
+        const owned = if (options.copy) try allocator.dupe(u8, bytes) else null;
+        errdefer if (owned) |copy| allocator.free(copy);
+        var opened = try ogg.openSized(allocator, owned orelse bytes);
+        errdefer opened.close(allocator);
+        const decoder = &opened.decoder;
+        if (options.loop_start >= decoder.frames) return error.InvalidStream;
+        if (options.loop and options.loop_start != 0) {
+            // Prove the loop point reads before the audio thread has to rely on it.
+            var probe: [1]Frame = undefined;
+            if (!decoder.rewind(options.loop_start) or decoder.read(&probe) != 1 or !decoder.seek(0)) return error.AudioOgg;
+        }
+        const ratio = @as(f64, @floatFromInt(decoder.rate)) / sample_rate;
+        const capacity: usize = @intFromFloat(@ceil(chunk_frames * ratio) + 8);
+        const buffer = try allocator.alloc(Frame, capacity);
+        buffer[0] = .{ 0, 0 };
+
+        s.opened = opened;
+        s.owned_bytes = owned;
+        s.buffer = buffer;
+        s.bus = options.bus;
+        s.loop = options.loop;
+        s.loop_start = options.loop_start;
+        s.ratio = ratio;
+        s.mode = .ready;
+        s.volume = Gain.init(volume);
+        s.volume_request.store(@bitCast(volume), .monotonic);
+        s.fade = .{};
+        s.fade_end = .none;
+        s.have = 1;
+        s.position = 1;
+        s.eof = false;
+        s.after_seek = false;
+        s.state.store(.ready, .monotonic);
+        s.played.store(0, .monotonic);
+        const generation = s.generation.load(.monotonic) +% 1;
+        s.generation.store(generation, .monotonic);
+        s.phase.store(.open, .release);
+        return @fromBackingInt(@as(u64, generation) << 32 | slot);
+    }
+
+    fn streamRef(self: *const Core, id: StreamId) error{UnknownStream}!StreamRef {
+        const slot: u32 = @truncate(@backingInt(id));
+        const generation: u32 = @intCast(@backingInt(id) >> 32);
+        if (slot >= self.streams.len or self.streams[slot].generation.load(.monotonic) != generation or
+            self.streams[slot].phase.load(.acquire) == .free) return error.UnknownStream;
+        return .{ .slot = slot, .generation = generation };
+    }
+
+    fn mixStream(self: *Core, s: *Stream, output: []Frame) void {
+        const n = output.len;
+        std.debug.assert(n <= chunk_frames);
+        const scratch = self.stream_scratch[0..n];
+        const produced = s.pull(scratch);
+        const bus = self.buses[s.bus].ramp;
+        for (scratch[0..produced], 0..) |sample, i| {
+            const gain = s.volume.at(i) * s.fade.at(i) * bus.at(i) * self.master.ramp.at(i);
+            inline for (0..2) |ch| output[i][ch] += sample[ch] * gain;
+        }
+        s.volume.advance(n);
+        s.fade.advance(n);
+        s.played.store(s.played.load(.monotonic) + produced, .monotonic);
+        if (produced < n) return s.retire();
+        if (s.fade.active()) return;
+        switch (s.fade_end) {
+            .none => {},
+            .pause => {
+                s.fade_end = .none;
+                s.mode = .paused;
+                s.state.store(.paused, .monotonic);
+            },
+            .retire => s.retire(),
+        }
     }
 
     fn play(self: *Core, voice: Voice) bool {
@@ -302,6 +679,13 @@ const Core = struct {
             }
         }
         self.voices.items.len = live;
+        if (output.len != 0) {
+            for (self.streams) |*s| {
+                if (s.phase.load(.acquire) != .open) continue;
+                s.syncVolume();
+                if (s.mode == .playing) self.mixStream(s, output);
+            }
+        }
         self.master.ramp.advance(output.len);
         for (self.buses) |*bus| bus.ramp.advance(output.len);
         for (output) |*frame| {
@@ -394,6 +778,110 @@ pub const Mixer = struct {
         return self.loadPcm(source, pcm[0..length], options);
     }
 
+    /// Decodes a whole Ogg Vorbis file at load time into the same clip format as `loadWav`, for sound effects.
+    /// Mono and stereo files from 8 to 192 kHz are accepted and converted to 48 kHz stereo. Input that is not a complete,
+    /// valid Ogg Vorbis stream (truncated, corrupt, unsupported) returns `error.AudioOgg`; a decoder that needs more
+    /// than `ogg.max_decoder_bytes` returns `error.OggTooComplex` and a file longer than `max_clip_seconds`
+    /// returns `error.OggTooLong`, before any large buffer is allocated.
+    pub fn loadOgg(self: *Mixer, bytes: []const u8, options: ClipOptions) !ClipId {
+        if (self.clipCount() == self.core.clips.len) return error.ClipCapacity;
+        if (options.bus >= self.core.buses.len or options.max_voices == 0) return error.InvalidClip;
+        var opened = try ogg.openCapped(self.allocator, bytes);
+        defer opened.close(self.allocator);
+        const decoder = &opened.decoder;
+        if (decoder.frames > @as(u64, max_clip_seconds) * decoder.rate) return error.OggTooLong;
+        const channels: usize = decoder.channels;
+        const samples = try self.allocator.alloc(f32, decoder.frames * channels);
+        defer self.allocator.free(samples);
+        var decoded: usize = 0;
+        while (decoded < decoder.frames) {
+            const end = @min(samples.len, (decoded + 8192) * channels);
+            const got = decoder.readRaw(samples[decoded * channels .. end]);
+            if (got == 0) return error.AudioOgg;
+            decoded += got;
+        }
+        return self.loadPcm(
+            .{ .format = sdl.SDL_AUDIO_F32, .channels = decoder.channels, .freq = @intCast(decoder.rate) },
+            std.mem.sliceAsBytes(samples),
+            options,
+        );
+    }
+
+    /// Opens an Ogg Vorbis file as a stream for long tracks such as music and returns its id. The stream waits, silent,
+    /// until `playStream` or `crossfade` starts it. The file is decoded incrementally on the audio thread into fixed
+    /// buffers made here, so playback allocates nothing; opening decodes the headers (a few milliseconds) and
+    /// allocates the decoder arena, sized to the file, and a resampling buffer. See `StreamOptions` for who owns `bytes`.
+    ///
+    /// Errors: `error.StreamCapacity` when every slot is open, `error.InvalidStream` for a bad bus or loop point,
+    /// `error.AudioOgg`, `error.OggTooComplex` as for `loadOgg`.
+    pub fn openStream(self: *Mixer, bytes: []const u8, options: StreamOptions) !StreamId {
+        return self.core.openStream(self.allocator, bytes, options);
+    }
+
+    /// Starts a stream that has not played yet, fading in over `fade_in` seconds (zero starts at full gain).
+    /// Returns whether the command was queued.
+    pub fn playStream(self: *Mixer, id: StreamId, fade_in: f32) error{ UnknownStream, InvalidStream }!bool {
+        const ref = try self.core.streamRef(id);
+        const frames: u32 = if (fade_in == 0) 0 else try fadeFrames(fade_in);
+        return self.commands.push(.{ .stream_start = .{ .ref = ref, .frames = frames } });
+    }
+
+    /// Fades the stream out over `fade_out` seconds (at least 3 ms) and finishes it. A stream that is not audible
+    /// finishes at once. Its slot is reclaimed by `reclaimStreams` or the next `openStream`.
+    pub fn stopStream(self: *Mixer, id: StreamId, fade_out: f32) error{ UnknownStream, InvalidStream }!bool {
+        const ref = try self.core.streamRef(id);
+        return self.commands.push(.{ .stream_stop = .{ .ref = ref, .frames = try fadeFrames(fade_out) } });
+    }
+
+    /// Fades a playing stream out over 3 ms and holds it. Its decoder stands still; `resumeStream` fades it back in.
+    pub fn pauseStream(self: *Mixer, id: StreamId) error{UnknownStream}!bool {
+        return self.commands.push(.{ .stream_pause = try self.core.streamRef(id) });
+    }
+
+    pub fn resumeStream(self: *Mixer, id: StreamId) error{UnknownStream}!bool {
+        return self.commands.push(.{ .stream_resume = try self.core.streamRef(id) });
+    }
+
+    /// Ramps the stream's volume (clamped to [0, 1]) over 3 ms, or sets it at once before the stream plays. The request
+    /// is an atomic target rather than a command, so it never competes with other commands for ring space and
+    /// always returns true; only the latest value before a block counts.
+    pub fn setStreamVolume(self: *Mixer, id: StreamId, volume: f32) error{ UnknownStream, InvalidStream }!bool {
+        const target = try streamVolume(volume);
+        const ref = try self.core.streamRef(id);
+        self.core.streams[ref.slot].volume_request.store(@bitCast(target), .monotonic);
+        return true;
+    }
+
+    /// Fades `from` out and `to` in over `seconds` with a constant-power curve (the gains' squares sum to one), then
+    /// finishes `from`. `to` starts if it has not played; a paused `to` resumes. One command, so both change on the
+    /// same audio block. `from` and `to` must differ (`error.InvalidStream`).
+    pub fn crossfade(self: *Mixer, from: StreamId, to: StreamId, seconds: f32) error{ UnknownStream, InvalidStream }!bool {
+        if (from == to) return error.InvalidStream;
+        return self.commands.push(.{ .stream_crossfade = .{
+            .from = try self.core.streamRef(from),
+            .to = try self.core.streamRef(to),
+            .frames = try fadeFrames(seconds),
+        } });
+    }
+
+    /// Null once the id has been reclaimed.
+    pub fn streamStatus(self: *const Mixer, id: StreamId) ?StreamStatus {
+        const ref = self.core.streamRef(id) catch return null;
+        const s = &self.core.streams[ref.slot];
+        return .{ .state = s.state.load(.monotonic), .played_frames = s.played.load(.monotonic) };
+    }
+
+    /// Releases the memory of finished and stopped streams and returns how many; `openStream` does the same first.
+    pub fn reclaimStreams(self: *Mixer) usize {
+        return self.core.reclaimStreams(self.allocator);
+    }
+
+    fn fadeFrames(seconds: f32) error{InvalidStream}!u32 {
+        if (!std.math.isFinite(seconds) or seconds < 0) return error.InvalidStream;
+        const frames = @min(seconds, 3600) * sample_rate;
+        return @max(fade_frames, @as(u32, @intFromFloat(frames)));
+    }
+
     pub fn clipCount(self: *const Mixer) usize {
         return self.core.clip_count.load(.acquire);
     }
@@ -472,6 +960,21 @@ pub const Mixer = struct {
         }
 
         self.render(frames, stream, putFrames);
+    }
+
+    /// Mixes `output.len` frames on the calling thread, as the callback would. For tools and benchmarks: call it only
+    /// while the device is paused (the state after `init`, or after `pause`), because the callback is the mixer's
+    /// only other consumer.
+    pub fn renderOffline(self: *Mixer, output: []Frame) void {
+        const Sink = struct {
+            fn write(dest: *[]Frame, frames: []const Frame) bool {
+                @memcpy(dest.*[0..frames.len], frames);
+                dest.* = dest.*[frames.len..];
+                return true;
+            }
+        };
+        var rest = output;
+        self.render(output.len, &rest, Sink.write);
     }
 
     fn render(self: *Mixer, frames: usize, sink: anytype, comptime put: fn (@TypeOf(sink), []const Frame) bool) void {
@@ -949,4 +1452,805 @@ test "dummy SDL driver plays resampled PCM and allocates no memory during warm p
     try testing.expectEqual(@as(f32, 0), bus);
     // The first callback still plays the previously mixed voice's stop fade.
     try testing.expect(probe.audible.load(.acquire));
+}
+
+// Ogg decoding and streams ----------------------------------------------------------------------------------------
+
+const fixtures = @import("audio_fixtures");
+
+fn decodeAll(allocator: Allocator, bytes: []const u8) ![]Frame {
+    var opened = try ogg.openCapped(allocator, bytes);
+    defer opened.close(allocator);
+    const frames = try allocator.alloc(Frame, opened.decoder.frames);
+    errdefer allocator.free(frames);
+    var done: usize = 0;
+    while (done < frames.len) {
+        const got = opened.decoder.read(frames[done..@min(frames.len, done + 1000)]);
+        if (got == 0) return error.AudioOgg;
+        done += got;
+    }
+    return frames;
+}
+
+// Rewrites every page checksum after a test edited the bytes, so the edit reaches the decoder instead of the page check.
+fn fixChecksums(bytes: []u8) void {
+    var pos: usize = 0;
+    while (pos + 27 <= bytes.len and std.mem.eql(u8, bytes[pos..][0..4], "OggS")) {
+        const segments: usize = bytes[pos + 26];
+        if (pos + 27 + segments > bytes.len) return;
+        var page: usize = 27 + segments;
+        for (bytes[pos + 27 ..][0..segments]) |size| page += size;
+        if (pos + page > bytes.len) return;
+        std.mem.writeInt(u32, bytes[pos + 22 ..][0..4], ogg.pageCrc(bytes[pos..][0..page]), .little);
+        pos += page;
+    }
+}
+
+const ToneFit = struct { amplitude: f64, residual: f64 };
+
+// Least-squares fit of one sinusoid of known frequency to a channel over [from, to). The encoder delays the signal by
+// an unspecified amount, so the phase is fitted rather than assumed; the residual is the codec and resampler error.
+fn fitTone(frames: []const Frame, channel: usize, frequency: f64, rate: f64, from: usize, to: usize) ToneFit {
+    var ss: f64 = 0;
+    var cc: f64 = 0;
+    var sc: f64 = 0;
+    var ys: f64 = 0;
+    var yc: f64 = 0;
+    for (frames[from..to], from..) |frame, i| {
+        const angle = 2 * std.math.pi * frequency * @as(f64, @floatFromInt(i)) / rate;
+        const sin = @sin(angle);
+        const cos = @cos(angle);
+        ss += sin * sin;
+        cc += cos * cos;
+        sc += sin * cos;
+        ys += frame[channel] * sin;
+        yc += frame[channel] * cos;
+    }
+    const det = ss * cc - sc * sc;
+    const a = (ys * cc - yc * sc) / det;
+    const b = (yc * ss - ys * sc) / det;
+    var worst: f64 = 0;
+    for (frames[from..to], from..) |frame, i| {
+        const angle = 2 * std.math.pi * frequency * @as(f64, @floatFromInt(i)) / rate;
+        worst = @max(worst, @abs(frame[channel] - (a * @sin(angle) + b * @cos(angle))));
+    }
+    return .{ .amplitude = @sqrt(a * a + b * b), .residual = worst };
+}
+
+fn expectTone(frames: []const Frame, channel: usize, frequency: f64, rate: f64, tolerance: f64) !void {
+    const fit = fitTone(frames, channel, frequency, rate, 1000, frames.len - 1000);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5), fit.amplitude, 0.01);
+    try std.testing.expect(fit.residual < tolerance);
+}
+
+fn testCore(streams: usize) !Core {
+    return Core.init(std.testing.allocator, .{ .voices = 2, .clips = 1, .buses = 2, .streams = streams });
+}
+
+fn mixAll(core: *Core, output: []Frame) void {
+    var done: usize = 0;
+    var step: usize = 1000;
+    while (done < output.len) : (step = if (step == 1000) 777 else 1000) {
+        const n = @min(step, output.len - done);
+        core.mix(output[done..][0..n]);
+        done += n;
+    }
+}
+
+fn maxDiff(a: []const Frame, b: []const Frame) f32 {
+    var worst: f32 = 0;
+    for (a, b) |x, y| worst = @max(worst, @abs(x[0] - y[0]), @abs(x[1] - y[1]));
+    return worst;
+}
+
+fn startStream(core: *Core, id: StreamId) void {
+    const ref = core.streamRef(id) catch unreachable;
+    std.debug.assert(core.apply(.{ .stream_start = .{ .ref = ref, .frames = 0 } }, 0));
+}
+
+test "ogg decodes the fixtures to their tones" {
+    const allocator = std.testing.allocator;
+    const mono = try decodeAll(allocator, fixtures.mono48);
+    defer allocator.free(mono);
+    try std.testing.expectEqual(@as(usize, 24_000), mono.len);
+    for (mono) |frame| try std.testing.expectEqual(frame[0], frame[1]);
+    try expectTone(mono, 0, 440, 48_000, 0.02);
+
+    var opened = try ogg.openCapped(allocator, fixtures.stereo44);
+    defer opened.close(allocator);
+    try std.testing.expectEqual(@as(u32, 44_100), opened.decoder.rate);
+    try std.testing.expectEqual(@as(u8, 2), opened.decoder.channels);
+    try std.testing.expectEqual(@as(u32, 22_050), opened.decoder.frames);
+    var stereo: [22_050]Frame = undefined;
+    try std.testing.expectEqual(@as(usize, 22_050), opened.decoder.read(&stereo));
+    try std.testing.expectEqual(@as(usize, 0), opened.decoder.read(&stereo));
+    try expectTone(&stereo, 0, 440, 44_100, 0.02);
+    try expectTone(&stereo, 1, 660, 44_100, 0.02);
+}
+
+test "ogg arena sizing is exact enough to open and decode, and smaller arenas fail cleanly" {
+    const allocator = std.testing.allocator;
+    for ([_][]const u8{ fixtures.mono48, fixtures.stereo44 }) |bytes| {
+        var opened = try ogg.openSized(allocator, bytes);
+        defer opened.close(allocator);
+        try std.testing.expect(opened.arena.len < ogg.max_decoder_bytes / 2);
+        var buffer: [4096]Frame = undefined;
+        var total: usize = 0;
+        while (true) {
+            const got = opened.decoder.read(&buffer);
+            if (got == 0) break;
+            total += got;
+        }
+        try std.testing.expectEqual(@as(usize, opened.decoder.frames), total);
+
+        const small = try allocator.alignedAlloc(u8, .@"16", 1024);
+        defer allocator.free(small);
+        try std.testing.expectError(error.OggTooComplex, ogg.Decoder.open(small, bytes));
+    }
+}
+
+test "corrupt ogg input is an error or decodes, never undefined behaviour" {
+    const allocator = std.testing.allocator;
+    const good = fixtures.stereo44;
+    try std.testing.expectError(error.AudioOgg, ogg.openCapped(allocator, ""));
+    try std.testing.expectError(error.AudioOgg, ogg.openCapped(allocator, "OggS not really a stream at all......"));
+    try std.testing.expectError(error.AudioOgg, ogg.openCapped(allocator, &@as([100]u8, @splat(0xff))));
+    // Every proper prefix is a truncated file: the last page is missing or cut short.
+    var cut: usize = 0;
+    while (cut < good.len) : (cut += if (cut < 300) 1 else 37) {
+        try std.testing.expectError(error.AudioOgg, ogg.openCapped(allocator, good[0..cut]));
+    }
+    // Trailing bytes break the page tiling.
+    const padded = try allocator.alloc(u8, good.len + 1);
+    defer allocator.free(padded);
+    @memcpy(padded[0..good.len], good);
+    padded[good.len] = 0;
+    try std.testing.expectError(error.AudioOgg, ogg.openCapped(allocator, padded));
+
+    // Random single-byte corruption anywhere: each file either fails to open or decodes to finite, bounded samples.
+    const copy = try allocator.dupe(u8, good);
+    defer allocator.free(copy);
+    var state: u64 = 0x9e3779b97f4a7c15;
+    var rejected: usize = 0;
+    var decoded: usize = 0;
+    for (0..600) |_| {
+        @memcpy(copy, good);
+        for (0..1 + state % 3) |_| {
+            state = state *% 6364136223846793005 +% 1442695040888963407;
+            const at = (state >> 33) % copy.len;
+            state = state *% 6364136223846793005 +% 1442695040888963407;
+            copy[at] ^= @intCast(1 + (state >> 40) % 255);
+        }
+        // Half of the files keep stale checksums (rejected up front); the rest are repaired so the damage reaches stb_vorbis.
+        if (state & 1 != 0) fixChecksums(copy);
+        var opened = ogg.openSized(allocator, copy) catch {
+            rejected += 1;
+            continue;
+        };
+        defer opened.close(allocator);
+        var buffer: [2048]Frame = undefined;
+        while (true) {
+            const got = opened.decoder.read(&buffer);
+            if (got == 0) break;
+            for (buffer[0..got]) |frame| {
+                for (frame) |sample| try std.testing.expect(std.math.isFinite(sample) and @abs(sample) <= 1);
+            }
+        }
+        decoded += 1;
+    }
+    try std.testing.expect(rejected > 0 and decoded > 0);
+}
+
+// Offset of the first byte after the first `n` Ogg pages.
+fn afterPages(bytes: []const u8, n: usize) usize {
+    var pos: usize = 0;
+    for (0..n) |_| {
+        const segments: usize = bytes[pos + 26];
+        var page: usize = 27 + segments;
+        for (bytes[pos + 27 ..][0..segments]) |size| page += size;
+        pos += page;
+    }
+    return pos;
+}
+
+const Damaged = enum { rejected, probe_failed, played };
+
+// Damages the audio pages of `good` from `seed` (one to eight byte changes after the two header pages, with the
+// checksums repaired so the damage reaches the decoder), then does what a looping stream does with the file: opens it,
+// proves a random loop point, decodes through up to four loop wraps (each seeks from the end of the file) and finally
+// seeks from arbitrary states. Any outcome except a crash is acceptable, but samples must stay finite and bounded.
+fn exerciseDamaged(allocator: std.mem.Allocator, good: []const u8, seed: u64) !Damaged {
+    var prng = std.Random.DefaultPrng.init(seed);
+    const r = prng.random();
+    const bytes = try allocator.dupe(u8, good);
+    defer allocator.free(bytes);
+    const audio_from = afterPages(bytes, 2);
+    for (0..1 + r.uintLessThan(usize, 8)) |_| {
+        const at = audio_from + r.uintLessThan(usize, bytes.len - audio_from);
+        switch (r.uintLessThan(u8, 3)) {
+            0 => bytes[at] ^= @as(u8, 1) << r.int(u3),
+            1 => bytes[at] = r.int(u8),
+            else => bytes[at] = if (r.boolean()) 0 else 0xff,
+        }
+    }
+    fixChecksums(bytes);
+    var opened = ogg.openSized(allocator, bytes) catch return .rejected;
+    defer opened.close(allocator);
+    const d = &opened.decoder;
+    var buf: [4096]Frame = undefined;
+    const loop_start = if (r.boolean()) 0 else r.uintLessThan(u32, d.frames);
+    if (loop_start != 0) {
+        var probe: [1]Frame = undefined;
+        if (!d.rewind(loop_start) or d.read(&probe) != 1 or !d.seek(0)) return .probe_failed;
+    }
+    var wraps: usize = 0;
+    var after_seek = false;
+    while (wraps < 4) {
+        const got = d.read(buf[0 .. 1 + r.uintLessThan(usize, buf.len)]);
+        for (buf[0..got]) |frame| {
+            for (frame) |sample| try std.testing.expect(std.math.isFinite(sample) and @abs(sample) <= 1);
+        }
+        if (got != 0) {
+            after_seek = false;
+            continue;
+        }
+        if (after_seek or !d.rewind(loop_start)) break;
+        after_seek = true;
+        wraps += 1;
+    }
+    for (0..4) |_| {
+        if (r.boolean()) while (d.read(&buf) != 0) {};
+        if (!d.seek(r.uintLessThan(u32, d.frames))) continue;
+        _ = d.read(buf[0 .. 1 + r.uintLessThan(usize, buf.len)]);
+    }
+    return .played;
+}
+
+test "seeks in damaged multi-page files fail instead of aborting, as loop probes and wraps do" {
+    const allocator = std.testing.allocator;
+    // Seeds that aborted the process on the unpatched stb_vorbis, at the asserts in stb_vorbis_seek_frame64
+    // (current_loc_valid) and stb_vorbis_seek64 (channel_buffer_end, the last pinned seed); each damaged file passes the Ogg checks.
+    const pinned = [_]struct { file: []const u8, seed: u64 }{
+        .{ .file = fixtures.multipage44, .seed = 269 },
+        .{ .file = fixtures.multipage44, .seed = 846 },
+        .{ .file = fixtures.multipage44, .seed = 896 },
+        .{ .file = fixtures.multipage44, .seed = 2052 },
+        .{ .file = fixtures.multipage44, .seed = 3227 },
+        .{ .file = fixtures.multipage44, .seed = 4884 },
+        .{ .file = fixtures.stereo44, .seed = 102392 },
+    };
+    for (pinned) |case| _ = try exerciseDamaged(allocator, case.file, case.seed);
+
+    var counts = [_]usize{ 0, 0, 0 };
+    for (0..300) |seed| counts[@intFromEnum(try exerciseDamaged(allocator, fixtures.multipage44, seed))] += 1;
+    for (0..60) |seed| counts[@intFromEnum(try exerciseDamaged(allocator, fixtures.stereo44, seed))] += 1;
+    for (0..60) |seed| counts[@intFromEnum(try exerciseDamaged(allocator, fixtures.mono48, seed))] += 1;
+    for (counts) |count| try std.testing.expect(count > 0);
+}
+
+test "a loop wrap from the end of the file repeats the sequence the open probed" {
+    const allocator = std.testing.allocator;
+    const reference = try decodeAll(allocator, fixtures.multipage44);
+    defer allocator.free(reference);
+    var fresh = try ogg.openSized(allocator, fixtures.multipage44);
+    defer fresh.close(allocator);
+    var wrapped = try ogg.openSized(allocator, fixtures.multipage44);
+    defer wrapped.close(allocator);
+    var buf: [1500]Frame = undefined;
+    var probed: [1500]Frame = undefined;
+    for ([_]u32{ 0, 1, 700, 5000, 11_025, 22_049, 30_000, 44_099 }) |loop_start| {
+        // The open probe: seek on a fresh decoder, read, return to the start.
+        try std.testing.expect(fresh.decoder.rewind(loop_start));
+        const want = fresh.decoder.read(&probed);
+        try std.testing.expect(fresh.decoder.seek(0));
+        // The wrap: the decoder is at the end of the file, as when the callback loops.
+        while (wrapped.decoder.read(&buf) != 0) {}
+        try std.testing.expect(wrapped.decoder.rewind(loop_start));
+        const got = wrapped.decoder.read(&buf);
+        try std.testing.expectEqual(want, got);
+        try std.testing.expectEqualSlices(Frame, probed[0..want], buf[0..got]);
+        // And both agree with a plain decode, up to the rounding of the restored overlap.
+        try std.testing.expect(maxDiff(buf[0..got], reference[loop_start..][0..got]) < 1e-6);
+    }
+}
+
+test "a loop seek that fails on the audio thread ends the stream cleanly" {
+    const allocator = std.testing.allocator;
+    var core = try testCore(1);
+    defer core.deinit(allocator);
+    const bytes = try allocator.dupe(u8, fixtures.multipage44);
+    defer allocator.free(bytes);
+    const id = try core.openStream(allocator, bytes, .{ .loop = true, .loop_start = 20_000 });
+    // The bytes belong to the caller. After the open proved the loop point, give every audio page but the last a
+    // granule position of 1: decoding ignores it, but a seek trusts it to find the loop point, so the seek now fails.
+    var pos = afterPages(bytes, 2);
+    while (true) {
+        const segments: usize = bytes[pos + 26];
+        var page: usize = 27 + segments;
+        for (bytes[pos + 27 ..][0..segments]) |size| page += size;
+        if (pos + page >= bytes.len) break;
+        std.mem.writeInt(u64, bytes[pos + 6 ..][0..8], 1, .little);
+        pos += page;
+    }
+    startStream(&core, id);
+    const output = try allocator.alloc(Frame, 60_000);
+    defer allocator.free(output);
+    mixAll(&core, output);
+    // The file plays once (44,100 frames at 44.1 kHz, which is 48,000 output frames), the wrap fails, and the stream retires.
+    try std.testing.expectEqual(StreamPhase.retired, core.streams[0].phase.load(.monotonic));
+    try std.testing.expectEqual(StreamState.finished, core.streams[0].state.load(.monotonic));
+    const played = core.streams[0].played.load(.monotonic);
+    try std.testing.expect(played >= 47_900 and played <= 48_100);
+    for (output[played..]) |frame| try std.testing.expectEqual(Frame{ 0, 0 }, frame);
+}
+
+test "loadOgg decodes a clip and rejects an over-long, truncated or bad file" {
+    const allocator = std.testing.allocator;
+    var mixer: Mixer = .{
+        .allocator = allocator,
+        .core = try Core.init(allocator, .{ .voices = 1, .clips = 3 }),
+        .stream = undefined,
+    };
+    defer mixer.core.deinit(allocator);
+
+    const clip = try mixer.loadOgg(fixtures.stereo44, .{});
+    const frames = mixer.core.clips[@backingInt(clip)].frames;
+    try std.testing.expectEqual(@as(usize, 24_000), frames.len);
+    // SDL's band-limited resampler keeps both tones intact.
+    try expectTone(frames, 0, 440, 48_000, 0.02);
+    try expectTone(frames, 1, 660, 48_000, 0.02);
+    const mono = try mixer.loadOgg(fixtures.mono48, .{});
+    try std.testing.expect(maxDiff(mixer.core.clips[@backingInt(mono)].frames, try decodeAllLeak(fixtures.mono48)) < 1e-6);
+
+    try std.testing.expectError(error.AudioOgg, mixer.loadOgg(fixtures.mono48[0 .. fixtures.mono48.len - 1], .{}));
+    try std.testing.expectError(error.AudioOgg, mixer.loadOgg("RIFF....WAVE", .{}));
+    try std.testing.expectError(error.InvalidClip, mixer.loadOgg(fixtures.mono48, .{ .bus = 1 }));
+
+    // A last page that claims two minutes of audio is refused before any clip buffer is allocated.
+    const claim = try allocator.dupe(u8, fixtures.mono48);
+    defer allocator.free(claim);
+    const last = std.mem.lastIndexOf(u8, claim, "OggS").?;
+    std.mem.writeInt(i64, claim[last + 6 ..][0..8], 48_000 * 120, .little);
+    try std.testing.expectError(error.AudioOgg, mixer.loadOgg(claim, .{})); // the page checksum no longer matches
+    fixChecksums(claim);
+    var counting = std.testing.FailingAllocator.init(allocator, .{});
+    mixer.allocator = counting.allocator();
+    try std.testing.expectError(error.OggTooLong, mixer.loadOgg(claim, .{}));
+    try std.testing.expectEqual(@as(usize, 1), counting.allocations); // the capped decoder arena only
+    mixer.allocator = allocator;
+    _ = try mixer.loadOgg(fixtures.mono48, .{});
+    try std.testing.expectError(error.ClipCapacity, mixer.loadOgg(fixtures.mono48, .{}));
+}
+
+var leaked_reference: ?[]Frame = null;
+
+// The mono reference stays allocated to the end of the test run, which the leak checker would flag, so it lives in
+// a page allocator the checker does not watch.
+fn decodeAllLeak(bytes: []const u8) ![]Frame {
+    if (leaked_reference) |reference| return reference;
+    leaked_reference = try decodeAll(std.heap.page_allocator, bytes);
+    return leaked_reference.?;
+}
+
+test "stream at 48 kHz reproduces the decoder exactly across odd chunk sizes and ends cleanly" {
+    const allocator = std.testing.allocator;
+    const reference = try decodeAll(allocator, fixtures.mono48);
+    defer allocator.free(reference);
+    var core = try testCore(1);
+    defer core.deinit(allocator);
+    const id = try core.openStream(allocator, fixtures.mono48, .{});
+    try std.testing.expectEqual(StreamState.ready, core.streams[0].state.load(.monotonic));
+
+    var output: [24_000 + 3000]Frame = undefined;
+    mixAll(&core, output[0..3000]); // a stream that has not started is silent
+    for (output[0..3000]) |frame| try std.testing.expectEqual(Frame{ 0, 0 }, frame);
+    startStream(&core, id);
+    mixAll(&core, &output);
+    try std.testing.expectEqualSlices(Frame, reference, output[0..24_000]);
+    for (output[24_000..]) |frame| try std.testing.expectEqual(Frame{ 0, 0 }, frame);
+    try std.testing.expectEqual(StreamPhase.retired, core.streams[0].phase.load(.monotonic));
+    try std.testing.expectEqual(StreamState.finished, core.streams[0].state.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 24_000), core.streams[0].played.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 1), core.reclaimStreams(allocator));
+    try std.testing.expectError(error.UnknownStream, core.streamRef(id));
+}
+
+test "stream resamples 44.1 kHz to 48 kHz within the codec's tolerance" {
+    const allocator = std.testing.allocator;
+    var core = try testCore(1);
+    defer core.deinit(allocator);
+    const id = try core.openStream(allocator, fixtures.stereo44, .{});
+    startStream(&core, id);
+    var output: [24_500]Frame = undefined;
+    mixAll(&core, &output);
+    const played = core.streams[0].played.load(.monotonic);
+    try std.testing.expect(played >= 23_999 and played <= 24_001);
+    try expectTone(output[0..24_000], 0, 440, 48_000, 0.02);
+    try expectTone(output[0..24_000], 1, 660, 48_000, 0.02);
+}
+
+test "stream loops seamlessly from its start and from a loop point" {
+    const allocator = std.testing.allocator;
+    const reference = try decodeAll(allocator, fixtures.mono48);
+    defer allocator.free(reference);
+    const total = reference.len;
+    for ([_]u32{ 0, 5000, 23_999 }) |loop_start| {
+        var core = try testCore(1);
+        defer core.deinit(allocator);
+        const id = try core.openStream(allocator, fixtures.mono48, .{ .loop = true, .loop_start = loop_start });
+        startStream(&core, id);
+        const output = try allocator.alloc(Frame, total * 3 + 100);
+        defer allocator.free(output);
+        mixAll(&core, output);
+        try std.testing.expectEqual(StreamPhase.open, core.streams[0].phase.load(.monotonic));
+        const span = total - loop_start;
+        for (output, 0..) |frame, k| {
+            const source = if (k < total) k else loop_start + (k - total) % span;
+            // A seek restores the overlap by decoding earlier packets again, so the result may differ by rounding only.
+            try std.testing.expect(@abs(frame[0] - reference[source][0]) < 1e-6);
+        }
+    }
+
+    // At 44.1 kHz the seam is interpolated; no step across it exceeds the largest step elsewhere.
+    var core = try testCore(1);
+    defer core.deinit(allocator);
+    const id = try core.openStream(allocator, fixtures.stereo44, .{ .loop = true });
+    startStream(&core, id);
+    const output = try allocator.alloc(Frame, 24_000 * 3);
+    defer allocator.free(output);
+    mixAll(&core, output);
+    var inside: f32 = 0;
+    var seam: f32 = 0;
+    for (output[1..], 1..) |frame, k| {
+        const step = @max(@abs(frame[0] - output[k - 1][0]), @abs(frame[1] - output[k - 1][1]));
+        if (@abs(@as(i64, @intCast(k)) - 24_000) <= 2 or @abs(@as(i64, @intCast(k)) - 48_000) <= 2) {
+            seam = @max(seam, step);
+        } else if (k > 200) {
+            inside = @max(inside, step);
+        }
+    }
+    try std.testing.expect(seam <= inside * 1.05);
+}
+
+test "stream loop points are validated at open and slots are bounded" {
+    const allocator = std.testing.allocator;
+    var core = try testCore(2);
+    defer core.deinit(allocator);
+    try std.testing.expectError(error.InvalidStream, core.openStream(allocator, fixtures.mono48, .{ .loop_start = 24_000 }));
+    try std.testing.expectError(error.InvalidStream, core.openStream(allocator, fixtures.mono48, .{ .bus = 2 }));
+    try std.testing.expectError(error.AudioOgg, core.openStream(allocator, fixtures.mono48[0..2000], .{}));
+    const first = try core.openStream(allocator, fixtures.mono48, .{ .copy = true });
+    const second = try core.openStream(allocator, fixtures.stereo44, .{});
+    try std.testing.expectError(error.StreamCapacity, core.openStream(allocator, fixtures.mono48, .{}));
+    try std.testing.expect(first != second);
+
+    // Stopping an idle stream finishes it at once; its id then goes stale and the slot is reused.
+    const ref = try core.streamRef(first);
+    _ = core.apply(.{ .stream_stop = .{ .ref = ref, .frames = fade_frames } }, 0);
+    try std.testing.expectEqual(StreamPhase.retired, core.streams[0].phase.load(.monotonic));
+    const third = try core.openStream(allocator, fixtures.mono48, .{});
+    try std.testing.expectEqual(@as(u32, 0), (try core.streamRef(third)).slot);
+    try std.testing.expectError(error.UnknownStream, core.streamRef(first));
+    // `ref` still carries the first open's generation, so a command with it does not touch the reused slot.
+    _ = core.apply(.{ .stream_start = .{ .ref = ref, .frames = 0 } }, 0);
+    try std.testing.expectEqual(StreamState.ready, core.streams[0].state.load(.monotonic));
+}
+
+test "stream calls reject bad numbers and a self crossfade with InvalidStream" {
+    const allocator = std.testing.allocator;
+    var mixer: Mixer = .{
+        .allocator = allocator,
+        .core = try Core.init(allocator, .{ .voices = 1, .clips = 1, .streams = 2 }),
+        .stream = undefined,
+    };
+    defer mixer.core.deinit(allocator);
+    const nan = std.math.nan(f32);
+    const a = try mixer.openStream(fixtures.mono48, .{});
+    const b = try mixer.openStream(fixtures.mono48, .{});
+    try std.testing.expectError(error.InvalidStream, mixer.openStream(fixtures.mono48, .{ .volume = nan }));
+    try std.testing.expectError(error.InvalidStream, mixer.setStreamVolume(a, nan));
+    try std.testing.expectError(error.InvalidStream, mixer.playStream(a, nan));
+    try std.testing.expectError(error.InvalidStream, mixer.stopStream(a, -1));
+    try std.testing.expectError(error.InvalidStream, mixer.crossfade(a, b, std.math.inf(f32)));
+    try std.testing.expectError(error.InvalidStream, mixer.crossfade(a, a, 1));
+    try std.testing.expect(try mixer.crossfade(a, b, 1));
+}
+
+test "stream volume changes take no command slots, so they cannot crowd out a stop" {
+    const allocator = std.testing.allocator;
+    var mixer: Mixer = .{
+        .allocator = allocator,
+        .core = try Core.init(allocator, .{ .voices = 1, .clips = 1, .streams = 1 }),
+        .stream = undefined,
+    };
+    defer mixer.core.deinit(allocator);
+    const id = try mixer.openStream(fixtures.mono48, .{});
+    // One request per frame for far more frames than the ring holds, with no callback draining it.
+    for (0..4 * command_capacity) |i| try std.testing.expect(try mixer.setStreamVolume(id, @floatFromInt(i % 2)));
+    try std.testing.expectEqual(@as(usize, 0), mixer.droppedCommands());
+    try std.testing.expect(try mixer.stopStream(id, 0.1));
+    // The latest request wins and ramps in on the next block, as a command would.
+    try std.testing.expect(try mixer.setStreamVolume(id, 0.25));
+    startStream(&mixer.core, id);
+    var block: [fade_frames * 2]Frame = undefined;
+    mixAll(&mixer.core, &block);
+    try std.testing.expectEqual(@as(f32, 0.25), mixer.core.streams[0].volume.target);
+}
+
+test "the page checksum matches the generic CRC with the Ogg parameters" {
+    const Generic = std.hash.crc.Generic(u32, .{
+        .polynomial = 0x04c11db7,
+        .initial = 0,
+        .reflect_input = false,
+        .reflect_output = false,
+        .xor_output = 0,
+    });
+    for ([_][]const u8{ fixtures.mono48, fixtures.stereo44, fixtures.multipage44 }) |bytes| {
+        var pos: usize = 0;
+        while (pos < bytes.len) {
+            const segments: usize = bytes[pos + 26];
+            var page: usize = 27 + segments;
+            for (bytes[pos + 27 ..][0..segments]) |size| page += size;
+            var copy: [65_307]u8 = undefined;
+            @memcpy(copy[0..page], bytes[pos..][0..page]);
+            @memset(copy[22..26], 0);
+            try std.testing.expectEqual(Generic.hash(copy[0..page]), ogg.pageCrc(bytes[pos..][0..page]));
+            try std.testing.expectEqual(std.mem.readInt(u32, bytes[pos + 22 ..][0..4], .little), ogg.pageCrc(bytes[pos..][0..page]));
+            pos += page;
+        }
+    }
+}
+
+test "stream volume, bus and master gains scale the output" {
+    const allocator = std.testing.allocator;
+    const reference = try decodeAll(allocator, fixtures.mono48);
+    defer allocator.free(reference);
+    var core = try testCore(1);
+    defer core.deinit(allocator);
+    const id = try core.openStream(allocator, fixtures.mono48, .{ .volume = 0.5, .bus = 1 });
+    core.buses[1].ramp = Gain.init(0.5);
+    core.master.ramp = Gain.init(0.5);
+    startStream(&core, id);
+    var output: [2000]Frame = undefined;
+    mixAll(&core, &output);
+    for (output, reference[0..2000]) |frame, expected| {
+        try std.testing.expectApproxEqAbs(expected[0] * 0.125, frame[0], 1e-6);
+    }
+    // A later volume change ramps linearly over 3 ms.
+    core.streams[(try core.streamRef(id)).slot].volume_request.store(@bitCast(@as(f32, 1)), .monotonic);
+    var next: [fade_frames * 2]Frame = undefined;
+    mixAll(&core, &next);
+    for (next, reference[2000..][0..next.len], 0..) |frame, expected, i| {
+        const volume = 0.5 + 0.5 * @min(@as(f32, @floatFromInt(i)) / fade_frames, 1);
+        try std.testing.expectApproxEqAbs(expected[0] * volume * 0.25, frame[0], 1e-6);
+    }
+}
+
+test "a volume set just before the start is the level of the first frame" {
+    const allocator = std.testing.allocator;
+    const reference = try decodeAll(allocator, fixtures.mono48);
+    defer allocator.free(reference);
+    var core = try testCore(1);
+    defer core.deinit(allocator);
+    const id = try core.openStream(allocator, fixtures.mono48, .{});
+    // As when the game opens, sets the volume and starts within one frame, before the callback runs.
+    core.streams[(try core.streamRef(id)).slot].volume_request.store(@bitCast(@as(f32, 0.2)), .monotonic);
+    startStream(&core, id);
+    var output: [fade_frames * 2]Frame = undefined;
+    mixAll(&core, &output);
+    for (output, reference[0..output.len]) |frame, expected| {
+        try std.testing.expectApproxEqAbs(expected[0] * 0.2, frame[0], 1e-6);
+    }
+}
+
+test "pause freezes the decoder, resume continues and stop fades out then finishes" {
+    const allocator = std.testing.allocator;
+    const reference = try decodeAll(allocator, fixtures.mono48);
+    defer allocator.free(reference);
+    var core = try testCore(1);
+    defer core.deinit(allocator);
+    const id = try core.openStream(allocator, fixtures.mono48, .{});
+    const ref = try core.streamRef(id);
+    startStream(&core, id);
+    var head: [500]Frame = undefined;
+    mixAll(&core, &head);
+    try std.testing.expectEqualSlices(Frame, reference[0..500], &head);
+
+    _ = core.apply(.{ .stream_pause = ref }, 0);
+    var paused: [fade_frames + 300]Frame = undefined;
+    mixAll(&core, &paused);
+    // A 3 ms linear fade, then silence and no decoding.
+    for (paused[0..fade_frames], 0..) |frame, i| {
+        const gain = 1 - @as(f32, @floatFromInt(i)) / fade_frames;
+        try std.testing.expectApproxEqAbs(reference[500 + i][0] * gain, frame[0], 1e-6);
+    }
+    for (paused[fade_frames..]) |frame| try std.testing.expectEqual(Frame{ 0, 0 }, frame);
+    try std.testing.expectEqual(StreamState.paused, core.streams[0].state.load(.monotonic));
+    const frozen = core.streams[0].played.load(.monotonic);
+    var idle: [1000]Frame = undefined;
+    mixAll(&core, &idle);
+    try std.testing.expectEqual(frozen, core.streams[0].played.load(.monotonic));
+
+    _ = core.apply(.{ .stream_resume = ref }, 0);
+    var resumed: [fade_frames + 100]Frame = undefined;
+    mixAll(&core, &resumed);
+    const resume_at: usize = @intCast(frozen);
+    for (resumed, 0..) |frame, i| {
+        const gain = @min(@as(f32, @floatFromInt(i)) / fade_frames, 1);
+        try std.testing.expectApproxEqAbs(reference[resume_at + i][0] * gain, frame[0], 1e-6);
+    }
+
+    _ = core.apply(.{ .stream_stop = .{ .ref = ref, .frames = 2400 } }, 0);
+    var tail: [2500]Frame = undefined;
+    mixAll(&core, &tail);
+    const stop_at = resume_at + resumed.len;
+    for (tail[0..2400], 0..) |frame, i| {
+        const gain = 1 - @as(f32, @floatFromInt(i)) / 2400;
+        try std.testing.expectApproxEqAbs(reference[stop_at + i][0] * gain, frame[0], 1e-6);
+    }
+    for (tail[2400..]) |frame| try std.testing.expectEqual(Frame{ 0, 0 }, frame);
+    try std.testing.expectEqual(StreamPhase.retired, core.streams[0].phase.load(.monotonic));
+}
+
+test "crossfade gain curve keeps constant power and hands over to the new stream" {
+    // The curve itself: gains from the same fade start sum to unit power at every frame.
+    var out: Fade = .{};
+    var in: Fade = .{ .from = 0, .to = 0 };
+    out.start(0, 4800, .fall);
+    in.start(1, 4800, .rise);
+    for (0..4801) |i| {
+        const power = out.at(i) * out.at(i) + in.at(i) * in.at(i);
+        try std.testing.expectApproxEqAbs(@as(f32, 1), power, 1e-5);
+    }
+    try std.testing.expectEqual(@as(f32, 1), out.at(0));
+    try std.testing.expectEqual(@as(f32, 0), in.at(0));
+    try std.testing.expectEqual(@as(f32, 0), out.at(4800));
+    try std.testing.expectEqual(@as(f32, 1), in.at(4800));
+
+    // Two streams of the same file, the second starting at the crossfade, sum as reference[k] and reference[k - k0].
+    const allocator = std.testing.allocator;
+    const reference = try decodeAll(allocator, fixtures.mono48);
+    defer allocator.free(reference);
+    var core = try testCore(2);
+    defer core.deinit(allocator);
+    const a = try core.openStream(allocator, fixtures.mono48, .{});
+    const b = try core.openStream(allocator, fixtures.mono48, .{});
+    startStream(&core, a);
+    var lead: [3000]Frame = undefined;
+    mixAll(&core, &lead);
+    const length = 4800;
+    _ = core.apply(.{ .stream_crossfade = .{ .from = try core.streamRef(a), .to = try core.streamRef(b), .frames = length } }, 0);
+    var mixed: [length + 1000]Frame = undefined;
+    mixAll(&core, &mixed);
+    for (mixed[0..length], 0..) |frame, i| {
+        const t = @as(f32, @floatFromInt(i)) / length;
+        const expected = reference[3000 + i][0] * @sqrt(1 - t) + reference[i][0] * @sqrt(t);
+        try std.testing.expectApproxEqAbs(expected, frame[0], 2e-6);
+    }
+    for (mixed[length..], 0..) |frame, i| try std.testing.expectEqual(reference[length + i][0], frame[0]);
+    try std.testing.expectEqual(StreamPhase.retired, core.streams[0].phase.load(.monotonic));
+    try std.testing.expectEqual(StreamPhase.open, core.streams[1].phase.load(.monotonic));
+    try std.testing.expectEqual(StreamState.playing, core.streams[1].state.load(.monotonic));
+}
+
+test "dummy SDL driver plays looping, resampled, crossfading streams and allocates nothing on the callback path" {
+    const testing = std.testing;
+    const mem = SdlAllocations;
+    sdl.SDL_GetMemoryFunctions(&mem.original_malloc, &mem.original_calloc, &mem.original_realloc, &mem.original_free);
+    try testing.expect(sdl.SDL_SetMemoryFunctions(mem.malloc, mem.calloc, mem.realloc, mem.original_free));
+    defer _ = sdl.SDL_SetMemoryFunctions(mem.original_malloc, mem.original_calloc, mem.original_realloc, mem.original_free);
+    sdl.SDL_SetMainReady();
+    try testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_AUDIO_DRIVER, "dummy", sdl.SDL_HINT_OVERRIDE));
+    defer sdl.SDL_Quit();
+    try testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "1024", sdl.SDL_HINT_OVERRIDE));
+
+    var counting = testing.FailingAllocator.init(testing.allocator, .{});
+    var probe: AudioProbe = .{};
+    const mixer = try Mixer.init(counting.allocator(), .{ .voices = 2, .clips = 1, .buses = 2, .streams = 3 });
+    defer mixer.deinit();
+    try testing.expect(sdl.SDL_SetAudioPostmixCallback(sdl.SDL_GetAudioStreamDevice(mixer.stream), AudioProbe.postmix, &probe));
+
+    const music = try mixer.openStream(fixtures.stereo44, .{ .loop = true, .loop_start = 4000 });
+    const next = try mixer.openStream(fixtures.mono48, .{ .loop = true, .bus = 1 });
+    const spare = try mixer.openStream(fixtures.stereo44, .{ .copy = true });
+    try testing.expectEqual(StreamState.ready, mixer.streamStatus(music).?.state);
+    try testing.expect(try mixer.playStream(music, 0));
+    try mixer.@"resume"();
+    try probe.wait(6);
+    try testing.expect(probe.audible.load(.acquire));
+    try testing.expectEqual(StreamState.playing, mixer.streamStatus(music).?.state);
+
+    // From here on the audio thread runs loop seeks, a crossfade, pause, resume, volume changes and a stop.
+    const zig_allocs = counting.allocations;
+    const sdl_allocs = mem.count.load(.monotonic);
+    const before = mixer.streamStatus(music).?.played_frames;
+    try probe.wait(2);
+    try testing.expect(try mixer.crossfade(music, next, 0.03));
+    try probe.wait(8);
+    try testing.expect(try mixer.pauseStream(next));
+    try probe.wait(2);
+    try testing.expect(try mixer.resumeStream(next));
+    try testing.expect(try mixer.setStreamVolume(next, 0.5));
+    try testing.expect(try mixer.stopStream(spare, 0));
+    try probe.wait(3);
+    try testing.expectEqual(zig_allocs, counting.allocations);
+    try testing.expectEqual(sdl_allocs, mem.count.load(.monotonic));
+    try testing.expectEqual(@as(usize, 0), mixer.failedWrites());
+    try testing.expect(mixer.streamStatus(next).?.played_frames > 4096);
+    try testing.expect(mixer.streamStatus(music).?.played_frames > before);
+    try testing.expectEqual(StreamState.finished, mixer.streamStatus(music).?.state);
+    try testing.expectEqual(StreamState.finished, mixer.streamStatus(spare).?.state);
+    try testing.expectEqual(StreamState.playing, mixer.streamStatus(next).?.state);
+
+    try testing.expectEqual(@as(usize, 2), mixer.reclaimStreams());
+    try testing.expectEqual(@as(?StreamStatus, null), mixer.streamStatus(music));
+    try testing.expectEqual(@as(usize, 0), mixer.droppedCommands());
+}
+
+test "threaded callback runs streams while the producer opens, crossfades, stops and reclaims them" {
+    const Consumer = struct {
+        mixer: *Mixer,
+        done: std.atomic.Value(bool) = .init(false),
+        peak: f32 = 0,
+        bad: bool = false,
+
+        fn write(self: *@This(), frames: []const Frame) bool {
+            for (frames) |frame| {
+                for (frame) |sample| {
+                    if (!std.math.isFinite(sample) or @abs(sample) > 1) self.bad = true;
+                    self.peak = @max(self.peak, @abs(sample));
+                }
+            }
+            return true;
+        }
+
+        fn consume(self: *@This()) void {
+            while (!self.done.load(.acquire)) self.mixer.render(300, self, write);
+            self.mixer.render(chunk_frames * 3, self, write);
+        }
+    };
+
+    var counting = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const allocator = counting.allocator();
+    var mixer: Mixer = .{
+        .allocator = allocator,
+        .core = try Core.init(allocator, .{ .voices = 2, .clips = 1, .buses = 2, .streams = 3 }),
+        .stream = undefined,
+    };
+    defer mixer.core.deinit(allocator);
+    var consumer: Consumer = .{ .mixer = &mixer };
+    const thread = try std.Thread.spawn(.{}, Consumer.consume, .{&consumer});
+    var opened: usize = 0;
+    {
+        defer thread.join();
+        defer consumer.done.store(true, .release);
+        for (0..120) |round| {
+            _ = mixer.reclaimStreams();
+            const a = mixer.openStream(fixtures.mono48, .{ .loop = true, .volume = 0.8 }) catch |err| switch (err) {
+                error.StreamCapacity => continue,
+                else => return err,
+            };
+            const b = mixer.openStream(fixtures.stereo44, .{ .loop = true, .loop_start = 3000, .bus = 1, .copy = round % 2 == 0 }) catch |err| switch (err) {
+                error.StreamCapacity => {
+                    _ = try mixer.stopStream(a, 0);
+                    continue;
+                },
+                else => return err,
+            };
+            opened += 2;
+            _ = try mixer.playStream(a, 0.002);
+            _ = try mixer.setStreamVolume(a, 0.5);
+            _ = try mixer.setBusDb(1, if (round % 2 == 0) -6 else 0);
+            std.Thread.yield() catch {};
+            _ = try mixer.crossfade(a, b, 0.004);
+            _ = try mixer.pauseStream(b);
+            _ = try mixer.resumeStream(b);
+            std.Thread.yield() catch {};
+            _ = try mixer.stopStream(b, 0.002);
+            _ = try mixer.stopStream(a, 0); // finished by the crossfade or by this stop; the id may be stale
+        }
+    }
+    try std.testing.expect(!consumer.bad);
+    try std.testing.expect(opened > 20);
+    try std.testing.expect(consumer.peak > 0);
 }

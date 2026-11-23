@@ -1,0 +1,7 @@
+[
+  { "id": "M01001", "hp": 120.5, "faction": "cats", "role": "melee",
+    "skills": [ { "name": "Slash", "power": 9 }, { "name": "Guard" } ] },
+  { "id": "M01002", "hp": 80, "level": 3, "faction": "cats", "role": "ranged", "leader": "M01001",
+    "skills": [ { "name": "Slash", "power": 4 } ] },
+  { "id": "D02001", "hp": 200, "flying": true, "faction": "dogs", "role": "support" }
+]

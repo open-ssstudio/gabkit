@@ -1,0 +1,253 @@
+//! Import settings: one struct per asset kind, read from `<file>.import.zon` sidecars and `folder.import.zon`
+//! defaults. Every field has a default; unknown fields and unknown kinds are errors (std.zon rejects them).
+//!
+//! Layering, weakest first: the struct defaults, `folder.import.zon` from the asset root down to the asset's folder
+//! (a nearer folder overrides a farther one field by field), then the asset's own sidecar. A layer sets only the fields
+//! it names; `Partial(T)` (every field optional) is how a layer says which those are.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+pub const AssetKind = enum { texture, sprite_set, audio, font, particles, config_table, config_constants, loc, ui, raw };
+
+pub const Astc = enum { none, @"4x4", @"5x5", @"6x6", @"8x8" };
+
+pub const Texture = struct {
+    /// Sampling filter the host should use; carried in the texture header.
+    filter: enum { linear, nearest } = .linear,
+    /// Ask the drawer for a mip chain at load (not combinable with `astc`).
+    mips: bool = false,
+    /// Bake premultiplied alpha (PNG only).
+    premultiply: bool = false,
+    /// Bake GPU-compressed ASTC instead of PNG (PNG sources only).
+    astc: Astc = .none,
+    /// Downscale so the longer side is at most this many pixels; 0 keeps the size.
+    max_size: u16 = 0,
+};
+
+pub const SpriteSet = struct {
+    format: enum { png, caelus, aseprite } = .png,
+    /// Animation manifest inside the folder; empty uses sprite-bake's default (`sprites.anim.zon`).
+    manifest: []const u8 = "",
+    descriptor: []const u8 = "sheet.json",
+    image: []const u8 = "",
+    page_size: u16 = 2048,
+    padding: u16 = 1,
+    premultiply: bool = true,
+    /// Fraction of source size: a decimal `"0.5"` or an exact `"1/2"`; empty uses the manifest or 1.
+    scale: []const u8 = "",
+    /// Pack ASTC pages instead of PNG pages.
+    astc: Astc = .none,
+    /// With `astc`, also pack the PNG pages for devices without ASTC.
+    png_fallback: bool = false,
+};
+
+pub const Audio = struct {
+    /// Stream from the pack at play time instead of decoding at load. Carried as the stream flag for the audio mixer.
+    stream: bool = false,
+};
+
+pub const Font = struct {};
+pub const Particles = struct {};
+pub const Raw = struct {};
+
+pub const ConfigTable = struct {
+    /// The schema the table bakes against: a name registered with the baker's driver (required).
+    table: []const u8 = "",
+    index: enum { auto, sequential, ranges, sorted } = .auto,
+    /// Asset names (stems) of the tables this one's row references point into.
+    deps: []const []const u8 = &.{},
+    /// When non-empty, also generate a key enum of this name (string-keyed tables only).
+    keys: []const u8 = "",
+};
+
+pub const ConfigConstants = struct {
+    /// f32 accessors instead of f64.
+    f32: bool = false,
+};
+
+pub const Loc = struct {
+    fallback: enum { source, key } = .source,
+    missing: enum { warn, err } = .warn,
+    pseudo: bool = false,
+    length: bool = false,
+};
+
+pub const Ui = struct {
+    /// Font map (`fonts.zon`) relative to the `.ui` folder; empty uses `fonts.zon` there when it exists.
+    fonts: []const u8 = "",
+    /// Palette JSON relative to the `.ui` folder.
+    palette: []const u8 = "",
+    rich_names: []const u8 = "",
+    verify: bool = true,
+};
+
+pub fn Of(comptime kind: AssetKind) type {
+    return switch (kind) {
+        .texture => Texture,
+        .sprite_set => SpriteSet,
+        .audio => Audio,
+        .font => Font,
+        .particles => Particles,
+        .config_table => ConfigTable,
+        .config_constants => ConfigConstants,
+        .loc => Loc,
+        .ui => Ui,
+        .raw => Raw,
+    };
+}
+
+/// Fields every asset's sidecar accepts besides its kind's own.
+pub const Common = struct {
+    /// The pack the asset goes into; empty uses the folder default or `main`.
+    pack: []const u8 = "",
+    /// Overrides the generated name (default: the file or folder name without its kind suffix).
+    name: []const u8 = "",
+    /// Forces the kind. Needed only for a file whose extension names none (`raw`).
+    kind: enum { auto, texture, sprite_set, audio, font, particles, config_table, config_constants, loc, ui, raw } = .auto,
+};
+
+/// `S` with every field optional and null by default: a layer that sets only some fields.
+pub fn Partial(comptime S: type) type {
+    const info = @typeInfo(S).@"struct";
+    var names: [info.field_names.len][]const u8 = undefined;
+    var types: [info.field_names.len]type = undefined;
+    var attrs: [info.field_names.len]std.lang.Type.Struct.FieldAttributes = undefined;
+    for (info.field_names, info.field_types, 0..) |n, T, i| {
+        names[i] = n;
+        types[i] = ?T;
+        const none: ?T = null;
+        attrs[i] = .{ .default_value_ptr = &none };
+    }
+    return @Struct(.auto, null, &names, &types, &attrs);
+}
+
+/// The fields of `A` then of `B` (no duplicates), as one struct with the same defaults.
+pub fn Concat(comptime A: type, comptime B: type) type {
+    const ia = @typeInfo(A).@"struct";
+    const ib = @typeInfo(B).@"struct";
+    const n = ia.field_names.len + ib.field_names.len;
+    var names: [n][]const u8 = undefined;
+    var types: [n]type = undefined;
+    var attrs: [n]std.lang.Type.Struct.FieldAttributes = undefined;
+    var i: usize = 0;
+    inline for (.{ ia, ib }, .{ A, B }) |info, S| {
+        for (info.field_names, info.field_types, 0..) |name, T, k| {
+            names[i] = name;
+            types[i] = T;
+            attrs[i] = .{ .default_value_ptr = info.field_attrs[k].default_value_ptr };
+            _ = S;
+            i += 1;
+        }
+    }
+    return @Struct(.auto, null, &names, &types, &attrs);
+}
+
+pub fn Sidecar(comptime kind: AssetKind) type {
+    return Partial(Concat(Common, Of(kind)));
+}
+
+/// The sidecar fields that are not the kind's own (`pack`, `name`, `kind`), for the kind probe.
+pub const CommonProbe = Partial(Common);
+
+pub const Defaults = struct {
+    /// Default pack for assets in this folder and below.
+    pack: ?[]const u8 = null,
+    /// File suffixes the scan skips here and below (`".psd"`, `"notes.txt"`); no leading dot is added.
+    ignore: []const []const u8 = &.{},
+    texture: Partial(Texture) = .{},
+    sprite_set: Partial(SpriteSet) = .{},
+    audio: Partial(Audio) = .{},
+    font: Partial(Font) = .{},
+    particles: Partial(Particles) = .{},
+    config_table: Partial(ConfigTable) = .{},
+    config_constants: Partial(ConfigConstants) = .{},
+    loc: Partial(Loc) = .{},
+    ui: Partial(Ui) = .{},
+    raw: Partial(Raw) = .{},
+};
+
+/// The running layers of folder defaults on the way down the tree.
+pub const Layers = struct {
+    pack: []const u8 = "",
+    ignore: []const []const u8 = &.{},
+    texture: Partial(Texture) = .{},
+    sprite_set: Partial(SpriteSet) = .{},
+    audio: Partial(Audio) = .{},
+    font: Partial(Font) = .{},
+    particles: Partial(Particles) = .{},
+    config_table: Partial(ConfigTable) = .{},
+    config_constants: Partial(ConfigConstants) = .{},
+    loc: Partial(Loc) = .{},
+    ui: Partial(Ui) = .{},
+    raw: Partial(Raw) = .{},
+
+    pub fn apply(l: Layers, a: Allocator, d: Defaults) Allocator.Error!Layers {
+        var out = l;
+        if (d.pack) |p| out.pack = p;
+        if (d.ignore.len != 0) {
+            const joined = try a.alloc([]const u8, l.ignore.len + d.ignore.len);
+            @memcpy(joined[0..l.ignore.len], l.ignore);
+            @memcpy(joined[l.ignore.len..], d.ignore);
+            out.ignore = joined;
+        }
+        inline for (@typeInfo(AssetKind).@"enum".field_names) |name| overlay(&@field(out, name), @field(d, name));
+        return out;
+    }
+};
+
+pub fn overlay(base: anytype, top: @typeInfo(@TypeOf(base)).pointer.child) void {
+    inline for (@typeInfo(@TypeOf(top)).@"struct".field_names) |f| {
+        if (@field(top, f)) |v| @field(base, f) = v;
+    }
+}
+
+/// Fills the unset fields of a layered `Partial(K)` with the defaults of `K`.
+pub fn finish(comptime K: type, p: Partial(K)) K {
+    var out: K = .{};
+    inline for (@typeInfo(K).@"struct".field_names) |f| {
+        if (@field(p, f)) |v| @field(out, f) = v;
+    }
+    return out;
+}
+
+/// Effective settings of one asset: its kind's struct with every layer applied.
+pub const Effective = union(AssetKind) {
+    texture: Texture,
+    sprite_set: SpriteSet,
+    audio: Audio,
+    font: Font,
+    particles: Particles,
+    config_table: ConfigTable,
+    config_constants: ConfigConstants,
+    loc: Loc,
+    ui: Ui,
+    raw: Raw,
+
+    /// Deterministic text of the settings, for the cache key.
+    pub fn canonical(e: Effective, a: Allocator) Allocator.Error![]const u8 {
+        var out: std.Io.Writer.Allocating = .init(a);
+        switch (e) {
+            inline else => |v| std.zon.stringify.serialize(v, .{}, &out.writer) catch return error.OutOfMemory,
+        }
+        return out.written();
+    }
+};
+
+test "Partial and layering" {
+    const P = Partial(Texture);
+    var base: P = .{};
+    overlay(&base, P{ .astc = .@"6x6", .mips = true });
+    overlay(&base, P{ .mips = false });
+    const t = finish(Texture, base);
+    try std.testing.expectEqual(Astc.@"6x6", t.astc);
+    try std.testing.expectEqual(false, t.mips);
+    try std.testing.expectEqual(@as(u16, 0), t.max_size);
+}
+
+test "sidecar type accepts common and kind fields" {
+    const S = Sidecar(.audio);
+    const s: S = .{ .pack = "boot", .stream = true };
+    try std.testing.expectEqualStrings("boot", s.pack.?);
+    try std.testing.expectEqual(@as(?bool, true), s.stream);
+}

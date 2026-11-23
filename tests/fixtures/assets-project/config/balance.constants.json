@@ -1,0 +1,12 @@
+{
+  "Engine": { "TickHz": 30, "Name": "core", "Deterministic": true },
+  "Economy": {
+    "OfflineCapHours": 12,
+    "Levels": [
+      { "Cost": 100, "Growth": 1.15 },
+      { "Cost": 250, "Growth": 1.2 },
+      { "Cost": 900, "Growth": 1.25 }
+    ]
+  },
+  "Rates": [0.5, 1, 2.5]
+}

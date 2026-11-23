@@ -36,6 +36,22 @@ pub fn build(b: *std.Build) void {
     const tests = b.addTest(.{ .root_module = debug.host });
     test_step.dependOn(&b.addRunArtifact(tests).step);
 
+    // The Android Gradle packaging tool's manifest merge needs only a JDK. The signing check runs Gradle, so it is
+    // the separate `android-gradle-signing` step.
+    if (b.findProgram(.{ .names = &.{"java"} })) |_| {
+        const merge = b.addSystemCommand(&.{ "python3", "-I" });
+        merge.addFileArg(b.path("scripts/android-gradle-check.py"));
+        merge.addArg("merge");
+        merge.addFileInput(b.path("tools/AndroidApk.java"));
+        b.step("test-android-gradle", "Check the Android manifest fragment merge").dependOn(&merge.step);
+        test_step.dependOn(&merge.step);
+    }
+    const signing = b.addSystemCommand(&.{ "python3", "-I" });
+    signing.addFileArg(b.path("scripts/android-gradle-check.py"));
+    signing.addArg("signing");
+    signing.has_side_effects = true;
+    b.step("android-gradle-signing", "Release-sign the consumer SDK variant with a relative keystore and scan the Gradle cache for password digests").dependOn(&signing.step);
+
     // The example a script drives; `agent-smoke` runs it headless and fails on a non-zero exit.
     const agent_exe = executable(b, debug, "host-agent-example", "example/agent.zig");
     const agent_smoke = b.addRunArtifact(agent_exe);
@@ -208,13 +224,32 @@ pub fn build(b: *std.Build) void {
     const audio_tests = b.allocator.create(std.Build.Module) catch @panic("out of memory");
     audio_tests.init(b, .{ .existing = debug.host });
     audio_tests.root_source_file = b.path("src/audio.zig");
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = audio_tests })).step);
+    audio_tests.addAnonymousImport("audio_fixtures", .{ .root_source_file = b.path("tests/data/audio/fixtures.zig") });
+    const audio_run = b.addRunArtifact(b.addTest(.{ .root_module = audio_tests }));
+    test_step.dependOn(&audio_run.step);
+    b.step("test-audio", "Run the audio mixer tests (mixer, Ogg decoding, streams)").dependOn(&audio_run.step);
 
     const tsan_audio = b.allocator.create(std.Build.Module) catch @panic("out of memory");
     tsan_audio.init(b, .{ .existing = audio_tests });
     tsan_audio.sanitize_thread = true;
     const tsan_tests = b.addTest(.{ .root_module = tsan_audio, .filters = &.{"threaded callback"} });
     b.step("test-audio-tsan", "Run the threaded audio test with ThreadSanitizer").dependOn(&b.addRunArtifact(tsan_tests).step);
+
+    // Streamed music: `--check` runs headless on SDL's dummy driver and asserts the streams advanced and crossfaded.
+    const fixtures = b.createModule(.{ .root_source_file = b.path("tests/data/audio/fixtures.zig") });
+    const audio_demo = executable(b, native, "audio-demo", "tools/audio-demo.zig");
+    audio_demo.root_module.addImport("audio_fixtures", fixtures);
+    b.installArtifact(audio_demo);
+    const audio_demo_run = b.addRunArtifact(audio_demo);
+    audio_demo_run.addPassthruArgs();
+    audio_demo_run.stdio = .inherit;
+    b.step("audio-demo", "Play or check a streamed Ogg track: audio-demo -- [FILE.ogg] [--seconds N] [--loop-start FRAME] | --check | --bench [FILE.ogg]").dependOn(&audio_demo_run.step);
+    const audio_demo_debug = executable(b, debug, "audio-demo", "tools/audio-demo.zig");
+    audio_demo_debug.root_module.addImport("audio_fixtures", fixtures);
+    const audio_check = b.addRunArtifact(audio_demo_debug);
+    audio_check.addArg("--check");
+    audio_check.stdio = .inherit;
+    test_step.dependOn(&audio_check.step);
 
     const scene = b.createModule(.{
         .root_source_file = b.path("tools/scene.zig"),
@@ -257,10 +292,14 @@ pub fn build(b: *std.Build) void {
     const army_art = addArt(b, stb, "army-gen", "tools/army-gen.zig", "army-art");
 
     const gabkit_dep = b.dependency("gabkit", .{ .target = target, .optimize = optimize });
-    const horde_set = gabkit_build.addSpriteSet(b, gabkit_dep, .{ .name = "horde", .source = horde_art, .page_size = 384, .page_count = 3 });
+    // The horde demo's sprite set goes through the unified asset bake: a `horde.sprites` folder with its import settings.
+    const horde_root = b.addWriteFiles();
+    _ = horde_root.addCopyDirectory(horde_art, "horde.sprites", .{});
+    _ = horde_root.add("horde.sprites.import.zon", ".{ .page_size = 384 }\n");
+    const horde_set = gabkit_build.addAssets(b, gabkit_dep, .{ .source = horde_root.getDirectory(), .cache_name = "horde", .packs = &.{"main"} });
     const army_set = gabkit_build.addSpriteSet(b, gabkit_dep, .{ .name = "army", .source = army_art, .page_size = 1024, .page_count = 1 });
 
-    const horde = addDemo(b, native, gabkit_dep, horde_set, "horde");
+    const horde = addHordeDemo(b, native, gabkit_dep, horde_set);
     b.installArtifact(horde);
     const horde_run = b.addRunArtifact(horde);
     horde_run.addPassthruArgs();
@@ -270,7 +309,7 @@ pub fn build(b: *std.Build) void {
     horde_step.dependOn(&horde_run.step);
 
     // The check only needs the debug modules `zig build test` already compiles.
-    const horde_check = b.addRunArtifact(addDemo(b, debug, gabkit_dep, horde_set, "horde"));
+    const horde_check = b.addRunArtifact(addHordeDemo(b, debug, gabkit_dep, horde_set));
     horde_check.addArg("--check");
     horde_check.stdio = .inherit;
     horde_check.setCwd(b.path(".."));
@@ -575,26 +614,35 @@ const Modules = struct { host: *std.Build.Module, ui: *std.Build.Dependency, rng
 
 const Android = @import("sdl_android.zig");
 const android_apk = @import("android_apk.zig");
+const android_gradle = @import("android_gradle.zig");
 const effekseer_sources = @import("third_party/effekseer/sources.zig").sources;
 
 pub const AndroidApkOptions = android_apk.Options;
 pub const AndroidApkModules = android_apk.Modules;
+pub const AndroidMaven = android_apk.Maven;
+pub const AndroidApp = android_gradle.App;
 pub const AndroidSmokeOptions = android_apk.SmokeOptions;
 pub const addAndroidSmoke = android_apk.addSmoke;
 
 /// Packages both Android ABIs and installs their symbols under the build prefix.
-/// The returned APK can be installed or passed to another step.
+/// The returned APK can be installed or passed to another step. With `options.maven` set the build runs through
+/// Gradle; use `addAndroidApp` to get the bundle and the lock update step as well.
 pub fn addAndroidApk(b: *std.Build, dep: *std.Build.Dependency, options: AndroidApkOptions) std.Build.LazyPath {
-    if (android_apk.validate(b, options.identity)) |message| {
+    return addAndroidApp(b, dep, options).apk;
+}
+
+/// Like `addAndroidApk`, and also returns the AAB and the dependency lock update step when `options.maven` is set.
+pub fn addAndroidApp(b: *std.Build, dep: *std.Build.Dependency, options: AndroidApkOptions) AndroidApp {
+    if (android_apk.validate(b, options.identity) orelse android_gradle.validate(b, options.maven)) |message| {
         const failure = android_apk.failed(b, message);
         if (options.native_step) |step| failure.addStepDependencies(step);
-        return failure;
+        return .{ .apk = failure };
     }
     const sdk = android_apk.Sdk.init(b, options);
-    if (sdk == .missing and options.native_step == null) return android_apk.failed(b, sdk.missing);
+    if (sdk == .missing and options.native_step == null) return .{ .apk = android_apk.failed(b, sdk.missing) };
     const host_build = dep.builder;
     const release = host_build.lazyDependency("sdl_release", .{}) orelse
-        return android_apk.failed(b, "missing pinned SDL release");
+        return .{ .apk = android_apk.failed(b, "missing pinned SDL release") };
     var libs: [2]std.Build.LazyPath = undefined;
     for ([_]std.Target.Cpu.Arch{ .aarch64, .x86_64 }, &libs) |arch, *lib| {
         const target = androidTarget(b, arch);
@@ -609,9 +657,10 @@ pub fn addAndroidApk(b: *std.Build, dep: *std.Build.Dependency, options: Android
         if (options.native_step) |step| step.dependOn(&compile.step);
         lib.* = compile.getEmittedBin();
     }
-    if (sdk == .missing) return android_apk.failed(b, sdk.missing);
+    if (sdk == .missing) return .{ .apk = android_apk.failed(b, sdk.missing) };
     const ndk = Android.init(b, androidTarget(b, .aarch64));
-    return android_apk.package(b, dep, release, sdk.found, options, libs, ndk);
+    if (!options.maven.isEmpty()) return android_gradle.package(b, dep, release, sdk.found, options, libs, ndk);
+    return .{ .apk = android_apk.package(b, dep, release, sdk.found, options, libs, ndk) };
 }
 
 // The pinned stb progressive decoder skips blocks whose bits are already buffered once it meets a
@@ -762,12 +811,14 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
             .{ .name = "gk_ui", .module = ui.module("gk_ui") },
             .{ .name = "gk_ui_text", .module = ui.module("gk_ui_text") },
             .{ .name = "gk_hash", .module = gabkit.module("gk_hash") },
+            .{ .name = "gk_assets", .module = gabkit.module("gk_assets") },
             .{ .name = "gk_ui_policy", .module = gabkit.module("gk_ui_policy") },
         },
     });
     host.addIncludePath(source.path("include"));
     host.addIncludePath(imageHeaders(b, stb));
     host.addCSourceFile(.{ .file = b.path("src/gpu/image.c") });
+    host.addCSourceFile(.{ .file = b.path("src/audio/vorbis.c") });
     if (ios) {
         const sdk = b.graph.environ_map.get("IOS_SDKROOT").?;
         host.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr", "include" }) });
@@ -905,9 +956,7 @@ fn addDemo(
     set: gabkit_build.BakedSpriteSet,
     name: []const u8,
 ) *std.Build.Step.Compile {
-    const demo = executable(b, m, name, b.fmt("tools/{s}.zig", .{name}));
-    demo.root_module.addImport("gk_rng", m.rng);
-    demo.root_module.addImport("gk_anim", gabkit.module("gk_anim"));
+    const demo = demoExecutable(b, m, gabkit, name);
     demo.root_module.addImport(b.fmt("{s}_set", .{name}), set.zig_module);
     demo.root_module.addAnonymousImport(b.fmt("{s}_blob", .{name}), .{ .root_source_file = set.blob });
     for (set.pages, 0..) |page, i| {
@@ -916,6 +965,26 @@ fn addDemo(
     const options = b.addOptions();
     options.addOption(usize, "page_count", set.pages.len);
     demo.root_module.addOptions(b.fmt("{s}_options", .{name}), options);
+    return demo;
+}
+
+/// The horde demo reads its sprite set from `main.gkpack` of an asset bake. `page_count` is what the demo's
+/// `horde.sprites` folder bakes to at its page size; the demo checks the pack against it.
+fn addHordeDemo(b: *std.Build, m: Modules, gabkit: *std.Build.Dependency, baked: gabkit_build.BakedAssets) *std.Build.Step.Compile {
+    const demo = demoExecutable(b, m, gabkit, "horde");
+    demo.root_module.addImport("assets", baked.zig_module);
+    demo.root_module.addImport("gk_assets", m.host.import_table.get("gk_assets").?);
+    demo.root_module.addAnonymousImport("horde_pack", .{ .root_source_file = baked.pack(b, "main") });
+    const options = b.addOptions();
+    options.addOption(usize, "page_count", 3);
+    demo.root_module.addOptions("horde_options", options);
+    return demo;
+}
+
+fn demoExecutable(b: *std.Build, m: Modules, gabkit: *std.Build.Dependency, name: []const u8) *std.Build.Step.Compile {
+    const demo = executable(b, m, name, b.fmt("tools/{s}.zig", .{name}));
+    demo.root_module.addImport("gk_rng", m.rng);
+    demo.root_module.addImport("gk_anim", gabkit.module("gk_anim"));
     return demo;
 }
 

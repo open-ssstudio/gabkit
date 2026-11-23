@@ -1,0 +1,547 @@
+//! Scans an asset root into a sorted list of assets: what each one is (by extension or folder suffix), where it goes
+//! (pack), what it is called (name), its id and its effective import settings.
+//!
+//! Layout rules:
+//!   - A file's kind comes from its name: `.png .jpg .jpeg` texture, `.ogg .wav .flac .mp3` audio, `.ttf .otf .ttc`
+//!     font, `.fx.zon` particles, `.constants.json` config constants, `.table.json .table.csv` config table.
+//!   - A folder named `*.sprites`, `*.loc` or `*.ui` is one asset (a sprite set, a loc catalog, a UI bundle). Textures
+//!     and fonts inside a `*.ui` folder are also assets in their own right.
+//!   - `<name>.import.zon` beside a file or folder holds its import settings; `folder.import.zon` holds defaults for the
+//!     folder and everything below it.
+//!   - Anything else is an error that names the file, unless a `.kind = .raw` sidecar claims it or an `ignore` default
+//!     skips it. Dot files and dot folders are skipped.
+
+const std = @import("std");
+const assets = @import("gk_assets");
+const settings = @import("settings.zig");
+const Diags = @import("diag.zig").Diags;
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const AssetKind = settings.AssetKind;
+
+pub const defaults_file = "folder.import.zon";
+pub const sidecar_suffix = ".import.zon";
+
+pub const Asset = struct {
+    /// Normalized project path, with its extension or folder suffix.
+    path: []const u8,
+    kind: AssetKind,
+    is_dir: bool,
+    /// The generated identifier.
+    name: []const u8,
+    pack: []const u8,
+    id: assets.Id,
+    /// Project-relative paths of every input file, sorted.
+    files: []const []const u8,
+    settings: settings.Effective,
+};
+
+pub const Project = struct {
+    assets: []const Asset,
+};
+
+const suffixes = [_]struct { []const u8, AssetKind }{
+    .{ ".png", .texture },            .{ ".jpg", .texture },  .{ ".jpeg", .texture },
+    .{ ".ogg", .audio },              .{ ".wav", .audio },    .{ ".flac", .audio },
+    .{ ".mp3", .audio },              .{ ".ttf", .font },     .{ ".otf", .font },
+    .{ ".ttc", .font },               .{ ".fx.zon", .particles },
+    .{ ".constants.json", .config_constants },
+    .{ ".table.json", .config_table }, .{ ".table.csv", .config_table },
+};
+
+const dir_suffixes = [_]struct { []const u8, AssetKind }{
+    .{ ".sprites", .sprite_set }, .{ ".loc", .loc }, .{ ".ui", .ui },
+};
+
+pub const Classified = struct { kind: AssetKind, stem: []const u8 };
+
+pub fn classifyFile(name: []const u8) ?Classified {
+    for (suffixes) |s| {
+        if (name.len > s[0].len and std.ascii.endsWithIgnoreCase(name, s[0])) return .{ .kind = s[1], .stem = name[0 .. name.len - s[0].len] };
+    }
+    return null;
+}
+
+pub fn classifyDir(name: []const u8) ?Classified {
+    for (dir_suffixes) |s| {
+        if (name.len > s[0].len and std.ascii.endsWithIgnoreCase(name, s[0])) return .{ .kind = s[1], .stem = name[0 .. name.len - s[0].len] };
+    }
+    return null;
+}
+
+/// A Zig-identifier-safe version of `raw`: other characters become `_`, a leading digit gets a `_` prefix.
+pub fn identifier(a: Allocator, raw: []const u8) Allocator.Error![]const u8 {
+    var out = try a.alloc(u8, raw.len + 1);
+    var n: usize = 0;
+    if (raw.len == 0 or std.ascii.isDigit(raw[0])) {
+        out[0] = '_';
+        n = 1;
+    }
+    for (raw) |c| {
+        out[n] = if (std.ascii.isAlphanumeric(c) or c == '_') c else '_';
+        n += 1;
+    }
+    return out[0..n];
+}
+
+pub fn validPackName(name: []const u8) bool {
+    if (name.len == 0) return false;
+    for (name) |c| if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') return false;
+    return true;
+}
+
+const Scanner = struct {
+    a: Allocator,
+    io: Io,
+    root: Io.Dir,
+    diags: *Diags,
+    found: std.ArrayList(Asset) = .empty,
+
+    const Entry = struct { name: []const u8, kind: Io.File.Kind };
+
+    fn list(s: *Scanner, dir: Io.Dir) ![]Entry {
+        var entries: std.ArrayList(Entry) = .empty;
+        var it = dir.iterate();
+        while (try it.next(s.io)) |e| try entries.append(s.a, .{ .name = try s.a.dupe(u8, e.name), .kind = e.kind });
+        std.mem.sort(Entry, entries.items, {}, struct {
+            fn less(_: void, x: Entry, y: Entry) bool {
+                return std.mem.lessThan(u8, x.name, y.name);
+            }
+        }.less);
+        return entries.items;
+    }
+
+    fn readOptional(s: *Scanner, dir: Io.Dir, name: []const u8) !?[:0]const u8 {
+        const data = dir.readFileAllocOptions(s.io, name, s.a, .limited(1 << 20), .of(u8), 0) catch |e| switch (e) {
+            error.FileNotFound => return null,
+            else => return e,
+        };
+        return data;
+    }
+
+    fn join(s: *Scanner, rel: []const u8, name: []const u8) ![]const u8 {
+        return if (rel.len == 0) try s.a.dupe(u8, name) else try std.fmt.allocPrint(s.a, "{s}/{s}", .{ rel, name });
+    }
+
+    fn parseZon(s: *Scanner, comptime T: type, path: []const u8, source: [:0]const u8, ignore_unknown: bool) ?T {
+        var diag: std.zon.parse.Diagnostics = undefined;
+        return std.zon.parse.fromSlice(T, .{ .gpa = s.a, .arena = s.a, .source = source, .diagnostics = &diag, .ignore_unknown_fields = ignore_unknown }) catch |e| switch (e) {
+            error.OutOfMemory => @panic("out of memory"),
+            error.ParseZon => {
+                var buf: std.Io.Writer.Allocating = .init(s.a);
+                buf.writer.print("{f}", .{diag.fmt(path)}) catch @panic("out of memory");
+                s.diags.addTextLines(path, .err, buf.written());
+                return null;
+            },
+        };
+    }
+
+    fn scanDir(s: *Scanner, dir: Io.Dir, rel: []const u8, layers_in: settings.Layers, quiet: bool) !void {
+        var layers = layers_in;
+        if (try s.readOptional(dir, defaults_file)) |source| {
+            const path = try s.join(rel, defaults_file);
+            if (s.parseZon(settings.Defaults, path, source, false)) |d| layers = try layers.apply(s.a, d);
+        }
+        const entries = try s.list(dir);
+        var names: std.StringHashMapUnmanaged(void) = .empty;
+        for (entries) |e| try names.put(s.a, e.name, {});
+
+        for (entries) |e| {
+            if (e.name.len == 0 or e.name[0] == '.') continue;
+            if (std.mem.endsWith(u8, e.name, sidecar_suffix)) {
+                const target = e.name[0 .. e.name.len - sidecar_suffix.len];
+                if (std.mem.eql(u8, e.name, defaults_file)) continue;
+                if (!names.contains(target)) s.diags.err(try s.join(rel, e.name), "settings for '{s}', which does not exist here", .{target});
+                continue;
+            }
+            if (matchesAny(e.name, layers.ignore)) continue;
+            const path = try s.join(rel, e.name);
+            switch (e.kind) {
+                .directory => {
+                    var sub = try dir.openDir(s.io, e.name, .{ .iterate = true });
+                    defer sub.close(s.io);
+                    if (classifyDir(e.name)) |c| {
+                        try s.addAsset(dir, sub, path, e.name, true, c, layers);
+                        // A UI folder's images and fonts are assets too; everything else in it belongs to the UI bundle.
+                        if (c.kind == .ui) try s.scanDir(sub, path, layers, true);
+                    } else try s.scanDir(sub, path, layers, quiet);
+                },
+                .file, .sym_link => {
+                    const classified = classifyFile(e.name);
+                    if (classified == null and quiet and !names.contains(try std.fmt.allocPrint(s.a, "{s}{s}", .{ e.name, sidecar_suffix }))) continue;
+                    try s.addAsset(dir, null, path, e.name, false, classified, layers);
+                },
+                else => {},
+            }
+        }
+    }
+
+    fn addAsset(s: *Scanner, dir: Io.Dir, sub: ?Io.Dir, path: []const u8, name: []const u8, is_dir: bool, classified: ?Classified, layers: settings.Layers) !void {
+        if (std.mem.indexOfScalar(u8, path, '\\') != null or std.mem.indexOfScalar(u8, path, 0) != null or !std.unicode.utf8ValidateSlice(path)) {
+            s.diags.err(path, "file names must be UTF-8 without backslashes", .{});
+            return;
+        }
+        const sidecar_name = try std.fmt.allocPrint(s.a, "{s}{s}", .{ name, sidecar_suffix });
+        const sidecar_path = try std.fmt.allocPrint(s.a, "{s}{s}", .{ path, sidecar_suffix });
+        const sidecar = try s.readOptional(dir, sidecar_name);
+
+        var kind: AssetKind = undefined;
+        var stem: []const u8 = std.fs.path.stem(name);
+        var forced = false;
+        if (sidecar) |source| {
+            const probe = s.parseZon(settings.CommonProbe, sidecar_path, source, true) orelse return;
+            if (probe.kind) |k| if (k != .auto) {
+                forced = true;
+                kind = std.meta.stringToEnum(AssetKind, @tagName(k)).?;
+            };
+        }
+        if (classified) |c| {
+            stem = c.stem;
+            if (!forced) kind = c.kind;
+        } else if (!forced) {
+            s.diags.err(path, "unknown asset kind: no import rule for this {s}; add a '{s}' with `.kind = .raw`, or list it under `.ignore` in {s}", .{ if (is_dir) "folder" else "file", sidecar_name, defaults_file });
+            return;
+        }
+        if (is_dir != (kind == .sprite_set or kind == .loc or kind == .ui)) {
+            s.diags.err(path, "kind '{s}' {s}", .{ @tagName(kind), if (is_dir) "applies to files, not folders" else "needs a folder named *.sprites, *.loc or *.ui" });
+            return;
+        }
+
+        var effective: settings.Effective = undefined;
+        var common: settings.Partial(settings.Common) = .{};
+        switch (kind) {
+            inline else => |k| {
+                const K = settings.Of(k);
+                var layered = @field(layers, @tagName(k));
+                if (sidecar) |source| {
+                    const side = s.parseZon(settings.Sidecar(k), sidecar_path, source, false) orelse return;
+                    var own: settings.Partial(K) = .{};
+                    inline for (@typeInfo(K).@"struct".field_names) |f| @field(own, f) = @field(side, f);
+                    settings.overlay(&layered, own);
+                    common = .{ .pack = side.pack, .name = side.name, .kind = null };
+                }
+                effective = @unionInit(settings.Effective, @tagName(k), settings.finish(K, layered));
+            },
+        }
+
+        const pack = if (common.pack) |p| (if (p.len != 0) p else null) else null;
+        const chosen_pack = pack orelse (if (layers.pack.len != 0) layers.pack else "main");
+        if (!validPackName(chosen_pack)) {
+            s.diags.err(path, "pack name '{s}' must be letters, digits, '_' or '-'", .{chosen_pack});
+            return;
+        }
+        if (!s.validPathSettings(path, sidecar_path, effective)) return;
+        if (sub) |d| if (effective == .sprite_set and !s.validDescriptorImage(d, path, effective.sprite_set)) return;
+        const chosen_name = if (common.name) |n| (if (n.len != 0) n else stem) else stem;
+        const files = if (sub) |d| try s.listFiles(d, path, kind) else try s.a.dupe([]const u8, &.{path});
+        try s.found.append(s.a, .{
+            .path = path,
+            .kind = kind,
+            .is_dir = is_dir,
+            .name = try identifier(s.a, chosen_name),
+            .pack = try s.a.dupe(u8, chosen_pack),
+            .id = assets.idOfPath(path),
+            .files = files,
+            .settings = effective,
+        });
+    }
+
+    /// Settings that name files must stay where the bake can see them: sprite-bake reads only plain file names in the
+    /// folder; a UI bundle may name files elsewhere in the asset root (`../palette.json`), which its dependency list
+    /// then tracks, but never absolute paths.
+    fn validPathSettings(s: *Scanner, path: []const u8, sidecar_path: []const u8, effective: settings.Effective) bool {
+        var ok = true;
+        switch (effective) {
+            .sprite_set => |v| inline for (.{ "manifest", "descriptor", "image" }) |f| {
+                const value = @field(v, f);
+                if (value.len != 0 and !validSpriteFile(value)) {
+                    s.diags.err(sidecar_path, "`.{s}` = '{s}' must be a plain file name inside {s}", .{ f, value, path });
+                    ok = false;
+                }
+            },
+            .ui => |v| inline for (.{ "fonts", "palette", "rich_names" }) |f| {
+                const value = @field(v, f);
+                if (value.len != 0 and !validRelativePath(value)) {
+                    s.diags.err(sidecar_path, "`.{s}` = '{s}' must be a relative path (no leading '/', backslash or ':')", .{ f, value });
+                    ok = false;
+                }
+            },
+            else => {},
+        }
+        return ok;
+    }
+
+    /// The sheet image a sprite descriptor names (`meta.image`) is read by sprite-bake like the `.image` setting: a plain
+    /// file name in the folder. A descriptor that cannot be read or parsed is left for the bake to report.
+    fn validDescriptorImage(s: *Scanner, dir: Io.Dir, path: []const u8, v: settings.SpriteSet) bool {
+        if (v.descriptor.len == 0 or v.image.len != 0 or !validSpriteFile(v.descriptor)) return true;
+        const json = dir.readFileAlloc(s.io, v.descriptor, s.a, .limited(32 << 20)) catch return true;
+        const root = std.json.parseFromSliceLeaky(std.json.Value, s.a, json, .{}) catch return true;
+        if (root != .object) return true;
+        const meta = root.object.get("meta") orelse return true;
+        if (meta != .object) return true;
+        const image = meta.object.get("image") orelse return true;
+        if (image != .string or validSpriteFile(image.string)) return true;
+        const file = s.join(path, v.descriptor) catch return true;
+        s.diags.err(file, "`meta.image` = '{s}' must be a plain file name inside {s}", .{ image.string, path });
+        return false;
+    }
+
+    /// The files a folder asset's baker reads, as paths from the asset root, sorted. Each baker's own rule decides:
+    /// sprite-bake and loc-bake read the folder's top-level files (dot files included). `ui-bake` may open any file below
+    /// the folder (textures, fonts, documents), so a UI folder lists every file in it except sidecars. Files outside the
+    /// folder that a UI bundle references are found by `ui-bake` itself (its dependency list), not here.
+    fn listFiles(s: *Scanner, dir: Io.Dir, rel: []const u8, kind: AssetKind) ![]const []const u8 {
+        var out: std.ArrayList([]const u8) = .empty;
+        if (kind == .ui) {
+            var walker = try dir.walk(s.a);
+            defer walker.deinit();
+            while (try walker.next(s.io)) |e| {
+                if (e.kind != .file and e.kind != .sym_link) continue;
+                if (!std.mem.endsWith(u8, e.basename, sidecar_suffix)) try s.listed(&out, rel, e.path);
+            }
+        } else {
+            var it = dir.iterate();
+            while (try it.next(s.io)) |e| {
+                if (e.kind != .file and e.kind != .sym_link) continue;
+                if (std.mem.endsWith(u8, e.name, sidecar_suffix)) continue;
+                try s.listed(&out, rel, e.name);
+            }
+        }
+        std.mem.sort([]const u8, out.items, {}, struct {
+            fn less(_: void, x: []const u8, y: []const u8) bool {
+                return std.mem.lessThan(u8, x, y);
+            }
+        }.less);
+        return out.items;
+    }
+
+    fn listed(s: *Scanner, out: *std.ArrayList([]const u8), rel: []const u8, name: []const u8) !void {
+        const path = try s.join(rel, name);
+        if (std.mem.indexOfAny(u8, name, "\\\x00") != null or !std.unicode.utf8ValidateSlice(name)) {
+            s.diags.err(path, "file names must be UTF-8 without backslashes", .{});
+            return;
+        }
+        try out.append(s.a, path);
+    }
+};
+
+/// What sprite-bake accepts as an input file name: no separators, `.`/`..`, `:` or NUL.
+pub fn validSpriteFile(name: []const u8) bool {
+    return name.len != 0 and !std.mem.eql(u8, name, ".") and !std.mem.eql(u8, name, "..") and
+        std.mem.findAny(u8, name, "/\\:\x00") == null;
+}
+
+/// A relative path (`..` segments allowed): not absolute, no backslash, drive colon or NUL, no empty segments.
+pub fn validRelativePath(path: []const u8) bool {
+    if (path.len == 0 or path[0] == '/' or std.mem.findAny(u8, path, "\\:\x00") != null) return false;
+    var parts = std.mem.splitScalar(u8, path, '/');
+    while (parts.next()) |part| if (part.len == 0 or std.mem.eql(u8, part, ".")) return false;
+    return true;
+}
+
+fn matchesAny(name: []const u8, patterns: []const []const u8) bool {
+    for (patterns) |p| if (p.len != 0 and std.ascii.endsWithIgnoreCase(name, p)) return true;
+    return false;
+}
+
+/// Scans `root` (opened with `.iterate = true`). Problems go to `diags`; the returned assets are sorted by path and free
+/// of id and name collisions (a collision is reported and the later asset dropped).
+pub fn scan(a: Allocator, io: Io, root: Io.Dir, diags: *Diags) !Project {
+    var s: Scanner = .{ .a = a, .io = io, .root = root, .diags = diags };
+    try s.scanDir(root, "", .{}, false);
+    std.mem.sort(Asset, s.found.items, {}, struct {
+        fn less(_: void, x: Asset, y: Asset) bool {
+            return std.mem.lessThan(u8, x.path, y.path);
+        }
+    }.less);
+    var kept: std.ArrayList(Asset) = .empty;
+    var by_id: std.AutoHashMapUnmanaged(assets.Id, []const u8) = .empty;
+    var by_name: std.StringHashMapUnmanaged([]const u8) = .empty;
+    var by_pack: std.StringHashMapUnmanaged([]const u8) = .empty;
+    for (s.found.items) |asset| {
+        // Pack file names must differ on case-insensitive file systems too.
+        const lower_pack = try std.ascii.allocLowerString(a, asset.pack);
+        const seen = try by_pack.getOrPut(a, lower_pack);
+        if (seen.found_existing and !std.mem.eql(u8, seen.value_ptr.*, asset.pack)) {
+            diags.err(asset.path, "pack '{s}' differs only by case from pack '{s}' (their files would collide on case-insensitive file systems)", .{ asset.pack, seen.value_ptr.* });
+            continue;
+        }
+        seen.value_ptr.* = asset.pack;
+        if (by_id.get(asset.id)) |other| {
+            diags.err(asset.path, "asset id {x} collides with '{s}'; rename one of them", .{ asset.id, other });
+            continue;
+        }
+        const key = try std.fmt.allocPrint(a, "{s}/{s}", .{ @tagName(asset.kind), asset.name });
+        if (by_name.get(key)) |other| {
+            diags.err(asset.path, "generated name '{s}' is already used by '{s}' ({s}); set `.name` in its import settings", .{ asset.name, other, @tagName(asset.kind) });
+            continue;
+        }
+        try by_id.put(a, asset.id, asset.path);
+        try by_name.put(a, key, asset.path);
+        try kept.append(a, asset);
+    }
+    return .{ .assets = kept.items };
+}
+
+test "classification" {
+    try std.testing.expectEqual(AssetKind.texture, classifyFile("a.PNG").?.kind);
+    try std.testing.expectEqualStrings("hero.idle", classifyFile("hero.idle.png").?.stem);
+    try std.testing.expectEqual(AssetKind.particles, classifyFile("spark.fx.zon").?.kind);
+    try std.testing.expectEqual(AssetKind.config_table, classifyFile("units.table.csv").?.kind);
+    try std.testing.expect(classifyFile("notes.txt") == null);
+    try std.testing.expect(classifyFile(".png") == null);
+    try std.testing.expectEqual(AssetKind.loc, classifyDir("ui.loc").?.kind);
+    try std.testing.expect(classifyDir("plain") == null);
+}
+
+test "identifiers" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("hero_idle", try identifier(a, "hero.idle"));
+    try std.testing.expectEqualStrings("_2x", try identifier(a, "2x"));
+    try std.testing.expectEqualStrings("_", try identifier(a, ""));
+}
+
+test "scan layers defaults, sidecars, ignores and collisions" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const d = tmp.dir;
+    try d.createDirPath(io, "art/hero.sprites");
+    try d.createDirPath(io, "audio");
+    try d.writeFile(io, .{ .sub_path = "folder.import.zon", .data = ".{ .pack = \"main\", .ignore = .{ \".psd\" } }" });
+    try d.writeFile(io, .{ .sub_path = "art/folder.import.zon", .data = ".{ .texture = .{ .astc = .@\"4x4\", .mips = true } }" });
+    try d.writeFile(io, .{ .sub_path = "art/a.png", .data = "x" });
+    try d.writeFile(io, .{ .sub_path = "art/a.png.import.zon", .data = ".{ .mips = false, .pack = \"boot\" }" });
+    try d.writeFile(io, .{ .sub_path = "art/b.png", .data = "x" });
+    try d.writeFile(io, .{ .sub_path = "art/skip.psd", .data = "x" });
+    try d.writeFile(io, .{ .sub_path = "art/hero.sprites/f.png", .data = "x" });
+    try d.writeFile(io, .{ .sub_path = "audio/a.ogg", .data = "x" });
+    try d.writeFile(io, .{ .sub_path = "audio/blob.dat", .data = "x" });
+    try d.writeFile(io, .{ .sub_path = "audio/blob.dat.import.zon", .data = ".{ .kind = .raw, .name = \"payload\" }" });
+
+    var diags = Diags.init(a);
+    const proj = try scan(a, io, d, &diags);
+    try std.testing.expectEqual(@as(u32, 0), diags.errors);
+    try std.testing.expectEqual(@as(usize, 5), proj.assets.len);
+    // Sorted by path: art/a.png, art/b.png, art/hero.sprites, audio/a.ogg, audio/blob.dat
+    const a_png = proj.assets[0];
+    try std.testing.expectEqualStrings("art/a.png", a_png.path);
+    try std.testing.expectEqualStrings("boot", a_png.pack);
+    try std.testing.expectEqual(settings.Astc.@"4x4", a_png.settings.texture.astc);
+    try std.testing.expect(!a_png.settings.texture.mips);
+    try std.testing.expect(proj.assets[1].settings.texture.mips);
+    try std.testing.expectEqualStrings("main", proj.assets[1].pack);
+    try std.testing.expectEqual(AssetKind.sprite_set, proj.assets[2].kind);
+    try std.testing.expectEqual(@as(usize, 1), proj.assets[2].files.len);
+    try std.testing.expectEqualStrings("payload", proj.assets[4].name);
+    try std.testing.expectEqual(AssetKind.raw, proj.assets[4].kind);
+    try std.testing.expectEqual(assets.idOfPath("art/b.png"), proj.assets[1].id);
+
+    // Unknown file, orphan sidecar and an unknown sidecar key are errors that name the file.
+    try d.writeFile(io, .{ .sub_path = "audio/what.xyz", .data = "x" });
+    try d.writeFile(io, .{ .sub_path = "audio/ghost.ogg.import.zon", .data = ".{}" });
+    try d.writeFile(io, .{ .sub_path = "audio/a.ogg.import.zon", .data = ".{ .nope = 1 }" });
+    var bad = Diags.init(a);
+    _ = try scan(a, io, d, &bad);
+    try std.testing.expectEqual(@as(u32, 3), bad.errors);
+    var out: std.Io.Writer.Allocating = .init(a);
+    try bad.write(&out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "audio/what.xyz: error: unknown asset kind") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "audio/ghost.ogg.import.zon: error: settings for 'ghost.ogg'") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "audio/a.ogg.import.zon") != null);
+}
+
+test "folder assets list what their bakers read, and path settings stay inside" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const d = tmp.dir;
+    try d.createDirPath(io, "s.sprites/sub");
+    try d.createDirPath(io, "u.ui/deep");
+    try d.writeFile(io, .{ .sub_path = "folder.import.zon", .data = ".{ .ignore = .{ \".PSD\", \"palette.json\" } }" });
+    try d.writeFile(io, .{ .sub_path = "s.sprites/a.png", .data = "x" });
+    // sprite-bake reads dot-file PNGs, so they are inputs of the key.
+    try d.writeFile(io, .{ .sub_path = "s.sprites/.hidden.png", .data = "x" });
+    try d.writeFile(io, .{ .sub_path = "s.sprites/sub/ignored.png", .data = "x" });
+    try d.writeFile(io, .{ .sub_path = "u.ui/A.ui.zon", .data = ".{}" });
+    try d.writeFile(io, .{ .sub_path = "u.ui/deep/B.ui.zon", .data = ".{}" });
+    try d.writeFile(io, .{ .sub_path = "u.ui/fonts.zon", .data = ".{}" });
+    try d.writeFile(io, .{ .sub_path = "u.ui/notes.txt", .data = "x" });
+    // ui-bake may open any file below the folder (a texture a document names), so every file is an input.
+    try d.writeFile(io, .{ .sub_path = "u.ui/deep/btn.png", .data = "x" });
+    try d.writeFile(io, .{ .sub_path = "u.ui.import.zon", .data = ".{ .palette = \"../palette.json\" }" });
+    try d.writeFile(io, .{ .sub_path = "palette.json", .data = "{}" });
+    try d.writeFile(io, .{ .sub_path = "skip.psd", .data = "x" });
+
+    var diags = Diags.init(a);
+    const proj = try scan(a, io, d, &diags);
+    try std.testing.expectEqual(@as(u32, 0), diags.errors);
+    try std.testing.expect(proj.assets.len >= 2);
+    var sprite: ?Asset = null;
+    var ui_asset: ?Asset = null;
+    for (proj.assets) |asset| {
+        if (asset.kind == .sprite_set) sprite = asset;
+        if (asset.kind == .ui) ui_asset = asset;
+        try std.testing.expect(!std.mem.endsWith(u8, asset.path, ".psd")); // `.ignore` matches case-insensitively
+    }
+    try std.testing.expectEqual(@as(usize, 2), sprite.?.files.len);
+    try std.testing.expectEqualStrings("s.sprites/.hidden.png", sprite.?.files[0]);
+    try std.testing.expectEqualStrings("s.sprites/a.png", sprite.?.files[1]);
+    try std.testing.expectEqual(@as(usize, 5), ui_asset.?.files.len);
+    try std.testing.expectEqualStrings("u.ui/A.ui.zon", ui_asset.?.files[0]);
+    try std.testing.expectEqualStrings("u.ui/deep/B.ui.zon", ui_asset.?.files[1]);
+    try std.testing.expectEqualStrings("u.ui/deep/btn.png", ui_asset.?.files[2]);
+    try std.testing.expectEqualStrings("u.ui/fonts.zon", ui_asset.?.files[3]);
+    try std.testing.expectEqualStrings("u.ui/notes.txt", ui_asset.?.files[4]);
+
+    // Sprite settings that name files outside the folder are errors; so are absolute UI paths.
+    try d.writeFile(io, .{ .sub_path = "s.sprites.import.zon", .data = ".{ .manifest = \"../outside.anim.zon\", .image = \"/etc/x.png\" }" });
+    try d.writeFile(io, .{ .sub_path = "u.ui.import.zon", .data = ".{ .palette = \"/abs/palette.json\" }" });
+    var bad = Diags.init(a);
+    _ = try scan(a, io, d, &bad);
+    var out: std.Io.Writer.Allocating = .init(a);
+    try bad.write(&out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "s.sprites.import.zon: error: `.manifest` = '../outside.anim.zon' must be a plain file name") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "u.ui.import.zon: error: `.palette` = '/abs/palette.json' must be a relative path") != null);
+}
+
+test "pack names that differ only by case collide" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.ogg", .data = "x" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.ogg.import.zon", .data = ".{ .pack = \"Main\" }" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.ogg", .data = "x" });
+    var diags = Diags.init(a);
+    _ = try scan(a, io, tmp.dir, &diags);
+    try std.testing.expectEqual(@as(u32, 1), diags.errors);
+}
+
+test "a sprite descriptor cannot name a sheet image outside its folder" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.createDirPath(io, "s.sprites");
+    try tmp.dir.writeFile(io, .{ .sub_path = "s.sprites/sheet.json", .data = "{\"frames\":{},\"meta\":{\"image\":\"../../secret.png\"}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "s.sprites.import.zon", .data = ".{ .descriptor = \"sheet.json\" }" });
+    var diags = Diags.init(a);
+    _ = try scan(a, io, tmp.dir, &diags);
+    var out: std.Io.Writer.Allocating = .init(a);
+    try diags.write(&out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "s.sprites/sheet.json: error: `meta.image` = '../../secret.png' must be a plain file name") != null);
+}

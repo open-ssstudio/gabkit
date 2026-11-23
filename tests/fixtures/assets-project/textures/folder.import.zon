@@ -1,0 +1,4 @@
+// Every texture here bakes to ASTC 4x4 unless its own sidecar says otherwise.
+.{
+    .texture = .{ .astc = .@"4x4" },
+}

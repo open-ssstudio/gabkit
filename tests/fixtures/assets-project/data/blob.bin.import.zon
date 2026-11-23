@@ -1,0 +1,5 @@
+// An extension no rule knows: say what it is.
+.{
+    .kind = .raw,
+    .pack = "boot",
+}

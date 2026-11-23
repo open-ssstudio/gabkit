@@ -1,0 +1,317 @@
+//! End-to-end proof of the incremental bake, through the real `gk-asset-bake` executable.
+//!
+//!   asset-bake-e2e BAKER FIXTURE WORKDIR [--ui-bake EXE --overlay DIR]
+//!
+//! Copies FIXTURE into WORKDIR (and DIR over it: the UI bundle, which needs `ui-bake` from the UI package), then: bakes (everything
+//! baked), bakes again (nothing to do), changes one file (only it rebakes), deletes a source (its output goes away),
+//! bakes from scratch into a second directory (byte-identical), and checks `--check` and the error reports.
+//! Exits non-zero with the failing expectation; prints each run's output so a log shows the proof.
+
+const std = @import("std");
+const assets = @import("gk_assets");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+
+const Run = struct { code: u8, out: []const u8, err: []const u8 };
+
+const Ctx = struct {
+    a: Allocator,
+    io: Io,
+    baker: []const u8,
+    work: []const u8,
+    ui_bake: ?[]const u8,
+
+    fn path(c: Ctx, rel: []const u8) []const u8 {
+        return std.fs.path.join(c.a, &.{ c.work, rel }) catch @panic("oom");
+    }
+
+    fn bake(c: Ctx, out_rel: []const u8, extra: []const []const u8) !Run {
+        return c.bakeFrom("src", out_rel, "cache", extra);
+    }
+
+    fn bakeFrom(c: Ctx, src_rel: []const u8, out_rel: []const u8, cache_rel: []const u8, extra: []const []const u8) !Run {
+        var argv: std.ArrayList([]const u8) = .empty;
+        try argv.appendSlice(c.a, &.{ c.baker, c.path(src_rel), c.path(out_rel), "--cache", c.path(cache_rel) });
+        if (c.ui_bake) |ui| try argv.appendSlice(c.a, &.{ "--ui-bake", ui });
+        try argv.appendSlice(c.a, extra);
+        const r = try std.process.run(c.a, c.io, .{ .argv = argv.items });
+        const code: u8 = switch (r.term) {
+            .exited => |x| x,
+            else => 255,
+        };
+        std.debug.print("$ gk-asset-bake src {s} {s}\n{s}{s}  -> exit {d}\n\n", .{ out_rel, std.mem.join(c.a, " ", extra) catch "", r.stdout, r.stderr, code });
+        return .{ .code = code, .out = r.stdout, .err = r.stderr };
+    }
+
+    fn read(c: Ctx, rel: []const u8) ![]u8 {
+        return Io.Dir.cwd().readFileAlloc(c.io, c.path(rel), c.a, .limited(1 << 28));
+    }
+
+    fn write(c: Ctx, rel: []const u8, data: []const u8) !void {
+        try Io.Dir.cwd().writeFile(c.io, .{ .sub_path = c.path(rel), .data = data });
+    }
+
+    fn exists(c: Ctx, rel: []const u8) bool {
+        Io.Dir.cwd().access(c.io, c.path(rel), .{}) catch return false;
+        return true;
+    }
+
+    fn remove(c: Ctx, rel: []const u8) !void {
+        try Io.Dir.cwd().deleteFile(c.io, c.path(rel));
+    }
+};
+
+fn expect(ok: bool, comptime fmt: []const u8, args: anytype) !void {
+    if (!ok) {
+        std.debug.print("FAILED: " ++ fmt ++ "\n", args);
+        return error.ExpectationFailed;
+    }
+}
+
+fn has(text: []const u8, needle: []const u8) bool {
+    return std.mem.find(u8, text, needle) != null;
+}
+
+pub fn main(init: std.process.Init) !void {
+    const a = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(a);
+    if (args.len < 4) return error.Usage;
+    var ui_bake: ?[]const u8 = null;
+    var overlay: ?[]const u8 = null;
+    var i: usize = 4;
+    while (i + 1 < args.len) : (i += 2) {
+        if (std.mem.eql(u8, args[i], "--ui-bake")) ui_bake = args[i + 1] else if (std.mem.eql(u8, args[i], "--overlay")) overlay = args[i + 1] else return error.Usage;
+    }
+    const io = init.io;
+    const c: Ctx = .{ .a = a, .io = io, .baker = args[1], .work = args[3], .ui_bake = ui_bake };
+    const cwd = Io.Dir.cwd();
+
+    cwd.deleteTree(io, c.work) catch {};
+    try cwd.createDirPath(io, c.work);
+    try copyTree(a, io, args[2], c.path("src"));
+    if (overlay) |dir| try copyTree(a, io, dir, c.path("src"));
+    const total: u32 = if (overlay == null) 13 else 14;
+
+    // 1. First run bakes every asset.
+    const first = try c.bake("out", &.{"--verbose"});
+    try expect(first.code == 0, "first bake exit {d}", .{first.code});
+    try expect(has(first.out, try std.fmt.allocPrint(a, "{d} assets, 2 packs: {d} baked, 0 cached", .{ total, total })), "first run should bake all {d}", .{total});
+    const main_pack_1 = try c.read("out/main.gkpack");
+    const boot_pack_1 = try c.read("out/boot.gkpack");
+    const ids_1 = try c.read("out/assets.zig");
+
+    // The packs parse, verify, and hold what the layout says.
+    try checkPacks(a, main_pack_1, boot_pack_1, ids_1);
+
+    // 2. Nothing changed: nothing is baked, read or written.
+    const second = try c.bake("out", &.{});
+    try expect(second.code == 0 and has(second.out, "up to date") and has(second.out, "nothing to do"), "second run should be a no-op", .{});
+    try expect(std.mem.eql(u8, main_pack_1, try c.read("out/main.gkpack")), "no-op run rewrote main.gkpack", .{});
+
+    // 3. One file changes: only that asset is baked again.
+    try c.write("src/audio/click.ogg", "OggS\x00\x02fixture-click-changed");
+    const third = try c.bake("out", &.{"--verbose"});
+    try expect(third.code == 0, "third bake exit {d}", .{third.code});
+    try expect(has(third.out, "  baked  audio/click.ogg (audio)"), "changed file should rebake", .{});
+    try expect(has(third.out, try std.fmt.allocPrint(a, "1 baked, {d} cached", .{total - 1})), "only one asset should rebake", .{});
+    try expect(count(third.out, "  baked ") == 1, "exactly one asset line says baked", .{});
+    try expect(!std.mem.eql(u8, boot_pack_1, try c.read("out/boot.gkpack")), "boot.gkpack should change", .{});
+    try expect(std.mem.eql(u8, main_pack_1, try c.read("out/main.gkpack")), "main.gkpack should not change", .{});
+
+    // A settings-only change rebakes just that asset too.
+    try c.write("src/audio/click.ogg.import.zon", ".{ .stream = true }\n");
+    const settings_run = try c.bake("out", &.{"--verbose"});
+    try expect(settings_run.code == 0 and count(settings_run.out, "  baked ") == 1 and has(settings_run.out, "audio/click.ogg"), "a sidecar edit rebakes only its asset", .{});
+
+    // 3b. A UI bundle depends on files outside its folder (here its palette, through `../`): changing one rebakes it,
+    // and a broken one is reported instead of "up to date".
+    if (overlay != null) {
+        try c.write("src/ui/palette.json", "{\"gold\": \"#FFD701\"}\n");
+        const palette_run = try c.bake("out", &.{"--verbose"});
+        try expect(palette_run.code == 0 and has(palette_run.out, "  baked  ui/menu.ui (ui)") and count(palette_run.out, "  baked ") == 1, "a palette outside the .ui folder rebakes the bundle", .{});
+        try c.write("src/ui/palette.json", "NOT JSON {{{\n");
+        const broken = try c.bake("out", &.{});
+        try expect(broken.code == 1 and has(broken.err, "palette.json"), "a broken palette is reported, not 'up to date'", .{});
+        try c.write("src/ui/palette.json", "{\"gold\": \"#FFD700\"}\n");
+        const restored = try c.bake("out", &.{"--verbose"});
+        try expect(restored.code == 0 and has(restored.out, "  baked  ui/menu.ui (ui)"), "a repaired palette bakes again", .{});
+        const settled = try c.bake("out", &.{});
+        try expect(settled.code == 0 and has(settled.out, "up to date"), "UI bundles with recorded dependencies settle to a no-op", .{});
+    }
+
+    // 3b'. The build system bakes a new snapshot directory whenever a source changes, all sharing one cache: a dependency
+    // edit made in the second snapshot must rebake the bundle, not serve what the first snapshot's files produced.
+    if (overlay != null) {
+        try copyTree(a, io, c.path("src"), c.path("snap1"));
+        try copyTree(a, io, c.path("src"), c.path("snap2"));
+        const first_snap = try c.bakeFrom("snap1", "snap-out", "snap-cache", &.{"--verbose"});
+        try expect(first_snap.code == 0 and has(first_snap.out, "  baked  ui/menu.ui (ui)"), "the first snapshot bakes the bundle", .{});
+        const second_snap = try c.bakeFrom("snap2", "snap-out2", "snap-cache", &.{"--verbose"});
+        try expect(second_snap.code == 0 and count(second_snap.out, "  baked ") == 0, "an identical snapshot is served from the cache", .{});
+        try c.write("snap2/ui/palette.json", "{\"gold\": \"#FFD702\"}\n");
+        const edited_snap = try c.bakeFrom("snap2", "snap-out2", "snap-cache", &.{"--verbose"});
+        try expect(edited_snap.code == 0 and has(edited_snap.out, "  baked  ui/menu.ui (ui)"), "a palette edit in another snapshot directory rebakes the bundle", .{});
+    }
+
+    // 3c. Bakes that share one cache take turns: four at once, several rounds, no failures and identical outputs.
+    try concurrent(c);
+
+    // 4. A deleted source removes its outputs.
+    try expect(c.exists("out/gen/sprite_set_hero.zig"), "sprite set generated source exists before the delete", .{});
+    try cwd.deleteTree(io, c.path("src/sprites"));
+    const fourth = try c.bake("out", &.{});
+    try expect(fourth.code == 0 and has(fourth.out, "removed 1"), "deleting the sprite set should remove its generated file", .{});
+    try expect(!c.exists("out/gen/sprite_set_hero.zig"), "stale generated file survived", .{});
+    const main_pack_4 = try c.read("out/main.gkpack");
+    const pack4 = try assets.Pack.parse(try alignedCopy(a, main_pack_4));
+    try expect(pack4.find(assets.idOfPath("sprites/hero.sprites")) == null, "deleted sprite set is still in the pack", .{});
+
+    // 5. A bake from scratch is byte-identical to the incremental result.
+    const fresh = try c.bake("fresh", &.{ "--cache", c.path("cache-fresh") });
+    try expect(fresh.code == 0, "fresh bake exit", .{});
+    inline for (.{ "main.gkpack", "boot.gkpack", "assets.zig", "asset-bake.outputs" }) |name| {
+        try expect(std.mem.eql(u8, try c.read("out/" ++ name), try c.read("fresh/" ++ name)), "{s} differs between incremental and fresh bakes", .{name});
+    }
+
+    // 6. --check changes nothing and says whether the outputs are current.
+    const check_ok = try c.bake("out", &.{"--check"});
+    try expect(check_ok.code == 0 and has(check_ok.out, "up to date"), "--check on current outputs exits 0", .{});
+    try c.write("src/data/blob.bin", "changed blob\n");
+    const check_old = try c.bake("out", &.{"--check"});
+    try expect(check_old.code == 2 and has(check_old.out, "out of date"), "--check on stale outputs exits 2", .{});
+    try expect(!std.mem.eql(u8, "changed blob\n", ""), "unreachable", .{});
+    const check_again = try c.bake("out", &.{"--check"});
+    try expect(check_again.code == 2, "--check wrote nothing, so it is still out of date", .{});
+
+    // 7. Errors name the file and the reason, and nothing is written.
+    const before = try c.read("out/main.gkpack");
+    try c.write("src/textures/stray.xyz", "?");
+    const unknown = try c.bake("out", &.{});
+    try expect(unknown.code == 1 and has(unknown.err, "textures/stray.xyz: error: unknown asset kind"), "unknown extension error", .{});
+    try c.remove("src/textures/stray.xyz");
+    try c.write("src/textures/bad.png.import.zon", ".{ .bogus = 1 }\n");
+    try c.write("src/textures/bad.png", try c.read("src/textures/hero.png"));
+    const unknown_key = try c.bake("out", &.{});
+    try expect(unknown_key.code == 1 and has(unknown_key.err, "bad.png.import.zon"), "unknown settings key names the sidecar", .{});
+    try c.remove("src/textures/bad.png.import.zon");
+    try c.write("src/textures/hero.jpg", try c.read("src/textures/photo.jpg"));
+    try c.write("src/textures/hero.jpg.import.zon", ".{ .astc = .none }\n");
+    const clash = try c.bake("out", &.{});
+    try expect(clash.code == 1 and has(clash.err, "generated name 'hero'"), "name collision is an error", .{});
+    try expect(std.mem.eql(u8, before, try c.read("out/main.gkpack")), "a failed bake changed an output", .{});
+    try c.remove("src/textures/hero.jpg");
+    try c.remove("src/textures/hero.jpg.import.zon");
+    try c.write("src/textures/orphan.png.import.zon", ".{}\n");
+    const orphan = try c.bake("out", &.{});
+    try expect(orphan.code == 1 and has(orphan.err, "orphan.png.import.zon: error: settings for 'orphan.png', which does not exist"), "orphan sidecar error", .{});
+    std.debug.print("asset-bake e2e: all checks passed\n", .{});
+}
+
+fn concurrent(c: Ctx) !void {
+    const cwd = Io.Dir.cwd();
+    const procs = 4;
+    var round: usize = 0;
+    while (round < 4) : (round += 1) {
+        var children: [procs]std.process.Child = undefined;
+        var outs: [procs][]const u8 = undefined;
+        for (&children, 0..) |*child, n| {
+            outs[n] = try std.fmt.allocPrint(c.a, "shared-out-{d}", .{n});
+            var argv: std.ArrayList([]const u8) = .empty;
+            try argv.appendSlice(c.a, &.{ c.baker, c.path("src"), c.path(outs[n]), "--cache", c.path("shared-cache") });
+            if (c.ui_bake) |ui| try argv.appendSlice(c.a, &.{ "--ui-bake", ui });
+            child.* = try std.process.spawn(c.io, .{ .argv = argv.items, .stdout = .ignore, .stderr = .inherit });
+        }
+        for (&children, 0..) |*child, n| {
+            const term = try child.wait(c.io);
+            try expect(term == .exited and term.exited == 0, "concurrent bake {d} in round {d} failed", .{ n, round });
+        }
+        // Start the next round from a different state: drop the first output so it is rebuilt from the cache.
+        if (round == 1) try cwd.deleteTree(c.io, c.path(outs[0]));
+    }
+    const reference = try c.read("shared-out-0/main.gkpack");
+    for (1..procs) |n| {
+        const name = try std.fmt.allocPrint(c.a, "shared-out-{d}/main.gkpack", .{n});
+        try expect(std.mem.eql(u8, reference, try c.read(name)), "concurrent bakes produced different packs", .{});
+    }
+    std.debug.print("4 concurrent bakes x 4 rounds sharing one cache: all succeeded, identical packs\n\n", .{});
+}
+
+fn alignedCopy(a: Allocator, bytes: []const u8) ![]align(assets.alignment) u8 {
+    const out = try a.alignedAlloc(u8, .@"16", bytes.len);
+    @memcpy(out, bytes);
+    return out;
+}
+
+fn count(text: []const u8, needle: []const u8) usize {
+    var n: usize = 0;
+    var at: usize = 0;
+    while (std.mem.find(u8, text[at..], needle)) |i| {
+        n += 1;
+        at += i + needle.len;
+    }
+    return n;
+}
+
+fn checkPacks(a: Allocator, main_bytes: []const u8, boot_bytes: []const u8, ids: []const u8) !void {
+    const main_pack = try assets.Pack.parse(try alignedCopy(a, main_bytes));
+    const boot_pack = try assets.Pack.parse(try alignedCopy(a, boot_bytes));
+    try main_pack.verify();
+    try boot_pack.verify();
+    const expect_main = [_]struct { []const u8, assets.Kind }{
+        .{ "textures/hero.png", .texture },
+        .{ "textures/icon.png", .texture },
+        .{ "textures/photo.jpg", .texture },
+        .{ "fonts/test.ttf", .font },
+        .{ "fx/hit_spark.fx.zon", .particles },
+        .{ "config/factions.table.json", .config_table },
+        .{ "config/units.table.json", .config_table },
+        .{ "config/balance.constants.json", .config_constants },
+        .{ "sprites/hero.sprites", .sprite_set },
+        .{ "loc/ui.loc", .loc },
+    };
+    for (expect_main) |e| {
+        const found = main_pack.findKind(assets.idOfPath(e[0]), e[1]);
+        try expect(found != null, "main.gkpack lacks {s}", .{e[0]});
+    }
+    const expect_boot = [_]struct { []const u8, assets.Kind }{
+        .{ "audio/click.ogg", .audio },
+        .{ "audio/music.ogg", .audio },
+        .{ "data/blob.bin", .raw },
+    };
+    for (expect_boot) |e| try expect(boot_pack.findKind(assets.idOfPath(e[0]), e[1]) != null, "boot.gkpack lacks {s}", .{e[0]});
+    // Settings reached the payloads.
+    const music = boot_pack.find(assets.idOfPath("audio/music.ogg")).?;
+    try expect(music.flags & assets.flag_stream != 0, "music.ogg should carry the stream flag", .{});
+    const click = boot_pack.find(assets.idOfPath("audio/click.ogg")).?;
+    try expect(click.flags & assets.flag_stream == 0, "click.ogg should not stream", .{});
+    const icon = try assets.texture.parse(main_pack.find(assets.idOfPath("textures/icon.png")).?.payload);
+    try expect(icon.header.format == .astc and icon.header.width == 16 and icon.header.height == 16, "icon.png: astc, downscaled to 16", .{});
+    const hero = try assets.texture.parse(main_pack.find(assets.idOfPath("textures/hero.png")).?.payload);
+    try expect(hero.header.format == .png and hero.header.nearest and hero.header.mips and hero.header.premultiplied, "hero.png header", .{});
+    const photo = try assets.texture.parse(main_pack.find(assets.idOfPath("textures/photo.jpg")).?.payload);
+    try expect(photo.header.format == .jpeg, "photo.jpg is jpeg", .{});
+    try expect(has(ids, "pub const Texture = enum(u64)"), "assets.zig has the Texture enum", .{});
+    try expect(has(ids, "hero = 0x"), "assets.zig names hero", .{});
+}
+
+fn copyTree(a: Allocator, io: Io, from: []const u8, to: []const u8) !void {
+    const cwd = Io.Dir.cwd();
+    var src = try cwd.openDir(io, from, .{ .iterate = true });
+    defer src.close(io);
+    try cwd.createDirPath(io, to);
+    var dst = try cwd.openDir(io, to, .{});
+    defer dst.close(io);
+    var walker = try src.walk(a);
+    defer walker.deinit();
+    while (try walker.next(io)) |e| {
+        switch (e.kind) {
+            .directory => try dst.createDirPath(io, e.path),
+            .file => {
+                if (std.fs.path.dirname(e.path)) |d| try dst.createDirPath(io, d);
+                const data = try src.readFileAlloc(io, e.path, a, .limited(1 << 28));
+                try dst.writeFile(io, .{ .sub_path = e.path, .data = data });
+            },
+            else => {},
+        }
+    }
+}

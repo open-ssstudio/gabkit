@@ -6,21 +6,20 @@ const sdl = host.sdl;
 const ui = host.ui;
 const anim = @import("gk_anim");
 const Rng = @import("gk_rng").Rng;
-const horde_set = @import("horde_set");
+const gk_assets = @import("gk_assets");
+const baked = @import("assets");
+const horde_set = baked.sprite_set_horde;
 const common = @import("demo-common.zig");
 const Hud = common.Hud;
 const cpuTime = common.cpuTime;
 const ensureParent = common.ensureParent;
 const finishEncoder = common.finishEncoder;
 
-const blob_file = @embedFile("horde_blob");
-const blob: [blob_file.len:0]u8 align(4) = blob_file.*;
+// The pack is baked by `gk-asset-bake` from the `horde.sprites` folder; its blob and pages are slices of this copy.
+const pack_file = @embedFile("horde_pack");
+const pack_bytes: [pack_file.len]u8 align(gk_assets.alignment) = pack_file.*;
+const horde_id = @intFromEnum(baked.SpriteSet.horde);
 const page_count = @import("horde_options").page_count;
-const page_pngs: [page_count][]const u8 = pages: {
-    var pages: [page_count][]const u8 = undefined;
-    for (&pages, 0..) |*png, i| png.* = @embedFile(std.fmt.comptimePrint("horde_page_{d}", .{i}));
-    break :pages pages;
-};
 
 const arena_w: f32 = 1080;
 const arena_h: f32 = 2160;
@@ -218,7 +217,15 @@ const Demo = struct {
             .scratch = &.{},
             .events = &.{},
         };
-        d.set = try anim.SpriteSet.load(&blob);
+        const pack = try gk_assets.Pack.parse(&pack_bytes);
+        const blob = (pack.findKind(horde_id, .sprite_set) orelse return error.MissingSpriteSet).payload;
+        var page_pngs: [page_count][]const u8 = undefined;
+        for (&page_pngs, 0..) |*page, i| {
+            page.* = (pack.findKind(gk_assets.pageId(horde_id, @intCast(i), false), .sprite_page) orelse return error.MissingSpritePage).payload;
+        }
+        // The pack holds exactly the pages this build expects.
+        if (pack.find(gk_assets.pageId(horde_id, page_count, false)) != null) return error.UnexpectedSpritePage;
+        d.set = try anim.SpriteSet.load(blob);
         d.drawer = try gpu.Drawer.init(a, device, .{ .linear = true });
         errdefer d.drawer.deinit();
         d.sheet = try d.drawer.loadSpriteSheet(d.set, &page_pngs, .{});

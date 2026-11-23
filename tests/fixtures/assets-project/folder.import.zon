@@ -1,0 +1,5 @@
+// Defaults for the whole asset root. Files ending in an `ignore` suffix are not assets.
+.{
+    .pack = "main",
+    .ignore = .{ ".psd", "NOTES.md" },
+}
