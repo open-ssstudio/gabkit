@@ -355,6 +355,47 @@ test "an input edited between keying and baking is never stored under the old ke
     try std.testing.expect(std.mem.find(u8, pack, "OggS-edited") == null);
 }
 
+const EditAfterRead = struct {
+    p: *Project,
+    file: []const u8,
+    path: []const u8,
+    to: []const u8,
+    fired: bool = false,
+
+    fn hook(userdata: ?*anyopaque, file: []const u8) void {
+        const e: *EditAfterRead = @ptrCast(@alignCast(userdata.?));
+        if (e.fired or !std.mem.eql(u8, file, e.file)) return;
+        e.fired = true;
+        e.p.write(e.path, e.to) catch @panic("edit failed");
+    }
+};
+
+test "an input edited while the content key is being computed is never stored under the old key" {
+    const p = try Project.init();
+    defer p.deinit();
+    var edit: EditAfterRead = .{ .p = p, .file = "a.ogg", .path = "src/a.ogg", .to = "OggS-edited" };
+    var out: Io.Writer.Allocating = .init(p.arena.allocator());
+    var err: Io.Writer.Allocating = .init(p.arena.allocator());
+    const racy = try lib.run(std.testing.allocator, std.testing.io, .{
+        .source = p.path("src"),
+        .out = p.path("out"),
+        .cache = p.path("cache"),
+        .identity = .{ 1, 2 },
+        .after_key_read = EditAfterRead.hook,
+        .after_key_read_userdata = &edit,
+    }, &out.writer, &err.writer);
+    try std.testing.expect(edit.fired);
+    try std.testing.expectEqual(lib.Status.ok, racy.status);
+    // The key read the old bytes and the bake the new ones: the run says so and caches nothing under that key.
+    try std.testing.expect(has(err.written(), "changed while the asset was being baked"));
+    try p.write("src/a.ogg", "OggS-a");
+    const undone = try p.bake(.{});
+    try std.testing.expectEqual(lib.Status.ok, undone.outcome.status);
+    const pack = try p.read("out/main.gkpack");
+    try std.testing.expect(std.mem.find(u8, pack, "OggS-a") != null);
+    try std.testing.expect(std.mem.find(u8, pack, "OggS-edited") == null);
+}
+
 fn runLoop(p: *Project, ui: []const u8, check: bool, rounds: usize, failures: *std.atomic.Value(u32)) void {
     var path_bufs: [3][512]u8 = undefined;
     const src = std.fmt.bufPrint(&path_bufs[0], "{s}/src", .{p.base}) catch unreachable;

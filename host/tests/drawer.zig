@@ -2625,6 +2625,7 @@ test "a reloadable texture swaps pixels and size at a frame boundary, keeps its 
 
     // A size change: the token keeps its handle, textureInfo reports the new size, the slot is refreshed by the game.
     before = counters.*;
+    const stale = tex; // the game's copy from before the swap: it still says 2x2
     const bigger = try drawer.loadRgbaWithOptions(&blue, 4, 4, 16, .{ .reloadable = true });
     drawer.adoptReload(tex, bigger);
     try Draw.frame(&drawer, tex, target, white);
@@ -2644,7 +2645,8 @@ test "a reloadable texture swaps pixels and size at a frame boundary, keeps its 
     drawer.adoptReload(tex, a);
     const b = try drawer.loadRgbaWithOptions(&red4, 4, 4, 16, .{ .reloadable = true });
     drawer.adoptReload(tex, b);
-    drawer.releaseTexture(tex);
+    // Released through the stale copy: the drawer subtracts what the entry holds, not what the copy says.
+    drawer.releaseTexture(stale);
     try drawer.flushLazy();
     try std.testing.expectEqual(resident_base, drawer.resident_bytes);
     try std.testing.expectEqual(@as(usize, 0), drawer.lazy_swaps.items.len);

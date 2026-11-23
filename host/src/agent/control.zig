@@ -1324,6 +1324,48 @@ test "an unauthenticated connection is dropped after a while" {
     try std.testing.expect(c.client == net.invalid);
 }
 
+const PushProbe = struct {
+    begun: u32 = 0,
+    aborted: u32 = 0,
+    fn begin(userdata: ?*anyopaque, name: []const u8, size: u64) anyerror!void {
+        _ = name;
+        _ = size;
+        const p: *PushProbe = @ptrCast(@alignCast(userdata.?));
+        p.begun += 1;
+    }
+    fn chunk(userdata: ?*anyopaque, offset: u64, bytes: []const u8) anyerror!void {
+        _ = userdata;
+        _ = offset;
+        _ = bytes;
+    }
+    fn end(userdata: ?*anyopaque, hash: ?u64, w: *Writer) anyerror!void {
+        _ = userdata;
+        _ = hash;
+        try w.writeAll("{}");
+    }
+    fn abort(userdata: ?*anyopaque) void {
+        const p: *PushProbe = @ptrCast(@alignCast(userdata.?));
+        p.aborted += 1;
+    }
+};
+
+test "removing the push sink aborts an upload in progress once, and a client that leaves afterwards calls nothing" {
+    if (comptime !@import("host_options").asset_hot_reload) return error.SkipZigTest;
+    const r = try Rig.create();
+    defer r.destroy();
+    var probe: PushProbe = .{};
+    r.agent.setPushSink(.{ .userdata = &probe, .begin = PushProbe.begin, .chunk = PushProbe.chunk, .end = PushProbe.end, .abort = PushProbe.abort });
+    try r.expectReply("{\"cmd\":\"push\",\"action\":\"begin\",\"name\":\"main.gkpack\",\"size\":100}", &.{"\"ok\":true"});
+    try std.testing.expectEqual(@as(u32, 1), probe.begun);
+    try std.testing.expect(r.ctl().pushing != null);
+    // What `Reload.deinit` does before it frees the upload buffer.
+    r.agent.setPushSink(null);
+    try std.testing.expectEqual(@as(u32, 1), probe.aborted);
+    try std.testing.expect(r.ctl().pushing == null);
+    r.ctl().dropClient();
+    try std.testing.expectEqual(@as(u32, 1), probe.aborted);
+}
+
 test "scripts, recording and quit through live control" {
     const r = try Rig.create();
     defer r.destroy();

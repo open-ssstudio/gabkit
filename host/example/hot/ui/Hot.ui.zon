@@ -9,7 +9,7 @@
                 .name = "Title",
                 .offset = .{ 20, 20 },
                 .size = .{ .w = 320, .h = 40 },
-                .text = .{ .style = "ui", .str = "title" },
+                .text = .{ .style = "ui", .str = .{ .key = "UI.title" } },
             },
             .{
                 .name = "Speed",

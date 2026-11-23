@@ -1582,7 +1582,8 @@ pub const Drawer = struct {
             if (entry.follows) |token| token.redirect = null;
             if (entry.texture) |real| {
                 sdl.SDL_ReleaseGPUTexture(drawer.device.handle, real);
-                drawer.resident_bytes -|= texture.bytes;
+                // The entry knows what it holds now; the caller's copy of the token may predate a reload swap.
+                drawer.resident_bytes -|= entry.bytes;
             }
             drawer.freeLazyJob(entry);
             for (drawer.lazy_work.items, 0..) |queued, i| {

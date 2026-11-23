@@ -42,6 +42,9 @@ pub const Options = struct {
     /// edit a source inside the window between keying and baking.
     before_bake: ?*const fn (userdata: ?*anyopaque, asset_path: []const u8) void = null,
     before_bake_userdata: ?*anyopaque = null,
+    /// Test hook: runs right after an input file was read for the content key, with its path relative to the source.
+    after_key_read: ?*const fn (userdata: ?*anyopaque, file: []const u8) void = null,
+    after_key_read_userdata: ?*anyopaque = null,
 };
 
 /// A hash of the running executable: a rebuilt baker may bake differently, so it invalidates the cache.
@@ -365,11 +368,20 @@ const Runner = struct {
         h.framed(try asset.settings.canonical(r.a));
         h.framed(asset.path);
         h.framed(asset.name);
+        // Each input is read once: its digest feeds both the content key and the files key, so an edit between two reads
+        // cannot leave the object stored under a key that names other bytes than the files key recorded.
+        var fh: cache.Hasher = .{};
         for (asset.files) |file| {
             h.framed(file);
-            cache.hashFile(r.gpa, r.io, r.root, file, &h) catch |e| {
+            fh.framed(file);
+            if (r.fileDigest(file)) |digest| {
+                h.key(digest);
+                fh.key(digest);
+            } else |e| {
                 r.diags.err(file, "cannot read: {s}", .{@errorName(e)});
-            };
+                fh.int(u8, 0xff);
+            }
+            if (r.opts.after_key_read) |hook| hook(r.opts.after_key_read_userdata, file);
         }
         switch (asset.settings) {
             .config_table => |s| {
@@ -383,7 +395,7 @@ const Runner = struct {
             else => {},
         }
         r.base_keys[i] = h.final();
-        r.file_keys[i] = try r.filesKey(i);
+        r.file_keys[i] = fh.final();
         // A UI bundle also depends on files its bake read outside its folder (palette, textures, font map). The last bake
         // recorded them in `deps/<base key>.txt`; their contents join the key. No record yet: the base key, which has no
         // object, so the bundle bakes and records its files.
@@ -397,8 +409,15 @@ const Runner = struct {
         var h: cache.Hasher = .{};
         for (r.list[i].files) |file| {
             h.framed(file);
-            cache.hashFile(r.gpa, r.io, r.root, file, &h) catch h.int(u8, 0xff);
+            if (r.fileDigest(file)) |digest| h.key(digest) else |_| h.int(u8, 0xff);
         }
+        return h.final();
+    }
+
+    /// The digest of one input file's bytes.
+    fn fileDigest(r: *Runner, file: []const u8) !Key {
+        var h: cache.Hasher = .{};
+        try cache.hashFile(r.gpa, r.io, r.root, file, &h);
         return h.final();
     }
 

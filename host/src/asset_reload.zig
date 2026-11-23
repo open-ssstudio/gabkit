@@ -63,7 +63,8 @@ pub const Options = struct {
     mixer: ?*audio.Mixer = null,
     /// Seconds between looks at the source folder.
     poll_seconds: f32 = 1,
-    /// Crossfade of a reloaded music stream; keep it well under `poll_seconds` (the old stream's bytes live one more reload).
+    /// Crossfade of a reloaded music stream. The old stream keeps its slot until the fade ends, and a reload needs a free
+    /// slot (it retries each tick), so keep it short against how often a game reloads music.
     music_fade: f32 = 0.25,
     on_reload: ?Callback = null,
     userdata: ?*anyopaque = null,
@@ -120,6 +121,13 @@ const Impl = struct {
     last_error: ?[]u8 = null,
     ui: UiPtr = null,
     queued: ?PackBuf = null,
+    force_poll: bool = false,
+    /// Folders of the source tree the poll ignores: the bake's output and cache when they sit inside it (else every
+    /// bake would change the fingerprint and the watcher would bake once a second for ever).
+    skip: [2]?[]const u8 = .{ null, null },
+    /// The directory walk's scratch memory, kept between polls so a poll allocates nothing after the first.
+    walk_arena: ?*std.heap.ArenaAllocator = null,
+    agent: ?*agent_mod.Agent = null,
     upload: ?Upload = null,
     uploads_done: u32 = 0,
 
@@ -190,6 +198,13 @@ const Impl = struct {
         r.opts.out = try r.own(options.out);
         r.opts.cache = try r.own(options.cache);
         r.opts.pack = try r.own(options.pack) orelse unreachable;
+        if (r.opts.source != null) {
+            r.skip = .{ try r.insideSource(r.opts.out), try r.insideSource(r.opts.cache) };
+            // On the heap: an arena must not move once it has handed out memory, and `init` returns `Impl` by value.
+            const arena = try gpa.create(std.heap.ArenaAllocator);
+            arena.* = .init(gpa);
+            r.walk_arena = arena;
+        }
         // The fingerprint comes first: an edit during the first bake is then seen by the first poll.
         if (r.opts.source != null) r.fingerprint = r.sourceFingerprint() catch 0;
         if (options.initial) |bytes| {
@@ -202,8 +217,16 @@ const Impl = struct {
     }
 
     pub fn deinit(r: *Impl) void {
+        // The agent may outlive the reloader (it is torn down after): it must not call back into freed memory.
+        if (r.agent) |a| a.setPushSink(null);
+        r.agent = null;
         if (r.upload) |u| r.gpa.free(u.bytes);
+        r.upload = null;
         if (r.queued) |q| q.free(r.gpa);
+        if (r.walk_arena) |a| {
+            a.deinit();
+            r.gpa.destroy(a);
+        }
         for (r.entries.items) |e| switch (e.what) {
             .texture => |s| r.gpa.destroy(s),
             .music => |s| r.gpa.destroy(s),
@@ -225,6 +248,32 @@ const Impl = struct {
         errdefer r.gpa.free(copy);
         try r.owned.append(r.gpa, copy);
         return copy;
+    }
+
+    /// `path` relative to the source folder when it lies inside it (compared as normalised paths, no file system access),
+    /// else null.
+    fn insideSource(r: *Impl, path: ?[]const u8) !?[]const u8 {
+        const p = path orelse return null;
+        const src = try std.fs.path.resolveAlloc(r.gpa, &.{r.opts.source.?});
+        defer r.gpa.free(src);
+        const full = try std.fs.path.resolveAlloc(r.gpa, &.{p});
+        defer r.gpa.free(full);
+        if (std.fs.path.isAbsolute(src) != std.fs.path.isAbsolute(full)) return null;
+        const here = std.mem.eql(u8, src, ".");
+        if (here) {
+            if (std.mem.startsWith(u8, full, "..") or std.fs.path.isAbsolute(full)) return null;
+            return try r.own(full);
+        }
+        if (full.len <= src.len or !std.mem.startsWith(u8, full, src) or full[src.len] != '/') return null;
+        return try r.own(full[src.len + 1 ..]);
+    }
+
+    fn isSkipped(r: *const Impl, path: []const u8) bool {
+        for (r.skip) |maybe| {
+            const prefix = maybe orelse continue;
+            if (std.mem.startsWith(u8, path, prefix) and (path.len == prefix.len or path[prefix.len] == '/')) return true;
+        }
+        return false;
     }
 
     fn copyPack(r: *Impl, bytes: []const u8) !PackBuf {
@@ -258,6 +307,7 @@ const Impl = struct {
     /// Makes `get assets` and live `push` work (agent control). `name` of the query is "assets".
     pub fn attachAgent(r: *Impl, a: *agent_mod.Agent) !void {
         try a.registerQuery("assets", r, queryAssets);
+        r.agent = a;
         a.setPushSink(.{ .userdata = r, .begin = pushBegin, .chunk = pushChunk, .end = pushEnd, .abort = pushAbort });
     }
 
@@ -374,10 +424,12 @@ const Impl = struct {
             out.failed = !out.reloaded and r.last_error != null;
         } else if (r.opts.source != null) {
             r.timer += dt;
-            if (r.timer >= r.opts.poll_seconds) {
+            if (r.timer >= r.opts.poll_seconds or r.force_poll) {
                 r.timer = 0;
+                const forced = r.force_poll;
+                r.force_poll = false;
                 const fp = r.sourceFingerprint() catch r.fingerprint;
-                if (fp != r.fingerprint) {
+                if (fp != r.fingerprint or forced) {
                     r.fingerprint = fp;
                     out.reloaded = r.bakeAndAdopt();
                     out.failed = !out.reloaded and r.last_error != null;
@@ -387,18 +439,21 @@ const Impl = struct {
         return out;
     }
 
-    /// Reloads from `bytes` now (a pack made elsewhere); the bytes are copied. For tests and for games with their own
-    /// transport. Returns whether a reload landed.
+    /// Queues a reload from `bytes` (a pack made elsewhere; the bytes are copied) for the next `tick`, like a push: it
+    /// never applies directly, so it cannot overlap a sprite sheet that is still landing or a second reload in the same
+    /// tick. A pack queued over an unapplied one replaces it. Returns false when the copy failed (see `diagnostic()`).
     pub fn reloadPack(r: *Impl, bytes: []const u8) bool {
         const copy = r.copyPack(bytes) catch |err| return r.fail("pack: {s}", .{@errorName(err)});
-        return r.adopt(copy);
+        if (r.queued) |old| old.free(r.gpa);
+        r.queued = copy;
+        return true;
     }
 
-    /// Checks the sources now and reloads if a bake changed the pack, ignoring the poll timer.
+    /// Makes the next `tick` check the sources and bake, ignoring the poll timer. Returns false without a source.
     pub fn reloadNow(r: *Impl) bool {
         if (r.opts.source == null) return false;
-        r.fingerprint = r.sourceFingerprint() catch r.fingerprint;
-        return r.bakeAndAdopt();
+        r.force_poll = true;
+        return true;
     }
 
     fn stepLanding(r: *Impl) bool {
@@ -435,7 +490,7 @@ const Impl = struct {
             if (!e.retry) continue;
             e.retry = false;
             const asset = view.findKind(e.id, .audio) orelse continue;
-            r.applyAudio(e, asset.payload);
+            _ = r.applyAudio(e, asset.payload);
         }
     }
 
@@ -515,8 +570,13 @@ const Impl = struct {
             staged += 1;
         }
 
-        // Commit. From here on nothing fails the reload as a whole.
+        // Commit. From here on nothing fails the reload as a whole; a watched asset that fails to commit leaves its own
+        // diagnostic, so the previous one is cleared first.
         keep = true;
+        if (r.last_error) |old| {
+            r.gpa.free(old);
+            r.last_error = null;
+        }
         if (r.previous) |p| p.free(r.gpa);
         r.previous = r.current;
         r.current = next;
@@ -537,16 +597,11 @@ const Impl = struct {
                     if (r.reloadTexture(s, e.id, next.view)) reloaded += 1 else failed += 1;
                 },
                 .clip, .music => if (e.changed) {
-                    r.applyAudio(e, asset.payload);
-                    if (e.retry) failed += 1 else reloaded += 1;
+                    if (r.applyAudio(e, asset.payload)) reloaded += 1 else failed += 1;
                 },
             }
         }
         r.generation += 1;
-        if (r.last_error) |old| {
-            r.gpa.free(old);
-            r.last_error = null;
-        }
         std.log.scoped(.asset_reload).info("reload {d}: {d} ids changed, {d} watched assets reloaded, {d} failed", .{ r.generation, changes.items.len, reloaded, failed });
         if (r.opts.on_reload) |cb| cb(r.opts.userdata, &.{ .generation = r.generation, .changes = changes.items, .reloaded = reloaded, .failed = failed });
         return true;
@@ -584,28 +639,37 @@ const Impl = struct {
         return true;
     }
 
-    fn applyAudio(r: *Impl, e: *Entry, payload: []const u8) void {
-        const m = r.opts.mixer orelse return;
+    /// Hands an audio payload to the mixer. False when it failed to decode (`diagnostic()` says why) or must be retried
+    /// at a later `tick` (the command ring or stream table was full).
+    fn applyAudio(r: *Impl, e: *Entry, payload: []const u8) bool {
+        const m = r.opts.mixer orelse return true;
         switch (e.what) {
             .clip => |clip| {
+                // A full ring is known before the decode, which is the costly part.
+                if (!m.commandsHaveRoom()) {
+                    e.retry = true;
+                    return false;
+                }
                 const queued = (if (isWav(payload)) m.reloadWav(clip, payload) else m.reloadOgg(clip, payload)) catch |err| {
                     _ = r.fail("clip {x} does not load: {s}; the old one stays", .{ e.id, @errorName(err) });
-                    return;
+                    return false;
                 };
                 e.retry = !queued;
+                return queued;
             },
             .music => |slot| {
                 const next = m.reloadStream(slot.stream, payload, slot.loop_start, r.opts.music_fade) catch |err| switch (err) {
                     error.CommandsFull, error.StreamCapacity => {
                         e.retry = true;
-                        return;
+                        return false;
                     },
                     else => {
                         _ = r.fail("music {x} does not load: {s}; the old one stays", .{ e.id, @errorName(err) });
-                        return;
+                        return false;
                     },
                 };
                 if (next) |id| slot.stream = id;
+                return true;
             },
             else => unreachable,
         }
@@ -618,12 +682,14 @@ const Impl = struct {
     fn sourceFingerprint(r: *Impl) !u64 {
         var dir = try Io.Dir.cwd().openDir(r.io, r.opts.source.?, .{ .iterate = true });
         defer dir.close(r.io);
-        var walker = try dir.walk(r.gpa);
+        const arena = r.walk_arena.?;
+        defer _ = arena.reset(.retain_capacity);
+        var walker = try dir.walk(arena.allocator());
         defer walker.deinit();
         var sum: u64 = 0;
         while (try walker.next(r.io)) |e| {
             if (e.kind != .file and e.kind != .sym_link) continue;
-            if (hasDotComponent(e.path)) continue;
+            if (hasDotComponent(e.path) or r.isSkipped(e.path)) continue;
             const stat = dir.statFile(r.io, e.path, .{}) catch continue;
             var h = std.hash.Wyhash.init(0);
             h.update(e.path);
@@ -718,7 +784,13 @@ fn BlobOps(comptime T: type) type {
         fn commit(slot: *anyopaque, tmp: *anyopaque) void {
             const s: *T = @ptrCast(@alignCast(slot));
             const t: *T = @ptrCast(@alignCast(tmp));
-            s.* = t.*;
+            // A catalog's diagnostics settings (`setLogging`, `setLogBuffer` and what it already reported) belong to the
+            // game, not to the blob: they carry over the reload.
+            if (comptime @hasField(T, "log_state")) {
+                const log_state = s.log_state;
+                s.* = t.*;
+                s.log_state = log_state;
+            } else s.* = t.*;
         }
         fn destroy(gpa: std.mem.Allocator, slot: *anyopaque, tmp: *anyopaque) void {
             gpa.destroy(@as(*T, @ptrCast(@alignCast(slot))));
@@ -801,6 +873,12 @@ fn SheetOps(comptime Set: type) type {
 
 const testing = std.testing;
 
+/// Queues `bytes` and runs one tick: whether a reload landed.
+fn land(r: *Impl, bytes: []const u8) bool {
+    if (!r.reloadPack(bytes)) return false;
+    return r.tick(0).reloaded;
+}
+
 const Num = struct {
     value: u32,
     bytes: []const u8,
@@ -836,7 +914,7 @@ test "a reload re-points every blob slot at the new pack, changed or not, and ke
 
     const p1 = try numPack(a, 10, 2, null);
     defer a.free(p1);
-    try testing.expect(r.reloadPack(p1));
+    try testing.expect(land(&r, p1));
     try testing.expectEqual(@as(u32, 10), one.value);
     try testing.expectEqual(@as(u32, 2), two.value);
     try testing.expectEqual(@as(u32, 1), r.generation);
@@ -845,12 +923,12 @@ test "a reload re-points every blob slot at the new pack, changed or not, and ke
     try testing.expect(@intFromPtr(two.bytes.ptr) >= @intFromPtr(new_bytes.ptr) and @intFromPtr(two.bytes.ptr) < @intFromPtr(new_bytes.ptr) + new_bytes.len);
 
     // Identical packs are not a reload.
-    try testing.expect(!r.reloadPack(p1));
+    try testing.expect(!land(&r, p1));
     try testing.expectEqual(@as(u32, 1), r.generation);
 
     const p2 = try numPack(a, 10, 20, null);
     defer a.free(p2);
-    try testing.expect(r.reloadPack(p2));
+    try testing.expect(land(&r, p2));
     try testing.expectEqual(@as(u32, 20), two.value);
     try testing.expectEqual(@as(u32, 2), r.generation);
 }
@@ -872,7 +950,7 @@ test "a pack that breaks a watched asset changes nothing and says why" {
     };
     const pb = try gk_assets.build(a, &bad);
     defer a.free(pb);
-    try testing.expect(!r.reloadPack(pb));
+    try testing.expect(!land(&r, pb));
     try testing.expectEqual(@as(u32, 1), one.value);
     try testing.expectEqual(@as(u32, 2), two.value);
     try testing.expectEqual(@as(u32, 0), r.generation);
@@ -883,7 +961,7 @@ test "a pack that breaks a watched asset changes nothing and says why" {
     var gone = [_]gk_assets.NewEntry{.{ .id = gk_assets.idOfPath("one"), .kind = .config_constants, .payload = &.{ 5, 0, 0, 0 } }};
     const pg = try gk_assets.build(a, &gone);
     defer a.free(pg);
-    try testing.expect(!r.reloadPack(pg));
+    try testing.expect(!land(&r, pg));
     try testing.expectEqual(@as(u32, 1), one.value);
 
     // A pack that fails its hash check is refused.
@@ -893,11 +971,11 @@ test "a pack that breaks a watched asset changes nothing and says why" {
     defer a.free(corrupt);
     @memcpy(corrupt, p1);
     corrupt[corrupt.len - 1] ^= 0xff;
-    try testing.expect(!r.reloadPack(corrupt));
+    try testing.expect(!land(&r, corrupt));
     try testing.expectEqual(@as(u32, 1), one.value);
 
     // The good one still lands afterwards, and clears the diagnostic.
-    try testing.expect(r.reloadPack(p1));
+    try testing.expect(land(&r, p1));
     try testing.expectEqual(@as(u32, 7), one.value);
     try testing.expect(r.diagnostic() == null);
 }
@@ -944,4 +1022,174 @@ test "a pushed pack is verified at its end and applied at the next tick, never i
     try Impl.queryAssets(&r, &qw);
     try testing.expect(std.mem.indexOf(u8, qw.buffered(), "\"generation\":1") != null);
     try testing.expect(std.mem.indexOf(u8, qw.buffered(), "\"uploads\":1") != null);
+}
+
+fn wavBytes(a: std.mem.Allocator, frames: u32, level: i16) ![]align(gk_assets.alignment) u8 {
+    const data_len = frames * 2;
+    const out = try a.alignedAlloc(u8, .fromByteUnits(gk_assets.alignment), 44 + data_len);
+    @memcpy(out[0..4], "RIFF");
+    std.mem.writeInt(u32, out[4..8], 36 + data_len, .little);
+    @memcpy(out[8..16], "WAVEfmt ");
+    std.mem.writeInt(u32, out[16..20], 16, .little);
+    std.mem.writeInt(u16, out[20..22], 1, .little);
+    std.mem.writeInt(u16, out[22..24], 1, .little);
+    std.mem.writeInt(u32, out[24..28], 48000, .little);
+    std.mem.writeInt(u32, out[28..32], 96000, .little);
+    std.mem.writeInt(u16, out[32..34], 2, .little);
+    std.mem.writeInt(u16, out[34..36], 16, .little);
+    @memcpy(out[36..40], "data");
+    std.mem.writeInt(u32, out[40..44], data_len, .little);
+    for (0..frames) |i| std.mem.writeInt(i16, out[44 + i * 2 ..][0..2], level, .little);
+    return out;
+}
+
+const hit_id = gk_assets.idOfPath("hit.wav");
+
+fn audioPack(a: std.mem.Allocator, one: u32, hit: []const u8) ![]align(gk_assets.alignment) u8 {
+    var b1: [4]u8 = undefined;
+    std.mem.writeInt(u32, &b1, one, .little);
+    var entries: [2]gk_assets.NewEntry = .{
+        .{ .id = gk_assets.idOfPath("one"), .kind = .config_constants, .payload = &b1 },
+        .{ .id = hit_id, .kind = .audio, .payload = hit },
+    };
+    return gk_assets.build(a, &entries);
+}
+
+test "reloadPack and reloadNow only queue: nothing applies outside tick, and two in a row make one reload per tick" {
+    if (!enabled) return error.SkipZigTest;
+    const a = testing.allocator;
+    const p0 = try numPack(a, 1, 2, null);
+    defer a.free(p0);
+    var r = try Impl.init(a, .{ .io = testing.io, .initial = p0 });
+    defer r.deinit();
+    const one = try r.watchBlob(Num, gk_assets.idOfPath("one"), .config_constants);
+    const p1 = try numPack(a, 10, 2, null);
+    defer a.free(p1);
+    const p2 = try numPack(a, 20, 2, null);
+    defer a.free(p2);
+
+    // Two quick calls (a double press of a reload key): neither touches the slots or the packs.
+    try testing.expect(r.reloadPack(p1));
+    try testing.expect(r.reloadPack(p2));
+    try testing.expectEqual(@as(u32, 1), one.value);
+    try testing.expectEqual(@as(u32, 0), r.generation);
+    try testing.expect(r.previous == null);
+    // The newest queued pack wins and applies once.
+    const out = r.tick(0);
+    try testing.expect(out.reloaded);
+    try testing.expectEqual(@as(u32, 20), one.value);
+    try testing.expectEqual(@as(u32, 1), r.generation);
+    try testing.expect(!r.tick(0).reloaded);
+    // Without a source there is nothing to bake.
+    try testing.expect(!r.reloadNow());
+}
+
+test "a clip that fails to decode in a reload leaves its diagnostic, counts as failed and keeps the old clip" {
+    if (!enabled) return error.SkipZigTest;
+    const a = testing.allocator;
+    var mixer = try audio.Mixer.initHeadless(a, .{ .voices = 2, .clips = 2 });
+    defer mixer.deinitHeadless();
+    const good = try wavBytes(a, 64, 1000);
+    defer a.free(good);
+    const p0 = try audioPack(a, 1, good);
+    defer a.free(p0);
+    const Seen = struct {
+        var failed: u32 = 0;
+        var reloaded: u32 = 0;
+        fn cb(userdata: ?*anyopaque, report: *const Report) void {
+            _ = userdata;
+            failed = report.failed;
+            reloaded = report.reloaded;
+        }
+    };
+    var r = try Impl.init(a, .{ .io = testing.io, .initial = p0, .mixer = &mixer, .on_reload = Seen.cb });
+    defer r.deinit();
+    const clip = try r.watchClip(hit_id, .{});
+
+    // The WAV header is intact but the format is not one SDL can load.
+    const bad = try wavBytes(a, 64, 1000);
+    defer a.free(bad);
+    std.mem.writeInt(u16, bad[20..22], 0x1234, .little);
+    const pb = try audioPack(a, 2, bad);
+    defer a.free(pb);
+    try testing.expect(land(&r, pb));
+    try testing.expect(r.diagnostic() != null);
+    try testing.expect(std.mem.indexOf(u8, r.diagnostic().?, "does not load") != null);
+    try testing.expectEqual(@as(u32, 1), Seen.failed);
+    try testing.expectEqual(@as(u32, 0), Seen.reloaded);
+    mixer.drainForTests();
+    try testing.expectEqual(@as(u32, 0), mixer.clipGeneration(clip));
+
+    // A good clip next time clears the diagnostic and counts as reloaded.
+    const better = try wavBytes(a, 32, -1000);
+    defer a.free(better);
+    const pg = try audioPack(a, 3, better);
+    defer a.free(pg);
+    try testing.expect(land(&r, pg));
+    try testing.expect(r.diagnostic() == null);
+    try testing.expectEqual(@as(u32, 1), Seen.reloaded);
+    mixer.drainForTests();
+    try testing.expectEqual(@as(u32, 1), mixer.clipGeneration(clip));
+}
+
+test "a full command ring defers the clip decode to a retry" {
+    if (!enabled) return error.SkipZigTest;
+    const a = testing.allocator;
+    var mixer = try audio.Mixer.initHeadless(a, .{ .voices = 2, .clips = 2 });
+    defer mixer.deinitHeadless();
+    const good = try wavBytes(a, 64, 1000);
+    defer a.free(good);
+    const p0 = try audioPack(a, 1, good);
+    defer a.free(p0);
+    var r = try Impl.init(a, .{ .io = testing.io, .initial = p0, .mixer = &mixer });
+    defer r.deinit();
+    const clip = try r.watchClip(hit_id, .{});
+    while (mixer.commandsHaveRoom()) _ = mixer.stopAll();
+    const better = try wavBytes(a, 32, -1000);
+    defer a.free(better);
+    const pg = try audioPack(a, 2, better);
+    defer a.free(pg);
+    try testing.expect(land(&r, pg));
+    try testing.expectEqual(@as(usize, 0), mixer.swaps.items.len);
+    mixer.drainForTests();
+    _ = r.tick(0); // the retry
+    mixer.drainForTests();
+    try testing.expectEqual(@as(u32, 1), mixer.clipGeneration(clip));
+}
+
+test "deinit with an upload in progress detaches the agent's sink first, so a later client drop frees nothing twice" {
+    if (!enabled) return error.SkipZigTest;
+    const a = testing.allocator;
+    const p0 = try numPack(a, 1, 2, null);
+    defer a.free(p0);
+    var ag: agent_mod.Agent = .{ .hz = 60, .gpa = a, .out_dir = "artifacts/unused", .frame = 1, .fixed_hz = 60 };
+    var r = try Impl.init(a, .{ .io = testing.io, .initial = p0 });
+    try r.attachAgent(&ag);
+    try Impl.pushBegin(&r, "main.gkpack", 64);
+    try Impl.pushChunk(&r, 0, "abc");
+    r.deinit();
+    // The sink is gone: a late abort from the agent has nothing to call (it would have freed the buffer a second time).
+    try testing.expect(ag.push_sink == null);
+}
+
+test "the poll ignores the bake's output and cache inside the source folder" {
+    if (!enabled) return error.SkipZigTest;
+    const a = testing.allocator;
+    const p0 = try numPack(a, 1, 2, null);
+    defer a.free(p0);
+    var r = try Impl.init(a, .{ .io = testing.io, .initial = p0, .source = "assets", .baker = "baker", .out = "assets/baked", .cache = "./assets/../assets/cache/x" });
+    defer r.deinit();
+    try testing.expectEqualStrings("baked", r.skip[0].?);
+    try testing.expectEqualStrings("cache/x", r.skip[1].?);
+    try testing.expect(r.isSkipped("baked/main.gkpack"));
+    try testing.expect(r.isSkipped("cache/x"));
+    try testing.expect(!r.isSkipped("bakedgoods/a.png"));
+    try testing.expect(!r.isSkipped("hero.png"));
+
+    var outside = try Impl.init(a, .{ .io = testing.io, .initial = p0, .source = "assets", .baker = "baker", .out = "out", .cache = "../elsewhere" });
+    defer outside.deinit();
+    try testing.expect(outside.skip[0] == null and outside.skip[1] == null);
+    var here = try Impl.init(a, .{ .io = testing.io, .initial = p0, .source = ".", .baker = "baker", .out = "baked" });
+    defer here.deinit();
+    try testing.expectEqualStrings("baked", here.skip[0].?);
 }

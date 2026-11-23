@@ -277,7 +277,12 @@ pub const Agent = struct {
     }
 
     /// Installs the receiver of live `push` uploads (null removes it). Called by `host.asset_reload`.
+    /// Removing it also aborts an upload in progress, so the removed receiver is never called again.
     pub fn setPushSink(a: *Agent, sink: ?PushSink) void {
+        if (sink == null) if (live_on) if (a.control) |c| if (c.pushing) |old| {
+            old.abort(old.userdata);
+            c.pushing = null;
+        };
         a.push_sink = sink;
     }
 

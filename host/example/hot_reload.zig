@@ -41,6 +41,7 @@ const Game = struct {
     pub const config: host.app.Config = .{ .title = "GabKit asset hot reload example", .width = 360, .height = 640 };
     const a = std.heap.c_allocator;
     const Sheet = host.asset_reload.SheetSlot(gk_anim.SpriteSet);
+    const Bridge = ui.LocBridge(gk_loc.Catalog);
 
     drawer: gpu.Drawer,
     engine: host.text.Engine,
@@ -48,6 +49,9 @@ const Game = struct {
     assets: host.asset_reload.Reload,
     ui_reload: host.ui_reload.Reload,
     screen: ui.Screen,
+    /// Localizes the screen's `.str = .{ .key = ... }` nodes. A reloaded catalog does not reach it by itself: `onReload`
+    /// tells it to switch to the (refreshed) catalog slot.
+    bridge: Bridge,
     hero: *host.asset_reload.TextureSlot,
     sheet: *Sheet,
     speed: *Speed,
@@ -108,6 +112,9 @@ const Game = struct {
             game.screen.deinit();
         }
         try game.bind(&game.screen);
+        game.bridge = try Bridge.init(a, game.catalog, "en", false, .{});
+        errdefer game.bridge.deinit();
+        try game.bridge.attach(&game.screen);
         A.attachUi(&game.ui_reload);
         try A.attachAgent(&ctx.agent);
         try ctx.agent.registerQuery("hot", game, queryHot);
@@ -115,7 +122,6 @@ const Game = struct {
     }
 
     fn bind(_: *Game, screen: *ui.Screen) !void {
-        try screen.node(screen.runtime.find("Title").?).reserveText(96, null);
         try screen.node(screen.runtime.find("Speed").?).reserveText(32, null);
     }
 
@@ -128,6 +134,8 @@ const Game = struct {
     fn onReload(userdata: ?*anyopaque, report: *const host.asset_reload.Report) void {
         const game: *Game = @ptrCast(@alignCast(userdata));
         game.reloads_seen = report.generation;
+        // The slot already holds the new catalog; the bridge re-localizes every attached screen from it.
+        game.bridge.switchTo(game.catalog, "en", false) catch |err| std.log.warn("loc bridge: {s}", .{@errorName(err)});
         std.debug.print("assets reloaded: generation {d}, {d} ids changed, {d} watched reloaded, {d} failed\n", .{ report.generation, report.changes.len, report.reloaded, report.failed });
     }
 
@@ -141,8 +149,6 @@ const Game = struct {
 
     fn showText(game: *Game) !void {
         var buf: [64]u8 = undefined;
-        const title = game.screen.node(game.screen.runtime.find("Title").?);
-        try title.set(.text, .{ .literal = game.catalog.plain(game.catalog.find("UI.title") orelse return error.NoTitle) });
         const speed = game.screen.node(game.screen.runtime.find("Speed").?);
         try speed.set(.text, .{ .literal = try std.fmt.bufPrint(&buf, "{d}", .{game.speed.value}) });
     }
@@ -213,6 +219,7 @@ const Game = struct {
     }
 
     pub fn quit(game: *Game, ctx: *host.app.Context) void {
+        game.bridge.deinit(); // before the screen it localizes
         game.ui_reload.removeScreen(ctx, &game.screen);
         game.screen.deinit();
         game.ui_reload.deinit();

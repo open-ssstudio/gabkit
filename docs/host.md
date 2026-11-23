@@ -505,22 +505,32 @@ const config = try assets.watchBlob(Constants, ids.Constants.balance.id(), .conf
 const loc = try assets.watchBlob(gk_loc.Catalog, gk_assets.localeId(ids.Loc.ui.id(), "en"), .loc_blob);
 const click = try assets.watchClip(ids.Audio.click.id(), .{});                // audio.ClipId, stable
 const music = try assets.watchMusic(ids.Audio.music.id(), .{ .loop = true }); // *MusicSlot: .stream changes on reload
-try assets.attachUi(&ui_reload);   // ui_reload.Reload: ticked from the same call
+assets.attachUi(&ui_reload);       // ui_reload.Reload: ticked from the same call
 try assets.attachAgent(&ctx.agent); // `get assets`, and live `gk-ctl push`
 // in tick(dt), before reading slots:  _ = assets.tick(dt);
 ```
 
 - **Where it runs.** `tick` runs on the game thread outside the compose window (it asserts that). The watcher polls the
   source folder once a second of `dt`, bakes (a blocking subprocess; a change usually costs tens of milliseconds, a
-  cold bake more), reads the pack and applies it. Without `source` nothing polls; `gk-ctl push` queues a verified pack
+  cold bake more), reads the pack and applies it. The poll allocates nothing after the first; a `source` that contains
+  the bake's `out` or cache folder ignores them (they are not inputs). Without `source` nothing polls; `gk-ctl push` queues a verified pack
   that the next `tick` applies. One reload applies per `tick`, and none while a texture swap of the last one is still
   landing.
 - **Load through the reloader.** `watchTexture` and `watchSpriteSheet` load the texture as a `reloadable` deferred token
   (`TextureOptions.reloadable`): it draws as a solid until the first frame boundary, like any texture requested mid-frame,
   and keeps its handle for good. `watchMusic` opens the stream with `copy = true` so it never depends on pack memory.
+- **Queued, never direct.** `reloadPack(bytes)` (a pack from the game's own transport) and a `push` only queue the pack,
+  and `reloadNow()` only forces the next poll; `tick` applies one reload per call and none while a sprite sheet is still
+  landing, so a double press of a "reload now" key cannot overlap two reloads. A pack queued over an unapplied one
+  replaces it.
+- **Loc and `LocBridge`.** A catalog slot (`watchBlob(gk_loc.Catalog, ...)`) is replaced in place and keeps the game's
+  `setLogging` and `setLogBuffer` settings, but a `gk_ui.LocBridge` holds its own parsed copy of the language: call
+  `bridge.switchTo(catalog_slot, tag, rtl)` from `on_reload` (the slot already holds the new catalog), as the example
+  does. Screens localized by hand with `Screen.setLocale` follow the same rule.
 - **Failure keeps the old.** A bake that fails, a pack that does not verify, a blob that does not load or a watched asset
   that is gone leaves every slot as it was; `diagnostic()` returns the text (also logged as `asset_reload:` and shown in
-  `get assets`), and the next good reload clears it.
+  `get assets`), and the next good reload clears it. A texture or audio decode that fails after the pack was accepted keeps
+  that one asset's old data, leaves its diagnostic, and counts in `Report.failed`.
 - **Frame-boundary swaps.** Textures and sprite sheets swap after the frame that uploads them; blob slots change in
   `tick`, before the frame composes. A game that caches a derived value (a laid-out string, an index) refreshes it when
   `assets.generation` changes, or from `on_reload`, which gets the changed ids.

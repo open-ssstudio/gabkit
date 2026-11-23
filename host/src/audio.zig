@@ -181,8 +181,11 @@ const Command = union(enum) {
     stream_pause: StreamRef,
     stream_resume: StreamRef,
     stream_crossfade: struct { from: StreamRef, to: StreamRef, frames: u32 },
-    /// A stream that has not played yet becomes paused (hot reload of a paused track).
-    stream_hold: StreamRef,
+    /// Hot reload: `to` replaces `from`. What happens is decided here, from where `from` is when the command arrives
+    /// (earlier commands, a pending start for one, have been applied by then): playing crossfades, fading out to stop
+    /// retires both, pausing or paused leaves `to` paused and retires `from`, not yet started leaves `to` unplayed and
+    /// retires `from`, finished or gone retires `to`.
+    stream_reload: struct { from: StreamRef, to: StreamRef, frames: u32 },
     replace_clip: *ClipSwap,
 };
 
@@ -512,45 +515,69 @@ const Core = struct {
                     s.startFade(1, fade_frames, .linear, .none);
                 }
             },
-            .stream_hold => |ref| if (self.streamAt(ref)) |s| {
-                if (s.mode == .ready) {
-                    s.mode = .paused;
-                    s.state.store(.paused, .monotonic);
-                }
-            },
             .replace_clip => |swap| self.replaceClip(swap),
-            .stream_crossfade => |cross| {
-                if (self.streamAt(cross.from)) |s| {
-                    if (s.mode != .playing) {
-                        s.retire();
-                    } else if (s.fade_end != .retire) {
-                        s.startFade(0, cross.frames, .fall, .retire);
-                    }
-                }
-                if (self.streamAt(cross.to)) |s| switch (s.mode) {
-                    .ready => s.begin(cross.frames, .rise),
-                    .paused => {
-                        s.mode = .playing;
-                        s.state.store(.playing, .monotonic);
-                        s.startFade(1, cross.frames, .rise, .none);
-                    },
-                    .playing => if (s.fade_end != .retire) s.startFade(1, cross.frames, .rise, .none),
-                    .finished => {},
-                };
-            },
+            .stream_crossfade => |cross| self.crossfade(cross.from, cross.to, cross.frames),
+            .stream_reload => |re| self.reloadStreams(re.from, re.to, re.frames),
         }
         return true;
     }
 
+    fn crossfade(self: *Core, from: StreamRef, to: StreamRef, frames: u32) void {
+        if (self.streamAt(from)) |s| {
+            if (s.mode != .playing) {
+                s.retire();
+            } else if (s.fade_end != .retire) {
+                s.startFade(0, frames, .fall, .retire);
+            }
+        }
+        if (self.streamAt(to)) |s| switch (s.mode) {
+            .ready => s.begin(frames, .rise),
+            .paused => {
+                s.mode = .playing;
+                s.state.store(.playing, .monotonic);
+                s.startFade(1, frames, .rise, .none);
+            },
+            .playing => if (s.fade_end != .retire) s.startFade(1, frames, .rise, .none),
+            .finished => {},
+        };
+    }
+
+    fn reloadStreams(self: *Core, from: StreamRef, to: StreamRef, frames: u32) void {
+        const new = self.streamAt(to) orelse return;
+        const old = self.streamAt(from) orelse return new.retire();
+        switch (old.mode) {
+            .finished => new.retire(),
+            .ready => old.retire(),
+            .paused => {
+                new.mode = .paused;
+                new.state.store(.paused, .monotonic);
+                old.retire();
+            },
+            .playing => switch (old.fade_end) {
+                .none => self.crossfade(from, to, frames),
+                // The game stopped it: the music stays stopped, the replacement is not heard.
+                .retire => new.retire(),
+                // It is fading out to a pause: the replacement waits paused and the old one goes when it is silent.
+                .pause => {
+                    new.mode = .paused;
+                    new.state.store(.paused, .monotonic);
+                    old.fade_end = .retire;
+                },
+            },
+        }
+    }
+
     /// Audio thread. Voices on the clip keep their position and go on in the new frames; the old frames' next 3 ms fade
     /// out into the tail buffer and the new ones fade in, as when a voice is stolen, so the swap does not click. A voice
-    /// past the end of a shorter clip finishes at the next block.
+    /// past the end of a shorter non-looping clip finishes at the next block; a looping voice wraps into it.
     fn replaceClip(self: *Core, swap: *ClipSwap) void {
         const index = @backingInt(swap.id);
         for (self.voices.items) |*voice| {
             if (voice.clip != swap.id or !voice.started) continue;
             self.fade(voice.*);
             voice.fade_in = fade_frames - 1;
+            // A loop has no end to run past: a shorter clip wraps the position instead of dropping the voice.
+            if (voice.loop and swap.new.len != 0) voice.position = @mod(voice.position, @as(f64, @floatFromInt(swap.new.len)));
         }
         swap.old = self.clips[index].frames;
         self.clips[index].frames = swap.new;
@@ -795,6 +822,27 @@ pub const Mixer = struct {
         self.allocator.destroy(self);
     }
 
+    /// A mixer without an audio device, for tests of code built on it: the test plays the audio thread with
+    /// `drainForTests`. Free it with `deinitHeadless`.
+    pub fn initHeadless(allocator: Allocator, options: Options) !Mixer {
+        comptime std.debug.assert(@import("builtin").is_test);
+        return .{ .allocator = allocator, .core = try Core.init(allocator, options), .stream = undefined };
+    }
+
+    pub fn deinitHeadless(self: *Mixer) void {
+        comptime std.debug.assert(@import("builtin").is_test);
+        self.freeSwaps();
+        self.core.deinit(self.allocator);
+    }
+
+    /// Applies the queued commands as the audio thread would.
+    pub fn drainForTests(self: *Mixer) void {
+        comptime std.debug.assert(@import("builtin").is_test);
+        const limit = self.commands.write.load(.acquire);
+        const clip_count = self.clipCount();
+        while (self.commands.pop(limit)) |command| _ = self.core.apply(command, clip_count);
+    }
+
     fn freeSwaps(self: *Mixer) void {
         for (self.swaps.items) |swap| {
             self.allocator.free(if (swap.applied.load(.acquire)) swap.old else swap.new);
@@ -915,6 +963,11 @@ pub const Mixer = struct {
         if (@backingInt(id) >= self.clipCount()) return error.UnknownClip;
     }
 
+    /// Whether a control command would fit in the ring (the producer's view; only the audio thread frees slots).
+    pub fn commandsHaveRoom(self: *const Mixer) bool {
+        return self.commands.space() > 0;
+    }
+
     /// Takes ownership of `frames`. The audio thread swaps the buffer at its next block: voices already playing the clip
     /// continue at the same position in the new frames (with a 3 ms crossfade from the old ones, so no click), a voice
     /// past the end of a shorter clip finishes, and every later `play` uses the new PCM. The old frames come back to the
@@ -981,16 +1034,18 @@ pub const Mixer = struct {
     /// Replaces the stream `old` with a stream of the Ogg `bytes` (copied) that carries on from the same source frame
     /// (0 when the new file is shorter), with the old one's bus, volume and loop settings (`loop_start` overridden by
     /// the argument when given). A playing stream crossfades into the new one over `fade` seconds; a paused or unplayed
-    /// one stays paused or unplayed in the new one. Returns the new id, which the caller must use from now on, or null
+    /// one stays paused or unplayed in the new one; one that is fading out to stop stays stopped (the new one is retired
+    /// at once); one that is fading out to pause leaves the new one paused. A start queued before this call counts as
+    /// started: the audio thread decides in command order. Returns the new id, which the caller must use from now on, or null
     /// when the old stream has already finished (nothing to reload). Needs one free stream slot beyond the live ones
-    /// (`error.StreamCapacity` otherwise) and room for two commands (`error.CommandsFull`); on any error the old stream
+    /// (`error.StreamCapacity` otherwise) and room for one command (`error.CommandsFull`); on any error the old stream
     /// keeps playing untouched. The old slot is reclaimed after it retires.
     pub fn reloadStream(self: *Mixer, old: StreamId, bytes: []const u8, loop_start: ?u32, fade: f32) !?StreamId {
         const ref = try self.core.streamRef(old);
         const prior = &self.core.streams[ref.slot];
         const state = prior.state.load(.monotonic);
         if (state == .finished or prior.phase.load(.acquire) != .open) return null;
-        if (self.commands.space() < 3) return error.CommandsFull;
+        if (self.commands.space() < 1) return error.CommandsFull;
         const frames = try fadeFrames(fade);
         const volume: f32 = @bitCast(prior.volume_request.load(.monotonic));
         const position = self.streamSourceFrame(old) orelse return null;
@@ -1012,15 +1067,8 @@ pub const Mixer = struct {
             else => |e| return e,
         };
         const new_ref = self.core.streamRef(id) catch unreachable;
-        // Space was checked, and only this thread pushes: none of these can fail.
-        switch (state) {
-            .playing => _ = self.commands.push(.{ .stream_crossfade = .{ .from = ref, .to = new_ref, .frames = frames } }),
-            .paused => {
-                _ = self.commands.push(.{ .stream_hold = new_ref });
-                _ = self.commands.push(.{ .stream_stop = .{ .ref = ref, .frames = fade_frames } });
-            },
-            else => _ = self.commands.push(.{ .stream_stop = .{ .ref = ref, .frames = fade_frames } }),
-        }
+        // Space was checked, and only this thread pushes: this cannot fail. The audio thread decides what the swap does.
+        _ = self.commands.push(.{ .stream_reload = .{ .from = ref, .to = new_ref, .frames = frames } });
         return id;
     }
 
@@ -2409,6 +2457,108 @@ test "a stream reload into a shorter file starts it over, a finished stream has 
     mixAll(&mixer.core, &block);
     try std.testing.expectEqual(StreamState.finished, mixer.streamStatus(new).?.state);
     try std.testing.expect((try mixer.reloadStream(new, fixtures.mono48, null, 0.01)) == null);
+}
+
+test "a looping voice survives its clip getting shorter by wrapping, a one-shot past the end finishes" {
+    const allocator = std.testing.allocator;
+    var mixer = try headlessMixer(allocator, .{ .voices = 3, .clips = 1 });
+    defer headlessDeinit(&mixer);
+    const long = try allocator.alloc(Frame, 600);
+    defer allocator.free(long);
+    @memset(long, .{ 0.25, 0.25 });
+    const clip = try testClip(&mixer.core, allocator, long, .{ .max_voices = 2 });
+    _ = (try mixer.play(clip, .{ .loop = true })).?;
+    _ = (try mixer.play(clip, .{})).?;
+    drain(&mixer);
+    var out: [500]Frame = undefined;
+    mixAll(&mixer.core, &out);
+    const short = try allocator.alloc(Frame, 100);
+    @memset(short, .{ 0.5, 0.5 });
+    try std.testing.expect(try mixer.replaceClip(clip, short));
+    drain(&mixer);
+    mixAll(&mixer.core, &out);
+    // After the 3 ms fade only the looping voice (0.5 x gain) is left; before the fix it was dropped and the tail is silent.
+    for (out[fade_frames..]) |f| try std.testing.expect(f[0] > 0.1);
+    mixAll(&mixer.core, &out);
+    for (out) |f| try std.testing.expect(f[0] > 0.1);
+    try std.testing.expectEqual(@as(usize, 1), mixer.core.voices.items.len);
+}
+
+fn reloadFixture(allocator: Allocator, mixer: *Mixer) !StreamId {
+    _ = allocator;
+    return mixer.openStream(fixtures.mono48, .{ .volume = 1 });
+}
+
+test "a reload of a stream that is fading out to stop leaves it stopped" {
+    const allocator = std.testing.allocator;
+    var mixer = try headlessMixer(allocator, .{ .voices = 1, .clips = 1, .streams = 2 });
+    defer headlessDeinit(&mixer);
+    const old = try reloadFixture(allocator, &mixer);
+    _ = try mixer.playStream(old, 0);
+    drain(&mixer);
+    var block: [500]Frame = undefined;
+    mixAll(&mixer.core, &block);
+    _ = try mixer.stopStream(old, 0.5);
+    drain(&mixer);
+    mixAll(&mixer.core, &block);
+    const new = (try mixer.reloadStream(old, fixtures.mono48, null, 0.01)).?;
+    drain(&mixer);
+    var tail: [1000]Frame = undefined;
+    mixAll(&mixer.core, &tail);
+    // Without the fix the crossfade turned the new stream on and the music came back.
+    try std.testing.expectEqual(StreamState.finished, mixer.streamStatus(new).?.state);
+    try std.testing.expectEqual(StreamState.playing, mixer.streamStatus(old).?.state);
+}
+
+test "a reload while the old stream is pausing leaves the new one paused" {
+    const allocator = std.testing.allocator;
+    var mixer = try headlessMixer(allocator, .{ .voices = 1, .clips = 1, .streams = 2 });
+    defer headlessDeinit(&mixer);
+    const old = try reloadFixture(allocator, &mixer);
+    _ = try mixer.playStream(old, 0);
+    drain(&mixer);
+    var block: [500]Frame = undefined;
+    mixAll(&mixer.core, &block);
+    _ = try mixer.pauseStream(old);
+    drain(&mixer);
+    const new = (try mixer.reloadStream(old, fixtures.mono48, null, 0.01)).?;
+    drain(&mixer);
+    mixAll(&mixer.core, &block);
+    mixAll(&mixer.core, &block);
+    try std.testing.expectEqual(StreamState.paused, mixer.streamStatus(new).?.state);
+    try std.testing.expectEqual(StreamState.finished, mixer.streamStatus(old).?.state);
+    for (block) |f| try std.testing.expectEqual(Frame{ 0, 0 }, f);
+}
+
+test "a reload right after playStream, before the start was applied, still plays the new stream" {
+    const allocator = std.testing.allocator;
+    var mixer = try headlessMixer(allocator, .{ .voices = 1, .clips = 1, .streams = 2 });
+    defer headlessDeinit(&mixer);
+    const old = try reloadFixture(allocator, &mixer);
+    _ = try mixer.playStream(old, 0);
+    // The start is still in the ring: the old stream reads as ready on the game thread.
+    const new = (try mixer.reloadStream(old, fixtures.mono48, null, 0.01)).?;
+    drain(&mixer);
+    var block: [2000]Frame = undefined;
+    mixAll(&mixer.core, &block);
+    try std.testing.expectEqual(StreamState.playing, mixer.streamStatus(new).?.state);
+    try std.testing.expectEqual(StreamState.finished, mixer.streamStatus(old).?.state);
+    var loud = false;
+    for (block[1000..]) |f| loud = loud or @abs(f[0]) > 0.01;
+    try std.testing.expect(loud);
+}
+
+test "a reload of a stream that has not been started leaves the new one unplayed" {
+    const allocator = std.testing.allocator;
+    var mixer = try headlessMixer(allocator, .{ .voices = 1, .clips = 1, .streams = 2 });
+    defer headlessDeinit(&mixer);
+    const old = try reloadFixture(allocator, &mixer);
+    const new = (try mixer.reloadStream(old, fixtures.mono48, null, 0.01)).?;
+    drain(&mixer);
+    var block: [200]Frame = undefined;
+    mixAll(&mixer.core, &block);
+    try std.testing.expectEqual(StreamState.ready, mixer.streamStatus(new).?.state);
+    try std.testing.expectEqual(StreamState.finished, mixer.streamStatus(old).?.state);
 }
 
 test "the page checksum matches the generic CRC with the Ogg parameters" {
