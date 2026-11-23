@@ -169,10 +169,50 @@ root at run time.
 
 ## Hot reload (A3)
 
-The pack stores each payload's content hash and the bake only changes the packs and `gen/` files that really changed.
-A watcher reruns the same incremental bake on a file change (a no-change run is cheap) and compares the new pack's entry
-hashes with the loaded one: the ids whose hash changed are the assets to reload, found by binary search. Typed ids do
-not change on an edit, so game code keeps its handles.
+Edit an asset, see it in the running game. `host.asset_reload` ([host.md](host.md#asset-hot-reload)) watches the asset
+root on a desktop, or takes a pack pushed with `gk-ctl push` on a device, and reloads what changed without a restart.
+It is development tooling: the host option `-Dasset-hot-reload` is on for Debug builds only, and a build without it has no
+watcher, no `push` command and a compile error where `host.asset_reload.Reload` is named.
+
+How a change travels:
+
+1. Desktop: about once a second the watcher hashes every file's path, size and modification time under the asset root
+   (dot files skipped). When the hash moved it runs the same incremental `gk-asset-bake` (a no-change run is cheap; the
+   bake blocks the frame for its duration). A bake that fails (a corrupt PNG, a config that does not parse) changes
+   nothing: the old assets keep running, `diagnostic()` has the baker's text, and the log carries it.
+   Device: the changed `<pack>.gkpack` arrives in chunks (`gk-ctl push`, below) and is verified (content hashes) before it
+   is queued.
+2. At the next `tick`, outside the frame's compose window, the new pack is diffed against the loaded one by id, kind and
+   content hash (`gk_assets.diff`; the payloads are not read). Typed ids do not change on an edit, so a game's handles stay.
+   A watched asset that is missing from the new pack, or changed kind, refuses the whole reload; so does a blob that no
+   longer loads. Nothing is half-applied.
+3. Each watched asset of a changed id is reloaded, per kind:
+
+| Kind | What a reload does |
+|---|---|
+| texture | A second deferred texture is created from the new bytes and, after the frame boundary that uploads it (create, stage, submit), swapped into the first: the handle (`Drawer.Texture`) is unchanged, so are sprite sheets and UI tables that hold it; size, format, layers and mips may change. Until then the old pixels draw. Nothing is created mid-frame (R1: 0 violations). A game's own copies of `Texture` keep the old size: read `TextureSlot.texture`, which the reloader refreshes when the swap lands (`Drawer.textureInfo`, `textureGeneration`). |
+| sprite set and its pages | A new region table and page texture are uploaded; the page texture swaps as above and the new region table and the new `SpriteSet` view become visible together, the frame after. Atlas indices keep their meaning where names are unchanged; frames added or removed shift later indices, so the game should resolve names after a reload (`generation` tells it to). |
+| audio clip | New PCM replaces the old for every later `play`. A voice already playing the clip continues at the same sample position in the new PCM with a 3 ms crossfade, so there is no click; a voice past the end of a shorter clip finishes. The audio thread allocates and frees nothing: the old frames come back through the command ring and are freed on the game thread. |
+| streamed music | A new stream is opened (the bytes are copied) at the same source frame and crossfaded in over `Options.music_fade`; a paused stream stays paused. A shorter file restarts at 0; a finished stream is left alone. |
+| config, loc, other blobs | `T.load(bytes)` (`Constants.load`, `Table.load`, `Catalog.load`, `SpriteSet.load`) re-runs on the new pack and the slot's value is replaced at the frame boundary. See "Lifetime". A changed config shape fails `load` (`SchemaMismatch`), which refuses the reload. |
+| UI (`.ui.zon`) | Not part of the pack at run time: `attachUi` ticks the existing `host.ui_reload` from the same call. |
+| particles, fonts | Follow-up: `*.fx.zon` has its own `particles.Watcher`; a pack-fed particle or font reload is not built. |
+
+4. `Reload.generation` counts reloads that landed; `Options.on_reload` receives the changed ids; `get assets` over
+   `gk-ctl` reports the generation, the last error, the clip generations and the GPU counters.
+
+Lifetime. A blob slot is re-pointed at the newest pack on every reload, changed or not, and the pack before it is kept
+one more reload, so a view read this frame never dangles; read slots again each frame rather than holding views across
+frames. Music is copied into the mixer, textures and clips are copied at load, so only blob views borrow pack memory.
+A texture swap that fails (out of GPU memory) keeps the old pixels and counts in `reload_failures`.
+
+Build gating and costs: the bake and the poll allocate (a reload may allocate); a frame with no reload costs a timer
+compare. Playing voices keep playing through a clip or music reload.
+
+Push (device): `gk-asset-bake SRC OUT && gk-ctl push OUT/main.gkpack` sends the pack over live control in 32 KiB chunks
+([agent-control.md](formats/agent-control.md#push)); `zig build assets-push` in `host/` does both for the hot reload
+example. Only whole packs are pushed (a payload-level upload is not built), and a device must be reachable on the
+loopback address live control listens on (a desktop host; forwarding a phone's port is the user's tool).
 
 ## Verify
 

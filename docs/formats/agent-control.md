@@ -133,6 +133,7 @@ for PNGs up to 1 MiB (an error beyond that: give a path). With `path` the host w
 | `profile` | optional `n` (default 30, at most 64), optional `action`: `read`, `show`, `hide`, `toggle`, `gpu_sync_on`, `gpu_sync_off` | the newest `n` frames of the frame profiler, oldest first, and a summary; `overlay` and `gpu_sync` say the current switches. Error when the build has no profiler (`-Dprofiler`, on in Debug). See host.md "Frame profiler" |
 | `commands` | none | `commands` and `queries`: the names the game registered |
 | `get` | `name` | `value`: the JSON the game's query wrote; an error if the query fails or writes nothing |
+| `push` | `action` `begin` (`name`, `size`), `chunk` (`offset`, `data`), `end` (`hash`, optional) or `abort` | see [Push](#push); an error unless the game installed an asset reloader |
 | `record` | `action` `"start"` with `path`, or `"stop"` | `start`: `path`, `fixed_step`; `stop`: `steps`, `path` |
 | `run` | `source` (the script text) or `path` (a file the host reads); `name` | `steps`, when the script passed; its failure, as `step N (kind): reason`, is an error |
 | `cancel` | none | `cancelled`: true when a command was running (it gets the error `cancelled`; a held press is cancelled, not released); false otherwise. Honoured as soon as it is the next line the host has read; a client that disconnects, or is replaced as described under Transport, cancels its command too |
@@ -143,6 +144,24 @@ the rect is where a `tap` would press. Current UI states are not readable from t
 `logs` returns what SDL's log output carried while listening, lines the game passed to `host.agent.logLine`, and
 `log` steps; a game can also route `std.log` through `host.agent.logFn`.
 
+### Push
+
+Uploads a file in pieces, for asset hot reload on a device ([assets.md](../assets.md#hot-reload-a3)). Only a game built with
+`-Dasset-hot-reload` that called `Reload.attachAgent` understands it; any other game replies `ok:false` with an error
+(a build without the option does not know the command at all). One upload at a time per game.
+
+| `action` | Request fields | Reply fields |
+|---|---|---|
+| `begin` | `name` (the pack file name, e.g. `main.gkpack`; the game refuses another), `size` (1 to 268435456 bytes) | `received`: 0 |
+| `chunk` | `offset` (the next expected byte), `data` (standard base64 of at most 32768 raw bytes) | `received`: bytes so far; out-of-order offsets and overruns are errors |
+| `end` | `hash` (optional: xxHash3-64 of the whole file, 16 hex digits) | `push`: `{"queued":true,"bytes":N,"entries":N}` once the size, the hash and the pack's content hashes check out; the pack applies at the game's next frame |
+| `abort` | none | none |
+
+The token and the one-client rule apply as for every command, and a client that disconnects mid-upload abandons it (the
+game frees the buffer). The upload buffer is the one heap allocation of this protocol after start-up (the size announced
+by `begin`); chunks are decoded in the request scratch. `gk-ctl push FILE` does all four steps over one connection and prints
+the reply to `end`. Adding the command keeps protocol version 1.
+
 ## Limits
 
 | What | Limit |
@@ -152,10 +171,11 @@ the rect is where a `tap` would press. Current UI states are not readable from t
 | Returned shot | 1 MiB of PNG |
 | `text` step | 1023 bytes |
 | Registered commands and queries | 32 each |
+| `push` | one chunk 32 KiB raw (about 43 KiB on the wire), one file 256 MiB |
 | Log ring | 256 lines of 192 bytes |
 
 Memory is fixed at startup (336 KiB, one allocation) plus the 48 KiB static log ring; a returned shot allocates its 1.4 MiB reply
 buffer once, on first use. Parsing a request, running a step and answering use no heap after that. The exceptions are
-the ones scripts already have: `run` parses a script, `record` appends to a list, shots render and encode a PNG.
+the ones scripts already have (and `push`'s upload buffer): `run` parses a script, `record` appends to a list, shots render and encode a PNG.
 
 Known limit: a client that half-closes its sending side (for example `nc -N`) can be replaced by any new local connection, which cancels the half-closed client's running command before the newcomer authenticates. `gk-ctl` never half-closes.

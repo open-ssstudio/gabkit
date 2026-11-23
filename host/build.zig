@@ -523,6 +523,19 @@ pub fn build(b: *std.Build) void {
         hot_run.has_side_effects = true;
         b.step("hot-reload-example", "Run the asset hot reload example: edit example/hot/assets and watch it follow").dependOn(&hot_run.step);
 
+        // Bake and push, what a device workflow does after an edit: run `hot-reload-example -- --gk-listen=0` (add
+        // `--push-only` after the four arguments for a receiver that never watches) and then this step.
+        const push_bake = b.addRunFile(baker);
+        push_bake.addArgs(&.{ "example/hot/assets", "artifacts/hot-out" });
+        push_bake.setCwd(b.path("."));
+        push_bake.has_side_effects = true;
+        const push_run = b.addRunArtifact(gk_ctl);
+        push_run.addArgs(&.{ "push", "artifacts/hot-out/main.gkpack" });
+        push_run.setCwd(b.path("."));
+        push_run.has_side_effects = true;
+        push_run.step.dependOn(&push_bake.step);
+        b.step("assets-push", "Bake example/hot/assets and push the pack to the running hot reload example (gk-ctl push)").dependOn(&push_run.step);
+
         const hot_runner = b.addExecutable(.{
             .name = "hot-reload-test",
             .root_module = b.createModule(.{

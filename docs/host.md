@@ -486,6 +486,61 @@ text, kept its tap count, and shot a different frame (it skips without a GPU, li
 4. A report with `bindings_stale` means typed bindings need a rebuild; `fonts_changed` and `textures_changed` mean the
    engine or GPU textures need the game's attention.
 
+## Asset hot reload
+
+`host.asset_reload` keeps baked assets current while a game runs ([assets.md](assets.md#hot-reload-a3) has the per-kind
+behaviour). It is the asset-pack companion of [UI hot reload](#ui-hot-reload) and shares its gating: the host option
+`-Dasset-hot-reload` defaults to on for Debug and off otherwise, naming `host.asset_reload.Reload` in a build without it
+is a compile error, and the live `push` command is compiled out with it, so guard a game's use with
+`if (comptime host.asset_reload.enabled)` and load the pack the usual way otherwise.
+
+```zig
+var assets = try host.asset_reload.Reload.init(gpa, .{
+    .io = io, .source = "assets", .baker = "gk-asset-bake", .out = "baked",   // null source: push only
+    .drawer = &drawer, .mixer = mixer, .on_reload = onReload, .userdata = game,
+});
+const hero = try assets.watchTexture(ids.Texture.hero.id());                  // *TextureSlot: .texture, read each frame
+const sheet = try assets.watchSpriteSheet(gk_anim.SpriteSet, ids.SpriteSet.walker.id(), false, .{}); // .sheet, .set
+const config = try assets.watchBlob(Constants, ids.Constants.balance.id(), .config_constants);     // *Constants
+const loc = try assets.watchBlob(gk_loc.Catalog, gk_assets.localeId(ids.Loc.ui.id(), "en"), .loc_blob);
+const click = try assets.watchClip(ids.Audio.click.id(), .{});                // audio.ClipId, stable
+const music = try assets.watchMusic(ids.Audio.music.id(), .{ .loop = true }); // *MusicSlot: .stream changes on reload
+try assets.attachUi(&ui_reload);   // ui_reload.Reload: ticked from the same call
+try assets.attachAgent(&ctx.agent); // `get assets`, and live `gk-ctl push`
+// in tick(dt), before reading slots:  _ = assets.tick(dt);
+```
+
+- **Where it runs.** `tick` runs on the game thread outside the compose window (it asserts that). The watcher polls the
+  source folder once a second of `dt`, bakes (a blocking subprocess; a change usually costs tens of milliseconds, a
+  cold bake more), reads the pack and applies it. Without `source` nothing polls; `gk-ctl push` queues a verified pack
+  that the next `tick` applies. One reload applies per `tick`, and none while a texture swap of the last one is still
+  landing.
+- **Load through the reloader.** `watchTexture` and `watchSpriteSheet` load the texture as a `reloadable` deferred token
+  (`TextureOptions.reloadable`): it draws as a solid until the first frame boundary, like any texture requested mid-frame,
+  and keeps its handle for good. `watchMusic` opens the stream with `copy = true` so it never depends on pack memory.
+- **Failure keeps the old.** A bake that fails, a pack that does not verify, a blob that does not load or a watched asset
+  that is gone leaves every slot as it was; `diagnostic()` returns the text (also logged as `asset_reload:` and shown in
+  `get assets`), and the next good reload clears it.
+- **Frame-boundary swaps.** Textures and sprite sheets swap after the frame that uploads them; blob slots change in
+  `tick`, before the frame composes. A game that caches a derived value (a laid-out string, an index) refreshes it when
+  `assets.generation` changes, or from `on_reload`, which gets the changed ids.
+- **Lifetime.** Re-read slots each frame. A blob view is valid until the second reload after the one that created it
+  (the pack before the current one is kept); a game's own copy of a `Drawer.Texture` keeps its old size after a
+  size-changing reload, which is why the slot is the thing to read.
+- **Audio.** Clip and music reloads need a running audio device (`mixer.@"resume"()`): the audio thread applies them.
+  `Mixer.clipGeneration(clip)` says how many landed. A full command ring or no free stream slot retries on a later
+  `tick`.
+- **Not covered.** Particles (`*.fx.zon` has its own `particles.Watcher`), fonts and UI bundles baked into the pack are
+  follow-ups; payload-level (not whole-pack) pushes are not built.
+
+`gk-ctl push PACK [--name FILE]` uploads a baked pack over live control ([agent-control.md](formats/agent-control.md#push));
+`zig build assets-push` bakes `example/hot/assets` and pushes it to a running `hot-reload-example`. The reference is
+`example/hot_reload.zig` (a texture, a three-frame sprite sheet and its clip, a clip, a music track, a constant and a loc
+string, with a `.ui.zon` screen reloaded by the same watcher): run `zig build hot-reload-example -- --gk-listen=0` and
+edit `host/example/hot/assets`. `zig build test-hot-reload` copies the sources to a scratch folder, runs the example
+headless, edits each kind and checks shots and `get`/`expect` replies, breaks a PNG and a config and checks the old ones
+stay, then starts a push-only game and pushes a changed pack with `gk-ctl` (it skips without a GPU).
+
 ## Agent control: live (gk-ctl)
 
 Part 2 of agent control: an agent attaches to a **running** game and inspects and drives it, with the same
@@ -1456,6 +1511,7 @@ zig build audio-demo         # stream an Ogg file or the test tones: -- [FILE.og
 zig build agent-smoke        # drive the example headless with a script (see Agent control)
 zig build test-agent         # the same example as a child process: exit codes, messages, shot determinism
 zig build test-reload        # UI hot reload: the reload example edits its own sources while a script runs (see UI hot reload)
+zig build test-hot-reload    # asset hot reload: edits every kind of asset, breaks some, pushes a pack (see Asset hot reload)
 zig build ui-editor          # the GabKit UI editor: -- [PROJECT_DIR | FILE.ui.zon], --check, --shot FILE.png (see UI editor)
 zig build editkit-demo      # the editor skin demo: -- --check, -- --shot FILE.png [--bitmap]; zig build test-editkit-agent drives it through the agent path
 zig build controls-demo      # the UI controls gallery: -- --check (headless, asserts) or -- --shot FILE.png (offscreen)
