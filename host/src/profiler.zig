@@ -56,6 +56,8 @@ pub const FrameStats = struct {
     /// GPU memory of the drawer's textures and atlas pages now.
     texture_bytes_resident: u64 = 0,
     atlas_pages: u32 = 0,
+    /// Draws whose material differs from the previous draw's: each is a batching break (docs/host.md, "Sprite materials").
+    material_switches: u32 = 0,
     command_buffers: u32 = 0,
     submits: u32 = 0,
     /// GPU creates or submits that broke the frame-boundary rule (docs/host.md); always zero in a correct game.
@@ -84,6 +86,7 @@ pub const PresentSample = struct {
     upload_bytes: u64 = 0,
     resident_bytes: u64 = 0,
     atlas_pages: usize = 0,
+    material_switches: usize = 0,
 };
 
 /// A running scope; `end` adds its time to the frame. Empty (and free) when the profiler is off.
@@ -128,6 +131,7 @@ pub const Metric = enum {
     texture_bytes_created,
     texture_bytes_resident,
     atlas_pages,
+    material_switches,
     command_buffers,
     submits,
     violations,
@@ -202,6 +206,7 @@ pub fn metricValue(f: *const FrameStats, name: []const u8) ?f64 {
         .texture_bytes_created => @floatFromInt(f.texture_bytes_created),
         .texture_bytes_resident => @floatFromInt(f.texture_bytes_resident),
         .atlas_pages => @floatFromInt(f.atlas_pages),
+        .material_switches => @floatFromInt(f.material_switches),
         .command_buffers => @floatFromInt(f.command_buffers),
         .submits => @floatFromInt(f.submits),
         .violations => @floatFromInt(f.violations),
@@ -263,6 +268,7 @@ pub const Profiler = struct {
         f.upload_bytes += s.upload_bytes;
         f.texture_bytes_resident = s.resident_bytes;
         f.atlas_pages = @intCast(s.atlas_pages);
+        f.material_switches += @intCast(s.material_switches);
         f.presents += 1;
     }
 
@@ -364,7 +370,7 @@ pub const Profiler = struct {
             try w.print("{s}{{\"i\":{d},\"frame_ms\":{d:.3},\"cpu_ms\":{d:.3},\"gpu_ms\":{d:.3},\"fence_wait_ms\":{d:.3},\"ticks\":{d}," ++
                 "\"stages_ms\":{{\"setup\":{d:.3},\"prepare\":{d:.3},\"staging\":{d:.3},\"acquire\":{d:.3},\"encode\":{d:.3},\"submit\":{d:.3}}}," ++
                 "\"draws\":{d},\"vertices\":{d},\"quads\":{d},\"instances\":{d},\"uploads\":{d},\"upload_bytes\":{d}," ++
-                "\"textures_created\":{d},\"texture_bytes_created\":{d},\"texture_bytes_resident\":{d},\"atlas_pages\":{d}," ++
+                "\"textures_created\":{d},\"texture_bytes_created\":{d},\"texture_bytes_resident\":{d},\"atlas_pages\":{d},\"material_switches\":{d}," ++
                 "\"command_buffers\":{d},\"submits\":{d},\"violations\":{d}", .{
                 if (i == take - 1) "" else ",",
                 f.index,
@@ -389,6 +395,7 @@ pub const Profiler = struct {
                 f.texture_bytes_created,
                 f.texture_bytes_resident,
                 f.atlas_pages,
+                f.material_switches,
                 f.command_buffers,
                 f.submits,
                 f.violations,

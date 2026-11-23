@@ -3,6 +3,7 @@ const host = @import("../../root.zig");
 const sdl = host.sdl;
 const device_api = @import("device.zig");
 const batch = @import("batch.zig");
+const materials = @import("materials.zig");
 const Vertex = batch.Vertex;
 
 fn shader(device: device_api.Device, files: [2][]const u8, stage: sdl.SDL_GPUShaderStage, samplers: u32, uniforms: u32, storage: u32) !*sdl.SDL_GPUShader {
@@ -22,7 +23,26 @@ fn shader(device: device_api.Device, files: [2][]const u8, stage: sdl.SDL_GPUSha
 const sprite_blends = std.enums.values(batch.SpritePipeline);
 const straight_slot = sprite_blends.len;
 
+/// Pipelines of one material shader: world sprites by `[array][straight]`, sprite layers by `[straight]`.
+pub const MaterialPipes = struct {
+    world: [2][2]?*sdl.SDL_GPUGraphicsPipeline = @splat(@splat(null)),
+    instanced: [2]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
+};
+
+pub fn builtinMaterial() materials.Desc {
+    return .{
+        .name = "builtin",
+        .fragment = host.shaders.sprite_material,
+        .fragment_array = host.shaders.sprite_material_array,
+        .fragment_straight = host.shaders.sprite_material_straight,
+        .fragment_straight_array = host.shaders.sprite_material_straight_array,
+        .samplers = 2,
+    };
+}
+
 pub const Set = struct {
+    /// One group per material shader (`materials.shaderSlot`), built only for the registered ones.
+    materials: [materials.shader_slots]MaterialPipes = @splat(.{}),
     sprites: [2][sprite_blends.len + 1]?*sdl.SDL_GPUGraphicsPipeline = @splat(@splat(null)),
     /// Vertex-less sprite layers: premultiplied-over, then straight-over.
     instanced: [2]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
@@ -30,7 +50,7 @@ pub const Set = struct {
     particles: [2]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
     glyph: ?*sdl.SDL_GPUGraphicsPipeline = null,
 
-    pub fn init(device: device_api.Device, format: sdl.SDL_GPUTextureFormat) !Set {
+    pub fn init(device: device_api.Device, format: sdl.SDL_GPUTextureFormat, registry: *const materials.Registry) !Set {
         const vs = try shader(device, .{ host.shaders.vertex[0], host.shaders.vertex[1] }, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
         defer sdl.SDL_ReleaseGPUShader(device.handle, vs);
         const glyph = try shader(device, .{ host.shaders.glyph[0], host.shaders.glyph[1] }, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0, 0);
@@ -66,10 +86,56 @@ pub const Set = struct {
             }
         }
         set.glyph = try create(device, vs, glyph, format, straight, true);
+        if (registry.builtin) try set.addMaterial(device, format, 0, builtinMaterial());
+        for (registry.custom, 1..) |desc, slot| {
+            if (desc) |d| try set.addMaterial(device, format, slot, d);
+        }
         return set;
     }
 
+    /// Builds the pipelines of material shader `slot`. Creating a pipeline inside a frame breaks the compose rule
+    /// (`Guard`), so the drawer calls this at registration, at init and from `warm`.
+    pub fn addMaterial(set: *Set, device: device_api.Device, format: sdl.SDL_GPUTextureFormat, slot: usize, desc: materials.Desc) !void {
+        device_api.Guard.pipelineCreation();
+        std.debug.assert(set.materials[slot].world[0][0] == null);
+        const vs = try shader(device, .{ host.shaders.vertex[0], host.shaders.vertex[1] }, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, vs);
+        const instanced_vs = try shader(device, host.shaders.sprite_instanced, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, instanced_vs);
+        const pipes = &set.materials[slot];
+        for (0..2) |array| for (0..2) |straight| {
+            const code = switch (array * 2 + straight) {
+                0 => desc.fragment,
+                1 => desc.fragment_straight orelse continue,
+                2 => desc.fragment_array,
+                else => desc.fragment_straight_array orelse continue,
+            };
+            const fs = try shader(device, code, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, desc.samplers, 1, 0);
+            defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
+            const blend = if (straight == 1) over(sdl.SDL_GPU_BLENDFACTOR_SRC_ALPHA) else blendState(.alpha);
+            pipes.world[array][straight] = try create(device, vs, fs, format, blend, true);
+            if (array == 1) pipes.instanced[straight] = try create(device, instanced_vs, fs, format, blend, false);
+        };
+    }
+
+    /// Releases a slot built by `addMaterial` (also after it failed halfway).
+    pub fn removeMaterial(set: *Set, device: device_api.Device, slot: usize) void {
+        const pipes = &set.materials[slot];
+        for (&pipes.world) |*row| for (row) |*p| {
+            if (p.*) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
+            p.* = null;
+        };
+        for (&pipes.instanced) |*p| {
+            if (p.*) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
+            p.* = null;
+        }
+    }
+
     pub fn deinit(set: Set, device: device_api.Device) void {
+        for (set.materials) |pipes| {
+            for (pipes.world) |row| for (row) |p| if (p) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
+            for (pipes.instanced) |p| if (p) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
+        }
         for (set.sprites) |sprites| {
             for (sprites) |p| if (p) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
         }
@@ -79,12 +145,24 @@ pub const Set = struct {
     }
 
     pub fn bindAll(set: Set, pass: *sdl.SDL_GPURenderPass) void {
+        for (set.materials) |pipes| {
+            for (pipes.world) |row| for (row) |p| if (p) |handle| sdl.SDL_BindGPUGraphicsPipeline(pass, handle);
+            for (pipes.instanced) |p| if (p) |handle| sdl.SDL_BindGPUGraphicsPipeline(pass, handle);
+        }
         for (set.sprites) |sprites| {
             for (sprites) |p| if (p) |handle| sdl.SDL_BindGPUGraphicsPipeline(pass, handle);
         }
         for (set.instanced) |p| if (p) |handle| sdl.SDL_BindGPUGraphicsPipeline(pass, handle);
         for (set.particles) |p| if (p) |handle| sdl.SDL_BindGPUGraphicsPipeline(pass, handle);
         if (set.glyph) |handle| sdl.SDL_BindGPUGraphicsPipeline(pass, handle);
+    }
+
+    /// The pipeline of a run drawn with a non-default material; the drawer checked that it exists (`Registry.supports`).
+    pub fn forMaterial(set: Set, run: batch.Run, id: materials.MaterialId) *sdl.SDL_GPUGraphicsPipeline {
+        const pipes = set.materials[materials.shaderSlot(id).?];
+        const straight = @intFromBool(run.straight_only);
+        if (run.instanced) return pipes.instanced[straight].?;
+        return pipes.world[@intFromBool(run.array)][straight].?;
     }
 
     pub fn forRun(set: Set, run: batch.Run) *sdl.SDL_GPUGraphicsPipeline {

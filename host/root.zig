@@ -47,6 +47,17 @@ pub const shaders = struct {
     pub const sprite_instanced = .{ @embedFile("shaders/sprite-instanced.vert.spv"), @embedFile("shaders/sprite-instanced.vert.msl") };
     pub const sprite_particle = .{ @embedFile("shaders/sprite-particle.vert.spv"), @embedFile("shaders/sprite-particle.vert.msl") };
     pub const glyph = .{ @embedFile("shaders/glyph.frag.spv"), @embedFile("shaders/glyph.frag.msl") };
+    /// The built-in sprite materials: premultiplied, atlas array, straight-alpha, straight-alpha array.
+    pub const sprite_material = .{ @embedFile("shaders/sprite-material.frag.spv"), @embedFile("shaders/sprite-material.frag.msl") };
+    pub const sprite_material_array = .{ @embedFile("shaders/sprite-material-array.frag.spv"), @embedFile("shaders/sprite-material-array.frag.msl") };
+    pub const sprite_material_straight = .{ @embedFile("shaders/sprite-material-straight.frag.spv"), @embedFile("shaders/sprite-material-straight.frag.msl") };
+    pub const sprite_material_straight_array = .{ @embedFile("shaders/sprite-material-straight-array.frag.spv"), @embedFile("shaders/sprite-material-straight-array.frag.msl") };
+    /// `shaders/custom/checker.frag`, compiled through `scripts/shaders.sh` as a game's material shader would be: the
+    /// worked example of docs/host.md "Sprite materials" and the custom-material test's shader.
+    pub const checker = .{ @embedFile("shaders/custom/checker.frag.spv"), @embedFile("shaders/custom/checker.frag.msl") };
+    pub const checker_array = .{ @embedFile("shaders/custom/checker-array.frag.spv"), @embedFile("shaders/custom/checker-array.frag.msl") };
+    pub const checker_straight = .{ @embedFile("shaders/custom/checker-straight.frag.spv"), @embedFile("shaders/custom/checker-straight.frag.msl") };
+    pub const checker_straight_array = .{ @embedFile("shaders/custom/checker-straight-array.frag.spv"), @embedFile("shaders/custom/checker-straight-array.frag.msl") };
 };
 
 test {
@@ -72,6 +83,7 @@ test {
     _ = profiler;
     _ = image;
     _ = @import("src/gpu/batch.zig");
+    _ = @import("src/gpu/materials.zig");
     _ = @import("tests/drawer.zig");
     _ = @import("tests/assets.zig");
     _ = @import("tests/asset_pack.zig");
@@ -95,9 +107,19 @@ test "committed shaders match the recorded SHA-256 digests" {
         .{ "sprite-array.frag", "sprite.frag" },
         .{ "sprite-straight-array.frag", "sprite-straight.frag" },
         .{ "glyph.frag", "glyph.frag" },
+        // Material shaders hash their source and material.glsl.
+        .{ "sprite-material.frag", "sprite-material.frag", "material.glsl" },
+        .{ "sprite-material-array.frag", "sprite-material.frag", "material.glsl" },
+        .{ "sprite-material-straight.frag", "sprite-material.frag", "material.glsl" },
+        .{ "sprite-material-straight-array.frag", "sprite-material.frag", "material.glsl" },
+        .{ "custom/checker.frag", "custom/checker.frag", "material.glsl" },
+        .{ "custom/checker-array.frag", "custom/checker.frag", "material.glsl" },
+        .{ "custom/checker-straight.frag", "custom/checker.frag", "material.glsl" },
+        .{ "custom/checker-straight-array.frag", "custom/checker.frag", "material.glsl" },
     } ++ @import("src/efk/shaders.zig").artifact_pairs) |pair| {
-        const name, const source_name = pair;
-        const source = @embedFile("shaders/" ++ source_name);
+        const name = pair[0];
+        const source_name = pair[1];
+        const source = @embedFile("shaders/" ++ source_name) ++ (if (pair.len == 3) @embedFile("shaders/" ++ pair[2]) else "");
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(source, &digest, .{});
         var header_buf: [3 + "GabKit source SHA-256: ".len + 64 + 1]u8 = undefined;

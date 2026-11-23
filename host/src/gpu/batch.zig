@@ -3,6 +3,7 @@ const host = @import("../../root.zig");
 const draw = host.ui.draw;
 const sdl = host.sdl;
 const Rect = draw.Rect;
+const materials = @import("materials.zig");
 
 pub const Texture = struct {
     handle: *sdl.SDL_GPUTexture,
@@ -51,6 +52,10 @@ pub const Sprite = struct {
     /// Round the scaled min corner in target pixels, with ties toward positive infinity.
     /// With rotation or shear, round the destination origin before transforming instead.
     snap: bool = false,
+    /// Non-default material (`gpu.Material`); read while the frame is prepared, so it may be a local. Needs a blend
+    /// of the alpha family (`straight_alpha`, `premultiplied_alpha`, `additive`, `additive_premultiplied`). The quad
+    /// grows by `material.pad` texels and `flash.a` is the per-sprite amount (see docs/host.md, "Sprite materials").
+    material: ?*const materials.Material = null,
 };
 
 pub const World = union(enum) {
@@ -153,6 +158,8 @@ pub const Run = struct {
     clip: Clip,
     moving_clip: u32,
     paint_slot: u16,
+    /// Index into the drawer's per-frame material table; 0 is the default material.
+    material: u16 = 0,
     bounds: [4]f32 = .{ std.math.inf(f32), std.math.inf(f32), -std.math.inf(f32), -std.math.inf(f32) },
     first: u32,
     base_vertex: i32,
@@ -178,6 +185,10 @@ pub const Batch = struct {
     a: std.mem.Allocator,
     depth: usize = 0,
     paint_slot: u16 = 0,
+    /// The material the next `quad` or `instancedRun` uses (an index into the drawer's table) and the texels it
+    /// needs around each sprite. The drawer sets them around one draw and restores zero.
+    material: u16 = 0,
+    material_pad: u8 = 0,
 
     pub fn init(a: std.mem.Allocator, max_quads: u32) !Batch {
         const vertices = try a.alloc(Vertex, @as(usize, max_quads) * 4);
@@ -242,7 +253,8 @@ pub const Batch = struct {
         batch.depth -= 1;
     }
 
-    pub fn quad(batch: *Batch, s: Sprite, sample: Sample, glyph: GlyphStyle, affine: ?draw.Affine) void {
+    pub fn quad(batch: *Batch, sprite: Sprite, sample: Sample, glyph: GlyphStyle, affine: ?draw.Affine) void {
+        var s = sprite;
         const pipeline = SpritePipeline.forBlend(s.blend);
         std.debug.assert(!s.premultiplied_input or pipeline != .alpha);
         const clip = batch.clips[batch.depth];
@@ -269,6 +281,16 @@ pub const Batch = struct {
                     @as(f32, @floatFromInt(s.flash.b)) / 255,
                     @as(f32, @floatFromInt(s.flash.a)) / 255,
                 };
+                if (batch.material != 0) {
+                    // A material shader clamps to the sprite's region (bounds in texels, in the shadow slot, which
+                    // only glyphs read) and may need room around it: grow src and dst by the padding.
+                    style.shadow = .{ @min(s.src.x, s.src.x + s.src.w), @min(s.src.y, s.src.y + s.src.h), @max(s.src.x, s.src.x + s.src.w), @max(s.src.y, s.src.y + s.src.h) };
+                    if (batch.material_pad != 0) {
+                        const pad: f32 = @floatFromInt(batch.material_pad);
+                        grow(&s.src.x, &s.src.w, &s.dst.x, &s.dst.w, pad);
+                        grow(&s.src.y, &s.src.h, &s.dst.y, &s.dst.h, pad);
+                    }
+                }
             },
             .glyph_point, .glyph_linear => {},
         }
@@ -310,6 +332,18 @@ pub const Batch = struct {
         run.count += 6;
     }
 
+    /// Moves both edges of the source span out by `pad` texels and the destination span by the same distance in its own
+    /// scale, keeping the mapping (a negative source width flips it).
+    fn grow(sx: *f32, sw: *f32, dx: *f32, dw: *f32, pad: f32) void {
+        if (sw.* == 0) return;
+        const ratio = dw.* / sw.*;
+        const sign: f32 = if (sw.* < 0) -1 else 1;
+        sx.* -= sign * pad;
+        sw.* += sign * 2 * pad;
+        dx.* -= sign * pad * ratio;
+        dw.* += sign * 2 * pad * ratio;
+    }
+
     /// Add a vertex-less run for a sprite layer. The caller has checked that the clip is not empty.
     pub fn instancedRun(batch: *Batch, texture: Texture, sample: Sample, straight: bool, draw_index: u32) void {
         std.debug.assert(batch.run_count < batch.runs.len);
@@ -323,6 +357,7 @@ pub const Batch = struct {
             .clip = batch.clips[batch.depth],
             .moving_clip = batch.moving_stack[batch.depth],
             .paint_slot = 0,
+            .material = batch.material,
             .first = draw_index,
             .base_vertex = 0,
             .instanced = true,
@@ -347,7 +382,7 @@ pub const Batch = struct {
         const array = texture.layers != 0;
         if (local != 0 and batch.run_count != batch.first_run) {
             const last = &batch.runs[batch.run_count - 1];
-            if (!last.instanced and last.texture == texture.handle and last.owner == texture.owner and last.sample == sample and last.sprite_pipeline == sprite_pipeline and last.moving_clip == moving_clip and std.meta.eql(last.clip, clip)) {
+            if (!last.instanced and last.texture == texture.handle and last.owner == texture.owner and last.sample == sample and last.sprite_pipeline == sprite_pipeline and last.material == batch.material and last.moving_clip == moving_clip and std.meta.eql(last.clip, clip)) {
                 // A mixed run keeps its draw boundary and uses shader premultiplication.
                 if (last.paint_slot != batch.paint_slot) last.paint_slot = 0;
                 last.straight_only = last.straight_only and straight;
@@ -356,7 +391,7 @@ pub const Batch = struct {
         }
         const run = &batch.runs[batch.run_count];
         batch.run_count += 1;
-        run.* = .{ .texture = texture.handle, .owner = texture.owner, .array = array, .sample = sample, .sprite_pipeline = sprite_pipeline, .straight_only = straight, .clip = clip, .moving_clip = moving_clip, .paint_slot = batch.paint_slot, .first = @intCast(local / 4 * 6), .base_vertex = @intCast(batch.used - local) };
+        run.* = .{ .texture = texture.handle, .owner = texture.owner, .array = array, .sample = sample, .sprite_pipeline = sprite_pipeline, .straight_only = straight, .clip = clip, .moving_clip = moving_clip, .paint_slot = batch.paint_slot, .material = batch.material, .first = @intCast(local / 4 * 6), .base_vertex = @intCast(batch.used - local) };
         return run;
     }
 

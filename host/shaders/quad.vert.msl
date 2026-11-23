@@ -1,4 +1,4 @@
-// GabKit source SHA-256: ab845a329001981f75796580f963f55ee11f1ab8c7f5291731424f7ebd5f35d2
+// GabKit source SHA-256: 58b729d095dd94e9a26cf0d3f49d478a68b9275fa323827fca9777bbaed282aa
 #include <metal_stdlib>
 #include <simd/simd.h>
 
@@ -71,9 +71,9 @@ vertex main0_out main0(main0_in in [[stage_in]], const device PaintTable& _68 [[
         pixel = float2(dot(paint.x.xyz, float3(in.position, 1.0)), dot(paint.y.xyz, float3(in.position, 1.0)));
         out.color = floor(((out.color * paint.tint) * 255.0) + float4(0.5)) / float4(255.0);
         out.outlineColor.w = floor(((out.outlineColor.w * paint.tint.w) * 255.0) + 0.5) / 255.0;
-        out.shadowColor.w = floor(((out.shadowColor.w * paint.tint.w) * 255.0) + 0.5) / 255.0;
         if (out.mode.y > 0.0)
         {
+            out.shadowColor.w = floor(((out.shadowColor.w * paint.tint.w) * 255.0) + 0.5) / 255.0;
             float lo = fast::min(0.00999999977648258209228515625, out.mode.y * 0.5);
             float _154;
             if (out.mode.z < 0.0)

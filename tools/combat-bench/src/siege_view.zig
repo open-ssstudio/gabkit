@@ -216,6 +216,23 @@ fn paintField(battle: *const rules.Siege, draw: *Draw) void {
             .sentinel => 13,
             .orrery => 15,
         };
+        if (draw.materials) |*set| {
+            // One pass per material, so a crowd is four runs per kind, not one per status change.
+            const passes = [_]struct { ?*const gpu.Material, u2 }{ .{ null, 0 }, .{ &set.chill, 1 }, .{ &set.charge, 2 }, .{ &set.flash, 3 } };
+            for (passes) |pass| for (enemies) |enemy| {
+                if (enemy.kind != kind) continue;
+                const status: u2 = if (enemy.flash > 0) 3 else if (enemy.chilled > 0) 1 else if (enemy.charged > 0) 2 else 0;
+                if (status != pass[1]) continue;
+                const p = position(enemy.pos);
+                const drift = dmath.sin(N(battle.tick) * 0.11 + p.x * 0.20 + p.y * 0.16);
+                const w = height * draw.aspect(id);
+                const dst = R(p.x - w / 2, p.y + drift - height / 2, w, height);
+                if (pass[0]) |material| {
+                    draw.imageMaterial(id, dst, graphics.white, material, enemy.flash *| 36);
+                } else draw.image(id, dst, graphics.white);
+            };
+            continue;
+        }
         for (enemies) |enemy| {
             if (enemy.kind != kind) continue;
             const tint = if (enemy.flash > 0) gold else if (enemy.chilled > 0) C(0xa7e7ff) else if (enemy.charged > 0) lilac else graphics.white;

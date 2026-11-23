@@ -25,6 +25,8 @@ pub const Baseline = struct {
     adapter: []const u8,
     relay: Timing,
     siege: Timing,
+    /// The siege drawn with sprite materials (flash and tint); a baseline recorded before R2 has none and gates only the two above.
+    siege_materials: ?Timing = null,
 };
 
 const Options = struct {
@@ -111,7 +113,12 @@ pub fn main(init: std.process.Init, args: []const [:0]const u8) !void {
     defer relay_rig.destroy();
     const siege_rig = try replay.Rig.create(a, init.io, siege_renderer, .siege);
     defer siege_rig.destroy();
-    const times = try init.gpa.alloc(u64, 2 * replay.max_frames);
+    const material_renderer = try render.Renderer.onDevice(a, init.io, renderer.live.?.device);
+    defer material_renderer.deinit();
+    const material_rig = try replay.Rig.create(a, init.io, material_renderer, .siege);
+    defer material_rig.destroy();
+    try material_rig.useMaterials();
+    const times = try init.gpa.alloc(u64, 3 * replay.max_frames);
     defer init.gpa.free(times);
 
     var failures: usize = 0;
@@ -135,12 +142,24 @@ pub fn main(init: std.process.Init, args: []const [:0]const u8) !void {
         .draw_hash = golden.siege.draw_hash,
     }, &failures);
 
+    var material_report: replay.Report = .{ .times = times[2 * replay.max_frames ..] };
+    var material_probe: replay.Probe = .{ .zig = &counter };
+    const material_best = try measure(material_rig, &material_report, &material_probe, .{
+        .name = "siege (materials)",
+        .driver = replay.siege,
+        .state_hash = golden.siege_materials.state_hash,
+        .draw_hash = golden.siege_materials.draw_hash,
+    }, &failures);
+
     failures += checkRelay(&relay_report);
+    failures += require(material_report.peak_vertices <= golden.siege_materials.max_vertices and material_report.peak_draws <= golden.siege_materials.max_draws, "siege (materials) peak {d} vertices / {d} draws over the caps", .{ material_report.peak_vertices, material_report.peak_draws });
     failures += checkSiege(&siege_report);
     printResult("relay", relay_report.frames, relay_best, &relay_report);
     printResult("siege", siege_report.frames, siege_best, &siege_report);
+    printResult("siege (materials)", material_report.frames, material_best, &material_report);
     failures += printCounters("relay", &relay_report);
     failures += printCounters("siege", &siege_report);
+    failures += printCounters("siege (materials)", &material_report);
     printOutcome(&relay_report, &siege_report);
 
     if (options.shot_dir) |dir| {
@@ -153,7 +172,7 @@ pub fn main(init: std.process.Init, args: []const [:0]const u8) !void {
     var slug_buffer: [64]u8 = undefined;
     var path_buffer: [160]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buffer, "baselines/{s}.zon", .{slug(&slug_buffer, adapter.name)});
-    const found: Baseline = .{ .adapter = adapter.name, .relay = relay_best, .siege = siege_best };
+    const found: Baseline = .{ .adapter = adapter.name, .relay = relay_best, .siege = siege_best, .siege_materials = material_best };
     if (adapter.software) {
         std.debug.print("no timing gate: {s} is a software adapter; correctness only\n", .{adapter.name});
     } else if (options.record) {
@@ -282,9 +301,10 @@ fn writeBaseline(io: std.Io, path: []const u8, baseline: Baseline) !void {
         \\    .adapter = "{f}",
         \\    .relay = .{{ .median_ms = {d:.4}, .p95_ms = {d:.4} }},
         \\    .siege = .{{ .median_ms = {d:.4}, .p95_ms = {d:.4} }},
+        \\    .siege_materials = .{{ .median_ms = {d:.4}, .p95_ms = {d:.4} }},
         \\}}
         \\
-    , .{ timed_passes, std.zig.fmtString(baseline.adapter), baseline.relay.median_ms, baseline.relay.p95_ms, baseline.siege.median_ms, baseline.siege.p95_ms });
+    , .{ timed_passes, std.zig.fmtString(baseline.adapter), baseline.relay.median_ms, baseline.relay.p95_ms, baseline.siege.median_ms, baseline.siege.p95_ms, baseline.siege_materials.?.median_ms, baseline.siege_materials.?.p95_ms });
     try std.Io.Dir.cwd().createDirPath(io, "baselines");
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = text });
 }
@@ -315,11 +335,17 @@ fn compare(a: Allocator, io: std.Io, path: []const u8, found: Baseline) !usize {
         return 1;
     }
     var failures: usize = 0;
-    const rows = [_]struct { []const u8, Timing, Timing }{
+    var rows: [3]struct { []const u8, Timing, Timing } = .{
         .{ "relay", baseline.relay, found.relay },
         .{ "siege", baseline.siege, found.siege },
+        undefined,
     };
-    for (rows) |row| {
+    var row_count: usize = 2;
+    if (baseline.siege_materials) |base| {
+        rows[2] = .{ "siege (materials)", base, found.siege_materials.? };
+        row_count = 3;
+    }
+    for (rows[0..row_count]) |row| {
         const name, const base, const now = row;
         for ([_]struct { []const u8, f64, f64 }{ .{ "median", base.median_ms, now.median_ms }, .{ "p95", base.p95_ms, now.p95_ms } }) |metric| {
             const label, const was, const measured = metric;

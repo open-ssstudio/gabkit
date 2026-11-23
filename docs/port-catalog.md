@@ -73,6 +73,7 @@ Source: GabCore (`Hexpion/GabCore`) at `d1935e7e` on `feat/hex-collections`, rea
 | D7 | GParticle | 1.9k | Port lease pool only; particles are new ([particles.md](particles.md)) | M | | |
 | D8 | [Frame-by-frame sprites](anim.md) | – | Built in GabKit | – |  |  |
 | D9 | [Unified asset bake](assets.md) (Addressables / asset pipeline) | – | Built in GabKit (new design); hot reload (A3 of the engine roadmap: [watcher, per-kind reload, `gk-ctl push`](assets.md#hot-reload-a3)) built behind `-Dasset-hot-reload` | – |  |  |
+| D10 | [Sprite materials](host.md#sprite-materials) (shader plus a parameter block per sprite or layer) | – | Built in the host (R2): built-ins flash, tint, outline, dissolve, palette swap and grayscale on one uber shader; custom shaders through `host/scripts/shaders.sh`; batched by material | – |  |  |
 | E1 | [Server / CAS auth](auth.md) | 6.5k | Built in GabKit (new design) | L | | ● |
 | E2 | [IAP (Purchasing)](store.md) | 1.1k | Built in GabKit (new design) | M | | ● |
 | E3 | [Ads](ads.md) | 0.5k | Host (Android MAX glue built; iOS to port) | – | | |

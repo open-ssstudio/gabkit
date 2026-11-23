@@ -82,6 +82,11 @@ pub const Renderer = struct {
         return .{ .name = name, .software = isSoftware(name) };
     }
 
+    /// Turns on sprite materials (pipelines are built here, before any frame).
+    pub fn enableMaterials(self: *Renderer) !void {
+        if (self.live) |*live| try live.drawer.enableMaterials() else try self.fake.?.enableMaterials();
+    }
+
     /// Texture for a PNG on disk. Headless, only the size is read.
     pub fn load(self: *Renderer, path: []const u8) !gpu.Texture {
         const bytes = try std.Io.Dir.cwd().readFileAlloc(self.io, path, self.a, .limited(64 * 1024 * 1024));

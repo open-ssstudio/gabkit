@@ -1181,6 +1181,106 @@ Run `zig build shot -- --world-benchmark` in `host/` to time 5,000 sprites acros
 distributions. It reports draw count and CPU time for preparation, encoding and submission.
 Fence waits run outside the measured interval.
 
+### Sprite materials
+
+A **material** is a fragment shader plus a 64-byte parameter block. It applies to a `Sprite` (`Sprite.material`, a
+pointer) or to a whole `SpriteLayer` (`SpriteLayer.material`, by value); null or `.default` is today's sprite shader,
+bit for bit. Materials are opt-in and a game that never asks pays nothing: no pipelines, no table, no extra
+uniform. They are for what a colour tint cannot do (flash, outline, dissolve, palette swap), not for per-pixel
+lighting.
+
+```zig
+try drawer.enableMaterials();                       // at init or warm, never mid-frame: builds the built-in pipelines
+const hit = gpu.Material.flash(.{ .r = 255, .g = 255, .b = 255, .a = 255 }, 0);
+layers[1] = .{ .sprites = .{ .sheet = sheet, .instances = crowd, .material = hit } };  // per-instance amount: SpriteInstance.flash
+world[i] = .{ .sprite = .{ .texture = t, .src = s, .dst = d, .material = &frozen } };   // *const Material, must outlive render
+```
+
+**Built-ins** (`gpu.Material.*`; `weight` is the instance's 8-bit `SpriteInstance.flash` / `Sprite.flash.a`, 0 to 1):
+
+| Constructor | Effect | Parameters |
+|---|---|---|
+| `flash(color, amount)` | mixes toward `color.rgb`, coverage kept | `amount + weight`, clamped; the classic hit flash |
+| `tint(color, .multiply \| .add)` | multiplies by `color` (rgb and alpha), or adds `color.rgb * color.a` clamped to coverage | fully applied at 1; `weight` mixes it in on top of that |
+| `outline(color, width)` | a ring of `color.a` coverage around the sprite | `width` in texels, 0 to 4 (8 taps per whole texel of ring); the quad grows by `ceil(width)` texels |
+| `dissolve(threshold, edge, edge_width, cell)` | hides pixels whose noise is below the threshold; those within `edge_width` above it take `edge` | `threshold + weight`, clamped: 0 shows all, 1 none; noise is a blocky integer hash of `cell` texels (same on every GPU) |
+| `palette(lut, row, rows)` | looks the pixel's red channel up in row `row` of a `rows`-row LUT texture, coverage kept | the LUT is the material's second texture |
+| `grayscale(amount)` | mixes toward Rec. 709 luma | `amount + weight` |
+
+An outline and a dissolve read the atlas **clamped to the sprite's region**, so a neighbour in the atlas never bleeds
+in. The region comes from the instanced vertex shader (`sprite-instanced.vert`, output `region`) or, for a world
+sprite, from `quad.vert`'s `shadowColor` slot, which `Batch.quad` fills for a material sprite. `outline` needs room: a
+non-zero `Material.pad` grows the sprite's quad (and source rectangle) by that many texels on all sides, so pack the
+atlas with at least that much padding around the frames. A sprite outside its own region draws as transparent.
+
+A world sprite with a material must use a premultiplied-over or straight-over blend (`premultiplied_alpha`,
+`straight_alpha`, `additive`, `additive_premultiplied`); anything else fails the frame with
+`error.UnsupportedMaterialBlend`. An unregistered id, or a straight blend on a custom material without a straight
+variant, fails with `error.UnknownMaterial`; more than 255 distinct materials in one frame fails with
+`error.TooManyMaterials`.
+
+**Custom materials**, step by step:
+
+1. Write `host/shaders/custom/NAME.frag` (GLSL 450). Include the prelude and read the sprite through it:
+   ```glsl
+   #version 450
+   #extension GL_GOOGLE_include_directive : require
+   #include "material.glsl"
+   layout(set=3,binding=0,std140) uniform Params { vec4 a; vec4 b; vec4 cell; };   // up to 64 bytes, vec4 members
+   void main() {
+       vec4 c = materialSource();                  // premultiplied, tinted, masked to the region
+       /* edit c; materialTexel(), region, flash.a (the weight), auxTexture, materialAlphaAt(texel) are available */
+       pixel = materialResult(c);                  // converts for the blend (additive, straight)
+   }
+   ```
+   `custom/checker.frag` is the worked example and the test shader.
+2. Run `host/scripts/shaders.sh GLSLANG_SRC SPIRV_CROSS_SRC`. Every `custom/*.frag` is built in four variants
+   (`NAME.frag`, `NAME-array.frag` for atlas array pages, `NAME-straight.frag`, `NAME-straight-array.frag` for the
+   straight-alpha blend), each as `.spv` and `.msl`, and `SHA256SUMS` is regenerated. The test `committed shaders match the
+   recorded SHA-256 digests` hashes the source **and** `material.glsl`. The MSL is generated, **unverified on Metal**.
+3. Embed the artifacts and register once, at init or warm:
+   ```zig
+   const id = try drawer.registerMaterial(.{
+       .name = "checker",
+       .fragment = .{ spv, msl }, .fragment_array = .{ spv_a, msl_a },
+       .fragment_straight = .{ spv_s, msl_s }, .fragment_straight_array = .{ spv_sa, msl_sa },  // optional
+       .samplers = 1,                              // 2 if it reads auxTexture
+   });
+   const m = gpu.Material.custom(id, CheckerParams{ .a = ..., .b = ..., .cell = ... }, 0, null);
+   ```
+   `CheckerParams` is any `extern struct` of at most 64 bytes laid out as the std140 block. Up to 15 custom
+   materials per drawer; `registerMaterial` while the compose window is open fails with
+   `error.MaterialRegisteredWhileComposing`.
+
+**Pipelines.** `enableMaterials` and `registerMaterial` build every material pipeline (world and instanced, array
+and plain, premultiplied and straight) for the drawer's format and the swapchain format if one is set;
+`pipelinesForFormat` and `warm` rebuild them for a new format inside the frame boundary. A pipeline created while the
+compose window is open counts as a violation (`Guard.pipelineCreation`), so a frame that uses a material for the first
+time creates nothing. The built-ins share one uber shader (`sprite-material.frag`, kind in the block's `p0.w`), so the
+six of them cost one pipeline group, not six; each custom material is another group.
+
+**Batching.** A material change is a run break in `batch.zig` like a texture or blend change: consecutive sprites with
+equal materials merge, whatever their per-instance weights (a hundred sprites with the same flash material and a
+hundred different flash weights are one draw); alternating two materials is one draw each. A sprites layer is always
+its own run. Materials are compared by value (`Material.eql`: shader, parameters, padding, texture), so two copies of
+the same material merge. The frame interns them in a table of 256 preallocated entries, so a warm frame allocates
+nothing. Sort a crowd by material (one pass per material) rather than by depth alone if the number of runs matters;
+`tools/combat-bench` draws its siege that way.
+
+**Instance layout.** Unchanged: `SpriteInstance` is 16 bytes before and after (x, y, scale as `f32`; region `u16`,
+flags `u8`, flash `u8`). With a material the `flash` byte is the per-instance weight and the only per-instance
+parameter. Per-instance colour or a second parameter would need a 24-byte instance (not done). The layer's material
+rides in the layer's constants (`sheet.w` is the pad in texels, 0 for the default) and the fragment uniform.
+
+**Digest and profiler.** `Drawer.frameDigest` hashes a draw's material id, parameters, padding and texture only when it
+is not the default, so frames without materials keep their digests (the combat-bench relay and siege goldens did not
+move). `FrameStats.material_switches` (`Stats.material_switches`, `gk-ctl profile`, budget metric
+`material_switches`) counts draws whose material differs from the previous draw's, the default included.
+
+**Not done (follow-ups).** Hot reload of custom shaders (a recompile through `shaders.sh` and a restart for now); a
+particle-layer material (`Layer.particles` still has its own shader); a noise texture for dissolve (the hash is blocky
+by design); per-instance colour. The MSL outputs are generated and unverified.
+
 ### Instanced particle layers
 
 `Layer.particles` draws a `ParticleLayer`: the same `SpriteSheet` as a sprites layer and a slice of 32-byte
@@ -1247,6 +1347,7 @@ drawer reports each present. A `profiler.FrameStats` holds:
 | `fence_wait_ns` | time the CPU blocked on a frame fence: large means GPU-bound. Exact |
 | `gpu_ns` | **approximate** GPU time, see below |
 | `draws`, `vertices`, `quads`, `instances` | `Stats` of the presents; instances are sprite plus particle instances |
+| `material_switches` | draws whose [sprite material](#sprite-materials) differs from the previous draw's (0 in a frame with no material) |
 | `uploads`, `upload_bytes` | copies (atlas regions, deferred textures and region tables) and every byte copied to the GPU: vertices, paints, instances, particles, atlas pixels, textures |
 | `textures_created`, `texture_bytes_created` | GPU textures created in the frame |
 | `texture_bytes_resident`, `atlas_pages` | GPU memory of the drawer's textures and atlas arrays now; atlas pages in use |
@@ -1291,7 +1392,7 @@ a key it did not ask to give up; horde sets `SDLK_F3`; the key is consumed while
 
 **`gk-ctl profile [N]`** (live control) returns `{"ok":true,"overlay":false,"gpu_sync":false,"total":N,"kept":N,
 "frames":[...oldest first, each with frame_ms, cpu_ms, gpu_ms, fence_wait_ms, ticks, stages_ms{...}, draws,
-vertices, quads, instances, uploads, upload_bytes, textures_created, texture_bytes_created, texture_bytes_resident,
+vertices, quads, instances, material_switches, uploads, upload_bytes, textures_created, texture_bytes_created, texture_bytes_resident,
 atlas_pages, command_buffers, submits, violations and scopes_ms{...}],"summary":{frame_ms|cpu_ms|gpu_ms:{avg,p95,
 max}}}` for the newest `N` frames (default 30, at most 64). `profile show|hide|toggle|gpu-sync-on|gpu-sync-off`
 changes the overlay or the sync mode and returns the same reply. A build without the profiler replies `the profiler is
@@ -1303,7 +1404,7 @@ not compiled in`. See [agent-control.md](formats/agent-control.md).
 at most 240) with `agg` (default `avg`) and compares with `op` (`lt le gt ge eq`); a failure says
 `budget broken: draws avg over 2 frames is 6.500, expected < 6`. Metrics are the field names above in milliseconds
 or counts (`frame_ms cpu_ms gpu_ms fence_wait_ms setup_ms prepare_ms staging_ms acquire_ms encode_ms submit_ms ticks
-draws vertices quads instances uploads upload_bytes textures_created texture_bytes_created texture_bytes_resident
+draws material_switches vertices quads instances uploads upload_bytes textures_created texture_bytes_created texture_bytes_resident
 atlas_pages command_buffers submits violations`) and `scope:NAME` for a scope. A script that uses a budget fails
 validation in a build without the profiler. A budget needs finished frames, so `wait_frames` first; a scripted run at a
 fixed step still measures real wall time, so gate on `max`/`p95` with headroom, or on counters (`draws`, `violations`,

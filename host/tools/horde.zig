@@ -98,11 +98,16 @@ const offscreen_view: View = .{ .scale = 1, .ox = 0, .oy = 0 };
 const Mode = struct {
     legacy: bool = false,
     full_sort: bool = false,
+    /// Sprite materials on the instanced path: a flash material for the hit flash and a dissolve layer for dying enemies.
+    /// `--no-materials` draws the single default-material layer as before.
+    materials: bool = true,
 };
 
 const Scene = struct {
     world: []const gpu.World,
     instances: []const gpu.SpriteInstance,
+    /// Dying enemies, drawn over `instances` with the dissolve material (empty without materials).
+    dying: []const gpu.SpriteInstance = &.{},
     view: View,
 };
 
@@ -128,6 +133,8 @@ const Options = struct {
                 o.action = .check;
             } else if (std.mem.eql(u8, arg, "--legacy")) {
                 o.mode.legacy = true;
+            } else if (std.mem.eql(u8, arg, "--no-materials")) {
+                o.mode.materials = false;
             } else if (std.mem.eql(u8, arg, "--full-sort")) {
                 o.mode.full_sort = true;
             } else if (std.mem.eql(u8, arg, "--window")) {
@@ -175,6 +182,10 @@ const Demo = struct {
     paused: bool = false,
     world: []gpu.World,
     instances: []gpu.SpriteInstance,
+    dying_len: usize = 0,
+    dying: []gpu.SpriteInstance,
+    flash_material: gpu.Material,
+    dissolve_material: gpu.Material,
     /// Kept across frames: the population is unchanged while `order_count == count`.
     order: []u32,
     order_count: usize = 0,
@@ -212,6 +223,9 @@ const Demo = struct {
             .rng = Rng.init(0x484f524445),
             .world = &.{},
             .instances = &.{},
+            .dying = &.{},
+            .flash_material = .flash(white, 0),
+            .dissolve_material = .dissolve(0, .{ .r = 255, .g = 150, .b = 40, .a = 255 }, 0.18, 3),
             .order = &.{},
             .ys = &.{},
             .scratch = &.{},
@@ -228,6 +242,8 @@ const Demo = struct {
         d.set = try anim.SpriteSet.load(blob);
         d.drawer = try gpu.Drawer.init(a, device, .{ .linear = true });
         errdefer d.drawer.deinit();
+        // Pipelines for every material are built here, never mid-frame.
+        if (mode.materials and !mode.legacy) try d.drawer.enableMaterials();
         d.sheet = try d.drawer.loadSpriteSheet(d.set, &page_pngs, .{});
         errdefer d.drawer.releaseSpriteSheet(d.sheet);
         d.ents = try a.alloc(Entity, max_count);
@@ -236,6 +252,8 @@ const Demo = struct {
         errdefer a.free(d.world);
         d.instances = try a.alloc(gpu.SpriteInstance, max_count * 2 + 2);
         errdefer a.free(d.instances);
+        d.dying = try a.alloc(gpu.SpriteInstance, max_count);
+        errdefer a.free(d.dying);
         d.order = try a.alloc(u32, max_count + 1);
         errdefer a.free(d.order);
         d.ys = try a.alloc(f32, max_count + 1);
@@ -261,6 +279,7 @@ const Demo = struct {
         d.a.free(d.scratch);
         d.a.free(d.ys);
         d.a.free(d.order);
+        d.a.free(d.dying);
         d.a.free(d.instances);
         d.a.free(d.world);
         d.a.free(d.ents);
@@ -474,7 +493,7 @@ const Demo = struct {
         var n = d.background(view);
         d.sortBodies();
         const len = d.count + 1;
-        if (!d.mode.legacy) return .{ .world = d.world[0..n], .instances = d.buildInstances(len), .view = view };
+        if (!d.mode.legacy) return .{ .world = d.world[0..n], .instances = d.buildInstances(len), .dying = d.dying[0..d.dying_len], .view = view };
 
         for (d.ents[0..d.count]) |*e| {
             if (anim.Player.frame(e.player, d.set) == null) continue;
@@ -511,14 +530,16 @@ const Demo = struct {
     /// All shadows first, then the bodies in `order`, in arena units.
     fn buildInstances(d: *Demo, len: usize) []const gpu.SpriteInstance {
         var n: usize = 0;
+        d.dying_len = 0;
         for (d.ents[0..d.count]) |*e| {
             if (anim.Player.frame(e.player, d.set) == null) continue;
             d.instances[n] = .{ .x = e.x, .y = e.y + 2, .scale = e.scale, .region = shadow_region };
             n += 1;
         }
+        const split = d.mode.materials;
         for (d.order[0..len]) |idx| {
             const body = d.bodyOf(idx) orelse continue;
-            d.instances[n] = .{
+            const instance: gpu.SpriteInstance = .{
                 .x = body.x,
                 .y = body.y,
                 .scale = body.scale,
@@ -526,12 +547,19 @@ const Demo = struct {
                 .flags = if (body.flip) gpu.SpriteInstance.flip_x else 0,
                 .flash = body.flash,
             };
-            n += 1;
+            if (split and body.dying) {
+                d.dying[d.dying_len] = instance;
+                d.dying_len += 1;
+            } else {
+                d.instances[n] = instance;
+                n += 1;
+            }
         }
         return d.instances[0..n];
     }
 
-    const Body = struct { region: u16, x: f32, y: f32, scale: f32, flip: bool, flash: u8 };
+    /// `flash` is the per-instance material amount: the hit flash, or for a dying enemy the dissolve progress.
+    const Body = struct { region: u16, x: f32, y: f32, scale: f32, flip: bool, flash: u8, dying: bool = false };
 
     fn bodyOf(d: *const Demo, idx: u32) ?Body {
         if (idx == hero_sentinel) return .{
@@ -549,7 +577,11 @@ const Demo = struct {
             .y = e.y,
             .scale = e.scale,
             .flip = e.flip,
-            .flash = @intFromFloat(std.math.clamp(e.flash / 0.12, 0, 1) * 255),
+            .flash = if (e.state == .die and d.mode.materials)
+                @intFromFloat(std.math.clamp(1 - e.state_left / die_s, 0, 1) * 255)
+            else
+                @intFromFloat(std.math.clamp(e.flash / 0.12, 0, 1) * 255),
+            .dying = e.state == .die,
         };
     }
 
@@ -585,7 +617,7 @@ const Demo = struct {
         }
     }
 
-    fn fillLayers(d: *const Demo, scene: Scene, out: *[3]gpu.Layer) usize {
+    fn fillLayers(d: *const Demo, scene: Scene, out: *[4]gpu.Layer) usize {
         out[0] = .{ .world = scene.world };
         if (d.mode.legacy) return 1;
         out[1] = .{ .sprites = .{
@@ -593,13 +625,22 @@ const Demo = struct {
             .instances = scene.instances,
             .origin = .{ scene.view.ox, scene.view.oy },
             .scale = scene.view.scale,
+            .material = if (d.mode.materials) d.flash_material else .default,
         } };
-        return 2;
+        if (!d.mode.materials) return 2;
+        out[2] = .{ .sprites = .{
+            .sheet = d.sheet,
+            .instances = scene.dying,
+            .origin = .{ scene.view.ox, scene.view.oy },
+            .scale = scene.view.scale,
+            .material = d.dissolve_material,
+        } };
+        return 3;
     }
 
     fn renderOffscreen(d: *Demo, target: gpu.Offscreen, scene: Scene, with_hud: bool) !gpu.Stats {
-        var layers: [3]gpu.Layer = undefined;
-        var count = d.fillLayers(scene, &layers);
+        var layers: [5]gpu.Layer = undefined;
+        var count = d.fillLayers(scene, layers[0..4]);
         var text: ?gpu.Text = null;
         if (with_hud) {
             if (d.hud) |*h| {
@@ -622,9 +663,9 @@ const Demo = struct {
             .ox = (pixels[0] - arena_w * scale) * 0.5,
             .oy = (pixels[1] - arena_h * scale) * 0.5,
         };
-        var layers: [4]gpu.Layer = undefined;
+        var layers: [6]gpu.Layer = undefined;
         const build_scope = host.profiler.scope("build");
-        var count = d.fillLayers(d.build(view), layers[0..3]);
+        var count = d.fillLayers(d.build(view), layers[0..4]);
         build_scope.end();
         var text: ?gpu.Text = null;
         if (d.hud) |*h| {
@@ -693,6 +734,7 @@ fn runCheck(init: std.process.Init, count: usize, mode: Mode) !void {
             if (command == .sprite) seen_layers.set(command.sprite.layer);
         }
         for (scene.instances) |instance| seen_layers.set(demo.set.regions[instance.region].page);
+        for (scene.dying) |instance| seen_layers.set(demo.set.regions[instance.region].page);
         demo.recordTime(sample.*);
         demo.max_draws = @max(demo.max_draws, stats.draws);
         demo.max_quads = @max(demo.max_quads, stats.quads);
@@ -724,8 +766,10 @@ fn runCheck(init: std.process.Init, count: usize, mode: Mode) !void {
         },
     );
     if (allocated != 0) return error.FrameAllocated;
-    if (world.draws != 2) return error.WorldDraws;
-    if (demo.max_draws > 3) return error.TooManyDraws;
+    // The world layer, the instanced layer and, with materials, the dissolve layer for dying enemies.
+    const layer_draws: u32 = if (mode.materials and !mode.legacy) 3 else 2;
+    if (world.draws != layer_draws) return error.WorldDraws;
+    if (demo.max_draws > layer_draws + 1) return error.TooManyDraws;
     if (demo.played_mask != clips) return error.MissingClip;
     if (demo.impacts == 0) return error.NoImpact;
     if (seen_layers.count() != demo.set.pages.len) return error.MissingPage;
@@ -861,7 +905,7 @@ pub fn main(init: std.process.Init) !void {
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
     const usage =
-        "usage: zig build horde -- [--count N] [--legacy] [--full-sort] [--check] [--shot FILE.png] [--video FILE.mp4 --seconds S]\n";
+        "usage: zig build horde -- [--count N] [--legacy] [--full-sort] [--no-materials] [--check] [--shot FILE.png] [--video FILE.mp4 --seconds S]\n";
     if (args.len == 2 and std.mem.eql(u8, args[1], "--help")) {
         std.debug.print("{s}", .{usage});
         return;

@@ -1869,6 +1869,9 @@ const sheet_instances = [_]gpu.SpriteInstance{
 fn expectSheetPixels(drawer: *gpu.Drawer, device: gpu.Device, layer: gpu.SpriteLayer, label: []const u8) !void {
     var world: [sheet_instances.len]gpu.World = undefined;
     for (&world, layer.instances) |*command, inst| command.* = sheetWorldSprite(layer.sheet, layer, inst);
+    if (layer.material.id != .default) for (&world) |*command| {
+        command.sprite.material = &layer.material;
+    };
     var expected = try gpu.Offscreen.init(device, 96, 96);
     defer expected.deinit();
     var actual = try gpu.Offscreen.init(device, 96, 96);
@@ -3103,4 +3106,528 @@ test "a deferred burst that cannot be staged marks its textures failed instead o
     _ = try drawer.render(target, .{ .layers = &.{} });
     for (burst) |texture| drawer.releaseTexture(texture);
     drawer.releaseTexture(later);
+}
+
+// ---- Sprite materials (docs/host.md, "Sprite materials") ----
+
+/// A 16 x 8 atlas of two regions: the left (0..8) is a 5 x 4 opaque patch touching the region's right edge, the right
+/// (8..16) is opaque red, so a material that reads past the left region would show red.
+fn materialTexel(x: i32, y: i32) [4]u8 {
+    if (x < 0 or y < 0 or x >= 16 or y >= 8) return .{ 0, 0, 0, 0 };
+    if (x >= 8) return .{ 255, 0, 0, 255 };
+    if (x < 3 or y < 2 or y >= 6) return .{ 0, 0, 0, 0 };
+    return .{ @intCast((x & 3) * 85), @intCast(40 + y * 30), @intCast(200 - x * 12), 255 };
+}
+
+fn materialAtlas() [16 * 8 * 4]u8 {
+    var pixels: [16 * 8 * 4]u8 = undefined;
+    for (0..8) |y| for (0..16) |x| {
+        pixels[(y * 16 + x) * 4 ..][0..4].* = materialTexel(@intCast(x), @intCast(y));
+    };
+    return pixels;
+}
+
+/// Palette: 4 columns x 2 rows.
+fn lutTexel(i: usize, row: usize) [4]u8 {
+    return .{ @intCast(255 - 60 * i - 20 * row), @intCast(30 + 50 * i + 40 * row), @intCast(90 + 20 * i + 100 * row), 255 };
+}
+
+fn lutPixels() [4 * 2 * 4]u8 {
+    var pixels: [4 * 2 * 4]u8 = undefined;
+    for (0..2) |row| for (0..4) |i| {
+        pixels[(row * 4 + i) * 4 ..][0..4].* = lutTexel(i, row);
+    };
+    return pixels;
+}
+
+const MaterialCase = union(enum) {
+    flash: struct { color: ui.draw.Color, amount: f32 },
+    tint: struct { color: ui.draw.Color, mode: gpu.TintMode },
+    outline: struct { color: ui.draw.Color, width: f32 },
+    dissolve: struct { threshold: f32, edge: ui.draw.Color, edge_width: f32, cell: f32 },
+    palette: struct { row: u32 },
+    grayscale: f32,
+};
+
+const mat_clear: ui.draw.Color = .{ .r = 30, .g = 60, .b = 90, .a = 255 };
+
+fn byteColor(c: ui.draw.Color) [4]f32 {
+    return .{ @as(f32, @floatFromInt(c.r)) / 255, @as(f32, @floatFromInt(c.g)) / 255, @as(f32, @floatFromInt(c.b)) / 255, @as(f32, @floatFromInt(c.a)) / 255 };
+}
+
+/// The sprite's premultiplied pixel at a continuous texel position of the 16 x 8 atlas; zero outside the left region.
+fn refSource(px: f32, py: f32) [4]f32 {
+    if (px < 0 or px > 8 or py < 0 or py > 8) return .{ 0, 0, 0, 0 };
+    const t = materialTexel(@intFromFloat(@floor(px)), @intFromFloat(@floor(py)));
+    const a = @as(f32, @floatFromInt(t[3])) / 255;
+    return .{ @as(f32, @floatFromInt(t[0])) / 255 * a, @as(f32, @floatFromInt(t[1])) / 255 * a, @as(f32, @floatFromInt(t[2])) / 255 * a, a };
+}
+
+fn refNoise(cx: i32, cy: i32) f32 {
+    const x: u32 = @bitCast(cx);
+    const y: u32 = @bitCast(cy);
+    var h: u32 = x *% 374761393 +% y *% 668265263;
+    h = (h ^ (h >> 13)) *% 1274126177;
+    h ^= h >> 16;
+    return @as(f32, @floatFromInt(h & 255)) / 256.0;
+}
+
+fn mix(a: f32, b: f32, t: f32) f32 {
+    return a * (1 - t) + b * t;
+}
+
+/// CPU model of the built-in shader for one texel position, premultiplied.
+fn refMaterial(case: MaterialCase, weight: u8, px: f32, py: f32) [4]f32 {
+    var c = refSource(px, py);
+    const w = @as(f32, @floatFromInt(weight)) / 255;
+    switch (case) {
+        .flash => |f| {
+            const t = std.math.clamp(f.amount + w, 0, 1);
+            const k = byteColor(f.color);
+            for (0..3) |i| c[i] = mix(c[i], k[i] * c[3], t);
+        },
+        .tint => |f| {
+            const k = byteColor(f.color);
+            switch (f.mode) {
+                .multiply => {
+                    const m: [4]f32 = .{ c[0] * k[0] * k[3], c[1] * k[1] * k[3], c[2] * k[2] * k[3], c[3] * k[3] };
+                    c = .{ m[0], m[1], m[2], m[3] };
+                },
+                .add => for (0..3) |i| {
+                    c[i] = @min(c[i] + k[i] * k[3] * c[3], c[3]);
+                },
+            }
+        },
+        .outline => |f| {
+            const width = std.math.clamp(f.width, 0, 4);
+            const rings: usize = @intFromFloat(@ceil(width));
+            var reach: f32 = 0;
+            for (1..rings + 1) |k| {
+                const r = width * @as(f32, @floatFromInt(k)) / @as(f32, @floatFromInt(rings));
+                for ([_]f32{ -1, 0, 1 }) |dy| for ([_]f32{ -1, 0, 1 }) |dx| {
+                    if (dx == 0 and dy == 0) continue;
+                    reach = @max(reach, refSource(px + dx * r, py + dy * r)[3]);
+                };
+            }
+            const k = byteColor(f.color);
+            const oa = k[3] * reach;
+            for (0..3) |i| c[i] += k[i] * oa * (1 - c[3]);
+            c[3] += oa * (1 - c[3]);
+        },
+        .dissolve => |f| {
+            const t = std.math.clamp(f.threshold + w, 0, 1);
+            const cell = @max(f.cell, 1);
+            const n = refNoise(@intFromFloat(@floor(px / cell)), @intFromFloat(@floor(py / cell)));
+            const band = f.edge_width * @min(1, 4 * t);
+            if (n < t) {
+                c = .{ 0, 0, 0, 0 };
+            } else if (n < t + band) {
+                const k = byteColor(f.edge);
+                for (0..3) |i| c[i] = mix(c[i], k[i] * c[3], k[3]);
+            }
+        },
+        .palette => |f| {
+            const index = if (c[3] > 0) c[0] / c[3] else 0;
+            const col: usize = @intFromFloat(@floor(index * 3 + 0.5));
+            const lut = lutTexel(col, f.row);
+            for (0..3) |i| c[i] = @as(f32, @floatFromInt(lut[i])) / 255 * c[3];
+        },
+        .grayscale => |amount| {
+            const t = std.math.clamp(amount + w, 0, 1);
+            const luma = c[0] * 0.2126 + c[1] * 0.7152 + c[2] * 0.0722;
+            for (0..3) |i| c[i] = mix(c[i], luma, t);
+        },
+    }
+    return c;
+}
+
+fn buildMaterial(case: MaterialCase, lut: gpu.Texture) gpu.Material {
+    return switch (case) {
+        .flash => |f| .flash(f.color, f.amount),
+        .tint => |f| .tint(f.color, f.mode),
+        .outline => |f| .outline(f.color, f.width),
+        .dissolve => |f| .dissolve(f.threshold, f.edge, f.edge_width, f.cell),
+        .palette => |f| .palette(lut, f.row, 2),
+        .grayscale => |a| .grayscale(a),
+    };
+}
+
+fn overClear(c: [4]f32) [3]u8 {
+    var out: [3]u8 = undefined;
+    const bg = byteColor(mat_clear);
+    for (0..3) |i| out[i] = @intFromFloat(@round(std.math.clamp(c[i] + bg[i] * (1 - c[3]), 0, 1) * 255));
+    return out;
+}
+
+const mat_size = 40;
+const mat_origin = 16;
+
+fn renderOnly(drawer: *gpu.Drawer, target: gpu.Offscreen, tex: gpu.Texture, m: *const gpu.Material, weight: u8, blend: gpu.Blend) !void {
+    _ = try renderSprite(drawer, target, tex, m, weight, blend);
+}
+
+fn drawMaterialSprite(drawer: *gpu.Drawer, target: *gpu.Offscreen, tex: gpu.Texture, m: *const gpu.Material, weight: u8, blend: gpu.Blend, pixels: *[mat_size * mat_size * 4]u8) !gpu.Stats {
+    const stats = try renderSprite(drawer, target.*, tex, m, weight, blend);
+    try target.readRgba(pixels);
+    return stats;
+}
+
+fn renderSprite(drawer: *gpu.Drawer, target: gpu.Offscreen, tex: gpu.Texture, m: *const gpu.Material, weight: u8, blend: gpu.Blend) !gpu.Stats {
+    const sprite: gpu.Sprite = .{
+        .texture = tex,
+        .src = .{ .x = 0, .y = 0, .w = 8, .h = 8 },
+        .dst = .{ .x = mat_origin, .y = mat_origin, .w = 8, .h = 8 },
+        .tint = .{ .r = 255, .g = 255, .b = 255, .a = 255 },
+        .flash = .{ .r = 0, .g = 0, .b = 0, .a = weight },
+        .blend = blend,
+        .filter = .point,
+        .material = m,
+    };
+    return drawer.render(target, .{ .clear = mat_clear, .layers = &.{.{ .world = &.{.{ .sprite = sprite }} }} });
+}
+
+fn expectMaterialPixels(label: []const u8, case: MaterialCase, weight: u8, pixels: *const [mat_size * mat_size * 4]u8, pad: u8) !void {
+    var covered: usize = 0;
+    var worst: u8 = 0;
+    for (0..mat_size) |y| for (0..mat_size) |x| {
+        const inside = x + pad >= mat_origin and x < mat_origin + 8 + pad and y + pad >= mat_origin and y < mat_origin + 8 + pad;
+        const expected: [3]u8 = if (inside)
+            overClear(refMaterial(case, weight, @as(f32, @floatFromInt(x)) - mat_origin + 0.5, @as(f32, @floatFromInt(y)) - mat_origin + 0.5))
+        else
+            .{ mat_clear.r, mat_clear.g, mat_clear.b };
+        const actual = pixels[(y * mat_size + x) * 4 ..][0..4];
+        if (!std.mem.eql(u8, actual[0..3], &expected)) covered += 1;
+        for (expected, actual[0..3]) |e, a| worst = @max(worst, if (e > a) e - a else a - e);
+        if (actual[3] != 255) return error.UnexpectedAlpha;
+    };
+    if (worst > 2) {
+        std.debug.print("material {s}: pixels differ from the CPU reference by up to {d} ({d} pixels not exact)\n", .{ label, worst, covered });
+        return error.PixelMismatch;
+    }
+}
+
+fn materialDevice() !gpu.Device {
+    sdl.SDL_SetMainReady();
+    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen", sdl.SDL_HINT_OVERRIDE));
+    try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
+    return gpu.Device.init() catch {
+        sdl.SDL_Quit();
+        return error.SkipZigTest;
+    };
+}
+
+const material_cases = [_]struct { name: []const u8, case: MaterialCase, weight: u8 = 0 }{
+    .{ .name = "flash 0", .case = .{ .flash = .{ .color = .{ .r = 255, .g = 64, .b = 0, .a = 255 }, .amount = 0 } } },
+    .{ .name = "flash 0.5", .case = .{ .flash = .{ .color = .{ .r = 255, .g = 64, .b = 0, .a = 255 }, .amount = 0.5 } } },
+    .{ .name = "flash 1", .case = .{ .flash = .{ .color = .{ .r = 255, .g = 64, .b = 0, .a = 255 }, .amount = 1 } } },
+    .{ .name = "flash 0 + weight 255", .case = .{ .flash = .{ .color = .{ .r = 10, .g = 200, .b = 255, .a = 255 }, .amount = 0 } }, .weight = 255 },
+    .{ .name = "flash 0.25 + weight 128", .case = .{ .flash = .{ .color = .{ .r = 255, .g = 255, .b = 255, .a = 255 }, .amount = 0.25 } }, .weight = 128 },
+    .{ .name = "tint multiply", .case = .{ .tint = .{ .color = .{ .r = 128, .g = 255, .b = 64, .a = 255 }, .mode = .multiply } } },
+    .{ .name = "tint multiply alpha", .case = .{ .tint = .{ .color = .{ .r = 200, .g = 100, .b = 255, .a = 128 }, .mode = .multiply } } },
+    .{ .name = "tint add", .case = .{ .tint = .{ .color = .{ .r = 60, .g = 0, .b = 130, .a = 255 }, .mode = .add } } },
+    .{ .name = "outline 1", .case = .{ .outline = .{ .color = .{ .r = 0, .g = 255, .b = 0, .a = 255 }, .width = 1 } } },
+    .{ .name = "outline 2", .case = .{ .outline = .{ .color = .{ .r = 0, .g = 255, .b = 0, .a = 255 }, .width = 2 } } },
+    .{ .name = "outline 3 translucent", .case = .{ .outline = .{ .color = .{ .r = 255, .g = 255, .b = 0, .a = 128 }, .width = 3 } } },
+    .{ .name = "dissolve 0", .case = .{ .dissolve = .{ .threshold = 0, .edge = .{ .r = 255, .g = 255, .b = 0, .a = 255 }, .edge_width = 0.25, .cell = 2 } } },
+    .{ .name = "dissolve 0.5", .case = .{ .dissolve = .{ .threshold = 0.5, .edge = .{ .r = 255, .g = 255, .b = 0, .a = 255 }, .edge_width = 0.25, .cell = 2 } } },
+    .{ .name = "dissolve 1", .case = .{ .dissolve = .{ .threshold = 1, .edge = .{ .r = 255, .g = 255, .b = 0, .a = 255 }, .edge_width = 0.25, .cell = 2 } } },
+    .{ .name = "dissolve 0.25 + weight 64", .case = .{ .dissolve = .{ .threshold = 0.25, .edge = .{ .r = 255, .g = 0, .b = 255, .a = 255 }, .edge_width = 0.2, .cell = 1 } }, .weight = 64 },
+    .{ .name = "palette row 0", .case = .{ .palette = .{ .row = 0 } } },
+    .{ .name = "palette row 1", .case = .{ .palette = .{ .row = 1 } } },
+    .{ .name = "grayscale 1", .case = .{ .grayscale = 1 } },
+    .{ .name = "grayscale 0.5", .case = .{ .grayscale = 0.5 } },
+    .{ .name = "grayscale 0 + weight 255", .case = .{ .grayscale = 0 }, .weight = 255 },
+};
+
+test "built-in materials match a CPU reference, and an outline never reads the neighbouring region" {
+    var device = try materialDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{});
+    defer drawer.deinit();
+    try drawer.enableMaterials();
+    const atlas = materialAtlas();
+    const tex = try drawer.loadRgba(&atlas, 16, 8, 64);
+    defer drawer.releaseTexture(tex);
+    const lut_pixels = lutPixels();
+    const lut = try drawer.loadRgba(&lut_pixels, 4, 2, 16);
+    defer drawer.releaseTexture(lut);
+    var target = try gpu.Offscreen.init(device, mat_size, mat_size);
+    defer target.deinit();
+    var pixels: [mat_size * mat_size * 4]u8 = undefined;
+    for (material_cases) |entry| {
+        const material = buildMaterial(entry.case, lut);
+        _ = try drawMaterialSprite(&drawer, &target, tex, &material, entry.weight, .premultiplied_alpha, &pixels);
+        try expectMaterialPixels(entry.name, entry.case, entry.weight, &pixels, material.pad);
+    }
+
+    // The patch touches the region's right edge: an outline's pad area beside it is the outline colour, not the
+    // neighbouring region's red.
+    const outline = gpu.Material.outline(.{ .r = 0, .g = 255, .b = 0, .a = 255 }, 2);
+    _ = try drawMaterialSprite(&drawer, &target, tex, &outline, 0, .premultiplied_alpha, &pixels);
+    for ([_][2]usize{ .{ mat_origin + 8, mat_origin + 3 }, .{ mat_origin + 9, mat_origin + 4 } }) |at| {
+        const px = pixels[(at[1] * mat_size + at[0]) * 4 ..][0..4];
+        try std.testing.expectEqualSlices(u8, &.{ 0, 255, 0, 255 }, px);
+    }
+    // Two texels past the patch, outside the ring: untouched background, and no red anywhere.
+    try std.testing.expectEqualSlices(u8, &.{ 30, 60, 90, 255 }, pixels[((mat_origin + 3) * mat_size + mat_origin + 10) * 4 ..][0..4]);
+    var red: usize = 0;
+    for (0..mat_size * mat_size) |i| {
+        if (pixels[i * 4] == 255 and pixels[i * 4 + 1] == 0) red += 1;
+    }
+    // The patch's own red-channel-255 columns are opaque (255, g, b): only (255, 0, *) would be the neighbour's red.
+    try std.testing.expectEqual(@as(usize, 0), red);
+}
+
+test "straight-alpha blend draws the same materials" {
+    var device = try materialDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{});
+    defer drawer.deinit();
+    try drawer.enableMaterials();
+    const atlas = materialAtlas();
+    const tex = try drawer.loadRgba(&atlas, 16, 8, 64);
+    defer drawer.releaseTexture(tex);
+    var target = try gpu.Offscreen.init(device, mat_size, mat_size);
+    defer target.deinit();
+    var pixels: [mat_size * mat_size * 4]u8 = undefined;
+    for ([_]usize{ 1, 5, 9, 13 }) |i| {
+        const entry = material_cases[i];
+        const material = buildMaterial(entry.case, tex);
+        const stats = try drawMaterialSprite(&drawer, &target, tex, &material, entry.weight, .straight_alpha, &pixels);
+        try std.testing.expectEqual(@as(usize, 1), stats.draws);
+        try expectMaterialPixels(entry.name, entry.case, entry.weight, &pixels, material.pad);
+    }
+    // Replace, subtract and channel-write blends have no material variant.
+    const flash = gpu.Material.flash(mat_clear, 1);
+    try std.testing.expectError(error.UnsupportedMaterialBlend, drawMaterialSprite(&drawer, &target, tex, &flash, 0, .replace, &pixels));
+}
+
+test "instanced sprite layers draw materials like world sprites" {
+    var device = try materialDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 4 });
+    defer drawer.deinit();
+    try drawer.enableMaterials();
+    const fixture: SheetFixture = .{};
+    const sheet = try drawer.loadSpriteSheet(fixture, &SheetFixture.pngs, .{});
+    defer drawer.releaseSpriteSheet(sheet);
+    const lut_pixels = lutPixels();
+    const lut = try drawer.loadRgba(&lut_pixels, 4, 2, 16);
+    defer drawer.releaseTexture(lut);
+    const base: gpu.SpriteLayer = .{ .sheet = sheet, .instances = &sheet_instances, .filter = .point };
+    const white: ui.draw.Color = .{ .r = 255, .g = 255, .b = 255, .a = 255 };
+    const materials = [_]gpu.Material{
+        .flash(.{ .r = 255, .g = 0, .b = 0, .a = 255 }, 0),
+        .tint(.{ .r = 120, .g = 255, .b = 200, .a = 255 }, .multiply),
+        .outline(.{ .r = 0, .g = 255, .b = 255, .a = 255 }, 2),
+        .dissolve(0.3, .{ .r = 255, .g = 255, .b = 0, .a = 255 }, 0.2, 2),
+        .palette(lut, 1, 2),
+        .grayscale(0.7),
+    };
+    for (materials, 0..) |m, i| {
+        var label: [48]u8 = undefined;
+        var layer = base;
+        layer.material = m;
+        try expectSheetPixels(&drawer, device, layer, try std.fmt.bufPrint(&label, "material {d}", .{i}));
+        layer.snap = true;
+        layer.scale = 1.5;
+        layer.origin = .{ 5.25, 0.5 };
+        try expectSheetPixels(&drawer, device, layer, try std.fmt.bufPrint(&label, "material {d}, snap and scale", .{i}));
+    }
+    var layer = base;
+    layer.material = materials[2];
+    layer.blend = .straight_alpha;
+    layer.tint = white;
+    try expectSheetPixels(&drawer, device, layer, "material, straight alpha");
+    // An unregistered material and an unsupported blend are errors, not silent default draws.
+    var target = try gpu.Offscreen.init(device, 96, 96);
+    defer target.deinit();
+    layer.material = gpu.Material.custom(@enumFromInt(gpu.materials_first_custom), extern struct { a: [4]f32 }{ .a = .{ 0, 0, 0, 0 } }, 0, null);
+    try std.testing.expectError(error.UnknownMaterial, drawer.render(target, .{ .layers = &.{.{ .sprites = layer }} }));
+    layer.material = materials[0];
+    layer.blend = .additive;
+    _ = try drawer.render(target, .{ .layers = &.{.{ .sprites = layer }} });
+}
+
+const CheckerParams = extern struct { a: [4]f32, b: [4]f32, cell: [4]f32 };
+
+test "a custom material shader built through shaders.sh draws on both paths" {
+    var device = try materialDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 4 });
+    defer drawer.deinit();
+    const id = try drawer.registerMaterial(.{
+        .name = "checker",
+        .fragment = host.shaders.checker,
+        .fragment_array = host.shaders.checker_array,
+        .fragment_straight = host.shaders.checker_straight,
+        .fragment_straight_array = host.shaders.checker_straight_array,
+        .samplers = 1,
+    });
+    try std.testing.expect(@intFromEnum(id) >= gpu.materials_first_custom);
+    const params: CheckerParams = .{ .a = .{ 1, 0, 0, 1 }, .b = .{ 0, 0, 1, 1 }, .cell = .{ 2, 0, 0, 0 } };
+    const material = gpu.Material.custom(id, params, 0, null);
+    const atlas = materialAtlas();
+    const tex = try drawer.loadRgba(&atlas, 16, 8, 64);
+    defer drawer.releaseTexture(tex);
+    var target = try gpu.Offscreen.init(device, mat_size, mat_size);
+    defer target.deinit();
+    var pixels: [mat_size * mat_size * 4]u8 = undefined;
+    for ([_]gpu.Blend{ .premultiplied_alpha, .straight_alpha }) |blend| {
+        _ = try drawMaterialSprite(&drawer, &target, tex, &material, 0, blend, &pixels);
+        var opaque_pixels: usize = 0;
+        for (0..8) |y| for (0..8) |x| {
+            const t = materialTexel(@intCast(x), @intCast(y));
+            const px = pixels[((mat_origin + y) * mat_size + mat_origin + x) * 4 ..][0..4];
+            if (t[3] == 0) {
+                try std.testing.expectEqualSlices(u8, &.{ 30, 60, 90, 255 }, px);
+                continue;
+            }
+            opaque_pixels += 1;
+            const red = ((x / 2) + (y / 2)) % 2 == 0;
+            try std.testing.expectEqualSlices(u8, if (red) &.{ 255, 0, 0, 255 } else &.{ 0, 0, 255, 255 }, px);
+        };
+        try std.testing.expectEqual(@as(usize, 20), opaque_pixels);
+    }
+    // The same shader on a sprite layer: its region bounds come from the instanced vertex shader.
+    const fixture: SheetFixture = .{};
+    const sheet = try drawer.loadSpriteSheet(fixture, &SheetFixture.pngs, .{});
+    defer drawer.releaseSpriteSheet(sheet);
+    var layer: gpu.SpriteLayer = .{ .sheet = sheet, .instances = &sheet_instances, .filter = .point };
+    layer.material = material;
+    try expectSheetPixels(&drawer, device, layer, "custom checker");
+    // Only the registered ids are valid, and a second registration gets the next id.
+    const second = try drawer.registerMaterial(.{ .fragment = host.shaders.checker, .fragment_array = host.shaders.checker_array, .samplers = 1 });
+    try std.testing.expectEqual(@intFromEnum(id) + 1, @intFromEnum(second));
+    const without_straight = gpu.Material.custom(second, params, 0, null);
+    try std.testing.expectError(error.UnknownMaterial, drawMaterialSprite(&drawer, &target, tex, &without_straight, 0, .straight_alpha, &pixels));
+    _ = try drawMaterialSprite(&drawer, &target, tex, &without_straight, 0, .premultiplied_alpha, &pixels);
+}
+
+test "materials break a run only when the material differs, and the profiler counts the switches" {
+    var headless = try gpu.HeadlessDrawer.init(std.testing.allocator, .{ .max_quads = 64 });
+    defer headless.deinit();
+    try headless.enableMaterials();
+    const tex = headless.texture(16, 8);
+    const red: ui.draw.Color = .{ .r = 255, .g = 0, .b = 0, .a = 255 };
+    const white: ui.draw.Color = .{ .r = 255, .g = 255, .b = 255, .a = 255 };
+    const a = gpu.Material.flash(red, 0);
+    const b = gpu.Material.grayscale(0.5);
+    const same_as_a = gpu.Material.flash(red, 0);
+    var world: [16]gpu.World = undefined;
+    const sprite = struct {
+        fn make(t: gpu.Texture, m: ?*const gpu.Material, weight: u8, i: usize) gpu.World {
+            return .{ .sprite = .{
+                .texture = t,
+                .src = .{ .x = 0, .y = 0, .w = 8, .h = 8 },
+                .dst = .{ .x = @floatFromInt(i * 9), .y = 0, .w = 8, .h = 8 },
+                .tint = .{ .r = 255, .g = 255, .b = 255, .a = 255 },
+                .flash = .{ .r = 0, .g = 0, .b = 0, .a = weight },
+                .blend = .premultiplied_alpha,
+                .material = m,
+            } };
+        }
+    }.make;
+    // Same material, a different per-sprite amount each: one draw, and equal values behind different pointers merge.
+    for (&world, 0..) |*w, i| w.* = sprite(tex, if (i % 2 == 0) &a else &same_as_a, @intCast(i * 16), i);
+    var stats = try headless.prepare(200, 40, .{ .layers = &.{.{ .world = &world }} });
+    try std.testing.expectEqual(@as(usize, 1), stats.draws);
+    try std.testing.expectEqual(@as(usize, 1), stats.material_switches);
+    const merged = headless.digest();
+    // Alternating materials: one draw each.
+    for (&world, 0..) |*w, i| w.* = sprite(tex, if (i % 2 == 0) &a else &b, 0, i);
+    stats = try headless.prepare(200, 40, .{ .layers = &.{.{ .world = &world }} });
+    try std.testing.expectEqual(@as(usize, 16), stats.draws);
+    try std.testing.expectEqual(@as(usize, 16), stats.material_switches);
+    try std.testing.expect(headless.digest() != merged);
+    // Default, material, default: three draws, two switches into and out of the material (plus none at the start).
+    world[0] = sprite(tex, null, 0, 0);
+    world[1] = sprite(tex, &a, 0, 1);
+    world[2] = sprite(tex, null, 0, 2);
+    world[3] = sprite(tex, null, 0, 3);
+    stats = try headless.prepare(200, 40, .{ .layers = &.{.{ .world = world[0..4] }} });
+    try std.testing.expectEqual(@as(usize, 3), stats.draws);
+    try std.testing.expectEqual(@as(usize, 2), stats.material_switches);
+    // Sprite layers with and without a material, and a frame with no material reports no switch.
+    var sheet_texture = headless.texture(16, 16);
+    sheet_texture.layers = 1;
+    const sheet: gpu.SpriteSheet = .{ .texture = sheet_texture, .regions = @ptrFromInt(0x10), .region_count = 1 };
+    const instances = [_]gpu.SpriteInstance{ .{ .x = 0, .y = 0, .scale = 1, .region = 0, .flash = 10 }, .{ .x = 4, .y = 0, .scale = 1, .region = 0, .flash = 200 } };
+    stats = try headless.prepare(200, 40, .{ .layers = &.{
+        .{ .sprites = .{ .sheet = sheet, .instances = &instances } },
+        .{ .sprites = .{ .sheet = sheet, .instances = &instances, .material = a } },
+        .{ .sprites = .{ .sheet = sheet, .instances = &instances, .material = same_as_a } },
+        .{ .sprites = .{ .sheet = sheet, .instances = &instances, .material = b, .tint = white } },
+    } });
+    // Layers never merge, so four draws; the two layers with equal materials are not a switch between them.
+    try std.testing.expectEqual(@as(usize, 4), stats.draws);
+    try std.testing.expectEqual(@as(usize, 2), stats.material_switches);
+    stats = try headless.prepare(200, 40, .{ .layers = &.{.{ .world = &.{sprite(tex, null, 0, 0)} }} });
+    try std.testing.expectEqual(@as(usize, 0), stats.material_switches);
+    // A frame without a material digests as it always did: the same scene twice, with and without the opt-in.
+    var plain = try gpu.HeadlessDrawer.init(std.testing.allocator, .{ .max_quads = 64 });
+    defer plain.deinit();
+    const plain_tex = plain.texture(16, 8);
+    _ = try plain.prepare(200, 40, .{ .layers = &.{.{ .world = &.{sprite(plain_tex, null, 0, 0)} }} });
+    const plain_digest = plain.digest();
+    _ = try headless.prepare(200, 40, .{ .layers = &.{.{ .world = &.{sprite(tex, null, 0, 0)} }} });
+    try std.testing.expectEqual(plain_digest, headless.digest());
+    // Unregistered materials and an overfull table fail the frame.
+    var bare = try gpu.HeadlessDrawer.init(std.testing.allocator, .{ .max_quads = 64 });
+    defer bare.deinit();
+    const bare_tex = bare.texture(16, 8);
+    try std.testing.expectError(error.UnknownMaterial, bare.prepare(200, 40, .{ .layers = &.{.{ .world = &.{sprite(bare_tex, &a, 0, 0)} }} }));
+}
+
+test "every material draws without a GPU violation, including its first use inside the compose window" {
+    var device = try materialDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    const counters = gpu.gpu_counters;
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 64 });
+    defer drawer.deinit();
+    try drawer.enableMaterials();
+    try drawer.enableMaterials();
+    const id = try drawer.registerMaterial(.{ .fragment = host.shaders.checker, .fragment_array = host.shaders.checker_array, .fragment_straight = host.shaders.checker_straight, .fragment_straight_array = host.shaders.checker_straight_array, .samplers = 1 });
+    var target = try gpu.Offscreen.init(device, mat_size, mat_size);
+    defer target.deinit();
+    const atlas = materialAtlas();
+    const lut_pixels = lutPixels();
+    const tex = try drawer.loadRgba(&atlas, 16, 8, 64);
+    defer drawer.releaseTexture(tex);
+    const lut = try drawer.loadRgba(&lut_pixels, 4, 2, 16);
+    defer drawer.releaseTexture(lut);
+    try drawer.warm(.{ .target = target });
+
+    const before = counters.*;
+    {
+        gpu.Guard.compose_open = true;
+        defer gpu.Guard.compose_open = false;
+        for ([_]gpu.Blend{ .premultiplied_alpha, .straight_alpha }) |blend| {
+            for (material_cases) |entry| {
+                const material = buildMaterial(entry.case, lut);
+                try renderOnly(&drawer, target, tex, &material, entry.weight, blend);
+            }
+            const custom = gpu.Material.custom(id, CheckerParams{ .a = .{ 1, 0, 0, 1 }, .b = .{ 0, 1, 0, 1 }, .cell = .{ 2, 0, 0, 0 } }, 0, null);
+            try renderOnly(&drawer, target, tex, &custom, 0, blend);
+        }
+        // Registering inside the compose window is refused, not built mid-frame.
+        try std.testing.expectError(error.MaterialRegisteredWhileComposing, drawer.registerMaterial(.{ .fragment = host.shaders.checker, .fragment_array = host.shaders.checker_array }));
+    }
+    try std.testing.expectEqual(@as(u64, 0), counters.violations - before.violations);
+    try std.testing.expectEqual(@as(u64, 0), counters.textures_created - before.textures_created);
+
+    // A pipeline built inside the compose window is a violation, counted like any other mid-frame GPU create.
+    const saved = gpu.Guard.panic_on_violation;
+    gpu.Guard.panic_on_violation = false;
+    defer gpu.Guard.panic_on_violation = saved;
+    gpu.Guard.compose_open = true;
+    defer gpu.Guard.compose_open = false;
+    const violations = counters.violations;
+    gpu.Guard.pipelineCreation();
+    try std.testing.expectEqual(violations + 1, counters.violations);
 }

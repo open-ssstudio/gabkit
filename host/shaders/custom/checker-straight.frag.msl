@@ -1,0 +1,163 @@
+// GabKit source SHA-256: 6c5d9d20ca0053883c5568d5a88ba1d7163db8ad57b5de0f8924e954181264d5
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+// Implementation of the GLSL mod() function, which is slightly different than Metal fmod()
+template<typename Tx, typename Ty>
+inline Tx mod(Tx x, Ty y)
+{
+    return x - y * floor(x / y);
+}
+
+struct Params
+{
+    float4 a;
+    float4 b;
+    float4 cell;
+};
+
+struct main0_out
+{
+    float4 pixel [[color(0)]];
+};
+
+struct main0_in
+{
+    float2 texcoord [[user(locn0)]];
+    float4 color [[user(locn1)]];
+    float4 mode [[user(locn2), flat]];
+    float4 region [[user(locn4), flat]];
+};
+
+static inline __attribute__((always_inline))
+float2 materialTextureSize(texture2d<float> imageTexture, sampler imageTextureSmplr)
+{
+    return float2(int2(imageTexture.get_width(), imageTexture.get_height()));
+}
+
+static inline __attribute__((always_inline))
+float2 materialTexel(texture2d<float> imageTexture, sampler imageTextureSmplr, thread float2& texcoord)
+{
+    return texcoord * materialTextureSize(imageTexture, imageTextureSmplr);
+}
+
+static inline __attribute__((always_inline))
+float4 materialFetch(thread const float2& texel, texture2d<float> imageTexture, sampler imageTextureSmplr)
+{
+    float2 uv = texel / materialTextureSize(imageTexture, imageTextureSmplr);
+    return imageTexture.sample(imageTextureSmplr, uv);
+}
+
+static inline __attribute__((always_inline))
+bool materialInside(thread const float2& texel, thread float4& region)
+{
+    bool _62 = texel.x >= region.x;
+    bool _71;
+    if (_62)
+    {
+        _71 = texel.y >= region.y;
+    }
+    else
+    {
+        _71 = _62;
+    }
+    bool _80;
+    if (_71)
+    {
+        _80 = texel.x <= region.z;
+    }
+    else
+    {
+        _80 = _71;
+    }
+    bool _89;
+    if (_80)
+    {
+        _89 = texel.y <= region.w;
+    }
+    else
+    {
+        _89 = _80;
+    }
+    return _89;
+}
+
+static inline __attribute__((always_inline))
+float4 materialSource(texture2d<float> imageTexture, sampler imageTextureSmplr, thread float2& texcoord, thread float4& region, thread float4& color, thread float4& mode)
+{
+    float2 param = materialTexel(imageTexture, imageTextureSmplr, texcoord);
+    float4 c = materialFetch(param, imageTexture, imageTextureSmplr) * color;
+    float2 param_1 = materialTexel(imageTexture, imageTextureSmplr, texcoord);
+    if (!materialInside(param_1, region))
+    {
+        c = float4(0.0);
+    }
+    bool _120 = mode.x == 1.0;
+    bool _128;
+    if (!_120)
+    {
+        _128 = mode.x == 2.0;
+    }
+    else
+    {
+        _128 = _120;
+    }
+    if (_128)
+    {
+        float _132 = c.w;
+        float4 _134 = c;
+        float3 _136 = _134.xyz * _132;
+        c.x = _136.x;
+        c.y = _136.y;
+        c.z = _136.z;
+    }
+    return c;
+}
+
+static inline __attribute__((always_inline))
+float4 materialResult(thread float4& c)
+{
+    float3 _150;
+    if (c.w > 0.0)
+    {
+        _150 = c.xyz / float3(c.w);
+    }
+    else
+    {
+        _150 = float3(0.0);
+    }
+    c.x = _150.x;
+    c.y = _150.y;
+    c.z = _150.z;
+    return c;
+}
+
+fragment main0_out main0(main0_in in [[stage_in]], constant Params& _180 [[buffer(0)]], texture2d<float> imageTexture [[texture(0)]], sampler imageTextureSmplr [[sampler(0)]])
+{
+    main0_out out = {};
+    float4 c = materialSource(imageTexture, imageTextureSmplr, in.texcoord, in.region, in.color, in.mode);
+    float2 local = floor((materialTexel(imageTexture, imageTextureSmplr, in.texcoord) - in.region.xy) / float2(_180.cell.x));
+    float4 _197;
+    if (mod(local.x + local.y, 2.0) < 0.5)
+    {
+        _197 = _180.a;
+    }
+    else
+    {
+        _197 = _180.b;
+    }
+    float4 fill = _197;
+    float _211 = c.w;
+    float3 _212 = fill.xyz * _211;
+    c.x = _212.x;
+    c.y = _212.y;
+    c.z = _212.z;
+    float4 param = c;
+    float4 _223 = materialResult(param);
+    out.pixel = _223;
+    return out;
+}

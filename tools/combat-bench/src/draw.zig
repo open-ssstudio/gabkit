@@ -48,6 +48,22 @@ pub const Number = struct {
     tint: Color,
 };
 
+/// The three sprite materials the siege's material scene draws enemies with: a gold flash (its amount is the sprite's
+/// own `flash.a`, so one material covers every flash level), a multiplying chill tint and an additive charge tint.
+pub const Materials = struct {
+    flash: gpu.Material,
+    chill: gpu.Material,
+    charge: gpu.Material,
+
+    pub fn init() Materials {
+        return .{
+            .flash = .flash(color(0xffd17d), 0),
+            .chill = .tint(color(0xa7e7ff), .multiply),
+            .charge = .tint(alpha(color(0xc4aaff), 0.5), .add),
+        };
+    }
+};
+
 pub const Draw = struct {
     a: std.mem.Allocator,
     textures: [art_paths.len]gpu.Texture = undefined,
@@ -62,6 +78,8 @@ pub const Draw = struct {
     markers: [24]Number = undefined,
     marker_count: usize = 0,
     failure: ?anyerror = null,
+    /// Set by `Rig.useMaterials`: the siege then draws enemies in per-material passes instead of with colour tints.
+    materials: ?Materials = null,
 
     pub const capacity = 8192;
 
@@ -129,6 +147,19 @@ pub const Draw = struct {
         if (tint.a == 0) return;
         const id = @backingInt(slot);
         self.push(.{ .sprite = .{ .texture = self.textures[id], .src = self.sizes[id], .dst = dst, .tint = tint } });
+    }
+
+    /// A sprite with a material; `weight` is its per-instance material amount (the sprite's `flash.a`).
+    pub fn imageMaterial(self: *Draw, slot: Texture, dst: Rect, tint: Color, material: *const gpu.Material, weight: u8) void {
+        const id = @backingInt(slot);
+        self.push(.{ .sprite = .{
+            .texture = self.textures[id],
+            .src = self.sizes[id],
+            .dst = dst,
+            .tint = tint,
+            .flash = .{ .r = 0, .g = 0, .b = 0, .a = weight },
+            .material = material,
+        } });
     }
 
     pub fn fill(self: *Draw, dst: Rect, tint: Color) void {

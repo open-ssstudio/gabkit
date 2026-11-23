@@ -1,4 +1,7 @@
-"""Record a source hash in MSL and in a SPIR-V 1.0 debug instruction."""
+"""Record a source hash in MSL and in a SPIR-V 1.0 debug instruction.
+
+Usage: shader-source-hash.py SOURCE ARTIFACT [INCLUDE...]. The digest covers SOURCE followed by each INCLUDE.
+"""
 
 from hashlib import sha256
 from pathlib import Path
@@ -7,7 +10,8 @@ import sys
 
 source = Path(sys.argv[1])
 artifact = sys.argv[2]
-marker = b"GabKit source SHA-256: " + sha256(source.read_bytes()).hexdigest().encode()
+text = source.read_bytes() + b"".join(Path(extra).read_bytes() for extra in sys.argv[3:])
+marker = b"GabKit source SHA-256: " + sha256(text).hexdigest().encode()
 
 msl = Path(artifact + ".msl")
 msl.write_bytes(b"// " + marker + b"\n" + msl.read_bytes())

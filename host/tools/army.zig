@@ -49,6 +49,8 @@ const shadow_region: u16 = 0;
 const decor_region: u16 = 1;
 const decor_kinds = 4;
 const none: u32 = std.math.maxInt(u32);
+/// A dusk tint on the static decor: a multiply material, one extra run in the decor layer's own draw.
+const decor_tint: gpu.Material = .tint(.{ .r = 226, .g = 236, .b = 214, .a = 255 }, .multiply);
 const bg: host.ui.draw.Color = .{ .r = 7, .g = 12, .b = 8, .a = 255 };
 const grass_a: host.ui.draw.Color = .{ .r = 46, .g = 104, .b = 52, .a = 255 };
 const grass_b: host.ui.draw.Color = .{ .r = 51, .g = 112, .b = 56, .a = 255 };
@@ -242,6 +244,8 @@ const Demo = struct {
         if (d.set.regions.len <= decor_region + decor_kinds or d.set.regions[shadow_region].source_w != 64)
             return error.UnexpectedSpriteSet;
         d.drawer = try gpu.Drawer.init(a, device, .{ .linear = true });
+        // The static decor layer draws through a tint material (below); its pipelines are built here, never mid-frame.
+        try d.drawer.enableMaterials();
         errdefer d.drawer.deinit();
         d.sheet = try d.drawer.loadSpriteSheet(d.set, &page_pngs, .{});
         errdefer d.drawer.releaseSpriteSheet(d.sheet);
@@ -684,7 +688,7 @@ const Demo = struct {
     fn fillLayers(d: *const Demo, scene: Scene, out: *[4]gpu.Layer) usize {
         const origin: [2]f32 = .{ scene.view.ox, scene.view.oy };
         out[0] = .{ .world = scene.world };
-        out[1] = .{ .sprites = .{ .sheet = d.sheet, .instances = d.decor, .origin = origin, .scale = scene.view.scale, .revision = 1 } };
+        out[1] = .{ .sprites = .{ .sheet = d.sheet, .instances = d.decor, .origin = origin, .scale = scene.view.scale, .revision = 1, .material = decor_tint } };
         out[2] = .{ .sprites = .{ .sheet = d.sheet, .instances = scene.crowd, .origin = origin, .scale = scene.view.scale } };
         return 3;
     }

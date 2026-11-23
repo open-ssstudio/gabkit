@@ -12,15 +12,35 @@ cmake -S "$cross" -B "$work/cross" -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DSPIRV_CROSS_ENABLE_TESTS=OFF
 cmake --build "$work/cross" --target spirv-cross -j 4
 cd shaders
-for artifact in quad.vert sprite-instanced.vert sprite-particle.vert sprite.frag sprite-straight.frag sprite-array.frag sprite-straight-array.frag glyph.frag; do
+# Sprite materials: every fragment shader that includes material.glsl is built in four variants, named
+# NAME.frag (premultiplied pipeline), NAME-array.frag, NAME-straight.frag and NAME-straight-array.frag; the array
+# variants use atlas array pages (-DSPRITE_ARRAY), the straight ones the straight-alpha pipeline (-DMATERIAL_STRAIGHT).
+# Every shaders/custom/NAME.frag is a custom material (drop a file there and rerun). A game's own material shader goes through the same loop (docs/host.md, "Sprite materials").
+material_variants() {
+  for artifact in "$1.frag" "$1-array.frag" "$1-straight.frag" "$1-straight-array.frag"; do echo "$artifact"; done
+}
+for artifact in quad.vert sprite-instanced.vert sprite-particle.vert sprite.frag sprite-straight.frag sprite-array.frag sprite-straight-array.frag glyph.frag $(material_variants sprite-material) $(for f in custom/*.frag; do material_variants "${f%.frag}"; done); do
   source=$artifact
-  set --
+  set -- "-I$PWD"
+  includes=
   case "$artifact" in
     *-array.frag)
       source=${artifact%-array.frag}.frag
-      set -- -DSPRITE_ARRAY
+      set -- "$@" -DSPRITE_ARRAY
       ;;
   esac
+  case "$source" in
+    *-straight.frag)
+      case "$source" in
+        sprite-straight.frag) ;;
+        *)
+          source=${source%-straight.frag}.frag
+          set -- "$@" -DMATERIAL_STRAIGHT
+          ;;
+      esac
+      ;;
+  esac
+  if grep -q '#include "material.glsl"' "$source"; then includes=material.glsl; fi
   "$work/glslang/StandAlone/glslang" --target-env vulkan1.0 -V "$@" "$source" -o "$artifact.spv"
   "$work/cross/spirv-cross" "$artifact.spv" --msl --msl-version 20000 --msl-decoration-binding --output "$artifact.msl"
   if [ "$artifact" = quad.vert ]; then
@@ -34,7 +54,7 @@ for artifact in quad.vert sprite-instanced.vert sprite-particle.vert sprite.frag
     grep -q 'Regions& [[:alnum:]_]* \[\[buffer(1)\]\].*Instances& [[:alnum:]_]* \[\[buffer(2)\]\]' "$source.msl"
   fi
   sed -i '${/^$/d;}' "$artifact.msl"
-  python3 ../scripts/shader-source-hash.py "$source" "$artifact"
+  python3 ../scripts/shader-source-hash.py "$source" "$artifact" $includes
 done
 mkdir -p "$work/efk-metal"
 for source in effekseer/*.vert effekseer/*.frag effekseer/*.comp; do
@@ -48,4 +68,4 @@ for source in effekseer/*.vert effekseer/*.frag effekseer/*.comp; do
   sed -i '${/^$/d;}' "$source.msl"
   python3 ../scripts/shader-source-hash.py "$source" "$source"
 done
-sha256sum quad.vert* sprite-instanced.vert* sprite-particle.vert* sprite.frag* sprite-straight.frag* sprite-array.frag* sprite-straight-array.frag* glyph.frag* effekseer/*.vert* effekseer/*.frag* effekseer/*.comp* > SHA256SUMS
+sha256sum quad.vert* sprite-instanced.vert* sprite-particle.vert* sprite.frag* sprite-straight.frag* sprite-array.frag* sprite-straight-array.frag* glyph.frag* material.glsl sprite-material*.frag* custom/*.frag* effekseer/*.vert* effekseer/*.frag* effekseer/*.comp* > SHA256SUMS

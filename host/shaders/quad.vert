@@ -31,8 +31,9 @@ void main() {
         // Match the CPU's 8-bit tint multiplication before coverage and blending.
         color = floor(color * paint.tint * 255.0 + 0.5) / 255.0;
         outlineColor.a = floor(outlineColor.a * paint.tint.a * 255.0 + 0.5) / 255.0;
-        shadowColor.a = floor(shadowColor.a * paint.tint.a * 255.0 + 0.5) / 255.0;
         if (mode.y > 0.0) {
+            // Only glyphs read the shadow colour; a sprite material keeps its region bounds there.
+            shadowColor.a = floor(shadowColor.a * paint.tint.a * 255.0 + 0.5) / 255.0;
             float lo = min(0.01, mode.y * 0.5);
             float softness = mode.z < 0.0 ? -mode.z : mode.z / paint.x.w;
             mode.z = clamp(softness, lo, mode.y - lo);

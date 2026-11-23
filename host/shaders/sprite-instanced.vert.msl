@@ -1,4 +1,4 @@
-// GabKit source SHA-256: b62c7a4c6c48fcaa16662f3e5d0f25886b2755741ea0cb8b8561911cef387245
+// GabKit source SHA-256: e1f8b947903c174a5a1ed2bedbb0d2b86bd2a6e014e91255f80e278bb4179b8f
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 #pragma clang diagnostic ignored "-Wmissing-braces"
 
@@ -134,6 +134,7 @@ struct main0_out
     float4 color [[user(locn1)]];
     float4 mode [[user(locn2)]];
     float4 flash [[user(locn3)]];
+    float4 region [[user(locn4)]];
     float4 gl_Position [[position]];
 };
 
@@ -185,61 +186,65 @@ vertex main0_out main0(constant Layer& _62 [[buffer(0)]], const device Regions& 
         _199 = offset.x;
     }
     offset.x = _199;
+    out.region = float4(src, src + size);
+    offset = spvFSub(offset, float2(_62.sheet.w));
+    size = spvFAdd(size, float2(spvFMul(2.0, _62.sheet.w)));
+    src -= float2(_62.sheet.w);
     float s = spvFMul(scale, _62.sheet.x);
     float2 at_pixel = spvFAdd(_62.view.zw, anchor * _62.sheet.x);
     float2 low = spvFAdd(at_pixel, offset * s);
     float2 extent = size * s;
-    float2 _244;
+    float2 _272;
     if (_62.counts.w != 0u)
     {
         float param = low.x;
         float param_1 = extent.x;
-        _244 = snapEdges(param, param_1);
+        _272 = snapEdges(param, param_1);
     }
     else
     {
-        _244 = float2(low.x, low.x + extent.x);
+        _272 = float2(low.x, low.x + extent.x);
     }
-    float2 xs = _244;
-    float2 _268;
+    float2 xs = _272;
+    float2 _296;
     if (_62.counts.w != 0u)
     {
         float param_2 = low.y;
         float param_3 = extent.y;
-        _268 = snapEdges(param_2, param_3);
+        _296 = snapEdges(param_2, param_3);
     }
     else
     {
-        _268 = float2(low.y, low.y + extent.y);
+        _296 = float2(low.y, low.y + extent.y);
     }
-    float2 ys = _268;
+    float2 ys = _296;
     uint ix = corner & 1u;
     uint iy = corner >> uint(1);
     float2 pixel = float2(xs[ix], ys[iy]);
-    float2 _304;
+    float2 _332;
     if (flip)
     {
-        _304 = float2(src.x + size.x, src.x);
+        _332 = float2(src.x + size.x, src.x);
     }
     else
     {
-        _304 = float2(src.x, src.x + size.x);
+        _332 = float2(src.x, src.x + size.x);
     }
-    float2 u = _304;
+    float2 u = _332;
     float2 v = float2(src.y, src.y + size.y);
     out.texcoord = float2(u[ix], v[iy]) * _62.sheet.yz;
     out.color = _62.tint;
     out.mode = float4(float(_62.counts.z), 0.0, 0.0, float(w0 & 65535u));
-    float4 _364;
+    float4 _391;
     if (weight == 0u)
     {
-        _364 = float4(0.0);
+        _391 = float4(0.0);
     }
     else
     {
-        _364 = float4(_62.flashColor.xyz, float(weight) / 255.0);
+        _391 = float4(_62.flashColor.xyz, float(weight) / 255.0);
     }
-    out.flash = _364;
+    out.flash = _391;
     out.gl_Position = float4((pixel * _62.view.xy) + float2(-1.0, 1.0), 0.0, 1.0);
     return out;
 }

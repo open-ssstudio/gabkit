@@ -70,6 +70,11 @@ pub fn main(init: std.process.Init) !void {
     defer relay_rig.destroy();
     const siege_rig = try replay.Rig.create(a, init.io, siege_renderer, .siege);
     defer siege_rig.destroy();
+    const material_renderer = try render.Renderer.headless(a, init.io);
+    defer material_renderer.deinit();
+    const material_rig = try replay.Rig.create(a, init.io, material_renderer, .siege);
+    defer material_rig.destroy();
+    try material_rig.useMaterials();
     const times = try init.gpa.alloc(u64, replay.max_frames);
     defer init.gpa.free(times);
     var report: replay.Report = .{ .times = times };
@@ -138,6 +143,20 @@ pub fn main(init: std.process.Init) !void {
         s.stats.launched,  s.stats.kills,      s.stats.chains,    s.stats.shatters, s.stats.reflects, s.stats.dropped,   s.stats.shard_hits,
         s.stats.core_hits, s.hp,               report.state_hash, report.draw_hash, probe.zig_calls,  probe.sdl_calls,   probe.native_calls,
         siege_warm.calls,  siege_warm.bytes,   siege_warm.native,
+    });
+
+    // The same siege drawn with materials: the simulation must not move, the batched frame is its own golden.
+    const material_warm = try warmUp(&counter, replay.siege, material_rig, &report);
+    probe = .{ .zig = &counter };
+    try replay.siege(material_rig, &report, .{ .probe = &probe, .hash = true });
+    const m = golden.siege_materials;
+    sameHash("siege (materials) state hash", report.state_hash, m.state_hash);
+    sameHash("siege (materials) draw hash", report.draw_hash, m.draw_hash);
+    caps("siege (materials)", &report, m.max_vertices, m.max_draws);
+    allocations("siege (materials)", &probe);
+    warmCaps("siege (materials)", material_warm, golden.siege.max_warm_calls, golden.siege.max_warm_bytes, golden.siege.max_warm_native);
+    std.debug.print("siege (materials): peak {d} vertices / {d} draws / {d} instances; draws 0x{x:0>16}; allocator calls {d}, SDL {d}\n", .{
+        report.peak_vertices, report.peak_draws, report.peak_instances, report.draw_hash, probe.zig_calls, probe.sdl_calls,
     });
 
     if (failures != 0) {

@@ -47,6 +47,12 @@ pub const Rig = struct {
         return self;
     }
 
+    /// The siege draws its enemies with materials (flash, chill and charge) instead of colour tints.
+    pub fn useMaterials(self: *Rig) !void {
+        try self.renderer.enableMaterials();
+        self.draw.materials = .init();
+    }
+
     pub fn destroy(self: *Rig) void {
         const a = self.a;
         switch (self.kind) {

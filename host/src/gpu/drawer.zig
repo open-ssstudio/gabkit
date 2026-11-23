@@ -9,6 +9,7 @@ const draw = ui.draw;
 const atlas = @import("atlas.zig");
 const batch = @import("batch.zig");
 const pipeline = @import("pipeline.zig");
+const materials = @import("materials.zig");
 const dev = @import("device.zig");
 const profiler = @import("../profiler.zig");
 
@@ -35,6 +36,13 @@ pub const RgbaPage = struct {
     pitch: u32,
 };
 pub const Sprite = batch.Sprite;
+/// Sprite materials (docs/host.md, "Sprite materials").
+pub const Material = materials.Material;
+pub const MaterialId = materials.MaterialId;
+pub const MaterialDesc = materials.Desc;
+pub const TintMode = materials.TintMode;
+/// The first id `registerMaterial` hands out; lower ids are the built-ins.
+pub const materials_first_custom = materials.first_custom;
 pub const Blend = batch.Blend;
 pub const Filter = batch.Filter;
 pub const World = batch.World;
@@ -112,8 +120,12 @@ pub const SpriteLayer = struct {
     filter: ?Filter = null,
     /// Whole layer, premultiplied when the blend is.
     tint: draw.Color = white,
-    /// RGB mixed in by each instance's flash weight; alpha is ignored.
+    /// RGB mixed in by each instance's flash weight; alpha is ignored. With a material the weight is the material's
+    /// per-instance amount instead and the colour is ignored.
     flash: draw.Color = white,
+    /// The layer's material. The default draws the plain sprite shader; otherwise `SpriteInstance.flash` is the
+    /// per-instance amount and the quads grow by `material.pad` texels. Alpha-family blends only.
+    material: Material = .default,
     /// Round edges to target pixels like `Sprite.snap`.
     snap: bool = false,
     /// Advance it whenever instance contents change, including in place. Each of the three frame
@@ -744,6 +756,8 @@ pub const Stats = struct {
     /// GPU memory of the textures this drawer owns now: loaded images and sprite sheets plus atlas arrays.
     texture_bytes_resident: u64 = 0,
     atlas_pages: usize = 0,
+    /// Draws whose material differs from the previous draw's (the default material counts); each is a run break.
+    material_switches: usize = 0,
 };
 
 /// What the drawer can observe about the window swapchain through SDL 3.4, which exposes neither
@@ -907,6 +921,12 @@ pub const Drawer = struct {
     index: ?*sdl.SDL_GPUBuffer = null,
     pipelines: pipeline.Set = .{},
     swapchain_pipelines: pipeline.Set = .{},
+    /// Materials with pipelines (`enableMaterials`, `registerMaterial`); every pipeline set is built from it.
+    materials: materials.Registry = .{},
+    /// The materials of the frame being prepared; `Run.material` indexes it. Entry 0 is the default material.
+    frame_materials: std.ArrayList(Material) = .empty,
+    last_material: ?*const Material = null,
+    last_material_index: u16 = 0,
     swapchain_format: sdl.SDL_GPUTextureFormat = sdl.SDL_GPU_TEXTUREFORMAT_INVALID,
     samplers: [4]?*sdl.SDL_GPUSampler = @splat(null),
     solid: ?Texture = null,
@@ -950,7 +970,7 @@ pub const Drawer = struct {
         try drawer.allocateSlots(&drawer.slots, @intCast(vertex_bytes));
         try drawer.reserveAtlasStaging(options.upload_bytes);
         drawer.index = try drawer.makeIndices();
-        drawer.pipelines = try .init(device, dev.rgba);
+        drawer.pipelines = try .init(device, dev.rgba, &drawer.materials);
         for (&drawer.samplers, 0..) |*out, i| {
             const filter: sdl.SDL_GPUFilter = if (i % 2 == 0) sdl.SDL_GPU_FILTER_NEAREST else sdl.SDL_GPU_FILTER_LINEAR;
             out.* = sdl.SDL_CreateGPUSampler(device.handle, &.{
@@ -994,8 +1014,13 @@ pub const Drawer = struct {
         errdefer a.free(sdf.pages);
         const regions = try a.alloc(atlas.Region, options.max_uploads);
         errdefer a.free(regions);
-        const passes = try std.ArrayList(RenderPass).initCapacity(a, 8);
+        var passes = try std.ArrayList(RenderPass).initCapacity(a, 8);
+        errdefer passes.deinit(a);
+        var frame_materials = try std.ArrayList(Material).initCapacity(a, materials.max_frame_materials);
+        errdefer frame_materials.deinit(a);
+        frame_materials.appendAssumeCapacity(.default);
         return .{
+            .frame_materials = frame_materials,
             .device = device,
             .allocator = a,
             .options = options,
@@ -1070,6 +1095,7 @@ pub const Drawer = struct {
         drawer.sprite_draws.deinit(drawer.allocator);
         drawer.particle_draws.deinit(drawer.allocator);
         drawer.external_draws.deinit(drawer.allocator);
+        drawer.frame_materials.deinit(drawer.allocator);
         drawer.command_positions.deinit(drawer.allocator);
     }
 
@@ -2032,6 +2058,10 @@ pub const Drawer = struct {
         drawer.sprite_draws.clearRetainingCapacity();
         drawer.particle_draws.clearRetainingCapacity();
         drawer.external_draws.clearRetainingCapacity();
+        drawer.frame_materials.items.len = 1;
+        drawer.last_material = null;
+        drawer.batch.material = 0;
+        drawer.batch.material_pad = 0;
         drawer.instance_count = 0;
         drawer.particle_count = 0;
         var active: RenderPass = .{ .clear = clear, .first_run = 0 };
@@ -2247,6 +2277,14 @@ pub const Drawer = struct {
         for (commands) |cmd| switch (cmd) {
             .sprite => |s| {
                 if (s.layer >= @max(1, s.texture.layers)) return error.InvalidTextureLayer;
+                if (s.material) |m| {
+                    if (m.id != .default) {
+                        try drawer.useMaterial(m, s.blend, s.texture.layers != 0);
+                        defer drawer.batch.material = 0;
+                        drawer.batch.quad(s, spriteSampleFor(s.texture, s.filter, sample), .{}, null);
+                        continue;
+                    }
+                }
                 drawer.batch.quad(s, spriteSampleFor(s.texture, s.filter, sample), .{}, null);
             },
             .solid => |q| drawer.batch.quad(.{ .texture = drawer.solid.?, .src = src, .dst = q.dst, .tint = q.tint, .blend = q.blend }, sample, .{}, null),
@@ -2273,8 +2311,39 @@ pub const Drawer = struct {
         return base;
     }
 
+    /// Interns `m` in the frame's table and makes it the material of the next quad or run. Fails when the material is
+    /// not registered, lacks the variant the blend needs, or the frame uses more than `max_frame_materials`.
+    fn useMaterial(drawer: *Drawer, m: *const Material, blend: Blend, array: bool) !void {
+        switch (blend) {
+            .straight_alpha, .premultiplied_alpha, .additive, .additive_premultiplied => {},
+            else => return error.UnsupportedMaterialBlend,
+        }
+        if (m.pad > materials.max_pad) return error.InvalidMaterial;
+        if (!drawer.materials.supports(m.id, blend == .straight_alpha, array)) return error.UnknownMaterial;
+        const index: u16 = blk: {
+            if (drawer.last_material == m) break :blk drawer.last_material_index;
+            const table = drawer.frame_materials.items;
+            for (table[1..], 1..) |*entry, i| {
+                if (entry.eql(m)) break :blk @intCast(i);
+            }
+            if (table.len == materials.max_frame_materials) return error.TooManyMaterials;
+            drawer.frame_materials.appendAssumeCapacity(m.*);
+            break :blk @intCast(table.len);
+        };
+        drawer.last_material = m;
+        drawer.last_material_index = index;
+        drawer.batch.material = index;
+        drawer.batch.material_pad = m.pad;
+    }
+
     fn spriteLayer(drawer: *Drawer, layer: SpriteLayer, sample: batch.Sample) !void {
         const base = try drawer.reserveInstances(layer, &drawer.instance_count) orelse return;
+        if (layer.material.id != .default) {
+            try drawer.useMaterial(&layer.material, layer.blend, true);
+            // `layer` is a copy on this stack frame: its address says nothing about the next layer's material.
+            drawer.last_material = null;
+        }
+        defer drawer.batch.material = 0;
         const index: u32 = @intCast(drawer.sprite_draws.items.len);
         drawer.sprite_draws.appendAssumeCapacity(.{ .layer = layer, .base = base });
         drawer.batch.instancedRun(layer.sheet.texture, spriteSampleFor(layer.sheet.texture, layer.filter, sample), layer.blend == .straight_alpha, index);
@@ -2713,10 +2782,50 @@ pub const Drawer = struct {
         return format;
     }
 
+    /// Opts in to the built-in materials (`Material.flash`, `tint`, `outline`, `dissolve`, `palette`, `grayscale`):
+    /// builds their pipelines now. Call it at boot, before the first frame, or between frames; a game that never
+    /// calls it pays nothing. Safe to repeat.
+    pub fn enableMaterials(drawer: *Drawer) !void {
+        if (drawer.materials.builtin) return;
+        try drawer.addMaterialPipelines(0, null);
+        drawer.materials.builtin = true;
+    }
+
+    /// Registers a custom material shader (docs/host.md, "Sprite materials") and returns the id to build
+    /// `Material.custom` with. Builds its pipelines in every format the drawer has, so register at boot. At most
+    /// `materials.max_custom` per drawer.
+    pub fn registerMaterial(drawer: *Drawer, desc: MaterialDesc) !MaterialId {
+        if (desc.samplers == 0 or desc.samplers > 2) return error.InvalidMaterial;
+        const slot = for (drawer.materials.custom, 1..) |entry, i| {
+            if (entry == null) break i;
+        } else return error.TooManyMaterials;
+        try drawer.addMaterialPipelines(slot, desc);
+        drawer.materials.custom[slot - 1] = desc;
+        return @enumFromInt(materials.first_custom + slot - 1);
+    }
+
+    /// Builds one material shader's pipelines in the sets that exist (a headless drawer has none), or none at all
+    /// when it fails: a registration is atomic.
+    fn addMaterialPipelines(drawer: *Drawer, slot: usize, custom: ?MaterialDesc) !void {
+        if (dev.Guard.composing()) return error.MaterialRegisteredWhileComposing;
+        if (drawer.headless) return;
+        const boundary = dev.Boundary.enter();
+        defer boundary.leave();
+        const desc = custom orelse pipeline.builtinMaterial();
+        try drawer.pipelines.addMaterial(drawer.device, dev.rgba, slot, desc);
+        errdefer drawer.pipelines.removeMaterial(drawer.device, slot);
+        if (drawer.swapchain_format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID) {
+            drawer.swapchain_pipelines.addMaterial(drawer.device, drawer.swapchain_format, slot, desc) catch |err| {
+                drawer.swapchain_pipelines.removeMaterial(drawer.device, slot);
+                return err;
+            };
+        }
+    }
+
     fn pipelinesForFormat(drawer: *Drawer, format: sdl.SDL_GPUTextureFormat) !pipeline.Set {
         if (format == dev.rgba or format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID) return drawer.pipelines;
         if (format != drawer.swapchain_format) {
-            const next = try pipeline.Set.init(drawer.device, format);
+            const next = try pipeline.Set.init(drawer.device, format, &drawer.materials);
             drawer.swapchain_pipelines.deinit(drawer.device);
             drawer.swapchain_pipelines = next;
             drawer.swapchain_format = format;
@@ -2905,6 +3014,24 @@ pub const Drawer = struct {
         return draws;
     }
 
+    /// Draws (the ones `countDraws` counts) whose material differs from the previous draw's, over the whole frame.
+    fn countMaterialSwitches(drawer: *const Drawer, visible_prefix: usize) usize {
+        if (drawer.frame_materials.items.len == 1) return 0;
+        var switches: usize = 0;
+        var previous: u16 = 0;
+        for (drawer.passes.items) |pass| {
+            const runs = drawer.batch.runs[pass.first_run..pass.end_run];
+            const prefix = if (pass.first_run == 0 and pass.offscreen == null) visible_prefix else 0;
+            // The retained UI prefix is all default material.
+            for (runs[prefix..]) |run| {
+                if (run.external or drawer.visibleClip(run) == null) continue;
+                if (run.material != previous) switches += 1;
+                previous = run.material;
+            }
+        }
+        return switches;
+    }
+
     /// A digest of the frame the CPU half last prepared: every vertex (positions quantized to 1/64 px, the rest to
     /// 1/1024), each run's texture (by order of first use, never the handle), clip, count and flags, and every sprite
     /// and particle instance. Quantizing hides last-bit float noise but cannot make it architecture independent: a
@@ -2931,6 +3058,8 @@ pub const Drawer = struct {
             digest.add(if (run.external) 0 else textures.of(run.texture));
             digest.value(.{ run.array, run.sample, run.sprite_pipeline, run.straight_only, run.paint_slot }, 1);
             digest.value(.{ run.first, run.base_vertex, run.count, run.instanced, run.external, run.particles }, 1);
+            // Only a non-default material adds to the digest, so every frame without one keeps its golden.
+            if (run.material != 0) digest.material(&textures, drawer.frame_materials.items[run.material]);
             if (drawer.visibleClip(run)) |clip| {
                 digest.add(1);
                 digest.value(clip, 1);
@@ -2940,6 +3069,7 @@ pub const Drawer = struct {
         for (drawer.sprite_draws.items) |d| {
             digest.add(textures.of(d.layer.sheet.texture.handle));
             digest.value(.{ d.base, d.layer.origin, d.layer.scale, d.layer.blend, d.layer.tint, d.layer.flash, d.layer.snap }, 64);
+            if (d.layer.material.id != .default) digest.material(&textures, d.layer.material);
             digest.add(d.layer.instances.len);
             for (d.layer.instances) |instance| digest.value(instance, 64);
         }
@@ -3076,6 +3206,7 @@ pub const Drawer = struct {
             .upload_bytes = drawer.frame_upload_bytes + vertex_bytes + paints.len + instance_bytes + particle_bytes,
             .texture_bytes_resident = drawer.residentBytes(),
             .atlas_pages = drawer.atlasPages(),
+            .material_switches = drawer.countMaterialSwitches(visible_prefix),
         };
         if (profiler.enabled) {
             const t = if (profile) |p| p.times else Profile.Times{};
@@ -3094,6 +3225,7 @@ pub const Drawer = struct {
                 .upload_bytes = stats.upload_bytes,
                 .resident_bytes = stats.texture_bytes_resident,
                 .atlas_pages = stats.atlas_pages,
+                .material_switches = stats.material_switches,
             });
         }
         return stats;
@@ -3235,7 +3367,8 @@ pub const Drawer = struct {
                     vertex_stale = true;
                     continue;
                 }
-                const p = pipelines.forRun(run);
+                const material: Material = drawer.frame_materials.items[run.material];
+                const p = if (material.id != .default) pipelines.forMaterial(run, material.id) else pipelines.forRun(run);
                 if (active_pipeline != p) {
                     sdl.SDL_BindGPUGraphicsPipeline(pass, p);
                     active_pipeline = p;
@@ -3260,6 +3393,12 @@ pub const Drawer = struct {
                     sdl.SDL_BindGPUFragmentSamplers(pass, 0, &.{ .texture = drawer.resolve(run.texture), .sampler = drawer.samplers[sampler] }, 1);
                     active_texture = run.texture;
                     active_sampler = sampler;
+                }
+                if (material.id != .default) {
+                    // Parameter block (fragment set 3) and the second sampler, rebound with every material run.
+                    sdl.SDL_PushGPUFragmentUniformData(cmd, 0, &material.params, @sizeOf(@TypeOf(material.params)));
+                    const aux = if (material.texture) |t| drawer.resolve(t.handle) else drawer.solid.?.handle;
+                    sdl.SDL_BindGPUFragmentSamplers(pass, 1, &.{ .texture = aux, .sampler = drawer.samplers[sampler] }, 1);
                 }
                 if (run.particles) {
                     drawParticles(cmd, pass, slot, target, drawer.particle_draws.items[run.first]);
@@ -3325,6 +3464,13 @@ const Digest = struct {
         }
     }
 
+    fn material(d: *Digest, textures: *TextureOrdinals, m: Material) void {
+        d.add(@as(u64, 0x6d6174) << 16 | @intFromEnum(m.id));
+        d.add(m.pad);
+        d.value(m.params, 1024);
+        d.add(if (m.texture) |t| textures.of(t.handle) else 0);
+    }
+
     fn final(d: Digest) u64 {
         var z = d.state;
         z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
@@ -3354,6 +3500,15 @@ pub const HeadlessDrawer = struct {
         h.inner.deinit();
     }
 
+    /// `Drawer.enableMaterials` without the pipelines: materials batch and digest like on the GPU path.
+    pub fn enableMaterials(h: *HeadlessDrawer) !void {
+        try h.inner.enableMaterials();
+    }
+
+    pub fn registerMaterial(h: *HeadlessDrawer, desc: MaterialDesc) !MaterialId {
+        return h.inner.registerMaterial(desc);
+    }
+
     /// A placeholder texture of this size; each call returns a distinct handle.
     pub fn texture(self: *HeadlessDrawer, w: u32, h: u32) Texture {
         return self.inner.headlessTexture(w, h);
@@ -3373,6 +3528,7 @@ pub const HeadlessDrawer = struct {
             .passes = drawer.passes.items.len,
             .instances = @as(usize, drawer.instance_count) + drawer.particle_count,
             .atlas_pages = drawer.atlasPages(),
+            .material_switches = drawer.countMaterialSwitches(cpu.visible_prefix),
         };
         drawer.commitCpu();
         return stats;
@@ -3388,7 +3544,7 @@ fn layerUniform(target: Target, layer: anytype, flash: draw.Color, base: u32) Sp
     const sheet = layer.sheet;
     return .{
         .view = .{ 2 / @as(f32, @floatFromInt(target.width)), -2 / @as(f32, @floatFromInt(target.height)), layer.origin[0], layer.origin[1] },
-        .sheet = .{ layer.scale, 1 / @as(f32, @floatFromInt(sheet.texture.width)), 1 / @as(f32, @floatFromInt(sheet.texture.height)), 0 },
+        .sheet = .{ layer.scale, 1 / @as(f32, @floatFromInt(sheet.texture.width)), 1 / @as(f32, @floatFromInt(sheet.texture.height)), if (@hasField(@TypeOf(layer), "material")) @floatFromInt(layer.material.pad) else 0 },
         .tint = color(layer.tint),
         .flash = color(flash),
         .counts = .{

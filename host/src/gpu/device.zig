@@ -110,6 +110,11 @@ pub const Guard = struct {
         if (panic_on_violation) std.debug.panic("GPU {s} during frame compose: request it through the Drawer loaders, which defer it to the frame boundary (docs/host.md)", .{what});
     }
 
+    /// Material pipelines are built at registration, init or warm; one built while composing a frame is a violation.
+    pub fn pipelineCreation() void {
+        check("pipeline creation");
+    }
+
     /// A texture created while our command buffer is open is a separate allocation inside the frame: keep it out.
     fn checkCreate() void {
         check("texture creation");

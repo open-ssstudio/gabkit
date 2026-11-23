@@ -1,0 +1,179 @@
+//! Sprite materials: a fragment shader plus a 64-byte parameter block, applied to a `SpriteLayer` or a world
+//! `Sprite` (docs/host.md, "Sprite materials"). The default material is the plain sprite shader; this module only
+//! describes the others, the drawer owns their pipelines.
+const std = @import("std");
+const host = @import("../../root.zig");
+const draw = host.ui.draw;
+const batch = @import("batch.zig");
+
+pub const Texture = batch.Texture;
+
+/// Ids 1 to 6 are the built-ins (one shared shader, switched by the id), `first_custom` and up are the ids that
+/// `Drawer.registerMaterial` hands out.
+pub const MaterialId = enum(u16) {
+    default = 0,
+    flash = 1,
+    tint = 2,
+    outline = 3,
+    dissolve = 4,
+    palette = 5,
+    grayscale = 6,
+    _,
+};
+
+pub const first_custom: u16 = 16;
+pub const max_custom = 15;
+/// Pipeline groups: the built-ins' shared shader, then one per custom material.
+pub const shader_slots = 1 + max_custom;
+/// Distinct materials one frame can draw (the table `Run.material` indexes, default included).
+pub const max_frame_materials = 256;
+/// Largest outline width and padding in texels.
+pub const max_pad = 4;
+
+pub fn shaderSlot(id: MaterialId) ?usize {
+    const v = @intFromEnum(id);
+    return switch (v) {
+        0 => null,
+        1...6 => 0,
+        first_custom...first_custom + max_custom - 1 => v - first_custom + 1,
+        else => null,
+    };
+}
+
+pub const TintMode = enum(u8) { multiply = 0, add = 1 };
+
+/// What a draw carries: which shader, its parameters and the room it needs around each sprite.
+pub const Material = struct {
+    id: MaterialId = .default,
+    /// Texels added around every region, so an outline or glow has room to draw. The quad grows by this on all
+    /// sides; the shader clamps reads to the region, so a neighbour in the atlas never bleeds in.
+    pad: u8 = 0,
+    /// std140 block at fragment set 3, binding 0. Built-ins use `p0..p3` as documented on each constructor.
+    params: [16]f32 = @splat(0),
+    /// Second sampler (palette LUT, noise): a game's texture, borrowed. Null binds the drawer's white texture.
+    texture: ?Texture = null,
+
+    pub const default: Material = .{};
+
+    fn color(c: draw.Color) [4]f32 {
+        return .{ @as(f32, @floatFromInt(c.r)) / 255, @as(f32, @floatFromInt(c.g)) / 255, @as(f32, @floatFromInt(c.b)) / 255, @as(f32, @floatFromInt(c.a)) / 255 };
+    }
+
+    fn builtin(id: MaterialId, base: f32, y: f32, z: f32, rgba: [4]f32) Material {
+        var m: Material = .{ .id = id };
+        m.params[0..4].* = .{ base, y, z, @floatFromInt(@intFromEnum(id)) };
+        m.params[4..8].* = rgba;
+        return m;
+    }
+
+    /// Mixes the sprite toward `color.rgb` by `amount` plus the instance's weight (`SpriteInstance.flash`,
+    /// `Sprite.flash.a`), coverage unchanged.
+    pub fn flash(c: draw.Color, amount: f32) Material {
+        return builtin(.flash, amount, 0, 0, color(c));
+    }
+
+    /// Multiplies the sprite by `color` (rgb and alpha), or adds `color.rgb * color.a` clamped to coverage. Fully
+    /// applied at 1; `amount` is mixed in like flash, starting from 1.
+    pub fn tint(c: draw.Color, mode: TintMode) Material {
+        return builtin(.tint, 1, @floatFromInt(@intFromEnum(mode)), 0, color(c));
+    }
+
+    /// A ring of `color` around the sprite, `width` texels wide (up to `max_pad`, at 8 taps per ring), clamped to
+    /// the region. Grows the quad by ceil(width) texels, so the outline can sit outside the sprite's own bounds.
+    pub fn outline(c: draw.Color, width: f32) Material {
+        const w = std.math.clamp(width, 0, max_pad);
+        var m = builtin(.outline, 1, w, 0, color(c));
+        m.pad = @intFromFloat(@ceil(w));
+        return m;
+    }
+
+    /// Hides sprite pixels whose noise is below `threshold` plus the instance's weight: 0 shows all, 1 none. Noise
+    /// is a blocky integer hash of `cell` texels, sampled in the sprite's region, so it is the same on every GPU.
+    /// Pixels within `edge_width` (noise units, 0 to 1) above the threshold take the `edge` colour.
+    pub fn dissolve(threshold: f32, edge: draw.Color, edge_width: f32, cell: f32) Material {
+        return builtin(.dissolve, threshold, edge_width, cell, color(edge));
+    }
+
+    /// Looks up each sprite pixel's red channel (0 to 1 across the LUT's width) in row `row` of `rows` rows of
+    /// `lut`, keeping coverage; `amount` mixes it in (1 replaces).
+    pub fn palette(lut: Texture, row: u32, rows: u32) Material {
+        var m = builtin(.palette, 1, @floatFromInt(row), @floatFromInt(@max(rows, 1)), .{ 0, 0, 0, 0 });
+        m.texture = lut;
+        return m;
+    }
+
+    /// Mixes the sprite toward its Rec. 709 luma by `amount` plus the instance's weight.
+    pub fn grayscale(amount: f32) Material {
+        return builtin(.grayscale, amount, 0, 0, .{ 0, 0, 0, 0 });
+    }
+
+    /// A registered material (`Drawer.registerMaterial`) with its parameter block: any extern struct of at most 64
+    /// bytes laid out as the shader's std140 block (use vec4 members). `pad` is the texels of room it needs.
+    pub fn custom(id: MaterialId, params: anytype, pad: u8, aux: ?Texture) Material {
+        const P = @TypeOf(params);
+        comptime std.debug.assert(@sizeOf(P) <= 64 and @sizeOf(P) % 4 == 0);
+        std.debug.assert(@intFromEnum(id) >= first_custom);
+        var m: Material = .{ .id = id, .pad = pad, .texture = aux };
+        @memcpy(std.mem.sliceAsBytes(m.params[0 .. @sizeOf(P) / 4]), std.mem.asBytes(&params));
+        return m;
+    }
+
+    /// Same shader, parameters, padding and texture; floats compare by bits, so a NaN equals itself.
+    pub fn eql(a: *const Material, b: *const Material) bool {
+        if (a == b) return true;
+        if (a.id != b.id or a.pad != b.pad) return false;
+        if (!std.mem.eql(u8, std.mem.sliceAsBytes(&a.params), std.mem.sliceAsBytes(&b.params))) return false;
+        const at = a.texture orelse return b.texture == null;
+        const bt = b.texture orelse return false;
+        return at.handle == bt.handle;
+    }
+};
+
+/// SPIR-V and MSL of one compiled variant, as `pipeline.shader` takes them.
+pub const Code = [2][]const u8;
+
+/// A game's own fragment shader: the four variants `host/scripts/shaders.sh` builds from one source that includes
+/// material.glsl. The straight variants are optional; without them the material cannot draw with
+/// `.straight_alpha` blend.
+pub const Desc = struct {
+    name: []const u8 = "",
+    fragment: Code,
+    fragment_array: Code,
+    fragment_straight: ?Code = null,
+    fragment_straight_array: ?Code = null,
+    /// Samplers the shader reads: 1 (the sprite) or 2 (plus `Material.texture`).
+    samplers: u8 = 2,
+};
+
+/// The materials a drawer has pipelines for. Opt in before the first frame (or any warm): a game that never
+/// registers one pays nothing.
+pub const Registry = struct {
+    builtin: bool = false,
+    custom: [max_custom]?Desc = @splat(null),
+    custom_count: u8 = 0,
+
+    /// Whether `id` can draw: registered, and with the straight-alpha variant when `straight` (atlas array pages
+    /// when `array`, which sprite layers always use).
+    pub fn supports(r: *const Registry, id: MaterialId, straight: bool, array: bool) bool {
+        if (id == .default) return true;
+        const slot = shaderSlot(id) orelse return false;
+        if (slot == 0) return r.builtin;
+        const desc = r.custom[slot - 1] orelse return false;
+        if (!straight) return true;
+        return (if (array) desc.fragment_straight_array else desc.fragment_straight) != null;
+    }
+};
+
+test "material equality and constructors" {
+    const white: draw.Color = .{ .r = 255, .g = 255, .b = 255, .a = 255 };
+    try std.testing.expect(Material.flash(white, 0.5).eql(&Material.flash(white, 0.5)));
+    try std.testing.expect(!Material.flash(white, 0.5).eql(&Material.flash(white, 0.25)));
+    try std.testing.expect(!Material.flash(white, 0.5).eql(&Material.grayscale(0.5)));
+    try std.testing.expectEqual(@as(u8, 3), Material.outline(white, 2.5).pad);
+    try std.testing.expectEqual(@as(?usize, 0), shaderSlot(.dissolve));
+    try std.testing.expectEqual(@as(?usize, 2), shaderSlot(@enumFromInt(first_custom + 1)));
+    try std.testing.expectEqual(@as(?usize, null), shaderSlot(@enumFromInt(7)));
+    const C = extern struct { a: [4]f32, b: [4]f32 };
+    const m = Material.custom(@enumFromInt(first_custom), C{ .a = .{ 1, 2, 3, 4 }, .b = .{ 5, 6, 7, 8 } }, 1, null);
+    try std.testing.expectEqual(@as(f32, 6), m.params[5]);
+}
