@@ -1,4 +1,5 @@
 const std = @import("std");
+const dmath = @import("gabkit").numeric.dmath;
 const rules = @import("combat.zig");
 const g = @import("draw.zig");
 const Draw = g.Draw;
@@ -93,7 +94,7 @@ pub const Scene = struct {
         d.fill(R(0, 480, 600, 62), A(ink, 0.14));
         for (0..19) |i| {
             const x = 32 + @mod(N(i) * 179 + N(self.clock) * 0.24, 533);
-            const y = 100 + @mod(N(i) * 43, 345) + 10 * @sin(N(self.clock) * 0.017 + N(i));
+            const y = 100 + @mod(N(i) * 43, 345) + 10 * dmath.sin(N(self.clock) * 0.017 + N(i));
             d.image(.light, R(x - 5, y - 5, 10, 10), A(cream, 0.57));
         }
         self.fighters(d);
@@ -107,7 +108,7 @@ pub const Scene = struct {
         d.arc(.{ .x = 41, .y = 42 }, 14, 14, 0, tau, 1.4, gold);
         for (0..4) |i| {
             const a = (N(i) / 4) * tau;
-            d.line(.{ .x = 41 + @cos(a) * 17, .y = 42 + @sin(a) * 17 }, .{ .x = 41 + @cos(a) * 21, .y = 42 + @sin(a) * 21 }, 1.6, gold);
+            d.line(.{ .x = 41 + dmath.cos(a) * 17, .y = 42 + dmath.sin(a) * 17 }, .{ .x = 41 + dmath.cos(a) * 21, .y = 42 + dmath.sin(a) * 21 }, 1.6, gold);
         }
         d.fill(R(39, 40, 4, 4), gold);
         for (self.battle.board, tile_rects) |item, tile| {
@@ -124,10 +125,10 @@ pub const Scene = struct {
     fn fighters(self: *const Scene, d: *Draw) void {
         var hero = hero_pos;
         var hero_image: g.Texture = .courier;
-        var hero_height: f32 = 172 + @sin(N(self.clock) * 0.075) * 2;
+        var hero_height: f32 = 172 + dmath.sin(N(self.clock) * 0.075) * 2;
         const attack_age = if (self.hero_attack) |t| self.clock - t else 18;
         if (attack_age < 18) {
-            hero.x += @sin(N(attack_age) / 18 * std.math.pi) * 48;
+            hero.x += dmath.sin(N(attack_age) / 18 * std.math.pi) * 48;
             hero_image = if (attack_age < 8) .courier_strike else .courier_recover;
             hero_height = if (attack_age < 8) 141 else 159;
         } else if (self.hero_ward != null and self.clock - self.hero_ward.? < 12) {
@@ -163,7 +164,7 @@ pub const Scene = struct {
             }
             if (self.foe_attack[i]) |t| {
                 const p = g.clamp(N(self.clock - t) / 16);
-                pos.x -= @sin(p * std.math.pi) * 22;
+                pos.x -= dmath.sin(p * std.math.pi) * 22;
             }
             const image: g.Texture = switch (foe.kind) {
                 .scarab => .scarab,
@@ -175,7 +176,7 @@ pub const Scene = struct {
                 .sentinel => 149,
                 .orrery => 193,
             };
-            sprite(d, image, pos, h + 2 * @sin(N(self.clock) * 0.09 + N(i)), opacity, A(g.white, opacity));
+            sprite(d, image, pos, h + 2 * dmath.sin(N(self.clock) * 0.09 + N(i)), opacity, A(g.white, opacity));
 
             if (foe.hp != 0) {
                 const ww: f32 = if (foe.kind == .orrery) 101 else 48;
@@ -232,10 +233,10 @@ pub const Scene = struct {
             for (0..12) |i| {
                 const a = N(i) * tau / 12 + N(fx.tick % 17) * 0.13;
                 const distance = (30 + N(i % 4) * 11) * p + 8;
-                const x = pos.x + @cos(a) * distance;
-                const y = pos.y + @sin(a) * distance - 24 * p;
+                const x = pos.x + dmath.cos(a) * distance;
+                const y = pos.y + dmath.sin(a) * distance - 24 * p;
                 const sz = (2 + N(i % 3)) * fade;
-                d.line(.{ .x = x, .y = y }, .{ .x = x + @cos(a) * 9 * fade, .y = y + @sin(a) * 9 * fade }, sz, A(tint, fade));
+                d.line(.{ .x = x, .y = y }, .{ .x = x + dmath.cos(a) * 9 * fade, .y = y + dmath.sin(a) * 9 * fade }, sz, A(tint, fade));
             }
         }
         if (event.amount == 0) return;

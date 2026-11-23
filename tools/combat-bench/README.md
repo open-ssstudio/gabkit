@@ -33,7 +33,10 @@ no GPU, no window and no network after the Zig global cache is filled. It fails 
 - **Determinism.** Golden outcome numbers (the relay result, the siege totals and peaks) and two hashes per replay:
   the simulation state after every tick, and what the host batched for every frame: its quad and draw counts plus
   `Drawer.frameDigest` (every vertex, positions quantized to 1/64 px, and each run's texture order, clip and counts).
-  The warm-up pass must hash the same as the measured pass. `src/golden.zig` holds the goldens; a legitimate
+  The warm-up pass must hash the same as the measured pass. Scene and view maths use GabKit's `dmath` (never `@sin` or
+  `@cos`, which lower to the platform libm), so the inputs are bit-exact; the host's own rotated-sprite vertices still use
+  the platform `@sin`/`@cos`, so the hashes are exact for one toolchain and target. `check` builds the host with
+  `-Dcheck-revision` (the revision-contract fingerprints of the Siege HUD's cached layer). `src/golden.zig` holds the goldens; a legitimate
   change (rules, art, draw-list shape) edits that file in the same commit and says why.
 - **Allocation.** Each replay runs twice: the first pass is the warm-up (it rasterizes every glyph the HUD shows and grows
   every scratch list), the second is the gate. A counting allocator wraps everything the frame touches (the world recorder,

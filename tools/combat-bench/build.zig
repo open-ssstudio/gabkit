@@ -5,8 +5,10 @@ const ui_build = @import("gabkit_ui");
 // defect in the per-frame code fails loudly); `bench`, `run` and `siege` run ReleaseFast (what ships is what is timed).
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
-    const safe = modules(b, target, .safe);
-    const fast = modules(b, target, .fast);
+    // The ReleaseSafe build also turns the host drawer's revision check on: the Siege HUD is cached and patched by
+    // revision, and a stale-geometry bug there would otherwise be baked into the golden hashes. Bench is untouched.
+    const safe = modules(b, target, .safe, true);
+    const fast = modules(b, target, .fast, false);
 
     const check = executable(b, "combat-check", "src/check.zig", safe);
     const check_run = b.addRunArtifact(check);
@@ -45,9 +47,9 @@ const Modules = struct {
     uib: std.Build.LazyPath,
 };
 
-fn modules(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) Modules {
+fn modules(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, check_revision: bool) Modules {
     const kit = b.dependency("gabkit", .{ .target = target, .optimize = optimize });
-    const host_dep = b.dependency("gabkit_host", .{ .target = target, .optimize = optimize });
+    const host_dep = b.dependency("gabkit_host", .{ .target = target, .optimize = optimize, .@"check-revision" = check_revision });
     // The same arguments the host passes, so host and bindings share one gk_ui.
     const ui_dep = b.dependency("gabkit_ui", .{ .target = target, .optimize = optimize, .renderer = false, .text = true });
     const baked = ui_build.addUiBake(b, ui_dep, .{ .project = b.path("assets/hud"), .out_name = "hud.uib" });

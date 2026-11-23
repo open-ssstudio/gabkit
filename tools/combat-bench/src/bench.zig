@@ -17,7 +17,7 @@ const Allocator = std.mem.Allocator;
 /// failing on timer and scheduler noise that a ratio alone would call a regression.
 pub const tolerance = 1.10;
 pub const slack_ms = 0.02;
-/// Two unmeasured passes prime the glyph atlas, the driver's pipelines and the clocks; the gate takes the best of these, per metric.
+/// Timed passes per game, after the two unmeasured prime passes; the gate takes the best of them, per metric.
 const timed_passes = 3;
 
 pub const Timing = struct { median_ms: f64, p95_ms: f64 };
@@ -46,12 +46,18 @@ fn parse(args: []const [:0]const u8) !Options {
             i += 1;
             options.shot_dir = args[i];
         } else {
-            std.debug.print("usage: zig build bench -- [--record | --no-gate] [--shot-dir DIR]\n", .{});
+            std.debug.print(usage, .{});
             return error.InvalidArguments;
         }
     }
+    if (options.record and options.no_gate) {
+        std.debug.print("--record and --no-gate contradict each other\n{s}", .{usage});
+        return error.InvalidArguments;
+    }
     return options;
 }
+
+const usage = "usage: zig build bench -- [--record | --no-gate] [--shot-dir DIR]\n";
 
 /// "NVIDIA GeForce RTX 3060" becomes "nvidia-geforce-rtx-3060". A name whose slug does not fit the buffer is cut and
 /// ends in a hash of the whole name, so two long names never share a file. The buffer must hold at least 16 bytes.
@@ -149,8 +155,12 @@ pub fn main(init: std.process.Init, args: []const [:0]const u8) !void {
     if (adapter.software) {
         std.debug.print("no timing gate: {s} is a software adapter; correctness only\n", .{adapter.name});
     } else if (options.record) {
-        try writeBaseline(init.io, path, found);
-        std.debug.print("recorded {s}\n", .{path});
+        if (failures == 0) {
+            try writeBaseline(init.io, path, found);
+            std.debug.print("recorded {s}\n", .{path});
+        } else {
+            std.debug.print("not recording {s}: the run failed\n", .{path});
+        }
     } else if (options.no_gate) {
         std.debug.print("no timing gate: --no-gate\n", .{});
     } else {

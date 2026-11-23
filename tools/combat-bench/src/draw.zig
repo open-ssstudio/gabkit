@@ -1,6 +1,7 @@
 //! The battle's world art as GabKit host world commands: sprites, solid rectangles, rotated bars for lines and arcs.
 //! Everything is recorded into preallocated lists, so a frame allocates nothing.
 const std = @import("std");
+const dmath = @import("gabkit").numeric.dmath;
 const host = @import("gk_host");
 const gpu = host.gpu;
 const ui = host.ui.draw;
@@ -148,7 +149,7 @@ pub const Draw = struct {
     pub fn line(self: *Draw, a: Point, b: Point, thick: f32, c: Color) void {
         const dx = b.x - a.x;
         const dy = b.y - a.y;
-        const length = @sqrt(dx * dx + dy * dy);
+        const length = dmath.sqrt(dx * dx + dy * dy);
         if (length <= 0.01 or c.a == 0) return;
         const mid = Point{ .x = (a.x + b.x) / 2, .y = (a.y + b.y) / 2 };
         self.push(.{ .sprite = .{
@@ -156,15 +157,15 @@ pub const Draw = struct {
             .src = self.solid_size,
             .dst = rect(mid.x - length / 2, mid.y - thick / 2, length, thick),
             .tint = c,
-            .rotation = std.math.atan2(dy, dx),
+            .rotation = dmath.atan2(dy, dx),
         } });
     }
 
     pub fn arc(self: *Draw, center: Point, rx: f32, ry: f32, from: f32, to: f32, thick: f32, tint: Color) void {
-        var last = Point{ .x = center.x + rx * @cos(from), .y = center.y + ry * @sin(from) };
+        var last = Point{ .x = center.x + rx * dmath.cos(from), .y = center.y + ry * dmath.sin(from) };
         for (1..19) |i| {
             const angle = mix(from, to, num(i) / 18);
-            const end = Point{ .x = center.x + rx * @cos(angle), .y = center.y + ry * @sin(angle) };
+            const end = Point{ .x = center.x + rx * dmath.cos(angle), .y = center.y + ry * dmath.sin(angle) };
             self.line(last, end, thick, tint);
             last = end;
         }

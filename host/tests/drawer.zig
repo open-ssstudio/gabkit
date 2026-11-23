@@ -2544,4 +2544,16 @@ test "headless drawer batches a cached UI layer and world sprites without a GPU"
     // A different frame digests differently.
     _ = try drawer.prepare(64, 64, .{ .layers = layers[1..] });
     try std.testing.expect(digest != drawer.digest());
+
+    // So does moving one sprite instance.
+    var sheet_texture = a;
+    sheet_texture.layers = 1;
+    const sheet: gpu.SpriteSheet = .{ .texture = sheet_texture, .regions = @ptrFromInt(0x2000), .region_count = 1 };
+    var instances = [_]gpu.SpriteInstance{.{ .x = 4, .y = 4, .scale = 1, .region = 0 }};
+    const crowd = [_]gpu.Layer{.{ .sprites = .{ .sheet = sheet, .instances = &instances } }};
+    _ = try drawer.prepare(64, 64, .{ .layers = &crowd });
+    const before = drawer.digest();
+    instances[0].x = 9;
+    _ = try drawer.prepare(64, 64, .{ .layers = &crowd });
+    try std.testing.expect(before != drawer.digest());
 }

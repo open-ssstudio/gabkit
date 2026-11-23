@@ -9,7 +9,7 @@ const panel = @import("panel.zig");
 const siege_view = @import("siege_view.zig");
 const Scene = @import("scene.zig").Scene;
 
-const usage = "usage: sunward bench [--record] [--shot-dir DIR] | relay | siege\n";
+const usage = "usage: sunward bench [--record | --no-gate] [--shot-dir DIR] | relay | siege\n";
 
 var window_init: std.process.Init = undefined;
 

@@ -1,4 +1,5 @@
 const std = @import("std");
+const dmath = @import("gabkit").numeric.dmath;
 const host = @import("gk_host");
 const gpu = host.gpu;
 const ui = host.ui;
@@ -219,7 +220,7 @@ fn paintField(battle: *const rules.Siege, draw: *Draw) void {
             if (enemy.kind != kind) continue;
             const tint = if (enemy.flash > 0) gold else if (enemy.chilled > 0) C(0xa7e7ff) else if (enemy.charged > 0) lilac else graphics.white;
             const p = position(enemy.pos);
-            const drift = @sin(N(battle.tick) * 0.11 + p.x * 0.20 + p.y * 0.16);
+            const drift = dmath.sin(N(battle.tick) * 0.11 + p.x * 0.20 + p.y * 0.16);
             drawSprite(draw, id, .{ .x = p.x, .y = p.y + drift }, height, tint);
         }
     }

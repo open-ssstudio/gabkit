@@ -585,7 +585,9 @@ const RenderPass = struct {
     end_run: usize = 0,
 };
 
-const check_revision = builtin.mode == .debug;
+/// Fingerprint every layer each frame and panic when contents changed without a revision bump: debug builds, or the
+/// host build option `check-revision`. Off (and free) otherwise.
+const check_revision = @import("host_options").check_revision;
 
 fn uiFingerprint(commands: []const draw.Command) u64 {
     var h: hash.Fnv64 = .{};
@@ -2244,8 +2246,11 @@ pub const Drawer = struct {
     }
 
     /// A digest of the frame the CPU half last prepared: every vertex (positions quantized to 1/64 px, the rest to
-    /// 1/1024, so it holds across CPU architectures), and each run's texture (by order of first use, never the
-    /// handle), clip, count and flags. Valid after `render`, `present` or `HeadlessDrawer.prepare` and before the
+    /// 1/1024), each run's texture (by order of first use, never the handle), clip, count and flags, and every sprite
+    /// and particle instance. Quantizing hides last-bit float noise but cannot make it architecture independent: a
+    /// value within an ulp of a rounding step can still flip, and rotated sprites take their vertices through the
+    /// platform's `@sin`/`@cos` (batch.zig), which differ between libms. It is exact for one toolchain and target,
+    /// which is what a golden needs; the caller must feed it bit-exact inputs. Valid after `render`, `present` or `HeadlessDrawer.prepare` and before the
     /// next frame, and the same on all three: it is how a headless check proves it matches the real path.
     pub fn frameDigest(drawer: *const Drawer) u64 {
         var digest: Digest = .{};
@@ -2261,21 +2266,28 @@ pub const Drawer = struct {
             digest.value(vertex.tint, 1);
             digest.value(vertex.glyph, 1024);
         }
-        var textures: [32]?*sdl.SDL_GPUTexture = @splat(null);
+        var textures: TextureOrdinals = .{};
         for (b.runs[0..b.run_count]) |run| {
-            var ordinal: u64 = 0;
-            if (!run.external) {
-                while (ordinal < textures.len and textures[ordinal] != null and textures[ordinal] != run.texture) ordinal += 1;
-                if (ordinal < textures.len) textures[ordinal] = run.texture;
-                ordinal += 1;
-            }
-            digest.add(ordinal);
+            digest.add(if (run.external) 0 else textures.of(run.texture));
             digest.value(.{ run.array, run.sample, run.sprite_pipeline, run.straight_only, run.paint_slot }, 1);
             digest.value(.{ run.first, run.base_vertex, run.count, run.instanced, run.external, run.particles }, 1);
             if (drawer.visibleClip(run)) |clip| {
                 digest.add(1);
                 digest.value(clip, 1);
             } else digest.add(0);
+        }
+        // Instanced layers: the layer's state and every instance (positions to 1/64 like vertices).
+        for (drawer.sprite_draws.items) |d| {
+            digest.add(textures.of(d.layer.sheet.texture.handle));
+            digest.value(.{ d.base, d.layer.origin, d.layer.scale, d.layer.blend, d.layer.tint, d.layer.flash, d.layer.snap }, 64);
+            digest.add(d.layer.instances.len);
+            for (d.layer.instances) |instance| digest.value(instance, 64);
+        }
+        for (drawer.particle_draws.items) |d| {
+            digest.add(textures.of(d.layer.sheet.texture.handle));
+            digest.value(.{ d.base, d.layer.origin, d.layer.scale, d.layer.blend, d.layer.tint, d.layer.snap }, 64);
+            digest.add(d.layer.instances.len);
+            for (d.layer.instances) |instance| digest.value(instance, 64);
         }
         return digest.final();
     }
@@ -2546,7 +2558,21 @@ pub const Drawer = struct {
     }
 };
 
-/// Order-sensitive 64-bit digest for `Drawer.frameDigest`; floats are quantized so it holds across architectures.
+/// Texture handles numbered by order of first use, so a digest never contains a pointer. A frame with more than 256
+/// distinct textures numbers the rest 257.
+const TextureOrdinals = struct {
+    seen: [256]?*sdl.SDL_GPUTexture = @splat(null),
+
+    fn of(t: *TextureOrdinals, handle: *sdl.SDL_GPUTexture) u64 {
+        for (&t.seen, 1..) |*slot, ordinal| {
+            if (slot.* == null) slot.* = handle;
+            if (slot.* == handle) return ordinal;
+        }
+        return t.seen.len + 1;
+    }
+};
+
+/// Order-sensitive 64-bit digest for `Drawer.frameDigest`; floats are quantized to absorb last-bit noise.
 const Digest = struct {
     state: u64 = 0xcbf29ce484222325,
 
