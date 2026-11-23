@@ -21,20 +21,32 @@ swapchain texture, a path we do not control) cannot add one either.
 
 ## What it changes
 
-- Creating a texture only flags it (`initialPending`) and queues it on a renderer-wide list (under `disposeLock`).
-- The UNINITIALIZED to default-usage transition is recorded into the first command buffer that touches the texture through
-  the barrier path (copy pass, render pass, defrag), or, for a texture that is only sampled, at the start of the next
-  command buffer SDL acquires (drain).
-- A texture destroyed before its transition was recorded leaves the list.
-- `GK_GetVulkanQueueSubmits()` returns the number of `vkQueueSubmit`s SDL made (every `VULKAN_Submit`), so the host can
-  count SDL-internal submits. `host/tests/drawer.zig` proves 24 mixed-kind creates cost zero and that a first-use upload
-  costs one (its own command buffer), on lavapipe.
+- Creating a texture only flags it (`initialPending`, an atomic) and queues it on a renderer-wide list (under `disposeLock`).
+- `VULKAN_Submit`, under `submitLock`, takes the whole list. If it is not empty it records UNINITIALIZED to default usage
+  for each texture into a separate preamble command buffer and submits it in the **same `vkQueueSubmit`**, ahead of the
+  buffer being submitted (`pCommandBuffers` order). Queue order guarantees every texture created before the submit is
+  initialised before the buffer runs, whatever thread created or used it and whatever order buffers were acquired. A
+  cancelled buffer takes nothing: the list stays for the next submit. The preamble shares the buffer's fence (the fence
+  handle is reference counted) and is cleaned up with it.
+- The preamble ends a command buffer at submit time, not mid-frame, so it is not the per-texture submit the hypothesis
+  blames: one extra command buffer in an existing submit, however many textures were created.
+- A failed submit puts the textures back (flags re-armed) and abandons the preamble.
+- A texture destroyed before its transition was recorded leaves the list. Swapchain textures (created by SDL's own
+  `malloc`) start with the flag at zero.
+- `GK_GetVulkanQueueSubmits()` returns the number of `vkQueueSubmit`s SDL made (one per `VULKAN_Submit`) and
+  `GK_GetVulkanPendingInitialTransitions()` the number of textures still waiting. `host/tests/drawer.zig` proves 24
+  mixed-kind creates cost zero submits and the first submit costs one, a texture created after the buffer was acquired,
+  one created before a cancelled buffer, and submits in a different order than acquisition all keep their data, on
+  lavapipe (which does not enforce layouts, so the tests check where the transition is taken, not a validation result).
+- `apply` checks the SHA-256 of the whole original `SDL_gpu_vulkan.c` against the reviewed file: an SDL bump stops the
+  build until the patch is re-reviewed and `reviewed_sha256` updated.
 
 ## Limits
 
-- It assumes command buffers are submitted in the order they are acquired (true for the host: one frame command buffer
-  at a time, three fenced slots). A transition recorded into a command buffer that runs after one that already uses the
-  texture would be wrong. The host never reorders submits.
+- A texture that one command buffer samples while its first write is recorded in another buffer, on another thread, that is
+  submitted later is not ordered by the patch (the preamble runs ahead of the first submit that follows creation, which
+  may be the sampler). The host creates its textures before the frame's command buffer and uploads in it, so it does not
+  do this.
 - Vulkan only: Metal and the offscreen test path share no code with it. Android applies it to the release SDL source
   through `host/sdl_android.zig`.
 - Untested on a Mali device: the patch removes the suspected trigger and keeps the host-level rule; it does not prove the

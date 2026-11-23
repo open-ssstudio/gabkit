@@ -155,6 +155,10 @@ pub const State = struct {
     awaiting: std.ArrayList(u64) = .empty,
     /// The compute steps `Manager.reserve` recorded for the next `compute`.
     reserved: ?c.gk_efk_compute_frame = null,
+    /// Effects loaded through this state and not released. Effekseer calls `textureDestroy` with this state when an
+    /// effect is released, so the state is freed only when its manager is gone and this reaches zero.
+    effects: u32 = 0,
+    manager_gone: bool = false,
     stats: Stats = .{},
     gpu_growths: u32 = 0,
 
@@ -207,6 +211,17 @@ pub const State = struct {
             }
         }
         return true;
+    }
+
+    pub fn managerGone(st: *State) void {
+        st.manager_gone = true;
+        if (st.effects == 0) st.destroy();
+    }
+
+    pub fn releaseEffect(st: *State) void {
+        std.debug.assert(st.effects > 0);
+        st.effects -= 1;
+        if (st.effects == 0 and st.manager_gone) st.destroy();
     }
 
     pub fn destroy(st: *State) void {

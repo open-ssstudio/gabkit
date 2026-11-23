@@ -1691,6 +1691,32 @@ pub const Drawer = struct {
         }
     }
 
+    /// `stageLazy`, but a burst that cannot be staged (the transfer buffer cannot be created, or the pixels are too big
+    /// for one) does not fail every following frame: the textures of the burst are marked failed (they draw as `solid`,
+    /// like a texture whose creation failed) and the rest, the small region tables, are staged again. Only a lost device
+    /// or a failure of that second try is an error.
+    fn stageLazyRecovering(drawer: *Drawer) !void {
+        const uploads = drawer.frame_uploads;
+        const upload_bytes = drawer.frame_upload_bytes;
+        drawer.stageLazy() catch |err| {
+            if (err == error.DeviceLost) return err;
+            dev.Health.report("deferred texture upload could not be staged ({s}); its textures draw as solids", .{@errorName(err)});
+            for (drawer.lazy_work.items) |entry| {
+                if (entry.state != .created and entry.state != .staged) continue;
+                const job = entry.job.?;
+                drawer.resident_bytes -|= dev.textureBytes(job.width, job.height, job.layers, job.levels, job.format);
+                sdl.SDL_ReleaseGPUTexture(drawer.device.handle, entry.texture.?);
+                entry.texture = null;
+                drawer.freeLazyJob(entry);
+                entry.state = .failed;
+                drawer.lazy_failures += 1;
+            }
+            drawer.frame_uploads = uploads;
+            drawer.frame_upload_bytes = upload_bytes;
+            try drawer.stageLazy();
+        };
+    }
+
     /// Step 2: copies the pixels of every created texture and every waiting region table into the staging buffer, each
     /// at a 16-byte aligned offset (an ASTC upload must start on a block, and RGBA pixels before it would leave it odd).
     /// Entries stay `staged` (and their pixels kept) until `commitLazy`, so a frame that fails before its submit retries.
@@ -1814,7 +1840,7 @@ pub const Drawer = struct {
         defer boundary.leave();
         try drawer.waitUnfenced();
         try drawer.createLazy();
-        try drawer.stageLazy();
+        try drawer.stageLazyRecovering();
         const cmd = try drawer.device.command();
         drawer.encodeLazy(cmd);
         const fence = drawer.device.submitFenced(cmd) orelse {
@@ -2144,6 +2170,8 @@ pub const Drawer = struct {
 
     /// Lets every owner of the frame's external layers create its GPU resources before the command buffer exists.
     fn reserveExternal(drawer: *Drawer) !void {
+        // Owners that reserved before a later one failed must not keep a reservation nothing consumes.
+        errdefer drawer.finishExternal(false);
         const layers = drawer.external_draws.items;
         for (layers, 0..) |layer, i| {
             const seen = for (layers[0..i]) |earlier| {
@@ -2804,12 +2832,15 @@ pub const Drawer = struct {
         try slot.paint.stage(device, 0, paints);
         const instance_bytes = try drawer.stageInstances(slot);
         const particle_bytes = try drawer.stageParticles(slot);
-        if (drawer.lazy_dirty) try drawer.stageLazy();
+        if (drawer.lazy_dirty) try drawer.stageLazyRecovering();
         const visible_prefix = cpu.visible_prefix;
         const staged = Profile.mark(profile, .staging, .acquire, prepared);
         // External owners create their GPU resources now: no texture is created while the command buffer records.
         try drawer.reserveExternal();
-        const cmd = try device.command();
+        const cmd = device.command() catch |err| {
+            drawer.finishExternal(false);
+            return err;
+        };
         dev.Guard.frame_recording = true;
         defer dev.Guard.frame_recording = false;
         var output = target;
@@ -2817,12 +2848,16 @@ pub const Drawer = struct {
             if (!sdl.SDL_WaitAndAcquireGPUSwapchainTexture(cmd, window, &output.texture, &output.width, &output.height)) {
                 dev.Health.failed("swapchain acquire");
                 _ = sdl.SDL_CancelGPUCommandBuffer(cmd);
+                drawer.finishExternal(false);
                 drawer.swapchain.reset();
                 return if (dev.Health.lost()) error.DeviceLost else error.SwapchainAcquire;
             }
             if (output.texture == null) {
                 // Nothing to draw into, but the external layers' uploads and compute steps still run.
                 drawer.swapchain.reset();
+                // Deferred textures are uploaded first: an external layer may sample one while it prepares. The entries
+                // stay staged (this buffer is not a presented frame), so the next frame uploads them again, harmlessly.
+                if (drawer.lazy_dirty) drawer.encodeLazy(cmd);
                 drawer.prepareExternal(cmd) catch {};
                 drawer.submitWithoutFrame(cmd);
                 return error.SwapchainUnavailable;
@@ -2835,6 +2870,8 @@ pub const Drawer = struct {
                 _ = drawer.drawable.?.pixels.cmpxchgStrong(@bitCast(before), @bitCast(actual), .monotonic, .monotonic);
             }
         }
+        // Deferred textures are uploaded before the external layers prepare, which may sample them (compute steps do).
+        if (drawer.lazy_dirty) drawer.encodeLazy(cmd);
         // After the acquire: a window frame cannot cancel its command buffer any more, so a failure here submits it.
         drawer.prepareExternal(cmd) catch |err| {
             if (target.window != null) {
@@ -2850,7 +2887,6 @@ pub const Drawer = struct {
             .staging = drawer.atlas_staging.?,
             .regions = uploads,
         };
-        if (drawer.lazy_dirty) drawer.encodeLazy(cmd);
         const draws = drawer.encodeFrame(cmd, slot, output, pipelines, visible_prefix, ranges, paints.len, instance_bytes, particle_bytes, atlas_uploads);
         const encoded = Profile.mark(profile, .encode, .submit, acquired);
         slot.arm(device.submitFenced(cmd) orelse {

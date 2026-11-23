@@ -69,7 +69,8 @@ _ = try drawer.present(window, .{ .layers = &.{
 
 - **`Options.drawer`** attaches the manager to a `gpu.Drawer`: it provides the device and the allocator for the
   renderer's own state, and decodes and uploads effect textures. The drawer must not move and must outlive the manager and
-  every effect (their textures are GPU resources). Without a drawer the manager is the headless runtime: it plays,
+  every effect (their textures are GPU resources). Effects may be released before or after `Manager.deinit`: the renderer
+  state, which Effekseer's texture hooks use, lives until the last effect is released. Without a drawer the manager is the headless runtime: it plays,
   counts and updates but `prepare`, `draw`, `compute` and `externalLayer` return `error.NoRenderer`.
 - **`Layer.external`** (`gpu.ExternalLayer`, made by `Manager.externalLayer(n)`) draws the effects of one Effekseer layer
   (0..31, `Manager.setLayer`) at its place in the frame. The drawer calls `Manager.compute` and `Manager.prepare` once per

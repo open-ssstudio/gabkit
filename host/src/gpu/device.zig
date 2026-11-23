@@ -43,6 +43,10 @@ pub const Health = struct {
 
     /// Test builds only: the next N texture creations fail as if the driver refused them.
     pub var inject_create_failures: u32 = 0;
+    /// Test builds only: the next N command buffer acquisitions fail.
+    pub var inject_command_failures: u32 = 0;
+    /// Test builds only: the next N transfer buffer creations fail.
+    pub var inject_transfer_failures: u32 = 0;
 
     pub fn report(comptime fmt: []const u8, args: anytype) void {
         if (quiet) std.log.debug(fmt, args) else std.log.err(fmt, args);
@@ -86,7 +90,8 @@ pub fn isDeviceLoss(message: []const u8) bool {
 ///
 /// Why: a Mali device faulted in `vkEndCommandBuffer` under SDL's per-texture barrier submit while the game was
 /// composing. The cause is a hypothesis, not a confirmed diagnosis; the SDL Vulkan patch (docs/host.md "SDL Vulkan
-/// patch") removes that submit, and the guard keeps any GPU creation out of the compose window regardless.
+/// patch") removes that submit (the transition is recorded at submit time, in a preamble command buffer, never mid-frame),
+/// and the guard keeps any GPU creation out of the compose window regardless.
 pub const Guard = struct {
     pub threadlocal var compose_open: bool = false;
     threadlocal var boundary_depth: u32 = 0;
@@ -230,6 +235,12 @@ pub const Device = struct {
 
     pub fn transfer(device: Device, usage: sdl.SDL_GPUTransferBufferUsage, bytes: u32) !*sdl.SDL_GPUTransferBuffer {
         if (Health.lost()) return error.DeviceLost;
+        if (builtin.is_test and Health.inject_transfer_failures > 0) {
+            Health.inject_transfer_failures -= 1;
+            _ = sdl.SDL_SetError("injected transfer buffer failure");
+            Health.failed("transfer buffer creation");
+            return error.TransferCreation;
+        }
         return sdl.SDL_CreateGPUTransferBuffer(device.handle, &.{ .usage = usage, .size = bytes }) orelse {
             Health.failed("transfer buffer creation");
             return if (Health.lost()) error.DeviceLost else error.TransferCreation;
@@ -239,6 +250,12 @@ pub const Device = struct {
     pub fn command(device: Device) !*sdl.SDL_GPUCommandBuffer {
         if (Health.lost()) return error.DeviceLost;
         Guard.check("command buffer");
+        if (builtin.is_test and Health.inject_command_failures > 0) {
+            Health.inject_command_failures -= 1;
+            _ = sdl.SDL_SetError("injected command buffer failure");
+            Health.failed("command buffer acquire");
+            return error.GpuCommand;
+        }
         bump(&counters.command_buffers, 1);
         return sdl.SDL_AcquireGPUCommandBuffer(device.handle) orelse {
             Health.failed("command buffer acquire");

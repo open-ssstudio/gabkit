@@ -742,3 +742,40 @@ test "an effect loaded inside the compose window draws, and its textures are rel
     rig.device.deinit();
     sdl.SDL_Quit();
 }
+
+test "an effect released after its manager does not touch freed renderer state" {
+    var rig: Rig = .{};
+    try rig.start();
+    const effect = try rig.load(laser, 10);
+    _ = rig.manager.play(effect, 64, 64, 0);
+    rig.manager.update(1.0 / 60.0);
+    try rig.render(&.{.{ .external = try rig.manager.externalLayer(0) }}, background);
+    // The manager goes first; the effect's textures are released through the state it still needs.
+    rig.manager.deinit();
+    effect.release();
+    rig.target.deinit();
+    try std.testing.expectEqual(@as(u64, 4), rig.drawer.residentBytes());
+    rig.drawer.deinit();
+    rig.device.deinit();
+    sdl.SDL_Quit();
+}
+
+test "a frame that fails before its command buffer exists drops the compute steps it reserved" {
+    var rig: Rig = .{};
+    try rig.start();
+    defer rig.stop();
+    if (!rig.manager.gpuParticlesSupported()) return error.SkipZigTest;
+    gpu.Health.quiet = true;
+    defer gpu.Health.quiet = false;
+    const effect = try playGpu(&rig, gpu_sprites, 20, 10);
+    defer effect.release();
+    const fx: gpu.Layer = .{ .external = try rig.manager.externalLayer(0) };
+    rig.manager.update(1.0 / 60.0);
+    gpu.Health.inject_command_failures = 1;
+    try std.testing.expectError(error.GpuCommand, rig.drawer.render(rig.target, .{ .layers = &.{fx}, .clear = background }));
+    try std.testing.expect(rig.manager.state.?.reserved == null);
+    // The next frame records its own steps and draws.
+    rig.manager.update(1.0 / 60.0);
+    try rig.render(&.{fx}, background);
+    try std.testing.expect(rig.changed(background).count > 40);
+}

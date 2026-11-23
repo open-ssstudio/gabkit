@@ -1,12 +1,21 @@
-//! Build-time patch of SDL 3.4.20's Vulkan GPU backend (`gpu/vulkan/SDL_gpu_vulkan.c`): texture creation records its
-//! initial layout transition into the next command buffer instead of acquiring and submitting one of its own.
+//! Build-time patch of SDL 3.4.20's Vulkan GPU backend (`gpu/vulkan/SDL_gpu_vulkan.c`): texture creation no longer
+//! acquires and submits a command buffer of its own. Its first layout transition is recorded at the next submit, into a
+//! preamble command buffer that goes into the same `vkQueueSubmit` ahead of the submitted buffer.
 //! Reason, behaviour and limits: `third_party/sdl-vulkan/README.md` and `docs/host.md` ("SDL Vulkan patch").
 //!
-//! The pinned source stays untouched: `apply` reads it, replaces exact text (each target must occur exactly once, or
-//! the build panics with the missing text) and compiles the patched copy in place of the original file.
+//! The pinned source stays untouched: `apply` reads it, checks its SHA-256 against the reviewed file, replaces exact text
+//! (each target must occur exactly once, or the build panics with the missing text) and compiles the patched copy in
+//! place of the original file. A different SDL file therefore stops the build until the patch is re-reviewed.
 const std = @import("std");
 
 const file_suffix = "gpu/vulkan/SDL_gpu_vulkan.c";
+
+/// SHA-256 of the SDL 3.4.20 `SDL_gpu_vulkan.c` this patch was written and reviewed against (the castholm build's and the
+/// release tarball's file are identical).
+const reviewed_sha256 = "68c43e1c2b984d9e3cc559e52ca71c4a5c7cdee107de221067ddd40a4c070d3f";
+
+/// Modules already patched: `apply` is idempotent per module.
+var applied: [8]?*std.Build.Module = @splat(null);
 
 const Edit = struct { old: []const u8, new: []const u8 };
 
@@ -43,48 +52,6 @@ const edits = [_]Edit{
         \\    SDL_Mutex *submitLock;
         ,
     },
-    // Forward declaration plus the hook in the core texture barrier: every transfer, render pass and defrag transition
-    // of a texture whose initial transition is still pending records that transition first.
-    .{
-        .old =
-        \\static void VULKAN_INTERNAL_TextureMemoryBarrier(
-        \\    VulkanRenderer *renderer,
-        \\    VulkanCommandBuffer *commandBuffer,
-        \\    VulkanTextureUsageMode sourceUsageMode,
-        \\    VulkanTextureUsageMode destinationUsageMode,
-        \\    Uint32 baseLevel,
-        \\    Uint32 levelCount,
-        \\    Uint32 baseLayer,
-        \\    Uint32 layerCount,
-        \\    VulkanTexture *texture)
-        \\{
-        \\    VkPipelineStageFlags srcStages = 0;
-        ,
-        .new =
-        \\static void VULKAN_INTERNAL_ApplyInitialTransition(
-        \\    VulkanRenderer *renderer,
-        \\    VulkanCommandBuffer *commandBuffer,
-        \\    VulkanTexture *texture);
-        \\
-        \\static void VULKAN_INTERNAL_TextureMemoryBarrier(
-        \\    VulkanRenderer *renderer,
-        \\    VulkanCommandBuffer *commandBuffer,
-        \\    VulkanTextureUsageMode sourceUsageMode,
-        \\    VulkanTextureUsageMode destinationUsageMode,
-        \\    Uint32 baseLevel,
-        \\    Uint32 levelCount,
-        \\    Uint32 baseLayer,
-        \\    Uint32 layerCount,
-        \\    VulkanTexture *texture)
-        \\{
-        \\    VkPipelineStageFlags srcStages = 0;
-        \\
-        \\    // gabkit patch: a texture created since the last command buffer was acquired still needs its first transition.
-        \\    if (SDL_GetAtomicInt(&texture->initialPending) != 0) {
-        \\        VULKAN_INTERNAL_ApplyInitialTransition(renderer, commandBuffer, texture);
-        \\    }
-        ,
-    },
     // The helpers, the submit counter and the drain.
     .{
         .old =
@@ -97,15 +64,23 @@ const edits = [_]Edit{
         \\//
         \\// VULKAN_CreateTexture used to acquire a command buffer, record UNINITIALIZED -> default usage and submit it, so
         \\// every texture creation was a vkEndCommandBuffer + vkQueueSubmit. Creation now only flags the texture and queues
-        \\// it. The transition is recorded into the first command buffer that touches the texture through the barrier path
-        \\// (transfer, render pass, defrag) or, for textures only sampled, into the next acquired command buffer. This
-        \\// assumes command buffers are submitted in the order they are acquired, as the gabkit host does.
+        \\// it. VULKAN_Submit takes the queue and records every pending transition into a preamble command buffer that goes into
+        \\// the same vkQueueSubmit, ahead of the submitted buffer. Queue order then guarantees a texture is initialised before
+        \\// any buffer that uses it runs, whichever thread created or used it and in whichever order buffers were acquired; a
+        \\// cancelled buffer takes nothing, so nothing is lost with it.
         \\static SDL_AtomicInt gkQueueSubmits;
+        \\static SDL_AtomicInt gkPendingInitial; // textures whose first transition is not recorded yet, over all devices
         \\
         \\SDL_DECLSPEC int SDLCALL GK_GetVulkanQueueSubmits(void);
         \\SDL_DECLSPEC int SDLCALL GK_GetVulkanQueueSubmits(void)
         \\{
         \\    return SDL_GetAtomicInt(&gkQueueSubmits);
+        \\}
+        \\
+        \\SDL_DECLSPEC int SDLCALL GK_GetVulkanPendingInitialTransitions(void);
+        \\SDL_DECLSPEC int SDLCALL GK_GetVulkanPendingInitialTransitions(void)
+        \\{
+        \\    return SDL_GetAtomicInt(&gkPendingInitial);
         \\}
         \\
         \\static void VULKAN_INTERNAL_RemovePendingInitial(
@@ -118,43 +93,6 @@ const edits = [_]Edit{
         \\            renderer->pendingInitialCount -= 1;
         \\            renderer->pendingInitialTextures[i] = renderer->pendingInitialTextures[renderer->pendingInitialCount];
         \\            break;
-        \\        }
-        \\    }
-        \\    SDL_UnlockMutex(renderer->disposeLock);
-        \\}
-        \\
-        \\static void VULKAN_INTERNAL_ApplyInitialTransition(
-        \\    VulkanRenderer *renderer,
-        \\    VulkanCommandBuffer *commandBuffer,
-        \\    VulkanTexture *texture)
-        \\{
-        \\    if (!SDL_CompareAndSwapAtomicInt(&texture->initialPending, 1, 0)) {
-        \\        return;
-        \\    }
-        \\    VULKAN_INTERNAL_RemovePendingInitial(renderer, texture);
-        \\    VULKAN_INTERNAL_TextureTransitionToDefaultUsage(
-        \\        renderer,
-        \\        commandBuffer,
-        \\        VULKAN_TEXTURE_USAGE_MODE_UNINITIALIZED,
-        \\        texture);
-        \\    VULKAN_INTERNAL_TrackTexture(commandBuffer, texture);
-        \\}
-        \\
-        \\static void VULKAN_INTERNAL_DrainInitialTransitions(
-        \\    VulkanRenderer *renderer,
-        \\    VulkanCommandBuffer *commandBuffer)
-        \\{
-        \\    SDL_LockMutex(renderer->disposeLock);
-        \\    while (renderer->pendingInitialCount > 0) {
-        \\        renderer->pendingInitialCount -= 1;
-        \\        VulkanTexture *texture = renderer->pendingInitialTextures[renderer->pendingInitialCount];
-        \\        if (SDL_CompareAndSwapAtomicInt(&texture->initialPending, 1, 0)) {
-        \\            VULKAN_INTERNAL_TextureTransitionToDefaultUsage(
-        \\                renderer,
-        \\                commandBuffer,
-        \\                VULKAN_TEXTURE_USAGE_MODE_UNINITIALIZED,
-        \\                texture);
-        \\            VULKAN_INTERNAL_TrackTexture(commandBuffer, texture);
         \\        }
         \\    }
         \\    SDL_UnlockMutex(renderer->disposeLock);
@@ -179,6 +117,7 @@ const edits = [_]Edit{
         \\    VulkanTexture *texture)
         \\{
         \\    if (SDL_CompareAndSwapAtomicInt(&texture->initialPending, 1, 0)) {
+        \\        (void)SDL_AddAtomicInt(&gkPendingInitial, -1);
         \\        VULKAN_INTERNAL_RemovePendingInitial(renderer, texture);
         \\    }
         \\
@@ -211,7 +150,7 @@ const edits = [_]Edit{
         .new =
         \\    // gabkit patch: Vulkan can't set the default layout with initialLayout, so the UNINITIALIZED -> default transition
         \\    // is needed, but no longer in a command buffer of its own (acquire + vkEndCommandBuffer + vkQueueSubmit). Queue
-        \\    // it for the next command buffer that acquires or uses the texture. "container" is set above, as the barrier
+        \\    // it: the next VULKAN_Submit records it into a preamble buffer ahead of the buffer it submits. "container" is set above, as the barrier
         \\    // reads it.
         \\    SDL_LockMutex(renderer->disposeLock);
         \\    if (renderer->pendingInitialCount == renderer->pendingInitialCapacity) {
@@ -226,6 +165,7 @@ const edits = [_]Edit{
         \\        renderer->pendingInitialCapacity = capacity;
         \\    }
         \\    SDL_SetAtomicInt(&texture->initialPending, 1);
+        \\    (void)SDL_AddAtomicInt(&gkPendingInitial, 1);
         \\    renderer->pendingInitialTextures[renderer->pendingInitialCount] = texture;
         \\    renderer->pendingInitialCount += 1;
         \\    SDL_UnlockMutex(renderer->disposeLock);
@@ -233,45 +173,201 @@ const edits = [_]Edit{
         \\    return (SDL_GPUTexture *)container;
         ,
     },
-    // Drain at the start of every acquired command buffer.
+    // Preamble helpers.
     .{
         .old =
-        \\    if (!VULKAN_INTERNAL_BeginCommandBuffer(renderer, commandBuffer)) {
-        \\        return NULL;
-        \\    }
-        \\
-        \\    return (SDL_GPUCommandBuffer *)commandBuffer;
-        \\}
-        \\
-        \\static bool VULKAN_QueryFence(
+        \\static void VULKAN_INTERNAL_ReleaseCommandBuffer(VulkanCommandBuffer *vulkanCommandBuffer)
+        \\{
         ,
         .new =
-        \\    if (!VULKAN_INTERNAL_BeginCommandBuffer(renderer, commandBuffer)) {
-        \\        return NULL;
-        \\    }
+        \\// gabkit patch: the preamble (see VULKAN_INTERNAL_RemovePendingInitial). Called with submitLock held.
         \\
-        \\    VULKAN_INTERNAL_DrainInitialTransitions(renderer, commandBuffer);
-        \\
-        \\    return (SDL_GPUCommandBuffer *)commandBuffer;
+        \\// Takes the whole pending list; the caller owns the returned array (free it with SDL_free).
+        \\static VulkanTexture **VULKAN_INTERNAL_TakePendingInitial(
+        \\    VulkanRenderer *renderer,
+        \\    Uint32 *count)
+        \\{
+        \\    SDL_LockMutex(renderer->disposeLock);
+        \\    VulkanTexture **taken = renderer->pendingInitialTextures;
+        \\    *count = renderer->pendingInitialCount;
+        \\    renderer->pendingInitialTextures = NULL;
+        \\    renderer->pendingInitialCount = 0;
+        \\    renderer->pendingInitialCapacity = 0;
+        \\    SDL_UnlockMutex(renderer->disposeLock);
+        \\    return taken;
         \\}
         \\
-        \\static bool VULKAN_QueryFence(
+        \\// Puts a taken list back (the submit failed), flags set again; frees the array.
+        \\static void VULKAN_INTERNAL_RestorePendingInitial(
+        \\    VulkanRenderer *renderer,
+        \\    VulkanTexture **textures,
+        \\    Uint32 count)
+        \\{
+        \\    SDL_LockMutex(renderer->disposeLock);
+        \\    for (Uint32 i = 0; i < count; i += 1) {
+        \\        if (renderer->pendingInitialCount == renderer->pendingInitialCapacity) {
+        \\            Uint32 capacity = renderer->pendingInitialCapacity ? renderer->pendingInitialCapacity * 2 : 16;
+        \\            VulkanTexture **grown = (VulkanTexture **)SDL_realloc(renderer->pendingInitialTextures, capacity * sizeof(VulkanTexture *));
+        \\            if (grown == NULL) {
+        \\                SDL_LogError(SDL_LOG_CATEGORY_GPU, "%s", "Out of memory restoring pending texture transitions");
+        \\                break;
+        \\            }
+        \\            renderer->pendingInitialTextures = grown;
+        \\            renderer->pendingInitialCapacity = capacity;
+        \\        }
+        \\        if (SDL_CompareAndSwapAtomicInt(&textures[i]->initialPending, 0, 1)) {
+        \\            (void)SDL_AddAtomicInt(&gkPendingInitial, 1);
+        \\        }
+        \\        renderer->pendingInitialTextures[renderer->pendingInitialCount] = textures[i];
+        \\        renderer->pendingInitialCount += 1;
+        \\    }
+        \\    SDL_UnlockMutex(renderer->disposeLock);
+        \\    SDL_free(textures);
+        \\}
+        \\
+        \\// Throws an unsubmitted preamble away the way VULKAN_Cancel does.
+        \\static void VULKAN_INTERNAL_AbandonPreamble(
+        \\    VulkanRenderer *renderer,
+        \\    VulkanCommandBuffer *preamble)
+        \\{
+        \\    (void)renderer->vkResetCommandBuffer(preamble->commandBuffer, VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT);
+        \\    VULKAN_INTERNAL_CleanCommandBuffer(renderer, preamble, true);
+        \\}
+        \\
+        \\// Records UNINITIALIZED -> default usage for every texture of the list into a new command buffer that shares `fence`
+        \\// with the buffer it will precede. Returns NULL on failure with nothing recorded to keep (the flags are re-armed by the
+        \\// caller through VULKAN_INTERNAL_RestorePendingInitial).
+        \\static VulkanCommandBuffer *VULKAN_INTERNAL_RecordInitialTransitions(
+        \\    VulkanRenderer *renderer,
+        \\    VulkanFenceHandle *fence,
+        \\    VulkanTexture **textures,
+        \\    Uint32 count)
+        \\{
+        \\    VulkanCommandBuffer *preamble = (VulkanCommandBuffer *)VULKAN_AcquireCommandBuffer((SDL_GPURenderer *)renderer);
+        \\    if (preamble == NULL) {
+        \\        return NULL;
+        \\    }
+        \\    for (Uint32 i = 0; i < count; i += 1) {
+        \\        if (SDL_CompareAndSwapAtomicInt(&textures[i]->initialPending, 1, 0)) {
+        \\            (void)SDL_AddAtomicInt(&gkPendingInitial, -1);
+        \\            VULKAN_INTERNAL_TextureTransitionToDefaultUsage(
+        \\                renderer,
+        \\                preamble,
+        \\                VULKAN_TEXTURE_USAGE_MODE_UNINITIALIZED,
+        \\                textures[i]);
+        \\            VULKAN_INTERNAL_TrackTexture(preamble, textures[i]);
+        \\        }
+        \\    }
+        \\    if (!VULKAN_INTERNAL_EndCommandBuffer(renderer, preamble)) {
+        \\        preamble->autoReleaseFence = false; // no fence yet
+        \\        VULKAN_INTERNAL_AbandonPreamble(renderer, preamble);
+        \\        return NULL;
+        \\    }
+        \\    // Like any command buffer it holds a reference to the in-flight fence and releases it when cleaned.
+        \\    preamble->inFlightFence = fence;
+        \\    (void)SDL_AtomicIncRef(&fence->referenceCount);
+        \\    return preamble;
+        \\}
+        \\
+        \\static void VULKAN_INTERNAL_ReleaseCommandBuffer(VulkanCommandBuffer *vulkanCommandBuffer)
+        \\{
         ,
     },
-    // Submit counter.
+    // VULKAN_Submit: take the pending list and record the preamble.
     .{
         .old =
+        \\    submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        \\    submitInfo.pNext = NULL;
+        \\    submitInfo.commandBufferCount = 1;
+        \\    submitInfo.pCommandBuffers = &vulkanCommandBuffer->commandBuffer;
+        \\
+        ,
+        .new =
+        \\    // gabkit patch: every texture created and not yet initialised gets its first transition in a preamble command
+        \\    // buffer submitted ahead of this one in the same vkQueueSubmit.
+        \\    Uint32 initialCount = 0;
+        \\    VulkanTexture **initialTextures = VULKAN_INTERNAL_TakePendingInitial(renderer, &initialCount);
+        \\    VulkanCommandBuffer *initialCommandBuffer = NULL;
+        \\    if (initialCount > 0) {
+        \\        initialCommandBuffer = VULKAN_INTERNAL_RecordInitialTransitions(
+        \\            renderer,
+        \\            vulkanCommandBuffer->inFlightFence,
+        \\            initialTextures,
+        \\            initialCount);
+        \\        if (initialCommandBuffer == NULL) {
+        \\            VULKAN_INTERNAL_RestorePendingInitial(renderer, initialTextures, initialCount);
+        \\            SDL_UnlockMutex(renderer->submitLock);
+        \\            return false;
+        \\        }
+        \\    }
+        \\
+        \\    submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        \\    submitInfo.pNext = NULL;
+        \\    submitInfo.commandBufferCount = 1;
+        \\    submitInfo.pCommandBuffers = &vulkanCommandBuffer->commandBuffer;
+        \\
+        ,
+    },
+    // VULKAN_Submit: one vkQueueSubmit for the preamble and the buffer; counted.
+    .{
+        .old =
+        \\    vulkanResult = renderer->vkQueueSubmit(
+        \\        renderer->unifiedQueue,
+        \\        1,
+        \\        &submitInfo,
+        \\        vulkanCommandBuffer->inFlightFence->fence);
+        \\
         \\    if (vulkanResult != VK_SUCCESS) {
         \\        SDL_UnlockMutex(renderer->submitLock);
         \\        CHECK_VULKAN_ERROR_AND_RETURN(vulkanResult, vkQueueSubmit, false);
         \\    }
+        \\
         ,
         .new =
+        \\    VkSubmitInfo batch[2];
+        \\    Uint32 batchCount = 0;
+        \\    if (initialCommandBuffer != NULL) {
+        \\        SDL_zero(batch[0]);
+        \\        batch[0].sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        \\        batch[0].commandBufferCount = 1;
+        \\        batch[0].pCommandBuffers = &initialCommandBuffer->commandBuffer;
+        \\        batchCount = 1;
+        \\    }
+        \\    batch[batchCount] = submitInfo;
+        \\    batchCount += 1;
+        \\
+        \\    vulkanResult = renderer->vkQueueSubmit(
+        \\        renderer->unifiedQueue,
+        \\        batchCount,
+        \\        batch,
+        \\        vulkanCommandBuffer->inFlightFence->fence);
+        \\
         \\    if (vulkanResult != VK_SUCCESS) {
+        \\        if (initialCommandBuffer != NULL) {
+        \\            VULKAN_INTERNAL_AbandonPreamble(renderer, initialCommandBuffer);
+        \\            VULKAN_INTERNAL_RestorePendingInitial(renderer, initialTextures, initialCount);
+        \\        }
         \\        SDL_UnlockMutex(renderer->submitLock);
         \\        CHECK_VULKAN_ERROR_AND_RETURN(vulkanResult, vkQueueSubmit, false);
         \\    }
         \\    (void)SDL_AddAtomicInt(&gkQueueSubmits, 1);
+        \\    if (initialCommandBuffer != NULL) {
+        \\        VULKAN_INTERNAL_ReleaseCommandBuffer(initialCommandBuffer);
+        \\        SDL_free(initialTextures);
+        \\    }
+        \\
+        ,
+    },
+    // Swapchain textures are malloc'd, not zeroed: their flag must start at 0.
+    .{
+        .old =
+        \\        SDL_SetAtomicInt(&windowData->textureContainers[i].activeTexture->referenceCount, 0);
+        \\
+        ,
+        .new =
+        \\        SDL_SetAtomicInt(&windowData->textureContainers[i].activeTexture->referenceCount, 0);
+        \\        SDL_SetAtomicInt(&windowData->textureContainers[i].activeTexture->initialPending, 0); // gabkit patch: malloc'd above
+        \\
         ,
     },
     // Free the list with the device.
@@ -293,6 +389,13 @@ const edits = [_]Edit{
 /// Replaces `<...>/gpu/vulkan/SDL_gpu_vulkan.c` in the module's C sources with the patched copy. `source` is the SDL
 /// dependency that holds the file; the module must have been given the file through `addCSourceFiles`.
 pub fn apply(b: *std.Build, module: *std.Build.Module, source: *std.Build.Dependency) void {
+    for (&applied) |*slot| {
+        if (slot.* == module) return;
+        if (slot.* == null) {
+            slot.* = module;
+            break;
+        }
+    } else @panic("SDL Vulkan patch: more than eight modules asked for the patch");
     const found = blk: {
         for (module.link_objects.items) |object| switch (object) {
             .c_source_files => |set| {
@@ -317,6 +420,16 @@ pub fn apply(b: *std.Build, module: *std.Build.Module, source: *std.Build.Depend
     const dir = source.builder.root.openDir(io, ".", .{}) catch @panic("SDL Vulkan patch: cannot open the pinned SDL directory");
     defer dir.close(io);
     var text: []const u8 = dir.readFileAlloc(io, rel, b.allocator, .limited(4 << 20)) catch @panic("SDL Vulkan patch: cannot read SDL_gpu_vulkan.c");
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(text, &digest, .{});
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    if (!std.mem.eql(u8, &hex, reviewed_sha256)) {
+        std.debug.panic(
+            "SDL Vulkan patch: SDL_gpu_vulkan.c is not the file the patch was reviewed against (sha256 {s}, reviewed {s}). " ++
+                "SDL was changed or bumped: re-review host/third_party/sdl-vulkan/patch.zig against the new source, then update reviewed_sha256.",
+            .{ &hex, reviewed_sha256 },
+        );
+    }
     for (edits) |edit| {
         if (std.mem.count(u8, text, edit.old) != 1) {
             std.debug.panic("SDL Vulkan patch: the pinned SDL_gpu_vulkan.c changed; this text must occur exactly once:\n{s}", .{edit.old});

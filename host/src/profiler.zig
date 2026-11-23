@@ -401,8 +401,8 @@ pub const Profiler = struct {
                     try w.print(":{d:.3}", .{ms(s.ns)});
                 }
                 try w.writeByte('}');
-                if (f.scopes_foreign != 0) try w.print(",\"scopes_foreign\":{d}", .{f.scopes_foreign});
             }
+            if (f.scopes_foreign != 0) try w.print(",\"scopes_foreign\":{d}", .{f.scopes_foreign});
             try w.writeByte('}');
         }
         try w.writeAll("],\"summary\":{");
@@ -629,4 +629,23 @@ test "scopes ended on another thread are dropped and counted, and names are JSON
     try global.writeJson(&w, 1);
     try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "\"quote\\\"and\\\\slash\":") != null);
     try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "\"scopes_foreign\":40") != null);
+}
+
+test "foreign scopes are reported even when the frame has no scope of its own" {
+    if (!enabled) return error.SkipZigTest;
+    global = .{};
+    defer global = .{};
+    global.beginFrame();
+    const Worker = struct {
+        fn run() void {
+            scope("w").end();
+        }
+    };
+    const thread = try std.Thread.spawn(.{}, Worker.run, .{});
+    thread.join();
+    global.endFrame();
+    var buf: [4096]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try global.writeJson(&w, 1);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "\"scopes_foreign\":1") != null);
 }

@@ -927,7 +927,7 @@ solid white texture until then, and for good when its creation failed). A token 
 it: Debug builds assert on one passed to another drawer, release builds do not check (a caller bug). A pack texture
 loaded inside a frame is such a token too (see [assets.md](assets.md)).
 
-**The pool is unbounded.** Tokens are addresses of entries in fixed-size blocks (256 each) that the drawer allocates as
+**The pool is unbounded.** Tokens are addresses of entries in fixed-size blocks (128 each) that the drawer allocates as
 needed and never moves or frees until `deinit`, so a token's address is stable for its lifetime and nothing caps the
 number of live deferred textures (a game that loads three hundred textures in one frame gets three hundred). Chosen over
 generation tokens because a handle must stay a pointer-sized `*SDL_GPUTexture`-typed value in every existing signature.
@@ -937,7 +937,10 @@ block-aligned start).
 
 **Failures.** A creation that fails at the boundary (out of GPU memory, an unsupported format) does not fail the
 `present`: the texture is marked failed, counted in `Counters.failures`, logged with SDL's error, and draws as the solid
-white texture. `drawer.textureFailed(texture)` reports it. Only a lost device fails the frame (below).
+white texture. `drawer.textureFailed(texture)` reports it. A burst whose staging buffer cannot be created (or is
+over 4 GiB) fails the same way: the textures of that burst are marked failed, so `present` recovers on the next frame
+instead of failing every frame. Only a lost device fails the frame (below). A frame uploads its deferred textures
+before its external layers prepare, so a compute step may sample one.
 
 Counters and the assertion: `gpu.gpu_counters` (`device.Counters`) counts command buffers acquired, submits, textures
 created (and their bytes), `failures` and `violations`, the GPU creates and submits attempted inside the compose window
@@ -966,12 +969,17 @@ cannot leave the frame half accounted.
 
 `host/third_party/sdl-vulkan/patch.zig` patches SDL's Vulkan backend at build time (desktop in `build.zig`, Android in
 `sdl_android.zig`) so `SDL_CreateGPUTexture` no longer acquires and submits a command buffer: the initial layout
-transition is queued and recorded into the next command buffer that touches the texture, or the next one acquired.
-The edit works on exact text of the pinned source and **panics the build if the text moved** (a different SDL needs a new
-edit). `GK_GetVulkanQueueSubmits()` counts SDL's queue submits; `tests/drawer.zig` shows 24 creates of mixed kinds cost zero
-submits and the first use costs one. Reason, behaviour and limits (command buffers must be submitted in acquisition
-order; Vulkan only; untested on Mali) are in `host/third_party/sdl-vulkan/README.md`. The patch is defence in depth next
-to the compose-window rule, not a replacement for it: a texture created mid-frame is still a wasted allocation spike.
+transition is queued, and `VULKAN_Submit` records every queued transition into a small preamble command buffer that goes
+into the same `vkQueueSubmit`, ahead of the submitted buffer. Queue order then initialises a texture before any buffer
+that uses it, whichever thread created or used it and in whichever order buffers were acquired; a cancelled buffer takes
+nothing. The preamble ends a command buffer at submit time, never mid-frame. The edit works on exact text of the pinned
+source, is guarded by a hash of the whole file, and **panics the build if either changed** (a different SDL needs a new
+review). `GK_GetVulkanQueueSubmits()` counts SDL's queue submits and `GK_GetVulkanPendingInitialTransitions()` the
+textures still waiting; `tests/drawer.zig` shows 24 creates of mixed kinds cost zero submits, the first submit costs one,
+and creation after acquire, cancel and out-of-order submit all keep their data. Reason, behaviour and limits (a texture
+sampled by one buffer while another, not yet submitted buffer on another thread writes it first is not ordered; Vulkan
+only; untested on Mali) are in `host/third_party/sdl-vulkan/README.md`. The patch is defence in depth next to the
+compose-window rule, not a replacement for it: a texture created mid-frame is still a wasted allocation spike.
 
 ### Instanced sprite layers
 

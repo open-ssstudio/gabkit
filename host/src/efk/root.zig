@@ -90,7 +90,7 @@ pub const Options = struct {
     allocator: ?std.mem.Allocator = null,
     /// Enables drawing and effect textures. The drawer provides the device and the allocator for the renderer's own
     /// state. It must not move and must outlive the manager and every effect loaded from it (their textures are
-    /// GPU resources). Effects are released with `Effect.release` before the drawer goes away.
+    /// GPU resources). Effects are released with `Effect.release` before the drawer goes away, before or after the manager.
     drawer: ?*host.gpu.Drawer = null,
     /// Run GPU particle nodes. They need compute shaders with 256 threads per workgroup; a device that cannot (see
     /// `Manager.gpuParticlesSupported`) skips those nodes, and setting this to false does the same.
@@ -110,6 +110,9 @@ pub const LoadOptions = struct {
 
 pub const Effect = struct {
     ptr: *c.gk_efk_effect,
+    /// The renderer state the effect's textures were loaded through (null without `Options.drawer`); it outlives the
+    /// manager until the last such effect is released.
+    state: ?*render.State = null,
 
     /// What this effect uses that is not drawn, found when it loaded (or last reloaded). Distortion, custom materials,
     /// GPU particles and soft particles are skipped or approximated at draw time; this tells you before you play it.
@@ -129,9 +132,12 @@ pub const Effect = struct {
         return std.mem.span(c.gk_efk_effect_name(self.ptr));
     }
 
-    /// Valid before or after `Manager.deinit`; an unreleased effect keeps the allocator in force.
+    /// Valid before or after `Manager.deinit`; an unreleased effect keeps the allocator in force, and with a drawer the
+    /// renderer state (which Effekseer's texture hooks use) until the last effect is released. The drawer itself must
+    /// outlive that last release.
     pub fn release(self: Effect) void {
         c.gk_efk_effect_release(self.ptr);
+        if (self.state) |s| s.releaseEffect();
         dropAllocatorRef();
     }
 };
@@ -236,11 +242,11 @@ pub const Manager = struct {
         return .{ .ptr = ptr, .state = state };
     }
 
-    /// Without `Options.drawer`, effects loaded from this manager may be released before or after it. With one, release
-    /// them first.
+    /// Effects loaded from this manager may be released before or after it. With `Options.drawer` the renderer state
+    /// lives on until the last of them is released, so the drawer must outlive that release.
     pub fn deinit(self: Manager) void {
         c.gk_efk_manager_destroy(self.ptr);
-        if (self.state) |s| s.destroy();
+        if (self.state) |s| s.managerGone();
         dropAllocatorRef();
     }
 
@@ -259,7 +265,8 @@ pub const Manager = struct {
         );
         try check(status);
         allocator_refs += 1;
-        const effect: Effect = .{ .ptr = out.? };
+        const effect: Effect = .{ .ptr = out.?, .state = self.state };
+        if (self.state) |s| s.effects += 1;
         if (options.magnification != 1 and effect.version() < 8)
             sdl.SDL_Log("Effekseer: effect '%s' is format version %d, where the load magnification only scales some parameters; use Manager.setScale or re-export it", @as([*:0]const u8, c.gk_efk_effect_name(effect.ptr)), effect.version());
         if (builtin.mode == .debug and effect.unsupported().any())
@@ -458,6 +465,9 @@ pub const Manager = struct {
 
     fn externalFinish(owner: *anyopaque, submitted: bool) void {
         const state: *render.State = @ptrCast(@alignCast(owner));
+        // A reservation `compute` did not consume (the frame failed before it) names data of effects that may be
+        // released before the next frame: drop it. Its steps are lost, like any recorded step whose submit fails.
+        state.reserved = null;
         if (submitted) state.fresh.clearRetainingCapacity() else state.discardUploads();
     }
 

@@ -2753,21 +2753,78 @@ test "the profiler reports a frame's draws, uploads, command buffers and texture
 
 var p_red: gpu.Texture = undefined;
 
-/// Queue submits SDL's Vulkan backend has made (the gabkit patch counts them, `host/third_party/sdl-vulkan/patch.zig`).
+/// Queue submits SDL's Vulkan backend has made, and textures whose first layout transition is not recorded yet (the gabkit
+/// patch counts them, `host/third_party/sdl-vulkan/patch.zig`). Lavapipe does not enforce image layouts and there is no
+/// validation layer here, so the tests assert where the transition is recorded (the pending count) and that data
+/// survives, not a Vulkan validation result.
 extern fn GK_GetVulkanQueueSubmits() c_int;
+extern fn GK_GetVulkanPendingInitialTransitions() c_int;
 
-test "SDL Vulkan patch: textures are created without a submit and their data survives the deferred transition" {
+/// A texture round trip in one copy pass of `cmd`: upload `pixels` (8 x 8 RGBA), download them again.
+const RoundTrip = struct {
+    device: gpu.Device,
+    pixels: [8 * 8 * 4]u8 = undefined,
+    up: *sdl.SDL_GPUTransferBuffer = undefined,
+    down: *sdl.SDL_GPUTransferBuffer = undefined,
+
+    fn init(device: gpu.Device, seed: u8) !RoundTrip {
+        var r: RoundTrip = .{ .device = device };
+        for (&r.pixels, 0..) |*b, i| b.* = @truncate(i *% 7 +% seed);
+        r.up = try device.transfer(sdl.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, r.pixels.len);
+        errdefer sdl.SDL_ReleaseGPUTransferBuffer(device.handle, r.up);
+        r.down = try device.transfer(sdl.SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, r.pixels.len);
+        const mapped: [*]u8 = @ptrCast(sdl.SDL_MapGPUTransferBuffer(device.handle, r.up, false) orelse return error.TransferMap);
+        @memcpy(mapped[0..r.pixels.len], &r.pixels);
+        sdl.SDL_UnmapGPUTransferBuffer(device.handle, r.up);
+        return r;
+    }
+
+    fn record(r: *const RoundTrip, cmd: *sdl.SDL_GPUCommandBuffer, texture: *sdl.SDL_GPUTexture) !void {
+        const copy = sdl.SDL_BeginGPUCopyPass(cmd) orelse return error.CopyPass;
+        const region: sdl.SDL_GPUTextureRegion = .{ .texture = texture, .w = 8, .h = 8, .d = 1 };
+        sdl.SDL_UploadToGPUTexture(copy, &.{ .transfer_buffer = r.up, .pixels_per_row = 8, .rows_per_layer = 8 }, &region, false);
+        sdl.SDL_DownloadFromGPUTexture(copy, &region, &.{ .transfer_buffer = r.down, .pixels_per_row = 8, .rows_per_layer = 8 });
+        sdl.SDL_EndGPUCopyPass(copy);
+    }
+
+    /// Submits `cmd`, waits, and checks the downloaded pixels.
+    fn finish(r: *const RoundTrip, cmd: *sdl.SDL_GPUCommandBuffer) !void {
+        const fence = r.device.submitFenced(cmd) orelse return error.GpuSubmit;
+        defer sdl.SDL_ReleaseGPUFence(r.device.handle, fence);
+        try std.testing.expect(r.device.waitFence(fence));
+        const got: [*]const u8 = @ptrCast(sdl.SDL_MapGPUTransferBuffer(r.device.handle, r.down, false) orelse return error.TransferMap);
+        defer sdl.SDL_UnmapGPUTransferBuffer(r.device.handle, r.down);
+        try std.testing.expectEqualSlices(u8, &r.pixels, got[0..r.pixels.len]);
+    }
+
+    fn deinit(r: *const RoundTrip) void {
+        sdl.SDL_ReleaseGPUTransferBuffer(r.device.handle, r.up);
+        sdl.SDL_ReleaseGPUTransferBuffer(r.device.handle, r.down);
+    }
+};
+
+fn patchDevice() !gpu.Device {
     sdl.SDL_SetMainReady();
     try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen", sdl.SDL_HINT_OVERRIDE));
     try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
-    defer sdl.SDL_Quit();
+    errdefer sdl.SDL_Quit();
     var device = gpu.Device.init() catch return error.SkipZigTest;
+    if (device.metal) {
+        device.deinit();
+        return error.SkipZigTest;
+    }
+    return device;
+}
+
+test "SDL Vulkan patch: textures are created without a submit and their data survives the deferred transition" {
+    var device = try patchDevice();
+    defer sdl.SDL_Quit();
     defer device.deinit();
-    if (device.metal) return error.SkipZigTest;
     const sampler = sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER;
 
-    // Creating any number of textures of every kind the host makes submits nothing.
+    // Creating any number of textures of every kind the host makes submits nothing; each waits for a first transition.
     const base = GK_GetVulkanQueueSubmits();
+    const pending = GK_GetVulkanPendingInitialTransitions();
     var made: [24]*sdl.SDL_GPUTexture = undefined;
     for (&made, 0..) |*texture, i| switch (i % 4) {
         0 => texture.* = try device.image(8, 8, 1, devmod.rgba, sampler, false),
@@ -2776,42 +2833,81 @@ test "SDL Vulkan patch: textures are created without a submit and their data sur
         else => texture.* = try device.image(4, 4, 1, sdl.SDL_GPU_TEXTUREFORMAT_D16_UNORM, sdl.SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET, false),
     };
     try std.testing.expectEqual(base, GK_GetVulkanQueueSubmits());
+    try std.testing.expectEqual(pending + 24, GK_GetVulkanPendingInitialTransitions());
 
     // Textures released before anything touched them leave the pending list quietly.
     for (0..8) |_| sdl.SDL_ReleaseGPUTexture(device.handle, try device.image(8, 8, 1, devmod.rgba, sampler, false));
     try std.testing.expectEqual(base, GK_GetVulkanQueueSubmits());
 
-    // First use through the barrier path (an upload) records the transition in that command buffer: one submit in all,
-    // and the pixels read back intact.
-    const first = made[0];
-    var pixels: [8 * 8 * 4]u8 = undefined;
-    for (&pixels, 0..) |*b, i| b.* = @truncate(i *% 7 +% 3);
-    const up = try device.transfer(sdl.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, pixels.len);
-    defer sdl.SDL_ReleaseGPUTransferBuffer(device.handle, up);
-    const down = try device.transfer(sdl.SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, pixels.len);
-    defer sdl.SDL_ReleaseGPUTransferBuffer(device.handle, down);
-    const mapped: [*]u8 = @ptrCast(sdl.SDL_MapGPUTransferBuffer(device.handle, up, false) orelse return error.TransferMap);
-    @memcpy(mapped[0..pixels.len], &pixels);
-    sdl.SDL_UnmapGPUTransferBuffer(device.handle, up);
+    // The first submit takes every pending texture into a preamble in the same vkQueueSubmit: one submit in all, not 24,
+    // and the pixels uploaded and read back in that buffer are intact.
+    const trip = try RoundTrip.init(device, 3);
+    defer trip.deinit();
     const cmd = try device.command();
-    const copy = sdl.SDL_BeginGPUCopyPass(cmd) orelse return error.CopyPass;
-    const region: sdl.SDL_GPUTextureRegion = .{ .texture = first, .w = 8, .h = 8, .d = 1 };
-    sdl.SDL_UploadToGPUTexture(copy, &.{ .transfer_buffer = up, .pixels_per_row = 8, .rows_per_layer = 8 }, &region, false);
-    sdl.SDL_DownloadFromGPUTexture(copy, &region, &.{ .transfer_buffer = down, .pixels_per_row = 8, .rows_per_layer = 8 });
-    sdl.SDL_EndGPUCopyPass(copy);
-    const fence = device.submitFenced(cmd) orelse return error.GpuSubmit;
+    try trip.record(cmd, made[0]);
+    try trip.finish(cmd);
+    try std.testing.expectEqual(base + 1, GK_GetVulkanQueueSubmits());
+    try std.testing.expectEqual(pending, GK_GetVulkanPendingInitialTransitions());
+    for (made) |texture| sdl.SDL_ReleaseGPUTexture(device.handle, texture);
+}
+
+test "SDL Vulkan patch: a texture created after the buffer was acquired is initialised before that buffer runs" {
+    var device = try patchDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    const pending = GK_GetVulkanPendingInitialTransitions();
+    const cmd = try device.command();
+    // Created while the buffer records, then uploaded and downloaded in it: the transition has to run before the copy.
+    const texture = try device.image(8, 8, 1, devmod.rgba, sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER, false);
+    defer sdl.SDL_ReleaseGPUTexture(device.handle, texture);
+    try std.testing.expectEqual(pending + 1, GK_GetVulkanPendingInitialTransitions());
+    const trip = try RoundTrip.init(device, 11);
+    defer trip.deinit();
+    try trip.record(cmd, texture);
+    try trip.finish(cmd);
+    try std.testing.expectEqual(pending, GK_GetVulkanPendingInitialTransitions());
+}
+
+test "SDL Vulkan patch: a cancelled command buffer takes no pending transition with it" {
+    var device = try patchDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    const pending = GK_GetVulkanPendingInitialTransitions();
+    const texture = try device.image(8, 8, 1, devmod.rgba, sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER, false);
+    defer sdl.SDL_ReleaseGPUTexture(device.handle, texture);
+    // The frame path acquires a buffer after creating textures and cancels it when there is no swapchain texture.
+    const cancelled = try device.command();
+    _ = sdl.SDL_CancelGPUCommandBuffer(cancelled);
+    try std.testing.expectEqual(pending + 1, GK_GetVulkanPendingInitialTransitions());
+    const trip = try RoundTrip.init(device, 29);
+    defer trip.deinit();
+    const cmd = try device.command();
+    try trip.record(cmd, texture);
+    try trip.finish(cmd);
+    try std.testing.expectEqual(pending, GK_GetVulkanPendingInitialTransitions());
+}
+
+test "SDL Vulkan patch: submit order, not acquisition order, decides who initialises a texture" {
+    var device = try patchDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    const pending = GK_GetVulkanPendingInitialTransitions();
+    const texture = try device.image(8, 8, 1, devmod.rgba, sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER, false);
+    defer sdl.SDL_ReleaseGPUTexture(device.handle, texture);
+    // A worker's upload buffer is acquired after the game's frame buffer but submitted before it (and the other way
+    // round): either way the first submit initialises the texture ahead of itself, so no later buffer's transition can
+    // discard the upload.
+    const frame = try device.command();
+    const upload = try device.command();
+    const trip = try RoundTrip.init(device, 47);
+    defer trip.deinit();
+    try trip.record(upload, texture);
+    try trip.finish(upload);
+    try std.testing.expectEqual(pending, GK_GetVulkanPendingInitialTransitions());
+    const fence = device.submitFenced(frame) orelse return error.GpuSubmit;
     defer sdl.SDL_ReleaseGPUFence(device.handle, fence);
     try std.testing.expect(device.waitFence(fence));
-    try std.testing.expectEqual(base + 1, GK_GetVulkanQueueSubmits());
-    const got: [*]const u8 = @ptrCast(sdl.SDL_MapGPUTransferBuffer(device.handle, down, false) orelse return error.TransferMap);
-    try std.testing.expectEqualSlices(u8, &pixels, got[0..pixels.len]);
-    sdl.SDL_UnmapGPUTransferBuffer(device.handle, down);
-
-    // Every other pending texture is drained into the next acquired command buffer: one more submit, not 23.
-    const drain = try device.command();
-    try std.testing.expect(device.submit(drain));
-    try std.testing.expectEqual(base + 2, GK_GetVulkanQueueSubmits());
-    for (made) |texture| sdl.SDL_ReleaseGPUTexture(device.handle, texture);
+    try std.testing.expectEqual(pending, GK_GetVulkanPendingInitialTransitions());
 }
 
 test "deferred uploads start 16-byte aligned, and a texture that cannot be created draws as a solid without failing the frame" {
@@ -2859,4 +2955,44 @@ test "deferred uploads start 16-byte aligned, and a texture that cannot be creat
     drawer.releaseTexture(odd3);
     drawer.releaseTexture(odd5);
     if (astc_texture) |texture| drawer.releaseTexture(texture);
+}
+
+test "a deferred burst that cannot be staged marks its textures failed instead of failing every frame" {
+    sdl.SDL_SetMainReady();
+    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen", sdl.SDL_HINT_OVERRIDE));
+    try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
+    defer sdl.SDL_Quit();
+    var device = gpu.Device.init() catch return error.SkipZigTest;
+    defer device.deinit();
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 64 });
+    defer drawer.deinit();
+    var target = try gpu.Offscreen.init(device, 64, 64);
+    defer target.deinit();
+    // Warm frames (one per frame slot): the drawer's own buffers exist, so the next transfer buffer is the lazy staging one.
+    for (0..4) |_| _ = try drawer.render(target, .{ .layers = &.{} });
+
+    gpu.Guard.compose_open = true;
+    defer gpu.Guard.compose_open = false;
+    gpu.Health.quiet = true;
+    defer gpu.Health.quiet = false;
+    var pixels: [4 * 4 * 4]u8 = @splat(0x40);
+    const burst = [_]gpu.Texture{
+        try drawer.loadRgba(&pixels, 4, 4, 16),
+        try drawer.loadRgba(&pixels, 4, 4, 16),
+    };
+    const resident = drawer.residentBytes();
+    gpu.Health.inject_transfer_failures = 1;
+    _ = try drawer.render(target, .{ .layers = &.{} });
+    for (burst) |texture| {
+        try std.testing.expect(drawer.textureFailed(texture));
+        try std.testing.expect(drawer.resolve(texture.handle) == drawer.solid.?.handle);
+    }
+    try std.testing.expectEqual(resident, drawer.residentBytes()); // the burst's created textures were released again
+    // The drawer is not stuck: later frames and later textures work.
+    const later = try drawer.loadRgba(&pixels, 4, 4, 16);
+    _ = try drawer.render(target, .{ .layers = &.{} });
+    try std.testing.expect(!drawer.textureFailed(later));
+    _ = try drawer.render(target, .{ .layers = &.{} });
+    for (burst) |texture| drawer.releaseTexture(texture);
+    drawer.releaseTexture(later);
 }
