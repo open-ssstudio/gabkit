@@ -1,0 +1,22 @@
+.{
+    .kind = .screen,
+    .name = "Hot",
+    .canvas = .{ 360, 640 },
+    .root = .{
+        .name = "Root",
+        .children = .{
+            .{
+                .name = "Title",
+                .offset = .{ 20, 20 },
+                .size = .{ .w = 320, .h = 40 },
+                .text = .{ .style = "ui", .str = "title" },
+            },
+            .{
+                .name = "Speed",
+                .offset = .{ 20, 70 },
+                .size = .{ .w = 320, .h = 40 },
+                .text = .{ .style = "ui", .str = "speed" },
+            },
+        },
+    },
+}

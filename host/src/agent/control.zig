@@ -555,7 +555,8 @@ pub const Control = struct {
             .profile => c.profile(r),
             .commands => c.commands(a),
             .get => c.get(a, r),
-            .push => c.push(a, r),
+            // Compiled out with asset hot reload: a release build answers as if the command did not exist.
+            .push => if (comptime @import("host_options").asset_hot_reload) c.push(a, r) else c.fail("unknown command \"push\"", .{}),
             .record => c.record(a, r),
             .run => c.runScript(a, r),
             // Nothing is running when a request is read.

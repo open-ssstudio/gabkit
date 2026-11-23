@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "styles": {
+    "info": { "color": "#40800c" },
+    "tooltip": { "color": "#9ce357", "bold": true },
+    "big": { "size": "130%", "italic": false },
+    "glow": { "color": "#40800c80", "size": "1.2em" }
+  }
+}

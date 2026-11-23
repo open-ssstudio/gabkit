@@ -22,6 +22,7 @@ const usage =
     \\  step N | speed X | record start PATH | record stop | run FLOW.zon
     \\  shot [FILE]         saves the PNG to FILE (here); --remote PATH has the game write it instead
     \\  raw '{JSON}'        wait-ready [--timeout SECONDS]
+    \\  push PACK [--name FILE]   uploads a baked asset pack in chunks; the game (built with -Dasset-hot-reload) reloads what changed
     \\
     \\The game's discovery file is DIR/gk-ctl/*.zon; DIR is the game's --gk-out (default: artifacts).
     \\
@@ -74,6 +75,8 @@ fn run(arena: std.mem.Allocator, io: Io, argv: []const []const u8) !u8 {
         if (args.len == 2 and std.mem.eql(u8, args[0], "--timeout")) wait_s = std.fmt.parseInt(u32, args[1], 10) catch return error.Usage else if (args.len != 0) return error.Usage;
         return waitReady(arena, io, dir, game, pid, port, token, wait_s);
     }
+
+    if (std.mem.eql(u8, name, "push")) return pushCommand(arena, io, dir, game, pid, port, token, timeout_s, args);
 
     var req: std.Io.Writer.Allocating = .init(arena);
     var save_to: ?[]const u8 = null;
@@ -371,6 +374,76 @@ fn buildRequest(arena: std.mem.Allocator, io: Io, name: []const u8, argv: []cons
         return error.Usage;
     } else if (argv.len != 0) return error.Usage;
     try w.writeByte('}');
+}
+
+// push
+
+/// Raw bytes per `push` chunk; the game accepts at most 32 KiB, and the base64 text must fit one request line.
+const push_chunk = 32 * 1024;
+
+fn pushCommand(arena: std.mem.Allocator, io: Io, dir: []const u8, game: ?[]const u8, pid: ?u32, port: ?u16, token: ?[]const u8, timeout_s: u32, argv: []const []const u8) !u8 {
+    var a = try Args.init(arena, argv);
+    const as = try a.option("--name");
+    const r = a.rest();
+    if (r.len != 1) return error.Usage;
+    const bytes = Io.Dir.cwd().readFileAlloc(io, r[0], arena, .limited(256 * 1024 * 1024)) catch |failure| {
+        std.debug.print("gk-ctl: cannot read {s}: {s}\n", .{ r[0], @errorName(failure) });
+        return error.Usage;
+    };
+    const file_name = as orelse std.fs.path.basename(r[0]);
+    if (port != null and token != null) {
+        const target: Target = .{ .addr = .{ .ip4 = .loopback(port.?) }, .token = token.? };
+        return pushTo(arena, io, target, file_name, bytes, timeout_s) catch |failure| return connectionFailed(failure);
+    }
+    for (try candidates(arena, io, dir, game, pid)) |target| {
+        return pushTo(arena, io, target, file_name, bytes, timeout_s) catch |failure| switch (failure) {
+            error.AuthFailed, error.ConnectionRefused, error.Timeout, error.HostUnreachable, error.NetworkUnreachable, error.ConnectionResetByPeer, error.EndOfStream => continue,
+            else => return connectionFailed(failure),
+        };
+    }
+    std.debug.print("gk-ctl: no running game found in {s}/gk-ctl (start it with --gk-listen; --dir is its --gk-out)\n", .{dir});
+    return 3;
+}
+
+/// Uploads `bytes` as asset pack `name` over one connection: `begin`, in-order `chunk`s, `end` with the content hash. The
+/// last reply (the game's verdict, which says the pack is queued for its next frame) is printed.
+fn pushTo(arena: std.mem.Allocator, io: Io, target: Target, name: []const u8, bytes: []const u8, timeout_s: u32) !u8 {
+    const stream = try target.addr.connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+    setTimeouts(stream, timeout_s);
+    var wbuf: [4096]u8 = undefined;
+    var writer = stream.writer(io, &wbuf);
+    const rbuf = try arena.alloc(u8, 64 * 1024);
+    var reader = stream.reader(io, rbuf);
+    const w = &writer.interface;
+
+    try w.print("{{\"id\":1,\"token\":\"{s}\",\"cmd\":\"push\",\"action\":\"begin\",\"name\":", .{target.token});
+    try jsonString(w, name);
+    try w.print(",\"size\":{d}}}\n", .{bytes.len});
+    try w.flush();
+    var got = try readReply(arena, &reader, timeout_s);
+    var parsed = got.reply orelse return badReply();
+    if (!parsed.ok) return finish(io, got.line, parsed, null, arena);
+
+    const encoder = std.base64.standard.Encoder;
+    var offset: usize = 0;
+    var id: u32 = 2;
+    while (offset < bytes.len) : (id += 1) {
+        const piece = bytes[offset..@min(offset + push_chunk, bytes.len)];
+        const text = try arena.alloc(u8, encoder.calcSize(piece.len));
+        _ = encoder.encode(text, piece);
+        try w.print("{{\"id\":{d},\"cmd\":\"push\",\"action\":\"chunk\",\"offset\":{d},\"data\":\"{s}\"}}\n", .{ id, offset, text });
+        try w.flush();
+        got = try readReply(arena, &reader, timeout_s);
+        parsed = got.reply orelse return badReply();
+        if (!parsed.ok) return finish(io, got.line, parsed, null, arena);
+        offset += piece.len;
+    }
+    try w.print("{{\"id\":{d},\"cmd\":\"push\",\"action\":\"end\",\"hash\":\"{x:0>16}\"}}\n", .{ id, std.hash.XxHash3.hash(0, bytes) });
+    try w.flush();
+    got = try readReply(arena, &reader, timeout_s);
+    parsed = got.reply orelse return badReply();
+    return finish(io, got.line, parsed, null, arena);
 }
 
 /// An `expect` that names none of the node conditions is a budget.

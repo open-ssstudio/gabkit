@@ -505,6 +505,47 @@ pub fn build(b: *std.Build) void {
         fx_bench_step.dependOn(&b.addFail("Effekseer is disabled; run zig build fx-bench -Deffekseer=true").step);
     }
     const debug_gabkit = b.dependency("gabkit", .{ .target = target, .optimize = .debug });
+    // Asset hot reload: the example keeps a texture, a sprite sheet, a clip, music, a config value and a loc string
+    // current from one baked pack (tests/hot_reload.zig edits the sources and pushes packs).
+    if (asset_hot_reload orelse true) {
+        const hot_exe = executable(b, debug, "host-hot-reload-example", "example/hot_reload.zig");
+        hot_exe.root_module.addImport("gk_anim", debug_gabkit.module("gk_anim"));
+        hot_exe.root_module.addImport("gk_loc", debug_gabkit.module("gk_loc"));
+        hot_exe.root_module.addImport("gk_assets", debug.host.import_table.get("gk_assets").?);
+        b.installArtifact(hot_exe);
+        const baker = debug_gabkit.namedLazyPath("gk-asset-bake");
+        const hot_run = b.addRunArtifact(hot_exe);
+        hot_run.addArgs(&.{ "example/hot/assets", "artifacts/hot-out" });
+        hot_run.addFileArg(baker);
+        hot_run.addArg("example/hot/ui");
+        hot_run.addPassthruArgs();
+        hot_run.setCwd(b.path("."));
+        hot_run.has_side_effects = true;
+        b.step("hot-reload-example", "Run the asset hot reload example: edit example/hot/assets and watch it follow").dependOn(&hot_run.step);
+
+        const hot_runner = b.addExecutable(.{
+            .name = "hot-reload-test",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("tests/hot_reload.zig"),
+                .target = debug.host.resolved_target.?,
+                .optimize = .debug,
+                .imports = &.{.{ .name = "wire", .module = b.createModule(.{ .root_source_file = b.path("src/agent/wire.zig"), .target = target, .optimize = .debug }) }},
+            }),
+        });
+        const hot_tests = b.addRunArtifact(hot_runner);
+        hot_tests.addArtifactArg(hot_exe);
+        hot_tests.addArtifactArg(gk_ctl);
+        hot_tests.addFileArg(baker);
+        hot_tests.addArgs(&.{ ".", "artifacts/hot-reload-test" });
+        hot_tests.setCwd(b.path("."));
+        hot_tests.has_side_effects = true;
+        hot_tests.stdio = .inherit;
+        b.step("test-hot-reload", "Run the hot reload example headless, edit each kind of asset, push a pack, check the game followed").dependOn(&hot_tests.step);
+        test_step.dependOn(&hot_tests.step);
+    } else {
+        b.step("test-hot-reload", "Needs -Dasset-hot-reload=true").dependOn(&b.addFail("asset hot reload is disabled; run zig build test-hot-reload -Dasset-hot-reload=true").step);
+    }
+
     for ([_][]const u8{ "hit_spark", "coin_burst", "dust_puff", "heal_glow", "level_up", "stress" }) |name| {
         const fx_check = b.addRunArtifact(addFxPreview(b, debug, debug_gabkit, fx_set));
         fx_check.addArgs(&.{ b.fmt("host/tools/fx/{s}.zon", .{name}), "--check" });
