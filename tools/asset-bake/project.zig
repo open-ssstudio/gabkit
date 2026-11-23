@@ -488,6 +488,10 @@ test "folder assets list what their bakers read, and path settings stay inside" 
     try d.writeFile(io, .{ .sub_path = "u.ui/notes.txt", .data = "x" });
     // ui-bake may open any file below the folder (a texture a document names), so every file is an input.
     try d.writeFile(io, .{ .sub_path = "u.ui/deep/btn.png", .data = "x" });
+    // Dot files and dot folders (editor swap files, .DS_Store, .git) are not inputs of a UI bundle.
+    try d.writeFile(io, .{ .sub_path = "u.ui/.A.ui.zon.swp", .data = "x" });
+    try d.createDirPath(io, "u.ui/.git");
+    try d.writeFile(io, .{ .sub_path = "u.ui/.git/HEAD", .data = "x" });
     try d.writeFile(io, .{ .sub_path = "u.ui.import.zon", .data = ".{ .palette = \"../palette.json\" }" });
     try d.writeFile(io, .{ .sub_path = "palette.json", .data = "{}" });
     try d.writeFile(io, .{ .sub_path = "skip.psd", .data = "x" });
