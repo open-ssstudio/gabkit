@@ -2512,3 +2512,31 @@ test "particle layer allocates nothing per warm frame and leaves sprite residenc
     try std.testing.expectEqual(allocated, counter.allocated_bytes);
     try std.testing.expectEqual(sdl_calls, Memory.calls.load(.monotonic));
 }
+
+test "headless drawer batches a cached UI layer and world sprites without a GPU" {
+    var counter = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var drawer = try gpu.Drawer.initHeadless(counter.allocator(), .{ .max_quads = 16 });
+    defer drawer.deinit();
+    const a = drawer.headlessTexture(8, 8);
+    const b = drawer.headlessTexture(8, 8);
+    const white: ui.draw.Color = .{ .r = 255, .g = 255, .b = 255, .a = 255 };
+    const rect: ui.draw.Rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 };
+    const commands = [_]ui.draw.Command{
+        .{ .quad = .{ .texture = 0, .src = rect, .dst = rect, .tint = white } },
+        .{ .nine_slice = .{ .texture = 1, .src = rect, .dst = .{ .x = 0, .y = 0, .w = 40, .h = 40 }, .border = 2, .dst_border = 4, .tint = white } },
+    };
+    const textures = [_]?gpu.Texture{ a, b };
+    const world = [_]gpu.World{.{ .sprite = .{ .texture = a, .src = rect, .dst = rect, .tint = white } }};
+    const layers = [_]gpu.Layer{
+        .{ .ui = .{ .commands = &commands, .textures = &textures, .revision = 1 } },
+        .{ .world = &world },
+    };
+    var first: gpu.Drawer.CpuStats = undefined;
+    for (0..3) |_| first = try drawer.prepareHeadless(64, 64, .{ .layers = &layers });
+    try std.testing.expectEqual(@as(usize, 1 + 9 + 1), first.quads);
+    try std.testing.expectEqual(first.quads * 4, first.vertices);
+    try std.testing.expectEqual(@as(usize, 3), first.draws);
+    const warm = counter.allocated_bytes;
+    for (0..3) |_| _ = try drawer.prepareHeadless(64, 64, .{ .layers = &layers });
+    try std.testing.expectEqual(warm, counter.allocated_bytes);
+}
