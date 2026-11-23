@@ -60,7 +60,17 @@ pub fn build(gpa: Allocator, diag: *zon.Diagnostics, io: Io, project: Io.Dir, in
 }
 
 pub fn buildWithRichNames(gpa: Allocator, diag: *zon.Diagnostics, io: Io, project: Io.Dir, inputs: []const Input, palette: Palette, names: RichNames) !uib.Model {
+    return buildWithReads(gpa, diag, io, project, inputs, palette, names, null);
+}
+
+/// Paths (relative to the project directory, as the baker opened them) of the font and texture files a bake read.
+pub const Reads = std.ArrayList([]const u8);
+
+/// Like `buildWithRichNames`; when `reads` is set, every font and texture file the bake opened is appended to it, so a
+/// build system can tell what else the result depends on.
+pub fn buildWithReads(gpa: Allocator, diag: *zon.Diagnostics, io: Io, project: Io.Dir, inputs: []const Input, palette: Palette, names: RichNames, reads: ?*Reads) !uib.Model {
     var b: Baker = .{
+        .reads = reads,
         .a = diag.arena,
         .diag = diag,
         .io = io,
@@ -241,6 +251,7 @@ const Baker = struct {
     textures: std.ArrayList(uib.Texture) = .empty,
     nodes: std.ArrayList(uib.Node) = .empty,
     locations: std.ArrayList(Location) = .empty,
+    reads: ?*Reads = null,
 
     fn checkStateDefaults(b: *Baker, gpa: Allocator, model: uib.Model, runtime_checks: []const bool) !void {
         var budget = @max(65_536, model.nodes.len *| 64);
@@ -509,6 +520,7 @@ const Baker = struct {
             return joined;
         };
         file.close(b.io);
+        if (b.reads) |list| try list.append(b.a, joined);
         return joined;
     }
 
@@ -522,6 +534,7 @@ const Baker = struct {
                 return joined;
             };
             defer file.close(b.io);
+            if (b.reads) |list| try list.append(b.a, joined);
             var header: [24]u8 = undefined;
             const len = file.readPositionalAll(b.io, &header, 0) catch |err| {
                 try b.problem(loc, field, "texture '{s}': {s}", .{ joined, @errorName(err) });

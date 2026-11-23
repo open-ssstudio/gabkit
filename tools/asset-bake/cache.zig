@@ -70,6 +70,9 @@ pub const Object = struct {
     entries: []const ObjEntry = &.{},
     gens: []const ObjGen = &.{},
     notes: []const u8 = "",
+    /// Absolute paths of files the bake read besides the asset's own inputs (a UI bundle's palette, textures...).
+    /// Not part of the stored object: the runner records them in `deps/` and folds their contents into the key.
+    deps: []const []const u8 = &.{},
 };
 
 const object_magic = "GKOB".*;
@@ -166,6 +169,47 @@ pub fn objectPath(a: Allocator, k: Key) Allocator.Error![]const u8 {
     return std.fmt.allocPrint(a, "objects/{s}.gkobj", .{keyHex(k)});
 }
 
+pub fn depsPath(a: Allocator, base: Key) Allocator.Error![]const u8 {
+    return std.fmt.allocPrint(a, "deps/{s}.txt", .{keyHex(base)});
+}
+
+/// The dependency record of an asset: its extra input files, sorted and without duplicates, one path per line.
+pub fn encodeDeps(a: Allocator, files: []const []const u8) Allocator.Error![]const u8 {
+    const list = try normalizeDeps(a, files);
+    var out: std.ArrayList(u8) = .empty;
+    for (list) |f| {
+        try out.appendSlice(a, f);
+        try out.append(a, '\n');
+    }
+    return out.items;
+}
+
+pub fn decodeDeps(a: Allocator, text: []const u8) Allocator.Error![]const []const u8 {
+    var lines: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |line| {
+        const t = std.mem.trim(u8, line, "\r");
+        if (t.len != 0) try lines.append(a, t);
+    }
+    return normalizeDeps(a, lines.items);
+}
+
+fn normalizeDeps(a: Allocator, files: []const []const u8) Allocator.Error![]const []const u8 {
+    const sorted = try a.dupe([]const u8, files);
+    std.mem.sort([]const u8, sorted, {}, struct {
+        fn less(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.less);
+    var n: usize = 0;
+    for (sorted) |f| {
+        if (n > 0 and std.mem.eql(u8, sorted[n - 1], f)) continue;
+        sorted[n] = f;
+        n += 1;
+    }
+    return sorted[0..n];
+}
+
 /// What the last complete run wrote. Text, one record per line, so it diffs and survives format drift: a state that
 /// does not parse is the same as no state.
 pub const State = struct {
@@ -257,4 +301,15 @@ test "hasher separates framed fields" {
     h2.framed("a");
     h2.framed("bc");
     try std.testing.expect(!std.meta.eql(h1.final(), h2.final()));
+}
+
+test "dependency records are sorted and deduplicated" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const text = try encodeDeps(a, &.{ "/b", "/a", "/b" });
+    try std.testing.expectEqualStrings("/a\n/b\n", text);
+    const back = try decodeDeps(a, "/b\n\n/a\r\n/a\n");
+    try std.testing.expectEqual(@as(usize, 2), back.len);
+    try std.testing.expectEqualStrings("/a", back[0]);
 }

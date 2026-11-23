@@ -7,7 +7,7 @@ const gk_assets = @import("gk_assets");
 const host_assets = @import("assets.zig");
 const drawer_mod = @import("gpu/drawer.zig");
 
-pub const Error = host_assets.Error || gk_assets.Error || gk_assets.texture.Error || std.mem.Allocator.Error || error{ NotFound, WrongKind };
+pub const Error = host_assets.Error || gk_assets.Error || gk_assets.texture.Error || std.mem.Allocator.Error || error{ NotFound, WrongKind, ShortRead };
 
 pub const Id = gk_assets.Id;
 
@@ -15,6 +15,11 @@ pub const Texture = struct {
     texture: drawer_mod.Texture,
     /// The filter the asset's import settings asked for.
     filter: drawer_mod.Filter,
+    /// The pixels were premultiplied at bake time (blend with premultiplied alpha).
+    premultiplied: bool,
+    /// Size from the bake; 0 when the baker did not know it (JPEG).
+    width: u16,
+    height: u16,
 };
 
 pub const Pack = struct {
@@ -28,7 +33,7 @@ pub const Pack = struct {
         const len = try host_assets.size(rel_path);
         const bytes = try allocator.alignedAlloc(u8, .fromByteUnits(gk_assets.alignment), len);
         errdefer allocator.free(bytes);
-        _ = try host_assets.readInto(rel_path, bytes);
+        if (try host_assets.readInto(rel_path, bytes) != len) return error.ShortRead;
         return .{ .allocator = allocator, .bytes = bytes, .view = try gk_assets.Pack.parse(bytes) };
     }
 
@@ -57,7 +62,13 @@ pub const Pack = struct {
             .png, .jpeg => try drawer.loadImage(parsed.image, options),
             .astc => try drawer.loadImageArray(&.{parsed.image}, options),
         };
-        return .{ .texture = texture, .filter = if (parsed.header.nearest) .point else .linear };
+        return .{
+            .texture = texture,
+            .filter = if (parsed.header.nearest) .point else .linear,
+            .premultiplied = parsed.header.premultiplied,
+            .width = parsed.header.width,
+            .height = parsed.header.height,
+        };
     }
 
     /// Fills `out` with the image pages of sprite set `set` (PNG, or ASTC pages when `astc`) and returns the used

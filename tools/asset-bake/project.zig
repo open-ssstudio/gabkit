@@ -230,8 +230,9 @@ const Scanner = struct {
             s.diags.err(path, "pack name '{s}' must be letters, digits, '_' or '-'", .{chosen_pack});
             return;
         }
+        if (!s.validPathSettings(path, sidecar_path, effective)) return;
         const chosen_name = if (common.name) |n| (if (n.len != 0) n else stem) else stem;
-        const files = if (sub) |d| try s.listFiles(d, path) else try s.a.dupe([]const u8, &.{path});
+        const files = if (sub) |d| try s.listFiles(d, path, kind) else try s.a.dupe([]const u8, &.{path});
         try s.found.append(s.a, .{
             .path = path,
             .kind = kind,
@@ -244,14 +245,51 @@ const Scanner = struct {
         });
     }
 
-    fn listFiles(s: *Scanner, dir: Io.Dir, rel: []const u8) ![]const []const u8 {
+    /// Settings that name files must stay where the bake can see them: sprite-bake reads only plain file names in the
+    /// folder; a UI bundle may name files elsewhere in the asset root (`../palette.json`), which its dependency list
+    /// then tracks, but never absolute paths.
+    fn validPathSettings(s: *Scanner, path: []const u8, sidecar_path: []const u8, effective: settings.Effective) bool {
+        var ok = true;
+        switch (effective) {
+            .sprite_set => |v| inline for (.{ "manifest", "descriptor", "image" }) |f| {
+                const value = @field(v, f);
+                if (value.len != 0 and !validSpriteFile(value)) {
+                    s.diags.err(sidecar_path, "`.{s}` = '{s}' must be a plain file name inside {s}", .{ f, value, path });
+                    ok = false;
+                }
+            },
+            .ui => |v| inline for (.{ "fonts", "palette", "rich_names" }) |f| {
+                const value = @field(v, f);
+                if (value.len != 0 and !validRelativePath(value)) {
+                    s.diags.err(sidecar_path, "`.{s}` = '{s}' must be a relative path (no leading '/', backslash or ':')", .{ f, value });
+                    ok = false;
+                }
+            },
+            else => {},
+        }
+        return ok;
+    }
+
+    /// The files a folder asset's baker reads, as paths from the asset root, sorted. Each baker's own rule decides:
+    /// sprite-bake and loc-bake read the folder's top-level files (dot files included), `ui-bake` every `*.ui.zon` below
+    /// the folder plus the default font map `fonts.zon`. Files outside the folder that a UI bundle references are found by
+    /// `ui-bake` itself (its dependency list), not here.
+    fn listFiles(s: *Scanner, dir: Io.Dir, rel: []const u8, kind: AssetKind) ![]const []const u8 {
         var out: std.ArrayList([]const u8) = .empty;
-        var walker = try dir.walk(s.a);
-        defer walker.deinit();
-        while (try walker.next(s.io)) |e| {
-            if (e.kind != .file and e.kind != .sym_link) continue;
-            if (hiddenPath(e.path) or std.mem.endsWith(u8, e.basename, sidecar_suffix)) continue;
-            try out.append(s.a, try s.join(rel, e.path));
+        if (kind == .ui) {
+            var walker = try dir.walk(s.a);
+            defer walker.deinit();
+            while (try walker.next(s.io)) |e| {
+                if (e.kind != .file and e.kind != .sym_link) continue;
+                if (std.mem.endsWith(u8, e.basename, ".ui.zon") or std.mem.eql(u8, e.path, "fonts.zon")) try s.listed(&out, rel, e.path);
+            }
+        } else {
+            var it = dir.iterate();
+            while (try it.next(s.io)) |e| {
+                if (e.kind != .file and e.kind != .sym_link) continue;
+                if (std.mem.endsWith(u8, e.name, sidecar_suffix)) continue;
+                try s.listed(&out, rel, e.name);
+            }
         }
         std.mem.sort([]const u8, out.items, {}, struct {
             fn less(_: void, x: []const u8, y: []const u8) bool {
@@ -260,16 +298,33 @@ const Scanner = struct {
         }.less);
         return out.items;
     }
+
+    fn listed(s: *Scanner, out: *std.ArrayList([]const u8), rel: []const u8, name: []const u8) !void {
+        const path = try s.join(rel, name);
+        if (std.mem.indexOfAny(u8, name, "\\\x00") != null or !std.unicode.utf8ValidateSlice(name)) {
+            s.diags.err(path, "file names must be UTF-8 without backslashes", .{});
+            return;
+        }
+        try out.append(s.a, path);
+    }
 };
 
-fn hiddenPath(path: []const u8) bool {
+/// What sprite-bake accepts as an input file name: no separators, `.`/`..`, `:` or NUL.
+pub fn validSpriteFile(name: []const u8) bool {
+    return name.len != 0 and !std.mem.eql(u8, name, ".") and !std.mem.eql(u8, name, "..") and
+        std.mem.findAny(u8, name, "/\\:\x00") == null;
+}
+
+/// A relative path (`..` segments allowed): not absolute, no backslash, drive colon or NUL, no empty segments.
+pub fn validRelativePath(path: []const u8) bool {
+    if (path.len == 0 or path[0] == '/' or std.mem.findAny(u8, path, "\\:\x00") != null) return false;
     var parts = std.mem.splitScalar(u8, path, '/');
-    while (parts.next()) |p| if (p.len != 0 and p[0] == '.') return true;
-    return false;
+    while (parts.next()) |part| if (part.len == 0 or std.mem.eql(u8, part, ".")) return false;
+    return true;
 }
 
 fn matchesAny(name: []const u8, patterns: []const []const u8) bool {
-    for (patterns) |p| if (p.len != 0 and std.mem.endsWith(u8, name, p)) return true;
+    for (patterns) |p| if (p.len != 0 and std.ascii.endsWithIgnoreCase(name, p)) return true;
     return false;
 }
 
@@ -286,7 +341,16 @@ pub fn scan(a: Allocator, io: Io, root: Io.Dir, diags: *Diags) !Project {
     var kept: std.ArrayList(Asset) = .empty;
     var by_id: std.AutoHashMapUnmanaged(assets.Id, []const u8) = .empty;
     var by_name: std.StringHashMapUnmanaged([]const u8) = .empty;
+    var by_pack: std.StringHashMapUnmanaged([]const u8) = .empty;
     for (s.found.items) |asset| {
+        // Pack file names must differ on case-insensitive file systems too.
+        const lower_pack = try std.ascii.allocLowerString(a, asset.pack);
+        const seen = try by_pack.getOrPut(a, lower_pack);
+        if (seen.found_existing and !std.mem.eql(u8, seen.value_ptr.*, asset.pack)) {
+            diags.err(asset.path, "pack '{s}' differs only by case from pack '{s}' (their files would collide on case-insensitive file systems)", .{ asset.pack, seen.value_ptr.* });
+            continue;
+        }
+        seen.value_ptr.* = asset.pack;
         if (by_id.get(asset.id)) |other| {
             diags.err(asset.path, "asset id {x} collides with '{s}'; rename one of them", .{ asset.id, other });
             continue;
@@ -374,4 +438,72 @@ test "scan layers defaults, sidecars, ignores and collisions" {
     try std.testing.expect(std.mem.find(u8, out.written(), "audio/what.xyz: error: unknown asset kind") != null);
     try std.testing.expect(std.mem.find(u8, out.written(), "audio/ghost.ogg.import.zon: error: settings for 'ghost.ogg'") != null);
     try std.testing.expect(std.mem.find(u8, out.written(), "audio/a.ogg.import.zon") != null);
+}
+
+test "folder assets list what their bakers read, and path settings stay inside" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const d = tmp.dir;
+    try d.createDirPath(io, "s.sprites/sub");
+    try d.createDirPath(io, "u.ui/deep");
+    try d.writeFile(io, .{ .sub_path = "folder.import.zon", .data = ".{ .ignore = .{ \".PSD\", \"palette.json\" } }" });
+    try d.writeFile(io, .{ .sub_path = "s.sprites/a.png", .data = "x" });
+    // sprite-bake reads dot-file PNGs, so they are inputs of the key.
+    try d.writeFile(io, .{ .sub_path = "s.sprites/.hidden.png", .data = "x" });
+    try d.writeFile(io, .{ .sub_path = "s.sprites/sub/ignored.png", .data = "x" });
+    try d.writeFile(io, .{ .sub_path = "u.ui/A.ui.zon", .data = ".{}" });
+    try d.writeFile(io, .{ .sub_path = "u.ui/deep/B.ui.zon", .data = ".{}" });
+    try d.writeFile(io, .{ .sub_path = "u.ui/fonts.zon", .data = ".{}" });
+    try d.writeFile(io, .{ .sub_path = "u.ui/notes.txt", .data = "x" });
+    try d.writeFile(io, .{ .sub_path = "u.ui.import.zon", .data = ".{ .palette = \"../palette.json\" }" });
+    try d.writeFile(io, .{ .sub_path = "palette.json", .data = "{}" });
+    try d.writeFile(io, .{ .sub_path = "skip.psd", .data = "x" });
+
+    var diags = Diags.init(a);
+    const proj = try scan(a, io, d, &diags);
+    try std.testing.expectEqual(@as(u32, 0), diags.errors);
+    try std.testing.expect(proj.assets.len >= 2);
+    var sprite: ?Asset = null;
+    var ui_asset: ?Asset = null;
+    for (proj.assets) |asset| {
+        if (asset.kind == .sprite_set) sprite = asset;
+        if (asset.kind == .ui) ui_asset = asset;
+        try std.testing.expect(!std.mem.endsWith(u8, asset.path, ".psd")); // `.ignore` matches case-insensitively
+    }
+    try std.testing.expectEqual(@as(usize, 2), sprite.?.files.len);
+    try std.testing.expectEqualStrings("s.sprites/.hidden.png", sprite.?.files[0]);
+    try std.testing.expectEqualStrings("s.sprites/a.png", sprite.?.files[1]);
+    try std.testing.expectEqual(@as(usize, 3), ui_asset.?.files.len);
+    try std.testing.expectEqualStrings("u.ui/A.ui.zon", ui_asset.?.files[0]);
+    try std.testing.expectEqualStrings("u.ui/deep/B.ui.zon", ui_asset.?.files[1]);
+    try std.testing.expectEqualStrings("u.ui/fonts.zon", ui_asset.?.files[2]);
+
+    // Sprite settings that name files outside the folder are errors; so are absolute UI paths.
+    try d.writeFile(io, .{ .sub_path = "s.sprites.import.zon", .data = ".{ .manifest = \"../outside.anim.zon\", .image = \"/etc/x.png\" }" });
+    try d.writeFile(io, .{ .sub_path = "u.ui.import.zon", .data = ".{ .palette = \"/abs/palette.json\" }" });
+    var bad = Diags.init(a);
+    _ = try scan(a, io, d, &bad);
+    var out: std.Io.Writer.Allocating = .init(a);
+    try bad.write(&out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "s.sprites.import.zon: error: `.manifest` = '../outside.anim.zon' must be a plain file name") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "u.ui.import.zon: error: `.palette` = '/abs/palette.json' must be a relative path") != null);
+}
+
+test "pack names that differ only by case collide" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.ogg", .data = "x" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.ogg.import.zon", .data = ".{ .pack = \"Main\" }" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.ogg", .data = "x" });
+    var diags = Diags.init(a);
+    _ = try scan(a, io, tmp.dir, &diags);
+    try std.testing.expectEqual(@as(u32, 1), diags.errors);
 }

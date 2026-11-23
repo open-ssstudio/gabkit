@@ -702,9 +702,10 @@ pub const AssetsOptions = struct {
     source: std.Build.LazyPath,
     /// Packs that must exist. Documents which packs the game loads; a pack with no assets fails the bake.
     packs: []const []const u8 = &.{},
-    /// Names this asset root's incremental cache under the build cache (`asset-bake/<cache_name>`). Give each
-    /// `addAssets` call in one build its own.
-    cache_name: []const u8 = "default",
+    /// Names this asset root's incremental cache under the build's local cache (`asset-bake/<cache_name>`, wherever
+    /// `--cache-dir` or `ZIG_LOCAL_CACHE_DIR` put it). Default: a hash of `source`. Each `addAssets` call in one build
+    /// needs its own (two roots sharing a cache would prune each other's objects); a repeated name is a build error.
+    cache_name: ?[]const u8 = null,
     /// The `ui-bake` executable, needed only when the root holds `*.ui` folders (the gabkit_ui package names it
     /// `ui-bake`).
     ui_bake: ?std.Build.LazyPath = null,
@@ -726,6 +727,14 @@ pub const BakedAssets = struct {
     }
 };
 
+/// A directory under the build's local cache (`.zig-cache`, or wherever `--cache-dir` points).
+pub fn localCacheDir(b: *std.Build, sub_path: []const u8) std.Build.LazyPath {
+    return std.Build.LazyPath.cache_root.join(b.allocator, sub_path) catch @panic("OOM");
+}
+
+/// Cache names handed out in this build; the build script runs once per `zig build`, so this is the whole build.
+var cache_names_used: std.StringHashMapUnmanaged(void) = .empty;
+
 pub fn addAssets(b: *std.Build, dep: *std.Build.Dependency, options: AssetsOptions) BakedAssets {
     return runAssetBake(b, options.baker orelse dep.namedLazyPath("gk-asset-bake"), dep.module("gk_anim"), dep.module("gk_loc"), options);
 }
@@ -736,10 +745,14 @@ fn runAssetBake(b: *std.Build, baker: std.Build.LazyPath, anim: *std.Build.Modul
     const snapshot = b.addWriteFiles().addCopyDirectory(options.source, "assets", .{});
     run.addDirectoryArg2(snapshot, .{ .make_absolute = true });
     const output = run.addOutputDirectoryArg2("assets", .{ .make_absolute = true });
-    // The incremental cache outlives any one output directory, so it lives in the consumer's `.zig-cache`, not in the
-    // step's own directory. It is a pure function of the sources and does not affect what the step produces.
-    run.setCwd(b.path("."));
-    run.addArgs(&.{ "--cache", b.fmt(".zig-cache/asset-bake/{s}", .{options.cache_name}) });
+    // The incremental cache outlives any one output directory, so it lives in the build's local cache (honouring
+    // `--cache-dir`), not in the step's own directory. It is a pure function of the sources and does not affect what the
+    // step produces.
+    const cache_name = options.cache_name orelse b.fmt("{x:0>16}", .{std.hash.Wyhash.hash(0, options.source.getDisplayName())});
+    const taken = cache_names_used.getOrPut(b.allocator, b.dupe(cache_name)) catch @panic("OOM");
+    if (taken.found_existing) std.debug.panic("addAssets: the cache name '{s}' is already used in this build; give each call its own `.cache_name`", .{cache_name});
+    run.addArg("--cache");
+    run.addDirectoryArg2(localCacheDir(b, b.fmt("asset-bake/{s}", .{cache_name})), .{ .make_absolute = true });
     if (options.ui_bake) |exe| {
         run.addArg("--ui-bake");
         run.addFileArg(exe);
@@ -842,7 +855,7 @@ fn addAssetBake(
     e2e_run.addFileArg(baker);
     // Snapshot the fixture so edits to it rerun the proof.
     e2e_run.addDirectoryArg2(b.addWriteFiles().addCopyDirectory(b.path("tests/fixtures/assets-project"), "assets-project", .{}), .{ .make_absolute = true });
-    e2e_run.addArg(".zig-cache/asset-bake-e2e");
+    e2e_run.addDirectoryArg2(localCacheDir(b, "asset-bake-e2e"), .{ .make_absolute = true });
     e2e_run.has_side_effects = true;
     step.dependOn(&e2e_run.step);
     test_all.dependOn(&e2e_run.step);

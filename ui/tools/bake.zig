@@ -4,7 +4,7 @@ const cli = @import("cli.zig");
 const fonts = @import("font_catalog.zig");
 const Io = std.Io;
 
-const usage = "usage: ui-bake <dir with .ui.zon> -o out.uib [--palette p.json] [--rich-names names.zon] [--verify] [--fonts map.zon] [--emit-zig FILE]\n";
+const usage = "usage: ui-bake <dir with .ui.zon> -o out.uib [--palette p.json] [--rich-names names.zon] [--verify] [--fonts map.zon] [--emit-zig FILE] [--depfile FILE]\n";
 
 pub fn main(init: std.process.Init) !void {
     try cli.main(init, "ui-bake", run);
@@ -22,6 +22,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
     var verify = false;
     var font_map_path: ?[]const u8 = null;
     var zig_path: ?[]const u8 = null;
+    var depfile_path: ?[]const u8 = null;
     var i: usize = 3;
     while (i < args.len) : (i += 1) {
         if (std.mem.eql(u8, args[i], "--palette") and palette_path == null and i + 1 < args.len) {
@@ -36,6 +37,9 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
         } else if (std.mem.eql(u8, args[i], "--emit-zig") and zig_path == null and i + 1 < args.len) {
             i += 1;
             zig_path = args[i];
+        } else if (std.mem.eql(u8, args[i], "--depfile") and depfile_path == null and i + 1 < args.len) {
+            i += 1;
+            depfile_path = args[i];
         } else if (std.mem.eql(u8, args[i], "--verify") and !verify) {
             verify = true;
         } else {
@@ -44,7 +48,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
         }
     }
     const sidecar_path = if (font_map_path != null) try std.fmt.allocPrint(a, "{s}.fonts.zon", .{args[2]}) else null;
-    const outputs = [_]?[]const u8{ args[2], zig_path, sidecar_path };
+    const outputs = [_]?[]const u8{ args[2], zig_path, sidecar_path, depfile_path };
     var destinations: std.StringHashMapUnmanaged([]const u8) = .empty;
     for (outputs) |maybe| if (maybe) |path| {
         const resolved = try cli.outputPath(a, init.io, cwd, path);
@@ -83,7 +87,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
             return 1;
         };
     } else ui.bake.RichNames{};
-    const model = ui.bake.buildWithRichNames(init.gpa, &diag, init.io, dir, inputs, palette, rich_names) catch |e| {
+    var reads: ui.bake.Reads = .empty;
+    const model = ui.bake.buildWithReads(init.gpa, &diag, init.io, dir, inputs, palette, rich_names, &reads) catch |e| {
         for (diag.messages.items) |msg| try err.print("{s}\n", .{msg});
         try err.print("bake failed: {d} problem(s)\n", .{diag.messages.items.len});
         if (e != error.BakeFailed) return e;
@@ -118,6 +123,16 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
         try ui.bindings.generate(a, decoded, binding_hash)
     else
         null;
+    if (depfile_path) |path| {
+        // Every file the result depends on besides the output, as absolute paths, one per line.
+        var list: std.Io.Writer.Allocating = .init(a);
+        for ([_]?[]const u8{ palette_path, font_map_path, rich_names_path }) |maybe| if (maybe) |file| {
+            try list.writer.print("{s}\n", .{try cwd.realPathFileAlloc(init.io, file, a)});
+        };
+        for (inputs) |input| try list.writer.print("{s}\n", .{try dir.realPathFileAlloc(init.io, input.path, a)});
+        for (reads.items) |file| try list.writer.print("{s}\n", .{try dir.realPathFileAlloc(init.io, file, a)});
+        try cwd.writeFile(init.io, .{ .sub_path = path, .data = list.written() });
+    }
     if (sidecar_path) |path| try cwd.writeFile(init.io, .{ .sub_path = path, .data = catalog_bytes.? });
     if (zig_path) |path| try cwd.writeFile(init.io, .{ .sub_path = path, .data = zig_bytes.? });
     try cwd.writeFile(init.io, .{ .sub_path = args[2], .data = bytes });

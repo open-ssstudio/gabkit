@@ -55,7 +55,7 @@ code)`, a UI bundle's font catalog `subId(ui, "fonts")`.
 | 3 | `sprite_page` | One atlas page: a PNG, or an `.astc` file | bit 0: ASTC |
 | 4 | `audio` | The source file (ogg, wav, flac, mp3) | bit 0: stream |
 | 5 | `font` | The TTF/OTF/TTC file | none |
-| 6 | `particles` | The validated `.fx.zon` source | none |
+| 6 | `particles` | The validated `.fx.zon` source followed by one NUL byte (what `particles.load` takes as a sentinel-terminated slice) | none |
 | 7 | `config_table` | A config blob ([config-blob.md](config-blob.md)) | none |
 | 8 | `config_constants` | A config blob of the constants | none |
 | 9 | `loc` | The locale codes of the catalog, one per line | none |

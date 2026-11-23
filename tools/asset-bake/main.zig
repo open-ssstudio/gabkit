@@ -71,7 +71,6 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(2);
     }
     opts.require_packs = packs.items;
-    opts.identity = selfIdentity(gpa, io);
 
     const outcome = try bake.run(gpa, io, opts, &out.interface, &err.interface);
     try out.interface.flush();
@@ -92,13 +91,4 @@ fn fail(io: Io, comptime fmt: []const u8, args: anytype) noreturn {
     const text = std.fmt.bufPrint(&buf, "gk-asset-bake: " ++ fmt ++ "\n", args) catch "gk-asset-bake: bad arguments\n";
     Io.File.stderr().writeStreamingAll(io, text) catch {};
     std.process.exit(2);
-}
-
-/// A hash of this executable: a rebuilt baker may bake differently, so it invalidates the cache.
-fn selfIdentity(gpa: std.mem.Allocator, io: Io) bake.cache.Key {
-    const path = std.process.executablePathAlloc(io, gpa) catch return .{ 0, 0 };
-    defer gpa.free(path);
-    var h: bake.cache.Hasher = .{};
-    bake.cache.hashFile(gpa, io, Io.Dir.cwd(), path, &h) catch return .{ 0, 0 };
-    return h.final();
 }

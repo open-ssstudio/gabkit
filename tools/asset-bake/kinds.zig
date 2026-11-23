@@ -25,9 +25,11 @@ pub const Context = struct {
     gpa: Allocator,
     io: Io,
     root: Io.Dir,
-    /// The asset root as given by the caller (a path usable by child processes), and the cache directory.
+    /// The asset root as given by the caller (a path usable by child processes).
     root_path: []const u8,
-    cache_path: []const u8,
+    /// A scratch directory path unique to this asset and this run (child processes write their outputs there); the
+    /// bake creates and removes it.
+    tmp_dir: []const u8,
     asset: *const project.Asset,
     diags: *Diags,
     ui_bake: ?[]const u8,
@@ -123,9 +125,7 @@ fn bakeTexture(c: *Context, s: settings.Texture) Error!cache.Object {
         changed = true;
     } else if (s.premultiply) {
         const pixels = try c.a.dupe(sprite_bake.png.Pixel, image.pixels);
-        for (pixels) |*px| {
-            for (px[0..3]) |*channel| channel.* = @intCast((@as(u16, channel.*) * px[3] + 127) / 255);
-        }
+        for (pixels) |*px| sprite_bake.pack.premultiplyPixel(px);
         image.pixels = pixels;
         changed = true;
     }
@@ -167,6 +167,7 @@ fn bakeSpriteSet(c: *Context, s: settings.SpriteSet) Error!cache.Object {
     const block: ?sprite_bake.astc.Block = if (s.astc == .none) null else std.meta.stringToEnum(sprite_bake.astc.Block, @tagName(s.astc)).?;
     const pack_options: sprite_bake.pack.Options = .{ .page_size = s.page_size, .padding = s.padding, .premultiply = s.premultiply, .astc = block };
 
+    const errors_before = c.diags.errors;
     const log = c.captureStart();
     const files = blk: {
         defer c.captureEnd(log);
@@ -179,7 +180,7 @@ fn bakeSpriteSet(c: *Context, s: settings.SpriteSet) Error!cache.Object {
             return error.BakeFailed;
         };
     };
-    if (c.diags.errors != 0 and log.items.len != 0) return error.BakeFailed;
+    if (c.diags.errors != errors_before) return error.BakeFailed;
 
     var entries: std.ArrayList(cache.ObjEntry) = .empty;
     try entries.append(c.a, .{ .id = c.asset.id, .kind = .sprite_set, .flags = 0, .payload = files.blob });
@@ -321,21 +322,10 @@ fn knownTables(c: *Context) Allocator.Error![]const u8 {
 
 // --- UI ------------------------------------------------------------------------------------------------------------
 
-/// Paths (relative to the process working directory) of the files a UI bundle's settings reference outside the folder
-/// walk: the key hashes their contents.
-pub fn uiExtraInputs(a: Allocator, root_path: []const u8, asset: *const project.Asset, s: settings.Ui) Allocator.Error![]const []const u8 {
-    var out: std.ArrayList([]const u8) = .empty;
-    for ([_][]const u8{ s.fonts, s.palette, s.rich_names }) |rel| {
-        if (rel.len != 0) try out.append(a, try std.fs.path.join(a, &.{ root_path, asset.path, rel }));
-    }
-    return out.items;
-}
-
 fn bakeUi(c: *Context, s: settings.Ui) Error!cache.Object {
     const exe = c.ui_bake orelse return c.fail("a UI bundle needs the UI baker: pass `--ui-bake PATH` (the `ui-bake` executable of the gabkit_ui package)", .{});
     const cwd = Io.Dir.cwd();
-    const idhex = std.fmt.allocPrint(c.a, "{x:0>16}", .{c.asset.id}) catch return error.OutOfMemory;
-    const tmp_rel = try std.fmt.allocPrint(c.a, "{s}/tmp/{s}", .{ c.cache_path, idhex });
+    const tmp_rel = c.tmp_dir;
     cwd.deleteTree(c.io, tmp_rel) catch {};
     cwd.createDirPath(c.io, tmp_rel) catch |e| return c.fail("cannot create '{s}': {s}", .{ tmp_rel, @errorName(e) });
     defer cwd.deleteTree(c.io, tmp_rel) catch {};
@@ -343,8 +333,9 @@ fn bakeUi(c: *Context, s: settings.Ui) Error!cache.Object {
     const src = try std.fs.path.join(c.a, &.{ c.root_path, c.asset.path });
     const uib = try std.fmt.allocPrint(c.a, "{s}/out.uib", .{tmp_rel});
     const bindings = try std.fmt.allocPrint(c.a, "{s}/bindings.zig", .{tmp_rel});
+    const depfile = try std.fmt.allocPrint(c.a, "{s}/deps.txt", .{tmp_rel});
     var argv: std.ArrayList([]const u8) = .empty;
-    try argv.appendSlice(c.a, &.{ exe, src, "-o", uib, "--emit-zig", bindings });
+    try argv.appendSlice(c.a, &.{ exe, src, "-o", uib, "--emit-zig", bindings, "--depfile", depfile });
     var fonts_rel = s.fonts;
     if (fonts_rel.len == 0) {
         const probe = try std.fmt.allocPrint(c.a, "{s}/fonts.zon", .{c.asset.path});
@@ -368,6 +359,7 @@ fn bakeUi(c: *Context, s: settings.Ui) Error!cache.Object {
     }
     const blob = cwd.readFileAlloc(c.io, uib, c.a, .limited(1 << 30)) catch |e| return c.fail("ui-bake wrote no .uib: {s}", .{@errorName(e)});
     const zig_source = cwd.readFileAlloc(c.io, bindings, c.a, .limited(64 << 20)) catch |e| return c.fail("ui-bake wrote no bindings: {s}", .{@errorName(e)});
+    const deps_text = cwd.readFileAlloc(c.io, depfile, c.a, .limited(16 << 20)) catch |e| return c.fail("ui-bake wrote no dependency list: {s}", .{@errorName(e)});
     var entries: std.ArrayList(cache.ObjEntry) = .empty;
     try entries.append(c.a, .{ .id = c.asset.id, .kind = .ui, .flags = 0, .payload = blob });
     if (fonts_rel.len != 0) {
@@ -388,5 +380,5 @@ fn bakeUi(c: *Context, s: settings.Ui) Error!cache.Object {
         notes = w.written();
         c.diags.addTextLines(c.asset.path, .warn, notes);
     }
-    return .{ .entries = entries.items, .gens = gens, .notes = notes };
+    return .{ .entries = entries.items, .gens = gens, .notes = notes, .deps = try cache.decodeDeps(c.a, deps_text) };
 }

@@ -41,6 +41,7 @@ pub fn removeStale(io: Io, dir: Io.Dir, previous: []const []const u8, keep: []co
     var removed: u32 = 0;
     for (previous) |name| {
         if (contains(keep, name)) continue;
+        if (!plainParents(io, dir, name)) continue;
         dir.deleteFile(io, name) catch |e| switch (e) {
             error.FileNotFound => continue,
             else => return e,
@@ -48,6 +49,18 @@ pub fn removeStale(io: Io, dir: Io.Dir, previous: []const []const u8, keep: []co
         removed += 1;
     }
     return removed;
+}
+
+/// True when no directory component of `name` is a symbolic link: a manifest line must never reach outside `dir`
+/// through a link that replaced a directory like `gen`.
+pub fn plainParents(io: Io, dir: Io.Dir, name: []const u8) bool {
+    var end: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, name, end, '/')) |slash| {
+        const stat = dir.statFile(io, name[0..slash], .{ .follow_symlinks = false }) catch return true; // not there: nothing to delete
+        if (stat.kind != .directory) return false;
+        end = slash + 1;
+    }
+    return true;
 }
 
 fn contains(sorted: []const []const u8, name: []const u8) bool {
@@ -98,6 +111,25 @@ test "removeStale deletes only listed files and never follows links" {
     try dir.access(io, "target", .{});
     try std.testing.expectError(error.FileNotFound, dir.access(io, "a.gkpack", .{}));
     try std.testing.expectError(error.FileNotFound, dir.access(io, "link", .{}));
+}
+
+test "removeStale does not follow a directory link" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.createDirPath(io, "elsewhere");
+    try tmp.dir.writeFile(io, .{ .sub_path = "elsewhere/x.zig", .data = "keep me" });
+    try tmp.dir.createDirPath(io, "out");
+    var out = try tmp.dir.openDir(io, "out", .{});
+    defer out.close(io);
+    try out.symLink(io, "../elsewhere", "gen", .{});
+    try write(a, io, out, &.{"gen/x.zig"});
+    const removed = try removeStale(io, out, try readPrevious(a, io, out), &.{});
+    try std.testing.expectEqual(@as(u32, 0), removed);
+    try tmp.dir.access(io, "elsewhere/x.zig", .{});
 }
 
 test "hostile manifest names are ignored" {

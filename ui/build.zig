@@ -378,7 +378,7 @@ fn addAssetTests(b: *std.Build, gabkit: *std.Build.Dependency, ui: *std.Build.Mo
     const e2e = b.addRunFile(gabkit.namedLazyPath("gk-asset-bake-e2e"));
     e2e.addFileArg(gabkit.namedLazyPath("gk-asset-bake"));
     e2e.addDirectoryArg2(gabkit.path("tests/fixtures/assets-project"), .{ .make_absolute = true });
-    e2e.addArg(".zig-cache/asset-bake-e2e-ui");
+    e2e.addDirectoryArg2(@import("gabkit").localCacheDir(b, "asset-bake-e2e-ui"), .{ .make_absolute = true });
     e2e.addArg("--ui-bake");
     e2e.addFileArg(bake.getEmittedBin());
     e2e.addArg("--overlay");

@@ -34,9 +34,20 @@ pub const Options = struct {
     require_packs: []const []const u8 = &.{},
     /// Config table schemas this baker links.
     tables: []const tables.TableDef = &.{},
-    /// Identity of the baker build, folded into every key so a changed baker rebakes everything.
-    identity: Key = .{ 0, 0 },
+    /// Identity of the baker build, folded into every key so a changed baker rebakes everything. Null: the content hash
+    /// of the running executable (`executableIdentity`), which is right for a game's own baker built around this
+    /// library too.
+    identity: ?Key = null,
 };
+
+/// A hash of the running executable: a rebuilt baker may bake differently, so it invalidates the cache.
+pub fn executableIdentity(gpa: Allocator, io: Io) !Key {
+    const path = try std.process.executablePathAlloc(io, gpa);
+    defer gpa.free(path);
+    var h: cache.Hasher = .{};
+    try cache.hashFile(gpa, io, Io.Dir.cwd(), path, &h);
+    return h.final();
+}
 
 pub const Status = enum { ok, errors, out_of_date };
 
@@ -48,7 +59,7 @@ pub const Outcome = struct {
     cached: u32 = 0,
     written: u32 = 0,
     removed: u32 = 0,
-    /// Nothing was baked, read or written: the aggregate key and the output files matched the last run.
+    /// Nothing was baked or written: the aggregate key and the output files matched the last run.
     up_to_date: bool = false,
     errors: u32 = 0,
     warnings: u32 = 0,
@@ -63,6 +74,7 @@ pub fn run(gpa: Allocator, io: Io, opts: Options, out_w: *Io.Writer, err_w: *Io.
     var r: Runner = .{ .gpa = gpa, .a = a, .io = io, .opts = opts, .diags = Diags.init(a), .out_w = out_w };
     const outcome = r.go() catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.Reported => Outcome{ .status = .errors },
         else => blk: {
             r.diags.err(opts.source, "{s}", .{@errorName(e)});
             break :blk Outcome{ .status = .errors };
@@ -84,17 +96,53 @@ const Runner = struct {
     diags: Diags,
     out_w: *Io.Writer,
     root: Io.Dir = undefined,
-    cache_dir: Io.Dir = undefined,
+    identity: Key = .{ 0, 0 },
+    cache_path: []const u8 = "",
+    /// Null in check mode when there is no cache yet: nothing is cached and nothing is created.
+    cache_dir: ?Io.Dir = null,
+    /// Unique to this run: scratch directories of concurrent runs never share a name.
+    token: u64 = 0,
     list: []const project.Asset = &.{},
+    /// The content key of each asset (what its object is stored under) and, for UI bundles, the key before the
+    /// dependency record is folded in.
     keys: []Key = &.{},
+    base_keys: []Key = &.{},
     key_state: []u8 = &.{},
     objects: []?cache.Object = &.{},
     ui_identity: Key = .{ 0, 0 },
     baked: u32 = 0,
     cached: u32 = 0,
 
+    const Reported = error{Reported};
+
+    /// Records an I/O failure with the path and the operation that failed, then stops the run.
+    fn ioFail(r: *Runner, comptime op: []const u8, path: []const u8, e: anyerror) (Reported || Allocator.Error) {
+        if (e == error.OutOfMemory) return error.OutOfMemory;
+        r.diags.err(path, "cannot " ++ op ++ ": {s}", .{@errorName(e)});
+        return error.Reported;
+    }
+
+    fn cleanupCheck(r: *Runner, cache_existed: bool) void {
+        const cwd = Io.Dir.cwd();
+        const tmp = std.fmt.allocPrint(r.a, "{s}/tmp", .{r.cache_path}) catch return;
+        cwd.deleteTree(r.io, tmp) catch {};
+        if (!cache_existed) cwd.deleteDir(r.io, r.cache_path) catch {};
+    }
+
+    fn join(r: *Runner, a: []const u8, b: []const u8) ![]const u8 {
+        return std.fs.path.join(r.a, &.{ a, b });
+    }
+
     fn go(r: *Runner) !Outcome {
         const cwd = Io.Dir.cwd();
+        r.identity = r.opts.identity orelse executableIdentity(r.gpa, r.io) catch |e| {
+            r.diags.err("gk-asset-bake", "cannot hash the baker executable for the cache key: {s} (set `Options.identity`)", .{@errorName(e)});
+            return .{ .status = .errors };
+        };
+        var token: [8]u8 = undefined;
+        r.io.random(&token);
+        r.token = std.mem.readInt(u64, &token, .little);
+
         r.root = cwd.openDir(r.io, r.opts.source, .{ .iterate = true }) catch |e| {
             r.diags.err(r.opts.source, "cannot open the asset root: {s}", .{@errorName(e)});
             return .{ .status = .errors };
@@ -111,19 +159,43 @@ const Runner = struct {
         }
         if (r.diags.errors != 0) return .{ .status = .errors, .assets = out.assets };
 
-        const cache_path = r.opts.cache orelse try std.fs.path.join(r.a, &.{ r.opts.out, ".asset-cache" });
+        r.cache_path = r.opts.cache orelse try r.join(r.opts.out, ".asset-cache");
+        const cache_existed = dirExists(r.io, cwd, r.cache_path);
         if (!r.opts.check) {
-            try cwd.createDirPath(r.io, r.opts.out);
-            try cwd.createDirPath(r.io, try std.fs.path.join(r.a, &.{ cache_path, "objects" }));
+            cwd.createDirPath(r.io, r.opts.out) catch |e| return r.ioFail("create the output directory", r.opts.out, e);
+            inline for (.{ "objects", "deps" }) |sub| {
+                const dir = try r.join(r.cache_path, sub);
+                cwd.createDirPath(r.io, dir) catch |e| return r.ioFail("create the cache directory", dir, e);
+            }
+            // The cache and the outputs are different directories: pruning the cache must never reach an output.
+            const real_out = cwd.realPathFileAlloc(r.io, r.opts.out, r.a) catch |e| return r.ioFail("resolve the output directory", r.opts.out, e);
+            const real_cache = cwd.realPathFileAlloc(r.io, r.cache_path, r.a) catch |e| return r.ioFail("resolve the cache directory", r.cache_path, e);
+            if (std.mem.eql(u8, real_out, real_cache)) {
+                r.diags.err(r.cache_path, "the cache directory must differ from the output directory", .{});
+                return error.Reported;
+            }
         }
-        r.cache_dir = cwd.openDir(r.io, cache_path, .{}) catch |e| switch (e) {
-            error.FileNotFound => blk: {
-                // check mode with no cache yet: nothing is cached, nothing is written.
-                break :blk cwd;
-            },
-            else => return e,
+        r.cache_dir = cwd.openDir(r.io, r.cache_path, .{}) catch |e| switch (e) {
+            error.FileNotFound => if (r.opts.check) null else return r.ioFail("open the cache directory", r.cache_path, e),
+            else => return r.ioFail("open the cache directory", r.cache_path, e),
         };
-        const cache_missing = r.opts.check and !dirExists(r.io, cwd, cache_path);
+        defer if (r.cache_dir) |*d| d.close(r.io);
+        // Check mode creates nothing; the scratch directory of a UI bake goes away again.
+        defer if (r.opts.check) r.cleanupCheck(cache_existed);
+
+        // One run at a time per cache: bakes that share a cache directory take turns, so objects, the run state and the
+        // pruning never interleave. The lock is released when the file closes (also if this process dies).
+        var lock_file: ?Io.File = null;
+        defer if (lock_file) |f| f.close(r.io);
+        if (!r.opts.check) {
+            const lock_path = try r.join(r.cache_path, "lock");
+            lock_file = r.cache_dir.?.createFile(r.io, "lock", .{ .truncate = false, .lock = .exclusive }) catch |e| switch (e) {
+                error.FileLocksUnsupported => null,
+                else => return r.ioFail("lock the cache", lock_path, e),
+            };
+            // Scratch directories left by a killed run: nobody else holds the lock, so they are dead.
+            r.cache_dir.?.deleteTree(r.io, "tmp") catch {};
+        }
 
         if (r.opts.ui_bake) |exe| {
             var h: cache.Hasher = .{};
@@ -135,6 +207,7 @@ const Runner = struct {
         }
 
         r.keys = try r.a.alloc(Key, r.list.len);
+        r.base_keys = try r.a.alloc(Key, r.list.len);
         r.key_state = try r.a.alloc(u8, r.list.len);
         @memset(r.key_state, 0);
         r.objects = try r.a.alloc(?cache.Object, r.list.len);
@@ -143,23 +216,19 @@ const Runner = struct {
         if (r.diags.errors != 0) return .{ .status = .errors, .assets = out.assets };
 
         const aggregate = r.aggregateKey();
-        const out_dir_path = r.opts.out;
-        var out_dir = cwd.openDir(r.io, out_dir_path, .{}) catch |e| switch (e) {
-            error.FileNotFound => blk: {
-                if (!r.opts.check) return e;
-                break :blk null;
-            },
-            else => return e,
+        var out_dir = cwd.openDir(r.io, r.opts.out, .{}) catch |e| switch (e) {
+            error.FileNotFound => if (r.opts.check) null else return r.ioFail("open the output directory", r.opts.out, e),
+            else => return r.ioFail("open the output directory", r.opts.out, e),
         };
         defer if (out_dir) |*d| d.close(r.io);
 
         // Fast path: the last run's aggregate key matches and its outputs are intact.
-        if (!cache_missing) if (try r.upToDate(aggregate, out_dir)) {
+        if (try r.upToDate(aggregate, out_dir)) {
             out.up_to_date = true;
             try r.out_w.print("asset-bake: up to date ({d} assets, {d} packs, nothing to do)\n", .{ out.assets, out.packs });
             try r.out_w.flush();
             return out;
-        };
+        }
 
         for (0..r.list.len) |i| _ = try r.objectOf(i);
         if (r.diags.errors != 0) return .{ .status = .errors, .assets = out.assets, .baked = r.baked, .cached = r.cached };
@@ -173,6 +242,8 @@ const Runner = struct {
         for (files) |f| try names.append(r.a, f.name);
 
         if (r.opts.check) {
+            // Out of date means: running the bake would change an output file. Whether the objects are cached does not
+            // matter (a fresh clone has no cache and is still current).
             var pending: u32 = 0;
             for (files) |f| {
                 if (!(try sameOnDisk(r.a, r.io, out_dir, f))) {
@@ -181,33 +252,41 @@ const Runner = struct {
                 }
             }
             if (out_dir) |d| {
-                const previous = try outputs.readPrevious(r.a, r.io, d);
+                const previous = outputs.readPrevious(r.a, r.io, d) catch |e| return r.ioFail("read the output manifest in", r.opts.out, e);
                 for (previous) |p| if (!contains(names.items, p)) {
                     pending += 1;
                     if (r.opts.verbose) try r.out_w.print("  would remove {s}\n", .{p});
                 };
             }
             out.written = pending;
-            out.status = if (pending == 0 and r.baked == 0) .ok else .out_of_date;
-            if (pending == 0 and r.baked != 0) out.status = .out_of_date;
-            try r.out_w.print("asset-bake: {s} ({d} assets, {d} would bake, {d} outputs would change)\n", .{
-                if (out.status == .ok) "ok" else "out of date", out.assets, r.baked, pending,
-            });
+            out.status = if (pending == 0) .ok else .out_of_date;
+            if (pending == 0) {
+                try r.out_w.print("asset-bake: up to date ({d} assets, {d} packs, outputs identical)\n", .{ out.assets, out.packs });
+            } else {
+                try r.out_w.print("asset-bake: out of date ({d} assets, {d} would bake, {d} outputs would change)\n", .{ out.assets, r.baked, pending });
+            }
             try r.out_w.flush();
             return out;
         }
 
         var d = out_dir.?;
-        try d.createDirPath(r.io, "gen");
+        if (d.statFile(r.io, "gen", .{ .follow_symlinks = false })) |stat| {
+            if (stat.kind == .sym_link) {
+                r.diags.err(try r.join(r.opts.out, "gen"), "is a symbolic link; the generated sources need a real directory", .{});
+                return error.Reported;
+            }
+        } else |_| {}
+        d.createDirPath(r.io, "gen") catch |e| return r.ioFail("create", try r.join(r.opts.out, "gen"), e);
         for (files) |f| {
             if (try sameOnDisk(r.a, r.io, d, f)) continue;
-            try d.writeFile(r.io, .{ .sub_path = f.name, .data = f.bytes });
+            // A reader (a running game, a hot-reload watcher) sees the old file or the new one, never half of one.
+            atomicWrite(r.io, d, f.name, f.bytes) catch |e| return r.ioFail("write", try r.join(r.opts.out, f.name), e);
             out.written += 1;
         }
-        const previous = try outputs.readPrevious(r.a, r.io, d);
-        out.removed = try outputs.removeStale(r.io, d, previous, names.items);
-        try outputs.write(r.a, r.io, d, names.items);
-        try r.saveState(aggregate, files, cache_path);
+        const previous = outputs.readPrevious(r.a, r.io, d) catch |e| return r.ioFail("read the output manifest in", r.opts.out, e);
+        out.removed = outputs.removeStale(r.io, d, previous, names.items) catch |e| return r.ioFail("remove stale outputs from", r.opts.out, e);
+        outputs.write(r.a, r.io, d, names.items) catch |e| return r.ioFail("write the output manifest in", r.opts.out, e);
+        try r.saveState(files);
 
         try r.out_w.print("asset-bake: {d} assets, {d} packs: {d} baked, {d} cached; wrote {d} files, removed {d}\n", .{
             out.assets, out.packs, out.baked, out.cached, out.written, out.removed,
@@ -244,7 +323,7 @@ const Runner = struct {
         const asset = r.list[i];
         var h: cache.Hasher = .{};
         h.int(u32, cache.baker_version);
-        h.key(r.opts.identity);
+        h.key(r.identity);
         h.framed(@tagName(asset.kind));
         h.framed(try asset.settings.canonical(r.a));
         h.framed(asset.path);
@@ -266,15 +345,44 @@ const Runner = struct {
             .ui => h.key(r.ui_identity),
             else => {},
         }
-        r.keys[i] = h.final();
+        r.base_keys[i] = h.final();
+        // A UI bundle also depends on files its bake read outside its folder (palette, textures, font map). The last bake
+        // recorded them in `deps/<base key>.txt`; their contents join the key. No record yet: the base key, which has no
+        // object, so the bundle bakes and records its files.
+        r.keys[i] = if (asset.kind == .ui) try r.uiKey(r.base_keys[i]) else r.base_keys[i];
         r.key_state[i] = 2;
         return r.keys[i];
+    }
+
+    fn uiKey(r: *Runner, base: Key) !Key {
+        const dir = r.cache_dir orelse return base;
+        const text = dir.readFileAlloc(r.io, try cache.depsPath(r.a, base), r.a, .limited(16 << 20)) catch return base;
+        return r.depsKey(base, try cache.decodeDeps(r.a, text));
+    }
+
+    /// The base key and the content of each dependency file (or the fact that it is gone).
+    fn depsKey(r: *Runner, base: Key, files: []const []const u8) !Key {
+        var h: cache.Hasher = .{};
+        h.framed("ui-deps");
+        h.key(base);
+        h.int(u64, files.len);
+        for (files) |file| {
+            h.framed(file);
+            const data = Io.Dir.cwd().readFileAlloc(r.io, file, r.gpa, .limited(1 << 31)) catch {
+                h.int(u8, 0);
+                continue;
+            };
+            defer r.gpa.free(data);
+            h.int(u8, 1);
+            h.framed(data);
+        }
+        return h.final();
     }
 
     fn aggregateKey(r: *Runner) Key {
         var h: cache.Hasher = .{};
         h.int(u32, cache.baker_version);
-        h.key(r.opts.identity);
+        h.key(r.identity);
         h.int(u64, r.list.len);
         for (r.list, r.keys) |asset, k| {
             h.framed(asset.path);
@@ -290,16 +398,18 @@ const Runner = struct {
     fn objectOf(r: *Runner, i: usize) !?cache.Object {
         if (r.objects[i]) |o| return o;
         const asset = &r.list[i];
-        const path = try cache.objectPath(r.a, r.keys[i]);
-        if (r.cache_dir.readFileAlloc(r.io, path, r.a, .limited(1 << 31))) |bytes| {
-            if (try cache.decodeObject(r.a, bytes)) |o| {
-                r.objects[i] = o;
-                r.cached += 1;
-                if (r.opts.verbose) try r.out_w.print("  cached {s}\n", .{asset.path});
-                r.diags.addTextLines(asset.path, .warn, o.notes);
-                return o;
-            }
-        } else |_| {}
+        if (r.cache_dir) |dir| {
+            const path = try cache.objectPath(r.a, r.keys[i]);
+            if (dir.readFileAlloc(r.io, path, r.a, .limited(1 << 31))) |bytes| {
+                if (try cache.decodeObject(r.a, bytes)) |o| {
+                    r.objects[i] = o;
+                    r.cached += 1;
+                    if (r.opts.verbose) try r.out_w.print("  cached {s}\n", .{asset.path});
+                    r.diags.addTextLines(asset.path, .warn, o.notes);
+                    return o;
+                }
+            } else |_| {}
+        }
 
         var dep_blobs: std.ArrayList(kinds.Context.DepBlob) = .empty;
         if (asset.settings == .config_table) {
@@ -309,13 +419,14 @@ const Runner = struct {
                 try dep_blobs.append(r.a, .{ .name = dep, .bytes = dep_obj.entries[0].payload });
             }
         }
+        const scratch = try std.fmt.allocPrint(r.a, "{s}/tmp/{s}-{x:0>16}", .{ r.cache_path, cache.keyHex(r.keys[i]), r.token });
         var ctx: kinds.Context = .{
             .a = r.a,
             .gpa = r.gpa,
             .io = r.io,
             .root = r.root,
             .root_path = r.opts.source,
-            .cache_path = r.opts.cache orelse try std.fs.path.join(r.a, &.{ r.opts.out, ".asset-cache" }),
+            .tmp_dir = scratch,
             .asset = asset,
             .diags = &r.diags,
             .ui_bake = r.opts.ui_bake,
@@ -329,15 +440,22 @@ const Runner = struct {
         r.baked += 1;
         if (r.opts.verbose) try r.out_w.print("  baked  {s} ({s})\n", .{ asset.path, @tagName(asset.kind) });
         r.objects[i] = o;
-        if (!r.opts.check) try r.store(path, o);
+        if (!r.opts.check) {
+            if (asset.kind == .ui) {
+                // Record what the bake read, and key the object by it, so the next run notices a change in any of it.
+                const record = try cache.encodeDeps(r.a, o.deps);
+                r.storeFile(try cache.depsPath(r.a, r.base_keys[i]), record);
+                r.keys[i] = try r.depsKey(r.base_keys[i], try cache.decodeDeps(r.a, record));
+            }
+            r.storeFile(try cache.objectPath(r.a, r.keys[i]), try cache.encodeObject(r.a, o));
+        }
         return o;
     }
 
-    fn store(r: *Runner, path: []const u8, o: cache.Object) !void {
-        const bytes = try cache.encodeObject(r.a, o);
-        const tmp = try std.fmt.allocPrint(r.a, "{s}.tmp", .{path});
-        try r.cache_dir.writeFile(r.io, .{ .sub_path = tmp, .data = bytes });
-        try r.cache_dir.rename(tmp, r.cache_dir, path, r.io);
+    /// Stores a cache file atomically. The cache is advisory: a failure costs a rebake next time, so it is a warning.
+    fn storeFile(r: *Runner, path: []const u8, bytes: []const u8) void {
+        const dir = r.cache_dir orelse return;
+        atomicWrite(r.io, dir, path, bytes) catch |e| r.diags.warn(r.cache_path, "cannot store '{s}' in the cache: {s}", .{ path, @errorName(e) });
     }
 
     /// Packs, `assets.zig` and the generated sources, sorted by name.
@@ -382,16 +500,24 @@ const Runner = struct {
                 return std.mem.lessThan(u8, x.name, y.name);
             }
         }.less);
+        // Output names must differ on case-insensitive file systems too (macOS, Windows).
+        var lowered: std.StringHashMapUnmanaged([]const u8) = .empty;
         for (files.items, 0..) |f, i| {
             if (!outputs.validName(f.name)) r.diags.err(f.name, "invalid output name", .{});
             if (i > 0 and std.mem.eql(u8, files.items[i - 1].name, f.name)) r.diags.err(f.name, "two assets generate this file", .{});
+            const seen = try lowered.getOrPut(r.a, try std.ascii.allocLowerString(r.a, f.name));
+            if (seen.found_existing and !std.mem.eql(u8, seen.value_ptr.*, f.name)) {
+                r.diags.err(f.name, "differs only by case from the output '{s}' (they would collide on case-insensitive file systems); rename an asset or set `.name`", .{seen.value_ptr.*});
+            }
+            seen.value_ptr.* = f.name;
         }
         return files.items;
     }
 
     fn upToDate(r: *Runner, aggregate: Key, out_dir: ?Io.Dir) !bool {
         const d = out_dir orelse return false;
-        const text = r.cache_dir.readFileAlloc(r.io, "state.txt", r.a, .limited(16 << 20)) catch return false;
+        const cd = r.cache_dir orelse return false;
+        const text = cd.readFileAlloc(r.io, "state.txt", r.a, .limited(16 << 20)) catch return false;
         const state = (try cache.State.decode(r.a, text)) orelse return false;
         if (!std.meta.eql(state.aggregate, aggregate)) return false;
         for (state.files) |f| {
@@ -402,22 +528,49 @@ const Runner = struct {
         return true;
     }
 
-    fn saveState(r: *Runner, aggregate: Key, files: []const OutFile, cache_path: []const u8) !void {
-        _ = cache_path;
+    fn saveState(r: *Runner, files: []const OutFile) !void {
+        const dir = r.cache_dir.?;
         var records: std.ArrayList(cache.State.FileRecord) = .empty;
         for (files) |f| try records.append(r.a, .{ .name = f.name, .key = contentKey(f.bytes), .size = f.bytes.len });
-        const text = try (cache.State{ .aggregate = aggregate, .files = records.items }).encode(r.a);
-        try r.cache_dir.writeFile(r.io, .{ .sub_path = "state.txt", .data = text });
+        // Keys may have changed while baking (UI bundles are keyed by their recorded files): the state holds the final ones.
+        const text = try (cache.State{ .aggregate = r.aggregateKey(), .files = records.items }).encode(r.a);
+        atomicWrite(r.io, dir, "state.txt", text) catch |e| return r.ioFail("write", try r.join(r.cache_path, "state.txt"), e);
 
-        // The cache keeps exactly the objects this run used.
-        var used: std.ArrayList([]const u8) = .empty;
-        for (r.keys) |k| try used.append(r.a, try cache.objectPath(r.a, k));
-        std.mem.sort([]const u8, used.items, {}, outputs.lessThan);
-        const previous = try outputs.readPrevious(r.a, r.io, r.cache_dir);
-        _ = try outputs.removeStale(r.io, r.cache_dir, previous, used.items);
-        try outputs.write(r.a, r.io, r.cache_dir, used.items);
+        // The cache keeps exactly what this run used: whatever else is in `objects/` and `deps/` (objects of old keys,
+        // files a killed run left behind) goes.
+        var objects: std.StringHashMapUnmanaged(void) = .empty;
+        var deps: std.StringHashMapUnmanaged(void) = .empty;
+        for (r.keys, r.base_keys, r.list) |k, base, asset| {
+            try objects.put(r.a, (try cache.objectPath(r.a, k))["objects/".len..], {});
+            if (asset.kind == .ui) try deps.put(r.a, (try cache.depsPath(r.a, base))["deps/".len..], {});
+        }
+        try r.prune("objects", &objects);
+        try r.prune("deps", &deps);
+    }
+
+    fn prune(r: *Runner, sub: []const u8, keep: *const std.StringHashMapUnmanaged(void)) !void {
+        const path = try r.join(r.cache_path, sub);
+        var dir = r.cache_dir.?.openDir(r.io, sub, .{ .iterate = true }) catch |e| switch (e) {
+            error.FileNotFound => return,
+            else => return r.ioFail("open the cache directory", path, e),
+        };
+        defer dir.close(r.io);
+        var doomed: std.ArrayList([]const u8) = .empty;
+        var it = dir.iterate();
+        while (it.next(r.io) catch |e| return r.ioFail("list the cache directory", path, e)) |entry| {
+            if (!keep.contains(entry.name)) try doomed.append(r.a, try r.a.dupe(u8, entry.name));
+        }
+        for (doomed.items) |name| dir.deleteFile(r.io, name) catch {};
     }
 };
+
+/// Writes `bytes` to a new unnamed file and renames it over `sub_path`: readers see the old file or the new one.
+fn atomicWrite(io: Io, dir: Io.Dir, sub_path: []const u8, bytes: []const u8) !void {
+    var af = try dir.createFileAtomic(io, sub_path, .{ .replace = true });
+    defer af.deinit(io);
+    try af.file.writeStreamingAll(io, bytes);
+    try af.replace(io);
+}
 
 fn contentKey(bytes: []const u8) Key {
     var h: cache.Hasher = .{};

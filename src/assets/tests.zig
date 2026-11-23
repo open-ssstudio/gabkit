@@ -187,3 +187,10 @@ test "kinds are stable" {
     try std.testing.expectEqual(@as(u8, 1), @intFromEnum(Kind.texture));
     try std.testing.expectEqual(@as(u8, 13), @intFromEnum(Kind.raw));
 }
+
+test "entry offsets are computed in usize" {
+    // 107,374,183 entries of 40 bytes overflow a u32 product; the offset math must not.
+    const last: u32 = std.math.maxInt(u32);
+    try std.testing.expectEqual(@as(usize, assets.header_size) + @as(usize, last) * assets.entry_size, assets.entryOffset(last));
+    try std.testing.expect(assets.entryOffset(last) > std.math.maxInt(u32));
+}

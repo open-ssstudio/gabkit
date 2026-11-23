@@ -119,6 +119,25 @@ pub fn main(init: std.process.Init) !void {
     const settings_run = try c.bake("out", &.{"--verbose"});
     try expect(settings_run.code == 0 and count(settings_run.out, "  baked ") == 1 and has(settings_run.out, "audio/click.ogg"), "a sidecar edit rebakes only its asset", .{});
 
+    // 3b. A UI bundle depends on files outside its folder (here its palette, through `../`): changing one rebakes it,
+    // and a broken one is reported instead of "up to date".
+    if (overlay != null) {
+        try c.write("src/ui/palette.json", "{\"gold\": \"#FFD701\"}\n");
+        const palette_run = try c.bake("out", &.{"--verbose"});
+        try expect(palette_run.code == 0 and has(palette_run.out, "  baked  ui/menu.ui (ui)") and count(palette_run.out, "  baked ") == 1, "a palette outside the .ui folder rebakes the bundle", .{});
+        try c.write("src/ui/palette.json", "NOT JSON {{{\n");
+        const broken = try c.bake("out", &.{});
+        try expect(broken.code == 1 and has(broken.err, "palette.json"), "a broken palette is reported, not 'up to date'", .{});
+        try c.write("src/ui/palette.json", "{\"gold\": \"#FFD700\"}\n");
+        const restored = try c.bake("out", &.{"--verbose"});
+        try expect(restored.code == 0 and has(restored.out, "  baked  ui/menu.ui (ui)"), "a repaired palette bakes again", .{});
+        const settled = try c.bake("out", &.{});
+        try expect(settled.code == 0 and has(settled.out, "up to date"), "UI bundles with recorded dependencies settle to a no-op", .{});
+    }
+
+    // 3c. Bakes that share one cache take turns: four at once, several rounds, no failures and identical outputs.
+    try concurrent(c);
+
     // 4. A deleted source removes its outputs.
     try expect(c.exists("out/gen/sprite_set_hero.zig"), "sprite set generated source exists before the delete", .{});
     try cwd.deleteTree(io, c.path("src/sprites"));
@@ -168,6 +187,35 @@ pub fn main(init: std.process.Init) !void {
     const orphan = try c.bake("out", &.{});
     try expect(orphan.code == 1 and has(orphan.err, "orphan.png.import.zon: error: settings for 'orphan.png', which does not exist"), "orphan sidecar error", .{});
     std.debug.print("asset-bake e2e: all checks passed\n", .{});
+}
+
+fn concurrent(c: Ctx) !void {
+    const cwd = Io.Dir.cwd();
+    const procs = 4;
+    var round: usize = 0;
+    while (round < 4) : (round += 1) {
+        var children: [procs]std.process.Child = undefined;
+        var outs: [procs][]const u8 = undefined;
+        for (&children, 0..) |*child, n| {
+            outs[n] = try std.fmt.allocPrint(c.a, "shared-out-{d}", .{n});
+            var argv: std.ArrayList([]const u8) = .empty;
+            try argv.appendSlice(c.a, &.{ c.baker, c.path("src"), c.path(outs[n]), "--cache", c.path("shared-cache") });
+            if (c.ui_bake) |ui| try argv.appendSlice(c.a, &.{ "--ui-bake", ui });
+            child.* = try std.process.spawn(c.io, .{ .argv = argv.items, .stdout = .ignore, .stderr = .inherit });
+        }
+        for (&children, 0..) |*child, n| {
+            const term = try child.wait(c.io);
+            try expect(term == .exited and term.exited == 0, "concurrent bake {d} in round {d} failed", .{ n, round });
+        }
+        // Start the next round from a different state: drop the first output so it is rebuilt from the cache.
+        if (round == 1) try cwd.deleteTree(c.io, c.path(outs[0]));
+    }
+    const reference = try c.read("shared-out-0/main.gkpack");
+    for (1..procs) |n| {
+        const name = try std.fmt.allocPrint(c.a, "shared-out-{d}/main.gkpack", .{n});
+        try expect(std.mem.eql(u8, reference, try c.read(name)), "concurrent bakes produced different packs", .{});
+    }
+    std.debug.print("4 concurrent bakes x 4 rounds sharing one cache: all succeeded, identical packs\n\n", .{});
 }
 
 fn alignedCopy(a: Allocator, bytes: []const u8) ![]align(assets.alignment) u8 {

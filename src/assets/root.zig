@@ -88,6 +88,11 @@ pub const Asset = struct {
     payload: []const u8,
 };
 
+/// Byte offset of table entry `index`, computed in `usize` (a `u32` product overflows past 107 million entries).
+pub fn entryOffset(index: u32) usize {
+    return header_size + @as(usize, index) * entry_size;
+}
+
 fn alignUp(n: u64) u64 {
     return (n + (alignment - 1)) & ~@as(u64, alignment - 1);
 }
@@ -119,7 +124,7 @@ pub const Pack = struct {
         var previous: ?Id = null;
         var i: u32 = 0;
         while (i < count) : (i += 1) {
-            const e = table[i * entry_size ..][0..entry_size];
+            const e = table[@as(usize, i) * entry_size ..][0..entry_size];
             const id = std.mem.readInt(u64, e[0..8], .little);
             if (previous) |p| if (id <= p) return error.UnsortedIds;
             previous = id;
@@ -141,7 +146,7 @@ pub const Pack = struct {
     /// The `index`th asset in id order.
     pub fn at(p: Pack, index: u32) Asset {
         std.debug.assert(index < p.count);
-        const e = p.bytes[header_size + @as(usize, index) * entry_size ..][0..entry_size];
+        const e = p.bytes[entryOffset(index)..][0..entry_size];
         const offset: usize = @intCast(std.mem.readInt(u64, e[8..16], .little));
         const size: usize = @intCast(std.mem.readInt(u64, e[16..24], .little));
         return .{
@@ -159,7 +164,7 @@ pub const Pack = struct {
         var hi: u32 = p.count;
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
-            const e = p.bytes[header_size + @as(usize, mid) * entry_size ..][0..8];
+            const e = p.bytes[entryOffset(mid)..][0..8];
             const at_mid = std.mem.readInt(u64, e, .little);
             if (at_mid == id) return p.at(mid);
             if (at_mid < id) lo = mid + 1 else hi = mid;

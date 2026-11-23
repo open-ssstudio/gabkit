@@ -65,8 +65,10 @@ level pack).
 zig build asset-bake -- SOURCE OUT [--check] [--verbose] [--cache DIR] [--ui-bake EXE] [--pack NAME]...
 ```
 
-`OUT` receives `<pack>.gkpack` per pack, `assets.zig`, `gen/*.zig` and `asset-bake.outputs`. `--check` changes nothing and
-exits 0 when OUT is current, 2 when it is out of date, 1 on errors. `--cache` defaults to `OUT/.asset-cache`.
+`OUT` receives `<pack>.gkpack` per pack, `assets.zig`, `gen/*.zig` and `asset-bake.outputs`. `--check` changes nothing (it
+creates no cache, no scratch files that stay) and exits 0 when running the bake would leave every output byte-identical
+(a fresh clone with no cache is current), 2 when an output would change, 1 on errors. `--cache` defaults to
+`OUT/.asset-cache` and must be a different directory than OUT.
 `--ui-bake` is the `ui-bake` executable of the `ui/` package, needed only when the root has `*.ui` folders (`ui/` and
 the root packages depend on each other, so the bake runs it as a subprocess). `--pack NAME` requires that pack to exist.
 
@@ -88,8 +90,10 @@ exe.root_module.addAnonymousImport("main.gkpack", .{ .root_source_file = assets.
 ```
 
 `addAssets` snapshots the source folder, runs the baker as a build step and exposes `directory` (all outputs),
-`pack(b, name)` and `zig_module`. Its incremental cache lives in the consumer's `.zig-cache/asset-bake/<cache_name>`
-(give each call its own `cache_name`); the Zig build cache still skips the whole step when the source did not change.
+`pack(b, name)` and `zig_module`. Its incremental cache lives in the build's local cache, `asset-bake/<cache_name>` (so `--cache-dir` and
+`ZIG_LOCAL_CACHE_DIR` apply, and nothing is written into the source tree). `cache_name` defaults to a hash of `source`;
+two `addAssets` calls in one build need different names (a repeated one is a build error), because two roots sharing a
+cache would prune each other's objects. The Zig build cache still skips the whole step when the source did not change.
 Hence an edited file bakes only its own asset even though the step reruns: `1 baked, 12 cached`.
 
 A game with its own config schemas builds its own baker executable around `gk_asset_bake` (`tools/asset-bake/root.zig`,
@@ -98,16 +102,31 @@ with its `TableDef`s as `main.zig` does) and passes it as `.baker`. The stock ex
 
 ## Incremental cache
 
-Every asset has a 128-bit key over: the baker version, the baker executable's own content hash, the kind, the canonical
-effective settings, the path and name, the bytes of every input file (a sprite folder's frames, a table's dependencies and
-schema, the `ui-bake` executable), and for tables the keys of the tables they depend on. Baked results are objects
-`objects/<key>.gkobj` in the cache directory (checksummed; a damaged object is a miss). A run:
+Every asset has a 128-bit key over: the baker version, the baker executable's own content hash (a game's own baker built
+around `gk_asset_bake` gets this too, unless it sets `Options.identity`; failing to hash the executable is an error), the
+kind, the canonical effective settings, the path and name, and the bytes of every input file. What counts as an input is
+decided per kind: a texture, audio, font, particles, raw or config file is the file itself; a sprite folder and a loc folder
+are their top-level files (dot files included, as sprite-bake reads them); a UI folder is its `*.ui.zon` files below it and
+`fonts.zon`. For tables the key also holds the schema id and the keys of the tables they depend on.
+
+A UI bundle also reads files outside its folder (a palette or rich-names file named with `../`, textures and fonts its
+documents reference). `ui-bake --depfile` lists every file it read; the list is stored in the cache as `deps/<key>.txt`
+and the next run folds those files' contents (or their absence) into the bundle's key, so editing any of them rebakes it.
+(Font files named in `fonts.zon` are only names to the bake and are not inputs.)
+
+Baked results are objects `objects/<key>.gkobj` in the cache directory (checksummed; a damaged object is a miss), written
+through a unique temporary file and renamed. A run holds an exclusive lock on the cache directory (`lock`) from start to
+end, so concurrent bakes that share a cache take turns. A run:
 
 1. scans and keys everything; if the aggregate key matches `state.txt` and every output file still hashes as recorded,
    it prints `up to date (N assets, M packs, nothing to do)` and stops;
-2. otherwise bakes the assets without an object, assembles the packs, and writes only outputs whose bytes differ;
+2. otherwise bakes the assets without an object, assembles the packs, and writes only outputs whose bytes differ, each
+   through a temporary file and a rename (a running game or a watcher sees the old file or the new one);
 3. deletes outputs listed in `asset-bake.outputs` that no longer exist (a deleted source removes its entries, generated
-   files and, when empty, its pack) and prunes unused objects.
+   files and, when empty, its pack) and prunes everything in `objects/` and `deps/` that this run did not use.
+
+Pack names and output file names that differ only by case are errors (they would collide on macOS and Windows).
+File-system failures are reported with the path and the operation (`out/main.gkpack: error: cannot write: ...`).
 
 Warnings are stored with each object and replayed when an asset is taken from the cache, except on the no-op fast path.
 Outputs are deterministic: a fresh bake into another folder is byte-identical.
@@ -131,8 +150,10 @@ O(bytes): a load-time or debug check) complete the API. Texture payloads parse w
 
 The SDL host helper is `host.asset_pack`: `Pack.open(allocator, "main.gkpack")` reads the file through `host.assets` into
 aligned memory; `payload(id, kind)`, `loadTexture(drawer, id)` (PNG, JPEG and ASTC) and `spritePages(set, astc, out)`
-(into caller slices) read from it; `close` frees it. The horde demo (`host/tools/horde.zig`) loads its sprite blob and
-atlas pages this way.
+(into caller slices) read from it; `close` frees it. `loadTexture` returns the texture with its filter, premultiplied flag
+and baked size. The helper reads packs from the `host.assets` root (APK assets on Android). The horde demo
+(`host/tools/horde.zig`) embeds its pack and uses `gk_assets.Pack` directly (no `host.assets`), because it has no asset
+root at run time.
 
 ## Hot reload (A3)
 
