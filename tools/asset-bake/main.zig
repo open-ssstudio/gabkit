@@ -1,0 +1,104 @@
+//! gk-asset-bake SOURCE OUT [--check] [--verbose] [--cache DIR] [--ui-bake EXE] [--pack NAME]...
+//!
+//! The stock executable links GabKit's demo config schemas (`tools/bake/demo_schema.zig`). A game with its own table
+//! schemas builds its own executable around `root.zig` and passes its `TableDef`s (docs/assets.md).
+
+const std = @import("std");
+const bake = @import("root.zig");
+const demo = @import("demo_schema");
+const Io = std.Io;
+
+pub const std_options: std.Options = .{ .logFn = bake.diag.logFn };
+
+const usage =
+    \\Usage: gk-asset-bake SOURCE OUT [--check] [--verbose] [--cache DIR] [--ui-bake EXE] [--pack NAME]...
+    \\
+    \\SOURCE is the asset root. OUT receives <pack>.gkpack per pack, assets.zig (typed ids), gen/*.zig and
+    \\asset-bake.outputs. Only assets whose inputs, settings or baker changed are baked again.
+    \\  --check       change nothing; exit 0 when OUT is current, 2 when it is out of date, 1 on errors
+    \\  --verbose     list each asset as baked or cached
+    \\  --cache DIR   where baked objects are kept (default OUT/.asset-cache)
+    \\  --ui-bake EXE the ui-bake executable of the gabkit_ui package (needed for *.ui folders)
+    \\  --pack NAME   require that pack to exist; repeatable
+    \\
+;
+
+const table_defs = [_]bake.tables.TableDef{
+    bake.tables.tableDef(demo.Faction),
+    bake.tables.tableDef(demo.Skill),
+    bake.tables.tableDef(demo.Unit),
+};
+
+pub fn main(init: std.process.Init) !void {
+    const gpa = init.gpa;
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    var out_buf: [4096]u8 = undefined;
+    var err_buf: [4096]u8 = undefined;
+    var out = Io.File.stdout().writer(io, &out_buf);
+    var err = Io.File.stderr().writer(io, &err_buf);
+
+    var opts: bake.Options = .{ .source = "", .out = "", .tables = &table_defs };
+    var packs: std.ArrayList([]const u8) = .empty;
+    var positional: usize = 0;
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--help")) {
+            try Io.File.stdout().writeStreamingAll(io, usage);
+            return;
+        } else if (std.mem.eql(u8, arg, "--check")) {
+            opts.check = true;
+        } else if (std.mem.eql(u8, arg, "--verbose")) {
+            opts.verbose = true;
+        } else if (std.mem.eql(u8, arg, "--cache") or std.mem.eql(u8, arg, "--ui-bake") or std.mem.eql(u8, arg, "--pack")) {
+            i += 1;
+            if (i >= args.len) return fail(io, "{s} needs a value", .{arg});
+            if (arg[2] == 'c') opts.cache = args[i] else if (arg[2] == 'u') opts.ui_bake = args[i] else try packs.append(init.arena.allocator(), args[i]);
+        } else if (arg.len > 0 and arg[0] == '-') {
+            return fail(io, "unknown option '{s}'", .{arg});
+        } else {
+            switch (positional) {
+                0 => opts.source = arg,
+                1 => opts.out = arg,
+                else => return fail(io, "unexpected argument '{s}'", .{arg}),
+            }
+            positional += 1;
+        }
+    }
+    if (positional != 2) {
+        try Io.File.stderr().writeStreamingAll(io, usage);
+        std.process.exit(2);
+    }
+    opts.require_packs = packs.items;
+    opts.identity = selfIdentity(gpa, io);
+
+    const outcome = try bake.run(gpa, io, opts, &out.interface, &err.interface);
+    try out.interface.flush();
+    try err.interface.flush();
+    switch (outcome.status) {
+        .ok => {},
+        .errors => {
+            err.interface.print("asset-bake: {d} error(s), {d} warning(s); nothing written\n", .{ outcome.errors, outcome.warnings }) catch {};
+            err.interface.flush() catch {};
+            std.process.exit(1);
+        },
+        .out_of_date => std.process.exit(2),
+    }
+}
+
+fn fail(io: Io, comptime fmt: []const u8, args: anytype) noreturn {
+    var buf: [512]u8 = undefined;
+    const text = std.fmt.bufPrint(&buf, "gk-asset-bake: " ++ fmt ++ "\n", args) catch "gk-asset-bake: bad arguments\n";
+    Io.File.stderr().writeStreamingAll(io, text) catch {};
+    std.process.exit(2);
+}
+
+/// A hash of this executable: a rebuilt baker may bake differently, so it invalidates the cache.
+fn selfIdentity(gpa: std.mem.Allocator, io: Io) bake.cache.Key {
+    const path = std.process.executablePathAlloc(io, gpa) catch return .{ 0, 0 };
+    defer gpa.free(path);
+    var h: bake.cache.Hasher = .{};
+    bake.cache.hashFile(gpa, io, Io.Dir.cwd(), path, &h) catch return .{ 0, 0 };
+    return h.final();
+}

@@ -236,7 +236,7 @@ fn scaledPivot(pivot: f32, scale: Scale) f32 {
     return @floatCast(numerator / @as(f128, @floatFromInt(scale.den)));
 }
 
-fn downscale(a: Allocator, src: Source, scale: Scale, premultiply: bool) !Source {
+pub fn downscale(a: Allocator, src: Source, scale: Scale, premultiply: bool) !Source {
     const num: u64 = scale.num;
     const den: u64 = scale.den;
     const left: u64 = src.trim_x;

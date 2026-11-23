@@ -25,6 +25,7 @@ const mods = [_]Mod{
     .{ .name = "gk_ui_policy", .path = "src/ui_policy/root.zig", .deps = &.{ "gk_foundation", "gk_collections", "gk_rng", "gk_motion" } },
     .{ .name = "gk_numfmt", .path = "src/numfmt/root.zig", .deps = &.{} },
     .{ .name = "gk_loc", .path = "src/loc/root.zig", .deps = &.{ "gk_hash", "gk_numfmt" } },
+    .{ .name = "gk_assets", .path = "src/assets/root.zig", .deps = &.{"gk_hash"} },
     .{ .name = "gk_particles", .path = "src/particles/root.zig", .deps = &.{ "gk_anim", "gk_collections", "gk_rng", "gk_motion" } },
 };
 
@@ -185,6 +186,7 @@ pub fn build(b: *std.Build) void {
         });
         const loc_baker = b.addExecutable(.{ .name = "gk-loc-bake", .root_module = loc_baker_module }).getEmittedBin();
         b.addNamedLazyPath("gk-loc-bake", loc_baker);
+        addAssetBake(b, host_gabkit, stb, astcenc, host_anim, text_api, test_all);
         if (b.isRoot()) {
             const loc_run = b.addRunFile(loc_baker);
             loc_run.addPassthruArgs();
@@ -691,4 +693,181 @@ fn addSpriteBakeTests(b: *std.Build, stb: *std.Build.Dependency, astcenc: AstcEn
             .install_subdir = dir.subdir,
         }).step);
     }
+}
+
+// --- asset baker -------------------------------------------------------------------------------------------------
+
+pub const AssetsOptions = struct {
+    /// The asset root (docs/assets.md): folders of textures, audio, sprite sets, configs, loc catalogs and UI bundles.
+    source: std.Build.LazyPath,
+    /// Packs that must exist. Documents which packs the game loads; a pack with no assets fails the bake.
+    packs: []const []const u8 = &.{},
+    /// Names this asset root's incremental cache under the build cache (`asset-bake/<cache_name>`). Give each
+    /// `addAssets` call in one build its own.
+    cache_name: []const u8 = "default",
+    /// The `ui-bake` executable, needed only when the root holds `*.ui` folders (the gabkit_ui package names it
+    /// `ui-bake`).
+    ui_bake: ?std.Build.LazyPath = null,
+    /// Extra imports of the generated module, for generated sources that need them (a UI bundle's bindings import
+    /// `gk_ui`).
+    imports: []const std.Build.Module.Import = &.{},
+    /// A game's own baker executable (built around `gk_asset_bake` with its config schemas) instead of `gk-asset-bake`.
+    baker: ?std.Build.LazyPath = null,
+};
+
+pub const BakedAssets = struct {
+    /// Holds `<pack>.gkpack`, `assets.zig`, `gen/` and `asset-bake.outputs`.
+    directory: std.Build.LazyPath,
+    /// `assets.zig`: typed ids per kind and the generated per-asset sources. Imports `gk_anim` and `gk_loc`.
+    zig_module: *std.Build.Module,
+
+    pub fn pack(self: BakedAssets, b: *std.Build, name: []const u8) std.Build.LazyPath {
+        return self.directory.path(b, b.fmt("{s}.gkpack", .{name}));
+    }
+};
+
+pub fn addAssets(b: *std.Build, dep: *std.Build.Dependency, options: AssetsOptions) BakedAssets {
+    return runAssetBake(b, options.baker orelse dep.namedLazyPath("gk-asset-bake"), dep.module("gk_anim"), dep.module("gk_loc"), options);
+}
+
+fn runAssetBake(b: *std.Build, baker: std.Build.LazyPath, anim: *std.Build.Module, loc: *std.Build.Module, options: AssetsOptions) BakedAssets {
+    const run = b.addRunFile(baker);
+    // Snapshot the sources: Run hashes directory arguments by path, and edits must change it.
+    const snapshot = b.addWriteFiles().addCopyDirectory(options.source, "assets", .{});
+    run.addDirectoryArg2(snapshot, .{ .make_absolute = true });
+    const output = run.addOutputDirectoryArg2("assets", .{ .make_absolute = true });
+    // The incremental cache outlives any one output directory, so it lives in the consumer's `.zig-cache`, not in the
+    // step's own directory. It is a pure function of the sources and does not affect what the step produces.
+    run.setCwd(b.path("."));
+    run.addArgs(&.{ "--cache", b.fmt(".zig-cache/asset-bake/{s}", .{options.cache_name}) });
+    if (options.ui_bake) |exe| {
+        run.addArg("--ui-bake");
+        run.addFileArg(exe);
+    }
+    for (options.packs) |name| run.addArgs(&.{ "--pack", name });
+    return .{
+        .directory = output,
+        .zig_module = b.createModule(.{
+            .root_source_file = output.path(b, "assets.zig"),
+            .imports = std.mem.concat(b.allocator, std.Build.Module.Import, &.{
+                &.{ .{ .name = "gk_anim", .module = anim }, .{ .name = "gk_loc", .module = loc } },
+                options.imports,
+            }) catch @panic("OOM"),
+        }),
+    };
+}
+
+fn addAssetBake(
+    b: *std.Build,
+    host_gabkit: *std.Build.Module,
+    stb: *std.Build.Dependency,
+    astcenc: AstcEncoder,
+    anim: *std.Build.Module,
+    text_api: *std.Build.Module,
+    test_all: *std.Build.Step,
+) void {
+    const host = b.graph.host;
+    const sprite_lib = spriteBakeModule(b, stb, astcenc, anim, "lib.zig", .ReleaseSafe);
+    const loc_lib = b.createModule(.{
+        .root_source_file = b.path("tools/loc-bake/root.zig"),
+        .target = host,
+        .optimize = .ReleaseSafe,
+        .imports = &.{
+            .{ .name = "gk_loc", .module = host_gabkit.import_table.get("gk_loc").? },
+            .{ .name = "gk_ui_text_api", .module = text_api },
+        },
+    });
+    const demo_schema = b.createModule(.{
+        .root_source_file = b.path("tools/bake/demo_schema.zig"),
+        .target = host,
+        .optimize = .ReleaseSafe,
+        .imports = &.{.{ .name = "gabkit", .module = host_gabkit }},
+    });
+    const imports: []const std.Build.Module.Import = &.{
+        .{ .name = "gabkit", .module = host_gabkit },
+        .{ .name = "gk_assets", .module = host_gabkit.import_table.get("gk_assets").? },
+        .{ .name = "sprite_bake", .module = sprite_lib },
+        .{ .name = "loc_bake", .module = loc_lib },
+        .{ .name = "demo_schema", .module = demo_schema },
+    };
+    // The baker as a library: a game builds its own executable around it to bake its own config schemas.
+    const lib_module = b.createModule(.{
+        .root_source_file = b.path("tools/asset-bake/root.zig"),
+        .target = host,
+        .optimize = .ReleaseSafe,
+        .imports = imports,
+    });
+    b.modules.put(b.allocator, "gk_asset_bake", lib_module) catch @panic("OOM");
+    const baker = b.addExecutable(.{
+        .name = "gk-asset-bake",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/asset-bake/main.zig"),
+            .target = host,
+            .optimize = .ReleaseSafe,
+            .imports = imports,
+        }),
+    }).getEmittedBin();
+    b.addNamedLazyPath("gk-asset-bake", baker);
+
+    const e2e = b.addExecutable(.{
+        .name = "asset-bake-e2e",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/asset-bake/e2e.zig"),
+            .target = host,
+            .optimize = .Debug,
+            .imports = &.{.{ .name = "gk_assets", .module = host_gabkit.import_table.get("gk_assets").? }},
+        }),
+    });
+    b.addNamedLazyPath("gk-asset-bake-e2e", e2e.getEmittedBin());
+    if (!b.isRoot()) return;
+
+    const run = b.addRunFile(baker);
+    run.addPassthruArgs();
+    run.has_side_effects = true;
+    b.step("asset-bake", "Run the asset baker: asset-bake -- SOURCE OUT [--check] [--verbose] [--cache DIR] [--ui-bake EXE] [--pack NAME]").dependOn(&run.step);
+
+    const unit = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("tools/asset-bake/root.zig"),
+        .target = host,
+        .optimize = .Debug,
+        .imports = imports,
+    }) }));
+    const step = b.step("test-asset-bake", "Run the asset baker's unit tests and the incremental bake proof");
+    step.dependOn(&unit.step);
+    test_all.dependOn(&unit.step);
+
+    // End to end through the executable: tests/fixtures/assets-project, without its UI bundle (the UI package's
+    // `test-assets` step bakes the whole project with ui-bake).
+    const e2e_run = b.addRunArtifact(e2e);
+    e2e_run.addFileArg(baker);
+    // Snapshot the fixture so edits to it rerun the proof.
+    e2e_run.addDirectoryArg2(b.addWriteFiles().addCopyDirectory(b.path("tests/fixtures/assets-project"), "assets-project", .{}), .{ .make_absolute = true });
+    e2e_run.addArg(".zig-cache/asset-bake-e2e");
+    e2e_run.has_side_effects = true;
+    step.dependOn(&e2e_run.step);
+    test_all.dependOn(&e2e_run.step);
+
+    // The build helper inside the Zig build cache: bake the fixture with `addAssets`' machinery and compile a test
+    // against the packs and the generated module.
+    const host_anim = host_gabkit.import_table.get("gk_anim").?;
+    const host_loc = host_gabkit.import_table.get("gk_loc").?;
+    const baked = runAssetBake(b, baker, host_anim, host_loc, .{
+        .source = b.path("tests/fixtures/assets-project"),
+        .cache_name = "build-test",
+        .packs = &.{ "main", "boot" },
+    });
+    const build_test = b.createModule(.{
+        .root_source_file = b.path("tools/asset-bake/build_test.zig"),
+        .target = host,
+        .optimize = .Debug,
+        .imports = &.{
+            .{ .name = "gk_assets", .module = host_gabkit.import_table.get("gk_assets").? },
+            .{ .name = "assets", .module = baked.zig_module },
+        },
+    });
+    build_test.addAnonymousImport("main.gkpack", .{ .root_source_file = baked.pack(b, "main") });
+    build_test.addAnonymousImport("boot.gkpack", .{ .root_source_file = baked.pack(b, "boot") });
+    const build_run = b.addRunArtifact(b.addTest(.{ .root_module = build_test }));
+    step.dependOn(&build_run.step);
+    test_all.dependOn(&build_run.step);
 }

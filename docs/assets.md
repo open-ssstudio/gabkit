@@ -1,0 +1,154 @@
+# Unified asset bake
+
+`gk-asset-bake` turns one asset root (a folder of source files) into packs, typed ids and generated Zig sources. It is
+incremental: a second run with nothing changed says so and writes nothing, and changing one file bakes only the assets
+that depend on it. The runtime side is `gk_assets` (headless: std and `gk_hash` only); the SDL host opens a pack through
+`host.assets`.
+
+Pack format: [`formats/asset-pack.md`](formats/asset-pack.md). The per-kind bakers it drives are existing libraries:
+sprite-bake ([anim.md](anim.md)), loc-bake ([loc.md](loc.md)), the config baker, particles validation and `ui-bake`
+([ui-stack.md](ui-stack.md)).
+
+## Asset root
+
+The kind of an asset comes from its extension or its folder name.
+
+| Source | Kind | Notes |
+|---|---|---|
+| `*.png`, `*.jpg`, `*.jpeg` | `texture` | |
+| `*.ogg`, `*.wav`, `*.flac`, `*.mp3` | `audio` | Packed as is |
+| `*.ttf`, `*.otf`, `*.ttc` | `font` | Packed as is |
+| `*.fx.zon` | `particles` | Validated with `particles.load` |
+| `*.table.json`, `*.table.csv` | `config_table` | Needs `.table` in its sidecar |
+| `*.constants.json` | `config_constants` | |
+| `<name>.sprites/` | `sprite_set` | Frames or a sheet plus `sprites.anim.zon` (sprite-bake input) |
+| `<name>.loc/` | `loc` | Lokate GabKit output folder (loc-bake input) |
+| `<name>.ui/` | `ui` | `*.ui.zon` and `fonts.zon`; baked with `ui-bake` |
+| anything else | error | Give it a sidecar `.kind = .raw`, or list it under `.ignore` |
+
+Files starting with a dot are skipped. The asset name is the file stem (`hero.png` gives `hero`, `balance.constants.json`
+gives `balance`); `.name` in a sidecar overrides it. Two assets of one kind with one name, or any two paths with one id,
+are bake errors that name both files. A `.ui` folder's own images and fonts are also scanned as assets.
+
+## Import settings
+
+Settings layer, later overriding earlier, field by field:
+
+1. the defaults in the settings struct;
+2. `folder.import.zon` in each directory from the root down (nearer folders override farther ones);
+3. the asset's sidecar `<file>.import.zon` (`hero.png.import.zon`, `hero.sprites.import.zon`).
+
+All files are Zig object literals. Unknown keys, unknown kinds, a sidecar with no asset and a settings file that does not
+parse are errors that name the file (with line and column when known).
+
+`folder.import.zon` fields: `.pack` (default pack of the folder and below), `.ignore` (file suffixes skipped here and
+below, no dot added), and one optional struct per kind (`.texture = .{ .astc = .@"4x4" }`) that sets defaults for that
+kind. Sidecar fields: `.pack`, `.name`, `.kind` plus the kind's own settings.
+
+| Kind | Settings (default) |
+|---|---|
+| texture | `.filter` linear\|nearest (linear), `.mips` (false), `.premultiply` (false, PNG), `.astc` none\|4x4\|5x5\|6x6\|8x8 (none, PNG), `.max_size` (0: keep) |
+| sprite_set | `.format` png\|caelus\|aseprite, `.manifest`, `.descriptor` ("sheet.json"), `.image`, `.page_size` (2048), `.padding` (1), `.premultiply` (true), `.scale` ("" or "0.5", "1/2"), `.astc`, `.png_fallback` |
+| audio | `.stream` (false): sets the stream flag |
+| font, particles, raw | none |
+| config_table | `.table` (required: a schema name registered with the baker), `.index` auto\|sequential\|ranges\|sorted, `.deps` (stems of tables it references), `.keys` (name of a generated key enum) |
+| config_constants | `.f32` (false) |
+| loc | `.fallback` source\|key, `.missing` warn\|err, `.pseudo`, `.length` |
+| ui | `.fonts`, `.palette`, `.rich_names`, `.verify` (true) |
+
+The default pack is `main`. Every asset belongs to exactly one pack; a pack is a scope loaded together (a boot pack, a
+level pack).
+
+## Running it
+
+```bash
+zig build asset-bake -- SOURCE OUT [--check] [--verbose] [--cache DIR] [--ui-bake EXE] [--pack NAME]...
+```
+
+`OUT` receives `<pack>.gkpack` per pack, `assets.zig`, `gen/*.zig` and `asset-bake.outputs`. `--check` changes nothing and
+exits 0 when OUT is current, 2 when it is out of date, 1 on errors. `--cache` defaults to `OUT/.asset-cache`.
+`--ui-bake` is the `ui-bake` executable of the `ui/` package, needed only when the root has `*.ui` folders (`ui/` and
+the root packages depend on each other, so the bake runs it as a subprocess). `--pack NAME` requires that pack to exist.
+
+All bakers report through one diagnostic format, `path[:line:col]: error|warning: message`, sorted by location; the
+output of the third-party bakers' logging is captured into it. A bake with errors writes nothing and leaves the previous
+outputs in place.
+
+### In a game's build
+
+```zig
+const assets = gabkit.addAssets(b, gabkit_dep, .{
+    .source = b.path("assets"),
+    .packs = &.{ "main", "boot" },
+    .ui_bake = ui_dep.artifact("ui-bake").getEmittedBin(), // only with *.ui folders
+    .imports = &.{.{ .name = "gk_ui", .module = gk_ui }},   // what the generated bindings import
+});
+exe.root_module.addImport("assets", assets.zig_module);      // typed ids
+exe.root_module.addAnonymousImport("main.gkpack", .{ .root_source_file = assets.pack(b, "main") }); // or install it
+```
+
+`addAssets` snapshots the source folder, runs the baker as a build step and exposes `directory` (all outputs),
+`pack(b, name)` and `zig_module`. Its incremental cache lives in the consumer's `.zig-cache/asset-bake/<cache_name>`
+(give each call its own `cache_name`); the Zig build cache still skips the whole step when the source did not change.
+Hence an edited file bakes only its own asset even though the step reruns: `1 baked, 12 cached`.
+
+A game with its own config schemas builds its own baker executable around `gk_asset_bake` (`tools/asset-bake/root.zig`,
+with its `TableDef`s as `main.zig` does) and passes it as `.baker`. The stock executable links the demo schemas of
+`tools/bake/demo_schema.zig`.
+
+## Incremental cache
+
+Every asset has a 128-bit key over: the baker version, the baker executable's own content hash, the kind, the canonical
+effective settings, the path and name, the bytes of every input file (a sprite folder's frames, a table's dependencies and
+schema, the `ui-bake` executable), and for tables the keys of the tables they depend on. Baked results are objects
+`objects/<key>.gkobj` in the cache directory (checksummed; a damaged object is a miss). A run:
+
+1. scans and keys everything; if the aggregate key matches `state.txt` and every output file still hashes as recorded,
+   it prints `up to date (N assets, M packs, nothing to do)` and stops;
+2. otherwise bakes the assets without an object, assembles the packs, and writes only outputs whose bytes differ;
+3. deletes outputs listed in `asset-bake.outputs` that no longer exist (a deleted source removes its entries, generated
+   files and, when empty, its pack) and prunes unused objects.
+
+Warnings are stored with each object and replayed when an asset is taken from the cache, except on the no-op fast path.
+Outputs are deterministic: a fresh bake into another folder is byte-identical.
+
+## Ids and the generated module
+
+`assets.zig` holds `Pack` (an enum of the packs), one `enum(u64)` per kind (`Texture`, `SpriteSet`, `Audio`, ...) whose
+tags are the ids (`assets.Texture.hero.id()`), an `entries` table (`path`, `id`, `pack`) and an `@import` of every
+generated per-asset source (`gen/config_table_units.zig`, `gen/loc_ui.zig`, `gen/sprite_set_hero.zig`,
+`gen/ui_menu.zig`, ...). Ids are `gk_assets.idOfPath(path)`; a collision is a bake error.
+
+## Runtime (`gk_assets`)
+
+```zig
+const pack = try gk_assets.Pack.parse(bytes); // bytes 16-aligned; validates once
+const a = pack.findKind(ids.Texture.hero.id(), .texture) orelse return error.Missing;
+```
+
+`find` is a binary search over the table with no allocation; `at(i)`, `len()` and `verify()` (checks every content hash,
+O(bytes): a load-time or debug check) complete the API. Texture payloads parse with `gk_assets.texture.parse`.
+
+The SDL host helper is `host.asset_pack`: `Pack.open(allocator, "main.gkpack")` reads the file through `host.assets` into
+aligned memory; `payload(id, kind)`, `loadTexture(drawer, id)` (PNG, JPEG and ASTC) and `spritePages(set, astc, out)`
+(into caller slices) read from it; `close` frees it. The horde demo (`host/tools/horde.zig`) loads its sprite blob and
+atlas pages this way.
+
+## Hot reload (A3)
+
+The pack stores each payload's content hash and the bake only changes the packs and `gen/` files that really changed.
+A watcher reruns the same incremental bake on a file change (a no-change run is cheap) and compares the new pack's entry
+hashes with the loaded one: the ids whose hash changed are the assets to reload, found by binary search. Typed ids do
+not change on an edit, so game code keeps its handles.
+
+## Verify
+
+```bash
+zig build test-asset-bake --summary all     # unit tests, the end-to-end incremental proof, the build helper in the Zig cache
+cd ui && zig build test-assets              # the same with a UI bundle (needs ui-bake)
+cd host && zig build test --summary all     # host pack helper
+```
+
+`tests/fixtures/assets-project/` has every kind except UI; `tests/fixtures/assets-project-ui/` adds the UI bundle. The
+end-to-end driver (`tools/asset-bake/e2e.zig`) bakes the fixture, bakes again (a no-op), changes one file (only it
+rebakes), changes one sidecar, deletes a source (outputs removed), and checks the error cases.

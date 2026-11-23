@@ -26,7 +26,8 @@ game stays as the parity reference on the C ABI and GabKit.Mono until snkrx dele
 | Frame-by-frame sprites: sprite-bake, scale, `anim` players, host sprite loading | `docs/anim.md` |
 | Particle effects: `.zon` format, modules, `particles.System`, hot reload, `fx-preview`, particles vs Effekseer | `docs/particles.md` |
 | Localization: Lokate GabKit output, `gk-loc-bake`, `Catalog`, generated key enums, `gk_ui.LocBridge`, pseudo-locale | `docs/loc.md` |
-| On-disk formats (config blob, save, recording, `.uib`, sprite set, locale blob) | `docs/formats/*.md` |
+| Asset bake: asset root, import settings, ids, packs, `gk_assets`, incremental cache, `addAssets` | `docs/assets.md` |
+| On-disk formats (config blob, save, recording, `.uib`, sprite set, locale blob, asset pack) | `docs/formats/*.md` |
 
 One home per fact: change the owning doc and link to it. If a doc disagrees with the code, the code wins; fix the doc in
 the same change. A module the catalog has not built is "to port"; never describe an API that does not exist.
@@ -40,6 +41,7 @@ the same change. A module the catalog has not built is "to port"; never describe
 | `tools/bake`, `tools/bindgen` | Config baker CLI (`gk-bake`); generator of `gabkit.h` and `GabKit.g.cs` |
 | `tools/loc-bake` | Localization baker (`zig build loc-bake`, `gabkit.addLocCatalog`): Lokate GabKit output to `.gkloc` blobs per locale, a typed key module and a missing-cell report |
 | `tools/sprite-bake` | Sprite set baker (`zig build sprite-bake`, `gabkit.addSpriteSet`): frames or sheets to `.gkss`, atlas pages, typed Zig ids |
+| `tools/asset-bake` | Unified incremental asset baker (`zig build asset-bake`, `gabkit.addAssets`): textures, audio, fonts, sprites, configs, loc, particles, UI to `.gkpack` packs, typed ids and generated sources; runtime in `src/assets` (`gk_assets`) |
 | `tools/render-bench` | Device GPU benchmark (separate package) |
 | `mono/` | GabKit.Mono (C# for MonoGame hosts) and its pixel-conformance app |
 | `gum/` | Gum-format UI runtime, a separate package (baker, layout, raylib backend, bench, shot) |
@@ -59,6 +61,8 @@ from the release steps listed below, which every agent runs identically.
 zig build test --summary all                 # root: every module (headless)
 zig build test-<module>                      # one module
 zig build test-sprite-bake                   # sprite baker: import, pack, scale
+zig build test-asset-bake                    # asset baker: scan, cache, packs, incremental e2e, build helper
+cd ui && zig build test-assets               # asset bake with a UI bundle (ui-bake)
 cd host && zig build test-anim-edit            # animation editor: manifest model, project discovery, pivots, headless UI shot and sessions
 zig build cross                              # libgabkit for Android (arm64, x86_64, armv7; API 29) and iOS
 cd gum && zig build test --summary all       # Gum runtime (test-core: no GL window)

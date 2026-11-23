@@ -4,6 +4,7 @@ pub const text = @import("gk_ui_text");
 pub const input = @import("gk_ui_policy").input;
 pub const safe_area = @import("gk_ui_policy").safe_area;
 pub const assets = @import("src/assets.zig");
+pub const asset_pack = @import("src/asset_pack.zig");
 pub const crash = @import("src/crash.zig");
 pub const share = @import("src/share.zig");
 pub const keyboard = @import("src/keyboard.zig");
@@ -49,6 +50,7 @@ test {
     _ = @import("src/gpu/batch.zig");
     _ = @import("tests/drawer.zig");
     _ = @import("tests/assets.zig");
+    _ = @import("tests/asset_pack.zig");
     if (@import("host_options").effekseer) {
         _ = @import("tests/efk.zig");
         _ = @import("tests/efk_render.zig");
