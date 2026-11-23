@@ -68,7 +68,9 @@ zig build asset-bake -- SOURCE OUT [--check] [--verbose] [--cache DIR] [--ui-bak
 `OUT` receives `<pack>.gkpack` per pack, `assets.zig`, `gen/*.zig` and `asset-bake.outputs`. `--check` changes nothing (it
 creates no cache, no scratch files that stay) and exits 0 when running the bake would leave every output byte-identical
 (a fresh clone with no cache is current), 2 when an output would change, 1 on errors. `--cache` defaults to
-`OUT/.asset-cache` and must be a different directory than OUT.
+`OUT/.asset-cache` and must be a different directory than OUT. A check takes no lock, so it can run next to a bake; its
+UI scratch space is `<cache>/tmp-check/` (a bake's is `<cache>/tmp/`, cleared under the lock; leftovers of a killed check
+older than a day are cleared too), and each run deletes only the scratch directories it made.
 `--ui-bake` is the `ui-bake` executable of the `ui/` package, needed only when the root has `*.ui` folders (`ui/` and
 the root packages depend on each other, so the bake runs it as a subprocess). `--pack NAME` requires that pack to exist.
 
@@ -91,7 +93,7 @@ exe.root_module.addAnonymousImport("main.gkpack", .{ .root_source_file = assets.
 
 `addAssets` snapshots the source folder, runs the baker as a build step and exposes `directory` (all outputs),
 `pack(b, name)` and `zig_module`. Its incremental cache lives in the build's local cache, `asset-bake/<cache_name>` (so `--cache-dir` and
-`ZIG_LOCAL_CACHE_DIR` apply, and nothing is written into the source tree). `cache_name` defaults to a hash of `source`;
+`ZIG_LOCAL_CACHE_DIR` apply, and nothing is written into the source tree). `cache_name` defaults to a hash that identifies `source` (owning package and path, or the generated-file index);
 two `addAssets` calls in one build need different names (a repeated one is a build error), because two roots sharing a
 cache would prune each other's objects. The Zig build cache still skips the whole step when the source did not change.
 Hence an edited file bakes only its own asset even though the step reruns: `1 baked, 12 cached`.
@@ -106,12 +108,16 @@ Every asset has a 128-bit key over: the baker version, the baker executable's ow
 around `gk_asset_bake` gets this too, unless it sets `Options.identity`; failing to hash the executable is an error), the
 kind, the canonical effective settings, the path and name, and the bytes of every input file. What counts as an input is
 decided per kind: a texture, audio, font, particles, raw or config file is the file itself; a sprite folder and a loc folder
-are their top-level files (dot files included, as sprite-bake reads them); a UI folder is its `*.ui.zon` files below it and
-`fonts.zon`. For tables the key also holds the schema id and the keys of the tables they depend on.
+are their top-level files (dot files included, as sprite-bake reads them); a UI folder is every file below it except
+sidecars (`ui-bake` may open any of them). For tables the key also holds the schema id and the keys of the tables they depend on.
 
 A UI bundle also reads files outside its folder (a palette or rich-names file named with `../`, textures and fonts its
 documents reference). `ui-bake --depfile` lists every file it read; the list is stored in the cache as `deps/<key>.txt`
-and the next run folds those files' contents (or their absence) into the bundle's key, so editing any of them rebakes it.
+and the next run folds those files' contents (or their absence) into the bundle's key, so editing any of them rebakes it. A file
+inside the asset root is recorded relative to it (so the record is valid for any copy of the project: the build system
+hands the baker a new snapshot directory per source change), a file outside stays an absolute path. If an input changes
+while the bundle is being baked (a file time newer than the start of the bake), the result is used for this run but not
+cached, no run state is saved, and a warning says to bake again.
 (Font files named in `fonts.zon` are only names to the bake and are not inputs.)
 
 Baked results are objects `objects/<key>.gkobj` in the cache directory (checksummed; a damaged object is a miss), written
@@ -124,6 +130,11 @@ end, so concurrent bakes that share a cache take turns. A run:
    through a temporary file and a rename (a running game or a watcher sees the old file or the new one);
 3. deletes outputs listed in `asset-bake.outputs` that no longer exist (a deleted source removes its entries, generated
    files and, when empty, its pack) and prunes everything in `objects/` and `deps/` that this run did not use.
+
+On a file system without locks the run warns and continues unlocked; concurrent bakes sharing such a cache are then not
+safe. On Windows, replacing an output fails with an access error while a process holds the file open without delete
+sharing (a game that has mapped or opened the pack); the hot-reload watcher (A3) has to open packs shareably or bake into
+a separate directory.
 
 Pack names and output file names that differ only by case are errors (they would collide on macOS and Windows).
 File-system failures are reported with the path and the operation (`out/main.gkpack: error: cannot write: ...`).

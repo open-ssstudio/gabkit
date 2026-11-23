@@ -231,6 +231,7 @@ const Scanner = struct {
             return;
         }
         if (!s.validPathSettings(path, sidecar_path, effective)) return;
+        if (sub) |d| if (effective == .sprite_set and !s.validDescriptorImage(d, path, effective.sprite_set)) return;
         const chosen_name = if (common.name) |n| (if (n.len != 0) n else stem) else stem;
         const files = if (sub) |d| try s.listFiles(d, path, kind) else try s.a.dupe([]const u8, &.{path});
         try s.found.append(s.a, .{
@@ -270,10 +271,26 @@ const Scanner = struct {
         return ok;
     }
 
+    /// The sheet image a sprite descriptor names (`meta.image`) is read by sprite-bake like the `.image` setting: a plain
+    /// file name in the folder. A descriptor that cannot be read or parsed is left for the bake to report.
+    fn validDescriptorImage(s: *Scanner, dir: Io.Dir, path: []const u8, v: settings.SpriteSet) bool {
+        if (v.descriptor.len == 0 or v.image.len != 0 or !validSpriteFile(v.descriptor)) return true;
+        const json = dir.readFileAlloc(s.io, v.descriptor, s.a, .limited(32 << 20)) catch return true;
+        const root = std.json.parseFromSliceLeaky(std.json.Value, s.a, json, .{}) catch return true;
+        if (root != .object) return true;
+        const meta = root.object.get("meta") orelse return true;
+        if (meta != .object) return true;
+        const image = meta.object.get("image") orelse return true;
+        if (image != .string or validSpriteFile(image.string)) return true;
+        const file = s.join(path, v.descriptor) catch return true;
+        s.diags.err(file, "`meta.image` = '{s}' must be a plain file name inside {s}", .{ image.string, path });
+        return false;
+    }
+
     /// The files a folder asset's baker reads, as paths from the asset root, sorted. Each baker's own rule decides:
-    /// sprite-bake and loc-bake read the folder's top-level files (dot files included), `ui-bake` every `*.ui.zon` below
-    /// the folder plus the default font map `fonts.zon`. Files outside the folder that a UI bundle references are found by
-    /// `ui-bake` itself (its dependency list), not here.
+    /// sprite-bake and loc-bake read the folder's top-level files (dot files included). `ui-bake` may open any file below
+    /// the folder (textures, fonts, documents), so a UI folder lists every file in it except sidecars. Files outside the
+    /// folder that a UI bundle references are found by `ui-bake` itself (its dependency list), not here.
     fn listFiles(s: *Scanner, dir: Io.Dir, rel: []const u8, kind: AssetKind) ![]const []const u8 {
         var out: std.ArrayList([]const u8) = .empty;
         if (kind == .ui) {
@@ -281,7 +298,7 @@ const Scanner = struct {
             defer walker.deinit();
             while (try walker.next(s.io)) |e| {
                 if (e.kind != .file and e.kind != .sym_link) continue;
-                if (std.mem.endsWith(u8, e.basename, ".ui.zon") or std.mem.eql(u8, e.path, "fonts.zon")) try s.listed(&out, rel, e.path);
+                if (!std.mem.endsWith(u8, e.basename, sidecar_suffix)) try s.listed(&out, rel, e.path);
             }
         } else {
             var it = dir.iterate();
@@ -459,6 +476,8 @@ test "folder assets list what their bakers read, and path settings stay inside" 
     try d.writeFile(io, .{ .sub_path = "u.ui/deep/B.ui.zon", .data = ".{}" });
     try d.writeFile(io, .{ .sub_path = "u.ui/fonts.zon", .data = ".{}" });
     try d.writeFile(io, .{ .sub_path = "u.ui/notes.txt", .data = "x" });
+    // ui-bake may open any file below the folder (a texture a document names), so every file is an input.
+    try d.writeFile(io, .{ .sub_path = "u.ui/deep/btn.png", .data = "x" });
     try d.writeFile(io, .{ .sub_path = "u.ui.import.zon", .data = ".{ .palette = \"../palette.json\" }" });
     try d.writeFile(io, .{ .sub_path = "palette.json", .data = "{}" });
     try d.writeFile(io, .{ .sub_path = "skip.psd", .data = "x" });
@@ -477,10 +496,12 @@ test "folder assets list what their bakers read, and path settings stay inside" 
     try std.testing.expectEqual(@as(usize, 2), sprite.?.files.len);
     try std.testing.expectEqualStrings("s.sprites/.hidden.png", sprite.?.files[0]);
     try std.testing.expectEqualStrings("s.sprites/a.png", sprite.?.files[1]);
-    try std.testing.expectEqual(@as(usize, 3), ui_asset.?.files.len);
+    try std.testing.expectEqual(@as(usize, 5), ui_asset.?.files.len);
     try std.testing.expectEqualStrings("u.ui/A.ui.zon", ui_asset.?.files[0]);
     try std.testing.expectEqualStrings("u.ui/deep/B.ui.zon", ui_asset.?.files[1]);
-    try std.testing.expectEqualStrings("u.ui/fonts.zon", ui_asset.?.files[2]);
+    try std.testing.expectEqualStrings("u.ui/deep/btn.png", ui_asset.?.files[2]);
+    try std.testing.expectEqualStrings("u.ui/fonts.zon", ui_asset.?.files[3]);
+    try std.testing.expectEqualStrings("u.ui/notes.txt", ui_asset.?.files[4]);
 
     // Sprite settings that name files outside the folder are errors; so are absolute UI paths.
     try d.writeFile(io, .{ .sub_path = "s.sprites.import.zon", .data = ".{ .manifest = \"../outside.anim.zon\", .image = \"/etc/x.png\" }" });
@@ -506,4 +527,21 @@ test "pack names that differ only by case collide" {
     var diags = Diags.init(a);
     _ = try scan(a, io, tmp.dir, &diags);
     try std.testing.expectEqual(@as(u32, 1), diags.errors);
+}
+
+test "a sprite descriptor cannot name a sheet image outside its folder" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.createDirPath(io, "s.sprites");
+    try tmp.dir.writeFile(io, .{ .sub_path = "s.sprites/sheet.json", .data = "{\"frames\":{},\"meta\":{\"image\":\"../../secret.png\"}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "s.sprites.import.zon", .data = ".{ .descriptor = \"sheet.json\" }" });
+    var diags = Diags.init(a);
+    _ = try scan(a, io, tmp.dir, &diags);
+    var out: std.Io.Writer.Allocating = .init(a);
+    try diags.write(&out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "s.sprites/sheet.json: error: `meta.image` = '../../secret.png' must be a plain file name") != null);
 }

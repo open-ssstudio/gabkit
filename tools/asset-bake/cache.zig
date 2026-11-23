@@ -194,7 +194,7 @@ pub fn decodeDeps(a: Allocator, text: []const u8) Allocator.Error![]const []cons
     return normalizeDeps(a, lines.items);
 }
 
-fn normalizeDeps(a: Allocator, files: []const []const u8) Allocator.Error![]const []const u8 {
+pub fn normalizeDeps(a: Allocator, files: []const []const u8) Allocator.Error![]const []const u8 {
     const sorted = try a.dupe([]const u8, files);
     std.mem.sort([]const u8, sorted, {}, struct {
         fn less(_: void, x: []const u8, y: []const u8) bool {

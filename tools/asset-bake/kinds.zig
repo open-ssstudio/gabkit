@@ -322,6 +322,19 @@ fn knownTables(c: *Context) Allocator.Error![]const u8 {
 
 // --- UI ------------------------------------------------------------------------------------------------------------
 
+/// `ui-bake` lists absolute real paths. A file inside the asset root is stored relative to it (no leading '/'), so the
+/// record stays valid when the same project is baked from another directory (the build system hands the baker a new
+/// snapshot directory per source change); only files outside the root stay absolute.
+fn rootRelativeDeps(c: *Context, absolute: []const []const u8) Error![]const []const u8 {
+    const root = c.root.realPathFileAlloc(c.io, ".", c.a) catch |e| return c.fail("cannot resolve the asset root: {s}", .{@errorName(e)});
+    var out: std.ArrayList([]const u8) = .empty;
+    for (absolute) |file| {
+        const inside = file.len > root.len + 1 and std.mem.startsWith(u8, file, root) and file[root.len] == std.fs.path.sep;
+        try out.append(c.a, if (inside) file[root.len + 1 ..] else file);
+    }
+    return cache.normalizeDeps(c.a, out.items);
+}
+
 fn bakeUi(c: *Context, s: settings.Ui) Error!cache.Object {
     const exe = c.ui_bake orelse return c.fail("a UI bundle needs the UI baker: pass `--ui-bake PATH` (the `ui-bake` executable of the gabkit_ui package)", .{});
     const cwd = Io.Dir.cwd();
@@ -380,5 +393,5 @@ fn bakeUi(c: *Context, s: settings.Ui) Error!cache.Object {
         notes = w.written();
         c.diags.addTextLines(c.asset.path, .warn, notes);
     }
-    return .{ .entries = entries.items, .gens = gens, .notes = notes, .deps = try cache.decodeDeps(c.a, deps_text) };
+    return .{ .entries = entries.items, .gens = gens, .notes = notes, .deps = try rootRelativeDeps(c, try cache.decodeDeps(c.a, deps_text)) };
 }

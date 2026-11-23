@@ -110,6 +110,8 @@ const Runner = struct {
     key_state: []u8 = &.{},
     objects: []?cache.Object = &.{},
     ui_identity: Key = .{ 0, 0 },
+    /// Set when an input changed while its bundle was being baked: the outputs of this run are not recorded as current.
+    unstable: bool = false,
     baked: u32 = 0,
     cached: u32 = 0,
 
@@ -122,11 +124,37 @@ const Runner = struct {
         return error.Reported;
     }
 
+    /// Where UI bakes keep their scratch directories. Check mode (which takes no lock) has a root of its own, so a check
+    /// and a locked bake never delete each other's scratch; every run removes only the `<key>-<token>` directories it made.
+    fn scratchRoot(r: *Runner) []const u8 {
+        return if (r.opts.check) "tmp-check" else "tmp";
+    }
+
+    /// Check mode creates nothing that stays: its scratch root and a cache directory it created go away again when empty
+    /// (a concurrent check or bake that still uses them keeps them).
     fn cleanupCheck(r: *Runner, cache_existed: bool) void {
         const cwd = Io.Dir.cwd();
-        const tmp = std.fmt.allocPrint(r.a, "{s}/tmp", .{r.cache_path}) catch return;
-        cwd.deleteTree(r.io, tmp) catch {};
+        const tmp = std.fmt.allocPrint(r.a, "{s}/{s}", .{ r.cache_path, r.scratchRoot() }) catch return;
+        cwd.deleteDir(r.io, tmp) catch {};
         if (!cache_existed) cwd.deleteDir(r.io, r.cache_path) catch {};
+    }
+
+    /// Scratch directories a killed run left behind. Under the lock no bake is running, so every `tmp/` entry is dead; a
+    /// running check uses `tmp-check/` (not ours to clear), whose entries only count as dead after a day.
+    fn sweepScratch(r: *Runner) void {
+        const dir = r.cache_dir.?;
+        dir.deleteTree(r.io, "tmp") catch {};
+        var checks = dir.openDir(r.io, "tmp-check", .{ .iterate = true }) catch return;
+        defer checks.close(r.io);
+        const day: i96 = 24 * 60 * 60 * std.time.ns_per_s;
+        const now = Io.Timestamp.now(r.io, .real).nanoseconds;
+        var doomed: std.ArrayList([]const u8) = .empty;
+        var it = checks.iterate();
+        while (it.next(r.io) catch return) |entry| {
+            const stat = checks.statFile(r.io, entry.name, .{ .follow_symlinks = false }) catch continue;
+            if (now - stat.mtime.nanoseconds > day) doomed.append(r.a, r.a.dupe(u8, entry.name) catch return) catch return;
+        }
+        for (doomed.items) |name| checks.deleteTree(r.io, name) catch {};
     }
 
     fn join(r: *Runner, a: []const u8, b: []const u8) ![]const u8 {
@@ -190,11 +218,13 @@ const Runner = struct {
         if (!r.opts.check) {
             const lock_path = try r.join(r.cache_path, "lock");
             lock_file = r.cache_dir.?.createFile(r.io, "lock", .{ .truncate = false, .lock = .exclusive }) catch |e| switch (e) {
-                error.FileLocksUnsupported => null,
+                error.FileLocksUnsupported => blk: {
+                    r.diags.warn(lock_path, "this file system does not support locks; concurrent bakes sharing this cache are not safe", .{});
+                    break :blk null;
+                },
                 else => return r.ioFail("lock the cache", lock_path, e),
             };
-            // Scratch directories left by a killed run: nobody else holds the lock, so they are dead.
-            r.cache_dir.?.deleteTree(r.io, "tmp") catch {};
+            r.sweepScratch();
         }
 
         if (r.opts.ui_bake) |exe| {
@@ -286,7 +316,7 @@ const Runner = struct {
         const previous = outputs.readPrevious(r.a, r.io, d) catch |e| return r.ioFail("read the output manifest in", r.opts.out, e);
         out.removed = outputs.removeStale(r.io, d, previous, names.items) catch |e| return r.ioFail("remove stale outputs from", r.opts.out, e);
         outputs.write(r.a, r.io, d, names.items) catch |e| return r.ioFail("write the output manifest in", r.opts.out, e);
-        try r.saveState(files);
+        if (!r.unstable) try r.saveState(files);
 
         try r.out_w.print("asset-bake: {d} assets, {d} packs: {d} baked, {d} cached; wrote {d} files, removed {d}\n", .{
             out.assets, out.packs, out.baked, out.cached, out.written, out.removed,
@@ -368,7 +398,9 @@ const Runner = struct {
         h.int(u64, files.len);
         for (files) |file| {
             h.framed(file);
-            const data = Io.Dir.cwd().readFileAlloc(r.io, file, r.gpa, .limited(1 << 31)) catch {
+            // Recorded relative to the asset root, or absolute for files outside it.
+            const dir = if (std.fs.path.isAbsolute(file)) Io.Dir.cwd() else r.root;
+            const data = dir.readFileAlloc(r.io, file, r.gpa, .limited(1 << 31)) catch {
                 h.int(u8, 0);
                 continue;
             };
@@ -419,7 +451,7 @@ const Runner = struct {
                 try dep_blobs.append(r.a, .{ .name = dep, .bytes = dep_obj.entries[0].payload });
             }
         }
-        const scratch = try std.fmt.allocPrint(r.a, "{s}/tmp/{s}-{x:0>16}", .{ r.cache_path, cache.keyHex(r.keys[i]), r.token });
+        const scratch = try std.fmt.allocPrint(r.a, "{s}/{s}/{s}-{x:0>16}", .{ r.cache_path, r.scratchRoot(), cache.keyHex(r.keys[i]), r.token });
         var ctx: kinds.Context = .{
             .a = r.a,
             .gpa = r.gpa,
@@ -433,6 +465,7 @@ const Runner = struct {
             .tables = r.opts.tables,
             .dep_blobs = dep_blobs.items,
         };
+        const started = Io.Timestamp.now(r.io, .real);
         const o = kinds.bake(&ctx) catch |e| switch (e) {
             error.BakeFailed => return null,
             error.OutOfMemory => return error.OutOfMemory,
@@ -441,6 +474,13 @@ const Runner = struct {
         if (r.opts.verbose) try r.out_w.print("  baked  {s} ({s})\n", .{ asset.path, @tagName(asset.kind) });
         r.objects[i] = o;
         if (!r.opts.check) {
+            if (asset.kind == .ui and r.touchedSince(asset, o.deps, started)) {
+                // An input changed while ui-bake ran, so the result may mix old and new content: using it is fine, but
+                // recording it under the new content's key would serve it as current later.
+                r.unstable = true;
+                r.diags.warn(asset.path, "an input changed while the bundle was being baked; the result is not cached, bake again", .{});
+                return o;
+            }
             if (asset.kind == .ui) {
                 // Record what the bake read, and key the object by it, so the next run notices a change in any of it.
                 const record = try cache.encodeDeps(r.a, o.deps);
@@ -450,6 +490,22 @@ const Runner = struct {
             r.storeFile(try cache.objectPath(r.a, r.keys[i]), try cache.encodeObject(r.a, o));
         }
         return o;
+    }
+
+    /// True when a file the bundle depends on was modified after `started` or cannot be examined. An edit within the first
+    /// moments of the bake is read by ui-bake anyway, and file times only lag the clock, so no margin is needed.
+    fn touchedSince(r: *Runner, asset: *const project.Asset, deps: []const []const u8, started: Io.Timestamp) bool {
+        const limit = started.nanoseconds;
+        for (asset.files) |f| if (r.modifiedAfter(r.root, f, limit)) return true;
+        for (deps) |f| {
+            if (r.modifiedAfter(if (std.fs.path.isAbsolute(f)) Io.Dir.cwd() else r.root, f, limit)) return true;
+        }
+        return false;
+    }
+
+    fn modifiedAfter(r: *Runner, dir: Io.Dir, path: []const u8, limit: i96) bool {
+        const stat = dir.statFile(r.io, path, .{}) catch return true;
+        return stat.mtime.nanoseconds > limit;
     }
 
     /// Stores a cache file atomically. The cache is advisory: a failure costs a rebake next time, so it is a warning.

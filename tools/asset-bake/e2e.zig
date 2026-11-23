@@ -26,8 +26,12 @@ const Ctx = struct {
     }
 
     fn bake(c: Ctx, out_rel: []const u8, extra: []const []const u8) !Run {
+        return c.bakeFrom("src", out_rel, "cache", extra);
+    }
+
+    fn bakeFrom(c: Ctx, src_rel: []const u8, out_rel: []const u8, cache_rel: []const u8, extra: []const []const u8) !Run {
         var argv: std.ArrayList([]const u8) = .empty;
-        try argv.appendSlice(c.a, &.{ c.baker, c.path("src"), c.path(out_rel), "--cache", c.path("cache") });
+        try argv.appendSlice(c.a, &.{ c.baker, c.path(src_rel), c.path(out_rel), "--cache", c.path(cache_rel) });
         if (c.ui_bake) |ui| try argv.appendSlice(c.a, &.{ "--ui-bake", ui });
         try argv.appendSlice(c.a, extra);
         const r = try std.process.run(c.a, c.io, .{ .argv = argv.items });
@@ -133,6 +137,20 @@ pub fn main(init: std.process.Init) !void {
         try expect(restored.code == 0 and has(restored.out, "  baked  ui/menu.ui (ui)"), "a repaired palette bakes again", .{});
         const settled = try c.bake("out", &.{});
         try expect(settled.code == 0 and has(settled.out, "up to date"), "UI bundles with recorded dependencies settle to a no-op", .{});
+    }
+
+    // 3b'. The build system bakes a new snapshot directory whenever a source changes, all sharing one cache: a dependency
+    // edit made in the second snapshot must rebake the bundle, not serve what the first snapshot's files produced.
+    if (overlay != null) {
+        try copyTree(a, io, c.path("src"), c.path("snap1"));
+        try copyTree(a, io, c.path("src"), c.path("snap2"));
+        const first_snap = try c.bakeFrom("snap1", "snap-out", "snap-cache", &.{"--verbose"});
+        try expect(first_snap.code == 0 and has(first_snap.out, "  baked  ui/menu.ui (ui)"), "the first snapshot bakes the bundle", .{});
+        const second_snap = try c.bakeFrom("snap2", "snap-out2", "snap-cache", &.{"--verbose"});
+        try expect(second_snap.code == 0 and count(second_snap.out, "  baked ") == 0, "an identical snapshot is served from the cache", .{});
+        try c.write("snap2/ui/palette.json", "{\"gold\": \"#FFD702\"}\n");
+        const edited_snap = try c.bakeFrom("snap2", "snap-out2", "snap-cache", &.{"--verbose"});
+        try expect(edited_snap.code == 0 and has(edited_snap.out, "  baked  ui/menu.ui (ui)"), "a palette edit in another snapshot directory rebakes the bundle", .{});
     }
 
     // 3c. Bakes that share one cache take turns: four at once, several rounds, no failures and identical outputs.

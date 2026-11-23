@@ -54,6 +54,7 @@ const Project = struct {
         check: bool = false,
         identity: ?cache.Key = .{ 1, 2 },
         source: []const u8 = "src",
+        ui_bake: ?[]const u8 = null,
     };
 
     fn bake(p: *Project, r: Run) !Result {
@@ -69,6 +70,7 @@ const Project = struct {
             .cache = p.path(r.cache),
             .check = r.check,
             .identity = r.identity,
+            .ui_bake = r.ui_bake,
         }, &out.writer, &err.writer);
         return .{ .outcome = outcome, .out = out.written(), .err = err.written() };
     }
@@ -163,6 +165,157 @@ test "case-only differences between pack names are errors" {
     const r = try p.bake(.{});
     try std.testing.expectEqual(lib.Status.errors, r.outcome.status);
     try std.testing.expect(has(r.err, "differs only by case"));
+}
+
+// --- UI bundles, with a stand-in for `ui-bake` -----------------------------------------------------------------------
+
+/// A shell script with the `ui-bake` command line (`SRC -o UIB --emit-zig ZIG --depfile DEPS ...`). It reads nothing, but
+/// reports `SRC/a.ui.zon` and `<root>/palette.json` (a file outside the `.ui` folder) as its dependencies, like the real
+/// one. `touch-me` in the root makes it rewrite the palette mid-bake; `slow` makes it take a moment.
+const fake_ui_bake =
+    \\#!/bin/sh
+    \\src="$1"; uib="$3"; zig="$5"; deps="$7"
+    \\root=$(dirname "$src")
+    \\[ -e "$root/slow" ] && sleep 0.15
+    \\printf 'bundle' > "$uib"
+    \\printf 'pub const ui = 1;\n' > "$zig"
+    \\printf '%s\n%s\n' "$src/a.ui.zon" "$root/palette.json" > "$deps"
+    \\[ -e "$root/touch-me" ] && printf 'changed by someone else' > "$root/palette.json"
+    \\exit 0
+    \\
+;
+
+fn addUi(p: *Project, root: []const u8, palette: []const u8) !void {
+    const a = p.arena.allocator();
+    try p.write(try std.fs.path.join(a, &.{ root, "u.ui/a.ui.zon" }), ".{}");
+    try p.write(try std.fs.path.join(a, &.{ root, "u.ui/btn.dat" }), "button v1");
+    try p.write(try std.fs.path.join(a, &.{ root, "palette.json" }), palette);
+    try p.write(try std.fs.path.join(a, &.{ root, "folder.import.zon" }), ".{ .ignore = .{ \"palette.json\", \"touch-me\", \"slow\" } }");
+}
+
+/// Writes the stand-in `ui-bake` next to the project; returns its path.
+fn installFakeUiBake(p: *Project) ![]const u8 {
+    try p.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "fake-ui-bake", .data = fake_ui_bake });
+    const path = p.path("fake-ui-bake");
+    const result = try std.process.run(std.testing.allocator, std.testing.io, .{ .argv = &.{ "chmod", "+x", path } });
+    std.testing.allocator.free(result.stdout);
+    std.testing.allocator.free(result.stderr);
+    return path;
+}
+
+fn skipWithoutShell() !void {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+}
+
+test "a dependency record survives moving the project: the same sources baked from another directory" {
+    try skipWithoutShell();
+    const p = try Project.init();
+    defer p.deinit();
+    const ui = try installFakeUiBake(p);
+    try addUi(p, "src", "palette one");
+    try addUi(p, "src2", "palette one");
+    try p.write("src2/a.ogg", "OggS-a");
+    try p.write("src2/b.bin", "bbb");
+    try p.write("src2/b.bin.import.zon", ".{ .kind = .raw, .pack = \"boot\" }");
+    // The build system bakes a fresh snapshot directory per source change, all sharing one cache.
+    const first = try p.bake(.{ .ui_bake = ui });
+    try std.testing.expectEqual(lib.Status.ok, first.outcome.status);
+    const same = try p.bake(.{ .ui_bake = ui, .source = "src2", .out = "out2" });
+    try std.testing.expectEqual(@as(u32, 0), same.outcome.baked);
+    // Editing the palette in the second copy must rebake the bundle, not serve the object of the first copy.
+    try p.write("src2/palette.json", "palette two");
+    const edited = try p.bake(.{ .ui_bake = ui, .source = "src2", .out = "out2" });
+    try std.testing.expectEqual(@as(u32, 1), edited.outcome.baked);
+    try std.testing.expect(has(try p.read("out2/gen/ui_u.zig"), "pub const ui"));
+    // And back: the first copy's content is still its own.
+    const back = try p.bake(.{ .ui_bake = ui });
+    try std.testing.expectEqual(@as(u32, 1), back.outcome.baked);
+}
+
+test "a file inside a UI folder that the bake does not report is still an input" {
+    try skipWithoutShell();
+    const p = try Project.init();
+    defer p.deinit();
+    const ui = try installFakeUiBake(p);
+    try addUi(p, "src", "palette one");
+    _ = try p.bake(.{ .ui_bake = ui });
+    try p.write("src/u.ui/btn.dat", "button v2");
+    const edited = try p.bake(.{ .ui_bake = ui });
+    try std.testing.expectEqual(@as(u32, 1), edited.outcome.baked);
+}
+
+test "an input edited while its bundle bakes is not recorded as current" {
+    try skipWithoutShell();
+    const p = try Project.init();
+    defer p.deinit();
+    const ui = try installFakeUiBake(p);
+    try addUi(p, "src", "palette one");
+    try p.write("src/touch-me", "");
+    const racy = try p.bake(.{ .ui_bake = ui });
+    try std.testing.expectEqual(lib.Status.ok, racy.outcome.status);
+    try std.testing.expect(has(racy.err, "changed while the bundle was being baked"));
+    try std.testing.expect(!p.exists("cache/state.txt"));
+    // Nothing stale is served afterwards: the next bake sees the new palette and bakes again, and then it settles.
+    try p.tmp.dir.deleteFile(std.testing.io, "src/touch-me");
+    const again = try p.bake(.{ .ui_bake = ui });
+    try std.testing.expect(again.outcome.baked >= 1);
+    const settled = try p.bake(.{ .ui_bake = ui });
+    try std.testing.expect(settled.outcome.up_to_date);
+}
+
+fn runLoop(p: *Project, ui: []const u8, check: bool, rounds: usize, failures: *std.atomic.Value(u32)) void {
+    var path_bufs: [3][512]u8 = undefined;
+    const src = std.fmt.bufPrint(&path_bufs[0], "{s}/src", .{p.base}) catch unreachable;
+    const out_dir = std.fmt.bufPrint(&path_bufs[1], "{s}/{s}", .{ p.base, if (check) "out-check" else "out" }) catch unreachable;
+    const cache_dir = std.fmt.bufPrint(&path_bufs[2], "{s}/cache", .{p.base}) catch unreachable;
+    for (0..rounds) |round| {
+        var gpa: std.heap.DebugAllocator(.{}) = .init;
+        defer _ = gpa.deinit();
+        var out_buf: [4096]u8 = undefined;
+        var out: Io.Writer = .fixed(&out_buf);
+        var err_buf: [4096]u8 = undefined;
+        var err: Io.Writer = .fixed(&err_buf);
+        if (!check) {
+            // A new palette each round so that every bake runs the (slow) UI baker.
+            var text: [32]u8 = undefined;
+            const palette = std.fmt.bufPrint(&text, "palette {d}", .{round}) catch unreachable;
+            p.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "src/palette.json", .data = palette }) catch {
+                _ = failures.fetchAdd(1, .monotonic);
+                return;
+            };
+        }
+        const outcome = lib.run(gpa.allocator(), std.testing.io, .{
+            .source = src,
+            .out = out_dir,
+            .cache = cache_dir,
+            .check = check,
+            .identity = .{ 1, 2 },
+            .ui_bake = ui,
+        }, &out, &err) catch {
+            _ = failures.fetchAdd(1, .monotonic);
+            return;
+        };
+        // A check may find the bake's outputs stale or current; failing is not an option for either run.
+        if (outcome.status == .errors) _ = failures.fetchAdd(1, .monotonic);
+    }
+}
+
+test "a check running next to a bake does not disturb it, and the other way round" {
+    try skipWithoutShell();
+    const p = try Project.init();
+    defer p.deinit();
+    const ui = try installFakeUiBake(p);
+    try addUi(p, "src", "palette one");
+    try p.write("src/slow", "");
+    _ = try p.bake(.{ .ui_bake = ui });
+    var failures: std.atomic.Value(u32) = .init(0);
+    const checker = try std.Thread.spawn(.{}, runLoop, .{ p, ui, true, 12, &failures });
+    const baker = try std.Thread.spawn(.{}, runLoop, .{ p, ui, false, 6, &failures });
+    checker.join();
+    baker.join();
+    try std.testing.expectEqual(@as(u32, 0), failures.load(.monotonic));
+    // Check mode leaves nothing behind in the cache.
+    try std.testing.expect(!p.exists("cache/tmp-check"));
 }
 
 const stress_assets = 24;

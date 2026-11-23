@@ -703,7 +703,7 @@ pub const AssetsOptions = struct {
     /// Packs that must exist. Documents which packs the game loads; a pack with no assets fails the bake.
     packs: []const []const u8 = &.{},
     /// Names this asset root's incremental cache under the build's local cache (`asset-bake/<cache_name>`, wherever
-    /// `--cache-dir` or `ZIG_LOCAL_CACHE_DIR` put it). Default: a hash of `source`. Each `addAssets` call in one build
+    /// `--cache-dir` or `ZIG_LOCAL_CACHE_DIR` put it). Default: a hash identifying `source` (owning package and path, or the generated-file index). Each `addAssets` call in one build
     /// needs its own (two roots sharing a cache would prune each other's objects); a repeated name is a build error.
     cache_name: ?[]const u8 = null,
     /// The `ui-bake` executable, needed only when the root holds `*.ui` folders (the gabkit_ui package names it
@@ -732,6 +732,35 @@ pub fn localCacheDir(b: *std.Build, sub_path: []const u8) std.Build.LazyPath {
     return std.Build.LazyPath.cache_root.join(b.allocator, sub_path) catch @panic("OOM");
 }
 
+/// A hash that tells asset roots apart across packages and build roots: the owning package and path for a source or
+/// dependency path, the generated-file index for a generated directory. Two different roots never share the default
+/// cache name through a shared display name such as "generated".
+fn sourceIdentity(source: std.Build.LazyPath) u64 {
+    var h = std.hash.Wyhash.init(0);
+    switch (source) {
+        .src_path => |sp| builderIdentity(&h, sp.owner, sp.sub_path),
+        .dependency => |d| builderIdentity(&h, d.dependency.builder, d.sub_path),
+        .generated => |g| {
+            h.update(std.mem.asBytes(&g.index));
+            h.update(std.mem.asBytes(&g.up));
+            h.update(g.sub_path);
+        },
+        .cwd_relative => |p| h.update(p),
+        .relative => |r| {
+            h.update(@tagName(r.base));
+            h.update(r.sub_path);
+        },
+    }
+    return h.final();
+}
+
+fn builderIdentity(h: *std.hash.Wyhash, owner: *std.Build, sub_path: []const u8) void {
+    h.update(owner.pkg_hash);
+    h.update(owner.root.root_dir.path orelse "");
+    h.update(owner.root.sub_path);
+    h.update(sub_path);
+}
+
 /// Cache names handed out in this build; the build script runs once per `zig build`, so this is the whole build.
 var cache_names_used: std.StringHashMapUnmanaged(void) = .empty;
 
@@ -748,9 +777,9 @@ fn runAssetBake(b: *std.Build, baker: std.Build.LazyPath, anim: *std.Build.Modul
     // The incremental cache outlives any one output directory, so it lives in the build's local cache (honouring
     // `--cache-dir`), not in the step's own directory. It is a pure function of the sources and does not affect what the
     // step produces.
-    const cache_name = options.cache_name orelse b.fmt("{x:0>16}", .{std.hash.Wyhash.hash(0, options.source.getDisplayName())});
+    const cache_name = options.cache_name orelse b.fmt("{x:0>16}", .{sourceIdentity(options.source)});
     const taken = cache_names_used.getOrPut(b.allocator, b.dupe(cache_name)) catch @panic("OOM");
-    if (taken.found_existing) std.debug.panic("addAssets: the cache name '{s}' is already used in this build; give each call its own `.cache_name`", .{cache_name});
+    if (taken.found_existing) std.debug.panic("addAssets: the cache name '{s}' is already used in this build (two roots with the same source, or a repeated `.cache_name`); pass a distinct `.cache_name` to each call", .{cache_name});
     run.addArg("--cache");
     run.addDirectoryArg2(localCacheDir(b, b.fmt("asset-bake/{s}", .{cache_name})), .{ .make_absolute = true });
     if (options.ui_bake) |exe| {
