@@ -2559,6 +2559,97 @@ test "headless drawer batches a cached UI layer and world sprites without a GPU"
     try std.testing.expect(before != drawer.digest());
 }
 
+test "a reloadable texture swaps pixels and size at a frame boundary, keeps its handle and creates nothing mid-frame" {
+    sdl.SDL_SetMainReady();
+    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen", sdl.SDL_HINT_OVERRIDE));
+    try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
+    defer sdl.SDL_Quit();
+    var device = gpu.Device.init() catch return error.SkipZigTest;
+    defer device.deinit();
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 64 });
+    defer drawer.deinit();
+    var target = try gpu.Offscreen.init(device, 32, 32);
+    defer target.deinit();
+    const counters = gpu.gpu_counters;
+    const white: ui.draw.Color = .{ .r = 255, .g = 255, .b = 255, .a = 255 };
+
+    const Solid = struct {
+        fn of(comptime n: usize, r: u8, g: u8, b: u8) [n * 4]u8 {
+            var out: [n * 4]u8 = undefined;
+            for (0..n) |i| out[i * 4 ..][0..4].* = .{ r, g, b, 255 };
+            return out;
+        }
+    };
+    const red = Solid.of(4, 255, 0, 0);
+    const green2 = Solid.of(4, 0, 255, 0);
+    const green = Solid.of(16, 0, 255, 0);
+    const blue = Solid.of(16, 0, 0, 255);
+    const red4 = Solid.of(16, 255, 0, 0);
+    const resident_base = drawer.resident_bytes;
+    var tex = try drawer.loadRgbaWithOptions(&red, 2, 2, 8, .{ .reloadable = true });
+    const handle = tex.handle;
+    try drawer.warm(.{ .width = 32, .height = 32 });
+    var px: [32 * 32 * 4]u8 = undefined;
+
+    const Draw = struct {
+        fn frame(d: *gpu.Drawer, t: gpu.Texture, out: gpu.Offscreen, color: ui.draw.Color) !void {
+            // The source rectangle covers the texture as the game knows it.
+            var world = [_]gpu.World{.{ .sprite = .{ .texture = t, .src = .{ .x = 0, .y = 0, .w = @floatFromInt(t.width), .h = @floatFromInt(t.height) }, .dst = .{ .x = 0, .y = 0, .w = 32, .h = 32 }, .tint = color } }};
+            gpu.Guard.compose_open = true;
+            defer gpu.Guard.compose_open = false;
+            _ = try d.render(out, .{ .layers = &.{.{ .world = &world }} });
+        }
+    };
+    try Draw.frame(&drawer, tex, target, white);
+    try target.readRgba(&px);
+    try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255 }, px[(16 * 32 + 16) * 4 ..][0..4]);
+    try std.testing.expectEqual(@as(u32, 0), drawer.textureGeneration(tex));
+    const resident_red = drawer.resident_bytes; // base + the 2x2 texture
+
+    // Reload at the boundary before composing (a tick): same size first.
+    var before = counters.*;
+    const next = try drawer.loadRgbaWithOptions(&green2, 2, 2, 8, .{ .reloadable = true });
+    drawer.adoptReload(tex, next);
+    try std.testing.expect(drawer.reloadPending(tex));
+    try std.testing.expectEqual(handle, tex.handle);
+    // Until the frame that uploads it lands, the old pixels draw.
+    try Draw.frame(&drawer, tex, target, white);
+    try std.testing.expect(!drawer.reloadPending(tex));
+    try std.testing.expectEqual(@as(u32, 1), drawer.textureGeneration(tex));
+    try std.testing.expectEqual(@as(u64, 0), counters.violations - before.violations);
+    try std.testing.expectEqual(@as(u64, 1), counters.textures_created - before.textures_created);
+    try std.testing.expectEqual(resident_red, drawer.resident_bytes); // the old texture was released, the new one counted
+    try Draw.frame(&drawer, tex, target, white);
+    try target.readRgba(&px);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 255, 0, 255 }, px[(16 * 32 + 16) * 4 ..][0..4]);
+
+    // A size change: the token keeps its handle, textureInfo reports the new size, the slot is refreshed by the game.
+    before = counters.*;
+    const bigger = try drawer.loadRgbaWithOptions(&blue, 4, 4, 16, .{ .reloadable = true });
+    drawer.adoptReload(tex, bigger);
+    try Draw.frame(&drawer, tex, target, white);
+    try std.testing.expectEqual(@as(u32, 2), drawer.textureGeneration(tex));
+    try std.testing.expectEqual(@as(u32, 2), tex.width); // the game's copy is stale until refreshed
+    tex = drawer.textureInfo(tex);
+    try std.testing.expectEqual(@as(u32, 4), tex.width);
+    try std.testing.expectEqual(handle, tex.handle);
+    try std.testing.expect(drawer.resident_bytes > resident_red);
+    try Draw.frame(&drawer, tex, target, white);
+    try target.readRgba(&px);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 255, 255 }, px[(16 * 32 + 16) * 4 ..][0..4]);
+    try std.testing.expectEqual(@as(u64, 0), counters.violations - before.violations);
+
+    // A newer reload replaces one still in flight, and releasing the token mid-reload frees both entries.
+    const a = try drawer.loadRgbaWithOptions(&green, 4, 4, 16, .{ .reloadable = true });
+    drawer.adoptReload(tex, a);
+    const b = try drawer.loadRgbaWithOptions(&red4, 4, 4, 16, .{ .reloadable = true });
+    drawer.adoptReload(tex, b);
+    drawer.releaseTexture(tex);
+    try drawer.flushLazy();
+    try std.testing.expectEqual(resident_base, drawer.resident_bytes);
+    try std.testing.expectEqual(@as(usize, 0), drawer.lazy_swaps.items.len);
+}
+
 test "textures requested while composing wait for the frame boundary, draw like eager ones and cost one submit" {
     sdl.SDL_SetMainReady();
     try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen", sdl.SDL_HINT_OVERRIDE));

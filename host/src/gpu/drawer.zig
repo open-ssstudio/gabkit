@@ -21,7 +21,13 @@ pub const isDeviceLoss = dev.isDeviceLoss;
 pub const GpuCounters = dev.Counters;
 pub const gpu_counters = &dev.counters;
 pub const Texture = batch.Texture;
-pub const TextureOptions = struct { mips: bool = false };
+pub const TextureOptions = struct {
+    mips: bool = false,
+    /// Hot reload (A3): the texture is always created as a deferred token (even outside the compose window), so a later
+    /// `adoptReload` can swap its pixels, size and format without changing the handle the game holds. It exists after the
+    /// next frame boundary (`warm` or a frame); until then it draws as a solid, like any texture requested mid-frame.
+    reloadable: bool = false,
+};
 pub const RgbaPage = struct {
     pixels: []const u8,
     width: u32,
@@ -843,6 +849,18 @@ const Lazy = struct {
     texture: ?*sdl.SDL_GPUTexture = null,
     job: ?*LazyJob = null,
     offset: u32 = 0,
+    /// What the token stands for now (`Drawer.textureInfo`); a reload replaces them when its swap commits.
+    width: u32 = 0,
+    height: u32 = 0,
+    layers: u32 = 0,
+    mips: bool = false,
+    bytes: u64 = 0,
+    /// Counts completed reload swaps; `Drawer.textureGeneration`.
+    generation: u32 = 0,
+    /// Reload (`Drawer.adoptReload`): on the token being reloaded, the entry holding the new texture while it uploads; on
+    /// that entry, the token it will replace. The swap happens in `commitLazy`, after the frame that uploaded it.
+    redirect: ?*Lazy = null,
+    follows: ?*Lazy = null,
 };
 
 /// Alignment of each deferred upload inside the staging buffer.
@@ -908,6 +926,10 @@ pub const Drawer = struct {
     lazy_free: std.ArrayList(*Lazy) = .empty,
     lazy_work: std.ArrayList(*Lazy) = .empty,
     lazy_buffers: std.ArrayList(LazyBuffer) = .empty,
+    /// Tokens with a reload in flight (`Lazy.redirect` set), checked by every `commitLazy`.
+    lazy_swaps: std.ArrayList(*Lazy) = .empty,
+    /// Reloads whose new texture could not be created or uploaded (the old one stays); for diagnostics and tests.
+    reload_failures: u32 = 0,
     /// Grow-only upload buffer for deferred textures, reused across frames (SDL cycles it when still in flight).
     lazy_staging: ?*sdl.SDL_GPUTransferBuffer = null,
     lazy_staging_size: u32 = 0,
@@ -1032,6 +1054,7 @@ pub const Drawer = struct {
         drawer.lazy_blocks.deinit(drawer.allocator);
         drawer.lazy_free.deinit(drawer.allocator);
         drawer.lazy_work.deinit(drawer.allocator);
+        drawer.lazy_swaps.deinit(drawer.allocator);
         for (drawer.lazy_buffers.items) |pending| drawer.allocator.free(pending.bytes);
         drawer.lazy_buffers.deinit(drawer.allocator);
         for (drawer.arrays) |array| drawer.allocator.free(array.pages);
@@ -1341,14 +1364,20 @@ pub const Drawer = struct {
     }
 
     pub fn releaseSpriteSheet(drawer: *Drawer, sheet: SpriteSheet) void {
+        drawer.releaseRegions(sheet.regions);
+        drawer.releaseTexture(sheet.texture);
+    }
+
+    /// Releases a sprite sheet's region table alone (a reload replaces the table and keeps the texture token). SDL keeps
+    /// it alive for submitted frames that read it.
+    pub fn releaseRegions(drawer: *Drawer, regions: *sdl.SDL_GPUBuffer) void {
         var i: usize = 0;
         while (i < drawer.lazy_buffers.items.len) : (i += 1) {
-            if (drawer.lazy_buffers.items[i].buffer != sheet.regions) continue;
+            if (drawer.lazy_buffers.items[i].buffer != regions) continue;
             drawer.allocator.free(drawer.lazy_buffers.swapRemove(i).bytes);
             break;
         }
-        sdl.SDL_ReleaseGPUBuffer(drawer.device.handle, sheet.regions);
-        drawer.releaseTexture(sheet.texture);
+        sdl.SDL_ReleaseGPUBuffer(drawer.device.handle, regions);
     }
 
     /// Whether `.astc` pages with this block footprint can be uploaded and sampled as array layers.
@@ -1395,7 +1424,7 @@ pub const Drawer = struct {
         if (!drawer.supportsArray(first.format)) return error.UnsupportedTextureFormat;
         const device = drawer.device;
         const layers: u32 = @intCast(pages.len);
-        if (dev.Guard.composing()) {
+        if (dev.Guard.composing() or options.reloadable) {
             const bytes = try drawer.allocator.alloc(u8, total);
             errdefer drawer.allocator.free(bytes);
             const infos = try drawer.allocator.alloc(LazyLayer, pages.len);
@@ -1482,7 +1511,7 @@ pub const Drawer = struct {
         const usage = sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER | (if (levels > 1) sdl.SDL_GPU_TEXTUREUSAGE_COLOR_TARGET else 0);
         if (array and !sdl.SDL_GPUTextureSupportsFormat(device.handle, dev.rgba, sdl.SDL_GPU_TEXTURETYPE_2D_ARRAY, usage))
             return error.TextureCreation;
-        if (dev.Guard.composing()) {
+        if (dev.Guard.composing() or options.reloadable) {
             const owned = try drawer.allocator.alloc(u8, bytes);
             errdefer drawer.allocator.free(owned);
             try fillPages(owned.ptr, pages, w, h, layer_bytes);
@@ -1549,6 +1578,8 @@ pub const Drawer = struct {
         // SDL counts each command buffer's use of a resource, so a release while a submitted frame still reads the
         // texture only destroys it after that frame completes.
         if (drawer.lazyEntry(texture.handle)) |entry| {
+            if (entry.redirect) |next| drawer.dropReload(entry, next);
+            if (entry.follows) |token| token.redirect = null;
             if (entry.texture) |real| {
                 sdl.SDL_ReleaseGPUTexture(drawer.device.handle, real);
                 drawer.resident_bytes -|= texture.bytes;
@@ -1577,6 +1608,119 @@ pub const Drawer = struct {
         if (builtin.mode == .debug and debugForeignToken(drawer, at))
             std.debug.panic("texture token issued by another Drawer: a deferred texture belongs to the drawer that loaded it", .{});
         return null;
+    }
+
+    /// Starts a hot reload of the token `into` (a texture made with `reloadable`) with `from`, a texture just loaded with
+    /// `reloadable` from the new bytes by any loader (`loadImage`, `loadSpriteSet`, ...): `into` keeps its handle, keeps
+    /// drawing the old pixels, and after the frame boundary that uploads `from` (create, stage, submit) its GPU texture,
+    /// size, layers, mips and byte count are replaced and the old GPU texture is released (SDL keeps it alive for frames
+    /// still in flight). `from` is consumed: do not use or release it. Nothing is created here, so it is safe in `tick`;
+    /// asserts outside the compose window. A second reload before the first lands replaces it. If the new texture cannot
+    /// be created, `into` keeps the old one and `reload_failures` counts it (`reloadPending` turns false either way).
+    /// Game-held `Texture` copies keep the old size: `textureInfo` gives the current one once `textureGeneration` moved.
+    pub fn adoptReload(drawer: *Drawer, into: Texture, from: Texture) void {
+        std.debug.assert(!dev.Guard.composing());
+        const target = drawer.lazyEntry(into.handle) orelse @panic("adoptReload: the texture was not made with TextureOptions.reloadable");
+        const next = drawer.lazyEntry(from.handle) orelse @panic("adoptReload: the new texture was not made with TextureOptions.reloadable");
+        std.debug.assert(target != next and next.follows == null and next.redirect == null);
+        if (target.redirect) |older| drawer.dropReload(target, older);
+        target.redirect = next;
+        next.follows = target;
+        drawer.lazy_swaps.append(drawer.allocator, target) catch {
+            // Out of memory for a pointer: give up the reload, keep the old texture.
+            target.redirect = null;
+            next.follows = null;
+            drawer.releaseTexture(from);
+            drawer.reload_failures += 1;
+            return;
+        };
+        drawer.prefix = null;
+        drawer.lazy_dirty = true;
+    }
+
+    /// True while a reload started by `adoptReload` has not landed (or failed) yet.
+    pub fn reloadPending(drawer: *const Drawer, texture: Texture) bool {
+        const entry = drawer.lazyEntry(texture.handle) orelse return false;
+        return entry.redirect != null;
+    }
+
+    /// How many reload swaps of this token have landed; 0 for a real texture.
+    pub fn textureGeneration(drawer: *const Drawer, texture: Texture) u32 {
+        const entry = drawer.lazyEntry(texture.handle) orelse return 0;
+        return entry.generation;
+    }
+
+    /// The token's current value: same handle, the size, layers, mips and bytes of what it draws now. A reload that changed
+    /// the size is visible here once its swap landed; a game refreshes its copies from it when `textureGeneration` moved.
+    pub fn textureInfo(drawer: *const Drawer, texture: Texture) Texture {
+        const entry = drawer.lazyEntry(texture.handle) orelse return texture;
+        var info = texture;
+        info.width = entry.width;
+        info.height = entry.height;
+        info.layers = entry.layers;
+        info.mips = entry.mips;
+        info.bytes = entry.bytes;
+        return info;
+    }
+
+    /// Cancels the reload of `target` that was heading for `next`, and frees `next`.
+    fn dropReload(drawer: *Drawer, target: *Lazy, next: *Lazy) void {
+        target.redirect = null;
+        next.follows = null;
+        for (drawer.lazy_swaps.items, 0..) |queued, i| {
+            if (queued != target) continue;
+            _ = drawer.lazy_swaps.swapRemove(i);
+            break;
+        }
+        drawer.releaseTexture(.{ .handle = @ptrCast(next), .width = 0, .height = 0, .bytes = next.bytes });
+    }
+
+    /// After a frame's submit: lands every reload whose new texture is ready (the old GPU texture is released, the token
+    /// now means the new one) and drops the ones whose new texture failed.
+    fn commitSwaps(drawer: *Drawer) void {
+        var i: usize = 0;
+        while (i < drawer.lazy_swaps.items.len) {
+            const target = drawer.lazy_swaps.items[i];
+            const next = target.redirect.?;
+            // A token still waiting for its own first upload lands the reload after it.
+            if (target.state != .ready and target.state != .failed) {
+                i += 1;
+                continue;
+            }
+            switch (next.state) {
+                .ready => {
+                    if (target.texture) |old| {
+                        sdl.SDL_ReleaseGPUTexture(drawer.device.handle, old);
+                        drawer.resident_bytes -|= target.bytes;
+                    }
+                    target.texture = next.texture;
+                    target.state = .ready;
+                    target.width = next.width;
+                    target.height = next.height;
+                    target.layers = next.layers;
+                    target.mips = next.mips;
+                    target.bytes = next.bytes;
+                    target.generation +%= 1;
+                    target.redirect = null;
+                    next.texture = null;
+                    next.follows = null;
+                    next.* = .{};
+                    drawer.lazy_free.appendAssumeCapacity(next);
+                },
+                .failed => {
+                    drawer.reload_failures += 1;
+                    target.redirect = null;
+                    next.follows = null;
+                    next.* = .{};
+                    drawer.lazy_free.appendAssumeCapacity(next);
+                },
+                else => {
+                    i += 1;
+                    continue;
+                },
+            }
+            _ = drawer.lazy_swaps.swapRemove(i);
+        }
     }
 
     /// Where a deferred texture's pixels went in the last staging buffer (null for a real texture); for tests.
@@ -1652,10 +1796,10 @@ pub const Drawer = struct {
         const owned = try drawer.allocator.create(LazyJob);
         owned.* = job;
         const entry = drawer.lazy_free.pop().?;
-        entry.* = .{ .state = .pending, .job = owned };
+        const bytes = dev.textureBytes(job.width, job.height, job.layers, job.levels, job.format);
+        entry.* = .{ .state = .pending, .job = owned, .width = job.width, .height = job.height, .layers = if (job.array) job.layers else 0, .mips = job.levels > 1, .bytes = bytes };
         drawer.lazy_work.appendAssumeCapacity(entry);
         drawer.lazy_dirty = true;
-        const bytes = dev.textureBytes(job.width, job.height, job.layers, job.levels, job.format);
         return .{
             .handle = @ptrCast(entry),
             .width = job.width,
@@ -1823,6 +1967,7 @@ pub const Drawer = struct {
             }
             if (entry.state == .ready or entry.state == .failed) _ = drawer.lazy_work.swapRemove(i) else i += 1;
         }
+        drawer.commitSwaps();
         for (drawer.lazy_buffers.items) |pending| drawer.allocator.free(pending.bytes);
         drawer.lazy_buffers.clearRetainingCapacity();
         // The submitted command buffer holds its own reference to the transfer buffer. Keep it for the next load unless
