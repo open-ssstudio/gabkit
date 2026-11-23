@@ -640,6 +640,9 @@ The frozen code is never ported; each finding is designed out or stated as a req
 ### E3. Ads — Host
 
 - **Source:** `Core/ADs` (522). SDK glue with almost no policy. Reward trust belongs on the server (F4).
+- **Built (S1):** Android packaging for third-party SDKs: Maven AARs and JARs, glue sources, manifest fragments, R8 rules,
+  APK and AAB through an opt-in Gradle path; the consumer builds with Play Billing and the AppLovin MAX core SDK.
+  Guide: [`docs/host.md`](host.md) "Android third-party SDKs". The SDK bindings themselves are not built.
 
 ---
 

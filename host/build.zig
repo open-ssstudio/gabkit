@@ -596,26 +596,35 @@ const Modules = struct { host: *std.Build.Module, ui: *std.Build.Dependency, rng
 
 const Android = @import("sdl_android.zig");
 const android_apk = @import("android_apk.zig");
+const android_gradle = @import("android_gradle.zig");
 const effekseer_sources = @import("third_party/effekseer/sources.zig").sources;
 
 pub const AndroidApkOptions = android_apk.Options;
 pub const AndroidApkModules = android_apk.Modules;
+pub const AndroidMaven = android_apk.Maven;
+pub const AndroidApp = android_gradle.App;
 pub const AndroidSmokeOptions = android_apk.SmokeOptions;
 pub const addAndroidSmoke = android_apk.addSmoke;
 
 /// Packages both Android ABIs and installs their symbols under the build prefix.
-/// The returned APK can be installed or passed to another step.
+/// The returned APK can be installed or passed to another step. With `options.maven` set the build runs through
+/// Gradle; use `addAndroidApp` to get the bundle and the lock update step as well.
 pub fn addAndroidApk(b: *std.Build, dep: *std.Build.Dependency, options: AndroidApkOptions) std.Build.LazyPath {
-    if (android_apk.validate(b, options.identity)) |message| {
+    return addAndroidApp(b, dep, options).apk;
+}
+
+/// Like `addAndroidApk`, and also returns the AAB and the dependency lock update step when `options.maven` is set.
+pub fn addAndroidApp(b: *std.Build, dep: *std.Build.Dependency, options: AndroidApkOptions) AndroidApp {
+    if (android_apk.validate(b, options.identity) orelse android_gradle.validate(b, options.maven)) |message| {
         const failure = android_apk.failed(b, message);
         if (options.native_step) |step| failure.addStepDependencies(step);
-        return failure;
+        return .{ .apk = failure };
     }
     const sdk = android_apk.Sdk.init(b, options);
-    if (sdk == .missing and options.native_step == null) return android_apk.failed(b, sdk.missing);
+    if (sdk == .missing and options.native_step == null) return .{ .apk = android_apk.failed(b, sdk.missing) };
     const host_build = dep.builder;
     const release = host_build.lazyDependency("sdl_release", .{}) orelse
-        return android_apk.failed(b, "missing pinned SDL release");
+        return .{ .apk = android_apk.failed(b, "missing pinned SDL release") };
     var libs: [2]std.Build.LazyPath = undefined;
     for ([_]std.Target.Cpu.Arch{ .aarch64, .x86_64 }, &libs) |arch, *lib| {
         const target = androidTarget(b, arch);
@@ -630,9 +639,10 @@ pub fn addAndroidApk(b: *std.Build, dep: *std.Build.Dependency, options: Android
         if (options.native_step) |step| step.dependOn(&compile.step);
         lib.* = compile.getEmittedBin();
     }
-    if (sdk == .missing) return android_apk.failed(b, sdk.missing);
+    if (sdk == .missing) return .{ .apk = android_apk.failed(b, sdk.missing) };
     const ndk = Android.init(b, androidTarget(b, .aarch64));
-    return android_apk.package(b, dep, release, sdk.found, options, libs, ndk);
+    if (!options.maven.isEmpty()) return android_gradle.package(b, dep, release, sdk.found, options, libs, ndk);
+    return .{ .apk = android_apk.package(b, dep, release, sdk.found, options, libs, ndk) };
 }
 
 // The pinned stb progressive decoder skips blocks whose bits are already buffered once it meets a

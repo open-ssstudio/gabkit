@@ -17,9 +17,37 @@ pub const Options = struct {
     assets: ?Path = null,
     stored_asset_extensions: []const []const u8 = &.{ "png", "ogg", "mp3", "webp", "ktx", "zip", "jpg", "jpeg", "wav", "opus", "ktx2", "mp4", "webm" },
     symbols_dir: []const u8 = "symbols",
+    /// Third-party SDKs and game Java/Kotlin glue. Non-empty selects the Gradle packaging path (android_gradle.zig).
+    maven: Maven = .{},
     /// Also build both native libraries when this step runs, with only the NDK required.
     native_step: ?*Build.Step = null,
     create_game: *const fn (*Build, *Build.Dependency, Build.ResolvedTarget, std.builtin.OptimizeMode, Modules) *Build.Module,
+};
+
+/// Maven dependencies and the game's own Android sources. Any field set routes the build through Gradle.
+pub const Maven = struct {
+    /// Exact `group:artifact:version` coordinates (AAR or JAR); no version ranges. Transitive dependencies resolve through Gradle.
+    dependencies: []const []const u8 = &.{},
+    /// Maven repository URLs searched after Google Maven and Maven Central.
+    repositories: []const []const u8 = &.{},
+    /// Roots of Java and Kotlin source trees (package folders below each root) compiled into the app.
+    java_sources: []const Path = &.{},
+    /// Manifest fragments: complete AndroidManifest.xml files merged into the app manifest.
+    manifests: []const Path = &.{},
+    /// Android `res` directories merged with the generated resources.
+    resources: []const Path = &.{},
+    /// R8 rules (ProGuard syntax) added to GabKit's keep rules and the libraries' consumer rules.
+    proguard_rules: []const Path = &.{},
+    /// Source directory (relative to the build root) holding `gradle.lockfile` and `verification-metadata.xml`.
+    /// Write them with `addAndroidLockUpdate`; builds then fail on any dependency or checksum change.
+    lock_dir: ?[]const u8 = null,
+    /// Run R8 minification and resource shrinking on the release build.
+    shrink: bool = true,
+
+    pub fn isEmpty(m: Maven) bool {
+        return m.dependencies.len == 0 and m.repositories.len == 0 and m.java_sources.len == 0 and
+            m.manifests.len == 0 and m.resources.len == 0 and m.proguard_rules.len == 0;
+    }
 };
 
 pub const SmokeOptions = struct {
@@ -143,7 +171,7 @@ pub const Sdk = struct {
     }
 };
 
-fn isFile(b: *Build, path: []const u8) bool {
+pub fn isFile(b: *Build, path: []const u8) bool {
     b.graph.poisonCache();
     const stat = std.Io.Dir.cwd().statFile(b.graph.io, path, .{}) catch return false;
     return stat.kind == .file;
@@ -193,9 +221,146 @@ pub fn failed(b: *Build, message: []const u8) Path {
     return files.add("unavailable.apk", "");
 }
 
+pub const sdl_java_classes = [_][]const u8{
+    "HIDDevice",       "HIDDeviceBLESteamController", "HIDDeviceManager", "HIDDeviceUSB",       "SDL",              "SDLActivity",
+    "SDLAudioManager", "SDLControllerManager",        "SDLDummyEdit",     "SDLInputConnection", "SDLSensorManager", "SDLSurface",
+};
+
 pub fn package(b: *Build, dep: *Build.Dependency, sdl: *Build.Dependency, sdk: Sdk, options: Options, libs: [2]Path, ndk: Android) Path {
     const id = options.identity;
-    const activity = b.addWriteFiles().add("MainActivity.java", b.fmt(
+    const activity = activitySource(b, id);
+    const src_manifest = b.addWriteFiles().add("AndroidManifest.xml", manifest(b, id, false));
+    const res = resourceFiles(b, id);
+
+    const javac = command(b, sdk.javac);
+    javac.addArgs(&.{ "-J-XX:-UsePerfData", "--release", "11", "-encoding", "UTF-8", "-classpath" });
+    javac.addFileArg(sdk.android_jar);
+    javac.addArg("-d");
+    const classes = javac.addOutputDirectoryArg("classes");
+    javac.addFileArg(activity);
+    for (sdl_java_classes) |name| {
+        javac.addFileArg(sdl.path(b.fmt("android-project/app/src/main/java/org/libsdl/app/{s}.java", .{name})));
+    }
+
+    const jar = command(b, sdk.jar);
+    jar.addArgs(&.{ "-J-XX:-UsePerfData", "--create", "--date=1980-01-01T00:00:02Z", "--file" });
+    const classes_jar = jar.addOutputFileArg("classes.jar");
+    jar.addArg("-C");
+    jar.addDirectoryArg(classes);
+    jar.addArg(".");
+
+    const d8 = javaTool(b, sdk.java, sdk.d8, "com.android.tools.r8.D8");
+    d8.addArgs(&.{ "--min-api", b.fmt("{d}", .{id.min_sdk}), "--lib" });
+    d8.addFileArg(sdk.android_jar);
+    d8.addArg("--output");
+    const dex = d8.addOutputFileArg("dex.zip");
+    d8.addFileArg(classes_jar);
+
+    const compile = command(b, sdk.aapt2);
+    compile.addArgs(&.{ "compile", "--dir" });
+    compile.addDirectoryArg(res.getDirectory().path(b, "res"));
+    compile.addArg("-o");
+    const resources = compile.addOutputFileArg("resources.zip");
+
+    const link = command(b, sdk.aapt2);
+    link.addArgs(&.{ "link", "-I" });
+    link.addFileArg(sdk.android_jar);
+    link.addArg("--manifest");
+    link.addFileArg(src_manifest);
+    link.addArg("-o");
+    const base = link.addOutputFileArg("base.apk");
+    link.addFileArg(resources);
+
+    const pack = apkTool(b, dep, sdk.java, "pack");
+    const unaligned = pack.addOutputFileArg("unaligned.apk");
+    pack.addFileArg(base);
+    pack.addFileArg(dex);
+    const stripped = stripLibs(b, ndk, options, libs);
+    for (stripped.libs) |lib| pack.addFileArg(lib);
+    const report = stripped.report;
+    if (options.assets) |assets| {
+        pack.addDirectoryArg(stageAssets(b, dep, sdk, assets));
+        pack.addArgs(options.stored_asset_extensions);
+    }
+
+    const align_apk = command(b, sdk.zipalign);
+    align_apk.addArgs(&.{ "-P", "16", "4" });
+    align_apk.addFileArg(unaligned);
+    const aligned = align_apk.addOutputFileArg("aligned.apk");
+
+    const sign = javaTool(b, sdk.java, sdk.apksigner, "com.android.apksigner.ApkSignerTool");
+    sign.step.dependOn(&report.step);
+    sign.addArg("sign");
+    switch (id.signing) {
+        .debug => {
+            const debug_key = sdk.debug_key.?;
+            sign.step.dependOn(&debugKeyStep(b, dep, sdk).step);
+            sign.addArg("--ks");
+            sign.addFileArg(debug_key.directory.path(b, "debug.keystore"));
+            sign.addArgs(&.{ "--ks-key-alias", "androiddebugkey", "--ks-pass", "pass:android", "--key-pass", "pass:android" });
+        },
+        .release => |release| {
+            sign.setCwd(b.path("."));
+            sign.addArg("--ks");
+            sign.addFileArg(release.keystore);
+            sign.addArgs(&.{ "--ks-key-alias", release.alias, "--ks-pass" });
+            addPassword(b, sign, release.store_password);
+            if (release.key_password) |password| {
+                sign.addArg("--key-pass");
+                addPassword(b, sign, password);
+            }
+        },
+    }
+    sign.addArgs(&.{
+        "--v1-signing-enabled", "false", "--v2-signing-enabled", "true",
+        "--v3-signing-enabled", "true",  "--v4-signing-enabled", "false",
+        "--out",
+    });
+    const apk = sign.addOutputFileArg(b.fmt("{s}.apk", .{id.application_id}));
+    sign.addFileArg(aligned);
+    return apk;
+}
+
+/// The generated `res/` tree: label, version name and launcher icons.
+pub fn resourceFiles(b: *Build, id: Identity) *Build.Step.WriteFile {
+    const res = b.addWriteFiles();
+    _ = res.add("res/values/strings.xml", b.fmt(
+        \\<resources>
+        \\  <string name="gk_app_label">"{s}"</string>
+        \\  <string name="gk_version_name">"{s}"</string>
+        \\</resources>
+    , .{ escape(b, id.label, true), escape(b, id.version_name, true) }));
+    for (id.icons) |icon| {
+        const path = if (std.fs.path.isAbsolute(icon.path)) b.graph.cwdRelativePath(icon.path) else b.path(icon.path);
+        _ = res.addCopyFile(path, b.fmt("res/mipmap-{t}/gk_launcher.png", .{icon.density}));
+    }
+    return res;
+}
+
+pub const Stripped = struct { libs: [2]Path, report: *Run };
+
+/// Installs the unstripped libraries as symbols, strips the APK copies and prints their build IDs.
+pub fn stripLibs(b: *Build, ndk: Android, options: Options, libs: [2]Path) Stripped {
+    const report = command(b, ndk.tool(b, "llvm-readelf"));
+    report.addArg("--notes");
+    report.has_side_effects = true;
+    var result: Stripped = .{ .libs = undefined, .report = report };
+    for ([_][]const u8{ "arm64-v8a", "x86_64" }, libs, &result.libs) |abi, lib, *out| {
+        const symbols = b.addInstallFile(lib, b.pathJoin(&.{ options.symbols_dir, abi, "libmain.so" }));
+        report.step.dependOn(&symbols.step);
+
+        const strip = command(b, ndk.tool(b, "llvm-strip"));
+        strip.addArgs(&.{ "--strip-all", "-o" });
+        const stripped = strip.addOutputFileArg(b.fmt("{s}-libmain.so", .{abi}));
+        strip.addFileArg(lib);
+        report.addFileArg(stripped);
+        out.* = stripped;
+    }
+    return result;
+}
+
+pub fn activitySource(b: *Build, id: Identity) Path {
+    return b.addWriteFiles().add("MainActivity.java", b.fmt(
         \\package {s};
         \\
         \\import android.content.Intent;
@@ -267,132 +432,29 @@ pub fn package(b: *Build, dep: *Build.Dependency, sdl: *Build.Dependency, sdk: S
         \\    }}
         \\}}
     , .{id.application_id}));
-    const src_manifest = b.addWriteFiles().add("AndroidManifest.xml", manifest(b, id));
-    const res = b.addWriteFiles();
-    _ = res.add("res/values/strings.xml", b.fmt(
-        \\<resources>
-        \\  <string name="gk_app_label">"{s}"</string>
-        \\  <string name="gk_version_name">"{s}"</string>
-        \\</resources>
-    , .{ escape(b, id.label, true), escape(b, id.version_name, true) }));
-    for (id.icons) |icon| {
-        const path = if (std.fs.path.isAbsolute(icon.path)) b.graph.cwdRelativePath(icon.path) else b.path(icon.path);
-        _ = res.addCopyFile(path, b.fmt("res/mipmap-{t}/gk_launcher.png", .{icon.density}));
-    }
+}
 
-    const javac = command(b, sdk.javac);
-    javac.addArgs(&.{ "-J-XX:-UsePerfData", "--release", "11", "-encoding", "UTF-8", "-classpath" });
-    javac.addFileArg(sdk.android_jar);
-    javac.addArg("-d");
-    const classes = javac.addOutputDirectoryArg("classes");
-    javac.addFileArg(activity);
-    for ([_][]const u8{
-        "HIDDevice",       "HIDDeviceBLESteamController", "HIDDeviceManager", "HIDDeviceUSB",       "SDL",              "SDLActivity",
-        "SDLAudioManager", "SDLControllerManager",        "SDLDummyEdit",     "SDLInputConnection", "SDLSensorManager", "SDLSurface",
-    }) |name| {
-        javac.addFileArg(sdl.path(b.fmt("android-project/app/src/main/java/org/libsdl/app/{s}.java", .{name})));
-    }
+/// Validates and stages the asset tree under a path keyed by its contents; the result holds `assets/`.
+pub fn stageAssets(b: *Build, dep: *Build.Dependency, sdk: Sdk, assets: Path) Path {
+    // Validate the source on every build: WriteFile ignores links even when its staged tree is cached.
+    const check_assets = apkTool(b, dep, sdk.java, "check-assets");
+    check_assets.addDirectoryArg(assets);
+    check_assets.has_side_effects = true;
+    // A Run directory argument hashes its path. Stage the tree under a path keyed by its contents.
+    const stage = b.addWriteFiles();
+    stage.step.dependOn(&check_assets.step);
+    _ = stage.addCopyDirectory(assets, "assets", .{});
+    return stage.getDirectory();
+}
 
-    const jar = command(b, sdk.jar);
-    jar.addArgs(&.{ "-J-XX:-UsePerfData", "--create", "--date=1980-01-01T00:00:02Z", "--file" });
-    const classes_jar = jar.addOutputFileArg("classes.jar");
-    jar.addArg("-C");
-    jar.addDirectoryArg(classes);
-    jar.addArg(".");
-
-    const d8 = javaTool(b, sdk.java, sdk.d8, "com.android.tools.r8.D8");
-    d8.addArgs(&.{ "--min-api", b.fmt("{d}", .{id.min_sdk}), "--lib" });
-    d8.addFileArg(sdk.android_jar);
-    d8.addArg("--output");
-    const dex = d8.addOutputFileArg("dex.zip");
-    d8.addFileArg(classes_jar);
-
-    const compile = command(b, sdk.aapt2);
-    compile.addArgs(&.{ "compile", "--dir" });
-    compile.addDirectoryArg(res.getDirectory().path(b, "res"));
-    compile.addArg("-o");
-    const resources = compile.addOutputFileArg("resources.zip");
-
-    const link = command(b, sdk.aapt2);
-    link.addArgs(&.{ "link", "-I" });
-    link.addFileArg(sdk.android_jar);
-    link.addArg("--manifest");
-    link.addFileArg(src_manifest);
-    link.addArg("-o");
-    const base = link.addOutputFileArg("base.apk");
-    link.addFileArg(resources);
-
-    const pack = apkTool(b, dep, sdk.java, "pack");
-    const unaligned = pack.addOutputFileArg("unaligned.apk");
-    pack.addFileArg(base);
-    pack.addFileArg(dex);
-    const report = command(b, ndk.tool(b, "llvm-readelf"));
-    report.addArg("--notes");
-    report.has_side_effects = true;
-    for ([_][]const u8{ "arm64-v8a", "x86_64" }, libs) |abi, lib| {
-        const symbols = b.addInstallFile(lib, b.pathJoin(&.{ options.symbols_dir, abi, "libmain.so" }));
-        report.step.dependOn(&symbols.step);
-
-        const strip = command(b, ndk.tool(b, "llvm-strip"));
-        strip.addArgs(&.{ "--strip-all", "-o" });
-        const stripped = strip.addOutputFileArg(b.fmt("{s}-libmain.so", .{abi}));
-        strip.addFileArg(lib);
-        report.addFileArg(stripped);
-        pack.addFileArg(stripped);
-    }
-    if (options.assets) |assets| {
-        // Validate the source on every build: WriteFile ignores links even when its staged tree is cached.
-        const check_assets = apkTool(b, dep, sdk.java, "check-assets");
-        check_assets.addDirectoryArg(assets);
-        check_assets.has_side_effects = true;
-        // A Run directory argument hashes its path. Stage the tree under a path keyed by its contents.
-        const stage = b.addWriteFiles();
-        stage.step.dependOn(&check_assets.step);
-        _ = stage.addCopyDirectory(assets, "assets", .{});
-        pack.addDirectoryArg(stage.getDirectory());
-        pack.addArgs(options.stored_asset_extensions);
-    }
-
-    const align_apk = command(b, sdk.zipalign);
-    align_apk.addArgs(&.{ "-P", "16", "4" });
-    align_apk.addFileArg(unaligned);
-    const aligned = align_apk.addOutputFileArg("aligned.apk");
-
-    const sign = javaTool(b, sdk.java, sdk.apksigner, "com.android.apksigner.ApkSignerTool");
-    sign.step.dependOn(&report.step);
-    sign.addArg("sign");
-    switch (id.signing) {
-        .debug => {
-            const debug_key = sdk.debug_key.?;
-            const key = apkTool(b, dep, sdk.java, "debug-key");
-            key.addDirectoryArg2(debug_key.directory, .{ .make_absolute = true });
-            key.addFileArg2(b.graph.cwdRelativePath(debug_key.keytool), .{ .make_absolute = true });
-            key.has_side_effects = true;
-            sign.step.dependOn(&key.step);
-            sign.addArg("--ks");
-            sign.addFileArg(debug_key.directory.path(b, "debug.keystore"));
-            sign.addArgs(&.{ "--ks-key-alias", "androiddebugkey", "--ks-pass", "pass:android", "--key-pass", "pass:android" });
-        },
-        .release => |release| {
-            sign.setCwd(b.path("."));
-            sign.addArg("--ks");
-            sign.addFileArg(release.keystore);
-            sign.addArgs(&.{ "--ks-key-alias", release.alias, "--ks-pass" });
-            addPassword(b, sign, release.store_password);
-            if (release.key_password) |password| {
-                sign.addArg("--key-pass");
-                addPassword(b, sign, password);
-            }
-        },
-    }
-    sign.addArgs(&.{
-        "--v1-signing-enabled", "false", "--v2-signing-enabled", "true",
-        "--v3-signing-enabled", "true",  "--v4-signing-enabled", "false",
-        "--out",
-    });
-    const apk = sign.addOutputFileArg(b.fmt("{s}.apk", .{id.application_id}));
-    sign.addFileArg(aligned);
-    return apk;
+/// Creates the shared debug keystore when missing; the keystore is `<debug_key.directory>/debug.keystore`.
+pub fn debugKeyStep(b: *Build, dep: *Build.Dependency, sdk: Sdk) *Run {
+    const debug_key = sdk.debug_key.?;
+    const key = apkTool(b, dep, sdk.java, "debug-key");
+    key.addDirectoryArg2(debug_key.directory, .{ .make_absolute = true });
+    key.addFileArg2(b.graph.cwdRelativePath(debug_key.keytool), .{ .make_absolute = true });
+    key.has_side_effects = true;
+    return key;
 }
 
 fn command(b: *Build, executable: []const u8) *Run {
@@ -411,7 +473,7 @@ fn javaTool(b: *Build, java: []const u8, jar: Path, main: []const u8) *Run {
     return run;
 }
 
-fn apkTool(b: *Build, dep: *Build.Dependency, java: []const u8, action: []const u8) *Run {
+pub fn apkTool(b: *Build, dep: *Build.Dependency, java: []const u8, action: []const u8) *Run {
     const run = command(b, java);
     run.addArg("-XX:-UsePerfData");
     run.addDirectoryArg2(.cache_root, .{ .prefix = "-Djava.io.tmpdir=", .make_absolute = true });
@@ -428,7 +490,8 @@ fn addPassword(b: *Build, run: *Run, password: Password) void {
     }
 }
 
-fn manifest(b: *Build, id: Identity) []const u8 {
+/// `gradle` drops what AGP generates from `build.gradle.kts`: package, version, uses-sdk and native library extraction.
+pub fn manifest(b: *Build, id: Identity, gradle: bool) []const u8 {
     var permissions: std.ArrayList(u8) = .empty;
     for (id.permissions) |permission| {
         permissions.appendSlice(b.allocator, b.fmt("    <uses-permission android:name=\"{s}\" />\n", .{
@@ -437,14 +500,12 @@ fn manifest(b: *Build, id: Identity) []const u8 {
     }
     return b.fmt(
         \\<?xml version="1.0" encoding="utf-8"?>
-        \\<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-        \\    package="{s}" android:versionCode="{d}" android:versionName="@string/gk_version_name">
-        \\    <uses-sdk android:minSdkVersion="{d}" android:targetSdkVersion="{d}" />
-        \\    <uses-feature android:name="android.hardware.vulkan.version"
+        \\<manifest xmlns:android="http://schemas.android.com/apk/res/android"{s}>
+        \\{s}    <uses-feature android:name="android.hardware.vulkan.version"
         \\        android:version="0x00401000" android:required="true" />
         \\    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
         \\{s}    <application android:label="@string/gk_app_label" android:icon="@mipmap/gk_launcher"
-        \\        android:extractNativeLibs="false" android:hardwareAccelerated="true" android:isGame="true" android:appCategory="game"
+        \\        {s}android:hardwareAccelerated="true" android:isGame="true" android:appCategory="game"
         \\        android:enableOnBackInvokedCallback="false"
         \\        android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
         \\        <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleInstance"
@@ -457,7 +518,13 @@ fn manifest(b: *Build, id: Identity) []const u8 {
         \\        </activity>
         \\    </application>
         \\</manifest>
-    , .{ id.application_id, id.version_code, id.min_sdk, id.target_sdk, permissions.items, id.orientation });
+    , .{
+        if (gradle) "" else b.fmt("\n    package=\"{s}\" android:versionCode=\"{d}\" android:versionName=\"@string/gk_version_name\"", .{ id.application_id, id.version_code }),
+        if (gradle) "" else b.fmt("    <uses-sdk android:minSdkVersion=\"{d}\" android:targetSdkVersion=\"{d}\" />\n", .{ id.min_sdk, id.target_sdk }),
+        permissions.items,
+        if (gradle) "" else "android:extractNativeLibs=\"false\" ",
+        id.orientation,
+    });
 }
 
 fn escape(b: *Build, raw: []const u8, resource: bool) []const u8 {

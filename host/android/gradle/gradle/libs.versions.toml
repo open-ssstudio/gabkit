@@ -1,0 +1,6 @@
+# The Android Gradle Plugin version. AGP 9.5 needs Gradle 9.6.0 or newer (gradle/wrapper/gradle-wrapper.properties).
+[versions]
+agp = "9.5.2"
+
+[plugins]
+android-application = { id = "com.android.application", version.ref = "agp" }

@@ -1599,7 +1599,99 @@ files outside source control. To upgrade snkrx's existing MonoGame app in place,
 `.application_id` to its published ID and `.version_code` above its last published code.
 Point `.keystore` and `.alias` at its existing release key and supply its passwords from the
 environment or files as shown above. The helper emits APK Signature Scheme v2 and v3 signatures.
-Android App Bundle (AAB) support is deferred.
+The Gradle-free pipeline has no AAB output. An app with Maven dependencies builds an AAB too, see
+[Android third-party SDKs](#android-third-party-sdks-gradle).
+
+### Android third-party SDKs (Gradle)
+
+A game that needs an AAR or JAR from Maven (Play Billing, AppLovin MAX, `com.google.android.gms`, ...) sets
+`.maven` in the `addAndroidApk` options. Any field set routes that app through Gradle and the Android Gradle
+Plugin (AGP); an app with an empty `.maven` keeps the Gradle-free pipeline above, whose APKs are unchanged
+byte for byte. Use `host.addAndroidApp` instead of `addAndroidApk` to get the AAB and the lock update step too
+(`addAndroidApk` returns `addAndroidApp(...).apk`).
+
+```zig
+const app = host.addAndroidApp(b, dep, .{
+    .create_game = apkGame,
+    .assets = b.path("assets"),
+    .identity = .{ ... },                       // same identity, icons and signing as above
+    .maven = .{
+        .dependencies = &.{ "com.android.billingclient:billing:8.3.0", "com.applovin:applovin-sdk:13.7.0" },
+        .java_sources = &.{b.path("android/java")},       // .java and .kt below package folders
+        .manifests = &.{b.path("android/AndroidManifest.xml")},
+        .proguard_rules = &.{b.path("android/rules.pro")},
+        .lock_dir = "android/lock",
+    },
+});
+b.step("apk", "...").dependOn(&b.addInstallFile(app.apk, "game.apk").step);
+b.step("aab", "...").dependOn(&b.addInstallFile(app.aab.?, "game.aab").step);
+b.step("android-locks", "...").dependOn(app.update_locks.?);   // present when lock_dir is set
+```
+
+| `.maven` field | Meaning |
+|---|---|
+| `dependencies` | Exact `group:artifact:version` coordinates (AARs and JARs). Ranges and `+` are rejected. Transitive dependencies, AAR resources, manifests, R classes, consumer R8 rules and native libraries are resolved and merged by AGP. |
+| `repositories` | https Maven URLs searched after Google Maven and Maven Central. |
+| `java_sources` | Source roots for the game's Java and Kotlin glue (Kotlin compiles through AGP's built-in Kotlin). |
+| `manifests` | Complete `AndroidManifest.xml` files. The packaging tool folds them into one overlay for the release variant, so they win over library manifests and can carry `tools:` markers. |
+| `resources` | Extra `res` directories merged with the generated `res` (label, version name, launcher icons). |
+| `proguard_rules` | R8 rules added to GabKit's (`org.libsdl.app.**` and the generated `MainActivity`, both reached through JNI) and to the libraries' own consumer rules. Code that only native code or the manifest reaches needs a keep rule here. |
+| `lock_dir` | Source directory (relative to the build root) for `gradle.lockfile` and `verification-metadata.xml`. |
+| `shrink` | R8 minification and resource shrinking on the release build (default on). |
+
+**What runs.** The Zig build builds both `libmain.so` files as before, strips them, installs the symbols and prints
+the build IDs. It then writes a Gradle project (settings, version catalog, `app/build.gradle.kts`, the generated
+`MainActivity`, SDL's Java sources, the game's glue, the manifest without package, version and SDK levels because AGP
+writes those, resources, `jniLibs/<abi>/libmain.so`, assets and R8 rules) and `tools/AndroidApk.java gradle` runs
+`./gradlew :app:assembleRelease :app:bundleRelease` in it. The tool prefixes `gradle-limited` when that launcher is on
+`PATH` (it caps CPU and workers), and prints Gradle's log only when the build fails. The project lives in
+`<zig-cache>/gabkit-gradle/<application_id>/` and is synced from the generated tree (only changed files are
+rewritten), so Gradle's own incremental state survives between builds. Outputs are `<application_id>.apk` and
+`<application_id>.aab`. The APK matches the Gradle-free one in identity (id, version, SDK levels, orientation, label,
+icons, permissions, the activity attributes), 16 KiB alignment and signing (APK Signature Scheme v2 from AGP, which adds v3 only for key rotation; jar signing for
+the AAB). Gradle runs on `JAVA_HOME` or the `java` on `PATH`, from the POSIX `gradlew` script (Linux and macOS hosts). Only arm64-v8a and x86_64 are packaged (`abiFilters`), so an SDK's armeabi-v7a or x86 libraries are dropped.
+
+**Pinned versions** (update these three together):
+
+| What | Where | Pin |
+|---|---|---|
+| Gradle | `host/android/gradle/gradle/wrapper/gradle-wrapper.properties` | 9.6.0, `distributionSha256Sum` set (the wrapper jar is the official one for 9.6.0, SHA-256 `497c8c2a...a9c7`) |
+| AGP | `host/android/gradle/gradle/libs.versions.toml` | 9.5.2 (needs Gradle 9.6.0 or newer and JDK 17 or newer; it builds on the JDK 25 on `PATH`) |
+| Build tools, platform | `build_tools_version` (36.0.0), `target_sdk` | as the Gradle-free path |
+| Maven dependencies | the game's `.maven.dependencies` | exact versions; Play Billing 8.3.0 and AppLovin SDK 13.7.0 in the consumer |
+
+To bump Gradle, run `gradle wrapper --gradle-version <v> --gradle-distribution-sha256-sum <sum>` in a scratch project
+(take the sum from `https://services.gradle.org/distributions/gradle-<v>-bin.zip.sha256` and compare the new wrapper
+jar with the `-wrapper.jar.sha256` there) and copy `gradlew`, `gradlew.bat` and `gradle/wrapper/` into
+`host/android/gradle/`. To bump AGP, edit `libs.versions.toml` and check AGP's compatibility table for the Gradle
+minimum. After either, run the consumer's `apk-sdk`, `aab-sdk` and `sdk-locks` steps.
+
+**Reproducibility and offline builds.** `gradle.lockfile` locks `releaseCompileClasspath` and
+`releaseRuntimeClasspath` (every transitive version) and `verification-metadata.xml` holds a SHA-256 for every
+artifact Gradle resolves, plugins and tools included. With both present a build fails on any version or checksum
+change. Create or refresh them with the lock update step (`app.update_locks`), which regenerates both from scratch in a
+separate Gradle project and writes them into `lock_dir`; commit the result. Without them (before the first update) the
+build resolves unlocked. The step runs on Linux; AGP's per-OS artifacts (aapt2 and similar) would need entries from a run
+on each other host OS. The first build downloads the Gradle distribution and dependencies into `~/.gradle`. After
+that no network is needed: the consumer's SDK variant builds inside an empty network namespace, and
+`GABKIT_GRADLE_OFFLINE=1 zig build ...` makes the tool pass `--offline` (it changes the step's inputs, so it rebuilds
+once).
+
+**Signing.** `.identity.signing` works as above, for the APK and the AAB. The debug key is
+`$ANDROID_USER_HOME/debug.keystore`; a release key and passwords reach Gradle only through environment variables of the
+packaging process (`GABKIT_KEYSTORE`, `GABKIT_KEY_ALIAS`, `GABKIT_STORE_PASSWORD`, `GABKIT_KEY_PASSWORD`), never through
+the generated files, which sit in the Zig cache. Running Gradle by hand in the project directory needs the same variables.
+
+**Differences from the Gradle-free APK.** AGP always stores its built-in set of extensions uncompressed (for example
+`gif`, `aac`, `mid`, `m4a`, `3gp`, `mkv`) in addition to `stored_asset_extensions`, which can only add to it; every
+extension of the default list is stored in both paths, and the AAB lists the same globs in its `BundleConfig` for Play
+to apply. APK signatures differ between builds of the same inputs (the entries are identical). `AndroidManifest.xml` gains
+AGP's `appComponentFactory` and the libraries' entries.
+
+The consumer's SDK variant (`host/tests/consumer`: `zig build apk-sdk aab-sdk sdk-locks`) uses Play Billing and the
+AppLovin MAX core SDK (no mediation adapters), a Java and a Kotlin glue class that name `BillingClient` and `AppLovinSdk`,
+a manifest fragment and a keep rule. Check its APK with `aapt2 dump badging`, `aapt2 dump xmltree --file
+AndroidManifest.xml`, `apkanalyzer dex packages --defined-only` and `unzip -v`. It never installs it.
 
 ### Android text stress
 

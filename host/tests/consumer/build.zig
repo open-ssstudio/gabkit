@@ -2,6 +2,7 @@ const std = @import("std");
 const host = @import("gabkit_host");
 const app_id = "dev.gabkit.consumer";
 const stress_id = "dev.gabkit.textstress";
+const sdk_id = "dev.gabkit.consumer.sdk";
 const Identity = @FieldType(host.AndroidApkOptions, "identity");
 const icons: @FieldType(Identity, "icons") = &.{
     .{ .density = .mdpi, .path = "icons/mdpi.png" },
@@ -54,6 +55,35 @@ pub fn build(b: *std.Build) void {
     b.step("apk", "Build and install the signed consumer APK").dependOn(
         &b.addInstallFile(apk, app_id ++ ".apk").step,
     );
+
+    // Third-party SDKs: Play Billing and the AppLovin MAX core SDK (no mediation adapters) through Gradle.
+    const sdk_app = host.addAndroidApp(b, dep, .{
+        .optimize = optimize,
+        .create_game = apkGame,
+        .assets = b.path("assets"),
+        .symbols_dir = "sdk-symbols",
+        .identity = .{
+            .application_id = sdk_id,
+            .label = "GabKit Consumer SDK",
+            .version_code = 1,
+            .version_name = "1.0",
+            .icons = icons,
+        },
+        .maven = .{
+            .dependencies = &.{ "com.android.billingclient:billing:8.3.0", "com.applovin:applovin-sdk:13.7.0" },
+            .java_sources = &.{b.path("sdk/java")},
+            .manifests = &.{b.path("sdk/AndroidManifest.xml")},
+            .proguard_rules = &.{b.path("sdk/rules.pro")},
+            .lock_dir = "sdk/lock",
+        },
+    });
+    b.step("apk-sdk", "Build the signed consumer APK with Play Billing and AppLovin MAX").dependOn(
+        &b.addInstallFile(sdk_app.apk, sdk_id ++ ".apk").step,
+    );
+    b.step("aab-sdk", "Build the signed consumer AAB with Play Billing and AppLovin MAX").dependOn(
+        &b.addInstallFile(sdk_app.aab.?, sdk_id ++ ".aab").step,
+    );
+    if (sdk_app.update_locks) |step| b.step("sdk-locks", "Rewrite the SDK variant's lock files in sdk/lock").dependOn(step);
 
     const stress_apk = host.addAndroidApk(b, dep, .{
         .optimize = .fast,

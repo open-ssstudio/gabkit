@@ -14,5 +14,5 @@
         .glslang = .{ .lazy = true, .url = "https://github.com/KhronosGroup/glslang/archive/refs/tags/16.6.0.tar.gz", .hash = "N-V-__8AAMmpvgL92dJGQdndHv_3KUj32P-C6QWT83-1-lEM" },
         .spirv_cross = .{ .lazy = true, .url = "https://github.com/KhronosGroup/SPIRV-Cross/archive/refs/tags/vulkan-sdk-1.4.363.0.tar.gz", .hash = "N-V-__8AAKz2vgDwSialcJ9XtdzlVGkyWDyQvQLWj0o_bLzG" },
     },
-    .paths = .{ "build.zig", "third_party", "sdl_android.zig", "android_apk.zig", "build.zig.zon", "root.zig", "src", "shaders", "example", "tools", "scripts", "tests" },
+    .paths = .{ "build.zig", "third_party", "sdl_android.zig", "android_apk.zig", "android_gradle.zig", "android", "build.zig.zon", "root.zig", "src", "shaders", "example", "tools", "scripts", "tests" },
 }
