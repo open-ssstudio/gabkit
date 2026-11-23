@@ -594,7 +594,7 @@ built as new designs, not ports of the frozen code. Findings from the review:
 - **F1 CRIT:** Best HTTP does not validate TLS certificates.
 - **F3:** logout never revokes the 365-day token.
 - **F4:** there is no server proof that a rewarded ad was watched.
-- **F5:** Apple linking sends no nonce.
+- **F5:** Apple linking sends no nonce (partly addressed, see E1).
 - **F6:** receipts are logged, and the first account to submit a receipt claims it.
 
 The frozen code is never ported; each finding is designed out or stated as a requirement in [auth.md](auth.md) and [store.md](store.md).
@@ -605,7 +605,7 @@ The frozen code is never ported; each finding is designed out or stated as a req
   code is not carried over, the review findings are designed out.
 - **Built:** `src/auth/`, a protocol core that does no I/O: request descriptors (route, headers, body) and response
   interpretation for guest create, sign-in (guest secret, Play Games server auth code, Game Center identity), rotating
-  refresh, link with a server nonce, sign-out with server revoke, account deletion; OAuth authorization code with PKCE S256
+  refresh, link with a server challenge nonce, sign-out with server revoke, account deletion; OAuth authorization code with PKCE S256
   and constant-time `state` check; a session state machine (signed out, signing in, signed in, refreshing, expired) with
   expiry from server lifetimes and the caller's clock and single-flight refresh; `CasErr` codes mapped to a small `AuthError`
   set. The credential store stays in the platform (opaque bytes through `store_credential`/`load_credential` commands);
@@ -613,7 +613,12 @@ The frozen code is never ported; each finding is designed out or stated as a req
   or any HTTP client, performs the calls; GabKit adds no TLS stack. Guide: [`docs/auth.md`](auth.md) (wire contract, what
   the server must verify, threat notes).
 - **Findings addressed:** F1 (TLS validation is the network layer's, stated as a requirement), F3 (sign-out revokes the
-  refresh token on the server; tokens rotate with reuse detection), F5 (link challenge nonce), F6 does not apply.
+  refresh token on the server, with a queue so a second sign-out never overwrites the first revoke; tokens rotate, and the
+  server must keep a grace window for reuse detection, [auth.md](auth.md)), F5 (partly: a server challenge nonce is
+  single use and ties a link to the authenticated session, and the browser link flow for Apple and Google carries it in
+  the authorization URL and token exchange where the provider can bind it. Play Games auth codes and Game Center
+  signatures have no nonce field, so those links rest on server checks: single-use auth codes, Game Center timestamp
+  freshness and a salt/signature replay cache), F6 does not apply.
 - **Not built:** password and email flows, unlink, the AccountCenter UI (the game's), HTTP.
 
 ### E2. IAP (Purchasing) — Built in GabKit (`gk_store`, new design) (M)
@@ -626,7 +631,9 @@ The frozen code is never ported; each finding is designed out or stated as a req
   retries use bounded backoff on the caller's clock, and a persisted pending-order table ([`docs/formats/store-orders.md`](formats/store-orders.md))
   recovers an app kill mid-order. Wire contract for Google Play and StoreKit 2 with test vectors, a fake store and fake
   server for dev builds. Guide: [`docs/store.md`](store.md) (what the server must verify, threat notes).
-- **Findings addressed:** F6 (receipts are not logged, accounts are bound by the receipt's account token, not first come).
+- **Findings addressed:** F6 (receipts are not logged, accounts are bound by the receipt's account token, not first come;
+  the token is the session's server-issued `store_account_token`). Rejections other than final store facts never finish a
+  paid transaction.
 - **Not built:** the server-side verification, the Play Billing and StoreKit bindings (host), price and title queries.
 
 ### E3. Ads — Host

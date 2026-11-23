@@ -104,10 +104,14 @@ pub fn parseValidation(scratch: []u8, http_status: u16, body: []const u8) Verdic
     var fba = std.heap.FixedBufferAllocator.init(scratch);
     const parsed = std.json.parseFromSliceLeaky(WireResponse, fba.allocator(), body, .{ .ignore_unknown_fields = true }) catch
         return .{ .retry = null };
-    if (parsed.v) |v| if (v != version) return .{ .retry = null };
+    // A response without the protocol version is not ours (a proxy page, a different service): retry.
+    if ((parsed.v orelse 0) != version) return .{ .retry = null };
     const is_success = http_status >= 200 and http_status < 300;
     if (std.mem.eql(u8, parsed.status, "valid")) {
         if (!is_success) return .{ .retry = null };
+        // A grant needs the ids it is about and the server's idempotency handle; anything less is a protocol fault.
+        if (parsed.transaction_id.len == 0 or parsed.product_id.len == 0 or parsed.grant_id.len == 0)
+            return .{ .retry = null };
         return .{ .valid = .{
             .transaction_id = parsed.transaction_id,
             .product_id = parsed.product_id,

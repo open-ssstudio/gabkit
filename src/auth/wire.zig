@@ -52,6 +52,19 @@ pub fn oauthTokenBody(out: []u8, provider: types.Provider, code: []const u8, ver
     });
 }
 
+/// Browser link: the signed-in player's authorization code, with the challenge nonce the authorize URL carried.
+pub fn oauthLinkBody(out: []u8, provider: types.Provider, code: []const u8, verifier: []const u8, redirect_uri: []const u8, nonce: []const u8) error{TooLong}![]const u8 {
+    return emit(out, .{
+        .v = version,
+        .method = "oauth",
+        .provider = @tagName(provider),
+        .code = code,
+        .code_verifier = verifier,
+        .redirect_uri = redirect_uri,
+        .nonce = nonce,
+    });
+}
+
 pub fn linkChallengeBody(out: []u8, provider: types.Provider) error{TooLong}![]const u8 {
     return emit(out, .{ .v = version, .provider = @tagName(provider) });
 }
@@ -64,8 +77,16 @@ pub fn deleteBody(out: []u8, account_id: []const u8) error{TooLong}![]const u8 {
     return emit(out, .{ .v = version, .confirm = account_id });
 }
 
-pub fn credentialBlob(out: []u8, account_id: []const u8, refresh_token: []const u8, guest_secret: []const u8, guest: bool) error{TooLong}![]const u8 {
-    return emit(out, .{ .v = version, .account_id = account_id, .refresh_token = refresh_token, .guest_secret = guest_secret, .guest = guest });
+pub fn credentialBlob(out: []u8, account_id: []const u8, refresh_token: []const u8, guest_secret: []const u8, guest: bool, store_account_token: []const u8) error{TooLong}![]const u8 {
+    const token: ?[]const u8 = if (store_account_token.len == 0) null else store_account_token;
+    return emit(out, .{
+        .v = version,
+        .account_id = account_id,
+        .refresh_token = refresh_token,
+        .guest_secret = guest_secret,
+        .guest = guest,
+        .store_account_token = token,
+    });
 }
 
 pub const WireSession = struct {
@@ -78,6 +99,8 @@ pub const WireSession = struct {
     /// Only the guest-create response carries one.
     guest_secret: []const u8 = "",
     linked: []const []const u8 = &.{},
+    /// The id the store receipt is bound to (docs/store.md). Optional: a server without a store omits it.
+    store_account_token: []const u8 = "",
 };
 
 /// Longest access token lifetime accepted.
@@ -98,6 +121,7 @@ pub const credential_blob_fields = struct {
     refresh_token: []const u8 = "",
     guest_secret: []const u8 = "",
     guest: bool = false,
+    store_account_token: []const u8 = "",
 };
 
 pub fn parseCredential(scratch: []u8, blob: []const u8) ?credential_blob_fields {

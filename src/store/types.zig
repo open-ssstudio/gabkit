@@ -41,6 +41,51 @@ pub fn Str(comptime cap: usize) type {
     };
 }
 
+/// Sensitive bytes inline (a store receipt). The bytes sit inside a plain untagged union, which `{any}` prints as
+/// `.{ ... }`, and `{f}` prints `<redacted>`, so a stray log line cannot leak them. Read through `reveal`.
+pub fn Secret(comptime cap: usize) type {
+    return struct {
+        const Self = @This();
+        pub const capacity = cap;
+        const Len = std.math.IntFittingRange(0, cap);
+
+        store: union { bytes: [cap]u8 } = .{ .bytes = @splat(0) },
+        len: Len = 0,
+
+        pub fn set(self: *Self, s: []const u8) error{TooLong}!void {
+            if (s.len > cap) return error.TooLong;
+            std.crypto.secureZero(u8, &self.store.bytes);
+            @memcpy(self.store.bytes[0..s.len], s);
+            self.len = @intCast(s.len);
+        }
+
+        pub fn reveal(self: *const Self) []const u8 {
+            return self.store.bytes[0..self.len];
+        }
+
+        pub fn format(self: Self, w: *std.Io.Writer) std.Io.Writer.Error!void {
+            try w.writeAll(if (self.len == 0) "<empty>" else "<redacted>");
+        }
+    };
+}
+
+/// A borrowed byte slice that prints without its contents under `{any}` (see `Secret`). `{f}` prints its length.
+pub const Hidden = struct {
+    inner: union { s: []const u8 },
+
+    pub fn of(s: []const u8) Hidden {
+        return .{ .inner = .{ .s = s } };
+    }
+
+    pub fn bytes(self: Hidden) []const u8 {
+        return self.inner.s;
+    }
+
+    pub fn format(self: Hidden, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print("<{d} bytes>", .{self.inner.s.len});
+    }
+};
+
 pub const ProductId = Str(max_product_id);
 pub const TransactionId = Str(max_transaction_id);
 
@@ -98,6 +143,10 @@ pub const StoreErrorKind = enum(u8) {
     already_owned,
     developer_error,
     payment_declined,
+    /// The coordinator refused the store's result (too large, malformed, no room) and freed the order. The store
+    /// keeps the transaction unfinished, so it returns at the next query. `error_code` is 1 invalid result, 2 payload
+    /// too large, 3 order table full.
+    invalid_result,
 };
 
 /// What the host's store glue reports. Strings are read during the call only.
@@ -121,6 +170,10 @@ pub const StoreResult = struct {
     error_kind: StoreErrorKind = .unknown,
     /// The store's own code, for logs and bug reports.
     error_code: i32 = 0,
+    /// Restore and unfinished results only: the store already shows the transaction as acknowledged or finished
+    /// (Play `isAcknowledged`), so the coordinator does not finish it again. Left false, a restored non-consumable is
+    /// acknowledged: Play refunds an unacknowledged purchase after 3 days, and a repeated finish is harmless.
+    acknowledged: bool = false,
 };
 
 pub const FinishMode = enum(u8) {
@@ -128,8 +181,11 @@ pub const FinishMode = enum(u8) {
     consume,
     /// Non-consumable or subscription granted by the server: Play `acknowledgePurchase`, StoreKit `finish()`.
     acknowledge,
-    /// The server rejected the transaction: StoreKit `finish()` so it is not redelivered forever. On Play do nothing
-    /// (never acknowledge or consume), so the store refunds the purchase automatically. Report the finish as done.
+    /// The server gave a final verdict that the transaction can never be granted (`not_purchased`, `refunded`,
+    /// `token_replayed`): StoreKit `finish()` so it is not redelivered forever. On Play do nothing (never acknowledge
+    /// or consume), so the store refunds the purchase automatically. Report the finish as done. Other rejections
+    /// (`account_mismatch`, `bad_signature`, ...) are never finished: the order stalls so a server fix can still
+    /// grant a paid purchase.
     discard_rejected,
 };
 
@@ -177,6 +233,15 @@ pub const InvalidReason = enum(u8) {
     pub fn fromWire(name: []const u8) InvalidReason {
         return std.meta.stringToEnum(InvalidReason, name) orelse .unknown;
     }
+
+    /// A final store fact: the transaction can never be granted to anyone here, so it may be finished (iOS) or left
+    /// to the store's own refund (Play). Every other reason may be a server or configuration fault.
+    pub fn isFinal(self: InvalidReason) bool {
+        return switch (self) {
+            .not_purchased, .refunded, .token_replayed => true,
+            else => false,
+        };
+    }
 };
 
 pub const RevokeReason = enum(u8) {
@@ -200,8 +265,11 @@ pub const Revocation = struct {
     entitlements: []const []const u8 = &.{},
 };
 
-/// Events for the game. Drain with `Coordinator.nextEvent`. A `granted` event repeats after a crash between report
-/// and save, so apply grants idempotently by `grant_id`.
+/// Events for the game. Drain with `Coordinator.nextEvent`. A `granted` event is emitted once, after the store
+/// finish. If the app dies after the finish but before the game applied and saved the grant, the order comes back as
+/// `lost` (the store no longer holds the transaction): refresh the player's state from the server on `lost`. Apply
+/// grants idempotently by `grant_id` anyway: a flaky store can redeliver a finished transaction, and the server then
+/// answers `already_granted`.
 pub const Event = union(enum) {
     started: struct { product: ProductId },
     /// Pending or deferred at the store; tracked until it resolves.
@@ -217,13 +285,18 @@ pub const Event = union(enum) {
         origin: Origin,
         grants: GrantList,
     },
-    /// The server explicitly rejected the transaction. Nothing was granted.
-    rejected: struct { product: ProductId, transaction_id: TransactionId, reason: InvalidReason },
+    /// The server explicitly rejected the transaction. Nothing was granted. `final` means the transaction was
+    /// discarded (see `FinishMode.discard_rejected`); otherwise it stays tracked as `stalled` and `kick` asks the
+    /// server again.
+    rejected: struct { product: ProductId, transaction_id: TransactionId, reason: InvalidReason, final: bool },
     /// Retries ran out. The order stays tracked; `kick` tries again.
     stalled: struct { product: ProductId, transaction_id: TransactionId },
     revoked: struct { product: ProductId, transaction_id: TransactionId, reason: RevokeReason, entitlements: GrantList },
     /// A recovered order was not redelivered by the store, so it is gone. Ask the server for the player's state.
     lost: struct { product: ProductId, transaction_id: TransactionId },
+    /// A deferred order (Ask to Buy, slow payment) was dropped: the store no longer lists it, or it outlived
+    /// `Config.deferred_max_age_ms`. The product can be bought again.
+    deferred_expired: struct { product: ProductId, transaction_id: TransactionId },
     /// The store reported a product the catalog does not list. It is left unfinished.
     unknown_product: struct { product: ProductId },
     restore_finished: struct { ok: bool, count: u16 },
@@ -271,7 +344,8 @@ pub const OrderView = struct {
 pub const NetRequest = struct {
     id: u32,
     route: []const u8,
-    body: []const u8,
+    /// The request body, which holds the store receipt: read it with `body.bytes()`.
+    body: Hidden,
     content_type: []const u8 = "application/json",
     idempotency_key: []const u8,
 };
@@ -301,6 +375,16 @@ pub const Config = struct {
     backoff: Backoff = .{},
     /// A validation request with no answer after this long counts as a transport failure.
     request_timeout_ms: u64 = 60_000,
+    /// `beginPurchase` refuses an empty account token unless this is set. Without the token the server cannot bind the
+    /// receipt to the account, so only dev builds and games with their own binding should set it.
+    allow_empty_account_token: bool = false,
+    /// The host's `query_unfinished` also reports pending purchases (Play `queryPurchasesAsync` does) as
+    /// `.pending` results. A deferred order the completed query did not list is then expired. Leave false on iOS,
+    /// where Ask to Buy results arrive through `Transaction.updates` only.
+    query_lists_pending: bool = false,
+    /// A deferred order older than this (caller clock, counted from this process) is expired. 0 disables. Recovered
+    /// deferred orders count from the start-up query.
+    deferred_max_age_ms: u64 = 3 * 24 * 3600 * 1000,
 };
 
 /// Compile-time capacities. Nothing allocates after `init`.
@@ -308,8 +392,12 @@ pub const Options = struct {
     max_orders: u16 = 8,
     max_commands: u16 = 16,
     max_events: u16 = 16,
-    /// Longest store payload (Play token or StoreKit JWS) one order holds.
-    payload_bytes: u32 = 4096,
+    /// Longest store payload (Play token or StoreKit JWS) one order holds. A StoreKit 2 JWS carries the certificate
+    /// chain in its header and runs about 6 to 8 KB.
+    payload_bytes: u32 = 16 * 1024,
+    /// Transaction ids of rejected transactions remembered (and saved) so a store that keeps redelivering them is
+    /// not asked about again. Oldest forgotten first.
+    max_rejected: u16 = 8,
     /// Scratch for parsing one server response.
     scratch_bytes: u32 = 16 * 1024,
 };

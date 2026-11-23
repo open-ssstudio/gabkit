@@ -29,26 +29,27 @@ pub fn Str(comptime cap: usize) type {
     };
 }
 
-/// Secret bytes: a token, credential blob or verifier. Formatting prints `<redacted>`, never the bytes, so a
-/// secret passed to a logger by accident stays out of the log. Read it only through `reveal`.
+/// Secret bytes: a token, credential blob or verifier. `{f}` prints `<redacted>`, and `{any}` prints the bytes as
+/// `.{ ... }` because they sit inside a plain untagged union, which std's formatter does not look into. So a secret
+/// handed to a logger by accident, with either specifier, stays out of the log. Read it only through `reveal`.
 pub fn Secret(comptime cap: usize) type {
     return struct {
         const Self = @This();
         pub const capacity = cap;
         const Len = std.math.IntFittingRange(0, cap);
 
-        buf: [cap]u8 = @splat(0),
+        store: union { bytes: [cap]u8 } = .{ .bytes = @splat(0) },
         len: Len = 0,
 
         pub fn set(self: *Self, s: []const u8) error{TooLong}!void {
             if (s.len > cap) return error.TooLong;
-            std.crypto.secureZero(u8, &self.buf);
-            @memcpy(self.buf[0..s.len], s);
+            std.crypto.secureZero(u8, &self.store.bytes);
+            @memcpy(self.store.bytes[0..s.len], s);
             self.len = @intCast(s.len);
         }
 
         pub fn reveal(self: *const Self) []const u8 {
-            return self.buf[0..self.len];
+            return self.store.bytes[0..self.len];
         }
 
         pub fn isEmpty(self: *const Self) bool {
@@ -56,7 +57,7 @@ pub fn Secret(comptime cap: usize) type {
         }
 
         pub fn wipe(self: *Self) void {
-            std.crypto.secureZero(u8, &self.buf);
+            std.crypto.secureZero(u8, &self.store.bytes);
             self.len = 0;
         }
 
@@ -66,7 +67,27 @@ pub fn Secret(comptime cap: usize) type {
     };
 }
 
+/// A borrowed byte slice that prints without its contents under `{any}` (see `Secret`). `{f}` prints its length. Used
+/// for request bodies and header values, which carry tokens.
+pub const Hidden = struct {
+    inner: union { s: []const u8 },
+
+    pub fn of(s: []const u8) Hidden {
+        return .{ .inner = .{ .s = s } };
+    }
+
+    pub fn bytes(self: Hidden) []const u8 {
+        return self.inner.s;
+    }
+
+    pub fn format(self: Hidden, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print("<{d} bytes>", .{self.inner.s.len});
+    }
+};
+
 pub const AccountId = Str(64);
+/// The opaque id the store receipt is bound to (Play `obfuscatedAccountId`, StoreKit `appAccountToken`).
+pub const StoreAccountToken = Str(64);
 
 pub const Platform = enum {
     android,
@@ -185,19 +206,25 @@ pub const Method = enum { get, post };
 
 pub const Header = struct {
     name: []const u8,
-    value: []const u8,
+    /// Read it with `value()`; the bytes are hidden from `{any}`.
+    val: Hidden,
     secret: bool = false,
+
+    pub fn value(self: Header) []const u8 {
+        return self.val.bytes();
+    }
 };
 
-/// An HTTP request for the network layer. `body` and header values borrow from the buffer given to `nextRequest`.
-/// Never log it with its own fields: `{f}` prints a redacted summary. Report the outcome with
-/// `Session.onResponse(id, status, body, now)`; `status` 0 means a transport failure.
+/// An HTTP request for the network layer. `body` and header values borrow from the buffer given to `nextRequest`. They
+/// carry tokens, so they are `Hidden`: `{any}` and `{f}` of the request print no secret bytes (`{f}` prints a summary
+/// with `<redacted>` for secret headers). Read them with `body.bytes()` and `headerSlice()[i].value()`. Report the
+/// outcome with `Session.onResponse(id, status, body, now)`; `status` 0 means a transport failure.
 pub const Request = struct {
     id: u32,
     op: OpKind,
     method: Method = .post,
     route: []const u8,
-    body: []const u8,
+    body: Hidden,
     headers: [2]Header = undefined,
     header_count: u8 = 0,
 
@@ -206,10 +233,10 @@ pub const Request = struct {
     }
 
     pub fn format(self: Request, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        try w.print("Request#{d} {s} {s} body={d}B headers=", .{ self.id, @tagName(self.method), self.route, self.body.len });
+        try w.print("Request#{d} {s} {s} body={d}B headers=", .{ self.id, @tagName(self.method), self.route, self.body.bytes().len });
         for (self.headerSlice(), 0..) |h, i| {
             if (i != 0) try w.writeAll(",");
-            try w.print("{s}={s}", .{ h.name, if (h.secret) "<redacted>" else h.value });
+            try w.print("{s}={s}", .{ h.name, if (h.secret) "<redacted>" else h.value() });
         }
     }
 };
@@ -218,7 +245,8 @@ pub const Request = struct {
 pub const Command = union(enum) {
     /// Read the credential blob from Keystore or Keychain, then call `onCredential` (null if there is none).
     load_credential,
-    /// Write these opaque bytes to Keystore or Keychain, replacing any earlier blob.
+    /// Write these opaque bytes to Keystore or Keychain, replacing any earlier blob. Persist it BEFORE acting on the
+    /// session it belongs to: refresh tokens rotate, and a rotated token that was never stored is a lost login.
     store_credential: Secret(credential_bytes),
     /// Delete the stored credential.
     clear_credential,
@@ -253,6 +281,9 @@ pub const SessionView = struct {
     can_resume_guest: bool,
     /// Whether a browser flow is waiting for its redirect.
     browser_flow_active: bool,
+    /// The server-issued id to pass to `gk_store` `beginPurchase`, so the store receipt is bound to this account.
+    /// Empty until the server sends one. Not a secret, but never derive it from personal data on the server.
+    store_account_token: []const u8,
 };
 
 pub const AuthHeader = union(enum) {
@@ -281,8 +312,8 @@ pub const Routes = struct {
 pub const Backoff = struct {
     base_ms: u32 = 2_000,
     max_ms: u32 = 60_000,
-    /// Transient attempts for the background sign-out revoke before it is dropped.
-    revoke_attempts: u8 = 5,
+    /// Transient attempts for each background sign-out revoke before it is dropped.
+    revoke_attempts: u8 = 3,
 
     pub fn delay(self: Backoff, attempts: u8) u64 {
         const shift: u6 = @intCast(@min(@as(u8, 30), attempts -| 1));
@@ -298,7 +329,8 @@ pub const Config = struct {
     authorize_url: []const u8 = "",
     /// Client id sent to the authorization endpoint.
     client_id: []const u8 = "",
-    /// The app's registered redirect (custom scheme or app link). Only a redirect that starts with this is accepted.
+    /// The app's registered redirect (custom scheme or app link). `onRedirect` takes the full redirect URL and accepts
+    /// it only when everything before its query and fragment equals this exactly.
     redirect_uri: []const u8 = "",
     /// Refresh this long before the access token expires.
     refresh_skew_ms: u64 = 60_000,
@@ -311,7 +343,9 @@ pub const Config = struct {
 pub const Options = struct {
     /// Longest access or refresh token.
     token_bytes: u32 = 1536,
-    max_ops: u8 = 4,
+    /// Sign-out revokes that may wait behind the one on the wire (a second sign-out while the first is retrying).
+    /// When full, the oldest waiting revoke is dropped.
+    max_pending_revokes: u8 = 3,
     /// Longest request body (the largest is a Game Center identity, under 1 KiB).
     op_body_bytes: u32 = 2048,
     max_commands: u16 = 8,

@@ -57,6 +57,16 @@ fn Ring(comptime T: type, comptime n: usize) type {
 
 const op_kinds = std.enums.values(OpKind).len;
 
+fn isUuid(s: []const u8) bool {
+    if (s.len != 36) return false;
+    for (s, 0..) |c, i| {
+        if (i == 8 or i == 13 or i == 18 or i == 23) {
+            if (c != '-') return false;
+        } else if (!std.ascii.isHex(c)) return false;
+    }
+    return true;
+}
+
 pub fn Session(comptime opts: types.Options) type {
     if (opts.token_bytes + 512 > types.credential_bytes) @compileError("gk_auth: token_bytes + 512 must fit credential_bytes");
     return struct {
@@ -78,9 +88,20 @@ pub fn Session(comptime opts: types.Options) type {
         const Flow = struct {
             active: bool = false,
             provider: types.Provider = .google,
+            /// A browser link for the signed-in player (carries `nonce`) rather than a sign-in.
+            linking: bool = false,
             verifier: types.Secret(pkce.verifier_len) = .{},
             state: types.Secret(pkce.state_len) = .{},
+            nonce: types.Secret(128) = .{},
             expires_at: u64 = 0,
+
+            fn clear(self: *@This()) void {
+                self.verifier.wipe();
+                self.state.wipe();
+                self.nonce.wipe();
+                self.active = false;
+                self.linking = false;
+            }
         };
 
         const CredAction = enum { none, store, clear };
@@ -95,9 +116,13 @@ pub fn Session(comptime opts: types.Options) type {
         access: Token = .{},
         refresh_token: Token = .{},
         guest_secret: types.Secret(256) = .{},
+        store_token: types.StoreAccountToken = .{},
         expires_at: u64 = 0,
         link_nonce: types.Secret(128) = .{},
         ops: [op_kinds]Op = @splat(.{}),
+        /// Sign-out revokes waiting behind the one on the wire, oldest first.
+        revokes: [opts.max_pending_revokes]types.Secret(opts.op_body_bytes) = @splat(.{}),
+        revoke_len: u8 = 0,
         flow: Flow = .{},
         events: Ring(types.Event, opts.max_events) = .{},
         want_load: bool = false,
@@ -128,8 +153,10 @@ pub fn Session(comptime opts: types.Options) type {
             };
             self.account.set(c.account_id) catch return self.pushEvent(.{ .loaded = .{ .has_session = false } });
             self.guest = c.guest;
+            if (self.validStoreToken(c.store_account_token)) self.store_token.set(c.store_account_token) catch unreachable;
             self.guest_secret.set(c.guest_secret) catch {
                 self.account = .{};
+                self.store_token = .{};
                 return self.pushEvent(.{ .loaded = .{ .has_session = false } });
             };
             if (c.refresh_token.len != 0) {
@@ -191,62 +218,110 @@ pub fn Session(comptime opts: types.Options) type {
         /// `onRedirect` with the app's redirect.
         pub fn beginBrowserFlow(self: *Self, provider: types.Provider, entropy: *[pkce.entropy_len]u8, now: u64) Error!void {
             defer std.crypto.secureZero(u8, entropy);
+            try self.checkBrowser(provider);
+            try self.requireSignedOut();
+            try self.startFlow(provider, entropy, now, null);
+        }
+
+        /// Starts a browser link for the signed-in player. Needs a pending challenge (`requestLinkChallenge`, then
+        /// `link_challenge_ready`): its nonce travels in the authorization URL and the token exchange, so the server
+        /// binds the provider login to this account and this attempt. The challenge is used up. Entropy as for
+        /// `beginBrowserFlow`. The result is a `linked` event (or a failed `link`).
+        pub fn beginBrowserLink(self: *Self, provider: types.Provider, entropy: *[pkce.entropy_len]u8, now: u64) Error!void {
+            defer std.crypto.secureZero(u8, entropy);
+            try self.checkBrowser(provider);
+            try self.requireSession();
+            if (self.link_nonce.isEmpty()) return error.WrongState;
+            try self.startFlow(provider, entropy, now, self.link_nonce.reveal());
+            self.link_nonce.wipe();
+        }
+
+        fn checkBrowser(self: *const Self, provider: types.Provider) Error!void {
             if (provider != .google and provider != .apple) return error.UnsupportedProvider;
             if (self.config.authorize_url.len == 0 or self.config.redirect_uri.len == 0) return error.UnsupportedProvider;
-            try self.requireSignedOut();
-            const verifier = pkce.verifierFromEntropy(entropy[0..32]);
-            const state = pkce.stateFromEntropy(entropy[32..48]);
-            const challenge = pkce.challengeOf(&verifier);
+        }
 
+        fn startFlow(self: *Self, provider: types.Provider, entropy: *[pkce.entropy_len]u8, now: u64, nonce: ?[]const u8) Error!void {
+            var verifier = pkce.verifierFromEntropy(entropy[0..32]);
+            var state = pkce.stateFromEntropy(entropy[32..48]);
+            var challenge = pkce.challengeOf(&verifier);
             var url: types.Str(types.browser_url_bytes) = .{};
+            defer {
+                std.crypto.secureZero(u8, &verifier);
+                std.crypto.secureZero(u8, &state);
+                std.crypto.secureZero(u8, &challenge);
+                std.crypto.secureZero(u8, &url.buf);
+            }
             var w = std.Io.Writer.fixed(&url.buf);
-            writeAuthorizeUrl(&w, self.config, provider, &state, &challenge) catch return error.TooLong;
+            writeAuthorizeUrl(&w, self.config, provider, &state, &challenge, nonce) catch return error.TooLong;
             url.len = @intCast(w.buffered().len);
-
+            if (nonce) |n| self.flow.nonce.set(n) catch return error.TooLong;
             self.flow.verifier.set(&verifier) catch unreachable;
             self.flow.state.set(&state) catch unreachable;
             self.flow.provider = provider;
+            self.flow.linking = nonce != null;
             self.flow.active = true;
             self.flow.expires_at = now +| self.config.browser_flow_ttl_ms;
             self.browser_url = url;
         }
 
-        fn writeAuthorizeUrl(w: *std.Io.Writer, cfg: types.Config, provider: types.Provider, state: []const u8, challenge: []const u8) !void {
+        fn writeAuthorizeUrl(w: *std.Io.Writer, cfg: types.Config, provider: types.Provider, state: []const u8, challenge: []const u8, nonce: ?[]const u8) !void {
             try w.writeAll(cfg.authorize_url);
             try w.writeAll("?response_type=code&client_id=");
             try pkce.percentEncode(w, cfg.client_id);
             try w.writeAll("&redirect_uri=");
             try pkce.percentEncode(w, cfg.redirect_uri);
             try w.print("&provider={s}&state={s}&code_challenge={s}&code_challenge_method=S256", .{ @tagName(provider), state, challenge });
+            if (nonce) |n| {
+                try w.writeAll("&nonce=");
+                try pkce.percentEncode(w, n);
+            }
         }
 
-        /// The browser flow came back. `url` is the full redirect URL or just its query string. One redirect per flow:
-        /// the flow is spent by the first one that reaches the state check, whatever its outcome.
+        /// The browser flow came back. `url` is the full redirect URL (the part before its query and fragment must equal
+        /// `Config.redirect_uri` exactly; a bare query string is ignored). One redirect per flow: the flow is spent by
+        /// the first one that reaches the state check, whatever its outcome.
         pub fn onRedirect(self: *Self, url: []const u8, now: u64) void {
             defer self.wipeScratch();
             if (!self.flow.active) return self.fail(.browser_flow, .flow_expired);
             const r = pkce.splitRedirect(url);
             // A redirect for another URI is not ours: ignore it and keep waiting.
-            if (r.base.len != 0 and !std.mem.eql(u8, r.base, self.config.redirect_uri)) return;
+            if (!std.mem.eql(u8, r.base, self.config.redirect_uri)) return;
             const provider = self.flow.provider;
+            const linking = self.flow.linking;
             var state_buf: [128]u8 = undefined;
             var code_buf: [512]u8 = undefined;
             var err_buf: [64]u8 = undefined;
+            var expected_state = self.flow.state;
+            var verifier = self.flow.verifier;
+            var nonce = self.flow.nonce;
             const expired = now >= self.flow.expires_at;
-            const expected_state = self.flow.state;
-            const verifier = self.flow.verifier;
-            self.flow.verifier.wipe();
-            self.flow.state.wipe();
-            self.flow.active = false;
-            defer std.crypto.secureZero(u8, &code_buf);
+            self.flow.clear();
+            defer {
+                std.crypto.secureZero(u8, &state_buf);
+                std.crypto.secureZero(u8, &code_buf);
+                expected_state.wipe();
+                verifier.wipe();
+                nonce.wipe();
+            }
             if (expired) return self.fail(.browser_flow, .flow_expired);
             if (pkce.queryParam(r.query, "error", &err_buf) != null) return self.fail(.browser_flow, .verification_failed);
             const got_state = pkce.queryParam(r.query, "state", &state_buf) orelse return self.fail(.browser_flow, .state_mismatch);
             if (!pkce.ctEql(got_state, expected_state.reveal())) return self.fail(.browser_flow, .state_mismatch);
             const code = pkce.queryParam(r.query, "code", &code_buf) orelse return self.fail(.browser_flow, .bad_request);
-            if (self.state != .signed_out and self.state != .expired) return self.fail(.browser_flow, .wrong_state);
             var buf: [opts.op_body_bytes]u8 = undefined;
             defer std.crypto.secureZero(u8, &buf);
+            if (linking) {
+                if (self.state != .signed_in and self.state != .refreshing) return self.fail(.browser_flow, .wrong_state);
+                const body = wire.oauthLinkBody(&buf, provider, code, verifier.reveal(), self.config.redirect_uri, nonce.reveal()) catch
+                    return self.fail(.browser_flow, .bad_request);
+                self.enqueue(.link, body, now) catch |e| self.fail(.browser_flow, switch (e) {
+                    error.Busy => .busy,
+                    else => .bad_request,
+                });
+                return;
+            }
+            if (self.state != .signed_out and self.state != .expired) return self.fail(.browser_flow, .wrong_state);
             const body = wire.oauthTokenBody(&buf, provider, code, verifier.reveal(), self.config.redirect_uri) catch
                 return self.fail(.browser_flow, .bad_request);
             self.beginSignIn(.oauth_token, body, now) catch |e| self.fail(.browser_flow, switch (e) {
@@ -286,9 +361,11 @@ pub fn Session(comptime opts: types.Options) type {
         }
 
         /// Signs out locally at once and revokes the refresh token on the server in the background. Everything in
-        /// flight is dropped, tokens are wiped and the stored credential is cleared. A guest account with no linked
-        /// identity is abandoned: ask the player first.
+        /// flight is dropped, tokens are wiped and the stored credential is cleared. A revoke still waiting or
+        /// retrying from an earlier sign-out is kept: later ones queue behind it (`Options.max_pending_revokes`). A
+        /// guest account with no linked identity is abandoned: ask the player first.
         pub fn signOut(self: *Self, now: u64) void {
+            _ = now;
             if (self.state == .signed_out and self.refresh_token.isEmpty() and self.guest_secret.isEmpty()) return;
             var revoke: types.Secret(opts.op_body_bytes) = .{};
             defer revoke.wipe();
@@ -302,13 +379,38 @@ pub fn Session(comptime opts: types.Options) type {
             self.wipeAll();
             self.state = .signed_out;
             self.cred_action = .clear;
-            if (!revoke.isEmpty()) {
-                const op = &self.ops[@backingInt(OpKind.sign_out)];
-                op.* = .{ .state = .queued };
-                op.body.set(revoke.reveal()) catch unreachable;
-                _ = now;
-            }
+            if (!revoke.isEmpty()) self.queueRevoke(revoke.reveal());
             self.pushEvent(.signed_out);
+        }
+
+        fn queueRevoke(self: *Self, body: []const u8) void {
+            const op = &self.ops[@backingInt(OpKind.sign_out)];
+            if (op.state == .free) {
+                op.* = .{ .state = .queued };
+                op.body.set(body) catch unreachable;
+                return;
+            }
+            if (self.revokes.len == 0) return;
+            if (self.revoke_len == self.revokes.len) self.popRevoke(); // full: the oldest waiting revoke is dropped
+            self.revokes[self.revoke_len].set(body) catch unreachable;
+            self.revoke_len += 1;
+        }
+
+        /// Removes the oldest waiting revoke and returns nothing; callers copy it out first.
+        fn popRevoke(self: *Self) void {
+            var i: usize = 1;
+            while (i < self.revoke_len) : (i += 1) self.revokes[i - 1] = self.revokes[i];
+            self.revokes[self.revoke_len - 1].wipe();
+            self.revoke_len -= 1;
+        }
+
+        /// The revoke on the wire ended: start the next waiting one.
+        fn nextRevoke(self: *Self) void {
+            if (self.revoke_len == 0) return;
+            const op = &self.ops[@backingInt(OpKind.sign_out)];
+            op.* = .{ .state = .queued };
+            op.body.set(self.revokes[0].reveal()) catch unreachable;
+            self.popRevoke();
         }
 
         /// Asks the server to delete the account (store policies require it in the app). On success the session is
@@ -348,14 +450,22 @@ pub fn Session(comptime opts: types.Options) type {
             return .{ .ready = out[0 .. prefix.len + tok.len] };
         }
 
+        /// The server answered one of the game's own requests with 401 although `authHeader` said `ready`: the access
+        /// token is not usable (revoked, or the server's clock disagrees). Marks it unusable and queues the single-flight
+        /// refresh; hold requests (`authHeader` answers `wait`) until `refreshed` or `session_expired`. Ignored when
+        /// not signed in. Call it once per 401, not once per request in flight.
+        pub fn onUnauthorized(self: *Self, now: u64) void {
+            if (self.state != .signed_in and self.state != .refreshing) return;
+            self.expires_at = 0;
+            self.queueRefresh(now);
+        }
+
         // ---- the request/response loop ----------------------------------------------------------------------
 
         /// Call every frame (or at least every second) with the caller's monotonic clock in milliseconds.
         pub fn tick(self: *Self, now: u64) void {
             if (self.flow.active and now >= self.flow.expires_at) {
-                self.flow.verifier.wipe();
-                self.flow.state.wipe();
-                self.flow.active = false;
+                self.flow.clear();
                 self.fail(.browser_flow, .flow_expired);
             }
             if (self.state == .signed_in and self.freshness(now) != .fresh) self.queueRefresh(now);
@@ -397,14 +507,14 @@ pub fn Session(comptime opts: types.Options) type {
                     .id = self.next_id,
                     .op = kind,
                     .route = self.routeOf(kind),
-                    .body = out[0..body.len],
+                    .body = types.Hidden.of(out[0..body.len]),
                 };
-                req.headers[0] = .{ .name = "Content-Type", .value = "application/json" };
+                req.headers[0] = .{ .name = "Content-Type", .val = types.Hidden.of("application/json") };
                 req.header_count = 1;
                 if (kind.needsBearer()) {
                     @memcpy(out[body.len..][0..prefix.len], prefix);
                     @memcpy(out[body.len + prefix.len ..][0..self.access.len], self.access.reveal());
-                    req.headers[1] = .{ .name = "Authorization", .value = out[body.len..need], .secret = true };
+                    req.headers[1] = .{ .name = "Authorization", .val = types.Hidden.of(out[body.len..need]), .secret = true };
                     req.header_count = 2;
                 }
                 self.next_id +%= 1;
@@ -466,16 +576,18 @@ pub fn Session(comptime opts: types.Options) type {
                         self.opEnd(kind);
                         return;
                     }
+                    // Only the server saying the token is dead ends the session. A 404, a captive-portal page or any
+                    // other unexpected reply is a network or deployment fault: keep the token and retry.
                     const err = wire.mapError(&self.scratch, status, body);
-                    if (err.transient() or err == .bad_response) {
+                    if (err == .refresh_rejected or err == .unauthorized) {
+                        self.opEnd(kind);
+                        self.expire();
+                        self.fail(.refresh, .refresh_rejected);
+                    } else {
                         op.attempts +|= 1;
                         op.state = .wait;
                         op.retry_at = now +| self.config.backoff.delay(op.attempts);
                         self.fail(.refresh, err);
-                    } else {
-                        self.opEnd(kind);
-                        self.expire();
-                        self.fail(.refresh, .refresh_rejected);
                     }
                 },
                 .link_challenge => {
@@ -505,6 +617,7 @@ pub fn Session(comptime opts: types.Options) type {
                         }
                     };
                     self.opEnd(kind); // revoked, or the server refuses: nothing more to do from here
+                    self.nextRevoke();
                 },
                 .delete_account => {
                     self.opEnd(kind);
@@ -536,13 +649,32 @@ pub fn Session(comptime opts: types.Options) type {
 
         fn applySession(self: *Self, s: wire.WireSession, sent_at: u64, is_refresh: bool) error{TooLong}!void {
             const lifetime_s = @min(s.expires_in_s, wire.max_expires_in_s);
-            try self.access.set(s.access_token);
-            try self.refresh_token.set(s.refresh_token);
+            // Check every field before changing anything: a refused session leaves the old one intact.
+            if (s.access_token.len > Token.capacity or s.refresh_token.len > Token.capacity) return error.TooLong;
+            if (s.store_account_token.len != 0 and !self.validStoreToken(s.store_account_token)) return error.TooLong;
             if (!is_refresh) {
-                try self.account.set(s.account_id);
-                self.guest = s.guest;
-                if (s.guest_secret.len != 0) try self.guest_secret.set(s.guest_secret);
+                if (s.account_id.len > types.AccountId.capacity) return error.TooLong;
+                if (s.guest_secret.len > @TypeOf(self.guest_secret).capacity) return error.TooLong;
             }
+            // Commit. Nothing below can fail.
+            self.access.set(s.access_token) catch unreachable;
+            self.refresh_token.set(s.refresh_token) catch unreachable;
+            if (!is_refresh) {
+                const changed = !self.account.eql(s.account_id);
+                if (changed) {
+                    self.dropBearerOps(); // they were meant for the previous account
+                    self.store_token = .{};
+                }
+                self.account.set(s.account_id) catch unreachable;
+                self.guest = s.guest;
+                // A guest secret belongs to one account: keep it only for the account it was issued for.
+                if (s.guest_secret.len != 0) {
+                    self.guest_secret.set(s.guest_secret) catch unreachable;
+                } else if (changed or !s.guest) {
+                    self.guest_secret.wipe();
+                }
+            }
+            if (s.store_account_token.len != 0) self.store_token.set(s.store_account_token) catch unreachable;
             self.setLinked(s.linked);
             // Counted from when the request left, never from the response: round trips make a token look younger.
             self.expires_at = sent_at +| lifetime_s * 1000;
@@ -552,6 +684,26 @@ pub fn Session(comptime opts: types.Options) type {
                 self.pushEvent(.refreshed);
             } else {
                 self.pushEvent(.{ .signed_in = .{ .account_id = self.account, .guest = self.guest, .linked = self.linked } });
+            }
+        }
+
+        /// The store account token must be printable, at most 64 bytes, and a UUID on iOS (`appAccountToken`).
+        fn validStoreToken(self: *const Self, t: []const u8) bool {
+            if (t.len == 0) return true;
+            if (t.len > types.StoreAccountToken.capacity) return false;
+            for (t) |c| if (c < 0x21 or c > 0x7e) return false;
+            return self.config.platform != .ios or isUuid(t);
+        }
+
+        /// Drops requests that carry the session's bearer (link, challenge, deletion) and the link challenge: they
+        /// were meant for the session that just ended or changed account, and must not go out under another.
+        fn dropBearerOps(self: *Self) void {
+            self.link_nonce.wipe();
+            for (&self.ops, 0..) |*op, i| {
+                const kind: OpKind = @fromBackingInt(@intCast(i));
+                if (!kind.needsBearer() or op.state == .free) continue;
+                self.opEnd(kind);
+                self.fail(kind, .unauthorized);
             }
         }
 
@@ -587,9 +739,11 @@ pub fn Session(comptime opts: types.Options) type {
             self.refresh_token.wipe();
             self.expires_at = 0;
             self.state = .expired;
+            self.dropBearerOps();
             const can_resume = !self.guest_secret.isEmpty();
             if (!can_resume) {
                 self.account = .{};
+                self.store_token = .{};
                 self.guest = false;
                 self.linked = .{};
             }
@@ -613,7 +767,7 @@ pub fn Session(comptime opts: types.Options) type {
                 .store => {
                     self.cred_action = .none;
                     var cred: types.Secret(types.credential_bytes) = .{};
-                    const blob = wire.credentialBlob(&cred.buf, self.account.slice(), self.refresh_token.reveal(), self.guest_secret.reveal(), self.guest) catch return .clear_credential;
+                    const blob = wire.credentialBlob(&cred.store.bytes, self.account.slice(), self.refresh_token.reveal(), self.guest_secret.reveal(), self.guest, self.store_token.slice()) catch return .clear_credential;
                     cred.len = @intCast(blob.len);
                     return .{ .store_credential = cred };
                 },
@@ -638,6 +792,7 @@ pub fn Session(comptime opts: types.Options) type {
                 .expires_at_ms = self.expires_at,
                 .can_resume_guest = !self.guest_secret.isEmpty() and self.account.len != 0,
                 .browser_flow_active = self.flow.active,
+                .store_account_token = self.store_token.slice(),
             };
         }
 
@@ -663,9 +818,7 @@ pub fn Session(comptime opts: types.Options) type {
                 op.body.wipe();
                 op.* = .{};
             }
-            self.flow.verifier.wipe();
-            self.flow.state.wipe();
-            self.flow.active = false;
+            self.flow.clear();
             self.browser_url = null;
         }
 
@@ -675,6 +828,7 @@ pub fn Session(comptime opts: types.Options) type {
             self.guest_secret.wipe();
             self.link_nonce.wipe();
             self.account = .{};
+            self.store_token = .{};
             self.guest = false;
             self.linked = .{};
             self.expires_at = 0;

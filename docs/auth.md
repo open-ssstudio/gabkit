@@ -40,14 +40,22 @@ while (s.nextCommand()) |cmd| switch (cmd) {
 };
 var buf: [4096]u8 = undefined;                       // body + Authorization value
 while (try s.nextRequest(&buf, now)) |req|           // network layer
-    net.send(req.id, req.route, req.body, req.headerSlice());        // then s.onResponse(req.id, status, resp, now)
+    net.send(req.id, req.route, req.body.bytes(), req.headerSlice());   // header.value() reads a Hidden; then s.onResponse(req.id, status, resp, now)
 while (s.nextEvent()) |ev| ...;
 // the game's own requests:
 switch (try s.authHeader(&hdr, now)) { .ready => |h| attach(h), .wait => hold(), .unauthenticated => signInScreen() }
+// the server answered one of those with 401 although the header was ready: s.onUnauthorized(now) (once per 401)
 ```
 
+**The clock.** Every `now` is the caller's monotonic milliseconds, and it **must keep counting while the device is
+suspended or the app is backgrounded**: `CLOCK_BOOTTIME` (`clock_gettime`), `SystemClock.elapsedRealtime()` on Android,
+`mach_continuous_time()` on iOS. `CLOCK_MONOTONIC`, `System.nanoTime()` and `mach_absolute_time()` stop in sleep, so a token
+that expired while the phone slept would still look fresh on wake. As a second guard, call `onUnauthorized(now)` on any
+401 from the game's own requests: it marks the access token unusable (`authHeader` answers `wait`) and queues the
+single-flight refresh, so a wrong clock costs one round trip, not a broken session. It is ignored when signed out.
+
 `view()` is the source of truth (`SessionView`: state, account id, guest, linked providers, expiry, `can_resume_guest`,
-`browser_flow_active`); events are conveniences and can be dropped if the queue is full (`stats.dropped_events`).
+`browser_flow_active`, `store_account_token`); events are conveniences and can be dropped if the queue is full (`stats.dropped_events`).
 
 ## Session state machine
 
@@ -62,7 +70,7 @@ switch (try s.authHeader(&hdr, now)) { .ready => |h| attach(h), .wait => hold(),
      │                                                 ▲                         │
      │                                                 └─────────────────────────┤ ok: rotate tokens, signed_in
      │                                                                           │
-   expired ◀── refresh rejected (4xx other than 429), or no refresh token ───────┘
+   expired ◀── refresh answered 401 (`refresh_rejected` / `unauthorized`), or no refresh token ──┘
      │  guest secret held: resumeGuest() ──▶ signing_in
 ```
 
@@ -72,15 +80,25 @@ switch (try s.authHeader(&hdr, now)) { .ready => |h| attach(h), .wait => hold(),
 - **Single-flight refresh.** There is one refresh slot. `tick`, `nextRequest` and `authHeader` all start it when needed and
   none starts a second. While it runs, a stale-but-valid token is still handed out; past real expiry `authHeader` answers
   `wait` and authorised ops are held until the new token arrives.
-- **Refresh failures.** Transport, 429, 5xx and unreadable replies retry forever with capped backoff (2 s doubling to
-  60 s), emitting a `failed` event each time; anything else means the refresh token is dead: the session becomes `expired`,
-  `session_expired` fires, and the credential is cleared, except a guest's secret, which is kept so `resumeGuest` can sign
-  back in to the same account.
+- **Refresh failures.** Only the server saying the token is dead ends the session: a 401 or an explicit
+  `refresh_rejected` / `unauthorized` error. Everything else (transport, 404 from a mis-deployed route, a captive-portal HTML
+  page, 429, 5xx, an unreadable or unknown error body) retries forever with capped backoff (2 s doubling to 60 s) and
+  emits a `failed` event each time, so a deployment fault never logs every player out. When the token is dead the session
+  becomes `expired`, `session_expired` fires, requests that carried the old bearer (link challenge, link, deletion) and the
+  link nonce are dropped (their ops fail `unauthorized`), and the credential is cleared, except a guest's secret, which is
+  kept so `resumeGuest` can sign back in to the same account. Never serve a 401 for anything but an unusable token.
+- **Rotation and reuse detection.** Refresh tokens rotate, so a response lost in transit (the app dies between the
+  server rotating and the device saving) leaves the device holding a token the server already retired, which reuse
+  detection then reads as theft. The server **must keep a short grace window** (a minute or two) in which the
+  *previous* token returns the **same rotated pair** again instead of revoking the family. The host **must persist
+  `store_credential` before it acts on the new session** (before it sends the next request with the new access token);
+  the command is queued ahead of `signed_in` and `refreshed` for that reason.
 - **Timeouts.** A request with no answer after `request_timeout_ms` (30 s) counts as a transport failure.
 - **Sign-out** is local and immediate: all in-flight work is dropped, every secret is zeroed, `clear_credential` is
   emitted, and `signed_out` fires. The server-side revoke (`/v1/auth/signout` with the refresh token, fixing GabCore
   finding F3, where logout never revoked a 365-day token) runs in the background, retried up to `revoke_attempts` (3) times
-  while the process lives. Signing out of a guest account with no linked identity abandons it: confirm with the player first.
+  while the process lives. A second sign-out while an earlier revoke is still on the wire or waiting does **not**
+  replace it: revokes queue FIFO (`Options.max_pending_revokes`, 3; when full the oldest waiting one is dropped). Signing out of a guest account with no linked identity abandons it: confirm with the player first.
 - **Deletion** (`requestDeletion`) needs a session, sends the account id as confirmation, and on success wipes like
   sign-out and emits `deletion_requested{delete_after_s}` then `signed_out`.
 
@@ -95,8 +113,9 @@ provider.
 2. The host gets `open_browser{url}`: `authorize_url?response_type=code&client_id=..&redirect_uri=..&provider=..&state=..&code_challenge=BASE64URL(SHA256(verifier))&code_challenge_method=S256`
    (percent-encoded). Use ASWebAuthenticationSession or a Custom Tab, never an embedded WebView. The verifier never
    leaves the device until the token exchange.
-3. The app's registered redirect comes back; the host calls `onRedirect(url, now)` (the full URL or just its query).
-   - A URL with a base other than `redirect_uri` is ignored and the flow stays open (another app, or noise).
+3. The app's registered redirect comes back; the host calls `onRedirect(url, now)` with the **full URL**.
+   - The part before `?` and `#` must equal `redirect_uri` exactly; anything else, including a bare query string, is
+     ignored and the flow stays open (another app, or noise).
    - **The flow is single use**: the first redirect that gets as far as the state check spends it, success or not.
    - The `state` is compared in constant time; missing or wrong is `state_mismatch` and the flow is gone (an attacker who
      fires a forged redirect at the app can only cancel the attempt, never complete it).
@@ -106,6 +125,16 @@ provider.
    checks that `SHA256(code_verifier)` equals the `code_challenge` it stored when it issued the code, and that the code is
    unused and unexpired.
 
+### Linking through the browser (signed-in players)
+
+`beginBrowserLink(provider, &entropy, now)` is the same flow for a player who already has a session, to link a Google or
+Apple identity. It needs a live link challenge (`requestLinkChallenge`, wait for `link_challenge_ready`; otherwise
+`WrongState`). The challenge nonce is added to the authorization URL as `&nonce=` and the token exchange, and used up;
+on the redirect the core queues `POST /v1/auth/link` (bearer) with `{"v":1,"method":"oauth","provider":..,"code":..,
+"code_verifier":..,"redirect_uri":..,"nonce":..}` instead of a sign-in, and the result is a `linked` event. The server
+passes the nonce to the provider as the OIDC `nonce` (Sign in with Apple and Google both echo it into the identity
+token), then checks the claim against the challenge it issued to this session.
+
 ## Platform identities
 
 `signInWithIdentity` and `link` take a `PlatformIdentity`:
@@ -114,9 +143,18 @@ provider.
 - **Game Center:** `.game_center = .{ team_player_id, bundle_id, public_key_url, signature, salt, timestamp_ms }` from
   `fetchItems(forIdentityVerificationSignature:)`.
 
-`link` binds the identity to the signed-in account. To carry a server nonce (fixing GabCore finding F5: Apple linking sent
-no nonce), call `requestLinkChallenge(provider)` first; `link_challenge_ready` fires, `linkNonce()` returns the nonce to
-pass to the platform SDK where it accepts one (Sign in with Apple does), and the next `link` includes it once and clears it.
+`link` binds the identity to the signed-in account. `requestLinkChallenge(provider)` asks the server for a single-use
+challenge nonce tied to this session; `link_challenge_ready` fires, `linkNonce()` returns it, and the next `link` sends it
+once and clears it. **What the nonce does and does not bind** (GabCore finding F5, only partly fixable): it is bound into
+the provider's signed material only where the provider takes one. In the **browser link flow** (above) it goes to Google and
+Apple, which sign it into the identity token. It is **not** bound into a Play Games server auth code or a Game Center
+signature (neither carries a nonce field), so for those two the server's own checks are the defence, and they are required:
+
+- Play Games: the server auth code is single use (Google enforces it; the server must also not accept the same code twice),
+  and the player id comes from the server-side exchange.
+- Game Center: a timestamp fresh within minutes and a replay cache keyed by `salt` plus signature.
+- Everywhere: a link request needs the bearer of the session being linked, the challenge nonce is consumed once and
+  expires, and an identity already tied to another account is `account_already_linked`, never merged.
 
 ## Wire contract
 
@@ -181,13 +219,16 @@ Dropped from GabCore (no password or email flows): `EmailAlreadyTaken`, `Usernam
 ## Credentials and secrets
 
 - **The credential store stays in the platform.** The core emits `store_credential` with opaque bytes (currently JSON:
-  account id, refresh token, guest secret, guest flag; at most 2048 bytes) for Android Keystore-wrapped storage or the iOS
+  account id, refresh token, guest secret, guest flag, store account token; at most 2048 bytes) for Android Keystore-wrapped storage or the iOS
   Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, no iCloud sync), and `load_credential` /
   `clear_credential`. Treat the bytes as opaque: the format may change; an unreadable blob clears itself.
 - **Secrets never appear in views or events.** Tokens, the verifier, the guest secret and request bodies live in
   `Secret(N)` buffers that format as `<redacted>` and are zeroed (`std.crypto.secureZero`) on sign-out, expiry and when an op
-  ends. `Request` formats as a summary: route, body length, header names, `<redacted>` for `Authorization`. Use `{f}`
-  when logging (the default `{any}` prints raw fields). `SessionView` has no token fields at all.
+  ends. `Request` formats as a summary: route, body length, header names, `<redacted>` for `Authorization`. `Secret`,
+  `Hidden` (request bodies and header values) and the `store_credential` payload also print as `.{ ... }` under `{any}`,
+  never as bytes. **Hard rule: do not log requests, bodies, headers, responses or credential blobs at all**, with `{f}`,
+  `{any}` or by hand; log the op kind and the status. `SessionView` has no token fields: its `store_account_token` is an
+  opaque identifier the server issued for the stores, not a credential.
 - Header values marked `secret` and response bodies carry tokens: the network layer must not log them. Response scratch is
   zeroed after parsing; the caller's own response buffer is the caller's to clear.
 - **Constant-time compare** (`auth.constantTimeEql`) for the OAuth `state`.
@@ -205,10 +246,18 @@ Dropped from GabCore (no password or email flows): `EmailAlreadyTaken`, `Usernam
 3. **Link conflicts.** Linking an identity already tied to another account is `account_already_linked`; do not merge
    silently. Consume link nonces once and expire them.
 4. **Tokens.** Short access tokens (minutes), opaque or JWT. Refresh tokens are rotating and single use: a reused one
-   revokes the whole family (theft detection) and answers 401 `refresh_rejected`. Hash refresh tokens at rest.
+   revokes the whole family (theft detection) and answers 401 `refresh_rejected`, **except** inside a short grace window
+   after a rotation (see Rotation and reuse detection), where the previous token returns the same new pair. Hash refresh
+   tokens at rest.
    `signout` revokes the presented refresh token; `delete` revokes all.
 5. **Browser flow.** Issue one-time, short-lived codes bound to `state`, `redirect_uri` and the S256 `code_challenge`;
-   require the exact registered `redirect_uri`; check `code_verifier` at the token exchange.
+   require the exact registered `redirect_uri`; check `code_verifier` at the token exchange. For a link, also require the
+   challenge `nonce` and match it to the provider's identity-token claim.
+5a. **Store account token.** Generate an opaque random `store_account_token` per account (a UUID: App Store
+   `appAccountToken` must be one), return it in every session response (it may be omitted from a refresh, the client keeps
+   it) and use it to find the owner of a store receipt ([store.md](store.md)). It must not be PII or the account id: on
+   Play it travels to Google as `obfuscatedAccountId` (at most 64 characters). The client rejects a malformed value
+   (`bad_response`).
 6. **Account deletion** is scheduled with a grace period, reversible by signing in during it, and removes personal data
    afterwards (store policies require in-app deletion).
 7. **Transport.** TLS with full certificate validation at the network layer (GabCore finding F1); consider pinning.
@@ -227,13 +276,15 @@ Dropped from GabCore (no password or email flows): `EmailAlreadyTaken`, `Usernam
 | MITM | TLS validation in the network layer (GabCore F1); bearer tokens are short-lived; sign-in material is single use. |
 | Weak randomness | PKCE and state bytes come from the host CSPRNG; the core cannot judge entropy quality, so the host must pass real CSPRNG bytes. It never uses `Rng`. |
 | Logout that does not log out | Local wipe at once plus server revoke with bounded retries (F3). If the app dies before the revoke lands, the refresh token lives until it expires: keep its lifetime moderate. |
-| Linking confusion or takeover | Server challenge nonce, conflict errors, no silent merges (F5). |
+| Linking confusion or takeover | Server challenge nonce (bound by Google and Apple in the browser link flow; Play and Game Center rely on single-use codes, timestamp and replay checks), conflict errors, no silent merges (F5, partly). |
+| Access token that outlives its expiry unseen (device slept, clock disagreement) | `now` includes suspend time; `onUnauthorized` forces a refresh on any 401. |
+| Stale link or deletion request sent under another account | `expire()` and an account change drop bearer ops and the link nonce. |
 | Client-side tampering | The client decides nothing about identity; every claim is verified server-side. |
 
 ## Capacities and costs
 
-`Options` (compile time): `token_bytes` 1536, `op_body_bytes` 2048, `max_events` 16, `scratch_bytes` 8 KiB. About 32 KiB
-for the defaults, all inside the `Session` value; the module takes no allocator. One request slot per operation kind, so
+`Options` (compile time): `token_bytes` 1536, `op_body_bytes` 2048, `max_events` 16, `max_pending_revokes` 3, `scratch_bytes`
+8 KiB. About 39 KiB for the defaults, all inside the `Session` value; the module takes no allocator. One request slot per operation kind, so
 at most one of each is queued or in flight (`Busy` otherwise).
 
 Not in this module: HTTP itself and TLS, the keystore, the browser, the platform identity SDKs, the account UI, password

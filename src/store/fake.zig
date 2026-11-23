@@ -46,6 +46,8 @@ pub const FakeStore = struct {
 
     /// What the next purchase does.
     behavior: Behavior = .success,
+    /// Like Play: `query_unfinished` also reports the held pending purchase (as a `.pending` result).
+    query_lists_pending: bool = false,
     /// The next N finish commands fail (host error), to exercise finish retry.
     fail_finishes: u8 = 0,
     next_txn: u32 = 1,
@@ -123,7 +125,14 @@ pub const FakeStore = struct {
             },
             .query_unfinished => {
                 for (&self.entries, 0..) |*e, i| {
-                    if (e.used and !e.finished and self.held != i) self.emit(.{ .result = self.purchased(i, .unfinished) });
+                    if (!e.used or e.finished) continue;
+                    if (self.held == i) {
+                        if (self.query_lists_pending) {
+                            var r: Result = .{ .kind = .pending, .origin = .unfinished, .product = e.product, .txn = e.txn };
+                            r.payload = .{};
+                            self.emit(.{ .result = r });
+                        }
+                    } else self.emit(.{ .result = self.purchased(i, .unfinished) });
                 }
                 self.emit(.unfinished_done);
             },
@@ -148,6 +157,13 @@ pub const FakeStore = struct {
         const i = self.held orelse return;
         self.held = null;
         self.emit(.{ .result = .{ .kind = .cancelled, .product = self.entries[i].product, .txn = self.entries[i].txn } });
+        self.entries[i] = .{};
+    }
+
+    /// The held pending purchase disappears without a callback (an Ask to Buy request that expired).
+    pub fn vanish(self: *FakeStore) void {
+        const i = self.held orelse return;
+        self.held = null;
         self.entries[i] = .{};
     }
 
@@ -266,7 +282,7 @@ pub fn Driver(comptime Coord: type) type {
         server: FakeServer,
 
         pub fn step(self: *Self, c: *Coord, now: u64) !void {
-            var req_buf: [8192]u8 = undefined;
+            var req_buf: [20 * 1024]u8 = undefined;
             var resp_buf: [2048]u8 = undefined;
             var progressed = true;
             var guard: u32 = 0;
@@ -289,7 +305,7 @@ pub fn Driver(comptime Coord: type) type {
                 }
                 while (try c.nextRequest(&req_buf, now)) |req| {
                     progressed = true;
-                    const resp = self.server.respond(req.body, &resp_buf);
+                    const resp = self.server.respond(req.body.bytes(), &resp_buf);
                     c.onValidationResponse(req.id, resp.status, resp.body, now);
                 }
             }
