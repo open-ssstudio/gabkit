@@ -1607,7 +1607,8 @@ The Gradle-free pipeline has no AAB output. An app with Maven dependencies build
 A game that needs an AAR or JAR from Maven (Play Billing, AppLovin MAX, `com.google.android.gms`, ...) sets
 `.maven` in the `addAndroidApk` options. Any field set routes that app through Gradle and the Android Gradle
 Plugin (AGP); an app with an empty `.maven` keeps the Gradle-free pipeline above, whose APKs are unchanged
-byte for byte. Use `host.addAndroidApp` instead of `addAndroidApk` to get the AAB and the lock update step too
+byte for byte. "Set" means any field differs from its default (`shrink = false` or a `lock_dir` alone counts).
+Gradle needs a Linux or macOS build host; Windows fails at configure time with a message. Use `host.addAndroidApp` instead of `addAndroidApk` to get the AAB and the lock update step too
 (`addAndroidApk` returns `addAndroidApp(...).apk`).
 
 ```zig
@@ -1625,19 +1626,19 @@ const app = host.addAndroidApp(b, dep, .{
 });
 b.step("apk", "...").dependOn(&b.addInstallFile(app.apk, "game.apk").step);
 b.step("aab", "...").dependOn(&b.addInstallFile(app.aab.?, "game.aab").step);
-b.step("android-locks", "...").dependOn(app.update_locks.?);   // present when lock_dir is set
+if (app.update_locks) |step| b.step("android-locks", "...").dependOn(step);   // set when lock_dir is set
 ```
 
 | `.maven` field | Meaning |
 |---|---|
 | `dependencies` | Exact `group:artifact:version` coordinates (AARs and JARs). Ranges and `+` are rejected. Transitive dependencies, AAR resources, manifests, R classes, consumer R8 rules and native libraries are resolved and merged by AGP. |
-| `repositories` | https Maven URLs searched after Google Maven and Maven Central. |
-| `java_sources` | Source roots for the game's Java and Kotlin glue (Kotlin compiles through AGP's built-in Kotlin). |
-| `manifests` | Complete `AndroidManifest.xml` files. The packaging tool folds them into one overlay for the release variant, so they win over library manifests and can carry `tools:` markers. |
-| `resources` | Extra `res` directories merged with the generated `res` (label, version name, launcher icons). |
+| `repositories` | https Maven URLs searched after Google Maven and Maven Central. There are no content filters, so any listed repository can serve any coordinate; the lock files below are what pins the result. |
+| `java_sources` | Source roots for the game's Java and Kotlin glue (Kotlin compiles through AGP's built-in Kotlin). Each root is its own source directory, so a duplicate class is a compile error, never a silent overwrite. |
+| `manifests` | Complete `AndroidManifest.xml` files. The packaging tool folds them into one overlay for the release variant, so they win over library manifests and can carry `tools:` markers. Elements with the same tag and `android:name` (and identical unnamed ones) collapse into one; attributes that disagree fail the build. |
+| `resources` | Extra `res` directories, each a separate resource source next to the generated `res` (label, version name, launcher icons): AGP merges them and reports a duplicate resource such as a second `gk_app_label`. |
 | `proguard_rules` | R8 rules added to GabKit's (`org.libsdl.app.**` and the generated `MainActivity`, both reached through JNI) and to the libraries' own consumer rules. Code that only native code or the manifest reaches needs a keep rule here. |
-| `lock_dir` | Source directory (relative to the build root) for `gradle.lockfile` and `verification-metadata.xml`. |
-| `shrink` | R8 minification and resource shrinking on the release build (default on). |
+| `lock_dir` | Source directory (relative to the build root) for `gradle.lockfile` and `verification-metadata.xml`. When set, a build fails until both files exist (run the lock update step). |
+| `shrink` | R8 minification and resource shrinking on the release build (default on). With it on, R8's `mapping.txt` is installed beside the symbols (`<symbols_dir>/mapping.txt`); archive it with the APK to deobfuscate traces. |
 
 **What runs.** The Zig build builds both `libmain.so` files as before, strips them, installs the symbols and prints
 the build IDs. It then writes a Gradle project (settings, version catalog, `app/build.gradle.kts`, the generated
@@ -1646,10 +1647,12 @@ writes those, resources, `jniLibs/<abi>/libmain.so`, assets and R8 rules) and `t
 `./gradlew :app:assembleRelease :app:bundleRelease` in it. The tool prefixes `gradle-limited` when that launcher is on
 `PATH` (it caps CPU and workers), and prints Gradle's log only when the build fails. The project lives in
 `<zig-cache>/gabkit-gradle/<application_id>/` and is synced from the generated tree (only changed files are
-rewritten), so Gradle's own incremental state survives between builds. Outputs are `<application_id>.apk` and
+rewritten), so Gradle's own incremental state survives between builds; a file lock on `<application_id>.lock` serializes
+builds of one id. Gradle runs on the JDK that runs the tool (`JAVA_HOME` is set from it) and uses the in-process Kotlin compiler. Gradle builds unsigned; the Zig build signs the outputs (see Signing), giving `<application_id>.apk` and
 `<application_id>.aab`. The APK matches the Gradle-free one in identity (id, version, SDK levels, orientation, label,
-icons, permissions, the activity attributes), 16 KiB alignment and signing (APK Signature Scheme v2 from AGP, which adds v3 only for key rotation; jar signing for
-the AAB). Gradle runs on `JAVA_HOME` or the `java` on `PATH`, from the POSIX `gradlew` script (Linux and macOS hosts). Only arm64-v8a and x86_64 are packaged (`abiFilters`), so an SDK's armeabi-v7a or x86 libraries are dropped.
+icons, permissions, the activity attributes), 16 KiB alignment and APK signing (apksigner, schemes v2 and v3), plus a jarsigner-signed AAB. The one deliberate difference is the
+activity's `launchMode`: `Identity.launch_mode` defaults to `singleTask` here and `singleInstance` on the Gradle-free path, because
+`singleInstance` would put an SDK's ad or billing activity in a separate task that the game icon cannot return to. Only arm64-v8a and x86_64 are packaged (`abiFilters`), so an SDK's armeabi-v7a or x86 libraries are dropped.
 
 **Pinned versions** (update these three together):
 
@@ -1668,19 +1671,21 @@ minimum. After either, run the consumer's `apk-sdk`, `aab-sdk` and `sdk-locks` s
 
 **Reproducibility and offline builds.** `gradle.lockfile` locks `releaseCompileClasspath` and
 `releaseRuntimeClasspath` (every transitive version) and `verification-metadata.xml` holds a SHA-256 for every
-artifact Gradle resolves, plugins and tools included. With both present a build fails on any version or checksum
+artifact Gradle resolves, plugins and tools included (`verify-signatures` is off, so this is trust on first lock: the hashes
+record what the first update downloaded and are not checked against publisher signatures). With both present a build fails on any version or checksum
 change. Create or refresh them with the lock update step (`app.update_locks`), which regenerates both from scratch in a
-separate Gradle project and writes them into `lock_dir`; commit the result. Without them (before the first update) the
-build resolves unlocked. The step runs on Linux; AGP's per-OS artifacts (aapt2 and similar) would need entries from a run
+separate Gradle project and writes them into `lock_dir`; commit the result. The step runs on Linux; AGP's per-OS artifacts (aapt2 and similar) would need entries from a run
 on each other host OS. The first build downloads the Gradle distribution and dependencies into `~/.gradle`. After
 that no network is needed: the consumer's SDK variant builds inside an empty network namespace, and
 `GABKIT_GRADLE_OFFLINE=1 zig build ...` makes the tool pass `--offline` (it changes the step's inputs, so it rebuilds
 once).
 
-**Signing.** `.identity.signing` works as above, for the APK and the AAB. The debug key is
-`$ANDROID_USER_HOME/debug.keystore`; a release key and passwords reach Gradle only through environment variables of the
-packaging process (`GABKIT_KEYSTORE`, `GABKIT_KEY_ALIAS`, `GABKIT_STORE_PASSWORD`, `GABKIT_KEY_PASSWORD`), never through
-the generated files, which sit in the Zig cache. Running Gradle by hand in the project directory needs the same variables.
+**Signing.** `.identity.signing` works as above, for the APK and the AAB, with the same key and password handling as the
+Gradle-free path. Gradle itself never sees a key or a password (AGP would keep unsalted password digests in its execution
+history under the Zig cache): the APK is signed by `apksigner` and the AAB by `jarsigner -digestalg SHA-256` (passwords
+through `:env` and `:file`, never on the command line). A relative keystore path resolves against the game's build root.
+The debug key is `$ANDROID_USER_HOME/debug.keystore`. `zig build android-gradle-signing` in `host/` checks a release
+build with a relative keystore, both signatures, and that the Gradle cache holds no digest of the passwords.
 
 **Differences from the Gradle-free APK.** AGP always stores its built-in set of extensions uncompressed (for example
 `gif`, `aac`, `mid`, `m4a`, `3gp`, `mkv`) in addition to `stored_asset_extensions`, which can only add to it; every
@@ -1690,8 +1695,11 @@ AGP's `appComponentFactory` and the libraries' entries.
 
 The consumer's SDK variant (`host/tests/consumer`: `zig build apk-sdk aab-sdk sdk-locks`) uses Play Billing and the
 AppLovin MAX core SDK (no mediation adapters), a Java and a Kotlin glue class that name `BillingClient` and `AppLovinSdk`,
-a manifest fragment and a keep rule. Check its APK with `aapt2 dump badging`, `aapt2 dump xmltree --file
-AndroidManifest.xml`, `apkanalyzer dex packages --defined-only` and `unzip -v`. It never installs it.
+two manifest fragments (both declare `INTERNET`, which must appear once) and a keep rule. Check its APK with `aapt2 dump badging`, `aapt2 dump xmltree --file
+AndroidManifest.xml`, `apkanalyzer dex packages --defined-only` and `unzip -v`. It never installs it. `zig build test` in `host/` also runs the manifest merge checks (`test-android-gradle`).
+
+Play currently requires target API 36 for uploads. `Identity.target_sdk` defaults to 35 and sets it (a `target_sdk` of 36
+needs the `android-36` platform, which is installed next to `android-35`).
 
 ### Android text stress
 

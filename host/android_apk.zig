@@ -41,12 +41,13 @@ pub const Maven = struct {
     /// Source directory (relative to the build root) holding `gradle.lockfile` and `verification-metadata.xml`.
     /// Write them with `addAndroidLockUpdate`; builds then fail on any dependency or checksum change.
     lock_dir: ?[]const u8 = null,
-    /// Run R8 minification and resource shrinking on the release build.
+    /// Run R8 minification and resource shrinking on the release build (default on; `false` alone also selects Gradle).
     shrink: bool = true,
 
     pub fn isEmpty(m: Maven) bool {
         return m.dependencies.len == 0 and m.repositories.len == 0 and m.java_sources.len == 0 and
-            m.manifests.len == 0 and m.resources.len == 0 and m.proguard_rules.len == 0;
+            m.manifests.len == 0 and m.resources.len == 0 and m.proguard_rules.len == 0 and
+            m.lock_dir == null and m.shrink;
     }
 };
 
@@ -88,6 +89,9 @@ pub const Identity = struct {
     orientation: enum { portrait, landscape, sensorPortrait, sensorLandscape, unspecified } = .portrait,
     icons: []const Icon,
     permissions: []const []const u8 = &.{},
+    /// Null picks `singleInstance` on the Gradle-free path and `singleTask` on the Gradle path: SDK activities
+    /// (ads, billing) must join the game's task, which `singleInstance` would put them out of.
+    launch_mode: ?LaunchMode = null,
     signing: union(enum) {
         debug,
         release: struct {
@@ -98,6 +102,8 @@ pub const Identity = struct {
         },
     } = .debug,
 };
+
+pub const LaunchMode = enum { standard, singleTop, singleTask, singleInstance };
 
 pub const Icon = struct {
     density: enum { ldpi, mdpi, hdpi, xhdpi, xxhdpi, xxxhdpi },
@@ -288,8 +294,13 @@ pub fn package(b: *Build, dep: *Build.Dependency, sdl: *Build.Dependency, sdk: S
     align_apk.addFileArg(unaligned);
     const aligned = align_apk.addOutputFileArg("aligned.apk");
 
+    return signApk(b, dep, sdk, id, aligned, &report.step);
+}
+
+/// Signs an aligned APK with APK Signature Scheme v2 and v3. `after` runs first (symbol install and build ID report).
+pub fn signApk(b: *Build, dep: *Build.Dependency, sdk: Sdk, id: Identity, aligned: Path, after: ?*Build.Step) Path {
     const sign = javaTool(b, sdk.java, sdk.apksigner, "com.android.apksigner.ApkSignerTool");
-    sign.step.dependOn(&report.step);
+    if (after) |step| sign.step.dependOn(step);
     sign.addArg("sign");
     switch (id.signing) {
         .debug => {
@@ -508,7 +519,7 @@ pub fn manifest(b: *Build, id: Identity, gradle: bool) []const u8 {
         \\        {s}android:hardwareAccelerated="true" android:isGame="true" android:appCategory="game"
         \\        android:enableOnBackInvokedCallback="false"
         \\        android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
-        \\        <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleInstance"
+        \\        <activity android:name=".MainActivity" android:exported="true" android:launchMode="{t}"
         \\            android:configChanges="mcc|mnc|touchscreen|colorMode|layoutDirection|locale|grammaticalGender|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|density"
         \\            android:screenOrientation="{t}">
         \\            <intent-filter>
@@ -523,6 +534,7 @@ pub fn manifest(b: *Build, id: Identity, gradle: bool) []const u8 {
         if (gradle) "" else b.fmt("    <uses-sdk android:minSdkVersion=\"{d}\" android:targetSdkVersion=\"{d}\" />\n", .{ id.min_sdk, id.target_sdk }),
         permissions.items,
         if (gradle) "" else "android:extractNativeLibs=\"false\" ",
+        id.launch_mode orelse (if (gradle) LaunchMode.singleTask else LaunchMode.singleInstance),
         id.orientation,
     });
 }

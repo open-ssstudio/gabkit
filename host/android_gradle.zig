@@ -19,6 +19,7 @@ pub const App = struct {
 
 /// Returns the first problem with the Maven options, or null.
 pub fn validate(b: *Build, maven: apk.Maven) ?[]const u8 {
+    if (b.graph.host.result.os.tag == .windows) return "The Android Gradle path needs a Linux or macOS build host (it runs gradlew)";
     for (maven.dependencies) |coordinate| {
         var parts = std.mem.splitScalar(u8, coordinate, ':');
         var count: usize = 0;
@@ -49,23 +50,86 @@ pub fn package(
     ndk: Android,
 ) App {
     const id = options.identity;
+    const maven = options.maven;
+    const jarsigner = b.findProgram(.{ .names = &.{"jarsigner"} }) orelse
+        return .{ .apk = apk.failed(b, "Android bundle signing requires jarsigner on PATH") };
     const stripped = apk.stripLibs(b, ndk, options, libs);
 
+    // Gradle builds unsigned: AGP would store digests of the signing passwords in its execution history.
     const build = tool(b, dep, sdk, options, project(b, dep, sdl, sdk, options, stripped.libs, true), stripped.report);
     build.addArg("--apk");
-    const out_apk = build.addOutputFileArg(b.fmt("{s}.apk", .{id.application_id}));
+    const unsigned_apk = build.addOutputFileArg("unsigned.apk");
     build.addArg("--aab");
-    const out_aab = build.addOutputFileArg(b.fmt("{s}.aab", .{id.application_id}));
+    const unsigned_aab = build.addOutputFileArg("unsigned.aab");
+    if (maven.lock_dir) |dir| {
+        if (!locksPresent(b, dir)) build.step.dependOn(&b.addFail(b.fmt(
+            "Android maven lock_dir {s} lacks gradle.lockfile or verification-metadata.xml: run the lock update step first",
+            .{dir},
+        )).step);
+    }
+
+    var after: ?*Build.Step = &stripped.report.step;
+    if (maven.shrink) {
+        build.addArg("--mapping");
+        const mapping = build.addOutputFileArg("mapping.txt");
+        const install = b.addInstallFile(mapping, b.pathJoin(&.{ options.symbols_dir, "mapping.txt" }));
+        install.step.dependOn(&stripped.report.step);
+        after = &install.step;
+    }
+    const key_step: ?*Build.Step = if (id.signing == .debug) &apk.debugKeyStep(b, dep, sdk).step else null;
+    const signed_apk = apk.signApk(b, dep, sdk, id, unsigned_apk, after);
+    const signed_aab = signBundle(b, sdk, jarsigner, id, unsigned_aab, after, key_step);
 
     var update_step: ?*Build.Step = null;
-    if (options.maven.lock_dir) |dir| {
+    if (maven.lock_dir) |dir| {
         // Regenerate from scratch: the existing lock files are left out of the project.
         const update = tool(b, dep, sdk, options, project(b, dep, sdl, sdk, options, stripped.libs, false), stripped.report);
         update.addArgs(&.{ "--update-locks", fromRoot(b, dir) });
         update.has_side_effects = true;
         update_step = &update.step;
     }
-    return .{ .apk = out_apk, .aab = out_aab, .update_locks = update_step };
+    return .{ .apk = signed_apk, .aab = signed_aab, .update_locks = update_step };
+}
+
+fn locksPresent(b: *Build, dir: []const u8) bool {
+    return apk.isFile(b, fromRoot(b, b.pathJoin(&.{ dir, "gradle.lockfile" }))) and
+        apk.isFile(b, fromRoot(b, b.pathJoin(&.{ dir, "verification-metadata.xml" })));
+}
+
+/// Signs the bundle with jarsigner. Passwords go through `:env`/`:file` so they never reach the command line.
+fn signBundle(b: *Build, sdk: apk.Sdk, jarsigner: []const u8, id: apk.Identity, input: Path, after: ?*Build.Step, key_step: ?*Build.Step) Path {
+    const sign = b.addSystemCommand(&.{jarsigner});
+    sign.addFileInput(b.graph.cwdRelativePath(jarsigner));
+    sign.addArg("-J-XX:-UsePerfData");
+    if (after) |step| sign.step.dependOn(step);
+    if (key_step) |step| sign.step.dependOn(step);
+    sign.addArg("-keystore");
+    var alias: []const u8 = "androiddebugkey";
+    switch (id.signing) {
+        .debug => {
+            sign.addFileArg(sdk.debug_key.?.directory.path(b, "debug.keystore"));
+            sign.addArgs(&.{ "-storepass", "android", "-keypass", "android" });
+        },
+        .release => |release| {
+            sign.setCwd(b.path("."));
+            sign.addFileArg(release.keystore);
+            alias = release.alias;
+            jarsignerPassword(b, sign, "-storepass", release.store_password);
+            if (release.key_password) |password| jarsignerPassword(b, sign, "-keypass", password);
+        },
+    }
+    sign.addArgs(&.{ "-digestalg", "SHA-256", "-signedjar" });
+    const signed = sign.addOutputFileArg(b.fmt("{s}.aab", .{id.application_id}));
+    sign.addFileArg(input);
+    sign.addArg(alias);
+    return signed;
+}
+
+fn jarsignerPassword(b: *Build, run: *Run, option: []const u8, value: apk.Password) void {
+    switch (value) {
+        .env => |name| run.addArgs(&.{ b.fmt("{s}:env", .{option}), name }),
+        .file => |path| run.addArgs(&.{ b.fmt("{s}:file", .{option}), path }),
+    }
 }
 
 /// Runs `AndroidApk.java gradle` on a generated project. The caller adds the output arguments.
@@ -79,30 +143,7 @@ fn tool(b: *Build, dep: *Build.Dependency, sdk: apk.Sdk, options: Options, proje
     if (b.findProgram(.{ .names = &.{"gradle-limited"} })) |launcher| run.addArgs(&.{ "--launcher", launcher });
     if (b.graph.environ_map.get("GABKIT_GRADLE_OFFLINE") != null) run.addArg("--offline");
     run.step.dependOn(&report.step);
-    switch (id.signing) {
-        .debug => {
-            const debug_key = sdk.debug_key.?;
-            run.step.dependOn(&apk.debugKeyStep(b, dep, sdk).step);
-            run.addArg("--ks");
-            run.addFileArg(debug_key.directory.path(b, "debug.keystore"));
-            run.addArgs(&.{ "--alias", "androiddebugkey", "--store", "pass:android", "--key", "pass:android" });
-        },
-        .release => |release| {
-            run.setCwd(b.path("."));
-            run.addArg("--ks");
-            run.addFileArg(release.keystore);
-            run.addArgs(&.{ "--alias", release.alias, "--store", password(b, release.store_password) });
-            if (release.key_password) |key| run.addArgs(&.{ "--key", password(b, key) });
-        },
-    }
     return run;
-}
-
-fn password(b: *Build, value: apk.Password) []const u8 {
-    return switch (value) {
-        .env => |name| b.fmt("env:{s}", .{name}),
-        .file => |path| b.fmt("file:{s}", .{path}),
-    };
 }
 
 /// The Gradle project: wrapper, generated build files, sources, resources, libraries and assets.
@@ -127,7 +168,8 @@ fn project(b: *Build, dep: *Build.Dependency, sdl: *Build.Dependency, sdk: apk.S
 
     const resources = apk.resourceFiles(b, id).getDirectory().path(b, "res");
     _ = files.addCopyDirectory(resources, "app/src/main/res", .{});
-    for (maven.resources) |dir| _ = files.addCopyDirectory(dir, "app/src/main/res", .{});
+    // Each game directory stays apart so AGP merges it with the generated resources or reports a duplicate.
+    for (maven.resources, 0..) |dir, index| _ = files.addCopyDirectory(dir, b.fmt("app/res-game-{d}", .{index}), .{});
 
     const package_dir = std.mem.replaceOwned(u8, b.allocator, id.application_id, ".", "/") catch @panic("out of memory");
     _ = files.addCopyFile(apk.activitySource(b, id), b.fmt("app/src/main/java/{s}/MainActivity.java", .{package_dir}));
@@ -137,7 +179,7 @@ fn project(b: *Build, dep: *Build.Dependency, sdl: *Build.Dependency, sdk: apk.S
             b.fmt("app/src/main/java/org/libsdl/app/{s}.java", .{name}),
         );
     }
-    for (maven.java_sources) |dir| _ = files.addCopyDirectory(dir, "app/src/main/java", .{});
+    for (maven.java_sources, 0..) |dir, index| _ = files.addCopyDirectory(dir, b.fmt("app/java-game-{d}", .{index}), .{});
 
     for ([_][]const u8{ "arm64-v8a", "x86_64" }, libs) |abi, lib| {
         _ = files.addCopyFile(lib, b.fmt("app/src/main/jniLibs/{s}/libmain.so", .{abi}));
@@ -155,14 +197,10 @@ fn project(b: *Build, dep: *Build.Dependency, sdl: *Build.Dependency, sdk: apk.S
     , .{id.application_id}));
     for (maven.proguard_rules, 0..) |rules, index| _ = files.addCopyFile(rules, b.fmt("app/proguard-game-{d}.pro", .{index}));
 
-    // Both files or neither: before the first lock update the build resolves unlocked.
-    if (with_locks) if (maven.lock_dir) |dir| {
-        const lockfile = b.pathJoin(&.{ dir, "gradle.lockfile" });
-        const metadata = b.pathJoin(&.{ dir, "verification-metadata.xml" });
-        if (apk.isFile(b, fromRoot(b, lockfile)) and apk.isFile(b, fromRoot(b, metadata))) {
-            _ = files.addCopyFile(b.path(lockfile), "app/gradle.lockfile");
-            _ = files.addCopyFile(b.path(metadata), "gradle/verification-metadata.xml");
-        }
+    // A missing pair fails the build in `package`; the update step runs without them.
+    if (with_locks) if (maven.lock_dir) |dir| if (locksPresent(b, dir)) {
+        _ = files.addCopyFile(b.path(b.pathJoin(&.{ dir, "gradle.lockfile" })), "app/gradle.lockfile");
+        _ = files.addCopyFile(b.path(b.pathJoin(&.{ dir, "verification-metadata.xml" })), "gradle/verification-metadata.xml");
     };
     return files.getDirectory();
 }
@@ -209,6 +247,13 @@ fn appBuild(b: *Build, options: Options) []const u8 {
     for (maven.dependencies) |coordinate| {
         dependencies.appendSlice(b.allocator, b.fmt("    implementation(\"{s}\")\n", .{coordinate})) catch @panic("out of memory");
     }
+    var sources: std.ArrayList(u8) = .empty;
+    for (0..maven.java_sources.len) |index| {
+        sources.appendSlice(b.allocator, b.fmt("            java.srcDir(\"java-game-{d}\")\n", .{index})) catch @panic("out of memory");
+    }
+    for (0..maven.resources.len) |index| {
+        sources.appendSlice(b.allocator, b.fmt("            res.srcDir(\"res-game-{d}\")\n", .{index})) catch @panic("out of memory");
+    }
     return render(b,
         \\plugins {
         \\    alias(libs.plugins.android.application)
@@ -249,23 +294,18 @@ fn appBuild(b: *Build, options: Options) []const u8 {
         \\        }
         \\    }
         \\
-        \\    // Keystore and passwords come from the environment of the packaging tool, never from the project files.
-        \\    signingConfigs {
-        \\        create("gabkit") {
-        \\            storeFile = file(System.getenv("GABKIT_KEYSTORE"))
-        \\            storePassword = System.getenv("GABKIT_STORE_PASSWORD")
-        \\            keyAlias = System.getenv("GABKIT_KEY_ALIAS")
-        \\            keyPassword = System.getenv("GABKIT_KEY_PASSWORD")
-        \\        }
-        \\    }
-        \\
         \\    buildTypes {
         \\        release {
         \\            isMinifyEnabled = @@SHRINK@@
         \\            isShrinkResources = @@SHRINK@@
         \\            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-gabkit.pro"@@RULES@@)
-        \\            signingConfig = signingConfigs.getByName("gabkit")
         \\        }
+        \\    }
+        \\
+        \\    // Game directories stay separate from the generated sources and resources.
+        \\    sourceSets {
+        \\        getByName("main") {
+        \\@@SOURCES@@        }
         \\    }
         \\
         \\    lint {
@@ -293,6 +333,7 @@ fn appBuild(b: *Build, options: Options) []const u8 {
         .{ "@@STORED@@", no_compress.items },
         .{ "@@SHRINK@@", if (maven.shrink) "true" else "false" },
         .{ "@@RULES@@", rules.items },
+        .{ "@@SOURCES@@", sources.items },
         .{ "@@DEPENDENCIES@@", dependencies.items },
     });
 }

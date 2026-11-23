@@ -2,7 +2,10 @@ import java.io.BufferedOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.file.FileAlreadyExistsException;
+import java.nio.channels.FileChannel;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.util.LinkedHashMap;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -40,6 +43,7 @@ final class AndroidApk {
             case "check-assets" -> checkAssets(Path.of(args[1]));
             case "debug-key" -> debugKey(Path.of(args[1]), args[2]);
             case "gradle" -> GradleBuild.run(Arrays.copyOfRange(args, 1, args.length));
+            case "merge-manifests" -> GradleBuild.mergeCommand(Arrays.copyOfRange(args, 1, args.length));
             default -> throw new IllegalArgumentException("Unknown APK tool action: " + args[0]);
         }
     }
@@ -152,34 +156,44 @@ final class AndroidApk {
     }
 }
 
-/** The opt-in Gradle packaging path (host/android_gradle.zig): sync the generated project, run Gradle, copy the outputs. */
+/** The opt-in Gradle packaging path (host/android_gradle.zig): sync the generated project, run Gradle, copy the outputs.
+ *  Gradle builds unsigned; the Zig build signs the APK and the AAB, so no key or password reaches this process. */
 final class GradleBuild {
     private static final Set<String> KEEP = Set.of(".gradle", "build", ".kotlin", "local.properties", "app/build", "app/.cxx");
 
     static void run(String[] args) throws IOException, InterruptedException {
-        var project = Path.of(args[0]);
+        var project = Path.of(args[0]).toAbsolutePath();
         var cacheRoot = Path.of(args[1]);
         var sdkRoot = args[2];
         String appId = args[3];
-        Path outApk = null, outAab = null;
+        Path outApk = null, outAab = null, outMapping = null;
         boolean offline = false;
-        String launcher = null, ks = null, alias = null, store = null, key = null, updateLocks = null;
+        String launcher = null, updateLocks = null;
         for (int i = 4; i < args.length; i++) {
             switch (args[i]) {
                 case "--offline" -> offline = true;
                 case "--launcher" -> launcher = args[++i];
                 case "--update-locks" -> updateLocks = args[++i];
-                case "--ks" -> ks = args[++i];
-                case "--alias" -> alias = args[++i];
-                case "--store" -> store = args[++i];
-                case "--key" -> key = args[++i];
                 case "--apk" -> outApk = Path.of(args[++i]);
                 case "--aab" -> outAab = Path.of(args[++i]);
+                case "--mapping" -> outMapping = Path.of(args[++i]);
                 default -> throw new IllegalArgumentException("Unknown gradle option: " + args[i]);
             }
         }
 
-        var work = cacheRoot.resolve("gabkit-gradle").resolve(appId + (updateLocks != null ? "-update" : ""));
+        var base = cacheRoot.resolve("gabkit-gradle");
+        Files.createDirectories(base);
+        String name = appId + (updateLocks != null ? "-update" : "");
+        var work = base.resolve(name);
+        // One build at a time per application id: the project, Gradle's state and the outputs live in one directory.
+        try (var channel = FileChannel.open(base.resolve(name + ".lock"), StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+             var lock = channel.lock()) {
+            build(project, work, sdkRoot, launcher, offline, updateLocks, outApk, outAab, outMapping);
+        }
+    }
+
+    private static void build(Path project, Path work, String sdkRoot, String launcher, boolean offline, String updateLocks,
+                              Path outApk, Path outAab, Path outMapping) throws IOException, InterruptedException {
         sync(project, work);
         mergeManifests(project.resolve("fragments"), work.resolve("app/src/release/AndroidManifest.xml"));
         Files.writeString(work.resolve("local.properties"), "sdk.dir=" + sdkRoot.replace("\\", "\\\\") + "\n");
@@ -197,12 +211,7 @@ final class GradleBuild {
         var env = builder.environment();
         env.put("ANDROID_HOME", sdkRoot);
         env.remove("ANDROID_SDK_ROOT");
-        if (ks != null) {
-            env.put("GABKIT_KEYSTORE", ks);
-            env.put("GABKIT_KEY_ALIAS", alias);
-            env.put("GABKIT_STORE_PASSWORD", secret(store));
-            env.put("GABKIT_KEY_PASSWORD", key != null ? secret(key) : secret(store));
-        }
+        env.put("JAVA_HOME", System.getProperty("java.home")); // the JDK running this tool, not whatever gradlew finds
         var process = builder.start();
         byte[] log = process.getInputStream().readAllBytes();
         int status = process.waitFor();
@@ -216,22 +225,11 @@ final class GradleBuild {
             Files.copy(work.resolve("gradle/verification-metadata.xml"), dest.resolve("verification-metadata.xml"), StandardCopyOption.REPLACE_EXISTING);
             return;
         }
-        Files.copy(work.resolve("app/build/outputs/apk/release/app-release.apk"), outApk, StandardCopyOption.REPLACE_EXISTING);
+        Files.copy(work.resolve("app/build/outputs/apk/release/app-release-unsigned.apk"), outApk, StandardCopyOption.REPLACE_EXISTING);
         Files.copy(work.resolve("app/build/outputs/bundle/release/app-release.aab"), outAab, StandardCopyOption.REPLACE_EXISTING);
-    }
-
-    private static String secret(String spec) throws IOException {
-        int colon = spec.indexOf(':');
-        String value = spec.substring(colon + 1);
-        return switch (spec.substring(0, colon)) {
-            case "env" -> {
-                String text = System.getenv(value);
-                if (text == null) throw new IOException("Environment variable " + value + " is not set");
-                yield text;
-            }
-            case "file" -> Files.readString(Path.of(value)).stripTrailing();
-            default -> value;
-        };
+        if (outMapping != null) {
+            Files.copy(work.resolve("app/build/outputs/mapping/release/mapping.txt"), outMapping, StandardCopyOption.REPLACE_EXISTING);
+        }
     }
 
     /** Make {@code work} equal to {@code project}, keeping Gradle's own state and rewriting only changed files. */
@@ -270,7 +268,15 @@ final class GradleBuild {
         try (var paths = Files.list(fragments)) {
             files = paths.filter(p -> p.toString().endsWith(".xml")).sorted().toList();
         }
-        if (files.isEmpty()) return;
+        if (!files.isEmpty()) mergeFiles(files, overlay);
+    }
+
+    /** Test entry: {@code merge-manifests <out> <fragment>...}. */
+    static void mergeCommand(String[] args) throws IOException {
+        mergeFiles(Arrays.stream(args, 1, args.length).map(Path::of).toList(), Path.of(args[0]));
+    }
+
+    private static void mergeFiles(List<Path> files, Path overlay) throws IOException {
         try {
             var factory = DocumentBuilderFactory.newInstance();
             factory.setNamespaceAware(true);
@@ -282,37 +288,74 @@ final class GradleBuild {
                     out = fragment;
                     continue;
                 }
-                mergeChildren(out, out.getDocumentElement(), fragment.getDocumentElement());
+                mergeInto(out, out.getDocumentElement(), fragment.getDocumentElement(), file.toString());
             }
-            Files.createDirectories(overlay.getParent());
+            Files.createDirectories(overlay.toAbsolutePath().getParent());
             var transformer = TransformerFactory.newInstance().newTransformer();
             transformer.setOutputProperty(OutputKeys.INDENT, "yes");
             transformer.transform(new DOMSource(out), new StreamResult(overlay.toFile()));
+        } catch (IOException failure) {
+            throw failure;
         } catch (Exception failure) {
             throw new IOException("Cannot merge manifest fragments: " + failure.getMessage(), failure);
         }
     }
 
-    private static void mergeChildren(Document out, Element target, Element source) {
+    private static final String ANDROID = "http://schemas.android.com/apk/res/android";
+
+    /** Merge {@code source} into {@code target}: same tag and android:name is one element, identical elements collapse,
+     *  conflicting attributes fail. Elements without a name merge only when they are containers or fully identical. */
+    private static void mergeInto(Document out, Element target, Element source, String origin) throws IOException {
         var attributes = source.getAttributes();
         for (int i = 0; i < attributes.getLength(); i++) {
-            var attribute = (Attr) out.importNode(attributes.item(i), true);
-            if (!attribute.getName().startsWith("xmlns") && !target.hasAttributeNS(attribute.getNamespaceURI(), attribute.getLocalName())) {
-                target.setAttributeNodeNS(attribute);
+            var attribute = (Attr) attributes.item(i);
+            if (attribute.getName().startsWith("xmlns")) continue;
+            String have = target.getAttributeNS(attribute.getNamespaceURI(), attribute.getLocalName());
+            if (!target.hasAttributeNS(attribute.getNamespaceURI(), attribute.getLocalName())) {
+                target.setAttributeNodeNS((Attr) out.importNode(attribute, true));
+            } else if (!have.equals(attribute.getValue())) {
+                throw new IOException("Manifest fragment " + origin + " conflicts on <" + target.getNodeName() + "> "
+                    + attribute.getName() + ": '" + have + "' vs '" + attribute.getValue() + "'");
             }
+        }
+        var existing = new LinkedHashMap<String, Element>();
+        for (Node child = target.getFirstChild(); child != null; child = child.getNextSibling()) {
+            if (child instanceof Element element) existing.putIfAbsent(key(element), element);
         }
         for (Node child = source.getFirstChild(); child != null; child = child.getNextSibling()) {
-            if (child.getNodeType() != Node.ELEMENT_NODE) continue;
-            if (child.getNodeName().equals("application")) {
-                Element application = null;
-                for (Node own = target.getFirstChild(); own != null; own = own.getNextSibling()) {
-                    if (own.getNodeName().equals("application")) application = (Element) own;
-                }
-                if (application == null) target.appendChild(out.importNode(child, true));
-                else mergeChildren(out, application, (Element) child);
-            } else {
-                target.appendChild(out.importNode(child, true));
-            }
+            if (!(child instanceof Element element)) continue;
+            String key = key(element);
+            Element same = existing.get(key);
+            if (same == null) {
+                var copy = out.importNode(element, true);
+                target.appendChild(copy);
+                existing.put(key, (Element) copy);
+            } else if (named(element) || element.getNodeName().equals("application") || element.getNodeName().equals("queries")) {
+                mergeInto(out, same, element, origin);
+            } // an unnamed element with an identical key is a duplicate
         }
+    }
+
+    private static boolean named(Element element) {
+        return element.hasAttributeNS(ANDROID, "name");
+    }
+
+    private static String key(Element element) {
+        if (named(element)) return element.getNodeName() + "|" + element.getAttributeNS(ANDROID, "name");
+        if (element.getNodeName().equals("application") || element.getNodeName().equals("queries")) return element.getNodeName();
+        return canonical(element);
+    }
+
+    private static String canonical(Element element) {
+        var text = new StringBuilder("<").append(element.getNodeName());
+        var attributes = element.getAttributes();
+        var names = new java.util.TreeMap<String, String>();
+        for (int i = 0; i < attributes.getLength(); i++) names.put(attributes.item(i).getNodeName(), attributes.item(i).getNodeValue());
+        names.forEach((name, value) -> text.append(' ').append(name).append("='").append(value).append('\''));
+        text.append('>');
+        for (Node child = element.getFirstChild(); child != null; child = child.getNextSibling()) {
+            if (child instanceof Element nested) text.append(canonical(nested));
+        }
+        return text.append("</>").toString();
     }
 }

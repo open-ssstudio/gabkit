@@ -34,6 +34,22 @@ pub fn build(b: *std.Build) void {
     const tests = b.addTest(.{ .root_module = debug.host });
     test_step.dependOn(&b.addRunArtifact(tests).step);
 
+    // The Android Gradle packaging tool's manifest merge needs only a JDK. The signing check runs Gradle, so it is
+    // the separate `android-gradle-signing` step.
+    if (b.findProgram(.{ .names = &.{"java"} })) |_| {
+        const merge = b.addSystemCommand(&.{ "python3", "-I" });
+        merge.addFileArg(b.path("scripts/android-gradle-check.py"));
+        merge.addArg("merge");
+        merge.addFileInput(b.path("tools/AndroidApk.java"));
+        b.step("test-android-gradle", "Check the Android manifest fragment merge").dependOn(&merge.step);
+        test_step.dependOn(&merge.step);
+    }
+    const signing = b.addSystemCommand(&.{ "python3", "-I" });
+    signing.addFileArg(b.path("scripts/android-gradle-check.py"));
+    signing.addArg("signing");
+    signing.has_side_effects = true;
+    b.step("android-gradle-signing", "Release-sign the consumer SDK variant with a relative keystore and scan the Gradle cache for password digests").dependOn(&signing.step);
+
     // The example a script drives; `agent-smoke` runs it headless and fails on a non-zero exit.
     const agent_exe = executable(b, debug, "host-agent-example", "example/agent.zig");
     const agent_smoke = b.addRunArtifact(agent_exe);
