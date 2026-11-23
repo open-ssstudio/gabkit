@@ -1514,8 +1514,9 @@ provisional); the head-UI prefix after the composite.
 ## 2D lighting
 
 Opt-in lighting for the world: a low-resolution **light target** is cleared to the game's ambient colour, lights add into
-it, and the world is multiplied by it before bloom. A game that never calls `enableLighting` (or sets tier `off`) gets
-byte-identical output, no extra pass, target or pipeline: `Layer.lights` is then a no-op (the combat-bench relay, siege,
+it, and the world is multiplied by it before bloom. A game that never calls `enableLighting` gets
+byte-identical output, no extra pass, target or pipeline: `Layer.lights` is then a no-op, apart from the bracket checks
+below (the combat-bench relay, siege,
 siege-materials and siege-post goldens, the controls-demo shots and the horde default, `--legacy` and `--post` shots did
 not move; `host/tests/lighting.zig` has the identity test).
 
@@ -1545,7 +1546,8 @@ const layers = [_]gpu.Layer{
   tint, so it cannot overdrive), drawn additively like a sprite.
 - **Targets and pipelines are created at the frame boundary**, never inside the compose window (the first lit frame
   included: 0 R1 violations); the light target is its own struct (`gpu/light.zig`), created, resized and released like
-  the post targets, and the pipelines are built in `enableLighting` per swapchain format. RGBA8, so the sum of all lights
+  the post targets; `enableLighting` builds the light pipelines (RGBA8, the world target's format) and the composite per
+  swapchain format. At tier `off` the pipelines still exist but no target or pass does. RGBA8, so the sum of all lights
   clamps at 1 per channel (no HDR).
 - **With post off.** Lighting implies a world target. At post tier `off` (or no `enablePost`) a lit bracket uses the off
   tier's configuration: a world target and a composite that runs no effect. At the other tiers the chain is unchanged
@@ -1554,7 +1556,8 @@ const layers = [_]gpu.Layer{
   `post`), `LightsRepeated` (a second lights layer, or a second lit group), `LightLayerOrder` (a layer that draws after
   the lights), `InvalidLight` and `InvalidLightLayer` (non-finite values, a radius or size at or below 0, a negative
   intensity or falloff, a scale at or below 0), `LightingNotEnabled` (`setLightConfig` before `enableLighting`) and
-  `LightingEnabledWhileComposing` come back as errors before anything is drawn.
+  `LightingEnabledWhileComposing` come back as errors before anything is drawn. Once lighting is enabled the layer and value checks run at **every** tier,
+  so a frame that is valid at one tier stays valid when a settings menu switches tier.
 - **Materials and effects keep working in the lit world**: R2 materials, Effekseer layers, the LUT hot reload and
   several post groups per frame (the other groups are unlit).
 
@@ -1595,7 +1598,9 @@ light, so the flat multiply of the light target still lights the sprite and a fl
 three strongest lights plus the ambient in the 64-byte parameter block (`nearestLights` picks them from the frame's
 point lights); a game uses it only when `Drawer.normalMapsOn()`, and draws the plain sprite otherwise. It reads the
 fragment position in world-target pixels, so lights must be handed to it in that space. Limits: three lights, non-array
-textures, no shadowing.
+textures, no shadowing. `nearestLights` returns a parameter block, and each distinct block is its own interned
+material: one draw per distinct block and an error past `materials.max_frame_materials` (256) per frame, so share one
+block per cluster of sprites (the lights nearest the cluster) rather than computing one per sprite.
 
 **Occluder shadows are a follow-up, not built.** The usual design is a 1D shadow map or a signed-distance field of the
 occluders, sampled by the light pass; it needs an occluder layer type, a second small target and a per-light shader
@@ -1633,7 +1638,8 @@ drawer reports each present. A `profiler.FrameStats` holds:
 | `gpu_ns` | **approximate** GPU time, see below |
 | `draws`, `vertices`, `quads`, `instances` | `Stats` of the presents; instances are sprite plus particle instances |
 | `material_switches` | draws whose [sprite material](#sprite-materials) differs from the previous draw's (0 in a frame with no material) |
-| `post_passes` | render passes the [post chain](#render-targets-and-post-processing) added: bloom down and up passes plus the composite (0 without post; the world pass is not counted) |
+| `post_passes` | render passes the [post chain](#render-targets-and-post-processing) added: bloom down and up passes plus the composite (0 without post; 1 for a lit frame with post off, the composite that applies no effect; the world pass is not counted) |
+| `light_passes`, `lights` | the [2D lighting](#2d-lighting) pass (0 or 1) and the lights drawn this frame (point plus sprite) |
 | `uploads`, `upload_bytes` | copies (atlas regions, deferred textures and region tables) and every byte copied to the GPU: vertices, paints, instances, particles, atlas pixels, textures |
 | `textures_created`, `texture_bytes_created` | GPU textures created in the frame |
 | `texture_bytes_resident`, `atlas_pages` | GPU memory of the drawer's textures and atlas arrays now; atlas pages in use |
@@ -1678,7 +1684,7 @@ a key it did not ask to give up; horde sets `SDLK_F3`; the key is consumed while
 
 **`gk-ctl profile [N]`** (live control) returns `{"ok":true,"overlay":false,"gpu_sync":false,"total":N,"kept":N,
 "frames":[...oldest first, each with frame_ms, cpu_ms, gpu_ms, fence_wait_ms, ticks, stages_ms{...}, draws,
-vertices, quads, instances, material_switches, post_passes, uploads, upload_bytes, textures_created, texture_bytes_created, texture_bytes_resident,
+vertices, quads, instances, material_switches, post_passes, light_passes, lights, uploads, upload_bytes, textures_created, texture_bytes_created, texture_bytes_resident,
 atlas_pages, command_buffers, submits, violations and scopes_ms{...}],"summary":{frame_ms|cpu_ms|gpu_ms:{avg,p95,
 max}}}` for the newest `N` frames (default 30, at most 64). `profile show|hide|toggle|gpu-sync-on|gpu-sync-off`
 changes the overlay or the sync mode and returns the same reply. A build without the profiler replies `the profiler is
@@ -1690,7 +1696,7 @@ not compiled in`. See [agent-control.md](formats/agent-control.md).
 at most 240) with `agg` (default `avg`) and compares with `op` (`lt le gt ge eq`); a failure says
 `budget broken: draws avg over 2 frames is 6.500, expected < 6`. Metrics are the field names above in milliseconds
 or counts (`frame_ms cpu_ms gpu_ms fence_wait_ms setup_ms prepare_ms staging_ms acquire_ms encode_ms submit_ms ticks
-draws material_switches post_passes vertices quads instances uploads upload_bytes textures_created texture_bytes_created texture_bytes_resident
+draws material_switches post_passes light_passes lights vertices quads instances uploads upload_bytes textures_created texture_bytes_created texture_bytes_resident
 atlas_pages command_buffers submits violations`) and `scope:NAME` for a scope. A script that uses a budget fails
 validation in a build without the profiler. A budget needs finished frames, so `wait_frames` first; a scripted run at a
 fixed step still measures real wall time, so gate on `max`/`p95` with headroom, or on counters (`draws`, `violations`,

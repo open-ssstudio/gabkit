@@ -264,17 +264,18 @@ pub const Layer = union(enum) {
     main,
     /// Start the post-processed world: the layers after this one draw into the drawer's world target (the drawable's size
     /// times the tier's scale, cleared to `Frame.clear`) until the matching `post`. Needs `enablePost`; with post off
-    /// (never enabled, or tier `.off`) it does nothing and the layers draw straight to the primary target.
+    /// (never enabled, or tier `.off`) and no lights layer is in the bracket it does nothing and the layers draw straight to
+    /// the primary target. A bracket with a lit group runs with post off too (a world target and a neutral composite).
     post_world,
     /// End the post-processed world: bloom, then one pass that composites the world target through the grade, vignette and
     /// flash onto the primary target, opaque. The layers after it draw on top, crisp, in the same pass. Needs a
-    /// preceding `post_world`; does nothing when post is off.
+    /// preceding `post_world`; does nothing when post is off and the bracket has no lights.
     post: postfx.Params,
     /// The frame's lights (docs/host.md "2D lighting"): the light target is cleared to the ambient colour, the lights are
     /// drawn into it, and the world pass multiplies it onto the world after the world layers. Goes inside a
     /// `post_world` ... `post` bracket after every layer that draws, once per frame (`error.LightsNotInPost`,
-    /// `LightsRepeated`, `LightLayerOrder`). Needs `enableLighting`; with lighting off (never enabled, or tier `.off`)
-    /// it does nothing. The bracket then needs no post tier: lighting alone gives it a world target and a composite
+    /// `LightsRepeated`, `LightLayerOrder`). Needs `enableLighting`; with lighting never enabled it does nothing, and at tier
+    /// `.off` it is validated like at every tier but draws nothing. The bracket then needs no post tier: lighting alone gives it a world target and a composite
     /// that runs no effect.
     lights: lighting.Layer,
 };
@@ -2181,6 +2182,8 @@ pub const Drawer = struct {
         var bracket_on = false;
         var lit_done = false;
         var lights_seen = false;
+        // A lights layer was seen: checked at every tier, so a frame valid at one tier is valid at all of them.
+        var lit_seen = false;
         drawer.light_frame = null;
         const post_on = drawer.post.on();
         const sample: batch.Sample = if (drawer.options.linear) .sprite_linear else .sprite_point;
@@ -2217,23 +2220,23 @@ pub const Drawer = struct {
         }
         for (layers, 0..) |layer, layer_index| switch (layer) {
             .world => |commands| {
-                if (lit_done) return error.LightLayerOrder;
+                if (lit_seen) return error.LightLayerOrder;
                 try drawer.world(commands, sample);
             },
             .sprites => |sprites| {
-                if (lit_done) return error.LightLayerOrder;
+                if (lit_seen) return error.LightLayerOrder;
                 try drawer.spriteLayer(sprites, sample);
             },
             .particles => |particles| {
-                if (lit_done) return error.LightLayerOrder;
+                if (lit_seen) return error.LightLayerOrder;
                 try drawer.particleLayer(particles, sample);
             },
             .external => |external| {
-                if (lit_done) return error.LightLayerOrder;
+                if (lit_seen) return error.LightLayerOrder;
                 try drawer.externalLayer(external);
             },
             .ui => |display| {
-                if (lit_done) return error.LightLayerOrder;
+                if (lit_seen) return error.LightLayerOrder;
                 try drawer.prepareUi(display, sample, false);
             },
             .offscreen => |next| {
@@ -2249,6 +2252,7 @@ pub const Drawer = struct {
                 if (active.offscreen != null) return error.PostNotOnMain;
                 post_open = true;
                 lit_done = false;
+                lit_seen = false;
                 bracket_on = post_on or (drawer.light.on() and bracketHasLights(layers[layer_index + 1 ..]));
                 if (!bracket_on) continue;
                 drawer.frame_post = true;
@@ -2259,14 +2263,19 @@ pub const Drawer = struct {
             .post => |params| {
                 if (!post_open) return error.PostUnpaired;
                 post_open = false;
-                if (!bracket_on) continue;
-                try drawer.finishPost(&active, &main_started, params, main, clear, lit_done);
+                const lit = lit_done;
                 lit_done = false;
+                lit_seen = false;
+                if (!bracket_on) continue;
+                try drawer.finishPost(&active, &main_started, params, main, clear, lit);
             },
             .lights => |lights| {
                 if (!post_open) return error.LightsNotInPost;
                 if (lit_done or drawer.light_frame != null or lights_seen) return error.LightsRepeated;
                 lights_seen = true;
+                if (!drawer.light.enabled) continue;
+                try validateLights(lights);
+                lit_seen = true;
                 if (!bracket_on or !drawer.light.on()) continue;
                 try drawer.lightBracket(&active, main, lights, sample);
                 lit_done = true;
@@ -2349,7 +2358,6 @@ pub const Drawer = struct {
     /// light pass (cleared to the ambient colour, the lights as quads) and puts it before the world pass, so the target is
     /// complete when the world pass reads it. `active` is the world pass, finished here.
     fn lightBracket(drawer: *Drawer, active: *RenderPass, main: Target, layer: lighting.Layer, sample: batch.Sample) !void {
-        try validateLights(layer);
         const resolved = drawer.light.config.resolve();
         drawer.batch.lightApplyRun(drawer.solid.?);
         _ = try drawer.finishPass(active.*, main, false);
@@ -2363,22 +2371,25 @@ pub const Drawer = struct {
             const cx = layer.origin[0] + l.pos[0] * layer.scale;
             const cy = layer.origin[1] + l.pos[1] * layer.scale;
             const half = l.radius * layer.scale;
+            // Inputs are finite, but the products can overflow: such a light is off screen or cannot be drawn.
+            if (!std.math.isFinite(cx + cy + half)) continue;
             if (cx + half <= 0 or cy + half <= 0 or cx - half >= width or cy - half >= height) continue;
             if (frame.point + frame.sprites >= resolved.max_lights) {
                 frame.dropped += 1;
                 continue;
             }
             frame.point += 1;
-            drawer.batch.pointLight(drawer.solid.?, .{ cx, cy }, half, l.color, l.intensity, l.falloff);
+            // The target saturates at 1 and the shader holds these in mediump: clamp so they cannot reach inf.
+            drawer.batch.pointLight(drawer.solid.?, .{ cx, cy }, half, l.color, @min(l.intensity, 1024), @min(l.falloff, 64));
         }
         for (layer.sprites) |l| {
-            if (l.layer >= @max(1, l.texture.layers)) return error.InvalidTextureLayer;
             const cx = layer.origin[0] + l.pos[0] * layer.scale;
             const cy = layer.origin[1] + l.pos[1] * layer.scale;
             const w = l.size[0] * layer.scale;
             const h = l.size[1] * layer.scale;
             // The bounding circle of the rotated quad decides whether it can reach the screen.
             const reach = 0.5 * @sqrt(w * w + h * h);
+            if (!std.math.isFinite(cx + cy + reach)) continue;
             if (cx + reach <= 0 or cy + reach <= 0 or cx - reach >= width or cy - reach >= height) continue;
             if (frame.point + frame.sprites >= resolved.max_lights) {
                 frame.dropped += 1;
@@ -2411,6 +2422,7 @@ pub const Drawer = struct {
         for (layer.sprites) |l| {
             for ([_]f32{ l.pos[0], l.pos[1], l.size[0], l.size[1], l.rotation, l.intensity }) |v| if (!std.math.isFinite(v)) return error.InvalidLight;
             if (l.size[0] <= 0 or l.size[1] <= 0 or l.intensity < 0) return error.InvalidLight;
+            if (l.layer >= @max(1, l.texture.layers)) return error.InvalidTextureLayer;
         }
     }
 
@@ -3175,8 +3187,8 @@ pub const Drawer = struct {
         return postfx.pickQuality(std.mem.span(drawer.device.name()));
     }
 
-    /// Opts in to 2D lighting (docs/host.md "2D lighting"): builds the light pipelines now (and the post composite, which a
-    /// lit bracket ends with even when post is off) in every format the drawer has, and sets the tier. Call it at boot,
+    /// Opts in to 2D lighting (docs/host.md "2D lighting"): builds the light pipelines now (RGBA8, the world target's format) and the post composite (in every format the drawer
+    /// has; a lit bracket ends with it even when post is off), and sets the tier. Call it at boot,
     /// before the first frame or between frames. A game that never calls it pays nothing: `Layer.lights` does nothing.
     /// Safe to repeat: it then only sets the tier, like `setLightConfig`.
     pub fn enableLighting(drawer: *Drawer, config: LightConfig) !void {

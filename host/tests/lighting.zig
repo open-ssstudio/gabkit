@@ -509,9 +509,9 @@ test "the lights layer is validated in every tier" {
         try std.testing.expectError(error.LightsRepeated, headless.prepare(size, size, .{ .layers = &two_brackets }));
         // A layer that draws after the lights (the lit world is finished).
         const late = [_]gpu.Layer{ .post_world, .{ .lights = lit }, .{ .world = &full_world }, .{ .post = .{} } };
-        if (quality != .off) try std.testing.expectError(error.LightLayerOrder, headless.prepare(size, size, .{ .layers = &late }));
-        // Bad values.
-        if (quality != .off) {
+        try std.testing.expectError(error.LightLayerOrder, headless.prepare(size, size, .{ .layers = &late }));
+        // Bad values, at every tier once lighting is enabled.
+        {
             const bad = [_]gpu.PointLight{.{ .pos = .{ 10, 10 }, .radius = 0 }};
             const nan = [_]gpu.PointLight{.{ .pos = .{ std.math.nan(f32), 10 }, .radius = 4 }};
             for ([_]gpu.LightLayer{ .{ .point = &bad }, .{ .point = &nan } }) |layer| {
@@ -524,6 +524,9 @@ test "the lights layer is validated in every tier" {
         // A valid frame still works after the failures.
         const ok = [_]gpu.Layer{ .post_world, .{ .world = &full_world }, .{ .lights = lit }, .{ .post = .{} } };
         _ = try headless.prepare(size, size, .{ .layers = &ok });
+        // Layers after the bracket (the UI) are fine at every tier, including `off` where the bracket is skipped.
+        const after = [_]gpu.Layer{ .post_world, .{ .world = &full_world }, .{ .lights = lit }, .{ .post = .{} }, .{ .world = &full_world } };
+        _ = try headless.prepare(size, size, .{ .layers = &after });
     }
 }
 
@@ -538,6 +541,11 @@ test "light cap overflow drops the rest and counts them" {
     const stats = try headless.prepare(size, size, .{ .layers = layers });
     try std.testing.expectEqual(@as(usize, 10), stats.lights);
     try std.testing.expectEqual(@as(usize, 15), stats.lights_dropped);
+    // Finite inputs whose products overflow are culled, not sent to the GPU.
+    const huge = [_]gpu.PointLight{.{ .pos = .{ 1e30, 1e30 }, .radius = 3e38 }};
+    const huge_layers = litLayers(&storage, &full_world, .{ .point = &huge, .scale = 1e30 }, .{}, &.{});
+    const overflow = try headless.prepare(size, size, .{ .layers = huge_layers });
+    try std.testing.expectEqual(@as(usize, 0), overflow.lights);
     // Lights wholly off screen are culled before the cap.
     var far: [30]gpu.PointLight = undefined;
     for (&far) |*l| l.* = .{ .pos = .{ 500, 500 }, .radius = 8 };
