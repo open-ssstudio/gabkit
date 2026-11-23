@@ -301,7 +301,8 @@ const Demo = struct {
             d.lut = try d.drawer.loadRgba(&lut, 256, 16, 1024);
         }
         errdefer if (d.lut) |lut| d.drawer.releaseTexture(lut);
-        d.sparks = try a.alloc(gpu.World, max_sparks);
+        // Only the post mode draws sparks.
+        d.sparks = if (mode.post) try a.alloc(gpu.World, max_sparks) else &.{};
         errdefer a.free(d.sparks);
         d.ents = try a.alloc(Entity, max_count);
         errdefer a.free(d.ents);
@@ -959,28 +960,29 @@ fn runPostCheck(init: std.process.Init, count: usize) !void {
         demo.paused = true;
         demo.kill_flash = kill_flash_s;
         const full_ms = try timeFrames(&demo, target, 24);
-        var neutral_ms: f64 = 0;
-        var bloom_ms: f64 = 0;
-        var off_ms: f64 = 0;
-        if (tier != .off) {
+        if (tier == .off) {
+            std.debug.print("horde post off: {d} passes ({d} post), {d} draws max, no target, {d} allocation bytes; GPU-bound {d:.2} ms/frame\n", .{ stats.passes, stats.post_passes, draws_max, allocated, full_ms });
+        } else {
             demo.post_stage = .neutral;
-            neutral_ms = try timeFrames(&demo, target, 24);
+            const neutral_ms = try timeFrames(&demo, target, 24);
             demo.post_stage = .bloom;
-            bloom_ms = try timeFrames(&demo, target, 24);
+            const bloom_ms = try timeFrames(&demo, target, 24);
             demo.post_stage = .full;
             try demo.drawer.setPostConfig(.{ .quality = .off });
-            off_ms = try timeFrames(&demo, target, 24);
+            const off_ms = try timeFrames(&demo, target, 24);
             try demo.drawer.setPostConfig(.{ .quality = tier });
-        } else off_ms = full_ms;
-        std.debug.print(
-            "horde post {s}: {d} passes ({d} post), {d} draws max, world target {d}, {d} bloom mips, {d} allocation bytes; GPU-bound ms/frame: post off {d:.2}, target+composite {d:.2}, +bloom {d:.2}, full {d:.2} => target+composite {d:.2}, bloom {d:.2}, grade+vignette+flash {d:.2}\n",
-            .{
-                @tagName(tier),        stats.passes,       stats.post_passes, draws_max,
-                world,                 mips,               allocated,         off_ms,
-                neutral_ms,            bloom_ms,           full_ms,           neutral_ms - off_ms,
-                bloom_ms - neutral_ms, full_ms - bloom_ms,
-            },
-        );
+            std.debug.print(
+                "horde post {s}: {d} passes ({d} post), {d} draws max, world target {d}, {d} bloom mips, {d} allocation bytes; GPU-bound ms/frame: post off {d:.2}, target+composite {d:.2}, +bloom {d:.2}, full {d:.2} => target+composite {d:.2}, bloom {d:.2}, grade+vignette+flash {d:.2}\n",
+                .{
+                    @tagName(tier),        stats.passes,       stats.post_passes, draws_max,
+                    world,                 mips,               allocated,         off_ms,
+                    neutral_ms,            bloom_ms,           full_ms,           neutral_ms - off_ms,
+                    bloom_ms - neutral_ms, full_ms - bloom_ms,
+                },
+            );
+            // Every tier draws the world at the drawable's size.
+            if (world != 720) return error.PostTargetSize;
+        }
         if (allocated != 0) return error.FrameAllocated;
         if (stats.passes != want) return error.PostPassCount;
         if ((stats.post_passes != 0) != (tier != .off)) return error.PostPassCount;

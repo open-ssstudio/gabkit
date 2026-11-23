@@ -2256,7 +2256,8 @@ pub const Drawer = struct {
         const effects = config.resolve().effects;
         if (effects.grade and params.grade.strength > 0) if (params.grade.lut) |lut| {
             if (lut.owner) |owner| if (owner != drawer.device.handle) return error.WrongDevice;
-            if (postfx.lutSize(lut) == null) return error.BadLut;
+            // The live texture: a reloaded LUT may have another N than the game's copy of the value.
+            if (postfx.lutSize(drawer.textureInfo(lut)) == null) return error.BadLut;
             if (lut.handle == main.texture) return error.TextureFeedback;
         };
         _ = try drawer.finishPass(active.*, main, false);
@@ -2276,7 +2277,9 @@ pub const Drawer = struct {
         drawer.batch.postRun(drawer.solid.?, index);
     }
 
-    /// Creates or resizes the post targets for the prepared frame. Frame boundary only: callers hold the `Boundary`.
+    /// Creates or resizes the post targets for the prepared frame, and releases them when the tier is off. Frame boundary
+    /// only: callers hold the `Boundary`. One target set follows one output size (the last frame's): a game that renders
+    /// post frames to outputs of different sizes alternately recreates the set every frame (logged once).
     fn ensurePost(drawer: *Drawer, width: u32, height: u32) !void {
         if (drawer.headless) return;
         // A game that drops to the off tier gets its memory back at the next boundary.
@@ -3539,8 +3542,9 @@ pub const Drawer = struct {
         return stats;
     }
 
-    /// GPU memory of the textures this drawer owns: loaded images and sheets, plus the glyph atlas arrays. Textures
-    /// of other owners (render targets, Effekseer) are not counted.
+    /// GPU memory of the textures this drawer owns: loaded images and sheets, the glyph atlas arrays and the post
+    /// targets (the world target and the bloom levels). Textures of other owners (render targets, Effekseer) are not
+    /// counted.
     pub fn residentBytes(drawer: *const Drawer) u64 {
         var total = drawer.resident_bytes + drawer.post.bytes();
         for (drawer.arrays) |array| {
@@ -3689,7 +3693,7 @@ pub const Drawer = struct {
             return 0;
         };
         const solid = drawer.solid.?.handle;
-        const lut_size: u32 = if (d.params.grade.lut) |t| postfx.lutSize(t) orelse 0 else 0;
+        const lut_size: u32 = if (d.params.grade.lut) |t| postfx.lutSize(drawer.textureInfo(t)) orelse 0 else 0;
         const uniform = postfx.compositeUniform(d.params, drawer.post.config.resolve().effects, d.bloom, lut_size);
         const sampler = drawer.samplers[1];
         const bindings = [3]sdl.SDL_GPUTextureSamplerBinding{

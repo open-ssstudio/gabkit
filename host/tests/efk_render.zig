@@ -179,6 +179,41 @@ test "an effects layer sits between its neighbours in paint order" {
     try std.testing.expectEqual([3]u8{ 0, 0, 255 }, rig.at(80, 64));
 }
 
+test "an effects layer inside a post bracket draws into the world target, at any world scale" {
+    var rig: Rig = .{};
+    try rig.start();
+    defer rig.stop();
+    try rig.drawer.enablePost(.{ .quality = .low });
+    const effect = try rig.load(square_r, 4);
+    defer effect.release();
+    _ = rig.manager.play(effect, 64, 64, 0);
+    for (0..3) |_| rig.manager.update(1.0 / 60.0);
+    const ground = [_]gpu.World{solid(0, size, .{ .r = 100, .g = 100, .b = 100, .a = 255 })};
+    const fx: gpu.Layer = .{ .external = try rig.manager.externalLayer(0) };
+    // The effect's pipelines are made for the world target's format (RGBA8, whatever the swapchain is): warming with
+    // the default format covers it.
+    try rig.manager.warm(&.{effect}, .{});
+    const hud = [_]ui.draw.Command{.{ .solid = .{ .dst = .{ .x = 0, .y = 0, .w = 16, .h = 16 }, .tint = .{ .r = 0, .g = 0, .b = 255, .a = 255 } } }};
+    const layers = [_]gpu.Layer{ .post_world, .{ .world = &ground }, fx, .{ .post = .{} }, .{ .ui = .{ .commands = &hud } } };
+
+    // Full scale: the effect is where it was played, the neutral chain changes nothing, the UI drawn after is untouched.
+    try rig.render(&layers, background);
+    try std.testing.expectEqual([3]u8{ 255, 0, 0 }, rig.at(64, 64));
+    try std.testing.expectEqual([3]u8{ 100, 100, 100 }, rig.at(64, 120));
+    try std.testing.expectEqual([3]u8{ 0, 0, 255 }, rig.at(4, 4));
+    const full = rig.changed(.{ .r = 100, .g = 100, .b = 100, .a = 255 });
+    try std.testing.expect(full.count > 3000);
+
+    // Half scale: the same picture within a texel, so the layer's clip and coordinates follow the world target.
+    try rig.drawer.setPostConfig(.{ .quality = .low, .scale = 0.5 });
+    try rig.render(&layers, background);
+    try std.testing.expectEqual([3]u8{ 255, 0, 0 }, rig.at(64, 64));
+    try std.testing.expectEqual([3]u8{ 100, 100, 100 }, rig.at(64, 120));
+    try std.testing.expectEqual([3]u8{ 0, 0, 255 }, rig.at(4, 4));
+    const half = rig.changed(.{ .r = 100, .g = 100, .b = 100, .a = 255 });
+    try std.testing.expect(@abs(@as(i64, @intCast(half.count)) - @as(i64, @intCast(full.count))) < 600);
+}
+
 test "additive effects add to the background and opaque ones replace it" {
     var rig: Rig = .{};
     try rig.start();

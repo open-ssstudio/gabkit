@@ -13,7 +13,8 @@ pub const Texture = batch.Texture;
 /// Mip levels the bloom chain can have at most.
 pub const max_mips = 6;
 
-/// A quality tier: world target scale, bloom depth and which effects run. The table is in docs/host.md.
+/// A quality tier: bloom depth and which effects run (the world target is the drawable's size at every tier; `Config.scale`
+/// changes that). The table is in docs/host.md and is provisional until it is measured on a low-end device.
 pub const Quality = enum {
     /// No post at all: `post_world` and `post` are no-ops, no pass or target exists, output is unchanged.
     off,
@@ -44,8 +45,10 @@ pub const Config = struct {
     pub fn resolve(config: Config) Resolved {
         const tier: Resolved = switch (config.quality) {
             .off => .{ .scale = 1, .mips = 0, .effects = .{} },
-            .low => .{ .scale = 0.5, .mips = 0, .effects = .{ .grade = true, .vignette = true, .flash = true } },
-            .medium => .{ .scale = 0.75, .mips = 3, .effects = .{ .bloom = true, .grade = true, .vignette = true, .flash = true } },
+            // Every tier draws the world at the drawable's size: a smaller target makes sprite worlds visibly soft. A
+            // game that wants one sets `Config.scale`.
+            .low => .{ .scale = 1, .mips = 0, .effects = .{ .grade = true, .vignette = true, .flash = true } },
+            .medium => .{ .scale = 1, .mips = 3, .effects = .{ .bloom = true, .grade = true, .vignette = true, .flash = true } },
             .high => .{ .scale = 1, .mips = 5, .effects = .{ .bloom = true, .grade = true, .vignette = true, .flash = true } },
         };
         var out = tier;
@@ -61,9 +64,28 @@ pub const Config = struct {
     }
 };
 
-/// The tier a game gets without choosing one. SDL exposes no GPU memory or tier query, so this reads the device name:
-/// software rasterizers and known low-end mobile GPUs get `low`; desktop and Apple GPUs get `high`; anything else
-/// `medium`. A game can override it with `Drawer.setPostConfig`; nothing switches tiers by itself during a run.
+/// The first run of decimal digits at or after `from` in `text`, as a number; null if there is none.
+fn numberFrom(text: []const u8, from: usize) ?u32 {
+    var i = from;
+    while (i < text.len and !std.ascii.isDigit(text[i])) i += 1;
+    if (i == text.len) return null;
+    var value: u32 = 0;
+    while (i < text.len and std.ascii.isDigit(text[i])) : (i += 1) value = value *| 10 +| (text[i] - '0');
+    return value;
+}
+
+/// The tier a game gets without choosing one. SDL exposes no GPU memory or tier query, so this reads the device name
+/// and parses model numbers; **the mapping is provisional** until it is checked against measured devices:
+///
+/// - software rasterizers (llvmpipe, lavapipe, SwiftShader): `low`;
+/// - Mali: `Mali-Gnn` medium from G76 up (G76 to G79) and from G610 up (G610, G710, G715, G720, ...), `low` before
+///   that (G31, G51, G52, G57, G68, G71, G72, G510, the T and 400 series); Immortalis: `medium`;
+/// - Adreno: 7xx from 720 up and 8xx medium; 6xx, 5xx and the entry 7xx parts (700 to 719: 702, 710, ...) `low`;
+/// - PowerVR and VideoCore: `low`;
+/// - NVIDIA, Radeon, Apple and Intel Arc: `high`;
+/// - anything else, `medium`.
+///
+/// A game can override it with `Drawer.setPostConfig`; nothing switches tiers by itself during a run.
 pub fn pickQuality(gpu_name: []const u8) Quality {
     var buffer: [96]u8 = undefined;
     const n = @min(buffer.len, gpu_name.len);
@@ -74,14 +96,19 @@ pub fn pickQuality(gpu_name: []const u8) Quality {
         }
     }.f;
     if (has(name, "llvmpipe") or has(name, "lavapipe") or has(name, "swiftshader") or has(name, "software")) return .low;
-    if (has(name, "mali") or has(name, "powervr") or has(name, "videocore") or has(name, "immortalis")) {
-        // Immortalis and the newest Mali (G7xx and up) are the exceptions among Arm parts.
-        return if (has(name, "immortalis") or has(name, "g710") or has(name, "g715") or has(name, "g720") or has(name, "g925")) .medium else .low;
+    if (has(name, "immortalis")) return .medium;
+    if (std.mem.indexOf(u8, name, "mali")) |at| {
+        // "mali-g52 mc2": the model is the digits after "g"; the T and 400 series have no "g" and are old.
+        const after = name[at + "mali".len ..];
+        const g = std.mem.indexOf(u8, after, "g") orelse return .low;
+        const model = numberFrom(after, g) orelse return .low;
+        return if ((model >= 76 and model < 100) or model >= 610) .medium else .low;
     }
-    if (has(name, "adreno")) {
-        // Adreno 6xx and older are the low end; 7xx and up are mid-range or better.
-        return if (has(name, "adreno (tm) 7") or has(name, "adreno 7") or has(name, "adreno (tm) 8") or has(name, "adreno 8")) .medium else .low;
+    if (std.mem.indexOf(u8, name, "adreno")) |at| {
+        const model = numberFrom(name, at + "adreno".len) orelse return .medium;
+        return if (model >= 720) .medium else .low;
     }
+    if (has(name, "powervr") or has(name, "videocore")) return .low;
     if (has(name, "nvidia") or has(name, "geforce") or has(name, "radeon") or has(name, "apple") or has(name, "intel(r) arc")) return .high;
     return .medium;
 }
@@ -181,17 +208,19 @@ pub fn compositeUniform(params: Params, effects: Effects, bloom: bool, lut_size:
     };
 }
 
-/// The N of a strip LUT texture, or null when its size is not N * N by N with 2 <= N <= 64.
+/// The N of a strip LUT texture, or null when it is not a plain 2D texture of N * N by N with 2 <= N <= 64. Pass the
+/// live texture (`Drawer.textureInfo`): a reloaded LUT may have a different N from the game's copy.
 pub fn lutSize(texture: Texture) ?u32 {
     const n = texture.height;
-    if (n < 2 or n > 64 or texture.width != n * n) return null;
+    if (texture.layers != 0 or n < 2 or n > 64 or texture.width != n * n) return null;
     return n;
 }
 
-/// Size of bloom level `i` for a world target of `w` x `h`: half per level, at least 1.
+/// Size of bloom level `i` for a world target of `w` x `h`: half per level, rounded up, at least 1.
 pub fn mipSize(w: u32, h: u32, i: usize) [2]u32 {
     const shift: u5 = @intCast(i + 1);
-    return .{ @max(1, w >> shift), @max(1, h >> shift) };
+    const round: u32 = (@as(u32, 1) << shift) - 1;
+    return .{ @max(1, (w + round) >> shift), @max(1, (h + round) >> shift) };
 }
 
 /// The world target's size for a drawable of `out_w` x `out_h`.
@@ -225,6 +254,12 @@ pub const State = struct {
     height: u32 = 0,
     /// Targets created over the drawer's life (resizes and tier changes show here).
     created: u32 = 0,
+    /// `ensure` calls (one per post frame), the last one that created targets, how many in a row did, and whether the
+    /// recreation warning was logged. One target set follows one output size: alternating outputs recreate it every frame.
+    calls: u64 = 0,
+    last_made: u64 = 0,
+    streak: u32 = 0,
+    warned: bool = false,
 
     pub fn on(state: State) bool {
         return state.enabled and state.config.active();
@@ -247,6 +282,7 @@ pub const State = struct {
     /// Makes the targets match `config` for a drawable of `out_w` x `out_h`; does nothing when they already do.
     /// Creates textures: call it outside the compose window or inside a `Boundary`.
     pub fn ensure(state: *State, device: dev.Device, out_w: u32, out_h: u32) !void {
+        state.calls += 1;
         const size = physicalSize(state.config, out_w, out_h);
         const mips = mipCount(state.config, size[0], size[1]);
         if (state.world != null and state.width == size[0] and state.height == size[1] and state.mip_count == mips) {
@@ -254,7 +290,7 @@ pub const State = struct {
             state.out_h = out_h;
             return;
         }
-        var next: State = .{ .enabled = state.enabled, .config = state.config, .created = state.created };
+        var next: State = .{ .enabled = state.enabled, .config = state.config, .created = state.created, .calls = state.calls, .last_made = state.last_made, .streak = state.streak, .warned = state.warned };
         errdefer next.release(device);
         const usage = sdl.SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER;
         next.world = try device.image(size[0], size[1], 1, dev.rgba, usage, false);
@@ -269,6 +305,12 @@ pub const State = struct {
         next.height = size[1];
         next.out_w = out_w;
         next.out_h = out_h;
+        next.streak = if (state.last_made != 0 and state.last_made + 1 == state.calls) state.streak + 1 else 1;
+        next.last_made = state.calls;
+        if (next.streak == 3 and !next.warned) {
+            next.warned = true;
+            sdl.SDL_Log("GabKit post targets were recreated on 3 frames in a row: post follows one output size, so alternating between outputs of different sizes recreates them every frame");
+        }
         state.release(device);
         state.* = next;
     }
@@ -287,9 +329,14 @@ pub const State = struct {
 
 test "tier resolution" {
     const low = (Config{ .quality = .low }).resolve();
-    try std.testing.expectEqual(@as(f32, 0.5), low.scale);
-    try std.testing.expect(!low.effects.bloom and low.effects.grade);
+    try std.testing.expectEqual(@as(f32, 1), low.scale);
+    try std.testing.expect(!low.effects.bloom and low.effects.grade and low.effects.vignette and low.effects.flash);
+    try std.testing.expectEqual(@as(u8, 0), low.mips);
+    const medium = (Config{ .quality = .medium }).resolve();
+    try std.testing.expectEqual(@as(f32, 1), medium.scale);
+    try std.testing.expectEqual(@as(u8, 3), medium.mips);
     const high = (Config{ .quality = .high }).resolve();
+    try std.testing.expectEqual(@as(f32, 1), high.scale);
     try std.testing.expectEqual(@as(u8, 5), high.mips);
     const custom = (Config{ .quality = .high, .scale = 0.1, .bloom_mips = 0 }).resolve();
     try std.testing.expectEqual(@as(f32, 0.25), custom.scale);
@@ -298,11 +345,74 @@ test "tier resolution" {
     try std.testing.expectEqual(@as(u8, 2), mipCount(.{ .quality = .high, .bloom_mips = 5 }, 4, 4));
 }
 
+test "bloom levels halve rounding up" {
+    try std.testing.expectEqual([2]u32{ 540, 1200 }, mipSize(1080, 2400, 0));
+    try std.testing.expectEqual([2]u32{ 68, 150 }, mipSize(1080, 2400, 3));
+    try std.testing.expectEqual([2]u32{ 34, 75 }, mipSize(1080, 2400, 4));
+    try std.testing.expectEqual([2]u32{ 3, 2 }, mipSize(5, 3, 0));
+    try std.testing.expectEqual([2]u32{ 2, 1 }, mipSize(5, 3, 1));
+    try std.testing.expectEqual([2]u32{ 1, 1 }, mipSize(1, 1, 4));
+}
+
+test "strip LUTs are plain 2D textures of N * N by N" {
+    var lut: Texture = undefined;
+    lut.layers = 0;
+    lut.width = 256;
+    lut.height = 16;
+    try std.testing.expectEqual(@as(?u32, 16), lutSize(lut));
+    lut.width = 1024;
+    lut.height = 32;
+    try std.testing.expectEqual(@as(?u32, 32), lutSize(lut));
+    lut.layers = 4;
+    try std.testing.expectEqual(@as(?u32, null), lutSize(lut));
+    lut.layers = 0;
+    lut.width = 250;
+    try std.testing.expectEqual(@as(?u32, null), lutSize(lut));
+    lut.width = 1;
+    lut.height = 1;
+    try std.testing.expectEqual(@as(?u32, null), lutSize(lut));
+}
+
 test "default tier by device name" {
-    try std.testing.expectEqual(Quality.low, pickQuality("llvmpipe (LLVM 19.1.7, 256 bits)"));
-    try std.testing.expectEqual(Quality.low, pickQuality("Mali-G52 MC2"));
-    try std.testing.expectEqual(Quality.medium, pickQuality("Mali-G715"));
-    try std.testing.expectEqual(Quality.low, pickQuality("Adreno (TM) 619"));
-    try std.testing.expectEqual(Quality.high, pickQuality("NVIDIA GeForce RTX 3060"));
-    try std.testing.expectEqual(Quality.medium, pickQuality("Mystery GPU"));
+    const cases = [_]struct { []const u8, Quality }{
+        .{ "llvmpipe (LLVM 19.1.7, 256 bits)", .low },
+        .{ "SwiftShader Device (Subzero)", .low },
+        .{ "Mali-G31", .low },
+        .{ "Mali-G52 MC2", .low },
+        .{ "Mali-G57 MC2", .low },
+        .{ "Mali-G68 MP5", .low },
+        .{ "Mali-G72 MP3", .low },
+        .{ "Mali-G510 MC2", .low },
+        .{ "Mali-T880 MP4", .low },
+        .{ "Mali-G76 MC4", .medium },
+        .{ "Mali-G77 MC9", .medium },
+        .{ "Mali-G78 MP14", .medium },
+        .{ "Mali-G610 MC6", .medium },
+        .{ "Mali-G710 MC10", .medium },
+        .{ "Mali-G715", .medium },
+        .{ "Immortalis-G720 MC12", .medium },
+        .{ "Adreno (TM) 619", .low },
+        .{ "Adreno (TM) 650", .low },
+        .{ "Adreno (TM) 660", .low },
+        .{ "Adreno (TM) 702", .low },
+        .{ "Adreno (TM) 710", .low },
+        .{ "Adreno (TM) 720", .medium },
+        .{ "Adreno (TM) 740", .medium },
+        .{ "Adreno (TM) 830", .medium },
+        .{ "Adreno 750", .medium },
+        .{ "PowerVR Rogue GE8320", .low },
+        .{ "Broadcom V3D 7.1 (VideoCore VII)", .low },
+        .{ "NVIDIA GeForce RTX 3060", .high },
+        .{ "AMD Radeon RX 6600 (RADV NAVI23)", .high },
+        .{ "Apple M2", .high },
+        .{ "Intel(R) Arc(tm) A380 Graphics (DG2)", .high },
+        .{ "Mystery GPU", .medium },
+        .{ "", .medium },
+    };
+    for (cases) |case| {
+        std.testing.expectEqual(case[1], pickQuality(case[0])) catch |err| {
+            std.debug.print("pickQuality(\"{s}\")\n", .{case[0]});
+            return err;
+        };
+    }
 }

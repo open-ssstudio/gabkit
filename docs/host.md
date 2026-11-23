@@ -1392,7 +1392,7 @@ const layers = [_]gpu.Layer{
 | `Drawer.enablePost(PostConfig) !void` | Builds the post pipelines (the composite for every swapchain format, the bloom passes for RGBA8) and sets the tier. Boot-time: it returns `error.PostEnabledWhileComposing` inside the compose window. Repeating it only sets the tier |
 | `Drawer.setPostConfig(PostConfig) !void` | Changes tier or overrides. Safe at any time (it touches no GPU object); the targets follow at the next frame boundary. `error.PostNotEnabled` before `enablePost` |
 | `Drawer.postConfig()`, `Drawer.defaultPostQuality()` | The current config; the host's default pick for this GPU (below). `enablePost` itself defaults to `.medium`: **the game applies the default pick**, nothing applies it for you |
-| `PostConfig{ quality, scale, bloom_mips, effects }` | A tier plus optional overrides: `scale` (0.25 to 1, the world target as a fraction of the drawable), `bloom_mips` (0 to 6; 0 turns bloom off), `effects` (`bloom grade vignette flash`) |
+| `PostConfig{ quality, scale, bloom_mips, effects }` | A tier plus optional overrides: `scale` (0.25 to 1, the world target as a fraction of the drawable; every tier is 1), `bloom_mips` (0 to 6; 0 turns bloom off), `effects` (`bloom grade vignette flash`) |
 | `Layer.post_world`, `Layer.post: PostParams` | Bracket the world layers. They must pair, are not nested, and only the main pass may contain them (`error.PostUnpaired`, `PostNested`, `PostNotOnMain`, `PostLayerOrder`: no `.offscreen` or `.main` layer inside). Several groups per frame share the targets, but each composite is opaque and full-screen: it covers everything drawn before it, UI between the groups included |
 | `PostParams{ bloom, grade, vignette, flash }` | Plain data, filled per frame; allocation free. Every effect is neutral at its defaults, so `.{}` is a plain copy |
 | `HeadlessDrawer.enablePost/setPostConfig` | The CPU half only: the same validation, pass count and digest, no GPU |
@@ -1402,7 +1402,7 @@ Effect parameters (all values 0 to 1 unless noted):
 | Effect | Parameters | Notes |
 |---|---|---|
 | bloom | `threshold` 0.8, `knee` 0.3, `intensity` 0 (off), `scatter` 0.7 | A soft-threshold prefilter on the brightest channel, then a dual-filter chain: a 5-tap bilinear down pass to each mip (the first one with the prefilter), an 8-tap tent up pass with an additive blend. Intensity 0 skips every bloom pass |
-| grade | `lut`, `strength` | A strip LUT, N x N wide and N high (256 x 16 or 1024 x 32; N from 2 to 64; `error.BadLut` otherwise): slice = blue, row = green, column in the slice = red, blends the two nearest blue slices. Load it as any texture (`loadRgba` or `loadImage`): `.reloadable = true` makes a hot reload of the LUT file just work. Strength 0 or no LUT skips it |
+| grade | `lut`, `strength` | A strip LUT, a plain 2D texture N x N wide and N high (256 x 16 or 1024 x 32; N from 2 to 64; `error.BadLut` otherwise, also for an array texture; N is read from the live texture, so a reloaded LUT may have another N): slice = blue, row = green, column in the slice = red, blends the two nearest blue slices. Load it as any texture (`loadRgba` or `loadImage`): `.reloadable = true` makes a hot reload of the LUT file just work. Strength 0 or no LUT skips it |
 | vignette | `intensity`, `radius` 0.55, `softness` 0.45, `color` | Darkens (or tints) towards the edges: `smoothstep(radius, radius + softness, d) * intensity` with `d` = distance from the centre, 1 at the corners |
 | flash | `color`, `amount` | `mix(colour, flash.color, amount)` over the whole world, for hits and kills |
 
@@ -1412,26 +1412,34 @@ screen with alpha 1 as a vertex-less fullscreen triangle inside the main pass. T
 same pass, so the UI costs no extra pass or target. Pipelines are built at `enablePost` (and when a new swapchain format
 appears), never mid-frame.
 
-**Quality tiers.** A tier fixes the world target scale, the bloom depth and the effects that run; `PostConfig` overrides
-any of them. The mip count is also capped at log2 of the smaller world-target side.
+**Quality tiers (provisional until measured on a low-end device).** A tier fixes the bloom depth and the effects that
+run; the world target is the drawable's size at **every** tier (a smaller target makes sprite worlds visibly soft, so
+`PostConfig.scale` is an explicit game choice, 0.25 to 1). `PostConfig` overrides any of the three. The mip count is also
+capped at log2 of the smaller world-target side; level `i` is the previous level halved and rounded up.
 
-| Tier | World target | Bloom mips | Effects | Passes per frame | `post_passes` |
-|---|---|---|---|---|---|
-| `off` | none (the world draws to the screen as before) | 0 | none | 1 | 0 |
-| `low` | 0.5 x drawable | 0 | grade, vignette, flash | 2 (world, main) | 1 |
-| `medium` | 0.75 x drawable | 3 | bloom and the three above | 7 (world, 3 down, 2 up, main) | 6 |
-| `high` | 1.0 x drawable | 5 | all | 11 (world, 5 down, 4 up, main) | 10 |
+| Tier | World target | Bloom mips | Effects | Passes per frame | `post_passes` | Resident targets at 1080 x 2400 |
+|---|---|---|---|---|---|---|
+| `off` | none (the world draws to the screen as before) | 0 | none | 1 | 0 | 0 |
+| `low` | 1.0 x drawable | 0 | grade, vignette, flash | 2 (world, main) | 1 | 9.9 MiB (10.37 MB) |
+| `medium` | 1.0 x drawable | 3 | bloom and the three above | 7 (world, 3 down, 2 up, main) | 6 | 13.1 MiB (13.77 MB) |
+| `high` | 1.0 x drawable | 5 | all | 11 (world, 5 down, 4 up, main) | 10 | 13.2 MiB (13.82 MB) |
 
-Bloom intensity 0 drops the bloom passes (`medium` and `high` then have 2 passes). The counts are tested.
+The memory is the RGBA8 world target (10.37 MB) plus the bloom levels (540 x 1200, 270 x 600, 135 x 300, 68 x 150,
+34 x 75: 3.40 MB for three, 3.45 MB for five), all counted in `Drawer.residentBytes` and released when the tier goes
+to `off`. Bloom intensity 0 drops the bloom passes (`medium` and `high` then have 2 passes) but keeps the textures.
+The counts are tested.
 
-**Default pick and override.** `Drawer.defaultPostQuality()` reads the GPU name (SDL has no memory or tier query):
-software rasterizers (llvmpipe, lavapipe, SwiftShader) and Mali, PowerVR, VideoCore and Adreno 6xx and older give `low`;
-Immortalis, Mali G710/G715/G720/G925 and Adreno 7xx/8xx give `medium`; NVIDIA, Radeon, Apple and Intel Arc give `high`;
-anything unknown gives `medium`. The game calls it once at boot and may override it from its own settings. **Tiers never
-switch automatically during a run**: a mid-run switch is the game's `setPostConfig`, and it only costs the target
-recreation at the next frame boundary.
+**Default pick and override (provisional).** `Drawer.defaultPostQuality()` reads the GPU name (SDL has no memory or
+tier query) and parses model numbers: software rasterizers (llvmpipe, lavapipe, SwiftShader) give `low`; **Mali**
+`Mali-Gnn` gives `medium` from G76 up (G76 to G79) and from G610 up (G610, G710, G715, G720, ...), `low` before that
+(G31, G51, G52, G57, G68, G71, G72, G510, the T series), and Immortalis gives `medium`; **Adreno** 720 and up (7xx
+above 719, 8xx) gives `medium`, 6xx and older and the entry 7xx parts (700 to 719: 702, 710, ...) give `low`; PowerVR
+and VideoCore give `low`; NVIDIA, Radeon, Apple and Intel Arc give `high`; anything unknown gives `medium`. The parser
+is unit-tested on representative device strings (`post.zig`). The game calls it once at boot and may override it from
+its own settings. **Tiers never switch automatically during a run**: a mid-run switch is the game's `setPostConfig`,
+and it only costs the target recreation at the next frame boundary (a change of scale or mip count recreates them).
 
-**Targets and the frame boundary.** The target size is `drawable x scale` (rounded, at least 1); the logical
+**Targets and the frame boundary.** The target size is `drawable x scale` (rounded, at least 1; the tiers' scale is 1); the logical
 coordinate space and every layer's coordinates are unchanged, and scissors are scaled outwards so a clip never shrinks.
 The world target and the bloom mips are created, resized or released only **outside the compose window** (the R1 guard
 counts 0 violations): in `render`/`present` before the command buffer opens, in `warm`, and for the first post frame
@@ -1439,7 +1447,15 @@ and a changed swapchain format or resize. Call `warm` with a post frame to creat
 (`assumed`: RGBA16F would need an `SDL_GPUTextureSupportsFormat` check and doubles the bandwidth; bloom therefore clips
 at 1.0 and quantizes to 8 bits per level). They count in `Drawer.residentBytes`. R2 sprite materials, particle layers and
 Effekseer layers draw into the world target like any world layer; the world target is internal (a game cannot sample it;
-`Layer.offscreen` is still the general off-screen target).
+`Layer.offscreen` is still the general off-screen target). **Post follows one output size**: there is one target set,
+sized to the last output rendered, so a game that renders post frames to two outputs of different sizes alternately
+recreates it every frame (the drawer logs this once, after three consecutive recreations).
+
+**Effekseer in a bracket.** The world target is `R8G8B8A8` whatever the swapchain format, and the effects layer draws
+with pipelines keyed by the target format. A game that uses post warms its effects for `R8G8B8A8` (the default of
+`Manager.warm`) and, only if an effects layer also draws after `.post` on a BGRA swapchain, for the swapchain format
+too (`.format`); otherwise the first post frame creates the pipelines mid-frame. An effects layer in a bracket is
+covered by `host/tests/efk_render.zig` (full and half scale, built with `-Deffekseer=true`).
 
 **Colour space.** The same as the swapchain today: UNORM, non-sRGB, display-encoded values blended as they are. Every
 post operation (threshold, blur, add, LUT lookup, vignette, flash) works on those encoded values; a grade LUT is authored
@@ -1450,28 +1466,28 @@ overlays, the profiler overlay) draw on the screen at full resolution and are ne
 that draws its UI first for the drawer's cached-geometry prefix (the combat-bench siege HUD) loses that cache in a post
 frame, because the HUD must come after `.post`; the bench's `siege_post` row includes that cost.
 
-**Per-frame cost and the Redmi budget.** Post replaces the screen write of the world with: one world-target write, then the
-passes below. The bloom levels are small (a level is a quarter of the previous one); the composite and the world pass are
-the full-resolution cost. With `W x H` the target in pixels (a typical 1080 x 2400 phone: 2.6 Mpx drawable):
+**Per-frame cost and the Redmi budget.** Post replaces the screen write of the world with one world-target write, then
+the passes below. The bloom levels are small (a level is a quarter of the previous one); the world pass and the
+composite are the full-resolution cost, and **the tiers do not shrink the world pass**, so even `low` adds a full-screen
+write and a full-screen composite read to the frame. With a typical 1080 x 2400 phone (2.6 Mpx drawable):
 
-| Pass | Pixels | Taps | Expected cost on a Mali-class GPU (an estimate, not measured on the Redmi) |
+| Pass | Pixels | Taps | Expectation on a Mali-class GPU (an estimate, not measured on the Redmi) |
 |---|---|---|---|
-| world pass | scale^2 x drawable | as today | the world cost times scale^2: `low` is about a quarter of the world fill cost |
-| bloom down 0 (prefilter) | scale^2 / 4 x drawable | 5 | the heaviest bloom pass, a few percent of a full-screen fill |
-| bloom down 1..n-1 | halves each level | 5 | negligible beyond level 1 (but each pass has a fixed tile load/store cost on a tile-based GPU) |
+| world pass | scale^2 x drawable | as today | the world cost as today, plus a tile store to a texture instead of to the swapchain |
+| bloom down 0 (prefilter) | scale^2 / 4 x drawable | 5 | the heaviest bloom pass |
+| bloom down 1..n-1 | halves each level | 5 | small beyond level 1, but each pass has a fixed tile load/store cost on a tile-based GPU |
 | bloom up i | the level's size | 8 + additive blend | read-modify-write: about twice a down pass at the same size |
-| composite | full drawable | 1 world + 1 bloom + 2 LUT = 4 | one full-screen pass with 4 fetches, mediump maths: expect it near the cost of a full-screen blended quad, doubled for the LUT; the vignette and flash add ALU only |
+| composite | full drawable | 1 world + 1 bloom + 2 LUT = 4 | one full-screen pass with 4 fetches and mediump maths; the vignette and flash add ALU only |
 
-The shaders keep to mediump-friendly maths (`#version 310 es`, `mediump` colour, `highp` for coordinates and the LUT lookup). Each extra
-pass also costs a tile flush on a tile-based GPU, which is why `low` has none for bloom and why the tiers cut mips before
-they cut anything else. **Redmi frame budget (to be confirmed on the device; the owner runs it):** keep the whole post
-chain under 2 ms at `low` and under 4 ms at `medium` of a 16.6 ms frame, and fall back to `low` or `off` if the measured
-GPU time of the post passes (differential, below) exceeds that. Measured here, GPU-bound frame time of horde (400 enemies,
-720 x 1440): on the RTX 3060 the target plus composite is under 0.02 ms at every tier, bloom adds 0.05 ms (`medium`) and
-0.10 ms (`high`), and grade, vignette and flash add 0.01 ms or less. On lavapipe (a CPU rasterizer, noisy, no meaning for a
-phone) the bloom chain costs 6 to 7 ms at `medium` and `high` and the composite under 1 ms. SDL has no GPU timestamp query,
-so a pass is priced **differentially**: draw the same frozen frame with the pass on and off under
-`gk-ctl profile gpu-sync-on`, which is what `horde --check --post` does.
+The shaders keep to mediump-friendly maths (`#version 310 es`, `mediump` colour, `highp` for coordinates and the LUT
+lookup). Each extra pass also costs a tile flush on a tile-based GPU, which is why the tiers cut bloom levels first.
+**The Redmi frame budget is to measure**: there is no number here yet, and the tier table and the default pick above
+stay provisional until the owner's device run prices each pass (differentially, below) on a low-end Mali. Measured on
+this machine, GPU-bound frame time of horde (400 enemies, 720 x 1440): on the RTX 3060 the target plus composite is
+under 0.02 ms at every tier, bloom adds 0.05 ms (`medium`) and 0.10 ms (`high`), and grade, vignette and flash add 0.01
+ms or less. On lavapipe (a CPU rasterizer, noisy, no meaning for a phone) the bloom chain costs 6 to 7 ms at `medium`
+and `high`. SDL has no GPU timestamp query, so a pass is priced **differentially**: draw the same frozen frame with the
+pass on and off under `gk-ctl profile gpu-sync-on`, which is what `horde --check --post` does.
 
 **Profiler.** `FrameStats.post_passes` (`Stats.post_passes`, the `post_passes` field of `gk-ctl profile`, budget metric
 `post_passes`) counts the bloom and composite passes, so `gk-ctl expect post_passes '<=' 6` pins a tier's cost. The
@@ -1485,16 +1501,20 @@ above, the differential GPU times and draws). `host/tests/post.zig` compares the
 inverted and channel-rotated LUTs, strength) and a CPU model of the whole bloom chain against the GPU pixels, and tests
 the UI-after-post rule, the scaled target, target creation and resize at the boundary (including the first post frame),
 the tier pass counts, post-off identity, the LUT hot reload and zero allocation. The combat-bench `siege_post` golden is
-the siege replay at `medium` (`Rig.usePost`); its baseline field is optional like `siege_materials`.
+the siege replay at `medium` (`Rig.usePost`); its baseline field is optional like `siege_materials`. The HUD of a post
+frame is drawn after the composite, so it cannot be the cached head-UI prefix and re-uploads its geometry every frame
+(about 41 KB per frame in the siege): moving the prefix after the composite is a follow-up, not done.
 
 **How R4 (2D lighting) plugs in.** R4's lights draw as layers into the world target after the world layers and before
-`.post` (a low-resolution light target multiplied onto the world is one more target of the same kind: it uses the state's
-`ensure` at its own scale, created outside the compose window like the world target, and a multiply composite run before
-the chain). Nothing of that is built here: the world target is the integration point, and a light layer needs no change
-to the post API.
+`.post`, so they need no change to the post API. The light **target** is another matter and is not built here:
+`State.ensure` is specific to the world target and its bloom levels, so R4 needs its own target struct (a low-resolution
+RGBA8 texture, created and resized at the frame boundary like these), a new `Pass` variant that draws the light layers
+into it, and either a fourth sampler on the composite (the light multiplied onto the world before bloom) or a
+multiply run that loads the world target as its attachment before the chain.
 
 **Not done.** RGBA16F targets and HDR; a depth-of-field or distortion pass; automatic tier switching; MSL outputs are
-generated and **unverified on Metal**; no Mali device measurement (the budget above is a target).
+generated and **unverified on Metal**; no Mali device measurement (the tiers, the default pick and the budget are
+provisional); the head-UI prefix after the composite.
 
 ## Frame profiler
 

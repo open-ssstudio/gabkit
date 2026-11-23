@@ -530,7 +530,7 @@ test "UI drawn after post is crisp and unaffected" {
     var drawer = try gpu.Drawer.init(a, device, .{ .max_quads = 128 });
     defer drawer.deinit();
     // Half scale: the world is soft, the UI must still land on exact pixels.
-    try drawer.enablePost(.{ .quality = .low });
+    try drawer.enablePost(.{ .quality = .low, .scale = 0.5 });
     var target = try gpu.Offscreen.init(device, size, size);
     defer target.deinit();
     try drawer.warm(.{ .target = target });
@@ -562,7 +562,7 @@ test "scaled world target: layers draw in drawable pixels, and clips scale with 
     const size = 64;
     var drawer = try gpu.Drawer.init(a, device, .{ .max_quads = 16 });
     defer drawer.deinit();
-    try drawer.enablePost(.{ .quality = .low });
+    try drawer.enablePost(.{ .quality = .low, .scale = 0.5 });
     var target = try gpu.Offscreen.init(device, size, size);
     defer target.deinit();
     try drawer.warm(.{ .target = target });
@@ -597,8 +597,8 @@ test "tiers: pass counts and target sizes are as documented" {
     const Row = struct { quality: gpu.PostQuality, passes: usize, post_passes: usize, world: u32, mips: u8 };
     const rows = [_]Row{
         .{ .quality = .off, .passes = 1, .post_passes = 0, .world = 0, .mips = 0 },
-        .{ .quality = .low, .passes = 2, .post_passes = 1, .world = 32, .mips = 0 },
-        .{ .quality = .medium, .passes = 7, .post_passes = 6, .world = 48, .mips = 3 },
+        .{ .quality = .low, .passes = 2, .post_passes = 1, .world = 64, .mips = 0 },
+        .{ .quality = .medium, .passes = 7, .post_passes = 6, .world = 64, .mips = 3 },
         .{ .quality = .high, .passes = 11, .post_passes = 10, .world = 64, .mips = 5 },
     };
     var drawer = try gpu.Drawer.init(a, device, .{ .max_quads = 16 });
@@ -620,7 +620,7 @@ test "tiers: pass counts and target sizes are as documented" {
             try std.testing.expectEqual(row.world, drawer.post.height);
             for (0..row.mips) |i| {
                 const s = post.mipSize(row.world, row.world, i);
-                try std.testing.expectEqual(s[0], @as(u32, @intCast(@divExact(row.world, @as(u32, 1) << @intCast(i + 1)))));
+                try std.testing.expectEqual(row.world >> @intCast(i + 1), s[0]);
             }
         }
         // The headless path counts the same passes and draws.
@@ -709,7 +709,7 @@ test "targets are created and resized only at the frame boundary, including on t
     // A tier change inside the compose window only records the config; the targets follow at the next boundary.
     before = counters.*;
     gpu.Guard.compose_open = true;
-    try drawer.setPostConfig(.{ .quality = .low });
+    try drawer.setPostConfig(.{ .quality = .low, .scale = 0.5 });
     gpu.Guard.compose_open = false;
     try std.testing.expectEqual(@as(u64, 0), counters.textures_created - before.textures_created);
     _ = try composed(&drawer, wide, .{ .layers = layers });
@@ -722,6 +722,33 @@ test "targets are created and resized only at the frame boundary, including on t
     gpu.Guard.compose_open = true;
     defer gpu.Guard.compose_open = false;
     try std.testing.expectError(error.PostEnabledWhileComposing, late.enablePost(.{}));
+}
+
+test "alternating output sizes recreate the targets every frame and say so once" {
+    var device = try gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    const a = std.testing.allocator;
+    var drawer = try gpu.Drawer.init(a, device, .{ .max_quads = 16 });
+    defer drawer.deinit();
+    try drawer.enablePost(.{ .quality = .low });
+    var small = try gpu.Offscreen.init(device, 32, 32);
+    defer small.deinit();
+    var wide = try gpu.Offscreen.init(device, 48, 40);
+    defer wide.deinit();
+    const scene = [_]gpu.World{solid(0, 0, 32, 32, rgb(10, 20, 30))};
+    var storage: [3]gpu.Layer = undefined;
+    const layers = withPost(&.{}, .{}, &scene, &.{}, &storage);
+    for (0..2) |_| {
+        _ = try composed(&drawer, small, .{ .layers = layers });
+        _ = try composed(&drawer, wide, .{ .layers = layers });
+    }
+    try std.testing.expect(drawer.post.warned);
+    try std.testing.expectEqual(@as(u32, 4), drawer.post.streak);
+    // One size, frame after frame: nothing more is created.
+    _ = try composed(&drawer, wide, .{ .layers = layers });
+    _ = try composed(&drawer, wide, .{ .layers = layers });
+    try std.testing.expectEqual(@as(u32, 4), drawer.post.created);
 }
 
 test "post layers must pair, in every tier" {
@@ -754,17 +781,19 @@ test "the LUT reloads in place" {
     var pixels: [size * size * 4]u8 = undefined;
     const first = try lutStrip(a, 16, identity);
     defer a.free(first);
-    const second = try lutStrip(a, 16, invert);
+    // The reloaded LUT is a 1024 x 32 strip: its N differs from the game's copy of the texture value.
+    const second = try lutStrip(a, 32, invert);
     defer a.free(second);
     const lut = try drawer.loadRgbaWithOptions(first, 256, 16, 1024, .{ .reloadable = true });
     const params: gpu.PostParams = .{ .grade = .{ .lut = lut, .strength = 1 } };
     _ = try renderPost(&drawer, &target, &scene, params, &pixels);
     try expectNear("before reload", pixels[0..4], &.{ 50, 100, 200, 255 }, 2);
-    const next = try drawer.loadRgbaWithOptions(second, 256, 16, 1024, .{ .reloadable = true });
+    const next = try drawer.loadRgbaWithOptions(second, 1024, 32, 4096, .{ .reloadable = true });
     drawer.adoptReload(lut, next);
     _ = try renderPost(&drawer, &target, &scene, params, &pixels);
     _ = try renderPost(&drawer, &target, &scene, params, &pixels);
     try expectNear("after reload", pixels[0..4], &.{ 205, 155, 55, 255 }, 3);
+    try std.testing.expectEqual(@as(u32, 32), drawer.textureInfo(lut).height);
     drawer.releaseTexture(lut);
 }
 

@@ -99,7 +99,7 @@ pub const siege_materials = struct {
 /// and the ceilings differ. Added with R3; `relay`, `siege` and `siege_materials` above are unchanged.
 pub const siege_post = struct {
     pub const state_hash = siege.state_hash;
-    pub const draw_hash: u64 = 0xb8772108f854ea77;
+    pub const draw_hash: u64 = 0x776f7db9f46c2466;
     pub const max_vertices: usize = 8700;
     pub const max_draws: usize = 110;
 };
