@@ -170,9 +170,10 @@ pub const StoreResult = struct {
     error_kind: StoreErrorKind = .unknown,
     /// The store's own code, for logs and bug reports.
     error_code: i32 = 0,
-    /// Restore and unfinished results only: the store already shows the transaction as acknowledged or finished
-    /// (Play `isAcknowledged`), so the coordinator does not finish it again. Left false, a restored non-consumable is
-    /// acknowledged: Play refunds an unacknowledged purchase after 3 days, and a repeated finish is harmless.
+    /// Restore, unfinished and update results: the store already shows the transaction as acknowledged (Play
+    /// `isAcknowledged`), so the coordinator does not acknowledge it again. A consumable is still consumed. Left false, a
+    /// restored or unfinished non-consumable is acknowledged: Play refunds an unacknowledged purchase after 3 days, and a
+    /// repeated finish is harmless.
     acknowledged: bool = false,
 };
 

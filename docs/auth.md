@@ -24,7 +24,8 @@ email flows are not built; the AccountCenter UI is the game's.
 ```zig
 const auth = gabkit.auth;
 const Sess = auth.Session(.{});                      // capacities are comptime
-var s = Sess.init(.{
+var s: *Sess = try gpa.create(Sess);                 // ~39 KiB: heap or a global, never the stack
+s.initInPlace(.{
     .platform = .android, .app_version = "1.4.2",
     .authorize_url = "https://api.example.com/v1/auth/oauth/authorize",
     .client_id = "game-android", .redirect_uri = "com.example.game:/oauth",
@@ -43,16 +44,19 @@ while (try s.nextRequest(&buf, now)) |req|           // network layer
     net.send(req.id, req.route, req.body.bytes(), req.headerSlice());   // header.value() reads a Hidden; then s.onResponse(req.id, status, resp, now)
 while (s.nextEvent()) |ev| ...;
 // the game's own requests:
-switch (try s.authHeader(&hdr, now)) { .ready => |h| attach(h), .wait => hold(), .unauthenticated => signInScreen() }
-// the server answered one of those with 401 although the header was ready: s.onUnauthorized(now) (once per 401)
+switch (try s.authHeader(&hdr, now)) { .ready => |h| attach(h.bytes()), .wait => hold(), .unauthenticated => signInScreen() }
+// keep h.generation with the request; if the server answers it with 401 although the header was ready: s.onUnauthorized(h.generation, now)
 ```
 
 **The clock.** Every `now` is the caller's monotonic milliseconds, and it **must keep counting while the device is
 suspended or the app is backgrounded**: `CLOCK_BOOTTIME` (`clock_gettime`), `SystemClock.elapsedRealtime()` on Android,
 `mach_continuous_time()` on iOS. `CLOCK_MONOTONIC`, `System.nanoTime()` and `mach_absolute_time()` stop in sleep, so a token
-that expired while the phone slept would still look fresh on wake. As a second guard, call `onUnauthorized(now)` on any
-401 from the game's own requests: it marks the access token unusable (`authHeader` answers `wait`) and queues the
-single-flight refresh, so a wrong clock costs one round trip, not a broken session. It is ignored when signed out.
+that expired while the phone slept would still look fresh on wake. As a second guard, call `onUnauthorized(generation, now)` on any
+401 from the game's own requests, with the `generation` of the `Ready` header that request carried: it marks the access
+token unusable (`authHeader` answers `wait`) and queues the single-flight refresh, so a wrong clock costs one round trip,
+not a broken session. A 401 for a token a refresh has already replaced (the request was in flight meanwhile) is ignored by
+the generation, so late 401s never throw a fresh token away. It is ignored when signed out. `Ready` holds the header as a
+`Hidden` slice: `bytes()` reads it, `{any}` prints no bytes.
 
 `view()` is the source of truth (`SessionView`: state, account id, guest, linked providers, expiry, `can_resume_guest`,
 `browser_flow_active`, `store_account_token`); events are conveniences and can be dropped if the queue is full (`stats.dropped_events`).
@@ -87,6 +91,9 @@ single-flight refresh, so a wrong clock costs one round trip, not a broken sessi
   becomes `expired`, `session_expired` fires, requests that carried the old bearer (link challenge, link, deletion) and the
   link nonce are dropped (their ops fail `unauthorized`), and the credential is cleared, except a guest's secret, which is
   kept so `resumeGuest` can sign back in to the same account. Never serve a 401 for anything but an unusable token.
+- **A browser link ends with its session.** `expire()` and an account change also drop a pending browser link (its
+  `open_browser` URL, state, verifier and nonce): a redirect that arrives after another account signed in fails
+  `flow_expired` and sends nothing.
 - **Rotation and reuse detection.** Refresh tokens rotate, so a response lost in transit (the app dies between the
   server rotating and the device saving) leaves the device holding a token the server already retired, which reuse
   detection then reads as theft. The server **must keep a short grace window** (a minute or two) in which the
@@ -256,8 +263,11 @@ Dropped from GabCore (no password or email flows): `EmailAlreadyTaken`, `Usernam
 5a. **Store account token.** Generate an opaque random `store_account_token` per account (a UUID: App Store
    `appAccountToken` must be one), return it in every session response (it may be omitted from a refresh, the client keeps
    it) and use it to find the owner of a store receipt ([store.md](store.md)). It must not be PII or the account id: on
-   Play it travels to Google as `obfuscatedAccountId` (at most 64 characters). The client rejects a malformed value
-   (`bad_response`).
+   Play it travels to Google as `obfuscatedAccountId` (at most 64 characters). A malformed value never fails the session
+   (a failed refresh response would discard the rotated token pair, and retrying the retired one trips reuse detection):
+   the client applies the rest, keeps any token it already had, counts `stats.bad_store_tokens` and emits
+   `store_account_token_rejected`. With no token, `gk_store` refuses `beginPurchase` (`MissingAccountToken`), so watch the
+   event in server-side health checks.
 6. **Account deletion** is scheduled with a grace period, reversible by signing in during it, and removes personal data
    afterwards (store policies require in-app deletion).
 7. **Transport.** TLS with full certificate validation at the network layer (GabCore finding F1); consider pinning.
@@ -284,7 +294,8 @@ Dropped from GabCore (no password or email flows): `EmailAlreadyTaken`, `Usernam
 ## Capacities and costs
 
 `Options` (compile time): `token_bytes` 1536, `op_body_bytes` 2048, `max_events` 16, `max_pending_revokes` 3, `scratch_bytes`
-8 KiB. About 39 KiB for the defaults, all inside the `Session` value; the module takes no allocator. One request slot per operation kind, so
+8 KiB. About 39 KiB for the defaults, all inside the `Session` value; the module takes no allocator. Do not put the session on
+the stack: allocate it once or keep it in a global and call `initInPlace(config)` (`init` returns the value and copies it). One request slot per operation kind, so
 at most one of each is queued or in flight (`Busy` otherwise).
 
 Not in this module: HTTP itself and TLS, the keystore, the browser, the platform identity SDKs, the account UI, password

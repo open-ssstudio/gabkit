@@ -112,7 +112,7 @@ test "expiry comes from the server lifetime and the caller's clock; refresh is s
     var hdr: [256]u8 = undefined;
     s.tick(839_999);
     try testing.expect(try s.nextRequest(&buf, 839_999) == null);
-    try testing.expectEqualStrings("Bearer acc1", (try s.authHeader(&hdr, 839_999)).ready);
+    try testing.expectEqualStrings("Bearer acc1", (try s.authHeader(&hdr, 839_999)).ready.bytes());
     // 60 s before expiry: refresh starts, once.
     s.tick(840_000);
     try testing.expectEqual(types.SessionState.refreshing, s.view().state);
@@ -122,12 +122,12 @@ test "expiry comes from the server lifetime and the caller's clock; refresh is s
     try testing.expectEqualStrings("{\"v\":1,\"refresh_token\":\"ref1\"}", req.body.bytes());
     try testing.expect(try s.nextRequest(&buf, 840_001) == null); // not twice
     // The stale token still works until it expires, while the refresh is in flight.
-    try testing.expectEqualStrings("Bearer acc1", (try s.authHeader(&hdr, 850_000)).ready);
+    try testing.expectEqualStrings("Bearer acc1", (try s.authHeader(&hdr, 850_000)).ready.bytes());
     try testing.expect(try s.authHeader(&hdr, 900_000) == .wait);
     s.onResponse(req.id, 200, sessionBody(&rb, "acc2", "ref2", 900, ""), 840_100);
     try testing.expectEqual(types.SessionState.signed_in, s.view().state);
     try testing.expectEqual(@as(u64, 840_001 + 900_000), s.view().expires_at_ms);
-    try testing.expectEqualStrings("Bearer acc2", (try s.authHeader(&hdr, 900_001)).ready);
+    try testing.expectEqualStrings("Bearer acc2", (try s.authHeader(&hdr, 900_001)).ready.bytes());
     _ = try expectEvent(&s, .signed_in);
     _ = try expectEvent(&s, .refreshed);
     // The rotated refresh token is persisted.
@@ -616,18 +616,27 @@ test "a 401 on the game's own request marks the token unusable and starts one re
     var buf: [4096]u8 = undefined;
     var rb: [1024]u8 = undefined;
     var hdr: [256]u8 = undefined;
-    try testing.expectEqualStrings("Bearer acc1", (try s.authHeader(&hdr, 1000)).ready);
-    s.onUnauthorized(1000);
-    s.onUnauthorized(1000); // a second 401 does not start a second refresh
+    const ready = (try s.authHeader(&hdr, 1000)).ready;
+    try testing.expectEqualStrings("Bearer acc1", ready.bytes());
+    s.onUnauthorized(ready.generation, 1000);
+    s.onUnauthorized(ready.generation, 1000); // a second 401 does not start a second refresh
     try testing.expect(try s.authHeader(&hdr, 1001) == .wait);
     const req = try takeRequest(&s, &buf, 1001);
     try testing.expectEqual(types.OpKind.refresh, req.op);
     try testing.expect(try s.nextRequest(&buf, 1001) == null);
     s.onResponse(req.id, 200, sessionBody(&rb, "acc2", "ref2", 900, ""), 1100);
-    try testing.expectEqualStrings("Bearer acc2", (try s.authHeader(&hdr, 1200)).ready);
+    const fresh = (try s.authHeader(&hdr, 1200)).ready;
+    try testing.expectEqualStrings("Bearer acc2", fresh.bytes());
+    try testing.expect(fresh.generation != ready.generation);
+    // A late 401 for a request that carried the replaced token does not throw away the new one.
+    s.onUnauthorized(ready.generation, 1300);
+    try testing.expectEqualStrings("Bearer acc2", (try s.authHeader(&hdr, 1300)).ready.bytes());
+    try testing.expect(try s.nextRequest(&buf, 1300) == null);
+    s.onUnauthorized(fresh.generation, 1400); // a 401 for the current token does
+    try testing.expect(try s.authHeader(&hdr, 1400) == .wait);
 
     var out = S.init(cfg());
-    out.onUnauthorized(0); // not signed in: nothing happens
+    out.onUnauthorized(0, 0); // not signed in: nothing happens
     try testing.expect(try out.nextRequest(&buf, 0) == null);
 }
 
@@ -848,19 +857,25 @@ test "the server-issued store account token reaches the view and the credential"
     s.signOut(850_200);
     try testing.expectEqualStrings("", s.view().store_account_token);
 
-    // Bad shapes are refused as a bad response: a space, 65 bytes, and (on iOS) anything but a UUID.
+    // Bad shapes (a space, 65 bytes, and on iOS anything but a UUID) never fail the session: the rest is applied, the
+    // token is dropped and an event says so.
     var bad = S.init(cfg());
     try bad.signInGuest("d", 0);
     req = try takeRequest(&bad, &buf, 0);
     bad.onResponse(req.id, 200, sessionFor(&rb, "acc-1", "a", "r", true, ",\"store_account_token\":\"has space\""), 1);
-    try testing.expectEqual(types.SessionState.signed_out, bad.view().state);
-    try testing.expectEqual(types.AuthError.bad_response, (bad.nextEvent().?).failed.err);
+    try testing.expectEqual(types.SessionState.signed_in, bad.view().state);
+    try testing.expectEqualStrings("", bad.view().store_account_token);
+    _ = try expectEvent(&bad, .signed_in);
+    _ = try expectEvent(&bad, .store_account_token_rejected);
+    try testing.expectEqual(@as(u32, 1), bad.stats.bad_store_tokens);
 
     var ios = S.init(.{ .platform = .ios });
     try ios.signInGuest("d", 0);
     req = try takeRequest(&ios, &buf, 0);
     ios.onResponse(req.id, 200, sessionFor(&rb, "acc-1", "a", "r", true, ",\"store_account_token\":\"not-a-uuid\""), 1);
-    try testing.expectEqual(types.SessionState.signed_out, ios.view().state);
+    try testing.expectEqual(types.SessionState.signed_in, ios.view().state);
+    try testing.expectEqualStrings("", ios.view().store_account_token);
+    ios.signOut(1);
     try ios.signInGuest("d", 2);
     req = try takeRequest(&ios, &buf, 2);
     ios.onResponse(req.id, 200, sessionFor(&rb, "acc-1", "a", "r", true, ",\"store_account_token\":\"6b0d8d3e-5b6a-4a2e-9b57-0f1c2d3e4f50\""), 3);
@@ -911,4 +926,75 @@ test "a redirect needs the full registered URL; a bare query string is ignored" 
     s.onRedirect(try std.fmt.bufPrint(&redirect, "com.example.game:/oauth/evil?code=c&state={s}", .{f.state}), 2);
     try testing.expect(s.view().browser_flow_active);
     try testing.expectEqual(@as(u8, 3), (types.Backoff{}).revoke_attempts);
+}
+
+test "a refresh with an unusable store token still rotates the pair and keeps the old token" {
+    var s = S.init(cfg());
+    var buf: [4096]u8 = undefined;
+    var rb: [1024]u8 = undefined;
+    try s.signInGuest("d", 0);
+    var req = try takeRequest(&s, &buf, 0);
+    s.onResponse(req.id, 200, sessionFor(&rb, "acc-1", "a1", "r1", true, ",\"guest_secret\":\"g\",\"store_account_token\":\"tok-ok\""), 1);
+    s.tick(850_000);
+    req = try takeRequest(&s, &buf, 850_000);
+    s.onResponse(req.id, 200, sessionFor(&rb, "acc-1", "a2", "r2", true, ",\"store_account_token\":\"has space\""), 850_100);
+    // The rotated pair is in use: retrying the retired r1 would trip reuse detection and log the player out.
+    try testing.expectEqual(types.SessionState.signed_in, s.view().state);
+    try testing.expectEqualStrings("a2", s.access.reveal());
+    try testing.expectEqualStrings("r2", s.refresh_token.reveal());
+    try testing.expectEqualStrings("tok-ok", s.view().store_account_token);
+    _ = try expectEvent(&s, .signed_in);
+    _ = try expectEvent(&s, .refreshed);
+    _ = try expectEvent(&s, .store_account_token_rejected);
+    try testing.expect(s.nextCommand().? == .store_credential);
+}
+
+test "a browser link does not survive its session: expiry, then another account, then the redirect" {
+    var s = S.init(cfg());
+    var buf: [4096]u8 = undefined;
+    var rb: [1024]u8 = undefined;
+    var entropy: [48]u8 = undefined;
+    for (&entropy, 0..) |*b, i| b.* = @intCast(i * 3 + 1);
+    const state = pkce.stateFromEntropy(entropy[32..48]);
+    try guestIn(&s, 0); // account A
+    _ = s.nextCommand();
+    try s.requestLinkChallenge(.apple, 1);
+    var req = try takeRequest(&s, &buf, 1);
+    s.onResponse(req.id, 200, "{\"v\":1,\"nonce\":\"nonce-A\",\"expires_in_s\":300}", 2);
+    try s.beginBrowserLink(.apple, &entropy, 3);
+    try testing.expect(s.view().browser_flow_active);
+    // A 401 forces a refresh well inside the flow's ten minutes, and A's refresh is rejected.
+    var hdr: [64]u8 = undefined;
+    s.onUnauthorized((try s.authHeader(&hdr, 4)).ready.generation, 4);
+    req = try takeRequest(&s, &buf, 5);
+    s.onResponse(req.id, 401, "{\"error\":\"refresh_rejected\"}", 6);
+    try testing.expectEqual(types.SessionState.expired, s.view().state);
+    try testing.expect(!s.view().browser_flow_active);
+    // Another account signs in, then the redirect that was meant for A arrives.
+    try s.signInWithIdentity(.{ .play_games = .{ .server_auth_code = "c" } }, 7);
+    req = try takeRequest(&s, &buf, 7);
+    s.onResponse(req.id, 200, sessionFor(&rb, "acc-B", "aB", "rB", false, ""), 8);
+    var redirect: [256]u8 = undefined;
+    s.onRedirect(try std.fmt.bufPrint(&redirect, "com.example.game:/oauth?code=c1&state={s}", .{state}), 9);
+    try testing.expect(try s.nextRequest(&buf, 10) == null); // no POST /v1/auth/link with A's nonce under B's bearer
+    try testing.expectEqualStrings("acc-B", s.view().account_id);
+}
+
+test "initInPlace sets the session up where it lives" {
+    const p = try testing.allocator.create(S);
+    defer testing.allocator.destroy(p);
+    p.initInPlace(cfg());
+    try guestIn(p, 0);
+    try testing.expectEqual(types.SessionState.signed_in, p.view().state);
+}
+
+test "the header value never prints under {any}" {
+    var s = S.init(cfg());
+    try guestIn(&s, 0);
+    var hdr: [64]u8 = undefined;
+    const h = try s.authHeader(&hdr, 1000);
+    var out: [512]u8 = undefined;
+    const text = try std.fmt.bufPrint(&out, "{any}", .{h});
+    try testing.expect(std.mem.indexOf(u8, text, "66, 101, 97, 114, 101, 114") == null); // "Bearer"
+    try testing.expect(std.mem.indexOf(u8, text, "Bearer") == null);
 }

@@ -161,11 +161,17 @@ pub fn Coordinator(comptime opts: types.Options) type {
             return .{ .config = config, .products = products };
         }
 
+        /// Initialises `self` where it lives. The coordinator is about 176 KB with the defaults (the receipt payloads
+        /// dominate): heap-allocate it once or keep it in a global, and use this instead of `init`, which returns the
+        /// value (a copy on the stack).
+        pub fn initInPlace(self: *Self, config: types.Config, products: []const types.Product) void {
+            self.* = .{ .config = config, .products = products };
+        }
+
         // ---- inputs ---------------------------------------------------------------------------------------
 
         /// Call once after `load` (or on a fresh install): asks the host for the store's unfinished transactions.
         pub fn startup(self: *Self, now: u64) void {
-            self.unfinished_pending = true;
             self.want_query = true;
             self.pump(now);
         }
@@ -236,7 +242,9 @@ pub fn Coordinator(comptime opts: types.Options) type {
 
         fn refuse(self: *Self, res: types.StoreResult, err: Error) void {
             if (res.origin == .restore) self.restore_refused = true;
-            if (res.origin == .restore or res.origin == .unfinished) return;
+            // Only the player's own purchase result belongs to the order they started; a store_update, restore or
+            // unfinished result for the same product is somebody else's transaction.
+            if (res.origin != .purchase) return;
             const o = self.findOpenProduct(res.product_id) orelse return;
             switch (o.state) {
                 .launch_ready, .launching, .deferred => {},
@@ -437,7 +445,9 @@ pub fn Coordinator(comptime opts: types.Options) type {
             o.finish_mode = mode;
             // A restored transaction the store shows as finished is not finished again; an unfinished one is, or Play
             // refunds it after 3 days.
-            const skip = o.origin == .restore and (o.acknowledged or mode == .discard_rejected);
+            // The store's own acknowledged flag also covers unfinished and update results. A consumable still has to be
+            // consumed, so only an acknowledge is skipped.
+            const skip = (o.acknowledged and mode == .acknowledge) or (o.origin == .restore and mode == .discard_rejected);
             self.setState(o, if (skip) .report_ready else .finish_ready);
         }
 
@@ -872,12 +882,15 @@ pub fn Coordinator(comptime opts: types.Options) type {
         /// Emits what each order is ready to emit. A full queue leaves the order ready, so nothing is lost.
         fn pump(self: *Self, now: u64) void {
             defer self.pumpRestore();
-            if (self.want_query and self.commands.push(.query_unfinished)) {
+            if (self.sweep) self.sweepQuery(now);
+            // One query at a time, and not while the last one's sweep is unfinished: starting a new one resets `seen`,
+            // which would make the sweep expire deferred orders the first query did list.
+            if (self.want_query and !self.unfinished_pending and !self.sweep and self.commands.push(.query_unfinished)) {
                 self.want_query = false;
+                self.unfinished_pending = true;
                 for (&self.orders) |*o| o.seen = false;
             }
             if (self.want_restore and self.commands.push(.restore_purchases)) self.want_restore = false;
-            if (self.sweep) self.sweepQuery(now);
             for (&self.orders) |*o| {
                 switch (o.state) {
                     .launch_ready => {

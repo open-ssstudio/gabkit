@@ -17,6 +17,8 @@ pub const Stats = struct {
     stale: u32 = 0,
     /// Events dropped because the event queue was full. `view()` stays the source of truth.
     dropped_events: u32 = 0,
+    /// Session responses whose `store_account_token` was unusable and dropped.
+    bad_store_tokens: u32 = 0,
 };
 
 pub const Error = error{
@@ -118,6 +120,8 @@ pub fn Session(comptime opts: types.Options) type {
         guest_secret: types.Secret(256) = .{},
         store_token: types.StoreAccountToken = .{},
         expires_at: u64 = 0,
+        /// Bumped whenever the access token is replaced; `onUnauthorized` ignores a 401 for an older one.
+        generation: u32 = 0,
         link_nonce: types.Secret(128) = .{},
         ops: [op_kinds]Op = @splat(.{}),
         /// Sign-out revokes waiting behind the one on the wire, oldest first.
@@ -134,6 +138,12 @@ pub fn Session(comptime opts: types.Options) type {
 
         pub fn init(config: types.Config) Self {
             return .{ .config = config };
+        }
+
+        /// Initialises `self` where it lives. The session is about 39 KiB with the defaults: heap-allocate it once or keep
+        /// it in a global, and use this instead of `init`, which returns the value (a copy on the stack).
+        pub fn initInPlace(self: *Self, config: types.Config) void {
+            self.* = .{ .config = config };
         }
 
         // ---- start-up -------------------------------------------------------------------------------------
@@ -447,15 +457,18 @@ pub fn Session(comptime opts: types.Options) type {
             if (out.len < prefix.len + tok.len) return error.BufferTooSmall;
             @memcpy(out[0..prefix.len], prefix);
             @memcpy(out[prefix.len..][0..tok.len], tok);
-            return .{ .ready = out[0 .. prefix.len + tok.len] };
+            return .{ .ready = .{ .header = types.Hidden.of(out[0 .. prefix.len + tok.len]), .generation = self.generation } };
         }
 
         /// The server answered one of the game's own requests with 401 although `authHeader` said `ready`: the access
-        /// token is not usable (revoked, or the server's clock disagrees). Marks it unusable and queues the single-flight
-        /// refresh; hold requests (`authHeader` answers `wait`) until `refreshed` or `session_expired`. Ignored when
-        /// not signed in. Call it once per 401, not once per request in flight.
-        pub fn onUnauthorized(self: *Self, now: u64) void {
+        /// token is not usable (revoked, or the server's clock disagrees). `generation` is `Ready.generation` from the
+        /// header that request carried: a 401 for a token that has been replaced since (a refresh finished while the
+        /// request was in flight) is ignored. Otherwise marks the token unusable and queues the single-flight refresh;
+        /// hold requests (`authHeader` answers `wait`) until `refreshed` or `session_expired`. Ignored when not signed
+        /// in. Extra calls for the same generation are harmless.
+        pub fn onUnauthorized(self: *Self, generation: u32, now: u64) void {
             if (self.state != .signed_in and self.state != .refreshing) return;
+            if (generation != self.generation) return;
             self.expires_at = 0;
             self.queueRefresh(now);
         }
@@ -651,7 +664,9 @@ pub fn Session(comptime opts: types.Options) type {
             const lifetime_s = @min(s.expires_in_s, wire.max_expires_in_s);
             // Check every field before changing anything: a refused session leaves the old one intact.
             if (s.access_token.len > Token.capacity or s.refresh_token.len > Token.capacity) return error.TooLong;
-            if (s.store_account_token.len != 0 and !self.validStoreToken(s.store_account_token)) return error.TooLong;
+            // An unusable store token never fails the session: on a refresh that would discard the rotated pair and
+            // retry the retired one, which reuse detection reads as theft. Drop it and say so.
+            const store_token_ok = self.validStoreToken(s.store_account_token);
             if (!is_refresh) {
                 if (s.account_id.len > types.AccountId.capacity) return error.TooLong;
                 if (s.guest_secret.len > @TypeOf(self.guest_secret).capacity) return error.TooLong;
@@ -659,6 +674,7 @@ pub fn Session(comptime opts: types.Options) type {
             // Commit. Nothing below can fail.
             self.access.set(s.access_token) catch unreachable;
             self.refresh_token.set(s.refresh_token) catch unreachable;
+            self.generation +%= 1;
             if (!is_refresh) {
                 const changed = !self.account.eql(s.account_id);
                 if (changed) {
@@ -674,7 +690,13 @@ pub fn Session(comptime opts: types.Options) type {
                     self.guest_secret.wipe();
                 }
             }
-            if (s.store_account_token.len != 0) self.store_token.set(s.store_account_token) catch unreachable;
+            if (s.store_account_token.len != 0) {
+                if (store_token_ok) {
+                    self.store_token.set(s.store_account_token) catch unreachable;
+                } else {
+                    self.stats.bad_store_tokens +|= 1;
+                }
+            }
             self.setLinked(s.linked);
             // Counted from when the request left, never from the response: round trips make a token look younger.
             self.expires_at = sent_at +| lifetime_s * 1000;
@@ -685,6 +707,7 @@ pub fn Session(comptime opts: types.Options) type {
             } else {
                 self.pushEvent(.{ .signed_in = .{ .account_id = self.account, .guest = self.guest, .linked = self.linked } });
             }
+            if (s.store_account_token.len != 0 and !store_token_ok) self.pushEvent(.store_account_token_rejected);
         }
 
         /// The store account token must be printable, at most 64 bytes, and a UUID on iOS (`appAccountToken`).
@@ -699,6 +722,13 @@ pub fn Session(comptime opts: types.Options) type {
         /// were meant for the session that just ended or changed account, and must not go out under another.
         fn dropBearerOps(self: *Self) void {
             self.link_nonce.wipe();
+            if (self.flow.linking) {
+                // A browser link carries the old session's nonce and would be sent under the next bearer.
+                const was_active = self.flow.active;
+                self.flow.clear();
+                self.browser_url = null;
+                if (was_active) self.fail(.browser_flow, .unauthorized);
+            }
             for (&self.ops, 0..) |*op, i| {
                 const kind: OpKind = @fromBackingInt(@intCast(i));
                 if (!kind.needsBearer() or op.state == .free) continue;

@@ -268,6 +268,9 @@ pub const Event = union(enum) {
     linked: struct { provider: Provider },
     deletion_requested: struct { delete_after_s: u32 },
     failed: struct { op: OpKind, err: AuthError },
+    /// The server sent a `store_account_token` that is not usable (not printable, over 64 bytes, not a UUID on iOS).
+    /// The session itself was applied; purchases stay refused until a valid token arrives.
+    store_account_token_rejected,
 };
 
 pub const SessionView = struct {
@@ -287,12 +290,24 @@ pub const SessionView = struct {
 };
 
 pub const AuthHeader = union(enum) {
-    /// `Authorization` header value (`Bearer ...`), written into the caller's buffer. It is a secret: do not log it.
-    ready: []const u8,
+    /// `Authorization` header value (`Bearer ...`), written into the caller's buffer, with the generation of the
+    /// access token it carries. Keep the generation with the request: a 401 on it goes to `Session.onUnauthorized`.
+    ready: Ready,
     /// A refresh is under way: hold the request until a `signed_in` or `refreshed` event, or the next tick.
     wait,
     /// Signed out or expired: the request cannot be authorised.
     unauthenticated,
+};
+
+pub const Ready = struct {
+    /// The header value. A secret: `Hidden` prints no bytes under `{any}`; read it with `bytes()`.
+    header: Hidden,
+    /// Changes whenever the session replaces its access token.
+    generation: u32,
+
+    pub fn bytes(self: Ready) []const u8 {
+        return self.header.bytes();
+    }
 };
 
 pub const credential_bytes = 2048;

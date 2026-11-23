@@ -1107,3 +1107,84 @@ test "{any} never prints a receipt: requests, secrets and the order table stay o
     try testing.expectEqualStrings("<redacted>", try std.fmt.bufPrint(&out, "{f}", .{sec}));
     try testing.expectEqualStrings("SECRET-RECEIPT", sec.reveal());
 }
+
+test "a failed store_update for the same product does not free the player's launching order" {
+    var c = newCoord();
+    try c.beginPurchase("gems_100", "", 0);
+    _ = c.nextCommand();
+    // Somebody else's transaction (an update, then a restore) is malformed: refused, but not the player's order.
+    try testing.expectError(error.InvalidResult, c.onStoreResult(.{ .kind = .purchased, .origin = .store_update, .product_id = "gems_100", .transaction_id = "bad id", .payload = "p" }, 1));
+    try testing.expectError(error.InvalidResult, c.onStoreResult(.{ .kind = .purchased, .origin = .unfinished, .product_id = "gems_100", .transaction_id = "bad id", .payload = "p" }, 1));
+    try testing.expectEqual(types.OrderState.launching, c.orderFor("gems_100").?.state);
+    _ = try expectEvent(&c, .started);
+    try testing.expect(c.nextEvent() == null);
+    // The player's own result is still adopted.
+    try c.onStoreResult(storePurchased("gems_100", "t1", .purchase), 2);
+    try testing.expectEqual(types.OrderState.validate_ready, c.orderFor("gems_100").?.state);
+}
+
+test "a second unfinished query waits for the first and its sweep, so listed deferred orders are not expired" {
+    var c = Coord.init(.{ .platform = .fake, .allow_empty_account_token = true, .query_lists_pending = true }, &products);
+    try c.beginPurchase("growth_fund", "", 0);
+    _ = c.nextCommand(); // launch
+    try c.onStoreResult(.{ .kind = .pending, .product_id = "growth_fund" }, 1);
+    c.startup(2);
+    try testing.expect(c.nextCommand().? == .query_unfinished);
+    // The store lists the pending purchase in its answer.
+    try c.onStoreResult(.{ .kind = .pending, .origin = .unfinished, .product_id = "growth_fund" }, 3);
+    c.startup(4); // a second query while the first is open: latched, not sent
+    try testing.expect(c.nextCommand() == null);
+    c.onUnfinishedDone(5);
+    try testing.expectEqual(types.OrderState.deferred, c.orderFor("growth_fund").?.state);
+    _ = try expectEvent(&c, .started);
+    _ = try expectEvent(&c, .deferred);
+    try testing.expect(c.nextEvent() == null); // no deferred_expired
+    try testing.expect(c.nextCommand().? == .query_unfinished); // the second one goes out now
+}
+
+test "an acknowledged unfinished or update result is not acknowledged again, but a consumable is still consumed" {
+    var c = newCoord();
+    var buf: [8192]u8 = undefined;
+    try c.onStoreResult(.{ .kind = .purchased, .origin = .unfinished, .product_id = "growth_fund", .transaction_id = "t1", .payload = "p", .acknowledged = true }, 0);
+    var req = (try c.nextRequest(&buf, 0)).?;
+    var body = validBody("t1", "growth_fund", ",\"entitlements\":[{\"id\":\"growth_fund\"}]");
+    c.onValidationResponse(req.id, 200, cstr(&body), 0);
+    try testing.expect(c.nextCommand() == null);
+    _ = try expectEvent(&c, .granted);
+
+    // Play lists an acknowledged but unconsumed consumable too: it still has to be consumed.
+    try c.onStoreResult(.{ .kind = .purchased, .origin = .unfinished, .product_id = "gems_100", .transaction_id = "t2", .payload = "p", .acknowledged = true }, 1);
+    req = (try c.nextRequest(&buf, 1)).?;
+    body = validBody("t2", "gems_100", ",\"entitlements\":[{\"id\":\"gems\",\"quantity\":100}]");
+    c.onValidationResponse(req.id, 200, cstr(&body), 1);
+    try testing.expectEqual(types.FinishMode.consume, c.nextCommand().?.finish.mode);
+
+    // Without the flag an unfinished non-consumable is acknowledged.
+    try c.onStoreResult(.{ .kind = .purchased, .origin = .unfinished, .product_id = "comfort_club", .transaction_id = "t3", .payload = "p" }, 2);
+    req = (try c.nextRequest(&buf, 2)).?;
+    body = validBody("t3", "comfort_club", ",\"entitlements\":[{\"id\":\"comfort_club\"}]");
+    c.onValidationResponse(req.id, 200, cstr(&body), 2);
+    try testing.expectEqual(types.FinishMode.acknowledge, c.nextCommand().?.finish.mode);
+}
+
+test "a family-shared restore the server rejects as replayed is never finished by the client" {
+    var c = newCoord();
+    var buf: [8192]u8 = undefined;
+    c.restore(0);
+    _ = c.nextCommand();
+    try c.onStoreResult(.{ .kind = .purchased, .origin = .restore, .product_id = "growth_fund", .transaction_id = "fam1", .payload = "p" }, 0);
+    const req = (try c.nextRequest(&buf, 0)).?;
+    c.onValidationResponse(req.id, 200, "{\"v\":1,\"status\":\"invalid\",\"reason\":\"token_replayed\"}", 0);
+    try testing.expect(c.nextCommand() == null); // StoreKit finish() on a shared transaction would be wrong
+    try testing.expect((try expectEvent(&c, .rejected)).final);
+    c.onRestoreDone(true, 1);
+    _ = try expectEvent(&c, .restore_finished);
+}
+
+test "initInPlace sets the coordinator up where it lives" {
+    const p = try testing.allocator.create(Coord);
+    defer testing.allocator.destroy(p);
+    p.initInPlace(.{ .platform = .fake, .allow_empty_account_token = true }, &products);
+    try p.beginPurchase("gems_100", "", 0);
+    try testing.expect(p.nextCommand().? == .launch_purchase);
+}

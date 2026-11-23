@@ -32,7 +32,8 @@ const catalog = [_]store.Product{
     .{ .id = "gems_100", .kind = .consumable },
     .{ .id = "comfort_club", .kind = .subscription },
 };
-var c = Coord.init(.{ .platform = .google_play, .package_name = "com.example.game", .query_lists_pending = true }, &catalog);
+var c: *Coord = try gpa.create(Coord);           // ~176 KB: heap or a global, never the stack (see Capacities)
+c.initInPlace(.{ .platform = .google_play, .package_name = "com.example.game", .query_lists_pending = true }, &catalog);
 
 c.load(saved_bytes) catch {};                    // before startup; ignore on first run
 c.startup(now);                                  // emits query_unfinished
@@ -78,7 +79,7 @@ blob, so it is known before the first refresh answers). Rules:
 |---|---|---|
 | `startup(now)` | game, after `load` | Ask the host for unfinished transactions. |
 | `beginPurchase(product, account_token, now)` | UI | Opens an order; `ProductBusy` if the product already has a live one (double tap), `UnknownProduct` if not in the catalog, `MissingAccountToken` / `InvalidAccountToken` (above). A deferred order the player abandoned is **replaced**, so an Ask to Buy that was never answered cannot lock the product. |
-| `onStoreResult(StoreResult, now)` | host | `purchased` (needs `transaction_id` and `payload`), `pending`, `cancelled`, `failed` (with `StoreErrorKind` and the store's code). `origin` says where it came from. `acknowledged` (restore and unfinished results) says the store already shows it acknowledged. An error (`InvalidResult`, `PayloadTooLarge`, `OrderTableFull`) means the result was refused: the matching order the player started is freed with a `failed{ invalid_result }` event (code 1, 2, 3), so the product is never stuck; a refused restore result makes `restore_finished.ok` false. The store keeps the transaction unfinished and it returns at the next query. |
+| `onStoreResult(StoreResult, now)` | host | `purchased` (needs `transaction_id` and `payload`), `pending`, `cancelled`, `failed` (with `StoreErrorKind` and the store's code). `origin` says where it came from. `acknowledged` (restore, unfinished and update results) says the store already shows it acknowledged: a non-consumable is then not acknowledged again, a consumable is still consumed. Only the result for the player's own `purchase` can free the order they started, whatever the error. An error (`InvalidResult`, `PayloadTooLarge`, `OrderTableFull`) means the result was refused: the matching order the player started is freed with a `failed{ invalid_result }` event (code 1, 2, 3), so the product is never stuck; a refused restore result makes `restore_finished.ok` false. The store keeps the transaction unfinished and it returns at the next query. |
 | `onUnfinishedDone(now)` | host | The unfinished query is complete. |
 | `restore(now)`, `onRestoreDone(ok, now)` | UI, host | Restore purchases (iOS requires a button). |
 | `onValidationResponse(id, http_status, body, now)` | network | Status 0 is a transport failure. |
@@ -158,8 +159,8 @@ launch_ready ──(launch_purchase command)──▶ launching ──cancelled/
 | Deferred (Ask to Buy, slow payment) | Tracked as `deferred` and saved; kept across restarts even if the store does not list it, until approved, declined or failed. |
 | `ITEM_ALREADY_OWNED` (`StoreErrorKind.already_owned`) | The `failed` event is emitted and a `query_unfinished` command recovers the unconsumed purchase. |
 | Order table full (`OrderTableFull`) | The store keeps the transaction unfinished; it returns at the next query. Raise `Options.max_orders` if this ever happens. |
-| Event queue full | Nothing that matters is dropped: a grant stays in `report_ready`, `lost`, `stalled` and non-final `rejected` events are owed until there is room, `onServerRevocation` returns `QueueFull`, and `query_unfinished` / `restore_purchases` wait for command-queue room (`restore_active` clears when `restore_finished` is emitted). Only the informational events (started, deferred, cancelled, failed, unknown_product) are dropped and counted in `stats.dropped_events`. Drain events every frame. |
-| Restore orders | Not saved (the player can restore again). Finished like any order unless the result says `acknowledged`: Play refunds an unacknowledged purchase after 3 days, and a repeated finish on an acknowledged one is harmless (report `ok`). |
+| Event queue full | Nothing that matters is dropped: a grant stays in `report_ready`, `lost`, `stalled` and non-final `rejected` events are owed until there is room, `onServerRevocation` returns `QueueFull`, and `query_unfinished` / `restore_purchases` wait for command-queue room (and a second `query_unfinished` waits for `onUnfinishedDone` of the first, so answer every query) (`restore_active` clears when `restore_finished` is emitted). Only the informational events (started, deferred, cancelled, failed, unknown_product) are dropped and counted in `stats.dropped_events`. Drain events every frame. |
+| Restore orders | Not saved (the player can restore again). Finished like any order unless the result says `acknowledged`: Play refunds an unacknowledged purchase after 3 days, and a repeated finish on an acknowledged one is harmless (report `ok`). A rejected restore is never finished by the client, whatever the reason. |
 
 Retry: delays come from `Backoff` and the caller's clock only (no jitter: the module has no randomness). A server
 `retry_after_ms` hint can lengthen a delay, never shorten it, and is capped at `max_ms`. A validation request with no
@@ -279,6 +280,18 @@ to be checked locally:
      wrong account. Do not answer `invalid`: a non-final reason stalls the order, and a final one would discard a paid
      purchase.
    - Receipt already owned by another account in the ledger and not yet credited to the bound one: `token_replayed`.
+     **Not for family sharing.** An App Store transaction with `inAppOwnershipType` `FAMILY_SHARED` (a family member's
+     view of a non-consumable or subscription the organizer bought) carries the **purchaser's** `appAccountToken`, so by
+     the rules above it looks like someone else's receipt. Check the field first. For `FAMILY_SHARED`, verify the JWS as
+     usual (it is signed by Apple, and the transaction is present in this device's own entitlements, which is the proof the
+     member is in the family), reject it only when `revocationDate` is set (the member left the family or sharing was
+     turned off), and **grant the entitlement to the session's account**, keyed in the ledger by (`originalTransactionId`,
+     session account) rather than by the transaction alone, so the purchaser's own grant and every member's grant coexist.
+     Answer `valid`. Never answer `token_replayed` for it: that is a final verdict, the client would `finish()` the shared
+     transaction and the entitlement would stop being redelivered. Consumables cannot be shared, so a shared consumable is
+     `invalid` / `not_purchased`. The client treats restore results specially (a rejected restore is not finished) but a
+     family-shared transaction usually arrives through `Transaction.updates` or `currentEntitlements`, so the rule belongs
+     on the server.
    - **Receipts with no account token** arrive from purchases the app did not launch: offer codes and promo codes redeemed
      in the store, App Store promoted in-app purchases started outside the app, and renewals seen through
      `store_update` or `restore`. There is nothing to bind them to, so the server must pick a policy. The recommended one:
@@ -339,7 +352,9 @@ try d.step(&c, now);                       // launch, purchase, validate, finish
 
 `Options` (compile time): `max_orders` 8, `max_commands` 16, `max_events` 16, `payload_bytes` 16 KiB, `max_rejected` 8,
 `scratch_bytes` 16 KiB. About 172 KiB for the defaults (the receipt payloads dominate: 8 x 16 KiB), all inside the
-`Coordinator` value; lower `max_orders` or raise `payload_bytes` to fit your game. Responses parse into the internal scratch with
+`Coordinator` value; lower `max_orders` or raise `payload_bytes` to fit your game. **Do not put it on the stack**: allocate it once
+(`gpa.create`) or keep it in a global, and call `initInPlace(&config, products)`; `init` returns the value and copies it. Only
+the tests do that. Responses parse into the internal scratch with
 a fixed-buffer allocator: no heap, and a response that does not fit simply retries. Nothing allocates per event once
 initialised; the module takes no allocator at all.
 
