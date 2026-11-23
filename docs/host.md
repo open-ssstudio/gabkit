@@ -866,7 +866,8 @@ and vertex prefix. Advance a caller-owned revision whenever `Screen.collect().ch
 or texture table or filter contents change. This covers in-place patches and viewport changes
 at the same target size. Advance it when reusing backing storage for another list. All build modes
 check slice identities and hash texture table and filter contents. Debug also fingerprints commands
-on cache hits. A stale revision can draw stale geometry. An unchanged prefix stays resident in each
+on cache hits, as does any build made with `-Dcheck-revision=true` (the instance fingerprints of sprite layers too;
+the option defaults to on for Debug and off otherwise, and costs nothing when off; the combat bench's `check` turns it on). A stale revision can draw stale geometry. An unchanged prefix stays resident in each
 fenced slot, which stages and uploads the suffix. Later layers can extend the same draw run. Resize,
 atlas replacement, and vertex buffer growth rebuild the prefix. Keep collecting screens and
 handing off atlas uploads on cache hits. The cache retains command positions and uses the

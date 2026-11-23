@@ -1,0 +1,298 @@
+.{
+    .kind = .screen,
+    .name = "Combat",
+    .canvas = .{ 600, 960 },
+    .asset_root = ".",
+    .root = .{
+        .name = "Root",
+        .size = .{ .w = 600, .h = 960 },
+        .layout = .free,
+        .children = .{
+            .{
+                .name = "Header",
+                .size = .{ .w = 600, .h = 82 },
+                .sprite = .{ .tex = "solid.png", .tint = "#141C2A" },
+                .children = .{
+                    .{
+                        .name = "Logo",
+                        .offset = .{ 20, 20 },
+                        .size = .{ .w = 42, .h = 42 },
+                    },
+                    .{
+                        .name = "Title",
+                        .offset = .{ 72, 10 },
+                        .size = .{ .w = 340, .h = 36 },
+                        .text = .{ .str = "Sunward Relay", .style = "title", .valign = .center, .wrap = .none, .tint = "#FFEDCF" },
+                    },
+                    .{
+                        .name = "Subtitle",
+                        .offset = .{ 74, 44 },
+                        .size = .{ .w = 300, .h = 20 },
+                        .text = .{ .str = "OBSERVATORY DEFENSE", .style = "kicker", .valign = .center, .wrap = .none, .tint = "#A7BAC9" },
+                    },
+                    .{
+                        .name = "WavePanel",
+                        .offset = .{ 438, 24 },
+                        .size = .{ .w = 132, .h = 34 },
+                        .nine = .{ .tex = "plate.png", .border = 2, .tint = "#222E40" },
+                    },
+                    .{
+                        .name = "Wave",
+                        .offset = .{ 438, 24 },
+                        .size = .{ .w = 132, .h = 34 },
+                        .text = .{ .str = "WAVE 1 / 3", .style = "wave", .halign = .center, .valign = .center, .wrap = .none, .tint = "#FFCE77" },
+                    },
+                    .{
+                        .name = "BottomRule",
+                        .offset = .{ 0, 81 },
+                        .size = .{ .w = 600, .h = 1 },
+                        .sprite = .{ .tex = "solid.png", .tint = "#C39255" },
+                    },
+                },
+            },
+            .{
+                .name = "Vitals",
+                .offset = .{ 25, 100 },
+                .size = .{ .w = 166, .h = 56 },
+                .nine = .{ .tex = "plate.png", .border = 2, .tint = "#141C2A" },
+                .children = .{
+                    .{
+                        .name = "Accent",
+                        .size = .{ .w = 2, .h = 56 },
+                        .sprite = .{ .tex = "solid.png", .tint = "#FFCE77" },
+                    },
+                    .{
+                        .name = "Name",
+                        .offset = .{ 11, 7 },
+                        .size = .{ .w = 76, .h = 18 },
+                        .text = .{ .str = "COURIER", .style = "label", .valign = .center, .wrap = .none, .tint = "#FFEDCF" },
+                    },
+                    .{
+                        .name = "HP",
+                        .offset = .{ 91, 7 },
+                        .size = .{ .w = 64, .h = 18 },
+                        .text = .{ .str = "180 HP", .style = "tiny", .halign = .end, .valign = .center, .wrap = .none, .tint = "#A7BAC9" },
+                    },
+                    .{
+                        .name = "Health",
+                        .offset = .{ 11, 33 },
+                        .size = .{ .w = 143, .h = 6 },
+                        .nine = .{ .tex = "plate.png", .border = 2, .border_scale = 0.5, .tint = "#101923" },
+                        .children = .{.{
+                            .name = "Fill",
+                            .size = .{ .w = 143, .h = 6 },
+                            .sprite = .{ .tex = "solid.png", .tint = "#81D39D" },
+                        }},
+                    },
+                    .{
+                        .name = "Shield",
+                        .offset = .{ 11, 42 },
+                        .size = .{ .w = 143, .h = 3 },
+                        .nine = .{ .tex = "plate.png", .border = 2, .border_scale = 0.5, .tint = "#101923" },
+                        .children = .{.{
+                            .name = "Fill",
+                            .size = .{ .w = 143, .h = 3 },
+                            .sprite = .{ .tex = "solid.png", .tint = "#7BE9DA" },
+                        }},
+                    },
+                },
+            },
+            .{
+                .name = "Banner",
+                .offset = .{ 95, 488 },
+                .size = .{ .w = 410, .h = 39 },
+                .alpha = 235,
+                .nine = .{ .tex = "plate.png", .border = 2, .tint = "#141C2A" },
+                .children = .{.{
+                    .name = "Label",
+                    .offset = .{ 8, 2 },
+                    .size = .{ .w = .{ .parent = -16 }, .h = .{ .parent = -4 } },
+                    .text = .{ .str = "Arrange your gear, then start the relay", .style = "banner", .halign = .center, .valign = .center, .wrap = .none, .tint = "#FFEDCF" },
+                }},
+            },
+            .{
+                .name = "Dock",
+                .offset = .{ 0, 542 },
+                .size = .{ .w = 600, .h = 418 },
+                .sprite = .{ .tex = "solid.png", .tint = "#141C2A" },
+                .children = .{
+                    .{
+                        .name = "TopRule",
+                        .size = .{ .w = 600, .h = 2 },
+                        .sprite = .{ .tex = "solid.png", .tint = "#A78254" },
+                    },
+                    .{
+                        .name = "Title",
+                        .offset = .{ 28, 10 },
+                        .size = .{ .w = 460, .h = 35 },
+                        .text = .{ .str = "Relay loadout", .style = "section", .valign = .center, .wrap = .none, .tint = "#FFEDCF" },
+                    },
+                    .{
+                        .name = "Help",
+                        .offset = .{ 29, 45 },
+                        .size = .{ .w = 542, .h = 22 },
+                        .text = .{ .str = "Select a module, then choose its new slot.", .style = "body", .valign = .center, .wrap = .none, .tint = "#A7BAC9" },
+                    },
+                    .{
+                        .name = "Rule",
+                        .offset = .{ 28, 78 },
+                        .size = .{ .w = 544, .h = 1 },
+                        .sprite = .{ .tex = "solid.png", .tint = "#435167" },
+                    },
+                    .{
+                        .name = "Slots",
+                        .offset = .{ 28, 98 },
+                        .size = .{ .w = 226, .h = 226 },
+                        .children = .{
+                            .{
+                                .name = "Slot0",
+                                .size = .{ .w = 70, .h = 70 },
+                                .nine = .{ .tex = "plate.png", .border = 2, .tint = "#222E40" },
+                                .children = .{
+                                    .{ .name = "Selected", .size = .{ .w = 70, .h = 70 }, .visible = false, .alpha = 96, .nine = .{ .tex = "plate.png", .border = 2, .tint = "#FFCE77" } },
+                                    .{ .name = "Track", .offset = .{ 7, 59 }, .size = .{ .w = 56, .h = 4 }, .nine = .{ .tex = "plate.png", .border = 2, .border_scale = 0.5, .tint = "#101923" }, .children = .{.{ .name = "Fill", .size = .{ .w = 56, .h = 4 }, .sprite = .{ .tex = "solid.png", .tint = "#FFCE77" } }} },
+                                },
+                            },
+                            .{
+                                .name = "Slot1",
+                                .offset = .{ 78, 0 },
+                                .size = .{ .w = 70, .h = 70 },
+                                .nine = .{ .tex = "plate.png", .border = 2, .tint = "#222E40" },
+                                .children = .{
+                                    .{ .name = "Selected", .size = .{ .w = 70, .h = 70 }, .visible = false, .alpha = 96, .nine = .{ .tex = "plate.png", .border = 2, .tint = "#FFCE77" } },
+                                    .{ .name = "Track", .offset = .{ 7, 59 }, .size = .{ .w = 56, .h = 4 }, .nine = .{ .tex = "plate.png", .border = 2, .border_scale = 0.5, .tint = "#101923" }, .children = .{.{ .name = "Fill", .size = .{ .w = 56, .h = 4 }, .sprite = .{ .tex = "solid.png", .tint = "#7BE9DA" } }} },
+                                },
+                            },
+                            .{
+                                .name = "Slot2",
+                                .offset = .{ 156, 0 },
+                                .size = .{ .w = 70, .h = 70 },
+                                .nine = .{ .tex = "plate.png", .border = 2, .tint = "#1A2533" },
+                                .children = .{
+                                    .{ .name = "Selected", .size = .{ .w = 70, .h = 70 }, .visible = false, .alpha = 96, .nine = .{ .tex = "plate.png", .border = 2, .tint = "#FFCE77" } },
+                                    .{ .name = "Track", .offset = .{ 7, 59 }, .size = .{ .w = 56, .h = 4 }, .visible = false, .nine = .{ .tex = "plate.png", .border = 2, .border_scale = 0.5, .tint = "#101923" }, .children = .{.{ .name = "Fill", .size = .{ .w = 56, .h = 4 }, .sprite = .{ .tex = "solid.png", .tint = "#A7BAC9" } }} },
+                                },
+                            },
+                            .{
+                                .name = "Slot3",
+                                .offset = .{ 0, 78 },
+                                .size = .{ .w = 70, .h = 70 },
+                                .nine = .{ .tex = "plate.png", .border = 2, .tint = "#222E40" },
+                                .children = .{
+                                    .{ .name = "Selected", .size = .{ .w = 70, .h = 70 }, .visible = false, .alpha = 96, .nine = .{ .tex = "plate.png", .border = 2, .tint = "#FFCE77" } },
+                                    .{ .name = "Track", .offset = .{ 7, 59 }, .size = .{ .w = 56, .h = 4 }, .nine = .{ .tex = "plate.png", .border = 2, .border_scale = 0.5, .tint = "#101923" }, .children = .{.{ .name = "Fill", .size = .{ .w = 56, .h = 4 }, .sprite = .{ .tex = "solid.png", .tint = "#94BAD0" } }} },
+                                },
+                            },
+                            .{
+                                .name = "Slot4",
+                                .offset = .{ 78, 78 },
+                                .size = .{ .w = 70, .h = 70 },
+                                .nine = .{ .tex = "plate.png", .border = 2, .tint = "#222E40" },
+                                .children = .{
+                                    .{ .name = "Selected", .size = .{ .w = 70, .h = 70 }, .visible = false, .alpha = 96, .nine = .{ .tex = "plate.png", .border = 2, .tint = "#FFCE77" } },
+                                    .{ .name = "Track", .offset = .{ 7, 59 }, .size = .{ .w = 56, .h = 4 }, .nine = .{ .tex = "plate.png", .border = 2, .border_scale = 0.5, .tint = "#101923" }, .children = .{.{ .name = "Fill", .size = .{ .w = 56, .h = 4 }, .sprite = .{ .tex = "solid.png", .tint = "#E7A3E8" } }} },
+                                },
+                            },
+                            .{
+                                .name = "Slot5",
+                                .offset = .{ 156, 78 },
+                                .size = .{ .w = 70, .h = 70 },
+                                .nine = .{ .tex = "plate.png", .border = 2, .tint = "#1A2533" },
+                                .children = .{
+                                    .{ .name = "Selected", .size = .{ .w = 70, .h = 70 }, .visible = false, .alpha = 96, .nine = .{ .tex = "plate.png", .border = 2, .tint = "#FFCE77" } },
+                                    .{ .name = "Track", .offset = .{ 7, 59 }, .size = .{ .w = 56, .h = 4 }, .visible = false, .nine = .{ .tex = "plate.png", .border = 2, .border_scale = 0.5, .tint = "#101923" }, .children = .{.{ .name = "Fill", .size = .{ .w = 56, .h = 4 }, .sprite = .{ .tex = "solid.png", .tint = "#A7BAC9" } }} },
+                                },
+                            },
+                            .{
+                                .name = "Slot6",
+                                .offset = .{ 0, 156 },
+                                .size = .{ .w = 70, .h = 70 },
+                                .nine = .{ .tex = "plate.png", .border = 2, .tint = "#1A2533" },
+                                .children = .{
+                                    .{ .name = "Selected", .size = .{ .w = 70, .h = 70 }, .visible = false, .alpha = 96, .nine = .{ .tex = "plate.png", .border = 2, .tint = "#FFCE77" } },
+                                    .{ .name = "Track", .offset = .{ 7, 59 }, .size = .{ .w = 56, .h = 4 }, .visible = false, .nine = .{ .tex = "plate.png", .border = 2, .border_scale = 0.5, .tint = "#101923" }, .children = .{.{ .name = "Fill", .size = .{ .w = 56, .h = 4 }, .sprite = .{ .tex = "solid.png", .tint = "#A7BAC9" } }} },
+                                },
+                            },
+                            .{
+                                .name = "Slot7",
+                                .offset = .{ 78, 156 },
+                                .size = .{ .w = 70, .h = 70 },
+                                .nine = .{ .tex = "plate.png", .border = 2, .tint = "#1A2533" },
+                                .children = .{
+                                    .{ .name = "Selected", .size = .{ .w = 70, .h = 70 }, .visible = false, .alpha = 96, .nine = .{ .tex = "plate.png", .border = 2, .tint = "#FFCE77" } },
+                                    .{ .name = "Track", .offset = .{ 7, 59 }, .size = .{ .w = 56, .h = 4 }, .visible = false, .nine = .{ .tex = "plate.png", .border = 2, .border_scale = 0.5, .tint = "#101923" }, .children = .{.{ .name = "Fill", .size = .{ .w = 56, .h = 4 }, .sprite = .{ .tex = "solid.png", .tint = "#A7BAC9" } }} },
+                                },
+                            },
+                            .{
+                                .name = "Slot8",
+                                .offset = .{ 156, 156 },
+                                .size = .{ .w = 70, .h = 70 },
+                                .nine = .{ .tex = "plate.png", .border = 2, .tint = "#1A2533" },
+                                .children = .{
+                                    .{ .name = "Selected", .size = .{ .w = 70, .h = 70 }, .visible = false, .alpha = 96, .nine = .{ .tex = "plate.png", .border = 2, .tint = "#FFCE77" } },
+                                    .{ .name = "Track", .offset = .{ 7, 59 }, .size = .{ .w = 56, .h = 4 }, .visible = false, .nine = .{ .tex = "plate.png", .border = 2, .border_scale = 0.5, .tint = "#101923" }, .children = .{.{ .name = "Fill", .size = .{ .w = 56, .h = 4 }, .sprite = .{ .tex = "solid.png", .tint = "#A7BAC9" } }} },
+                                },
+                            },
+                        },
+                    },
+                    .{
+                        .name = "Module",
+                        .offset = .{ 280, 98 },
+                        .size = .{ .w = 292, .h = 226 },
+                        .clip = true,
+                        .nine = .{ .tex = "plate.png", .border = 2, .tint = "#1C2939" },
+                        .children = .{
+                            .{
+                                .name = "Tag",
+                                .offset = .{ 19, 14 },
+                                .size = .{ .w = 120, .h = 18 },
+                                .text = .{ .str = "MODULES", .style = "kicker", .valign = .center, .wrap = .none, .tint = "#A7BAC9" },
+                            },
+                            .{
+                                .name = "Title",
+                                .offset = .{ 19, 47 },
+                                .size = .{ .w = 254, .h = 32 },
+                                .text = .{ .str = "Coil link", .style = "detail", .valign = .center, .wrap = .none, .tint = "#FFEDCF" },
+                            },
+                            .{
+                                .name = "Body",
+                                .offset = .{ 19, 86 },
+                                .size = .{ .w = 254, .h = 46 },
+                                .text = .{ .str = "A coil next to a spark lens charges the lens faster.", .style = "body", .valign = .start, .wrap = .word, .max_lines = 2, .tint = "#A7BAC9" },
+                            },
+                            .{
+                                .name = "Divider",
+                                .offset = .{ 19, 142 },
+                                .size = .{ .w = 254, .h = 1 },
+                                .sprite = .{ .tex = "solid.png", .tint = "#435167" },
+                            },
+                            .{
+                                .name = "UnitLabel",
+                                .offset = .{ 19, 151 },
+                                .size = .{ .w = 130, .h = 22 },
+                                .text = .{ .str = "Enemy units", .style = "body", .valign = .center, .wrap = .none, .tint = "#A7BAC9" },
+                            },
+                            .{
+                                .name = "Count",
+                                .offset = .{ 151, 151 },
+                                .size = .{ .w = 122, .h = 22 },
+                                .text = .{ .str = "2 active", .style = "label", .halign = .end, .valign = .center, .wrap = .none, .tint = "#FFEDCF" },
+                            },
+                        },
+                    },
+                    .{
+                        .name = "Button",
+                        .offset = .{ 28, 356 },
+                        .size = .{ .w = 544, .h = 44 },
+                        .nine = .{ .tex = "plate.png", .border = 2, .tint = "#EDBE72" },
+                        .children = .{.{
+                            .name = "Label",
+                            .size = .{ .w = .{ .parent = 0 }, .h = .{ .parent = 0 } },
+                            .text = .{ .str = "Start relay", .style = "button", .halign = .center, .valign = .center, .wrap = .none, .tint = "#141C2A" },
+                        }},
+                    },
+                },
+            },
+        },
+    },
+}

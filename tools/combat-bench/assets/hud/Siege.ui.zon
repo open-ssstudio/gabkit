@@ -1,0 +1,66 @@
+.{
+    .kind = .screen,
+    .name = "Siege",
+    .canvas = .{ 600, 960 },
+    .root = .{ .name = "Root", .offset = .{ 0, 0 }, .size = .{ .w = 600, .h = 960 }, .children = .{
+        .{ .name = "Header", .offset = .{ 0, 0 }, .size = .{ .w = 600, .h = 122 }, .sprite = .{ .tex = "solid.png", .tint = "#141D2B" }, .children = .{
+            .{ .name = "Title", .offset = .{ 24, 8 }, .size = .{ .w = 310, .h = 42 }, .text = .{ .style = "title", .str = "Sunward Siege", .halign = .start, .valign = .center, .wrap = .none, .tint = "#F6E9CC" } },
+            .{ .name = "Mode", .offset = .{ 348, 12 }, .size = .{ .w = 228, .h = 35 }, .text = .{ .style = "tiny", .str = "COMBAT STRESS TEST", .halign = .end, .valign = .center, .wrap = .none, .tint = "#ACBECC" } },
+            .{ .name = "Rule", .offset = .{ 24, 53 }, .size = .{ .w = 552, .h = 1 }, .sprite = .{ .tex = "solid.png", .tint = "#415067" } },
+            .{ .name = "EnemyKey", .offset = .{ 24, 61 }, .size = .{ .w = 176, .h = 18 }, .text = .{ .style = "tiny", .str = "ACTIVE ENEMIES", .halign = .start, .valign = .center, .wrap = .none, .tint = "#ACBECC" } },
+            .{ .name = "Enemy", .offset = .{ 24, 77 }, .size = .{ .w = 176, .h = 38 }, .text = .{ .style = "number", .str = "480", .halign = .start, .valign = .center, .wrap = .none, .tint = "#FFD17D" } },
+            .{ .name = "ShotsKey", .offset = .{ 212, 61 }, .size = .{ .w = 176, .h = 18 }, .text = .{ .style = "tiny", .str = "LIVE PROJECTILES", .halign = .start, .valign = .center, .wrap = .none, .tint = "#ACBECC" } },
+            .{ .name = "Shots", .offset = .{ 212, 77 }, .size = .{ .w = 176, .h = 38 }, .text = .{ .style = "number", .str = "0", .halign = .start, .valign = .center, .wrap = .none, .tint = "#88E7DC" } },
+            .{ .name = "ClockKey", .offset = .{ 400, 61 }, .size = .{ .w = 176, .h = 18 }, .text = .{ .style = "tiny", .str = "SURVIVAL", .halign = .start, .valign = .center, .wrap = .none, .tint = "#ACBECC" } },
+            .{ .name = "Clock", .offset = .{ 400, 77 }, .size = .{ .w = 176, .h = 38 }, .text = .{ .style = "number", .str = "20.0s", .halign = .start, .valign = .center, .wrap = .none, .tint = "#F6E9CC" } },
+            .{ .name = "BottomRule", .offset = .{ 0, 120 }, .size = .{ .w = 600, .h = 2 }, .sprite = .{ .tex = "solid.png", .tint = "#C69B63" } },
+        } },
+        .{ .name = "Dock", .offset = .{ 0, 648 }, .size = .{ .w = 600, .h = 312 }, .sprite = .{ .tex = "solid.png", .tint = "#141D2B" }, .children = .{
+            .{ .name = "TopRule", .offset = .{ 0, 0 }, .size = .{ .w = 600, .h = 2 }, .sprite = .{ .tex = "solid.png", .tint = "#C69B63" } },
+            .{ .name = "CoreLabel", .offset = .{ 24, 7 }, .size = .{ .w = 266, .h = 22 }, .text = .{ .style = "tiny", .str = "CORE INTEGRITY", .halign = .start, .valign = .center, .wrap = .none, .tint = "#ACBECC" } },
+            .{ .name = "WardLabel", .offset = .{ 310, 7 }, .size = .{ .w = 266, .h = 22 }, .text = .{ .style = "tiny", .str = "DEFLECTION WARD", .halign = .start, .valign = .center, .wrap = .none, .tint = "#ACBECC" } },
+            .{ .name = "Health", .offset = .{ 24, 32 }, .size = .{ .w = 266, .h = 8 }, .sprite = .{ .tex = "solid.png", .tint = "#101724" }, .children = .{
+                .{ .name = "Fill", .offset = .{ 0, 0 }, .size = .{ .w = 266, .h = 8 }, .sprite = .{ .tex = "solid.png", .tint = "#89D394" } },
+            } },
+            .{ .name = "Ward", .offset = .{ 310, 32 }, .size = .{ .w = 266, .h = 8 }, .sprite = .{ .tex = "solid.png", .tint = "#101724" }, .children = .{
+                .{ .name = "Fill", .offset = .{ 0, 0 }, .size = .{ .w = 266, .h = 8 }, .sprite = .{ .tex = "solid.png", .tint = "#88E7DC" } },
+            } },
+            .{ .name = "ProtocolsLabel", .offset = .{ 24, 47 }, .size = .{ .w = 300, .h = 22 }, .text = .{ .style = "tiny", .str = "LIVE LOADOUT PROTOCOL", .halign = .start, .valign = .center, .wrap = .none, .tint = "#ACBECC" } },
+            .{ .name = "Cascade", .offset = .{ 24, 72 }, .size = .{ .w = 176, .h = 44 }, .nine = .{ .tex = "plate.png", .border = 2, .tint = "#243346" }, .children = .{
+                .{ .name = "Label", .offset = .{ 4, 2 }, .size = .{ .w = 168, .h = 21 }, .text = .{ .style = "mode", .str = "Cascade", .halign = .center, .valign = .center, .wrap = .none, .tint = "#F6E9CC" } },
+                .{ .name = "Hint", .offset = .{ 4, 22 }, .size = .{ .w = 168, .h = 17 }, .text = .{ .style = "tiny", .str = "Frost + shells", .halign = .center, .valign = .center, .wrap = .none, .tint = "#ACBECC" } },
+            } },
+            .{ .name = "Bulwark", .offset = .{ 212, 72 }, .size = .{ .w = 176, .h = 44 }, .nine = .{ .tex = "plate.png", .border = 2, .tint = "#243346" }, .children = .{
+                .{ .name = "Label", .offset = .{ 4, 2 }, .size = .{ .w = 168, .h = 21 }, .text = .{ .style = "mode", .str = "Bulwark", .halign = .center, .valign = .center, .wrap = .none, .tint = "#F6E9CC" } },
+                .{ .name = "Hint", .offset = .{ 4, 22 }, .size = .{ .w = 168, .h = 17 }, .text = .{ .style = "tiny", .str = "More deflections", .halign = .center, .valign = .center, .wrap = .none, .tint = "#ACBECC" } },
+            } },
+            .{ .name = "Overdrive", .offset = .{ 400, 72 }, .size = .{ .w = 176, .h = 44 }, .nine = .{ .tex = "plate.png", .border = 2, .tint = "#243346" }, .children = .{
+                .{ .name = "Label", .offset = .{ 4, 2 }, .size = .{ .w = 168, .h = 21 }, .text = .{ .style = "mode", .str = "Overdrive", .halign = .center, .valign = .center, .wrap = .none, .tint = "#F6E9CC" } },
+                .{ .name = "Hint", .offset = .{ 4, 22 }, .size = .{ .w = 168, .h = 17 }, .text = .{ .style = "tiny", .str = "Faster discharge", .halign = .center, .valign = .center, .wrap = .none, .tint = "#ACBECC" } },
+            } },
+            .{ .name = "ComboHelp", .offset = .{ 24, 119 }, .size = .{ .w = 552, .h = 23 }, .text = .{ .style = "body", .str = "Chill targets, then shatter them with shells.", .halign = .start, .valign = .center, .wrap = .none, .tint = "#ACBECC" } },
+            .{ .name = "ChainCard", .offset = .{ 24, 148 }, .size = .{ .w = 176, .h = 38 }, .nine = .{ .tex = "plate.png", .border = 2, .tint = "#1E2B3E" } },
+            .{ .name = "ChainKey", .offset = .{ 33, 151 }, .size = .{ .w = 101, .h = 32 }, .text = .{ .style = "tiny", .str = "CHAINS", .halign = .start, .valign = .center, .wrap = .none, .tint = "#ACBECC" } },
+            .{ .name = "Chain", .offset = .{ 128, 150 }, .size = .{ .w = 61, .h = 34 }, .text = .{ .style = "mode", .str = "0", .halign = .end, .valign = .center, .wrap = .none, .tint = "#88E7DC" } },
+            .{ .name = "ShatterCard", .offset = .{ 212, 148 }, .size = .{ .w = 176, .h = 38 }, .nine = .{ .tex = "plate.png", .border = 2, .tint = "#1E2B3E" } },
+            .{ .name = "ShatterKey", .offset = .{ 221, 151 }, .size = .{ .w = 101, .h = 32 }, .text = .{ .style = "tiny", .str = "SHATTERS", .halign = .start, .valign = .center, .wrap = .none, .tint = "#ACBECC" } },
+            .{ .name = "Shatter", .offset = .{ 316, 150 }, .size = .{ .w = 61, .h = 34 }, .text = .{ .style = "mode", .str = "0", .halign = .end, .valign = .center, .wrap = .none, .tint = "#FFD17D" } },
+            .{ .name = "ReflectCard", .offset = .{ 400, 148 }, .size = .{ .w = 176, .h = 38 }, .nine = .{ .tex = "plate.png", .border = 2, .tint = "#1E2B3E" } },
+            .{ .name = "ReflectKey", .offset = .{ 409, 151 }, .size = .{ .w = 101, .h = 32 }, .text = .{ .style = "tiny", .str = "REFLECTED", .halign = .start, .valign = .center, .wrap = .none, .tint = "#ACBECC" } },
+            .{ .name = "Reflect", .offset = .{ 504, 150 }, .size = .{ .w = 61, .h = 34 }, .text = .{ .style = "mode", .str = "0", .halign = .end, .valign = .center, .wrap = .none, .tint = "#B5B7FF" } },
+            .{ .name = "PressureLabel", .offset = .{ 24, 190 }, .size = .{ .w = 250, .h = 22 }, .text = .{ .style = "tiny", .str = "STARTING CROWD", .halign = .start, .valign = .center, .wrap = .none, .tint = "#ACBECC" } },
+            .{ .name = "Load0", .offset = .{ 24, 215 }, .size = .{ .w = 176, .h = 34 }, .nine = .{ .tex = "plate.png", .border = 2, .tint = "#243346" }, .children = .{
+                .{ .name = "Label", .offset = .{ 4, 2 }, .size = .{ .w = 168, .h = 30 }, .text = .{ .style = "mode", .str = "240", .halign = .center, .valign = .center, .wrap = .none, .tint = "#F6E9CC" } },
+            } },
+            .{ .name = "Load1", .offset = .{ 212, 215 }, .size = .{ .w = 176, .h = 34 }, .nine = .{ .tex = "plate.png", .border = 2, .tint = "#243346" }, .children = .{
+                .{ .name = "Label", .offset = .{ 4, 2 }, .size = .{ .w = 168, .h = 30 }, .text = .{ .style = "mode", .str = "360", .halign = .center, .valign = .center, .wrap = .none, .tint = "#F6E9CC" } },
+            } },
+            .{ .name = "Load2", .offset = .{ 400, 215 }, .size = .{ .w = 176, .h = 34 }, .nine = .{ .tex = "plate.png", .border = 2, .tint = "#243346" }, .children = .{
+                .{ .name = "Label", .offset = .{ 4, 2 }, .size = .{ .w = 168, .h = 30 }, .text = .{ .style = "mode", .str = "480", .halign = .center, .valign = .center, .wrap = .none, .tint = "#F6E9CC" } },
+            } },
+            .{ .name = "Action", .offset = .{ 24, 260 }, .size = .{ .w = 552, .h = 37 }, .nine = .{ .tex = "plate.png", .border = 2, .tint = "#243346" }, .children = .{
+                .{ .name = "Label", .offset = .{ 4, 2 }, .size = .{ .w = 544, .h = 33 }, .text = .{ .style = "mode", .str = "Start siege", .halign = .center, .valign = .center, .wrap = .none, .tint = "#F6E9CC" } },
+            } },
+        } },
+    } },
+}

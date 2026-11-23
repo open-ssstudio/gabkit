@@ -1,0 +1,12 @@
+.{
+    .name = .gabkit_combat_bench,
+    .version = "0.2.0",
+    .fingerprint = 0x4d3d4b2fb0fd135e,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .gabkit = .{ .path = "../.." },
+        .gabkit_ui = .{ .path = "../../ui" },
+        .gabkit_host = .{ .path = "../../host" },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "assets", "baselines", "tools", "reference", "README.md" },
+}

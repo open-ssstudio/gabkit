@@ -2512,3 +2512,48 @@ test "particle layer allocates nothing per warm frame and leaves sprite residenc
     try std.testing.expectEqual(allocated, counter.allocated_bytes);
     try std.testing.expectEqual(sdl_calls, Memory.calls.load(.monotonic));
 }
+
+test "headless drawer batches a cached UI layer and world sprites without a GPU" {
+    var counter = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var drawer = try gpu.HeadlessDrawer.init(counter.allocator(), .{ .max_quads = 16 });
+    defer drawer.deinit();
+    const a = drawer.texture(8, 8);
+    const b = drawer.texture(8, 8);
+    const white: ui.draw.Color = .{ .r = 255, .g = 255, .b = 255, .a = 255 };
+    const rect: ui.draw.Rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 };
+    const commands = [_]ui.draw.Command{
+        .{ .quad = .{ .texture = 0, .src = rect, .dst = rect, .tint = white } },
+        .{ .nine_slice = .{ .texture = 1, .src = rect, .dst = .{ .x = 0, .y = 0, .w = 40, .h = 40 }, .border = 2, .dst_border = 4, .tint = white } },
+    };
+    const textures = [_]?gpu.Texture{ a, b };
+    const world = [_]gpu.World{.{ .sprite = .{ .texture = a, .src = rect, .dst = rect, .tint = white } }};
+    const layers = [_]gpu.Layer{
+        .{ .ui = .{ .commands = &commands, .textures = &textures, .revision = 1 } },
+        .{ .world = &world },
+    };
+    var first: gpu.Stats = undefined;
+    for (0..3) |_| first = try drawer.prepare(64, 64, .{ .layers = &layers });
+    const digest = drawer.digest();
+    try std.testing.expectEqual(@as(usize, 1 + 9 + 1), first.quads);
+    try std.testing.expectEqual(first.quads * 4, first.vertices);
+    try std.testing.expectEqual(@as(usize, 3), first.draws);
+    const warm = counter.allocated_bytes;
+    for (0..3) |_| _ = try drawer.prepare(64, 64, .{ .layers = &layers });
+    try std.testing.expectEqual(warm, counter.allocated_bytes);
+    try std.testing.expectEqual(digest, drawer.digest());
+    // A different frame digests differently.
+    _ = try drawer.prepare(64, 64, .{ .layers = layers[1..] });
+    try std.testing.expect(digest != drawer.digest());
+
+    // So does moving one sprite instance.
+    var sheet_texture = a;
+    sheet_texture.layers = 1;
+    const sheet: gpu.SpriteSheet = .{ .texture = sheet_texture, .regions = @ptrFromInt(0x2000), .region_count = 1 };
+    var instances = [_]gpu.SpriteInstance{.{ .x = 4, .y = 4, .scale = 1, .region = 0 }};
+    const crowd = [_]gpu.Layer{.{ .sprites = .{ .sheet = sheet, .instances = &instances } }};
+    _ = try drawer.prepare(64, 64, .{ .layers = &crowd });
+    const before = drawer.digest();
+    instances[0].x = 9;
+    _ = try drawer.prepare(64, 64, .{ .layers = &crowd });
+    try std.testing.expect(before != drawer.digest());
+}

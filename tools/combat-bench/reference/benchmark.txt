@@ -1,0 +1,4 @@
+GPU NVIDIA GeForce RTX 3060 (vulkan), 4x MSAA
+780 frames, CPU + synchronized GPU, median 0.155 ms, p95 0.201 ms; peak 3846 vertices / 57 draw calls
+HUD: 76 rebuilds, 697 patches; text: 2097152 atlas bytes resident, 11 uploads (2416640 bytes), 0 evictions
+Replay: victory, three waves, 38 HP left. See artifacts/.

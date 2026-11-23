@@ -585,7 +585,9 @@ const RenderPass = struct {
     end_run: usize = 0,
 };
 
-const check_revision = builtin.mode == .debug;
+/// Fingerprint every layer each frame and panic when contents changed without a revision bump: debug builds, or the
+/// host build option `check-revision`. Off (and free) otherwise.
+const check_revision = @import("host_options").check_revision;
 
 fn uiFingerprint(commands: []const draw.Command) u64 {
     var h: hash.Fnv64 = .{};
@@ -667,6 +669,8 @@ const CommandPosition = struct {
 pub const Stats = struct {
     quads: usize,
     draws: usize,
+    /// Vertices the batch holds for the frame (sprite and particle instances are not vertices).
+    vertices: usize = 0,
     passes: usize = 1,
     vertex_upload_bytes: usize = 0,
     paint_upload_bytes: usize = 0,
@@ -795,41 +799,15 @@ pub const Drawer = struct {
     warm_swapchain_target: ?*sdl.SDL_GPUTexture = null,
     warm_swapchain_format: sdl.SDL_GPUTextureFormat = sdl.SDL_GPU_TEXTUREFORMAT_INVALID,
     drawable: ?*DrawableSize = null,
+    /// Set only by `HeadlessDrawer`: no GPU object exists, only the CPU-side frame preparation.
+    headless: bool = false,
+    headless_handles: usize = 0,
 
     pub fn init(a: std.mem.Allocator, device: Device, options: Options) !Drawer {
-        if (options.max_quads == 0 or options.max_uploads == 0 or !std.math.isFinite(options.sdf_spread) or options.sdf_spread <= 0)
-            return error.InvalidDrawerOptions;
-        if (options.sdf_scale_override) |scale|
-            if (!std.math.isFinite(scale) or scale <= 0) return error.InvalidDrawerOptions;
-        if (options.bitmap.layers > options.max_atlas_layers or options.sdf.layers > options.max_atlas_layers)
-            return error.InvalidDrawerOptions;
-        if (options.bitmap.layers > device.max_array_layers or options.sdf.layers > device.max_array_layers) {
-            _ = sdl.SDL_SetError("GabKit initial atlas layer count exceeds device limit %u", device.max_array_layers);
-            return error.AtlasCapacity;
-        }
-        const vertex_bytes = try std.math.mul(u32, options.max_quads, 4 * @sizeOf(batch.Vertex));
-        var drawer: Drawer = allocate: {
-            const geometry = try batch.Batch.init(a, options.max_quads);
-            errdefer geometry.deinit(a);
-            const bitmap = try atlas.Array.init(a, options.bitmap);
-            errdefer a.free(bitmap.pages);
-            const sdf = try atlas.Array.init(a, options.sdf);
-            errdefer a.free(sdf.pages);
-            const regions = try a.alloc(atlas.Region, options.max_uploads);
-            errdefer a.free(regions);
-            const passes = try std.ArrayList(RenderPass).initCapacity(a, 8);
-            break :allocate .{
-                .device = device,
-                .allocator = a,
-                .options = options,
-                .batch = geometry,
-                .passes = passes,
-                .arrays = .{ bitmap, sdf },
-                .regions = regions,
-            };
-        };
+        var drawer = try initCpu(a, device, options);
         errdefer drawer.deinit();
-        try drawer.allocateSlots(&drawer.slots, vertex_bytes);
+        const vertex_bytes = drawer.batch.vertices.len * @sizeOf(batch.Vertex);
+        try drawer.allocateSlots(&drawer.slots, @intCast(vertex_bytes));
         try drawer.reserveAtlasStaging(options.upload_bytes);
         drawer.index = try drawer.makeIndices();
         drawer.pipelines = try .init(device, dev.rgba);
@@ -847,6 +825,45 @@ pub const Drawer = struct {
         }
         drawer.solid = try drawer.loadRgba(&.{ 255, 255, 255, 255 }, 1, 1, 4);
         return drawer;
+    }
+
+    /// A placeholder texture of this size for a headless drawer; each call returns a distinct handle.
+    fn headlessTexture(drawer: *Drawer, w: u32, h: u32) Texture {
+        std.debug.assert(drawer.headless);
+        drawer.headless_handles += 1;
+        return .{ .handle = @ptrFromInt(0x1000 + 0x100 * drawer.headless_handles), .width = w, .height = h, .owner = drawer.device.handle };
+    }
+
+    fn initCpu(a: std.mem.Allocator, device: Device, options: Options) !Drawer {
+        if (options.max_quads == 0 or options.max_uploads == 0 or !std.math.isFinite(options.sdf_spread) or options.sdf_spread <= 0)
+            return error.InvalidDrawerOptions;
+        if (options.sdf_scale_override) |scale|
+            if (!std.math.isFinite(scale) or scale <= 0) return error.InvalidDrawerOptions;
+        if (options.bitmap.layers > options.max_atlas_layers or options.sdf.layers > options.max_atlas_layers)
+            return error.InvalidDrawerOptions;
+        if (options.bitmap.layers > device.max_array_layers or options.sdf.layers > device.max_array_layers) {
+            _ = sdl.SDL_SetError("GabKit initial atlas layer count exceeds device limit %u", device.max_array_layers);
+            return error.AtlasCapacity;
+        }
+        _ = try std.math.mul(u32, options.max_quads, 4 * @sizeOf(batch.Vertex));
+        const geometry = try batch.Batch.init(a, options.max_quads);
+        errdefer geometry.deinit(a);
+        const bitmap = try atlas.Array.init(a, options.bitmap);
+        errdefer a.free(bitmap.pages);
+        const sdf = try atlas.Array.init(a, options.sdf);
+        errdefer a.free(sdf.pages);
+        const regions = try a.alloc(atlas.Region, options.max_uploads);
+        errdefer a.free(regions);
+        const passes = try std.ArrayList(RenderPass).initCapacity(a, 8);
+        return .{
+            .device = device,
+            .allocator = a,
+            .options = options,
+            .batch = geometry,
+            .passes = passes,
+            .arrays = .{ bitmap, sdf },
+            .regions = regions,
+        };
     }
 
     fn allocateSlots(drawer: *Drawer, slots: *[slot_count]Slot, vertex_bytes: u32) !void {
@@ -868,27 +885,29 @@ pub const Drawer = struct {
         }
     }
 
-    pub fn deinit(drawer: *Drawer) void {
+    fn releaseGpu(drawer: *Drawer) void {
         const gpu = drawer.device.handle;
         if (drawer.drawable) |cache| drawer.releaseDrawable(cache);
         drawer.releaseSlots(drawer.slots);
         if (drawer.atlas_staging) |staging| sdl.SDL_ReleaseGPUTransferBuffer(gpu, staging);
-        drawer.queued.deinit(drawer.allocator);
-        drawer.upload_pixels.deinit(drawer.allocator);
         if (drawer.index) |index| sdl.SDL_ReleaseGPUBuffer(gpu, index);
         if (drawer.solid) |solid| drawer.releaseTexture(solid);
         if (drawer.warm_target) |target| sdl.SDL_ReleaseGPUTexture(gpu, target);
         if (drawer.warm_atlas) |texture| sdl.SDL_ReleaseGPUTexture(gpu, texture);
         for (drawer.warm_targets.items) |target| sdl.SDL_ReleaseGPUTexture(gpu, target);
-        drawer.warm_targets.deinit(drawer.allocator);
         if (drawer.warm_swapchain_target) |target| sdl.SDL_ReleaseGPUTexture(gpu, target);
         drawer.pipelines.deinit(drawer.device);
         drawer.swapchain_pipelines.deinit(drawer.device);
         for (drawer.samplers) |s| if (s) |handle| sdl.SDL_ReleaseGPUSampler(gpu, handle);
-        for (drawer.arrays) |array| {
-            if (array.handle) |handle| sdl.SDL_ReleaseGPUTexture(gpu, handle);
-            drawer.allocator.free(array.pages);
-        }
+        for (drawer.arrays) |array| if (array.handle) |handle| sdl.SDL_ReleaseGPUTexture(gpu, handle);
+    }
+
+    pub fn deinit(drawer: *Drawer) void {
+        if (!drawer.headless) drawer.releaseGpu();
+        for (drawer.arrays) |array| drawer.allocator.free(array.pages);
+        drawer.queued.deinit(drawer.allocator);
+        drawer.upload_pixels.deinit(drawer.allocator);
+        drawer.warm_targets.deinit(drawer.allocator);
         drawer.allocator.free(drawer.regions);
         drawer.batch.deinit(drawer.allocator);
         drawer.passes.deinit(drawer.allocator);
@@ -902,12 +921,14 @@ pub const Drawer = struct {
     }
 
     pub fn wait(drawer: *Drawer) !void {
+        std.debug.assert(!drawer.headless);
         try drawer.waitUnfenced();
         for (&drawer.slots) |*slot| try slot.wait(drawer.device);
     }
 
     /// Prime frame submission on the render thread during boot.
     pub fn warm(drawer: *Drawer, options: WarmOptions) !void {
+        std.debug.assert(!drawer.headless);
         const device = drawer.device;
         const gpu = device.handle;
         if (options.target) |target| {
@@ -1264,6 +1285,7 @@ pub const Drawer = struct {
     }
 
     fn uploadPages(drawer: *Drawer, pages: []const RgbaPage, array: bool, options: TextureOptions) !Texture {
+        std.debug.assert(!drawer.headless);
         var w: u32 = 0;
         var h: u32 = 0;
         for (pages) |page| {
@@ -1337,6 +1359,7 @@ pub const Drawer = struct {
     }
 
     pub fn releaseTexture(drawer: *Drawer, texture: Texture) void {
+        std.debug.assert(!drawer.headless);
         drawer.prefix = null;
         sdl.SDL_ReleaseGPUTexture(drawer.device.handle, texture.handle);
     }
@@ -1839,10 +1862,12 @@ pub const Drawer = struct {
             errdefer next_batch.deinit(drawer.allocator);
             next_batch.chunk_vertices = drawer.batch.chunk_vertices;
             var next_slots: [slot_count]Slot = @splat(.{});
-            errdefer drawer.releaseSlots(next_slots);
-            try drawer.allocateSlots(&next_slots, vertex_bytes);
-            try drawer.wait();
-            drawer.releaseSlots(drawer.slots);
+            if (!drawer.headless) {
+                errdefer drawer.releaseSlots(next_slots);
+                try drawer.allocateSlots(&next_slots, vertex_bytes);
+                try drawer.wait();
+                drawer.releaseSlots(drawer.slots);
+            }
             drawer.batch.deinit(drawer.allocator);
             drawer.batch = next_batch;
             drawer.prefix = null;
@@ -1857,6 +1882,15 @@ pub const Drawer = struct {
 
     fn ensureAtlasTextures(drawer: *Drawer) !void {
         for (drawer.queued.items) |item| try drawer.reserveAtlasPage(item.info, item.upload.atlas);
+        if (drawer.headless) {
+            for (&drawer.arrays) |*array| {
+                if (array.count == 0 or (array.handle != null and array.count <= array.size.layers)) continue;
+                array.handle = drawer.headlessTexture(array.size.width, array.size.height).handle;
+                drawer.prefix = null;
+                array.size.layers = @intCast(array.pages.len);
+            }
+            return;
+        }
         const device = drawer.device;
         for (&drawer.arrays) |*array| {
             if (array.count == 0 or (array.handle != null and array.count <= array.size.layers)) continue;
@@ -1989,6 +2023,7 @@ pub const Drawer = struct {
     }
 
     pub fn render(drawer: *Drawer, target: Offscreen, frame: Frame) !Stats {
+        std.debug.assert(!drawer.headless);
         const start = Profile.begin(frame.profile, .setup);
         errdefer {
             if (frame.profile) |p| if (p.on_stage) |onStage| onStage(.outside);
@@ -2000,6 +2035,7 @@ pub const Drawer = struct {
     }
 
     pub fn present(drawer: *Drawer, window: *sdl.SDL_Window, frame: Frame) !Stats {
+        std.debug.assert(!drawer.headless);
         const start = Profile.begin(frame.profile, .setup);
         errdefer {
             if (frame.profile) |p| if (p.on_stage) |onStage| onStage(.outside);
@@ -2156,13 +2192,113 @@ pub const Drawer = struct {
         slot.resident_len = i;
     }
 
+    /// What `prepareCpu` leaves for the GPU half of a frame.
+    const CpuFrame = struct {
+        /// The paint table as bytes; empty when the frame has only the identity entry.
+        paints: []const u8,
+        visible_prefix: usize,
+    };
+
+    /// The CPU half of a frame, shared by the GPU path and `HeadlessDrawer`: batch geometry (reusing the UI prefix
+    /// when the layer allows), advance the paint revision, resolve clips and the visible prefix. Callers roll back
+    /// the atlas and prefix on error.
+    fn prepareCpu(drawer: *Drawer, target: Target, frame: Frame) !CpuFrame {
+        try drawer.prepareFrame(target, frame);
+        const paints: []const u8 = if (drawer.paint_entries.items.len == 1) &.{} else blk: {
+            const bytes = std.mem.sliceAsBytes(drawer.paint_entries.items);
+            if (!std.mem.eql(u8, bytes, drawer.last_paint.items)) {
+                try drawer.last_paint.resize(drawer.allocator, bytes.len);
+                @memcpy(drawer.last_paint.items, bytes);
+                drawer.paint_revision +%= 1;
+            }
+            break :blk bytes;
+        };
+        drawer.batch.resolveClips(drawer.paint_entries.items);
+        return .{ .paints = paints, .visible_prefix = drawer.visiblePrefix() };
+    }
+
+    /// The frame is submitted: its atlas pages are committed and its glyph uploads are consumed.
+    fn commitCpu(drawer: *Drawer) void {
+        for (&drawer.arrays) |*array| array.committed = array.count;
+        drawer.queued.clearRetainingCapacity();
+        drawer.upload_pixels.clearRetainingCapacity();
+    }
+
+    fn quadCount(drawer: *const Drawer) usize {
+        return drawer.batch.used / 4 + drawer.instance_count + drawer.particle_count;
+    }
+
+    /// The draw calls `encodeFrame` issues for the prepared runs, without encoding them. An external layer reports
+    /// its own count when it draws, so it counts none here.
+    fn countDraws(drawer: *const Drawer, visible_prefix: usize) usize {
+        var draws: usize = 0;
+        for (drawer.passes.items) |pass| {
+            const runs = drawer.batch.runs[pass.first_run..pass.end_run];
+            const prefix = if (pass.first_run == 0 and pass.offscreen == null) visible_prefix else 0;
+            if (prefix != 0) for (drawer.visible_runs.items) |run| {
+                if (!run.external) draws += 1;
+            };
+            for (runs[prefix..]) |run| {
+                if (!run.external and drawer.visibleClip(run) != null) draws += 1;
+            }
+        }
+        return draws;
+    }
+
+    /// A digest of the frame the CPU half last prepared: every vertex (positions quantized to 1/64 px, the rest to
+    /// 1/1024), each run's texture (by order of first use, never the handle), clip, count and flags, and every sprite
+    /// and particle instance. Quantizing hides last-bit float noise but cannot make it architecture independent: a
+    /// value within an ulp of a rounding step can still flip, and rotated sprites take their vertices through the
+    /// platform's `@sin`/`@cos` (batch.zig), which differ between libms. It is exact for one toolchain and target,
+    /// which is what a golden needs; the caller must feed it bit-exact inputs. Valid after `render`, `present` or `HeadlessDrawer.prepare` and before the
+    /// next frame, and the same on all three: it is how a headless check proves it matches the real path.
+    pub fn frameDigest(drawer: *const Drawer) u64 {
+        var digest: Digest = .{};
+        const b = &drawer.batch;
+        digest.add(b.used);
+        digest.add(b.run_count);
+        digest.add(drawer.instance_count);
+        digest.add(drawer.particle_count);
+        digest.add(drawer.paint_entries.items.len);
+        for (b.vertices[0..b.used]) |vertex| {
+            digest.value(vertex.xy, 64);
+            digest.value(vertex.uv, 1024);
+            digest.value(vertex.tint, 1);
+            digest.value(vertex.glyph, 1024);
+        }
+        var textures: TextureOrdinals = .{};
+        for (b.runs[0..b.run_count]) |run| {
+            digest.add(if (run.external) 0 else textures.of(run.texture));
+            digest.value(.{ run.array, run.sample, run.sprite_pipeline, run.straight_only, run.paint_slot }, 1);
+            digest.value(.{ run.first, run.base_vertex, run.count, run.instanced, run.external, run.particles }, 1);
+            if (drawer.visibleClip(run)) |clip| {
+                digest.add(1);
+                digest.value(clip, 1);
+            } else digest.add(0);
+        }
+        // Instanced layers: the layer's state and every instance (positions to 1/64 like vertices).
+        for (drawer.sprite_draws.items) |d| {
+            digest.add(textures.of(d.layer.sheet.texture.handle));
+            digest.value(.{ d.base, d.layer.origin, d.layer.scale, d.layer.blend, d.layer.tint, d.layer.flash, d.layer.snap }, 64);
+            digest.add(d.layer.instances.len);
+            for (d.layer.instances) |instance| digest.value(instance, 64);
+        }
+        for (drawer.particle_draws.items) |d| {
+            digest.add(textures.of(d.layer.sheet.texture.handle));
+            digest.value(.{ d.base, d.layer.origin, d.layer.scale, d.layer.blend, d.layer.tint, d.layer.snap }, 64);
+            digest.add(d.layer.instances.len);
+            for (d.layer.instances) |instance| digest.value(instance, 64);
+        }
+        return digest.final();
+    }
+
     fn renderTarget(drawer: *Drawer, target: Target, frame: Frame, pipelines: pipeline.Set, start: u64) !Stats {
         const profile = frame.profile;
         try drawer.waitUnfenced();
         errdefer drawer.prefix = null;
         const device = drawer.device;
         errdefer for (&drawer.arrays) |*array| array.rollback();
-        try drawer.prepareFrame(target, frame);
+        const cpu = try drawer.prepareCpu(target, frame);
         const slot = &drawer.slots[drawer.next_slot];
         try slot.wait(device);
         if (try slot.paint.reserve(device, drawer.paint_entries.items.len, @sizeOf(draw.PaintEntry))) slot.paint_revision = null;
@@ -2176,20 +2312,11 @@ pub const Drawer = struct {
         const ranges = dirty.items[0..dirty.len];
         const vertex_bytes = try drawer.stageVertices(slot, ranges);
 
-        const paints = if (drawer.paint_entries.items.len == 1) &.{} else blk: {
-            const bytes = std.mem.sliceAsBytes(drawer.paint_entries.items);
-            if (!std.mem.eql(u8, bytes, drawer.last_paint.items)) {
-                try drawer.last_paint.resize(drawer.allocator, bytes.len);
-                @memcpy(drawer.last_paint.items, bytes);
-                drawer.paint_revision +%= 1;
-            }
-            break :blk if (slot.paint_revision == drawer.paint_revision) &.{} else bytes;
-        };
+        const paints: []const u8 = if (slot.paint_revision == drawer.paint_revision) &.{} else cpu.paints;
         try slot.paint.stage(device, 0, paints);
         const instance_bytes = try drawer.stageInstances(slot);
         const particle_bytes = try drawer.stageParticles(slot);
-        drawer.batch.resolveClips(drawer.paint_entries.items);
-        const visible_prefix = drawer.visiblePrefix();
+        const visible_prefix = cpu.visible_prefix;
         const staged = Profile.mark(profile, .staging, .acquire, prepared);
         const cmd = try device.command();
         var output = target;
@@ -2245,12 +2372,11 @@ pub const Drawer = struct {
         if (instance_bytes != 0) drawer.markResident(slot);
         if (uploads.len != 0) drawer.atlas_slot = drawer.next_slot;
         drawer.next_slot = (drawer.next_slot + 1) % drawer.slots.len;
-        for (&drawer.arrays) |*array| array.committed = array.count;
-        drawer.queued.clearRetainingCapacity();
-        drawer.upload_pixels.clearRetainingCapacity();
+        drawer.commitCpu();
         return .{
-            .quads = drawer.batch.used / 4 + drawer.instance_count + drawer.particle_count,
+            .quads = drawer.quadCount(),
             .draws = draws,
+            .vertices = drawer.batch.used,
             .passes = drawer.passes.items.len,
             .vertex_upload_bytes = vertex_bytes,
             .paint_upload_bytes = paints.len,
@@ -2429,6 +2555,101 @@ pub const Drawer = struct {
             }
         }
         return draws;
+    }
+};
+
+/// Texture handles numbered by order of first use, so a digest never contains a pointer. A frame with more than 256
+/// distinct textures numbers the rest 257.
+const TextureOrdinals = struct {
+    seen: [256]?*sdl.SDL_GPUTexture = @splat(null),
+
+    fn of(t: *TextureOrdinals, handle: *sdl.SDL_GPUTexture) u64 {
+        for (&t.seen, 1..) |*slot, ordinal| {
+            if (slot.* == null) slot.* = handle;
+            if (slot.* == handle) return ordinal;
+        }
+        return t.seen.len + 1;
+    }
+};
+
+/// Order-sensitive 64-bit digest for `Drawer.frameDigest`; floats are quantized to absorb last-bit noise.
+const Digest = struct {
+    state: u64 = 0xcbf29ce484222325,
+
+    fn add(d: *Digest, v: u64) void {
+        d.state = (std.math.rotl(u64, d.state, 5) ^ v) *% 0x9e3779b97f4a7c15;
+    }
+
+    fn value(d: *Digest, v: anytype, comptime scale: f32) void {
+        const T = @TypeOf(v);
+        switch (@typeInfo(T)) {
+            .float => {
+                const scaled = @round(v * scale);
+                d.add(if (std.math.isNan(scaled)) 0 else @bitCast(@as(i64, @intFromFloat(std.math.clamp(scaled, -1e15, 1e15)))));
+            },
+            .int => |info| d.add(if (info.signedness == .signed) @bitCast(@as(i64, v)) else v),
+            .bool => d.add(@intFromBool(v)),
+            .@"enum" => d.add(@backingInt(v)),
+            .array => for (v) |item| d.value(item, scale),
+            .@"struct" => inline for (@typeInfo(T).@"struct".field_names) |name| d.value(@field(v, name), scale),
+            else => @compileError("Digest cannot hash " ++ @typeName(T)),
+        }
+    }
+
+    fn final(d: Digest) u64 {
+        var z = d.state;
+        z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+        z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+        return z ^ (z >> 31);
+    }
+};
+
+/// A drawer with no GPU behind it, for hermetic CPU-side checks and benchmarks. `prepare` runs the very code `render`
+/// runs before it touches the GPU (`Drawer.prepareCpu`: glyph queueing, atlas bookkeeping, geometry batching, UI
+/// prefix caching, paint revisions, clip resolution) and counts the draws `encodeFrame` would issue. Every texture
+/// handle is a placeholder that nothing dereferences, and the wrapper exposes nothing that would hand one to SDL.
+pub const HeadlessDrawer = struct {
+    /// The drawer the CPU half runs on. Never call its GPU methods (`render`, `present`, `wait`, loaders): the
+    /// device behind it does not exist, and they assert it.
+    inner: Drawer,
+
+    pub fn init(a: std.mem.Allocator, options: Options) !HeadlessDrawer {
+        const fake: Device = .{ .handle = @ptrFromInt(0x1000), .metal = false, .max_array_layers = 2048, .max_compute_threads = 0 };
+        var drawer = try Drawer.initCpu(a, fake, options);
+        drawer.headless = true;
+        drawer.solid = drawer.headlessTexture(1, 1);
+        return .{ .inner = drawer };
+    }
+
+    pub fn deinit(h: *HeadlessDrawer) void {
+        h.inner.deinit();
+    }
+
+    /// A placeholder texture of this size; each call returns a distinct handle.
+    pub fn texture(self: *HeadlessDrawer, w: u32, h: u32) Texture {
+        return self.inner.headlessTexture(w, h);
+    }
+
+    /// The CPU half of `Drawer.render` for a `width` x `height` target. The frame counts as submitted.
+    pub fn prepare(h: *HeadlessDrawer, width: u32, height: u32, frame: Frame) !Stats {
+        const drawer = &h.inner;
+        try drawer.queueFrameText(frame.text);
+        errdefer drawer.prefix = null;
+        errdefer for (&drawer.arrays) |*array| array.rollback();
+        const cpu = try drawer.prepareCpu(.{ .width = width, .height = height }, frame);
+        const stats: Stats = .{
+            .quads = drawer.quadCount(),
+            .draws = drawer.countDraws(cpu.visible_prefix),
+            .vertices = drawer.batch.used,
+            .passes = drawer.passes.items.len,
+        };
+        drawer.commitCpu();
+        return stats;
+    }
+
+    /// See `Drawer.frameDigest`.
+    pub fn digest(h: *const HeadlessDrawer) u64 {
+        return h.inner.frameDigest();
     }
 };
 
