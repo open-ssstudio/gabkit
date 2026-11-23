@@ -1,0 +1,6 @@
+.{
+    .astc = .none,
+    .filter = .nearest,
+    .mips = true,
+    .premultiply = true,
+}

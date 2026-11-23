@@ -1,0 +1,85 @@
+//! Opens a baked asset pack (`gk-asset-bake`, docs/assets.md) through `host.assets` and hands payloads to the existing
+//! loaders. The pack lives in one 16-byte-aligned allocation for as long as it is open; every payload is a slice of it,
+//! so lookups and the borrowed slices allocate nothing.
+
+const std = @import("std");
+const gk_assets = @import("gk_assets");
+const host_assets = @import("assets.zig");
+const drawer_mod = @import("gpu/drawer.zig");
+
+pub const Error = host_assets.Error || gk_assets.Error || gk_assets.texture.Error || std.mem.Allocator.Error || error{ NotFound, WrongKind, ShortRead };
+
+pub const Id = gk_assets.Id;
+
+pub const Texture = struct {
+    texture: drawer_mod.Texture,
+    /// The filter the asset's import settings asked for.
+    filter: drawer_mod.Filter,
+    /// The pixels were premultiplied at bake time (blend with premultiplied alpha).
+    premultiplied: bool,
+    /// Size from the bake; 0 when the baker did not know it (JPEG).
+    width: u16,
+    height: u16,
+};
+
+pub const Pack = struct {
+    allocator: std.mem.Allocator,
+    bytes: []align(gk_assets.alignment) u8,
+    view: gk_assets.Pack,
+
+    /// Reads `rel_path` (relative to the `host.assets` root, e.g. `"main.gkpack"`) and validates its structure. Call
+    /// `verify` as well for a content-hash check.
+    pub fn open(allocator: std.mem.Allocator, rel_path: []const u8) Error!Pack {
+        const len = try host_assets.size(rel_path);
+        const bytes = try allocator.alignedAlloc(u8, .fromByteUnits(gk_assets.alignment), len);
+        errdefer allocator.free(bytes);
+        if (try host_assets.readInto(rel_path, bytes) != len) return error.ShortRead;
+        return .{ .allocator = allocator, .bytes = bytes, .view = try gk_assets.Pack.parse(bytes) };
+    }
+
+    pub fn close(pack: *Pack) void {
+        pack.allocator.free(pack.bytes);
+        pack.* = undefined;
+    }
+
+    pub fn verify(pack: Pack) gk_assets.Error!void {
+        return pack.view.verify();
+    }
+
+    /// The payload of asset `id`, which must be of `kind`.
+    pub fn payload(pack: Pack, id: Id, kind: gk_assets.Kind) error{ NotFound, WrongKind }![]const u8 {
+        const asset = pack.view.find(id) orelse return error.NotFound;
+        if (asset.kind != kind) return error.WrongKind;
+        return asset.payload;
+    }
+
+    /// Uploads a texture asset: PNG, JPEG or ASTC bytes go to `Drawer.loadImage` / `loadImageArray` with the mip
+    /// request from the asset's import settings.
+    pub fn loadTexture(pack: Pack, drawer: *drawer_mod.Drawer, id: Id) Error!Texture {
+        const parsed = try gk_assets.texture.parse(try pack.payload(id, .texture));
+        const options: drawer_mod.TextureOptions = .{ .mips = parsed.header.mips };
+        const texture = switch (parsed.header.format) {
+            .png, .jpeg => try drawer.loadImage(parsed.image, options),
+            .astc => try drawer.loadImageArray(&.{parsed.image}, options),
+        };
+        return .{
+            .texture = texture,
+            .filter = if (parsed.header.nearest) .point else .linear,
+            .premultiplied = parsed.header.premultiplied,
+            .width = parsed.header.width,
+            .height = parsed.header.height,
+        };
+    }
+
+    /// Fills `out` with the image pages of sprite set `set` (PNG, or ASTC pages when `astc`) and returns the used
+    /// prefix, ready for `Drawer.loadSpriteSheet`. Fails when the set has more pages than `out` holds.
+    pub fn spritePages(pack: Pack, set: Id, astc: bool, out: [][]const u8) error{ NotFound, TooManyPages }![][]const u8 {
+        var n: usize = 0;
+        while (pack.view.findKind(gk_assets.pageId(set, @intCast(n), astc), .sprite_page)) |page| : (n += 1) {
+            if (n == out.len) return error.TooManyPages;
+            out[n] = page.payload;
+        }
+        if (n == 0) return error.NotFound;
+        return out[0..n];
+    }
+};

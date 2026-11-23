@@ -274,10 +274,14 @@ pub fn build(b: *std.Build) void {
     const army_art = addArt(b, stb, "army-gen", "tools/army-gen.zig", "army-art");
 
     const gabkit_dep = b.dependency("gabkit", .{ .target = target, .optimize = optimize });
-    const horde_set = gabkit_build.addSpriteSet(b, gabkit_dep, .{ .name = "horde", .source = horde_art, .page_size = 384, .page_count = 3 });
+    // The horde demo's sprite set goes through the unified asset bake: a `horde.sprites` folder with its import settings.
+    const horde_root = b.addWriteFiles();
+    _ = horde_root.addCopyDirectory(horde_art, "horde.sprites", .{});
+    _ = horde_root.add("horde.sprites.import.zon", ".{ .page_size = 384 }\n");
+    const horde_set = gabkit_build.addAssets(b, gabkit_dep, .{ .source = horde_root.getDirectory(), .cache_name = "horde", .packs = &.{"main"} });
     const army_set = gabkit_build.addSpriteSet(b, gabkit_dep, .{ .name = "army", .source = army_art, .page_size = 1024, .page_count = 1 });
 
-    const horde = addDemo(b, native, gabkit_dep, horde_set, "horde");
+    const horde = addHordeDemo(b, native, gabkit_dep, horde_set);
     b.installArtifact(horde);
     const horde_run = b.addRunArtifact(horde);
     horde_run.addPassthruArgs();
@@ -287,7 +291,7 @@ pub fn build(b: *std.Build) void {
     horde_step.dependOn(&horde_run.step);
 
     // The check only needs the debug modules `zig build test` already compiles.
-    const horde_check = b.addRunArtifact(addDemo(b, debug, gabkit_dep, horde_set, "horde"));
+    const horde_check = b.addRunArtifact(addHordeDemo(b, debug, gabkit_dep, horde_set));
     horde_check.addArg("--check");
     horde_check.stdio = .inherit;
     horde_check.setCwd(b.path(".."));
@@ -779,6 +783,7 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
             .{ .name = "gk_ui", .module = ui.module("gk_ui") },
             .{ .name = "gk_ui_text", .module = ui.module("gk_ui_text") },
             .{ .name = "gk_hash", .module = gabkit.module("gk_hash") },
+            .{ .name = "gk_assets", .module = gabkit.module("gk_assets") },
             .{ .name = "gk_ui_policy", .module = gabkit.module("gk_ui_policy") },
         },
     });
@@ -921,9 +926,7 @@ fn addDemo(
     set: gabkit_build.BakedSpriteSet,
     name: []const u8,
 ) *std.Build.Step.Compile {
-    const demo = executable(b, m, name, b.fmt("tools/{s}.zig", .{name}));
-    demo.root_module.addImport("gk_rng", m.rng);
-    demo.root_module.addImport("gk_anim", gabkit.module("gk_anim"));
+    const demo = demoExecutable(b, m, gabkit, name);
     demo.root_module.addImport(b.fmt("{s}_set", .{name}), set.zig_module);
     demo.root_module.addAnonymousImport(b.fmt("{s}_blob", .{name}), .{ .root_source_file = set.blob });
     for (set.pages, 0..) |page, i| {
@@ -932,6 +935,26 @@ fn addDemo(
     const options = b.addOptions();
     options.addOption(usize, "page_count", set.pages.len);
     demo.root_module.addOptions(b.fmt("{s}_options", .{name}), options);
+    return demo;
+}
+
+/// The horde demo reads its sprite set from `main.gkpack` of an asset bake. `page_count` is what the demo's
+/// `horde.sprites` folder bakes to at its page size; the demo checks the pack against it.
+fn addHordeDemo(b: *std.Build, m: Modules, gabkit: *std.Build.Dependency, baked: gabkit_build.BakedAssets) *std.Build.Step.Compile {
+    const demo = demoExecutable(b, m, gabkit, "horde");
+    demo.root_module.addImport("assets", baked.zig_module);
+    demo.root_module.addImport("gk_assets", m.host.import_table.get("gk_assets").?);
+    demo.root_module.addAnonymousImport("horde_pack", .{ .root_source_file = baked.pack(b, "main") });
+    const options = b.addOptions();
+    options.addOption(usize, "page_count", 3);
+    demo.root_module.addOptions("horde_options", options);
+    return demo;
+}
+
+fn demoExecutable(b: *std.Build, m: Modules, gabkit: *std.Build.Dependency, name: []const u8) *std.Build.Step.Compile {
+    const demo = executable(b, m, name, b.fmt("tools/{s}.zig", .{name}));
+    demo.root_module.addImport("gk_rng", m.rng);
+    demo.root_module.addImport("gk_anim", gabkit.module("gk_anim"));
     return demo;
 }
 

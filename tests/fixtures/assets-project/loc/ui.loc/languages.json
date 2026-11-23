@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "source": "en",
+  "tables": ["UI", "Combat"],
+  "locales": [
+    { "code": "en", "name": "English" },
+    { "code": "vi-VN", "name": "Vietnamese (Vietnam)", "number": { "decimal": ",", "group": ".", "percent": "{}%" } },
+    { "code": "ja", "name": "Japanese" }
+  ]
+}

@@ -72,6 +72,7 @@ Source: GabCore (`Hexpion/GabCore`) at `d1935e7e` on `feat/hex-collections`, rea
 | D6 | ResourceManager | 2.0k | Optional (cache core) | S–M | | |
 | D7 | GParticle | 1.9k | Port lease pool only; particles are new ([particles.md](particles.md)) | M | | |
 | D8 | [Frame-by-frame sprites](anim.md) | – | Built in GabKit | – |  |  |
+| D9 | [Unified asset bake](assets.md) (Addressables / asset pipeline) | – | Built in GabKit (new design) | – |  |  |
 | E1 | [Server / CAS auth](auth.md) | 6.5k | Built in GabKit (new design) | L | | ● |
 | E2 | [IAP (Purchasing)](store.md) | 1.1k | Built in GabKit (new design) | M | | ● |
 | E3 | Ads | 0.5k | Host | – | | |

@@ -15,6 +15,7 @@ pub const sequencing = @import("gk_sequencing");
 pub const motion = @import("gk_motion");
 pub const ui_policy = @import("gk_ui_policy");
 pub const particles = @import("gk_particles");
+pub const assets = @import("gk_assets");
 pub const loc = @import("gk_loc");
 pub const numfmt = @import("gk_numfmt");
 pub const store = @import("gk_store");

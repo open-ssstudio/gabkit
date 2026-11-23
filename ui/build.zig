@@ -43,6 +43,7 @@ pub fn build(b: *std.Build) void {
     tests.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = ui })).step);
     const bake = tool(b, ui, "ui-bake", "tools/bake.zig");
     b.installArtifact(bake);
+    addAssetTests(b, gabkit, ui, bake, tests);
     b.installArtifact(tool(b, ui, "ui-reload-check", "tools/reload_check.zig"));
 
     const importer = tool(b, ui, "ui-import", "tools/import.zig");
@@ -368,6 +369,45 @@ fn addHostTools(b: *std.Build, tests: *std.Build.Step, bake: *std.Build.Step.Com
         run.addPassthruArgs();
         b.step("shot", "Render a UI element to PNG").dependOn(&run.step);
     }
+}
+
+/// The unified asset bake with a UI bundle: the whole fixture project through the executable (incremental proof), and
+/// the UI bundle through `addAssets` inside the Zig build cache, compiled against its packs and generated bindings.
+fn addAssetTests(b: *std.Build, gabkit: *std.Build.Dependency, ui: *std.Build.Module, bake: *std.Build.Step.Compile, tests: *std.Build.Step) void {
+    const step = b.step("test-assets", "Bake the asset fixture project with ui-bake: incremental proof and build helper");
+    const e2e = b.addRunFile(gabkit.namedLazyPath("gk-asset-bake-e2e"));
+    e2e.addFileArg(gabkit.namedLazyPath("gk-asset-bake"));
+    e2e.addDirectoryArg2(gabkit.path("tests/fixtures/assets-project"), .{ .make_absolute = true });
+    e2e.addDirectoryArg2(@import("gabkit").localCacheDir(b, "asset-bake-e2e-ui"), .{ .make_absolute = true });
+    e2e.addArg("--ui-bake");
+    e2e.addFileArg(bake.getEmittedBin());
+    e2e.addArg("--overlay");
+    e2e.addDirectoryArg2(gabkit.path("tests/fixtures/assets-project-ui"), .{ .make_absolute = true });
+    e2e.has_side_effects = true;
+    step.dependOn(&e2e.step);
+
+    const gabkit_build = @import("gabkit");
+    const baked = gabkit_build.addAssets(b, gabkit, .{
+        .source = gabkit.path("tests/fixtures/assets-project-ui"),
+        .cache_name = "ui-test",
+        .packs = &.{"main"},
+        .ui_bake = bake.getEmittedBin(),
+        .imports = &.{.{ .name = "gk_ui", .module = ui }},
+    });
+    const test_module = b.createModule(.{
+        .root_source_file = b.path("tools/assets_test.zig"),
+        .target = ui.resolved_target.?,
+        .optimize = ui.optimize.?,
+        .imports = &.{
+            .{ .name = "gk_ui", .module = ui },
+            .{ .name = "gk_assets", .module = gabkit.module("gk_assets") },
+            .{ .name = "assets", .module = baked.zig_module },
+        },
+    });
+    test_module.addAnonymousImport("main.gkpack", .{ .root_source_file = baked.pack(b, "main") });
+    const run = b.addRunArtifact(b.addTest(.{ .root_module = test_module }));
+    step.dependOn(&run.step);
+    tests.dependOn(step);
 }
 
 fn tool(b: *std.Build, ui: *std.Build.Module, name: []const u8, path: []const u8) *std.Build.Step.Compile {

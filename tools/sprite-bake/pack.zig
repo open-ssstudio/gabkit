@@ -214,14 +214,17 @@ pub fn pack(a: Allocator, sources: []const Source, opts: Options, scale: Scale) 
                 if (x >= @as(usize, tile.image.width) + 2 * opts.padding) break;
                 const sx: usize = @min(x -| opts.padding, tile.image.width - 1);
                 var sample = tile.image.pixels[sy * tile.image.width + sx];
-                if (opts.premultiply and identity) {
-                    for (sample[0..3]) |*channel| channel.* = @intCast((@as(u16, channel.*) * sample[3] + 127) / 255);
-                }
+                if (opts.premultiply and identity) premultiplyPixel(&sample);
                 pixels[tile.page][(@as(usize, tile.rect.y) + y) * page.width + tile.rect.x + x] = sample;
             }
         }
     }
     return .{ .regions = regions, .images = images };
+}
+
+/// Premultiplies one straight-alpha RGBA pixel in place, rounding to nearest.
+pub fn premultiplyPixel(pixel: *[4]u8) void {
+    for (pixel[0..3]) |*channel| channel.* = @intCast((@as(u16, channel.*) * pixel[3] + 127) / 255);
 }
 
 /// Extent of a tile plus its extrusion, rounded up to whole ASTC blocks when baking ASTC.
@@ -236,7 +239,7 @@ fn scaledPivot(pivot: f32, scale: Scale) f32 {
     return @floatCast(numerator / @as(f128, @floatFromInt(scale.den)));
 }
 
-fn downscale(a: Allocator, src: Source, scale: Scale, premultiply: bool) !Source {
+pub fn downscale(a: Allocator, src: Source, scale: Scale, premultiply: bool) !Source {
     const num: u64 = scale.num;
     const den: u64 = scale.den;
     const left: u64 = src.trim_x;

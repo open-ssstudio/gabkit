@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "source": { "type": "item", "id": "1001" },
+      "targets": [ { "type": "keyword", "id": "106" } ]
+    },
+    {
+      "source": { "type": "item", "id": "1002" },
+      "targets": []
+    }
+  ]
+}
