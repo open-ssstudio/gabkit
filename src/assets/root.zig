@@ -188,6 +188,47 @@ pub const Pack = struct {
     }
 };
 
+/// How an id differs between two packs (`diff`).
+pub const ChangeKind = enum { added, removed, changed };
+
+pub const Change = struct {
+    id: Id,
+    kind: ChangeKind,
+    /// The asset's kind in the new pack (the old one for `removed`).
+    asset_kind: Kind,
+    /// Set for `changed` when the kind of the id differs between the packs.
+    kind_changed: bool = false,
+};
+
+/// Compares two packs entry by entry (both tables are sorted, so this is one merge pass, no allocation besides `out`)
+/// and appends one `Change` per id that was added, removed, or whose content hash, kind or flags differ. Ids found in
+/// both packs with equal hash, kind and flags are not reported: that is the A3 hot-reload rule, the payload bytes are
+/// never read. The hot-reload watcher feeds the result to its per-kind reloaders; `old == null` reports every entry
+/// of `new` as added.
+pub fn diff(a: Allocator, old: ?Pack, new: Pack, out: *std.ArrayList(Change)) Allocator.Error!void {
+    const old_count: u32 = if (old) |o| o.count else 0;
+    var i: u32 = 0;
+    var j: u32 = 0;
+    while (i < old_count or j < new.count) {
+        const oe = if (i < old_count) old.?.at(i) else null;
+        const ne = if (j < new.count) new.at(j) else null;
+        if (oe != null and (ne == null or oe.?.id < ne.?.id)) {
+            try out.append(a, .{ .id = oe.?.id, .kind = .removed, .asset_kind = oe.?.kind });
+            i += 1;
+        } else if (ne != null and (oe == null or ne.?.id < oe.?.id)) {
+            try out.append(a, .{ .id = ne.?.id, .kind = .added, .asset_kind = ne.?.kind });
+            j += 1;
+        } else {
+            const o = oe.?;
+            const n = ne.?;
+            if (o.content_hash != n.content_hash or o.kind != n.kind or o.flags != n.flags or o.payload.len != n.payload.len)
+                try out.append(a, .{ .id = n.id, .kind = .changed, .asset_kind = n.kind, .kind_changed = o.kind != n.kind });
+            i += 1;
+            j += 1;
+        }
+    }
+}
+
 pub const NewEntry = struct {
     id: Id,
     kind: Kind,

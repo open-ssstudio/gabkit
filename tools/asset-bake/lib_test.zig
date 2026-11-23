@@ -181,6 +181,7 @@ const fake_ui_bake =
     \\printf 'pub const ui = 1;\n' > "$zig"
     \\printf '%s\n%s\n' "$src/a.ui.zon" "$root/palette.json" > "$deps"
     \\[ -e "$root/touch-me" ] && printf 'changed by someone else' > "$root/palette.json"
+    \\[ -e "$root/touch-old" ] && { printf 'changed by someone else' > "$root/palette.json"; touch -d '2001-01-01 00:00:00' "$root/palette.json"; }
     \\exit 0
     \\
 ;
@@ -190,7 +191,7 @@ fn addUi(p: *Project, root: []const u8, palette: []const u8) !void {
     try p.write(try std.fs.path.join(a, &.{ root, "u.ui/a.ui.zon" }), ".{}");
     try p.write(try std.fs.path.join(a, &.{ root, "u.ui/btn.dat" }), "button v1");
     try p.write(try std.fs.path.join(a, &.{ root, "palette.json" }), palette);
-    try p.write(try std.fs.path.join(a, &.{ root, "folder.import.zon" }), ".{ .ignore = .{ \"palette.json\", \"touch-me\", \"slow\" } }");
+    try p.write(try std.fs.path.join(a, &.{ root, "folder.import.zon" }), ".{ .ignore = .{ \"palette.json\", \"touch-me\", \"touch-old\", \"slow\" } }");
 }
 
 /// Writes the stand-in `ui-bake` next to the project; returns its path.
@@ -253,7 +254,7 @@ test "an input edited while its bundle bakes is not recorded as current" {
     try p.write("src/touch-me", "");
     const racy = try p.bake(.{ .ui_bake = ui });
     try std.testing.expectEqual(lib.Status.ok, racy.outcome.status);
-    try std.testing.expect(has(racy.err, "changed while the bundle was being baked"));
+    try std.testing.expect(has(racy.err, "changed while the asset was being baked"));
     try std.testing.expect(!p.exists("cache/state.txt"));
     // Nothing stale is served afterwards: the next bake sees the new palette and bakes again, and then it settles.
     try p.tmp.dir.deleteFile(std.testing.io, "src/touch-me");
@@ -261,6 +262,97 @@ test "an input edited while its bundle bakes is not recorded as current" {
     try std.testing.expect(again.outcome.baked >= 1);
     const settled = try p.bake(.{ .ui_bake = ui });
     try std.testing.expect(settled.outcome.up_to_date);
+}
+
+test "a recorded dependency edited during the bake is caught by its content even when its file time did not move" {
+    try skipWithoutShell();
+    const p = try Project.init();
+    defer p.deinit();
+    const ui = try installFakeUiBake(p);
+    try addUi(p, "src", "palette one");
+    // The first bake records the bundle's dependencies.
+    const first = try p.bake(.{ .ui_bake = ui });
+    try std.testing.expectEqual(@as(u32, 3), first.outcome.baked + first.outcome.cached);
+    try std.testing.expect(!has(first.err, "changed while"));
+    // The stand-in rewrites the palette during the bake and restores its old file time (a coarse file system, or a
+    // writer that preserves times): only the content shows it.
+    try p.write("src/touch-old", "");
+    try p.write("src/palette.json", "palette two");
+    const racy = try p.bake(.{ .ui_bake = ui });
+    try std.testing.expect(has(racy.err, "changed while the asset was being baked"));
+    try p.tmp.dir.deleteFile(std.testing.io, "src/touch-old");
+    const settle = try p.bake(.{ .ui_bake = ui });
+    try std.testing.expect(!has(settle.err, "changed while"));
+    const done = try p.bake(.{ .ui_bake = ui });
+    try std.testing.expect(done.outcome.up_to_date);
+}
+
+test "a file time in the future neither warns nor keeps a bake from being cached" {
+    try skipWithoutShell();
+    const p = try Project.init();
+    defer p.deinit();
+    const ui = try installFakeUiBake(p);
+    try addUi(p, "src", "palette one");
+    var file = try p.tmp.dir.openFile(std.testing.io, "src/palette.json", .{ .mode = .read_write });
+    defer file.close(std.testing.io);
+    const hour: i96 = 3600 * std.time.ns_per_s;
+    const future = Io.Timestamp.now(std.testing.io, .real).addDuration(.{ .nanoseconds = hour });
+    try file.setTimestamps(std.testing.io, .{ .modify_timestamp = .{ .new = future } });
+    const first = try p.bake(.{ .ui_bake = ui });
+    try std.testing.expect(!has(first.err, "changed while"));
+    const second = try p.bake(.{ .ui_bake = ui });
+    try std.testing.expect(second.outcome.up_to_date);
+}
+
+test "the bake window ignores file times from the future and from before the bake" {
+    const s: i96 = 1000 * std.time.ns_per_s;
+    try std.testing.expect(lib.mtimeInBakeWindow(s + 1, s, s + 5));
+    try std.testing.expect(lib.mtimeInBakeWindow(s + 6, s, s + 5)); // within the slack: a coarse file system rounded up
+    try std.testing.expect(!lib.mtimeInBakeWindow(s - 1, s, s + 5));
+    try std.testing.expect(!lib.mtimeInBakeWindow(s + 3600 * std.time.ns_per_s, s, s + 5));
+}
+
+const Edit = struct {
+    p: *Project,
+    asset: []const u8,
+    path: []const u8,
+    to: []const u8,
+    fired: bool = false,
+
+    fn hook(userdata: ?*anyopaque, asset_path: []const u8) void {
+        const e: *Edit = @ptrCast(@alignCast(userdata.?));
+        if (e.fired or !std.mem.eql(u8, asset_path, e.asset)) return;
+        e.fired = true;
+        e.p.write(e.path, e.to) catch @panic("edit failed");
+    }
+};
+
+test "an input edited between keying and baking is never stored under the old key" {
+    const p = try Project.init();
+    defer p.deinit();
+    var edit: Edit = .{ .p = p, .asset = "a.ogg", .path = "src/a.ogg", .to = "OggS-edited" };
+    // The edit lands after the keys were computed (the watcher's window): the baked object holds the new bytes.
+    var out: Io.Writer.Allocating = .init(p.arena.allocator());
+    var err: Io.Writer.Allocating = .init(p.arena.allocator());
+    const racy = try lib.run(std.testing.allocator, std.testing.io, .{
+        .source = p.path("src"),
+        .out = p.path("out"),
+        .cache = p.path("cache"),
+        .identity = .{ 1, 2 },
+        .before_bake = Edit.hook,
+        .before_bake_userdata = &edit,
+    }, &out.writer, &err.writer);
+    try std.testing.expect(edit.fired);
+    try std.testing.expectEqual(lib.Status.ok, racy.status);
+    try std.testing.expect(has(err.written(), "changed while the asset was being baked"));
+    try std.testing.expect(!p.exists("cache/state.txt"));
+    // Undo the edit exactly (save, then Ctrl+Z): the old key must not serve the object that was baked from the edit.
+    try p.write("src/a.ogg", "OggS-a");
+    const undone = try p.bake(.{});
+    try std.testing.expectEqual(lib.Status.ok, undone.outcome.status);
+    const pack = try p.read("out/main.gkpack");
+    try std.testing.expect(std.mem.find(u8, pack, "OggS-a") != null);
+    try std.testing.expect(std.mem.find(u8, pack, "OggS-edited") == null);
 }
 
 fn runLoop(p: *Project, ui: []const u8, check: bool, rounds: usize, failures: *std.atomic.Value(u32)) void {

@@ -194,3 +194,54 @@ test "entry offsets are computed in usize" {
     try std.testing.expectEqual(@as(usize, assets.header_size) + @as(usize, last) * assets.entry_size, assets.entryOffset(last));
     try std.testing.expect(assets.entryOffset(last) > std.math.maxInt(u32));
 }
+
+test "diff reports added, removed and changed ids by content hash, kind and flags" {
+    const a = std.testing.allocator;
+    const hero = assets.idOfPath("hero.png");
+    const click = assets.idOfPath("click.ogg");
+    const gone = assets.idOfPath("gone.raw");
+    const fresh = assets.idOfPath("fresh.raw");
+    const same = assets.idOfPath("same.raw");
+    const old_bytes = try assets.build(a, &.{
+        .{ .id = hero, .kind = .texture, .payload = "AAAA" },
+        .{ .id = click, .kind = .audio, .payload = "OggS" },
+        .{ .id = gone, .kind = .raw, .payload = "x" },
+        .{ .id = same, .kind = .raw, .payload = "same" },
+    });
+    defer a.free(old_bytes);
+    const new_bytes = try assets.build(a, &.{
+        .{ .id = hero, .kind = .texture, .payload = "BBBB" }, // content changed
+        .{ .id = click, .kind = .audio, .flags = assets.flag_stream, .payload = "OggS" }, // flags only
+        .{ .id = fresh, .kind = .raw, .payload = "new" },
+        .{ .id = same, .kind = .raw, .payload = "same" },
+    });
+    defer a.free(new_bytes);
+    var out: std.ArrayList(assets.Change) = .empty;
+    defer out.deinit(a);
+    try assets.diff(a, try Pack.parse(old_bytes), try Pack.parse(new_bytes), &out);
+    try std.testing.expectEqual(@as(usize, 4), out.items.len);
+    var seen: [4]bool = @splat(false);
+    for (out.items) |c| {
+        if (c.id == hero) {
+            try std.testing.expectEqual(assets.ChangeKind.changed, c.kind);
+            seen[0] = true;
+        } else if (c.id == click) {
+            try std.testing.expectEqual(assets.ChangeKind.changed, c.kind);
+            seen[1] = true;
+        } else if (c.id == gone) {
+            try std.testing.expectEqual(assets.ChangeKind.removed, c.kind);
+            seen[2] = true;
+        } else if (c.id == fresh) {
+            try std.testing.expectEqual(assets.ChangeKind.added, c.kind);
+            seen[3] = true;
+        } else return error.UnexpectedChange;
+    }
+    for (seen) |s| try std.testing.expect(s);
+
+    // Identical packs and a first load.
+    out.clearRetainingCapacity();
+    try assets.diff(a, try Pack.parse(old_bytes), try Pack.parse(old_bytes), &out);
+    try std.testing.expectEqual(@as(usize, 0), out.items.len);
+    try assets.diff(a, null, try Pack.parse(old_bytes), &out);
+    try std.testing.expectEqual(@as(usize, 4), out.items.len);
+}

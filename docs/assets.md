@@ -94,7 +94,7 @@ exe.root_module.addAnonymousImport("main.gkpack", .{ .root_source_file = assets.
 `addAssets` snapshots the source folder, runs the baker as a build step and exposes `directory` (all outputs),
 `pack(b, name)` and `zig_module`. Its incremental cache lives in the build's local cache, `asset-bake/<cache_name>` (so `--cache-dir` and
 `ZIG_LOCAL_CACHE_DIR` apply, and nothing is written into the source tree). `cache_name` defaults to a hash that identifies `source` (owning package and path, or the generated-file index);
-two `addAssets` calls in one build need different names (a repeated one is a build error), because two roots sharing a
+for a generated source (the output of another build step) that is its index in the build graph, so adding or reordering steps renames the default, starts a cold cache and orphans the old directory: pass `.cache_name` explicitly there. Two `addAssets` calls in one build need different names (a repeated one is a build error), because two roots sharing a
 cache would prune each other's objects. The Zig build cache still skips the whole step when the source did not change.
 Hence an edited file bakes only its own asset even though the step reruns: `1 baked, 12 cached`.
 

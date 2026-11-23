@@ -38,6 +38,10 @@ pub const Options = struct {
     /// of the running executable (`executableIdentity`), which is right for a game's own baker built around this
     /// library too.
     identity: ?Key = null,
+    /// Testing seam: called with the asset's path just before it is baked (after every key was computed), so a test can
+    /// edit a source inside the window between keying and baking.
+    before_bake: ?*const fn (userdata: ?*anyopaque, asset_path: []const u8) void = null,
+    before_bake_userdata: ?*anyopaque = null,
 };
 
 /// A hash of the running executable: a rebuilt baker may bake differently, so it invalidates the cache.
@@ -107,6 +111,8 @@ const Runner = struct {
     /// dependency record is folded in.
     keys: []Key = &.{},
     base_keys: []Key = &.{},
+    /// Content hash of each asset's own input files at keying time; compared again after its bake.
+    file_keys: []Key = &.{},
     key_state: []u8 = &.{},
     objects: []?cache.Object = &.{},
     ui_identity: Key = .{ 0, 0 },
@@ -238,6 +244,7 @@ const Runner = struct {
 
         r.keys = try r.a.alloc(Key, r.list.len);
         r.base_keys = try r.a.alloc(Key, r.list.len);
+        r.file_keys = try r.a.alloc(Key, r.list.len);
         r.key_state = try r.a.alloc(u8, r.list.len);
         @memset(r.key_state, 0);
         r.objects = try r.a.alloc(?cache.Object, r.list.len);
@@ -376,12 +383,23 @@ const Runner = struct {
             else => {},
         }
         r.base_keys[i] = h.final();
+        r.file_keys[i] = try r.filesKey(i);
         // A UI bundle also depends on files its bake read outside its folder (palette, textures, font map). The last bake
         // recorded them in `deps/<base key>.txt`; their contents join the key. No record yet: the base key, which has no
         // object, so the bundle bakes and records its files.
         r.keys[i] = if (asset.kind == .ui) try r.uiKey(r.base_keys[i]) else r.base_keys[i];
         r.key_state[i] = 2;
         return r.keys[i];
+    }
+
+    /// A hash of the contents of asset `i`'s input files (null-key marker for a file that cannot be read).
+    fn filesKey(r: *Runner, i: usize) !Key {
+        var h: cache.Hasher = .{};
+        for (r.list[i].files) |file| {
+            h.framed(file);
+            cache.hashFile(r.gpa, r.io, r.root, file, &h) catch h.int(u8, 0xff);
+        }
+        return h.final();
     }
 
     fn uiKey(r: *Runner, base: Key) !Key {
@@ -465,6 +483,10 @@ const Runner = struct {
             .tables = r.opts.tables,
             .dep_blobs = dep_blobs.items,
         };
+        // What a UI bundle read last time, hashed now: compared after the bake (an edit inside the bake changes it).
+        const recorded = if (asset.kind == .ui and !r.opts.check) try r.recordedDeps(r.base_keys[i]) else null;
+        const deps_before: ?Key = if (recorded) |list| try r.depsKey(r.base_keys[i], list) else null;
+        if (r.opts.before_bake) |hook| hook(r.opts.before_bake_userdata, asset.path);
         const started = Io.Timestamp.now(r.io, .real);
         const o = kinds.bake(&ctx) catch |e| switch (e) {
             error.BakeFailed => return null,
@@ -474,11 +496,16 @@ const Runner = struct {
         if (r.opts.verbose) try r.out_w.print("  baked  {s} ({s})\n", .{ asset.path, @tagName(asset.kind) });
         r.objects[i] = o;
         if (!r.opts.check) {
-            if (asset.kind == .ui and r.touchedSince(asset, o.deps, started)) {
-                // An input changed while ui-bake ran, so the result may mix old and new content: using it is fine, but
-                // recording it under the new content's key would serve it as current later.
+            // The key was computed at the start of the run. An input edited since then (the watcher's save-and-undo) means the
+            // bake may have read either version: use the result now, but never store it under a key that names other bytes.
+            const edited_files = !std.meta.eql(try r.filesKey(i), r.file_keys[i]);
+            const edited_deps = if (deps_before) |before| !std.meta.eql(try r.depsKey(r.base_keys[i], recorded.?), before) else false;
+            const edited_new = asset.kind == .ui and r.newDepTouched(asset, o.deps, recorded orelse &.{}, started);
+            if (edited_files or edited_deps or edited_new) {
+                // The result may mix old and new content: using it is fine, but recording it under the new content's key
+                // would serve it as current later.
                 r.unstable = true;
-                r.diags.warn(asset.path, "an input changed while the bundle was being baked; the result is not cached, bake again", .{});
+                r.diags.warn(asset.path, "an input changed while the asset was being baked; the result is not cached, bake again", .{});
                 return o;
             }
             if (asset.kind == .ui) {
@@ -492,20 +519,25 @@ const Runner = struct {
         return o;
     }
 
-    /// True when a file the bundle depends on was modified after `started` or cannot be examined. An edit within the first
-    /// moments of the bake is read by ui-bake anyway, and file times only lag the clock, so no margin is needed.
-    fn touchedSince(r: *Runner, asset: *const project.Asset, deps: []const []const u8, started: Io.Timestamp) bool {
-        const limit = started.nanoseconds;
-        for (asset.files) |f| if (r.modifiedAfter(r.root, f, limit)) return true;
-        for (deps) |f| {
-            if (r.modifiedAfter(if (std.fs.path.isAbsolute(f)) Io.Dir.cwd() else r.root, f, limit)) return true;
-        }
-        return false;
+    /// The dependency list the last bake of this bundle recorded, or null when there is none.
+    fn recordedDeps(r: *Runner, base: Key) !?[]const []const u8 {
+        const dir = r.cache_dir orelse return null;
+        const text = dir.readFileAlloc(r.io, try cache.depsPath(r.a, base), r.a, .limited(16 << 20)) catch return null;
+        return try cache.decodeDeps(r.a, text);
     }
 
-    fn modifiedAfter(r: *Runner, dir: Io.Dir, path: []const u8, limit: i96) bool {
-        const stat = dir.statFile(r.io, path, .{}) catch return true;
-        return stat.mtime.nanoseconds > limit;
+    /// Files the bake read that the previous record did not list (a bundle's first bake, or a newly referenced texture)
+    /// cannot be compared with a hash from before the bake; for them the file time is the only evidence.
+    fn newDepTouched(r: *Runner, asset: *const project.Asset, deps: []const []const u8, known: []const []const u8, started: Io.Timestamp) bool {
+        _ = asset;
+        const now = Io.Timestamp.now(r.io, .real).nanoseconds;
+        for (deps) |f| {
+            if (contains(known, f)) continue;
+            const dir = if (std.fs.path.isAbsolute(f)) Io.Dir.cwd() else r.root;
+            const stat = dir.statFile(r.io, f, .{}) catch return true;
+            if (mtimeInBakeWindow(stat.mtime.nanoseconds, started.nanoseconds, now)) return true;
+        }
+        return false;
     }
 
     /// Stores a cache file atomically. The cache is advisory: a failure costs a rebake next time, so it is a warning.
@@ -619,6 +651,18 @@ const Runner = struct {
         for (doomed.items) |name| dir.deleteFile(r.io, name) catch {};
     }
 };
+
+/// How far past the end of a bake a file time may lie and still count as an edit made during it (coarse file systems
+/// round times up: FAT to two seconds).
+pub const mtime_slack_ns: i96 = 2 * std.time.ns_per_s;
+
+/// Whether a file time says the file was edited while a bake that began at `started` ran until `now` (all in the same
+/// clock). A time before the start is an older edit; a time further in the future than `now` plus the slack is a file
+/// system or clock skew (a VM share, an archive) that says nothing about the bake, and must neither warn nor stop the
+/// run from being cached.
+pub fn mtimeInBakeWindow(mtime: i96, started: i96, now: i96) bool {
+    return mtime > started and mtime <= now + mtime_slack_ns;
+}
 
 /// Writes `bytes` to a new unnamed file and renames it over `sub_path`: readers see the old file or the new one.
 fn atomicWrite(io: Io, dir: Io.Dir, sub_path: []const u8, bytes: []const u8) !void {

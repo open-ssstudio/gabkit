@@ -289,7 +289,9 @@ const Scanner = struct {
 
     /// The files a folder asset's baker reads, as paths from the asset root, sorted. Each baker's own rule decides:
     /// sprite-bake and loc-bake read the folder's top-level files (dot files included). `ui-bake` may open any file below
-    /// the folder (textures, fonts, documents), so a UI folder lists every file in it except sidecars. Files outside the
+    /// the folder (textures, fonts, documents), so a UI folder lists every file in it except sidecars and dot files (editor
+    /// swap files, `.DS_Store`, a `.git` folder: they would rebake the bundle for nothing; what `ui-bake` really reads is
+    /// recorded by its dependency list). Files outside the
     /// folder that a UI bundle references are found by `ui-bake` itself (its dependency list), not here.
     fn listFiles(s: *Scanner, dir: Io.Dir, rel: []const u8, kind: AssetKind) ![]const []const u8 {
         var out: std.ArrayList([]const u8) = .empty;
@@ -298,6 +300,7 @@ const Scanner = struct {
             defer walker.deinit();
             while (try walker.next(s.io)) |e| {
                 if (e.kind != .file and e.kind != .sym_link) continue;
+                if (hasDotComponent(e.path)) continue;
                 if (!std.mem.endsWith(u8, e.basename, sidecar_suffix)) try s.listed(&out, rel, e.path);
             }
         } else {
@@ -325,6 +328,13 @@ const Scanner = struct {
         try out.append(s.a, path);
     }
 };
+
+/// True when any path component starts with a dot.
+pub fn hasDotComponent(path: []const u8) bool {
+    var it = std.mem.splitAny(u8, path, "/\\");
+    while (it.next()) |part| if (part.len > 0 and part[0] == '.') return true;
+    return false;
+}
 
 /// What sprite-bake accepts as an input file name: no separators, `.`/`..`, `:` or NUL.
 pub fn validSpriteFile(name: []const u8) bool {

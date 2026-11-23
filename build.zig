@@ -707,6 +707,9 @@ pub const AssetsOptions = struct {
     /// Names this asset root's incremental cache under the build's local cache (`asset-bake/<cache_name>`, wherever
     /// `--cache-dir` or `ZIG_LOCAL_CACHE_DIR` put it). Default: a hash identifying `source` (owning package and path, or the generated-file index). Each `addAssets` call in one build
     /// needs its own (two roots sharing a cache would prune each other's objects); a repeated name is a build error.
+    /// A generated `source` (the output of another build step) is identified by its position in this build graph, which
+    /// changes whenever steps are added or reordered before it: the default name then changes, the cache starts cold and
+    /// the old cache directory is left behind unpruned. Pass `.cache_name` explicitly for a generated source.
     cache_name: ?[]const u8 = null,
     /// The `ui-bake` executable, needed only when the root holds `*.ui` folders (the gabkit_ui package names it
     /// `ui-bake`).
