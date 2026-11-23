@@ -40,6 +40,8 @@ extern fn stb_vorbis_get_samples_float_interleaved(f: *Vorbis, channels: c_int, 
 const vorbis_outofmem = 3;
 
 // Four tables for the CRC-32 (polynomial 0x04c11db7, most significant bit first) so a page is checked four bytes a step.
+// std.hash.crc.Generic computes the same checksum a byte at a time (a test compares them); on a 3.3 MB file the
+// byte-wise version took 11.7 ms to open against 4.2 ms here, and every open checks the file twice.
 const crc_tables = blk: {
     @setEvalBranchQuota(20_000);
     var tables: [4][256]u32 = undefined;
@@ -167,6 +169,13 @@ pub const Decoder = struct {
     pub fn seek(self: *Decoder, frame: u32) bool {
         if (frame >= self.frames) return false;
         return (if (frame == 0) stb_vorbis_seek_start(self.vorbis) else stb_vorbis_seek(self.vorbis, frame)) != 0;
+    }
+
+    /// Positions the next read at `frame` the way a loop does: back to the start of the file, then on to `frame`. stb's
+    /// seek depends on where the decoder was (for example at the end of the file); starting from the first frame makes
+    /// the sequence the same every time, and the same one `openStream` proved at open.
+    pub fn rewind(self: *Decoder, frame: u32) bool {
+        return self.seek(0) and (frame == 0 or self.seek(frame));
     }
 };
 

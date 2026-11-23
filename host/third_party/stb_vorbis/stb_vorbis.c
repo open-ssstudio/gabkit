@@ -4852,7 +4852,7 @@ static int seek_to_sample_coarse(stb_vorbis *f, stb_vorbis_int64 sample_number)
    }
 
    right = f->p_last;
-   assert(right.last_decoded_sample != -1);
+   if (right.last_decoded_sample == -1) goto error; // GABKIT: was assert
 
    // starting from the start is handled differently
    if (last_sample_limit <= left.last_decoded_sample) {
@@ -4910,7 +4910,7 @@ static int seek_to_sample_coarse(stb_vorbis *f, stb_vorbis_int64 sample_number)
          if (mid.last_decoded_sample != -1) break;
          // (untested) no frames end on this page
          set_file_offset(f, mid.page_end);
-         assert(mid.page_start < right.page_start);
+         if (!(mid.page_start < right.page_start)) goto error; // GABKIT: was assert
       }
 
       // if we've just found the last page again then we're in a tricky file,
@@ -4933,7 +4933,7 @@ static int seek_to_sample_coarse(stb_vorbis *f, stb_vorbis_int64 sample_number)
    set_file_offset(f, page_start);
    if (!start_page(f)) return error(f, VORBIS_seek_failed);
    end_pos = f->end_seg_with_known_loc;
-   assert(end_pos >= 0);
+   if (end_pos < 0) return error(f, VORBIS_seek_failed); // GABKIT: was assert
 
    for (;;) {
       for (i = end_pos; i > 0; --i)
@@ -5020,8 +5020,8 @@ int stb_vorbis_seek_frame64(stb_vorbis *f, stb_vorbis_int64 sample_number)
    if (!seek_to_sample_coarse(f, sample_number))
       return 0;
 
-   assert(f->current_loc_valid);
-   assert(f->current_loc <= sample_number);
+   // GABKIT: these were asserts; a malformed file must fail the seek, not abort
+   if (!f->current_loc_valid || f->current_loc > sample_number) return error(f, VORBIS_seek_failed);
 
    // linear search for the relevant packet
    max_frame_samples = (f->blocksize_1*3 - f->blocksize_0) >> 2;
@@ -5066,8 +5066,12 @@ int stb_vorbis_seek64(stb_vorbis *f, stb_vorbis_int64 sample_number)
       int n;
       int64 frame_start = f->current_loc;
       (void)stb_vorbis_get_frame_float(f, &n, NULL);
-      assert(sample_number > frame_start);
-      assert(f->channel_buffer_start + (int) (sample_number-frame_start) <= f->channel_buffer_end);
+      // GABKIT: these were asserts; a malformed file must fail the seek, not abort
+      if (!(sample_number > frame_start) ||
+          !(f->channel_buffer_start + (int) (sample_number-frame_start) <= f->channel_buffer_end)) {
+         f->current_playback_loc_valid = FALSE;
+         return error(f, VORBIS_seek_failed);
+      }
       f->channel_buffer_start += (int) (sample_number - frame_start);
    }
 

@@ -1129,7 +1129,7 @@ together in a burst, subject to the clip and voice caps. SDL failures have diagn
 | Ogg Vorbis | `openStream` | stream, decoded incrementally during playback: music and long ambience |
 
 Ogg Vorbis is decoded by the vendored `stb_vorbis` (`host/third_party/stb_vorbis`, public domain or MIT, the pin of
-the `stb` package; compiled from `src/audio/vorbis.c` with the memory-only, pull, float, two-channel configuration).
+the `stb` package plus a local seek patch; compiled from `src/audio/vorbis.c` with the memory-only, pull, float, two-channel configuration).
 It reads mono or stereo files from 8 to 192 kHz. It does not read Vorbis floor 0 (pre-2004 encoders), more than two
 channels, chained or concatenated logical streams, or Opus, MP3 and AAC. The A1 asset bake will carry a per-asset
 import setting, `stream` or `decode`, that maps to `openStream` or `loadOgg`.
@@ -1139,18 +1139,25 @@ one logical stream, a first page flagged beginning-of-stream and a last flagged 
 an error, not a clip that ends early), and the decoded length must equal the last page's granule position. The
 decoder gets one fixed arena and nothing else: `stb_vorbis` never calls `malloc`, `free` or `alloca` (`vorbis.c` turns
 those call sites into traps), and its internal assertions stay enabled in release builds, so a violated one aborts
-rather than continuing past an out-of-range index. A 30,000-file mutation run of a fixture (byte corruption with
-repaired checksums, so the damage reaches the decoder) under Debug with the C code's undefined-behaviour traps and
-assertions found no failure; mid-stream corruption makes the affected stream or clip end or fail, never read out of
-bounds. Hand-written Vorbis packets with valid checksums are the case the mutation run cannot enumerate: treat shipped
-content as trusted and do not feed untrusted network files to the mixer without a size cap of your own.
+rather than continuing past an out-of-range index. The seek asserts that a malformed file can reach are patched into
+a failed seek, so a damaged loop point is an error rather than an abort (see `third_party/stb_vorbis/README.md`). What is tested: 100,000
+damaged copies of each of three fixtures (mono 48 kHz and stereo 44.1 kHz, one audio page each, and a stereo 44.1 kHz
+file of about eleven pages), made with one to eight byte changes after the header pages and repaired checksums so the
+damage reaches the decoder, were opened, proved a random loop point, decoded through four loop wraps (each seeking from
+the end of the file) and seeked from arbitrary states, in a release-safe build with the C code's undefined-behaviour
+traps and the assertions on. Every file ended in an error, a clean end of stream or a failed seek, none aborted, and
+the committed tests replay seeds from that run (`seeks in damaged multi-page files fail instead of aborting`). The same
+run aborted the process on the unpatched decoder about once in 2,000 multi-page files, which is why the seek asserts
+are patched. Mid-stream corruption makes the affected stream or clip end or fail, never read out of bounds. This is a
+mutation test, not a proof: hand-written Vorbis packets with valid checksums are the case it cannot enumerate, so treat
+shipped content as trusted and do not feed untrusted network files to the mixer without a size cap of your own.
 
 Caps and errors, all returned before a large allocation:
 
 | Limit | Value | Error |
 |---|---|---|
 | Not a complete, valid, supported Ogg Vorbis file (truncated, corrupt, bad checksum, unsupported) | | `error.AudioOgg` |
-| Decoder memory (codebooks and window tables) | `ogg.max_decoder_bytes`, 1 MiB; music uses about 180 to 225 KiB | `error.OggTooComplex` |
+| Decoder memory (codebooks and window tables) | `max_ogg_decoder_bytes`, 1 MiB; music uses about 180 to 225 KiB | `error.OggTooComplex` |
 | `loadOgg` length | `max_clip_seconds`, 30 s at the file's rate (at most 11.5 MB of 48 kHz stereo f32 per clip, plus a same-size transient decode buffer, and 46 MB at the 192 kHz stereo extreme) | `error.OggTooLong` |
 
 `loadOgg` decodes with a transient arena of the capped size and converts through the same path as `loadPcm` (SDL's
@@ -1166,8 +1173,8 @@ silent, until started. Slots are fixed at `Options.streams`; `error.StreamCapaci
 | `playStream(id, fade_in)` | start a stream that has not played, fading in over `fade_in` seconds (0 starts at full gain) |
 | `pauseStream(id)`, `resumeStream(id)` | 3 ms fade out and hold (the decoder stops), 3 ms fade back in |
 | `stopStream(id, fade_out)` | fade out over `fade_out` seconds (at least 3 ms) and finish; a stream that is not audible finishes at once |
-| `setStreamVolume(id, volume)` | volume in [0, 1], 3 ms ramp; bus and master gains apply as for voices |
-| `crossfade(from, to, seconds)` | one command: `from` fades out and finishes, `to` starts (or resumes) and fades in, over `seconds` (at least 3 ms) |
+| `setStreamVolume(id, volume)` | volume in [0, 1]; an atomic target, not a command (so a volume change every frame cannot fill the ring); the stream ramps to it over 3 ms, or takes it at once before it plays; bus and master gains apply as for voices |
+| `crossfade(from, to, seconds)` | one command: `from` fades out and finishes, `to` starts (or resumes) and fades in, over `seconds` (at least 3 ms); `from` and `to` must differ |
 | `streamStatus(id)` | `ready`, `playing`, `paused` or `finished`, and the output frames mixed so far; null once reclaimed |
 | `reclaimStreams()` | free the memory of finished streams; `openStream` and `deinit` do it too |
 
@@ -1175,7 +1182,8 @@ silent, until started. Slots are fixed at `Options.streams`; `error.StreamCapaci
 the loop runs from the end of the file back to `loop_start`, and a loop point that cannot be sought is refused at open
 (`error.InvalidStream` or `error.AudioOgg`). A stream with `loop = false` finishes at the end of the file. A finished,
 stopped or crossfaded-out stream cannot be restarted: open it again. Its id goes stale, and calls on a stale id return
-`error.UnknownStream` or, if the command was already queued, have no effect even after the slot is reused.
+`error.UnknownStream` or, if the command was already queued, have no effect even after the slot is reused. A NaN or
+infinite volume or time, a negative time, a bad bus and a crossfade of a stream with itself are `error.InvalidStream`.
 
 Ownership: the Ogg bytes stay in memory and are decoded in place. By default the caller owns them and must keep them
 unchanged until the stream is reclaimed or the mixer is deinitialized (right for memory-mapped or packed assets);
@@ -1216,13 +1224,18 @@ Streams take no pitch control.
 
 A loop is seamless because the decoder is sought inside the same callback that hits the end: the next frames are decoded
 into the same buffer, contiguous with the last, so the resampler interpolates across the seam and a looping stream of a
-whole number of source periods has no step there. The crossfade is constant-power: the outgoing gain is the square
-root of the remaining fraction and the incoming gain the square root of the elapsed fraction, so their squares always
-sum to one.
+whole number of source periods has no step there. A wrap seeks the decoder back to the first frame and then to
+`loop_start`, the same two seeks `openStream` ran on a fresh decoder to prove the loop point, because stb's seek
+depends on where the decoder was (on 50,000 damaged files that passed the probe, a seek from the end of the file and
+the two-step seek gave identical results). A seek that fails there ends the stream: it plays silence and retires, it
+never aborts. The crossfade from full gain is constant-power: the outgoing gain is the square root of the remaining
+fraction and the incoming gain the square root of the elapsed fraction, so their squares always sum to one. A
+crossfade that starts while either stream is mid-fade (a fade in, a stop or a pause) starts from the gains the streams
+have at that moment, so it is not constant-power for that first stretch.
 
 Threading: the game thread opens, controls and reclaims; the audio thread owns playback state. A stream control call
 enqueues one command on the same 256-entry ring as voices (stream controls use the reserved control slots, and a full
-ring returns false and counts `droppedCommands()`). A slot moves `free`, `open` (published by the open and the command
+ring returns false and counts `droppedCommands()`; `setStreamVolume` is the exception and uses no slot). A slot moves `free`, `open` (published by the open and the command
 release), `retired` (stored by the audio thread when the stream ends, after which it never touches the slot) and back
 to `free` when the game thread reclaims it. Both gain and fade state are audio-thread only; the game thread reads the
 state and the played-frame count through atomics. `Mixer.renderOffline` mixes on the calling thread for tools and

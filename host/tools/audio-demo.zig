@@ -42,7 +42,7 @@ pub fn main(init: std.process.Init) !void {
 
     sdl.SDL_SetMainReady();
     // The check and the benchmark never need a sound card.
-    if (mode != .play and !sdl.SDL_SetHint(sdl.SDL_HINT_AUDIO_DRIVER, "dummy")) return error.SdlHint;
+    if (mode != .play and !sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_AUDIO_DRIVER, "dummy", sdl.SDL_HINT_OVERRIDE)) return error.SdlHint;
     run(init.gpa, mode, bytes, seconds, loop_start) catch |failure| {
         std.debug.print("audio-demo: {s}: {s}\n", .{ @errorName(failure), sdl.SDL_GetError() });
         return failure;
