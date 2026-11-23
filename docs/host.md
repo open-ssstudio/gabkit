@@ -1505,16 +1505,114 @@ the siege replay at `medium` (`Rig.usePost`); its baseline field is optional lik
 frame is drawn after the composite, so it cannot be the cached head-UI prefix and re-uploads its geometry every frame
 (about 41 KB per frame in the siege): moving the prefix after the composite is a follow-up, not done.
 
-**How R4 (2D lighting) plugs in.** R4's lights draw as layers into the world target after the world layers and before
-`.post`, so they need no change to the post API. The light **target** is another matter and is not built here:
-`State.ensure` is specific to the world target and its bloom levels, so R4 needs its own target struct (a low-resolution
-RGBA8 texture, created and resized at the frame boundary like these), a new `Pass` variant that draws the light layers
-into it, and either a fourth sampler on the composite (the light multiplied onto the world before bloom) or a
-multiply run that loads the world target as its attachment before the chain.
+**2D lighting** (R4) builds on this target and bracket: see [2D lighting](#2d-lighting).
 
 **Not done.** RGBA16F targets and HDR; a depth-of-field or distortion pass; automatic tier switching; MSL outputs are
 generated and **unverified on Metal**; no Mali device measurement (the tiers, the default pick and the budget are
 provisional); the head-UI prefix after the composite.
+
+## 2D lighting
+
+Opt-in lighting for the world: a low-resolution **light target** is cleared to the game's ambient colour, lights add into
+it, and the world is multiplied by it before bloom. A game that never calls `enableLighting` (or sets tier `off`) gets
+byte-identical output, no extra pass, target or pipeline: `Layer.lights` is then a no-op (the combat-bench relay, siege,
+siege-materials and siege-post goldens, the controls-demo shots and the horde default, `--legacy` and `--post` shots did
+not move; `host/tests/lighting.zig` has the identity test).
+
+```zig
+try drawer.enableLighting(.{ .quality = drawer.defaultLightQuality() }); // at boot; builds the pipelines
+// every frame, lights between the world layers and the post marker:
+const layers = [_]gpu.Layer{
+    .post_world,
+    .{ .world = scene },
+    .{ .lights = .{
+        .ambient = .{ .r = 30, .g = 40, .b = 84, .a = 255 },  // the light that reaches everything; white leaves the world as is
+        .point = point_lights[0..n],                          // []const gpu.PointLight: pos, radius, color, intensity, falloff
+        .sprites = cookies[0..m],                             // []const gpu.SpriteLight: any texture or region, additive
+        .origin = .{ ox, oy }, .scale = s,                    // the camera of the world layers
+    } },
+    .{ .post = params },                                      // the chain, or the neutral composite when post is off
+};
+```
+
+- **Lights are world data.** Positions, radii and sizes are in the same units as the world layers; `origin` and `scale`
+  are their camera (pixel = origin + p * scale), so lights move with the world. The arrays are plain slices the game fills
+  each frame; the drawer copies what it needs while the frame is prepared and keeps no reference. Nothing allocates per
+  frame once warm.
+- **Point light**: additive colour `color * intensity * (1 - d / radius) ^ falloff` (0 flat disc, 1 cone, 2 default soft
+  glow). One row of lights is one run, so many lights cost one draw. **Sprite light**: any texture or region (a window's
+  shaft, a lantern shape, a beam) with position, size, rotation, colour and intensity (0 to 1: a sprite light is a
+  tint, so it cannot overdrive), drawn additively like a sprite.
+- **Targets and pipelines are created at the frame boundary**, never inside the compose window (the first lit frame
+  included: 0 R1 violations); the light target is its own struct (`gpu/light.zig`), created, resized and released like
+  the post targets, and the pipelines are built in `enableLighting` per swapchain format. RGBA8, so the sum of all lights
+  clamps at 1 per channel (no HDR).
+- **With post off.** Lighting implies a world target. At post tier `off` (or no `enablePost`) a lit bracket uses the off
+  tier's configuration: a world target and a composite that runs no effect. At the other tiers the chain is unchanged
+  and bloom sees the lit image.
+- **One lit group per frame**, in the post bracket. `error.LightsNotInPost` (a lights layer outside `post_world` ...
+  `post`), `LightsRepeated` (a second lights layer, or a second lit group), `LightLayerOrder` (a layer that draws after
+  the lights), `InvalidLight` and `InvalidLightLayer` (non-finite values, a radius or size at or below 0, a negative
+  intensity or falloff, a scale at or below 0), `LightingNotEnabled` (`setLightConfig` before `enableLighting`) and
+  `LightingEnabledWhileComposing` come back as errors before anything is drawn.
+- **Materials and effects keep working in the lit world**: R2 materials, Effekseer layers, the LUT hot reload and
+  several post groups per frame (the other groups are unlit).
+
+**Composite: a multiply run, not a fourth sampler.** The light target is drawn in its own pass, encoded before the world
+pass. The multiply is then the **last run of the world pass**: a fullscreen triangle sampling the light target with the
+blend `DST_COLOR * src` (`dst = 0`), so the lit world is what the world target holds and bloom, grade and the rest read
+it unchanged. A fourth composite sampler would instead multiply in the final pass, after bloom: bloom would then ignore
+the lights and a lit-but-dark scene would bloom as if it were bright; and the fused composite would read a second texture on every post tier, lit or not. The run costs no extra pass and no extra load or
+store of the world target: on a tiler it happens while the world tile is still in tile memory, and the only new traffic
+is one read of a low-resolution texture (bilinear). Cost: **one pass** (the light pass, with one store of the small
+target) over the post tier's count, plus one draw for the multiply and one per run of point lights.
+
+**Tiers.** Provisional: no device has priced them, and `defaultLightQuality` follows the post tier's per-GPU pick
+(`post.pickQuality`).
+
+| Tier | Light target (of the world target) | Lights per frame | Normal maps | At 1080 x 2400 | Passes, post off | Passes with post |
+|---|---|---|---|---|---|---|
+| `off` | none | 0 | no | 0 | 1 | post tier's |
+| `low` | 0.25 | 32 | no | 270 x 600, 0.65 MB | 3 | post tier's + 1 |
+| `medium` | 0.5 | 64 | no | 540 x 1200, 2.6 MB | 3 | post tier's + 1 |
+| `high` | 0.5 | 128 | yes | 540 x 1200, 2.6 MB | 3 | post tier's + 1 |
+
+Passes with post off are the light pass, the world pass and the composite's main pass; the world target at post tier
+`off` is full size (10.4 MB at 1080 x 2400). `Config` overrides the tier's `scale` (0.125 to 1), `max_lights` (up to 1024)
+and `normal_maps`. Lights over the cap are dropped and counted (`lights_dropped`); lights wholly off the target are
+culled and not counted.
+
+**Cost per pass on a mobile tiler: to measure.** Expected, not measured (no Mali device run yet): the light pass is
+a clear plus one fill-rate-bound additive quad per light into a small target (at `medium`, 0.25 of the screen's pixels):
+cheap when lights are small, a few ms when many large lights overlap; the multiply is one fragment tap per world pixel
+with the world tile resident. The fragment shaders use `mediump`-safe maths with one texture tap (the multiply) or none
+(point lights). Measured on the desktop RTX 3060 (combat-bench `siege_lit`, medium, 600 x 960): about 0.36 ms per frame
+against 0.29 ms for the unlit siege and 0.38 ms for `siege_post`.
+
+**Normal maps (high only, optional).** `host.shaders.lit_normal` (registered with `Drawer.registerMaterial`, two samplers; `gpu.normalMaterial` builds the
+sprite's material) is an R2 sprite material (`shaders/custom/lit-normal.frag`) that reads a normal map as the material's second texture and shades by the ratio of the normal-aware light to the flat
+light, so the flat multiply of the light target still lights the sprite and a flat normal changes nothing. It takes the
+three strongest lights plus the ambient in the 64-byte parameter block (`nearestLights` picks them from the frame's
+point lights); a game uses it only when `Drawer.normalMapsOn()`, and draws the plain sprite otherwise. It reads the
+fragment position in world-target pixels, so lights must be handed to it in that space. Limits: three lights, non-array
+textures, no shadowing.
+
+**Occluder shadows are a follow-up, not built.** The usual design is a 1D shadow map or a signed-distance field of the
+occluders, sampled by the light pass; it needs an occluder layer type, a second small target and a per-light shader
+with a loop, which is the cost to price on Mali before it is added.
+
+**Determinism and profiling.** The frame digest covers the lights and the ambient (only when lights are present, so
+existing digests are unchanged). `Stats` and the profiler carry `light_passes` and `lights`, through `gk-ctl profile` and
+budget expects like `post_passes`.
+
+**Example and tests.** `zig build horde -- --lights [off|low|medium|high]` (window, `--shot FILE.png`, `--video`, with or
+without `--post`) draws the horde at night: a dark ambient, the hero's lantern, six flickering torches and a glow on each
+struck enemy; `zig build horde -- --check --lights` runs every tier and prints the light count, light-target size, passes
+and draws (and the differential GPU time of the lights, which on lavapipe is only an order of magnitude). `host/tests/lighting.zig`
+compares the point-light falloff, sprite lights, ambient, multiply and bloom order against a CPU model of the GPU pixels
+and tests identity with lighting off, the boundary rule (including the first lit frame), tiers, validation, the digest,
+the normal map and zero allocation. The combat-bench `siege_lit` golden is the siege replay at `medium` (`Rig.useLights`);
+its baseline field is optional like `siege_post`.
 
 ## Frame profiler
 

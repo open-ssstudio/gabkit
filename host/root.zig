@@ -56,6 +56,9 @@ pub const shaders = struct {
     pub const post_down_first = .{ @embedFile("shaders/post-down-first.frag.spv"), @embedFile("shaders/post-down-first.frag.msl") };
     pub const post_up = .{ @embedFile("shaders/post-up.frag.spv"), @embedFile("shaders/post-up.frag.msl") };
     pub const post_composite = .{ @embedFile("shaders/post-composite.frag.spv"), @embedFile("shaders/post-composite.frag.msl") };
+    /// 2D lighting (docs/host.md "2D lighting"): the point light's falloff quad and the multiply of the light target onto the world.
+    pub const light_point = .{ @embedFile("shaders/light-point.frag.spv"), @embedFile("shaders/light-point.frag.msl") };
+    pub const light_apply = .{ @embedFile("shaders/light-apply.frag.spv"), @embedFile("shaders/light-apply.frag.msl") };
     /// The built-in sprite materials: premultiplied, atlas array, straight-alpha, straight-alpha array.
     pub const sprite_material = .{ @embedFile("shaders/sprite-material.frag.spv"), @embedFile("shaders/sprite-material.frag.msl") };
     pub const sprite_material_array = .{ @embedFile("shaders/sprite-material-array.frag.spv"), @embedFile("shaders/sprite-material-array.frag.msl") };
@@ -67,6 +70,11 @@ pub const shaders = struct {
     pub const checker_array = .{ @embedFile("shaders/custom/checker-array.frag.spv"), @embedFile("shaders/custom/checker-array.frag.msl") };
     pub const checker_straight = .{ @embedFile("shaders/custom/checker-straight.frag.spv"), @embedFile("shaders/custom/checker-straight.frag.msl") };
     pub const checker_straight_array = .{ @embedFile("shaders/custom/checker-straight-array.frag.spv"), @embedFile("shaders/custom/checker-straight-array.frag.msl") };
+    /// `shaders/custom/lit-normal.frag`: the normal-mapped sprite material (register it with `Drawer.registerMaterial`, two samplers; `gpu.normalMaterial` builds the sprite's material).
+    pub const lit_normal = .{ @embedFile("shaders/custom/lit-normal.frag.spv"), @embedFile("shaders/custom/lit-normal.frag.msl") };
+    pub const lit_normal_array = .{ @embedFile("shaders/custom/lit-normal-array.frag.spv"), @embedFile("shaders/custom/lit-normal-array.frag.msl") };
+    pub const lit_normal_straight = .{ @embedFile("shaders/custom/lit-normal-straight.frag.spv"), @embedFile("shaders/custom/lit-normal-straight.frag.msl") };
+    pub const lit_normal_straight_array = .{ @embedFile("shaders/custom/lit-normal-straight-array.frag.spv"), @embedFile("shaders/custom/lit-normal-straight-array.frag.msl") };
 };
 
 test {
@@ -95,7 +103,9 @@ test {
     _ = @import("src/gpu/materials.zig");
     _ = @import("tests/drawer.zig");
     _ = @import("tests/post.zig");
+    _ = @import("tests/lighting.zig");
     _ = @import("src/gpu/post.zig");
+    _ = @import("src/gpu/light.zig");
     _ = @import("tests/assets.zig");
     _ = @import("tests/asset_pack.zig");
     if (@import("host_options").effekseer) {
@@ -125,6 +135,8 @@ test "committed shaders match the recorded SHA-256 digests" {
         .{ "post-down-first.frag", "post-down.frag" },
         .{ "post-up.frag", "post-up.frag" },
         .{ "post-composite.frag", "post-composite.frag" },
+        .{ "light-point.frag", "light-point.frag" },
+        .{ "light-apply.frag", "light-apply.frag" },
         // Material shaders hash their source and material.glsl.
         .{ "sprite-material.frag", "sprite-material.frag", "material.glsl" },
         .{ "sprite-material-array.frag", "sprite-material.frag", "material.glsl" },
@@ -134,6 +146,10 @@ test "committed shaders match the recorded SHA-256 digests" {
         .{ "custom/checker-array.frag", "custom/checker.frag", "material.glsl" },
         .{ "custom/checker-straight.frag", "custom/checker.frag", "material.glsl" },
         .{ "custom/checker-straight-array.frag", "custom/checker.frag", "material.glsl" },
+        .{ "custom/lit-normal.frag", "custom/lit-normal.frag", "material.glsl" },
+        .{ "custom/lit-normal-array.frag", "custom/lit-normal.frag", "material.glsl" },
+        .{ "custom/lit-normal-straight.frag", "custom/lit-normal.frag", "material.glsl" },
+        .{ "custom/lit-normal-straight-array.frag", "custom/lit-normal.frag", "material.glsl" },
     } ++ @import("src/efk/shaders.zig").artifact_pairs) |pair| {
         const name = pair[0];
         const source_name = pair[1];

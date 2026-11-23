@@ -103,3 +103,13 @@ pub const siege_post = struct {
     pub const max_vertices: usize = 8700;
     pub const max_draws: usize = 110;
 };
+
+/// The same siege replay at night (`Rig.useLights`: the field lit at the medium tier through a world target with no post
+/// effect, a lantern on the core, a glow on each shot and on struck enemies, the HUD after it). Added with R4; the four
+/// goldens above are unchanged. The draw hash covers the lights and the ambient.
+pub const siege_lit = struct {
+    pub const state_hash = siege.state_hash;
+    pub const draw_hash: u64 = 0x8474e4111ad31824;
+    pub const max_vertices: usize = 8700;
+    pub const max_draws: usize = 110;
+};

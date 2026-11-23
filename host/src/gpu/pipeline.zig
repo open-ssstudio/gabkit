@@ -52,6 +52,8 @@ pub const Set = struct {
     glyph: ?*sdl.SDL_GPUGraphicsPipeline = null,
     /// Post-processing (`initPost`); all null for a game that never enables it.
     post: PostPipes = .{},
+    /// Lighting (`initLight`, RGBA8 set only); null for a game that never enables it.
+    light: LightPipes = .{},
 
     pub fn init(device: device_api.Device, format: sdl.SDL_GPUTextureFormat, registry: *const materials.Registry) !Set {
         const vs = try shader(device, .{ host.shaders.vertex[0], host.shaders.vertex[1] }, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
@@ -138,43 +140,73 @@ pub const Set = struct {
         }
     }
 
-    /// Builds the post-processing pipelines of this set's format: the composite always, the bloom chain's three (which
-    /// draw into the RGBA8 bloom levels) only for the RGBA8 set. Creating pipelines mid-frame breaks the compose rule.
-    pub fn initPost(set: *Set, device: device_api.Device, format: sdl.SDL_GPUTextureFormat) !void {
+    /// Builds the post-processing pipelines of this set's format: the composite always, and with `bloom` the chain's three
+    /// (which draw into the RGBA8 bloom levels, so only in the RGBA8 set). Pieces that exist are kept, so a lit-only game
+    /// (`initPost(.., false)`) can enable post later. Atomic: a failure releases what this call built. Creating pipelines
+    /// mid-frame breaks the compose rule.
+    pub fn initPost(set: *Set, device: device_api.Device, format: sdl.SDL_GPUTextureFormat, bloom: bool) !void {
         device_api.Guard.pipelineCreation();
-        if (set.post.composite != null) return;
+        const want_bloom = bloom and format == device_api.rgba;
+        if (set.post.composite != null and (!want_bloom or set.post.down != null)) return;
         const vs = try shader(device, host.shaders.post_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 0, 0);
         defer sdl.SDL_ReleaseGPUShader(device.handle, vs);
-        var post: PostPipes = .{};
-        errdefer post.deinit(device);
-        const composite = try shader(device, host.shaders.post_composite, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 3, 1, 0);
-        defer sdl.SDL_ReleaseGPUShader(device.handle, composite);
-        post.composite = try create(device, vs, composite, format, .{}, false);
-        if (format == device_api.rgba) {
+        var made: PostPipes = .{};
+        errdefer made.deinit(device);
+        if (set.post.composite == null) {
+            const composite = try shader(device, host.shaders.post_composite, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 3, 1, 0);
+            defer sdl.SDL_ReleaseGPUShader(device.handle, composite);
+            made.composite = try create(device, vs, composite, format, .{}, false);
+        }
+        if (want_bloom and set.post.down == null) {
             const down_first = try shader(device, host.shaders.post_down_first, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1, 0);
             defer sdl.SDL_ReleaseGPUShader(device.handle, down_first);
             const down = try shader(device, host.shaders.post_down, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1, 0);
             defer sdl.SDL_ReleaseGPUShader(device.handle, down);
             const up = try shader(device, host.shaders.post_up, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1, 0);
             defer sdl.SDL_ReleaseGPUShader(device.handle, up);
-            post.down_first = try create(device, vs, down_first, format, .{}, false);
-            post.down = try create(device, vs, down, format, .{}, false);
-            const one = sdl.SDL_GPU_BLENDFACTOR_ONE;
-            post.up = try create(device, vs, up, format, .{
-                .enable_blend = true,
-                .src_color_blendfactor = one,
-                .dst_color_blendfactor = one,
-                .color_blend_op = sdl.SDL_GPU_BLENDOP_ADD,
-                .src_alpha_blendfactor = one,
-                .dst_alpha_blendfactor = one,
-                .alpha_blend_op = sdl.SDL_GPU_BLENDOP_ADD,
-            }, false);
+            made.down_first = try create(device, vs, down_first, format, .{}, false);
+            made.down = try create(device, vs, down, format, .{}, false);
+            made.up = try create(device, vs, up, format, additive, false);
         }
-        set.post = post;
+        inline for (.{ "composite", "down_first", "down", "up" }) |name| {
+            if (@field(made, name)) |handle| @field(set.post, name) = handle;
+        }
+    }
+
+    /// Builds the lighting pipelines (RGBA8 set only: the light target and the world target are both RGBA8): the point
+    /// light quad, drawn additively into the light target, and the multiply of the light target onto the world.
+    pub fn initLight(set: *Set, device: device_api.Device, format: sdl.SDL_GPUTextureFormat) !void {
+        device_api.Guard.pipelineCreation();
+        std.debug.assert(format == device_api.rgba);
+        if (set.light.point != null) return;
+        const vs = try shader(device, host.shaders.vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, vs);
+        const point_fs = try shader(device, host.shaders.light_point, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 0, 0, 0);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, point_fs);
+        const post_vs = try shader(device, host.shaders.post_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 0, 0);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, post_vs);
+        const apply_fs = try shader(device, host.shaders.light_apply, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0, 0);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, apply_fs);
+        var made: LightPipes = .{};
+        errdefer made.deinit(device);
+        made.point = try create(device, vs, point_fs, format, additive, true);
+        // Multiply: result = light * world, world alpha kept.
+        const zero = sdl.SDL_GPU_BLENDFACTOR_ZERO;
+        made.apply = try create(device, post_vs, apply_fs, format, .{
+            .enable_blend = true,
+            .src_color_blendfactor = sdl.SDL_GPU_BLENDFACTOR_DST_COLOR,
+            .dst_color_blendfactor = zero,
+            .color_blend_op = sdl.SDL_GPU_BLENDOP_ADD,
+            .src_alpha_blendfactor = zero,
+            .dst_alpha_blendfactor = sdl.SDL_GPU_BLENDFACTOR_ONE,
+            .alpha_blend_op = sdl.SDL_GPU_BLENDOP_ADD,
+        }, false);
+        set.light = made;
     }
 
     pub fn deinit(set: Set, device: device_api.Device) void {
         set.post.deinit(device);
+        set.light.deinit(device);
         for (set.materials) |pipes| {
             for (pipes.world) |row| for (row) |p| if (p) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
             for (pipes.instanced) |p| if (p) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
@@ -189,6 +221,7 @@ pub const Set = struct {
 
     pub fn bindAll(set: Set, pass: *sdl.SDL_GPURenderPass) void {
         set.post.bindAll(pass);
+        set.light.bindAll(pass);
         for (set.materials) |pipes| {
             for (pipes.world) |row| for (row) |p| if (p) |handle| sdl.SDL_BindGPUGraphicsPipeline(pass, handle);
             for (pipes.instanced) |p| if (p) |handle| sdl.SDL_BindGPUGraphicsPipeline(pass, handle);
@@ -210,6 +243,7 @@ pub const Set = struct {
     }
 
     pub fn forRun(set: Set, run: batch.Run) *sdl.SDL_GPUGraphicsPipeline {
+        if (run.light) return set.light.point.?;
         if (run.particles) return set.particles[@intFromBool(run.straight_only)].?;
         if (run.instanced) return set.instanced[@intFromBool(run.straight_only)].?;
         return switch (run.sample) {
@@ -235,6 +269,33 @@ pub const PostPipes = struct {
         for ([_]?*sdl.SDL_GPUGraphicsPipeline{ post.down_first, post.down, post.up, post.composite }) |p|
             if (p) |handle| sdl.SDL_BindGPUGraphicsPipeline(pass, handle);
     }
+};
+
+/// The pipelines of the lighting passes: the additive point light quad and the multiply onto the world.
+pub const LightPipes = struct {
+    point: ?*sdl.SDL_GPUGraphicsPipeline = null,
+    apply: ?*sdl.SDL_GPUGraphicsPipeline = null,
+
+    pub fn deinit(light: LightPipes, device: device_api.Device) void {
+        for ([_]?*sdl.SDL_GPUGraphicsPipeline{ light.point, light.apply }) |p|
+            if (p) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
+    }
+
+    pub fn bindAll(light: LightPipes, pass: *sdl.SDL_GPURenderPass) void {
+        for ([_]?*sdl.SDL_GPUGraphicsPipeline{ light.point, light.apply }) |p|
+            if (p) |handle| sdl.SDL_BindGPUGraphicsPipeline(pass, handle);
+    }
+};
+
+/// One plus one on every channel: the bloom upsample and the point lights.
+const additive: sdl.SDL_GPUColorTargetBlendState = .{
+    .enable_blend = true,
+    .src_color_blendfactor = sdl.SDL_GPU_BLENDFACTOR_ONE,
+    .dst_color_blendfactor = sdl.SDL_GPU_BLENDFACTOR_ONE,
+    .color_blend_op = sdl.SDL_GPU_BLENDOP_ADD,
+    .src_alpha_blendfactor = sdl.SDL_GPU_BLENDFACTOR_ONE,
+    .dst_alpha_blendfactor = sdl.SDL_GPU_BLENDFACTOR_ONE,
+    .alpha_blend_op = sdl.SDL_GPU_BLENDOP_ADD,
 };
 
 fn create(device: device_api.Device, vs: *sdl.SDL_GPUShader, fs: *sdl.SDL_GPUShader, format: sdl.SDL_GPUTextureFormat, blend: sdl.SDL_GPUColorTargetBlendState, vertex_input: bool) !*sdl.SDL_GPUGraphicsPipeline {

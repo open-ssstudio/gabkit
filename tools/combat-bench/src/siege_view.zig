@@ -73,8 +73,11 @@ pub const View = struct {
     action: Id,
     protocols: [3]Id,
     loads: [3]Id,
-    layers: [4]gpu.Layer = undefined,
+    layers: [5]gpu.Layer = undefined,
+    /// The night's lights, refilled each frame: the core, then shots and struck enemies up to the capacity.
+    lights: [max_lights]gpu.PointLight = undefined,
 
+    const max_lights = 48;
     const bytes = @embedFile("hud.uib");
 
     pub fn create(a: Allocator, io: std.Io, loader: anytype) !*View {
@@ -173,6 +176,10 @@ pub const View = struct {
         try n.@"/Dock/Action"().set(.tint, if (session.running and !session.complete()) "#304457" else "#8A673D");
     }
 
+    fn nightLights(self: *View, battle: *const rules.Siege) gpu.LightLayer {
+        return .{ .ambient = night, .point = nightLightsInto(&self.lights, battle) };
+    }
+
     pub fn frame(self: *View, session: *const Session, draw: *Draw) !gpu.Frame {
         paintField(&session.battle, draw);
         if (draw.failure) |failure| return failure;
@@ -189,13 +196,42 @@ pub const View = struct {
                 .vignette = .{ .intensity = 0.45, .radius = 0.5, .softness = 0.5 },
                 .flash = .{ .color = gold, .amount = if (tick % 90 < 6) 0.08 else 0 },
             };
-            self.layers = .{ .post_world, .{ .world = draw.belowLayer() }, .{ .post = params }, try self.panel.layer() };
+            self.layers = .{ .post_world, .{ .world = draw.belowLayer() }, .{ .post = params }, try self.panel.layer(), undefined };
+            return .{ .layers = self.layers[0..4], .text = self.panel.text(), .clear = clear_color };
+        }
+        if (draw.lit) {
+            // The field is lit through a world target with no post effect; the HUD stays unlit, over the composite.
+            self.layers = .{ .post_world, .{ .world = draw.belowLayer() }, .{ .lights = self.nightLights(&session.battle) }, .{ .post = .{} }, try self.panel.layer() };
             return .{ .layers = &self.layers, .text = self.panel.text(), .clear = clear_color };
         }
-        self.layers = .{ try self.panel.layer(), .{ .world = draw.belowLayer() }, undefined, undefined };
+        self.layers = .{ try self.panel.layer(), .{ .world = draw.belowLayer() }, undefined, undefined, undefined };
         return .{ .layers = self.layers[0..2], .text = self.panel.text(), .clear = clear_color };
     }
 };
+
+const night: graphics.Color = .{ .r = 34, .g = 44, .b = 86, .a = 255 };
+
+/// A lantern on the core, a glow on each shot and a flash on each struck enemy, in field pixels (the world layer's units).
+fn nightLightsInto(out: []gpu.PointLight, battle: *const rules.Siege) []const gpu.PointLight {
+    const core = position(rules.core);
+    var n: usize = 0;
+    out[n] = .{ .pos = .{ core.x, core.y }, .radius = 300, .color = .{ .r = 150, .g = 222, .b = 219, .a = 255 }, .intensity = 1.1, .falloff = 1.6 };
+    n += 1;
+    for (battle.liveShots()) |shot| {
+        if (n == out.len) break;
+        const p = position(shot.pos);
+        out[n] = .{ .pos = .{ p.x, p.y }, .radius = 46, .color = .{ .r = 255, .g = 209, .b = 125, .a = 255 }, .intensity = 1, .falloff = 2 };
+        n += 1;
+    }
+    for (battle.liveEnemies()) |enemy| {
+        if (n == out.len) break;
+        if (enemy.flash == 0 and enemy.charged == 0) continue;
+        const p = position(enemy.pos);
+        out[n] = .{ .pos = .{ p.x, p.y }, .radius = 60, .color = if (enemy.flash != 0) gold else lilac, .intensity = 0.9, .falloff = 1.5 };
+        n += 1;
+    }
+    return out[0..n];
+}
 
 fn paintField(battle: *const rules.Siege, draw: *Draw) void {
     draw.begin();

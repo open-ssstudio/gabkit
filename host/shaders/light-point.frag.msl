@@ -1,0 +1,36 @@
+// GabKit source SHA-256: 65d1672d53facb8f667cc7314b00dc929416f3c73aa58aed5561a19107a5acdf
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct main0_out
+{
+    float4 pixel [[color(0)]];
+};
+
+struct main0_in
+{
+    float2 texcoord [[user(locn0)]];
+    float4 color [[user(locn1)]];
+    float4 mode [[user(locn2), flat]];
+};
+
+fragment main0_out main0(main0_in in [[stage_in]])
+{
+    main0_out out = {};
+    float d = length((in.texcoord * 2.0) - float2(1.0));
+    float t = 1.0 - d;
+    float _27;
+    if (t > 0.0)
+    {
+        _27 = exp2(in.mode.z * log2(t));
+    }
+    else
+    {
+        _27 = 0.0;
+    }
+    float a = _27;
+    out.pixel = float4(in.color.xyz * (in.mode.y * a), 0.0);
+    return out;
+}

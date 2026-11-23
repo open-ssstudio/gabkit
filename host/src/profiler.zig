@@ -60,6 +60,9 @@ pub const FrameStats = struct {
     material_switches: u32 = 0,
     /// Passes of the post chain (bloom levels and the composite); 0 with post off.
     post_passes: u32 = 0,
+    /// Light passes (0 or 1) and the lights drawn (docs/host.md, "2D lighting"); 0 with lighting off.
+    light_passes: u32 = 0,
+    lights: u32 = 0,
     command_buffers: u32 = 0,
     submits: u32 = 0,
     /// GPU creates or submits that broke the frame-boundary rule (docs/host.md); always zero in a correct game.
@@ -90,6 +93,8 @@ pub const PresentSample = struct {
     atlas_pages: usize = 0,
     material_switches: usize = 0,
     post_passes: usize = 0,
+    light_passes: usize = 0,
+    lights: usize = 0,
 };
 
 /// A running scope; `end` adds its time to the frame. Empty (and free) when the profiler is off.
@@ -136,6 +141,8 @@ pub const Metric = enum {
     atlas_pages,
     material_switches,
     post_passes,
+    light_passes,
+    lights,
     command_buffers,
     submits,
     violations,
@@ -212,6 +219,8 @@ pub fn metricValue(f: *const FrameStats, name: []const u8) ?f64 {
         .atlas_pages => @floatFromInt(f.atlas_pages),
         .material_switches => @floatFromInt(f.material_switches),
         .post_passes => @floatFromInt(f.post_passes),
+        .light_passes => @floatFromInt(f.light_passes),
+        .lights => @floatFromInt(f.lights),
         .command_buffers => @floatFromInt(f.command_buffers),
         .submits => @floatFromInt(f.submits),
         .violations => @floatFromInt(f.violations),
@@ -275,6 +284,8 @@ pub const Profiler = struct {
         f.atlas_pages = @intCast(s.atlas_pages);
         f.material_switches += @intCast(s.material_switches);
         f.post_passes += @intCast(s.post_passes);
+        f.light_passes += @intCast(s.light_passes);
+        f.lights += @intCast(s.lights);
         f.presents += 1;
     }
 
@@ -376,7 +387,7 @@ pub const Profiler = struct {
             try w.print("{s}{{\"i\":{d},\"frame_ms\":{d:.3},\"cpu_ms\":{d:.3},\"gpu_ms\":{d:.3},\"fence_wait_ms\":{d:.3},\"ticks\":{d}," ++
                 "\"stages_ms\":{{\"setup\":{d:.3},\"prepare\":{d:.3},\"staging\":{d:.3},\"acquire\":{d:.3},\"encode\":{d:.3},\"submit\":{d:.3}}}," ++
                 "\"draws\":{d},\"vertices\":{d},\"quads\":{d},\"instances\":{d},\"uploads\":{d},\"upload_bytes\":{d}," ++
-                "\"textures_created\":{d},\"texture_bytes_created\":{d},\"texture_bytes_resident\":{d},\"atlas_pages\":{d},\"material_switches\":{d},\"post_passes\":{d}," ++
+                "\"textures_created\":{d},\"texture_bytes_created\":{d},\"texture_bytes_resident\":{d},\"atlas_pages\":{d},\"material_switches\":{d},\"post_passes\":{d},\"light_passes\":{d},\"lights\":{d}," ++
                 "\"command_buffers\":{d},\"submits\":{d},\"violations\":{d}", .{
                 if (i == take - 1) "" else ",",
                 f.index,
@@ -403,6 +414,8 @@ pub const Profiler = struct {
                 f.atlas_pages,
                 f.material_switches,
                 f.post_passes,
+                f.light_passes,
+                f.lights,
                 f.command_buffers,
                 f.submits,
                 f.violations,

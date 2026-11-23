@@ -67,6 +67,12 @@ pub const Rig = struct {
         self.draw.post = try self.renderer.loadRgba(&lut, 256, 16);
     }
 
+    /// The siege at night: the field lit by the core's lantern, the shots and the struck enemies, at the medium tier (R4).
+    pub fn useLights(self: *Rig) !void {
+        try self.renderer.enableLighting(.medium);
+        self.draw.lit = true;
+    }
+
     pub fn destroy(self: *Rig) void {
         const a = self.a;
         switch (self.kind) {

@@ -80,6 +80,8 @@ pub const Draw = struct {
     materials: ?Materials = null,
     /// Set by `Rig.usePost`: the field is drawn through the post chain (bloom, grade, vignette, flash) and the HUD over it.
     post: ?gpu.Texture = null,
+    /// Set by `Rig.useLights`: the field is lit at night (R4), through a world target with no post effect.
+    lit: bool = false,
 
     pub const capacity = 8192;
 

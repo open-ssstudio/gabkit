@@ -1,0 +1,211 @@
+// GabKit source SHA-256: e5e39ad8bb24f6d39852a89a0739dc90cd580252eb5af260a9baa008e2fd9b8d
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct Params
+{
+    float4 light0;
+    float4 light1;
+    float4 light2;
+    float4 shape;
+};
+
+struct main0_out
+{
+    float4 pixel [[color(0)]];
+};
+
+struct main0_in
+{
+    float2 texcoord [[user(locn0)]];
+    float4 color [[user(locn1)]];
+    float4 mode [[user(locn2), flat]];
+    float4 region [[user(locn4), flat]];
+};
+
+static inline __attribute__((always_inline))
+float2 materialTextureSize(texture2d<float> imageTexture, sampler imageTextureSmplr)
+{
+    return float2(int2(imageTexture.get_width(), imageTexture.get_height()));
+}
+
+static inline __attribute__((always_inline))
+float2 materialTexel(texture2d<float> imageTexture, sampler imageTextureSmplr, thread float2& texcoord)
+{
+    return texcoord * materialTextureSize(imageTexture, imageTextureSmplr);
+}
+
+static inline __attribute__((always_inline))
+float4 materialFetch(thread const float2& texel, texture2d<float> imageTexture, sampler imageTextureSmplr)
+{
+    float2 uv = texel / materialTextureSize(imageTexture, imageTextureSmplr);
+    return imageTexture.sample(imageTextureSmplr, uv);
+}
+
+static inline __attribute__((always_inline))
+bool materialInside(thread const float2& texel, thread float4& region)
+{
+    bool _72 = texel.x >= region.x;
+    bool _81;
+    if (_72)
+    {
+        _81 = texel.y >= region.y;
+    }
+    else
+    {
+        _81 = _72;
+    }
+    bool _90;
+    if (_81)
+    {
+        _90 = texel.x < region.z;
+    }
+    else
+    {
+        _90 = _81;
+    }
+    bool _99;
+    if (_90)
+    {
+        _99 = texel.y < region.w;
+    }
+    else
+    {
+        _99 = _90;
+    }
+    return _99;
+}
+
+static inline __attribute__((always_inline))
+float4 materialSource(texture2d<float> imageTexture, sampler imageTextureSmplr, thread float2& texcoord, thread float4& region, thread float4& color, thread float4& mode)
+{
+    float2 param = materialTexel(imageTexture, imageTextureSmplr, texcoord);
+    float4 c = materialFetch(param, imageTexture, imageTextureSmplr) * color;
+    float2 param_1 = materialTexel(imageTexture, imageTextureSmplr, texcoord);
+    if (!materialInside(param_1, region))
+    {
+        c = float4(0.0);
+    }
+    bool _130 = mode.x == 1.0;
+    bool _138;
+    if (!_130)
+    {
+        _138 = mode.x == 2.0;
+    }
+    else
+    {
+        _138 = _130;
+    }
+    if (_138)
+    {
+        float _142 = c.w;
+        float4 _143 = c;
+        float3 _145 = _143.xyz * _142;
+        c.x = _145.x;
+        c.y = _145.y;
+        c.z = _145.z;
+    }
+    return c;
+}
+
+static inline __attribute__((always_inline))
+void lightTerm(thread const float4& light, thread const float3& n, thread const float2& at, thread float& num, thread float& den, constant Params& _211)
+{
+    float radius = fast::max(light.z, 1.0);
+    float2 d = light.xy - at;
+    float t = 1.0 - (length(d) / radius);
+    bool _195 = t <= 0.0;
+    bool _202;
+    if (!_195)
+    {
+        _202 = light.w <= 0.0;
+    }
+    else
+    {
+        _202 = _195;
+    }
+    if (_202)
+    {
+        return;
+    }
+    float w = light.w * exp2(_211.shape.x * log2(t));
+    float3 l = fast::normalize(float3(d.x, -d.y, 0.5 * radius));
+    num += ((w * fast::max(dot(n, l), 0.0)) / l.z);
+    den += w;
+}
+
+static inline __attribute__((always_inline))
+float4 materialResult(thread float4& c)
+{
+    float3 _158;
+    if (c.w > 0.0)
+    {
+        _158 = c.xyz / float3(c.w);
+    }
+    else
+    {
+        _158 = float3(0.0);
+    }
+    c.x = _158.x;
+    c.y = _158.y;
+    c.z = _158.z;
+    return c;
+}
+
+fragment main0_out main0(main0_in in [[stage_in]], constant Params& _211 [[buffer(0)]], texture2d<float> imageTexture [[texture(0)]], texture2d<float> auxTexture [[texture(1)]], sampler imageTextureSmplr [[sampler(0)]], sampler auxTextureSmplr [[sampler(1)]], float4 gl_FragCoord [[position]])
+{
+    main0_out out = {};
+    float4 c = materialSource(imageTexture, imageTextureSmplr, in.texcoord, in.region, in.color, in.mode);
+    float3 n = (auxTexture.sample(auxTextureSmplr, in.texcoord).xyz * 2.0) - float3(1.0);
+    n = fast::normalize(mix(float3(0.0, 0.0, 1.0), n, float3(_211.shape.z)));
+    float num = _211.shape.y;
+    float den = _211.shape.y;
+    float2 at = gl_FragCoord.xy;
+    float4 param = _211.light0;
+    float3 param_1 = n;
+    float2 param_2 = at;
+    float param_3 = num;
+    float param_4 = den;
+    lightTerm(param, param_1, param_2, param_3, param_4, _211);
+    num = param_3;
+    den = param_4;
+    float4 param_5 = _211.light1;
+    float3 param_6 = n;
+    float2 param_7 = at;
+    float param_8 = num;
+    float param_9 = den;
+    lightTerm(param_5, param_6, param_7, param_8, param_9, _211);
+    num = param_8;
+    den = param_9;
+    float4 param_10 = _211.light2;
+    float3 param_11 = n;
+    float2 param_12 = at;
+    float param_13 = num;
+    float param_14 = den;
+    lightTerm(param_10, param_11, param_12, param_13, param_14, _211);
+    num = param_13;
+    den = param_14;
+    float _322;
+    if (den > 0.0)
+    {
+        _322 = num / den;
+    }
+    else
+    {
+        _322 = 1.0;
+    }
+    float k = _322;
+    float4 _332 = c;
+    float3 _334 = _332.xyz * fast::clamp(k, 0.0, 2.0);
+    c.x = _334.x;
+    c.y = _334.y;
+    c.z = _334.z;
+    float4 param_15 = c;
+    float4 _345 = materialResult(param_15);
+    out.pixel = _345;
+    return out;
+}

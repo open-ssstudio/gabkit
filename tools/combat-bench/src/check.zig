@@ -80,6 +80,11 @@ pub fn main(init: std.process.Init) !void {
     const post_rig = try replay.Rig.create(a, init.io, post_renderer, .siege);
     defer post_rig.destroy();
     try post_rig.usePost();
+    const lit_renderer = try render.Renderer.headless(a, init.io);
+    defer lit_renderer.deinit();
+    const lit_rig = try replay.Rig.create(a, init.io, lit_renderer, .siege);
+    defer lit_rig.destroy();
+    try lit_rig.useLights();
     const times = try init.gpa.alloc(u64, replay.max_frames);
     defer init.gpa.free(times);
     var report: replay.Report = .{ .times = times };
@@ -175,6 +180,20 @@ pub fn main(init: std.process.Init) !void {
     allocations("siege (post)", &probe);
     warmCaps("siege (post)", post_warm, golden.siege.max_warm_calls, golden.siege.max_warm_bytes, golden.siege.max_warm_native);
     std.debug.print("siege (post): peak {d} vertices / {d} draws / {d} instances; draws 0x{x:0>16}; allocator calls {d}, SDL {d}\n", .{
+        report.peak_vertices, report.peak_draws, report.peak_instances, report.draw_hash, probe.zig_calls, probe.sdl_calls,
+    });
+
+    // The siege at night: the simulation must not move, the lit frame is its own golden.
+    const lit_warm = try warmUp(&counter, replay.siege, lit_rig, &report);
+    probe = .{ .zig = &counter };
+    try replay.siege(lit_rig, &report, .{ .probe = &probe, .hash = true });
+    const l = golden.siege_lit;
+    sameHash("siege (lit) state hash", report.state_hash, l.state_hash);
+    sameHash("siege (lit) draw hash", report.draw_hash, l.draw_hash);
+    caps("siege (lit)", &report, l.max_vertices, l.max_draws);
+    allocations("siege (lit)", &probe);
+    warmCaps("siege (lit)", lit_warm, golden.siege.max_warm_calls, golden.siege.max_warm_bytes, golden.siege.max_warm_native);
+    std.debug.print("siege (lit): peak {d} vertices / {d} draws / {d} instances; draws 0x{x:0>16}; allocator calls {d}, SDL {d}\n", .{
         report.peak_vertices, report.peak_draws, report.peak_instances, report.draw_hash, probe.zig_calls, probe.sdl_calls,
     });
 

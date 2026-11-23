@@ -1,0 +1,22 @@
+// GabKit source SHA-256: d8ee2a66c80e2673daebb417d2958318ece1d61ac866b886d89f33336bba3671
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct main0_out
+{
+    float4 pixel [[color(0)]];
+};
+
+struct main0_in
+{
+    float2 uv [[user(locn0)]];
+};
+
+fragment main0_out main0(main0_in in [[stage_in]], texture2d<float> lightMap [[texture(0)]], sampler lightMapSmplr [[sampler(0)]])
+{
+    main0_out out = {};
+    out.pixel = float4(lightMap.sample(lightMapSmplr, in.uv).xyz, 1.0);
+    return out;
+}

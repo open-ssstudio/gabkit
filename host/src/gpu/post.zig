@@ -163,6 +163,9 @@ pub const Pass = union(enum) {
     down: u8,
     /// Bloom level `i`, from level `i + 1`, added into level `i`.
     up: u8,
+    /// The light pass (docs/host.md "2D lighting"): draws the frame's lights into the light target, cleared to the ambient
+    /// colour. It runs before the world pass, which multiplies the target onto the world at its end.
+    light,
 };
 
 /// Layout of the `Params` block in post-composite.frag.
@@ -265,6 +268,12 @@ pub const State = struct {
         return state.enabled and state.config.active();
     }
 
+    /// The config the targets and passes follow: the game's when post is on, and the `off` tier when only a lit bracket
+    /// needs the world target (lighting implies a world target; the composite then runs no effect).
+    pub fn effective(state: State) Config {
+        return if (state.on()) state.config else .{ .quality = .off };
+    }
+
     pub fn release(state: *State, device: dev.Device) void {
         if (state.world) |t| sdl.SDL_ReleaseGPUTexture(device.handle, t);
         for (&state.mips) |*m| {
@@ -283,8 +292,9 @@ pub const State = struct {
     /// Creates textures: call it outside the compose window or inside a `Boundary`.
     pub fn ensure(state: *State, device: dev.Device, out_w: u32, out_h: u32) !void {
         state.calls += 1;
-        const size = physicalSize(state.config, out_w, out_h);
-        const mips = mipCount(state.config, size[0], size[1]);
+        const config = state.effective();
+        const size = physicalSize(config, out_w, out_h);
+        const mips = mipCount(config, size[0], size[1]);
         if (state.world != null and state.width == size[0] and state.height == size[1] and state.mip_count == mips) {
             state.out_w = out_w;
             state.out_h = out_h;

@@ -107,6 +107,11 @@ const Mode = struct {
     /// device's default (`Drawer.defaultPostQuality`).
     post: bool = false,
     post_tier: ?gpu.PostQuality = null,
+    /// Night (docs/host.md "2D lighting"): a dark ambient, the hero's lantern, torches and a glow on each hit enemy, lit by
+    /// the drawer's light target. `--lights [off|low|medium|high]`; no tier picks the device's default
+    /// (`Drawer.defaultLightQuality`). Works with `--post` (then bloom sees the lit image) and without it.
+    lights: bool = false,
+    lights_tier: ?gpu.LightQuality = null,
 };
 
 const Scene = struct {
@@ -116,6 +121,8 @@ const Scene = struct {
     dying: []const gpu.SpriteInstance = &.{},
     /// Bright additive quads on the enemies just hit: what the bloom picks up (empty without post).
     sparks: []const gpu.World = &.{},
+    /// The night's lights (empty without lights).
+    lights: gpu.LightLayer = .{},
     view: View,
 };
 
@@ -146,6 +153,14 @@ const Options = struct {
                 if (i + 1 < args.len) {
                     if (std.meta.stringToEnum(gpu.PostQuality, args[i + 1])) |tier| {
                         o.mode.post_tier = tier;
+                        i += 1;
+                    }
+                }
+            } else if (std.mem.eql(u8, arg, "--lights")) {
+                o.mode.lights = true;
+                if (i + 1 < args.len) {
+                    if (std.meta.stringToEnum(gpu.LightQuality, args[i + 1])) |tier| {
+                        o.mode.lights_tier = tier;
                         i += 1;
                     }
                 }
@@ -180,12 +195,14 @@ const Options = struct {
         if (!std.math.isFinite(o.seconds) or o.seconds <= 0) return error.InvalidArguments;
         if (o.seconds_explicit and std.meta.activeTag(o.action) != .video) return error.InvalidArguments;
         if (o.mode.legacy) o.mode.materials = false;
-        if (o.mode.legacy and o.mode.post) return error.InvalidArguments;
+        if (o.mode.legacy and (o.mode.post or o.mode.lights)) return error.InvalidArguments;
         return o;
     }
 };
 
 const PostStage = enum { full, neutral, bloom };
+const max_point_lights: usize = 96;
+const night: ui.draw.Color = .{ .r = 30, .g = 40, .b = 84, .a = 255 };
 const max_sparks: usize = 768;
 const kill_flash_s: f32 = 0.22;
 
@@ -232,6 +249,10 @@ const Demo = struct {
     sparks: []gpu.World,
     spark_len: usize = 0,
     kill_flash: f32 = 0,
+    /// Light state: the frame's point lights, how many, and the clock the torches flicker by.
+    lights: []gpu.PointLight,
+    light_len: usize = 0,
+    time_s: f32 = 0,
     /// What `postParams` fills: the whole chain, or one stage of it (the check's differential timing).
     post_stage: PostStage = .full,
     /// Kept across frames: the population is unchanged while `order_count == count`.
@@ -274,6 +295,7 @@ const Demo = struct {
             .dying = &.{},
             .dissolve_material = .dissolve(0, .{ .r = 255, .g = 150, .b = 40, .a = 255 }, 0.18, 3),
             .sparks = &.{},
+            .lights = &.{},
             .order = &.{},
             .ys = &.{},
             .scratch = &.{},
@@ -301,6 +323,11 @@ const Demo = struct {
             d.lut = try d.drawer.loadRgba(&lut, 256, 16, 1024);
         }
         errdefer if (d.lut) |lut| d.drawer.releaseTexture(lut);
+        if (mode.lights) {
+            try d.drawer.enableLighting(.{ .quality = mode.lights_tier orelse d.drawer.defaultLightQuality() });
+            d.lights = try a.alloc(gpu.PointLight, max_point_lights);
+        }
+        errdefer a.free(d.lights);
         // Only the post mode draws sparks.
         d.sparks = if (mode.post) try a.alloc(gpu.World, max_sparks) else &.{};
         errdefer a.free(d.sparks);
@@ -334,6 +361,7 @@ const Demo = struct {
         if (d.lut) |lut| d.drawer.releaseTexture(lut);
         d.drawer.releaseSpriteSheet(d.sheet);
         d.drawer.deinit();
+        d.a.free(d.lights);
         d.a.free(d.sparks);
         d.a.free(d.events);
         d.a.free(d.scratch);
@@ -436,6 +464,7 @@ const Demo = struct {
 
     fn update(d: *Demo, dt_s: f32) !void {
         if (d.paused) return;
+        d.time_s += dt_s;
         d.hero_flash = @max(0, d.hero_flash - dt_s);
         d.kill_flash = @max(0, d.kill_flash - dt_s);
         // Carry the fractional millisecond so 60 Hz steps 16/17/17 ms.
@@ -554,7 +583,36 @@ const Demo = struct {
     fn build(d: *Demo, view: View) Scene {
         var scene = d.buildScene(view);
         if (d.mode.post) scene.sparks = d.buildSparks(view);
+        if (d.mode.lights) scene.lights = d.buildLights(view);
         return scene;
+    }
+
+    /// The hero's lantern, six flickering torches and a short glow on every enemy just hit, in arena units: the layer's
+    /// origin and scale carry them to the screen like the sprites.
+    fn buildLights(d: *Demo, view: View) gpu.LightLayer {
+        const t = d.time_s;
+        var n: usize = 0;
+        d.lights[n] = .{ .pos = .{ hero_x, hero_y - 40 }, .radius = 460, .color = .{ .r = 255, .g = 214, .b = 150, .a = 255 }, .intensity = 1.15 + 0.06 * @sin(t * 7), .falloff = 1.6 };
+        n += 1;
+        for (0..6) |i| {
+            const fi: f32 = @floatFromInt(i);
+            d.lights[n] = .{
+                .pos = .{ if (i % 2 == 0) 110 else arena_w - 110, 260 + fi / 2 * 640 },
+                .radius = 340,
+                .color = .{ .r = 255, .g = 150, .b = 70, .a = 255 },
+                .intensity = 0.95 + 0.12 * @sin(t * 9 + fi * 1.7) * @sin(t * 3.1 + fi),
+                .falloff = 2,
+            };
+            n += 1;
+        }
+        for (d.ents[0..d.count]) |*e| {
+            if (n == d.lights.len) break;
+            if (e.state != .hit or e.state_left < hit_s - 0.12) continue;
+            d.lights[n] = .{ .pos = .{ e.x, e.y - 70 * e.scale }, .radius = 150 * e.scale, .color = .{ .r = 255, .g = 236, .b = 150, .a = 255 }, .intensity = 1.2, .falloff = 1.5 };
+            n += 1;
+        }
+        d.light_len = n;
+        return .{ .ambient = night, .point = d.lights[0..n], .origin = .{ view.ox, view.oy }, .scale = view.scale };
     }
 
     /// Three bright additive quads on every enemy in the first moments of a hit.
@@ -731,7 +789,9 @@ const Demo = struct {
 
     fn fillLayers(d: *const Demo, scene: Scene, out: *[8]gpu.Layer) usize {
         var n: usize = 0;
-        if (d.mode.post) {
+        // Post and lighting share the bracket: lighting alone gives it a world target and a composite with no effect.
+        const bracket = d.mode.post or d.mode.lights;
+        if (bracket) {
             out[n] = .post_world;
             n += 1;
         }
@@ -758,8 +818,15 @@ const Demo = struct {
         }
         if (d.mode.post) {
             out[n] = .{ .world = scene.sparks };
-            out[n + 1] = .{ .post = d.postParams() };
-            n += 2;
+            n += 1;
+        }
+        if (d.mode.lights) {
+            out[n] = .{ .lights = scene.lights };
+            n += 1;
+        }
+        if (bracket) {
+            out[n] = .{ .post = d.postParams() };
+            n += 1;
         }
         return n;
     }
@@ -990,6 +1057,65 @@ fn runPostCheck(init: std.process.Init, count: usize) !void {
     }
 }
 
+/// `--check --lights`: the night at every tier. Zero allocation per frame once warm, the documented pass counts, the
+/// light target's size, and the price of the lights by differential timing (the same frozen frame with lighting off).
+fn runLightCheck(init: std.process.Init, count: usize) !void {
+    _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen");
+    if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) return error.SdlInit;
+    defer sdl.SDL_Quit();
+    var device = gpu.Device.init() catch {
+        std.debug.print("horde lights check skipped: {s}\n", .{sdl.SDL_GetError()});
+        return;
+    };
+    defer device.deinit();
+    std.debug.print("GPU: {s}\n", .{device.name()});
+    var target = try gpu.Offscreen.init(device, 720, 1440);
+    defer target.deinit();
+    const tiers = [_]gpu.LightQuality{ .off, .low, .medium, .high };
+    // Passes per frame with post off: the light pass, the world pass, the composite's main pass; none at the off tier.
+    const expected_passes = [_]usize{ 1, 3, 3, 3 };
+    const expected_edge = [_]u32{ 0, 180, 360, 360 };
+    for (tiers, expected_passes, expected_edge) |tier, want, edge| {
+        var counter = std.testing.FailingAllocator.init(init.gpa, .{});
+        var demo = try Demo.init(counter.allocator(), init.io, device, count, .{ .lights = true, .lights_tier = tier }, true, false);
+        defer demo.deinit();
+        for (0..30) |_| try demo.update(dt);
+        for (0..150) |i| {
+            demo.recordTime((i + 1) * 100_000);
+            demo.refreshHud();
+            _ = try demo.renderOffscreen(target, demo.build(offscreen_view), true);
+            try demo.update(dt);
+        }
+        const baseline = counter.allocated_bytes;
+        var stats: gpu.Stats = undefined;
+        var draws_max: usize = 0;
+        var lights_max: usize = 0;
+        for (0..120) |_| {
+            try demo.update(dt);
+            demo.refreshHud();
+            stats = try demo.renderOffscreen(target, demo.build(offscreen_view), true);
+            draws_max = @max(draws_max, stats.draws);
+            lights_max = @max(lights_max, stats.lights);
+        }
+        const allocated = counter.allocated_bytes - baseline;
+        const size = demo.drawer.lightTargetSize();
+        demo.paused = true;
+        const on_ms = try timeFrames(&demo, target, 24);
+        try demo.drawer.setLightConfig(.{ .quality = .off });
+        const off_ms = try timeFrames(&demo, target, 24);
+        try demo.drawer.setLightConfig(.{ .quality = tier });
+        std.debug.print(
+            "horde lights {s}: {d} lights max ({d} dropped last frame), light target {d}x{d}, {d} passes ({d} light, {d} post), {d} draws max, {d} allocation bytes; GPU-bound ms/frame: lights off {d:.2}, lit {d:.2} => lights {d:.2}\n",
+            .{ @tagName(tier), lights_max, stats.lights_dropped, size[0], size[1], stats.passes, stats.light_passes, stats.post_passes, draws_max, allocated, off_ms, on_ms, on_ms - off_ms },
+        );
+        if (allocated != 0) return error.FrameAllocated;
+        if (stats.passes != want) return error.LightPassCount;
+        if (size[0] != edge) return error.LightTargetSize;
+        if ((stats.light_passes != 0) != (tier != .off)) return error.LightPassCount;
+        if (tier != .off and lights_max == 0) return error.NoLights;
+    }
+}
+
 fn runShot(init: std.process.Init, opts: Options, path: []const u8) !void {
     _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen");
     if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) return error.SdlInit;
@@ -1122,7 +1248,7 @@ pub fn main(init: std.process.Init) !void {
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
     const usage =
-        "usage: zig build horde -- [--count N] [--legacy] [--full-sort] [--no-materials] [--post [off|low|medium|high]] [--check] [--shot FILE.png] [--video FILE.mp4 --seconds S]\n";
+        "usage: zig build horde -- [--count N] [--legacy] [--full-sort] [--no-materials] [--post [off|low|medium|high]] [--lights [off|low|medium|high]] [--check] [--shot FILE.png] [--video FILE.mp4 --seconds S]\n";
     if (args.len == 2 and std.mem.eql(u8, args[1], "--help")) {
         std.debug.print("{s}", .{usage});
         return;
@@ -1132,7 +1258,7 @@ pub fn main(init: std.process.Init) !void {
         return err;
     };
     switch (opts.action) {
-        .check => (if (opts.mode.post) runPostCheck(init, if (opts.count_explicit) opts.count else 1000) else runCheck(init, if (opts.count_explicit) opts.count else 1000, opts.mode)) catch |err| {
+        .check => (if (opts.mode.lights) runLightCheck(init, if (opts.count_explicit) opts.count else 1000) else if (opts.mode.post) runPostCheck(init, if (opts.count_explicit) opts.count else 1000) else runCheck(init, if (opts.count_explicit) opts.count else 1000, opts.mode)) catch |err| {
             std.debug.print("horde check: {s}\n", .{@errorName(err)});
             return err;
         },

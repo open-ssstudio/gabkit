@@ -172,6 +172,10 @@ pub const Run = struct {
     particles: bool = false,
     /// The post composite, vertex-less: `first` indexes the drawer's post draws. Always `instanced` too.
     post: bool = false,
+    /// Point lights (quads of the light pass whose fragment shader draws the falloff; no texture is bound).
+    light: bool = false,
+    /// The multiply of the light target onto the world, vertex-less, at the end of the world pass. Always `instanced` too.
+    light_apply: bool = false,
 };
 
 pub const Batch = struct {
@@ -191,6 +195,8 @@ pub const Batch = struct {
     /// needs around each sprite. The drawer sets them around one draw and restores zero.
     material: u16 = 0,
     material_pad: u8 = 0,
+    /// The next `quad` run is a point light (`pointLight` sets and restores it).
+    light: bool = false,
 
     pub fn init(a: std.mem.Allocator, max_quads: u32) !Batch {
         const vertices = try a.alloc(Vertex, @as(usize, max_quads) * 4);
@@ -385,12 +391,42 @@ pub const Batch = struct {
         batch.runs[batch.run_count - 1].post = true;
     }
 
+    /// Add the vertex-less run that multiplies the light target onto the world. `texture` is any texture of the device.
+    pub fn lightApplyRun(batch: *Batch, texture: Texture) void {
+        batch.instancedRun(texture, .sprite_point, false, 0);
+        batch.runs[batch.run_count - 1].light_apply = true;
+    }
+
+    /// One point light as a quad of 2 x `half` pixels around `center`: uv runs 0 to 1 across it, the colour is the tint and
+    /// the glyph mode slots carry the intensity and the falloff exponent (light-point.frag). Lights in a row share one run.
+    pub fn pointLight(batch: *Batch, solid: Texture, center: [2]f32, half: f32, tint: draw.Color, intensity: f32, falloff: f32) void {
+        const clip = batch.clips[batch.depth];
+        if (clip.left == clip.right or clip.top == clip.bottom) return;
+        std.debug.assert(batch.used < batch.vertices.len);
+        batch.light = true;
+        defer batch.light = false;
+        const run = batch.nextRun(solid, .sprite_linear, .alpha, false, clip, 0);
+        const style: GlyphStyle = .{ .mode = .{ intensity, falloff, 0 } };
+        for (0..2) |iy| for (0..2) |ix| {
+            const x: f32 = @floatFromInt(ix);
+            const y: f32 = @floatFromInt(iy);
+            batch.vertices[batch.used] = .{
+                .xy = .{ center[0] + (x * 2 - 1) * half, center[1] + (y * 2 - 1) * half },
+                .uv = .{ x, y },
+                .tint = tint,
+                .glyph = style,
+            };
+            batch.used += 1;
+        };
+        run.count += 6;
+    }
+
     fn nextRun(batch: *Batch, texture: Texture, sample: Sample, sprite_pipeline: SpritePipeline, straight: bool, clip: Clip, moving_clip: u32) *Run {
         const local = batch.used % batch.chunk_vertices;
         const array = texture.layers != 0;
         if (local != 0 and batch.run_count != batch.first_run) {
             const last = &batch.runs[batch.run_count - 1];
-            if (!last.instanced and last.texture == texture.handle and last.owner == texture.owner and last.sample == sample and last.sprite_pipeline == sprite_pipeline and last.material == batch.material and last.moving_clip == moving_clip and std.meta.eql(last.clip, clip)) {
+            if (!last.instanced and last.texture == texture.handle and last.owner == texture.owner and last.sample == sample and last.sprite_pipeline == sprite_pipeline and last.material == batch.material and last.light == batch.light and last.moving_clip == moving_clip and std.meta.eql(last.clip, clip)) {
                 // A mixed run keeps its draw boundary and uses shader premultiplication.
                 if (last.paint_slot != batch.paint_slot) last.paint_slot = 0;
                 last.straight_only = last.straight_only and straight;
@@ -399,7 +435,7 @@ pub const Batch = struct {
         }
         const run = &batch.runs[batch.run_count];
         batch.run_count += 1;
-        run.* = .{ .texture = texture.handle, .owner = texture.owner, .array = array, .sample = sample, .sprite_pipeline = sprite_pipeline, .straight_only = straight, .clip = clip, .moving_clip = moving_clip, .paint_slot = batch.paint_slot, .material = batch.material, .first = @intCast(local / 4 * 6), .base_vertex = @intCast(batch.used - local) };
+        run.* = .{ .texture = texture.handle, .owner = texture.owner, .array = array, .sample = sample, .sprite_pipeline = sprite_pipeline, .straight_only = straight, .clip = clip, .moving_clip = moving_clip, .paint_slot = batch.paint_slot, .material = batch.material, .light = batch.light, .first = @intCast(local / 4 * 6), .base_vertex = @intCast(batch.used - local) };
         return run;
     }
 

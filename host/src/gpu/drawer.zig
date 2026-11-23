@@ -10,6 +10,7 @@ const atlas = @import("atlas.zig");
 const batch = @import("batch.zig");
 const pipeline = @import("pipeline.zig");
 const postfx = @import("post.zig");
+const lighting = @import("light.zig");
 const materials = @import("materials.zig");
 const dev = @import("device.zig");
 const profiler = @import("../profiler.zig");
@@ -29,6 +30,15 @@ pub const PostConfig = postfx.Config;
 pub const PostEffects = postfx.Effects;
 pub const PostParams = postfx.Params;
 pub const post_max_mips = postfx.max_mips;
+/// 2D lighting (docs/host.md "2D lighting").
+pub const LightQuality = lighting.Quality;
+pub const LightConfig = lighting.Config;
+pub const PointLight = lighting.PointLight;
+pub const SpriteLight = lighting.SpriteLight;
+pub const LightLayer = lighting.Layer;
+pub const NormalLights = lighting.NormalLights;
+pub const nearestLights = lighting.nearestLights;
+pub const normalMaterial = lighting.normalMaterial;
 pub const TextureOptions = struct {
     mips: bool = false,
     /// Hot reload (A3): the texture is always created as a deferred token (even outside the compose window), so a later
@@ -260,6 +270,13 @@ pub const Layer = union(enum) {
     /// flash onto the primary target, opaque. The layers after it draw on top, crisp, in the same pass. Needs a
     /// preceding `post_world`; does nothing when post is off.
     post: postfx.Params,
+    /// The frame's lights (docs/host.md "2D lighting"): the light target is cleared to the ambient colour, the lights are
+    /// drawn into it, and the world pass multiplies it onto the world after the world layers. Goes inside a
+    /// `post_world` ... `post` bracket after every layer that draws, once per frame (`error.LightsNotInPost`,
+    /// `LightsRepeated`, `LightLayerOrder`). Needs `enableLighting`; with lighting off (never enabled, or tier `.off`)
+    /// it does nothing. The bracket then needs no post tier: lighting alone gives it a world target and a composite
+    /// that runs no effect.
+    lights: lighting.Layer,
 };
 
 pub const Frame = struct {
@@ -420,6 +437,7 @@ const WarmTracking = struct {
                 if (texture) |sample| try tracking.addSample(drawer, sample);
             },
             .post => |p| if (p.grade.lut) |lut| try tracking.addSample(drawer, lut),
+            .lights => |l| for (l.sprites) |sprite| try tracking.addSample(drawer, sprite.texture),
             .offscreen, .main, .external, .post_world => {},
         };
         // The scratch upload, if used, occupies one of the spare entries.
@@ -826,6 +844,10 @@ pub const Stats = struct {
     material_switches: usize = 0,
     /// Passes of the post chain: the bloom levels and the composite (0 with post off). The world pass is not counted.
     post_passes: usize = 0,
+    /// Light passes (0 or 1) and the lights drawn and dropped over the tier's cap this frame (docs/host.md "2D lighting").
+    light_passes: usize = 0,
+    lights: usize = 0,
+    lights_dropped: usize = 0,
 };
 
 /// What the drawer can observe about the window swapchain through SDL 3.4, which exposes neither
@@ -971,6 +993,9 @@ pub const Drawer = struct {
     post: postfx.State = .{},
     /// The prepared frame has a world pass: `ensurePost` makes its targets before the command buffer.
     frame_post: bool = false,
+    /// Lighting: tier and target, and what the prepared frame's light layer drew (null without one).
+    light: lighting.State = .{},
+    light_frame: ?lighting.Frame = null,
     logged_external: bool = false,
     instance_count: u32 = 0,
     particle_count: u32 = 0,
@@ -1140,6 +1165,7 @@ pub const Drawer = struct {
         for (drawer.warm_targets.items) |target| sdl.SDL_ReleaseGPUTexture(gpu, target);
         if (drawer.warm_swapchain_target) |target| sdl.SDL_ReleaseGPUTexture(gpu, target);
         drawer.post.release(drawer.device);
+        drawer.light.release(drawer.device);
         drawer.pipelines.deinit(drawer.device);
         drawer.swapchain_pipelines.deinit(drawer.device);
         for (drawer.samplers) |s| if (s) |handle| sdl.SDL_ReleaseGPUSampler(gpu, handle);
@@ -2150,6 +2176,12 @@ pub const Drawer = struct {
         var active: RenderPass = .{ .clear = clear, .first_run = 0 };
         var main_started = false;
         var post_open = false;
+        // The open bracket runs (post on, or lighting on and a `lights` layer inside), whether its lights were drawn (the
+        // world pass is then finished), and whether the frame had a lit bracket yet.
+        var bracket_on = false;
+        var lit_done = false;
+        var lights_seen = false;
+        drawer.light_frame = null;
         const post_on = drawer.post.on();
         const sample: batch.Sample = if (drawer.options.linear) .sprite_linear else .sprite_point;
         if (drawer.prefix) |prefix| {
@@ -2183,12 +2215,27 @@ pub const Drawer = struct {
                 slot.dirty_vertices.len = 0;
             }
         }
-        for (layers) |layer| switch (layer) {
-            .world => |commands| try drawer.world(commands, sample),
-            .sprites => |sprites| try drawer.spriteLayer(sprites, sample),
-            .particles => |particles| try drawer.particleLayer(particles, sample),
-            .external => |external| try drawer.externalLayer(external),
-            .ui => |display| try drawer.prepareUi(display, sample, false),
+        for (layers, 0..) |layer, layer_index| switch (layer) {
+            .world => |commands| {
+                if (lit_done) return error.LightLayerOrder;
+                try drawer.world(commands, sample);
+            },
+            .sprites => |sprites| {
+                if (lit_done) return error.LightLayerOrder;
+                try drawer.spriteLayer(sprites, sample);
+            },
+            .particles => |particles| {
+                if (lit_done) return error.LightLayerOrder;
+                try drawer.particleLayer(particles, sample);
+            },
+            .external => |external| {
+                if (lit_done) return error.LightLayerOrder;
+                try drawer.externalLayer(external);
+            },
+            .ui => |display| {
+                if (lit_done) return error.LightLayerOrder;
+                try drawer.prepareUi(display, sample, false);
+            },
             .offscreen => |next| {
                 if (post_open) return error.PostLayerOrder;
                 if (next.target.device.handle != drawer.device.handle) return error.WrongDevice;
@@ -2201,7 +2248,9 @@ pub const Drawer = struct {
                 if (post_open) return error.PostNested;
                 if (active.offscreen != null) return error.PostNotOnMain;
                 post_open = true;
-                if (!post_on) continue;
+                lit_done = false;
+                bracket_on = post_on or (drawer.light.on() and bracketHasLights(layers[layer_index + 1 ..]));
+                if (!bracket_on) continue;
                 drawer.frame_post = true;
                 if (try drawer.finishPass(active, main, false)) main_started = true;
                 active = .{ .post = .world, .clear = clear, .first_run = drawer.batch.run_count };
@@ -2210,8 +2259,17 @@ pub const Drawer = struct {
             .post => |params| {
                 if (!post_open) return error.PostUnpaired;
                 post_open = false;
-                if (!post_on) continue;
-                try drawer.finishPost(&active, &main_started, params, main, clear);
+                if (!bracket_on) continue;
+                try drawer.finishPost(&active, &main_started, params, main, clear, lit_done);
+                lit_done = false;
+            },
+            .lights => |lights| {
+                if (!post_open) return error.LightsNotInPost;
+                if (lit_done or drawer.light_frame != null or lights_seen) return error.LightsRepeated;
+                lights_seen = true;
+                if (!bracket_on or !drawer.light.on()) continue;
+                try drawer.lightBracket(&active, main, lights, sample);
+                lit_done = true;
             },
             .main => {
                 if (post_open) return error.PostLayerOrder;
@@ -2251,8 +2309,8 @@ pub const Drawer = struct {
 
     /// Ends the world pass at a `post` layer: records the bloom levels and the composite run, and resumes the primary
     /// target for the layers on top.
-    fn finishPost(drawer: *Drawer, active: *RenderPass, main_started: *bool, params: postfx.Params, main: Target, clear: draw.Color) !void {
-        const config = drawer.post.config;
+    fn finishPost(drawer: *Drawer, active: *RenderPass, main_started: *bool, params: postfx.Params, main: Target, clear: draw.Color, world_finished: bool) !void {
+        const config = drawer.post.effective();
         const effects = config.resolve().effects;
         if (effects.grade and params.grade.strength > 0) if (params.grade.lut) |lut| {
             if (lut.owner) |owner| if (owner != drawer.device.handle) return error.WrongDevice;
@@ -2260,7 +2318,7 @@ pub const Drawer = struct {
             if (postfx.lutSize(drawer.textureInfo(lut)) == null) return error.BadLut;
             if (lut.handle == main.texture) return error.TextureFeedback;
         };
-        _ = try drawer.finishPass(active.*, main, false);
+        if (!world_finished) _ = try drawer.finishPass(active.*, main, false);
         const size = postfx.physicalSize(config, main.width, main.height);
         const levels: u8 = if (params.bloom.intensity > 0) postfx.mipCount(config, size[0], size[1]) else 0;
         const index: u32 = @intCast(drawer.post_draws.items.len);
@@ -2277,15 +2335,105 @@ pub const Drawer = struct {
         drawer.batch.postRun(drawer.solid.?, index);
     }
 
+    /// Does a `lights` layer come before the next `post` in `layers` (the rest of an open bracket)?
+    fn bracketHasLights(layers: []const Layer) bool {
+        for (layers) |layer| switch (layer) {
+            .lights => return true,
+            .post => return false,
+            else => {},
+        };
+        return false;
+    }
+
+    /// The light layer of a lit bracket: ends the world pass with the multiply of the light target, then records the
+    /// light pass (cleared to the ambient colour, the lights as quads) and puts it before the world pass, so the target is
+    /// complete when the world pass reads it. `active` is the world pass, finished here.
+    fn lightBracket(drawer: *Drawer, active: *RenderPass, main: Target, layer: lighting.Layer, sample: batch.Sample) !void {
+        try validateLights(layer);
+        const resolved = drawer.light.config.resolve();
+        drawer.batch.lightApplyRun(drawer.solid.?);
+        _ = try drawer.finishPass(active.*, main, false);
+        const world_index = drawer.passes.items.len - 1;
+        const light_pass: RenderPass = .{ .post = .light, .clear = layer.ambient, .first_run = drawer.batch.run_count };
+        drawer.batch.beginPass(main.width, main.height);
+        var frame: lighting.Frame = .{ .ambient = layer.ambient, .point = 0, .sprites = 0, .dropped = 0 };
+        const width: f32 = @floatFromInt(main.width);
+        const height: f32 = @floatFromInt(main.height);
+        for (layer.point) |l| {
+            const cx = layer.origin[0] + l.pos[0] * layer.scale;
+            const cy = layer.origin[1] + l.pos[1] * layer.scale;
+            const half = l.radius * layer.scale;
+            if (cx + half <= 0 or cy + half <= 0 or cx - half >= width or cy - half >= height) continue;
+            if (frame.point + frame.sprites >= resolved.max_lights) {
+                frame.dropped += 1;
+                continue;
+            }
+            frame.point += 1;
+            drawer.batch.pointLight(drawer.solid.?, .{ cx, cy }, half, l.color, l.intensity, l.falloff);
+        }
+        for (layer.sprites) |l| {
+            if (l.layer >= @max(1, l.texture.layers)) return error.InvalidTextureLayer;
+            const cx = layer.origin[0] + l.pos[0] * layer.scale;
+            const cy = layer.origin[1] + l.pos[1] * layer.scale;
+            const w = l.size[0] * layer.scale;
+            const h = l.size[1] * layer.scale;
+            // The bounding circle of the rotated quad decides whether it can reach the screen.
+            const reach = 0.5 * @sqrt(w * w + h * h);
+            if (cx + reach <= 0 or cy + reach <= 0 or cx - reach >= width or cy - reach >= height) continue;
+            if (frame.point + frame.sprites >= resolved.max_lights) {
+                frame.dropped += 1;
+                continue;
+            }
+            frame.sprites += 1;
+            const k = std.math.clamp(l.intensity, 0, 1);
+            drawer.batch.quad(.{
+                .texture = l.texture,
+                .layer = l.layer,
+                .src = l.src,
+                .dst = .{ .x = cx - w * 0.5, .y = cy - h * 0.5, .w = w, .h = h },
+                .tint = scaleColor(l.color, k),
+                .blend = .additive,
+                .rotation = l.rotation,
+            }, spriteSampleFor(l.texture, null, sample), .{}, null);
+        }
+        _ = try drawer.finishPass(light_pass, main, false);
+        std.mem.swap(RenderPass, &drawer.passes.items[world_index], &drawer.passes.items[world_index + 1]);
+        drawer.light_frame = frame;
+    }
+
+    fn validateLights(layer: lighting.Layer) !void {
+        for ([_]f32{ layer.scale, layer.origin[0], layer.origin[1] }) |v| if (!std.math.isFinite(v)) return error.InvalidLightLayer;
+        if (layer.scale <= 0) return error.InvalidLightLayer;
+        for (layer.point) |l| {
+            for ([_]f32{ l.pos[0], l.pos[1], l.radius, l.intensity, l.falloff }) |v| if (!std.math.isFinite(v)) return error.InvalidLight;
+            if (l.radius <= 0 or l.intensity < 0 or l.falloff < 0) return error.InvalidLight;
+        }
+        for (layer.sprites) |l| {
+            for ([_]f32{ l.pos[0], l.pos[1], l.size[0], l.size[1], l.rotation, l.intensity }) |v| if (!std.math.isFinite(v)) return error.InvalidLight;
+            if (l.size[0] <= 0 or l.size[1] <= 0 or l.intensity < 0) return error.InvalidLight;
+        }
+    }
+
+    fn scaleColor(c: draw.Color, k: f32) draw.Color {
+        const f = struct {
+            fn at(v: u8, k2: f32) u8 {
+                return @intFromFloat(@round(@as(f32, @floatFromInt(v)) * k2));
+            }
+        }.at;
+        return .{ .r = f(c.r, k), .g = f(c.g, k), .b = f(c.b, k), .a = c.a };
+    }
+
     /// Creates or resizes the post targets for the prepared frame, and releases them when the tier is off. Frame boundary
     /// only: callers hold the `Boundary`. One target set follows one output size (the last frame's): a game that renders
     /// post frames to outputs of different sizes alternately recreates the set every frame (logged once).
     fn ensurePost(drawer: *Drawer, width: u32, height: u32) !void {
         if (drawer.headless) return;
         // A game that drops to the off tier gets its memory back at the next boundary.
-        if (!drawer.post.on() and drawer.post.world != null) drawer.post.release(drawer.device);
+        if (!drawer.post.on() and !drawer.light.on() and drawer.post.world != null) drawer.post.release(drawer.device);
+        if (!drawer.light.on() and drawer.light.target != null) drawer.light.release(drawer.device);
         if (!drawer.frame_post) return;
         try drawer.post.ensure(drawer.device, width, height);
+        if (drawer.light_frame != null) try drawer.light.ensure(drawer.device, drawer.post.width, drawer.post.height);
     }
 
     /// The texture a post pass draws into.
@@ -2293,8 +2441,27 @@ pub const Drawer = struct {
         return switch (pass.post) {
             .none => null,
             .world => drawer.post.world,
+            .light => drawer.light.target,
             .down, .up => |level| drawer.post.mips[level],
         };
+    }
+
+    /// The light target, drawn in the world's logical pixels like the world target.
+    fn lightTarget(drawer: *const Drawer) Target {
+        return .{ .texture = drawer.light.target, .width = drawer.post.out_w, .height = drawer.post.out_h, .pw = drawer.light.width, .ph = drawer.light.height };
+    }
+
+    fn lightsDrawn(drawer: *const Drawer) usize {
+        return if (drawer.light_frame) |lit| lit.point + lit.sprites else 0;
+    }
+
+    /// Light passes in the prepared frame (0 or 1).
+    fn countLightPasses(drawer: *const Drawer) usize {
+        var n: usize = 0;
+        for (drawer.passes.items) |pass| {
+            if (pass.post == .light) n += 1;
+        }
+        return n;
     }
 
     fn worldTarget(drawer: *const Drawer) Target {
@@ -2740,6 +2907,12 @@ pub const Drawer = struct {
             .ui => |display| quads = try std.math.add(usize, quads, try uiQuadCapacity(display)),
             .main, .offscreen => passes = try std.math.add(usize, passes, 1),
             .post_world => {},
+            // The multiply run in the world pass, one quad per light, and the light pass.
+            .lights => |l| {
+                const cap: usize = if (drawer.light.on()) drawer.light.config.resolve().max_lights else 0;
+                quads = try std.math.add(usize, quads, 1 + @min(cap, l.point.len + l.sprites.len));
+                passes = try std.math.add(usize, passes, 1);
+            },
             // A world pass, up to `max_mips` down and `max_mips - 1` up passes, and the resumed primary pass.
             .post => {
                 quads = try std.math.add(usize, quads, 1);
@@ -2978,13 +3151,9 @@ pub const Drawer = struct {
         if (!drawer.headless) {
             const boundary = dev.Boundary.enter();
             defer boundary.leave();
-            try drawer.pipelines.initPost(drawer.device, dev.rgba);
-            errdefer {
-                drawer.pipelines.post.deinit(drawer.device);
-                drawer.pipelines.post = .{};
-            }
+            try drawer.pipelines.initPost(drawer.device, dev.rgba, true);
             if (drawer.swapchain_format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID and drawer.swapchain_format != dev.rgba)
-                try drawer.swapchain_pipelines.initPost(drawer.device, drawer.swapchain_format);
+                try drawer.swapchain_pipelines.initPost(drawer.device, drawer.swapchain_format, true);
         }
         drawer.post.config = config;
         drawer.post.enabled = true;
@@ -3004,6 +3173,55 @@ pub const Drawer = struct {
     /// The tier a game gets by default on this GPU (`post.pickQuality`): a heuristic on the device name.
     pub fn defaultPostQuality(drawer: *const Drawer) PostQuality {
         return postfx.pickQuality(std.mem.span(drawer.device.name()));
+    }
+
+    /// Opts in to 2D lighting (docs/host.md "2D lighting"): builds the light pipelines now (and the post composite, which a
+    /// lit bracket ends with even when post is off) in every format the drawer has, and sets the tier. Call it at boot,
+    /// before the first frame or between frames. A game that never calls it pays nothing: `Layer.lights` does nothing.
+    /// Safe to repeat: it then only sets the tier, like `setLightConfig`.
+    pub fn enableLighting(drawer: *Drawer, config: LightConfig) !void {
+        if (drawer.light.enabled) {
+            drawer.light.config = config;
+            return;
+        }
+        if (dev.Guard.composing()) return error.LightingEnabledWhileComposing;
+        if (!drawer.headless) {
+            const boundary = dev.Boundary.enter();
+            defer boundary.leave();
+            try drawer.pipelines.initPost(drawer.device, dev.rgba, drawer.post.enabled);
+            try drawer.pipelines.initLight(drawer.device, dev.rgba);
+            if (drawer.swapchain_format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID and drawer.swapchain_format != dev.rgba)
+                try drawer.swapchain_pipelines.initPost(drawer.device, drawer.swapchain_format, drawer.post.enabled);
+        }
+        drawer.light.config = config;
+        drawer.light.enabled = true;
+    }
+
+    /// Changes the lighting tier or its overrides. Safe at any time: the next frame creates or resizes the light target at
+    /// its own boundary. Nothing calls this for you: tiers never switch by themselves.
+    pub fn setLightConfig(drawer: *Drawer, config: LightConfig) !void {
+        if (!drawer.light.enabled) return error.LightingNotEnabled;
+        drawer.light.config = config;
+    }
+
+    pub fn lightConfig(drawer: *const Drawer) LightConfig {
+        return drawer.light.config;
+    }
+
+    /// The lighting tier a game gets by default on this GPU (`light.pickQuality`): a heuristic on the device name.
+    pub fn defaultLightQuality(drawer: *const Drawer) LightQuality {
+        return lighting.pickQuality(std.mem.span(drawer.device.name()));
+    }
+
+    /// The light target's size now (0 x 0 until the first lit frame has run).
+    pub fn lightTargetSize(drawer: *const Drawer) [2]u32 {
+        return .{ drawer.light.width, drawer.light.height };
+    }
+
+    /// Normal-mapped sprites are allowed: lighting is on and the tier (or its override) says so. A game picks
+    /// `lighting.normalMaterial` or its flat material by this.
+    pub fn normalMapsOn(drawer: *const Drawer) bool {
+        return drawer.light.on() and drawer.light.config.resolve().normal_maps;
     }
 
     /// Opts in to the built-in materials (`Material.flash`, `tint`, `outline`, `dissolve`, `palette`, `grayscale`):
@@ -3113,7 +3331,7 @@ pub const Drawer = struct {
         if (format != drawer.swapchain_format) {
             var next = try pipeline.Set.init(drawer.device, format, &drawer.materials);
             errdefer next.deinit(drawer.device);
-            if (drawer.post.enabled) try next.initPost(drawer.device, format);
+            if (drawer.post.enabled or drawer.light.enabled) try next.initPost(drawer.device, format, drawer.post.enabled);
             drawer.swapchain_pipelines.deinit(drawer.device);
             drawer.swapchain_pipelines = next;
             drawer.swapchain_format = format;
@@ -3351,6 +3569,8 @@ pub const Drawer = struct {
             digest.add(if (run.external) 0 else textures.of(run.texture));
             digest.value(.{ run.array, run.sample, run.sprite_pipeline, run.straight_only, run.paint_slot }, 1);
             digest.value(.{ run.first, run.base_vertex, run.count, run.instanced, run.external, run.particles }, 1);
+            // Lighting adds to the digest only for the runs it owns, so every other frame keeps its golden.
+            if (run.light or run.light_apply) digest.value(.{ run.light, run.light_apply }, 1);
             // Only a non-default material adds to the digest, so every frame without one keeps its golden.
             if (run.material != 0) digest.material(&textures, drawer.frame_materials.items[run.material]);
             if (drawer.visibleClip(run)) |clip| {
@@ -3376,7 +3596,7 @@ pub const Drawer = struct {
         if (drawer.post_draws.items.len != 0) {
             digest.add(0x706f7374);
             digest.add(drawer.countPostPasses());
-            const resolved = drawer.post.config.resolve();
+            const resolved = drawer.post.effective().resolve();
             digest.value(.{ resolved.scale, resolved.mips, resolved.effects }, 1024);
             for (drawer.post_draws.items) |d| {
                 const p = d.params;
@@ -3385,6 +3605,12 @@ pub const Drawer = struct {
                 digest.value(.{ p.flash.color, p.flash.amount, d.bloom }, 1024);
                 digest.add(if (p.grade.lut) |t| textures.of(t.handle) else 0);
             }
+        }
+        // The lights are in the vertices and runs above; the ambient colour and the light target's tier are not.
+        if (drawer.light_frame) |lit| {
+            const resolved = drawer.light.config.resolve();
+            digest.add(0x6c696768);
+            digest.value(.{ lit.ambient, lit.point, lit.sprites, lit.dropped, resolved.scale, resolved.max_lights }, 1024);
         }
         return digest.final();
     }
@@ -3517,6 +3743,9 @@ pub const Drawer = struct {
             .atlas_pages = drawer.atlasPages(),
             .material_switches = drawer.countMaterialSwitches(visible_prefix),
             .post_passes = drawer.countPostPasses(),
+            .light_passes = drawer.countLightPasses(),
+            .lights = drawer.lightsDrawn(),
+            .lights_dropped = if (drawer.light_frame) |lit| lit.dropped else 0,
         };
         if (profiler.enabled) {
             const t = if (profile) |p| p.times else Profile.Times{};
@@ -3537,6 +3766,8 @@ pub const Drawer = struct {
                 .atlas_pages = stats.atlas_pages,
                 .material_switches = stats.material_switches,
                 .post_passes = stats.post_passes,
+                .light_passes = stats.light_passes,
+                .lights = stats.lights,
             });
         }
         return stats;
@@ -3546,7 +3777,7 @@ pub const Drawer = struct {
     /// targets (the world target and the bloom levels). Textures of other owners (render targets, Effekseer) are not
     /// counted.
     pub fn residentBytes(drawer: *const Drawer) u64 {
-        var total = drawer.resident_bytes + drawer.post.bytes();
+        var total = drawer.resident_bytes + drawer.post.bytes() + drawer.light.bytes();
         for (drawer.arrays) |array| {
             if (array.handle != null) total += dev.textureBytes(array.size.width, array.size.height, array.size.layers, 1, dev.coverage);
         }
@@ -3600,10 +3831,12 @@ pub const Drawer = struct {
                 .{ .texture = t.texture, .width = t.width, .height = t.height }
             else if (pass.post == .world)
                 drawer.worldTarget()
+            else if (pass.post == .light)
+                drawer.lightTarget()
             else
                 output;
-            // The offscreen and world targets are RGBA8 whatever the swapchain's format is.
-            const rgba_pass = offscreen != null or pass.post == .world;
+            // The offscreen, world and light targets are RGBA8 whatever the swapchain's format is.
+            const rgba_pass = offscreen != null or pass.post == .world or pass.post == .light;
             draws += drawer.encode(cmd, slot, pass_target, pass.clear, drawer.batch.runs[pass.first_run..pass.end_run], if (rgba_pass) drawer.pipelines else pipelines, if (pass.first_run == 0 and pass.isMain()) visible_prefix else 0);
         }
         return draws;
@@ -3694,7 +3927,7 @@ pub const Drawer = struct {
         };
         const solid = drawer.solid.?.handle;
         const lut_size: u32 = if (d.params.grade.lut) |t| postfx.lutSize(drawer.textureInfo(t)) orelse 0 else 0;
-        const uniform = postfx.compositeUniform(d.params, drawer.post.config.resolve().effects, d.bloom, lut_size);
+        const uniform = postfx.compositeUniform(d.params, drawer.post.effective().resolve().effects, d.bloom, lut_size);
         const sampler = drawer.samplers[1];
         const bindings = [3]sdl.SDL_GPUTextureSamplerBinding{
             .{ .texture = drawer.post.world.?, .sampler = sampler },
@@ -3704,6 +3937,19 @@ pub const Drawer = struct {
         sdl.SDL_BindGPUGraphicsPipeline(pass, p);
         sdl.SDL_BindGPUFragmentSamplers(pass, 0, &bindings, bindings.len);
         sdl.SDL_PushGPUFragmentUniformData(cmd, 0, &uniform, @sizeOf(postfx.CompositeUniform));
+        sdl.SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
+        return 1;
+    }
+
+    /// The multiply of the light target onto the world: one fullscreen triangle, bilinear light.
+    fn drawLightApply(drawer: *Drawer, pass: *sdl.SDL_GPURenderPass, pipelines: pipeline.Set) usize {
+        const p = pipelines.light.apply orelse {
+            std.debug.assert(false); // enableLighting builds it
+            return 0;
+        };
+        const light = drawer.light.target orelse return 0;
+        sdl.SDL_BindGPUGraphicsPipeline(pass, p);
+        sdl.SDL_BindGPUFragmentSamplers(pass, 0, &.{ .texture = light, .sampler = drawer.samplers[1] }, 1);
         sdl.SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
         return 1;
     }
@@ -3744,6 +3990,17 @@ pub const Drawer = struct {
                     const full: batch.Clip = if (target.scratch) .{ .left = 0, .top = 0, .right = 1, .bottom = 1 } else .full(target.physW(), target.physH());
                     sdl.SDL_SetGPUScissor(pass, &.{ .x = full.left, .y = full.top, .w = full.right - full.left, .h = full.bottom - full.top });
                     draws += drawer.drawComposite(cmd, pass.?, pipelines, drawer.post_draws.items[run.first]);
+                    active_pipeline = null;
+                    active_clip = null;
+                    active_texture = null;
+                    shared_stale = true;
+                    vertex_stale = true;
+                    continue;
+                }
+                if (run.light_apply) {
+                    const full: batch.Clip = .full(target.physW(), target.physH());
+                    sdl.SDL_SetGPUScissor(pass, &.{ .x = full.left, .y = full.top, .w = full.right - full.left, .h = full.bottom - full.top });
+                    draws += drawer.drawLightApply(pass.?, pipelines);
                     active_pipeline = null;
                     active_clip = null;
                     active_texture = null;
@@ -3792,7 +4049,7 @@ pub const Drawer = struct {
                     .sprite_mip_point => 2,
                     .sprite_mip_linear => 3,
                 };
-                if (active_texture != run.texture or active_sampler != sampler) {
+                if (!run.light and (active_texture != run.texture or active_sampler != sampler)) {
                     sdl.SDL_BindGPUFragmentSamplers(pass, 0, &.{ .texture = drawer.resolve(run.texture), .sampler = drawer.samplers[sampler] }, 1);
                     active_texture = run.texture;
                     active_sampler = sampler;
@@ -3922,6 +4179,15 @@ pub const HeadlessDrawer = struct {
         try h.inner.setPostConfig(config);
     }
 
+    /// `Drawer.enableLighting` without the pipelines and targets: light passes and runs batch and digest like on the GPU path.
+    pub fn enableLighting(h: *HeadlessDrawer, config: LightConfig) !void {
+        try h.inner.enableLighting(config);
+    }
+
+    pub fn setLightConfig(h: *HeadlessDrawer, config: LightConfig) !void {
+        try h.inner.setLightConfig(config);
+    }
+
     /// A placeholder texture of this size; each call returns a distinct handle.
     pub fn texture(self: *HeadlessDrawer, w: u32, h: u32) Texture {
         return self.inner.headlessTexture(w, h);
@@ -3943,6 +4209,9 @@ pub const HeadlessDrawer = struct {
             .atlas_pages = drawer.atlasPages(),
             .material_switches = drawer.countMaterialSwitches(cpu.visible_prefix),
             .post_passes = drawer.countPostPasses(),
+            .light_passes = drawer.countLightPasses(),
+            .lights = drawer.lightsDrawn(),
+            .lights_dropped = if (drawer.light_frame) |lit| lit.dropped else 0,
         };
         drawer.commitCpu();
         return stats;

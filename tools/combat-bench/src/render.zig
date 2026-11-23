@@ -93,6 +93,12 @@ pub const Renderer = struct {
         if (self.live) |*live| try live.drawer.enablePost(.{ .quality = quality }) else try self.fake.?.enablePost(.{ .quality = quality });
     }
 
+    /// Turns on 2D lighting at a tier (the light target follows with the first frame). Without `enablePost` the frame's
+    /// post bracket then has a world target and a composite that applies no effect.
+    pub fn enableLighting(self: *Renderer, quality: gpu.LightQuality) !void {
+        if (self.live) |*live| try live.drawer.enableLighting(.{ .quality = quality }) else try self.fake.?.enableLighting(.{ .quality = quality });
+    }
+
     /// Texture for raw RGBA pixels. Headless, only the size is kept.
     pub fn loadRgba(self: *Renderer, pixels: []const u8, w: u32, h: u32) !gpu.Texture {
         const texture = if (self.live) |*live| try live.drawer.loadRgba(pixels, w, h, w * 4) else self.fake.?.texture(w, h);
