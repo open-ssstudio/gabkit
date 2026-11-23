@@ -17,8 +17,89 @@ pub const App = struct {
     update_locks: ?*Build.Step = null,
 };
 
+pub const billing_dependency = "com.android.billingclient:billing:8.3.0";
+pub const applovin_dependency = "com.applovin:applovin-sdk:13.7.0";
+/// Google's User Messaging Platform: the consent form MAX shows to GDPR users.
+pub const ump_dependency = "com.google.android.ump:user-messaging-platform:4.0.0";
+pub const play_games_dependency = "com.google.android.gms:play-services-games-v2:22.1.0";
+
+/// Returns the first problem with the glue options, or null.
+pub fn validateGlue(b: *Build, glue: apk.Glue) ?[]const u8 {
+    if (glue.identity) {
+        const id = glue.play_games_app_id orelse return "Glue.identity needs play_games_app_id (the Play Games project id from the Play Console)";
+        if (id.len == 0) return "Glue.play_games_app_id is empty";
+        for (id) |c| if (c < '0' or c > '9') return b.fmt("Glue.play_games_app_id must be digits: {s}", .{id});
+    }
+    return null;
+}
+
+fn addUnique(b: *Build, list: *std.ArrayList([]const u8), coordinate: []const u8) void {
+    for (list.items) |have| if (std.mem.eql(u8, have, coordinate)) return;
+    list.append(b.allocator, coordinate) catch @panic("out of memory");
+}
+
+/// Adds the selected glue's Java sources, dependencies, manifest fragments, resources and keep rules to `maven`. The
+/// result has `glue` cleared: it is plain Maven options for `project` and `appBuild`.
+pub fn withGlue(b: *Build, dep: *Build.Dependency, maven: apk.Maven) apk.Maven {
+    const glue = maven.glue;
+    var out = maven;
+    out.glue = .{};
+    if (!glue.any()) return out;
+    var sources: std.ArrayList(Path) = .empty;
+    var deps: std.ArrayList([]const u8) = .empty;
+    var rules: std.ArrayList(Path) = .empty;
+    var fragments: std.ArrayList(Path) = .empty;
+    var resources: std.ArrayList(Path) = .empty;
+    sources.appendSlice(b.allocator, maven.java_sources) catch @panic("out of memory");
+    deps.appendSlice(b.allocator, maven.dependencies) catch @panic("out of memory");
+    rules.appendSlice(b.allocator, maven.proguard_rules) catch @panic("out of memory");
+    fragments.appendSlice(b.allocator, maven.manifests) catch @panic("out of memory");
+    resources.appendSlice(b.allocator, maven.resources) catch @panic("out of memory");
+    sources.append(b.allocator, dep.path("android/glue/common")) catch @panic("out of memory");
+    inline for (.{
+        .{ "billing", &[_][]const u8{billing_dependency}, true },
+        .{ "ads", &[_][]const u8{ applovin_dependency, ump_dependency }, true },
+        .{ "identity", &[_][]const u8{play_games_dependency}, false },
+        .{ "credentials", &[_][]const u8{}, false },
+    }) |entry| {
+        if (@field(glue, entry[0])) {
+            sources.append(b.allocator, dep.path("android/glue/" ++ entry[0])) catch @panic("out of memory");
+            for (entry[1]) |coordinate| addUnique(b, &deps, coordinate);
+            rules.append(b.allocator, dep.path("android/glue/rules/" ++ entry[0] ++ ".pro")) catch @panic("out of memory");
+            if (entry[2]) fragments.append(b.allocator, dep.path("android/glue/manifests/" ++ entry[0] ++ ".xml")) catch @panic("out of memory");
+        }
+    }
+    if (glue.identity) {
+        const generated = b.addWriteFiles();
+        fragments.append(b.allocator, generated.add("play-games.xml",
+            \\<?xml version="1.0" encoding="utf-8"?>
+            \\<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            \\    <application>
+            \\        <meta-data android:name="com.google.android.gms.games.APP_ID" android:value="@string/gabkit_play_games_app_id" />
+            \\    </application>
+            \\</manifest>
+            \\
+        )) catch @panic("out of memory");
+        _ = generated.add("res/values/gabkit_play_games.xml", b.fmt(
+            \\<?xml version="1.0" encoding="utf-8"?>
+            \\<resources>
+            \\    <string name="gabkit_play_games_app_id" translatable="false">{s}</string>
+            \\</resources>
+            \\
+        , .{glue.play_games_app_id.?}));
+        resources.append(b.allocator, generated.getDirectory().path(b, "res")) catch @panic("out of memory");
+    }
+    out.java_sources = sources.items;
+    out.dependencies = deps.items;
+    out.proguard_rules = rules.items;
+    out.manifests = fragments.items;
+    out.resources = resources.items;
+    return out;
+}
+
 /// Returns the first problem with the Maven options, or null.
 pub fn validate(b: *Build, maven: apk.Maven) ?[]const u8 {
+    if (validateGlue(b, maven.glue)) |message| return message;
     if (b.graph.host.result.os.tag == .windows) return "The Android Gradle path needs a Linux or macOS build host (it runs gradlew)";
     for (maven.dependencies) |coordinate| {
         var parts = std.mem.splitScalar(u8, coordinate, ':');

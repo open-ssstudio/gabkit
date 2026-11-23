@@ -13,6 +13,15 @@ pub const app = @import("src/app.zig");
 /// docs/host.md "Agent control".
 pub const agent = @import("src/agent/agent.zig");
 pub const audio = @import("src/audio.zig");
+/// Store, ads and identity glue (docs/host.md "Store, ads and identity"): Play Billing / StoreKit 2 / fake store for
+/// `gk_store`, AppLovin MAX / fake ads, Play Games and Game Center identity and secure credential storage for `gk_auth`.
+pub const gk_store = @import("gk_store");
+pub const gk_auth = @import("gk_auth");
+pub const glue_wire = @import("src/glue_wire.zig");
+pub const store = @import("src/store.zig");
+pub const ads = @import("src/ads.zig");
+pub const credentials = @import("src/credentials.zig");
+pub const identity = @import("src/identity.zig");
 /// The Effekseer binding exists only when the host is built with `.effekseer = true` (docs/host.md "Effects").
 pub const efk = if (@import("host_options").effekseer)
     @import("src/efk/root.zig")
@@ -44,6 +53,11 @@ test {
     _ = @import("src/agent/protocol.zig");
     _ = @import("src/agent/control.zig");
     _ = share;
+    _ = glue_wire;
+    _ = credentials;
+    _ = @import("tests/store_host.zig");
+    _ = @import("tests/ads.zig");
+    _ = @import("tests/identity.zig");
     _ = ui_reload;
     _ = gpu;
     _ = image;

@@ -61,6 +61,24 @@ pub fn build(b: *std.Build) void {
     agent_smoke.has_side_effects = true;
     agent_smoke.stdio = .inherit;
     b.step("agent-smoke", "Drive the example headless with its smoke script; a failed step exits with code 2").dependOn(&agent_smoke.step);
+    // The store, ads and identity demo: fakes on desktop, the real glue on Android (tests/consumer `apk-sdk`).
+    const demo_options = storeDemoOptions(b, "dev.gabkit.storedemo");
+    const demo_exe = executable(b, debug, "host-store-demo", "example/store_demo.zig");
+    demo_exe.root_module.addImport("store_demo_options", demo_options);
+    b.step("store-demo", "Build the store, ads and identity demo (fake store, ads and identity on desktop)").dependOn(&b.addInstallArtifact(demo_exe, .{}).step);
+    const demo_smoke = b.step("store-demo-smoke", "Drive the store and ads demo headless through every fake purchase and ad flow");
+    for ([_][]const u8{ "store", "ads" }) |name| {
+        const run = b.addRunArtifact(demo_exe);
+        run.addArg("--gk-script");
+        run.addFileArg(b.path(b.fmt("example/scripts/{s}.zon", .{name})));
+        run.addArgs(&.{ "--gk-headless", "--gk-out", b.fmt("artifacts/store-demo-{s}", .{name}) });
+        run.setEnvironmentVariable("XDG_DATA_HOME", "artifacts/agent-prefs");
+        run.setCwd(b.path("."));
+        run.has_side_effects = true;
+        run.stdio = .inherit;
+        demo_smoke.dependOn(&run.step);
+    }
+    test_step.dependOn(demo_smoke);
     // UI hot reload: the example reloads its `.ui.zon` sources while a script runs (tests/reload.zig edits them).
     if (ui_hot_reload orelse true) {
         const reload_exe = executable(b, debug, "host-reload-example", "example/reload.zig");
@@ -596,6 +614,18 @@ pub fn build(b: *std.Build) void {
             }),
         });
         cross.dependOn(&b.addInstallArtifact(ios_lib, .{ .dest_dir = .{ .override = .{ .custom = "cross/ios-arm64" } } }).step);
+        // The Swift glue (StoreKit 2, Keychain, Game Center) is type-checked against the iPhoneOS SDK. unverified: this
+        // machine has no iOS SDK, so the step has never run here.
+        const sdk_root = b.graph.environ_map.get("IOS_SDKROOT").?;
+        if (b.findProgram(.{ .names = &.{"swiftc"} })) |swiftc| {
+            const check = b.addSystemCommand(&.{ swiftc, "-typecheck", "-sdk", sdk_root, "-target", "arm64-apple-ios15.0" });
+            for ([_][]const u8{ "GkRecordQueue.swift", "GkStore.swift", "GkCredentials.swift", "GkIdentity.swift" }) |name| {
+                check.addFileArg(b.path(b.pathJoin(&.{ "ios", name })));
+            }
+            cross.dependOn(&check.step);
+        } else {
+            cross.dependOn(&b.addFail("IOS_SDKROOT is set but swiftc is not on PATH: the Swift glue cannot be type-checked").step);
+        }
     }
 }
 
@@ -618,7 +648,32 @@ const effekseer_sources = @import("third_party/effekseer/sources.zig").sources;
 pub const AndroidApkOptions = android_apk.Options;
 pub const AndroidApkModules = android_apk.Modules;
 pub const AndroidMaven = android_apk.Maven;
+pub const AndroidGlue = android_apk.Glue;
 pub const AndroidApp = android_gradle.App;
+
+/// The build options module `example/store_demo.zig` imports as `store_demo_options`. Every id and key comes from `-D`
+/// options of the calling build (never from source); call it once per build.
+pub fn storeDemoOptions(b: *std.Build, application_id: []const u8) *std.Build.Module {
+    const options = b.addOptions();
+    const text = struct {
+        fn get(builder: *std.Build, name: []const u8, description: []const u8, default: []const u8) []const u8 {
+            return builder.option([]const u8, name, description) orelse default;
+        }
+    }.get;
+    options.addOption([]const u8, "application_id", application_id);
+    options.addOption([]const u8, "consumable_id", text(b, "store-consumable-id", "Play Console / App Store product id of the consumable (default gems_100)", "gems_100"));
+    options.addOption([]const u8, "non_consumable_id", text(b, "store-non-consumable-id", "Product id of the non-consumable (default growth_fund)", "growth_fund"));
+    options.addOption(bool, "accept_any_platform", b.option(bool, "store-accept-any-platform", "Demo only: the local fake server grants real store receipts without verifying them") orelse false);
+    options.addOption([]const u8, "ads_sdk_key", text(b, "ads-sdk-key", "AppLovin SDK key (AppLovin dashboard > Account > Keys)", ""));
+    options.addOption([]const u8, "rewarded_unit", text(b, "ads-rewarded-unit", "MAX rewarded ad unit id", ""));
+    options.addOption([]const u8, "interstitial_unit", text(b, "ads-interstitial-unit", "MAX interstitial ad unit id", ""));
+    options.addOption([]const u8, "privacy_policy_url", text(b, "ads-privacy-url", "Privacy policy URL for MAX's consent flow", ""));
+    options.addOption([]const u8, "terms_url", text(b, "ads-terms-url", "Terms of service URL for MAX's consent flow (optional)", ""));
+    options.addOption([]const u8, "test_device_ids", text(b, "ads-test-device-ids", "Comma separated advertising ids of MAX test devices", ""));
+    options.addOption(bool, "ads_debug_gdpr", b.option(bool, "ads-debug-gdpr", "Force the GDPR consent flow geography (testing)") orelse false);
+    options.addOption([]const u8, "play_games_server_client_id", text(b, "play-games-server-client-id", "Web OAuth client id of the game server's Play Games project", ""));
+    return options.createModule();
+}
 pub const AndroidSmokeOptions = android_apk.SmokeOptions;
 pub const addAndroidSmoke = android_apk.addSmoke;
 
@@ -630,12 +685,15 @@ pub fn addAndroidApk(b: *std.Build, dep: *std.Build.Dependency, options: Android
 }
 
 /// Like `addAndroidApk`, and also returns the AAB and the dependency lock update step when `options.maven` is set.
-pub fn addAndroidApp(b: *std.Build, dep: *std.Build.Dependency, options: AndroidApkOptions) AndroidApp {
-    if (android_apk.validate(b, options.identity) orelse android_gradle.validate(b, options.maven)) |message| {
+pub fn addAndroidApp(b: *std.Build, dep: *std.Build.Dependency, requested: AndroidApkOptions) AndroidApp {
+    if (android_apk.validate(b, requested.identity) orelse android_gradle.validate(b, requested.maven)) |message| {
         const failure = android_apk.failed(b, message);
-        if (options.native_step) |step| failure.addStepDependencies(step);
+        if (requested.native_step) |step| failure.addStepDependencies(step);
         return .{ .apk = failure };
     }
+    // GabKit's own glue (store, ads, identity) joins the game's Maven options before anything reads them.
+    var options = requested;
+    if (options.maven.glue.any()) options.maven = android_gradle.withGlue(b, dep, options.maven);
     const sdk = android_apk.Sdk.init(b, options);
     if (sdk == .missing and options.native_step == null) return .{ .apk = android_apk.failed(b, sdk.missing) };
     const host_build = dep.builder;
@@ -811,6 +869,8 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
             .{ .name = "gk_hash", .module = gabkit.module("gk_hash") },
             .{ .name = "gk_assets", .module = gabkit.module("gk_assets") },
             .{ .name = "gk_ui_policy", .module = gabkit.module("gk_ui_policy") },
+            .{ .name = "gk_store", .module = gabkit.module("gk_store") },
+            .{ .name = "gk_auth", .module = gabkit.module("gk_auth") },
         },
     });
     host.addIncludePath(source.path("include"));
