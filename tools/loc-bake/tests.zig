@@ -518,14 +518,14 @@ test "languages.json number symbols reach each blob; missing fields keep the def
         .{ .code = "tr-TR", .text = "Gain %25,5 on 12.345,6" },
         .{ .code = "xx", .text = "Gain 25;5% on 12,345;6" },
         // The pseudo locale's symbols differ from every real one, and the specifiers survive its transform.
-        .{ .code = "pseudo", .text = "\u{ab}\u{1e20}\u{e5}\u{ed}\u{f1} 25\u{66b}5\u{66a} \u{f6}\u{f1} 12\u{2d9}345\u{66b}6~~~~\u{bb}" },
+        .{ .code = "pseudo", .text = "\u{ab}\u{11e}\u{e5}\u{ed}\u{f1} %25\u{b7}5% \u{f6}\u{f1} 12\u{a6}345\u{b7}6~~~~\u{bb}" },
     };
     for (expected) |e| {
         var c = try loc.Catalog.load(blobOf(r, e.code));
         const text = try c.format(c.find("UI.gain").?, &args, &buf);
         if (std.mem.eql(u8, e.code, "pseudo")) {
-            try t.expect(std.mem.indexOf(u8, text, "25\u{66b}5\u{66a}") != null);
-            try t.expect(std.mem.indexOf(u8, text, "12\u{2d9}345\u{66b}6") != null);
+            try t.expect(std.mem.indexOf(u8, text, "%25\u{b7}5%") != null);
+            try t.expect(std.mem.indexOf(u8, text, "12\u{a6}345\u{b7}6") != null);
             try t.expect(c.isPseudo());
             try t.expect(std.mem.indexOf(u8, c.markupOf(c.find("UI.gain").?), "{0:P1}") != null);
             try t.expect(std.mem.indexOf(u8, c.markupOf(c.find("UI.gain").?), "{1:N1}") != null);

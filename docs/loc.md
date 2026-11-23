@@ -156,7 +156,7 @@ An argument can carry a specifier, `{n:SPEC}`: `F<d>` fixed decimals, `P`/`P<d>`
 - `text_args.<Table>.<key>(&catalog, &args, &buf, ...)` takes the catalog and fills `args` with finished strings, one per
   index, each formatted with its specifier and the catalog's symbols; `NodeHandle.setTextArgs` inserts them as they are.
   (Before this it took no catalog and formatted without specifiers, so call sites add the catalog.) The pseudo locale
-  uses symbols that no real locale uses (`\u066b`, `\u02d9`, `{}\u066a`), so an unlocalized number stands out.
+  uses symbols that no real locale uses (a middle dot `·` for the decimal, a broken bar `¦` for the group, `%{}%` for percent; all Latin-1 so every font draws them), so an unlocalized number stands out.
 - The number symbols reject digits, control characters (C0, DEL and C1, U+0080..U+009F) and a `decimal` equal to `group`,
   so a partial `"number": { "decimal": "," }` fails because the default group is also `,`; give both fields.
 - A specifier makes the blob need a reader from this version on (header flag, [format](formats/loc.md)); an older reader
@@ -169,7 +169,7 @@ An argument can carry a specifier, `{n:SPEC}`: `F<d>` fixed decimals, `P`/`P<d>`
 
 ## Pseudo-locale
 
-`--pseudo` adds a `pseudo` locale: letters become accented Latin look-alikes, text grows by 35% (padding with `~`) and
+`--pseudo` adds a `pseudo` locale: letters become accented Latin look-alikes from Latin-1 and Latin Extended-A only (b, f, m, p, q, v and x stay plain), so any Latin font draws them; text grows by 35% (padding with `~`) and
 is wrapped in `«»`. Tags, `{n}` and `{n:SPEC}` arguments, escapes and `[[...]]` directives are untouched. Load it in a debug build to find
 clipped text, hard-coded strings (they stay unaccented) and layouts that cannot grow.
 

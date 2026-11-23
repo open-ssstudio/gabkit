@@ -16,16 +16,20 @@ pub const length_name = "Length (+35%)";
 pub const Mode = enum { pseudo, length };
 
 /// Distinct number symbols, so a number that the game formatted by hand or a specifier that no locale handled stands
-/// out: Arabic decimal separator, a dot above for the group separator and the Arabic percent sign.
-pub const numbers: loc.numfmt.Symbols = .{ .decimal = "\u{66b}", .group = "\u{2d9}", .percent = "{}\u{66a}" };
+/// out: a middle dot for the decimal separator, a broken bar for the group separator and a percent sign on both sides.
+/// All are Latin-1, so every font the game ships (and GabKit's bundled Noto Sans subset) draws them.
+pub const numbers: loc.numfmt.Symbols = .{ .decimal = "\u{b7}", .group = "\u{a6}", .percent = "%{}%" };
 
+// Accented forms come only from Latin-1 and Latin Extended-A, which nearly every Latin font covers: a look-alike from a
+// rarer block (Latin Extended-B or Additional) draws as an empty .notdef in a font without it and hides the letter. Letters
+// with no accented form there (b, f, m, p, q, v, x) stay plain.
 const lower = [26][]const u8{
-    "\u{e5}", "\u{180}", "\u{e7}",   "\u{10f}", "\u{e9}",  "\u{192}", "\u{11f}", "\u{125}", "\u{ed}",   "\u{135}", "\u{137}",  "\u{13a}", "\u{1e41}",
-    "\u{f1}", "\u{f6}",  "\u{1e57}", "q",       "\u{155}", "\u{161}", "\u{163}", "\u{fc}",  "\u{1e7d}", "\u{175}", "\u{1e8b}", "\u{fd}",  "\u{17e}",
+    "\u{e5}", "b",      "\u{e7}", "\u{10f}", "\u{e9}",  "f",       "\u{11f}", "\u{125}", "\u{ed}", "\u{135}", "\u{137}", "\u{13a}", "m",
+    "\u{f1}", "\u{f6}", "p",      "q",       "\u{155}", "\u{161}", "\u{163}", "\u{fc}",  "v",      "\u{175}", "x",       "\u{fd}",  "\u{17e}",
 };
 const upper = [26][]const u8{
-    "\u{c5}", "\u{181}", "\u{c7}",   "\u{10e}", "\u{c9}",  "\u{191}", "\u{11e}", "\u{124}", "\u{cd}",   "\u{134}", "\u{136}",  "\u{139}", "\u{1e40}",
-    "\u{d1}", "\u{d6}",  "\u{1e56}", "Q",       "\u{154}", "\u{160}", "\u{162}", "\u{dc}",  "\u{1e7c}", "\u{174}", "\u{1e8a}", "\u{dd}",  "\u{17d}",
+    "\u{c5}", "B",      "\u{c7}", "\u{10e}", "\u{c9}",  "F",       "\u{11e}", "\u{124}", "\u{cd}", "\u{134}", "\u{136}", "\u{139}", "M",
+    "\u{d1}", "\u{d6}", "P",      "Q",       "\u{154}", "\u{160}", "\u{162}", "\u{dc}",  "V",      "\u{174}", "X",       "\u{dd}",  "\u{17d}",
 };
 
 pub const open = "\u{ab}";
@@ -109,7 +113,7 @@ test "accents, padding, tags, arguments and directives" {
     const a = arena.allocator();
     try std.testing.expectEqualStrings("", try transform(a, ""));
     const one = try transform(a, "Play");
-    try std.testing.expectEqualStrings("\u{ab}\u{1e56}\u{13a}\u{e5}\u{fd}~~\u{bb}", one);
+    try std.testing.expectEqualStrings("\u{ab}P\u{13a}\u{e5}\u{fd}~~\u{bb}", one);
     try std.testing.expect(std.mem.startsWith(u8, one, "\u{ab}"));
     try std.testing.expect(std.mem.endsWith(u8, one, "~~\u{bb}"));
     const tagged = try transform(a, "<b>Hi</b> {0} \\<x [[prediction:slot]]");

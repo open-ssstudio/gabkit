@@ -64,8 +64,8 @@ test "specifiers format through the typed accessors with the catalog's symbols" 
     // The pseudo locale's distinct symbols make a number nobody localized stand out.
     var pseudo = try baked.load(pseudo_blob);
     try baked.text_args.Combat.bonus(&pseudo, &args, &buf, 0.255, 12345.6, 7);
-    try t.expectEqualStrings("25\u{66b}5\u{66a}", args[0].?);
-    try t.expectEqualStrings("12\u{2d9}345\u{66b}6", args[1].?);
+    try t.expectEqualStrings("%25\u{b7}5%", args[0].?);
+    try t.expectEqualStrings("12\u{a6}345\u{b7}6", args[1].?);
 }
 
 test "locale list and schema" {
