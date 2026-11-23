@@ -216,7 +216,7 @@ Source: GabCore (`Hexpion/GabCore`) at `d1935e7e` on `feat/hex-collections`, rea
     matters).
 - **Replace:** `.env` parsing becomes `build.zig` options. `GAssert` becomes `std.debug.assert` with `@src()`.
 - **Host / Drop:** `MonoSingleton`, `MainThreadDispatcher`, `Cam`, `RectUtility`, `VectorUtil` (use `@Vector`),
-  the UI helpers, `ProfilingUtility`, the Newtonsoft converters and the `Resp` types (GabKit has status codes).
+  the UI helpers, `ProfilingUtility` (replaced by the host's [frame profiler](host.md#frame-profiler)), the Newtonsoft converters and the `Resp` types (GabKit has status codes).
 
 ### A9. HashProfileGenerator — Comptime (S–M / M)
 

@@ -3,6 +3,7 @@
 //! Every step is a command the live-control socket (control.zig) feeds one at a time through the same state machine.
 const std = @import("std");
 const host = @import("../../root.zig");
+const profiler = @import("../profiler.zig");
 const sdl = host.sdl;
 const ui = host.ui;
 const Vec2 = host.input.Vec2;
@@ -469,6 +470,7 @@ pub const Agent = struct {
                     .not_visible => |p| a.check(.hidden, p, ""),
                     .exists => |p| a.check(.exists, p, ""),
                     .text => |t| a.check(.text, t.path, t.equals),
+                    .budget => |b| a.checkBudget(b),
                 };
                 if (unmet) |reason| {
                     a.fail("{s}", .{reason});
@@ -639,6 +641,15 @@ pub const Agent = struct {
             .key => |k| if (rt.localize) |loc| loc.lookup(loc.ptr, k) else k,
             else => null,
         };
+    }
+
+    /// Null when the budget holds over the profiler's recent frames, else what was measured.
+    pub fn checkBudget(a: *Agent, b: format.Budget) ?[]const u8 {
+        if (!profiler.enabled) return "the profiler is not compiled in; build with -Dprofiler=true";
+        const got = profiler.global.aggregate(b.metric, b.agg, b.frames) orelse
+            return a.note("no frame has been measured for {s} yet; wait a few frames first", .{b.metric});
+        if (b.op.holds(got, b.value)) return null;
+        return a.note("budget broken: {s} {s} over {d} frames is {d:.3}, expected {s} {d}", .{ b.metric, @tagName(b.agg), @min(b.frames, profiler.global.count()), got, b.op.symbol(), b.value });
     }
 
     /// Null when the condition holds, else why not.
@@ -1039,6 +1050,44 @@ test "expect checks state and names what it saw" {
     try std.testing.expectEqual(Agent.Status.failed, a.status);
     try std.testing.expectEqual(@as(u32, 5), a.current_index);
     try std.testing.expectEqualStrings("text of \"Label\" is \"3\", expected \"4\"", a.message());
+}
+
+test "expect checks a performance budget against the profiler's recent frames" {
+    if (!profiler.enabled) return error.SkipZigTest;
+    profiler.global = .{};
+    defer profiler.global = .{};
+    for ([_]usize{ 5, 8 }) |draws| {
+        profiler.global.beginFrame();
+        profiler.global.present(.{ .draws = draws });
+        profiler.global.endFrame();
+    }
+    var ts: TestUi = undefined;
+    try ts.init(.{ 200, 400 });
+    defer ts.deinit();
+    var a = try testAgent(&ts,
+        \\.{ .steps = .{
+        \\    .{ .expect = .{ .budget = .{ .metric = "draws", .op = .le, .value = 8, .frames = 2, .agg = .max } } },
+        \\    .{ .expect = .{ .budget = .{ .metric = "frame_ms", .op = .lt, .value = 5000 } } },
+        \\    .{ .expect = .{ .budget = .{ .metric = "draws", .op = .lt, .value = 6, .agg = .avg } } },
+        \\} }
+    );
+    defer a.deinit();
+    var seen: std.ArrayList(Seen) = .empty;
+    defer seen.deinit(std.testing.allocator);
+    try drive(&a, 10, &seen);
+    try std.testing.expectEqual(Agent.Status.failed, a.status);
+    try std.testing.expectEqual(@as(u32, 2), a.current_index);
+    try std.testing.expectEqualStrings("budget broken: draws avg over 2 frames is 6.500, expected < 6", a.message());
+}
+
+test "a budget with an unknown metric or no frames is a problem" {
+    if (!profiler.enabled) return error.SkipZigTest;
+    const bad: format.Script = .{ .steps = &.{.{ .expect = .{ .budget = .{ .metric = "fps", .op = .gt, .value = 30 } } }} };
+    try std.testing.expectEqualStrings("unknown budget metric (see script.Budget)", format.validate(bad).?.message);
+    const zero: format.Script = .{ .steps = &.{.{ .expect = .{ .budget = .{ .metric = "draws", .op = .gt, .value = 30, .frames = 0 } } }} };
+    try std.testing.expect(format.validate(zero) != null);
+    const fine: format.Script = .{ .steps = &.{.{ .expect = .{ .budget = .{ .metric = "scope:ai", .op = .lt, .value = 2 } } }} };
+    try std.testing.expect(format.validate(fine) == null);
 }
 
 test "a tap is refused when another node covers the target, and a hidden node cannot be tapped" {

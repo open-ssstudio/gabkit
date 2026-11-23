@@ -2557,3 +2557,186 @@ test "headless drawer batches a cached UI layer and world sprites without a GPU"
     _ = try drawer.prepare(64, 64, .{ .layers = &crowd });
     try std.testing.expect(before != drawer.digest());
 }
+
+test "textures requested while composing wait for the frame boundary, draw like eager ones and cost one submit" {
+    sdl.SDL_SetMainReady();
+    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen", sdl.SDL_HINT_OVERRIDE));
+    try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
+    defer sdl.SDL_Quit();
+    var device = gpu.Device.init() catch return error.SkipZigTest;
+    defer device.deinit();
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 64 });
+    defer drawer.deinit();
+    var eager_target = try gpu.Offscreen.init(device, 96, 96);
+    defer eager_target.deinit();
+    var lazy_target = try gpu.Offscreen.init(device, 96, 96);
+    defer lazy_target.deinit();
+    const counters = gpu.gpu_counters;
+
+    const red_texel = [_]u8{ 255, 0, 0, 255 };
+    const red_pixels = red_texel ++ red_texel ++ red_texel ++ red_texel;
+    const ramp_pixels = blk: {
+        var p: [16 * 16 * 4]u8 = undefined;
+        for (0..16 * 16) |i| p[i * 4 ..][0..4].* = .{ @intCast(i % 16 * 16), @intCast(i / 16 * 16), 128, 255 };
+        break :blk p;
+    };
+    const white: ui.draw.Color = .{ .r = 255, .g = 255, .b = 255, .a = 255 };
+    const Quads = struct {
+        fn world(red: gpu.Texture, ramp: gpu.Texture) [2]gpu.World {
+            return .{
+                .{ .sprite = .{ .texture = red, .src = .{ .x = 0, .y = 0, .w = 2, .h = 2 }, .dst = .{ .x = 0, .y = 0, .w = 12, .h = 12 }, .tint = white } },
+                .{ .sprite = .{ .texture = ramp, .src = .{ .x = 0, .y = 0, .w = 16, .h = 16 }, .dst = .{ .x = 80, .y = 0, .w = 16, .h = 16 }, .tint = white, .filter = .linear } },
+            };
+        }
+    };
+
+    // The same frame with textures loaded outside the compose window.
+    const fixture: SheetFixture = .{};
+    const eager_sheet = try drawer.loadSpriteSheet(fixture, &SheetFixture.pngs, .{});
+    const eager_red = try drawer.loadRgba(&red_pixels, 2, 2, 8);
+    const eager_ramp = try drawer.loadRgba(&ramp_pixels, 16, 16, 64);
+    const resident_eager = drawer.resident_bytes;
+    var eager_world = Quads.world(eager_red, eager_ramp);
+    _ = try drawer.render(eager_target, .{ .layers = &.{
+        .{ .sprites = .{ .sheet = eager_sheet, .instances = &sheet_instances, .filter = .point } },
+        .{ .world = &eager_world },
+    } });
+    var want: [96 * 96 * 4]u8 = undefined;
+    try eager_target.readRgba(&want);
+    drawer.releaseSpriteSheet(eager_sheet);
+    drawer.releaseTexture(eager_red);
+    drawer.releaseTexture(eager_ramp);
+    const resident_base = drawer.resident_bytes;
+    try std.testing.expect(resident_eager > resident_base);
+
+    // Compose: three textures and a region table are requested. Nothing is created, uploaded or submitted yet.
+    gpu.Guard.compose_open = true;
+    defer gpu.Guard.compose_open = false;
+    const before = counters.*;
+    const sheet = try drawer.loadSpriteSheet(fixture, &SheetFixture.pngs, .{});
+    const red = try drawer.loadRgba(&red_pixels, 2, 2, 8);
+    const ramp = try drawer.loadRgba(&ramp_pixels, 16, 16, 64);
+    try std.testing.expectEqual(before.textures_created, counters.textures_created);
+    try std.testing.expectEqual(before.submits, counters.submits);
+    try std.testing.expectEqual(before.command_buffers, counters.command_buffers);
+    try std.testing.expectEqual(@as(u32, 3), sheet.texture.layers);
+    try std.testing.expectEqual(resident_base, drawer.resident_bytes);
+
+    // The boundary creates them, uploads inside the frame's own command buffer and submits once.
+    var lazy_world = Quads.world(red, ramp);
+    const frame: gpu.Frame = .{ .layers = &.{
+        .{ .sprites = .{ .sheet = sheet, .instances = &sheet_instances, .filter = .point } },
+        .{ .world = &lazy_world },
+    } };
+    _ = try drawer.render(lazy_target, frame);
+    try std.testing.expectEqual(@as(u64, 3), counters.textures_created - before.textures_created); // the sheet's array, red, ramp
+    try std.testing.expectEqual(@as(u64, 1), counters.submits - before.submits);
+    try std.testing.expectEqual(@as(u64, 1), counters.command_buffers - before.command_buffers);
+    try std.testing.expectEqual(@as(u64, 0), counters.violations - before.violations);
+    try std.testing.expectEqual(resident_eager, drawer.resident_bytes);
+    gpu.Guard.compose_open = false;
+    var got: [96 * 96 * 4]u8 = undefined;
+    try lazy_target.readRgba(&got);
+    try std.testing.expectEqualSlices(u8, &want, &got);
+
+    // A second frame with every texture resident costs the frame's submit and nothing else.
+    gpu.Guard.compose_open = true;
+    const warm = counters.*;
+    _ = try drawer.render(lazy_target, frame);
+    try std.testing.expectEqual(warm.textures_created, counters.textures_created);
+    try std.testing.expectEqual(@as(u64, 1), counters.submits - warm.submits);
+    gpu.Guard.compose_open = false;
+    try lazy_target.readRgba(&got);
+    try std.testing.expectEqualSlices(u8, &want, &got);
+
+    // Releasing a deferred texture frees its entry and its bytes.
+    drawer.releaseSpriteSheet(sheet);
+    drawer.releaseTexture(red);
+    drawer.releaseTexture(ramp);
+    try std.testing.expectEqual(resident_base, drawer.resident_bytes);
+
+    // The pool is bounded: a request past it fails instead of creating anything.
+    gpu.Guard.compose_open = true;
+    var held: [gpu.lazy_capacity]gpu.Texture = undefined;
+    for (&held) |*texture| texture.* = try drawer.loadRgba(&red_pixels, 2, 2, 8);
+    try std.testing.expectError(error.TextureCapacity, drawer.loadRgba(&red_pixels, 2, 2, 8));
+    for (held) |texture| drawer.releaseTexture(texture);
+    gpu.Guard.compose_open = false;
+
+    // A GPU create inside the compose window outside the loaders is a violation: counted, and fatal in Debug.
+    const saved = gpu.Guard.panic_on_violation;
+    gpu.Guard.panic_on_violation = false;
+    defer gpu.Guard.panic_on_violation = saved;
+    gpu.Guard.compose_open = true;
+    const violations = counters.violations;
+    const stray = try device.image(4, 4, 1, sdl.SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER, false);
+    sdl.SDL_ReleaseGPUTexture(device.handle, stray);
+    try std.testing.expectEqual(violations + 1, counters.violations);
+    gpu.Guard.compose_open = false;
+}
+
+test "the profiler reports a frame's draws, uploads, command buffers and textures, and times the fence" {
+    if (!host.profiler.enabled) return error.SkipZigTest;
+    sdl.SDL_SetMainReady();
+    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen", sdl.SDL_HINT_OVERRIDE));
+    try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
+    defer sdl.SDL_Quit();
+    var device = gpu.Device.init() catch return error.SkipZigTest;
+    defer device.deinit();
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 64 });
+    defer drawer.deinit();
+    var target = try gpu.Offscreen.init(device, 64, 64);
+    defer target.deinit();
+    const white: ui.draw.Color = .{ .r = 255, .g = 255, .b = 255, .a = 255 };
+    const texel = [_]u8{ 255, 0, 0, 255 };
+    const pixels = texel ++ texel ++ texel ++ texel;
+    host.profiler.global = .{};
+    const p = &host.profiler.global;
+
+    // Frame 1 loads a texture while composing (deferred) and draws it; frame 2 draws it again.
+    var stats: gpu.Stats = undefined;
+    for (0..2) |i| {
+        p.beginFrame();
+        gpu.Guard.compose_open = true;
+        const red = if (i == 0) try drawer.loadRgba(&pixels, 2, 2, 8) else p_red;
+        p_red = red;
+        const world = [_]gpu.World{.{ .sprite = .{ .texture = red, .src = .{ .x = 0, .y = 0, .w = 2, .h = 2 }, .dst = .{ .x = 0, .y = 0, .w = 8, .h = 8 }, .tint = white } }};
+        stats = try drawer.render(target, .{ .layers = &.{.{ .world = &world }} });
+        gpu.Guard.compose_open = false;
+        p.endFrame();
+        if (i == 0) {
+            const f = p.recent(0).?;
+            try std.testing.expectEqual(stats.draws, f.draws);
+            try std.testing.expectEqual(@as(u32, 1), f.textures_created);
+            try std.testing.expectEqual(@as(u32, 16), @as(u32, @intCast(f.texture_bytes_created)));
+            try std.testing.expectEqual(@as(u32, 1), f.submits);
+            try std.testing.expect(f.uploads >= 1);
+            try std.testing.expect(f.upload_bytes >= 16);
+            try std.testing.expect(f.texture_bytes_resident >= 16);
+            try std.testing.expectEqual(@as(u32, 0), f.violations);
+            try std.testing.expect(f.draws >= 1 and f.vertices >= 4 and f.quads >= 1);
+        }
+    }
+    const second = p.recent(0).?;
+    try std.testing.expectEqual(@as(u32, 0), second.textures_created);
+    try std.testing.expectEqual(@as(u32, 1), second.submits);
+    try std.testing.expectEqual(@as(usize, 2), p.count());
+    drawer.releaseTexture(p_red);
+
+    // Waiting for the fences samples the approximate GPU time; the summary and a budget read the ring.
+    try drawer.wait();
+    try std.testing.expect(gpu.gpu_counters.gpu_samples >= 1);
+    try std.testing.expect(p.aggregate("draws", .max, 10).? >= 1);
+    try std.testing.expectEqual(@as(?f64, null), p.aggregate("nonsense", .avg, 10));
+
+    // The overlay builds drawable quads from the ring.
+    p.overlay = true;
+    const quads = host.profiler.overlay(4, 4, 2);
+    try std.testing.expect(quads.len > 20);
+    _ = try drawer.render(target, .{ .layers = &.{.{ .world = quads }} });
+    p.overlay = false;
+    try std.testing.expectEqual(@as(usize, 0), host.profiler.overlay(4, 4, 2).len);
+    host.profiler.global = .{};
+}
+
+var p_red: gpu.Texture = undefined;

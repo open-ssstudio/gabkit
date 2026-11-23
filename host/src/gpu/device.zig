@@ -6,6 +6,67 @@ const VulkanDevices = opaque {};
 extern fn gk_probe_vulkan() ?*VulkanDevices;
 extern fn gk_vulkan_atlas_limit(probe: *const VulkanDevices, selected: [*:0]const u8, max_layers: *u32) bool;
 extern fn gk_vulkan_compute_limit(probe: *const VulkanDevices, selected: [*:0]const u8) u32;
+/// What the GPU layer did, counted process-wide (one device, one GPU thread). The profiler reads these.
+pub const Counters = struct {
+    /// Command buffers acquired / submitted (a cancelled one counts only as acquired).
+    command_buffers: u64 = 0,
+    submits: u64 = 0,
+    /// Textures created through `Device.image*`, and the bytes they were created with (all mip levels, uncompressed layers).
+    textures_created: u64 = 0,
+    texture_bytes_created: u64 = 0,
+    /// GPU creates or submits attempted inside the compose window outside a frame boundary, or a texture created while
+    /// one of our command buffers was being recorded: a bug in the caller.
+    violations: u64 = 0,
+    /// Profiler only (`host.profiler`): nanoseconds the CPU blocked on frame fences, and the sum and number of
+    /// submit-to-observed-signal latencies. Left at zero when the profiler is compiled out.
+    fence_wait_ns: u64 = 0,
+    gpu_latency_ns: u64 = 0,
+    gpu_samples: u64 = 0,
+};
+pub var counters: Counters = .{};
+
+/// The compose window (docs/host.md "No GPU creation mid-frame"): the host opens it around `Game.frame`; the drawer
+/// closes it for the frame boundary work (`Boundary`). A texture or command buffer made or submitted while the window
+/// is open and no boundary is active is a violation: SDL's Vulkan backend submits its own barrier command buffer for a
+/// new texture, and doing that while the game composes crashed Mali drivers.
+pub const Guard = struct {
+    pub var compose_open: bool = false;
+    var boundary_depth: u32 = 0;
+    /// Debug builds panic on a violation, release builds only count it. Tests that provoke one clear this.
+    pub var panic_on_violation: bool = builtin.mode == .debug;
+    /// The drawer is recording the frame's command buffer (`renderTarget`, acquire to submit).
+    pub var frame_recording: bool = false;
+
+    pub fn composing() bool {
+        return compose_open and boundary_depth == 0;
+    }
+
+    fn check(what: []const u8) void {
+        if (!composing()) return;
+        counters.violations += 1;
+        if (panic_on_violation) std.debug.panic("GPU {s} during frame compose: request it through the Drawer loaders, which defer it to the frame boundary (docs/host.md)", .{what});
+    }
+
+    /// SDL's Vulkan backend submits its own command buffer for a new texture; doing that while ours is open is the crash.
+    fn checkCreate() void {
+        check("texture creation");
+        if (!frame_recording) return;
+        counters.violations += 1;
+        if (panic_on_violation) std.debug.panic("GPU texture creation while a command buffer is being recorded (docs/host.md)", .{});
+    }
+};
+
+/// Work the drawer does at the frame boundary, where creating and submitting is allowed.
+pub const Boundary = struct {
+    pub fn enter() Boundary {
+        Guard.boundary_depth += 1;
+        return .{};
+    }
+    pub fn leave(_: Boundary) void {
+        Guard.boundary_depth -= 1;
+    }
+};
+
 pub const rgba = sdl.SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
 pub const coverage = sdl.SDL_GPU_TEXTUREFORMAT_R8_UNORM;
 
@@ -77,6 +138,9 @@ pub const Device = struct {
     }
 
     pub fn imageWithLevels(device: Device, width: u32, height: u32, layers: u32, format: sdl.SDL_GPUTextureFormat, usage: sdl.SDL_GPUTextureUsageFlags, array: bool, levels: u32) !*sdl.SDL_GPUTexture {
+        Guard.checkCreate();
+        counters.textures_created += 1;
+        counters.texture_bytes_created += textureBytes(width, height, layers, levels, format);
         return sdl.SDL_CreateGPUTexture(device.handle, &.{
             .type = if (array) sdl.SDL_GPU_TEXTURETYPE_2D_ARRAY else sdl.SDL_GPU_TEXTURETYPE_2D,
             .format = format,
@@ -93,9 +157,33 @@ pub const Device = struct {
     }
 
     pub fn command(device: Device) !*sdl.SDL_GPUCommandBuffer {
+        Guard.check("command buffer");
+        counters.command_buffers += 1;
         return sdl.SDL_AcquireGPUCommandBuffer(device.handle) orelse error.GpuCommand;
     }
+
+    pub fn submit(_: Device, cmd: *sdl.SDL_GPUCommandBuffer) bool {
+        Guard.check("submit");
+        counters.submits += 1;
+        return sdl.SDL_SubmitGPUCommandBuffer(cmd);
+    }
+
+    pub fn submitFenced(_: Device, cmd: *sdl.SDL_GPUCommandBuffer) ?*sdl.SDL_GPUFence {
+        Guard.check("submit");
+        counters.submits += 1;
+        return sdl.SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
+    }
+
 };
+
+/// Bytes a texture occupies, for the resident total: block-compressed formats count their blocks, mips add a third.
+pub fn textureBytes(width: u32, height: u32, layers: u32, levels: u32, format: sdl.SDL_GPUTextureFormat) u64 {
+    const texels = @as(u64, width) * height * @max(layers, 1);
+    // Sixteenths of a byte per texel; compressed formats count 1 byte (ASTC 4x4, the largest of them).
+    const per_texel_x16: u64 = if (format == rgba) 64 else 16;
+    const base = texels * per_texel_x16 / 16;
+    return if (levels > 1) base + base / 3 else base;
+}
 
 const VulkanCandidate = extern struct {
     type: u32,

@@ -36,6 +36,7 @@ pub const Cmd = enum {
     run,
     cancel,
     quit,
+    profile,
 };
 
 /// The part every request has. Parsed first so even a request whose arguments are wrong gets a reply with its `id`.
@@ -76,6 +77,8 @@ pub const Request = struct {
     n: ?u32 = null,
     depth: ?u32 = null,
     speed: ?f32 = null,
+    /// `expect` of a performance budget.
+    budget: ?script.Budget = null,
 };
 
 const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_if_needed };
@@ -118,8 +121,9 @@ pub fn toStep(cmd: Cmd, r: *const Request) Mapped {
             break :blk .{ .wait_until = w };
         },
         .expect => .{ .expect = blk: {
-            if (@as(u8, @intFromBool(r.visible != null)) + @intFromBool(r.not_visible != null) + @intFromBool(r.exists != null) + @intFromBool(r.text_equals != null) != 1)
-                return bad("set exactly one of visible, not_visible, exists, text_equals");
+            if (@as(u8, @intFromBool(r.visible != null)) + @intFromBool(r.not_visible != null) + @intFromBool(r.exists != null) + @intFromBool(r.text_equals != null) + @intFromBool(r.budget != null) != 1)
+                return bad("set exactly one of visible, not_visible, exists, text_equals, budget");
+            if (r.budget) |b| break :blk .{ .budget = b };
             if (r.visible) |p| break :blk .{ .visible = p };
             if (r.not_visible) |p| break :blk .{ .not_visible = p };
             if (r.exists) |p| break :blk .{ .exists = p };

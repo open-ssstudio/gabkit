@@ -139,6 +139,8 @@ pub fn main(init: std.process.Init, args: []const [:0]const u8) !void {
     failures += checkSiege(&siege_report);
     printResult("relay", relay_report.frames, relay_best, &relay_report);
     printResult("siege", siege_report.frames, siege_best, &siege_report);
+    failures += printCounters("relay", &relay_report);
+    failures += printCounters("siege", &siege_report);
     printOutcome(&relay_report, &siege_report);
 
     if (options.shot_dir) |dir| {
@@ -221,6 +223,17 @@ fn printResult(name: []const u8, frames: usize, best: Timing, report: *replay.Re
     std.debug.print("{s}: {d} frames, median {d:.3} ms, p95 {d:.3} ms, p99 {d:.3} ms (last pass); gated best of passes {d:.3} / {d:.3} ms; peak {d} vertices / {d} draws\n", .{
         name, frames, last.median, last.p95, last.p99, best.median_ms, best.p95_ms, report.peak_vertices, report.peak_draws,
     });
+}
+
+/// The drawer's counters of the last timed pass, from numbers the frames already returned: nothing in the timed
+/// region reads or prints them. A GPU create or submit outside the frame boundary (docs/host.md "No GPU work
+/// mid-frame") fails the run.
+fn printCounters(name: []const u8, report: *const replay.Report) usize {
+    const gpu = report.gpu;
+    std.debug.print("{s} counters (last pass): peak {d} instances; {d} copies, {d} bytes to the GPU ({d} peak per frame); {d} texture bytes, {d} atlas pages; whole replay: {d} command buffers, {d} submits, {d} textures created ({d} bytes)\n", .{
+        name, report.peak_instances, report.uploads, report.upload_bytes, report.peak_upload_bytes, report.resident_bytes, report.atlas_pages, gpu.command_buffers, gpu.submits, gpu.textures_created, gpu.texture_bytes_created,
+    });
+    return require(gpu.violations == 0, "{s}: {d} GPU creates or submits outside the frame boundary", .{ name, gpu.violations });
 }
 
 fn printOutcome(relay: *const replay.Report, siege: *const replay.Report) void {

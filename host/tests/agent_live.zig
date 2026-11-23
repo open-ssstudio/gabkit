@@ -236,6 +236,23 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.indexOf(u8, recorded, ".tap = .{ .path = \"Button\" }") == null) return error.RecordingIncomplete;
     try h.expect(&.{ "logs", "5" }, 0, &.{"\"lines\":["});
 
+    // The frame profiler (compiled in for Debug): recent frames, budgets and the overlay switch.
+    const pprobe = try h.gk(&.{ "profile", "3" });
+    if (std.mem.indexOf(u8, pprobe.stdout, "not compiled in") != null) {
+        try h.expect(&.{ "expect", "frame_ms", "<", "1000" }, 2, &.{"not compiled in"});
+    } else {
+        try h.expect(&.{ "profile", "3" }, 0, &.{ "\"frames\":[{", "\"frame_ms\":", "\"draws\":", "\"summary\":{", "\"gpu_sync\":false" });
+        try h.expect(&.{ "expect", "frame_ms", "<", "100000" }, 0, &.{"\"ok\":true"});
+        try h.expect(&.{ "expect", "draws<=100", "--frames", "5", "--agg", "max" }, 0, &.{"\"ok\":true"});
+        try h.expect(&.{ "expect", "frame_ms<0.000001" }, 2, &.{"budget broken: frame_ms avg"});
+        try h.expect(&.{ "expect", "bogus", ">", "1" }, 2, &.{"unknown budget metric"});
+        try h.expect(&.{ "profile", "show" }, 0, &.{"\"overlay\":true"});
+        try h.expect(&.{ "profile", "hide" }, 0, &.{"\"overlay\":false"});
+        try h.expect(&.{ "profile", "gpu-sync-on" }, 0, &.{"\"gpu_sync\":true"});
+        try h.expect(&.{ "profile", "gpu-sync-off" }, 0, &.{"\"gpu_sync\":false"});
+        try h.expect(&.{ "profile", "sideways" }, 1, &.{});
+    }
+
     // What a client must not manage: a wrong token, a second client, bad lines.
     const info = try h.discovery();
     {

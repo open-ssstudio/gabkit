@@ -95,9 +95,9 @@ pub fn main(init: std.process.Init) !void {
     allocations("relay", &probe);
     warmCaps("relay", relay_warm, g.max_warm_calls, g.max_warm_bytes, g.max_warm_native);
     const relay_time = report.summary();
-    std.debug.print("relay: {d} frames, victory, {d} HP left; CPU median {d:.3} ms, p95 {d:.3} ms; peak {d} vertices / {d} draws; state 0x{x:0>16}, draws 0x{x:0>16}; allocator calls {d}, SDL {d}, FreeType/HarfBuzz {d}; warm-up {d} calls / {d} bytes / {d} FreeType\n", .{
+    std.debug.print("relay: {d} frames, victory, {d} HP left; CPU median {d:.3} ms, p95 {d:.3} ms; peak {d} vertices / {d} draws / {d} instances; state 0x{x:0>16}, draws 0x{x:0>16}; allocator calls {d}, SDL {d}, FreeType/HarfBuzz {d}; warm-up {d} calls / {d} bytes / {d} FreeType\n", .{
         report.frames,     relay_outcome.hp,  relay_time.median, relay_time.p95,   report.peak_vertices,
-        report.peak_draws, report.state_hash, report.draw_hash,  probe.zig_calls,  probe.sdl_calls,
+        report.peak_draws, report.peak_instances, report.state_hash, report.draw_hash,  probe.zig_calls,  probe.sdl_calls,
         probe.native_calls, relay_warm.calls, relay_warm.bytes,  relay_warm.native,
     });
 
@@ -130,9 +130,9 @@ pub fn main(init: std.process.Init) !void {
     allocations("siege", &probe);
     warmCaps("siege", siege_warm, w.max_warm_calls, w.max_warm_bytes, w.max_warm_native);
     const siege_time = report.summary();
-    std.debug.print("siege: {d} frames, CPU median {d:.3} ms, p95 {d:.3} ms, p99 {d:.3} ms; peak {d} enemies / {d} projectiles / {d} effects / {d} vertices / {d} draws; crossfire tick {d}, reaction tick {d}\n", .{
+    std.debug.print("siege: {d} frames, CPU median {d:.3} ms, p95 {d:.3} ms, p99 {d:.3} ms; peak {d} enemies / {d} projectiles / {d} effects / {d} vertices / {d} draws / {d} instances; crossfire tick {d}, reaction tick {d}\n", .{
         report.frames,  siege_time.median,    siege_time.p95,    siege_time.p99,   s.stats.peak_enemies, s.peak_shots,
-        s.peak_effects, report.peak_vertices, report.peak_draws, s.crossfire_tick, s.reaction_tick,
+        s.peak_effects, report.peak_vertices, report.peak_draws, report.peak_instances, s.crossfire_tick, s.reaction_tick,
     });
     std.debug.print("siege: {d} launched, {d} kills, {d} chains, {d} shatters, {d} reflections, {d} dropped, {d} shard hits, {d} core hits; core {d} HP; state 0x{x:0>16}, draws 0x{x:0>16}; allocator calls {d}, SDL {d}, FreeType/HarfBuzz {d}; warm-up {d} calls / {d} bytes / {d} FreeType\n", .{
         s.stats.launched,  s.stats.kills,      s.stats.chains,    s.stats.shatters, s.stats.reflects, s.stats.dropped,   s.stats.shard_hits,

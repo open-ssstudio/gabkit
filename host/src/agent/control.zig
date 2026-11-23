@@ -10,6 +10,7 @@ const agent_mod = @import("agent.zig");
 const Agent = agent_mod.Agent;
 const wire = @import("wire.zig");
 const protocol = @import("protocol.zig");
+const profiler = @import("../profiler.zig");
 const net = @import("net.zig");
 const Json = protocol.Json;
 const Writer = std.Io.Writer;
@@ -28,6 +29,8 @@ const big_cap = std.base64.standard.Encoder.calcSize(max_shot_png) + 256;
 /// A connection that has not sent a valid token in this long is dropped.
 const default_auth_timeout_ns = 5 * std.time.ns_per_s;
 const max_tree_depth = 32;
+/// Frames one `profile` reply carries (about 600 bytes each).
+const max_profile_frames = 64;
 const tree_limit = reply_max - 2048;
 const speed_min = 0.1;
 const speed_max = 8.0;
@@ -544,6 +547,7 @@ pub const Control = struct {
                 rep.end();
             },
             .logs => c.logs(r),
+            .profile => c.profile(r),
             .commands => c.commands(a),
             .get => c.get(a, r),
             .record => c.record(a, r),
@@ -602,6 +606,22 @@ pub const Control = struct {
         r.raw(",\"lines\":[");
         if (enabled) ring.write(&r, @min(req.n orelse 50, max_logs));
         r.raw("]");
+        r.end();
+    }
+
+    /// The profiler's newest frames, oldest first (at most `max_profile_frames`; a reply is one line), and its
+    /// summary. `action` first changes the overlay or GPU sync mode.
+    fn profile(c: *Control, req: *const protocol.Request) void {
+        if (!profiler.enabled) return c.fail("the profiler is not compiled in; build the game with -Dprofiler=true", .{});
+        const p = &profiler.global;
+        if (req.action) |action| {
+            if (std.mem.eql(u8, action, "show")) p.overlay = true else if (std.mem.eql(u8, action, "hide")) p.overlay = false else if (std.mem.eql(u8, action, "toggle")) p.overlay = !p.overlay else if (std.mem.eql(u8, action, "gpu_sync_on")) p.gpu_sync = true else if (std.mem.eql(u8, action, "gpu_sync_off")) p.gpu_sync = false else if (std.mem.eql(u8, action, "read")) {} else return c.fail("profile action must be read, show, hide, toggle, gpu_sync_on or gpu_sync_off", .{});
+        }
+        var r = c.reply(true);
+        r.print(",\"overlay\":{},", .{p.overlay});
+        p.writeJson(&r.w, @min(req.n orelse 30, max_profile_frames)) catch {
+            r.failed = true;
+        };
         r.end();
     }
 

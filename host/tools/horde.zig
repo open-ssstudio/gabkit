@@ -615,8 +615,10 @@ const Demo = struct {
             .ox = (pixels[0] - arena_w * scale) * 0.5,
             .oy = (pixels[1] - arena_h * scale) * 0.5,
         };
-        var layers: [3]gpu.Layer = undefined;
-        var count = d.fillLayers(d.build(view), &layers);
+        var layers: [4]gpu.Layer = undefined;
+        const build_scope = host.profiler.scope("build");
+        var count = d.fillLayers(d.build(view), layers[0..3]);
+        build_scope.end();
         var text: ?gpu.Text = null;
         if (d.hud) |*h| {
             h.screen.view = ctx.metrics.applyWithScaler(&h.screen.runtime, .letterbox);
@@ -624,6 +626,14 @@ const Demo = struct {
             count += 1;
             text = gpu.Text.capture(h.engine.apiEngine());
         }
+        // F3 (or `gk-ctl profile show`) shows the frame profiler's graph and counters over the scene.
+        const overlay = host.profiler.overlay(8, 8, @max(2, @round(pixels[0] / 225)));
+        if (overlay.len != 0) {
+            layers[count] = .{ .world = overlay };
+            count += 1;
+        }
+        const present_scope = host.profiler.scope("present");
+        defer present_scope.end();
         return d.drawer.present(ctx.window, .{ .layers = layers[0..count], .text = text, .clear = bg });
     }
 };
@@ -816,6 +826,8 @@ const Window = struct {
     }
 
     pub fn tick(w: *Window, _: *host.app.Context, dt_s: f32) !void {
+        const update_scope = host.profiler.scope("update");
+        defer update_scope.end();
         const t = cpuTime();
         if (!w.demo.paused) try w.demo.update(dt_s);
         w.demo.update_ns = cpuTime() - t;

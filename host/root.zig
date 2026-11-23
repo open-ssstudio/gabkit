@@ -22,6 +22,8 @@ pub const particles = @import("src/particles.zig");
 pub const ui_reload = @import("src/ui_reload.zig");
 pub const image = @import("src/gpu/image.zig");
 pub const gpu = @import("src/gpu/drawer.zig");
+/// Frame profiler: CPU scopes, counters, GPU time approximation and an overlay; docs/host.md "Frame profiler".
+pub const profiler = @import("src/profiler.zig");
 
 pub const shaders = struct {
     pub const vertex = .{ @embedFile("shaders/quad.vert.spv"), @embedFile("shaders/quad.vert.msl") };
@@ -45,6 +47,7 @@ test {
     _ = share;
     _ = ui_reload;
     _ = gpu;
+    _ = profiler;
     _ = image;
     _ = @import("src/gpu/batch.zig");
     _ = @import("tests/drawer.zig");

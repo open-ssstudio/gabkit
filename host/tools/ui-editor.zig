@@ -4895,6 +4895,29 @@ const Gfx = struct {
         g.prev = drawer.loadImage(bytes, .{}) catch null;
     }
 
+    /// Makes the canvas target match `ed.canvas`. Creating a target is GPU work that must not happen while a frame is
+    /// composed, so the window calls this from `tick`; `frame` only finds it done. False when there is no target to draw
+    /// into (not yet created, or creation failed).
+    fn syncTarget(g: *Gfx, drawer: *gpu.Drawer, ed: *Editor) bool {
+        const w: u32 = @intFromFloat(ed.canvas[0]);
+        const h: u32 = @intFromFloat(ed.canvas[1]);
+        if (g.target) |t| if (t.width == w and t.height == h) return true;
+        if (gpu.Guard.composing()) return false;
+        if (g.target) |old| {
+            drawer.wait() catch |err| {
+                ed.report("frame: waiting before resizing the canvas target", err);
+                return false;
+            };
+            old.deinit();
+            g.target = null;
+        }
+        g.target = gpu.Offscreen.init(g.device, w, h) catch |err| {
+            ed.report("frame: creating the canvas target", err);
+            return false;
+        };
+        return true;
+    }
+
     /// A failure of the document's textures or target (a GPU out of memory) drops the document's layer for the frame and is
     /// logged once; the editor still draws.
     fn frame(g: *Gfx, drawer: *gpu.Drawer, ed: *Editor) !gpu.Frame {
@@ -4916,19 +4939,7 @@ const Gfx = struct {
                 };
                 g.doc_gen = ed.tex_gen;
             }
-            const w: u32 = @intFromFloat(ed.canvas[0]);
-            const h: u32 = @intFromFloat(ed.canvas[1]);
-            if (g.target == null or g.target.?.width != w or g.target.?.height != h) {
-                if (g.target) |old| {
-                    try drawer.wait();
-                    old.deinit();
-                    g.target = null;
-                }
-                g.target = gpu.Offscreen.init(g.device, w, h) catch |err| {
-                    ed.report("frame: creating the canvas target", err);
-                    break :blk;
-                };
-            }
+            if (!g.syncTarget(drawer, ed)) break :blk;
             // The document's layer only: a failure here leaves the editor drawing.
             doc_frame = ed.doc.collect() catch |err| {
                 ed.report("frame: drawing the document", err);
@@ -8386,6 +8397,7 @@ const Window = struct {
         w.view(ctx);
         if (w.ed.step(dt)) |_| w.ed.ok("update") else |err| w.ed.report("update", err);
         w.syncText(ctx) catch |err| w.ed.report("text input", err);
+        if (w.ed.doc_live) _ = w.gfx.syncTarget(&w.drawer, w.ed);
     }
 
     pub fn frame(w: *Window, ctx: *host.app.Context, _: f32) !void {

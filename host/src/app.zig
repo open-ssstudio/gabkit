@@ -29,6 +29,9 @@ pub const Config = struct {
     /// Deliver `Event.alt_tap` when Alt is pressed and released with nothing in between (the menu bar's key). Off by
     /// default.
     alt_tap: bool = false,
+    /// Key that toggles the profiler overlay (`host.profiler.overlay`) when the profiler is compiled in. The key is
+    /// consumed; 0 leaves it to the game (`gk-ctl profile show` still works).
+    profiler_key: sdl.SDL_Keycode = sdl.SDLK_F3,
     input_policy: input.Config = .{
         .max_tap_distance = 12,
         .max_tap_time = 0.35,
@@ -278,6 +281,8 @@ pub const Context = struct {
     hover_and_wheel: bool = false,
     /// `Config.secondary_button`.
     secondary_button: bool = false,
+    /// `Config.profiler_key`.
+    profiler_key: sdl.SDL_Keycode = 0,
     /// `Config.alt_tap`, and whether Alt is down with nothing since.
     alt_tap: bool = false,
     alt_alone: bool = false,
@@ -571,6 +576,7 @@ pub fn Callbacks(comptime Game: type) type {
                     .hover_and_wheel = config.hover_and_wheel,
                     .secondary_button = config.secondary_button,
                     .alt_tap = config.alt_tap,
+                    .profiler_key = config.profiler_key,
                 },
                 .clock = .{ .hz = config.hz, .max_catch_up = config.max_catch_up },
                 .deferred = .{ .mutex = mutex },
@@ -656,11 +662,19 @@ pub fn Callbacks(comptime Game: type) type {
             }
             try pollLongPress(state, time);
             if (ctx.stop) return;
+            host.profiler.global.beginFrame();
+            host.profiler.global.setTicks(ticks);
             for (0..ticks) |_| {
                 try state.game.tick(ctx, dt);
                 if (ctx.stop) return;
             }
-            try state.game.frame(ctx, alpha);
+            {
+                // GPU creation and submits are only legal at the drawer's frame boundary: `Drawer.present` closes this window.
+                host.gpu.Guard.compose_open = true;
+                defer host.gpu.Guard.compose_open = false;
+                try state.game.frame(ctx, alpha);
+            }
+            host.profiler.global.endFrame();
             if (ctx.agent.on) {
                 ctx.agent.endFrame();
                 if (ctx.agent.finished()) ctx.stop = true;
@@ -832,6 +846,10 @@ pub fn Callbacks(comptime Game: type) type {
                     try cancelPointer(state);
                 },
                 sdl.SDL_EVENT_KEY_DOWN => {
+                    if (host.profiler.enabled and ctx.profiler_key != 0 and e.key.key == ctx.profiler_key) {
+                        if (!e.key.repeat) host.profiler.global.overlay = !host.profiler.global.overlay;
+                        return;
+                    }
                     ctx.alt_alone = ctx.alt_tap and (e.key.key == sdl.SDLK_LALT or e.key.key == sdl.SDLK_RALT);
                     ctx.agent.recordKey(e.key.key, e.key.mod, e.key.repeat);
                     const editing = if (ctx.edit_keys and sdl.SDL_TextInputActive(ctx.window)) mapKey(e.key.key, e.key.mod, e.key.repeat) else null;

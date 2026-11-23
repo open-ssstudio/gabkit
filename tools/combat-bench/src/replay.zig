@@ -99,6 +99,16 @@ pub const Report = struct {
     times: []u64,
     peak_vertices: usize = 0,
     peak_draws: usize = 0,
+    /// Per-frame GPU-side counters from the drawer (zero on the headless path, which has no GPU): sprite and particle
+    /// instances, bytes copied to the GPU, copies, and the texture memory the drawer holds at the end.
+    peak_instances: usize = 0,
+    peak_upload_bytes: u64 = 0,
+    upload_bytes: u64 = 0,
+    uploads: u64 = 0,
+    resident_bytes: u64 = 0,
+    atlas_pages: usize = 0,
+    /// Command buffers, submits, textures created and frame-boundary violations over the whole replay.
+    gpu: host.gpu.GpuCounters = .{},
     state_hash: u64 = 0,
     draw_hash: u64 = 0,
     outcome: Outcome = .{ .relay = .{} },
@@ -155,6 +165,7 @@ const Run = struct {
     options: Options,
     state: Hasher = .{},
     drawn: Hasher = .{},
+    gpu_start: host.gpu.GpuCounters = .{},
 
     /// Called after the frame's clock stopped: the digest walks the batch and is not part of the measured time.
     fn frame(self: *Run, rig: *const Rig, stats: render.Stats, elapsed: u64) void {
@@ -163,6 +174,13 @@ const Run = struct {
         r.frames += 1;
         r.peak_vertices = @max(r.peak_vertices, stats.vertices);
         r.peak_draws = @max(r.peak_draws, stats.draws);
+        // Plain integer arithmetic on the numbers `render` returned: nothing here allocates or touches the GPU.
+        r.peak_instances = @max(r.peak_instances, stats.instances);
+        r.peak_upload_bytes = @max(r.peak_upload_bytes, stats.upload_bytes);
+        r.upload_bytes += stats.upload_bytes;
+        r.uploads += stats.uploads;
+        r.resident_bytes = stats.texture_bytes_resident;
+        r.atlas_pages = stats.atlas_pages;
         if (self.options.hash) {
             self.drawn.add(stats.quads);
             self.drawn.add(stats.draws);
@@ -173,6 +191,13 @@ const Run = struct {
     fn finish(self: *Run) void {
         self.report.state_hash = self.state.state.final();
         self.report.draw_hash = self.drawn.state.final();
+        const now_counters = host.gpu.gpu_counters.*;
+        const g = &self.report.gpu;
+        g.command_buffers = now_counters.command_buffers - self.gpu_start.command_buffers;
+        g.submits = now_counters.submits - self.gpu_start.submits;
+        g.textures_created = now_counters.textures_created - self.gpu_start.textures_created;
+        g.texture_bytes_created = now_counters.texture_bytes_created - self.gpu_start.texture_bytes_created;
+        g.violations = now_counters.violations - self.gpu_start.violations;
     }
 
     fn shot(self: *Run, rig: *Rig, name: []const u8) !void {
@@ -196,7 +221,7 @@ fn drawSiege(rig: *Rig, session: *const siege_view.Session) !render.Stats {
 /// The Sunward Relay: a warm-up on the loadout screen, then the battle from "Start relay" to the result.
 pub fn relay(rig: *Rig, report: *Report, options: Options) !void {
     report.* = .{ .times = report.times, .outcome = .{ .relay = .{} } };
-    var run: Run = .{ .report = report, .options = options };
+    var run: Run = .{ .report = report, .options = options, .gpu_start = host.gpu.gpu_counters.* };
     var scene: Scene = .{};
     for (0..relay_warmup) |_| _ = try drawRelay(rig, &scene);
     try run.shot(rig, "relay-01-loadout");
@@ -255,7 +280,7 @@ fn hashRelay(hasher: *Hasher, battle: *const rules.Battle) void {
 /// The 480-enemy siege: a warm-up on a running session, then the whole 1200 ticks from a fresh one.
 pub fn siege(rig: *Rig, report: *Report, options: Options) !void {
     report.* = .{ .times = report.times, .outcome = .{ .siege = .{} } };
-    var run: Run = .{ .report = report, .options = options };
+    var run: Run = .{ .report = report, .options = options, .gpu_start = host.gpu.gpu_counters.* };
     var session = siege_view.Session.init();
     _ = try drawSiege(rig, &session);
     try run.shot(rig, "siege-01-prepare");

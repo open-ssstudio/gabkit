@@ -16,6 +16,8 @@ const usage =
     \\  key NAME [--shift] [--ctrl] [--alt]    key-raw CODE [--mod M]    text WORDS...
     \\  wait-frames N | wait-seconds S | wait-until visible|hidden|exists PATH [--timeout-frames N]
     \\  wait-until text PATH EQUALS | expect visible|not-visible|exists PATH | expect text PATH EQUALS
+    \\  expect METRIC OP VALUE [--frames N] [--agg avg|max|p95|last]   a performance budget: expect frame_ms '<' 16.6, expect draws '<=' 100
+    \\  profile [N] | profile show|hide|toggle|gpu-sync-on|gpu-sync-off   the newest N frames of the frame profiler (default 30)
     \\  query PATH | tree [PATH] [--depth N] | get NAME | call NAME [ARGS...] | log WORDS... | logs [N]
     \\  step N | speed X | record start PATH | record stop | run FLOW.zon
     \\  shot [FILE]         saves the PNG to FILE (here); --remote PATH has the game write it instead
@@ -255,6 +257,35 @@ fn buildRequest(arena: std.mem.Allocator, io: Io, name: []const u8, argv: []cons
         if (argv.len != 1) return error.Usage;
         try w.print(",\"seconds\":{d}", .{try number(argv[0])});
         wait.seconds = try number(argv[0]);
+    } else if (eql(u8, name, "profile")) {
+        if (argv.len > 1) return error.Usage;
+        if (argv.len == 1) {
+            const arg = argv[0];
+            if (std.fmt.parseUnsigned(u32, arg, 10)) |n| {
+                try w.print(",\"n\":{d}", .{n});
+            } else |_| {
+                const action: []const u8 = if (eql(u8, arg, "gpu-sync-on")) "gpu_sync_on" else if (eql(u8, arg, "gpu-sync-off")) "gpu_sync_off" else arg;
+                if (!(eql(u8, action, "show") or eql(u8, action, "hide") or eql(u8, action, "toggle") or eql(u8, action, "gpu_sync_on") or eql(u8, action, "gpu_sync_off"))) return error.Usage;
+                try w.print(",\"action\":\"{s}\"", .{action});
+            }
+        }
+    } else if (eql(u8, name, "expect") and isBudget(argv)) {
+        const frames = try a.option("--frames");
+        const agg = try a.option("--agg");
+        const r = a.rest();
+        // METRIC OP VALUE, or METRIC<VALUE in one word.
+        var parts: [3][]const u8 = undefined;
+        if (r.len == 3) parts = .{ r[0], r[1], r[2] } else if (r.len == 1) parts = splitBudget(r[0]) orelse return error.Usage else return error.Usage;
+        const op: []const u8 = if (eql(u8, parts[1], "<")) "lt" else if (eql(u8, parts[1], "<=")) "le" else if (eql(u8, parts[1], ">")) "gt" else if (eql(u8, parts[1], ">=")) "ge" else if (eql(u8, parts[1], "==") or eql(u8, parts[1], "=")) "eq" else return error.Usage;
+        try w.writeAll(",\"budget\":{\"metric\":");
+        try jsonString(w, parts[0]);
+        try w.print(",\"op\":\"{s}\",\"value\":{d}", .{ op, try number(parts[2]) });
+        if (frames) |f| try w.print(",\"frames\":{d}", .{try count(u32, f)});
+        if (agg) |g| {
+            if (!(eql(u8, g, "avg") or eql(u8, g, "max") or eql(u8, g, "p95") or eql(u8, g, "last"))) return error.Usage;
+            try w.print(",\"agg\":\"{s}\"", .{g});
+        }
+        try w.writeByte('}');
     } else if (eql(u8, name, "wait-until") or eql(u8, name, "expect")) {
         const timeout = try a.option("--timeout-frames");
         const r = a.rest();
@@ -340,6 +371,23 @@ fn buildRequest(arena: std.mem.Allocator, io: Io, name: []const u8, argv: []cons
         return error.Usage;
     } else if (argv.len != 0) return error.Usage;
     try w.writeByte('}');
+}
+
+/// An `expect` that names none of the node conditions is a budget.
+fn isBudget(argv: []const []const u8) bool {
+    for (argv) |word| {
+        for ([_][]const u8{ "visible", "not-visible", "hidden", "exists", "text" }) |kind| if (std.mem.eql(u8, word, kind)) return false;
+    }
+    return argv.len != 0;
+}
+
+/// "frame_ms<16.6" into its metric, operator and value.
+fn splitBudget(word: []const u8) ?[3][]const u8 {
+    const at = std.mem.indexOfAny(u8, word, "<>=") orelse return null;
+    var end = at + 1;
+    if (end < word.len and word[end] == '=') end += 1;
+    if (at == 0 or end >= word.len) return null;
+    return .{ word[0..at], word[at..end], word[end..] };
 }
 
 // Talking to the game

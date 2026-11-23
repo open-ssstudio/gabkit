@@ -106,7 +106,7 @@ time, in the order they arrived. "Step" commands are the scripted steps of
 | `wait_frames` | `frames` | that many frames passed |
 | `wait_seconds` | `seconds` | `round(seconds * hz)` frames passed |
 | `wait_until` | one of `visible`, `hidden`, `exists` (paths) or `text_equals` `{path, equals}`; `timeout_frames` (default 600) | the condition holds, or an error at the timeout |
-| `expect` | one of `visible`, `not_visible`, `exists` or `text_equals` | at once |
+| `expect` | one of `visible`, `not_visible`, `exists`, `text_equals` or `budget` (`{"metric":"frame_ms","op":"lt","value":16.6,"frames":60,"agg":"avg"}`, `op` one of `lt le gt ge eq`, `agg` one of `last avg max p95`) | at once |
 | `shot` | `path` (optional) | the frame was captured (below) |
 | `call` | `name`, `args` (default "") | the game's command returned |
 | `log` | `text` | at once |
@@ -130,6 +130,7 @@ for PNGs up to 1 MiB (an error beyond that: give a path). With `path` the host w
 | `step` | `n` (1 to 1000000) | `ticks`, after the last of `n` game ticks ran; an error unless paused |
 | `speed` | `speed` (0.1 to 8) | `speed` |
 | `logs` | `n` (default 50, at most 256) | `lines`: the last `n` log lines, oldest first, each at most 192 bytes |
+| `profile` | optional `n` (default 30, at most 64), optional `action`: `read`, `show`, `hide`, `toggle`, `gpu_sync_on`, `gpu_sync_off` | the newest `n` frames of the frame profiler, oldest first, and a summary; `overlay` and `gpu_sync` say the current switches. Error when the build has no profiler (`-Dprofiler`, on in Debug). See host.md "Frame profiler" |
 | `commands` | none | `commands` and `queries`: the names the game registered |
 | `get` | `name` | `value`: the JSON the game's query wrote; an error if the query fails or writes nothing |
 | `record` | `action` `"start"` with `path`, or `"stop"` | `start`: `path`, `fixed_step`; `stop`: `steps`, `path` |

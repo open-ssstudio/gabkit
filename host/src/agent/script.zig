@@ -1,6 +1,7 @@
 //! The scripted-run format: a `.zon` file parsed into `Script` at startup. See docs/host.md "Agent control".
 const std = @import("std");
 const app = @import("../app.zig");
+const profiler = @import("../profiler.zig");
 
 /// Where to press: the centre of the node at `path`, or `x`, `y` in drawable pixels. Set exactly one form.
 pub const Target = struct {
@@ -31,11 +32,27 @@ pub const WaitUntil = struct {
     timeout_frames: u32 = 600,
 };
 
+/// A performance budget over the newest `frames` finished frames, `agg` of `metric` compared with `value`:
+/// `.{ .metric = "frame_ms", .op = .lt, .value = 16.6 }`. Metrics: frame_ms, cpu_ms, gpu_ms (approximate),
+/// fence_wait_ms, setup_ms, prepare_ms, staging_ms, acquire_ms, encode_ms, submit_ms, ticks, draws, vertices, quads,
+/// instances, uploads, upload_bytes, textures_created, texture_bytes_created, texture_bytes_resident, atlas_pages,
+/// command_buffers, submits, violations, and `scope:NAME` (a `profiler.scope` in milliseconds). Needs the profiler
+/// (`-Dprofiler`, on in Debug).
+pub const Budget = struct {
+    metric: []const u8,
+    op: profiler.Op,
+    value: f64,
+    /// Frames the aggregate spans, 1 to `profiler.ring_len`.
+    frames: u32 = 60,
+    agg: profiler.Agg = .avg,
+};
+
 pub const Expect = union(enum) {
     visible: []const u8,
     not_visible: []const u8,
     exists: []const u8,
     text: TextCheck,
+    budget: Budget,
 };
 
 /// A step that injects input takes at least one frame, so the next step sees what the game did with it.
@@ -103,6 +120,10 @@ pub fn validate(script: Script) ?Problem {
             .key => |k| switch (k.key) {
                 // mapKey does not take Alt+letter for a shortcut (AltGr typing), so it would arrive as a raw key.
                 .select_all, .copy, .paste, .cut => if (k.alt) "alt with select_all, copy, paste or cut is not a shortcut" else null,
+                else => null,
+            },
+            .expect => |e| switch (e) {
+                .budget => |b| if (!profiler.enabled) "the profiler is not compiled in; build with -Dprofiler=true" else if (!profiler.knownMetric(b.metric)) "unknown budget metric (see script.Budget)" else if (!std.math.isFinite(b.value)) "budget value must be finite" else if (b.frames == 0 or b.frames > profiler.ring_len) "budget frames must be between 1 and 240" else null,
                 else => null,
             },
             .wait_until => |w| blk: {

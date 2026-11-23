@@ -12,6 +12,8 @@ pub const Texture = struct {
     mips: bool = false,
     /// Zero for a regular 2D texture, otherwise the number of array layers.
     layers: u32 = 0,
+    /// GPU memory the drawer counted for it (profiler); zero for borrowed textures.
+    bytes: u64 = 0,
 };
 
 pub const Blend = enum {

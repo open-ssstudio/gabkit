@@ -43,7 +43,7 @@ A tagged union, written `.{ .kind = payload }` (`.quit` has no payload).
 | `key_raw` | `{ code: u32, mod: u16 = 0 }`: an SDL keycode and `SDL_Keymod` bits |
 | `text` | string, at most 1023 bytes |
 | `wait_until` | `{ visible, hidden, exists: ?string, text_equals: ?TextCheck, timeout_frames: u32 = 600 }`, exactly one condition set |
-| `expect` | one of `.visible`, `.not_visible`, `.exists` (a path) or `.text = TextCheck` |
+| `expect` | one of `.visible`, `.not_visible`, `.exists` (a path), `.text = TextCheck` or `.budget = .{ .metric, .op, .value, .frames = 60, .agg = .avg }`, a frame-profiler budget (host.md "Frame profiler"): `.op` is `.lt .le .gt .ge .eq`, `.agg` is `.last .avg .max .p95`; needs a build with `-Dprofiler` (on in Debug) |
 | `shot` | string, a PNG path |
 | `call` | `{ name: string, args: string = "" }` |
 | `log` | string |

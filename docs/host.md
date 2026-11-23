@@ -513,6 +513,7 @@ gk-ctl quit
 |---|---|
 | `--gk-listen` / `--gk-listen=PORT` | Listen on `127.0.0.1` (port 0, the default, picks a free one). Off unless given. Works with or without `--gk-fixed-step`, `--gk-headless` and `--gk-script`; after a script ends the game stays up and `quit` ends it. |
 | `-Dagent-control=true/false` | Build option of `host/build.zig`. Default: **on for Debug only**; off for ReleaseSafe, ReleaseFast and ReleaseSmall, because games ship ReleaseSafe (Android included) and shipping builds must carry none of it. When off, `--gk-listen` exits 2 with a message and no live-control code or socket shim is compiled in. A ReleaseSafe development build, or an Android or iOS development build, passes `-Dagent-control=true` (a game that depends on the host passes it like any option). |
+| `-Dprofiler=true/false` | Build option of `host/build.zig`. Default: **on for Debug only**. When off, the frame profiler compiles to nothing: no ring, no timers, no overlay quads; `gk-ctl profile` and budget `expect`s report that it is not compiled in. A ReleaseSafe or ReleaseFast development build passes `-Dprofiler=true`. See Frame profiler. |
 
 When listening starts the host writes `<out>/gk-ctl/<name>-<pid>.zon` (port, token, pid, name; `<out>` is `--gk-out`,
 `artifacts` by default) with mode 0600 and removes it on a clean exit. Only `127.0.0.1` is bound; a client needs the
@@ -562,6 +563,8 @@ reply, 3 when no game can be reached or answers in time, and 1 for a usage error
 | `key NAME [--shift] [--ctrl] [--alt]`, `key-raw CODE [--mod M]`, `text WORDS...` | input |
 | `wait-frames N`, `wait-seconds S`, `wait-until visible\|hidden\|exists PATH`, `wait-until text PATH EQUALS` | waits (`--timeout-frames N`) |
 | `expect visible\|not-visible\|exists PATH`, `expect text PATH EQUALS` | assertions |
+| `expect METRIC OP VALUE [--frames N] [--agg avg\|max\|p95\|last]` (or `expect METRIC<VALUE`) | a performance budget over the frame profiler's recent frames (`expect frame_ms '<' 16.6`); see Frame profiler |
+| `profile [N]`, `profile show\|hide\|toggle\|gpu-sync-on\|gpu-sync-off` | the newest N profiler frames (default 30) and the overlay and GPU sync switches |
 | `query PATH`, `tree [PATH] [--depth N]`, `get NAME`, `logs [N]` | looking |
 | `call NAME [ARGS...]`, `log WORDS...` | the game's command, a log line |
 | `step N`, `speed X` | time (below) |
@@ -887,6 +890,48 @@ prefix, so a warm first layer can submit only its table. `Stats.vertex_upload_by
 `Stats.paint_upload_bytes` report the two transfers. CPU and GPU capacity grow at frame boundaries
 and the three GPU slots reuse their allocations after their fences signal.
 
+### No GPU work mid-frame
+
+The drawer never creates a GPU object or submits a command buffer while the game is composing its frame. Creating a
+texture is not "just an allocation": SDL's Vulkan backend records and submits a command buffer of its own for the
+layout barrier, which is a second submit inside a frame that is being built, and on Mali that crashed a game
+(`SIGSEGV` in `vkEndCommandBuffer`, a texture loaded lazily during compose reaching `SDL_CreateGPUTexture`).
+
+The **compose window** is the host's `Game.frame` callback: `app.zig` opens it before the call and `Drawer.present`
+closes it (the frame is composed). The **frame boundary** is `present`/`render` and `warm`, and everything inside them
+(`renderTarget`, `warm`) runs under a boundary marker that lifts the check. The rule: inside the window, a texture load never reaches the
+GPU.
+
+| Path | Where it can run | What it does now |
+|---|---|---|
+| `loadImage`, `loadPng`, `loadJpeg`, `loadRgba*`, `loadRgbaArray`, `loadImageArray`, `loadSpriteSet`, ASTC loaders | game code, so the compose window | **Deferred.** In the window the loader copies the pixels, returns a valid `Texture` at once and queues the creation and upload; `present`/`render` creates it, uploads it and generates its mips inside the frame's own command buffer. Outside the window (boot, `Game.init`, tick) it is eager as before |
+| `loadSpriteSheet` region table | game code | Region table upload deferred the same way; the sheet's pages follow the texture row |
+| Glyph atlas arrays (create, grow, copy), atlas upload batches | frame boundary only | Unchanged: created before the frame's command buffer; a growth copy or an oversized upload batch keeps its own boundary submit |
+| `Drawer.warm`, `flushLazy` | boot | The sanctioned synchronous path: creates and uploads everything pending with its own command buffer and waits |
+| `Offscreen.init`, `Offscreen.readRgba` | outside the window | Explicit synchronous APIs: illegal inside the window (counted as a violation, a panic in Debug). Create targets up front; read back after `present` |
+| `Offscreen.deinit`, `releaseTexture`, `releaseSpriteSheet` | anywhere | Release only. Safe at any time: SDL refcounts a resource per command buffer and the drawer releases after the fences |
+| Effekseer (`-Deffekseer`) | its own `prepare`/`warm` | **Not covered** (known exception): its index-buffer upload, data texture and `Manager.warm` still create and submit on their own. Warm it at boot |
+
+What a deferred handle is: the `Texture` returned inside the window is a drawer token (its `handle` is a placeholder
+pointer, not an SDL texture) and is valid for drawer APIs only: `Frame` layers, `releaseTexture`, `Drawer.resolve`.
+Never hand `texture.handle` to SDL; `drawer.resolve(handle)` returns the real handle once the texture exists (the
+solid white texture until then, and for good when its creation failed). The pool holds
+`gpu.lazy_capacity` (256) pending or live deferred textures; a request past it returns `error.TextureCapacity`. A
+creation failure at the boundary (out of GPU memory) fails the `present` that tried it, as any frame error. `Texture.bytes`
+is the GPU memory the drawer counted for it.
+
+Counters and the assertion: `gpu.gpu_counters` (`device.Counters`) counts command buffers acquired, submits, textures
+created (and their bytes) and `violations`, the GPU creates and submits attempted inside the compose window outside a
+frame boundary, plus a texture created while one of the drawer's own frame command buffers is open. Each violation
+counts always; in Debug (`gpu.Guard.panic_on_violation`, default true) it also panics at the call, naming the call. The
+combat bench's `bench` fails on a non-zero count. A normal deferred frame costs one command buffer and one submit; the
+drawer's own `Texture` creation at the boundary still goes through SDL, whose per-texture barrier submit is not counted
+in `submits` and cannot be avoided without owning the backend.
+
+API compatibility: loader signatures are unchanged. Semantics that changed: a texture requested inside the compose
+window is created at the next present, so a handle from `Drawer.loadX` there is a token until then (see above), and
+`Offscreen.init`/`readRgba` inside the window are errors. Nothing changed outside the window.
+
 ### Instanced sprite layers
 
 `Layer.sprites` draws a `SpriteLayer`: a `SpriteSheet` (the texture array from `Drawer.loadSpriteSheet`
@@ -1069,6 +1114,88 @@ and `max_resident`/`revision`/Debug fingerprint checks exactly as before; a fram
 with a particle layer at the peak particle count (pass it in `WarmOptions.frame`). The particle buffer grows to a power of
 two at a frame boundary, and the growth allocates through SDL, so a frame with more particles than warm saw allocates
 once per slot. Warm reserves all three slots, creates the particle pipelines and tracks the sheet's texture.
+
+## Frame profiler
+
+`host.profiler` records what each frame cost in a fixed ring of the last 240 frames and shows it three ways: an overlay
+drawn with the drawer, `gk-ctl profile`, and budget assertions in agent scripts. It is a build option: `-Dprofiler`,
+default **on in Debug, off otherwise**. Off, every call below is a no-op, the ring has no storage and the drawer skips
+its timers, so a ReleaseFast game pays nothing (the combat bench builds without it). Nothing allocates per frame.
+
+**Per frame.** The host brackets every `Game.tick`s plus `Game.frame` (`profiler.global.beginFrame`/`endFrame`) and the
+drawer reports each present. A `profiler.FrameStats` holds:
+
+| Field | Meaning |
+|---|---|
+| `frame_ns` | wall time from the previous frame's start: the delivered frame time |
+| `cpu_ns`, `ticks` | the game's callbacks (including the drawer's blocking waits) and how many ticks ran |
+| `setup_ns`, `prepare_ns`, `staging_ns`, `acquire_ns`, `encode_ns`, `submit_ns` | the drawer's stage times of the frame's last present (what `Frame.profile` gives, always on while the profiler is) |
+| `fence_wait_ns` | time the CPU blocked on a frame fence: large means GPU-bound. Exact |
+| `gpu_ns` | **approximate** GPU time, see below |
+| `draws`, `vertices`, `quads`, `instances` | `Stats` of the presents; instances are sprite plus particle instances |
+| `uploads`, `upload_bytes` | copies (atlas regions, deferred textures and region tables) and every byte copied to the GPU: vertices, paints, instances, particles, atlas pixels, textures |
+| `textures_created`, `texture_bytes_created` | GPU textures created in the frame |
+| `texture_bytes_resident`, `atlas_pages` | GPU memory of the drawer's textures and atlas arrays now; atlas pages in use |
+| `command_buffers`, `submits`, `violations` | from `gpu.gpu_counters`; violations are always 0 in a correct game |
+| `scopes` | up to 24 named CPU scopes with total time and call count |
+
+`Stats` gained `instances`, `uploads`, `upload_bytes`, `texture_bytes_resident` and `atlas_pages` (defaults keep
+existing code compiling); `Drawer.residentBytes()` and `atlasPages()` read the last two.
+
+**GPU time is approximate.** SDL's GPU API has no timestamp queries. The profiler arms a timestamp at each submit and
+takes it when it sees the fence signalled: either a non-blocking query at the start of the next present or the wait the
+drawer already does when it reuses the slot. `gpu_ns` is the mean submit-to-signal time of the fences observed in the
+frame, so it includes queueing and presentation and is at most about one frame late. `fence_wait_ns` is exact but is
+only the time the CPU was stopped. For a tighter number turn on `gpu_sync` (`gk-ctl profile gpu-sync-on`, or
+`profiler.global.gpu_sync = true`): the drawer then waits for each frame's fence right after submitting it, so `gpu_ns`
+measures the fence itself, at the cost of the CPU no longer running ahead: use it to learn how long the GPU takes, not
+to measure frame rate.
+
+**CPU scopes.**
+
+```zig
+const s = host.profiler.scope("ai");
+defer s.end();
+```
+
+`scope(name)` returns a value whose `end` adds the elapsed time to the scope `name` in the current frame (calls sum).
+Names are string literals (matched by pointer, then by value); a frame holds 24 distinct names, more are counted in
+`scopes_dropped`. A scope outside a frame (before the first `beginFrame`) is ignored. `begin` is `scope`. Disabled it
+is an empty struct.
+
+**Overlay.** `host.profiler.overlay(x, y, scale)` returns solid quads (`[]const gpu.World`, target pixels, built into
+fixed storage with a built-in 3 x 5 font, so it needs no font or UI) for a frame-time graph (the last 90 frames, 16.6 ms
+line, bars green/amber/red) and the counters, and an empty slice while hidden. Append it as the last layer:
+`.{ .world = host.profiler.overlay(8, 8, 2) }`. F3 toggles it on desktop (`app.Config.profiler_key`, 0 to leave F3 to the
+game; the key is consumed while the profiler is compiled in); on a device send `gk-ctl profile show` / `hide` / `toggle`.
+
+**Reading frames.** `profiler.global.recent(i)` is the `i`th newest `FrameStats`; `aggregate(metric, .last | .avg | .max |
+.p95, frames)` reduces a metric over the newest frames; `writeJson` is what `gk-ctl profile` prints.
+
+**`gk-ctl profile [N]`** (live control) returns `{"ok":true,"overlay":false,"gpu_sync":false,"total":N,"kept":N,
+"frames":[...oldest first, each with frame_ms, cpu_ms, gpu_ms, fence_wait_ms, ticks, stages_ms{...}, draws,
+vertices, quads, instances, uploads, upload_bytes, textures_created, texture_bytes_created, texture_bytes_resident,
+atlas_pages, command_buffers, submits, violations and scopes_ms{...}],"summary":{frame_ms|cpu_ms|gpu_ms:{avg,p95,
+max}}}` for the newest `N` frames (default 30, at most 64). `profile show|hide|toggle|gpu-sync-on|gpu-sync-off`
+changes the overlay or the sync mode and returns the same reply. A build without the profiler replies `the profiler is
+not compiled in`. See [agent-control.md](formats/agent-control.md).
+
+**Budgets in scripts.** `expect` takes a performance budget as well as node conditions:
+`.{ .expect = .{ .budget = .{ .metric = "frame_ms", .op = .lt, .value = 16.6 } } }`, `gk-ctl expect frame_ms '<' 16.6`,
+`gk-ctl expect draws '<=' 100 --frames 120 --agg max`. It reduces `metric` over the newest `frames` (default 60,
+at most 240) with `agg` (default `avg`) and compares with `op` (`lt le gt ge eq`); a failure says
+`budget broken: draws avg over 2 frames is 6.500, expected < 6`. Metrics are the field names above in milliseconds
+or counts (`frame_ms cpu_ms gpu_ms fence_wait_ms setup_ms prepare_ms staging_ms acquire_ms encode_ms submit_ms ticks
+draws vertices quads instances uploads upload_bytes textures_created texture_bytes_created texture_bytes_resident
+atlas_pages command_buffers submits violations`) and `scope:NAME` for a scope. A script that uses a budget fails
+validation in a build without the profiler. A budget needs finished frames, so `wait_frames` first; a scripted run at a
+fixed step still measures real wall time, so gate on `max`/`p95` with headroom, or on counters (`draws`, `violations`,
+`textures_created`), which are exact.
+
+**Where it is shown.** `zig build horde` shows the overlay on F3 with `update`, `build` and `present` scopes;
+`tools/combat-bench` prints the drawer's counters after each timed replay (peak instances, bytes copied, texture
+memory, command buffers, submits, textures created) from numbers the frames already return, outside the timed region,
+and its `bench` fails on a GPU create or submit outside the frame boundary.
 
 ## Audio
 
@@ -1273,7 +1400,8 @@ every frame. `--full-sort` keeps the instanced layer but sorts from scratch. Bot
 frames with the HUD label rebuilt every frame, and asserts zero allocation after warm-up, two world
 draws (the background and the sprites) and at most three draws overall, all three pages submitted, every
 clip played and an impact event. It also prints the median update, build (sort included, and shown
-separately), prepare, staging and encode times from `Frame.profile`, and the mean upload bytes per frame. `zig build test` runs
+separately), prepare, staging and encode times from `Frame.profile`, and the mean upload bytes per frame. In a window,
+F3 shows the frame profiler overlay (Frame profiler). `zig build test` runs
 `--check` from the debug modules; without a Vulkan device it prints `horde check skipped:` and passes.
 
 `zig build army` is the large-crowd companion (`tools/army.zig`, art from `tools/army-gen.zig`, which imports horde-gen's raster
