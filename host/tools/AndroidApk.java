@@ -307,6 +307,16 @@ final class GradleBuild {
      *  conflicting attributes fail. Elements without a name merge only when they are containers or fully identical. */
     private static void mergeInto(Document out, Element target, Element source, String origin) throws IOException {
         var attributes = source.getAttributes();
+        // A named component, permission or meta-data is one declaration: an attribute that only one side has
+        // (a maxSdkVersion, say) changes what it means, so the sets must match, not be unioned.
+        if (named(target) && !target.getNodeName().equals("application")) {
+            var have = attributeNames(target);
+            var want = attributeNames(source);
+            if (!have.equals(want)) {
+                throw new IOException("Manifest fragment " + origin + " conflicts on <" + target.getNodeName() + " android:name=\""
+                    + target.getAttributeNS(ANDROID, "name") + "\">: attributes " + have + " vs " + want);
+            }
+        }
         for (int i = 0; i < attributes.getLength(); i++) {
             var attribute = (Attr) attributes.item(i);
             if (attribute.getName().startsWith("xmlns")) continue;
@@ -334,6 +344,15 @@ final class GradleBuild {
                 mergeInto(out, same, element, origin);
             } // an unnamed element with an identical key is a duplicate
         }
+    }
+
+    private static Set<String> attributeNames(Element element) {
+        var names = new java.util.TreeSet<String>();
+        var attributes = element.getAttributes();
+        for (int i = 0; i < attributes.getLength(); i++) {
+            if (!attributes.item(i).getNodeName().startsWith("xmlns")) names.add(attributes.item(i).getNodeName());
+        }
+        return names;
     }
 
     private static boolean named(Element element) {

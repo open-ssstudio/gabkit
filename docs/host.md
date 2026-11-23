@@ -1634,7 +1634,7 @@ if (app.update_locks) |step| b.step("android-locks", "...").dependOn(step);   //
 | `dependencies` | Exact `group:artifact:version` coordinates (AARs and JARs). Ranges and `+` are rejected. Transitive dependencies, AAR resources, manifests, R classes, consumer R8 rules and native libraries are resolved and merged by AGP. |
 | `repositories` | https Maven URLs searched after Google Maven and Maven Central. There are no content filters, so any listed repository can serve any coordinate; the lock files below are what pins the result. |
 | `java_sources` | Source roots for the game's Java and Kotlin glue (Kotlin compiles through AGP's built-in Kotlin). Each root is its own source directory, so a duplicate class is a compile error, never a silent overwrite. |
-| `manifests` | Complete `AndroidManifest.xml` files. The packaging tool folds them into one overlay for the release variant, so they win over library manifests and can carry `tools:` markers. Elements with the same tag and `android:name` (and identical unnamed ones) collapse into one; attributes that disagree fail the build. |
+| `manifests` | Complete `AndroidManifest.xml` files. The packaging tool folds them into one overlay for the release variant, so they win over library manifests and can carry `tools:` markers. Elements with the same tag and `android:name` (and identical unnamed ones) collapse into one; attributes that disagree, or that only one of them has (a `maxSdkVersion` on one `uses-permission` `INTERNET`), fail the build. |
 | `resources` | Extra `res` directories, each a separate resource source next to the generated `res` (label, version name, launcher icons): AGP merges them and reports a duplicate resource such as a second `gk_app_label`. |
 | `proguard_rules` | R8 rules added to GabKit's (`org.libsdl.app.**` and the generated `MainActivity`, both reached through JNI) and to the libraries' own consumer rules. Code that only native code or the manifest reaches needs a keep rule here. |
 | `lock_dir` | Source directory (relative to the build root) for `gradle.lockfile` and `verification-metadata.xml`. When set, a build fails until both files exist (run the lock update step). |
@@ -1682,7 +1682,7 @@ once).
 
 **Signing.** `.identity.signing` works as above, for the APK and the AAB, with the same key and password handling as the
 Gradle-free path. Gradle itself never sees a key or a password (AGP would keep unsalted password digests in its execution
-history under the Zig cache): the APK is signed by `apksigner` and the AAB by `jarsigner -digestalg SHA-256` (passwords
+history under the Zig cache): the APK is signed by `apksigner` and the AAB by `jarsigner -digestalg SHA-256 -sigalg SHA256withRSA` (pinned, so release keys must be RSA) (passwords
 through `:env` and `:file`, never on the command line). A relative keystore path resolves against the game's build root.
 The debug key is `$ANDROID_USER_HOME/debug.keystore`. `zig build android-gradle-signing` in `host/` checks a release
 build with a relative keystore, both signatures, and that the Gradle cache holds no digest of the passwords.

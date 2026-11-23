@@ -54,6 +54,12 @@ def check_merge():
         clash = fragment(tmp, "c.xml", '        <meta-data android:name="k" android:value="2" />\n')
         result = merge([a, clash], tmp / "bad.xml")
         assert result.returncode != 0 and "conflicts" in result.stderr, (result.returncode, result.stderr)
+        # An attribute only one fragment has changes the declaration (maxSdkVersion drops INTERNET on current devices).
+        capped = fragment(tmp, "d.xml", "", '    <uses-permission android:name="android.permission.INTERNET" android:maxSdkVersion="28" />\n')
+        plain = fragment(tmp, "e.xml", "", perm)
+        for order in ([plain, capped], [capped, plain]):
+            result = merge(order, tmp / "cap.xml")
+            assert result.returncode != 0 and "conflicts" in result.stderr, (result.returncode, result.stderr)
     print("manifest merge: ok")
 
 

@@ -118,7 +118,8 @@ fn signBundle(b: *Build, sdk: apk.Sdk, jarsigner: []const u8, id: apk.Identity, 
             if (release.key_password) |password| jarsignerPassword(b, sign, "-keypass", password);
         },
     }
-    sign.addArgs(&.{ "-digestalg", "SHA-256", "-signedjar" });
+    // Pinned so the algorithm does not follow the JDK's default. RSA keys only: an EC key needs SHA256withECDSA.
+    sign.addArgs(&.{ "-digestalg", "SHA-256", "-sigalg", "SHA256withRSA", "-signedjar" });
     const signed = sign.addOutputFileArg(b.fmt("{s}.aab", .{id.application_id}));
     sign.addFileArg(input);
     sign.addArg(alias);
