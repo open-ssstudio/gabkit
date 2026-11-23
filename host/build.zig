@@ -206,13 +206,32 @@ pub fn build(b: *std.Build) void {
     const audio_tests = b.allocator.create(std.Build.Module) catch @panic("out of memory");
     audio_tests.init(b, .{ .existing = debug.host });
     audio_tests.root_source_file = b.path("src/audio.zig");
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = audio_tests })).step);
+    audio_tests.addAnonymousImport("audio_fixtures", .{ .root_source_file = b.path("tests/data/audio/fixtures.zig") });
+    const audio_run = b.addRunArtifact(b.addTest(.{ .root_module = audio_tests }));
+    test_step.dependOn(&audio_run.step);
+    b.step("test-audio", "Run the audio mixer tests (mixer, Ogg decoding, streams)").dependOn(&audio_run.step);
 
     const tsan_audio = b.allocator.create(std.Build.Module) catch @panic("out of memory");
     tsan_audio.init(b, .{ .existing = audio_tests });
     tsan_audio.sanitize_thread = true;
     const tsan_tests = b.addTest(.{ .root_module = tsan_audio, .filters = &.{"threaded callback"} });
     b.step("test-audio-tsan", "Run the threaded audio test with ThreadSanitizer").dependOn(&b.addRunArtifact(tsan_tests).step);
+
+    // Streamed music: `--check` runs headless on SDL's dummy driver and asserts the streams advanced and crossfaded.
+    const fixtures = b.createModule(.{ .root_source_file = b.path("tests/data/audio/fixtures.zig") });
+    const audio_demo = executable(b, native, "audio-demo", "tools/audio-demo.zig");
+    audio_demo.root_module.addImport("audio_fixtures", fixtures);
+    b.installArtifact(audio_demo);
+    const audio_demo_run = b.addRunArtifact(audio_demo);
+    audio_demo_run.addPassthruArgs();
+    audio_demo_run.stdio = .inherit;
+    b.step("audio-demo", "Play or check a streamed Ogg track: audio-demo -- [FILE.ogg] [--seconds N] [--loop-start FRAME] | --check | --bench [FILE.ogg]").dependOn(&audio_demo_run.step);
+    const audio_demo_debug = executable(b, debug, "audio-demo", "tools/audio-demo.zig");
+    audio_demo_debug.root_module.addImport("audio_fixtures", fixtures);
+    const audio_check = b.addRunArtifact(audio_demo_debug);
+    audio_check.addArg("--check");
+    audio_check.stdio = .inherit;
+    test_step.dependOn(&audio_check.step);
 
     const scene = b.createModule(.{
         .root_source_file = b.path("tools/scene.zig"),
@@ -766,6 +785,7 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     host.addIncludePath(source.path("include"));
     host.addIncludePath(imageHeaders(b, stb));
     host.addCSourceFile(.{ .file = b.path("src/gpu/image.c") });
+    host.addCSourceFile(.{ .file = b.path("src/audio/vorbis.c") });
     if (ios) {
         const sdk = b.graph.environ_map.get("IOS_SDKROOT").?;
         host.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr", "include" }) });

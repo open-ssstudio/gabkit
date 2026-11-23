@@ -1073,8 +1073,9 @@ once per slot. Warm reserves all three slots, creates the particle pipelines and
 ## Audio
 
 `host.audio.Mixer.init` returns an allocator-owned mixer at a stable address and opens one initially paused SDL
-playback stream. Size the clip, voice and bus pools at initialization. Call its methods from a single game
-thread. `loadWav` takes WAV bytes and `loadPcm` takes an SDL source format and interleaved mono or stereo PCM. Both copy and convert to 48 kHz stereo f32. A game
+playback stream. Size the clip, voice, bus and stream pools at initialization (`Options.streams` defaults to zero).
+Call its methods from a single game thread. `loadWav` takes WAV bytes, `loadOgg` takes Ogg Vorbis bytes (see
+[Formats](#audio-formats)) and `loadPcm` takes an SDL source format and interleaved mono or stereo PCM. All copy and convert to 48 kHz stereo f32. A game
 can pass synthesized 22.05 kHz mono f32 with `std.mem.sliceAsBytes`. Loading can run during playback. The
 mixer publishes each clip with a release store to its clip count. The audio thread acquires that count and
 reads published clips as immutable data. Clip IDs stay valid until `deinit`, which closes the SDL stream
@@ -1119,6 +1120,132 @@ Pausing the SDL playback device preserves mixed data and freezes voices at their
 The first callback after resume drains queued commands in order. Plays accumulated while paused can start
 together in a burst, subject to the clip and voice caps. SDL failures have diagnostic text in `SDL_GetError()`.
 
+### Audio formats
+
+| Input | Call | Result |
+|---|---|---|
+| WAV | `loadWav` | clip in memory |
+| Raw PCM (u8, s16, s32, f32; mono or stereo) | `loadPcm` | clip in memory |
+| Ogg Vorbis | `loadOgg` | clip in memory, decoded at load: sound effects |
+| Ogg Vorbis | `openStream` | stream, decoded incrementally during playback: music and long ambience |
+
+Ogg Vorbis is decoded by the vendored `stb_vorbis` (`host/third_party/stb_vorbis`, public domain or MIT, the pin of
+the `stb` package plus a local seek patch; compiled from `src/audio/vorbis.c` with the memory-only, pull, float, two-channel configuration).
+It reads mono or stereo files from 8 to 192 kHz. It does not read Vorbis floor 0 (pre-2004 encoders), more than two
+channels, chained or concatenated logical streams, or Opus, MP3 and AAC. The A1 asset bake will carry a per-asset
+import setting, `stream` or `decode`, that maps to `openStream` or `loadOgg`.
+
+Input is checked before the decoder sees it: the Ogg pages must tile the bytes exactly, each with a valid checksum,
+one logical stream, a first page flagged beginning-of-stream and a last flagged end-of-stream (so a truncated file is
+an error, not a clip that ends early), and the decoded length must equal the last page's granule position. The
+decoder gets one fixed arena and nothing else: `stb_vorbis` never calls `malloc`, `free` or `alloca` (`vorbis.c` turns
+those call sites into traps), and its internal assertions stay enabled in release builds, so a violated one aborts
+rather than continuing past an out-of-range index. The seek asserts that a malformed file can reach are patched into
+a failed seek, so a damaged loop point is an error rather than an abort (see `third_party/stb_vorbis/README.md`). What is tested: 100,000
+damaged copies of each of three fixtures (mono 48 kHz and stereo 44.1 kHz, one audio page each, and a stereo 44.1 kHz
+file of about eleven pages), made with one to eight byte changes after the header pages and repaired checksums so the
+damage reaches the decoder, were opened, proved a random loop point, decoded through four loop wraps (each seeking from
+the end of the file) and seeked from arbitrary states, in a release-safe build with the C code's undefined-behaviour
+traps and the assertions on. Every file ended in an error, a clean end of stream or a failed seek, none aborted, and
+the committed tests replay seeds from that run (`seeks in damaged multi-page files fail instead of aborting`). The same
+run aborted the process on the unpatched decoder about once in 2,000 multi-page files, which is why the seek asserts
+are patched. Mid-stream corruption makes the affected stream or clip end or fail, never read out of bounds. This is a
+mutation test, not a proof: hand-written Vorbis packets with valid checksums are the case it cannot enumerate, so treat
+shipped content as trusted and do not feed untrusted network files to the mixer without a size cap of your own.
+
+Caps and errors, all returned before a large allocation:
+
+| Limit | Value | Error |
+|---|---|---|
+| Not a complete, valid, supported Ogg Vorbis file (truncated, corrupt, bad checksum, unsupported) | | `error.AudioOgg` |
+| Decoder memory (codebooks and window tables) | `max_ogg_decoder_bytes`, 1 MiB; music uses about 180 to 225 KiB | `error.OggTooComplex` |
+| `loadOgg` length | `max_clip_seconds`, 30 s at the file's rate (at most 11.5 MB of 48 kHz stereo f32 per clip, plus a same-size transient decode buffer, and 46 MB at the 192 kHz stereo extreme) | `error.OggTooLong` |
+
+`loadOgg` decodes with a transient arena of the capped size and converts through the same path as `loadPcm` (SDL's
+band-limited resampler, mono to stereo), so a clip behaves exactly like one from `loadWav`.
+
+### Streams
+
+`openStream(bytes, StreamOptions)` opens an Ogg Vorbis file for long tracks and returns a `StreamId`. The stream waits,
+silent, until started. Slots are fixed at `Options.streams`; `error.StreamCapacity` means all are in use.
+
+| Call | Effect |
+|---|---|
+| `playStream(id, fade_in)` | start a stream that has not played, fading in over `fade_in` seconds (0 starts at full gain) |
+| `pauseStream(id)`, `resumeStream(id)` | 3 ms fade out and hold (the decoder stops), 3 ms fade back in |
+| `stopStream(id, fade_out)` | fade out over `fade_out` seconds (at least 3 ms) and finish; a stream that is not audible finishes at once |
+| `setStreamVolume(id, volume)` | volume in [0, 1]; an atomic target, not a command (so a volume change every frame cannot fill the ring); the stream ramps to it over 3 ms, or takes it at once before it plays; bus and master gains apply as for voices |
+| `crossfade(from, to, seconds)` | one command: `from` fades out and finishes, `to` starts (or resumes) and fades in, over `seconds` (at least 3 ms); `from` and `to` must differ |
+| `streamStatus(id)` | `ready`, `playing`, `paused` or `finished`, and the output frames mixed so far; null once reclaimed |
+| `reclaimStreams()` | free the memory of finished streams; `openStream` and `deinit` do it too |
+
+`StreamOptions` has `bus`, `volume`, `loop` and `loop_start`, the source frame (at the file's rate) a loop returns to;
+the loop runs from the end of the file back to `loop_start`, and a loop point that cannot be sought is refused at open
+(`error.InvalidStream` or `error.AudioOgg`). A stream with `loop = false` finishes at the end of the file. A finished,
+stopped or crossfaded-out stream cannot be restarted: open it again. Its id goes stale, and calls on a stale id return
+`error.UnknownStream` or, if the command was already queued, have no effect even after the slot is reused. A NaN or
+infinite volume or time, a negative time, a bad bus and a crossfade of a stream with itself are `error.InvalidStream`.
+
+Ownership: the Ogg bytes stay in memory and are decoded in place. By default the caller owns them and must keep them
+unchanged until the stream is reclaimed or the mixer is deinitialized (right for memory-mapped or packed assets);
+`StreamOptions.copy = true` makes the mixer keep its own copy.
+
+Memory per open stream: the decoder arena, sized to the file by opening it twice (about 180 to 225 KiB for music; the
+first open in a transient arena of the cap measures the need), plus a resampling buffer of about 8 KiB. These are
+allocated by `openStream` on the game thread and freed on reclaim. Opening reads and checks the whole Ogg page structure
+(page walk and checksums, about 4 ms for a 3.3 MB file and 1.7 ms for 1 MB), decodes the headers and, for a loop point, proves the
+seek works.
+
+### Streaming design: decode on the audio thread
+
+The audio callback decodes the stream itself, into buffers created at open. The alternative, decoding ahead on a worker
+thread into a ring, would need a second thread, a ring protocol and an underrun policy, to save a cost that is tiny:
+
+| Case (desktop, ReleaseFast, 1,024-frame chunk, Linux x86_64) | Average | Worst |
+|---|---|---|
+| 48 kHz mono tone fixture, loop wraps to the start | 12 to 14 us | 35 us |
+| 44.1 kHz stereo tone fixture, resampled, loop seeks to frame 4000 | 18 us | 48 to 83 us |
+| 60 s stereo 44.1 kHz noise and tones, Vorbis q5 (131 kbps), wraps to the start | 22 us | 44 to 70 us |
+| the same file, loop seek into the middle | 22 us | 140 to 160 us |
+| 60 s stereo 48 kHz, q10 (440 kbps), loop seek into the middle of 3.3 MB | 30 us | 500 us |
+
+(`zig build audio-demo -- --bench FILE.ogg [--loop-start FRAME]`; the chunk budget at 48 kHz is 21.3 ms, so the average is
+about 0.1 percent and a loop seek at most 2.5 percent. Mobile cores run several times slower; the margin stays large.)
+The worst case is bounded: a chunk decodes at most 1,024 times the file's rate ratio plus a few frames (at most four
+times 1,024 at 192 kHz), and at most one loop seek of a binary search over the page index plus a linear scan of up to
+64 KB. The callback never allocates, takes no lock and does no I/O on this path: the decoder lives in its arena, the
+bytes are in memory, and `Stream` slots, buffers and the 1,024-frame scratch are fixed.
+
+Resampling from the file's rate to 48 kHz uses a Catmull-Rom spline on the decoded frames (one frame of history, two
+of lookahead), not the band-limited filter SDL applies to clips. It is exact when the rates match (a plain copy) and
+smooth otherwise: against a fitted 440 and 660 Hz tone from the 44.1 kHz fixture the largest deviation is 0.016, the
+same as the decoder's own error before resampling. It is not a band-limited filter, so high frequencies near the
+source's Nyquist alias slightly; a bake that resamples music to 48 kHz once keeps the exact path and the best quality.
+Streams take no pitch control.
+
+A loop is seamless because the decoder is sought inside the same callback that hits the end: the next frames are decoded
+into the same buffer, contiguous with the last, so the resampler interpolates across the seam and a looping stream of a
+whole number of source periods has no step there. A wrap seeks the decoder back to the first frame and then to
+`loop_start`, the same two seeks `openStream` ran on a fresh decoder to prove the loop point, because stb's seek
+depends on where the decoder was (on 50,000 damaged files that passed the probe, a seek from the end of the file and
+the two-step seek gave identical results). A seek that fails there ends the stream: it plays silence and retires, it
+never aborts. The crossfade from full gain is constant-power: the outgoing gain is the square root of the remaining
+fraction and the incoming gain the square root of the elapsed fraction, so their squares always sum to one. A
+crossfade that starts while either stream is mid-fade (a fade in, a stop or a pause) starts from the gains the streams
+have at that moment, so it is not constant-power for that first stretch.
+
+Threading: the game thread opens, controls and reclaims; the audio thread owns playback state. A stream control call
+enqueues one command on the same 256-entry ring as voices (stream controls use the reserved control slots, and a full
+ring returns false and counts `droppedCommands()`; `setStreamVolume` is the exception and uses no slot). A slot moves `free`, `open` (published by the open and the command
+release), `retired` (stored by the audio thread when the stream ends, after which it never touches the slot) and back
+to `free` when the game thread reclaims it. Both gain and fade state are audio-thread only; the game thread reads the
+state and the played-frame count through atomics. `Mixer.renderOffline` mixes on the calling thread for tools and
+benchmarks, only while the device is paused. `zig build audio-demo -- --check` runs headless on SDL's dummy driver,
+loops a stream past its length, crossfades to a second one and asserts the played-frame counts; it is part of
+`zig build test`, along with the tests in `src/audio.zig` (`zig build test-audio`) and the TSan run
+(`zig build test-audio-tsan`), which now includes a producer that opens, crossfades, stops and reclaims streams while a
+consumer thread renders.
+
 ## Effects (Effekseer)
 
 **Opt-in: off by default.** GabKit's own particle module (`docs/particles.md`, in progress) is the default for 2D
@@ -1145,6 +1272,8 @@ zig build test --summary all
 zig build
 zig build shaders -Dregenerate-shaders=true
 zig build cross
+zig build test-audio         # the mixer, Ogg decoding and stream tests; test-audio-tsan runs the threaded ones under ThreadSanitizer
+zig build audio-demo         # stream an Ogg file or the test tones: -- [FILE.ogg] | --check | --bench [FILE.ogg] (see Audio)
 zig build agent-smoke        # drive the example headless with a script (see Agent control)
 zig build test-agent         # the same example as a child process: exit codes, messages, shot determinism
 zig build test-reload        # UI hot reload: the reload example edits its own sources while a script runs (see UI hot reload)
