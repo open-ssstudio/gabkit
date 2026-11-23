@@ -1,0 +1,7 @@
+// Written by `zig build bench -- --record` for this adapter. Median and p95 are milliseconds per frame, CPU
+// and GPU through the fence, best of 3 passes. `zig build bench` fails 10% (plus 0.02 ms) above them.
+.{
+    .adapter = "NVIDIA GeForce RTX 3060",
+    .relay = .{ .median_ms = 0.0976, .p95_ms = 0.1093 },
+    .siege = .{ .median_ms = 0.2722, .p95_ms = 0.2865 },
+}

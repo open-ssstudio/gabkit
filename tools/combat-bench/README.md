@@ -1,0 +1,86 @@
+# Sunward Relay
+
+GabKit's combat performance gate. A portrait battle runs a 3x3 equipment grid against three automated waves at 60 Hz on
+GabKit's seeded `Rng`, and a stress mode, Siege, defends a core against 480 enemies and up to 727 projectiles. Both draw
+through the engine's real render path: the GabKit UI baker, layout, draw-list and shaped text, and the SDL host drawer.
+Arena, fighters and effects are small original pixel sprites and world quads; the HUD is baked from
+`assets/hud/*.ui.zon` and driven through U4a's typed bindings.
+
+This is a separate package (like `tools/render-bench`) that depends on the GabKit root, `ui` and `host` by path. Zig 0.17.1.
+
+## Run the gate
+
+Only for changes to per-frame code (host rendering, UI layout, draw and text, animation, sequencing and similar hot
+paths) or when asked; see GabKit's `AGENTS.md`.
+
+```sh
+cd tools/combat-bench
+zig build check                         # headless, no GPU, hermetic, ReleaseSafe
+zig build bench                         # real GPU, offscreen, ReleaseFast; compares with baselines/<adapter>.zon
+zig build bench -- --record             # rewrite the baseline for this adapter
+zig build bench -- --shot-dir DIR       # also write the four relay and four siege PNGs
+zig build test --summary all            # unit tests: rules, HUD hit testing, world recorder, baseline helpers
+```
+
+### check
+
+Both replays (the relay and the 480-enemy siege, fixed seeds) run through simulation, HUD update, layout, draw-list
+emission and the host drawer's CPU-side batching, on a headless drawer (`Drawer.initHeadless`, `prepareHeadless`). It needs
+no GPU, no window and no network after the Zig global cache is filled. It fails on:
+
+- **Determinism.** Golden outcome numbers (the relay result, the siege totals and peaks) and two FNV-1a hashes per replay:
+  the simulation state after every tick, and the quad and draw counts the host batched for every frame (the draw-list
+  shape). The warm-up pass must hash the same as the measured pass. `src/golden.zig` holds the goldens; a legitimate
+  change (rules, art, draw-list shape) edits that file in the same commit and says why.
+- **Allocation.** Each replay runs twice: the first pass is the warm-up (it rasterizes every glyph the HUD shows and grows
+  every scratch list), the second is the gate. A counting allocator wraps everything the frame touches (the world recorder,
+  the HUD screen and its text engine, and the host drawer) and counts every call around each measured frame, and FreeType's
+  own allocator is counted too. Both must be zero. There are no third-party exceptions today.
+- **Caps.** Peak vertices and draw calls per replay stay within the ceilings in `src/golden.zig`.
+
+It prints CPU time per frame (median, p95) and does not gate on it.
+
+### bench
+
+Both replays on the default adapter, offscreen through the GabKit host drawer at 600x960. Each frame is timed from the
+simulation step to the GPU fence, so it is CPU plus GPU; warm-up and screenshot I/O are excluded. One unmeasured pass
+primes the driver and glyph atlas, then three timed passes run and the best by median is compared with
+`baselines/<adapter-slug>.zon`. It exits non-zero when the median or p95 is above `baseline * 1.10 + 0.02 ms`. The 0.02 ms
+slack keeps a frame of 0.1 to 0.3 ms from failing on timer and scheduler noise that a ratio alone would call a regression.
+The outcome numbers and caps are checked too.
+
+A software adapter (llvmpipe, lavapipe) or an adapter with no baseline runs for correctness only, prints "no timing gate"
+and exits 0. The host drawer has no MSAA, so the bench prints 1 sample. A deliberate slowdown re-records the baseline with
+`--record` in the same commit, with the reason in the message.
+
+Select the adapter with Vulkan's usual environment (`VK_DRIVER_FILES`, `VK_ICD_FILENAMES`); leave them unset for the GPU.
+
+## Play it
+
+```sh
+zig build run         # the portrait battle in a window
+zig build siege       # the 480-enemy siege in a window
+```
+
+Relay: click a module and then a second slot to swap them; neighboring coils charge spark lenses faster. Click **Start
+relay** or press Space or Enter to run the battle, **R** restores the default layout, **Esc** closes. Siege: choose the
+starting crowd (240, 360, 480) before launch, switch Cascade, Bulwark and Overdrive in combat, press Space to start or pause
+and **R** to reset. The window letterboxes the 600x960 canvas.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `src/combat.zig`, `src/siege.zig` | The rules, on GabKit `Rng` and `dmath`; no rendering |
+| `src/scene.zig`, `src/siege_view.zig` | What each game draws: world art, the Siege field, damage numbers |
+| `src/draw.zig` | The world recorder: sprites, solid quads, rotated bars for lines and arcs, into preallocated `gpu.World` lists |
+| `src/hud.zig`, `src/panel.zig` | The baked screens: text engine, typed node bindings, hit testing, the frame's layers |
+| `src/render.zig` | The renderer behind a replay: headless, offscreen on a device, or a window |
+| `src/replay.zig` | The two scripted replays, shared by `check` and `bench` |
+| `src/check.zig`, `src/bench.zig`, `src/golden.zig` | The two gates and their committed numbers |
+| `baselines/` | One `.zon` per measured adapter |
+| `assets/hud/` | HUD `.ui.zon` sources and small skin textures; `assets/pixel/` the sprites |
+| `reference/` | Historical: the numbers and notes from the standalone version that carried its own SDL backend |
+
+`python3 tools/bake-pixel-art.py` (Pillow) regenerates `assets/pixel/`. Fonts are GabKit's bundled Noto Sans; its licence
+is `assets/OFL-NotoSans.txt`.

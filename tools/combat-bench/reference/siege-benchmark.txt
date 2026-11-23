@@ -1,0 +1,5 @@
+GPU NVIDIA GeForce RTX 3060 (vulkan), 4x MSAA
+Siege: 1200 frames, 0.255 ms median / 0.291 ms p95 / 0.393 ms p99, CPU through GPU fence
+Peak: 480 enemies / 727 projectiles / 89 effects / 12462 vertices / 89 draws. Crossfire tick 1149; reaction tick 406.
+Total: 7141 projectiles launched, 1490 kills, 460 chains, 21 shatters, 5822 reflections, 0 dropped; core 545 HP.
+Impact: 42 shard hits and 286 core hits.

@@ -1,0 +1,190 @@
+//! The two ways to run a frame through GabKit's SDL host drawer: headless (the CPU half only, no GPU or window) and
+//! offscreen on a real adapter (fence-timed, 600 x 960).
+const std = @import("std");
+const host = @import("gk_host");
+const gpu = host.gpu;
+const sdl = host.sdl;
+const graphics = @import("draw.zig");
+const Allocator = std.mem.Allocator;
+
+pub const Stats = struct { quads: usize, draws: usize, vertices: usize };
+
+pub const Adapter = struct {
+    name: [:0]const u8,
+    /// llvmpipe and lavapipe: correct, but their timing says nothing about a phone or desktop GPU.
+    software: bool,
+};
+
+pub const Renderer = struct {
+    a: Allocator,
+    io: std.Io,
+    drawer: gpu.Drawer,
+    live: ?Live = null,
+    owned: std.ArrayList(gpu.Texture) = .empty,
+
+    const Live = struct { device: gpu.Device, target: gpu.Offscreen, owns_device: bool = true };
+
+    /// Heap allocated: the loaders handed out below point back at it.
+    pub fn headless(a: Allocator, io: std.Io) !*Renderer {
+        const self = try a.create(Renderer);
+        errdefer a.destroy(self);
+        self.* = .{ .a = a, .io = io, .drawer = try gpu.Drawer.initHeadless(a, options) };
+        return self;
+    }
+
+    /// Opens the default adapter with no window. The renderer owns the device.
+    pub fn offscreen(a: Allocator, io: std.Io) !*Renderer {
+        _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen");
+        if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) return error.SdlInit;
+        var device = try gpu.Device.init();
+        errdefer device.deinit();
+        const self = try onDevice(a, io, device);
+        self.live.?.owns_device = true;
+        return self;
+    }
+
+    /// A drawer and a 600 x 960 canvas on a device owned elsewhere: the window's device for the interactive modes
+    /// (where `present` letterboxes the canvas), or the one `offscreen` opened for a second game.
+    pub fn onDevice(a: Allocator, io: std.Io, device: gpu.Device) !*Renderer {
+        const self = try a.create(Renderer);
+        errdefer a.destroy(self);
+        var drawer = try gpu.Drawer.init(a, device, options);
+        errdefer drawer.deinit();
+        const target = try gpu.Offscreen.init(device, graphics.width, graphics.height);
+        self.* = .{ .a = a, .io = io, .drawer = drawer, .live = .{ .device = device, .target = target, .owns_device = false } };
+        return self;
+    }
+
+    pub fn deinit(self: *Renderer) void {
+        const a = self.a;
+        if (self.live) |*live| {
+            self.drawer.wait() catch {};
+            for (self.owned.items) |texture| self.drawer.releaseTexture(texture);
+            live.target.deinit();
+        }
+        self.owned.deinit(a);
+        self.drawer.deinit();
+        if (self.live) |*live| if (live.owns_device) live.device.deinit();
+        a.destroy(self);
+    }
+
+    const options: gpu.Options = .{ .linear = true };
+
+    pub fn adapter(self: *const Renderer) ?Adapter {
+        const live = self.live orelse return null;
+        const name = std.mem.span(live.device.name());
+        return .{ .name = name, .software = isSoftware(name) };
+    }
+
+    /// Texture for a PNG on disk. Headless, only the size is read.
+    pub fn load(self: *Renderer, path: []const u8) !gpu.Texture {
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(self.io, path, self.a, .limited(64 * 1024 * 1024));
+        defer self.a.free(bytes);
+        const texture = if (self.live == null) blk: {
+            const size = try pngSize(bytes);
+            break :blk self.drawer.headlessTexture(size[0], size[1]);
+        } else try self.drawer.loadImage(bytes, .{});
+        try self.owned.append(self.a, texture);
+        return texture;
+    }
+
+    /// Loads `assets/hud/<path>`, where the baked HUD keeps its textures.
+    pub fn hudTextures(self: *Renderer) HudTextures {
+        return .{ .renderer = self };
+    }
+
+    pub const HudTextures = struct {
+        renderer: *Renderer,
+
+        pub fn load(self: HudTextures, path: []const u8) !gpu.Texture {
+            var buffer: [256]u8 = undefined;
+            return self.renderer.load(try std.fmt.bufPrint(&buffer, "assets/hud/{s}", .{path}));
+        }
+    };
+
+    /// One frame. Offscreen it returns after the GPU has finished it, so the caller's clock covers CPU and GPU.
+    pub fn render(self: *Renderer, frame: gpu.Frame) !Stats {
+        if (self.live) |live| {
+            const stats = try self.drawer.render(live.target, frame);
+            try self.drawer.wait();
+            return .{ .quads = stats.quads, .draws = stats.draws, .vertices = stats.quads * 4 };
+        }
+        const stats = try self.drawer.prepareHeadless(graphics.width, graphics.height, frame);
+        return .{ .quads = stats.quads, .draws = stats.draws, .vertices = stats.vertices };
+    }
+
+    /// Draws the canvas into the window, letterboxed and scaled to fit.
+    pub fn present(self: *Renderer, win: *sdl.SDL_Window, size: [2]f32, frame: gpu.Frame) !void {
+        const live = self.live orelse return error.NoGpu;
+        _ = try self.drawer.render(live.target, frame);
+        const fit = Fit.of(size);
+        const full = graphics.rect(0, 0, graphics.width, graphics.height);
+        const canvas = [_]gpu.World{.{ .sprite = .{
+            .texture = live.target.asTexture(),
+            .src = full,
+            .dst = graphics.rect(fit.ox, fit.oy, graphics.width * fit.scale, graphics.height * fit.scale),
+            .tint = graphics.white,
+            .blend = .replace,
+            .filter = .linear,
+        } }};
+        const layers = [_]gpu.Layer{.{ .world = &canvas }};
+        _ = try self.drawer.present(win, .{ .layers = &layers });
+    }
+
+    /// Writes the last rendered frame. Offscreen only.
+    pub fn shot(self: *Renderer, path: [:0]const u8) !void {
+        const live = &(self.live orelse return error.NoGpu);
+        try live.target.writePng(self.a, path);
+    }
+};
+
+/// The letterbox of the canvas in a window of this many pixels.
+pub const Fit = struct {
+    scale: f32,
+    ox: f32,
+    oy: f32,
+
+    pub fn of(size: [2]f32) Fit {
+        const scale = @min(size[0] / graphics.width, size[1] / graphics.height);
+        return .{ .scale = scale, .ox = (size[0] - graphics.width * scale) / 2, .oy = (size[1] - graphics.height * scale) / 2 };
+    }
+
+    pub fn canvas(self: Fit, x: f32, y: f32) [2]f32 {
+        return .{ (x - self.ox) / self.scale, (y - self.oy) / self.scale };
+    }
+};
+
+fn isSoftware(name: []const u8) bool {
+    for ([_][]const u8{ "llvmpipe", "lavapipe", "SwiftShader", "Software" }) |needle| {
+        if (std.ascii.findIgnoreCase(name, needle) != null) return true;
+    }
+    return false;
+}
+
+fn pngSize(bytes: []const u8) !struct { u32, u32 } {
+    const signature = "\x89PNG\r\n\x1a\n";
+    if (bytes.len < 24 or !std.mem.eql(u8, bytes[0..8], signature) or !std.mem.eql(u8, bytes[12..16], "IHDR")) return error.NotPng;
+    return .{ std.mem.readInt(u32, bytes[16..20], .big), std.mem.readInt(u32, bytes[20..24], .big) };
+}
+
+test "the letterbox maps window points back to the canvas" {
+    const fit = Fit.of(.{ 1200, 1920 });
+    try std.testing.expectEqual(@as(f32, 2), fit.scale);
+    const p = fit.canvas(600, 960);
+    try std.testing.expectEqual(@as(f32, 300), p[0]);
+    try std.testing.expectEqual(@as(f32, 480), p[1]);
+    const wide = Fit.of(.{ 1600, 960 });
+    try std.testing.expectEqual(@as(f32, 500), wide.ox);
+}
+
+test "png size comes from the header" {
+    const bytes = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x02\x58\x00\x00\x03\xc0";
+    const size = try pngSize(bytes);
+    try std.testing.expectEqual(@as(u32, 600), size[0]);
+    try std.testing.expectEqual(@as(u32, 960), size[1]);
+}
+
+test "software adapters are recognised by name" {
+    try std.testing.expect(isSoftware("llvmpipe (LLVM 19.1.7, 256 bits)"));
+    try std.testing.expect(!isSoftware("NVIDIA GeForce RTX 3060"));
+}
