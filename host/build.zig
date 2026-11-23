@@ -528,8 +528,9 @@ pub fn build(b: *std.Build) void {
     }
     const debug_gabkit = b.dependency("gabkit", .{ .target = target, .optimize = .debug });
     // Asset hot reload: the example keeps a texture, a sprite sheet, a clip, music, a config value and a loc string
-    // current from one baked pack (tests/hot_reload.zig edits the sources and pushes packs).
-    if (asset_hot_reload orelse true) {
+    // current from one baked pack (tests/hot_reload.zig edits the sources and pushes packs). It also uses UI hot reload
+    // and pushes over agent control, so it builds only when all three are on.
+    if ((asset_hot_reload orelse true) and (ui_hot_reload orelse true) and (agent_control orelse true)) {
         const hot_exe = executable(b, debug, "host-hot-reload-example", "example/hot_reload.zig");
         hot_exe.root_module.addImport("gk_anim", debug_gabkit.module("gk_anim"));
         hot_exe.root_module.addImport("gk_loc", debug_gabkit.module("gk_loc"));
