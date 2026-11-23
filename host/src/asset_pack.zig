@@ -55,31 +55,44 @@ pub const Pack = struct {
 
     /// Uploads a texture asset: PNG, JPEG or ASTC bytes go to `Drawer.loadImage` / `loadImageArray` with the mip
     /// request from the asset's import settings.
-    pub fn loadTexture(pack: Pack, drawer: *drawer_mod.Drawer, id: Id) Error!Texture {
-        const parsed = try gk_assets.texture.parse(try pack.payload(id, .texture));
-        const options: drawer_mod.TextureOptions = .{ .mips = parsed.header.mips };
-        const texture = switch (parsed.header.format) {
-            .png, .jpeg => try drawer.loadImage(parsed.image, options),
-            .astc => try drawer.loadImageArray(&.{parsed.image}, options),
-        };
-        return .{
-            .texture = texture,
-            .filter = if (parsed.header.nearest) .point else .linear,
-            .premultiplied = parsed.header.premultiplied,
-            .width = parsed.header.width,
-            .height = parsed.header.height,
-        };
+    pub fn loadTexture(pack: Pack, drawer: *drawer_mod.Drawer, id: Id) !Texture {
+        return loadTextureFrom(pack.view, drawer, id, false);
     }
 
     /// Fills `out` with the image pages of sprite set `set` (PNG, or ASTC pages when `astc`) and returns the used
     /// prefix, ready for `Drawer.loadSpriteSheet`. Fails when the set has more pages than `out` holds.
     pub fn spritePages(pack: Pack, set: Id, astc: bool, out: [][]const u8) error{ NotFound, TooManyPages }![][]const u8 {
-        var n: usize = 0;
-        while (pack.view.findKind(gk_assets.pageId(set, @intCast(n), astc), .sprite_page)) |page| : (n += 1) {
-            if (n == out.len) return error.TooManyPages;
-            out[n] = page.payload;
-        }
-        if (n == 0) return error.NotFound;
-        return out[0..n];
+        return spritePagesFrom(pack.view, set, astc, out);
     }
 };
+
+/// `loadTexture` from a parsed pack view. With `reloadable` the texture is a token `Drawer.adoptReload` can later
+/// replace (docs/assets.md "Hot reload (A3)").
+pub fn loadTextureFrom(view: gk_assets.Pack, drawer: *drawer_mod.Drawer, id: Id, reloadable: bool) !Texture {
+    const asset = view.find(id) orelse return error.NotFound;
+    if (asset.kind != .texture) return error.WrongKind;
+    const parsed = try gk_assets.texture.parse(asset.payload);
+    const options: drawer_mod.TextureOptions = .{ .mips = parsed.header.mips, .reloadable = reloadable };
+    const texture = switch (parsed.header.format) {
+        .png, .jpeg => try drawer.loadImage(parsed.image, options),
+        .astc => try drawer.loadImageArray(&.{parsed.image}, options),
+    };
+    return .{
+        .texture = texture,
+        .filter = if (parsed.header.nearest) .point else .linear,
+        .premultiplied = parsed.header.premultiplied,
+        .width = parsed.header.width,
+        .height = parsed.header.height,
+    };
+}
+
+/// `Pack.spritePages` over a parsed pack view.
+pub fn spritePagesFrom(view: gk_assets.Pack, set: Id, astc: bool, out: [][]const u8) error{ NotFound, TooManyPages }![][]const u8 {
+    var n: usize = 0;
+    while (view.findKind(gk_assets.pageId(set, @intCast(n), astc), .sprite_page)) |page| : (n += 1) {
+        if (n == out.len) return error.TooManyPages;
+        out[n] = page.payload;
+    }
+    if (n == 0) return error.NotFound;
+    return out[0..n];
+}

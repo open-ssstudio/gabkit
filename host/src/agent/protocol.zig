@@ -37,6 +37,8 @@ pub const Cmd = enum {
     cancel,
     quit,
     profile,
+    /// Uploads a file in pieces (a changed asset pack for hot reload); needs an asset reloader in the game.
+    push,
 };
 
 /// The part every request has. Parsed first so even a request whose arguments are wrong gets a reply with its `id`.
@@ -79,6 +81,12 @@ pub const Request = struct {
     speed: ?f32 = null,
     /// `expect` of a performance budget.
     budget: ?script.Budget = null,
+    /// `push`: the whole file's size (begin), where this chunk starts (chunk), the chunk as base64 (chunk) and the
+    /// xxHash3-64 of the whole file as 16 hex digits (end; optional).
+    size: ?u64 = null,
+    offset: ?u64 = null,
+    data: ?[]const u8 = null,
+    hash: ?[]const u8 = null,
 };
 
 const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_if_needed };

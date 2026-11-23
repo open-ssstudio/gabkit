@@ -21,6 +21,9 @@ else
 pub const particles = @import("src/particles.zig");
 /// Hot reload of `.ui.zon` sources while a game runs (docs/host.md "UI hot reload"); needs `-Dui-hot-reload`, on for Debug.
 pub const ui_reload = @import("src/ui_reload.zig");
+/// Hot reload of baked assets while a game runs (textures, sprite sheets, audio, config, loc) from a source watcher or a
+/// `gk-ctl push` (docs/assets.md "Hot reload (A3)"); needs `-Dasset-hot-reload`, on for Debug.
+pub const asset_reload = @import("src/asset_reload.zig");
 pub const image = @import("src/gpu/image.zig");
 pub const gpu = @import("src/gpu/drawer.zig");
 /// Frame profiler: CPU scopes, counters, GPU time approximation and an overlay; docs/host.md "Frame profiler".
@@ -47,6 +50,7 @@ test {
     _ = @import("src/agent/control.zig");
     _ = share;
     _ = ui_reload;
+    _ = asset_reload;
     _ = gpu;
     _ = profiler;
     _ = image;

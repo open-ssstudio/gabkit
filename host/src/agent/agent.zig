@@ -57,6 +57,18 @@ pub const Agent = struct {
     pub const Live = enum { running, done, done_next_frame, failed };
 
     pub const ScreenEntry = struct { name: ?[]const u8, screen: *ui.Screen };
+    /// Receives a file uploaded with the live `push` command, for hot reload (`host.asset_reload`). One upload at a time.
+    pub const PushSink = struct {
+        userdata: ?*anyopaque,
+        /// A new upload named `name` of `size` bytes; replaces one in progress.
+        begin: *const fn (userdata: ?*anyopaque, name: []const u8, size: u64) anyerror!void,
+        /// The next bytes of the upload, `offset` bytes from its start (always in order).
+        chunk: *const fn (userdata: ?*anyopaque, offset: u64, bytes: []const u8) anyerror!void,
+        /// The upload is complete (`hash` is its xxHash3-64 when the client sent one); writes one JSON value, the result.
+        end: *const fn (userdata: ?*anyopaque, hash: ?u64, w: *std.Io.Writer) anyerror!void,
+        /// The upload is abandoned (the client said so or disconnected).
+        abort: *const fn (userdata: ?*anyopaque) void,
+    };
     pub const Command = struct { name: []const u8, userdata: ?*anyopaque, run: CommandFn };
     pub const Query = struct { name: []const u8, userdata: ?*anyopaque, run: QueryFn };
     const Press = struct { from: Vec2, to: Vec2, frames: u32, moves: bool };
@@ -65,6 +77,7 @@ pub const Agent = struct {
 
     /// Allocates the script, the recording, live control's buffers and nothing else; replaced in tests to prove the frame path allocates nothing.
     gpa: std.mem.Allocator = std.heap.c_allocator,
+    push_sink: ?PushSink = null,
     /// Per-frame work is needed: a script, a recording, a fixed step or live control.
     on: bool = false,
     /// The game's name, for live control's discovery file and `hello`.
@@ -261,6 +274,11 @@ pub const Agent = struct {
         if (a.query_count == max_queries) return error.TooManyCommands;
         a.queries[a.query_count] = .{ .name = name, .userdata = userdata, .run = callback };
         a.query_count += 1;
+    }
+
+    /// Installs the receiver of live `push` uploads (null removes it). Called by `host.asset_reload`.
+    pub fn setPushSink(a: *Agent, sink: ?PushSink) void {
+        a.push_sink = sink;
     }
 
     pub fn exitCode(a: *const Agent) u8 {

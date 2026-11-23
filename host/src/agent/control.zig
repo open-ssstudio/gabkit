@@ -69,6 +69,8 @@ pub const Control = struct {
     out: []u8,
     big: []u8 = &.{},
 
+    /// The sink of an upload begun on this connection and not yet ended.
+    pushing: ?Agent.PushSink = null,
     in_len: usize = 0,
     discarding: bool = false,
     authed: bool = false,
@@ -288,6 +290,9 @@ pub const Control = struct {
 
     fn dropClient(c: *Control) void {
         if (c.client == net.invalid) return;
+        // An upload that was cut off must not keep its buffer.
+        if (c.pushing) |sink| sink.abort(sink.userdata);
+        c.pushing = null;
         net.close(c.client);
         c.client = net.invalid;
         c.eof = false;
@@ -550,6 +555,7 @@ pub const Control = struct {
             .profile => c.profile(r),
             .commands => c.commands(a),
             .get => c.get(a, r),
+            .push => c.push(a, r),
             .record => c.record(a, r),
             .run => c.runScript(a, r),
             // Nothing is running when a request is read.
@@ -599,6 +605,51 @@ pub const Control = struct {
         q.run(q.userdata, &r.w) catch |failure| return c.fail("query \"{s}\" failed: {s}", .{ name, @errorName(failure) });
         if (r.w.end == before) return c.fail("query \"{s}\" wrote no value", .{name});
         r.end();
+    }
+
+    /// The most raw bytes one `push` chunk may carry (its base64 form fits a request line).
+    pub const max_push_chunk = 32 * 1024;
+    /// The largest file one `push` may announce.
+    pub const max_push_bytes: u64 = 256 * 1024 * 1024;
+
+    fn push(c: *Control, a: *Agent, req: *const protocol.Request) void {
+        const sink = a.push_sink orelse return c.fail("this game does not accept pushed assets (it installs no asset reloader, or hot reload is compiled out)", .{});
+        const action = req.action orelse return c.fail("push needs an action: begin, chunk, end or abort", .{});
+        if (std.mem.eql(u8, action, "begin")) {
+            const name = req.name orelse return c.fail("push begin needs a name", .{});
+            const size = req.size orelse return c.fail("push begin needs a size", .{});
+            if (size == 0 or size > max_push_bytes) return c.fail("push size must be between 1 and {d} bytes", .{max_push_bytes});
+            sink.begin(sink.userdata, name, size) catch |failure| return c.fail("push begin failed: {s}", .{@errorName(failure)});
+            c.pushing = sink;
+            var r = c.reply(true);
+            r.raw(",\"received\":0");
+            r.end();
+        } else if (std.mem.eql(u8, action, "chunk")) {
+            const offset = req.offset orelse return c.fail("push chunk needs an offset", .{});
+            const text = req.data orelse return c.fail("push chunk needs data (base64)", .{});
+            const decoder = std.base64.standard.Decoder;
+            const len = decoder.calcSizeForSlice(text) catch return c.fail("push chunk data is not base64", .{});
+            if (len > max_push_chunk) return c.fail("a push chunk carries at most {d} bytes", .{max_push_chunk});
+            const bytes = c.fba.allocator().alloc(u8, len) catch return c.fail("push chunk too large for the request scratch", .{});
+            decoder.decode(bytes, text) catch return c.fail("push chunk data is not base64", .{});
+            sink.chunk(sink.userdata, offset, bytes) catch |failure| return c.fail("push chunk failed: {s}", .{@errorName(failure)});
+            var r = c.reply(true);
+            r.print(",\"received\":{d}", .{offset + bytes.len});
+            r.end();
+        } else if (std.mem.eql(u8, action, "end")) {
+            const hash: ?u64 = if (req.hash) |h| std.fmt.parseInt(u64, h, 16) catch return c.fail("push hash is 16 hex digits", .{}) else null;
+            var r = c.reply(true);
+            r.raw(",\"push\":");
+            const before = r.w.end;
+            c.pushing = null;
+            sink.end(sink.userdata, hash, &r.w) catch |failure| return c.fail("push end failed: {s}", .{@errorName(failure)});
+            if (r.w.end == before) return c.fail("push end wrote no result", .{});
+            r.end();
+        } else if (std.mem.eql(u8, action, "abort")) {
+            sink.abort(sink.userdata);
+            c.pushing = null;
+            c.ok();
+        } else c.fail("push action must be begin, chunk, end or abort", .{});
     }
 
     fn logs(c: *Control, req: *const protocol.Request) void {

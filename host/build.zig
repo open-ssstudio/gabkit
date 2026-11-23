@@ -9,6 +9,7 @@ pub fn build(b: *std.Build) void {
     const effekseer = b.option(bool, "effekseer", "Build the parked Effekseer runtime and expose host.efk (see docs/host.md)") orelse false;
     const agent_control = b.option(bool, "agent-control", "Compile live agent control (--gk-listen, gk-ctl); default on for debug builds only, off for safe, fast and small (see docs/host.md)");
     const check_revision = b.option(bool, "check-revision", "Make the drawer verify that a UI or sprite layer's revision advanced whenever its contents changed (fingerprints every layer each frame); default on for debug builds only, off for safe, fast and small. The combat bench's check enables it");
+    const asset_hot_reload = b.option(bool, "asset-hot-reload", "Compile host.asset_reload, the asset watcher and live `push` (docs/assets.md \"Hot reload (A3)\"); default on for debug builds only");
     const ui_hot_reload = b.option(bool, "ui-hot-reload", "Compile host.ui_reload, the .ui.zon hot reload helper; default on for debug builds only (see docs/host.md)");
     const test_step = b.step("test", "Test host timing, batching, uploads and shader artifacts");
     const shaders = b.step("shaders", "Regenerate the committed SPIR-V and MSL");
@@ -28,11 +29,11 @@ pub fn build(b: *std.Build) void {
         shaders.dependOn(&b.addFail("Run zig build shaders -Dregenerate-shaders=true to enable shader dependencies").step);
     }
     const profiler = b.option(bool, "profiler", "Compile the frame profiler (CPU scopes, per-frame counters, overlay, gk-ctl profile, profile expects); default on for debug builds only. Off, every profiler call is a no-op with no storage");
-    const native = addHost(b, target, optimize, effekseer, agent_control, ui_hot_reload, check_revision, profiler) orelse return;
+    const native = addHost(b, target, optimize, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler) orelse return;
     b.modules.put(b.allocator, "gk_host", native.host) catch @panic("out of memory");
     if (!b.isRoot()) return;
 
-    const debug = addHost(b, target, .debug, effekseer, agent_control, ui_hot_reload, check_revision, profiler) orelse return;
+    const debug = addHost(b, target, .debug, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler) orelse return;
     const tests = b.addTest(.{ .root_module = debug.host });
     test_step.dependOn(&b.addRunArtifact(tests).step);
 
@@ -221,10 +222,12 @@ pub fn build(b: *std.Build) void {
         }
     }
 
+    // The host test also analyzes src/audio.zig (asset_reload names its types), which brings its tests along.
+    const fixtures = b.createModule(.{ .root_source_file = b.path("tests/data/audio/fixtures.zig") });
+    debug.host.addImport("audio_fixtures", fixtures);
     const audio_tests = b.allocator.create(std.Build.Module) catch @panic("out of memory");
     audio_tests.init(b, .{ .existing = debug.host });
     audio_tests.root_source_file = b.path("src/audio.zig");
-    audio_tests.addAnonymousImport("audio_fixtures", .{ .root_source_file = b.path("tests/data/audio/fixtures.zig") });
     const audio_run = b.addRunArtifact(b.addTest(.{ .root_module = audio_tests }));
     test_step.dependOn(&audio_run.step);
     b.step("test-audio", "Run the audio mixer tests (mixer, Ogg decoding, streams)").dependOn(&audio_run.step);
@@ -236,7 +239,6 @@ pub fn build(b: *std.Build) void {
     b.step("test-audio-tsan", "Run the threaded audio test with ThreadSanitizer").dependOn(&b.addRunArtifact(tsan_tests).step);
 
     // Streamed music: `--check` runs headless on SDL's dummy driver and asserts the streams advanced and crossfaded.
-    const fixtures = b.createModule(.{ .root_source_file = b.path("tests/data/audio/fixtures.zig") });
     const audio_demo = executable(b, native, "audio-demo", "tools/audio-demo.zig");
     audio_demo.root_module.addImport("audio_fixtures", fixtures);
     b.installArtifact(audio_demo);
@@ -574,7 +576,7 @@ pub fn build(b: *std.Build) void {
         consumer.dependOn(&b.addInstallFile(mobile_consumer.path(b, "lib/libmain.so"), b.fmt("cross/{s}/libmain.so", .{abi})).step);
 
         const android = androidTarget(b, arch);
-        const audio_host = addHost(b, android, cross_optimize, effekseer, agent_control, ui_hot_reload, check_revision, profiler) orelse return;
+        const audio_host = addHost(b, android, cross_optimize, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler) orelse return;
         const audio_fixture = b.createModule(.{
             .root_source_file = b.path("tests/audio_android.zig"),
             .target = android,
@@ -585,7 +587,7 @@ pub fn build(b: *std.Build) void {
     cross.dependOn(consumer);
     if (b.graph.environ_map.get("IOS_SDKROOT")) |_| {
         const ios_target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .ios });
-        const ios = addHost(b, ios_target, cross_optimize, effekseer, agent_control, ui_hot_reload, check_revision, profiler) orelse return;
+        const ios = addHost(b, ios_target, cross_optimize, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler) orelse return;
         const ios_lib = b.addLibrary(.{
             .name = "main",
             .linkage = .static,
@@ -777,7 +779,7 @@ fn patchStbRepeated(a: std.mem.Allocator, header: []const u8, count: usize, old:
     return std.mem.replaceOwned(u8, a, header, old, new) catch @panic("out of memory");
 }
 
-fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, effekseer: bool, agent_control: ?bool, ui_hot_reload: ?bool, check_revision: ?bool, profiler: ?bool) ?Modules {
+fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, effekseer: bool, agent_control: ?bool, ui_hot_reload: ?bool, asset_hot_reload: ?bool, check_revision: ?bool, profiler: ?bool) ?Modules {
     const stb = b.lazyDependency("stb", .{}) orelse return null;
     const android = target.result.abi.isAndroid();
     const ios = target.result.os.tag == .ios;
@@ -842,6 +844,7 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const options = b.addOptions();
     options.addOption(bool, "effekseer", effekseer);
     options.addOption(bool, "ui_hot_reload", ui_hot_reload orelse (optimize == .debug));
+    options.addOption(bool, "asset_hot_reload", asset_hot_reload orelse (optimize == .debug));
     options.addOption(bool, "check_revision", check_revision orelse (optimize == .debug));
     options.addOption(bool, "profiler", profiler orelse (optimize == .debug));
     const live_control = agent_control orelse (optimize == .debug);
