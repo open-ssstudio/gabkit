@@ -38,6 +38,3 @@ the code that then asserts on it), the segment and bit-reader state (`next_segme
 only run after the guarding condition), the lookup-table indexes (`z < c->sorted_entries`), the block-size alignment
 (`n & 3`, a power of two that setup validates), and the temp-arena balance (`temp_offset`, restored on every exit of the
 functions that take from it). 300,000 damaged-file runs with seeks (see `docs/host.md`, Audio) trip none of them.
-
-Zig's build step cache does not track files a C source includes, so after editing `stb_vorbis.c` touch `src/audio/vorbis.c`
-(or change a character in it) to make the build recompile it; a stale cache otherwise keeps the old decoder.

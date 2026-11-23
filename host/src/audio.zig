@@ -370,6 +370,9 @@ const Stream = struct {
     }
 
     fn begin(self: *Stream, frames: u32, curve: FadeCurve) void {
+        // Take the latest volume request while the stream is still `ready`, so a volume set just before the start
+        // is the level of the first frame, not a ramp from the open's volume.
+        self.syncVolume();
         self.mode = .playing;
         self.state.store(.playing, .monotonic);
         self.fade = .{};
@@ -2020,6 +2023,23 @@ test "stream volume, bus and master gains scale the output" {
     for (next, reference[2000..][0..next.len], 0..) |frame, expected, i| {
         const volume = 0.5 + 0.5 * @min(@as(f32, @floatFromInt(i)) / fade_frames, 1);
         try std.testing.expectApproxEqAbs(expected[0] * volume * 0.25, frame[0], 1e-6);
+    }
+}
+
+test "a volume set just before the start is the level of the first frame" {
+    const allocator = std.testing.allocator;
+    const reference = try decodeAll(allocator, fixtures.mono48);
+    defer allocator.free(reference);
+    var core = try testCore(1);
+    defer core.deinit(allocator);
+    const id = try core.openStream(allocator, fixtures.mono48, .{});
+    // As when the game opens, sets the volume and starts within one frame, before the callback runs.
+    core.streams[(try core.streamRef(id)).slot].volume_request.store(@bitCast(@as(f32, 0.2)), .monotonic);
+    startStream(&core, id);
+    var output: [fade_frames * 2]Frame = undefined;
+    mixAll(&core, &output);
+    for (output, reference[0..output.len]) |frame, expected| {
+        try std.testing.expectApproxEqAbs(expected[0] * 0.2, frame[0], 1e-6);
     }
 }
 
