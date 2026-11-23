@@ -631,3 +631,8 @@ test "fake store: redelivered callbacks do not double grant" {
     const again = try expectEvent(&c, .granted);
     try testing.expect(again.already_granted);
 }
+
+test "default footprint" {
+    try testing.expect(@sizeOf(Coord) < 96 * 1024);
+    std.debug.print("\nSIZE store {d}\n", .{@sizeOf(Coord)});
+}

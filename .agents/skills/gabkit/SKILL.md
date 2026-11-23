@@ -60,6 +60,12 @@ vendor or fork GabKit code into a game.
     pick with `drawer.supportsAstc(Set.astc_block)` and fall back to PNG. ASTC only (no ETC2).
 - **Localization:** bake Lokate's GabKit output with `gabkit.addLocCatalog` (`gk_loc` catalog, typed key enums, `Catalog.text/format`,
   `--pseudo`; `{n:SPEC}` number specifiers with per-locale symbols); connect to UI through `gk_ui.LocBridge(...)` (`attach` screens, `switchTo` another catalog). Rules emit string ids, never text. See `docs/loc.md`.
+- **Purchases:** `gabkit.store.Coordinator` is the IAP order coordinator (no I/O): feed it store results and server
+  verdicts, drain host commands, validation requests and events; the client never grants an entitlement. Persist
+  `save()` blobs when `takeDirty()`. `store.fake.Driver` runs a fake store and server in dev builds. See `docs/store.md`.
+- **Accounts:** `gabkit.auth.Session` is the auth protocol core (no I/O): request descriptors out, responses in,
+  single-flight refresh, PKCE browser flow, guest and platform-identity sign-in; credentials go to the platform keystore
+  as opaque bytes, PKCE entropy comes from the host CSPRNG (never `Rng`). See `docs/auth.md`.
 - A Zig game calls GabKit directly; the C ABI is only for hosts in other languages.
 - **Layering:** the game's rules modules import only GabKit and std, never SDL or a platform SDK, so `zig build test`
   runs them headless.

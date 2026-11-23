@@ -221,6 +221,8 @@ src/
   ui_policy/            input, button timing, layout and safe-area math, tweens, navigation, resources
   anim/                 baked sprite sets, frame players, pivoted quads, stable Y sorting
   particles/            .zon particle effects, CPU simulation, draw instances (see particles.md)
+  store/                in-app purchase order coordinator: no I/O, fake store and server (see store.md)
+  auth/                 account auth protocol core: session machine, PKCE, no I/O (see auth.md)
   abi/                  exported C functions (the only place `export fn` appears)
 tools/
   bake/                 config baker CLI (JSON/CSV → blob, constants)

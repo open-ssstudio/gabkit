@@ -16,7 +16,6 @@ Source: GabCore (`Hexpion/GabCore`) at `d1935e7e` on `feat/hex-collections`, rea
   - **Optional**: presentation policy, useful only if several hosts must behave the same.
   - **Host**: belongs to each host, not GabKit.
   - **Drop**: not needed in Zig.
-  - **Gated**: blocked on GabCore's pending security review.
 - **Effort** is a rough size for a careful port with tests:
   - **S**: under a day.
   - **M**: a few days.
@@ -73,8 +72,8 @@ Source: GabCore (`Hexpion/GabCore`) at `d1935e7e` on `feat/hex-collections`, rea
 | D6 | ResourceManager | 2.0k | Optional (cache core) | S–M | | |
 | D7 | GParticle | 1.9k | Port lease pool only; particles are new ([particles.md](particles.md)) | M | | |
 | D8 | [Frame-by-frame sprites](anim.md) | – | Built in GabKit | – |  |  |
-| E1 | Server / CAS auth | 6.5k | Gated | L | | |
-| E2 | IAP (Purchasing) | 1.1k | Gated | M | | |
+| E1 | [Server / CAS auth](auth.md) | 6.5k | Built in GabKit (new design) | L | | ● |
+| E2 | [IAP (Purchasing)](store.md) | 1.1k | Built in GabKit (new design) | M | | ● |
 | E3 | Ads | 0.5k | Host | – | | |
 | – | GAudio, Core/UI, AddressableExtensions, Core/FSM, Core/Physic, CrystalFramework, Core/Editor, Core/TypeBinder, Doozy, Plugins | ~8k | Host / Drop | – | | |
 
@@ -586,10 +585,11 @@ have golden traces from GabCore's Wave 5 extraction.
 
 ---
 
-## E. Services (gated)
+## E. Services
 
 GabCore's Wave 5 audit froze 36 files in `Core/Server`, `Core/IAP` and `Core/ADs/AppLovin` for a separate human
-security review (`docs/portability/human-security-review.md`). Open findings include:
+security review (`docs/portability/human-security-review.md`). The owner lifted the gate on 2026-11-23 and E1 and E2 are
+built as new designs, not ports of the frozen code. Findings from the review:
 
 - **F1 CRIT:** Best HTTP does not validate TLS certificates.
 - **F3:** logout never revokes the 365-day token.
@@ -597,29 +597,37 @@ security review (`docs/portability/human-security-review.md`). Open findings inc
 - **F5:** Apple linking sends no nonce.
 - **F6:** receipts are logged, and the first account to submit a receipt claims it.
 
-Don't port these before that review lands, and port its fixes rather than the frozen code.
+The frozen code is never ported; each finding is designed out or stated as a requirement in [auth.md](auth.md) and [store.md](store.md).
 
-### E1. Server / CAS auth — Gated (L)
+### E1. Server / CAS auth — Built in GabKit (`gk_auth`, new design) (L)
 
-- **Source:** `Core/Server` (6,532: about 1.5k auth core, 2.8k AccountCenter UI, 2.2k transport).
-- **GabKit shape (after review):** a protocol core that does no I/O itself:
-  - GabKit builds request descriptors (route, headers, body) and interprets responses (`CasErr` mapping, session
-    changes, PKCE/state checks);
-  - the host, or GabKit's own `std.Io` HTTP client, performs the call;
-  - the credential store stays in the platform (Keychain, Keystore).
+- **Source:** `Core/Server` (6,532: about 1.5k auth core, 2.8k AccountCenter UI, 2.2k transport). Not a port: the frozen
+  code is not carried over, the review findings are designed out.
+- **Built:** `src/auth/`, a protocol core that does no I/O: request descriptors (route, headers, body) and response
+  interpretation for guest create, sign-in (guest secret, Play Games server auth code, Game Center identity), rotating
+  refresh, link with a server nonce, sign-out with server revoke, account deletion; OAuth authorization code with PKCE S256
+  and constant-time `state` check; a session state machine (signed out, signing in, signed in, refreshing, expired) with
+  expiry from server lifetimes and the caller's clock and single-flight refresh; `CasErr` codes mapped to a small `AuthError`
+  set. The credential store stays in the platform (opaque bytes through `store_credential`/`load_credential` commands);
+  secrets are `Secret(N)` values that print redacted and are zeroed. CSPRNG bytes come from the host, never `Rng`. The host,
+  or any HTTP client, performs the calls; GabKit adds no TLS stack. Guide: [`docs/auth.md`](auth.md) (wire contract, what
+  the server must verify, threat notes).
+- **Findings addressed:** F1 (TLS validation is the network layer's, stated as a requirement), F3 (sign-out revokes the
+  refresh token on the server; tokens rotate with reuse detection), F5 (link challenge nonce), F6 does not apply.
+- **Not built:** password and email flows, unlink, the AccountCenter UI (the game's), HTTP.
 
-  Using `std.http` with certificate validation would close F1 for native clients, but it adds a TLS stack to
-  review. The AccountCenter UI stays in the host.
+### E2. IAP (Purchasing) — Built in GabKit (`gk_store`, new design) (M)
 
-### E2. IAP (Purchasing) — Gated (M)
-
-- **Source:** `Core/IAP` (1,132).
-- **GabKit shape (after review):** the order coordinator as a state machine that does no I/O itself:
-  - order: pending → server validation → confirm → report;
-  - deferred orders are tracked by transaction id;
-  - invariant: the client never grants an entitlement itself.
-
-  Each host binds Play Billing or StoreKit and feeds store events in.
+- **Source:** `Core/IAP` (1,132, a Unity Purchasing wrapper). Not a port.
+- **Built:** `src/store/`, the order coordinator as a state machine that does no I/O: store events and server verdicts in,
+  host commands (launch purchase, finish, query unfinished, restore), validation request descriptors and game events out.
+  Invariant: the client never grants an entitlement; every order goes store result, server validation, finish, report.
+  Orders are keyed by transaction id, deferred orders are tracked, restarts and duplicate callbacks are idempotent,
+  retries use bounded backoff on the caller's clock, and a persisted pending-order table ([`docs/formats/store-orders.md`](formats/store-orders.md))
+  recovers an app kill mid-order. Wire contract for Google Play and StoreKit 2 with test vectors, a fake store and fake
+  server for dev builds. Guide: [`docs/store.md`](store.md) (what the server must verify, threat notes).
+- **Findings addressed:** F6 (receipts are not logged, accounts are bound by the receipt's account token, not first come).
+- **Not built:** the server-side verification, the Play Billing and StoreKit bindings (host), price and title queries.
 
 ### E3. Ads — Host
 
@@ -679,7 +687,7 @@ test (wave 1) still passing.
 3. **Flow and persistence.** B6, B9, C8 (envelope, versions, declarative migrations, `std.Io` store), B7
    (columnar, recording, governor). B5 if a roguelike mode needs it.
 4. **Optional.** D1–D6 presentation policy, C4 LiveApply, C5 workbench, compat converters.
-5. **Gated.** E1 and E2, after the security review.
+5. **Services.** E1 and E2, built as new designs on 2026-11-23 after the owner lifted the security-review gate ([auth.md](auth.md), [store.md](store.md)).
 
 ## Decisions (2026-11-18)
 
@@ -689,7 +697,7 @@ test (wave 1) still passing.
    .NET's Knuth subtractive generator is not ported, so snkrx replays do not carry over.
 3. **Saves:** JSON envelope. Migrations run as declarative operations (rename, move, remove, default) and custom
    steps over `std.json.Value` trees, then the result is parsed into the current typed struct.
-4. **Scope:** everything except the gated services (E1, E2) is built in one pass, including section D and the
+4. **Scope:** everything except the services (E1, E2, built later as new designs) is built in one pass, including section D and the
    Gum runtime (`gum/`, [gum-runtime.md](gum-runtime.md)).
 5. **Zig pin:** 0.17.1 for the whole repo. Moving the pin is a deliberate change that re-runs every test.
 6. **Android minimum:** API 29 (Android 10, about 94.6% of active devices in August 2026). The library's threaded

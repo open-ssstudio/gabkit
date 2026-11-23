@@ -524,7 +524,7 @@ pub fn Coordinator(comptime opts: types.Options) type {
                 const c = coarseOf(o.state, o.was_deferred);
                 if (c == 0) continue;
                 out[n] = c;
-                out[n + 1] = @intFromEnum(o.origin);
+                out[n + 1] = @backingInt(o.origin);
                 out[n + 2] = @intCast(o.product.len);
                 out[n + 3] = @intCast(o.txn.len);
                 n += 4;
@@ -560,12 +560,12 @@ pub fn Coordinator(comptime opts: types.Options) type {
                 const product = body[pos..][0..plen];
                 const txn = body[pos + plen ..][0..tlen];
                 pos += plen + tlen;
-                if ((coarse != 1 and coarse != 2) or origin_raw > @intFromEnum(types.Origin.store_update) or
+                if ((coarse != 1 and coarse != 2) or origin_raw > @backingInt(types.Origin.store_update) or
                     plen > types.max_product_id or tlen > types.max_transaction_id or plen == 0) return error.Corrupt;
                 const kind = self.kindOf(product) orelse continue;
                 if (tlen != 0 and self.findTxn(txn) != null) continue;
                 const o = self.allocOrder() orelse return error.OrderTableFull;
-                o.* = .{ .kind = kind, .origin = @enumFromInt(origin_raw), .was_deferred = coarse == 1 };
+                o.* = .{ .kind = kind, .origin = @fromBackingInt(@intCast(origin_raw)), .was_deferred = coarse == 1 };
                 o.product.set(product) catch unreachable;
                 o.txn.set(txn) catch unreachable;
                 o.state = .recovered;
