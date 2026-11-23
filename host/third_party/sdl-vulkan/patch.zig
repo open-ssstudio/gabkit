@@ -182,12 +182,18 @@ const edits = [_]Edit{
         .new =
         \\// gabkit patch: the preamble (see VULKAN_INTERNAL_RemovePendingInitial). Called with submitLock held.
         \\
-        \\// Takes the whole pending list; the caller owns the returned array (free it with SDL_free).
+        \\// Takes the whole pending list; the caller owns the returned array (free it with SDL_free). An empty list stays in
+        \\// place and NULL is returned.
         \\static VulkanTexture **VULKAN_INTERNAL_TakePendingInitial(
         \\    VulkanRenderer *renderer,
         \\    Uint32 *count)
         \\{
         \\    SDL_LockMutex(renderer->disposeLock);
+        \\    if (renderer->pendingInitialCount == 0) {
+        \\        *count = 0;
+        \\        SDL_UnlockMutex(renderer->disposeLock);
+        \\        return NULL;
+        \\    }
         \\    VulkanTexture **taken = renderer->pendingInitialTextures;
         \\    *count = renderer->pendingInitialCount;
         \\    renderer->pendingInitialTextures = NULL;
@@ -197,30 +203,44 @@ const edits = [_]Edit{
         \\    return taken;
         \\}
         \\
-        \\// Puts a taken list back (the submit failed), flags set again; frees the array.
+        \\// Puts a taken list back (the submit failed), flags set again; consumes the array.
         \\static void VULKAN_INTERNAL_RestorePendingInitial(
         \\    VulkanRenderer *renderer,
         \\    VulkanTexture **textures,
         \\    Uint32 count)
         \\{
         \\    SDL_LockMutex(renderer->disposeLock);
-        \\    for (Uint32 i = 0; i < count; i += 1) {
-        \\        if (renderer->pendingInitialCount == renderer->pendingInitialCapacity) {
-        \\            Uint32 capacity = renderer->pendingInitialCapacity ? renderer->pendingInitialCapacity * 2 : 16;
-        \\            VulkanTexture **grown = (VulkanTexture **)SDL_realloc(renderer->pendingInitialTextures, capacity * sizeof(VulkanTexture *));
-        \\            if (grown == NULL) {
-        \\                SDL_LogError(SDL_LOG_CATEGORY_GPU, "%s", "Out of memory restoring pending texture transitions");
-        \\                break;
-        \\            }
+        \\    // Grow once to hold everything, so a failure cannot leave some textures restored and some not.
+        \\    Uint32 needed = renderer->pendingInitialCount + count;
+        \\    if (renderer->pendingInitialCapacity < needed) {
+        \\        VulkanTexture **grown = (VulkanTexture **)SDL_realloc(renderer->pendingInitialTextures, needed * sizeof(VulkanTexture *));
+        \\        if (grown != NULL) {
         \\            renderer->pendingInitialTextures = grown;
-        \\            renderer->pendingInitialCapacity = capacity;
+        \\            renderer->pendingInitialCapacity = needed;
+        \\        } else if (renderer->pendingInitialCount == 0) {
+        \\            // Nothing queued meanwhile: the taken array itself becomes the list again.
+        \\            SDL_free(renderer->pendingInitialTextures);
+        \\            renderer->pendingInitialTextures = textures;
+        \\            renderer->pendingInitialCapacity = count;
+        \\            textures = NULL;
+        \\        } else {
+        \\            SDL_LogError(SDL_LOG_CATEGORY_GPU, "%s", "Out of memory restoring pending texture transitions");
+        \\            SDL_UnlockMutex(renderer->disposeLock);
+        \\            SDL_free(textures);
+        \\            return;
         \\        }
-        \\        if (SDL_CompareAndSwapAtomicInt(&textures[i]->initialPending, 0, 1)) {
+        \\    }
+        \\    // textures == NULL: the taken array was adopted as the list, its entries are in place.
+        \\    VulkanTexture **source = textures != NULL ? textures : renderer->pendingInitialTextures;
+        \\    Uint32 first = textures != NULL ? renderer->pendingInitialCount : 0;
+        \\    for (Uint32 i = 0; i < count; i += 1) {
+        \\        VulkanTexture *texture = source[i];
+        \\        if (SDL_CompareAndSwapAtomicInt(&texture->initialPending, 0, 1)) {
         \\            (void)SDL_AddAtomicInt(&gkPendingInitial, 1);
         \\        }
-        \\        renderer->pendingInitialTextures[renderer->pendingInitialCount] = textures[i];
-        \\        renderer->pendingInitialCount += 1;
+        \\        renderer->pendingInitialTextures[first + i] = texture;
         \\    }
+        \\    renderer->pendingInitialCount = first + count;
         \\    SDL_UnlockMutex(renderer->disposeLock);
         \\    SDL_free(textures);
         \\}
@@ -259,6 +279,7 @@ const edits = [_]Edit{
         \\        }
         \\    }
         \\    if (!VULKAN_INTERNAL_EndCommandBuffer(renderer, preamble)) {
+        \\        // Abandoned like SDL abandons a command buffer whose End failed (it does not recover its resources either).
         \\        preamble->autoReleaseFence = false; // no fence yet
         \\        VULKAN_INTERNAL_AbandonPreamble(renderer, preamble);
         \\        return NULL;

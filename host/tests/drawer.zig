@@ -2887,16 +2887,16 @@ test "SDL Vulkan patch: a cancelled command buffer takes no pending transition w
     try std.testing.expectEqual(pending, GK_GetVulkanPendingInitialTransitions());
 }
 
-test "SDL Vulkan patch: submit order, not acquisition order, decides who initialises a texture" {
+test "SDL Vulkan patch: a buffer submitted before an earlier-acquired one keeps its upload (smoke; lavapipe cannot show the ordering)" {
     var device = try patchDevice();
     defer sdl.SDL_Quit();
     defer device.deinit();
     const pending = GK_GetVulkanPendingInitialTransitions();
     const texture = try device.image(8, 8, 1, devmod.rgba, sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER, false);
     defer sdl.SDL_ReleaseGPUTexture(device.handle, texture);
-    // A worker's upload buffer is acquired after the game's frame buffer but submitted before it (and the other way
-    // round): either way the first submit initialises the texture ahead of itself, so no later buffer's transition can
-    // discard the upload.
+    // A worker's upload buffer is acquired after the game's frame buffer but submitted before it. The first submit takes
+    // the texture's transition (checked through the pending count); that the transition then runs ahead of the upload
+    // is queue order in the same vkQueueSubmit, which lavapipe does not enforce and this test cannot observe.
     const frame = try device.command();
     const upload = try device.command();
     const trip = try RoundTrip.init(device, 47);
@@ -2908,6 +2908,21 @@ test "SDL Vulkan patch: submit order, not acquisition order, decides who initial
     defer sdl.SDL_ReleaseGPUFence(device.handle, fence);
     try std.testing.expect(device.waitFence(fence));
     try std.testing.expectEqual(pending, GK_GetVulkanPendingInitialTransitions());
+}
+
+test "SDL Vulkan patch: textures destroyed while pending leave the list empty and the next submit takes nothing" {
+    var device = try patchDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    const base = GK_GetVulkanQueueSubmits();
+    const pending = GK_GetVulkanPendingInitialTransitions();
+    for (0..4) |_| sdl.SDL_ReleaseGPUTexture(device.handle, try device.image(8, 8, 1, devmod.rgba, sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER, false));
+    try std.testing.expect(sdl.SDL_WaitForGPUIdle(device.handle));
+    try std.testing.expectEqual(pending, GK_GetVulkanPendingInitialTransitions());
+    const cmd = try device.command();
+    try std.testing.expect(device.submit(cmd));
+    try std.testing.expect(sdl.SDL_WaitForGPUIdle(device.handle));
+    try std.testing.expectEqual(base + 1, GK_GetVulkanQueueSubmits());
 }
 
 test "deferred uploads start 16-byte aligned, and a texture that cannot be created draws as a solid without failing the frame" {

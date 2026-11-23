@@ -1180,6 +1180,11 @@ pub const Drawer = struct {
         }
 
         try drawer.reserveExternal();
+        // Textures created since the last submit get their first layout transition (SDL's Vulkan patch records it in a
+        // preamble of the next submit): send that out in an empty buffer of its own, not in the first of a batch whose
+        // siblings are still recording.
+        drawer.unfenced_submit = true;
+        if (!device.submit(try device.command())) return error.GpuSubmit;
         // Acquire the entire batch before submitting any of it so pool depth cannot depend on GPU timing.
         for (commands, 0..) |*out, i| {
             out.* = try device.command();

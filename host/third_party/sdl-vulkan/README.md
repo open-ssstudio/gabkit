@@ -47,6 +47,9 @@ swapchain texture, a path we do not control) cannot add one either.
   submitted later is not ordered by the patch (the preamble runs ahead of the first submit that follows creation, which
   may be the sampler). The host creates its textures before the frame's command buffer and uploads in it, so it does not
   do this.
+- A preamble goes out with whichever buffer is submitted next. `Drawer.warm` sends an empty buffer first so it does not
+  ride with the first of a batch whose siblings are still recording; the UI editor's own upload buffer (Dear ImGui)
+  has no such lead-in. A failed preamble recording abandons its command buffer like SDL does for a failed End.
 - Vulkan only: Metal and the offscreen test path share no code with it. Android applies it to the release SDL source
   through `host/sdl_android.zig`.
 - Untested on a Mali device: the patch removes the suspected trigger and keeps the host-level rule; it does not prove the
