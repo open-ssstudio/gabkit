@@ -1,4 +1,5 @@
 const std = @import("std");
+const vulkan_patch = @import("third_party/sdl-vulkan/patch.zig");
 
 sysroot: []const u8,
 triple: []const u8,
@@ -94,6 +95,7 @@ pub fn addSdl(ndk: Android, b: *std.Build, release: *std.Build.Dependency, targe
     ndk.addLinkPaths(mod);
     mod.addCMacro("SDL_STATIC_LIB", "1");
     mod.addCSourceFiles(.{ .root = release.path("src"), .files = sources, .flags = &.{"-fno-strict-aliasing"} });
+    vulkan_patch.apply(b, mod, release);
     // SDLActivity registers the JNI stubs even when the HIDAPI backend is disabled.
     mod.addCSourceFile(.{ .file = release.path("src/hidapi/android/hid.cpp"), .flags = &.{ "-DSDL_HIDAPI_DISABLED=1", "-fno-exceptions", "-fno-rtti" } });
     for ([_][]const u8{ "android", "log", "dl", "m", "OpenSLES" }) |name| mod.linkSystemLibrary(name, .{ .use_pkg_config = .no });

@@ -4,6 +4,7 @@ const gpu = host.gpu;
 const ui = host.ui;
 const sdl = host.sdl;
 const api = ui.text_api;
+const devmod = @import("../src/gpu/device.zig");
 
 const Memory = struct {
     var calls: std.atomic.Value(usize) = .init(0);
@@ -2655,12 +2656,23 @@ test "textures requested while composing wait for the frame boundary, draw like 
     drawer.releaseTexture(ramp);
     try std.testing.expectEqual(resident_base, drawer.resident_bytes);
 
-    // The pool is bounded: a request past it fails instead of creating anything.
+    // The pool grows in blocks: far more live deferred textures than one block holds, all created at the boundary, and
+    // their entries are reused once released.
     gpu.Guard.compose_open = true;
-    var held: [gpu.lazy_capacity]gpu.Texture = undefined;
-    for (&held) |*texture| texture.* = try drawer.loadRgba(&red_pixels, 2, 2, 8);
-    try std.testing.expectError(error.TextureCapacity, drawer.loadRgba(&red_pixels, 2, 2, 8));
+    const many = 3 * 128 + 5;
+    const held = try std.testing.allocator.alloc(gpu.Texture, many);
+    defer std.testing.allocator.free(held);
+    for (held) |*texture| texture.* = try drawer.loadRgba(&red_pixels, 2, 2, 8);
+    try std.testing.expect(drawer.resolve(held[0].handle) == drawer.solid.?.handle);
+    _ = try drawer.render(lazy_target, .{ .layers = &.{} });
+    for (held) |texture| {
+        try std.testing.expect(drawer.resolve(texture.handle) != texture.handle);
+        try std.testing.expect(!drawer.textureFailed(texture));
+    }
     for (held) |texture| drawer.releaseTexture(texture);
+    for (held) |*texture| texture.* = try drawer.loadRgba(&red_pixels, 2, 2, 8);
+    for (held) |texture| drawer.releaseTexture(texture);
+    try std.testing.expectEqual(resident_base, drawer.resident_bytes);
     gpu.Guard.compose_open = false;
 
     // A GPU create inside the compose window outside the loaders is a violation: counted, and fatal in Debug.
@@ -2740,3 +2752,111 @@ test "the profiler reports a frame's draws, uploads, command buffers and texture
 }
 
 var p_red: gpu.Texture = undefined;
+
+/// Queue submits SDL's Vulkan backend has made (the gabkit patch counts them, `host/third_party/sdl-vulkan/patch.zig`).
+extern fn GK_GetVulkanQueueSubmits() c_int;
+
+test "SDL Vulkan patch: textures are created without a submit and their data survives the deferred transition" {
+    sdl.SDL_SetMainReady();
+    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen", sdl.SDL_HINT_OVERRIDE));
+    try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
+    defer sdl.SDL_Quit();
+    var device = gpu.Device.init() catch return error.SkipZigTest;
+    defer device.deinit();
+    if (device.metal) return error.SkipZigTest;
+    const sampler = sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER;
+
+    // Creating any number of textures of every kind the host makes submits nothing.
+    const base = GK_GetVulkanQueueSubmits();
+    var made: [24]*sdl.SDL_GPUTexture = undefined;
+    for (&made, 0..) |*texture, i| switch (i % 4) {
+        0 => texture.* = try device.image(8, 8, 1, devmod.rgba, sampler, false),
+        1 => texture.* = try device.image(16, 16, 3, devmod.coverage, sampler, true),
+        2 => texture.* = try device.imageWithLevels(32, 32, 1, devmod.rgba, sampler | sdl.SDL_GPU_TEXTUREUSAGE_COLOR_TARGET, false, 4),
+        else => texture.* = try device.image(4, 4, 1, sdl.SDL_GPU_TEXTUREFORMAT_D16_UNORM, sdl.SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET, false),
+    };
+    try std.testing.expectEqual(base, GK_GetVulkanQueueSubmits());
+
+    // Textures released before anything touched them leave the pending list quietly.
+    for (0..8) |_| sdl.SDL_ReleaseGPUTexture(device.handle, try device.image(8, 8, 1, devmod.rgba, sampler, false));
+    try std.testing.expectEqual(base, GK_GetVulkanQueueSubmits());
+
+    // First use through the barrier path (an upload) records the transition in that command buffer: one submit in all,
+    // and the pixels read back intact.
+    const first = made[0];
+    var pixels: [8 * 8 * 4]u8 = undefined;
+    for (&pixels, 0..) |*b, i| b.* = @truncate(i *% 7 +% 3);
+    const up = try device.transfer(sdl.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, pixels.len);
+    defer sdl.SDL_ReleaseGPUTransferBuffer(device.handle, up);
+    const down = try device.transfer(sdl.SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, pixels.len);
+    defer sdl.SDL_ReleaseGPUTransferBuffer(device.handle, down);
+    const mapped: [*]u8 = @ptrCast(sdl.SDL_MapGPUTransferBuffer(device.handle, up, false) orelse return error.TransferMap);
+    @memcpy(mapped[0..pixels.len], &pixels);
+    sdl.SDL_UnmapGPUTransferBuffer(device.handle, up);
+    const cmd = try device.command();
+    const copy = sdl.SDL_BeginGPUCopyPass(cmd) orelse return error.CopyPass;
+    const region: sdl.SDL_GPUTextureRegion = .{ .texture = first, .w = 8, .h = 8, .d = 1 };
+    sdl.SDL_UploadToGPUTexture(copy, &.{ .transfer_buffer = up, .pixels_per_row = 8, .rows_per_layer = 8 }, &region, false);
+    sdl.SDL_DownloadFromGPUTexture(copy, &region, &.{ .transfer_buffer = down, .pixels_per_row = 8, .rows_per_layer = 8 });
+    sdl.SDL_EndGPUCopyPass(copy);
+    const fence = device.submitFenced(cmd) orelse return error.GpuSubmit;
+    defer sdl.SDL_ReleaseGPUFence(device.handle, fence);
+    try std.testing.expect(device.waitFence(fence));
+    try std.testing.expectEqual(base + 1, GK_GetVulkanQueueSubmits());
+    const got: [*]const u8 = @ptrCast(sdl.SDL_MapGPUTransferBuffer(device.handle, down, false) orelse return error.TransferMap);
+    try std.testing.expectEqualSlices(u8, &pixels, got[0..pixels.len]);
+    sdl.SDL_UnmapGPUTransferBuffer(device.handle, down);
+
+    // Every other pending texture is drained into the next acquired command buffer: one more submit, not 23.
+    const drain = try device.command();
+    try std.testing.expect(device.submit(drain));
+    try std.testing.expectEqual(base + 2, GK_GetVulkanQueueSubmits());
+    for (made) |texture| sdl.SDL_ReleaseGPUTexture(device.handle, texture);
+}
+
+test "deferred uploads start 16-byte aligned, and a texture that cannot be created draws as a solid without failing the frame" {
+    sdl.SDL_SetMainReady();
+    try std.testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen", sdl.SDL_HINT_OVERRIDE));
+    try std.testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
+    defer sdl.SDL_Quit();
+    var device = gpu.Device.init() catch return error.SkipZigTest;
+    defer device.deinit();
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{ .max_quads = 64 });
+    defer drawer.deinit();
+    var target = try gpu.Offscreen.init(device, 64, 64);
+    defer target.deinit();
+
+    gpu.Guard.compose_open = true;
+    defer gpu.Guard.compose_open = false;
+    var odd_pixels: [5 * 5 * 4]u8 = @splat(0x7f);
+    // A texture the driver refuses (the first create at the boundary): the frame still succeeds and the texture is
+    // marked failed.
+    gpu.Health.quiet = true;
+    defer gpu.Health.quiet = false;
+    const failures = gpu.gpu_counters.failures;
+    const bad = try drawer.loadRgba(odd_pixels[0 .. 2 * 2 * 4], 2, 2, 8);
+    gpu.Health.inject_create_failures = 1;
+    // An odd-sized RGBA texture (36 bytes) then another (100): the second must not start at 36.
+    const odd3 = try drawer.loadRgba(odd_pixels[0 .. 3 * 3 * 4], 3, 3, 12);
+    const odd5 = try drawer.loadRgba(&odd_pixels, 5, 5, 20);
+    var astc_texture: ?gpu.Texture = null;
+    const astc = try astcFile(std.testing.allocator, .{ 4, 4 }, 8, 8);
+    defer std.testing.allocator.free(astc);
+    if (drawer.supportsAstc(.{ 4, 4 })) astc_texture = try drawer.loadImageArray(&.{astc}, .{});
+
+    _ = try drawer.render(target, .{ .layers = &.{} });
+    try std.testing.expect(drawer.textureFailed(bad));
+    try std.testing.expect(drawer.resolve(bad.handle) == drawer.solid.?.handle);
+    try std.testing.expect(gpu.gpu_counters.failures > failures);
+    try std.testing.expect(!gpu.Health.lost());
+    try std.testing.expect(!drawer.textureFailed(odd3));
+
+    try std.testing.expectEqual(@as(u32, 0), drawer.stagedOffset(odd3).? % 16);
+    try std.testing.expectEqual(@as(u32, 0), drawer.stagedOffset(odd5).? % 16);
+    try std.testing.expect(drawer.stagedOffset(odd5).? >= 36);
+    if (astc_texture) |texture| try std.testing.expectEqual(@as(u32, 0), drawer.stagedOffset(texture).? % 16);
+    drawer.releaseTexture(bad);
+    drawer.releaseTexture(odd3);
+    drawer.releaseTexture(odd5);
+    if (astc_texture) |texture| drawer.releaseTexture(texture);
+}

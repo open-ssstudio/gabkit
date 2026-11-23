@@ -80,7 +80,15 @@ _ = try drawer.present(window, .{ .layers = &.{
   and compute step that was recorded still runs. A frame that fails before anything is submitted forgets the buffers it
   had just created, so the next frame uploads them again. Games using other passes call `compute`, `prepare` and `draw`
   themselves (`draw` takes the command buffer of the pass) and tell the manager whether the command buffer was submitted
-  with `Manager.finish(submitted)`; see their doc comments.
+  with `Manager.finish(submitted)`; see their doc comments. The drawer also calls `ExternalLayer.vtable.reserve` (for
+  Effekseer, `Manager.reserve`) before it acquires the frame's command buffer: GPU particle data textures are created
+  there, never while a command buffer is recording (host.md "No GPU work mid-frame"). A game that drives `compute`
+  itself should call `Manager.reserve` before acquiring its own command buffer; `compute` creates them itself otherwise, while
+  its command buffer is already recording.
+- **Textures and the compose window:** an effect loaded inside `Game.frame` gets deferred drawer textures. Effekseer
+  holds a drawer `Texture` per image (never a raw SDL texture), every draw resolves it (`Drawer.resolve`) and the release
+  goes back through `Drawer.releaseTexture`, so a texture that does not exist yet draws as a solid and an effect can be
+  loaded and released at any time.
 - **Dependent files:** textures, models and curves come through `FileLoader.read(context, path)` with the effect's relative
   path joined to `base_path`, only during `loadEffect` and `reloadEffect`. Textures are PNG (or JPEG, whatever
   `Drawer.loadImage` decodes) and get a mip chain unless the file name contains `_NoMip`, as in Effekseer.

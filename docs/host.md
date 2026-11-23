@@ -892,45 +892,86 @@ and the three GPU slots reuse their allocations after their fences signal.
 
 ### No GPU work mid-frame
 
-The drawer never creates a GPU object or submits a command buffer while the game is composing its frame. Creating a
-texture is not "just an allocation": SDL's Vulkan backend records and submits a command buffer of its own for the
-layout barrier, which is a second submit inside a frame that is being built, and on Mali that crashed a game
-(`SIGSEGV` in `vkEndCommandBuffer`, a texture loaded lazily during compose reaching `SDL_CreateGPUTexture`).
+The drawer never creates a GPU texture or submits a command buffer while the game is composing its frame. Creating a
+texture is not "just an allocation": SDL 3.4.20's Vulkan backend records a layout barrier in a command buffer of its own
+and submits it (`vkEndCommandBuffer` + `vkQueueSubmit`) inside `SDL_CreateGPUTexture`, a second submit inside a frame
+that is being built. On a Mali device a game crashed with `SIGSEGV` in `vkEndCommandBuffer` while a texture loaded
+lazily during compose reached `SDL_CreateGPUTexture`. **The per-texture submit is our hypothesis for that fault, not a
+confirmed diagnosis** (no Mali reproduction exists in this repository). Two measures act on it: the compose-window rule
+below, and the [SDL Vulkan patch](#sdl-vulkan-patch), which removes the submit from texture creation.
 
 The **compose window** is the host's `Game.frame` callback: `app.zig` opens it before the call and `Drawer.present`
 closes it (the frame is composed). The **frame boundary** is `present`/`render` and `warm`, and everything inside them
 (`renderTarget`, `warm`) runs under a boundary marker that lifts the check. The rule: inside the window, a texture load never reaches the
-GPU.
+GPU. The window and boundary state are **per thread** (`threadlocal`): only the thread composing the frame is held to the
+rule: another thread has its own, closed window, so GPU work it does through SDL directly is eager and not counted.
 
 | Path | Where it can run | What it does now |
 |---|---|---|
-| `loadImage`, `loadPng`, `loadJpeg`, `loadRgba*`, `loadRgbaArray`, `loadImageArray`, `loadSpriteSet`, ASTC loaders | game code, so the compose window | **Deferred.** In the window the loader copies the pixels, returns a valid `Texture` at once and queues the creation and upload; `present`/`render` creates it, uploads it and generates its mips inside the frame's own command buffer. Outside the window (boot, `Game.init`, tick) it is eager as before |
+| `loadImage`, `loadPng`, `loadJpeg`, `loadRgba*`, `loadRgbaArray`, `loadImageArray`, `loadSpriteSet`, ASTC loaders, a pack's `loadTexture` | game code, so the compose window | **Deferred.** In the window the loader copies the pixels, returns a valid `Texture` at once and queues the creation and upload; `present`/`render` creates it, uploads it and generates its mips inside the frame's own command buffer. Outside the window (boot, `Game.init`, tick) it is eager as before |
 | `loadSpriteSheet` region table | game code | Region table upload deferred the same way; the sheet's pages follow the texture row |
 | Glyph atlas arrays (create, grow, copy), atlas upload batches | frame boundary only | Unchanged: created before the frame's command buffer; a growth copy or an oversized upload batch keeps its own boundary submit |
-| `Drawer.warm`, `flushLazy` | boot | The sanctioned synchronous path: creates and uploads everything pending with its own command buffer and waits |
+| `Drawer.warm`, `flushLazy` | boot | The sanctioned synchronous path: creates and uploads everything pending with its own command buffer and waits. `flushLazy` asserts it is not called in the compose window |
 | `Offscreen.init`, `Offscreen.readRgba` | outside the window | Explicit synchronous APIs: illegal inside the window (counted as a violation, a panic in Debug). Create targets up front; read back after `present` |
 | `Offscreen.deinit`, `releaseTexture`, `releaseSpriteSheet` | anywhere | Release only. Safe at any time: SDL refcounts a resource per command buffer and the drawer releases after the fences |
-| Effekseer (`-Deffekseer`) | its own `prepare`/`warm` | **Not covered** (known exception): its index-buffer upload, data texture and `Manager.warm` still create and submit on their own. Warm it at boot |
+| Effekseer (`-Deffekseer`) | `Manager.reserve` / `prepare` / `warm` | Its effect textures go through the drawer loaders (deferred like any other) and Effekseer holds a drawer `Texture`, resolved at every draw. Its GPU particle data textures are created in `Manager.reserve`, which the drawer runs before it acquires the frame's command buffer, through `Device` (counted by the guard). Its one-time index buffer upload and `Manager.warm` still submit on their own, through `Device`: warm it at boot |
+
+**Drawer loaders are drawer-thread only.** The pending-texture pool is the drawer's own state: call `loadX`,
+`releaseTexture`, `resolve` and `flushLazy` from the thread that owns the drawer (the game thread). A background
+worker that needs a texture decodes on its own (`host.image`) and hands the pixels to the game thread, which loads them.
 
 What a deferred handle is: the `Texture` returned inside the window is a drawer token (its `handle` is a placeholder
 pointer, not an SDL texture) and is valid for drawer APIs only: `Frame` layers, `releaseTexture`, `Drawer.resolve`.
 Never hand `texture.handle` to SDL; `drawer.resolve(handle)` returns the real handle once the texture exists (the
-solid white texture until then, and for good when its creation failed). The pool holds
-`gpu.lazy_capacity` (256) pending or live deferred textures; a request past it returns `error.TextureCapacity`. A
-creation failure at the boundary (out of GPU memory) fails the `present` that tried it, as any frame error. `Texture.bytes`
-is the GPU memory the drawer counted for it.
+solid white texture until then, and for good when its creation failed). A token belongs to the drawer that issued
+it: Debug builds assert on one passed to another drawer, release builds do not check (a caller bug). A pack texture
+loaded inside a frame is such a token too (see [assets.md](assets.md)).
+
+**The pool is unbounded.** Tokens are addresses of entries in fixed-size blocks (256 each) that the drawer allocates as
+needed and never moves or frees until `deinit`, so a token's address is stable for its lifetime and nothing caps the
+number of live deferred textures (a game that loads three hundred textures in one frame gets three hundred). Chosen over
+generation tokens because a handle must stay a pointer-sized `*SDL_GPUTexture`-typed value in every existing signature.
+Growing the pool allocates (outside a measured warm frame). A staging buffer sized for the frame's lazy bytes is reused
+and each texture is copied once from the pixels the loader owns; offsets in it are 16-byte aligned (ASTC uploads need a
+block-aligned start).
+
+**Failures.** A creation that fails at the boundary (out of GPU memory, an unsupported format) does not fail the
+`present`: the texture is marked failed, counted in `Counters.failures`, logged with SDL's error, and draws as the solid
+white texture. `drawer.textureFailed(texture)` reports it. Only a lost device fails the frame (below).
 
 Counters and the assertion: `gpu.gpu_counters` (`device.Counters`) counts command buffers acquired, submits, textures
-created (and their bytes) and `violations`, the GPU creates and submits attempted inside the compose window outside a
-frame boundary, plus a texture created while one of the drawer's own frame command buffers is open. Each violation
-counts always; in Debug (`gpu.Guard.panic_on_violation`, default true) it also panics at the call, naming the call. The
-combat bench's `bench` fails on a non-zero count. A normal deferred frame costs one command buffer and one submit; the
-drawer's own `Texture` creation at the boundary still goes through SDL, whose per-texture barrier submit is not counted
-in `submits` and cannot be avoided without owning the backend.
+created (and their bytes), `failures` and `violations`, the GPU creates and submits attempted inside the compose window
+outside a frame boundary, plus a texture created while one of the drawer's own frame command buffers is open. The
+counters are atomic. Each violation counts always; in Debug (`gpu.Guard.panic_on_violation`, default true) it also
+panics at the call, naming the call. The combat bench's `bench` replays with the compose window open around the frame
+build and fails on a non-zero count. A normal deferred frame costs one command buffer and one submit; with the patch
+below SDL adds none of its own for texture creation (`GK_GetVulkanQueueSubmits`).
 
 API compatibility: loader signatures are unchanged. Semantics that changed: a texture requested inside the compose
 window is created at the next present, so a handle from `Drawer.loadX` there is a token until then (see above), and
 `Offscreen.init`/`readRgba` inside the window are errors. Nothing changed outside the window.
+
+### GPU failures and device loss
+
+Every failed create, submit, wait or swapchain acquire logs SDL's error (`SDL_GetError`) and increments
+`Counters.failures` (`device.Health.failed`). When the message names a lost device (`VK_ERROR_DEVICE_LOST`, or Metal's
+"device lost" / "removed"), `Health.markLost` logs one clear line (`GPU device lost during <call>: no further GPU calls
+will be made; restart the app`) and every later `Device` call returns `error.DeviceLost` without touching SDL, so a dead
+device is not driven further (a crash report then holds the first failure, not the thousandth). `Health.lost()` tells a
+game. Recovery is a restart: the host does not recreate a device. Bookkeeping after a submit (fence tracking, resident
+byte counts, `finish` for external layers) always runs before a wait, so a `gpu_sync` wait that fails after a submit
+cannot leave the frame half accounted.
+
+### SDL Vulkan patch
+
+`host/third_party/sdl-vulkan/patch.zig` patches SDL's Vulkan backend at build time (desktop in `build.zig`, Android in
+`sdl_android.zig`) so `SDL_CreateGPUTexture` no longer acquires and submits a command buffer: the initial layout
+transition is queued and recorded into the next command buffer that touches the texture, or the next one acquired.
+The edit works on exact text of the pinned source and **panics the build if the text moved** (a different SDL needs a new
+edit). `GK_GetVulkanQueueSubmits()` counts SDL's queue submits; `tests/drawer.zig` shows 24 creates of mixed kinds cost zero
+submits and the first use costs one. Reason, behaviour and limits (command buffers must be submitted in acquisition
+order; Vulkan only; untested on Mali) are in `host/third_party/sdl-vulkan/README.md`. The patch is defence in depth next
+to the compose-window rule, not a replacement for it: a texture created mid-frame is still a wasted allocation spike.
 
 ### Instanced sprite layers
 
@@ -1160,14 +1201,17 @@ defer s.end();
 
 `scope(name)` returns a value whose `end` adds the elapsed time to the scope `name` in the current frame (calls sum).
 Names are string literals (matched by pointer, then by value); a frame holds 24 distinct names, more are counted in
-`scopes_dropped`. A scope outside a frame (before the first `beginFrame`) is ignored. `begin` is `scope`. Disabled it
+`scopes_dropped`. A scope outside a frame (before the first `beginFrame`) is ignored. The profiler is single-threaded: it
+records the thread that called `beginFrame`, and a scope ended on any other thread (a worker, an asset loader) is
+dropped, counted per frame in `scopes_foreign` (shown in `gk-ctl profile` when non-zero) and never timed. Scope names are
+JSON-escaped in `gk-ctl profile`. `begin` is `scope`. Disabled it
 is an empty struct.
 
 **Overlay.** `host.profiler.overlay(x, y, scale)` returns solid quads (`[]const gpu.World`, target pixels, built into
 fixed storage with a built-in 3 x 5 font, so it needs no font or UI) for a frame-time graph (the last 90 frames, 16.6 ms
 line, bars green/amber/red) and the counters, and an empty slice while hidden. Append it as the last layer:
-`.{ .world = host.profiler.overlay(8, 8, 2) }`. F3 toggles it on desktop (`app.Config.profiler_key`, 0 to leave F3 to the
-game; the key is consumed while the profiler is compiled in); on a device send `gk-ctl profile show` / `hide` / `toggle`.
+`.{ .world = host.profiler.overlay(8, 8, 2) }`. A game opts into a key with `app.Config.profiler_key` (default 0, so no game loses
+a key it did not ask to give up; horde sets `SDLK_F3`; the key is consumed while the profiler is compiled in); on a device send `gk-ctl profile show` / `hide` / `toggle`.
 
 **Reading frames.** `profiler.global.recent(i)` is the `i`th newest `FrameStats`; `aggregate(metric, .last | .avg | .max |
 .p95, frames)` reduces a metric over the newest frames; `writeJson` is what `gk-ctl profile` prints.
@@ -1401,7 +1445,7 @@ frames with the HUD label rebuilt every frame, and asserts zero allocation after
 draws (the background and the sprites) and at most three draws overall, all three pages submitted, every
 clip played and an impact event. It also prints the median update, build (sort included, and shown
 separately), prepare, staging and encode times from `Frame.profile`, and the mean upload bytes per frame. In a window,
-F3 shows the frame profiler overlay (Frame profiler). `zig build test` runs
+F3 shows the frame profiler overlay (Frame profiler; horde opts in with `profiler_key`). `zig build test` runs
 `--check` from the debug modules; without a Vulkan device it prints `horde check skipped:` and passes.
 
 `zig build army` is the large-crowd companion (`tools/army.zig`, art from `tools/army-gen.zig`, which imports horde-gen's raster

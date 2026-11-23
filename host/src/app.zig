@@ -30,8 +30,9 @@ pub const Config = struct {
     /// default.
     alt_tap: bool = false,
     /// Key that toggles the profiler overlay (`host.profiler.overlay`) when the profiler is compiled in. The key is
-    /// consumed; 0 leaves it to the game (`gk-ctl profile show` still works).
-    profiler_key: sdl.SDL_Keycode = sdl.SDLK_F3,
+    /// consumed. 0, the default, leaves every key to the game (`gk-ctl profile show` still works): a game that draws
+    /// the overlay opts in, for example with `sdl.SDLK_F3`.
+    profiler_key: sdl.SDL_Keycode = 0,
     input_policy: input.Config = .{
         .max_tap_distance = 12,
         .max_tap_time = 0.35,

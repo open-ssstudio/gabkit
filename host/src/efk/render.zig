@@ -118,6 +118,10 @@ const Stream = struct {
     }
 };
 
+/// What Effekseer holds for an effect texture. The drawer texture may still be a deferred token (a load inside the
+/// compose window), so every use resolves it through the drawer (`State.textureFor`) and release goes back to the drawer.
+pub const EffectTexture = struct { texture: host.gpu.Texture };
+
 pub const State = struct {
     drawer: *host.gpu.Drawer,
     /// The Effekseer manager this state serves, set by `Manager.init`; it is what the drawer's external layers drive.
@@ -131,8 +135,8 @@ pub const State = struct {
     pipelines: std.AutoHashMapUnmanaged(u64, *sdl.SDL_GPUGraphicsPipeline) = .empty,
     /// Filter (nearest, linear) by wrap (clamp, repeat, mirror).
     samplers: [6]?*sdl.SDL_GPUSampler = @splat(null),
-    white: ?*sdl.SDL_GPUTexture = null,
-    normal: ?*sdl.SDL_GPUTexture = null,
+    white: ?host.gpu.Texture = null,
+    normal: ?host.gpu.Texture = null,
     quad_indices: ?*sdl.SDL_GPUBuffer = null,
     stream: Stream = .{},
     /// Model vertex and index buffers and GPU particle pools by the recorder's ids (one counter, so they never collide).
@@ -147,6 +151,10 @@ pub const State = struct {
     /// has not been submitted yet. They are marked resident when they are created, so if that command buffer is
     /// cancelled `discardUploads` forgets them and the next frame uploads them again.
     fresh: std.ArrayList(u64) = .empty,
+    /// Data textures created (`Manager.reserve`, before the frame's command buffer) whose pixels are not uploaded yet.
+    awaiting: std.ArrayList(u64) = .empty,
+    /// The compute steps `Manager.reserve` recorded for the next `compute`.
+    reserved: ?c.gk_efk_compute_frame = null,
     stats: Stats = .{},
     gpu_growths: u32 = 0,
 
@@ -175,8 +183,8 @@ pub const State = struct {
                 .address_mode_w = address,
             }) orelse return error.SamplerCreation;
         }
-        st.white = (try drawer.loadRgba(&.{ 255, 255, 255, 255 }, 1, 1, 4)).handle;
-        st.normal = (try drawer.loadRgba(&.{ 127, 127, 255, 255 }, 1, 1, 4)).handle;
+        st.white = try drawer.loadRgba(&.{ 255, 255, 255, 255 }, 1, 1, 4);
+        st.normal = try drawer.loadRgba(&.{ 127, 127, 255, 255 }, 1, 1, 4);
         try st.makeQuadIndices();
         st.gpu_particles = want_gpu_particles and st.createCompute();
         return st;
@@ -215,11 +223,12 @@ pub const State = struct {
         st.pipelines.deinit(st.allocator);
         for (st.modules) |m| if (m) |shader| sdl.SDL_ReleaseGPUShader(device, shader);
         for (st.samplers) |s| if (s) |handle| sdl.SDL_ReleaseGPUSampler(device, handle);
-        for ([_]?*sdl.SDL_GPUTexture{ st.white, st.normal }) |t| if (t) |texture| sdl.SDL_ReleaseGPUTexture(device, texture);
+        for ([_]?host.gpu.Texture{ st.white, st.normal }) |t| if (t) |texture| st.drawer.releaseTexture(texture);
         if (st.quad_indices) |b| sdl.SDL_ReleaseGPUBuffer(device, b);
         st.stream.deinit(device);
         const a = st.allocator;
         st.fresh.deinit(a);
+        st.awaiting.deinit(a);
         a.destroy(st);
     }
 
@@ -238,11 +247,11 @@ pub const State = struct {
             indices[i * 6 ..][0..6].* = .{ n + 3, n + 1, n, n + 3, n, n + 2 };
         }
         sdl.SDL_UnmapGPUTransferBuffer(st.device, transfer);
-        const cmd = sdl.SDL_AcquireGPUCommandBuffer(st.device) orelse return error.GpuCommand;
+        const cmd = try st.drawer.device.command();
         const copy = sdl.SDL_BeginGPUCopyPass(cmd);
         sdl.SDL_UploadToGPUBuffer(copy, &.{ .transfer_buffer = transfer }, &.{ .buffer = buffer, .size = bytes }, false);
         sdl.SDL_EndGPUCopyPass(copy);
-        if (!sdl.SDL_SubmitGPUCommandBuffer(cmd)) return error.GpuSubmit;
+        if (!st.drawer.device.submit(cmd)) return error.GpuSubmit;
     }
 
     fn module(st: *State, name: []const u8) !*sdl.SDL_GPUShader {
@@ -310,13 +319,20 @@ pub const State = struct {
         return st.samplers[@as(usize, d.filter[i]) * 3 + @min(d.wrap[i], 2)].?;
     }
 
+    /// The GPU texture behind an Effekseer image handle (an `EffectTexture`), which is the drawer's placeholder until the
+    /// frame boundary has created a texture the effect loaded mid-compose.
+    fn imageTexture(st: *const State, handle: *anyopaque) *sdl.SDL_GPUTexture {
+        const record: *const EffectTexture = @ptrCast(@alignCast(handle));
+        return st.drawer.resolve(record.texture.handle);
+    }
+
     fn textureFor(st: *const State, d: *const c.gk_efk_draw, i: usize) *sdl.SDL_GPUTexture {
         if (i < d.texture_count) switch (d.texture_kind[i]) {
-            c.GK_EFK_TEXTURE_IMAGE => if (d.texture[i]) |t| return @ptrCast(t),
-            c.GK_EFK_TEXTURE_NORMAL => return st.normal.?,
+            c.GK_EFK_TEXTURE_IMAGE => if (d.texture[i]) |t| return st.imageTexture(t),
+            c.GK_EFK_TEXTURE_NORMAL => return st.drawer.resolve(st.normal.?.handle),
             else => {},
         };
-        return st.white.?;
+        return st.drawer.resolve(st.white.?.handle);
     }
 
     /// Frees model buffers whose models are gone, then makes the shaders and pipelines of `frame` exist.
@@ -407,39 +423,58 @@ pub const State = struct {
         st.stats.upload_bytes += ref.bytes;
     }
 
-    fn ensureDataTexture(st: *State, copy: *?*sdl.SDL_GPUCopyPass, cmd: *sdl.SDL_GPUCommandBuffer, ref: c.gk_efk_texref) !void {
-        if (ref.kind != c.GK_EFK_TEXTURE_DATA or st.data_textures.contains(ref.id)) return;
+    /// Creates the data textures (GPU particle noise and gradients) the compute steps of `frame` sample, empty. Runs
+    /// before the frame's command buffer exists, because creating a texture is not done while one is being recorded
+    /// (`Manager.reserve`); `uploadDataTexture` fills them inside it.
+    pub fn createDataTextures(st: *State, frame: *const c.gk_efk_compute_frame) !void {
+        const ops = frame.ops[0..frame.count];
+        for (ops) |*op| {
+            for (op.textures) |ref| {
+                if (ref.kind != c.GK_EFK_TEXTURE_DATA or ref.data == null or st.data_textures.contains(ref.id)) continue;
+                try st.data_textures.ensureUnusedCapacity(st.allocator, 1);
+                try st.awaiting.ensureUnusedCapacity(st.allocator, 1);
+                const texture = try st.drawer.device.texture(.{
+                    .type = if (ref.dimension == 3) sdl.SDL_GPU_TEXTURETYPE_3D else sdl.SDL_GPU_TEXTURETYPE_2D,
+                    .format = rgba,
+                    .usage = sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER,
+                    .width = ref.width,
+                    .height = ref.height,
+                    .layer_count_or_depth = ref.depth,
+                    .num_levels = 1,
+                });
+                st.data_textures.putAssumeCapacity(ref.id, texture);
+                st.awaiting.appendAssumeCapacity(ref.id);
+            }
+        }
+    }
+
+    fn uploadDataTexture(st: *State, copy: *?*sdl.SDL_GPUCopyPass, cmd: *sdl.SDL_GPUCommandBuffer, ref: c.gk_efk_texref) !void {
+        if (ref.kind != c.GK_EFK_TEXTURE_DATA) return;
+        const waiting = std.mem.indexOfScalar(u64, st.awaiting.items, ref.id) orelse return;
+        const texture = st.data_textures.get(ref.id) orelse {
+            _ = st.awaiting.swapRemove(waiting);
+            return;
+        };
         const bytes: u32 = ref.width * ref.height * ref.depth * 4;
         const data = ref.data orelse return;
-        try st.data_textures.ensureUnusedCapacity(st.allocator, 1);
         try st.fresh.ensureUnusedCapacity(st.allocator, 1);
-        const texture = sdl.SDL_CreateGPUTexture(st.device, &.{
-            .type = if (ref.dimension == 3) sdl.SDL_GPU_TEXTURETYPE_3D else sdl.SDL_GPU_TEXTURETYPE_2D,
-            .format = rgba,
-            .usage = sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER,
-            .width = ref.width,
-            .height = ref.height,
-            .layer_count_or_depth = ref.depth,
-            .num_levels = 1,
-        }) orelse return error.TextureCreation;
-        errdefer sdl.SDL_ReleaseGPUTexture(st.device, texture);
-        const transfer = sdl.SDL_CreateGPUTransferBuffer(st.device, &.{ .usage = sdl.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = bytes }) orelse return error.TransferCreation;
+        const transfer = try st.drawer.device.transfer(sdl.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, bytes);
         defer sdl.SDL_ReleaseGPUTransferBuffer(st.device, transfer);
         const raw = sdl.SDL_MapGPUTransferBuffer(st.device, transfer, false) orelse return error.TransferMap;
         @memcpy(@as([*]u8, @ptrCast(raw))[0..bytes], @as([*]const u8, @ptrCast(data))[0..bytes]);
         sdl.SDL_UnmapGPUTransferBuffer(st.device, transfer);
         if (copy.* == null) copy.* = sdl.SDL_BeginGPUCopyPass(cmd);
         sdl.SDL_UploadToGPUTexture(copy.*, &.{ .transfer_buffer = transfer }, &.{ .texture = texture, .w = ref.width, .h = ref.height, .d = ref.depth }, false);
-        st.data_textures.putAssumeCapacity(ref.id, texture);
+        _ = st.awaiting.swapRemove(waiting);
         st.fresh.appendAssumeCapacity(ref.id);
     }
 
     fn computeTexture(st: *const State, ref: c.gk_efk_texref) *sdl.SDL_GPUTexture {
         return switch (ref.kind) {
-            c.GK_EFK_TEXTURE_IMAGE => if (ref.texture) |t| @ptrCast(t) else st.white.?,
-            c.GK_EFK_TEXTURE_DATA => st.data_textures.get(ref.id) orelse st.white.?,
-            c.GK_EFK_TEXTURE_NORMAL => st.normal.?,
-            else => st.white.?,
+            c.GK_EFK_TEXTURE_IMAGE => if (ref.texture) |t| st.imageTexture(t) else st.drawer.resolve(st.white.?.handle),
+            c.GK_EFK_TEXTURE_DATA => st.data_textures.get(ref.id) orelse st.drawer.resolve(st.white.?.handle),
+            c.GK_EFK_TEXTURE_NORMAL => st.drawer.resolve(st.normal.?.handle),
+            else => st.drawer.resolve(st.white.?.handle),
         };
     }
 
@@ -454,7 +489,7 @@ pub const State = struct {
         _ = manager;
         for (ops) |*op| {
             for (op.storage) |buffer| try st.ensureBuffer(&copy, cmd, buffer);
-            for (op.textures) |texture| try st.ensureDataTexture(&copy, cmd, texture);
+            for (op.textures) |texture| try st.uploadDataTexture(&copy, cmd, texture);
         }
         if (copy) |pass| sdl.SDL_EndGPUCopyPass(pass);
         copy = null;

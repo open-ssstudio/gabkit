@@ -1,6 +1,7 @@
 //! Frame profiler: CPU scopes, the drawer's stage times and per-frame counters in a fixed ring of the last frames.
 //! Compiled to nothing when the `profiler` build option is off (default: on in Debug, off otherwise): every method below
-//! then returns at once and the ring has no storage. Nothing here allocates. One thread (the game's) drives it.
+//! then returns at once and the ring has no storage. Nothing here allocates. One thread (the game's, the one that calls
+//! `beginFrame`) drives it: a scope ended on any other thread is dropped and counted in `scopes_foreign`, never timed.
 //! See docs/host.md "Frame profiler".
 const std = @import("std");
 const sdl = @import("sdl");
@@ -62,6 +63,8 @@ pub const FrameStats = struct {
     presents: u32 = 0,
     scope_count: u8 = 0,
     scopes_dropped: u32 = 0,
+    /// Scopes ended on a thread other than the frame's, which are not timed (see the module doc).
+    scopes_foreign: u32 = 0,
     scopes: [max_scopes]ScopeTime = @splat(.{}),
 };
 
@@ -214,11 +217,15 @@ pub const Profiler = struct {
     frame_start: u64 = 0,
     prev_start: u64 = 0,
     base: dev.Counters = .{},
-    /// The overlay is shown (F3, or `gk-ctl profile show`); a game draws it with `host.profile_overlay`.
+    /// The overlay is shown (F3, or `gk-ctl profile show`); a game draws it with `host.profiler.overlay`.
     overlay: bool = false,
     /// Wait for each frame's fence right after its submit, which measures `gpu_ns` exactly (to the fence) but stops the
     /// CPU from running ahead of the GPU: use it to find out how long the GPU takes, not to measure the frame rate.
     gpu_sync: bool = false,
+    /// The thread that began the current frame; scopes ended elsewhere are dropped (`addScope`).
+    frame_thread: std.atomic.Value(u64) = .init(0),
+    /// Scopes dropped this frame because another thread ended them.
+    foreign_scopes: std.atomic.Value(u32) = .init(0),
 
     /// Start of the game's callbacks for one frame.
     pub fn beginFrame(p: *Profiler) void {
@@ -229,6 +236,8 @@ pub const Profiler = struct {
         p.prev_start = now;
         p.frame_start = now;
         p.base = dev.counters;
+        p.foreign_scopes.store(0, .monotonic);
+        p.frame_thread.store(threadId(), .release);
         p.in_frame = true;
     }
 
@@ -264,6 +273,7 @@ pub const Profiler = struct {
         const now = dev.counters;
         const f = &p.cur;
         f.cpu_ns = nowNs() -| p.frame_start;
+        f.scopes_foreign = p.foreign_scopes.load(.monotonic);
         f.textures_created = @intCast(now.textures_created - p.base.textures_created);
         f.texture_bytes_created = now.texture_bytes_created - p.base.texture_bytes_created;
         f.command_buffers = @intCast(now.command_buffers - p.base.command_buffers);
@@ -276,7 +286,17 @@ pub const Profiler = struct {
         p.finished += 1;
     }
 
+    fn threadId() u64 {
+        return @intCast(std.Thread.getCurrentId());
+    }
+
     fn addScope(p: *Profiler, name: []const u8, ns: u64) void {
+        // The frame's data is single-threaded: a scope another thread ends would race `scopes` and `scope_count`.
+        const frame_thread = p.frame_thread.load(.acquire);
+        if (frame_thread != threadId()) {
+            if (frame_thread != 0) _ = p.foreign_scopes.fetchAdd(1, .monotonic);
+            return;
+        }
         if (!p.in_frame) return;
         const f = &p.cur;
         for (f.scopes[0..f.scope_count]) |*s| {
@@ -375,8 +395,13 @@ pub const Profiler = struct {
             });
             if (f.scope_count != 0) {
                 try w.writeAll(",\"scopes_ms\":{");
-                for (f.scopes[0..f.scope_count], 0..) |s, k| try w.print("{s}\"{s}\":{d:.3}", .{ if (k == 0) "" else ",", s.name, ms(s.ns) });
+                for (f.scopes[0..f.scope_count], 0..) |s, k| {
+                    if (k != 0) try w.writeByte(',');
+                    try std.json.Stringify.encodeJsonString(s.name, .{}, w);
+                    try w.print(":{d:.3}", .{ms(s.ns)});
+                }
                 try w.writeByte('}');
+                if (f.scopes_foreign != 0) try w.print(",\"scopes_foreign\":{d}", .{f.scopes_foreign});
             }
             try w.writeByte('}');
         }
@@ -578,4 +603,30 @@ test "scope times add up inside a frame" {
     try std.testing.expectEqualStrings("b", f.scopes[1].name);
     try std.testing.expect(metricValue(f, "scope:a").? >= 0);
     global = .{};
+}
+
+test "scopes ended on another thread are dropped and counted, and names are JSON-escaped" {
+    if (!enabled) return error.SkipZigTest;
+    global = .{};
+    defer global = .{};
+    global.beginFrame();
+    const Worker = struct {
+        fn run() void {
+            // Forty names would overflow the 24 slots if a foreign thread could write them.
+            const names = [_][]const u8{ "w0", "w1", "w2", "w3", "w4", "w5", "w6", "w7", "w8", "w9" };
+            for (0..4) |_| for (names) |name| scope(name).end();
+        }
+    };
+    const thread = try std.Thread.spawn(.{}, Worker.run, .{});
+    thread.join();
+    scope("quote\"and\\slash").end();
+    global.endFrame();
+    const f = global.recent(0).?;
+    try std.testing.expectEqual(@as(u8, 1), f.scope_count);
+    try std.testing.expectEqual(@as(u32, 40), f.scopes_foreign);
+    var buf: [4096]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try global.writeJson(&w, 1);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "\"quote\\\"and\\\\slash\":") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "\"scopes_foreign\":40") != null);
 }

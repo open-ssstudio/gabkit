@@ -1,4 +1,5 @@
 const std = @import("std");
+const sdl_vulkan_patch = @import("third_party/sdl-vulkan/patch.zig");
 const gabkit_build = @import("gabkit");
 const gabkit_ui_build = @import("gabkit_ui");
 
@@ -812,6 +813,7 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     }
     if (!ios) {
         const sdl_lib = if (android) Android.init(b, target).addSdl(b, source, target, optimize) else source.artifact("SDL3");
+        if (!android) sdl_vulkan_patch.apply(b, sdl_lib.root_module, source);
         sdl_lib.root_module.addCSourceFile(.{ .file = b.path("src/sdl_allocator_check.c") });
         host.linkLibrary(sdl_lib);
     }

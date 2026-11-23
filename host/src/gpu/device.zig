@@ -6,17 +6,20 @@ const VulkanDevices = opaque {};
 extern fn gk_probe_vulkan() ?*VulkanDevices;
 extern fn gk_vulkan_atlas_limit(probe: *const VulkanDevices, selected: [*:0]const u8, max_layers: *u32) bool;
 extern fn gk_vulkan_compute_limit(probe: *const VulkanDevices, selected: [*:0]const u8) u32;
-/// What the GPU layer did, counted process-wide (one device, one GPU thread). The profiler reads these.
+/// What the GPU layer did, counted process-wide (one device). Writers may be any thread (worker loads), so they add
+/// atomically through `bump`; the profiler reads on the frame thread and only needs monotonic values.
 pub const Counters = struct {
     /// Command buffers acquired / submitted (a cancelled one counts only as acquired).
     command_buffers: u64 = 0,
     submits: u64 = 0,
-    /// Textures created through `Device.image*`, and the bytes they were created with (all mip levels, uncompressed layers).
+    /// Textures created through `Device.image*`, and the bytes they were created with (all mip levels, block-aware).
     textures_created: u64 = 0,
     texture_bytes_created: u64 = 0,
     /// GPU creates or submits attempted inside the compose window outside a frame boundary, or a texture created while
     /// one of our command buffers was being recorded: a bug in the caller.
     violations: u64 = 0,
+    /// GPU calls that failed (create, acquire, submit, swapchain, fence): each one is logged with SDL's error.
+    failures: u64 = 0,
     /// Profiler only (`host.profiler`): nanoseconds the CPU blocked on frame fences, and the sum and number of
     /// submit-to-observed-signal latencies. Left at zero when the profiler is compiled out.
     fence_wait_ns: u64 = 0,
@@ -25,17 +28,72 @@ pub const Counters = struct {
 };
 pub var counters: Counters = .{};
 
+/// Adds to a counter field from any thread.
+pub fn bump(field: *u64, n: u64) void {
+    _ = @atomicRmw(u64, field, .Add, n, .monotonic);
+}
+
+/// Failed GPU calls and device loss. Every failure logs SDL's error; once SDL reports the device lost (a Vulkan
+/// `VK_ERROR_DEVICE_LOST` out of a submit, acquire or fence call) the host stops issuing GPU work: `Device` entry
+/// points and the drawer's frame return `error.DeviceLost` without touching the driver, and the log says so once.
+pub const Health = struct {
+    var lost_flag: std.atomic.Value(bool) = .init(false);
+    /// Tests that provoke failures set this to log them below error level (the test runner fails on logged errors).
+    pub var quiet: bool = false;
+
+    /// Test builds only: the next N texture creations fail as if the driver refused them.
+    pub var inject_create_failures: u32 = 0;
+
+    pub fn report(comptime fmt: []const u8, args: anytype) void {
+        if (quiet) std.log.debug(fmt, args) else std.log.err(fmt, args);
+    }
+
+    pub fn lost() bool {
+        return lost_flag.load(.acquire);
+    }
+
+    /// Logs `what` failed with SDL's error and counts it; marks the device lost when the error says so.
+    pub fn failed(what: []const u8) void {
+        const err = std.mem.span(sdl.SDL_GetError());
+        bump(&counters.failures, 1);
+        report("GPU {s} failed: {s}", .{ what, err });
+        if (isDeviceLoss(err)) markLost(what);
+    }
+
+    pub fn markLost(what: []const u8) void {
+        if (lost_flag.swap(true, .acq_rel)) return;
+        report("GPU device lost during {s}: no further GPU calls will be made; restart the app", .{what});
+    }
+
+    /// For tests that provoke a loss.
+    pub fn reset() void {
+        lost_flag.store(false, .release);
+    }
+};
+
+/// Does an SDL error string report a lost device? Vulkan names it `VK_ERROR_DEVICE_LOST`; Metal reports a removed or
+/// lost device in prose.
+pub fn isDeviceLoss(message: []const u8) bool {
+    return std.ascii.findIgnoreCase(message, "DEVICE_LOST") != null or
+        std.ascii.findIgnoreCase(message, "device lost") != null or
+        std.ascii.findIgnoreCase(message, "device removed") != null;
+}
+
 /// The compose window (docs/host.md "No GPU creation mid-frame"): the host opens it around `Game.frame`; the drawer
 /// closes it for the frame boundary work (`Boundary`). A texture or command buffer made or submitted while the window
-/// is open and no boundary is active is a violation: SDL's Vulkan backend submits its own barrier command buffer for a
-/// new texture, and doing that while the game composes crashed Mali drivers.
+/// is open and no boundary is active is a violation. The state is per thread: only the thread composing the frame is
+/// held to it, worker loads (which build their own textures eagerly) are not.
+///
+/// Why: a Mali device faulted in `vkEndCommandBuffer` under SDL's per-texture barrier submit while the game was
+/// composing. The cause is a hypothesis, not a confirmed diagnosis; the SDL Vulkan patch (docs/host.md "SDL Vulkan
+/// patch") removes that submit, and the guard keeps any GPU creation out of the compose window regardless.
 pub const Guard = struct {
-    pub var compose_open: bool = false;
-    var boundary_depth: u32 = 0;
+    pub threadlocal var compose_open: bool = false;
+    threadlocal var boundary_depth: u32 = 0;
     /// Debug builds panic on a violation, release builds only count it. Tests that provoke one clear this.
     pub var panic_on_violation: bool = builtin.mode == .debug;
-    /// The drawer is recording the frame's command buffer (`renderTarget`, acquire to submit).
-    pub var frame_recording: bool = false;
+    /// The drawer is recording the frame's command buffer (`renderTarget`, acquire to submit) on this thread.
+    pub threadlocal var frame_recording: bool = false;
 
     pub fn composing() bool {
         return compose_open and boundary_depth == 0;
@@ -43,15 +101,15 @@ pub const Guard = struct {
 
     fn check(what: []const u8) void {
         if (!composing()) return;
-        counters.violations += 1;
+        bump(&counters.violations, 1);
         if (panic_on_violation) std.debug.panic("GPU {s} during frame compose: request it through the Drawer loaders, which defer it to the frame boundary (docs/host.md)", .{what});
     }
 
-    /// SDL's Vulkan backend submits its own command buffer for a new texture; doing that while ours is open is the crash.
+    /// A texture created while our command buffer is open is a separate allocation inside the frame: keep it out.
     fn checkCreate() void {
         check("texture creation");
         if (!frame_recording) return;
-        counters.violations += 1;
+        bump(&counters.violations, 1);
         if (panic_on_violation) std.debug.panic("GPU texture creation while a command buffer is being recorded (docs/host.md)", .{});
     }
 };
@@ -138,10 +196,7 @@ pub const Device = struct {
     }
 
     pub fn imageWithLevels(device: Device, width: u32, height: u32, layers: u32, format: sdl.SDL_GPUTextureFormat, usage: sdl.SDL_GPUTextureUsageFlags, array: bool, levels: u32) !*sdl.SDL_GPUTexture {
-        Guard.checkCreate();
-        counters.textures_created += 1;
-        counters.texture_bytes_created += textureBytes(width, height, layers, levels, format);
-        return sdl.SDL_CreateGPUTexture(device.handle, &.{
+        return device.texture(.{
             .type = if (array) sdl.SDL_GPU_TEXTURETYPE_2D_ARRAY else sdl.SDL_GPU_TEXTURETYPE_2D,
             .format = format,
             .usage = usage,
@@ -149,40 +204,91 @@ pub const Device = struct {
             .height = height,
             .layer_count_or_depth = layers,
             .num_levels = levels,
-        }) orelse error.TextureCreation;
+        });
+    }
+
+    /// Creates any texture through the guard and the counters; every texture the host makes goes through here.
+    pub fn texture(device: Device, info: sdl.SDL_GPUTextureCreateInfo) !*sdl.SDL_GPUTexture {
+        if (Health.lost()) return error.DeviceLost;
+        Guard.checkCreate();
+        if (builtin.is_test and Health.inject_create_failures > 0) {
+            Health.inject_create_failures -= 1;
+            _ = sdl.SDL_SetError("injected texture failure");
+            Health.failed("texture creation");
+            return error.TextureCreation;
+        }
+        const created = sdl.SDL_CreateGPUTexture(device.handle, &info) orelse {
+            Health.failed("texture creation");
+            return if (Health.lost()) error.DeviceLost else error.TextureCreation;
+        };
+        bump(&counters.textures_created, 1);
+        const depth = if (info.type == sdl.SDL_GPU_TEXTURETYPE_3D) info.layer_count_or_depth else 1;
+        const layers = if (info.type == sdl.SDL_GPU_TEXTURETYPE_3D) 1 else info.layer_count_or_depth;
+        bump(&counters.texture_bytes_created, textureBytes(info.width, info.height, layers * depth, info.num_levels, info.format));
+        return created;
     }
 
     pub fn transfer(device: Device, usage: sdl.SDL_GPUTransferBufferUsage, bytes: u32) !*sdl.SDL_GPUTransferBuffer {
-        return sdl.SDL_CreateGPUTransferBuffer(device.handle, &.{ .usage = usage, .size = bytes }) orelse error.TransferCreation;
+        if (Health.lost()) return error.DeviceLost;
+        return sdl.SDL_CreateGPUTransferBuffer(device.handle, &.{ .usage = usage, .size = bytes }) orelse {
+            Health.failed("transfer buffer creation");
+            return if (Health.lost()) error.DeviceLost else error.TransferCreation;
+        };
     }
 
     pub fn command(device: Device) !*sdl.SDL_GPUCommandBuffer {
+        if (Health.lost()) return error.DeviceLost;
         Guard.check("command buffer");
-        counters.command_buffers += 1;
-        return sdl.SDL_AcquireGPUCommandBuffer(device.handle) orelse error.GpuCommand;
+        bump(&counters.command_buffers, 1);
+        return sdl.SDL_AcquireGPUCommandBuffer(device.handle) orelse {
+            Health.failed("command buffer acquire");
+            return if (Health.lost()) error.DeviceLost else error.GpuCommand;
+        };
     }
 
     pub fn submit(_: Device, cmd: *sdl.SDL_GPUCommandBuffer) bool {
         Guard.check("submit");
-        counters.submits += 1;
-        return sdl.SDL_SubmitGPUCommandBuffer(cmd);
+        bump(&counters.submits, 1);
+        if (sdl.SDL_SubmitGPUCommandBuffer(cmd)) return true;
+        Health.failed("submit");
+        return false;
     }
 
     pub fn submitFenced(_: Device, cmd: *sdl.SDL_GPUCommandBuffer) ?*sdl.SDL_GPUFence {
         Guard.check("submit");
-        counters.submits += 1;
-        return sdl.SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
+        bump(&counters.submits, 1);
+        return sdl.SDL_SubmitGPUCommandBufferAndAcquireFence(cmd) orelse {
+            Health.failed("submit");
+            return null;
+        };
     }
 
+    /// Waits until the GPU is idle; a failure is logged and may mark the device lost.
+    pub fn waitIdle(device: Device) bool {
+        if (sdl.SDL_WaitForGPUIdle(device.handle)) return true;
+        Health.failed("wait for idle");
+        return false;
+    }
+
+    /// Waits for one fence; a failed wait is logged and may mark the device lost.
+    pub fn waitFence(device: Device, fence: *sdl.SDL_GPUFence) bool {
+        if (sdl.SDL_WaitForGPUFences(device.handle, true, &[_]?*sdl.SDL_GPUFence{fence}, 1)) return true;
+        Health.failed("fence wait");
+        return false;
+    }
 };
 
-/// Bytes a texture occupies, for the resident total: block-compressed formats count their blocks, mips add a third.
+/// Bytes a texture occupies across all mip levels, from SDL's own format size (block-compressed formats count blocks).
 pub fn textureBytes(width: u32, height: u32, layers: u32, levels: u32, format: sdl.SDL_GPUTextureFormat) u64 {
-    const texels = @as(u64, width) * height * @max(layers, 1);
-    // Sixteenths of a byte per texel; compressed formats count 1 byte (ASTC 4x4, the largest of them).
-    const per_texel_x16: u64 = if (format == rgba) 64 else 16;
-    const base = texels * per_texel_x16 / 16;
-    return if (levels > 1) base + base / 3 else base;
+    var total: u64 = 0;
+    var w = width;
+    var h = height;
+    for (0..@max(levels, 1)) |_| {
+        total += sdl.SDL_CalculateGPUTextureFormatSize(format, @max(w, 1), @max(h, 1), @max(layers, 1));
+        w >>= 1;
+        h >>= 1;
+    }
+    return total;
 }
 
 const VulkanCandidate = extern struct {
@@ -240,4 +346,20 @@ test "Vulkan preflight ranks a layered driver like SDL: conformant virtual GPU" 
     gk_vulkan_apply_layered(&native, 0);
     try std.testing.expectEqual(@as(u32, 2), native.type);
     try std.testing.expect(!native.conformant);
+}
+
+test "device loss is recognised from SDL's error text and stops further GPU calls" {
+    try std.testing.expect(isDeviceLoss("vkQueueSubmit(): VK_ERROR_DEVICE_LOST"));
+    try std.testing.expect(isDeviceLoss("The GPU device lost its connection"));
+    try std.testing.expect(!isDeviceLoss("Out of device memory"));
+    Health.quiet = true;
+    defer {
+        Health.quiet = false;
+        Health.reset();
+    }
+    try std.testing.expect(!Health.lost());
+    Health.markLost("test");
+    try std.testing.expect(Health.lost());
+    const device: Device = undefined;
+    try std.testing.expectError(error.DeviceLost, device.image(1, 1, 1, rgba, sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER, false));
 }

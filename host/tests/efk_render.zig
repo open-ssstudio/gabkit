@@ -560,7 +560,9 @@ const Reblend = struct {
 
     fn finish(_: *anyopaque, _: bool) void {}
 
-    const vtable: gpu.ExternalLayer.VTable = .{ .prepare = prepare, .finish = finish, .draw = draw };
+    fn reserve(_: *anyopaque) anyerror!void {}
+
+    const vtable: gpu.ExternalLayer.VTable = .{ .reserve = reserve, .prepare = prepare, .finish = finish, .draw = draw };
 };
 
 test "every blend mode combines source and background as Effekseer's reference renderer does" {
@@ -603,7 +605,8 @@ const Failing = struct {
     fn draw(_: *anyopaque, _: *sdl.SDL_GPUCommandBuffer, _: *sdl.SDL_GPURenderPass, _: u5, _: sdl.SDL_GPUTextureFormat) anyerror!u32 {
         return 0;
     }
-    const vtable: gpu.ExternalLayer.VTable = .{ .prepare = prepare, .finish = finish, .draw = draw };
+    fn reserve(_: *anyopaque) anyerror!void {}
+    const vtable: gpu.ExternalLayer.VTable = .{ .reserve = reserve, .prepare = prepare, .finish = finish, .draw = draw };
     fn layer() gpu.ExternalLayer {
         return .{ .owner = &token, .vtable = &vtable };
     }
@@ -705,4 +708,37 @@ test "an effects layer adds no SDL allocation to warm frames, which are not wait
             try std.testing.expectEqual(bytes, rig.counter.allocated_bytes);
         }
     }
+}
+
+test "an effect loaded inside the compose window draws, and its textures are released through the drawer" {
+    var rig: Rig = .{};
+    try rig.start();
+    var stopped = false;
+    defer if (!stopped) rig.stop();
+    const violations = gpu.gpu_counters.violations;
+    {
+        // The host composes the frame with the window open: the load defers, Effekseer must still hold a resolvable handle.
+        gpu.Guard.compose_open = true;
+        defer gpu.Guard.compose_open = false;
+        const effect = try rig.load(laser, 10);
+        defer effect.release();
+        _ = rig.manager.play(effect, 64, 64, 0);
+        for (0..40) |_| rig.manager.update(1.0 / 60.0);
+        gpu.Guard.compose_open = false;
+        const fx: gpu.Layer = .{ .external = try rig.manager.externalLayer(0) };
+        try rig.render(&.{fx}, .{ .r = 0, .g = 0, .b = 0, .a = 255 });
+        try std.testing.expect(rig.drawn().len > 0);
+        try std.testing.expect(rig.changed(.{ .r = 0, .g = 0, .b = 0, .a = 255 }).count > 100);
+        try std.testing.expect(rig.drawer.residentBytes() > 12);
+    }
+    try std.testing.expectEqual(violations, gpu.gpu_counters.violations);
+    // Everything the manager held goes back through the drawer: its textures (and the effect's) leave the resident count.
+    rig.manager.deinit();
+    rig.target.deinit();
+    stopped = true;
+    // Only the drawer's own 1x1 solid texture (4 bytes) is left.
+    try std.testing.expectEqual(@as(u64, 4), rig.drawer.residentBytes());
+    rig.drawer.deinit();
+    rig.device.deinit();
+    sdl.SDL_Quit();
 }

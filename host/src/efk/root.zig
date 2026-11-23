@@ -170,17 +170,25 @@ fn readTrampoline(user: ?*anyopaque, path: [*c]const u8, data: [*c]?*const anyop
 fn textureCreate(user: ?*anyopaque, data: ?*const anyopaque, size: usize, mipmaps: bool, width: [*c]i32, height: [*c]i32) callconv(.c) ?*anyopaque {
     const state: *render.State = @ptrCast(@alignCast(user.?));
     const bytes = @as([*]const u8, @ptrCast(data.?))[0..size];
+    const record = state.allocator.create(render.EffectTexture) catch return null;
+    // Inside `Game.frame` the drawer defers the load: the texture is a token until the frame boundary, which every draw
+    // resolves (`render.State.textureFor`), so Effekseer's handle is our record, never a raw SDL texture.
     const texture = state.drawer.loadImage(bytes, .{ .mips = mipmaps }) catch |err| {
+        state.allocator.destroy(record);
         sdl.SDL_Log("Effekseer: texture not loaded: %s", @errorName(err).ptr);
         return null;
     };
+    record.* = .{ .texture = texture };
     width.* = @intCast(texture.width);
     height.* = @intCast(texture.height);
-    return texture.handle;
+    return record;
 }
 
 fn textureDestroy(user: ?*anyopaque, texture: ?*anyopaque) callconv(.c) void {
-    sdl.SDL_ReleaseGPUTexture(@ptrCast(user.?), @ptrCast(texture.?));
+    const state: *render.State = @ptrCast(@alignCast(user.?));
+    const record: *render.EffectTexture = @ptrCast(@alignCast(texture.?));
+    state.drawer.releaseTexture(record.texture);
+    state.allocator.destroy(record);
 }
 
 fn logMessage(_: ?*anyopaque, message: [*c]const u8) callconv(.c) void {
@@ -208,7 +216,7 @@ pub const Manager = struct {
             .texture_create = textureCreate,
             .create_user = s,
             .texture_destroy = textureDestroy,
-            .destroy_user = s.device,
+            .destroy_user = s,
             .log = logMessage,
             .log_user = null,
             .gpu_particles = s.gpu_particles,
@@ -376,8 +384,28 @@ pub const Manager = struct {
         const state = self.state orelse return error.NoRenderer;
         if (!state.gpu_particles) return;
         var frame: c.gk_efk_compute_frame = undefined;
-        try check(c.gk_efk_record_compute(self.ptr, &frame));
+        if (state.reserved) |reserved| {
+            frame = reserved;
+            state.reserved = null;
+        } else {
+            // Not reserved: the data textures are created now, inside the command buffer being recorded.
+            try check(c.gk_efk_record_compute(self.ptr, &frame));
+            try state.createDataTextures(&frame);
+        }
         try state.runCompute(self.ptr, cmd, &frame);
+    }
+
+    /// Records the GPU particle compute steps and creates the textures they sample, before the frame's command buffer
+    /// exists: a texture is not created while a command buffer is being recorded. The drawer calls it for every effects
+    /// layer before it acquires the frame's command buffer; code that drives `compute` itself should call it before
+    /// acquiring its own. `compute` then uses what this recorded.
+    pub fn reserve(self: Manager) !void {
+        const state = self.state orelse return error.NoRenderer;
+        if (!state.gpu_particles or state.reserved != null) return;
+        var frame: c.gk_efk_compute_frame = undefined;
+        try check(c.gk_efk_record_compute(self.ptr, &frame));
+        state.reserved = frame;
+        try state.createDataTextures(&frame);
     }
 
     /// Colour format of the render pass `draw` records into; the drawer sets it for its own passes. The default is the
@@ -413,7 +441,13 @@ pub const Manager = struct {
         return .{ .owner = state, .layer = layer, .vtable = &external_vtable };
     }
 
-    const external_vtable: host.gpu.ExternalLayer.VTable = .{ .prepare = externalPrepare, .finish = externalFinish, .draw = externalDraw };
+    const external_vtable: host.gpu.ExternalLayer.VTable = .{ .reserve = externalReserve, .prepare = externalPrepare, .finish = externalFinish, .draw = externalDraw };
+
+    fn externalReserve(owner: *anyopaque) anyerror!void {
+        const state: *render.State = @ptrCast(@alignCast(owner));
+        const manager: Manager = .{ .ptr = state.manager.?, .state = state };
+        try manager.reserve();
+    }
 
     fn externalPrepare(owner: *anyopaque, cmd: *sdl.SDL_GPUCommandBuffer, layer_mask: u32) anyerror!void {
         const state: *render.State = @ptrCast(@alignCast(owner));
@@ -457,7 +491,8 @@ pub const Manager = struct {
         const state = self.state orelse return error.NoRenderer;
         if (options.format) |format| state.format = format;
         state.fresh.clearRetainingCapacity();
-        const cmd = sdl.SDL_AcquireGPUCommandBuffer(state.device) orelse return error.GpuCommand;
+        const device = state.drawer.device;
+        const cmd = try device.command();
         var submitted = false;
         errdefer if (!submitted) {
             state.discardUploads();
@@ -478,7 +513,7 @@ pub const Manager = struct {
             }
         }
         submitted = true;
-        if (!sdl.SDL_SubmitGPUCommandBuffer(cmd)) {
+        if (!device.submit(cmd)) {
             state.discardUploads();
             return error.GpuSubmit;
         }

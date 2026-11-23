@@ -208,13 +208,26 @@ const Run = struct {
     }
 };
 
+/// The build step runs with the host's compose window open, as `Game.frame` does, so a GPU create or submit in it is
+/// counted as a violation (the gate in `bench.zig`) and a texture load defers to the frame boundary. `render` is the
+/// boundary: the drawer closes the window itself on `present`, here it is closed explicitly.
 fn drawRelay(rig: *Rig, scene: *const Scene) !render.Stats {
-    const frame = try rig.hud.frame(scene, &rig.draw);
+    host.gpu.Guard.compose_open = true;
+    const frame = rig.hud.frame(scene, &rig.draw) catch |err| {
+        host.gpu.Guard.compose_open = false;
+        return err;
+    };
+    host.gpu.Guard.compose_open = false;
     return rig.renderer.render(frame);
 }
 
 fn drawSiege(rig: *Rig, session: *const siege_view.Session) !render.Stats {
-    const frame = try rig.siege.frame(session, &rig.draw);
+    host.gpu.Guard.compose_open = true;
+    const frame = rig.siege.frame(session, &rig.draw) catch |err| {
+        host.gpu.Guard.compose_open = false;
+        return err;
+    };
+    host.gpu.Guard.compose_open = false;
     return rig.renderer.render(frame);
 }
 
