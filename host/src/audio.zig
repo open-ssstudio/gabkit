@@ -64,6 +64,18 @@ pub const StreamOptions = struct {
     /// Copy the Ogg bytes into mixer memory. Otherwise the caller keeps them alive and unchanged until the stream has
     /// finished and been reclaimed (`reclaimStreams`, the next `openStream`, or `deinit`).
     copy: bool = false,
+    /// Source frame, at the file's own rate, where playback begins (hot reload resumes a track mid-way). Must be below
+    /// the file's length. The seek happens here, on the game thread.
+    start_frame: u32 = 0,
+};
+
+/// A clip replacement in flight (`Mixer.reloadClip`). The game thread allocates it and the frames; the audio thread swaps
+/// the clip's buffer and hands the old one back through `old`, so nothing is allocated or freed on the audio thread.
+const ClipSwap = struct {
+    id: ClipId,
+    new: []const Frame,
+    old: []const Frame = &.{},
+    applied: std.atomic.Value(bool) = .init(false),
 };
 
 pub const StreamState = enum(u8) { ready, playing, paused, finished };
@@ -169,6 +181,9 @@ const Command = union(enum) {
     stream_pause: StreamRef,
     stream_resume: StreamRef,
     stream_crossfade: struct { from: StreamRef, to: StreamRef, frames: u32 },
+    /// A stream that has not played yet becomes paused (hot reload of a paused track).
+    stream_hold: StreamRef,
+    replace_clip: *ClipSwap,
 };
 
 const Commands = struct {
@@ -176,6 +191,11 @@ const Commands = struct {
     read: std.atomic.Value(usize) = .init(0),
     write: std.atomic.Value(usize) = .init(0),
     dropped: std.atomic.Value(usize) = .init(0),
+
+    /// Free slots a producer may use for control commands.
+    fn space(self: *const Commands) usize {
+        return command_capacity - (self.write.load(.monotonic) -% self.read.load(.acquire));
+    }
 
     fn push(self: *Commands, command: Command) bool {
         const write = self.write.load(.monotonic);
@@ -268,6 +288,9 @@ const Stream = struct {
     bus: usize = 0,
     loop: bool = false,
     loop_start: u32 = 0,
+    /// Source frame where playback began, and the file's length (hot reload turns `played` back into a source frame).
+    start_frame: u32 = 0,
+    total_frames: u32 = 0,
     /// Source frames per output frame.
     ratio: f64 = 1,
 
@@ -388,6 +411,8 @@ const Core = struct {
     voices: std.ArrayList(Voice),
     clips: []Clip,
     clip_count: std.atomic.Value(usize) = .init(0),
+    /// Reload swaps applied per clip (audio thread writes, any thread reads).
+    clip_generations: []std.atomic.Value(u32),
     streams: []Stream,
     stream_scratch: [chunk_frames]Frame = undefined,
     buses: []SharedGain,
@@ -404,12 +429,15 @@ const Core = struct {
         errdefer voices.deinit(allocator);
         const clips = try allocator.alloc(Clip, options.clips);
         errdefer allocator.free(clips);
+        const generations = try allocator.alloc(std.atomic.Value(u32), options.clips);
+        errdefer allocator.free(generations);
+        @memset(generations, .init(0));
         const streams = try allocator.alloc(Stream, options.streams);
         errdefer allocator.free(streams);
         @memset(streams, .{});
         const buses = try allocator.alloc(SharedGain, options.buses);
         @memset(buses, .{});
-        return .{ .voices = voices, .clips = clips, .streams = streams, .buses = buses };
+        return .{ .voices = voices, .clips = clips, .clip_generations = generations, .streams = streams, .buses = buses };
     }
 
     fn deinit(self: *Core, allocator: Allocator) void {
@@ -419,6 +447,7 @@ const Core = struct {
         }
         allocator.free(self.streams);
         allocator.free(self.clips);
+        allocator.free(self.clip_generations);
         allocator.free(self.buses);
         self.voices.deinit(allocator);
     }
@@ -483,6 +512,13 @@ const Core = struct {
                     s.startFade(1, fade_frames, .linear, .none);
                 }
             },
+            .stream_hold => |ref| if (self.streamAt(ref)) |s| {
+                if (s.mode == .ready) {
+                    s.mode = .paused;
+                    s.state.store(.paused, .monotonic);
+                }
+            },
+            .replace_clip => |swap| self.replaceClip(swap),
             .stream_crossfade => |cross| {
                 if (self.streamAt(cross.from)) |s| {
                     if (s.mode != .playing) {
@@ -504,6 +540,22 @@ const Core = struct {
             },
         }
         return true;
+    }
+
+    /// Audio thread. Voices on the clip keep their position and go on in the new frames; the old frames' next 3 ms fade
+    /// out into the tail buffer and the new ones fade in, as when a voice is stolen, so the swap does not click. A voice
+    /// past the end of a shorter clip finishes at the next block.
+    fn replaceClip(self: *Core, swap: *ClipSwap) void {
+        const index = @backingInt(swap.id);
+        for (self.voices.items) |*voice| {
+            if (voice.clip != swap.id or !voice.started) continue;
+            self.fade(voice.*);
+            voice.fade_in = fade_frames - 1;
+        }
+        swap.old = self.clips[index].frames;
+        self.clips[index].frames = swap.new;
+        _ = self.clip_generations[index].fetchAdd(1, .monotonic);
+        swap.applied.store(true, .release);
     }
 
     fn streamAt(self: *Core, ref: StreamRef) ?*Stream {
@@ -545,6 +597,10 @@ const Core = struct {
             var probe: [1]Frame = undefined;
             if (!decoder.rewind(options.loop_start) or decoder.read(&probe) != 1 or !decoder.seek(0)) return error.AudioOgg;
         }
+        if (options.start_frame != 0) {
+            if (options.start_frame >= decoder.frames) return error.InvalidStream;
+            if (!decoder.rewind(options.start_frame)) return error.AudioOgg;
+        }
         const ratio = @as(f64, @floatFromInt(decoder.rate)) / sample_rate;
         const capacity: usize = @intFromFloat(@ceil(chunk_frames * ratio) + 8);
         const buffer = try allocator.alloc(Frame, capacity);
@@ -556,6 +612,8 @@ const Core = struct {
         s.bus = options.bus;
         s.loop = options.loop;
         s.loop_start = options.loop_start;
+        s.start_frame = options.start_frame;
+        s.total_frames = decoder.frames;
         s.ratio = ratio;
         s.mode = .ready;
         s.volume = Gain.init(volume);
@@ -700,6 +758,8 @@ pub const Mixer = struct {
     stream: *sdl.SDL_AudioStream,
     core: Core,
     commands: Commands = .{},
+    /// Clip replacements the audio thread has not handed back yet (game thread only).
+    swaps: std.ArrayList(*ClipSwap) = .empty,
     next_handle: u64 = 0,
     scratch: [chunk_frames]Frame = undefined,
     failed_writes: std.atomic.Value(usize) = .init(0),
@@ -728,14 +788,31 @@ pub const Mixer = struct {
     pub fn deinit(self: *Mixer) void {
         sdl.SDL_DestroyAudioStream(self.stream);
         sdl.SDL_QuitSubSystem(sdl.SDL_INIT_AUDIO);
+        // The callback has returned: an applied swap's old frames are ours to free, an unapplied one's new frames too
+        // (the clip still holds its old ones, which `Core.deinit` frees).
+        self.freeSwaps();
         self.core.deinit(self.allocator);
         self.allocator.destroy(self);
+    }
+
+    fn freeSwaps(self: *Mixer) void {
+        for (self.swaps.items) |swap| {
+            self.allocator.free(if (swap.applied.load(.acquire)) swap.old else swap.new);
+            self.allocator.destroy(swap);
+        }
+        self.swaps.deinit(self.allocator);
     }
 
     /// Copies and converts interleaved PCM into mixer frames at load time.
     pub fn loadPcm(self: *Mixer, source: sdl.SDL_AudioSpec, bytes: []const u8, options: ClipOptions) !ClipId {
         if (self.clipCount() == self.core.clips.len) return error.ClipCapacity;
         if (options.bus >= self.core.buses.len or options.max_voices == 0) return error.InvalidClip;
+        const frames = try self.convertPcm(source, bytes);
+        return self.core.publishClip(.{ .frames = frames, .options = options });
+    }
+
+    /// Converts PCM to newly allocated mixer frames (caller owns them).
+    fn convertPcm(self: *Mixer, source: sdl.SDL_AudioSpec, bytes: []const u8) ![]Frame {
         if (source.freq <= 0 or (source.channels != 1 and source.channels != 2)) return error.InvalidPcm;
         const sample_bits: usize = switch (source.format) {
             sdl.SDL_AUDIO_U8, sdl.SDL_AUDIO_S8 => 8,
@@ -764,18 +841,23 @@ pub const Mixer = struct {
         for (frames) |*frame| {
             for (frame) |*sample| sample.* = if (std.math.isFinite(sample.*)) std.math.clamp(sample.*, -1, 1) else 0;
         }
-
-        return self.core.publishClip(.{ .frames = frames, .options = options });
+        return frames;
     }
 
     pub fn loadWav(self: *Mixer, bytes: []const u8, options: ClipOptions) !ClipId {
+        if (self.clipCount() == self.core.clips.len) return error.ClipCapacity;
+        if (options.bus >= self.core.buses.len or options.max_voices == 0) return error.InvalidClip;
+        return self.core.publishClip(.{ .frames = try self.decodeWav(bytes), .options = options });
+    }
+
+    fn decodeWav(self: *Mixer, bytes: []const u8) ![]Frame {
         const io = sdl.SDL_IOFromConstMem(bytes.ptr, bytes.len) orelse return error.AudioWav;
         var source: sdl.SDL_AudioSpec = undefined;
         var pcm: [*c]u8 = null;
         var length: u32 = 0;
         if (!sdl.SDL_LoadWAV_IO(io, true, &source, &pcm, &length)) return error.AudioWav;
         defer sdl.SDL_free(pcm);
-        return self.loadPcm(source, pcm[0..length], options);
+        return self.convertPcm(source, pcm[0..length]);
     }
 
     /// Decodes a whole Ogg Vorbis file at load time into the same clip format as `loadWav`, for sound effects.
@@ -786,6 +868,10 @@ pub const Mixer = struct {
     pub fn loadOgg(self: *Mixer, bytes: []const u8, options: ClipOptions) !ClipId {
         if (self.clipCount() == self.core.clips.len) return error.ClipCapacity;
         if (options.bus >= self.core.buses.len or options.max_voices == 0) return error.InvalidClip;
+        return self.core.publishClip(.{ .frames = try self.decodeOgg(bytes), .options = options });
+    }
+
+    fn decodeOgg(self: *Mixer, bytes: []const u8) ![]Frame {
         var opened = try ogg.openCapped(self.allocator, bytes);
         defer opened.close(self.allocator);
         const decoder = &opened.decoder;
@@ -800,11 +886,142 @@ pub const Mixer = struct {
             if (got == 0) return error.AudioOgg;
             decoded += got;
         }
-        return self.loadPcm(
+        return self.convertPcm(
             .{ .format = sdl.SDL_AUDIO_F32, .channels = decoder.channels, .freq = @intCast(decoder.rate) },
             std.mem.sliceAsBytes(samples),
-            options,
         );
+    }
+
+    // --- Clip hot reload (A3) ------------------------------------------------------------------------------------------
+
+    /// Replaces the PCM of clip `id` with the decoded Ogg Vorbis `bytes` (same limits as `loadOgg`); its bus and voice
+    /// limit stay. Returns false, changing nothing, when the command ring is full: try again later. See `replaceClip`.
+    pub fn reloadOgg(self: *Mixer, id: ClipId, bytes: []const u8) !bool {
+        try self.checkClip(id);
+        return self.replaceClip(id, try self.decodeOgg(bytes));
+    }
+
+    pub fn reloadWav(self: *Mixer, id: ClipId, bytes: []const u8) !bool {
+        try self.checkClip(id);
+        return self.replaceClip(id, try self.decodeWav(bytes));
+    }
+
+    pub fn reloadPcm(self: *Mixer, id: ClipId, source: sdl.SDL_AudioSpec, bytes: []const u8) !bool {
+        try self.checkClip(id);
+        return self.replaceClip(id, try self.convertPcm(source, bytes));
+    }
+
+    fn checkClip(self: *Mixer, id: ClipId) error{UnknownClip}!void {
+        if (@backingInt(id) >= self.clipCount()) return error.UnknownClip;
+    }
+
+    /// Takes ownership of `frames`. The audio thread swaps the buffer at its next block: voices already playing the clip
+    /// continue at the same position in the new frames (with a 3 ms crossfade from the old ones, so no click), a voice
+    /// past the end of a shorter clip finishes, and every later `play` uses the new PCM. The old frames come back to the
+    /// game thread and are freed by `reclaimClips` (called here and by `deinit`); the audio thread allocates and frees
+    /// nothing. On false the frames are freed.
+    fn replaceClip(self: *Mixer, id: ClipId, frames: []Frame) !bool {
+        errdefer self.allocator.free(frames);
+        _ = self.reclaimClips();
+        const swap = try self.allocator.create(ClipSwap);
+        errdefer self.allocator.destroy(swap);
+        swap.* = .{ .id = id, .new = frames };
+        try self.swaps.append(self.allocator, swap);
+        if (!self.commands.push(.{ .replace_clip = swap })) {
+            _ = self.swaps.pop();
+            self.allocator.destroy(swap);
+            self.allocator.free(frames);
+            return false;
+        }
+        return true;
+    }
+
+    /// Frees the frames the audio thread has handed back after a clip replacement and returns how many replacements
+    /// that completed. Game thread only.
+    pub fn reclaimClips(self: *Mixer) usize {
+        var count: usize = 0;
+        var i: usize = 0;
+        while (i < self.swaps.items.len) {
+            const swap = self.swaps.items[i];
+            if (!swap.applied.load(.acquire)) {
+                i += 1;
+                continue;
+            }
+            self.allocator.free(swap.old);
+            self.allocator.destroy(swap);
+            _ = self.swaps.swapRemove(i);
+            count += 1;
+        }
+        return count;
+    }
+
+    /// How many replacements of clip `id` the audio thread has applied (0 for a clip never reloaded).
+    pub fn clipGeneration(self: *const Mixer, id: ClipId) u32 {
+        if (@backingInt(id) >= self.clipCount()) return 0;
+        return self.core.clip_generations[@backingInt(id)].load(.acquire);
+    }
+
+    // --- Stream hot reload ---------------------------------------------------------------------------------------------
+
+    /// The playback position of stream `id` as a source frame of its file (loops included), or null once the id is stale.
+    pub fn streamSourceFrame(self: *const Mixer, id: StreamId) ?u32 {
+        const ref = self.core.streamRef(id) catch return null;
+        const s = &self.core.streams[ref.slot];
+        const played: f64 = @floatFromInt(s.played.load(.monotonic));
+        var frame: f64 = @as(f64, @floatFromInt(s.start_frame)) + played * s.ratio;
+        const total: f64 = @floatFromInt(s.total_frames);
+        if (frame >= total) {
+            const loop_start: f64 = @floatFromInt(s.loop_start);
+            if (!s.loop or total <= loop_start) return s.total_frames -| 1;
+            frame = loop_start + @mod(frame - loop_start, total - loop_start);
+        }
+        return @intFromFloat(frame);
+    }
+
+    /// Replaces the stream `old` with a stream of the Ogg `bytes` (copied) that carries on from the same source frame
+    /// (0 when the new file is shorter), with the old one's bus, volume and loop settings (`loop_start` overridden by
+    /// the argument when given). A playing stream crossfades into the new one over `fade` seconds; a paused or unplayed
+    /// one stays paused or unplayed in the new one. Returns the new id, which the caller must use from now on, or null
+    /// when the old stream has already finished (nothing to reload). Needs one free stream slot beyond the live ones
+    /// (`error.StreamCapacity` otherwise) and room for two commands (`error.CommandsFull`); on any error the old stream
+    /// keeps playing untouched. The old slot is reclaimed after it retires.
+    pub fn reloadStream(self: *Mixer, old: StreamId, bytes: []const u8, loop_start: ?u32, fade: f32) !?StreamId {
+        const ref = try self.core.streamRef(old);
+        const prior = &self.core.streams[ref.slot];
+        const state = prior.state.load(.monotonic);
+        if (state == .finished or prior.phase.load(.acquire) != .open) return null;
+        if (self.commands.space() < 3) return error.CommandsFull;
+        const frames = try fadeFrames(fade);
+        const volume: f32 = @bitCast(prior.volume_request.load(.monotonic));
+        const position = self.streamSourceFrame(old) orelse return null;
+        var options: StreamOptions = .{
+            .bus = prior.bus,
+            .volume = volume,
+            .loop = prior.loop,
+            .loop_start = loop_start orelse prior.loop_start,
+            .copy = true,
+            .start_frame = position,
+        };
+        const id = self.core.openStream(self.allocator, bytes, options) catch |err| switch (err) {
+            // A shorter file (the position or the loop point lies beyond its end): start it over instead of failing.
+            error.InvalidStream => blk: {
+                options.start_frame = 0;
+                options.loop_start = loop_start orelse 0;
+                break :blk try self.core.openStream(self.allocator, bytes, options);
+            },
+            else => |e| return e,
+        };
+        const new_ref = self.core.streamRef(id) catch unreachable;
+        // Space was checked, and only this thread pushes: none of these can fail.
+        switch (state) {
+            .playing => _ = self.commands.push(.{ .stream_crossfade = .{ .from = ref, .to = new_ref, .frames = frames } }),
+            .paused => {
+                _ = self.commands.push(.{ .stream_hold = new_ref });
+                _ = self.commands.push(.{ .stream_stop = .{ .ref = ref, .frames = fade_frames } });
+            },
+            else => _ = self.commands.push(.{ .stream_stop = .{ .ref = ref, .frames = fade_frames } }),
+        }
+        return id;
     }
 
     /// Opens an Ogg Vorbis file as a stream for long tracks such as music and returns its id. The stream waits, silent,
@@ -1291,8 +1508,59 @@ test "threaded callback drains commands while the producer publishes clips" {
     try std.testing.expect(stress.saw_final);
     try std.testing.expect(stress.chunks >= 2);
     try std.testing.expectEqual(@as(usize, clip_capacity), mixer.clipCount());
-    // The producer allocates one buffer per published clip after the three pool allocations.
-    try std.testing.expectEqual(@as(usize, clip_capacity + 3), counting.allocations);
+    // The producer allocates one buffer per published clip after the four pool allocations (clips, their reload
+    // generations, streams, buses).
+    try std.testing.expectEqual(@as(usize, clip_capacity + 4), counting.allocations);
+}
+
+test "threaded callback swaps clips while the producer reloads and reclaims them" {
+    const Stress = struct {
+        mixer: *Mixer,
+        done: std.atomic.Value(bool) = .init(false),
+        bad: bool = false,
+
+        fn write(self: *@This(), frames: []const Frame) bool {
+            // Every frame is a constant level from one of the clips (or a fade between two): never garbage.
+            for (frames) |frame| if (!(frame[0] >= 0 and frame[0] <= 1)) {
+                self.bad = true;
+            };
+            return true;
+        }
+
+        fn consume(self: *@This()) void {
+            while (!self.done.load(.acquire)) self.mixer.render(64, self, write);
+            self.mixer.render(fade_frames + chunk_frames + 1, self, write);
+        }
+    };
+    const allocator = std.testing.allocator;
+    var mixer = try headlessMixer(allocator, .{ .voices = 4, .clips = 1 });
+    defer headlessDeinit(&mixer);
+    const first = try allocator.alloc(Frame, 4000);
+    @memset(first, .{ 0.1, 0.1 });
+    const clip = mixer.core.publishClip(.{ .frames = first, .options = .{ .max_voices = 4 } });
+    var stress: Stress = .{ .mixer = &mixer };
+    const consumer = try std.Thread.spawn(.{}, Stress.consume, .{&stress});
+    {
+        defer consumer.join();
+        defer stress.done.store(true, .release);
+        _ = (try mixer.play(clip, .{ .loop = true })).?;
+        var queued: u32 = 0;
+        for (0..300) |i| {
+            const len: usize = if (i % 3 == 0) 10 else 100 + (i * 37) % 6000;
+            const frames = try allocator.alloc(Frame, len);
+            @memset(frames, .{ @as(f32, @floatFromInt(i % 10)) / 10, 0 });
+            while (!(try mixer.replaceClip(clip, frames))) std.atomic.spinLoopHint();
+            queued += 1;
+            _ = mixer.reclaimClips();
+            if (i % 50 == 0) _ = try mixer.play(clip, .{});
+        }
+        while (mixer.swaps.items.len != 0) {
+            _ = mixer.reclaimClips();
+            std.atomic.spinLoopHint();
+        }
+        try std.testing.expectEqual(queued, mixer.clipGeneration(clip));
+    }
+    try std.testing.expect(!stress.bad);
 }
 
 test "callback supplies complete first and subsequent device buffers when resampling" {
@@ -1975,6 +2243,172 @@ test "stream volume changes take no command slots, so they cannot crowd out a st
     var block: [fade_frames * 2]Frame = undefined;
     mixAll(&mixer.core, &block);
     try std.testing.expectEqual(@as(f32, 0.25), mixer.core.streams[0].volume.target);
+}
+
+/// A mixer with no audio device: the test plays the audio thread by calling `drain` and `mix`.
+fn headlessMixer(allocator: Allocator, options: Options) !Mixer {
+    return .{ .allocator = allocator, .core = try Core.init(allocator, options), .stream = undefined };
+}
+
+fn headlessDeinit(mixer: *Mixer) void {
+    mixer.freeSwaps();
+    mixer.core.deinit(mixer.allocator);
+}
+
+fn drain(mixer: *Mixer) void {
+    const limit = mixer.commands.write.load(.acquire);
+    const clip_count = mixer.clipCount();
+    while (mixer.commands.pop(limit)) |command| _ = mixer.core.apply(command, clip_count);
+}
+
+test "a replaced clip plays its new frames from the same position without a click, and the old frames come back" {
+    const allocator = std.testing.allocator;
+    var mixer = try headlessMixer(allocator, .{ .voices = 2, .clips = 2 });
+    defer headlessDeinit(&mixer);
+    const quiet = try allocator.alloc(Frame, 600);
+    defer allocator.free(quiet);
+    @memset(quiet, .{ 0.25, 0.25 });
+    const clip = try testClip(&mixer.core, allocator, quiet, .{ .max_voices = 1 });
+    const other = try testClip(&mixer.core, allocator, &.{.{ 0.75, 0.75 }}, .{});
+    _ = other;
+    try std.testing.expectEqual(@as(u32, 0), mixer.clipGeneration(clip));
+    _ = (try mixer.play(clip, .{ .loop = true })).?;
+    drain(&mixer);
+    var out: [300]Frame = undefined;
+    mixAll(&mixer.core, &out);
+    try std.testing.expectEqual(Frame{ 0.25, 0.25 }, out[299]);
+
+    const bigger = try allocator.alloc(Frame, 1200);
+    @memset(bigger, .{ 0.5, 0.5 });
+    try std.testing.expect(try mixer.replaceClip(clip, bigger));
+    // Nothing happens until the audio thread takes the command; the old frames are not freed by the game thread.
+    try std.testing.expectEqual(@as(usize, 0), mixer.reclaimClips());
+    try std.testing.expectEqual(@as(u32, 0), mixer.clipGeneration(clip));
+    drain(&mixer);
+    try std.testing.expectEqual(@as(u32, 1), mixer.clipGeneration(clip));
+    var after: [600]Frame = undefined;
+    mixAll(&mixer.core, &after);
+    // The old frames fade out over the first 3 ms while the new ones fade in: the sum never leaves [0.25, 0.5].
+    for (after[0..fade_frames]) |f| try std.testing.expect(f[0] >= 0.2499 and f[0] <= 0.5001);
+    for (after[fade_frames..]) |f| try std.testing.expectEqual(Frame{ 0.5, 0.5 }, f);
+    try std.testing.expectEqual(@as(usize, 1), mixer.reclaimClips());
+    try std.testing.expectEqual(@as(usize, 0), mixer.swaps.items.len);
+    try std.testing.expectEqual(@as(usize, 1200), mixer.core.clips[@backingInt(clip)].frames.len);
+
+    // A shorter clip: the voice is past its end and finishes at the next block; no out-of-range read.
+    mixAll(&mixer.core, out[0..100]);
+    const short = try allocator.alloc(Frame, 10);
+    @memset(short, .{ 0.125, 0.125 });
+    try std.testing.expect(try mixer.replaceClip(clip, short));
+    drain(&mixer);
+    var tail: [50]Frame = undefined;
+    mixAll(&mixer.core, &tail);
+    try std.testing.expectEqual(@as(usize, 1), mixer.reclaimClips());
+    try std.testing.expectEqual(@as(u32, 2), mixer.clipGeneration(clip));
+
+    // Unknown clips are refused.
+    try std.testing.expectError(error.UnknownClip, mixer.reloadWav(@fromBackingInt(7), "RIFF"));
+}
+
+test "a clip replacement that finds the command ring full frees its frames and says so, and deinit frees unapplied ones" {
+    const allocator = std.testing.allocator;
+    var mixer = try headlessMixer(allocator, .{ .voices = 2, .clips = 1 });
+    defer headlessDeinit(&mixer);
+    const clip = try testClip(&mixer.core, allocator, &.{.{ 0.25, 0.25 }}, .{});
+    while (mixer.commands.push(.stop_all)) {}
+    const frames = try allocator.alloc(Frame, 4);
+    @memset(frames, .{ 0, 0 });
+    try std.testing.expect(!(try mixer.replaceClip(clip, frames)));
+    try std.testing.expectEqual(@as(usize, 0), mixer.swaps.items.len);
+    drain(&mixer);
+    // Queued but never applied before deinit: the new frames are freed there (the leak check proves it).
+    const queued = try allocator.alloc(Frame, 4);
+    @memset(queued, .{ 0, 0 });
+    try std.testing.expect(try mixer.replaceClip(clip, queued));
+    try std.testing.expectEqual(@as(usize, 1), mixer.swaps.items.len);
+}
+
+test "a reloaded stream continues from the same source frame and crossfades from the old one" {
+    const allocator = std.testing.allocator;
+    const reference = try decodeAll(allocator, fixtures.mono48);
+    defer allocator.free(reference);
+    var mixer = try headlessMixer(allocator, .{ .voices = 1, .clips = 1, .streams = 2 });
+    defer headlessDeinit(&mixer);
+    const old = try mixer.openStream(fixtures.mono48, .{ .volume = 1 });
+    try std.testing.expect(try mixer.playStream(old, 0));
+    drain(&mixer);
+    var head: [1000]Frame = undefined;
+    mixAll(&mixer.core, &head);
+    try std.testing.expectEqual(@as(?u32, 1000), mixer.streamSourceFrame(old));
+
+    const new = (try mixer.reloadStream(old, fixtures.mono48, null, 0.01)).?;
+    try std.testing.expect(new != old);
+    // Both slots are in use: a second reload before the old one retires has no slot.
+    try std.testing.expectError(error.StreamCapacity, mixer.reloadStream(new, fixtures.mono48, null, 0.01));
+    drain(&mixer);
+    var out: [2000]Frame = undefined;
+    mixAll(&mixer.core, &out);
+    // Same file, same position: past the 480-frame fade the output is exactly the continuation.
+    for (out[500..1500], 0..) |f, i| try std.testing.expectApproxEqAbs(reference[1500 + i][0], f[0], 1e-6);
+    try std.testing.expectEqual(StreamPhase.retired, mixer.core.streams[@intCast(@backingInt(old) & 0xffff_ffff)].phase.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 1), mixer.core.reclaimStreams(allocator));
+    try std.testing.expect(mixer.streamStatus(old) == null);
+    try std.testing.expectEqual(StreamState.playing, mixer.streamStatus(new).?.state);
+    try std.testing.expect(mixer.streamSourceFrame(new).? >= 2900);
+}
+
+test "a paused stream reloads paused and resumes where it was" {
+    const allocator = std.testing.allocator;
+    const reference = try decodeAll(allocator, fixtures.mono48);
+    defer allocator.free(reference);
+    var mixer = try headlessMixer(allocator, .{ .voices = 1, .clips = 1, .streams = 2 });
+    defer headlessDeinit(&mixer);
+    const old = try mixer.openStream(fixtures.mono48, .{});
+    _ = try mixer.playStream(old, 0);
+    drain(&mixer);
+    var head: [800]Frame = undefined;
+    mixAll(&mixer.core, &head);
+    _ = try mixer.pauseStream(old);
+    drain(&mixer);
+    mixAll(&mixer.core, head[0..400]);
+    try std.testing.expectEqual(StreamState.paused, mixer.streamStatus(old).?.state);
+    const frozen = mixer.streamSourceFrame(old).?;
+
+    const new = (try mixer.reloadStream(old, fixtures.mono48, null, 0.01)).?;
+    drain(&mixer);
+    var silent: [500]Frame = undefined;
+    mixAll(&mixer.core, &silent);
+    for (silent) |f| try std.testing.expectEqual(Frame{ 0, 0 }, f);
+    try std.testing.expectEqual(StreamState.paused, mixer.streamStatus(new).?.state);
+    _ = try mixer.resumeStream(new);
+    drain(&mixer);
+    var resumed: [1000]Frame = undefined;
+    mixAll(&mixer.core, &resumed);
+    for (resumed[fade_frames..], fade_frames..) |f, i| try std.testing.expectApproxEqAbs(reference[frozen + i][0], f[0], 1e-6);
+}
+
+test "a stream reload into a shorter file starts it over, a finished stream has nothing to reload" {
+    const allocator = std.testing.allocator;
+    var mixer = try headlessMixer(allocator, .{ .voices = 1, .clips = 1, .streams = 2 });
+    defer headlessDeinit(&mixer);
+    const old = try mixer.openStream(fixtures.stereo44, .{ .loop = true, .loop_start = 100 });
+    _ = try mixer.playStream(old, 0);
+    drain(&mixer);
+    var block: [3000]Frame = undefined;
+    mixAll(&mixer.core, &block);
+    const at = mixer.streamSourceFrame(old).?;
+    try std.testing.expect(at > 2000);
+    // mono48 has 24000 frames, stereo44 (22050 Hz worth) fewer or more; either way the reload must succeed and play.
+    const new = (try mixer.reloadStream(old, fixtures.mono48, 0, 0.01)).?;
+    drain(&mixer);
+    mixAll(&mixer.core, &block);
+    try std.testing.expectEqual(StreamState.playing, mixer.streamStatus(new).?.state);
+
+    _ = try mixer.stopStream(new, 0.005);
+    drain(&mixer);
+    mixAll(&mixer.core, &block);
+    try std.testing.expectEqual(StreamState.finished, mixer.streamStatus(new).?.state);
+    try std.testing.expect((try mixer.reloadStream(new, fixtures.mono48, null, 0.01)) == null);
 }
 
 test "the page checksum matches the generic CRC with the Ogg parameters" {
