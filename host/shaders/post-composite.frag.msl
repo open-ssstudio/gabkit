@@ -1,0 +1,66 @@
+// GabKit source SHA-256: 550538a3c5dd9fa886216a5bd07093cbf77b193b29a08050b2befc58a1d886cc
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct Params
+{
+    float4 flash;
+    float4 vignette;
+    float4 shape;
+    float4 grade;
+};
+
+struct main0_out
+{
+    float4 pixel [[color(0)]];
+};
+
+struct main0_in
+{
+    float2 uv [[user(locn0)]];
+};
+
+static inline __attribute__((always_inline))
+float3 gradeColor(thread const float3& c, constant Params& _18, texture2d<float> lut, sampler lutSmplr)
+{
+    float n = _18.grade.x;
+    float3 p = fast::clamp(c, float3(0.0), float3(1.0)) * (n - 1.0);
+    float slice = fast::min(floor(p.z), n - 2.0);
+    float t = p.z - slice;
+    float2 inv = float2(1.0 / (n * n), 1.0 / n);
+    float y = (p.y + 0.5) * inv.y;
+    float x0 = (((slice * n) + p.x) + 0.5) * inv.x;
+    float x1 = x0 + (n * inv.x);
+    float3 _106 = mix(lut.sample(lutSmplr, float2(x0, y)).xyz, lut.sample(lutSmplr, float2(x1, y)).xyz, float3(t));
+    return _106;
+}
+
+fragment main0_out main0(main0_in in [[stage_in]], constant Params& _18 [[buffer(0)]], texture2d<float> world [[texture(0)]], texture2d<float> bloom [[texture(1)]], texture2d<float> lut [[texture(2)]], sampler worldSmplr [[sampler(0)]], sampler bloomSmplr [[sampler(1)]], sampler lutSmplr [[sampler(2)]])
+{
+    main0_out out = {};
+    float3 c = world.sample(worldSmplr, in.uv).xyz;
+    if (_18.shape.z > 0.0)
+    {
+        c += (bloom.sample(bloomSmplr, in.uv).xyz * _18.shape.z);
+    }
+    if (_18.shape.w > 0.0)
+    {
+        float3 param = c;
+        c = mix(c, gradeColor(param, _18, lut, lutSmplr), float3(_18.shape.w));
+    }
+    if (_18.vignette.w > 0.0)
+    {
+        float d = length(in.uv - float2(0.5)) * 1.41421353816986083984375;
+        c = mix(c, _18.vignette.xyz, float3(smoothstep(_18.shape.x, _18.shape.y, d) * _18.vignette.w));
+    }
+    if (_18.flash.w > 0.0)
+    {
+        c = mix(c, _18.flash.xyz, float3(_18.flash.w));
+    }
+    out.pixel = float4(fast::clamp(c, float3(0.0), float3(1.0)), 1.0);
+    return out;
+}

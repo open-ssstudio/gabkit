@@ -170,6 +170,8 @@ pub const Run = struct {
     external: bool = false,
     /// A particle-layer draw, vertex-less: `first` indexes the drawer's particle draws. Always `instanced` too.
     particles: bool = false,
+    /// The post composite, vertex-less: `first` indexes the drawer's post draws. Always `instanced` too.
+    post: bool = false,
 };
 
 pub const Batch = struct {
@@ -375,6 +377,12 @@ pub const Batch = struct {
     pub fn externalRun(batch: *Batch, texture: Texture, draw_index: u32) void {
         batch.instancedRun(texture, .sprite_point, false, draw_index);
         batch.runs[batch.run_count - 1].external = true;
+    }
+
+    /// Add the vertex-less run that draws the post composite. `texture` is any texture of the device.
+    pub fn postRun(batch: *Batch, texture: Texture, draw_index: u32) void {
+        batch.instancedRun(texture, .sprite_point, false, draw_index);
+        batch.runs[batch.run_count - 1].post = true;
     }
 
     fn nextRun(batch: *Batch, texture: Texture, sample: Sample, sprite_pipeline: SpritePipeline, straight: bool, clip: Clip, moving_clip: u32) *Run {

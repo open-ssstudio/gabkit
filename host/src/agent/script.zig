@@ -36,7 +36,7 @@ pub const WaitUntil = struct {
 /// `.{ .metric = "frame_ms", .op = .lt, .value = 16.6 }`. Metrics: frame_ms, cpu_ms, gpu_ms (approximate),
 /// fence_wait_ms, setup_ms, prepare_ms, staging_ms, acquire_ms, encode_ms, submit_ms, ticks, draws, vertices, quads,
 /// instances, uploads, upload_bytes, textures_created, texture_bytes_created, texture_bytes_resident, atlas_pages,
-/// material_switches, command_buffers, submits, violations, and `scope:NAME` (a `profiler.scope` in milliseconds). Needs the profiler
+/// material_switches, post_passes, command_buffers, submits, violations, and `scope:NAME` (a `profiler.scope` in milliseconds). Needs the profiler
 /// (`-Dprofiler`, on in Debug).
 pub const Budget = struct {
     metric: []const u8,

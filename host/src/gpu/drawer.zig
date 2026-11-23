@@ -9,6 +9,7 @@ const draw = ui.draw;
 const atlas = @import("atlas.zig");
 const batch = @import("batch.zig");
 const pipeline = @import("pipeline.zig");
+const postfx = @import("post.zig");
 const materials = @import("materials.zig");
 const dev = @import("device.zig");
 const profiler = @import("../profiler.zig");
@@ -22,6 +23,12 @@ pub const isDeviceLoss = dev.isDeviceLoss;
 pub const GpuCounters = dev.Counters;
 pub const gpu_counters = &dev.counters;
 pub const Texture = batch.Texture;
+/// Post-processing (docs/host.md "Render targets and post-processing").
+pub const PostQuality = postfx.Quality;
+pub const PostConfig = postfx.Config;
+pub const PostEffects = postfx.Effects;
+pub const PostParams = postfx.Params;
+pub const post_max_mips = postfx.max_mips;
 pub const TextureOptions = struct {
     mips: bool = false,
     /// Hot reload (A3): the texture is always created as a deferred token (even outside the compose window), so a later
@@ -245,6 +252,14 @@ pub const Layer = union(enum) {
     offscreen: struct { target: Offscreen, clear: ?draw.Color = black },
     /// Resume drawing to the primary target, preserving earlier primary layers.
     main,
+    /// Start the post-processed world: the layers after this one draw into the drawer's world target (the drawable's size
+    /// times the tier's scale, cleared to `Frame.clear`) until the matching `post`. Needs `enablePost`; with post off
+    /// (never enabled, or tier `.off`) it does nothing and the layers draw straight to the primary target.
+    post_world,
+    /// End the post-processed world: bloom, then one pass that composites the world target through the grade, vignette and
+    /// flash onto the primary target, opaque. The layers after it draw on top, crisp, in the same pass. Needs a
+    /// preceding `post_world`; does nothing when post is off.
+    post: postfx.Params,
 };
 
 pub const Frame = struct {
@@ -379,6 +394,12 @@ const WarmTracking = struct {
             if (!entry.found_existing) targets += 1;
             entry.value_ptr.* = true;
         };
+        // The world target and the bloom levels are attachments too.
+        for (drawer.passes.items) |pass| if (drawer.postAttachment(pass)) |texture| {
+            const entry = try tracking.textures.getOrPut(a, texture);
+            if (!entry.found_existing) targets += 1;
+            entry.value_ptr.* = true;
+        };
         try tracking.textures.put(a, drawer.solid.?.handle, false);
         var unallocated_arrays: usize = 0;
         for (drawer.arrays) |array| {
@@ -398,7 +419,8 @@ const WarmTracking = struct {
             .ui => |display| for (display.textures) |texture| {
                 if (texture) |sample| try tracking.addSample(drawer, sample);
             },
-            .offscreen, .main, .external => {},
+            .post => |p| if (p.grade.lut) |lut| try tracking.addSample(drawer, lut),
+            .offscreen, .main, .external, .post_world => {},
         };
         // The scratch upload, if used, occupies one of the spare entries.
         const texture_budget = options.textures orelse try std.math.add(usize, tracking.textures.count(), unallocated_arrays + 4);
@@ -645,6 +667,33 @@ const Target = struct {
     window: ?*sdl.SDL_Window = null,
     scratch: bool = false,
     format: sdl.SDL_GPUTextureFormat = dev.rgba,
+    /// The texture's size when it differs from `width` x `height`, the logical size layers draw in (the world target
+    /// of a tier below scale 1). Zero: the same.
+    pw: u32 = 0,
+    ph: u32 = 0,
+
+    fn physW(t: Target) u32 {
+        return if (t.pw != 0) t.pw else t.width;
+    }
+
+    fn physH(t: Target) u32 {
+        return if (t.ph != 0) t.ph else t.height;
+    }
+
+    /// `clip` in logical pixels as a scissor in the texture's pixels, rounded outwards.
+    fn scissor(t: Target, clip: batch.Clip) batch.Clip {
+        if (t.pw == 0 and t.ph == 0) return clip;
+        const w: i64 = t.width;
+        const h: i64 = t.height;
+        const pw: i64 = t.physW();
+        const ph: i64 = t.physH();
+        return .{
+            .left = @intCast(@divFloor(@as(i64, clip.left) * pw, w)),
+            .top = @intCast(@divFloor(@as(i64, clip.top) * ph, h)),
+            .right = @intCast(@min(pw, @divFloor(@as(i64, clip.right) * pw + w - 1, w))),
+            .bottom = @intCast(@min(ph, @divFloor(@as(i64, clip.bottom) * ph + h - 1, h))),
+        };
+    }
 };
 
 const RenderPass = struct {
@@ -652,6 +701,21 @@ const RenderPass = struct {
     clear: ?draw.Color,
     first_run: usize,
     end_run: usize = 0,
+    /// A pass of the post chain: the world pass (it has runs) or a bloom level (it has none; the shader draws it).
+    post: postfx.Pass = .none,
+    /// The `post_draws` entry whose parameters a bloom pass uses.
+    post_draw: u32 = 0,
+
+    /// The primary target's passes: they, and only they, can hold the retained UI prefix.
+    fn isMain(pass: RenderPass) bool {
+        return pass.offscreen == null and pass.post == .none;
+    }
+};
+
+const PostDraw = struct {
+    params: postfx.Params,
+    /// The bloom chain runs for this composite: its level 0 is bound.
+    bloom: bool,
 };
 
 /// Fingerprint every layer each frame and panic when contents changed without a revision bump: debug builds, or the
@@ -760,6 +824,8 @@ pub const Stats = struct {
     atlas_pages: usize = 0,
     /// Draws whose material differs from the previous draw's (the default material counts); each is a run break.
     material_switches: usize = 0,
+    /// Passes of the post chain: the bloom levels and the composite (0 with post off). The world pass is not counted.
+    post_passes: usize = 0,
 };
 
 /// What the drawer can observe about the window swapchain through SDL 3.4, which exposes neither
@@ -900,6 +966,11 @@ pub const Drawer = struct {
     sprite_draws: std.ArrayList(SpriteDraw) = .empty,
     particle_draws: std.ArrayList(ParticleDraw) = .empty,
     external_draws: std.ArrayList(ExternalLayer) = .empty,
+    /// Post composites of the frame being prepared (`Run.post` indexes it) and the post state: tier, targets.
+    post_draws: std.ArrayList(PostDraw) = .empty,
+    post: postfx.State = .{},
+    /// The prepared frame has a world pass: `ensurePost` makes its targets before the command buffer.
+    frame_post: bool = false,
     logged_external: bool = false,
     instance_count: u32 = 0,
     particle_count: u32 = 0,
@@ -1068,6 +1139,7 @@ pub const Drawer = struct {
         if (drawer.warm_atlas) |texture| sdl.SDL_ReleaseGPUTexture(gpu, texture);
         for (drawer.warm_targets.items) |target| sdl.SDL_ReleaseGPUTexture(gpu, target);
         if (drawer.warm_swapchain_target) |target| sdl.SDL_ReleaseGPUTexture(gpu, target);
+        drawer.post.release(drawer.device);
         drawer.pipelines.deinit(drawer.device);
         drawer.swapchain_pipelines.deinit(drawer.device);
         for (drawer.samplers) |s| if (s) |handle| sdl.SDL_ReleaseGPUSampler(gpu, handle);
@@ -1100,6 +1172,7 @@ pub const Drawer = struct {
         drawer.sprite_draws.deinit(drawer.allocator);
         drawer.particle_draws.deinit(drawer.allocator);
         drawer.external_draws.deinit(drawer.allocator);
+        drawer.post_draws.deinit(drawer.allocator);
         drawer.frame_materials.deinit(drawer.allocator);
         for (drawer.materials.owned) |bytes| drawer.allocator.free(bytes);
         drawer.command_positions.deinit(drawer.allocator);
@@ -1175,6 +1248,7 @@ pub const Drawer = struct {
             drawer.prefix = null;
             try drawer.prepareFrame(target, .{ .layers = with_sample, .clear = frame.clear });
         }
+        try drawer.ensurePost(target.width, target.height);
         if (drawer.paint_entries.items.len == 1) try drawer.paint_entries.append(drawer.allocator, .{});
         const paints = std.mem.sliceAsBytes(drawer.paint_entries.items);
         const ranges = [_]VertexRange{.{ .begin = 0, .end = drawer.batch.used }};
@@ -2064,6 +2138,8 @@ pub const Drawer = struct {
         drawer.sprite_draws.clearRetainingCapacity();
         drawer.particle_draws.clearRetainingCapacity();
         drawer.external_draws.clearRetainingCapacity();
+        drawer.post_draws.clearRetainingCapacity();
+        drawer.frame_post = false;
         if (drawer.frame_materials.items.len > 1) @memset(&drawer.material_index, 0);
         drawer.frame_materials.items.len = 1;
         drawer.last_material = null;
@@ -2073,6 +2149,8 @@ pub const Drawer = struct {
         drawer.particle_count = 0;
         var active: RenderPass = .{ .clear = clear, .first_run = 0 };
         var main_started = false;
+        var post_open = false;
+        const post_on = drawer.post.on();
         const sample: batch.Sample = if (drawer.options.linear) .sprite_linear else .sprite_point;
         if (drawer.prefix) |prefix| {
             try drawer.appendPaint(head.?.paint_table);
@@ -2112,19 +2190,38 @@ pub const Drawer = struct {
             .external => |external| try drawer.externalLayer(external),
             .ui => |display| try drawer.prepareUi(display, sample, false),
             .offscreen => |next| {
+                if (post_open) return error.PostLayerOrder;
                 if (next.target.device.handle != drawer.device.handle) return error.WrongDevice;
                 if (next.target.texture == main.texture) return error.PrimaryTargetAlias;
                 if (try drawer.finishPass(active, main, false)) main_started = true;
                 active = .{ .offscreen = next.target, .clear = next.clear, .first_run = drawer.batch.run_count };
                 drawer.batch.beginPass(next.target.width, next.target.height);
             },
+            .post_world => {
+                if (post_open) return error.PostNested;
+                if (active.offscreen != null) return error.PostNotOnMain;
+                post_open = true;
+                if (!post_on) continue;
+                drawer.frame_post = true;
+                if (try drawer.finishPass(active, main, false)) main_started = true;
+                active = .{ .post = .world, .clear = clear, .first_run = drawer.batch.run_count };
+                drawer.batch.beginPass(main.width, main.height);
+            },
+            .post => |params| {
+                if (!post_open) return error.PostUnpaired;
+                post_open = false;
+                if (!post_on) continue;
+                try drawer.finishPost(&active, &main_started, params, main, clear);
+            },
             .main => {
+                if (post_open) return error.PostLayerOrder;
                 if (active.offscreen == null) continue;
                 _ = try drawer.finishPass(active, main, false);
                 active = .{ .clear = if (main_started) null else clear, .first_run = drawer.batch.run_count };
                 drawer.batch.beginPass(main.width, main.height);
             },
         };
+        if (post_open) return error.PostUnpaired;
         if (try drawer.finishPass(active, main, !main_started)) main_started = true;
         if (!main_started) {
             drawer.passes.appendAssumeCapacity(.{
@@ -2138,8 +2235,10 @@ pub const Drawer = struct {
     /// Return whether the primary attachment was recorded.
     fn finishPass(drawer: *Drawer, active: RenderPass, main: Target, require_main: bool) !bool {
         const end = drawer.batch.run_count;
-        if (active.offscreen == null and active.first_run == end and !require_main) return false;
-        const attachment = if (active.offscreen) |target| target.texture else main.texture;
+        // An empty primary pass is dropped; the world pass never is: it clears the world target the chain then reads.
+        if (active.isMain() and active.first_run == end and !require_main) return false;
+        // The world target is no texture a game can name, so nothing can feed back into it.
+        const attachment = if (active.offscreen) |target| target.texture else if (active.post != .none) null else main.texture;
         for (drawer.batch.runs[active.first_run..end]) |run| {
             if (run.owner) |owner| if (owner != drawer.device.handle) return error.WrongDevice;
             if (run.texture == attachment) return error.TextureFeedback;
@@ -2147,7 +2246,66 @@ pub const Drawer = struct {
         var pass = active;
         pass.end_run = end;
         drawer.passes.appendAssumeCapacity(pass);
-        return active.offscreen == null;
+        return active.isMain();
+    }
+
+    /// Ends the world pass at a `post` layer: records the bloom levels and the composite run, and resumes the primary
+    /// target for the layers on top.
+    fn finishPost(drawer: *Drawer, active: *RenderPass, main_started: *bool, params: postfx.Params, main: Target, clear: draw.Color) !void {
+        const config = drawer.post.config;
+        const effects = config.resolve().effects;
+        if (effects.grade and params.grade.strength > 0) if (params.grade.lut) |lut| {
+            if (lut.owner) |owner| if (owner != drawer.device.handle) return error.WrongDevice;
+            if (postfx.lutSize(lut) == null) return error.BadLut;
+            if (lut.handle == main.texture) return error.TextureFeedback;
+        };
+        _ = try drawer.finishPass(active.*, main, false);
+        const size = postfx.physicalSize(config, main.width, main.height);
+        const levels: u8 = if (params.bloom.intensity > 0) postfx.mipCount(config, size[0], size[1]) else 0;
+        const index: u32 = @intCast(drawer.post_draws.items.len);
+        const at = drawer.batch.run_count;
+        for (0..levels) |i| drawer.passes.appendAssumeCapacity(.{ .post = .{ .down = @intCast(i) }, .clear = null, .first_run = at, .end_run = at, .post_draw = index });
+        var i: usize = levels;
+        while (i > 1) {
+            i -= 1;
+            drawer.passes.appendAssumeCapacity(.{ .post = .{ .up = @intCast(i - 1) }, .clear = null, .first_run = at, .end_run = at, .post_draw = index });
+        }
+        active.* = .{ .clear = if (main_started.*) null else clear, .first_run = at };
+        drawer.batch.beginPass(main.width, main.height);
+        drawer.post_draws.appendAssumeCapacity(.{ .params = params, .bloom = levels != 0 });
+        drawer.batch.postRun(drawer.solid.?, index);
+    }
+
+    /// Creates or resizes the post targets for the prepared frame. Frame boundary only: callers hold the `Boundary`.
+    fn ensurePost(drawer: *Drawer, width: u32, height: u32) !void {
+        if (drawer.headless) return;
+        // A game that drops to the off tier gets its memory back at the next boundary.
+        if (!drawer.post.on() and drawer.post.world != null) drawer.post.release(drawer.device);
+        if (!drawer.frame_post) return;
+        try drawer.post.ensure(drawer.device, width, height);
+    }
+
+    /// The texture a post pass draws into.
+    fn postAttachment(drawer: *const Drawer, pass: RenderPass) ?*sdl.SDL_GPUTexture {
+        return switch (pass.post) {
+            .none => null,
+            .world => drawer.post.world,
+            .down, .up => |level| drawer.post.mips[level],
+        };
+    }
+
+    fn worldTarget(drawer: *const Drawer) Target {
+        return .{ .texture = drawer.post.world, .width = drawer.post.out_w, .height = drawer.post.out_h, .pw = drawer.post.width, .ph = drawer.post.height };
+    }
+
+    /// Bloom passes plus composites in the prepared frame.
+    fn countPostPasses(drawer: *const Drawer) usize {
+        var n: usize = drawer.post_draws.items.len;
+        for (drawer.passes.items) |pass| switch (pass.post) {
+            .down, .up => n += 1,
+            else => {},
+        };
+        return n;
     }
 
     fn appendPaint(drawer: *Drawer, table: []const draw.PaintEntry) !void {
@@ -2560,6 +2718,7 @@ pub const Drawer = struct {
         var sprite_layers: usize = 0;
         var particle_layers: usize = 0;
         var external_layers: usize = 0;
+        var post_layers: usize = 0;
         for (layers) |layer| switch (layer) {
             .world => |commands| quads = try std.math.add(usize, quads, commands.len),
             // An instanced run takes a run slot but no vertices.
@@ -2577,6 +2736,13 @@ pub const Drawer = struct {
             },
             .ui => |display| quads = try std.math.add(usize, quads, try uiQuadCapacity(display)),
             .main, .offscreen => passes = try std.math.add(usize, passes, 1),
+            .post_world => {},
+            // A world pass, up to `max_mips` down and `max_mips - 1` up passes, and the resumed primary pass.
+            .post => {
+                quads = try std.math.add(usize, quads, 1);
+                passes = try std.math.add(usize, passes, 2 * postfx.max_mips + 1);
+                post_layers += 1;
+            },
         };
         if (passes > drawer.passes.capacity) {
             try drawer.passes.ensureTotalCapacity(drawer.allocator, passes);
@@ -2588,6 +2754,7 @@ pub const Drawer = struct {
         try drawer.sprite_draws.ensureTotalCapacity(drawer.allocator, sprite_layers);
         try drawer.particle_draws.ensureTotalCapacity(drawer.allocator, particle_layers);
         try drawer.external_draws.ensureTotalCapacity(drawer.allocator, external_layers);
+        try drawer.post_draws.ensureTotalCapacity(drawer.allocator, post_layers);
         if (quads > drawer.batch.vertices.len / 4) {
             const capacity = @max(quads, drawer.batch.vertices.len / 2);
             const vertex_bytes = std.math.cast(u32, try std.math.mul(usize, capacity, 4 * @sizeOf(batch.Vertex))) orelse
@@ -2795,6 +2962,47 @@ pub const Drawer = struct {
         return format;
     }
 
+    /// Opts in to post-processing (docs/host.md "Render targets and post-processing"): builds the post pipelines now, in
+    /// every format the drawer has, and sets the tier. Call it at boot, before the first frame or between frames. A
+    /// game that never calls it pays nothing: `Layer.post_world` and `Layer.post` do nothing. Safe to repeat: it then
+    /// only sets the tier, like `setPostConfig`.
+    pub fn enablePost(drawer: *Drawer, config: PostConfig) !void {
+        if (drawer.post.enabled) {
+            drawer.post.config = config;
+            return;
+        }
+        if (dev.Guard.composing()) return error.PostEnabledWhileComposing;
+        if (!drawer.headless) {
+            const boundary = dev.Boundary.enter();
+            defer boundary.leave();
+            try drawer.pipelines.initPost(drawer.device, dev.rgba);
+            errdefer {
+                drawer.pipelines.post.deinit(drawer.device);
+                drawer.pipelines.post = .{};
+            }
+            if (drawer.swapchain_format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID and drawer.swapchain_format != dev.rgba)
+                try drawer.swapchain_pipelines.initPost(drawer.device, drawer.swapchain_format);
+        }
+        drawer.post.config = config;
+        drawer.post.enabled = true;
+    }
+
+    /// Changes the tier or its overrides. Safe at any time: no GPU object is touched here, and the next frame creates
+    /// or resizes the targets at its own boundary. Nothing calls this for you: tiers never switch by themselves.
+    pub fn setPostConfig(drawer: *Drawer, config: PostConfig) !void {
+        if (!drawer.post.enabled) return error.PostNotEnabled;
+        drawer.post.config = config;
+    }
+
+    pub fn postConfig(drawer: *const Drawer) PostConfig {
+        return drawer.post.config;
+    }
+
+    /// The tier a game gets by default on this GPU (`post.pickQuality`): a heuristic on the device name.
+    pub fn defaultPostQuality(drawer: *const Drawer) PostQuality {
+        return postfx.pickQuality(std.mem.span(drawer.device.name()));
+    }
+
     /// Opts in to the built-in materials (`Material.flash`, `tint`, `outline`, `dissolve`, `palette`, `grayscale`):
     /// builds their pipelines now. Call it at boot, before the first frame, or between frames; a game that never
     /// calls it pays nothing. Safe to repeat.
@@ -2900,7 +3108,9 @@ pub const Drawer = struct {
     fn pipelinesForFormat(drawer: *Drawer, format: sdl.SDL_GPUTextureFormat) !pipeline.Set {
         if (format == dev.rgba or format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID) return drawer.pipelines;
         if (format != drawer.swapchain_format) {
-            const next = try pipeline.Set.init(drawer.device, format, &drawer.materials);
+            var next = try pipeline.Set.init(drawer.device, format, &drawer.materials);
+            errdefer next.deinit(drawer.device);
+            if (drawer.post.enabled) try next.initPost(drawer.device, format);
             drawer.swapchain_pipelines.deinit(drawer.device);
             drawer.swapchain_pipelines = next;
             drawer.swapchain_format = format;
@@ -3077,8 +3287,13 @@ pub const Drawer = struct {
     fn countDraws(drawer: *const Drawer, visible_prefix: usize) usize {
         var draws: usize = 0;
         for (drawer.passes.items) |pass| {
+            // A bloom pass is one draw and has no runs.
+            if (pass.post == .down or pass.post == .up) {
+                draws += 1;
+                continue;
+            }
             const runs = drawer.batch.runs[pass.first_run..pass.end_run];
-            const prefix = if (pass.first_run == 0 and pass.offscreen == null) visible_prefix else 0;
+            const prefix = if (pass.first_run == 0 and pass.isMain()) visible_prefix else 0;
             if (prefix != 0) for (drawer.visible_runs.items) |run| {
                 if (!run.external) draws += 1;
             };
@@ -3096,7 +3311,7 @@ pub const Drawer = struct {
         var previous: u16 = 0;
         for (drawer.passes.items) |pass| {
             const runs = drawer.batch.runs[pass.first_run..pass.end_run];
-            const prefix = if (pass.first_run == 0 and pass.offscreen == null) visible_prefix else 0;
+            const prefix = if (pass.first_run == 0 and pass.isMain()) visible_prefix else 0;
             // The retained UI prefix is all default material.
             for (runs[prefix..]) |run| {
                 if (run.external or drawer.visibleClip(run) == null) continue;
@@ -3154,6 +3369,20 @@ pub const Drawer = struct {
             digest.add(d.layer.instances.len);
             for (d.layer.instances) |instance| digest.value(instance, 64);
         }
+        // Post adds to the digest only when the frame has a post composite, so every other frame keeps its golden.
+        if (drawer.post_draws.items.len != 0) {
+            digest.add(0x706f7374);
+            digest.add(drawer.countPostPasses());
+            const resolved = drawer.post.config.resolve();
+            digest.value(.{ resolved.scale, resolved.mips, resolved.effects }, 1024);
+            for (drawer.post_draws.items) |d| {
+                const p = d.params;
+                digest.value(.{ p.bloom.threshold, p.bloom.knee, p.bloom.intensity, p.bloom.scatter, p.grade.strength }, 1024);
+                digest.value(.{ p.vignette.intensity, p.vignette.radius, p.vignette.softness, p.vignette.color }, 1024);
+                digest.value(.{ p.flash.color, p.flash.amount, d.bloom }, 1024);
+                digest.add(if (p.grade.lut) |t| textures.of(t.handle) else 0);
+            }
+        }
         return digest.final();
     }
 
@@ -3191,6 +3420,8 @@ pub const Drawer = struct {
         if (drawer.lazy_dirty) try drawer.stageLazyRecovering();
         const visible_prefix = cpu.visible_prefix;
         const staged = Profile.mark(profile, .staging, .acquire, prepared);
+        // The post targets are made or resized here too, never while the command buffer records.
+        try drawer.ensurePost(target.width, target.height);
         // External owners create their GPU resources now: no texture is created while the command buffer records.
         try drawer.reserveExternal();
         const cmd = device.command() catch |err| {
@@ -3282,6 +3513,7 @@ pub const Drawer = struct {
             .texture_bytes_resident = drawer.residentBytes(),
             .atlas_pages = drawer.atlasPages(),
             .material_switches = drawer.countMaterialSwitches(visible_prefix),
+            .post_passes = drawer.countPostPasses(),
         };
         if (profiler.enabled) {
             const t = if (profile) |p| p.times else Profile.Times{};
@@ -3301,6 +3533,7 @@ pub const Drawer = struct {
                 .resident_bytes = stats.texture_bytes_resident,
                 .atlas_pages = stats.atlas_pages,
                 .material_switches = stats.material_switches,
+                .post_passes = stats.post_passes,
             });
         }
         return stats;
@@ -3309,7 +3542,7 @@ pub const Drawer = struct {
     /// GPU memory of the textures this drawer owns: loaded images and sheets, plus the glyph atlas arrays. Textures
     /// of other owners (render targets, Effekseer) are not counted.
     pub fn residentBytes(drawer: *const Drawer) u64 {
-        var total = drawer.resident_bytes;
+        var total = drawer.resident_bytes + drawer.post.bytes();
         for (drawer.arrays) |array| {
             if (array.handle != null) total += dev.textureBytes(array.size.width, array.size.height, array.size.layers, 1, dev.coverage);
         }
@@ -3354,12 +3587,20 @@ pub const Drawer = struct {
         }
         var draws: usize = 0;
         for (drawer.passes.items) |pass| {
+            if (pass.post == .down or pass.post == .up) {
+                draws += drawer.encodeBloom(cmd, pass);
+                continue;
+            }
             const offscreen = pass.offscreen;
             const pass_target: Target = if (offscreen) |t|
                 .{ .texture = t.texture, .width = t.width, .height = t.height }
+            else if (pass.post == .world)
+                drawer.worldTarget()
             else
                 output;
-            draws += drawer.encode(cmd, slot, pass_target, pass.clear, drawer.batch.runs[pass.first_run..pass.end_run], if (offscreen != null) drawer.pipelines else pipelines, if (pass.first_run == 0 and offscreen == null) visible_prefix else 0);
+            // The offscreen and world targets are RGBA8 whatever the swapchain's format is.
+            const rgba_pass = offscreen != null or pass.post == .world;
+            draws += drawer.encode(cmd, slot, pass_target, pass.clear, drawer.batch.runs[pass.first_run..pass.end_run], if (rgba_pass) drawer.pipelines else pipelines, if (pass.first_run == 0 and pass.isMain()) visible_prefix else 0);
         }
         return draws;
     }
@@ -3390,6 +3631,77 @@ pub const Drawer = struct {
             prefix.visible_paint = revision;
         }
         return end;
+    }
+
+    /// One bloom pass: a fullscreen triangle into level `i`, from the world target or a neighbouring level. The
+    /// downsamples overwrite their level (nothing is loaded); the upsamples add into theirs.
+    fn encodeBloom(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, pass: RenderPass) usize {
+        const pipes = drawer.pipelines.post;
+        const params = drawer.post_draws.items[pass.post_draw].params.bloom;
+        const world_tex = drawer.post.world.?;
+        const w = drawer.post.width;
+        const h = drawer.post.height;
+        var uniform: postfx.BloomUniform = undefined;
+        var source: *sdl.SDL_GPUTexture = undefined;
+        var p: *sdl.SDL_GPUGraphicsPipeline = undefined;
+        var load: sdl.SDL_GPULoadOp = undefined;
+        const dst = drawer.postAttachment(pass).?;
+        switch (pass.post) {
+            .down => |i| {
+                source = if (i == 0) world_tex else drawer.post.mips[i - 1].?;
+                const s = if (i == 0) [2]u32{ w, h } else postfx.mipSize(w, h, i - 1);
+                p = (if (i == 0) pipes.down_first else pipes.down).?;
+                load = sdl.SDL_GPU_LOADOP_DONT_CARE;
+                uniform = .{
+                    .texel = .{ 1 / @as(f32, @floatFromInt(s[0])), 1 / @as(f32, @floatFromInt(s[1])), 0, 0 },
+                    .threshold = .{ params.threshold, @max(params.knee, 0.0001), 0, 0 },
+                };
+            },
+            .up => |i| {
+                source = drawer.post.mips[i + 1].?;
+                const s = postfx.mipSize(w, h, i + 1);
+                p = pipes.up.?;
+                load = sdl.SDL_GPU_LOADOP_LOAD;
+                uniform = .{
+                    .texel = .{ 0.5 / @as(f32, @floatFromInt(s[0])), 0.5 / @as(f32, @floatFromInt(s[1])), params.scatter, 0 },
+                    .threshold = .{ 0, 0, 0, 0 },
+                };
+            },
+            else => unreachable,
+        }
+        const bloom_pass = sdl.SDL_BeginGPURenderPass(cmd, &.{
+            .texture = dst,
+            .load_op = load,
+            .store_op = sdl.SDL_GPU_STOREOP_STORE,
+        }, 1, null) orelse return 0;
+        defer sdl.SDL_EndGPURenderPass(bloom_pass);
+        sdl.SDL_BindGPUGraphicsPipeline(bloom_pass, p);
+        sdl.SDL_BindGPUFragmentSamplers(bloom_pass, 0, &.{ .texture = source, .sampler = drawer.samplers[1] }, 1);
+        sdl.SDL_PushGPUFragmentUniformData(cmd, 0, &uniform, @sizeOf(postfx.BloomUniform));
+        sdl.SDL_DrawGPUPrimitives(bloom_pass, 3, 1, 0, 0);
+        return 1;
+    }
+
+    /// The fused composite: the world target (plus bloom level 0), the grade, vignette and flash, written opaque.
+    fn drawComposite(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, pass: *sdl.SDL_GPURenderPass, pipelines: pipeline.Set, d: PostDraw) usize {
+        const p = pipelines.post.composite orelse {
+            std.debug.assert(false); // enablePost builds it for every format the drawer has
+            return 0;
+        };
+        const solid = drawer.solid.?.handle;
+        const lut_size: u32 = if (d.params.grade.lut) |t| postfx.lutSize(t) orelse 0 else 0;
+        const uniform = postfx.compositeUniform(d.params, drawer.post.config.resolve().effects, d.bloom, lut_size);
+        const sampler = drawer.samplers[1];
+        const bindings = [3]sdl.SDL_GPUTextureSamplerBinding{
+            .{ .texture = drawer.post.world.?, .sampler = sampler },
+            .{ .texture = if (d.bloom) drawer.post.mips[0].? else solid, .sampler = sampler },
+            .{ .texture = if (uniform.shape[3] > 0) drawer.resolve(d.params.grade.lut.?.handle) else solid, .sampler = sampler },
+        };
+        sdl.SDL_BindGPUGraphicsPipeline(pass, p);
+        sdl.SDL_BindGPUFragmentSamplers(pass, 0, &bindings, bindings.len);
+        sdl.SDL_PushGPUFragmentUniformData(cmd, 0, &uniform, @sizeOf(postfx.CompositeUniform));
+        sdl.SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
+        return 1;
     }
 
     fn encode(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, slot: *Slot, target: Target, clear: ?draw.Color, runs: []const batch.Run, pipelines: pipeline.Set, visible_prefix: usize) usize {
@@ -3424,9 +3736,20 @@ pub const Drawer = struct {
             for (selected) |run| {
                 const visible = if (cached) run.clip else drawer.visibleClip(run) orelse continue;
                 const clip: batch.Clip = if (target.scratch) .{ .left = 0, .top = 0, .right = 1, .bottom = 1 } else visible;
+                if (run.post) {
+                    const full: batch.Clip = if (target.scratch) .{ .left = 0, .top = 0, .right = 1, .bottom = 1 } else .full(target.physW(), target.physH());
+                    sdl.SDL_SetGPUScissor(pass, &.{ .x = full.left, .y = full.top, .w = full.right - full.left, .h = full.bottom - full.top });
+                    draws += drawer.drawComposite(cmd, pass.?, pipelines, drawer.post_draws.items[run.first]);
+                    active_pipeline = null;
+                    active_clip = null;
+                    active_texture = null;
+                    shared_stale = true;
+                    vertex_stale = true;
+                    continue;
+                }
                 if (run.external) {
                     const layer = drawer.external_draws.items[run.first];
-                    const full: batch.Clip = if (target.scratch) .{ .left = 0, .top = 0, .right = 1, .bottom = 1 } else .full(target.width, target.height);
+                    const full: batch.Clip = if (target.scratch) .{ .left = 0, .top = 0, .right = 1, .bottom = 1 } else .full(target.physW(), target.physH());
                     sdl.SDL_SetGPUScissor(pass, &.{ .x = full.left, .y = full.top, .w = full.right - full.left, .h = full.bottom - full.top });
                     draws += layer.vtable.draw(layer.owner, cmd, pass.?, layer.layer, target.format) catch |err| failed: {
                         if (!drawer.logged_external) {
@@ -3450,11 +3773,12 @@ pub const Drawer = struct {
                     active_texture = null;
                 }
                 if (!std.meta.eql(active_clip, @as(?batch.Clip, clip))) {
+                    const rect = target.scissor(clip);
                     sdl.SDL_SetGPUScissor(pass, &.{
-                        .x = clip.left,
-                        .y = clip.top,
-                        .w = clip.right - clip.left,
-                        .h = clip.bottom - clip.top,
+                        .x = rect.left,
+                        .y = rect.top,
+                        .w = rect.right - rect.left,
+                        .h = rect.bottom - rect.top,
                     });
                     active_clip = clip;
                 }
@@ -3585,6 +3909,15 @@ pub const HeadlessDrawer = struct {
         return h.inner.registerMaterial(desc);
     }
 
+    /// `Drawer.enablePost` without the pipelines and targets: post passes and runs batch and digest like on the GPU path.
+    pub fn enablePost(h: *HeadlessDrawer, config: PostConfig) !void {
+        try h.inner.enablePost(config);
+    }
+
+    pub fn setPostConfig(h: *HeadlessDrawer, config: PostConfig) !void {
+        try h.inner.setPostConfig(config);
+    }
+
     /// A placeholder texture of this size; each call returns a distinct handle.
     pub fn texture(self: *HeadlessDrawer, w: u32, h: u32) Texture {
         return self.inner.headlessTexture(w, h);
@@ -3605,6 +3938,7 @@ pub const HeadlessDrawer = struct {
             .instances = @as(usize, drawer.instance_count) + drawer.particle_count,
             .atlas_pages = drawer.atlasPages(),
             .material_switches = drawer.countMaterialSwitches(cpu.visible_prefix),
+            .post_passes = drawer.countPostPasses(),
         };
         drawer.commitCpu();
         return stats;

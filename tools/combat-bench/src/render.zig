@@ -87,6 +87,19 @@ pub const Renderer = struct {
         if (self.live) |*live| try live.drawer.enableMaterials() else try self.fake.?.enableMaterials();
     }
 
+    /// Turns on post-processing at a tier (pipelines are built here, before any frame; the targets follow with the
+    /// first frame).
+    pub fn enablePost(self: *Renderer, quality: gpu.PostQuality) !void {
+        if (self.live) |*live| try live.drawer.enablePost(.{ .quality = quality }) else try self.fake.?.enablePost(.{ .quality = quality });
+    }
+
+    /// Texture for raw RGBA pixels. Headless, only the size is kept.
+    pub fn loadRgba(self: *Renderer, pixels: []const u8, w: u32, h: u32) !gpu.Texture {
+        const texture = if (self.live) |*live| try live.drawer.loadRgba(pixels, w, h, w * 4) else self.fake.?.texture(w, h);
+        try self.owned.append(self.a, texture);
+        return texture;
+    }
+
     /// Texture for a PNG on disk. Headless, only the size is read.
     pub fn load(self: *Renderer, path: []const u8) !gpu.Texture {
         const bytes = try std.Io.Dir.cwd().readFileAlloc(self.io, path, self.a, .limited(64 * 1024 * 1024));

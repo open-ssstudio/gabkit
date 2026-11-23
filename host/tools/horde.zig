@@ -18,7 +18,7 @@ const finishEncoder = common.finishEncoder;
 // The pack is baked by `gk-asset-bake` from the `horde.sprites` folder; its blob and pages are slices of this copy.
 const pack_file = @embedFile("horde_pack");
 const pack_bytes: [pack_file.len]u8 align(gk_assets.alignment) = pack_file.*;
-const horde_id = @intFromEnum(baked.SpriteSet.horde);
+const horde_id = @backingInt(baked.SpriteSet.horde);
 const page_count = @import("horde_options").page_count;
 
 const arena_w: f32 = 1080;
@@ -102,6 +102,11 @@ const Mode = struct {
     /// path's `Sprite.flash`). `--no-materials` fades them like any other enemy; `--legacy` has no sprite layers, so
     /// it implies `--no-materials`.
     materials: bool = true,
+    /// Post-processing (docs/host.md "Render targets and post-processing"): bloom on hit sparks, a grade and a vignette
+    /// over the world, a flash on a kill; the HUD stays crisp. `--post [off|low|medium|high]`; no tier picks the
+    /// device's default (`Drawer.defaultPostQuality`).
+    post: bool = false,
+    post_tier: ?gpu.PostQuality = null,
 };
 
 const Scene = struct {
@@ -109,6 +114,8 @@ const Scene = struct {
     instances: []const gpu.SpriteInstance,
     /// Dying enemies, drawn over `instances` with the dissolve material (empty without materials).
     dying: []const gpu.SpriteInstance = &.{},
+    /// Bright additive quads on the enemies just hit: what the bloom picks up (empty without post).
+    sparks: []const gpu.World = &.{},
     view: View,
 };
 
@@ -134,6 +141,14 @@ const Options = struct {
                 o.action = .check;
             } else if (std.mem.eql(u8, arg, "--legacy")) {
                 o.mode.legacy = true;
+            } else if (std.mem.eql(u8, arg, "--post")) {
+                o.mode.post = true;
+                if (i + 1 < args.len) {
+                    if (std.meta.stringToEnum(gpu.PostQuality, args[i + 1])) |tier| {
+                        o.mode.post_tier = tier;
+                        i += 1;
+                    }
+                }
             } else if (std.mem.eql(u8, arg, "--no-materials")) {
                 o.mode.materials = false;
             } else if (std.mem.eql(u8, arg, "--full-sort")) {
@@ -165,9 +180,34 @@ const Options = struct {
         if (!std.math.isFinite(o.seconds) or o.seconds <= 0) return error.InvalidArguments;
         if (o.seconds_explicit and std.meta.activeTag(o.action) != .video) return error.InvalidArguments;
         if (o.mode.legacy) o.mode.materials = false;
+        if (o.mode.legacy and o.mode.post) return error.InvalidArguments;
         return o;
     }
 };
+
+const PostStage = enum { full, neutral, bloom };
+const max_sparks: usize = 768;
+const kill_flash_s: f32 = 0.22;
+
+/// A 16 x 16 x 16 strip LUT: a gentle teal-shadow, warm-highlight grade with a touch of contrast.
+fn gradeLut(out: *[16 * 16 * 16 * 4]u8) void {
+    for (0..16) |g| for (0..256) |x| {
+        const r = @as(f32, @floatFromInt(x % 16)) / 15;
+        const gr = @as(f32, @floatFromInt(g)) / 15;
+        const b = @as(f32, @floatFromInt(x / 16)) / 15;
+        const luma = r * 0.3 + gr * 0.59 + b * 0.11;
+        const c = [3]f32{
+            r + (luma - 0.4) * 0.25 + 0.04,
+            gr + (luma - 0.5) * 0.08,
+            b + (0.5 - luma) * 0.22,
+        };
+        for (c, 0..) |v, k| {
+            const contrast = (v - 0.5) * 1.12 + 0.5;
+            out[(g * 256 + x) * 4 + k] = @intFromFloat(@round(std.math.clamp(contrast, 0, 1) * 255));
+        }
+        out[(g * 256 + x) * 4 + 3] = 255;
+    };
+}
 
 const Demo = struct {
     a: std.mem.Allocator,
@@ -187,6 +227,13 @@ const Demo = struct {
     dying_len: usize = 0,
     dying: []gpu.SpriteInstance,
     dissolve_material: gpu.Material,
+    /// Post state: the strip LUT, the sparks of this frame and the kill flash (seconds left).
+    lut: ?gpu.Texture = null,
+    sparks: []gpu.World,
+    spark_len: usize = 0,
+    kill_flash: f32 = 0,
+    /// What `postParams` fills: the whole chain, or one stage of it (the check's differential timing).
+    post_stage: PostStage = .full,
     /// Kept across frames: the population is unchanged while `order_count == count`.
     order: []u32,
     order_count: usize = 0,
@@ -226,6 +273,7 @@ const Demo = struct {
             .instances = &.{},
             .dying = &.{},
             .dissolve_material = .dissolve(0, .{ .r = 255, .g = 150, .b = 40, .a = 255 }, 0.18, 3),
+            .sparks = &.{},
             .order = &.{},
             .ys = &.{},
             .scratch = &.{},
@@ -246,6 +294,15 @@ const Demo = struct {
         if (mode.materials and !mode.legacy) try d.drawer.enableMaterials();
         d.sheet = try d.drawer.loadSpriteSheet(d.set, &page_pngs, .{});
         errdefer d.drawer.releaseSpriteSheet(d.sheet);
+        if (mode.post) {
+            try d.drawer.enablePost(.{ .quality = mode.post_tier orelse d.drawer.defaultPostQuality() });
+            var lut: [16 * 16 * 16 * 4]u8 = undefined;
+            gradeLut(&lut);
+            d.lut = try d.drawer.loadRgba(&lut, 256, 16, 1024);
+        }
+        errdefer if (d.lut) |lut| d.drawer.releaseTexture(lut);
+        d.sparks = try a.alloc(gpu.World, max_sparks);
+        errdefer a.free(d.sparks);
         d.ents = try a.alloc(Entity, max_count);
         errdefer a.free(d.ents);
         d.world = try a.alloc(gpu.World, max_count * 2 + 64);
@@ -273,8 +330,10 @@ const Demo = struct {
 
     fn deinit(d: *Demo) void {
         if (d.hud) |*h| h.deinit();
+        if (d.lut) |lut| d.drawer.releaseTexture(lut);
         d.drawer.releaseSpriteSheet(d.sheet);
         d.drawer.deinit();
+        d.a.free(d.sparks);
         d.a.free(d.events);
         d.a.free(d.scratch);
         d.a.free(d.ys);
@@ -370,12 +429,14 @@ const Demo = struct {
         e.state_left = die_s;
         e.pending_die = false;
         e.flash = 0;
+        d.kill_flash = kill_flash_s;
         try d.playBase(e, .die, true, 0.9 + d.rng.float01() * 0.2);
     }
 
     fn update(d: *Demo, dt_s: f32) !void {
         if (d.paused) return;
         d.hero_flash = @max(0, d.hero_flash - dt_s);
+        d.kill_flash = @max(0, d.kill_flash - dt_s);
         // Carry the fractional millisecond so 60 Hz steps 16/17/17 ms.
         d.anim_ns += @intFromFloat(dt_s * @as(f32, std.time.ns_per_s));
         const step_ms: u32 = @intCast(d.anim_ns / std.time.ns_per_ms);
@@ -490,6 +551,56 @@ const Demo = struct {
     }
 
     fn build(d: *Demo, view: View) Scene {
+        var scene = d.buildScene(view);
+        if (d.mode.post) scene.sparks = d.buildSparks(view);
+        return scene;
+    }
+
+    /// Three bright additive quads on every enemy in the first moments of a hit.
+    fn buildSparks(d: *Demo, view: View) []const gpu.World {
+        var n: usize = 0;
+        const spark: ui.draw.Color = .{ .r = 255, .g = 236, .b = 150, .a = 255 };
+        for (d.ents[0..d.count], 0..) |*e, i| {
+            if (e.state != .hit or e.state_left < hit_s - 0.12 or n + 3 > d.sparks.len) continue;
+            const life = (hit_s - e.state_left) / 0.12;
+            for (0..3) |k| {
+                const angle = @as(f32, @floatFromInt(i % 7)) * 0.9 + @as(f32, @floatFromInt(k)) * 2.1;
+                const reach = (14 + 26 * life) * e.scale * view.scale * 1.8;
+                const size = (13 - 8 * life) * view.scale;
+                d.sparks[n] = .{ .solid = .{
+                    .dst = .{
+                        .x = view.ox + e.x * view.scale + @cos(angle) * reach - size * 0.5,
+                        .y = view.oy + (e.y - 70 * e.scale) * view.scale + @sin(angle) * reach - size * 0.5,
+                        .w = size,
+                        .h = size,
+                    },
+                    .tint = spark,
+                    .blend = .additive,
+                } };
+                n += 1;
+            }
+        }
+        d.spark_len = n;
+        return d.sparks[0..n];
+    }
+
+    /// The chain's parameters this frame: plain data, no allocation. The stages are the check's differential timing.
+    fn postParams(d: *const Demo) gpu.PostParams {
+        const kill = d.kill_flash / kill_flash_s;
+        const full: gpu.PostParams = .{
+            .bloom = .{ .threshold = 0.72, .knee = 0.25, .intensity = 0.75, .scatter = 0.7 },
+            .grade = .{ .lut = d.lut, .strength = 0.85 },
+            .vignette = .{ .intensity = 0.55, .radius = 0.5, .softness = 0.5, .color = .{ .r = 4, .g = 6, .b = 18, .a = 255 } },
+            .flash = .{ .color = .{ .r = 255, .g = 244, .b = 220, .a = 255 }, .amount = 0.18 * kill },
+        };
+        return switch (d.post_stage) {
+            .full => full,
+            .neutral => .{},
+            .bloom => .{ .bloom = full.bloom },
+        };
+    }
+
+    fn buildScene(d: *Demo, view: View) Scene {
         var n = d.background(view);
         d.sortBodies();
         const len = d.count + 1;
@@ -617,29 +728,44 @@ const Demo = struct {
         }
     }
 
-    fn fillLayers(d: *const Demo, scene: Scene, out: *[4]gpu.Layer) usize {
-        out[0] = .{ .world = scene.world };
-        if (d.mode.legacy) return 1;
-        out[1] = .{ .sprites = .{
-            .sheet = d.sheet,
-            .instances = scene.instances,
-            .origin = .{ scene.view.ox, scene.view.oy },
-            .scale = scene.view.scale,
-        } };
-        if (!d.mode.materials) return 2;
-        out[2] = .{ .sprites = .{
-            .sheet = d.sheet,
-            .instances = scene.dying,
-            .origin = .{ scene.view.ox, scene.view.oy },
-            .scale = scene.view.scale,
-            .material = d.dissolve_material,
-        } };
-        return 3;
+    fn fillLayers(d: *const Demo, scene: Scene, out: *[8]gpu.Layer) usize {
+        var n: usize = 0;
+        if (d.mode.post) {
+            out[n] = .post_world;
+            n += 1;
+        }
+        out[n] = .{ .world = scene.world };
+        n += 1;
+        if (!d.mode.legacy) {
+            out[n] = .{ .sprites = .{
+                .sheet = d.sheet,
+                .instances = scene.instances,
+                .origin = .{ scene.view.ox, scene.view.oy },
+                .scale = scene.view.scale,
+            } };
+            n += 1;
+            if (d.mode.materials) {
+                out[n] = .{ .sprites = .{
+                    .sheet = d.sheet,
+                    .instances = scene.dying,
+                    .origin = .{ scene.view.ox, scene.view.oy },
+                    .scale = scene.view.scale,
+                    .material = d.dissolve_material,
+                } };
+                n += 1;
+            }
+        }
+        if (d.mode.post) {
+            out[n] = .{ .world = scene.sparks };
+            out[n + 1] = .{ .post = d.postParams() };
+            n += 2;
+        }
+        return n;
     }
 
     fn renderOffscreen(d: *Demo, target: gpu.Offscreen, scene: Scene, with_hud: bool) !gpu.Stats {
-        var layers: [5]gpu.Layer = undefined;
-        var count = d.fillLayers(scene, layers[0..4]);
+        var layers: [9]gpu.Layer = undefined;
+        var count = d.fillLayers(scene, layers[0..8]);
         var text: ?gpu.Text = null;
         if (with_hud) {
             if (d.hud) |*h| {
@@ -662,9 +788,9 @@ const Demo = struct {
             .ox = (pixels[0] - arena_w * scale) * 0.5,
             .oy = (pixels[1] - arena_h * scale) * 0.5,
         };
-        var layers: [6]gpu.Layer = undefined;
+        var layers: [10]gpu.Layer = undefined;
         const build_scope = host.profiler.scope("build");
-        var count = d.fillLayers(d.build(view), layers[0..4]);
+        var count = d.fillLayers(d.build(view), layers[0..8]);
         build_scope.end();
         var text: ?gpu.Text = null;
         if (d.hud) |*h| {
@@ -774,6 +900,94 @@ fn runCheck(init: std.process.Init, count: usize, mode: Mode) !void {
     if (seen_layers.count() != demo.set.pages.len) return error.MissingPage;
 }
 
+/// Median wall time of `n` frames, each rendered and waited for: with the GPU the bottleneck this is the GPU time of
+/// the frame, which is the only way to price a pass here (SDL has no timestamp queries).
+fn timeFrames(demo: *Demo, target: gpu.Offscreen, n: usize) !f64 {
+    var samples: [64]u64 = undefined;
+    std.debug.assert(n <= samples.len);
+    for (0..4) |_| _ = try demo.renderOffscreen(target, demo.build(offscreen_view), true);
+    for (samples[0..n]) |*sample| {
+        const t = sdl.SDL_GetTicksNS();
+        _ = try demo.renderOffscreen(target, demo.build(offscreen_view), true);
+        sample.* = sdl.SDL_GetTicksNS() - t;
+    }
+    std.mem.sort(u64, samples[0..n], {}, std.sort.asc(u64));
+    return @as(f64, @floatFromInt(samples[(n - 1) / 2])) / 1e6;
+}
+
+/// `--check --post`: the scene at every tier. Zero allocation per frame once warm, the documented pass counts, and the
+/// price of each stage by differential timing (draw the same frozen frame with a stage on and off).
+fn runPostCheck(init: std.process.Init, count: usize) !void {
+    _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen");
+    if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) return error.SdlInit;
+    defer sdl.SDL_Quit();
+    var device = gpu.Device.init() catch {
+        std.debug.print("horde post check skipped: {s}\n", .{sdl.SDL_GetError()});
+        return;
+    };
+    defer device.deinit();
+    std.debug.print("GPU: {s}\n", .{device.name()});
+    var target = try gpu.Offscreen.init(device, 720, 1440);
+    defer target.deinit();
+    const tiers = [_]gpu.PostQuality{ .off, .low, .medium, .high };
+    // Passes per frame: the world pass, the bloom chain (n down, n - 1 up), the main pass.
+    const expected_passes = [_]usize{ 1, 2, 7, 11 };
+    for (tiers, expected_passes) |tier, want| {
+        var counter = std.testing.FailingAllocator.init(init.gpa, .{});
+        var demo = try Demo.init(counter.allocator(), init.io, device, count, .{ .post = true, .post_tier = tier }, true, false);
+        defer demo.deinit();
+        for (0..30) |_| try demo.update(dt);
+        for (0..150) |i| {
+            demo.recordTime((i + 1) * 100_000);
+            demo.refreshHud();
+            _ = try demo.renderOffscreen(target, demo.build(offscreen_view), true);
+            try demo.update(dt);
+        }
+        const baseline = counter.allocated_bytes;
+        var stats: gpu.Stats = undefined;
+        var draws_max: usize = 0;
+        for (0..120) |_| {
+            try demo.update(dt);
+            demo.refreshHud();
+            stats = try demo.renderOffscreen(target, demo.build(offscreen_view), true);
+            draws_max = @max(draws_max, stats.draws);
+        }
+        const allocated = counter.allocated_bytes - baseline;
+        const world = demo.drawer.post.width;
+        const mips = demo.drawer.post.mip_count;
+        // Freeze the frame, then time the stages.
+        demo.paused = true;
+        demo.kill_flash = kill_flash_s;
+        const full_ms = try timeFrames(&demo, target, 24);
+        var neutral_ms: f64 = 0;
+        var bloom_ms: f64 = 0;
+        var off_ms: f64 = 0;
+        if (tier != .off) {
+            demo.post_stage = .neutral;
+            neutral_ms = try timeFrames(&demo, target, 24);
+            demo.post_stage = .bloom;
+            bloom_ms = try timeFrames(&demo, target, 24);
+            demo.post_stage = .full;
+            try demo.drawer.setPostConfig(.{ .quality = .off });
+            off_ms = try timeFrames(&demo, target, 24);
+            try demo.drawer.setPostConfig(.{ .quality = tier });
+        } else off_ms = full_ms;
+        std.debug.print(
+            "horde post {s}: {d} passes ({d} post), {d} draws max, world target {d}, {d} bloom mips, {d} allocation bytes; GPU-bound ms/frame: post off {d:.2}, target+composite {d:.2}, +bloom {d:.2}, full {d:.2} => target+composite {d:.2}, bloom {d:.2}, grade+vignette+flash {d:.2}\n",
+            .{
+                @tagName(tier),        stats.passes,       stats.post_passes, draws_max,
+                world,                 mips,               allocated,         off_ms,
+                neutral_ms,            bloom_ms,           full_ms,           neutral_ms - off_ms,
+                bloom_ms - neutral_ms, full_ms - bloom_ms,
+            },
+        );
+        if (allocated != 0) return error.FrameAllocated;
+        if (stats.passes != want) return error.PostPassCount;
+        if ((stats.post_passes != 0) != (tier != .off)) return error.PostPassCount;
+        if (tier != .off and demo.spark_len == 0 and demo.impacts == 0) return error.NoSparks;
+    }
+}
+
 fn runShot(init: std.process.Init, opts: Options, path: []const u8) !void {
     _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen");
     if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) return error.SdlInit;
@@ -792,6 +1006,8 @@ fn runShot(init: std.process.Init, opts: Options, path: []const u8) !void {
         demo.recordTime(cpuTime() - t);
     }
     demo.refreshHud();
+    // A kill's flash would wash the frame out; the shot shows the standing look (grade, vignette, bloom).
+    demo.kill_flash = 0;
     demo.stats = try demo.renderOffscreen(target, demo.build(offscreen_view), true);
     try ensureParent(init.io, path);
     const path_z = try init.arena.allocator().allocSentinel(u8, path.len, 0);
@@ -904,7 +1120,7 @@ pub fn main(init: std.process.Init) !void {
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
     const usage =
-        "usage: zig build horde -- [--count N] [--legacy] [--full-sort] [--no-materials] [--check] [--shot FILE.png] [--video FILE.mp4 --seconds S]\n";
+        "usage: zig build horde -- [--count N] [--legacy] [--full-sort] [--no-materials] [--post [off|low|medium|high]] [--check] [--shot FILE.png] [--video FILE.mp4 --seconds S]\n";
     if (args.len == 2 and std.mem.eql(u8, args[1], "--help")) {
         std.debug.print("{s}", .{usage});
         return;
@@ -914,7 +1130,7 @@ pub fn main(init: std.process.Init) !void {
         return err;
     };
     switch (opts.action) {
-        .check => runCheck(init, if (opts.count_explicit) opts.count else 1000, opts.mode) catch |err| {
+        .check => (if (opts.mode.post) runPostCheck(init, if (opts.count_explicit) opts.count else 1000) else runCheck(init, if (opts.count_explicit) opts.count else 1000, opts.mode)) catch |err| {
             std.debug.print("horde check: {s}\n", .{@errorName(err)});
             return err;
         },

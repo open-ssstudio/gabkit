@@ -93,3 +93,13 @@ pub const siege_materials = struct {
     pub const max_vertices = siege.max_vertices;
     pub const max_draws: usize = 100;
 };
+
+/// The same siege replay drawn through the post chain at the medium tier (`Rig.usePost`: the field in the world target with
+/// bloom, grade, vignette and a flash, the HUD after it): the simulation is identical to `siege`, so only the draw hash
+/// and the ceilings differ. Added with R3; `relay`, `siege` and `siege_materials` above are unchanged.
+pub const siege_post = struct {
+    pub const state_hash = siege.state_hash;
+    pub const draw_hash: u64 = 0xb8772108f854ea77;
+    pub const max_vertices: usize = 8700;
+    pub const max_draws: usize = 110;
+};

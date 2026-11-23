@@ -1,0 +1,50 @@
+// GabKit source SHA-256: ffb221c72a18a1a2797ee50a21d5f6b2a2aac58e34f4cb435374196cff9156a1
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct Params
+{
+    float4 texel;
+    float4 threshold;
+};
+
+struct main0_out
+{
+    float4 pixel [[color(0)]];
+};
+
+struct main0_in
+{
+    float2 uv [[user(locn0)]];
+};
+
+static inline __attribute__((always_inline))
+float3 bright(thread const float3& c, constant Params& _32)
+{
+    float peak = fast::max(c.x, fast::max(c.y, c.z));
+    float soft = fast::clamp((peak - _32.threshold.x) + _32.threshold.y, 0.0, 2.0 * _32.threshold.y);
+    soft = (soft * soft) / ((4.0 * _32.threshold.y) + 9.9999997473787516355514526367188e-05);
+    return c * (fast::max(soft, peak - _32.threshold.x) / fast::max(peak, 9.9999997473787516355514526367188e-05));
+}
+
+fragment main0_out main0(main0_in in [[stage_in]], constant Params& _32 [[buffer(0)]], texture2d<float> source [[texture(0)]], sampler sourceSmplr [[sampler(0)]])
+{
+    main0_out out = {};
+    float2 h = _32.texel.xy;
+    float3 param = source.sample(sourceSmplr, (in.uv + float2(0.0))).xyz;
+    float3 sum = bright(param, _32) * 4.0;
+    float3 param_1 = source.sample(sourceSmplr, (in.uv + float2(-h.x, -h.y))).xyz;
+    sum += bright(param_1, _32);
+    float3 param_2 = source.sample(sourceSmplr, (in.uv + float2(h.x, -h.y))).xyz;
+    sum += bright(param_2, _32);
+    float3 param_3 = source.sample(sourceSmplr, (in.uv + float2(-h.x, h.y))).xyz;
+    sum += bright(param_3, _32);
+    float3 param_4 = source.sample(sourceSmplr, (in.uv + float2(h.x, h.y))).xyz;
+    sum += bright(param_4, _32);
+    out.pixel = float4(sum * 0.125, 1.0);
+    return out;
+}

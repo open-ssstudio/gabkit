@@ -50,6 +50,8 @@ pub const Set = struct {
     /// Vertex-less particle layers, in the same order.
     particles: [2]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
     glyph: ?*sdl.SDL_GPUGraphicsPipeline = null,
+    /// Post-processing (`initPost`); all null for a game that never enables it.
+    post: PostPipes = .{},
 
     pub fn init(device: device_api.Device, format: sdl.SDL_GPUTextureFormat, registry: *const materials.Registry) !Set {
         const vs = try shader(device, .{ host.shaders.vertex[0], host.shaders.vertex[1] }, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
@@ -136,7 +138,43 @@ pub const Set = struct {
         }
     }
 
+    /// Builds the post-processing pipelines of this set's format: the composite always, the bloom chain's three (which
+    /// draw into the RGBA8 bloom levels) only for the RGBA8 set. Creating pipelines mid-frame breaks the compose rule.
+    pub fn initPost(set: *Set, device: device_api.Device, format: sdl.SDL_GPUTextureFormat) !void {
+        device_api.Guard.pipelineCreation();
+        if (set.post.composite != null) return;
+        const vs = try shader(device, host.shaders.post_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 0, 0);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, vs);
+        var post: PostPipes = .{};
+        errdefer post.deinit(device);
+        const composite = try shader(device, host.shaders.post_composite, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 3, 1, 0);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, composite);
+        post.composite = try create(device, vs, composite, format, .{}, false);
+        if (format == device_api.rgba) {
+            const down_first = try shader(device, host.shaders.post_down_first, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1, 0);
+            defer sdl.SDL_ReleaseGPUShader(device.handle, down_first);
+            const down = try shader(device, host.shaders.post_down, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1, 0);
+            defer sdl.SDL_ReleaseGPUShader(device.handle, down);
+            const up = try shader(device, host.shaders.post_up, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1, 0);
+            defer sdl.SDL_ReleaseGPUShader(device.handle, up);
+            post.down_first = try create(device, vs, down_first, format, .{}, false);
+            post.down = try create(device, vs, down, format, .{}, false);
+            const one = sdl.SDL_GPU_BLENDFACTOR_ONE;
+            post.up = try create(device, vs, up, format, .{
+                .enable_blend = true,
+                .src_color_blendfactor = one,
+                .dst_color_blendfactor = one,
+                .color_blend_op = sdl.SDL_GPU_BLENDOP_ADD,
+                .src_alpha_blendfactor = one,
+                .dst_alpha_blendfactor = one,
+                .alpha_blend_op = sdl.SDL_GPU_BLENDOP_ADD,
+            }, false);
+        }
+        set.post = post;
+    }
+
     pub fn deinit(set: Set, device: device_api.Device) void {
+        set.post.deinit(device);
         for (set.materials) |pipes| {
             for (pipes.world) |row| for (row) |p| if (p) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
             for (pipes.instanced) |p| if (p) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
@@ -150,6 +188,7 @@ pub const Set = struct {
     }
 
     pub fn bindAll(set: Set, pass: *sdl.SDL_GPURenderPass) void {
+        set.post.bindAll(pass);
         for (set.materials) |pipes| {
             for (pipes.world) |row| for (row) |p| if (p) |handle| sdl.SDL_BindGPUGraphicsPipeline(pass, handle);
             for (pipes.instanced) |p| if (p) |handle| sdl.SDL_BindGPUGraphicsPipeline(pass, handle);
@@ -177,6 +216,24 @@ pub const Set = struct {
             .glyph_linear, .glyph_point => set.glyph.?,
             .sprite_linear, .sprite_point, .sprite_mip_point, .sprite_mip_linear => set.sprites[@intFromBool(run.array)][if (run.straight_only) straight_slot else @backingInt(run.sprite_pipeline)].?,
         };
+    }
+};
+
+/// The pipelines of the post chain: the three bloom passes (RGBA8 set only) and the fused composite.
+pub const PostPipes = struct {
+    down_first: ?*sdl.SDL_GPUGraphicsPipeline = null,
+    down: ?*sdl.SDL_GPUGraphicsPipeline = null,
+    up: ?*sdl.SDL_GPUGraphicsPipeline = null,
+    composite: ?*sdl.SDL_GPUGraphicsPipeline = null,
+
+    pub fn deinit(post: PostPipes, device: device_api.Device) void {
+        for ([_]?*sdl.SDL_GPUGraphicsPipeline{ post.down_first, post.down, post.up, post.composite }) |p|
+            if (p) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
+    }
+
+    pub fn bindAll(post: PostPipes, pass: *sdl.SDL_GPURenderPass) void {
+        for ([_]?*sdl.SDL_GPUGraphicsPipeline{ post.down_first, post.down, post.up, post.composite }) |p|
+            if (p) |handle| sdl.SDL_BindGPUGraphicsPipeline(pass, handle);
     }
 };
 

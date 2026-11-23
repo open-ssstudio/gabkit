@@ -73,7 +73,7 @@ pub const View = struct {
     action: Id,
     protocols: [3]Id,
     loads: [3]Id,
-    layers: [2]gpu.Layer = undefined,
+    layers: [4]gpu.Layer = undefined,
 
     const bytes = @embedFile("hud.uib");
 
@@ -179,8 +179,21 @@ pub const View = struct {
         try self.update(session);
         // The HUD goes first so the drawer can reuse and patch its geometry (the field it leaves clear draws over it,
         // pixel for pixel as before); a layer is cached only as the first of a frame.
-        self.layers = .{ try self.panel.layer(), .{ .world = draw.belowLayer() } };
-        return .{ .layers = &self.layers, .text = self.panel.text(), .clear = clear_color };
+        if (draw.post) |lut| {
+            // Post applies to the field only: the HUD is drawn after the chain, so it stays crisp. It cannot lead the
+            // frame then, which costs it the drawer's cached geometry.
+            const tick = session.battle.tick;
+            const params: gpu.PostParams = .{
+                .bloom = .{ .threshold = 0.7, .knee = 0.25, .intensity = 0.5 },
+                .grade = .{ .lut = lut, .strength = 0.8 },
+                .vignette = .{ .intensity = 0.45, .radius = 0.5, .softness = 0.5 },
+                .flash = .{ .color = gold, .amount = if (tick % 90 < 6) 0.08 else 0 },
+            };
+            self.layers = .{ .post_world, .{ .world = draw.belowLayer() }, .{ .post = params }, try self.panel.layer() };
+            return .{ .layers = &self.layers, .text = self.panel.text(), .clear = clear_color };
+        }
+        self.layers = .{ try self.panel.layer(), .{ .world = draw.belowLayer() }, undefined, undefined };
+        return .{ .layers = self.layers[0..2], .text = self.panel.text(), .clear = clear_color };
     }
 };
 

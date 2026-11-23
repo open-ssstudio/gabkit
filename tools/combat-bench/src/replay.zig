@@ -53,6 +53,20 @@ pub const Rig = struct {
         self.draw.materials = .init();
     }
 
+    /// The siege draws its field through the post chain at the medium tier; the HUD goes over it, uncached and crisp.
+    pub fn usePost(self: *Rig) !void {
+        try self.renderer.enablePost(.medium);
+        // A 16 x 16 x 16 strip LUT with a mild warm grade.
+        var lut: [16 * 16 * 16 * 4]u8 = undefined;
+        for (0..16) |g| for (0..256) |x| {
+            const rgb = [3]f32{ @as(f32, @floatFromInt(x % 16)) / 15, @as(f32, @floatFromInt(g)) / 15, @as(f32, @floatFromInt(x / 16)) / 15 };
+            const tinted = [3]f32{ rgb[0] * 1.04 + 0.01, rgb[1], rgb[2] * 0.94 };
+            for (tinted, 0..) |v, k| lut[(g * 256 + x) * 4 + k] = @intFromFloat(@round(std.math.clamp(v, 0, 1) * 255));
+            lut[(g * 256 + x) * 4 + 3] = 255;
+        };
+        self.draw.post = try self.renderer.loadRgba(&lut, 256, 16);
+    }
+
     pub fn destroy(self: *Rig) void {
         const a = self.a;
         switch (self.kind) {

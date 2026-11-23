@@ -75,6 +75,11 @@ pub fn main(init: std.process.Init) !void {
     const material_rig = try replay.Rig.create(a, init.io, material_renderer, .siege);
     defer material_rig.destroy();
     try material_rig.useMaterials();
+    const post_renderer = try render.Renderer.headless(a, init.io);
+    defer post_renderer.deinit();
+    const post_rig = try replay.Rig.create(a, init.io, post_renderer, .siege);
+    defer post_rig.destroy();
+    try post_rig.usePost();
     const times = try init.gpa.alloc(u64, replay.max_frames);
     defer init.gpa.free(times);
     var report: replay.Report = .{ .times = times };
@@ -156,6 +161,20 @@ pub fn main(init: std.process.Init) !void {
     allocations("siege (materials)", &probe);
     warmCaps("siege (materials)", material_warm, golden.siege.max_warm_calls, golden.siege.max_warm_bytes, golden.siege.max_warm_native);
     std.debug.print("siege (materials): peak {d} vertices / {d} draws / {d} instances; draws 0x{x:0>16}; allocator calls {d}, SDL {d}\n", .{
+        report.peak_vertices, report.peak_draws, report.peak_instances, report.draw_hash, probe.zig_calls, probe.sdl_calls,
+    });
+
+    // The same siege through the post chain: the simulation must not move, the frame is its own golden.
+    const post_warm = try warmUp(&counter, replay.siege, post_rig, &report);
+    probe = .{ .zig = &counter };
+    try replay.siege(post_rig, &report, .{ .probe = &probe, .hash = true });
+    const p = golden.siege_post;
+    sameHash("siege (post) state hash", report.state_hash, p.state_hash);
+    sameHash("siege (post) draw hash", report.draw_hash, p.draw_hash);
+    caps("siege (post)", &report, p.max_vertices, p.max_draws);
+    allocations("siege (post)", &probe);
+    warmCaps("siege (post)", post_warm, golden.siege.max_warm_calls, golden.siege.max_warm_bytes, golden.siege.max_warm_native);
+    std.debug.print("siege (post): peak {d} vertices / {d} draws / {d} instances; draws 0x{x:0>16}; allocator calls {d}, SDL {d}\n", .{
         report.peak_vertices, report.peak_draws, report.peak_instances, report.draw_hash, probe.zig_calls, probe.sdl_calls,
     });
 

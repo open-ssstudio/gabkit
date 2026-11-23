@@ -78,6 +78,8 @@ pub const Draw = struct {
     failure: ?anyerror = null,
     /// Set by `Rig.useMaterials`: the siege then draws enemies in per-material passes instead of with colour tints.
     materials: ?Materials = null,
+    /// Set by `Rig.usePost`: the field is drawn through the post chain (bloom, grade, vignette, flash) and the HUD over it.
+    post: ?gpu.Texture = null,
 
     pub const capacity = 8192;
 

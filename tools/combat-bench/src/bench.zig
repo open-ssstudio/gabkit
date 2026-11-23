@@ -27,6 +27,8 @@ pub const Baseline = struct {
     siege: Timing,
     /// The siege drawn with sprite materials (an additive charge tint and an outline beside the default path's tint and flash); a baseline recorded before R2 has none and gates only the two above.
     siege_materials: ?Timing = null,
+    /// The siege drawn through the post chain at the medium tier (R3); a baseline recorded before R3 has none and gates only the rows it has.
+    siege_post: ?Timing = null,
 };
 
 const Options = struct {
@@ -118,7 +120,12 @@ pub fn main(init: std.process.Init, args: []const [:0]const u8) !void {
     const material_rig = try replay.Rig.create(a, init.io, material_renderer, .siege);
     defer material_rig.destroy();
     try material_rig.useMaterials();
-    const times = try init.gpa.alloc(u64, 3 * replay.max_frames);
+    const post_renderer = try render.Renderer.onDevice(a, init.io, renderer.live.?.device);
+    defer post_renderer.deinit();
+    const post_rig = try replay.Rig.create(a, init.io, post_renderer, .siege);
+    defer post_rig.destroy();
+    try post_rig.usePost();
+    const times = try init.gpa.alloc(u64, 4 * replay.max_frames);
     defer init.gpa.free(times);
 
     var failures: usize = 0;
@@ -151,15 +158,27 @@ pub fn main(init: std.process.Init, args: []const [:0]const u8) !void {
         .draw_hash = golden.siege_materials.draw_hash,
     }, &failures);
 
+    var post_report: replay.Report = .{ .times = times[3 * replay.max_frames ..] };
+    var post_probe: replay.Probe = .{ .zig = &counter };
+    const post_best = try measure(post_rig, &post_report, &post_probe, .{
+        .name = "siege (post)",
+        .driver = replay.siege,
+        .state_hash = golden.siege_post.state_hash,
+        .draw_hash = golden.siege_post.draw_hash,
+    }, &failures);
+
     failures += checkRelay(&relay_report);
+    failures += require(post_report.peak_vertices <= golden.siege_post.max_vertices and post_report.peak_draws <= golden.siege_post.max_draws, "siege (post) peak {d} vertices / {d} draws over the caps", .{ post_report.peak_vertices, post_report.peak_draws });
     failures += require(material_report.peak_vertices <= golden.siege_materials.max_vertices and material_report.peak_draws <= golden.siege_materials.max_draws, "siege (materials) peak {d} vertices / {d} draws over the caps", .{ material_report.peak_vertices, material_report.peak_draws });
     failures += checkSiege(&siege_report);
     printResult("relay", relay_report.frames, relay_best, &relay_report);
     printResult("siege", siege_report.frames, siege_best, &siege_report);
     printResult("siege (materials)", material_report.frames, material_best, &material_report);
+    printResult("siege (post)", post_report.frames, post_best, &post_report);
     failures += printCounters("relay", &relay_report);
     failures += printCounters("siege", &siege_report);
     failures += printCounters("siege (materials)", &material_report);
+    failures += printCounters("siege (post)", &post_report);
     printOutcome(&relay_report, &siege_report);
 
     if (options.shot_dir) |dir| {
@@ -172,7 +191,7 @@ pub fn main(init: std.process.Init, args: []const [:0]const u8) !void {
     var slug_buffer: [64]u8 = undefined;
     var path_buffer: [160]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buffer, "baselines/{s}.zon", .{slug(&slug_buffer, adapter.name)});
-    const found: Baseline = .{ .adapter = adapter.name, .relay = relay_best, .siege = siege_best, .siege_materials = material_best };
+    const found: Baseline = .{ .adapter = adapter.name, .relay = relay_best, .siege = siege_best, .siege_materials = material_best, .siege_post = post_best };
     if (adapter.software) {
         std.debug.print("no timing gate: {s} is a software adapter; correctness only\n", .{adapter.name});
     } else if (options.record) {
@@ -293,7 +312,7 @@ fn checkSiege(report: *const replay.Report) usize {
 }
 
 fn writeBaseline(io: std.Io, path: []const u8, baseline: Baseline) !void {
-    var buffer: [768]u8 = undefined;
+    var buffer: [1024]u8 = undefined;
     const text = try std.fmt.bufPrint(&buffer,
         \\// Written by `zig build bench -- --record` for this adapter. Median and p95 are milliseconds per frame, CPU
         \\// and GPU through the fence, best of {d} passes per metric. `zig build bench` fails 10% (plus 0.02 ms) above them.
@@ -302,9 +321,10 @@ fn writeBaseline(io: std.Io, path: []const u8, baseline: Baseline) !void {
         \\    .relay = .{{ .median_ms = {d:.4}, .p95_ms = {d:.4} }},
         \\    .siege = .{{ .median_ms = {d:.4}, .p95_ms = {d:.4} }},
         \\    .siege_materials = .{{ .median_ms = {d:.4}, .p95_ms = {d:.4} }},
+        \\    .siege_post = .{{ .median_ms = {d:.4}, .p95_ms = {d:.4} }},
         \\}}
         \\
-    , .{ timed_passes, std.zig.fmtString(baseline.adapter), baseline.relay.median_ms, baseline.relay.p95_ms, baseline.siege.median_ms, baseline.siege.p95_ms, baseline.siege_materials.?.median_ms, baseline.siege_materials.?.p95_ms });
+    , .{ timed_passes, std.zig.fmtString(baseline.adapter), baseline.relay.median_ms, baseline.relay.p95_ms, baseline.siege.median_ms, baseline.siege.p95_ms, baseline.siege_materials.?.median_ms, baseline.siege_materials.?.p95_ms, baseline.siege_post.?.median_ms, baseline.siege_post.?.p95_ms });
     try std.Io.Dir.cwd().createDirPath(io, "baselines");
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = text });
 }
@@ -335,15 +355,20 @@ fn compare(a: Allocator, io: std.Io, path: []const u8, found: Baseline) !usize {
         return 1;
     }
     var failures: usize = 0;
-    var rows: [3]struct { []const u8, Timing, Timing } = .{
+    var rows: [4]struct { []const u8, Timing, Timing } = .{
         .{ "relay", baseline.relay, found.relay },
         .{ "siege", baseline.siege, found.siege },
+        undefined,
         undefined,
     };
     var row_count: usize = 2;
     if (baseline.siege_materials) |base| {
-        rows[2] = .{ "siege (materials)", base, found.siege_materials.? };
-        row_count = 3;
+        rows[row_count] = .{ "siege (materials)", base, found.siege_materials.? };
+        row_count += 1;
+    }
+    if (baseline.siege_post) |base| {
+        rows[row_count] = .{ "siege (post)", base, found.siege_post.? };
+        row_count += 1;
     }
     for (rows[0..row_count]) |row| {
         const name, const base, const now = row;

@@ -49,6 +49,13 @@ pub const shaders = struct {
     pub const sprite_instanced = .{ @embedFile("shaders/sprite-instanced.vert.spv"), @embedFile("shaders/sprite-instanced.vert.msl") };
     pub const sprite_particle = .{ @embedFile("shaders/sprite-particle.vert.spv"), @embedFile("shaders/sprite-particle.vert.msl") };
     pub const glyph = .{ @embedFile("shaders/glyph.frag.spv"), @embedFile("shaders/glyph.frag.msl") };
+    /// Post-processing (docs/host.md "Render targets and post-processing"): the fullscreen triangle, the bloom
+    /// downsample (plain and with the threshold prefilter), the additive bloom upsample and the fused composite.
+    pub const post_vertex = .{ @embedFile("shaders/post.vert.spv"), @embedFile("shaders/post.vert.msl") };
+    pub const post_down = .{ @embedFile("shaders/post-down.frag.spv"), @embedFile("shaders/post-down.frag.msl") };
+    pub const post_down_first = .{ @embedFile("shaders/post-down-first.frag.spv"), @embedFile("shaders/post-down-first.frag.msl") };
+    pub const post_up = .{ @embedFile("shaders/post-up.frag.spv"), @embedFile("shaders/post-up.frag.msl") };
+    pub const post_composite = .{ @embedFile("shaders/post-composite.frag.spv"), @embedFile("shaders/post-composite.frag.msl") };
     /// The built-in sprite materials: premultiplied, atlas array, straight-alpha, straight-alpha array.
     pub const sprite_material = .{ @embedFile("shaders/sprite-material.frag.spv"), @embedFile("shaders/sprite-material.frag.msl") };
     pub const sprite_material_array = .{ @embedFile("shaders/sprite-material-array.frag.spv"), @embedFile("shaders/sprite-material-array.frag.msl") };
@@ -87,6 +94,8 @@ test {
     _ = @import("src/gpu/batch.zig");
     _ = @import("src/gpu/materials.zig");
     _ = @import("tests/drawer.zig");
+    _ = @import("tests/post.zig");
+    _ = @import("src/gpu/post.zig");
     _ = @import("tests/assets.zig");
     _ = @import("tests/asset_pack.zig");
     if (@import("host_options").effekseer) {
@@ -111,6 +120,11 @@ test "committed shaders match the recorded SHA-256 digests" {
         .{ "sprite-array.frag", "sprite.frag" },
         .{ "sprite-straight-array.frag", "sprite-straight.frag" },
         .{ "glyph.frag", "glyph.frag" },
+        .{ "post.vert", "post.vert" },
+        .{ "post-down.frag", "post-down.frag" },
+        .{ "post-down-first.frag", "post-down.frag" },
+        .{ "post-up.frag", "post-up.frag" },
+        .{ "post-composite.frag", "post-composite.frag" },
         // Material shaders hash their source and material.glsl.
         .{ "sprite-material.frag", "sprite-material.frag", "material.glsl" },
         .{ "sprite-material-array.frag", "sprite-material.frag", "material.glsl" },
