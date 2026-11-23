@@ -230,6 +230,22 @@ test "returning to the foreground retries, re-queries and reloads a failed catal
     try testing.expect(rig.host.catalog.find("gems_100") != null);
 }
 
+test "foreground while the purchase sheet is open waits for the answer before it re-queries" {
+    var rig: Rig = .{};
+    rig.init();
+    rig.host.start(&products);
+    try rig.coord.beginPurchase("gems_100", "a", 0); // launch_ready: the sheet is about to open
+    const before = rig.fake.queries;
+    rig.host.onForeground(&rig.coord, 1);
+    try testing.expectEqual(before, rig.fake.queries); // a query now could beat the purchase listener
+    try testing.expect(rig.host.requery_owed);
+    try rig.run(2); // the sheet answers, the order completes
+    try testing.expect(!rig.host.requery_owed);
+    try testing.expectEqual(before + 1, rig.fake.queries);
+    _ = try rig.event(.started);
+    _ = try rig.event(.granted);
+}
+
 test "restore returns owned non-consumables, and a failed restore reports not ok" {
     var rig: Rig = .{};
     rig.init();

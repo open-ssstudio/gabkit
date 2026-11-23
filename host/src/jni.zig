@@ -82,26 +82,26 @@ const Context = struct {
     fn findClass(self: Context, comptime name: [:0]const u8) Error!ndk.jclass {
         if (self.jni.FindClass.?(self.env, name.ptr)) |found| return found;
         _ = self.clearException();
-        const activity: ndk.jobject = @ptrCast(sdl.SDL_GetAndroidActivity() orelse return error.ClassNotFound);
+        const activity: ndk.jobject = @ptrCast(sdl.SDL_GetAndroidActivity() orelse return error.Unavailable);
         defer self.deleteLocal(activity);
-        const activity_class = self.jni.GetObjectClass.?(self.env, activity) orelse return error.ClassNotFound;
+        const activity_class = self.jni.GetObjectClass.?(self.env, activity) orelse return error.Unavailable;
         defer self.deleteLocal(activity_class);
-        const class_class = self.jni.GetObjectClass.?(self.env, activity_class) orelse return error.ClassNotFound;
+        const class_class = self.jni.GetObjectClass.?(self.env, activity_class) orelse return error.Unavailable;
         defer self.deleteLocal(class_class);
         const get_loader = self.jni.GetMethodID.?(self.env, class_class, "getClassLoader", "()Ljava/lang/ClassLoader;") orelse {
             _ = self.clearException();
-            return error.ClassNotFound;
+            return error.Unavailable;
         };
         const loader = self.jni.CallObjectMethodA.?(self.env, activity_class, get_loader, null) orelse {
             _ = self.clearException();
-            return error.ClassNotFound;
+            return error.Unavailable;
         };
         defer self.deleteLocal(loader);
-        const loader_class = self.jni.GetObjectClass.?(self.env, loader) orelse return error.ClassNotFound;
+        const loader_class = self.jni.GetObjectClass.?(self.env, loader) orelse return error.Unavailable;
         defer self.deleteLocal(loader_class);
         const load = self.jni.GetMethodID.?(self.env, loader_class, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;") orelse {
             _ = self.clearException();
-            return error.ClassNotFound;
+            return error.Unavailable;
         };
         const dotted = comptime blk: {
             var buf: [name.len]u8 = undefined;

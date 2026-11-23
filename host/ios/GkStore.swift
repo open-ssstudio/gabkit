@@ -184,7 +184,8 @@ private enum Command {
 
 /// Every C entry point enqueues one `Command`; one task drains them in order, so the commands the game issued in a
 /// sequence (start, query products, launch) run in that sequence. A purchase sheet can stay open for minutes, so
-/// `launch` hands the interaction to its own task and the queue keeps moving.
+/// `launch` and `restore` (AppStore.sync may prompt for a sign-in) hand the interaction to their own tasks and the queue
+/// keeps moving.
 @available(iOS 15.0, *)
 private final class Dispatcher: @unchecked Sendable {
     static let shared = Dispatcher()
@@ -211,7 +212,9 @@ private final class Dispatcher: @unchecked Sendable {
             Task.detached { await Host.shared.launch(productId: productId, accountToken: accountToken) }
         case .finish(let id): await Host.shared.finish(transactionId: id)
         case .queryUnfinished: await Host.shared.queryUnfinished()
-        case .restore: await Host.shared.restore()
+        case .restore:
+            // AppStore.sync can show a sign-in prompt and wait on the player: its own task, like the purchase sheet.
+            Task.detached { await Host.shared.restore() }
         }
     }
 }

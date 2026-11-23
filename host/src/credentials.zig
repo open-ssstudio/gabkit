@@ -11,7 +11,13 @@
 //! the session start a new guest. `unavailable` (the Keystore or Keychain cannot be read right now: a locked device
 //! before the first unlock, a provider error, an I/O error) is never turned into `none`: `pump` keeps the session's
 //! `load_credential` pending and retries with backoff, so a transient failure cannot orphan a guest account. While a
-//! load is pending `pump` refuses `store_credential` (it would overwrite the blob the load could not read).
+//! load is pending `pump` refuses `store_credential` (it would overwrite the blob the load could not read; gk_auth
+//! refuses to sign in before its credential was answered, so it never emits one then).
+//!
+//! A storage that stays unavailable (a Keystore key lost to an OS update) is not retried silently forever: after
+//! `Credentials.unavailable_after` failed attempts `nextEvent` reports `.unavailable` once, `loadStatus` says so, and the
+//! game asks the player what to do. `abandonStoredCredential` is the escape hatch: it deletes the stored blob and
+//! answers the session with "nothing stored", after which sign-in and stores work again (the player gets a new guest).
 //!
 //! The blob is opaque to the host and never logged. Storing is synchronous: the session wants the blob persisted before
 //! it acts on it, so a failed store is logged and the game continues with the session in memory (the player signs in
@@ -92,6 +98,10 @@ pub const Credentials = struct {
     load_pending: bool = false,
     load_attempt: u8 = 0,
     load_retry_at: u64 = 0,
+    /// Failed attempts after which `.unavailable` is reported (once per pending load).
+    unavailable_after: u8 = 5,
+    unavailable_reported: bool = false,
+    event_owed: bool = false,
 
     pub fn init(backend: Backend) Credentials {
         return .{ .backend = backend };
@@ -139,6 +149,54 @@ pub const Credentials = struct {
         }
     }
 
+    pub const Event = union(enum) {
+        /// The stored credential could not be read `attempts` times in a row; retries continue in the background.
+        unavailable: struct { attempts: u8 },
+    };
+
+    pub const LoadStatus = struct {
+        pub const State = enum {
+            /// No load outstanding: nothing asked yet, or the session was answered.
+            none,
+            /// A load is outstanding and still within `unavailable_after` attempts.
+            pending,
+            /// A load is outstanding and has failed `unavailable_after` times or more.
+            unavailable,
+        };
+        state: State,
+        attempts: u8,
+    };
+
+    pub fn loadStatus(self: *const Credentials) LoadStatus {
+        if (!self.load_pending) return .{ .state = .none, .attempts = 0 };
+        return .{ .state = if (self.load_attempt >= self.unavailable_after) .unavailable else .pending, .attempts = self.load_attempt };
+    }
+
+    pub fn nextEvent(self: *Credentials) ?Event {
+        if (!self.event_owed) return null;
+        self.event_owed = false;
+        return .{ .unavailable = .{ .attempts = self.load_attempt } };
+    }
+
+    /// The escape hatch for a credential that stays unreadable. Call it only after the player agreed to lose the stored
+    /// account (offer sign-in with Play Games or Game Center first, which can restore it from the server). Deletes the
+    /// stored blob and its key, answers the session with "nothing stored" and allows stores again. Returns false when no
+    /// load is pending.
+    pub fn abandonStoredCredential(self: *Credentials, session: anytype, now: u64) bool {
+        if (!self.load_pending) return false;
+        self.clear();
+        self.finishLoad();
+        session.onCredential(null, now);
+        return true;
+    }
+
+    fn finishLoad(self: *Credentials) void {
+        self.load_pending = false;
+        self.load_attempt = 0;
+        self.unavailable_reported = false;
+        self.event_owed = false;
+    }
+
     /// Retry delay after `attempt` unavailable loads: 1 s doubling to 32 s.
     pub fn loadRetryMs(attempt: u8) u64 {
         return @as(u64, 1000) << @intCast(@min(attempt, 5));
@@ -153,29 +211,40 @@ pub const Credentials = struct {
                     self.load_pending = true;
                     self.load_attempt = 0;
                     self.load_retry_at = 0;
+                    self.unavailable_reported = false;
                 },
                 .store_credential => |s| {
                     if (self.load_pending) log.warn("credential not stored: the stored one is still unreadable", .{}) else _ = self.store(s.reveal());
                 },
                 .clear_credential => {
-                    self.load_pending = false;
                     self.clear();
+                    // A session that is still waiting for its credential must not wait forever: this clear is an answer.
+                    if (self.load_pending) {
+                        self.finishLoad();
+                        session.onCredential(null, now);
+                    }
                 },
                 .open_browser => |url| if (self.open_browser) |open| open(url.slice()) else log.warn("open_browser: no handler set", .{}),
             }
         }
+        // Defensive: a session that is no longer waiting (it signed in on its own) must not get a late answer.
+        if (self.load_pending and !session.credentialPending()) self.finishLoad();
         if (self.load_pending and now >= self.load_retry_at) {
             switch (self.load()) {
                 .unavailable => {
                     self.load_retry_at = now + loadRetryMs(self.load_attempt);
                     self.load_attempt +|= 1;
+                    if (self.load_attempt >= self.unavailable_after and !self.unavailable_reported) {
+                        self.unavailable_reported = true;
+                        self.event_owed = true;
+                    }
                 },
                 .none => {
-                    self.load_pending = false;
+                    self.finishLoad();
                     session.onCredential(null, now);
                 },
                 .blob => |blob| {
-                    self.load_pending = false;
+                    self.finishLoad();
                     session.onCredential(blob, now);
                     std.crypto.secureZero(u8, &self.scratch);
                 },

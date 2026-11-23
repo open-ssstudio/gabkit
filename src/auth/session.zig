@@ -130,6 +130,9 @@ pub fn Session(comptime opts: types.Options) type {
         flow: Flow = .{},
         events: Ring(types.Event, opts.max_events) = .{},
         want_load: bool = false,
+        /// `start` was called and the host has not answered `load_credential` yet: no sign-in may begin, because the
+        /// stored credential might be a session or a guest account that a new sign-in would overwrite.
+        awaiting_credential: bool = false,
         cred_action: CredAction = .none,
         browser_url: ?types.Str(types.browser_url_bytes) = null,
         scratch: [opts.scratch_bytes]u8 = undefined,
@@ -151,11 +154,23 @@ pub fn Session(comptime opts: types.Options) type {
         /// Call once at launch: asks the host for the stored credential.
         pub fn start(self: *Self) void {
             self.want_load = true;
+            self.awaiting_credential = true;
+        }
+
+        /// True from `start` until the host answers `load_credential` with `onCredential`. While true, `signInGuest`,
+        /// `resumeGuest`, `signInWithIdentity` and `beginBrowserFlow` fail with `WrongState`; wait for the `loaded` event.
+        pub fn credentialPending(self: *const Self) bool {
+            return self.awaiting_credential;
         }
 
         /// The host's answer to `load_credential`: the opaque blob this core wrote earlier, or null.
         pub fn onCredential(self: *Self, blob: ?[]const u8, now: u64) void {
             defer self.wipeScratch();
+            self.awaiting_credential = false;
+            // A late answer never replaces a session that is already running (a sign-in that began without waiting).
+            if (self.state != .signed_out and self.state != .expired) {
+                return self.pushEvent(.{ .loaded = .{ .has_session = self.state == .signed_in or self.state == .refreshing } });
+            }
             const bytes = blob orelse return self.pushEvent(.{ .loaded = .{ .has_session = false } });
             const c = wire.parseCredential(&self.scratch, bytes) orelse {
                 self.cred_action = .clear; // unreadable or unsupported: forget it
@@ -186,6 +201,7 @@ pub fn Session(comptime opts: types.Options) type {
         // ---- sign-in --------------------------------------------------------------------------------------
 
         fn requireSignedOut(self: *const Self) Error!void {
+            if (self.awaiting_credential) return error.WrongState;
             if (self.state != .signed_out and self.state != .expired) return error.WrongState;
         }
 

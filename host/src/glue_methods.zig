@@ -16,6 +16,7 @@ pub const billing = struct {
     pub const query_unfinished: Method = .{ .class = "dev/gabkit/glue/GkBilling", .name = "queryUnfinished", .sig = "()V" };
     pub const restore: Method = .{ .class = "dev/gabkit/glue/GkBilling", .name = "restore", .sig = "()V" };
     pub const poll: Method = .{ .class = "dev/gabkit/glue/GkBilling", .name = "poll", .sig = "()[B" };
+    pub const on_foreground: Method = .{ .class = "dev/gabkit/glue/GkBilling", .name = "onForeground", .sig = "()V" };
 };
 
 pub const ads = struct {

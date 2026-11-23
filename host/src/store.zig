@@ -227,6 +227,8 @@ pub const Host = struct {
     dropped_records: u32 = 0,
     /// The connection was lost since it was last ready: its return re-queries unfinished transactions.
     lost_seen: bool = false,
+    /// A re-query of unfinished transactions is wanted; it waits while a purchase sheet is open.
+    requery_owed: bool = false,
     products: []const gk_store.Product = &.{},
     slot: Slot = .{},
 
@@ -340,6 +342,7 @@ pub const Host = struct {
                 moved = true;
                 self.submit(coord, cmd, now);
             }
+            if (self.flushRequery(coord, now)) moved = true;
             while (self.poll()) |event| {
                 moved = true;
                 switch (event) {
@@ -364,7 +367,7 @@ pub const Host = struct {
                             // purchase approved, a purchase finished in another app) are found by a fresh query, and a
                             // catalogue that failed to load is asked for again.
                             self.lost_seen = false;
-                            coord.startup(now);
+                            self.requery_owed = true;
                             if (self.products_ok != true) self.refreshProducts();
                         }
                     },
@@ -373,13 +376,38 @@ pub const Host = struct {
         }
     }
 
+    /// True while an order is between "launch the sheet" and the platform's answer. A re-query then can beat the
+    /// purchase listener to the same purchase and leave the order launching, so it waits.
+    fn sheetOpen(coord: anytype) bool {
+        var i: usize = 0;
+        while (i < coord.orderCount()) : (i += 1) {
+            const o = coord.orderAt(i) orelse continue;
+            if (o.state == .launch_ready or o.state == .launching) return true;
+        }
+        return false;
+    }
+
+    /// Runs a wanted re-query unless a purchase sheet is open (then `pump` retries once it closed).
+    fn flushRequery(self: *Host, coord: anytype, now: u64) bool {
+        if (!self.requery_owed or sheetOpen(coord)) return false;
+        self.requery_owed = false;
+        coord.startup(now);
+        return true;
+    }
+
     /// Call when the app returns to the foreground (`app.Event.foreground`): retries stalled orders now, asks the store
     /// for unfinished transactions again (a pending purchase may have been approved, or a purchase made outside the
     /// app) and reloads a catalogue that never loaded.
     pub fn onForeground(self: *Host, coord: anytype, now: u64) void {
         coord.kick(now);
-        coord.startup(now);
+        self.requery_owed = true;
+        _ = self.flushRequery(coord, now);
         if (self.products_ok != true) self.refreshProducts();
+        switch (self.backend) {
+            // Play: a sheet that closed without an answer is ended after a grace period.
+            .android => |*a| if (comptime is_android) a.onForeground() catch {},
+            else => {},
+        }
     }
 };
 

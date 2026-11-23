@@ -132,7 +132,8 @@ needs the AdMob app id as `com.google.android.gms.ads.APPLICATION_ID` meta-data 
 `ca-app-pub-xxxxxxxxxxxxxxxx~yyyyyyyyyy`, per <https://developers.google.com/admob/android/privacy>) and the GDPR
 message must be created and published on the AdMob dashboard for MAX to display it (per AppLovin's Terms and Privacy
 Policy flow page: target "Everywhere", add your ad partners, publish). `.glue.admob_app_id` writes the meta-data
-(through a string resource); `Glue.ads` without it fails the build. AppLovin's page does not mention the meta-data
+(through a string resource); `Glue.ads` without it fails the build. A game that uses the AdMob mediation adapter must not
+declare `APPLICATION_ID` itself (two declarations fail manifest merging): set `.glue.admob_app_id` and nothing else. AppLovin's page does not mention the meta-data
 and Google's page does not say whether it is mandatory or what a wrong one does (**to-confirm**); GabKit requires it
 because UMP reads the message from that app id. Owner steps: [host.md](host.md) "Owner steps".
 

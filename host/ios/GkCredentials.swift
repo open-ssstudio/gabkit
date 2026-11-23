@@ -17,15 +17,19 @@ private func base(_ extra: [String: Any] = [:]) -> [String: Any] {
     return query
 }
 
-/// Copies the blob into `out`. Returns its length, -1 when there is none (errSecItemNotFound only), -2 when the
-/// Keychain cannot be read now (errSecInteractionNotAllowed before the first unlock, any other status) or the blob does
-/// not fit. The caller retries on -2 and never starts a new guest over it.
+/// Copies the blob into `out`. Returns its length, -1 when there is none (errSecItemNotFound, or a blob too large to be ours, which is deleted),
+/// -2 when the Keychain cannot be read now (errSecInteractionNotAllowed before the first unlock, any other status). The caller retries on -2 and never starts a new guest over it.
 @_cdecl("gk_credential_load")
 public func gk_credential_load(_ out: UnsafeMutablePointer<UInt8>, _ capacity: Int) -> Int64 {
     var item: CFTypeRef?
     let status = SecItemCopyMatching(base([kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitOne]) as CFDictionary, &item)
     if status == errSecItemNotFound { return -1 }
-    guard status == errSecSuccess, let data = item as? Data, data.count <= capacity else { return -2 }
+    guard status == errSecSuccess, let data = item as? Data else { return -2 }
+    if data.count > capacity {
+        // We never store a blob this large (gk_auth caps it), so this one can never be used: dead, not unavailable.
+        SecItemDelete(base() as CFDictionary)
+        return -1
+    }
     data.copyBytes(to: out, count: data.count)
     return Int64(data.count)
 }

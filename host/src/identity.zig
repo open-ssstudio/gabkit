@@ -126,6 +126,9 @@ pub const Identity = struct {
     /// `gk_auth.Session(...)` pointer.
     pub fn pump(self: *Identity, session: anytype, now: u64) ?[]const u8 {
         var failure: ?[]const u8 = null;
+        // The session refuses a sign-in before its stored credential was answered, and an auth code is single use:
+        // leave the platform's answer queued until then.
+        if (session.credentialPending()) return null;
         while (self.poll()) |ev| {
             // Anything borrowed from `record` is copied before the next poll replaces it.
             const result = switch (ev) {

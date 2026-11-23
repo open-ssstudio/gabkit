@@ -1769,9 +1769,10 @@ const info = shost.catalog.find("gems_100");          // store-localized price s
 - StoreKit 2: `host/ios/GkStore.swift` (`@_cdecl` functions declared in `host/ios/gabkit_glue.h`, bound by
   `host/src/store_ios.zig`): `Product.products`, `purchase(options: [.appAccountToken])`, `Transaction.updates`,
   unfinished transactions, `finish()`, `AppStore.sync` and `jwsRepresentation`. Every C entry enqueues onto one
-  `AsyncStream` drained by one task, so commands run in the order the game issued them (only the purchase sheet runs on
-  its own task). A transaction StoreKit marks unverified on the device is still sent to the game server with its JWS:
-  the server verifies the chain and decides, and a rejection is never finished, so StoreKit offers it again. A revoked
+  `AsyncStream` drained by one task, so commands run in the order the game issued them (only the purchase sheet and `restore`, which can prompt, run on
+  their own tasks). A transaction StoreKit marks unverified on the device is still sent to the game server with its JWS:
+  the server verifies the chain and decides, and a rejection that is not final (a transient server answer) is never finished, so StoreKit offers it again; a final
+  verdict (`discard_rejected`) is finished with `finish()`. A revoked
   transaction is finished and not reported (the server learns of refunds from App Store Server Notifications).
   **unverified: iOS compile.** There is no iOS SDK on the development machine. With `IOS_SDKROOT` set, `zig build cross`
   runs `swiftc -typecheck` on the four Swift files; without it that step does not exist.
@@ -1823,8 +1824,15 @@ host to keep (`store_credential`/`load_credential`).
   provably dead), `unavailable` or a blob. `Credentials.pump` keeps the session's `load_credential` pending on
   `unavailable` (a locked device before the first unlock, a Keystore provider error, an I/O error) and retries with
   backoff (1 s doubling to 32 s) without telling `gk_auth`; it answers `onCredential(null)` only for `none`. So the game
-  must wait for `gk_auth`'s `loaded` event before it starts a guest sign-up, or it would overwrite an unreadable guest
-  account; while a load is pending `pump` refuses `store_credential`. A blob is deleted only on proof it can never be
+  must wait for `gk_auth`'s `loaded` event before it starts a guest sign-up: `gk_auth` enforces it (`signInGuest`,
+  `resumeGuest`, `signInWithIdentity` and `beginBrowserFlow` return `WrongState` until `onCredential` was answered), and
+  `Identity.pump` leaves a platform sign-in queued until then. `Credentials.pump` never answers a session that moved on
+  and refuses `store_credential` while a load is pending (gk_auth never emits one then). A storage that stays
+  unavailable is reported: `Credentials.loadStatus()` is `none`, `pending` or `unavailable` with the attempt count, and
+  `nextEvent()` yields `.unavailable` once after `unavailable_after` (5) failed attempts, retries continuing. The game
+  then asks the player and, only on consent (offer Play Games or Game Center sign-in first), calls
+  `abandonStoredCredential(session, now)`: it deletes the stored blob and key, answers `onCredential(null)` and allows
+  stores again, so the player gets a new guest. A blob is deleted only on proof it can never be
   read (a bad header, a GCM tag mismatch, an invalidated or missing key); on iOS only `errSecItemNotFound` is `none` and
   the write is `SecItemUpdate` with a fallback to `SecItemAdd`.
 - Credentials, Android: AES-256-GCM with a key in the Android Keystore (alias `gabkit.credential.v1`), the blob in

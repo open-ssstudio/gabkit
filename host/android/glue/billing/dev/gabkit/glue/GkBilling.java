@@ -50,6 +50,9 @@ public final class GkBilling {
     private static final Map<String, Purchase> purchases = new HashMap<>(); // store transaction id -> purchase
     private static final List<Op> waiting = new ArrayList<>();
     private static final Runnable RECONNECT = GkBilling::connect;
+    /** Grace after the app returns to the foreground for the purchase listener to answer a sheet that closed. */
+    private static final long SHEET_GRACE_MS = 4000;
+    private static final Runnable SHEET_TIMEOUT = GkBilling::sheetTimedOut;
 
     private GkBilling() {}
 
@@ -273,6 +276,7 @@ public final class GkBilling {
         if (accountToken != null && !accountToken.isEmpty()) params.setObfuscatedAccountId(accountToken);
         launching = true;
         launchProduct = productId;
+        GkContext.cancel(SHEET_TIMEOUT); // a stale timer from an earlier sheet must not end this one
         BillingResult result = client.launchBillingFlow(activity, params.build());
         if (result.getResponseCode() != BillingResponseCode.OK) {
             launching = false;
@@ -281,9 +285,36 @@ public final class GkBilling {
         }
     }
 
+    /**
+     * The app is back in the foreground (native {@code Host.onForeground}). When a purchase sheet is still marked open
+     * and the listener has not answered, give it a few seconds, then answer the order as cancelled so it does not stay
+     * launching (ProductBusy) until the app restarts. A purchase that completes later still arrives as a store update.
+     */
+    public static void onForeground() {
+        GkContext.ui(() -> {
+            if (!launching) return;
+            GkContext.cancel(SHEET_TIMEOUT);
+            GkContext.uiDelayed(SHEET_TIMEOUT, SHEET_GRACE_MS);
+        });
+    }
+
+    private static void sheetTimedOut() {
+        if (!launching) return;
+        launching = false;
+        pushResult("cancelled", "purchase", launchProduct, "", "", 0, 0, false);
+    }
+
     private static void onPurchasesUpdated(BillingResult result, List<Purchase> list) {
         GkContext.ui(() -> {
             int code = result.getResponseCode();
+            if (code == BillingResponseCode.OK && (list == null || list.isEmpty())) {
+                // A success with no purchase answers nothing: end the sheet, or the order would wait forever.
+                if (launching) {
+                    launching = false;
+                    pushFailed(launchProduct, BillingResponseCode.ERROR);
+                }
+                return;
+            }
             if (code == BillingResponseCode.OK && list != null) {
                 boolean answered = false;
                 for (Purchase p : list) {
@@ -293,7 +324,10 @@ public final class GkBilling {
                 }
                 // Unrelated purchases (an approved pending one, another device) do not answer the sheet in flight:
                 // only its own product, or an error, ends it.
-                if (answered) launching = false;
+                if (answered) {
+                    launching = false;
+                    GkContext.cancel(SHEET_TIMEOUT);
+                }
                 return;
             }
             if (!launching) return; // an error with no purchase of ours in flight has nothing to answer
