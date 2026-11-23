@@ -1,6 +1,6 @@
 #version 310 es
 // The light target multiplied onto the world (docs/host.md, "2D lighting"): a fullscreen triangle in the world pass,
-// drawn after the world layers with the blend dst * src, so the world pixel becomes world * light. The light target is
+// drawn at the lights layer's place in the world pass with the blend dst * src, so the world pixel becomes world * light. The light target is
 // low resolution and read with bilinear filtering. Alpha is kept by the blend state.
 precision mediump float;
 precision highp sampler2D;

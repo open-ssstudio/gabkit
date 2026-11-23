@@ -507,9 +507,9 @@ test "the lights layer is validated in every tier" {
         try std.testing.expectError(error.LightsRepeated, headless.prepare(size, size, .{ .layers = &twice }));
         const two_brackets = [_]gpu.Layer{ .post_world, .{ .lights = lit }, .{ .post = .{} }, .post_world, .{ .lights = lit }, .{ .post = .{} } };
         try std.testing.expectError(error.LightsRepeated, headless.prepare(size, size, .{ .layers = &two_brackets }));
-        // A layer that draws after the lights (the lit world is finished).
+        // Layers after the lights (emissive content, drawn unlit) and lights before the world are both fine.
         const late = [_]gpu.Layer{ .post_world, .{ .lights = lit }, .{ .world = &full_world }, .{ .post = .{} } };
-        try std.testing.expectError(error.LightLayerOrder, headless.prepare(size, size, .{ .layers = &late }));
+        _ = try headless.prepare(size, size, .{ .layers = &late });
         // Bad values, at every tier once lighting is enabled.
         {
             const bad = [_]gpu.PointLight{.{ .pos = .{ 10, 10 }, .radius = 0 }};
@@ -615,7 +615,7 @@ test "the normal-mapped material lights a bumpy sprite and leaves a flat one alo
     try drawer.warm(.{ .target = target });
     // A light to the right of the sprite, at the sprite's height.
     const lights = [_]gpu.PointLight{.{ .pos = .{ 60, 32 }, .radius = 60, .falloff = 1 }};
-    const block = gpu.nearestLights(&lights, rgb(50, 50, 50), .{ 32, 32 }, 1, 1);
+    const block = gpu.nearestLights(.{ .ambient = rgb(50, 50, 50), .point = &lights }, .{ 32, 32 }, 1);
     const material = gpu.normalMaterial(id, block, normal_map);
     const sprite = [_]gpu.World{.{ .sprite = .{
         .texture = tex,
@@ -662,4 +662,94 @@ test "normal maps follow the tier" {
     try std.testing.expect(!inner.normalMapsOn());
     try headless.setLightConfig(.{ .quality = .off, .normal_maps = true });
     try std.testing.expect(!inner.normalMapsOn());
+}
+
+test "layers after the lights draw unlit and still bloom; layers before are lit" {
+    var device = try gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var drawer = try newDrawer(device, exact);
+    defer drawer.deinit();
+    try drawer.enablePost(.{ .quality = .high });
+    var target = try gpu.Offscreen.init(device, size, size);
+    defer target.deinit();
+    try drawer.warm(.{ .target = target });
+    var pixels: [size * size * 4]u8 = undefined;
+    const lit_world = [_]gpu.World{solid(0, 0, size, size, rgb(255, 255, 255))};
+    const spark = [_]gpu.World{solid(28, 28, 8, 8, rgb(255, 255, 255))};
+    const dim = rgb(40, 40, 40);
+    // The world is lit by the dim ambient; the spark after the lights keeps its colour (the ambient does not touch it).
+    for ([_]gpu.PostParams{ .{}, .{ .bloom = .{ .threshold = 0.5, .intensity = 1 } } }, 0..) |params, round| {
+        const layers = [_]gpu.Layer{ .post_world, .{ .world = &lit_world }, .{ .lights = .{ .ambient = dim } }, .{ .world = &spark }, .{ .post = params } };
+        _ = try composed(&drawer, target, .{ .clear = black, .layers = &layers });
+        try target.readRgba(&pixels);
+        try std.testing.expectEqualSlices(u8, &.{ 255, 255, 255 }, pixels[(31 * size + 31) * 4 ..][0..3]);
+        const far = pixels[(4 * size + 4) * 4 ..][0..3];
+        if (round == 0) {
+            try expectNear("the world before the lights is lit by the ambient", far, &.{ 40, 40, 40 }, 1);
+        }
+        // Next to the spark the bloom adds light; with no bloom the lit world is the ambient there.
+        const beside = pixels[(31 * size + 40) * 4];
+        if (round == 0) {
+            try std.testing.expect(beside <= 41);
+        } else {
+            try std.testing.expect(beside > 44);
+        }
+    }
+}
+
+test "a layer's camera moves the normal material's lights with it" {
+    var device = try gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var drawer = try newDrawer(device, .{ .quality = .high, .scale = 1 });
+    defer drawer.deinit();
+    const id = try drawer.registerMaterial(.{
+        .name = "lit-normal",
+        .fragment = host.shaders.lit_normal,
+        .fragment_array = host.shaders.lit_normal_array,
+        .fragment_straight = host.shaders.lit_normal_straight,
+        .fragment_straight_array = host.shaders.lit_normal_straight_array,
+        .abi = gpu.material_abi,
+        .samplers = 2,
+    });
+    var target = try gpu.Offscreen.init(device, size, size);
+    defer target.deinit();
+    var albedo: [4 * 4 * 4]u8 = undefined;
+    for (0..16) |i| albedo[i * 4 ..][0..4].* = .{ 128, 128, 128, 255 };
+    var normals: [4 * 4 * 4]u8 = undefined;
+    for (0..4) |y| for (0..4) |x| {
+        const at = (y * 4 + x) * 4;
+        normals[at..][0..4].* = if (x < 2) .{ 255, 128, 128, 255 } else .{ 128, 128, 255, 255 };
+    };
+    const tex = try drawer.loadRgba(&albedo, 4, 4, 16);
+    defer drawer.releaseTexture(tex);
+    const normal_map = try drawer.loadRgba(&normals, 4, 4, 16);
+    defer drawer.releaseTexture(normal_map);
+    try drawer.warm(.{ .target = target });
+    const ambient = rgb(50, 50, 50);
+    // The same scene in two spaces: target pixels, and a layer whose units are half pixels shifted by an origin.
+    const origin = [2]f32{ 10, -6 };
+    const scale: f32 = 2;
+    const px = [_]gpu.PointLight{ .{ .pos = .{ 60, 32 }, .radius = 60, .falloff = 1 }, .{ .pos = .{ 20, 50 }, .radius = 40, .falloff = 3 } };
+    var moved: [2]gpu.PointLight = undefined;
+    for (&moved, px) |*m, l| m.* = .{ .pos = .{ (l.pos[0] - origin[0]) / scale, (l.pos[1] - origin[1]) / scale }, .radius = l.radius / scale, .falloff = l.falloff };
+    var shots: [2][size * size * 4]u8 = undefined;
+    const layers = [2]gpu.LightLayer{ .{ .ambient = ambient, .point = &px }, .{ .ambient = ambient, .point = &moved, .origin = origin, .scale = scale } };
+    for (layers, &shots) |layer, *shot| {
+        const at: [2]f32 = .{ (32 - layer.origin[0]) / layer.scale, (32 - layer.origin[1]) / layer.scale };
+        const block = gpu.nearestLights(layer, at, 1);
+        const material = gpu.normalMaterial(id, block, normal_map);
+        const sprite = [_]gpu.World{.{ .sprite = .{
+            .texture = tex,
+            .src = .{ .x = 0, .y = 0, .w = 4, .h = 4 },
+            .dst = .{ .x = 0, .y = 0, .w = size, .h = size },
+            .tint = rgb(255, 255, 255),
+            .material = &material,
+        } }};
+        _ = try renderLit(&drawer, &target, &sprite, layer, .{}, &.{}, shot);
+    }
+    try expectNear("a camera on the lights changes nothing", &shots[1], &shots[0], 2);
+    // And the shading is not the flat multiply: the bumpy half differs from the flat half.
+    try std.testing.expect(shots[0][(32 * size + 8) * 4] != shots[0][(32 * size + 48) * 4]);
 }

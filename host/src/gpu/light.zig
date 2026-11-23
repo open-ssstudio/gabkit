@@ -1,6 +1,6 @@
 //! 2D lighting: quality tiers, light descriptions and the low-resolution light target.
 //! The drawer owns the target and the passes (docs/host.md, "2D lighting"); a game sets a `Config` once, hands the drawer a
-//! `Layer.lights` between its world layers and `Layer.post`, and fills the light arrays each frame.
+//! `Layer.lights` inside a `post_world` ... `post` bracket (layers before it are lit, layers after it emissive), and fills the light arrays each frame.
 const std = @import("std");
 const host = @import("../../root.zig");
 const sdl = host.sdl;
@@ -93,8 +93,12 @@ pub const SpriteLight = struct {
     pos: [2]f32,
     size: [2]f32,
     rotation: f32 = 0,
+    /// Only `color.rgb` and `intensity` scale a sprite light, as for a point light; `color.a` is ignored and the cookie's own
+    /// alpha is its mask (the texel's rgb times its alpha), or, with `premultiplied`, its rgb alone.
     color: draw.Color = .{ .r = 255, .g = 255, .b = 255, .a = 255 },
     intensity: f32 = 1,
+    /// The cookie's texels are premultiplied by their alpha.
+    premultiplied: bool = false,
 };
 
 /// The lights of one post bracket. Plain data: the game fills the arrays each frame (the drawer copies what it needs
@@ -121,9 +125,10 @@ pub const Frame = struct {
 
 /// Layout of the 64-byte parameter block of `shaders/custom/lit-normal.frag` (the normal-mapped material).
 pub const NormalLights = extern struct {
-    /// Up to three lights: x, y in target pixels, z radius in target pixels, w weight (intensity times luminance).
+    /// Up to three lights: x, y in target pixels, z radius in whole target pixels plus falloff / 16 (falloff in quarter
+    /// steps), w weight (intensity times luminance).
     light: [3][4]f32 = @splat(.{ 0, 0, 1, 0 }),
-    /// x: falloff exponent, y: ambient weight (ambient luminance), z: strength of the normal (0 flat, 1 full), w unused.
+    /// x unused, y: ambient weight (ambient luminance), z: strength of the normal (0 flat, 1 full), w unused.
     shape: [4]f32 = .{ 2, 0, 1, 0 },
 };
 
@@ -138,19 +143,23 @@ fn luminance(c: draw.Color) f32 {
     return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
 }
 
-/// The three lights that reach `at` (target pixels) most strongly, as the normal-mapped material's parameters: pick them
-/// before the frame is drawn (they are plain data in a `Material`). `scale` is the layer's, so lights and `at` need only
-/// be in the same space; the result is in that space too and the shader's `gl_FragCoord` is in world-target pixels, so
-/// pass positions in world-target pixels (the drawable's size at the default scale 1).
-pub fn nearestLights(lights: []const PointLight, ambient: draw.Color, at: [2]f32, falloff: f32, strength: f32) NormalLights {
+/// The three lights of `layer` that reach `at` (layer units: the sprite's position) most strongly, strongest first, as the
+/// normal-mapped material's parameters. Pick them before the frame is drawn (they are plain data in a `Material`). The
+/// lights are carried to world-target pixels exactly as the drawer does (`layer.origin` and `layer.scale`), since the
+/// shader compares them with `gl_FragCoord`; that equals the layer's pixels while the post world target has scale 1 (the
+/// default at every tier; a `post` `Config.scale` below 1 or an offscreen target changes the space and is not handled).
+/// Each light keeps its own falloff: radius (whole pixels, up to 4095) and falloff (quarter steps up to 15.75) share one
+/// float, `radius + falloff / 16`, so the block stays 64 bytes.
+pub fn nearestLights(layer: Layer, at: [2]f32, strength: f32) NormalLights {
     var out: NormalLights = .{};
     var best: [3]f32 = @splat(0);
-    for (lights) |l| {
+    for (layer.point) |l| {
         if (!(l.radius > 0) or !std.math.isFinite(l.radius) or !std.math.isFinite(l.pos[0]) or !std.math.isFinite(l.pos[1])) continue;
         const dx = l.pos[0] - at[0];
         const dy = l.pos[1] - at[1];
         const d = @sqrt(dx * dx + dy * dy);
         if (d >= l.radius) continue;
+        const falloff = std.math.clamp(l.falloff, 0, 15.75);
         const weight = std.math.pow(f32, 1 - d / l.radius, falloff) * l.intensity * luminance(l.color);
         // Insert into the sorted top three.
         var slot: usize = 3;
@@ -165,9 +174,16 @@ pub fn nearestLights(lights: []const PointLight, ambient: draw.Color, at: [2]f32
             out.light[i] = out.light[i - 1];
         }
         best[slot] = weight;
-        out.light[slot] = .{ l.pos[0], l.pos[1], l.radius, l.intensity * luminance(l.color) };
+        const radius = std.math.clamp(@round(l.radius * layer.scale), 1, 4095);
+        const quarter = @round(falloff * 4);
+        out.light[slot] = .{
+            layer.origin[0] + l.pos[0] * layer.scale,
+            layer.origin[1] + l.pos[1] * layer.scale,
+            radius + quarter / 64,
+            l.intensity * luminance(l.color),
+        };
     }
-    out.shape = .{ falloff, luminance(ambient), std.math.clamp(strength, 0, 1), 0 };
+    out.shape = .{ 0, luminance(layer.ambient), std.math.clamp(strength, 0, 1), 0 };
     return out;
 }
 
@@ -267,19 +283,27 @@ test "default tier follows the post pick" {
     try std.testing.expectEqual(Quality.medium, pickQuality("Mystery GPU"));
 }
 
-test "the nearest three lights fill the normal material's block, strongest first" {
+test "the nearest three lights fill the normal material's block, strongest first, in target pixels" {
     const white: draw.Color = .{ .r = 255, .g = 255, .b = 255, .a = 255 };
     const lights = [_]PointLight{
         .{ .pos = .{ 100, 0 }, .radius = 50 },
         .{ .pos = .{ 10, 0 }, .radius = 50, .intensity = 0.5 },
-        .{ .pos = .{ 20, 0 }, .radius = 50 },
+        .{ .pos = .{ 20, 0 }, .radius = 50, .falloff = 1.5 },
         .{ .pos = .{ 5, 0 }, .radius = 50 },
         .{ .pos = .{ 400, 0 }, .radius = 10 },
     };
-    const block = nearestLights(&lights, white, .{ 0, 0 }, 2, 1);
+    const block = nearestLights(.{ .ambient = white, .point = &lights }, .{ 0, 0 }, 1);
     try std.testing.expectEqual(@as(f32, 5), block.light[0][0]);
     try std.testing.expectEqual(@as(f32, 20), block.light[1][0]);
     try std.testing.expectEqual(@as(f32, 10), block.light[2][0]);
     try std.testing.expectEqual(@as(f32, 0.5), block.light[2][3]);
     try std.testing.expectEqual(@as(f32, 1), block.shape[1]);
+    // Each light's own radius and falloff are packed together.
+    try std.testing.expectEqual(@as(f32, 50 + 8.0 / 64.0), block.light[0][2]);
+    try std.testing.expectEqual(@as(f32, 50 + 6.0 / 64.0), block.light[1][2]);
+    // The layer's camera carries them to target pixels.
+    const moved = nearestLights(.{ .ambient = white, .point = &lights, .origin = .{ 7, 3 }, .scale = 2 }, .{ 0, 0 }, 1);
+    try std.testing.expectEqual(@as(f32, 17), moved.light[0][0]);
+    try std.testing.expectEqual(@as(f32, 3), moved.light[0][1]);
+    try std.testing.expectEqual(@as(f32, 100 + 8.0 / 64.0), moved.light[0][2]);
 }

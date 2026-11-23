@@ -1,4 +1,4 @@
-// GabKit source SHA-256: e5e39ad8bb24f6d39852a89a0739dc90cd580252eb5af260a9baa008e2fd9b8d
+// GabKit source SHA-256: 156dcba3bcccb2ecbd049dbb63361cb31eecb0d7db15dee6feda02aadc35ee7c
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -113,26 +113,27 @@ float4 materialSource(texture2d<float> imageTexture, sampler imageTextureSmplr, 
 }
 
 static inline __attribute__((always_inline))
-void lightTerm(thread const float4& light, thread const float3& n, thread const float2& at, thread float& num, thread float& den, constant Params& _204)
+void lightTerm(thread const float4& light, thread const float3& n, thread const float2& at, thread float& num, thread float& den)
 {
-    float radius = fast::max(light.z, 1.0);
+    float radius = fast::max(floor(light.z), 1.0);
+    float falloff = fract(light.z) * 16.0;
     float2 d = light.xy - at;
     float t = 1.0 - (length(d) / radius);
-    bool _188 = t <= 0.0;
-    bool _195;
-    if (!_188)
+    bool _195 = t <= 0.0;
+    bool _202;
+    if (!_195)
     {
-        _195 = light.w <= 0.0;
+        _202 = light.w <= 0.0;
     }
     else
     {
-        _195 = _188;
+        _202 = _195;
     }
-    if (_195)
+    if (_202)
     {
         return;
     }
-    float w = light.w * exp2(_204.shape.x * log2(t));
+    float w = light.w * exp2(falloff * log2(t));
     float3 l = fast::normalize(float3(d.x, -d.y, 0.5 * radius));
     num += ((w * fast::max(dot(n, l), 0.0)) / l.z);
     den += w;
@@ -158,56 +159,56 @@ float4 materialResult(thread float4& c, thread float4& mode)
     return c;
 }
 
-fragment main0_out main0(main0_in in [[stage_in]], constant Params& _204 [[buffer(0)]], texture2d<float> imageTexture [[texture(0)]], texture2d<float> auxTexture [[texture(1)]], sampler imageTextureSmplr [[sampler(0)]], sampler auxTextureSmplr [[sampler(1)]], float4 gl_FragCoord [[position]])
+fragment main0_out main0(main0_in in [[stage_in]], constant Params& _255 [[buffer(0)]], texture2d<float> imageTexture [[texture(0)]], texture2d<float> auxTexture [[texture(1)]], sampler imageTextureSmplr [[sampler(0)]], sampler auxTextureSmplr [[sampler(1)]], float4 gl_FragCoord [[position]])
 {
     main0_out out = {};
     float4 c = materialSource(imageTexture, imageTextureSmplr, in.texcoord, in.region, in.color, in.mode);
     float3 n = (auxTexture.sample(auxTextureSmplr, in.texcoord).xyz * 2.0) - float3(1.0);
-    n = fast::normalize(mix(float3(0.0, 0.0, 1.0), n, float3(_204.shape.z)));
-    float num = _204.shape.y;
-    float den = _204.shape.y;
+    n = fast::normalize(mix(float3(0.0, 0.0, 1.0), n, float3(_255.shape.z)));
+    float num = _255.shape.y;
+    float den = _255.shape.y;
     float2 at = gl_FragCoord.xy;
-    float4 param = _204.light0;
+    float4 param = _255.light0;
     float3 param_1 = n;
     float2 param_2 = at;
     float param_3 = num;
     float param_4 = den;
-    lightTerm(param, param_1, param_2, param_3, param_4, _204);
+    lightTerm(param, param_1, param_2, param_3, param_4);
     num = param_3;
     den = param_4;
-    float4 param_5 = _204.light1;
+    float4 param_5 = _255.light1;
     float3 param_6 = n;
     float2 param_7 = at;
     float param_8 = num;
     float param_9 = den;
-    lightTerm(param_5, param_6, param_7, param_8, param_9, _204);
+    lightTerm(param_5, param_6, param_7, param_8, param_9);
     num = param_8;
     den = param_9;
-    float4 param_10 = _204.light2;
+    float4 param_10 = _255.light2;
     float3 param_11 = n;
     float2 param_12 = at;
     float param_13 = num;
     float param_14 = den;
-    lightTerm(param_10, param_11, param_12, param_13, param_14, _204);
+    lightTerm(param_10, param_11, param_12, param_13, param_14);
     num = param_13;
     den = param_14;
-    float _315;
+    float _321;
     if (den > 0.0)
     {
-        _315 = num / den;
+        _321 = num / den;
     }
     else
     {
-        _315 = 1.0;
+        _321 = 1.0;
     }
-    float k = _315;
-    float4 _325 = c;
-    float3 _327 = _325.xyz * fast::clamp(k, 0.0, 2.0);
-    c.x = _327.x;
-    c.y = _327.y;
-    c.z = _327.z;
+    float k = _321;
+    float4 _331 = c;
+    float3 _333 = _331.xyz * fast::clamp(k, 0.0, 2.0);
+    c.x = _333.x;
+    c.y = _333.y;
+    c.z = _333.z;
     float4 param_15 = c;
-    float4 _338 = materialResult(param_15, in.mode);
-    out.pixel = _338;
+    float4 _344 = materialResult(param_15, in.mode);
+    out.pixel = _344;
     return out;
 }

@@ -7,17 +7,19 @@
 // onto the world then lights it as usual:
 //     ratio = (ambient + sum(w_i * max(N.L_i, 0) / L_i.z)) / (ambient + sum(w_i)),   w_i = weight * (1 - d / radius)^falloff
 // L_i is the direction to light i with a height of half its radius. Parameters (lighting.NormalLights): three lights as
-// (x, y, radius in world-target pixels, weight), then shape = (falloff, ambient weight, normal strength, unused). The
+// (x, y, radius + falloff / 16, weight) in world-target pixels (the radius in whole pixels, the falloff in quarter steps,
+// both packed in z so each light keeps its own), then shape = (unused, ambient weight, normal strength, unused). The
 // normal map is the material's second texture, read with the sprite's own uv (same size and layout as the sprite's
 // texture; non-array textures), +Y up the image like OpenGL; it is bound nearest.
 layout(set=3,binding=0,std140) uniform Params { vec4 light0; vec4 light1; vec4 light2; vec4 shape; };
 
 void lightTerm(vec4 light, vec3 n, vec2 at, inout float num, inout float den) {
-    float radius = max(light.z, 1.0);
+    float radius = max(floor(light.z), 1.0);
+    float falloff = fract(light.z) * 16.0;
     vec2 d = light.xy - at;
     float t = 1.0 - length(d) / radius;
     if (t <= 0.0 || light.w <= 0.0) return;
-    float w = light.w * exp2(shape.x * log2(t));
+    float w = light.w * exp2(falloff * log2(t));
     vec3 l = normalize(vec3(d.x, -d.y, 0.5 * radius));
     num += w * max(dot(n, l), 0.0) / l.z;
     den += w;

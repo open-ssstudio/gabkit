@@ -816,12 +816,13 @@ const Demo = struct {
                 n += 1;
             }
         }
-        if (d.mode.post) {
-            out[n] = .{ .world = scene.sparks };
-            n += 1;
-        }
         if (d.mode.lights) {
             out[n] = .{ .lights = scene.lights };
+            n += 1;
+        }
+        // After the lights: the sparks are emissive, drawn unlit so the night does not darken them, and they bloom.
+        if (d.mode.post) {
+            out[n] = .{ .world = scene.sparks };
             n += 1;
         }
         if (bracket) {
@@ -1059,7 +1060,7 @@ fn runPostCheck(init: std.process.Init, count: usize) !void {
 
 /// `--check --lights`: the night at every tier. Zero allocation per frame once warm, the documented pass counts, the
 /// light target's size, and the price of the lights by differential timing (the same frozen frame with lighting off).
-fn runLightCheck(init: std.process.Init, count: usize) !void {
+fn runLightCheck(init: std.process.Init, count: usize, with_post: bool, post_tier: ?gpu.PostQuality) !void {
     _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen");
     if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) return error.SdlInit;
     defer sdl.SDL_Quit();
@@ -1072,12 +1073,14 @@ fn runLightCheck(init: std.process.Init, count: usize) !void {
     var target = try gpu.Offscreen.init(device, 720, 1440);
     defer target.deinit();
     const tiers = [_]gpu.LightQuality{ .off, .low, .medium, .high };
-    // Passes per frame with post off: the light pass, the world pass, the composite's main pass; none at the off tier.
-    const expected_passes = [_]usize{ 1, 3, 3, 3 };
+    // Passes per frame with post off: the light pass, the world pass, the composite's main pass; none at the off tier. With
+    // `--post` at medium the chain's seven passes (world, bloom levels, composite) plus the light pass.
+    const post_passes: usize = 7;
+    const expected_passes = if (with_post) [_]usize{ post_passes, post_passes + 1, post_passes + 1, post_passes + 1 } else [_]usize{ 1, 3, 3, 3 };
     const expected_edge = [_]u32{ 0, 180, 360, 360 };
     for (tiers, expected_passes, expected_edge) |tier, want, edge| {
         var counter = std.testing.FailingAllocator.init(init.gpa, .{});
-        var demo = try Demo.init(counter.allocator(), init.io, device, count, .{ .lights = true, .lights_tier = tier }, true, false);
+        var demo = try Demo.init(counter.allocator(), init.io, device, count, .{ .lights = true, .lights_tier = tier, .post = with_post, .post_tier = if (with_post) (post_tier orelse .medium) else null }, true, false);
         defer demo.deinit();
         for (0..30) |_| try demo.update(dt);
         for (0..150) |i| {
@@ -1105,8 +1108,8 @@ fn runLightCheck(init: std.process.Init, count: usize) !void {
         const off_ms = try timeFrames(&demo, target, 24);
         try demo.drawer.setLightConfig(.{ .quality = tier });
         std.debug.print(
-            "horde lights {s}: {d} lights max ({d} dropped last frame), light target {d}x{d}, {d} passes ({d} light, {d} post), {d} draws max, {d} allocation bytes; GPU-bound ms/frame: lights off {d:.2}, lit {d:.2} => lights {d:.2}\n",
-            .{ @tagName(tier), lights_max, stats.lights_dropped, size[0], size[1], stats.passes, stats.light_passes, stats.post_passes, draws_max, allocated, off_ms, on_ms, on_ms - off_ms },
+            "horde lights{s} {s}: {d} lights max ({d} dropped last frame), light target {d}x{d}, {d} passes ({d} light, {d} post), {d} draws max, {d} allocation bytes; GPU-bound ms/frame: lights off {d:.2}, lit {d:.2} => lights {d:.2}\n",
+            .{ if (with_post) " + post" else "", @tagName(tier), lights_max, stats.lights_dropped, size[0], size[1], stats.passes, stats.light_passes, stats.post_passes, draws_max, allocated, off_ms, on_ms, on_ms - off_ms },
         );
         if (allocated != 0) return error.FrameAllocated;
         if (stats.passes != want) return error.LightPassCount;
@@ -1258,7 +1261,7 @@ pub fn main(init: std.process.Init) !void {
         return err;
     };
     switch (opts.action) {
-        .check => (if (opts.mode.lights) runLightCheck(init, if (opts.count_explicit) opts.count else 1000) else if (opts.mode.post) runPostCheck(init, if (opts.count_explicit) opts.count else 1000) else runCheck(init, if (opts.count_explicit) opts.count else 1000, opts.mode)) catch |err| {
+        .check => (if (opts.mode.lights) runLightCheck(init, if (opts.count_explicit) opts.count else 1000, opts.mode.post, opts.mode.post_tier) else if (opts.mode.post) runPostCheck(init, if (opts.count_explicit) opts.count else 1000) else runCheck(init, if (opts.count_explicit) opts.count else 1000, opts.mode)) catch |err| {
             std.debug.print("horde check: {s}\n", .{@errorName(err)});
             return err;
         },

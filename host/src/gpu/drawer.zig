@@ -271,12 +271,13 @@ pub const Layer = union(enum) {
     /// flash onto the primary target, opaque. The layers after it draw on top, crisp, in the same pass. Needs a
     /// preceding `post_world`; does nothing when post is off and the bracket has no lights.
     post: postfx.Params,
-    /// The frame's lights (docs/host.md "2D lighting"): the light target is cleared to the ambient colour, the lights are
-    /// drawn into it, and the world pass multiplies it onto the world after the world layers. Goes inside a
-    /// `post_world` ... `post` bracket after every layer that draws, once per frame (`error.LightsNotInPost`,
-    /// `LightsRepeated`, `LightLayerOrder`). Needs `enableLighting`; with lighting never enabled it does nothing, and at tier
-    /// `.off` it is validated like at every tier but draws nothing. The bracket then needs no post tier: lighting alone gives it a world target and a composite
-    /// that runs no effect.
+    /// The frame's lights (docs/host.md "2D lighting"): the light target is cleared to the ambient colour and the lights
+    /// are drawn into it before the world pass. The layer's place in the bracket is where the multiply happens: the layers
+    /// before it are lit, the layers after it (sparks, projectiles, Effekseer fire, damage numbers) draw unlit on the lit
+    /// world, so they keep their colour and still bloom. Goes inside a `post_world` ... `post` bracket, once per frame
+    /// (`error.LightsNotInPost`, `LightsRepeated`). Needs `enableLighting`; with lighting never enabled it does nothing, and
+    /// at tier `.off` it is validated like at every tier but draws nothing. The bracket then needs no post tier: lighting
+    /// alone gives it a world target and a composite that runs no effect.
     lights: lighting.Layer,
 };
 
@@ -2177,13 +2178,11 @@ pub const Drawer = struct {
         var active: RenderPass = .{ .clear = clear, .first_run = 0 };
         var main_started = false;
         var post_open = false;
-        // The open bracket runs (post on, or lighting on and a `lights` layer inside), whether its lights were drawn (the
-        // world pass is then finished), and whether the frame had a lit bracket yet.
+        // The open bracket runs (post on, or lighting on and a `lights` layer inside), whether the frame had a `lights`
+        // layer in a bracket yet, and whether this bracket's `lights` layer was reached (the multiply is then in the world pass).
         var bracket_on = false;
-        var lit_done = false;
         var lights_seen = false;
-        // A lights layer was seen: checked at every tier, so a frame valid at one tier is valid at all of them.
-        var lit_seen = false;
+        var lights_applied = false;
         drawer.light_frame = null;
         const post_on = drawer.post.on();
         const sample: batch.Sample = if (drawer.options.linear) .sprite_linear else .sprite_point;
@@ -2220,23 +2219,18 @@ pub const Drawer = struct {
         }
         for (layers, 0..) |layer, layer_index| switch (layer) {
             .world => |commands| {
-                if (lit_seen) return error.LightLayerOrder;
                 try drawer.world(commands, sample);
             },
             .sprites => |sprites| {
-                if (lit_seen) return error.LightLayerOrder;
                 try drawer.spriteLayer(sprites, sample);
             },
             .particles => |particles| {
-                if (lit_seen) return error.LightLayerOrder;
                 try drawer.particleLayer(particles, sample);
             },
             .external => |external| {
-                if (lit_seen) return error.LightLayerOrder;
                 try drawer.externalLayer(external);
             },
             .ui => |display| {
-                if (lit_seen) return error.LightLayerOrder;
                 try drawer.prepareUi(display, sample, false);
             },
             .offscreen => |next| {
@@ -2251,34 +2245,37 @@ pub const Drawer = struct {
                 if (post_open) return error.PostNested;
                 if (active.offscreen != null) return error.PostNotOnMain;
                 post_open = true;
-                lit_done = false;
-                lit_seen = false;
-                bracket_on = post_on or (drawer.light.on() and bracketHasLights(layers[layer_index + 1 ..]));
+                lights_applied = false;
+                // The light layer of this bracket, found ahead so its pass is recorded before the world pass (the multiply is
+                // then a run of the world pass, wherever the `lights` layer sits: layers after it draw unlit, and bloom).
+                const lights = bracketLights(layers[layer_index + 1 ..]);
+                if (lights != null) {
+                    if (lights_seen) return error.LightsRepeated;
+                    lights_seen = true;
+                    if (drawer.light.enabled) try validateLights(lights.?.*);
+                }
+                const lit = lights != null and drawer.light.on();
+                bracket_on = post_on or lit;
                 if (!bracket_on) continue;
                 drawer.frame_post = true;
                 if (try drawer.finishPass(active, main, false)) main_started = true;
+                if (lit) try drawer.lightPass(main, lights.?.*, sample);
                 active = .{ .post = .world, .clear = clear, .first_run = drawer.batch.run_count };
                 drawer.batch.beginPass(main.width, main.height);
             },
             .post => |params| {
                 if (!post_open) return error.PostUnpaired;
                 post_open = false;
-                const lit = lit_done;
-                lit_done = false;
-                lit_seen = false;
                 if (!bracket_on) continue;
-                try drawer.finishPost(&active, &main_started, params, main, clear, lit);
+                try drawer.finishPost(&active, &main_started, params, main, clear);
             },
-            .lights => |lights| {
+            .lights => {
                 if (!post_open) return error.LightsNotInPost;
-                if (lit_done or drawer.light_frame != null or lights_seen) return error.LightsRepeated;
-                lights_seen = true;
-                if (!drawer.light.enabled) continue;
-                try validateLights(lights);
-                lit_seen = true;
+                if (lights_applied) return error.LightsRepeated;
+                lights_applied = true;
                 if (!bracket_on or !drawer.light.on()) continue;
-                try drawer.lightBracket(&active, main, lights, sample);
-                lit_done = true;
+                // The multiply: the lit world is what the world target holds when the layers after this one draw on it.
+                drawer.batch.lightApplyRun(drawer.solid.?);
             },
             .main => {
                 if (post_open) return error.PostLayerOrder;
@@ -2318,7 +2315,7 @@ pub const Drawer = struct {
 
     /// Ends the world pass at a `post` layer: records the bloom levels and the composite run, and resumes the primary
     /// target for the layers on top.
-    fn finishPost(drawer: *Drawer, active: *RenderPass, main_started: *bool, params: postfx.Params, main: Target, clear: draw.Color, world_finished: bool) !void {
+    fn finishPost(drawer: *Drawer, active: *RenderPass, main_started: *bool, params: postfx.Params, main: Target, clear: draw.Color) !void {
         const config = drawer.post.effective();
         const effects = config.resolve().effects;
         if (effects.grade and params.grade.strength > 0) if (params.grade.lut) |lut| {
@@ -2327,7 +2324,7 @@ pub const Drawer = struct {
             if (postfx.lutSize(drawer.textureInfo(lut)) == null) return error.BadLut;
             if (lut.handle == main.texture) return error.TextureFeedback;
         };
-        if (!world_finished) _ = try drawer.finishPass(active.*, main, false);
+        _ = try drawer.finishPass(active.*, main, false);
         const size = postfx.physicalSize(config, main.width, main.height);
         const levels: u8 = if (params.bloom.intensity > 0) postfx.mipCount(config, size[0], size[1]) else 0;
         const index: u32 = @intCast(drawer.post_draws.items.len);
@@ -2344,24 +2341,20 @@ pub const Drawer = struct {
         drawer.batch.postRun(drawer.solid.?, index);
     }
 
-    /// Does a `lights` layer come before the next `post` in `layers` (the rest of an open bracket)?
-    fn bracketHasLights(layers: []const Layer) bool {
-        for (layers) |layer| switch (layer) {
-            .lights => return true,
-            .post => return false,
+    /// The first `lights` layer before the next `post` in `layers` (the rest of an open bracket), if any.
+    fn bracketLights(layers: []const Layer) ?*const lighting.Layer {
+        for (layers) |*layer| switch (layer.*) {
+            .lights => |*l| return l,
+            .post => return null,
             else => {},
         };
-        return false;
+        return null;
     }
 
-    /// The light layer of a lit bracket: ends the world pass with the multiply of the light target, then records the
-    /// light pass (cleared to the ambient colour, the lights as quads) and puts it before the world pass, so the target is
-    /// complete when the world pass reads it. `active` is the world pass, finished here.
-    fn lightBracket(drawer: *Drawer, active: *RenderPass, main: Target, layer: lighting.Layer, sample: batch.Sample) !void {
+    /// Records the light pass of a lit bracket (cleared to the ambient colour, the lights as quads) ahead of the world
+    /// pass, so the light target is complete when the world pass reads it; the `lights` layer later adds only the multiply.
+    fn lightPass(drawer: *Drawer, main: Target, layer: lighting.Layer, sample: batch.Sample) !void {
         const resolved = drawer.light.config.resolve();
-        drawer.batch.lightApplyRun(drawer.solid.?);
-        _ = try drawer.finishPass(active.*, main, false);
-        const world_index = drawer.passes.items.len - 1;
         const light_pass: RenderPass = .{ .post = .light, .clear = layer.ambient, .first_run = drawer.batch.run_count };
         drawer.batch.beginPass(main.width, main.height);
         var frame: lighting.Frame = .{ .ambient = layer.ambient, .point = 0, .sprites = 0, .dropped = 0 };
@@ -2403,12 +2396,11 @@ pub const Drawer = struct {
                 .src = l.src,
                 .dst = .{ .x = cx - w * 0.5, .y = cy - h * 0.5, .w = w, .h = h },
                 .tint = scaleColor(l.color, k),
-                .blend = .additive,
+                .blend = if (l.premultiplied) .additive_premultiplied else .additive,
                 .rotation = l.rotation,
             }, spriteSampleFor(l.texture, null, sample), .{}, null);
         }
         _ = try drawer.finishPass(light_pass, main, false);
-        std.mem.swap(RenderPass, &drawer.passes.items[world_index], &drawer.passes.items[world_index + 1]);
         drawer.light_frame = frame;
     }
 
@@ -2432,7 +2424,7 @@ pub const Drawer = struct {
                 return @intFromFloat(@round(@as(f32, @floatFromInt(v)) * k2));
             }
         }.at;
-        return .{ .r = f(c.r, k), .g = f(c.g, k), .b = f(c.b, k), .a = c.a };
+        return .{ .r = f(c.r, k), .g = f(c.g, k), .b = f(c.b, k), .a = 255 };
     }
 
     /// Creates or resizes the post targets for the prepared frame, and releases them when the tier is off. Frame boundary
@@ -3780,6 +3772,7 @@ pub const Drawer = struct {
                 .post_passes = stats.post_passes,
                 .light_passes = stats.light_passes,
                 .lights = stats.lights,
+                .lights_dropped = stats.lights_dropped,
             });
         }
         return stats;

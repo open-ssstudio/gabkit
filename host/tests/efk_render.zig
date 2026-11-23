@@ -214,6 +214,34 @@ test "an effects layer inside a post bracket draws into the world target, at any
     try std.testing.expect(@abs(@as(i64, @intCast(half.count)) - @as(i64, @intCast(full.count))) < 600);
 }
 
+test "an effects layer in a lit bracket is lit before the lights layer and emissive after it" {
+    var rig: Rig = .{};
+    try rig.start();
+    defer rig.stop();
+    try rig.drawer.enableLighting(.{ .quality = .medium, .scale = 1 });
+    const effect = try rig.load(square_r, 4);
+    defer effect.release();
+    _ = rig.manager.play(effect, 64, 64, 0);
+    for (0..3) |_| rig.manager.update(1.0 / 60.0);
+    const ground = [_]gpu.World{solid(0, size, .{ .r = 100, .g = 100, .b = 100, .a = 255 })};
+    const fx: gpu.Layer = .{ .external = try rig.manager.externalLayer(0) };
+    try rig.manager.warm(&.{effect}, .{});
+    const night: gpu.LightLayer = .{ .ambient = .{ .r = 51, .g = 51, .b = 51, .a = 255 } };
+
+    // After the lights: the effect is emissive, keeps its colour, and the ground is dimmed to a fifth.
+    const emissive = [_]gpu.Layer{ .post_world, .{ .world = &ground }, .{ .lights = night }, fx, .{ .post = .{} } };
+    try rig.render(&emissive, background);
+    try std.testing.expectEqual([3]u8{ 255, 0, 0 }, rig.at(64, 64));
+    try std.testing.expectEqual([3]u8{ 20, 20, 20 }, rig.at(64, 120));
+
+    // Before the lights: the effect is part of the lit world, so the ambient dims it too.
+    const lit = [_]gpu.Layer{ .post_world, .{ .world = &ground }, fx, .{ .lights = night }, .{ .post = .{} } };
+    try rig.render(&lit, background);
+    const p = rig.at(64, 64);
+    try std.testing.expect(p[0] >= 49 and p[0] <= 53 and p[1] == 0 and p[2] == 0);
+    try std.testing.expectEqual([3]u8{ 20, 20, 20 }, rig.at(64, 120));
+}
+
 test "additive effects add to the background and opaque ones replace it" {
     var rig: Rig = .{};
     try rig.start();
