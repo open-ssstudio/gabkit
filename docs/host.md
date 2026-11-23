@@ -1873,13 +1873,207 @@ extension of the default list is stored in both paths, and the AAB lists the sam
 to apply. APK signatures differ between builds of the same inputs (the entries are identical). `AndroidManifest.xml` gains
 AGP's `appComponentFactory` and the libraries' entries.
 
-The consumer's SDK variant (`host/tests/consumer`: `zig build apk-sdk aab-sdk sdk-locks`) uses Play Billing and the
-AppLovin MAX core SDK (no mediation adapters), a Java and a Kotlin glue class that name `BillingClient` and `AppLovinSdk`,
-two manifest fragments (both declare `INTERNET`, which must appear once) and a keep rule. Check its APK with `aapt2 dump badging`, `aapt2 dump xmltree --file
+The consumer's SDK variant (`host/tests/consumer`: `zig build apk-sdk aab-sdk sdk-locks`) builds the store, ads and
+identity demo (`host/example/store_demo.zig`) with GabKit's own glue (next section), keeps a Java and a Kotlin fixture
+class that name `BillingClient` and `AppLovinSdk`, two manifest fragments (both declare `INTERNET`, which must appear
+once) and a keep rule. `apk-sdk` and `aab-sdk` also run `scripts/android-glue-check.py`, which confirms that every Java
+method the Zig side looks up exists in the dex as `public static` with the exact descriptor. Check its APK with `aapt2 dump badging`, `aapt2 dump xmltree --file
 AndroidManifest.xml`, `apkanalyzer dex packages --defined-only` and `unzip -v`. It never installs it. `zig build test` in `host/` also runs the manifest merge checks (`test-android-gradle`).
 
 Play currently requires target API 36 for uploads. `Identity.target_sdk` defaults to 35 and sets it (a `target_sdk` of 36
 needs the `android-36` platform, which is installed next to `android-35`).
+
+### Store, ads and identity glue
+
+GabKit ships the Android and iOS host glue for `gk_store` ([store.md](store.md)), AppLovin MAX ([ads.md](ads.md)) and the
+platform identity for `gk_auth` ([auth.md](auth.md)). It is opt-in: a game that sets none of the flags builds exactly as
+before (the Gradle-free APK is unchanged byte for byte in its entries, and `.maven` stays empty).
+
+```zig
+.maven = .{
+    .glue = .{
+        .billing = true,                     // Play Billing 8.3.0 + GkBilling
+        .ads = true,                         // AppLovin SDK 13.7.0 + Google UMP 4.0.0 + GkAds
+        .identity = true,                    // Play Games v2 22.1.0 + GkIdentity
+        .credentials = true,                 // Android Keystore credential store, GkCredentials
+        .play_games_app_id = "123456789012", // required with .identity; from the build option, never a literal in the repo
+        .admob_app_id = "ca-app-pub-...~...", // required with .ads: Google UMP shows this AdMob app's GDPR message
+    },
+    .lock_dir = "android/lock",              // then run the lock update step: the glue adds dependencies
+},
+```
+
+The flags add Java source roots (`host/android/glue/common` plus one per flag), the Maven dependencies, R8 keep rules
+(`host/android/glue/rules/<flag>.pro`: the `public static` methods of the glue classes, which only native code reaches),
+manifest fragments (`INTERNET`, `ACCESS_NETWORK_STATE` and `AD_ID` for ads; `BILLING` for billing; the Play Games
+`com.google.android.gms.games.APP_ID` and the AdMob `com.google.android.gms.ads.APPLICATION_ID` meta-data) and their
+string resources. `.admob_app_id` is validated (`ca-app-pub-` + 16 digits + `~` + 10 digits). They go through the same
+`.maven` validation as the game's own entries, so a duplicate class or a mismatched manifest attribute fails the build.
+
+**Threading.** The Java glue never calls into Zig. Billing, MAX and Play Games callbacks run on the Android UI thread or
+a SDK thread; each one only pushes a record (fields separated by U+001F, a tag first, parsed by `host/src/glue_wire.zig`)
+onto `GkQueue`, a bounded concurrent queue (512 records; the oldest is dropped when full). The game
+thread drains it once a frame through JNI (`poll()` returns a `byte[]` or null) in `store.Host.pump`,
+`ads.Controller.update` and `identity.Identity.poll`, so the coordinator and the controller are single threaded and need no
+lock. Calls from the game to Java post to the UI thread (`GkContext.ui`). `host/src/jni.zig` looks classes up through the
+SDL activity's class loader (a native thread's own loader cannot see app classes), caches global references, and checks
+argument types against the descriptor at compile time. The methods it looks up are the one-line `Method` literals in
+`host/src/glue_methods.zig`, the same table `scripts/android-glue-check.py` verifies against the built dex.
+
+#### Store host
+
+`store.Host` runs `gk_store`'s `HostCommand`s on the platform store and feeds the answers back. Per frame:
+
+```zig
+var fake: store.Fake = .{};                          // desktop and tests; unused on a device
+var shost = store.Host.init(store.nativeBackend(&fake));   // Play Billing, StoreKit 2, or the fake
+shost.start(&catalog);                                // connects and asks for the product details
+// each frame, after coordinator.tick:
+shost.pump(coord, now);                               // runs nextCommand(), drains the glue queue into onStoreResult & co.
+const info = shost.catalog.find("gems_100");          // store-localized price string, currency, micros: show these on the buy button
+```
+
+- Reconnect and foreground: when the billing connection returns after a loss, `pump` calls `coord.startup(now)` (a
+  fresh `query_unfinished`, merged with one already in flight) and reloads a catalogue that failed to load. Call
+  `Host.onForeground(coord, now)` on `app.Event.foreground`: it kicks stalled orders, re-queries unfinished
+  transactions (a pending purchase may have been approved while the app was away) and reloads prices. The demo does.
+- Play Billing: the connection is retried with backoff (1 s doubling to 60 s); a command issued while it is down is
+  answered as a failure so the order machine moves on (`launch_purchase` fails with `billing_unavailable`,
+  `query_unfinished` answers `onUnfinishedDone(false)`, which the coordinator counts in `stats.query_failures` and retries
+  on `kick`). `launch_purchase` passes the account token as `obfuscatedAccountId`; one purchase sheet runs at a time (a second
+  launch fails at once and its order is freed), and an unrelated purchase (an approved pending one) does not end the
+  sheet in flight. The product spec carries the kind (`id=consumable|inapp|subs`) because an acknowledged consumable is
+  still unfinished: `query_unfinished` leaves out only acknowledged non-consumables and subscriptions. Acknowledge,
+  consume and the `isAcknowledged` flag (`StoreResult.acknowledged`) follow store.md; pending purchases arrive as `.pending` and later as
+  a store update. `restore` queries INAPP and SUBS. The re-query on foreground waits while an order is `launch_ready` or
+  `launching` (it could beat the purchase listener to the same purchase) and runs once the sheet closed. An OK update
+  that does not contain the launched product, or no answer at all, is not a documented Play Billing path; the order
+  stays `launching` with no timeout (a timer would fire while the player is still in the sheet after a bank or 3DS app
+  round trip and allow a second sheet), and a purchase that does complete arrives as a store update.
+- StoreKit 2: `host/ios/GkStore.swift` (`@_cdecl` functions declared in `host/ios/gabkit_glue.h`, bound by
+  `host/src/store_ios.zig`): `Product.products`, `purchase(options: [.appAccountToken])`, `Transaction.updates`,
+  unfinished transactions, `finish()`, `AppStore.sync` and `jwsRepresentation`. Every C entry enqueues onto one
+  `AsyncStream` drained by one task, so commands run in the order the game issued them (only the purchase sheet and `restore`, which can prompt, run on
+  their own tasks). A transaction StoreKit marks unverified on the device is still sent to the game server with its JWS:
+  the server verifies the chain and decides, and a rejection that is not final (a transient server answer) is never finished, so StoreKit offers it again; a final
+  verdict (`discard_rejected`) is finished with `finish()`. A revoked
+  transaction is finished and not reported (the server learns of refunds from App Store Server Notifications).
+  **unverified: iOS compile.** There is no iOS SDK on the development machine. With `IOS_SDKROOT` set, `zig build cross`
+  runs `swiftc -typecheck` on the four Swift files; without it that step does not exist.
+- Fake: `store.Fake` wraps `gk_store.fake.FakeStore` and adds product listings, `query_failures`, `restore_failures` and
+  `products_fail`. Behaviours: success, cancel, pending then approve or decline, failure, already owned, refund. The
+  demo picks one at run time (`--fake-store=` or the agent command `fake_store`). `store.serveLocal(coord, server, now)`
+  answers validation requests from a `FakeServer`: a demo stand-in for the game server, never a real verifier.
+
+Headless tests: `host/tests/store_host.zig` covers success, cancel, pending approve and decline, refund and revoke,
+restore, query failure (`ok = false` plus `kick`), an unreachable backend and the glue-record-driven coordinator, with
+the coordinator's invariants checked after each step.
+
+#### AppLovin MAX host
+
+`ads.Controller` (`host/src/ads.zig`): consent first, then rewarded and interstitial ads. Details, the consent order,
+the retry formula and the reward verification contract are in [ads.md](ads.md). The keys and ids come from the game's
+build or config (`ads.Config`), never from source: a missing SDK key, privacy policy URL or ad unit is refused by
+`ads.validate`.
+
+```zig
+var ctl = ads.Controller.create(ads.nativeBackend(&fake_ads));
+ctl.init(.{ .sdk_key = opts.ads_sdk_key, .rewarded_unit = opts.rewarded_unit, .interstitial_unit = opts.interstitial_unit,
+            .privacy_policy_url = opts.privacy_policy_url, .user_id = account_id });
+ctl.want(.rewarded);                                  // loads after consent, retries with 2^min(6, n) s backoff
+// each frame:
+ctl.update(now_ms);
+while (ctl.nextEvent()) |ev| switch (ev) { .rewarded => ui, .closed => |c| ..., .ready => ..., else => {} };
+_ = ctl.show(.rewarded, "daily_gift", nonce);         // nonce: the server's single-use custom data (ads.md)
+```
+
+`Controller.audio` (`AudioHook`) is called with `true` when a full-screen ad shows and `false` when it closes; point it
+at `Mixer.pause`/`resume`. Headless tests: `host/tests/ads.zig` (consent ordering, fill, no fill, reward, hidden without
+a reward, backoff, display failure, init failure).
+
+#### Identity and credentials
+
+`identity.Identity` asks the platform for proof of the player's account, then hands it to `gk_auth`
+(`Session.signInWithIdentity` or `link`); `credentials.Credentials` stores the opaque credential blob `gk_auth` asks the
+host to keep (`store_credential`/`load_credential`).
+
+- Play Games: `GkIdentity.requestServerAuthCode(serverClientId, forceRefresh)` signs the player in when needed, then calls
+  `requestServerSideAccess`; the code goes to the game server through `gk_auth`'s Play Games sign-in. The server client
+  id is the web OAuth client id of the server's Play Games project (build option `play-games-server-client-id`).
+  The auth code has no nonce field: single use and freshness are the server's job ([auth.md](auth.md)).
+- Game Center: `host/ios/GkIdentity.swift` fetches the identity verification signature. **unverified: iOS compile**, and
+  **unverified:** the timestamp unit of that signature (the Swift file passes Apple's `UInt64` through as decimal text; check the unit
+  against Apple's documentation before the server compares it).
+- Credentials never turn a transient failure into "no credential". A load answers `none` (nothing stored, or the blob is
+  provably dead), `unavailable` or a blob. `Credentials.pump` keeps the session's `load_credential` pending on
+  `unavailable` (a locked device before the first unlock, a Keystore provider error, an I/O error) and retries with
+  backoff (1 s doubling to 32 s) without telling `gk_auth`; it answers `onCredential(null)` only for `none`. So the game
+  must wait for `gk_auth`'s `loaded` event before it starts a guest sign-up: `gk_auth` enforces it (`signInGuest`,
+  `resumeGuest`, `signInWithIdentity` and `beginBrowserFlow` return `WrongState` until `onCredential` was answered), and
+  `Identity.pump` leaves a platform sign-in queued until then. `Credentials.pump` never answers a session that moved on
+  and refuses `store_credential` while a load is pending (gk_auth never emits one then). A storage that stays
+  unavailable is reported: `Credentials.loadStatus()` is `none`, `pending` or `unavailable` with the attempt count, and
+  `nextEvent()` yields `.unavailable` once after `unavailable_after` (5) failed attempts, retries continuing. The game
+  then asks the player and, only on consent, calls
+  `abandonStoredCredential(session, now)`: it deletes the stored blob and key, answers `onCredential(null)` and allows
+  stores again, so the player gets a new guest. Then the game offers Play Games or Game Center sign-in to restore a linked
+  account (`signInWithIdentity` is `WrongState` while the load is pending, so this cannot come first). A blob is deleted only on proof it can never be
+  read (a bad header, a GCM tag mismatch, an invalidated or missing key); on iOS only `errSecItemNotFound` is `none` and
+  the write is `SecItemUpdate` with a fallback to `SecItemAdd`.
+- Credentials, Android: AES-256-GCM with a key in the Android Keystore (alias `gabkit.credential.v1`), the blob in
+  `gabkit-credential.bin` in `getNoBackupFilesDir()` (format: version byte 1, 12 byte IV, ciphertext), written through a
+  temporary file and a rename. A file that no longer decrypts (a lost key after a restore) is dropped, which signs the
+  player out rather than crashing. iOS: Keychain, `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`. Desktop: memory
+  only (`credentials.Memory`); a game that wants a file stores the blob itself.
+
+#### The demo and the consumer app
+
+`zig build store-demo` in `host/` opens the demo on the desktop with the fakes; `zig build store-demo-smoke` runs the
+two headless scripts (`host/example/scripts/store.zon`, `ads.zon`; it is part of `zig build test`). The demo shows the
+store, ads, credentials and identity flows in fourteen rows, and takes the agent commands `buy`, `restore`,
+`fake_store`, `approve`, `decline`, `refund`, `store_query_fails`, `restore_fails`, `server_mode`, `fake_ads`, `show`,
+`privacy` and `sign_in`.
+
+The same game is the consumer's SDK variant (`host/tests/consumer`, `zig build apk-sdk aab-sdk`). Ids come from build
+options, so the repository never holds a real one; with no option the demo runs on the fake backends.
+
+| Build option (`-D...`) | Meaning |
+|---|---|
+| `store-consumable-id`, `store-non-consumable-id` | Product ids as created in Play Console (defaults `gems_100`, `growth_fund`) |
+| `store-accept-any-platform` | Demo only: the local fake server grants real store receipts without verifying them. Off by default, so on a device the demo's local server does not grant a real purchase; pass it to see a grant. Never in a game build |
+| `ads-sdk-key` | AppLovin SDK key (AppLovin dashboard > Account > Keys) |
+| `ads-rewarded-unit`, `ads-interstitial-unit` | MAX ad unit ids |
+| `admob-app-id` | AdMob app id (`ca-app-pub-...~...`) whose published GDPR message Google UMP shows (consumer placeholder when absent) |
+| `ads-privacy-url`, `ads-terms-url` | Privacy policy (required) and terms URLs for the consent flow |
+| `ads-test-device-ids` | Comma separated advertising ids of MAX test devices |
+| `ads-debug-gdpr` | Force the GDPR consent flow outside the EU |
+| `play-games-app-id` | Play Games project id (digits) for the manifest |
+| `play-games-server-client-id` | Web OAuth client id of the game server's Play Games project |
+
+#### Owner steps for a real device
+
+Everything below needs an account or a device and is not checked by this repository (`unverified: device run`).
+
+1. **Play Console.** Create the app with the consumer's application id (or your own), upload an internal-testing build
+   (AAB from `aab-sdk`), create the in-app products with the ids you pass in `-Dstore-consumable-id` and
+   `-Dstore-non-consumable-id`, activate them, and add your Google account under Setup > License testing as a license
+   tester. Purchases by license testers are test purchases and are not charged. Install the app from the testing track
+   (Billing refuses an unlisted build).
+2. **AppLovin.** Create the app and ad units in the MAX dashboard (rewarded and interstitial for Android), copy the SDK
+   key and the ad unit ids into `-Dads-sdk-key`, `-Dads-rewarded-unit` and `-Dads-interstitial-unit`, and set the privacy
+   policy URL with `-Dads-privacy-url`. For test ads add the device's advertising id to `-Dads-test-device-ids` (and
+   enable test mode for it in the dashboard if you prefer). Set the rewarded ad unit's Server Side Callback URL and Event
+   Key as in [ads.md](ads.md); S2S callbacks are sent for live ads only. Test the consent form with `-Dads-debug-gdpr`.
+3. **AdMob and UMP.** Create (or pick) the AdMob app for the same package, copy its app id into `-Dadmob-app-id`, and in
+   AdMob > Privacy & messaging create and publish the GDPR message for it (target everywhere, add your ad partners), as
+   AppLovin's Terms and Privacy Policy flow page describes. Without a published message MAX shows no GDPR form.
+4. **Play Games.** In Play Console > Play Games Services create the project, link the app, add yourself as a tester, and
+   note the project id (`-Dplay-games-app-id`) and the OAuth web client id of the game server
+   (`-Dplay-games-server-client-id`). The release signing key's SHA-1 must be registered in the project's Android
+   credentials; the debug key needs its own entry for a debug build.
+5. **Lock files.** After changing `.glue` flags or a dependency run `zig build sdk-locks` (consumer) or your lock update
+   step, commit `gradle.lockfile` and `verification-metadata.xml`.
+6. **Release.** Set `.identity.signing`, build `aab-sdk` and upload; archive R8's `mapping.txt` with it.
 
 ### Android text stress
 

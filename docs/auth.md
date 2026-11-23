@@ -229,6 +229,12 @@ Dropped from GabCore (no password or email flows): `EmailAlreadyTaken`, `Usernam
   account id, refresh token, guest secret, guest flag, store account token; at most 2048 bytes) for Android Keystore-wrapped storage or the iOS
   Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, no iCloud sync), and `load_credential` /
   `clear_credential`. Treat the bytes as opaque: the format may change; an unreadable blob clears itself.
+- **No sign-in before the credential is answered.** After `start()` the session waits for `onCredential` (`credentialPending()`
+  is true). Until then `signInGuest`, `resumeGuest`, `signInWithIdentity` and `beginBrowserFlow` return `WrongState`: the
+  stored credential may be a session or an unlinked guest account that a new sign-up would overwrite. Wait for the `loaded`
+  event. A host that cannot read its store right now must keep the `load_credential` command pending and retry; answering
+  `onCredential(null)` means "nothing is stored" and nothing else. A late `onCredential` never replaces a session that is
+  already running (it reports `loaded` with the current state). A session that never called `start` has no such wait.
 - **Secrets never appear in views or events.** Tokens, the verifier, the guest secret and request bodies live in
   `Secret(N)` buffers that format as `<redacted>` and are zeroed (`std.crypto.secureZero`) on sign-out, expiry and when an op
   ends. `Request` formats as a summary: route, body length, header names, `<redacted>` for `Authorization`. `Secret`,

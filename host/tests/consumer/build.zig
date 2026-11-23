@@ -60,13 +60,27 @@ pub fn build(b: *std.Build) void {
     const sdk_maven: host.AndroidMaven = .{
         .dependencies = &.{ "com.android.billingclient:billing:8.3.0", "com.applovin:applovin-sdk:13.7.0" },
         .java_sources = &.{b.path("sdk/java")},
+        // GabKit's own glue: Play Billing, AppLovin MAX with UMP, Play Games sign-in and the Keystore credential store.
+        .glue = .{
+            .billing = true,
+            .ads = true,
+            .identity = true,
+            .credentials = true,
+            // A placeholder: the real Play Games project id goes in with -Dplay-games-app-id (docs/host.md owner steps).
+            // Placeholder too: the AdMob app id whose GDPR message UMP shows (-Dadmob-app-id, docs/ads.md "Consent").
+            .admob_app_id = b.option([]const u8, "admob-app-id", "AdMob app id (ca-app-pub-...~...) for Google UMP in the SDK variant") orelse "ca-app-pub-0000000000000000~0000000000",
+            .play_games_app_id = b.option([]const u8, "play-games-app-id", "Play Games project id (digits) for the SDK variant") orelse "000000000000",
+        },
         .manifests = &.{ b.path("sdk/AndroidManifest.xml"), b.path("sdk/AndroidManifest2.xml") },
         .proguard_rules = &.{b.path("sdk/rules.pro")},
         .lock_dir = "sdk/lock",
     };
+    // Test ids, keys and the license-tester account setup are in docs/host.md "Owner steps"; nothing real lives in the repo.
+    const demo_options = host.storeDemoOptions(b, sdk_id);
+    sdk_game_options = demo_options;
     const sdk_app = host.addAndroidApp(b, dep, .{
         .optimize = optimize,
-        .create_game = apkGame,
+        .create_game = sdkGame,
         .assets = b.path("assets"),
         .symbols_dir = "sdk-symbols",
         .identity = .{
@@ -78,12 +92,21 @@ pub fn build(b: *std.Build) void {
         },
         .maven = sdk_maven,
     });
-    b.step("apk-sdk", "Build the signed consumer APK with Play Billing and AppLovin MAX").dependOn(
-        &b.addInstallFile(sdk_app.apk, sdk_id ++ ".apk").step,
-    );
-    b.step("aab-sdk", "Build the signed consumer AAB with Play Billing and AppLovin MAX").dependOn(
-        &b.addInstallFile(sdk_app.aab.?, sdk_id ++ ".aab").step,
-    );
+    // Every JNI method the Zig glue looks up must exist in the dex with its exact signature (scripts/android-glue-check.py).
+    const check_apk = b.addSystemCommand(&.{ "python3", "-I" });
+    check_apk.addFileArg(dep.path("scripts/android-glue-check.py"));
+    check_apk.addFileArg(sdk_app.apk);
+    check_apk.addFileArg(dep.path("src/glue_methods.zig"));
+    const check_aab = b.addSystemCommand(&.{ "python3", "-I" });
+    check_aab.addFileArg(dep.path("scripts/android-glue-check.py"));
+    check_aab.addFileArg(sdk_app.aab.?);
+    check_aab.addFileArg(dep.path("src/glue_methods.zig"));
+    const apk_sdk = b.step("apk-sdk", "Build the signed consumer APK with GabKit's store, ads and identity glue and check its JNI surface");
+    apk_sdk.dependOn(&b.addInstallFile(sdk_app.apk, sdk_id ++ ".apk").step);
+    apk_sdk.dependOn(&check_apk.step);
+    const aab_sdk = b.step("aab-sdk", "Build the signed consumer AAB with GabKit's store, ads and identity glue and check its JNI surface");
+    aab_sdk.dependOn(&b.addInstallFile(sdk_app.aab.?, sdk_id ++ ".aab").step);
+    aab_sdk.dependOn(&check_aab.step);
     if (sdk_app.update_locks) |step| b.step("sdk-locks", "Rewrite the SDK variant's lock files in sdk/lock").dependOn(step);
 
     // Release signing check (scripts/android-gradle-check.py signing): a keystore path relative to this build root.
@@ -184,6 +207,36 @@ fn apkGame(
             .{ .name = "example", .module = example },
             .{ .name = "host_from_dependency", .module = abi_dep.module("gk_host") },
         },
+    });
+}
+
+var sdk_game_options: ?*std.Build.Module = null;
+
+/// The SDK variant's game: the store, ads and identity demo with the build's ids (`host.storeDemoOptions`).
+fn sdkGame(
+    b: *std.Build,
+    dep: *std.Build.Dependency,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    modules: host.AndroidApkModules,
+) *std.Build.Module {
+    const demo = b.createModule(.{
+        .root_source_file = dep.path("example/store_demo.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    demo.addImport("gk_host", modules.gk_host);
+    demo.addImport("store_demo_options", sdk_game_options.?);
+    demo.omit_frame_pointer = false;
+    return b.createModule(.{
+        .root_source_file = b.addWriteFiles().add("sdk_game.zig",
+            \\const demo = @import("demo");
+            \\pub const panic = demo.panic;
+            \\comptime { _ = demo; }
+        ),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "demo", .module = demo }},
     });
 }
 
