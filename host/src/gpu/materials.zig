@@ -8,6 +8,18 @@ const batch = @import("batch.zig");
 
 pub const Texture = batch.Texture;
 
+/// The version of the material shader contract (`GABKIT_MATERIAL_ABI` in `shaders/material.glsl`, the one source).
+pub const abi: u32 = parseAbi(@embedFile("../../shaders/material.glsl"));
+
+fn parseAbi(text: []const u8) u32 {
+    @setEvalBranchQuota(100_000);
+    const key = "#define GABKIT_MATERIAL_ABI ";
+    const at = std.mem.indexOf(u8, text, key) orelse @compileError("material.glsl has no GABKIT_MATERIAL_ABI");
+    var end = at + key.len;
+    while (end < text.len and text[end] >= '0' and text[end] <= '9') end += 1;
+    return std.fmt.parseInt(u32, text[at + key.len .. end], 10) catch @compileError("bad GABKIT_MATERIAL_ABI");
+}
+
 /// Ids 1 to 6 are the built-ins (one shared shader, switched by the id), `first_custom` and up are the ids that
 /// `Drawer.registerMaterial` hands out.
 pub const MaterialId = enum(u16) {
@@ -88,16 +100,17 @@ pub const Material = struct {
     }
 
     /// Hides sprite pixels whose noise is below `threshold` plus the instance's weight: 0 shows all, 1 none. Noise
-    /// is a blocky integer hash of `cell` texels, sampled in the sprite's region, so it is the same on every GPU.
+    /// is a blocky integer hash of `cell` texels, sampled in the sprite's region: the same pattern on every GPU, though edge
+    /// pixels may differ at non-integer scales.
     /// Pixels within `edge_width` (noise units, 0 to 1) above the threshold take the `edge` colour.
     pub fn dissolve(threshold: f32, edge: draw.Color, edge_width: f32, cell: f32) Material {
         return builtin(.dissolve, threshold, edge_width, cell, color(edge));
     }
 
-    /// Looks up each sprite pixel's red channel (0 to 1 across the LUT's width) in row `row` of `rows` rows of
-    /// `lut`, keeping coverage; `amount` mixes it in (1 replaces).
-    pub fn palette(lut: Texture, row: u32, rows: u32) Material {
-        var m = builtin(.palette, 1, @floatFromInt(row), @floatFromInt(@max(rows, 1)), .{ 0, 0, 0, 0 });
+    /// Looks up each sprite pixel's red channel (0 to 1 across the LUT's width) in row `row` of `lut` (rows count
+    /// from the texture's own height, read in the shader), keeping coverage. The LUT is sampled nearest.
+    pub fn palette(lut: Texture, row: u32) Material {
+        var m = builtin(.palette, 1, @floatFromInt(row), 0, .{ 0, 0, 0, 0 });
         m.texture = lut;
         return m;
     }
@@ -129,6 +142,17 @@ pub const Material = struct {
     }
 };
 
+/// Hash of what `Material.eql` compares, for the frame's intern table.
+pub fn hash(m: *const Material) u64 {
+    var h = std.hash.Wyhash.init(0);
+    h.update(std.mem.asBytes(&m.id));
+    h.update(&.{m.pad});
+    h.update(std.mem.sliceAsBytes(&m.params));
+    const texture: usize = if (m.texture) |t| @intFromPtr(t.handle) else 0;
+    h.update(std.mem.asBytes(&texture));
+    return h.final();
+}
+
 /// SPIR-V and MSL of one compiled variant, as `pipeline.shader` takes them.
 pub const Code = [2][]const u8;
 
@@ -136,7 +160,11 @@ pub const Code = [2][]const u8;
 /// material.glsl. The straight variants are optional; without them the material cannot draw with
 /// `.straight_alpha` blend.
 pub const Desc = struct {
+    /// Shown in registration errors.
     name: []const u8 = "",
+    /// The `GABKIT_MATERIAL_ABI` the shader was compiled against (`NAME.abi`, written by shaders.sh);
+    /// `registerMaterial` refuses a mismatch with `abi`.
+    abi: u32,
     fragment: Code,
     fragment_array: Code,
     fragment_straight: ?Code = null,
@@ -150,7 +178,9 @@ pub const Desc = struct {
 pub const Registry = struct {
     builtin: bool = false,
     custom: [max_custom]?Desc = @splat(null),
-    custom_count: u8 = 0,
+    /// The drawer's own copy of each registered shader's bytes (`Desc`'s slices point into it): the game may free
+    /// what it registered, and a rebuild for a new swapchain format still finds the code.
+    owned: [max_custom][]align(4) u8 = @splat(&.{}),
 
     /// Whether `id` can draw: registered, and with the straight-alpha variant when `straight` (atlas array pages
     /// when `array`, which sprite layers always use).

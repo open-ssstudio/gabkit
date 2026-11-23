@@ -25,7 +25,7 @@ pub const Baseline = struct {
     adapter: []const u8,
     relay: Timing,
     siege: Timing,
-    /// The siege drawn with sprite materials (flash and tint); a baseline recorded before R2 has none and gates only the two above.
+    /// The siege drawn with sprite materials (an additive charge tint and an outline beside the default path's tint and flash); a baseline recorded before R2 has none and gates only the two above.
     siege_materials: ?Timing = null,
 };
 

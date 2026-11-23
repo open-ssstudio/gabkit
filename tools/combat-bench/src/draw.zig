@@ -48,18 +48,16 @@ pub const Number = struct {
     tint: Color,
 };
 
-/// The three sprite materials the siege's material scene draws enemies with: a gold flash (its amount is the sprite's
-/// own `flash.a`, so one material covers every flash level), a multiplying chill tint and an additive charge tint.
+/// What the siege's material scene needs the default path cannot do: an additive charge tint and an outline for the
+/// big enemies' hit. Chill (a multiply tint) and the hit flash are the default path's own `tint` and `flash`.
 pub const Materials = struct {
-    flash: gpu.Material,
-    chill: gpu.Material,
     charge: gpu.Material,
+    hit_outline: gpu.Material,
 
     pub fn init() Materials {
         return .{
-            .flash = .flash(color(0xffd17d), 0),
-            .chill = .tint(color(0xa7e7ff), .multiply),
             .charge = .tint(alpha(color(0xc4aaff), 0.5), .add),
+            .hit_outline = .outline(color(0xffd17d), 1.5),
         };
     }
 };
@@ -149,15 +147,16 @@ pub const Draw = struct {
         self.push(.{ .sprite = .{ .texture = self.textures[id], .src = self.sizes[id], .dst = dst, .tint = tint } });
     }
 
-    /// A sprite with a material; `weight` is its per-instance material amount (the sprite's `flash.a`).
-    pub fn imageMaterial(self: *Draw, slot: Texture, dst: Rect, tint: Color, material: *const gpu.Material, weight: u8) void {
+    /// A sprite with the default path's flash (`flash` colour mixed in by `weight`) and, optionally, a material, which
+    /// then reads `weight` as its per-instance amount.
+    pub fn imageFx(self: *Draw, slot: Texture, dst: Rect, tint: Color, flash: Color, weight: u8, material: ?*const gpu.Material) void {
         const id = @backingInt(slot);
         self.push(.{ .sprite = .{
             .texture = self.textures[id],
             .src = self.sizes[id],
             .dst = dst,
             .tint = tint,
-            .flash = .{ .r = 0, .g = 0, .b = 0, .a = weight },
+            .flash = .{ .r = flash.r, .g = flash.g, .b = flash.b, .a = weight },
             .material = material,
         } });
     }

@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 6c5d9d20ca0053883c5568d5a88ba1d7163db8ad57b5de0f8924e954181264d5
+// GabKit source SHA-256: 474dabc1d260ec71545b0ddb53498b98bb9e24159f14a91d4df32dd7e8a9016e
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -68,7 +68,7 @@ bool materialInside(thread const float2& texel, thread float4& region)
     bool _80;
     if (_71)
     {
-        _80 = texel.x <= region.z;
+        _80 = texel.x < region.z;
     }
     else
     {
@@ -77,7 +77,7 @@ bool materialInside(thread const float2& texel, thread float4& region)
     bool _89;
     if (_80)
     {
-        _89 = texel.y <= region.w;
+        _89 = texel.y < region.w;
     }
     else
     {

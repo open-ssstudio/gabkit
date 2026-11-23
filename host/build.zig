@@ -662,6 +662,10 @@ pub fn build(b: *std.Build) void {
         cross.dependOn(&addMobileApp(b, audio_host.host, audio_fixture).step);
     }
     cross.dependOn(consumer);
+    const consumer_material_check = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "material-check" });
+    consumer_material_check.setCwd(b.path("tests/consumer"));
+    consumer_material_check.has_side_effects = true;
+    b.step("consumer-material-check", "Build tests/consumer, register and draw its own custom sprite material (needs a GPU; skips without one)").dependOn(&consumer_material_check.step);
     if (b.graph.environ_map.get("IOS_SDKROOT")) |_| {
         const ios_target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .ios });
         const ios = addHost(b, ios_target, cross_optimize, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler) orelse return;
@@ -707,6 +711,77 @@ const Android = @import("sdl_android.zig");
 const android_apk = @import("android_apk.zig");
 const android_gradle = @import("android_gradle.zig");
 const effekseer_sources = @import("third_party/effekseer/sources.zig").sources;
+
+pub const MaterialShaderOptions = struct {
+    /// The material's name: its source is `NAME.frag` and its compiled files are `NAME*.frag.{spv,msl}`, `NAME.abi`.
+    name: []const u8,
+    /// The directory holding `scripts/shaders.sh --material` output, relative to the calling build root. It is checked
+    /// in: a normal build only embeds it and needs no shader tools.
+    compiled: []const u8,
+    /// `NAME.frag`; read only when `regenerate` is set.
+    source: ?std.Build.LazyPath = null,
+    /// Samplers the shader reads (`MaterialDesc.samplers`): 1, or 2 with an auxiliary texture.
+    samplers: u8 = 1,
+    /// Rebuild `compiled` from `source` with glslang and SPIRV-Cross, writing into the source tree. Opt in explicitly
+    /// (a `-D` option of the calling build); GABKIT_GLSLANG and GABKIT_SPIRV_CROSS name built tools, else GabKit's pinned
+    /// sources are fetched and built (host/docs/host.md "Custom materials").
+    regenerate: bool = false,
+};
+
+/// Path of `material.glsl`, the prelude a custom material shader includes (`#include "material.glsl"`): pass its
+/// directory to your own glslang runs with `-I`.
+pub fn materialPreludePath(dep: *std.Build.Dependency) std.Build.LazyPath {
+    return dep.path("shaders/material.glsl");
+}
+
+/// An importable module for a custom sprite-material shader: `abi`, `name` and `desc(host.gpu.MaterialDesc)`,
+/// the registration descriptor (`drawer.registerMaterial(mod.desc(host.gpu.MaterialDesc))`). The compiled files come from `options.compiled`.
+pub fn addMaterialShader(b: *std.Build, gabkit_dep: *std.Build.Dependency, options: MaterialShaderOptions) *std.Build.Module {
+    const files = b.addWriteFiles();
+    if (options.regenerate) {
+        const run = b.addSystemCommand(&.{"sh"});
+        run.addFileArg(gabkit_dep.path("scripts/shaders.sh"));
+        if (!b.graph.environ_map.contains("GABKIT_GLSLANG") or !b.graph.environ_map.contains("GABKIT_SPIRV_CROSS")) {
+            const glslang = gabkit_dep.builder.lazyDependency("glslang", .{});
+            const spirv_cross = gabkit_dep.builder.lazyDependency("spirv_cross", .{});
+            if (glslang == null or spirv_cross == null) return b.createModule(.{ .root_source_file = files.add("material.zig", "") });
+            run.addDirectoryArg(glslang.?.path("."));
+            run.addDirectoryArg(spirv_cross.?.path("."));
+        }
+        run.addArg("--material");
+        run.addFileArg(options.source orelse @panic("MaterialShaderOptions.regenerate needs a source"));
+        run.addArg("--out");
+        run.addDirectoryArg(b.path(options.compiled));
+        run.has_side_effects = true;
+        files.step.dependOn(&run.step);
+    }
+    const suffixes = [_][]const u8{ ".frag.spv", ".frag.msl", "-array.frag.spv", "-array.frag.msl", "-straight.frag.spv", "-straight.frag.msl", "-straight-array.frag.spv", "-straight-array.frag.msl", ".abi" };
+    for (suffixes) |suffix| {
+        const file = b.fmt("{s}{s}", .{ options.name, suffix });
+        _ = files.addCopyFile(b.path(b.fmt("{s}/{s}", .{ options.compiled, file })), file);
+    }
+    const n = options.name;
+    const source = b.fmt(
+        \\pub const name = "{[n]s}";
+        \\/// The GABKIT_MATERIAL_ABI the shader was compiled against.
+        \\pub const abi: u32 = std.fmt.parseInt(u32, std.mem.trim(u8, @embedFile("{[n]s}.abi"), " \n"), 10) catch @compileError("{[n]s}.abi is not a number");
+        \\const std = @import("std");
+        \\/// The registration descriptor: `drawer.registerMaterial(material.desc(host.gpu.MaterialDesc))`.
+        \\pub fn desc(comptime Desc: type) Desc {{
+        \\    return .{{
+        \\    .name = name,
+        \\    .abi = abi,
+        \\    .samplers = {[samplers]d},
+        \\    .fragment = .{{ @embedFile("{[n]s}.frag.spv"), @embedFile("{[n]s}.frag.msl") }},
+        \\    .fragment_array = .{{ @embedFile("{[n]s}-array.frag.spv"), @embedFile("{[n]s}-array.frag.msl") }},
+        \\    .fragment_straight = .{{ @embedFile("{[n]s}-straight.frag.spv"), @embedFile("{[n]s}-straight.frag.msl") }},
+        \\    .fragment_straight_array = .{{ @embedFile("{[n]s}-straight-array.frag.spv"), @embedFile("{[n]s}-straight-array.frag.msl") }},
+        \\    }};
+        \\}}
+        \\
+    , .{ .n = n, .samplers = options.samplers });
+    return b.createModule(.{ .root_source_file = files.add(b.fmt("{s}_material.zig", .{n}), source) });
+}
 
 pub const AndroidApkOptions = android_apk.Options;
 pub const AndroidApkModules = android_apk.Modules;

@@ -41,6 +41,8 @@ pub const Material = materials.Material;
 pub const MaterialId = materials.MaterialId;
 pub const MaterialDesc = materials.Desc;
 pub const TintMode = materials.TintMode;
+/// The material shader contract version registered shaders must have been compiled against.
+pub const material_abi = materials.abi;
 /// The first id `registerMaterial` hands out; lower ids are the built-ins.
 pub const materials_first_custom = materials.first_custom;
 pub const Blend = batch.Blend;
@@ -927,6 +929,9 @@ pub const Drawer = struct {
     frame_materials: std.ArrayList(Material) = .empty,
     last_material: ?*const Material = null,
     last_material_index: u16 = 0,
+    /// Open-addressing index of `frame_materials` by value (0 is empty: entry 0 is the default and never stored),
+    /// cleared when a frame used any material. Twice `max_frame_materials`, so a probe always ends.
+    material_index: [2 * materials.max_frame_materials]u16 = @splat(0),
     swapchain_format: sdl.SDL_GPUTextureFormat = sdl.SDL_GPU_TEXTUREFORMAT_INVALID,
     samplers: [4]?*sdl.SDL_GPUSampler = @splat(null),
     solid: ?Texture = null,
@@ -1096,6 +1101,7 @@ pub const Drawer = struct {
         drawer.particle_draws.deinit(drawer.allocator);
         drawer.external_draws.deinit(drawer.allocator);
         drawer.frame_materials.deinit(drawer.allocator);
+        for (drawer.materials.owned) |bytes| drawer.allocator.free(bytes);
         drawer.command_positions.deinit(drawer.allocator);
     }
 
@@ -2058,6 +2064,7 @@ pub const Drawer = struct {
         drawer.sprite_draws.clearRetainingCapacity();
         drawer.particle_draws.clearRetainingCapacity();
         drawer.external_draws.clearRetainingCapacity();
+        if (drawer.frame_materials.items.len > 1) @memset(&drawer.material_index, 0);
         drawer.frame_materials.items.len = 1;
         drawer.last_material = null;
         drawer.batch.material = 0;
@@ -2323,12 +2330,18 @@ pub const Drawer = struct {
         const index: u16 = blk: {
             if (drawer.last_material == m) break :blk drawer.last_material_index;
             const table = drawer.frame_materials.items;
-            for (table[1..], 1..) |*entry, i| {
-                if (entry.eql(m)) break :blk @intCast(i);
+            const mask = drawer.material_index.len - 1;
+            var at: usize = materials.hash(m) & mask;
+            while (true) : (at = (at + 1) & mask) {
+                const found = drawer.material_index[at];
+                if (found == 0) {
+                    if (table.len == materials.max_frame_materials) return error.TooManyMaterials;
+                    drawer.frame_materials.appendAssumeCapacity(m.*);
+                    drawer.material_index[at] = @intCast(table.len);
+                    break :blk @intCast(table.len);
+                }
+                if (table[found].eql(m)) break :blk found;
             }
-            if (table.len == materials.max_frame_materials) return error.TooManyMaterials;
-            drawer.frame_materials.appendAssumeCapacity(m.*);
-            break :blk @intCast(table.len);
         };
         drawer.last_material = m;
         drawer.last_material_index = index;
@@ -2794,14 +2807,76 @@ pub const Drawer = struct {
     /// Registers a custom material shader (docs/host.md, "Sprite materials") and returns the id to build
     /// `Material.custom` with. Builds its pipelines in every format the drawer has, so register at boot. At most
     /// `materials.max_custom` per drawer.
+    ///
+    /// The drawer copies the shader bytes: the slices in `desc` need not outlive the call (a pack-loaded shader
+    /// may be freed), and a pipeline rebuild for a new swapchain format uses the copy. `desc.abi` must equal
+    /// `materials.abi` (shaders.sh stamps it next to each compiled material), else `error.MaterialAbiMismatch`.
     pub fn registerMaterial(drawer: *Drawer, desc: MaterialDesc) !MaterialId {
-        if (desc.samplers == 0 or desc.samplers > 2) return error.InvalidMaterial;
+        if (desc.abi != materials.abi) {
+            materialFailure("material '{s}' was compiled against material ABI {d}, this host is ABI {d}: rebuild it with host/scripts/shaders.sh", .{ desc.name, desc.abi, materials.abi });
+            return error.MaterialAbiMismatch;
+        }
+        if (desc.samplers == 0 or desc.samplers > 2) {
+            materialFailure("material '{s}': samplers must be 1 or 2, not {d}", .{ desc.name, desc.samplers });
+            return error.InvalidMaterial;
+        }
+        if (dev.Guard.composing()) return error.MaterialRegisteredWhileComposing;
         const slot = for (drawer.materials.custom, 1..) |entry, i| {
             if (entry == null) break i;
-        } else return error.TooManyMaterials;
-        try drawer.addMaterialPipelines(slot, desc);
-        drawer.materials.custom[slot - 1] = desc;
+        } else {
+            materialFailure("material '{s}': all {d} custom material slots are taken", .{ desc.name, materials.max_custom });
+            return error.TooManyMaterials;
+        };
+        const owned = try copyMaterialDesc(drawer.allocator, desc);
+        errdefer drawer.allocator.free(owned.bytes);
+        drawer.addMaterialPipelines(slot, owned.desc) catch |err| {
+            materialFailure("material '{s}': building its pipelines failed: {s}", .{ desc.name, @errorName(err) });
+            return err;
+        };
+        drawer.materials.custom[slot - 1] = owned.desc;
+        drawer.materials.owned[slot - 1] = owned.bytes;
         return @enumFromInt(materials.first_custom + slot - 1);
+    }
+
+    /// Registration errors are logged with the material's name; a test run downgrades them (the test runner fails on
+    /// error-level logs, and a test of the refusal itself must pass).
+    fn materialFailure(comptime fmt: []const u8, args: anytype) void {
+        if (@import("builtin").is_test) std.log.warn(fmt, args) else std.log.err(fmt, args);
+    }
+
+    /// One 4-byte-aligned allocation holding every code blob of `desc` (SPIR-V wants word alignment) and a `Desc`
+    /// whose slices point into it.
+    fn copyMaterialDesc(a: std.mem.Allocator, desc: MaterialDesc) !struct { desc: MaterialDesc, bytes: []align(4) u8 } {
+        const codes = [_]?materials.Code{ desc.fragment, desc.fragment_array, desc.fragment_straight, desc.fragment_straight_array };
+        var total: usize = desc.name.len;
+        for (codes) |code| if (code) |pair| for (pair) |blob| {
+            total += std.mem.alignForward(usize, blob.len, 4);
+        };
+        total = std.mem.alignForward(usize, total, 4);
+        const bytes = try a.alignedAlloc(u8, .@"4", total);
+        var at: usize = 0;
+        var out = desc;
+        var copies: [4]?materials.Code = undefined;
+        for (codes, &copies) |code, *copy| {
+            const pair = code orelse {
+                copy.* = null;
+                continue;
+            };
+            var made: materials.Code = undefined;
+            for (pair, &made) |blob, *slot| {
+                @memcpy(bytes[at..][0..blob.len], blob);
+                slot.* = bytes[at..][0..blob.len];
+                at += std.mem.alignForward(usize, blob.len, 4);
+            }
+            copy.* = made;
+        }
+        @memcpy(bytes[at..][0..desc.name.len], desc.name);
+        out.name = bytes[at..][0..desc.name.len];
+        out.fragment = copies[0].?;
+        out.fragment_array = copies[1].?;
+        out.fragment_straight = copies[2];
+        out.fragment_straight_array = copies[3];
+        return .{ .desc = out, .bytes = bytes };
     }
 
     /// Builds one material shader's pipelines in the sets that exist (a headless drawer has none), or none at all
@@ -3398,7 +3473,8 @@ pub const Drawer = struct {
                     // Parameter block (fragment set 3) and the second sampler, rebound with every material run.
                     sdl.SDL_PushGPUFragmentUniformData(cmd, 0, &material.params, @sizeOf(@TypeOf(material.params)));
                     const aux = if (material.texture) |t| drawer.resolve(t.handle) else drawer.solid.?.handle;
-                    sdl.SDL_BindGPUFragmentSamplers(pass, 1, &.{ .texture = aux, .sampler = drawer.samplers[sampler] }, 1);
+                    // Nearest and unmipped whatever the sprite's filter: a LUT or noise texture is looked up by index, not filtered.
+                    sdl.SDL_BindGPUFragmentSamplers(pass, 1, &.{ .texture = aux, .sampler = drawer.samplers[0] }, 1);
                 }
                 if (run.particles) {
                     drawParticles(cmd, pass, slot, target, drawer.particle_draws.items[run.first]);

@@ -2,8 +2,8 @@
 #extension GL_GOOGLE_include_directive : require
 #include "material.glsl"
 // The built-in materials, one shader switched by a kind (the MaterialId): 1 flash, 2 tint, 3 outline, 4 dissolve,
-// 5 palette, 6 grayscale. Parameters (docs/host.md, "Sprite materials"):
-//   p0.x base amount, added to the instance weight; p0.y, p0.z kind-specific; p0.w kind
+// 5 palette, 6 grayscale. Outline is the heaviest kind: 8 texel fetches per ring, up to 4 rings. Parameters (docs/host.md, "Sprite materials"):
+//   p0.x base amount, added to the instance weight; p0.y, p0.z kind-specific (palette: row); p0.w kind
 //   p1   colour (flash rgb, tint rgba, outline rgba, dissolve edge rgba)
 layout(set=3,binding=0,std140) uniform Material { vec4 p0; vec4 p1; vec4 p2; vec4 p3; };
 
@@ -54,9 +54,9 @@ void main() {
         else if (n < t + band)
             c.rgb = mix(c.rgb, p1.rgb * c.a, p1.a);
     } else if (kind == 5) {
-        float width = float(textureSize(auxTexture, 0).x);
+        ivec2 lutSize = textureSize(auxTexture, 0);
         float index = c.a > 0.0 ? c.rgb.r / c.a : 0.0;
-        vec2 uv = vec2((index * (width - 1.0) + 0.5) / width, (p0.y + 0.5) / max(p0.z, 1.0));
+        vec2 uv = vec2((index * (float(lutSize.x) - 1.0) + 0.5) / float(lutSize.x), (p0.y + 0.5) / float(lutSize.y));
         vec4 lut = texture(auxTexture, uv);
         c.rgb = mix(c.rgb, lut.rgb * c.a, t);
     } else if (kind == 6) {

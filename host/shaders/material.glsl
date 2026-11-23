@@ -8,8 +8,12 @@
 //     layout(set=3, binding=0, std140) uniform Params { vec4 a; vec4 b; };
 // Per-sprite and per-instance data: `flash.a` is the instance's 8-bit weight (SpriteInstance.flash, or
 // Sprite.flash.a), 0..1; `region` is the sprite's atlas region (x0, y0, x1, y1) in texels, the same on both paths.
+// GABKIT_MATERIAL_ABI is the version of this contract (the varyings, samplers and block binding below, and the
+// helper semantics). shaders.sh records it beside every compiled material (NAME.abi) and Drawer.registerMaterial
+// refuses a shader built against another one. Bump it with any change a compiled shader could notice.
 #ifndef GABKIT_MATERIAL_GLSL
 #define GABKIT_MATERIAL_GLSL
+#define GABKIT_MATERIAL_ABI 1
 layout(location=0) in vec2 texcoord;
 layout(location=1) in vec4 color;
 layout(location=2) flat in vec4 mode;     // x: blend code, w: array layer
@@ -29,8 +33,10 @@ vec2 materialTextureSize() { return vec2(textureSize(imageTexture, 0).xy); }
 // The pixel's position in texels of the image texture.
 vec2 materialTexel() { return texcoord * materialTextureSize(); }
 
+// Whether a texel position lies in the sprite's region; the upper bound is exclusive, so the first texel of a
+// neighbouring region is outside.
 bool materialInside(vec2 texel) {
-    return texel.x >= region.x && texel.y >= region.y && texel.x <= region.z && texel.y <= region.w;
+    return texel.x >= region.x && texel.y >= region.y && texel.x < region.z && texel.y < region.w;
 }
 
 // Raw texture sample at a texel position; the uniform control flow keeps implicit derivatives valid.
@@ -43,11 +49,17 @@ vec4 materialFetch(vec2 texel) {
 #endif
 }
 
-// Alpha (after the tint) the sprite has at a texel position; zero outside the region, so a neighbour in the atlas
-// never bleeds into an outline.
+// Alpha (after the tint) the sprite has at a texel position; zero outside the region. It reads the one texel the
+// position falls in (no filtering, no mip), so a tap never sees a neighbour in the atlas whatever the sampler.
 float materialAlphaAt(vec2 texel) {
-    float a = materialFetch(texel).a * color.a;
-    return materialInside(texel) ? a : 0.0;
+    if (!materialInside(texel)) return 0.0;
+    ivec2 at = ivec2(floor(texel));
+#ifdef SPRITE_ARRAY
+    float a = texelFetch(imageTexture, ivec3(at, int(mode.w + 0.5)), 0).a;
+#else
+    float a = texelFetch(imageTexture, at, 0).a;
+#endif
+    return a * color.a;
 }
 
 // The sprite's pixel, premultiplied, tinted and masked to the region.

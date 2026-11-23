@@ -39,6 +39,32 @@ pub fn build(b: *std.Build) void {
         b.installArtifact(exe);
     }
 
+    // A consumer-owned sprite material (docs/host.md "Custom materials"): `materials/stripes.frag` is compiled by
+    // `scripts/shaders.sh --material` into `materials/compiled`, which is checked in; a normal build only embeds it.
+    // `-Dregenerate-materials` rebuilds it (GABKIT_GLSLANG / GABKIT_SPIRV_CROSS name built tools, else GabKit's pinned
+    // glslang and SPIRV-Cross are fetched and built).
+    const stripes = host.addMaterialShader(b, dep, .{
+        .name = "stripes",
+        .compiled = "materials/compiled",
+        .source = b.path("materials/stripes.frag"),
+        .samplers = 1,
+        .regenerate = b.option(bool, "regenerate-materials", "Recompile materials/*.frag with shaders.sh --material") orelse false,
+    });
+    const material_check = b.addExecutable(.{ .name = "material-check", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/material_check.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{ .{ .name = "gk_host", .module = host_module }, .{ .name = "stripes_material", .module = stripes } },
+    }) });
+    if (target.result.os.tag == .linux) {
+        material_check.use_lld = true;
+        material_check.use_llvm = true;
+    }
+    if (!target.result.abi.isAndroid()) {
+        const run_check = b.addRunArtifact(material_check);
+        b.step("material-check", "Register and draw the consumer's own custom sprite material (needs a GPU; skips without one)").dependOn(&run_check.step);
+    }
+
     const apk = host.addAndroidApk(b, dep, .{
         .optimize = optimize,
         .native_step = b.step("apk-modules", "Build the APK game for both ABIs without packaging"),

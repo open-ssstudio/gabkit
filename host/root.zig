@@ -44,6 +44,8 @@ pub const shaders = struct {
     pub const sprite = .{ @embedFile("shaders/sprite.frag.spv"), @embedFile("shaders/sprite.frag.msl") };
     pub const sprite_array = .{ @embedFile("shaders/sprite-array.frag.spv"), @embedFile("shaders/sprite-array.frag.msl") };
     pub const sprite_straight_array = .{ @embedFile("shaders/sprite-straight-array.frag.spv"), @embedFile("shaders/sprite-straight-array.frag.msl") };
+    pub const vertex_material = .{ @embedFile("shaders/quad-material.vert.spv"), @embedFile("shaders/quad-material.vert.msl") };
+    pub const sprite_instanced_material = .{ @embedFile("shaders/sprite-instanced-material.vert.spv"), @embedFile("shaders/sprite-instanced-material.vert.msl") };
     pub const sprite_instanced = .{ @embedFile("shaders/sprite-instanced.vert.spv"), @embedFile("shaders/sprite-instanced.vert.msl") };
     pub const sprite_particle = .{ @embedFile("shaders/sprite-particle.vert.spv"), @embedFile("shaders/sprite-particle.vert.msl") };
     pub const glyph = .{ @embedFile("shaders/glyph.frag.spv"), @embedFile("shaders/glyph.frag.msl") };
@@ -101,6 +103,8 @@ test "committed shaders match the recorded SHA-256 digests" {
     inline for (.{
         .{ "quad.vert", "quad.vert" },
         .{ "sprite-instanced.vert", "sprite-instanced.vert" },
+        .{ "quad-material.vert", "quad.vert" },
+        .{ "sprite-instanced-material.vert", "sprite-instanced.vert" },
         .{ "sprite-particle.vert", "sprite-particle.vert" },
         .{ "sprite.frag", "sprite.frag" },
         .{ "sprite-straight.frag", "sprite-straight.frag" },

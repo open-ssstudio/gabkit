@@ -1894,7 +1894,7 @@ fn expectSheetPixels(drawer: *gpu.Drawer, device: gpu.Device, layer: gpu.SpriteL
         max_delta = @max(max_delta, if (w > g) w - g else g - w);
     }
     // A blank scene would pass trivially.
-    try std.testing.expect(covered > 1000);
+    try std.testing.expect(covered > 150);
     if (differing != 0) {
         std.debug.print("sprite layer pixels differ ({s}): {d} bytes, max channel delta {d}\n", .{ label, differing, max_delta });
         return error.PixelMismatch;
@@ -3157,7 +3157,7 @@ fn byteColor(c: ui.draw.Color) [4]f32 {
 
 /// The sprite's premultiplied pixel at a continuous texel position of the 16 x 8 atlas; zero outside the left region.
 fn refSource(px: f32, py: f32) [4]f32 {
-    if (px < 0 or px > 8 or py < 0 or py > 8) return .{ 0, 0, 0, 0 };
+    if (px < 0 or px >= 8 or py < 0 or py >= 8) return .{ 0, 0, 0, 0 };
     const t = materialTexel(@intFromFloat(@floor(px)), @intFromFloat(@floor(py)));
     const a = @as(f32, @floatFromInt(t[3])) / 255;
     return .{ @as(f32, @floatFromInt(t[0])) / 255 * a, @as(f32, @floatFromInt(t[1])) / 255 * a, @as(f32, @floatFromInt(t[2])) / 255 * a, a };
@@ -3247,7 +3247,7 @@ fn buildMaterial(case: MaterialCase, lut: gpu.Texture) gpu.Material {
         .tint => |f| .tint(f.color, f.mode),
         .outline => |f| .outline(f.color, f.width),
         .dissolve => |f| .dissolve(f.threshold, f.edge, f.edge_width, f.cell),
-        .palette => |f| .palette(lut, f.row, 2),
+        .palette => |f| .palette(lut, f.row),
         .grayscale => |a| .grayscale(a),
     };
 }
@@ -3424,7 +3424,7 @@ test "instanced sprite layers draw materials like world sprites" {
         .tint(.{ .r = 120, .g = 255, .b = 200, .a = 255 }, .multiply),
         .outline(.{ .r = 0, .g = 255, .b = 255, .a = 255 }, 2),
         .dissolve(0.3, .{ .r = 255, .g = 255, .b = 0, .a = 255 }, 0.2, 2),
-        .palette(lut, 1, 2),
+        .palette(lut, 1),
         .grayscale(0.7),
     };
     for (materials, 0..) |m, i| {
@@ -3436,6 +3436,16 @@ test "instanced sprite layers draw materials like world sprites" {
         layer.scale = 1.5;
         layer.origin = .{ 5.25, 0.5 };
         try expectSheetPixels(&drawer, device, layer, try std.fmt.bufPrint(&label, "material {d}, snap and scale", .{i}));
+    }
+    for (materials, 0..) |m, i| {
+        // Linear filtering and a half-size layer: padding and region clamps at a non-integer texel-to-pixel ratio.
+        var label: [48]u8 = undefined;
+        var layer = base;
+        layer.material = m;
+        layer.filter = .linear;
+        layer.scale = 0.5;
+        layer.origin = .{ 40.5, 40.25 };
+        try expectSheetPixels(&drawer, device, layer, try std.fmt.bufPrint(&label, "material {d}, linear and 0.5 scale", .{i}));
     }
     var layer = base;
     layer.material = materials[2];
@@ -3466,7 +3476,7 @@ test "a custom material shader built through shaders.sh draws on both paths" {
         .fragment_array = host.shaders.checker_array,
         .fragment_straight = host.shaders.checker_straight,
         .fragment_straight_array = host.shaders.checker_straight_array,
-        .samplers = 1,
+        .abi = gpu.material_abi, .samplers = 1,
     });
     try std.testing.expect(@intFromEnum(id) >= gpu.materials_first_custom);
     const params: CheckerParams = .{ .a = .{ 1, 0, 0, 1 }, .b = .{ 0, 0, 1, 1 }, .cell = .{ 2, 0, 0, 0 } };
@@ -3501,7 +3511,7 @@ test "a custom material shader built through shaders.sh draws on both paths" {
     layer.material = material;
     try expectSheetPixels(&drawer, device, layer, "custom checker");
     // Only the registered ids are valid, and a second registration gets the next id.
-    const second = try drawer.registerMaterial(.{ .fragment = host.shaders.checker, .fragment_array = host.shaders.checker_array, .samplers = 1 });
+    const second = try drawer.registerMaterial(.{ .fragment = host.shaders.checker, .fragment_array = host.shaders.checker_array, .abi = gpu.material_abi, .samplers = 1 });
     try std.testing.expectEqual(@intFromEnum(id) + 1, @intFromEnum(second));
     const without_straight = gpu.Material.custom(second, params, 0, null);
     try std.testing.expectError(error.UnknownMaterial, drawMaterialSprite(&drawer, &target, tex, &without_straight, 0, .straight_alpha, &pixels));
@@ -3592,7 +3602,7 @@ test "every material draws without a GPU violation, including its first use insi
     defer drawer.deinit();
     try drawer.enableMaterials();
     try drawer.enableMaterials();
-    const id = try drawer.registerMaterial(.{ .fragment = host.shaders.checker, .fragment_array = host.shaders.checker_array, .fragment_straight = host.shaders.checker_straight, .fragment_straight_array = host.shaders.checker_straight_array, .samplers = 1 });
+    const id = try drawer.registerMaterial(.{ .fragment = host.shaders.checker, .fragment_array = host.shaders.checker_array, .fragment_straight = host.shaders.checker_straight, .fragment_straight_array = host.shaders.checker_straight_array, .abi = gpu.material_abi, .samplers = 1 });
     var target = try gpu.Offscreen.init(device, mat_size, mat_size);
     defer target.deinit();
     const atlas = materialAtlas();
@@ -3616,7 +3626,7 @@ test "every material draws without a GPU violation, including its first use insi
             try renderOnly(&drawer, target, tex, &custom, 0, blend);
         }
         // Registering inside the compose window is refused, not built mid-frame.
-        try std.testing.expectError(error.MaterialRegisteredWhileComposing, drawer.registerMaterial(.{ .fragment = host.shaders.checker, .fragment_array = host.shaders.checker_array }));
+        try std.testing.expectError(error.MaterialRegisteredWhileComposing, drawer.registerMaterial(.{ .fragment = host.shaders.checker, .fragment_array = host.shaders.checker_array, .abi = gpu.material_abi }));
     }
     try std.testing.expectEqual(@as(u64, 0), counters.violations - before.violations);
     try std.testing.expectEqual(@as(u64, 0), counters.textures_created - before.textures_created);
@@ -3630,4 +3640,124 @@ test "every material draws without a GPU violation, including its first use insi
     const violations = counters.violations;
     gpu.Guard.pipelineCreation();
     try std.testing.expectEqual(violations + 1, counters.violations);
+}
+
+
+/// Draws the sprite (atlas region 0, 8 x 8 texels) at `dst` with `filter` and returns the pixels of a 40 x 40 target.
+fn drawScaledSprite(drawer: *gpu.Drawer, target: *gpu.Offscreen, tex: gpu.Texture, m: *const gpu.Material, dst: ui.draw.Rect, filter: gpu.Filter, pixels: *[mat_size * mat_size * 4]u8) !void {
+    const sprite: gpu.Sprite = .{
+        .texture = tex,
+        .src = .{ .x = 0, .y = 0, .w = 8, .h = 8 },
+        .dst = dst,
+        .tint = .{ .r = 255, .g = 255, .b = 255, .a = 255 },
+        .blend = .premultiplied_alpha,
+        .filter = filter,
+        .material = m,
+    };
+    _ = try drawer.render(target.*, .{ .clear = mat_clear, .layers = &.{.{ .world = &.{.{ .sprite = sprite }} }} });
+    try target.readRgba(pixels);
+}
+
+test "an outline never reads past its region, with linear filtering, fractional widths and half-size sprites" {
+    var device = try materialDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{});
+    defer drawer.deinit();
+    try drawer.enableMaterials();
+    const atlas = materialAtlas();
+    const tex = try drawer.loadRgba(&atlas, 16, 8, 64);
+    defer drawer.releaseTexture(tex);
+    var target = try gpu.Offscreen.init(device, mat_size, mat_size);
+    defer target.deinit();
+    var pixels: [mat_size * mat_size * 4]u8 = undefined;
+    const green: ui.draw.Color = .{ .r = 0, .g = 255, .b = 0, .a = 255 };
+    // The opaque patch ends at the region's right edge (texel x = 8); the next texel belongs to the red neighbour,
+    // which a tap on the boundary would see.
+    for ([_]struct { scale: f32, width: f32, column: usize, rows: [2]usize }{
+        .{ .scale = 0.5, .width = 1, .column = mat_origin + 4, .rows = .{ mat_origin + 1, mat_origin + 2 } },
+        .{ .scale = 1.0, .width = 1.5, .column = mat_origin + 9, .rows = .{ mat_origin + 3, mat_origin + 4 } },
+        .{ .scale = 1.0, .width = 1, .column = mat_origin + 9, .rows = .{ mat_origin + 3, mat_origin + 4 } },
+    }) |case| for ([_]gpu.Filter{ .point, .linear }) |filter| {
+        const outline = gpu.Material.outline(green, case.width);
+        const size = 8 * case.scale;
+        try drawScaledSprite(&drawer, &target, tex, &outline, .{ .x = mat_origin, .y = mat_origin, .w = size, .h = size }, filter, &pixels);
+        for (case.rows) |row| {
+            const px = pixels[(row * mat_size + case.column) * 4 ..][0..4];
+            // The outline is green over the background; the neighbour's red must never appear.
+            if (px[0] > 100) {
+                std.debug.print("outline at scale {d}, width {d}: pixel ({d},{d}) is {any}, the neighbour's red bled in\n", .{ case.scale, case.width, case.column, row, px.* });
+                return error.OutlineBled;
+            }
+        }
+        // And the outline is there where it belongs: texel (2, 3), left of the patch's first column.
+        if (case.scale == 1.0) {
+            const near = pixels[((mat_origin + 3) * mat_size + mat_origin + 2) * 4 ..][0..4];
+            try std.testing.expect(near[1] > 150 and near[0] < 100);
+        }
+    };
+    // Texel (7, 0) is transparent and 1.5 texels from the patch, so a ring of width <= 1.25 finds nothing legitimate
+    // there. Its right-hand taps sit near the region's edge: a linear tap that mixes in the red neighbour (or an
+    // inclusive bound) draws a green pixel that is not outlining anything.
+    for ([_]f32{ 0.6, 1.0, 1.25 }) |width| {
+        const outline = gpu.Material.outline(green, width);
+        try drawScaledSprite(&drawer, &target, tex, &outline, .{ .x = mat_origin, .y = mat_origin, .w = 8, .h = 8 }, .linear, &pixels);
+        const px = pixels[(mat_origin * mat_size + mat_origin + 7) * 4 ..][0..4];
+        if (px[1] > 100) {
+            std.debug.print("outline width {d}: pixel (7,0) is {any}, a tap read the neighbouring region\n", .{ width, px.* });
+            return error.OutlineBled;
+        }
+    }
+}
+
+test "registration copies the shader bytes, refuses another ABI and leaves nothing behind on failure" {
+    var device = try materialDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{});
+    defer drawer.deinit();
+    const a = std.testing.allocator;
+    var desc: gpu.MaterialDesc = .{ .name = "checker", .abi = gpu.material_abi, .fragment = host.shaders.checker, .fragment_array = host.shaders.checker_array, .samplers = 1 };
+
+    // Another ABI is refused before anything is built.
+    desc.abi = gpu.material_abi + 1;
+    try std.testing.expectError(error.MaterialAbiMismatch, drawer.registerMaterial(desc));
+    desc.abi = gpu.material_abi;
+
+    // A failure halfway (the straight variant is not SPIR-V) releases the pipelines already built and keeps the slot.
+    desc.fragment_straight = .{ "not spir-v", "not msl" };
+    try std.testing.expectError(error.ShaderCreation, drawer.registerMaterial(desc));
+    try std.testing.expect(drawer.pipelines.materials[1].world[0][0] == null);
+    try std.testing.expect(drawer.pipelines.materials[1].world[1][0] == null);
+    try std.testing.expect(drawer.pipelines.materials[1].instanced[0] == null);
+    try std.testing.expect(drawer.materials.custom[0] == null);
+    desc.fragment_straight = null;
+
+    // The drawer owns what it registered: the caller's bytes may be freed or overwritten afterwards.
+    var blobs: [4][]u8 = undefined;
+    for (&blobs, [_][]const u8{ host.shaders.checker[0], host.shaders.checker[1], host.shaders.checker_array[0], host.shaders.checker_array[1] }) |*blob, src|
+        blob.* = try a.dupe(u8, src);
+    desc.fragment = .{ blobs[0], blobs[1] };
+    desc.fragment_array = .{ blobs[2], blobs[3] };
+    const id = try drawer.registerMaterial(desc);
+    try std.testing.expectEqual(@as(u16, gpu.materials_first_custom), @intFromEnum(id));
+    for (blobs) |blob| {
+        @memset(blob, 0xaa);
+        a.free(blob);
+    }
+    const kept = drawer.materials.custom[0].?;
+    try std.testing.expectEqualSlices(u8, host.shaders.checker[0], kept.fragment[0]);
+    try std.testing.expectEqualSlices(u8, host.shaders.checker_array[1], kept.fragment_array[1]);
+    try std.testing.expectEqualStrings("checker", kept.name);
+    try std.testing.expect(@intFromPtr(kept.fragment[0].ptr) % 4 == 0);
+    // And it still draws.
+    const atlas = materialAtlas();
+    const tex = try drawer.loadRgba(&atlas, 16, 8, 64);
+    defer drawer.releaseTexture(tex);
+    var target = try gpu.Offscreen.init(device, mat_size, mat_size);
+    defer target.deinit();
+    var pixels: [mat_size * mat_size * 4]u8 = undefined;
+    const material = gpu.Material.custom(id, CheckerParams{ .a = .{ 1, 0, 0, 1 }, .b = .{ 0, 0, 1, 1 }, .cell = .{ 2, 0, 0, 0 } }, 0, null);
+    _ = try drawMaterialSprite(&drawer, &target, tex, &material, 0, .premultiplied_alpha, &pixels);
+    try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255 }, pixels[((mat_origin + 2) * mat_size + mat_origin + 3) * 4 ..][0..4]);
 }

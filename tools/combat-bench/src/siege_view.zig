@@ -217,19 +217,27 @@ fn paintField(battle: *const rules.Siege, draw: *Draw) void {
             .orrery => 15,
         };
         if (draw.materials) |*set| {
-            // One pass per material, so a crowd is four runs per kind, not one per status change.
-            const passes = [_]struct { ?*const gpu.Material, u2 }{ .{ null, 0 }, .{ &set.chill, 1 }, .{ &set.charge, 2 }, .{ &set.flash, 3 } };
+            // Chill and the hit flash take the default path (the sprite's tint and flash); a charged enemy and a hit
+            // orrery are their own runs with an additive tint and an outline.
+            const passes = [_]u2{ 0, 1, 2 };
             for (passes) |pass| for (enemies) |enemy| {
                 if (enemy.kind != kind) continue;
-                const status: u2 = if (enemy.flash > 0) 3 else if (enemy.chilled > 0) 1 else if (enemy.charged > 0) 2 else 0;
-                if (status != pass[1]) continue;
+                const outlined = enemy.flash > 0 and kind == .orrery;
+                const charged = enemy.charged > 0 and enemy.flash == 0;
+                const this: u2 = if (outlined) 2 else if (charged) 1 else 0;
+                if (this != pass) continue;
                 const p = position(enemy.pos);
                 const drift = dmath.sin(N(battle.tick) * 0.11 + p.x * 0.20 + p.y * 0.16);
                 const w = height * draw.aspect(id);
                 const dst = R(p.x - w / 2, p.y + drift - height / 2, w, height);
-                if (pass[0]) |material| {
-                    draw.imageMaterial(id, dst, graphics.white, material, enemy.flash *| 36);
-                } else draw.image(id, dst, graphics.white);
+                const tint = if (enemy.chilled > 0) C(0xa7e7ff) else graphics.white;
+                const material: ?*const gpu.Material = switch (this) {
+                    0 => null,
+                    1 => &set.charge,
+                    2 => &set.hit_outline,
+                    3 => unreachable,
+                };
+                draw.imageFx(id, dst, tint, C(0xffd17d), if (this == 1) 0 else enemy.flash *| 36, material);
             };
             continue;
         }

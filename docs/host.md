@@ -1204,14 +1204,15 @@ world[i] = .{ .sprite = .{ .texture = t, .src = s, .dst = d, .material = &frozen
 | `tint(color, .multiply \| .add)` | multiplies by `color` (rgb and alpha), or adds `color.rgb * color.a` clamped to coverage | fully applied at 1; `weight` mixes it in on top of that |
 | `outline(color, width)` | a ring of `color.a` coverage around the sprite | `width` in texels, 0 to 4 (8 taps per whole texel of ring); the quad grows by `ceil(width)` texels |
 | `dissolve(threshold, edge, edge_width, cell)` | hides pixels whose noise is below the threshold; those within `edge_width` above it take `edge` | `threshold + weight`, clamped: 0 shows all, 1 none; noise is a blocky integer hash of `cell` texels (same on every GPU) |
-| `palette(lut, row, rows)` | looks the pixel's red channel up in row `row` of a `rows`-row LUT texture, coverage kept | the LUT is the material's second texture |
+| `palette(lut, row)` | looks the pixel's red channel up in row `row` of the LUT texture, coverage kept | the LUT is the material's second texture |
 | `grayscale(amount)` | mixes toward Rec. 709 luma | `amount + weight` |
 
-An outline and a dissolve read the atlas **clamped to the sprite's region**, so a neighbour in the atlas never bleeds
-in. The region comes from the instanced vertex shader (`sprite-instanced.vert`, output `region`) or, for a world
+An outline and a dissolve read the atlas **clamped to the sprite's region** (texel fetches, exclusive of the region's
+upper edge), so a neighbour in the atlas never bleeds in, whatever the sprite's filter. The region comes from the instanced vertex shader (`sprite-instanced.vert` built with `GABKIT_MATERIAL`, output `region`) or, for a world
 sprite, from `quad.vert`'s `shadowColor` slot, which `Batch.quad` fills for a material sprite. `outline` needs room: a
 non-zero `Material.pad` grows the sprite's quad (and source rectangle) by that many texels on all sides, so pack the
-atlas with at least that much padding around the frames. A sprite outside its own region draws as transparent.
+atlas with at least that much padding around the frames. The growth is applied before the pixel snap, so toggling the
+pad can move a snapped, non-integer-scaled sprite by one pixel; keep the pad constant for a sprite. A sprite outside its own region draws as transparent.
 
 A world sprite with a material must use a premultiplied-over or straight-over blend (`premultiplied_alpha`,
 `straight_alpha`, `additive`, `additive_premultiplied`); anything else fails the frame with
@@ -1219,9 +1220,9 @@ A world sprite with a material must use a premultiplied-over or straight-over bl
 variant, fails with `error.UnknownMaterial`; more than 255 distinct materials in one frame fails with
 `error.TooManyMaterials`.
 
-**Custom materials**, step by step:
+**Custom materials** in a consumer game (`host/tests/consumer` is the worked, tested example):
 
-1. Write `host/shaders/custom/NAME.frag` (GLSL 450). Include the prelude and read the sprite through it:
+1. Write `NAME.frag` in your own repo (GLSL 450). Include the prelude and read the sprite through it:
    ```glsl
    #version 450
    #extension GL_GOOGLE_include_directive : require
@@ -1233,27 +1234,53 @@ variant, fails with `error.UnknownMaterial`; more than 255 distinct materials in
        pixel = materialResult(c);                  // converts for the blend (additive, straight)
    }
    ```
-   `custom/checker.frag` is the worked example and the test shader.
-2. Run `host/scripts/shaders.sh GLSLANG_SRC SPIRV_CROSS_SRC`. Every `custom/*.frag` is built in four variants
-   (`NAME.frag`, `NAME-array.frag` for atlas array pages, `NAME-straight.frag`, `NAME-straight-array.frag` for the
-   straight-alpha blend), each as `.spv` and `.msl`, and `SHA256SUMS` is regenerated. The test `committed shaders match the
-   recorded SHA-256 digests` hashes the source **and** `material.glsl`. The MSL is generated, **unverified on Metal**.
-3. Embed the artifacts and register once, at init or warm:
+   `material.glsl` ships with GabKit (`host.materialPreludePath(dep)` in a build script, `host/shaders/material.glsl` on
+   disk). Do not copy it: the build adds its directory with `-I`. `host/tests/consumer/materials/stripes.frag` is a small
+   consumer-owned example, `host/shaders/custom/checker.frag` GabKit's own test shader.
+2. Compile it with `host/scripts/shaders.sh GLSLANG_SRC SPIRV_CROSS_SRC --material NAME.frag --out DIR` (or set
+   `GABKIT_GLSLANG` and `GABKIT_SPIRV_CROSS` to built tools and drop the two source arguments). It writes four variants
+   into `DIR` (`NAME.frag`, `NAME-array.frag` for atlas array pages, `NAME-straight.frag`, `NAME-straight-array.frag` for
+   the straight-alpha blend, each as `.spv` and `.msl`), `NAME.abi` (the `GABKIT_MATERIAL_ABI` it was built against) and
+   `SHA256SUMS`. Each artifact embeds a hash of the source, `material.glsl` and anything they include. Commit `DIR`: a
+   normal build needs no shader tools. The MSL is generated, **unverified on Metal**.
+3. In the game's `build.zig`, turn `DIR` into an importable module (`gabkit` is `b.dependency("gabkit_host", ...)`):
    ```zig
-   const id = try drawer.registerMaterial(.{
-       .name = "checker",
-       .fragment = .{ spv, msl }, .fragment_array = .{ spv_a, msl_a },
-       .fragment_straight = .{ spv_s, msl_s }, .fragment_straight_array = .{ spv_sa, msl_sa },  // optional
-       .samplers = 1,                              // 2 if it reads auxTexture
+   const stripes = host_build.addMaterialShader(b, gabkit, .{
+       .name = "stripes", .compiled = "materials/compiled", .source = b.path("materials/stripes.frag"), .samplers = 1,
+       .regenerate = b.option(bool, "regenerate-materials", "Recompile materials/*.frag") orelse false,
    });
-   const m = gpu.Material.custom(id, CheckerParams{ .a = ..., .b = ..., .cell = ... }, 0, null);
+   game.addImport("stripes_material", stripes);
    ```
-   `CheckerParams` is any `extern struct` of at most 64 bytes laid out as the std140 block. Up to 15 custom
-   materials per drawer; `registerMaterial` while the compose window is open fails with
-   `error.MaterialRegisteredWhileComposing`.
+   The module has `name`, `abi` and `desc(host.gpu.MaterialDesc)`. Without `-Dregenerate-materials` the checked-in
+   outputs are embedded as they are; with it the build runs `shaders.sh --material` first (built tools from the two
+   environment variables above, else GabKit's pinned glslang and SPIRV-Cross are fetched and built) and writes into `DIR`.
+4. Register once at init or warm and build the material per use:
+   ```zig
+   const id = try drawer.registerMaterial(stripes.desc(gpu.MaterialDesc));
+   const m = gpu.Material.custom(id, StripeParams{ .tint = .{ 1, 0, 0, 1 } }, 0, null);   // params: extern struct, <= 64 bytes
+   ```
+   `registerMaterial` **copies** the shader bytes, so the slices need not outlive the call. It fails with
+   `error.MaterialAbiMismatch` when `desc.abi` is not `gpu.material_abi` (a shader compiled before an ABI change: re-run step
+   2), `error.InvalidMaterial` (`samplers` not 1 or 2), `error.TooManyMaterials` (more than 15 per drawer),
+   `error.MaterialRegisteredWhileComposing`, or the pipeline-creation error; every failure logs the material's `name` and
+   leaves nothing registered. Prove your own material with a `--check` or test that draws it, as
+   `host/tests/consumer/src/material_check.zig` does (`zig build consumer-material-check` in `host`).
 
-**Pipelines.** `enableMaterials` and `registerMaterial` build every material pipeline (world and instanced, array
-and plain, premultiplied and straight) for the drawer's format and the swapchain format if one is set;
+**ABI.** `GABKIT_MATERIAL_ABI` in `material.glsl` is the contract between a compiled material and the host: the varying
+locations, the parameter block at set 3 binding 0, the sampler slots, the `region` semantics and the helper names. It is
+bumped on any change that would make an older compiled shader draw wrongly; the host compares it at registration.
+
+**Palette** reads its LUT through a nearest sampler (never the sprite's filter), derives the LUT's size from the texture
+itself and picks row `row`: `palette(lut, row)`. **Dissolve** uses the same noise pattern on every path; edge pixels may
+differ at non-integer scales. **Outline** is the
+heaviest built-in (8 taps per whole texel of width, each a texel fetch), and the six built-ins share one uber shader, so
+every built-in pays for the branch it does not take only in registers; a game that needs a cheaper cut-down shader of its
+own can register one as a custom material.
+
+**Pipelines.** Material pipelines have their own vertex shader variants (`quad-material.vert`,
+`sprite-instanced-material.vert`, the same sources built with `GABKIT_MATERIAL`: region bounds and padding), so the
+default sprite pipelines and their shaders are unchanged by materials. `enableMaterials` and `registerMaterial` build
+every material pipeline (world and instanced, array and plain, premultiplied and straight) for the drawer's format and the swapchain format if one is set;
 `pipelinesForFormat` and `warm` rebuild them for a new format inside the frame boundary. A pipeline created while the
 compose window is open counts as a violation (`Guard.pipelineCreation`), so a frame that uses a material for the first
 time creates nothing. The built-ins share one uber shader (`sprite-material.frag`, kind in the block's `p0.w`), so the
@@ -1263,9 +1290,14 @@ six of them cost one pipeline group, not six; each custom material is another gr
 equal materials merge, whatever their per-instance weights (a hundred sprites with the same flash material and a
 hundred different flash weights are one draw); alternating two materials is one draw each. A sprites layer is always
 its own run. Materials are compared by value (`Material.eql`: shader, parameters, padding, texture), so two copies of
-the same material merge. The frame interns them in a table of 256 preallocated entries, so a warm frame allocates
-nothing. Sort a crowd by material (one pass per material) rather than by depth alone if the number of runs matters;
+the same material merge. The frame interns them in a table of 256 preallocated entries (an open-addressing hash
+index, cleared only when the frame used a material), so a warm frame allocates nothing and interning is O(1). Sort a crowd by material (one pass per material) rather than by depth alone if the number of runs matters;
 `tools/combat-bench` draws its siege that way.
+
+The demos use a material only where the default path cannot: `zig build horde` dissolves dying enemies (`--no-materials`
+fades them instead; `--legacy` has no sprite layers and implies it), its hit flash is the default path's `flash`; `zig build
+army` tints its decor with the layer's own `tint`; the combat bench's `siege (materials)` pass draws chill and flash on
+the default path and adds an additive charge tint and an outline as materials.
 
 **Instance layout.** Unchanged: `SpriteInstance` is 16 bytes before and after (x, y, scale as `f32`; region `u16`,
 flags `u8`, flash `u8`). With a material the `flash` byte is the per-instance weight and the only per-instance

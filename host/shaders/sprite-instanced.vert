@@ -3,10 +3,13 @@ layout(location=0) out vec2 texcoord;
 layout(location=1) out vec4 color;
 layout(location=2) flat out vec4 mode;
 layout(location=3) flat out vec4 flash;
+#ifdef GABKIT_MATERIAL
+// Sprite-material pipelines only (sprite-instanced-material.vert): the region bounds in texels.
 layout(location=4) flat out vec4 region;
+#endif
 layout(set=1,binding=0,std140) uniform Layer {
     vec4 view;      // pixelToClip, origin (target pixels)
-    vec4 sheet;     // layer scale, 1 / texture size, material padding in texels
+    vec4 sheet;     // layer scale, 1 / texture size, material padding in texels (material variant only)
     vec4 tint;
     vec4 flashColor;
     uvec4 counts;   // first instance, region count, blend code, snap
@@ -50,12 +53,15 @@ void main() {
     // order; precise stops fused multiply-adds from moving snap and coverage edges.
     vec2 offset = trim - pivot;
     offset.x = flip ? -offset.x - size.x : offset.x;
+#ifdef GABKIT_MATERIAL
     // The region's own bounds in texels, for materials that clamp to it; then grow the quad by the material's
-    // padding on every side (zero for the default material, which changes nothing).
+    // padding on every side. The padding grows the quad before the snap, so toggling it can move a snapped,
+    // non-integer-scaled sprite by a pixel (docs/host.md, "Sprite materials").
     region = vec4(src, src + size);
     offset -= sheet.w;
     size += 2.0 * sheet.w;
     src -= sheet.w;
+#endif
     float s = scale * sheet.x;
     precise vec2 at_pixel = view.zw + anchor * sheet.x;
     precise vec2 low = at_pixel + offset * s;

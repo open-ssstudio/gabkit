@@ -32,6 +32,7 @@ pub const MaterialPipes = struct {
 pub fn builtinMaterial() materials.Desc {
     return .{
         .name = "builtin",
+        .abi = materials.abi,
         .fragment = host.shaders.sprite_material,
         .fragment_array = host.shaders.sprite_material_array,
         .fragment_straight = host.shaders.sprite_material_straight,
@@ -98,9 +99,13 @@ pub const Set = struct {
     pub fn addMaterial(set: *Set, device: device_api.Device, format: sdl.SDL_GPUTextureFormat, slot: usize, desc: materials.Desc) !void {
         device_api.Guard.pipelineCreation();
         std.debug.assert(set.materials[slot].world[0][0] == null);
-        const vs = try shader(device, .{ host.shaders.vertex[0], host.shaders.vertex[1] }, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
+        // Atomic: a failure halfway releases what this call built.
+        errdefer set.removeMaterial(device, slot);
+        // Material pipelines have their own vertex variants (GABKIT_MATERIAL): they carry the region bounds and the
+        // padding, so the default sprite pipelines and their shaders are unchanged by materials.
+        const vs = try shader(device, host.shaders.vertex_material, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
         defer sdl.SDL_ReleaseGPUShader(device.handle, vs);
-        const instanced_vs = try shader(device, host.shaders.sprite_instanced, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
+        const instanced_vs = try shader(device, host.shaders.sprite_instanced_material, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 2);
         defer sdl.SDL_ReleaseGPUShader(device.handle, instanced_vs);
         const pipes = &set.materials[slot];
         for (0..2) |array| for (0..2) |straight| {

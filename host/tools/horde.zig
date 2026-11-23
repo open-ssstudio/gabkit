@@ -98,8 +98,9 @@ const offscreen_view: View = .{ .scale = 1, .ox = 0, .oy = 0 };
 const Mode = struct {
     legacy: bool = false,
     full_sort: bool = false,
-    /// Sprite materials on the instanced path: a flash material for the hit flash and a dissolve layer for dying enemies.
-    /// `--no-materials` draws the single default-material layer as before.
+    /// A dissolve layer for dying enemies, the one effect the default path cannot draw (the hit flash is the default
+    /// path's `Sprite.flash`). `--no-materials` fades them like any other enemy; `--legacy` has no sprite layers, so
+    /// it implies `--no-materials`.
     materials: bool = true,
 };
 
@@ -163,6 +164,7 @@ const Options = struct {
         o.count = @min(o.count, max_count);
         if (!std.math.isFinite(o.seconds) or o.seconds <= 0) return error.InvalidArguments;
         if (o.seconds_explicit and std.meta.activeTag(o.action) != .video) return error.InvalidArguments;
+        if (o.mode.legacy) o.mode.materials = false;
         return o;
     }
 };
@@ -184,7 +186,6 @@ const Demo = struct {
     instances: []gpu.SpriteInstance,
     dying_len: usize = 0,
     dying: []gpu.SpriteInstance,
-    flash_material: gpu.Material,
     dissolve_material: gpu.Material,
     /// Kept across frames: the population is unchanged while `order_count == count`.
     order: []u32,
@@ -224,7 +225,6 @@ const Demo = struct {
             .world = &.{},
             .instances = &.{},
             .dying = &.{},
-            .flash_material = .flash(white, 0),
             .dissolve_material = .dissolve(0, .{ .r = 255, .g = 150, .b = 40, .a = 255 }, 0.18, 3),
             .order = &.{},
             .ys = &.{},
@@ -625,7 +625,6 @@ const Demo = struct {
             .instances = scene.instances,
             .origin = .{ scene.view.ox, scene.view.oy },
             .scale = scene.view.scale,
-            .material = if (d.mode.materials) d.flash_material else .default,
         } };
         if (!d.mode.materials) return 2;
         out[2] = .{ .sprites = .{

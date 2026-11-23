@@ -84,11 +84,12 @@ pub const siege: Siege = .{
     .max_warm_native = 1500,
 };
 
-/// The same siege replay drawn with sprite materials (`Rig.useMaterials`): the simulation is identical to `siege`, so
+/// The same siege replay drawn with sprite materials (`Rig.useMaterials`: chill and flash on the default path, an additive
+/// charge tint and an outline as materials): the simulation is identical to `siege`, so
 /// only the draw hash and the draw ceilings differ. Added with R2; `siege` and `relay` above are unchanged.
 pub const siege_materials = struct {
     pub const state_hash = siege.state_hash;
-    pub const draw_hash: u64 = 0x6af7241bdf2ecbc8;
+    pub const draw_hash: u64 = 0xf498b3162d31464d;
     pub const max_vertices = siege.max_vertices;
-    pub const max_draws: usize = 110;
+    pub const max_draws: usize = 100;
 };
