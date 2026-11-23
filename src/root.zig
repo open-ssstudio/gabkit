@@ -17,6 +17,7 @@ pub const ui_policy = @import("gk_ui_policy");
 pub const particles = @import("gk_particles");
 pub const loc = @import("gk_loc");
 pub const numfmt = @import("gk_numfmt");
+pub const store = @import("gk_store");
 
 pub const Status = foundation.Status;
 pub const Rng = rng.Rng;
