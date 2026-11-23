@@ -218,7 +218,8 @@ const Impl = struct {
 
     pub fn deinit(r: *Impl) void {
         // The agent may outlive the reloader (it is torn down after): it must not call back into freed memory.
-        if (r.agent) |a| a.setPushSink(null);
+        // Only its own sink: a later reloader may have replaced it.
+        if (r.agent) |a| if (a.push_sink) |sink| if (sink.userdata == @as(?*anyopaque, r)) a.setPushSink(null);
         r.agent = null;
         if (r.upload) |u| r.gpa.free(u.bytes);
         r.upload = null;
@@ -250,22 +251,29 @@ const Impl = struct {
         return copy;
     }
 
-    /// `path` relative to the source folder when it lies inside it (compared as normalised paths, no file system access),
-    /// else null.
+    /// `path` relative to the source folder when it lies inside it, else null. Both are resolved against the working
+    /// directory (so a relative and an absolute spelling of the same place agree), compared component-wise, and the
+    /// result uses the native separator.
     fn insideSource(r: *Impl, path: ?[]const u8) !?[]const u8 {
         const p = path orelse return null;
-        const src = try std.fs.path.resolveAlloc(r.gpa, &.{r.opts.source.?});
+        const cwd = try std.process.currentPathAlloc(r.io, r.gpa);
+        defer r.gpa.free(cwd);
+        const src = try std.fs.path.resolveAlloc(r.gpa, &.{ cwd, r.opts.source.? });
         defer r.gpa.free(src);
-        const full = try std.fs.path.resolveAlloc(r.gpa, &.{p});
+        const full = try std.fs.path.resolveAlloc(r.gpa, &.{ cwd, p });
         defer r.gpa.free(full);
-        if (std.fs.path.isAbsolute(src) != std.fs.path.isAbsolute(full)) return null;
-        const here = std.mem.eql(u8, src, ".");
-        if (here) {
-            if (std.mem.startsWith(u8, full, "..") or std.fs.path.isAbsolute(full)) return null;
-            return try r.own(full);
+        return insidePath(r, src, full);
+    }
+
+    fn insidePath(r: *Impl, src: []const u8, full: []const u8) !?[]const u8 {
+        var a = std.fs.path.componentIterator(src);
+        var b = std.fs.path.componentIterator(full);
+        while (a.next()) |part| {
+            const other = b.next() orelse return null;
+            if (!std.mem.eql(u8, part.name, other.name)) return null;
         }
-        if (full.len <= src.len or !std.mem.startsWith(u8, full, src) or full[src.len] != '/') return null;
-        return try r.own(full[src.len + 1 ..]);
+        const rest = b.next() orelse return null; // the source folder itself is not "inside"
+        return try r.own(full[rest.path.len - rest.name.len ..]);
     }
 
     fn isSkipped(r: *const Impl, path: []const u8) bool {
@@ -1192,4 +1200,73 @@ test "the poll ignores the bake's output and cache inside the source folder" {
     var here = try Impl.init(a, .{ .io = testing.io, .initial = p0, .source = ".", .baker = "baker", .out = "baked" });
     defer here.deinit();
     try testing.expectEqualStrings("baked", here.skip[0].?);
+}
+
+test "the poll's skip folders agree for a relative and an absolute spelling of the same place" {
+    if (!enabled) return error.SkipZigTest;
+    const a = testing.allocator;
+    const p0 = try numPack(a, 1, 2, null);
+    defer a.free(p0);
+    const cwd = try std.process.currentPathAlloc(testing.io, a);
+    defer a.free(cwd);
+    const abs_source = try std.fs.path.join(a, &.{ cwd, "assets" });
+    defer a.free(abs_source);
+    const abs_out = try std.fs.path.join(a, &.{ cwd, "assets", "baked" });
+    defer a.free(abs_out);
+
+    // Absolute source, relative output and cache.
+    var one = try Impl.init(a, .{ .io = testing.io, .initial = p0, .source = abs_source, .baker = "baker", .out = "assets/baked", .cache = "assets/cache" });
+    defer one.deinit();
+    try testing.expectEqualStrings("baked", one.skip[0].?);
+    try testing.expectEqualStrings("cache", one.skip[1].?);
+    // Relative source, absolute output.
+    var two = try Impl.init(a, .{ .io = testing.io, .initial = p0, .source = "assets", .baker = "baker", .out = abs_out });
+    defer two.deinit();
+    try testing.expectEqualStrings("baked", two.skip[0].?);
+    // The source folder itself and a sibling that merely shares its prefix are not inside it.
+    var three = try Impl.init(a, .{ .io = testing.io, .initial = p0, .source = abs_source, .baker = "baker", .out = "assets", .cache = "assets-old/cache" });
+    defer three.deinit();
+    try testing.expect(three.skip[0] == null and three.skip[1] == null);
+}
+
+const Logged = struct {
+    value: u32,
+    log_state: struct { enabled: bool = true, seen: u32 = 0 } = .{},
+    fn load(bytes: []const u8) !Logged {
+        if (bytes.len != 4) return error.BadNum;
+        return .{ .value = std.mem.readInt(u32, bytes[0..4], .little) };
+    }
+};
+
+test "a reloaded blob keeps the game's log_state (a catalog's setLogging and setLogBuffer settings)" {
+    if (!enabled) return error.SkipZigTest;
+    const a = testing.allocator;
+    const p0 = try numPack(a, 1, 2, null);
+    defer a.free(p0);
+    var r = try Impl.init(a, .{ .io = testing.io, .initial = p0 });
+    defer r.deinit();
+    const slot = try r.watchBlob(Logged, gk_assets.idOfPath("one"), .config_constants);
+    slot.log_state = .{ .enabled = false, .seen = 7 };
+    const p1 = try numPack(a, 10, 2, null);
+    defer a.free(p1);
+    try testing.expect(land(&r, p1));
+    try testing.expectEqual(@as(u32, 10), slot.value);
+    try testing.expect(!slot.log_state.enabled);
+    try testing.expectEqual(@as(u32, 7), slot.log_state.seen);
+}
+
+test "a reloader's deinit leaves a push sink that a later reloader installed" {
+    if (!enabled) return error.SkipZigTest;
+    const a = testing.allocator;
+    const p0 = try numPack(a, 1, 2, null);
+    defer a.free(p0);
+    var ag: agent_mod.Agent = .{ .hz = 60, .gpa = a, .out_dir = "artifacts/unused", .frame = 1, .fixed_hz = 60 };
+    var first = try Impl.init(a, .{ .io = testing.io, .initial = p0 });
+    try first.attachAgent(&ag);
+    var second = try Impl.init(a, .{ .io = testing.io, .initial = p0 });
+    defer second.deinit();
+    try second.attachAgent(&ag);
+    first.deinit();
+    try testing.expect(ag.push_sink != null);
+    try testing.expect(ag.push_sink.?.userdata == @as(?*anyopaque, &second));
 }

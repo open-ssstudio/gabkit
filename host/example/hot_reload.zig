@@ -112,7 +112,11 @@ const Game = struct {
             game.screen.deinit();
         }
         try game.bind(&game.screen);
-        game.bridge = try Bridge.init(a, game.catalog, "en", false, .{});
+        // The names the fixture's markup uses (`<style=info>`, `<icon=gold/>`); without them those entries are rejected.
+        game.bridge = try Bridge.init(a, game.catalog, "en", false, .{
+            .styles = &.{.{ .name = "info", .value = 0 }},
+            .icons = &.{.{ .name = "gold", .value = .{ .id = 0 } }},
+        });
         errdefer game.bridge.deinit();
         try game.bridge.attach(&game.screen);
         A.attachUi(&game.ui_reload);
