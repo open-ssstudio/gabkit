@@ -53,10 +53,15 @@ vec4 materialFetch(vec2 texel) {
 // position falls in (no filtering, no mip), so a tap never sees a neighbour in the atlas whatever the sampler.
 float materialAlphaAt(vec2 texel) {
     if (!materialInside(texel)) return 0.0;
-    ivec2 at = ivec2(floor(texel));
+    // The region is in the real texture's texels; a stand-in bound for it (the drawer's 1x1 placeholder while a lazy
+    // texture is not ready) is smaller, and an out-of-range texelFetch is undefined, so clamp to what is bound.
 #ifdef SPRITE_ARRAY
-    float a = texelFetch(imageTexture, ivec3(at, int(mode.w + 0.5)), 0).a;
+    ivec3 size = textureSize(imageTexture, 0);
+    ivec2 at = clamp(ivec2(floor(texel)), ivec2(0), size.xy - 1);
+    float a = texelFetch(imageTexture, ivec3(at, clamp(int(mode.w + 0.5), 0, size.z - 1)), 0).a;
 #else
+    ivec2 size = textureSize(imageTexture, 0);
+    ivec2 at = clamp(ivec2(floor(texel)), ivec2(0), size - 1);
     float a = texelFetch(imageTexture, at, 0).a;
 #endif
     return a * color.a;

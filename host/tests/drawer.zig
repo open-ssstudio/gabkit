@@ -1867,6 +1867,11 @@ const sheet_instances = [_]gpu.SpriteInstance{
 };
 
 fn expectSheetPixels(drawer: *gpu.Drawer, device: gpu.Device, layer: gpu.SpriteLayer, label: []const u8) !void {
+    return expectSheetPixelsCovering(drawer, device, layer, label, 1000);
+}
+
+/// `min_covered`: how many pixels must differ from the clear colour, so a blank scene cannot pass.
+fn expectSheetPixelsCovering(drawer: *gpu.Drawer, device: gpu.Device, layer: gpu.SpriteLayer, label: []const u8, min_covered: usize) !void {
     var world: [sheet_instances.len]gpu.World = undefined;
     for (&world, layer.instances) |*command, inst| command.* = sheetWorldSprite(layer.sheet, layer, inst);
     if (layer.material.id != .default) for (&world) |*command| {
@@ -1894,7 +1899,7 @@ fn expectSheetPixels(drawer: *gpu.Drawer, device: gpu.Device, layer: gpu.SpriteL
         max_delta = @max(max_delta, if (w > g) w - g else g - w);
     }
     // A blank scene would pass trivially.
-    try std.testing.expect(covered > 150);
+    try std.testing.expect(covered > min_covered);
     if (differing != 0) {
         std.debug.print("sprite layer pixels differ ({s}): {d} bytes, max channel delta {d}\n", .{ label, differing, max_delta });
         return error.PixelMismatch;
@@ -3445,7 +3450,8 @@ test "instanced sprite layers draw materials like world sprites" {
         layer.filter = .linear;
         layer.scale = 0.5;
         layer.origin = .{ 40.5, 40.25 };
-        try expectSheetPixels(&drawer, device, layer, try std.fmt.bufPrint(&label, "material {d}, linear and 0.5 scale", .{i}));
+        // A half-size layer covers a quarter of the pixels.
+        try expectSheetPixelsCovering(&drawer, device, layer, try std.fmt.bufPrint(&label, "material {d}, linear and 0.5 scale", .{i}), 150);
     }
     var layer = base;
     layer.material = materials[2];
@@ -3760,4 +3766,42 @@ test "registration copies the shader bytes, refuses another ABI and leaves nothi
     const material = gpu.Material.custom(id, CheckerParams{ .a = .{ 1, 0, 0, 1 }, .b = .{ 0, 0, 1, 1 }, .cell = .{ 2, 0, 0, 0 } }, 0, null);
     _ = try drawMaterialSprite(&drawer, &target, tex, &material, 0, .premultiplied_alpha, &pixels);
     try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255 }, pixels[((mat_origin + 2) * mat_size + mat_origin + 3) * 4 ..][0..4]);
+}
+
+test "an outline on a texture that is not resident reads the placeholder in bounds" {
+    var device = try materialDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var drawer = try gpu.Drawer.init(std.testing.allocator, device, .{});
+    defer drawer.deinit();
+    try drawer.enableMaterials();
+    var target = try gpu.Offscreen.init(device, mat_size, mat_size);
+    defer target.deinit();
+    // The sprite's texture was requested in the compose window and its creation fails, so it resolves to the drawer's
+    // 1x1 solid while the material's region (0..8 texels) lies far outside that texture.
+    gpu.Guard.compose_open = true;
+    defer gpu.Guard.compose_open = false;
+    gpu.Health.quiet = true;
+    defer gpu.Health.quiet = false;
+    const atlas = materialAtlas();
+    const tex = try drawer.loadRgba(&atlas, 16, 8, 64);
+    gpu.Health.inject_create_failures = 1;
+    const green: ui.draw.Color = .{ .r = 0, .g = 255, .b = 0, .a = 255 };
+    const outline = gpu.Material.outline(green, 1.5);
+    const sprite: gpu.Sprite = .{
+        .texture = tex,
+        .src = .{ .x = 0, .y = 0, .w = 8, .h = 8 },
+        .dst = .{ .x = mat_origin, .y = mat_origin, .w = 8, .h = 8 },
+        .tint = .{ .r = 255, .g = 255, .b = 255, .a = 255 },
+        .blend = .premultiplied_alpha,
+        .material = &outline,
+    };
+    _ = try drawer.render(target, .{ .clear = mat_clear, .layers = &.{.{ .world = &.{.{ .sprite = sprite }} }} });
+    gpu.Guard.compose_open = false;
+    try std.testing.expect(drawer.textureFailed(tex));
+    var pixels: [mat_size * mat_size * 4]u8 = undefined;
+    try target.readRgba(&pixels);
+    // One texel left of the sprite: only the outline can colour it, from taps that the clamp keeps on the placeholder.
+    const ring = pixels[((mat_origin + 4) * mat_size + mat_origin - 1) * 4 ..][0..4];
+    try std.testing.expect(ring[1] > 150 and ring[0] < 100);
 }

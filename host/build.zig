@@ -741,6 +741,10 @@ pub fn addMaterialShader(b: *std.Build, gabkit_dep: *std.Build.Dependency, optio
     if (options.regenerate) {
         const run = b.addSystemCommand(&.{"sh"});
         run.addFileArg(gabkit_dep.path("scripts/shaders.sh"));
+        run.addArg("--work");
+        run.addDirectoryArg(std.Build.LazyPath.cache_root);
+        // glslang and SPIRV-Cross are built under the calling build's own cache, never in the (shared, maybe read-only)
+        // dependency directory.
         if (!b.graph.environ_map.contains("GABKIT_GLSLANG") or !b.graph.environ_map.contains("GABKIT_SPIRV_CROSS")) {
             const glslang = gabkit_dep.builder.lazyDependency("glslang", .{});
             const spirv_cross = gabkit_dep.builder.lazyDependency("spirv_cross", .{});

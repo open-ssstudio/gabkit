@@ -4,11 +4,19 @@
 #   shaders.sh GLSLANG_SRC SPIRV_CROSS_SRC --material SRC.frag --out DIR
 #                                                                one game's sprite-material shader: the four variants,
 #                                                                NAME.abi and SHA256SUMS in DIR
+#   shaders.sh --work DIR ...                                    the same, building the tools under DIR/gabkit-shader-work
 # With GABKIT_GLSLANG and GABKIT_SPIRV_CROSS set to built executables the two source arguments are not needed and
-# nothing is built; otherwise the two tools are built under GABKIT_SHADER_WORK (default host/artifacts/shader-build). A material source includes GabKit's material.glsl (found through -I host/shaders).
+# nothing is built; otherwise the two tools are built under GABKIT_SHADER_WORK (default host/artifacts/shader-build), or under
+# DIR/gabkit-shader-work with a leading `--work DIR` (the consumer build passes its cache). A material source includes
+# GabKit's material.glsl (found through -I host/shaders).
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
 work=${GABKIT_SHADER_WORK:-$here/artifacts/shader-build}
+# --work DIR (first argument): build the tools under DIR/gabkit-shader-work (the consumer build passes its cache).
+if [ "${1:-}" = "--work" ]; then
+  work=$2/gabkit-shader-work
+  shift 2
+fi
 glslang_bin=${GABKIT_GLSLANG:-}
 cross_bin=${GABKIT_SPIRV_CROSS:-}
 if [ -z "$glslang_bin" ] || [ -z "$cross_bin" ]; then
