@@ -162,7 +162,8 @@ O(bytes): a load-time or debug check) complete the API. Texture payloads parse w
 The SDL host helper is `host.asset_pack`: `Pack.open(allocator, "main.gkpack")` reads the file through `host.assets` into
 aligned memory; `payload(id, kind)`, `loadTexture(drawer, id)` (PNG, JPEG and ASTC) and `spritePages(set, astc, out)`
 (into caller slices) read from it; `close` frees it. `loadTexture` returns the texture with its filter, premultiplied flag
-and baked size. The helper reads packs from the `host.assets` root (APK assets on Android). The horde demo
+and baked size; called inside `Game.frame` it returns a deferred drawer token, valid for drawer APIs only (see
+[host.md](host.md) "No GPU work mid-frame"). The helper reads packs from the `host.assets` root (APK assets on Android). The horde demo
 (`host/tools/horde.zig`) embeds its pack and uses `gk_assets.Pack` directly (no `host.assets`), because it has no asset
 root at run time.
 
