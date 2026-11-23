@@ -2515,10 +2515,10 @@ test "particle layer allocates nothing per warm frame and leaves sprite residenc
 
 test "headless drawer batches a cached UI layer and world sprites without a GPU" {
     var counter = std.testing.FailingAllocator.init(std.testing.allocator, .{});
-    var drawer = try gpu.Drawer.initHeadless(counter.allocator(), .{ .max_quads = 16 });
+    var drawer = try gpu.HeadlessDrawer.init(counter.allocator(), .{ .max_quads = 16 });
     defer drawer.deinit();
-    const a = drawer.headlessTexture(8, 8);
-    const b = drawer.headlessTexture(8, 8);
+    const a = drawer.texture(8, 8);
+    const b = drawer.texture(8, 8);
     const white: ui.draw.Color = .{ .r = 255, .g = 255, .b = 255, .a = 255 };
     const rect: ui.draw.Rect = .{ .x = 0, .y = 0, .w = 8, .h = 8 };
     const commands = [_]ui.draw.Command{
@@ -2531,12 +2531,17 @@ test "headless drawer batches a cached UI layer and world sprites without a GPU"
         .{ .ui = .{ .commands = &commands, .textures = &textures, .revision = 1 } },
         .{ .world = &world },
     };
-    var first: gpu.Drawer.CpuStats = undefined;
-    for (0..3) |_| first = try drawer.prepareHeadless(64, 64, .{ .layers = &layers });
+    var first: gpu.Stats = undefined;
+    for (0..3) |_| first = try drawer.prepare(64, 64, .{ .layers = &layers });
+    const digest = drawer.digest();
     try std.testing.expectEqual(@as(usize, 1 + 9 + 1), first.quads);
     try std.testing.expectEqual(first.quads * 4, first.vertices);
     try std.testing.expectEqual(@as(usize, 3), first.draws);
     const warm = counter.allocated_bytes;
-    for (0..3) |_| _ = try drawer.prepareHeadless(64, 64, .{ .layers = &layers });
+    for (0..3) |_| _ = try drawer.prepare(64, 64, .{ .layers = &layers });
     try std.testing.expectEqual(warm, counter.allocated_bytes);
+    try std.testing.expectEqual(digest, drawer.digest());
+    // A different frame digests differently.
+    _ = try drawer.prepare(64, 64, .{ .layers = layers[1..] });
+    try std.testing.expect(digest != drawer.digest());
 }
