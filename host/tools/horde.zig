@@ -205,6 +205,8 @@ const max_point_lights: usize = 96;
 const night: ui.draw.Color = .{ .r = 30, .g = 40, .b = 84, .a = 255 };
 const max_sparks: usize = 768;
 const kill_flash_s: f32 = 0.22;
+/// A crowd dies every few frames; without a cooldown the flash never decays and washes out the whole frame.
+const kill_flash_cooldown_s: f32 = 1.5;
 
 /// A 16 x 16 x 16 strip LUT: a gentle teal-shadow, warm-highlight grade with a touch of contrast.
 fn gradeLut(out: *[16 * 16 * 16 * 4]u8) void {
@@ -249,6 +251,7 @@ const Demo = struct {
     sparks: []gpu.World,
     spark_len: usize = 0,
     kill_flash: f32 = 0,
+    kill_flash_cooldown: f32 = 0,
     /// Light state: the frame's point lights, how many, and the clock the torches flicker by.
     lights: []gpu.PointLight,
     light_len: usize = 0,
@@ -458,7 +461,10 @@ const Demo = struct {
         e.state_left = die_s;
         e.pending_die = false;
         e.flash = 0;
-        d.kill_flash = kill_flash_s;
+        if (d.kill_flash_cooldown <= 0) {
+            d.kill_flash = kill_flash_s;
+            d.kill_flash_cooldown = kill_flash_cooldown_s;
+        }
         try d.playBase(e, .die, true, 0.9 + d.rng.float01() * 0.2);
     }
 
@@ -467,6 +473,7 @@ const Demo = struct {
         d.time_s += dt_s;
         d.hero_flash = @max(0, d.hero_flash - dt_s);
         d.kill_flash = @max(0, d.kill_flash - dt_s);
+        d.kill_flash_cooldown = @max(0, d.kill_flash_cooldown - dt_s);
         // Carry the fractional millisecond so 60 Hz steps 16/17/17 ms.
         d.anim_ns += @intFromFloat(dt_s * @as(f32, std.time.ns_per_s));
         const step_ms: u32 = @intCast(d.anim_ns / std.time.ns_per_ms);
