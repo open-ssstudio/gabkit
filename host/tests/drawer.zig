@@ -4159,3 +4159,268 @@ test "the flat frame form forwards ui_mask_table, and a masked command without i
     try std.testing.expectEqual(@as(usize, 1), stats.draws);
     try std.testing.expectError(error.BadMaskRef, headless.prepare(64, 64, .{ .ui_commands = &commands }));
 }
+
+// UI particle runs (docs/host.md "UI particles"): a `.particles` command draws its node's instances at its place in draw
+// order, under the clip, the soft masks and the paint pose of the command.
+
+const up_size = 96;
+const up_pixels = up_size * up_size * 4;
+const up_red: ui.draw.Color = .{ .r = 255, .g = 0, .b = 0, .a = 255 };
+
+const UiParticleRig = struct {
+    device: gpu.Device,
+    drawer: gpu.Drawer,
+    target: gpu.Offscreen,
+    sheet: gpu.SpriteSheet,
+
+    fn init(rig: *UiParticleRig) !void {
+        rig.device = try materialDevice();
+        errdefer sdl.SDL_Quit();
+        errdefer rig.device.deinit();
+        rig.drawer = try gpu.Drawer.init(std.testing.allocator, rig.device, .{});
+        errdefer rig.drawer.deinit();
+        const fixture: SheetFixture = .{};
+        rig.sheet = try rig.drawer.loadSpriteSheet(fixture, &SheetFixture.pngs, .{});
+        errdefer rig.drawer.releaseSpriteSheet(rig.sheet);
+        rig.target = try gpu.Offscreen.init(rig.device, up_size, up_size);
+    }
+
+    fn deinit(rig: *UiParticleRig) void {
+        rig.target.deinit();
+        rig.drawer.releaseSpriteSheet(rig.sheet);
+        rig.drawer.deinit();
+        rig.device.deinit();
+        sdl.SDL_Quit();
+    }
+
+    /// One 48 x 64 sprite (region 4, pivot at the bottom centre) at the node's centre, `scale` times its size.
+    fn lists(rig: *const UiParticleRig, storage: *[1]gpu.UiParticles, scale: f32, blend: gpu.Blend) []const gpu.UiParticles {
+        const one = [1]gpu.ParticleInstance{.{ .x = 0, .y = 0, .scale = scale, .region = 4 }};
+        // The instance is copied into static storage: the list outlives this call.
+        const keep = struct {
+            var instances: [1]gpu.ParticleInstance = undefined;
+        };
+        keep.instances = one;
+        storage[0] = .{ .node = 7, .sheet = rig.sheet, .blend = blend, .filter = .point, .instances = &keep.instances };
+        return storage;
+    }
+
+    const Out = struct { pixels: [up_pixels]u8 = undefined, draws: usize = 0 };
+
+    fn draw(rig: *UiParticleRig, out: *Out, commands: []const ui.draw.Command, lists_: ?[]const gpu.UiParticles, masks: []const ui.draw.MaskEntry, paints: []const ui.draw.PaintEntry) !void {
+        const stats = try rig.drawer.render(rig.target, .{ .clear = particle_clear, .layers = &.{.{ .ui = .{
+            .commands = commands,
+            .mask_table = masks,
+            .paint_table = paints,
+            .particles = lists_,
+        } }} });
+        out.draws = stats.draws;
+        try rig.target.readRgba(&out.pixels);
+    }
+};
+
+fn upAt(pixels: *const [up_pixels]u8, x: usize, y: usize) [4]u8 {
+    return pixels[(y * up_size + x) * 4 ..][0..4].*;
+}
+
+fn upIsClear(p: [4]u8) bool {
+    return std.mem.eql(u8, &p, &.{ particle_clear.r, particle_clear.g, particle_clear.b, particle_clear.a });
+}
+
+/// Pixels inside `x0..x1` x `y0..y1` that differ from the clear colour.
+fn upCovered(pixels: *const [up_pixels]u8, x0: usize, y0: usize, x1: usize, y1: usize) usize {
+    var n: usize = 0;
+    for (y0..y1) |y| for (x0..x1) |x| {
+        if (!upIsClear(upAt(pixels, x, y))) n += 1;
+    };
+    return n;
+}
+
+fn upParticles(affine: ui.draw.Affine, slot: u16, refs: ui.draw.MaskRefs) ui.draw.Command {
+    return .{ .particles = .{ .node = 7, .affine = affine, .tint = .{ .r = 255, .g = 255, .b = 255, .a = 255 }, .paint_slot = slot, .mask = refs } };
+}
+
+/// The node's centre at (48, 80): the sprite fills 24..72 x 16..80.
+const up_pose: ui.draw.Affine = .{ .xx = 1, .xy = 0, .yx = 0, .yy = 1, .dx = 48, .dy = 80 };
+
+fn upExpectSame(a: *const [up_pixels]u8, b: *const [up_pixels]u8, delta: u8, label: []const u8) !void {
+    var bad: usize = 0;
+    for (a, b) |x, y| {
+        if ((if (x > y) x - y else y - x) > delta) bad += 1;
+    }
+    if (bad != 0) {
+        std.debug.print("ui particle pixels differ ({s}): {d} bytes over {d}\n", .{ label, bad, delta });
+        return error.PixelMismatch;
+    }
+}
+
+test "UI particles draw at their place in draw order, and break runs like any other command" {
+    var rig: UiParticleRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    var storage: [1]gpu.UiParticles = undefined;
+    const lists = rig.lists(&storage, 1, .premultiplied_alpha);
+    const cover = solidQuadColor(24, 16, 48, 64, up_red);
+    var alone: UiParticleRig.Out = .{};
+    try rig.draw(&alone, &.{upParticles(up_pose, 0, ui.draw.no_masks)}, lists, &.{}, &.{});
+    try std.testing.expectEqual(@as(usize, 1), alone.draws);
+    // The sprite must be there at all (a blank frame would pass every comparison below).
+    try std.testing.expect(upCovered(&alone.pixels, 24, 16, 72, 80) > 500);
+    try std.testing.expectEqual(@as(usize, 0), upCovered(&alone.pixels, 0, 0, 24, 96));
+    try std.testing.expectEqual(@as(usize, 0), upCovered(&alone.pixels, 72, 0, 96, 96));
+
+    // A later sibling covers it; an earlier one is drawn over by it.
+    var over: UiParticleRig.Out = .{};
+    try rig.draw(&over, &.{ upParticles(up_pose, 0, ui.draw.no_masks), cover }, lists, &.{}, &.{});
+    try std.testing.expectEqual(@as(usize, 2), over.draws);
+    var not_red: usize = 0;
+    for (16..80) |y| for (24..72) |x| {
+        if (!std.mem.eql(u8, upAt(&over.pixels, x, y)[0..3], &.{ 255, 0, 0 })) not_red += 1;
+    };
+    try std.testing.expectEqual(@as(usize, 0), not_red);
+    var under: UiParticleRig.Out = .{};
+    try rig.draw(&under, &.{ cover, upParticles(up_pose, 0, ui.draw.no_masks) }, lists, &.{}, &.{});
+    try std.testing.expectEqual(@as(usize, 2), under.draws);
+    not_red = 0;
+    for (16..80) |y| for (24..72) |x| {
+        if (!std.mem.eql(u8, upAt(&under.pixels, x, y)[0..3], &.{ 255, 0, 0 })) not_red += 1;
+    };
+    try std.testing.expect(not_red > 500);
+
+    // Between two solids the particles are a run of their own; solids on one side merge as before.
+    var three: UiParticleRig.Out = .{};
+    try rig.draw(&three, &.{ cover, upParticles(up_pose, 0, ui.draw.no_masks), cover }, lists, &.{}, &.{});
+    try std.testing.expectEqual(@as(usize, 3), three.draws);
+    try rig.draw(&three, &.{ cover, cover, upParticles(up_pose, 0, ui.draw.no_masks) }, lists, &.{}, &.{});
+    try std.testing.expectEqual(@as(usize, 2), three.draws);
+    // Each particle command is its own run, even with the same node, pose and masks.
+    try rig.draw(&three, &.{ upParticles(up_pose, 0, ui.draw.no_masks), upParticles(up_pose, 0, ui.draw.no_masks) }, lists, &.{}, &.{});
+    try std.testing.expectEqual(@as(usize, 2), three.draws);
+
+    // No list (an effect that is idle, or a model drawn without the runtime): nothing is drawn and nothing fails.
+    try rig.draw(&three, &.{upParticles(up_pose, 0, ui.draw.no_masks)}, null, &.{}, &.{});
+    try std.testing.expectEqual(@as(usize, 0), three.draws);
+    try std.testing.expectEqual(@as(usize, 0), upCovered(&three.pixels, 0, 0, 96, 96));
+    var other = storage;
+    other[0].node = 9;
+    try rig.draw(&three, &.{upParticles(up_pose, 0, ui.draw.no_masks)}, &other, &.{}, &.{});
+    try std.testing.expectEqual(@as(usize, 0), three.draws);
+    // A paint slot past the table is an error, not a stale read.
+    try std.testing.expectError(error.BadPaintSlot, rig.draw(&three, &.{upParticles(up_pose, 3, ui.draw.no_masks)}, lists, &.{}, &.{}));
+}
+
+fn solidQuadColor(x: f32, y: f32, w: f32, h: f32, color: ui.draw.Color) ui.draw.Command {
+    return .{ .solid = .{ .dst = .{ .x = x, .y = y, .w = w, .h = h }, .tint = color } };
+}
+
+test "UI particles follow the scissor and the soft masks, on both blend pipelines" {
+    var rig: UiParticleRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    var storage: [1]gpu.UiParticles = undefined;
+    for ([_]gpu.Blend{ .premultiplied_alpha, .straight_alpha, .additive }) |blend| {
+        const lists = rig.lists(&storage, 1, blend);
+        var plain: UiParticleRig.Out = .{};
+        try rig.draw(&plain, &.{upParticles(up_pose, 0, ui.draw.no_masks)}, lists, &.{}, &.{});
+        try std.testing.expect(upCovered(&plain.pixels, 24, 16, 72, 80) > 500);
+
+        // A scissor keeps the left half; the right half stays clear and the left is what the unclipped frame drew.
+        var clipped: UiParticleRig.Out = .{};
+        try rig.draw(&clipped, &.{
+            .{ .scissor_push = .{ .x = 0, .y = 0, .w = 48, .h = 96 } },
+            upParticles(up_pose, 0, ui.draw.no_masks),
+            .scissor_pop,
+        }, lists, &.{}, &.{});
+        try std.testing.expectEqual(@as(usize, 0), upCovered(&clipped.pixels, 48, 0, 96, 96));
+        for (0..96) |y| for (0..48) |x| {
+            try std.testing.expectEqualSlices(u8, &upAt(&plain.pixels, x, y), &upAt(&clipped.pixels, x, y));
+        };
+        // The scissor is a run break: particles inside and outside it do not merge with each other.
+        try rig.draw(&clipped, &.{
+            upParticles(up_pose, 0, ui.draw.no_masks),
+            .{ .scissor_push = .{ .x = 0, .y = 0, .w = 48, .h = 96 } },
+            upParticles(up_pose, 0, ui.draw.no_masks),
+            .scissor_pop,
+        }, lists, &.{}, &.{});
+        try std.testing.expectEqual(@as(usize, 2), clipped.draws);
+
+        // A rectangle mask over the left half does the same through the shader's mask path.
+        const keep_left = rectMask(0, 0, 48, 96);
+        var masked: UiParticleRig.Out = .{};
+        try rig.draw(&masked, &.{upParticles(up_pose, 0, .{ 1, 0 })}, lists, &.{keep_left}, &.{});
+        try std.testing.expectEqual(@as(usize, 0), upCovered(&masked.pixels, 48, 0, 96, 96));
+        try std.testing.expect(upCovered(&masked.pixels, 0, 0, 48, 96) > 200);
+        // Inside the mask the sprite is what the unmasked frame drew, to rounding.
+        var worst: u8 = 0;
+        for (0..96) |y| for (0..46) |x| {
+            const p = upAt(&plain.pixels, x, y);
+            const m = upAt(&masked.pixels, x, y);
+            for (p, m) |a, b| worst = @max(worst, if (a > b) a - b else b - a);
+        };
+        try std.testing.expect(worst <= 2);
+
+        // Half-strength mask: what shows is dimmer than the unmasked sprite and still not the clear colour.
+        var half = rectMask(0, 0, 96, 96);
+        half.alpha = 0.5;
+        try rig.draw(&masked, &.{upParticles(up_pose, 0, .{ 1, 0 })}, lists, &.{half}, &.{});
+        var dimmer: usize = 0;
+        var changed: usize = 0;
+        for (16..80) |y| for (24..72) |x| {
+            const p = upAt(&plain.pixels, x, y);
+            const m = upAt(&masked.pixels, x, y);
+            if (upIsClear(p)) continue;
+            if (!std.mem.eql(u8, &p, &m)) dimmer += 1;
+            if (!upIsClear(m)) changed += 1;
+        };
+        try std.testing.expect(dimmer > 300);
+        try std.testing.expect(changed > 300);
+        // A different mask on the next command breaks the run.
+        try rig.draw(&masked, &.{ upParticles(up_pose, 0, .{ 1, 0 }), upParticles(up_pose, 0, .{ 2, 0 }) }, lists, &.{ keep_left, half }, &.{});
+        try std.testing.expectEqual(@as(usize, 2), masked.draws);
+    }
+}
+
+test "UI particles take the paint slot's pose: moved, scaled and rotated like the node's quads" {
+    var rig: UiParticleRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    var storage: [1]gpu.UiParticles = undefined;
+    const lists = rig.lists(&storage, 1, .premultiplied_alpha);
+    var base: UiParticleRig.Out = .{};
+    try rig.draw(&base, &.{upParticles(up_pose, 0, ui.draw.no_masks)}, lists, &.{}, &.{});
+
+    // Translation by the slot equals translating the emit-time affine.
+    const shifted: [2]ui.draw.PaintEntry = .{ .{}, .{ .x = .{ 1, 0, 20, 1 }, .y = .{ 0, 1, 10, 0 } } };
+    var moved: UiParticleRig.Out = .{};
+    try rig.draw(&moved, &.{upParticles(up_pose, 1, ui.draw.no_masks)}, lists, &.{}, &shifted);
+    var by_affine: UiParticleRig.Out = .{};
+    var moved_pose = up_pose;
+    moved_pose.dx += 20;
+    moved_pose.dy += 10;
+    try rig.draw(&by_affine, &.{upParticles(moved_pose, 0, ui.draw.no_masks)}, lists, &.{}, &.{});
+    try upExpectSame(&moved.pixels, &by_affine.pixels, 1, "translation");
+    try std.testing.expect(upCovered(&moved.pixels, 44, 26, 92, 90) > 500);
+    try std.testing.expectEqual(@as(usize, 0), upCovered(&moved.pixels, 0, 0, 44, 96));
+
+    // A doubling slot (about the canvas origin) also doubles the sprite: the centre (24, 40) lands at (48, 80).
+    const doubled: [2]ui.draw.PaintEntry = .{ .{}, .{ .x = .{ 2, 0, 0, 2 }, .y = .{ 0, 2, 0, 0 } } };
+    var half_pose = up_pose;
+    half_pose.dx = 24;
+    half_pose.dy = 40;
+    var scaled: UiParticleRig.Out = .{};
+    try rig.draw(&scaled, &.{upParticles(half_pose, 1, ui.draw.no_masks)}, lists, &.{}, &doubled);
+    var by_scale: UiParticleRig.Out = .{};
+    try rig.draw(&by_scale, &.{upParticles(.{ .xx = 2, .xy = 0, .yx = 0, .yy = 2, .dx = 48, .dy = 80 }, 0, ui.draw.no_masks)}, lists, &.{}, &.{});
+    try upExpectSame(&scaled.pixels, &by_scale.pixels, 1, "scale");
+    // The doubled sprite is 96 x 128 about (48, 80): about four times the pixels of the plain one, cut by the frame.
+    try std.testing.expect(upCovered(&scaled.pixels, 0, 0, 96, 96) > 2 * upCovered(&base.pixels, 0, 0, 96, 96));
+
+    // A quarter turn clockwise by the slot, about the node's centre: the slot maps (x, y) to (-y, x), so a node emitted
+    // centred at (70, -30) lands centred at (30, 70), and its sprite is the upright one turned about that point.
+    const turned: [2]ui.draw.PaintEntry = .{ .{}, .{ .x = .{ 0, -1, 0, 1 }, .y = .{ 1, 0, 0, 0 } } };
+    var upright: UiParticleRig.Out = .{};
+    try rig.draw(&upright, &.{upParticles(.{ .xx = 1, .xy = 0, .yx = 0, .yy = 1, .dx = 30, .dy = 70 }, 0, ui.draw.no_masks)}, lists, &.{}, &.{});
+    var rotated: UiParticleRig.Out = .{};
+    try rig.draw(&rotated, &.{upParticles(.{ .xx = 1, .xy = 0, .yx = 0, .yy = 1, .dx = 70, .dy = -30 }, 1, ui.draw.no_masks)}, lists, &.{}, &turned);
+    try expectQuarterTurn(&upright.pixels, &rotated.pixels, 30, 70, "paint slot rotation");
+}
