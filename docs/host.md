@@ -1617,9 +1617,11 @@ layer, so the game does, once, after `enablePost` and before the first frame:
 `manager.warm(effects, .{ .format = drawer.postWorldFormat() })` (RGBA16F when HDR is granted, RGBA8 after a fallback).
 Effects layers after the `post` layer draw on the screen and want the screen's format as before, so a game with both warms
 both formats. The Effekseer renderer reports a pipeline it creates mid-frame to the guard (`Guard.pipelineCreationLazy`: it
-counts in `gpu_counters.violations` but never panics). `host/tests/efk_render.zig` draws an effect in an HDR world inside
-the compose window and checks that no pipeline is created and nothing counted when warmed, and that the same frame
-without the warm creates one and counts one.
+counts in `gpu_counters.violations` but never panics, inside the compose window and while the frame's command buffer
+records, which is where `Drawer.present` draws external layers after it has closed the window). `host/tests/efk_render.zig`
+(built with `-Deffekseer=true`) draws an effect in an HDR world and checks that no pipeline is created and nothing counted
+when warmed, and that the same frame without the warm creates one and counts one, both with the window open and with only
+the recording flag set.
 
 **UI particles and masks in HDR.** The unmasked UI particle pipelines are part of every pipeline set, so they exist in the
 RGBA16F set from the start. The masked ones (`Set.initMaskedParticles`) are built lazily for the RGBA8 set at the first

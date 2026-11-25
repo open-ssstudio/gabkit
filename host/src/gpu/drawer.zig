@@ -3199,12 +3199,16 @@ pub const Drawer = struct {
             // The multiply run in the world pass, one quad per light, and the light pass.
             .lights => |l| {
                 const cap: usize = if (drawer.light.on()) drawer.light.config.resolve().max_lights else 0;
-                // One quad per point light, then the sprite lights that fit under `max_lights`, each with its stacked quads.
-                var lights = @min(cap, l.point.len);
-                var cookies: usize = 0;
-                for (l.sprites[0..@min(l.sprites.len, cap - lights)]) |sprite| cookies = try std.math.add(usize, cookies, cookieQuads(sprite.intensity, drawer.cookie_hdr));
-                lights = try std.math.add(usize, lights, cookies);
-                quads = try std.math.add(usize, quads, 1 + lights);
+                // `lightPass` culls off-screen lights before it counts against `max_lights`, so which lights draw depends on the
+                // frame, not on their order here. The bound that holds whatever is culled: one quad per light that can draw,
+                // plus the extra stacked quads of the cookies, at most the sum over all sprite lights and at most
+                // `max_lights` cookies of the full stack.
+                const steps: usize = if (drawer.cookie_hdr) @intFromFloat(light_cookie_steps) else 1;
+                var extra: usize = 0;
+                for (l.sprites) |sprite| extra = try std.math.add(usize, extra, cookieQuads(sprite.intensity, drawer.cookie_hdr) - 1);
+                extra = @min(extra, @min(cap, l.sprites.len) * (steps - 1));
+                const lights = @min(cap, try std.math.add(usize, l.point.len, l.sprites.len));
+                quads = try std.math.add(usize, quads, 1 + lights + extra);
                 passes = try std.math.add(usize, passes, 1);
             },
             // A world pass, up to `max_mips` down and `max_mips - 1` up passes, the pixel-art resolve and the resumed primary pass.

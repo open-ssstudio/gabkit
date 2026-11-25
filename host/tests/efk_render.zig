@@ -91,6 +91,18 @@ const Rig = struct {
         try rig.target.readRgba(&rig.pixels);
     }
 
+    /// `render` with the compose window open around the drawer's render only: the readback creates a command buffer of its own,
+    /// which the guard rightly refuses while composing.
+    fn renderComposing(rig: *Rig, layers: []const gpu.Layer, clear: ui.draw.Color) !void {
+        {
+            gpu.Guard.compose_open = true;
+            defer gpu.Guard.compose_open = false;
+            _ = try rig.drawer.render(rig.target, .{ .layers = layers, .clear = clear });
+        }
+        try rig.drawer.wait();
+        try rig.target.readRgba(&rig.pixels);
+    }
+
     fn at(rig: *const Rig, x: usize, y: usize) [3]u8 {
         const i = (y * size + x) * 4;
         return rig.pixels[i..][0..3].*;
@@ -233,14 +245,10 @@ test "an effects layer in an HDR world draws with RGBA16F pipelines warmed up fr
     const layers = [_]gpu.Layer{ .post_world, .{ .world = &ground }, fx, .{ .post = .{ .tonemap = .none } } };
     const counters = gpu.gpu_counters;
     const before = counters.*;
-    {
-        // Inside the compose window, where a pipeline created on first use would be counted.
-        gpu.Guard.compose_open = true;
-        defer gpu.Guard.compose_open = false;
-        for (0..4) |_| {
-            rig.manager.update(1.0 / 60.0);
-            try rig.render(&layers, background);
-        }
+    // Inside the compose window, where a pipeline created on first use would be counted.
+    for (0..4) |_| {
+        rig.manager.update(1.0 / 60.0);
+        try rig.renderComposing(&layers, background);
     }
     try std.testing.expectEqual(@as(u64, 0), counters.violations - before.violations);
     try std.testing.expectEqual(warmed, rig.manager.stats().pipelines);
@@ -265,8 +273,28 @@ test "an effects layer in an HDR world that was not warmed creates its pipeline 
     try std.testing.expectEqual(@as(u32, 0), rig.manager.stats().pipelines);
     const counters = gpu.gpu_counters;
     const before = counters.*;
-    gpu.Guard.compose_open = true;
-    defer gpu.Guard.compose_open = false;
+    rig.manager.update(1.0 / 60.0);
+    try rig.renderComposing(&layers, background);
+    try std.testing.expect(rig.manager.stats().pipelines >= 1);
+    try std.testing.expectEqual(@as(u64, rig.manager.stats().pipelines), counters.violations - before.violations);
+}
+
+test "an unwarmed effect is counted while the command buffer records, with the compose window already closed (the present flow)" {
+    var rig: Rig = .{};
+    try rig.start();
+    defer rig.stop();
+    try rig.drawer.enablePost(.{ .quality = .medium, .hdr = true });
+    const effect = try rig.load(square_r, 4);
+    defer effect.release();
+    _ = rig.manager.play(effect, 64, 64, 0);
+    const ground = [_]gpu.World{solid(0, size, .{ .r = 100, .g = 100, .b = 100, .a = 255 })};
+    const fx: gpu.Layer = .{ .external = try rig.manager.externalLayer(0) };
+    const layers = [_]gpu.Layer{ .post_world, .{ .world = &ground }, fx, .{ .post = .{ .tonemap = .none } } };
+    // `Drawer.present` closes the compose window before the frame's command buffer is recorded and the external layer draws;
+    // `render` here does the same with the window closed, so only `frame_recording` can see the creation.
+    try rig.render(&.{ .post_world, .{ .world = &ground }, .{ .post = .{ .tonemap = .none } } }, background);
+    const counters = gpu.gpu_counters;
+    const before = counters.*;
     rig.manager.update(1.0 / 60.0);
     try rig.render(&layers, background);
     try std.testing.expect(rig.manager.stats().pipelines >= 1);
@@ -847,6 +875,8 @@ test "an effect loaded inside the compose window draws, and its textures are rel
         _ = rig.manager.play(effect, 64, 64, 0);
         for (0..40) |_| rig.manager.update(1.0 / 60.0);
         gpu.Guard.compose_open = false;
+        // Warmed first: an unwarmed effect now counts its pipeline creation while the frame records (`pipelineCreationLazy`).
+        try rig.manager.warm(&.{effect}, .{});
         const fx: gpu.Layer = .{ .external = try rig.manager.externalLayer(0) };
         try rig.render(&.{fx}, .{ .r = 0, .g = 0, .b = 0, .a = 255 });
         try std.testing.expect(rig.drawn().len > 0);

@@ -1535,3 +1535,34 @@ test "many HDR cookie lights stack their quads without overrunning a small verte
     const plain_stats = try plain.prepare(32, 32, .{ .clear = clear_color, .layers = layers });
     try std.testing.expect(plain_stats.quads < hdr_stats.quads);
 }
+
+/// 16 point lights and 32 sprite lights under `max_lights = 16` and a 64-quad buffer, HDR: the light pass culls off-screen
+/// lights first, so which sprite lights draw their 8 stacked quads depends on the frame, and `grow` must cover any of them.
+fn cookieCulling(points_offscreen: bool, sprites_first_off: bool) !void {
+    var headless = try gpu.HeadlessDrawer.init(std.testing.allocator, .{ .max_quads = 64 });
+    defer headless.deinit();
+    try headless.enableLighting(.{ .quality = .medium, .scale = 1, .max_lights = 16 });
+    try headless.enablePost(.{ .quality = .medium, .hdr = true });
+    const cookie = headless.texture(2, 2);
+    var lights: [32]gpu.SpriteLight = undefined;
+    for (&lights, 0..) |*l, i| {
+        const off = sprites_first_off and i < 16;
+        l.* = .{ .texture = cookie, .src = .{ .x = 0, .y = 0, .w = 2, .h = 2 }, .pos = .{ if (off) -500 else 16, 16 }, .size = .{ 16, 16 }, .intensity = if (off) 0.1 else 8 };
+    }
+    var points: [16]gpu.PointLight = undefined;
+    for (&points) |*l| l.* = .{ .pos = .{ if (points_offscreen) -500 else 16, 8 }, .radius = 10, .color = rgb(255, 255, 255), .intensity = 1 };
+    const scene = [_]gpu.World{solid(0, 0, 32, 32, rgb(51, 51, 51))};
+    var storage: [4]gpu.Layer = undefined;
+    const layers = litScene(&storage, &scene, .{ .ambient = rgb(0, 0, 0), .point = if (points_offscreen) &points else &.{}, .sprites = &lights }, .{});
+    const stats = try headless.prepare(32, 32, .{ .clear = clear_color, .layers = layers });
+    // 16 lights fit; the bright cookies among them draw 8 quads each.
+    try std.testing.expect(stats.quads >= 16 * 8);
+}
+
+test "cookie lights: off-screen point lights free max_lights slots that the reservation still covers" {
+    try cookieCulling(true, false);
+}
+
+test "cookie lights: off-screen dim sprite lights listed first do not hide the bright ones behind them from the reservation" {
+    try cookieCulling(false, true);
+}
