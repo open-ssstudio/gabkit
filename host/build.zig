@@ -408,6 +408,19 @@ pub fn build(b: *std.Build) void {
     hdr_check.stdio = .inherit;
     hdr_check.setCwd(b.path(".."));
     test_step.dependOn(&hdr_check.step);
+    // The 3D renderer demo (G3-1): `--shot`, `--video`, `--bench`, and `--check` for pixel probes and asserts.
+    const scene3d_demo = addScene3dDemo(b, native);
+    b.installArtifact(scene3d_demo);
+    const scene3d_run = b.addRunArtifact(scene3d_demo);
+    scene3d_run.addPassthruArgs();
+    scene3d_run.stdio = .inherit;
+    scene3d_run.setCwd(b.path("."));
+    b.step("scene3d-demo", "Render the 3D demo: scene3d-demo -- [--shot out.png [--ortho] | --video out.mp4 --seconds S | --bench | --check]").dependOn(&scene3d_run.step);
+    const scene3d_check = b.addRunArtifact(addScene3dDemo(b, debug));
+    scene3d_check.addArg("--check");
+    scene3d_check.stdio = .inherit;
+    scene3d_check.setCwd(b.path("."));
+    test_step.dependOn(&scene3d_check.step);
     const controls_debug = addControlsDemo(b, debug, gallery);
     const controls_check = b.addRunArtifact(controls_debug);
     controls_check.addArg("--check");
@@ -1104,6 +1117,8 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
             .{ .name = "gk_ui_policy", .module = gabkit.module("gk_ui_policy") },
             .{ .name = "gk_store", .module = gabkit.module("gk_store") },
             .{ .name = "gk_auth", .module = gabkit.module("gk_auth") },
+            .{ .name = "gk_mesh", .module = gabkit.module("gk_mesh") },
+            .{ .name = "gk_scene3d", .module = gabkit.module("gk_scene3d") },
         },
     });
     host.addIncludePath(source.path("include"));
@@ -1422,6 +1437,11 @@ fn addTooltipDemo(b: *std.Build, m: Modules, bake: gabkit_ui_build.UiBake) *std.
 /// The soft-mask demo; its art (`tools/mask/*.png`, drawn by `gen-art.py`) is embedded.
 fn addMaskDemo(b: *std.Build, m: Modules) *std.Build.Step.Compile {
     return executable(b, m, "mask-demo", "tools/mask-demo.zig");
+}
+
+/// The 3D renderer demo; its art is generated in code.
+fn addScene3dDemo(b: *std.Build, m: Modules) *std.Build.Step.Compile {
+    return executable(b, m, "scene3d-demo", "tools/scene3d-demo.zig");
 }
 
 /// The editor widgets demo with its baked `.uib` and white texture embedded.

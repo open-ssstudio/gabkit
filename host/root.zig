@@ -35,6 +35,11 @@ pub const ui_reload = @import("src/ui_reload.zig");
 pub const asset_reload = @import("src/asset_reload.zig");
 pub const image = @import("src/gpu/image.zig");
 pub const gpu = @import("src/gpu/drawer.zig");
+/// Built-in cube, sphere and plane meshes as GKMS blobs (placeholders, tests, demos).
+pub const shapes = @import("src/gpu/shapes.zig");
+/// The headless 3D maths (`Camera`, `Mat4`, `Aabb`, ...) and the GKMS mesh format, as `Layer.scene3d` and `Drawer.loadMesh` take them.
+pub const scene3d = @import("gk_scene3d");
+pub const mesh = @import("gk_mesh");
 /// Frame profiler: CPU scopes, counters, GPU time approximation and an overlay; docs/host.md "Frame profiler".
 pub const profiler = @import("src/profiler.zig");
 
@@ -68,6 +73,14 @@ pub const shaders = struct {
     /// 2D lighting (docs/host.md "2D lighting"): the point light's falloff quad and the multiply of the light target onto the world.
     pub const light_point = .{ @embedFile("shaders/light-point.frag.spv"), @embedFile("shaders/light-point.frag.msl") };
     pub const light_apply = .{ @embedFile("shaders/light-apply.frag.spv"), @embedFile("shaders/light-apply.frag.msl") };
+    /// The 3D renderer (docs/3d.md "Renderer"): the metal-rough PBR mesh pass in its three alpha modes and the billboard pass.
+    pub const pbr_vertex = .{ @embedFile("shaders/pbr.vert.spv"), @embedFile("shaders/pbr.vert.msl") };
+    pub const pbr = .{ @embedFile("shaders/pbr.frag.spv"), @embedFile("shaders/pbr.frag.msl") };
+    pub const pbr_mask = .{ @embedFile("shaders/pbr-mask.frag.spv"), @embedFile("shaders/pbr-mask.frag.msl") };
+    pub const pbr_blend = .{ @embedFile("shaders/pbr-blend.frag.spv"), @embedFile("shaders/pbr-blend.frag.msl") };
+    pub const billboard_vertex = .{ @embedFile("shaders/billboard.vert.spv"), @embedFile("shaders/billboard.vert.msl") };
+    pub const billboard = .{ @embedFile("shaders/billboard.frag.spv"), @embedFile("shaders/billboard.frag.msl") };
+    pub const billboard_blend = .{ @embedFile("shaders/billboard-blend.frag.spv"), @embedFile("shaders/billboard-blend.frag.msl") };
     /// The built-in sprite materials: premultiplied, atlas array, straight-alpha, straight-alpha array.
     pub const sprite_material = .{ @embedFile("shaders/sprite-material.frag.spv"), @embedFile("shaders/sprite-material.frag.msl") };
     pub const sprite_material_array = .{ @embedFile("shaders/sprite-material-array.frag.spv"), @embedFile("shaders/sprite-material-array.frag.msl") };
@@ -106,6 +119,7 @@ test {
     _ = ui_reload;
     _ = asset_reload;
     _ = gpu;
+    _ = shapes;
     _ = profiler;
     _ = image;
     _ = @import("src/gpu/batch.zig");
@@ -114,6 +128,8 @@ test {
     _ = @import("tests/drawer.zig");
     _ = @import("tests/post.zig");
     _ = @import("tests/lighting.zig");
+    _ = @import("tests/scene3d_cpu.zig");
+    _ = @import("tests/scene3d.zig");
     _ = @import("src/gpu/post.zig");
     _ = @import("src/gpu/light.zig");
     _ = @import("tests/assets.zig");

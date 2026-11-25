@@ -1,0 +1,34 @@
+// GabKit source SHA-256: 0557b4fdedfeacda244a732fd34e264d746dbe0c421e0708b9f7e7d2c8bf4903
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct Scene
+{
+    float4x4 view_proj;
+    uint4 draw;
+};
+
+struct main0_out
+{
+    float2 v_uv [[user(locn0)]];
+    float4 v_color [[user(locn1)]];
+    float4 gl_Position [[position]];
+};
+
+struct main0_in
+{
+    float3 a_position [[attribute(0)]];
+    float2 a_uv [[attribute(1)]];
+    float4 a_color [[attribute(2)]];
+};
+
+vertex main0_out main0(main0_in in [[stage_in]], constant Scene& _31 [[buffer(0)]])
+{
+    main0_out out = {};
+    out.v_uv = in.a_uv;
+    out.v_color = in.a_color;
+    out.gl_Position = _31.view_proj * float4(in.a_position, 1.0);
+    return out;
+}

@@ -14,6 +14,7 @@ const uiparticles = @import("uiparticles.zig");
 const postfx = @import("post.zig");
 const lighting = @import("light.zig");
 const materials = @import("materials.zig");
+const s3 = @import("scene3d.zig");
 const dev = @import("device.zig");
 const profiler = @import("../profiler.zig");
 
@@ -72,6 +73,21 @@ pub const materials_first_custom = materials.first_custom;
 pub const Blend = batch.Blend;
 pub const Filter = batch.Filter;
 pub const World = batch.World;
+/// 3D scenes (docs/3d.md "Renderer"): `Layer.scene3d`, `Drawer.loadMesh`, billboards and UI 3D views.
+pub const Scene3d = s3.Scene3d;
+pub const MeshId = s3.MeshId;
+pub const Instance3d = s3.Instance;
+pub const Billboard3d = s3.Billboard;
+pub const BillboardMode = s3.BillboardMode;
+pub const Lighting3d = s3.Lighting;
+pub const Sun3d = s3.Sun;
+pub const Ambient3d = s3.Ambient;
+pub const Output3d = s3.Output;
+pub const Clear3d = s3.Clear;
+pub const View3d = s3.View;
+pub const View3dCallback = s3.ViewCallback;
+pub const MeshTextureResolver = s3.TextureResolver;
+pub const Scene3dStats = s3.Stats;
 
 /// One instanced sprite. Position is the sprite's pivot anchor in layer units.
 pub const SpriteInstance = extern struct {
@@ -245,6 +261,9 @@ pub const UiLayer = struct {
     /// geometry cache serves: a layer with any entry is prepared fresh each frame, because its particle runs change
     /// every frame. A game with no live particles this frame passes an empty slice and keeps the cache.
     particles: ?[]const UiParticles = null,
+    /// Whether `commands` holds a `view3d` command (`CommandList.has_view3d`). Null: unknown, and the drawer scans the
+    /// commands itself (every frame a 3D view is registered). Set it from the command list to skip those scans.
+    has_view3d: ?bool = null,
 
     /// Whether `particles` lists anything: null and empty both mean no particle runs this frame.
     pub fn hasParticles(layer: UiLayer) bool {
@@ -320,6 +339,10 @@ pub const Layer = union(enum) {
     /// at tier `.off` it is validated like at every tier but draws nothing. The bracket then needs no post tier: lighting
     /// alone gives it a world target and a composite that runs no effect.
     lights: lighting.Layer,
+    /// A 3D scene (docs/3d.md "Renderer"): earlier layers on this target draw under it, later ones over it. It breaks the
+    /// pass, clears depth, draws with a depth test inside its viewport and resumes the target with no depth test.
+    /// Works on the primary target, inside `post_world`, and after `offscreen`.
+    scene3d: s3.Scene3d,
 };
 
 pub const Frame = struct {
@@ -354,6 +377,12 @@ pub const Frame = struct {
             .ui => |display| if (display.mask_table.len != 0 and display.hasParticles()) return true,
             else => {},
         };
+        return false;
+    }
+
+    /// True when a layer is a `scene3d`.
+    fn hasScene3d(frame: Frame) bool {
+        for (frame.layers) |layer| if (layer == .scene3d) return true;
         return false;
     }
 
@@ -443,6 +472,9 @@ const VertexRange = struct {
 };
 
 const slot_count = 3;
+comptime {
+    std.debug.assert(s3.slots == slot_count);
+}
 // Vulkan: a readback or atlas copy can acquire before SDL's next submit recycles the frame buffers.
 // Metal's fence wait does not recycle, so a GPU-bound ring can hold all slots plus the new buffer;
 // one more acquire doubles its pool (2, 4, 8) and leaves spares for a copy.
@@ -505,6 +537,7 @@ const WarmTracking = struct {
             },
             .post => |p| if (p.grade.lut) |lut| try tracking.addSample(drawer, lut),
             .lights => |l| for (l.sprites) |sprite| try tracking.addSample(drawer, sprite.texture),
+            .scene3d => |scene| for (scene.billboards) |b| try tracking.addSample(drawer, b.texture),
             .offscreen, .main, .external, .post_world => {},
         };
         // The scratch upload, if used, occupies one of the spare entries.
@@ -802,6 +835,8 @@ const RenderPass = struct {
     post: postfx.Pass = .none,
     /// The `post_draws` entry whose parameters a bloom or resolve pass uses.
     post_draw: u32 = 0,
+    /// A scene pass (`Layer.scene3d`, or a UI 3D view): the index into the 3D state's scene list. It has no runs.
+    scene: ?u32 = null,
 
     /// The primary target's passes: they, and only they, can hold the retained UI prefix.
     fn isMain(pass: RenderPass) bool {
@@ -1123,6 +1158,11 @@ pub const Drawer = struct {
     /// The masked particle pipelines exist too (`pipeline.Set.initMaskedParticles`); built on the first frame that needs
     /// them, or by `prepareMasks`.
     mask_particles_ready: bool = false,
+    /// The 3D state: meshes, pipelines (built when a `scene3d` layer first appears), depth targets, the frame's scenes.
+    scene: s3.State = undefined,
+    /// UI 3D views already given a pass this frame.
+    frame_views: [s3.max_views]u16 = @splat(0),
+    frame_view_count: usize = 0,
     warm_target: ?*sdl.SDL_GPUTexture = null,
     warm_atlas: ?*sdl.SDL_GPUTexture = null,
     warm_targets: std.ArrayList(*sdl.SDL_GPUTexture) = .empty,
@@ -1229,6 +1269,12 @@ pub const Drawer = struct {
             .passes = passes,
             .arrays = .{ bitmap, sdf },
             .regions = regions,
+            .scene = blk: {
+                var state = s3.State.init(a, false);
+                state.quad_cap = options.max_quads;
+                state.device = device;
+                break :blk state;
+            },
         };
     }
 
@@ -1276,6 +1322,8 @@ pub const Drawer = struct {
     }
 
     pub fn deinit(drawer: *Drawer) void {
+        drawer.scene.device = if (drawer.headless) null else drawer.device;
+        drawer.scene.deinit();
         if (!drawer.headless) drawer.releaseGpu();
         for (drawer.lazy_blocks.items) |block| {
             for (block) |*entry| drawer.freeLazyJob(entry);
@@ -1340,6 +1388,7 @@ pub const Drawer = struct {
         // A boot frame with a masked UI layer builds the mask pipelines here, off the first real frame.
         if (options.frame) |boot| try drawer.ensureMasks(boot);
         _ = try drawer.pipelinesForFormat(format);
+        if (options.frame) |boot| try drawer.ensureScene3d(boot, format);
         drawer.atlas_slot = null;
         drawer.prefix = null;
         defer drawer.prefix = null;
@@ -2266,6 +2315,8 @@ pub const Drawer = struct {
 
     fn prepare(drawer: *Drawer, layers: []const Layer, main: Target, clear: draw.Color, head: ?UiLayer, head_quads: usize) !void {
         drawer.passes.clearRetainingCapacity();
+        drawer.scene.reset();
+        drawer.frame_view_count = 0;
         drawer.batch.reset(if (drawer.prefix) |prefix| prefix.moving_clips else 0);
         drawer.batch.beginPass(main.width, main.height);
         drawer.sprite_draws.clearRetainingCapacity();
@@ -2339,7 +2390,11 @@ pub const Drawer = struct {
                 try drawer.externalLayer(external);
             },
             .ui => |display| {
+                if (drawer.scene.hasViews()) try drawer.viewPasses(display);
                 try drawer.prepareUi(display, sample, false);
+            },
+            .scene3d => |scene| {
+                try drawer.scenePass(&active, main, &main_started, scene);
             },
             .offscreen => |next| {
                 if (post_open) return error.PostLayerOrder;
@@ -2403,6 +2458,106 @@ pub const Drawer = struct {
                 .end_run = drawer.batch.run_count,
             });
         }
+    }
+
+    /// A `scene3d` layer: the scene gets a pass of its own on the active target, and the active pass resumes after it
+    /// loading what the scene drew. An active pass with no runs yet becomes the scene pass (it keeps its clear).
+    fn scenePass(drawer: *Drawer, active: *RenderPass, main: Target, main_started: *bool, scene: s3.Scene3d) !void {
+        const w = if (active.offscreen) |t| t.width else main.width;
+        const h = if (active.offscreen) |t| t.height else main.height;
+        const index = try drawer.scene.addScene(scene, w, h);
+        const at = drawer.batch.run_count;
+        var pass: RenderPass = undefined;
+        if (active.first_run == at and active.scene == null) {
+            pass = active.*;
+        } else {
+            if (try drawer.finishPass(active.*, main, false)) main_started.* = true;
+            pass = .{ .offscreen = active.offscreen, .post = active.post, .post_draw = active.post_draw, .clear = null, .first_run = at };
+        }
+        switch (scene.clear) {
+            .color_depth => |c| pass.clear = c,
+            else => {},
+        }
+        pass.first_run = at;
+        pass.end_run = at;
+        pass.scene = index;
+        drawer.passes.appendAssumeCapacity(pass);
+        if (pass.isMain()) main_started.* = true;
+        active.* = .{ .offscreen = pass.offscreen, .post = pass.post, .post_draw = pass.post_draw, .clear = null, .first_run = at };
+        drawer.batch.beginPass(w, h);
+    }
+
+    /// Gives every registered 3D view a UI layer names (`draw.Command.view3d`) a pass of its own, rendered ahead of the
+    /// frame's other passes into the view's drawer-owned colour texture. The view's quad is then an ordinary UI quad.
+    fn viewPasses(drawer: *Drawer, display: UiLayer) !void {
+        if (!mayHaveViews(display)) return;
+        for (display.commands) |*cmd| {
+            const v = switch (cmd.*) {
+                .view3d => |*view| view,
+                else => continue,
+            };
+            const registered = drawer.scene.viewFor(v.id) orelse continue;
+            if (drawer.viewThisFrame(v.id)) continue;
+            // A view with no slot, or past the frame's limit, draws nothing; the frame still renders.
+            if (drawer.frame_view_count == s3.max_views) continue;
+            const w = viewPixels(v.dst.w);
+            const h = viewPixels(v.dst.h);
+            const target = try drawer.scene.viewTarget(drawer.device, v.id, w, h) orelse continue;
+            drawer.frame_views[drawer.frame_view_count] = v.id;
+            drawer.frame_view_count += 1;
+            var scene = registered.scene(registered.ctx, w, h);
+            // The view renders into the corner of its (bucket-sized) texture that its pixel size covers.
+            scene.viewport = .{ .x = 0, .y = 0, .width = @floatFromInt(w), .height = @floatFromInt(h) };
+            const index = try drawer.scene.addScene(scene, target.tw, target.th);
+            const at = drawer.batch.run_count;
+            const clear: draw.Color = switch (scene.clear) {
+                .color_depth => |c| c,
+                else => .{ .r = 0, .g = 0, .b = 0, .a = 0 },
+            };
+            drawer.passes.appendAssumeCapacity(.{
+                .offscreen = .{ .device = drawer.device, .texture = target.texture orelse drawer.solid.?.handle, .width = target.tw, .height = target.th },
+                .clear = clear,
+                .first_run = at,
+                .end_run = at,
+                .scene = index,
+            });
+        }
+    }
+
+    fn premultiplied(c: draw.Color) draw.Color {
+        const a: u16 = c.a;
+        return .{ .r = @intCast((c.r * a + 127) / 255), .g = @intCast((c.g * a + 127) / 255), .b = @intCast((c.b * a + 127) / 255), .a = c.a };
+    }
+
+    fn viewPixels(v: f32) u32 {
+        if (!(v >= 1)) return 1;
+        return @intFromFloat(@min(@ceil(v), 4096));
+    }
+
+    fn viewThisFrame(drawer: *const Drawer, id: u16) bool {
+        for (drawer.frame_views[0..drawer.frame_view_count]) |seen| if (seen == id) return true;
+        return false;
+    }
+
+    /// True when a UI layer carries a command for a registered 3D view: its view textures change every frame, so the
+    /// layer cannot be the retained prefix.
+    fn hasViewCommands(drawer: *const Drawer, display: UiLayer) bool {
+        return drawer.scene.hasViews() and mayHaveViews(display);
+    }
+
+    /// Whether a UI layer holds a `view3d` command: its flag when the caller gave one, else a scan.
+    fn mayHaveViews(display: UiLayer) bool {
+        if (display.has_view3d) |known| return known;
+        for (display.commands) |*cmd| if (cmd.* == .view3d) return true;
+        return false;
+    }
+
+    /// True when a UI layer of the frame has a `view3d` command a registered view will draw.
+    fn hasViewLayer(drawer: *const Drawer, frame: Frame) bool {
+        if (!drawer.scene.hasViews()) return false;
+        for (frame.layers) |layer| if (layer == .ui and drawer.hasViewCommands(layer.ui)) return true;
+        for (frame.ui_commands) |*cmd| if (cmd.* == .view3d) return true;
+        return false;
     }
 
     /// Return whether the primary attachment was recorded.
@@ -2587,6 +2742,8 @@ pub const Drawer = struct {
         if (drawer.light.enabled) try set.initLight(drawer.device, postfx.hdr_format);
         if (drawer.masks_ready) try set.initMasked(drawer.device, postfx.hdr_format);
         if (drawer.mask_particles_ready) try set.initMaskedParticles(drawer.device, postfx.hdr_format);
+        // A scene3d layer inside the post_world bracket renders into the RGBA16F world target.
+        if (drawer.scene.ready) try drawer.scene.build(drawer.device, postfx.hdr_format);
         drawer.hdr_pipelines = set;
         drawer.hdr_ready = true;
     }
@@ -2777,7 +2934,7 @@ pub const Drawer = struct {
     fn prepareUiCommand(drawer: *const Drawer, geometry: *batch.Batch, display: UiLayer, cmd: *const draw.Command, i: usize, default: batch.Sample, base: usize, mask_base: u16) !void {
         const sample = spriteSample(if (display.filters.len == 0) null else display.filters[i], default);
         const slot = switch (cmd.*) {
-            inline .quad, .solid, .glyph, .nine_slice => |q| q.paint_slot,
+            inline .quad, .solid, .glyph, .nine_slice, .view3d => |q| q.paint_slot,
             .paint_scissor_push => |clip| clip.slot,
             else => 0,
         };
@@ -2785,7 +2942,7 @@ pub const Drawer = struct {
         geometry.paint_slot = if (slot == 0) 0 else @intCast(base + slot);
         // Refs are one-based into the layer's table; a run holds them one-based into the frame's.
         const refs: draw.MaskRefs = switch (cmd.*) {
-            inline .quad, .solid, .glyph, .nine_slice => |q| q.mask,
+            inline .quad, .solid, .glyph, .nine_slice, .view3d => |q| q.mask,
             else => draw.no_masks,
         };
         geometry.mask = try frameMasks(display, refs, mask_base);
@@ -2804,6 +2961,17 @@ pub const Drawer = struct {
                 .tint = q.tint,
             }, sample, .{}, q.affine),
             .nine_slice => |q| geometry.nineSlice(q, try lookup(display.textures, q.texture), sample),
+            // The view's texture holds premultiplied colour (the scene blends over a transparent clear), so it composites
+            // with the premultiplied blend and a premultiplied tint.
+            .view3d => |*q| if (drawer.viewThisFrame(q.id)) if (drawer.scene.viewTexture(q.id)) |view| {
+                geometry.quad(.{
+                    .texture = .{ .handle = view.texture orelse drawer.solid.?.handle, .width = view.tw, .height = view.th, .owner = drawer.device.handle },
+                    .src = .{ .x = 0, .y = 0, .w = @floatFromInt(view.w), .h = @floatFromInt(view.h) },
+                    .dst = q.dst,
+                    .tint = premultiplied(q.tint),
+                    .blend = .premultiplied_alpha,
+                }, sample, .{}, q.affine);
+            },
             .scissor_push => |clip| try geometry.push(clip),
             .paint_scissor_push => |clip| try geometry.pushPaint(clip.bounds, geometry.paint_slot),
             .scissor_pop => try geometry.pop(),
@@ -3153,8 +3321,8 @@ pub const Drawer = struct {
 
     fn uiQuadCapacity(display: UiLayer) !usize {
         var quads: usize = 0;
-        for (display.commands) |cmd| quads = try std.math.add(usize, quads, switch (cmd) {
-            .quad, .glyph, .solid => 1,
+        for (display.commands) |*cmd| quads = try std.math.add(usize, quads, switch (cmd.*) {
+            .quad, .glyph, .solid, .view3d => 1,
             .nine_slice => 9,
             .scissor_push, .paint_scissor_push, .scissor_pop => 0,
             // Its runs: one per listed batch, added below.
@@ -3196,6 +3364,8 @@ pub const Drawer = struct {
                 }
             },
             .main, .offscreen => passes = try std.math.add(usize, passes, 1),
+            // The scene pass and the pass that resumes the target after it.
+            .scene3d => passes = try std.math.add(usize, passes, 2),
             .post_world => {},
             // The multiply run in the world pass, one quad per light, and the light pass.
             .lights => |l| {
@@ -3219,6 +3389,8 @@ pub const Drawer = struct {
                 post_layers += 1;
             },
         };
+        // A registered 3D view takes one pass per UI view command; the table is small and fixed.
+        if (drawer.scene.hasViews()) passes = try std.math.add(usize, passes, s3.max_views);
         if (passes > drawer.passes.capacity) {
             try drawer.passes.ensureTotalCapacity(drawer.allocator, passes);
             if (!drawer.logged_pass_growth) {
@@ -3412,6 +3584,7 @@ pub const Drawer = struct {
         try drawer.queueFrameText(frame.text);
         if (drawer.device.handle != target.device.handle) return error.WrongDevice;
         try drawer.ensureMasks(frame);
+        try drawer.ensureScene3d(frame, null);
         const ready = Profile.mark(prof, .setup, .prepare, start);
         return drawer.renderTarget(.{ .texture = target.texture, .width = target.width, .height = target.height }, frame, prof, drawer.pipelines, ready);
     }
@@ -3429,6 +3602,7 @@ pub const Drawer = struct {
         try drawer.queueFrameText(frame.text);
         try drawer.ensureMasks(frame);
         const pipelines = try drawer.pipelinesForFormat(try drawer.windowFormat(window));
+        try drawer.ensureScene3d(frame, drawer.swapchain_format);
         const pixels = try drawer.drawableSize(window);
         const ready = Profile.mark(prof, .setup, .prepare, start);
         return drawer.renderTarget(.{ .window = window, .width = pixels.width, .height = pixels.height, .format = try drawer.windowFormat(window) }, frame, prof, pipelines, ready);
@@ -3686,6 +3860,64 @@ pub const Drawer = struct {
         drawer.masks_ready = true;
     }
 
+    /// Builds the 3D pipelines when the frame has a `scene3d` layer (or a registered view exists) and they are not built
+    /// yet: for the RGBA8 targets, the HDR world's RGBA16F once that is built (`buildHdr` covers the other order) and, when given, the
+    /// swapchain format. Frame boundary only.
+    fn ensureScene3d(drawer: *Drawer, frame: Frame, swapchain: ?sdl.SDL_GPUTextureFormat) !void {
+        if (drawer.headless) return;
+        if (!drawer.scene.ready and !frame.hasScene3d() and !drawer.hasViewLayer(frame)) return;
+        const format = swapchain orelse sdl.SDL_GPU_TEXTUREFORMAT_INVALID;
+        const wants_swapchain = format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID and format != dev.rgba;
+        if (drawer.scene.ready and (!wants_swapchain or drawer.scene.hasPipelines(format))) return;
+        try drawer.buildScene3d(if (wants_swapchain) format else null);
+    }
+
+    fn buildScene3d(drawer: *Drawer, swapchain: ?sdl.SDL_GPUTextureFormat) !void {
+        const boundary = dev.Boundary.enter();
+        defer boundary.leave();
+        try drawer.scene.build(drawer.device, dev.rgba);
+        if (swapchain) |format| try drawer.scene.build(drawer.device, format);
+        if (drawer.hdr_ready) try drawer.scene.build(drawer.device, postfx.hdr_format);
+    }
+
+    /// Builds the 3D pipelines now (the metal-rough PBR set and the billboard pair, for the RGBA8 targets and the
+    /// swapchain format once known), so a loading screen pays for them instead of the first frame with a `scene3d`
+    /// layer. Frame boundary only: inside the compose window it fails with `error.Scene3dPreparedWhileComposing`.
+    /// Idempotent; a no-op on a headless drawer.
+    pub fn prepare3d(drawer: *Drawer) !void {
+        if (dev.Guard.composing()) return error.Scene3dPreparedWhileComposing;
+        if (drawer.headless) return;
+        try drawer.buildScene3d(if (drawer.swapchain_format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID) drawer.swapchain_format else null);
+    }
+
+    /// Parses a GKMS mesh (docs/formats/mesh.md) and uploads its buffers. Frame boundary only
+    /// (`error.MeshLoadedWhileComposing`): no allocation or GPU work happens per frame afterwards. `resolver` maps a
+    /// material's image path to a texture the game loaded; no resolver, an unknown path or a failed texture falls back to
+    /// the slot's default (white, no normal map).
+    pub fn loadMesh(drawer: *Drawer, bytes: []const u8, resolver: ?s3.TextureResolver) !MeshId {
+        if (dev.Guard.composing()) return error.MeshLoadedWhileComposing;
+        if (drawer.headless) return drawer.scene.loadMesh(drawer.device, bytes, resolver);
+        const boundary = dev.Boundary.enter();
+        defer boundary.leave();
+        return drawer.scene.loadMesh(drawer.device, bytes, resolver);
+    }
+
+    /// Releases a mesh's GPU buffers; frames already submitted finish with them. The id is dead afterwards.
+    pub fn unloadMesh(drawer: *Drawer, id: MeshId) void {
+        drawer.scene.unloadMesh(id);
+    }
+
+    /// Registers (or with null removes) the scene that UI 3D view `id` (`draw.Command.view3d`, the node property
+    /// `view3d`) shows. The callback runs once per frame while the frame is prepared. At most `s3.max_views` registered.
+    pub fn setView3d(drawer: *Drawer, id: u16, view: ?View3d) !void {
+        try drawer.scene.setView(id, view);
+    }
+
+    /// 3D work of the last prepared frame: instances seen and culled, draws, billboards.
+    pub fn scene3dStats(drawer: *const Drawer) Scene3dStats {
+        return drawer.scene.stats;
+    }
+
     fn pipelinesForFormat(drawer: *Drawer, format: sdl.SDL_GPUTextureFormat) !pipeline.Set {
         if (format == dev.rgba or format == sdl.SDL_GPU_TEXTUREFORMAT_INVALID) return drawer.pipelines;
         if (format != drawer.swapchain_format) {
@@ -3694,6 +3926,7 @@ pub const Drawer = struct {
             if (drawer.post.enabled or drawer.light.enabled) try next.initPost(drawer.device, format, drawer.post.enabled);
             if (drawer.masks_ready) try next.initMasked(drawer.device, format);
             if (drawer.mask_particles_ready) try next.initMaskedParticles(drawer.device, format);
+            if (drawer.scene.ready) try drawer.scene.build(drawer.device, format);
             drawer.swapchain_pipelines.deinit(drawer.device);
             drawer.swapchain_pipelines = next;
             drawer.swapchain_format = format;
@@ -3735,7 +3968,7 @@ pub const Drawer = struct {
     fn prepareFrame(drawer: *Drawer, target: Target, frame: Frame) !void {
         var legacy: [3]Layer = undefined;
         const layers = try frame.orderedLayers(&legacy);
-        const head = if (layers[0] == .ui and layers[0].ui.revision != null and !layers[0].ui.hasParticles()) layers[0].ui else null;
+        const head = if (layers[0] == .ui and layers[0].ui.revision != null and !layers[0].ui.hasParticles() and !drawer.hasViewCommands(layers[0].ui)) layers[0].ui else null;
         const suffix = if (head != null) layers[1..] else layers;
         try drawer.ensureAtlasTextures();
         if (drawer.prefix) |prefix| {
@@ -3779,6 +4012,34 @@ pub const Drawer = struct {
         }
 
         return vertex_bytes;
+    }
+
+    /// Binds each scene pass's depth texture (created or resized now, never while the command buffer records) and stages
+    /// the frame's instance records and billboard vertices.
+    fn stageScenes(drawer: *Drawer, output: Target, slot: *const Slot) !void {
+        if (drawer.scene.scenes.items.len == 0) return;
+        for (drawer.passes.items) |pass| {
+            const index = pass.scene orelse continue;
+            const target = drawer.passTarget(pass, output);
+            try drawer.scene.bindDepth(drawer.device, index, target.physW(), target.physH());
+        }
+        try drawer.scene.stage(drawer.device, drawer.slotIndex(slot));
+    }
+
+    fn slotIndex(drawer: *const Drawer, slot: *const Slot) usize {
+        return @divExact(@intFromPtr(slot) - @intFromPtr(&drawer.slots[0]), @sizeOf(Slot));
+    }
+
+    /// The target a pass draws into (`output` is the primary target as acquired).
+    fn passTarget(drawer: *const Drawer, pass: RenderPass, output: Target) Target {
+        return if (pass.offscreen) |t|
+            .{ .texture = t.texture, .width = t.width, .height = t.height }
+        else if (pass.post == .world)
+            drawer.worldTarget()
+        else if (pass.post == .light)
+            drawer.lightTarget()
+        else
+            output;
     }
 
     /// Stage this frame's sprite layers back to back unless the slot already holds exactly them.
@@ -3869,7 +4130,7 @@ pub const Drawer = struct {
     /// The draw calls `encodeFrame` issues for the prepared runs, without encoding them. An external layer reports
     /// its own count when it draws, so it counts none here.
     fn countDraws(drawer: *const Drawer, visible_prefix: usize) usize {
-        var draws: usize = 0;
+        var draws: usize = drawer.scene.stats.draws;
         for (drawer.passes.items) |pass| {
             // A bloom or resolve pass is one draw and has no runs.
             if (pass.post.isChain()) {
@@ -3995,6 +4256,19 @@ pub const Drawer = struct {
             digest.add(0x6c696768);
             digest.value(.{ lit.ambient, lit.point, lit.sprites, lit.dropped, resolved.scale, resolved.max_lights }, 1024);
         }
+        // 3D adds to the digest only when the frame has a scene, so every 2D frame keeps its golden.
+        if (drawer.scene.scenes.items.len != 0) {
+            digest.add(0x33645f73);
+            digest.add(drawer.scene.scenes.items.len);
+            for (drawer.scene.scenes.items) |scene| {
+                digest.value(scene.view_proj, 1024);
+                digest.value(scene.viewport, 64);
+                digest.add(scene.draws_end - scene.draws_begin);
+            }
+            for (drawer.scene.draws.items) |d| digest.value(.{ @backingInt(d.kind), d.mesh, d.prim, d.variant, d.first, d.count }, 1);
+            digest.add(drawer.scene.records.items.len);
+            for (drawer.scene.records.items) |r| digest.value(r.v, 1024);
+        }
         return digest.final();
     }
 
@@ -4034,6 +4308,7 @@ pub const Drawer = struct {
         const staged = Profile.mark(profile, .staging, .acquire, prepared);
         // The post targets are made or resized here too, never while the command buffer records.
         try drawer.ensurePost(target.width, target.height);
+        try drawer.stageScenes(target, slot);
         // External owners create their GPU resources now: no texture is created while the command buffer records.
         try drawer.reserveExternal();
         const cmd = device.command() catch |err| {
@@ -4177,8 +4452,10 @@ pub const Drawer = struct {
 
     fn encodeFrame(drawer: *Drawer, cmd: *sdl.SDL_GPUCommandBuffer, slot: *Slot, output: Target, pipelines: pipeline.Set, visible_prefix: usize, ranges: []const VertexRange, paint_bytes: usize, instance_bytes: usize, particle_bytes: usize, uploads: ?StagedAtlas) usize {
         if (uploads) |staged| drawer.encodeUploads(cmd, staged);
-        if (ranges.len != 0 or paint_bytes != 0 or instance_bytes != 0 or particle_bytes != 0) {
+        const scene_bytes = drawer.scene.staged.any();
+        if (ranges.len != 0 or paint_bytes != 0 or instance_bytes != 0 or particle_bytes != 0 or scene_bytes) {
             const copy = sdl.SDL_BeginGPUCopyPass(cmd);
+            if (scene_bytes) drawer.scene.upload(copy, drawer.slotIndex(slot));
             if (paint_bytes != 0) sdl.SDL_UploadToGPUBuffer(copy, &.{ .transfer_buffer = slot.paint.staging }, &.{
                 .buffer = slot.paint.buffer,
                 .size = @intCast(paint_bytes),
@@ -4211,20 +4488,28 @@ pub const Drawer = struct {
                 continue;
             }
             const offscreen = pass.offscreen;
-            const pass_target: Target = if (offscreen) |t|
-                .{ .texture = t.texture, .width = t.width, .height = t.height }
-            else if (pass.post == .world)
-                drawer.worldTarget()
-            else if (pass.post == .light)
-                drawer.lightTarget()
-            else
-                output;
-            // The offscreen targets are RGBA8 whatever the swapchain's format is; the world and light targets are RGBA8 or,
+            const pass_target = drawer.passTarget(pass, output);
+            // The offscreen and light targets are RGBA8 whatever the swapchain's format is; the world target is RGBA8 or,
             // for an HDR world, RGBA16F.
+            const rgba_pass = offscreen != null or pass.post == .world or pass.post == .light;
+            if (pass.scene) |index| {
+                if (index < drawer.scene.scenes.items.len) {
+                    const format: sdl.SDL_GPUTextureFormat = if (pass.post == .world) pass_target.format else if (rgba_pass or pass_target.window == null) dev.rgba else drawer.swapchain_format;
+                    const resolver: s3.Resolver = .{ .ctx = drawer, .resolve = resolveTexture };
+                    draws += drawer.scene.encode(cmd, drawer.slotIndex(slot), pass_target.texture.?, pass_target.physW(), pass_target.physH(), format, pass.clear, index, drawer.index, drawer.solid.?.handle, resolver);
+                }
+                continue;
+            }
+            // The offscreen targets are RGBA8; the world and light targets are RGBA8 or, for an HDR world, RGBA16F.
             const pass_pipelines = if (offscreen != null) drawer.pipelines else if (pass.post == .world or pass.post == .light) drawer.worldPipelines() else pipelines;
             draws += drawer.encode(cmd, slot, pass_target, pass.clear, drawer.batch.runs[pass.first_run..pass.end_run], pass_pipelines, if (pass.first_run == 0 and pass.isMain()) visible_prefix else 0);
         }
         return draws;
+    }
+
+    fn resolveTexture(ctx: *anyopaque, handle: *sdl.SDL_GPUTexture) *sdl.SDL_GPUTexture {
+        const drawer: *const Drawer = @ptrCast(@alignCast(ctx));
+        return drawer.resolve(handle);
     }
 
     fn visibleClip(drawer: *const Drawer, run: batch.Run) ?batch.Clip {
@@ -4629,6 +4914,7 @@ pub const HeadlessDrawer = struct {
         const fake: Device = .{ .handle = @ptrFromInt(0x1000), .metal = false, .max_array_layers = 2048, .max_compute_threads = 0 };
         var drawer = try Drawer.initCpu(a, fake, options);
         drawer.headless = true;
+        drawer.scene.headless = true;
         drawer.solid = drawer.headlessTexture(1, 1);
         drawer.solid_array = drawer.headlessTexture(1, 1);
         return .{ .inner = drawer };
@@ -4663,6 +4949,30 @@ pub const HeadlessDrawer = struct {
 
     pub fn setLightConfig(h: *HeadlessDrawer, config: LightConfig) !void {
         try h.inner.setLightConfig(config);
+    }
+
+    /// `Drawer.loadMesh` without the buffers: the CPU draw-list code runs on the mesh's bounds and materials.
+    pub fn loadMesh(h: *HeadlessDrawer, bytes: []const u8, resolver: ?s3.TextureResolver) !MeshId {
+        return h.inner.loadMesh(bytes, resolver);
+    }
+
+    pub fn unloadMesh(h: *HeadlessDrawer, id: MeshId) void {
+        h.inner.unloadMesh(id);
+    }
+
+    pub fn setView3d(h: *HeadlessDrawer, id: u16, view: ?View3d) !void {
+        try h.inner.setView3d(id, view);
+    }
+
+    /// `Drawer.scene3dStats` of the last `prepare`.
+    pub fn scene3dStats(h: *const HeadlessDrawer) Scene3dStats {
+        return h.inner.scene3dStats();
+    }
+
+    /// The last prepared frame's 3D draw list: scenes, draws and instance records.
+    pub fn scene3dCounts(h: *const HeadlessDrawer) struct { scenes: usize, draws: usize, records: usize, billboard_vertices: usize } {
+        const state = &h.inner.scene;
+        return .{ .scenes = state.scenes.items.len, .draws = state.draws.items.len, .records = state.records.items.len, .billboard_vertices = state.vertices.items.len };
     }
 
     /// A placeholder texture of this size; each call returns a distinct handle.

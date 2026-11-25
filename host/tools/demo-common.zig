@@ -78,6 +78,7 @@ pub const Hud = struct {
             .commands = frame.list.commands,
             .paint_table = frame.list.paint_table,
             .mask_table = frame.list.mask_table,
+            .has_view3d = frame.list.has_view3d,
             .canvas_scale = frame.canvas_scale,
             .revision = h.revision,
             .patched = frame.patched,

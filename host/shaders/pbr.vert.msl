@@ -1,0 +1,61 @@
+// GabKit source SHA-256: 48eb3b6c56511033b60853114089b2c44d77bdaff344c22ea791b1b3c343ed6c
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct Scene
+{
+    float4x4 view_proj;
+    uint4 draw;
+};
+
+struct Instances
+{
+    float inst[1];
+};
+
+struct main0_out
+{
+    float3 v_world [[user(locn0)]];
+    float3 v_normal [[user(locn1)]];
+    float4 v_tangent [[user(locn2)]];
+    float2 v_uv [[user(locn3)]];
+    float4 v_color [[user(locn4)]];
+    float2 v_override [[user(locn5)]];
+    float3 v_emissive [[user(locn6)]];
+    float4 gl_Position [[position]];
+};
+
+struct main0_in
+{
+    float3 a_position [[attribute(0)]];
+    float4 a_normal [[attribute(1)]];
+    float4 a_tangent [[attribute(2)]];
+    float2 a_uv [[attribute(3)]];
+    float4 a_color [[attribute(4)]];
+};
+
+vertex main0_out main0(main0_in in [[stage_in]], constant Scene& _15 [[buffer(0)]], const device Instances& _35 [[buffer(1)]], uint gl_InstanceIndex [[instance_id]])
+{
+    main0_out out = {};
+    uint at = (_15.draw.x + uint(int(gl_InstanceIndex))) * 24u;
+    float3 c0 = float3(_35.inst[at], _35.inst[at + 1u], _35.inst[at + 2u]);
+    float3 c1 = float3(_35.inst[at + 3u], _35.inst[at + 4u], _35.inst[at + 5u]);
+    float3 c2 = float3(_35.inst[at + 6u], _35.inst[at + 7u], _35.inst[at + 8u]);
+    float3 t = float3(_35.inst[at + 9u], _35.inst[at + 10u], _35.inst[at + 11u]);
+    float4 tint = float4(_35.inst[at + 12u], _35.inst[at + 13u], _35.inst[at + 14u], _35.inst[at + 15u]);
+    float3 world = (float3x3(float3(c0), float3(c1), float3(c2)) * in.a_position) + t;
+    float3 n0 = cross(c1, c2);
+    float flip = (dot(c0, n0) < 0.0) ? (-1.0) : 1.0;
+    float3x3 normal_matrix = float3x3(float3(n0), float3(cross(c2, c0)), float3(cross(c0, c1))) * flip;
+    out.v_world = world;
+    out.v_normal = normal_matrix * in.a_normal.xyz;
+    out.v_tangent = float4(float3x3(float3(c0), float3(c1), float3(c2)) * in.a_tangent.xyz, in.a_tangent.w);
+    out.v_uv = in.a_uv;
+    out.v_color = in.a_color * tint;
+    out.v_override = float2(_35.inst[at + 16u], _35.inst[at + 17u]);
+    out.v_emissive = float3(_35.inst[at + 18u], _35.inst[at + 19u], _35.inst[at + 20u]);
+    out.gl_Position = _15.view_proj * float4(world, 1.0);
+    return out;
+}

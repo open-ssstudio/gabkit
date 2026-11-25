@@ -1,0 +1,532 @@
+//! The 3D renderer on the GPU (lavapipe in CI): depth ordering, reversed-Z, the viewport rect, a scene inside
+//! `post_world` and inside an offscreen target, a UI 3D view clipped by a scissor, a missing texture, and the 2D
+//! no-cost guarantee (docs/3d.md "Renderer").
+const std = @import("std");
+const host = @import("../root.zig");
+const gpu = host.gpu;
+const ui = host.ui;
+const sdl = host.sdl;
+const g3 = host.scene3d;
+const Vec3 = g3.Vec3;
+const Mat4 = g3.Mat4;
+const Color = ui.draw.Color;
+
+const testing = std.testing;
+const size = 128;
+
+fn gpuDevice() !gpu.Device {
+    sdl.SDL_SetMainReady();
+    try testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen", sdl.SDL_HINT_OVERRIDE));
+    try testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
+    return gpu.Device.init() catch {
+        sdl.SDL_Quit();
+        return error.SkipZigTest;
+    };
+}
+
+const grey: Color = .{ .r = 60, .g = 60, .b = 60, .a = 255 };
+const blue: Color = .{ .r = 0, .g = 0, .b = 255, .a = 255 };
+
+const Rig = struct {
+    device: gpu.Device,
+    drawer: gpu.Drawer,
+    target: gpu.Offscreen,
+    cube: gpu.MeshId,
+    pixels: [size * size * 4]u8 = undefined,
+
+    fn init(a: std.mem.Allocator) !*Rig {
+        var device = try gpuDevice();
+        errdefer sdl.SDL_Quit();
+        errdefer device.deinit();
+        const r = try a.create(Rig);
+        errdefer a.destroy(r);
+        r.device = device;
+        r.drawer = try gpu.Drawer.init(a, device, .{ .max_quads = 64 });
+        errdefer r.drawer.deinit();
+        r.target = try gpu.Offscreen.init(device, size, size);
+        errdefer r.target.deinit();
+        const bytes = try host.shapes.cube(a, 1, .{ .metallic = 0, .roughness = 1 }, &.{});
+        defer a.free(bytes);
+        r.cube = try r.drawer.loadMesh(bytes, null);
+        return r;
+    }
+
+    fn deinit(r: *Rig, a: std.mem.Allocator) void {
+        r.target.deinit();
+        r.drawer.deinit();
+        r.device.deinit();
+        sdl.SDL_Quit();
+        a.destroy(r);
+    }
+
+    fn render(r: *Rig, frame: gpu.Frame) !void {
+        _ = try r.drawer.render(r.target, frame);
+        try r.target.readRgba(&r.pixels);
+    }
+
+    /// As a game's render callback runs it, inside the compose window.
+    fn renderComposed(r: *Rig, frame: gpu.Frame) !void {
+        {
+            gpu.Guard.compose_open = true;
+            defer gpu.Guard.compose_open = false;
+            _ = try r.drawer.render(r.target, frame);
+        }
+        try r.target.readRgba(&r.pixels);
+    }
+
+    fn px(r: *const Rig, x: usize, y: usize) [3]u8 {
+        return r.pixels[(y * size + x) * 4 ..][0..3].*;
+    }
+};
+
+fn camera() g3.Camera {
+    var cam = g3.Camera.perspective(0.9, 1.0, 0.1, 100, .metal);
+    cam.lookAt(Vec3.init(0, 0, 6), Vec3.zero, Vec3.unit_y);
+    return cam;
+}
+
+fn flat() gpu.Lighting3d {
+    return .{ .sun = null, .ambient = .{ .flat = .{ 1, 1, 1 } } };
+}
+
+fn cubeAt(rig: *const Rig, x: f32, y: f32, z: f32, scale: f32, tint: [4]f32) gpu.Instance3d {
+    return .{
+        .mesh = rig.cube,
+        .world = Mat4.fromTrs(.{ .translation = Vec3.init(x, y, z), .scale = Vec3.splat(scale) }),
+        .tint = tint,
+    };
+}
+
+fn red(c: [3]u8) bool {
+    return c[0] > 200 and c[1] < 80 and c[2] < 80;
+}
+
+fn green(c: [3]u8) bool {
+    return c[1] > 190 and c[0] < 80 and c[2] < 80;
+}
+
+fn isBlue(c: [3]u8) bool {
+    return c[2] > 200 and c[0] < 80 and c[1] < 80;
+}
+
+fn isGrey(c: [3]u8) bool {
+    return c[0] == grey.r and c[1] == grey.g and c[2] == grey.b;
+}
+
+test "depth orders opaque instances whatever the submission order, and reversed-Z keeps far geometry" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const near = cubeAt(rig, 0, 0, 1, 2, .{ 1, 0, 0, 1 });
+    const far = cubeAt(rig, 0.4, 0, -6, 6, .{ 0, 1, 0, 1 });
+    for ([2][2]gpu.Instance3d{ .{ near, far }, .{ far, near } }) |list| {
+        const layers = [_]gpu.Layer{.{ .scene3d = .{ .camera = camera(), .clear = .{ .color_depth = grey }, .lighting = flat(), .instances = &list } }};
+        try rig.render(.{ .layers = &layers });
+        try testing.expect(red(rig.px(64, 64)));
+        // Right of the near cube only the far one shows.
+        try testing.expect(green(rig.px(100, 64)));
+        try testing.expect(isGrey(rig.px(2, 2)));
+    }
+    // 90 m away of a 100 m far plane (depth about 0.01 in reversed-Z): still drawn.
+    const distant = [_]gpu.Instance3d{cubeAt(rig, 0, 0, -84, 40, .{ 1, 0, 0, 1 })};
+    const layers = [_]gpu.Layer{.{ .scene3d = .{ .camera = camera(), .clear = .{ .color_depth = grey }, .lighting = flat(), .instances = &distant } }};
+    try rig.render(.{ .layers = &layers });
+    try testing.expect(red(rig.px(64, 64)));
+}
+
+test "the viewport rect confines the scene; 2D layers draw under and over it" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const list = [_]gpu.Instance3d{cubeAt(rig, 0, 0, 0, 8, .{ 1, 0, 0, 1 })};
+    const under = [_]gpu.World{.{ .solid = .{ .dst = .{ .x = 0, .y = 0, .w = size, .h = size }, .tint = .{ .r = 0, .g = 200, .b = 0, .a = 255 } } }};
+    const over = [_]gpu.World{.{ .solid = .{ .dst = .{ .x = 36, .y = 36, .w = 16, .h = 16 }, .tint = blue } }};
+    const layers = [_]gpu.Layer{
+        .{ .world = &under },
+        .{ .scene3d = .{
+            .camera = camera(),
+            .viewport = .{ .x = 32, .y = 32, .width = 64, .height = 64 },
+            .clear = .depth,
+            .lighting = flat(),
+            .instances = &list,
+        } },
+        .{ .world = &over },
+    };
+    try rig.render(.{ .layers = &layers, .clear = grey });
+    try testing.expect(green(rig.px(10, 10)));
+    try testing.expect(green(rig.px(120, 64)));
+    try testing.expect(green(rig.px(64, 100)));
+    try testing.expect(red(rig.px(80, 80)));
+    try testing.expect(isBlue(rig.px(44, 44)));
+}
+
+test "a scene inside post_world draws into the world target and survives the composite" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    try rig.drawer.enablePost(.{ .quality = .high });
+    const list = [_]gpu.Instance3d{cubeAt(rig, 0, 0, 0, 2, .{ 1, 0, 0, 1 })};
+    const layers = [_]gpu.Layer{
+        .post_world,
+        .{ .scene3d = .{ .camera = camera(), .clear = .{ .color_depth = blue }, .lighting = flat(), .instances = &list } },
+        .{ .post = .{} },
+    };
+    try rig.renderComposed(.{ .layers = &layers, .clear = grey });
+    const centre = rig.px(64, 64);
+    try testing.expect(centre[0] > 160 and centre[1] < 80 and centre[2] < 80);
+    const corner = rig.px(3, 3);
+    try testing.expect(corner[2] > 160 and corner[0] < 80);
+}
+
+test "a scene in an HDR world draws with RGBA16F pipelines built up front and creates none on a warm frame" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    // The scene pipelines exist before HDR is asked for (RGBA8), then the HDR set is built beside the sprite one.
+    try rig.drawer.prepare3d();
+    try testing.expect(!rig.drawer.scene.hasPipelines(sdl.SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT));
+    try rig.drawer.enablePost(.{ .quality = .medium, .hdr = true });
+    // The GPU may refuse RGBA16F; the test then checks the same for the RGBA8 world.
+    const hdr = rig.drawer.postWorldFormat() == sdl.SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
+    try testing.expect(rig.drawer.scene.hasPipelines(rig.drawer.postWorldFormat()));
+    const list = [_]gpu.Instance3d{cubeAt(rig, 0, 0, 0, 2, .{ 1, 0, 0, 1 })};
+    const layers = [_]gpu.Layer{
+        .post_world,
+        .{ .scene3d = .{ .camera = camera(), .clear = .{ .color_depth = blue }, .lighting = flat(), .instances = &list } },
+        .{ .post = .{ .tonemap = .none } },
+    };
+    const counters = gpu.gpu_counters;
+    try rig.renderComposed(.{ .layers = &layers, .clear = grey });
+    try testing.expect(rig.drawer.hdrActive() == hdr);
+    const before = counters.*;
+    for (0..4) |_| try rig.renderComposed(.{ .layers = &layers, .clear = grey });
+    try testing.expectEqual(@as(u64, 0), counters.violations - before.violations);
+    try testing.expectEqual(before.textures_created, counters.textures_created);
+    const centre = rig.px(64, 64);
+    try testing.expect(centre[0] > 160 and centre[1] < 80 and centre[2] < 80);
+    try testing.expect(isBlue(rig.px(3, 3)));
+}
+
+// A scene3d layer first used under HDR builds its pipelines in the other order: at the frame boundary, HDR set included.
+test "a scene3d layer first used under HDR builds the RGBA16F pipelines at the frame boundary" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    try rig.drawer.enablePost(.{ .quality = .medium, .hdr = true });
+    const list = [_]gpu.Instance3d{cubeAt(rig, 0, 0, 0, 2, .{ 1, 0, 0, 1 })};
+    const layers = [_]gpu.Layer{
+        .post_world,
+        .{ .scene3d = .{ .camera = camera(), .clear = .{ .color_depth = blue }, .lighting = flat(), .instances = &list } },
+        .{ .post = .{ .tonemap = .none } },
+    };
+    try rig.renderComposed(.{ .layers = &layers, .clear = grey });
+    try testing.expect(rig.drawer.scene.hasPipelines(rig.drawer.postWorldFormat()));
+    try testing.expect(rig.px(64, 64)[0] > 160);
+}
+
+test "a scene after an offscreen layer renders into that target, not the main one" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    var other = try gpu.Offscreen.init(rig.device, size, size);
+    defer other.deinit();
+    const list = [_]gpu.Instance3d{cubeAt(rig, 0, 0, 0, 2, .{ 1, 0, 0, 1 })};
+    const layers = [_]gpu.Layer{
+        .{ .offscreen = .{ .target = other, .clear = .{ .r = 0, .g = 0, .b = 0, .a = 255 } } },
+        .{ .scene3d = .{ .camera = camera(), .clear = .depth, .lighting = flat(), .instances = &list } },
+        .main,
+    };
+    try rig.render(.{ .layers = &layers, .clear = grey });
+    try testing.expect(isGrey(rig.px(64, 64)));
+    var read: [size * size * 4]u8 = undefined;
+    try other.readRgba(&read);
+    try testing.expect(red(read[(64 * size + 64) * 4 ..][0..3].*));
+    try testing.expectEqual([3]u8{ 0, 0, 0 }, read[(2 * size + 2) * 4 ..][0..3].*);
+}
+
+test "a UI 3D view draws its scene as a quad that the scissor clips" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const list = [_]gpu.Instance3d{cubeAt(rig, 0, 0, 0, 2, .{ 1, 0, 0, 1 })};
+    const Ctx = struct {
+        list: []const gpu.Instance3d,
+        fn scene(ctx: ?*anyopaque, w: u32, h: u32) gpu.Scene3d {
+            _ = w;
+            _ = h;
+            const self: *const @This() = @ptrCast(@alignCast(ctx.?));
+            return .{ .camera = camera(), .clear = .{ .color_depth = blue }, .lighting = flat(), .instances = self.list };
+        }
+    };
+    var ctx: Ctx = .{ .list = &list };
+    try rig.drawer.setView3d(1, .{ .ctx = &ctx, .scene = Ctx.scene });
+    const commands = [_]ui.draw.Command{
+        .{ .scissor_push = .{ .x = 0, .y = 0, .w = 64, .h = size } },
+        .{ .view3d = .{ .id = 1, .dst = .{ .x = 0, .y = 0, .w = size, .h = size } } },
+        .scissor_pop,
+    };
+    const layers = [_]gpu.Layer{.{ .ui = .{ .commands = &commands } }};
+    try rig.render(.{ .layers = &layers, .clear = grey });
+    try testing.expect(isBlue(rig.px(8, 8)));
+    try testing.expect(red(rig.px(50, 64)));
+    try testing.expect(isGrey(rig.px(80, 64)));
+    try testing.expect(isGrey(rig.px(120, 8)));
+    // An unregistered view draws nothing.
+    try rig.drawer.setView3d(1, null);
+    try rig.render(.{ .layers = &layers, .clear = grey });
+    try testing.expect(isGrey(rig.px(8, 8)));
+}
+
+test "a mesh whose texture cannot be found draws with the default texture" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const bytes = try host.shapes.cube(a, 1, .{ .metallic = 0, .roughness = 1, .textures = .{
+        .{ .image = 0, .srgb = true },
+        .{},
+        .{ .image = 1 },
+        .{},
+        .{},
+    } }, &.{ .{ .uri = "missing.png" }, .{ .uri = "also-missing.png" } });
+    defer a.free(bytes);
+    const Resolver = struct {
+        fn none(_: ?*anyopaque, _: []const u8) ?gpu.Texture {
+            return null;
+        }
+    };
+    const with_resolver = try rig.drawer.loadMesh(bytes, .{ .resolve = Resolver.none });
+    const without = try rig.drawer.loadMesh(bytes, null);
+    for ([2]gpu.MeshId{ with_resolver, without }) |mesh| {
+        const list = [_]gpu.Instance3d{.{ .mesh = mesh, .world = Mat4.scaling(Vec3.splat(2)), .tint = .{ 1, 0, 0, 1 } }};
+        const layers = [_]gpu.Layer{.{ .scene3d = .{ .camera = camera(), .clear = .{ .color_depth = grey }, .lighting = flat(), .instances = &list } }};
+        try rig.render(.{ .layers = &layers });
+        try testing.expect(red(rig.px(64, 64)));
+    }
+    // Garbage is an error, not a crash.
+    try testing.expectError(error.Truncated, rig.drawer.loadMesh("not a mesh", null));
+}
+
+test "a frame without a scene3d layer builds no 3D pipeline and no depth target" {
+    const a = testing.allocator;
+    var device = try gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var drawer = try gpu.Drawer.init(a, device, .{ .max_quads = 16 });
+    defer drawer.deinit();
+    var target = try gpu.Offscreen.init(device, size, size);
+    defer target.deinit();
+    const world = [_]gpu.World{.{ .solid = .{ .dst = .{ .x = 0, .y = 0, .w = 64, .h = 64 }, .tint = blue } }};
+    const layers = [_]gpu.Layer{.{ .world = &world }};
+    for (0..3) |_| _ = try drawer.render(target, .{ .layers = &layers, .clear = grey });
+    try drawer.wait();
+    try testing.expect(!drawer.scene.ready);
+    for (drawer.scene.depth) |d| try testing.expect(d.texture == null);
+    try testing.expectEqual(@as(u32, 0), drawer.scene3dStats().draws);
+}
+
+test "a warm 3D frame is steady-state allocation free on the GPU path" {
+    var device = try gpuDevice();
+    defer sdl.SDL_Quit();
+    defer device.deinit();
+    var counter = std.testing.FailingAllocator.init(testing.allocator, .{});
+    var drawer = try gpu.Drawer.init(counter.allocator(), device, .{ .max_quads = 16 });
+    defer drawer.deinit();
+    var target = try gpu.Offscreen.init(device, size, size);
+    defer target.deinit();
+    const bytes = try host.shapes.cube(testing.allocator, 1, .{}, &.{});
+    defer testing.allocator.free(bytes);
+    const cube = try drawer.loadMesh(bytes, null);
+    var list: [300]gpu.Instance3d = undefined;
+    for (&list, 0..) |*inst, i| inst.* = .{ .mesh = cube, .world = Mat4.translation(Vec3.init(@as(f32, @floatFromInt(i % 20)) - 10, 0, -@as(f32, @floatFromInt(i / 20)))) };
+    const layers = [_]gpu.Layer{.{ .scene3d = .{ .camera = camera(), .clear = .{ .color_depth = grey }, .instances = &list } }};
+    for (0..3) |_| _ = try drawer.render(target, .{ .layers = &layers });
+    try drawer.wait();
+    const allocations = counter.allocations;
+    const resizes = counter.resize_index;
+    for (0..8) |_| _ = try drawer.render(target, .{ .layers = &layers });
+    try drawer.wait();
+    try testing.expectEqual(allocations, counter.allocations);
+    try testing.expectEqual(resizes, counter.resize_index);
+}
+
+/// One view whose scene is a red cube on `clear`, for the view tests below.
+const ViewCtx = struct {
+    list: []const gpu.Instance3d,
+    clear: gpu.Clear3d = .{ .color_depth = blue },
+    fn scene(ctx: ?*anyopaque, w: u32, h: u32) gpu.Scene3d {
+        _ = w;
+        _ = h;
+        const self: *const ViewCtx = @ptrCast(@alignCast(ctx.?));
+        return .{ .camera = camera(), .clear = self.clear, .lighting = flat(), .instances = self.list };
+    }
+    fn view(self: *ViewCtx) gpu.View3d {
+        return .{ .ctx = self, .scene = scene };
+    }
+};
+
+test "views come and go: a dozen distinct ids over time each get a slot, none fails a frame" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const list = [_]gpu.Instance3d{cubeAt(rig, 0, 0, 0, 2, .{ 1, 0, 0, 1 })};
+    var ctx: ViewCtx = .{ .list = &list };
+    // Each id is registered, drawn for a few frames and removed, the next taking the freed slot.
+    for (1..13) |id| {
+        const view_id: u16 = @intCast(id);
+        try rig.drawer.setView3d(view_id, ctx.view());
+        const commands = [_]ui.draw.Command{.{ .view3d = .{ .id = view_id, .dst = .{ .x = 0, .y = 0, .w = size, .h = size } } }};
+        const layers = [_]gpu.Layer{.{ .ui = .{ .commands = &commands } }};
+        for (0..3) |_| {
+            try rig.render(.{ .layers = &layers, .clear = grey });
+            try testing.expect(isBlue(rig.px(8, 8)));
+            try testing.expect(red(rig.px(64, 64)));
+        }
+        try rig.drawer.setView3d(view_id, null);
+    }
+    // Eight at once fill the table; a ninth cannot register, and the frame still renders the eight.
+    var commands: [8]ui.draw.Command = undefined;
+    for (&commands, 0..) |*c, i| {
+        const view_id: u16 = @intCast(100 + i);
+        try rig.drawer.setView3d(view_id, ctx.view());
+        c.* = .{ .view3d = .{ .id = view_id, .dst = .{ .x = 0, .y = 0, .w = 32, .h = 32 } } };
+    }
+    try testing.expectError(error.TooManyViews, rig.drawer.setView3d(200, ctx.view()));
+    const layers = [_]gpu.Layer{.{ .ui = .{ .commands = &commands } }};
+    try rig.render(.{ .layers = &layers, .clear = grey });
+    try testing.expect(isBlue(rig.px(4, 4)));
+}
+
+test "a view that tweens its size keeps its texture until it outgrows it" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const list = [_]gpu.Instance3d{cubeAt(rig, 0, 0, 0, 2, .{ 1, 0, 0, 1 })};
+    var ctx: ViewCtx = .{ .list = &list };
+    try rig.drawer.setView3d(1, ctx.view());
+    var commands = [_]ui.draw.Command{.{ .view3d = .{ .id = 1, .dst = .{ .x = 0, .y = 0, .w = 70, .h = 70 } } }};
+    const layers = [_]gpu.Layer{.{ .ui = .{ .commands = &commands } }};
+    try rig.render(.{ .layers = &layers, .clear = grey });
+    const creates = rig.drawer.scene.view_creates;
+    try testing.expectEqual(@as(u32, 1), creates);
+    // Between 65 and 128 pixels a view fits its 128 texture: a tween across them creates nothing.
+    for (0..40) |i| {
+        const edge: f32 = 70 + @as(f32, @floatFromInt(i)) * 1.4;
+        commands[0].view3d.dst = .{ .x = 0, .y = 0, .w = edge, .h = edge };
+        try rig.render(.{ .layers = &layers, .clear = grey });
+        try testing.expect(isBlue(rig.px(2, 2)));
+        try testing.expect(red(rig.px(@intFromFloat(edge / 2), @intFromFloat(edge / 2))));
+    }
+    try testing.expectEqual(creates, rig.drawer.scene.view_creates);
+    // Past the texture it reallocates once.
+    commands[0].view3d.dst = .{ .x = 0, .y = 0, .w = 129, .h = 129 };
+    try rig.render(.{ .layers = &layers, .clear = grey });
+    try testing.expectEqual(creates + 1, rig.drawer.scene.view_creates);
+}
+
+test "a viewport partly off the target draws its visible part, and an empty one draws nothing" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const list = [_]gpu.Instance3d{cubeAt(rig, 0, 0, 0, 2, .{ 1, 0, 0, 1 })};
+    var scene: gpu.Scene3d = .{ .camera = camera(), .clear = .{ .color_depth = grey }, .lighting = flat(), .instances = &list };
+    scene.viewport = .{ .x = -50, .y = 0, .width = size, .height = size };
+    var layers = [_]gpu.Layer{.{ .scene3d = scene }};
+    try rig.render(.{ .layers = &layers });
+    // The cube's centre is at x = 14; its left part is cut off by the target.
+    try testing.expect(red(rig.px(14, 64)));
+    try testing.expect(red(rig.px(30, 64)));
+    try testing.expect(isGrey(rig.px(100, 64)));
+    // Entirely off the target, or empty: nothing is drawn (and nothing breaks).
+    for ([_]g3.Viewport{
+        .{ .x = -300, .y = 0, .width = size, .height = size },
+        .{ .x = 0, .y = 0, .width = 0, .height = size },
+        .{ .x = 0, .y = 0, .width = size, .height = std.math.nan(f32) },
+    }) |vp| {
+        scene.viewport = vp;
+        layers[0] = .{ .scene3d = scene };
+        try rig.render(.{ .layers = &layers, .clear = grey });
+        try testing.expect(isGrey(rig.px(64, 64)));
+    }
+}
+
+test "a blended scene over a transparent clear composites into the UI premultiplied" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const bytes = try host.shapes.cube(a, 1, .{ .metallic = 0, .roughness = 1, .alpha_mode = .blend, .base_color = .{ 1, 0, 0, 0.5 } }, &.{});
+    defer a.free(bytes);
+    const glass = try rig.drawer.loadMesh(bytes, null);
+    const list = [_]gpu.Instance3d{.{ .mesh = glass, .world = Mat4.scaling(Vec3.splat(2)) }};
+    var ctx: ViewCtx = .{ .list = &list, .clear = .{ .color_depth = .{ .r = 0, .g = 0, .b = 0, .a = 0 } } };
+    try rig.drawer.setView3d(1, ctx.view());
+    const commands = [_]ui.draw.Command{.{ .view3d = .{ .id = 1, .dst = .{ .x = 0, .y = 0, .w = size, .h = size } } }};
+    const layers = [_]gpu.Layer{.{ .ui = .{ .commands = &commands } }};
+    // Over black the view's colour is what the glass added: half-transparent red, premultiplied.
+    try rig.render(.{ .layers = &layers, .clear = .{ .r = 0, .g = 0, .b = 0, .a = 255 } });
+    const over_black = rig.px(64, 64);
+    try testing.expect(over_black[0] > 100);
+    // Over grey 60 the background keeps its remaining half: the same plus 30 (straight alpha would take the colour
+    // down to about half of itself).
+    try rig.render(.{ .layers = &layers, .clear = grey });
+    const centre = rig.px(64, 64);
+    for (0..3) |k| try testing.expect(@abs(@as(i32, centre[k]) - (@as(i32, over_black[k]) + 30)) <= 3);
+    try testing.expect(isGrey(rig.px(4, 4)));
+}
+
+/// A quad in the XY plane facing +Z, UV with V = 0 at the top, tangent +X with w = +1: what the baker writes for a glTF
+/// quad without tangents (the bitangent `cross(N, T) * w` = +Y, toward the image's top, along -V).
+fn bakedQuad(a: std.mem.Allocator) ![]u8 {
+    const gk_mesh = @import("gk_mesh");
+    const format = gk_mesh.format;
+    var vertices: [4 * format.vertex_stride]u8 = @splat(0);
+    const corners = [4][5]f32{ .{ -1, -1, 0, 0, 1 }, .{ 1, -1, 0, 1, 1 }, .{ 1, 1, 0, 1, 0 }, .{ -1, 1, 0, 0, 0 } };
+    for (corners, 0..) |c, v| {
+        const at = v * format.vertex_stride;
+        for (c[0..3], 0..) |x, k| std.mem.writeInt(u32, vertices[at + k * 4 ..][0..4], @bitCast(x), .little);
+        std.mem.writeInt(i16, vertices[at + format.vertex_normal_offset + 4 ..][0..2], 32767, .little);
+        std.mem.writeInt(i16, vertices[at + format.vertex_tangent_offset ..][0..2], 32767, .little);
+        std.mem.writeInt(i16, vertices[at + format.vertex_tangent_offset + 6 ..][0..2], 32767, .little);
+        for (c[3..5], 0..) |x, k| std.mem.writeInt(u32, vertices[at + format.vertex_uv_offset + k * 4 ..][0..4], @bitCast(x), .little);
+        vertices[at + format.vertex_color_offset ..][0..4].* = .{ 255, 255, 255, 255 };
+    }
+    return gk_mesh.write.build(a, .{
+        .nodes = &.{.{ .mesh = 0 }},
+        .meshes = &.{.{ .first_primitive = 0, .primitive_count = 1 }},
+        .primitives = &.{.{ .material = 0, .flags = format.prim_has_uv, .vertices = &vertices, .indices = .{ .u16 = &.{ 0, 1, 2, 0, 2, 3 } } }},
+        .materials = &.{.{ .metallic = 0, .roughness = 1, .textures = .{ .{}, .{}, .{ .image = 0 }, .{}, .{} } }},
+        .images = &.{.{ .uri = "tilt.png" }},
+    });
+}
+
+test "a normal map tilted toward the image top brightens when the light comes from the top" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    // Every texel's normal is (0, 0.6, 0.8) in tangent space: green up, glTF's convention.
+    var texels: [4 * 4 * 4]u8 = undefined;
+    for (0..16) |i| texels[i * 4 ..][0..4].* = .{ 128, 204, 230, 255 };
+    const tilt = try rig.drawer.loadRgbaWithOptions(&texels, 4, 4, 16, .{});
+    defer rig.drawer.releaseTexture(tilt);
+    const Resolver = struct {
+        fn find(ctx: ?*anyopaque, _: []const u8) ?gpu.Texture {
+            const t: *const gpu.Texture = @ptrCast(@alignCast(ctx.?));
+            return t.*;
+        }
+    };
+    var tilt_copy = tilt;
+    const bytes = try bakedQuad(a);
+    defer a.free(bytes);
+    const quad = try rig.drawer.loadMesh(bytes, .{ .ctx = &tilt_copy, .resolve = Resolver.find });
+    const list = [_]gpu.Instance3d{.{ .mesh = quad }};
+    var lit: [2]u8 = undefined;
+    for ([2]f32{ -0.6, 0.6 }, 0..) |y, i| {
+        // The direction the light travels: from the top (+Y) it points down, -Y.
+        const lighting: gpu.Lighting3d = .{ .sun = .{ .direction = .{ 0, y, -0.8 } }, .ambient = .{ .flat = .{ 0, 0, 0 } } };
+        const layers = [_]gpu.Layer{.{ .scene3d = .{ .camera = camera(), .clear = .{ .color_depth = .{ .r = 0, .g = 0, .b = 0, .a = 255 } }, .lighting = lighting, .instances = &list } }};
+        try rig.render(.{ .layers = &layers });
+        lit[i] = rig.px(64, 64)[0];
+    }
+    // From the top the mapped normal faces the light (n . l = 1); from the bottom it is 0.28 (0.64 for the plain quad).
+    try testing.expect(lit[0] > 200);
+    try testing.expect(lit[0] > lit[1] + 60);
+}

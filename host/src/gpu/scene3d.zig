@@ -1,0 +1,1262 @@
+//! The 3D layer of the drawer (docs/3d.md "Renderer"): GPU meshes, the draw-list builder (frustum culling, sorting,
+//! instancing), the PBR and billboard pipelines and the scene render pass. 3D is a layer in the frame, not a mode:
+//! `Layer.scene3d` breaks the active 2D pass, draws the scene with a depth buffer, and the 2D layers after it resume the
+//! same target on top. The CPU half (`addScene`) needs no GPU, so a `HeadlessDrawer` runs and tests it.
+const std = @import("std");
+const host = @import("../../root.zig");
+const sdl = host.sdl;
+const draw = host.ui.draw;
+const gk_mesh = @import("gk_mesh");
+const g3 = @import("gk_scene3d");
+const dev = @import("device.zig");
+const batch = @import("batch.zig");
+const pipeline = @import("pipeline.zig");
+const hdr_format = @import("post.zig").hdr_format;
+
+pub const Texture = batch.Texture;
+pub const Filter = batch.Filter;
+pub const Mat4 = g3.Mat4;
+pub const Vec3 = g3.Vec3;
+pub const Camera = g3.Camera;
+
+/// GPU slots in flight; the drawer asserts it matches its own.
+pub const slots = 3;
+/// UI 3D views one frame can render.
+pub const max_views = 8;
+const max_depth_targets = 12;
+/// Primitives one loaded model may hold (every node's primitives counted): the sort key gives them 13 bits.
+const max_prims = 8191;
+/// Bucket of a view texture's sides: a view that tweens its size reallocates once per bucket, not once per frame.
+const view_bucket = 64;
+const depth_format = sdl.SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
+const record_floats = 24;
+
+/// A loaded model: every mesh primitive of a GKMS file with its node transform baked in. The low 16 bits are the slot
+/// plus one (so 0 is never valid) and the high 16 bits count the slot's unloads: an id of an unloaded model never matches
+/// the model that later reuses its slot, and `addScene` skips it.
+pub const MeshId = enum(u32) { _ };
+
+/// What a scene does to the target before drawing. Depth is always cleared (to 0: reversed-Z); `color_depth` also clears
+/// the whole target, not only the viewport.
+pub const Clear = union(enum) { none, depth, color_depth: draw.Color };
+
+pub const Sun = struct {
+    /// The direction the light travels (from the sun to the scene). Need not be normalised.
+    direction: [3]f32 = .{ -0.4, -1.0, -0.3 },
+    color: [3]f32 = .{ 1, 1, 1 },
+    /// 1 lights a white diffuse surface facing the sun to exactly 1.
+    intensity: f32 = 1,
+};
+
+pub const Ambient = union(enum) {
+    flat: [3]f32,
+    /// Light from above and from below, blended by the normal's (or the reflection's) world Y.
+    hemisphere: struct { sky: [3]f32, ground: [3]f32 },
+};
+
+/// How the shader writes its colour. Every render target the drawer has is 8-bit, so `.srgb` (the default) encodes the
+/// linear result and clamps, with no tone mapping; `.linear` writes linear radiance unencoded.
+pub const Output = enum { srgb, linear };
+
+pub const Lighting = struct {
+    sun: ?Sun = .{},
+    ambient: Ambient = .{ .flat = .{ 0.15, 0.15, 0.15 } },
+    output: Output = .srgb,
+};
+
+pub const Instance = struct {
+    mesh: MeshId,
+    world: Mat4 = Mat4.identity,
+    /// Multiplies the material's base colour and alpha (linear).
+    tint: [4]f32 = .{ 1, 1, 1, 1 },
+    /// Replace the material's (and its texture's) metallic and roughness for this instance.
+    metallic: ?f32 = null,
+    roughness: ?f32 = null,
+    /// Added to the material's emissive (linear).
+    emissive: [3]f32 = .{ 0, 0, 0 },
+};
+
+pub const BillboardMode = enum {
+    /// The quad faces the camera plane (screen aligned).
+    camera,
+    /// The quad turns around the world Y axis to face the camera and stays upright.
+    axis_y,
+};
+
+/// A sprite in the scene: a region of a texture on a quad that faces the camera, depth tested with the meshes. Unlit,
+/// drawn in display colours. `blend = false` alpha-tests at 0.5 (opaque, writes depth); `blend = true` is straight alpha,
+/// sorted back to front after the opaque pass, no depth write. Array textures are not supported.
+pub const Billboard = struct {
+    texture: Texture,
+    /// Region in texels.
+    src: draw.Rect,
+    position: [3]f32,
+    /// World size in metres.
+    size: [2]f32,
+    /// Where `position` sits on the quad, as fractions from its left and its bottom.
+    pivot: [2]f32 = .{ 0.5, 0 },
+    mode: BillboardMode = .camera,
+    flip_x: bool = false,
+    tint: draw.Color = .{ .r = 255, .g = 255, .b = 255, .a = 255 },
+    blend: bool = false,
+    filter: Filter = .point,
+};
+
+pub const Scene3d = struct {
+    /// Its projection and view; the aspect is replaced by the viewport's and the clip space by the drawer's.
+    camera: Camera,
+    /// In target pixels. Null: the whole target.
+    viewport: ?g3.Viewport = null,
+    clear: Clear = .none,
+    lighting: Lighting = .{},
+    instances: []const Instance = &.{},
+    billboards: []const Billboard = &.{},
+};
+
+/// A view a UI node can show (`ui.draw.Command.view3d`): called once per frame with the node's size in pixels.
+pub const ViewCallback = *const fn (ctx: ?*anyopaque, width: u32, height: u32) Scene3d;
+pub const View = struct { ctx: ?*anyopaque = null, scene: ViewCallback };
+
+/// Maps an image path of a mesh (`gk_assets.idOfPath` keys it in a pack) to a texture the game loaded. A null result, or
+/// no resolver, uses the slot's default (white; no normal map).
+pub const TextureResolver = struct {
+    ctx: ?*anyopaque = null,
+    resolve: *const fn (ctx: ?*anyopaque, uri: []const u8) ?Texture,
+};
+
+pub const Resolver = struct {
+    ctx: *anyopaque,
+    resolve: *const fn (ctx: *anyopaque, handle: *sdl.SDL_GPUTexture) *sdl.SDL_GPUTexture,
+};
+
+// ---------------------------------------------------------------------------------------------------------------------
+// GPU records
+
+/// The fragment uniform of a primitive's material (set 3, binding 1 of pbr.frag).
+const MaterialUniform = extern struct {
+    base_color: [4]f32,
+    emissive: [4]f32,
+    params: [4]f32,
+    flags: [4]u32,
+};
+
+/// The vertex uniform (set 1, binding 0) of both vertex shaders and the fragment scene block of pbr.frag.
+const VertexUniform = extern struct { view_proj: [16]f32, draw: [4]u32 };
+const SceneUniform = extern struct {
+    sun_dir: [4]f32,
+    sun_color: [4]f32,
+    sky: [4]f32,
+    ground: [4]f32,
+    camera: [4]f32,
+    misc: [4]f32,
+};
+
+/// Per-instance record: world columns and translation, tint, metallic and roughness override, emissive, padding.
+const Record = extern struct { v: [record_floats]f32 };
+comptime {
+    std.debug.assert(@sizeOf(Record) == record_floats * 4);
+}
+
+const BillboardVertex = extern struct { pos: [3]f32, uv: [2]f32, color: [4]u8 };
+
+const PrimRec = struct {
+    vertices: ?*sdl.SDL_GPUBuffer = null,
+    indices: ?*sdl.SDL_GPUBuffer = null,
+    /// The primitive shares another's buffers (a mesh used by several nodes); only the owner releases them.
+    owner: bool = true,
+    index_count: u32,
+    wide: bool,
+    /// Bounds in model space (the node transform applied).
+    aabb: g3.Aabb,
+    local: Mat4,
+    identity: bool,
+    /// `alpha mode * 2 + double sided`.
+    variant: u8,
+    material: MaterialUniform,
+    textures: [5]?Texture = @splat(null),
+    samplers: [5]?*sdl.SDL_GPUSampler = @splat(null),
+};
+
+const MeshSlot = struct {
+    rec: ?MeshRec = null,
+    /// Counts this slot's unloads: the high half of its ids.
+    gen: u16 = 0,
+    /// `unloadMesh` ran: the id is dead at once, the record stays until the next `reset` so draws already built finish.
+    dead: bool = false,
+};
+
+const MeshRec = struct {
+    prims: []PrimRec,
+    aabb: g3.Aabb,
+    sphere: g3.Sphere,
+};
+
+const variant_count = 6;
+const blend_variants = [2]u8{ 4, 5 };
+
+const Pipes = struct {
+    mesh: [variant_count]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
+    billboard: [2]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
+
+    fn deinit(p: Pipes, device: dev.Device) void {
+        for (p.mesh) |h| if (h) |x| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, x);
+        for (p.billboard) |h| if (h) |x| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, x);
+    }
+};
+
+const PipeSet = struct { format: sdl.SDL_GPUTextureFormat = sdl.SDL_GPU_TEXTUREFORMAT_INVALID, pipes: Pipes = .{} };
+
+/// A grow-only GPU buffer with its upload staging, one per slot (the slot's fence guards both).
+const Buf = struct {
+    staging: ?*sdl.SDL_GPUTransferBuffer = null,
+    buffer: ?*sdl.SDL_GPUBuffer = null,
+    capacity: u32 = 0,
+
+    fn reserve(b: *Buf, device: dev.Device, usage: sdl.SDL_GPUBufferUsageFlags, bytes: usize) !void {
+        if (bytes <= b.capacity) return;
+        const size = std.math.cast(u32, std.math.ceilPowerOfTwoAssert(usize, @max(bytes, 256))) orelse return error.StorageSize;
+        const staging = try device.transfer(sdl.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, size);
+        errdefer sdl.SDL_ReleaseGPUTransferBuffer(device.handle, staging);
+        const gpu = sdl.SDL_CreateGPUBuffer(device.handle, &.{ .usage = usage, .size = size }) orelse return error.BufferCreation;
+        b.release(device);
+        b.* = .{ .staging = staging, .buffer = gpu, .capacity = size };
+    }
+
+    fn release(b: Buf, device: dev.Device) void {
+        if (b.staging) |t| sdl.SDL_ReleaseGPUTransferBuffer(device.handle, t);
+        if (b.buffer) |g| sdl.SDL_ReleaseGPUBuffer(device.handle, g);
+    }
+
+    fn write(b: Buf, device: dev.Device, bytes: []const u8) !void {
+        if (bytes.len == 0) return;
+        const raw = sdl.SDL_MapGPUTransferBuffer(device.handle, b.staging, false) orelse return error.TransferMap;
+        const memory: [*]u8 = @ptrCast(raw);
+        @memcpy(memory[0..bytes.len], bytes);
+        sdl.SDL_UnmapGPUTransferBuffer(device.handle, b.staging);
+    }
+};
+
+const SlotBuffers = struct { records: Buf = .{}, vertices: Buf = .{} };
+
+const DepthTarget = struct { w: u32 = 0, h: u32 = 0, texture: ?*sdl.SDL_GPUTexture = null, used: u64 = 0 };
+
+const ViewTarget = struct {
+    id: u16 = 0,
+    /// The view's size in pixels: the part of the texture it renders into.
+    w: u32 = 0,
+    h: u32 = 0,
+    /// The texture's size, the view's size rounded up to `view_bucket` (never null of size 0 once created).
+    tw: u32 = 0,
+    th: u32 = 0,
+    texture: ?*sdl.SDL_GPUTexture = null,
+};
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The frame's draw lists
+
+const DrawKind = enum(u8) { mesh, billboard };
+
+const Draw = struct {
+    kind: DrawKind,
+    /// Mesh draws: the mesh index, the primitive, the pipeline variant. Billboard draws: the blend flag in `variant`.
+    mesh: u32 = 0,
+    prim: u16 = 0,
+    variant: u8 = 0,
+    filter: Filter = .point,
+    texture: ?*sdl.SDL_GPUTexture = null,
+    /// Mesh draws: first record and instance count. Billboard draws: first vertex and quad count.
+    first: u32,
+    count: u32,
+};
+
+pub const SceneDraw = struct {
+    view_proj: [16]f32,
+    scene: SceneUniform,
+    /// The target's logical size and the scene's viewport in it: x, y, w, h.
+    target: [2]u32,
+    viewport: [4]f32,
+    clear: Clear,
+    /// The depth texture and its size, set by `State.bindDepth` once the pass's target is known.
+    depth: ?*sdl.SDL_GPUTexture = null,
+    depth_size: [2]u32 = .{ 0, 0 },
+    draws_begin: u32,
+    draws_end: u32,
+};
+
+/// Bytes `stage` left in the slot's staging buffers, for the copy pass.
+pub const Staged = struct {
+    records: usize = 0,
+    vertices: usize = 0,
+
+    pub fn any(s: Staged) bool {
+        return s.records != 0 or s.vertices != 0;
+    }
+};
+
+const SortItem = struct { key: u64, a: u32, b: u32 };
+
+/// A total order, so the sort is deterministic whatever the algorithm does with equal keys.
+fn lessItem(_: void, x: SortItem, y: SortItem) bool {
+    if (x.key != y.key) return x.key < y.key;
+    if (x.a != y.a) return x.a < y.a;
+    return x.b < y.b;
+}
+
+fn validViewport(x: f32, y: f32, w: f32, h: f32) bool {
+    return std.math.isFinite(x) and std.math.isFinite(y) and std.math.isFinite(w) and std.math.isFinite(h) and w >= 1 and h >= 1;
+}
+
+fn depthBits(d: f32) u64 {
+    const clamped = if (d > 0) d else 0;
+    return @as(u32, @bitCast(clamped));
+}
+
+pub const Stats = struct {
+    instances: u32 = 0,
+    culled: u32 = 0,
+    draws: u32 = 0,
+    billboards: u32 = 0,
+};
+
+pub const State = struct {
+    a: std.mem.Allocator,
+    /// No GPU object is ever created (HeadlessDrawer).
+    headless: bool,
+    device: ?dev.Device = null,
+    meshes: std.ArrayList(MeshSlot) = .empty,
+    /// Slots `unloadMesh` marked dead; `reset` frees them.
+    dead_meshes: u32 = 0,
+    /// Pipelines for the RGBA8 targets (0) and for the swapchain format (1).
+    /// By target format: RGBA8, the swapchain's, and the HDR world's RGBA16F (`pipeIndex`).
+    pipes: [3]PipeSet = @splat(.{}),
+    ready: bool = false,
+    samplers: [36]?*sdl.SDL_GPUSampler = @splat(null),
+    depth: [max_depth_targets]DepthTarget = @splat(.{}),
+    views: [max_views]ViewTarget = @splat(.{}),
+    view_regs: [max_views]?struct { id: u16, view: View } = @splat(null),
+    /// Counts frames (`reset`); a depth target used this frame is never replaced.
+    frame: u64 = 1,
+    /// View textures created so far (a tweened view size must not raise it every frame).
+    view_creates: u32 = 0,
+    staged: Staged = .{},
+    /// The most quads one billboard draw may hold (the drawer's shared quad index buffer).
+    quad_cap: u32 = 1,
+    bufs: [slots]SlotBuffers = @splat(.{}),
+
+    scenes: std.ArrayList(SceneDraw) = .empty,
+    draws: std.ArrayList(Draw) = .empty,
+    records: std.ArrayList(Record) = .empty,
+    vertices: std.ArrayList(BillboardVertex) = .empty,
+    items: std.ArrayList(SortItem) = .empty,
+    blend_items: std.ArrayList(SortItem) = .empty,
+    stats: Stats = .{},
+
+    pub fn init(a: std.mem.Allocator, headless: bool) State {
+        return .{ .a = a, .headless = headless };
+    }
+
+    pub fn deinit(s: *State) void {
+        if (s.device) |device| {
+            for (s.pipes) |set| set.pipes.deinit(device);
+            for (s.samplers) |x| if (x) |h| sdl.SDL_ReleaseGPUSampler(device.handle, h);
+            for (s.depth) |d| if (d.texture) |t| sdl.SDL_ReleaseGPUTexture(device.handle, t);
+            for (s.views) |v| if (v.texture) |t| sdl.SDL_ReleaseGPUTexture(device.handle, t);
+            for (&s.bufs) |*b| {
+                b.records.release(device);
+                b.vertices.release(device);
+            }
+        }
+        for (s.meshes.items) |m| if (m.rec) |rec| s.releaseMesh(rec);
+        s.meshes.deinit(s.a);
+        s.scenes.deinit(s.a);
+        s.draws.deinit(s.a);
+        s.records.deinit(s.a);
+        s.vertices.deinit(s.a);
+        s.items.deinit(s.a);
+        s.blend_items.deinit(s.a);
+    }
+
+    pub fn reset(s: *State) void {
+        s.frame += 1;
+        s.staged = .{};
+        if (s.dead_meshes != 0) {
+            for (s.meshes.items) |*slot| if (slot.dead) {
+                if (slot.rec) |rec| s.releaseMesh(rec);
+                slot.rec = null;
+                slot.dead = false;
+            };
+            s.dead_meshes = 0;
+        }
+        if (s.device) |device| {
+            // A depth target nothing has used for a while (every slot's frames have finished) goes back to the device.
+            for (&s.depth) |*d| if (d.texture) |t| if (s.frame - d.used > slots + 1) {
+                sdl.SDL_ReleaseGPUTexture(device.handle, t);
+                d.* = .{};
+            };
+            s.sweepViews(device);
+        }
+        s.scenes.clearRetainingCapacity();
+        s.draws.clearRetainingCapacity();
+        s.records.clearRetainingCapacity();
+        s.vertices.clearRetainingCapacity();
+        s.stats = .{};
+    }
+
+    // -- views --------------------------------------------------------------------------------------------------------
+
+    /// Registers (or with null removes) the scene behind UI view `id`. At most `max_views` at a time. A removed view's
+    /// texture is released by the next `reset` (or when another view needs its slot), not here: a frame may be half built.
+    pub fn setView(s: *State, id: u16, view: ?View) !void {
+        if (id == 0) return error.InvalidViewId;
+        for (&s.view_regs) |*r| if (r.*) |x| if (x.id == id) {
+            r.* = if (view) |v| .{ .id = id, .view = v } else null;
+            return;
+        };
+        const v = view orelse return;
+        for (&s.view_regs) |*r| if (r.* == null) {
+            r.* = .{ .id = id, .view = v };
+            return;
+        };
+        return error.TooManyViews;
+    }
+
+    pub fn viewFor(s: *const State, id: u16) ?View {
+        for (s.view_regs) |r| if (r) |x| if (x.id == id) return x.view;
+        return null;
+    }
+
+    pub fn hasViews(s: *const State) bool {
+        for (s.view_regs) |r| if (r != null) return true;
+        return false;
+    }
+
+    // -- meshes -------------------------------------------------------------------------------------------------------
+
+    pub const MeshStats = struct { primitives: u32, vertices: u32, indices: u32 };
+
+    pub fn meshInfo(s: *const State, id: MeshId) ?MeshStats {
+        const rec = s.meshRec(id) orelse return null;
+        var out: MeshStats = .{ .primitives = @intCast(rec.prims.len), .vertices = 0, .indices = 0 };
+        for (rec.prims) |p| out.indices += p.index_count;
+        return out;
+    }
+
+    /// The slot an id names (its low half minus one), whether or not the id is still alive.
+    fn slotOf(s: *const State, id: MeshId) ?usize {
+        const low = @backingInt(id) & 0xFFFF;
+        if (low == 0 or low > s.meshes.items.len) return null;
+        return low - 1;
+    }
+
+    /// The model of a live id; null for an id that was unloaded, even when a later model reuses its slot.
+    fn meshRec(s: *const State, id: MeshId) ?*const MeshRec {
+        const at = s.slotOf(id) orelse return null;
+        const slot = &s.meshes.items[at];
+        if (slot.dead or slot.gen != @as(u16, @truncate(@backingInt(id) >> 16))) return null;
+        if (slot.rec) |*rec| return rec;
+        return null;
+    }
+
+    /// Parses `bytes` (a GKMS blob) and uploads its vertex and index buffers. `solid` stands in for a missing texture.
+    /// Needs a frame boundary: creates buffers and submits a copy.
+    pub fn loadMesh(s: *State, device: dev.Device, bytes: []const u8, resolver: ?TextureResolver) !MeshId {
+        const mesh = try gk_mesh.Mesh.parse(bytes);
+        if (mesh.mesh_count == 0) return error.EmptyMesh;
+        var list: std.ArrayList(PrimRec) = .empty;
+        errdefer {
+            for (list.items) |p| s.releasePrim(p);
+            list.deinit(s.a);
+        }
+        // Node transforms within the model. A file without nodes draws each mesh once at the origin.
+        const worlds = try s.a.alloc(Mat4, @max(mesh.node_count, 1));
+        defer s.a.free(worlds);
+        var uses: usize = 0;
+        var i: u32 = 0;
+        while (i < mesh.node_count) : (i += 1) {
+            const n = mesh.node(i);
+            const local = Mat4.fromTrs(.{
+                .translation = Vec3.init(n.translation[0], n.translation[1], n.translation[2]),
+                .rotation = g3.Quat.init(n.rotation[0], n.rotation[1], n.rotation[2], n.rotation[3]),
+                .scale = Vec3.init(n.scale[0], n.scale[1], n.scale[2]),
+            });
+            worlds[i] = if (n.parent) |p| worlds[p].mul(local) else local;
+            if (n.mesh != null) uses += 1;
+        }
+        const Use = struct { mesh: u32, world: Mat4, identity: bool };
+        const placed = try s.a.alloc(Use, if (uses == 0) mesh.mesh_count else uses);
+        defer s.a.free(placed);
+        if (uses == 0) {
+            for (placed, 0..) |*u, k| u.* = .{ .mesh = @intCast(k), .world = Mat4.identity, .identity = true };
+        } else {
+            var k: usize = 0;
+            i = 0;
+            while (i < mesh.node_count) : (i += 1) {
+                const n = mesh.node(i);
+                if (n.mesh) |m| {
+                    placed[k] = .{ .mesh = m, .world = worlds[i], .identity = std.mem.eql(f32, &worlds[i].m, &Mat4.identity.m) };
+                    k += 1;
+                }
+            }
+        }
+        // The primitives the model draws, counted over its nodes (a mesh used by several nodes counts for each).
+        var placed_prims: usize = 0;
+        for (placed) |use| placed_prims += mesh.mesh(use.mesh).primitive_count;
+        if (placed_prims > max_prims) return error.TooManyPrimitives;
+        // One transfer buffer for every primitive's vertices and indices.
+        var total: usize = 0;
+        for (0..mesh.primitive_count) |p| {
+            const prim = mesh.primitive(@intCast(p));
+            total += mesh.vertexBytes(@intCast(p)).len + if (prim.index32()) prim.index_count * 4 else prim.index_count * 2;
+        }
+        const staging = if (s.headless) null else try device.transfer(sdl.SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, std.math.cast(u32, total) orelse return error.TooLarge);
+        defer if (staging) |t| sdl.SDL_ReleaseGPUTransferBuffer(device.handle, t);
+        const Upload = struct { vertex: ?*sdl.SDL_GPUBuffer, index: ?*sdl.SDL_GPUBuffer, vbytes: u32, ibytes: u32, voff: u32, ioff: u32 };
+        const uploads = try s.a.alloc(Upload, mesh.primitive_count);
+        defer s.a.free(uploads);
+        const claimed = try s.a.alloc(bool, mesh.primitive_count);
+        defer s.a.free(claimed);
+        @memset(claimed, false);
+        // A primitive no node uses, or one a failed load never handed to `list`, is released here.
+        errdefer for (uploads, claimed) |u, c| if (!c) {
+            if (u.vertex) |b| sdl.SDL_ReleaseGPUBuffer(device.handle, b);
+            if (u.index) |b| sdl.SDL_ReleaseGPUBuffer(device.handle, b);
+        };
+        @memset(uploads, .{ .vertex = null, .index = null, .vbytes = 0, .ibytes = 0, .voff = 0, .ioff = 0 });
+        if (staging) |t| {
+            const raw = sdl.SDL_MapGPUTransferBuffer(device.handle, t, false) orelse return error.TransferMap;
+            const memory: [*]u8 = @ptrCast(raw);
+            var at: usize = 0;
+            for (uploads, 0..) |*u, p| {
+                const v = mesh.vertexBytes(@intCast(p));
+                const x = mesh.indexBytes(@intCast(p));
+                @memcpy(memory[at..][0..v.len], v);
+                u.voff = @intCast(at);
+                u.vbytes = @intCast(v.len);
+                at += v.len;
+                @memcpy(memory[at..][0..x.len], x);
+                u.ioff = @intCast(at);
+                u.ibytes = @intCast(x.len);
+                at += x.len;
+            }
+            sdl.SDL_UnmapGPUTransferBuffer(device.handle, t);
+            for (uploads) |*u| {
+                u.vertex = sdl.SDL_CreateGPUBuffer(device.handle, &.{ .usage = sdl.SDL_GPU_BUFFERUSAGE_VERTEX, .size = u.vbytes }) orelse return error.BufferCreation;
+                u.index = sdl.SDL_CreateGPUBuffer(device.handle, &.{ .usage = sdl.SDL_GPU_BUFFERUSAGE_INDEX, .size = u.ibytes }) orelse return error.BufferCreation;
+            }
+            const cmd = try device.command();
+            const copy = sdl.SDL_BeginGPUCopyPass(cmd);
+            for (uploads) |u| {
+                sdl.SDL_UploadToGPUBuffer(copy, &.{ .transfer_buffer = t, .offset = u.voff }, &.{ .buffer = u.vertex, .size = u.vbytes }, false);
+                sdl.SDL_UploadToGPUBuffer(copy, &.{ .transfer_buffer = t, .offset = u.ioff }, &.{ .buffer = u.index, .size = u.ibytes }, false);
+            }
+            sdl.SDL_EndGPUCopyPass(copy);
+            if (!device.submit(cmd)) return error.GpuSubmit;
+        }
+        var bounds_min = Vec3.splat(std.math.inf(f32));
+        var bounds_max = Vec3.splat(-std.math.inf(f32));
+        for (placed) |use| {
+            const info = mesh.mesh(use.mesh);
+            var k: u32 = 0;
+            while (k < info.primitive_count) : (k += 1) {
+                const index = info.first_primitive + k;
+                const prim = mesh.primitive(index);
+                var rec: PrimRec = .{
+                    .vertices = uploads[index].vertex,
+                    .indices = uploads[index].index,
+                    .owner = !claimed[index],
+                    .index_count = prim.index_count,
+                    .wide = prim.index32(),
+                    .aabb = (g3.Aabb{
+                        .min = Vec3.init(prim.aabb_min[0], prim.aabb_min[1], prim.aabb_min[2]),
+                        .max = Vec3.init(prim.aabb_max[0], prim.aabb_max[1], prim.aabb_max[2]),
+                    }).transform(use.world),
+                    .local = use.world,
+                    .identity = use.identity,
+                    .variant = 0,
+                    .material = defaultMaterial(),
+                };
+                try s.fillMaterial(device, &rec, mesh, prim.material, resolver);
+                bounds_min = bounds_min.min(rec.aabb.min);
+                bounds_max = bounds_max.max(rec.aabb.max);
+                try list.append(s.a, rec);
+                claimed[index] = true;
+            }
+        }
+        if (!s.headless) for (uploads, claimed) |u, c| if (!c) {
+            if (u.vertex) |b| sdl.SDL_ReleaseGPUBuffer(device.handle, b);
+            if (u.index) |b| sdl.SDL_ReleaseGPUBuffer(device.handle, b);
+        };
+        const box: g3.Aabb = .{ .min = bounds_min, .max = bounds_max };
+        const owned = try list.toOwnedSlice(s.a);
+        const rec: MeshRec = .{ .prims = owned, .aabb = box, .sphere = .{ .center = box.center(), .radius = box.halfExtent().length() } };
+        errdefer s.releaseMesh(rec);
+        for (s.meshes.items, 0..) |*slot, n| if (slot.rec == null) {
+            slot.rec = rec;
+            return idOf(slot.gen, n);
+        };
+        if (s.meshes.items.len >= 0xFFFF) return error.TooManyMeshes;
+        try s.meshes.append(s.a, .{ .rec = rec });
+        return idOf(0, s.meshes.items.len - 1);
+    }
+
+    fn idOf(gen: u16, slot: usize) MeshId {
+        return @fromBackingInt((@as(u32, gen) << 16) | @as(u32, @intCast(slot + 1)));
+    }
+
+    fn defaultMaterial() MaterialUniform {
+        return .{ .base_color = .{ 1, 1, 1, 1 }, .emissive = .{ 0, 0, 0, 1 }, .params = .{ 1, 1, 1, 0.5 }, .flags = .{ 0, 0, 0, 0 } };
+    }
+
+    fn fillMaterial(s: *State, device: dev.Device, rec: *PrimRec, mesh: gk_mesh.Mesh, index: ?u32, resolver: ?TextureResolver) !void {
+        const none: gk_mesh.TextureRef = .{ .image = null, .wrap_s = .repeat, .wrap_t = .repeat, .filter = .linear, .srgb = false };
+        var refs: [5]gk_mesh.TextureRef = @splat(none);
+        if (index) |i| {
+            const m = mesh.material(i);
+            refs = m.textures;
+            rec.material = .{
+                .base_color = m.base_color,
+                .emissive = .{ m.emissive[0], m.emissive[1], m.emissive[2], m.occlusion_strength },
+                .params = .{ m.metallic, m.roughness, m.normal_scale, m.alpha_cutoff },
+                .flags = .{ 0, 0, 0, 0 },
+            };
+            rec.variant = @as(u8, @backingInt(m.alpha_mode)) * 2 + @intFromBool(m.double_sided);
+        }
+        for (0..5) |slot| {
+            const ref = refs[slot];
+            if (ref.image) |image| if (resolver) |r| {
+                rec.textures[slot] = r.resolve(r.ctx, mesh.image(image).uri);
+            };
+            const mips = if (rec.textures[slot]) |t| t.mips else false;
+            if (!s.headless) rec.samplers[slot] = try s.sampler(device, ref.wrap_s, ref.wrap_t, ref.filter, mips);
+        }
+        // Flags: a normal map exists only when its texture resolved (a white stand-in is no tangent-space normal).
+        const f = &rec.material.flags[0];
+        if (rec.textures[2] != null) f.* |= 1;
+        if (refs[0].srgb) f.* |= 2;
+        if (refs[4].srgb) f.* |= 4;
+    }
+
+    fn samplerKey(ws: gk_mesh.format.Wrap, wt: gk_mesh.format.Wrap, filter: gk_mesh.format.Filter, mips: bool) usize {
+        return ((@as(usize, @backingInt(ws)) * 3 + @backingInt(wt)) * 2 + @backingInt(filter)) * 2 + @intFromBool(mips);
+    }
+
+    fn sampler(s: *State, device: dev.Device, ws: gk_mesh.format.Wrap, wt: gk_mesh.format.Wrap, filter: gk_mesh.format.Filter, mips: bool) !*sdl.SDL_GPUSampler {
+        const key = samplerKey(ws, wt, filter, mips);
+        if (s.samplers[key]) |h| return h;
+        const linear = filter == .linear;
+        const f: sdl.SDL_GPUFilter = if (linear) sdl.SDL_GPU_FILTER_LINEAR else sdl.SDL_GPU_FILTER_NEAREST;
+        const h = sdl.SDL_CreateGPUSampler(device.handle, &.{
+            .min_filter = f,
+            .mag_filter = f,
+            .mipmap_mode = if (linear) sdl.SDL_GPU_SAMPLERMIPMAPMODE_LINEAR else sdl.SDL_GPU_SAMPLERMIPMAPMODE_NEAREST,
+            .max_lod = if (mips) 32 else 0,
+            .address_mode_u = address(ws),
+            .address_mode_v = address(wt),
+            .address_mode_w = sdl.SDL_GPU_SAMPLERADDRESSMODE_REPEAT,
+        }) orelse return error.SamplerCreation;
+        s.samplers[key] = h;
+        return h;
+    }
+
+    fn address(w: gk_mesh.format.Wrap) sdl.SDL_GPUSamplerAddressMode {
+        return switch (w) {
+            .repeat => sdl.SDL_GPU_SAMPLERADDRESSMODE_REPEAT,
+            .clamp => sdl.SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
+            .mirror => sdl.SDL_GPU_SAMPLERADDRESSMODE_MIRRORED_REPEAT,
+        };
+    }
+
+    fn releasePrim(s: *State, p: PrimRec) void {
+        if (s.headless or !p.owner) return;
+        const device = s.device orelse return;
+        if (p.vertices) |b| sdl.SDL_ReleaseGPUBuffer(device.handle, b);
+        if (p.indices) |b| sdl.SDL_ReleaseGPUBuffer(device.handle, b);
+    }
+
+    fn releaseMesh(s: *State, rec: MeshRec) void {
+        for (rec.prims) |p| s.releasePrim(p);
+        s.a.free(rec.prims);
+    }
+
+    /// Unloads a model. The id is dead at once (`addScene` skips it, and so does a later model that reuses the slot), but
+    /// the buffers are released by the next `reset`: draws a frame already built from it still finish, and the GPU keeps
+    /// them until the frames in flight do.
+    pub fn unloadMesh(s: *State, id: MeshId) void {
+        if (s.meshRec(id) == null) return;
+        const slot = &s.meshes.items[s.slotOf(id).?];
+        slot.dead = true;
+        slot.gen +%= 1;
+        s.dead_meshes += 1;
+    }
+
+    // -- pipelines ----------------------------------------------------------------------------------------------------
+
+    /// Builds the 3D pipelines for `format` (once per format). Never while composing: the drawer calls it at a frame
+    /// boundary, and `Drawer.prepare3d` lets a loading screen pay for it.
+    pub fn build(s: *State, device: dev.Device, format: sdl.SDL_GPUTextureFormat) !void {
+        s.device = device;
+        const index = pipeIndex(format);
+        if (s.pipes[index].format == format) return;
+        dev.Guard.pipelineCreation();
+        if (!sdl.SDL_GPUTextureSupportsFormat(device.handle, depth_format, sdl.SDL_GPU_TEXTURETYPE_2D, sdl.SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET))
+            return error.DepthFormatUnsupported;
+        var made: Pipes = .{};
+        errdefer made.deinit(device);
+        const vs = try pipeline.shader(device, host.shaders.pbr_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 1);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, vs);
+        const bvs = try pipeline.shader(device, host.shaders.billboard_vertex, sdl.SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, 0);
+        defer sdl.SDL_ReleaseGPUShader(device.handle, bvs);
+        const fragments = [3][2][]const u8{ host.shaders.pbr, host.shaders.pbr_mask, host.shaders.pbr_blend };
+        for (fragments, 0..) |files, mode| {
+            const fs = try pipeline.shader(device, files, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 5, 2, 0);
+            defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
+            for (0..2) |double| {
+                made.mesh[mode * 2 + double] = try createMesh(device, vs, fs, format, mode == 2, double == 1);
+            }
+        }
+        const sprite = [2][2][]const u8{ host.shaders.billboard, host.shaders.billboard_blend };
+        for (sprite, 0..) |files, blend| {
+            const fs = try pipeline.shader(device, files, sdl.SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 0, 0);
+            defer sdl.SDL_ReleaseGPUShader(device.handle, fs);
+            made.billboard[blend] = try createBillboard(device, bvs, fs, format, blend == 1);
+        }
+        // The two billboard samplers exist before any frame, so encoding never creates one.
+        for ([_]gk_mesh.format.Filter{ .nearest, .linear }) |f| _ = try s.sampler(device, .clamp, .clamp, f, false);
+        s.pipes[index].pipes.deinit(device);
+        s.pipes[index] = .{ .format = format, .pipes = made };
+        s.ready = true;
+    }
+
+    pub fn hasPipelines(s: *const State, format: sdl.SDL_GPUTextureFormat) bool {
+        return s.pipesFor(format) != null;
+    }
+
+    fn pipeIndex(format: sdl.SDL_GPUTextureFormat) usize {
+        return if (format == dev.rgba) 0 else if (format == hdr_format) 2 else 1;
+    }
+
+    fn pipesFor(s: *const State, format: sdl.SDL_GPUTextureFormat) ?Pipes {
+        const set = s.pipes[pipeIndex(format)];
+        return if (set.format == format) set.pipes else null;
+    }
+
+    fn depthState(write: bool) sdl.SDL_GPUDepthStencilState {
+        return .{ .compare_op = sdl.SDL_GPU_COMPAREOP_GREATER, .enable_depth_test = true, .enable_depth_write = write };
+    }
+
+    fn blendState(blend: bool) sdl.SDL_GPUColorTargetBlendState {
+        if (!blend) return .{};
+        const inv = sdl.SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+        return .{
+            .enable_blend = true,
+            .src_color_blendfactor = sdl.SDL_GPU_BLENDFACTOR_SRC_ALPHA,
+            .dst_color_blendfactor = inv,
+            .color_blend_op = sdl.SDL_GPU_BLENDOP_ADD,
+            .src_alpha_blendfactor = sdl.SDL_GPU_BLENDFACTOR_ONE,
+            .dst_alpha_blendfactor = inv,
+            .alpha_blend_op = sdl.SDL_GPU_BLENDOP_ADD,
+        };
+    }
+
+    fn createMesh(device: dev.Device, vs: *sdl.SDL_GPUShader, fs: *sdl.SDL_GPUShader, format: sdl.SDL_GPUTextureFormat, blend: bool, double: bool) !*sdl.SDL_GPUGraphicsPipeline {
+        const streams = [_]sdl.SDL_GPUVertexBufferDescription{.{ .slot = 0, .pitch = gk_mesh.format.vertex_stride, .input_rate = sdl.SDL_GPU_VERTEXINPUTRATE_VERTEX }};
+        const attrs = [_]sdl.SDL_GPUVertexAttribute{
+            .{ .location = 0, .format = sdl.SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, .offset = gk_mesh.format.vertex_position_offset },
+            .{ .location = 1, .format = sdl.SDL_GPU_VERTEXELEMENTFORMAT_SHORT4_NORM, .offset = gk_mesh.format.vertex_normal_offset },
+            .{ .location = 2, .format = sdl.SDL_GPU_VERTEXELEMENTFORMAT_SHORT4_NORM, .offset = gk_mesh.format.vertex_tangent_offset },
+            .{ .location = 3, .format = sdl.SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, .offset = gk_mesh.format.vertex_uv_offset },
+            .{ .location = 4, .format = sdl.SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, .offset = gk_mesh.format.vertex_color_offset },
+        };
+        return createPipeline(device, vs, fs, format, blend, if (double) sdl.SDL_GPU_CULLMODE_NONE else sdl.SDL_GPU_CULLMODE_BACK, &streams, &attrs);
+    }
+
+    fn createBillboard(device: dev.Device, vs: *sdl.SDL_GPUShader, fs: *sdl.SDL_GPUShader, format: sdl.SDL_GPUTextureFormat, blend: bool) !*sdl.SDL_GPUGraphicsPipeline {
+        const streams = [_]sdl.SDL_GPUVertexBufferDescription{.{ .slot = 0, .pitch = @sizeOf(BillboardVertex), .input_rate = sdl.SDL_GPU_VERTEXINPUTRATE_VERTEX }};
+        const attrs = [_]sdl.SDL_GPUVertexAttribute{
+            .{ .location = 0, .format = sdl.SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, .offset = @offsetOf(BillboardVertex, "pos") },
+            .{ .location = 1, .format = sdl.SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, .offset = @offsetOf(BillboardVertex, "uv") },
+            .{ .location = 2, .format = sdl.SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, .offset = @offsetOf(BillboardVertex, "color") },
+        };
+        return createPipeline(device, vs, fs, format, blend, sdl.SDL_GPU_CULLMODE_NONE, &streams, &attrs);
+    }
+
+    fn createPipeline(device: dev.Device, vs: *sdl.SDL_GPUShader, fs: *sdl.SDL_GPUShader, format: sdl.SDL_GPUTextureFormat, blend: bool, cull: sdl.SDL_GPUCullMode, streams: []const sdl.SDL_GPUVertexBufferDescription, attrs: []const sdl.SDL_GPUVertexAttribute) !*sdl.SDL_GPUGraphicsPipeline {
+        const color = [_]sdl.SDL_GPUColorTargetDescription{.{ .format = format, .blend_state = blendState(blend) }};
+        return sdl.SDL_CreateGPUGraphicsPipeline(device.handle, &.{
+            .vertex_shader = vs,
+            .fragment_shader = fs,
+            .primitive_type = sdl.SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
+            .rasterizer_state = .{ .cull_mode = cull, .front_face = sdl.SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE, .enable_depth_clip = true },
+            .depth_stencil_state = depthState(!blend),
+            .vertex_input_state = .{
+                .vertex_buffer_descriptions = streams.ptr,
+                .num_vertex_buffers = @intCast(streams.len),
+                .vertex_attributes = attrs.ptr,
+                .num_vertex_attributes = @intCast(attrs.len),
+            },
+            .target_info = .{
+                .color_target_descriptions = &color,
+                .num_color_targets = color.len,
+                .depth_stencil_format = depth_format,
+                .has_depth_stencil_target = true,
+            },
+        }) orelse error.PipelineCreation;
+    }
+
+    // -- the CPU draw list --------------------------------------------------------------------------------------------
+
+    /// Reserves capacity for `n` instances' worth of items and records so `addScene` allocates nothing once warm.
+    fn reserve(s: *State, instances: usize, prims: usize, billboards: usize) !void {
+        try s.items.ensureTotalCapacity(s.a, prims + billboards);
+        try s.blend_items.ensureTotalCapacity(s.a, prims + billboards);
+        try s.records.ensureUnusedCapacity(s.a, prims);
+        try s.vertices.ensureUnusedCapacity(s.a, billboards * 4);
+        try s.draws.ensureUnusedCapacity(s.a, prims + billboards);
+        try s.scenes.ensureUnusedCapacity(s.a, 1);
+        _ = instances;
+    }
+
+    /// Builds the draw list of one scene for a target of `w` x `h` logical pixels: frustum
+    /// culling, then opaque and masked draws sorted by pipeline, mesh and primitive and, inside a group, front to back
+    /// (consecutive instances of one primitive become one instanced draw), then alpha-tested billboards by texture, then
+    /// every blended mesh and billboard back to front. Returns the scene's index.
+    pub fn addScene(s: *State, scene_in: Scene3d, w: u32, h: u32) !u32 {
+        // A billboard's quad indices are 6 per sprite from the drawer's shared index buffer: no array textures there.
+        for (scene_in.billboards) |bb| if (bb.texture.layers != 0) return error.ArrayTextureBillboard;
+        const fw: f32 = @floatFromInt(w);
+        const fh: f32 = @floatFromInt(h);
+        const vp = scene_in.viewport orelse g3.Viewport{ .x = 0, .y = 0, .width = fw, .height = fh };
+        // An empty, NaN or infinite viewport draws nothing (and builds no list for it).
+        var scene = scene_in;
+        if (!validViewport(vp.x, vp.y, vp.width, vp.height)) {
+            scene.instances = &.{};
+            scene.billboards = &.{};
+        }
+        var prim_bound: usize = 0;
+        for (scene.instances) |inst| {
+            const rec = s.meshRec(inst.mesh) orelse continue;
+            prim_bound += rec.prims.len;
+        }
+        try s.reserve(scene.instances.len, prim_bound, scene.billboards.len);
+        var cam = scene.camera;
+        cam.clip = .metal;
+        if (vp.width > 0 and vp.height > 0) cam.setAspect(vp.width / vp.height);
+        const view = cam.viewMatrix();
+        const vproj = cam.viewProjection();
+        const frustum = g3.Frustum.fromViewProjection(vproj);
+
+        s.items.clearRetainingCapacity();
+        s.blend_items.clearRetainingCapacity();
+        const draws_begin: u32 = @intCast(s.draws.items.len);
+        // Culling: sphere first, then the box, then each primitive's box.
+        for (scene.instances, 0..) |inst, n| {
+            const rec = s.meshRec(inst.mesh) orelse continue;
+            s.stats.instances += 1;
+            const sphere = rec.sphere.transform(inst.world);
+            if (frustum.cullSphere(sphere) == .outside or frustum.cullAabb(rec.aabb.transform(inst.world)) == .outside) {
+                s.stats.culled += 1;
+                continue;
+            }
+            const distance = -view.transformPoint(sphere.center).z;
+            for (rec.prims, 0..) |prim, pi| {
+                if (rec.prims.len > 1 and frustum.cullAabb(prim.aabb.transform(inst.world)) == .outside) continue;
+                if (prim.variant >= 4) {
+                    s.blend_items.appendAssumeCapacity(.{ .key = ~depthBits(distance) & 0xFFFF_FFFF, .a = @intCast(n), .b = @intCast(pi) });
+                } else {
+                    // Group (variant 3 bits, mesh slot 16, primitive 13) in the high 32 bits, so equal ones sit together;
+                    // then front to back. `loadMesh` keeps a model's primitives under `max_prims`.
+                    const group: u64 = (@as(u64, prim.variant) << 29) | (@as(u64, @intCast(s.slotOf(inst.mesh).?)) << 13) | @as(u64, @intCast(pi));
+                    s.items.appendAssumeCapacity(.{ .key = (group << 32) | depthBits(distance), .a = @intCast(n), .b = @intCast(pi) });
+                }
+            }
+        }
+        std.sort.pdq(SortItem, s.items.items, {}, lessItem);
+        // Opaque and masked mesh draws, grouped.
+        var last_key: u64 = std.math.maxInt(u64);
+        for (s.items.items) |item| {
+            const inst = scene.instances[item.a];
+            const rec = s.meshRec(inst.mesh).?;
+            const prim = rec.prims[item.b];
+            const group = item.key >> 32;
+            const record_index: u32 = @intCast(s.records.items.len);
+            s.records.appendAssumeCapacity(recordOf(inst, prim));
+            if (group == last_key and s.draws.items.len > draws_begin and s.draws.items[s.draws.items.len - 1].kind == .mesh) {
+                s.draws.items[s.draws.items.len - 1].count += 1;
+            } else {
+                s.draws.appendAssumeCapacity(.{ .kind = .mesh, .mesh = @intCast(s.slotOf(inst.mesh).?), .prim = @intCast(item.b), .variant = prim.variant, .first = record_index, .count = 1 });
+            }
+            last_key = group;
+        }
+        // Billboards: alpha-tested ones now, blended ones with the blended meshes.
+        const toward = cameraBasis(view, cam);
+        s.items.clearRetainingCapacity();
+        for (scene.billboards, 0..) |bb, n| {
+            const p = Vec3.init(bb.position[0], bb.position[1], bb.position[2]);
+            const distance = -view.transformPoint(p).z;
+            if (!frustum.containsPoint(p) and frustum.cullSphere(.{ .center = p, .radius = billboardRadius(bb) }) == .outside) continue;
+            s.stats.billboards += 1;
+            if (bb.blend) {
+                s.blend_items.appendAssumeCapacity(.{ .key = ~depthBits(distance) & 0xFFFF_FFFF, .a = @intCast(n), .b = 0xFFFF_FFFF });
+            } else {
+                const tex = @intFromPtr(bb.texture.handle);
+                s.items.appendAssumeCapacity(.{ .key = (@as(u64, @truncate(tex >> 4)) << 32) | (depthBits(distance) >> 0 & 0xFFFF_FFFF), .a = @intCast(n), .b = 0 });
+            }
+        }
+        std.sort.pdq(SortItem, s.items.items, {}, lessItem);
+        for (s.items.items) |item| s.addBillboard(scene.billboards[item.a], toward, draws_begin);
+        std.sort.pdq(SortItem, s.blend_items.items, {}, lessItem);
+        for (s.blend_items.items) |item| {
+            if (item.b == 0xFFFF_FFFF) {
+                s.addBillboard(scene.billboards[item.a], toward, draws_begin);
+            } else {
+                const inst = scene.instances[item.a];
+                const rec = s.meshRec(inst.mesh).?;
+                const prim = rec.prims[item.b];
+                const record_index: u32 = @intCast(s.records.items.len);
+                s.records.appendAssumeCapacity(recordOf(inst, prim));
+                const mesh_index: u32 = @intCast(s.slotOf(inst.mesh).?);
+                const tail = if (s.draws.items.len > draws_begin) &s.draws.items[s.draws.items.len - 1] else null;
+                if (tail != null and tail.?.kind == .mesh and tail.?.mesh == mesh_index and tail.?.prim == item.b and tail.?.variant == prim.variant and tail.?.first + tail.?.count == record_index) {
+                    tail.?.count += 1;
+                } else {
+                    s.draws.appendAssumeCapacity(.{ .kind = .mesh, .mesh = mesh_index, .prim = @intCast(item.b), .variant = prim.variant, .first = record_index, .count = 1 });
+                }
+            }
+        }
+
+        const sun = scene.lighting.sun;
+        var sun_dir: [4]f32 = .{ 0, 1, 0, 0 };
+        var sun_color: [4]f32 = .{ 0, 0, 0, 0 };
+        if (sun) |l| {
+            const d = Vec3.init(l.direction[0], l.direction[1], l.direction[2]).normalize(Vec3.init(0, -1, 0)).neg();
+            sun_dir = .{ d.x, d.y, d.z, 1 };
+            sun_color = .{ l.color[0] * l.intensity, l.color[1] * l.intensity, l.color[2] * l.intensity, 0 };
+        }
+        var sky: [4]f32 = undefined;
+        var ground: [4]f32 = undefined;
+        switch (scene.lighting.ambient) {
+            .flat => |c| {
+                sky = .{ c[0], c[1], c[2], 0 };
+                ground = sky;
+            },
+            .hemisphere => |hemi| {
+                sky = .{ hemi.sky[0], hemi.sky[1], hemi.sky[2], 0 };
+                ground = .{ hemi.ground[0], hemi.ground[1], hemi.ground[2], 0 };
+            },
+        }
+        const ortho = cam.projection == .ortho;
+        const eye = cam.position() orelse Vec3.zero;
+        const back = Vec3.init(view.m[2], view.m[6], view.m[10]);
+        const camera_vec = if (ortho) back else eye;
+        const draws_end: u32 = @intCast(s.draws.items.len);
+        s.stats.draws += draws_end - draws_begin;
+        try s.scenes.append(s.a, .{
+            .view_proj = vproj.m,
+            .scene = .{
+                .sun_dir = sun_dir,
+                .sun_color = sun_color,
+                .sky = sky,
+                .ground = ground,
+                .camera = .{ camera_vec.x, camera_vec.y, camera_vec.z, if (ortho) 1 else 0 },
+                .misc = .{ if (scene.lighting.output == .srgb) 1 else 0, 0, 0, 0 },
+            },
+            .target = .{ w, h },
+            .viewport = .{ vp.x, vp.y, vp.width, vp.height },
+            .clear = scene.clear,
+            .draws_begin = draws_begin,
+            .draws_end = draws_end,
+        });
+        return @intCast(s.scenes.items.len - 1);
+    }
+
+    /// The farthest a billboard's corner can be from its position, whatever way it turns: the larger side on each axis
+    /// (the pivot decides which), as the hypotenuse.
+    fn billboardRadius(bb: Billboard) f32 {
+        const x = @max(@abs(bb.pivot[0]), @abs(1 - bb.pivot[0])) * @abs(bb.size[0]);
+        const y = @max(@abs(bb.pivot[1]), @abs(1 - bb.pivot[1])) * @abs(bb.size[1]);
+        return std.math.hypot(x, y);
+    }
+
+    const Basis = struct { right: Vec3, up: Vec3, to_camera: Vec3, eye: Vec3, ortho: bool };
+
+    fn cameraBasis(view: Mat4, cam: Camera) Basis {
+        return .{
+            .right = Vec3.init(view.m[0], view.m[4], view.m[8]),
+            .up = Vec3.init(view.m[1], view.m[5], view.m[9]),
+            .to_camera = Vec3.init(view.m[2], view.m[6], view.m[10]),
+            .eye = cam.position() orelse Vec3.zero,
+            .ortho = cam.projection == .ortho,
+        };
+    }
+
+    fn addBillboard(s: *State, bb: Billboard, basis: Basis, draws_begin: u32) void {
+        const p = Vec3.init(bb.position[0], bb.position[1], bb.position[2]);
+        var right = basis.right;
+        var up = basis.up;
+        if (bb.mode == .axis_y) {
+            up = Vec3.unit_y;
+            const to = if (basis.ortho) basis.to_camera else basis.eye.sub(p);
+            right = Vec3.unit_y.cross(to).normalize(basis.right);
+        }
+        const x0 = -bb.pivot[0] * bb.size[0];
+        const x1 = (1 - bb.pivot[0]) * bb.size[0];
+        const y0 = -bb.pivot[1] * bb.size[1];
+        const y1 = (1 - bb.pivot[1]) * bb.size[1];
+        const tw: f32 = @floatFromInt(bb.texture.width);
+        const th: f32 = @floatFromInt(bb.texture.height);
+        var ua = bb.src.x / tw;
+        var ub = (bb.src.x + bb.src.w) / tw;
+        const va = bb.src.y / th;
+        const vb = (bb.src.y + bb.src.h) / th;
+        if (bb.flip_x) std.mem.swap(f32, &ua, &ub);
+        const color = [4]u8{ bb.tint.r, bb.tint.g, bb.tint.b, bb.tint.a };
+        const corner = [4]struct { x: f32, y: f32, u: f32, v: f32 }{
+            .{ .x = x0, .y = y1, .u = ua, .v = va },
+            .{ .x = x1, .y = y1, .u = ub, .v = va },
+            .{ .x = x0, .y = y0, .u = ua, .v = vb },
+            .{ .x = x1, .y = y0, .u = ub, .v = vb },
+        };
+        const first: u32 = @intCast(s.vertices.items.len);
+        for (corner) |c| {
+            const w = p.add(right.scale(c.x)).add(up.scale(c.y));
+            s.vertices.appendAssumeCapacity(.{ .pos = .{ w.x, w.y, w.z }, .uv = .{ c.u, c.v }, .color = color });
+        }
+        const variant: u8 = @intFromBool(bb.blend);
+        const tex: ?*sdl.SDL_GPUTexture = bb.texture.handle;
+        if (s.draws.items.len > draws_begin) {
+            const tail = &s.draws.items[s.draws.items.len - 1];
+            if (tail.kind == .billboard and tail.texture == tex and tail.variant == variant and tail.filter == bb.filter and tail.count < s.quad_cap and tail.first + tail.count * 4 == first) {
+                tail.count += 1;
+                return;
+            }
+        }
+        s.draws.appendAssumeCapacity(.{ .kind = .billboard, .variant = variant, .filter = bb.filter, .texture = tex, .first = first, .count = 1 });
+    }
+
+    fn recordOf(inst: Instance, prim: PrimRec) Record {
+        const world = if (prim.identity) inst.world else inst.world.mul(prim.local);
+        const m = world.m;
+        return .{ .v = .{
+            m[0],             m[1],                    m[2],
+            m[4],             m[5],                    m[6],
+            m[8],             m[9],                    m[10],
+            m[12],            m[13],                   m[14],
+            inst.tint[0],     inst.tint[1],            inst.tint[2],
+            inst.tint[3],     inst.metallic orelse -1, inst.roughness orelse -1,
+            inst.emissive[0], inst.emissive[1],        inst.emissive[2],
+            0,                0,                       0,
+        } };
+    }
+
+    // -- GPU: depth targets, views, staging, encoding -----------------------------------------------------------------
+
+    /// A depth texture of this size (a small pool; one used this frame is never replaced). Frame boundary only.
+    pub fn depthFor(s: *State, device: dev.Device, w: u32, h: u32) !?*sdl.SDL_GPUTexture {
+        if (s.headless) return null;
+        var free: ?usize = null;
+        for (&s.depth, 0..) |*d, i| {
+            if (d.texture != null and d.w == w and d.h == h) {
+                d.used = s.frame;
+                return d.texture;
+            }
+            if (d.used != s.frame and (free == null or d.used < s.depth[free.?].used)) free = i;
+        }
+        const at = free orelse return error.TooManyDepthTargets;
+        const texture = try device.image(w, h, 1, depth_format, sdl.SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET, false);
+        const slot = &s.depth[at];
+        if (slot.texture) |old| sdl.SDL_ReleaseGPUTexture(device.handle, old);
+        slot.* = .{ .w = w, .h = h, .texture = texture, .used = s.frame };
+        return texture;
+    }
+
+    /// Gives scene `index` the depth texture for a target of `pw` x `ph` physical pixels.
+    pub fn bindDepth(s: *State, device: dev.Device, index: u32, pw: u32, ph: u32) !void {
+        const scene = &s.scenes.items[index];
+        scene.depth = try s.depthFor(device, pw, ph);
+        scene.depth_size = .{ pw, ph };
+    }
+
+    /// The colour target of UI view `id` for a view of `w` x `h` pixels, created on demand. The texture is the size
+    /// rounded up to `view_bucket` and the view renders into its corner, so a view that tweens its size keeps its texture
+    /// until it outgrows it (or shrinks to under half of it). Null when every slot belongs to a registered view.
+    pub fn viewTarget(s: *State, device: dev.Device, id: u16, w: u32, h: u32) !?*ViewTarget {
+        for (&s.views) |*v| if (v.id == id) return try s.fitView(device, v, w, h);
+        // A slot of a view that is no longer registered is free for this one.
+        s.sweepViews(device);
+        for (&s.views) |*v| if (v.id == 0) {
+            v.* = .{ .id = id };
+            return try s.fitView(device, v, w, h);
+        };
+        return null;
+    }
+
+    fn bucket(x: u32) u32 {
+        return (x + view_bucket - 1) / view_bucket * view_bucket;
+    }
+
+    fn fitView(s: *State, device: dev.Device, v: *ViewTarget, w: u32, h: u32) !*ViewTarget {
+        const bw = bucket(w);
+        const bh = bucket(h);
+        v.w = w;
+        v.h = h;
+        if (v.tw != 0 and w <= v.tw and h <= v.th and v.tw <= 2 * bw and v.th <= 2 * bh) return v;
+        const texture = if (s.headless) null else try device.image(bw, bh, 1, dev.rgba, sdl.SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | sdl.SDL_GPU_TEXTUREUSAGE_SAMPLER, false);
+        if (v.texture) |old| sdl.SDL_ReleaseGPUTexture(device.handle, old);
+        v.texture = texture;
+        v.tw = bw;
+        v.th = bh;
+        s.view_creates += 1;
+        return v;
+    }
+
+    /// Frees the slot of every view that is no longer registered.
+    fn sweepViews(s: *State, device: dev.Device) void {
+        for (&s.views) |*v| {
+            if (v.id == 0 or s.viewFor(v.id) != null) continue;
+            if (v.texture) |t| sdl.SDL_ReleaseGPUTexture(device.handle, t);
+            v.* = .{};
+        }
+    }
+
+    pub fn viewTexture(s: *const State, id: u16) ?*const ViewTarget {
+        for (&s.views) |*v| if (v.id == id) return v;
+        return null;
+    }
+
+    /// Stages the frame's records and billboard vertices into `slot`'s buffers (the slot's fence has been waited on).
+    pub fn stage(s: *State, device: dev.Device, slot: usize) !void {
+        const records = std.mem.sliceAsBytes(s.records.items);
+        const vertices = std.mem.sliceAsBytes(s.vertices.items);
+        const bufs = &s.bufs[slot];
+        if (records.len != 0) {
+            try bufs.records.reserve(device, sdl.SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, records.len);
+            try bufs.records.write(device, records);
+        }
+        if (vertices.len != 0) {
+            try bufs.vertices.reserve(device, sdl.SDL_GPU_BUFFERUSAGE_VERTEX, vertices.len);
+            try bufs.vertices.write(device, vertices);
+        }
+        s.staged = .{ .records = records.len, .vertices = vertices.len };
+    }
+
+    pub fn upload(s: *State, copy: ?*sdl.SDL_GPUCopyPass, slot: usize) void {
+        const bufs = s.bufs[slot];
+        const bytes = s.staged;
+        if (bytes.records != 0) sdl.SDL_UploadToGPUBuffer(copy, &.{ .transfer_buffer = bufs.records.staging }, &.{ .buffer = bufs.records.buffer, .size = @intCast(bytes.records) }, false);
+        if (bytes.vertices != 0) sdl.SDL_UploadToGPUBuffer(copy, &.{ .transfer_buffer = bufs.vertices.staging }, &.{ .buffer = bufs.vertices.buffer, .size = @intCast(bytes.vertices) }, false);
+    }
+
+    /// Records one scene pass into `cmd`: the target is loaded (or cleared to `clear`), depth cleared to 0, and the draw
+    /// list drawn inside the scene's viewport. Returns the draw calls issued.
+    pub fn encode(s: *State, cmd: *sdl.SDL_GPUCommandBuffer, slot: usize, target: *sdl.SDL_GPUTexture, pw: u32, ph: u32, format: sdl.SDL_GPUTextureFormat, clear: ?draw.Color, scene_index: u32, quad_indices: ?*sdl.SDL_GPUBuffer, solid: *sdl.SDL_GPUTexture, resolver: Resolver) usize {
+        const scene = s.scenes.items[scene_index];
+        const clear_color: [4]f32 = if (clear) |c| .{
+            @as(f32, @floatFromInt(c.r)) / 255, @as(f32, @floatFromInt(c.g)) / 255,
+            @as(f32, @floatFromInt(c.b)) / 255, @as(f32, @floatFromInt(c.a)) / 255,
+        } else .{ 0, 0, 0, 1 };
+        const color_info: sdl.SDL_GPUColorTargetInfo = .{
+            .texture = target,
+            .load_op = if (clear != null) sdl.SDL_GPU_LOADOP_CLEAR else sdl.SDL_GPU_LOADOP_LOAD,
+            .store_op = sdl.SDL_GPU_STOREOP_STORE,
+            .clear_color = .{ .r = clear_color[0], .g = clear_color[1], .b = clear_color[2], .a = clear_color[3] },
+        };
+        // The depth texture was sized for the target at the frame boundary; a swapchain that resized since cannot draw.
+        const fits = scene.depth != null and scene.depth_size[0] == pw and scene.depth_size[1] == ph;
+        const pipes = s.pipesFor(format);
+        const sx = @as(f32, @floatFromInt(pw)) / @as(f32, @floatFromInt(scene.target[0]));
+        const sy = @as(f32, @floatFromInt(ph)) / @as(f32, @floatFromInt(scene.target[1]));
+        const vp: [4]f32 = .{ scene.viewport[0] * sx, scene.viewport[1] * sy, scene.viewport[2] * sx, scene.viewport[3] * sy };
+        // The scissor is the viewport clamped to the target (a viewport may hang over its edge); nothing to draw when
+        // that is empty or the numbers are not finite.
+        const scissor = scissorOf(vp, pw, ph);
+        const drawable = fits and pipes != null and scene.draws_begin != scene.draws_end and scissor != null;
+        const depth_info: sdl.SDL_GPUDepthStencilTargetInfo = .{
+            .texture = scene.depth,
+            .clear_depth = 0,
+            .load_op = sdl.SDL_GPU_LOADOP_CLEAR,
+            .store_op = sdl.SDL_GPU_STOREOP_DONT_CARE,
+            .stencil_load_op = sdl.SDL_GPU_LOADOP_DONT_CARE,
+            .stencil_store_op = sdl.SDL_GPU_STOREOP_DONT_CARE,
+        };
+        const pass = sdl.SDL_BeginGPURenderPass(cmd, &color_info, 1, if (drawable) &depth_info else null);
+        defer sdl.SDL_EndGPURenderPass(pass);
+        if (!drawable) return 0;
+        sdl.SDL_SetGPUViewport(pass, &.{ .x = vp[0], .y = vp[1], .w = vp[2], .h = vp[3], .min_depth = 0, .max_depth = 1 });
+        const box = scissor.?;
+        sdl.SDL_SetGPUScissor(pass, &.{ .x = box[0], .y = box[1], .w = box[2], .h = box[3] });
+        sdl.SDL_PushGPUFragmentUniformData(cmd, 0, &scene.scene, @sizeOf(SceneUniform));
+        const bufs = s.bufs[slot];
+        const pipe_set = pipes.?;
+        var draws: usize = 0;
+        var active: ?*sdl.SDL_GPUGraphicsPipeline = null;
+        for (s.draws.items[scene.draws_begin..scene.draws_end]) |d| switch (d.kind) {
+            .mesh => {
+                const rec = s.meshes.items[d.mesh].rec.?;
+                const prim = rec.prims[d.prim];
+                const p = pipe_set.mesh[d.variant].?;
+                if (active != p) {
+                    sdl.SDL_BindGPUGraphicsPipeline(pass, p);
+                    active = p;
+                    sdl.SDL_BindGPUVertexStorageBuffers(pass, 0, &bufs.records.buffer, 1);
+                }
+                const uniform: VertexUniform = .{ .view_proj = scene.view_proj, .draw = .{ d.first, 0, 0, 0 } };
+                sdl.SDL_PushGPUVertexUniformData(cmd, 0, &uniform, @sizeOf(VertexUniform));
+                sdl.SDL_PushGPUFragmentUniformData(cmd, 1, &prim.material, @sizeOf(MaterialUniform));
+                var bindings: [5]sdl.SDL_GPUTextureSamplerBinding = undefined;
+                for (&bindings, prim.textures, prim.samplers) |*b, t, smp| b.* = .{
+                    .texture = if (t) |tex| resolver.resolve(resolver.ctx, tex.handle) else solid,
+                    .sampler = smp,
+                };
+                sdl.SDL_BindGPUFragmentSamplers(pass, 0, &bindings, bindings.len);
+                sdl.SDL_BindGPUVertexBuffers(pass, 0, &.{ .buffer = prim.vertices }, 1);
+                sdl.SDL_BindGPUIndexBuffer(pass, &.{ .buffer = prim.indices }, if (prim.wide) sdl.SDL_GPU_INDEXELEMENTSIZE_32BIT else sdl.SDL_GPU_INDEXELEMENTSIZE_16BIT);
+                sdl.SDL_DrawGPUIndexedPrimitives(pass, prim.index_count, d.count, 0, 0, 0);
+                draws += 1;
+            },
+            .billboard => {
+                const p = pipe_set.billboard[d.variant].?;
+                if (active != p) {
+                    sdl.SDL_BindGPUGraphicsPipeline(pass, p);
+                    active = p;
+                }
+                const uniform: VertexUniform = .{ .view_proj = scene.view_proj, .draw = .{ 0, 0, 0, 0 } };
+                sdl.SDL_PushGPUVertexUniformData(cmd, 0, &uniform, @sizeOf(VertexUniform));
+                const filter: sdl.SDL_GPUFilter = if (d.filter == .point) sdl.SDL_GPU_FILTER_NEAREST else sdl.SDL_GPU_FILTER_LINEAR;
+                const smp = s.billboardSampler(filter);
+                sdl.SDL_BindGPUFragmentSamplers(pass, 0, &.{ .texture = resolver.resolve(resolver.ctx, d.texture.?), .sampler = smp }, 1);
+                sdl.SDL_BindGPUVertexBuffers(pass, 0, &.{ .buffer = bufs.vertices.buffer }, 1);
+                sdl.SDL_BindGPUIndexBuffer(pass, &.{ .buffer = quad_indices }, sdl.SDL_GPU_INDEXELEMENTSIZE_32BIT);
+                sdl.SDL_DrawGPUIndexedPrimitives(pass, d.count * 6, 1, 0, @intCast(d.first), 0);
+                draws += 1;
+            },
+        };
+        return draws;
+    }
+
+    /// The viewport `vp` (x, y, w, h in physical pixels) clamped to a `pw` x `ph` target, as a scissor rectangle; null when
+    /// it is not finite or covers none of the target.
+    fn scissorOf(vp: [4]f32, pw: u32, ph: u32) ?[4]i32 {
+        if (!validViewport(vp[0], vp[1], vp[2], vp[3])) return null;
+        const x0 = @max(vp[0], 0);
+        const y0 = @max(vp[1], 0);
+        const x1 = @min(vp[0] + vp[2], @as(f32, @floatFromInt(pw)));
+        const y1 = @min(vp[1] + vp[3], @as(f32, @floatFromInt(ph)));
+        if (!(x1 > x0 and y1 > y0)) return null;
+        const left: i32 = @intFromFloat(@floor(x0));
+        const top: i32 = @intFromFloat(@floor(y0));
+        const right: i32 = @intFromFloat(@ceil(x1));
+        const bottom: i32 = @intFromFloat(@ceil(y1));
+        return .{ left, top, right - left, bottom - top };
+    }
+
+    fn billboardSampler(s: *State, filter: sdl.SDL_GPUFilter) *sdl.SDL_GPUSampler {
+        const wrap = gk_mesh.format.Wrap.clamp;
+        const f: gk_mesh.format.Filter = if (filter == sdl.SDL_GPU_FILTER_NEAREST) .nearest else .linear;
+        return s.samplers[samplerKey(wrap, wrap, f, false)].?;
+    }
+
+    pub fn drawCount(s: *const State, scene_index: u32) usize {
+        const scene = s.scenes.items[scene_index];
+        return scene.draws_end - scene.draws_begin;
+    }
+};

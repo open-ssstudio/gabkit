@@ -6,7 +6,7 @@ const batch = @import("batch.zig");
 const materials = @import("materials.zig");
 const Vertex = batch.Vertex;
 
-fn shader(device: device_api.Device, files: [2][]const u8, stage: sdl.SDL_GPUShaderStage, samplers: u32, uniforms: u32, storage: u32) !*sdl.SDL_GPUShader {
+pub fn shader(device: device_api.Device, files: [2][]const u8, stage: sdl.SDL_GPUShaderStage, samplers: u32, uniforms: u32, storage: u32) !*sdl.SDL_GPUShader {
     const bytes = files[@intFromBool(device.metal)];
     return sdl.SDL_CreateGPUShader(device.handle, &.{
         .code_size = bytes.len,
