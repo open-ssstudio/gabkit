@@ -68,6 +68,8 @@ pub const Node = struct {
     rect: draw.Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
     own_ink: paint.Ink = .{},
     subtree_ink: paint.Ink = .{},
+    /// This node or a visible descendant has hit padding (see `hit.zig`).
+    hit_padded: bool = false,
     ink_dirty: bool = true,
     text_dirty: bool = true,
     text_block: ?TextBlock = null,
@@ -1202,6 +1204,32 @@ pub const Tree = struct {
         if (!schema.validValue(prop, transition.build(source.shape, source.size, lanes, &buf))) return error.InvalidValue;
     }
 
+    /// The value the motions bound to `target`'s channel end on (`Motions.endLanes`), in the lanes of `target`'s kind
+    /// (scale: sx, sy; offset: dx, dy; rotation; tint: r g b a): of the bound items, the one that ends last on its
+    /// timeline. Null when nothing is bound, or when the last one has no end value (it loops endlessly, or an enclosing
+    /// sequence loops): the caller then has nothing but the current value. Where the node will be, not where an entrance
+    /// tween has got to.
+    pub fn motionEnd(t: *const Tree, node_id: Id, target: motion_bind.Target) ?[4]f32 {
+        const channel = target.channel();
+        var found: ?[4]f32 = null;
+        var latest: f64 = -std.math.inf(f64);
+        for (t.binds[0..t.bind_len]) |b| {
+            if (b.node != node_id or !std.meta.eql(b.target.channel(), channel)) continue;
+            const lanes = b.bank.endLanes(b.handle) orelse {
+                // An endless motion never settles: nothing else on the channel can be the final value.
+                found = null;
+                latest = std.math.inf(f64);
+                break;
+            };
+            const at = b.bank.endTime(b.handle) orelse continue;
+            if (at < latest) continue;
+            latest = at;
+            // A uniform scale is one lane: both axes take it.
+            found = if (b.target == .scale_uniform) .{ lanes[0], lanes[0], 0, 0 } else lanes;
+        }
+        return found;
+    }
+
     /// Cancels the motion bound to `target` of `node_id`, if any (the value stays where it is).
     pub fn cancelMotion(t: *Tree, node_id: Id, target: motion_bind.Target) bool {
         const before = t.bind_len;
@@ -1637,6 +1665,7 @@ pub const Tree = struct {
             t.paint_full = true;
             t.markInk(id);
         }
+        if (!schema.equal(old.hit_padding, new.hit_padding)) t.markInk(id);
         const dimensions = !schema.equal(old.size, new.size) or !schema.equal(old.min, new.min) or !schema.equal(old.max, new.max);
         const position = old.anchor != new.anchor or pivot_changed or
             !schema.equal(old.offset, new.offset) or old.x_percent != new.x_percent or old.y_percent != new.y_percent;
@@ -1747,6 +1776,46 @@ pub const Tree = struct {
         try validatePaint(transform);
         t.cancelPaintBinds(node_id);
         t.storePaint(id, transform);
+    }
+
+    /// The paint channels a write takes: the scale (both axes), the translation, the rotation, the tint.
+    pub const PaintChannels = struct { scale: bool = false, offset: bool = false, rotation: bool = false, tint: bool = false };
+
+    /// A direct write of only the `channels` of the node's paint transform: the other fields keep their values and the
+    /// motions bound to them keep running; the motions bound to the written channels are cancelled. Allocation-free.
+    pub fn setPaintChannels(t: *Tree, node_id: Id, channels: PaintChannels, transform: PaintTransform) Error!void {
+        const id = t.slot(node_id) orelse return error.UnknownNode;
+        var p = t.nodes[id].paint;
+        if (channels.scale) {
+            p.sx = transform.sx;
+            p.sy = transform.sy;
+        }
+        if (channels.offset) {
+            p.dx = transform.dx;
+            p.dy = transform.dy;
+        }
+        if (channels.rotation) p.rotation = transform.rotation;
+        if (channels.tint) p.tint = transform.tint;
+        try validatePaint(p);
+        var keep: usize = 0;
+        for (0..t.bind_len) |i| {
+            const b = t.binds[i];
+            const hit = b.node == node_id and switch (b.target) {
+                .scale, .scale_uniform => channels.scale,
+                .paint_offset => channels.offset,
+                .paint_rotation => channels.rotation,
+                .paint_tint => channels.tint,
+                .property => false,
+            };
+            if (hit) {
+                endBind(b, .cancel);
+                continue;
+            }
+            t.binds[keep] = b;
+            keep += 1;
+        }
+        t.bind_len = keep;
+        t.storePaint(id, p);
     }
 
     fn storePaint(t: *Tree, id: Index, transform: PaintTransform) void {
@@ -2020,6 +2089,7 @@ fn assign(n: *schema.Node, prop: schema.Property, v: schema.Value) bool {
         .pivot => n.pivot = v.pair,
         .rotation => n.rotation = v.number,
         .padding => n.padding = v.pair,
+        .hit_padding => n.hit_padding = v.pair,
         .layout => n.layout = v.layout,
         .gap => switch (n.layout) {
             .row => |*stack| stack.gap = v.number,

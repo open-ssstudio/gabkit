@@ -170,7 +170,7 @@ whose motion has ended, after writing the final value.
 - **A direct `node.set` of a bound property cancels the motion** (a `cancelled` event is queued, the property keeps the
   set value), the same way it cancels a state transition. For an item of a sequence only the binding is dropped, and
   the sequence goes on while another item (of any tree) is still bound; once nothing holds it any more it is cancelled,
-  as when the node is removed. `setPaintTransform` cancels the paint-target motions of the node.
+  as when the node is removed. `setPaintTransform` cancels the paint-target motions of the node. `setPaintChannels` writes only the given channels (scale, offset, rotation, tint) and cancels only the motions bound to those; `motionEnd` reads where the motions on a target end (`Motions.endLanes`: the value at the end of the last pass, so a yoyo with an even count ends on `from` and an incremental tween on `to` plus its steps, through the curve; a punch or shake's origin). It is of the bound item that ends last (`Motions.endTime`), and null when that motion, or an enclosing sequence, loops endlessly (or the sequence loops at all): such a motion has no end value.
 - **A state selection that writes a bound property cancels the motion** and, with a transition declared, starts a state
   transition from the value on screen. A state that does not write the property leaves the motion running.
 - **A state transition that starts on a property cancels the motion on it.**
@@ -223,6 +223,16 @@ whose motion has ended, after writing the final value.
 | Springs and shake of the world or the HUD driven by velocity | `ui_policy.spring`, `ui_policy.shake` (see the port catalog) |
 
 `ui_policy.tween` stays for the C ABI and existing callers; new Zig code uses `Motions`.
+
+## Button feel
+
+`Controls.setFeel` (docs/ui-stack.md "Button behaviours and feel") is a client of this binding: hover, press and release
+reactions are `tweenTo` calls on `.scale_uniform`, `.paint_offset`, `.paint_rotation` and `.paint_tint` with
+`clock = .real` and `user = Controls.feel_user`, one writer per channel, so retriggering retargets from the current value.
+The poses compose on a rest pose (the node's paint at `setFeel`, or `setFeelRest`), and the feel owns the paint channels
+it uses while bound (animate a parent or child for other paint motion); a tween that cannot start writes the pose at once.
+It needs `screen.reserveMotionBinds` room (done by `setFeel`) and the host stepping the bank. Drain the bank's events as
+usual; the feel's completed events can be skipped by `user`.
 
 ## Limits
 

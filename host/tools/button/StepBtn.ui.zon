@@ -1,0 +1,26 @@
+.{
+    .kind = .component,
+    .name = "StepBtn",
+    .root = .{
+        .name = "StepBtn",
+        .size = .{ .w = 64, .h = 64 },
+        .children = .{
+            .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "#2F8F5B" } },
+            .{
+                .name = "Label",
+                .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } },
+                .text = .{ .style = "ui", .str = "+", .halign = .center, .valign = .center, .wrap = .none, .tint = "#FFFFFF" },
+            },
+        },
+    },
+    .behaviors = .{"button"},
+    .states = .{
+        .button = .{
+            .enabled = .{.{ "Bg", .tint, "#2F8F5B" }},
+            .highlighted = .{.{ "Bg", .tint, "#47AE76" }},
+            .pushed = .{.{ "Bg", .tint, "#1F6B42" }},
+            .disabled = .{.{ "Bg", .tint, "#4A4F5A" }},
+            .focused = .{.{ "Bg", .tint, "#47AE76" }},
+        },
+    },
+}

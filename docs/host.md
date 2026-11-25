@@ -63,6 +63,16 @@ for a field. The optional IME area uses SDL window coordinates. Committed text a
 See [Text input and the soft keyboard](#text-input-and-the-soft-keyboard) for keyboard types, editing keys and
 the keyboard inset.
 
+### Pointer device
+
+`ctx.pointer_device` (`.mouse` or `.touch`) is the device of the latest `pointer_down`, `pointer_move`, `pointer_up` or
+`hover`; read it inside the event. It is set only for the pointer that is delivered: a second finger, or a mouse while a
+finger is down, is dropped and changes nothing. A finger and a scripted touch are `.touch`, and so is a pen
+(`SDL_PEN_MOUSEID`: it taps like a finger and a feel should not show hover for it, so a hovering pen delivers no `hover`
+event at all; its contact is a `.touch` pointer). SDL's touch pseudo mouse
+(`SDL_TOUCH_MOUSEID`) is dropped, so a mouse event is a real mouse. A game with `gk_ui_controls`' `Config.auto_device`
+passes it to `Controls.pointerDownAs` so the controls follow the device.
+
 ### Mouse hover, wheel and cursors
 
 Set `Config.hover_and_wheel = true` to receive three more events; it is off by default and games that leave it off see

@@ -243,6 +243,8 @@ pub const Property = enum {
     mask_show_graphic,
     /// Keep what the mask hides and hide what it keeps.
     mask_invert,
+    /// Grows the hit rectangle by this many canvas pixels per side (horizontal, vertical); layout and paint stay.
+    hit_padding,
 };
 
 pub const Value = union(enum) {
@@ -470,6 +472,8 @@ pub const Node = struct {
     dynamic: DynamicPaint = .{},
     /// UI particle effect drawn at this node's place in the tree (docs/ui-stack.md, "UI particles").
     particles: ?Particles = null,
+    /// Canvas pixels the hit rectangle grows by on each side (horizontal, vertical). Layout and painting are unchanged.
+    hit_padding: [2]f32 = .{ 0, 0 },
 };
 
 /// Where a UI particle effect emits.
@@ -581,7 +585,7 @@ pub fn propertyType(prop: Property) std.meta.Tag(Value) {
         .wrap => .wrap,
         .max_lines => .count,
         .anchor => .anchor,
-        .pivot, .padding => .pair,
+        .pivot, .padding, .hit_padding => .pair,
         .layout => .layout,
         .ignore_layout, .visible, .clip, .ignore_safe_area, .mask, .mask_show_graphic, .mask_invert => .boolean,
         .alpha => .byte,
@@ -612,6 +616,7 @@ pub fn property(node: Node, prop: Property) ?Value {
         .pivot => .{ .pair = node.pivot },
         .rotation => .{ .number = node.rotation },
         .padding => .{ .pair = node.padding },
+        .hit_padding => .{ .pair = node.hit_padding },
         .layout => .{ .layout = node.layout },
         .gap => switch (node.layout) {
             .free => null,
@@ -771,7 +776,7 @@ pub fn validValue(prop: Property, v: Value) bool {
             else => nonnegative(bound),
         } else true,
         .pair => |p| nonnegative(p[0]) and nonnegative(p[1]) and
-            (prop == .padding or (p[0] <= 1 and p[1] <= 1)),
+            (prop == .padding or prop == .hit_padding or (p[0] <= 1 and p[1] <= 1)),
         .layout => |layout| switch (layout) {
             .free => true,
             .row, .column => |stack| std.math.isFinite(stack.gap) and stack.align_cross != .space_between,

@@ -576,6 +576,11 @@ have golden traces from GabCore's Wave 5 extraction.
     volume-to-dB with a −80 floor.
   - **Legacy FSM.**
 - **GabKit shape:** `ui_policy` module. The pure functions and small state machines are exported as `gk_ui_*`.
+- **U9 update:** `ui_policy.button` also holds the Zig timing core of GabKit UI buttons (`Behavior` = tap, hold-confirm,
+  repeat; `Press`, `nextInterval`). It is a separate core: the legacy scalar functions and the `Button` struct behind
+  `gk_button_*` are unchanged (their C# goldens still pass; the legacy repeat restarts its clock after each repeat and
+  hold progress is unclamped, NaN at zero time, which `Press` deliberately does not do). `gk_ui_controls` drives
+  `Press` (docs/ui-stack.md "Button behaviours and feel").
 
 ### D2–D7. Core runtime services, policy cores only
 

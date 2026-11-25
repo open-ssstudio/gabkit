@@ -259,6 +259,9 @@ const Pointer = union(enum) {
     touch: struct { device: sdl.SDL_TouchID, finger: sdl.SDL_FingerID },
 };
 
+/// What produced a pointer event.
+pub const PointerDevice = enum { mouse, touch };
+
 pub const Context = struct {
     window: *sdl.SDL_Window,
     device: host.gpu.Device,
@@ -266,6 +269,9 @@ pub const Context = struct {
     pointer: input.Tracker,
     origin: u64,
     active_pointer: ?Pointer = null,
+    /// The device of the latest `pointer_down`, `pointer_move`, `pointer_up` or `hover` (read it inside that event): a
+    /// finger or a scripted touch is `.touch`; the touch pseudo mouse SDL adds is dropped, so a mouse event is a mouse.
+    pointer_device: PointerDevice = .mouse,
     stop: bool = false,
     /// On-screen keyboard height in drawable pixels from the window bottom; 0 when hidden and on desktop.
     keyboard_inset: f32 = 0,
@@ -893,7 +899,11 @@ pub fn Callbacks(comptime Game: type) type {
                 sdl.SDL_EVENT_MOUSE_MOTION => {
                     if (e.motion.which == sdl.SDL_TOUCH_MOUSEID) return;
                     const position = mousePosition(ctx.metrics, e.motion.x, e.motion.y);
-                    if (ctx.hover_and_wheel and ctx.active_pointer == null) try state.game.event(ctx, .{ .hover = position });
+                    // A hovering pen is not a mouse: it gets no hover (a touch screen shows none); only its contact is a pointer.
+                    if (ctx.hover_and_wheel and ctx.active_pointer == null and e.motion.which != sdl.SDL_PEN_MOUSEID) {
+                        ctx.pointer_device = .mouse;
+                        try state.game.event(ctx, .{ .hover = position });
+                    }
                     try pointerEvent(state, .{ .mouse = e.motion.which }, .move, position, e.motion.timestamp);
                 },
                 sdl.SDL_EVENT_WINDOW_MOUSE_LEAVE => if (ctx.hover_and_wheel and e.window.windowID == sdl.SDL_GetWindowID(ctx.window))
@@ -933,9 +943,12 @@ pub fn Callbacks(comptime Game: type) type {
             // Under a fixed step every pointer event, real ones too, is stamped with simulated time, so the tracker never
             // compares SDL's wall clock with frame time.
             const t = if (ctx.agent.fixed_hz != null) seconds(ctx.agent.timeNs()) else seconds(time -| ctx.origin);
+            // The device is the one of the pointer that is delivered: a second finger, or a mouse while one is down, is
+            // dropped and must not change what the event in progress reads.
             if (action == .down) {
                 ctx.alt_alone = false;
                 if (ctx.active_pointer != null) return;
+                ctx.pointer_device = deviceOf(id);
                 ctx.agent.recordDown(pos);
                 ctx.agent.press_frame = ctx.agent.frame;
                 ctx.active_pointer = id;
@@ -944,6 +957,7 @@ pub fn Callbacks(comptime Game: type) type {
                 return;
             }
             if (!std.meta.eql(ctx.active_pointer orelse return, id)) return;
+            ctx.pointer_device = deviceOf(id);
             switch (action) {
                 .down => unreachable,
                 .move => try state.game.event(ctx, .{ .pointer_move = ctx.pointer.peek(pos, t) }),
@@ -955,6 +969,14 @@ pub fn Callbacks(comptime Game: type) type {
                 },
                 .cancel => try cancelPointer(state),
             }
+        }
+
+        /// A pen (`SDL_PEN_MOUSEID`) counts as touch: it has no hover reaction a feel should show, and it taps like a finger.
+        fn deviceOf(id: Pointer) PointerDevice {
+            return switch (id) {
+                .mouse => |which| if (which == sdl.SDL_PEN_MOUSEID) .touch else .mouse,
+                .touch => .touch,
+            };
         }
 
         fn cancelPointer(state: *State) !void {
@@ -1424,6 +1446,44 @@ test "hover, leave and wheel are delivered only when asked for, and the wheel pa
     _ = C.event(&rig.state, &up);
     _ = C.event(&rig.state, &motion);
     try std.testing.expectEqualSlices(Fake.Tag, &.{ .pointer_down, .pointer_move, .pointer_up, .hover }, Fake.log[0..Fake.len]);
+}
+
+test "a pen is touch: its contact is a touch pointer, and hovering over the screen delivers no hover" {
+    const Fake = struct {
+        const Tag = std.meta.Tag(Event);
+        var log: [8]Tag = undefined;
+        var len: usize = 0;
+        var device: PointerDevice = .mouse;
+        pub fn event(_: *@This(), ctx: *Context, payload: Event) !void {
+            log[len] = payload;
+            len += 1;
+            device = ctx.pointer_device;
+        }
+        pub fn tick(_: *@This(), _: *Context, _: f32) !void {}
+        pub fn frame(_: *@This(), _: *Context, _: f32) !void {}
+    };
+    var rig: AgentRig(Fake) = undefined;
+    try rig.init(agent_test_policy);
+    defer rig.deinit();
+    const C = AgentRig(Fake).C;
+    rig.state.ctx.hover_and_wheel = true;
+    Fake.len = 0;
+    var hover: sdl.SDL_Event = .{ .motion = .{ .type = sdl.SDL_EVENT_MOUSE_MOTION, .which = sdl.SDL_PEN_MOUSEID, .x = 10, .y = 20 } };
+    _ = C.event(&rig.state, &hover);
+    try std.testing.expectEqual(0, Fake.len);
+    var down: sdl.SDL_Event = .{ .button = .{ .type = sdl.SDL_EVENT_MOUSE_BUTTON_DOWN, .which = sdl.SDL_PEN_MOUSEID, .button = sdl.SDL_BUTTON_LEFT, .x = 10, .y = 20 } };
+    _ = C.event(&rig.state, &down);
+    try std.testing.expectEqualSlices(Fake.Tag, &.{.pointer_down}, Fake.log[0..Fake.len]);
+    try std.testing.expectEqual(PointerDevice.touch, Fake.device);
+    // a real mouse's hover still arrives, as a mouse
+    var up = down;
+    up.button.type = sdl.SDL_EVENT_MOUSE_BUTTON_UP;
+    _ = C.event(&rig.state, &up);
+    Fake.len = 0;
+    var mouse: sdl.SDL_Event = .{ .motion = .{ .type = sdl.SDL_EVENT_MOUSE_MOTION, .which = 1, .x = 10, .y = 20 } };
+    _ = C.event(&rig.state, &mouse);
+    try std.testing.expectEqualSlices(Fake.Tag, &.{.hover}, Fake.log[0..Fake.len]);
+    try std.testing.expectEqual(PointerDevice.mouse, Fake.device);
 }
 
 test "the right button is delivered only when asked for, and never as a pointer" {

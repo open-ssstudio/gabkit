@@ -1,0 +1,57 @@
+.{
+    .kind = .component,
+    .name = "PadScroll",
+    .root = .{
+        .name = "PadScroll",
+        .size = .{ .w = 100, .h = 100 },
+        .children = .{
+            .{
+                .name = "Clip",
+                .size = .{ .w = 100, .h = 100 },
+                .clip = true,
+                .children = .{
+                    .{
+                        .name = "Inner",
+                        .size = .{ .w = 100, .h = .fit },
+                        .layout = .{ .column = .{} },
+                        .children = .{
+                            .{
+                                .name = "Row0",
+                                .size = .{ .w = 100, .h = 40 },
+                                .children = .{
+                                    .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } } },
+                                    .{ .name = "Buy", .instance = "Btn", .overrides = .{ .x = 10, .y = 5 } },
+                                },
+                            },
+                            .{
+                                .name = "Row1",
+                                .size = .{ .w = 100, .h = 40 },
+                                .children = .{
+                                    .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } } },
+                                    .{ .name = "Buy", .instance = "Btn", .overrides = .{ .x = 10, .y = 5 } },
+                                },
+                            },
+                            .{
+                                .name = "Row2",
+                                .size = .{ .w = 100, .h = 40 },
+                                .children = .{
+                                    .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } } },
+                                    .{ .name = "Buy", .instance = "Btn", .overrides = .{ .x = 10, .y = 5 } },
+                                },
+                            },
+                            .{
+                                .name = "Row3",
+                                .size = .{ .w = 100, .h = 40 },
+                                .children = .{
+                                    .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } } },
+                                    .{ .name = "Buy", .instance = "Btn", .overrides = .{ .x = 10, .y = 5 } },
+                                },
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    },
+    .behaviors = .{"scroll_view"},
+}

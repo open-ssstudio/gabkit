@@ -962,6 +962,95 @@ Demo and check: `cd host && zig build uiparticles-demo -- --shot out.png` (chest
 counts through an overlay host node, a button burst, a masked list with a looping sparkle per row, an effect under a
 rotating, breathing parent); `-- --video out.mp4 --seconds 8`, `-- --bench` and `-- --check` (part of `zig build test`).
 
+### Button behaviours and feel (U9)
+
+A `button` control (`kit.controls`, `ui/src/controls/button.zig`) has a **behaviour** and an optional **feel**. Both are
+set at bind time (`bindButton(id, behavior, feel)`) or later (`setBehavior`, `setFeel`); both are data.
+
+| Behaviour | Press | While held | Release |
+|---|---|---|---|
+| `tap` (default) | `pressed` | | `clicked` when released over the button, else `canceled` |
+| `.hold_confirm = .{ .duration }` | `pressed` | `hold_progress` (`value` 0..1) every `step`; reaching 1 raises `held` once | after `held`: nothing. Early: `hold_progress` 0, `hold_canceled`, `canceled`. **No click, ever**: a quick tap does nothing (it shows as `pressed`, `hold_progress` 0, `hold_canceled`, `canceled`) |
+| `.repeat = .{ .delay, .interval, .accel, .min }` | `pressed`, then `clicked` at once | after `delay`, `repeated` (`index` = n from 1) every `interval`; the interval is multiplied by `accel` after each repeat, never below `min` | nothing (it clicked on the press) |
+
+- The timing core is `ui_policy.button` (`Behavior`, `Press`, `nextInterval`). It is not behind the legacy C ABI scalar
+  functions and `Button` (`gk_button_*`), which keep their frozen behaviour and goldens. It sums time in f64 and fires repeats at fixed times, so any partition of the same
+  time gives the same counts (one 0.78 s step and 47 steps of 1/60 s both report the same repeats); one step reports at
+  most 64 repeats and drops the surplus after a stall.
+- Timing runs on the `dt` given to `Controls.step`: pass the real frame time. A paused game (game clock 0) still confirms
+  holds and repeats, and feel motions (`clock = .real`) still play.
+- One pointer captures a button as before. Leaving the button cancels a hold and stops a repeat for good (re-entering does
+  not resume). A drag past the slop over a scroll view cancels the press (`canceled`; a hold also `hold_canceled`). A
+  repeat inside a scroll view defers its first click: it comes on a tap's release, or with the delay, so a scroll drag
+  never clicks. Disabling the button (or an ancestor) mid-press cancels it.
+- Keyboard: Enter or Space on a focused hold or repeat button begins the same press (`pressed` without a position);
+  `keyUp(key)` ends it. The host must call `keyUp`; without it the hold runs until the focus moves, a pointer goes down
+  or the control is disabled. OS key repeats of the same key are ignored, and a button a pointer holds is not pressed
+  by the keyboard too. `tap` buttons click on key down as before.
+- `setBehavior` to a different behaviour ends the button's running presses (pointer and keyboard) with the old
+  behaviour's cancel events; the same behaviour is a no-op. `forget` of a button mid-press does the same. `rebind` (hot
+  reload) drops running presses without events.
+- Only `button` controls take a behaviour or a feel (`InvalidValue` for other kinds).
+
+**Feel** (`Feel`): `hover` and `press` are `Reaction`s (a `Pose` of paint scale, paint offset, rotation and tint, plus a
+`Timing` of duration and ease); `release` is the `Timing` of the return from the pressed pose (`out_back` or
+`out_elastic` give the spring-like settle); `cues` map each trigger to sound and haptic ids. `Feel.standard` is scale 0.92
+in 0.06 s `out_quad`, back in 0.25 s `out_back`. The poses are relative to a **rest pose**: read when the feel is set,
+per channel, from where the motions on that channel end (`Tree.motionEnd`: the real final value of a counted loop, a yoyo
+or an incremental one included, of the item that ends last in a sequence), else from the node's paint now (also when a
+motion loops endlessly: it has no end value), or `setFeelRest(id, Pose)` (grey while unaffordable, say). A temporary value
+(an entrance tween's start) is not captured, so a game that changes the paint on a channel the feel uses after an intro,
+or runs an endless motion on it, calls `setFeelRest`. A value a pose cannot hold (not
+finite, a scale of zero or less) becomes the identity for that channel and is counted in `feel_rest_rejected`. A non-uniform
+paint scale is kept (`Pose.stretch` is the vertical scale relative to `scale`). Press, hover and release compose on it:
+scales multiply, offsets and rotations add, tints multiply (a null tint is white). The feel **owns** only the paint channels
+its poses animate, and those the game sets with `setFeelRest` (a rest that was only captured is never written, cancelled or
+counted as used; `Tree.setPaintChannels` cancels and writes just the owned ones): a game's motion on another channel, an
+endless tint pulse under a scale-only feel, keeps running, and a game that wants its own motion on an owned channel animates
+a parent or a child.
+It animates them as `gk_motion` tweens bound to the node (docs/motion.md), so a hover during a press or a press during a
+release retargets from the current value. A tween that cannot start (bank or bind table full), a removed or replaced feel,
+a `forget` of the control and a hot reload write the pose at once instead, so the node is never left mid-pose; without
+`setMotions` the poses apply at once. `setFeel` validates the feel (`InvalidValue` for a zero, negative or non-finite scale,
+a non-finite offset or rotation, a negative or non-finite duration); replacing a feel puts the node back to rest first and
+raises no hover cue for a mouse already over the button.
+`Controls.setMotions(&bank)` gives the bank (it must outlive the controls and the screen); the host steps it and calls
+`applyMotions` as for any motion. `setFeel`
+reserves four bind slots per feel button (`Screen.reserveMotionBinds`); a motion that cannot start is counted in
+`feel_dropped`. Feel motions carry `Options.user = feel_user`, so a host draining the bank's events can skip them.
+Assumed: no spring-solver reaction (`ui_policy.spring` has a different clock model); `out_back` and `out_elastic` are the
+spring look.
+
+**Sound and haptics are ids, not calls.** Every trigger that has a non-zero id raises a `cue` event
+(`Event.cue` = `hover`, `press`, `click`, `held`, `repeat`, `canceled` or `rejected`, with `Event.sound` and
+`Event.haptic`); the host plays them. No audio or haptic dependency enters the UI, a feel is plain data, and a game with no
+audio ignores the events. `rejected` is a press on a disabled button.
+
+**Mouse or touch** is runtime state. Hover (and so the hover reaction and cue) only comes from a mouse. Without
+`Config.auto_device` the device is `Config.device` until `setDevice`. With it, `hover` marks the mouse, and
+`pointerDownAs(.touch | .mouse, ...)` names the device of a press; the SDL host gives it as `ctx.pointer_device`
+(docs/host.md "Pointer device"; the touch pseudo mouse never arrives as a mouse).
+A touch press after mouse use clears the hover, and the next `hover` brings the mouse back.
+
+**Hit padding** (`.hit_padding = .{ x, y }`, canvas px each side, default 0, non-negative) grows a node's own touch and
+click area without moving layout or paint. `Screen.hitTest` searches in two passes: the real rects first, then padding.
+Padding wins only against a real hit that is painted behind the padded node (earlier in paint order; a descendant of the
+real hit is in front of it), so it never clicks through an overlay: a dialog drawn after a padded button takes the tap even
+inside the button's padding. The padding of a node beats the real rects of its own ancestors (a tap near a small icon lands
+on it, not on its panel); any other real hit behind it wins, so a padded sibling never takes a tap that lands on another
+node's real rect. A host that knows which nodes take input passes `hit.Blocks` (`Screen.hitTestWith`): decorative real
+rects behind the padded node (a backdrop behind the icon) then give way too. `Controls` does: a real hit on a control
+(a press target) wins, anything else, a backdrop, a panel, a scroll view or a list row's background, does not. Padding is
+not ink: it never extends a clip, a parent's bounds or paint culling (a scrolled-out list item is not reachable by its
+padding), and a node whose real rect is culled has no padding. Under a host `hit_policy` (Gum's rule) padding outside the
+parent's rect is unreachable. Children keep their painted bounds and clip, and a paint scale or rotation of the node
+scales the padding with it. It is a node property (editor Inspector row "Hit padding", `set`,
+state patches), wire format v10 (see [ui-bin.md](formats/ui-bin.md)).
+
+Recipe and check: `cd host && zig build button-demo` (window; Tab, Enter, Space too), `-- --shot FILE.png`,
+`-- --video FILE.mp4 --seconds S`, `-- --check` (part of `zig build test`; asserts the poses, the hold fill, the repeat
+gaps, the padded hit and that input, step and poll allocate nothing).
+
 ### View navigation
 
 `ui_policy.navigation.ViewNavigator` emits host operations. `requestSwitch` rewinds history to a

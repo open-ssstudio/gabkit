@@ -1,4 +1,4 @@
-//! Little-endian GKUI v4 to v9. See docs/formats/ui-bin.md.
+//! Little-endian GKUI v4 to v10. See docs/formats/ui-bin.md.
 const std = @import("std");
 const schema = @import("schema.zig");
 const Hash = @import("gk_hash").XxHash3;
@@ -8,10 +8,11 @@ pub const magic = "GKUI";
 const scaler_version: u16 = 5;
 const dynamic_version: u16 = 6;
 pub const transition_version: u16 = 7;
-const mask_version: u16 = 8;
+pub const mask_version: u16 = 8;
 const particles_version: u16 = 9;
+pub const hit_padding_version: u16 = 10;
 /// Latest supported version. wireVersion chooses the lowest version that can represent the model.
-pub const version: u16 = particles_version;
+pub const version: u16 = hit_padding_version;
 const letterbox_version: u16 = 4;
 const letterbox_schema_id: u64 = 0xfd3b53c3ff3fc2ff;
 const text = @import("gk_ui_text_api");
@@ -204,6 +205,7 @@ fn fieldVersion(comptime T: type, comptime name: []const u8) u16 {
     if (T == schema.Node and std.mem.eql(u8, name, "dynamic")) return dynamic_version;
     if (T == schema.Node and isMaskField(name)) return mask_version;
     if (T == schema.Node and std.mem.eql(u8, name, "particles")) return particles_version;
+    if (T == schema.Node and std.mem.eql(u8, name, "hit_padding")) return hit_padding_version;
     if ((T == Document and std.mem.eql(u8, name, "scaler")) or
         (T == schema.Node and std.mem.eql(u8, name, "ignore_safe_area"))) return scaler_version;
     return 1;
@@ -251,6 +253,7 @@ fn signature(comptime T: type, comptime wire_version: u16) []const u8 {
             for (info.field_names) |name| {
                 if (wire_version < scaler_version and T == schema.Property and std.mem.eql(u8, name, "ignore_safe_area")) continue;
                 if (wire_version < mask_version and T == schema.Property and isMaskField(name)) continue;
+                if (wire_version < hit_padding_version and T == schema.Property and std.mem.eql(u8, name, "hit_padding")) continue;
                 tags = tags ++ std.fmt.comptimePrint("{s}={d};", .{ name, @backingInt(@field(T, name)) });
             }
             break :blk tags ++ "}";
@@ -270,16 +273,42 @@ fn schemaId(comptime wire_version: u16) u64 {
 }
 
 const particles_schema_id: u64 = 0x8cbe1ee5859f6713;
-/// The current format's id; follows `version`.
-const schema_id = schemaId(version);
+const hit_padding_schema_id: u64 = 0x33d9ddab93ad7caf;
 comptime {
     if (schemaId(particles_version) != particles_schema_id)
         @compileError("GKUI v9 schema changed");
 }
 const mask_schema_id: u64 = 0xe49465153f3ef9ee;
 comptime {
+    if (version != hit_padding_version) @compileError("pin the schema id of the new wire version");
+}
+comptime {
+    if (schemaId(hit_padding_version) != hit_padding_schema_id)
+        @compileError("GKUI v10 schema changed");
+}
+comptime {
     if (schemaId(mask_version) != mask_schema_id)
         @compileError("GKUI v8 schema changed");
+}
+fn hitPaddingBits() u64 {
+    return schema.propertyBit(.hit_padding);
+}
+
+/// True when the model needs a v10 field or property tag anywhere a property can be named.
+pub fn usesHitPadding(model: Model) bool {
+    for (model.documents) |doc| {
+        for (doc.exposes) |exposure| if (exposure.prop == .hit_padding) return true;
+        for (doc.states) |category| for (category.states) |state| {
+            for (state.set) |patch| if (patch.prop == .hit_padding) return true;
+            for (state.reset) |reset| if (reset.prop == .hit_padding) return true;
+        };
+    }
+    for (model.nodes) |node| {
+        const local = node.local;
+        if (local.hit_padding[0] != 0 or local.hit_padding[1] != 0 or local.authored_defaults & hitPaddingBits() != 0) return true;
+        for (local.overrides) |patch| if (patch.prop == .hit_padding) return true;
+    }
+    return false;
 }
 const dynamic_schema_id: u64 = 0xa918da2db9bfb51a;
 const transition_schema_id: u64 = 0xcf3a0152aa676314;
@@ -357,6 +386,7 @@ pub fn usesParticles(model: Model) bool {
 }
 
 fn wireVersion(model: Model) u16 {
+    if (usesHitPadding(model)) return hit_padding_version;
     if (usesParticles(model)) return particles_version;
     if (usesMask(model)) return mask_version;
     for (model.documents) |doc| for (doc.states) |category| {
@@ -381,13 +411,16 @@ fn wireVersion(model: Model) u16 {
 }
 
 /// Returns owned deterministic bytes.
-pub fn write(gpa: Allocator, model: Model) Encoder.Error![]align(8) u8 {
+pub inline fn write(gpa: Allocator, model: Model) Encoder.Error![]align(8) u8 {
+    return writeAt(gpa, model, wireVersion(model));
+}
+
+fn writeAt(gpa: Allocator, model: Model, wire_version: u16) Encoder.Error![]align(8) u8 {
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
     for (model.documents) |doc| {
         if (!doc.scaler.valid()) return error.InvalidModel;
     }
-    const wire_version = wireVersion(model);
     var w: Encoder = .{ .arena = scratch.allocator(), .wire_version = wire_version };
     if (!model.rich_catalog.ordered()) return error.InvalidModel;
     try encodeValue(&w, model.rich_catalog);
@@ -409,6 +442,7 @@ pub fn write(gpa: Allocator, model: Model) Encoder.Error![]align(8) u8 {
         transition_version => transition_schema_id,
         mask_version => mask_schema_id,
         particles_version => particles_schema_id,
+        hit_padding_version => hit_padding_schema_id,
         else => unreachable,
     });
     @memcpy(bytes[header_size..pool_off], w.bytes.items);
@@ -552,6 +586,7 @@ const Decoder = struct {
                 if (T == schema.Property and tag == .rotation and r.wire_version < 4) return error.BadUiBinary;
                 if (T == schema.Property and tag == .ignore_safe_area and r.wire_version < scaler_version) return error.BadUiBinary;
                 if (T == schema.Property and isMaskProperty(tag) and r.wire_version < mask_version) return error.BadUiBinary;
+                if (T == schema.Property and tag == .hit_padding and r.wire_version < hit_padding_version) return error.BadUiBinary;
                 break :blk tag;
             },
             .optional => |info| if (try r.flag()) try r.value(info.child) else null,
@@ -571,6 +606,7 @@ const Decoder = struct {
                     7 => comptime minimumSize(info.child, transition_version),
                     8 => comptime minimumSize(info.child, mask_version),
                     particles_version => comptime minimumSize(info.child, particles_version),
+                    hit_padding_version => comptime minimumSize(info.child, hit_padding_version),
                     else => unreachable,
                 };
                 if (n > (r.records.len - r.pos) / minimum) return error.BadUiBinary;
@@ -604,6 +640,8 @@ const Decoder = struct {
                 if (T == schema.Node and r.wire_version < scaler_version and
                     out.authored_defaults & schema.propertyBit(.ignore_safe_area) != 0) return error.BadUiBinary;
                 if (T == schema.Node and r.wire_version < mask_version and out.authored_defaults & maskBits() != 0)
+                    return error.BadUiBinary;
+                if (T == schema.Node and r.wire_version < hit_padding_version and out.authored_defaults & hitPaddingBits() != 0)
                     return error.BadUiBinary;
                 break :blk out;
             },
@@ -666,6 +704,7 @@ fn decode(gpa: Allocator, arena: Allocator, bytes: []const u8, owned: ?*WireOwne
         transition_version => transition_schema_id,
         mask_version => mask_schema_id,
         particles_version => particles_schema_id,
+        hit_padding_version => hit_padding_schema_id,
         else => return error.BadUiBinary,
     };
     const pool_off = get(u32, bytes, 20);
@@ -2122,11 +2161,54 @@ test "an authored bleed flag or property reference alone forces v5" {
     try std.testing.expectEqualDeep(model, try read(a, arena.allocator(), exposed));
 }
 
+test "v10 carries particles and hit padding; particles alone stay v9 and a v9 blob may not name hit_padding" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var model = testFixture();
+    var nodes = model.nodes[0..3].* ++ [_]Node{
+        .{ .end = 4, .component = null, .local = .{ .name = "Coins" } },
+    };
+    nodes[2].end = 4;
+    model.nodes = &nodes;
+    nodes[3].local.particles = .{ .effect = "coin" };
+    const particles_only = try write(a, model);
+    defer a.free(particles_only);
+    try std.testing.expectEqual(particles_version, get(u16, particles_only, 4));
+    try std.testing.expectEqual(particles_schema_id, get(u64, particles_only, 24));
+    try std.testing.expectEqualDeep(model, try read(a, arena.allocator(), particles_only));
+
+    nodes[3].local.hit_padding = .{ 6, 4 };
+    const both = try write(a, model);
+    defer a.free(both);
+    try std.testing.expectEqual(hit_padding_version, get(u16, both, 4));
+    try std.testing.expectEqual(hit_padding_schema_id, get(u64, both, 24));
+    const back = try read(a, arena.allocator(), both);
+    try std.testing.expectEqualDeep(model, back);
+    try std.testing.expectEqual([2]f32{ 6, 4 }, back.nodes[3].local.hit_padding);
+    try std.testing.expectEqualStrings("coin", back.nodes[3].local.particles.?.effect);
+
+    // a v9 blob (particles) whose document names the hit_padding property is rejected by the reader
+    nodes[3].local.hit_padding = .{ 0, 0 };
+    var docs = model.documents[0..2].*;
+    model.documents = &docs;
+    docs[0].exposes = &.{.{ .name = "pad", .prop = .hit_padding }};
+    const forged = try writeAt(a, model, particles_version);
+    defer a.free(forged);
+    try std.testing.expectEqual(particles_version, get(u16, forged, 4));
+    try std.testing.expectError(error.BadUiBinary, read(a, arena.allocator(), forged));
+    // at v10 the same model is fine
+    const fine = try write(a, model);
+    defer a.free(fine);
+    try std.testing.expectEqual(hit_padding_version, get(u16, fine, 4));
+    _ = try read(a, arena.allocator(), fine);
+}
+
 test "schema changes have a separate read error" {
     const a = std.testing.allocator;
     const bytes = try write(a, testFixture());
     defer a.free(bytes);
-    put(u64, bytes, 24, schema_id ^ 1);
+    put(u64, bytes, 24, hit_padding_schema_id ^ 1);
     refreshHash(bytes);
     try std.testing.expectError(error.SchemaMismatch, read(a, a, bytes));
 }
@@ -2355,4 +2437,34 @@ test "v6 persists a dynamic paint hint through the baked model" {
     defer a.free(bytes);
     try std.testing.expectEqual(@as(u16, 6), get(u16, bytes, 4));
     try std.testing.expectEqualDeep(model, try read(a, arena.allocator(), bytes));
+}
+
+test "a v8 blob that names the hit_padding property is rejected" {
+    const a = std.testing.allocator;
+    const nodes: []const Node = &.{.{ .end = 1, .component = null, .local = .{ .name = "Root" } }};
+    const with = struct {
+        fn bytes(g: std.mem.Allocator, prop: schema.Property, ns: []const Node) ![]align(8) u8 {
+            const doc: Document = .{ .name = "Screen", .kind = .screen, .canvas = .{ 200, 200 }, .base = null, .root = 0, .exposes = &.{.{ .name = "p", .prop = prop }}, .states = &.{}, .behaviors = &.{} };
+            return write(g, .{ .textures = &.{}, .documents = &.{doc}, .nodes = ns });
+        }
+    };
+    const one = try with.bytes(a, .alpha, nodes);
+    defer a.free(one);
+    const two = try with.bytes(a, .w, nodes);
+    defer a.free(two);
+    try std.testing.expect(get(u16, one, 4) <= mask_version);
+    try std.testing.expectEqual(one.len, two.len);
+    // The two blobs differ in exactly the property's word: put the v9 property there.
+    var at: ?usize = null;
+    var i: usize = header_size;
+    while (i + 4 <= one.len) : (i += 4) {
+        if (get(u32, one, i) != get(u32, two, i)) {
+            try std.testing.expectEqual(@as(?usize, null), at);
+            at = i;
+        }
+    }
+    put(u32, one, at.?, @intFromEnum(schema.Property.hit_padding));
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    try std.testing.expectError(error.BadUiBinary, read(a, arena.allocator(), one));
 }

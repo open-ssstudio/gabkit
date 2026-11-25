@@ -1754,6 +1754,7 @@ const Editor = struct {
         try e.rowChoice("Anchor", .anchor, schema.Anchor, np.anchor, .top_start);
         if (np.pivot[0] != 0 or np.pivot[1] != 0) try e.rowVec2("Pivot", np.pivot);
         try e.addBound(.{ .name = "Padding", .kind = .vec2, .value = .{ .vec2 = np.padding }, .default = .{ .vec2 = .{ 0, 0 } }, .min = -10000, .max = 10000, .step = 1, .decimals = 1 }, .padding);
+        try e.addBound(.{ .name = "Hit padding", .kind = .vec2, .value = .{ .vec2 = np.hit_padding }, .default = .{ .vec2 = .{ 0, 0 } }, .min = 0, .max = 10000, .step = 1, .decimals = 1, .desc = "Grows the touch and click area by x, y canvas pixels on each side; the layout does not change." }, .hit_padding);
         switch (np.layout) {
             .free => {},
             .row, .column => |st| try e.rowStr("Layout", "{s}, gap {d}", .{ @tagName(np.layout), st.gap }),
@@ -3357,7 +3358,7 @@ const Editor = struct {
                 .choice => |i| if (edit.enumAt(ui.text_api.Wrap, i)) |x| .{ .wrap = x } else null,
                 else => null,
             },
-            .padding => switch (v) {
+            .padding, .hit_padding => switch (v) {
                 .vec2 => |p| .{ .pair = p },
                 else => null,
             },

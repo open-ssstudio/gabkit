@@ -180,8 +180,15 @@
 //! false (Tab then moves focus; Escape cancels the input and `blur` ends the focus); text and IME go straight to
 //! the `TextInput`. Call `blur` after `submitted` or `canceled` to drop the focus.
 //!
+//! Button behaviours and feel (U9, `button.zig`; docs/ui-stack.md "Button behaviours and feel"): `setBehavior` makes a
+//! button `tap` (default), `hold_confirm` (`hold_progress`, `held`, `hold_canceled`; no click on release) or `repeat`
+//! (`clicked` at once, then `repeated`). `setFeel` gives it hover, press and release reactions (`gk_motion` tweens on the
+//! real clock; `setMotions` gives the bank) and sound and haptic ids that come out as `cue` events. `step(dt)` takes the
+//! real frame time; `keyUp` ends a keyboard hold; `Config.auto_device` and `pointerDownAs` pick mouse or touch at runtime.
+//!
 //! Hit testing: `Config.hit_policy` is passed to every `Screen.hitTest`, so a host that lets some nodes (a transparent
-//! overlay) pass input through uses the same policy here. Null is the plain frontmost-node test.
+//! overlay) pass input through uses the same policy here. Null is the plain frontmost-node test. Hit padding gives way
+//! to the real area of any node inside a control, and beats decorative nodes (see `hit.Blocks`).
 //!
 //! Runtime items: call `bindTree` on an item's root after `Screen.addItem` and `forget` on it before (or after)
 //! `Screen.removeItem`; `forget` drops the controls of the subtree and of every removed node, clears the focus, hover
@@ -195,7 +202,7 @@
 //! `TextInput.init` yourself (see `Report.structure_changed`).
 //!
 //! Allocation: `init`, `bind`, `bindTree`, `forget`, `rebind`, `setRadioGroup`, `setRows`, `setMultiSelect`, `setCount`
-//! of a multi list, `setDropdown`, `setTooltipNode` and the first `setEnabled(id, false)` of
+//! of a multi list, `setDropdown`, `setTooltipNode`, `setFeel` (the screen's motion bind table) and the first `setEnabled(id, false)` of
 //! a node allocate (a node's path is kept for `rebind`), as do `setMenuPopups`, `setMenuBar`, `setPalette` and binding a menu
 //! bar, splitter or colour picker (their part lists). Pointer, hover, wheel, key, `step`, `poll` and the setters
 //! allocate nothing once the tree and its layout are warm; the event queue is a fixed ring (`Config.event_capacity`,
@@ -215,12 +222,21 @@ const props = @import("props.zig");
 const menus = @import("menus.zig");
 const panels = @import("panels.zig");
 const color = @import("color.zig");
+const btn = @import("button.zig");
 const Allocator = std.mem.Allocator;
 const Tree = ui.tree.Tree;
 const Index = ui.tree.Index;
 pub const Id = ui.host.Id;
 pub const Key = text_input.Key;
 pub const Mods = text_input.Mods;
+/// U9: what holding a button does, and its optional feel (see `button.zig`).
+pub const Behavior = btn.Behavior;
+pub const Feel = btn.Feel;
+pub const Pose = btn.Pose;
+pub const Reaction = btn.Reaction;
+pub const Timing = btn.Timing;
+pub const Cue = btn.Cue;
+pub const feel_user = btn.feel_user;
 
 pub const Error = ui.tree.Error || ui.layout.Error || error{
     /// `bind`: a scroll view needs its `Clip` and `Inner` nodes, a tab group at least `Tab1`.
@@ -310,6 +326,19 @@ pub const EventKind = enum {
     /// packed 0xRRGGBBAA (`color.unpack`).
     color_changed,
     color_committed,
+    /// A `hold_confirm` button is held: `Event.value` is the progress 0..1, every `step` while holding (the step that
+    /// completes it reports 1 and then `held`). An early end reports 0 once, then `hold_canceled`.
+    hold_progress,
+    /// A `hold_confirm` hold reached its duration; once per press. The release after it raises nothing.
+    held,
+    /// A `hold_confirm` press ended early: released, left the button, scrolled away, or the button was disabled.
+    hold_canceled,
+    /// A `repeat` button repeated: `Event.index` counts the repeats of this press from 1 (the press itself raised
+    /// `clicked`).
+    repeated,
+    /// A feel cue the host maps to sound and haptics: `Event.cue` says which trigger, `Event.sound` and `Event.haptic`
+    /// are the ids the `Feel` gave it (zero for none).
+    cue,
 };
 
 pub const Event = struct {
@@ -332,6 +361,10 @@ pub const Event = struct {
     aux: u32 = 0,
     /// `prop_changed` and `prop_committed`: the new value of property `index`.
     prop: props.Value = .none,
+    /// `cue`: the trigger and the ids of the feel.
+    cue: btn.Cue = .press,
+    sound: u32 = 0,
+    haptic: u32 = 0,
 };
 
 pub const Device = enum {
@@ -357,6 +390,9 @@ pub const Config = struct {
     tooltip_bytes: usize = 128,
     /// Seconds a mouse rests on a menu item with a submenu before the submenu opens.
     submenu_delay: f32 = 0.3,
+    /// The device follows the input: a `hover` call is a mouse, and `pointerDownAs` names the device of a press. Off,
+    /// `device` is fixed until `setDevice`.
+    auto_device: bool = false,
 };
 
 /// The cursor shape a pointer over a splitter's divider asks for (`Controls.cursorHint`).
@@ -365,7 +401,7 @@ pub const Cursor = enum { resize_ew, resize_ns };
 const max_pointers = 4;
 
 const Dialect = enum { auto, native, gum };
-const Base = enum { enabled, highlighted, pushed, disabled, focused };
+pub const Base = enum { enabled, highlighted, pushed, disabled, focused };
 const Visual = struct { base: Base, checked: ?bool };
 
 pub const Control = struct {
@@ -402,6 +438,13 @@ pub const Control = struct {
     thumb: Id = 0,
     /// Borrowed; shown by the tooltip node while the mouse rests on the control.
     tooltip: []const u8 = "",
+    /// Button: what holding does (`setBehavior`), and the optional reactions and cues (`setFeel`, borrowed).
+    behavior: Behavior = .tap,
+    feel: ?*const Feel = null,
+    feel_state: btn.State = .rest,
+    /// The pose the feel's reactions compose on (see `setFeelRest`) and the paint channels the feel owns.
+    feel_rest: Pose = .{},
+    feel_used: btn.Used = .{},
     applied: ?Visual = null,
     /// The document lacks the `focused` state for this `checked` value (false, true, null): focus shows as hover or
     /// enabled instead.
@@ -434,6 +477,8 @@ const Slot = struct {
     grab: f32 = 0,
     /// The press is on a text input inside a scroll view: focus and `pressed` wait for the release.
     deferred: bool = false,
+    /// The timing of a hold-to-confirm or repeat press on `press`.
+    live: btn.Live = .{},
     last_x: f32 = 0,
     last_y: f32 = 0,
 };
@@ -466,6 +511,16 @@ pub const Controls = struct {
     /// A grid row changed a state in the middle of a list sync: `finish` refreshes the visuals once at its end.
     need_refresh: bool = false,
     menus: menus.State = .{},
+    /// The bank the feel motions run in (`setMotions`); null applies the poses at once, without motion (cues still come).
+    motions: ?*ui.motion_bind.Motions = null,
+    /// Feel motions that could not start (bank full or bind table short).
+    feel_dropped: usize = 0,
+    /// Rest channels `setFeel` could not take (not finite, scale of zero or less): the identity was used instead.
+    feel_rest_rejected: usize = 0,
+    /// A keyboard press (Enter or Space on a focused hold or repeat button): the control, the key and its timing.
+    kb_ci: ?u32 = null,
+    kb_key: Key = .enter,
+    kb: btn.Live = .{},
 
     /// Binds every control the document's behaviors name, applies the initial visual states and allocates the event
     /// queue. `screen` must outlive the controls and not move.
@@ -876,7 +931,15 @@ pub const Controls = struct {
 
     /// Internal: shared with `widgets.zig`, not part of the API.
     pub fn hitAt(c: *Controls, x: f32, y: f32) Error!?Id {
-        return c.screen.hitTest(x, y, c.cfg.hit_policy);
+        return c.screen.hitTestWith(x, y, c.cfg.hit_policy, .{ .ptr = c, .blocks = blocksPadding });
+    }
+
+    /// A real hit on a control's own node (or inside it) behind a padded control takes the tap; everything else, a
+    /// backdrop, a panel, a scroll view and the rows' backgrounds in it, gives way to the padded control's hit padding.
+    /// What is painted in front of the padded control wins in any case (`hit.zig`).
+    fn blocksPadding(ptr: *anyopaque, id: Id) bool {
+        const c: *const Controls = @ptrCast(@alignCast(ptr));
+        return c.findPress(id) != null;
     }
 
     const Under = struct { ctl: ?u32, handler: ?Id };
@@ -922,6 +985,7 @@ pub const Controls = struct {
     /// A pointer went down at (`x`, `y`) in drawable pixels. `id` names the pointer until `pointerUp` or `pointerCancel`.
     pub fn pointerDown(c: *Controls, id: u32, x: f32, y: f32) Error!void {
         if (c.slotFor(id) != null) try c.pointerCancel(id);
+        if (c.kb_ci != null) try btn.keyEnd(c);
         const s = for (&c.slots) |*s| {
             if (!s.active) break s;
         } else return;
@@ -981,7 +1045,7 @@ pub const Controls = struct {
                     },
                     else => s.press = p,
                 }
-            };
+            } else if (!c.enabled(c.list.items[p].id)) btn.cue(c, p, .rejected);
             // A number field scrubs horizontally and leaves a mostly vertical drag to the scroll view around it.
             if ((s.drag == null or c.list.items[s.drag.?].kind == .number_field) and s.slide == null) if (c.findScroll(h)) |sc| if (c.enabled(c.list.items[sc].id) and !c.isCaptured(null, sc)) {
                 s.scroll = sc;
@@ -997,6 +1061,7 @@ pub const Controls = struct {
         }
         if (c.focus_ctl) |f| if (takesPressFocus(c.list.items[f].kind) and target != f) try c.setFocus(null);
         if (target) |p| if (!s.deferred) c.emit(.{ .kind = .pressed, .node = c.list.items[p].id, .pointer = id, .x = x, .y = y });
+        if (target) |p| if (c.list.items[p].kind == .button) try btn.begin(c, &s.live, p, id, x, y, s.scroll != null);
         if (target) |p| if (c.list.items[p].kind == .tree_view) {
             try tree.press(c, p, handler.?);
             // A press on an expander or on blank space below the rows drags nothing.
@@ -1016,6 +1081,7 @@ pub const Controls = struct {
         if (c.slotFor(id)) |s| {
             s.tracker.move(pos(x, y), c.time);
             s.over = if (s.press) |p| under == p else false;
+            if (!s.over and (s.live.active or s.live.wait)) if (s.press) |p| btn.interrupt(c, &s.live, p, id);
             if (s.slide) |p| try c.slideMove(p, x, y, s.grab);
             if (s.drag) |dp| if (!s.dragging and s.scroll != null and c.list.items[dp].kind == .number_field and s.tracker.isMoved()) {
                 const start = s.tracker.start;
@@ -1059,7 +1125,7 @@ pub const Controls = struct {
                 if (s.press) |p| {
                     s.press = null;
                     s.over = false;
-                    if (!s.deferred) c.emit(.{ .kind = .canceled, .node = c.list.items[p].id, .pointer = id, .x = x, .y = y });
+                    if (!s.deferred) btn.cancel(c, &s.live, p, id, x, y);
                 }
             }
             if (s.scrolling) {
@@ -1098,13 +1164,15 @@ pub const Controls = struct {
                 c.list.items[s.scroll.?].scroll.release(c.cfg.scroll);
             } else if (s.press) |p| {
                 const ctl = &c.list.items[p];
-                if (under == p and c.enabled(ctl.id)) {
+                const inside = under == p and c.enabled(ctl.id);
+                if (inside) {
                     if (s.deferred) {
                         try c.setFocus(p);
                         c.emit(.{ .kind = .pressed, .node = ctl.id, .pointer = id, .x = x, .y = y });
                     }
-                    try c.activate(p, id, x, y);
-                } else if (!s.deferred) c.emit(.{ .kind = .canceled, .node = ctl.id, .pointer = id, .x = x, .y = y });
+                    // A hold never clicks and a repeat clicked on the press: only `tap` clicks on the release.
+                    if (ctl.kind == .button and ctl.behavior != .tap) try btn.release(c, &s.live, p, id, x, y, true) else try c.activate(p, id, x, y);
+                } else if (!s.deferred) btn.cancel(c, &s.live, p, id, x, y);
             }
         }
         if (field) |f| try props.endScrub(c, f);
@@ -1142,7 +1210,7 @@ pub const Controls = struct {
                     tree.dragCancel(c, p);
                 } else c.emit(.{ .kind = .drag_end, .node = c.list.items[p].id, .pointer = id, .x = s.last_x, .y = s.last_y, .canceled = true });
             }
-            if (s.press) |p| if (!s.deferred) c.emit(.{ .kind = .canceled, .node = c.list.items[p].id, .pointer = id });
+            if (s.press) |p| if (!s.deferred) btn.cancel(c, &s.live, p, id, 0, 0);
         }
         try c.refreshAll();
         try c.finish();
@@ -1177,6 +1245,7 @@ pub const Controls = struct {
     /// A mouse with no button down is at (`x`, `y`): highlights the control under it and, after `tooltip_delay`, shows
     /// its tooltip. Ignored for touch.
     pub fn hover(c: *Controls, x: f32, y: f32) Error!void {
+        if (c.cfg.auto_device and c.cfg.device != .mouse) try c.setDevice(.mouse);
         if (c.cfg.device != .mouse) return;
         try menus.hover(c, x, y);
         const at = try c.underAt(x, y);
@@ -1193,6 +1262,13 @@ pub const Controls = struct {
         try widgets.tipHover(c, null, 0, 0);
         try c.refreshAll();
         try c.finish();
+    }
+
+    /// `pointerDown` from a known device: with `Config.auto_device` the device follows (a finger shows no hover, a
+    /// mouse does), without it the press just goes through.
+    pub fn pointerDownAs(c: *Controls, device: Device, id: u32, x: f32, y: f32) Error!void {
+        if (c.cfg.auto_device and c.cfg.device != device) try c.setDevice(device);
+        try c.pointerDown(id, x, y);
     }
 
     pub fn setDevice(c: *Controls, device: Device) Error!void {
@@ -1235,7 +1311,8 @@ pub const Controls = struct {
 
     // ── activation ───────────────────────────────────────────────────────────────────────────
 
-    fn activate(c: *Controls, ci: u32, pointer: u32, x: f32, y: f32) Error!void {
+    /// Internal: shared with `button.zig`, not part of the API.
+    pub fn activate(c: *Controls, ci: u32, pointer: u32, x: f32, y: f32) Error!void {
         const ctl = &c.list.items[ci];
         switch (ctl.kind) {
             .tab_group, .scroll_view, .slider, .menu_bar, .splitter, .color_picker, .color_area => {},
@@ -1251,6 +1328,7 @@ pub const Controls = struct {
             .text_input, .draggable => c.emit(.{ .kind = .clicked, .node = ctl.id, .pointer = pointer, .x = x, .y = y }),
             .button => {
                 c.emit(.{ .kind = .clicked, .node = ctl.id, .pointer = pointer, .x = x, .y = y });
+                btn.cue(c, ci, .click);
                 try c.selectTabFor(ctl.id);
                 try menus.barClicked(c, ctl.id);
                 try color.swatchClicked(c, ctl.id);
@@ -1382,6 +1460,14 @@ pub const Controls = struct {
         }
         switch (k) {
             .enter, .space => {
+                if (ctl.kind == .button and ctl.behavior != .tap) {
+                    // The OS repeating the key while it is down must not begin the press again.
+                    // A button a pointer holds is not pressed a second time.
+                    if (c.kb_ci == null and !c.isCaptured(f, null)) try btn.keyBegin(c, f, k);
+                    try c.refreshAll();
+                    try c.finish();
+                    return true;
+                }
                 try c.activate(f, 0, 0, 0);
                 try c.refreshAll();
                 try c.finish();
@@ -1391,6 +1477,17 @@ pub const Controls = struct {
             .right, .down => return c.arrow(f, false),
             else => return false,
         }
+    }
+
+    /// The key that began a keyboard hold or repeat (Enter or Space on a focused hold-to-confirm or repeat button) went
+    /// up: the hold completes or cancels, the repeat stops. Returns whether it ended one. A host that never calls it
+    /// leaves keyboard holds running until the focus moves or a pointer goes down.
+    pub fn keyUp(c: *Controls, k: Key) Error!bool {
+        if (c.kb_ci == null or c.kb_key != k) return false;
+        try btn.keyEnd(c);
+        try c.refreshAll();
+        try c.finish();
+        return true;
     }
 
     /// The focused control's node.
@@ -1416,6 +1513,7 @@ pub const Controls = struct {
 
     fn setFocus(c: *Controls, ci: ?u32) Error!void {
         if (c.focus_ctl == ci) return;
+        if (c.kb_ci != null) try btn.keyEnd(c);
         if (c.focus_ctl) |old| c.emit(.{ .kind = .focus_changed, .node = c.list.items[old].id });
         c.focus_ctl = ci;
         if (ci) |now| {
@@ -1597,6 +1695,13 @@ pub const Controls = struct {
         }
         if (!any) return;
         if (c.focus_ctl) |f| if (c.list.items[f].drop) c.emit(.{ .kind = .focus_changed, .node = c.list.items[f].id });
+        // A keyboard press on a dropped button ends like a cancelled press; one on a button that stays follows its index.
+        if (c.kb_ci) |k| {
+            if (c.list.items[k].drop) {
+                c.kb_ci = null;
+                btn.cancel(c, &c.kb, k, 0, 0, 0);
+            } else c.kb_ci = c.survivor(k);
+        }
         c.focus_ctl = c.survivor(c.focus_ctl);
         c.hover_ctl = c.survivor(c.hover_ctl);
         c.tip.ctl = c.survivor(c.tip.ctl);
@@ -1605,7 +1710,7 @@ pub const Controls = struct {
             // What a pointer cancel would have said about a press or drag that dies with its control.
             if (s.dragging and c.survivor(s.drag) == null)
                 c.emit(.{ .kind = .drag_end, .node = c.list.items[s.drag.?].id, .pointer = s.id, .x = s.last_x, .y = s.last_y, .canceled = true });
-            if (s.press) |p| if (c.list.items[p].drop and !s.deferred) c.emit(.{ .kind = .canceled, .node = c.list.items[p].id, .pointer = s.id });
+            if (s.press) |p| if (c.list.items[p].drop and !s.deferred) btn.cancel(c, &s.live, p, s.id, s.last_x, s.last_y);
             if (c.survivor(s.press) == null) {
                 s.press = null;
                 s.over = false;
@@ -1629,8 +1734,10 @@ pub const Controls = struct {
             s.slide = c.survivor(s.slide);
         }
         var w: usize = 0;
-        for (c.list.items) |*ctl| {
+        for (c.list.items, 0..) |*ctl, i| {
             if (ctl.drop) {
+                // The node may outlive its control: it returns to its rest pose.
+                btn.clear(c, @intCast(i));
                 c.release(ctl);
             } else {
                 c.list.items[w] = ctl.*;
@@ -1666,6 +1773,9 @@ pub const Controls = struct {
         c.by_id.clearRetainingCapacity();
         c.hover_ctl = null;
         c.focus_ctl = null;
+        // The presses die with the old controls: their indices mean nothing in the new list.
+        c.kb_ci = null;
+        c.kb = .{};
         c.popup_len = 0;
         menus.reset(c);
         c.tip = .{};
@@ -1686,6 +1796,9 @@ pub const Controls = struct {
             const n = &c.list.items[ci];
             if (n.kind != o.kind or n.carried) continue;
             n.carried = true;
+            n.behavior = o.behavior;
+            n.feel = o.feel;
+            if (o.feel != null) btn.adopt(c, ci, o.feel_rest, o.feel_used);
             n.checked = o.checked;
             n.three_state = o.three_state;
             if (n.group.len != 0) c.gpa.free(@constCast(n.group));
@@ -1749,6 +1862,75 @@ pub const Controls = struct {
     }
 
     // ── programmatic API ─────────────────────────────────────────────────────────────────────
+
+    /// What holding button `id` does (default `tap`). A different behaviour ends the button's running presses (pointer
+    /// and keyboard) with the cancel events of the old one (`canceled`, and `hold_canceled` for a hold in progress); a
+    /// pointer that is still down then does nothing more. The same behaviour changes nothing. Only buttons have
+    /// behaviours; `InvalidValue` for another kind or for a behaviour with a negative or non-finite number.
+    pub fn setBehavior(c: *Controls, id: Id, b: Behavior) Error!void {
+        if (!b.valid()) return error.InvalidValue;
+        const ci = c.controlOf(id) orelse return error.UnknownNode;
+        if (c.list.items[ci].kind != .button) return error.InvalidValue;
+        if (std.meta.eql(c.list.items[ci].behavior, b)) return;
+        btn.endPresses(c, ci);
+        c.list.items[ci].behavior = b;
+        try c.refreshAll();
+        try c.finish();
+    }
+
+    pub fn behaviorOf(c: *const Controls, id: Id) ?Behavior {
+        return c.list.items[c.controlOf(id) orelse return null].behavior;
+    }
+
+    /// Gives button `id` a feel (null removes it: the node returns to its rest pose). `feel` is borrowed. The rest pose
+    /// is read now, per channel: where a running motion on it ends, else the node's paint (`setFeelRest` changes it; call
+    /// it after an intro or any game paint change on a channel the feel uses). The feel owns only the paint channels it
+    /// uses; a feel it replaces first puts the node back to rest. Allocates
+    /// to size the screen's motion bind table (`Screen.reserveMotionBinds`) for four channels per feel button; needs
+    /// `setMotions` to animate (without a bank the poses apply at once). `InvalidValue` for a pose with a zero, negative
+    /// or non-finite scale or a non-finite offset or rotation, or a negative or non-finite duration.
+    pub fn setFeel(c: *Controls, id: Id, feel: ?*const Feel) Error!void {
+        const ci = c.controlOf(id) orelse return error.UnknownNode;
+        if (c.list.items[ci].kind != .button) return error.InvalidValue;
+        if (feel) |f| if (!f.valid()) return error.InvalidValue;
+        btn.clear(c, ci);
+        const ctl = &c.list.items[ci];
+        ctl.feel = null;
+        ctl.feel_rest = .{};
+        ctl.feel_used = .{};
+        ctl.feel_state = .rest;
+        if (feel) |f| {
+            ctl.feel = f;
+            errdefer ctl.feel = null;
+            try btn.reserve(c);
+            // The node moves to what it shows now (hovered, pressed) without a hover cue: the mouse did not just arrive.
+            btn.install(c, ci, f, c.desired(ci).base);
+        }
+        ctl.applied = null;
+        try c.refreshAll();
+    }
+
+    /// The rest pose of button `id`'s feel (the poses compose on it; a null tint is white). The node moves to it, with
+    /// the current reaction on top. `InvalidValue` for a button without a feel or an invalid pose.
+    pub fn setFeelRest(c: *Controls, id: Id, rest: Pose) Error!void {
+        const ci = c.controlOf(id) orelse return error.UnknownNode;
+        if (c.list.items[ci].kind != .button or c.list.items[ci].feel == null or !rest.valid()) return error.InvalidValue;
+        btn.setRest(c, ci, rest);
+    }
+
+    /// The motion bank the feels run in. The host steps it (`bank.step(dt_game, dt_real)`, then `screen.applyMotions()`);
+    /// it must outlive the controls and the screen (the screen's `deinit` releases its motions from the bank) and keep
+    /// its address. Feel motions run on the real clock and carry `feel_user`.
+    pub fn setMotions(c: *Controls, bank: ?*ui.motion_bind.Motions) void {
+        c.motions = bank;
+    }
+
+    /// Binds `id` as a button with a behaviour and feel in one call.
+    pub fn bindButton(c: *Controls, id: Id, b: Behavior, feel: ?*const Feel) Error!void {
+        try c.bind(id, .button);
+        try c.setBehavior(id, b);
+        if (feel != null) try c.setFeel(id, feel);
+    }
 
     /// `IsEnabled`: a disabled node disables the controls in its subtree (the `disabled` state) and drops their
     /// focus. The first `setEnabled(id, false)` of a node allocates (its path is kept for `rebind`); toggling it again
@@ -2244,6 +2426,7 @@ pub const Controls = struct {
         for (c.list.items, 0..) |*ctl, i| if (ctl.kind == .tree_view and ctl.tree != null) try tree.dragStep(c, @intCast(i), dt);
         try widgets.tipStep(c, dt);
         try menus.step(c, dt);
+        try btn.step(c, dt);
         try c.finish();
     }
 
@@ -2310,6 +2493,7 @@ pub const Controls = struct {
     }
 
     fn pushedOn(c: *const Controls, ci: u32) bool {
+        if (c.kb_ci == ci) return true;
         for (c.slots) |s| if (s.active and ((s.press == ci and s.over) or s.slide == ci or (s.dragging and s.drag == ci))) return true;
         return false;
     }
@@ -2319,8 +2503,9 @@ pub const Controls = struct {
         return false;
     }
 
-    /// True when an active pointer already holds the pressed control `press` or the scroll view `scroll_view`.
+    /// True when an active pointer (or the keyboard) already holds the pressed control `press` or the scroll view `scroll_view`.
     fn isCaptured(c: *const Controls, press: ?u32, scroll_view: ?u32) bool {
+        if (press != null and c.kb_ci == press) return true;
         for (c.slots) |s| {
             if (!s.active) continue;
             if (press != null and (s.press == press or s.drag == press or s.slide == press)) return true;
@@ -2347,6 +2532,7 @@ pub const Controls = struct {
             var v = c.desired(@intCast(i));
             if (ctl.applied) |a| if (a.base == v.base and a.checked == v.checked) continue;
             ctl.applied = v;
+            btn.follow(c, @intCast(i), v.base, true);
             if (try c.applyVisual(ctl, v) or v.base != .focused) continue;
             // No `focused` state for this value in the document: show what the control would without focus, now and
             // whenever it has this value.

@@ -66,6 +66,7 @@ fn withValue(n: schema.Node, prop: schema.Property, v: schema.Value) ?schema.Nod
         .anchor => o.anchor = v.anchor,
         .pivot => o.pivot = v.pair,
         .padding => o.padding = v.pair,
+        .hit_padding => o.hit_padding = v.pair,
         .layout => o.layout = v.layout,
         .gap => switch (o.layout) {
             .free => return null,
@@ -939,7 +940,7 @@ fn samples(prop: schema.Property) []const schema.Value {
         .x, .y => &.{ .{ .number = -8 }, .{ .number = 0.25 } },
         .anchor => &.{ .{ .anchor = .bottom }, .{ .anchor = .stretch } },
         .pivot => &.{ .{ .pair = .{ 0.5, 0.5 } }, .{ .pair = .{ 1, 0 } } },
-        .padding => &.{ .{ .pair = .{ 4, 8 } }, .{ .pair = .{ 0, 0 } } },
+        .padding, .hit_padding => &.{ .{ .pair = .{ 4, 8 } }, .{ .pair = .{ 0, 0 } } },
         .layout => &.{ .{ .layout = .free }, .{ .layout = .{ .column = .{ .gap = 6 } } } },
         .gap, .border, .border_scale, .line_height => &.{ .{ .number = 6 }, .{ .number = 1.5 } },
         .rotation => &.{ .{ .number = 45 }, .{ .number = -12.5 } },

@@ -430,6 +430,23 @@ pub fn build(b: *std.Build) void {
     motion_check.setCwd(b.path("."));
     test_step.dependOn(&motion_check.step);
 
+    // The button demo (U9): tap, hold-to-confirm and repeat buttons with a feel, and a padded small icon. Same flags as
+    // the motion demo; `--check` runs its scripted timeline headless.
+    const button_ui = gabkit_ui_build.addUiBake(b, native.ui, .{ .project = b.path("tools/button"), .out_name = "button.uib" });
+    const button_demo = addButtonDemo(b, native, button_ui);
+    b.installArtifact(button_demo);
+    const button_run = b.addRunArtifact(button_demo);
+    button_run.addPassthruArgs();
+    button_run.stdio = .inherit;
+    button_run.setCwd(b.path("."));
+    b.step("button-demo", "Run the GabKit button demo: button-demo -- [--shot out.png] [--video out.mp4 --seconds S] [--check]").dependOn(&button_run.step);
+    const button_debug = addButtonDemo(b, debug, button_ui);
+    const button_check = b.addRunArtifact(button_debug);
+    button_check.addArg("--check");
+    button_check.stdio = .inherit;
+    button_check.setCwd(b.path("."));
+    test_step.dependOn(&button_check.step);
+
     // The editor widgets demo (U4e): a tree view and a property grid. Same shape as the controls gallery.
     const dataviews = gabkit_ui_build.addUiBake(b, native.ui, .{ .project = b.path("tools/dataviews"), .out_name = "dataviews.uib" });
     const dataviews_demo = addDataviewsDemo(b, native, dataviews);
@@ -1351,6 +1368,15 @@ fn addMotionDemo(b: *std.Build, m: Modules, bake: gabkit_ui_build.UiBake) *std.B
     const exe = executable(b, m, "motion-demo", "tools/motion-demo.zig");
     exe.root_module.addAnonymousImport("motion.uib", .{ .root_source_file = bake.uib });
     exe.root_module.addAnonymousImport("white.png", .{ .root_source_file = b.path("tools/motion/white.png") });
+    return exe;
+}
+
+/// The button demo with its baked `.uib` and white texture embedded.
+fn addButtonDemo(b: *std.Build, m: Modules, bake: gabkit_ui_build.UiBake) *std.Build.Step.Compile {
+    const exe = executable(b, m, "button-demo", "tools/button-demo.zig");
+    exe.root_module.addImport("gk_ui_controls", m.ui.module("gk_ui_controls"));
+    exe.root_module.addAnonymousImport("button.uib", .{ .root_source_file = bake.uib });
+    exe.root_module.addAnonymousImport("white.png", .{ .root_source_file = b.path("tools/button/white.png") });
     return exe;
 }
 

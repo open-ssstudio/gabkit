@@ -691,10 +691,13 @@ fn updateInk(t: *Tree, id: Index) Error!void {
     if (n.p.visible) {
         if (n.text_dirty) try prepareText(t, n);
         var ink = n.own_ink;
+        // Hit padding is not drawn and not ink; the hit test's second pass finds it through this flag.
+        var padded = n.p.hit_padding[0] != 0 or n.p.hit_padding[1] != 0;
         var child = n.first;
         while (child) |i| : (child = t.nodes[i].next) {
             const c = &t.nodes[i];
             try updateInk(t, i);
+            if (c.p.visible and c.hit_padded) padded = true;
             // The scissor bounds descendants. The node's own commands precede it.
             if (c.p.visible) {
                 const bleed = t.ignoresSafeArea(c);
@@ -703,6 +706,7 @@ fn updateInk(t: *Tree, id: Index) Error!void {
             }
         }
         n.subtree_ink = ink;
+        n.hit_padded = padded;
     }
     n.ink_dirty = false;
 }

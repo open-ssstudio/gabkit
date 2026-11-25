@@ -144,6 +144,13 @@ vendor or fork GabKit code into a game.
   `fly(&tree, screen.view, source, .{ .target, .count, .layer })` with `takeArrivals` to tick a counter (`layer`: an overlay particle node
   that draws the flights outside a list's clip). `setEffects` in the frame a `particles.Watcher.update` returns true, before `Watcher.collect`. Pools are fixed at `bind`. Recipe:
   `host/tools/uiparticles-demo.zig`; contract: `docs/ui-stack.md` "UI particles".
+- Buttons: `controls.bindButton(id, behavior, &feel)` or `setBehavior` / `setFeel` / `setMotions(&bank)`. Behaviours:
+  `tap`, `.hold_confirm = .{ .duration }` (`hold_progress`, `held`, `hold_canceled`; a quick tap does nothing) and `.repeat`
+  (`clicked` at once, then `repeated` n, accelerating); step controls with the real dt and call `keyUp` for keyboard holds.
+  A feel's sounds and haptics come out as `cue` events (ids) for the host to play; `Config.auto_device` + `hover` /
+  `pointerDownAs` pick mouse or touch at runtime (the host's `ctx.pointer_device`). A feel's poses compose on a rest pose
+  (`setFeelRest`) and it owns its node's paint channels. `.hit_padding` on a node grows its touch area. Recipe:
+  `host/tools/button-demo.zig`; docs/ui-stack.md "Button behaviours and feel".
 
 ## Verify in the game
 

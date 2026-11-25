@@ -659,3 +659,65 @@ test "sine, expo and elastic eases follow the platform-independent maths" {
     try testing.expectEqual(1 - dmath.cos(0.3 * pi / 2), @import("root.zig").evaluate(.in_sine, 0.3));
     try testing.expectEqual(1 - dmath.exp2(-10 * @as(f32, 0.3)), @import("root.zig").evaluate(.out_expo, 0.3));
 }
+
+test "endLanes: where a motion settles, readable while it runs" {
+    var b = try bank(8);
+    defer b.deinit(testing.allocator);
+    const tween = try b.start(Spec.tween(f32, 0.3, 1, .{ .duration = 1 }));
+    const punch = try b.start(Spec.punch(f32, 2, 5, .{ .duration = 1 }));
+    const seq = try b.sequence(.{});
+    step(&b, 0.25);
+    try testing.expectEqual(@as(f32, 1), b.endLanes(tween).?[0]);
+    try testing.expectEqual(@as(f32, 2), b.endLanes(punch).?[0]);
+    try testing.expectEqual(@as(?[4]f32, null), b.endLanes(seq));
+    _ = b.cancel(tween);
+    step(&b, 0.1);
+    try testing.expectEqual(@as(?[4]f32, null), b.endLanes(tween));
+}
+
+/// Runs `spec` to its end and checks `endLanes` against the value the motion really finishes on.
+fn expectEnd(spec: Spec, want: f32) !void {
+    var b = try bank(8);
+    defer b.deinit(testing.allocator);
+    const h = try b.start(spec);
+    try testing.expect(b.hold(h));
+    try near(want, b.endLanes(h).?[0]);
+    for (0..400) |_| step(&b, 0.05);
+    try near(want, b.get(f32, h));
+}
+
+test "endLanes: counted loops end on their real final value" {
+    const keys = [_]Key{ .{ .time = 0, .value = 0.2 }, .{ .time = 1, .value = 0.5 } };
+    // restart, and a single pass
+    try expectEnd(Spec.tween(f32, 1, 1.2, .{ .duration = 0.3, .loops = .{ .count = 3 } }), 1.2);
+    // yoyo: an even count ends on `from`, an odd one on `to`
+    try expectEnd(Spec.tween(f32, 1, 1.2, .{ .duration = 0.3, .loops = .{ .count = 2 }, .loop_type = .yoyo }), 1);
+    try expectEnd(Spec.tween(f32, 1, 1.2, .{ .duration = 0.3, .loops = .{ .count = 3 }, .loop_type = .yoyo }), 1.2);
+    // incremental: `to` plus the steps
+    try expectEnd(Spec.tween(f32, 0.5, 1, .{ .duration = 0.3, .loops = .{ .count = 2 }, .loop_type = .incremental }), 1.5);
+    // a curve whose value for 1 is not 1 (and for 0 is not 0, which a yoyo ends on)
+    try expectEnd(Spec.tween(f32, 0, 10, .{ .duration = 1, .curve = .{ .keys = &keys } }), 5);
+    try expectEnd(Spec.tween(f32, 0, 10, .{ .duration = 1, .loops = .{ .count = 2 }, .loop_type = .yoyo, .curve = .{ .keys = &keys } }), 2);
+    // an overshooting ease still ends on `to`
+    try expectEnd(Spec.tween(f32, 0, 1, .{ .duration = 0.3, .ease = .out_back }), 1);
+    // a zero duration is one instantaneous pass
+    try expectEnd(Spec.tween(f32, 0, 1, .{ .duration = 0, .loops = .{ .count = 2 }, .loop_type = .incremental }), 2);
+}
+
+test "endLanes: an endless motion, or an item of a looping sequence, has no end value" {
+    var b = try bank(8);
+    defer b.deinit(testing.allocator);
+    const pulse = try b.start(Spec.tween(f32, 1, 1.1, .{ .duration = 0.3, .loops = .infinite, .loop_type = .yoyo }));
+    try testing.expectEqual(@as(?[4]f32, null), b.endLanes(pulse));
+    try testing.expectEqual(@as(?f64, null), b.endTime(pulse));
+    const once = try b.sequence(.{});
+    const a = try b.append(once, Spec.tween(f32, 0, 1, .{ .duration = 0.5 }));
+    try testing.expectEqual(@as(f32, 1), b.endLanes(a).?[0]);
+    try near(0.5, @floatCast(b.endTime(a).?));
+    const looping = try b.sequence(.{ .loops = .{ .count = 2 }, .loop_type = .yoyo });
+    const c = try b.append(looping, Spec.tween(f32, 0, 1, .{ .duration = 0.5 }));
+    try testing.expectEqual(@as(?[4]f32, null), b.endLanes(c));
+    const forever = try b.sequence(.{ .loops = .infinite });
+    const d = try b.append(forever, Spec.tween(f32, 0, 1, .{ .duration = 0.5 }));
+    try testing.expectEqual(@as(?[4]f32, null), b.endLanes(d));
+}

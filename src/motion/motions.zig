@@ -570,6 +570,50 @@ pub const Motions = struct {
         return .{ .kind = s.spec.kind, .phase = phase, .reached = s.reached, .start = s.start, .lanes = s.value };
     }
 
+    /// The value a motion or an item of a sequence ends on, computed from its spec: a tween's value at the end of its last
+    /// pass (a yoyo with an even count ends on `from`, an incremental one on `to` plus `count - 1` steps, a curve at its
+    /// own value for 1), a punch or shake's origin. Null for a stale handle, a sequence, a motion that loops endlessly, and
+    /// an item of a sequence that loops (it has no single end value).
+    pub fn endLanes(m: *const Motions, h: Handle) ?[4]f32 {
+        const i = m.slotIndex(h) orelse return null;
+        const s = &m.slots[i];
+        if (s.is_seq) return null;
+        const o = s.spec.opt;
+        const count: u32 = switch (o.loops) {
+            .count => |n| @max(n, 1),
+            .infinite => return null,
+        };
+        var up = s.parent;
+        while (up != none) : (up = m.slots[up].parent) switch (m.slots[up].spec.opt.loops) {
+            .infinite => return null,
+            .count => |n| if (n != 1) return null,
+        };
+        switch (s.spec.shape) {
+            .punch, .shake => return s.spec.from,
+            .tween => {
+                const odd_yoyo = o.loop_type == .yoyo and (count - 1) & 1 == 1;
+                const e = progress(o, if (odd_yoyo) 0 else 1);
+                const k: f32 = if (o.loop_type == .incremental) @floatFromInt(count - 1) else 0;
+                var out: [4]f32 = undefined;
+                for (&out, s.spec.from, s.spec.to) |*v, a, b| v.* = a + (b - a) * (e + k);
+                return out;
+            },
+        }
+    }
+
+    /// Seconds from the start of the root timeline at which `endLanes(h)` is reached (the first pass of the enclosing
+    /// sequences). Null where `endLanes` is.
+    pub fn endTime(m: *const Motions, h: Handle) ?f64 {
+        _ = m.endLanes(h) orelse return null;
+        const i = m.slotIndex(h) orelse return null;
+        const s = &m.slots[i];
+        const passes: f64 = switch (s.spec.opt.loops) {
+            .count => |n| @floatFromInt(@max(n, 1)),
+            .infinite => unreachable,
+        };
+        return (m.timelineStart(h) orelse return null) + passes * s.passLength();
+    }
+
     /// The current value as `T` (see `Spec.tween`); null for a stale handle, a sequence or a different kind.
     pub fn get(m: *const Motions, comptime T: type, h: Handle) ?T {
         const r = m.read(h) orelse return null;

@@ -243,6 +243,12 @@ pub const Screen = struct {
         return .{ .screen = s, .id = id };
     }
 
+    /// `hitTest` where `blocks` says which real hits keep a padded node's hit padding from taking the tap (see `hit.Blocks`).
+    pub fn hitTestWith(s: *Screen, x: f32, y: f32, policy: ?hit.Policy, blocks: ?hit.Blocks) layout.Error!?Id {
+        _ = try layout.ensure(&s.runtime, s.view);
+        return hit.hitTestWith(&s.runtime, x, y, policy, blocks);
+    }
+
     pub fn hitTest(s: *Screen, x: f32, y: f32, policy: ?hit.Policy) layout.Error!?Id {
         _ = try layout.ensure(&s.runtime, s.view);
         return hit.hitTest(&s.runtime, x, y, policy);
@@ -366,6 +372,11 @@ pub const NodeHandle = struct {
 
     pub fn setPaintTransform(n: NodeHandle, transform: tree.PaintTransform) tree.Error!void {
         try n.screen.runtime.setPaintTransform(n.id, transform);
+    }
+
+    /// Writes only the given channels of the paint transform; see `Tree.setPaintChannels`.
+    pub fn setPaintChannels(n: NodeHandle, channels: tree.Tree.PaintChannels, transform: tree.PaintTransform) tree.Error!void {
+        try n.screen.runtime.setPaintChannels(n.id, channels, transform);
     }
 
     // ---- motions bound to this node (docs/motion.md "UI binding") ---------------------------------------------------

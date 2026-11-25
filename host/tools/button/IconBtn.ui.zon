@@ -1,0 +1,27 @@
+.{
+    .kind = .component,
+    .name = "IconBtn",
+    .root = .{
+        .name = "IconBtn",
+        .size = .{ .w = 24, .h = 24 },
+        .hit_padding = .{ 20, 20 },
+        .children = .{
+            .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "#B5651D" } },
+            .{
+                .name = "Label",
+                .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } },
+                .text = .{ .style = "ui", .str = "i", .halign = .center, .valign = .center, .wrap = .none, .tint = "#FFFFFF" },
+            },
+        },
+    },
+    .behaviors = .{"button"},
+    .states = .{
+        .button = .{
+            .enabled = .{.{ "Bg", .tint, "#B5651D" }},
+            .highlighted = .{.{ "Bg", .tint, "#D9822E" }},
+            .pushed = .{.{ "Bg", .tint, "#8A4A12" }},
+            .disabled = .{.{ "Bg", .tint, "#4A4F5A" }},
+            .focused = .{.{ "Bg", .tint, "#D9822E" }},
+        },
+    },
+}

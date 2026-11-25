@@ -1,0 +1,27 @@
+.{
+    .kind = .component,
+    .name = "HoldBtn",
+    .root = .{
+        .name = "HoldBtn",
+        .size = .{ .w = 260, .h = 56 },
+        .children = .{
+            .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "#5B3B7A" } },
+            .{ .name = "Fill", .size = .{ .w = 0, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "#E0A030" } },
+            .{
+                .name = "Label",
+                .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } },
+                .text = .{ .style = "ui", .str = "Hold to confirm", .halign = .center, .valign = .center, .wrap = .none, .tint = "#FFFFFF" },
+            },
+        },
+    },
+    .behaviors = .{"button"},
+    .states = .{
+        .button = .{
+            .enabled = .{.{ "Bg", .tint, "#5B3B7A" }},
+            .highlighted = .{.{ "Bg", .tint, "#7A55A0" }},
+            .pushed = .{.{ "Bg", .tint, "#40295A" }},
+            .disabled = .{.{ "Bg", .tint, "#4A4F5A" }},
+            .focused = .{.{ "Bg", .tint, "#7A55A0" }},
+        },
+    },
+}

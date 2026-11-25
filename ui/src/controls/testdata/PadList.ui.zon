@@ -1,0 +1,15 @@
+.{
+    .kind = .screen,
+    .name = "PadList",
+    .canvas = .{ 240, 600 },
+    .root = .{
+        .name = "Root",
+        .children = .{
+            .{ .name = "List", .instance = "PadScroll", .overrides = .{ .x = 10, .y = 10 } },
+            .{ .name = "Icon", .instance = "Btn", .overrides = .{ .x = 100, .y = 300 } },
+            .{ .name = "Dialog", .size = .{ .w = 100, .h = 100 }, .offset = .{ 90, 280 } },
+            .{ .name = "Backdrop", .size = .{ .w = 100, .h = 100 }, .offset = .{ 10, 400 } },
+            .{ .name = "Icon2", .instance = "Btn", .overrides = .{ .x = 30, .y = 430 } },
+        },
+    },
+}
