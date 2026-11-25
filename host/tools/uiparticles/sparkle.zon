@@ -1,0 +1,18 @@
+// A small looping twinkle for a UI node: warm, additive, drifting out of the node's rectangle (the demo's list rows).
+.{
+    .duration = 1,
+    .looping = true,
+    .lifetime = .{ .range = .{ 0.5, 0.8 } },
+    .speed = .{ .range = .{ 30, 70 } },
+    .size = .{ .range = .{ 14, 22 } },
+    .color = .{ .constant = .{ 1, 0.95, 0.7, 1 } },
+    .emission = .{ .rate = 12 },
+    .shape = .{ .random_direction = true },
+    .over_lifetime = .{
+        .size = .{ .curve = .{ .{ 0, 0.4 }, .{ 0.3, 1 }, .{ 1, 0.2 } } },
+        .alpha = .{ .curve = .{ .{ 0, 0 }, .{ 0.2, 1 }, .{ 1, 0 } } },
+    },
+    .texture = .{ .clip = "twinkle", .play = .fps, .fps = 8, .random_start = true },
+    .renderer = .{ .blend = .additive },
+    .max_particles = 24,
+}

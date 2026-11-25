@@ -206,6 +206,28 @@ pub fn particleLayers(layers: *[layer_blends.len]gpu.Layer, out: []gpu.ParticleI
     return layers[0..used];
 }
 
+/// The per-node batches of a UI frame (`gk_ui_fx.Fx.batches`: anything with a `node` index and an `instances` slice) as
+/// `gpu.UiParticles`, one entry per node and blend that has any, node by node, for `gpu.UiLayer.particles`. Instances
+/// stay in the node's local space (canvas pixels from its rectangle centre); the drawer places them. `scratch` needs room
+/// for every sprite instance (an instance has exactly one blend; the ones it cannot hold are dropped), `out` for up to
+/// `layer_blends.len` entries per batch (entries past its end are dropped). Both are borrowed by the result. `diag`
+/// counts each unknown region and skipped solid once.
+pub fn uiParticles(out: []gpu.UiParticles, scratch: []gpu.ParticleInstance, batches: anytype, set: anytype, sheet: gpu.SpriteSheet, diag: ?*Diag) []const gpu.UiParticles {
+    var n: usize = 0;
+    var used: usize = 0;
+    for (batches) |b| {
+        for (layer_blends) |blend| {
+            if (n == out.len) return out[0..n];
+            const w = particleInstances(scratch[used..], b.instances, set, if (blend == layer_blends[0]) diag else null, blend);
+            if (w == 0) continue;
+            out[n] = .{ .node = b.node, .sheet = sheet, .blend = blend, .instances = scratch[used..][0..w] };
+            used += w;
+            n += 1;
+        }
+    }
+    return out[0..n];
+}
+
 /// Writes one `gpu.SpriteInstance` per sprite instance for a `gpu.SpriteLayer` (`SpriteSheet` loaded from the
 /// same set); solid squares are skipped. Returns the count written. The layer has one blend, tint and flash for
 /// all instances, and an instance has no rotation or colour, so those are dropped: use this for crowds of upright,

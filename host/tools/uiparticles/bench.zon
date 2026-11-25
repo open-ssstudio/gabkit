@@ -1,0 +1,14 @@
+// Benchmark workload: 40 live particles per node (40 per second, 1 s each), so 50 nodes keep 2,000 alive.
+.{
+    .duration = 1,
+    .looping = true,
+    .lifetime = .{ .constant = 1 },
+    .speed = .{ .range = .{ 10, 30 } },
+    .size = .{ .range = .{ 12, 16 } },
+    .emission = .{ .rate = 40 },
+    .shape = .{ .random_direction = true },
+    .over_lifetime = .{ .alpha = .{ .curve = .{ .{ 0, 1 }, .{ 1, 0 } } } },
+    .texture = .{ .clip = "dot" },
+    .renderer = .{ .blend = .additive },
+    .max_particles = 64,
+}
