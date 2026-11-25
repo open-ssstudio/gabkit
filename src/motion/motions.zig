@@ -137,6 +137,11 @@ pub const Phase = enum(u8) {
 pub const Reading = struct {
     kind: Kind,
     phase: Phase,
+    /// Whether the position of the timeline in its current pass is at or past the start of this item (its own delay
+    /// included). Unlike `phase`, which stays `running` through later loops, it is false again in a later pass until the
+    /// timeline gets to the item (and in a yoyo's reversed pass once it has run back past it). A plain motion is reached
+    /// once its delay is over.
+    reached: bool,
     lanes: [4]f32,
 };
 
@@ -232,6 +237,8 @@ const Slot = struct {
     /// Whether the timeline has reached this slot: its own pass has started, or a loop of an enclosing sequence later
     /// than the first is running. Derived from the position on every evaluation, so it does not depend on step sizes.
     started: bool = false,
+    /// Whether the position in the current pass is at or past this slot's start (own delay included).
+    reached: bool = false,
     /// Roots: holders (`hold`) that need the finished value to stay readable.
     holds: u16 = 0,
     value: [4]f32 = @splat(0),
@@ -435,6 +442,10 @@ pub const Motions = struct {
         var up: u32 = parent;
         while (up != none) : (up = m.slots[up].parent) if (up == c) return error.InvalidArgument;
         const start_time = try m.placement(parent, at);
+        // The child's holders (bound items) now hold the timeline it became part of.
+        const holds = std.math.add(u16, m.slots[parent].holds, cs.holds) catch return error.InvalidArgument;
+        m.slots[parent].holds = holds;
+        cs.holds = 0;
         m.adopt(parent, c, start_time);
     }
 
@@ -496,9 +507,24 @@ pub const Motions = struct {
 
     /// Releases one `hold`. The timeline is freed by the next `step` once nothing holds it.
     pub fn unhold(m: *Motions, h: Handle) void {
-        const i = m.slotIndex(h) orelse return;
+        _ = m.unholdCount(h);
+    }
+
+    /// `unhold` for an owner that also ends the timeline with its last hold: when nothing holds the timeline any more
+    /// and it is still running, it is cancelled (`cancelled` event). A timeline another holder still has is left alone.
+    /// Returns whether it was cancelled.
+    pub fn releaseHold(m: *Motions, h: Handle) bool {
+        const left = m.unholdCount(h) orelse return false;
+        return left == 0 and m.cancelRoot(h);
+    }
+
+    /// Drops one hold and returns how many are left; null for a stale handle.
+    fn unholdCount(m: *Motions, h: Handle) ?u16 {
+        const i = m.slotIndex(h) orelse return null;
         const root = &m.slots[m.rootOf(i)];
+        std.debug.assert(root.holds != 0); // every unhold pairs with a hold
         if (root.holds != 0) root.holds -= 1;
+        return root.holds;
     }
 
     /// Whether `a` and `b` are items of the same sequence.
@@ -509,12 +535,21 @@ pub const Motions = struct {
         return ra == m.rootOf(ib) and m.slots[ra].is_seq and ia != ra and ib != ra;
     }
 
-    /// Seconds from the start of its root timeline (one pass, delays of the sequences not counted) to the start of `h`.
+    /// Seconds in one pass from the start of the root timeline to the place of `h` in it: the offsets along the way plus
+    /// the delay of every enclosing sequence, the root's included. The delay of `h` itself is not counted (see
+    /// `timelineStart`).
     pub fn timelineOffset(m: *const Motions, h: Handle) ?f64 {
         var at = m.slotIndex(h) orelse return null;
         var sum: f64 = 0;
         while (m.slots[at].parent != none) : (at = m.slots[at].parent) sum += m.slots[at].offset + m.slots[m.slots[at].parent].spec.opt.delay;
         return sum;
+    }
+
+    /// `timelineOffset` plus the item's own delay: when, in one pass, `h` begins to move. Items of one sequence are
+    /// ordered by it.
+    pub fn timelineStart(m: *const Motions, h: Handle) ?f64 {
+        const i = m.slotIndex(h) orelse return null;
+        return (m.timelineOffset(h) orelse return null) + @as(f64, m.slots[i].spec.opt.delay);
     }
 
     /// Current reading of a motion or of an item inside a sequence; null for a stale handle or a sequence itself.
@@ -524,7 +559,7 @@ pub const Motions = struct {
         if (s.is_seq) return null;
         const root = &m.slots[m.rootOf(i)];
         const phase: Phase = if (root.state == .done) .settled else if (!s.started) .pending else .running;
-        return .{ .kind = s.spec.kind, .phase = phase, .lanes = s.value };
+        return .{ .kind = s.spec.kind, .phase = phase, .reached = s.reached, .lanes = s.value };
     }
 
     /// The current value as `T` (see `Spec.tween`); null for a stale handle, a sequence or a different kind.
@@ -554,7 +589,7 @@ pub const Motions = struct {
                 .active => {},
             }
             if (s.parent != none) continue;
-            // An endless sequence that never got an item has nothing to repeat: it ends here as cancelled.
+            // An endless sequence without an item, or with only zero-length ones, has nothing to repeat: it ends here as cancelled.
             if (s.is_seq and s.spec.opt.loops == .infinite and !(s.length > 0)) {
                 m.push(.cancelled, i);
                 m.release(i);
@@ -708,6 +743,7 @@ pub const Motions = struct {
         s.elapsed = elapsed;
         const p = passOf(s, elapsed);
         s.started = p.started or later;
+        s.reached = p.started;
         if (s.is_seq) {
             var c = s.first;
             const inner = later or (p.started and p.index > 0);

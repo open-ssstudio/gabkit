@@ -1115,8 +1115,8 @@ pub const Tree = struct {
     pub fn reserveMotionBinds(t: *Tree, count: usize) Error!void {
         if (count <= t.binds.len) return;
         const grown = try t.a.alloc(motion_bind.Bind, count);
+        // The entries (and the holds they took in the banks) move to the new slice as they are.
         @memcpy(grown[0..t.bind_len], t.binds[0..t.bind_len]);
-        t.unbindMotions();
         if (t.binds.len != 0) t.a.free(t.binds);
         t.binds = grown;
     }
@@ -1160,10 +1160,14 @@ pub const Tree = struct {
         const reading = bank.read(handle) orelse return error.InvalidValue;
         if (reading.kind != source.kind) return error.InvalidValue;
         const channel = target.channel();
+        // The same motion on the same target: nothing to do (replacing it would cancel it).
+        for (t.binds[0..t.bind_len]) |b| {
+            if (b.node == node_id and b.bank == bank and std.meta.eql(b.handle, handle) and std.meta.eql(b.target, target)) return;
+        }
         // The entries that stay (the same sequence) plus this one must fit; nothing changes before that is known.
         var replaced: usize = 0;
         for (t.binds[0..t.bind_len]) |b| {
-            if (b.node == node_id and std.meta.eql(b.target.channel(), channel) and !(b.bank == bank and bank.sameSequence(b.handle, handle))) replaced += 1;
+            if (b.node == node_id and std.meta.eql(b.target.channel(), channel) and !Tree.siblings(b, bank, handle)) replaced += 1;
         }
         if (t.bind_len - replaced >= t.binds.len) return error.BindingCapacity;
         // Reserve the tint storage now so that a write never allocates.
@@ -1211,26 +1215,32 @@ pub const Tree = struct {
         unbind,
         /// A write took the target over: cancel the motion (an item of a sequence only unbinds).
         cancel,
-        /// The owner is going away: cancel the whole timeline of the motion.
-        cancel_root,
+        /// The binding goes away with its owner (the tree or the node): release the hold, and cancel the whole timeline
+        /// of the motion when nobody else (another tree) holds it.
+        release,
     };
 
     fn endBind(b: motion_bind.Bind, how: BindEnd) void {
-        const gone = switch (how) {
-            .unbind => false,
-            .cancel => b.bank.cancel(b.handle),
-            .cancel_root => b.bank.cancelRoot(b.handle),
-        };
-        if (!gone) b.bank.unhold(b.handle);
+        switch (how) {
+            .unbind => b.bank.unhold(b.handle),
+            .cancel => if (!b.bank.cancel(b.handle)) b.bank.unhold(b.handle),
+            .release => _ = b.bank.releaseHold(b.handle),
+        }
     }
 
-    /// Drops the binds of `channel` of `node` that `handle` does not share a sequence with.
+    /// Whether bind `b` drives another item of the sequence `handle` belongs to (a different handle, the same bank).
+    fn siblings(b: motion_bind.Bind, bank: *motion_bind.Motions, handle: motion_bind.Handle) bool {
+        return b.bank == bank and !std.meta.eql(b.handle, handle) and bank.sameSequence(b.handle, handle);
+    }
+
+    /// Drops the binds of `channel` of `node` that `handle` does not share a sequence with. A bind of `handle` itself
+    /// (on another target of the channel) only unbinds: the motion goes on under the new bind.
     fn replaceBinds(t: *Tree, node: Id, channel: motion_bind.Target.Channel, bank: *motion_bind.Motions, handle: motion_bind.Handle) void {
         var keep: usize = 0;
         for (0..t.bind_len) |i| {
             const b = t.binds[i];
-            if (b.node == node and std.meta.eql(b.target.channel(), channel) and !(b.bank == bank and bank.sameSequence(b.handle, handle))) {
-                endBind(b, .cancel);
+            if (b.node == node and std.meta.eql(b.target.channel(), channel) and !Tree.siblings(b, bank, handle)) {
+                endBind(b, if (b.bank == bank and std.meta.eql(b.handle, handle)) .unbind else .cancel);
                 continue;
             }
             t.binds[keep] = b;
@@ -1239,19 +1249,26 @@ pub const Tree = struct {
         t.bind_len = keep;
     }
 
-    /// Whether another bind of the same target belongs to the same sequence, has been reached and starts later in the
-    /// timeline (ties go to the one bound last): that one writes the target.
+    /// Whether another bind of the same target, on an item of the same sequence, writes instead of bind `i`. The writer is
+    /// the item with the latest start (offset plus delay) that the timeline has reached in its current pass, so a restart
+    /// or yoyo loop shows the item the pass position is in, not one that comes later. While no item has been reached in
+    /// a later pass (the pass has just begun), the one that starts first writes: its `from` resets the target. Ties go to
+    /// the bind made last.
     fn beaten(t: *const Tree, i: usize) bool {
         const b = t.binds[i];
         const channel = b.target.channel();
-        const mine = b.bank.timelineOffset(b.handle) orelse return false;
+        const me = b.bank.read(b.handle) orelse return false;
+        const mine = b.bank.timelineStart(b.handle) orelse return false;
         for (t.binds[0..t.bind_len], 0..) |o, j| {
             if (j == i or o.node != b.node or o.bank != b.bank or !std.meta.eql(o.target.channel(), channel)) continue;
             if (!b.bank.sameSequence(b.handle, o.handle)) continue;
-            const reading = o.bank.read(o.handle) orelse continue;
-            if (reading.phase == .pending) continue;
-            const theirs = o.bank.timelineOffset(o.handle) orelse continue;
-            if (theirs > mine or (theirs == mine and j > i)) return true;
+            const them = o.bank.read(o.handle) orelse continue;
+            if (them.phase == .pending) continue;
+            const theirs = o.bank.timelineStart(o.handle) orelse continue;
+            const starts_later = theirs > mine or (theirs == mine and j > i);
+            if (me.reached) {
+                if (them.reached and starts_later) return true;
+            } else if (them.reached or theirs < mine or (theirs == mine and j > i)) return true;
         }
         return false;
     }
@@ -1290,7 +1307,7 @@ pub const Tree = struct {
         for (0..t.bind_len) |i| {
             const b = t.binds[i];
             if (t.slot(b.node) == null) {
-                endBind(b, .cancel);
+                endBind(b, .release);
                 continue;
             }
             t.binds[keep] = b;
@@ -1299,10 +1316,11 @@ pub const Tree = struct {
         t.bind_len = keep;
     }
 
-    /// Cancels every bound motion (the whole timeline of a sequence item) and empties the table. The values stay where
-    /// they are. `deinit` does this, so a bank that outlives the tree is not left with endless motions.
+    /// Releases every bound motion and empties the table: each timeline (the whole sequence of an item) is cancelled
+    /// unless another tree still holds it. The values stay where they are. `deinit` does this, so a bank that outlives
+    /// the tree is not left with endless motions.
     pub fn unbindMotions(t: *Tree) void {
-        for (t.binds[0..t.bind_len]) |b| endBind(b, .cancel_root);
+        for (t.binds[0..t.bind_len]) |b| endBind(b, .release);
         t.bind_len = 0;
     }
 
@@ -1337,7 +1355,7 @@ pub const Tree = struct {
         for (0..t.bind_len) |i| {
             const b = t.binds[i];
             if (t.slot(b.node) == null) {
-                endBind(b, .cancel);
+                endBind(b, .release);
                 continue;
             }
             const reading = b.bank.read(b.handle) orelse continue;

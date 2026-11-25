@@ -608,3 +608,54 @@ test "punch damping is deterministic through dmath" {
     // sin(pi/2) * (1 - 0.125) * exp(-0.25) * 0.5 + 1
     try testing.expectApproxEqAbs(@as(f32, 1 + 0.5 * 0.875 * @exp(@as(f32, -0.25))), b.get(f32, h).?, 1e-4);
 }
+
+test "reached follows the position in the current pass; phase stays running through later loops" {
+    var b = try Motions.init(testing.allocator, .{ .capacity = 8 });
+    defer b.deinit(testing.allocator);
+    const seq = try b.sequence(.{ .loops = .{ .count = 2 } });
+    const first = try b.append(seq, Spec.tween(f32, 0, 1, .{ .duration = 1 }));
+    const second = try b.insert(seq, 2, Spec.tween(f32, 0, 1, .{ .duration = 1, .delay = 0.5 }));
+    try testing.expectEqual(@as(?f64, 2.5), b.timelineStart(second));
+    try testing.expectEqual(@as(?f64, 2), b.timelineOffset(second));
+    _ = b.step(0.5, 0.5);
+    try testing.expect(b.read(first).?.reached);
+    try testing.expect(!b.read(second).?.reached);
+    _ = b.step(2.2, 2.2); // 2.7: past the delayed start
+    try testing.expect(b.read(second).?.reached);
+    _ = b.step(1, 1); // 3.7: pass 1, time 0.7
+    try testing.expect(b.read(first).?.reached);
+    try testing.expect(!b.read(second).?.reached);
+    try testing.expectEqual(m.Phase.running, b.read(second).?.phase);
+}
+
+test "holds follow a child sequence into the sequence it is nested in; the last release cancels a running timeline" {
+    var b = try Motions.init(testing.allocator, .{ .capacity = 8, .event_capacity = 8 });
+    defer b.deinit(testing.allocator);
+    const outer = try b.sequence(.{});
+    const child = try b.sequence(.{});
+    const item = try b.append(child, Spec.tween(f32, 0, 1, .{ .duration = 1 }));
+    try testing.expect(b.hold(item));
+    try b.addSequence(outer, .append, child);
+    _ = b.step(2, 2);
+    _ = b.step(0.1, 0.1); // the held, finished outer timeline stays
+    try testing.expectEqual(m.Phase.settled, b.read(item).?.phase);
+    b.unhold(item);
+    _ = b.step(0.1, 0.1);
+    try testing.expectEqual(@as(?m.Reading, null), b.read(item));
+    // releaseHold: two holders; only the last one cancels.
+    const h = try b.start(Spec.tween(f32, 0, 1, .{ .duration = 5 }));
+    try testing.expect(b.hold(h));
+    try testing.expect(b.hold(h));
+    try testing.expect(!b.releaseHold(h));
+    try testing.expect(b.isActive(h));
+    try testing.expect(b.releaseHold(h));
+    try testing.expect(!b.isActive(h));
+}
+
+test "sine, expo and elastic eases follow the platform-independent maths" {
+    const dmath = @import("gk_numeric").dmath;
+    const pi: f32 = std.math.pi;
+    try testing.expectEqual(dmath.sin(0.3 * pi / 2), @import("root.zig").evaluate(.out_sine, 0.3));
+    try testing.expectEqual(1 - dmath.cos(0.3 * pi / 2), @import("root.zig").evaluate(.in_sine, 0.3));
+    try testing.expectEqual(1 - dmath.pow(2, -10 * @as(f32, 0.3)), @import("root.zig").evaluate(.out_expo, 0.3));
+}

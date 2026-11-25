@@ -467,6 +467,11 @@ pub const HotReload = struct {
                 return error.Failed;
             };
             s.runtime.remember = true;
+            // Same bind table size as the old screen, so the game can bind its motions again in the callback.
+            s.runtime.reserveMotionBinds(old.runtime.binds.len) catch |err| {
+                s.deinit();
+                return err;
+            };
             news[made] = s;
             made += 1;
         }
@@ -479,7 +484,10 @@ pub const HotReload = struct {
             if (std.meta.eql(old.view.reference, old_default)) s.view.reference = s.runtime.document.canvas orelse old.view.pixels;
             // Written values are read from the old tree: settle tweens so a mid-flight value is not carried. Motions bound
             // to it end the same way: finite ones at their end value, endless ones where they stand, both carried as
-            // written values. The new screen starts with no bindings; the game starts its motions again.
+            // written values. The new screen starts with no bindings, but a table as big as the old one; the game starts
+            // its motions again. This runs before the fallible `carry`, which reads the settled values: if `carry` runs out
+            // of memory the reload fails and the old screens stay in use with their bound motions ended (as their
+            // transitions are) and the end values kept, not with the motions running.
             old.runtime.settleMotions();
             _ = old.runtime.finishTransitions(null);
             try carry(&old.runtime, &s.runtime, gpa, &scratch, report);
@@ -867,6 +875,11 @@ test "bound motions settle for a reload: a finished one keeps its end value, an 
     try testing.expectEqual(@as(usize, 0), now.bind_len);
     _ = bank.step(0, 0);
     try testing.expectEqual(@as(u32, 0), bank.used());
+    // The new screen's table is as big as the old one's: the reload callback can bind again.
+    try testing.expectEqual(@as(usize, 4), now.binds.len);
+    const again = screen.node(now.find("Panel").?);
+    _ = try again.tweenTo(&bank, .{ .property = .alpha }, 90, .{ .duration = 2 });
+    try testing.expect(again.motionBound(.{ .property = .alpha }));
 }
 
 const FakeCatalog = struct {

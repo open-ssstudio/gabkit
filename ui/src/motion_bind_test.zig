@@ -602,3 +602,179 @@ test "settling bound motions for a reload: finite ones at their end, endless one
     _ = r.bank.step(0, 0); // the completed slot goes at the next step, now that nothing holds it
     try testing.expectEqual(@as(u32, 0), r.bank.used());
 }
+
+test "growing the bind table keeps the live binds and their motions" {
+    const r = try Rig.init(a);
+    defer r.deinit(a);
+    const h = try r.node().tweenTo(&r.bank, .{ .property = .x }, 40, .{ .duration = 1 });
+    try r.screen.reserveMotionBinds(16);
+    try testing.expectEqual(@as(usize, 1), r.screen.runtime.bind_len);
+    try testing.expect(r.bank.isActive(h));
+    r.frame(1);
+    try testing.expectEqual(@as(f32, 40), r.p().offset[0]);
+}
+
+fn slideTimeline(r: *Rig, loop: mb.motion_module.motions.Options) !void {
+    // Slide in over 0..1 (0 to 100), wait, slide out over 2..3 (100 to 50).
+    const seq = try r.bank.sequence(loop);
+    const in_ = try r.bank.append(seq, Spec.tween(f32, 0, 100, .{ .duration = 1 }));
+    const out = try r.bank.insert(seq, 2, Spec.tween(f32, 100, 50, .{ .duration = 1 }));
+    try r.node().bindMotion(&r.bank, in_, .{ .property = .x });
+    try r.node().bindMotion(&r.bank, out, .{ .property = .x });
+}
+
+test "items of one looping sequence: the writer is the item the pass position is in, in every loop" {
+    // Restart: the second pass shows the slide-in again, not the slide-out's `from`.
+    {
+        const r = try Rig.init(a);
+        defer r.deinit(a);
+        try slideTimeline(r, .{ .loops = .{ .count = 2 } });
+        r.frame(2.5); // pass 0, time 2.5: the slide-out halfway
+        try testing.expectEqual(@as(f32, 75), r.p().offset[0]);
+        r.frame(1); // pass 1, time 0.5 (the sequence is 3 s long)
+        try testing.expectEqual(@as(f32, 50), r.p().offset[0]);
+        r.frame(1); // time 1.5: the wait, the slide-in's end value
+        try testing.expectEqual(@as(f32, 100), r.p().offset[0]);
+        r.frame(1); // time 2.5
+        try testing.expectEqual(@as(f32, 75), r.p().offset[0]);
+        r.frame(1); // done: the last item's end value
+        try testing.expectEqual(@as(f32, 50), r.p().offset[0]);
+        try testing.expectEqual(@as(usize, 0), r.screen.runtime.bind_len);
+    }
+    // Restart, the position at the very start of pass 1 shows the first item's `from`.
+    {
+        const r = try Rig.init(a);
+        defer r.deinit(a);
+        try slideTimeline(r, .{ .loops = .{ .count = 2 } });
+        r.frame(2.9);
+        r.frame(0.2); // pass 1, time 0.1
+        try testing.expectApproxEqAbs(@as(f32, 10), r.p().offset[0], 1e-3);
+    }
+    // Yoyo: the reversed pass runs the slide-out back, the wait, then the slide-in back to 0.
+    {
+        const r = try Rig.init(a);
+        defer r.deinit(a);
+        try slideTimeline(r, .{ .loops = .{ .count = 2 }, .loop_type = .yoyo });
+        r.frame(3.5); // reversed pass, time 2.5
+        try testing.expectApproxEqAbs(@as(f32, 75), r.p().offset[0], 1e-3);
+        r.frame(1); // time 1.5: the wait
+        try testing.expectEqual(@as(f32, 100), r.p().offset[0]);
+        r.frame(1); // time 0.5: the slide-in halfway back
+        try testing.expectApproxEqAbs(@as(f32, 50), r.p().offset[0], 1e-3);
+        r.frame(5); // done on the even pass: back at the start
+        try testing.expectEqual(@as(f32, 0), r.p().offset[0]);
+        try testing.expectEqual(@as(usize, 0), r.screen.runtime.bind_len);
+    }
+}
+
+test "an item's own delay counts in the writer order, not only its offset" {
+    const r = try Rig.init(a);
+    defer r.deinit(a);
+    const seq = try r.bank.sequence(.{});
+    // Both at offsets 0 and 1, but the first only begins at 1.5.
+    const late = try r.bank.insert(seq, 0, Spec.tween(f32, 0, 10, .{ .duration = 1, .delay = 1.5 }));
+    const early = try r.bank.insert(seq, 1, Spec.tween(f32, 50, 60, .{ .duration = 0.2 }));
+    try r.node().bindMotion(&r.bank, late, .{ .property = .x });
+    try r.node().bindMotion(&r.bank, early, .{ .property = .x });
+    r.frame(1.1); // only the one at 1 has begun
+    try testing.expectApproxEqAbs(@as(f32, 55), r.p().offset[0], 1e-3);
+    r.frame(0.9); // 2.0: the delayed one began at 1.5 and starts later than 1
+    try testing.expectApproxEqAbs(@as(f32, 5), r.p().offset[0], 1e-3);
+}
+
+test "a child sequence bound before it is nested keeps its holds on the outer timeline" {
+    const r = try Rig.init(a);
+    defer r.deinit(a);
+    const outer = try r.bank.sequence(.{});
+    const child = try r.bank.sequence(.{});
+    const item = try r.bank.append(child, Spec.tween(f32, 0, 40, .{ .duration = 1 }));
+    try r.node().bindMotion(&r.bank, item, .{ .property = .x });
+    try r.bank.addSequence(outer, .append, child);
+    // The host steps twice before applying: the finished outer timeline must not be reaped under the binding.
+    _ = r.bank.step(2, 2);
+    _ = r.bank.step(0.1, 0.1);
+    const applied = r.screen.applyMotions();
+    try testing.expectEqual(@as(f32, 40), r.p().offset[0]);
+    try testing.expectEqual(@as(usize, 0), applied.bound);
+    _ = r.bank.step(0, 0);
+    try testing.expectEqual(@as(u32, 0), r.bank.used());
+}
+
+test "removing the nodes bound to a sequence cancels an endless sequence with the last of them" {
+    const chip_docs = [_]uib.Document{
+        .{ .name = "Chip", .kind = .component, .canvas = view.reference, .base = null, .root = 0, .exposes = &.{}, .states = &.{}, .behaviors = &.{} },
+        .{ .name = "Screen", .kind = .screen, .canvas = view.reference, .base = null, .root = 2, .exposes = &.{}, .states = &.{}, .behaviors = &.{} },
+    };
+    const chip_model: uib.Model = .{
+        .documents = &chip_docs,
+        .textures = &.{},
+        .nodes = &.{
+            .{ .end = 2, .component = null, .local = .{ .name = "Root" } },
+            .{ .end = 2, .component = null, .local = .{ .name = "Box", .size = .{ .w = .{ .px = 4 }, .h = .{ .px = 4 } } } },
+            .{ .end = 3, .component = null, .local = .{ .name = "Root" } },
+        },
+    };
+    var bank = try mb.Motions.init(a, .{ .capacity = 8, .event_capacity = 8 });
+    defer bank.deinit(a);
+    var t = try tree.Tree.init(a, chip_model, "Screen", null);
+    defer t.deinit();
+    try t.reserveMotionBinds(4);
+    const one = try t.addItem(0, "Chip");
+    const two = try t.addItem(0, "Chip");
+    const seq = try bank.sequence(.{ .loops = .infinite });
+    const ia = try bank.append(seq, Spec.tween(f32, 0, 1, .{ .duration = 1 }));
+    const ib = try bank.join(seq, Spec.tween(f32, 0, 2, .{ .duration = 1 }));
+    try t.bindMotion(&bank, ia, one, .{ .property = .x });
+    try t.bindMotion(&bank, ib, two, .{ .property = .x });
+    try t.removeItem(one);
+    try testing.expect(bank.isActive(seq)); // the other node still uses it
+    try t.removeItem(two);
+    try testing.expectEqual(@as(usize, 0), t.bind_len);
+    try testing.expect(!bank.isActive(seq));
+    try testing.expectEqual(@as(u32, 0), bank.used());
+    try testing.expectEqual(mb.motion_module.motions.EventKind.cancelled, bank.pollEvent().?.kind);
+}
+
+test "binding the same motion to the same target again changes nothing" {
+    const r = try Rig.init(a);
+    defer r.deinit(a);
+    const h = try r.node().tweenTo(&r.bank, .{ .property = .x }, 40, .{ .duration = 1 });
+    try r.node().bindMotion(&r.bank, h, .{ .property = .x });
+    try testing.expect(r.bank.isActive(h));
+    try testing.expect(r.node().motionBound(.{ .property = .x }));
+    try testing.expectEqual(@as(usize, 1), r.screen.runtime.bind_len);
+    r.frame(1);
+    try testing.expectEqual(@as(f32, 40), r.p().offset[0]);
+    // The same item twice, in a sequence: still one entry.
+    const seq = try r.bank.sequence(.{});
+    const item = try r.bank.append(seq, Spec.tween(f32, 0, 9, .{ .duration = 1 }));
+    try r.node().bindMotion(&r.bank, item, .{ .property = .y });
+    try r.node().bindMotion(&r.bank, item, .{ .property = .y });
+    try testing.expectEqual(@as(usize, 1), r.screen.runtime.bind_len);
+}
+
+test "freeing one of two trees that share a sequence leaves it running for the other" {
+    var bank = try mb.Motions.init(a, .{ .capacity = 8, .event_capacity = 8 });
+    defer bank.deinit(a);
+    const bytes = try uib.write(a, model);
+    defer a.free(bytes);
+    var project = try host.Project.load(a, bytes);
+    defer project.deinit();
+    var first = try project.create(a, "Screen", .{ .pixels = .{ 200, 200 } });
+    var second = try project.create(a, "Screen", .{ .pixels = .{ 200, 200 } });
+    defer second.deinit();
+    try first.reserveMotionBinds(2);
+    try second.reserveMotionBinds(2);
+    const seq = try bank.sequence(.{ .loops = .infinite });
+    const ia = try bank.append(seq, Spec.tween(f32, 0, 1, .{ .duration = 1 }));
+    const ib = try bank.join(seq, Spec.tween(f32, 0, 2, .{ .duration = 1 }));
+    try first.node(first.runtime.find("Box").?).bindMotion(&bank, ia, .{ .property = .x });
+    try second.node(second.runtime.find("Box").?).bindMotion(&bank, ib, .{ .property = .x });
+    first.deinit();
+    try testing.expect(bank.isActive(seq));
+    _ = bank.step(0.5, 0.5);
+    _ = second.applyMotions();
+    try testing.expectEqual(@as(f32, 1), second.runtime.nodes[second.runtime.find("Box").?].p.offset[0]);
+    second.unbindMotions();
+    try testing.expect(!bank.isActive(seq));
+}

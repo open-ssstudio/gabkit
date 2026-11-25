@@ -227,7 +227,7 @@ pub const Screen = struct {
         try s.runtime.reserveMotionBinds(count);
     }
 
-    /// Cancels every motion bound to this screen's nodes (the whole timeline of a sequence item); the values stay. It is
+    /// Releases every motion bound to this screen's nodes (each timeline is cancelled unless another tree holds it); the values stay. It is
     /// part of `deinit`, which is why the `Motions` bank must outlive the screen: deinit the screen first.
     pub fn unbindMotions(s: *Screen) void {
         s.runtime.unbindMotions();

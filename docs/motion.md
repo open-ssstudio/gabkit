@@ -26,8 +26,9 @@ while (bank.pollEvent()) |e| switch (e.kind) { .completed, .loop, .cancelled => 
 
 `Motions.init` is the only allocation (slots, free list, event ring). `capacity` is shared by motions and sequences and
 is fixed: `start` returns `error.CapacityExceeded` when every slot is used, never grows. `step` and everything else
-allocate nothing. The same calls and dts always produce the same values on every platform: punch uses `dmath.sin` and
-its damping `dmath.pow64(e, x)` from `gk_numeric`, never the platform libm, and shake noise comes from GabKit `Rng`.
+allocate nothing. The same calls and dts always produce the same values on every platform: the eases (sine, expo,
+elastic, back) and punch use `dmath.sin`, `cos` and `pow` from `gk_numeric`, damping uses `dmath.pow64(e, x)`, never the
+platform libm, and shake noise comes from GabKit `Rng`. Only `@sqrt` and plain arithmetic remain, which IEEE fixes.
 
 ### Values
 
@@ -84,7 +85,11 @@ from the sequence: non-default values on an item (or on a nested sequence) are `
 - `hold(h)` / `unhold(h)`: an owner that must read the final value after the step that finished the timeline (the UI
   binding) holds it; `step` and a start that needs room leave a held finished slot alone until `unhold`. A held slot
   counts against `capacity`. The bank must not move once it has holders (a debug assert checks), and must outlive them.
-- `sameSequence(a, b)` and `timelineOffset(h)` (seconds from the start of the root timeline) serve the binding.
+- `releaseHold(h)`: `unhold` that also cancels the timeline when that was its last hold and it is still running (an owner
+  going away). A holder in another tree keeps it alive.
+- Holds of a child sequence move to the outer sequence when `addSequence` nests it.
+- `sameSequence(a, b)`, `timelineOffset(h)` (one pass: the offsets plus the delay of every enclosing sequence, the root's
+  included) and `timelineStart(h)` (that plus the item's own delay: when it begins to move) serve the binding.
 
 ### Events
 
@@ -111,8 +116,10 @@ sequence takes items only before its first `step` (`error.SequenceStarted`). Ite
 
 An item's `phase` follows the timeline, not the step sizes: `pending` until the timeline first reaches it (a later loop of
 the sequence counts as reached), `running` after, `settled` for every item once the sequence is done (also after
-`complete`). The same timeline stepped in 0.1 s or in one 2.5 s step reads the same. An endless sequence that still has no
-item at its first step is cancelled with a `cancelled` event (it has nothing to repeat).
+`complete`). `Reading.reached` is the per-pass version: whether the position in the current pass is at or past the item's
+start (its own delay included). It is false again early in a restart loop or late in a yoyo's reversed pass. The same
+timeline stepped in 0.1 s or in one 2.5 s step reads the same. An endless sequence that has no item, or only zero-length
+items, at its first step is cancelled with a `cancelled` event (it has nothing to repeat).
 
 ## UI binding
 
@@ -164,9 +171,12 @@ whose motion has ended, after writing the final value.
   transition from the value on screen. A state that does not write the property leaves the motion running.
 - **A state transition that starts on a property cancels the motion on it.**
 - **Items of one sequence share a target.** Two or more items of the same sequence may be bound to one target (slide in,
-  wait, slide out on `.x`; press then release on `.scale_uniform`). Of those the latest one the timeline has reached
-  (largest `timelineOffset`, ties to the one bound last) writes; before the first is reached nothing is written. A
-  motion from outside the sequence replaces all of them. Each item takes one table entry.
+  wait, slide out on `.x`; press then release on `.scale_uniform`). Of those the one with the latest start
+  (`timelineStart`: offset plus its own delay) that the timeline has reached in the current pass writes, in every loop of a
+  restart or yoyo sequence; ties go to the one bound last. When a later pass has just begun and no item is reached yet,
+  the one that starts first writes, so its `from` resets the target. Before the first is reached in the first pass nothing
+  is written. Binding the same motion to the same target again is a no-op. A motion from outside the sequence replaces
+  all of them. Each item takes one table entry.
 - **Writes are not `set`s:** `applyMotions` writes through the resolved-value path and never cancels a binding, so
   motions are not killed by their own writes.
 - **Final value.** A finished motion gets its last write in `applyMotions` and is then unbound; the property keeps the
@@ -180,17 +190,22 @@ whose motion has ended, after writing the final value.
   smallest scale (1e-4, the sign kept), because the paint transform cannot invert zero.
 - **Pending:** a motion in its delay writes nothing (a bound `tween` with an explicit `from` and no delay writes `from`
   at bind).
-- **Removed nodes:** `removeItem` drops the binds of the item and cancels their motions.
+- **Removed nodes:** `removeItem` drops the binds of the item and releases their motions: a plain motion is cancelled, an
+  item only unbinds, and its sequence is cancelled once no node of any tree is bound to it any more (an endless sequence
+  does not outlive the nodes it drives).
 - **Lifetime of the bank.** A bind keeps a pointer to the bank: the bank must keep its address (do not move it after
   `hold`; a debug assert checks) and must outlive every screen bound to it. Freeing a screen (`Screen.deinit`, or
-  `Screen.unbindMotions()` earlier) cancels the motions still bound to it, the whole timeline for a sequence item, so
-  endless loops do not leak bank slots. Deinit screens before the bank.
+  `Screen.unbindMotions()` earlier) releases the motions still bound to it: each timeline (the whole sequence of an item)
+  is cancelled unless another tree still holds it, so endless loops do not leak bank slots. Deinit screens before the bank.
 - **Hot reload.** The swap ends the bound motions of the old tree first: finite timelines complete and write their end
   value, endless ones are cancelled where they stand, and every motion-driven property write counts as a written value,
-  so the reloaded screen keeps the end state (`Tree.settleMotions`). The new screen has no bindings; start the motions
-  again in the reload callback. Cancelled and completed events are queued as usual.
+  so the reloaded screen keeps the end state (`Tree.settleMotions`). The new screen has no bindings but a bind table
+  as big as the old one's, so the reload callback can start the motions again. Cancelled and completed events are queued
+  as usual. The settling happens before the swap's fallible carry-over (which reads the settled values), like finishing
+  the transitions: if the reload then fails (out of memory) the old screens stay in use with their motions ended and
+  their end values kept.
 - **Storage:** `reserveMotionBinds(n)` sizes the table (one entry per target in flight). `BindingCapacity` when full;
-  re-binding a bound target needs no free entry. Binding a tint reserves its colour string once; `applyMotions` and the
+  re-binding a bound target needs no free entry. Growing the table keeps the live binds. Binding a tint reserves its colour string once; `applyMotions` and the
   writes never allocate.
 
 ## Choosing between motions, transitions and springs

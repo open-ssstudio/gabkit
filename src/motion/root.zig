@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const math = std.math;
+const dmath = @import("gk_numeric").dmath;
 
 pub const curves = @import("curve.zig");
 pub const Curve = curves.Curve;
@@ -68,9 +69,9 @@ pub fn backOut(t: f32, overshoot: f32) f32 {
 fn backInOut(t: f32, overshoot: f32) f32 {
     const s = overshoot * 1.525;
     return if (t < 0.5)
-        (math.pow(f32, 2 * t, 2) * ((s + 1) * 2 * t - s)) / 2
+        (dmath.pow(2 * t, 2) * ((s + 1) * 2 * t - s)) / 2
     else
-        (math.pow(f32, 2 * t - 2, 2) * ((s + 1) * (t * 2 - 2) + s) + 2) / 2;
+        (dmath.pow(2 * t - 2, 2) * ((s + 1) * (t * 2 - 2) + s) + 2) / 2;
 }
 
 fn bounceOut(t: f32) f32 {
@@ -107,9 +108,9 @@ pub fn evaluate(ease: Ease, t: f32) f32 {
     return switch (ease) {
         .unset, .out_quad => 1 - poly(2, 1 - t),
         .linear, .custom_curve => t,
-        .in_sine => 1 - @cos(t * pi / 2),
-        .out_sine => @sin(t * pi / 2),
-        .in_out_sine => -(@cos(pi * t) - 1) / 2,
+        .in_sine => 1 - dmath.cos(t * pi / 2),
+        .out_sine => dmath.sin(t * pi / 2),
+        .in_out_sine => -(dmath.cos(pi * t) - 1) / 2,
         .in_quad => poly(2, t),
         .in_out_quad => inOutPoly(2, t),
         .in_cubic => poly(3, t),
@@ -121,12 +122,12 @@ pub fn evaluate(ease: Ease, t: f32) f32 {
         .in_quint => poly(5, t),
         .out_quint => 1 - poly(5, 1 - t),
         .in_out_quint => inOutPoly(5, t),
-        .in_expo => if (t == 0) 0 else math.pow(f32, 2, 10 * t - 10),
-        .out_expo => if (t == 1) 1 else 1 - math.pow(f32, 2, -10 * t),
+        .in_expo => if (t == 0) 0 else dmath.pow(2, 10 * t - 10),
+        .out_expo => if (t == 1) 1 else 1 - dmath.pow(2, -10 * t),
         .in_out_expo => if (t == 0) 0 else if (t == 1) 1 else if (t < 0.5)
-            math.pow(f32, 2, 20 * t - 10) / 2
+            dmath.pow(2, 20 * t - 10) / 2
         else
-            (2 - math.pow(f32, 2, -20 * t + 10)) / 2,
+            (2 - dmath.pow(2, -20 * t + 10)) / 2,
         .in_circ => 1 - @sqrt(1 - t * t),
         .out_circ => @sqrt(1 - poly(2, t - 1)),
         .in_out_circ => if (t < 0.5)
@@ -137,23 +138,23 @@ pub fn evaluate(ease: Ease, t: f32) f32 {
             if (t == 0) break :blk 0;
             if (t == 1) break :blk 1;
             const c4: f32 = 2 * pi / 3;
-            break :blk -math.pow(f32, 2, 10 * t - 10) * @sin((t * 10 - 10.75) * c4);
+            break :blk -dmath.pow(2, 10 * t - 10) * dmath.sin((t * 10 - 10.75) * c4);
         },
         .out_elastic => blk: {
             if (t == 0) break :blk 0;
             if (t == 1) break :blk 1;
             const c4: f32 = 2 * pi / 3;
-            break :blk math.pow(f32, 2, -10 * t) * @sin((t * 10 - 0.75) * c4) + 1;
+            break :blk dmath.pow(2, -10 * t) * dmath.sin((t * 10 - 0.75) * c4) + 1;
         },
         .in_out_elastic => blk: {
             if (t == 0) break :blk 0;
             if (t == 1) break :blk 1;
             const c5: f32 = 2 * pi / 4.5;
-            const s = @sin((20 * t - 11.125) * c5);
+            const s = dmath.sin((20 * t - 11.125) * c5);
             break :blk if (t < 0.5)
-                -(math.pow(f32, 2, 20 * t - 10) * s) / 2
+                -(dmath.pow(2, 20 * t - 10) * s) / 2
             else
-                (math.pow(f32, 2, -20 * t + 10) * s) / 2 + 1;
+                (dmath.pow(2, -20 * t + 10) * s) / 2 + 1;
         },
         .in_back => backIn(t, default_overshoot),
         .out_back => backOut(t, default_overshoot),
