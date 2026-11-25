@@ -29,11 +29,11 @@ pub fn build(b: *std.Build) void {
         shaders.dependOn(&b.addFail("Run zig build shaders -Dregenerate-shaders=true to enable shader dependencies").step);
     }
     const profiler = b.option(bool, "profiler", "Compile the frame profiler (CPU scopes, per-frame counters, overlay, gk-ctl profile, profile expects); default on for debug builds only. Off, every profiler call is a no-op with no storage");
-    const native = addHost(b, target, optimize, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler) orelse return;
+    const native = addHost(b, target, optimize, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler, false) orelse return;
     b.modules.put(b.allocator, "gk_host", native.host) catch @panic("out of memory");
     if (!b.isRoot()) return;
 
-    const debug = addHost(b, target, .debug, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler) orelse return;
+    const debug = addHost(b, target, .debug, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler, false) orelse return;
     const tests = b.addTest(.{ .root_module = debug.host });
     test_step.dependOn(&b.addRunArtifact(tests).step);
 
@@ -448,6 +448,31 @@ pub fn build(b: *std.Build) void {
     scene3d_check.stdio = .inherit;
     scene3d_check.setCwd(b.path("."));
     test_step.dependOn(&scene3d_check.step);
+    // The crowd demo and bench (G3-2 phase 2): the SDL host with the animation runtime and the baker's fixture. It takes its mesh,
+    // asset and animation modules from the one GabKit instance that has the animation runtime on.
+    const crowd_native = addHost(b, target, optimize, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler, true) orelse return;
+    const crowd_debug = addHost(b, target, .debug, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler, true) orelse return;
+    const crowd_demo = addCrowdDemo(b, crowd_native);
+    b.installArtifact(crowd_demo);
+    const crowd_run = b.addRunArtifact(crowd_demo);
+    crowd_run.addFileArg(anim_gabkit.namedLazyPath("gk-asset-bake"));
+    crowd_run.addPassthruArgs();
+    crowd_run.stdio = .inherit;
+    crowd_run.setCwd(b.path("."));
+    b.step("crowd-demo", "Render the crowd demo: crowd-demo -- [--shot out.png [--t S] | --video out.mp4 --seconds S | --bench | --check]").dependOn(&crowd_run.step);
+    const crowd_bench = b.addRunArtifact(crowd_demo);
+    crowd_bench.addFileArg(anim_gabkit.namedLazyPath("gk-asset-bake"));
+    crowd_bench.addArgs(&.{ "--bench", "--work", "artifacts/crowd-bench" });
+    crowd_bench.addPassthruArgs();
+    crowd_bench.stdio = .inherit;
+    crowd_bench.setCwd(b.path("."));
+    b.step("crowd-bench", "Bench 1,200 VAT units and GPU-skinned heroes: crowd-bench -- [--units N] [--frames N]").dependOn(&crowd_bench.step);
+    const crowd_check = b.addRunArtifact(addCrowdDemo(b, crowd_debug));
+    crowd_check.addFileArg(anim_gabkit.namedLazyPath("gk-asset-bake"));
+    crowd_check.addArgs(&.{ "--check", "--work", "artifacts/crowd-demo-check" });
+    crowd_check.stdio = .inherit;
+    crowd_check.setCwd(b.path("."));
+    test_step.dependOn(&crowd_check.step);
     const controls_debug = addControlsDemo(b, debug, gallery);
     const controls_check = b.addRunArtifact(controls_debug);
     controls_check.addArg("--check");
@@ -784,7 +809,7 @@ pub fn build(b: *std.Build) void {
         consumer.dependOn(&b.addInstallFile(mobile_consumer.path(b, "lib/libmain.so"), b.fmt("cross/{s}/libmain.so", .{abi})).step);
 
         const android = androidTarget(b, arch);
-        const audio_host = addHost(b, android, cross_optimize, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler) orelse return;
+        const audio_host = addHost(b, android, cross_optimize, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler, false) orelse return;
         const audio_fixture = b.createModule(.{
             .root_source_file = b.path("tests/audio_android.zig"),
             .target = android,
@@ -799,7 +824,7 @@ pub fn build(b: *std.Build) void {
     b.step("consumer-material-check", "Build tests/consumer, register and draw its own custom sprite material (needs a GPU; skips without one)").dependOn(&consumer_material_check.step);
     if (b.graph.environ_map.get("IOS_SDKROOT")) |_| {
         const ios_target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .ios });
-        const ios = addHost(b, ios_target, cross_optimize, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler) orelse return;
+        const ios = addHost(b, ios_target, cross_optimize, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler, false) orelse return;
         const ios_lib = b.addLibrary(.{
             .name = "main",
             .linkage = .static,
@@ -836,7 +861,7 @@ fn consumerBuild(b: *std.Build, args: []const []const u8) std.Build.LazyPath {
     return build_consumer.addOutputDirectoryArg("consumer");
 }
 
-const Modules = struct { host: *std.Build.Module, ui: *std.Build.Dependency, rng: *std.Build.Module, sdl_include: std.Build.LazyPath };
+const Modules = struct { host: *std.Build.Module, gabkit: *std.Build.Dependency, ui: *std.Build.Dependency, rng: *std.Build.Module, sdl_include: std.Build.LazyPath };
 
 const Android = @import("sdl_android.zig");
 const android_apk = @import("android_apk.zig");
@@ -1106,7 +1131,7 @@ fn patchStbRepeated(a: std.mem.Allocator, header: []const u8, count: usize, old:
     return std.mem.replaceOwned(u8, a, header, old, new) catch @panic("out of memory");
 }
 
-fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, effekseer: bool, agent_control: ?bool, ui_hot_reload: ?bool, asset_hot_reload: ?bool, check_revision: ?bool, profiler: ?bool) ?Modules {
+fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, effekseer: bool, agent_control: ?bool, ui_hot_reload: ?bool, asset_hot_reload: ?bool, check_revision: ?bool, profiler: ?bool, animation: bool) ?Modules {
     const stb = b.lazyDependency("stb", .{}) orelse return null;
     const android = target.result.abi.isAndroid();
     const ios = target.result.os.tag == .ios;
@@ -1115,8 +1140,15 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     else
         b.lazyDependency("sdl", .{ .target = target, .optimize = optimize }) orelse return null;
 
-    const gabkit = b.dependency("gabkit", .{ .target = target, .optimize = optimize });
-    const ui = b.dependency("gabkit_ui", .{ .target = target, .optimize = optimize, .renderer = false, .text = true });
+    // `animation` is the crowd demo's own instance: the one GabKit whose mesh module the host and the animation runtime share.
+    const gabkit = if (animation)
+        b.dependency("gabkit", .{ .target = target, .optimize = optimize, .mesh = true, .anim3d = true })
+    else
+        b.dependency("gabkit", .{ .target = target, .optimize = optimize });
+    const ui = if (animation)
+        b.dependency("gabkit_ui", .{ .target = target, .optimize = optimize, .renderer = false, .text = true, .mesh = true, .anim3d = true })
+    else
+        b.dependency("gabkit_ui", .{ .target = target, .optimize = optimize, .renderer = false, .text = true });
     const translate = b.addTranslateC(.{
         .root_source_file = b.path("src/sdl.h"),
         .target = target,
@@ -1202,7 +1234,7 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         sdl_lib.root_module.addCSourceFile(.{ .file = b.path("src/sdl_allocator_check.c") });
         host.linkLibrary(sdl_lib);
     }
-    return .{ .host = host, .ui = ui, .rng = gabkit.module("gk_rng"), .sdl_include = source.path("include") };
+    return .{ .host = host, .gabkit = gabkit, .ui = ui, .rng = gabkit.module("gk_rng"), .sdl_include = source.path("include") };
 }
 
 /// The vendored Effekseer core and renderer-common sources plus the C wrapper, as one static library with libc++
@@ -1467,6 +1499,15 @@ fn addMaskDemo(b: *std.Build, m: Modules) *std.Build.Step.Compile {
 }
 
 /// The 3D renderer demo; its art is generated in code.
+fn addCrowdDemo(b: *std.Build, m: Modules) *std.Build.Step.Compile {
+    const exe = executable(b, m, "crowd-demo", "tools/crowd-demo.zig");
+    exe.root_module.addImport("gabkit_anim3d", m.gabkit.module("gk_anim3d"));
+    exe.root_module.addImport("fixture_gltf", b.createModule(.{ .root_source_file = m.gabkit.path("tools/asset-bake/fixture_gltf.zig") }));
+    exe.root_module.addImport("gk_assets", m.host.import_table.get("gk_assets").?);
+    exe.root_module.addImport("gk_mesh", m.host.import_table.get("gk_mesh").?);
+    return exe;
+}
+
 fn addScene3dDemo(b: *std.Build, m: Modules) *std.Build.Step.Compile {
     return executable(b, m, "scene3d-demo", "tools/scene3d-demo.zig");
 }

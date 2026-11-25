@@ -15,10 +15,22 @@ fn meshOn(b: *std.Build) bool {
     };
 }
 
+/// Whether the consumer asked for the animation runtime (`.anim3d = true`, never on by default here): a project that draws
+/// skinned meshes with `gk_anim3d` and the host passes it to `gabkit_ui` and `gabkit` alike.
+fn anim3dOn(b: *std.Build) bool {
+    const o = b.user_input_options.get("anim3d") orelse return false;
+    return switch (o) {
+        .flag => true,
+        .scalar => |v| std.mem.eql(u8, v, "true"),
+        else => false,
+    };
+}
+
 /// Every GabKit dependency of this package must use the same options, or the build holds two copies of its modules.
 /// The option is left out when false: a different option set would be a second instance of the dependency next to the
 /// one a consuming build already holds.
 fn gabkitDep(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Dependency {
+    if (meshOn(b) and anim3dOn(b)) return b.dependency("gabkit", .{ .target = target, .optimize = optimize, .mesh = true, .anim3d = true });
     if (meshOn(b)) return b.dependency("gabkit", .{ .target = target, .optimize = optimize, .mesh = true });
     return b.dependency("gabkit", .{ .target = target, .optimize = optimize });
 }
@@ -27,6 +39,7 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     _ = b.option(bool, "mesh", "Build GabKit's glTF mesh baker (fetches cgltf and meshoptimizer; default: on for the root package)");
+    _ = b.option(bool, "anim3d", "Build GabKit's gk_anim3d runtime in the GabKit instance this package uses (so a consumer shares one set of modules with it; default: off)");
     const gabkit = gabkitDep(b, target, optimize);
     const ui = b.addModule("gk_ui", .{
         .root_source_file = b.path("src/root.zig"),

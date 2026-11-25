@@ -1,0 +1,498 @@
+//! Crowd demo and bench (G3-2 phase 2): about 1,200 baked-animation (VAT) units marching and attacking, and a few GPU-skinned
+//! heroes cross-fading idle, walk and attack, under the isometric orthographic camera of a horde game (35 degrees down,
+//! pixel-art mode at 620 pixels tall inside the HDR post chain). The humanoid is generated in code
+//! (`tools/asset-bake/fixture_gltf.zig`, no third-party art), baked by running `gk-asset-bake` with `.vat = true`, and loaded
+//! as a GKMS mesh, a GKAN rig and a GKVT atlas. The game decides, the animation describes: every unit's clip and time here
+//! are computed by the demo from the clock.
+//!
+//!   zig build crowd-demo -- --shot FILE.png [--t SECONDS]      one frame at 1920 x 1080
+//!   zig build crowd-demo -- --video FILE.mp4 --seconds S       60 fps
+//!   zig build crowd-demo -- --bench [--frames N] [--units N]   median and p95 frame times, draws, bytes uploaded
+//!   zig build crowd-demo -- --check                            deterministic asserts, no timing (part of `zig build test`)
+//!   zig build crowd-bench                                      the bench at 1,200 units (add `-- --units N` to change it)
+const std = @import("std");
+const host = @import("gk_host");
+const fixture = @import("fixture_gltf");
+const assets = @import("gk_assets");
+const gk_mesh = @import("gk_mesh");
+const anim = @import("gabkit_anim3d");
+const demo_common = @import("demo-common.zig");
+const gpu = host.gpu;
+const sdl = host.sdl;
+const g3 = host.scene3d;
+const Vec3 = g3.Vec3;
+const Mat4 = g3.Mat4;
+
+const usage = "usage: crowd-demo BAKER [--shot FILE.png [--t S] | --video FILE.mp4 --seconds S | --bench [--frames N] [--units N] | --check] [--work DIR]\n";
+const full_w = 1920;
+const full_h = 1080;
+const pixel_height = 620;
+const max_units = 4096;
+const hero_count = 6;
+const field = [2]f32{ 64, 38 };
+
+const sky: host.ui.draw.Color = .{ .r = 40, .g = 48, .b = 64, .a = 255 };
+
+/// The baked humanoid: mesh bytes and VAT bytes (slices of the pack) and the rig the heroes are posed from.
+const Assets = struct {
+    pack: []align(assets.alignment) u8,
+    mesh_bytes: []const u8,
+    vat_bytes: []const u8,
+    mesh: gk_mesh.Mesh,
+    rig: *anim.Rig,
+    idle: anim.ClipId,
+    walk: anim.ClipId,
+    attack: anim.ClipId,
+    vat_walk: u32,
+    vat_attack: u32,
+    vat_idle: u32,
+
+    fn load(a: std.mem.Allocator, io: std.Io, baker: []const u8, work: []const u8) !Assets {
+        const src = try std.fs.path.join(a, &.{ work, "src" });
+        const out = try std.fs.path.join(a, &.{ work, "out" });
+        const gltf = try fixture.humanoidGltf(a);
+        var dir = try std.Io.Dir.cwd().createDirPathOpen(io, src, .{});
+        defer dir.close(io);
+        try dir.createDirPath(io, "models");
+        try dir.writeFile(io, .{ .sub_path = "models/hero.gltf", .data = gltf });
+        // The attack plays once; the VAT samples at 30 frames per second.
+        try dir.writeFile(io, .{ .sub_path = "models/hero.gltf.import.zon", .data = ".{ .vat = true, .vat_once = .{\"attack\"}, .vat_fps = 30 }\n" });
+        const baked = try std.process.run(a, io, .{ .argv = &.{ baker, src, out, "--cache", try std.fs.path.join(a, &.{ work, "cache" }) } });
+        if (!std.meta.eql(baked.term, std.process.Child.Term{ .exited = 0 })) {
+            std.debug.print("{s}\n{s}\n", .{ baked.stdout, baked.stderr });
+            return error.BakeFailed;
+        }
+        const file = try std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ out, "main.gkpack" }), a, .limited(1 << 26));
+        const bytes = try a.alignedAlloc(u8, .fromByteUnits(assets.alignment), file.len);
+        @memcpy(bytes, file);
+        const pack = try assets.Pack.parse(bytes);
+        try pack.verify();
+        const id = assets.idOfPath("models/hero.gltf");
+        const mesh_asset = pack.findKind(id, .mesh) orelse return error.NoMesh;
+        const vat_asset = pack.findKind(assets.vatId(id), .vat) orelse return error.NoVat;
+        const anim_asset = pack.findKind(assets.anim3dId(id), .anim3d) orelse return error.NoAnimation;
+        const m = try gk_mesh.Mesh.parse(mesh_asset.payload);
+        const vat = try gk_mesh.Vat.parse(vat_asset.payload);
+        const rig = try a.create(anim.Rig);
+        rig.* = try anim.Rig.load(a, anim_asset.payload);
+        return .{
+            .pack = bytes,
+            .mesh_bytes = mesh_asset.payload,
+            .vat_bytes = vat_asset.payload,
+            .mesh = m,
+            .rig = rig,
+            .idle = rig.findClip(0, "idle") orelse return error.NoClip,
+            .walk = rig.findClip(0, "walk") orelse return error.NoClip,
+            .attack = rig.findClip(0, "attack") orelse return error.NoClip,
+            .vat_idle = vat.findClip("idle") orelse return error.NoClip,
+            .vat_walk = vat.findClip("walk") orelse return error.NoClip,
+            .vat_attack = vat.findClip("attack") orelse return error.NoClip,
+        };
+    }
+};
+
+fn hash(n: u32) u32 {
+    var x = n *% 0x9E3779B1 +% 0x7F4A7C15;
+    x ^= x >> 15;
+    x *%= 0x85EBCA6B;
+    x ^= x >> 13;
+    x *%= 0xC2B2AE35;
+    x ^= x >> 16;
+    return x;
+}
+
+fn unit01(n: u32) f32 {
+    return @as(f32, @floatFromInt(hash(n) & 0xFFFFFF)) / 16777216.0;
+}
+
+fn wrap(x: f32, extent: f32) f32 {
+    return @mod(x + extent / 2, extent) - extent / 2;
+}
+
+const Hero = struct { inst: anim.Instance, home: [2]f32, phase: f32 };
+
+const Demo = struct {
+    a: std.mem.Allocator,
+    drawer: *gpu.Drawer,
+    assets: Assets,
+    mesh: gpu.MeshId,
+    vat: gpu.VatId,
+    ground: gpu.MeshId,
+    units: usize,
+    crowd: []gpu.VatInstance3d,
+    heroes: [hero_count]Hero = undefined,
+    list: [hero_count + 1]gpu.Instance3d = undefined,
+    layers: [3]gpu.Layer = undefined,
+    time: f32 = 0,
+    aspect: f32 = 16.0 / 9.0,
+
+    fn init(a: std.mem.Allocator, drawer: *gpu.Drawer, loaded: Assets, units: usize) !*Demo {
+        const d = try a.create(Demo);
+        errdefer a.destroy(d);
+        d.* = .{ .a = a, .drawer = drawer, .assets = loaded, .mesh = undefined, .vat = undefined, .ground = undefined, .units = units, .crowd = try a.alloc(gpu.VatInstance3d, units) };
+        errdefer a.free(d.crowd);
+        d.mesh = try drawer.loadMesh(loaded.mesh_bytes, null);
+        d.vat = try drawer.loadVat(d.mesh, loaded.vat_bytes);
+        const ground = try host.shapes.plane(a, 160, 40, .{ .base_color = .{ 0.16, 0.2, 0.15, 1 }, .metallic = 0, .roughness = 0.95 }, &.{});
+        defer a.free(ground);
+        d.ground = try drawer.loadMesh(ground, null);
+        for (&d.heroes, 0..) |*h, i| {
+            h.inst = try anim.Instance.init(a, loaded.rig, 0, .{ .max_layers = 2, .mesh = loaded.mesh });
+            h.home = .{ -26, (@as(f32, @floatFromInt(i)) - @as(f32, hero_count - 1) / 2.0) * 4.2 };
+            h.phase = @as(f32, @floatFromInt(i)) * 1.1;
+        }
+        return d;
+    }
+
+    fn deinit(d: *Demo) void {
+        for (&d.heroes) |*h| h.inst.deinit(d.a);
+        d.a.free(d.crowd);
+        d.a.destroy(d);
+    }
+
+    fn trs(p: Vec3, yaw: f32, s: f32) Mat4 {
+        return Mat4.fromTrs(.{ .translation = p, .rotation = g3.Quat.fromAxisAngle(Vec3.unit_y, yaw), .scale = Vec3.splat(s) });
+    }
+
+    fn camera(d: *const Demo) g3.Camera {
+        // 35 degrees down, 45 degrees around: the horde game's fixed isometric view of a 30 m tall slice of ground.
+        var cam = g3.Camera.ortho(30, d.aspect, 1, 400, .metal);
+        const pitch: f32 = 35.0 * std.math.pi / 180.0;
+        const yaw: f32 = 45.0 * std.math.pi / 180.0;
+        const eye = Vec3.init(@cos(pitch) * @sin(yaw), @sin(pitch), @cos(pitch) * @cos(yaw)).scale(120);
+        cam.lookAt(eye, Vec3.init(-6, 0, 0), Vec3.unit_y);
+        return cam;
+    }
+
+    /// Poses everything for `t` seconds and returns the frame's layers.
+    fn frame(d: *Demo, t: f32) !gpu.Frame {
+        d.time = t;
+        const as = d.assets;
+        for (d.crowd, 0..) |*u, i| {
+            const n: u32 = @intCast(i);
+            const x0 = (unit01(n * 4 + 0) - 0.5) * field[0];
+            const z0 = (unit01(n * 4 + 1) - 0.5) * field[1];
+            const phase = unit01(n * 4 + 2) * 4;
+            const kind = hash(n * 4 + 3);
+            const attacker = kind % 4 == 0;
+            // Marchers advance toward the heroes (-x) at about 1.2 m/s; attackers stand and strike (a one-shot every 1.6 s).
+            const speed: f32 = 0.9 + 0.5 * unit01(n * 4 + 3);
+            const x = if (attacker) x0 else wrap(x0 - speed * t, field[0]);
+            const clip: u32 = if (attacker) as.vat_attack else as.vat_walk;
+            const clip_time = if (attacker) @mod(t + phase, 1.6) else t * (speed / 1.2) + phase;
+            u.* = .{
+                .vat = d.vat,
+                .world = trs(Vec3.init(x, 0, z0), -std.math.pi / 2.0, 0.8),
+                .tint = .{ 0.55 + 0.35 * unit01(n * 4 + 1), 0.4 + 0.3 * unit01(n * 4 + 2), 0.28, 1 },
+                .clip = clip,
+                .time = clip_time,
+            };
+            // A tenth of the marchers swing as they walk: the walk blended with the attack.
+            if (!attacker and kind / 4 % 10 == 0) {
+                u.blend_clip = as.vat_attack;
+                u.blend_time = @mod(t * 1.3 + phase, 0.8);
+                u.blend = 0.5 + 0.5 * @sin(t * 2 + phase);
+            }
+        }
+        for (&d.heroes, d.list[0..hero_count]) |*h, *inst| {
+            const s = @sin(t * 0.9 + h.phase);
+            // Idle to walk by a slow sine, with the attack crossfaded in on a faster one: two blends on the CPU rig, one skin
+            // palette per hero for the GPU.
+            const w_attack = std.math.clamp(0.5 + 0.8 * @sin(t * 1.7 + h.phase * 2), 0, 1);
+            try h.inst.evaluate(&.{
+                .{ .clip = as.idle, .time = t + h.phase, .weight = 0.5 - 0.5 * s + 0.05 },
+                .{ .clip = as.walk, .time = t * 1.1 + h.phase, .weight = 0.5 + 0.5 * s + 0.05 },
+            });
+            if (w_attack > 0.6) {
+                try h.inst.evaluate(&.{
+                    .{ .clip = as.walk, .time = t * 1.1 + h.phase, .weight = 1 - w_attack },
+                    .{ .clip = as.attack, .time = @mod(t + h.phase, 1.6), .weight = w_attack, .loop = false },
+                });
+            }
+            inst.* = .{
+                .mesh = d.mesh,
+                .world = trs(Vec3.init(h.home[0], 0, h.home[1]), std.math.pi / 2.0, 1.5),
+                .tint = .{ 0.35, 0.55, 0.95, 1 },
+                .skin = h.inst.skinMatrices(),
+            };
+        }
+        d.list[hero_count] = .{ .mesh = d.ground };
+        d.layers = .{
+            .post_world,
+            .{ .scene3d = .{
+                .camera = d.camera(),
+                .clear = .{ .color_depth = sky },
+                .lighting = .{
+                    .sun = .{ .direction = .{ -0.5, -1, -0.35 }, .intensity = 1.15 },
+                    .ambient = .{ .hemisphere = .{ .sky = .{ 0.22, 0.26, 0.34 }, .ground = .{ 0.1, 0.09, 0.08 } } },
+                },
+                .instances = &d.list,
+                .vat_instances = d.crowd,
+            } },
+            .{ .post = .{} },
+        };
+        return .{ .layers = &d.layers, .clear = sky };
+    }
+};
+
+const Mode = union(enum) { shot: [:0]const u8, video: []const u8, bench, check };
+
+pub fn main(init: std.process.Init) !void {
+    defer sdl.SDL_Quit();
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    run(init, args[1..]) catch |failure| {
+        std.debug.print("crowd-demo: {s}: {s}\n", .{ @errorName(failure), sdl.SDL_GetError() });
+        return failure;
+    };
+}
+
+fn run(init: std.process.Init, args: []const [:0]const u8) !void {
+    if (args.len == 0) {
+        std.debug.print("{s}", .{usage});
+        return error.InvalidArguments;
+    }
+    const baker = args[0];
+    var mode: ?Mode = null;
+    var work: []const u8 = "artifacts/crowd-demo";
+    var at: f32 = 2.0;
+    var seconds: f32 = 8;
+    var frames: usize = 600;
+    var units: usize = 1200;
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        const has_value = i + 1 < args.len;
+        if (std.mem.eql(u8, arg, "--shot") and has_value) {
+            i += 1;
+            mode = .{ .shot = args[i] };
+        } else if (std.mem.eql(u8, arg, "--video") and has_value) {
+            i += 1;
+            mode = .{ .video = args[i] };
+        } else if (std.mem.eql(u8, arg, "--seconds") and has_value) {
+            i += 1;
+            seconds = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, arg, "--t") and has_value) {
+            i += 1;
+            at = try std.fmt.parseFloat(f32, args[i]);
+        } else if (std.mem.eql(u8, arg, "--frames") and has_value) {
+            i += 1;
+            frames = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--units") and has_value) {
+            i += 1;
+            units = @min(try std.fmt.parseInt(usize, args[i], 10), max_units);
+        } else if (std.mem.eql(u8, arg, "--work") and has_value) {
+            i += 1;
+            work = args[i];
+        } else if (std.mem.eql(u8, arg, "--bench")) {
+            mode = .bench;
+        } else if (std.mem.eql(u8, arg, "--check")) {
+            mode = .check;
+        } else {
+            std.debug.print("{s}", .{usage});
+            return error.InvalidArguments;
+        }
+    }
+    const chosen = mode orelse {
+        std.debug.print("{s}", .{usage});
+        return;
+    };
+    const a = init.gpa;
+    const loaded = try Assets.load(a, init.io, baker, work);
+    _ = sdl.SDL_SetHint(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen");
+    if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO)) return error.SdlInit;
+    var device = try gpu.Device.init();
+    defer device.deinit();
+    var drawer = try gpu.Drawer.init(a, device, .{ .linear = true });
+    defer drawer.deinit();
+    // The check renders small (CI runs it on a software rasteriser); the others at the real size.
+    const small = chosen == .check;
+    const w: u32 = if (small) 640 else full_w;
+    const h: u32 = if (small) 360 else full_h;
+    var target = try gpu.Offscreen.init(device, w, h);
+    defer target.deinit();
+    try drawer.enablePost(.{ .quality = .medium, .hdr = true, .pixel_height = pixel_height });
+    const demo = try Demo.init(a, &drawer, loaded, if (small) 1200 else units);
+    defer demo.deinit();
+    demo.aspect = @as(f32, @floatFromInt(w)) / @as(f32, @floatFromInt(h));
+    switch (chosen) {
+        .shot => |path| {
+            _ = try drawer.render(target, try demo.frame(at));
+            try demo_common.ensureParent(init.io, path);
+            try target.writePng(a, path);
+        },
+        .video => |path| try video(init, &drawer, &target, demo, path, seconds),
+        .bench => try bench(a, &drawer, &target, demo, frames, w, h),
+        .check => try check(a, init.io, baker, work, &drawer, &target, demo, loaded),
+    }
+}
+
+fn video(init: std.process.Init, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo: *Demo, path: []const u8, seconds: f32) !void {
+    const arena = init.arena.allocator();
+    try demo_common.ensureParent(init.io, path);
+    const argv = [_][]const u8{
+        "ffmpeg",     "-hide_banner", "-loglevel",                                        "warning", "-nostdin",    "-y",
+        "-f",         "rawvideo",     "-pixel_format",                                    "rgba",    "-video_size", "1920x1080",
+        "-framerate", "60",           "-i",                                               "pipe:0",  "-c:v",        "libx264",
+        "-preset",    "veryfast",     "-crf",                                             "20",      "-pix_fmt",    "yuv420p",
+        "-movflags",  "+faststart",   try std.fmt.allocPrint(arena, "file:{s}", .{path}),
+    };
+    var encoder = try std.process.spawn(init.io, .{ .argv = &argv, .stdin = .pipe, .stdout = .ignore, .stderr = .inherit });
+    defer encoder.kill(init.io);
+    const pixels = try init.gpa.alloc(u8, @as(usize, full_w) * full_h * 4);
+    defer init.gpa.free(pixels);
+    const count: usize = @intFromFloat(seconds * 60);
+    for (0..count) |n| {
+        _ = try drawer.render(target.*, try demo.frame(@as(f32, @floatFromInt(n)) / 60.0));
+        try drawer.wait();
+        try target.readRgba(pixels);
+        try encoder.stdin.?.writeStreamingAll(init.io, pixels);
+    }
+    try demo_common.finishEncoder(init.io, &encoder);
+}
+
+fn ms(ns: u64) f64 {
+    return @as(f64, @floatFromInt(ns)) / 1e6;
+}
+
+fn percentile(samples: []u64, p: usize) u64 {
+    std.mem.sort(u64, samples, {}, std.sort.asc(u64));
+    return samples[@min(samples.len - 1, samples.len * p / 100)];
+}
+
+/// Frame times of the whole path: `render` (CPU: culling, records, palettes, staging, encoding, submit) timed on the thread's
+/// CPU clock, and the frame wall time through the end of the GPU's work (`wait` each frame, so the GPU is never overlapped).
+fn bench(a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo: *Demo, frames: usize, w: u32, h: u32) !void {
+    const cpu = try a.alloc(u64, frames);
+    defer a.free(cpu);
+    const wall = try a.alloc(u64, frames);
+    defer a.free(wall);
+    const game = try a.alloc(u64, frames);
+    defer a.free(game);
+    for (0..30) |n| {
+        _ = try drawer.render(target.*, try demo.frame(@as(f32, @floatFromInt(n)) / 60.0));
+        try drawer.wait();
+    }
+    var last: gpu.Stats = undefined;
+    for (cpu, wall, game, 0..) |*c, *wl, *g, n| {
+        const start_game = demo_common.cpuTime();
+        const frame = try demo.frame(@as(f32, @floatFromInt(n + 30)) / 60.0);
+        g.* = demo_common.cpuTime() - start_game;
+        const start_cpu = demo_common.cpuTime();
+        const start_wall = wallTime();
+        last = try drawer.render(target.*, frame);
+        c.* = demo_common.cpuTime() - start_cpu;
+        try drawer.wait();
+        wl.* = wallTime() - start_wall;
+    }
+    const scene = drawer.scene3dStats();
+    const staged = drawer.scene.staged;
+    std.debug.print(
+        "crowd-demo bench: {d} x {d} drawable, pixel_height {d}, HDR {s}, driver {s}, GPU {s}\n" ++
+            "  {d} frames; {d} instances ({d} VAT, {d} skinned, {d} culled); {d} draws in the scene pass ({d} in the frame)\n" ++
+            "  game side (6 hero rig evaluations, {d} unit records): median {d:.3} ms, p95 {d:.3} ms\n" ++
+            "  CPU time of render: median {d:.3} ms, p95 {d:.3} ms\n" ++
+            "  frame time through GPU completion: median {d:.3} ms, p95 {d:.3} ms\n" ++
+            "  uploaded per frame: {d} bytes of 3D data ({d} bytes of records, {d} bytes of skin palettes)\n",
+        .{
+            w,                                                              h,                                  pixel_height,             if (drawer.hdrActive()) "on" else "off",
+            std.mem.span(sdl.SDL_GetGPUDeviceDriver(drawer.device.handle)), std.mem.span(drawer.device.name()), frames,                   scene.instances,
+            scene.vat,                                                      scene.skinned,                      scene.culled,             scene.draws,
+            last.draws,                                                     demo.units,                         ms(percentile(game, 50)), ms(percentile(game, 95)),
+            ms(percentile(cpu, 50)),                                        ms(percentile(cpu, 95)),            ms(percentile(wall, 50)), ms(percentile(wall, 95)),
+            staged.records + staged.palette + staged.vertices,              staged.records,                     staged.palette,
+        },
+    );
+}
+
+fn wallTime() u64 {
+    return sdl.SDL_GetTicksNS();
+}
+
+fn expect(ok: bool, what: []const u8) !void {
+    if (!ok) {
+        std.debug.print("crowd-demo: check failed: {s}\n", .{what});
+        return error.CheckFailed;
+    }
+}
+
+fn pixelHash(px: []const u8) u64 {
+    return std.hash.XxHash3.hash(0, px);
+}
+
+fn check(a: std.mem.Allocator, io: std.Io, baker: []const u8, work: []const u8, drawer: *gpu.Drawer, target: *gpu.Offscreen, demo: *Demo, loaded: Assets) !void {
+    _ = io;
+    _ = baker;
+    _ = work;
+    const w = target.width;
+    const h = target.height;
+    const px = try a.alloc(u8, @as(usize, w) * h * 4);
+    defer a.free(px);
+    const px2 = try a.alloc(u8, px.len);
+    defer a.free(px2);
+
+    // The frame: 1,200 VAT units and the heroes in a handful of draws, the palette sized by the heroes alone.
+    _ = try drawer.render(target.*, try demo.frame(1.5));
+    try drawer.wait();
+    try target.readRgba(px);
+    const stats = drawer.scene3dStats();
+    try expect(drawer.hdrActive(), "the HDR world target is active");
+    try expect(stats.vat >= 1000, "at least 1000 VAT units are drawn");
+    try expect(stats.skinned == hero_count, "every hero is skinned");
+    try expect(stats.draws <= 6, "the crowd, the heroes and the ground take a handful of draws");
+    try expect(stats.palette_bytes == hero_count * 12 * 64, "the palette is 12 joints per hero");
+    try expect(drawer.scene.staged.palette == hero_count * 12 * 64, "the staged palette is the heroes'");
+    var lit: usize = 0;
+    var i: usize = 0;
+    while (i < px.len) : (i += 4) {
+        if (px[i] != px[0] or px[i + 1] != px[1] or px[i + 2] != px[2]) lit += 1;
+    }
+    try expect(lit > px.len / 4 / 50, "the frame is not blank");
+
+    // Deterministic: the same clock gives the same pixels, a later clock different ones (the animation moves).
+    _ = try drawer.render(target.*, try demo.frame(1.5));
+    try drawer.wait();
+    try target.readRgba(px2);
+    try expect(pixelHash(px) == pixelHash(px2), "the same time renders the same pixels");
+    _ = try drawer.render(target.*, try demo.frame(1.9));
+    try drawer.wait();
+    try target.readRgba(px2);
+    try expect(pixelHash(px) != pixelHash(px2), "a later time renders different pixels");
+
+    // The baked clip and the live skin agree: one unit as VAT and one as a skinned instance, the walk sampled on a baked frame.
+    var big = try gpu.Offscreen.init(drawer.device, 320, 320);
+    defer big.deinit();
+    const t_frame: f32 = 7.0 / 30.0;
+    var cam = g3.Camera.ortho(3, 1, 1, 50, .metal);
+    cam.lookAt(Vec3.init(0, 1, 8), Vec3.init(0, 0.9, 0), Vec3.unit_y);
+    var live = try anim.Instance.init(a, loaded.rig, 0, .{ .max_layers = 1, .mesh = loaded.mesh });
+    defer live.deinit(a);
+    try live.evaluate(&.{.{ .clip = loaded.walk, .time = t_frame }});
+    const skinned = [_]gpu.Instance3d{.{ .mesh = demo.mesh, .world = Mat4.identity, .skin = live.skinMatrices() }};
+    const baked = [_]gpu.VatInstance3d{.{ .vat = demo.vat, .clip = loaded.vat_walk, .time = t_frame }};
+    const lighting: gpu.Lighting3d = .{ .sun = .{ .intensity = 1.5 }, .ambient = .{ .flat = .{ 0.3, 0.3, 0.3 } } };
+    const bg: host.ui.draw.Color = .{ .r = 0, .g = 0, .b = 0, .a = 255 };
+    const small_px = try a.alloc(u8, 320 * 320 * 4);
+    defer a.free(small_px);
+    const small_px2 = try a.alloc(u8, small_px.len);
+    defer a.free(small_px2);
+    var layers = [_]gpu.Layer{.{ .scene3d = .{ .camera = cam, .clear = .{ .color_depth = bg }, .lighting = lighting, .instances = &skinned } }};
+    _ = try drawer.render(big, .{ .layers = &layers });
+    try big.readRgba(small_px);
+    layers = .{.{ .scene3d = .{ .camera = cam, .clear = .{ .color_depth = bg }, .lighting = lighting, .vat_instances = &baked } }};
+    _ = try drawer.render(big, .{ .layers = &layers });
+    try big.readRgba(small_px2);
+    var covered: usize = 0;
+    var off: usize = 0;
+    i = 0;
+    while (i < small_px.len) : (i += 4) {
+        const on = small_px[i] != 0 or small_px[i + 1] != 0 or small_px[i + 2] != 0;
+        if (on) covered += 1;
+        for (0..3) |k| if (@abs(@as(i16, small_px[i + k]) - @as(i16, small_px2[i + k])) > 12) {
+            off += 1;
+            break;
+        };
+    }
+    try expect(covered > 2000, "the unit is drawn");
+    try expect(off * 100 < covered * 3, "the baked VAT unit matches the live skinned one (under 3% of its pixels differ)");
+    std.debug.print("crowd-demo check: passed ({d} VAT units, {d} skinned heroes, {d} draws, {d} palette bytes, bake vs live {d}/{d} pixels differ)\n", .{ stats.vat, stats.skinned, stats.draws, stats.palette_bytes, off, covered });
+}
