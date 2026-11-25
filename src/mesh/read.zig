@@ -78,6 +78,7 @@ pub const TextureRef = struct {
     wrap_s: f.Wrap,
     wrap_t: f.Wrap,
     filter: f.Filter,
+    srgb: bool,
 };
 
 pub const Material = struct {
@@ -103,7 +104,6 @@ pub const Image = struct {
     /// Project path of the texture asset (slash-separated, relative to the asset root), the key of the `texture` asset
     /// in the pack: `gk_assets.idOfPath(uri)`.
     uri: []const u8,
-    srgb: bool,
 };
 
 pub const Mesh = struct {
@@ -276,7 +276,7 @@ pub const Mesh = struct {
                 const image_ref = u32At(t, 0);
                 if (image_ref != f.none and image_ref >= m.image_count) return error.BadMaterial;
                 if (std.enums.fromInt(f.Wrap, t[4]) == null or std.enums.fromInt(f.Wrap, t[5]) == null or std.enums.fromInt(f.Filter, t[6]) == null) return error.BadValue;
-                if (t[7] != 0) return error.BadReserved;
+                if (t[7] & ~f.slot_srgb != 0) return error.BadFlags;
             }
         }
     }
@@ -286,8 +286,7 @@ pub const Mesh = struct {
         while (i < m.image_count) : (i += 1) {
             const e = m.entry(m.images_off, f.image_size, i);
             if (!m.stringOk(u32At(e, 0), u32At(e, 4))) return error.BadRange;
-            if (u32At(e, 8) & ~f.image_srgb != 0) return error.BadFlags;
-            if (u32At(e, 12) != 0) return error.BadReserved;
+            if (u32At(e, 8) != 0 or u32At(e, 12) != 0) return error.BadReserved;
         }
     }
 
@@ -367,6 +366,7 @@ pub const Mesh = struct {
                 .wrap_s = @enumFromInt(x[4]),
                 .wrap_t = @enumFromInt(x[5]),
                 .filter = @enumFromInt(x[6]),
+                .srgb = x[7] & f.slot_srgb != 0,
             };
         }
         return out;
@@ -374,6 +374,6 @@ pub const Mesh = struct {
 
     pub fn image(m: Mesh, i: u32) Image {
         const e = m.entry(m.images_off, f.image_size, i);
-        return .{ .uri = m.str(u32At(e, 0), u32At(e, 4)), .srgb = u32At(e, 8) & f.image_srgb != 0 };
+        return .{ .uri = m.str(u32At(e, 0), u32At(e, 4)) };
     }
 };

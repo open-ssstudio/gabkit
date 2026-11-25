@@ -178,6 +178,15 @@ test "project is null behind the camera, unproject is null for an empty viewport
     try testing.expect(c.unproject(std.math.nan(f32), 1, vp) == null);
 }
 
+test "a far plane near the f32 limit keeps the projection finite" {
+    for ([_]camera.ClipSpace{ .vulkan, .metal }) |clip| {
+        const c = Camera.perspective(1.0, 1.5, 10, 3e38, clip);
+        try testing.expect(finiteMat(c.projectionMatrix()));
+        const vp = c.projectionMatrix().mulVec4(Vec4.init(0, 0, -10, 1));
+        try near(vp.z / vp.w, 1, 1e-4);
+    }
+}
+
 test "constructors sanitize degenerate parameters" {
     const nan = std.math.nan(f32);
     const cams = [_]Camera{

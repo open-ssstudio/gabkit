@@ -109,7 +109,7 @@ meshoptimizer when there are UVs (the glTF specification asks for exactly that),
 | 48 | u32 | flags: bits 0-1 alpha mode (0 opaque, 1 mask, 2 blend), bit 2 double sided |
 | 52, 56 | u32 | name offset, length |
 | 60 | u32 | zero |
-| 64 | 5 x 8 bytes | texture slots, in order base colour, metallic-roughness, normal, occlusion, emissive: `u32 image or none`, `u8 wrap_s`, `u8 wrap_t` (0 repeat, 1 clamp, 2 mirror), `u8 filter` (0 linear, 1 nearest), `u8 0` |
+| 64 | 5 x 8 bytes | texture slots, in order base colour, metallic-roughness, normal, occlusion, emissive: `u32 image or none`, `u8 wrap_s`, `u8 wrap_t` (0 repeat, 1 clamp, 2 mirror), `u8 filter` (0 linear, 1 nearest), `u8 flags`: bit 0 sRGB (set for the base colour and emissive slots; the same image may be sRGB in one slot and linear in another) |
 | 104 | 8 bytes | zero |
 
 The primitive's material reference is per primitive, so one mesh can mix materials.
@@ -119,13 +119,16 @@ The primitive's material reference is per primitive, so one mesh can mix materia
 | Offset | Type | Field |
 |---|---|---|
 | 0, 4 | u32 | URI offset, length (strings) |
-| 8 | u32 | flags: bit 0 sRGB (base colour and emissive images) |
+| 8 | u32 | zero (colour space is per texture slot) |
 | 12 | u32 | zero |
 
 The URI is the image's path **relative to the asset root** (`textures/hero.png`), normalised, so it is also the path of
 the `texture` asset the baker made from it. The mesh does not embed texels. The baker requires the file to be a PNG or
-JPEG inside the root; a missing image, an embedded or data-URI image, a path leaving the root and an image used through
-`TEXCOORD_1` or higher are bake errors.
+JPEG inside the root; a missing image, an embedded or data-URI image, a path leaving the root (or a symbolic link that
+does) and an image used through `TEXCOORD_1` or higher are bake errors. The driver also requires the path to be a
+standalone `texture` asset in the mesh's own pack, so loading the pack loads the textures ([3d.md](../3d.md#the-mesh-bake)).
+
+A material without a texture slot keeps normal scale and occlusion strength 1.
 
 ## What the baker supports
 
@@ -136,7 +139,9 @@ JPEG inside the root; a missing image, an embedded or data-URI image, a path lea
 | POSITION, NORMAL, TANGENT, TEXCOORD_0, COLOR_0 (vec3 or vec4, float or normalized integer) | baked; further attribute sets are ignored with a warning |
 | `KHR_mesh_quantization`, `KHR_materials_emissive_strength` | supported |
 | any other `extensionsRequired` (Draco, meshopt compression, ...) | error |
-| skins, animations, morph targets, `KHR_texture_transform` | ignored with a warning (G3-2 reads skins and animations) |
+| skins, animations, morph targets, `KHR_texture_transform` (listed as used), `COLOR_1` and up | ignored with a warning (G3-2 reads skins and animations) |
+| a node `matrix` with shear or a projective last row | error (only translation * rotation * scale) |
+| accessors with a misaligned offset or stride, no `bufferView` on `POSITION` or the indices, more than 16M vertices or indices per primitive, non-finite positions, UVs or colours | error |
 | cameras, lights | ignored |
 
 ## Versioning

@@ -11,7 +11,9 @@ const settings = @import("settings.zig");
 const project = @import("project.zig");
 const cache = @import("cache.zig");
 const tables = @import("tables.zig");
-const mesh_bake = @import("mesh_bake.zig");
+const bake_options = @import("bake_options");
+/// The glTF baker needs cgltf and meshoptimizer; without `-Dmesh` the kind reports that instead (docs/3d.md).
+pub const mesh_bake = if (bake_options.mesh) @import("mesh_bake.zig") else @import("mesh_off.zig");
 const diag = @import("diag.zig");
 const Diags = diag.Diags;
 const Io = std.Io;

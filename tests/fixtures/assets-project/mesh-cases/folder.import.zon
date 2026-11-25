@@ -1,0 +1,4 @@
+// glTF files the e2e test copies into models/ one at a time: invalid or unusual on purpose, so never assets here.
+.{
+    .ignore = .{".gltf"},
+}

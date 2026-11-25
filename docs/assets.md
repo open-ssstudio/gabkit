@@ -24,7 +24,7 @@ The kind of an asset comes from its extension or its folder name.
 | `<name>.sprites/` | `sprite_set` | Frames or a sheet plus `sprites.anim.zon` (sprite-bake input) |
 | `<name>.loc/` | `loc` | Lokate GabKit output folder (loc-bake input) |
 | `<name>.ui/` | `ui` | `*.ui.zon` and `fonts.zon`; baked with `ui-bake` |
-| `*.gltf`, `*.glb` | `mesh` | Static meshes baked to a `GKMS` blob ([mesh.md](formats/mesh.md), [3d.md](3d.md)); external buffers are inputs, not assets (list `.bin` under `.ignore`) |
+| `*.gltf`, `*.glb` | `mesh` | Static meshes baked to a `GKMS` blob ([mesh.md](formats/mesh.md), [3d.md](3d.md)); external buffers are inputs, not assets (list `.bin` under `.ignore`); every image must be a `texture` asset in the mesh's own pack. A package that depends on GabKit builds the baker without mesh support unless it passes `.mesh = true` ([3d.md](3d.md#libraries)) |
 | anything else | error | Give it a sidecar `.kind = .raw`, or list it under `.ignore` |
 
 Files starting with a dot are skipped. The asset name is the file stem (`hero.png` gives `hero`, `balance.constants.json`

@@ -36,6 +36,7 @@ pub const TextureIn = struct {
     wrap_s: f.Wrap = .repeat,
     wrap_t: f.Wrap = .repeat,
     filter: f.Filter = .linear,
+    srgb: bool = false,
 };
 
 pub const MaterialIn = struct {
@@ -52,7 +53,7 @@ pub const MaterialIn = struct {
     textures: [f.slot_count]TextureIn = @splat(.{}),
 };
 
-pub const ImageIn = struct { uri: []const u8, srgb: bool = false };
+pub const ImageIn = struct { uri: []const u8 };
 
 pub const Description = struct {
     nodes: []const NodeIn = &.{},
@@ -263,13 +264,13 @@ pub fn build(a: Allocator, d: Description) Error![]u8 {
             buf[x + 4] = @intFromEnum(t.wrap_s);
             buf[x + 5] = @intFromEnum(t.wrap_t);
             buf[x + 6] = @intFromEnum(t.filter);
+            buf[x + 7] = if (t.srgb) f.slot_srgb else 0;
         }
     }
 
     for (d.images, 0..) |im, i| {
         const e: usize = @intCast(images_off + i * f.image_size);
         S.put(o, strings_off, &str_at, e, im.uri);
-        o.u32w(e + 8, if (im.srgb) f.image_srgb else 0);
     }
     return buf;
 }

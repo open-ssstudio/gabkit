@@ -215,7 +215,10 @@ pub fn build(b: *std.Build) void {
         });
         const loc_baker = b.addExecutable(.{ .name = "gk-loc-bake", .root_module = loc_baker_module }).getEmittedBin();
         b.addNamedLazyPath("gk-loc-bake", loc_baker);
-        addAssetBake(b, host_gabkit, stb, astcenc, host_anim, text_api, test_all);
+        // glTF baking needs cgltf and meshoptimizer, fetched only when asked for: on in this repository, off for a package
+        // that depends on GabKit unless it passes `.mesh = true` (docs/3d.md "Libraries").
+        const mesh_enabled = b.option(bool, "mesh", "Build the glTF mesh baker (fetches cgltf and meshoptimizer; default: on when GabKit is the root package)") orelse b.isRoot();
+        addAssetBake(b, host_gabkit, stb, astcenc, host_anim, text_api, test_all, mesh_enabled);
         if (b.isRoot()) {
             const loc_run = b.addRunFile(loc_baker);
             loc_run.addPassthruArgs();
@@ -346,7 +349,9 @@ pub fn build(b: *std.Build) void {
 
     // G3 third-party libraries (docs/3d.md "Libraries"): compile each for the build machine, Android arm64 and iOS arm64.
     // A build proof only; nothing here is part of `zig build cross` or `zig build test`.
-    if (b.isRoot()) {
+    // Opt in with -Dcheck-3d-libs: declaring the steps fetches all four packages, so they are not defined by default.
+    const check_3d = b.option(bool, "check-3d-libs", "Define the check-3d-libs steps (fetches cgltf, meshoptimizer, bc7enc_rdo and ozz-animation)") orelse false;
+    if (b.isRoot() and check_3d) {
         const check_all = b.step("check-3d-libs", "Build cgltf, meshoptimizer, bc7enc_rdo and ozz-animation for Linux, Android arm64 and iOS arm64");
         const check_targets = [_]struct { name: []const u8, triple: []const u8 }{
             .{ .name = "linux-x86_64", .triple = "x86_64-linux-gnu" },
@@ -887,6 +892,7 @@ fn addAssetBake(
     anim: *std.Build.Module,
     text_api: *std.Build.Module,
     test_all: *std.Build.Step,
+    mesh_enabled: bool,
 ) void {
     const host = b.graph.host;
     const sprite_lib = spriteBakeModule(b, stb, astcenc, anim, "lib.zig", .ReleaseSafe);
@@ -906,21 +912,30 @@ fn addAssetBake(
         .imports = &.{.{ .name = "gabkit", .module = host_gabkit }},
     });
     // The mesh kind's bake-time libraries (docs/3d.md "Libraries"): never part of a game's runtime.
-    const cgltf_dep = b.lazyDependency("cgltf", .{}) orelse return;
-    const meshopt_dep = b.lazyDependency("meshoptimizer", .{}) orelse return;
-    const cgltf_c = b.addTranslateC(.{ .root_source_file = cgltf_dep.path("cgltf.h"), .target = host, .optimize = .ReleaseSafe, .link_libc = true }).createModule();
-    cgltf_c.linkLibrary(libs3d.cgltf(b, cgltf_dep, host, .ReleaseSafe));
-    const meshopt_c = b.addTranslateC(.{ .root_source_file = meshopt_dep.path("src/meshoptimizer.h"), .target = host, .optimize = .ReleaseSafe, .link_libc = true }).createModule();
-    meshopt_c.linkLibrary(libs3d.meshoptimizer(b, meshopt_dep, host, .ReleaseSafe));
-    const imports: []const std.Build.Module.Import = &.{
+    const bake_options = b.addOptions();
+    bake_options.addOption(bool, "mesh", mesh_enabled);
+    var import_list: std.ArrayList(std.Build.Module.Import) = .empty;
+    import_list.appendSlice(b.allocator, &.{
         .{ .name = "gabkit", .module = host_gabkit },
         .{ .name = "gk_assets", .module = host_gabkit.import_table.get("gk_assets").? },
         .{ .name = "sprite_bake", .module = sprite_lib },
         .{ .name = "loc_bake", .module = loc_lib },
         .{ .name = "demo_schema", .module = demo_schema },
-        .{ .name = "cgltf", .module = cgltf_c },
-        .{ .name = "meshopt", .module = meshopt_c },
-    };
+        .{ .name = "bake_options", .module = bake_options.createModule() },
+    }) catch @panic("OOM");
+    if (mesh_enabled) {
+        const cgltf_dep = b.lazyDependency("cgltf", .{}) orelse return;
+        const meshopt_dep = b.lazyDependency("meshoptimizer", .{}) orelse return;
+        const cgltf_c = b.addTranslateC(.{ .root_source_file = cgltf_dep.path("cgltf.h"), .target = host, .optimize = .ReleaseSafe, .link_libc = true }).createModule();
+        cgltf_c.linkLibrary(libs3d.cgltf(b, cgltf_dep, host, .ReleaseSafe));
+        const meshopt_c = b.addTranslateC(.{ .root_source_file = meshopt_dep.path("src/meshoptimizer.h"), .target = host, .optimize = .ReleaseSafe, .link_libc = true }).createModule();
+        meshopt_c.linkLibrary(libs3d.meshoptimizer(b, meshopt_dep, host, .ReleaseSafe));
+        import_list.appendSlice(b.allocator, &.{
+            .{ .name = "cgltf", .module = cgltf_c },
+            .{ .name = "meshopt", .module = meshopt_c },
+        }) catch @panic("OOM");
+    }
+    const imports: []const std.Build.Module.Import = import_list.items;
     // The baker as a library: a game builds its own executable around it to bake its own config schemas.
     const lib_module = b.createModule(.{
         .root_source_file = b.path("tools/asset-bake/root.zig"),

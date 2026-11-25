@@ -131,7 +131,7 @@ pub fn main(init: std.process.Init) !void {
         try c.write("src/models/cube.bin", bin);
         const buf_run = try c.bake("out", &.{"--verbose"});
         try expect(buf_run.code == 0 and count(buf_run.out, "  baked ") == 1 and has(buf_run.out, "  baked  models/cube.gltf (mesh)"), "an edited glTF buffer rebakes only its mesh", .{});
-        // The texture it references is an input too, through the same record.
+        // Rewriting a file with the same bytes changes nothing.
         const tex = try c.read("src/textures/hero.png");
         try c.write("src/textures/hero.png", tex);
         const settled_mesh = try c.bake("out", &.{});
@@ -225,6 +225,7 @@ pub fn main(init: std.process.Init) !void {
     const bad_ext = try c.bake("out", &.{});
     try expect(bad_ext.code == 1 and has(bad_ext.err, "KHR_draco_mesh_compression"), "an unsupported required extension is an error", .{});
     try c.remove("src/models/missing.gltf");
+    try meshCases(c);
     try c.write("src/textures/orphan.png.import.zon", ".{}\n");
     const orphan = try c.bake("out", &.{});
     try expect(orphan.code == 1 and has(orphan.err, "orphan.png.import.zon: error: settings for 'orphan.png', which does not exist"), "orphan sidecar error", .{});
@@ -318,7 +319,7 @@ fn checkPacks(a: Allocator, main_bytes: []const u8, boot_bytes: []const u8, ids:
     const mesh = gk_mesh;
     const cube = try mesh.Mesh.parse(main_pack.find(assets.idOfPath("models/cube.gltf")).?.payload);
     try expect(cube.node_count == 2 and cube.node(1).parent.? == 0 and cube.node(1).mesh.? == 0, "cube.gltf keeps its node hierarchy", .{});
-    try expect(cube.image_count == 1 and std.mem.eql(u8, cube.image(0).uri, "textures/hero.png") and cube.image(0).srgb, "cube.gltf's image is root-relative and sRGB", .{});
+    try expect(cube.image_count == 1 and std.mem.eql(u8, cube.image(0).uri, "textures/hero.png") and cube.material(0).texture(.base_color).srgb and !cube.material(0).texture(.normal).srgb, "cube.gltf's image is root-relative; its base-colour slot is sRGB, the normal slot is not", .{});
     const cp = cube.primitive(0);
     try expect(cp.vertex_count == 24 and cp.index_count == 36 and !cp.index32(), "cube: 24 vertices, 36 u16 indices", .{});
     try expect(cp.flags & mesh.format.prim_generated_tangents != 0 and cp.flags & mesh.format.prim_generated_normals == 0, "cube: tangents generated, normals authored", .{});
@@ -352,4 +353,90 @@ fn copyTree(a: Allocator, io: Io, from: []const u8, to: []const u8) !void {
             else => {},
         }
     }
+}
+
+/// Copies `mesh-cases/<name>.gltf` into `models/`, bakes, and expects the error `needle` against that file.
+fn meshFails(c: Ctx, name: []const u8, needle: []const u8) !void {
+    const a = c.a;
+    const rel = try std.fmt.allocPrint(a, "src/models/{s}.gltf", .{name});
+    try c.write(rel, try c.read(try std.fmt.allocPrint(a, "src/mesh-cases/{s}.gltf", .{name})));
+    defer c.remove(rel) catch {};
+    const r = try c.bake("out", &.{});
+    const head = try std.fmt.allocPrint(a, "models/{s}.gltf: error:", .{name});
+    try expect(r.code == 1 and has(r.err, head) and has(r.err, needle), "{s}: expected exit 1 with '{s}'", .{ name, needle });
+}
+
+/// Regression cases for the glTF baker: hostile files are errors that name the asset, never crashes or silent output.
+fn meshCases(c: Ctx) !void {
+    const a = c.a;
+    const io = c.io;
+    const cwd = Io.Dir.cwd();
+    // The project is clean here: the earlier errors were removed.
+    const clean = try c.bake("out", &.{});
+    try expect(clean.code == 0, "the project bakes before the mesh cases", .{});
+
+    try meshFails(c, "misalign_f32", "not a multiple of the component size");
+    try meshFails(c, "misalign_idx", "not a multiple of the component size");
+    try meshFails(c, "no_view_position", "POSITION has no bufferView");
+    try meshFails(c, "no_view_indices", "indices have no bufferView");
+    try meshFails(c, "shear", "shear");
+    try meshFails(c, "projective", "projective");
+    try meshFails(c, "nan_uv", "non-finite texture coordinate");
+    try meshFails(c, "nan_color", "non-finite vertex colour");
+
+    // Warnings for what is dropped; the bake still succeeds.
+    try c.write("src/models/warns.gltf", try c.read("src/mesh-cases/warns.gltf"));
+    const warned = try c.bake("out", &.{});
+    const text = try std.mem.concat(a, u8, &.{ warned.out, warned.err });
+    try expect(warned.code == 0 and has(text, "animations are ignored") and has(text, "KHR_texture_transform is ignored") and has(text, "colour sets after COLOR_0"), "dropped features are warned about", .{});
+    // Cached, the warnings are not repeated as errors and the run settles.
+    try c.remove("src/models/warns.gltf");
+
+    // One image used as sRGB base colour and as linear metallic-roughness: the flag is per slot.
+    try c.write("src/models/shared_image.gltf", try c.read("src/mesh-cases/shared_image.gltf"));
+    const shared = try c.bake("out", &.{});
+    try expect(shared.code == 0, "shared_image bakes", .{});
+    {
+        const pk = try assets.Pack.parse(try alignedCopy(a, try c.read("out/main.gkpack")));
+        const m = try gk_mesh.Mesh.parse(pk.find(assets.idOfPath("models/shared_image.gltf")).?.payload);
+        const mat = m.material(0);
+        try expect(m.image_count == 1 and mat.texture(.base_color).srgb and !mat.texture(.metallic_roughness).srgb and mat.texture(.base_color).image.? == mat.texture(.metallic_roughness).image.?, "one image, sRGB in one slot and linear in the other", .{});
+        try expect(mat.normal_scale == 1 and mat.occlusion_strength == 1, "a material without normal and occlusion textures keeps scale and strength 1", .{});
+    }
+    try c.remove("src/models/shared_image.gltf");
+
+    // A texture that is gone, or that is not a standalone texture of the mesh's pack, is an error even when the mesh
+    // itself is unchanged and served from the cache.
+    const settled = try c.bake("out", &.{});
+    try expect(settled.code == 0, "settled before the texture cases", .{});
+    const hero = try c.read("src/textures/hero.png");
+    const hero_side = try c.read("src/textures/hero.png.import.zon");
+    try c.write("src/textures/hero.png.import.zon", ".{ .pack = \"boot\" }\n");
+    const other_pack = try c.bake("out", &.{});
+    try expect(other_pack.code == 1 and has(other_pack.err, "models/cube.gltf: error:") and has(other_pack.err, "pack 'boot'"), "a texture in another pack is an error on a cached mesh", .{});
+    try c.write("src/textures/hero.png.import.zon", ".{ .kind = .raw }\n");
+    const as_raw = try c.bake("out", &.{});
+    try expect(as_raw.code == 1 and has(as_raw.err, "models/cube.gltf: error:") and has(as_raw.err, "not a texture"), "a texture forced to raw is an error on a cached mesh", .{});
+    try c.write("src/textures/hero.png.import.zon", hero_side);
+    try c.remove("src/textures/hero.png");
+    try c.remove("src/textures/hero.png.import.zon");
+    const gone = try c.bake("out", &.{});
+    try expect(gone.code == 1 and has(gone.err, "models/cube.gltf: error:") and has(gone.err, "textures/hero.png"), "deleting a texture is an error on the next incremental bake", .{});
+    try c.write("src/textures/hero.png", hero);
+    try c.write("src/textures/hero.png.import.zon", hero_side);
+    const back = try c.bake("out", &.{});
+    try expect(back.code == 0, "restoring the texture bakes again", .{});
+
+    // Links that leave the asset root are refused.
+    const outside = try std.fmt.allocPrint(a, "{s}/outside.bin", .{c.work});
+    try c.write("outside.bin", try c.read("src/models/cube.bin"));
+    try cwd.symLink(io, outside, c.path("src/models/link.bin"), .{});
+    try meshFails(c, "link_buffer", "outside the asset root");
+    try c.remove("src/models/link.bin");
+    try c.write("outside.png", hero);
+    try cwd.symLink(io, c.path("outside.png"), c.path("src/models/link.png"), .{});
+    try meshFails(c, "link_image", "outside the asset root");
+    try c.remove("src/models/link.png");
+    const end = try c.bake("out", &.{});
+    try expect(end.code == 0, "the project is clean after the mesh cases", .{});
 }

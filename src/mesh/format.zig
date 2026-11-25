@@ -40,7 +40,9 @@ pub const slot_count = 5;
 pub const Wrap = enum(u8) { repeat = 0, clamp = 1, mirror = 2 };
 pub const Filter = enum(u8) { linear = 0, nearest = 1 };
 
-pub const image_srgb: u32 = 1 << 0;
+/// Flags byte of a texture slot: the image is sampled as sRGB colour (base colour, emissive) rather than linear data.
+/// The colour space belongs to the slot, not the image, because one image may serve slots of both kinds.
+pub const slot_srgb: u8 = 1 << 0;
 
 pub const Error = error{
     Truncated,

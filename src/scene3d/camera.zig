@@ -93,7 +93,8 @@ pub const Camera = struct {
                 out.m[5] = ysign * f;
                 out.m[10] = p.near / (p.far - p.near);
                 out.m[11] = -1;
-                out.m[14] = p.near * p.far / (p.far - p.near);
+                // far / (far - near) first: near * far overflows f32 for a far plane near the type's limit.
+                out.m[14] = p.near * (p.far / (p.far - p.near));
             },
             .ortho => |p| {
                 out.m[0] = 2 / (p.height * p.aspect);

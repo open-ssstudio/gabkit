@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const assets = @import("gk_assets");
+const gk_mesh = @import("gabkit").mesh;
 const settings = @import("settings.zig");
 const project = @import("project.zig");
 const kinds = @import("kinds.zig");
@@ -271,6 +272,8 @@ const Runner = struct {
         }
 
         for (0..r.list.len) |i| _ = try r.objectOf(i);
+        if (r.diags.errors != 0) return .{ .status = .errors, .assets = out.assets, .baked = r.baked, .cached = r.cached };
+        try r.checkMeshImages();
         if (r.diags.errors != 0) return .{ .status = .errors, .assets = out.assets, .baked = r.baked, .cached = r.cached };
 
         const files = try r.assemble(pack_names);
@@ -566,6 +569,33 @@ const Runner = struct {
     }
 
     /// Packs, `assets.zig` and the generated sources, sorted by name.
+    /// A mesh names its texture images by project path. Each must be a standalone `texture` asset of the project, in the
+    /// same pack as the mesh, so that loading the mesh's pack loads its textures: a file that merely exists (ignored,
+    /// forced to another kind, inside a sprite set, in another pack) would otherwise be a dangling reference at runtime.
+    /// This runs on cached meshes too, because the project around a mesh changes without the mesh changing.
+    fn checkMeshImages(r: *Runner) !void {
+        for (r.list, 0..) |asset, i| {
+            if (asset.kind != .mesh) continue;
+            const o = r.objects[i] orelse continue;
+            const m = gk_mesh.Mesh.parse(o.entries[0].payload) catch continue;
+            var k: u32 = 0;
+            while (k < m.image_count) : (k += 1) {
+                const uri = m.image(k).uri;
+                const target = for (r.list) |other| {
+                    if (std.mem.eql(u8, other.path, uri)) break other;
+                } else {
+                    r.diags.err(asset.path, "texture '{s}' is not an asset of this project (it is missing, ignored by an import rule, or part of a sprite set)", .{uri});
+                    continue;
+                };
+                if (target.kind != .texture) {
+                    r.diags.err(asset.path, "texture '{s}' is a {s} asset, not a texture; a mesh can only use standalone texture assets", .{ uri, @tagName(target.kind) });
+                } else if (!std.mem.eql(u8, target.pack, asset.pack)) {
+                    r.diags.err(asset.path, "texture '{s}' is in pack '{s}' but the mesh is in pack '{s}'; a mesh and its textures must share a pack so they load together (set `.pack` in one of their import settings)", .{ uri, target.pack, asset.pack });
+                }
+            }
+        }
+    }
+
     fn assemble(r: *Runner, pack_names: []const []const u8) ![]const OutFile {
         var files: std.ArrayList(OutFile) = .empty;
         var gens: std.ArrayList(gen.GenFile) = .empty;

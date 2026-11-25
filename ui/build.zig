@@ -1,9 +1,19 @@
 const std = @import("std");
 
+/// Every GabKit dependency of this package must use the same options, or the build holds two copies of its modules.
+/// The test-assets fixture project holds glTF meshes, so a root build needs the baker with mesh support (it fetches
+/// cgltf and meshoptimizer); a package that depends on the UI does not, and never fetches them.
+fn gabkitDep(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Dependency {
+    // The option is left out when false: a different option set would be a second instance of the dependency next to the
+    // one a consuming build already holds.
+    if (b.isRoot()) return b.dependency("gabkit", .{ .target = target, .optimize = optimize, .mesh = true });
+    return b.dependency("gabkit", .{ .target = target, .optimize = optimize });
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const gabkit = b.dependency("gabkit", .{ .target = target, .optimize = optimize });
+    const gabkit = gabkitDep(b, target, optimize);
     const ui = b.addModule("gk_ui", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
@@ -58,7 +68,7 @@ pub fn build(b: *std.Build) void {
     tests.dependOn(&consumer.step);
 
     // Benchmarks share a fixed ReleaseFast build.
-    const fast_gabkit = b.dependency("gabkit", .{ .target = target, .optimize = .ReleaseFast });
+    const fast_gabkit = gabkitDep(b, target, .ReleaseFast);
     const fast_ui = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
@@ -150,7 +160,7 @@ pub fn addUiBake(b: *std.Build, dep: *std.Build.Dependency, options: UiBakeOptio
     const ui = dep.module("gk_ui");
     const ui_build = dep.builder;
     const native = b.graph.host;
-    const gabkit = ui_build.dependency("gabkit", .{ .target = native, .optimize = .debug });
+    const gabkit = gabkitDep(ui_build, native, .debug);
     const tools_ui = ui_build.createModule(.{
         .root_source_file = dep.path("src/root.zig"),
         .target = native,
@@ -328,7 +338,7 @@ fn addHostTools(b: *std.Build, tests: *std.Build.Step, bake: *std.Build.Step.Com
 
     // A loc key in a .ui.zon text node renders the translation: catalogs baked by gk-loc-bake from the GabKit fixture.
     {
-        const gabkit = b.dependency("gabkit", .{ .target = ui.resolved_target.?, .optimize = ui.optimize.? });
+        const gabkit = gabkitDep(b, ui.resolved_target.?, ui.optimize.?);
         const loc_baker = gabkit.namedLazyPath("gk-loc-bake");
         const loc_fixture = b.addRunArtifact(bake);
         loc_fixture.addDirectoryArg(b.path("tools/testdata/loc"));
@@ -588,7 +598,7 @@ fn textOptions(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
 }
 
 fn addText(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.Optimize, ui: *std.Build.Module, renderer: bool) ?*std.Build.Step {
-    const gabkit = b.dependency("gabkit", .{ .target = target, .optimize = optimize });
+    const gabkit = gabkitDep(b, target, optimize);
     const contract = b.addModule("gk_ui_text_api", .{
         .root_source_file = b.path("src/text_api.zig"),
         .imports = &.{.{ .name = "gk_numfmt", .module = gabkit.module("gk_numfmt") }},

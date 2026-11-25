@@ -31,7 +31,18 @@ fn isSupportedRequired(name: []const u8) bool {
     return false;
 }
 
+/// Largest vertex or index count of one primitive. The baker expands a primitive to about 100 bytes per index, so this
+/// bounds its memory (about 1.6 GB) however the file is written.
+const max_elements: usize = 16 << 20;
+
 pub fn bake(c: *Context, s: settings.Mesh) kinds.Error!cache.Object {
+    return bakeImpl(c, s) catch |e| switch (e) {
+        error.OutOfMemory => c.fail("out of memory while baking this mesh (a primitive is expanded to about 100 bytes per index)", .{}),
+        else => e,
+    };
+}
+
+fn bakeImpl(c: *Context, s: settings.Mesh) kinds.Error!cache.Object {
     // cgltf reads accessor data in place, so the bytes it sees (the .glb binary chunk included) must be aligned.
     const bytes = try alignedCopy(c.a, try c.readFile(c.asset.path));
     var options = std.mem.zeroes(gltf.cgltf_options);
@@ -43,8 +54,11 @@ pub fn bake(c: *Context, s: settings.Mesh) kinds.Error!cache.Object {
     var b: Baker = .{ .c = c, .data = &parsed.*, .optimize = s.optimize, .notes = .init(c.a) };
     try b.checkExtensions();
     try b.loadBuffers();
+    // cgltf reads accessors through typed pointers and its validation does not check alignment: check it first.
+    try b.checkAccessorAlignment();
     const valid = gltf.cgltf_validate(b.data);
     if (valid != gltf.cgltf_result_success) return c.fail("invalid glTF: {s}", .{resultText(valid)});
+    try b.warnFile();
 
     try b.flattenNodes();
     try b.bakeMeshes();
@@ -116,6 +130,7 @@ const Baker = struct {
     warned_skin: bool = false,
     warned_targets: bool = false,
     warned_uv1: bool = false,
+    warned_color1: bool = false,
 
     fn fail(b: *Baker, comptime f: []const u8, args: anytype) kinds.Error {
         return b.c.fail(f, args);
@@ -149,7 +164,7 @@ const Baker = struct {
             if (std.mem.startsWith(u8, cstr(buf.uri), "data:")) continue;
             _ = gltf.cgltf_decode_uri(buf.uri);
             const path = try b.resolve(base, cstr(buf.uri));
-            const file = try alignedCopy(b.c.a, try b.c.readFile(path));
+            const file = try alignedCopy(b.c.a, try b.readInRoot(path));
             if (file.len < buf.size) return b.fail("buffer '{s}' is {d} bytes, the file says {d}", .{ path, file.len, buf.size });
             buf.data = file.ptr;
             // data_free_method stays none: the bytes belong to the bake's arena.
@@ -158,6 +173,61 @@ const Baker = struct {
         var options = std.mem.zeroes(gltf.cgltf_options);
         const r = gltf.cgltf_load_buffers(&options, d, null);
         if (r != gltf.cgltf_result_success) return b.fail("cannot load the glTF buffers: {s}", .{resultText(r)});
+    }
+
+    /// glTF requires every accessor's byte offset and stride to be a multiple of its component size, and cgltf trusts that
+    /// (it dereferences `u16*`/`f32*`; a misaligned file would trap). Offsets are relative to a buffer that this baker
+    /// loads at a 16-byte-aligned address, so the final address is aligned exactly when the offset is.
+    fn checkAccessorAlignment(b: *Baker) kinds.Error!void {
+        const d = b.data;
+        var i: usize = 0;
+        while (i < d.accessors_count) : (i += 1) {
+            const a = &d.accessors[i];
+            if (a.buffer_view != null) {
+                try b.alignedAt(i, "data", a.buffer_view.*.offset, a.offset, gltf.cgltf_component_size(a.component_type), a.stride);
+            }
+            if (a.is_sparse != 0) {
+                const sp = &a.sparse;
+                if (sp.indices_buffer_view != null) try b.alignedAt(i, "sparse indices", sp.indices_buffer_view.*.offset, sp.indices_byte_offset, gltf.cgltf_component_size(sp.indices_component_type), 0);
+                if (sp.values_buffer_view != null) try b.alignedAt(i, "sparse values", sp.values_buffer_view.*.offset, sp.values_byte_offset, gltf.cgltf_component_size(a.component_type), 0);
+            }
+        }
+    }
+
+    fn alignedAt(b: *Baker, acc: usize, what: []const u8, view_off: usize, off: usize, comp: usize, stride: usize) kinds.Error!void {
+        const total = std.math.add(usize, view_off, off) catch return b.fail("accessor {d}: the {s} offset overflows", .{ acc, what });
+        if (comp > 1 and (total % comp != 0 or stride % comp != 0)) {
+            return b.fail("accessor {d}: the {s} start at byte {d} of its buffer with stride {d}, which is not a multiple of the component size ({d}); glTF requires aligned accessors", .{ acc, what, total, stride, comp });
+        }
+    }
+
+    /// Features the baker drops, announced once per file.
+    fn warnFile(b: *Baker) kinds.Error!void {
+        const d = b.data;
+        if (d.animations_count > 0) try b.warn("animations are ignored ({d} in the file); meshes are baked in their rest pose", .{d.animations_count});
+        var i: usize = 0;
+        while (i < d.extensions_used_count) : (i += 1) {
+            if (std.mem.eql(u8, cstr(d.extensions_used[i]), "KHR_texture_transform")) {
+                try b.warn("KHR_texture_transform is ignored: texture coordinates are used unchanged", .{});
+                break;
+            }
+        }
+    }
+
+    /// Reads a file that a glTF names. A symbolic link that leaves the asset root is refused: a shared or downloaded
+    /// asset folder must not be able to pull other files of the machine into a pack.
+    fn readInRoot(b: *Baker, path: []const u8) kinds.Error![]u8 {
+        try b.checkInRoot(path);
+        return b.c.readFile(path);
+    }
+
+    fn checkInRoot(b: *Baker, path: []const u8) kinds.Error!void {
+        const c = b.c;
+        const real = c.root.realPathFileAlloc(c.io, path, c.a) catch |e| return b.fail("cannot resolve '{s}': {s}", .{ path, @errorName(e) });
+        const root_real = c.root.realPathFileAlloc(c.io, ".", c.a) catch |e| return b.fail("cannot resolve the asset root: {s}", .{@errorName(e)});
+        const inside = std.mem.startsWith(u8, real, root_real) and real.len > root_real.len and
+            (real[root_real.len] == '/' or root_real[root_real.len - 1] == '/');
+        if (!inside) return b.fail("'{s}' is a link to a file outside the asset root", .{path});
     }
 
     /// `dir/uri` as a normalized project path. Refuses absolute paths, URLs and paths that leave the asset root.
@@ -178,10 +248,6 @@ const Baker = struct {
     }
 
     // --- nodes -----------------------------------------------------------------------------------------------------
-
-    fn nodeIndex(b: *Baker, n: [*c]gltf.cgltf_node) usize {
-        return (@intFromPtr(n) - @intFromPtr(b.data.nodes)) / @sizeOf(gltf.cgltf_node);
-    }
 
     /// The default scene (else the first, else every root node) in depth-first order, parents before children.
     fn flattenNodes(b: *Baker) kinds.Error!void {
@@ -242,6 +308,15 @@ const Baker = struct {
             const sy = len3(m[4], m[5], m[6]);
             const sz = len3(m[8], m[9], m[10]);
             if (!(sx > 0 and sy > 0 and sz > 0) or !std.math.isFinite(sx + sy + sz)) return b.fail("node '{s}' has a singular matrix", .{cstr(n.*.name)});
+            // Only translation * rotation * scale fits a node: shear (non-orthogonal columns) and a projective last row cannot
+            // be represented, and baking them silently would change the shape.
+            const dots = [3]f32{
+                (m[0] * m[4] + m[1] * m[5] + m[2] * m[6]) / (sx * sy),
+                (m[0] * m[8] + m[1] * m[9] + m[2] * m[10]) / (sx * sz),
+                (m[4] * m[8] + m[5] * m[9] + m[6] * m[10]) / (sy * sz),
+            };
+            for (dots) |dp| if (!(@abs(dp) < 1e-3)) return b.fail("node '{s}' has a matrix with shear; only translation, rotation and scale are supported (apply the shear in the exporter)", .{cstr(n.*.name)});
+            if (m[3] != 0 or m[7] != 0 or m[11] != 0 or m[15] != 1) return b.fail("node '{s}' has a matrix with a projective last row; the last row must be 0 0 0 1", .{cstr(n.*.name)});
             // A mirroring matrix is a rotation with one negative scale axis.
             const det = m[0] * (m[5] * m[10] - m[6] * m[9]) - m[4] * (m[1] * m[10] - m[2] * m[9]) + m[8] * (m[1] * m[6] - m[2] * m[5]);
             if (det < 0) sx = -sx;
@@ -303,8 +378,11 @@ const Baker = struct {
                         try b.warn("texture coordinate sets after TEXCOORD_0 are ignored", .{});
                     }
                 },
-                gltf.cgltf_attribute_type_color => if (at.index == 0) {
-                    col_acc = at.data;
+                gltf.cgltf_attribute_type_color => {
+                    if (at.index == 0) col_acc = at.data else if (!b.warned_color1) {
+                        b.warned_color1 = true;
+                        try b.warn("colour sets after COLOR_0 are ignored", .{});
+                    }
                 },
                 else => {},
             }
@@ -312,7 +390,10 @@ const Baker = struct {
         if (pos_acc == null) return b.fail("mesh '{s}' primitive {d} has no POSITION", .{ mname, pi });
         const vcount: usize = pos_acc.*.count;
         if (vcount == 0) return b.fail("mesh '{s}' primitive {d} has no vertices", .{ mname, pi });
-        if (vcount > std.math.maxInt(u32) / 2) return b.fail("mesh '{s}' primitive {d} has too many vertices", .{ mname, pi });
+        if (pos_acc.*.buffer_view == null) return b.fail("mesh '{s}' primitive {d}: POSITION has no bufferView", .{ mname, pi });
+        if (p.indices != null and p.indices.*.buffer_view == null) return b.fail("mesh '{s}' primitive {d}: the indices have no bufferView", .{ mname, pi });
+        const icount: usize = if (p.indices != null) p.indices.*.count else vcount;
+        if (vcount > max_elements or icount > max_elements) return b.fail("mesh '{s}' primitive {d} has {d} vertices and {d} indices; the limit is {d} of each", .{ mname, pi, vcount, icount, max_elements });
         try b.expectAccessor(pos_acc, gltf.cgltf_type_vec3, "POSITION", mname, vcount);
         if (nrm_acc != null) try b.expectAccessor(nrm_acc, gltf.cgltf_type_vec3, "NORMAL", mname, vcount);
         if (tan_acc != null) try b.expectAccessor(tan_acc, gltf.cgltf_type_vec4, "TANGENT", mname, vcount);
@@ -330,9 +411,10 @@ const Baker = struct {
         const tan_v: ?[]f32 = if (tan_acc != null) try b.unpack(tan_acc, 4, mname) else null;
         const uv_v: ?[]f32 = if (uv_acc != null) try b.unpack(uv_acc, 2, mname) else null;
         const col_v: ?[]f32 = if (col_acc != null) try b.unpack(col_acc, col_comps, mname) else null;
+        if (uv_v) |u| for (u) |x| if (!std.math.isFinite(x)) return b.fail("mesh '{s}' primitive {d} has a non-finite texture coordinate", .{ mname, pi });
+        if (col_v) |cv| for (cv) |x| if (!std.math.isFinite(x)) return b.fail("mesh '{s}' primitive {d} has a non-finite vertex colour", .{ mname, pi });
 
         // Source indices.
-        const icount: usize = if (p.indices != null) p.indices.*.count else vcount;
         if (icount == 0 or icount % 3 != 0) return b.fail("mesh '{s}' primitive {d}: {d} indices is not a whole number of triangles", .{ mname, pi, icount });
         const src_idx = try a.alloc(u32, icount);
         for (src_idx, 0..) |*ix, k| {
@@ -480,8 +562,9 @@ const Baker = struct {
         if (m.has_emissive_strength != 0) for (&out.emissive) |*x| {
             x.* *= m.emissive_strength.emissive_strength;
         };
-        out.normal_scale = m.normal_texture.scale;
-        out.occlusion_strength = m.occlusion_texture.scale;
+        // cgltf leaves the scale of an absent texture at zero; the glTF default is 1.
+        out.normal_scale = if (m.normal_texture.texture != null) m.normal_texture.scale else 1;
+        out.occlusion_strength = if (m.occlusion_texture.texture != null) m.occlusion_texture.scale else 1;
         try b.bindTexture(&out, .normal, &m.normal_texture, false);
         try b.bindTexture(&out, .occlusion, &m.occlusion_texture, false);
         try b.bindTexture(&out, .emissive, &m.emissive_texture, true);
@@ -511,12 +594,16 @@ const Baker = struct {
         const classified = project.classifyFile(std.fs.path.basename(path));
         if (classified == null or classified.?.kind != .texture) return b.fail("material '{s}': image '{s}' is not a PNG or JPEG file", .{ mname, path });
         b.c.root.access(b.c.io, path, .{}) catch return b.fail("material '{s}': image '{s}' is not in the asset root", .{ mname, path });
+        try b.checkInRoot(path);
+        // The driver checks after the bake (and on cached bakes) that this path is a texture asset of this mesh's pack; the
+        // dependency makes deleting or replacing the file rebake the mesh.
+        try b.deps.append(b.c.a, path);
         const gop = try b.image_map.getOrPut(b.c.a, path);
         if (!gop.found_existing) {
             gop.value_ptr.* = @intCast(b.images.items.len);
-            try b.images.append(b.c.a, .{ .uri = path, .srgb = srgb });
-        } else if (srgb) b.images.items[gop.value_ptr.*].srgb = true;
-        var ref: write.TextureIn = .{ .image = gop.value_ptr.* };
+            try b.images.append(b.c.a, .{ .uri = path });
+        }
+        var ref: write.TextureIn = .{ .image = gop.value_ptr.*, .srgb = srgb };
         if (tex.*.sampler != null) {
             const sm = tex.*.sampler;
             ref.wrap_s = wrapOf(sm.*.wrap_s);

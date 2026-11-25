@@ -14,7 +14,7 @@ pub const diag = @import("diag.zig");
 pub const gen = @import("gen.zig");
 pub const outputs = @import("outputs.zig");
 pub const kinds = @import("kinds.zig");
-pub const mesh_bake = @import("mesh_bake.zig");
+pub const mesh_bake = kinds.mesh_bake;
 
 test {
     const testing = @import("std").testing;

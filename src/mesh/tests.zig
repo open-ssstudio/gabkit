@@ -28,7 +28,7 @@ fn sample(a: std.mem.Allocator) ![]u8 {
     putVertex(&tri, 1, .{ 0, 1, 0 }, .{ 0, 1 });
     putVertex(&tri, 2, .{ 5, 0, 0 }, .{ 1, 0 });
     var mat: w.MaterialIn = .{ .name = "paint", .metallic = 0, .roughness = 0.5, .double_sided = true, .alpha_mode = .mask };
-    mat.textures[@intFromEnum(f.Slot.base_color)] = .{ .image = 0, .wrap_s = .clamp, .filter = .nearest };
+    mat.textures[@intFromEnum(f.Slot.base_color)] = .{ .image = 0, .wrap_s = .clamp, .filter = .nearest, .srgb = true };
     mat.textures[@intFromEnum(f.Slot.normal)] = .{ .image = 1 };
     return w.build(a, .{
         .nodes = &.{
@@ -41,7 +41,7 @@ fn sample(a: std.mem.Allocator) ![]u8 {
             .{ .flags = f.prim_generated_normals, .vertices = &tri, .indices = .{ .u32 = &.{ 0, 1, 2 } } },
         },
         .materials = &.{mat},
-        .images = &.{ .{ .uri = "tex/paint.png", .srgb = true }, .{ .uri = "tex/paint_n.png" } },
+        .images = &.{ .{ .uri = "tex/paint.png" }, .{ .uri = "tex/paint_n.png" } },
     });
 }
 
@@ -96,7 +96,7 @@ test "round trip" {
     try std.testing.expectEqual(f.Filter.nearest, base.filter);
     try std.testing.expect(mat.texture(.emissive).image == null);
     try std.testing.expectEqualStrings("tex/paint.png", m.image(0).uri);
-    try std.testing.expect(m.image(0).srgb and !m.image(1).srgb);
+    try std.testing.expect(base.srgb and !mat.texture(.normal).srgb);
 }
 
 test "same description gives the same bytes" {
@@ -181,11 +181,11 @@ test "bad headers and entries name their error" {
     try expectParseError(blob, m0 + 32, u32, 0x7f800000, error.BadValue);
     try expectParseError(blob, m0 + 64, u32, 7, error.BadMaterial);
     try expectParseError(blob, m0 + 64 + 4, u8, 9, error.BadValue);
-    try expectParseError(blob, m0 + 64 + 7, u8, 1, error.BadReserved);
+    try expectParseError(blob, m0 + 64 + 7, u8, 2, error.BadFlags);
     try expectParseError(blob, m0 + 60, u32, 1, error.BadReserved);
     // image
     try expectParseError(blob, m.images_off, u32, 4000, error.BadRange);
-    try expectParseError(blob, m.images_off + 8, u32, 2, error.BadFlags);
+    try expectParseError(blob, m.images_off + 8, u32, 1, error.BadReserved);
     try expectParseError(blob, m.images_off + 12, u32, 1, error.BadReserved);
 }
 
@@ -234,5 +234,5 @@ test "format v1 layout is pinned" {
     try std.testing.expectEqual(@as(usize, 40), f.vertex_stride);
     const blob = try sample(std.testing.allocator);
     defer std.testing.allocator.free(blob);
-    try std.testing.expectEqual(@as(u64, 13098930671550895412), std.hash.XxHash3.hash(0, blob));
+    try std.testing.expectEqual(@as(u64, 16805373291337581230), std.hash.XxHash3.hash(0, blob));
 }
