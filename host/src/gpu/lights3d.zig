@@ -494,3 +494,243 @@ pub const AtlasLayout = struct {
         return .{ .x = (n % l.columns) * l.light_res, .y = l.sun_height + (n / l.columns) * l.light_res, .w = l.light_res, .h = l.light_res };
     }
 };
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Tests
+
+const testing = std.testing;
+
+/// A small deterministic generator for the tests (no allocation, no platform random).
+const Lcg = struct {
+    state: u64,
+    fn next(l: *Lcg) f32 {
+        l.state = l.state *% 6364136223846793005 +% 1442695040888963407;
+        return @as(f32, @floatFromInt(l.state >> 40)) / @as(f32, 1 << 24);
+    }
+    fn range(l: *Lcg, lo: f32, hi: f32) f32 {
+        return lo + (hi - lo) * l.next();
+    }
+};
+
+fn testCamera(ortho: bool, aspect: f32) g3.Camera {
+    var cam = if (ortho) g3.Camera.ortho(20, aspect, 1, 60, .metal) else g3.Camera.perspective(0.9, aspect, 0.3, 80, .metal);
+    cam.lookAt(Vec3.init(8, 12, 14), Vec3.init(0, 0, 0), Vec3.unit_y);
+    return cam;
+}
+
+/// A view-space point of cell (i, j, k) at fractions u, v, w across it.
+fn froxelPoint(g: Grid, inv_proj: Mat4, i: u32, j: u32, k: u32, u: f32, v: f32, w: f32) Vec3 {
+    const x = -1 + 2 * (@as(f32, @floatFromInt(i)) + u) / @as(f32, @floatFromInt(g.nx));
+    const y = 1 - 2 * (@as(f32, @floatFromInt(j)) + v) / @as(f32, @floatFromInt(g.ny));
+    const t = (g.depthOf(@as(f32, @floatFromInt(k)) + w) - g.near) / (g.far - g.near);
+    return unprojectPoint(inv_proj, x, y, 1).lerp(unprojectPoint(inv_proj, x, y, 0), t);
+}
+
+/// Every light the brute force says touches a cell is in it, and nothing else, for orthographic and perspective grids.
+fn checkAssignment(ortho: bool, aspect: f32) !void {
+    const a = testing.allocator;
+    const cam = testCamera(ortho, aspect);
+    const view = cam.viewMatrix();
+    const proj = cam.projectionMatrix();
+    const near: f32, const far: f32 = switch (cam.projection) {
+        .perspective => |p| .{ p.near, p.far },
+        .ortho => |p| .{ p.near, p.far },
+    };
+    const grid = Grid.init(aspect, ortho, near, far);
+    const bounds = try a.alloc(Aabb, grid.cells());
+    defer a.free(bounds);
+    froxels(grid, proj.inverse().?, bounds);
+    var rng: Lcg = .{ .state = 42 };
+    var spheres: [40]g3.Sphere = undefined;
+    for (&spheres) |*s| {
+        const world = Vec3.init(rng.range(-14, 14), rng.range(-1, 8), rng.range(-14, 14));
+        s.* = .{ .center = view.transformPoint(world), .radius = rng.range(0.5, 6) };
+    }
+    const counts = try a.alloc(u16, grid.cells());
+    defer a.free(counts);
+    const cells = try a.alloc(u32, grid.cells());
+    defer a.free(cells);
+    var indices: std.ArrayList(u32) = .empty;
+    defer indices.deinit(a);
+    const overflow = try assign(grid, proj, bounds, &spheres, counts, cells, &indices, a);
+    try testing.expectEqual(@as(u32, 0), overflow);
+    const inv_proj = proj.inverse().?;
+    var total: usize = 0;
+    var non_empty: usize = 0;
+    for (0..grid.cells()) |c| {
+        const first = cells[c] >> 8;
+        const count = cells[c] & 255;
+        const listed = indices.items[first..][0..count];
+        const k: u32 = @intCast(c / (grid.nx * grid.ny));
+        const j: u32 = @intCast((c / grid.nx) % grid.ny);
+        const i: u32 = @intCast(c % grid.nx);
+        for (spheres, 0..) |s, light| {
+            const in_list = std.mem.indexOfScalar(u32, listed, @intCast(light)) != null;
+            // Never more than the box test says; an orthographic cell is its box, so there it is exactly that.
+            if (in_list) try testing.expect(touches(bounds[c], s));
+            if (ortho) try testing.expectEqual(touches(bounds[c], s), in_list);
+            // Never less than the real cell: any lattice point of the frustum cell inside the sphere puts the light in it.
+            var inside = false;
+            for (0..5) |uu| for (0..5) |vv| for (0..5) |ww| {
+                const p = froxelPoint(grid, inv_proj, i, j, k, @as(f32, @floatFromInt(uu)) / 4, @as(f32, @floatFromInt(vv)) / 4, @as(f32, @floatFromInt(ww)) / 4);
+                if (p.sub(s.center).length() < s.radius * 0.999) inside = true;
+            };
+            if (inside) try testing.expect(in_list);
+        }
+        total += count;
+        if (count != 0) non_empty += 1;
+    }
+    try testing.expectEqual(total, indices.items.len);
+    // The test would pass trivially on an empty grid: the lights reach many cells, and not all of them.
+    try testing.expect(non_empty > grid.cells() / 20 and non_empty < grid.cells());
+}
+
+test "cluster assignment matches the brute-force sphere-box test, orthographic and perspective" {
+    try checkAssignment(true, 16.0 / 9.0);
+    try checkAssignment(false, 16.0 / 9.0);
+    try checkAssignment(false, 0.5);
+    try checkAssignment(true, 1.0);
+}
+
+test "a cluster holds at most max_per_cluster lights and overflows are counted" {
+    const a = testing.allocator;
+    const cam = testCamera(false, 1.0);
+    const proj = cam.projectionMatrix();
+    const grid = Grid.init(1.0, false, 0.3, 80);
+    const bounds = try a.alloc(Aabb, grid.cells());
+    defer a.free(bounds);
+    froxels(grid, proj.inverse().?, bounds);
+    var spheres: [100]g3.Sphere = undefined;
+    for (&spheres) |*s| s.* = .{ .center = Vec3.init(0, 0, -10), .radius = 0.2 };
+    const counts = try a.alloc(u16, grid.cells());
+    defer a.free(counts);
+    const cells = try a.alloc(u32, grid.cells());
+    defer a.free(cells);
+    var indices: std.ArrayList(u32) = .empty;
+    defer indices.deinit(a);
+    const overflow = try assign(grid, proj, bounds, &spheres, counts, cells, &indices, a);
+    var crowded: u32 = 0;
+    for (cells) |c| {
+        try testing.expect((c & 255) <= max_per_cluster);
+        if (c & 255 == max_per_cluster) crowded += 1;
+    }
+    try testing.expect(crowded >= 1);
+    try testing.expectEqual(crowded, overflow);
+    // The lights kept are the first ones submitted.
+    for (cells) |c| if (c & 255 == max_per_cluster) {
+        for (indices.items[c >> 8 ..][0..max_per_cluster], 0..) |light, i| try testing.expectEqual(@as(u32, @intCast(i)), light);
+    };
+}
+
+fn fitFor(cam: g3.Camera, travel: Vec3, res: u32, out: []Cascade, count: u32) void {
+    const near: f32, const far: f32 = switch (cam.projection) {
+        .perspective => |p| .{ p.near, p.far },
+        .ortho => |p| .{ p.near, p.far },
+    };
+    fitCascades(out, .{
+        .view = cam.viewMatrix(),
+        .inv_proj = cam.projectionMatrix().inverse().?,
+        .ortho = cam.projection == .ortho,
+        .near = near,
+        .far = far,
+        .max_depth = @min(far, 40),
+        .lambda = 0.7,
+        .count = count,
+        .resolution = res,
+        .travel = travel,
+    });
+}
+
+test "a cascade centre sits on a whole texel and moves by whole texels with the camera" {
+    const travel = Vec3.init(-0.4, -1, -0.3).normalize(Vec3.unit_y);
+    for ([2]bool{ true, false }) |ortho| {
+        var cam = testCamera(ortho, 16.0 / 9.0);
+        var before: [4]Cascade = undefined;
+        fitFor(cam, travel, 1024, &before, 3);
+        // Slide the camera by exactly one texel of cascade 1 along the light's x axis (the view direction is unchanged, so
+        // the volume only translates).
+        const dx = before[1].basis.x.scale(before[1].texel);
+        const eye = cam.position().?;
+        cam.lookAt(eye.add(dx), Vec3.init(0, 0, 0).add(dx), Vec3.unit_y);
+        var after: [4]Cascade = undefined;
+        fitFor(cam, travel, 1024, &after, 3);
+        for (0..3) |k| {
+            const c = &before[k];
+            const d = &after[k];
+            // Same size and a centre on the texel grid before and after.
+            try testing.expectApproxEqRel(c.half, d.half, 1e-5);
+            const tx = c.cx / c.texel;
+            const ty = c.cy / c.texel;
+            try testing.expectApproxEqAbs(@round(tx), tx, 1e-2);
+            try testing.expectApproxEqAbs(@round(ty), ty, 1e-2);
+            // The centre moved by a whole number of texels along x, and the projected world point by the same amount.
+            const moved = (d.cx - c.cx) / c.texel;
+            try testing.expectApproxEqAbs(@round(moved), moved, 1e-2);
+            if (k == 1) try testing.expectApproxEqAbs(@as(f32, 1), moved, 1e-2);
+        }
+    }
+}
+
+test "the cascades together cover the view volume down to max_depth" {
+    const travel = Vec3.init(-0.4, -1, -0.3).normalize(Vec3.unit_y);
+    for ([2]bool{ true, false }) |ortho| {
+        const cam = testCamera(ortho, 16.0 / 9.0);
+        var casc: [4]Cascade = undefined;
+        fitFor(cam, travel, 512, &casc, 4);
+        for (&casc) |*c| c.finalize();
+        const inv_view = cam.viewMatrix().inverse().?;
+        const inv_proj = cam.projectionMatrix().inverse().?;
+        const near: f32, const far: f32 = switch (cam.projection) {
+            .perspective => |p| .{ p.near, p.far },
+            .ortho => |p| .{ p.near, p.far },
+        };
+        var prev = near;
+        for (&casc) |*c| {
+            const corners = sliceCorners(inv_view, inv_proj, near, far, prev, c.split);
+            for (corners) |p| {
+                const m = Mat4{ .m = c.matrix };
+                const clip = m.mulVec4(g3.Vec4.fromVec3(p, 1));
+                try testing.expect(@abs(clip.x) <= 1.0001 and @abs(clip.y) <= 1.0001);
+                try testing.expect(clip.z >= -1e-3 and clip.z <= 1.001);
+            }
+            prev = c.split;
+        }
+        try testing.expectApproxEqAbs(@min(far, 40), casc[3].split, 1e-3);
+    }
+}
+
+test "atlas tiles are inside the atlas and never overlap" {
+    for ([_][5]u32{ .{ 3, 1024, 4, 2, 512 }, .{ 0, 0, 4, 2, 256 }, .{ 1, 256, 2, 1, 512 }, .{ 4, 2048, 4, 4, 1024 }, .{ 2, 1024, 0, 0, 512 } }) |cfg| {
+        const l = AtlasLayout.init(cfg[0], cfg[1], cfg[2], cfg[3], cfg[4]);
+        var rects: [max_cascades + max_shadow_spots + 6 * max_shadow_points]Rect = undefined;
+        var n: usize = 0;
+        for (0..l.cascades) |i| {
+            rects[n] = l.cascadeRect(@intCast(i));
+            n += 1;
+        }
+        for (0..l.tiles) |i| {
+            rects[n] = l.lightRect(@intCast(i));
+            n += 1;
+        }
+        for (rects[0..n], 0..) |r, i| {
+            try testing.expect(r.x + r.w <= l.width and r.y + r.h <= l.height);
+            for (rects[0..i]) |o| try testing.expect(r.x >= o.x + o.w or o.x >= r.x + r.w or r.y >= o.y + o.h or o.y >= r.y + r.h);
+        }
+    }
+}
+
+test "a point light's six faces together cover every direction" {
+    var mats: [6]Mat4 = undefined;
+    const pos = Vec3.init(1, 2, 3);
+    _ = cubeShadow(pos, 10, 512, &mats);
+    var rng: Lcg = .{ .state = 7 };
+    for (0..200) |_| {
+        const d = Vec3.init(rng.range(-1, 1), rng.range(-1, 1), rng.range(-1, 1)).normalize(Vec3.unit_x);
+        var hits: u32 = 0;
+        for (mats) |m| {
+            const c = m.mulVec4(g3.Vec4.fromVec3(pos.add(d.scale(5)), 1));
+            if (c.w > 0 and @abs(c.x) <= c.w and @abs(c.y) <= c.w) hits += 1;
+        }
+        try testing.expect(hits >= 1);
+    }
+}

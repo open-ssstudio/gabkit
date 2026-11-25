@@ -12,9 +12,9 @@ const Mat4 = g3.Mat4;
 const Color = ui.draw.Color;
 
 const testing = std.testing;
-const size = 128;
+pub const size = 128;
 
-fn gpuDevice() !gpu.Device {
+pub fn gpuDevice() !gpu.Device {
     sdl.SDL_SetMainReady();
     try testing.expect(sdl.SDL_SetHintWithPriority(sdl.SDL_HINT_VIDEO_DRIVER, "offscreen", sdl.SDL_HINT_OVERRIDE));
     try testing.expect(sdl.SDL_Init(sdl.SDL_INIT_VIDEO));
@@ -27,14 +27,14 @@ fn gpuDevice() !gpu.Device {
 const grey: Color = .{ .r = 60, .g = 60, .b = 60, .a = 255 };
 const blue: Color = .{ .r = 0, .g = 0, .b = 255, .a = 255 };
 
-const Rig = struct {
+pub const Rig = struct {
     device: gpu.Device,
     drawer: gpu.Drawer,
     target: gpu.Offscreen,
     cube: gpu.MeshId,
     pixels: [size * size * 4]u8 = undefined,
 
-    fn init(a: std.mem.Allocator) !*Rig {
+    pub fn init(a: std.mem.Allocator) !*Rig {
         var device = try gpuDevice();
         errdefer sdl.SDL_Quit();
         errdefer device.deinit();
@@ -51,7 +51,7 @@ const Rig = struct {
         return r;
     }
 
-    fn deinit(r: *Rig, a: std.mem.Allocator) void {
+    pub fn deinit(r: *Rig, a: std.mem.Allocator) void {
         r.target.deinit();
         r.drawer.deinit();
         r.device.deinit();
@@ -59,13 +59,13 @@ const Rig = struct {
         a.destroy(r);
     }
 
-    fn render(r: *Rig, frame: gpu.Frame) !void {
+    pub fn render(r: *Rig, frame: gpu.Frame) !void {
         _ = try r.drawer.render(r.target, frame);
         try r.target.readRgba(&r.pixels);
     }
 
     /// As a game's render callback runs it, inside the compose window.
-    fn renderComposed(r: *Rig, frame: gpu.Frame) !void {
+    pub fn renderComposed(r: *Rig, frame: gpu.Frame) !void {
         {
             gpu.Guard.compose_open = true;
             defer gpu.Guard.compose_open = false;
@@ -74,7 +74,7 @@ const Rig = struct {
         try r.target.readRgba(&r.pixels);
     }
 
-    fn px(r: *const Rig, x: usize, y: usize) [3]u8 {
+    pub fn px(r: *const Rig, x: usize, y: usize) [3]u8 {
         return r.pixels[(y * size + x) * 4 ..][0..3].*;
     }
 };
