@@ -1,0 +1,442 @@
+//! Motions bound to node properties: writes through the property path, and how they interact with state transitions
+//! and direct writes.
+const std = @import("std");
+const schema = @import("schema.zig");
+const uib = @import("uib.zig");
+const tree = @import("tree.zig");
+const layout = @import("layout.zig");
+const emit = @import("emit.zig");
+const host = @import("host.zig");
+const draw = @import("draw.zig");
+const mb = @import("motion_bind.zig");
+
+const testing = std.testing;
+const a = testing.allocator;
+const view: tree.Tree.View = .{ .reference = .{ 200, 200 }, .pixels = .{ 200, 200 } };
+const textures: []const uib.Texture = &.{.{ .path = "art.png", .width = 30, .height = 20 }};
+const Spec = mb.motion_module.motions.Spec;
+const Rgba = mb.Rgba;
+
+fn box(comptime path: []const u8, prop: schema.Property, value: schema.Value) schema.Patch {
+    return .{ .node = path, .prop = prop, .value = value };
+}
+
+const look = [_]schema.Category{.{ .name = "look", .transition = .{ .duration_ms = 1000 }, .states = &.{
+    .{ .name = "away", .set = &.{
+        box("Box", .x, .{ .number = 100 }),
+        box("Box", .alpha, .{ .byte = 100 }),
+    } },
+    .{ .name = "alpha", .set = &.{box("Box", .alpha, .{ .byte = 50 })} },
+    .{ .name = "home", .set = &.{
+        box("Box", .x, .{ .number = 0 }),
+        box("Box", .alpha, .{ .byte = 255 }),
+    } },
+} }};
+
+const docs = [_]uib.Document{.{
+    .name = "Screen",
+    .kind = .screen,
+    .canvas = view.reference,
+    .base = null,
+    .root = 0,
+    .exposes = &.{},
+    .states = &look,
+    .behaviors = &.{},
+}};
+
+const model: uib.Model = .{
+    .documents = &docs,
+    .textures = textures,
+    .nodes = &.{
+        .{ .end = 2, .component = null, .local = .{ .name = "Root" } },
+        .{ .end = 2, .component = null, .local = .{
+            .name = "Box",
+            .size = .{ .w = .{ .px = 10 }, .h = .{ .px = 10 } },
+            .sprite = .{ .tex = "art.png", .tint = "#000000" },
+        } },
+    },
+};
+
+const Rig = struct {
+    project: host.Project,
+    screen: host.Screen,
+    bank: mb.Motions,
+    id: tree.Id,
+    bytes: []align(8) u8,
+
+    fn init(alloc: std.mem.Allocator) !*Rig {
+        const r = try alloc.create(Rig);
+        errdefer alloc.destroy(r);
+        r.bytes = try uib.write(alloc, model);
+        errdefer alloc.free(r.bytes);
+        r.project = try host.Project.load(alloc, r.bytes);
+        errdefer r.project.deinit();
+        r.screen = try r.project.create(alloc, "Screen", .{ .pixels = .{ 200, 200 } });
+        errdefer r.screen.deinit();
+        try r.screen.reserveMotionBinds(8);
+        r.bank = try mb.Motions.init(alloc, .{ .capacity = 16, .event_capacity = 16 });
+        r.id = r.screen.runtime.find("Box").?;
+        return r;
+    }
+
+    fn deinit(r: *Rig, alloc: std.mem.Allocator) void {
+        r.bank.deinit(alloc);
+        r.screen.deinit();
+        r.project.deinit();
+        alloc.free(r.bytes);
+        alloc.destroy(r);
+    }
+
+    fn node(r: *Rig) host.NodeHandle {
+        return r.screen.node(r.id);
+    }
+
+    fn p(r: *Rig) *const schema.Node {
+        return &r.screen.runtime.nodes[r.id].p;
+    }
+
+    /// One host frame: step the motions, apply them, step the transitions.
+    fn frame(r: *Rig, dt: f32) void {
+        _ = r.bank.step(dt, dt);
+        _ = r.screen.applyMotions();
+        _ = r.screen.step(dt);
+    }
+};
+
+fn quadTint(list: draw.CommandList) ?draw.Color {
+    for (list.commands) |c| switch (c) {
+        .quad => |q| return q.tint,
+        else => {},
+    };
+    return null;
+}
+
+test "a bound motion writes through the property path: layout and paint follow" {
+    const r = try Rig.init(a);
+    defer r.deinit(a);
+    _ = try r.screen.frame();
+    const slide = try r.node().tweenTo(&r.bank, .{ .property = .x }, 100, .{ .duration = 1 });
+    try testing.expect(r.node().motionBound(.{ .property = .x }));
+    r.frame(0.5);
+    try testing.expectEqual(@as(f32, 50), r.p().offset[0]);
+    // x relayouts: the node reads back at its new place.
+    const frame = try r.screen.frame();
+    try testing.expect(frame.relayout);
+    try testing.expectEqual(@as(f32, 50), (try r.screen.read(r.id)).rect.x);
+    r.frame(0.5);
+    try testing.expectEqual(@as(f32, 100), r.p().offset[0]);
+    _ = try r.screen.frame();
+
+    // Alpha is a paint-only change: no relayout, and the quad's colour follows. Alpha is an integer motion.
+    _ = try r.node().tweenTo(&r.bank, .{ .property = .alpha }, 100, .{ .duration = 1 });
+    r.frame(0.5);
+    try testing.expectEqual(@as(u8, 178), r.p().alpha);
+    var next = try r.screen.frame();
+    try testing.expect(!next.relayout);
+    try testing.expectEqual(@as(u8, 178), quadTint(next.list).?.a);
+
+    // Tint is a colour motion, per channel.
+    _ = try r.node().tweenTo(&r.bank, .{ .property = .tint }, Rgba{ .r = 200, .g = 100, .b = 0 }, .{ .duration = 1, .ease = .linear });
+    r.frame(0.5);
+    try testing.expectEqualStrings("#643200", r.p().sprite.?.tint);
+    next = try r.screen.frame();
+    try testing.expectEqual(@as(u8, 100), quadTint(next.list).?.r);
+
+    // Finishing writes the exact end value and unbinds.
+    r.frame(1);
+    try testing.expectEqual(@as(f32, 100), r.p().offset[0]);
+    try testing.expectEqual(@as(u8, 100), r.p().alpha);
+    try testing.expectEqualStrings("#C86400", r.p().sprite.?.tint);
+    try testing.expect(!r.node().motionBound(.{ .property = .x }));
+    try testing.expectEqual(@as(usize, 0), r.screen.runtime.bind_len);
+    try testing.expect(!r.bank.isActive(slide));
+}
+
+test "a delay writes nothing" {
+    const r = try Rig.init(a);
+    defer r.deinit(a);
+    _ = try r.node().tweenTo(&r.bank, .{ .property = .x }, 80, .{ .duration = 1, .delay = 0.5 });
+    r.frame(0.25);
+    try testing.expectEqual(@as(f32, 0), r.p().offset[0]);
+    r.frame(0.5); // 0.25 into the motion
+    try testing.expectEqual(@as(f32, 20), r.p().offset[0]);
+}
+
+test "the paint transform targets drive scale, rotation and offset without a relayout" {
+    const r = try Rig.init(a);
+    defer r.deinit(a);
+    _ = try r.screen.frame();
+    _ = try r.node().tweenTo(&r.bank, .scale_uniform, 2, .{ .duration = 1 });
+    _ = try r.node().tweenTo(&r.bank, .paint_rotation, 90, .{ .duration = 1 });
+    _ = try r.node().punch(&r.bank, .paint_offset, .{ 10, 0 }, .{ .duration = 1, .frequency = 1 });
+    _ = try r.screen.frame();
+    r.frame(0.5);
+    const paint = r.screen.runtime.nodes[r.id].paint;
+    try testing.expectEqual(@as(f32, 1.5), paint.sx);
+    try testing.expectEqual(@as(f32, 1.5), paint.sy);
+    try testing.expectEqual(@as(f32, 45), paint.rotation);
+    try testing.expectApproxEqAbs(@as(f32, 0), paint.dx, 1e-4); // sin(pi) = 0
+    try testing.expect(!(try r.screen.frame()).relayout);
+    r.frame(0.25);
+    try testing.expect(r.screen.runtime.nodes[r.id].paint.dx != 0);
+    r.frame(5);
+    try testing.expectEqual(@as(f32, 2), r.screen.runtime.nodes[r.id].paint.sx);
+    try testing.expectEqual(@as(f32, 0), r.screen.runtime.nodes[r.id].paint.dx);
+    try testing.expectEqual(@as(usize, 0), r.screen.runtime.bind_len);
+}
+
+test "starting a motion cancels the running transition on that property only, and a new motion replaces the old" {
+    const r = try Rig.init(a);
+    defer r.deinit(a);
+    try r.screen.node(0).setState("look", "away");
+    try testing.expectEqual(@as(usize, 2), r.screen.runtime.tween_len); // x and alpha
+    const slide = try r.node().tweenTo(&r.bank, .{ .property = .x }, 10, .{ .duration = 1 });
+    try testing.expectEqual(@as(usize, 1), r.screen.runtime.tween_len); // alpha is still transitioning
+    r.frame(0.5);
+    try testing.expectEqual(@as(f32, 5), r.p().offset[0]); // the transition no longer writes x
+    try testing.expectEqual(@as(u8, 178), r.p().alpha); // alpha keeps tweening
+    // A second motion on x replaces the first: the old one is cancelled with an event.
+    const second = try r.node().tweenTo(&r.bank, .{ .property = .x }, 0, .{ .duration = 1, .user = 5 });
+    try testing.expect(!r.bank.isActive(slide) and r.bank.isActive(second));
+    try testing.expectEqual(@as(usize, 1), r.screen.runtime.bind_len);
+    const e = r.bank.pollEvent().?;
+    try testing.expectEqual(mb.motion_module.motions.EventKind.cancelled, e.kind);
+    try testing.expectEqual(slide, e.handle);
+    r.frame(0.5);
+    try testing.expectEqual(@as(f32, 2.5), r.p().offset[0]);
+    try testing.expect(r.bank.pollEvent() == null); // nothing else ended: the second motion is still running
+}
+
+test "starting a state transition, or selecting a state that writes the property, cancels the motion" {
+    const r = try Rig.init(a);
+    defer r.deinit(a);
+    const slide = try r.node().tweenTo(&r.bank, .{ .property = .x }, 100, .{ .duration = 10, .user = 11 });
+    const fade = try r.node().tweenTo(&r.bank, .{ .property = .alpha }, 0, .{ .duration = 10, .user = 12 });
+    const grow = try r.node().tweenTo(&r.bank, .scale_uniform, 3, .{ .duration = 10 });
+    r.frame(1);
+    try testing.expectEqual(@as(f32, 10), r.p().offset[0]);
+    // "alpha" writes only alpha: the fade ends, the slide and the paint scale go on.
+    try r.screen.node(0).setState("look", "alpha");
+    try testing.expect(!r.bank.isActive(fade) and r.bank.isActive(slide) and r.bank.isActive(grow));
+    try testing.expect(!r.node().motionBound(.{ .property = .alpha }) and r.node().motionBound(.{ .property = .x }));
+    var e = r.bank.pollEvent().?;
+    try testing.expectEqual(mb.motion_module.motions.EventKind.cancelled, e.kind);
+    try testing.expectEqual(@as(u64, 12), e.user);
+    // "home" writes x too: the transition takes over x from where the motion left it.
+    try r.screen.node(0).setState("look", "home");
+    try testing.expect(!r.bank.isActive(slide) and r.bank.isActive(grow));
+    e = r.bank.pollEvent().?;
+    try testing.expectEqual(@as(u64, 11), e.user);
+    r.frame(0.5);
+    try testing.expectApproxEqAbs(@as(f32, 5), r.p().offset[0], 1e-3); // 10 -> 0 over a second, half way
+    try testing.expect(r.screen.runtime.nodes[r.id].paint.sx > 1);
+}
+
+test "a direct set cancels the motion and the value stays; other properties are untouched" {
+    const r = try Rig.init(a);
+    defer r.deinit(a);
+    const slide = try r.node().tweenTo(&r.bank, .{ .property = .x }, 100, .{ .duration = 1, .user = 3 });
+    const fade = try r.node().tweenTo(&r.bank, .{ .property = .alpha }, 0, .{ .duration = 2 });
+    r.frame(0.25);
+    try r.node().set(.x, 40);
+    try testing.expect(!r.bank.isActive(slide) and r.bank.isActive(fade));
+    const e = r.bank.pollEvent().?;
+    try testing.expectEqual(mb.motion_module.motions.EventKind.cancelled, e.kind);
+    try testing.expectEqual(@as(u64, 3), e.user);
+    r.frame(0.25);
+    try testing.expectEqual(@as(f32, 40), r.p().offset[0]);
+    try testing.expectEqual(@as(u8, 191), r.p().alpha);
+    // A paint-transform write cancels the paint motions of the node, not the property ones.
+    const grow = try r.node().tweenTo(&r.bank, .scale, .{ 2, 3 }, .{ .duration = 1 });
+    r.frame(0.25);
+    try testing.expectEqual(@as(f32, 1.25), r.screen.runtime.nodes[r.id].paint.sx);
+    try r.node().setPaintTransform(.{ .dx = 7 });
+    try testing.expect(!r.bank.isActive(grow) and r.bank.isActive(fade));
+    r.frame(0.25);
+    try testing.expectEqual(@as(f32, 1), r.screen.runtime.nodes[r.id].paint.sx);
+    try testing.expectEqual(@as(f32, 7), r.screen.runtime.nodes[r.id].paint.dx);
+    // A cancel in the bank unbinds without touching the value.
+    try testing.expect(r.bank.cancel(fade));
+    const before = r.p().alpha;
+    r.frame(0.25);
+    try testing.expectEqual(before, r.p().alpha);
+    try testing.expectEqual(@as(usize, 0), r.screen.runtime.bind_len);
+}
+
+test "bind errors: capacity, kind, property, handles" {
+    const r = try Rig.init(a);
+    defer r.deinit(a);
+    const n = r.node();
+    // x, y, rotation, alpha, tint, scale, paint rotation and paint offset fill the table of 8.
+    _ = try n.tweenTo(&r.bank, .{ .property = .x }, 1, .{});
+    _ = try n.tweenTo(&r.bank, .{ .property = .y }, 1, .{});
+    _ = try n.tweenTo(&r.bank, .{ .property = .rotation }, 1, .{});
+    _ = try n.tweenTo(&r.bank, .{ .property = .alpha }, 1, .{});
+    _ = try n.tweenTo(&r.bank, .{ .property = .tint }, Rgba{ .r = 1, .g = 1, .b = 1 }, .{});
+    _ = try n.tweenTo(&r.bank, .scale, .{ 1, 1 }, .{});
+    _ = try n.tweenTo(&r.bank, .paint_rotation, 1, .{});
+    _ = try n.tweenTo(&r.bank, .paint_offset, .{ 1, 1 }, .{});
+    const used = r.bank.used();
+    try testing.expectError(error.BindingCapacity, n.tweenTo(&r.bank, .{ .property = .padding }, .{ 1, 1 }, .{}));
+    // The motion that could not be bound is not left running.
+    try testing.expectEqual(used, r.bank.used());
+    // Replacing a bound target needs no free entry.
+    _ = try n.tweenTo(&r.bank, .{ .property = .x }, 2, .{});
+    // Shapes must match: x takes a number, scale a pair, tint a colour.
+    try testing.expectError(error.InvalidValue, n.tweenTo(&r.bank, .{ .property = .x }, .{ 1, 2 }, .{}));
+    try testing.expectError(error.InvalidValue, n.tweenTo(&r.bank, .scale, 2, .{}));
+    try testing.expectError(error.InvalidProperty, n.motionSource(.{ .property = .visible }));
+    try testing.expectError(error.InvalidProperty, n.motionSource(.{ .property = .text }));
+    try testing.expectError(error.UnknownNode, r.screen.node(9999).motionSource(.scale));
+    // A stale handle, a handle of the wrong kind and a sequence cannot be bound.
+    const stale = try r.bank.start(Spec.tween(f32, 0, 1, .{}));
+    try testing.expect(r.bank.cancel(stale));
+    try testing.expectError(error.InvalidValue, n.bindMotion(&r.bank, stale, .{ .property = .x }));
+    const v2 = try r.bank.start(Spec.tween([2]f32, .{ 0, 0 }, .{ 1, 1 }, .{}));
+    try testing.expectError(error.InvalidValue, n.bindMotion(&r.bank, v2, .{ .property = .x }));
+    const seq = try r.bank.sequence(.{});
+    try testing.expectError(error.InvalidValue, n.bindMotion(&r.bank, seq, .{ .property = .x }));
+}
+
+test "an unreserved table binds nothing" {
+    const bytes = try uib.write(a, model);
+    defer a.free(bytes);
+    var project = try host.Project.load(a, bytes);
+    defer project.deinit();
+    var screen = try project.create(a, "Screen", .{ .pixels = .{ 200, 200 } });
+    defer screen.deinit();
+    var bank = try mb.Motions.init(a, .{ .capacity = 4 });
+    defer bank.deinit(a);
+    const id = screen.runtime.find("Box").?;
+    try testing.expectError(error.BindingCapacity, screen.node(id).tweenTo(&bank, .{ .property = .x }, 5, .{}));
+    try testing.expectEqual(@as(u32, 0), bank.used());
+}
+
+test "items of a sequence bind to different properties and unbind when it ends" {
+    const r = try Rig.init(a);
+    defer r.deinit(a);
+    const seq = try r.bank.sequence(.{ .user = 77 });
+    const slide = try r.bank.append(seq, Spec.tween(f32, -50, 0, .{ .duration = 1, .ease = .out_quad }));
+    const fade = try r.bank.join(seq, Spec.tween(i32, 0, 255, .{ .duration = 1 }));
+    const pop = try r.bank.append(seq, Spec.punch(f32, 1, 0.5, .{ .duration = 0.5, .frequency = 1 }));
+    try r.node().bindMotion(&r.bank, slide, .{ .property = .x });
+    try r.node().bindMotion(&r.bank, fade, .{ .property = .alpha });
+    try r.node().bindMotion(&r.bank, pop, .scale_uniform);
+    // Items of a sequence write nothing until the sequence has run its first step.
+    try testing.expectEqual(@as(f32, 0), r.p().offset[0]);
+    r.frame(0.5);
+    try testing.expectEqual(@as(f32, -12.5), r.p().offset[0]);
+    try testing.expectEqual(@as(u8, 128), r.p().alpha);
+    try testing.expectEqual(@as(f32, 1), r.screen.runtime.nodes[r.id].paint.sx);
+    r.frame(0.625); // 1.125: the punch is a quarter through its loop: sin(pi/2) * 0.75 left of the fade
+    try testing.expectEqual(@as(f32, 0), r.p().offset[0]);
+    try testing.expectApproxEqAbs(@as(f32, 1 + 0.5 * 0.75), r.screen.runtime.nodes[r.id].paint.sx, 1e-3);
+    r.frame(1);
+    try testing.expectEqual(@as(f32, 1), r.screen.runtime.nodes[r.id].paint.sx);
+    try testing.expectEqual(@as(usize, 0), r.screen.runtime.bind_len);
+    const e = r.bank.pollEvent().?;
+    try testing.expectEqual(@as(u64, 77), e.user);
+    // A direct set cancels only the binding of an item: the rest of the sequence goes on.
+    const again = try r.bank.sequence(.{});
+    const move = try r.bank.append(again, Spec.tween(f32, 0, 10, .{ .duration = 1 }));
+    const turn = try r.bank.join(again, Spec.tween(f32, 0, 90, .{ .duration = 1 }));
+    try r.node().bindMotion(&r.bank, move, .{ .property = .x });
+    try r.node().bindMotion(&r.bank, turn, .{ .property = .rotation });
+    try r.node().set(.x, 3);
+    try testing.expect(r.bank.isActive(again));
+    r.frame(0.5);
+    try testing.expectEqual(@as(f32, 3), r.p().offset[0]);
+    try testing.expectEqual(@as(f32, 45), r.p().rotation);
+}
+
+test "removing an item unbinds its motions" {
+    const chip_states = [_]schema.Category{};
+    const chip_docs = [_]uib.Document{
+        .{ .name = "Chip", .kind = .component, .canvas = view.reference, .base = null, .root = 0, .exposes = &.{}, .states = &chip_states, .behaviors = &.{} },
+        .{ .name = "Screen", .kind = .screen, .canvas = view.reference, .base = null, .root = 2, .exposes = &.{}, .states = &.{}, .behaviors = &.{} },
+    };
+    const chip_model: uib.Model = .{
+        .documents = &chip_docs,
+        .textures = &.{},
+        .nodes = &.{
+            .{ .end = 2, .component = null, .local = .{ .name = "Root" } },
+            .{ .end = 2, .component = null, .local = .{ .name = "Box", .size = .{ .w = .{ .px = 4 }, .h = .{ .px = 4 } } } },
+            .{ .end = 3, .component = null, .local = .{ .name = "Root" } },
+        },
+    };
+    var t = try tree.Tree.init(a, chip_model, "Screen", null);
+    defer t.deinit();
+    try t.reserveMotionBinds(4);
+    var bank = try mb.Motions.init(a, .{ .capacity = 4 });
+    defer bank.deinit(a);
+    const item = try t.addItem(0, "Chip");
+    const h = try bank.start(Spec.tween(f32, 0, 1, .{ .duration = 10 }));
+    try t.bindMotion(&bank, h, item, .{ .property = .x });
+    try testing.expectEqual(@as(usize, 1), t.bind_len);
+    try t.removeItem(item);
+    try testing.expectEqual(@as(usize, 0), t.bind_len);
+    try testing.expect(!bank.isActive(h));
+}
+
+test "applying bound motions allocates nothing, tint included" {
+    var counter = testing.FailingAllocator.init(a, .{});
+    var t = try tree.Tree.init(counter.allocator(), model, "Screen", null);
+    defer t.deinit();
+    var cache = emit.Cache.init(counter.allocator());
+    defer cache.deinit();
+    var bank = try mb.Motions.init(a, .{ .capacity = 8, .event_capacity = 8 });
+    defer bank.deinit(a);
+    const id = t.find("Box").?;
+    try t.reserveMotionBinds(8);
+    _ = try layout.ensure(&t, view);
+    _ = try cache.get(&t);
+    // Warm round: the display list's patch storage and the tint buffer.
+    for (0..2) |_| {
+        const x = try bank.start(Spec.tween(f32, 0, 50, .{ .duration = 0.5 }));
+        const c = try bank.start(Spec.shake(Rgba, .{ .r = 100, .g = 100, .b = 100 }, .{ .r = 40, .g = 40, .b = 40, .a = 0 }, .{ .duration = 0.5, .seed = 4 }));
+        const s = try bank.start(Spec.tween(f32, 1, 2, .{ .duration = 0.5 }));
+        const rot = try bank.start(Spec.tween(f32, 0, 90, .{ .duration = 0.5, .ease = .out_back }));
+        try t.bindMotion(&bank, x, id, .{ .property = .x });
+        try t.bindMotion(&bank, c, id, .{ .property = .tint });
+        try t.bindMotion(&bank, s, id, .scale_uniform);
+        try t.bindMotion(&bank, rot, id, .{ .property = .rotation });
+        for (0..8) |_| {
+            _ = bank.step(0.0625, 0.0625);
+            _ = t.applyMotions();
+            _ = try layout.ensure(&t, view);
+            _ = try cache.get(&t);
+        }
+    }
+    const before = counter.allocations;
+    const resizes = counter.resize_index;
+    const x = try bank.start(Spec.tween(f32, 0, 50, .{ .duration = 0.5 }));
+    const c = try bank.start(Spec.shake(Rgba, .{ .r = 100, .g = 100, .b = 100 }, .{ .r = 40, .g = 40, .b = 40, .a = 0 }, .{ .duration = 0.5, .seed = 4 }));
+    try t.bindMotion(&bank, x, id, .{ .property = .x });
+    try t.bindMotion(&bank, c, id, .{ .property = .tint });
+    for (0..8) |_| {
+        _ = bank.step(0.0625, 0.0625);
+        const applied = t.applyMotions();
+        try testing.expect(applied.written >= 1 or applied.bound == 0);
+        _ = try layout.ensure(&t, view);
+        _ = try cache.get(&t);
+    }
+    try testing.expectEqual(before, counter.allocations);
+    try testing.expectEqual(resizes, counter.resize_index);
+    try testing.expectEqual(@as(usize, 0), t.bind_len);
+}
+
+test "the same steps give the same tree" {
+    var first = try Rig.init(a);
+    defer first.deinit(a);
+    var second = try Rig.init(a);
+    defer second.deinit(a);
+    for ([_]*Rig{ first, second }) |r| {
+        _ = try r.node().shake(&r.bank, .{ .property = .x }, 12, .{ .duration = 1, .seed = 9 });
+        _ = try r.node().tween(&r.bank, .{ .property = .tint }, Rgba{ .r = 0, .g = 0, .b = 0 }, Rgba{ .r = 255, .g = 128, .b = 7 }, .{ .duration = 1, .loops = .{ .count = 2 }, .loop_type = .yoyo });
+    }
+    for ([_]f32{ 0.016, 0.033, 0.1, 0.016, 0.25, 0.7 }) |dt| {
+        first.frame(dt);
+        second.frame(dt);
+        try testing.expect(schema.equal(first.p().*, second.p().*));
+    }
+}

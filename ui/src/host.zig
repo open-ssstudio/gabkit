@@ -7,6 +7,7 @@ const hit = @import("hit.zig");
 const draw = @import("draw.zig");
 const schema = @import("schema.zig");
 const fonts = @import("fonts.zig");
+const motion_bind = @import("motion_bind.zig");
 const text = @import("gk_ui_text_api");
 const Allocator = std.mem.Allocator;
 /// Stable 64-bit node identifier for the lifetime of a live node.
@@ -220,6 +221,17 @@ pub const Screen = struct {
         try s.runtime.reserveTransitions(count);
     }
 
+    /// Size the motion binding table during setup (see `Tree.reserveMotionBinds`); until then nothing can be bound.
+    pub fn reserveMotionBinds(s: *Screen, count: usize) tree.Error!void {
+        try s.runtime.reserveMotionBinds(count);
+    }
+
+    /// Writes every bound motion's current value to its node. Call it after each `Motions.step`, once per screen
+    /// that has bindings. Allocation-free. See `Tree.applyMotions` and docs/motion.md.
+    pub fn applyMotions(s: *Screen) motion_bind.Applied {
+        return s.runtime.applyMotions();
+    }
+
     pub fn node(s: *Screen, id: Id) NodeHandle {
         return .{ .screen = s, .id = id };
     }
@@ -347,6 +359,68 @@ pub const NodeHandle = struct {
 
     pub fn setPaintTransform(n: NodeHandle, transform: tree.PaintTransform) tree.Error!void {
         try n.screen.runtime.setPaintTransform(n.id, transform);
+    }
+
+    // ---- motions bound to this node (docs/motion.md "UI binding") ---------------------------------------------------
+
+    pub const MotionError = tree.Error || motion_bind.motion_module.motions.Error;
+
+    /// The node's current value for `target` and the motion kind that drives it.
+    pub fn motionSource(n: NodeHandle, target: motion_bind.Target) tree.Error!motion_bind.Source {
+        return n.screen.runtime.motionSource(n.id, target);
+    }
+
+    /// Binds an existing motion (for example an item of a sequence) to `target`; see `Tree.bindMotion`.
+    pub fn bindMotion(n: NodeHandle, bank: *motion_bind.Motions, handle: motion_bind.Handle, target: motion_bind.Target) tree.Error!void {
+        try n.screen.runtime.bindMotion(bank, handle, n.id, target);
+    }
+
+    pub fn motionBound(n: NodeHandle, target: motion_bind.Target) bool {
+        return n.screen.runtime.motionBound(n.id, target);
+    }
+
+    /// Cancels the motion bound to `target`. The property keeps its value.
+    pub fn cancelMotion(n: NodeHandle, target: motion_bind.Target) bool {
+        return n.screen.runtime.cancelMotion(n.id, target);
+    }
+
+    /// Animates `target` from its current value to `to` (a number, a tuple or array of two to four numbers, or an
+    /// `Rgba`, matching the target's `motionSource` kind) and binds the motion.
+    pub fn tweenTo(n: NodeHandle, bank: *motion_bind.Motions, target: motion_bind.Target, to: anytype, opt: motion_bind.Options) MotionError!motion_bind.Handle {
+        const source = try n.motionSource(target);
+        const lanes = motion_bind.Lanes.from(to).forKind(source.kind, source.lanes) orelse return error.InvalidValue;
+        return n.startBound(bank, target, .{ .kind = source.kind, .shape = .tween, .from = source.lanes, .to = lanes, .opt = opt });
+    }
+
+    /// Like `tweenTo`, from an explicit start value (written at once unless a delay is set).
+    pub fn tween(n: NodeHandle, bank: *motion_bind.Motions, target: motion_bind.Target, from: anytype, to: anytype, opt: motion_bind.Options) MotionError!motion_bind.Handle {
+        const source = try n.motionSource(target);
+        const a = motion_bind.Lanes.from(from).forKind(source.kind, source.lanes) orelse return error.InvalidValue;
+        const b = motion_bind.Lanes.from(to).forKind(source.kind, source.lanes) orelse return error.InvalidValue;
+        return n.startBound(bank, target, .{ .kind = source.kind, .shape = .tween, .from = a, .to = b, .opt = opt });
+    }
+
+    /// A punch around the current value: `strength` has the shape of the target value (see `Spec.punch`).
+    pub fn punch(n: NodeHandle, bank: *motion_bind.Motions, target: motion_bind.Target, strength: anytype, opt: motion_bind.Options) MotionError!motion_bind.Handle {
+        const source = try n.motionSource(target);
+        const lanes = motion_bind.Lanes.from(strength).forKind(source.kind, source.lanes) orelse return error.InvalidValue;
+        return n.startBound(bank, target, .{ .kind = source.kind, .shape = .punch, .from = source.lanes, .to = lanes, .opt = opt });
+    }
+
+    /// A shake around the current value (see `Spec.shake`).
+    pub fn shake(n: NodeHandle, bank: *motion_bind.Motions, target: motion_bind.Target, strength: anytype, opt: motion_bind.Options) MotionError!motion_bind.Handle {
+        const source = try n.motionSource(target);
+        const lanes = motion_bind.Lanes.from(strength).forKind(source.kind, source.lanes) orelse return error.InvalidValue;
+        return n.startBound(bank, target, .{ .kind = source.kind, .shape = .shake, .from = source.lanes, .to = lanes, .opt = opt });
+    }
+
+    fn startBound(n: NodeHandle, bank: *motion_bind.Motions, target: motion_bind.Target, spec: motion_bind.motion_module.motions.Spec) MotionError!motion_bind.Handle {
+        const handle = try bank.start(spec);
+        n.bindMotion(bank, handle, target) catch |err| {
+            _ = bank.cancel(handle);
+            return err;
+        };
+        return handle;
     }
 
     pub fn setDynamicPaint(n: NodeHandle, hint: schema.DynamicPaint) tree.Error!void {

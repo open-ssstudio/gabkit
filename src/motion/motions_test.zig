@@ -1,0 +1,456 @@
+const std = @import("std");
+const m = @import("motions.zig");
+const Key = @import("curve.zig").Key;
+
+const testing = std.testing;
+const Motions = m.Motions;
+const Spec = m.Spec;
+const Handle = m.Handle;
+const Rgba = m.Rgba;
+
+fn bank(capacity: u32) !Motions {
+    return Motions.init(testing.allocator, .{ .capacity = capacity, .event_capacity = 16, .seed = 7 });
+}
+
+fn near(want: f32, got: ?f32) !void {
+    try testing.expectApproxEqAbs(want, got.?, 1e-4);
+}
+
+fn step(b: *Motions, dt: f32) void {
+    _ = b.step(dt, dt);
+}
+
+test "every value type tweens, and ints and colours round" {
+    var b = try bank(8);
+    defer b.deinit(testing.allocator);
+    const f = try b.start(Spec.tween(f32, 10, 20, .{ .duration = 1 }));
+    const v2 = try b.start(Spec.tween([2]f32, .{ 0, 100 }, .{ 10, 0 }, .{ .duration = 1 }));
+    const v3 = try b.start(Spec.tween([3]f32, .{ 0, 0, 0 }, .{ 1, 2, 3 }, .{ .duration = 1 }));
+    const v4 = try b.start(Spec.tween([4]f32, .{ 1, 1, 1, 1 }, .{ 0, 0, 0, 0 }, .{ .duration = 1 }));
+    const c = try b.start(Spec.tween(Rgba, .{ .r = 0, .g = 100, .b = 255, .a = 0 }, .{ .r = 255, .g = 100, .b = 0, .a = 255 }, .{ .duration = 1 }));
+    const n = try b.start(Spec.tween(i32, 0, 10, .{ .duration = 1 }));
+    step(&b, 0.25);
+    try near(12.5, b.get(f32, f));
+    const p2 = b.get([2]f32, v2).?;
+    try testing.expectApproxEqAbs(@as(f32, 2.5), p2[0], 1e-4);
+    try testing.expectApproxEqAbs(@as(f32, 75), p2[1], 1e-4);
+    const p3 = b.get([3]f32, v3).?;
+    try testing.expectApproxEqAbs(@as(f32, 0.75), p3[2], 1e-4);
+    try testing.expectApproxEqAbs(@as(f32, 0.75), b.get([4]f32, v4).?[3], 1e-4);
+    // 255 * 0.25 = 63.75 rounds to 64; green stays 100.
+    try testing.expectEqual(Rgba{ .r = 64, .g = 100, .b = 191, .a = 64 }, b.get(Rgba, c).?);
+    try testing.expectEqual(@as(i32, 3), b.get(i32, n).?); // 2.5 rounds away from zero
+    // A different kind reads as null.
+    try testing.expectEqual(@as(?f32, null), b.get(f32, v2));
+    step(&b, 1);
+    try testing.expectEqual(@as(f32, 20), b.get(f32, f).?);
+    try testing.expectEqual(Rgba{ .r = 255, .g = 100, .b = 0, .a = 255 }, b.get(Rgba, c).?);
+    try testing.expectEqual(@as(i32, 10), b.get(i32, n).?);
+}
+
+test "every ease runs from the start to the end, and a custom curve replaces it" {
+    var b = try bank(4);
+    defer b.deinit(testing.allocator);
+    const all = [_]m.Ease{
+        .linear,      .in_sine,      .out_sine,      .in_out_sine,    .in_quad,     .out_quad,     .in_out_quad,
+        .in_cubic,    .out_cubic,    .in_out_cubic,  .in_quart,       .out_quart,   .in_out_quart, .in_quint,
+        .out_quint,   .in_out_quint, .in_expo,       .out_expo,       .in_out_expo, .in_circ,      .out_circ,
+        .in_out_circ, .in_elastic,   .out_elastic,   .in_out_elastic, .in_back,     .out_back,     .in_out_back,
+        .in_bounce,   .out_bounce,   .in_out_bounce,
+    };
+    for (all) |e| {
+        const h = try b.start(Spec.tween(f32, 5, 9, .{ .duration = 1, .ease = e }));
+        try testing.expectEqual(@as(f32, 5), b.get(f32, h).?);
+        step(&b, 0.5);
+        try testing.expectApproxEqAbs(5 + 4 * @import("root.zig").evaluate(e, 0.5), b.get(f32, h).?, 1e-4);
+        step(&b, 0.5);
+        try testing.expectEqual(@as(f32, 9), b.get(f32, h).?);
+        step(&b, 0); // reaps
+    }
+    // A curve: up to 2 at the middle (an overshoot), back to 1 at the end.
+    const keys = [_]Key{ Key.linear(0, 0), Key.linear(0.5, 2), Key.linear(1, 1) };
+    const h = try b.start(Spec.tween(f32, 0, 10, .{ .duration = 1, .curve = .{ .keys = &keys }, .ease = .in_back }));
+    step(&b, 0.5);
+    try near(20, b.get(f32, h));
+    step(&b, 0.5);
+    try near(10, b.get(f32, h));
+    // An invalid curve is refused.
+    const bad = [_]Key{ Key.linear(1, 0), Key.linear(0, 1) };
+    try testing.expectError(error.InvalidArgument, b.start(Spec.tween(f32, 0, 1, .{ .curve = .{ .keys = &bad } })));
+}
+
+test "delay shows from and reports pending; the value starts after it" {
+    var b = try bank(4);
+    defer b.deinit(testing.allocator);
+    const h = try b.start(Spec.tween(f32, 1, 3, .{ .duration = 1, .delay = 0.5 }));
+    try testing.expectEqual(m.Phase.pending, b.read(h).?.phase);
+    step(&b, 0.4);
+    try testing.expectEqual(m.Phase.pending, b.read(h).?.phase);
+    try near(1, b.get(f32, h));
+    step(&b, 0.2); // 0.1 s past the delay
+    try testing.expectEqual(m.Phase.running, b.read(h).?.phase);
+    try near(1.2, b.get(f32, h));
+    step(&b, 1);
+    try near(3, b.get(f32, h));
+    try testing.expectEqual(m.Phase.settled, b.read(h).?.phase);
+}
+
+test "loops: counted restart, yoyo and incremental, and infinite" {
+    var b = try bank(8);
+    defer b.deinit(testing.allocator);
+    const restart = try b.start(Spec.tween(f32, 0, 10, .{ .duration = 1, .loops = .{ .count = 3 } }));
+    const yoyo = try b.start(Spec.tween(f32, 0, 10, .{ .duration = 1, .loops = .{ .count = 2 }, .loop_type = .yoyo }));
+    const incr = try b.start(Spec.tween(f32, 0, 10, .{ .duration = 1, .loops = .{ .count = 3 }, .loop_type = .incremental }));
+    const inf = try b.start(Spec.tween(f32, 0, 1, .{ .duration = 1, .loops = .infinite, .loop_type = .yoyo }));
+    step(&b, 0.5);
+    try near(5, b.get(f32, restart));
+    try near(5, b.get(f32, yoyo));
+    try near(5, b.get(f32, incr));
+    step(&b, 1); // 1.5
+    try near(5, b.get(f32, restart));
+    try near(5, b.get(f32, yoyo)); // coming back
+    try near(15, b.get(f32, incr));
+    step(&b, 0.25); // 1.75
+    try near(2.5, b.get(f32, yoyo));
+    try near(7.5, b.get(f32, restart));
+    try near(0.25, b.get(f32, inf));
+    step(&b, 0.5); // 2.25: yoyo done, back at 0; restart in its third loop
+    try testing.expect(!b.isActive(yoyo));
+    try near(0, b.get(f32, yoyo));
+    try near(2.5, b.get(f32, restart));
+    try near(22.5, b.get(f32, incr));
+    try near(0.25, b.get(f32, inf)); // 2.25 is the third loop (index 2), going forward
+    step(&b, 5);
+    try testing.expect(!b.isActive(restart));
+    try testing.expectEqual(@as(f32, 10), b.get(f32, restart).?);
+    try testing.expectEqual(@as(f32, 30), b.get(f32, incr).?);
+    try testing.expect(b.isActive(inf));
+    // Infinite loops cannot be completed.
+    try testing.expect(!b.complete(inf));
+    try testing.expect(b.cancel(inf));
+}
+
+test "yoyo with an even loop count ends on the start; loop events fire once per loop end" {
+    var b = try bank(4);
+    defer b.deinit(testing.allocator);
+    const h = try b.start(Spec.tween(f32, 2, 8, .{ .duration = 1, .loops = .{ .count = 3 }, .loop_type = .restart, .loop_events = true, .user = 42 }));
+    step(&b, 1.5);
+    var e = b.pollEvent().?;
+    try testing.expectEqual(m.EventKind.loop, e.kind);
+    try testing.expectEqual(@as(u64, 42), e.user);
+    try testing.expectEqual(h, e.handle);
+    try testing.expectEqual(@as(?m.Event, null), b.pollEvent());
+    step(&b, 0.6); // second loop ended at 2.0; third running
+    try testing.expectEqual(m.EventKind.loop, b.pollEvent().?.kind);
+    step(&b, 2);
+    e = b.pollEvent().?;
+    try testing.expectEqual(m.EventKind.completed, e.kind);
+    try testing.expectEqual(@as(?m.Event, null), b.pollEvent());
+    const y = try b.start(Spec.tween(f32, 0, 4, .{ .duration = 1, .loops = .{ .count = 2 }, .loop_type = .yoyo }));
+    step(&b, 3);
+    try near(0, b.get(f32, y));
+}
+
+test "game and real clocks advance separately" {
+    var b = try bank(4);
+    defer b.deinit(testing.allocator);
+    const game = try b.start(Spec.tween(f32, 0, 10, .{ .duration = 1, .clock = .game }));
+    const real = try b.start(Spec.tween(f32, 0, 10, .{ .duration = 1, .clock = .real }));
+    // Game time paused, real time running.
+    _ = b.step(0, 0.5);
+    try near(0, b.get(f32, game));
+    try near(5, b.get(f32, real));
+    // Slow motion: game at a quarter of real time.
+    _ = b.step(0.125, 0.25);
+    try near(1.25, b.get(f32, game));
+    try near(7.5, b.get(f32, real));
+    // Bad dts do nothing.
+    _ = b.step(-1, std.math.nan(f32));
+    _ = b.step(std.math.inf(f32), std.math.inf(f32));
+    try near(1.25, b.get(f32, game));
+    try near(7.5, b.get(f32, real));
+}
+
+test "punch rings around the origin and lands on it" {
+    var b = try bank(4);
+    defer b.deinit(testing.allocator);
+    const h = try b.start(Spec.punch([2]f32, .{ 1, 1 }, .{ 0.5, -0.5 }, .{ .duration = 1, .frequency = 2 }));
+    step(&b, 0.125); // sin(pi/2) * (1 - 0.125) = 0.875
+    const v = b.get([2]f32, h).?;
+    try testing.expectApproxEqAbs(@as(f32, 1 + 0.5 * 0.875), v[0], 1e-4);
+    try testing.expectApproxEqAbs(@as(f32, 1 - 0.5 * 0.875), v[1], 1e-4);
+    step(&b, 0.375); // half way: sin(2 pi) = 0
+    try testing.expectApproxEqAbs(@as(f32, 1), b.get([2]f32, h).?[0], 1e-4);
+    step(&b, 0.5);
+    try testing.expectEqual([2]f32{ 1, 1 }, b.get([2]f32, h).?);
+    // Incremental has no meaning for a punch.
+    try testing.expectError(error.InvalidArgument, b.start(Spec.punch(f32, 0, 1, .{ .loop_type = .incremental })));
+}
+
+fn shakeTrace(seed: u64, dt: f32, out: []f32) !void {
+    var b = try bank(2);
+    defer b.deinit(testing.allocator);
+    const h = try b.start(Spec.shake(f32, 0, 1, .{ .duration = 1, .frequency = 8, .seed = seed }));
+    for (out) |*o| {
+        step(&b, dt);
+        o.* = b.get(f32, h) orelse 0;
+    }
+}
+
+test "shake is deterministic, seed-driven, dt-independent and fades out" {
+    var a: [8]f32 = undefined;
+    var c: [8]f32 = undefined;
+    var d: [8]f32 = undefined;
+    try shakeTrace(5, 0.125, &a);
+    try shakeTrace(5, 0.125, &c);
+    try shakeTrace(6, 0.125, &d);
+    try testing.expectEqualSlices(f32, &a, &c);
+    try testing.expect(!std.mem.eql(f32, &a, &d));
+    // The same time reached with finer steps gives the same value (noise is a function of the sample index).
+    var fine: [16]f32 = undefined;
+    try shakeTrace(5, 0.0625, &fine);
+    try testing.expectApproxEqAbs(a[3], fine[7], 1e-6);
+    // Strength fades linearly: the first sample is within [-1, 1] * (1 - t), the last is exactly the origin.
+    for (a[0..7], 1..) |v, i| try testing.expect(@abs(v) <= 1 - @as(f32, @floatFromInt(i)) / 8 + 1e-5);
+    try testing.expectEqual(@as(f32, 0), a[7]);
+    // A zero seed draws from the bank's Rng: two banks with the same seed agree, different seeds differ.
+    var b1 = try Motions.init(testing.allocator, .{ .capacity = 2, .seed = 1 });
+    defer b1.deinit(testing.allocator);
+    var b2 = try Motions.init(testing.allocator, .{ .capacity = 2, .seed = 1 });
+    defer b2.deinit(testing.allocator);
+    var b3 = try Motions.init(testing.allocator, .{ .capacity = 2, .seed = 2 });
+    defer b3.deinit(testing.allocator);
+    const spec = Spec.shake([3]f32, .{ 0, 0, 0 }, .{ 1, 1, 1 }, .{ .duration = 1, .frequency = 4 });
+    const h1 = try b1.start(spec);
+    const h2 = try b2.start(spec);
+    const h3 = try b3.start(spec);
+    step(&b1, 0.1);
+    step(&b2, 0.1);
+    step(&b3, 0.1);
+    try testing.expectEqual(b1.get([3]f32, h1).?, b2.get([3]f32, h2).?);
+    try testing.expect(!std.meta.eql(b1.get([3]f32, h1).?, b3.get([3]f32, h3).?));
+}
+
+test "handles: stale after finish, cancel and reuse; cancel and complete" {
+    var b = try bank(2);
+    defer b.deinit(testing.allocator);
+    const a = try b.start(Spec.tween(f32, 0, 1, .{ .duration = 1, .user = 1 }));
+    // complete: jumps to the end, event queued, handle readable until the next step.
+    try testing.expect(b.isActive(a));
+    try testing.expect(b.complete(a));
+    try testing.expect(!b.isActive(a));
+    try testing.expectEqual(@as(f32, 1), b.get(f32, a).?);
+    try testing.expect(!b.complete(a));
+    try testing.expect(!b.cancel(a));
+    var e = b.pollEvent().?;
+    try testing.expectEqual(m.EventKind.completed, e.kind);
+    try testing.expectEqual(@as(u64, 1), e.user);
+    step(&b, 0);
+    try testing.expectEqual(@as(?f32, null), b.get(f32, a));
+    // The slot is reused with a new generation; the old handle stays stale.
+    const c = try b.start(Spec.tween(f32, 0, 1, .{ .duration = 1, .user = 2 }));
+    try testing.expectEqual(a.index, c.index);
+    try testing.expect(a.generation != c.generation);
+    try testing.expect(!b.isActive(a));
+    try testing.expect(!b.cancel(a));
+    // cancel: stale at once, `cancelled` event, no completion.
+    try testing.expect(b.cancel(c));
+    try testing.expectEqual(@as(?f32, null), b.get(f32, c));
+    e = b.pollEvent().?;
+    try testing.expectEqual(m.EventKind.cancelled, e.kind);
+    try testing.expectEqual(@as(u64, 2), e.user);
+    try testing.expectEqual(@as(?m.Event, null), b.pollEvent());
+    // Invalid and out-of-range handles are safe.
+    try testing.expect(!b.isActive(Handle.invalid));
+    try testing.expect(!b.cancel(.{ .index = 99, .generation = 1 }));
+    try testing.expectEqual(@as(?m.Reading, null), b.read(Handle.invalid));
+}
+
+test "capacity is an explicit error; finished motions are reaped to make room" {
+    var b = try bank(2);
+    defer b.deinit(testing.allocator);
+    _ = try b.start(Spec.tween(f32, 0, 1, .{ .duration = 1 }));
+    const second = try b.start(Spec.tween(f32, 0, 1, .{ .duration = 0.5 }));
+    try testing.expectError(error.CapacityExceeded, b.start(Spec.tween(f32, 0, 1, .{})));
+    try testing.expectError(error.CapacityExceeded, b.sequence(.{}));
+    step(&b, 0.5); // second finishes but lingers
+    try testing.expectEqual(@as(f32, 1), b.get(f32, second).?);
+    _ = try b.start(Spec.tween(f32, 0, 1, .{ .duration = 1 })); // reaps it
+    try testing.expectEqual(@as(?f32, null), b.get(f32, second));
+    try testing.expectError(error.CapacityExceeded, b.start(Spec.tween(f32, 0, 1, .{})));
+    try testing.expectEqual(@as(u32, 2), b.used());
+}
+
+test "invalid specs are refused" {
+    var b = try bank(2);
+    defer b.deinit(testing.allocator);
+    const nan = std.math.nan(f32);
+    try testing.expectError(error.InvalidArgument, b.start(Spec.tween(f32, nan, 1, .{})));
+    try testing.expectError(error.InvalidArgument, b.start(Spec.tween(f32, 0, 1, .{ .duration = -1 })));
+    try testing.expectError(error.InvalidArgument, b.start(Spec.tween(f32, 0, 1, .{ .delay = nan })));
+    try testing.expectError(error.InvalidArgument, b.start(Spec.tween(f32, 0, 1, .{ .loops = .{ .count = 0 } })));
+    try testing.expectError(error.InvalidArgument, b.start(Spec.shake(f32, 0, 1, .{ .frequency = 0 })));
+    // Zero duration completes on the first step.
+    const h = try b.start(Spec.tween(f32, 0, 4, .{ .duration = 0 }));
+    step(&b, 0);
+    try near(4, b.get(f32, h));
+    try testing.expect(!b.isActive(h));
+}
+
+test "events come out in order and a full buffer drops and counts" {
+    var b = try Motions.init(testing.allocator, .{ .capacity = 8, .event_capacity = 2 });
+    defer b.deinit(testing.allocator);
+    for (0..3) |i| _ = try b.start(Spec.tween(f32, 0, 1, .{ .duration = 0.1, .user = i }));
+    step(&b, 1);
+    try testing.expectEqual(@as(u32, 2), b.pendingEvents());
+    try testing.expectEqual(@as(u64, 1), b.events_dropped);
+    var out: [4]m.Event = undefined;
+    try testing.expectEqual(@as(usize, 2), b.pollEvents(&out));
+    try testing.expectEqual(@as(u64, 0), out[0].user);
+    try testing.expectEqual(@as(u64, 1), out[1].user);
+}
+
+test "sequence: append runs items one after another, one handle controls all" {
+    var b = try bank(8);
+    defer b.deinit(testing.allocator);
+    const seq = try b.sequence(.{ .user = 9 });
+    const a = try b.append(seq, Spec.tween(f32, 0, 10, .{ .duration = 1 }));
+    const c = try b.append(seq, Spec.tween(f32, 100, 200, .{ .duration = 2, .delay = 0.5 }));
+    step(&b, 0.5);
+    try near(5, b.get(f32, a));
+    try testing.expectEqual(m.Phase.pending, b.read(c).?.phase);
+    step(&b, 0.9); // 1.4: the second item is 0.4 s into its delay
+    try near(10, b.get(f32, a));
+    try testing.expectEqual(m.Phase.pending, b.read(c).?.phase);
+    step(&b, 1.1); // 2.5: 1.5 s into the second item, 1.0 s past its delay
+    try near(150, b.get(f32, c));
+    try testing.expect(b.isActive(seq) and b.isActive(a) and b.isActive(c));
+    // Items cannot be controlled one by one.
+    try testing.expect(!b.cancel(a));
+    try testing.expect(!b.complete(c));
+    step(&b, 5);
+    try testing.expect(!b.isActive(seq) and !b.isActive(c));
+    try near(200, b.get(f32, c));
+    try testing.expectEqual(m.Phase.settled, b.read(c).?.phase);
+    const e = b.pollEvent().?;
+    try testing.expectEqual(m.EventKind.completed, e.kind);
+    try testing.expectEqual(@as(u64, 9), e.user);
+    try testing.expectEqual(@as(?m.Event, null), b.pollEvent());
+    // Sequence read is null; the items go stale with the sequence.
+    try testing.expectEqual(@as(?m.Reading, null), b.read(seq));
+    step(&b, 0);
+    try testing.expectEqual(@as(?f32, null), b.get(f32, a));
+    try testing.expectEqual(@as(u32, 0), b.used());
+}
+
+test "sequence: join runs in parallel and insert places by time" {
+    var b = try bank(8);
+    defer b.deinit(testing.allocator);
+    const seq = try b.sequence(.{});
+    const a = try b.append(seq, Spec.tween(f32, 0, 1, .{ .duration = 1 }));
+    const j = try b.join(seq, Spec.tween(f32, 0, 1, .{ .duration = 2 }));
+    const i = try b.insert(seq, 0.5, Spec.tween(f32, 0, 1, .{ .duration = 1 }));
+    const after = try b.append(seq, Spec.tween(f32, 0, 1, .{ .duration = 1 })); // after everything: starts at 2
+    step(&b, 1);
+    try near(1, b.get(f32, a));
+    try near(0.5, b.get(f32, j));
+    try near(0.5, b.get(f32, i));
+    try testing.expectEqual(m.Phase.pending, b.read(after).?.phase);
+    step(&b, 1.5); // 2.5
+    try near(0.5, b.get(f32, after));
+    try near(1, b.get(f32, j));
+    step(&b, 0.5);
+    try testing.expect(!b.isActive(seq));
+    try near(1, b.get(f32, after));
+    // Bad placements.
+    const s2 = try b.sequence(.{});
+    try testing.expectError(error.InvalidArgument, b.insert(s2, -1, Spec.tween(f32, 0, 1, .{})));
+    try testing.expectError(error.InvalidArgument, b.append(s2, Spec.tween(f32, 0, 1, .{ .loops = .infinite })));
+}
+
+test "sequence: nested sequences, loops and yoyo of the whole timeline, complete and cancel" {
+    var b = try bank(16);
+    defer b.deinit(testing.allocator);
+    const inner = try b.sequence(.{});
+    const x = try b.append(inner, Spec.tween(f32, 0, 1, .{ .duration = 1 }));
+    const y = try b.append(inner, Spec.tween(f32, 0, 1, .{ .duration = 1 }));
+    const outer = try b.sequence(.{ .loops = .{ .count = 2 }, .loop_type = .yoyo });
+    const first = try b.append(outer, Spec.tween(f32, 0, 10, .{ .duration = 1 }));
+    try b.addSequence(outer, .append, inner);
+    // Before the timeline reaches it, a nested item is pending and shows its start.
+    try testing.expectEqual(m.Phase.pending, b.read(x).?.phase);
+    try testing.expectEqual(m.Phase.pending, b.read(first).?.phase);
+    // The nested sequence cannot be added twice or controlled alone.
+    try testing.expectError(error.InvalidHandle, b.addSequence(outer, .append, inner));
+    try testing.expect(!b.cancel(inner));
+    try testing.expectError(error.InvalidHandle, b.addSequence(outer, .append, outer));
+    step(&b, 1.5); // pass 1: first done, x half way
+    try near(10, b.get(f32, first));
+    try near(0.5, b.get(f32, x));
+    try testing.expectEqual(m.Phase.pending, b.read(y).?.phase);
+    step(&b, 1); // 2.5: y half way
+    try near(1, b.get(f32, x));
+    try near(0.5, b.get(f32, y));
+    step(&b, 1); // 3.5 of a 3 s pass: the second pass runs backwards, 0.5 s in = timeline at 2.5
+    try near(0.5, b.get(f32, y));
+    step(&b, 2); // 5.5: backwards at 0.5, x half way back
+    try near(5, b.get(f32, first)); // the timeline is at 0.5 s, running backwards; the nested items are before their start
+    try near(0, b.get(f32, y));
+    try testing.expect(b.isActive(outer));
+    step(&b, 5);
+    try testing.expect(!b.isActive(outer));
+    // Two loops of a yoyo end back at the start of the timeline.
+    try near(0, b.get(f32, first));
+    try near(0, b.get(f32, y));
+    // Nesting rejects a started sequence and a cycle.
+    const s = try b.sequence(.{});
+    _ = try b.append(s, Spec.tween(f32, 0, 1, .{ .duration = 1 }));
+    step(&b, 0.1);
+    try testing.expectError(error.SequenceStarted, b.append(s, Spec.tween(f32, 0, 1, .{})));
+    try testing.expect(b.cancel(s));
+    // complete jumps a sequence and its items to the end.
+    const t = try b.sequence(.{});
+    const t1 = try b.append(t, Spec.tween(f32, 0, 1, .{ .duration = 4 }));
+    const t2 = try b.append(t, Spec.tween(f32, 0, 2, .{ .duration = 4 }));
+    try testing.expect(b.complete(t));
+    try testing.expectEqual(@as(f32, 1), b.get(f32, t1).?);
+    try testing.expectEqual(@as(f32, 2), b.get(f32, t2).?);
+}
+
+test "sequence cycles are refused and cancel frees the whole timeline" {
+    var b = try bank(8);
+    defer b.deinit(testing.allocator);
+    const a = try b.sequence(.{});
+    const c = try b.sequence(.{});
+    try b.addSequence(a, .append, c);
+    // `c` is inside `a`: `a` cannot go into `c`, and `c` cannot be opened by its handle for a nested add either.
+    try testing.expectError(error.InvalidHandle, b.addSequence(c, .append, a));
+    _ = try b.append(a, Spec.tween(f32, 0, 1, .{ .duration = 1 }));
+    try testing.expectEqual(@as(u32, 3), b.used());
+    try testing.expect(b.cancel(a));
+    try testing.expectEqual(@as(u32, 0), b.used());
+    try testing.expectEqual(m.EventKind.cancelled, b.pollEvent().?.kind);
+}
+
+test "step allocates nothing" {
+    var counter = testing.FailingAllocator.init(testing.allocator, .{});
+    var b = try Motions.init(counter.allocator(), .{ .capacity = 32, .event_capacity = 8 });
+    defer b.deinit(counter.allocator());
+    const keys = [_]Key{ Key.linear(0, 0), Key.linear(1, 1) };
+    const allocs = counter.alloc_index;
+    const resizes = counter.resize_index;
+    for (0..4) |_| {
+        const seq = try b.sequence(.{ .loops = .{ .count = 2 }, .loop_type = .yoyo });
+        _ = try b.append(seq, Spec.tween([4]f32, @splat(0), @splat(1), .{ .duration = 0.2, .curve = .{ .keys = &keys } }));
+        _ = try b.join(seq, Spec.shake(f32, 0, 1, .{ .duration = 0.3 }));
+        _ = try b.start(Spec.punch([2]f32, .{ 0, 0 }, .{ 1, 1 }, .{ .duration = 0.4, .loop_events = true, .loops = .{ .count = 3 } }));
+        const loose = try b.start(Spec.tween(Rgba, .{ .r = 0, .g = 0, .b = 0 }, .{ .r = 255, .g = 255, .b = 255 }, .{ .loops = .infinite, .clock = .real }));
+        for (0..40) |_| {
+            _ = b.step(1.0 / 60.0, 1.0 / 30.0);
+            while (b.pollEvent()) |_| {}
+        }
+        try testing.expect(b.cancel(loose));
+    }
+    try testing.expectEqual(allocs, counter.alloc_index);
+    try testing.expectEqual(resizes, counter.resize_index);
+}

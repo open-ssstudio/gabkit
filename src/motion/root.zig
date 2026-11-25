@@ -1,8 +1,17 @@
 //! Motion math (HostPolicies Motion/Math + Core/Motion ease table): easing functions, Catmull-Rom paths with
 //! constant-speed lookup tables, and projectile control points. Pure; the host owns playback.
+//!
+//! `Motions` (docs/motion.md) is the playback core for animation started from code: tweens, punches and shakes over
+//! f32, vectors, colours and integers, loops, sequences, polled events. Headless and allocation-free after `init`.
 
 const std = @import("std");
 const math = std.math;
+
+pub const curves = @import("curve.zig");
+pub const Curve = curves.Curve;
+pub const Key = curves.Key;
+pub const motions = @import("motions.zig");
+pub const Motions = motions.Motions;
 
 // ---- easing ----------------------------------------------------------------------------------------------------
 
@@ -478,4 +487,9 @@ test "projectile control point golden" {
         try std.testing.expectEqual(c[2][1], bitsI(p.y));
         try std.testing.expectEqual(c[2][2], bitsI(p.z));
     }
+}
+
+test {
+    _ = motions;
+    _ = curves;
 }

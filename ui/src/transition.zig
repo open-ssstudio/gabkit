@@ -53,7 +53,7 @@ pub fn lane(prop: schema.Property, value: schema.Value) ?Lane {
     };
 }
 
-fn channel(v: f32) u8 {
+pub fn channel(v: f32) u8 {
     return @intFromFloat(std.math.clamp(@round(v), 0, 255));
 }
 

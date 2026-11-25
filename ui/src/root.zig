@@ -18,6 +18,8 @@ pub const hit = @import("hit.zig");
 /// Bridge from a GabKit `loc` catalog to `Screen.setLocale`; see docs/loc.md.
 pub const LocBridge = @import("loc_bridge.zig").LocBridge;
 pub const twin = @import("twin.zig");
+/// Binding `gk_motion` motions to node properties; see docs/motion.md.
+pub const motion_bind = @import("motion_bind.zig");
 
 test {
     _ = zon;
@@ -28,6 +30,7 @@ test {
     _ = reload;
     _ = @import("transition.zig");
     _ = @import("transition_test.zig");
+    _ = @import("motion_bind_test.zig");
     _ = @import("runtime_test.zig");
 }
 

@@ -1,0 +1,677 @@
+//! `Motions`: a LitMotion-style motion bank. Struct-based motions started from code, stepped by caller-supplied dts,
+//! with no closures, no clock and no allocation after `init`.
+//!
+//! - **Values:** f32, vec2, vec3, vec4, RGBA colour (per channel) and i32 (rounded), each as up to four f32 lanes.
+//! - **Shapes:** `tween` (`from` to `to`), `punch` (a decaying oscillation around `from`) and `shake` (seeded noise
+//!   around `from` that decays linearly). For punch and shake `to` is the strength vector, not a target.
+//! - **Timing:** an initial `delay`, a `duration`, an `Ease` or a custom `Curve`, `loops` (a count or infinite) with a
+//!   `LoopType` (restart, yoyo, incremental) and a `Clock` per motion (game time or real time): `step(dt_game, dt_real)`.
+//! - **Handles:** `Handle` is index plus generation, so a stale handle is safe everywhere. A motion that finishes keeps
+//!   its slot, and its final value readable, until the next `step` (or until the capacity is needed), then the handle
+//!   goes stale.
+//! - **Events:** completed, loop and cancelled go to a fixed FIFO that the caller polls. Each carries the caller's
+//!   `user` token. A full buffer drops the new event and counts it in `events_dropped`.
+//! - **Sequences:** a sequence is a motion whose content is a timeline of other motions and sequences. `append`
+//!   starts an item after everything so far, `join` runs it in parallel with the previous item, `insert` places it at a
+//!   time. One handle controls the whole timeline; the items' handles are for reading their values.
+//! - **Capacity:** fixed at `init` and shared by motions and sequences; `CapacityExceeded` is an explicit error.
+//!
+//! Determinism: the same sequence of calls and dts produces the same values. Shake noise is a pure function of the
+//! seed and the sample index (GabKit `Rng`), so it does not depend on the step size. A shake seed of 0 takes the next
+//! value from the bank's own `Rng`, seeded at `init`.
+
+const std = @import("std");
+const motion = @import("root.zig");
+const curve_mod = @import("curve.zig");
+const Rng = @import("gk_rng").Rng;
+
+pub const Ease = motion.Ease;
+pub const Curve = curve_mod.Curve;
+
+const none = std.math.maxInt(u32);
+
+pub const Handle = extern struct {
+    index: u32,
+    generation: u32,
+
+    pub const invalid: Handle = .{ .index = none, .generation = 0 };
+};
+
+pub const Kind = enum(u8) { f32, vec2, vec3, vec4, color, int };
+pub const Shape = enum(u8) { tween, punch, shake };
+pub const Clock = enum(u8) {
+    /// Scaled game time (`dt_game`).
+    game,
+    /// Unscaled real time (`dt_real`), for UI that must keep moving while the game is paused or slowed.
+    real,
+};
+pub const LoopType = enum(u8) {
+    /// Every loop runs `from` to `to` again.
+    restart,
+    /// Odd loops run backwards, so the motion ping-pongs.
+    yoyo,
+    /// Every loop continues from where the last ended: loop `k` runs `from + k*(to-from)` to `to + k*(to-from)`.
+    /// Tweens only.
+    incremental,
+};
+pub const Loops = union(enum) {
+    count: u32,
+    infinite,
+
+    pub const once: Loops = .{ .count = 1 };
+};
+
+pub const Rgba = extern struct {
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8 = 255,
+};
+
+pub const Options = struct {
+    /// Seconds of one loop. Zero completes on the first step after the delay.
+    duration: f32 = 0.3,
+    /// Seconds before the first loop. The motion shows `from` and writes nothing bound to it until the delay ends.
+    delay: f32 = 0,
+    ease: Ease = .linear,
+    /// Replaces `ease` when set. The caller keeps the keys alive while the motion runs.
+    curve: ?Curve = null,
+    loops: Loops = .once,
+    loop_type: LoopType = .restart,
+    clock: Clock = .game,
+    /// Returned in every event of this motion.
+    user: u64 = 0,
+    /// Report a `loop` event each time a loop ends (at most one per step).
+    loop_events: bool = false,
+    /// Punch: oscillations per loop. Shake: noise samples per second.
+    frequency: f32 = 10,
+    /// Extra exponential decay of a punch or shake over a loop, on top of the linear fade (0 = none).
+    damping: f32 = 0,
+    /// Shake noise seed; 0 draws one from the bank's `Rng` when the motion starts.
+    seed: u64 = 0,
+};
+
+pub const Spec = struct {
+    kind: Kind = .f32,
+    shape: Shape = .tween,
+    from: [4]f32 = @splat(0),
+    /// The target of a tween; the strength of a punch or shake.
+    to: [4]f32 = @splat(0),
+    opt: Options = .{},
+
+    /// `T` is f32, [2]f32, [3]f32, [4]f32, `Rgba` or i32.
+    pub fn tween(comptime T: type, from: T, to: T, opt: Options) Spec {
+        return .{ .kind = kindOf(T), .shape = .tween, .from = lanesOf(T, from), .to = lanesOf(T, to), .opt = opt };
+    }
+
+    /// Kicks away from `origin` by up to `strength` and rings back to it: `origin + strength * sin(2 pi f t) * fade(t)`.
+    /// `Options.ease` and `curve` do not apply.
+    pub fn punch(comptime T: type, origin: T, strength: T, opt: Options) Spec {
+        return .{ .kind = kindOf(T), .shape = .punch, .from = lanesOf(T, origin), .to = lanesOf(T, strength), .opt = opt };
+    }
+
+    /// Random offsets in `[-strength, strength]` per lane around `origin`, redrawn `frequency` times a second and fading
+    /// to nothing. `Options.ease` and `curve` do not apply.
+    pub fn shake(comptime T: type, origin: T, strength: T, opt: Options) Spec {
+        return .{ .kind = kindOf(T), .shape = .shake, .from = lanesOf(T, origin), .to = lanesOf(T, strength), .opt = opt };
+    }
+};
+
+pub const EventKind = enum(u8) { completed, loop, cancelled };
+
+pub const Event = extern struct {
+    kind: EventKind,
+    handle: Handle,
+    user: u64,
+};
+
+pub const Phase = enum(u8) {
+    /// Not yet past its start (a delay, or a later place in a sequence): nothing should be written.
+    pending,
+    running,
+    /// The owning motion or sequence has finished; this is the last reading.
+    settled,
+};
+
+pub const Reading = struct {
+    kind: Kind,
+    phase: Phase,
+    lanes: [4]f32,
+};
+
+pub const Placement = union(enum) {
+    /// After everything in the sequence so far.
+    append,
+    /// At the start of the previously added item.
+    join,
+    /// At this many seconds into the sequence.
+    insert: f32,
+};
+
+pub const Error = error{
+    /// No free slot: every motion and sequence slot is in use.
+    CapacityExceeded,
+    InvalidArgument,
+    /// A stale or wrong kind of handle.
+    InvalidHandle,
+    /// A sequence takes items only before its first step.
+    SequenceStarted,
+};
+
+pub const Config = struct {
+    /// Slots for motions and sequences together.
+    capacity: u32 = 256,
+    /// Pending events that fit before new ones are dropped.
+    event_capacity: u32 = 64,
+    /// Seeds the bank's `Rng` (shake seeds drawn when `Options.seed` is 0).
+    seed: u64 = 1,
+};
+
+pub fn kindOf(comptime T: type) Kind {
+    return switch (T) {
+        f32 => .f32,
+        [2]f32 => .vec2,
+        [3]f32 => .vec3,
+        [4]f32 => .vec4,
+        Rgba => .color,
+        i32 => .int,
+        else => @compileError("motion value type must be f32, [2]f32, [3]f32, [4]f32, Rgba or i32, not " ++ @typeName(T)),
+    };
+}
+
+pub fn lanesOf(comptime T: type, v: T) [4]f32 {
+    return switch (T) {
+        f32 => .{ v, 0, 0, 0 },
+        [2]f32 => .{ v[0], v[1], 0, 0 },
+        [3]f32 => .{ v[0], v[1], v[2], 0 },
+        [4]f32 => v,
+        Rgba => .{ @floatFromInt(v.r), @floatFromInt(v.g), @floatFromInt(v.b), @floatFromInt(v.a) },
+        i32 => .{ @floatFromInt(v), 0, 0, 0 },
+        else => @compileError("unsupported motion value type"),
+    };
+}
+
+fn channel(v: f32) u8 {
+    return @intFromFloat(std.math.clamp(@round(v), 0, 255));
+}
+
+pub fn fromLanes(comptime T: type, l: [4]f32) T {
+    return switch (T) {
+        f32 => l[0],
+        [2]f32 => .{ l[0], l[1] },
+        [3]f32 => .{ l[0], l[1], l[2] },
+        [4]f32 => l,
+        Rgba => .{ .r = channel(l[0]), .g = channel(l[1]), .b = channel(l[2]), .a = channel(l[3]) },
+        i32 => @intFromFloat(std.math.clamp(@round(l[0]), -2147483648.0, 2147483520.0)),
+        else => @compileError("unsupported motion value type"),
+    };
+}
+
+const State = enum(u8) { free, active, done };
+
+const Slot = struct {
+    spec: Spec = .{},
+    generation: u32 = 1,
+    state: State = .free,
+    is_seq: bool = false,
+    seed: u64 = 0,
+    // Sequence tree: the item list of a sequence, and this slot's place in its parent's list.
+    parent: u32 = none,
+    first: u32 = none,
+    last: u32 = none,
+    next: u32 = none,
+    /// Start within the parent sequence, seconds.
+    offset: f64 = 0,
+    /// Sequence: length of one pass, seconds.
+    length: f64 = 0,
+    /// Sequence: start time of the item added last (where `join` places the next one).
+    cursor: f64 = 0,
+    elapsed: f64 = 0,
+    loop_index: u32 = 0,
+    started: bool = false,
+    value: [4]f32 = @splat(0),
+
+    fn passLength(s: *const Slot) f64 {
+        return if (s.is_seq) s.length else s.spec.opt.duration;
+    }
+
+    /// Delay plus all loops, seconds; infinite for infinite loops.
+    fn total(s: *const Slot) f64 {
+        const o = s.spec.opt;
+        return switch (o.loops) {
+            .count => |n| @as(f64, o.delay) + @as(f64, @floatFromInt(n)) * s.passLength(),
+            .infinite => std.math.inf(f64),
+        };
+    }
+};
+
+const Pass = struct {
+    started: bool,
+    finished: bool,
+    index: u32,
+    /// Progress through the loop, 0..1, already reversed on a yoyo's odd loops.
+    t: f64,
+    /// `t` in seconds.
+    time: f64,
+};
+
+fn passOf(s: *const Slot, elapsed: f64) Pass {
+    const o = s.spec.opt;
+    const local = elapsed - @as(f64, o.delay);
+    if (local < 0) return .{ .started = false, .finished = false, .index = 0, .t = 0, .time = 0 };
+    const duration = s.passLength();
+    const count: ?u32 = switch (o.loops) {
+        .count => |n| n,
+        .infinite => null,
+    };
+    var index: f64 = 0;
+    var frac: f64 = 1;
+    var finished = false;
+    if (!(duration > 0)) {
+        // One instantaneous pass.
+        finished = true;
+        if (count) |n| index = @floatFromInt(n - 1);
+    } else {
+        const x = local / duration;
+        index = @floor(x);
+        frac = x - index;
+        if (count) |n| if (x >= @as(f64, @floatFromInt(n))) {
+            finished = true;
+            index = @floatFromInt(n - 1);
+            frac = 1;
+        };
+    }
+    const idx: u32 = @intFromFloat(@min(index, @as(f64, std.math.maxInt(u32))));
+    var t = frac;
+    if (o.loop_type == .yoyo and idx & 1 == 1) t = 1 - t;
+    return .{ .started = true, .finished = finished, .index = idx, .t = t, .time = t * duration };
+}
+
+fn progress(o: Options, t: f32) f32 {
+    if (o.curve) |c| return c.evaluate(t);
+    if (t <= 0) return 0;
+    if (t >= 1) return 1;
+    return motion.evaluate(o.ease, t);
+}
+
+/// Linear fade to zero at the end of a loop, times the optional exponential damping.
+fn envelope(t: f32, damping: f32) f32 {
+    const fade = 1 - std.math.clamp(t, 0, 1);
+    return if (damping > 0) fade * @exp(-damping * t) else fade;
+}
+
+fn evalLeaf(s: *Slot, p: Pass) void {
+    const sp = &s.spec;
+    if (!p.started) {
+        s.value = sp.from;
+        return;
+    }
+    const t: f32 = @floatCast(p.t);
+    switch (sp.shape) {
+        .tween => {
+            const e = progress(sp.opt, t);
+            const k: f32 = if (sp.opt.loop_type == .incremental) @floatFromInt(p.index) else 0;
+            for (&s.value, sp.from, sp.to) |*v, a, b| v.* = a + (b - a) * (e + k);
+        },
+        .punch => {
+            const w = @sin(std.math.tau * sp.opt.frequency * t) * envelope(t, sp.opt.damping);
+            for (&s.value, sp.from, sp.to) |*v, a, b| v.* = a + b * w;
+        },
+        .shake => {
+            const env = envelope(t, sp.opt.damping);
+            const sample: u64 = @intFromFloat(@min(@floor(p.time * @as(f64, sp.opt.frequency)), 1e18));
+            var rng = Rng.init(s.seed ^ (sample *% 0x9e3779b97f4a7c15));
+            for (&s.value, sp.from, sp.to) |*v, a, b| {
+                const noise = rng.float01() * 2 - 1;
+                v.* = a + b * noise * env;
+            }
+        },
+    }
+}
+
+pub const Motions = struct {
+    slots: []Slot,
+    free: []u32,
+    free_len: u32,
+    events: []Event,
+    event_head: u32 = 0,
+    event_len: u32 = 0,
+    events_dropped: u64 = 0,
+    rng: Rng,
+
+    pub fn init(gpa: std.mem.Allocator, config: Config) std.mem.Allocator.Error!Motions {
+        const slots = try gpa.alloc(Slot, config.capacity);
+        errdefer gpa.free(slots);
+        const free = try gpa.alloc(u32, config.capacity);
+        errdefer gpa.free(free);
+        const events = try gpa.alloc(Event, config.event_capacity);
+        @memset(slots, .{});
+        // The lowest index is handed out first.
+        for (free, 0..) |*f, i| f.* = @intCast(config.capacity - 1 - i);
+        return .{ .slots = slots, .free = free, .free_len = config.capacity, .events = events, .rng = Rng.init(config.seed) };
+    }
+
+    pub fn deinit(m: *Motions, gpa: std.mem.Allocator) void {
+        gpa.free(m.slots);
+        gpa.free(m.free);
+        gpa.free(m.events);
+        m.* = undefined;
+    }
+
+    pub fn capacity(m: *const Motions) u32 {
+        return @intCast(m.slots.len);
+    }
+
+    /// Slots in use, children of sequences and finished-but-unread motions included.
+    pub fn used(m: *const Motions) u32 {
+        return @as(u32, @intCast(m.slots.len)) - m.free_len;
+    }
+
+    // ---- starting ------------------------------------------------------------------------------------------------
+
+    /// Starts a motion; it first advances on the next `step`. `error.CapacityExceeded` when no slot is free.
+    pub fn start(m: *Motions, spec: Spec) Error!Handle {
+        try validate(spec);
+        const i = try m.alloc();
+        m.arm(i, spec, false);
+        return m.handleOf(i);
+    }
+
+    /// Starts an empty sequence. Fill it with `append`, `join` and `insert` before its first step. `Options.delay`,
+    /// `loops`, `loop_type` (not incremental), `clock`, `user` and `loop_events` apply to the whole timeline.
+    pub fn sequence(m: *Motions, opt: Options) Error!Handle {
+        const spec: Spec = .{ .opt = opt };
+        try validate(spec);
+        const i = try m.alloc();
+        m.arm(i, spec, true);
+        return m.handleOf(i);
+    }
+
+    /// Adds a motion to `seq` and returns its handle (read its value with `read` or `get`).
+    pub fn add(m: *Motions, seq: Handle, at: Placement, spec: Spec) Error!Handle {
+        const parent = try m.openSequence(seq);
+        try validate(spec);
+        if (spec.opt.loops == .infinite) return error.InvalidArgument;
+        const start_time = try m.placement(parent, at);
+        const i = try m.alloc();
+        m.arm(i, spec, false);
+        m.adopt(parent, i, start_time);
+        return m.handleOf(i);
+    }
+
+    pub fn append(m: *Motions, seq: Handle, spec: Spec) Error!Handle {
+        return m.add(seq, .append, spec);
+    }
+
+    pub fn join(m: *Motions, seq: Handle, spec: Spec) Error!Handle {
+        return m.add(seq, .join, spec);
+    }
+
+    pub fn insert(m: *Motions, seq: Handle, at: f32, spec: Spec) Error!Handle {
+        return m.add(seq, .{ .insert = at }, spec);
+    }
+
+    /// Nests a built sequence (`child`, from `sequence`) into `seq`. `child` must be a top-level sequence that has not
+    /// started and has finite loops; `seq` takes over its control, and its handle then only reads.
+    pub fn addSequence(m: *Motions, seq: Handle, at: Placement, child: Handle) Error!void {
+        const parent = try m.openSequence(seq);
+        const c = m.slotIndex(child) orelse return error.InvalidHandle;
+        const cs = &m.slots[c];
+        if (!cs.is_seq or cs.state != .active or cs.parent != none or c == parent) return error.InvalidHandle;
+        if (cs.started or cs.elapsed != 0) return error.SequenceStarted;
+        if (cs.spec.opt.loops == .infinite) return error.InvalidArgument;
+        var up: u32 = parent;
+        while (up != none) : (up = m.slots[up].parent) if (up == c) return error.InvalidArgument;
+        const start_time = try m.placement(parent, at);
+        m.adopt(parent, c, start_time);
+    }
+
+    // ---- control -------------------------------------------------------------------------------------------------
+
+    /// Whether the motion or sequence (or the sequence that owns this item) is still running.
+    pub fn isActive(m: *const Motions, h: Handle) bool {
+        const i = m.slotIndex(h) orelse return false;
+        return m.slots[m.rootOf(i)].state == .active;
+    }
+
+    /// Stops a running motion or sequence without finishing it; its handle goes stale at once and a `cancelled` event
+    /// is queued. Returns false for a stale handle, a finished motion or an item inside a sequence.
+    pub fn cancel(m: *Motions, h: Handle) bool {
+        const i = m.slotIndex(h) orelse return false;
+        const s = &m.slots[i];
+        if (s.state != .active or s.parent != none) return false;
+        m.push(.cancelled, i);
+        m.release(i);
+        return true;
+    }
+
+    /// Jumps to the end (the value of the last loop's end) and queues `completed`. The handle stays readable until the
+    /// next step. Returns false for a stale or finished handle, an item inside a sequence, or infinite loops.
+    pub fn complete(m: *Motions, h: Handle) bool {
+        const i = m.slotIndex(h) orelse return false;
+        const s = &m.slots[i];
+        if (s.state != .active or s.parent != none or s.spec.opt.loops == .infinite) return false;
+        s.elapsed = s.total();
+        m.settle(i);
+        return true;
+    }
+
+    /// Current reading of a motion or of an item inside a sequence; null for a stale handle or a sequence itself.
+    pub fn read(m: *const Motions, h: Handle) ?Reading {
+        const i = m.slotIndex(h) orelse return null;
+        const s = &m.slots[i];
+        if (s.is_seq) return null;
+        const root = &m.slots[m.rootOf(i)];
+        const phase: Phase = if (!s.started) .pending else if (root.state == .done) .settled else .running;
+        return .{ .kind = s.spec.kind, .phase = phase, .lanes = s.value };
+    }
+
+    /// The current value as `T` (see `Spec.tween`); null for a stale handle, a sequence or a different kind.
+    pub fn get(m: *const Motions, comptime T: type, h: Handle) ?T {
+        const r = m.read(h) orelse return null;
+        if (r.kind != kindOf(T)) return null;
+        return fromLanes(T, r.lanes);
+    }
+
+    // ---- stepping ------------------------------------------------------------------------------------------------
+
+    /// Advances every running motion by the dt of its clock (a non-finite or negative dt counts as zero), queues
+    /// events, and frees the motions that finished in an earlier step. Returns how many are still running.
+    pub fn step(m: *Motions, dt_game: f32, dt_real: f32) u32 {
+        const game = sanitize(dt_game);
+        const real = sanitize(dt_real);
+        var running: u32 = 0;
+        for (m.slots, 0..) |*s, n| {
+            const i: u32 = @intCast(n);
+            switch (s.state) {
+                .free => continue,
+                .done => {
+                    if (s.parent == none) m.release(i);
+                    continue;
+                },
+                .active => {},
+            }
+            if (s.parent != none) continue;
+            s.elapsed += switch (s.spec.opt.clock) {
+                .game => game,
+                .real => real,
+            };
+            const finished = m.evalAt(i, s.elapsed);
+            if (finished) {
+                m.settle(i);
+                continue;
+            }
+            running += 1;
+            const p = passOf(s, s.elapsed);
+            if (p.index > s.loop_index) {
+                s.loop_index = p.index;
+                if (s.spec.opt.loop_events) m.push(.loop, i);
+            }
+        }
+        return running;
+    }
+
+    // ---- events --------------------------------------------------------------------------------------------------
+
+    pub fn pollEvent(m: *Motions) ?Event {
+        if (m.event_len == 0) return null;
+        const e = m.events[m.event_head];
+        m.event_head = (m.event_head + 1) % @as(u32, @intCast(m.events.len));
+        m.event_len -= 1;
+        return e;
+    }
+
+    /// Moves up to `out.len` events, oldest first. Returns how many were written.
+    pub fn pollEvents(m: *Motions, out: []Event) usize {
+        var n: usize = 0;
+        while (n < out.len) : (n += 1) out[n] = m.pollEvent() orelse break;
+        return n;
+    }
+
+    pub fn pendingEvents(m: *const Motions) u32 {
+        return m.event_len;
+    }
+
+    // ---- internals -----------------------------------------------------------------------------------------------
+
+    fn sanitize(dt: f32) f64 {
+        return if (std.math.isFinite(dt) and dt > 0) dt else 0;
+    }
+
+    fn validate(spec: Spec) Error!void {
+        const o = spec.opt;
+        if (!std.math.isFinite(o.duration) or o.duration < 0) return error.InvalidArgument;
+        if (!std.math.isFinite(o.delay) or o.delay < 0) return error.InvalidArgument;
+        switch (o.loops) {
+            .count => |n| if (n == 0) return error.InvalidArgument,
+            .infinite => {},
+        }
+        for (spec.from, spec.to) |a, b| if (!std.math.isFinite(a) or !std.math.isFinite(b)) return error.InvalidArgument;
+        if (o.curve) |c| c.validate() catch return error.InvalidArgument;
+        if (spec.shape != .tween) {
+            if (o.loop_type == .incremental) return error.InvalidArgument;
+            if (!std.math.isFinite(o.frequency) or o.frequency < 0 or !std.math.isFinite(o.damping) or o.damping < 0)
+                return error.InvalidArgument;
+            if (spec.shape == .shake and !(o.frequency > 0)) return error.InvalidArgument;
+        }
+    }
+
+    fn alloc(m: *Motions) Error!u32 {
+        if (m.free_len == 0) m.reap();
+        if (m.free_len == 0) return error.CapacityExceeded;
+        m.free_len -= 1;
+        return m.free[m.free_len];
+    }
+
+    /// Frees finished motions nobody has stepped past yet, to make room.
+    fn reap(m: *Motions) void {
+        for (m.slots, 0..) |*s, n| if (s.state == .done and s.parent == none) m.release(@intCast(n));
+    }
+
+    fn arm(m: *Motions, i: u32, spec: Spec, is_seq: bool) void {
+        const s = &m.slots[i];
+        const generation = s.generation;
+        s.* = .{ .spec = spec, .generation = generation, .state = .active, .is_seq = is_seq };
+        s.seed = if (spec.shape == .shake) (if (spec.opt.seed != 0) spec.opt.seed else m.rng.next()) else 0;
+        if (!is_seq) _ = m.evalAt(i, 0);
+    }
+
+    fn handleOf(m: *const Motions, i: u32) Handle {
+        return .{ .index = i, .generation = m.slots[i].generation };
+    }
+
+    fn slotIndex(m: *const Motions, h: Handle) ?u32 {
+        if (h.index >= m.slots.len) return null;
+        const s = &m.slots[h.index];
+        if (s.state == .free or s.generation != h.generation) return null;
+        return h.index;
+    }
+
+    fn rootOf(m: *const Motions, i: u32) u32 {
+        var at = i;
+        while (m.slots[at].parent != none) at = m.slots[at].parent;
+        return at;
+    }
+
+    /// Frees a slot and, for a sequence, all of its items.
+    fn release(m: *Motions, i: u32) void {
+        const s = &m.slots[i];
+        var c = s.first;
+        while (c != none) {
+            const next = m.slots[c].next;
+            m.release(c);
+            c = next;
+        }
+        s.state = .free;
+        s.generation +%= 1;
+        if (s.generation == 0) s.generation = 1;
+        m.free[m.free_len] = i;
+        m.free_len += 1;
+    }
+
+    fn push(m: *Motions, kind: EventKind, i: u32) void {
+        if (m.event_len == m.events.len) {
+            m.events_dropped += 1;
+            return;
+        }
+        const tail = (m.event_head + m.event_len) % @as(u32, @intCast(m.events.len));
+        m.events[tail] = .{ .kind = kind, .handle = m.handleOf(i), .user = m.slots[i].spec.opt.user };
+        m.event_len += 1;
+    }
+
+    /// Marks a root finished: final values are already written by `evalAt`; the slot lingers until the next step.
+    fn settle(m: *Motions, i: u32) void {
+        _ = m.evalAt(i, m.slots[i].elapsed);
+        m.slots[i].state = .done;
+        m.push(.completed, i);
+    }
+
+    /// Evaluates slot `i` (and its items) `elapsed` seconds after its own start. Returns whether it has finished.
+    fn evalAt(m: *Motions, i: u32, elapsed: f64) bool {
+        const s = &m.slots[i];
+        s.elapsed = elapsed;
+        const p = passOf(s, elapsed);
+        if (p.started) s.started = true;
+        if (s.is_seq) {
+            var c = s.first;
+            // A sequence that has not started shows every item before its start.
+            while (c != none) : (c = m.slots[c].next) _ = m.evalAt(c, if (p.started) p.time - m.slots[c].offset else -1);
+        } else evalLeaf(s, p);
+        return p.finished;
+    }
+
+    fn openSequence(m: *Motions, seq: Handle) Error!u32 {
+        const i = m.slotIndex(seq) orelse return error.InvalidHandle;
+        const s = &m.slots[i];
+        if (!s.is_seq or s.state != .active or s.parent != none) return error.InvalidHandle;
+        if (s.started or s.elapsed != 0) return error.SequenceStarted;
+        return i;
+    }
+
+    fn placement(m: *const Motions, parent: u32, at: Placement) Error!f64 {
+        return switch (at) {
+            .append => m.slots[parent].length,
+            .join => m.slots[parent].cursor,
+            .insert => |t| if (std.math.isFinite(t) and t >= 0) t else error.InvalidArgument,
+        };
+    }
+
+    fn adopt(m: *Motions, parent: u32, c: u32, start_time: f64) void {
+        const p = &m.slots[parent];
+        const cs = &m.slots[c];
+        cs.parent = parent;
+        cs.offset = start_time;
+        cs.next = none;
+        if (p.last == none) p.first = c else m.slots[p.last].next = c;
+        p.last = c;
+        p.cursor = start_time;
+        p.length = @max(p.length, start_time + cs.total());
+        // The new item shows its start until the sequence reaches it.
+        cs.started = false;
+        _ = m.evalAt(c, -1 - start_time);
+    }
+};
+
+test {
+    _ = @import("motions_test.zig");
+}

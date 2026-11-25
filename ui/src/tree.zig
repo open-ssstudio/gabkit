@@ -6,11 +6,12 @@ const uib = @import("uib.zig");
 const text = @import("gk_ui_text_api");
 const draw = @import("draw.zig");
 const transition = @import("transition.zig");
+const motion_bind = @import("motion_bind.zig");
 const Allocator = std.mem.Allocator;
 /// The high 32 bits store a generation. Authored nodes use generation zero.
 pub const Id = u64;
 pub const Index = u32;
-pub const Error = error{ OutOfMemory, UnknownElement, UnknownNode, UnknownState, InvalidProperty, InvalidValue, ExpansionLimit };
+pub const Error = error{ OutOfMemory, UnknownElement, UnknownNode, UnknownState, InvalidProperty, InvalidValue, ExpansionLimit, BindingCapacity };
 
 pub const TextureRegistryError = error{ OutOfMemory, TextureIdOverflow, InvalidTexture, DuplicateTexture, UnknownTexture, TextureInUse };
 
@@ -240,6 +241,9 @@ pub const Tree = struct {
     /// Running state-change tweens, oldest first. Allocated once when the model declares a transition.
     tweens: []transition.Slot = &.{},
     tween_len: usize = 0,
+    /// Motions bound to node properties (`bindMotion`), oldest first. Empty until `reserveMotionBinds` sizes it.
+    binds: []motion_bind.Bind = &.{},
+    bind_len: usize = 0,
     base_values: BaseValues,
     pending: std.ArrayList(schema.Node) = .empty,
     pending_ids: std.ArrayList(Index) = .empty,
@@ -391,6 +395,7 @@ pub const Tree = struct {
         t.state_writes.deinit(t.a);
         t.selections.deinit(t.a);
         if (t.tweens.len != 0) t.a.free(t.tweens);
+        if (t.binds.len != 0) t.a.free(t.binds);
         t.base_values.deinit(t.a);
         t.layout_dirty.deinit(t.a);
         t.paint_dirty.deinit(t.a);
@@ -553,6 +558,7 @@ pub const Tree = struct {
         const parent = t.nodes[root].parent.?;
         t.recycle(root);
         t.dropStaleTweens();
+        t.dropStaleBinds();
         t.dropRemoved(&t.layout_dirty);
         t.dropRemoved(&t.paint_dirty);
         t.structureChanged(parent);
@@ -1075,7 +1081,13 @@ pub const Tree = struct {
         t.tweens = grown;
     }
 
+    /// A write of `prop` on `node` replaces whatever else drives it: the running state transition and a bound motion.
     fn cancelTween(t: *Tree, node: Id, prop: schema.Property) void {
+        t.cancelTransition(node, prop);
+        t.cancelBinds(node, .{ .property = prop });
+    }
+
+    fn cancelTransition(t: *Tree, node: Id, prop: schema.Property) void {
         for (t.tweens[0..t.tween_len], 0..) |tw, i| {
             if (tw.node != node or tw.prop != prop) continue;
             std.mem.copyForwards(transition.Slot, t.tweens[i..], t.tweens[i + 1 .. t.tween_len]);
@@ -1093,6 +1105,188 @@ pub const Tree = struct {
             keep += 1;
         }
         t.tween_len = keep;
+    }
+
+    // ---- bound motions (docs/motion.md "UI binding") --------------------------------------------------------------
+
+    /// Grow the motion binding table to at least `count` entries. Call it during setup; `bindMotion` never allocates
+    /// and fails with `error.BindingCapacity` when the table is full.
+    pub fn reserveMotionBinds(t: *Tree, count: usize) Error!void {
+        if (count <= t.binds.len) return;
+        const grown = try t.a.alloc(motion_bind.Bind, count);
+        @memcpy(grown[0..t.bind_len], t.binds[0..t.bind_len]);
+        if (t.binds.len != 0) t.a.free(t.binds);
+        t.binds = grown;
+    }
+
+    /// The node's current value for `target`, and the kind of motion that drives it. `error.InvalidProperty` for a
+    /// property that does not animate, `error.InvalidValue` when its current value cannot (a `fill` size, an unset bound).
+    pub fn motionSource(t: *const Tree, node_id: Id, target: motion_bind.Target) Error!motion_bind.Source {
+        const index = t.slot(node_id) orelse return error.UnknownNode;
+        const n = &t.nodes[index];
+        return switch (target) {
+            .property => |prop| blk: {
+                const value = schema.property(n.p, prop) orelse return error.InvalidProperty;
+                if (prop == .state or prop == .visible) return error.InvalidProperty;
+                const l = transition.lane(prop, value) orelse return error.InvalidValue;
+                const kind = motion_bind.kindOfShape(l.shape) orelse return error.InvalidProperty;
+                var lanes = l.v;
+                if (l.shape == .color) lanes[3] = 255;
+                break :blk .{ .kind = kind, .shape = l.shape, .size = l.size, .lanes = lanes };
+            },
+            .scale => .{ .kind = .vec2, .lanes = .{ n.paint.sx, n.paint.sy, 0, 0 } },
+            .scale_uniform => .{ .kind = .f32, .lanes = .{ n.paint.sx, 0, 0, 0 } },
+            .paint_offset => .{ .kind = .vec2, .lanes = .{ n.paint.dx, n.paint.dy, 0, 0 } },
+            .paint_rotation => .{ .kind = .f32, .lanes = .{ n.paint.rotation, 0, 0, 0 } },
+            .paint_tint => .{ .kind = .color, .lanes = .{
+                @floatFromInt(n.paint.tint.r), @floatFromInt(n.paint.tint.g), @floatFromInt(n.paint.tint.b), @floatFromInt(n.paint.tint.a),
+            } },
+        };
+    }
+
+    /// Drives `target` of `node_id` with the motion `handle`, written after every `applyMotions`. The motion's kind must
+    /// match the target (`motionSource`). Starting it cancels a running state transition on a property target, and replaces
+    /// any motion already bound to the same target. A direct `set` of the property (or `setPaintTransform` for paint
+    /// targets), or a state selection that writes it, cancels the motion again.
+    pub fn bindMotion(t: *Tree, bank: *motion_bind.Motions, handle: motion_bind.Handle, node_id: Id, target: motion_bind.Target) Error!void {
+        const index = t.slot(node_id) orelse return error.UnknownNode;
+        const source = try t.motionSource(node_id, target);
+        const reading = bank.read(handle) orelse return error.InvalidValue;
+        if (reading.kind != source.kind) return error.InvalidValue;
+        if (t.bind_len == t.binds.len and !t.hasBind(node_id, target.channel())) return error.BindingCapacity;
+        // Reserve the tint storage now so that a write never allocates.
+        if (source.shape == .color and target == .property)
+            try t.nodes[index].owned_strings[2].ensureTotalCapacity(t.a, 7);
+        switch (target) {
+            .property => |prop| t.cancelTween(node_id, prop),
+            else => t.cancelBinds(node_id, target.channel()),
+        }
+        const bind: motion_bind.Bind = .{ .bank = bank, .handle = handle, .node = node_id, .target = target, .shape = source.shape, .size = source.size };
+        t.binds[t.bind_len] = bind;
+        t.bind_len += 1;
+        if (reading.phase != .pending) _ = t.writeBind(index, bind, reading.lanes);
+    }
+
+    /// Cancels the motion bound to `target` of `node_id`, if any (the value stays where it is).
+    pub fn cancelMotion(t: *Tree, node_id: Id, target: motion_bind.Target) bool {
+        const before = t.bind_len;
+        t.cancelBinds(node_id, target.channel());
+        return t.bind_len != before;
+    }
+
+    pub fn motionBound(t: *const Tree, node_id: Id, target: motion_bind.Target) bool {
+        return t.hasBind(node_id, target.channel());
+    }
+
+    fn hasBind(t: *const Tree, node: Id, channel: motion_bind.Target.Channel) bool {
+        for (t.binds[0..t.bind_len]) |b| if (b.node == node and std.meta.eql(b.target.channel(), channel)) return true;
+        return false;
+    }
+
+    /// Unbinds `channel` of `node` and cancels the motions that drove it (an item of a sequence only unbinds).
+    fn cancelBinds(t: *Tree, node: Id, channel: motion_bind.Target.Channel) void {
+        var keep: usize = 0;
+        for (0..t.bind_len) |i| {
+            const b = t.binds[i];
+            if (b.node == node and std.meta.eql(b.target.channel(), channel)) {
+                _ = b.bank.cancel(b.handle);
+                continue;
+            }
+            t.binds[keep] = b;
+            keep += 1;
+        }
+        t.bind_len = keep;
+    }
+
+    fn cancelPaintBinds(t: *Tree, node: Id) void {
+        var keep: usize = 0;
+        for (0..t.bind_len) |i| {
+            const b = t.binds[i];
+            if (b.node == node and b.target.isPaint()) {
+                _ = b.bank.cancel(b.handle);
+                continue;
+            }
+            t.binds[keep] = b;
+            keep += 1;
+        }
+        t.bind_len = keep;
+    }
+
+    fn dropStaleBinds(t: *Tree) void {
+        var keep: usize = 0;
+        for (0..t.bind_len) |i| {
+            const b = t.binds[i];
+            if (t.slot(b.node) == null) {
+                _ = b.bank.cancel(b.handle);
+                continue;
+            }
+            t.binds[keep] = b;
+            keep += 1;
+        }
+        t.bind_len = keep;
+    }
+
+    /// Writes the current value of every bound motion through the ordinary property path (or the paint transform), so
+    /// layout and paint invalidation work as for `node.set`. Call it after each `Motions.step`: a motion that finished in
+    /// that step is written one last time and unbound; a cancelled or stale one is just unbound. A motion that is still
+    /// in its delay writes nothing. Allocation-free. A value the property rejects (a negative size from an overshooting
+    /// ease) is skipped until the next pass.
+    pub fn applyMotions(t: *Tree) motion_bind.Applied {
+        var keep: usize = 0;
+        var written: usize = 0;
+        for (0..t.bind_len) |i| {
+            const b = t.binds[i];
+            const index = t.slot(b.node) orelse {
+                _ = b.bank.cancel(b.handle);
+                continue;
+            };
+            const reading = b.bank.read(b.handle) orelse continue;
+            if (reading.phase != .pending and t.writeBind(index, b, reading.lanes)) written += 1;
+            if (reading.phase == .settled) continue;
+            t.binds[keep] = b;
+            keep += 1;
+        }
+        t.bind_len = keep;
+        return .{ .bound = keep, .written = written };
+    }
+
+    fn writeBind(t: *Tree, index: Index, b: motion_bind.Bind, lanes: [4]f32) bool {
+        switch (b.target) {
+            .property => |prop| {
+                var buf: [7]u8 = undefined;
+                const value = transition.build(b.shape, b.size, lanes, &buf);
+                if (!schema.validValue(prop, value)) return false;
+                t.setResolvedValue(index, prop, value) catch return false;
+            },
+            else => {
+                var p = t.nodes[index].paint;
+                switch (b.target) {
+                    .scale => {
+                        p.sx = lanes[0];
+                        p.sy = lanes[1];
+                    },
+                    .scale_uniform => {
+                        p.sx = lanes[0];
+                        p.sy = lanes[0];
+                    },
+                    .paint_offset => {
+                        p.dx = lanes[0];
+                        p.dy = lanes[1];
+                    },
+                    .paint_rotation => p.rotation = lanes[0],
+                    .paint_tint => p.tint = .{
+                        .r = transition.channel(lanes[0]),
+                        .g = transition.channel(lanes[1]),
+                        .b = transition.channel(lanes[2]),
+                        .a = transition.channel(lanes[3]),
+                    },
+                    .property => unreachable,
+                }
+                validatePaint(p) catch return false;
+                t.storePaint(index, p);
+            },
+        }
+        return true;
     }
 
     pub const TransitionStep = struct {
@@ -1311,12 +1505,22 @@ pub const Tree = struct {
         t.paint_full = false;
     }
 
-    pub fn setPaintTransform(t: *Tree, node_id: Id, transform: PaintTransform) Error!void {
-        const id = t.slot(node_id) orelse return error.UnknownNode;
+    fn validatePaint(transform: PaintTransform) Error!void {
         if (transform.sx == 0 or transform.sy == 0) return error.InvalidValue;
         inline for (@typeInfo(PaintTransform).@"struct".field_names) |field| {
             if (@FieldType(PaintTransform, field) == f32 and !std.math.isFinite(@field(transform, field))) return error.InvalidValue;
         }
+    }
+
+    /// A direct write: it also cancels the motions bound to this node's paint targets.
+    pub fn setPaintTransform(t: *Tree, node_id: Id, transform: PaintTransform) Error!void {
+        const id = t.slot(node_id) orelse return error.UnknownNode;
+        try validatePaint(transform);
+        t.cancelPaintBinds(node_id);
+        t.storePaint(id, transform);
+    }
+
+    fn storePaint(t: *Tree, id: Index, transform: PaintTransform) void {
         const n = &t.nodes[id];
         if (schema.equal(n.paint, transform)) return;
         var old_geometry = n.paint;
