@@ -568,11 +568,10 @@ const Runner = struct {
         atomicWrite(r.io, dir, path, bytes) catch |e| r.diags.warn(r.cache_path, "cannot store '{s}' in the cache: {s}", .{ path, @errorName(e) });
     }
 
-    /// Packs, `assets.zig` and the generated sources, sorted by name.
-    /// A mesh names its texture images by project path. Each must be a standalone `texture` asset of the project, in the
-    /// same pack as the mesh, so that loading the mesh's pack loads its textures: a file that merely exists (ignored,
-    /// forced to another kind, inside a sprite set, in another pack) would otherwise be a dangling reference at runtime.
-    /// This runs on cached meshes too, because the project around a mesh changes without the mesh changing.
+    /// A mesh names its texture images by project path. Each must be a standalone `texture` asset of the project, in any
+    /// pack (the game loads the texture's pack before it uses the mesh). A file that merely exists (ignored, forced to
+    /// another kind, inside a sprite set) would otherwise be a dangling reference at runtime. This runs on cached meshes
+    /// too, because the project around a mesh changes without the mesh changing.
     fn checkMeshImages(r: *Runner) !void {
         for (r.list, 0..) |asset, i| {
             if (asset.kind != .mesh) continue;
@@ -589,13 +588,12 @@ const Runner = struct {
                 };
                 if (target.kind != .texture) {
                     r.diags.err(asset.path, "texture '{s}' is a {s} asset, not a texture; a mesh can only use standalone texture assets", .{ uri, @tagName(target.kind) });
-                } else if (!std.mem.eql(u8, target.pack, asset.pack)) {
-                    r.diags.err(asset.path, "texture '{s}' is in pack '{s}' but the mesh is in pack '{s}'; a mesh and its textures must share a pack so they load together (set `.pack` in one of their import settings)", .{ uri, target.pack, asset.pack });
                 }
             }
         }
     }
 
+    /// Packs, `assets.zig` and the generated sources, sorted by name.
     fn assemble(r: *Runner, pack_names: []const []const u8) ![]const OutFile {
         var files: std.ArrayList(OutFile) = .empty;
         var gens: std.ArrayList(gen.GenFile) = .empty;

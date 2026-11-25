@@ -173,6 +173,18 @@ const Baker = struct {
         var options = std.mem.zeroes(gltf.cgltf_options);
         const r = gltf.cgltf_load_buffers(&options, d, null);
         if (r != gltf.cgltf_result_success) return b.fail("cannot load the glTF buffers: {s}", .{resultText(r)});
+        // A GLB's BIN chunk sits at 28 + the JSON chunk length (a multiple of 4 only if the exporter padded as the spec
+        // says), inside the file copy; any buffer that does not start 16-aligned gets an aligned copy of its own.
+        i = 0;
+        while (i < d.buffers_count) : (i += 1) {
+            const buf = &d.buffers[i];
+            if (buf.data == null or @intFromPtr(buf.data) % 16 == 0) continue;
+            // Only bytes that are not cgltf's own can be swapped (a malloc'd data-URI buffer is aligned anyway).
+            if (buf.data_free_method != gltf.cgltf_data_free_method_none) return b.fail("glTF buffer {d} is not 16-byte aligned", .{i});
+            const src: [*]const u8 = @ptrCast(buf.data);
+            const copy = try alignedCopy(b.c.a, src[0..buf.size]);
+            buf.data = copy.ptr;
+        }
     }
 
     /// glTF requires every accessor's byte offset and stride to be a multiple of its component size, and cgltf trusts that
@@ -184,19 +196,21 @@ const Baker = struct {
         while (i < d.accessors_count) : (i += 1) {
             const a = &d.accessors[i];
             if (a.buffer_view != null) {
-                try b.alignedAt(i, "data", a.buffer_view.*.offset, a.offset, gltf.cgltf_component_size(a.component_type), a.stride);
+                try b.alignedAt(i, "data", a.buffer_view.*.buffer, a.buffer_view.*.offset, a.offset, gltf.cgltf_component_size(a.component_type), a.stride);
             }
             if (a.is_sparse != 0) {
                 const sp = &a.sparse;
-                if (sp.indices_buffer_view != null) try b.alignedAt(i, "sparse indices", sp.indices_buffer_view.*.offset, sp.indices_byte_offset, gltf.cgltf_component_size(sp.indices_component_type), 0);
-                if (sp.values_buffer_view != null) try b.alignedAt(i, "sparse values", sp.values_buffer_view.*.offset, sp.values_byte_offset, gltf.cgltf_component_size(a.component_type), 0);
+                if (sp.indices_buffer_view != null) try b.alignedAt(i, "sparse indices", sp.indices_buffer_view.*.buffer, sp.indices_buffer_view.*.offset, sp.indices_byte_offset, gltf.cgltf_component_size(sp.indices_component_type), 0);
+                if (sp.values_buffer_view != null) try b.alignedAt(i, "sparse values", sp.values_buffer_view.*.buffer, sp.values_buffer_view.*.offset, sp.values_byte_offset, gltf.cgltf_component_size(a.component_type), 0);
             }
         }
     }
 
-    fn alignedAt(b: *Baker, acc: usize, what: []const u8, view_off: usize, off: usize, comp: usize, stride: usize) kinds.Error!void {
+    fn alignedAt(b: *Baker, acc: usize, what: []const u8, buf: [*c]const gltf.cgltf_buffer, view_off: usize, off: usize, comp: usize, stride: usize) kinds.Error!void {
         const total = std.math.add(usize, view_off, off) catch return b.fail("accessor {d}: the {s} offset overflows", .{ acc, what });
-        if (comp > 1 and (total % comp != 0 or stride % comp != 0)) {
+        // The real address, not only the offset: a buffer is 16-aligned after loadBuffers, and this is the backstop.
+        const base: usize = if (buf != null and buf.*.data != null) @intFromPtr(buf.*.data) else 0;
+        if (comp > 1 and ((base +% total) % comp != 0 or stride % comp != 0)) {
             return b.fail("accessor {d}: the {s} start at byte {d} of its buffer with stride {d}, which is not a multiple of the component size ({d}); glTF requires aligned accessors", .{ acc, what, total, stride, comp });
         }
     }
@@ -595,7 +609,7 @@ const Baker = struct {
         if (classified == null or classified.?.kind != .texture) return b.fail("material '{s}': image '{s}' is not a PNG or JPEG file", .{ mname, path });
         b.c.root.access(b.c.io, path, .{}) catch return b.fail("material '{s}': image '{s}' is not in the asset root", .{ mname, path });
         try b.checkInRoot(path);
-        // The driver checks after the bake (and on cached bakes) that this path is a texture asset of this mesh's pack; the
+        // The driver checks after the bake (and on cached bakes) that this path is a standalone texture asset; the
         // dependency makes deleting or replacing the file rebake the mesh.
         try b.deps.append(b.c.a, path);
         const gop = try b.image_map.getOrPut(b.c.a, path);

@@ -126,7 +126,7 @@ The URI is the image's path **relative to the asset root** (`textures/hero.png`)
 the `texture` asset the baker made from it. The mesh does not embed texels. The baker requires the file to be a PNG or
 JPEG inside the root; a missing image, an embedded or data-URI image, a path leaving the root (or a symbolic link that
 does) and an image used through `TEXCOORD_1` or higher are bake errors. The driver also requires the path to be a
-standalone `texture` asset in the mesh's own pack, so loading the pack loads the textures ([3d.md](../3d.md#the-mesh-bake)).
+standalone `texture` asset of the project, in any pack; the game loads that pack before it uses the mesh ([3d.md](../3d.md#the-mesh-bake)).
 
 A material without a texture slot keeps normal scale and occlusion strength 1.
 

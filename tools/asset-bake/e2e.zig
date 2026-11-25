@@ -392,6 +392,19 @@ fn meshCases(c: Ctx) !void {
     // Cached, the warnings are not repeated as errors and the run settles.
     try c.remove("src/models/warns.gltf");
 
+    // GLB files whose BIN chunk starts at any address modulo 4 (28 + the JSON chunk length): they bake, with the vertex
+    // data intact, because the baker aligns every buffer itself.
+    inline for (.{ "glb_ok", "glb_odd1", "glb_odd2", "glb_odd" }) |name| {
+        const rel = "src/models/" ++ name ++ ".glb";
+        try c.write(rel, try c.read("src/mesh-cases/" ++ name ++ ".glb"));
+        const r = try c.bake("out", &.{});
+        try expect(r.code == 0, "{s} bakes", .{name});
+        const pk = try assets.Pack.parse(try alignedCopy(a, try c.read("out/main.gkpack")));
+        const m = try gk_mesh.Mesh.parse(pk.find(assets.idOfPath("models/" ++ name ++ ".glb")).?.payload);
+        try expect(m.primitive_count == 1 and m.primitive(0).vertex_count == 3 and m.primitive(0).index_count == 3, "{s}: one triangle", .{name});
+        try c.remove(rel);
+    }
+
     // One image used as sRGB base colour and as linear metallic-roughness: the flag is per slot.
     try c.write("src/models/shared_image.gltf", try c.read("src/mesh-cases/shared_image.gltf"));
     const shared = try c.bake("out", &.{});
@@ -405,7 +418,7 @@ fn meshCases(c: Ctx) !void {
     }
     try c.remove("src/models/shared_image.gltf");
 
-    // A texture that is gone, or that is not a standalone texture of the mesh's pack, is an error even when the mesh
+    // A texture that is gone, or that is not a standalone texture asset, is an error even when the mesh
     // itself is unchanged and served from the cache.
     const settled = try c.bake("out", &.{});
     try expect(settled.code == 0, "settled before the texture cases", .{});
@@ -413,7 +426,7 @@ fn meshCases(c: Ctx) !void {
     const hero_side = try c.read("src/textures/hero.png.import.zon");
     try c.write("src/textures/hero.png.import.zon", ".{ .pack = \"boot\" }\n");
     const other_pack = try c.bake("out", &.{});
-    try expect(other_pack.code == 1 and has(other_pack.err, "models/cube.gltf: error:") and has(other_pack.err, "pack 'boot'"), "a texture in another pack is an error on a cached mesh", .{});
+    try expect(other_pack.code == 0, "a texture may live in another pack than its mesh", .{});
     try c.write("src/textures/hero.png.import.zon", ".{ .kind = .raw }\n");
     const as_raw = try c.bake("out", &.{});
     try expect(as_raw.code == 1 and has(as_raw.err, "models/cube.gltf: error:") and has(as_raw.err, "not a texture"), "a texture forced to raw is an error on a cached mesh", .{});

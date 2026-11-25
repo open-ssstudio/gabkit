@@ -1,18 +1,32 @@
 const std = @import("std");
 
+/// Whether this package's GabKit dependency has mesh support (the glTF baker: fetches cgltf and meshoptimizer). The
+/// `mesh` option of this package, default on only when it is the root package. A project that bakes glTF files passes
+/// `.mesh = true` to both `gabkit_ui` and `gabkit` and gets one instance of each module; one that only needs the baker
+/// can instead pass `.baker` to `addAssets` (docs/3d.md "Libraries").
+fn meshOn(b: *std.Build) bool {
+    // Read from the arguments this package was given (not `b.option`, which may be declared once), so this also works
+    // from `addUiBake`, which runs in the consumer's build after this package's own build function.
+    const o = b.user_input_options.get("mesh") orelse return b.isRoot();
+    return switch (o) {
+        .flag => true,
+        .scalar => |v| std.mem.eql(u8, v, "true"),
+        else => false,
+    };
+}
+
 /// Every GabKit dependency of this package must use the same options, or the build holds two copies of its modules.
-/// The test-assets fixture project holds glTF meshes, so a root build needs the baker with mesh support (it fetches
-/// cgltf and meshoptimizer); a package that depends on the UI does not, and never fetches them.
+/// The option is left out when false: a different option set would be a second instance of the dependency next to the
+/// one a consuming build already holds.
 fn gabkitDep(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Dependency {
-    // The option is left out when false: a different option set would be a second instance of the dependency next to the
-    // one a consuming build already holds.
-    if (b.isRoot()) return b.dependency("gabkit", .{ .target = target, .optimize = optimize, .mesh = true });
+    if (meshOn(b)) return b.dependency("gabkit", .{ .target = target, .optimize = optimize, .mesh = true });
     return b.dependency("gabkit", .{ .target = target, .optimize = optimize });
 }
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    _ = b.option(bool, "mesh", "Build GabKit's glTF mesh baker (fetches cgltf and meshoptimizer; default: on for the root package)");
     const gabkit = gabkitDep(b, target, optimize);
     const ui = b.addModule("gk_ui", .{
         .root_source_file = b.path("src/root.zig"),

@@ -1,0 +1,8 @@
+.{
+    .name = .mesh_consumer,
+    .version = "0.0.0",
+    .fingerprint = 0xeb38f125afbd98a0,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{ .gabkit = .{ .path = "../.." }, .gabkit_ui = .{ .path = "../../ui" } },
+    .paths = .{ "build.zig", "build.zig.zon", "main.zig", "assets" },
+}

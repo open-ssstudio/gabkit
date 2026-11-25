@@ -219,6 +219,13 @@ pub fn build(b: *std.Build) void {
         // that depends on GabKit unless it passes `.mesh = true` (docs/3d.md "Libraries").
         const mesh_enabled = b.option(bool, "mesh", "Build the glTF mesh baker (fetches cgltf and meshoptimizer; default: on when GabKit is the root package)") orelse b.isRoot();
         addAssetBake(b, host_gabkit, stb, astcenc, host_anim, text_api, test_all, mesh_enabled);
+
+        // A game that uses GabKit UI and bakes meshes passes `.mesh = true` to both packages; this builds one and fails if
+        // the build ends up with two GabKit instances. Not part of `test`: it compiles the baker in its own cache.
+        const mesh_consumer = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "test", "--summary", "all" });
+        mesh_consumer.setCwd(b.path("tests/mesh-consumer"));
+        mesh_consumer.has_side_effects = true;
+        b.step("test-mesh-consumer", "Build a consumer of gabkit and gabkit_ui that bakes a glTF (one GabKit instance)").dependOn(&mesh_consumer.step);
         if (b.isRoot()) {
             const loc_run = b.addRunFile(loc_baker);
             loc_run.addPassthruArgs();
