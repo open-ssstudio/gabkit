@@ -571,3 +571,48 @@ test "bad layers and bad containers are errors" {
     defer a.free(wrong);
     try std.testing.expectError(error.BadAnimation, anim3d.Rig.load(a, wrong));
 }
+
+test "a truncated ozz archive inside a valid container fails to load" {
+    const bytes = try bakeRig(&chain3, &all_clips, &identity_skin);
+    defer a.free(bytes);
+    const g = try gkan.Gkan.parse(bytes);
+    const sk = g.skeleton(0);
+    const an = g.animation(0);
+    // The container is rebuilt around the cut archive, so its length and hash are consistent; only ozz can notice.
+    const cuts = [_]usize{ 1, 8, 16, 40 };
+    for (cuts) |cut| {
+        const short_sk = sk.payload[0 .. sk.payload.len - cut];
+        const bad_skeleton = try gkan.build(a, .{ .skeletons = &.{.{
+            .skin = 0,
+            .skin_hash = sk.skin_hash,
+            .joint_count = sk.joint_count,
+            .skin_to_joint = &identity_skin,
+            .payload = short_sk,
+        }} });
+        defer a.free(bad_skeleton);
+        try std.testing.expectError(error.BadSkeleton, anim3d.Rig.load(a, bad_skeleton));
+
+        const short_an = an.payload[0 .. an.payload.len - cut];
+        const bad_animation = try gkan.build(a, .{ .skeletons = &.{.{
+            .skin = 0,
+            .skin_hash = sk.skin_hash,
+            .joint_count = sk.joint_count,
+            .skin_to_joint = &identity_skin,
+            .payload = sk.payload,
+            .animations = &.{.{ .name = "cut", .duration = an.duration, .payload = short_an }},
+        }} });
+        defer a.free(bad_animation);
+        try std.testing.expectError(error.BadAnimation, anim3d.Rig.load(a, bad_animation));
+    }
+    // A clip whose container duration disagrees with its archive is refused.
+    const wrong_duration = try gkan.build(a, .{ .skeletons = &.{.{
+        .skin = 0,
+        .skin_hash = sk.skin_hash,
+        .joint_count = sk.joint_count,
+        .skin_to_joint = &identity_skin,
+        .payload = sk.payload,
+        .animations = &.{.{ .name = "d", .duration = an.duration + 1, .payload = an.payload }},
+    }} });
+    defer a.free(wrong_duration);
+    try std.testing.expectError(error.BadAnimation, anim3d.Rig.load(a, wrong_duration));
+}

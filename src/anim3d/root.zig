@@ -94,7 +94,11 @@ pub const Rig = struct {
         while (i < g.skeleton_count) : (i += 1) {
             const s = g.skeleton(i);
             var handle: ?*c.gk_ozz_skeleton = null;
-            if (c.gk_ozz_skeleton_load(s.payload.ptr, s.payload.len, &handle) != c.GK_OZZ_OK) return error.BadSkeleton;
+            switch (c.gk_ozz_skeleton_load(s.payload.ptr, s.payload.len, &handle)) {
+                c.GK_OZZ_OK => {},
+                c.GK_OZZ_ERR_OOM => return error.OutOfMemory,
+                else => return error.BadSkeleton,
+            }
             errdefer c.gk_ozz_skeleton_free(handle);
             if (c.gk_ozz_skeleton_joint_count(handle) != s.joint_count) return error.BadSkeleton;
             const map = try a.alloc(u16, s.skin_joint_count);
@@ -114,10 +118,16 @@ pub const Rig = struct {
         while (i < g.animation_count) : (i += 1) {
             const an = g.animation(i);
             var handle: ?*c.gk_ozz_animation = null;
-            if (c.gk_ozz_animation_load(an.payload.ptr, an.payload.len, &handle) != c.GK_OZZ_OK) return error.BadAnimation;
+            switch (c.gk_ozz_animation_load(an.payload.ptr, an.payload.len, &handle)) {
+                c.GK_OZZ_OK => {},
+                c.GK_OZZ_ERR_OOM => return error.OutOfMemory,
+                else => return error.BadAnimation,
+            }
             errdefer c.gk_ozz_animation_free(handle);
             const sk = skeletons[an.skeleton];
             if (c.gk_ozz_animation_track_count(handle) != sk.joint_count) return error.BadAnimation;
+            // The baker hands ozz and the container the same f32, so the two durations are bit-equal.
+            if (c.gk_ozz_animation_duration(handle) != an.duration) return error.BadAnimation;
             clips[i] = .{
                 .name = rebase(names, g, an.name),
                 .skeleton = an.skeleton,

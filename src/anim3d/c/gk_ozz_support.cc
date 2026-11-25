@@ -97,13 +97,22 @@ Level SetLevel(Level _level) {
 
 Level GetLevel() { return g_level; }
 
-// The base class takes ownership of the string stream the derived constructors hand it.
-LogV::LogV() : Logger(*ozz::New<std::ostringstream>(), kVerbose) {}
-Log::Log() : Logger(*ozz::New<std::ostringstream>(), kStandard) {}
-Out::Out() : Logger(*ozz::New<std::ostringstream>(), kStandard) {}
-Err::Err() : Logger(*ozz::New<std::ostringstream>(), kStandard) {}
+namespace {
+// The base class takes ownership of the string stream the derived constructors hand it. When the allocator has none to give
+// (out of memory), the logger writes to a shared stream that has no buffer: it discards everything and is never freed.
+std::ostream& NewLogStream() {
+  if (std::ostringstream* s = ozz::New<std::ostringstream>()) return *s;
+  static std::ostream discard(nullptr);
+  return discard;
+}
+}  // namespace
 
-Logger::Logger(std::ostream& _stream, Level) : stream_(_stream), local_stream_(true) {}
+LogV::LogV() : Logger(NewLogStream(), kVerbose) {}
+Log::Log() : Logger(NewLogStream(), kStandard) {}
+Out::Out() : Logger(NewLogStream(), kStandard) {}
+Err::Err() : Logger(NewLogStream(), kStandard) {}
+
+Logger::Logger(std::ostream& _stream, Level) : stream_(_stream), local_stream_(_stream.rdbuf() != nullptr) {}
 Logger::~Logger() {
   if (local_stream_) {
     ozz::Delete(static_cast<std::ostringstream*>(&stream_));

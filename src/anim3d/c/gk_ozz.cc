@@ -51,19 +51,66 @@ struct gk_ozz_instance {
 
 namespace {
 
-// Reads one archive of type T from `bytes` into `object` (a default-constructed T).
+// A read-only ozz stream over the caller's bytes: no copy and no allocation. ozz's `IArchive` ignores short reads, and under
+// NDEBUG a primitive `>>` then leaves its destination uninitialised, so a truncated archive would feed garbage counts and
+// offsets to `Load`. This stream zero-fills whatever a read cannot supply (so `Load` sees deterministic zeros, never
+// uninitialised memory) and records that it happened; `LoadArchive` fails on the flag.
+class BytesStream final : public ozz::io::Stream {
+ public:
+  BytesStream(const uint8_t* bytes, size_t len) : bytes_(bytes), len_(len) {}
+  bool opened() const override { return true; }
+  size_t Read(void* buffer, size_t size) override {
+    const size_t avail = pos_ < len_ ? len_ - pos_ : 0;
+    const size_t n = size < avail ? size : avail;
+    if (n) std::memcpy(buffer, bytes_ + pos_, n);
+    if (n < size) {
+      std::memset(static_cast<uint8_t*>(buffer) + n, 0, size - n);
+      short_read_ = true;
+    }
+    pos_ += n;
+    return n;
+  }
+  size_t Write(const void*, size_t) override { return 0; }
+  int Seek(int offset, Origin origin) override {
+    const long long base = origin == kCurrent ? static_cast<long long>(pos_) : origin == kEnd ? static_cast<long long>(len_) : 0;
+    const long long target = base + offset;
+    if (target < 0 || target > static_cast<long long>(len_)) return -1;
+    pos_ = static_cast<size_t>(target);
+    return 0;
+  }
+  int Tell() const override { return static_cast<int>(pos_); }
+  size_t Size() const override { return len_; }
+  bool short_read() const { return short_read_; }
+
+ private:
+  const uint8_t* bytes_;
+  size_t len_;
+  size_t pos_ = 0;
+  bool short_read_ = false;
+};
+
+// Reads one archive of type T from `bytes` into `object` (a default-constructed T). Fails when the data run out before the
+// archive ends (`short_read`) or the archive ends before the data do. What it cannot check: key tables and offsets that are
+// in bounds but wrong; those are covered by the container's content hash (GKAN), not here.
 template <typename T>
 int LoadArchive(const uint8_t* bytes, size_t len, T* object) {
   if (!bytes || len == 0 || len > 0x7fffffffu) return GK_OZZ_ERR_ARG;
-  ozz::io::MemoryStream stream;
-  if (stream.Write(bytes, len) != len) return GK_OZZ_ERR_OOM;
-  stream.Seek(0, ozz::io::Stream::kSet);
+  BytesStream stream(bytes, len);
   ozz::io::IArchive archive(&stream);
-  if (!archive.TestTag<T>()) return GK_OZZ_ERR_ARCHIVE;
+  if (!archive.TestTag<T>() || stream.short_read()) return GK_OZZ_ERR_ARCHIVE;
   archive >> *object;
-  // An archive that was not read to its end is not the one the baker wrote.
-  if (static_cast<size_t>(stream.Tell()) != len) return GK_OZZ_ERR_ARCHIVE;
+  if (stream.short_read() || static_cast<size_t>(stream.Tell()) != len) return GK_OZZ_ERR_ARCHIVE;
   return GK_OZZ_OK;
+}
+
+// A skeleton's joints are in depth-first order: each parent is -1 or an earlier joint. LocalToModelJob relies on it.
+bool ParentsValid(const Skeleton& skeleton) {
+  const auto parents = skeleton.joint_parents();
+  for (int i = 0; i < skeleton.num_joints(); ++i) {
+    const int p = parents[i];
+    if (p != -1 && (p < 0 || p >= i)) return false;
+  }
+  return true;
 }
 
 size_t AlignUp(size_t n) { return (n + 15) & ~static_cast<size_t>(15); }
@@ -78,7 +125,7 @@ int gk_ozz_skeleton_load(const uint8_t* bytes, size_t len, gk_ozz_skeleton** out
   gk_ozz_skeleton* s = ozz::New<gk_ozz_skeleton>();
   if (!s) return GK_OZZ_ERR_OOM;
   int r = LoadArchive(bytes, len, &s->skeleton);
-  if (r == GK_OZZ_OK && s->skeleton.num_joints() == 0) r = GK_OZZ_ERR_ARCHIVE;
+  if (r == GK_OZZ_OK && (s->skeleton.num_joints() == 0 || !ParentsValid(s->skeleton))) r = GK_OZZ_ERR_ARCHIVE;
   if (r != GK_OZZ_OK) {
     ozz::Delete(s);
     return r;
