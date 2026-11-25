@@ -1,0 +1,11 @@
+.{
+    .kind = .component,
+    .name = "TModal",
+    .root = .{
+        .name = "TModal",
+        .size = .{ .w = 120, .h = 80 },
+        .children = .{
+            .{ .name = "Src", .instance = "Info", .overrides = .{ .x = 10, .y = 10 } },
+        },
+    },
+}

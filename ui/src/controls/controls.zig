@@ -244,6 +244,9 @@ pub const tooltips = gtip;
 pub const Error = ui.tree.Error || ui.layout.Error || error{
     /// `bind`: a scroll view needs its `Clip` and `Inner` nodes, a tab group at least `Tab1`.
     MissingParts,
+    /// A tooltip call from inside a tooltip callback (`Hooks.fill` or `Hooks.links`): `closeTooltips`, `openTooltip`,
+    /// `tooltipDrill`, `pinTooltip`, `setTooltipCards`. A `fill` writes only its own card's subtree.
+    InvalidState,
     /// `setRows`: the list has no viewport yet (it is hidden and not sized in pixels); pass `RowsOptions.viewport`.
     NotLaidOut,
 };
@@ -900,7 +903,8 @@ pub const Controls = struct {
     }
 
     /// Nearest control of a pressable kind at or above the handler node.
-    fn findPress(c: *const Controls, handler: Id) ?u32 {
+    /// Internal: shared with `tooltips.zig`, not part of the API.
+    pub fn findPress(c: *const Controls, handler: Id) ?u32 {
         return c.findUp(handler, false);
     }
 
@@ -1001,11 +1005,19 @@ pub const Controls = struct {
         // A press ends a keyboard session on the menu bar (one that is inside an open menu does not).
         if (!menus.isOpen(c)) c.menus.bar_focus = null;
         try widgets.tipPress(c);
-        try c.gt.press(c, id, x, y, handler);
-        if (!widgets.insideScope(c, handler)) {
+        // The tooltips see the press only when the controls would: behind a modal popup it opens no card.
+        const scoped = widgets.insideScope(c, handler);
+        c.gt.press(c, id, x, y, if (scoped) handler else null);
+        if (!scoped) {
             // A press outside a modal popup closes it and does not also click what is underneath.
             c.menus.bar_focus = null;
             try widgets.dismissModal(c);
+            try c.refreshAll();
+            try c.finish();
+            return;
+        }
+        if (handler != null and widgets.modalNode(c) != null and c.gt.inShownCard(c, handler.?)) {
+            // A press on a tooltip card under a modal popup belongs to the card: it neither clicks nor dismisses.
             try c.refreshAll();
             try c.finish();
             return;
@@ -1149,7 +1161,7 @@ pub const Controls = struct {
     }
 
     pub fn pointerUp(c: *Controls, id: u32, x: f32, y: f32) Error!void {
-        try c.gt.release(c, id, x, y, false);
+        c.gt.release(c, id, x, y, false);
         if (try menus.release(c, x, y)) {
             try c.refreshAll();
             try c.finish();
@@ -1200,7 +1212,7 @@ pub const Controls = struct {
 
     /// The pointer was taken away (window focus lost, gesture stolen): no click, no fling.
     pub fn pointerCancel(c: *Controls, id: u32) Error!void {
-        try c.gt.release(c, id, 0, 0, true);
+        c.gt.release(c, id, 0, 0, true);
         const field = c.pressedField(id);
         defer if (field) |f| props.endScrub(c, f) catch {};
         menus.cancel(c);
@@ -1263,7 +1275,7 @@ pub const Controls = struct {
         c.setHover(at);
         try props.hoverSync(c, at.ctl);
         try widgets.tipHover(c, at.ctl, x, y);
-        try c.gt.hover(c, x, y, at.handler);
+        c.gt.hover(c, x, y, if (widgets.insideScope(c, at.handler)) at.handler else null);
         try c.refreshAll();
         try c.finish();
     }
@@ -1272,7 +1284,7 @@ pub const Controls = struct {
     pub fn hoverLeave(c: *Controls) Error!void {
         c.setHover(.{ .ctl = null, .handler = null });
         try widgets.tipHover(c, null, 0, 0);
-        try c.gt.leave(c);
+        c.gt.leave(c);
         try c.refreshAll();
         try c.finish();
     }
@@ -1290,8 +1302,9 @@ pub const Controls = struct {
             c.setHover(.{ .ctl = null, .handler = null });
             try widgets.hideTip(c);
         }
-        try c.gt.deviceChanged(c);
+        c.gt.deviceChanged(c);
         try c.refreshAll();
+        if (c.gt.takeDeferred()) |e| return e;
     }
 
     /// The modifier keys held with the pointer, for Ctrl and Shift clicks in a multi-select list and Shift scrubbing
@@ -2251,6 +2264,7 @@ pub const Controls = struct {
     }
 
     pub fn closeTooltips(c: *Controls) Error!void {
+        if (c.gt.reentrant()) return error.InvalidState;
         try c.gt.closeAll(c);
     }
 
@@ -2500,7 +2514,7 @@ pub const Controls = struct {
         try widgets.tipStep(c, dt);
         try menus.step(c, dt);
         try btn.step(c, dt);
-        try c.gt.step(c, dt);
+        c.gt.step(c, dt);
         try c.finish();
     }
 
@@ -2622,6 +2636,12 @@ pub const Controls = struct {
     /// its rows to the window, and a slider moves its thumb.
     /// Internal: shared with `widgets.zig`, not part of the API.
     pub fn finish(c: *Controls) Error!void {
+        try c.finishLayout();
+        // An error of the global tooltip (a failing `fill`) comes out here: the input call has done all its work.
+        if (c.gt.takeDeferred()) |e| return e;
+    }
+
+    fn finishLayout(c: *Controls) Error!void {
         const rt = &c.screen.runtime;
         _ = try ui.layout.ensure(rt, c.screen.view);
         for (c.list.items, 0..) |*ctl, i| {

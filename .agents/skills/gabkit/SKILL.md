@@ -163,7 +163,7 @@ vendor or fork GabKit code into a game.
 - Tooltips: `controls.setTooltipCards(&card_nodes, .{ .fill, .links }, .{})` (hidden last root children) and
   `setTooltipSource(node, .{ .subject = .{ .kind, .id }, .strategy })`; GabKit owns the triggers (mouse dwell and travel,
   focus, touch tap and swap, long-press on a button without a click), the relation resolver (dedup, no self or ancestor
-  links, depth limits), nested cards and placement. `fill` writes a subject into a card and names its link rows. After a
+  links, depth limits), nested cards and placement. `fill` writes a subject into a card and names its link rows (only its own card's subtree; a tooltip call from `fill` or `links` returns `error.InvalidState`). `SourceInfo.long_press` overrides the derived long-press. A recycled row sets its source in the row binder. After a
   hot reload call both again. The older `setTooltip` text tip still works. Recipe: `host/tools/tooltip-demo.zig`;
   docs/ui-stack.md "Global tooltip (U12)".
 

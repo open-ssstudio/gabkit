@@ -5,7 +5,7 @@
 //!   zig build tooltip-demo                              a window: hover or tap the chips and Use; Escape closes
 //!   zig build tooltip-demo -- --shot FILE.png           a frame offscreen, in the middle of the drilled chain
 //!   zig build tooltip-demo -- --video FILE.mp4 --seconds S   the scripted timeline at a fixed 60 fps, piped to ffmpeg
-//!   zig build tooltip-demo -- --check                   headless run of the timeline with asserts and a zero-allocation check
+//!   zig build tooltip-demo -- --check                   headless run of the timeline with asserts and a check that the controls allocate nothing
 //!
 //! The game owns the subjects (kind 1 = item, ids below), the card components and what a card shows: `fillCard` writes a
 //! subject into a card and names its link rows, `linksOf` lists a subject's relations. GabKit does the rest: dwell,
@@ -76,14 +76,14 @@ const empty_c: [2]f32 = .{ 240, 560 };
 const gap_c: [2]f32 = .{ 100, 157 }; // between the Sword chip and its card
 const sword_row1: [2]f32 = .{ 114, 212 }; // Sword card, row 1 (Iron Ore)
 const iron_row1: [2]f32 = .{ 330, 250 }; // Iron Ore card, row 1 (Mine)
-const iron_body: [2]f32 = .{ 330, 303 }; // Iron Ore card, below its rows
+const iron_body: [2]f32 = .{ 330, 210 }; // Iron Ore card, above its rows (clear of the third card and the way to it)
 const shield_row2: [2]f32 = .{ 366, 246 }; // Shield card (pushed in from the right edge), row 2 (Leather)
 
 const script = [_]Step{
     .{ .at = 0.4, .action = .{ .hover = sword_c }, .note = "mouse: hover Sword, wait for the dwell" },
     .{ .at = 1.4, .action = .{ .hover = gap_c }, .note = "mouse: travel to the card over the gap" },
     .{ .at = 1.7, .action = .{ .hover = sword_row1 }, .note = "mouse: hover a link row, it drills" },
-    .{ .at = 2.5, .action = .{ .hover = iron_row1 }, .note = "mouse: drill again, the card flips left" },
+    .{ .at = 2.5, .action = .{ .hover = iron_row1 }, .note = "mouse: drill again, the card goes below, clear of both" },
     .{ .at = 3.4, .action = .{ .hover = iron_body }, .note = "mouse: back on the second card" },
     .{ .at = 4.0, .action = .leave, .note = "mouse: leave, the grace period closes it" },
     .{ .at = 4.0, .action = .{ .hover = empty_c } },
@@ -303,6 +303,10 @@ const Demo = struct {
         return (try d.screen.read(d.cards[depth])).rect;
     }
 
+    fn rowRect(d: *Demo, depth: usize, path: []const u8) !ui.draw.Rect {
+        return (try d.screen.read(d.screen.runtime.findFrom(d.cards[depth], path).?)).rect;
+    }
+
     fn cardTitle(d: *Demo, depth: usize) []const u8 {
         const title = d.screen.runtime.findFrom(d.cards[depth], "Title").?;
         return d.screen.runtime.readNode(title).?.p.text.?.str.literal;
@@ -446,6 +450,10 @@ fn runVideo(init: std.process.Init, path: []const u8, seconds: f32) !void {
 
 // ── --check ──────────────────────────────────────────────────────────────────────────────────
 
+fn overlaps(a: ui.draw.Rect, b: ui.draw.Rect) bool {
+    return a.x < b.x + b.w and b.x < a.x + a.w and a.y < b.y + b.h and b.y < a.y + a.h;
+}
+
 const Check = struct {
     demo: *Demo,
     passed: usize = 0,
@@ -484,7 +492,7 @@ const Check = struct {
 
     fn run(c: *Check) !void {
         const d = c.demo;
-        // Mouse: dwell, travel to the card, drill twice (the second flips left), grace on the way back.
+        // Mouse: dwell, travel to the card, drill twice (the third goes below the second), grace on the way back.
         try c.depth(0.8, 0);
         try c.depth(1.3, 1);
         c.title(1.3, 0, "Sword");
@@ -498,9 +506,13 @@ const Check = struct {
         try c.depth(3.1, 3);
         c.title(3.1, 2, "Mine");
         r = try c.inside(3.1, 2);
-        c.expect(r.x == 4, "Mine card mirrored to the left: x {d}", .{r.x});
-        const row = try d.cardRect(1); // the Iron Ore card, the Mine card's parent
-        c.expect(r.x + r.w <= row.x + 10 or r.x >= row.x + row.w, "the Mine card does not cover its source row", .{});
+        // The third card is clear of both earlier cards and of the row it hangs from (Iron Ore's row 1).
+        const row = try d.rowRect(1, "Row1");
+        for (0..2) |k| {
+            const above = try d.cardRect(k);
+            c.expect(!overlaps(r, above), "the Mine card {d},{d} covers card {d} at {d},{d}", .{ r.x, r.y, k, above.x, above.y });
+        }
+        c.expect(!overlaps(r, row), "the Mine card covers its source row at {d},{d}", .{ row.x, row.y });
         try c.depth(3.9, 2); // back on the second card: the third goes after the grace period
         try c.depth(4.5, 0);
         // Mouse: another chip swaps in place.
@@ -553,17 +565,22 @@ const Check = struct {
 };
 
 fn runCheck(init: std.process.Init) !void {
-    // The controls get their own counting allocator: input, step, poll and the card fills must not allocate once set up.
+    // The controls get a counting allocator: input, step, poll and the tooltip card fills must not allocate in the
+    // controls once set up. The screen, text engine and paint collection (glyph atlas, shaping caches, paint lists) use a
+    // second counter that is only reported: they are not part of the tooltip claim.
     var counter = std.testing.FailingAllocator.init(init.gpa, .{});
-    const demo = try Demo.create(init.gpa, counter.allocator(), init.io);
+    var shared = std.testing.FailingAllocator.init(init.gpa, .{});
+    const demo = try Demo.create(shared.allocator(), counter.allocator(), init.io);
     defer demo.destroy();
     const calls = counter.alloc_index;
     const resizes = counter.resize_index;
+    const shared_calls = shared.alloc_index;
     var check: Check = .{ .demo = demo };
     try check.run();
     const alloc_calls = counter.alloc_index - calls;
+    const shared_allocs = shared.alloc_index - shared_calls;
     check.expect(alloc_calls == 0 and counter.resize_index == resizes, "the controls made {d} allocations", .{alloc_calls});
-    std.debug.print("tooltip-demo check: {d} checks passed, {d} failed, controls allocation {d} calls\n", .{ check.passed, check.failed, alloc_calls });
+    std.debug.print("tooltip-demo check: {d} checks passed, {d} failed, controls allocation {d} calls (screen, text and paint, not asserted: {d})\n", .{ check.passed, check.failed, alloc_calls, shared_allocs });
     if (check.failed != 0) return error.CheckFailed;
 }
 

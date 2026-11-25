@@ -446,10 +446,11 @@ test "locks: a pinned card stays, a held card stays while pressed, unpinning sta
     sim.s.leave();
     try t.expectEqual(@as(usize, 0), sim.step(2).len);
     try t.expect(sim.s.cards[0].held);
-    // A click (no travel) on the card pins it.
+    // A mouse click does not pin (the card follows the hover); `pin` does.
     _ = sim.s.pressUp(1, mid[0], mid[1], false);
     try t.expect(!sim.s.cards[0].held);
-    try t.expect(sim.s.cards[0].pinned);
+    try t.expect(!sim.s.cards[0].pinned);
+    sim.s.pin(0, true);
     try t.expectEqual(@as(usize, 0), sim.step(5).len);
     // Escape (back) closes it, pinned or not.
     sim.s.back();
@@ -715,4 +716,203 @@ test "the session is plain data: no allocator, bounded size" {
         sim.tap(380, 700, null);
     }
     try t.expectEqual(@as(usize, 0), sim.s.dropped);
+}
+
+// ── review fixes ─────────────────────────────────────────────────────────────────────────────
+
+test "placement: a nested card keeps clear of every ancestor card, not just its parent" {
+    const b: Rect = .{ .x = 4, .y = 4, .w = 232, .h = 592 };
+    const c0: Rect = .{ .x = 4, .y = 236, .w = 100, .h = 70 };
+    const c1: Rect = .{ .x = 110, .y = 260, .w = 100, .h = 70 };
+    const row: Rect = .{ .x = 115, .y = 284, .w = 90, .h = 16 };
+    var avoid = [_]Rect{ c0, c1 };
+    var in: ts.PlaceIn = .{ .anchor = c1, .w = 100, .h = 70, .bounds = b, .strategy = .right, .@"align" = .start, .align_to = row, .keep_clear = row, .avoid = &avoid, .parent_side = .right };
+    // Cascade right does not fit, left covers the first card, left of the union does not fit: below the parent.
+    const p = ts.place(in);
+    try t.expectEqual(ts.Side.below, p.side);
+    try t.expect(p.fits);
+    try t.expect(p.rect.inside(b));
+    try t.expect(!p.rect.intersects(c0) and !p.rect.intersects(c1) and !p.rect.intersects(row));
+    try t.expectEqual(@as(f32, 115), p.rect.x); // starts at the row's left
+    try t.expectEqual(@as(f32, 336), p.rect.y);
+    // Room to the right of the parent: the cascade continues there.
+    in.bounds = .{ .x = 4, .y = 4, .w = 592, .h = 592 };
+    const q = ts.place(in);
+    try t.expectEqual(ts.Side.right, q.side);
+    try t.expectEqual(@as(u8, 0), q.tier);
+    try t.expectEqual(@as(f32, 216), q.rect.x);
+    // A parent that went left continues left, when there is room.
+    var left = in;
+    left.parent_side = .left;
+    left.anchor = .{ .x = 300, .y = 260, .w = 100, .h = 70 };
+    left.align_to = .{ .x = 305, .y = 284, .w = 90, .h = 16 };
+    left.keep_clear = left.align_to;
+    var avoid2 = [_]Rect{ .{ .x = 410, .y = 260, .w = 100, .h = 70 }, left.anchor };
+    left.avoid = &avoid2;
+    const l = ts.place(left);
+    try t.expectEqual(ts.Side.left, l.side);
+    try t.expectEqual(@as(f32, 194), l.rect.x);
+    // The other horizontal side of the parent before the union: the left side is free when the cascade is blocked.
+    var blocked = in;
+    blocked.bounds = .{ .x = 4, .y = 4, .w = 232, .h = 592 };
+    blocked.anchor = .{ .x = 130, .y = 260, .w = 100, .h = 70 };
+    blocked.align_to = .{ .x = 135, .y = 284, .w = 90, .h = 16 };
+    blocked.keep_clear = blocked.align_to;
+    var avoid3 = [_]Rect{blocked.anchor};
+    blocked.avoid = &avoid3;
+    const o = ts.place(blocked);
+    try t.expectEqual(ts.Side.left, o.side);
+    try t.expectEqual(@as(u8, 1), o.tier);
+}
+
+test "placement: with every candidate covering something, the least cover wins and the row stays free" {
+    const b: Rect = .{ .x = 0, .y = 0, .w = 300, .h = 200 };
+    const parent: Rect = .{ .x = 100, .y = 60, .w = 100, .h = 80 };
+    const row: Rect = .{ .x = 105, .y = 80, .w = 90, .h = 16 };
+    // Ancestors fill both sides and the top and bottom strips are too small for a 90 high card.
+    var avoid = [_]Rect{ .{ .x = 0, .y = 0, .w = 94, .h = 200 }, .{ .x = 206, .y = 0, .w = 94, .h = 200 }, parent };
+    const p = ts.place(.{ .anchor = parent, .w = 100, .h = 90, .bounds = b, .strategy = .right, .@"align" = .start, .align_to = row, .keep_clear = row, .avoid = &avoid });
+    try t.expect(!p.rect.intersects(row));
+    try t.expect(p.rect.inside(b));
+    // Nothing fits in the bounds at all: clamped, `fits` false, still inside.
+    const tiny = ts.place(.{ .anchor = parent, .w = 100, .h = 90, .bounds = .{ .x = 0, .y = 0, .w = 90, .h = 80 }, .strategy = .right, .@"align" = .start, .align_to = row, .keep_clear = row, .avoid = &avoid });
+    try t.expect(!tiny.fits);
+}
+
+test "placement: non-finite sizes and anchors count as 0, the card must be inside on both axes, an anchor off the bounds does not break it" {
+    const b: Rect = .{ .x = 0, .y = 0, .w = 400, .h = 800 };
+    const nan = std.math.nan(f32);
+    const inf = std.math.inf(f32);
+    const a = ts.place(.{ .anchor = .{ .x = 100, .y = 100, .w = 40, .h = 40 }, .w = nan, .h = 50, .bounds = b });
+    try t.expect(a.rect.inside(b));
+    const c = ts.place(.{ .anchor = .{ .x = 100, .y = 100, .w = 40, .h = 40 }, .w = 50, .h = inf, .bounds = b, .strategy = .left });
+    try t.expect(c.rect.inside(b));
+    const d = ts.place(.{ .anchor = .{ .x = nan, .y = inf, .w = nan, .h = 10 }, .w = 50, .h = 50, .bounds = b, .strategy = .pointer });
+    try t.expect(d.rect.inside(b));
+    const nested = ts.place(.{ .anchor = .{ .x = 50, .y = 50, .w = 100, .h = 70 }, .w = nan, .h = nan, .bounds = b, .strategy = .right, .@"align" = .start, .keep_clear = .{ .x = 55, .y = 70, .w = nan, .h = 16 } });
+    try t.expect(nested.rect.inside(b));
+    // An anchor far outside the bounds: no assert, the card ends up inside.
+    for ([_]ts.Strategy{ .above, .below, .left, .right, .pointer }) |strategy| {
+        const out = ts.place(.{ .anchor = .{ .x = -5000, .y = 9000, .w = 40, .h = 40 }, .w = 100, .h = 80, .bounds = b, .strategy = strategy });
+        try t.expect(out.rect.inside(b));
+        const far = ts.place(.{ .anchor = .{ .x = 9000, .y = -9000, .w = 40, .h = 40 }, .w = 100, .h = 80, .bounds = b, .strategy = strategy });
+        try t.expect(far.rect.inside(b));
+    }
+    // A card wider than the bounds fits on no side (the cross axis counts too): it is clamped and says so.
+    const wide = ts.place(.{ .anchor = .{ .x = 100, .y = 300, .w = 40, .h = 40 }, .w = 500, .h = 50, .bounds = b });
+    try t.expect(!wide.fits);
+}
+
+test "dropSource: a waiting dwell, an armed long-press and a block for a gone source end" {
+    var sim: Sim = .{};
+    sim.init();
+    _ = sim.hover(110, 310, A);
+    sim.s.dropSource(A.ref);
+    try t.expectEqual(@as(usize, 0), sim.step(2).len); // no card opens on the dead source
+    try t.expect(!sim.s.isOpen());
+    sim.s.pressDown(.touch, 1, 130, 515, act);
+    sim.s.dropSource(act.ref);
+    try t.expectEqual(@as(usize, 0), sim.step(2).len); // and no long-press fires
+    try t.expect(sim.long_press == null);
+    _ = sim.s.pressUp(1, 130, 515, false);
+    sim.s.pressDown(.mouse, 1, 110, 310, A);
+    _ = sim.s.pressUp(1, 110, 310, false);
+    try t.expect(sim.s.blocked != null);
+    sim.s.dropSource(A.ref);
+    try t.expect(sim.s.blocked == null);
+    // Another source's wait is untouched.
+    _ = sim.hover(210, 310, B);
+    sim.s.dropSource(A.ref);
+    try expectOpen(sim.step(0.6), 0, false);
+}
+
+test "retarget: the open card swaps to the source's new subject in place; a dwell follows it" {
+    var sim: Sim = .{};
+    sim.init();
+    _ = sim.hover(110, 310, A);
+    _ = sim.step(0.6);
+    var changed = A;
+    changed.subject = item(2);
+    sim.s.retarget(changed);
+    try expectOpen(sim.pump(), 0, true);
+    try t.expect(sim.s.cards[0].subject.eql(item(2)));
+    // The same subject, or another source, changes nothing.
+    sim.s.retarget(changed);
+    try t.expectEqual(@as(usize, 0), sim.pump().len);
+    var other = B;
+    other.subject = item(3);
+    sim.s.retarget(other);
+    try t.expectEqual(@as(usize, 0), sim.pump().len);
+    // A waiting dwell opens the new subject.
+    sim.s.closeAll();
+    _ = sim.pump();
+    _ = sim.hover(110, 310, A);
+    sim.s.retarget(changed);
+    try expectOpen(sim.step(0.6), 0, false);
+    try t.expect(sim.s.cards[0].subject.eql(item(2)));
+}
+
+test "hover: the caller's hit on the open source keeps the card even when the pointer is off its rect (hit padding)" {
+    var sim: Sim = .{};
+    sim.init();
+    _ = sim.hover(110, 310, A);
+    _ = sim.step(0.6);
+    // 12 px left of the source: not on it, not on the card, not in the corridor; the hit test still says A.
+    _ = sim.hover(88, 320, A);
+    try t.expectEqual(@as(usize, 0), sim.step(2).len);
+    try t.expect(sim.s.isOpen());
+    // Without that hit it is gone after the grace period.
+    _ = sim.hover(88, 320, null);
+    try expectClose(sim.step(0.3), &.{0});
+}
+
+test "a hold-to-peek source (CloseRule.release) arms its long-press without an action" {
+    var sim: Sim = .{};
+    sim.init();
+    var peek = A;
+    peek.close = .release;
+    sim.s.pressDown(.touch, 1, 110, 310, peek);
+    _ = sim.pump();
+    const ev = sim.step(0.6);
+    try t.expectEqual(@as(usize, 2), ev.len);
+    try t.expectEqual(@as(u8, 0), ev[0].open.card);
+    try t.expectEqual(@as(?u32, 1), sim.long_press);
+    try t.expect(sim.s.pressUp(1, 110, 310, false)); // the long-press fired: no click
+    try expectClose(sim.pump(), &.{0}); // and the release closes the card
+    // A plain info source with the default rule is not armed.
+    sim.long_press = null;
+    sim.s.pressDown(.touch, 1, 110, 310, A);
+    _ = sim.step(2);
+    try t.expect(sim.long_press == null);
+    _ = sim.s.pressUp(1, 110, 310, false);
+}
+
+test "a mouse click on a card does not pin it; a touch tap does" {
+    var sim: Sim = .{};
+    sim.init();
+    _ = sim.hover(110, 310, A);
+    _ = sim.step(0.6);
+    const mid = sim.cardCenter(0);
+    sim.s.pressDown(.mouse, 1, mid[0], mid[1], null);
+    _ = sim.s.pressUp(1, mid[0], mid[1], false);
+    try t.expect(!sim.s.cards[0].pinned);
+    sim.s.pin(0, true); // the explicit way
+    try t.expect(sim.s.cards[0].pinned);
+    sim.s.closeAll();
+    _ = sim.pump();
+    sim.tap(110, 310, A);
+    const m2 = sim.cardCenter(0);
+    sim.tap(m2[0], m2[1], null);
+    try t.expect(sim.s.cards[0].pinned);
+}
+
+test "step ignores a zero, negative or NaN dt" {
+    var sim: Sim = .{};
+    sim.init();
+    _ = sim.hover(110, 310, A);
+    try t.expectEqual(@as(usize, 0), sim.step(0).len);
+    try t.expectEqual(@as(usize, 0), sim.step(-5).len);
+    try t.expectEqual(@as(usize, 0), sim.step(std.math.nan(f32)).len);
+    try t.expectEqual(@as(f32, 0), sim.s.pending.?.t);
+    try expectOpen(sim.step(0.6), 0, false);
 }

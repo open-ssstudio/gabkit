@@ -59,6 +59,21 @@ pub const Rect = struct {
         const e = 0.001;
         return r.x >= outer.x - e and r.y >= outer.y - e and r.right() <= outer.right() + e and r.bottom() <= outer.bottom() + e;
     }
+    /// The area `a` and `b` share.
+    pub fn overlap(a: Rect, b: Rect) f32 {
+        const w = @min(a.right(), b.right()) - @max(a.x, b.x);
+        const h = @min(a.bottom(), b.bottom()) - @max(a.y, b.y);
+        return if (w > 0 and h > 0) w * h else 0;
+    }
+    /// The smallest rect holding both.
+    pub fn unite(a: Rect, b: Rect) Rect {
+        const x = @min(a.x, b.x);
+        const y = @min(a.y, b.y);
+        return .{ .x = x, .y = y, .w = @max(a.right(), b.right()) - x, .h = @max(a.bottom(), b.bottom()) - y };
+    }
+    fn finite(r: Rect) bool {
+        return std.math.isFinite(r.x) and std.math.isFinite(r.y) and std.math.isFinite(r.w) and std.math.isFinite(r.h);
+    }
 };
 
 // ── relation resolver ────────────────────────────────────────────────────────────────────────
@@ -177,9 +192,17 @@ pub const PlaceIn = struct {
     hysteresis: f32 = 12,
     /// The side this card had last frame, from the previous `Placed`.
     last: ?Side = null,
-    /// A rect the card must not cover (a nested card's source row); a candidate that would cover it is skipped, and
-    /// the two other sides are tried after the preferred side and its opposite.
+    /// A rect the card must not cover (a nested card's source row). Setting it makes this a nested card: `anchor` is
+    /// its parent card, and the candidates are the ones listed at `placeNested` (not the strategy's sides).
     keep_clear: ?Rect = null,
+    /// Nested cards: the rects of the ancestor cards (the parent too), root first. A candidate over one is skipped; with
+    /// none clear, the one covering the least of the non-parent ancestors wins.
+    avoid: []const Rect = &.{},
+    /// Nested cards: the side the parent card took of its own parent (`left` or `right` continues the cascade the same
+    /// way; anything else, or null, cascades to the right).
+    parent_side: ?Side = null,
+    /// The tier (`Placed.tier`) this card had last frame, for hysteresis among a nested card's candidates.
+    last_tier: ?u8 = null,
 };
 
 pub const Placed = struct {
@@ -187,6 +210,8 @@ pub const Placed = struct {
     side: Side,
     /// False when no side had room: the card is clamped into the bounds and may overlap its anchor.
     fits: bool,
+    /// Which candidate won (a nested card: its index in the order of `placeNested`; otherwise the side's index).
+    tier: u8 = 0,
 };
 
 fn preferred(s: Strategy) Side {
@@ -231,6 +256,7 @@ fn valid(in: PlaceIn, side: Side, slack: f32) bool {
         .right => r.right() <= b.right() - slack,
     };
     if (!fits) return false;
+    if (!r.inside(b)) return false;
     if (in.keep_clear) |k| if (r.intersects(k)) return false;
     return true;
 }
@@ -249,7 +275,9 @@ fn room(in: PlaceIn, side: Side) f32 {
 /// hysteresis: a card keeps its side while it still fits, and one that flipped goes back to the preferred side only when
 /// that side fits with `hysteresis` to spare, so a source that stays put never makes it flip between frames. A card
 /// that fits on no side takes the one with more room and is clamped into the bounds (`fits` false).
-pub fn place(in: PlaceIn) Placed {
+pub fn place(raw: PlaceIn) Placed {
+    const in = sanitize(raw);
+    if (in.keep_clear != null) return placeNested(in);
     const p = preferred(in.strategy);
     var cands: [4]Side = undefined;
     var n: usize = 0;
@@ -280,7 +308,7 @@ pub fn place(in: PlaceIn) Placed {
         chosen = i;
         break;
     };
-    if (chosen) |i| return .{ .rect = on(in, cands[i]), .side = cands[i], .fits = true };
+    if (chosen) |i| return .{ .rect = on(in, cands[i]), .side = cands[i], .fits = true, .tier = @intCast(i) };
     // No side has room: the one of the two with more room, the last one winning a near tie.
     var side = p;
     const room_p = room(in, p);
@@ -293,6 +321,118 @@ pub fn place(in: PlaceIn) Placed {
     const b = in.bounds;
     if (side.vertical()) r.y = clampAxis(r.y, r.h, b.y, b.bottom()) else r.x = clampAxis(r.x, r.w, b.x, b.right());
     return .{ .rect = r, .side = side, .fits = false };
+}
+
+/// Non-finite sizes, anchors and bounds count as 0 (they would trip the clamps), and a negative size as an empty one.
+fn sanitize(in: PlaceIn) PlaceIn {
+    var o = in;
+    o.w = cleanSize(in.w);
+    o.h = cleanSize(in.h);
+    o.gap = cleanSize(in.gap);
+    o.hysteresis = cleanSize(in.hysteresis);
+    o.anchor = cleanRect(in.anchor);
+    o.bounds = cleanRect(in.bounds);
+    o.bounds.w = @max(0, o.bounds.w);
+    o.bounds.h = @max(0, o.bounds.h);
+    if (in.align_to) |a| o.align_to = cleanRect(a);
+    if (in.keep_clear) |k| o.keep_clear = cleanRect(k);
+    return o;
+}
+
+fn cleanSize(v: f32) f32 {
+    return if (std.math.isFinite(v) and v > 0) v else 0;
+}
+
+fn cleanCoord(v: f32) f32 {
+    return if (std.math.isFinite(v)) v else 0;
+}
+
+fn cleanRect(r: Rect) Rect {
+    return .{ .x = cleanCoord(r.x), .y = cleanCoord(r.y), .w = if (std.math.isFinite(r.w)) r.w else 0, .h = if (std.math.isFinite(r.h)) r.h else 0 };
+}
+
+/// A nested card (`keep_clear` is its source row, `anchor` its parent card). Candidates, in order:
+///  0. the cascade: beside the parent on the side the parent itself took (right unless it went left), level with the row;
+///  1. beside the parent on the other horizontal side;
+///  2. right of the union of the ancestor cards, level with the row;
+///  3. left of that union;
+///  4. below the parent, starting at the row's left;
+///  5. above the parent.
+/// A candidate passes when it is inside the bounds, clear of the row (a hard rule) and clear of every `avoid` rect; the
+/// first that passes wins, with hysteresis (the candidate of last frame stays while it passes, and an earlier one takes
+/// it back only with `hysteresis` to spare). With none passing, the in-bounds candidate clear of the row that covers
+/// the least of the non-parent ancestors wins (`fits` stays true); with no such candidate the card is clamped into the
+/// bounds (`fits` false).
+fn placeNested(in: PlaceIn) Placed {
+    const row = in.keep_clear.?;
+    const at = in.align_to orelse row;
+    const b = in.bounds;
+    const first: Side = if (in.parent_side == .left) .left else .right;
+    var rects: [6]Rect = undefined;
+    var sides: [6]Side = undefined;
+    sides[0] = first;
+    sides[1] = first.opposite();
+    var u = in.anchor;
+    for (in.avoid) |a| u = u.unite(a);
+    const y = clampAxis(at.y, in.h, b.y, b.bottom());
+    const x = clampAxis(at.x, in.w, b.x, b.right());
+    var side_in = in;
+    side_in.strategy = .right;
+    side_in.@"align" = .start;
+    side_in.align_to = at;
+    rects[0] = on(side_in, sides[0]);
+    rects[1] = on(side_in, sides[1]);
+    sides[2] = .right;
+    rects[2] = .{ .x = u.right() + in.gap, .y = y, .w = in.w, .h = in.h };
+    sides[3] = .left;
+    rects[3] = .{ .x = u.x - in.gap - in.w, .y = y, .w = in.w, .h = in.h };
+    sides[4] = .below;
+    rects[4] = .{ .x = x, .y = in.anchor.bottom() + in.gap, .w = in.w, .h = in.h };
+    sides[5] = .above;
+    rects[5] = .{ .x = x, .y = in.anchor.y - in.gap - in.h, .w = in.w, .h = in.h };
+    var chosen: ?usize = null;
+    if (in.last_tier) |lt| if (lt < rects.len and nestedPasses(in, rects[lt], 0)) {
+        chosen = lt;
+        for (rects[0..lt], 0..) |r, i| if (nestedPasses(in, r, in.hysteresis)) {
+            chosen = i;
+            break;
+        };
+    };
+    if (chosen == null) for (rects, 0..) |r, i| if (nestedPasses(in, r, 0)) {
+        chosen = i;
+        break;
+    };
+    if (chosen) |i| return .{ .rect = rects[i], .side = sides[i], .fits = true, .tier = @intCast(i) };
+    // None is clear: the least cover of the ancestors above the parent, the row still free.
+    var best: ?usize = null;
+    var best_cover: f32 = 0;
+    for (rects, 0..) |r, i| {
+        if (!r.inside(b) or r.intersects(row)) continue;
+        var cover: f32 = 0;
+        for (in.avoid) |a| {
+            if (a.x == in.anchor.x and a.y == in.anchor.y and a.w == in.anchor.w and a.h == in.anchor.h) continue;
+            cover += r.overlap(a);
+        }
+        if (best == null or cover < best_cover) {
+            best = i;
+            best_cover = cover;
+        }
+    }
+    if (best) |i| return .{ .rect = rects[i], .side = sides[i], .fits = true, .tier = @intCast(i) };
+    // No candidate fits at all: beside the parent, clamped into the bounds.
+    var r = rects[0];
+    r.x = clampAxis(r.x, r.w, b.x, b.right());
+    r.y = clampAxis(r.y, r.h, b.y, b.bottom());
+    return .{ .rect = r, .side = sides[0], .fits = false, .tier = 0 };
+}
+
+fn nestedPasses(in: PlaceIn, r: Rect, slack: f32) bool {
+    const b = in.bounds;
+    const inner: Rect = .{ .x = b.x + slack, .y = b.y + slack, .w = @max(0, b.w - 2 * slack), .h = @max(0, b.h - 2 * slack) };
+    if (!r.inside(inner)) return false;
+    if (in.keep_clear) |k| if (r.intersects(k)) return false;
+    for (in.avoid) |a| if (r.intersects(a)) return false;
+    return true;
 }
 
 /// The rect between two rects that the pointer crosses on its way from one to the other: along each axis their overlap,
@@ -375,6 +515,8 @@ pub const Card = struct {
     /// Where the card is, set by the host after placing it (`setCardRect`); the side it got, for hysteresis.
     rect: Rect = .{},
     side: ?Side = null,
+    /// The candidate a nested card won (`Placed.tier`), for hysteresis.
+    tier: u8 = 0,
     pinned: bool = false,
     held: bool = false,
     opened_by: Device = .mouse,
@@ -430,6 +572,8 @@ pub const Session = struct {
     head: u8 = 0,
     count: u8 = 0,
     dropped: usize = 0,
+    /// True while the resolver's `links` callback runs: the caller refuses re-entrant calls then.
+    in_links: bool = false,
 
     // ── events ───────────────────────────────────────────────────────────────────────────────
 
@@ -475,9 +619,22 @@ pub const Session = struct {
 
     /// The host placed card `card`: its rect and side (the side is kept for hysteresis).
     pub fn setCardRect(s: *Session, card: u8, rect: Rect, side: ?Side) void {
+        s.setCardPlacement(card, rect, side, 0);
+    }
+
+    /// `setCardRect` for a `Placed`: the winning candidate is kept too (`PlaceIn.last_tier`).
+    pub fn setCardPlacement(s: *Session, card: u8, rect: Rect, side: ?Side, tier: u8) void {
         if (card >= s.len) return;
         s.cards[card].rect = rect;
         s.cards[card].side = side;
+        s.cards[card].tier = tier;
+    }
+
+    /// The rects of the cards above `card` (root first, the parent last), for `PlaceIn.avoid`.
+    pub fn ancestorRects(s: *const Session, card: u8, buf: *[max_cards]Rect) []const Rect {
+        const n = @min(card, s.len);
+        for (s.cards[0..n], 0..) |c, i| buf[i] = c.rect;
+        return buf[0..n];
     }
 
     /// The source's rect moved (a scroll); the travel rect follows.
@@ -506,7 +663,9 @@ pub const Session = struct {
         const card = &s.cards[depth];
         card.* = .{ .subject = src.subject, .source = src, .opened_by = by };
         if (depth >= s.len) s.len = depth + 1;
+        s.in_links = true;
         const links = resolveLinks(s.resolver, chain_buf[0 .. depth + 1], @min(s.cfg.max_depth, max_cards), &card.links);
+        s.in_links = false;
         card.link_len = @intCast(links.len);
         s.pending = null;
         s.grace_t = null;
@@ -548,6 +707,31 @@ pub const Session = struct {
         if (card >= s.len) return;
         s.cards[card].pinned = on_;
         if (!on_) s.refreshGrace();
+    }
+
+    /// The source `ref` is gone (cleared, or its node removed): a dwell waiting on it, an armed long-press and a block
+    /// naming it end. An open card is the caller's to close.
+    pub fn dropSource(s: *Session, ref: u64) void {
+        if (s.pending) |p| if (p.src.ref == ref) {
+            s.pending = null;
+        };
+        if (s.press) |*p| if (p.src) |ps| if (ps.ref == ref) {
+            p.src = null;
+            p.armed = false;
+        };
+        if (s.blocked) |b| if (b == ref) {
+            s.blocked = null;
+        };
+    }
+
+    /// The open root card's source was registered again with another subject (a recycled row): the card swaps to it in
+    /// place, deeper cards and locks go. A waiting dwell on the old subject is retargeted. No-op otherwise.
+    pub fn retarget(s: *Session, src: Source) void {
+        if (s.pending) |*p| if (p.depth == 0 and p.src.ref == src.ref) {
+            p.src = src;
+        };
+        if (s.len == 0 or s.cards[0].source.ref != src.ref or s.cards[0].subject.eql(src.subject)) return;
+        s.openCard(0, src, s.cards[0].opened_by);
     }
 
     /// Opens (or swaps) the root card for `src` at once, as a game's own trigger would (an "inspect" button).
@@ -649,6 +833,11 @@ pub const Session = struct {
             s.blocked = null;
         };
         s.touch = s.touchAt(x, y);
+        // The caller's hit test is authoritative (hit padding can put the pointer outside the source's rect): the open
+        // card's own source under the pointer keeps it.
+        if (src) |sc| if (s.len > 0 and s.cards[0].source.ref == sc.ref and s.cards[0].subject.eql(sc.subject)) {
+            s.touch = @max(s.touch, 0);
+        };
         if (s.cardAt(x, y)) |k| {
             // On a card: a link row drills, anywhere else on a card ends a pending open of a source.
             if (s.linkAt(k, x, y)) |l| {
@@ -720,7 +909,9 @@ pub const Session = struct {
             s.touch = @intCast(k);
         } else if (src) |sc| {
             p.src = sc;
-            const long = sc.action and sc.long_press and (dev == .touch or s.cfg.long_press_mouse);
+            // A source that closes when the hold lets go (`CloseRule.release`) is a hold-to-peek: its press arms the
+            // long-press with or without an action.
+            const long = (sc.action or sc.close == .release) and sc.long_press and (dev == .touch or s.cfg.long_press_mouse);
             if (sc.action or dev == .mouse) {
                 // Pressing a control, or any source with a mouse, is no wish for its tooltip: it goes, and a mouse
                 // does not bring it back until it leaves the source.
@@ -765,9 +956,9 @@ pub const Session = struct {
             return false;
         }
         if (p.on_card) |k| if (k < s.len) {
-            // A tap or click on a card keeps it (and its ancestors) open; on a link row it also drills, anywhere else
-            // it closes the cards below it.
-            s.cards[k].pinned = true;
+            // A tap or click on a link row drills, anywhere else on a card it closes the cards below it.
+            // A touch tap pins (the finger cannot hover to keep it); a mouse card follows the hover, `pin` pins it.
+            if (p.device == .touch) s.cards[k].pinned = true;
             if (p.link != null and s.linkAt(k, x, y) == p.link) {
                 _ = s.drill(k, p.link.?);
             } else s.closeTo(k + 1);
@@ -784,6 +975,7 @@ pub const Session = struct {
     // ── time ─────────────────────────────────────────────────────────────────────────────────
 
     pub fn step(s: *Session, dt: f32) void {
+        if (!(dt > 0)) return;
         if (s.press) |*p| if (p.armed and !p.moved and !p.fired) {
             p.t += dt;
             if (p.t >= s.cfg.long_press_time) {

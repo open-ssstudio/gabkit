@@ -352,7 +352,8 @@ pub fn insideScope(c: *const Controls, handler: ?Id) bool {
     const m = modalIndex(c) orelse return true;
     const h = handler orelse return false;
     for (c.popups[m..c.popup_len]) |p| if (Controls.isWithin(&c.screen.runtime, h, p.node)) return true;
-    return false;
+    // A shown global-tooltip card is a root child outside every popup, but it belongs to whatever opened it.
+    return c.gt.inShownCard(c, h);
 }
 
 /// A press outside the modal scope: closes it.
@@ -632,6 +633,12 @@ pub fn tipPress(c: *Controls) Error!void {
 }
 
 pub fn tipStep(c: *Controls, dt: f32) Error!void {
+    // An open global-tooltip card suppresses this tip: it neither shows nor counts its delay meanwhile.
+    if (c.gt.isOpen()) {
+        if (c.tip.state == .shown) try hideTip(c);
+        if (c.tip.state == .waiting) c.tip.t = 0;
+        return;
+    }
     if (c.tip.state != .waiting or c.cfg.device != .mouse or c.tip.node == null) return;
     c.tip.t += dt;
     if (c.tip.t < c.cfg.tooltip_delay) return;

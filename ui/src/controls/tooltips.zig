@@ -68,9 +68,13 @@ pub const SourceInfo = struct {
     subject: Subject,
     strategy: Strategy = .above,
     close: CloseRule = .timed,
-    /// A tap on the source does something. Null derives it: a bound button, toggle, check box, radio button or dropdown
-    /// has an action, anything else does not.
+    /// A tap on the source does something. Null derives it from the control that takes the press: a bound button,
+    /// toggle, check box, radio button or dropdown has an action (a container source with a button inside has one when
+    /// the button is pressed), anything else does not.
     action: ?bool = null,
+    /// A long-press opens the card (needs an action or `CloseRule.release`). Null derives it: off for a hold-to-confirm
+    /// or repeat button, whose press already means holding.
+    long_press: ?bool = null,
 };
 
 pub const State = struct {
@@ -85,6 +89,11 @@ pub const State = struct {
     shown: [max_cards]bool = @splat(false),
     /// Where each card was put last, to write the tree only when it moves.
     placed: [max_cards][2]f32 = @splat(.{ std.math.nan(f32), 0 }),
+    /// True while `Hooks.fill` runs: tooltip calls from inside it return `error.InvalidState`.
+    busy: bool = false,
+    /// The first error of an input, `step` or device call: it is returned from `Controls.finish`, after the call's
+    /// own work is done, so a failing `fill` never leaves a press slot or a frame half handled.
+    deferred: ?Error = null,
 
     pub fn deinit(st: *State, gpa: std.mem.Allocator) void {
         st.sources.deinit(gpa);
@@ -99,6 +108,36 @@ pub const State = struct {
         return st.hooks != null;
     }
 
+    /// Whether a tooltip callback (`fill`, `links`) is running; the programmatic calls refuse then.
+    pub fn reentrant(st: *const State) bool {
+        return st.busy or st.s.in_links;
+    }
+
+    /// Whether `id` is a shown card or inside one.
+    pub fn inShownCard(st: *const State, c: *const Controls, id: Id) bool {
+        if (st.card_n == 0) return false;
+        const rt = &c.screen.runtime;
+        var cur: ?ui.tree.Index = rt.slot(id);
+        while (cur) |index| : (cur = rt.nodes[index].parent) {
+            const pid = rt.publicId(index);
+            for (st.cards[0..st.card_n], 0..) |n, i| if (n == pid) return st.shown[i];
+        }
+        return false;
+    }
+
+    /// Input-path errors are kept for `Controls.finish`; the first one wins.
+    fn keep(st: *State, r: Error!void) void {
+        r catch |err| {
+            if (st.deferred == null) st.deferred = err;
+        };
+    }
+
+    pub fn takeDeferred(st: *State) ?Error {
+        const e = st.deferred;
+        st.deferred = null;
+        return e;
+    }
+
     pub fn isOpen(st: *const State) bool {
         return st.s.isOpen();
     }
@@ -106,6 +145,7 @@ pub const State = struct {
     // ── setup ────────────────────────────────────────────────────────────────────────────────
 
     pub fn setCards(st: *State, c: *Controls, nodes: []const Id, hooks: Hooks, o: Options) Error!void {
+        if (st.reentrant()) return error.InvalidState;
         if (nodes.len == 0 or nodes.len > max_cards) return error.InvalidValue;
         for (nodes, 0..) |n, i| {
             if (!(o.gap >= 0 and o.margin >= 0 and o.pointer_gap >= 0 and o.hysteresis >= 0)) return error.InvalidValue;
@@ -121,6 +161,7 @@ pub const State = struct {
         st.card_n = @intCast(nodes.len);
         st.opts = o;
         st.s.reset();
+        st.s.device = deviceOf(c);
         st.s.cfg = o.session;
         st.s.cfg.slop = c.cfg.slop;
         st.s.cfg.max_depth = @min(o.session.max_depth, st.card_n);
@@ -130,20 +171,35 @@ pub const State = struct {
         st.placed = @splat(.{ std.math.nan(f32), 0 });
     }
 
+    /// Registers (or re-registers) a source. Setting an open card's source again with another subject (a recycled row)
+    /// swaps the card to the new subject in place.
     pub fn setSource(st: *State, c: *Controls, node: Id, info: SourceInfo) Error!void {
         if (c.screen.runtime.slot(node) == null) return error.UnknownNode;
+        const old = st.sources.get(node);
+        const changed = old != null and !old.?.subject.eql(info.subject);
+        if (changed and st.reentrant()) return error.InvalidState;
         try st.sources.put(c.gpa, node, info);
+        if (!changed or !st.active()) return;
+        const r = (try c.screen.read(node)).rect;
+        st.s.retarget(try sourceOf(c, node, info, c.controlOf(node), .{ .x = r.x + r.w / 2, .y = r.y + r.h }));
+        try st.pump(c);
     }
 
     pub fn clearSource(st: *State, c: *Controls, node: Id) Error!void {
-        if (st.sources.remove(node) and st.s.len > 0 and st.s.cards[0].source.ref == node) try st.closeAll(c);
+        if (!st.sources.remove(node)) return;
+        st.s.dropSource(node);
+        if (st.s.len > 0 and st.s.cards[0].source.ref == node) {
+            if (st.reentrant()) return error.InvalidState;
+            try st.closeAll(c);
+        }
     }
 
     // ── looking up sources ───────────────────────────────────────────────────────────────────
 
-    fn deriveAction(c: *const Controls, node: Id) struct { action: bool, long_press: bool } {
-        const ci = c.controlOf(node) orelse return .{ .action = false, .long_press = true };
-        const ctl = &c.list.items[ci];
+    /// What a press on control `ci` (null: no control takes it) means for a source: a tap does something (an action), and
+    /// whether a long-press may open the card.
+    fn deriveAction(c: *const Controls, ci: ?u32) struct { action: bool, long_press: bool } {
+        const ctl = &c.list.items[ci orelse return .{ .action = false, .long_press = true }];
         return switch (ctl.kind) {
             .button => .{ .action = true, .long_press = ctl.behavior == .tap },
             .toggle, .check_box, .radio_button, .dropdown => .{ .action = true, .long_press = true },
@@ -151,8 +207,10 @@ pub const State = struct {
         };
     }
 
-    fn sourceOf(c: *Controls, node: Id, info: SourceInfo, px: f32, py: f32) Error!sess.Source {
-        const derived = deriveAction(c, node);
+    /// `ci`: the control the press (or, for hover, focus and `openAt`, the source node itself) goes to. `at` is the
+    /// pointer, for `Strategy.pointer`.
+    fn sourceOf(c: *Controls, node: Id, info: SourceInfo, ci: ?u32, at: sess.Vec2) Error!sess.Source {
+        const derived = deriveAction(c, ci);
         const r = (try c.screen.read(node)).rect;
         return .{
             .ref = node,
@@ -161,20 +219,28 @@ pub const State = struct {
             .strategy = info.strategy,
             .close = info.close,
             .action = info.action orelse derived.action,
-            .long_press = derived.long_press,
-            .pointer = .{ .x = px, .y = py },
+            .long_press = info.long_press orelse derived.long_press,
+            .pointer = at,
         };
     }
 
-    /// The registered source that `node` is, or is inside.
-    fn sourceAt(st: *State, c: *Controls, node: ?Id, px: f32, py: f32) Error!?sess.Source {
+    /// The registered source that `node` is, or is inside. `at` is the pointer; null puts it at the source's bottom
+    /// centre (focus, `openAt`). `ci` is the control a press goes to.
+    fn sourceAt(st: *State, c: *Controls, node: ?Id, at: ?sess.Vec2, ci: ?u32) Error!?sess.Source {
         if (st.sources.count() == 0) return null;
         const rt = &c.screen.runtime;
         var cur: ?ui.tree.Index = rt.slot(node orelse return null);
         while (cur) |index| : (cur = rt.nodes[index].parent) {
             const id = rt.publicId(index);
             if (st.isCard(id)) return null;
-            if (st.sources.get(id)) |info| return try sourceOf(c, id, info, px, py);
+            if (st.sources.get(id)) |info| {
+                var p: sess.Vec2 = undefined;
+                if (at) |a| p = a else {
+                    const r = (try c.screen.read(id)).rect;
+                    p = .{ .x = r.x + r.w / 2, .y = r.y + r.h };
+                }
+                return try sourceOf(c, id, info, ci, p);
+            }
         }
         return null;
     }
@@ -189,24 +255,36 @@ pub const State = struct {
 
     // ── input ────────────────────────────────────────────────────────────────────────────────
 
-    pub fn hover(st: *State, c: *Controls, x: f32, y: f32, handler: ?Id) Error!void {
+    // The input calls below never fail: an error (a failing `fill`, a node that cannot be read) is kept and comes out of
+    // `Controls.finish`, after the input call has done the rest of its work.
+
+    pub fn hover(st: *State, c: *Controls, x: f32, y: f32, handler: ?Id) void {
         if (!st.active()) return;
         const p = canvas(c, x, y);
-        st.s.hover(p[0], p[1], try st.sourceAt(c, handler, p[0], p[1]));
-        try st.pump(c);
+        const src = st.sourceAt(c, handler, .{ .x = p[0], .y = p[1] }, if (handler) |h| c.controlOf(h) else null) catch |err| {
+            st.keep(err);
+            return;
+        };
+        st.s.hover(p[0], p[1], src);
+        st.keep(st.pump(c));
     }
 
-    pub fn leave(st: *State, c: *Controls) Error!void {
+    pub fn leave(st: *State, c: *Controls) void {
         if (!st.active()) return;
         st.s.leave();
-        try st.pump(c);
+        st.keep(st.pump(c));
     }
 
-    pub fn press(st: *State, c: *Controls, pointer: u32, x: f32, y: f32, handler: ?Id) Error!void {
+    pub fn press(st: *State, c: *Controls, pointer: u32, x: f32, y: f32, handler: ?Id) void {
         if (!st.active()) return;
         const p = canvas(c, x, y);
-        st.s.pressDown(deviceOf(c), pointer, p[0], p[1], try st.sourceAt(c, handler, p[0], p[1]));
-        try st.pump(c);
+        const ci = if (handler) |h| c.findPress(h) else null;
+        const src = st.sourceAt(c, handler, .{ .x = p[0], .y = p[1] }, ci) catch |err| {
+            st.keep(err);
+            return;
+        };
+        st.s.pressDown(deviceOf(c), pointer, p[0], p[1], src);
+        st.keep(st.pump(c));
     }
 
     pub fn move(st: *State, c: *Controls, pointer: u32, x: f32, y: f32) void {
@@ -215,24 +293,25 @@ pub const State = struct {
         st.s.pressMove(pointer, p[0], p[1]);
     }
 
-    pub fn release(st: *State, c: *Controls, pointer: u32, x: f32, y: f32, canceled: bool) Error!void {
+    pub fn release(st: *State, c: *Controls, pointer: u32, x: f32, y: f32, canceled: bool) void {
         if (!st.active()) return;
         const p = canvas(c, x, y);
         _ = st.s.pressUp(pointer, p[0], p[1], canceled);
-        try st.pump(c);
+        st.keep(st.pump(c));
     }
 
-    pub fn deviceChanged(st: *State, c: *Controls) Error!void {
+    pub fn deviceChanged(st: *State, c: *Controls) void {
         if (!st.active()) return;
         st.s.setDevice(deviceOf(c));
-        try st.pump(c);
+        st.keep(st.pump(c));
     }
 
-    /// The keyboard moved the focus: the focused control's source (or none) is the focus subject.
+    /// The keyboard moved the focus: the focused control's source (or none) is the focus subject, and a `pointer` card
+    /// hangs from the source's bottom centre.
     pub fn focusChanged(st: *State, c: *Controls) Error!void {
         if (!st.active()) return;
         var src: ?sess.Source = null;
-        if (c.focused()) |node| src = try st.sourceAt(c, node, 0, 0);
+        if (c.focused()) |node| src = try st.sourceAt(c, node, null, c.controlOf(node));
         st.s.focus(src);
         try st.pump(c);
     }
@@ -245,22 +324,45 @@ pub const State = struct {
         return true;
     }
 
-    pub fn step(st: *State, c: *Controls, dt: f32) Error!void {
-        if (!st.active()) return;
+    pub fn step(st: *State, c: *Controls, dt: f32) void {
+        if (!st.active() or !(dt > 0)) return;
         st.s.step(dt);
-        try st.pump(c);
+        st.keep(st.pump(c));
         if (st.s.len == 0) return;
-        if (!st.sourceAlive(c)) {
-            try st.closeAll(c);
+        const alive = st.sourceAlive(c) catch |err| blk: {
+            st.keep(err);
+            break :blk true;
+        };
+        if (!alive) {
+            st.keep(st.closeAll(c));
             return;
         }
         var k: u8 = 0;
-        while (k < st.s.len) : (k += 1) try st.measure(c, k);
+        while (k < st.s.len) : (k += 1) st.keep(st.measure(c, k));
     }
 
-    fn sourceAlive(st: *const State, c: *const Controls) bool {
+    /// The first card's source is in the tree, shown, and not scrolled out of every scroll view around it.
+    fn sourceAlive(st: *const State, c: *Controls) Error!bool {
         const ref = st.s.cards[0].source.ref;
-        return c.screen.runtime.slot(ref) != null and c.visible(ref);
+        if (c.screen.runtime.slot(ref) == null or !c.visible(ref)) return false;
+        return !try clippedOut(c, ref);
+    }
+
+    /// Whether `node` lies fully outside the clip of a scroll view it is in.
+    fn clippedOut(c: *Controls, node: Id) Error!bool {
+        const rt = &c.screen.runtime;
+        const r = (try c.screen.read(node)).rect;
+        var cur: ?ui.tree.Index = rt.nodes[rt.slot(node).?].parent;
+        while (cur) |index| : (cur = rt.nodes[index].parent) {
+            const ci = c.by_id.get(rt.publicId(index)) orelse continue;
+            const view = &c.list.items[ci];
+            if (!Controls.scrolls(view.kind) or rt.slot(view.clip) == null) continue;
+            const v = (try c.screen.read(view.clip)).rect;
+            const a: sess.Rect = .{ .x = r.x, .y = r.y, .w = r.w, .h = r.h };
+            const b: sess.Rect = .{ .x = v.x, .y = v.y, .w = v.w, .h = v.h };
+            if (!a.intersects(b)) return true;
+        }
+        return false;
     }
 
     // ── programmatic ─────────────────────────────────────────────────────────────────────────
@@ -274,21 +376,26 @@ pub const State = struct {
     /// source or a pinned card is open.
     pub fn openAt(st: *State, c: *Controls, node: Id) Error!bool {
         if (!st.active()) return false;
+        if (st.reentrant()) return error.InvalidState;
         const info = st.sources.get(node) orelse return false;
         if (c.screen.runtime.slot(node) == null) return false;
         if (st.s.lockDepth() >= 0) return false;
         const r = (try c.screen.read(node)).rect;
-        st.s.open(try sourceOf(c, node, info, r.x + r.w / 2, r.y + r.h), st.s.device);
+        // The live device of the controls; a session in focus mode (the keyboard moved the focus) stays in it.
+        const by: Device = if (st.s.device == .focus) .focus else deviceOf(c);
+        st.s.open(try sourceOf(c, node, info, c.controlOf(node), .{ .x = r.x + r.w / 2, .y = r.y + r.h }), by);
         try st.pump(c);
         return st.s.isOpen();
     }
 
     pub fn pin(st: *State, c: *Controls, depth: u8, on: bool) Error!void {
+        if (st.reentrant()) return error.InvalidState;
         st.s.pin(depth, on);
         try st.pump(c);
     }
 
     pub fn drill(st: *State, c: *Controls, depth: u8, link: u8) Error!bool {
+        if (st.reentrant()) return error.InvalidState;
         const ok = st.s.drill(depth, link);
         try st.pump(c);
         return ok;
@@ -317,12 +424,14 @@ pub const State = struct {
             var it = st.sources.keyIterator();
             while (it.next()) |k| {
                 if (rt.slot(k.*) != null and !(live_root and Controls.isWithin(rt, k.*, root))) continue;
-                _ = st.sources.remove(k.*);
+                const gone = k.*;
+                _ = st.sources.remove(gone);
+                st.s.dropSource(gone);
                 again = true;
                 break;
             }
         }
-        if (st.active() and st.s.len > 0 and !st.sourceAlive(c)) try st.closeAll(c);
+        if (st.active() and st.s.len > 0 and !try st.sourceAlive(c)) try st.closeAll(c);
     }
 
     // ── events to the tree ───────────────────────────────────────────────────────────────────
@@ -348,7 +457,16 @@ pub const State = struct {
         const cs = &st.s.cards[card];
         const node = st.cards[card];
         st.rows[card] = @splat(0);
+        // A source that went away (cleared, removed, scrolled out) while its open was queued: nothing to show.
+        if (card == 0 and !try st.sourceAlive(c)) {
+            st.s.closeAll();
+            return;
+        }
+        // The open card suppresses the U4d text tip.
+        try widgets.hideTip(c);
         var fill: Fill = .{ .subject = cs.subject, .depth = card, .card = node, .links = cs.linkSlice(), .rows = st.rows[card][0..cs.link_len] };
+        st.busy = true;
+        defer st.busy = false;
         hooks.fill(hooks.ctx, c, &fill) catch |err| {
             st.failed(c);
             return err;
@@ -379,6 +497,7 @@ pub const State = struct {
         const m = st.opts.margin;
         const bounds: sess.Rect = .{ .x = area[0] + m, .y = area[1] + m, .w = @max(0, area[2] - area[0] - 2 * m), .h = @max(0, area[3] - area[1] - 2 * m) };
         // The source rect follows its node (scrolling, a feel's layout change).
+        var avoid_buf: [max_cards]sess.Rect = undefined;
         var in: sess.PlaceIn = .{ .anchor = cs.source.rect, .w = size.w, .h = size.h, .bounds = bounds, .strategy = cs.source.strategy, .gap = st.opts.gap, .hysteresis = st.opts.hysteresis, .last = cs.side };
         if (card == 0) {
             const r = (try c.screen.read(cs.source.ref)).rect;
@@ -406,9 +525,25 @@ pub const State = struct {
             in.@"align" = .start;
             in.align_to = row;
             in.keep_clear = row;
+            // Clear of every card above it, not just the parent; the cascade goes on the way the parent went.
+            in.avoid = st.s.ancestorRects(card, &avoid_buf);
+            in.parent_side = parent.side;
+            in.last_tier = if (cs.side != null) cs.tier else null;
         }
         const placed = sess.place(in);
-        st.s.setCardRect(card, placed.rect, placed.side);
+        st.s.setCardPlacement(card, placed.rect, placed.side, placed.tier);
+        const prev = st.placed[card];
+        if (!(prev[0] == placed.rect.x and prev[1] == placed.rect.y)) {
+            st.placed[card] = .{ placed.rect.x, placed.rect.y };
+            // The card is a root child: its position is an offset from the root.
+            if (rt.nodes[rt.slot(node).?].parent) |parent_index| {
+                const origin = (try c.screen.read(rt.publicId(parent_index))).rect;
+                const handle = c.screen.node(node);
+                try handle.set(.x, placed.rect.x - origin.x);
+                try handle.set(.y, placed.rect.y - origin.y);
+            }
+        }
+        // The link rows are read after the card moved, so their rects are this frame's.
         for (0..cs.link_len) |i| {
             const row = st.rows[card][i];
             if (row == 0 or rt.slot(row) == null) {
@@ -418,15 +553,6 @@ pub const State = struct {
             const r = (try c.screen.read(row)).rect;
             st.s.setLinkRect(card, @intCast(i), .{ .x = r.x, .y = r.y, .w = r.w, .h = r.h });
         }
-        const prev = st.placed[card];
-        if (prev[0] == placed.rect.x and prev[1] == placed.rect.y) return;
-        st.placed[card] = .{ placed.rect.x, placed.rect.y };
-        // The card is a root child: its position is an offset from the root.
-        const parent_index = rt.nodes[rt.slot(node).?].parent orelse return;
-        const origin = (try c.screen.read(rt.publicId(parent_index))).rect;
-        const handle = c.screen.node(node);
-        try handle.set(.x, placed.rect.x - origin.x);
-        try handle.set(.y, placed.rect.y - origin.y);
     }
 
     /// A long-press fired under `pointer`: its press on a control ends here, without a click.

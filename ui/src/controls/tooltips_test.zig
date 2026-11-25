@@ -405,3 +405,407 @@ test "no allocation in the tooltip paths once warm" {
     try t.expectEqual(before, counter.alloc_index);
     try t.expectEqual(bytes, counter.allocated_bytes);
 }
+
+// ── review fixes ─────────────────────────────────────────────────────────────────────────────
+
+fn setupHooks(rig: *Rig, hooks: tips.Hooks, o: tips.Options) !void {
+    const c = &rig.c;
+    for ([_][]const u8{ "Card0/Label", "Card1/Label", "Card2/Label" }) |path| try c.screen.node(rig.id(path)).reserveText(32, null);
+    try c.setTooltipCards(&.{ rig.id("Card0"), rig.id("Card1"), rig.id("Card2") }, hooks, o);
+    try c.setTooltipSource(rig.id("Info1"), .{ .subject = item(1), .strategy = .below });
+    try c.setTooltipSource(rig.id("Info2"), .{ .subject = item(2), .strategy = .below });
+    try c.setTooltipSource(rig.id("Act"), .{ .subject = item(3), .strategy = .below });
+    try c.setTooltipSource(rig.id("Hint"), .{ .subject = item(6), .strategy = .pointer });
+}
+
+fn plainRig(rig: *Rig, a: std.mem.Allocator, cfg: kit.controls.Config, hooks: tips.Hooks) !void {
+    try rig.initScreen(a, cfg, .{ 240, 600 }, "Tooltips");
+    errdefer rig.deinit();
+    try setupHooks(rig, hooks, .{});
+}
+
+fn overlaps(a: ui.draw.Rect, b: ui.draw.Rect) bool {
+    return a.x < b.x + b.w and b.x < a.x + a.w and a.y < b.y + b.h and b.y < a.y + a.h;
+}
+
+test "a tap outside a modal popup closes it and opens no tooltip behind it" {
+    var rig: Rig = undefined;
+    try tipsRig(&rig, t.allocator, .{ .device = .touch });
+    defer rig.deinit();
+    const c = &rig.c;
+    try c.openPopup(rig.id("Modal"), .{ .dismiss_outside = true });
+    try t.expect(c.isPopupOpen(rig.id("Modal")));
+    try tap(c, 35, 215); // Info1 is a source behind the modal
+    try t.expect(!c.isPopupOpen(rig.id("Modal")));
+    try t.expect(!shown(&rig, "Card0"));
+    try t.expectEqual(@as(u8, 0), c.tooltipDepth());
+    // With the modal gone the same tap opens it.
+    try tap(c, 35, 215);
+    try t.expect(shown(&rig, "Card0"));
+    // Mouse hover behind a modal opens nothing either.
+    try c.closeTooltips();
+    try c.setDevice(.mouse);
+    try c.openPopup(rig.id("Modal"), .{ .dismiss_outside = true });
+    try c.hover(35, 215);
+    try c.step(1);
+    try t.expectEqual(@as(u8, 0), c.tooltipDepth());
+}
+
+test "a source inside a modal popup: its card can be pinned and drilled while the modal stays open" {
+    var rig: Rig = undefined;
+    try tipsRig(&rig, t.allocator, .{ .device = .touch });
+    defer rig.deinit();
+    const c = &rig.c;
+    try c.setTooltipSource(rig.id("Modal/Src"), .{ .subject = item(1), .strategy = .below });
+    try c.openPopup(rig.id("Modal"), .{ .dismiss_outside = true });
+    try tap(c, 85, 125);
+    try t.expect(shown(&rig, "Card0"));
+    try t.expect(c.isPopupOpen(rig.id("Modal")));
+    const card = try rect(&rig, "Card0");
+    // A tap on the card, outside the modal's rectangle: it pins, and does not dismiss the modal.
+    try t.expect(card.y + card.h > 180);
+    try tap(c, card.x + 20, 205);
+    try t.expect(c.tooltipPinned(0));
+    try t.expect(c.isPopupOpen(rig.id("Modal")));
+    // A tap on its link row drills.
+    const row = try rect(&rig, "Card0/Row1");
+    try tap(c, row.x + row.w / 2, row.y + row.h / 2);
+    try t.expect(shown(&rig, "Card1"));
+    try t.expectEqualStrings("1:10", label(&rig, "Card1/Label"));
+    try t.expect(c.isPopupOpen(rig.id("Modal")));
+    // A tap in empty space outside both closes the modal and the cards.
+    try tap(c, 120, 400);
+    try t.expect(!c.isPopupOpen(rig.id("Modal")));
+    try t.expectEqual(@as(u8, 0), c.tooltipDepth());
+}
+
+test "a failing fill on the release leaves the press slot clean; one in step closes the chain and still comes out" {
+    var rig: Rig = undefined;
+    try plainRig(&rig, t.allocator, .{ .device = .touch }, .{ .fill = fillFail, .links = linksOf });
+    defer rig.deinit();
+    const c = &rig.c;
+    try tap(c, 35, 215);
+    try t.expect(shown(&rig, "Card0"));
+    const row2 = try rect(&rig, "Card0/Row2"); // item 11: its fill fails
+    try c.pointerDown(1, row2.x + 10, row2.y + 8);
+    try t.expect(c.slotFor(1) != null);
+    try t.expectError(error.InvalidValue, c.pointerUp(1, row2.x + 10, row2.y + 8));
+    try t.expect(c.slotFor(1) == null); // the release was handled to the end
+    try t.expectEqual(@as(u8, 0), c.tooltipDepth());
+    try t.expect(!shown(&rig, "Card0") and !shown(&rig, "Card1"));
+    // The next press works at once.
+    try tap(c, 35, 215);
+    try t.expect(shown(&rig, "Card0"));
+    try c.closeTooltips();
+    // A mouse dwell drill: the error comes out of step, which still ran to its end.
+    try c.setDevice(.mouse);
+    try t.expect(try c.openTooltip(rig.id("Info1")));
+    const r2 = try rect(&rig, "Card0/Row2");
+    try c.hover(r2.x + 10, r2.y + 8);
+    try t.expectError(error.InvalidValue, c.step(0.3));
+    try t.expectEqual(@as(u8, 0), c.tooltipDepth());
+    try c.step(0.1); // and nothing is left over
+}
+
+const Reenter = struct {
+    c: *kit.Controls,
+    info: ui.host.Id,
+    cards: [3]ui.host.Id,
+    errs: [5]?anyerror = @splat(null),
+    calls: u32 = 0,
+};
+
+fn errOf(r: anytype) ?anyerror {
+    return if (r) |_| null else |e| e;
+}
+
+fn fillReenter(ctx: ?*anyopaque, c: *kit.Controls, f: *tips.Fill) kit.controls.Error!void {
+    const r: *Reenter = @ptrCast(@alignCast(ctx.?));
+    r.calls += 1;
+    r.errs[0] = errOf(c.closeTooltips());
+    r.errs[1] = errOf(c.openTooltip(r.info));
+    r.errs[2] = errOf(c.tooltipDrill(0, 0));
+    r.errs[3] = errOf(c.setTooltipCards(&r.cards, .{ .fill = fillCard }, .{}));
+    r.errs[4] = errOf(c.pinTooltip(0, true));
+    return fillCard(null, c, f);
+}
+
+var links_ctl: ?*kit.Controls = null;
+var links_err: ?anyerror = null;
+
+fn linksReenter(ctx: ?*anyopaque, subject: Subject, out: *tips.LinkList) void {
+    if (links_ctl) |c| links_err = errOf(c.closeTooltips());
+    linksOf(ctx, subject, out);
+}
+
+test "tooltip calls from inside fill or links return InvalidState and leave the session in step with the nodes" {
+    var rig: Rig = undefined;
+    var re: Reenter = undefined;
+    try plainRig(&rig, t.allocator, .{ .device = .mouse }, .{ .ctx = &re, .fill = fillReenter, .links = linksOf });
+    defer rig.deinit();
+    const c = &rig.c;
+    re = .{ .c = c, .info = rig.id("Info1"), .cards = .{ rig.id("Card0"), rig.id("Card1"), rig.id("Card2") } };
+    try t.expect(try c.openTooltip(rig.id("Info1")));
+    try t.expect(re.calls == 1);
+    for (re.errs) |e| try t.expectEqual(@as(?anyerror, error.InvalidState), e);
+    try t.expect(shown(&rig, "Card0"));
+    try t.expectEqual(@as(u8, 1), c.tooltipDepth());
+    try t.expect(!c.tooltipPinned(0));
+    try t.expect(try c.tooltipDrill(0, 0)); // outside a callback it works
+    try t.expect(shown(&rig, "Card1"));
+    try t.expectEqual(@as(u8, 2), c.tooltipDepth());
+    try c.closeTooltips();
+    try t.expect(!shown(&rig, "Card0") and !shown(&rig, "Card1"));
+    // `links` is a callback too.
+    links_ctl = c;
+    links_err = null;
+    defer links_ctl = null;
+    try c.setTooltipCards(&.{ rig.id("Card0"), rig.id("Card1"), rig.id("Card2") }, .{ .fill = fillCard, .links = linksReenter }, .{});
+    try c.setTooltipSource(rig.id("Info1"), .{ .subject = item(1) });
+    try t.expect(try c.openTooltip(rig.id("Info1")));
+    try t.expectEqual(@as(?anyerror, error.InvalidState), links_err);
+    try t.expect(shown(&rig, "Card0"));
+}
+
+test "a drilled third card is clear of both earlier cards" {
+    var rig: Rig = undefined;
+    try tipsRig(&rig, t.allocator, .{ .device = .mouse });
+    defer rig.deinit();
+    const c = &rig.c;
+    try t.expect(try c.openTooltip(rig.id("Info1")));
+    try t.expect(try c.tooltipDrill(0, 0)); // item 10
+    try t.expect(try c.tooltipDrill(1, 0)); // item 12
+    try t.expectEqual(@as(u8, 3), c.tooltipDepth());
+    const c0 = try rect(&rig, "Card0");
+    const c1 = try rect(&rig, "Card1");
+    const c2 = try rect(&rig, "Card2");
+    try expectInside(c2);
+    try t.expect(!overlaps(c2, c0) and !overlaps(c2, c1) and !overlaps(c1, c0));
+    // The row it hangs from (a link row of the second card) stays uncovered too.
+    try t.expect(!overlaps(c2, try rect(&rig, "Card1/Row1")));
+}
+
+test "a focused source with the pointer strategy hangs from its bottom centre, not the origin" {
+    var rig: Rig = undefined;
+    try tipsRig(&rig, t.allocator, .{ .device = .mouse });
+    defer rig.deinit();
+    const c = &rig.c;
+    _ = try c.key(.tab, .{});
+    _ = try c.key(.tab, .{}); // Hint: (130, 450, 80, 30), pointer strategy
+    try c.step(0.7);
+    try t.expectEqualStrings("1:6", label(&rig, "Card0/Label"));
+    const card = try rect(&rig, "Card0");
+    try t.expectEqual(@as(f32, 498), card.y); // 480 (bottom) + the 18 pointer gap
+    try t.expect(card.x > 100); // near the source, not at the left edge
+}
+
+test "a card opened from code on a touch screen stays when it is touched" {
+    var rig: Rig = undefined;
+    try tipsRig(&rig, t.allocator, .{ .device = .touch });
+    defer rig.deinit();
+    const c = &rig.c;
+    try t.expect(try c.openTooltip(rig.id("Info1")));
+    const card = try rect(&rig, "Card0");
+    try tap(c, card.x + 20, card.y + 62);
+    try t.expect(shown(&rig, "Card0"));
+    try t.expect(c.tooltipPinned(0));
+    // And on a mouse screen a mouse card is not closed by the first mouse move over it.
+    try c.setDevice(.mouse);
+    try c.closeTooltips();
+    try t.expect(try c.openTooltip(rig.id("Info1")));
+    try c.hover(card.x + 20, card.y + 62);
+    try c.step(1);
+    try t.expect(shown(&rig, "Card0"));
+}
+
+test "a source cleared or removed with a dwell waiting or a long-press armed opens nothing and fails nothing" {
+    var rig: Rig = undefined;
+    try tipsRig(&rig, t.allocator, .{ .device = .mouse, .auto_device = true });
+    defer rig.deinit();
+    const c = &rig.c;
+    try c.hover(35, 215);
+    try c.step(0.3);
+    try c.clearTooltipSource(rig.id("Info1"));
+    try c.step(1);
+    try t.expectEqual(@as(u8, 0), c.tooltipDepth());
+    // An armed long-press on a source that goes away.
+    try c.pointerDownAs(.touch, 1, 60, 415);
+    try c.clearTooltipSource(rig.id("Act"));
+    try c.step(1);
+    try c.pointerUp(1, 60, 415);
+    try t.expectEqual(@as(u8, 0), c.tooltipDepth());
+    // The same through `forget` of a subtree.
+    try c.setTooltipSource(rig.id("Info2"), .{ .subject = item(2) });
+    try c.pointerDownAs(.mouse, 1, 165, 215);
+    try c.pointerUp(1, 165, 215);
+    try c.hover(170, 220);
+    try c.step(0.3);
+    try c.forget(rig.id("Info2"));
+    try c.step(1);
+    try t.expectEqual(@as(u8, 0), c.tooltipDepth());
+    // A source that is hidden while its open is queued: no UnknownNode either.
+    try c.setTooltipSource(rig.id("Info1"), .{ .subject = item(1) });
+    try c.hover(35, 215);
+    try c.step(0.3);
+    try c.screen.node(rig.id("Info1")).set(.visible, false);
+    try c.step(1);
+    try t.expectEqual(@as(u8, 0), c.tooltipDepth());
+}
+
+test "hit padding: the pointer in the padding keeps the open card (no blinking)" {
+    var rig: Rig = undefined;
+    try tipsRig(&rig, t.allocator, .{ .device = .mouse });
+    defer rig.deinit();
+    const c = &rig.c;
+    try c.setTooltipSource(rig.id("Pad"), .{ .subject = item(1), .strategy = .below });
+    try c.screen.node(rig.id("Pad")).set(.hit_padding, .{ 20, 20 });
+    try c.hover(75, 315);
+    try c.step(0.6);
+    try t.expect(shown(&rig, "Card0"));
+    // 25 px left of the source rect: in its padding, outside the card and the corridor.
+    try c.hover(45, 315);
+    try c.step(0.1);
+    var blinked = false;
+    for (0..20) |_| {
+        try c.step(0.1);
+        if (!shown(&rig, "Card0")) blinked = true;
+    }
+    try t.expect(!blinked);
+    // Past the padding it goes.
+    try c.hover(20, 315);
+    try c.step(0.3);
+    try t.expect(!shown(&rig, "Card0"));
+}
+
+test "a container source with a button inside: a tap on the button clicks and opens nothing, a long-press opens, the rest of the box opens on a tap" {
+    var rig: Rig = undefined;
+    try tipsRig(&rig, t.allocator, .{ .device = .touch });
+    defer rig.deinit();
+    const c = &rig.c;
+    var buf: [16]EventKind = undefined;
+    try c.setTooltipSource(rig.id("Box"), .{ .subject = item(1), .strategy = .above });
+    try tap(c, 60, 520); // on Inner
+    try t.expectEqualSlices(EventKind, &.{ .pressed, .clicked }, kinds(&rig, &buf));
+    try t.expect(!shown(&rig, "Card0"));
+    try c.pointerDown(1, 60, 520);
+    _ = kinds(&rig, &buf);
+    try c.step(0.6);
+    try t.expect(shown(&rig, "Card0"));
+    try t.expectEqualSlices(EventKind, &.{.canceled}, kinds(&rig, &buf));
+    try c.pointerUp(1, 60, 520);
+    try t.expectEqual(@as(usize, 0), kinds(&rig, &buf).len);
+    try c.closeTooltips();
+    try tap(c, 125, 520); // the free strip of the box
+    try t.expect(shown(&rig, "Card0"));
+    try t.expectEqual(@as(usize, 0), kinds(&rig, &buf).len);
+}
+
+test "CloseRule.release: a long-press on an info source opens its card and lifting the finger closes it" {
+    var rig: Rig = undefined;
+    try tipsRig(&rig, t.allocator, .{ .device = .touch });
+    defer rig.deinit();
+    const c = &rig.c;
+    try c.setTooltipSource(rig.id("Info2"), .{ .subject = item(2), .strategy = .below, .close = .release });
+    try c.pointerDown(1, 165, 215);
+    try c.step(0.4);
+    try t.expect(!shown(&rig, "Card0"));
+    try c.step(0.2);
+    try t.expect(shown(&rig, "Card0"));
+    try c.step(10); // held: it does not time out
+    try t.expect(shown(&rig, "Card0"));
+    try c.pointerUp(1, 165, 215);
+    try t.expect(!shown(&rig, "Card0"));
+    // The default rule is not armed: a long press is only a slow tap that opens on the release.
+    try c.setTooltipSource(rig.id("Info2"), .{ .subject = item(2), .strategy = .below });
+    try c.pointerDown(1, 165, 215);
+    try c.step(1);
+    try t.expect(!shown(&rig, "Card0"));
+    try c.pointerUp(1, 165, 215);
+    try t.expect(shown(&rig, "Card0"));
+}
+
+test "a source registered again with another subject swaps the open card; a source scrolled out of its view closes it" {
+    var rig: Rig = undefined;
+    try tipsRig(&rig, t.allocator, .{ .device = .touch });
+    defer rig.deinit();
+    const c = &rig.c;
+    const row = rig.id("Sc/Clip/Inner/B1");
+    // A recycled row: its binder sets the source again with the subject it now shows.
+    try c.setTooltipSource(row, .{ .subject = item(1), .strategy = .below, .action = false });
+    try tap(c, 170, 295); // B1 is at (130, 280)
+    try t.expect(shown(&rig, "Card0"));
+    try t.expectEqualStrings("1:1", label(&rig, "Card0/Label"));
+    try c.setTooltipSource(row, .{ .subject = item(2), .strategy = .below, .action = false });
+    try t.expect(shown(&rig, "Card0"));
+    try t.expectEqualStrings("1:2", label(&rig, "Card0/Label"));
+    try t.expectEqual(@as(u8, 1), c.tooltipDepth());
+    // The same subject again changes nothing.
+    try c.setTooltipSource(row, .{ .subject = item(2), .strategy = .below, .action = false });
+    try t.expectEqual(@as(u8, 1), c.tooltipDepth());
+    // Scrolled far out of the 100 px clip: the card goes.
+    try c.scrollTo(rig.id("Sc"), 0, 180);
+    try c.step(0.1);
+    try c.step(0.1);
+    try t.expect(!shown(&rig, "Card0"));
+    try t.expectEqual(@as(u8, 0), c.tooltipDepth());
+}
+
+test "an open global card suppresses the U4d text tip and the tip waits again afterwards" {
+    var rig: Rig = undefined;
+    try tipsRig(&rig, t.allocator, .{ .device = .mouse });
+    defer rig.deinit();
+    const c = &rig.c;
+    try c.setTooltipNode(rig.id("Tip"));
+    c.setTooltip(rig.id("Sc/Clip/Inner/B1"), "plain tip");
+    try t.expect(try c.openTooltip(rig.id("Info1")));
+    try c.pinTooltip(0, true);
+    try c.hover(170, 295);
+    try c.step(2);
+    try t.expect(!shown(&rig, "Tip"));
+    try t.expect(shown(&rig, "Card0"));
+    try c.pinTooltip(0, false);
+    try c.closeTooltips();
+    try c.step(0.3);
+    try t.expect(!shown(&rig, "Tip")); // the delay starts again when the card is gone
+    try c.step(0.3);
+    try t.expect(shown(&rig, "Tip"));
+}
+
+test "a mouse click on a card does not pin it" {
+    var rig: Rig = undefined;
+    try tipsRig(&rig, t.allocator, .{ .device = .mouse });
+    defer rig.deinit();
+    const c = &rig.c;
+    try t.expect(try c.openTooltip(rig.id("Info1")));
+    const card = try rect(&rig, "Card0");
+    try c.hover(card.x + 20, card.y + 62);
+    try c.pointerDown(1, card.x + 20, card.y + 62);
+    try c.pointerUp(1, card.x + 20, card.y + 62);
+    try t.expect(!c.tooltipPinned(0));
+    try c.pinTooltip(0, true);
+    try t.expect(c.tooltipPinned(0));
+}
+
+test "link row rects are this frame's right after a card opens" {
+    var rig: Rig = undefined;
+    try tipsRig(&rig, t.allocator, .{ .device = .mouse });
+    defer rig.deinit();
+    const c = &rig.c;
+    try t.expect(try c.openTooltip(rig.id("Info1")));
+    const row = try rect(&rig, "Card0/Row1");
+    const seen = c.gt.s.cards[0].link_rects[0];
+    try t.expectEqual(row.x, seen.x);
+    try t.expectEqual(row.y, seen.y);
+}
+
+test "no allocation in the tooltip paths when the screen's allocator is counted too" {
+    // `Rig` shares one allocator between the screen and the controls: the churn above already runs on it.
+    var counter = std.testing.FailingAllocator.init(t.allocator, .{});
+    var rig: Rig = undefined;
+    try tipsRig(&rig, counter.allocator(), .{ .device = .mouse });
+    defer rig.deinit();
+    try churn(&rig);
+    const before = counter.alloc_index;
+    try churn(&rig);
+    try t.expectEqual(before, counter.alloc_index);
+}

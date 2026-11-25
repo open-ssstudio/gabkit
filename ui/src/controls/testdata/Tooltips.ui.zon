@@ -11,6 +11,13 @@
             .{ .name = "Edge", .instance = "Info", .overrides = .{ .x = 205, .y = 565 } },
             .{ .name = "Top", .instance = "Info", .overrides = .{ .x = 100, .y = 6 } },
             .{ .name = "Hint", .instance = "Btn", .overrides = .{ .x = 130, .y = 450 } },
+            // A padded source, a container source with a button inside, a scroll view, a modal popup with a source in it
+            // and the U4d tip node. None is a source until a test says so.
+            .{ .name = "Pad", .instance = "Info", .overrides = .{ .x = 60, .y = 300 } },
+            .{ .name = "Box", .instance = "TBox", .overrides = .{ .x = 20, .y = 500 } },
+            .{ .name = "Sc", .instance = "Scroll", .overrides = .{ .x = 130, .y = 250 } },
+            .{ .name = "Modal", .instance = "TModal", .overrides = .{ .x = 60, .y = 100, .visible = false } },
+            .{ .name = "Tip", .instance = "Tip", .overrides = .{ .x = 0, .y = 0, .visible = false } },
             // The cards are the last children of the root: they draw and hit before everything.
             .{ .name = "Card0", .instance = "TCard", .overrides = .{ .x = 0, .y = 0, .visible = false } },
             .{ .name = "Card1", .instance = "TCard", .overrides = .{ .x = 0, .y = 0, .visible = false } },

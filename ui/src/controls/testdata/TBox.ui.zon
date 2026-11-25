@@ -1,0 +1,11 @@
+.{
+    .kind = .component,
+    .name = "TBox",
+    .root = .{
+        .name = "TBox",
+        .size = .{ .w = 120, .h = 40 },
+        .children = .{
+            .{ .name = "Inner", .instance = "Btn", .overrides = .{ .x = 5, .y = 5 } },
+        },
+    },
+}
