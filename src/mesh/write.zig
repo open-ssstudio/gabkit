@@ -8,6 +8,8 @@ const Allocator = std.mem.Allocator;
 pub const NodeIn = struct {
     parent: ?u32 = null,
     mesh: ?u32 = null,
+    /// Index into `Description.skins` (version 2). The node's mesh must be skinned by it.
+    skin: ?u32 = null,
     name: []const u8 = "",
     translation: [3]f32 = .{ 0, 0, 0 },
     rotation: [4]f32 = .{ 0, 0, 0, 1 },
@@ -29,6 +31,10 @@ pub const PrimitiveIn = struct {
     /// `n * format.vertex_stride` bytes.
     vertices: []const u8,
     indices: Indices,
+    /// A skinned primitive names its skin and carries `n * format.skinVertexStride(wide)` bytes of skin vertices: per
+    /// vertex four joint indices (u8 or u16) then four weights (unorm8 or unorm16, summing to 255 or 65535).
+    skin: ?u32 = null,
+    skin_vertices: []const u8 = &.{},
 };
 
 pub const TextureIn = struct {
@@ -55,12 +61,27 @@ pub const MaterialIn = struct {
 
 pub const ImageIn = struct { uri: []const u8 };
 
+pub const SkinJointIn = struct {
+    /// Index into `Description.nodes`.
+    node: u32,
+    name: []const u8 = "",
+    /// Inverse bind matrix, column-major.
+    ibm: [16]f32,
+};
+
+pub const SkinIn = struct {
+    name: []const u8 = "",
+    joints: []const SkinJointIn,
+};
+
 pub const Description = struct {
     nodes: []const NodeIn = &.{},
     meshes: []const MeshIn = &.{},
     primitives: []const PrimitiveIn = &.{},
     materials: []const MaterialIn = &.{},
     images: []const ImageIn = &.{},
+    /// Any skin makes the blob version 2; none keeps version 1.
+    skins: []const SkinIn = &.{},
 };
 
 pub const Error = error{ InvalidDescription, TooLarge } || Allocator.Error;
@@ -116,14 +137,33 @@ fn checkedAdd(a: u64, b: u64) Error!u64 {
     return s;
 }
 
+fn checkSkins(d: Description) Error!void {
+    for (d.skins) |sk| {
+        if (sk.joints.len == 0 or sk.joints.len > f.max_skin_joints) return error.InvalidDescription;
+        for (sk.joints) |j| if (j.node >= d.nodes.len) return error.InvalidDescription;
+    }
+    for (d.nodes) |n| if (n.skin) |sk| if (sk >= d.skins.len) return error.InvalidDescription;
+    for (d.primitives) |p| {
+        if (p.skin) |sk| {
+            if (sk >= d.skins.len) return error.InvalidDescription;
+        } else if (p.skin_vertices.len != 0) return error.InvalidDescription;
+    }
+}
+
 pub fn build(a: Allocator, d: Description) Error![]u8 {
     var strings_len: u64 = 0;
     for (d.nodes) |n| strings_len += n.name.len;
     for (d.meshes) |m| strings_len += m.name.len;
     for (d.materials) |m| strings_len += m.name.len;
     for (d.images) |im| strings_len += im.uri.len;
+    for (d.skins) |sk| {
+        strings_len += sk.name.len;
+        for (sk.joints) |j| strings_len += j.name.len;
+    }
+    const v2 = d.skins.len != 0;
+    try checkSkins(d);
 
-    var at: u64 = f.header_size;
+    var at: u64 = if (v2) f.header_size_v2 else f.header_size;
     const nodes_off = at;
     at += @as(u64, d.nodes.len) * f.node_size;
     const meshes_off = at;
@@ -134,12 +174,18 @@ pub fn build(a: Allocator, d: Description) Error![]u8 {
     at += @as(u64, d.materials.len) * f.material_size;
     const images_off = at;
     at += @as(u64, d.images.len) * f.image_size;
+    const skins_off = at;
+    at += @as(u64, d.skins.len) * f.skin_size;
+    var skin_joint_total: u64 = 0;
+    for (d.skins) |sk| skin_joint_total += sk.joints.len;
+    const skin_joints_off = at;
+    at += skin_joint_total * f.skin_joint_size;
     const strings_off = at;
     at += strings_len;
     const data_off = f.alignUp(at);
     at = data_off;
     // Per primitive: vertices then indices, each 16-aligned.
-    const offsets = try a.alloc([2]u64, d.primitives.len);
+    const offsets = try a.alloc([3]u64, d.primitives.len);
     defer a.free(offsets);
     for (d.primitives, offsets) |p, *o| {
         if (p.vertices.len == 0 or p.vertices.len % f.vertex_stride != 0) return error.InvalidDescription;
@@ -149,6 +195,13 @@ pub fn build(a: Allocator, d: Description) Error![]u8 {
         };
         o[0] = at;
         at = f.alignUp(try checkedAdd(at, p.vertices.len));
+        o[2] = f.none;
+        if (p.skin) |sk| {
+            const stride = f.skinVertexStride(f.skinIsWide(@intCast(d.skins[sk].joints.len)));
+            if (p.skin_vertices.len != (p.vertices.len / f.vertex_stride) * stride) return error.InvalidDescription;
+            o[2] = at;
+            at = f.alignUp(try checkedAdd(at, p.skin_vertices.len));
+        }
         o[1] = at;
         at = f.alignUp(try checkedAdd(at, index_bytes));
     }
@@ -159,7 +212,7 @@ pub fn build(a: Allocator, d: Description) Error![]u8 {
     const o: Out = .{ .buf = buf };
 
     @memcpy(buf[0..4], &f.magic);
-    std.mem.writeInt(u16, buf[4..6], f.format_version, .little);
+    std.mem.writeInt(u16, buf[4..6], if (v2) f.format_version_skin else f.format_version, .little);
     o.u32w(8, @intCast(total));
     o.u32w(12, @intCast(d.nodes.len));
     o.u32w(16, @intCast(d.meshes.len));
@@ -174,6 +227,12 @@ pub fn build(a: Allocator, d: Description) Error![]u8 {
     o.u32w(52, @intCast(strings_off));
     o.u32w(56, @intCast(strings_len));
     o.u32w(60, @intCast(data_off));
+    if (v2) {
+        o.u32w(64, @intCast(d.skins.len));
+        o.u32w(68, @intCast(skins_off));
+        o.u32w(72, @intCast(skin_joint_total));
+        o.u32w(76, @intCast(skin_joints_off));
+    }
 
     var str_at: u32 = 0;
     const S = struct {
@@ -193,6 +252,7 @@ pub fn build(a: Allocator, d: Description) Error![]u8 {
         o.vec(e + 16, n.translation);
         o.vec(e + 28, n.rotation);
         o.vec(e + 44, n.scale);
+        if (v2) o.u32w(e + 56, n.skin orelse f.none);
     }
 
     for (d.meshes, 0..) |m, i| {
@@ -236,11 +296,16 @@ pub fn build(a: Allocator, d: Description) Error![]u8 {
         o.u32w(e + 8, @intCast(off[0]));
         o.u32w(e + 12, @intCast(off[1]));
         o.u32w(e + 16, p.material orelse f.none);
-        o.u32w(e + 20, (p.flags & ~f.prim_index32) | (if (wide) f.prim_index32 else 0));
+        o.u32w(e + 20, (p.flags & ~(f.prim_index32 | f.prim_skinned)) | (if (wide) f.prim_index32 else 0) | (if (p.skin != null) f.prim_skinned else 0));
         const b = primitiveBounds(p);
         o.vec(e + 24, b.min);
         o.vec(e + 36, b.max);
+        if (v2) {
+            o.u32w(e + 48, if (p.skin != null) @intCast(off[2]) else f.none);
+            o.u32w(e + 52, p.skin orelse f.none);
+        }
         @memcpy(buf[@intCast(off[0])..][0..p.vertices.len], p.vertices);
+        if (p.skin != null) @memcpy(buf[@intCast(off[2])..][0..p.skin_vertices.len], p.skin_vertices);
         switch (p.indices) {
             .u16 => |x| for (x, 0..) |v, k| std.mem.writeInt(u16, buf[@intCast(off[1] + k * 2)..][0..2], v, .little),
             .u32 => |x| for (x, 0..) |v, k| std.mem.writeInt(u32, buf[@intCast(off[1] + k * 4)..][0..4], v, .little),
@@ -271,6 +336,26 @@ pub fn build(a: Allocator, d: Description) Error![]u8 {
     for (d.images, 0..) |im, i| {
         const e: usize = @intCast(images_off + i * f.image_size);
         S.put(o, strings_off, &str_at, e, im.uri);
+    }
+
+    var joint_at: u32 = 0;
+    for (d.skins, 0..) |sk, i| {
+        const e: usize = @intCast(skins_off + i * f.skin_size);
+        const wide = f.skinIsWide(@intCast(sk.joints.len));
+        o.u32w(e, joint_at);
+        o.u32w(e + 4, @intCast(sk.joints.len));
+        S.put(o, strings_off, &str_at, e + 8, sk.name);
+        o.u32w(e + 16, if (wide) f.skin_flag_wide else 0);
+        var hasher = f.SkinHasher.init(@intCast(sk.joints.len));
+        for (sk.joints, 0..) |j, k| {
+            const x: usize = @intCast(skin_joints_off + @as(u64, joint_at + k) * f.skin_joint_size);
+            o.u32w(x, j.node);
+            S.put(o, strings_off, &str_at, x + 4, j.name);
+            o.vec(x + 16, j.ibm);
+            hasher.addJoint(j.name, buf[x + 16 ..][0..64]);
+        }
+        std.mem.writeInt(u64, buf[e + 24 ..][0..8], hasher.final(), .little);
+        joint_at += @intCast(sk.joints.len);
     }
     return buf;
 }

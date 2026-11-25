@@ -1,4 +1,4 @@
-# Mesh v1 (`GKMS`)
+# Mesh (`GKMS`, versions 1 and 2)
 
 One little-endian blob per glTF file, written by `gk-asset-bake` (kind `mesh`, pack kind 14, see
 [asset-pack.md](asset-pack.md) and [`docs/assets.md`](../assets.md)). The reader is `gk_mesh` ([`src/mesh/read.zig`](../../src/mesh/read.zig),
@@ -31,7 +31,7 @@ little-endian. A reference of `0xFFFFFFFF` means none.
 | Offset | Type | Field |
 |---|---|---|
 | 0 | `[4]u8` | magic `GKMS` |
-| 4 | u16 | version (1) |
+| 4 | u16 | version (1; 2 when the mesh has skins, see [Skins](#skins-version-2)) |
 | 6 | u16 | flags (0) |
 | 8 | u32 | file size |
 | 12, 16, 20, 24, 28 | u32 | node, mesh, primitive, material, image counts |
@@ -141,12 +141,42 @@ A material without a texture slot keeps normal scale and occlusion strength 1.
 | POSITION, NORMAL, TANGENT, TEXCOORD_0, COLOR_0 (vec3 or vec4, float or normalized integer) | baked; further attribute sets are ignored with a warning |
 | `KHR_mesh_quantization`, `KHR_materials_emissive_strength` | supported |
 | any other `extensionsRequired` (Draco, meshopt compression, ...) | error |
-| skins, animations, morph targets, `KHR_texture_transform` (listed as used), `COLOR_1` and up | ignored with a warning (G3-2 reads skins and animations) |
+| skins, `JOINTS_0` and `WEIGHTS_0` | baked as a version 2 mesh with a skin vertex stream; the skeleton and the clips go to a `GKAN` container ([anim3d.md](anim3d.md)). `JOINTS_1` and up are ignored with a warning |
+| animations | baked into the `GKAN` container when the file has a skin; ignored with a warning when it has none |
+| morph targets, `KHR_texture_transform` (listed as used), `COLOR_1` and up | ignored with a warning |
 | a node `matrix` with shear or a projective last row | error (only translation * rotation * scale) |
 | accessors with a misaligned offset or stride, no `bufferView` on `POSITION` or the indices, more than 16M vertices or indices per primitive, non-finite positions, UVs or colours | error |
 | cameras, lights | ignored |
 
+## Skins (version 2)
+
+A mesh with at least one skin is written as version 2; a mesh with none is written as version 1, byte-identical to what
+G3-1 wrote, so static assets do not change. A reader takes both. The differences:
+
+- **Header, 80 bytes** (the 64 above, then): 64 skin count, 68 skin table offset, 72 skin joint count (all skins), 76 skin
+  joint table offset (u32 each). Everything after the header shifts by 16 bytes; the section order is header, nodes,
+  meshes, primitives, materials, images, **skins, skin joints**, strings, data.
+- **Node, offset 56:** u32 skin index, or none. A node that carries a skinned mesh names its skin; the node's own transform
+  does not move the skinned vertices (the skin matrices are in the skeleton's root space, see [3d.md](../3d.md#animation-g3-2-phase-1)).
+- **Primitive:** flag bit 5 `skinned`; offset 48 u32 byte offset of the skin vertex array (none when static), offset 52
+  u32 skin index (none when static). The skin vertices have the same order and count as the vertices.
+- **Skin (64 bytes):** 0 u32 first joint (into the skin joint table), 4 u32 joint count (1 to 1024), 8 and 12 u32 name
+  offset and length, 16 u32 flags (bit 0 wide), 20 u32 zero, 24 u64 skin hash, 32 32 bytes zero.
+- **Skin joint (80 bytes):** 0 u32 node, 4 and 8 u32 name offset and length, 12 u32 zero, 16 f32 x16 inverse bind
+  matrix (column-major, `m[col * 4 + row]`). The order is the glTF `skin.joints` order, which the skin vertices index.
+- **Skin vertex:** narrow (a skin of at most 256 joints) 8 bytes: u8 x4 joint indices, then unorm8 x4 weights; wide
+  (257 to 1024 joints) 16 bytes: u16 x4 joints, then unorm16 x4 weights. The weights sum to exactly 255 (narrow) or 65535
+  (wide), strongest first; a vertex with no weight is joint 0 with the full weight.
+- **Skin hash:** XXH3-64 (seed 0) over the joint count, then per joint the name length, the name bytes and the 64 bytes of
+  the inverse bind matrix. The `GKAN` container records it so a skeleton only binds to the skin it was baked from.
+
+The baker keeps the four strongest of the source weights (quantised by largest remainder so they sum exactly), requires
+every joint index to be inside the skin and refuses a primitive of a skinned mesh that lacks `JOINTS_0` or `WEIGHTS_0`.
+A mesh used both with and without a skin by different nodes is an error. The vertex dedup, the optimiser passes and
+the index order treat the skin vertex as part of the vertex.
+
 ## Versioning
 
-Version 1 only. A reader rejects any other version, nonzero reserved or flag bits it does not know. Additive changes
-bump the version.
+Versions 1 and 2. A reader rejects any other version, nonzero reserved bits and flag bits its version does not know
+(version 2 adds primitive flag bit 5 and skin flag bit 0). Additive changes bump the version; a mesh that does not use
+a newer feature is still written in the oldest version that can hold it.

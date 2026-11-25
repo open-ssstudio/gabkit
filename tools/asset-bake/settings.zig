@@ -55,6 +55,16 @@ pub const Mesh = struct {
     /// Reorder triangles and vertices for the GPU: vertex cache, overdraw, vertex fetch (meshoptimizer). Off keeps the
     /// source order (vertices are still deduplicated).
     optimize: bool = true,
+    /// Skeletal animation bake (docs/formats/anim3d.md), used when the glTF has skins. ozz's optimiser thins the keys: a
+    /// joint's rotation, translation and scale may move by at most `anim_tolerance` meters measured at `anim_distance` meters
+    /// from the joint (ozz's defaults: 1 mm at 10 cm). Off keeps every key.
+    anim_optimize: bool = true,
+    anim_tolerance: f32 = 1e-3,
+    anim_distance: f32 = 0.1,
+    /// CUBICSPLINE channels are sampled at this rate (Hz) into linear keys.
+    anim_rate: u32 = 30,
+    /// Names of animations baked additive: a delta against the clip's own first keys, added on top of other layers.
+    anim_additive: []const []const u8 = &.{},
 };
 
 pub const ConfigTable = struct {

@@ -13,12 +13,14 @@ const settings = @import("settings.zig");
 const project = @import("project.zig");
 const cache = @import("cache.zig");
 const kinds = @import("kinds.zig");
+const anim_bake = @import("anim_bake.zig");
 const Context = kinds.Context;
 const Allocator = std.mem.Allocator;
 
 const mesh = gabkit.mesh;
 const fmt_ = mesh.format;
 const write = mesh.write;
+const gkan = gabkit.gkan;
 
 /// Extensions a file may require (`extensionsRequired`): they change what the data means, so any other is an error.
 /// Quantized accessors are read as floats by cgltf; emissive strength is folded into the factor.
@@ -51,6 +53,10 @@ fn bakeImpl(c: *Context, s: settings.Mesh) kinds.Error!cache.Object {
     if (parse_result != gltf.cgltf_result_success) return c.fail("not a valid glTF file: {s}", .{resultText(parse_result)});
     defer gltf.cgltf_free(parsed);
 
+    if (s.anim_rate == 0 or s.anim_rate > 1000) return c.fail("anim_rate must be 1 to 1000 Hz, not {d}", .{s.anim_rate});
+    if (!(s.anim_tolerance > 0) or !(s.anim_distance > 0) or !std.math.isFinite(s.anim_tolerance + s.anim_distance)) {
+        return c.fail("anim_tolerance and anim_distance must be positive finite numbers", .{});
+    }
     var b: Baker = .{ .c = c, .data = &parsed.*, .optimize = s.optimize, .notes = .init(c.a) };
     try b.checkExtensions();
     try b.loadBuffers();
@@ -61,6 +67,10 @@ fn bakeImpl(c: *Context, s: settings.Mesh) kinds.Error!cache.Object {
     try b.warnFile();
 
     try b.flattenNodes();
+    try b.bakeSkins();
+    if (b.skins.items.len == 0 and b.data.animations_count > 0) {
+        try b.warn("animations are ignored ({d} in the file) because no skinned mesh is baked; meshes are baked in their rest pose", .{b.data.animations_count});
+    }
     try b.bakeMeshes();
     try b.bakeMaterials();
 
@@ -70,16 +80,21 @@ fn bakeImpl(c: *Context, s: settings.Mesh) kinds.Error!cache.Object {
         .primitives = b.prims.items,
         .materials = b.materials.items,
         .images = b.images.items,
+        .skins = b.skins.items,
     }) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.TooLarge => return c.fail("the baked mesh is larger than 4 GiB", .{}),
         error.InvalidDescription => return c.fail("internal error: invalid mesh description", .{}),
     };
     // Parse what was written: the reader is the format's contract, so a bake that it rejects is a baker bug.
-    _ = mesh.Mesh.parse(blob) catch |e| return c.fail("internal error: the baked mesh does not validate: {s}", .{@errorName(e)});
+    const parsed_mesh = mesh.Mesh.parse(blob) catch |e| return c.fail("internal error: the baked mesh does not validate: {s}", .{@errorName(e)});
 
-    const entries = try c.a.alloc(cache.ObjEntry, 1);
+    const entries = try c.a.alloc(cache.ObjEntry, if (b.skins.items.len > 0) 2 else 1);
     entries[0] = .{ .id = c.asset.id, .kind = .mesh, .flags = 0, .payload = blob };
+    if (b.skins.items.len > 0) {
+        const container = try b.bakeAnimations(s, parsed_mesh);
+        entries[1] = .{ .id = assets.anim3dId(c.asset.id), .kind = .anim3d, .flags = 0, .payload = container };
+    }
     return .{ .entries = entries, .notes = b.notes.written(), .deps = try cache.normalizeDeps(c.a, b.deps.items) };
 }
 
@@ -127,7 +142,17 @@ const Baker = struct {
     material_map: []u32 = &.{},
     material_order: std.ArrayList(usize) = .empty,
     image_map: std.StringHashMapUnmanaged(u32) = .empty,
-    warned_skin: bool = false,
+    /// glTF node index to output node index (no_index: not in the baked scene).
+    node_map: []u32 = &.{},
+    /// glTF skin indices in output order, the output skin index of each glTF skin, and the skin descriptions.
+    skin_order: std.ArrayList(usize) = .empty,
+    skin_map: []u32 = &.{},
+    skins: std.ArrayList(write.SkinIn) = .empty,
+    /// Per output mesh: the skin its nodes use, and whether some node uses it without a skin.
+    mesh_skin: std.ArrayList(?u32) = .empty,
+    mesh_plain: std.ArrayList(bool) = .empty,
+    warned_joints1: bool = false,
+    warned_unskinned_joints: bool = false,
     warned_targets: bool = false,
     warned_uv1: bool = false,
     warned_color1: bool = false,
@@ -218,7 +243,6 @@ const Baker = struct {
     /// Features the baker drops, announced once per file.
     fn warnFile(b: *Baker) kinds.Error!void {
         const d = b.data;
-        if (d.animations_count > 0) try b.warn("animations are ignored ({d} in the file); meshes are baked in their rest pose", .{d.animations_count});
         var i: usize = 0;
         while (i < d.extensions_used_count) : (i += 1) {
             if (std.mem.eql(u8, cstr(d.extensions_used[i]), "KHR_texture_transform")) {
@@ -270,6 +294,10 @@ const Baker = struct {
         @memset(b.mesh_map, no_index);
         b.material_map = try b.c.a.alloc(u32, d.materials_count);
         @memset(b.material_map, no_index);
+        b.node_map = try b.c.a.alloc(u32, d.nodes_count);
+        @memset(b.node_map, no_index);
+        b.skin_map = try b.c.a.alloc(u32, d.skins_count);
+        @memset(b.skin_map, no_index);
 
         var roots: std.ArrayList([*c]gltf.cgltf_node) = .empty;
         const scene: [*c]gltf.cgltf_scene = if (d.scene != null) d.scene else if (d.scenes_count > 0) &d.scenes[0] else null;
@@ -291,10 +319,8 @@ const Baker = struct {
         while (stack.pop()) |fr| {
             const n = fr.node;
             const out_index: u32 = @intCast(b.nodes.items.len);
-            if (n.*.skin != null and !b.warned_skin) {
-                b.warned_skin = true;
-                try b.warn("skinned meshes are baked in their bind pose; skins and animations are not supported yet", .{});
-            }
+            const node_gi = (@intFromPtr(n) - @intFromPtr(d.nodes)) / @sizeOf(gltf.cgltf_node);
+            b.node_map[node_gi] = out_index;
             var node: write.NodeIn = .{ .parent = fr.parent, .name = try b.c.a.dupe(u8, cstr(n.*.name)) };
             try b.nodeTransform(n, &node);
             if (n.*.mesh != null) {
@@ -302,8 +328,29 @@ const Baker = struct {
                 if (b.mesh_map[gi] == no_index) {
                     b.mesh_map[gi] = @intCast(b.mesh_order.items.len);
                     try b.mesh_order.append(b.c.a, gi);
+                    try b.mesh_skin.append(b.c.a, null);
+                    try b.mesh_plain.append(b.c.a, false);
                 }
                 node.mesh = b.mesh_map[gi];
+                const mi: usize = node.mesh.?;
+                if (n.*.skin != null) {
+                    const sgi = (@intFromPtr(n.*.skin) - @intFromPtr(d.skins)) / @sizeOf(gltf.cgltf_skin);
+                    if (b.skin_map[sgi] == no_index) {
+                        b.skin_map[sgi] = @intCast(b.skin_order.items.len);
+                        try b.skin_order.append(b.c.a, sgi);
+                    }
+                    const os = b.skin_map[sgi];
+                    if (b.mesh_plain.items[mi] or (b.mesh_skin.items[mi] != null and b.mesh_skin.items[mi].? != os)) {
+                        return b.fail("mesh '{s}' is used by nodes with different skins, or by both skinned and unskinned nodes; the baker needs one skin per mesh (duplicate the mesh in the source)", .{cstr(d.meshes[gi].name)});
+                    }
+                    b.mesh_skin.items[mi] = os;
+                    node.skin = os;
+                } else {
+                    if (b.mesh_skin.items[mi] != null) {
+                        return b.fail("mesh '{s}' is used by nodes with different skins, or by both skinned and unskinned nodes; the baker needs one skin per mesh (duplicate the mesh in the source)", .{cstr(d.meshes[gi].name)});
+                    }
+                    b.mesh_plain.items[mi] = true;
+                }
             }
             try b.nodes.append(b.c.a, node);
             var k = n.*.children_count;
@@ -347,13 +394,93 @@ const Baker = struct {
 
     // --- meshes ----------------------------------------------------------------------------------------------------
 
+    /// The skin tables of the skins that skinned nodes use: joints (as output nodes) and inverse bind matrices.
+    fn bakeSkins(b: *Baker) kinds.Error!void {
+        const d = b.data;
+        const a = b.c.a;
+        for (b.skin_order.items) |gi| {
+            const sk: *gltf.cgltf_skin = @ptrCast(&d.skins[gi]);
+            const sname = cstr(sk.name);
+            const n = sk.joints_count;
+            if (n == 0 or n > fmt_.max_skin_joints) return b.fail("skin '{s}' has {d} joints; the limit is {d}", .{ sname, n, fmt_.max_skin_joints });
+            var ibm: ?[]f32 = null;
+            if (sk.inverse_bind_matrices != null) {
+                const acc = sk.inverse_bind_matrices;
+                if (acc.*.type != gltf.cgltf_type_mat4 or acc.*.count != n) return b.fail("skin '{s}': inverseBindMatrices must be {d} mat4 elements", .{ sname, n });
+                const buf = try a.alloc(f32, n * 16);
+                if (gltf.cgltf_accessor_unpack_floats(acc, buf.ptr, buf.len) != buf.len) return b.fail("skin '{s}': the inverse bind matrices could not be read", .{sname});
+                for (buf) |x| if (!std.math.isFinite(x)) return b.fail("skin '{s}' has a non-finite inverse bind matrix", .{sname});
+                ibm = buf;
+            }
+            const joints = try a.alloc(write.SkinJointIn, n);
+            var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
+            for (joints, 0..) |*j, i| {
+                const jn = sk.joints[i];
+                const ngi = (@intFromPtr(jn) - @intFromPtr(d.nodes)) / @sizeOf(gltf.cgltf_node);
+                const on = b.node_map[ngi];
+                if (on == no_index) return b.fail("skin '{s}': joint '{s}' is not part of the exported scene", .{ sname, cstr(jn.*.name) });
+                if ((try seen.getOrPut(a, on)).found_existing) return b.fail("skin '{s}' lists joint '{s}' twice", .{ sname, cstr(jn.*.name) });
+                j.* = .{ .node = on, .name = try a.dupe(u8, cstr(jn.*.name)), .ibm = if (ibm) |buf| buf[i * 16 ..][0..16].* else .{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 } };
+            }
+            try b.skins.append(a, .{ .name = try a.dupe(u8, sname), .joints = joints });
+        }
+    }
+
+    fn bakeAnimations(b: *Baker, s: settings.Mesh, parsed: mesh.Mesh) kinds.Error![]const u8 {
+        const a = b.c.a;
+        const sink: anim_bake.Sink = .{ .c = b.c, .notes = &b.notes };
+        const used = try a.alloc(bool, b.data.animations_count);
+        @memset(used, false);
+        const opt: anim_bake.AnimationSettings = .{
+            .optimize = s.anim_optimize,
+            .tolerance = s.anim_tolerance,
+            .distance = s.anim_distance,
+            .rate = s.anim_rate,
+            .additive = s.anim_additive,
+        };
+        const skeletons = try a.alloc(gkan.SkeletonIn, b.skins.items.len);
+        for (b.skins.items, skeletons, 0..) |skin, *out, si| {
+            const skel = try anim_bake.bakeSkeleton(sink, b.nodes.items, skin);
+            const clips = try anim_bake.bakeAnimations(sink, b.data, b.node_map, skel, opt, used);
+            out.* = .{
+                .name = if (skin.name.len != 0) skin.name else try std.fmt.allocPrint(a, "skin{d}", .{si}),
+                .skin = @intCast(si),
+                .skin_hash = parsed.skin(@intCast(si)).hash,
+                .joint_count = skel.joint_count,
+                .skin_to_joint = skel.skin_to_joint,
+                .payload = skel.payload,
+                .animations = clips,
+            };
+        }
+        for (s.anim_additive) |want| {
+            var found = false;
+            for (b.data.animations[0..b.data.animations_count], 0..) |an, i| {
+                const nm: []const u8 = if (an.name != null and cstr(an.name).len != 0) cstr(an.name) else try std.fmt.allocPrint(a, "animation{d}", .{i});
+                if (std.mem.eql(u8, nm, want)) found = true;
+            }
+            if (!found) try b.warn("anim_additive names '{s}', but the file has no animation of that name", .{want});
+        }
+        for (used, 0..) |u, i| if (!u and b.animationHasChannels(i)) {
+            try b.warn("animation '{s}' drives no joint of a baked skin and is ignored", .{cstr(b.data.animations[i].name)});
+        };
+        return gkan.build(a, .{ .skeletons = skeletons }) catch |e| switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.TooLarge => b.fail("the baked animation container is larger than 4 GiB", .{}),
+            error.InvalidDescription => b.fail("internal error: invalid animation container description", .{}),
+        };
+    }
+
+    fn animationHasChannels(b: *Baker, i: usize) bool {
+        return b.data.animations[i].channels_count > 0;
+    }
+
     fn bakeMeshes(b: *Baker) kinds.Error!void {
-        for (b.mesh_order.items) |gi| {
+        for (b.mesh_order.items, 0..) |gi, mi| {
             const m: *gltf.cgltf_mesh = @ptrCast(&b.data.meshes[gi]);
             const first: u32 = @intCast(b.prims.items.len);
             var p: usize = 0;
             while (p < m.primitives_count) : (p += 1) {
-                try b.bakePrimitive(m, @ptrCast(&m.primitives[p]), p);
+                try b.bakePrimitive(m, @ptrCast(&m.primitives[p]), p, b.mesh_skin.items[mi]);
             }
             try b.meshes.append(b.c.a, .{
                 .name = try b.c.a.dupe(u8, cstr(m.name)),
@@ -363,7 +490,7 @@ const Baker = struct {
         }
     }
 
-    fn bakePrimitive(b: *Baker, m: *gltf.cgltf_mesh, p: *gltf.cgltf_primitive, pi: usize) kinds.Error!void {
+    fn bakePrimitive(b: *Baker, m: *gltf.cgltf_mesh, p: *gltf.cgltf_primitive, pi: usize, skin: ?u32) kinds.Error!void {
         const c = b.c;
         const a = c.a;
         const mname = cstr(m.name);
@@ -379,6 +506,8 @@ const Baker = struct {
         var tan_acc: [*c]const gltf.cgltf_accessor = null;
         var uv_acc: [*c]const gltf.cgltf_accessor = null;
         var col_acc: [*c]const gltf.cgltf_accessor = null;
+        var joints_acc: [*c]const gltf.cgltf_accessor = null;
+        var weights_acc: [*c]const gltf.cgltf_accessor = null;
         var ai: usize = 0;
         while (ai < p.attributes_count) : (ai += 1) {
             const at = &p.attributes[ai];
@@ -397,6 +526,15 @@ const Baker = struct {
                         b.warned_color1 = true;
                         try b.warn("colour sets after COLOR_0 are ignored", .{});
                     }
+                },
+                gltf.cgltf_attribute_type_joints => {
+                    if (at.index == 0) joints_acc = at.data else if (!b.warned_joints1) {
+                        b.warned_joints1 = true;
+                        try b.warn("JOINTS_1 and WEIGHTS_1 are ignored: at most four influences per vertex are baked", .{});
+                    }
+                },
+                gltf.cgltf_attribute_type_weights => if (at.index == 0) {
+                    weights_acc = at.data;
                 },
                 else => {},
             }
@@ -417,6 +555,26 @@ const Baker = struct {
             col_comps = gltf.cgltf_num_components(col_acc.*.type);
             if (col_comps != 3 and col_comps != 4) return b.fail("mesh '{s}': COLOR_0 must be a vec3 or vec4", .{mname});
             if (col_acc.*.count != vcount) return b.fail("mesh '{s}': COLOR_0 has {d} elements, POSITION {d}", .{ mname, col_acc.*.count, vcount });
+        }
+
+        var skin_vertices: []u8 = &.{};
+        var skin_stride: usize = 0;
+        if (skin) |si| {
+            if (joints_acc == null or weights_acc == null) return b.fail("mesh '{s}' primitive {d} is skinned but has no JOINTS_0 and WEIGHTS_0", .{ mname, pi });
+            try b.expectAccessor(joints_acc, gltf.cgltf_type_vec4, "JOINTS_0", mname, vcount);
+            try b.expectAccessor(weights_acc, gltf.cgltf_type_vec4, "WEIGHTS_0", mname, vcount);
+            if (joints_acc.*.component_type != gltf.cgltf_component_type_r_8u and joints_acc.*.component_type != gltf.cgltf_component_type_r_16u) {
+                return b.fail("mesh '{s}': JOINTS_0 must be unsigned byte or unsigned short", .{mname});
+            }
+            const joint_count: u32 = @intCast(b.skins.items[si].joints.len);
+            const wide = fmt_.skinIsWide(joint_count);
+            skin_stride = fmt_.skinVertexStride(wide);
+            skin_vertices = try b.packSkin(joints_acc, weights_acc, vcount, joint_count, wide, mname, pi);
+        } else if (joints_acc != null or weights_acc != null) {
+            if (!b.warned_unskinned_joints) {
+                b.warned_unskinned_joints = true;
+                try b.warn("mesh '{s}' has JOINTS_0 or WEIGHTS_0 but no node skins it; the joints are ignored", .{mname});
+            }
         }
 
         const pos = try b.unpack(pos_acc, 3, mname);
@@ -496,11 +654,15 @@ const Baker = struct {
             }
         }
 
-        // Pack: 40 bytes per corner (format.vertex_stride).
-        const packed_corners = try a.alloc(u8, n * fmt_.vertex_stride);
+        // Pack: 40 bytes per corner (format.vertex_stride), then a skinned primitive's skin bytes. The skin stream travels with
+        // its vertex through deduplication and reordering as one interleaved record, then is split off again, so a static
+        // mesh (stride 40, no skin bytes) takes exactly the path it always did.
+        const cstride = fmt_.vertex_stride + skin_stride;
+        const packed_corners = try a.alloc(u8, n * cstride);
         @memset(packed_corners, 0);
         for (0..n) |k| {
-            const v = packed_corners[k * fmt_.vertex_stride ..][0..fmt_.vertex_stride];
+            if (skin_stride != 0) @memcpy(packed_corners[k * cstride + fmt_.vertex_stride ..][0..skin_stride], skin_vertices[src_idx[k] * skin_stride ..][0..skin_stride]);
+            const v = packed_corners[k * cstride ..][0..fmt_.vertex_stride];
             for (0..3) |q| putF32(v, fmt_.vertex_position_offset + q * 4, cpos[k * 3 + q]);
             for (0..3) |q| putSnorm(v, fmt_.vertex_normal_offset + q * 2, cnrm[k * 3 + q]);
             for (0..3) |q| putSnorm(v, fmt_.vertex_tangent_offset + q * 2, ctan[k * 4 + q]);
@@ -515,21 +677,34 @@ const Baker = struct {
 
         // Deduplicate to an indexed mesh, then reorder for the GPU.
         const remap = try a.alloc(u32, n);
-        const unique = mo.meshopt_generateVertexRemap(remap.ptr, null, n, packed_corners.ptr, n, fmt_.vertex_stride);
+        const unique = mo.meshopt_generateVertexRemap(remap.ptr, null, n, packed_corners.ptr, n, cstride);
         const idx = try a.alloc(u32, n);
         mo.meshopt_remapIndexBuffer(idx.ptr, null, n, remap.ptr);
-        var verts = try a.alignedAlloc(u8, .@"4", unique * fmt_.vertex_stride);
-        mo.meshopt_remapVertexBuffer(verts.ptr, packed_corners.ptr, n, fmt_.vertex_stride, remap.ptr);
+        var verts = try a.alignedAlloc(u8, .@"4", unique * cstride);
+        mo.meshopt_remapVertexBuffer(verts.ptr, packed_corners.ptr, n, cstride, remap.ptr);
         var vcount_out = unique;
         if (b.optimize) {
             mo.meshopt_optimizeVertexCache(idx.ptr, idx.ptr, n, vcount_out);
-            mo.meshopt_optimizeOverdraw(idx.ptr, idx.ptr, n, @ptrCast(@alignCast(verts.ptr)), vcount_out, fmt_.vertex_stride, 1.05);
+            // The position is the first three floats of each record, so the interleaved stride works as it is.
+            mo.meshopt_optimizeOverdraw(idx.ptr, idx.ptr, n, @ptrCast(@alignCast(verts.ptr)), vcount_out, cstride, 1.05);
             const fetched = try a.alignedAlloc(u8, .@"4", verts.len);
-            vcount_out = mo.meshopt_optimizeVertexFetch(fetched.ptr, idx.ptr, n, verts.ptr, vcount_out, fmt_.vertex_stride);
-            verts = fetched[0 .. vcount_out * fmt_.vertex_stride];
+            vcount_out = mo.meshopt_optimizeVertexFetch(fetched.ptr, idx.ptr, n, verts.ptr, vcount_out, cstride);
+            verts = fetched[0 .. vcount_out * cstride];
+        }
+        var split_skin: []const u8 = &.{};
+        if (skin_stride != 0) {
+            const geo = try a.alignedAlloc(u8, .@"4", vcount_out * fmt_.vertex_stride);
+            const sk = try a.alloc(u8, vcount_out * skin_stride);
+            for (0..vcount_out) |k| {
+                @memcpy(geo[k * fmt_.vertex_stride ..][0..fmt_.vertex_stride], verts[k * cstride ..][0..fmt_.vertex_stride]);
+                @memcpy(sk[k * skin_stride ..][0..skin_stride], verts[k * cstride + fmt_.vertex_stride ..][0..skin_stride]);
+            }
+            verts = geo;
+            split_skin = sk;
+            flags |= fmt_.prim_skinned;
         }
 
-        var out: write.PrimitiveIn = .{ .flags = flags, .vertices = verts, .indices = undefined };
+        var out: write.PrimitiveIn = .{ .flags = flags, .vertices = verts, .indices = undefined, .skin = skin, .skin_vertices = split_skin };
         if (vcount_out <= 65535) {
             const small = try a.alloc(u16, n);
             for (small, idx) |*d, s| d.* = @intCast(s);
@@ -544,6 +719,74 @@ const Baker = struct {
             out.material = b.material_map[mi];
         }
         try b.prims.append(a, out);
+    }
+
+    /// Skin vertex stream of one primitive: per vertex four joint indices and four weights, strongest first, renormalised to
+    /// sum to 255 (8-bit) or 65535 (16-bit). Zero weights keep joint 0; a vertex with no weight binds fully to joint 0.
+    fn packSkin(b: *Baker, jacc: [*c]const gltf.cgltf_accessor, wacc: [*c]const gltf.cgltf_accessor, vcount: usize, joint_count: u32, wide: bool, mname: []const u8, pi: usize) kinds.Error![]u8 {
+        const stride = fmt_.skinVertexStride(wide);
+        const out = try b.c.a.alloc(u8, vcount * stride);
+        const w = try b.unpack(wacc, 4, mname);
+        const total: u32 = if (wide) fmt_.skin_weight_sum_wide else fmt_.skin_weight_sum_narrow;
+        for (0..vcount) |v| {
+            var idx: [4]u32 = undefined;
+            if (gltf.cgltf_accessor_read_uint(jacc, v, &idx, 4) == 0) return b.fail("mesh '{s}': JOINTS_0 could not be read", .{mname});
+            var inf: [4]struct { j: u32, w: f32 } = undefined;
+            var n: usize = 0;
+            var sum: f32 = 0;
+            for (0..4) |q| {
+                const wq = w[v * 4 + q];
+                if (!std.math.isFinite(wq) or wq < 0) return b.fail("mesh '{s}' primitive {d}: vertex {d} has a negative or non-finite joint weight", .{ mname, pi, v });
+                if (wq == 0) continue;
+                if (idx[q] >= joint_count) return b.fail("mesh '{s}' primitive {d}: vertex {d} uses joint {d}, but the skin has {d} joints", .{ mname, pi, v, idx[q], joint_count });
+                inf[n] = .{ .j = idx[q], .w = wq };
+                n += 1;
+                sum += wq;
+            }
+            if (n == 0) {
+                inf[0] = .{ .j = 0, .w = 1 };
+                n = 1;
+                sum = 1;
+            }
+            // Strongest first (stable): a fixed order makes equal vertices byte-equal for deduplication.
+            var i: usize = 1;
+            while (i < n) : (i += 1) {
+                const x = inf[i];
+                var k = i;
+                while (k > 0 and inf[k - 1].w < x.w) : (k -= 1) inf[k] = inf[k - 1];
+                inf[k] = x;
+            }
+            // Largest remainder: weights sum to exactly `total`.
+            var q: [4]u32 = .{ 0, 0, 0, 0 };
+            var frac: [4]f32 = .{ 0, 0, 0, 0 };
+            var given: u32 = 0;
+            for (0..n) |k| {
+                const exact = inf[k].w / sum * @as(f32, @floatFromInt(total));
+                q[k] = @intFromFloat(@floor(exact));
+                frac[k] = exact - @floor(exact);
+                given += q[k];
+            }
+            while (given < total) : (given += 1) {
+                var best: usize = 0;
+                for (1..n) |k| if (frac[k] > frac[best]) {
+                    best = k;
+                };
+                q[best] += 1;
+                frac[best] = -1;
+            }
+            const rec = out[v * stride ..][0..stride];
+            @memset(rec, 0);
+            for (0..n) |k| {
+                if (wide) {
+                    std.mem.writeInt(u16, rec[k * 2 ..][0..2], @intCast(inf[k].j), .little);
+                    std.mem.writeInt(u16, rec[8 + k * 2 ..][0..2], @intCast(q[k]), .little);
+                } else {
+                    rec[k] = @intCast(inf[k].j);
+                    rec[4 + k] = @intCast(q[k]);
+                }
+            }
+        }
+        return out;
     }
 
     fn expectAccessor(b: *Baker, acc: [*c]const gltf.cgltf_accessor, want: gltf.cgltf_type, name: []const u8, mname: []const u8, count: usize) kinds.Error!void {

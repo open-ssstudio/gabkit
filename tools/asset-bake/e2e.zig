@@ -318,6 +318,7 @@ fn checkPacks(a: Allocator, main_bytes: []const u8, boot_bytes: []const u8, ids:
     // Meshes: hierarchy kept, one material per primitive, generated tangents flagged, bounds present.
     const mesh = gk_mesh;
     const cube = try mesh.Mesh.parse(main_pack.find(assets.idOfPath("models/cube.gltf")).?.payload);
+    try expect(cube.version == 1, "a static mesh is still GKMS version 1", .{});
     try expect(cube.node_count == 2 and cube.node(1).parent.? == 0 and cube.node(1).mesh.? == 0, "cube.gltf keeps its node hierarchy", .{});
     try expect(cube.image_count == 1 and std.mem.eql(u8, cube.image(0).uri, "textures/hero.png") and cube.material(0).texture(.base_color).srgb and !cube.material(0).texture(.normal).srgb, "cube.gltf's image is root-relative; its base-colour slot is sRGB, the normal slot is not", .{});
     const cp = cube.primitive(0);

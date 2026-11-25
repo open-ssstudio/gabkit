@@ -36,6 +36,8 @@ pub const Kind = enum(u8) {
     raw = 13,
     /// `GKMS` static mesh (`gk_mesh`, docs/formats/mesh.md).
     mesh = 14,
+    /// `GKAN` 3D skeleton and animation container (`gk_gkan`, docs/formats/anim3d.md), baked from a skinned glTF beside its mesh.
+    anim3d = 15,
 };
 
 /// Entry flag bits (`Asset.flags`). Which bits mean something depends on the kind.
@@ -75,6 +77,11 @@ pub fn pageId(set: Id, index: u32, astc: bool) Id {
     var buf: [32]u8 = undefined;
     const name = std.fmt.bufPrint(&buf, "page-{d}.{s}", .{ index, if (astc) "astc" else "png" }) catch unreachable;
     return subId(set, name);
+}
+
+/// The id of the `anim3d` entry of a skinned glTF: `subId(mesh_id, "anim3d")`.
+pub fn anim3dId(mesh: Id) Id {
+    return subId(mesh, "anim3d");
 }
 
 /// The id of the blob of locale `code` of a loc catalog.

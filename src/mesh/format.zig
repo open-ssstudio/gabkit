@@ -1,16 +1,39 @@
 //! The GKMS mesh format: constants and layout shared by the reader and the writer. Spec: docs/formats/mesh.md.
 //! All integers and floats are little-endian; every section starts on a 16-byte boundary.
 
+const std = @import("std");
+
 pub const magic = "GKMS".*;
+/// Version 1: static meshes. A mesh with no skins is always written as version 1 (byte-identical to what G3-1 wrote).
 pub const format_version: u16 = 1;
+/// Version 2 adds skins (docs/formats/mesh.md "Skins"): a longer header, the skin and skin-joint tables, a skin reference
+/// on nodes and a skin vertex stream on primitives. The reader takes both.
+pub const format_version_skin: u16 = 2;
 pub const alignment = 16;
 
 pub const header_size = 64;
+pub const header_size_v2 = 80;
 pub const node_size = 64;
 pub const mesh_size = 64;
 pub const primitive_size = 64;
 pub const material_size = 112;
 pub const image_size = 16;
+pub const skin_size = 64;
+pub const skin_joint_size = 80;
+
+/// Most joints in one skin. The runtime skeleton (ozz) holds at most 1024 joints including the ancestors of the skin's joints.
+pub const max_skin_joints = 1024;
+/// A skin with at most this many joints stores 8-bit joint indices and 8-bit weights (8-byte skin vertex); a larger skin
+/// stores 16-bit ones (16-byte skin vertex).
+pub const skin_narrow_max_joints = 256;
+pub const skin_vertex_stride_narrow = 8;
+pub const skin_vertex_stride_wide = 16;
+/// Influences per vertex.
+pub const skin_influences = 4;
+/// The weights of a skin vertex sum to exactly this (255 narrow, 65535 wide).
+pub const skin_weight_sum_narrow: u32 = 255;
+pub const skin_weight_sum_wide: u32 = 65535;
+pub const skin_flag_wide: u32 = 1 << 0;
 
 /// "No reference": node parent, node mesh, primitive material, material texture image.
 pub const none: u32 = 0xFFFF_FFFF;
@@ -28,7 +51,10 @@ pub const prim_has_color: u32 = 1 << 1;
 pub const prim_generated_normals: u32 = 1 << 2;
 pub const prim_generated_tangents: u32 = 1 << 3;
 pub const prim_has_uv: u32 = 1 << 4;
+/// Version 2: the primitive has a skin vertex stream (`skin_vertex_off`) and names its skin.
+pub const prim_skinned: u32 = 1 << 5;
 pub const prim_known_flags: u32 = prim_index32 | prim_has_color | prim_generated_normals | prim_generated_tangents | prim_has_uv;
+pub const prim_known_flags_v2: u32 = prim_known_flags | prim_skinned;
 
 pub const AlphaMode = enum(u2) { @"opaque" = 0, mask = 1, blend = 2 };
 pub const material_double_sided: u32 = 1 << 2;
@@ -60,8 +86,44 @@ pub const Error = error{
     BadPrimitive,
     BadMaterial,
     BadIndex,
+    BadSkin,
 };
 
 pub fn alignUp(n: u64) u64 {
     return (n + (alignment - 1)) & ~@as(u64, alignment - 1);
 }
+
+pub fn skinVertexStride(wide: bool) u32 {
+    return if (wide) skin_vertex_stride_wide else skin_vertex_stride_narrow;
+}
+
+pub fn skinIsWide(joint_count: u32) bool {
+    return joint_count > skin_narrow_max_joints;
+}
+
+/// The identity of a skin: XXH3-64 over the joint count and, per joint, the name length, the name and the 64 bytes of
+/// its inverse bind matrix. The GKAN animation container records it, so a skeleton is only ever bound to the skin it was
+/// baked from.
+pub const SkinHasher = struct {
+    h: std.hash.XxHash3,
+
+    pub fn init(joint_count: u32) SkinHasher {
+        var h = std.hash.XxHash3.init(0);
+        var n: [4]u8 = undefined;
+        std.mem.writeInt(u32, &n, joint_count, .little);
+        h.update(&n);
+        return .{ .h = h };
+    }
+
+    pub fn addJoint(s: *SkinHasher, name: []const u8, ibm_le: *const [64]u8) void {
+        var n: [4]u8 = undefined;
+        std.mem.writeInt(u32, &n, @intCast(name.len), .little);
+        s.h.update(&n);
+        s.h.update(name);
+        s.h.update(ibm_le);
+    }
+
+    pub fn final(s: *SkinHasher) u64 {
+        return s.h.final();
+    }
+};

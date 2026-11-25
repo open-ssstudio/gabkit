@@ -409,6 +409,33 @@ pub fn build(b: *std.Build) void {
     hdr_check.setCwd(b.path(".."));
     test_step.dependOn(&hdr_check.step);
     // The 3D renderer demo (G3-1): `--shot`, `--video`, `--bench`, and `--check` for pixel probes and asserts.
+    // The skeletal animation demo (G3-2): headless, bakes a generated glTF with the baker and evaluates the clips. It builds
+    // its own GabKit instance (the mesh baker and the animation runtime are off by default for a dependency) and needs no SDL.
+    const anim_gabkit = b.dependency("gabkit", .{ .target = native.host.resolved_target.?, .optimize = .ReleaseSafe, .mesh = true, .anim3d = true });
+    const anim3d_demo = b.addExecutable(.{ .name = "anim3d-demo", .root_module = b.createModule(.{
+        .root_source_file = b.path("tools/anim3d-demo.zig"),
+        .target = native.host.resolved_target.?,
+        .optimize = .ReleaseSafe,
+        .imports = &.{
+            .{ .name = "gabkit_anim3d", .module = anim_gabkit.module("gk_anim3d") },
+            .{ .name = "fixture_gltf", .module = b.createModule(.{ .root_source_file = anim_gabkit.path("tools/asset-bake/fixture_gltf.zig") }) },
+            .{ .name = "gk_assets", .module = anim_gabkit.module("gk_assets") },
+            .{ .name = "gk_mesh", .module = anim_gabkit.module("gk_mesh") },
+        },
+    }) });
+    b.installArtifact(anim3d_demo);
+    const anim3d_run = b.addRunArtifact(anim3d_demo);
+    anim3d_run.addFileArg(anim_gabkit.namedLazyPath("gk-asset-bake"));
+    anim3d_run.addPassthruArgs();
+    anim3d_run.stdio = .inherit;
+    anim3d_run.setCwd(b.path("."));
+    b.step("anim3d-demo", "Bake a generated skinned glTF and evaluate its clips: anim3d-demo -- [--shot out.png] [--work DIR]").dependOn(&anim3d_run.step);
+    const anim3d_check = b.addRunArtifact(anim3d_demo);
+    anim3d_check.addFileArg(anim_gabkit.namedLazyPath("gk-asset-bake"));
+    anim3d_check.addArgs(&.{ "--check", "--work", "artifacts/anim3d-demo-check" });
+    anim3d_check.stdio = .inherit;
+    anim3d_check.setCwd(b.path("."));
+    test_step.dependOn(&anim3d_check.step);
     const scene3d_demo = addScene3dDemo(b, native);
     b.installArtifact(scene3d_demo);
     const scene3d_run = b.addRunArtifact(scene3d_demo);

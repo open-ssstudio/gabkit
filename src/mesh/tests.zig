@@ -143,7 +143,8 @@ test "bad headers and entries name their error" {
     defer a.free(blob);
     const m = try Mesh.parse(blob);
     try expectParseError(blob, 0, u32, 0, error.BadMagic);
-    try expectParseError(blob, 4, u16, 2, error.UnsupportedVersion);
+    try expectParseError(blob, 4, u16, 3, error.UnsupportedVersion);
+    try expectParseError(blob, 4, u16, 0, error.UnsupportedVersion);
     try expectParseError(blob, 6, u16, 1, error.BadFlags);
     try expectParseError(blob, 8, u32, @intCast(blob.len + 16), error.BadSize);
     try expectParseError(blob, 12, u32, 3, error.BadOffset); // node count no longer fits the section table
@@ -191,8 +192,15 @@ test "bad headers and entries name their error" {
 
 test "no byte flip can crash the parser or an accessor" {
     const a = std.testing.allocator;
-    const blob = try sample(a);
-    defer a.free(blob);
+    const plain = try sample(a);
+    defer a.free(plain);
+    try flipEverything(a, plain);
+    const skinned = try skinnedSample(a, 3);
+    defer a.free(skinned);
+    try flipEverything(a, skinned);
+}
+
+fn flipEverything(a: std.mem.Allocator, blob: []const u8) !void {
     const copy = try a.dupe(u8, blob);
     defer a.free(copy);
     var i: usize = 0;
@@ -210,6 +218,13 @@ test "no byte flip can crash the parser or an accessor" {
                     _ = m.primitive(k);
                     _ = m.vertexBytes(k);
                     _ = m.indexBytes(k);
+                    _ = m.skinVertexBytes(k);
+                }
+                k = 0;
+                while (k < m.skin_count) : (k += 1) {
+                    const sk = m.skin(k);
+                    var q: u32 = 0;
+                    while (q < sk.joint_count) : (q += 1) _ = m.skinJoint(k, q);
                 }
                 k = 0;
                 while (k < m.material_count) : (k += 1) _ = m.material(k);
@@ -235,4 +250,183 @@ test "format v1 layout is pinned" {
     const blob = try sample(std.testing.allocator);
     defer std.testing.allocator.free(blob);
     try std.testing.expectEqual(@as(u64, 16805373291337581230), std.hash.XxHash3.hash(0, blob));
+}
+
+/// A quad skinned by `joint_count` joints: a root, then a chain below it; vertex 0 is rigid to joint 0, vertex 1 is shared
+/// by joints 0 and 1 (75/25), vertex 2 has three influences and vertex 3 four.
+fn skinnedSample(a: std.mem.Allocator, joint_count: u32) ![]u8 {
+    std.debug.assert(joint_count >= 2);
+    const wide = f.skinIsWide(joint_count);
+    const stride = f.skinVertexStride(wide);
+    var quad: [4 * f.vertex_stride]u8 = @splat(0);
+    putVertex(&quad, 0, .{ -1, 0, 0 }, .{ 0, 0 });
+    putVertex(&quad, 1, .{ 1, 0, 0 }, .{ 1, 0 });
+    putVertex(&quad, 2, .{ 1, 1, 0 }, .{ 1, 1 });
+    putVertex(&quad, 3, .{ -1, 1, 0 }, .{ 0, 1 });
+    const sums: [2]u32 = .{ f.skin_weight_sum_narrow, f.skin_weight_sum_wide };
+    const total = sums[@intFromBool(wide)];
+    const cases = [4][4]u32{ .{ 0, 0, 0, 0 }, .{ 0, 1, 0, 0 }, .{ 0, 1, 1, 0 }, .{ 0, 1, 1, 0 } };
+    const weights = [4][4]u32{
+        .{ total, 0, 0, 0 },
+        .{ total * 3 / 4, total - total * 3 / 4, 0, 0 },
+        .{ total / 2, total / 4, total - total / 2 - total / 4, 0 },
+        .{ total / 4, total / 4, total / 4, total - 3 * (total / 4) },
+    };
+    const sv = try a.alloc(u8, 4 * stride);
+    defer a.free(sv);
+    for (0..4) |v| {
+        for (0..4) |q| {
+            const e = sv[v * stride ..][0..stride];
+            if (wide) {
+                std.mem.writeInt(u16, e[q * 2 ..][0..2], @intCast(cases[v][q]), .little);
+                std.mem.writeInt(u16, e[8 + q * 2 ..][0..2], @intCast(weights[v][q]), .little);
+            } else {
+                e[q] = @intCast(cases[v][q]);
+                e[4 + q] = @intCast(weights[v][q]);
+            }
+        }
+    }
+    const nodes = try a.alloc(w.NodeIn, joint_count + 1);
+    defer a.free(nodes);
+    const joints = try a.alloc(w.SkinJointIn, joint_count);
+    defer a.free(joints);
+    nodes[0] = .{ .name = "skinned", .mesh = 0, .skin = 0 };
+    for (0..joint_count) |j| {
+        nodes[1 + j] = .{ .name = "bone", .parent = if (j == 0) null else @intCast(j), .translation = .{ 0, @floatFromInt(j), 0 } };
+        var ibm: [16]f32 = .{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, -@as(f32, @floatFromInt(j)), 0, 1 };
+        ibm[12] = 0.5 * @as(f32, @floatFromInt(j));
+        joints[j] = .{ .node = @intCast(1 + j), .name = "bone", .ibm = ibm };
+    }
+    return w.build(a, .{
+        .nodes = nodes,
+        .meshes = &.{.{ .name = "skin mesh", .first_primitive = 0, .primitive_count = 1 }},
+        .primitives = &.{.{ .vertices = &quad, .indices = .{ .u16 = &.{ 0, 1, 2, 0, 2, 3 } }, .skin = 0, .skin_vertices = sv }},
+        .skins = &.{.{ .name = "rig", .joints = joints }},
+    });
+}
+
+test "a skinned mesh is version 2 and round trips" {
+    const a = std.testing.allocator;
+    const blob = try skinnedSample(a, 3);
+    defer a.free(blob);
+    const m = try Mesh.parse(blob);
+    try std.testing.expectEqual(@as(u16, 2), m.version);
+    try std.testing.expectEqual(@as(u32, 1), m.skin_count);
+    const sk = m.skin(0);
+    try std.testing.expectEqualStrings("rig", sk.name);
+    try std.testing.expectEqual(@as(u32, 3), sk.joint_count);
+    try std.testing.expect(!sk.wide);
+    try std.testing.expectEqual(@as(?u32, 0), m.node(0).skin);
+    try std.testing.expectEqual(@as(?u32, null), m.node(1).skin);
+    const j2 = m.skinJoint(0, 2);
+    try std.testing.expectEqual(@as(u32, 3), j2.node);
+    try std.testing.expectEqual(@as(f32, 1.0), j2.ibm[12]);
+    try std.testing.expectEqual(@as(f32, -2.0), j2.ibm[13]);
+    const p = m.primitive(0);
+    try std.testing.expectEqual(@as(?u32, 0), p.skin);
+    try std.testing.expect(p.flags & f.prim_skinned != 0);
+    const sv = m.skinVertexBytes(0);
+    try std.testing.expectEqual(@as(usize, 4 * 8), sv.len);
+    try std.testing.expectEqual(@as(u8, 255), sv[4]);
+    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(sv.ptr) % 1);
+    // Same input, same bytes.
+    const again = try skinnedSample(a, 3);
+    defer a.free(again);
+    try std.testing.expectEqualSlices(u8, blob, again);
+}
+
+test "a skin of more than 256 joints stores 16-bit joints and weights" {
+    const a = std.testing.allocator;
+    const blob = try skinnedSample(a, 300);
+    defer a.free(blob);
+    const m = try Mesh.parse(blob);
+    const sk = m.skin(0);
+    try std.testing.expect(sk.wide and sk.joint_count == 300);
+    try std.testing.expectEqual(@as(usize, 4 * 16), m.skinVertexBytes(0).len);
+}
+
+test "a static mesh is still written as version 1" {
+    const a = std.testing.allocator;
+    const blob = try sample(a);
+    defer a.free(blob);
+    try std.testing.expectEqual(@as(u16, 1), (try Mesh.parse(blob)).version);
+    try std.testing.expect((try Mesh.parse(blob)).primitive(0).skin == null);
+}
+
+test "malformed skins are rejected" {
+    const a = std.testing.allocator;
+    const blob = try skinnedSample(a, 3);
+    defer a.free(blob);
+    const m = try Mesh.parse(blob);
+    const sk0 = m.skins_off;
+    const j0 = m.skin_joints_off;
+    const p0 = m.primitives_off;
+    const sv_off = std.mem.readInt(u32, blob[p0 + 48 ..][0..4], .little);
+    // header
+    try expectParseError(blob, 64, u32, 0, error.BadSkin); // no skins in a version 2 blob
+    try expectParseError(blob, 72, u32, 0, error.BadSkin);
+    try expectParseError(blob, 68, u32, 96, error.BadOffset);
+    // skin entry
+    try expectParseError(blob, sk0, u32, 1, error.BadSkin); // first joint
+    try expectParseError(blob, sk0 + 4, u32, 0, error.BadSkin);
+    try expectParseError(blob, sk0 + 4, u32, 4, error.BadSkin); // runs past the joint table
+    try expectParseError(blob, sk0 + 8, u32, 9999, error.BadRange);
+    try expectParseError(blob, sk0 + 16, u32, 1, error.BadSkin); // wide flag on a 3-joint skin
+    try expectParseError(blob, sk0 + 16, u32, 2, error.BadFlags);
+    try expectParseError(blob, sk0 + 20, u32, 1, error.BadReserved);
+    try expectParseError(blob, sk0 + 24, u64, 1, error.BadSkin); // hash
+    try expectParseError(blob, sk0 + 40, u32, 1, error.BadReserved);
+    // joint entry: node out of range, string out of range, reserved, NaN matrix, a changed matrix breaks the hash
+    try expectParseError(blob, j0, u32, 99, error.BadSkin);
+    try expectParseError(blob, j0 + 4, u32, 9999, error.BadRange);
+    try expectParseError(blob, j0 + 12, u32, 1, error.BadReserved);
+    try expectParseError(blob, j0 + 16, u32, 0x7fc00000, error.BadValue);
+    try expectParseError(blob, j0 + 16, u32, @bitCast(@as(f32, 2)), error.BadSkin);
+    // node: skin out of range; a skin on a node without a mesh
+    try expectParseError(blob, m.nodes_off + 56, u32, 1, error.BadSkin);
+    try expectParseError(blob, m.nodes_off + f.node_size + 56, u32, 0, error.BadSkin);
+    try expectParseError(blob, m.nodes_off + 60, u32, 1, error.BadReserved);
+    // a node that disagrees with its mesh's primitives
+    try expectParseError(blob, m.nodes_off + 56, u32, f.none, error.BadSkin);
+    // primitive: flag without a stream, stream without the flag, bad references, range, reserved
+    try expectParseError(blob, p0 + 20, u32, std.mem.readInt(u32, blob[p0 + 20 ..][0..4], .little) & ~f.prim_skinned, error.BadSkin);
+    try expectParseError(blob, p0 + 48, u32, f.none, error.BadSkin);
+    try expectParseError(blob, p0 + 52, u32, 5, error.BadSkin);
+    try expectParseError(blob, p0 + 48, u32, sv_off + 4, error.BadOffset);
+    try expectParseError(blob, p0 + 48, u32, @intCast(blob.len), error.BadRange);
+    try expectParseError(blob, p0 + 56, u32, 1, error.BadReserved);
+    // skin vertices: a joint index past the skin's joints, weights that do not sum to 255
+    try expectParseError(blob, sv_off, u8, 3, error.BadSkin);
+    try expectParseError(blob, sv_off + 4, u8, 254, error.BadSkin);
+    try expectParseError(blob, sv_off + 7 * 0 + 8 + 5, u8, 77, error.BadSkin);
+    // version 1 keeps its reserved bytes: a v1 blob with a skin reference is rejected
+    const plain = try sample(a);
+    defer a.free(plain);
+    const pm = try Mesh.parse(plain);
+    try expectParseError(plain, pm.nodes_off + 56, u32, 1, error.BadReserved);
+    try expectParseError(plain, pm.primitives_off + 20, u32, f.prim_skinned, error.BadFlags);
+}
+
+test "the writer rejects an invalid skin description" {
+    const a = std.testing.allocator;
+    const ibm: [16]f32 = .{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+    try std.testing.expectError(error.InvalidDescription, w.build(a, .{ .nodes = &.{.{ .skin = 0 }} }));
+    try std.testing.expectError(error.InvalidDescription, w.build(a, .{ .nodes = &.{.{}}, .skins = &.{.{ .joints = &.{} }} }));
+    try std.testing.expectError(error.InvalidDescription, w.build(a, .{ .nodes = &.{.{}}, .skins = &.{.{ .joints = &.{.{ .node = 3, .ibm = ibm }} }} }));
+    // skin vertices of the wrong length
+    var quad: [3 * f.vertex_stride]u8 = @splat(0);
+    try std.testing.expectError(error.InvalidDescription, w.build(a, .{
+        .nodes = &.{.{}},
+        .primitives = &.{.{ .vertices = &quad, .indices = .{ .u16 = &.{ 0, 1, 2 } }, .skin = 0, .skin_vertices = "xx" }},
+        .skins = &.{.{ .joints = &.{.{ .node = 0, .ibm = ibm }} }},
+    }));
+}
+
+test "format v2 layout is pinned" {
+    try std.testing.expectEqual(@as(usize, 80), f.header_size_v2);
+    try std.testing.expectEqual(@as(usize, 64), f.skin_size);
+    try std.testing.expectEqual(@as(usize, 80), f.skin_joint_size);
+    const blob = try skinnedSample(std.testing.allocator, 3);
+    defer std.testing.allocator.free(blob);
+    try std.testing.expectEqual(@as(u64, 12171499951760166580), std.hash.XxHash3.hash(0, blob));
 }
