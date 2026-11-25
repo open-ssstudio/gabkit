@@ -13,9 +13,11 @@ pub const shake = @import("shake.zig");
 pub const resource = @import("resource.zig");
 pub const navigation = @import("navigation.zig");
 pub const tooltip = @import("tooltip.zig");
+pub const tooltip_session = @import("tooltip_session.zig");
 pub const card_hand = @import("card_hand.zig");
 pub const card_layout = @import("card_layout.zig");
 
 test {
+    _ = @import("tooltip_session_test.zig");
     @import("std").testing.refAllDecls(@This());
 }
