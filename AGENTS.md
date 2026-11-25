@@ -53,7 +53,8 @@ the same change. A module the catalog has not built is "to port"; never describe
 | `host/` | SDL3 host package: callbacks, input, SDL GPU drawer, offscreen tools, example, the horde and army sprite demos, the motion demo (`tools/motion-demo.zig`, sources in `tools/motion/`), the shared Dear ImGui tool shell (`tools/imgui/`), the `anim-edit` sprite animation editor on it, the particle preview (`tools/fx-preview.zig`, example effects in `tools/fx/`), the UI controls gallery (`tools/controls-demo.zig`, sources in `tools/controls/`) the editor widgets demo (`tools/dataviews-demo.zig`, sources in `tools/dataviews/`) and the editor skin demo (`tools/editkit-demo.zig`, sources in `tools/editkit/`, icons from `tools/editkit-icons.zig`) |
 | `tests/csharp/`, `scripts/` | C# smoke test; `csharp-smoke.sh`, `mono-conformance.sh` |
 
-`gk_ui` core imports only std, `gk_hash` and `gk_motion` (easing). raylib appears only in `render/` directories and tools,
+`gk_ui` core imports only std, `gk_hash`, `gk_motion` (easing and the `Motions` bank, which pulls in `gk_rng` and
+`gk_numeric` for `dmath`) and `gk_ui_text_api`. raylib appears only in `render/` directories and tools,
 behind a build option. HarfBuzz, FreeType, libunibreak and zstd appear only in `gk_ui_text`.
 
 ## Build and verify

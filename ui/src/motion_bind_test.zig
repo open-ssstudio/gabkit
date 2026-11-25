@@ -80,8 +80,9 @@ const Rig = struct {
     }
 
     fn deinit(r: *Rig, alloc: std.mem.Allocator) void {
-        r.bank.deinit(alloc);
+        // The screen cancels what is still bound to it: the bank outlives it.
         r.screen.deinit();
+        r.bank.deinit(alloc);
         r.project.deinit();
         alloc.free(r.bytes);
         alloc.destroy(r);
@@ -458,4 +459,146 @@ test "punchFrom settles on the rest value even when it retriggers a running punc
     _ = try r.node().punch(&r.bank, .scale_uniform, 0.5, opt);
     r.frame(2);
     try testing.expectEqual(mid, r.screen.runtime.nodes[r.id].paint.sx);
+}
+
+test "freeing a screen cancels the motions bound to it, endless ones included" {
+    var bank = try mb.Motions.init(a, .{ .capacity = 8, .event_capacity = 8 });
+    defer bank.deinit(a);
+    {
+        const bytes = try uib.write(a, model);
+        defer a.free(bytes);
+        var project = try host.Project.load(a, bytes);
+        defer project.deinit();
+        var screen = try project.create(a, "Screen", .{ .pixels = .{ 200, 200 } });
+        defer screen.deinit();
+        try screen.reserveMotionBinds(4);
+        const node = screen.node(screen.runtime.find("Box").?);
+        _ = try node.tweenTo(&bank, .scale_uniform, 2, .{ .duration = 1, .loops = .infinite, .loop_type = .yoyo, .user = 1 });
+        const seq = try bank.sequence(.{ .loops = .infinite, .user = 2 });
+        const item = try bank.append(seq, mb.motion_module.motions.Spec.tween(f32, 0, 5, .{ .duration = 1 }));
+        try node.bindMotion(&bank, item, .{ .property = .x });
+        try testing.expectEqual(@as(u32, 3), bank.used());
+    }
+    // Both timelines were cancelled with the screen: no slot is left, and each owner heard about it.
+    try testing.expectEqual(@as(u32, 0), bank.used());
+    var cancelled: u32 = 0;
+    while (bank.pollEvent()) |e| {
+        try testing.expectEqual(mb.motion_module.motions.EventKind.cancelled, e.kind);
+        cancelled += 1;
+    }
+    try testing.expectEqual(@as(u32, 2), cancelled);
+}
+
+test "items of one sequence drive one target in turn: the latest reached writes" {
+    const r = try Rig.init(a);
+    defer r.deinit(a);
+    const seq = try r.bank.sequence(.{ .user = 5 });
+    const slide_in = try r.bank.append(seq, Spec.tween(f32, 0, 100, .{ .duration = 1 }));
+    const slide_out = try r.bank.insert(seq, 3, Spec.tween(f32, 100, 0, .{ .duration = 1 }));
+    try r.node().bindMotion(&r.bank, slide_in, .{ .property = .x });
+    try r.node().bindMotion(&r.bank, slide_out, .{ .property = .x });
+    try testing.expectEqual(@as(usize, 2), r.screen.runtime.bind_len);
+    r.frame(0.5);
+    try testing.expectEqual(@as(f32, 50), r.p().offset[0]);
+    r.frame(1.5); // 2.0: the wait; the slide-in's end value stays, the slide-out is not reached
+    try testing.expectEqual(@as(f32, 100), r.p().offset[0]);
+    r.frame(1.5); // 3.5
+    try testing.expectEqual(@as(f32, 50), r.p().offset[0]);
+    r.frame(1); // 4.5: done; the last item's end value is the last write
+    try testing.expectEqual(@as(f32, 0), r.p().offset[0]);
+    try testing.expectEqual(@as(usize, 0), r.screen.runtime.bind_len);
+    // The same timeline stepped in one go lands on the same value.
+    const r2 = try Rig.init(a);
+    defer r2.deinit(a);
+    const seq2 = try r2.bank.sequence(.{});
+    const in2 = try r2.bank.append(seq2, Spec.tween(f32, 0, 100, .{ .duration = 1 }));
+    const out2 = try r2.bank.insert(seq2, 3, Spec.tween(f32, 100, 0, .{ .duration = 1 }));
+    try r2.node().bindMotion(&r2.bank, in2, .{ .property = .x });
+    try r2.node().bindMotion(&r2.bank, out2, .{ .property = .x });
+    r2.frame(10);
+    try testing.expectEqual(@as(f32, 0), r2.p().offset[0]);
+    // A motion that is not of the sequence replaces both bindings.
+    const r3 = try Rig.init(a);
+    defer r3.deinit(a);
+    const seq3 = try r3.bank.sequence(.{});
+    const in3 = try r3.bank.append(seq3, Spec.tween(f32, 0, 100, .{ .duration = 1 }));
+    const out3 = try r3.bank.insert(seq3, 3, Spec.tween(f32, 100, 0, .{ .duration = 1 }));
+    try r3.node().bindMotion(&r3.bank, in3, .{ .property = .x });
+    try r3.node().bindMotion(&r3.bank, out3, .{ .property = .x });
+    _ = try r3.node().tweenTo(&r3.bank, .{ .property = .x }, 7, .{ .duration = 1 });
+    try testing.expectEqual(@as(usize, 1), r3.screen.runtime.bind_len);
+    // A press and release on one scale: two items on one target.
+    const press = try r3.bank.sequence(.{});
+    const down = try r3.bank.append(press, Spec.tween(f32, 1, 0.9, .{ .duration = 0.1 }));
+    const up = try r3.bank.append(press, Spec.tween(f32, 0.9, 1, .{ .duration = 0.2, .ease = .out_back }));
+    try r3.node().bindMotion(&r3.bank, down, .scale_uniform);
+    try r3.node().bindMotion(&r3.bank, up, .scale_uniform);
+    r3.frame(0.1);
+    try testing.expectApproxEqAbs(@as(f32, 0.9), r3.screen.runtime.nodes[r3.id].paint.sx, 1e-4);
+    r3.frame(1);
+    try testing.expectEqual(@as(f32, 1), r3.screen.runtime.nodes[r3.id].paint.sx);
+}
+
+test "the final value is written after several steps and while the bank is full" {
+    const r = try Rig.init(a);
+    defer r.deinit(a);
+    _ = try r.node().tweenTo(&r.bank, .{ .property = .x }, 40, .{ .duration = 1 });
+    // The host substeps the bank three times before applying: the motion finished in the first and would have been
+    // reaped by the second.
+    _ = r.bank.step(1.5, 1.5);
+    _ = r.bank.step(0.1, 0.1);
+    _ = r.bank.step(0.1, 0.1);
+    _ = r.screen.applyMotions();
+    try testing.expectEqual(@as(f32, 40), r.p().offset[0]);
+    try testing.expectEqual(@as(usize, 0), r.screen.runtime.bind_len);
+    // A full bank: a start cannot take the slot of a finished motion that is still bound.
+    var full = try mb.Motions.init(a, .{ .capacity = 1, .event_capacity = 4 });
+    defer full.deinit(a);
+    const r2 = try Rig.init(a);
+    defer r2.deinit(a);
+    _ = try r2.node().tweenTo(&full, .{ .property = .y }, 30, .{ .duration = 1 });
+    _ = full.step(2, 2);
+    try testing.expectError(error.CapacityExceeded, full.start(mb.motion_module.motions.Spec.tween(f32, 0, 1, .{})));
+    _ = r2.screen.applyMotions();
+    try testing.expectEqual(@as(f32, 30), r2.p().offset[1]);
+    _ = full.step(0.1, 0.1);
+    _ = try full.start(mb.motion_module.motions.Spec.tween(f32, 0, 1, .{}));
+}
+
+test "end values the property or the paint transform would refuse" {
+    const r = try Rig.init(a);
+    defer r.deinit(a);
+    // A scale that shrinks to nothing ends on the smallest scale instead of stopping a frame short.
+    _ = try r.node().tweenTo(&r.bank, .scale_uniform, 0, .{ .duration = 1 });
+    r.frame(0.5);
+    try testing.expectEqual(@as(f32, 0.5), r.screen.runtime.nodes[r.id].paint.sx);
+    r.frame(1);
+    try testing.expectEqual(@as(f32, 1e-4), r.screen.runtime.nodes[r.id].paint.sx);
+    try testing.expectEqual(@as(f32, 1e-4), r.screen.runtime.nodes[r.id].paint.sy);
+    _ = try r.node().tween(&r.bank, .scale, .{ 1, 1 }, .{ 0, 0 }, .{ .duration = 1 });
+    r.frame(2);
+    try testing.expectEqual(@as(f32, 1e-4), r.screen.runtime.nodes[r.id].paint.sx);
+    // A property end value it refuses is an error at bind, and the motion is not left running.
+    const before = r.bank.used();
+    try testing.expectError(error.InvalidValue, r.node().tweenTo(&r.bank, .{ .property = .w }, -5, .{ .duration = 1 }));
+    try testing.expectError(error.InvalidValue, r.node().tween(&r.bank, .{ .property = .w }, -5, 10, .{ .duration = 1 }));
+    try testing.expectEqual(before, r.bank.used());
+    try testing.expect(!r.node().motionBound(.{ .property = .w }));
+    _ = try r.node().tweenTo(&r.bank, .{ .property = .w }, 20, .{ .duration = 1 });
+}
+
+test "settling bound motions for a reload: finite ones at their end, endless ones where they stand, as written values" {
+    const r = try Rig.init(a);
+    defer r.deinit(a);
+    _ = try r.node().tweenTo(&r.bank, .{ .property = .x }, 80, .{ .duration = 2 });
+    _ = try r.node().tweenTo(&r.bank, .scale_uniform, 3, .{ .duration = 1, .loops = .infinite, .loop_type = .yoyo });
+    r.frame(0.5);
+    r.screen.runtime.settleMotions();
+    try testing.expectEqual(@as(f32, 80), r.p().offset[0]);
+    try testing.expectEqual(@as(f32, 2), r.screen.runtime.nodes[r.id].paint.sx);
+    const x_bit = @as(u64, 1) << @backingInt(schema.Property.x);
+    try testing.expect(r.screen.runtime.nodes[r.id].written & x_bit != 0);
+    try testing.expectEqual(@as(usize, 0), r.screen.runtime.bind_len);
+    _ = r.bank.step(0, 0); // the completed slot goes at the next step, now that nothing holds it
+    try testing.expectEqual(@as(u32, 0), r.bank.used());
 }

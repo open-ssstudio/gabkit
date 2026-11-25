@@ -133,6 +133,7 @@ vendor or fork GabKit code into a game.
   you start from code (slide-in, pulse, punch, shake, colour loop, timelines) is `gk.motion.Motions` (docs/motion.md):
   `screen.reserveMotionBinds(n)` once, `node.tween/tweenTo/punchFrom/shake(&bank, target, ...)`, then each tick
   `bank.step(dt_game, dt_real)` and `screen.applyMotions()`; a direct `node.set` or a state selection cancels the motion.
+  The bank must outlive every screen bound to it (deinit screens first) and must not move.
   `ui_policy.tween` stays for the C ABI. Recipe: `host/tools/motion-demo.zig`. Never build on Gum's `InterpolateBetween`,
   Tweener or `.ganx`.
 

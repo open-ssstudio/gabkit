@@ -454,3 +454,157 @@ test "step allocates nothing" {
     try testing.expectEqual(allocs, counter.alloc_index);
     try testing.expectEqual(resizes, counter.resize_index);
 }
+
+fn readOf(b: *const Motions, h: Handle) m.Reading {
+    return b.read(h).?;
+}
+
+test "item phases and values do not depend on the step size" {
+    const small = [_]f32{0.1} ++ [_]f32{0.1} ++ [_]f32{0.1} ++ [_]f32{0.1} ++ [_]f32{0.1};
+    const dts = [_][]const f32{ &(small ++ small ++ small ++ small ++ small), &.{2.5}, &.{ 0.7, 0.05, 1.75 }, &.{ 1.25, 1.25 } };
+    var reads: [dts.len][3]m.Reading = undefined;
+    for (dts, 0..) |steps, k| {
+        var b = try bank(8);
+        defer b.deinit(testing.allocator);
+        const seq = try b.sequence(.{});
+        const a = try b.append(seq, Spec.tween(f32, 0, 10, .{ .duration = 1 }));
+        const wait = try b.append(seq, Spec.tween(f32, 0, 1, .{ .duration = 1, .delay = 0.4 }));
+        const c = try b.append(seq, Spec.tween(f32, 5, 6, .{ .duration = 1 }));
+        for (steps) |dt| step(&b, dt);
+        reads[k] = .{ readOf(&b, a), readOf(&b, wait), readOf(&b, c) };
+    }
+    // At 2.5 s: `a` ended, `wait` ended (1 + 0.4 delay + 1 = 2.4), `c` started at 2.4 and runs.
+    for (reads[1..]) |r| for (r, reads[0]) |got, want| {
+        try testing.expectEqual(want.phase, got.phase);
+        try testing.expectApproxEqAbs(want.lanes[0], got.lanes[0], 1e-4);
+    };
+    try testing.expectEqual(m.Phase.running, reads[0][2].phase);
+    try testing.expectApproxEqAbs(@as(f32, 5.1), reads[0][2].lanes[0], 1e-4);
+}
+
+test "a step past a whole item reads like the small steps: reached, not pending" {
+    var b = try bank(8);
+    defer b.deinit(testing.allocator);
+    const seq = try b.sequence(.{});
+    const first = try b.append(seq, Spec.tween(f32, 0, 1, .{ .duration = 1 }));
+    const second = try b.append(seq, Spec.tween(f32, 0, 1, .{ .duration = 1 }));
+    const third = try b.append(seq, Spec.tween(f32, 0, 1, .{ .duration = 1 }));
+    step(&b, 5); // finishes everything in one step
+    for ([_]Handle{ first, second, third }) |h| {
+        try testing.expectEqual(m.Phase.settled, readOf(&b, h).phase);
+        try near(1, b.get(f32, h));
+    }
+}
+
+test "complete on a looped sequence writes the final value of every item" {
+    var b = try bank(8);
+    defer b.deinit(testing.allocator);
+    const seq = try b.sequence(.{ .loops = .{ .count = 3 } });
+    const first = try b.append(seq, Spec.tween(f32, 0, 1, .{ .duration = 1 }));
+    const late = try b.insert(seq, 5, Spec.tween(f32, 10, 20, .{ .duration = 1 }));
+    try testing.expectEqual(m.Phase.pending, readOf(&b, late).phase);
+    try testing.expect(b.complete(seq));
+    try testing.expectEqual(m.Phase.settled, readOf(&b, first).phase);
+    try testing.expectEqual(m.Phase.settled, readOf(&b, late).phase);
+    try near(20, b.get(f32, late));
+    // A later loop of a running sequence shows every item as reached.
+    var c = try bank(8);
+    defer c.deinit(testing.allocator);
+    const looped = try c.sequence(.{ .loops = .{ .count = 2 } });
+    _ = try c.append(looped, Spec.tween(f32, 0, 1, .{ .duration = 1 }));
+    const tail = try c.append(looped, Spec.tween(f32, 0, 1, .{ .duration = 1 }));
+    step(&c, 0.5);
+    try testing.expectEqual(m.Phase.pending, readOf(&c, tail).phase);
+    step(&c, 1.75); // 2.25: second loop, first item running; the tail item was reached in loop one
+    try testing.expectEqual(m.Phase.running, readOf(&c, tail).phase);
+}
+
+test "hold keeps a finished timeline readable across steps and while the bank is full" {
+    var b = try bank(2);
+    defer b.deinit(testing.allocator);
+    const a = try b.start(Spec.tween(f32, 0, 1, .{ .duration = 1 }));
+    const other = try b.start(Spec.tween(f32, 0, 1, .{ .duration = 1 }));
+    try testing.expect(b.hold(a));
+    step(&b, 1.5);
+    step(&b, 0.1);
+    step(&b, 0.1); // `other` is gone; `a` is held
+    try testing.expect(b.get(f32, other) == null);
+    try testing.expectEqual(m.Phase.settled, readOf(&b, a).phase);
+    try near(1, b.get(f32, a));
+    // Starting motions when full cannot take the held slot.
+    _ = try b.start(Spec.tween(f32, 0, 1, .{}));
+    try testing.expectError(error.CapacityExceeded, b.start(Spec.tween(f32, 0, 1, .{})));
+    try testing.expect(b.isActive(a) == false);
+    b.unhold(a);
+    step(&b, 0.01);
+    try testing.expect(b.read(a) == null);
+    // A cancelled motion loses its holds with the slot; unhold on a stale handle is harmless.
+    var c = try bank(2);
+    defer c.deinit(testing.allocator);
+    const x = try c.start(Spec.tween(f32, 0, 1, .{}));
+    try testing.expect(c.hold(x) and c.hold(x));
+    try testing.expect(c.cancel(x));
+    c.unhold(x);
+    try testing.expectEqual(@as(u32, 0), c.used());
+}
+
+test "items of a sequence take their timing from it" {
+    var b = try bank(8);
+    defer b.deinit(testing.allocator);
+    const seq = try b.sequence(.{});
+    try testing.expectError(error.InvalidArgument, b.append(seq, Spec.tween(f32, 0, 1, .{ .clock = .real })));
+    try testing.expectError(error.InvalidArgument, b.append(seq, Spec.tween(f32, 0, 1, .{ .user = 3 })));
+    try testing.expectError(error.InvalidArgument, b.append(seq, Spec.tween(f32, 0, 1, .{ .loop_events = true })));
+    const child = try b.sequence(.{ .clock = .real });
+    try testing.expectError(error.InvalidArgument, b.addSequence(seq, .append, child));
+    const child2 = try b.sequence(.{ .user = 4 });
+    try testing.expectError(error.InvalidArgument, b.addSequence(seq, .append, child2));
+    // The sequence itself may have them, and items keep delay, ease and loops.
+    const ok = try b.sequence(.{ .clock = .real, .user = 2, .loop_events = true });
+    _ = try b.append(ok, Spec.tween(f32, 0, 1, .{ .delay = 0.1, .ease = .out_quad, .loops = .{ .count = 2 } }));
+    try testing.expectError(error.InvalidArgument, b.sequence(.{ .loop_type = .incremental }));
+}
+
+test "a loop that never ends needs a length" {
+    var b = try bank(8);
+    defer b.deinit(testing.allocator);
+    try testing.expectError(error.InvalidArgument, b.start(Spec.tween(f32, 0, 1, .{ .duration = 0, .loops = .infinite })));
+    try testing.expectError(error.InvalidArgument, b.start(Spec.punch(f32, 0, 1, .{ .duration = 0, .loops = .infinite })));
+    // A zero-length endless sequence is cancelled at its first step, with an event, rather than completing at once.
+    const seq = try b.sequence(.{ .loops = .infinite, .user = 8 });
+    step(&b, 0.1);
+    try testing.expect(b.read(seq) == null and !b.isActive(seq));
+    try testing.expectEqual(m.EventKind.cancelled, b.pollEvent().?.kind);
+    try testing.expectEqual(@as(u32, 0), b.used());
+    // One with an item runs for ever.
+    const real = try b.sequence(.{ .loops = .infinite });
+    _ = try b.append(real, Spec.tween(f32, 0, 1, .{ .duration = 0.5 }));
+    step(&b, 100);
+    try testing.expect(b.isActive(real));
+}
+
+test "root controls and timeline queries reach through items" {
+    var b = try bank(8);
+    defer b.deinit(testing.allocator);
+    const seq = try b.sequence(.{});
+    const a = try b.append(seq, Spec.tween(f32, 0, 1, .{ .duration = 1 }));
+    const c = try b.append(seq, Spec.tween(f32, 0, 1, .{ .duration = 1 }));
+    const solo = try b.start(Spec.tween(f32, 0, 1, .{ .duration = 1 }));
+    try testing.expect(b.sameSequence(a, c) and !b.sameSequence(a, solo));
+    try testing.expectEqual(@as(f64, 0), b.timelineOffset(a).?);
+    try testing.expectEqual(@as(f64, 1), b.timelineOffset(c).?);
+    try testing.expect(!b.cancel(a));
+    try testing.expect(b.cancelRoot(a));
+    try testing.expect(!b.isActive(c) and !b.isActive(seq));
+    try testing.expect(b.completeRoot(solo));
+    try testing.expect(!b.completeRoot(solo));
+}
+
+test "punch damping is deterministic through dmath" {
+    var b = try bank(4);
+    defer b.deinit(testing.allocator);
+    const h = try b.start(Spec.punch(f32, 1, 0.5, .{ .duration = 1, .frequency = 2, .damping = 2 }));
+    step(&b, 0.125);
+    // sin(pi/2) * (1 - 0.125) * exp(-0.25) * 0.5 + 1
+    try testing.expectApproxEqAbs(@as(f32, 1 + 0.5 * 0.875 * @exp(@as(f32, -0.25))), b.get(f32, h).?, 1e-4);
+}

@@ -477,7 +477,10 @@ pub const HotReload = struct {
             // A reference equal to the old document default follows the new document canvas.
             const old_default = old.runtime.document.canvas orelse old.view.pixels;
             if (std.meta.eql(old.view.reference, old_default)) s.view.reference = s.runtime.document.canvas orelse old.view.pixels;
-            // Written values are read from the old tree: settle tweens so a mid-flight value is not carried.
+            // Written values are read from the old tree: settle tweens so a mid-flight value is not carried. Motions bound
+            // to it end the same way: finite ones at their end value, endless ones where they stand, both carried as
+            // written values. The new screen starts with no bindings; the game starts its motions again.
+            old.runtime.settleMotions();
             _ = old.runtime.finishTransitions(null);
             try carry(&old.runtime, &s.runtime, gpa, &scratch, report);
             e.structure_changed = structureSignature(&old.runtime) != structureSignature(&s.runtime);
@@ -833,6 +836,37 @@ test "selected states, runtime text and scroll offsets survive when the path sti
     try f.main("Again", 131, "");
     try testing.expectEqual(Outcome.reloaded, h.check());
     try testing.expectEqual(@as(u8, 100), screen.runtime.readNode(screen.runtime.find("Panel").?).?.p.alpha);
+}
+
+test "bound motions settle for a reload: a finished one keeps its end value, an endless one where it stood" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.main("Hello", 100, "");
+    var h = try f.open(testing.allocator, .{ .dir = "" });
+    defer h.deinit();
+    var fake: FakeEngine = .{ .known = &.{"ui"} };
+    const opts = fake.options();
+    // The bank outlives the screen: the screen cancels what is bound to it when it is freed.
+    var bank = try @import("motion_bind.zig").Motions.init(testing.allocator, .{ .capacity = 4, .event_capacity = 4 });
+    defer bank.deinit(testing.allocator);
+    var screen = try h.project().create(testing.allocator, "Main", opts);
+    defer screen.deinit();
+    try h.add(&screen, "Main", opts, null, null);
+    try screen.reserveMotionBinds(4);
+    const panel = screen.node(screen.runtime.find("Panel").?);
+    _ = try panel.tweenTo(&bank, .{ .property = .alpha }, 40, .{ .duration = 2 });
+    _ = try panel.tweenTo(&bank, .scale_uniform, 3, .{ .duration = 1, .loops = .infinite, .loop_type = .yoyo });
+    _ = bank.step(0.5, 0.5);
+    _ = screen.applyMotions();
+    try f.main("Edited", 130, "");
+    try testing.expectEqual(Outcome.reloaded, h.check());
+    const now = &screen.runtime;
+    const node = now.readNode(now.find("Panel").?).?;
+    try testing.expectEqual(@as(u8, 40), node.p.alpha);
+    try testing.expectEqual(@as(f32, 2), node.paint.sx);
+    try testing.expectEqual(@as(usize, 0), now.bind_len);
+    _ = bank.step(0, 0);
+    try testing.expectEqual(@as(u32, 0), bank.used());
 }
 
 const FakeCatalog = struct {

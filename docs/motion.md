@@ -26,7 +26,8 @@ while (bank.pollEvent()) |e| switch (e.kind) { .completed, .loop, .cancelled => 
 
 `Motions.init` is the only allocation (slots, free list, event ring). `capacity` is shared by motions and sequences and
 is fixed: `start` returns `error.CapacityExceeded` when every slot is used, never grows. `step` and everything else
-allocate nothing. The same calls and dts always produce the same values.
+allocate nothing. The same calls and dts always produce the same values on every platform: punch uses `dmath.sin` and
+its damping `dmath.pow64(e, x)` from `gk_numeric`, never the platform libm, and shake noise comes from GabKit `Rng`.
 
 ### Values
 
@@ -54,7 +55,8 @@ allocate nothing. The same calls and dts always produce the same values.
 
 `duration` (0.3 s), `delay`, `ease` (`gk.motion.Ease`, default linear), `curve`, `loops` (`.once`, `.{ .count = n }`,
 `.infinite`), `loop_type` (`restart`, `yoyo`, `incremental`; incremental is for tweens only), `clock` (`.game` or
-`.real`), `user`, `loop_events`, `frequency`, `damping`, `seed`.
+`.real`), `user`, `loop_events`, `frequency`, `damping`, `seed`. Items of a sequence take `clock`, `user` and `loop_events`
+from the sequence: non-default values on an item (or on a nested sequence) are `error.InvalidArgument`.
 
 - **Delay:** until the delay ends the motion reads `from` with phase `pending`; the UI adapter writes nothing then.
 - **Clock:** `step(dt_game, dt_real)` advances each motion by the dt of its own clock, so a paused or slowed game keeps
@@ -63,8 +65,8 @@ allocate nothing. The same calls and dts always produce the same values.
   AnimationCurve (Hermite, linear or hold per segment; the curve holds its end values outside the keys). The value is
   `from + (to - from) * curve(t)` for `t` in 0..1, and may overshoot. `Curve.validate()` checks the keys; the caller keeps
   the key array alive while the motion runs (a comptime array is ideal). An invalid curve, a non-finite value, a negative duration
-  or delay, a zero loop count, a shake without frequency and incremental punch or shake are `error.InvalidArgument` at
-  `start`.
+  or delay, a zero loop count, an endless loop of zero duration, a shake without frequency and incremental punch, shake
+  or sequence are `error.InvalidArgument` at `start` (or `sequence`).
 - **Loops:** `restart` repeats from `from`; `yoyo` runs odd loops backwards; `incremental` continues from where the last
   loop ended. A finished yoyo with an even loop count ends at `from`.
 
@@ -72,18 +74,24 @@ allocate nothing. The same calls and dts always produce the same values.
 
 `Handle{ index, generation }`. A stale handle is safe in every call (`isActive` false, `cancel` and `complete` false,
 `read` and `get` null). A motion that finishes keeps its slot, and its final value readable, until the next `step`
-(or until the capacity is needed); then its handle goes stale.
+(or until the capacity is needed, unless held); then its handle goes stale.
 
 - `isActive(h)`: still running (a delay counts as running).
 - `cancel(h)`: stops without finishing, the handle goes stale at once, a `cancelled` event is queued.
 - `complete(h)`: jumps to the end value, queues `completed`; false for infinite loops.
-- Items inside a sequence cannot be cancelled or completed on their own, only the sequence.
+- Items inside a sequence cannot be cancelled or completed on their own, only the sequence. `cancelRoot(h)` and
+  `completeRoot(h)` act on the whole timeline an item belongs to.
+- `hold(h)` / `unhold(h)`: an owner that must read the final value after the step that finished the timeline (the UI
+  binding) holds it; `step` and a start that needs room leave a held finished slot alone until `unhold`. A held slot
+  counts against `capacity`. The bank must not move once it has holders (a debug assert checks), and must outlive them.
+- `sameSequence(a, b)` and `timelineOffset(h)` (seconds from the start of the root timeline) serve the binding.
 
 ### Events
 
 `pollEvent`, `pollEvents(out)`, `pendingEvents`. `Event{ kind: completed|loop|cancelled, handle, user }`. `loop` events
 are only queued with `loop_events = true`, at most one per step. A full event ring drops the new event and counts it in
-`bank.events_dropped`; size `event_capacity` for the events a frame can produce and drain it every frame.
+`bank.events_dropped`; size `event_capacity` for the events a frame can produce and drain it every frame. Events of one
+step are in slot order, not in the order the motions finished.
 
 ### Sequences
 
@@ -100,6 +108,11 @@ _ = try bank.insert(seq, 2.0, Spec.tween(f32, 0, 1, .{ .duration = 0.2 }));     
 `loops`, `loop_type`, `clock`, `user`, `loop_events`) apply to the whole timeline; one handle controls it and it emits
 one `completed` event. The items' own handles are for reading values (and for binding them to UI properties). A
 sequence takes items only before its first `step` (`error.SequenceStarted`). Items share the bank's capacity.
+
+An item's `phase` follows the timeline, not the step sizes: `pending` until the timeline first reaches it (a later loop of
+the sequence counts as reached), `running` after, `settled` for every item once the sequence is done (also after
+`complete`). The same timeline stepped in 0.1 s or in one 2.5 s step reads the same. An endless sequence that still has no
+item at its first step is cancelled with a `cancelled` event (it has nothing to repeat).
 
 ## UI binding
 
@@ -150,15 +163,32 @@ whose motion has ended, after writing the final value.
 - **A state selection that writes a bound property cancels the motion** and, with a transition declared, starts a state
   transition from the value on screen. A state that does not write the property leaves the motion running.
 - **A state transition that starts on a property cancels the motion on it.**
+- **Items of one sequence share a target.** Two or more items of the same sequence may be bound to one target (slide in,
+  wait, slide out on `.x`; press then release on `.scale_uniform`). Of those the latest one the timeline has reached
+  (largest `timelineOffset`, ties to the one bound last) writes; before the first is reached nothing is written. A
+  motion from outside the sequence replaces all of them. Each item takes one table entry.
 - **Writes are not `set`s:** `applyMotions` writes through the resolved-value path and never cancels a binding, so
   motions are not killed by their own writes.
 - **Final value.** A finished motion gets its last write in `applyMotions` and is then unbound; the property keeps the
-  end value. A cancelled motion leaves the last written value. Call `applyMotions` after every `bank.step`, otherwise a
-  motion that finished could be reaped before its final write.
+  end value. A cancelled motion leaves the last written value. The bound timeline is held in the bank until then, so the
+  last write happens even if the host stepped the bank several times first or the bank was full (a held finished slot
+  counts against `capacity` until `applyMotions` runs). Call `applyMotions` once after the steps of a frame.
+- **End values are checked.** `tween`, `tweenTo`, `punch`, `punchFrom` and `shake` check the value the motion ends on
+  against the property (`error.InvalidValue`, no motion left running): a negative size, say. Mid-flight values the property
+  rejects (an overshooting ease) are skipped for that pass. For `bindMotion` of a motion you built yourself,
+  `Tree.checkMotionValue(node, target, lanes)` does the same check. The paint scale accepts zero: it is written as the
+  smallest scale (1e-4, the sign kept), because the paint transform cannot invert zero.
 - **Pending:** a motion in its delay writes nothing (a bound `tween` with an explicit `from` and no delay writes `from`
   at bind).
-- **Removed nodes:** `removeItem` drops the binds of the item and cancels their motions. A reloaded screen drops all
-  binds; start the motions again in the reload callback.
+- **Removed nodes:** `removeItem` drops the binds of the item and cancels their motions.
+- **Lifetime of the bank.** A bind keeps a pointer to the bank: the bank must keep its address (do not move it after
+  `hold`; a debug assert checks) and must outlive every screen bound to it. Freeing a screen (`Screen.deinit`, or
+  `Screen.unbindMotions()` earlier) cancels the motions still bound to it, the whole timeline for a sequence item, so
+  endless loops do not leak bank slots. Deinit screens before the bank.
+- **Hot reload.** The swap ends the bound motions of the old tree first: finite timelines complete and write their end
+  value, endless ones are cancelled where they stand, and every motion-driven property write counts as a written value,
+  so the reloaded screen keeps the end state (`Tree.settleMotions`). The new screen has no bindings; start the motions
+  again in the reload callback. Cancelled and completed events are queued as usual.
 - **Storage:** `reserveMotionBinds(n)` sizes the table (one entry per target in flight). `BindingCapacity` when full;
   re-binding a bound target needs no free entry. Binding a tint reserves its colour string once; `applyMotions` and the
   writes never allocate.
@@ -176,7 +206,8 @@ whose motion has ended, after writing the final value.
 ## Limits
 
 - Sequences are fixed once started: no insertion later, no pause or seek, no reversal.
-- Items inside a sequence are controlled only through the sequence.
+- Items inside a sequence are controlled only through the sequence, and take clock, user and loop events from it.
+- Events of one step come out in slot order, not finish order.
 - Punch and shake ignore `ease` and `curve`; incremental loops are for tweens.
 - At most one `loop` event per motion per step; a large dt that crosses several loops reports one.
 - The event ring drops new events when full (counted, never a crash).

@@ -88,7 +88,8 @@ pub const Screen = struct {
         return .{ .runtime = runtime, .view = layout.defaultView(&runtime, pixels), .cache = .init(runtime.a), .content_hash = hash };
     }
 
-    /// Detach the screen from its `LocBridge` first (or deinit the bridge): the bridge keeps a pointer to it.
+    /// Detach the screen from its `LocBridge` first (or deinit the bridge): the bridge keeps a pointer to it. Motions
+    /// still bound to its nodes are cancelled here, so every `Motions` bank bound to the screen must still be alive.
     pub fn deinit(s: *Screen) void {
         std.debug.assert(s.localizer == null);
         s.cache.deinit();
@@ -224,6 +225,12 @@ pub const Screen = struct {
     /// Size the motion binding table during setup (see `Tree.reserveMotionBinds`); until then nothing can be bound.
     pub fn reserveMotionBinds(s: *Screen, count: usize) tree.Error!void {
         try s.runtime.reserveMotionBinds(count);
+    }
+
+    /// Cancels every motion bound to this screen's nodes (the whole timeline of a sequence item); the values stay. It is
+    /// part of `deinit`, which is why the `Motions` bank must outlive the screen: deinit the screen first.
+    pub fn unbindMotions(s: *Screen) void {
+        s.runtime.unbindMotions();
     }
 
     /// Writes every bound motion's current value to its node. Call it after each `Motions.step`, once per screen
@@ -425,6 +432,10 @@ pub const NodeHandle = struct {
     }
 
     fn startBound(n: NodeHandle, bank: *motion_bind.Motions, target: motion_bind.Target, spec: motion_bind.motion_module.motions.Spec) MotionError!motion_bind.Handle {
+        // The value the motion ends on must be one the property accepts, or its last frame would be dropped silently.
+        // A punch or shake ends on its rest value; an incremental tween's end moves with the loop.
+        try n.screen.runtime.checkMotionValue(n.id, target, spec.from);
+        if (spec.shape == .tween and spec.opt.loop_type != .incremental) try n.screen.runtime.checkMotionValue(n.id, target, spec.to);
         const handle = try bank.start(spec);
         n.bindMotion(bank, handle, target) catch |err| {
             _ = bank.cancel(handle);

@@ -395,6 +395,7 @@ pub const Tree = struct {
         t.state_writes.deinit(t.a);
         t.selections.deinit(t.a);
         if (t.tweens.len != 0) t.a.free(t.tweens);
+        t.unbindMotions();
         if (t.binds.len != 0) t.a.free(t.binds);
         t.base_values.deinit(t.a);
         t.layout_dirty.deinit(t.a);
@@ -1115,6 +1116,7 @@ pub const Tree = struct {
         if (count <= t.binds.len) return;
         const grown = try t.a.alloc(motion_bind.Bind, count);
         @memcpy(grown[0..t.bind_len], t.binds[0..t.bind_len]);
+        t.unbindMotions();
         if (t.binds.len != 0) t.a.free(t.binds);
         t.binds = grown;
     }
@@ -1146,25 +1148,46 @@ pub const Tree = struct {
 
     /// Drives `target` of `node_id` with the motion `handle`, written after every `applyMotions`. The motion's kind must
     /// match the target (`motionSource`). Starting it cancels a running state transition on a property target, and replaces
-    /// any motion already bound to the same target. A direct `set` of the property (or `setPaintTransform` for paint
-    /// targets), or a state selection that writes it, cancels the motion again.
+    /// any motion already bound to the same target, except motions of the same sequence: items of one sequence may drive
+    /// one target in turn (slide in, wait, slide out), and the latest one the timeline has reached writes. A direct `set`
+    /// of the property (or `setPaintTransform` for paint targets), or a state selection that writes it, cancels the
+    /// binding again. The bound timeline is held in the bank (`Motions.hold`) until its binding ends, so the final value
+    /// is written even when the bank was stepped several times or was full. The bank must keep its address and outlive
+    /// this tree: the tree cancels the motions it still has bound when it is freed.
     pub fn bindMotion(t: *Tree, bank: *motion_bind.Motions, handle: motion_bind.Handle, node_id: Id, target: motion_bind.Target) Error!void {
         const index = t.slot(node_id) orelse return error.UnknownNode;
         const source = try t.motionSource(node_id, target);
         const reading = bank.read(handle) orelse return error.InvalidValue;
         if (reading.kind != source.kind) return error.InvalidValue;
-        if (t.bind_len == t.binds.len and !t.hasBind(node_id, target.channel())) return error.BindingCapacity;
+        const channel = target.channel();
+        // The entries that stay (the same sequence) plus this one must fit; nothing changes before that is known.
+        var replaced: usize = 0;
+        for (t.binds[0..t.bind_len]) |b| {
+            if (b.node == node_id and std.meta.eql(b.target.channel(), channel) and !(b.bank == bank and bank.sameSequence(b.handle, handle))) replaced += 1;
+        }
+        if (t.bind_len - replaced >= t.binds.len) return error.BindingCapacity;
         // Reserve the tint storage now so that a write never allocates.
         if (source.shape == .color and target == .property)
             try t.nodes[index].owned_strings[2].ensureTotalCapacity(t.a, 7);
-        switch (target) {
-            .property => |prop| t.cancelTween(node_id, prop),
-            else => t.cancelBinds(node_id, target.channel()),
-        }
-        const bind: motion_bind.Bind = .{ .bank = bank, .handle = handle, .node = node_id, .target = target, .shape = source.shape, .size = source.size };
-        t.binds[t.bind_len] = bind;
+        if (!bank.hold(handle)) return error.BindingCapacity;
+        if (target == .property) t.cancelTransition(node_id, target.property);
+        t.replaceBinds(node_id, channel, bank, handle);
+        t.binds[t.bind_len] = .{ .bank = bank, .handle = handle, .node = node_id, .target = target, .shape = source.shape, .size = source.size };
         t.bind_len += 1;
-        if (reading.phase != .pending) _ = t.writeBind(index, bind, reading.lanes);
+        if (reading.phase != .pending and !t.beaten(t.bind_len - 1)) _ = t.writeBind(index, t.binds[t.bind_len - 1], reading.lanes);
+    }
+
+    /// Whether `lanes` is a value the property of `target` accepts (a size must not be negative, an alpha is a byte...).
+    /// Paint targets accept every finite value. For a caller that knows the end value of a motion: a bound motion whose
+    /// final write is refused would stop short of it.
+    pub fn checkMotionValue(t: *const Tree, node_id: Id, target: motion_bind.Target, lanes: [4]f32) Error!void {
+        const source = try t.motionSource(node_id, target);
+        const prop = switch (target) {
+            .property => |p| p,
+            else => return,
+        };
+        var buf: [7]u8 = undefined;
+        if (!schema.validValue(prop, transition.build(source.shape, source.size, lanes, &buf))) return error.InvalidValue;
     }
 
     /// Cancels the motion bound to `target` of `node_id`, if any (the value stays where it is).
@@ -1183,13 +1206,63 @@ pub const Tree = struct {
         return false;
     }
 
+    const BindEnd = enum {
+        /// The binding ends because the motion did (or its slot is gone): just release the hold.
+        unbind,
+        /// A write took the target over: cancel the motion (an item of a sequence only unbinds).
+        cancel,
+        /// The owner is going away: cancel the whole timeline of the motion.
+        cancel_root,
+    };
+
+    fn endBind(b: motion_bind.Bind, how: BindEnd) void {
+        const gone = switch (how) {
+            .unbind => false,
+            .cancel => b.bank.cancel(b.handle),
+            .cancel_root => b.bank.cancelRoot(b.handle),
+        };
+        if (!gone) b.bank.unhold(b.handle);
+    }
+
+    /// Drops the binds of `channel` of `node` that `handle` does not share a sequence with.
+    fn replaceBinds(t: *Tree, node: Id, channel: motion_bind.Target.Channel, bank: *motion_bind.Motions, handle: motion_bind.Handle) void {
+        var keep: usize = 0;
+        for (0..t.bind_len) |i| {
+            const b = t.binds[i];
+            if (b.node == node and std.meta.eql(b.target.channel(), channel) and !(b.bank == bank and bank.sameSequence(b.handle, handle))) {
+                endBind(b, .cancel);
+                continue;
+            }
+            t.binds[keep] = b;
+            keep += 1;
+        }
+        t.bind_len = keep;
+    }
+
+    /// Whether another bind of the same target belongs to the same sequence, has been reached and starts later in the
+    /// timeline (ties go to the one bound last): that one writes the target.
+    fn beaten(t: *const Tree, i: usize) bool {
+        const b = t.binds[i];
+        const channel = b.target.channel();
+        const mine = b.bank.timelineOffset(b.handle) orelse return false;
+        for (t.binds[0..t.bind_len], 0..) |o, j| {
+            if (j == i or o.node != b.node or o.bank != b.bank or !std.meta.eql(o.target.channel(), channel)) continue;
+            if (!b.bank.sameSequence(b.handle, o.handle)) continue;
+            const reading = o.bank.read(o.handle) orelse continue;
+            if (reading.phase == .pending) continue;
+            const theirs = o.bank.timelineOffset(o.handle) orelse continue;
+            if (theirs > mine or (theirs == mine and j > i)) return true;
+        }
+        return false;
+    }
+
     /// Unbinds `channel` of `node` and cancels the motions that drove it (an item of a sequence only unbinds).
     fn cancelBinds(t: *Tree, node: Id, channel: motion_bind.Target.Channel) void {
         var keep: usize = 0;
         for (0..t.bind_len) |i| {
             const b = t.binds[i];
             if (b.node == node and std.meta.eql(b.target.channel(), channel)) {
-                _ = b.bank.cancel(b.handle);
+                endBind(b, .cancel);
                 continue;
             }
             t.binds[keep] = b;
@@ -1203,7 +1276,7 @@ pub const Tree = struct {
         for (0..t.bind_len) |i| {
             const b = t.binds[i];
             if (b.node == node and b.target.isPaint()) {
-                _ = b.bank.cancel(b.handle);
+                endBind(b, .cancel);
                 continue;
             }
             t.binds[keep] = b;
@@ -1217,7 +1290,7 @@ pub const Tree = struct {
         for (0..t.bind_len) |i| {
             const b = t.binds[i];
             if (t.slot(b.node) == null) {
-                _ = b.bank.cancel(b.handle);
+                endBind(b, .cancel);
                 continue;
             }
             t.binds[keep] = b;
@@ -1226,28 +1299,64 @@ pub const Tree = struct {
         t.bind_len = keep;
     }
 
+    /// Cancels every bound motion (the whole timeline of a sequence item) and empties the table. The values stay where
+    /// they are. `deinit` does this, so a bank that outlives the tree is not left with endless motions.
+    pub fn unbindMotions(t: *Tree) void {
+        for (t.binds[0..t.bind_len]) |b| endBind(b, .cancel_root);
+        t.bind_len = 0;
+    }
+
+    /// Ends every bound motion at its end value: finite timelines complete and write their last value (marked written,
+    /// so hot reload carries it), endless ones are cancelled where they stand. Then the table is empty. Hot reload does
+    /// this to the old tree before carrying its state.
+    pub fn settleMotions(t: *Tree) void {
+        for (t.binds[0..t.bind_len]) |b| {
+            if (!b.bank.completeRoot(b.handle)) _ = b.bank.cancelRoot(b.handle);
+        }
+        _ = t.applyMotions();
+        t.unbindMotions();
+    }
+
     /// Writes the current value of every bound motion through the ordinary property path (or the paint transform), so
-    /// layout and paint invalidation work as for `node.set`. Call it after each `Motions.step`: a motion that finished in
-    /// that step is written one last time and unbound; a cancelled or stale one is just unbound. A motion that is still
-    /// in its delay writes nothing. Allocation-free. A value the property rejects (a negative size from an overshooting
-    /// ease) is skipped until the next pass.
+    /// layout and paint invalidation work as for `node.set`. Call it after each `Motions.step` (or after several): a
+    /// motion that finished is written one last time and unbound, a cancelled or stale one is just unbound. A motion
+    /// that is still in its delay, or an item of a sequence the timeline has not reached, writes nothing. Of several
+    /// items of one sequence on one target the latest reached writes. Allocation-free. A value the property rejects
+    /// (a negative size from an overshooting ease) is skipped until the next pass; `checkMotionValue` finds an end
+    /// value that would be refused.
     pub fn applyMotions(t: *Tree) motion_bind.Applied {
-        var keep: usize = 0;
         var written: usize = 0;
         for (0..t.bind_len) |i| {
             const b = t.binds[i];
-            const index = t.slot(b.node) orelse {
-                _ = b.bank.cancel(b.handle);
-                continue;
-            };
+            const index = t.slot(b.node) orelse continue;
             const reading = b.bank.read(b.handle) orelse continue;
-            if (reading.phase != .pending and t.writeBind(index, b, reading.lanes)) written += 1;
-            if (reading.phase == .settled) continue;
+            if (reading.phase == .pending or t.beaten(i)) continue;
+            if (t.writeBind(index, b, reading.lanes)) written += 1;
+        }
+        var keep: usize = 0;
+        for (0..t.bind_len) |i| {
+            const b = t.binds[i];
+            if (t.slot(b.node) == null) {
+                endBind(b, .cancel);
+                continue;
+            }
+            const reading = b.bank.read(b.handle) orelse continue;
+            if (reading.phase == .settled) {
+                endBind(b, .unbind);
+                continue;
+            }
             t.binds[keep] = b;
             keep += 1;
         }
         t.bind_len = keep;
         return .{ .bound = keep, .written = written };
+    }
+
+    /// The paint transform rejects a zero scale (it cannot be inverted), so a motion that shrinks to nothing ends on the
+    /// smallest scale instead of stopping a frame short.
+    fn nonZeroScale(v: f32) f32 {
+        const smallest = 1e-4;
+        return if (@abs(v) < smallest) std.math.copysign(@as(f32, smallest), v) else v;
     }
 
     fn writeBind(t: *Tree, index: Index, b: motion_bind.Bind, lanes: [4]f32) bool {
@@ -1257,17 +1366,19 @@ pub const Tree = struct {
                 const value = transition.build(b.shape, b.size, lanes, &buf);
                 if (!schema.validValue(prop, value)) return false;
                 t.setResolvedValue(index, prop, value) catch return false;
+                // Hot reload carries what the game wrote, and a motion's value is one.
+                t.nodes[index].written |= @as(u64, 1) << @intFromEnum(prop);
             },
             else => {
                 var p = t.nodes[index].paint;
                 switch (b.target) {
                     .scale => {
-                        p.sx = lanes[0];
-                        p.sy = lanes[1];
+                        p.sx = nonZeroScale(lanes[0]);
+                        p.sy = nonZeroScale(lanes[1]);
                     },
                     .scale_uniform => {
-                        p.sx = lanes[0];
-                        p.sy = lanes[0];
+                        p.sx = nonZeroScale(lanes[0]);
+                        p.sy = p.sx;
                     },
                     .paint_offset => {
                         p.dx = lanes[0];

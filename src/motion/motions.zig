@@ -24,6 +24,7 @@ const std = @import("std");
 const motion = @import("root.zig");
 const curve_mod = @import("curve.zig");
 const Rng = @import("gk_rng").Rng;
+const dmath = @import("gk_numeric").dmath;
 
 pub const Ease = motion.Ease;
 pub const Curve = curve_mod.Curve;
@@ -228,7 +229,11 @@ const Slot = struct {
     cursor: f64 = 0,
     elapsed: f64 = 0,
     loop_index: u32 = 0,
+    /// Whether the timeline has reached this slot: its own pass has started, or a loop of an enclosing sequence later
+    /// than the first is running. Derived from the position on every evaluation, so it does not depend on step sizes.
     started: bool = false,
+    /// Roots: holders (`hold`) that need the finished value to stay readable.
+    holds: u16 = 0,
     value: [4]f32 = @splat(0),
 
     fn passLength(s: *const Slot) f64 {
@@ -297,7 +302,8 @@ fn progress(o: Options, t: f32) f32 {
 /// Linear fade to zero at the end of a loop, times the optional exponential damping.
 fn envelope(t: f32, damping: f32) f32 {
     const fade = 1 - std.math.clamp(t, 0, 1);
-    return if (damping > 0) fade * @exp(-damping * t) else fade;
+    // `pow(e, x)` from `gk_numeric.dmath`: the platform `exp` is not bit-identical across targets.
+    return if (damping > 0) fade * @as(f32, @floatCast(dmath.pow64(std.math.e, -@as(f64, damping) * t))) else fade;
 }
 
 fn evalLeaf(s: *Slot, p: Pass) void {
@@ -314,7 +320,7 @@ fn evalLeaf(s: *Slot, p: Pass) void {
             for (&s.value, sp.from, sp.to) |*v, a, b| v.* = a + (b - a) * (e + k);
         },
         .punch => {
-            const w = @sin(std.math.tau * sp.opt.frequency * t) * envelope(t, sp.opt.damping);
+            const w = dmath.sin(std.math.tau * sp.opt.frequency * t) * envelope(t, sp.opt.damping);
             for (&s.value, sp.from, sp.to) |*v, a, b| v.* = a + b * w;
         },
         .shake => {
@@ -338,6 +344,9 @@ pub const Motions = struct {
     event_len: u32 = 0,
     events_dropped: u64 = 0,
     rng: Rng,
+    /// Set by the first `hold`: the address the bank has been used at. Owners that keep a pointer to the bank (the UI
+    /// binding) need it not to move; a later `hold` on a moved bank asserts.
+    anchor: ?*const Motions = null,
 
     pub fn init(gpa: std.mem.Allocator, config: Config) std.mem.Allocator.Error!Motions {
         const slots = try gpa.alloc(Slot, config.capacity);
@@ -371,7 +380,7 @@ pub const Motions = struct {
 
     /// Starts a motion; it first advances on the next `step`. `error.CapacityExceeded` when no slot is free.
     pub fn start(m: *Motions, spec: Spec) Error!Handle {
-        try validate(spec);
+        try validate(spec, false);
         const i = try m.alloc();
         m.arm(i, spec, false);
         return m.handleOf(i);
@@ -381,17 +390,19 @@ pub const Motions = struct {
     /// `loops`, `loop_type` (not incremental), `clock`, `user` and `loop_events` apply to the whole timeline.
     pub fn sequence(m: *Motions, opt: Options) Error!Handle {
         const spec: Spec = .{ .opt = opt };
-        try validate(spec);
+        try validate(spec, true);
+        if (opt.loop_type == .incremental) return error.InvalidArgument;
         const i = try m.alloc();
         m.arm(i, spec, true);
         return m.handleOf(i);
     }
 
-    /// Adds a motion to `seq` and returns its handle (read its value with `read` or `get`).
+    /// Adds a motion to `seq` and returns its handle (read its value with `read` or `get`). An item takes its timing from
+    /// the sequence: its own `clock`, `user` and `loop_events`, and infinite loops, are `error.InvalidArgument`.
     pub fn add(m: *Motions, seq: Handle, at: Placement, spec: Spec) Error!Handle {
         const parent = try m.openSequence(seq);
-        try validate(spec);
-        if (spec.opt.loops == .infinite) return error.InvalidArgument;
+        try validate(spec, false);
+        if (spec.opt.loops == .infinite or !plainItem(spec.opt)) return error.InvalidArgument;
         const start_time = try m.placement(parent, at);
         const i = try m.alloc();
         m.arm(i, spec, false);
@@ -412,14 +423,15 @@ pub const Motions = struct {
     }
 
     /// Nests a built sequence (`child`, from `sequence`) into `seq`. `child` must be a top-level sequence that has not
-    /// started and has finite loops; `seq` takes over its control, and its handle then only reads.
+    /// started and has finite loops and the default `clock`, `user` and `loop_events` (the outer sequence owns them);
+    /// `seq` takes over its control, and its handle then only reads.
     pub fn addSequence(m: *Motions, seq: Handle, at: Placement, child: Handle) Error!void {
         const parent = try m.openSequence(seq);
         const c = m.slotIndex(child) orelse return error.InvalidHandle;
         const cs = &m.slots[c];
         if (!cs.is_seq or cs.state != .active or cs.parent != none or c == parent) return error.InvalidHandle;
         if (cs.started or cs.elapsed != 0) return error.SequenceStarted;
-        if (cs.spec.opt.loops == .infinite) return error.InvalidArgument;
+        if (cs.spec.opt.loops == .infinite or !plainItem(cs.spec.opt)) return error.InvalidArgument;
         var up: u32 = parent;
         while (up != none) : (up = m.slots[up].parent) if (up == c) return error.InvalidArgument;
         const start_time = try m.placement(parent, at);
@@ -456,13 +468,62 @@ pub const Motions = struct {
         return true;
     }
 
+    /// Like `cancel`, for the whole timeline an item belongs to (a plain motion is its own timeline). Used when the owner
+    /// of the item goes away.
+    pub fn cancelRoot(m: *Motions, h: Handle) bool {
+        const i = m.slotIndex(h) orelse return false;
+        return m.cancel(m.handleOf(m.rootOf(i)));
+    }
+
+    /// Like `complete`, for the whole timeline an item belongs to. False for endless loops and finished timelines.
+    pub fn completeRoot(m: *Motions, h: Handle) bool {
+        const i = m.slotIndex(h) orelse return false;
+        return m.complete(m.handleOf(m.rootOf(i)));
+    }
+
+    /// Keeps the finished timeline of `h` (its slot and final values) from being freed by `step` or by a start that
+    /// needs room, until `unhold`. For an owner that must read the final value after the step that finished it, such as
+    /// the UI binding, which keeps a pointer to the bank: the bank must keep its address and outlive the holder. Holds count; a hold on a running timeline just waits. A cancelled timeline loses its holds.
+    pub fn hold(m: *Motions, h: Handle) bool {
+        std.debug.assert(m.anchor == null or m.anchor == m); // a bank that has holders must not move
+        m.anchor = m;
+        const i = m.slotIndex(h) orelse return false;
+        const root = &m.slots[m.rootOf(i)];
+        if (root.holds == std.math.maxInt(u16)) return false;
+        root.holds += 1;
+        return true;
+    }
+
+    /// Releases one `hold`. The timeline is freed by the next `step` once nothing holds it.
+    pub fn unhold(m: *Motions, h: Handle) void {
+        const i = m.slotIndex(h) orelse return;
+        const root = &m.slots[m.rootOf(i)];
+        if (root.holds != 0) root.holds -= 1;
+    }
+
+    /// Whether `a` and `b` are items of the same sequence.
+    pub fn sameSequence(m: *const Motions, a: Handle, b: Handle) bool {
+        const ia = m.slotIndex(a) orelse return false;
+        const ib = m.slotIndex(b) orelse return false;
+        const ra = m.rootOf(ia);
+        return ra == m.rootOf(ib) and m.slots[ra].is_seq and ia != ra and ib != ra;
+    }
+
+    /// Seconds from the start of its root timeline (one pass, delays of the sequences not counted) to the start of `h`.
+    pub fn timelineOffset(m: *const Motions, h: Handle) ?f64 {
+        var at = m.slotIndex(h) orelse return null;
+        var sum: f64 = 0;
+        while (m.slots[at].parent != none) : (at = m.slots[at].parent) sum += m.slots[at].offset + m.slots[m.slots[at].parent].spec.opt.delay;
+        return sum;
+    }
+
     /// Current reading of a motion or of an item inside a sequence; null for a stale handle or a sequence itself.
     pub fn read(m: *const Motions, h: Handle) ?Reading {
         const i = m.slotIndex(h) orelse return null;
         const s = &m.slots[i];
         if (s.is_seq) return null;
         const root = &m.slots[m.rootOf(i)];
-        const phase: Phase = if (!s.started) .pending else if (root.state == .done) .settled else .running;
+        const phase: Phase = if (root.state == .done) .settled else if (!s.started) .pending else .running;
         return .{ .kind = s.spec.kind, .phase = phase, .lanes = s.value };
     }
 
@@ -476,7 +537,8 @@ pub const Motions = struct {
     // ---- stepping ------------------------------------------------------------------------------------------------
 
     /// Advances every running motion by the dt of its clock (a non-finite or negative dt counts as zero), queues
-    /// events, and frees the motions that finished in an earlier step. Returns how many are still running.
+    /// events, and frees the motions that finished in an earlier step (unless held, see `hold`). Returns how many are
+    /// still running. Events of one step are in slot order, not in the order the motions finished.
     pub fn step(m: *Motions, dt_game: f32, dt_real: f32) u32 {
         const game = sanitize(dt_game);
         const real = sanitize(dt_real);
@@ -486,17 +548,23 @@ pub const Motions = struct {
             switch (s.state) {
                 .free => continue,
                 .done => {
-                    if (s.parent == none) m.release(i);
+                    if (s.parent == none and s.holds == 0) m.release(i);
                     continue;
                 },
                 .active => {},
             }
             if (s.parent != none) continue;
+            // An endless sequence that never got an item has nothing to repeat: it ends here as cancelled.
+            if (s.is_seq and s.spec.opt.loops == .infinite and !(s.length > 0)) {
+                m.push(.cancelled, i);
+                m.release(i);
+                continue;
+            }
             s.elapsed += switch (s.spec.opt.clock) {
                 .game => game,
                 .real => real,
             };
-            const finished = m.evalAt(i, s.elapsed);
+            const finished = m.evalAt(i, s.elapsed, false);
             if (finished) {
                 m.settle(i);
                 continue;
@@ -538,9 +606,16 @@ pub const Motions = struct {
         return if (std.math.isFinite(dt) and dt > 0) dt else 0;
     }
 
-    fn validate(spec: Spec) Error!void {
+    /// Items take timing from their sequence: only the default clock, user and loop events are allowed on them.
+    fn plainItem(o: Options) bool {
+        return o.clock == .game and o.user == 0 and !o.loop_events;
+    }
+
+    fn validate(spec: Spec, is_seq: bool) Error!void {
         const o = spec.opt;
         if (!std.math.isFinite(o.duration) or o.duration < 0) return error.InvalidArgument;
+        // A zero-length loop that never ends would finish at once, which is never what was meant.
+        if (!is_seq and o.loops == .infinite and !(o.duration > 0)) return error.InvalidArgument;
         if (!std.math.isFinite(o.delay) or o.delay < 0) return error.InvalidArgument;
         switch (o.loops) {
             .count => |n| if (n == 0) return error.InvalidArgument,
@@ -563,9 +638,9 @@ pub const Motions = struct {
         return m.free[m.free_len];
     }
 
-    /// Frees finished motions nobody has stepped past yet, to make room.
+    /// Frees finished motions nobody has stepped past yet, to make room. Held ones stay.
     fn reap(m: *Motions) void {
-        for (m.slots, 0..) |*s, n| if (s.state == .done and s.parent == none) m.release(@intCast(n));
+        for (m.slots, 0..) |*s, n| if (s.state == .done and s.parent == none and s.holds == 0) m.release(@intCast(n));
     }
 
     fn arm(m: *Motions, i: u32, spec: Spec, is_seq: bool) void {
@@ -573,7 +648,7 @@ pub const Motions = struct {
         const generation = s.generation;
         s.* = .{ .spec = spec, .generation = generation, .state = .active, .is_seq = is_seq };
         s.seed = if (spec.shape == .shake) (if (spec.opt.seed != 0) spec.opt.seed else m.rng.next()) else 0;
-        if (!is_seq) _ = m.evalAt(i, 0);
+        if (!is_seq) _ = m.evalAt(i, 0, false);
     }
 
     fn handleOf(m: *const Motions, i: u32) Handle {
@@ -621,21 +696,23 @@ pub const Motions = struct {
 
     /// Marks a root finished: final values are already written by `evalAt`; the slot lingers until the next step.
     fn settle(m: *Motions, i: u32) void {
-        _ = m.evalAt(i, m.slots[i].elapsed);
+        _ = m.evalAt(i, m.slots[i].elapsed, false);
         m.slots[i].state = .done;
         m.push(.completed, i);
     }
 
     /// Evaluates slot `i` (and its items) `elapsed` seconds after its own start. Returns whether it has finished.
-    fn evalAt(m: *Motions, i: u32, elapsed: f64) bool {
+    /// `later` is true inside a loop of an enclosing sequence after its first: every item was reached in the first one.
+    fn evalAt(m: *Motions, i: u32, elapsed: f64, later: bool) bool {
         const s = &m.slots[i];
         s.elapsed = elapsed;
         const p = passOf(s, elapsed);
-        if (p.started) s.started = true;
+        s.started = p.started or later;
         if (s.is_seq) {
             var c = s.first;
+            const inner = later or (p.started and p.index > 0);
             // A sequence that has not started shows every item before its start.
-            while (c != none) : (c = m.slots[c].next) _ = m.evalAt(c, if (p.started) p.time - m.slots[c].offset else -1);
+            while (c != none) : (c = m.slots[c].next) _ = m.evalAt(c, if (p.started) p.time - m.slots[c].offset else -1, inner);
         } else evalLeaf(s, p);
         return p.finished;
     }
@@ -667,8 +744,7 @@ pub const Motions = struct {
         p.cursor = start_time;
         p.length = @max(p.length, start_time + cs.total());
         // The new item shows its start until the sequence reaches it.
-        cs.started = false;
-        _ = m.evalAt(c, -1 - start_time);
+        _ = m.evalAt(c, -1 - start_time, false);
     }
 };
 

@@ -108,8 +108,9 @@ const Demo = struct {
 
     fn destroy(d: *Demo) void {
         const a = d.a;
-        d.bank.deinit(a);
+        // The screen cancels the motions still bound to it, so the bank outlives it.
         d.screen.deinit();
+        d.bank.deinit(a);
         d.project.deinit();
         d.engine.deinit();
         a.destroy(d.engine);

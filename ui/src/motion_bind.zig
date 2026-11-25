@@ -69,6 +69,8 @@ pub fn kindOfShape(shape: transition.Shape) ?Kind {
 }
 
 pub const Bind = struct {
+    /// Borrowed: the bank must keep its address and outlive the tree that holds this entry (the tree cancels its bound
+    /// motions in `deinit`).
     bank: *Motions,
     handle: Handle,
     /// Public node id, so a removed or recycled node is recognised.
@@ -81,7 +83,7 @@ pub const Bind = struct {
 pub const Applied = struct {
     /// Bindings still live after the pass.
     bound: usize,
-    /// Property or paint writes that changed a value.
+    /// Writes attempted and accepted this pass; a write that leaves the value as it was still counts.
     written: usize,
 };
 
