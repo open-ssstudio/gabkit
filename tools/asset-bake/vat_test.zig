@@ -183,28 +183,38 @@ test "the humanoid bakes to a VAT whose texels are the CPU skin of every frame" 
     try std.testing.expect(idle.aabb_min[1] > -0.1 and idle.aabb_max[1] < 1.95 and idle.aabb_max[1] > 1.7);
 }
 
-test "a rigid primitive under a joint is baked with the joint, in world space, every frame" {
-    const e = try Env.init();
-    defer e.deinit();
-    const text = try fx.humanoidGltfWith(std.testing.allocator, true);
+/// The matrix of a node with this translation and rotation (column-major, as `a3.Mat4`).
+fn nodeMatrix(t: [3]f32, q: [4]f32) a3.Mat4 {
+    const x, const y, const z, const w = q;
+    return .{
+        1 - 2 * (y * y + z * z), 2 * (x * y + z * w),     2 * (x * z - y * w),     0,
+        2 * (x * y - z * w),     1 - 2 * (x * x + z * z), 2 * (y * z + x * w),     0,
+        2 * (x * z + y * w),     2 * (y * z - x * w),     1 - 2 * (x * x + y * y), 0,
+        t[0],                    t[1],                    t[2],                    1,
+    };
+}
+
+/// Bakes the humanoid carrying `prop` with `on`; the baked pack's parts and the bake result (`r.err` holds the warnings).
+fn bakeProp(e: *Env, prop: fx.Prop) !at.Baked {
+    const text = try fx.humanoidGltfWith(std.testing.allocator, prop);
     defer std.testing.allocator.free(text);
     try e.write("src/models/hero.gltf", text);
     try e.write("src/models/hero.gltf.import.zon", on);
     const r = try e.bake();
     if (r.status != .ok) std.debug.print("{s}\n", .{r.err});
     try std.testing.expectEqual(lib.Status.ok, r.status);
-    try std.testing.expect(!has(r.err, "warning"));
-    const p = try parseHero(r);
+    return r;
+}
+
+/// The prop (primitive 1) is baked as `model[joint] * local * p` for the joint of skin index 7 (the lower right arm), in every
+/// frame of every clip, and the attack clip moves it away from its bind placement.
+fn expectRigid(p: Baked, local: a3.Mat4) !void {
     try std.testing.expect(p.v.matches(p.m));
-    try std.testing.expectEqual(@as(u32, 2), p.m.primitive_count);
     try std.testing.expectEqual(@as(u32, 2), p.v.prim_count);
     try std.testing.expectEqual(@as(u32, fx.humanoid_vertex_count + fx.weapon_vertex_count), p.v.vertex_count);
     try std.testing.expectEqual(@as(u32, fx.humanoid_vertex_count), p.v.prim(1).vertex_base);
-
     var rg = try Rigged.init(p);
     defer rg.deinit();
-    // The sword node's transform below the lower right arm (its joint node): translate (0, -0.3, 0), a quarter turn about X.
-    const local: a3.Mat4 = .{ 1, 0, 0, 0, 0, 0, 1, 0, 0, -1, 0, 0, 0, -0.3, 0, 1 };
     const st = step(p.v);
     const base = p.v.prim(1).vertex_base;
     const sword = p.m.vertexBytes(1);
@@ -228,7 +238,7 @@ test "a rigid primitive under a joint is baked with the joint, in world space, e
                 const d = p.v.decode(c.start_frame + f, base + @as(u32, @intCast(vi)));
                 for (0..3) |k| try std.testing.expectApproxEqAbs(ref[k], d.position[k], st[k] + 1e-5);
                 if (ci == 2 and f == c.frame_count / 2 and vi == 0) {
-                    // The attack raises the arm: the sword is not where the bind pose leaves it.
+                    // The attack raises the arm: the prop is not where the bind pose leaves it.
                     const rest = a3.transformPoint(local, raw);
                     moved = dist(rest, d.position) > 0.1;
                 }
@@ -236,6 +246,53 @@ test "a rigid primitive under a joint is baked with the joint, in world space, e
         }
     }
     try std.testing.expect(moved);
+}
+
+test "a rigid primitive under a joint is baked with the joint, in world space, every frame" {
+    const e = try Env.init();
+    defer e.deinit();
+    const r = try bakeProp(e, .hand);
+    try std.testing.expect(!has(r.err, "warning"));
+    const p = try parseHero(r);
+    try std.testing.expectEqual(@as(u32, 2), p.m.primitive_count);
+    // The sword node's transform below the lower right arm (its joint node): translate (0, -0.3, 0), a quarter turn about X.
+    try expectRigid(p, .{ 1, 0, 0, 0, 0, 0, 1, 0, 0, -1, 0, 0, 0, -0.3, 0, 1 });
+}
+
+test "a rigid primitive on a node below a non-joint node under a joint is placed by the whole chain" {
+    const e = try Env.init();
+    defer e.deinit();
+    const r = try bakeProp(e, .grip);
+    // The empty "tip" node below the sword and the grip above it change nothing about the warnings: none.
+    try std.testing.expect(!has(r.err, "warning"));
+    const p = try parseHero(r);
+    try std.testing.expectEqual(@as(u32, 2), p.m.primitive_count);
+    // grip (translate, turn) then sword (translate, turn): L(grip) * L(sword), outermost first.
+    const local = a3.mul(nodeMatrix(fx.grip_translation, fx.grip_rotation), nodeMatrix(fx.weapon_translation, fx.weapon_rotation));
+    try expectRigid(p, local);
+}
+
+test "a rigid primitive on a joint's own node is baked with that joint, without a local transform" {
+    const e = try Env.init();
+    defer e.deinit();
+    const r = try bakeProp(e, .joint);
+    try std.testing.expect(!has(r.err, "warning"));
+    const p = try parseHero(r);
+    try expectRigid(p, a3.identity);
+}
+
+test "the bake says which primitives it dropped and which a second node also places" {
+    const e = try Env.init();
+    defer e.deinit();
+    const r = try bakeProp(e, .warned);
+    // Primitive 1 (the sword) is placed by node 13 under the hand and again by node 14 at the root: baked once, for node 13.
+    // Primitive 2 (the stray mesh, one node at the root, under no joint) is dropped. The skinned primitive 0 is neither.
+    try std.testing.expect(has(r.err, "vat: primitive(s) 2 are neither deformed by skin 0 nor rigid under one of its joints, so a crowd unit does not draw them"));
+    try std.testing.expect(has(r.err, "vat: primitive(s) 1 are placed by more than one node; the VAT bakes each once, for the first node that places it"));
+    const p = try parseHero(r);
+    try std.testing.expectEqual(@as(u32, 3), p.m.primitive_count);
+    try std.testing.expectEqual(@as(u32, 2), p.v.prim_count);
+    try expectRigid(p, .{ 1, 0, 0, 0, 0, 0, 1, 0, 0, -1, 0, 0, 0, -0.3, 0, 1 });
 }
 
 test "loops are seamless and a one-shot ends on its last pose" {

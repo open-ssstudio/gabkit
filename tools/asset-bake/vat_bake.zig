@@ -157,7 +157,6 @@ fn gatherPrimitive(a: Allocator, out: *std.ArrayList(Vtx), m: mesh.Mesh, pi: u32
     }
 }
 
-/// One baked clip: its source, how many frames it samples, the rate stored for it and where its frames sit in time.
 /// The joint of `skin` that carries node `node` (the node itself, else the nearest ancestor that is one of its joints), and
 /// the transform from `node` to that joint's node; null when no joint of the skin is on the way up to the root.
 fn rigidOf(m: mesh.Mesh, skin: u32, skin_to_joint: []const u16, node: u32) ?Rigid {
@@ -176,6 +175,7 @@ fn rigidOf(m: mesh.Mesh, skin: u32, skin_to_joint: []const u16, node: u32) ?Rigi
     }
 }
 
+/// One baked clip: its source, how many frames it samples, the rate stored for it and where its frames sit in time.
 const Plan = struct {
     clip: a3.ClipId,
     name: []const u8,
@@ -193,6 +193,17 @@ const Plan = struct {
         return @floatCast(if (p.loop) fi * p.duration / n else p.duration * fi / (n - 1));
     }
 };
+
+fn nameInIds(list: []const u32, id: u32) bool {
+    return std.mem.indexOfScalar(u32, list, id) != null;
+}
+
+/// "3, 7, 9".
+fn idList(a: std.mem.Allocator, ids: []const u32) ![]const u8 {
+    var list: std.Io.Writer.Allocating = .init(a);
+    for (ids, 0..) |d, i| list.writer.print("{s}{d}", .{ if (i == 0) "" else ", ", d }) catch return error.OutOfMemory;
+    return list.written();
+}
 
 fn nameIn(list: []const []const u8, name: []const u8) bool {
     for (list) |x| if (std.mem.eql(u8, x, name)) return true;
@@ -243,7 +254,7 @@ pub fn bake(sink: anim_bake.Sink, s: settings.Mesh, parsed: mesh.Mesh, mesh_byte
     const skin_to_joint = rig.skeletons[sk_index].skin_to_joint;
     const owner = try a.alloc(?u32, parsed.primitive_count);
     @memset(owner, null);
-    var shared: u32 = 0;
+    var shared: std.ArrayList(u32) = .empty;
     var ni: u32 = 0;
     while (ni < parsed.node_count) : (ni += 1) {
         const mesh_ref = parsed.node(ni).mesh orelse continue;
@@ -251,9 +262,12 @@ pub fn bake(sink: anim_bake.Sink, s: settings.Mesh, parsed: mesh.Mesh, mesh_byte
         var k: u32 = 0;
         while (k < info.primitive_count) : (k += 1) {
             const at = info.first_primitive + k;
-            if (owner[at] == null) owner[at] = ni else shared += 1;
+            if (owner[at] == null) owner[at] = ni else if (!nameInIds(shared.items, at)) try shared.append(a, at);
         }
     }
+    // Only static primitives go through `rigidOf`, so only they have a placement to pick; skinned ones ignore their nodes.
+    var placed_twice: std.ArrayList(u32) = .empty;
+    for (shared.items) |at| if (parsed.primitive(at).skin == null) try placed_twice.append(a, at);
     var vertices: std.ArrayList(Vtx) = .empty;
     var prims: std.ArrayList(vat.PrimIn) = .empty;
     var dropped: std.ArrayList(u32) = .empty;
@@ -276,12 +290,8 @@ pub fn bake(sink: anim_bake.Sink, s: settings.Mesh, parsed: mesh.Mesh, mesh_byte
         }
         try prims.append(a, .{ .mesh_primitive = pi, .vertex_count = p.vertex_count });
     }
-    if (dropped.items.len != 0) {
-        var list: std.Io.Writer.Allocating = .init(a);
-        for (dropped.items, 0..) |d, i| list.writer.print("{s}{d}", .{ if (i == 0) "" else ", ", d }) catch return error.OutOfMemory;
-        try sink.warn("vat: primitive(s) {s} are neither deformed by skin {d} nor rigid under one of its joints, so a crowd unit does not draw them", .{ list.written(), s.vat_skin });
-    }
-    if (shared != 0) try sink.warn("vat: {d} primitive(s) are placed by more than one node; the VAT bakes each once, for the first node that places it", .{shared});
+    if (dropped.items.len != 0) try sink.warn("vat: primitive(s) {s} are neither deformed by skin {d} nor rigid under one of its joints, so a crowd unit does not draw them", .{ try idList(a, dropped.items), s.vat_skin });
+    if (placed_twice.items.len != 0) try sink.warn("vat: primitive(s) {s} are placed by more than one node; the VAT bakes each once, for the first node that places it", .{try idList(a, placed_twice.items)});
     if (vertices.items.len == 0) return c.fail("vat: no primitive uses skin {d}", .{s.vat_skin});
     const vcount: u64 = vertices.items.len;
     if (vcount > std.math.maxInt(u32)) return c.fail("vat: too many skinned vertices ({d})", .{vcount});

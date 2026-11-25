@@ -61,7 +61,7 @@ const Assets = struct {
         const src = try std.fs.path.join(t, &.{ work, "src" });
         const out = try std.fs.path.join(t, &.{ work, "out" });
         const gltf = try fixture.humanoidGltf(t);
-        const soldier = try fixture.humanoidGltfWith(t, true);
+        const soldier = try fixture.humanoidGltfWith(t, .hand);
         var dir = try std.Io.Dir.cwd().createDirPathOpen(io, src, .{});
         defer dir.close(io);
         try dir.createDirPath(io, "models");

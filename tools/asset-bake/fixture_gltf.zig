@@ -272,9 +272,9 @@ pub const humanoid_joints = [12][]const u8{
 const humanoid_parent = [12]i8{ -1, 0, 1, 2, 2, 4, 2, 6, 0, 8, 0, 10 };
 /// Local translation of each joint in the bind pose (no rotation, no scale).
 const humanoid_local = [12][3]f32{
-    .{ 0, 0.95, 0 },    .{ 0, 0.15, 0 },    .{ 0, 0.2, 0 },     .{ 0, 0.3, 0 },
-    .{ 0.27, 0.18, 0 }, .{ 0, -0.28, 0 },   .{ -0.27, 0.18, 0 }, .{ 0, -0.28, 0 },
-    .{ 0.1, -0.05, 0 }, .{ 0, -0.42, 0 },   .{ -0.1, -0.05, 0 }, .{ 0, -0.42, 0 },
+    .{ 0, 0.95, 0 },    .{ 0, 0.15, 0 },  .{ 0, 0.2, 0 },      .{ 0, 0.3, 0 },
+    .{ 0.27, 0.18, 0 }, .{ 0, -0.28, 0 }, .{ -0.27, 0.18, 0 }, .{ 0, -0.28, 0 },
+    .{ 0.1, -0.05, 0 }, .{ 0, -0.42, 0 }, .{ -0.1, -0.05, 0 }, .{ 0, -0.42, 0 },
 };
 
 /// Names, durations (seconds) and loop flags of the humanoid's clips: `idle` and `walk` loop (first and last key equal),
@@ -347,21 +347,39 @@ fn addMove(t: Allocator, b: *Builder, cs: *std.ArrayList(HumanoidChan), times: u
 /// the hips bob) and `attack` (0.8 s, the right arm raises and strikes, the torso twists). Node 0 is the mesh node; joint `j` is
 /// node `j + 1`. std only.
 pub fn humanoidGltf(a: Allocator) ![]u8 {
-    return humanoidGltfWith(a, false);
+    return humanoidGltfWith(a, .none);
 }
 
-/// The sword of `humanoidGltfWith(a, true)`: one box (24 vertices, 12 triangles) in its own mesh, on its own node (node 13, no
-/// skin) under the right lower arm's joint node, turned a quarter about X so its blade points forward.
+/// The sword of `humanoidGltfWith`: one box (24 vertices, 12 triangles) in its own mesh (mesh 1, primitive 1), on its own node
+/// (node 13, no skin) under the right lower arm's joint node, turned a quarter about X so its blade points forward.
 pub const weapon_vertex_count = 24;
 pub const weapon_triangle_count = 12;
 pub const weapon_node = 13;
 pub const weapon_parent_node = 8;
 pub const weapon_translation = [3]f32{ 0, -0.3, 0 };
 pub const weapon_rotation = [4]f32{ std.math.sqrt1_2, 0, 0, std.math.sqrt1_2 };
+/// `Prop.grip`: a grip node (13, no mesh) under the lower right arm's joint node, the sword on node 14 below it, and an empty
+/// node 15 below the sword (the sword node has a child of its own).
+pub const grip_translation = [3]f32{ 0.1, -0.2, 0 };
+pub const grip_rotation = [4]f32{ 0, 0, std.math.sqrt1_2, std.math.sqrt1_2 };
 
-/// `humanoidGltf`, with a rigid sword on the right hand (`weapon`): a static mesh on a node below a joint, which a skin does not
-/// deform and a crowd bake must carry with the joint.
-pub fn humanoidGltfWith(a: Allocator, weapon: bool) ![]u8 {
+/// What `humanoidGltfWith` adds to the humanoid: a static mesh that a skin does not deform and a crowd bake must carry.
+pub const Prop = enum {
+    none,
+    /// The sword on node 13, a child of the lower right arm's joint node (8).
+    hand,
+    /// The sword on node 14, below a non-joint grip node (13) that is a child of joint node 8; node 15 is the sword's child.
+    grip,
+    /// The sword's mesh on joint node 8 itself.
+    joint,
+    /// `hand`, plus node 14 at the scene root using the sword's mesh again (placed by more than one node) and node 15 at the
+    /// scene root using a third mesh (primitive 2) that no joint carries.
+    warned,
+};
+
+/// `humanoidGltf`, with a prop on the right hand (`prop`).
+pub fn humanoidGltfWith(a: Allocator, prop: Prop) ![]u8 {
+    const weapon = prop != .none;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const t = arena.allocator();
@@ -499,16 +517,19 @@ pub fn humanoidGltfWith(a: Allocator, weapon: bool) ![]u8 {
     // JSON.
     var out: std.Io.Writer.Allocating = .init(t);
     const w = &out.writer;
-    try w.writeAll("{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0,1]}],\"nodes\":[{\"name\":\"humanoid\",\"mesh\":0,\"skin\":0}");
+    try w.writeAll("{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0,1");
+    if (prop == .warned) try w.writeAll(",14,15");
+    try w.writeAll("]}],\"nodes\":[{\"name\":\"humanoid\",\"mesh\":0,\"skin\":0}");
     for (0..12) |j| {
         try w.print(",{{\"name\":\"{s}\",\"translation\":[{d},{d},{d}]", .{ humanoid_joints[j], humanoid_local[j][0], humanoid_local[j][1], humanoid_local[j][2] });
+        if (prop == .joint and j + 1 == weapon_parent_node) try w.writeAll(",\"mesh\":1");
         var first = true;
         for (0..12) |c| if (humanoid_parent[c] == @as(i8, @intCast(j))) {
             try w.writeAll(if (first) ",\"children\":[" else ",");
             try w.print("{d}", .{c + 1});
             first = false;
         };
-        if (weapon and j + 1 == weapon_parent_node) {
+        if ((prop == .hand or prop == .grip or prop == .warned) and j + 1 == weapon_parent_node) {
             try w.writeAll(if (first) ",\"children\":[" else ",");
             try w.print("{d}", .{@as(u32, weapon_node)});
             first = false;
@@ -516,9 +537,23 @@ pub fn humanoidGltfWith(a: Allocator, weapon: bool) ![]u8 {
         if (!first) try w.writeAll("]");
         try w.writeAll("}");
     }
-    if (weapon) try w.print(",{{\"name\":\"sword\",\"mesh\":1,\"translation\":[{d},{d},{d}],\"rotation\":[{d},{d},{d},{d}]}}", .{ weapon_translation[0], weapon_translation[1], weapon_translation[2], weapon_rotation[0], weapon_rotation[1], weapon_rotation[2], weapon_rotation[3] });
+    const sword_trs = .{ weapon_translation[0], weapon_translation[1], weapon_translation[2], weapon_rotation[0], weapon_rotation[1], weapon_rotation[2], weapon_rotation[3] };
+    switch (prop) {
+        .none, .joint => {},
+        .hand => try w.print(",{{\"name\":\"sword\",\"mesh\":1,\"translation\":[{d},{d},{d}],\"rotation\":[{d},{d},{d},{d}]}}", sword_trs),
+        .grip => {
+            try w.print(",{{\"name\":\"grip\",\"translation\":[{d},{d},{d}],\"rotation\":[{d},{d},{d},{d}],\"children\":[14]}}", .{ grip_translation[0], grip_translation[1], grip_translation[2], grip_rotation[0], grip_rotation[1], grip_rotation[2], grip_rotation[3] });
+            try w.print(",{{\"name\":\"sword\",\"mesh\":1,\"translation\":[{d},{d},{d}],\"rotation\":[{d},{d},{d},{d}],\"children\":[15]}}", sword_trs);
+            try w.writeAll(",{\"name\":\"tip\",\"translation\":[0,0.6,0]}");
+        },
+        .warned => {
+            try w.print(",{{\"name\":\"sword\",\"mesh\":1,\"translation\":[{d},{d},{d}],\"rotation\":[{d},{d},{d},{d}]}}", sword_trs);
+            try w.writeAll(",{\"name\":\"spare\",\"mesh\":1,\"translation\":[1,0,0]},{\"name\":\"stray\",\"mesh\":2,\"translation\":[-1,0,0]}");
+        },
+    }
     try w.print("],\"meshes\":[{{\"name\":\"humanoid\",\"primitives\":[{{\"attributes\":{{\"POSITION\":{d},\"NORMAL\":{d},\"JOINTS_0\":{d},\"WEIGHTS_0\":{d}}},\"indices\":{d}}}]}}", .{ a_pos, a_nrm, a_jnt, a_wgt, a_idx });
     if (weapon) try w.print(",{{\"name\":\"sword\",\"primitives\":[{{\"attributes\":{{\"POSITION\":{d},\"NORMAL\":{d}}},\"indices\":{d}}}]}}", .{ a_wpos, a_wnrm, a_widx });
+    if (prop == .warned) try w.print(",{{\"name\":\"stray\",\"primitives\":[{{\"attributes\":{{\"POSITION\":{d},\"NORMAL\":{d}}},\"indices\":{d}}}]}}", .{ a_wpos, a_wnrm, a_widx });
     try w.writeAll("],");
     try w.writeAll("\"skins\":[{\"name\":\"humanoid\",\"joints\":[");
     for (0..12) |j| try w.print("{s}{d}", .{ if (j == 0) "" else ",", j + 1 });
